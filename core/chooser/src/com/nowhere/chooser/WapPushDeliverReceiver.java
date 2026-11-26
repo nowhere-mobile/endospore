@@ -81,7 +81,7 @@ public final class WapPushDeliverReceiver extends BroadcastReceiver {
             final String t0 = txnId(nInd);
             final String aid = TelArrival.mmsId(subId, t0, loc, when); // NWP-20260930-05: a re-push has the same id
             if (subId == SubscriptionManager.INVALID_SUBSCRIPTION_ID) {
-                SmsDeliverReceiver.postLossNotice(app, "mms", 0, aid);
+                SmsDeliverReceiver.postLossNotice(app, "mms", 0, aid, GateLossLog.MMS_NO_SIM);
                 return;
             }
 

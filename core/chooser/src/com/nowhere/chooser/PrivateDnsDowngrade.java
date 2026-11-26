@@ -15,7 +15,7 @@ package com.nowhere.chooser;
  * back on only if the marker is there, then removes it; with no marker nothing is written, so an owner's own
  * private-DNS setting survives.
  *
- * Pure java.* so a plain javac suite runs it (core/chooser/test-private-dns-downgrade-java.sh). The settings and the
+ * Pure java.* and PopupSheet so a plain javac suite runs it (core/chooser/test-private-dns-downgrade-java.sh). The settings and the
  * marker come through {@link Io}; PrivateDnsWatch supplies the real one.
  */
 final class PrivateDnsDowngrade {
@@ -63,6 +63,15 @@ final class PrivateDnsDowngrade {
             + "when you leave this network.";
     static final String CONTINUE = "Continue without encryption";
     static final String STAY = "Stay private";
+
+    // DRAFT (NWP-20261211-22): mockup for Chester. Design A puts the green safe way out first, before today's order.
+    /** NWP-20261211-22: the prompt as a design A warning, on the gate and in a session alike: the decided title and
+     *  body, no lines, "Stay private" green (slot 0), then "Continue without encryption" red-outlined (slot 1). */
+    static PopupSheet.Confirm sheet() {
+        return new PopupSheet.Confirm(PopupSheet.Tone.WARNING, TITLE, BODY, java.util.Collections.emptyList(),
+                java.util.Arrays.asList(new PopupSheet.Button(STAY, PopupSheet.Style.GREEN_FILLED),
+                        new PopupSheet.Button(CONTINUE, PopupSheet.Style.RED_OUTLINED)));
+    }
 
     /** Strict mode is on and the network says private DNS is broken. */
     static boolean blocked(String mode, boolean privateDnsBroken) {

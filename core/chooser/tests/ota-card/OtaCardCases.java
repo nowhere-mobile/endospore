@@ -69,7 +69,7 @@ public final class OtaCardCases {
                 "absent");
 
         int at = src.indexOf("install.setOnClickListener(");
-        int end = at < 0 ? -1 : src.indexOf("TextView back = new TextView(this);", at);
+        int end = at < 0 ? -1 : src.indexOf("final LinearLayout aboutCard = gsCard();", at);
         String l = at >= 0 && end > at ? src.substring(at, end) : "";
         check("pin: the confirm path re-enables Install",
                 l.contains("install.setEnabled(true); // the dialog is modal: Cancel leaves Install usable\n"

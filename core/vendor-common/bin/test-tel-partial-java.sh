@@ -96,7 +96,7 @@ suite(){
   l1=$(line "$st" 'if (r.partial) {'); l2=$(line "$st" 'if (r.liveUid >= 0) {')
   if [ "$l1" -gt 0 ] && [ "$l2" -gt 0 ] && [ "$l1" -lt "$l2" ]; then ok "S1 the partial branch comes before the full OK's live-or-labelled path"
   else no "S1 no partial branch ahead of 'if (r.liveUid >= 0) {' -- a partial seal shows the line's normal notice at once"; fi
-  l1=$(line "$br" 'try { Thread.sleep(holdMs(r.deadline, TelArrival.stamp())); }'); l2=$(line "$br" 'if (partialLoss(r, TelArrival.knownPrivate(iccid))) postLossNotice(ctx, kind, callType, aid);')
+  l1=$(line "$br" 'try { Thread.sleep(holdMs(r.deadline, TelArrival.stamp())); }'); l2=$(line "$br" 'if (partialLoss(r, TelArrival.knownPrivate(iccid))) postLossNotice(ctx, kind, callType, aid, GateLossLog.PARTIAL);')
   if [ "$l1" -gt 0 ] && [ "$l2" -gt 0 ] && [ "$l1" -lt "$l2" ] && has "$br" 'return SEAL_SEALED;'; then ok "S2 the branch waits out holdMs to the deadline, then posts the loss notice under the Private rule, and answers SEALED"
   else no "S2 the branch posts its loss notice before the deadline, without the Private rule, or answers other than SEALED -- a partial failure would be told from a total one by its timing"; fi
   if [ -n "$br" ] && ! has "$br" 'postMessageNotice' && ! has "$br" 'gateNotice'; then ok "S3 the branch never posts the line's normal notice, and does not depend on gateNotice"
@@ -140,7 +140,7 @@ if [ "$MUTATE" = yes ] && [ "$base" = 0 ]; then
   mutate "M1 the partial branch removed" \
     '/^        if (r.partial) {/,/^        }$/d'
   mutate "M2 postLossNotice before the sleep" \
-    '/try { Thread.sleep(holdMs(r.deadline, TelArrival.stamp()));/{h;d}; /if (partialLoss(r, TelArrival.knownPrivate(iccid))) postLossNotice(ctx, kind, callType, aid);/G'
+    '/try { Thread.sleep(holdMs(r.deadline, TelArrival.stamp()));/{h;d}; /if (partialLoss(r, TelArrival.knownPrivate(iccid))) postLossNotice(ctx, kind, callType, aid, GateLossLog.PARTIAL);/G'
   mutate "M3 postMessageNotice added to the branch" \
     '/^        if (r.partial) {/,/^        }$/{/return SEAL_SEALED;/i\            postMessageNotice(ctx, r.label, kind, callType, null);
 }'

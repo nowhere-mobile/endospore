@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # test-bootwake-calls.sh [--mutate] -- runs boot_wake_test.go (NWP-20261114-05): the daemon's calls of roamd's bootwake
-# op after GRANT-PERMS' seed-home and after each later RESTORE-ODDATA that restored a package. --mutate re-runs it with
+# op after GRANT-PERMS' seed-home and after each later RESTORE-ODDATA that restored a package, and (NWP-20261211-11) its
+# VPN-only op after each later RESTORE-ODDATA that answered `OK NOSRC`. --mutate re-runs it with
 # each call or gate broken in turn, restoring the files on exit. Each mutant must be CONVICTED by a `--- FAIL`; one
 # that fails to apply or to compile counts as a failure.
 set -uo pipefail
@@ -9,7 +10,7 @@ cd "$(dirname "$0")"
 W=$(mktemp -d) || exit 2
 FILES=(boot_wake.go main.go app_code.go)
 trap 'for f in "${FILES[@]}"; do [ -f "$W/$f.orig" ] && cp -f "$W/$f.orig" "$f"; done; rm -rf "$W"' EXIT
-RUN=(go test -count=1 -run 'TestGrantTail_|TestBootWakeGate_|TestRestoreOdData' .)
+RUN=(go test -count=1 -run 'TestGrantTail_|TestBootWakeGate_|TestRestoreOdData|TestBootWakeVpnOnly_' .)
 
 out=$("${RUN[@]}" 2>&1); rc=$?
 report_plain_run "$rc" "$out" || exit 1
@@ -42,4 +43,13 @@ mut "B3 the gate never cleared at roam-in" main.go '\tbootWakeGate\.clear\(\)[^\
 mut "B4 the restore tail ignores the gate" boot_wake.go '&& bootWakeGate\.armed\(uid\)' '&& true'
 mut "B5 the restore tail fires on OK NOSRC" boot_wake.go 'reply == "OK "\+pkg' 'strings.HasPrefix(reply, "OK ")'
 mut "B6 the gate never armed at grant" main.go '\tbootWakeGate\.arm\(uid\)\n' ''
+# NWP-20261211-11: the VPN-only op after `OK NOSRC`. Each names the assertion that convicts it.
+mut "N1 the VPN-only tail never fires (TestBootWakeVpnOnly_NosrcAfterGrantRunsTheVpnOnlyOp)" boot_wake.go \
+  'return reply == "OK NOSRC" && bootWakeGate\.armed\(uid\)' 'return false'
+mut "N2 the VPN-only tail fires on OK <pkg> (TestBootWakeVpnOnly_RestoredPackageRunsTheBroadcastOpOnly)" boot_wake.go \
+  'reply == "OK NOSRC" &&' '(reply == "OK NOSRC" || reply == "OK "+pkg) &&'
+mut "N3 the VPN-only tail ignores the gate (TestBootWakeVpnOnly_NosrcWithTheGateNotArmedForTheUidRunsNothing)" boot_wake.go \
+  'reply == "OK NOSRC" && bootWakeGate\.armed\(uid\)' 'reply == "OK NOSRC"'
+mut "N4 the VPN-only op loses its kind (TestBootWakeVpnOnly_NosrcAfterGrantRunsTheVpnOnlyOp)" boot_wake.go \
+  '"vpnonly", pkg' '"", pkg'
 [ "$fails" -eq 0 ] && echo "== all mutations convicted" || { echo "== $fails mutation(s) not convicted"; exit 1; }

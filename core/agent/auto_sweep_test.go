@@ -264,7 +264,8 @@ func sweepLog(t *testing.T, d, arg string) []string {
 func sweepLines(s string) []string {
 	var out []string
 	for _, l := range strings.Split(s, "\n") {
-		if strings.Contains(l, "auto sweep ") {
+		// NWP-20261211-13: the "auto sweep media:" line has its own tests (auto_sweep_media_test.go).
+		if strings.Contains(l, "auto sweep ") && !strings.Contains(l, "auto sweep media:") {
 			out = append(out, l)
 		}
 	}

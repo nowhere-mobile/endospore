@@ -30,7 +30,9 @@ final class LineReportPresetSheetsCases {
     private static final String REPORT = "private View buildReportScreen()";
     private static final String REPORT_ANSWER = "private void renderGateReportResult(";
     private static final String SEND_CLICK = "send.setOnClickListener(";
-    private static final String SEND_SLOT0 = "LineReportPresetSheets.gateSendReport(), new Runnable[] { () -> {";
+    private static final String SEND_SLOT0 = "LineReportPresetSheets.gateSendReport(), new Runnable[] {";
+    private static final String SEND_IN_PLACE = "SheetDialog.inPlace(() -> sendGateReportOn(";
+    private static final String SEND_ON = "private void sendGateReportOn(";
     private static final String BUILDER = "AlertDialog.Builder";
     private static final String GUARD_METHOD = "private void presetGuard(";
     private static final String REPLACE_SHEET = "SheetDialog.confirm(this, LineReportPresetSheets.replaceCustom(), new Runnable[] {";
@@ -226,9 +228,9 @@ final class LineReportPresetSheetsCases {
             String click = statementAt(blockAt(ca, REPORT), SEND_CLICK);
             return !click.contains(BUILDER) && count(click, "LineReportPresetSheets.gateSendReport()") == 1;
         });
-        pin("Q1 (control) What's sent and renderGateReportResult keep their AlertDialog.Builder", () ->
-                blockAt(ca, REPORT).contains(".setTitle(\"What's sent\")") && blockAt(ca, REPORT).contains(BUILDER)
-                        && blockAt(ca, REPORT_ANSWER).contains(BUILDER));
+        // NWP-20261211-21: What's sent and Report sent left their AlertDialogs too (GateReportSheets).
+        pin("Q1 What's sent and renderGateReportResult hold no AlertDialog.Builder", () ->
+                !blockAt(ca, REPORT).contains(BUILDER) && !blockAt(ca, REPORT_ANSWER).contains(BUILDER));
 
         pin("Q2 Unbind's slot 0 starts with the guard, sends DELETE-BINDING, and slot 1 is null", () -> {
             String row = blockAt(blockAt(ca, BIND), UNBIND_ROW);
@@ -237,11 +239,15 @@ final class LineReportPresetSheetsCases {
                     && after(row, slot0).startsWith(", null }, null);");
         });
 
-        pin("Q3 Send report's slot 0 sends REPORT-ISSUE, and slot 1 is null", () -> {
+        // NWP-20261211-21: slot 0 sends in place on the live sheet (sendGateReportOn), as Profile's Send does.
+        pin("Q3 Send report's slot 0 sends REPORT-ISSUE in place, and slot 1 is null", () -> {
             String click = statementAt(blockAt(ca, REPORT), SEND_CLICK);
-            String slot0 = lambdaAt(click, SEND_SLOT0);
-            return slot0.contains("sendDaemon(\"REPORT-ISSUE\\n\" + gateReportJson(noteText, false)")
-                    && after(click, slot0).startsWith(", null }, null)");
+            String rest = after(click, SEND_SLOT0);
+            if (!rest.startsWith(SEND_IN_PLACE)) throw new IllegalStateException("slot 0 is not inPlace(sendGateReportOn");
+            String slot0 = span(rest, 0, rest.indexOf('('), false);
+            return click.contains("SheetDialog.confirmLive(this, LineReportPresetSheets.gateSendReport()")
+                    && rest.substring(slot0.length()).stripLeading().startsWith(", null });")
+                    && blockAt(ca, SEND_ON).contains("sendDaemon(\"REPORT-ISSUE\\n\" + gateReportJson(noteText, false)");
         });
 
         pin("Q4 presetGuard's ASK arm: slot 0 and the cancel listener run onCancel, slot 1 writes and saves only when landed", () -> {

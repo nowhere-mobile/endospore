@@ -311,7 +311,7 @@
   <application android:theme="@style/Theme.Nowhere"
                android:label="Profile" android:allowBackup="false" android:persistent="true"
                android:name=".NowhereApp"
-               android:icon="@mipmap/ic_nowhere" android:roundIcon="@mipmap/ic_nowhere">
+               android:icon="@mipmap/ic_profile" android:roundIcon="@mipmap/ic_profile">
     <!-- #46: the gate IS user 0's HOME (declares CATEGORY_HOME) so a task-death (crash / a11y NPE / foreground
          race) RELAUNCHES THE GATE instead of dropping user 0 to launcher3 (which exposes the drawer + Settings,
          un-authenticated). Per-user home is pinned explicitly (nowhere_provision sets user 0 -> this gate;
@@ -328,9 +328,13 @@
          recreating mid-login (DIA-20260616-58). A rotation, dark-theme switch, keyboard or SIM change would
          also recreate a screen that a background thread is waiting on (the gate's recovery-code latch, a
          PROMOTE2 reply on the Profile screen) and neither activity saves state, so both absorb these changes
-         (NWP-20261106-02). -->
+         (NWP-20261106-02).
+         NWP-20261213-08: the package icon (Settings > Apps, the device-admin entry, notification attribution) is
+         Profile's Doorway, so the gate pins the spore here explicitly; IncomingCallActivity and GateAlarmActivity,
+         which stack in the gate's task, pin it too. -->
 
     <activity android:name=".ChooserActivity" android:exported="true"
+              android:icon="@mipmap/ic_nowhere" android:roundIcon="@mipmap/ic_nowhere"
               android:theme="@style/Theme.Nowhere"
               android:launchMode="singleTask"
               android:excludeFromRecents="true"
@@ -356,9 +360,11 @@
          NWP-20261128-10: predictive back is on for this activity only, never on <application>, so the gate
          (ChooserActivity) and the other activities keep onBackPressed exactly.
          NWP-20261203-20: it shows in Recents (h59 #6); the recovery-code screen sets FLAG_SECURE, so its thumbnail
-         is blank. The gate and the other activities stay out of Recents. -->
+         is blank. The gate and the other activities stay out of Recents.
+         NWP-20261213-08: Profile draws its own launcher icon, the Doorway, as does <application>; the gate keeps the spore. -->
     <activity android:name=".ProfileActivity" android:exported="true"
               android:label="Profile"
+              android:icon="@mipmap/ic_profile" android:roundIcon="@mipmap/ic_profile"
               android:theme="@style/Theme.Nowhere"
               android:enableOnBackInvokedCallback="true"
               android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|uiMode|keyboard|keyboardHidden|navigation|mcc|mnc">
@@ -646,6 +652,7 @@
               android:exported="false"
               android:grantUriPermissions="true"/>
     <activity android:name=".ComposeSmsActivity" android:exported="true"
+              android:icon="@mipmap/ic_nowhere" android:roundIcon="@mipmap/ic_nowhere"
               android:theme="@style/Theme.Nowhere"
               android:excludeFromRecents="true">
       <intent-filter>
@@ -708,6 +715,7 @@
       </intent-filter>
     </receiver>
     <activity android:name=".DialProxyActivity" android:exported="true"
+              android:icon="@mipmap/ic_nowhere" android:roundIcon="@mipmap/ic_nowhere"
               android:theme="@style/Theme.Nowhere"
               android:excludeFromRecents="true">
       <intent-filter>
@@ -727,6 +735,7 @@
          the insecure user-0 keyguard on a cold-lock ring WITHOUT unlocking (the amnesiac invariant; it never
          calls requestDismissKeyguard). Portrait; absorbs rotation/config flips so the live call is not lost. -->
     <activity android:name=".IncomingCallActivity" android:exported="false"
+              android:icon="@mipmap/ic_nowhere" android:roundIcon="@mipmap/ic_nowhere"
               android:theme="@style/Theme.Nowhere"
               android:launchMode="singleTop"
               android:excludeFromRecents="true"
@@ -740,6 +749,7 @@
          LockTask task. Fired by GateAlarmReceiver from a user-0 AlarmManager alarm scheduled from a logged-off
          session's relayed next-alarm time. -->
     <activity android:name=".GateAlarmActivity" android:exported="false"
+              android:icon="@mipmap/ic_nowhere" android:roundIcon="@mipmap/ic_nowhere"
               android:theme="@style/Theme.Nowhere"
               android:launchMode="singleTop"
               android:excludeFromRecents="true"

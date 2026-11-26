@@ -120,7 +120,7 @@ public final class SmsDeliverReceiver extends BroadcastReceiver {
     static int settle(Context ctx, TelArrival.Reply r, String kind, int callType, String iccid, String from,
                       boolean gateNotice, String aid) {
         if (r == null || "ERR".equals(r.kind) || "UNRESOLVED".equals(r.kind) || "FULL".equals(r.kind)) {
-            if (!TelArrival.knownPrivate(iccid) && (r == null || !"private".equals(r.vis))) postLossNotice(ctx, kind, callType, aid);
+            if (!TelArrival.knownPrivate(iccid) && (r == null || !"private".equals(r.vis))) postLossNotice(ctx, kind, callType, aid, GateLossLog.forReply(r == null ? null : r.kind));
             return r == null || "ERR".equals(r.kind) ? SEAL_FAILED : SEAL_UNKEPT;
         }
         if ("REMOVED".equals(r.kind)) return SEAL_NONE;
@@ -133,7 +133,7 @@ public final class SmsDeliverReceiver extends BroadcastReceiver {
         if (r.partial) { // Q029: kept for some owners, not every one -- the loss notice at the deadline, never the line's own
             if (r.liveUid >= 0) kickLiveTelingest(ctx, r.liveUid); // the owner in session has it
             try { Thread.sleep(holdMs(r.deadline, TelArrival.stamp())); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); }
-            if (partialLoss(r, TelArrival.knownPrivate(iccid))) postLossNotice(ctx, kind, callType, aid);
+            if (partialLoss(r, TelArrival.knownPrivate(iccid))) postLossNotice(ctx, kind, callType, aid, GateLossLog.PARTIAL);
             return SEAL_SEALED;
         }
         if (r.liveUid >= 0) { // #149 live delivery: the owner is in session, so the gate shows nothing
@@ -188,8 +188,18 @@ public final class SmsDeliverReceiver extends BroadcastReceiver {
      *  for an arrival the phone could not keep or never heard back about -- "may not have been saved", because one
      *  whose seal went unanswered may still have been kept. Its nowhere_class extra keeps it out of the label-based
      *  clears (ChooserActivity.cancelTelNotices): it is the arrival's only trace. INFERENCE, mine: a call gets the
-     *  call form of it, Incoming or Missed as the gate's own notice; the option as put named only the message form. */
+     *  call form of it, Incoming or Missed as the gate's own notice; the option as put named only the message form.
+     *  NWP-20261211-19: this 4-argument form is a failed call hand-off's (NowhereCallControlService, its only caller);
+     *  every other caller names its reason class in the 5-argument form. */
     static void postLossNotice(Context ctx, String kind, int callType, String aid) {
+        postLossNotice(ctx, kind, callType, aid, GateLossLog.HANDOFF);
+    }
+
+    /** NWP-20261211-19: the loss notice, with its reason class (GateLossLog's constants). GateLossLog.note keeps the
+     *  reason, kind and post time for a gate issue report first, and the notice carries the reason as nowhere_reason,
+     *  so an active notice tells its cause after a chooser restart. No number, line, SIM, arrival id or profile. */
+    static void postLossNotice(Context ctx, String kind, int callType, String aid, String reason) {
+        try { GateLossLog.note(reason, kind, System.currentTimeMillis()); } catch (Throwable ignore) {}
         try {
             final Context gate = asGate(ctx);
             android.app.NotificationManager nm = gate.getSystemService(android.app.NotificationManager.class);
@@ -200,6 +210,7 @@ public final class SmsDeliverReceiver extends BroadcastReceiver {
             nx.putString("nowhere_kind", isCall ? "call" : "message");
             nx.putString("nowhere_class", "unsaved");
             if (substituteAppName(kind) != null) nx.putString(EXTRA_SUBST_APP_NAME, substituteAppName(kind)); // NWP-20261010-13
+            nx.putString("nowhere_reason", GateLossLog.reasonOf(reason)); // NWP-20261211-19: the reason class, read by GateLossLog.put
             nm.notify(TEL_LOSS_TAG, java.util.Objects.hashCode(aid), new android.app.Notification.Builder(gate, TEL_CHANNEL)
                     .setSmallIcon(isCall ? R.drawable.ic_notif_call : R.drawable.ic_notif_message).setAutoCancel(true).addExtras(nx)
                     .setContentTitle((isCall ? (callType == 1 ? "Incoming call" : "Missed call") : "New message") + " — may not have been saved").build());
@@ -213,7 +224,7 @@ public final class SmsDeliverReceiver extends BroadcastReceiver {
      *  line's ordinary notice, as decided. The log line carries no number and no id. */
     static void postDownloadLoss(Context ctx, int subId, String aid) {
         android.util.Log.w("NowhereChooser", "#150 gate MMS download failed: loss notice unless the line is known Private");
-        if (!TelArrival.knownPrivate(safe(iccidForSub(ctx, subId)))) postLossNotice(ctx, "mms", 0, aid);
+        if (!TelArrival.knownPrivate(safe(iccidForSub(ctx, subId)))) postLossNotice(ctx, "mms", 0, aid, GateLossLog.MMS_DOWNLOAD);
     }
 
     /** #150 P2: one downloaded MMS part (content-type + name + raw bytes) for the SEAL-MMS wire. */

@@ -38,7 +38,7 @@ public final class InstallParkedCases {
         check("credit: NONE", !Lifted.parkedCreditLost("NONE"), "true");
 
         int at = src.indexOf("install.setOnClickListener(");
-        int end = src.indexOf("TextView back = new TextView(this);", at);
+        int end = src.indexOf("final LinearLayout aboutCard = gsCard();", at);
         check("listener found", at > 0 && end > at, at + "/" + end);
         String l = src.substring(at, end);
         int cl = l.indexOf("GET-COLDLOCK");

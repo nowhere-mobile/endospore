@@ -18,9 +18,19 @@
 # landed sign-in alone: a refusal or a failed CE restore makes no stop_mediad call (N1, U1, U2, C3-C5), a landed one
 # makes exactly one, after its CE restore and before its reply (C1, C2), and S1-S4 convict the other positions.
 # Since NWP-20261124-05 the stop is the first line of the landing branch, after the scope verdict; its anchor is the
-# line it precedes there (L_AP). test-in-scope-net-blank.sh covers a scope restore that cannot reach the store.
+# line it precedes there (L_AP). Since NWP-20261211-05 the Bluetooth job starts first and the stop is the branch's first
+# FOREGROUND step; L_AP is the stop's TIMING line. test-in-scope-net-blank.sh covers a scope restore that cannot reach the store.
 # Since NWP-20261129-17 a landed sign-in keeps its park (C1, C2): the daemon drops or restores it once it knows whether
 # the OK became a session (core/agent/in_park.go, in_park_test.go, test-in-park.sh).
+# Since NWP-20261122-21 the vault restore's elif starts lane D (#de, when the DE dir exists) and lane S (#sys, the REAL
+# acct_fetch, into acct-hold-<uid>) beside the vault, so a sign-in whose vault fails has two more restores in flight.
+# The simulated vault waits until both lanes' agents have started; both then stay in flight (#de on NOWHERE_KEEP_WAIT,
+# the vault's keep-ready file, as the real one waits before it reads the keep list; #sys until the vault has ended),
+# and each, when TERMed, takes 0.3 s before it ends and, for #sys, writes into the hold once more, as an agent
+# finishing a write would. L1 and L2 prove the failure arm stops and WAITS for both before its reply, and that no hold
+# and no lane process outlive it, with the live session's state put back as in C3 and C4; L5 and L6 leave one lane in
+# flight at a time, so that each lane's own wait is what they test. L3 is the refusal with a DE dir: no lane starts at
+# all. L4 is the landed control: #de answers once the keep-ready file exists, and the hold stays.
 #
 # Since NWP-20261113-24 each case writes the extracted arm, its variables and the stubs into a runner file in the
 # case root and executes that file in a CHILD of each shell found among bash, sh, dash and mksh (the device's
@@ -77,7 +87,7 @@ reroot() { printf '%s\n' "$1" | sed -E 's#([" ])/data/#\1$ROOT/data/#g'; }
 nleft() { printf '%s\n' "$1" | sed -E 's/(^|[[:space:]])#.*$//' | sed 's#\$ROOT/data/##g' | grep -cE '(^|[^[:alnum:]_])/data/'; }
 
 suite() {  # suite <roamd.sh> <shell> [quiet] -> 0 all ok, 1 a case failed, 2 the harness could not run
-  local f="$1" SH="$2" quiet="${3:-}" p=0 x=0 QN IN RI R n v NPMSG PF NOID=0 WRONGSH=0 HARN HARNN HARN1
+  local f="$1" SH="$2" quiet="${3:-}" p=0 x=0 QN KID IEL ACF IN RI R n v NPMSG PF NOID=0 WRONGSH=0 HARN HARNN HARN1
   say() { [ -n "$quiet" ] || printf '%s\n' "$1"; }
   chk() {
     local l="$1"; shift
@@ -90,13 +100,20 @@ suite() {  # suite <roamd.sh> <shell> [quiet] -> 0 all ok, 1 a case failed, 2 th
 
   QN=$(fn_of "$f" qn)
   IN=$(arm_of "$f" in)
+  IEL=$(fn_of "$f" in_lanes_early)   # NWP-20261211-04: the vault restore's elif starts lanes M and K in it
+  [ -n "$IEL" ] || IEL='in_lanes_early() { return 0; }'   # a roamd before NWP-20261211-04: the arm never calls it
+  KID=$(fn_of "$f" ks_in_dir)   # NWP-20261211-04: the failed vault's arm removes keystore-in/<uid>.pre
+  [ -n "$KID" ] || { echo "EXTRACTION FAILED: function ks_in_dir not found in $f" >&2; return 2; }
+  ACF=$(fn_of "$f" acct_fetch)   # NWP-20261122-21: lane S runs it beside the vault restore
+  [ -n "$ACF" ] || { echo "EXTRACTION FAILED: function acct_fetch not found in $f" >&2; return 2; }
   [ -n "$QN" ] || { echo "EXTRACTION FAILED: function qn not found in $f" >&2; return 2; }
   case "$IN" in *'echo "NEEDKEY" > "$RES"'*'echo "BLANK" > "$RES"'*'headblobs'*) ;; *) echo "EXTRACTION FAILED: the in arm in $f" >&2; return 2 ;; esac
   case "$IN" in *'$STATE/restore-receipts"'*) ;; *) echo "EXTRACTION FAILED: the restore-receipts reset in $f" >&2; return 2 ;; esac
-  RI=$(reroot "$IN")
+  RI=$(reroot "$IN"); IEL=$(reroot "$IEL"); ACF=$(reroot "$ACF")
   n=$(printf '%s\n' "$RI" | grep -o '\$ROOT/data/' | grep -c .)
   [ "$n" -ge 5 ] || { echo "RE-ROOT FAILED: the in arm has $n rewritten paths, want >= 5" >&2; return 2; }
-  n=$(nleft "$RI")
+  case "$ACF" in *'"$ROOT/data/nowhere/acct-hold-'*) ;; *) echo "RE-ROOT FAILED: acct_fetch's hold path" >&2; return 2 ;; esac
+  n=$(nleft "$RI$IEL$ACF")
   [ "$n" = 0 ] || { echo "RE-ROOT INCOMPLETE: the in arm keeps $n absolute /data path(s) in live code" >&2; return 2; }
 
   HARN=""; HARNN=0; HARN1=""
@@ -126,9 +143,40 @@ suite() {  # suite <roamd.sh> <shell> [quiet] -> 0 all ok, 1 a case failed, 2 th
       printf 'set -u\n'
       printf 'ROOT=%s; uid=11; SIM_MODE=%s; op=in; name=prof; pass=pw; keymode=%s; srcunit=""; sesec=""\n' \
         "$(sq "$2")" "$(sq "$3")" "$(sq "$km")"
-      printf 'HEX=%s; NOPARK=%s; KEEPPARK=%s\n' "$(sq "$HEX")" "$(sq "${NOPARK:-}")" "$(sq "${KEEPPARK:-}")"
+      printf 'HEX=%s; NOPARK=%s; KEEPPARK=%s; SIMLANES=%s\n' "$(sq "$HEX")" "$(sq "${NOPARK:-}")" "$(sq "${KEEPPARK:-}")" "$(sq "${SIMLANES:-}")"
       cat <<'STUB'
 LOG="$ROOT/roam.log"; RES="$ROOT/res"; STATE="$ROOT/state"; USERDIR="$ROOT/data/user/$uid"; AGENT=agent_sim
+KS_IN="$ROOT/data/nowhere/keystore-in"
+# simwait <file>: up to 4 s for the file to exist, on REAL sleeps (`command sleep`: the arm's sleep is stubbed)
+simwait() { _simw=0; while [ ! -e "$1" ]; do [ "$_simw" -ge 200 ] && return 1; command sleep 0.02; _simw=$((_simw+1)); done; return 0; }
+# NWP-20261122-21: the #de restore of lane D. It records its pid, waits for NOWHERE_KEEP_WAIT as the real one waits
+# before it reads the keep list, and on TERM takes 0.3 s to end; sim/de.ended is written only once it has ended.
+sim_de() {
+  sh -c 'echo $PPID' > "$ROOT/sim/de.pid"
+  trap 'command sleep 0.3; : > "$ROOT/sim/de.ended"; exit 143' TERM
+  : > "$ROOT/sim/de.started"
+  # SIMLANES=sonly: this #de restore fails at once (rc 1), so lane S alone is in flight when the vault fails
+  if [ "$SIMLANES" = sonly ]; then : > "$ROOT/sim/de.ended"; return 1; fi
+  if [ -n "${NOWHERE_KEEP_WAIT:-}" ] && ! simwait "$NOWHERE_KEEP_WAIT"; then
+    echo "de keep-wait TIMEOUT" >> "$ROOT/sim/calls"; : > "$ROOT/sim/de.ended"; return 1
+  fi
+  echo "de keep-wait ended" >> "$ROOT/sim/calls"
+  : > "$ROOT/sim/de.ended"; return 0
+}
+# the #sys restore of lane S (acct_fetch's agent call): it stages the hold at once and stays in flight until the vault
+# restore has ended; on TERM it takes 0.3 s and writes into the hold once more before it ends, as an agent finishing a
+# write would, so only a failure arm that WAITS for lane S before its hold removal leaves no hold
+sim_sys() {
+  _simh=$5
+  sh -c 'echo $PPID' > "$ROOT/sim/sys.pid"
+  trap 'command sleep 0.3; mkdir -p "$_simh/ce"; echo late > "$_simh/ce/late"; : > "$ROOT/sim/sys.ended"; exit 143' TERM
+  mkdir -p "$_simh/ce"; echo rows > "$_simh/ce/accounts_ce.db"
+  : > "$ROOT/sim/sys.started"
+  # SIMLANES=donly: this #sys restore has ended before the vault fails, so lane D alone is in flight then
+  if [ "$SIMLANES" = donly ]; then : > "$ROOT/sim/sys.ended"; return 0; fi
+  if ! simwait "$ROOT/sim/vault.done"; then : > "$ROOT/sim/sys.ended"; return 1; fi
+  : > "$ROOT/sim/sys.ended"; return 0
+}
 agent_sim() {
   case "$1" in
     fido2-is-enrolled)
@@ -140,14 +188,28 @@ agent_sim() {
       esac ;;
     fido2-hmac) printf '%s\n' "$HEX"; printf '%s' P > "$5/.fido2slots.pre" ;;
     restore)
+      echo "restore $3" >> "$ROOT/sim/calls"
+      case "$3" in
+        'prof#de') sim_de "$@"; return ;;
+        'prof#sys') sim_sys "$@"; return ;;
+      esac
       if [ ! -e "$ROOT/sim/first" ]; then
         { [ -e "$STATE/restore-receipts" ] && echo receipts; [ -e "$STATE/media.restore-ok" ] && echo mediaok; true; } > "$ROOT/sim/first"
         [ -s "$ROOT/sim/first" ] || echo none > "$ROOT/sim/first"
+      fi
+      # NWP-20261122-21: the vault restore ends only once lanes S and (with a DE dir) D have their agents in flight
+      if [ "$3" = prof ]; then
+        for _simd in "$STATE"/in-lanes.*; do
+          [ -d "$_simd" ] || continue
+          simwait "$ROOT/sim/sys.started" || echo "vault: lane S never started" >> "$ROOT/sim/calls"
+          if [ -d "$ROOT/data/user_de/$uid" ]; then simwait "$ROOT/sim/de.started" || echo "vault: lane D never started" >> "$ROOT/sim/calls"; fi
+        done
       fi
       case "$SIM_MODE" in
         blank|twofablank) mkdir -p "$STATE/restore-receipts"; echo x > "$STATE/restore-receipts/roster.x"; return 1 ;;
         blanknet) mkdir -p "$STATE/restore-receipts"; echo x > "$STATE/restore-receipts/roster.x"; return 5 ;;
       esac
+      [ "$3" = prof ] && : > "$ROOT/sim/vault.done"
       return 0 ;;
     *) return 1 ;;
   esac
@@ -179,7 +241,7 @@ if [ -n "$KEEPPARK" ]; then
 fi
 bt_reset() { BT_RESTORED=0; return 0; }
 STUB
-      printf '%s\n' "$QN"
+      printf '%s\n' "$QN" "$KID" "$ACF" "$IEL"
       printf 'case "$op" in\n%s\nesac\n' "$RI"
     } > "$1"
   }
@@ -199,9 +261,11 @@ STUB
     harness_check "$1"
     idcheck "$1"
   }
-  mkroot() {  # mkroot [bare]: bare plants none of the per-login entries
+  mkroot() {  # mkroot [bare|de]: bare plants none of the per-login entries; de adds the DE dir, so lane D runs
     R=$(mktemp -d -p "$W")
     mkdir -p "$R/sim" "$R/state" "$R/data/nowhere" "$R/data/user/11"
+    : > "$R/sim/calls"
+    [ "${1:-}" != de ] || mkdir -p "$R/data/user_de/11"
     [ "${1:-}" != bare ] || return 0
     mkdir -p "$R/state/restore-receipts"
     echo r > "$R/state/restore-receipts/f"
@@ -295,6 +359,7 @@ STUB
   chk "C3 .fido2slots.pre (attempt-scoped) was consumed as today" absent "$S/.fido2slots.pre"
   chk "C3 ORDER: the first restore saw neither restore-receipts nor media.restore-ok" eqv "$(cat "$R/sim/first" 2>/dev/null)" none
   chk "C3 the media daemon was never stopped" absent "$R/sim/stopmd"
+  chk "C3 no acct-hold-11 is left (lane S staged one beside the vault, NWP-20261122-21)" absent "$R/data/nowhere/acct-hold-11"
   command rm -rf "$R"
 
   say ""
@@ -306,6 +371,7 @@ STUB
   chk "C4 no park is left" nopark "$S"
   chk "C4 .fido2slots.pre was consumed as today" absent "$S/.fido2slots.pre"
   chk "C4 the media daemon was never stopped" absent "$R/sim/stopmd"
+  chk "C4 no acct-hold-11 is left (lane S staged one beside the vault, NWP-20261122-21)" absent "$R/data/nowhere/acct-hold-11"
   command rm -rf "$R"
 
   say ""
@@ -442,6 +508,88 @@ STUB
   chk "NP5 the missing park is logged" has_log "$R/roam.log" "$NPMSG"
   command rm -rf "$R"
 
+  # NWP-20261122-21: lanes D and S. pgone <pid file>: the pid it holds is no longer a process
+  pgone() { local q; q=$(cat "$1" 2>/dev/null); [ -n "$q" ] && ! kill -0 "$q" 2>/dev/null; }
+  # lanes_stopped <case>: both lanes' agents ran beside the vault and had ENDED when the reply was written (the
+  # runner has returned); then, 0.5 s on, when a lane left running would have written into the hold again, neither
+  # agent is a live process and no hold or lane dir is left
+  lanes_stopped() {
+    chk "$1 lanes D and S each asked the agent for their restore once" eval '[ "$(grep -cxF "restore prof#de" "$R/sim/calls")" = 1 ] && [ "$(grep -cxF "restore prof#sys" "$R/sim/calls")" = 1 ]'
+    chk "$1 both lanes' agents were in flight beside the vault" eval '! grep -q "never started" "$R/sim/calls"'
+    chk "$1 lane D's agent had ended when the arm returned (the failure arm waited for it)" eval '[ -e "$R/sim/de.ended" ]'
+    chk "$1 lane S's agent had ended when the arm returned (the failure arm waited for it)" eval '[ -e "$R/sim/sys.ended" ]'
+    command sleep 0.5
+    chk "$1 neither lane's agent is still running" eval 'pgone "$R/sim/de.pid" && pgone "$R/sim/sys.pid"'
+    chk "$1 no acct-hold-11 is left (lane S staged one)" absent "$R/data/nowhere/acct-hold-11"
+    chk "$1 no lane dir is left" eval '[ -z "$(ls -A "$R/state" | grep "^in-lanes")" ]'
+  }
+
+  say ""
+  say "== L1: a failed CE restore with lanes D and S in flight is still a no-op on the live session (NWP-20261122-21) =="
+  mkroot de; S="$R/state"
+  run_in "$R" blank
+  chk "L1 the reply is BLANK" eqv "$(cat "$R/res" 2>/dev/null)" BLANK
+  chk "L1 the six parked entries hold their planted values (receipts: exactly f)" six_held "$S"
+  chk "L1 no park is left" nopark "$S"
+  chk "L1 the put-back is logged with 6 entries" has_log "$R/roam.log" "did not land -- per-login state put back (6 entries)"
+  chk "L1 the media daemon was never stopped" absent "$R/sim/stopmd"
+  chk "L1 #de never got past its keep wait (no keep-ready on a failed vault)" eval '! grep -q "^de keep-wait" "$R/sim/calls"'
+  lanes_stopped L1
+  command rm -rf "$R"
+
+  say ""
+  say "== L2: the same with a CE restore that cannot reach the store (BLANK NET) =="
+  mkroot de; S="$R/state"
+  run_in "$R" blanknet
+  chk "L2 the reply is BLANK NET" eqv "$(cat "$R/res" 2>/dev/null)" "BLANK NET"
+  chk "L2 the six parked entries hold their planted values (receipts: exactly f)" six_held "$S"
+  chk "L2 no park is left" nopark "$S"
+  chk "L2 the media daemon was never stopped" absent "$R/sim/stopmd"
+  lanes_stopped L2
+  command rm -rf "$R"
+
+  # L5, L6: one lane in flight at a time. Both lanes are TERMed at once, so with both in flight the wait for either one
+  # also covers the other's 0.3 s, and dropping one lane's wait shows nowhere; with one lane left, only its own wait can.
+  say ""
+  say "== L5: a failed CE restore with lane D alone still in flight (lane S already ended) =="
+  mkroot de; S="$R/state"
+  SIMLANES=donly run_in "$R" blank
+  chk "L5 the reply is BLANK" eqv "$(cat "$R/res" 2>/dev/null)" BLANK
+  chk "L5 the six parked entries hold their planted values (receipts: exactly f)" six_held "$S"
+  lanes_stopped L5
+  command rm -rf "$R"
+
+  say ""
+  say "== L6: a failed CE restore with lane S alone still in flight (lane D already ended) =="
+  mkroot de; S="$R/state"
+  SIMLANES=sonly run_in "$R" blank
+  chk "L6 the reply is BLANK" eqv "$(cat "$R/res" 2>/dev/null)" BLANK
+  chk "L6 the six parked entries hold their planted values (receipts: exactly f)" six_held "$S"
+  lanes_stopped L6
+  command rm -rf "$R"
+
+  say ""
+  say "== L3: a refused (NEEDKEY) login with a DE dir starts no lane and stages no hold =="
+  mkroot de; S="$R/state"
+  run_in "$R" needkey
+  chk "L3 the reply is NEEDKEY" eqv "$(cat "$R/res" 2>/dev/null)" NEEDKEY
+  chk "L3 every planted entry holds its value" untouched_six "$S"
+  chk "L3 the agent was asked for no restore at all" eqv "$(grep -c '^restore ' "$R/sim/calls")" 0
+  chk "L3 no acct-hold-11 and no lane dir" eval 'absent "$R/data/nowhere/acct-hold-11" && [ -z "$(ls -A "$S" | grep "^in-lanes")" ]'
+  command rm -rf "$R"
+
+  say ""
+  say "== L4: control -- a landed login with a DE dir: #de answers after the vault's keep-ready, the hold stays =="
+  mkroot de; S="$R/state"
+  run_in "$R" ok
+  chk "L4 the reply is OK 11" eqv "$(cat "$R/res" 2>/dev/null)" "OK 11"
+  chk "L4 lanes D and S each ran once, beside the vault" eval '[ "$(grep -cxF "restore prof#de" "$R/sim/calls")" = 1 ] && [ "$(grep -cxF "restore prof#sys" "$R/sim/calls")" = 1 ] && ! grep -q "never started" "$R/sim/calls"'
+  chk "L4 #de waited for the keep-ready file, which came" eval 'grep -qxF "de keep-wait ended" "$R/sim/calls" && ! grep -q "keep-wait TIMEOUT" "$R/sim/calls"'
+  chk "L4 the hold lane S staged is left for acct_restore and acct_reload" holds "$R/data/nowhere/acct-hold-11/ce/accounts_ce.db" rows
+  chk "L4 no TERMed write reached it" absent "$R/data/nowhere/acct-hold-11/ce/late"
+  chk "L4 the media daemon was stopped once, after the CE restore and before the reply" holds "$R/sim/stopmd" "restored unreplied"
+  command rm -rf "$R"
+
   say ""
   chk "the harness ran clean (no undefined function, unbound variable or parse error)" eqv "$HARN" ""
   if [ "$NOID" = 1 ]; then echo "HARNESS ERROR: a runner left no identity: $SH did not launch it" >&2; return 2; fi
@@ -472,7 +620,7 @@ L_RR='      [ -e "$STATE/restore-receipts" ] && mv "$STATE/restore-receipts" "$P
 L_RF='      for _pn in media.restore-ok .btlogoff .had_account; do [ -e "$STATE/$_pn" ] && mv "$STATE/$_pn" "$PARK/" 2>> "$LOG"; done'
 L_SL='    [ -e "$STATE/.fido2slots" ] && mv "$STATE/.fido2slots" "$PARK/" 2>> "$LOG"'
 L_IF='    if [ -z "$_probe" ] && { [ "$fido2_needed" = 0 ] || [ -n "$fresh_hmac" ]; }; then'
-L_CE='    elif od_shipped_prep && NOWHERE_PARK_KEEP="$(od_park_var keep)" NOWHERE_PARK_SHIPPED="$(od_park_var shipped)" NOWHERE_UNFETCHED_LIST="$(od_park_var ce)" NOWHERE_PHASE=apps NOWHERE_CLAIMS_SEED="$STATE/claims.seed" NOWHERE_SE_SECRET="$(pwv "$_se_v")" NOWHERE_FIDO2_HMAC="$(pwv "$_fh_v")" "$AGENT" restore s3 "$name" "$(pw "$pass")" "$USERDIR" >> "$LOG" 2>&1; then'
+L_CE='    elif in_lanes_early && od_shipped_prep && _tv=$(_ms) && NOWHERE_RESTORE_OWNER=pkgdirs NOWHERE_RESTORE_OWNED="${_inkr:+$_inlanes/ce-owned}" NOWHERE_KEEP_READY="$_inkr" NOWHERE_DOWNLOAD_WORKERS="$_invw" NOWHERE_PARK_KEEP="$(od_park_var keep)" NOWHERE_PARK_SHIPPED="$(od_park_var shipped)" NOWHERE_UNFETCHED_LIST="$(od_park_var ce)" NOWHERE_PHASE=apps NOWHERE_CLAIMS_SEED="$STATE/claims.seed" NOWHERE_SE_SECRET="$(pwv "$_se_v")" NOWHERE_FIDO2_HMAC="$(pwv "$_fh_v")" "$AGENT" restore s3 "$name" "$(pw "$pass")" "$USERDIR" >> "$LOG" 2>&1; then'
 L_PC='    case $? in'
 L_HM='      [ -e "$STATE/.fido2hmac" ] && mv "$STATE/.fido2hmac" "$PARK/" 2>> "$LOG"'
 # The line the OK arm no longer holds (NWP-20261129-17). Its anchor is L_OR; the mutant below puts it back there.
@@ -488,12 +636,15 @@ L_DL='        for _pn in restore-receipts media.restore-ok .btlogoff .had_accoun
 L_RP='      rm -rf "$PARK" 2>> "$LOG"'
 L_FN='    fido2_needed=0; _probe=""'
 # NWP-20261117-16: the media daemon stop, the line just before L_AP (checked below), and its neighbours. Since
-# NWP-20261124-05 the stop heads the landing branch, so L_AP is that branch's next line (the app-list comment).
+# NWP-20261124-05 the stop heads the landing branch; since NWP-20261211-05 L_AP is the stop's TIMING line after it.
 L_HU='    export NOWHERE_HEAL_UNTIL=$(( $(date +%s) + 2400 ))'
 L_SM='      stop_mediad   # NWP-20261117-16: a predecessor'"'"'s media daemon goes only once this sign-in has landed'
-L_AP='      # App provisioning: surface the roamed launchable-app list (the chooser sealed it into its own files'
+L_AP='      _tlog in-tail-mediad "$_tit"; _tit=$(_ms)'
 L_OR='      echo "OK $uid" > "$RES"; _inres=OK'
-for l in "$L_PK" "$L_RR" "$L_RF" "$L_SL" "$L_IF" "$L_CE" "$L_PC" "$L_HM" "$L_PF" "$L_PB" "$L_PM" "$L_MK" "$L_P1" "$L_DL" "$L_FN" "$L_HU" "$L_SM" "$L_AP" "$L_OR" '  in)'; do
+# NWP-20261122-21: the failed vault's arm waits for lanes D and S by pid, then removes what lane S staged
+L_LW='      for _lp in "$_mpid" "$_kpid" "$_dpid" "$_spid"; do   # NWP-20261122-21: lanes D and S too (D'"'"'s writes go with the user)'
+L_HF='      rm -rf "/data/nowhere/acct-hold-$uid" 2>> "$LOG"   # NWP-20261122-21: what lane S staged, account rows in cleartext'
+for l in "$L_PK" "$L_RR" "$L_RF" "$L_SL" "$L_IF" "$L_CE" "$L_PC" "$L_HM" "$L_PF" "$L_PB" "$L_PM" "$L_MK" "$L_P1" "$L_DL" "$L_FN" "$L_HU" "$L_SM" "$L_AP" "$L_OR" "$L_LW" "$L_HF" '  in)'; do
   [ "$(grep -cxF -- "$l" "$SUT")" = 1 ] || { echo "EXTRACTION FAILED: anchor line not unique in $SUT: $l" >&2; exit 2; }
 done
 [ "$(grep -cxF -- "$L_OK" "$SUT")" = 0 ] || { echo "EXTRACTION FAILED: the OK arm's park removal is back in $SUT" >&2; exit 2; }
@@ -508,7 +659,7 @@ mut() {
   t=$(mktemp -p "$W")
   awk -v PK="$L_PK" -v RR="$L_RR" -v RF="$L_RF" -v SL="$L_SL" -v IF="$L_IF" -v CE="$L_CE" -v PC="$L_PC" -v HM="$L_HM" \
       -v OK="$L_OK" -v PF="$L_PF" -v PB="$L_PB" -v PM="$L_PM" -v MK="$L_MK" -v P1="$L_P1" -v DL="$L_DL" -v RP="$L_RP" \
-      -v FN="$L_FN" -v HU="$L_HU" -v SM="$L_SM" -v AP="$L_AP" -v OR="$L_OR" "$prog" "$SUT" > "$t"
+      -v FN="$L_FN" -v HU="$L_HU" -v SM="$L_SM" -v AP="$L_AP" -v OR="$L_OR" -v LW="$L_LW" -v HF="$L_HF" "$prog" "$SUT" > "$t"
   if cmp -s "$t" "$SUT"; then echo "  FAIL  mutant did not apply: $name"; MFAIL=1; command rm -f "$t"; return; fi
   for s in $SHELLS; do
     suite "$t" "$s" quiet >/dev/null 2>&1; r=$?
@@ -568,6 +719,12 @@ mut "S3 the stop moved after the OK reply" \
   '$0==SM{next} {print} $0==OR{print SM}'
 mut "S4 the stop moved into the commit arm (a failed CE restore still stops it)" \
   '$0==SM{next} {print} $0==IF{print SM}'
+mut "L-H the failed vault's arm no longer removes the acct-hold (C3, L1 convict)" \
+  '$0==HF{next} {print}'
+mut "L-D the failed vault's arm does not wait for lane D (L5 convicts)" \
+  '$0==LW{sub(/ "\$_dpid"/,"")} {print}'
+mut "L-S the failed vault's arm does not wait for lane S (L6 convicts: the hold is written again after its removal)" \
+  '$0==LW{sub(/ "\$_spid"/,"")} {print}'
 
 # --- harness probes: transforms of THIS suite ------------------------------------------------------------------
 mtmp=$(mktemp -d -p "$W") || exit 2

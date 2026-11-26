@@ -148,7 +148,9 @@ The Desk refuses a different signature when a `.sig` file is already there. It w
   (default `/tmp/agent_host`).
 
 The Desk runs one child at a time: a preflight, a verify, a signature check or a signing session. It answers a
-second request with 409 "busy".
+second request with 409 "busy", with one exception: a signature placement waits for the signature placement before
+it, for up to `SIG_QUEUE_WAIT` (600 seconds). The page also sends the files of one drop one after another. A
+signature that arrives during a preflight, a verify or a signing session still gets 409 "busy" at once.
 
 ## Known limits
 

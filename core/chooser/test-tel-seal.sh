@@ -268,7 +268,7 @@ pin "SmsDeliverReceiver.settle" "$(body "$SD" 'static int settle(Context ctx, Te
     static int settle(Context ctx, TelArrival.Reply r, String kind, int callType, String iccid, String from,
                       boolean gateNotice, String aid) {
         if (r == null || "ERR".equals(r.kind) || "UNRESOLVED".equals(r.kind) || "FULL".equals(r.kind)) {
-            if (!TelArrival.knownPrivate(iccid) && (r == null || !"private".equals(r.vis))) postLossNotice(ctx, kind, callType, aid);
+            if (!TelArrival.knownPrivate(iccid) && (r == null || !"private".equals(r.vis))) postLossNotice(ctx, kind, callType, aid, GateLossLog.forReply(r == null ? null : r.kind));
             return r == null || "ERR".equals(r.kind) ? SEAL_FAILED : SEAL_UNKEPT;
         }
         if ("REMOVED".equals(r.kind)) return SEAL_NONE;
@@ -281,7 +281,7 @@ pin "SmsDeliverReceiver.settle" "$(body "$SD" 'static int settle(Context ctx, Te
         if (r.partial) { // Q029: kept for some owners, not every one -- the loss notice at the deadline, never the line's own
             if (r.liveUid >= 0) kickLiveTelingest(ctx, r.liveUid); // the owner in session has it
             try { Thread.sleep(holdMs(r.deadline, TelArrival.stamp())); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); }
-            if (partialLoss(r, TelArrival.knownPrivate(iccid))) postLossNotice(ctx, kind, callType, aid);
+            if (partialLoss(r, TelArrival.knownPrivate(iccid))) postLossNotice(ctx, kind, callType, aid, GateLossLog.PARTIAL);
             return SEAL_SEALED;
         }
         if (r.liveUid >= 0) { // #149 live delivery: the owner is in session, so the gate shows nothing
@@ -300,8 +300,15 @@ pin "SmsDeliverReceiver.asGate" "$(body "$SD" 'static Context asGate(Context ctx
     }
 PIN
 )"
-pin "SmsDeliverReceiver.postLossNotice" "$(body "$SD" 'static void postLossNotice(Context ctx, String kind, int callType, String aid)' '    ')" "$(cat <<'PIN'
+pin "SmsDeliverReceiver.postLossNotice (4 arguments)" "$(body "$SD" 'static void postLossNotice(Context ctx, String kind, int callType, String aid) {' '    ')" "$(cat <<'PIN'
     static void postLossNotice(Context ctx, String kind, int callType, String aid) {
+        postLossNotice(ctx, kind, callType, aid, GateLossLog.HANDOFF);
+    }
+PIN
+)"
+pin "SmsDeliverReceiver.postLossNotice" "$(body "$SD" 'static void postLossNotice(Context ctx, String kind, int callType, String aid, String reason)' '    ')" "$(cat <<'PIN'
+    static void postLossNotice(Context ctx, String kind, int callType, String aid, String reason) {
+        try { GateLossLog.note(reason, kind, System.currentTimeMillis()); } catch (Throwable ignore) {}
         try {
             final Context gate = asGate(ctx);
             android.app.NotificationManager nm = gate.getSystemService(android.app.NotificationManager.class);
@@ -312,6 +319,7 @@ pin "SmsDeliverReceiver.postLossNotice" "$(body "$SD" 'static void postLossNotic
             nx.putString("nowhere_kind", isCall ? "call" : "message");
             nx.putString("nowhere_class", "unsaved");
             if (substituteAppName(kind) != null) nx.putString(EXTRA_SUBST_APP_NAME, substituteAppName(kind)); // NWP-20261010-13
+            nx.putString("nowhere_reason", GateLossLog.reasonOf(reason)); // NWP-20261211-19: the reason class, read by GateLossLog.put
             nm.notify(TEL_LOSS_TAG, java.util.Objects.hashCode(aid), new android.app.Notification.Builder(gate, TEL_CHANNEL)
                     .setSmallIcon(isCall ? R.drawable.ic_notif_call : R.drawable.ic_notif_message).setAutoCancel(true).addExtras(nx)
                     .setContentTitle((isCall ? (callType == 1 ? "Incoming call" : "Missed call") : "New message") + " — may not have been saved").build());
@@ -324,7 +332,7 @@ PIN
 pin "SmsDeliverReceiver.postDownloadLoss" "$(body "$SD" 'static void postDownloadLoss(Context ctx, int subId, String aid)' '    ')" "$(cat <<'PIN'
     static void postDownloadLoss(Context ctx, int subId, String aid) {
         android.util.Log.w("NowhereChooser", "#150 gate MMS download failed: loss notice unless the line is known Private");
-        if (!TelArrival.knownPrivate(safe(iccidForSub(ctx, subId)))) postLossNotice(ctx, "mms", 0, aid);
+        if (!TelArrival.knownPrivate(safe(iccidForSub(ctx, subId)))) postLossNotice(ctx, "mms", 0, aid, GateLossLog.MMS_DOWNLOAD);
     }
 PIN
 )"
@@ -675,7 +683,7 @@ pin "WapPushDeliverReceiver.handleNotification" "$(body "$WP" 'private static vo
             final String t0 = txnId(nInd);
             final String aid = TelArrival.mmsId(subId, t0, loc, when); // NWP-20260930-05: a re-push has the same id
             if (subId == SubscriptionManager.INVALID_SUBSCRIPTION_ID) {
-                SmsDeliverReceiver.postLossNotice(app, "mms", 0, aid);
+                SmsDeliverReceiver.postLossNotice(app, "mms", 0, aid, GateLossLog.MMS_NO_SIM);
                 return;
             }
 
@@ -951,7 +959,7 @@ pin "ChooserActivity.telNotices" "$(body "$CA" 'private java.util.List<String[]>
                 notices.add(new String[]{noticeLabel(sbn), kind,
                         String.valueOf(Math.max(1, ex.getInt("nowhere_count", 1))), String.valueOf(isLoss),
                         (text != null && text.length() > 0) ? title + "  ·  " + text : title.toString(),
-                        String.valueOf(unbound)});
+                        String.valueOf(unbound), String.valueOf(sbn.getPostTime()), sbn.getKey()});
             }
             return notices;
         } catch (Throwable t) {
@@ -960,10 +968,18 @@ pin "ChooserActivity.telNotices" "$(body "$CA" 'private java.util.List<String[]>
     }
 PIN
 )"
-pin "ChooserActivity.telNoticeSummary" "$(body "$CA" 'private String telNoticeSummary(java.util.Set<String> skip)' '    ')" "$(cat <<'PIN'
-    private String telNoticeSummary(java.util.Set<String> skip) {
-        java.util.List<String[]> n = telNotices(skip);
-        return n == null ? null : summarize(n);
+pin "ChooserActivity.rebuildNoticeBanner" "$(body "$CA" 'private void rebuildNoticeBanner(java.util.Set<String> gone)' '    ')" "$(cat <<'PIN'
+    private void rebuildNoticeBanner(java.util.Set<String> gone) {
+        final java.util.List<String[]> left = telNotices(gone);
+        final String summary = left == null ? null : summarize(left);
+        final java.util.Set<String> keys = LossNoticeStamp.dismissKeys(left);
+        final long now = System.currentTimeMillis();
+        runOnUiThread(() -> {
+            if (coverShown || sOwnerSession || summary == null) { noticeBanner.setVisibility(View.GONE); lossDismiss.setVisibility(View.GONE); return; }
+            noticeBanner.setText(LossNoticeStamp.bannerText(summary, left, now, java.util.TimeZone.getDefault(), java.util.Locale.getDefault(), android.text.format.DateFormat.is24HourFormat(this)));
+            noticeBanner.setVisibility(View.VISIBLE);
+            bindLossDismiss(keys);
+        });
     }
 PIN
 )"
@@ -985,13 +1001,8 @@ pin "ChooserActivity.cancelTelNotices" "$(body "$CA" 'private void cancelTelNoti
             }
         } catch (Throwable ignore) {}
         if (noticeBanner == null) return;
-        if (labels == null) { runOnUiThread(() -> noticeBanner.setVisibility(View.GONE)); return; }
-        final String summary = telNoticeSummary(gone); // a cancel lands asynchronously: skip what was just cancelled
-        runOnUiThread(() -> {
-            if (coverShown || sOwnerSession || summary == null) { noticeBanner.setVisibility(View.GONE); return; }
-            noticeBanner.setText(summary);
-            noticeBanner.setVisibility(View.VISIBLE);
-        });
+        if (labels == null) { runOnUiThread(() -> { noticeBanner.setVisibility(View.GONE); lossDismiss.setVisibility(View.GONE); }); return; }
+        rebuildNoticeBanner(gone); // a cancel lands asynchronously: skip what was just cancelled
     }
 PIN
 )"
@@ -1016,7 +1027,7 @@ lpin "LOSS_ANNOUNCED" "$SD" '    private static final java.util.Set<String> LOSS
 R=$(body "$SD" '@Override public void onReceive(Context ctx, Intent intent)' '    ')
 S=$(body "$SD" 'static int sealAndNotify(Context ctx, String kind, int subId, String iccid, String from, long when, String body,' '    ')
 ST=$(body "$SD" 'static int settle(Context ctx, TelArrival.Reply r, String kind, int callType, String iccid, String from,' '    ')
-L=$(body "$SD" 'static void postLossNotice(Context ctx, String kind, int callType, String aid)' '    ')
+L=$(body "$SD" 'static void postLossNotice(Context ctx, String kind, int callType, String aid, String reason)' '    ')
 M=$(body "$SD" 'static int sealMmsAndNotify(Context ctx, int subId, String from, long when, String subject,' '    ')
 U=$(body "$TA" 'static Reply untilAnswered(String req, int timeoutMs, long deadline, String iccid)' '    ')
 SI=$(body "$TA" 'static int subIdOr(Context ctx, Intent intent, int named)' '    ')
@@ -1058,7 +1069,7 @@ if [ "$(count "$ST" 'return SEAL_SEALED;')" = 3 ] && ! has "$ST" 'count'; then o
 if ! has "$(body "$TA" 'static Reply parse(String line)' '    ')" 'f[3]'; then ok "the OK count field (f[3]) is never parsed, so no code can read an OK by its count"; else no "the OK count field is parsed -- an OK ... 0 could then be read as nothing kept"; fi
 if has "$ST" 'return r == null || "ERR".equals(r.kind) ? SEAL_FAILED : SEAL_UNKEPT;'; then ok "UNRESOLVED and FULL are answered, not failed; only ERR or no answer is"; else no "an UNRESOLVED or FULL reads as a failure -- an MMS would be downloaded again for the same answer"; fi
 if has "$ST" 'postMessageNotice(asGate(ctx), UNBOUND_LINE, kind, callType, gateNotice && "number".equals(r.vis) ? from : null);'; then ok "the unassigned-SIM notice goes to user 0, with the number only when the reply says number"; else no "the unassigned-SIM notice is not posted in user 0, or its number does not follow the reply and gateNotice"; fi
-if has "$ST" 'if (!TelArrival.knownPrivate(iccid) && (r == null || !"private".equals(r.vis))) postLossNotice(ctx, kind, callType, aid);'; then ok "an arrival not kept leaves the loss notice unless its line is known to be Private"; else no "an arrival not kept leaves no trace, or ignores a Private line"; fi
+if has "$ST" 'if (!TelArrival.knownPrivate(iccid) && (r == null || !"private".equals(r.vis))) postLossNotice(ctx, kind, callType, aid, GateLossLog.forReply(r == null ? null : r.kind));'; then ok "an arrival not kept leaves the loss notice unless its line is known to be Private"; else no "an arrival not kept leaves no trace, or ignores a Private line"; fi
 if has "$ST" 'if ("REMOVED".equals(r.kind)) return SEAL_NONE;'; then ok "REMOVED leaves nothing: the unassign deleted its records and notices"; else no "REMOVED is announced"; fi
 if has "$ST" 'if (gateNotice && !"private".equals(r.vis)) postMessageNotice(ctx, r.label, kind, callType, "number".equals(r.vis) ? from : null);' && [ "$(code "$ST" | grep -F 'gateNotice' | grep -cvF 'boolean gateNotice, String aid) {')" = 2 ] && [ "$(code "$ST" | grep -cE '^[[:space:]]*postMessageNotice\(asGate\(ctx\), UNBOUND_LINE, ')" = 1 ]; then ok "gateNotice governs the labelled notice and the unassigned notice's number, never the unassigned notice itself"; else no "gateNotice governs a notice with no label -- a stranger-session call would leave no trace"; fi
 
@@ -1079,7 +1090,7 @@ for f in "$SD" "$IC" "$CC" "$WP" "$MD" "$TA" "$RC"; do
 done
 if has "$SI" 'if (named != SubscriptionManager.INVALID_SUBSCRIPTION_ID) return named;' && has "$SI" 'int slot = intent.getIntExtra(SubscriptionManager.EXTRA_SLOT_INDEX, -1);' && has "$SI" 'SubscriptionInfo si = sm == null ? null : sm.getActiveSubscriptionInfoForSimSlotIndex(slot);' && has "$SI" 'if (si != null) return si.getSubscriptionId();' && ! has "$SI" 'getActiveSubscriptionInfoList'; then ok "an arrival's SIM is the one named, else its slot's, else unidentified"; else no "an arrival's SIM is guessed"; fi
 if has "$R" 'final int subId = TelArrival.subIdOr(ctx, intent, intent.getIntExtra("subscription", SubscriptionManager.INVALID_SUBSCRIPTION_ID));' && has "$WR" 'final int subId = TelArrival.subIdOr(ctx, intent, intent.getIntExtra("subscription",'; then ok "a text's and a WAP push's SIM both go through subIdOr"; else no "a text's or a WAP push's SIM is only what the intent names -- one whose subscription came up late is unidentified"; fi
-if has "$WH" 'if (subId == SubscriptionManager.INVALID_SUBSCRIPTION_ID) {' && has "$WH" 'SmsDeliverReceiver.postLossNotice(app, "mms", 0, aid);'; then ok "an MMS whose SIM is not identified leaves the loss notice and is not downloaded on subscription -1"; else no "an MMS whose SIM is not identified is downloaded on subscription -1, or dropped with no trace"; fi
+if has "$WH" 'if (subId == SubscriptionManager.INVALID_SUBSCRIPTION_ID) {' && has "$WH" 'SmsDeliverReceiver.postLossNotice(app, "mms", 0, aid, GateLossLog.MMS_NO_SIM);'; then ok "an MMS whose SIM is not identified leaves the loss notice and is not downloaded on subscription -1"; else no "an MMS whose SIM is not identified is downloaded on subscription -1, or dropped with no trace"; fi
 
 echo
 echo "== the calls: the scrub does not wait, and a rejected call is sealed in user 0 =="
@@ -1104,7 +1115,7 @@ if has "$SDn" 'return outcome != SmsDeliverReceiver.SEAL_FAILED;' && has "$MR" '
 echo
 echo "== a failed download leaves the loss notice, once per failure (docs/product-decisions.md 2026-11-05, #14) =="
 LP='SmsDeliverReceiver.postDownloadLoss(app, subId, aid);'
-if has "$PL" 'if (!TelArrival.knownPrivate(safe(iccidForSub(ctx, subId)))) postLossNotice(ctx, "mms", 0, aid);' && [ "$(count "$PL" 'postLossNotice(')" = 1 ]; then ok "a failed download posts the 2026-09-30 notice, unless the line is known Private"; else no "a failed download's notice ignores the Private rule, a Private line would show one"; fi
+if has "$PL" 'if (!TelArrival.knownPrivate(safe(iccidForSub(ctx, subId)))) postLossNotice(ctx, "mms", 0, aid, GateLossLog.MMS_DOWNLOAD);' && [ "$(count "$PL" 'postLossNotice(')" = 1 ]; then ok "a failed download posts the 2026-09-30 notice, unless the line is known Private"; else no "a failed download's notice ignores the Private rule, a Private line would show one"; fi
 if [ "$(count "$PL" 'android.util.Log.')" = 1 ] && [ "$(code "$PL" | grep -F 'android.util.Log.' | grep -cF '+')" = 0 ]; then ok "its one log line is fixed text: no number and no id"; else no "its log line is missing or carries a value"; fi
 kc=$(line "$WH" 'catch (Throwable kick)'); kf=$(line "$WH" 'finishDownload(app, fName, fUri, subId);'); kr=$(line "$WH" 'releaseTxn(txn);'); kp=$(line "$WH" "$LP"); kt=$(line "$WH" 'throw kick;')
 if [ "$(count "$WH" "$LP")" = 1 ] && [ "$kc" -gt 0 ] && [ "$kc" -lt "$kf" ] && [ "$kf" -lt "$kr" ] && [ "$kr" -lt "$kp" ] && [ "$kp" -lt "$kt" ]; then ok "a failed kick posts it once, after the cleanup and before the rethrow"; else no "a failed kick leaves no trace, or posts outside its catch"; fi
@@ -1195,11 +1206,11 @@ if [ "$MUTATE" = yes ]; then
   # each reply's meaning
   mutate "OK read by its count"                             SmsDeliverReceiver.java '/^        \/\/ Private (owner opted out) OR gateNotice=false/{n;n;s/return SEAL_SEALED;/return r.label.isEmpty() ? SEAL_NONE : SEAL_SEALED;/}'
   mutate "the OK count field parsed"                        TelArrival.java 's/r.vis = f.length > 1 ? f\[1\] : "open";/r.vis = f.length > 3 ? f[3] : f.length > 1 ? f[1] : "open";/'
-  mutate "an unidentified MMS dropped with no notice"       WapPushDeliverReceiver.java 's/                SmsDeliverReceiver.postLossNotice(app, "mms", 0, aid);//'
+  mutate "an unidentified MMS dropped with no notice"       WapPushDeliverReceiver.java 's/                SmsDeliverReceiver.postLossNotice(app, "mms", 0, aid, GateLossLog.MMS_NO_SIM);//'
   mutate "an unidentified MMS downloaded on subscription -1" WapPushDeliverReceiver.java 's/if (subId == SubscriptionManager.INVALID_SUBSCRIPTION_ID) {/if (false) {/'
   mutate "an UNRESOLVED read as a failure"                  SmsDeliverReceiver.java 's/return r == null || "ERR".equals(r.kind) ? SEAL_FAILED : SEAL_UNKEPT;/return SEAL_FAILED;/'
   mutate "the unassigned-SIM notice in the caller's user"   SmsDeliverReceiver.java 's/postMessageNotice(asGate(ctx), UNBOUND_LINE, kind, callType, gateNotice/postMessageNotice(ctx, UNBOUND_LINE, kind, callType, gateNotice/'
-  mutate "an unkept arrival leaves no trace"                SmsDeliverReceiver.java 's/(r == null || !"private".equals(r.vis))) postLossNotice(ctx, kind, callType, aid);/(r == null || !"private".equals(r.vis))) { }/'
+  mutate "an unkept arrival leaves no trace"                SmsDeliverReceiver.java 's/(r == null || !"private".equals(r.vis))) postLossNotice(ctx, kind, callType, aid, GateLossLog.forReply(r == null ? null : r.kind));/(r == null || !"private".equals(r.vis))) { }/'
   mutate "a Private line announced"                         SmsDeliverReceiver.java 's/if (!TelArrival.knownPrivate(iccid) \&\& (r == null || !"private".equals(r.vis))) postLossNotice/if (true) postLossNotice/'
   mutate "REMOVED announced"                                SmsDeliverReceiver.java 's/if ("REMOVED".equals(r.kind)) return SEAL_NONE;/if ("REMOVED".equals(r.kind)) { postLossNotice(ctx, kind, callType, aid); return SEAL_NONE; }/'
   mutate "gateNotice silences the unassigned-SIM notice"    SmsDeliverReceiver.java 's/            postMessageNotice(asGate(ctx), UNBOUND_LINE, kind, callType, gateNotice/            if (gateNotice) postMessageNotice(asGate(ctx), UNBOUND_LINE, kind, callType, gateNotice/'
@@ -1244,7 +1255,7 @@ if [ "$MUTATE" = yes ]; then
   mutate "X1 a failed kick posts nothing"                   WapPushDeliverReceiver.java '/catch (Throwable kick)/,/throw kick;/{/SmsDeliverReceiver.postDownloadLoss(app, subId, aid);/d}'
   mutate "X2 a timeout posts nothing"                       WapPushDeliverReceiver.java '/private static void armDownloadTimeout(/,/^    }$/{/SmsDeliverReceiver.postDownloadLoss(app, subId, aid);/d}'
   mutate "X3 a failed callback posts nothing"               MmsDownloadedReceiver.java '/if (!delivered \&\& !sealStarted.get()) SmsDeliverReceiver.postDownloadLoss(app, subId, aid);/d'
-  mutate "X4 the Private rule dropped"                      SmsDeliverReceiver.java 's/if (!TelArrival.knownPrivate(safe(iccidForSub(ctx, subId)))) postLossNotice(ctx, "mms", 0, aid);/postLossNotice(ctx, "mms", 0, aid);/'
+  mutate "X4 the Private rule dropped"                      SmsDeliverReceiver.java 's/if (!TelArrival.knownPrivate(safe(iccidForSub(ctx, subId)))) postLossNotice(ctx, "mms", 0, aid, GateLossLog.MMS_DOWNLOAD);/postLossNotice(ctx, "mms", 0, aid, GateLossLog.MMS_DOWNLOAD);/'
   mutate "X5 a started seal posts a second notice"          MmsDownloadedReceiver.java 's/if (!delivered \&\& !sealStarted.get()) SmsDeliverReceiver/if (!delivered) SmsDeliverReceiver/'
   mutate "X6 the timeout posts outside its test"            WapPushDeliverReceiver.java '/private static void armDownloadTimeout(/,/^    }$/{/SmsDeliverReceiver.postDownloadLoss(app, subId, aid);/{N;s/^\([^\n]*\)\n\([^\n]*\)$/\2\n            SmsDeliverReceiver.postDownloadLoss(app, subId, aid);/}}'
   mutate "X7 the flag set at the top of the method"         MmsDownloadedReceiver.java '/^        sealStarted.set(true);$/d; /AtomicBoolean sealStarted) throws Exception {$/a\        sealStarted.set(true);'

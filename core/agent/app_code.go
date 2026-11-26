@@ -63,6 +63,38 @@ func restoreAppCode(base, scope, pass, pkg, destDir string) (int, error) {
 	if !ok {
 		return 0, fmt.Errorf("no app-code scope %q (nothing sealed or wrong pass)", scope)
 	}
+	// The resume predicate is judged on the PARENT .appcode dir, before the package dir is added below: the
+	// restore-app verb points chunkCacheDir at appFetchResumeDir(<.appcode>) (NWP-20261210-10).
+	return restoreAppSet(base, key, manifestBlob, scope, pkg, filepath.Join(destDir, pkg), appFetchOpts{
+		cacheDir:  chunkCacheDir,
+		resumeDir: chunkCacheDir == appFetchResumeDir(destDir),
+		cancelled: odCancelRequested,
+		onProg:    writeProg,
+	})
+}
+
+// appFetchOpts is how one caller of restoreAppSet fetches (NWP-20261214-01). restoreAppCode (the restore-app verb, in
+// the worker) and prefetchAppSet (the login daemon) differ only in these.
+type appFetchOpts struct {
+	// cacheDir is the sealed-chunk cache every chunk goes through ("" = none). Pruning and the removal of a landed
+	// set's chunks use it, never the process-global chunkCacheDir.
+	cacheDir string
+	// resumeDir says cacheDir is a resume dir this fetch owns (NWP-20261210-10): it is pruned to the scope's
+	// on-demand chunks before the fetch and loses this set's chunks once the set lands. A shared cache
+	// (NOWHERE_CHUNK_CACHE) is false: it keeps every chunk.
+	resumeDir bool
+	// cancelled is asked before the caps, before each chunk and before the set is called done (Q116). Nil never
+	// cancels.
+	cancelled func() bool
+	// onProg receives the bytes done and the set's total bytes. Nil reports nothing.
+	onProg func(done, total int)
+}
+
+// restoreAppSet is restoreAppCode's fetch body (NWP-20261214-01): it writes pkg's on-demand APK files from the opened
+// #apps manifest (key, manifestBlob) DIRECTLY into destDir (destDir/<basename>.apk), and returns the number written.
+// restoreAppCode passes .appcode/<pkg>; prefetchAppSet passes its <pkg>.part stage. An error leaves any partial output
+// for the caller to discard.
+func restoreAppSet(base string, key, manifestBlob []byte, scope, pkg, destDir string, o appFetchOpts) (int, error) {
 	pt := unseal(key, manifestBlob)
 	if len(pt) < len(cdcMagic) || string(pt[:len(cdcMagic)]) != string(cdcMagic) {
 		return 0, fmt.Errorf("app-code scope %q is not a CDC manifest", scope)
@@ -83,7 +115,7 @@ func restoreAppCode(base, scope, pass, pkg, destDir string) (int, error) {
 	if len(rels) == 0 {
 		return 0, fmt.Errorf("no on-demand APK bytes for %q in scope %q", pkg, scope)
 	}
-	resumeDir := chunkCacheDir == appFetchResumeDir(destDir)
+	resumeDir, cacheDir := o.resumeDir && o.cacheDir != "", o.cacheDir
 	if resumeDir {
 		keep := make(map[string]bool)
 		for _, d := range m.Deferred {
@@ -91,7 +123,7 @@ func restoreAppCode(base, scope, pass, pkg, destDir string) (int, error) {
 				keep[h] = true
 			}
 		}
-		_, _ = pruneChunkCache(chunkCacheDir, keep)
+		_, _ = pruneChunkCache(cacheDir, keep)
 	}
 	sort.Strings(rels)
 	// DIA-20260803-03: sum this package's bytes up front so the fetch below can report MOVEMENT. The worker
@@ -108,7 +140,7 @@ func restoreAppCode(base, scope, pass, pkg, destDir string) (int, error) {
 	var totalB int64
 	for i, rel := range rels {
 		d := m.Deferred[rel]
-		parts[i] = apkPart{rel: rel, d: d, out: filepath.Join(destDir, filepath.FromSlash(rel))}
+		parts[i] = apkPart{rel: rel, d: d, out: filepath.Join(destDir, filepath.Base(filepath.FromSlash(rel)))}
 		chunks = append(chunks, d.Chunks...)
 		totalB += d.Size
 	}
@@ -116,22 +148,36 @@ func restoreAppCode(base, scope, pass, pkg, destDir string) (int, error) {
 	for i, h := range chunks {
 		keys[i] = "blob/" + h
 	}
-	if odCancelRequested() { // Q116: a sign-out already asked -- fetch nothing, not even the caps
+	cancelled := func() bool { return o.cancelled != nil && o.cancelled() }
+	prog := func(done, total int) {
+		if o.onProg != nil {
+			o.onProg(done, total)
+		}
+	}
+	if o.cancelled != nil && o.cancelled() { // Q116: a sign-out already asked -- fetch nothing, not even the caps
 		return 0, fmt.Errorf("materialise %s: %w", pkg, errMaterializeCancelled)
 	}
 	appCodePrefetchCaps(keys) // prefetchReadCaps: best-effort, falls back per chunk, a no-op off cap mode
-	if err := os.MkdirAll(filepath.Join(destDir, pkg), 0o755); err != nil {
+	if err := os.MkdirAll(destDir, 0o755); err != nil {
 		return 0, err
 	}
 	var doneB int64
-	writeProg(0, int(totalB))
-	w := &apkSetWriter{parts: parts, i: -1, cancelled: odCancelRequested, onChunk: func(nw int) {
+	prog(0, int(totalB))
+	w := &apkSetWriter{parts: parts, i: -1, cancelled: cancelled, onChunk: func(nw int) {
 		doneB += int64(nw)
-		writeProg(int(doneB), int(totalB))
+		prog(int(doneB), int(totalB))
 	}}
 	defer w.abort()
+	// The chunk seam: the shared cache goes through healFetchChunk (the seam every older test swaps), any other
+	// through healFetchChunkIn. Both verify and decode the chunk as before.
+	fetch := func(h string) ([]byte, error) {
+		if cacheDir == chunkCacheDir {
+			return healFetchChunk(base, key, m.Version, h)
+		}
+		return healFetchChunkIn(cacheDir, base, key, m.Version, h)
+	}
 	priorHits := atomic.LoadInt64(&chunkHits)
-	err := healFetchOrdered(base, key, m.Version, chunks, w.write)
+	err := healFetchOrderedWith(base, key, m.Version, chunks, fetch, w.write)
 	if err == nil {
 		err = w.finish()
 	}
@@ -146,9 +192,9 @@ func restoreAppCode(base, scope, pass, pkg, destDir string) (int, error) {
 	}
 	if resumeDir {
 		for _, h := range chunks {
-			_ = os.Remove(filepath.Join(chunkCacheDir, h))
+			_ = os.Remove(filepath.Join(cacheDir, h))
 		}
-		_ = os.Remove(chunkCacheDir)
+		_ = os.Remove(cacheDir)
 	}
 	return w.done, nil
 }
@@ -222,6 +268,9 @@ var appCodePrefetchCaps = prefetchReadCaps
 // restoreAppCode -- before the single final reply. The chooser's download notification renders them as a
 // determinate per-app bar. A NEW verb rather than a behavior change so the plain MATERIALIZE-APP contract is
 // byte-identical for any older caller; agent and chooser pair-ship in one image, the split verb is belt-and-braces.
+// NWP-20261214-01: the daemon now downloads the set itself first (prefetchAppSet, app_prefetch.go) and the worker op
+// (kind "staged") copies it in after the app's data fetch; the worker's own restore-app runs only when the stage
+// cannot be made. The replies are unchanged.
 func handleMaterializeApp(conn net.Conn, dest, pkg string, stream bool) {
 	if !validPkgName(pkg) {
 		fmt.Fprint(conn, "ERR-PKG\n")
@@ -272,7 +321,7 @@ func handleMaterializeApp(conn net.Conn, dest, pkg string, stream bool) {
 			close(stop)
 			<-done
 		}()
-		return triggerRoamWorkerKind(dest, "materializeapp", name, pass, uid, seSecret, "", pkg, "", func(line string) {
+		prog := func(line string) {
 			conn.SetDeadline(time.Now().Add(180 * time.Second))
 			if stream {
 				// #84: interim progress on the SAME socket the reply rides -- direct causality (the worker running
@@ -280,7 +329,31 @@ func handleMaterializeApp(conn net.Conn, dest, pkg string, stream bool) {
 				// write reports the dead peer, and the fetch itself must not die because the notification did.
 				fmt.Fprintf(conn, "PROG %s\n", line)
 			}
-		})
+		}
+		// NWP-20261214-01: the APK set downloads HERE, before the op queues for the RW slot (app_prefetch.go), so the
+		// slot is held only for the app's skipped-data fetch and placing the set. The package's lock is held to the
+		// worker's reply, and the stage is removed on every reply (LIFO: before the lock is released).
+		// rwPriorityOp("materializeapp", "staged") stays false: the op still holds the slot for the data fetch, so
+		// it stays a bulk op that yields to queued priority ops (rw_priority.go).
+		unlockPkg := lockAppPkg(pkg)
+		defer unlockPkg()
+		defer removeAppPrefetchStage(uid, pkg)
+		staged, reply := prefetchAppSet(dest, name, pass, uid, pkg, prog)
+		if reply != "" {
+			return reply
+		}
+		kind := "" // the stage could not be made: the worker fetches the set, as before this slice
+		if staged {
+			// The fetch can take minutes. A sign-out and a new sign-in in that time must not hand this set to the
+			// new session's worker op: the op reads the session it runs in, not the one that asked.
+			if n, _, u := readRoamSession(dest); n != name || u != uid {
+				fmt.Fprint(os.Stderr, "[matapp] ERR-CANCELLED (session changed) (NWP-20261214-01)\n")
+				return "ERR-CANCELLED"
+			}
+			kind = "staged" // roam.req line 6
+		}
+		// pkg rides the srcUnit slot (roam.req line 7).
+		return materializeWorker(dest, "materializeapp", name, pass, uid, seSecret, kind, pkg, "", prog)
 	}()
 	// B4/DIA-20260727-01 re-armed the window here, for 90s from completion, because the 90s armed above could be
 	// eaten by the wait and the fetch. NWP-20261011-01: the renewal above kept it live through both, so what is left
@@ -478,6 +551,10 @@ func restoreOdOne(conn net.Conn, dest, name, pass, uid, seSecret, pkg, kind, lea
 	// which is why the op does not skip a non-stopped package. The log line carries the uid only, never the package.
 	if bootWakeAfterRestore(reply, pkg, uid) {
 		goSafe("bootwake-pkg", func() { bootWakePackage(dest, uid, pkg) })
+	} else if bootWakeVpnOnlyAfterRestore(reply, pkg, uid) {
+		// NWP-20261211-11: `OK NOSRC` (installed, no stored data) still sends no broadcast, but a deferred always-on
+		// VPN that names this package applies now, not at the end of the Auto sweep's held seals.
+		goSafe("bootwake-vpn", func() { bootWakeVpnOnly(dest, uid, pkg) })
 	}
 	return reply
 }

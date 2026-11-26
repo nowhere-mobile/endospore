@@ -285,6 +285,7 @@ export M_CACHE='    [ "$_g3hit" = 1 ] && GPF3_SRC=cache'
 export M_GT1='    [ "$_g3hit" = 1 ] || { _gt1=$(_ms 2>/dev/null); GPF3_MS=$(( ${_gt1:-0} - ${_gt0:-0} )); GPF3_SRC=pm; }'
 export M_INET='    { pm grant --user "$uid" "$dpkg" android.permission.INTERNET </dev/null >/dev/null 2>&1 && { echo x >> "$_gdf"; echo "$dpkg" >> "$_gok"; }; } &'
 export M_POS='    _odpos=one; [ -n "$odbatch" ] && _odpos="$_odbi/$_odbn"'
+export M_DRAIN='  [ -z "$_gwq" ] || wait $_gwq 2>/dev/null; _gwq=""'   # a prefix: the drain line also appears elsewhere; m6 takes the first after the INTERNET loop
 for l in "$M_T5" "$M_GPF" "$M_CACHE" "$M_GT1" "$M_INET" "$M_POS"; do
   [ "$(grep -cxF -- "$l" "$SUT")" = 1 ] || { echo "EXTRACTION FAILED: anchor line not unique in $SUT: $l" >&2; exit 2; }
 done
@@ -321,8 +322,12 @@ mut "m4 the arm-top GPF3 reset removed" "S3 shared3=0:none" \
   'index($0, ENVIRON["M_TOP"]) == 1 {sub(/GPF3_MS=0; GPF3_SRC=none; /, "")} {print}'
 mut "m5 a cache hit reported as pm" "S2 op 2 is 2/2" \
   '$0 == ENVIRON["M_CACHE"] {sub(/GPF3_SRC=cache/, "GPF3_SRC=pm")} {print}'
-mut "m6 the -3 end stamp moved after the INTERNET loop" "S1 shared3=3000:pm" \
-  '$0 == ENVIRON["M_GT1"] {next} $0 == ENVIRON["M_INET"] {i=1} i && $0 == "  done" {print; print ENVIRON["M_GT1"]; i=0; next} {print}'
+# m6 lands the stamp after the loop's drain (`wait $_gwq`), not right after `done`. The INTERNET grants are background
+# jobs, so a stamp between `done` and the drain can read the simulated clock before some of them have charged their
+# cost; under load the mutant then passed S1 (UNPROVEN under mksh in main CI and in NOWHERE-2011's run, 2026-11-21).
+# After the drain every grant has charged, so the mutant's shared3 always includes them.
+mut "m6 the -3 end stamp moved after the INTERNET loop's drain" "S1 shared3=3000:pm" \
+  '$0 == ENVIRON["M_GT1"] {next} $0 == ENVIRON["M_INET"] {i=1} i == 1 && $0 == "  done" {i=2} i == 2 && index($0, ENVIRON["M_DRAIN"]) == 1 {print; print ENVIRON["M_GT1"]; i=0; next} {print}'
 mut "m7 the :-0 defaults dropped" "S6 the steps line is written" \
   '{ o=""; s=$0; while (match(s, /\$\{_odt[0-9]+:-0\}/)) { o = o substr(s, 1, RSTART-1) "$" substr(s, RSTART+2, RLENGTH-6); s = substr(s, RSTART+RLENGTH) } print o s }'
 mut "m8 the position printed as the batch token" "S2 op 1 is 1/2" \

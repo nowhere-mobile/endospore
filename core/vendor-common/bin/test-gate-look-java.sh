@@ -6,8 +6,8 @@
 # changed only in Owner settings behind the owner passphrase, persisted with the gate's other user-0 settings, and it
 # includes the incoming-call and gate-alarm screens. NWP-20261115-15 built GatePalette and the read; this slice builds
 # the write. GateLookCopy.java is pure java, compiled as-is with core/chooser/tests/gate-look/GateLookCases.java, which
-# pins its strings byte for byte. The PINS check the wiring the cases cannot see: the Appearance row in buildOwnerMenu
-# after Mobile data and before Device passphrase; buildGateLookScreen ends with the Back row and ownerScroll (the
+# pins its strings byte for byte. The PINS check the wiring the cases cannot see: the Appearance row in buildOwnerGroup
+# (Owner settings › The gate, NWP-20261211-14) before the Lock screen clock row; buildGateLookScreen ends with the Back row and ownerScroll (the
 # one-way-door guard); applyGateBars returns at once for a dark palette; applyGateLook ends with applyGateBars; IncomingCallActivity and
 # GateAlarmActivity hold no colour literal, read the look first in buildUi and draw every role from it; and
 # docs/threat-model.md's nowhere_gate.xml row names gate_look.
@@ -162,14 +162,15 @@ suite() {
   cases "$cpy"; rc=$?
   case "$rc" in 0) ;; 1) fails=1 ;; 3) echo "  the class or the cases did not compile" >&2; return 3 ;; *) return 2 ;; esac
 
-  # L1 one Appearance row in buildOwnerMenu, after the Mobile data row and before the Device passphrase row.
-  b=$(nocomment "$(body "$f" 'private View buildOwnerMenu() {')")
-  if [ -z "$b" ]; then echo "--- FAIL L1: no buildOwnerMenu() in $f" >&2; fails=1
-  elif ln=$(one "$b" 'll.addView(settingsRow(GateLookCopy.ROW, GateLookCopy.ROW_SUB, v -> setContentView(buildGateLookScreen())), new LinearLayout.LayoutParams(MATCH, WRAP));' L1) \
-       && lmd=$(one "$b" 'settingsRow(GateMobileData.ROW, GateMobileData.ROW_SUB,' L1) \
-       && lpass=$(one "$b" 'settingsRow("Device passphrase"' L1); then
+  # L1 one Appearance row in buildOwnerGroup, under case "appearance", before the Lock screen clock row (NWP-20261211-14:
+  # Owner settings › The gate).
+  b=$(nocomment "$(body "$f" 'private View buildOwnerGroup(String id) {')")
+  if [ -z "$b" ]; then echo "--- FAIL L1: no buildOwnerGroup(String id) in $f" >&2; fails=1
+  elif ln=$(one "$b" 'row = osRow(p, key, GateLookCopy.ROW, GateLookCopy.ROW_SUB, v -> setContentView(buildGateLookScreen()));' L1) \
+       && lmd=$(one "$b" 'case "appearance":' L1) \
+       && lpass=$(one "$b" 'case "clock":' L1); then
     [ "$ln" -gt "$lmd" ] && [ "$ln" -lt "$lpass" ] || {
-      echo "--- FAIL L1: order: Mobile data at $lmd, Appearance at $ln, Device passphrase at $lpass" >&2; fails=1; }
+      echo "--- FAIL L1: order: case appearance at $lmd, Appearance row at $ln, case clock at $lpass" >&2; fails=1; }
   else fails=1
   fi
 
@@ -310,7 +311,7 @@ mut() {
     echo "  SURVIVED  $label (rc $rc)"; sed 's/^/      /' "$d/out" | head -5; fails=$((fails+1))
   fi
 }
-mut 'M1 the Appearance row removed' act 's/\n[ \t]*ll\.addView\(settingsRow\(GateLookCopy\.ROW[^\n]*//' 'L1'
+mut 'M1 the Appearance row removed' act 's/\n[ \t]*row = osRow\(p, key, GateLookCopy\.ROW[^\n]*//' 'L1'
 mut 'M5 applyGateBars without its dark early return' act 's/\n[ \t]*if \(!p\.lightBars\) return;//' 'L8'
 mut "M6 GateAlarmActivity's Dismiss back to its literal" alarm 's/bigBtn\("Dismiss", pal\.answer,/bigBtn("Dismiss", 0xFF2FA84F,/' 'L10'
 mut "M7 IncomingCallActivity's buildUi with no look read" inc 's/\n[ \t]*pal = GatePalette\.forLook\([^\n]*//' 'L10'

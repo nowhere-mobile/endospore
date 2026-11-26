@@ -111,7 +111,8 @@ func TestInterruptedMediaRestoreStillRaisesIncomplete(t *testing.T) {
 // can put it back. A move reaches the park only if this run made it, so the file is out of $STATE when the
 // restores begin only if the delete that stands in for the moves is the else of a CHECKED mkdir: noPark pins
 // that whole if/else line for line, not the delete loop alone. This is a source pin; test-in-refused-noop.sh
-// NP1-NP5 run the arm with a park that cannot be made.
+// NP1-NP5 run the arm with a park that cannot be made. Since NWP-20261211-04 the restore runs from in_lanes_early, so
+// the run-order anchor is that helper's one call.
 func TestRoamdClearsMediaReceiptBeforeMediaRestore(t *testing.T) {
 	b, err := os.ReadFile(filepath.Join("..", "vendor-common", "bin", "nowhere_roamd.sh"))
 	if err != nil {
@@ -129,9 +130,26 @@ func TestRoamdClearsMediaReceiptBeforeMediaRestore(t *testing.T) {
 	}, "\n") + "\n"
 	clr := strings.Index(src, `for _pn in media.restore-ok .btlogoff .had_account; do [ -e "$STATE/$_pn" ] && mv "$STATE/$_pn" "$PARK/"`)
 	del := strings.Index(src, noPark)
-	rs := strings.Index(src, `NOWHERE_PHASE=media NOWHERE_SE_SECRET="$(pwv "$_se_v")" NOWHERE_FIDO2_HMAC="$(pwv "$_fh_v")" "$AGENT" restore`)
-	if clr < 0 || rs < 0 {
-		t.Fatalf("anchors missing (clear=%d restore=%d)", clr, rs)
+	// Since NWP-20261211-04 the #media restore is lane M, started by in_lanes_early, a helper DEFINED above the `in`
+	// arm and CALLED as the first term of the vault restore's elif. Source order of the definition says nothing about
+	// run order, so the restore must lie inside that helper's body and the clear must precede the helper's call.
+	mrs := strings.Index(src, `NOWHERE_PHASE=media NOWHERE_SE_SECRET="$(pwv "$_se_v")" NOWHERE_FIDO2_HMAC="$(pwv "$_fh_v")" "$AGENT" restore`)
+	def := strings.Index(src, "\nin_lanes_early() {\n")
+	end := -1
+	if def >= 0 {
+		if e := strings.Index(src[def+1:], "\n}\n"); e >= 0 {
+			end = def + 1 + e
+		}
+	}
+	rs := strings.Index(src, "    elif in_lanes_early && od_shipped_prep && ")
+	if clr < 0 || mrs < 0 || def < 0 || end < 0 || rs < 0 {
+		t.Fatalf("anchors missing (clear=%d restore=%d helper=%d..%d call=%d)", clr, mrs, def, end, rs)
+	}
+	if mrs < def || mrs > end {
+		t.Fatal("roamd's #media restore must be lane M inside in_lanes_early (NWP-20261211-04), or this pin no longer reads its run order")
+	}
+	if strings.Count(src, "in_lanes_early &&") != 1 {
+		t.Fatal("in_lanes_early must be called exactly once, from the vault restore's elif (NWP-20261211-04)")
 	}
 	if del < 0 {
 		t.Fatal(`roamd's delete of media.restore-ok when it cannot make the park must be the else of a checked mkdir "$PARK", block as pinned (NWP-20261020-01), or the file can still be in $STATE when the restores begin`)

@@ -5,8 +5,8 @@ import java.util.Collections;
 import java.util.List;
 import java.util.function.Predicate;
 
-/** Cases for YourAppsFetch and PlayFetchAsk.CONFIRMED (NWP-20261205-12), run by
- *  core/vendor-common/bin/test-yourapps-fetch-java.sh. */
+/** Cases for YourAppsFetch and PlayFetchAsk.CONFIRMED (NWP-20261205-12; tapAction, fetchable and the reasons,
+ *  NWP-20261213-07), run by core/vendor-common/bin/test-yourapps-fetch-java.sh. */
 public class YourAppsFetchCases {
     static int failed;
 
@@ -45,6 +45,61 @@ public class YourAppsFetchCases {
         check("C5 UNKNOWN_APP says where the download shows",
                 YourAppsFetch.UNKNOWN_APP.contains(PlayFetchAsk.WHERE), true);
         check("C6 ICON_DESC", YourAppsFetch.ICON_DESC, "Download ");
+
+        // T1-T16: tapAction for every input, against this table (written out, not derived from the code).
+        // Columns: hasCode, hasLaunch, kept, deferredKept, the action.
+        final int O = YourAppsFetch.TAP_OPEN, F = YourAppsFetch.TAP_FETCH, K = YourAppsFetch.TAP_OFFER_KEEP,
+                CO = YourAppsFetch.TAP_CANT_OPEN, CF = YourAppsFetch.TAP_CANT_FETCH;
+        Object[][] table = {
+            // no code, no launch intent
+            {false, false, false, false, K},  // T1  Off: offer the keep-mode picker
+            {false, false, false, true,  F},  // T2  deferred with no mode line (inconsistent): deferred wins
+            {false, false, true,  false, CF}, // T3  Installed with no code: say why
+            {false, false, true,  true,  F},  // T4  On-demand or Auto with no code: ask and fetch
+            // no code, a launch intent (a placeholder can have one)
+            {false, true,  false, false, K},  // T5
+            {false, true,  false, true,  F},  // T6
+            {false, true,  true,  false, CF}, // T7
+            {false, true,  true,  true,  F},  // T8
+            // code, no launch intent: say why, whatever the mode
+            {true,  false, false, false, CO}, // T9
+            {true,  false, false, true,  CO}, // T10
+            {true,  false, true,  false, CO}, // T11
+            {true,  false, true,  true,  CO}, // T12
+            // code and a launch intent: open, whatever the mode, Off included
+            {true,  true,  false, false, O},  // T13
+            {true,  true,  false, true,  O},  // T14
+            {true,  true,  true,  false, O},  // T15
+            {true,  true,  true,  true,  O},  // T16
+        };
+        check("T0 the table has 16 rows", table.length, 16);
+        for (int i = 0; i < table.length; i++) {
+            Object[] r = table[i];
+            boolean hc = (Boolean) r[0], hl = (Boolean) r[1], k = (Boolean) r[2], dk = (Boolean) r[3];
+            check("T" + (i + 1) + " tapAction(" + hc + ", " + hl + ", " + k + ", " + dk + ")",
+                    YourAppsFetch.tapAction(hc, hl, k, dk), r[4]);
+        }
+        check("T0 the five actions are distinct", new java.util.HashSet<>(Arrays.asList(O, F, K, CO, CF)).size(), 5);
+
+        // F1-F4: fetchable, and fetchable == (tapAction == TAP_FETCH) for all 16 inputs.
+        check("F1 fetchable(false, false)", YourAppsFetch.fetchable(false, false), false);
+        check("F2 fetchable(false, true)", YourAppsFetch.fetchable(false, true), true);
+        check("F3 fetchable(true, false)", YourAppsFetch.fetchable(true, false), false);
+        check("F4 fetchable(true, true)", YourAppsFetch.fetchable(true, true), false);
+        for (Object[] r : table) {
+            boolean hc = (Boolean) r[0], hl = (Boolean) r[1], k = (Boolean) r[2], dk = (Boolean) r[3];
+            check("F5 fetchable(" + hc + ", " + dk + ") == (tapAction(" + hc + ", " + hl + ", " + k + ", " + dk
+                    + ") == TAP_FETCH)", YourAppsFetch.fetchable(hc, dk),
+                    YourAppsFetch.tapAction(hc, hl, k, dk) == YourAppsFetch.TAP_FETCH);
+        }
+
+        // W1: the two reasons are one line each, distinct, non-empty, and never say "nowhere".
+        for (String w : new String[] {YourAppsFetch.CANT_OPEN, YourAppsFetch.CANT_FETCH}) {
+            check("W1 <" + w + "> is non-empty", w != null && !w.trim().isEmpty(), true);
+            check("W1 <" + w + "> is one line", w != null && w.indexOf('\n') < 0 && w.indexOf('\r') < 0, true);
+            check("W1 <" + w + "> does not say nowhere", w != null && w.toLowerCase().contains("nowhere"), false);
+        }
+        check("W1 CANT_OPEN and CANT_FETCH differ", YourAppsFetch.CANT_OPEN.equals(YourAppsFetch.CANT_FETCH), false);
 
         // K1-K7: CONFIRMED is a one-shot mark per package, within CONFIRM_MS. A static: one package per case.
         long t = 1_000_000_000L;

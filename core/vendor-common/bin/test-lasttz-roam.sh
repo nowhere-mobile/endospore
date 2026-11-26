@@ -109,9 +109,10 @@ cap Europe/Berlin; cap "Europe/Ber lin"
   if [ -n "$tzl" ] && [ -n "$al" ] && [ "$tzl" -gt "$al" ]; then ok "out calls tz_seal_capture after aod_seal_capture"; else no "out does not call tz_seal_capture after aod_seal_capture"; fi
   sf=$(grep -n '^ *tz_surface "\$USERDIR" "\$STATE/prefs.out"' "$sut" | cut -d: -f1)
   cpl=$(grep -n '&& cp "\$USERDIR/com.nowhere.chooser/files/nowhere-prefs" "\$STATE/prefs.out"' "$sut" | head -1 | cut -d: -f1)
-  btl=$(grep -n 'if bt_reset "\$USERDIR"' "$sut" | head -1 | cut -d: -f1)
+  # NWP-20261211-05: bt_reset runs as a background job of the sign-in tail; its join (the wait on its pid) is the anchor.
+  btl=$(grep -n 'wait "\$_btpid"' "$sut" | head -1 | cut -d: -f1)
   if [ -n "$sf" ] && [ -n "$cpl" ] && [ -n "$btl" ] && [ "$sf" -gt "$cpl" ] && [ "$sf" -lt "$btl" ] && [ "$(printf '%s\n' "$sf" | wc -l)" = 1 ]; then
-    ok "roam-in calls tz_surface once, after the prefs.out copy"; else no "tz_surface call missing, repeated or misplaced (call '$sf', copy '$cpl', bt_reset '$btl')"; fi
+    ok "roam-in calls tz_surface once, after the prefs.out copy"; else no "tz_surface call missing, repeated or misplaced (call '$sf', copy '$cpl', bt join '$btl')"; fi
   src=$(sed -n '/^tz_seal_capture() {$/,/^}$/p; /^tz_surface() {$/,/^}$/p' "$sut" | grep -c '>>* *"[^"]*nowhere-prefs')
   if [ "$src" = 0 ]; then ok "no function writes nowhere-prefs"; else no "a function writes nowhere-prefs"; fi
 

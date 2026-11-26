@@ -20,7 +20,8 @@
 #       (ERROR at the unconfirmed Play-stack ask, which the sweep never reaches; then BUSY and FETCH_FAILED at the dep
 #       abort, INSTALL_FAILED, BUSY and FETCH_FAILED at the MATERIALIZE-APP reply (NWP-20261118-05), FETCH_FAILED,
 #       NEEDS_PLAY when a Play client with no Play stack keeps its placeholder (NWP-20261119-15), OLDER_COPY when the
-#       sweep's fetched copy is older than its placeholder (NWP-20261126-07), ERROR), and `ok`
+#       sweep's fetched copy is older than its placeholder (NWP-20261126-07), OLDER_COPY when PackageInstaller refuses
+#       a stored set that mixes two versions (NWP-20261120-44), ERROR), and `ok`
 #       records INSTALLED or INSTALL_FAILED; the loop reads matEnd between MAT_LOCK.lock() and MAT_LOCK.unlock().
 #
 # It needs a JDK, and it FAILS when there is none: a Java suite that skips without one would read green on a runner
@@ -243,7 +244,7 @@ sources() {
         my $pre = substr($mloc, 0, $-[0]);
         push @got, ($pre =~ /matEnd = SweepOutcome\.(\w+);\s*\z/ ? $1 : "NONE");
       }
-      my $want = "ERROR BUSY FETCH_FAILED INSTALL_FAILED BUSY FETCH_FAILED FETCH_FAILED NEEDS_PLAY OLDER_COPY ERROR";
+      my $want = "ERROR BUSY FETCH_FAILED INSTALL_FAILED BUSY FETCH_FAILED FETCH_FAILED NEEDS_PLAY OLDER_COPY OLDER_COPY ERROR";
       join(" ", @got) eq $want or push @e, "materializeLocked return false exits record [@got], want [$want]";
       my $t = () = $mloc =~ /matEnd = ok \? SweepOutcome\.INSTALLED : SweepOutcome\.INSTALL_FAILED;/g;
       $t == 1 or push @e, "materializeLocked does not record ok ? INSTALLED : INSTALL_FAILED once";

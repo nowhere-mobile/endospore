@@ -5,7 +5,7 @@
 # comes to the front and dtrelease restores at its release (docs/product-decisions.md, 2026-10-20, Q072).
 # GateAirplane.java decides the bound and the words and is pure Java, so it is compiled here and run against
 # GateAirplaneCases; the screen glue in ChooserActivity.java (which javac cannot compile off the build host) is pinned
-# by anchor: the switch once in buildSettingsScreen between the Wi-Fi row and the Software update header, the single
+# by anchor: the switch once in buildSettingsScreen between the Wi-Fi row and the Software update label, the single
 # setAirplaneMode write reached only from inside a Thread, the bounded re-read, the switch set from the READ value,
 # the verdict on the switch's own line (apMsg, never swMsg), and no settings-key write of airplane_mode_on anywhere
 # in the chooser.
@@ -67,26 +67,28 @@ line() {
 
 # suite <GateAirplane.java> <ChooserActivity.java>: 0 pass, 1 a case or a pin failed, 2 extraction, 3 compile.
 suite() {
-  local ga="$1" ca="$2" d settings setter block thread rest n lw lr lb lc ll f
+  local ga="$1" ca="$2" d settings setter block thread rest n lw ld lr lb lc ll f
   [ -f "$ga" ] || { echo "  PIN   GateAirplane.java does not exist" >&2; return 1; }
   [ -f "$ca" ] || { echo "  PIN   ChooserActivity.java does not exist" >&2; return 1; }
   settings=$(body "$ca" 'private View buildSettingsScreen\(\)')
   setter=$(body "$ca" 'private Boolean setGateAirplane\(boolean want\)')
   [ -n "$settings" ] || { echo "  PIN   buildSettingsScreen not found" >&2; return 2; }
 
-  # P1: the switch, once, in buildSettingsScreen, after the Wi-Fi row and before the Software update header.
+  # P1: the switch, once, in buildSettingsScreen, after the Wi-Fi row and before the Software update label (the B3
+  # cards, NWP-20261211-15: the block starts after the divider that closes the Wi-Fi row and its name read).
   n=$(count "$settings" 'apSw.setText(GateAirplane.ROW);')
   [ "$n" = 1 ] || { echo "  PIN   buildSettingsScreen has the Airplane mode switch $n times, not once" >&2; return 1; }
   n=$(grep -cF 'setText(GateAirplane.ROW)' "$ca" || true)
   [ "$n" = 1 ] || { echo "  PIN   ChooserActivity has the Airplane mode switch $n times, not once" >&2; return 1; }
-  lw=$(line "$settings" 'settingsRow("Wi-Fi"')
+  lw=$(line "$settings" 'gsRow(R.drawable.ic_gate_wifi, ACCENT, "Wi-Fi"')
+  ld=$(line "$settings" 'connCard.addView(gsDivider(), gsDividerLp());')
   lr=$(line "$settings" 'apSw.setText(GateAirplane.ROW);')
-  lb=$(line "$settings" 'TextView swHdr = ')
-  { [ "$lw" -gt 0 ] && [ "$lr" -gt "$lw" ] && [ "$lb" -gt "$lr" ]; } \
-    || { echo "  PIN   the switch is not between the Wi-Fi row ($lw) and the Software update header ($lb): line $lr" >&2; return 1; }
-  block=$(printf '%s\n' "$settings" | sed -n "$((lw + 2)),$((lb - 1))p")
+  lb=$(line "$settings" 'cards.addView(gsLabel("Software update")')
+  { [ "$lw" -gt 0 ] && [ "$ld" -gt "$lw" ] && [ "$lr" -gt "$ld" ] && [ "$lb" -gt "$lr" ]; } \
+    || { echo "  PIN   the switch is not between the Wi-Fi row ($lw) and the Software update label ($lb): line $lr" >&2; return 1; }
+  block=$(printf '%s\n' "$settings" | sed -n "$((ld + 1)),$((lb - 1))p")
   case "$block" in *"new android.widget.Switch(this)"*) ;; *) echo "  PIN   the block has no android.widget.Switch" >&2; return 1 ;; esac
-  case "$block" in *"apSub.setText(GateAirplane.SUB);"*) ;; *) echo "  PIN   the subtitle is not under the switch" >&2; return 1 ;; esac
+  case "$block" in *"TextView apSub = gsSub(GateAirplane.SUB);"*) ;; *) echo "  PIN   the subtitle is not under the switch" >&2; return 1 ;; esac
   case "$block" in *"final TextView apMsg = new TextView(this);"*) ;; *) echo "  PIN   the block has no own result line apMsg" >&2; return 1 ;; esac
 
   # P2: the one write, in a try, followed by a re-read bounded by settled().

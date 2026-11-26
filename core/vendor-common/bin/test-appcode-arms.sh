@@ -22,6 +22,16 @@
 # (a cut file, exit 0) must not be committed. Both answer ERR-STAGE, leave no .appcode/<pkg> and no manifest line, and
 # still remove the stage. A cp stub reaches the arm through run_case's CP_MODE.
 #
+# NWP-20261214-01: materializeapp with kind `staged` (roam.req line 6) copies the set the login daemon already downloaded
+# into /data/nowhere/matapp/<uid>/<pkg> (app_prefetch.go), after the app's data fetch, with stageapp's cp + cmp loop.
+#   (s1) set + data OK -> OK, both APKs copied byte-identical, the stage gone, the chown recorded, restore-app never run;
+#   (s2) the data fetch fails -> ERR-FETCH, no .appcode/<pkg>, the stage gone;
+#   (s3) no stage dir -> ERR-FETCH, restore-app never run (no fallback);
+#   (s4) the stage is a link -> ERR-FETCH, the link's target untouched; (s4b) so is a link at matapp/<uid>;
+#   (s5) one of two APKs fails or is cut (CP_MODE splitfail, splitcut) -> ERR-FETCH, no .appcode/<pkg>, the stage gone;
+#   (s5c) the same with the sign-out marker -> ERR-CANCELLED;
+#   (s6) an empty kind keeps case (a) unchanged; (s7) a uid that is not all digits -> ERR-FETCH, restore-app never run.
+#
 # pkgname_ok and each arm are extracted BY ANCHOR (a function from `<name>() {` to its first `}` line; an arm from
 # `  <op>)` to the arm-closing `    ;;` line), so the extraction works with either guard line. /data/nowhere/fetchapp is
 # rewritten to a scratch root and USERDIR points into it; $AGENT is a stub whose behaviour the case picks, and
@@ -61,13 +71,15 @@ extract_fn() { # <script> <name> -> the function text, or nothing
     on && $0 == "}" { exit }' "$1"
 }
 
-# run_case <shell> <helper> <arm> <op> <agent:ok|fail|empty> <chooser:yes|no> <stage:none|apks|noapk> [<cp:none|splitfail|splitcut> [<marker:yes|no>]]
-#   -> key=value lines
+# run_case <shell> <helper> <arm> <op> <agent:ok|fail|empty> <chooser:yes|no> <stage:none|apks|noapk|mapks|mlink|mulink>
+#   [<cp:none|splitfail|splitcut> [<marker:yes|no> [<kind> [<od:ok|fail> [<uid>]]]]]   -> key=value lines
+# mapks: the daemon's stage /data/nowhere/matapp/12/<pkg> holds two APKs; mlink: that stage is a link to a dir holding
+# them; mulink: matapp/12 is a link to a dir holding <pkg>/ with them.
 run_case() {
-  local sh="$1" helper="$2" arm="$3" op="$4" agent="$5" chooser="$6" stage="$7" cpmode="${8:-none}" marker="${9:-no}" root files log
+  local sh="$1" helper="$2" arm="$3" op="$4" agent="$5" chooser="$6" stage="$7" cpmode="${8:-none}" marker="${9:-no}" kind="${10:-}" od="${11:-ok}" uidv="${12:-12}" root files log
   root=$(mktemp -d -p "$W")
   files="$root/user/12/com.nowhere.chooser/files"
-  mkdir -p "$root/nowhere/fetchapp" "$root/user/12"
+  mkdir -p "$root/nowhere/fetchapp" "$root/nowhere/matapp" "$root/user/12"
   if [ "$chooser" = yes ]; then
     mkdir -p "$files/.appcode/other"; : > "$files/.appcode/other/base.apk"
   fi
@@ -78,17 +90,32 @@ run_case() {
            command cp "$root/orig/base.apk" "$root/orig/split_config.apk" "$root/nowhere/fetchapp/$PKG/"
            printf '%s\t1\n' "$PKG" > "$root/nowhere/fetchapp/$PKG/manifest.line" ;;
     noapk) mkdir -p "$root/nowhere/fetchapp/$PKG"; printf '%s\t1\n' "$PKG" > "$root/nowhere/fetchapp/$PKG/manifest.line" ;;
+    mapks|mlink|mulink)
+           mkdir -p "$root/orig"
+           printf 'base-apk:%s:0123456789' "$PKG" > "$root/orig/base.apk"
+           printf 'split-apk:%s:abcdefghijklmnop' "$PKG" > "$root/orig/split_config.apk"
+           case "$stage" in
+             mapks)  mkdir -p "$root/nowhere/matapp/12/$PKG"
+                     command cp "$root/orig/base.apk" "$root/orig/split_config.apk" "$root/nowhere/matapp/12/$PKG/" ;;
+             mlink)  mkdir -p "$root/target" "$root/nowhere/matapp/12"
+                     command cp "$root/orig/base.apk" "$root/orig/split_config.apk" "$root/target/"
+                     ln -s "$root/target" "$root/nowhere/matapp/12/$PKG" ;;
+             mulink) mkdir -p "$root/target/$PKG"
+                     command cp "$root/orig/base.apk" "$root/orig/split_config.apk" "$root/target/$PKG/"
+                     ln -s "$root/target" "$root/nowhere/matapp/12" ;;
+           esac ;;
   esac
   printf '#!/bin/sh\nprintf "%%s" "$NOWHERE_OD_CANCEL" > "${0%%/*}/agent.env"\ncase "$AGENT_MODE" in\n ok) mkdir -p "$6/$5" && : > "$6/$5/base.apk"; exit 0;;\n empty) exit 0;;\n *) mkdir -p "$6/$5"; : > "$6/$5/partial"; exit 1;;\nesac\n' \
     > "$root/agent"; chmod +x "$root/agent"
   arm=${arm//\/data\/nowhere\/fetchapp/$root/nowhere/fetchapp}
-  ROOT="$root" OP="$op" PKGN="$PKG" ARM="$arm" HELPER="$helper" AGENT_MODE="$agent" CP_MODE="$cpmode" MARKER="$marker" "$sh" -c '
+  arm=${arm//\/data\/nowhere\/matapp/$root/nowhere/matapp}
+  ROOT="$root" OP="$op" PKGN="$PKG" ARM="$arm" HELPER="$helper" AGENT_MODE="$agent" CP_MODE="$cpmode" MARKER="$marker" SKIND="$kind" OD_MODE="$od" UIDV="$uidv" "$sh" -c '
     LOG="$ROOT/log"; RES="$ROOT/res"; STATE="$ROOT/state"; mkdir -p "$STATE"
     if [ "$MARKER" = yes ]; then : > "$STATE/od-cancel"; fi
-    AGENT="$ROOT/agent"; USERDIR="$ROOT/user/12"; uid=12; name=x; pass=y; srcunit="$PKGN"
+    AGENT="$ROOT/agent"; USERDIR="$ROOT/user/12"; uid="$UIDV"; name=x; pass=y; srcunit="$PKGN"; skind="$SKIND"
     pw() { printf "%s" "$1"; }
     stat() { echo 4242; }; restorecon() { :; }
-    od_fetch_data() { return 0; }; od_listed() { return 1; }; od_block_app() { return 0; }; od_unblock_app() { :; }; od_pending_clear() { :; }; od_block_installed() { :; }; od_shipped_prep() { return 0; }; od_park_var() { :; }; od_unf_path() { echo "$STATE/odfetch.$1/unfetched.$2"; }   # NWP-20261130-03
+    od_fetch_data() { echo "od_fetch_data $1" >> "$ROOT/od.log"; [ "$OD_MODE" = ok ]; }; od_listed() { return 1; }; od_block_app() { return 0; }; od_unblock_app() { :; }; od_pending_clear() { :; }; od_block_installed() { :; }; od_shipped_prep() { return 0; }; od_park_var() { :; }; od_unf_path() { echo "$STATE/odfetch.$1/unfetched.$2"; }   # NWP-20261130-03
     chown() { echo "chown $*" >> "$ROOT/chown.log"; }
     case "$CP_MODE" in
       splitfail) cp() { case "$1" in *split_config.apk) return 1 ;; esac; command cp "$@"; } ;;
@@ -107,6 +134,10 @@ esac"
   cmp -s "$root/orig/split_config.apk" "$files/.appcode/$PKG/split_config.apk" 2>/dev/null && echo SPLIT-WHOLE
   [ -e "$files/.appcode/other/base.apk" ] && echo HAVE-SIBLING
   [ -e "$root/nowhere/fetchapp/$PKG" ] && echo HAVE-STAGE
+  { [ -e "$root/nowhere/matapp/12/$PKG" ] || [ -L "$root/nowhere/matapp/12/$PKG" ]; } && echo HAVE-MSTAGE
+  { [ -f "$root/target/base.apk" ] && [ -f "$root/target/split_config.apk" ]; } && echo TARGET-INTACT
+  { [ -f "$root/target/$PKG/base.apk" ] && [ -f "$root/target/$PKG/split_config.apk" ]; } && echo UTARGET-INTACT
+  [ -f "$root/od.log" ] && echo RAN-ODFETCH
   [ -e "$root/user/12/com.nowhere.chooser" ] && echo HAVE-CHOOSER
   [ -e "$files/.appcode" ] && [ "$chooser" = no ] && echo MADE-APPCODE
   log=$(grep -o 'materializeapp [^ ]* CANCELLED for a sign-out' "$root/log" 2>/dev/null)
@@ -179,6 +210,37 @@ suite() {
     expect "stageapp (h) no chooser dir -> ERR-STAGE, stage GONE" "reply=ERR-STAGE" -- HAVE-STAGE HAVE-PKG HAVE-CHOOSER
     out=$(run_case "$sh" "$helper" "$sarm" stageapp fail yes none)
     expect "stageapp (i) no stage dir -> ERR-STAGE, no set, (j) sibling kept" "reply=ERR-STAGE" HAVE-SIBLING -- HAVE-PKG HAVE-STAGE
+
+    out=$(run_case "$sh" "$helper" "$marm" materializeapp ok yes mapks none no staged ok)
+    expect "materializeapp (s1) staged set + data OK -> OK, both copied whole, stage GONE, restore-app never run" \
+      "reply=OK $PKG" HAVE-BASE HAVE-SPLIT BASE-WHOLE SPLIT-WHOLE HAVE-SIBLING RAN-ODFETCH -- HAVE-MSTAGE odenv=
+    expect "materializeapp (s1) chowns the set to the chooser dir's owner" "chown: chown -R 4242:4242 ROOT/user/12/com.nowhere.chooser/files/.appcode"
+    out=$(run_case "$sh" "$helper" "$marm" materializeapp ok yes mapks none no staged fail)
+    expect "materializeapp (s2) the data fetch fails -> ERR-FETCH, no set, stage GONE" \
+      "reply=ERR-FETCH" HAVE-SIBLING -- HAVE-PKG HAVE-MSTAGE odenv= "reply=OK"
+    out=$(run_case "$sh" "$helper" "$marm" materializeapp ok yes none none no staged ok)
+    expect "materializeapp (s3) no stage dir -> ERR-FETCH, restore-app never run" "reply=ERR-FETCH" -- HAVE-PKG odenv= RAN-ODFETCH
+    out=$(run_case "$sh" "$helper" "$marm" materializeapp ok yes mlink none no staged ok)
+    expect "materializeapp (s4) the stage is a link -> ERR-FETCH, the target untouched" \
+      "reply=ERR-FETCH" TARGET-INTACT -- HAVE-PKG odenv= RAN-ODFETCH
+    out=$(run_case "$sh" "$helper" "$marm" materializeapp ok yes mulink none no staged ok)
+    expect "materializeapp (s4b) matapp/<uid> is a link -> ERR-FETCH, the target untouched" \
+      "reply=ERR-FETCH" UTARGET-INTACT -- HAVE-PKG odenv= RAN-ODFETCH
+    out=$(run_case "$sh" "$helper" "$marm" materializeapp ok yes mapks splitfail no staged ok)
+    expect "materializeapp (s5) a split cp fails -> ERR-FETCH, no set, stage GONE" \
+      "reply=ERR-FETCH" HAVE-SIBLING -- HAVE-PKG HAVE-BASE HAVE-SPLIT HAVE-MSTAGE odenv=
+    out=$(run_case "$sh" "$helper" "$marm" materializeapp ok yes mapks splitcut no staged ok)
+    expect "materializeapp (s5) a split copied cut (cp exit 0) -> ERR-FETCH, no set, stage GONE" \
+      "reply=ERR-FETCH" HAVE-SIBLING -- HAVE-PKG HAVE-BASE HAVE-SPLIT HAVE-MSTAGE odenv=
+    out=$(run_case "$sh" "$helper" "$marm" materializeapp ok yes mapks splitcut yes staged ok)
+    expect "materializeapp (s5c) a cut copy with the sign-out marker -> ERR-CANCELLED, no set, stage GONE" \
+      "reply=ERR-CANCELLED" "cancellog=materializeapp $PKG CANCELLED for a sign-out" -- HAVE-PKG HAVE-MSTAGE reply=ERR-FETCH
+    out=$(run_case "$sh" "$helper" "$marm" materializeapp ok yes mapks none no "" ok)
+    expect "materializeapp (s6) an empty kind is case (a): restore-app runs, the daemon's stage is not read" \
+      "reply=OK $PKG" HAVE-BASE "odenv=ROOT/state/od-cancel" HAVE-MSTAGE -- HAVE-SPLIT
+    out=$(run_case "$sh" "$helper" "$marm" materializeapp ok yes mapks none no staged ok 1a)
+    expect "materializeapp (s7) a uid that is not all digits -> ERR-FETCH, restore-app never run" \
+      "reply=ERR-FETCH" -- HAVE-PKG odenv= RAN-ODFETCH
   done
   [ -n "$quiet" ] || printf 'shells: %s\n%d passed, %d failed\n' "${SHELLS[*]}" "$p" "$x"
   [ "$x" = 0 ]
@@ -215,6 +277,11 @@ mut_arm "materializeapp: success no longer requires the dir"      materializeapp
 mut_arm "materializeapp A5: the sign-out marker test removed"     materializeapp '[ -e "$STATE/od-cancel" ]' 'false'
 mut_arm "materializeapp A6: the agent is not told the marker path" materializeapp ' NOWHERE_OD_CANCEL="$STATE/od-cancel"' ''
 mut_arm "materializeapp A7: the marker is checked on the success path" materializeapp 'echo "OK $pkg" > "$RES"' 'if [ -e "$STATE/od-cancel" ]; then echo "ERR-CANCELLED" > "$RES"; else echo "OK $pkg" > "$RES"; fi'
+mut_arm "materializeapp s3: a missing stage falls back to restore-app" materializeapp '_mbad="no stage"' 'skind=""'
+mut_arm "materializeapp s4: the stage link check removed"           materializeapp ' || [ -L "/data/nowhere/matapp/$uid/$pkg" ]' ''
+mut_arm "materializeapp s1: the copy leaves the stage"              materializeapp '      rm -rf "$MSTAGE"' '      :'
+mut_arm "materializeapp s2: a failed data fetch leaves the stage"   materializeapp 'if [ -n "$MSTAGE" ]; then rm -rf "$MSTAGE"; fi' ':'
+mut_arm "materializeapp s5: the staged copy is not compared"        materializeapp ' && cmp -s "$_a" "$_d"' ''
 mut_arm "stageapp: success path leaves the stage"                 stageapp '      rm -rf "$STAGE"  ' '      :  '
 mut_arm "stageapp: no stage/chooser dir leaves the stage"         stageapp 'rm -rf "$STAGE" 2>/dev/null' ':'
 mut_arm "stageapp: no apk landed keeps the half-made set (g)"     stageapp 'rm -rf "$APPCODE/$pkg"; echo "[roamd] stageapp $pkg FAILED ($n of' 'echo "[roamd] stageapp $pkg FAILED ($n of'

@@ -101,7 +101,7 @@ nth() {
 
 # NOWHERE-1222's colour-literal pattern (test-gate-palette-java.sh), plus the Color.argb and Color.rgb builders.
 FORBIDDEN='0[xX][0-9A-Fa-f]{8}|parseColor\(|Color\.(BLACK|WHITE|GRAY|DKGRAY|LTGRAY|RED|GREEN|BLUE|YELLOW|CYAN|MAGENTA)\b|Color\.(argb|rgb)\('
-GLYPH_NEW='lookGlyph = new LookGlyphView(this, MUTED, getResources().getDisplayMetrics().density, GateLookGlyph.sun(GatePalette.active()));'
+GLYPH_NEW='lookGlyph = new LookGlyphView(this, pal.glyph, getResources().getDisplayMetrics().density, GateLookGlyph.sun(GatePalette.active()));'
 GLYPH_DESC='lookGlyph.setContentDescription(GateLookGlyph.description(GatePalette.active()));'
 GLYPH_CLICK='lookGlyph.setOnClickListener(v -> toggleGateLook());'
 GUARD='if (loginInProgress || resumeBusy || signingOut || switchingIn || coverShown || nfcLoginInFlight) return;'
@@ -131,12 +131,12 @@ suite() {
   case "$rc" in 0) ;; 1) fails=1 ;; 3) echo "  the class or the cases did not compile" >&2; return 3 ;; *) return 2 ;; esac
   all=$(nocomment "$(cat "$f")")
 
-  # G1 onCreate: the glyph, its sun flag, description and click, added to topRight once, before the help "?".
+  # G1 onCreate: the glyph, its sun flag, description and click, added to the top bar (topBar, NWP-20261211-10) once, before the help "?".
   b=$(nocomment "$(body "$f" 'protected void onCreate(Bundle b) {')")
   if [ -z "$b" ]; then echo "--- FAIL G1: no onCreate(Bundle) in $f" >&2; fails=1
   else
     for x in "$GLYPH_NEW" "$GLYPH_DESC" "$GLYPH_CLICK"; do one "$b" "$x" G1 >/dev/null || fails=1; done
-    if la=$(one "$b" 'topRight.addView(lookGlyph, ' G1) && lb=$(one "$b" 'topRight.addView(helpIcon, ' G1); then
+    if la=$(one "$b" 'topBar.addView(lookGlyph, ' G1) && lb=$(one "$b" 'topBar.addView(helpIcon, ' G1); then
       [ "$la" -lt "$lb" ] || { echo "--- FAIL G1: the sun/moon at $la is not added before the help \"?\" at $lb" >&2; fails=1; }
     else fails=1
     fi
@@ -147,7 +147,7 @@ suite() {
   # added; nothing else sets the glyph's visibility.
   b=$(nocomment "$(body "$f" 'protected void onCreate(Bundle b) {')")
   if lo=$(one "$b" "$OWNER_READ" G7) && lg=$(one "$b" "$GLYPH_NEW" G7) && lgone=$(one "$b" "$OWNER_GONE" G7) \
-     && la=$(one "$b" 'topRight.addView(lookGlyph, ' G7); then
+     && la=$(one "$b" 'topBar.addView(lookGlyph, ' G7); then
     [ "$lo" -lt "$lg" ] && [ "$lg" -lt "$lgone" ] && [ "$lgone" -lt "$la" ] || {
       echo "--- FAIL G7: key read at $lo, glyph created at $lg, GONE at $lgone, added at $la: want that order" >&2; fails=1; }
   else fails=1
@@ -265,7 +265,7 @@ mut 'M3 the guard removed' act 's/\n[ \t]*if \(loginInProgress \|\| resumeBusy[^
 mut 'M4 apply() for commit()' act 's/GateLookGlyph\.next\(stored\)\)\.commit\(\);/GateLookGlyph.next(stored)).apply();/' 'G2'
 mut 'M5 recreate() also on a failed commit' act 's/(private void toggleGateLook\(\).*?\n[^\n]*GateLookCopy\.FAILED[^\n]*)/$1\n        recreate();/s' 'G2'
 mut 'M6 lookGlyph dropped from lockGateForm' act 's/helpIcon, lookGlyph, /helpIcon, /' 'G4'
-mut 'M7 the glyph added after the gear' act 's/(\n[ \t]*topRight\.addView\(lookGlyph,[^\n]*)(.*?\n[ \t]*topRight\.addView\(gear,[^\n]*)/$2$1/s' 'G1'
+mut 'M7 the glyph added after the gear' act 's/(\n[ \t]*topBar\.addView\(lookGlyph,[^\n]*)(.*?\n[ \t]*topBar\.addView\(gear,[^\n]*)/$2$1/s' 'G1'
 mut 'M8 toggleGateLook dropped from the threat-model row' tm 's/^(\| `shared_prefs\/nowhere_gate\.xml` \|[^\n]*)$/my $r = $1; $r =~ s{toggleGateLook}{}g; $r/me' 'G6'
 mut 'M9 a colour literal in LookGlyphView' act 's/(LookGlyphView\(android\.content\.Context c, int color, float density, boolean sun\) \{)/$1\n            int unused = 0xFF000000;/' 'G5'
 mut 'M10 toggleGateLook moved above buildGateLookScreen' act 's/(\n    \/\*\* NWP-20261115-16 \(docs\/product-decisions\.md, 2026-10-26\): the gate.s look.*?)(\n    \/\*\* NWP-20261117-25 \(docs\/product-decisions\.md, 2026-10-29[^\n]*.*?\n    private void toggleGateLook\(\) \{.*?\n    \}\n)/$2$1/s' 'G3'

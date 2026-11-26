@@ -11,7 +11,8 @@
 # again, with green CI.
 #
 # SaveLinesRefresh is pure java.lang and is compiled here with BackNowCycle (its one parser) and its cases. Source
-# pins (comment lines stripped) hold showYourData, loadSealDelta, startSaveLinesPoll, onPause and onResume.
+# pins (comment lines stripped) hold showData (the Data screen, which holds Your data since NWP-20261213-05),
+# loadSealDelta, startSaveLinesPoll, onPause and onResume.
 #
 # ⚠ IT FAILS WHEN THERE IS NO JAVAC, IT NEVER SKIPS. javac comes from PATH, else from the build host's JDK below;
 # the version is printed first so the log proves which compiler ran.
@@ -77,7 +78,7 @@ nline() { printf '%s\n' "$1" | sed -n "${2}p" | sed 's/^[ \t]*//'; }
 # pins <ProfileActivity.java> -> 0 when the wiring holds, 1 otherwise.
 pins() {
   local pa="$1" bad=0 syd lsd ssp onr onp n l p s fin
-  syd=$(mbody "$pa" 'private void showYourData\(\) \{')
+  syd=$(mbody "$pa" 'private void showData\(\) \{')
   lsd=$(mbody "$pa" 'private void loadSealDelta\(\) \{')
   ssp=$(mbody "$pa" 'private void startSaveLinesPoll\(final TextView mine\) \{')
   onr=$(mbody "$pa" 'protected void onResume\(\) \{')
@@ -85,13 +86,13 @@ pins() {
   # A missing body is reported and the checks still run, so each one shows what it holds.
   for n in syd lsd ssp onr onp; do [ -n "${!n}" ] || { echo "  FAIL  pins: $n body not found" >&2; bad=1; }; done
 
-  # P1: showYourData starts the poll for its own headline view, after the first paint.
+  # P1: showData starts the poll for its own headline view, after the first paint.
   l=$(fline "$syd" 'loadSealDelta();'); p=$(fline "$syd" 'startSaveLinesPoll(savedHeadTv);')
   if [ "$(fcount "$syd" 'loadSealDelta();')" -ne 1 ] || [ "$(fcount "$syd" 'startSaveLinesPoll(')" -ne 1 ] \
      || [ -z "$p" ]; then
-    echo "  FAIL  P1 showYourData does not call loadSealDelta() and startSaveLinesPoll(savedHeadTv) once each" >&2; bad=1
+    echo "  FAIL  P1 showData does not call loadSealDelta() and startSaveLinesPoll(savedHeadTv) once each" >&2; bad=1
   elif [ "$p" -le "$l" ]; then
-    echo "  FAIL  P1 showYourData starts the poll before its loadSealDelta()" >&2; bad=1
+    echo "  FAIL  P1 showData starts the poll before its loadSealDelta()" >&2; bad=1
   fi
 
   # P2: loadSealDelta marks itself loading first, records GET-SEAL-LANDED before SEAL-DELTA, and clears the mark in a
@@ -173,7 +174,7 @@ mut "M5 keepPolling ignores attached" \
   's/return sameView && attached && !finishing;/return sameView \&\& !finishing;/' || fails=$((fails+1))
 mut "M6 keepPolling ignores sameView" \
   's/return sameView && attached && !finishing;/return attached \&\& !finishing;/' || fails=$((fails+1))
-mutpin "M7 showYourData never starts the poll" 's/\n *startSaveLinesPoll\(savedHeadTv\);[^\n]*//' || fails=$((fails+1))
+mutpin "M7 showData never starts the poll" 's/\n *startSaveLinesPoll\(savedHeadTv\);[^\n]*//' || fails=$((fails+1))
 mutpin "M8 loadSealDelta never records its stamp" \
   's/\n *saveLines\.painted\(SaveLinesRefresh\.parseLanded\(sendDaemon\("GET-SEAL-LANDED\\n"\)\)\);//' || fails=$((fails+1))
 mutpin "M9 loadSealDelta records its stamp after the SEAL-DELTA read" \

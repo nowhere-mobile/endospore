@@ -6,7 +6,8 @@
 # (docs/product-decisions.md) decided the words: a failed save is soft red and says so, a held-back one is plain grey.
 # SaveStatusLine holds the words (pure, java.lang only) and is compiled here with its cases; source pins over
 # ProfileActivity.showConfirm check that the SEAL-DELTA verdict reaches it and that an error line is painted through
-# StatusLine.error.
+# StatusLine.error. Since NWP-20261213-02 the line is the Session tab's save row, without its "Signed in · " prefix
+# (SessionTab.saveText).
 #
 # ⚠ IT FAILS WHEN THERE IS NO JAVAC, IT NEVER SKIPS. javac comes from PATH, else from the build host's JDK below.
 #
@@ -63,7 +64,9 @@ source_check() {
     'final String verdict = o.optString("verdict", "");' \
     'final String line = SaveStatusLine.text(run, lastOK > 0 ? fmtAgo(lastOK) : null, verdict);' \
     'final boolean err = run.isEmpty() && SaveStatusLine.isError(verdict);' \
-    'runOnUiThread(() -> { if (err) StatusLine.error(stv, line); else stv.setText(line); });'; do
+    'final String saved = SessionTab.saveText(line);' \
+    'sessionDot(dot, err);' \
+    'if (err) StatusLine.error(stv, saved); else stv.setText(saved);'; do
     n=$(printf '%s\n' "$body" | grep -cF -- "$pin")
     [ "$n" -eq 1 ] || { echo "  FAIL  showConfirm holds this line $n times, want 1: $pin" >&2; bad=1; }
   done
@@ -111,7 +114,7 @@ mut "M2 saved-ago variant dropped" 's/return saved \? "Signed in · saved " \+ s
 mut "M3 run no longer first" 's/(        if \(run != null[^\n]*\n)(.*?)(        if \(saved\))/$2$1$3/s' || fails=$((fails+1))
 mut "M4 isError true for refused" 's/"fail"\.equals\(verdict\) \|\| "nocredit"\.equals\(verdict\)/"fail".equals(verdict) || "nocredit".equals(verdict) || "refused".equals(verdict)/' || fails=$((fails+1))
 mutsrc "S1 the run guard dropped (red saving now while a failed save is retried)" 's/run\.isEmpty\(\) && //' || fails=$((fails+1))
-mutsrc "S2 a failure line painted grey" 's/if \(err\) StatusLine\.error\(stv, line\); else stv\.setText\(line\);/stv.setText(line);/' || fails=$((fails+1))
+mutsrc "S2 a failure line painted grey" 's/if \(err\) StatusLine\.error\(stv, saved\); else stv\.setText\(saved\);/stv.setText(saved);/' || fails=$((fails+1))
 mutsrc "S3 SaveStatusLine.text handed \"\" for the verdict" 's/(SaveStatusLine\.text\(run, lastOK > 0 \? fmtAgo\(lastOK\) : null, )verdict\)/$1"")/' || fails=$((fails+1))
 mutsrc "S4 the verdict not read" 's/o\.optString\("verdict", ""\)/""/' || fails=$((fails+1))
 [ "$fails" -eq 0 ] && echo "== all mutations convicted" || { echo "== $fails mutation(s) not convicted"; exit 1; }

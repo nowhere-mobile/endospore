@@ -16,8 +16,8 @@ import java.io.File;
 
 /**
  * NWP-20261207-12 (Q106 S6b, half 2, O3): the media half of the landing line. A sign-in whose background media set is
- * over 200 files or 50 MiB says so once: {@link MediaLanding#IN_CARD} in the Auto sweep's card when one is open, else
- * this one-line card with {@link MediaLanding#ALONE} and Got it. The rule, the words (drafts) and the residuals are
+ * over 200 files or 50 MiB says so once: the {@link MediaLanding#ROW_LABEL} row in the Auto sweep's card when one is
+ * open, else this one-line card with {@link MediaLanding#ALONE} and Got it. The rule, the words (drafts) and the residuals are
  * {@link MediaLanding}'s.
  *
  * {@link #check} runs on its own daemon thread from {@link UnarchiveService}'s switch-landing start (every sign-in and

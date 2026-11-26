@@ -67,8 +67,8 @@ echo \$?"
   [ "$rc" = 0 ] && ok "returns 0 after a pin that failed (the grant goes on)" || no "rc 1 returned '$rc'"
 
   n=$(grep -c 'set-home-activity' "$arm")
-  line_home=$(grep -n '^    home_pin "\$uid"$' "$arm" | head -1 | cut -d: -f1)
-  line_nav=$(grep -n '^    nav_apply "\$uid"' "$arm" | head -1 | cut -d: -f1)
+  line_home=$(grep -n '^      home_pin "\$uid"$' "$arm" | head -1 | cut -d: -f1)
+  line_nav=$(grep -n '^      nav_apply "\$uid"' "$arm" | head -1 | cut -d: -f1)
   if [ -n "$line_home" ] && [ -n "$line_nav" ] && [ "$line_home" -lt "$line_nav" ]; then ok "the arm calls home_pin \"\$uid\" before nav_apply"
   else no "the arm's home_pin call is missing or not before nav_apply (home=${line_home:-none} nav=${line_nav:-none})"; fi
   [ "$n" = 0 ] && ok "the arm holds no bare set-home-activity line" || no "the arm still holds $n set-home-activity line(s)"
@@ -104,6 +104,6 @@ mutant() {  # $1 label, $2 sed expr
 mutant "the status is ignored (the old code: pinned on both paths)" 's|^  if \[ "\$_rc" = 0 \]; then$|  if true; then|'
 mutant "the FAILED line on a pin that landed"                        's|^  if \[ "\$_rc" = 0 \]; then$|  if false; then|'
 mutant "the pin goes to user 0"                                      '/^home_pin() {$/,/^}$/ s|--user "\$_uid"|--user 0|'
-mutant "the arm's home_pin call is removed"                          '/^    home_pin "\$uid"$/d'
+mutant "the arm's home_pin call is removed"                          '/^      home_pin "\$uid"$/d'
 echo; [ "$MRC" = 0 ] && echo "all mutants convicted" || echo "SOME MUTANTS NOT CONVICTED"
 exit $MRC

@@ -5,11 +5,11 @@
 # that screen offers it only when the stored wallet is proven DAMAGED, behind a dialog that says what is given up, with
 # the safe way out the default: since NWP-20261206-06 an amber sheet whose green Not now only closes it and whose
 # red-outlined Repair runs the CONFIRM (ReportRepairSheets.repairCredit). WalletRepairCopy (pure, java.lang only) holds
-# the reply classifier and the copy and is compiled here with its cases; source checks over showStorage pin, byte for
+# the reply classifier and the copy and is compiled here with its cases; source checks over buildStorageCard pin, byte for
 # byte, that the CHECK runs on the plan thread and the button is created only under the DAMAGED verdict, that CONFIRM is
 # sent only from the sheet's red Repair button (slot 1, never the green slot 0) after it disables the button, and that a
 # repair repaints the summary only from the last GET-BILLING reply: the CONFIRM thread's one body write is the pinned
-# repaint from lastBill[0], it never assigns lastBill[0] or lastEnt[0], CONFIRM is its only daemon call, and showStorage
+# repaint from lastBill[0], it never assigns lastBill[0] or lastEnt[0], CONFIRM is its only daemon call, and buildStorageCard
 # builds one GET-BILLING request in any send form.
 #
 # ⚠ IT FAILS WHEN THERE IS NO JAVAC, IT NEVER SKIPS. javac comes from PATH, else from the build host's JDK below.

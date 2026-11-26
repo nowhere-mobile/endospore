@@ -15,6 +15,7 @@ import com.nowhere.chooser.PopupSheet.Picker;
 import com.nowhere.chooser.PopupSheet.Progress;
 import com.nowhere.chooser.PopupSheet.Style;
 import com.nowhere.chooser.PopupSheet.Tone;
+import com.nowhere.chooser.PopupSheet.Working;
 
 /** NWP-20261201-28: the shared sheet's rules and the Privacy level models. Each failure line names its case. */
 final class PopupSheetCases {
@@ -147,6 +148,17 @@ final class PopupSheetCases {
                 PopupSheet.R_WARNING_BUTTONS);
         fires("R_GOT_IT_TONE destructive", PopupSheet.violations(conf(Tone.DESTRUCTIVE, b(PopupSheet.GOT_IT, Style.OUTLINED))),
                 PopupSheet.R_GOT_IT_TONE, PopupSheet.R_DESTRUCTIVE_ORDER);
+        // NWP-20261211-22 (a draft for Chester's mockup): the build warning's lone green Continue is a warning notice too.
+        check("CONTINUE is Continue", "Continue".equals(PopupSheet.CONTINUE));
+        check("a warning notice: one green Continue", PopupSheet.violations(conf(Tone.WARNING,
+                b(PopupSheet.CONTINUE, Style.GREEN_FILLED))).isEmpty());
+        fires("R_WARNING_BUTTONS a lone outlined Continue", PopupSheet.violations(conf(Tone.WARNING,
+                b(PopupSheet.CONTINUE, Style.OUTLINED))), PopupSheet.R_WARNING_BUTTONS);
+        fires("R_WARNING_BUTTONS Continue beside another button", PopupSheet.violations(conf(Tone.WARNING,
+                b(PopupSheet.CONTINUE, Style.GREEN_FILLED), b(PopupSheet.NOT_NOW, Style.OUTLINED))),
+                PopupSheet.R_WARNING_BUTTONS);
+        fires("R_WARNING_BUTTONS a lone green Go on", PopupSheet.violations(conf(Tone.WARNING,
+                b("Go on", Style.GREEN_FILLED))), PopupSheet.R_WARNING_BUTTONS);
 
         // NWP-20261208-28: a retry warning and a progress sheet.
         check("a retry warning passes", PopupSheet.violations(retry(true, b("Try again", Style.GREEN_FILLED),
@@ -164,6 +176,13 @@ final class PopupSheetCases {
                 "One sentence.", null, Arrays.asList(b("Try again", Style.GREEN_FILLED), b("Risk it", Style.RED_OUTLINED)),
                 true)), PopupSheet.R_ROUTINE_BUTTONS);
         check("5-arg Confirm has retry false", !routine().retry && !warning().retry);
+
+        // NWP-20261211-22 (a draft for Chester's mockup): a working sheet is one sentence.
+        check("working valid", PopupSheet.violations(new Working("Saving your storage credit, then restarting…")).isEmpty());
+        fires("R_EMPTY working empty", PopupSheet.violations(new Working("")), PopupSheet.R_EMPTY);
+        fires("R_EMPTY working null text", PopupSheet.violations(new Working(null)), PopupSheet.R_EMPTY);
+        fires("R_EMPTY working null", PopupSheet.violations((Working) null), PopupSheet.R_EMPTY);
+        fires("R_AMPERSAND working", PopupSheet.violations(new Working("Saving & restarting…")), PopupSheet.R_AMPERSAND);
 
         check("progress valid", PopupSheet.violations(new Progress("Working…", "One sentence.", "A line")).isEmpty());
         fires("R_PROGRESS no …", PopupSheet.violations(new Progress("Working", "One sentence.", "A line")),

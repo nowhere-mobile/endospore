@@ -98,7 +98,7 @@ mut "J22 a failed write is not redrawn: the switches keep the tap, not the file"
 mut "J23 a failed write drops its APPLY-LOCATION (the phone keeps the old value)" 's/            if \(!saved\) showLocationServices\(\);/            if (!saved) { showLocationServices(); return; }/' || fails=$((fails+1))
 mut "J24 every answer is toasted as if still chosen" 's/boolean stillChosen = locPrefOn\(readPrefValue\(key\)\) == want;/boolean stillChosen = true;/' || fails=$((fails+1))
 mut "J25 the Geocoding row stores under netloc"     's/                PREF_GEOCODER\), new LinearLayout\.LayoutParams\(MATCH, WRAP\)\);/                PREF_NETLOC), new LinearLayout.LayoutParams(MATCH, WRAP));/' || fails=$((fails+1))
-mut "J26 Preferences never offers the screen"       's/            if \(locOffered\(sessionType, offlineSession, locServicesAvailable\(\)\)\) \{/            if (false) {/' || fails=$((fails+1))
+mut "J26 Settings never offers the screen"          's/        if \(locOffered\(sessionType, offlineSession, locServicesAvailable\(\)\)\) \{/        if (false) {/' || fails=$((fails+1))
 mut "J27 the provider test always passes"           's/        return new java\.io\.File\(LOC_PROVIDER_APK\)\.isFile\(\);/        return true;/' || fails=$((fails+1))
 mut "J28 every session is offered the screen"       's/return providerPresent && !offline && "STORED"\.equals\(sessionType\);/return providerPresent;/' || fails=$((fails+1))
 mut "J29 the offline flag is ignored"               's/return providerPresent && !offline && "STORED"/return providerPresent \&\& "STORED"/' || fails=$((fails+1))

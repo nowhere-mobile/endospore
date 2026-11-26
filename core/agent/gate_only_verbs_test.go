@@ -17,14 +17,16 @@ import (
 // NWP-20261118-15 adds GRANT-PERMS, PREFETCH-ARM, PREFETCH-DISARM, REKEY-ARM, REKEY-DISARM, REKEY-WAIT-WIFI,
 // REKEY-WAIT-NET and REKEY-WAIT-BATTERY: their one sender is user-0 gate code too.
 // NWP-20261125-15 adds RERUN-REAP: only the gate re-runs a teardown after its own deadline.
+// NWP-20261211-16 adds SIGNIN-HOME: only the gate times a sign-in from its tap to the switch.
 // NWP-20261201-03 adds SAVE-NET-UNMETERED and SAVE-NET-METERED: only the gate's slow tick reports the network.
+// NWP-20261211-07 adds SSAID-PREP: only the gate creates a sign-in's user and prepares its SSAID seed.
 // session's chooser shares the gate's appId and SELinux domain, so the accept-time pin alone cannot tell the two apart.
 // The seams (ownerPeerUID, the worker, the reap queue) are package-global, so nothing here is parallel.
 
 var gateOnlyVerbs = []string{
 	"CLEAN-STORAGE", "BOOT-SWEEP", "BT-WIPE", "ACK-REAP", "CLEAR-COLDLOCK", "CLAIM-COLDLOCK", "GET-GATE-ALARM", "OTA-APPLY",
-	"SET-OTA-AUTO", "SET-OTA-TIME", "SET-SYNC-INTERVAL", "SEED-SSAID", "EVICT-RECHECK-SAVED",
-	"SIGNIN-SHOWN", "SET-DEVICE-LABEL", "DROP-SSAID",
+	"SET-OTA-AUTO", "SET-OTA-TIME", "SET-SYNC-INTERVAL", "SEED-SSAID", "SSAID-PREP", "EVICT-RECHECK-SAVED",
+	"SIGNIN-SHOWN", "SIGNIN-HOME", "SET-DEVICE-LABEL", "DROP-SSAID",
 	"GRANT-PERMS", "PREFETCH-ARM", "PREFETCH-DISARM",
 	"REKEY-ARM", "REKEY-DISARM", "REKEY-WAIT-WIFI", "REKEY-WAIT-NET", "REKEY-WAIT-BATTERY",
 	"RERUN-REAP",
@@ -226,6 +228,20 @@ func gateOnlyFixture(t *testing.T, verb string, plan []abPlan) (f *abInit, rest 
 		}
 	case "SEED-SSAID":
 		return f, "katname\nkatpass\n10\n", noWorker
+	case "SSAID-PREP":
+		ssaidPrepMu.Lock()
+		ssaidPrepCur = nil
+		ssaidPrepMu.Unlock()
+		return f, "katname\nkatpass\n", func(t *testing.T, label string) {
+			t.Helper()
+			ssaidPrepMu.Lock()
+			s := ssaidPrepCur
+			ssaidPrepMu.Unlock()
+			if s != nil {
+				t.Errorf("%s: an SSAID seed was prepared", label)
+			}
+			noWorker(t, label)
+		}
 	case "DROP-SSAID":
 		return f, "17\n", noWorker
 	case "EVICT-RECHECK-SAVED":
@@ -240,6 +256,18 @@ func gateOnlyFixture(t *testing.T, verb string, plan []abPlan) (f *abInit, rest 
 			t.Helper()
 			if _, err := os.Stat(filepath.Join(dest, signinFailFile)); err == nil {
 				t.Errorf("%s: a failure record was written", label)
+			}
+		}
+	case "SIGNIN-HOME":
+		// A live session of uid 15 with its summary in dest: the gate would get OK and three lines appended.
+		t.Setenv("NOWHERE_STATE", dest)
+		if err := markRoamSession(dest, "gohome", "pw-gohome", "15", ""); err != nil {
+			t.Fatal(err)
+		}
+		return f, "15\n9000\n3000\n2000\n", func(t *testing.T, label string) {
+			t.Helper()
+			if _, err := os.Stat(filepath.Join(dest, signinSummaryPrefix+"15")); err == nil {
+				t.Errorf("%s: a sign-in summary was written", label)
 			}
 		}
 	case "SET-DEVICE-LABEL":
@@ -390,6 +418,9 @@ func TestGateOnlyVerbs_GateAndRootReachTheHandler(t *testing.T) {
 				case "SEED-SSAID":
 					// Empty name and user: the handler is reached and answers before any prefetch, derive or worker op.
 					rest, want = "\n\n\n", "ERR-ARGS"
+				case "SSAID-PREP":
+					// Empty name and passphrase: the arm is reached and answers before it starts any job.
+					rest, want = "\n\n", "ERR-ARGS"
 				case "DROP-SSAID":
 					// An empty uid: the handler is reached and answers before any worker op.
 					rest, want = "\n", "ERR-UID"
@@ -414,6 +445,11 @@ func TestGateOnlyVerbs_GateAndRootReachTheHandler(t *testing.T) {
 				case "SIGNIN-SHOWN":
 					if b, err := os.ReadFile(filepath.Join(f.dest, signinFailFile)); err != nil || !strings.HasPrefix(string(b), "slow\t") {
 						t.Errorf("the failure record reads %q (%v), want one starting slow", b, err)
+					}
+				case "SIGNIN-HOME":
+					want := "v=1 phase=home ms=9000\nv=1 phase=create ms=3000\nv=1 phase=switch ms=2000\n"
+					if b, err := os.ReadFile(filepath.Join(f.dest, signinSummaryPrefix+"15")); err != nil || string(b) != want {
+						t.Errorf("the sign-in summary reads %q (%v), want %q", b, err, want)
 					}
 				case "GET-GATE-ALARM":
 					if _, err := os.Stat(filepath.Join(f.dest, "gate-alarm")); err == nil {

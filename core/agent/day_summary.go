@@ -16,7 +16,7 @@ package main
 // The opt-in marker is $STATE/day-summary-on.<uid>; the summary is $STATE/day-summary.<uid> (the state tmpfs),
 // written only while the marker exists. Its only line shapes, one per event:
 //
-//	v=1 t=<unix s> ev=signin ms=<vault>+<de>+<media>+<apps>+<sys>                     DIAG-SUMMARY on, from signin-summary.<uid>
+//	v=1 t=<unix s> ev=signin ms=<vault>+<de>+<media>+<apps>+<sys> home=<n|->           DIAG-SUMMARY on, from signin-summary.<uid>
 //	v=1 t=<unix s> ev=save ms=<n> rc=<ok|partial|refused|timeout|busy|err> kib=<n|->   triggerRoamWorkerKind, periodic + manual
 //	v=1 t=<unix s> ev=sweep apps=<n> ok=<n> fail=<n> ms=<n>                            DIAG-EVENT sweep (the chooser's Auto sweep)
 //	v=1 t=<unix s> ev=report kind=<scheduled|by_hand|none> rc=<ok|net|nogw|toobig|disabled|http>
@@ -38,6 +38,12 @@ package main
 // roamd notes only closed codes in $STATE/.vpndiag.<uid>, and the take drops any record line of another shape.
 //
 // The signin line's times exclude the heal since NWP-20261130-08 (signin_summary.go); this line carries no heal figure.
+//
+// Its home (NWP-20261211-16) is signin_home_ms, the gate's tap to the switch completing (signin_home.go), "-" when the
+// summary has no home line. The signin line is written ONCE, at the session's first `DIAG-SUMMARY on`, which the
+// in-session chooser sends from DiagReportJob.arm at the landing's Auto sweep (UnarchiveService.sweepAuto). When that
+// lands before the gate's SIGNIN-HOME, the line reads home=- for the whole session: the in-session report's
+// signin_home_ms key still carries the number. No second signin line is written and the first is never rewritten.
 //
 // A save line's kib (NWP-20261128-29) is that run's upload KiB, the sum of <dest>/seal-split (push_stat.go), or "-"
 // when the run left none. A save line without kib (written before NWP-20261128-29) still reads.
@@ -99,7 +105,7 @@ var daySummaryNow = time.Now
 var daySummaryMu sync.Mutex
 
 // The file's only accepted line shapes, and DIAG-EVENT's only accepted argument.
-var daySummarySigninRe = regexp.MustCompile(`^v=1 t=([0-9]{1,12}) ev=signin ms=([0-9]{1,12}|-)\+([0-9]{1,12}|-)\+([0-9]{1,12}|-)\+([0-9]{1,12}|-)\+([0-9]{1,12}|-)$`)
+var daySummarySigninRe = regexp.MustCompile(`^v=1 t=([0-9]{1,12}) ev=signin ms=([0-9]{1,12}|-)\+([0-9]{1,12}|-)\+([0-9]{1,12}|-)\+([0-9]{1,12}|-)\+([0-9]{1,12}|-) home=([0-9]{1,12}|-)$`)
 var daySummarySaveRe = regexp.MustCompile(`^v=1 t=([0-9]{1,12}) ev=save ms=([0-9]{1,12}) rc=(ok|partial|refused|timeout|busy|err)( kib=([0-9]{1,15}|-))?$`)
 var daySummarySweepRe = regexp.MustCompile(`^v=1 t=([0-9]{1,12}) ev=sweep apps=([0-9]{1,12}) ok=([0-9]{1,12}) fail=([0-9]{1,12}) ms=([0-9]{1,12})$`)
 var daySummaryReportRe = regexp.MustCompile(`^v=1 t=([0-9]{1,12}) ev=report kind=(scheduled|by_hand|none) rc=(ok|net|nogw|toobig|disabled|http)$`)
@@ -222,7 +228,8 @@ func daySummaryAppendLocked(uid, line string) {
 	}
 }
 
-// daySummarySigninLine is the signin line, built from the session's signin-summary.<uid> (`-` for a missing scope).
+// daySummarySigninLine is the signin line, built from the session's signin-summary.<uid> (`-` for a missing scope or
+// a missing home).
 func daySummarySigninLine(uid string) string {
 	s := signinSummaryStatus(filepath.Join(loginStateDir(), signinSummaryPrefix+uid))
 	parts := make([]string, 0, 5)
@@ -233,7 +240,11 @@ func daySummarySigninLine(uid string) string {
 		}
 		parts = append(parts, v)
 	}
-	return fmt.Sprintf("v=1 t=%d ev=signin ms=%s", daySummaryNow().Unix(), strings.Join(parts, "+"))
+	home := s["signin_home_ms"]
+	if home == "" || strings.Trim(home, "0123456789") != "" {
+		home = "-"
+	}
+	return fmt.Sprintf("v=1 t=%d ev=signin ms=%s home=%s", daySummaryNow().Unix(), strings.Join(parts, "+"), home)
 }
 
 // daySummarySaveRC is the CLOSED map from a save's worker reply to the save line's rc word.

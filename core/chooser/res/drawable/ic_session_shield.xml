@@ -1,0 +1,12 @@
+<!-- The B3 redesign (docs/product-decisions.md 2026-11-20): a white stroke, no fill; the caller tints it. NWP-20261213-02: the Session tab's Privacy level card. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <path android:strokeColor="#FFFFFFFF"
+        android:strokeWidth="1.8"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M12,3l7,3v6c0,4.5 -3,7.6 -7,9c-4,-1.4 -7,-4.5 -7,-9V6z" />
+</vector>

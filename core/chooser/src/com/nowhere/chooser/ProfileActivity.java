@@ -141,6 +141,25 @@ public class ProfileActivity extends Activity {
     private boolean pendingSecure;
     private Object backCallback; // android.window.OnBackInvokedCallback on API 33+, made lazily
     private boolean backRegistered;
+    // NWP-20261213-01: Profile's bottom tab bar (docs/product-decisions.md 2026-11-20, the four tabs). tabRoot() sets
+    // pendingTab while a tab's root screen is built; setContentView moves it into shownTab (null on a sub-screen) and
+    // records lastTab, the tab a sub-screen with no Back link returns to. All UI-thread only, like shownView.
+    private ProfileTabs.Tab pendingTab;
+    private ProfileTabs.Tab shownTab;
+    private ProfileTabs.Tab lastTab;
+    // NWP-20261213-01: the shown tab root's frame (its content, then its bar) and the tabs that bar was drawn with, so
+    // the probe's answer can redraw the bar in place when it changes the tab set (redrawTabBar).
+    private LinearLayout tabFrame;
+    private ProfileTabs.Tab[] barTabs;
+    // NWP-20261213-01: the one routing table, tab -> the method that draws its root screen. S01, A01, D01 and T01 each
+    // change only their own row.
+    private final java.util.EnumMap<ProfileTabs.Tab, Runnable> tabRoutes = new java.util.EnumMap<>(ProfileTabs.Tab.class);
+    {
+        tabRoutes.put(ProfileTabs.Tab.SESSION, this::showConfirm);
+        tabRoutes.put(ProfileTabs.Tab.APPS, this::showYourApps);
+        tabRoutes.put(ProfileTabs.Tab.DATA, this::showData);
+        tabRoutes.put(ProfileTabs.Tab.SETTINGS, this::showSettings);
+    }
 
     @Override
     public void setContentView(android.view.View view) {
@@ -154,8 +173,119 @@ public class ProfileActivity extends Activity {
         shownView = view;
         backTarget = pendingBack;
         pendingBack = null;
+        closeAppsMenu(); // NWP-20261213-04: a new screen never shows under the Apps "⋯" sheet
+        shownTab = pendingTab;
+        pendingTab = null;
+        tabFrame = null;
+        if (shownTab != null) { // NWP-20261213-01: a tab's root: no Back link, and the bar below its content
+            backTarget = null;
+            lastTab = shownTab;
+            LinearLayout framed = new LinearLayout(this);
+            framed.setOrientation(LinearLayout.VERTICAL);
+            framed.setBackgroundColor(BG);
+            framed.addView(view, new LinearLayout.LayoutParams(MATCH, 0, 1f));
+            framed.addView(tabBar(shownTab), new LinearLayout.LayoutParams(MATCH, WRAP));
+            tabFrame = framed;
+            view = framed;
+        }
         super.setContentView(view);
         syncBackCallback();
+    }
+
+    /** NWP-20261213-01: the first statement of every tabRoutes method, so every path to a tab's root shows it as that
+     *  tab, with the bar and the tab's Back rule. */
+    private void tabRoot(ProfileTabs.Tab t) {
+        pendingTab = t;
+    }
+
+    /** NWP-20261213-01: shows tab t's root. A tab this session does not show (ProfileTabs.allowed) opens Session; once
+     *  a sign-out has started, nothing opens. */
+    private void openTab(ProfileTabs.Tab t) {
+        if (loggingOff) return;
+        if (!ProfileTabs.allowed(t, "LOCAL".equals(sessionType), offlineSession)) t = ProfileTabs.Tab.SESSION;
+        tabRoutes.get(t).run();
+    }
+
+    /** NWP-20261213-01: back to the last tab shown, Session before any. */
+    private void backToTab() {
+        openTab(lastTab == null ? ProfileTabs.Tab.SESSION : lastTab);
+    }
+
+    /** NWP-20261213-01: draws the shown tab root's bar again, in place, for this session's tab set. The content above
+     *  it is not rebuilt. */
+    private void redrawTabBar() {
+        final LinearLayout framed = tabFrame;
+        if (framed == null || shownTab == null || framed.getChildCount() != 2) return;
+        framed.removeViewAt(1);
+        framed.addView(tabBar(shownTab), new LinearLayout.LayoutParams(MATCH, WRAP));
+    }
+
+    /** NWP-20261213-01: the label face at weight w (600 active, 400 idle). */
+    private android.graphics.Typeface tabFace(int w) {
+        if (android.os.Build.VERSION.SDK_INT < 28) // the weighted create is API 28; minSdk is 24
+            return android.graphics.Typeface.create(android.graphics.Typeface.SANS_SERIF,
+                    w >= 600 ? android.graphics.Typeface.BOLD : android.graphics.Typeface.NORMAL);
+        return android.graphics.Typeface.create(android.graphics.Typeface.SANS_SERIF, w, false);
+    }
+
+    /** NWP-20261213-01: the bottom bar for a tab root, one equal-width item per tab this session shows (frames B-Home,
+     *  B-Throwaway). Every colour comes from GatePalette.active(). */
+    private android.view.View tabBar(ProfileTabs.Tab active) {
+        final GatePalette p = GatePalette.active();
+        LinearLayout bar = new LinearLayout(this);
+        bar.setOrientation(LinearLayout.VERTICAL);
+        android.view.View line = new android.view.View(this);
+        line.setBackgroundColor(p.tabLn);
+        bar.addView(line, new LinearLayout.LayoutParams(MATCH, dp(1)));
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setBackgroundColor(p.tabBg);
+        row.setPadding(dp(8), dp(8), dp(8), dp(18));
+        barTabs = ProfileTabs.visible("LOCAL".equals(sessionType), offlineSession);
+        for (ProfileTabs.Tab t : barTabs) {
+            final boolean on = t == active;
+            final int tint = on ? p.accent : p.tabIdle;
+            LinearLayout item = new LinearLayout(this);
+            item.setOrientation(LinearLayout.VERTICAL);
+            item.setGravity(Gravity.CENTER);
+            item.setPadding(0, dp(6), 0, dp(6));
+            item.setMinimumHeight(dp(48));
+            android.widget.ImageView icon = new android.widget.ImageView(this);
+            icon.setImageResource(tabIcon(t));
+            icon.setImageTintList(android.content.res.ColorStateList.valueOf(tint));
+            icon.setPadding(dp(18), dp(4), dp(18), dp(4));
+            if (on) {
+                android.graphics.drawable.GradientDrawable pill = new android.graphics.drawable.GradientDrawable();
+                pill.setColor(p.tabPill);
+                pill.setCornerRadius(dp(14));
+                icon.setBackground(pill);
+            }
+            item.addView(icon, new LinearLayout.LayoutParams(dp(22 + 36), dp(22 + 8)));
+            TextView label = new TextView(this);
+            label.setText(ProfileTabs.label(t));
+            label.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+            label.setTextColor(tint);
+            label.setTypeface(tabFace(on ? 600 : 400));
+            label.setGravity(Gravity.CENTER);
+            LinearLayout.LayoutParams llp = new LinearLayout.LayoutParams(WRAP, WRAP);
+            llp.topMargin = dp(4);
+            item.addView(label, llp);
+            item.setSelected(on);
+            item.setOnClickListener(v -> openTab(t));
+            row.addView(item, new LinearLayout.LayoutParams(0, WRAP, 1f));
+        }
+        bar.addView(row, new LinearLayout.LayoutParams(MATCH, WRAP));
+        return bar;
+    }
+
+    /** NWP-20261213-01: the tab's 24dp outline vector (res/drawable/ic_tab_*.xml). */
+    private static int tabIcon(ProfileTabs.Tab t) {
+        switch (t) {
+            case APPS: return R.drawable.ic_tab_apps;
+            case DATA: return R.drawable.ic_tab_data;
+            case SETTINGS: return R.drawable.ic_tab_settings;
+            default: return R.drawable.ic_tab_session;
+        }
     }
     @Override
     protected void onCreate(Bundle b) {
@@ -328,6 +458,12 @@ public class ProfileActivity extends Activity {
                             sweepGoogleMarks();
                             probed = true;
                             if (shownView == confirmView) showConfirm();
+                            // NWP-20261213-01: the answer can take a tab away (a throwaway: Apps and Data; offline: Data).
+                            // The shown tab gone -> Session; still there -> its bar is redrawn when the set changed.
+                            if (shownTab != null && !ProfileTabs.allowed(shownTab, "LOCAL".equals(sessionType), offlineSession))
+                                openTab(ProfileTabs.Tab.SESSION);
+                            else if (ProfileTabs.barStale(shownTab, barTabs, "LOCAL".equals(sessionType), offlineSession))
+                                redrawTabBar();
                             openUpdateIfAsked();
                         });
                     }
@@ -381,22 +517,41 @@ public class ProfileActivity extends Activity {
     }
 
     private void showConfirm() {
+        tabRoot(ProfileTabs.Tab.SESSION);
         final String name = profileName();
         final boolean local = "LOCAL".equals(sessionType); // #4: a throwaway -> not saved anywhere yet
+        final boolean offline = offlineSession; // #49: offline-started session -- not a throwaway, no Save offer
+        final GatePalette p = GatePalette.active();
 
+        // NWP-20261213-02: the Session tab (frames B-Home, B-Home-light, B-Throwaway): the session card, then the Update
+        // card while an update is offered, then Privacy level. SessionTab.parts decides what the card holds, with the
+        // conditions this screen had before the redesign.
         LinearLayout ll = new LinearLayout(this);
         ll.setOrientation(LinearLayout.VERTICAL);
-        ll.setBackgroundColor(BG);
-        ll.setPadding(dp(22), dp(ProfileHomeFit.PAD_TOP), dp(22), dp(ProfileHomeFit.PAD_BOTTOM));
+        ll.setBackgroundColor(p.bg);
+        ll.setPadding(dp(ProfileHomeFit.PAD_SIDE), dp(ProfileHomeFit.PAD_TOP), dp(ProfileHomeFit.PAD_SIDE),
+                dp(ProfileHomeFit.PAD_BOTTOM));
 
-        // --- identity header (centered): name + a one-line status ---
+        LinearLayout card = sessionCard(ll);
+
+        // --- the header: the initial (or the person glyph), then the name over the state line ---
+        LinearLayout header = new LinearLayout(this);
+        header.setOrientation(LinearLayout.HORIZONTAL);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+        header.addView(sessionAvatar(SessionTab.glyph(sessionType, offline, name) ? null : SessionTab.initial(name)),
+                new LinearLayout.LayoutParams(dp(ProfileHomeFit.AVATAR), dp(ProfileHomeFit.AVATAR)));
+        LinearLayout headCol = new LinearLayout(this);
+        headCol.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout.LayoutParams hclp = new LinearLayout.LayoutParams(0, WRAP, 1f);
+        hclp.leftMargin = dp(14);
+        header.addView(headCol, hclp);
+
         TextView nameTv = new TextView(this);
         nameTv.setText(name == null ? "Signed in" : name);
-        nameTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 30);
-        nameTv.setTextColor(INK);
-        nameTv.setGravity(Gravity.CENTER);
-        nameTv.setLetterSpacing(0.02f);
-        ll.addView(nameTv, new LinearLayout.LayoutParams(MATCH, WRAP));
+        nameTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 28);
+        nameTv.setTypeface(sessionHeading(400));
+        nameTv.setTextColor(p.title);
+        headCol.addView(nameTv, new LinearLayout.LayoutParams(MATCH, WRAP));
 
         // NWP-20261125-04 (h55 #2): past the date GrapheneOS full support for this phone ended, say so under the
         // header, naming the build and the date. The baked file is read once, here; missing or unreadable = no line.
@@ -407,18 +562,15 @@ public class ProfileActivity extends Activity {
         } catch (Throwable ignore) { }
         String supportEndLine = SupportEnd.line(supportEndText,
                 java.time.LocalDate.now(java.time.ZoneOffset.UTC).toString(), android.os.Build.VERSION.INCREMENTAL);
+        TextView supportEndTv = null;
         if (supportEndLine != null) {
-            TextView supportEndTv = new TextView(this);
+            supportEndTv = new TextView(this);
             supportEndTv.setText(supportEndLine);
-            supportEndTv.setTextColor(MUTED);
+            supportEndTv.setTextColor(p.subtle);
             supportEndTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
-            supportEndTv.setGravity(Gravity.CENTER);
-            LinearLayout.LayoutParams supportEndLp = new LinearLayout.LayoutParams(MATCH, WRAP);
-            supportEndLp.topMargin = dp(6);
-            ll.addView(supportEndTv, supportEndLp);
+            supportEndTv.setTypeface(sessionBody(400));
         }
 
-        final boolean offline = offlineSession; // #49: offline-started session -- not a throwaway, no Save offer
         TextView status = new TextView(this);
         // NWP-20261113-06: CHECKING = the probe has not answered yet. It draws the UNKNOWN layout (Lock, Log off,
         // Report an issue), with no tap action, no Save offer and no SEAL-DELTA read.
@@ -430,150 +582,131 @@ public class ProfileActivity extends Activity {
                 : unknown ? "Couldn't check whether this session is saved. Tap to check again."
                 : "Signed in · roams to your store");
         if (unknown && !checking && !offline) status.setOnClickListener(v -> probeSession());
-        // NWP-20260901-28 (#145 S4): the stored branch's line was an unevidenced promise -- upgrade it to the
-        // live headline off-thread (SEAL-DELTA's RAM half is instant) and make it the door to the screen that
-        // explains it. The offline/local branches keep their words: both are already true statements.
-        if (!offline && !local && !unknown) {
-            final TextView stv = status;
-            stv.setOnClickListener(v -> showYourData());
-            new Thread(() -> {
-                try {
-                    String[] lr = daemonLenReply("SEAL-DELTA\n", 8000);
-                    if (lr == null || lr[1] == null || lr[1].isEmpty()) return;
-                    org.json.JSONObject o = new org.json.JSONObject(lr[1]);
-                    if (!"stored".equals(o.optString("session"))) return;
-                    final long lastOK = o.optLong("lastOK", 0);
-                    final String run = o.optString("run", "");
-                    // NWP-20261104-09 (Q058): the last attempt's verdict is part of the line, and a failed save is soft red.
-                    final String verdict = o.optString("verdict", "");
-                    final String line = SaveStatusLine.text(run, lastOK > 0 ? fmtAgo(lastOK) : null, verdict);
-                    final boolean err = run.isEmpty() && SaveStatusLine.isError(verdict);
-                    runOnUiThread(() -> { if (err) StatusLine.error(stv, line); else stv.setText(line); });
-                } catch (Throwable ignore) { /* the generic line stands */ }
-            }).start();
-        }
         status.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
-        status.setTextColor(MUTED);
-        status.setGravity(Gravity.CENTER);
-        // NWP-20261130-10: the line is a tap target, so it is 48dp high in every state: a state change does not move the
-        // screen, and the space above and below the text is part of the target instead of a margin.
-        status.setMinHeight(dp(ProfileHomeFit.MIN_TOUCH));
+        status.setTypeface(sessionBody(400));
+        status.setTextColor(local && !offline ? p.warn : p.subtle);
+        status.setGravity(Gravity.CENTER_VERTICAL);
+        // NWP-20261130-10: a line that is a tap target is 48dp high, so the space around the text is part of the target.
+        if (status.hasOnClickListeners()) status.setMinHeight(dp(ProfileHomeFit.MIN_TOUCH));
         LinearLayout.LayoutParams stlp = new LinearLayout.LayoutParams(MATCH, WRAP);
-        stlp.topMargin = dp(ProfileHomeFit.NAME_TO_STATUS);
-        stlp.bottomMargin = dp(ProfileHomeFit.STATUS_TO_LOCK);
-        ll.addView(status, stlp);
+        stlp.topMargin = dp(2);
+        headCol.addView(status, stlp);
+        card.addView(header, new LinearLayout.LayoutParams(MATCH, WRAP));
+        if (supportEndTv != null) card.addView(supportEndTv, sessionPartLp());
 
-        // --- offline session (#49): explain the state instead of offering Save (this is an existing stored
-        // profile the store couldn't be reached for -- promoting it would collide with the real one) ---
-        if (offline) {
-            TextView note = new TextView(this);
-            note.setText("You signed in without a connection, so this is a temporary session — nothing here is "
-                    + "saved to your store. When you're back online, use the \"Load my saved data\" notification "
-                    + "(or log off and sign in again) to load your saved profile. Anything you do in this "
-                    + "session is discarded.");
-            note.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
-            note.setTextColor(MUTED);
-            note.setGravity(Gravity.CENTER);
-            note.setLineSpacing(dp(3), 1f);
-            LinearLayout.LayoutParams nlp = new LinearLayout.LayoutParams(MATCH, WRAP);
-            nlp.topMargin = dp(2);
-            nlp.bottomMargin = dp(12);
-            ll.addView(note, nlp);
-        }
-
-        // --- throwaway: the prominent Save path + a short note ---
-        if (local && !offline) {
-            ll.addView(accentButton("Save to your store", () -> doPromote()), btnLp(0));
-            TextView note = new TextView(this);
-            note.setText("Saving keeps this profile and lets it roam to other devices. Otherwise it's erased "
-                    + "on log off or power off.");
-            note.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
-            note.setTextColor(MUTED);
-            note.setGravity(Gravity.CENTER);
-            note.setLineSpacing(dp(3), 1f);
-            LinearLayout.LayoutParams nlp = new LinearLayout.LayoutParams(MATCH, WRAP);
-            nlp.topMargin = dp(10);
-            ll.addView(note, nlp);
-        }
-
-        // --- session actions: Lock (stored, the everyday "stepping away") then Log off ---
-        // NWP-20260922-05: gated on `local`, NOT on `name`. COLD-LOCK and LOGOUT are NAMELESS frames -- the
-        // daemon resolves the session from its own marker -- so a name that did not arrive must not cost the
-        // user the Lock button. It used to, silently: while the name came from getUserName() it was never
-        // absent in a live session, so `name != null` read as a free synonym for "signed in" and was used as
-        // one in three places. It is not one any more.
-        final String logoffLabel = name == null ? "Log off" : "Log off " + name;
-        if (!local) {
-            ll.addView(accentButton("Lock — keep on this device", () -> doColdLock()), btnLp(0));
-            ll.addView(secondaryButton(logoffLabel, () -> doLogoff()), btnLp(dp(ProfileHomeFit.LOCK_TO_LOGOFF)));
-        } else {
-            ll.addView(secondaryButton(logoffLabel, () -> doLogoff()), btnLp(dp(16)));
+        // --- the parts below the header, in SessionTab's order. The Update and Privacy level cards follow the card. ---
+        final OtaUpdate.Status us = updateStatus;
+        final SessionTab.Part[] parts = SessionTab.parts(sessionType, offline, us.avail);
+        LinearLayout actions = null;
+        for (SessionTab.Part part : parts) {
+            switch (part) {
+                case OFFLINE_NOTE: {
+                    // --- offline session (#49): explain the state instead of offering Save (this is an existing
+                    // stored profile the store couldn't be reached for -- promoting it would collide with the real one)
+                    card.addView(sessionNote("You signed in without a connection, so this is a temporary session — "
+                            + "nothing here is saved to your store. When you're back online, use the \"Load my saved "
+                            + "data\" notification (or log off and sign in again) to load your saved profile. Anything "
+                            + "you do in this session is discarded."), sessionPartLp());
+                    break;
+                }
+                case SAVE_ROW: {
+                    // NWP-20260901-28 (#145 S4): the stored session's save status, read off-thread (SEAL-DELTA's RAM
+                    // half is instant), and the door to the screen that explains it. NWP-20261213-02: it is its own row
+                    // now, with Back up; a read that fails says so instead of leaving the busy line up.
+                    LinearLayout saveRow = sessionSaveRow(card, () -> { showYourData(); doBackup(); });
+                    final android.view.View dot = saveRow.getChildAt(0);
+                    final TextView stv = (TextView) saveRow.getChildAt(1);
+                    StatusLine.busy(stv, "Checking what's saved…");
+                    stv.setOnClickListener(v -> showYourData());
+                    new Thread(() -> {
+                        try {
+                            String[] lr = daemonLenReply("SEAL-DELTA\n", 8000);
+                            if (lr == null || lr[1] == null || lr[1].isEmpty()) {
+                                sessionSaveUnknown(dot, stv);
+                                return;
+                            }
+                            org.json.JSONObject o = new org.json.JSONObject(lr[1]);
+                            if (!"stored".equals(o.optString("session"))) { sessionSaveUnknown(dot, stv); return; }
+                            final long lastOK = o.optLong("lastOK", 0);
+                            final String run = o.optString("run", "");
+                            // NWP-20261104-09 (Q058): the last attempt's verdict is part of the line, and a failed save
+                            // is soft red.
+                            final String verdict = o.optString("verdict", "");
+                            final String line = SaveStatusLine.text(run, lastOK > 0 ? fmtAgo(lastOK) : null, verdict);
+                            final boolean err = run.isEmpty() && SaveStatusLine.isError(verdict);
+                            final String saved = SessionTab.saveText(line);
+                            runOnUiThread(() -> {
+                                sessionDot(dot, err);
+                                if (err) StatusLine.error(stv, saved); else stv.setText(saved);
+                            });
+                        } catch (Throwable t) {
+                            sessionSaveUnknown(dot, stv);
+                        }
+                    }).start();
+                    break;
+                }
+                case SAVE_TO_STORE:
+                    card.addView(sessionButton("Save to your store", true, () -> doPromote()), sessionPartLp());
+                    break;
+                case SAVE_NOTE: {
+                    TextView note = sessionNote("Saving keeps this profile and lets it roam to other devices. "
+                            + "Otherwise it's erased on log off or power off.");
+                    LinearLayout.LayoutParams nlp = new LinearLayout.LayoutParams(MATCH, WRAP);
+                    nlp.topMargin = dp(10);
+                    card.addView(note, nlp);
+                    break;
+                }
+                // --- the full-width, outlined Log off: a throwaway's "Log off…" (LOCAL, not offline) and an offline
+                // session's "Log off" alone (LOCAL and offline, no Lock). One button for both, so the Profile screen
+                // keeps its two doLogoff() sites (test-ota-request-withdraw.sh pins the count).
+                case LOG_OFF_MORE:
+                case LOG_OFF_ALONE:
+                    card.addView(sessionButton(part == SessionTab.Part.LOG_OFF_MORE ? "Log off…" : "Log off", false,
+                            () -> doLogoff()), sessionPartLp());
+                    break;
+                // --- Lock (the everyday "stepping away") and Log off, side by side.
+                // NWP-20260922-05: gated on `local`, NOT on `name`. COLD-LOCK and LOGOUT are NAMELESS frames -- the
+                // daemon resolves the session from its own marker -- so a name that did not arrive must not cost the
+                // user the Lock button.
+                case LOCK: {
+                    actions = new LinearLayout(this);
+                    actions.setOrientation(LinearLayout.HORIZONTAL);
+                    card.addView(actions, sessionPartLp());
+                    actions.addView(sessionButton("Lock", true, () -> doColdLock()),
+                            new LinearLayout.LayoutParams(0, dp(ProfileHomeFit.BUTTON), 1f));
+                    break;
+                }
+                case LOG_OFF: {
+                    LinearLayout.LayoutParams olp = new LinearLayout.LayoutParams(0, dp(ProfileHomeFit.BUTTON), 1f);
+                    olp.leftMargin = dp(10);
+                    actions.addView(sessionButton("Log off", false, () -> doLogoff()), olp);
+                    break;
+                }
+                default: // UPDATE and PRIVACY are the cards below
+                    break;
+            }
         }
 
         // NWP-20261011-05: the Update row -- present for as long as an update is offered, not a notice that goes
         // away. The OS installs only from the gate (it ends in a restart), so its one action is "Sign out & install":
         // the normal sign-out, after which the gate starts the install. Nothing installs without this tap.
-        final OtaUpdate.Status us = updateStatus;
         if (us.avail) addUpdateCard(ll, us, local);
 
         // NWP-20261126-09: the Privacy level card (docs/product-decisions.md 2026-11-03), after the Update card and
-        // before the menu. A throwaway is LOCAL and not offline, and shows none (A7); an offline stored session shows it.
+        // before the menu (Superseded by NWP-20261122-22: "before the menu" -- the Session tab has no menu card, so it
+        // is the last card). A throwaway is LOCAL and not offline, and shows none (A7); an offline stored session shows it.
         if (PresetPicker.cardShown(local, offline)) addPrivacyLevelCard(ll);
 
-        // --- the menu: one row per area, each opening its OWN screen (DIA-20260628-08). The hub used to inline
-        // every setting as grouped cards -- too crowded; now it's just a table of contents that points onward. ---
-        // NWP-20260922-05: gated on `local` only. Every row here opens a screen whose daemon calls are
-        // nameless, and "Report an issue" is the ONLY diagnostic channel a locked user build has -- it has to
-        // be reachable in exactly the states where something has gone wrong, which is precisely when the name
-        // probe is the thing that failed. Under the old `name != null` gate this whole card disappeared and
-        // the screen collapsed to a bare "Log off".
-        if (!local) {
-            sectionCard(ll, null,
-                    new String[]{"Storage", "Security", "Preferences", "Your data", "Report an issue", "Help"},
-                    new Runnable[]{() -> showStorage(), () -> showSecurity(), () -> showPreferences(),
-                            () -> showYourData(), () -> showReportIssue(), () -> showHelp()}, false, ProfileHomeFit.MENU_GAP);
-        } else { // a throwaway: device-local Security (idle/wipe) + Preferences; no store/delete
-            sectionCard(ll, null,
-                    new String[]{"Security", "Preferences", "Help"},
-                    new Runnable[]{() -> showSecurity(), () -> showPreferences(), () -> showHelp()}, false, ProfileHomeFit.MENU_GAP);
-        }
+        // NWP-20261122-22: no menu card. The old Profile menu stayed here "until the four tabs reach each row another way"
+        // (NWP-20261213-02), and they all do: Storage and Your data are the Data tab's two cards, Settings is its own tab,
+        // and Report an issue and Help are the Settings tab's "?" (SettingsRows.helpSheet: the same `local` rule the card
+        // had, so Report an issue -- the one diagnostic channel of a locked user build, NWP-20260922-05 -- is reachable
+        // in exactly the sessions it was, and the Settings tab is in every tab set). Chester, 2026-11-22: duplicate links,
+        // "yes remove those".
 
-        // Delete: a deliberate, separate destructive action (stored profiles only) -- a quiet centered link, NOT a
-        // menu row, so it doesn't read as "just another setting". Sits above Done, off the easiest-to-tap spot.
-        //
-        // ⚠ NWP-20260922-05: this is one of the TWO gates that legitimately keep `name != null`, and it is not
-        // an oversight that it differs from the two above. DELETE carries the profile name ON THE WIRE
-        // (showDeleteConfirm sends a DELETE frame whose first argument is the name), so without one the
-        // action cannot be performed at all -- offering it would send the literal string "null", and
-        // answer a correct passphrase with "that doesn't match". Hiding it is the honest failure. The
-        // other is "Change passphrase" (-> ROTATE) in showSecurity. Do NOT "consistency-fix" these two
-        // to match the session-type gates around them.
-        if (name != null && !local) {
-            TextView del = new TextView(this);
-            del.setText("Delete this profile");
-            del.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
-            del.setTextColor(DANGER);
-            del.setGravity(Gravity.CENTER);
-            del.setPadding(dp(8), dp(ProfileHomeFit.LINK_PAD), dp(8), dp(ProfileHomeFit.LINK_PAD));
-            del.setMinHeight(dp(ProfileHomeFit.MIN_TOUCH));
-            ll.addView(del, btnLp(dp(ProfileHomeFit.LINK_GAP)));
-            del.setOnClickListener(v -> showDeleteConfirm(name));
-        }
-
-        // Done: leave the Profile app, back to the home screen. (Was "Cancel" -- on a menu there's nothing to
-        // cancel; the sub-screens use "Back" to return HERE, the menu uses "Done" to return home.)
-        TextView done = new TextView(this);
-        done.setText("Done");
-        done.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
-        done.setTextColor(MUTED);
-        done.setGravity(Gravity.CENTER);
-        done.setPadding(dp(8), dp(ProfileHomeFit.LINK_PAD), dp(8), dp(ProfileHomeFit.LINK_PAD));
-        done.setMinHeight(dp(ProfileHomeFit.MIN_TOUCH));
-        ll.addView(done, new LinearLayout.LayoutParams(MATCH, WRAP));
-        done.setOnClickListener(v -> finish());
-
+        // NWP-20261213-02: no Done link. Back leaves the Profile app from here (ProfileBack.decide: home = LEAVE).
         android.widget.ScrollView sc = new android.widget.ScrollView(this);
-        sc.setBackgroundColor(BG);
+        sc.setBackgroundColor(p.bg);
         sc.addView(ll);
         confirmView = sc;
         setContentView(sc);
@@ -592,6 +725,167 @@ public class ProfileActivity extends Activity {
                 });
             }).start();
         }
+    }
+
+    /** NWP-20261213-02: the Session tab's card: radius 24, fieldBg, a 1dp cardLn edge, 20dp padding. */
+    private LinearLayout sessionCard(LinearLayout parent) {
+        final GatePalette p = GatePalette.active();
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        int pad = dp(ProfileHomeFit.SESSION_PAD);
+        card.setPadding(pad, pad, pad, pad);
+        GradientDrawable cbg = new GradientDrawable();
+        cbg.setColor(p.fieldBg);
+        cbg.setCornerRadius(dp(24));
+        cbg.setStroke(dp(1), p.cardLn);
+        card.setBackground(cbg);
+        parent.addView(card, new LinearLayout.LayoutParams(MATCH, WRAP));
+        return card;
+    }
+
+    /** NWP-20261213-02: a part of the session card below the header, 18dp under the one before it. */
+    private LinearLayout.LayoutParams sessionPartLp() {
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(MATCH, WRAP);
+        lp.topMargin = dp(ProfileHomeFit.PART_GAP);
+        return lp;
+    }
+
+    /** NWP-20261213-02: the header's 56dp circle: the initial in accent on chipBg, or, for null, the person glyph in
+     *  secondary inside a dashed glyph edge and no fill (a throwaway, or no name). */
+    private android.view.View sessionAvatar(String initial) {
+        final GatePalette p = GatePalette.active();
+        GradientDrawable c = new GradientDrawable();
+        c.setShape(GradientDrawable.OVAL);
+        if (initial == null) {
+            c.setColor(android.graphics.Color.TRANSPARENT);
+            c.setStroke(dp(1), p.glyph, dp(4), dp(3));
+            android.widget.FrameLayout f = new android.widget.FrameLayout(this);
+            f.setBackground(c);
+            android.widget.ImageView iv = new android.widget.ImageView(this);
+            iv.setImageResource(R.drawable.ic_session_person);
+            iv.setColorFilter(p.secondary);
+            f.addView(iv, new android.widget.FrameLayout.LayoutParams(dp(26), dp(26), Gravity.CENTER));
+            return f;
+        }
+        c.setColor(p.chipBg);
+        c.setStroke(dp(1), p.chipLn);
+        TextView tv = new TextView(this);
+        tv.setBackground(c);
+        tv.setText(initial);
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 26);
+        tv.setTypeface(sessionHeading(400));
+        tv.setTextColor(p.accent);
+        tv.setGravity(Gravity.CENTER);
+        tv.setIncludeFontPadding(false);
+        return tv;
+    }
+
+    /** NWP-20261213-02: the B3 heading face (Space Grotesk) at weight w, the gate's one copy in GateFonts. */
+    private android.graphics.Typeface sessionHeading(int w) {
+        return GateFonts.heading(this, w);
+    }
+
+    /** NWP-20261213-02: the B3 body face (Inter) at weight w, as sessionHeading. */
+    private android.graphics.Typeface sessionBody(int w) {
+        return GateFonts.body(this, w);
+    }
+
+    /** NWP-20261213-02: a note in the session card, 13sp subtle. */
+    private TextView sessionNote(String text) {
+        TextView note = new TextView(this);
+        note.setText(text);
+        note.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        note.setTypeface(sessionBody(400));
+        note.setTextColor(GatePalette.active().subtle);
+        note.setLineSpacing(dp(3), 1f);
+        return note;
+    }
+
+    /** NWP-20261213-02: the save row: radius 14 on bg, an 8dp dot, the save text (child 1, weight 1), then "Back up".
+     *  Child 0 is the dot. */
+    private LinearLayout sessionSaveRow(LinearLayout card, final Runnable backUp) {
+        final GatePalette p = GatePalette.active();
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(dp(14), dp(ProfileHomeFit.SAVE_PAD), dp(14), dp(ProfileHomeFit.SAVE_PAD));
+        GradientDrawable rbg = new GradientDrawable();
+        rbg.setColor(p.bg);
+        rbg.setCornerRadius(dp(14));
+        row.setBackground(rbg);
+
+        android.view.View dot = new android.view.View(this);
+        sessionDot(dot, false);
+        row.addView(dot, new LinearLayout.LayoutParams(dp(8), dp(8)));
+
+        TextView stv = new TextView(this);
+        stv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        stv.setTypeface(sessionBody(400));
+        stv.setTextColor(p.ink);
+        stv.setGravity(Gravity.CENTER_VERTICAL);
+        // The text sets its own height, at least a 48dp tap target: a save text that wraps (large text, a long failure)
+        // makes the row higher instead of being clipped to Back up's height.
+        stv.setMinHeight(dp(ProfileHomeFit.MIN_TOUCH));
+        LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(0, WRAP, 1f);
+        slp.leftMargin = dp(10);
+        row.addView(stv, slp);
+
+        TextView backUpLink = new TextView(this);
+        backUpLink.setText("Back up");
+        backUpLink.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        backUpLink.setTypeface(sessionBody(500));
+        backUpLink.setTextColor(p.accent);
+        backUpLink.setGravity(Gravity.CENTER);
+        backUpLink.setPadding(dp(8), 0, 0, 0);
+        backUpLink.setMinHeight(dp(ProfileHomeFit.MIN_TOUCH));
+        backUpLink.setMinWidth(dp(ProfileHomeFit.MIN_TOUCH));
+        backUpLink.setOnClickListener(v -> backUp.run());
+        row.addView(backUpLink, new LinearLayout.LayoutParams(WRAP, WRAP));
+
+        card.addView(row, sessionPartLp());
+        return row;
+    }
+
+    /** NWP-20261213-02: the save row's dot: accent, or error when the save line is an error. */
+    private void sessionDot(android.view.View dot, boolean err) {
+        GradientDrawable d = new GradientDrawable();
+        d.setShape(GradientDrawable.OVAL);
+        d.setColor(err ? GatePalette.active().error : GatePalette.active().accent);
+        dot.setBackground(d);
+    }
+
+    /** NWP-20261213-02: the save row when SEAL-DELTA did not answer with a stored session: Your data's words, as an
+     *  error. Any thread. */
+    private void sessionSaveUnknown(final android.view.View dot, final TextView stv) {
+        runOnUiThread(() -> { sessionDot(dot, true); StatusLine.error(stv, "Can't check what's saved right now."); });
+    }
+
+    /** NWP-20261213-02: a Session button, 50dp high, radius 14, 15sp: filled = accent on onAccent at weight 600,
+     *  else outlined = a 1dp buttonLn edge, ink at weight 500, no fill. */
+    private Button sessionButton(String text, boolean filled, final Runnable onClick) {
+        final GatePalette p = GatePalette.active();
+        Button b = new Button(this);
+        b.setText(text);
+        b.setAllCaps(false);
+        b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        b.setTypeface(sessionBody(filled ? 600 : 500));
+        b.setTextColor(filled ? p.onAccent : p.ink);
+        GradientDrawable bg = new GradientDrawable();
+        bg.setCornerRadius(dp(14));
+        if (filled) {
+            bg.setColor(p.accent);
+        } else {
+            bg.setColor(android.graphics.Color.TRANSPARENT);
+            bg.setStroke(dp(1), p.buttonLn);
+        }
+        b.setBackground(bg);
+        b.setStateListAnimator(null);
+        b.setSoundEffectsEnabled(false);
+        b.setPadding(dp(8), 0, dp(8), 0);
+        b.setMinHeight(dp(ProfileHomeFit.BUTTON));
+        b.setMinimumHeight(dp(ProfileHomeFit.BUTTON));
+        b.setOnClickListener(v -> onClick.run());
+        return b;
     }
 
     /** Full-width primary (accent) button with its click. */
@@ -631,32 +925,36 @@ public class ProfileActivity extends Activity {
      *  A mandatory update gets the accent outline so it reads as more than a setting. NWP-20261124-14: it also shows
      *  "What's in this update", the offered versions' notes as the gate's "what's new" gives them (OtaNotes.cardNotes). */
     private void addUpdateCard(LinearLayout parent, final OtaUpdate.Status us, final boolean local) {
+        // NWP-20261213-02: in the Session tab's look -- radius 20, fieldBg, the edge by the same rule, 8dp apart.
+        final GatePalette p = GatePalette.active();
         LinearLayout card = new LinearLayout(this);
         card.setOrientation(LinearLayout.VERTICAL);
-        card.setPadding(dp(16), dp(14), dp(16), dp(14));
+        card.setPadding(dp(18), dp(ProfileHomeFit.UPDATE_PAD), dp(18), dp(ProfileHomeFit.UPDATE_PAD));
         GradientDrawable cbg = new GradientDrawable();
-        cbg.setColor(FIELD_BG);
-        cbg.setCornerRadius(dp(14));
-        cbg.setStroke(dp(1), us.mandatory() ? ACCENT : FIELD_LN);
+        cbg.setColor(p.fieldBg);
+        cbg.setCornerRadius(dp(20));
+        cbg.setStroke(dp(1), us.mandatory() ? p.accent : p.cardLn);
         card.setBackground(cbg);
         LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(MATCH, WRAP);
-        clp.topMargin = dp(20);
+        clp.topMargin = dp(ProfileHomeFit.CARD_GAP);
         parent.addView(card, clp);
         updateCard = card;
 
         TextView title = new TextView(this);
         title.setText(OtaUpdate.profileRowTitle(us));
         title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
-        title.setTextColor(INK);
+        title.setTypeface(sessionBody(500));
+        title.setTextColor(p.ink);
         card.addView(title, new LinearLayout.LayoutParams(MATCH, WRAP));
 
         TextView detail = new TextView(this);
         detail.setText(OtaUpdate.profileRowDetail(us, java.util.TimeZone.getDefault(), java.util.Locale.getDefault()));
         detail.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
-        detail.setTextColor(us.mandatory() ? INK : MUTED);
+        detail.setTypeface(sessionBody(400));
+        detail.setTextColor(us.mandatory() ? p.ink : p.subtle);
         detail.setLineSpacing(dp(2), 1f);
         LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(MATCH, WRAP);
-        dlp.topMargin = dp(4);
+        dlp.topMargin = dp(8);
         card.addView(detail, dlp);
 
         // NWP-20261124-14: "What's in this update" -- the offered versions' notes, the same body the gate's Software
@@ -691,7 +989,27 @@ public class ProfileActivity extends Activity {
             });
         }, "nowhere-update-card-notes").start();
 
-        card.addView(accentButton("Sign out & install", () -> confirmSignOutAndInstall(local)), btnLp(dp(12)));
+        // The one action: a wrap-width chip on the left, the same listener as before.
+        Button install = new Button(this);
+        install.setText("Sign out & install");
+        install.setAllCaps(false);
+        install.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        install.setTypeface(sessionBody(500));
+        install.setTextColor(p.accent);
+        GradientDrawable ibg = new GradientDrawable();
+        ibg.setColor(p.chipBg);
+        ibg.setCornerRadius(dp(12));
+        install.setBackground(ibg);
+        install.setStateListAnimator(null);
+        install.setSoundEffectsEnabled(false);
+        install.setPadding(dp(16), dp(10), dp(16), dp(10));
+        install.setMinHeight(dp(ProfileHomeFit.MIN_TOUCH));
+        install.setMinimumHeight(dp(ProfileHomeFit.MIN_TOUCH));
+        install.setOnClickListener(v -> confirmSignOutAndInstall(local));
+        LinearLayout.LayoutParams ilp = new LinearLayout.LayoutParams(WRAP, WRAP);
+        ilp.topMargin = dp(8);
+        ilp.gravity = Gravity.START;
+        card.addView(install, ilp);
     }
 
     /** NWP-20261011-05: the card's "Sign out &amp; install" -- confirm on the routine sheet (SignOutSheets.install,
@@ -790,6 +1108,7 @@ public class ProfileActivity extends Activity {
         t.setGravity(Gravity.CENTER);
         ll.addView(t, new LinearLayout.LayoutParams(MATCH, WRAP));
 
+        if (subtitle == null) return ll; // NWP-20261213-06: Settings' three pages have no subtitle
         TextView sub = new TextView(this);
         sub.setText(subtitle);
         sub.setTextColor(MUTED);
@@ -817,14 +1136,16 @@ public class ProfileActivity extends Activity {
     /** NWP-20261016-48: finishMenuScreen with a `head` pinned above the scrolling screen -- Your apps' title and search,
      *  so the search is always on top however far down the list you are. null = no head, as every other screen. */
     private void finishMenuScreen(LinearLayout ll, Runnable onBack, LinearLayout head) {
-        TextView back = new TextView(this);
-        back.setText("Back");
-        back.setTextColor(ACCENT);
-        back.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
-        back.setGravity(Gravity.CENTER);
-        back.setPadding(dp(8), dp(22), dp(8), dp(8));
-        ll.addView(back, new LinearLayout.LayoutParams(MATCH, WRAP));
-        backLink(back, onBack);
+        if (pendingTab == null) { // NWP-20261213-01: a tab's root has the bar, not a Back link
+            TextView back = new TextView(this);
+            back.setText("Back");
+            back.setTextColor(ACCENT);
+            back.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+            back.setGravity(Gravity.CENTER);
+            back.setPadding(dp(8), dp(22), dp(8), dp(8));
+            ll.addView(back, new LinearLayout.LayoutParams(MATCH, WRAP));
+            backLink(back, onBack);
+        }
         if (head == null) presentMenuScreen(ll);
         else presentMenuScreen(head, ll);
     }
@@ -840,7 +1161,7 @@ public class ProfileActivity extends Activity {
      *  showConfirm (Security, Report an issue, Preferences, Your data) -- verified by tracing each caller's
      *  entry point, not assumed. Screens entered from somewhere ELSE must pass their real parent. */
     private void finishMenuScreen(LinearLayout ll) {
-        finishMenuScreen(ll, this::showConfirm);
+        finishMenuScreen(ll, this::backToTab);
     }
 
     /** Present a menu screen with NO "Back" link of its own. Every live screen reaches this through
@@ -869,32 +1190,72 @@ public class ProfileActivity extends Activity {
         setContentView(root);
     }
 
-    /** Security menu (DIA-20260628-08): the passphrase + the two auto-lock backstops, each its own screen/dialog.
-     *  Change passphrase is store-only -- a throwaway has no stored passphrase to change, so it's hidden there.
-     *  NWP-20261112-22: a throwaway hides the standby and wipe pickers too and says it runs on the standard times. */
+    /** NWP-20261213-06: Security is a group of Settings now (docs/product-decisions.md 2026-11-20). Every caller that
+     *  returned to Security lands on Settings, except the returns of the merged pages, which go to their own page. */
     private void showSecurity() {
-        final String name = profileName();
-        final boolean local = "LOCAL".equals(sessionType);
-        // NWP-20261112-22: an OFFLINE sign-in reports LOCAL too but is a stored profile (the Profile menu's rule).
-        // The gate reads idle/wipe only at sign-in (ChooserActivity.applyRoamedPrefs) and a throwaway is never
-        // signed into again, so its pickers would save a choice nothing reads.
-        final boolean throwaway = local && !offlineSession;
-        LinearLayout ll = menuScreen("Security", "how this profile locks and unlocks");
+        showSettings();
+    }
 
+    /** NWP-20261213-06: the Settings tab's content (docs/product-decisions.md 2026-11-20, "the Profile app is redesigned
+     *  with four tabs (Session, Apps, Data, Settings) and its launcher icon becomes P3, the Doorway"; frames
+     *  B-Settings-2 and B-Settings-2-light): a "Settings" header with a round "?" button, two groups -- Security and
+     *  Preferences -- and "Delete this profile" at the foot. Each row opens today's screen; which rows a session gets
+     *  is SettingsRows, every rule moved unchanged from showSecurity, showPreferences and showConfirm. It is the Settings
+     *  tab's root (tabRoutes, NWP-20261213-01), so it starts with tabRoot and has the bar, not a Back link. */
+    private void showSettings() {
+        tabRoot(ProfileTabs.Tab.SETTINGS);
+        sweepGoogleMarks();
+        final String name = profileName();
+        final String st = sessionType;
+        final boolean offline = offlineSession;
+        final boolean hasName = name != null;
+        LinearLayout ll = new LinearLayout(this);
+        ll.setOrientation(LinearLayout.VERTICAL);
+        ll.setBackgroundColor(BG);
+        ll.setPadding(dp(22), dp(44), dp(22), dp(30));
+
+        // The header: "Settings" left, the round "?" right.
+        LinearLayout head = new LinearLayout(this);
+        head.setOrientation(LinearLayout.HORIZONTAL);
+        head.setGravity(Gravity.CENTER_VERTICAL);
+        TextView t = new TextView(this);
+        t.setText("Settings");
+        t.setTextColor(INK);
+        t.setTextSize(TypedValue.COMPLEX_UNIT_SP, 34);
+        t.setTypeface(android.graphics.Typeface.create("sans-serif-light", android.graphics.Typeface.NORMAL));
+        head.addView(t, new LinearLayout.LayoutParams(0, WRAP, 1f));
+        TextView help = new TextView(this);
+        help.setText("?");
+        help.setTextColor(HINT);
+        help.setTextSize(TypedValue.COMPLEX_UNIT_SP, 18);
+        help.setGravity(Gravity.CENTER);
+        help.setContentDescription("Help and Report an issue");
+        GradientDrawable hbg = new GradientDrawable();
+        hbg.setShape(GradientDrawable.OVAL);
+        hbg.setColor(FIELD_BG);
+        hbg.setStroke(dp(1), FIELD_LN);
+        help.setBackground(hbg);
+        if (SettingsRows.helpSheet(st, offline, hasName)) {
+            help.setOnClickListener(v -> SheetDialog.picker(this, new PopupSheet.Picker("Help and Report an issue",
+                    java.util.Arrays.asList(
+                            new PopupSheet.Option("Help", java.util.Collections.<String>emptyList(), null, false),
+                            new PopupSheet.Option("Report an issue", java.util.Collections.<String>emptyList(), null, false))),
+                    idx -> { if (idx == 0) showHelp(); else showReportIssue(); }));
+        } else { // a LOCAL session's home had Help and no Report an issue
+            help.setOnClickListener(v -> showHelp());
+        }
+        head.addView(help, new LinearLayout.LayoutParams(dp(44), dp(44)));
+        ll.addView(head, new LinearLayout.LayoutParams(MATCH, WRAP));
+
+        // Security, in the frame's order.
         java.util.ArrayList<String> labels = new java.util.ArrayList<>();
-        final java.util.ArrayList<Runnable> actions = new java.util.ArrayList<>();
-        // NWP-20260922-05: `name != null` as well as !local -- ROTATE carries the name on the wire (see the
-        // Delete gate in showConfirm). Every other row here is a nameless frame or pure device-local state.
-        if (!local && name != null) { labels.add("Change passphrase"); actions.add(() -> showChangePass(name)); }
-        if (!local) { labels.add("Use a security key"); actions.add(() -> showAddSecurityKey()); } // #81: FIDO2 2FA
-        if (!local) { labels.add("Session PIN"); actions.add(() -> showSessionPin()); } // #81 item 3: remembered PIN
-        if (!local) { labels.add("Tie to this phone"); actions.add(() -> showPhoneTie()); } // NWP-20261006-09: opt-in, undoable
-        if (!throwaway) { labels.add("Auto standby when idle"); actions.add(() -> showIdlePicker()); } // #51 (Chester wording): idle = resumable cold standby, not a sign-out
-        if (!throwaway) { labels.add("Auto-wipe when left locked"); actions.add(() -> showWipePicker()); }
-        if (!throwaway) { labels.add(CarriedAccess.ROW_LABEL); actions.add(() -> showCarriedAccess()); } // NWP-20261207-17 (#39, Q024): a throwaway is never saved, so nothing travels with it
-        labels.add("Always-on VPN");                actions.add(() -> showVpnPicker());       // #159: kill-switch VPN that survives roam
-        sectionCard(ll, null, labels.toArray(new String[0]), actions.toArray(new Runnable[0]), false);
-        if (throwaway) {
+        java.util.ArrayList<Runnable> actions = new java.util.ArrayList<>();
+        if (SettingsRows.passKeyPin(st, offline, hasName)) { labels.add("Passphrase, key and PIN"); actions.add(() -> showPassKeyPin()); }
+        if (SettingsRows.standby(st, offline, hasName)) { labels.add("Standby and auto-wipe"); actions.add(() -> showStandbyWipe()); }
+        if (SettingsRows.tie(st, offline, hasName)) { labels.add("Tie to this phone"); actions.add(() -> showPhoneTie()); } // NWP-20261006-09: opt-in, undoable
+        if (SettingsRows.vpn(st, offline, hasName)) { labels.add("Always-on VPN"); actions.add(() -> showVpnPicker()); } // #159: kill-switch VPN that survives roam
+        sectionCard(ll, "Security", labels.toArray(new String[0]), actions.toArray(new Runnable[0]), false);
+        if (SettingsRows.throwawayNote(st, offline, hasName)) {
             TextView note = new TextView(this);
             note.setText("This session isn't saved, so it uses the standard standby and wipe times.");
             note.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
@@ -905,7 +1266,121 @@ public class ProfileActivity extends Activity {
             ll.addView(note, nlp);
         }
 
+        // Preferences.
+        labels = new java.util.ArrayList<>();
+        actions = new java.util.ArrayList<>();
+        if (SettingsRows.configuration(st, offline, hasName)) { labels.add("Configuration"); actions.add(() -> showConfiguration()); }
+        if (SettingsRows.timeZone(st, offline, hasName)) { labels.add("Time zone"); actions.add(() -> showTimezonePicker()); }
+        if (SettingsRows.net(st, offline, hasName, MobileData.offered(st, offline), Hotspot.offered(st, offline),
+                locOffered(st, offline, locServicesAvailable()))) {
+            labels.add("Mobile data, hotspot, location"); actions.add(() -> showNetPrefs());
+        }
+        sectionCard(ll, "Preferences", labels.toArray(new String[0]), actions.toArray(new Runnable[0]), false);
+        // NWP-20261122-13 (h52 #3, docs/product-decisions.md 2026-11-01): while the phone has an active SIM this
+        // profile does not own, one muted line under Preferences, in stored and offline sessions alike. The case is the
+        // one the gate last sent (SimCaseReceiver); it is redrawn on the next showSettings.
+        String simLine = SettingsRows.simLine(st, offline, hasName) ? ForeignSimLine.line(SimCaseReceiver.stored()) : null;
+        if (simLine != null) {
+            TextView note = new TextView(this);
+            note.setText(simLine);
+            note.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+            note.setTextColor(MUTED);
+            note.setLineSpacing(dp(3), 1f);
+            LinearLayout.LayoutParams nlp = new LinearLayout.LayoutParams(MATCH, WRAP);
+            nlp.topMargin = dp(12);
+            ll.addView(note, nlp);
+        }
+
+        // NWP-20261122-22: no card of the doors Security and Preferences held that the decision's two groups do not name
+        // (Your apps, Apps this device is holding, Offline media, Accessibility and usage access) and no Google accounts
+        // card. Each is a door the Apps tab already has, on the rule these rows had: the tab itself (Your apps), its "⋯"
+        // menu (AppsMenu: held and media online only, as these rows were; App access offers the carried-access screen on
+        // appAccessCarried, the not-a-throwaway rule the row had, and Google accounts on GoogleSignOut.offered, as the
+        // card was), and the Apps tab is in every tab set that showed them (a throwaway showed none). Chester,
+        // 2026-11-22: duplicate links, "yes remove those".
+
+        // Delete: a deliberate, separate destructive action (stored profiles only) -- a quiet centered link, NOT a
+        // menu row, so it doesn't read as "just another setting". NWP-20261213-06: moved here from Profile home, at
+        // the foot of Settings in the danger colour (docs/product-decisions.md 2026-11-20); a throwaway has none.
+        //
+        // ⚠ NWP-20260922-05: this is one of the TWO gates that legitimately keep `name != null`, and it is not
+        // an oversight that it differs from the session-type gates. DELETE carries the profile name ON THE WIRE
+        // (showDeleteConfirm sends a DELETE frame whose first argument is the name), so without one the
+        // action cannot be performed at all -- offering it would send the literal string "null", and
+        // answer a correct passphrase with "that doesn't match". Hiding it is the honest failure. The
+        // other is "Change passphrase" (-> ROTATE) in showPassKeyPin. Do NOT "consistency-fix" these two
+        // to match the session-type gates around them.
+        if (SettingsRows.delete(st, offline, hasName)) {
+            TextView del = new TextView(this);
+            del.setText("Delete this profile");
+            del.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+            del.setTextColor(DANGER);
+            del.setGravity(Gravity.CENTER);
+            del.setPadding(dp(8), dp(ProfileHomeFit.LINK_PAD), dp(8), dp(ProfileHomeFit.LINK_PAD));
+            del.setMinHeight(dp(ProfileHomeFit.MIN_TOUCH));
+            ll.addView(del, btnLp(dp(ProfileHomeFit.LINK_GAP)));
+            del.setOnClickListener(v -> showDeleteConfirm(name));
+        }
+
+
         finishMenuScreen(ll);
+    }
+
+    /** NWP-20261213-06: Settings' "Passphrase, key and PIN" page -- the three rows Security held, each on its own rule and
+     *  opening today's screen. Back returns to Settings. */
+    private void showPassKeyPin() {
+        final String name = profileName();
+        final String st = sessionType;
+        final boolean offline = offlineSession;
+        final boolean hasName = name != null;
+        LinearLayout ll = menuScreen("Passphrase, key and PIN", null);
+        java.util.ArrayList<String> labels = new java.util.ArrayList<>();
+        final java.util.ArrayList<Runnable> actions = new java.util.ArrayList<>();
+        // NWP-20260922-05: `name != null` as well as !local -- ROTATE carries the name on the wire (see the
+        // Delete gate in showSettings). Every other row here is a nameless frame.
+        if (SettingsRows.changePass(st, offline, hasName)) { labels.add("Change passphrase"); actions.add(() -> showChangePass(name)); }
+        if (SettingsRows.securityKey(st, offline, hasName)) { labels.add("Use a security key"); actions.add(() -> showAddSecurityKey()); } // #81: FIDO2 2FA
+        if (SettingsRows.pin(st, offline, hasName)) { labels.add("Session PIN"); actions.add(() -> showSessionPin()); } // #81 item 3: remembered PIN
+        sectionCard(ll, null, labels.toArray(new String[0]), actions.toArray(new Runnable[0]), false);
+        finishMenuScreen(ll, this::showSettings);
+    }
+
+    /** NWP-20261213-06: Settings' "Standby and auto-wipe" page -- the two auto-lock backstops Security held, each
+     *  opening today's sheet. Settings shows this page only where SettingsRows.standby holds. Back returns to Settings. */
+    private void showStandbyWipe() {
+        LinearLayout ll = menuScreen("Standby and auto-wipe", null);
+        java.util.ArrayList<String> labels = new java.util.ArrayList<>();
+        final java.util.ArrayList<Runnable> actions = new java.util.ArrayList<>();
+        labels.add("Auto standby when idle"); actions.add(() -> showIdlePicker()); // #51 (Chester wording): idle = resumable cold standby, not a sign-out
+        labels.add("Auto-wipe when left locked"); actions.add(() -> showWipePicker());
+        sectionCard(ll, null, labels.toArray(new String[0]), actions.toArray(new Runnable[0]), false);
+        finishMenuScreen(ll, this::showSettings);
+    }
+
+    /** NWP-20261213-06: Settings' "Mobile data, hotspot, location" page -- the three rows Preferences held, each on
+     *  today's offered test and in today's order (Mobile data, Hotspot & tethering, Location services). Back returns to
+     *  Settings. */
+    private void showNetPrefs() {
+        LinearLayout ll = menuScreen("Mobile data, hotspot, location", null);
+        java.util.ArrayList<String> rows = new java.util.ArrayList<>();
+        java.util.ArrayList<Runnable> acts = new java.util.ArrayList<>();
+        // NWP-20261026-07: Mobile data (MobileData.offered).
+        if (MobileData.offered(sessionType, offlineSession)) {
+            rows.add("Mobile data");
+            acts.add(() -> showMobileData());
+        }
+        // NWP-20261028-11: following the 2026-10-19 decision, not offered to throwaway or offline sessions (Hotspot.offered).
+        if (Hotspot.offered(sessionType, offlineSession)) {
+            rows.add("Hotspot & tethering");
+            acts.add(() -> showHotspot());
+        }
+        // NWP-20261016-45: only on an image that has GrapheneOS's location provider (locOffered).
+        if (locOffered(sessionType, offlineSession, locServicesAvailable())) {
+            rows.add("Location services");
+            acts.add(() -> showLocationServices());
+        }
+        sectionCard(ll, null, rows.toArray(new String[0]), acts.toArray(new Runnable[0]), false);
+        finishMenuScreen(ll, this::showSettings);
     }
 
     // ---- NWP-20261207-17 (#39, Q024; decision NWP-20261022-31): the accessibility services and the usage-access apps
@@ -939,7 +1414,7 @@ public class ProfileActivity extends Activity {
         ll.addView(carriedHeader(CarriedAccess.USAGE_TITLE), new LinearLayout.LayoutParams(MATCH, WRAP));
         usageBody.addView(carriedMuted(CarriedAccess.LOADING), new LinearLayout.LayoutParams(MATCH, WRAP));
         ll.addView(usageBody, new LinearLayout.LayoutParams(MATCH, WRAP));
-        finishMenuScreen(ll, this::showSecurity);
+        finishMenuScreen(ll, this::backToApps);
         final android.view.View screen = shownView;
 
         CARRIED_ACCESS.execute(() -> {
@@ -2313,7 +2788,7 @@ public class ProfileActivity extends Activity {
         back.setGravity(Gravity.CENTER);
         back.setPadding(dp(8), dp(20), dp(8), dp(8));
         ll.addView(back, new LinearLayout.LayoutParams(MATCH, WRAP));
-        backLink(back, () -> { NfcFido2.stop(this); showSecurity(); }); // cancel any pending NFC read
+        backLink(back, () -> { NfcFido2.stop(this); showPassKeyPin(); }); // cancel any pending NFC read
 
         android.widget.ScrollView sc = new android.widget.ScrollView(this);
         sc.setBackgroundColor(BG);
@@ -2412,7 +2887,7 @@ public class ProfileActivity extends Activity {
                                   final LinearLayout keyList, final Button enroll) {
         SheetDialog.confirm(this, KeyPinSheets.removeKey(label, last), new Runnable[] { null,
                 () -> SheetDialog.confirm(this, KeyPinSheets.confirmWithKey(last), new Runnable[] { () -> {
-                    final android.app.AlertDialog working =
+                    final android.app.Dialog working =
                             showWorking("Plug in your security key and touch it when it blinks.");
                     // The daemon's REMOVE-FIDO2-KEY deadline is 220 s from when it has READ the request (the
                     // tap, then the paid vault write): read past it, as ADOPT-FIDO2's caller does.
@@ -2746,7 +3221,7 @@ public class ProfileActivity extends Activity {
                     final String err = PinCopy.setText(r); // NWP-20261124-10: the whole reply, BUSY and no answer included
                     if (err == null) {
                         android.widget.Toast.makeText(this, "PIN saved — active after your next sign-in", android.widget.Toast.LENGTH_LONG).show();
-                        showSecurity();
+                        showPassKeyPin();
                     } else {
                         StatusLine.error(msg, err);
                     }
@@ -2777,7 +3252,7 @@ public class ProfileActivity extends Activity {
                 final String err = PinCopy.clearText(r); // NWP-20261124-10: the whole reply, BUSY and no answer included
                 if (err == null) {
                     android.widget.Toast.makeText(this, "PIN removed — active after your next sign-in", android.widget.Toast.LENGTH_LONG).show();
-                    showSecurity();
+                    showPassKeyPin();
                 } else {
                     StatusLine.error(msg, err);
                 }
@@ -2811,7 +3286,7 @@ public class ProfileActivity extends Activity {
         back.setGravity(Gravity.CENTER);
         back.setPadding(dp(8), dp(20), dp(8), dp(8));
         ll.addView(back, new LinearLayout.LayoutParams(MATCH, WRAP));
-        backLink(back, this::showSecurity);
+        backLink(back, this::showPassKeyPin);
 
         android.widget.ScrollView sc = new android.widget.ScrollView(this);
         sc.setBackgroundColor(BG);
@@ -2819,83 +3294,11 @@ public class ProfileActivity extends Activity {
         setContentView(sc);
     }
 
-    /** Preferences menu (DIA-20260628-08): how the profile behaves. Its rows depend on the session: a stored
-     *  profile gets all five, an offline sign-in the three that work without the store, a throwaway only Time
-     *  zone (NWP-20260924-02). A stored profile also gets Mobile data (NWP-20261026-07, MobileData.offered) and,
-     *  on an image that has GrapheneOS's location provider, Location services (NWP-20261016-45, locOffered). */
+    /** NWP-20261213-06: Preferences is a group of Settings now (docs/product-decisions.md 2026-11-20); its rows, the
+     *  doors it held and its rules are in showSettings and SettingsRows. Every caller that returned to Preferences lands
+     *  on Settings, except the Mobile data, hotspot and location screens, which return to their own page. */
     private void showPreferences() {
-        sweepGoogleMarks();
-        LinearLayout ll = menuScreen("Preferences", "how this profile behaves");
-        // NWP-20260924-02 (Chester: "other than timezone, nothing is applicable"): a THROWAWAY shows Time zone
-        // only. Every other row configures what the store keeps or serves -- Your apps (the roamed keep-set),
-        // Apps this device is holding, Offline media, and Configuration (the defaults for new apps and media) --
-        // and a throwaway is never sealed, so each was a control that did nothing. The test is LOCAL without
-        // offlineSession: an OFFLINE sign-in reports LOCAL too, but it is a real stored profile and keeps its rows
-        // below. Saving the throwaway flips sessionType to STORED, and the full list comes back.
-        if ("LOCAL".equals(sessionType) && !offlineSession) {
-            sectionCard(ll, null, new String[]{"Time zone"}, new Runnable[]{() -> showTimezonePicker()}, false);
-            finishMenuScreen(ll);
-            return;
-        }
-        // #offline (DIA-20260713): hide "Offline media" in an OFFLINE session. #49 offline sign-in means the
-        // store isn't reachable and the saved data wasn't loaded, so managing store-backed media (pin /
-        // prefetch / budget all round-trip the store via mediad) does nothing and only confuses. Time zone is
-        // local and always relevant. offlineSession is set by onCreate's GET-OFFLINE probe; a fast-navigation
-        // race defaults it false (shows the row -- the safe online default).
-        // #201 "Your apps": the app-persistence opt-in (which installed apps to keep on the account). Local --
-        // it writes a roamed keep-set file, no store round-trip -- so it's shown even in an OFFLINE session,
-        // unlike "Offline media" (which manages store-backed media via mediad).
-        // DIA-20260816-20: "Get apps" is GONE from here. It is now nApps, reached from the launcher (drawer +
-        // home page 2) like any other app, so a Preferences row pointing at the same screen is a second door
-        // into one room. DIA-20260818-08 (#747) removed the AppStoreActivity trampoline and its openAppStore
-        // extra (see onCreate); nApps is com.nowhere.napps, and NWP-20261013-38 deleted the in-chooser copy.
-        if (offlineSession) {
-            // "Apps this device is holding" is HIDDEN offline for the same reason "Offline media" is, and
-            // the rule is stated in the comment above: an offline session never reached the store, so every
-            // sentence on that screen about what the other device is told would be false here.
-            sectionCard(ll, null, new String[]{"Your apps", "Configuration", "Time zone"},
-                    new Runnable[]{() -> showYourApps(), () -> showConfiguration(), () -> showTimezonePicker()}, false);
-        } else {
-            // NWP-20261026-07: Mobile data and Location services are each offered on their own condition, so the rows
-            // are built as lists; the order is fixed (Time zone, Mobile data, Hotspot & tethering, Location services).
-            java.util.ArrayList<String> rows = new java.util.ArrayList<>(java.util.Arrays.asList("Your apps",
-                    "Apps this device is holding", "Offline media", "Configuration", "Time zone"));
-            java.util.ArrayList<Runnable> acts = new java.util.ArrayList<>(java.util.Arrays.<Runnable>asList(
-                    () -> showYourApps(), () -> showHeldApps(), () -> showOfflineMedia(),
-                    () -> showConfiguration(), () -> showTimezonePicker()));
-            if (MobileData.offered(sessionType, offlineSession)) {
-                rows.add("Mobile data");
-                acts.add(() -> showMobileData());
-            }
-            // NWP-20261028-11: Hotspot & tethering, after Mobile data and before Location services. Following the
-            // 2026-10-19 decision, not offered to throwaway or offline sessions, as for location (Hotspot.offered).
-            if (Hotspot.offered(sessionType, offlineSession)) {
-                rows.add("Hotspot & tethering");
-                acts.add(() -> showHotspot());
-            }
-            if (locOffered(sessionType, offlineSession, locServicesAvailable())) {
-                rows.add("Location services");
-                acts.add(() -> showLocationServices());
-            }
-            sectionCard(ll, null, rows.toArray(new String[0]), acts.toArray(new Runnable[0]), false);
-        }
-        // NWP-20261122-13 (h52 #3, docs/product-decisions.md 2026-11-01): while the phone has an active SIM this
-        // profile does not own, one muted line directly under the card that holds Mobile data, in stored and offline
-        // sessions alike (an offline session has no Mobile data row, so it sits under its one card). The case is the
-        // one the gate last sent (SimCaseReceiver); it is redrawn on the next showPreferences.
-        String simLine = ForeignSimLine.line(SimCaseReceiver.stored());
-        if (simLine != null) {
-            TextView note = new TextView(this);
-            note.setText(simLine);
-            note.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
-            note.setTextColor(MUTED);
-            note.setLineSpacing(dp(3), 1f);
-            LinearLayout.LayoutParams nlp = new LinearLayout.LayoutParams(MATCH, WRAP);
-            nlp.topMargin = dp(12);
-            ll.addView(note, nlp);
-        }
-        addGoogleSignOutCard(ll);
-        finishMenuScreen(ll);
+        showSettings();
     }
 
     // ---- NWP-20261122-02: the preset picker (docs/profile-presets.md sections (b), (d) and Custom). Since
@@ -2929,27 +3332,46 @@ public class ProfileActivity extends Activity {
     }
 
     /** NWP-20261126-09: the Privacy level card on Profile home. The five-step scale fills the shown preset's step (none
-     *  for Custom), the name sits under it, and the row below shows the shown dropdown row and opens the dropdown
+     *  for Custom), and the shown level sits beside it; a tap anywhere on the card opens the dropdown
      *  (showPresetPicker). File reads only. */
     private void addPrivacyLevelCard(LinearLayout parent) {
+        // NWP-20261213-02: one row in the Session tab's look -- the shield, the title over the five-step scale, then the
+        // shown level and its arrow. The whole card opens the dropdown.
+        final GatePalette p = GatePalette.active();
         final String shown = presetShown();
         LinearLayout card = new LinearLayout(this);
-        card.setOrientation(LinearLayout.VERTICAL);
-        card.setPadding(dp(16), dp(ProfileHomeFit.CARD_PAD_TOP), dp(16), dp(ProfileHomeFit.CARD_PAD_BOTTOM));
+        card.setOrientation(LinearLayout.HORIZONTAL);
+        card.setGravity(Gravity.CENTER_VERTICAL);
+        card.setPadding(dp(18), dp(ProfileHomeFit.PRIVACY_PAD), dp(18), dp(ProfileHomeFit.PRIVACY_PAD));
+        card.setMinimumHeight(dp(ProfileHomeFit.MIN_TOUCH));
         GradientDrawable cbg = new GradientDrawable();
-        cbg.setColor(FIELD_BG);
-        cbg.setCornerRadius(dp(14));
-        cbg.setStroke(dp(1), FIELD_LN);
+        cbg.setColor(p.fieldBg);
+        cbg.setCornerRadius(dp(20));
+        cbg.setStroke(dp(1), p.cardLn);
         card.setBackground(cbg);
+        card.setOnClickListener(v -> showPresetPicker());
         LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(MATCH, WRAP);
         clp.topMargin = dp(ProfileHomeFit.CARD_GAP);
         parent.addView(card, clp);
 
+        android.widget.ImageView shield = new android.widget.ImageView(this);
+        shield.setImageResource(R.drawable.ic_session_shield);
+        shield.setColorFilter(p.accent);
+        card.addView(shield, new LinearLayout.LayoutParams(dp(22), dp(22)));
+
+        LinearLayout col = new LinearLayout(this);
+        col.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout.LayoutParams collp = new LinearLayout.LayoutParams(0, WRAP, 1f);
+        collp.leftMargin = dp(12);
+        collp.rightMargin = dp(12);
+        card.addView(col, collp);
+
         TextView title = new TextView(this);
         title.setText(PresetPicker.CARD_TITLE);
-        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
-        title.setTextColor(INK);
-        card.addView(title, new LinearLayout.LayoutParams(MATCH, WRAP));
+        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        title.setTypeface(sessionBody(400));
+        title.setTextColor(p.secondary);
+        col.addView(title, new LinearLayout.LayoutParams(MATCH, WRAP));
 
         LinearLayout scale = new LinearLayout(this);
         scale.setOrientation(LinearLayout.HORIZONTAL);
@@ -2957,34 +3379,23 @@ public class ProfileActivity extends Activity {
         for (int i = 0; i < PresetPicker.SCALE.size(); i++) {
             android.view.View seg = new android.view.View(this);
             GradientDrawable sbg = new GradientDrawable();
-            sbg.setColor(i == pos ? ACCENT : FIELD_LN);
-            sbg.setCornerRadius(dp(3));
+            sbg.setColor(i == pos ? p.accent : p.fieldLn);
+            sbg.setCornerRadius(dp(2));
             seg.setBackground(sbg);
-            LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(0, dp(6), 1f);
-            if (i > 0) slp.leftMargin = dp(4);
+            LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(0, dp(4), 1f);
+            if (i > 0) slp.leftMargin = dp(3);
             scale.addView(seg, slp);
         }
         LinearLayout.LayoutParams sclp = new LinearLayout.LayoutParams(MATCH, WRAP);
         sclp.topMargin = dp(ProfileHomeFit.SCALE_GAP);
-        card.addView(scale, sclp);
-
-        TextView level = new TextView(this);
-        level.setText(shown);
-        level.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
-        level.setTextColor(MUTED);
-        LinearLayout.LayoutParams llp = new LinearLayout.LayoutParams(MATCH, WRAP);
-        llp.topMargin = dp(ProfileHomeFit.LEVEL_GAP);
-        card.addView(level, llp);
+        col.addView(scale, sclp);
 
         TextView pick = new TextView(this);
-        pick.setText(PresetPicker.rowOf(shown) + "  ▾");
+        pick.setText(shown + " ▾");
         pick.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
-        pick.setTextColor(INK);
-        pick.setPadding(0, dp(ProfileHomeFit.PICK_PAD), 0, dp(ProfileHomeFit.PICK_PAD));
-        pick.setMinHeight(dp(ProfileHomeFit.MIN_TOUCH));
-        pick.setGravity(Gravity.CENTER_VERTICAL);
-        pick.setOnClickListener(v -> showPresetPicker());
-        card.addView(pick, new LinearLayout.LayoutParams(MATCH, WRAP));
+        pick.setTypeface(sessionBody(500));
+        pick.setTextColor(p.accent);
+        card.addView(pick, new LinearLayout.LayoutParams(WRAP, WRAP));
     }
 
     /** Keep m as the saved Custom; a null or incomplete m removes the file. True when the file holds m (or is gone). */
@@ -3134,26 +3545,18 @@ public class ProfileActivity extends Activity {
     // account name is never logged. The file and the hash are roamd's contract (GoogleSignOut, acct_mark_file).
     // NWP-20261113-31 (Chester 2026-10-22: "i've 4 google accounts on this phone and it looks way too long on
     // preference"): Preferences holds ONE "Google accounts" row with the count; the per-account rows are on
-    // showGoogleAccounts.
-    private void addGoogleSignOutCard(LinearLayout ll) {
-        if (!GoogleSignOut.offered(sessionType, offlineSession)) return;
-        android.accounts.Account[] accts;
-        try {
-            accts = android.accounts.AccountManager.get(this).getAccountsByType(GoogleSignOut.ACCOUNT_TYPE);
-        } catch (Throwable t) {
-            return;
-        }
-        if (accts == null || accts.length == 0) return;
-        googleCard(ll).addView(googleCardRow(GoogleSignOut.GROUP_LABEL, GoogleSignOut.groupSubtitle(accts.length), () -> showGoogleAccounts()));
-    }
+    // showGoogleAccounts. (Superseded by NWP-20261122-22: "Preferences holds ONE "Google accounts" row" -- the one door
+    // is Apps › "⋯" › App access, showAppAccess; Settings no longer repeats it.)
 
     /** NWP-20261113-31: one "Sign out of Google" row per Google account, each opening confirmGoogleSignOut; Back
-     *  returns to Preferences. With no account left (or not offered) it draws Preferences instead, so the redraw after
-     *  a sign-out lands on Preferences once the last account is gone. It sweeps as showPreferences does: every redraw
-     *  after a sign-out used to be showPreferences, and its sweep withdraws a mark a failed rollback left behind. */
+     *  returns to the Apps tab (backToApps), whose "⋯" › App access is its one door since NWP-20261122-22 (it returned
+     *  to Preferences, the door it had then). With no account left (or not offered) it goes back there instead, so the
+     *  redraw after a sign-out lands on Apps once the last account is gone. It sweeps as showPreferences does: every
+     *  redraw after a sign-out used to be showPreferences, and its sweep withdraws a mark a failed rollback left behind;
+     *  backToApps sweeps too. */
     private void showGoogleAccounts() {
         if (!GoogleSignOut.offered(sessionType, offlineSession)) {
-            showPreferences();
+            backToApps();
             return;
         }
         android.accounts.Account[] accts;
@@ -3163,7 +3566,7 @@ public class ProfileActivity extends Activity {
             accts = null;
         }
         if (accts == null || accts.length == 0) {
-            showPreferences();
+            backToApps();
             return;
         }
         sweepGoogleMarks();
@@ -3180,7 +3583,14 @@ public class ProfileActivity extends Activity {
             }
             card.addView(googleCardRow(GoogleSignOut.ROW_LABEL, acct.name, () -> confirmGoogleSignOut(acct)));
         }
-        finishMenuScreen(ll, () -> showPreferences());
+        finishMenuScreen(ll, this::backToApps);
+    }
+
+    /** NWP-20261122-22: where App access's screens go back to, the Apps tab, which holds their one door ("⋯" › App
+     *  access). It sweeps first, as showSettings does, because a redraw after the last Google sign-out lands here. */
+    private void backToApps() {
+        sweepGoogleMarks();
+        showYourApps();
     }
 
     /** The Google card: a 20dp spacer, then the card itself, both added to ll; the card is returned for its rows. */
@@ -4129,6 +4539,64 @@ public class ProfileActivity extends Activity {
         return keptLabel(app).toString();
     }
 
+    /** NWP-20261213-05: Your data is a card of the Data screen now; the Profile menu's row, the status line and every
+     *  sub-screen that came back here open the Data screen. */
+    private void showYourData() {
+        showData();
+    }
+
+    /** NWP-20261213-05: Profile's Data screen (docs/product-decisions.md, 2026-11-20, the four-tab redesign): the old
+     *  Storage and Your data screens on one screen, each a card, with "Save automatically" in Your data. Storage and
+     *  Your data both open it, so every sub-screen whose Back went to either comes back here; its own Back goes to
+     *  the Profile menu, as both did. */
+    private void showData() {
+        tabRoot(ProfileTabs.Tab.DATA);
+        LinearLayout ll = new LinearLayout(this);
+        ll.setOrientation(LinearLayout.VERTICAL);
+        ll.setBackgroundColor(BG);
+        ll.setPadding(dp(22), dp(44), dp(22), dp(30));
+
+        TextView t = new TextView(this);
+        t.setText(DataTab.TITLE);
+        t.setTextColor(GatePalette.active().title);
+        t.setTextSize(TypedValue.COMPLEX_UNIT_SP, 34);
+        t.setTypeface(GateFonts.heading(this, 300));
+        t.setGravity(Gravity.START);
+        ll.addView(t, new LinearLayout.LayoutParams(MATCH, WRAP));
+
+        buildStorageCard(dataCard(ll, DataTab.STORAGE));
+        buildYourDataCard(dataCard(ll, DataTab.YOUR_DATA));
+
+        finishMenuScreen(ll);
+        loadSealDelta(); // NWP-20260901-28: off-thread; the screen above is already presented and escapable
+        startSaveLinesPoll(savedHeadTv); // NWP-20261121-04: repaint when a save lands while this screen is open
+    }
+
+    /** NWP-20261213-05: one card of the Data screen, added to parent and returned for the caller to fill: the field
+     *  colour, 22dp corners, and the header in small capitals. */
+    private LinearLayout dataCard(LinearLayout parent, String header) {
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setPadding(dp(18), dp(16), dp(18), dp(18));
+        GradientDrawable cbg = new GradientDrawable();
+        cbg.setColor(FIELD_BG);
+        cbg.setCornerRadius(dp(22));
+        card.setBackground(cbg);
+
+        TextView h = new TextView(this);
+        h.setText(header);
+        h.setAllCaps(true);
+        h.setTextColor(MUTED);
+        h.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        h.setLetterSpacing(0.08f);
+        card.addView(h, new LinearLayout.LayoutParams(MATCH, WRAP));
+
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(MATCH, WRAP);
+        lp.topMargin = dp(18);
+        parent.addView(card, lp);
+        return card;
+    }
+
     /** Your data (DIA-20260628-09): it's yours -- back it up, and take a portable copy elsewhere.
      *  - Back up now (P1): forces an immediate seal of the live session to the store via the daemon (BACKUP),
      *    reusing the logoff seal-progress channel for a "Backing up… N%" line. The data already roams (~every
@@ -4137,13 +4605,13 @@ public class ProfileActivity extends Activity {
      *    Downloads folder, so you can take them to any phone. Reads via the providers under a runtime permission
      *    you grant on demand (a privacy OS shouldn't standing-grant the kiosk your contacts). Media + a portable
      *    archive are the next increments; see docs/data-export.md. */
-    private void showYourData() {
+    private void buildYourDataCard(final LinearLayout ll) {
         // NWP-20260901-28 (#145 S4): the DELTA leads and the button follows -- a "Back up now" under an
         // unevidenced promise was the placement bug the #145 row named ("a Back up now button means little
         // without the delta; the delta is what makes it actionable"). The screen presents IMMEDIATELY (Back
         // exists from the first frame -- the #74b lesson, "for the whole scan there was NO WAY OUT... Chester,
-        // twice") and the delta paints when SEAL-DELTA lands, cheap RAM half first.
-        LinearLayout ll = menuScreen("Your data", "what's saved — and what isn't yet");
+        // twice") and the delta paints when SEAL-DELTA lands, cheap RAM half first. NWP-20261213-05: showData presents
+        // the screen and starts the delta and the poll after this card is built.
 
         savedHeadTv = new TextView(this);
         StatusLine.busy(savedHeadTv, "Checking what's saved…");
@@ -4151,7 +4619,7 @@ public class ProfileActivity extends Activity {
         savedHeadTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
         savedHeadTv.setGravity(Gravity.CENTER);
         LinearLayout.LayoutParams shlp = new LinearLayout.LayoutParams(MATCH, WRAP);
-        shlp.topMargin = dp(22);
+        shlp.topMargin = dp(12);
         ll.addView(savedHeadTv, shlp);
 
         savedSubTv = new TextView(this);
@@ -4202,7 +4670,16 @@ public class ProfileActivity extends Activity {
         syncNoteTv = note;
 
         ll.addView(accentButton("Back up now", () -> doBackup()), btnLp(0));
-        ll.addView(secondaryButton("Export a copy", () -> startExport()), btnLp(dp(10)));
+        // NWP-20261213-05: Export a copy and Restore a snapshot side by side, the copy's note under both.
+        LinearLayout copyRow = new LinearLayout(this);
+        copyRow.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams crl = new LinearLayout.LayoutParams(0, WRAP, 1f);
+        crl.rightMargin = dp(5);
+        copyRow.addView(secondaryButton("Export a copy", () -> startExport()), crl);
+        LinearLayout.LayoutParams crr = new LinearLayout.LayoutParams(0, WRAP, 1f);
+        crr.leftMargin = dp(5);
+        copyRow.addView(secondaryButton("Restore a snapshot", () -> showSnapshots()), crr); // #58
+        ll.addView(copyRow, btnLp(dp(10)));
         TextView exportNote = new TextView(this); // NWP-20261101-02: what a copy leaves out (ExportCopy)
         exportNote.setText(ExportCopy.UNDER_BUTTON);
         exportNote.setTextColor(MUTED);
@@ -4212,7 +4689,7 @@ public class ProfileActivity extends Activity {
         LinearLayout.LayoutParams exlp = new LinearLayout.LayoutParams(MATCH, WRAP);
         exlp.topMargin = dp(6);
         ll.addView(exportNote, exlp);
-        ll.addView(secondaryButton("Restore a snapshot", () -> showSnapshots()), btnLp(dp(10))); // #58
+        addSaveModeRow(ll);
 
         dataStatusTv = new TextView(this); // shared status line for both actions
         dataStatusTv.setTextColor(MUTED);
@@ -4233,10 +4710,6 @@ public class ProfileActivity extends Activity {
         LinearLayout.LayoutParams barLp = new LinearLayout.LayoutParams(MATCH, WRAP);
         barLp.topMargin = dp(14);
         ll.addView(dataBar, barLp);
-
-        finishMenuScreen(ll);
-        loadSealDelta(); // NWP-20260901-28: off-thread; the screen above is already presented and escapable
-        startSaveLinesPoll(savedHeadTv); // NWP-20261121-04: repaint when a save lands while this screen is open
     }
 
     // NWP-20260901-28 (#145 S4): the delta screen's views. They stay set after the screen is left (nothing clears
@@ -5614,7 +6087,7 @@ public class ProfileActivity extends Activity {
                         if (base.startsWith(p + "\n\n")) base = base.substring(p.length() + 2);
                     }
                     final String again = base;
-                    final android.app.AlertDialog working = showWorking("Plug in your security key and touch it when it blinks.");
+                    final android.app.Dialog working = showWorking("Plug in your security key and touch it when it blinks.");
                     // Read past the daemon's 90 s ADOPT-FIDO2 deadline, which starts when it has READ the request:
                     // sendDaemon's fixed 90 s starts earlier, so it could give up on a key the daemon just adopted.
                     new Thread(() -> {
@@ -5643,9 +6116,10 @@ public class ProfileActivity extends Activity {
     }
 
     /** NWP-20261010-10: the busy state while a sign-out exit runs. Without it the screen showed nothing for up to the
-     *  90 s the daemon may take (the wallet save is a store round trip). Not cancelable: the request cannot be. */
-    private android.app.AlertDialog showWorking(String msg) {
-        return new android.app.AlertDialog.Builder(this).setMessage(msg).setCancelable(false).show();
+     *  90 s the daemon may take (the wallet save is a store round trip). Not cancelable: the request cannot be.
+     *  NWP-20261211-22: a held design A working sheet (SheetDialog.working), the spinner beside msg. */
+    private android.app.Dialog showWorking(String msg) {
+        return SheetDialog.working(this, new PopupSheet.Working(msg));
     }
 
     /** NWP-20261010-10: the second step, stating only what is lost and what is kept (endUnsavedConfirmText).
@@ -5688,7 +6162,7 @@ public class ProfileActivity extends Activity {
      *  it becomes "Restart without saving" (failedDialogExit). */
     private void endUnsaved(String msg, boolean offline) {
         // Offline (Q070): no wallet save is attempted, so the text must not promise one.
-        final android.app.AlertDialog working = showWorking(offline ? "Ending this session without saving…"
+        final android.app.Dialog working = showWorking(offline ? "Ending this session without saving…"
                 : "Saving your storage credit, then ending this session…");
         new Thread(() -> {
             final String r = sendDaemon("END-UNSAVED\n");
@@ -5742,7 +6216,7 @@ public class ProfileActivity extends Activity {
     /** NWP-20261010-10 (round 3): RESTART-UNSAVED. On OK the daemon reboots the phone; the boot wipe discards the
      *  session. Same time budget as END-UNSAVED. */
     private void restartUnsaved() {
-        final android.app.AlertDialog working = showWorking("Saving your storage credit, then restarting…");
+        final android.app.Dialog working = showWorking("Saving your storage credit, then restarting…");
         new Thread(() -> {
             final String r = sendDaemon("RESTART-UNSAVED\n");
             final String err = restartUnsavedReplyMessage(r);
@@ -7785,10 +8259,11 @@ public class ProfileActivity extends Activity {
     /** The one Back path: onBackPressed before API 33, and the OnBackInvokedCallback from API 33. It reads loggingOff
      *  when Back arrives, so a callback still registered after a sign-out ended can only swallow or go home. */
     private void goBack() {
-        switch (ProfileBack.decide(loggingOff, shownView == confirmView, backTarget != null)) {
+        switch (ProfileBack.decide(loggingOff, shownTab, backTarget != null)) {
             case SWALLOW: return; // swallow Back during logoff
             case TARGET: backTarget.run(); return;
-            case HOME: showConfirm(); return;
+            case HOME: openTab(ProfileTabs.Tab.SESSION); return;
+            case TAB: backToTab(); return;
             case LEAVE: super.onBackPressed(); return;
         }
     }
@@ -7799,7 +8274,7 @@ public class ProfileActivity extends Activity {
     private void syncBackCallback() {
         if (android.os.Build.VERSION.SDK_INT < 33) return;
         try {
-            boolean want = ProfileBack.wantCallback(loggingOff, shownView == confirmView);
+            boolean want = ProfileBack.wantCallback(loggingOff, shownTab);
             if (want == backRegistered) return;
             if (backCallback == null) backCallback = (android.window.OnBackInvokedCallback) this::goBack;
             android.window.OnBackInvokedDispatcher d = getOnBackInvokedDispatcher();
@@ -7966,7 +8441,7 @@ public class ProfileActivity extends Activity {
         cancel.setGravity(Gravity.CENTER);
         cancel.setPadding(dp(8), dp(18), dp(8), dp(8));
         ll.addView(cancel, new LinearLayout.LayoutParams(MATCH, WRAP));
-        cancel.setOnClickListener(v -> showSecurity());
+        cancel.setOnClickListener(v -> showPassKeyPin());
 
         // status/error message goes BELOW Cancel so it doesn't push the button + Cancel apart
         LinearLayout.LayoutParams mlp = new LinearLayout.LayoutParams(MATCH, WRAP);
@@ -7996,7 +8471,7 @@ public class ProfileActivity extends Activity {
                         msg.setText(RotateCopy.changed(RotateCopy.retired(r)));
                         change.setText("Done");
                         change.setEnabled(true);
-                        change.setOnClickListener(w -> showSecurity());
+                        change.setOnClickListener(w -> showPassKeyPin());
                     } else {
                         // Every code's copy, and why it matches by equality, live in RotateCopy.failText.
                         change.setEnabled(true);
@@ -8011,32 +8486,42 @@ public class ProfileActivity extends Activity {
         setContentView(ll);
     }
 
+    /** NWP-20261213-05: Storage is a card of the Data screen now; the Profile menu's row and every sub-screen that
+     *  came back here open the Data screen. */
+    private void showStorage() {
+        showData();
+    }
+
     // ---- Storage (DIA-20260628-05). The roaming-store credit + lease state for this profile,
     // from the daemon's GET-BILLING (LOCAL wallet only -- no passphrase, no network, so it can't hang). Credit
     // is GB-months of unspent capacity; "paid through" is when rent is next due. GB-USED (the footprint) is a
     // later increment. Accountless by design: paid storage is just the local wallet + lease, nothing
     // server-side.
-    private void showStorage() {
-        LinearLayout ll = new LinearLayout(this);
-        ll.setOrientation(LinearLayout.VERTICAL);
-        ll.setBackgroundColor(BG);
-        ll.setPadding(dp(32), dp(48), dp(32), dp(36));
-
-        TextView t = new TextView(this);
-        t.setText("Storage");
-        t.setTextColor(INK);
-        t.setTextSize(TypedValue.COMPLEX_UNIT_SP, 24);
-        t.setGravity(Gravity.CENTER);
-        ll.addView(t, new LinearLayout.LayoutParams(MATCH, WRAP));
-
+    // NWP-20261213-05: the Storage card of the Data screen (showData), built into the card ll: what this profile
+    // stores against its plan, the device and kept-app lines, the plan summary and the plan thread, unchanged from
+    // the old Storage screen but for the larger usage figure and the bar under it.
+    private void buildStorageCard(final LinearLayout ll) {
         final TextView usage = new TextView(this); // GB used -- loads async (GET-USAGE is a store round-trip)
         StatusLine.busy(usage, "Calculating usage…");
         usage.setTextColor(ACCENT);
-        usage.setTextSize(TypedValue.COMPLEX_UNIT_SP, 22);
+        usage.setTextSize(TypedValue.COMPLEX_UNIT_SP, 30);
+        usage.setTypeface(GateFonts.heading(this, 400));
         usage.setGravity(Gravity.CENTER);
         LinearLayout.LayoutParams ulp = new LinearLayout.LayoutParams(MATCH, WRAP);
-        ulp.topMargin = dp(24);
+        ulp.topMargin = dp(12);
         ll.addView(usage, ulp);
+
+        // NWP-20261213-05: how full the plan is, as a bar with no text (DataTab.barPermille). Not shown until both the
+        // usage total and the plan's covered= figure are known: an empty bar would say that nothing is stored.
+        final android.widget.ProgressBar capBar =
+                new android.widget.ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+        capBar.setMax(DataTab.FULL);
+        capBar.setVisibility(View.GONE);
+        capBar.setProgressTintList(android.content.res.ColorStateList.valueOf(ACCENT));
+        capBar.setProgressBackgroundTintList(android.content.res.ColorStateList.valueOf(FIELD_LN));
+        LinearLayout.LayoutParams cblp = new LinearLayout.LayoutParams(MATCH, dp(8));
+        cblp.topMargin = dp(10);
+        ll.addView(capBar, cblp);
 
         // Phase 5: the plan's coverage denominator (free + entitled) so "X GB stored" reads against an allowance.
         // Loads async from GET-ENTITLEMENT (gateway-authoritative); removes itself when there's no plan to show.
@@ -8120,30 +8605,24 @@ public class ProfileActivity extends Activity {
         // one onto a term already running. The screen it opens was retitled to match: a button reading
         // "Start or extend a plan" leading to a screen headed "Add credits" was visible incoherence, and
         // it was caught on the FLASHED build rather than in review.
-        ll.addView(accentButton("Start or extend a plan", () -> showAddCredits()), btnLp(0));
-        // #48: the plan ladder + the buy path (deep-link/QR OUT to the web checkout -- the payment moment is
-        // never co-located with the profile session; the ZK air-gap decision).
-        ll.addView(secondaryButton("Plans & buying storage", () -> showPlans()), btnLp(dp(10)));
-
+        // NWP-20261213-05: it sits beside "What's using space", and "Plans & buying storage" takes the full width
+        // under the two.
+        LinearLayout planRow = new LinearLayout(this);
+        planRow.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams prl = new LinearLayout.LayoutParams(0, WRAP, 1f);
+        prl.rightMargin = dp(5);
+        planRow.addView(accentButton("Start or extend a plan", () -> showAddCredits()), prl);
         // DIA-20260804-05: the ranked "what is actually using space" list. Replaces the old "Free up space"
         // button here -- that button's ONE action (purge the streamed-media cache) now lives on that screen as
         // a row alongside everything else competing for the same space, which is the comparison the user
         // actually needs. The name was also carrying three different meanings across this app.
-        ll.addView(secondaryButton("What's using space", () -> showStorageBreakdown()), btnLp(dp(10)));
-
-        TextView back = new TextView(this);
-        back.setText("Back");
-        back.setTextColor(ACCENT);
-        back.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
-        back.setGravity(Gravity.CENTER);
-        back.setPadding(dp(8), dp(20), dp(8), dp(8));
-        ll.addView(back, new LinearLayout.LayoutParams(MATCH, WRAP));
-        backLink(back, this::showConfirm);
-
-        android.widget.ScrollView sc = new android.widget.ScrollView(this);
-        sc.setBackgroundColor(BG);
-        sc.addView(ll);
-        setContentView(sc);
+        LinearLayout.LayoutParams prr = new LinearLayout.LayoutParams(0, WRAP, 1f);
+        prr.leftMargin = dp(5);
+        planRow.addView(secondaryButton("What's using space", () -> showStorageBreakdown()), prr);
+        ll.addView(planRow, btnLp(0));
+        // #48: the plan ladder + the buy path (deep-link/QR OUT to the web checkout -- the payment moment is
+        // never co-located with the profile session; the ZK air-gap decision).
+        ll.addView(secondaryButton("Plans & buying storage", () -> showPlans()), btnLp(dp(10)));
 
         // NWP-20260826-01: a failed read must not render as an ANSWER. formatUsage returns "—" for anything
         // that is not "OK ...", which is the SAME glyph it shows for a genuine zero -- so when GET-USAGE timed
@@ -8166,10 +8645,19 @@ public class ProfileActivity extends Activity {
         // NWP-20261028-04: the plan summary's last paint (reply, entitled), so GET-USAGE can repaint it. UI thread only.
         final String[] lastBill = new String[1];
         final long[] lastEnt = {-1};
+        // NWP-20261213-05: the plan's covered= figure from GET-ENTITLEMENT, -1 until it answers, and the bar's one
+        // painter, run where occupiedBytes or the entitlement are set. UI thread only.
+        final long[] covered = {-1};
+        final Runnable paintCap = () -> {
+            final int fill = DataTab.barPermille(occupiedBytes, covered[0]);
+            if (fill < 0) { capBar.setVisibility(View.GONE); return; }
+            capBar.setProgress(fill);
+            capBar.setVisibility(View.VISIBLE);
+        };
         final Runnable restoreHeadline = () -> {
             if (retry[0] != null) { ll.removeView(retry[0]); retry[0] = null; }
             usage.setTextColor(ACCENT);
-            usage.setTextSize(TypedValue.COMPLEX_UNIT_SP, 22);
+            usage.setTextSize(TypedValue.COMPLEX_UNIT_SP, 30);
         };
         // One renderer for every arm below that replaces the number with a reason: the MUTED 13sp body plus the
         // same Try-again button, so a reason looks the same whichever failure produced it.
@@ -8195,7 +8683,7 @@ public class ProfileActivity extends Activity {
                 // resolve this profile's heads but not open them, so the only total it could offer is the size of
                 // the heads themselves; deliberately NOT routed through formatUsage, whose em-dash is also a
                 // genuine zero); and usageNoAnswer (NWP-20261011-21 -- NONE, or an OK without a usable bytes=).
-                // A reason lands in the MUTED 13sp body, never the 22sp accent headline (NWP-20260826-09).
+                // A reason lands in the MUTED 13sp body, never the accent headline (NWP-20260826-09).
                 final String why = usageReason(u.text, u.reason());
                 if (why != null) {
                     showReason.accept(why);
@@ -8215,6 +8703,7 @@ public class ProfileActivity extends Activity {
                     if (occ < 0) occ = -1;
                 }
                 occupiedBytes = occ;
+                paintCap.run();
                 if (lastBill[0] != null) body.setText(formatBilling(lastBill[0], lastEnt[0]));
             });
         }).start();
@@ -8245,6 +8734,7 @@ public class ProfileActivity extends Activity {
                 if (cov != null) coverage.setText(cov); else ll.removeView(coverage);
                 lastBill[0] = billReply;
                 lastEnt[0] = ent;
+                covered[0] = DataTab.coveredFrom(entReply); paintCap.run();
                 body.setText(formatBilling(billReply, ent));
                 // The affordance is a REPORT, not a retry: nothing the user taps on this device moves a grant that
                 // lives on the server under a key this profile no longer presents. ProfileActivity's own rule is
@@ -10382,8 +10872,8 @@ public class ProfileActivity extends Activity {
         final int cur = StandbySheets.current(readPrefValue("idle"));
         SheetDialog.pickerWithBoxes(this, StandbySheets.picker(cur),
                 StandbySheets.boxes(readPrefValue("holdlock"), readPrefValue("holdaudio")),
-                idx -> saveStandby("idle", String.valueOf(StandbySheets.MINS[idx]), idx, () -> showSecurity(),
-                        () -> showSecurity()),
+                idx -> saveStandby("idle", String.valueOf(StandbySheets.MINS[idx]), idx, () -> showStandbyWipe(),
+                        () -> showStandbyWipe()),
                 (i, on, settle) -> saveStandby(StandbySheets.BOX_KEYS[i], StandbySheets.boxValue(on), cur,
                         () -> settle.accept(on),
                         () -> settle.accept(!"0".equals(readPrefValue(StandbySheets.BOX_KEYS[i])))));
@@ -10451,8 +10941,8 @@ public class ProfileActivity extends Activity {
                             android.widget.Toast.LENGTH_LONG).show();
                     else android.widget.Toast.makeText(this, "Auto-wipe " + WipeChoice.LABELS[idx].toLowerCase()
                             + (live ? "" : " — applies next sign-in"), android.widget.Toast.LENGTH_LONG).show();
-                    showSecurity();
-                }, () -> showSecurity()));
+                    showStandbyWipe();
+                }, () -> showStandbyWipe()));
     }
 
     /** Write choice i of WipeChoice into nowhere-prefs, preserving the other prefs: wipe= and wipesaved= are composed
@@ -10592,7 +11082,7 @@ public class ProfileActivity extends Activity {
                         + "(store finders, delivery addresses). When on, each lookup — the address, place or position "
                         + "being looked up — is sent to a geocoding server that GrapheneOS runs.",
                 PREF_GEOCODER), new LinearLayout.LayoutParams(MATCH, WRAP));
-        finishMenuScreen(ll, () -> showPreferences());
+        finishMenuScreen(ll, () -> showNetPrefs());
     }
 
     /** One Location services row: title, what it does and what leaves the phone, and its switch. A tap writes the
@@ -10734,7 +11224,7 @@ public class ProfileActivity extends Activity {
                 }
             });
         });
-        finishMenuScreen(ll, () -> showPreferences());
+        finishMenuScreen(ll, () -> showNetPrefs());
     }
 
     static final String HS_BAD_NAME = "The name must be 1 to 32 characters.";
@@ -10830,7 +11320,7 @@ public class ProfileActivity extends Activity {
         ll.addView(note, nlp);
         ll.addView(mdSwitchRow(), new LinearLayout.LayoutParams(MATCH, WRAP));
         ll.addView(roamSwitchRow(), new LinearLayout.LayoutParams(MATCH, WRAP));
-        finishMenuScreen(ll, () -> showPreferences());
+        finishMenuScreen(ll, () -> showNetPrefs());
     }
 
     /** The Mobile data row: title, what it does, and its switch. A tap writes the choice first (it is what roamd
@@ -10962,7 +11452,7 @@ public class ProfileActivity extends Activity {
     private void showDeleteConfirm(final String name) {
         // Same invariant as showChangePass: DELETE carries the name on the wire, so a null one cannot resolve a
         // profile. Refuse rather than send "null" -- on THIS screen a wrong answer is a destructive one.
-        if (name == null) { showConfirm(); return; }
+        if (name == null) { showSettings(); return; }
         final int RED = DANGER;
         LinearLayout ll = new LinearLayout(this);
         ll.setOrientation(LinearLayout.VERTICAL);
@@ -11021,7 +11511,7 @@ public class ProfileActivity extends Activity {
         cancel.setGravity(Gravity.CENTER);
         cancel.setPadding(dp(8), dp(18), dp(8), dp(8));
         ll.addView(cancel, new LinearLayout.LayoutParams(MATCH, WRAP));
-        cancel.setOnClickListener(v -> showConfirm());
+        cancel.setOnClickListener(v -> showSettings());
 
         LinearLayout.LayoutParams mlp = new LinearLayout.LayoutParams(MATCH, WRAP);
         mlp.topMargin = dp(12);
@@ -13118,9 +13608,9 @@ public class ProfileActivity extends Activity {
     }
 
     /** NWP-20261119-30: refreshPendingRow for a recount that does not come from a sweep's end. */
-    private void refreshPendingRow(LinearLayout ll, View summary, View[] rowRef, int[] shown,
+    private void refreshPendingRow(View screen, LinearLayout ll, View summary, View[] rowRef, int[] shown,
             java.util.concurrent.atomic.AtomicInteger pendingRowTicket) {
-        refreshPendingRow(ll, summary, rowRef, shown, pendingRowTicket, false);
+        refreshPendingRow(screen, ll, summary, rowRef, shown, pendingRowTicket, false);
     }
 
     /** NWP-20261027-12: re-counts the sweep's own list (UnarchiveService.pendingAutoApps, PackageManager work, so off
@@ -13129,8 +13619,10 @@ public class ProfileActivity extends Activity {
      *  pendingRowTicket is the newest recount asked for BY THIS BUILD of the list, like rowRef and shown: two quick
      *  batches start two recounts that can finish out of order and only the newest may draw. It must not be shared
      *  across builds, or a late callback of a detached build would supersede the attached build's recount.
-     *  NWP-20261119-30: sweepEnded is true only from the sweepDone receiver; applyPendingRow says what it changes. */
-    private void refreshPendingRow(LinearLayout ll, View summary, View[] rowRef, int[] shown,
+     *  NWP-20261119-30: sweepEnded is true only from the sweepDone receiver; applyPendingRow says what it changes.
+     *  NWP-20261213-04: screen is the Your apps screen and decides whether the answer still counts; ll holds the row
+     *  (the "⋯" sheet's controls), which is off the window whenever the sheet is closed. */
+    private void refreshPendingRow(View screen, LinearLayout ll, View summary, View[] rowRef, int[] shown,
             java.util.concurrent.atomic.AtomicInteger pendingRowTicket, boolean sweepEnded) {
         final int ticket = pendingRowTicket.incrementAndGet();
         new Thread(() -> {
@@ -13142,7 +13634,7 @@ public class ProfileActivity extends Activity {
                 return;                               // keep what is on screen; the next drained change asks again
             }
             runOnUiThread(() -> {
-                if (!ll.isAttachedToWindow()) return; // the user left Your apps: these views are gone
+                if (!screen.isAttachedToWindow()) return; // the user left Your apps: these views are gone
                 if (ticket != pendingRowTicket.get()) return; // a newer recount was asked for: its answer wins
                 applyPendingRow(ll, summary, rowRef, shown, n, sweepEnded);
             });
@@ -13248,6 +13740,42 @@ public class ProfileActivity extends Activity {
         return true;
     }
 
+    /** NWP-20261213-05: the "Save automatically" row (SaveMode), moved from Your apps to the Data screen's Your data
+     *  card unchanged: the same choice, chip, picker and SET-SAVE-MODE. */
+    private void addSaveModeRow(LinearLayout parent) {
+        // NWP-20261201-05: when this profile's periodic saves run (SaveMode). Roams in nowhere-save-mode; the daemon
+        // gets a change at once from SET-SAVE-MODE.
+        final String[] saveMode = { readSaveMode() };
+        LinearLayout svRow = new LinearLayout(this);
+        svRow.setOrientation(LinearLayout.HORIZONTAL);
+        svRow.setGravity(Gravity.CENTER_VERTICAL);
+        svRow.setPadding(dp(4), dp(8), dp(4), dp(8));
+        LinearLayout svCol = new LinearLayout(this);
+        svCol.setOrientation(LinearLayout.VERTICAL);
+        TextView svLab = new TextView(this);
+        svLab.setText("Save automatically");
+        svLab.setTextColor(INK);
+        svLab.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        svCol.addView(svLab);
+        final TextView svSub = new TextView(this);
+        svSub.setText(SaveMode.tradeoff(saveMode[0]));
+        svSub.setTextColor(MUTED);
+        svSub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        svCol.addView(svSub);
+        svRow.addView(svCol, new LinearLayout.LayoutParams(0, WRAP, 1f));
+        final TextView svVal = new TextView(this);
+        svVal.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        svVal.setPadding(dp(14), dp(7), dp(14), dp(7));
+        svVal.setMinWidth(dp(96));
+        svVal.setGravity(Gravity.CENTER);
+        paintSaveModeChip(svVal, saveMode[0]);
+        svVal.setOnClickListener(v -> showSaveModeDialog(svVal, svSub, saveMode));
+        LinearLayout.LayoutParams svvlp = new LinearLayout.LayoutParams(WRAP, WRAP);
+        svvlp.leftMargin = dp(8);
+        svRow.addView(svVal, svvlp);
+        parent.addView(svRow, new LinearLayout.LayoutParams(MATCH, WRAP));
+    }
+
     private void paintSaveModeChip(TextView chip, String v) {
         chip.setText(SaveMode.label(v));
         chip.setTextColor(ACCENT);
@@ -13270,7 +13798,8 @@ public class ProfileActivity extends Activity {
     }
 
     /** The reclaim picker, a sheet of cards (NWP-20261204-17): Never / 1 day / 3 days / 1 week, the saved one current.
-     *  Writes the per-profile setting + repaints the chip; Back or a touch outside writes nothing. */
+     *  Writes the per-profile setting + repaints the chip; Back or a touch outside writes nothing. NWP-20261213-04: chip
+     *  may be null (the Apps "⋯" sheet's entry), which writes the same and has nothing to repaint. */
     private void showReclaimDialog(final TextView chip, final long[] cur) {
         final long[] opts = { RECLAIM_NEVER, RECLAIM_1D, RECLAIM_3D, RECLAIM_1W };
         final CharSequence[] items = { "Never", "1 day", "3 days", "1 week" };
@@ -13286,7 +13815,7 @@ public class ProfileActivity extends Activity {
                     return;
                 }
                 cur[0] = opts[which];
-                paintReclaimChip(chip, cur[0]);
+                if (chip != null) paintReclaimChip(chip, cur[0]); // NWP-20261213-04: the "⋯" sheet has no chip
             }, null);
         });
     }
@@ -14057,20 +14586,173 @@ public class ProfileActivity extends Activity {
     private boolean sideloadAcked() { return new java.io.File(getFilesDir(), ".appkeep-sideload-ack").exists(); }
     private void ackSideload() { try { new java.io.File(getFilesDir(), ".appkeep-sideload-ack").createNewFile(); } catch (Throwable ignore) {} }
 
+    // ---- NWP-20261213-04: the Apps tab's "⋯" menu (docs/product-decisions.md, 2026-11-20, the Profile redesign's Apps
+    // bullet). One sheet of today's screens, each opened as its Preferences or Security row opens it, and under them the
+    // controls Your apps no longer draws above its list (Chester, 2026-11-20: "let's do behind \"...\""). Nothing
+    // behind an entry behaves differently; Preferences and Security keep their rows, so two doors lead to one screen.
+
+    /** The current Your apps visit's controls behind the "⋯"; showYourApps sets it, showAppsMenu shows it. UI thread. */
+    private LinearLayout yourAppsMore;
+
+    /** The "⋯" sheet while it is open, else null. UI thread. The controls under its entries are today's, and some of
+     *  them change the screen themselves (the install row's Offline media link; the Google Play row, which shows Your
+     *  apps again): every screen change comes through setContentView, which closes this sheet first. */
+    private android.app.Dialog appsMenuDialog;
+
+    /** Closes the "⋯" sheet if it is open. setContentView calls it before it puts up the next screen. */
+    private void closeAppsMenu() {
+        final android.app.Dialog d = appsMenuDialog;
+        appsMenuDialog = null;
+        if (d == null || !d.isShowing()) return;
+        try {
+            d.dismiss();
+        } catch (Throwable t) {
+            android.util.Log.w("NowhereChooser", "apps menu not closed: " + t);
+        }
+    }
+
+    /** Is the carried-access screen offered? showSecurity's rule: not to a throwaway, which is never saved. */
+    private boolean appAccessCarried() {
+        return !("LOCAL".equals(sessionType) && !offlineSession);
+    }
+
+    /** The Google accounts on this phone for the Google accounts screen, as showGoogleAccounts reads them: 0 when the
+     *  screen is not offered or the read fails. */
+    private int appAccessGoogleCount() {
+        if (!GoogleSignOut.offered(sessionType, offlineSession)) return 0;
+        try {
+            android.accounts.Account[] accts =
+                    android.accounts.AccountManager.get(this).getAccountsByType(GoogleSignOut.ACCOUNT_TYPE);
+            return accts == null ? 0 : accts.length;
+        } catch (Throwable t) {
+            return 0;
+        }
+    }
+
+    /** The "⋯" sheet's entries for this session, read now. */
+    private java.util.List<String> appsMenuEntries() {
+        boolean access = !AppsMenu.access(CarriedAccess.ROW_LABEL, appAccessCarried(),
+                GoogleSignOut.GROUP_LABEL, appAccessGoogleCount() > 0).isEmpty();
+        return AppsMenu.entries(offlineSession, access);
+    }
+
+    /** The "⋯" sheet: one card per entry, none current, only Re-archive idle apps with a line (the saved threshold).
+     *  Each card closes the sheet and opens today's screen. The visit's moved controls go under the cards. */
+    private void showAppsMenu() {
+        closeAppsMenu(); // a second tap before the first sheet shows leaves one sheet, not two
+        final java.util.List<String> entries = appsMenuEntries();
+        java.util.List<PopupSheet.Option> options = new java.util.ArrayList<>();
+        for (String e : entries)
+            options.add(new PopupSheet.Option(e, null,
+                    AppsMenu.RECLAIM.equals(e) ? reclaimLabel(reclaimIdleMs(this)) : null, false));
+        android.app.Dialog dlg = SheetDialog.picker(this, new PopupSheet.Picker(AppsMenu.TITLE, options), which -> {
+            String e = entries.get(which);
+            if (AppsMenu.HELD.equals(e)) showHeldApps();
+            else if (AppsMenu.MEDIA.equals(e)) showOfflineMedia();
+            else if (AppsMenu.ACCESS.equals(e)) showAppAccess();
+            else if (AppsMenu.RECLAIM.equals(e)) showReclaimDialog(null, new long[] { reclaimIdleMs(this) });
+        });
+        appsMenuDialog = dlg;
+        appsMenuAddMore(dlg, yourAppsMore);
+    }
+
+    /** Puts more under the cards of the sheet SheetDialog.picker showed: its content is a ScrollView holding the panel
+     *  (SheetDialog.show). Any other shape adds nothing. more leaves its last sheet first; it is the same visit's views,
+     *  so the summary and the install row it holds stay live while no sheet shows them. */
+    private void appsMenuAddMore(android.app.Dialog dlg, LinearLayout more) {
+        if (dlg == null || more == null) return;
+        View content = dlg.findViewById(android.R.id.content);
+        if (!(content instanceof android.view.ViewGroup) || ((android.view.ViewGroup) content).getChildCount() == 0) return;
+        View scroll = ((android.view.ViewGroup) content).getChildAt(0);
+        if (!(scroll instanceof android.widget.ScrollView) || ((android.widget.ScrollView) scroll).getChildCount() == 0) return;
+        View panel = ((android.widget.ScrollView) scroll).getChildAt(0);
+        if (!(panel instanceof LinearLayout)) return;
+        if (more.getParent() instanceof android.view.ViewGroup) ((android.view.ViewGroup) more.getParent()).removeView(more);
+        LinearLayout.LayoutParams mlp = new LinearLayout.LayoutParams(MATCH, WRAP);
+        mlp.topMargin = dp(16);
+        ((LinearLayout) panel).addView(more, mlp);
+    }
+
+    /** App access: Accessibility and usage access (showCarriedAccess) and Google accounts (showGoogleAccounts), each on
+     *  its own rule, read again now. Both offered: a sheet with one card each. One: that screen. None: nothing. */
+    private void showAppAccess() {
+        final int google = appAccessGoogleCount();
+        final java.util.List<String> offered = AppsMenu.access(CarriedAccess.ROW_LABEL, appAccessCarried(),
+                GoogleSignOut.GROUP_LABEL, google > 0);
+        if (offered.isEmpty()) return;
+        if (offered.size() == 1) {
+            if (CarriedAccess.ROW_LABEL.equals(offered.get(0))) showCarriedAccess();
+            else showGoogleAccounts();
+            return;
+        }
+        java.util.List<PopupSheet.Option> options = new java.util.ArrayList<>();
+        for (String e : offered)
+            options.add(new PopupSheet.Option(e, null,
+                    GoogleSignOut.GROUP_LABEL.equals(e) ? GoogleSignOut.groupSubtitle(google) : null, false));
+        SheetDialog.picker(this, new PopupSheet.Picker(AppsMenu.ACCESS, options), which -> {
+            if (CarriedAccess.ROW_LABEL.equals(offered.get(which))) showCarriedAccess();
+            else showGoogleAccounts();
+        });
+    }
+
     /** #201 "Your apps": pick which USER-INSTALLED apps to keep on the account. Keeping one seals its APK bytes
      *  (the name#apps scope) so it reinstalls when you sign in on any nowhere phone; nothing is kept by default
      *  (amnesia). The keep-set is a roamed file (nowhere-appkeep) that captureAppCode() reads at logoff. Built on
      *  a background thread (icon/label + APK-size stat is I/O), mirroring showOfflineMedia. */
     private void showYourApps() {
+        tabRoot(ProfileTabs.Tab.APPS);
         // NWP-20261016-48: the title and the search are a head pinned above the scroll (finishMenuScreen's third
         // argument); everything below them scrolls in `ll`, as on every other menu screen.
-        final LinearLayout head = menuScreen("Your apps", "keep an app and it comes back on any nowhere phone");
-        head.setPadding(dp(22), dp(44), dp(22), dp(4));
+        // NWP-20261213-03 (docs/product-decisions.md 2026-11-20, the Apps bullet): the head is the Apps tab's -- the title
+        // with the app count, the search, and one filter chip per keep mode with its count -- drawn in the gate's look.
+        // The "⋯" button (NWP-20261213-04) sits at the head's right end, above the title row.
+        final GatePalette pal = GatePalette.active();
+        final LinearLayout head = new LinearLayout(this);
+        head.setOrientation(LinearLayout.VERTICAL);
+        head.setBackground(appsHeadBackground(pal));
+        head.setPadding(dp(16), dp(30), dp(16), dp(10));
+        final LinearLayout titleRow = new LinearLayout(this);
+        titleRow.setOrientation(LinearLayout.HORIZONTAL);
+        titleRow.setBaselineAligned(true);
+        final TextView title = new TextView(this);
+        title.setText(AppsTab.TITLE);
+        title.setTextColor(pal.title);
+        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 34);
+        title.setTypeface(GateFonts.heading(this, 300));
+        title.setLetterSpacing(-0.5f / 34f); // -0.5px at 34sp
+        title.setPadding(dp(8), 0, 0, 0);
+        titleRow.addView(title, new LinearLayout.LayoutParams(WRAP, WRAP));
+        // The number of rows, set when they land (pkgs.size()); empty while the list loads.
+        final TextView appCount = new TextView(this);
+        appCount.setTextColor(pal.subtle);
+        appCount.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        LinearLayout.LayoutParams aclp = new LinearLayout.LayoutParams(0, WRAP, 1f);
+        aclp.leftMargin = dp(10);
+        titleRow.addView(appCount, aclp);
+        head.addView(titleRow, new LinearLayout.LayoutParams(MATCH, WRAP));
+        // The keep-mode filter, per visit and All first. Like the query it says which apps the profile has, so it is
+        // never stored and never logged.
+        final AppsTab.Filter[] filter = { AppsTab.Filter.ALL };
+        // NWP-20261213-04: the "⋯" button, the head's first child, at its end above the title. Its sheet opens today's
+        // screens (AppsMenu) and holds the controls the approved frame does not draw above the list (Chester,
+        // 2026-11-20: "let's do behind \"...\""), each unchanged in words and behaviour.
+        final AppsMenuButton menuButton = new AppsMenuButton(this);
+        menuButton.setContentDescription(AppsMenu.describe(appsMenuEntries()));
+        menuButton.setOnClickListener(v -> showAppsMenu());
+        LinearLayout.LayoutParams mblp = new LinearLayout.LayoutParams(dp(44), dp(44));
+        mblp.gravity = Gravity.END;
+        head.addView(menuButton, 0, mblp);
         final LinearLayout ll = new LinearLayout(this);
         ll.setOrientation(LinearLayout.VERTICAL);
         ll.setBackgroundColor(BG);
         ll.setPadding(dp(22), 0, dp(22), dp(30));
-        playRow(ll); // NWP-20261122-06: Google Play on or off, Endospore stored sessions only
+        // NWP-20261213-04: the controls behind the "⋯", built once per visit; showAppsMenu puts them in its sheet under
+        // the entries. They stay this visit's views while the sheet is closed, so the summary and the install row
+        // keep updating; the screen `ll` still owns the receivers and decides when a late result is dropped.
+        final LinearLayout more = new LinearLayout(this);
+        more.setOrientation(LinearLayout.VERTICAL);
+        yourAppsMore = more;
+        playRow(more); // NWP-20261122-06: Google Play on or off, Endospore stored sessions only
         TextView note = new TextView(this);
         note.setText("Choose how each app comes back on any nowhere phone. Keep installed puts it back ready to use; "
                 + "On-demand parks just its icon and downloads the app the first time you tap it; Off means it's gone "
@@ -14079,7 +14761,7 @@ public class ProfileActivity extends Activity {
         note.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
         LinearLayout.LayoutParams nlp = new LinearLayout.LayoutParams(MATCH, WRAP);
         nlp.topMargin = dp(10); nlp.bottomMargin = dp(4);
-        ll.addView(note, nlp);
+        more.addView(note, nlp);
         // #44 (Q081, 2026-10-22): where an app's sign-in lives. SignInCopy says why it never says "stay signed in".
         TextView signIn = new TextView(this);
         signIn.setText(SignInCopy.YOUR_APPS_LINE);
@@ -14087,70 +14769,8 @@ public class ProfileActivity extends Activity {
         signIn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
         LinearLayout.LayoutParams silp = new LinearLayout.LayoutParams(MATCH, WRAP);
         silp.bottomMargin = dp(4);
-        ll.addView(signIn, silp);
-
-        // #206: per-profile idle-reclaim threshold (Never / 1 day / 3 days / 1 week). Roams in nowhere-reclaim.
-        final long[] reclaim = { reclaimIdleMs(this) };
-        LinearLayout rcRow = new LinearLayout(this);
-        rcRow.setOrientation(LinearLayout.HORIZONTAL);
-        rcRow.setGravity(Gravity.CENTER_VERTICAL);
-        rcRow.setPadding(dp(4), dp(8), dp(4), dp(8));
-        LinearLayout rcCol = new LinearLayout(this);
-        rcCol.setOrientation(LinearLayout.VERTICAL);
-        TextView rcLab = new TextView(this);
-        rcLab.setText("Re-archive idle apps");
-        rcLab.setTextColor(INK);
-        rcLab.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
-        rcCol.addView(rcLab);
-        TextView rcSub = new TextView(this);
-        rcSub.setText("Re-archive an on-demand app you haven't opened, to save storage. It comes back when you tap it.");
-        rcSub.setTextColor(MUTED);
-        rcSub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
-        rcCol.addView(rcSub);
-        rcRow.addView(rcCol, new LinearLayout.LayoutParams(0, WRAP, 1f));
-        final TextView rcVal = new TextView(this);
-        rcVal.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
-        rcVal.setPadding(dp(14), dp(7), dp(14), dp(7));
-        rcVal.setMinWidth(dp(96));
-        rcVal.setGravity(Gravity.CENTER);
-        paintReclaimChip(rcVal, reclaim[0]);
-        rcVal.setOnClickListener(v -> showReclaimDialog(rcVal, reclaim));
-        LinearLayout.LayoutParams rcvlp = new LinearLayout.LayoutParams(WRAP, WRAP);
-        rcvlp.leftMargin = dp(8);
-        rcRow.addView(rcVal, rcvlp);
-        ll.addView(rcRow, new LinearLayout.LayoutParams(MATCH, WRAP));
-
-        // NWP-20261201-05: when this profile's periodic saves run (SaveMode). Roams in nowhere-save-mode; the daemon
-        // gets a change at once from SET-SAVE-MODE.
-        final String[] saveMode = { readSaveMode() };
-        LinearLayout svRow = new LinearLayout(this);
-        svRow.setOrientation(LinearLayout.HORIZONTAL);
-        svRow.setGravity(Gravity.CENTER_VERTICAL);
-        svRow.setPadding(dp(4), dp(8), dp(4), dp(8));
-        LinearLayout svCol = new LinearLayout(this);
-        svCol.setOrientation(LinearLayout.VERTICAL);
-        TextView svLab = new TextView(this);
-        svLab.setText("Save automatically");
-        svLab.setTextColor(INK);
-        svLab.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
-        svCol.addView(svLab);
-        final TextView svSub = new TextView(this);
-        svSub.setText(SaveMode.tradeoff(saveMode[0]));
-        svSub.setTextColor(MUTED);
-        svSub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
-        svCol.addView(svSub);
-        svRow.addView(svCol, new LinearLayout.LayoutParams(0, WRAP, 1f));
-        final TextView svVal = new TextView(this);
-        svVal.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
-        svVal.setPadding(dp(14), dp(7), dp(14), dp(7));
-        svVal.setMinWidth(dp(96));
-        svVal.setGravity(Gravity.CENTER);
-        paintSaveModeChip(svVal, saveMode[0]);
-        svVal.setOnClickListener(v -> showSaveModeDialog(svVal, svSub, saveMode));
-        LinearLayout.LayoutParams svvlp = new LinearLayout.LayoutParams(WRAP, WRAP);
-        svvlp.leftMargin = dp(8);
-        svRow.addView(svVal, svvlp);
-        ll.addView(svRow, new LinearLayout.LayoutParams(MATCH, WRAP));
+        more.addView(signIn, silp);
+        // #206: the idle-reclaim threshold is the "⋯" sheet's Re-archive idle apps entry (NWP-20261213-04).
 
         // NWP-20261011-01: how long backups may wait while an app downloads and installs (SealHold). Roams in
         // nowhere-seal-hold; the daemon gets it at sign-in from roamd and at once from SET-SEAL-HOLD.
@@ -14182,14 +14802,14 @@ public class ProfileActivity extends Activity {
         LinearLayout.LayoutParams shvlp = new LinearLayout.LayoutParams(WRAP, WRAP);
         shvlp.leftMargin = dp(8);
         shRow.addView(shVal, shvlp);
-        ll.addView(shRow, new LinearLayout.LayoutParams(MATCH, WRAP));
+        more.addView(shRow, new LinearLayout.LayoutParams(MATCH, WRAP));
 
         final TextView summary = new TextView(this);
         summary.setTextColor(MUTED);
         summary.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
         LinearLayout.LayoutParams smlp = new LinearLayout.LayoutParams(MATCH, WRAP);
         smlp.bottomMargin = dp(8);
-        ll.addView(summary, smlp);
+        more.addView(summary, smlp);
 
         final LinearLayout list = new LinearLayout(this);
         list.setOrientation(LinearLayout.VERTICAL);
@@ -14237,10 +14857,24 @@ public class ProfileActivity extends Activity {
         final LinearLayout searchRow = new LinearLayout(this);
         searchRow.setOrientation(LinearLayout.HORIZONTAL);
         searchRow.setGravity(Gravity.CENTER_VERTICAL);
+        // NWP-20261213-03: the row is the field (44dp, radius 14, fieldBg, 1dp cardLn) with the magnifier at its start.
+        GradientDrawable srbg = new GradientDrawable();
+        srbg.setColor(pal.fieldBg);
+        srbg.setCornerRadius(dp(14));
+        srbg.setStroke(dp(1), pal.cardLn);
+        searchRow.setBackground(srbg);
+        searchRow.setPadding(dp(14), 0, dp(14), 0);
+        android.widget.ImageView glass = new android.widget.ImageView(this);
+        glass.setImageDrawable(appsSearchGlyph(pal.subtle));
+        glass.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        searchRow.addView(glass, new LinearLayout.LayoutParams(dp(18), dp(18)));
+        search.setBackground(null);
+        search.setPadding(dp(10), 0, 0, 0);
+        search.setTextColor(pal.ink);
         searchRow.addView(search, new LinearLayout.LayoutParams(0, WRAP, 1f));
         searchRow.addView(clear, new LinearLayout.LayoutParams(WRAP, WRAP));
-        LinearLayout.LayoutParams srlp = new LinearLayout.LayoutParams(MATCH, WRAP);
-        srlp.topMargin = dp(14);
+        LinearLayout.LayoutParams srlp = new LinearLayout.LayoutParams(MATCH, dp(44));
+        srlp.topMargin = dp(12);
         head.addView(searchRow, srlp);
         // "3 of 52 apps", or that nothing matches; hidden with no search. Announced as it changes.
         final TextView count = new TextView(this);
@@ -14254,9 +14888,9 @@ public class ProfileActivity extends Activity {
         search.addTextChangedListener(new android.text.TextWatcher() {
             @Override public void afterTextChanged(android.text.Editable s) {
                 clear.setVisibility(s.length() > 0 ? View.VISIBLE : View.GONE);
-                if (!applyYourAppsFilter(list, s, count)) return;
+                if (!applyYourAppsFilter(list, s, count, filter[0])) return;
                 // Searching: bring the list's top under the head, so the matches fill the space above the keyboard
-                // rather than the note and the settings rows.
+                // rather than the Save automatically row (NWP-20261213-04: the note is behind the "⋯").
                 if (ll.getParent() instanceof android.widget.ScrollView) {
                     final android.widget.ScrollView sv = (android.widget.ScrollView) ll.getParent();
                     sv.post(() -> sv.scrollTo(0, list.getTop()));
@@ -14265,6 +14899,36 @@ public class ProfileActivity extends Activity {
             @Override public void beforeTextChanged(CharSequence s, int a, int b, int c) {}
             @Override public void onTextChanged(CharSequence s, int a, int b, int c) {}
         });
+        // NWP-20261213-03: the filter chips, one row that scrolls sideways, between the search and the count line. A tap
+        // picks the chip's keep mode for this visit and re-applies the list; the counts are set when the rows land.
+        final AppsTab.Filter[] filters = AppsTab.Filter.values();
+        final TextView[] chips = new TextView[filters.length];
+        final LinearLayout chipRow = new LinearLayout(this);
+        chipRow.setOrientation(LinearLayout.HORIZONTAL);
+        for (final AppsTab.Filter f : filters) {
+            final TextView c = new TextView(this);
+            c.setText(f.word);
+            c.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+            c.setGravity(Gravity.CENTER);
+            c.setPadding(dp(12), 0, dp(12), 0);
+            c.setOnClickListener(v -> {
+                filter[0] = f;
+                for (AppsTab.Filter g : filters) paintAppsChip(chips[g.ordinal()], g == filter[0], pal);
+                applyYourAppsFilter(list, search.getText(), count, filter[0]);
+            });
+            paintAppsChip(c, f == filter[0], pal);
+            chips[f.ordinal()] = c;
+            LinearLayout.LayoutParams chlp = new LinearLayout.LayoutParams(WRAP, dp(34));
+            if (f.ordinal() > 0) chlp.leftMargin = dp(8);
+            chipRow.addView(c, chlp);
+        }
+        final android.widget.HorizontalScrollView chipScroll = new android.widget.HorizontalScrollView(this);
+        chipScroll.setHorizontalScrollBarEnabled(false);
+        chipScroll.addView(chipRow);
+        chipScroll.setVisibility(View.GONE); // shown when the rows land
+        LinearLayout.LayoutParams cslp = new LinearLayout.LayoutParams(MATCH, WRAP);
+        cslp.topMargin = dp(12);
+        head.addView(chipScroll, head.indexOfChild(count), cslp);
 
         final android.widget.ProgressBar spin = new android.widget.ProgressBar(this);
         spin.setIndeterminateTintList(android.content.res.ColorStateList.valueOf(ACCENT)); // NWP-20261007-13
@@ -14429,11 +15093,13 @@ public class ProfileActivity extends Activity {
                 keepRowWake.clear(); // the map outlives the visit: a stale entry would paint an old default
                 for (String p : pkgs) if (keptNow.contains(p)) keepRowWake.put(p, UnarchiveService.wakeOnRestore(this, p));
                 // NWP-20261205-12: which rows' icons fetch on a tap, here and not per row on the UI thread -- the code
-                // and archive reads are PackageManager work, as keepRowWake's. The rule is nApps' Download rule.
+                // read is PackageManager work, as keepRowWake's. NWP-20261213-07: YourAppsFetch.fetchable, no code and
+                // On-demand or Auto. No placeholder is needed: UnarchiveService's tap start fetches from the store with
+                // or without one (NWP-20261207-07), so a kept app whose placeholder is gone fetches too.
                 keepRowFetch.clear(); // the set outlives the visit, as keepRowWake does
                 final java.util.Set<String> kept = deferredKeepSet(this); // read ONCE
                 for (String p : pkgs)
-                    if (StoreService.mayMaterializeOwn(UnarchiveService.hasInstalledCode(this, p), archivedHere(this, p), kept.contains(p)))
+                    if (YourAppsFetch.fetchable(UnarchiveService.hasInstalledCode(this, p), kept.contains(p)))
                         keepRowFetch.add(p);
             } catch (Throwable ignore) {}
             // NWP-20260826-11: resolve the Keystore census HERE, on the background thread and once for the
@@ -14442,6 +15108,9 @@ public class ProfileActivity extends Activity {
             // screen that already takes a visible moment to build.
             runOnUiThread(() -> {
                 ll.removeView(spin);
+                // NWP-20261213-03: the app count beside the title, once the rows land -- "0" for an empty list too. The
+                // rows never change this visit, so the number does not either.
+                appCount.setText(String.valueOf(pkgs.size()));
                 if (pkgs.isEmpty()) {
                     TextView empty = new TextView(this);
                     empty.setText("No apps to keep yet — apps you install will show up here.");
@@ -14497,7 +15166,7 @@ public class ProfileActivity extends Activity {
                 final View[] pendingRowView = {null};
                 final int[] pendingShown = {0, -1}; // [0] the count on screen, [1] the HoldRow mode drawn (-1: none)
                 final java.util.concurrent.atomic.AtomicInteger pendingTicket = new java.util.concurrent.atomic.AtomicInteger();
-                applyPendingRow(ll, summary, pendingRowView, pendingShown, pendingAuto.size());
+                applyPendingRow(more, summary, pendingRowView, pendingShown, pendingAuto.size());
                 // NWP-20261203-23: a sweep that starts or ends redraws the install row, so it offers Pause and Stop only
                 // while one runs. No recount: the count on screen goes back in, so only a new mode redraws the row.
                 if (ll.isAttachedToWindow()) {
@@ -14506,7 +15175,7 @@ public class ProfileActivity extends Activity {
                             runOnUiThread(() -> {
                                 if (!ll.isAttachedToWindow()) return;
                                 if (MODE_PENDING.get() == 0 && pendingShown[0] > 0)
-                                    applyPendingRow(ll, summary, pendingRowView, pendingShown, pendingShown[0]);
+                                    applyPendingRow(more, summary, pendingRowView, pendingShown, pendingShown[0]);
                             });
                         }
                     };
@@ -14519,14 +15188,22 @@ public class ProfileActivity extends Activity {
                         }
                     });
                 }
+                // NWP-20261213-03: each chip's count, from the stored modes; the chips follow every mode change.
+                final Runnable recount = () -> {
+                    int[] n = AppsTab.counts(pkgs, readAppModes());
+                    for (AppsTab.Filter f : filters) chips[f.ordinal()].setText(AppsTab.chip(f, n[f.ordinal()]));
+                };
+                recount.run();
+                chipScroll.setVisibility(View.VISIBLE);
                 // NWP-20261016-48: a mode change refreshes the summary and re-applies the search, so the count line and
                 // the reorder pause follow a row switched On or Off under a search. NWP-20261027-12: and, once the
-                // batch has drained, re-counts the pending Auto apps and redraws the install row.
+                // batch has drained, re-counts the pending Auto apps and redraws the install row. NWP-20261213-03: and recounts the chips.
                 final Runnable onRowChange = () -> {
                     updateSummary.run();
                     // Only when drained: the enqueue call runs before setAppMode has written the keep-set.
-                    if (MODE_PENDING.get() == 0) refreshPendingRow(ll, summary, pendingRowView, pendingShown, pendingTicket);
-                    applyYourAppsFilter(list, search.getText(), count);
+                    if (MODE_PENDING.get() == 0) refreshPendingRow(ll, more, summary, pendingRowView, pendingShown, pendingTicket);
+                    recount.run();
+                    applyYourAppsFilter(list, search.getText(), count, filter[0]);
                 };
                 keepRowPaints.clear(); // NWP-20260821-11: drop the previous build's runnables with its views
                 keepRowSizePaints.clear(); // NWP-20261119-30: and their size repaints
@@ -14534,7 +15211,8 @@ public class ProfileActivity extends Activity {
                 for (String p : pkgs)
                     list.addView(appKeepRow(p, sizes.get(p), Boolean.TRUE.equals(side.get(p)), onRowChange),
                             new LinearLayout.LayoutParams(MATCH, WRAP));
-                applyYourAppsFilter(list, search.getText(), count); // NWP-20261016-48: a query typed while the list loaded
+                addYourAppsSections(list); // NWP-20261213-03: "Kept" above the kept rows, "Off" above the first row not kept
+                applyYourAppsFilter(list, search.getText(), count, filter[0]); // NWP-20261016-48: a query typed while the list loaded
                 // NWP-20261117-40: the end of a sweep re-measures the sizes, redraws the summary line and recounts the
                 // install row. Before, only a drained mode change did, so after "Install pending apps now" the open
                 // screen kept the waiting row, "Started" and "~0 B on this device" (lynx 2026102901).
@@ -14558,7 +15236,7 @@ public class ProfileActivity extends Activity {
                                     for (java.util.function.Consumer<java.util.Map<String, Long>> r : new java.util.ArrayList<>(keepRowSizePaints)) {
                                         try { r.accept(sizes); } catch (Throwable ignore) {}
                                     }
-                                    if (MODE_PENDING.get() == 0) refreshPendingRow(ll, summary, pendingRowView, pendingShown, pendingTicket, true);
+                                    if (MODE_PENDING.get() == 0) refreshPendingRow(ll, more, summary, pendingRowView, pendingShown, pendingTicket, true);
                                 });
                             }, "nowhere-sweepdone").start();
                         }
@@ -14950,14 +15628,32 @@ public class ProfileActivity extends Activity {
 
         android.widget.ImageView icon = new android.widget.ImageView(this);
         try { icon.setImageDrawable(keptIcon(pkg)); } catch (Throwable ignore) {}
-        LinearLayout.LayoutParams ilp = new LinearLayout.LayoutParams(dp(38), dp(38));
-        ilp.rightMargin = dp(12);
-        row.addView(icon, ilp);
+        // NWP-20261213-04: the 38dp icon sits in a frame 5dp larger on each side, so a fetch badge can hang 5dp past its
+        // bottom-right corner. The negative margins keep the icon, the row's height and the columns where they were.
+        final android.widget.FrameLayout iconFrame = new android.widget.FrameLayout(this);
+        iconFrame.setClipChildren(false);
+        android.widget.FrameLayout.LayoutParams iflp = new android.widget.FrameLayout.LayoutParams(dp(38), dp(38));
+        iflp.gravity = Gravity.CENTER;
+        iconFrame.addView(icon, iflp);
+        LinearLayout.LayoutParams ilp = new LinearLayout.LayoutParams(dp(48), dp(48));
+        ilp.leftMargin = -dp(5);
+        ilp.topMargin = -dp(5);
+        ilp.bottomMargin = -dp(5);
+        ilp.rightMargin = dp(12) - dp(5);
+        row.addView(iconFrame, ilp);
+        row.setClipToPadding(false); // the badge hangs into the row's 6dp bottom padding
         // NWP-20261205-12: a kept app with no code fetches on a tap of its icon, after the Play setup's question.
-        // keepRowFetch was filled on the list thread; other rows get no listener.
+        // keepRowFetch was filled on the list thread. NWP-20261213-07: every other icon acts on a tap too (it opens,
+        // offers the keep-mode picker or says why); the one listener is set below, beside the chip it may click.
         if (keepRowFetch.contains(pkg)) {
             icon.setContentDescription(YourAppsFetch.ICON_DESC + rowLabel);
-            icon.setOnClickListener(v -> yourAppsTap(pkg));
+            // NWP-20261213-04: the decision's "drawn faded with a small download badge"; every other icon is alpha 1.
+            icon.setAlpha(0.75f);
+            android.widget.FrameLayout.LayoutParams fblp = new android.widget.FrameLayout.LayoutParams(dp(16), dp(16));
+            fblp.gravity = Gravity.BOTTOM | Gravity.END;
+            iconFrame.addView(new FetchBadge(this), fblp);
+        } else {
+            icon.setContentDescription(rowLabel);
         }
 
         LinearLayout col = new LinearLayout(this);
@@ -15145,6 +15841,7 @@ public class ProfileActivity extends Activity {
         // opens the mode picker; paint() re-renders the chip. (It also used to re-render the keep-signed-in
         // switch, which NWP-20260830-03 removed.)
         final TextView chip = new TextView(this);
+        icon.setOnClickListener(v -> yourAppsTap(pkg, chip::performClick)); // NWP-20261213-07: the chip's click is the picker
         chip.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
         chip.setPadding(dp(14), dp(7), dp(14), dp(7));
         chip.setMinWidth(dp(96));
@@ -15155,6 +15852,7 @@ public class ProfileActivity extends Activity {
         // NWP-20261012-06: the order handle and the wake check follow the mode, in the preview and in paint.
         final ModePreview orderWake = m -> {
             tag.kept = m != null;
+            tag.mode = m; // NWP-20261213-03: what the keep-mode filter tests
             handle.setVisibility(AppFilter.reorderable(m != null, tag.searching) ? View.VISIBLE : View.INVISIBLE);
             boolean wakeable = MODE_AUTO.equals(m) || MODE_INSTALLED.equals(m);
             if (wakeable && !wakeRead[0]) {
@@ -15252,7 +15950,121 @@ public class ProfileActivity extends Activity {
         String key;
         View handle;
         boolean searching;
+        // NWP-20261213-03, UI thread only: the row's keep mode as last painted (null: Off), what AppsTab.passes tests.
+        // searching above is also set while a filter other than All is chosen, so a repaint keeps the handle hidden.
+        String mode;
         KeepRowTag(String pkg) { this.pkg = pkg; }
+    }
+
+    /** NWP-20261213-03: a Your apps section header ("Kept · 93", "Off · 7"). Never a KeepRowTag, so writeKeepOrder and
+     *  keepRowPosition skip it as they skip every child that is not a row; Move up / Move down step over it to the next
+     *  row (keepRowMoveTarget). */
+    private static final class SectionTag {
+        final String word;
+        final boolean kept;
+        SectionTag(String word, boolean kept) { this.word = word; this.kept = kept; }
+    }
+
+    /** NWP-20261213-03: puts the section headers in the landed list: "Kept" as its first child, "Off" before the first
+     *  row not kept. A section with no row shows no header: recountYourAppsSections hides it. The Kept header is there
+     *  even with no kept row, so a row switched to Auto this visit and dragged up lands under it (keepOrderDrag's
+     *  clamp) and the header shows with its count. A row switched On or Off this visit stays where it is until the
+     *  next visit, as before; the headers count what shows under them. */
+    private void addYourAppsSections(LinearLayout list) {
+        int off = -1;
+        for (int i = 0; i < list.getChildCount(); i++) {
+            Object t = list.getChildAt(i).getTag();
+            if (t instanceof KeepRowTag && !((KeepRowTag) t).kept) { off = i; break; }
+        }
+        if (off >= 0) list.addView(yourAppsSection(AppsTab.OFF_HEADER, false), off);
+        if (list.getChildCount() > 0) list.addView(yourAppsSection(AppsTab.KEPT, true), 0);
+    }
+
+    /** NWP-20261213-03: one section header, 11sp in capitals and the subtle role, its text set by applyYourAppsFilter. */
+    private TextView yourAppsSection(String word, boolean kept) {
+        TextView h = new TextView(this);
+        h.setTag(new SectionTag(word, kept));
+        h.setText(word);
+        h.setAllCaps(true);
+        h.setTextColor(GatePalette.active().subtle);
+        h.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        h.setLetterSpacing(1.3f / 11f); // 1.3px at 11sp
+        h.setPadding(dp(8), dp(14), dp(8), dp(6));
+        h.setLayoutParams(new LinearLayout.LayoutParams(MATCH, WRAP));
+        return h;
+    }
+
+    /** NWP-20261213-03: a header's text from the rows shown under it, and GONE with none. */
+    private static void showYourAppsSection(View header, int shown) {
+        if (header == null) return;
+        ((TextView) header).setText(AppsTab.header(((SectionTag) header.getTag()).word, shown));
+        header.setVisibility(shown > 0 ? View.VISIBLE : View.GONE);
+    }
+
+    /** NWP-20261213-03: every section header's text and visibility from the rows that show under it now
+     *  (AppsTab.sectionCounts). Runs after each filter pass and each move of a drag, so a newly kept row dragged up
+     *  across the Off header leaves "Kept" one more and "Off" one fewer, and an Off header with no row left goes. */
+    private static void recountYourAppsSections(LinearLayout list) {
+        int n = list.getChildCount();
+        int[] kinds = new int[n];
+        for (int i = 0; i < n; i++) {
+            View c = list.getChildAt(i);
+            Object t = c.getTag();
+            kinds[i] = t instanceof SectionTag ? AppsTab.HEADER
+                    : t instanceof KeepRowTag && c.getVisibility() == View.VISIBLE ? AppsTab.SHOWN : AppsTab.OTHER;
+        }
+        int[] under = AppsTab.sectionCounts(kinds);
+        for (int i = 0, h = 0; i < n; i++)
+            if (kinds[i] == AppsTab.HEADER) showYourAppsSection(list.getChildAt(i), under[h++]);
+    }
+
+    /** NWP-20261213-03: the head's background, the bg role with a 1dp cardLn line along its bottom. */
+    private android.graphics.drawable.Drawable appsHeadBackground(GatePalette pal) {
+        android.graphics.drawable.LayerDrawable d = new android.graphics.drawable.LayerDrawable(
+                new android.graphics.drawable.Drawable[] {
+                        new android.graphics.drawable.ColorDrawable(pal.cardLn),
+                        new android.graphics.drawable.ColorDrawable(pal.bg) });
+        d.setLayerInset(1, 0, 0, 0, dp(1));
+        return d;
+    }
+
+    /** NWP-20261213-03: the search's magnifier, drawn in code on a 24-unit grid: a circle of radius 6 at (11, 11) and a
+     *  line from (15.5, 15.5) to (20, 20), stroke 2, round caps. */
+    private static android.graphics.drawable.Drawable appsSearchGlyph(final int color) {
+        return new android.graphics.drawable.Drawable() {
+            private final android.graphics.Paint pt = new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
+            @Override public void draw(android.graphics.Canvas c) {
+                android.graphics.Rect b = getBounds();
+                float u = Math.min(b.width(), b.height()) / 24f;
+                pt.setColor(color);
+                pt.setStyle(android.graphics.Paint.Style.STROKE);
+                pt.setStrokeWidth(2 * u);
+                pt.setStrokeCap(android.graphics.Paint.Cap.ROUND);
+                c.drawCircle(b.left + 11 * u, b.top + 11 * u, 6 * u, pt);
+                c.drawLine(b.left + 15.5f * u, b.top + 15.5f * u, b.left + 20 * u, b.top + 20 * u, pt);
+            }
+            @Override public void setAlpha(int a) { pt.setAlpha(a); }
+            @Override public void setColorFilter(android.graphics.ColorFilter f) { pt.setColorFilter(f); }
+            @Override public int getOpacity() { return android.graphics.PixelFormat.TRANSLUCENT; }
+        };
+    }
+
+    /** NWP-20261213-03: a filter chip, chosen (ink fill, bg text, weight 600) or not (a 1dp buttonLn outline and ink
+     *  text, on fieldBg in the light look and on nothing in the dark one). */
+    private void paintAppsChip(TextView c, boolean on, GatePalette pal) {
+        GradientDrawable g = new GradientDrawable();
+        g.setCornerRadius(dp(17));
+        if (on) {
+            g.setColor(pal.ink);
+            c.setTextColor(pal.bg);
+        } else {
+            g.setColor(pal.lightBars ? pal.fieldBg : android.graphics.Color.TRANSPARENT);
+            g.setStroke(dp(1), pal.buttonLn);
+            c.setTextColor(pal.ink);
+        }
+        c.setTypeface(GateFonts.body(this, on ? 600 : 400));
+        c.setSelected(on);
+        c.setBackground(g);
     }
 
     /** NWP-20261016-48: show only the Your apps rows that match the search, and pause reordering while one is active.
@@ -15260,8 +16072,11 @@ public class ProfileActivity extends Activity {
      *  place, its order and its keepRowPaints entry, so a mode change reconciled onto a hidden row (Play Store) is
      *  already painted when the search is cleared, and the summary still counts every app. Runs on every keystroke,
      *  once more when the rows land (a query typed while the list loaded), and from onChange after a mode change
-     *  (applyKeepModeOffThread runs that twice per change: once when the change is queued, once when it lands). */
-    private boolean applyYourAppsFilter(LinearLayout list, CharSequence q, TextView count) {
+     *  (applyKeepModeOffThread runs that twice per change: once when the change is queued, once when it lands).
+     *  NWP-20261213-03: and that pass the keep-mode filter (AppsTab.passes), which pauses reordering too unless it is All;
+     *  a chip tap runs it as well. Each section header counts the rows shown under it, up to the next header, and is
+     *  hidden with none. */
+    private boolean applyYourAppsFilter(LinearLayout list, CharSequence q, TextView count, AppsTab.Filter filter) {
         String[] terms = AppFilter.terms(q);
         boolean searching = terms.length > 0;
         int shown = 0, total = 0;
@@ -15271,13 +16086,14 @@ public class ProfileActivity extends Activity {
             if (!(row.getTag() instanceof KeepRowTag)) continue;
             KeepRowTag t = (KeepRowTag) row.getTag();
             total++;
-            t.searching = searching;
-            boolean hit = AppFilter.matches(terms, t.key);
+            t.searching = searching || filter != AppsTab.Filter.ALL;
+            boolean hit = AppFilter.matches(terms, t.key) && AppsTab.passes(filter, t.mode);
             row.setVisibility(hit ? View.VISIBLE : View.GONE);
             if (hit) { shown++; if (t.kept) keptShown = true; }
             if (t.handle != null)
-                t.handle.setVisibility(AppFilter.reorderable(t.kept, searching) ? View.VISIBLE : View.INVISIBLE);
+                t.handle.setVisibility(AppsTab.reorderable(t.kept, searching, filter) ? View.VISIBLE : View.INVISIBLE);
         }
+        recountYourAppsSections(list);
         String line = AppFilter.countLine(q, shown, total, keptShown);
         count.setText(line == null ? "" : line);
         count.setVisibility(line == null ? View.GONE : View.VISIBLE);
@@ -15344,13 +16160,23 @@ public class ProfileActivity extends Activity {
 
     /** Whether a kept row can move one place (d = -1 up, 1 down) and stay inside the kept block. */
     private static boolean keepRowCanMove(View row, int d) {
-        if (!(row.getParent() instanceof android.view.ViewGroup)) return false;
-        if (!(row.getTag() instanceof KeepRowTag) || !((KeepRowTag) row.getTag()).kept) return false;
+        return keepRowMoveTarget(row, d) >= 0;
+    }
+
+    /** NWP-20261213-03: the index of the kept row that this kept row trades places with on a move (d = -1 up, 1 down),
+     *  or -1. A section header between the two is stepped over (AppsTab.moveTarget), so a row switched to Auto this
+     *  visit, still below the Off header, can Move up, and the kept row above it can Move down (RF-003). */
+    private static int keepRowMoveTarget(View row, int d) {
+        if (!(row.getParent() instanceof android.view.ViewGroup)) return -1;
+        if (!(row.getTag() instanceof KeepRowTag) || !((KeepRowTag) row.getTag()).kept) return -1;
         android.view.ViewGroup list = (android.view.ViewGroup) row.getParent();
-        int to = list.indexOfChild(row) + d;
-        if (to < 0 || to >= list.getChildCount()) return false;
-        Object t = list.getChildAt(to).getTag();
-        return t instanceof KeepRowTag && ((KeepRowTag) t).kept;
+        int[] kinds = new int[list.getChildCount()];
+        for (int i = 0; i < kinds.length; i++) {
+            Object t = list.getChildAt(i).getTag();
+            kinds[i] = t instanceof SectionTag ? AppsTab.HEADER
+                    : t instanceof KeepRowTag && ((KeepRowTag) t).kept ? AppsTab.KEPT_ROW : AppsTab.OTHER;
+        }
+        return AppsTab.moveTarget(kinds, list.indexOfChild(row), d);
     }
 
     /** "Position n of m" among the kept rows, or null for a row that is not kept. The handle's state description,
@@ -15373,11 +16199,18 @@ public class ProfileActivity extends Activity {
      *  back on the handle once the row is re-attached; the handle's state description then reads the new position.
      *  (No announceForAccessibility: it is deprecated here, and the position already says what happened.) */
     private boolean moveKeepRow(View row, View handle, int d) {
-        if (!keepRowCanMove(row, d)) return false;
+        int to = keepRowMoveTarget(row, d);
+        if (to < 0) return false;
         android.view.ViewGroup list = (android.view.ViewGroup) row.getParent();
-        int to = list.indexOfChild(row) + d;
-        list.removeView(row);
-        list.addView(row, to);
+        // NWP-20261213-03: the two rows trade places and every section header stays where it is, so a move across the
+        // Off header is one place in the keep order, as a move between two neighbours is (RF-003).
+        int lo = Math.min(list.indexOfChild(row), to), hi = Math.max(list.indexOfChild(row), to);
+        View top = list.getChildAt(lo), bottom = list.getChildAt(hi);
+        list.removeView(bottom);
+        list.addView(bottom, lo);
+        list.removeView(top);
+        list.addView(top, hi);
+        if (list instanceof LinearLayout) recountYourAppsSections((LinearLayout) list);
         writeKeepOrder(list);
         handle.post(() -> handle.performAccessibilityAction(
                 android.view.accessibility.AccessibilityNodeInfo.ACTION_ACCESSIBILITY_FOCUS, null));
@@ -15386,57 +16219,88 @@ public class ProfileActivity extends Activity {
 
     /** NWP-20261012-06: each kept row's "Wake for notifications" state, read once per visit off the UI thread. */
     private final java.util.Map<String, Boolean> keepRowWake = new java.util.concurrent.ConcurrentHashMap<>();
-    /** NWP-20261205-12: the Your apps rows whose icon fetches on a tap (StoreService.mayMaterializeOwn), read once per
-     *  visit off the UI thread. */
+    /** NWP-20261205-12: the Your apps rows whose icon's tap fetches (NWP-20261213-07: YourAppsFetch.fetchable, no
+     *  placeholder needed), read once per visit off the UI thread. */
     private final java.util.Set<String> keepRowFetch = java.util.concurrent.ConcurrentHashMap.newKeySet();
     /** NWP-20261205-12: one Your apps tap at a time; a tap while its ask is open does nothing. */
     private static final java.util.concurrent.atomic.AtomicBoolean YOUR_APPS_TAP =
             new java.util.concurrent.atomic.AtomicBoolean();
 
-    /** NWP-20261205-12: a copy of StoreService.archivedHere, callable with any Context. The package is an archived
-     *  placeholder in this user; any failure is false, so no fetch starts. */
-    private static boolean archivedHere(android.content.Context ctx, String pkg) {
-        try {
-            return ctx.getPackageManager().getPackageInfo(pkg, android.content.pm.PackageManager.PackageInfoFlags.of(
-                    android.content.pm.PackageManager.MATCH_ARCHIVED_PACKAGES)) != null;
-        } catch (Throwable t) {
-            return false;
-        }
-    }
-
-    /** NWP-20261205-12 (DECIDED UNBUILT 2026-11-06, the backlog row is the record): a tap on the icon of a kept app
-     *  with no code sizes it, asks in the Play setup's question, and on Download starts UnarchiveService exactly as
-     *  StoreService.materializeOwn does, so the app installs as a drawer tap installs it. Its own daemon thread, never
-     *  KEEP_ROW_WRITES: the ask waits up to PlayFetchAsk.WAIT_MS. NO and TIMEOUT start nothing. The Download marks
-     *  PlayFetchAsk.CONFIRMED, so materializeLocked does not ask the Play-stack question a second time. */
-    private void yourAppsTap(final String pkg) {
+    /** NWP-20261205-12 (DECIDED UNBUILT 2026-11-06, the backlog row is the record) and NWP-20261213-07 (decision:
+     *  docs/product-decisions.md 2026-11-20): a tap on ANY Your apps icon. Its own daemon thread reads the app's code,
+     *  launch intent and mode, then acts once on YourAppsFetch.tapAction:
+     *  TAP_OPEN starts the launch intent (a failure says CANT_OPEN); TAP_FETCH sizes the app, asks in the Play setup's
+     *  question, and on Download re-checks YourAppsFetch.fetchable and starts UnarchiveService with EXTRA_PKG only, as
+     *  a drawer tap does -- with or without a placeholder (NWP-20261207-07); TAP_OFFER_KEEP runs offerKeep (the chip's
+     *  click: the keep-mode picker) on the main thread; TAP_CANT_OPEN and TAP_CANT_FETCH say why in one line.
+     *  Never KEEP_ROW_WRITES: the ask waits up to PlayFetchAsk.WAIT_MS. NO and TIMEOUT start nothing. The Download
+     *  marks PlayFetchAsk.CONFIRMED, so materializeLocked does not ask the Play-stack question a second time. No log
+     *  line names the package. */
+    private void yourAppsTap(final String pkg, final Runnable offerKeep) {
         if (PlayFetchAskActivity.showing() || !YOUR_APPS_TAP.compareAndSet(false, true)) return;
         final android.content.Context app = getApplicationContext();
+        final android.os.Handler main = new android.os.Handler(android.os.Looper.getMainLooper());
         Thread th = new Thread(() -> {
             try {
-                if (!StoreService.mayMaterializeOwn(UnarchiveService.hasInstalledCode(app, pkg), archivedHere(app, pkg),
-                        deferredKeepSet(app).contains(pkg))) return;
-                java.util.List<String> set = YourAppsFetch.sizeSet(pkg, appDeps(app, pkg),
-                        d -> UnarchiveService.hasInstalledCode(app, d));
-                boolean play = PlayFetchAsk.needsAsk(false, set.subList(0, set.size() - 1),
-                        d -> isStackMember(app, d) || GMS_PKG.equals(d));
-                long bytes = PlayFetchAsk.parseSize(DaemonSocket.roundTrip(
-                        "APP-FETCH-SIZE\n" + String.join(" ", set) + "\n", PlayFetchAsk.SIZE_READ_MS));
-                PlayFetchAsk.Reply reply = PlayFetchAskActivity.ask(app, pkg, bytes, play, PlayFetchAsk.WAIT_MS);
-                if (reply == PlayFetchAsk.Reply.YES) {
-                    if (!StoreService.mayMaterializeOwn(UnarchiveService.hasInstalledCode(app, pkg),
-                            archivedHere(app, pkg), deferredKeepSet(app).contains(pkg))) return;
-                    PlayFetchAsk.CONFIRMED.mark(pkg, System.currentTimeMillis());
-                    try {
-                        app.startForegroundService(new Intent(app, UnarchiveService.class)
-                                .putExtra(UnarchiveService.EXTRA_PKG, pkg));
-                    } catch (Throwable t) {
-                        PlayFetchAsk.CONFIRMED.clear(pkg);
-                        Log.w("NowhereChooser", "Your apps tap: UnarchiveService did not start: " + t);
-                        new android.os.Handler(android.os.Looper.getMainLooper()).post(() -> android.widget.Toast
-                                .makeText(app, "Couldn't start the download.", android.widget.Toast.LENGTH_SHORT).show());
+                boolean hasCode = UnarchiveService.hasInstalledCode(app, pkg);
+                Intent launch = null;
+                try { launch = app.getPackageManager().getLaunchIntentForPackage(pkg); } catch (Throwable ignore) {}
+                boolean kept = readAppModesIn(app.getFilesDir()).containsKey(pkg);
+                boolean deferredKept = deferredKeepSet(app).contains(pkg);
+                final Intent open = launch;
+                switch (YourAppsFetch.tapAction(hasCode, launch != null, kept, deferredKept)) {
+                    case YourAppsFetch.TAP_OPEN:
+                        main.post(() -> {
+                            try {
+                                app.startActivity(open.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+                            } catch (Throwable t) {
+                                Log.w("NowhereChooser", "Your apps tap: open failed");
+                                android.widget.Toast.makeText(app, YourAppsFetch.CANT_OPEN,
+                                        android.widget.Toast.LENGTH_SHORT).show();
+                            }
+                        });
+                        break;
+                    case YourAppsFetch.TAP_FETCH: {
+                        java.util.List<String> set = YourAppsFetch.sizeSet(pkg, appDeps(app, pkg),
+                                d -> UnarchiveService.hasInstalledCode(app, d));
+                        boolean play = PlayFetchAsk.needsAsk(false, set.subList(0, set.size() - 1),
+                                d -> isStackMember(app, d) || GMS_PKG.equals(d));
+                        long bytes = PlayFetchAsk.parseSize(DaemonSocket.roundTrip(
+                                "APP-FETCH-SIZE\n" + String.join(" ", set) + "\n", PlayFetchAsk.SIZE_READ_MS));
+                        PlayFetchAsk.Reply reply = PlayFetchAskActivity.ask(app, pkg, bytes, play, PlayFetchAsk.WAIT_MS);
+                        if (reply == PlayFetchAsk.Reply.YES) {
+                            if (!YourAppsFetch.fetchable(UnarchiveService.hasInstalledCode(app, pkg),
+                                    deferredKeepSet(app).contains(pkg))) return;
+                            PlayFetchAsk.CONFIRMED.mark(pkg, System.currentTimeMillis());
+                            try {
+                                app.startForegroundService(new Intent(app, UnarchiveService.class)
+                                        .putExtra(UnarchiveService.EXTRA_PKG, pkg));
+                            } catch (Throwable t) {
+                                PlayFetchAsk.CONFIRMED.clear(pkg);
+                                Log.w("NowhereChooser", "Your apps tap: UnarchiveService did not start: "
+                                        + t.getClass().getSimpleName());
+                                main.post(() -> android.widget.Toast.makeText(app, "Couldn't start the download.",
+                                        android.widget.Toast.LENGTH_SHORT).show());
+                            }
+                        }
+                        break;
                     }
+                    case YourAppsFetch.TAP_OFFER_KEEP:
+                        main.post(() -> offerKeep.run());
+                        break;
+                    case YourAppsFetch.TAP_CANT_OPEN:
+                        main.post(() -> android.widget.Toast.makeText(app, YourAppsFetch.CANT_OPEN,
+                                android.widget.Toast.LENGTH_SHORT).show());
+                        break;
+                    case YourAppsFetch.TAP_CANT_FETCH:
+                        main.post(() -> android.widget.Toast.makeText(app, YourAppsFetch.CANT_FETCH,
+                                android.widget.Toast.LENGTH_SHORT).show());
+                        break;
+                    default:
+                        break;
                 }
+            } catch (Throwable t) {
+                Log.w("NowhereChooser", "Your apps tap: failed");
             } finally {
                 YOUR_APPS_TAP.set(false);
             }
@@ -15473,10 +16337,15 @@ public class ProfileActivity extends Activity {
                         if (c.getTag() instanceof KeepRowTag && ((KeepRowTag) c.getTag()).kept) lastKept = others;
                         others++;
                     }
-                    to = Math.min(to, lastKept + 1); // indices among the other rows: never below the kept block
+                    // indices among the other rows: never below the kept block, and never above a Kept header that
+                    // leads the list (NWP-20261213-03)
+                    int firstRow = list.getChildCount() > 0 && list.getChildAt(0).getTag() instanceof SectionTag
+                            && ((SectionTag) list.getChildAt(0).getTag()).kept ? 1 : 0;
+                    to = AppsTab.clampDrop(to, firstRow, lastKept);
                     if (to != list.indexOfChild(dragged)) {
                         list.removeView(dragged);
                         list.addView(dragged, to);
+                        recountYourAppsSections(list); // NWP-20261213-03: the row may have crossed a header
                     }
                     android.view.ViewParent p = list.getParent();
                     while (p != null && !(p instanceof android.widget.ScrollView)) p = p.getParent();

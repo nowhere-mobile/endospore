@@ -14,8 +14,9 @@ final class StoreGate {
     private StoreGate() {}
 
     /** The owner menu (the shield), the unassigned-line inbox (the notice banner), first run's Store step
-     *  (openStoreSettings, NWP-20261126-03), the Settings screen's device-wide controls (automatic install, install time). */
-    static final int DEST_MENU = 0, DEST_INBOX = 1, DEST_STORE = 2, DEST_DEVICE = 3;
+     *  (openStoreSettings, NWP-20261126-03), the Settings screen's device-wide controls (automatic install, install time),
+     *  the Dismiss under the gate banner that removes its "may not have been saved" notices (NWP-20261211-18). */
+    static final int DEST_MENU = 0, DEST_INBOX = 1, DEST_STORE = 2, DEST_DEVICE = 3, DEST_LOSS = 4;
 
     /** Store settings need the owner verify whenever a device passphrase exists. With none (first run, whose store
      *  step comes before its passphrase step) there is nothing to verify against. */
@@ -33,7 +34,7 @@ final class StoreGate {
      *  visit, and the late answer is ignored. */
     static boolean deviceVerifyLands(int visitAtSubmit, int visitNow) { return visitAtSubmit == visitNow; }
 
-    /** The Inbox verbs derive their pepper from the passphrase held in RAM; the Store screen and the device-wide
-     *  controls do not use it. Only an answer that lands (deviceVerifyLands) sets that passphrase. */
+    /** The Inbox verbs derive their pepper from the passphrase held in RAM; the Store screen, the device-wide
+     *  controls and the loss-notice Dismiss do not use it. Only an answer that lands (deviceVerifyLands) sets that passphrase. */
     static boolean keepsOwnerPass(int dest) { return dest == DEST_MENU || dest == DEST_INBOX; }
 }

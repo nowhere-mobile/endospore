@@ -139,11 +139,11 @@ suite() {
   [ "$(printf '%s' "$sat" | grep -c 'materializeOwn(')" = 1 ] || { echo "  PIN  P2 StoreActivity calls materializeOwn other than once" >&2; rc=1; }
   nopin "P3 no inert test by label text" "$sat" 'contentEquals\(' || rc=1
   pin "P3 onGet: ADDED is inert, before any getApp" "$ong" 'if \(st == NappsAction\.State\.ADDED\) return;.*store\.getApp\(' || rc=1
-  pin "P4 downloadOwn shows the h49 status" "$dow" 'setStatus\(NappsAction\.downloadingStatus\(label\)\);.*materializeOwn' || rc=1
+  pin "P4 downloadOwn shows the h49 status" "$dow" 'setStatus\(NappsAction\.downloadingStatus\(label\)(, true)?\);.*materializeOwn' || rc=1
   pin "P5 archivedInfo reads through PackageInfoFlags.of(...MATCH_ARCHIVED_PACKAGES)" "$arc" \
     'getPackageInfo\(pkg, [\w.]*PackageInfoFlags\.of\(\s*[\w.]*MATCH_ARCHIVED_PACKAGES' || rc=1
   [ "$(printf '%s' "$sat" | grep -c 'MATCH_ARCHIVED_PACKAGES')" = 1 ] || { echo "  PIN  P5 StoreActivity names MATCH_ARCHIVED_PACKAGES other than once (in archivedInfo)" >&2; rc=1; }
-  pin "P5 stateFor reads archivedInfo" "$sat" 'stateFor\([^)]*\) \{.*?archivedInfo\(pkg\)' || rc=1
+  pin "P5 stateFor reads archivedInfo" "$sat" 'stateFor\([^)]*\) \{.*?archivedInfo\((pm, )?pkg\)' || rc=1
 
   sv=$(strip "$svc")
   mo=$(member "$svc" 'public String materializeOwn\(String pkg\)') || { echo "  PIN  StoreService: no materializeOwn" >&2; return 1; }

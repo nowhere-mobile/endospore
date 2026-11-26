@@ -150,9 +150,15 @@ public final class SaveModeCases {
                 && dlg.indexOf("writeSaveMode(") < dlg.indexOf("cur[0] = SaveMode.VALUES[which];"), dlg);
         check("the picker has no Cancel or OK button", !dlg.isEmpty() && !dlg.contains("\"Cancel\"") && !dlg.contains("\"OK\""), dlg);
 
-        String row = body(profile, "private void showYourApps() {");
-        int rowAt = row.indexOf("\"Save automatically\""), holdAt = row.indexOf("\"Backups while apps set up\"");
-        check("the row sits above Backups while apps set up", rowAt >= 0 && holdAt > rowAt, rowAt + " " + holdAt);
+        // NWP-20261213-05: the row is built by addSaveModeRow, which the Data screen's Your data card calls once, and
+        // Your apps no longer holds it.
+        String row = body(profile, "private void addSaveModeRow(LinearLayout parent) {");
+        String card = body(profile, "private void buildYourDataCard(final LinearLayout ll) {");
+        String apps = body(profile, "private void showYourApps() {");
+        check("the row is on Data, not Your apps", count(row, "\"Save automatically\"") == 1
+                && count(row, "showSaveModeDialog(") == 1 && count(card, "addSaveModeRow(ll);") == 1
+                && !apps.isEmpty() && !apps.contains("\"Save automatically\"") && !apps.contains("addSaveModeRow(")
+                && !apps.contains("showSaveModeDialog("), row.length() + " " + card.length() + " " + apps.length());
 
         String[] p = chooser.split("private void startSyncStatusWatcher\\(\\) \\{", 2);
         String watcher = p.length < 2 ? "" : p[1].substring(0, Math.max(0, p[1].indexOf("\n    }\n")));

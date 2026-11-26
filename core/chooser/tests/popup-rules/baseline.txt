@@ -1,6 +1,10 @@
-# Today's breaches of the popup rules in the chooser's dialogs (NWP-20261201-30). test-popup-rules.sh reads this file.
+# Today's breaches of the popup rules in the chooser's dialogs (NWP-20261201-30; R0 since NWP-20261211-22).
+# test-popup-rules.sh reads this file.
 # This file may only shrink. A dialog moved to the shared sheet or reworded deletes its line here.
 # A breach that is not listed here fails the suite, and so does a line that no longer occurs.
-# Format: <file> TAB <method> TAB <R1|R2|R3> TAB <label or literal> TAB <count>
+# Format: <file> TAB <method> TAB <R0|R1|R2|R3> TAB <label or literal> TAB <count>
 # A label is the literal's value. A backslash, a tab, a line break or an unprintable character is written as a backslash escape.
-# R1 is an OK or Cancel button. R2 is a "&". R3 is a destructive verb on the positive button.
+# R0 is an AlertDialog.Builder at all; its label is always AlertDialog.Builder. R1 is an OK or Cancel button. R2 is a "&".
+# R3 is a destructive verb on the positive button.
+# The gate report's two R0 lines ("What's sent" and "Report sent") went when NWP-20261211-21 moved them to the sheet:
+# no AlertDialog.Builder is left in core/chooser, so this file lists no breach.

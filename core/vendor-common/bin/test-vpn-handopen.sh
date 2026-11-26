@@ -81,6 +81,7 @@ case "$ARM" in *'echo "OK NOSRC" > "$RES"'*) ;; *) echo "FAIL  EXTRACTION FAILED
 STUBS=$(cat <<'EOF'
 timeout(){ shift; "$@"; }
 sleep(){ :; }
+vpn_app_waiting(){ return 1; }   # NWP-20261211-06: installed and fetched; test-vpn-defer-uninstalled.sh runs the real one
 am(){ echo "am $*" >> "$T/cmdcalls"; return 0; }
 settings(){
   [ "$1" = get ] || return 0

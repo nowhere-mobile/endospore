@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # test-grant-window.sh [<nowhere_roamd.sh>] [--ref <roamd.sh>] [--mutate] -- grant_perms_for's rolling window of 6
-# (NWP-20261210-09).
+# (NWP-20261210-09). (Superseded by NWP-20261122-21: "of 6" -- the window is 16; G2, G3 and their mutants test 16.)
 #
 # WHY THIS IS COMMITTED. A nearly empty profile takes about 85 s from submit to home (docs/backlog.md, section B, "A
 # nearly empty profile takes about 85 s from submit to home; target under 60 s"); cause (5) is `TIMING grant-135
@@ -13,9 +13,10 @@
 #      deny, flags and foreground lines, ten third-party packages with no line), and so does the GRANT line, apart
 #      from its date. The reference is origin/main's grant_perms_for (`git show`), or --ref <file>; with neither,
 #      only the committed expected set below is compared.
-#   G2 never more than 6 calls in flight; the INTERNET default reaches more than 1 in flight.
-#   G3 rolling, not batched: the SIXTH call sleeps 2 s, the others 0.1 s; at least 5 other calls start and end
-#      inside it (the batch barrier gives 0).
+#   G2 never more than 16 calls in flight, and at least 10 (the window is used, not a smaller one); the INTERNET
+#      default reaches more than 1 in flight.
+#   G3 rolling, not batched: the SIXTEENTH call sleeps 2 s, the others 0.1 s; at least 10 other calls start and end
+#      inside it (FIFO gives 15; a batch barrier of 16 gives 0).
 #   G4 a failing default grant is not counted in `+ N INTERNET default(s)` and is not in .granted.<uid>; a failing
 #      per-line grant is not in `-> N perms`; the GRANT line equals the reference's.
 #   G5 every successful default's package is in .granted.<uid> while every default call is slow.
@@ -219,11 +220,12 @@ suite() {
 
   case "$only" in *" G2 "*)
     d=$(newcase) || return 2
-    for i in 01 02 03 04 05 06 07 08 09 10 11 12; do echo "q$i android.permission.READ_CONTACTS" >> "$d/$PFREL"; echo "q$i 0.1" >> "$d/delay"; done
-    for i in 01 02 03 04 05 06 07 08 09 10; do echo "p$i" >> "$d/pkgs"; echo "p$i 0.1" >> "$d/delay"; done
+    # NWP-20261122-21: 0.5 s calls (were 0.1 s), so 22 calls overlap enough that a cap above 16 shows above 16.
+    for i in 01 02 03 04 05 06 07 08 09 10 11 12 13 14 15 16 17 18 19 20 21 22; do echo "q$i android.permission.READ_CONTACTS" >> "$d/$PFREL"; echo "q$i 0.5" >> "$d/delay"; done
+    for i in 01 02 03 04 05 06 07 08 09 10; do echo "p$i" >> "$d/pkgs"; echo "p$i 0.5" >> "$d/delay"; done
     run_fn "$fn" "$sh" "$d" "$UIDV"; harness "$d"
     e=$(maxin "$d")
-    if [ "$e" -le 6 ] && [ "$e" -ge 2 ]; then ok "G2 at most 6 calls in flight ($e)"; else no "G2 $e calls in flight at once, the cap is 6"; fi
+    if [ "$e" -le 16 ] && [ "$e" -ge 10 ]; then ok "G2 between 10 and 16 calls in flight ($e)"; else no "G2 $e calls in flight at once, want 10 to 16 (the window is 16)"; fi
     e=$(maxin "$d" '^grant p[0-9]+ ')
     if [ "$e" -gt 1 ]; then ok "G2 the INTERNET default runs more than 1 call at once ($e)"; else no "G2 the INTERNET default ran $e call at a time"; fi
     got=$(grep -c '^S grant p' "$d/calls"); [ "$got" = 10 ] || no "G2 $got default grants, want 10"
@@ -231,15 +233,15 @@ suite() {
 
   case "$only" in *" G3 "*)
     d=$(newcase) || return 2
-    for i in 01 02 03 04 05 06 07 08 09 10 11 12 13 14; do
+    for i in 01 02 03 04 05 06 07 08 09 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34; do
       echo "q$i android.permission.READ_CONTACTS" >> "$d/$PFREL"
-      if [ "$i" = 06 ]; then echo "q$i 2" >> "$d/delay"; else echo "q$i 0.1" >> "$d/delay"; fi
+      if [ "$i" = 16 ]; then echo "q$i 2" >> "$d/delay"; else echo "q$i 0.1" >> "$d/delay"; fi
     done
     run_fn "$fn" "$sh" "$d" "$UIDV"; harness "$d"
-    s6=$(grep -n '^S grant q06 ' "$d/calls" | cut -d: -f1); e6=$(grep -n '^E grant q06 ' "$d/calls" | cut -d: -f1)
+    s6=$(grep -n '^S grant q16 ' "$d/calls" | cut -d: -f1); e6=$(grep -n '^E grant q16 ' "$d/calls" | cut -d: -f1)
     inside=$(awk -v a="${s6:-0}" -v b="${e6:-0}" 'NR>a && NR<b && $1=="S" { s[$2" "$3]=1 } NR>a && NR<b && $1=="E" && s[$2" "$3] { n++ } END { print n+0 }' "$d/calls")
-    if [ -n "$s6" ] && [ -n "$e6" ] && [ "$inside" -ge 5 ]; then ok "G3 $inside other calls start and end inside the slow sixth call"
-    else no "G3 $inside other calls start and end inside the slow sixth call, want at least 5 (a batch barrier)"; fi
+    if [ -n "$s6" ] && [ -n "$e6" ] && [ "$inside" -ge 10 ]; then ok "G3 $inside other calls start and end inside the slow sixteenth call"
+    else no "G3 $inside other calls start and end inside the slow sixteenth call, want at least 10 (a batch barrier)"; fi
   ;; esac
 
   case "$only" in *" G4 "*)
@@ -329,17 +331,19 @@ mutant() {
   done
 }
 QUIET=yes
-mutant "the window cap 6 -> 60" G2 \
-  '/^gwin_add() {$/,/^}$/s/while \[ "\$#" -ge 6 \]/while [ "$#" -ge 60 ]/'
+mutant "the window cap 16 -> 60" G2 \
+  '/^gwin_add() {$/,/^}$/s/while \[ "\$#" -ge 16 \]/while [ "$#" -ge 60 ]/'
+mutant "the window cap 16 -> 6, the old window" G2 \
+  '/^gwin_add() {$/,/^}$/s/while \[ "\$#" -ge 16 \]/while [ "$#" -ge 6 ]/'
 mutant "gwin_add replaced by the old batch barrier" G3 \
   '/^gwin_add() {$/,/^}$/{/^gwin_add() {$/!{/^}$/!d;};};/^gwin_add() {$/a\
-  _gbgm=$((${_gbgm:-0} + 1)); [ "$_gbgm" -ge 6 ] \&\& { wait; _gbgm=0; }'
+  _gbgm=$((${_gbgm:-0} + 1)); [ "$_gbgm" -ge 16 ] \&\& { wait; _gbgm=0; }'
 mutant "the INTERNET default back in the foreground" G2 \
   '/^    { pm grant --user "\$uid" "\$dpkg" android.permission.INTERNET /s/; } &$/; }/'
 mutant "the drain before the record removed" G5 \
-  's/^  wait; _gwq=""             # drain the window before the count and the record read it$/  :/'
+  's%^  \[ -z "\$_gwq" \] || wait \$_gwq 2>/dev/null; _gwq=""             # drain the window before the count and the record read it$%  :%'
 mutant "every drain before the declines pass removed" G6 \
-  's/^  wait; _gwq=""             # drain the window before the count.*$/  :/'
+  's%^  \[ -z "\$_gwq" \] || wait \$_gwq 2>/dev/null; _gwq=""             # drain the window before the count.*$%  :%'
 mutant "dflt counted whether pm succeeded" G4 \
   '/^    { pm grant --user "\$uid" "\$dpkg" android.permission.INTERNET /s/ 2>&1 && { echo x >> "\$_gdf";/ 2>\&1; _r=$?; echo x >> "$_gdf"; [ "$_r" = 0 ] \&\& {/'
 mutant "the TIMING lines printed on a PKGFILTER call" G7 \

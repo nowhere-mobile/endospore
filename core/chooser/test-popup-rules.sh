@@ -1,28 +1,31 @@
 #!/usr/bin/env bash
-# test-popup-rules.sh [--mutate] -- the popup rules hold in the chooser's dialogs, and today's breaches only shrink
-# (NWP-20261201-30).
+# test-popup-rules.sh [--mutate] -- the popup rules hold in the chooser's dialogs, no plain dialog is added, and today's
+# breaches only shrink (NWP-20261201-30; NWP-20261211-22).
 #
 # WHY THIS IS COMMITTED. Chester chose Design A for the popups on 2026-11-08 (docs/backlog.md, "Popups are plain dialogs:
-# the choice pickers and the confirmations move to one bottom-sheet design"). Its rules are in that row. This suite pins
-# them on every AlertDialog.Builder in ChooserActivity, ProfileActivity, PrivateDnsPromptActivity and PrivateDnsWatch. The
-# row excluded the gate Help's list. NOWHERE-1695 replaced that list with GateHelpScreen, which is no AlertDialog, and
-# NWP-20261208-26 opened its topics in place, so no gate Help builder is left and this scan exempts no builder.
+# the choice pickers and the confirmations move to one bottom-sheet design"). Its rules are in that row. NWP-20261211-22
+# moved the last five plain dialogs outside the gate's report to the sheet (docs/backlog.md, "Seven popups are still plain
+# dialogs, outside the bottom-sheet design: ..."), so a plain dialog is now itself a breach. This suite reads every *.java
+# directly in the chooser's source dir (not its subdirs, not a fixed list of files) and pins on every AlertDialog.Builder
+# there, outside comments and literals:
 #
+#   R0 there is no AlertDialog.Builder at all  (the key's label is AlertDialog.Builder; the count is per method)
 #   R1 a button is never OK or Cancel        (setPositiveButton, setNegativeButton, setNeutralButton)
 #   R2 no "&" in a string of the builder or in a label that a constant resolves to
 #   R3 the first word of a positive button is never a destructive verb
 #
 # THIS IS A RATCHET, NOT A REWORDING. tests/popup-rules/baseline.txt lists today's breaches. Each line is
-# <file> TAB <method> TAB <R1|R2|R3> TAB <label or literal> TAB <count>. The keys hold no line number, so an unrelated edit
-# does not change them. A run fails on:
-#   NEW                a breach that is not in the baseline, or above its count: reword the dialog
+# <file> TAB <method> TAB <R0|R1|R2|R3> TAB <label or literal> TAB <count>. The keys hold no line number, so an unrelated
+# edit does not change them. A builder outside any method is keyed under the method <none>. A run fails on:
+#   NEW                a breach that is not in the baseline, or above its count: move the dialog to the sheet, or reword it
 #   STALE: delete it   a baseline line that no longer occurs, or occurs fewer times: delete it or lower its count
-#   CONTROL            fewer than 5 builders found, so the scan did not run
+#   CONTROL            fewer than 20 SheetDialog calls in the scanned files (a copy that was not read), or a *.java file
+#                      in the source dir that the scan left out
 #   VERBS differ       core/chooser/src/.../PopupSheet.java holds another DESTRUCTIVE_VERBS list than this scanner
 # The rules judge the VALUE of a Java literal, after its unicode, octal and character escapes. A tab, a line break or
 # another unprintable character in a key is written as a backslash escape, so one key stays on one baseline line.
 # A label that is a variable, a call, a concatenation or a ternary cannot be judged. The run counts it under UNRESOLVED and
-# does not call it a breach. The number of builders is printed and never pinned: only the floor of 5 fails.
+# does not call it a breach. The numbers of builders and of SheetDialog calls are printed; only the call floor fails.
 #
 # ⚠ IT FAILS WHEN THERE IS NO PYTHON3, IT NEVER SKIPS.
 #
@@ -46,10 +49,9 @@ command -v python3 >/dev/null 2>&1 || { echo "FAIL: no python3, the scanner need
 cat > "$W/scan.py" <<'PY'
 import collections, os, re, sys
 
-FILES = ("ChooserActivity.java", "ProfileActivity.java", "PrivateDnsPromptActivity.java", "PrivateDnsWatch.java")
 DESTRUCTIVE_VERBS = ("Delete", "Erase", "Wipe", "Remove", "Discard", "Unbind", "Clear", "Reset", "Drop", "Forget",
                      "Leave", "Uninstall")
-FLOOR = 5
+SHEET_FLOOR = 20
 OK_OR_CANCEL = ("ok", "okay", "cancel")
 CONTROL_WORDS = ("if", "for", "while", "switch", "catch", "synchronized", "try", "do", "else", "return", "new")
 
@@ -62,6 +64,7 @@ KEY_ESCAPES = {"\\": "\\\\", "\t": "\\t", "\n": "\\n", "\r": "\\r"}
 CONSTANT_LABEL = re.compile(r"([A-Z]\w*)\.([A-Z_][A-Z0-9_]*)")
 ANDROID_LABEL = re.compile(r"android\s*\.\s*R\s*\.\s*string\s*\.\s*(ok|cancel)")
 BUILDER = re.compile(r"\bAlertDialog\s*\.\s*Builder\s*\(")
+SHEET_CALL = re.compile(r"\bSheetDialog\s*\.\s*[A-Za-z_]\w*\s*\(")
 VARIABLE = re.compile(r"\bAlertDialog\s*\.\s*Builder\s+([A-Za-z_]\w*)\s*=\s*new\s+(?:android\s*\.\s*app\s*\.\s*)?"
                       r"AlertDialog\s*\.\s*Builder\s*\(")
 BUTTON_NAMES = ("setPositiveButton", "setNegativeButton", "setNeutralButton")
@@ -348,8 +351,13 @@ def is_destructive(label):
     return bool(words) and words[0].strip(".,:;!?…").casefold() in [v.casefold() for v in DESTRUCTIVE_VERBS]
 
 
+def java_files(src_dir):
+    """Every *.java file directly in src_dir, sorted."""
+    return sorted(n for n in os.listdir(src_dir) if n.endswith(".java") and os.path.isfile(os.path.join(src_dir, n)))
+
+
 def scan_file(name, src_dir, constants, found):
-    """Add this file's breaches to found. Returns (builders, unresolved labels)."""
+    """Add this file's breaches to found. Returns (builders, unresolved labels, SheetDialog calls)."""
     raw = read_java(os.path.join(src_dir, name))
     text = strip_comments(raw)
     mask, strings = mask_literals(text)
@@ -365,6 +373,9 @@ def scan_file(name, src_dir, constants, found):
 
     def breach(builder, rule, label):
         found["\t".join((name, builder.method, rule, key_text(label)))] += 1
+
+    for builder in builders:
+        breach(builder, "R0", "AlertDialog.Builder")
 
     unresolved = 0
     for m in BUTTON.finditer(mask):
@@ -394,7 +405,7 @@ def scan_file(name, src_dir, constants, found):
             continue
         for holder in owners(spans, start):
             breach(holder.builder, "R2", value)
-    return len(builders), unresolved
+    return len(builders), unresolved, len(SHEET_CALL.findall(mask))
 
 
 def load_baseline(path):
@@ -434,17 +445,23 @@ def main():
     baseline = load_baseline(baseline_path)
     found = collections.Counter()
     constants = Constants(src_dir)
-    builders = unresolved = 0
-    for name in FILES:
-        counted, labels = scan_file(name, src_dir, constants, found)
+    files = java_files(src_dir)
+    builders = unresolved = sheets = 0
+    for name in files:
+        counted, labels, calls = scan_file(name, src_dir, constants, found)
         builders += counted
         unresolved += labels
+        sheets += calls
 
+    print("files scanned: %d" % len(files))
     print("builders found: %d" % builders)
-    for rule in ("R1", "R2", "R3"):
+    print("SheetDialog calls: %d" % sheets)
+    for rule in ("R0", "R1", "R2", "R3"):
         print("rule %s: %d" % (rule, sum(c for k, c in found.items() if k.split("\t")[2] == rule)))
-    for name in FILES:
-        print("file %s: %d" % (name, sum(c for k, c in found.items() if k.split("\t")[0] == name)))
+    for name in files:
+        breaches = sum(c for k, c in found.items() if k.split("\t")[0] == name)
+        if breaches:
+            print("file %s: %d" % (name, breaches))
     print("UNRESOLVED: %d" % unresolved)
 
     failures = []
@@ -454,8 +471,11 @@ def main():
     for key in sorted(baseline):
         if found[key] < baseline[key]:
             failures.append("STALE: delete it: %s (baseline %d, found %d)" % (key, baseline[key], found[key]))
-    if builders < FLOOR:
-        failures.append("CONTROL: only %d builders found, expected at least %d" % (builders, FLOOR))
+    if sheets < SHEET_FLOOR:
+        failures.append("CONTROL: only %d SheetDialog calls found, expected at least %d" % (sheets, SHEET_FLOOR))
+    left_out = sorted(set(java_files(src_dir)) - set(files))
+    if left_out:
+        failures.append("CONTROL: %d source file(s) not scanned: %s" % (len(left_out), ", ".join(left_out)))
     verbs = check_verbs(src_dir)
     if verbs:
         failures.append(verbs)
@@ -520,7 +540,7 @@ def builder_open_end(text, start, end):
 
 op, path = sys.argv[1], sys.argv[2]
 args = sys.argv[3:]
-text = load(path)
+text = "" if op == "every-file" else load(path)
 
 if op == "chain":               # chain FILE METHOD CODE: add CODE to the method's first builder
     start, end = method_region(text, args[0])
@@ -552,6 +572,20 @@ elif op == "member":            # member FILE CODE: add CODE before the class's 
     if at < 0:
         die("no closing brace")
     text = text[:at] + args[0] + "\n" + text[at:]
+elif op == "every-file":        # every-file DIR OLD NEW: replace every OLD in each *.java of DIR that holds it
+    import os
+    hit = 0
+    for name in sorted(os.listdir(path)):
+        if not name.endswith(".java"):
+            continue
+        f = os.path.join(path, name)
+        body = load(f)
+        if args[0] in body:
+            save(f, body.replace(args[0], args[1]))
+            hit += 1
+    if not hit:
+        die("%r is in no file" % args[0])
+    sys.exit(0)
 elif op == "cut":               # cut FILE START END: delete from START through the first END after it
     a = text.find(args[0])
     b = text.find(args[1], a) if a >= 0 else -1
@@ -568,12 +602,10 @@ FAILS=0
 APPLIED=yes
 OUT=
 T=$'\t'
-ACTIVITIES="ChooserActivity.java ProfileActivity.java PrivateDnsPromptActivity.java PrivateDnsWatch.java"
-CONSTANTS="PresetPicker.java PrivateDnsDowngrade.java WalletRepairCopy.java PlayChoice.java BuildWarningNotice.java GateHelpHome.java"
 PS="ProfileActivity.java"
 # THE FIXTURE ANCHOR. Each popups slice moves a real builder to the sheet. A mutant that edits a product method then
-# breaks. So the mutants edit popupRulesAnchor, which no product method carries. fresh() plants it and its baseline line
-# in every copy. The scan of the real tree never sees it.
+# breaks. So the mutants edit popupRulesAnchor, which no product method carries. fresh() plants it and its two baseline
+# lines (its R0 builder and its R2 title) in every copy. The scan of the real tree never sees it.
 SIGNOUT="popupRulesAnchor"
 ANCHOR='    private void popupRulesAnchor() {
         new android.app.AlertDialog.Builder(this)
@@ -591,13 +623,13 @@ fresh() {
   APPLIED=yes
   rm -rf "$C"
   mkdir -p "$C" || { bad "cannot make the copy"; APPLIED=no; return; }
-  for f in $ACTIVITIES $CONSTANTS; do
-    cp "$TREE_SRC/$f" "$C/$f" || { bad "cannot copy $f"; APPLIED=no; }
+  for f in "$TREE_SRC"/*.java; do
+    cp "$f" "$C/" || { bad "cannot copy $f"; APPLIED=no; }
   done
   cp "$TREE_BASELINE" "$C/baseline.txt" || { bad "cannot copy the baseline"; APPLIED=no; }
   cp "$W/scan.py" "$C/scan.py" || { bad "cannot copy the scanner"; APPLIED=no; }
   edit member "$C/$PS" "$ANCHOR"
-  printf '%s\n' "$PS$T$SIGNOUT${T}R2${T}Anchor & more${T}1" >> "$C/baseline.txt"
+  printf '%s\n' "$PS$T$SIGNOUT${T}R0${T}AlertDialog.Builder${T}1" "$PS$T$SIGNOUT${T}R2${T}Anchor & more${T}1" >> "$C/baseline.txt"
 }
 
 edit() {
@@ -669,9 +701,9 @@ fresh; edit chain "$C/$PS" "$SIGNOUT" '// "OK & more"'
 edit once "$C/scan.py" 'text = strip_comments(raw)' 'text = raw'
 convict M6 1 "NEW: $PS$T$SIGNOUT${T}R2${T}OK & more"
 
-fresh
-for f in $ACTIVITIES; do edit all "$C/$f" 'AlertDialog.Builder(' 'AlertDialog.Bilder('; done
-convict M7 1 "CONTROL: only 0 builders found, expected at least 5"
+# NWP-20261211-22: the floor is SheetDialog calls, since no builder may remain. A copy that read no source has none.
+fresh; edit every-file "$C" 'SheetDialog.' 'SheetDialogX.'
+convict M7 1 "CONTROL: only 0 SheetDialog calls found, expected at least 20"
 
 # A label from a GateHelpHome constant is resolved, as the gate Help page's Back label is.
 fresh; edit member "$C/GateHelpHome.java" 'static final String M8_LABEL = "Cancel";'
@@ -683,12 +715,14 @@ fresh; edit in-method "$C/$PS" "$SIGNOUT" '.show();' '.show();
         b.setPositiveButton("OK", null).setNegativeButton("Cancel", null);
         b.show();'
 printf '%s\n' "$PS$T$SIGNOUT${T}R1${T}OK${T}1" "$PS$T$SIGNOUT${T}R1${T}Cancel${T}1" >> "$C/baseline.txt"
+edit once "$C/baseline.txt" "$PS$T$SIGNOUT${T}R0${T}AlertDialog.Builder${T}1" "$PS$T$SIGNOUT${T}R0${T}AlertDialog.Builder${T}2"
 edit once "$C/scan.py" 'declarations = [m for m in VARIABLE.finditer(mask)]' 'declarations = []'
 convict M9 1 "STALE: delete it: $PS$T$SIGNOUT${T}R1${T}OK (baseline 1, found 0)" \
              "STALE: delete it: $PS$T$SIGNOUT${T}R1${T}Cancel (baseline 1, found 0)"
 
 fresh; edit in-method "$C/$PS" "$SIGNOUT" '.setPositiveButton("Go on", null)' '.setPositiveButton("Go on", (d, w) -> new android.app.AlertDialog.Builder(this).setNegativeButton("Cancel", null).show())'
 printf '%s\n' "$PS$T$SIGNOUT${T}R1${T}Cancel${T}1" >> "$C/baseline.txt"
+edit once "$C/baseline.txt" "$PS$T$SIGNOUT${T}R0${T}AlertDialog.Builder${T}1" "$PS$T$SIGNOUT${T}R0${T}AlertDialog.Builder${T}2"
 edit once "$C/scan.py" 'return inside[:1]' 'return inside'
 convict M10 1 "NEW: $PS$T$SIGNOUT${T}R1${T}Cancel (baseline 1, found 2)"
 
@@ -758,14 +792,32 @@ printf '%s\n' "$PS$T$SIGNOUT${T}R3${T}Delete\nall${T}1" >> "$C/baseline.txt"
 edit once "$C/scan.py" 'rule, key_text(label)))' 'rule, label))'
 convict M28-raw-line-break-in-key 1 "STALE: delete it: $PS$T$SIGNOUT${T}R3${T}Delete\nall (baseline 1, found 0)"
 
+# A clean builder is still an R0 breach; listed in the baseline, it passes and is counted.
 fresh; edit member "$C/$PS" 'void addedCleanBuilder() { new android.app.AlertDialog.Builder(this).setTitle("Added").setPositiveButton("Got it", null).show(); }'
-if accept P2-a-clean-builder-added; then
+printf '%s\n' "$PS${T}addedCleanBuilder${T}R0${T}AlertDialog.Builder${T}1" >> "$C/baseline.txt"
+if accept P2-a-listed-clean-builder-added; then
   [ "$(number_of "builders found")" -eq $((BUILDERS + 1)) ] || bad "P2: the printed builder count did not rise by one"
 fi
 
-fresh; edit cut "$C/PrivateDnsWatch.java" 'dialog = new AlertDialog.Builder(a)' '.show();'
-if accept P3-a-clean-builder-removed; then
-  [ "$(number_of "builders found")" -eq $((BUILDERS - 1)) ] || bad "P3: the printed builder count did not fall by one"
+# NWP-20261211-22: R0. A builder in any source file, not only the four activities the scan once read, is NEW.
+R0_PLANT='    void r0Plant() { new android.app.AlertDialog.Builder(null).setTitle("Planted").show(); }'
+fresh; edit member "$C/GateHelpHome.java" "$R0_PLANT"
+convict R0-a-a-builder-in-another-file 1 "NEW: GateHelpHome.java${T}r0Plant${T}R0${T}AlertDialog.Builder (baseline 0, found 1)"
+
+fresh; edit member "$C/GateHelpHome.java" "    // ${R0_PLANT# }"
+accept R0-b-a-builder-in-a-comment --lacks "R0${T}AlertDialog.Builder (baseline"
+
+fresh; edit member "$C/GateHelpHome.java" "$R0_PLANT"
+edit once "$C/scan.py" 'files = java_files(src_dir)' 'files = ["ChooserActivity.java", "ProfileActivity.java", "PrivateDnsPromptActivity.java", "PrivateDnsWatch.java"]'
+convict R0-c-the-scan-narrowed-to-four-files 1 "CONTROL: " "source file(s) not scanned: " "GateHelpHome.java"
+
+fresh; printf '%s\n' "GateHelpHome.java${T}noSuchMethod${T}R0${T}AlertDialog.Builder${T}1" >> "$C/baseline.txt"
+convict M29-an-R0-line-with-no-builder 1 "STALE: delete it: GateHelpHome.java${T}noSuchMethod${T}R0${T}AlertDialog.Builder (baseline 1, found 0)"
+
+# A control that must SURVIVE: one more sheet call and a comment naming a builder change nothing that the rules judge.
+fresh; edit member "$C/GateHelpHome.java" '    // new android.app.AlertDialog.Builder(this) was here; SheetDialog.confirm(ctx, m, null, null) is now.'
+if accept P10-a-benign-edit-survives --lacks "NEW" --lacks "STALE" --lacks "CONTROL"; then
+  [ "$(number_of "builders found")" -eq "$BUILDERS" ] || bad "P10: the printed builder count changed"
 fi
 
 fresh; edit chain "$C/$PS" "$SIGNOUT" '// "OK & more"'

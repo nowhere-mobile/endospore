@@ -253,8 +253,14 @@ pins() {
     echo "  PIN   P5 CHECKING does not say it is checking"; bad=1; }
   [ "$(count "$sc" 'if (unknown && !checking && !offline) status.setOnClickListener(v -> probeSession());')" = 1 ] || {
     echo "  PIN   P5 the retry tap is not withheld while CHECKING"; bad=1; }
-  [ "$(count "$sc" 'if (!offline && !local && !unknown) {')" = 1 ] || {
-    echo "  PIN   P5 the SEAL-DELTA read is not withheld while CHECKING or UNKNOWN"; bad=1; }
+  # NWP-20261213-02: the read is the Session tab's SAVE_ROW part, which SessionTab.parts gives only for a session that
+  # is not offline, LOCAL, CHECKING or UNKNOWN (pinned by core/chooser/test-session-tab-java.sh, P4 and P5).
+  [ "$(count "$sc" 'final SessionTab.Part[] parts = SessionTab.parts(sessionType, offline, us.avail);')" = 1 ] || {
+    echo "  PIN   P5 the Session tab's parts are not SessionTab.parts(sessionType, offline, us.avail)"; bad=1; }
+  i=$(idx "$sc" 'case SAVE_ROW: {'); j=$(idx "$sc" 'daemonLenReply("SEAL-DELTA\n"')
+  { [ "$i" -ge 0 ] && [ "$j" -gt "$i" ] && [ "$(count "$sc" 'SEAL-DELTA')" = 1 ] \
+      && [ "$(idx "${sc:$i}" 'case SAVE_TO_STORE:')" -gt "$((j - i))" ]; } || {
+    echo "  PIN   P5 the SEAL-DELTA read is not withheld while CHECKING or UNKNOWN (only in case SAVE_ROW)"; bad=1; }
   return "$bad"
 }
 

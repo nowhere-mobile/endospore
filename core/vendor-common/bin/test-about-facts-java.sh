@@ -85,18 +85,28 @@ source_check() {
   n=$(printf '%s\n' "$about" | grep -cE 'new Thread|daemonCmd|DaemonSocket')
   [ "$n" -eq 0 ] || { echo "  FAIL  the page makes a daemon call or starts a thread; its reads are synchronous" >&2; bad=1; }
 
-  about_t=$(printf '%s\n' "$settings" | awk '/settingsRow\(AboutFacts\.TITLE,/ { print NR; exit }')
-  back_t=$(printf '%s\n' "$settings" | awk '/TextView back = new TextView\(this\);/ { print NR; exit }')
+  # NWP-20261211-15: About is its own card, the last card of Gate settings, below Connection and Software update and
+  # above the edition mark at the foot. (Superseded by NWP-20261122-22: "above the edition mark at the foot" -- there
+  # is no edition mark; About is the last thing on the screen: nothing is added to ll after it, and the screen holds
+  # no SporeView and no brand() wordmark.)
+  about_t=$(printf '%s\n' "$settings" | awk '/gsRow\(0, 0, AboutFacts\.TITLE,/ { print NR; exit }')
+  back_t=$(printf '%s\n' "$settings" | awk '/sv\.addView\(ll\);/ { print NR; exit }')
+  if [ -n "$about_t" ]; then
+    n=$(printf '%s\n' "$settings" | sed -e 's#//.*$##' | awk -v a="$about_t" 'NR > a && /(^|[^.A-Za-z])ll\.addView\(/ { c++ } END { print c + 0 }')
+    [ "$n" -eq 0 ] || { echo "  FAIL  Settings adds $n view(s) to the screen below About" >&2; bad=1; }
+  fi
+  n=$(printf '%s\n' "$settings" | sed -e 's#//.*$##' | grep -cE 'SporeView|brand\(\)')
+  [ "$n" -eq 0 ] || { echo "  FAIL  Settings draws the edition mark again ($n line(s))" >&2; bad=1; }
   if [ -z "$about_t" ]; then
     echo "  FAIL  Settings has no About row" >&2; bad=1
   else
     n=$(printf '%s\n' "$settings" | awk -v s="$about_t" 'NR >= s && NR <= s + 2 && /setContentView\(buildAboutScreen\(\)\)/ { c++ } END { print c + 0 }')
     [ "$n" -eq 1 ] || { echo "  FAIL  the About row does not open buildAboutScreen" >&2; bad=1; }
-    last_t=$(printf '%s\n' "$settings" | awk -v a="$about_t" 'NR != a && /ll\.addView\(/ && !/ll\.addView\(back,/ { n = NR } END { print n + 0 }')
+    last_t=$(printf '%s\n' "$settings" | awk -v a="$about_t" 'NR != a && /(connCard|swCard|aboutCard|cards)\.addView\(/ && !/cards\.addView\(aboutCard,/ { n = NR } END { print n + 0 }')
     { [ -n "$back_t" ] && [ "$last_t" -lt "$about_t" ] && [ "$about_t" -lt "$back_t" ]; } \
-      || { echo "  FAIL  the About row is not the last row above Back" >&2; bad=1; }
+      || { echo "  FAIL  the About row is not the last row on the screen" >&2; bad=1; }
   fi
-  row_n=$(printf '%s\n' "$settings" | grep -cF 'settingsRow(AboutFacts.TITLE, "Verified boot, bootloader lock, build and patch level",')
+  row_n=$(printf '%s\n' "$settings" | grep -cF 'gsRow(0, 0, AboutFacts.TITLE, gsSub("Verified boot, bootloader lock, build and patch level"),')
   [ "$row_n" -eq 1 ] || { echo "  FAIL  the About row's subtitle is not \"Verified boot, bootloader lock, build and patch level\"" >&2; bad=1; }
   title_n=$(printf '%s\n' "$about" | grep -cF 'ownerColumn(AboutFacts.TITLE)')
   [ "$title_n" -eq 1 ] || { echo "  FAIL  the About page's title is not ownerColumn(AboutFacts.TITLE)" >&2; bad=1; }
@@ -142,11 +152,13 @@ mut "A2 the unknown arm echoes the raw value" 's/default:\n(\s+)return NOT_REPOR
 mut "A3 the lower-casing dropped" 's/\.toLowerCase\(Locale\.ROOT\)//' || fails=$((fails+1))
 mut "A4 0 mapped to Locked" 's/t\.equals\("0"\)\) return "Unlocked"/t.equals("0")) return "Locked"/' || fails=$((fails+1))
 mutsrc "A5 CANNOT_PROVE not shown on the page" 's/setText\(AboutFacts\.CANNOT_PROVE\)/setText("")/' || fails=$((fails+1))
-mutsrc "A6 the Settings row removed" 's/ll\.addView\(settingsRow\(AboutFacts\.TITLE.*?\n.*?\n//' || fails=$((fails+1))
+mutsrc "A6 the Settings row removed" 's/aboutCard\.addView\(gsRow\(0, 0, AboutFacts\.TITLE.*?\n.*?\n//' || fails=$((fails+1))
 mutsrc "A7 verifiedbootstate read from a different key" 's/sysProp\("ro\.boot\.verifiedbootstate"/sysProp("ro.boot.vbmeta.device_state"/' || fails=$((fails+1))
-mutsrc "A8 the About row moved back to right after Wi-Fi" 'my $blk; s/(        LinearLayout\.LayoutParams alp = [^\n]*\n        alp\.topMargin = dp\(22\);\n        ll\.addView\(settingsRow\(AboutFacts\.TITLE[^\n]*\n[^\n]*\n)\n?/$blk = $1; ""/e; die "A8: About block not found" unless defined $blk; s/(        ll\.addView\(settingsRow\("Wi-Fi"[^\n]*\n[^\n]*\n)/$1 . $blk/e' || fails=$((fails+1))
+mutsrc "A8 the About row moved back to right after Wi-Fi" 'my $blk; s/(        aboutCard\.addView\(gsRow\(0, 0, AboutFacts\.TITLE[^\n]*\n[^\n]*\n)/$blk = $1; ""/e; die "A8: About block not found" unless defined $blk; s/(        connCard\.addView\(gsRow\(R\.drawable\.ic_gate_wifi[^\n]*\n[^\n]*\n)/$1 . $blk/e' || fails=$((fails+1))
 mut "A9 TITLE back to About this phone" 's/TITLE = "About";/TITLE = "About this phone";/' || fails=$((fails+1))
-mutsrc "A10 the row names a literal About this phone" 's/settingsRow\(AboutFacts\.TITLE,/settingsRow("About this phone",/' || fails=$((fails+1))
+mutsrc "A10 the row names a literal About this phone" 's/gsRow\(0, 0, AboutFacts\.TITLE,/gsRow(0, 0, "About this phone",/' || fails=$((fails+1))
 mutsrc "A11 the page title a literal" 's/ownerColumn\(AboutFacts\.TITLE\)/ownerColumn("About")/' || fails=$((fails+1))
 mutsrc "A12 the row's subtitle changed" 's/"Verified boot, bootloader lock, build and patch level"/"Verified boot, bootloader lock, build and patch"/' || fails=$((fails+1))
+mutsrc "A13 the edition mark back below About" 's/(\n(\s*)doCheck\.run\(\); \/\/ auto-check on open)/\n$2TextView mark = new TextView(this);\n$2mark.setText(brand());\n$2ll.addView(mark);$1/' || fails=$((fails+1))
+mutsrc "A14 the spore back below About, in a row of its own" 's/(\n(\s*)doCheck\.run\(\); \/\/ auto-check on open)/\n$2cards.addView(new SporeView(this));$1/' || fails=$((fails+1))
 [ "$fails" -eq 0 ] && echo "== all mutations convicted" || { echo "== $fails mutation(s) not convicted"; exit 1; }

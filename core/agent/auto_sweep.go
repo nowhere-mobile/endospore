@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -43,6 +45,9 @@ var (
 	// while a hand-started one runs (device-seen on lynx 2026-10-05, six seconds apart); the two share one queue,
 	// so whichever ends first must not release the hold the other still needs. Guarded by pendingReapMu.
 	autoSweepRuns int
+	// autoSweepLandedAtStart is mediad's landed counter (mediaLandedCount) when the live hold began, for the
+	// "auto sweep media:" lines (NWP-20261211-13). Guarded by pendingReapMu.
+	autoSweepLandedAtStart int
 )
 
 // autoSweepWallNow is the clock the "ended after" line reads: wall time (Round(0) drops the monotonic reading), so a
@@ -144,17 +149,45 @@ func handleGetSweep(conn net.Conn) {
 	fmt.Fprint(conn, "NONE\n")
 }
 
+// mediaLandedCount is mediad's landed counter (media.landed under dest, raised once per background run that made
+// files local; mediad's start removes the file, so a restarted mediad counts from 1 again). Absent, unreadable, not
+// a number or negative is 0. NWP-20261211-13.
+func mediaLandedCount(dest string) int {
+	b, err := os.ReadFile(filepath.Join(dest, mediaLandedFile))
+	if err != nil {
+		return 0
+	}
+	n, err := strconv.Atoi(strings.TrimSpace(string(b)))
+	if err != nil || n < 0 {
+		return 0
+	}
+	return n
+}
+
 // handleAutoSweep is "AUTO-SWEEP\n1\n" (the sweep starts) or "AUTO-SWEEP\n0\n" (it ended). The end of the last
 // running sweep also logs its per-outcome count (NWP-20261113-16) and resets it.
-func handleAutoSweep(conn net.Conn, r *bufio.Reader) {
+//
+// NWP-20261211-13 (the backlog row "On 0.5.58 the sign-in Gallery scan reads thousands of not-yet-local files during
+// the Auto sweep, and each read fetches from the store"): the gate rescans the Gallery when mediad's landed counter
+// changes, and NOWHERE-1936 holds that rescan only while GET-SWEEP reports LIVE. A landing that comes BEFORE this
+// lease starts is scanned at once, and the gate logs that to logcat only, which a user-build report does not carry.
+// So a fresh hold logs `auto sweep media: before=<n>` (the counter at the lease start) and the last end logs
+// `before=<n> during=<m>`: before>0 means the gate's rescan was asked before the sweep began; during>0 means it was
+// held and ran at the sweep's end or at the 60-minute cap. ` restarted` marks an end count below the start (mediad
+// began counting again). It is detected only then: a restarted counter that climbs past the start reads as a smaller
+// during, an undercount. Counts only, never a path, a package or a profile. dest is $NOWHERE_STATE.
+func handleAutoSweep(conn net.Conn, r *bufio.Reader, dest string) {
 	l, _ := r.ReadString('\n')
 	now := time.Now()
 	switch strings.TrimSpace(l) {
 	case "1":
+		landed := mediaLandedCount(dest) // read outside the lock
+		fresh := false
 		pendingReapMu.Lock()
 		if autoSweepUntil.IsZero() || !now.Before(autoSweepUntil) {
 			// A fresh hold. A lapsed lease also drops any count it carried: those sweeps' processes are gone.
 			autoSweepBegan, autoSweepRuns = now, 0
+			autoSweepLandedAtStart, fresh = landed, true // NWP-20261211-13: a joining sweep keeps the first count
 			// NWP-20261127-05: the wall start, set only at a fresh hold; a joining sweep does not move it.
 			autoSweepBeganWall = autoSweepWallNow()
 			autoSweepOutcomeCounts = [len(autoSweepOutcomeTokens)]int{} // NWP-20261113-16: a fresh tally too
@@ -172,6 +205,9 @@ func handleAutoSweep(conn net.Conn, r *bufio.Reader) {
 		pendingReapMu.Unlock()
 		fmt.Fprintf(os.Stderr, "[logind] auto sweep started (%d running): periodic seals held for up to %s (NWP-20261005-01)\n",
 			runs, capText)
+		if fresh {
+			fmt.Fprintf(os.Stderr, "[logind] auto sweep media: before=%d (NWP-20261211-13)\n", landed)
+		}
 		fmt.Fprint(conn, "OK\n")
 	case "0":
 		pendingReapMu.Lock()
@@ -181,6 +217,9 @@ func handleAutoSweep(conn net.Conn, r *bufio.Reader) {
 		runs := autoSweepRuns
 		var held time.Duration
 		var outcomes string
+		// NWP-20261211-13: only the last end of a live hold logs media, under the same guard as the held time, so a
+		// late END after resetOdWindow logs no media line.
+		mediaEnd, mediaStart := runs == 0 && !autoSweepBegan.IsZero(), autoSweepLandedAtStart
 		if runs == 0 {
 			outcomes = autoSweepOutcomesLocked() // NWP-20261113-16
 			// NWP-20261127-05: wall time from the first start of the hold, so a suspended stretch counts. Read only
@@ -194,6 +233,7 @@ func handleAutoSweep(conn net.Conn, r *bufio.Reader) {
 			}
 			noteHoldEndLocked(now) // NWP-20261011-01: the hold episode's end, for the shared anchor (od_window.go)
 			autoSweepUntil, autoSweepBegan, autoSweepBeganWall = time.Time{}, time.Time{}, time.Time{}
+			autoSweepLandedAtStart = 0
 		}
 		pendingReapMu.Unlock()
 		if runs > 0 {
@@ -201,6 +241,15 @@ func handleAutoSweep(conn net.Conn, r *bufio.Reader) {
 		} else {
 			fmt.Fprintf(os.Stderr, "[logind] auto sweep ended after %ds: periodic seals resume\n", int(held.Seconds()))
 			fmt.Fprintf(os.Stderr, "[logind] auto sweep outcomes: %s\n", outcomes)
+		}
+		if mediaEnd {
+			end, restarted := mediaLandedCount(dest), "" // read outside the lock
+			during := end - mediaStart
+			if end < mediaStart {
+				during, restarted = end, " restarted" // mediad began counting again
+			}
+			fmt.Fprintf(os.Stderr, "[logind] auto sweep media: before=%d during=%d%s (NWP-20261211-13)\n",
+				mediaStart, during, restarted)
 		}
 		fmt.Fprint(conn, "OK\n")
 	default:

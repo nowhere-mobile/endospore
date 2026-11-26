@@ -12,7 +12,8 @@
 #
 # This suite EXECUTES the real extracted od_watched, cutoff_prog and odrestore arm under every shell found (the
 # device's is mksh). A PATH stub `du` prints the size held in a file and counts its calls; the copy stubs move in
-# lockstep with that count (never with sleeps), so no assertion depends on how many polls land in a stretch of time:
+# lockstep with that count (never with sleeps), and a `sleep` stub holds od_watched's poll until the copy waits on its
+# next read (NWP-20261212-01), so no assertion depends on how many polls land in a stretch of time:
 #   G1 GROWTH: the copy raises the size after each of 3 du reads -> at least 3 progress lines after the volume's first
 #   G2 NO GROWTH: the size stays the same for 3 du reads -> no line after the first
 #   G3 FAILURE: the copy fails with one error line -> `cp FAILED -- hold KEPT` with the same error-count text
@@ -107,7 +108,7 @@ suite() {  # suite <roamd.sh> [quiet] -> 0 all ok, 1 a case failed, 2 the harnes
     R=$(mktemp -d -p "$W") || exit 2
     mkdir -p "$R/sim" "$R/bin" "$R/state" "$R/data/system" "$R/data/nowhere" "$R/data/user/$UID_" \
              "$R/data/user_de/$UID_" "$R/data/media/$UID_/Android/data" "$R/data/media/$UID_/Android/obb"
-    : > "$R/sim/owners"; : > "$R/sim/ducalls"; echo 100 > "$R/sim/size"
+    : > "$R/sim/owners"; : > "$R/sim/ducalls"; : > "$R/sim/polls"; echo 100 > "$R/sim/size"
     echo "$PKG $APPID 0 /data/user/0/$PKG default:targetSdkVersion=34 none 0 1 1234" > "$R/data/system/packages.list"
     # du: print the size first, THEN count the call, so a copy stub that waits on the count changes the size only
     # after this read is done.
@@ -163,15 +164,31 @@ reown_restored() { :; }
 od_relabel() { :; }
 od_label_watched() { reown_restored "$2"; od_relabel "$1" "$2"; }
 stat() { awk -v p="$3" '$1 == p {print $2; f=1} END{exit !f}' "$ROOT/sim/owners"; }
-# wait_du <n>: wait until du has been called n times; 60 s safety exit marks the case and fails the copy
+# sleep (NWP-20261212-01): od_watched's `sleep 1` between polls, in lockstep. It returns when the copy waits on a du
+# call that has not happened yet (sim/want above the count), so every size read comes after the copy's growth for the
+# read before it, or when the copy ($!, od_watched's background job) has ended. Each return is counted in sim/polls.
+# With the real one-second sleep, one suite took 68 s per shell and the CI step took 61 min on the farm.
+sleep() {
+  local c w
+  while kill -0 "$!" 2>/dev/null; do
+    c=$(grep -c . "$ROOT/sim/ducalls"); w=$(cat "$ROOT/sim/want" 2>/dev/null)
+    [ "${w:-0}" -gt "$c" ] && break
+    command sleep 0.01
+  done
+  echo x >> "$ROOT/sim/polls"
+}
+# wait_du <n>: wait until du has been called n times. Either safety exit marks the case and fails the copy: the
+# watcher polled 20 times and du never reached n (a watcher that skips its read), or 10 s passed (a hung watcher).
 wait_du() {
-  local i=0 c
+  local i=0 c p0
+  echo "$1" > "$ROOT/sim/want"
+  p0=$(grep -c . "$ROOT/sim/polls")
   while :; do
     c=$(grep -c . "$ROOT/sim/ducalls")
     [ "$c" -ge "$1" ] && return 0
     i=$((i+1))
-    [ "$i" -le 600 ] || { : > "$ROOT/sim/timeout"; return 1; }
-    sleep 0.1
+    [ "$i" -le 500 ] && [ $(( $(grep -c . "$ROOT/sim/polls") - p0 )) -le 20 ] || { : > "$ROOT/sim/timeout"; return 1; }
+    command sleep 0.02
   done
 }
 raise() { echo $(( $(cat "$ROOT/sim/size") + 100 )) > "$ROOT/sim/size"; }

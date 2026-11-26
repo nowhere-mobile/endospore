@@ -16,7 +16,7 @@ import android.widget.TextView;
 
 /**
  * The gate's Help combo screen (NWP-20261130-11; chosen by Chester on 2026-11-06, "Go with combo", NWP-20261105-27): a
- * hero card of the whole loop with "Watch the 3 steps", a three-step intro with Skip on every step, the topic tiles and
+ * hero card of the whole loop with "Watch the 3 steps", a three-step intro with Skip on every step but the last (NWP-20261122-22), the topic tiles and
  * the "Forgot your passphrase?" card. The words are GateHelpHome's, the colours GatePalette's. Each tile and the Forgot
  * card opens its topic in place, under its row, as step cards (GateHelpTopic, NWP-20261208-26); a second tap closes it.
  *
@@ -163,7 +163,8 @@ final class GateHelpScreen {
         return scroll(c, r, ll);
     }
 
-    /** Intro step i: a picture, a title, two lines, the dots, Next (Done on the last) and Skip. */
+    /** Intro step i: a picture, a title, two lines, the dots, Next (Done on the last) and, but on the last
+     *  step, Skip (GateHelpHome.skipShown, NWP-20261122-22). */
     static View intro(Context c, GatePalette p, int step, Nav nav) {
         GateHelpArt.Roles r = GateHelpArt.of(p);
         LinearLayout ll = page(c, r);
@@ -196,14 +197,16 @@ final class GateHelpScreen {
         nlp.topMargin = dp(c, 24);
         ll.addView(next, nlp);
 
-        TextView skip = text(c, GateHelpHome.SKIP, r.accent, 14, true);
-        int sp = dp(c, 16);
-        skip.setPadding(sp, sp, sp, sp);
-        skip.setContentDescription(GateHelpHome.SKIP_DESCRIPTION);
-        skip.setOnClickListener(v -> nav.show(home(c, p, nav)));
-        LinearLayout.LayoutParams slp = wide();
-        slp.topMargin = dp(c, 8);
-        ll.addView(skip, slp);
+        if (GateHelpHome.skipShown(step)) { // NWP-20261122-22: the last step's Done already goes to Help home
+            TextView skip = text(c, GateHelpHome.SKIP, r.accent, 14, true);
+            int sp = dp(c, 16);
+            skip.setPadding(sp, sp, sp, sp);
+            skip.setContentDescription(GateHelpHome.SKIP_DESCRIPTION);
+            skip.setOnClickListener(v -> nav.show(home(c, p, nav)));
+            LinearLayout.LayoutParams slp = wide();
+            slp.topMargin = dp(c, 8);
+            ll.addView(skip, slp);
+        }
         return scroll(c, r, ll);
     }
 

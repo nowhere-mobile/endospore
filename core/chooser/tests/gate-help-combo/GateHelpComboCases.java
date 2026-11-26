@@ -320,10 +320,21 @@ public final class GateHelpComboCases {
                     check("T4", GateHelpHome.tileBody(i) != null, "tile " + i + " has no body");
                 }
             }
+            // NWP-20261122-22: tile 4 points at the Owner topic instead of repeating its SIM lines step ("SIM lines" was
+            // this check's word for it), tile 1 names the Apps tab, and tile 2 does not repeat the intro's Saving line.
             check("T4", GateHelpHome.tileBody(1) != null && GateHelpHome.tileBody(1).contains("Your apps")
                     && GateHelpHome.tileBody(2) != null && GateHelpHome.tileBody(2).contains("Back up now")
-                    && GateHelpHome.tileBody(4) != null && GateHelpHome.tileBody(4).contains("SIM lines"),
+                    && GateHelpHome.tileBody(4) != null && GateHelpHome.tileBody(4).contains("Lines & calls"),
                     "a short page has another tile's body");
+            check("T4", GateHelpHome.tileBody(1) != null && GateHelpHome.tileBody(1).contains("the Apps tab in Profile")
+                    && !GateHelpHome.tileBody(1).contains("Profile › Settings"),
+                    "tile 1 does not send Your apps to the Apps tab: " + GateHelpHome.tileBody(1));
+            check("T4", GateHelpHome.tileBody(2) != null && GateHelpHome.tileBody(2).contains("Profile › Data")
+                    && !GateHelpHome.tileBody(2).contains(GateHelpHome.INTRO[1][1]),
+                    "tile 2 repeats the intro's Saving line or does not name Profile › Data: " + GateHelpHome.tileBody(2));
+            check("T4", GateHelpHome.tileBody(4) != null && GateHelpHome.tileBody(4).contains("The Owner topic says how.")
+                    && !GateHelpHome.tileBody(4).contains("SIM lines"),
+                    "tile 4 repeats the Owner page's SIM lines step instead of pointing at it: " + GateHelpHome.tileBody(4));
             for (int bad : new int[] { -1, 6 }) {
                 boolean threw = false;
                 try {
@@ -388,9 +399,15 @@ public final class GateHelpComboCases {
                 View dotsV = byDescription(t.get(0), GateHelpHome.dotsDescription(i));
                 int dots = t.indexOf(dotsV), next = indexOfText(t, GateHelpHome.nextLabel(i));
                 int skip = indexOfText(t, GateHelpHome.SKIP);
-                check("T7", a >= 0 && a < title && title < l1 && l1 < l2 && l2 < dots && dots < next && next < skip,
+                // NWP-20261122-22: no Skip on the last step, whose Done already goes to Help home.
+                boolean last = i == GateHelpHome.INTRO.length - 1;
+                check("T7", a >= 0 && a < title && title < l1 && l1 < l2 && l2 < dots && dots < next
+                                && (last ? skip == -1 : next < skip),
                         "step " + i + ": art " + a + ", title " + title + ", lines " + l1 + " " + l2 + ", dots " + dots
-                                + ", next " + next + ", skip " + skip + ": want that order, all present");
+                                + ", next " + next + ", skip " + skip + ": want that order, all present"
+                                + (last ? " but Skip, absent on the last step" : ""));
+                check("T7", (skip >= 0) == GateHelpHome.skipShown(i), "step " + i + ": Skip shown " + (skip >= 0)
+                        + ", skipShown " + GateHelpHome.skipShown(i));
                 check("T7", art(t) != null && art(t).kind == GateHelpHome.INTRO_ART[i], "step " + i + " has the wrong art");
             }
             check("T7", GateHelpHome.INTRO[0][0].equals("Your profile on any phone")
@@ -407,8 +424,12 @@ public final class GateHelpComboCases {
                 check("T8", holdsText(nav.shown, want), "Next on step " + i + " does not reach \"" + want + "\"");
                 nav.shown = null;
                 View skip = byText(v, GateHelpHome.SKIP);
-                check("T8", skip != null && skip.performClick() && holdsText(nav.shown, GateHelpHome.HERO_TITLE),
-                        "Skip on step " + i + " does not reach the home screen");
+                if (i < 2) {
+                    check("T8", skip != null && skip.performClick() && holdsText(nav.shown, GateHelpHome.HERO_TITLE),
+                            "Skip on step " + i + " does not reach the home screen");
+                } else { // NWP-20261122-22: Done is the last step's one way to Help home
+                    check("T8", skip == null, "the last step still shows Skip beside Done");
+                }
                 for (GatePalette p : new GatePalette[] { GatePalette.DARK, GatePalette.LIGHT }) {
                     View root = GateHelpScreen.intro(C, p, i, new RecNav());
                     ViewGroup dots = (ViewGroup) byDescription(root, GateHelpHome.dotsDescription(i));
@@ -570,7 +591,12 @@ public final class GateHelpComboCases {
     private static void labels() {
         run("T14", () -> {
             for (GatePalette p : new GatePalette[] { GatePalette.DARK, GatePalette.LIGHT }) {
-                for (View root : trees(p)) {
+                List<View> roots = trees(p);
+                for (int ri = 0; ri < roots.size(); ri++) {
+                    View root = roots.get(ri);
+                    // NWP-20261122-22: the last intro step (trees' entry INTRO.length) has Done and no Skip; every
+                    // other screen has at least two controls.
+                    int min = ri == GateHelpHome.INTRO.length ? 1 : 2;
                     Set<String> seen = new HashSet<>();
                     int clickable = 0;
                     for (View v : walk(root)) {
@@ -583,7 +609,7 @@ public final class GateHelpComboCases {
                         if (v instanceof GateHelpArtView) check("T14", !d.trim().isEmpty(), "an art view has no description");
                         if (!d.isEmpty()) check("T14", seen.add(d), "the description \"" + d + "\" is on two views");
                     }
-                    check("T14", clickable >= 2, "a screen has " + clickable + " controls");
+                    check("T14", clickable >= min, "screen " + ri + " has " + clickable + " controls, want " + min);
                 }
             }
             View home = GateHelpScreen.home(C, GatePalette.DARK, new RecNav());
@@ -764,7 +790,7 @@ public final class GateHelpComboCases {
                         name + ": Back on the first card leaves the chevron turned");
             }
             // Page 3's first step keeps its "Profile › " prefix: the gate's cards never run HelpCards.text.
-            String lock = "Profile › Lock — keep on this device: lock the phone and keep your session on it.";
+            String lock = "Profile › Lock: lock the phone and keep your session on it.";
             View home = GateHelpScreen.home(C, GatePalette.DARK, new RecNav());
             control(home, 3).performClick();
             check("T18", lock.equals(cardText(body(home, 3))), "tile 3's first card is \"" + cardText(body(home, 3)) + "\"");

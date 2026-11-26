@@ -134,6 +134,9 @@ public class UnarchiveService extends Service {
      *  sweep does not fetch them again. RAM only, in this session's chooser process; never written to disk. A process
      *  restart forgets it: the cost is one more download, refused again before the install. */
     static final java.util.Set<String> OLDER_COPY = java.util.concurrent.ConcurrentHashMap.newKeySet();
+    /** NWP-20261120-44: the last installApks call's PackageInstaller status message, null when it had none. Read by
+     *  materializeLocked right after its own installApks call, both under MAT_LOCK. */
+    private volatile String lastInstallMsg;
     /** NWP-20261130-07 (h50 #3): the app whose Play page opens once an archived Play Store is back (openPlayPage set it,
      *  launchApp takes it). A market:// intent cannot reach an archived Play Store. RAM only. */
     static final java.util.concurrent.atomic.AtomicReference<String> PLAY_PAGE_AFTER =
@@ -524,6 +527,7 @@ public class UnarchiveService extends Service {
                 applyRoster(nb, t, null);
             }
             applyHoldActions(nb);
+            applyReopen(nb);
             startForeground(FG_ID, nb.build(), ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
         } catch (Throwable t) {
             android.util.Log.w("NowhereChooser", "startForeground unarchive", t);
@@ -693,6 +697,7 @@ public class UnarchiveService extends Service {
             }
             applyRoster(b, title, bytes);
             applyHoldActions(b);
+            applyReopen(b);
             nm.notify(FG_ID, b.build());
         } catch (Throwable ignore) {}
     }
@@ -753,6 +758,22 @@ public class UnarchiveService extends Service {
         } catch (Throwable t) { android.util.Log.w("NowhereChooser", "#130 sweep: hold actions", t); }
     }
 
+    /** NWP-20261211-20 (Chester, 2026-11-20): a tap on the progress notification brings the Auto sweep's card back
+     *  after Got it closed it. Only while a card sweep is current (LandingLine.Sweep.current(): begun, waiting or
+     *  paused, not ended). The intent carries no sweep id and no rows: the card reads the record at the tap, so a
+     *  notification posted earlier never reopens a stale card. notify() replaces the notification wholesale, so all four
+     *  FG_ID writers call this, beside applyHoldActions. LandingNoticeActivity is not exported; this PendingIntent is the
+     *  chooser's own. A throw is logged and never blocks the post. */
+    private void applyReopen(Notification.Builder b) {
+        try {
+            if (LandingLine.Sweep.current() == 0) return;
+            b.setContentIntent(android.app.PendingIntent.getActivity(this, LandingLine.REOPEN_REQUEST,
+                    new Intent(this, LandingNoticeActivity.class).putExtra(LandingNoticeActivity.EXTRA_REOPEN, true)
+                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                    android.app.PendingIntent.FLAG_IMMUTABLE | android.app.PendingIntent.FLAG_UPDATE_CURRENT));
+        } catch (Throwable t) { android.util.Log.w("NowhereChooser", "#130 sweep: the card reopen intent was not set"); }
+    }
+
     /** #84 (DIA-20260813-15): DURING a member -- a determinate bar + byte text from the daemon's streamed
      *  "PROG" frames (restoreAppCode's per-chunk writeProg, real bytes). The title keeps the member's
      *  "(n of m)" position; the bar and "12 MB of 402 MB" line are exactly where THIS app's download is. */
@@ -778,6 +799,7 @@ public class UnarchiveService extends Service {
                     .setProgress(max, cur, false);
             applyRoster(b, t, bytes);
             applyHoldActions(b);
+            applyReopen(b);
             nm.notify(FG_ID, b.build());
         } catch (Throwable ignore) {}
     }
@@ -808,6 +830,7 @@ public class UnarchiveService extends Service {
             // No honest number exists for a PM commit, so no body line -- the beat is named in the title.
             applyRoster(b, t, null);
             applyHoldActions(b);
+            applyReopen(b);
             nm.notify(FG_ID, b.build());
         } catch (Throwable ignore) {}
     }
@@ -2205,6 +2228,18 @@ public class UnarchiveService extends Service {
                 step(SweepStall.INSTALL); // NWP-20261203-03
                 updateNoticePhase("Installing"); // -16: the bytes are done; name the commit beat instead of sitting full
                 ok = installApks(pkg, apks);
+                // NWP-20261120-44: a stored set whose APKs come from two versions is refused by PackageInstaller
+                // ("version code <a> inconsistent with <b>"), and the base.apk check above cannot see it when the base
+                // is current. It is an older copy in every way that matters: the same set is refused at every fetch,
+                // and Play installs a whole current one. So it ends as one, on a tap too.
+                if (!ok && OlderCopy.mixedSet(lastInstallMsg)) {
+                    android.util.Log.i("NowhereChooser", "materialise of " + pkg + " refused: the stored APKs mix two "
+                            + "versions -- older stored copy -- not fetched again this session (NWP-20261120-44)");
+                    OLDER_COPY.add(pkg);
+                    rmTree(dir);
+                    matEnd = SweepOutcome.OLDER_COPY;
+                    return false;
+                }
             }
             // NWP-20261113-17: the sealed copy (or a tap's catalog update) that installed is `installed`. A throw in the
             // restore beat below still ends the call as `error`, in the catch.
@@ -2566,6 +2601,7 @@ public class UnarchiveService extends Service {
      *  Registers the status receiver on the Service Context (a full Context) -- a BroadcastReceiver's own
      *  ReceiverRestrictedContext would throw ReceiverCallNotAllowedException here. */
     private boolean installApks(String pkg, List<File> apks) throws Exception {
+        lastInstallMsg = null; // NWP-20261120-44
         PackageInstaller pi = getPackageManager().getPackageInstaller();
         // NWP-20261005-11: an install a LOCK interrupted is still ours to finish. A cold lock stops this user and
         // kills this process, but a session it had already COMMITTED keeps running in the system (lynx 2026100501:
@@ -2638,6 +2674,7 @@ public class UnarchiveService extends Service {
             }
             android.util.Log.i("NowhereChooser", "unarchive install " + pkg + " status=" + st[0]
                     + (stMsg[0] != null ? " (" + stMsg[0] + ")" : ""));
+            lastInstallMsg = stMsg[0]; // NWP-20261120-44: materializeLocked reads it for a mixed-version set
             if (st[0] == PackageInstaller.STATUS_SUCCESS) {
                 // ⚠ NWP-20260827-10: RECORD THE PLAY DEPENDENCY HERE. For an ON-DEMAND app this is the ONLY
                 // moment its manifest is ever readable -- its steady state is an archived placeholder with no

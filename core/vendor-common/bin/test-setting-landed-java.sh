@@ -161,7 +161,7 @@ pins() {
     e=${e%%:*}
     [ -n "$n" ] && [ "$e" -gt "$n" ] || ok=0
     has "$(printf '%s\n' "$b" | sed -n "${e},$((e + 1))p")" "applies next sign-in" || ok=0
-    s=$(printf '%s\n' "$b" | sed -n "$((e + 1)),\$p" | grep -nE '^ *showSecurity\(\);$' | head -1)
+    s=$(printf '%s\n' "$b" | sed -n "$((e + 1)),\$p" | grep -nE '^ *showStandbyWipe\(\);$' | head -1)
     [ -n "$s" ] || ok=0
   fi
   [ "$ok" -eq 1 ] || {

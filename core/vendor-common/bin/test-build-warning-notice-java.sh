@@ -4,11 +4,13 @@
 #
 # WHY THIS IS COMMITTED. The daemon caches a signed warning that names a bad build, and GET-BUILD-WARNING answers
 # WARN. Without this, the gate showed nothing, so the next person signed in on the affected build unwarned. The rule
-# lives in BuildWarningNotice, a pure class compiled here with its cases. Source pins check that
+# lives in BuildWarningNotice, a pure class compiled here with PopupSheet and its cases. Source pins check that
 # ChooserActivity.refreshBuildWarningNotice asks the verb through DaemonSocket.roundTrip with a short bound on its own
 # "nowhere-build-warning" thread (never sendDaemon's 90 s bound: a blocking daemon call cost IdleLogoffReceiver a 60 s
 # ANR), that it asks BuildWarningNotice.due, that onResume and the ACTION_SCREEN_ON branch both call it (onResume does
 # not re-fire on a wake, DIA-20260624-11), and that the screen-off path clears the dismissed flag for the next person.
+# NWP-20261211-22: the notice is a held design A sheet (SheetDialog.confirmHeld on BuildWarningNotice.sheet()) whose
+# Continue sets the dismissed flag; test-last-five-sheets-java.sh pins the sheet's model.
 #
 # ⚠ IT FAILS WHEN THERE IS NO JAVAC, IT NEVER SKIPS. javac comes from PATH, else from the build host's JDK below;
 # the version is printed first so the log proves which compiler ran.
@@ -121,9 +123,9 @@ else:
     ok(re.search(r"BuildWarningNotice\.due\(reply,\s*showing,\s*buildWarningDismissed,", b) is not None,
        "it asks BuildWarningNotice.due with the reply, showing and buildWarningDismissed")
     ok("buildWarningDialog != null && buildWarningDialog.isShowing()" in b, "showing reads the dialog field")
-    for t in ("setCancelable(false)", "BuildWarningNotice.TITLE", "BuildWarningNotice.TEXT",
-              "BuildWarningNotice.BUTTON", "buildWarningDismissed = true"):
+    for t in ("SheetDialog.confirmHeld(this, BuildWarningNotice.sheet(),", "buildWarningDismissed = true"):
         ok(t in b, "the notice holds " + t)
+    ok("AlertDialog" not in b, "the notice is no AlertDialog")
     g = re.search(r"if \(sOwnerSession \|\| switchingIn\) return;", b)
     ok(g is not None and g.start() < b.find("new Thread("), "it stands down for an owner session or a switch-in")
 ok(s.count("private boolean buildWarningDismissed;") == 1, "buildWarningDismissed is an instance field")
@@ -166,7 +168,8 @@ PY
 suite() {
   local notice="$1" act="$2" d rc=0
   d=$(mktemp -d -p "$W") || return 3
-  "$JAVAC" -d "$d" "$notice" "$CASES" >"$d/javac.log" 2>&1 || { cat "$d/javac.log"; return 3; }
+  "$JAVAC" -J-Djava.io.tmpdir="$W" -encoding UTF-8 -d "$d" "$notice" "$SRC/PopupSheet.java" "$CASES" >"$d/javac.log" 2>&1 \
+    || { cat "$d/javac.log"; return 3; }
   "$JAVA" -Djava.io.tmpdir="$W" -cp "$d" com.nowhere.chooser.BuildWarningNoticeCases || rc=1
   python3 "$W/pins.py" "$act" || rc=1
   return "$rc"

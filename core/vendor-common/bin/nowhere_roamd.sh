@@ -245,8 +245,10 @@ export NOWHERE_BLOBCACHE="$STATE"
 #    as relabel_restored does. Then FINDARG may only be empty or `-xdev`. The external restorecon walks take it:
 #    mediad's read-only FUSE overlays over the deferred dirs refuse a relabel (ENOTSUP, core/agent media_span.go), and
 #    an overlay's files are mediad's to serve, not ours to label. Without it a healthy restore of a deferred
-#    Android/data would fail this walk at every tap. The chown walks keep no prune: `chown -R` crossed the overlays and
-#    mediad answers that chown (NWP-20260908-19).
+#    Android/data would fail this walk at every tap. ~~The chown walks keep no prune: `chown -R` crossed the overlays
+#    and mediad answers that chown (NWP-20260908-19).~~ (superseded by NWP-20261213-09: reown_ext_appdata's two
+#    counted chown walks take prune and -xdev too, since mediad's read-only overlay refuses their chown
+#    (od_extdata_watched's header). reown_restored's chown walk still takes none.)
 #  - The tool's stderr goes to $LOG through xargs's. No WARN line names a package or a path.
 #  - Device check left to the merger: xargs is toybox like find, and each batch execs /system/bin/sh from roamd's
 #    domain, as the `-exec sh -c` form did; a lynx tap-restore must show no AVC denial for find, xargs or sh.
@@ -625,8 +627,18 @@ od_label_watched() {
 #    call, one ENOTSUP line in $LOG (core/agent media_span.go: restorecon on a mount fails so) and 1 in the count.~~
 #    (superseded by NWP-20261209-04: the walk prunes every mountpoint under the dir, so no overlay root takes a call;
 #    once the walk's status is checked, that ENOTSUP would fail every tap of an app with a served Android/data.)
-#    `restorecon -R -D` also failed on that root. reown_ext_appdata's chown walks have no -xdev: `chown -R` crossed
-#    the overlays, and the counted walks reach what it reached.
+#    `restorecon -R -D` also failed on that root. ~~reown_ext_appdata's chown walks have no -xdev: `chown -R` crossed
+#    the overlays, and the counted walks reach what it reached.~~ (superseded by NWP-20261213-09, below.)
+#  - THE COUNTED CHOWN WALKS PRUNE THE OVERLAYS TOO (NWP-20261213-09). reown_ext_appdata's two counted walks are
+#    now `od_walk prune 3 chown -h ... <dir> -xdev`, as the relabel walk is: no mountpoint under the dir, and nothing
+#    under one, is walked. Without the prune they went into mediad's read-only overlay, every chown there was
+#    refused, and since NWP-20261209-04 that refusal fails the hand-back with 2: frankel 0.5.60 logged `chown: ...
+#    Permission denied` at every sweep and tap in NW-1f68c304f431 (a game, files/ContentDownload) and
+#    NW-be5b17223196 (a streaming app's offline downloads), the hold kept and the app never given its data. The
+#    served entries need no chown from this step: od_served_copy gives the hidden real dirs under each live target
+#    the app's owner and context itself. A refused chown anywhere else still fails the walk, so the step returns 2
+#    as before. Only the uncounted fallback (`chown -R`, no count file) still crosses the overlays; it logs and
+#    returns 0.
 #  - The count file holds digits only, and the progress line is `cutoff od <n>`: no line names a package or a path.
 #  - Device check left to the merger: toybox xargs runs `sh -c` per batch (od_walk, NWP-20261209-04; toybox find did
 #    before), so roamd's domain execs /system/bin/sh on Android/data (the chown and restorecon walks); a lynx
@@ -771,12 +783,16 @@ EOF
 # the whole session: backlog row "Play install fails first try: RESTORE writes Glide's cache as root, app EACCESes
 # (#100)", NWP-20261029-07.
 # Used for CE (/data/user/N) and DE (/data/user_de/N) app storage.
+# NWP-20261122-21: remap_per_pkg DIR owned -- the restore that wrote DIR owned each entry as it made it, by these same
+# rules, and said so (its NOWHERE_RESTORE_OWNED marker; core/agent/restore_owner.go). Then only the root-owned package
+# dirs, which the restore leaves alone, go to reown_restored; the per-package chowns and the cache pass, which would
+# set the owners the restore already set, are skipped. Without the word, everything runs, as before.
 remap_per_pkg() {
   # local-scope EVERYTHING: without this, `name=` in reown_restored clobbers the GLOBAL $name (the login profile),
   # and since this runs BETWEEN the CE restore and the DE/media restores, those then resolve "<lastpkg>#de" instead
   # of "<profile>#de" -> DE + media SILENTLY don't restore (regression since DIA-20260625-03 added the reown
   # branch; surfaced by the #72 receipt guard refusing to seal the un-restored heads). su:s0 sh is mksh -> local ok.
-  local pkg own sub listing clisting cu cg cdir cpkg csub
+  local pkg own sub listing clisting cu cg cdir cpkg csub _rmo="${2:-}"
   # NWP-20260820-24: ONE stat for every child, instead of one per package. The old loop ran
   # `own=$(stat -c '%u' "$pkg")` per package dir -- which is TWO forks each (the command substitution's
   # subshell plus the stat itself) -- and that, not the chowns, was the cost. Measured on lynx 2026082005
@@ -813,6 +829,7 @@ remap_per_pkg() {
       reown_restored "$pkg"   # root-owned == restore-created; reown to the per-user app uid (skips if not yet in packages.list)
       continue
     fi
+    [ "$_rmo" = owned ] && continue   # NWP-20261122-21: the restore owned this package's entries already
     # NWP-20261210-04: ONE chown per package, not one per child. The same children are collected (the three globs,
     # the `[ -e ]` test, the cache/code_cache skip) and the chown carries them all, as the cache pass below does: the
     # same (owner, path) pairs, one fork per package instead of one per child. lynx 2026111604 timed the CE pass at
@@ -832,6 +849,7 @@ REMAP_EOF
   # and never the dir itself. A dir below 100000 belongs to a restore-created package whose whole tree went to
   # reown_restored above (or is not resolvable yet): the listing predates that loop, so it still reads 0 here, and
   # it is skipped silently. One chown per non-empty dir; the child list is built with builtins only.
+  [ "$_rmo" = owned ] && return 0   # NWP-20261122-21: the restore owned the cache dirs' contents as well
   while read -r cu cg cdir; do
     [ -n "$cdir" ] || continue
     [ -d "$cdir" ] || continue
@@ -1690,13 +1708,16 @@ reap_orphan_provisioned() {
 # queued, waits the OLDEST and drops it. A finished job stays waitable by its pid, so this is a FIFO window under
 # bash, dash and mksh alike (`wait -n` is bash-only; mksh and dash do not have it): never more than 6 calls in
 # flight, and no batch barrier. ⚠ It is FIFO, not completion order: a slow call at the head holds back new starts
-# until it ends, so at most 5 other calls start and end inside it. A full `wait` empties the queue; its callers
-# reset _gwq after each one.
+# until it ends, so at most 5 other calls start and end inside it. A drain (`wait $_gwq`, NWP-20261211-08) empties the
+# queue; its callers reset _gwq after each one.
+# (Superseded by NWP-20261122-21: "while 6 or more are queued", "never more than 6 calls in flight", "at most 5 other
+# calls" -- the window is 16, 16 and 15. Measured on lynx 2026-11-22, the same 134 grants: TIMING grant-lines 3.6 s at 6,
+# 2.6 s at 16. Each call is a `pm` process that mostly waits on system_server.)
 gwin_add() {
   local _gwp
   _gwq="$_gwq $1"
   set -- $_gwq
-  while [ "$#" -ge 6 ]; do wait "$1" 2>/dev/null; shift; done
+  while [ "$#" -ge 16 ]; do wait "$1" 2>/dev/null; shift; done
   _gwq=""
   for _gwp in "$@"; do _gwq="$_gwq $_gwp"; done
 }
@@ -1740,7 +1761,7 @@ grant_perms_for() {
   # binder path during a login that is already contended. ~~The calls ran in batches of 6, each batch waiting
   # for its slowest call before the next started, and the INTERNET default ran one `pm grant` at a time.~~
   # (Superseded by NWP-20261210-09: every pm / cmd call here goes through one rolling window of 6, gwin_add
-  # above, with no batch barrier, and the INTERNET default joins it. The full `wait` drains stay where an
+  # above, with no batch barrier, and the INTERNET default joins it. The queue drains stay where an
   # ordering needs them: after the per-line loop, before the record, and after the declines pass.)
   #
   # One call per package or per batch is NOT possible with the same grants. AOSP's
@@ -1845,7 +1866,8 @@ grant_perms_for() {
     } &
     gwin_add $!
   done < "$PF"
-  wait; _gwq=""             # drain the window before the count is read
+  # NWP-20261211-08: each drain names its own queued pids; a bare `wait` would also wait out the grant arm's lane.
+  [ -z "$_gwq" ] || wait $_gwq 2>/dev/null; _gwq=""             # drain the window before the count is read
   n=$(wc -l < "$_gn" 2>/dev/null); n=${n:-0}
   rm -f "$_gn" 2>/dev/null
   [ "$_gtm" != 1 ] || { _tlog grant-lines "$_gtw"; _gtw=$(_ms); }
@@ -1912,7 +1934,7 @@ grant_perms_for() {
   fi
   [ "$_gtm" != 1 ] || { _tlog grant-list3 "$_gtw"; _gtw=$(_ms); }
   # NWP-20261210-09: each default grant is a job in the same window; the count moves to a file as _gn's did, and
-  # the full `wait` below drains every grant (the per-line ones too) before the count and the record read them.
+  # the drain below waits for every grant (the per-line ones too) before the count and the record read them.
   _gdf="$STATE/.grantdf"; ( : > "$_gdf" ) 2>/dev/null
   [ "$_gskip" = 1 ] || for dpkg in $_g3; do
     [ -n "$pkgfilter" ] && [ "$dpkg" != "$pkgfilter" ] && continue
@@ -1921,7 +1943,7 @@ grant_perms_for() {
     { pm grant --user "$uid" "$dpkg" android.permission.INTERNET </dev/null >/dev/null 2>&1 && { echo x >> "$_gdf"; echo "$dpkg" >> "$_gok"; }; } &
     gwin_add $!
   done
-  wait; _gwq=""             # drain the window before the count and the record read it
+  [ -z "$_gwq" ] || wait $_gwq 2>/dev/null; _gwq=""             # drain the window before the count and the record read it
   dflt=$(wc -l < "$_gdf" 2>/dev/null); dflt=${dflt:-0}
   rm -f "$_gdf" 2>/dev/null
   [ "$_gtm" != 1 ] || _tlog grant-internet "$_gtw"
@@ -2079,7 +2101,7 @@ grant_perms_for() {
     } &
     gwin_add $!
   done < "$PF"
-  wait; _gwq=""
+  [ -z "$_gwq" ] || wait $_gwq 2>/dev/null; _gwq=""
   _dcl=$(wc -l < "$_gd" 2>/dev/null); _dcl=${_dcl:-0}
   rm -f "$_gd" 2>/dev/null
   [ "$_gtm" != 1 ] || _tlog grant-declines "$_gtw"
@@ -2275,10 +2297,13 @@ remap_tree() {
 # COUNTED FORM (NWP-20261208-13): when OD_LABEL_COUNT names a file (od_extdata_watched), each present dir is re-owned
 # by a find walk in reown_restored's counted form, so each batch appends its file count and a large Android/data feeds
 # the stall clock. `chown -h` on every entry find lists (the dir itself included) changes what `chown -R` changed:
-# toybox chown -R implies -h. No -xdev, as -R has none: the walk reaches the overlay submounts, as `chown -R` does
-# (the paragraphs above). chown's stderr goes to OD_LABEL_LOG ($LOG). With OD_LABEL_COUNT unset or empty
-# (restore_media_tail) the plain `chown -R` lines below run unchanged; that is why the counted branch returns on its
-# own instead of re-indenting them in an else.
+# toybox chown -R implies -h. ~~No -xdev, as -R has none: the walk reaches the overlay submounts, as `chown -R` does
+# (the paragraphs above).~~ (superseded by NWP-20261213-09: each counted walk prunes every mountpoint under its dir
+# and keeps -xdev, as od_extdata_watched's relabel walk does, so it never reaches mediad's read-only overlays, whose
+# refused chown failed the hand-back at every retry; od_extdata_watched's header. Only the uncounted `chown -R` below
+# still reaches the overlay submounts, as the paragraphs above describe.) chown's stderr goes to OD_LABEL_LOG ($LOG).
+# With OD_LABEL_COUNT unset or empty (restore_media_tail) the plain `chown -R` lines below run unchanged; that is why
+# the counted branch returns on its own instead of re-indenting them in an else.
 # BOUNDED (NWP-20261209-04): each counted walk is od_walk's, at most 256 paths a chown. When either walk fails the
 # function logs a WARN line and returns 2 and the `reowned ext app-data` line is not written ($appid, no longer
 # needed once $target is set, records the failure). With OD_OKDEFER set (od_extdata_watched's pair) the success line
@@ -2291,8 +2316,8 @@ reown_ext_appdata() {
   target=$((uid * 100000 + appid))
   if [ -n "${OD_LABEL_COUNT:-}" ]; then
     appid=ok
-    if [ -d "/data/media/$uid/Android/data/$pkg" ]; then od_walk none 3 chown -h "$target:ext_data_rw" "/data/media/$uid/Android/data/$pkg" || appid=failed; fi
-    if [ -d "/data/media/$uid/Android/obb/$pkg" ]; then od_walk none 3 chown -h "$target:ext_obb_rw" "/data/media/$uid/Android/obb/$pkg" || appid=failed; fi
+    if [ -d "/data/media/$uid/Android/data/$pkg" ]; then od_walk prune 3 chown -h "$target:ext_data_rw" "/data/media/$uid/Android/data/$pkg" -xdev || appid=failed; fi
+    if [ -d "/data/media/$uid/Android/obb/$pkg" ]; then od_walk prune 3 chown -h "$target:ext_obb_rw" "/data/media/$uid/Android/obb/$pkg" -xdev || appid=failed; fi
     if [ "$appid" != ok ]; then echo "[roamd] WARN reown_ext_appdata: a chown walk FAILED -- not reowned, status 2 (NWP-20261209-04)" >> "$LOG"; return 2; fi
     if [ -z "${OD_OKDEFER:-}" ]; then echo "[roamd] reowned ext app-data $pkg -> $target (user $uid)" >> "$LOG"; else OD_OKBUF="${OD_OKBUF:-}[roamd] reowned ext app-data $pkg -> $target (user $uid)
 "; fi
@@ -6364,7 +6389,10 @@ vpn_diag_note() {
 #                power-off -- and vpn_deferred_retry applies it from the bootwake op's per-package step, which runs after
 #                the app's restore (NWP-20261130-04: the Auto sweep holds the seals), with each seal as the fallback until
 #                the apply lands (bounded; see there). Not from odrestore: the apply can take the helper's whole timeout
-#                plus the WireGuard raise, and odrestore is what the user is waiting on. But the app's restore
+#                plus the WireGuard raise, and odrestore is what the user is waiting on. NWP-20261211-06: the deferral
+#                also covers an app that is not installed for the user yet, or whose data is not fetched yet
+#                (vpn_app_waiting): since NWP-20261130-03 such an Auto app has no parked hold, so the apply was tried
+#                until the daemon gave up, and no deferral was left for the per-package step. But the app's restore
 #                pre-consents an OFF choice (vpn_preconsent_off, NWP-20261202-03), so an app opened by hand before the
 #                apply cannot arm the block through its own consent. Until then nothing is captured, so
 #                the profile keeps its choice -- unless the user sets a different always-on VPN in Settings meanwhile:
@@ -6375,7 +6403,7 @@ vpn_diag_note() {
 # NWP-20261202-41: every OK answer is noted (vpn_diag_note, at=signin) BEFORE it is answered; NOTREADY is not.
 vpn_apply() {
   local _uid="$1"; local _ud="${VPN_USER_ROOT:-/data/user}/$_uid"; local _vf; local _pick; local _c
-  local _src; local _r; local _pkg; local _lock; local _vr; local _vd
+  local _src; local _r; local _pkg; local _lock; local _vr; local _vd; local _vw
   _vf="$_ud/com.nowhere.chooser/files"
   # NWP-20261202-39, the row "A profile created with no VPN logs vpnup ... gave up after 45 tries": vpnup runs only
   # after `in` answered OK, so the restore has landed; a new profile has no nowhere-prefs until its first sign-out.
@@ -6399,6 +6427,15 @@ vpn_apply() {
     # The choice itself is kept, so the seal-time retry applies exactly THIS carry and never a pick made since.
     printf '%s %s %s\n' "$_pkg" "$_lock" "$_src" > "$STATE/.vpndeferred.$_uid" 2>>"$LOG"
     echo "[roamd] always-on VPN -> $_pkg deferred for user $_uid (from $_src): an on-demand app not opened yet; applied when it materialises $(date)" >> "$LOG"
+    vpn_diag_note "$_uid" signin deferred "$_lock"
+    printf 'OK DEFERRED'; return 0
+  fi
+  # NWP-20261211-06: an app that is not installed for the user yet, or whose data is not fetched yet, is deferred the
+  # same way. The line names a fixed code (held, unfetched, notinstalled), never the app.
+  if _vw=$(vpn_app_waiting "$_uid" "$_pkg"); then
+    case "$_vw" in held|unfetched|notinstalled) ;; *) _vw=waiting ;; esac
+    printf '%s %s %s\n' "$_pkg" "$_lock" "$_src" > "$STATE/.vpndeferred.$_uid" 2>>"$LOG"
+    echo "[roamd] always-on VPN deferred for user $_uid (from $_src): the app is $_vw -- applied when it is installed (NWP-20261211-06) $(date)" >> "$LOG"
     vpn_diag_note "$_uid" signin deferred "$_lock"
     printf 'OK DEFERRED'; return 0
   fi
@@ -6476,6 +6513,46 @@ vpn_apply_choice() {
   printf 'OK APPLIED'; return 0
 }
 
+# vpn_app_waiting <uid> <pkg> (NWP-20261211-06): can the app take the always-on apply yet? Prints ONE code and returns 0
+# when it cannot:
+#   held          its on-demand data is parked under the chooser's .nowhere-odhold, in CE or DE
+#   unfetched     this session's unfetched.ce or unfetched.de list names it (its sign-in restore skipped it)
+#   notinstalled  `pm list packages --user <uid>` was read (exit 0, at least one package: line) and does not list it
+# Returns 1, printing nothing, when the app is installed and fetched, and ALSO when the package list cannot be read: a
+# failed read never parks the VPN, so the apply runs as before. The lists are read through od_unf_path with <uid>,
+# never od_list_state, which reads the op's global $uid. VPN_USER_ROOT and VPN_USER_DE_ROOT re-root the holds (tests).
+# Since NWP-20261130-03 a sign-in parks nothing for an Auto app that is not installed, so the hold alone missed it.
+# ⚠ The package is compared here and never printed: only the code leaves this function.
+vpn_app_waiting() {
+  local _uid="$1"; local _pkg="$2"; local _wl; local _wf; local _wc
+  case "$_uid" in ''|*[!0-9]*) return 1 ;; esac
+  case "$_pkg" in ''|*[!A-Za-z0-9._]*) return 1 ;; esac
+  if [ -d "${VPN_USER_ROOT:-/data/user}/$_uid/com.nowhere.chooser/.nowhere-odhold/$_pkg" ] \
+    || [ -d "${VPN_USER_DE_ROOT:-/data/user_de}/$_uid/com.nowhere.chooser/.nowhere-odhold/$_pkg" ]; then
+    echo held; return 0
+  fi
+  for _wl in ce de; do
+    _wf=$(od_unf_path "$_uid" "$_wl") || continue
+    _wc=$(cat "$_wf" 2>/dev/null) || continue
+    case "
+$_wc
+" in *"
+$_pkg
+"*) echo unfetched; return 0 ;; esac
+  done
+  _wc=$(timeout -k 2 20 pm list packages --user "$_uid" </dev/null 2>/dev/null) || return 1
+  case "
+$_wc
+" in
+    *"
+package:$_pkg
+"*) return 1 ;;
+    *"
+package:"*) echo notinstalled; return 0 ;;
+  esac
+  return 1
+}
+
 # vpn_pick_consume <files dir> <the pick's content when it was applied>: remove the pick only if it still says that.
 # A pick the user made after this apply read it is a NEW choice for the next sign-in and must survive.
 vpn_pick_consume() {
@@ -6502,18 +6579,26 @@ vpn_pick_consume() {
 # because the daemon holds periodic seals for the whole Auto sweep. Every rule above applies. A deferral for another
 # package returns before the `settings get`, so a 48-app sweep costs one file read per app. The seal stays the fallback.
 # NWP-20261202-41: each apply attempt is noted (vpn_diag_note; at=install with <installed pkg>, else seal).
+# NWP-20261211-06: an app that vpn_app_waiting says is not installed or not fetched yet waits like a held one: no helper,
+# no try counted. Every return sets VPN_DR_WHY to one fixed code, for the bootwake op's VPN line: nodeferral, badrecord,
+# otherpkg, liveunread, dropped, held, waiting, applied, other-ok, notready, gaveup. Call it directly, never in $( ),
+# or the code is lost with the subshell.
 VPN_APPLY_TRIES=5
 vpn_deferred_retry() {
   local _uid="$1"; local _inst="${2:-}"; local _r; local _n; local _pkg; local _lock; local _src; local _live; local _at; local _vd
+  VPN_DR_WHY=nodeferral
   [ -s "$STATE/.vpndeferred.$_uid" ] || return 0
+  VPN_DR_WHY=badrecord
   read -r _pkg _lock _src < "$STATE/.vpndeferred.$_uid" 2>/dev/null
   case "$_pkg" in ""|*[!A-Za-z0-9._]*) rm -f "$STATE/.vpndeferred.$_uid" 2>/dev/null; return 0 ;; esac
   case "$_lock" in 0|1) ;; *) rm -f "$STATE/.vpndeferred.$_uid" 2>/dev/null; return 0 ;; esac
   _at=seal; [ -n "$_inst" ] && _at=install
+  VPN_DR_WHY=otherpkg
   [ -z "$_inst" ] || [ "$_inst" = "$_pkg" ] || return 0
   _live=$(settings get --user "$_uid" secure always_on_vpn_app </dev/null 2>/dev/null)
-  [ -n "$_live" ] || return 0
+  [ -n "$_live" ] || { VPN_DR_WHY=liveunread; return 0; }
   if [ "$_live" != null ] && [ "$_live" != "$_pkg" ]; then
+    VPN_DR_WHY=dropped
     rm -f "$STATE/.vpndeferred.$_uid" "$STATE/.vpnretry.$_uid" 2>/dev/null
     # A deferral that came from a pick consumes it here too (compare-and-remove, so a newer pick survives): left in
     # place it would outrank this session's capture of the user's choice at the next sign-in.
@@ -6523,12 +6608,18 @@ vpn_deferred_retry() {
     vpn_diag_note "$_uid" "$_at" dropped -
     return 0
   fi
+  VPN_DR_WHY=held
   [ -d "${VPN_USER_ROOT:-/data/user}/$_uid/com.nowhere.chooser/.nowhere-odhold/$_pkg" ] && return 0   # still held
+  # NWP-20261211-06: not installed yet, or its data not fetched yet: wait, with no helper JVM and no try counted, so a
+  # seal during the Auto sweep never spends VPN_APPLY_TRIES before the app is there.
+  VPN_DR_WHY=waiting
+  vpn_app_waiting "$_uid" "$_pkg" >/dev/null && return 0
   _r=$(vpn_apply_choice "$_uid" "$_src" "$_pkg" "$_lock" "$(printf 'app=%s\nlockdown=%s' "$_pkg" "$_lock")")
   case "$_r" in
     "OK "*)
       rm -f "$STATE/.vpndeferred.$_uid" "$STATE/.vpnretry.$_uid" 2>/dev/null
       case "$_r" in "OK APPLIED") _vd=applied ;; "OK NOHELPER") _vd=nohelper ;; *) _vd=other ;; esac
+      VPN_DR_WHY=other-ok; [ "$_vd" = applied ] && VPN_DR_WHY=applied
       vpn_diag_note "$_uid" "$_at" "$_vd" "$_lock"
       if [ -n "$_inst" ] && [ "$_r" = "OK APPLIED" ]; then
         echo "[roamd] always-on VPN: applied on install of $_pkg for user $_uid $(date)" >> "$LOG"
@@ -6540,11 +6631,13 @@ vpn_deferred_retry() {
   _n=$(cat "$STATE/.vpnretry.$_uid" 2>/dev/null); case "$_n" in ""|*[!0-9]*) _n=0 ;; esac
   _n=$((_n + 1))
   if [ "$_n" -ge "$VPN_APPLY_TRIES" ]; then
+    VPN_DR_WHY=gaveup
     rm -f "$STATE/.vpndeferred.$_uid" "$STATE/.vpnretry.$_uid" 2>/dev/null
     echo "[roamd] always-on VPN: the deferred apply for user $_uid was not ready $_n times -> given up for this session; the profile's record is kept $(date)" >> "$LOG"
     vpn_diag_note "$_uid" "$_at" gaveup "$_lock"
     return 0
   fi
+  VPN_DR_WHY=notready
   printf '%s\n' "$_n" > "$STATE/.vpnretry.$_uid" 2>/dev/null
   echo "[roamd] always-on VPN: the deferred apply for user $_uid is not ready yet, attempt $_n of $VPN_APPLY_TRIES $(date)" >> "$LOG"
   vpn_diag_note "$_uid" "$_at" notready "$_lock"
@@ -6840,10 +6933,12 @@ sync_apply_once() {
   return 0
 }
 
-# sync_apply <uid>: re-apply the captured switches at sign-in. ⚠ STRICTLY AFTER acct_reload, in both places it runs (the
-# grant op's installed path, and odrestore right after its deferred reload): a switch set for an account that does
-# not exist yet is a row SyncManager's stale-account sweep deletes, so applying before the accounts are placed is
-# applying nothing.
+# sync_apply <uid>: re-apply the captured switches at sign-in. ⚠ STRICTLY AFTER acct_reload, in all three places it runs:
+# the seed-home op, after the grant's installed-path reload left $STATE/.syncdue.<uid> (NWP-20261215-01,
+# docs/product-decisions.md 2026-11-21, option (a): after the switch to home); the grant itself, right after that
+# reload, only when the due marker could not be written; and odrestore right after its deferred reload. A switch set
+# for an account that does not exist yet is a row SyncManager's stale-account sweep deletes, so applying before the
+# accounts are placed is applying nothing.
 #
 # ⚠ TRADE-OFF on the deferred (sandboxed-Play) path: the apply sets master auto-sync to the carried value, so a master
 # toggle the user made earlier in the session, before tapping a Play app, is overwritten. Kept, deliberately: before
@@ -8583,6 +8678,7 @@ staging_boot() {
             /data/nowhere/appcode-dropgone \
             /data/nowhere/appcode-dormant \
             /data/nowhere/fetchapp \
+            /data/nowhere/matapp \
             /data/nowhere/keystore-stage \
             /data/nowhere/keystore-in; do
     [ -e "$_e" ] || [ -L "$_e" ] || continue
@@ -10842,10 +10938,25 @@ $_sh}"
 # NWP-20261207-06 (docs/product-decisions.md, "eight answers to harvest 62 ...", 2026-11-09, #6): it returns 5 when the
 # agent's #sys restore could not reach the store (exit 5), so the `in` arm ends the sign-in as BLANK NET. Every other
 # failure removes the hold and returns 0, as before.
+# acct_fetch UID (NWP-20261122-21): the agent's #sys restore into a fresh acct-hold-<uid>, which acct_restore then checks.
+# It writes only the hold, never /data/user/<uid>, so lane S runs it beside the vault restore. Returns the agent's status.
+acct_fetch() {
+  local uid="$1" hold="/data/nowhere/acct-hold-$1"
+  rm -rf "$hold"; mkdir -p "$hold" 2>>"$LOG"
+  # NWP-20261210-03: _inshare is the `in` arm's per-restore share of the download budget while its lanes run; unset, the
+  # agent keeps NOWHERE_DOWNLOAD_WORKERS (or its own default, 24).
+  NOWHERE_DOWNLOAD_WORKERS="${_inshare:-${NOWHERE_DOWNLOAD_WORKERS:-}}" NOWHERE_PHASE=accounts NOWHERE_SE_SECRET="$(pwv "$_se_v")" NOWHERE_FIDO2_HMAC="$(pwv "$_fh_v")" "$AGENT" restore s3 "${name}#sys" "$(pw "$pass")" "$hold" >> "$LOG" 2>&1
+}
+
+# NWP-20261122-21: acct_restore UID [FETCHED]. With a second argument, the agent's #sys restore already ran (acct_fetch,
+# in lane S beside the vault) and FETCHED is its exit status; acct_restore then voids the marks and checks the hold as
+# below, without restoring again. Without one it calls acct_fetch itself, after the marks, as it always did.
 acct_restore() {
   local uid="$1" hold="/data/nowhere/acct-hold-$uid" mf mn _arc
   # NWP-20261104-05 (dn-1025 #2): void an earlier session's account marks FIRST, before the agent restore, so it
-  # happens whether or not a #sys head exists or restores. Count only in the log.
+  # happens whether or not a #sys head exists or restores. Count only in the log. (Superseded in part by
+  # NWP-20261122-21: "FIRST, before the agent restore" -- lane S may have run the restore already; the marks are
+  # still voided here, before the hold is read, whether or not it restored.)
   if mf=$(acct_mark_file "$uid") && [ -f "$mf" ]; then
     mn=$(grep -c '' "$mf" 2>>"$LOG")
     rm -f "$mf" 2>>"$LOG"
@@ -10853,10 +10964,7 @@ acct_restore() {
   fi
   # the chooser's journal of unsettled sign-outs (acct_seal refuses while it is open) is as stale as the marks
   if mf=$(acct_mark_file "$uid"); then rm -f "$mf.pending" 2>>"$LOG"; fi
-  rm -rf "$hold"; mkdir -p "$hold" 2>>"$LOG"
-  # NWP-20261210-03: _inshare is the `in` arm's per-restore share of the download budget while its lanes run; unset, the
-  # agent keeps NOWHERE_DOWNLOAD_WORKERS (or its own default, 24).
-  NOWHERE_DOWNLOAD_WORKERS="${_inshare:-${NOWHERE_DOWNLOAD_WORKERS:-}}" NOWHERE_PHASE=accounts NOWHERE_SE_SECRET="$(pwv "$_se_v")" NOWHERE_FIDO2_HMAC="$(pwv "$_fh_v")" "$AGENT" restore s3 "${name}#sys" "$(pw "$pass")" "$hold" >> "$LOG" 2>&1; _arc=$?
+  if [ "$#" -ge 2 ]; then _arc=$2; else acct_fetch "$uid"; _arc=$?; fi
   if [ "$_arc" != 0 ]; then rm -rf "$hold"; [ "$_arc" = 5 ] && return 5; return 0; fi
   { [ -f "$hold/ce/accounts_ce.db" ] || [ -f "$hold/de/accounts_de.db" ]; } || { rm -rf "$hold"; return 0; }
   # DIA-20260804-08: a hold with only the DE half carries NO account -- the row lives in CE. That combination
@@ -11169,7 +11277,40 @@ keystore_unit() {
 # (Superseded in part by NWP-20261119-08: the sweep still calls keystore_register per bundle, for the namespace, the
 # KS_MAP row and the mv, but in batch mode. The import dir is prepared once before the loop, and one chmod, chown and
 # restorecon cover every staged bundle after it. See the promotion loop in the body.)
+#
+# keystore_register_all [grant] (NWP-20261211-09): THE GRANT MAPS ONLY THE BUNDLES IT STAGES. `grant` is the only
+# value, and only the grant arm passes it. Every other caller (appcode_seal, so every `out`) passes nothing and runs
+# the whole sweep above: one listing, every listed package merged into KS_MAP, and its own summary line.
+#   - Grant mode with no `*.keys` in this user's keystore-in (ks_in_dir) logs one counts-only line and returns 0
+#     before the `pm` call, the mkdir and keystore_unit. KS_MAP is not touched.
+#   - Grant mode with a bundle runs the one `pm` call, the mkdir and keystore_unit, and the promotion loop and the
+#     batched chmod, chown and restorecon below. It does NOT merge the whole listing into KS_MAP: keystore_register
+#     (batch mode) appends the `<ns> <pkg>` row of each bundle it resolves. Its summary counts the rows this run added.
+# WHY THE GRANT NEEDS NO OTHER ROW. KS_MAP's only reader is keystore_push (the `grep -m1 "^$_ns "` lookups of its
+# staged-import and dump loops). keystore_push pushes only with credentials; without them it logs `deferred` and
+# returns. On a credless op they come only from the KS_CREDS stash. Only `out` writes KS_CREDS (the
+# `( umask 077; ... > "$KS_CREDS" )` line above the op dispatch); `in` removes it, btpark drops it, and cleanstorage
+# reads it, pushes and removes it. Every `out` that reaches appcode_seal runs this sweep with no argument first. An
+# `out` that does not reach it answers SKIP-STOPPED (the `stopped` branch of the out arm): a sign-out raised
+# .sealstop over a periodic, manual or promote seal, and the sign-out's own out op drops that request (dropSealStop,
+# core/agent/seal_stop.go) and runs a whole round. So a push with credentials always reads a map that the session's
+# last `out` swept whole. The #210 carry of every restored app is unchanged: the grant still stages its bundle
+# before switch-in (NWP-20261113-05), with its row.
+# RESIDUAL: an app with no restored bundle that mints keys this session gets its row at the next `out`, not at the
+# grant. Nothing reads the map before that `out`.
 keystore_register_all() {
+  # NWP-20261211-09: $1 is the mode, read before the `set --` below replaces the positional parameters.
+  local _kmode="${1:-}" _kgd _kgf="" _kr0=0 _kr1=0
+  if [ "$_kmode" = grant ]; then
+    # A glob, no exec. ks_in_dir answers 1 for a bad uid: that is "no bundle" too.
+    if _kgd=$(ks_in_dir) && [ -d "$_kgd" ]; then
+      for _kgf in "$_kgd"/*.keys; do [ -e "$_kgf" ] && break; _kgf=""; done
+    fi
+    if [ -z "$_kgf" ]; then
+      echo "[roamd] keystore sweep (grant): no restored bundle -> no listing, map unchanged (NWP-20261211-09)" >> "$LOG"
+      return 0
+    fi
+  fi
   # NWP-20260826-15: STAGE THE OPT-IN LIST DE-SIDE, HERE, WHILE THE USER IS STILL ALIVE.
   #
   # (SUPERSEDED by NWP-20261102-05, Q049: keystore_push now filters against the DROP list `out` stages at
@@ -11224,13 +11365,18 @@ keystore_register_all() {
   keystore_unit >/dev/null    # the keystore-readable unit-id mirror must exist before any export can fire
   # Build the ns->pkg map in a single pass. Merged with whatever is already there (a mid-session sweep must not
   # drop rows an earlier one resolved), then written once -- not once per package.
-  _kmtmp="$KS_MAP.sweep.$$"
-  { [ -f "$KS_MAP" ] && cat "$KS_MAP"
-    printf '%s
+  # NWP-20261211-09: not in grant mode. The grant counts the map's rows here and again after the loop instead.
+  if [ "$_kmode" != grant ]; then
+    _kmtmp="$KS_MAP.sweep.$$"
+    { [ -f "$KS_MAP" ] && cat "$KS_MAP"
+      printf '%s
 ' "$_pu" | sed -n 's/^package:\([^ ]*\) uid:\([0-9][0-9]*\)$/\2 \1/p'
-  } 2>/dev/null | sort -u > "$_kmtmp" && mv -f "$_kmtmp" "$KS_MAP" 2>>"$LOG"
-  rm -f "$_kmtmp" 2>/dev/null
-  _n=$(grep -c . "$KS_MAP" 2>/dev/null || echo 0); _nskip=0
+    } 2>/dev/null | sort -u > "$_kmtmp" && mv -f "$_kmtmp" "$KS_MAP" 2>>"$LOG"
+    rm -f "$_kmtmp" 2>/dev/null
+    _n=$(grep -c . "$KS_MAP" 2>/dev/null || echo 0); _nskip=0
+  else
+    _kr0=$(grep -c . "$KS_MAP" 2>/dev/null); _kr0=${_kr0:-0}; _nskip=0   # an absent map prints nothing: 0
+  fi
   # Promote any bundle the restore staged for THIS user (NWP-20261112-01: keystore-in/<uid>, one file per package
   # name), so this is driven off the files we actually have rather than off every installed package.
   # NWP-20261113-05: each bundle's namespace comes from the sweep's own `pm` capture above, the whole
@@ -11272,8 +11418,9 @@ keystore_register_all() {
     done
   fi
   # KS_BATCH holds namespaces only (keystore_register refuses anything but digits), so splitting it is safe. `set --`
-  # sets this function's own positional parameters; the function takes none. keystore2 OWNS each file: it reads it on
-  # import and rewrites/removes it as it consumes each alias. A failure line names the count, never a package.
+  # sets this function's own positional parameters; the mode ($1) was read into _kmode at the top. keystore2 OWNS
+  # each file: it reads it on import and rewrites/removes it as it consumes each alias. A failure line names the
+  # count, never a package.
   if [ -n "$KS_BATCH" ]; then
     set --
     for _kbn in $KS_BATCH; do set -- "$@" "$KS_IMPORT/$_kbn.keys"; done
@@ -11281,6 +11428,12 @@ keystore_register_all() {
     chmod 644 "$@" 2>>"$LOG" || echo "[roamd] keystore stage: chmod failed on $_nst staged bundle(s) -- keystore2 may not read them (#210/#132) $(date)" >> "$LOG"
     chown keystore:keystore "$@" 2>>"$LOG" || echo "[roamd] keystore stage: chown failed on $_nst staged bundle(s) -- keystore2 may not read them (#210/#132) $(date)" >> "$LOG"
     restorecon "$@" 2>>"$LOG" || echo "[roamd] keystore stage: restorecon failed on $_nst staged bundle(s) -- keystore2 may not read them (#210/#132) $(date)" >> "$LOG"
+  fi
+  if [ "$_kmode" = grant ]; then
+    # NWP-20261211-09: counts only, no package, ns or profile. A row keystore_register found already there adds 0.
+    _kr1=$(grep -c . "$KS_MAP" 2>/dev/null); _kr1=${_kr1:-0}
+    echo "[roamd] keystore sweep (grant) registered $((_kr1 - _kr0)) restored package(s) ($_nskip unresolvable), $_nst bundle(s) staged (NWP-20261211-09)" >> "$LOG"
+    return 0
   fi
   echo "[roamd] keystore sweep registered $_n package(s) before teardown ($_nskip unresolvable), $_nst bundle(s) staged (#737, NWP-20260827-06, NWP-20261119-08) $(date)" >> "$LOG"
   return 0
@@ -11424,6 +11577,7 @@ ks_signin_reset() {
 # exists (keystore_register_all, at every `out`, bundled apps included).
 #   (Superseded by NWP-20261113-05: keystore_register_all also runs in the `grant` arm, before switch-in, so an installed
 #   bundled app's bundle is staged before the session is handed over; `out` still sweeps whatever is left.)
+#   (Superseded in part by NWP-20261211-09: the grant sweep maps only the bundles it stages and skips `pm` with none.)
 # RUNS ON EVERY SIGN-IN WHOSE VAULT RESTORE LANDED (NWP-20261108-06), once, unless an earlier scope restore could not
 #   reach the store: with an #apps head or without one, a throwaway too. It used to run only after an #apps restore, so a
 #   profile that keeps no apps never restored its #keys head, and every sign-out after its first had its #keys push
@@ -11435,20 +11589,162 @@ ks_signin_reset() {
 # EXIT 5 (NWP-20261207-06, docs/product-decisions.md, "eight answers to harvest 62 ...", 2026-11-09, #6): the store could
 #   not be reached. It removes the .pre dir and returns 5, and the `in` arm ends the sign-in as BLANK NET. Any other
 #   failure returns 0 and keeps what landed in the .pre dir (a partial set, as before).
+# STOPPABLE (NWP-20261211-04): lane K runs this beside the vault restore, so a vault that fails must stop it. When _inlanes
+#   is set (lane K, its only caller), it returns 1 and starts no agent if $_inlanes/stop exists, and it writes the pid of
+#   its `timeout` to $_inlanes/K.pid and checks the stop again after that write, so a stop between the two checks is never
+#   missed. toybox's timeout may not forward TERM, so a stop TERMs the pid's children first, then the pid. With _inlanes
+#   unset it writes no pid file and returns as before.
 keystore_fetch() {
-  local _krd _kfr
+  local _krd _kfr _kfp
   if ! _krd=$(ks_in_dir); then
     echo "[roamd] IN keystore restore skipped: no user id in scope, 0 bundle(s) staged (NWP-20261112-01)" >> "$LOG"
     return 0
   fi
   _krd="$_krd.pre"
+  if [ -n "${_inlanes:-}" ] && [ -e "$_inlanes/stop" ]; then return 1; fi   # NWP-20261211-04: the vault failed: no agent
   rm -rf "$_krd"; mkdir -p "$_krd" 2>>"$LOG" || return 0
   # DIA-20260812-05: backstop, not a stopwatch -- see the note at the #apps ladder. A truncated #keys RESTORE
   # is how an app silently loses its signed-in state after a roam, so a stopwatch here is worse than elsewhere.
   # NWP-20261210-03: _inshare is the `in` arm's per-restore share of the download budget while its lanes run; unset, the
   # agent keeps NOWHERE_DOWNLOAD_WORKERS (or its own default, 24).
-  NOWHERE_DOWNLOAD_WORKERS="${_inshare:-${NOWHERE_DOWNLOAD_WORKERS:-}}" NOWHERE_PHASE=keys NOWHERE_SE_SECRET="$(pwv "$_se_v")" NOWHERE_FIDO2_HMAC="$(pwv "$_fh_v")" timeout -k 5 3600 "$AGENT" restore s3 "${name}#keys" "$(pw "$pass")" "$_krd" >> "$LOG" 2>&1; _kfr=$?
+  NOWHERE_DOWNLOAD_WORKERS="${_inshare:-${NOWHERE_DOWNLOAD_WORKERS:-}}" NOWHERE_PHASE=keys NOWHERE_SE_SECRET="$(pwv "$_se_v")" NOWHERE_FIDO2_HMAC="$(pwv "$_fh_v")" timeout -k 5 3600 "$AGENT" restore s3 "${name}#keys" "$(pw "$pass")" "$_krd" >> "$LOG" 2>&1 &
+  _kfp=$!
+  if [ -n "${_inlanes:-}" ] && [ -d "$_inlanes" ]; then
+    echo "$_kfp" > "$_inlanes/K.pid"
+    [ -e "$_inlanes/stop" ] && { pkill -TERM -P "$_kfp"; kill -TERM "$_kfp"; } 2>/dev/null
+  fi
+  wait "$_kfp"; _kfr=$?
   if [ "$_kfr" = 5 ]; then rm -rf "$_krd" 2>>"$LOG"; return 5; fi
+  return 0
+}
+
+# in_lanes_early: NWP-20261211-04 (backlog §B 'A nearly empty profile takes about 85 s from submit to home; target under 60
+# s', cause 8). The `in` arm runs it as the FIRST term of the vault restore's elif, so it runs only on a sign-in that
+# commits: the NEEDKEY and could-not-tell arms start no lane. It sets the lane variables in the arm's shell (call it
+# directly, never in $( ) or a subshell) and starts lanes M (#media) and K (#keys), which then run BESIDE the vault
+# restore. Lane A (#apps code), #de and #sys still start once the vault landed; the arm's comment (a) says why.
+# (Superseded in part by NWP-20261122-21: "#de ... still start once the vault landed" -- lane D starts #de here too, and
+# its restore waits for the vault's keep list itself; see LANE D below.) Always returns 0.
+# ONE DOWNLOAD BUDGET: each concurrent agent restore gets _inshare, a quarter of NOWHERE_DOWNLOAD_WORKERS (24 when unset,
+#   not a number, under 4, or seven digits or more); the vault restore gets _invw, the rest (_inw - 2*_inshare: 12 of 24),
+#   while M and K run beside it. With no lane dir, no lane runs and both are the whole budget. Prefix only, never exported.
+#   (Superseded by NWP-20261122-21: "the vault restore gets _invw, the rest (_inw - 2*_inshare: 12 of 24)" -- the vault
+#   gets the whole budget, _invw = _inw, and each lane its _inshare on top. Measured on lynx 2026-11-22, same profile:
+#   the half budget made the vault 22-24 s instead of 14 s, and the vault is what the sign-in waits for; lanes M and K
+#   end in 3-9 s, so taking workers from it bought nothing.)
+# LANE D (NWP-20261122-21): #de -> /data/user_de/<uid>, beside the vault. Its restore reads the keep list the vault
+#   writes, so its command names NOWHERE_KEEP_WAIT=$_inlanes/keep-ready and the agent waits for that file after the
+#   restore's first pass and before it reads the list (THE KEEP-LIST HANDOFF, core/agent/unfetched_fetch.go). The vault
+#   creates the file when its keep list is final (NOWHERE_KEEP_READY, set from _inkr), and the `in` arm creates it again
+#   at the vault's landing, so the wait always ends where the old start was at the latest. The arm's #de step waits for
+#   lane D and reads its status; the DE reown and everything after it stay where they were. No lane dir: _inkr is empty,
+#   no lane D, and the arm runs #de in the foreground as before.
+# LANE S (NWP-20261122-21): #sys -> /data/nowhere/acct-hold-<uid> (acct_fetch), beside the vault. The restore writes
+#   only the hold; what needs the CE barrier is acct_restore's voiding of the account marks under /data/user/<uid>, and
+#   that stays after the barrier, where acct_restore now reads lane S's status instead of restoring. A sign-in that does
+#   not land removes the hold (the vault-failure arm and the BLANK NET arm), as it removed acct_restore's.
+# STOP: a lane checks $_inlanes/stop before its agent starts (status 1, no agent) and again after it wrote the agent's pid
+#   to $_inlanes/<lane>.pid. The vault-failure arm writes the stop, TERMs every pid file's children and then the pid, and
+#   waits for the lanes by pid; it never waits for a download to finish.
+# NO LANE DIR: the stale keystore-in/<uid>.pre is removed here. The stale .appcode is NOT: it is user 0's, and a sign-in
+#   whose vault fails leaves it alone, so the vault's landing removes it.
+in_lanes_early() {
+  MEDIADIR="/data/media/$uid"
+  CHOOSER0="/data/user/0/com.nowhere.chooser/files"
+  APPCODE="$CHOOSER0/.appcode"
+  _inw=${NOWHERE_DOWNLOAD_WORKERS:-24}
+  case "$_inw" in ''|*[!0-9]*|???????*) _inw=24 ;; esac   # seven digits or more would pass mksh's 32-bit arithmetic
+  while :; do case "$_inw" in 0?*) _inw=${_inw#0} ;; *) break ;; esac; done   # 010 is ten, never octal
+  [ "$_inw" -ge 4 ] || _inw=24
+  _inshare=$(( _inw / 4 ))
+  _invw=$_inw   # NWP-20261122-21: the vault keeps the whole budget
+  _inlanes="$STATE/in-lanes.$$"; _mpid=""; _apid=""; _kpid=""; _dpid=""; _spid=""; _inkr=""
+  DEDIR="/data/user_de/$uid"
+  if [ -n "${NOWHERE_PROGRESS:-}" ]; then
+    for _ln in M T A K D S; do rm -f "$NOWHERE_PROGRESS.$_ln" "$NOWHERE_PROGRESS.$_ln.tmp" 2>> "$LOG"; done
+  fi
+  _tlanes=$(_ms)
+  rm -rf "$_inlanes" 2>> "$LOG"
+  if mkdir -m 700 "$_inlanes" 2>> "$LOG"; then
+    {   # lane M: #media -> /data/media/<uid>, and its tail on 0
+      _inpb="${NOWHERE_PROGRESS:-}"
+      NOWHERE_PROGRESS="${NOWHERE_PROGRESS:+$NOWHERE_PROGRESS.M}"
+      _mdrc=skip
+      if [ -d "$MEDIADIR" ]; then
+        if [ -e "$_inlanes/stop" ]; then
+          _mdrc=1   # NWP-20261211-04: the vault failed before this lane began: no agent
+        else
+          _tt=$(_ms)
+          NOWHERE_DOWNLOAD_WORKERS="$_inshare" NOWHERE_PHASE=media NOWHERE_SE_SECRET="$(pwv "$_se_v")" NOWHERE_FIDO2_HMAC="$(pwv "$_fh_v")" "$AGENT" restore s3 "${name}#media" "$(pw "$pass")" "$MEDIADIR" >> "$LOG" 2>&1 &
+          _mag=$!
+          echo "$_mag" > "$_inlanes/M.pid"
+          [ -e "$_inlanes/stop" ] && { pkill -TERM -P "$_mag"; kill -TERM "$_mag"; } 2>/dev/null
+          wait "$_mag"; _mdrc=$?
+          # NWP-20261202-18: the pre-gate #media restore's wall time, failed ones included. Logged HERE, before
+          # restore_media_tail, which overwrites _tt. No media dir, no restore, no line.
+          _tlog restore-media "$_tt"
+        fi
+      fi
+      NOWHERE_PROGRESS="${_inpb:+$_inpb.T}"   # the tail's "finishing" lines: its own file, read by the join as T
+      if [ "$_mdrc" = 0 ] && [ ! -e "$_inlanes/stop" ]; then
+        _sumt=$(_ms)
+        restore_media_tail "$MEDIADIR"
+        _ssum reown "$_sumt"
+      fi
+      _tlog lane-M "$_tlanes"   # NWP-20261211-05: lane M's wall, from the lanes' start to its status write
+      echo "$_mdrc" > "$_inlanes/M"
+    } &
+    _mpid=$!
+    # NWP-20261207-06 (h62 #6): the #keys fetch runs before the verdict, so that its exit 5 ends the sign-in as
+    # BLANK NET. It stages into keystore-in/<uid>.pre; keystore_restore promotes that at the landing, after
+    # ks_signin_reset. (Superseded by NWP-20261210-03: "An earlier exit 5 skips it" -- it runs as lane K.)
+    {   # lane K: #keys -> keystore-in/<uid>.pre
+      NOWHERE_PROGRESS="${NOWHERE_PROGRESS:+$NOWHERE_PROGRESS.K}"
+      keystore_fetch; _ksrc=$?
+      _tlog lane-K "$_tlanes"   # NWP-20261211-05: lane K's wall
+      echo "$_ksrc" > "$_inlanes/K"
+    } &
+    _kpid=$!
+    if [ -d "$DEDIR" ]; then
+      _inkr="$_inlanes/keep-ready"
+      {   # lane D: #de -> /data/user_de/<uid> (NWP-20261122-21; LANE D above)
+        NOWHERE_PROGRESS="${NOWHERE_PROGRESS:+$NOWHERE_PROGRESS.D}"
+        _dlrc=1   # the vault failed before this lane began: no agent
+        if [ ! -e "$_inlanes/stop" ]; then
+          NOWHERE_RESTORE_OWNER=pkgdirs NOWHERE_RESTORE_OWNED="$_inlanes/de-owned" NOWHERE_KEEP_WAIT="$_inkr" NOWHERE_DOWNLOAD_WORKERS="$_inshare" NOWHERE_PHASE=secure NOWHERE_PARK_KEEP="$(od_park_var keep)" NOWHERE_PARK_SHIPPED="$(od_park_var shipped)" NOWHERE_UNFETCHED_LIST="$(od_park_var de)" NOWHERE_SE_SECRET="$(pwv "$_se_v")" NOWHERE_FIDO2_HMAC="$(pwv "$_fh_v")" "$AGENT" restore s3 "${name}#de" "$(pw "$pass")" "$DEDIR" >> "$LOG" 2>&1 &
+          _dag=$!
+          echo "$_dag" > "$_inlanes/D.pid"
+          [ -e "$_inlanes/stop" ] && { pkill -TERM -P "$_dag"; kill -TERM "$_dag"; } 2>/dev/null
+          wait "$_dag"; _dlrc=$?
+        fi
+        _tlog lane-D "$_tlanes"
+        echo "$_dlrc" > "$_inlanes/D"
+      } &
+      _dpid=$!
+    fi
+    {   # lane S: #sys -> /data/nowhere/acct-hold-<uid> (NWP-20261122-21; LANE S above)
+      NOWHERE_PROGRESS="${NOWHERE_PROGRESS:+$NOWHERE_PROGRESS.S}"
+      _slrc=1   # the vault failed before this lane began: no agent
+      if [ ! -e "$_inlanes/stop" ]; then
+        acct_fetch "$uid" &
+        _sag=$!
+        echo "$_sag" > "$_inlanes/S.pid"
+        [ -e "$_inlanes/stop" ] && { pkill -TERM -P "$_sag"; kill -TERM "$_sag"; } 2>/dev/null
+        wait "$_sag"; _slrc=$?
+      fi
+      _tlog lane-S "$_tlanes"
+      echo "$_slrc" > "$_inlanes/S"
+    } &
+    _spid=$!
+  else
+    # No lane dir, no lane: every restore keeps the whole budget, and the join reads all three statuses as 1 (damage), so
+    # the sign-in lands with `!media(rc=1)` and no #apps or #keys set, as a failed restore does. Lane K removes the
+    # previous sign-in's .pre before it restores; no lane runs, so this removes it here, else keystore_restore would
+    # promote a stale .pre. The stale .appcode goes at the vault's landing, in the `in` arm.
+    if _inksd=$(ks_in_dir); then rm -rf "$_inksd.pre" 2>> "$LOG"; fi
+    _inshare=$_inw; _invw=$_inw
+    echo "[roamd] IN restore lanes NOT started: no lane dir (user $uid) (NWP-20261210-03) $(date)" >> "$LOG"
+  fi
   return 0
 }
 
@@ -11803,8 +12099,9 @@ case "$op" in
     # NWP-20261010-15: a session for this uid starts here, so neither carry may capture until THIS session has
     # applied it (vpn_seal_capture / sync_seal_capture). Keyed by uid, so a straggler sign-in -- always a new user --
     # cannot clear the live session's markers. NWP-20261208-10: and the last refused VPN apply (.vpnwhy), as a uid can
-    # be reused.
-    rm -f "$STATE/.vpnapplied.$uid" "$STATE/.syncapplied.$uid" "$STATE/.syncfp.$uid" "$STATE/.syncbo.$uid" "$STATE/.vpnwhy.$uid" \
+    # be reused. NWP-20261215-01: and the grant's sync due marker (.syncdue), so an earlier session's marker for a
+    # reused uid never applies into this one.
+    rm -f "$STATE/.vpnapplied.$uid" "$STATE/.syncapplied.$uid" "$STATE/.syncfp.$uid" "$STATE/.syncbo.$uid" "$STATE/.vpnwhy.$uid" "$STATE/.syncdue.$uid" \
       "$STATE/.syncretry.$uid" "$STATE/.vpndeferred.$uid" "$STATE/.vpnretry.$uid" 2>/dev/null
     rm -f "$STATE/.navapplied.$uid" "$STATE/.aodapplied.$uid" 2>/dev/null   # NWP-20261108-17: nav/AOD likewise
     rm -f "$STATE/.a11yapplied.$uid" 2>/dev/null   # NWP-20261108-15: same reason, for a11y_seal_capture
@@ -12001,6 +12298,7 @@ case "$op" in
     # whose restore could not reach the store. The verdict after this chain reads both. _cerp is the pid of the CE
     # reown job, empty when none runs (NWP-20261210-04).
     _ceok=""; _innet=""; _cerp=""
+    _tv=""   # NWP-20261211-04: when the vault restore began, for TIMING in-vault (its wall, either way)
     if [ -n "$_probe" ]; then
       :   # the key check could not tell: answered above, before the commit arm
     elif [ "$fido2_needed" = 1 ] && [ -z "$fresh_hmac" ]; then
@@ -12013,15 +12311,35 @@ case "$op" in
       # stash from waving a keyless straggler THROUGH the guard).
       print -r -- "[roamd] IN $(qn "$name") NEEDKEY (2FA, no key asserted) $(date)" >> "$LOG"
       echo "NEEDKEY" > "$RES"
-    elif od_shipped_prep && NOWHERE_PARK_KEEP="$(od_park_var keep)" NOWHERE_PARK_SHIPPED="$(od_park_var shipped)" NOWHERE_UNFETCHED_LIST="$(od_park_var ce)" NOWHERE_PHASE=apps NOWHERE_CLAIMS_SEED="$STATE/claims.seed" NOWHERE_SE_SECRET="$(pwv "$_se_v")" NOWHERE_FIDO2_HMAC="$(pwv "$_fh_v")" "$AGENT" restore s3 "$name" "$(pw "$pass")" "$USERDIR" >> "$LOG" 2>&1; then
+    elif in_lanes_early && od_shipped_prep && _tv=$(_ms) && NOWHERE_RESTORE_OWNER=pkgdirs NOWHERE_RESTORE_OWNED="${_inkr:+$_inlanes/ce-owned}" NOWHERE_KEEP_READY="$_inkr" NOWHERE_DOWNLOAD_WORKERS="$_invw" NOWHERE_PARK_KEEP="$(od_park_var keep)" NOWHERE_PARK_SHIPPED="$(od_park_var shipped)" NOWHERE_UNFETCHED_LIST="$(od_park_var ce)" NOWHERE_PHASE=apps NOWHERE_CLAIMS_SEED="$STATE/claims.seed" NOWHERE_SE_SECRET="$(pwv "$_se_v")" NOWHERE_FIDO2_HMAC="$(pwv "$_fh_v")" "$AGENT" restore s3 "$name" "$(pw "$pass")" "$USERDIR" >> "$LOG" 2>&1; then
       _ceok=1
+      _tlog in-vault "$_tv"   # NWP-20261211-04: the vault restore's wall, from its start to here
+      # NWP-20261122-21: the vault landed, so its keep list is final: lane D's wait ends here at the latest, even when the
+      # vault never ran the pass that signals (LANE D, above in_lanes_early).
+      [ -z "$_inkr" ] || ( : > "$_inkr" ) 2>> "$LOG"   # the subshell form: a failed bare redirection ends mksh (NWP-20261114-09)
       # NWP-20261210-03 (backlog §B 'A nearly empty profile takes about 85 s from submit to home; target under 60 s',
-      # cause 1): the #media, #apps code and #keys restores run from here as three background LANES (M, A, K), beside
-      # the foreground chain (the CE reown, #de, the DE reown, #sys, the MMS remap), and are joined before the verdict.
+      # cause 1): the #media, #apps code and #keys restores run as three background LANES (M, A, K), beside the
+      # foreground chain (the CE reown, #de, the DE reown, #sys, the MMS remap), and are joined before the verdict.
       # The orderings that must hold:
-      # (a) the vault restore above runs first and alone: it is the login gate, and the #139/#734 heal runs only from
-      #     the bare restore. The lanes start here, once it landed. None writes $USERDIR (#media -> /data/media/<uid>,
-      #     #apps -> user 0's .appcode, #keys -> keystore-in/<uid>.pre), so none waits for the CE reown.
+      # (a) NWP-20261211-04 (cause 8; supersedes "the vault restore above runs first and alone ... The lanes start here,
+      #     once it landed"): lanes M and K start BESIDE the vault restore, in in_lanes_early, the first term of its
+      #     elif; lane A starts here, once it landed. The vault restore is still the login gate: a vault that fails stops
+      #     M and K and removes what they staged (the else below). Each scope still refuses on its own read, so the
+      #     #139/#734 heal of the bare restore no longer has to precede them. Which scope needs the vault first:
+      #     - #media (lane M, /data/media/<uid>: the user made for this attempt) and #keys (lane K, keystore-in/<uid>.pre,
+      #       staged only, promoted at the landing after ks_signin_reset) read nothing the vault writes and touch nothing
+      #       another session owns: they start beside it.
+      #     - #de waits for the vault: its restore reads the keep list the vault writes (NOWHERE_PARK_KEEP=$(od_park_var
+      #       keep), nowhere-appkeep under /data/user/<uid>). Started earlier, it would fetch every parked app's DE data.
+      #       (Superseded by NWP-20261122-21: "#de waits for the vault" -- lane D starts it beside the vault, and only
+      #       the restore's keep-list read waits, for the vault's keep-ready signal; LANE D, above in_lanes_early.)
+      #     - #sys waits for the vault: acct_restore writes the CE user dir, after the CE reown barrier below.
+      #       (Superseded in part by NWP-20261122-21: "#sys waits for the vault" -- its restore, which writes only the
+      #       hold, runs in lane S beside the vault; acct_restore's write of the CE user dir still follows the barrier.)
+      #     - #apps code (lane A) reads nothing the vault writes, but it removes and rewrites user 0's SHARED .appcode
+      #       (the on-demand chunk keep of NWP-20261210-10 lives there). A sign-in whose vault fails must leave that
+      #       alone, so lane A starts here.
+      #     None of the lanes writes $USERDIR, so none waits for the CE reown.
       # (b) the DE reown and restorecon follow #de; the MMS remap follows #de (it rewrites DE paths in the CE db) and
       #     the CE reown. All stay in the foreground, in today's order. (Superseded in part by NWP-20261210-04: "the CE
       #     reown ... stay in the foreground" -- the CE reown and relabel run as one background job, joined at its one
@@ -12032,46 +12350,15 @@ case "$op" in
       # (e) acct_restore (#sys) ends before the OK, because provisionRoamedApps runs after it: unchanged, foreground.
       # ONE DOWNLOAD BUDGET: up to four restores run at once (#de or #sys, and the three lanes), so each agent restore
       # gets a quarter of NOWHERE_DOWNLOAD_WORKERS (24 when unset, not a number, under 4, or seven digits or more) as a
-      # prefix on its own command line, never exported. acct_restore and keystore_fetch read _inshare. The vault
-      # restore above kept the whole budget.
+      # prefix on its own command line, never exported. acct_restore and keystore_fetch read _inshare. (Superseded by
+      # NWP-20261211-04: "The vault restore above kept the whole budget" -- while M and K run beside it, it gets the
+      # rest, _invw, 12 of 24; in_lanes_early sets both.)
       # PROGRESS: the foreground keeps NOWHERE_PROGRESS. Each lane writes $NOWHERE_PROGRESS.<lane>, so two scopes never
       # write one file; lane M's media tail writes its own $NOWHERE_PROGRESS.T, so its "finishing" lines never replace
       # the #media label before the join shows it. The join relays M, T, A, K in that order: the gate's bar shows each
       # label once, in the old order. A lane's LAST step writes its status to $_inlanes/<lane>: a child's variables
       # never reach here.
-      MEDIADIR="/data/media/$uid"
-      CHOOSER0="/data/user/0/com.nowhere.chooser/files"
-      APPCODE="$CHOOSER0/.appcode"
-      _inw=${NOWHERE_DOWNLOAD_WORKERS:-24}
-      case "$_inw" in ''|*[!0-9]*|???????*) _inw=24 ;; esac   # seven digits or more would pass mksh's 32-bit arithmetic
-      while :; do case "$_inw" in 0?*) _inw=${_inw#0} ;; *) break ;; esac; done   # 010 is ten, never octal
-      [ "$_inw" -ge 4 ] || _inw=24
-      _inshare=$(( _inw / 4 ))
-      _inlanes="$STATE/in-lanes.$$"; _mpid=""; _apid=""; _kpid=""
-      if [ -n "${NOWHERE_PROGRESS:-}" ]; then
-        for _ln in M T A K; do rm -f "$NOWHERE_PROGRESS.$_ln" "$NOWHERE_PROGRESS.$_ln.tmp" 2>> "$LOG"; done
-      fi
-      _tlanes=$(_ms)
-      rm -rf "$_inlanes" 2>> "$LOG"
-      if mkdir -m 700 "$_inlanes" 2>> "$LOG"; then
-        {   # lane M: #media -> /data/media/<uid>, and its tail on 0
-          _inpb="${NOWHERE_PROGRESS:-}"
-          NOWHERE_PROGRESS="${NOWHERE_PROGRESS:+$NOWHERE_PROGRESS.M}"
-          _mdrc=skip
-          _tt=$(_ms)
-          [ -d "$MEDIADIR" ] && { NOWHERE_DOWNLOAD_WORKERS="$_inshare" NOWHERE_PHASE=media NOWHERE_SE_SECRET="$(pwv "$_se_v")" NOWHERE_FIDO2_HMAC="$(pwv "$_fh_v")" "$AGENT" restore s3 "${name}#media" "$(pw "$pass")" "$MEDIADIR" >> "$LOG" 2>&1; _mdrc=$?; }
-          # NWP-20261202-18: the pre-gate #media restore's wall time, failed ones included. Logged HERE, before
-          # restore_media_tail, which overwrites _tt. No media dir, no restore, no line.
-          [ "$_mdrc" = skip ] || _tlog restore-media "$_tt"
-          NOWHERE_PROGRESS="${_inpb:+$_inpb.T}"   # the tail's "finishing" lines: its own file, read by the join as T
-          if [ "$_mdrc" = 0 ]; then
-            _sumt=$(_ms)
-            restore_media_tail "$MEDIADIR"
-            _ssum reown "$_sumt"
-          fi
-          echo "$_mdrc" > "$_inlanes/M"
-        } &
-        _mpid=$!
+      if [ -d "$_inlanes" ]; then
         # App CODE restore (#200): restore the opted-in user-installed APK bytes (the name#apps scope) into the
         # USER-0 chooser's files dir so the device-owner chooser can PackageInstaller them back for the roamed
         # user (the su:s0 worker can't pm-install -- the device-owner wall). Root writes there, then chown+relabel
@@ -12107,27 +12394,14 @@ case "$op" in
             _tlog appcode-agent "$_tt"   # the blank/failed arm still reports the wall -- an empty scope's cost was invisible before
             rm -rf "$APPCODE"
           fi
+          _tlog lane-A "$_tlanes"   # NWP-20261211-05: lane A's wall
           echo "$_aprc" > "$_inlanes/A"
         } &
         _apid=$!
-        # NWP-20261207-06 (h62 #6): the #keys fetch runs before the verdict, so that its exit 5 ends the sign-in as
-        # BLANK NET. It stages into keystore-in/<uid>.pre; keystore_restore promotes that at the landing, after
-        # ks_signin_reset. (Superseded by NWP-20261210-03: "An earlier exit 5 skips it" -- it runs as lane K.)
-        {   # lane K: #keys -> keystore-in/<uid>.pre
-          NOWHERE_PROGRESS="${NOWHERE_PROGRESS:+$NOWHERE_PROGRESS.K}"
-          keystore_fetch; _ksrc=$?
-          echo "$_ksrc" > "$_inlanes/K"
-        } &
-        _kpid=$!
       else
-        # No lane dir, no lane: the foreground keeps the whole budget, and the join reads all three statuses as 1
-        # (damage), so the sign-in lands with `!media(rc=1)` and no #apps or #keys set, as a failed restore does.
-        # Lanes A and K remove the previous sign-in's staging before they restore; no lane ran, so this arm removes it
-        # here. Else the chooser would install a stale .appcode set, and keystore_restore promote a stale .pre.
+        # No lane dir (in_lanes_early started no lane): lane A removes the previous sign-in's .appcode before it
+        # restores, so this removes it here, now that the vault landed. Else the chooser would install a stale set.
         rm -rf "$APPCODE" 2>> "$LOG"
-        if _inksd=$(ks_in_dir); then rm -rf "$_inksd.pre" 2>> "$LOG"; fi
-        _inshare=$_inw
-        echo "[roamd] IN restore lanes NOT started: no lane dir (user $uid) (NWP-20261210-03) $(date)" >> "$LOG"
       fi
       relabel_launcher "$uid" "$USERDIR"   # rewrite home-layout serial so the launcher keeps it (see above)
       # NWP-20261210-04: the CE reown and relabel run as ONE background job, beside the #de restore and its tail below.
@@ -12137,7 +12411,8 @@ case "$op" in
       # under /data/user/<uid>). So the ONE barrier (`wait "$_cerp"`) sits just before acct_restore, at this branch's
       # top level, and every path reaches it, a #de exit 5 included: the MMS remap and the verdict follow it. (#media, #apps
       # and keystore_fetch run in the lanes started at the vault's landing, NWP-20261210-03; none writes $USERDIR, so none
-      # waits for this job.) relabel_launcher stays in the foreground BEFORE the fork: it writes launcher.db as
+      # waits for this job. Superseded in part by NWP-20261211-04: lanes M and K start beside the vault restore; lane A
+      # still starts at its landing.) relabel_launcher stays in the foreground BEFORE the fork: it writes launcher.db as
       # root, and the reown must follow it. TIMING reown-ce and restorecon-ce now time the background job; TIMING
       # reown-ce-wait is what the sign-in still waits for it, and the CE `_ssum reown` counts that wait
       # (core/agent/signin_summary.go).
@@ -12170,7 +12445,9 @@ case "$op" in
 #
 # The libselinux bug is fixed separately (editions/endospore/build/patches/libselinux-pkgdir-uid-aliasing.sh),
 # so -D would be safe again. It is still not re-enabled here: nothing needs it.
-      ( _cett=$(_ms); remap_per_pkg "$USERDIR"; _tlog reown-ce "$_cett"; _cett=$(_ms); restorecon -R "$USERDIR" 2>> "$LOG"; _tlog restorecon-ce "$_cett" ) &
+      # NWP-20261122-21: the vault restore owned its entries when it left its marker (remap_per_pkg ... owned).
+      _ceo=""; [ -n "$_inkr" ] && [ -e "$_inlanes/ce-owned" ] && _ceo=owned
+      ( _cett=$(_ms); remap_per_pkg "$USERDIR" "$_ceo"; _tlog reown-ce "$_cett"; _cett=$(_ms); restorecon -R "$USERDIR" 2>> "$LOG"; _tlog restorecon-ce "$_cett" ) &
       _cerp=$!
       # Roam completeness: also restore device-encrypted per-user app data and the shared media tree
       # (photos, downloads, files), each on its own store ref (name#de / name#media) so a fresh profile
@@ -12179,24 +12456,61 @@ case "$op" in
       # this chain (NWP-20261124-05). NWP-20261113-15: each restore's outcome is kept (_derc / _mdrc: its exit
       # status, or `skip` when the dir is absent) for the IN line below; the tail still runs only on 0.
       DEDIR="/data/user_de/$uid"
-      _derc=skip
-      [ -d "$DEDIR" ] && { NOWHERE_DOWNLOAD_WORKERS="$_inshare" NOWHERE_PHASE=secure NOWHERE_PARK_KEEP="$(od_park_var keep)" NOWHERE_PARK_SHIPPED="$(od_park_var shipped)" NOWHERE_UNFETCHED_LIST="$(od_park_var de)" NOWHERE_SE_SECRET="$(pwv "$_se_v")" NOWHERE_FIDO2_HMAC="$(pwv "$_fh_v")" "$AGENT" restore s3 "${name}#de" "$(pw "$pass")" "$DEDIR" >> "$LOG" 2>&1; _derc=$?; }
+      _derc=skip; _derl=""
+      # NWP-20261122-21: lane D started this restore beside the vault (LANE D, above in_lanes_early). Wait for it here,
+      # where it used to start, relaying its progress while it runs, and read its status; a lane that died without one
+      # reads as 1. Its end is tested as the join tests a lane's: the status file, a gone pid, or a zombie (dash reaps a
+      # background job only at `wait`). No lane D (no lane dir): the restore runs here, in the foreground, as before.
+      if [ -n "$_dpid" ]; then
+        _derl=1   # lane D ran this restore: its owned marker may stand (the DE reown below)
+        _tt=$(_ms)
+        while [ ! -e "$_inlanes/D" ] && kill -0 "$_dpid" 2>/dev/null; do
+          _lst=""; read -r _lst 2>/dev/null < "/proc/$_dpid/stat"
+          case "$_lst" in ''|*') Z '*|*') X '*) break ;; esac
+          if [ -n "${NOWHERE_PROGRESS:-}" ] && [ -s "$NOWHERE_PROGRESS.D" ] && cp -f "$NOWHERE_PROGRESS.D" "$_inlanes/relay" 2>/dev/null; then
+            mv -f "$_inlanes/relay" "$NOWHERE_PROGRESS" 2>/dev/null
+          fi
+          sleep 0.2
+        done
+        wait "$_dpid"
+        _derc=1
+        if [ -f "$_inlanes/D" ]; then read -r _derc < "$_inlanes/D" || _derc=1; fi
+        case "$_derc" in [0-9]|[0-9][0-9]|[0-9][0-9][0-9]) ;; *) _derc=1 ;; esac
+        _dpid=""
+        _tlog de-wait "$_tt"
+      else
+        [ -d "$DEDIR" ] && { NOWHERE_RESTORE_OWNER=pkgdirs NOWHERE_DOWNLOAD_WORKERS="$_inshare" NOWHERE_PHASE=secure NOWHERE_PARK_KEEP="$(od_park_var keep)" NOWHERE_PARK_SHIPPED="$(od_park_var shipped)" NOWHERE_UNFETCHED_LIST="$(od_park_var de)" NOWHERE_SE_SECRET="$(pwv "$_se_v")" NOWHERE_FIDO2_HMAC="$(pwv "$_fh_v")" "$AGENT" restore s3 "${name}#de" "$(pw "$pass")" "$DEDIR" >> "$LOG" 2>&1; _derc=$?; }
+      fi
       if [ "$_derc" = 0 ]; then
         _sumt=$(_ms)
-        _tt=$(_ms); remap_per_pkg "$DEDIR"; _tlog reown-de "$_tt"; _tt=$(_ms); restorecon -R "$DEDIR" 2>> "$LOG"; _tlog restorecon-de "$_tt"
+        _deo=""; [ -n "$_derl" ] && [ -e "$_inlanes/de-owned" ] && _deo=owned   # NWP-20261122-21: as the CE reown
+        _tt=$(_ms); remap_per_pkg "$DEDIR" "$_deo"; _tlog reown-de "$_tt"; _tt=$(_ms); restorecon -R "$DEDIR" 2>> "$LOG"; _tlog restorecon-de "$_tt"
         _ssum reown "$_sumt"
       fi
       # NWP-20261124-05: a #de restore that could not reach the store ends the sign-in (the verdict below). The
       # account and MMS steps would spend minutes failing on the same dead network, so neither runs. (Superseded by
       # NWP-20261210-03: "#media, #apps and #keys ... none of them runs" -- those lanes started at the vault's landing,
-      # and the join waits for them, each bounded by its own store windows.)
+      # and the join waits for them, each bounded by its own store windows. Since NWP-20261211-04 lanes M and K start
+      # beside the vault restore.)
       if [ "$_derc" = 5 ]; then _innet=de; fi
       # NWP-20261210-04: the ONE barrier for the CE job above, before acct_restore (the first later writer of $USERDIR: it
       # removes the account marks there), on every path out of this branch.
       if [ -n "$_cerp" ]; then _sumt=$(_ms); _tt=$(_ms); wait "$_cerp" 2>/dev/null; _tlog reown-ce-wait "$_tt"; _ssum reown "$_sumt"; _cerp=""; fi
+      # NWP-20261122-21: lane S fetched #sys into the hold beside the vault; wait for it and read its status (1 when it
+      # died without one), on every path, so no lane is left running. Lane S writes only the hold, so the wait is not
+      # part of the CE barrier above. No lane S (no lane dir): acct_restore restores, as before.
+      _slrc=""
+      if [ -n "$_spid" ]; then
+        _sumt=$(_ms)
+        wait "$_spid"; _slrc=1
+        if [ -f "$_inlanes/S" ]; then read -r _slrc < "$_inlanes/S" || _slrc=1; fi
+        case "$_slrc" in [0-9]|[0-9][0-9]|[0-9][0-9][0-9]) ;; *) _slrc=1 ;; esac
+        _spid=""
+        _tlog sys-wait "$_sumt"
+      fi
       if [ -z "$_innet" ]; then
         _sumt=$(_ms)
-        acct_restore "$uid"; _acrc=$?   # #DIA-20260802-02: restore the AccountManager account rows (name#sys) BEFORE provisionRoamedApps installs the authenticator
+        if [ -n "$_slrc" ]; then acct_restore "$uid" "$_slrc"; else acct_restore "$uid"; fi; _acrc=$?   # #DIA-20260802-02: restore the AccountManager account rows (name#sys) BEFORE provisionRoamedApps installs the authenticator
         _ssum acct "$_sumt"
         # NWP-20261207-06 (h62 #6): a #sys restore that could not reach the store ends the sign-in (the verdict below).
         if [ "$_acrc" = 5 ]; then _innet=sys; fi
@@ -12237,11 +12551,30 @@ case "$op" in
       # pid is gone or a zombie (dash reaps a background job only at `wait`). DWELL: a source that showed a frame keeps it on
       # NOWHERE_PROGRESS for at least three ticks (0.6 s) before the next one replaces it, because the login daemon
       # reads the file every 500 ms: a lane that ended before the foreground chain would otherwise flash past unseen,
-      # and its label would never show. Each lane is then waited for by its own pid, never a bare `wait`, and its
-      # status read back. A missing or unreadable status file (a lane that died) reads as 1, never 0.
+      # and its label would never show. (Superseded by NWP-20261211-05, backlog §B 'A nearly empty profile takes about
+      # 85 s from submit to home; target under 60 s', cause 10: "a lane that ended before the foreground chain would
+      # otherwise flash past unseen" -- a lane that had ALREADY ended when the foreground reached this join is not
+      # relayed and does not dwell. Its work ran under the foreground's label, nothing is left to show, and the dwell
+      # was what the sign-in waited: 0.6 s for each of M, T, A and K. A lane still running here is relayed with the
+      # dwell, as before. _lend holds the lanes ended at entry, all three tested before any relay.)
+      # Each lane is then waited for by its own pid, never a bare `wait`, and its status read back. A missing or
+      # unreadable status file (a lane that died) reads as 1, never 0.
+      _tlog in-fg "$_tlanes"   # NWP-20261211-05: the foreground's wall, from the lanes' start to this join
+      _tj=$(_ms); _lend=""
+      for _lf in M A K; do
+        case "$_lf" in M) _lp="$_mpid" ;; A) _lp="$_apid" ;; *) _lp="$_kpid" ;; esac
+        [ -n "$_lp" ] || continue
+        if [ -e "$_inlanes/$_lf" ] || ! kill -0 "$_lp" 2>/dev/null; then
+          _lend="$_lend$_lf"
+        else
+          _lst=""; read -r _lst 2>/dev/null < "/proc/$_lp/stat"
+          case "$_lst" in ''|*') Z '*|*') X '*) _lend="$_lend$_lf" ;; esac
+        fi
+      done
       for _ln in M T A K; do
         case "$_ln" in M|T) _lp="$_mpid"; _lf=M ;; A) _lp="$_apid"; _lf=A ;; *) _lp="$_kpid"; _lf=K ;; esac
         [ -n "$_lp" ] || continue
+        case "$_lend" in *"$_lf"*) continue ;; esac   # ended before the join: not relayed, no dwell (NWP-20261211-05)
         _lk=-1   # ticks slept since this source's first frame was shown; -1: none shown yet
         while :; do
           _ld=""
@@ -12272,12 +12605,13 @@ case "$op" in
       case "$_mdrc" in skip|[0-9]|[0-9][0-9]|[0-9][0-9][0-9]) ;; *) _mdrc=1 ;; esac
       case "$_aprc" in skip|[0-9]|[0-9][0-9]|[0-9][0-9][0-9]) ;; *) _aprc=1 ;; esac
       case "$_ksrc" in [0-9]|[0-9][0-9]|[0-9][0-9][0-9]) ;; *) _ksrc=1 ;; esac
+      _tlog in-join "$_tj"   # NWP-20261211-05: the join's wall: the relay, the pid waits and the status reads
       _tlog in-lanes "$_tlanes"
       rm -rf "$_inlanes" 2>> "$LOG"
       if [ -n "${NOWHERE_PROGRESS:-}" ]; then
-        for _ln in M T A K; do rm -f "$NOWHERE_PROGRESS.$_ln" "$NOWHERE_PROGRESS.$_ln.tmp" 2>> "$LOG"; done
+        for _ln in M T A K D S; do rm -f "$NOWHERE_PROGRESS.$_ln" "$NOWHERE_PROGRESS.$_ln.tmp" 2>> "$LOG"; done
       fi
-      unset _inshare _ln _lp _lf _lk _ld _lst _tlanes
+      unset _inshare _invw _ln _lp _lf _lk _ld _lst _tlanes _tj _lend _dpid _spid _inkr
       # The scope verdict's precedence, as decided: de, sys, media, apps, keys. The first restore that could not reach
       # the store (exit 5) names _innet; the verdict below reads it. The foreground's own _innet (de or sys) only
       # skipped its later steps; the verdict is decided here, from every status.
@@ -12295,6 +12629,32 @@ case "$op" in
       # $? is still the vault restore's status: it is the last command run, as the elif's condition. Read it
       # first, before anything else runs.
       _rrc=$?
+      [ -z "$_tv" ] || _tlog in-vault "$_tv"   # NWP-20261211-04: the vault restore's wall, from its start to here
+      # NWP-20261211-04: lanes M and K started beside the vault restore (in_lanes_early). This sign-in does not land,
+      # so they stop now: the stop file first, then every pid a lane wrote is TERMed (its children first: toybox's
+      # timeout may not forward TERM), then each lane is waited for by its own pid. A lane that wrote no pid yet sees
+      # the stop file after it writes one and TERMs its own agent. Nothing here waits for a download to finish, so a
+      # damaged vault on a large #media profile does not hold the BLANK. Then what they staged goes: keystore-in/<uid>.pre,
+      # the lane progress files and the lane dir. User 0's .appcode is left alone: lane A never started.
+      if [ -d "$_inlanes" ]; then
+        ( : > "$_inlanes/stop" ) 2>> "$LOG"   # the subshell form: a failed bare redirection ends mksh (NWP-20261114-09)
+        for _lpf in "$_inlanes"/*.pid; do
+          [ -f "$_lpf" ] || continue
+          _lp=""; read -r _lp < "$_lpf"
+          case "$_lp" in ''|*[!0-9]*) continue ;; esac
+          { pkill -TERM -P "$_lp"; kill -TERM "$_lp"; } 2>/dev/null
+        done
+      fi
+      for _lp in "$_mpid" "$_kpid" "$_dpid" "$_spid"; do   # NWP-20261122-21: lanes D and S too (D's writes go with the user)
+        [ -n "$_lp" ] && wait "$_lp"
+      done
+      if _kpd=$(ks_in_dir); then rm -rf "$_kpd.pre" 2>> "$LOG"; fi   # what lane K staged
+      rm -rf "/data/nowhere/acct-hold-$uid" 2>> "$LOG"   # NWP-20261122-21: what lane S staged, account rows in cleartext
+      rm -rf "$_inlanes" 2>> "$LOG"
+      if [ -n "${NOWHERE_PROGRESS:-}" ]; then
+        for _ln in M T A K D S; do rm -f "$NOWHERE_PROGRESS.$_ln" "$NOWHERE_PROGRESS.$_ln.tmp" 2>> "$LOG"; done
+      fi
+      unset _inshare _invw _ln _lp _lpf _tlanes _dpid _spid _inkr
       # The restore FAILED. Not a wrong passphrase: a head that does not exist restores as "empty -> nothing"
       # and exits 0, and the daemon makes that a throwaway (NWP-20260910-06 corrected the line that said
       # otherwise). Exit 5 is exitStoreUnreachable: the store could not be reached after every retry, so the
@@ -12329,14 +12689,29 @@ case "$op" in
       rm -rf "$APPCODE" "$_inlanes" 2>> "$LOG"
       echo "BLANK NET" > "$RES"
     elif [ "$_ceok" = 1 ]; then
+      # NWP-20261211-05 (backlog §B 'A nearly empty profile takes about 85 s from submit to home; target under 60 s',
+      # cause 11): the Bluetooth reset (#154, below) runs as a background JOB beside the rest of this tail, and is joined
+      # by its pid just before the IN line, so before the OK. It starts here, after the verdict: a refused sign-in never
+      # clears the phone's Bluetooth. It is safe beside the other steps: bt_reset reads only the chooser's bt-bond-* and
+      # bt-name-* files under $USERDIR, and writes $BT_DIR, $BT_APP_DIRS and user 0's Bluetooth name settings; no other
+      # step of this branch reads or writes those. BT_RESTORED is a global, lost in the job's subshell, so the job writes
+      # `<rc> <BT_RESTORED>` to a file in a private dir (mktemp -d in $STATE); the join reads it, and a missing or
+      # unreadable result reads as failed. Nothing in this tail moves after the switch. Each step logs TIMING in-tail-*.
+      _ttail=$(_ms); _btrd=$(mktemp -d -p "$STATE" 2>> "$LOG") || _btrd=""
+      ( _tbt=$(_ms); bt_reset "$USERDIR"; _btjrc=$?; [ -z "$_btrd" ] || echo "$_btjrc ${BT_RESTORED:-}" > "$_btrd/bt" 2>> "$LOG"; _tlog in-tail-bt "$_tbt" ) &
+      _btpid=$!
       # NWP-20261117-16: a refused or failed sign-in is a no-op on the live or cold-locked session (the arm's rule),
       # so the stop waits for the landed CE restore. It stays before the OK reply: GRANT-PERMS starts this session's
       # mediad after it, and the sweep detaches every user's mounts. The reap, dropcaches and both media sweeps stop
       # mediad themselves.
+      # Serial (NWP-20261211-05): the first FOREGROUND step; bt_reset touches no media path, so the job beside it changes nothing it relies on.
+      _tit=$(_ms)
       stop_mediad   # NWP-20261117-16: a predecessor's media daemon goes only once this sign-in has landed
+      _tlog in-tail-mediad "$_tit"; _tit=$(_ms)
       # App provisioning: surface the roamed launchable-app list (the chooser sealed it into its own files
       # dir with the data) into the RAM tmpfs, so the daemon can hand it back to the chooser to reinstall
       # the apps for the fresh user (the worker can't do pm under the device owner).
+      # Serial (NWP-20261211-05): the gate reads these surfaced .out files after the OK, so they are written before it.
       ( : > "$STATE/apps.out" )
       [ -f "$USERDIR/com.nowhere.chooser/files/nowhere-apps.list" ] \
         && cp "$USERDIR/com.nowhere.chooser/files/nowhere-apps.list" "$STATE/apps.out" 2>> "$LOG"
@@ -12349,6 +12724,7 @@ case "$op" in
       [ -f "$USERDIR/com.nowhere.chooser/files/nowhere-doze-apps" ] \
         && { cp "$USERDIR/com.nowhere.chooser/files/nowhere-doze-apps" "$STATE/doze-apps.out" 2>> "$LOG" \
              || rm -f "$STATE/doze-apps.out"; }
+      # Serial (NWP-20261211-05): keystore_restore follows ks_signin_reset, which drops the other sessions' staging first.
       ks_signin_reset "$uid"   # NWP-20261108-01: this landed sign-in drops every other session's Keystore staging, before keystore_restore
       # NWP-20261108-06, NWP-20261207-06: keystore_fetch ran before the verdict, on every sign-in that reaches here; this promotes what it staged
       keystore_restore   # #210 p2: promote the name#keys bundles keystore_fetch staged; keystore_register promotes each bundle at the tap
@@ -12387,20 +12763,22 @@ case "$op" in
       # gate's seed (applied with auto-detection on, never an override). From its own sibling file, never nowhere-prefs.
       tz_surface "$USERDIR" "$STATE/prefs.out"
       sroam_surface "$USERDIR" "$STATE/prefs.out"   # NWP-20261130-12 (Q012): the curated settings, for the gate's apply
+      _tlog in-tail-surface "$_tit"
       # #154: clear the device of whatever Bluetooth state is on it, then lay THIS profile's back down. Running
       # the clear at login as well as logoff is what covers the session ends that never reach a logoff seal --
       # a cold-lock, a battery death, a crash mid-seal. It also makes the next capture self-attributing.
-      if bt_reset "$USERDIR"; then
-        echo "[roamd] bt: device cleared, $BT_RESTORED profile file(s) restored (user $uid, login) $(date)" >> "$LOG"
-      else
-        echo "[roamd] bt ERR: device NOT cleared at login (user $uid) -- see the bt ERR above $(date)" >> "$LOG"
-      fi
+      # (NWP-20261211-05: the clear runs as the job started at the top of this branch, and its two lines are logged
+      # at its join, before the IN line.)
+      # Serial (NWP-20261211-05): hold_ondemand follows every restore and precedes the chooser's placeholders.
+      _tit=$(_ms)
       # #204: LAST restore step -- park each on-demand app's restored CE+DE data into .nowhere-odhold BEFORE the
       # chooser installs its archived placeholder (which would else find the root-owned dir and WIPE it). The tap's
       # odrestore op moves it back + reowns + re-grants perms. Runs after ALL restores/remaps so nothing it moves is
       # still being reowned, and before the OK that lets the chooser run provisionRoamedApps.
       hold_ondemand "$uid"
       od_parked_report "$uid"   # NWP-20261119-17: how much On-demand/Auto data the restores fetched only to park
+      _tlog in-tail-hold "$_tit"; _tit=$(_ms)
+      # Serial (NWP-20261211-05): the marker rm's below precede the claims install and the chooser's first read.
       # #204 perms carry-forward fix (DIA-20260726-08): reset the on-demand "materialised THIS session" marker at
       # login. capturePerms uses it to decide whether an on-demand app's grants are LIVE-authoritative (materialised
       # this session -> trust the live enum, honour an in-session revoke) or must be CARRIED FORWARD (placeholder all
@@ -12531,11 +12909,13 @@ case "$op" in
       # this rm is the first. A held list carried in from another handset would otherwise be published under
       # THIS unit id at the first seal -- claiming, in our name, apps the other phone is actually using.
       rm -f "$USERDIR/com.nowhere.chooser/files/nowhere-appheld.list" 2>>"$LOG"
+      _tlog in-tail-claims "$_tit"
       # #204 (DIA-20260726-08): clear any leftover archived placeholder record from a prior session BEFORE the chooser
       # raises this login's placeholders, so the raise can't collide into a label-less ghost. Reads the ondemand set
       # from the restored .appcode manifest (the exact set about to be raised). Idempotent + self-healing; replaces the
       # fragile logoff-time reap. Must follow hold_ondemand (data already parked) and precede the chooser's raise.
       # NWP-20261125-01: with the uid it CHECKS that park and skips (and lists) an app whose data was left in place.
+      # Serial (NWP-20261211-05): reap_stale_ondemand follows hold_ondemand and stays before the switch (2026-11-18 #1).
       _sumt=$(_ms)
       reap_stale_ondemand "$CHOOSER0/.appcode/manifest.tsv" "$uid"
       # DIA-20260730-06 amnesia backstop: reap ANY chooser-provisioned pkg not in THIS profile's manifest (a leak
@@ -12544,6 +12924,21 @@ case "$op" in
       # globals they did not declare is what caused the roam data-loss saga.
       reap_orphan_provisioned "$CHOOSER0/.appcode/manifest.tsv" "$uid"
       _ssum reap "$_sumt"
+      _tlog in-tail-reap "$_sumt"   # the reap's own start: _sumt is read at the same instant
+      # Serial (NWP-20261211-05): bt_reset clears the last profile's bonds, and removing data is never deferred, so its job is joined before the OK.
+      _tit=$(_ms); wait "$_btpid" 2>/dev/null; _tlog in-tail-bt-wait "$_tit"
+      _btjrc=1; _btjn=""
+      if [ -n "$_btrd" ] && [ -r "$_btrd/bt" ]; then read -r _btjrc _btjn < "$_btrd/bt" 2>/dev/null || _btjrc=1; fi
+      case "$_btjn" in ''|*[!0-9]*) _btjrc=1 ;; esac   # a result without a count is not a result
+      [ -z "$_btrd" ] || rm -rf "$_btrd" 2>> "$LOG"
+      if [ "$_btjrc" = 0 ]; then
+        BT_RESTORED=$_btjn
+        echo "[roamd] bt: device cleared, $BT_RESTORED profile file(s) restored (user $uid, login) $(date)" >> "$LOG"
+      else
+        echo "[roamd] bt ERR: device NOT cleared at login (user $uid) -- see the bt ERR above $(date)" >> "$LOG"
+      fi
+      _tlog in-tail "$_ttail"
+      unset _btrd _btpid _btjrc _btjn _tit _ttail
       # NWP-20261113-15: the scopes are the restores' real outcomes, no longer the fixed literal `(+de +media)`. On
       # lynx 2026102201 (NWP-20261024-18) Wi-Fi was cut during the #media chunk download: roam.log read
       # `ERR: fetch chunk 80 ...` and then `IN "<profile>" -> user 18 (+de +media)`, a sign-in called restored although
@@ -13476,14 +13871,66 @@ EOF_MT
     [ -f "$STATE/.fido2hmac" ] && _fh_v="$(cat "$STATE/.fido2hmac")"
     CHOOSERU="$USERDIR/com.nowhere.chooser/files"   # $USERDIR=/data/user/$uid -- the ROAMED user (the receiver)
     APPCODE="$CHOOSERU/.appcode"
+    # NWP-20261214-01: kind `staged` (roam.req line 6) -- the login daemon already downloaded and size-checked this
+    # app's APK set into /data/nowhere/matapp/<uid>/<pkg> before it queued for this slot (app_prefetch.go), so this op
+    # holds the slot only for the data fetch and the copy below. A staged op with no usable stage answers ERR-FETCH
+    # and never falls back to restore-app: the daemon asked for a copy, not a download. Nothing is removed through a
+    # path that a link could redirect: a refused stage is left to the daemon's own removal and the boot sweep.
+    MSTAGE=""
+    if [ "${skind:-}" = staged ]; then
+      _mbad=""
+      case "$uid" in ''|*[!0-9]*) _mbad="bad uid" ;; esac
+      if [ -z "$_mbad" ]; then
+        if [ -L /data/nowhere/matapp ] || [ -L "/data/nowhere/matapp/$uid" ] || [ -L "/data/nowhere/matapp/$uid/$pkg" ]; then
+          _mbad="link"
+        elif [ ! -d "/data/nowhere/matapp/$uid/$pkg" ]; then
+          _mbad="no stage"
+        fi
+      fi
+      if [ -n "$_mbad" ]; then
+        echo "[roamd] materializeapp $pkg FAILED (staged set: $_mbad) $(date)" >> "$LOG"; echo "ERR-FETCH" > "$RES"; exit 0
+      fi
+      MSTAGE="/data/nowhere/matapp/$uid/$pkg"
+    fi
     rm -rf "$APPCODE/$pkg"                 # clear any stale set for THIS pkg; leave sibling in-flight apps alone
     # NWP-20261130-03: the app's skipped data comes back FIRST, into its hold. A failed fetch stages no APK, so the
     # placeholder stays archived: an app is never launchable before its data is back.
     if ! od_fetch_data "$pkg"; then
+      if [ -n "$MSTAGE" ]; then rm -rf "$MSTAGE"; fi
       if test -e "$STATE/od-cancel"; then
         echo "[roamd] materializeapp $pkg CANCELLED for a sign-out $(date)" >> "$LOG"; echo "ERR-CANCELLED" > "$RES"
       else
         echo "[roamd] materializeapp $pkg FAILED (data fetch) $(date)" >> "$LOG"; echo "ERR-FETCH" > "$RES"
+      fi
+      exit 0
+    fi
+    # NWP-20261214-01: the staged set enters .appcode only here, after od_fetch_data succeeded, so an app is never
+    # installable before its data is back (NWP-20261130-03). It is COPIED with stageapp's loop, not moved: a rename
+    # from /data/nowhere into the user's CE crosses an fscrypt policy (EXDEV), so mv would copy anyway, and only cmp
+    # proves each copy whole. OK only when every staged APK landed byte-identical; the stage goes on every path.
+    if [ -n "$MSTAGE" ]; then
+      want=0; n=0
+      if [ -d "$CHOOSERU" ] && mkdir -p "$APPCODE/$pkg" 2>>"$LOG"; then
+        for _a in "$MSTAGE"/*.apk; do
+          [ -f "$_a" ] || continue
+          want=$((want+1)); _d="$APPCODE/$pkg/${_a##*/}"
+          cp "$_a" "$_d" 2>>"$LOG" && cmp -s "$_a" "$_d" && n=$((n+1))
+        done
+      fi
+      rm -rf "$MSTAGE"
+      if [ "$want" -gt 0 ] && [ "$n" -eq "$want" ]; then
+        cuid=$(stat -c %u "$CHOOSERU" 2>/dev/null)
+        [ -n "$cuid" ] && chown -R "$cuid:$cuid" "$APPCODE" 2>>"$LOG"
+        restorecon -R -D "$APPCODE" 2>>"$LOG"
+        echo "[roamd] materializeapp $pkg ($n apk, staged) -> user $uid chooser $(date)" >> "$LOG"
+        printf 'OK %s\n' "$pkg" > "$RES"
+      else
+        rm -rf -- "$APPCODE/$pkg"
+        if test -e "$STATE/od-cancel"; then
+          echo "[roamd] materializeapp $pkg CANCELLED for a sign-out $(date)" >> "$LOG"; echo "ERR-CANCELLED" > "$RES"
+        else
+          echo "[roamd] materializeapp $pkg FAILED ($n of $want staged apk copied whole) $(date)" >> "$LOG"; echo "ERR-FETCH" > "$RES"
+        fi
       fi
       exit 0
     fi
@@ -13574,17 +14021,39 @@ EOF_MT
     # a new sign-in is a new session, so a report must not carry an earlier session's resume.
     if [ -n "${STATE:-}" ]; then rm -f "$STATE/coldde-unpark" 2>/dev/null; fi
     _gt0=$(_ms)
-    # #46: pin launcher3 as THIS roamed user's HOME. Runs HERE (not in the roam-in op) because the chooser
-    # triggers `grant` as its LAST login step -- AFTER provisionRoamedApps's install-existing, which re-resolves
-    # HOME and RESETS an earlier pin back to the ambiguous 2-candidate picker (the gate now also declares
-    # CATEGORY_HOME for #46). Pinning here makes the roamed session's home stay the real launcher (its
-    # gestures/drawer/search) and never resolve to the gate. cmd stdio -> /dev/null (the su:s0 cmd fd denial).
-    home_pin "$uid"
-    nav_apply "$uid"   # NWP-20260914-04: after install-existing (overlays exist), before switch-in
-    aod_apply "$uid"   # NWP-20260922-02: same point -- a Secure write, before switch-in
-    a11y_apply "$uid"  # NWP-20261108-15: Q024 -- a Secure write, before switch-in; marks .a11yapplied
-    autofill_apply "$uid"  # NWP-20261109-15: Q078 -- a Secure write, before switch-in; marks .autofillapplied
-    shortcut_apply "$uid"  # NWP-20261202-13: pinned shortcuts -- staged, unload-user, placed, before switch-in; marks .shortcutsapplied
+    # NWP-20261211-08 (backlog: A nearly empty profile takes about 85 s from submit to home, cause (12)): the six
+    # settings applies below ran serially before the Keystore sweep and the permission grants, about 4 s on lynx
+    # 2026112003. They now run as ONE background lane beside those two steps, and the arm joins the lane (`wait
+    # "$_gap"`, below) before the account branch.
+    #   - Independent: every variable the six set is `local`, and the arm, the grant-timing line and the reply read
+    #     nothing they write. They write the launcher home, the navigation overlay, Secure settings, the
+    #     ShortcutService files and their own .navapplied / .aodapplied / .a11y* / .autofill* / .shortcuts* markers.
+    #     The Keystore sweep writes the namespace map and the staged key bundles; the permission grants write
+    #     runtime permissions, app ops and their own records. Neither reads or writes what the six do, and neither
+    #     starts an app (pm, cmd and file moves only). The permission grants drain only their own queued pids, so
+    #     they do not wait for the lane.
+    #   - Serial inside: the lane runs the six in the order they always ran, so any order between them stays.
+    #   - The join sits before the account branch, because the CHECKIN broadcast and acct_reload start apps (gms
+    #     first). The shortcut apply's unload-user ... placement window must not overlap a running app's
+    #     ShortcutManager writes, as before. The VPN apply, the grant-timing line and the reply also stay after the
+    #     join, so roamd never exits with the lane alive (init kills a oneshot's cgroup on exit).
+    #   - TIMING grant-applies is the lane's own time; TIMING grant-applies-wait is how long the arm waited for it.
+    {
+      _ta=$(_ms)
+      # #46: pin launcher3 as THIS roamed user's HOME. Runs HERE (not in the roam-in op) because the chooser
+      # triggers `grant` as its LAST login step -- AFTER provisionRoamedApps's install-existing, which re-resolves
+      # HOME and RESETS an earlier pin back to the ambiguous 2-candidate picker (the gate now also declares
+      # CATEGORY_HOME for #46). Pinning here makes the roamed session's home stay the real launcher (its
+      # gestures/drawer/search) and never resolve to the gate. cmd stdio -> /dev/null (the su:s0 cmd fd denial).
+      home_pin "$uid"
+      nav_apply "$uid"   # NWP-20260914-04: after install-existing (overlays exist), before switch-in
+      aod_apply "$uid"   # NWP-20260922-02: same point -- a Secure write, before switch-in
+      a11y_apply "$uid"  # NWP-20261108-15: Q024 -- a Secure write, before switch-in; marks .a11yapplied
+      autofill_apply "$uid"  # NWP-20261109-15: Q078 -- a Secure write, before switch-in; marks .autofillapplied
+      shortcut_apply "$uid"  # NWP-20261202-13: pinned shortcuts -- staged, unload-user, placed, before switch-in; marks .shortcutsapplied
+      _tlog grant-applies "$_ta"
+    } &
+    _gap=$!
     # NWP-20261113-05: stage this session's restored #keys bundles BEFORE switch-in. A bundled (system / /product) app
     # never passes odrestore, so its bundle used to wait in keystore-in for the first periodic `out` sweep: on the S3
     # device-proof run `#keys restored (1 bundle(s))` at 17:33:31, Seedvault staged for import only at 17:36:21, and an
@@ -13593,7 +14062,7 @@ EOF_MT
     # keystore-in); a package not installed yet keeps its bundle in keystore-in for odrestore.
     # NWP-20261119-07: count this user's restored bundles BEFORE the sweep moves them (a glob, no exec per file).
     _gtb=0; if _gtd=$(ks_in_dir); then for _gtf in "$_gtd"/*.keys; do [ -e "$_gtf" ] && _gtb=$((_gtb + 1)); done; fi
-    _tt=$(_ms); keystore_register_all; _tlog grant-keystore "$_tt"
+    _tt=$(_ms); keystore_register_all grant; _tlog grant-keystore "$_tt"
     _gtk=$(( $(_ms) - _tt ))
     # Re-grant the roamed runtime perms captured at the last logout, now that the chooser has install-existing'd
     # the apps for this user (a perm can only be granted to an INSTALLED app, so this runs AFTER provisionRoamedApps,
@@ -13601,6 +14070,8 @@ EOF_MT
     # be granted yet -- odrestore re-grants them at the tap (after the real APK install). (DIA-20260625-06)
     _tt=$(_ms); grant_perms_for "$uid"; _tlog grant-135 "$_tt"
     _gtp=$(( $(_ms) - _tt ))
+    # NWP-20261211-08: join the settings lane (above) before the account branch, which starts apps.
+    _tw=$(_ms); wait "$_gap" 2>/dev/null; _tlog grant-applies-wait "$_tw"
     # #DIA-20260802-05: place + reload the roamed account (detach/place/reload) now the authenticator is installed.
     # group-materialize (DIA-20260802): but DEFER it when the account authenticator is an un-materialised ON-DEMAND
     # group member -- its app-data hold is still parked, so it is NOT installed and AMS.validateAccountsInternal
@@ -13632,7 +14103,17 @@ EOF_MT
       am broadcast --user "$uid" --include-stopped-packages -a android.server.checkin.CHECKIN </dev/null >/dev/null 2>&1
       echo "[roamd] GRANT checkin kicked for user $uid (android_id bootstrap, installed path) $(date)" >> "$LOG"
       acct_reload "$uid"
-      sync_apply "$uid"   # NWP-20261010-15: STRICTLY after acct_reload -- the accounts must exist first (sync_apply)
+      # NWP-20261215-01 (docs/product-decisions.md 2026-11-21, option (a)): the sync apply is no longer run here but
+      # in the seed-home op, about 3 s after GRANT-PERMS and after the switch to home, so its helper run is off the
+      # sign-in's critical path. This leaves the due marker seed-home consumes. Accepted cost: until then a placed
+      # account syncs under the new user's defaults, and a switch the user flips in that window is overwritten. A
+      # marker that cannot be written must never mean "no apply this session": the grant then applies right here.
+      if ( : > "$STATE/.syncdue.$uid" ) 2>>"$LOG"; then
+        echo "[roamd] sync: apply for user $uid moved after the switch -> seed-home (NWP-20261215-01) $(date)" >> "$LOG"
+      else
+        sync_apply "$uid"   # NWP-20261010-15: STRICTLY after acct_reload -- the accounts must exist first (sync_apply)
+        echo "[roamd] sync: due marker for user $uid not written -> applied in the grant (NWP-20261215-01) $(date)" >> "$LOG"
+      fi
       # Then drop any Finsky already up. Unlike odrestore -- where vending has not materialised yet and gets ~60s
       # of slack -- an INSTALLED vending may already be running against the pre-account, pre-checkin state, and
       # nothing else ever evicts that cache. Restarting it IS the manual workaround, done for the user. Guarded on
@@ -14243,6 +14724,15 @@ EOF_MT
     # AFTER grant (a SEPARATE, non-blocking op) -- NOT inline in grant, because the launcher creates its
     # launcher.db only a few seconds after the user switch, and grant holds the shared worker lock, so a long
     # poll there would stall every other roamd op. Here it's a brief, isolated op. No-op once seeded.
+    # NWP-20261215-01: FIRST, the sign-in's account-sync apply the grant left due (docs/product-decisions.md
+    # 2026-11-21, option (a)): this op lands about 3 s after GRANT-PERMS, after the switch to home. The marker is
+    # removed BEFORE the apply, so a repeated seed-home never re-applies over the user's changes; a failed apply is
+    # retried by sync_apply_retry at the seals. No marker (a directory is none) -> no apply and no log line. The
+    # page-2 seed below now follows the helper's run, typically 1-2 s, bounded by SYNC_TIMEOUT.
+    if [ -f "$STATE/.syncdue.$uid" ]; then
+      rm -f "$STATE/.syncdue.$uid" 2>>"$LOG"
+      sync_apply "$uid"
+    fi
     seed_home "$uid" "$USERDIR"
     seed_aurora_installer "$uid"   # DIA-20260731: default Aurora -> AuroraServices silent installer (Option 2)
     # NWP-20261015-39 (#122): the reply names what seed_home did, in ONE redirect (the poller returns at the first
@@ -14458,12 +14948,33 @@ EOF_MT
     # apps get after a real reboot"). The stopped ones are unstopped first, then every candidate gets the boot
     # (cutoffwake's order), each pass on its own CUTOFF_BUDGET. Counts only in the op's own log line, never a name (#39).
     # The always-on VPN lines of vpn_deferred_retry name their app, as every such line does (NWP-20261130-04).
+    #
+    # NWP-20261211-11: kind (line 6) `vpnonly` + srcunit = one package that RESTORE-ODDATA answered `OK NOSRC` for:
+    # installed, but the store held no data for it. No data landed, so it gets no boot broadcast (decision 2026-10-24),
+    # but a deferred always-on VPN that names it applies now: the daemon holds periodic seals for the whole Auto sweep,
+    # so the seal-time retry would come only at the sweep's end. This branch never reads the package list and sends
+    # nothing; it answers BOOTWAKE 0 0. `vpnonly` with no srcunit answers ERR-PKG and does nothing; a bad package falls
+    # through to the ERR-PKG below. The request read exports line 6 as NOWHERE_SEAL_KIND for this op too: harmless,
+    # because the bootwake arm runs no seal and no agent call that reads it.
+    _bvo=""
+    if [ "$skind" = vpnonly ] && [ -z "$srcunit" ]; then
+      _bvo=1
+      echo "ERR-PKG" > "$RES"
+      echo "[roamd] bootwake user $uid: VPN only without a package -- nothing done (NWP-20261211-11) $(date)" >> "$LOG"
+    elif [ "$skind" = vpnonly ] && cutoff_pkgok "$srcunit"; then
+      _bvo=1
+      vpn_deferred_retry "$uid" "$srcunit"
+      echo "[roamd] bootwake user $uid: one package with no stored data: deferred VPN apply only, no broadcast (NWP-20261211-11) $(date)" >> "$LOG"
+      echo "BOOTWAKE 0 0" > "$RES"   # last: the daemon's next op can start at the reply's first byte
+    fi
     # The scratch is $STATE/.cutoff.<uid>.bootwake*, so cleanstorage's .cutoff.<uid>.* removal takes a killed worker's
     # leftover at the reap.
     umask 077
     _bf="$STATE/.cutoff.$uid.bootwake"
     rm -f "$_bf" "$_bf.u" "$_bf.form" "$_bf.out"
-    if [ -n "$srcunit" ] && ! cutoff_pkgok "$srcunit"; then
+    if [ -n "$_bvo" ]; then
+      :   # NWP-20261211-11: the VPN-only op answered above
+    elif [ -n "$srcunit" ] && ! cutoff_pkgok "$srcunit"; then
       echo "ERR-PKG" > "$RES"
       echo "[roamd] bootwake user $uid: bad package argument -- nothing sent (NWP-20261114-01) $(date)" >> "$LOG"
     else
@@ -14552,6 +15063,10 @@ EOF_MT
           # not at the next seal. Outside the receiver loop: a VPN app with no boot receiver needs it too. Before the
           # reply: the daemon's next op can start at the reply's first byte. The sign-in's all-package pass applies nothing.
           [ -z "$srcunit" ] || vpn_deferred_retry "$uid" "$srcunit"
+          # NWP-20261211-06: the VPN lines below also name what vpn_deferred_retry did (VPN_DR_WHY), a fixed code, never
+          # a name; - when it set none.
+          _bdr=${VPN_DR_WHY:-}
+          case "$_bdr" in nodeferral|badrecord|otherpkg|liveunread|dropped|held|waiting|applied|other-ok|notready|gaveup) ;; *) _bdr=- ;; esac
           # NWP-20261205-16: the Tailscale row's CLOSES WHEN forks on two facts: does the VPN app declare a boot
           # receiver, and is it the profile's always-on VPN. A per-package bootwake for a VPN app logs both, as fixed
           # tokens and never a name (#39); a package that is not a VPN app logs nothing. The receiver fact is from
@@ -14569,9 +15084,9 @@ EOF_MT
                 elif [ "$_baov" = null ]; then _bva=none
                 elif cutoff_pkgok "$_baov"; then _bva=another
                 else _bva=unread; fi
-                echo "[roamd] bootwake user $uid: one package is a VPN app: boot receiver $_bvr, always-on VPN $_bva (NWP-20261205-16) $(date)" >> "$LOG" ;;
+                echo "[roamd] bootwake user $uid: one package is a VPN app: boot receiver $_bvr, always-on VPN $_bva (NWP-20261205-16), deferred apply $_bdr $(date)" >> "$LOG" ;;
               unread)
-                echo "[roamd] bootwake user $uid: one package: VPN check unread (NWP-20261205-16) $(date)" >> "$LOG" ;;
+                echo "[roamd] bootwake user $uid: one package: VPN check unread (NWP-20261205-16), deferred apply $_bdr $(date)" >> "$LOG" ;;
             esac
           fi
           echo "BOOTWAKE $_bsent $_bdecl" > "$RES"
@@ -14580,12 +15095,15 @@ EOF_MT
           echo "[roamd] bootwake user $uid: $_bwho ($_bun unstopped first, $_bheld skipped with parked data, $_bdecl declare a boot receiver) (NWP-20261114-01); pm listed $_bfp component line(s), $_bfn no-receivers line(s), $_bfo other line(s) (NWP-20261128-37); sends finished: LOCKED_BOOT_COMPLETED $_bkl of $_bsent, BOOT_COMPLETED $_bkb of $_bsent (NWP-20261202-35)$_bwrb $(date)" >> "$LOG"
           ;;
         *)
+          # NWP-20261211-06: a failed listing sends no broadcast, but the deferred always-on VPN of this package is
+          # still applied: the helper does not need the listing, and the apply must not wait for the next seal.
+          [ -z "$srcunit" ] || vpn_deferred_retry "$uid" "$srcunit"   # NWP-20261211-06
           echo "ERR-LIST" > "$RES"
           echo "[roamd] bootwake user $uid: package list unreadable -- nothing sent (NWP-20261114-01) $(date)" >> "$LOG"
           ;;
       esac
     fi
-    unset _bf _call _bfixed _bst _blist _bdecl _bheld _bh _bv _p _bcand _bun _bsent _bwho _bfp _bfn _bfo _bfx _bkl _bkb _bvpn _bvr _bvp _baov _bva _bcn _brb _bwrb _brf _brt _bra _brc _brn _brtn _bdl _brok _bx
+    unset _bf _call _bfixed _bst _blist _bdecl _bheld _bh _bv _p _bcand _bun _bsent _bwho _bfp _bfn _bfo _bfx _bkl _bkb _bvpn _bvr _bvp _baov _bva _bcn _brb _bwrb _brf _brt _bra _brc _brn _brtn _bdl _brok _bx _bdr VPN_DR_WHY _bvo
     ;;
   *) echo "ERR-OP" > "$RES" ;;
 esac

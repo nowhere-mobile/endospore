@@ -9,6 +9,10 @@
 # the account is removed only when that write succeeded, and a removal that fails takes its mark back out.
 # Since NWP-20261113-31 Preferences holds one "Google accounts" row with the count, and the per-account rows are on
 # their own screen (showGoogleAccounts); the pins check that split and the redraws after a sign-out.
+# (Superseded by NWP-20261122-22: "Preferences holds one "Google accounts" row with the count" -- Settings draws no
+# Google accounts card; the one door is the Apps tab's "⋯" › App access (showAppAccess), which offers Google accounts
+# with the count on GoogleSignOut.offered and an account on the phone, as the card did. P4 pins that door, and that
+# showSettings no longer draws it.)
 #
 # ⚠ IT FAILS WHEN THERE IS NO JAVAC, IT NEVER SKIPS. javac comes from PATH, else from the build host's JDK below.
 #
@@ -109,8 +113,9 @@ suite() {
   i=$(idx "$b" 'GoogleSignOut.unmark(acctMarksStore(GoogleSignOut.MARK_FILE)')
   j=$(idx "$b" 'googleSignOutFailed("not removed")')
   { [ "$i" -ge 0 ] && [ "$j" -gt "$i" ]; } || { echo "  PIN P3 unmarkAndReport does not unmark before it reports not removed" >&2; return 1; }
-  b=$(body "$p" 'private void showPreferences(')
-  [[ "$b" == *'sweepGoogleMarks();'* ]] || { echo "  PIN P3 showPreferences does not sweep a mark that could not be taken out" >&2; return 1; }
+  # NWP-20261213-06: showPreferences delegates to showSettings, which draws what Preferences drew and sweeps first
+  b=$(body "$p" 'private void showSettings(')
+  [[ "$b" == *'sweepGoogleMarks();'* ]] || { echo "  PIN P3 showSettings does not sweep a mark that could not be taken out" >&2; return 1; }
   b=$(body "$p" 'private void sweepGoogleMarks(')
   [[ "$b" == *'GoogleSignOut.sweep(acctMarksStore(GoogleSignOut.MARK_FILE), acctMarksStore(GoogleSignOut.JOURNAL_FILE)'* && "$b" == *'getAccountsByType(GoogleSignOut.ACCOUNT_TYPE)'* ]] || {
     echo "  PIN P3 the sweep does not read the phone's Google accounts" >&2; return 1; }
@@ -118,22 +123,36 @@ suite() {
     echo "  PIN P3 the Profile screen does not sweep when it opens" >&2; return 1; }
   b=$(body "$p" 'private void googleSignOutFailed(')
   [[ "$b" == *'GoogleSignOut.failLine(why)'* ]] || { echo "  PIN P3 the failure does not show failLine" >&2; return 1; }
-  # P4: Preferences holds ONE "Google accounts" row with the count (NWP-20261113-31); the per-account rows are on
-  # showGoogleAccounts, from the offered Google accounts, each opening the decided dialog, Back to Preferences
-  b=$(body "$p" 'private void addGoogleSignOutCard(')
-  [[ "$b" == *'GoogleSignOut.offered(sessionType, offlineSession)'* && "$b" == *'getAccountsByType(GoogleSignOut.ACCOUNT_TYPE)'* \
-     && "$b" == *'GoogleSignOut.GROUP_LABEL'* && "$b" == *'GoogleSignOut.groupSubtitle(accts.length)'* && "$b" == *'showGoogleAccounts()'* ]] || {
-    echo "  PIN P4 Preferences does not draw one Google accounts row opening showGoogleAccounts" >&2; return 1; }
+  # P4: ONE "Google accounts" entry with the count (NWP-20261113-31), on App access since NWP-20261122-22 (it was a
+  # Preferences card, then a Settings card); the per-account rows are on showGoogleAccounts, from the offered Google
+  # accounts, each opening the decided dialog, Back to the Apps tab (backToApps, which sweeps first; NWP-20261122-22:
+  # it was Back to Preferences, the door it had then)
+  b=$(body "$p" 'private int appAccessGoogleCount(')
+  [[ "$b" == *'if (!GoogleSignOut.offered(sessionType, offlineSession)) return 0;'* && "$b" == *'getAccountsByType(GoogleSignOut.ACCOUNT_TYPE)'* \
+     && "$b" == *'return accts == null ? 0 : accts.length;'* ]] || {
+    echo "  PIN P4 appAccessGoogleCount does not count the offered Google accounts" >&2; return 1; }
+  b=$(body "$p" 'private void showAppAccess(')
+  [[ "$b" == *'final int google = appAccessGoogleCount();'* && "$b" == *'GoogleSignOut.GROUP_LABEL, google > 0);'* \
+     && "$b" == *'GoogleSignOut.groupSubtitle(google)'* && "$(grep -c 'else showGoogleAccounts();' <<<"$b")" = 2 ]] || {
+    echo "  PIN P4 App access does not offer one Google accounts entry opening showGoogleAccounts" >&2; return 1; }
   [[ "$b" != *'GoogleSignOut.ROW_LABEL'* && "$b" != *'confirmGoogleSignOut('* ]] || {
-    echo "  PIN P4 Preferences lists the per-account sign-out rows itself" >&2; return 1; }
+    echo "  PIN P4 App access lists the per-account sign-out rows itself" >&2; return 1; }
+  b=$(body "$p" 'private void showSettings(')
+  [[ "$b" != *'GoogleSignOut.GROUP_LABEL'* && "$b" != *'showGoogleAccounts'* && "$b" != *'googleCard('* \
+     && "$b" != *'addGoogleSignOutCard'* ]] || {
+    echo "  PIN P4 showSettings draws a Google accounts card again (its door is App access)" >&2; return 1; }
+  [ "$(grep -c 'addGoogleSignOutCard(' "$p")" = 0 ] || { echo "  PIN P4 addGoogleSignOutCard is back" >&2; return 1; }
   b=$(body "$p" 'private void showGoogleAccounts(')
   [[ "$b" == *'getAccountsByType(GoogleSignOut.ACCOUNT_TYPE)'* && "$b" == *'GoogleSignOut.ROW_LABEL'* \
-     && "$b" == *'confirmGoogleSignOut(acct)'* && "$b" == *'finishMenuScreen(ll, () -> showPreferences());'* \
+     && "$b" == *'confirmGoogleSignOut(acct)'* && "$b" == *'finishMenuScreen(ll, this::backToApps);'* \
      && "$b" == *'sweepGoogleMarks();'* ]] || { echo "  PIN P4 showGoogleAccounts does not list the Google accounts with their sign-out" >&2; return 1; }
-  printf '%s' "$b" | perl -0ne 'exit(/\A[^\n]*\{\s*if \(!GoogleSignOut\.offered\(sessionType, offlineSession\)\) \{\s*showPreferences\(\);\s*return;\s*\}.*?menuScreen\(/s ? 0 : 1)' || {
+  printf '%s' "$b" | perl -0ne 'exit(/\A[^\n]*\{\s*if \(!GoogleSignOut\.offered\(sessionType, offlineSession\)\) \{\s*backToApps\(\);\s*return;\s*\}.*?menuScreen\(/s ? 0 : 1)' || {
     echo "  PIN P4 showGoogleAccounts is not gated on offered() before it draws" >&2; return 1; }
-  printf '%s' "$b" | perl -0ne 'exit(/if \(accts == null \|\| accts\.length == 0\) \{\s*showPreferences\(\);\s*return;\s*\}.*?menuScreen\(/s ? 0 : 1)' || {
-    echo "  PIN P4 showGoogleAccounts draws with no account left instead of Preferences" >&2; return 1; }
+  printf '%s' "$b" | perl -0ne 'exit(/if \(accts == null \|\| accts\.length == 0\) \{\s*backToApps\(\);\s*return;\s*\}.*?menuScreen\(/s ? 0 : 1)' || {
+    echo "  PIN P4 showGoogleAccounts draws with no account left instead of going back to Apps" >&2; return 1; }
+  b=$(body "$p" 'private void backToApps(')
+  printf '%s' "$b" | perl -0ne 'exit(/\A[^\n]*\{\s*sweepGoogleMarks\(\);\s*showYourApps\(\);\s*\}\s*\z/s ? 0 : 1)' || {
+    echo "  PIN P4 backToApps does not sweep and then open the Apps tab" >&2; return 1; }
   [[ "$(body "$p" 'private void signOutGoogle(')" == *'runOnUiThread(() -> showGoogleAccounts());'* ]] || {
     echo "  PIN P4 a landed sign-out does not redraw showGoogleAccounts" >&2; return 1; }
   b=$(body "$p" 'private void googleSignOutFailed(')
@@ -144,8 +163,6 @@ suite() {
   # (test-google-sheets-java.sh pins its words and buttons)
   [[ "$b" == *'SheetDialog.confirm(this, GoogleSheets.signOut()'* && "$b" != *'"Cancel"'* && "$b" != *'AlertDialog'* ]] || {
     echo "  PIN P4 the sign-out does not open GoogleSheets.signOut() on the sheet" >&2; return 1; }
-  b=$(body "$p" 'private void showPreferences(')
-  [[ "$b" == *'addGoogleSignOutCard(ll);'* ]] || { echo "  PIN P4 showPreferences does not draw the card" >&2; return 1; }
   # P5: the file name is roamd's, the permission is declared once
   grep -q "^    static final String MARK_FILE = \"$(basename "$RFILE")\";" "$g" || { echo "  PIN P5 MARK_FILE is not roamd's file name" >&2; return 1; }
   [ "$(grep -c 'android.permission.GET_ACCOUNTS_PRIVILEGED"' "$m")" = 1 ] || { echo "  PIN P5 GET_ACCOUNTS_PRIVILEGED is not declared exactly once" >&2; return 1; }
@@ -196,10 +213,16 @@ mut "G19 a failed rollback drops its journal entry" gso 's/if \(out\) dropEntry\
 mut "G20 an unreadable journal is trusted as empty" gso 's/journalLost = true;/journalLost = false;/' || fails=$((fails+1))
 mut "G21 a landed removal leaves its journal entry" pa 's/for \(int i = 0; i < 3 && !GoogleSignOut\.settle/for (int i = 0; i < 0 \&\& !GoogleSignOut.settle/' || fails=$((fails+1))
 mut "G22 groupSubtitle says accounts for 1"   gso 's/n == 1 \? "1 account"/n == 1 ? "1 accounts"/' || fails=$((fails+1))
-mut "G23 the per-account rows back on Preferences" pa 's/(\Qgoogle'"Card(ll).addView(googleCardRow(GoogleSignOut.GROUP_LABEL, GoogleSignOut.groupSubtitle(accts.length), () -> showGoogleAccounts()));"'\E)/$1\n        for (android.accounts.Account a : accts) ll.addView(googleCardRow(GoogleSignOut.ROW_LABEL, a.name, () -> confirmGoogleSignOut(a)));/' || fails=$((fails+1))
+# (Superseded by NWP-20261122-22: G23 was "the per-account rows back on Preferences", anchored on
+# addGoogleSignOutCard's row, which is gone; G23 now puts them on App access, the entry's one door.)
+mut "G23 the per-account rows on App access" pa 's/(private void showAppAccess\(\) \{\n(\s*)final int google = appAccessGoogleCount\(\);)/$1\n$2for (android.accounts.Account a : android.accounts.AccountManager.get(this).getAccountsByType(GoogleSignOut.ACCOUNT_TYPE)) googleCardRow(GoogleSignOut.ROW_LABEL, a.name, () -> confirmGoogleSignOut(a));/' || fails=$((fails+1))
+mut "G29 the Google accounts card back on Settings" pa 's/(\n        \/\/ Delete: a deliberate, separate destructive action)/\n        googleCard(ll).addView(googleCardRow(GoogleSignOut.GROUP_LABEL, GoogleSignOut.groupSubtitle(1), () -> showGoogleAccounts()));$1/' || fails=$((fails+1))
+mut "G30 App access counts Google accounts for a session not offered them" pa 's/\n\s*if \(!GoogleSignOut\.offered\(sessionType, offlineSession\)\) return 0;//' || fails=$((fails+1))
 mut "G24 the screen's rows do not sign out"  pa 's/\(\) -> confirmGoogleSignOut\(acct\)\)\);/() -> {}));/' || fails=$((fails+1))
-mut "G25 the screen without the offered gate" pa 's/(private void showGoogleAccounts\(\) \{\n)\s*if \(!GoogleSignOut\.offered\(sessionType, offlineSession\)\) \{\n\s*showPreferences\(\);\n\s*return;\n\s*\}\n/$1/' || fails=$((fails+1))
+mut "G25 the screen without the offered gate" pa 's/(private void showGoogleAccounts\(\) \{\n)\s*if \(!GoogleSignOut\.offered\(sessionType, offlineSession\)\) \{\n\s*backToApps\(\);\n\s*return;\n\s*\}\n/$1/' || fails=$((fails+1))
 mut "G26 a failed sign-out redraws only Preferences" pa 's/(GoogleSignOut\.failLine\(why\), android\.widget\.Toast\.LENGTH_LONG\)\.show\(\);\n\s*)showGoogleAccounts\(\);/$1showPreferences();/' || fails=$((fails+1))
 mut "G27 a landed sign-out redraws only Preferences" pa 's/runOnUiThread\(\(\) -> showGoogleAccounts\(\)\);/runOnUiThread(() -> showPreferences());/' || fails=$((fails+1))
-mut "G28 the screen draws with no account left" pa 's/\n\s*if \(accts == null \|\| accts\.length == 0\) \{\n\s*showPreferences\(\);\n\s*return;\n\s*\}(\n\s*sweepGoogleMarks\(\);\n\s*LinearLayout ll = menuScreen\(GoogleSignOut\.GROUP_LABEL)/$1/' || fails=$((fails+1))
+mut "G28 the screen draws with no account left" pa 's/\n\s*if \(accts == null \|\| accts\.length == 0\) \{\n\s*backToApps\(\);\n\s*return;\n\s*\}(\n\s*sweepGoogleMarks\(\);\n\s*LinearLayout ll = menuScreen\(GoogleSignOut\.GROUP_LABEL)/$1/' || fails=$((fails+1))
+mut "G31 Back from the accounts lands on Settings" pa 's/(confirmGoogleSignOut\(acct\)\)\);\n\s*\}\n\s*)finishMenuScreen\(ll, this::backToApps\);/$1finishMenuScreen(ll, () -> showPreferences());/' || fails=$((fails+1))
+mut "G32 backToApps without its sweep" pa 's/(private void backToApps\(\) \{\n)\s*sweepGoogleMarks\(\);\n/$1/' || fails=$((fails+1))
 [ "$fails" -eq 0 ] && echo "== all mutations convicted" || { echo "== $fails mutation(s) not convicted"; exit 1; }

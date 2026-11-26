@@ -265,11 +265,14 @@ IFS= read -r -d '' P_R4 <<'EOF'
 EOF
 IFS= read -r -d '' P_R3 <<'EOF'
     private static boolean keepRowCanMove(View row, int d) {
-        if (!(row.getParent() instanceof android.view.ViewGroup)) return false;
-        if (!(row.getTag() instanceof KeepRowTag) || !((KeepRowTag) row.getTag()).kept) return false;
+        return keepRowMoveTarget(row, d) >= 0;
+    }
+EOF
+IFS= read -r -d '' P_R3HEAD <<'EOF'
+    private static int keepRowMoveTarget(View row, int d) {
+        if (!(row.getParent() instanceof android.view.ViewGroup)) return -1;
+        if (!(row.getTag() instanceof KeepRowTag) || !((KeepRowTag) row.getTag()).kept) return -1;
         android.view.ViewGroup list = (android.view.ViewGroup) row.getParent();
-        int to = list.indexOfChild(row) + d;
-        if (to < 0 || to >= list.getChildCount()) return false;
 EOF
 IFS= read -r -d '' P_R14 <<'EOF'
                 keepRowWake.clear(); // the map outlives the visit: a stale entry would paint an old default
@@ -301,17 +304,28 @@ IFS= read -r -d '' P_A11Y <<'EOF'
                 if (action == A11Y_MOVE_DOWN) return moveKeepRow(row, host, 1);
 EOF
 IFS= read -r -d '' P_A11YBLOCK <<'EOF'
-        Object t = list.getChildAt(to).getTag();
-        return t instanceof KeepRowTag && ((KeepRowTag) t).kept;
+            kinds[i] = t instanceof SectionTag ? AppsTab.HEADER
+                    : t instanceof KeepRowTag && ((KeepRowTag) t).kept ? AppsTab.KEPT_ROW : AppsTab.OTHER;
+        }
+        return AppsTab.moveTarget(kinds, list.indexOfChild(row), d);
     }
 EOF
 IFS= read -r -d '' P_A11YWRITE <<'EOF'
-        list.removeView(row);
-        list.addView(row, to);
+        int to = keepRowMoveTarget(row, d);
+        if (to < 0) return false;
+EOF
+IFS= read -r -d '' P_A11YSWAP <<'EOF'
+        list.removeView(bottom);
+        list.addView(bottom, lo);
+        list.removeView(top);
+        list.addView(top, hi);
+        if (list instanceof LinearLayout) recountYourAppsSections((LinearLayout) list);
         writeKeepOrder(list);
 EOF
 IFS= read -r -d '' P_DRAGCLAMP <<'EOF'
-                    to = Math.min(to, lastKept + 1); // indices among the other rows: never below the kept block
+                    int firstRow = list.getChildCount() > 0 && list.getChildAt(0).getTag() instanceof SectionTag
+                            && ((SectionTag) list.getChildAt(0).getTag()).kept ? 1 : 0;
+                    to = AppsTab.clampDrop(to, firstRow, lastKept);
 EOF
 IFS= read -r -d '' P_HANDLE <<'EOF'
             if (ev.getActionMasked() != android.view.MotionEvent.ACTION_DOWN || !tag.kept) return false;
@@ -354,6 +368,7 @@ IFS= read -r -d '' P_WAKEGUARD <<'EOF'
 EOF
 IFS= read -r -d '' P_SHOWS <<'EOF'
             tag.kept = m != null;
+            tag.mode = m; // NWP-20261213-03: what the keep-mode filter tests
             handle.setVisibility(AppFilter.reorderable(m != null, tag.searching) ? View.VISIBLE : View.INVISIBLE);
             boolean wakeable = MODE_AUTO.equals(m) || MODE_INSTALLED.equals(m);
 EOF
@@ -427,7 +442,8 @@ suite() {
   pinned "$s" "a wake write returns true only when it landed, false from its catch"     "$P_WAKERESULT" || bad=1
   pinned "$p" "Move up / Move down move the row"                                        "$P_A11Y"      || bad=1
   pinned "$p" "... only inside the kept block"                                          "$P_A11YBLOCK" || bad=1
-  pinned "$p" "... and are written as a drag is"                                        "$P_A11YWRITE" || bad=1
+  pinned "$p" "... to the row keepRowMoveTarget names, or not at all"                   "$P_A11YWRITE" || bad=1
+  pinned "$p" "... the two rows trade places, and are written as a drag is"             "$P_A11YSWAP"  || bad=1
   pinned "$u" "the gate's OK restores are recorded before the wake decision"            "$P_MARK"      || bad=1
   pinned "$u" "... in their own file, not nowhere-od-restored"                          "$P_MARKFILE"  || bad=1
   pinned "$rd" "roamd clears the od-restored marker at roam-in (control)"               "$P_ROAMDCLEAR" || bad=1
@@ -439,7 +455,8 @@ suite() {
   pinned "$p" "the list accepts the drag it is offered"                                 "$P_R10"       || bad=1
   pinned "$p" "the handle is an accessibility node with the move actions"               "$P_R11"       || bad=1
   pinned "$p" "each move is offered per direction"                                      "$P_R4"        || bad=1
-  pinned "$p" "a move needs a kept row, a parent and a neighbour in range"              "$P_R3"        || bad=1
+  pinned "$p" "a move is offered only toward a kept row to trade with"                 "$P_R3"        || bad=1
+  pinned "$p" "a move needs a kept row and a parent"                                    "$P_R3HEAD"    || bad=1
   pinned "$p" "the wake defaults are recomputed each visit"                             "$P_R14"       || bad=1
   pinned "$p" "TalkBack focus returns to the handle after a move"                       "$P_FOCUS"     || bad=1
   pinned "$p" "the handle says its position among the kept rows"                        "$P_STATE"     || bad=1
@@ -527,7 +544,7 @@ mut "C15 checking the box does not wake the app"       P 's/ != 0\) UnarchiveSer
 mut "C16 the check is offered on On-demand rows too"   P 's/boolean wakeable = MODE_AUTO\.equals\(m\) \|\| MODE_INSTALLED\.equals\(m\);/boolean wakeable = m != null;/' || fails=$((fails+1))
 mut "C17 the first chip label is back"                 P 's/        chip\.setText\(label\);/        chip.setText(MODE_AUTO.equals(mode) ? label + " · first" : label);/' || fails=$((fails+1))
 mut "C18 an Off row starts a drag"                     P 's/ACTION_DOWN \|\| !tag\.kept\) return false;/ACTION_DOWN) return false;/' || fails=$((fails+1))
-mut "C19 a kept row may sink among the Off rows"       P 's/                    to = Math\.min\(to, lastKept \+ 1\);/                    to = Math.max(to, 0);/' || fails=$((fails+1))
+mut "C19 a kept row may sink among the Off rows"       P 's/                    to = AppsTab\.clampDrop\(to, firstRow, lastKept\);/                    to = Math.max(to, 0);/' || fails=$((fails+1))
 mut "C20 the list never takes the drag"                P 's/                list\.setOnDragListener\(keepOrderDrag\(list\)\);\n//' || fails=$((fails+1))
 mut "C21 Your apps reads the order before the fold"    P 's/            StoreInstaller\.foldAppFirst\(this\); \/\/ NWP-20261012-06: old "Download first" marks lead the order, once\n//' || fails=$((fails+1))
 mut "C22 the wake choice is never kept"                P 's/                final boolean saved = StoreInstaller\.setWakeOverride\(app, pkg, on\);\n/                final boolean saved = true;\n/' || fails=$((fails+1))
@@ -543,8 +560,8 @@ mut "C30 the kept block counts Off rows"               P 's/if \(c\.getTag\(\) i
 mut "C31 the listener takes another list's drag"       P 's/if \(!\(ls instanceof View\) \|\| \(\(View\) ls\)\.getParent\(\) != list\) return false;/if (!(ls instanceof View)) return false;/' || fails=$((fails+1))
 mut "C32 a wake choice written without WAKE_LOCK"      S 's/(static boolean setWakeOverride\(Context ctx, String pkg, boolean on\) \{\n        )synchronized \(WAKE_LOCK\) \{/${1}{/' || fails=$((fails+1))
 mut "C33 a later row's default read on the UI thread"  P 's/                    wake\.setEnabled\(false\);\n/                    wake.setChecked(UnarchiveService.wakeOnRestore(this, pkg));\n                    wake.setEnabled(false);\n/' || fails=$((fails+1))
-mut "C34 Move down leaves the kept block"              P 's/        return t instanceof KeepRowTag && \(\(KeepRowTag\) t\)\.kept;\n/        return true;\n/' || fails=$((fails+1))
-mut "C35 a Move is never written"                      P 's/        list\.addView\(row, to\);\n        writeKeepOrder\(list\);\n/        list.addView(row, to);\n/' || fails=$((fails+1))
+mut "C34 Move down leaves the kept block"              P 's/: t instanceof KeepRowTag && \(\(KeepRowTag\) t\)\.kept \? AppsTab\.KEPT_ROW : AppsTab\.OTHER;/: t instanceof KeepRowTag ? AppsTab.KEPT_ROW : AppsTab.OTHER;/' || fails=$((fails+1))
+mut "C35 a Move is never written"                      P 's/(recountYourAppsSections\(\(LinearLayout\) list\);\n)        writeKeepOrder\(list\);\n/$1/' || fails=$((fails+1))
 mut "C36 the actions do nothing"                       P 's/if \(action == A11Y_MOVE_UP\) return moveKeepRow\(row, host, -1\);/if (action == A11Y_MOVE_UP) return true;/' || fails=$((fails+1))
 mut "A1 a Keep-installed app woken with no restore marker" P 's/: MODE_INSTALLED\.equals\(md\) && UnarchiveService\.installedRestored\(app, pkg\);/: MODE_INSTALLED.equals(md);/' || fails=$((fails+1))
 mut "A2 the gate's restores are never recorded"         U 's/            markInstalledRestored\(this, pkg\);\n//' || fails=$((fails+1))
@@ -559,9 +576,10 @@ mut "R6 the snapshot skips the first row"               P 's/(final java\.util\.
 mut "R10 the list refuses the drag"                     P 's/                    dragged\.setAlpha\(0\.4f\);\n                    return true;/                    dragged.setAlpha(0.4f);\n                    return false;/' || fails=$((fails+1))
 mut "R13 the move actions never installed"              P 's/        handle\.setAccessibilityDelegate\(new View\.AccessibilityDelegate\(\) \{/        new View.AccessibilityDelegate() {/' || fails=$((fails+1))
 mut "R11 the handle hidden from accessibility"          P 's/View\.IMPORTANT_FOR_ACCESSIBILITY_YES\);/View.IMPORTANT_FOR_ACCESSIBILITY_NO);/' || fails=$((fails+1))
-mut "R3 an Off row may move"                            P 's/        if \(!\(row\.getTag\(\) instanceof KeepRowTag\) \|\| !\(\(KeepRowTag\) row\.getTag\(\)\)\.kept\) return false;\n        android\.view\.ViewGroup list = \(android\.view\.ViewGroup\) row\.getParent\(\);\n        int to/        android.view.ViewGroup list = (android.view.ViewGroup) row.getParent();\n        int to/' || fails=$((fails+1))
+mut "R3 an Off row may move"                            P 's/        if \(!\(row\.getTag\(\) instanceof KeepRowTag\) \|\| !\(\(KeepRowTag\) row\.getTag\(\)\)\.kept\) return -1;\n        android\.view\.ViewGroup list = \(android\.view\.ViewGroup\) row\.getParent\(\);\n        int\[\] kinds/        android.view.ViewGroup list = (android.view.ViewGroup) row.getParent();\n        int[] kinds/' || fails=$((fails+1))
 mut "R4 Move down offered where only up is possible"   P 's/                if \(keepRowCanMove\(row, 1\)\) info\.addAction\(/                if (keepRowCanMove(row, -1)) info.addAction(/' || fails=$((fails+1))
-mut "R5 a move past the last row"                       P 's/if \(to < 0 \|\| to >= list\.getChildCount\(\)\) return false;/if (to < 0) return false;/' || fails=$((fails+1))
+mut "R5 a move offered with no row to trade with"       P 's/        return keepRowMoveTarget\(row, d\) >= 0;/        return keepRowMoveTarget(row, d) >= -1;/' || fails=$((fails+1))
+mut "R16 a Move slides the row instead of trading"      P 's/        list\.removeView\(bottom\);\n        list\.addView\(bottom, lo\);\n        list\.removeView\(top\);\n        list\.addView\(top, hi\);\n/        list.removeView(row);\n        list.addView(row, to);\n/' || fails=$((fails+1))
 mut "R14 the defaults map kept across visits"           P 's/                keepRowWake\.clear\(\); \/\/ the map outlives the visit: a stale entry would paint an old default\n//' || fails=$((fails+1))
 mut "R15 the tapped wake written into the defaults map" P 's/(            final android\.content\.Context app = getApplicationContext\(\);\n)(            \/\/ KEEP_ROW_WRITES, never a thread per tap)/${1}            keepRowWake.put(pkg, on);\n${2}/' || fails=$((fails+1))
 mut "F1 focus not returned after a move"               P 's/        handle\.post\(\(\) -> handle\.performAccessibilityAction\(\n                android\.view\.accessibility\.AccessibilityNodeInfo\.ACTION_ACCESSIBILITY_FOCUS, null\)\);\n//' || fails=$((fails+1))

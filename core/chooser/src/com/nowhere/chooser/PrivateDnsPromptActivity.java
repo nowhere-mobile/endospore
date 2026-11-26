@@ -1,7 +1,7 @@
 package com.nowhere.chooser;
 
 import android.app.Activity;
-import android.app.AlertDialog;
+import android.app.Dialog;
 import android.content.Intent;
 import android.os.Bundle;
 import android.util.Log;
@@ -9,8 +9,8 @@ import android.util.Log;
 /**
  * NWP-20261127-07 (h50 #4 A1, docs/product-decisions.md 2026-11-01): the blocked-encrypted-DNS dialog in a signed-in
  * session. It runs in the roamed user, opened by the notification PrivateDnsWatch posts there (an immutable
- * PendingIntent carrying the prompt's token). It shows the same dialog as the gate: the decided title, body and two
- * buttons, not cancelable.
+ * PendingIntent carrying the prompt's token). It shows the same sheet as the gate: the decided title, body and two
+ * buttons, held (PrivateDnsDowngrade.sheet, NWP-20261211-22).
  *
  * It decides nothing. A button sends the token and the choice to PrivateDnsChoiceReceiver in user 0 (the
  * ProfileActivity.sendLivePrefs shape), where PrivateDnsWatch's Gate checks the token, the network, the mode and the
@@ -25,20 +25,17 @@ public final class PrivateDnsPromptActivity extends Activity {
     private static final String TAG = "NowhereChooser";
 
     private long token;          // the prompt's token; 0 = none
-    private AlertDialog dialog;  // the showing dialog, or null
+    private Dialog dialog;       // the showing sheet, or null
 
     @Override protected void onCreate(Bundle b) {
         super.onCreate(b);
         token = tokenOf(getIntent());
         if (token == 0) { finish(); return; } // only the watcher's notification starts it, always with a token
-        dialog = new AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
-                .setTitle(PrivateDnsDowngrade.TITLE)
-                .setMessage(PrivateDnsDowngrade.BODY)
-                .setCancelable(false) // a choice is required, as on the gate
-                .setPositiveButton(PrivateDnsDowngrade.CONTINUE, (d, w) -> send(PrivateDnsDowngrade.CHOICE_CONTINUE))
-                .setNegativeButton(PrivateDnsDowngrade.STAY, (d, w) -> send(PrivateDnsDowngrade.CHOICE_STAY))
-                .setOnDismissListener(d -> finish())
-                .show();
+        // Held: a choice is required, as on the gate. Slot 0 is Stay private, slot 1 Continue without encryption.
+        dialog = SheetDialog.confirmHeld(this, PrivateDnsDowngrade.sheet(), new Runnable[] {
+                () -> send(PrivateDnsDowngrade.CHOICE_STAY), () -> send(PrivateDnsDowngrade.CHOICE_CONTINUE) });
+        if (dialog == null) { finish(); return; }
+        dialog.setOnDismissListener(d -> finish());
     }
 
     /** A second tap while the dialog is up (singleTop): a button sends the newest token. */
@@ -49,7 +46,7 @@ public final class PrivateDnsPromptActivity extends Activity {
     }
 
     @Override protected void onDestroy() {
-        AlertDialog d = dialog;
+        Dialog d = dialog;
         dialog = null;
         if (d != null) {
             try {

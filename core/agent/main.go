@@ -7887,6 +7887,9 @@ func pushProfile(base, profile, pass, src string) {
 	// attribute (it is the one that sees per-file boundaries); the full-tar path below leaves acct empty, which
 	// is why Pkg is omitempty and the reader treats a missing index as "not measured", never as "0 bytes".
 	acct := newPkgAcct()
+	if pkgSumScope(profile) {
+		acct.sum = newPkgSumBuilder(pkgSumKindOf(profile), dk) // NWP-20261209-02: dk is the key seal() uses below
+	}
 	pins := loadPins(src)
 	budget := loadBudget(src)
 	tiers := loadTiers(src) // #129: per-app tier overrides (roams with the profile like the pins)
@@ -8147,6 +8150,12 @@ func pushProfile(base, profile, pass, src string) {
 		lateLanded := mediaLateLanded(src)
 		// NWP-20260923-02: the rels this session's sign-in heal handled (media_heal.go); empty when it did not run.
 		healHandled, _ := readHealList(os.Getenv("NOWHERE_STATE"), profile, pass)
+		// NWP-20261120-44: on the #apps seal (NOWHERE_CARRY_DEFERRED=1, appcode_seal only), the packages whose code the
+		// walk staged this time. Their stored APK set is replaced, not merged: see restagedApkPkgs.
+		var restaged map[string]bool
+		if os.Getenv("NOWHERE_CARRY_DEFERRED") == "1" {
+			restaged = restagedApkPkgs(seen)
+		}
 		for rel, prev := range oldM.Deferred {
 			if deferredMap != nil {
 				if _, ok := deferredMap[rel]; ok {
@@ -8185,6 +8194,14 @@ func pushProfile(base, profile, pass, src string) {
 				// DROP, so existing profiles heal on their next seal. SAFE for a LIVE parked file for the same
 				// reason as #400: post-fix the walk seals hold contents ESSENTIAL, so a real parked file is in the
 				// walked manifest and never needs the carry; only dead entries reach this branch.
+				continue
+			}
+			if p := apkSetPkg(rel); p != "" && restaged[p] {
+				// NWP-20261120-44: an APK of a package whose code this seal staged, which the new set does not hold
+				// (a split the new version no longer has). Carrying it mixes two versions in one stored set, and
+				// PackageInstaller refuses the set at every sign-in (frankel 0.5.60, NW-93d10124d97d: "version code
+				// 26091819 inconsistent with 26111619"). The staged set is the package's whole code, so this drops.
+				dlog("seal: dropped deferred %q -- its package's code was re-staged without it (NWP-20261120-44)", rel)
 				continue
 			}
 			if healHandled[rel] {
@@ -8508,6 +8525,12 @@ func pushProfile(base, profile, pass, src string) {
 		fmt.Printf("push: profile %s pkg span index: %d package(s), %d left out (NWP-20261127-01)\n", logProfile(profile), len(pkgSpans), len(pkgSpanNamed(acct))-len(pkgSpans))
 		pkgSpans = mergeCarried(pkgSpans, unfSpans) // NWP-20261129-03: after the line, whose counts stay the walk's; so the next seal can carry it again
 	}
+	// NWP-20261209-02: the per-unit content digest (pkg_sum.go), for the bare vault, #de and #keys. Written only when
+	// every entry of the scope has a digest; the line carries counts, never a unit name.
+	pkgSum, pkgIdx, pkgSumMissing := acct.sum.finish(pkgSumFinishIn{deferred: deferredMap, excluded: walkExcl, carried: unfSpans, oldM: oldM, carriedEss: len(carriedEss)})
+	if acct.sum != nil {
+		fmt.Printf("push: profile %s pkg sum index: %d unit(s), %d without a digest (NWP-20261209-02)\n", logProfile(profile), len(pkgSum), pkgSumMissing)
+	}
 	// Read AFTER the union above, so a carried package's line is in the index it publishes -- otherwise the
 	// next handset carries bytes it can never install.
 	var appsIdx map[string]string
@@ -8616,7 +8639,7 @@ func pushProfile(base, profile, pass, src string) {
 	// write a head byte-shaped like one sealed before the flag existed. This marker tells the two apart; only the
 	// seal that actually built the #media per-file index sets it (never NOWHERE_SEAL_FULL, never another scope).
 	essIdxBuilt := mediaEssentialCarryOn(profile) && incrementalSeal()
-	mj, _ := json.Marshal(chunkManifest{Version: ver, Chunks: chunks, Sizes: sizes, Deferred: deferredMap, Pkg: pkgBytes, Ess: essMap, EssIdx: essIdxBuilt, Apps: appsIdx, Gone: goneIdx, Claims: claimsIdx, Labels: labelsIdx, PkgSpan: pkgSpans})
+	mj, _ := json.Marshal(chunkManifest{Version: ver, Chunks: chunks, Sizes: sizes, Deferred: deferredMap, Pkg: pkgBytes, Ess: essMap, EssIdx: essIdxBuilt, Apps: appsIdx, Gone: goneIdx, Claims: claimsIdx, Labels: labelsIdx, PkgSpan: pkgSpans, PkgSum: pkgSum, PkgIdx: pkgIdx})
 	// What the OTHER units hold, for the chooser to enforce. Written from the set this seal is about to
 	// publish, so it can never describe a claim that was not recorded.
 	//
@@ -9561,6 +9584,7 @@ func untarFrom(dir string, r io.Reader) int {
 	var dirTimes []dirTime
 	mtimeFails := 0
 	chmodFails := 0
+	own := newRestoreOwner(dir) // NWP-20261122-21: off unless roamd asked for it (restore_owner.go)
 	for {
 		hdr, err := tr.Next()
 		if err == io.EOF {
@@ -9574,6 +9598,7 @@ func untarFrom(dir string, r io.Reader) int {
 			noteUntarSkip("")
 			continue
 		}
+		own.prime(hdr.Name) // before anything below creates the package dir: its owner says who made it
 		if hdr.Typeflag == tar.TypeSymlink || hdr.Typeflag == tar.TypeLink {
 			// NWP-20260821-06: our seal EMITS no links (see writeTarEntry), so any link entry here came from
 			// a tampered or foreign stream -- the store is untrusted input (#116 verify-on-read is integrity,
@@ -9603,11 +9628,12 @@ func untarFrom(dir string, r io.Reader) int {
 			//     chooser's .appcode, chowned -R to the chooser, the only reader.
 			// A directory entry carries no file's chunks, so its mode costs no dedup: 0700 is recorded at the
 			// next seal and stays stable from then on.
-			if err := os.MkdirAll(target, 0o700); err != nil {
+			if err := own.mkdirAll(target, hdr.Name); err != nil { // NWP-20261122-21: os.MkdirAll, owning what it makes
 				fmt.Fprint(os.Stderr, restoreSkipLine(dir, hdr.Name, "dir", err))
 				skipped++
 				noteUntarSkip(strings.TrimSuffix(filepath.ToSlash(hdr.Name), "/") + "/")
 			} else {
+				own.apply(hdr.Name, target)
 				inheritSELinuxLevel(target, filepath.Dir(target), ctxCache)
 				if !hdr.ModTime.IsZero() {
 					dirTimes = append(dirTimes, dirTime{target, hdr.ModTime})
@@ -9623,7 +9649,7 @@ func untarFrom(dir string, r io.Reader) int {
 		// not-yet-installed or absent package has no app-data dir to write into). Skip that file and keep
 		// going rather than aborting the whole restore -- a slightly different app set must not blank the
 		// login. The app-provisioning pass reinstalls the apps; their data re-seals on the next logout.
-		if err := os.MkdirAll(filepath.Dir(target), 0o700); err != nil {
+		if err := own.mkdirAll(filepath.Dir(target), filepath.ToSlash(filepath.Dir(hdr.Name))); err != nil {
 			fmt.Fprint(os.Stderr, restoreSkipLine(dir, hdr.Name, "mkdir parent", err))
 			skipped++
 			noteUntarSkip(filepath.ToSlash(hdr.Name))
@@ -9643,6 +9669,8 @@ func untarFrom(dir string, r io.Reader) int {
 			noteUntarSkip(filepath.ToSlash(hdr.Name))
 			continue
 		}
+		// NWP-20261122-21: owned before a byte is written, so no app ever finds it root's.
+		own.applyFile(hdr.Name, f)
 		if err := copyDropCache(f, tr); err != nil { // #76: bounded page cache (fsync+fadvise) so a multi-GB restore doesn't OOM
 			f.Close()
 			fmt.Fprint(os.Stderr, restoreSkipLine(dir, hdr.Name, "copy", err))
@@ -9706,6 +9734,7 @@ func untarFrom(dir string, r io.Reader) int {
 	if chmodFails > 0 {
 		fmt.Fprintf(os.Stderr, "[restore] %d entr(ies) kept the umask'd mode instead of their sealed one (chmod failed); they will re-upload at the next seal\n", chmodFails)
 	}
+	own.report()
 	return skipped
 }
 
@@ -9934,6 +9963,17 @@ type chunkManifest struct {
 	// today, and a reader treats absence as "nothing carryable". pkgSpanChunks is the reader; ~~nothing calls it yet~~
 	// (superseded: the seal's carry, NWP-20261129-03, and the sign-in skip, NWP-20261130-03, call it).
 	PkgSpan map[string][][2]int `json:"pspan,omitempty"`
+	// PkgSum is unit -> 32 lowercase hex (16 bytes): a keyed digest of the unit's sealed entries with mtime
+	// excluded (NWP-20261209-02, pkg_sum.go, docs/multi-device-convergence.md §4.3). Units: a package, the
+	// chooser's own files ("com.nowhere.chooser"), and "" (loose root entries, dotless top folders, a package
+	// folded out by a mixed group, a #keys file not named <pkg>.keys). Written only with PkgIdx, by an incremental
+	// seal of the bare vault, #de or #keys. Nothing outside its tests reads it yet; pkgSumOf is the reader.
+	PkgSum map[string]string `json:"psum,omitempty"`
+	// PkgIdx is true when the seal that wrote this head indexed EVERY entry of the scope into PkgSum (the EssIdx
+	// pattern): an empty or absent PkgSum then means "indexed, no unit", never "not measured". A head without it
+	// (every head before this build, a scope or seal that does not index, a seal that carried a unit unread with no
+	// known digest) is unindexed.
+	PkgIdx bool `json:"pidx,omitempty"`
 }
 
 // essRegion is one essential file's span in Chunks, [S,E), plus the stat a re-emit needs. Short JSON keys
@@ -10158,8 +10198,12 @@ func pruneAfterRestore(dir string, skipped int, m chunkManifest) {
 // times (a fresh presign may reach a healthy replica, so a TRANSIENT corruption self-heals and the login
 // still succeeds); only a PERSISTENTLY corrupt blob fails, and it fails as an explicit integrity error so the
 // cause is unambiguous in the log. Never cache unverified bytes. (#72 data-integrity.)
-func getChunk(base, h string) []byte {
-	if b, ok := cacheRead(chunkCacheDir, h); ok {
+func getChunk(base, h string) []byte { return getChunkIn(chunkCacheDir, base, h) }
+
+// getChunkIn is getChunk through the chunk cache cacheDir ("" = none) instead of the process-global chunkCacheDir
+// (NWP-20261214-01: the login daemon's app prefetch keeps its own resume cache).
+func getChunkIn(cacheDir, base, h string) []byte {
+	if b, ok := cacheRead(cacheDir, h); ok {
 		atomic.AddInt64(&chunkHits, 1)
 		return b
 	}
@@ -10183,7 +10227,7 @@ func getChunk(base, h string) []byte {
 	}
 	atomic.AddInt64(&chunkMiss, 1)
 	atomic.AddInt64(&restoreFetchedBytes, int64(len(b))) // NWP-20261203-09: sealed bytes, as fetched= counts chunks
-	cacheWrite(chunkCacheDir, h, b)
+	cacheWrite(cacheDir, h, b)
 	return b
 }
 
@@ -11005,6 +11049,9 @@ func concurrentSafeCmd(name string) bool {
 		// sessionMu: it is fired between login phases, so blocking on the very login it is measuring would
 		// both deadlock the measurement and change the thing being measured. It touches no session state.
 		"GATE-TIMING",
+		// SSAID-PREP (NWP-20261211-07) never waits on sessionMu: it is sent while the gate creates the user, so a wait
+		// would push back the very sign-in it speeds up. It touches no session state: one slot under its own ssaidPrepMu.
+		"SSAID-PREP",
 		// WIFI-ADOPT (NWP-20261020-31): the GATE-TIMING case -- a count the gate has ALREADY measured, one stderr line,
 		// no lock, no file, no session state. It is sent right after a sign-out, while the reap's CLEAN-STORAGE may hold
 		// sessionMu (the GET-RELOGIN case); serialized, the gate's read could time out and the record land late or never.
@@ -11017,6 +11064,10 @@ func concurrentSafeCmd(name string) bool {
 		// GET-LOGOFF-REFUSAL (NWP-20261010-10): asked at the same instant as GET-SEAL-BLIND, for the same reason, and
 		// a pure read of RAM state under its own mutex.
 		"GET-LOGOFF-REFUSAL",
+		// SIGNIN-HOME (NWP-20261211-16): the GATE-TIMING case -- durations the gate has ALREADY measured, one append to
+		// the session's tmpfs summary, no session state. It is sent as the sign-in's switch lands, while GRANT-PERMS or a
+		// seal may hold sessionMu; serialized, the record would land late or never.
+		"SIGNIN-HOME",
 		// RESTART-STATUS (NWP-20261010-10, round 5): polled from the "Restarting…" screen while the restart holds the RW
 		// slot and sessionMu may be taken by anything; a pure read of RAM state.
 		"RESTART-STATUS",
@@ -11330,7 +11381,7 @@ func handleLogin(conn net.Conn, dest string) {
 	// concurrentSafeCmd lists run free -- pure reads such as STATUS/GET-COLDLOCK/OTA-*/the Profile and Storage probes,
 	// and the bindings.conf reads (GET-BINDINGS, TEL-OWNER, TEL-OWNED-*) -- plus a few writers with their own lock, so a
 	// wedged writer can't stall the gate's probes. The verbs in the TryLock set below answer BUSY instead of waiting.
-	if name == "BACKUP" || name == "DELETE" || name == "EXPECT-SHRINK" || name == "EXPECT-SHRINK-INFERRED" || name == "EXPECT-SHRINK-ANDROID" || name == "SET-BINDING" || name == "REPAIR-BINDINGS" || name == "SET-SIM-MINE" || name == "DELETE-BINDING" || name == "ROLLBACK" || name == "DELETE-SNAPSHOT" || name == "REMOVE-FIDO2-KEY" || name == "REMOVE-FIDO2-KEY-NFC" || name == "SET-PIN" || name == "ROTATE" || name == "ENROLL-FIDO2" || name == "FIDO2-NFC-ENROLL-FINISH" || name == "SE-TIE" || name == "SE-UNTIE" ||
+	if name == "BACKUP" || name == "DELETE" || name == "EXPECT-SHRINK" || name == "EXPECT-SHRINK-INFERRED" || name == "EXPECT-SHRINK-ANDROID" || name == "SET-BINDING" || name == "REPAIR-BINDINGS" || name == "SET-SIM-MINE" || name == "DELETE-BINDING" || name == "SET-SIM-RELAY" || name == "ROLLBACK" || name == "DELETE-SNAPSHOT" || name == "REMOVE-FIDO2-KEY" || name == "REMOVE-FIDO2-KEY-NFC" || name == "SET-PIN" || name == "ROTATE" || name == "ENROLL-FIDO2" || name == "FIDO2-NFC-ENROLL-FINISH" || name == "SE-TIE" || name == "SE-UNTIE" ||
 		name == "END-UNSAVED" || name == "RESTART-UNSAVED" {
 		// SET-PIN, ROTATE, ENROLL-FIDO2, FIDO2-NFC-ENROLL-FINISH, SE-TIE and SE-UNTIE joined with NWP-20261124-10. Each
 		// is a user-tapped write: a session PIN, the passphrase, a security key, a tie to this phone. Queued behind a
@@ -11346,6 +11397,8 @@ func handleLogin(conn net.Conn, dest string) {
 		// has not been told the change landed, and each screen already renders BUSY as "nothing changed, try again".
 		// They are on the first line for the reason the REPAIR-BINDINGS paragraph below gives.
 		// REMOVE-FIDO2-KEY-NFC joined with NWP-20261208-16: the NFC tap of the same removal.
+		// SET-SIM-RELAY joined with NWP-20261214-03: it writes bindings.conf, the SET-SIM-MINE case below, so the same rule
+		// holds. It is on the first line for the reason the REPAIR-BINDINGS paragraph below gives.
 		// REPAIR-BINDINGS and SET-SIM-MINE joined with NWP-20261110-02: both write bindings.conf, the SET-BINDING case
 		// below -- an honest BUSY now, never a queued repair or mark the owner did not see land. They are on the first
 		// line because TestEndUnsaved_Wiring and TestRestartUnsaved_Wiring pin the second one and its line break.
@@ -11556,6 +11609,8 @@ func handleLogin(conn net.Conn, dest string) {
 		// "sub_id|iccid|label_b64|visibility|n_owners", or NONE; NWP-20260930-04: + a last "DAMAGED", or ERR damaged. Gate only.
 		// NWP-20261110-02: after the SIM lines and before DAMAGED, "REBUILT" for a rebuilt file and one "MINE <iccid>" per
 		// mine record (bindingsMarksReply); a rebuilt file with no good line answers OK and its marks, not NONE.
+		// NWP-20261214-03: after the marks and before DAMAGED, one "RELAY-OFF <iccid>" per good line whose call-relay gate
+		// switch is off (relayOffReply). The SIM lines stay five fields: the chooser's bindingSummaries splits them in five.
 		// NWP-20261011-19: the label is base64 because it is free text that may hold a '|' (bindings.conf base64s it,
 		// so setBindingOwner stores one); a blank label is an empty field inside a non-empty line.
 		// NWP-20261011-43: ONE read answers the list and the DAMAGED marker -- this runs lock-free, so a second read
@@ -11570,7 +11625,7 @@ func handleLogin(conn net.Conn, dest string) {
 		for _, b := range st.lines {
 			sb.WriteString(fmt.Sprintf("%d|%s|%s|%s|%d\n", b.SubID, b.ICCID, base64.StdEncoding.EncodeToString([]byte(b.Label)), b.Visibility, len(b.Owners)))
 		}
-		fmt.Fprint(conn, sb.String()+bindingsMarksReply(st)+damagedMarker(st)) // NWP-20260930-04: "DAMAGED" when a line did not read back
+		fmt.Fprint(conn, sb.String()+bindingsMarksReply(st)+relayOffReply(st)+damagedMarker(st)) // NWP-20260930-04: "DAMAGED" when a line did not read back
 		return
 	}
 	if name == "DELETE-BINDING" {
@@ -11608,6 +11663,24 @@ func handleLogin(conn net.Conn, dest string) {
 		}
 		var reply string
 		underTelMu(func() { reply = setSimMine(iccid, flag == "1") })
+		fmt.Fprint(conn, reply)
+		return
+	}
+	if name == "SET-SIM-RELAY" {
+		// NWP-20261214-03 (docs/call-relay.md 6.2a): "SET-SIM-RELAY\n<iccid>\n<0|1>\n" -> OK | OK UNCHANGED | NOTFOUND |
+		// ERR damaged | ERR io | ERR (a malformed request) | BUSY (the TryLock above). Turns the call-relay gate switch of
+		// a bound SIM on (1) or off (0); the pairing records stay. Gate only. Read by nothing until R4. See setSimRelay.
+		ei, _ := r.ReadString('\n')
+		ef, _ := r.ReadString('\n')
+		// Only the framing LF comes off: a CR is part of the field, so simRelayRefusal sees it and answers ERR.
+		iccid, flag := strings.TrimSuffix(ei, "\n"), strings.TrimSuffix(ef, "\n")
+		if refusal := simRelayRefusal(iccid, flag); refusal != "" {
+			fmt.Fprint(os.Stderr, "[logind] SET-SIM-RELAY: ERR (a malformed request)\n")
+			fmt.Fprint(conn, refusal)
+			return
+		}
+		var reply string
+		underTelMu(func() { reply = setSimRelay(iccid, flag == "1") }) // a seal reads bindings.conf
 		fmt.Fprint(conn, reply)
 		return
 	}
@@ -11794,7 +11867,7 @@ func handleLogin(conn net.Conn, dest string) {
 	}
 	if name == "AUTO-SWEEP" {
 		// NWP-20261005-01: the #130 auto sweep's start and end -- see auto_sweep.go.
-		handleAutoSweep(conn, r)
+		handleAutoSweep(conn, r, dest)
 		return
 	}
 	if name == "AUTO-SWEEP-APP" {
@@ -12184,6 +12257,23 @@ func handleLogin(conn net.Conn, dest string) {
 		handleSeedSsaid(conn, dest, r)
 		return
 	}
+	if name == "SSAID-PREP" {
+		// NWP-20261211-07: start SEED-SSAID's Argon2, vault read and head prefetch while the gate creates the user
+		// (ssaid_prep.go). Refused off a tmpfs as SEED-SSAID is: the prefetch stages into $STATE/headblobs.
+		if refuseNoTmpfs(conn, dest) {
+			return
+		}
+		nm, _ := r.ReadString('\n')
+		pw, _ := r.ReadString('\n')
+		nm, pw = strings.TrimRight(nm, "\r\n"), strings.TrimRight(pw, "\r\n")
+		if nm == "" || pw == "" {
+			fmt.Fprint(conn, "ERR-ARGS\n")
+			return
+		}
+		startSsaidPrep(nm, pw)
+		fmt.Fprint(conn, "OK\n")
+		return
+	}
 	if name == "DROP-SSAID" {
 		handleDropSsaid(conn, dest, r)
 		return
@@ -12276,6 +12366,10 @@ func handleLogin(conn net.Conn, dest string) {
 	}
 	if name == "SIGNIN-SHOWN" {
 		handleSigninShown(conn, r, dest) // NWP-20261106-07 (Q065): the gate's shown failure line -> the state tmpfs
+		return
+	}
+	if name == "SIGNIN-HOME" {
+		handleSigninHome(conn, r, dest) // NWP-20261211-16: the gate's tap-to-home, create and switch -> signin-summary.<uid>
 		return
 	}
 	if name == "CHECK-PASSPHRASE" {
@@ -15802,7 +15896,25 @@ func triggerRoamWorkerKind(dest, op, name, pass, uid, seSecret, kind, srcUnit, i
 			return workerBusy
 		}
 	} else {
+		// NWP-20261211-12: the channel stays the slot, with one class on the RW lane: a queued priority op
+		// (rwPriorityOp) is counted while it waits, and a bulk op (rwBulkOp) that acquires while one is counted hands
+		// the slot over (rwYield, bounded by rwYieldMax). end_unsaved.go and logoff_cutoff.go take laneRW.slot
+		// directly: those sign-out paths never yield and need not.
+		prio := lane.svc == laneRW.svc && rwPriorityOp(op, kind)
+		if prio {
+			rwPrioWaiting.Add(1)
+		}
 		lane.slot <- struct{}{} // one run at a time PER LANE (the RW lane shares roam.req/res across login/logout/seal)
+		if prio {
+			if rwPrioWaiting.Add(-1) < 0 {
+				rwPrioWaiting.Store(0) // as userOpWaiting: a stray decrement must never wedge the counter negative
+			}
+		}
+		if lane.svc == laneRW.svc && rwBulkOp(op) {
+			// Before the userOpWaiting decrement, so syncLoop still sees a user op queued while this one yields, and
+			// before tHold and setRWHolder, so a yield is counted as part of the wait and never as a hold.
+			rwYield(lane, op, uid)
+		}
 	}
 	if hi {
 		// Decrement on ACQUIRE, not on return: the counter means "a human is QUEUED", and once we hold the
@@ -21750,13 +21862,25 @@ func handleSeedSsaid(conn net.Conn, dest string, r *bufio.Reader) {
 	// Backgrounded and recover-guarded: nothing waits on it, and its failure modes all degrade to today's
 	// live fetches. Deliberately BEFORE the deriveKey below: both warm the same process memo, and the
 	// goroutine's serial derives make the (name,pass) entry hot for this handler's own use too.
-	goSafe("head-prefetch", func() { prefetchHeadBlobs("s3", nm, pw) })
+	//
+	// NWP-20261211-07: SSAID-PREP (ssaid_prep.go) may have started this read, its Argon2 and the head prefetch while
+	// the gate created the user. On a match take that result, which also leaves deriveKey's cache warm; otherwise
+	// everything below runs as before.
+	uk, hit := takeSsaidPrep(nm, pw)
+	if !hit {
+		goSafe("head-prefetch", func() { prefetchHeadBlobs("s3", nm, pw) })
+	}
 	dk := deriveKey(nm, pw) // local Argon2 (cached); the login that follows reuses the same cache entry
 	if len(dk) == 0 {
 		fmt.Fprint(conn, "ERR-KEY\n")
 		return
 	}
-	uk := seedSsaidKey(nm, pw)
+	prep := "hit"
+	if !hit {
+		uk = seedSsaidKey(nm, pw)
+		prep = "miss"
+	}
+	fmt.Fprintf(os.Stderr, "[logind] seed-ssaid prep=%s\n", prep)
 	out := strings.TrimSpace(triggerRoamWorker(dest, "seedssaid", nm, "", ud, uk, nil))
 	if out == "" {
 		out = "ERR"
@@ -23103,8 +23227,10 @@ func main() {
 			// whole login on a fast network, eight seconds under the gate's 120s read deadline; on a slower
 			// network it crossed, the gate showed "couldn't sign in -- check your passphrase" for a login
 			// that was in fact landing, and the misdirected error text cost two field reports to see through.
-			// roamd restores the bare scope FIRST, so the heal still precedes every scoped refusal; and the
-			// heal is idempotent by construction, so even a reordering would only defer it to the next login.
+			// roamd restores the bare scope FIRST, so the heal still precedes every scoped refusal
+			// (Superseded by NWP-20261211-04: #media and #keys start beside it; each scope still refuses on
+			// its own read.); and the heal is idempotent by construction, so even a reordering would only
+			// defer it to the next login.
 			if strings.IndexByte(profile, '#') >= 0 {
 				return
 			}

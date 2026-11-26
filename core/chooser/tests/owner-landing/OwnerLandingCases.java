@@ -171,10 +171,13 @@ public final class OwnerLandingCases {
         System.out.println("== P5 (control): buildReportScreen keeps its own guards ==");
         pin("P5 buildReportScreen's callback returns when the screen is gone",
                 () -> count(blockAt(c, REPORT), "if (!root.isAttachedToWindow()) return;") >= 1);
-        pin("P5 renderGateReportResult returns twice when the screen is gone",
-                () -> count(blockAt(c, REPORT_ANSWER), "if (!root.isAttachedToWindow()) return;") >= 2);
-        pin("P5 renderGateReportResult's dialog button checks the screen at the click",
+        // NWP-20261211-21: the answer is a live sheet, so a detached reply closes it before it returns.
+        pin("P5 renderGateReportResult closes its sheet and returns twice when the screen is gone",
+                () -> count(blockAt(c, REPORT_ANSWER), "if (!root.isAttachedToWindow()) { if (sheet != null) sheet.close(); return; }") == 2);
+        pin("P5 renderGateReportResult's Done button checks the screen at the click",
                 () -> count(blockAt(c, REPORT_ANSWER), "if (root.isAttachedToWindow()) setContentView(buildReportScreen());") == 1);
+        pin("P5 renderGateReportResult's Try again checks the screen at the click",
+                () -> count(blockAt(c, REPORT_ANSWER), "if (root.isAttachedToWindow()) sendGateReportOn(") == 1);
 
         System.out.println(failed == 0 ? "every case passed" : failed + " case(s) FAILED");
         System.exit(failed == 0 ? 0 : 1);

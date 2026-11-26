@@ -305,7 +305,7 @@ mut 'M3b the screen-off clear no longer resets the switch' act 's/\n\s*if \(play
 mut 'M4 off writes "0"' cls 's/return on \? "1" : null;/return on ? "1" : "0";/'
 mut 'M5 sent on a sign-in' act 's/if \(isCreate && playAtCreate != null\) sendPlayAtCreate/if (playAtCreate != null) sendPlayAtCreate/'
 mut 'M5b the tap reads the switch on a sign-in too' act 's/PlayAtCreate\.value\(isCreate && playAtCreateSw != null/PlayAtCreate.value(playAtCreateSw != null/'
-mut 'M6 sent after the switch-in' act 's/\n(\s*if \(isCreate && playAtCreate != null\) sendPlayAtCreate\(uid, playAtCreate\);[^\n]*)(.*?switchToUser\(uid, ownedLbls\); finish\(\); \}\);[^\n]*)/$2\n$1/s'
+mut 'M6 sent after the switch-in' act 's/\n(\s*if \(isCreate && playAtCreate != null\) sendPlayAtCreate\(uid, playAtCreate\);[^\n]*)(.*?if \(!switchToUser\(uid, ownedLbls\)\) SigninHomeClock\.disarm\(\); finish\(\); \}\);[^\n]*)/$2\n$1/s'
 mut 'M6b the switch read in the worker, not at the tap' act 's/(\n\s*final String playAtCreate = PlayAtCreate\.value\([^;]*;)(.*?new Thread\(\(\) -> \{\n)/$2$1/s'
 mut 'M7 the receiver writes on any extra' rcv 's/\s*if \(!PlayAtCreate\.accepts\(v\)\) return;//'
 mut 'M7b accepts any non-null extra' cls 's/return "1"\.equals\(extra\);/return extra != null;/'

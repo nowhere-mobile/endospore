@@ -133,19 +133,21 @@ if sb is None:
     ok(False, "ProfileActivity.showConfirm's body is found")
 else:
     c = s[sb[0]:sb[1]]
-    n = c.find("ll.addView(nameTv,")
+    n = c.find("headCol.addView(nameTv,")
     t = c.find("TextView status = new TextView(this);")
-    ok(0 <= n < t, "control: showConfirm holds ll.addView(nameTv, ...) then TextView status")
+    ok(0 <= n < t, "control: showConfirm holds headCol.addView(nameTv, ...) then TextView status")
     if 0 <= n < t:
         g = c[n:t]
         ok(g.count("SupportEnd.line(") == 1, "Profile calls SupportEnd.line once, right after the identity header")
         ok(g.count(PATH) == 1, "Profile reads " + PATH + " there")
         ok("android.os.Build.VERSION.INCREMENTAL" in g, "Profile names the build from Build.VERSION.INCREMENTAL")
         ok("java.time.LocalDate.now(java.time.ZoneOffset.UTC)" in g, "Profile takes today in UTC")
-        ok(".setTextColor(MUTED);" in g, "Profile's line is MUTED")
+        ok(".setTextColor(p.subtle);" in g, "Profile's line is subtle (NWP-20261213-02)")
         ok("if (supportEndLine != null)" in g, "Profile adds the line only when SupportEnd.line gives one")
         ok(not any(x in g for x in NOTHREAD), "Profile reads synchronously, with no thread and no daemon")
     ok(s.count("SupportEnd.line(") == 1, "ProfileActivity calls SupportEnd.line nowhere else")
+    ok(c.count("if (supportEndTv != null) card.addView(supportEndTv, sessionPartLp());") == 1,
+       "Profile adds the line to the session card, below the header (NWP-20261213-02)")
 sys.exit(1 if fails else 0)
 PY
 

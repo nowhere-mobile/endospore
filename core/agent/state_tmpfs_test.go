@@ -111,13 +111,15 @@ func sttRequest(verb, name, pass string) (first, rest string) {
 		return verb, name + "\n" + pass + "\n12\n\n\n"
 	case "ROAM-IN-OFFLINE", "SEED-SSAID":
 		return verb, name + "\n" + pass + "\n12\n"
+	case "SSAID-PREP":
+		return verb, name + "\n" + pass + "\n"
 	case "RESUME":
 		return verb, pass + "\n"
 	}
 	return name, pass + "\n" // legacy
 }
 
-var sttVerbs = []string{"CREATE", "CREATE-CODE", "ROAM-IN", "ROAM-IN-OFFLINE", "RESUME", "SEED-SSAID", "FIDO2-NFC-ASSERT", "FIDO2-NFC-RESUME", "legacy"}
+var sttVerbs = []string{"CREATE", "CREATE-CODE", "ROAM-IN", "ROAM-IN-OFFLINE", "RESUME", "SEED-SSAID", "SSAID-PREP", "FIDO2-NFC-ASSERT", "FIDO2-NFC-RESUME", "legacy"}
 
 func TestStateTmpfs_EveryVerbRefusesWhenNotTmpfs(t *testing.T) {
 	for _, verb := range sttVerbs {
@@ -174,6 +176,7 @@ func sttControls(t *testing.T) {
 		{"ROAM-IN", "\nstt-ctl-roam-pass\n12\n\n\n", "BLANK"},
 		{"ROAM-IN-OFFLINE", "\nstt-ctl-offline-pass\n12\n", "BLANK"},
 		{"SEED-SSAID", "\n\n\n", "ERR-ARGS"},
+		{"SSAID-PREP", "\n\n", "ERR-ARGS"},
 		{"RESUME", "stt-ctl-resume-pass\n", "NONE"},               // no .coldlock
 		{"FIDO2-NFC-RESUME", "stt-ctl-fido\nstt-ctl-pw\n", "ERR"}, // no .coldlock: no slot spec
 		{"stt-ctl-legacy", "stt-ctl-legacy-pass\n", "BLANK"},      // a live marker refuses the legacy login

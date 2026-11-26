@@ -14,7 +14,7 @@ import (
 // so the accept-time pin alone cannot tell the two apart; ownerCallerOK can, and the owner-key verbs already use it.
 
 var ownerModeVerbs = []string{"GET-TELPUB", "SET-BINDING", "GET-BINDINGS", "DELETE-BINDING", "GET-NOTICE-NUMBER", "SET-NOTICE-NUMBER",
-	"REPAIR-BINDINGS", "SET-SIM-MINE"}
+	"REPAIR-BINDINGS", "SET-SIM-MINE", "SET-SIM-RELAY"}
 
 // ownerModeRequest is one well-formed request per owner-mode verb.
 func ownerModeRequest(verb, pub string) string {
@@ -29,6 +29,8 @@ func ownerModeRequest(verb, pub string) string {
 		return "SET-NOTICE-NUMBER\n1\n"
 	case "SET-SIM-MINE":
 		return "SET-SIM-MINE\n" + iccidY + "\n1\n"
+	case "SET-SIM-RELAY":
+		return "SET-SIM-RELAY\n" + iccidX + "\n0\n"
 	}
 	return verb + "\n"
 }
@@ -53,15 +55,15 @@ func replyWithin(t *testing.T, d time.Duration, req, what string) string {
 	return ""
 }
 
-// TestOwnerModeCmdIsTheEightVerbs: exactly the eight owner-mode verbs, and none of the verbs around them.
-func TestOwnerModeCmdIsTheEightVerbs(t *testing.T) {
+// TestOwnerModeCmdIsTheNineVerbs: exactly the nine owner-mode verbs, and none of the verbs around them.
+func TestOwnerModeCmdIsTheNineVerbs(t *testing.T) {
 	for _, v := range ownerModeVerbs {
 		if !ownerModeCmd(v) {
 			t.Errorf("%s is an owner-mode verb", v)
 		}
 	}
 	for _, v := range []string{"OWNER-KEY-NEW", "OWNER-KEY-ENSURE", "SEAL-TEL", "SEAL-MMS", "GET-TELINGEST", "TEL-OWNER",
-		"TEL-OWNED-ICCIDS", "TEL-OWNED-LABELS", "STATUS", "LOGIN", "DELETE", "", "get-bindings", "GET-BINDINGS "} {
+		"TEL-OWNED-ICCIDS", "TEL-OWNED-LABELS", "STATUS", "LOGIN", "DELETE", "", "get-bindings", "GET-BINDINGS ", "SET-SIM-RELAY "} {
 		if ownerModeCmd(v) {
 			t.Errorf("%q is not an owner-mode verb", v)
 		}
@@ -125,7 +127,7 @@ func TestOwnerModeRefusalReadsNothingAndSkipsSessionMu(t *testing.T) {
 	}
 }
 
-// TestOwnerModeVerbsServeTheGate is the control: all eight verbs still work for the user-0 gate. GET-TELPUB's full
+// TestOwnerModeVerbsServeTheGate is the control: all nine verbs still work for the user-0 gate. GET-TELPUB's full
 // answer needs a profile store, so it is asked with a name and passphrase and no store configured, which only its own
 // handler answers NOSTORE: the legacy login it would otherwise fall through to answers BLANK, and a refused caller
 // gets DENIED.
@@ -166,6 +168,9 @@ func TestOwnerModeVerbsServeTheGate(t *testing.T) {
 	if got := driveLogin(t, t.TempDir(), ownerModeRequest("SET-SIM-MINE", "")); got != "OK NOTREBUILT" {
 		t.Fatalf("SET-SIM-MINE for the gate answered %q, want OK NOTREBUILT for a file that is not rebuilt", got)
 	}
+	if got := driveLogin(t, t.TempDir(), "SET-SIM-RELAY\n89449999999999999999\n0\n"); got != "NOTFOUND" {
+		t.Fatalf("SET-SIM-RELAY for the gate answered %q, want NOTFOUND for an unbound ICCID", got)
+	}
 }
 
 // TestOwnerModeRefusalSourcePins: handleLogin refuses a non-gate caller of an owner-mode verb before it takes
@@ -190,7 +195,7 @@ func TestOwnerModeRefusalSourcePins(t *testing.T) {
 	}
 	for _, later := range []string{"sessionMu.TryLock()", "sessionMu.Lock()", `name == "GET-TELPUB"`, `name == "SET-BINDING"`,
 		`name == "GET-BINDINGS"`, `name == "DELETE-BINDING" {`, `name == "GET-NOTICE-NUMBER"`, `name == "SET-NOTICE-NUMBER"`,
-		`name == "REPAIR-BINDINGS" {`, `name == "SET-SIM-MINE" {`} {
+		`name == "REPAIR-BINDINGS" {`, `name == "SET-SIM-MINE" {`, `name == "SET-SIM-RELAY" {`} {
 		if i := idx(later); i < 0 || i < guard {
 			t.Errorf("handleLogin reaches %s (line %d of its body) before the owner-mode refusal (line %d)", later, i, guard)
 		}

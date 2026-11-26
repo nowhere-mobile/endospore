@@ -11,7 +11,7 @@
      trusted peer. -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.nowhere.napps"
-    android:versionCode="5"
+    android:versionCode="6"
     android:versionName="1.0">
   <uses-sdk android:minSdkVersion="24" android:targetSdkVersion="34"/>
 
@@ -38,5 +38,11 @@
         <category android:name="android.intent.category.LAUNCHER"/>
       </intent-filter>
     </activity>
+    <!-- NWP-20261209-06: the app page (decision 2026-11-17, "nApps gets the mixed look (M) ..."). Only the list opens
+         it, so it is not exported: its catalog entry extra is display data from nApps itself. -->
+    <activity android:name=".AppDetailActivity"
+              android:exported="false"
+              android:label="nApps"
+              android:theme="@android:style/Theme.Material.NoActionBar"/>
   </application>
 </manifest>

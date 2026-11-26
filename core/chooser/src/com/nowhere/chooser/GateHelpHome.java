@@ -45,14 +45,14 @@ final class GateHelpHome {
             "Sign in on any nowhere phone with your name and passphrase.",
             "Your profile comes down from your store." },
         { "Saving",
-            // HelpPages page 2: "Profile › Your data: your profile saves to your store automatically while you use it."
+            // HelpPages page 2: "Profile › Data: your profile saves to your store automatically while you use it."
             "Your profile saves to your store while you use it.",
             // ProfileActivity.showBackup: menuScreen("Your data", ...), accentButton("Back up now", ...)
-            "Back up now, in Profile › Your data, saves your latest changes." },
+            "Back up now, in Profile › Data, saves your latest changes." },
         { "Lock or log off",
-            // ProfileActivity: accentButton("Lock — keep on this device", ...)
+            // ProfileActivity: sessionButton("Lock", true, ...)
             "Lock keeps your session on this phone.",
-            // ProfileActivity: logoffLabel "Log off"; HelpPages page 3
+            // ProfileActivity: sessionButton("Log off", ...); HelpPages page 3
             "Log off signs you out. A saved profile saves to your store first." },
     };
     static final int[] INTRO_ART = { ART_ANY_PHONE, ART_SAVING, ART_LOCK };
@@ -76,23 +76,23 @@ final class GateHelpHome {
     private static final String[][] SHORT_PAGES = {
         null,
         {
-            // ProfileActivity.showPreferences: "Your apps"; HelpPages.TITLES[1]
-            "Your apps is in Profile › Preferences once you are signed in.",
+            // ProfileTabs: the Apps tab (showYourApps); HelpPages.TITLES[1]. NWP-20261122-22: Settings no longer has a Your
+            // apps row.
+            "Your apps is the Apps tab in Profile once you are signed in.",
             "Profile › Help › Your apps says how each mode works.",
         },
         {
-            "Your profile saves to your store while you use it.",
-            // ProfileActivity.showBackup: menuScreen("Your data", ...), accentButton("Back up now", ...)
-            "Back up now and the other saving controls are in Profile › Your data once you are signed in.",
+            // NWP-20261122-22: no "Your profile saves to your store while you use it." here: intro step Saving says it.
+            // ProfileActivity.showData: the Data tab's Your data card, accentButton("Back up now", ...)
+            "Back up now and the other saving controls are in Profile › Data once you are signed in.",
             // HelpPages.TITLES[2]
             "Profile › Help › Saving and storage says what each one does.",
         },
         null,
         {
-            // ChooserActivity.buildOwnerMenu: settingsRow("SIM lines", ...), as GateHelpPages page 2
-            "Owner settings › SIM lines: bind each SIM to the profile(s) that should receive its calls and messages.",
-            // ChooserActivity.buildMessagesCallsMenu: "Inbox", "Compose", as GateHelpPages page 2
-            "Owner settings › Messages & calls: the Inbox and Compose for a SIM not assigned to a profile.",
+            // NWP-20261122-22: one pointer to the Owner topic, whose page 2 has the SIM lines, Inbox and Compose steps;
+            // these two lines repeated them.
+            "The owner binds each SIM to its profiles in Owner settings › Lines & calls. The Owner topic says how.",
             // HelpPages.TITLES[4]
             "Once you are signed in, Profile › Help › Calls, texts and SIMs covers the session side.",
         },
@@ -102,8 +102,9 @@ final class GateHelpHome {
     static final String FORGOT_TITLE = "Forgot your passphrase?";
     static final String FORGOT_SUB = "Use your 12-word recovery code.";
     private static final String[] FORGOT_STEPS = {
-        // ChooserActivity: forgotLink "Forgot your passphrase?", under btn.setText("Unlock")
-        "Tap Forgot your passphrase? below the Unlock button.",
+        // NWP-20261211-10 draft (the B3 gate), merge-gated: Chester approves the words before merge.
+        // ChooserActivity: troubleLink "Trouble signing in?" under the passphrase; GateTroubleSheet.FORGOT
+        "Tap Trouble signing in? below the passphrase, then tap Forgot your passphrase?",
         // ChooserActivity.buildRecoverScreen: its first line
         "Enter your profile name and your 12-word recovery code, then choose a new passphrase.",
         // ChooserActivity.buildRecoveryScreen: "They are the ONLY way back into your profile ..."
@@ -115,6 +116,12 @@ final class GateHelpHome {
     /** The primary button's label on intro step i. */
     static String nextLabel(int i) {
         return i == INTRO.length - 1 ? DONE : NEXT;
+    }
+
+    /** NWP-20261122-22: whether intro step i shows Skip. Not on the last step, where Done already goes to Help home and
+     *  Skip only repeated it (Chester, 2026-11-22: duplicate links). */
+    static boolean skipShown(int i) {
+        return i >= 0 && i < INTRO.length - 1;
     }
 
     /** The primary button's TalkBack label on intro step i. */

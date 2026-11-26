@@ -122,7 +122,7 @@ if [ "$n_cr" = 2 ] && [ "$n_pc" = 2 ] && [ "$bad" = 0 ] \
   pass "pendingColdUid reaches neither createRefusedForColdLock nor parkedCreditProbeDue"
 else fail "pendingColdUid reaches neither createRefusedForColdLock nor parkedCreditProbeDue (calls: $n_cr/$n_pc, tainted: $bad)"; fi
 
-l_switch=$(line_of '                runOnUiThread(() -> { switchingIn = true; switchingInAt = android.os.SystemClock.uptimeMillis(); signinWorkerRunning = false; switchingInCreate = isCreate; lockGate(false); switchToUser(uid, ownedLbls); finish(); }); // #50: cover the switch-in flash')
+l_switch=$(line_of '                runOnUiThread(() -> { switchingIn = true; switchingInAt = android.os.SystemClock.uptimeMillis(); signinWorkerRunning = false; switchingInCreate = isCreate; lockGate(false); SigninHomeClock.arm(uid, tapAt, createMs, android.os.SystemClock.elapsedRealtime()); if (!switchToUser(uid, ownedLbls)) SigninHomeClock.disarm(); finish(); }); // #50: cover the switch-in flash')
 l_fail=$(line_of '                if (uid >= 0) stopRoamUser(uid); // blind: no access; gate/reboot reaps the empty user')
 l_else=$(line_of '                } else if (pendingColdUid > 0) {')
 l_read=$(line_of '                        stillUnlocked = pum == null || pum.isUserUnlocked(android.os.UserHandle.of(pendingColdUid));')

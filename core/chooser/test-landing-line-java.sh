@@ -386,7 +386,13 @@ else:
         if rr < 0 or not re.fullmatch(r'registerReceiver\(receiver, f, Context\.RECEIVER_NOT_EXPORTED\);\s*sync\(\);\s*\}',
                                       ob[rr:]):
             bad.append('(P8) onCreate does not end by registering the receiver, then sync()')
-        if 'LandingLine.Sweep.' in ob[:max(rr, 0)]:
+        # NWP-20261211-20: the reopen arm reads which sweep is current and its rows before the receiver; those are fixed
+        # for the sweep and are no outcome, so each is allowed once, by its exact text. Every outcome is read by sync().
+        pre = ob[:max(rr, 0)]
+        for allowed in ('LandingLine.reopen(LandingLine.Sweep.current(), up)', 'LandingLine.Sweep.pkgs(open)'):
+            if pre.count(allowed) == 1:
+                pre = pre.replace(allowed, '')
+        if 'LandingLine.Sweep.' in pre:
             bad.append('(P8) onCreate reads LandingLine.Sweep before it registers the receiver')
     # RF-001: the rows and the count follow landed only; a failed app is not landed
     if 'LandingLine.rows(pkgs, landed, installing, lastLanded)' not in la \

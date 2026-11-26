@@ -61,17 +61,18 @@ suite() {
   local gmd="$1" ca="$2" d menu screen data setter thread rest n
   [ -f "$gmd" ] || { echo "  PIN   GateMobileData.java does not exist" >&2; return 1; }
   [ -f "$ca" ] || { echo "  PIN   ChooserActivity.java does not exist" >&2; return 1; }
-  menu=$(body "$ca" 'private View buildOwnerMenu\(\)')
+  menu=$(body "$ca" 'private View buildOwnerGroup\(String id\)')
   screen=$(body "$ca" 'private View buildOwnerMobileDataScreen\(\)')
   data=$(body "$ca" 'private Boolean gateDataOn\(int sub\)')
   setter=$(body "$ca" 'private Boolean setGateData\(int sub, boolean want\)')
-  [ -n "$menu" ] || { echo "  PIN   buildOwnerMenu not found" >&2; return 2; }
+  [ -n "$menu" ] || { echo "  PIN   buildOwnerGroup not found" >&2; return 2; }
 
-  # P1: the row, once, opening the screen, after the Lock screen clock row.
-  n=$(count "$menu" 'settingsRow(GateMobileData.ROW, GateMobileData.ROW_SUB')
-  [ "$n" = 1 ] || { echo "  PIN   buildOwnerMenu has the Mobile data row $n times, not once" >&2; return 1; }
-  printf '%s\n' "$menu" | perl -0ne 'exit(/settingsRow\("Lock screen clock".*?buildGateClockScreen\(\)\)\), new LinearLayout\.LayoutParams\(MATCH, WRAP\)\);\s*ll\.addView\(settingsRow\(GateMobileData\.ROW, GateMobileData\.ROW_SUB,\s*v -> setContentView\(buildOwnerMobileDataScreen\(\)\)\)/s ? 0 : 1)' \
-    || { echo "  PIN   the Mobile data row does not follow Lock screen clock and open buildOwnerMobileDataScreen" >&2; return 1; }
+  # P1: the row, once, opening the screen, as buildOwnerGroup's "mobiledata" case (NWP-20261211-14: Owner settings ›
+  # Lines & calls).
+  n=$(count "$menu" 'osRow(p, key, GateMobileData.ROW, GateMobileData.ROW_SUB')
+  [ "$n" = 1 ] || { echo "  PIN   buildOwnerGroup has the Mobile data row $n times, not once" >&2; return 1; }
+  printf '%s\n' "$menu" | perl -0ne 'exit(/case "mobiledata":\s*row = osRow\(p, key, GateMobileData\.ROW, GateMobileData\.ROW_SUB,\s*v -> setContentView\(buildOwnerMobileDataScreen\(\)\)\);\s*break;/s ? 0 : 1)' \
+    || { echo "  PIN   the mobiledata case does not draw the Mobile data row opening buildOwnerMobileDataScreen" >&2; return 1; }
 
   # P2: the one write, USER reason, in a try, followed by a re-read bounded by settled().
   [ -n "$setter" ] || { echo "  PIN   setGateData not found" >&2; return 1; }
@@ -151,6 +152,6 @@ mut "M1 settled ignores the time bound" gmd 's/ \|\| elapsedMs >= READBACK_MS//'
 mut "M2 the toast confirms without the read-back" gmd 's/if \(seen != null && seen == want\) return want/if (true) return want/' || fails=$((fails+1))
 mut "M3 the switch set from the tapped value" ca 's/b\.setChecked\(seen != null && seen\);/b.setChecked(want);/' || fails=$((fails+1))
 mut "M4 the write moved onto the UI thread" ca 's/(private View buildOwnerMobileDataScreen\(\).*?)new Thread\(\(\) -> \{\s*final Boolean seen = setGateData\(sub, want\);/$1final Boolean seen = setGateData(sub, want);\n                new Thread(() -> {/s' || fails=$((fails+1))
-mut "M5 the row removed from buildOwnerMenu" ca 's/        ll\.addView\(settingsRow\(GateMobileData\.ROW, GateMobileData\.ROW_SUB,\n[^\n]*\n//' || fails=$((fails+1))
+mut "M5 the row removed from buildOwnerGroup" ca 's/                    row = osRow\(p, key, GateMobileData\.ROW, GateMobileData\.ROW_SUB,\n[^\n]*\n//' || fails=$((fails+1))
 [ "$fails" = 0 ] || { echo "FAILED: $fails mutant(s) not convicted"; exit 1; }
 echo "== all mutations convicted"

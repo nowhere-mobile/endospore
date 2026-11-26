@@ -32,8 +32,9 @@ ok(){ PASS=$((PASS+1)); printf '  ok    %s\n' "$1"; }
 no(){ FAIL=$((FAIL+1)); printf '  FAIL  %s\n' "$1"; }
 
 # --- extraction ------------------------------------------------------------------------------------------
-# roamd: from the `_rrc=$?` read to the inner `fi` that closes the verdict, inclusive.
-ROAMD_BLOCK=$(awk '/^      _rrc=\$\?$/{f=1} f{print} f&&/^      fi$/{exit}' "$ROAMD")
+# roamd: from the `_rrc=$?` read to the inner `fi` that closes the verdict, inclusive. NWP-20261211-04 put the stop of
+# the early lanes between the two, with its own `      fi`, so the end is the first such `fi` after the BLANK NET line.
+ROAMD_BLOCK=$(awk '/^      _rrc=\$\?$/{f=1} f{print} f&&/BLANK NET/{g=1} g&&/^      fi$/{exit}' "$ROAMD")
 # otad: the three verdict lines for rc 5 and rc 1, in order.
 OTAD_BLOCK=$(grep -E '^if \[ "\$rc" = (5|1) \]' "$OTAD")
 case "$ROAMD_BLOCK" in *'_rrc=$?'*'BLANK NET'*'      fi') ;; *) echo "EXTRACTION FAILED: roamd block -- anchors moved" >&2; exit 2 ;; esac
@@ -52,7 +53,8 @@ for s in mksh dash; do command -v "$s" >/dev/null 2>&1 && SHELLS="$SHELLS $s"; d
 # its real position -- the restore is simulated by `(exit RC)`, the last command before the else.
 roamd_verdict(){             # roamd_verdict <shell> <block> <restore rc>
   local T; T=$(mktemp -d)
-  printf '%s\n%s\nRES=%s/res; LOG=%s/log; name=p\nif false; then :\nelif (exit %s); then echo "OK 10" > "$RES"\nelse\n%s\nfi\ncat "$RES"\n' \
+  # NWP-20261211-04: the block now begins with the early lanes' stop; no lane ran here, so ks_in_dir finds nothing.
+  printf '%s\n%s\nRES=%s/res; LOG=%s/log; name=p\nks_in_dir(){ return 1; }; _mpid=; _kpid=; _inlanes=/nonexistent/nowhere-lanes\nif false; then :\nelif (exit %s); then echo "OK 10" > "$RES"\nelse\n%s\nfi\ncat "$RES"\n' \
     "$PRINT_SHIM" "$ROAMD_QN" "$T" "$T" "$3" "$2" > "$T/run.sh"
   "$1" "$T/run.sh" 2>&1
   rm -rf "$T"

@@ -111,6 +111,7 @@ settings(){
 }
 cmd(){ echo "cmd $*" >> "$ROOT/cmdcalls"; return 0; }
 bootwake_vpnapp(){ echo no; }   # NWP-20261205-16: test-bootwake.sh runs the real one
+vpn_app_waiting(){ return 1; }   # NWP-20261211-06: installed and fetched; test-vpn-defer-uninstalled.sh runs the real one
 app_process(){
   echo "helper $3 $4 $5" >> "$ROOT/calls"
   if [ -e "$RES" ]; then echo present >> "$ROOT/atreply"; else echo absent >> "$ROOT/atreply"; fi
@@ -262,12 +263,14 @@ cases() {
     || no "(A13) first leg clean=$e; log [$(cat "$d/log")]"
 
   echo "== [$SH] the op's refusals =="
-  d=$(session); defer "$d" com.vpn.tail 1 capture; ( : > "$d/listfail" ); install "$d" com.vpn.tail
+  # NWP-20261211-06: a failed listing sends no broadcast but still applies the deferred VPN of that package; another
+  # package's ERR-LIST applies nothing (the control: the package filter still holds there).
+  d=$(session); defer "$d" com.vpn.tail 1 capture; ( : > "$d/listfail" ); install "$d" com.other
   { [ "$(res "$d")" = ERR-LIST ] && [ "$(helpers "$d")" = 0 ] && deferred "$d"; } && e=yes || e=no
-  rm -f "$d/listfail"; install "$d" com.vpn.tail
-  { [ "$e" = yes ] && landed "$d" com.vpn.tail; } \
-    && ok "(A14) ERR-LIST applies nothing and keeps the deferral; the list back, the install applies" \
-    || no "(A14) first leg clean=$e; reply [$(res "$d")]"
+  install "$d" com.vpn.tail
+  { [ "$e" = yes ] && [ "$(res "$d")" = ERR-LIST ] && landed "$d" com.vpn.tail && ! grep -q '^broadcast ' "$d/calls"; } \
+    && ok "(A14) ERR-LIST sends nothing; another package's applies nothing, the deferred package's applies its VPN" \
+    || no "(A14) first leg clean=$e; reply [$(res "$d")], calls [$(tr '\n' ' ' < "$d/calls")]"
 
   d=$(session); defer "$d" com.vpn.tail 1 capture; install "$d" -evil
   { [ "$(res "$d")" = ERR-PKG ] && [ "$(helpers "$d")" = 0 ] && deferred "$d"; } && e=yes || e=no
@@ -336,7 +339,7 @@ if [ "$MUTATE" = yes ]; then
   FILTER='  [ -z "$_inst" ] || [ "$_inst" = "$_pkg" ] || return 0
 '
   LIVE='  _live=$(settings get --user "$_uid" secure always_on_vpn_app </dev/null 2>/dev/null)
-  [ -n "$_live" ] || return 0
+  [ -n "$_live" ] || { VPN_DR_WHY=liveunread; return 0; }
 '
   # The two places that clear the deferral on an OK: either one alone still clears it, so the mutant removes both.
   CLEAR1='  rm -f "$STATE/.vpndeferred.$_uid" 2>/dev/null
@@ -358,14 +361,16 @@ if [ "$MUTATE" = yes ]; then
             done; } > "$_bf"'
   mutate A8 "the call moves after the reply" "$CALL" '' "$REPLY" "$REPLY$CALL"
   mutate A8 "the call moves before the boot pass" "$CALL" '' "$UNSTOP" "$CALL$UNSTOP"
-  mutate A9 "the srcunit guard is removed from the arm's call" '[ -z "$srcunit" ] || vpn_deferred_retry "$uid" "$srcunit"' \
-    'vpn_deferred_retry "$uid" "$srcunit"'
-  mutate A4 "the arm does not pass the package" '[ -z "$srcunit" ] || vpn_deferred_retry "$uid" "$srcunit"' \
-    '[ -z "$srcunit" ] || vpn_deferred_retry "$uid"'
+  # NWP-20261211-06: the ERR-LIST branch makes the same call with a trailing comment, so these pins end at the newline.
+  mutate A9 "the srcunit guard is removed from the arm's call" "$CALL" '          vpn_deferred_retry "$uid" "$srcunit"
+'
+  mutate A4 "the arm does not pass the package" "$CALL" '          [ -z "$srcunit" ] || vpn_deferred_retry "$uid"
+'
   mutate A4 "the package filter is removed" "$FILTER" ''
   mutate A4 "the filter moves after the settings read" "$FILTER$LIVE" "$LIVE$FILTER"
-  mutate A5 "the arm applies the installed package with no deferral" '[ -z "$srcunit" ] || vpn_deferred_retry "$uid" "$srcunit"' \
-    '[ -z "$srcunit" ] || vpn_apply_choice "$uid" capture "$srcunit" 1 "" >/dev/null'
+  mutate A5 "the arm applies the installed package with no deferral" "$CALL" \
+    '          [ -z "$srcunit" ] || vpn_apply_choice "$uid" capture "$srcunit" 1 "" >/dev/null
+'
   mutate A6 "the user's-choice branch is removed" 'if [ "$_live" != null ] && [ "$_live" != "$_pkg" ]; then' 'if false; then'
   mutate A10 "the check for a held app is removed" \
     '/com.nowhere.chooser/.nowhere-odhold/$_pkg" ] && return 0   # still held' \
@@ -374,7 +379,7 @@ if [ "$MUTATE" = yes ]; then
   mutate A13 "the applied line is logged for every OK" '[ -n "$_inst" ] && [ "$_r" = "OK APPLIED" ]' '[ -n "$_inst" ]'
   mutate A12 "the seal logs the applied line too" '[ -n "$_inst" ] && [ "$_r" = "OK APPLIED" ]' '[ "$_r" = "OK APPLIED" ]'
   mutate A1 "the applied line is removed" '[ -n "$_inst" ] && [ "$_r" = "OK APPLIED" ]' 'false'
-  mutate A11 "the empty-read return is removed" '  [ -n "$_live" ] || return 0
+  mutate A11 "the empty-read return is removed" '  [ -n "$_live" ] || { VPN_DR_WHY=liveunread; return 0; }
 ' ''
   mutate A12 "the apply is done without the read-back" '  [ "$_ok" = yes ] || { printf '"'"'NOTREADY'"'"'; return 0; }
 ' ''

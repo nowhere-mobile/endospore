@@ -117,23 +117,32 @@ final class HelpCards {
 
     /**
      * Each menu a path can point into, keyed by its path joined with chipSep(): the menu's row and button labels in
-     * screen order, as ProfileActivity draws them for a stored, online session. "Profile" is showConfirm's Lock and
-     * Log off buttons, then its stored menu; Preferences has no Preset row (NWP-20261103-25). test-help-cards-java.sh
+     * screen order, as ProfileActivity draws them for a stored, online session. "Profile" was showConfirm's Lock and
+     * Log off buttons, then its stored menu (superseded by NWP-20261122-22, below); Settings has no Preset row (NWP-20261103-25). NWP-20261213-06: Security and
+     * Preferences are one Settings screen, with three pages of their own (docs/product-decisions.md 2026-11-20). test-help-cards-java.sh
      * fails when a label is no string literal in ProfileActivity, so this map cannot drift from the screen.
+     * NWP-20261122-22: the four tabs are the doors now (docs/product-decisions.md 2026-11-20), and the Session tab has no
+     * menu card. "Profile" is the Session tab's Lock and Log off; "Profile › Data" is the Data tab's buttons, the
+     * Storage card's then the Your data card's; Settings ends at Mobile data, hotspot, location (Your apps, Apps this
+     * device is holding and Offline media are the Apps tab's); Report an issue sits under the Settings tab's "?". A tab
+     * is no menu row here (its label is ProfileTabs', no literal in ProfileActivity), so a step that stops at a tab draws
+     * no panel.
      */
     static final java.util.Map<String, String[]> MENUS;
     static {
         java.util.LinkedHashMap<String, String[]> m = new java.util.LinkedHashMap<>();
-        m.put("Profile", new String[] {"Lock — keep on this device", "Log off", "Storage", "Security", "Preferences",
-                "Your data", "Report an issue", "Help"});
-        m.put("Profile › Security", new String[] {"Change passphrase", "Use a security key", "Session PIN",
-                "Tie to this phone", "Auto standby when idle", "Auto-wipe when left locked", "Always-on VPN"});
-        m.put("Profile › Preferences", new String[] {"Your apps", "Apps this device is holding", "Offline media",
-                "Configuration", "Time zone", "Mobile data", "Hotspot & tethering", "Location services"});
-        m.put("Profile › Your data", new String[] {"Back up now", "Export a copy", "Restore a snapshot"});
-        m.put("Profile › Storage", new String[] {"Start or extend a plan", "Plans & buying storage",
-                "What's using space"});
-        m.put("Profile › Report an issue", new String[] {"View what's sent", "Send report"});
+        m.put("Profile", new String[] {"Lock", "Log off"});
+        m.put("Profile › Settings", new String[] {"Passphrase, key and PIN", "Standby and auto-wipe",
+                "Tie to this phone", "Always-on VPN", "Configuration", "Time zone", "Mobile data, hotspot, location"});
+        m.put("Profile › Settings › Passphrase, key and PIN", new String[] {"Change passphrase", "Use a security key",
+                "Session PIN"});
+        m.put("Profile › Settings › Standby and auto-wipe", new String[] {"Auto standby when idle",
+                "Auto-wipe when left locked"});
+        m.put("Profile › Settings › Mobile data, hotspot, location", new String[] {"Mobile data", "Hotspot & tethering",
+                "Location services"});
+        m.put("Profile › Data", new String[] {"Start or extend a plan", "What's using space", "Plans & buying storage",
+                "Back up now", "Export a copy", "Restore a snapshot"});
+        m.put("Profile › Settings › Report an issue", new String[] {"View what's sent", "Send report"});
         MENUS = java.util.Collections.unmodifiableMap(m);
     }
 

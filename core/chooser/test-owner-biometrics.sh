@@ -180,7 +180,8 @@ echo "== (d) the System settings row says what you change there stays on this ph
 NEW_SUB='"USB debugging, eSIM and more. What you change here stays on this phone, for every profile and after every sign-out.",'
 OLD_SUB='"USB debugging, eSIM, and other system settings"'
 NNEW=$(grep -cF "$NEW_SUB" <<<"$CODE")
-ROWNEXT=$(awk 'index($0, "settingsRow(\"System settings\",") { getline n; print n; exit }' <<<"$CODE")
+# NWP-20261211-14: the row is the "system" case of buildOwnerGroup (Owner settings › This phone).
+ROWNEXT=$(awk 'index($0, "row = osRow(p, key, \"System settings\",") { getline n; print n; exit }' <<<"$CODE")
 if [ "$NNEW" = 1 ] && grep -qF "$NEW_SUB" <<<"$ROWNEXT"; then
   ok 'the "System settings" row subtitle says the change stays on this phone'
 else

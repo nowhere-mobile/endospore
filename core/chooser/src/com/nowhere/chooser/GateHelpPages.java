@@ -26,9 +26,10 @@ final class GateHelpPages {
     // One String per step; a step holds no line break. body() puts a blank line between steps.
     private static final String[][] STEPS = {
         { // page 0: Signing in and creating a profile
-            // ChooserActivity: field("profile"), field("passphrase"), btn.setText("Unlock")
-            "Enter your profile name and passphrase, then tap Unlock.",
-            // ChooserActivity.setCreateMode: "New here?  Create a profile", confirmField, "Create profile"
+            // NWP-20261211-10 draft (the B3 gate), merge-gated: Chester approves the words before merge.
+            // ChooserActivity: field("profile"), field("passphrase"), unlockBtn's arrow (described "Unlock")
+            "Enter your profile name and passphrase, then tap the arrow.",
+            // ChooserActivity: toggle "Create a profile"; setCreateMode: confirmField, "Create profile"
             "New here? Tap Create a profile, enter a name and your passphrase twice, then tap Create profile.",
             // core/agent/main.go handleRoamIn: the throwaway branch (decision Q071, 2026-10-20);
             // ProfileActivity: accentButton("Save to your store", ...)
@@ -37,15 +38,15 @@ final class GateHelpPages {
             // the security-key steps of the old gate sheet; ChooserActivity.armGateNfc (an NFC key at the gate)
             "Security key: plug a USB-C key in and touch it when it blinks, or hold an NFC key to the back of the "
                     + "phone.",
-            // ChooserActivity: forgotLink "Forgot your passphrase?", buildRecoverScreen field("12-word recovery code")
-            "Forgot your passphrase? Use the link below the Unlock button to recover with your 12-word recovery code.",
-            // ChooserActivity.emergencyLink: "Emergency call"
-            "Emergency call, below the sign-in form, opens the emergency dialer.",
+            // NWP-20261122-22: no "Forgot your passphrase?" step here: Help home's Forgot your passphrase? card
+            // (GateHelpHome.FORGOT_STEPS) sits beside this topic and says it in full.
+            // ChooserActivity.emergencyLink: "Emergency call", the bottom line
+            "Emergency call, at the bottom right, opens the emergency dialer.",
         },
         { // page 1: Gate settings
-            // ChooserActivity: gear (content description "Settings"); buildSettingsScreen: settingsRow("Wi-Fi",
+            // ChooserActivity: the sliders icon (content description "Settings"); buildSettingsScreen: settingsRow("Wi-Fi",
             // "Join a network")
-            "The gear at the top right opens Settings. Wi-Fi: join a network.",
+            "The sliders at the top right open Settings. Wi-Fi: join a network.",
             // GateAirplane.ROW "Airplane mode", GateAirplane.SUB
             "Airplane mode: a sign-in with it on is an offline session.",
             // buildSettingsScreen: "Software update", "Check for updates", "Install update"; the "Update available"
@@ -57,46 +58,46 @@ final class GateHelpPages {
             // GateLookGlyph.OWNER_ONLY_KEY (buildGateLookScreen: GateLookCopy.OWNER_ONLY, NWP-20261124-15)
             "The sun or moon left of ? switches between light and dark, unless the owner has locked the look in Owner "
                     + "settings.",
-            // buildOwnerMenu: settingsRow("Report a device issue", ...); ReportIntroCopy.GATE;
-            // buildReportScreen: the `where` line
-            "Owner settings › Report a device issue sends update, setup and system logs, never profile data, so "
-                    + "report a problem inside a profile from Profile › Report an issue.",
         },
         { // page 2: Owner settings
-            // ChooserActivity: ownerGlyph (content description "Owner settings"), buildOwnerVerifyScreen
-            // field("device passphrase")
-            "Owner settings is the shield at the bottom right of the sign-in screen. Enter your device passphrase to "
-                    + "open it.",
-            // buildOwnerMenu: settingsRow("Device passphrase", "Change the passphrase that opens Owner settings")
-            "Device passphrase: change the passphrase that opens Owner settings.",
-            // buildOwnerMenu: settingsRow("SIM lines", "Bind a SIM to the profile(s) it belongs to")
-            "SIM lines: bind each SIM to the profile(s) that should receive its calls and messages.",
-            // buildOwnerMenu: settingsRow("Messages & calls", ...); buildMessagesCallsMenu: "Inbox", "Compose",
+            // NWP-20261211-10 draft (the B3 gate), merge-gated: Chester approves the words before merge.
+            // ChooserActivity: ownerGlyph (content description "Owner settings") in the top bar, left of lookGlyph;
+            // buildOwnerVerifyScreen field("device passphrase")
+            "Owner settings: the shield at the top right. Your device passphrase opens it.",
+            // buildOwnerGroup, This phone: osRow(p, key, "Device passphrase", "Change the passphrase that opens Owner settings")
+            "This phone › Device passphrase: change the passphrase that opens Owner settings.",
+            // buildOwnerGroup, Lines & calls: osRow(p, key, "SIM lines", "Bind a SIM to the profile(s) it belongs to")
+            "Lines & calls › SIM lines: bind each SIM to the profile(s) that get its calls and texts.",
+            // buildOwnerGroup, Lines & calls (OwnerGroups.title(OwnerGroups.LINES)): "Inbox", "Compose",
             // "Lock screen notices"
-            "Messages & calls: the Inbox and Compose for a SIM not assigned to a profile, and Lock screen notices.",
-            // buildOwnerMenu: settingsRow("Lock screen clock", "Show a dim clock while the phone is resting");
-            // buildOwnerMenu: settingsRow("Store settings", "Where your encrypted data is saved") -> buildStoreScreen;
-            // buildOwnerMenu: settingsRow("Backup", "How often your data is saved") -> buildOwnerBackupScreen
-            "Lock screen clock: show a dim clock while the phone is resting. Store settings: choose where profiles "
-                    + "are saved. Backup: choose how often.",
-            // buildOwnerMenu: settingsRow("System settings", "USB debugging, eSIM and more. ..."),
-            // settingsRow("Leave nowhere", "Go back to the stock Android this phone shipped with")
-            "System settings: USB debugging, eSIM and more, for every profile. Leave nowhere: go back to the stock "
-                    + "Android this phone shipped with.",
+            "Lines & calls: Inbox and Compose for a SIM no profile owns; Lock screen notices.",
+            // buildOwnerGroup, The gate: osRow(p, key, "Lock screen clock", "Show a dim clock while the phone is resting");
+            // buildOwnerGroup, Your data: osRow(p, key, "Store settings", "Where your encrypted data is saved") -> buildStoreScreen;
+            // buildOwnerGroup, Your data: osRow(p, key, "Backup", "How often your data is saved") -> buildOwnerBackupScreen
+            "The gate › Lock screen clock: show a dim clock while the phone rests. Your data › Store settings and "
+                    + "Backup: where profiles are saved, and how often.",
+            // buildOwnerGroup, This phone: osRow(p, key, "System settings", "USB debugging, eSIM and more. ...");
+            // buildOwnerGroup, This phone: osRow(p, key, "Report a device issue", ...); ReportIntroCopy.GATE;
+            // buildOwnerHome: osRow(p, null, "Leave nowhere", "Go back to the stock Android this phone shipped with").
+            // NWP-20261122-22: Report a device issue moved here from Gate settings, whose screen it is not on, and
+            // joins this step, and the page's other steps are shortened, so it keeps to 6 steps and 650 characters; a profile's own report is under the
+            // Settings tab's "?" (SettingsRows.helpSheet), which Profile Help covers.
+            "This phone › System settings: USB debugging, eSIM and more. This phone › Report a device issue: system "
+                    + "logs, no profile data. Leave nowhere: back to stock Android.",
         },
         { // page 3: When the phone is locked
-            // ProfileActivity: accentButton("Lock — keep on this device", () -> doColdLock())
-            "Profile › Lock — keep on this device: lock the phone and keep your session on it.",
+            // ProfileActivity: sessionButton("Lock", true, () -> doColdLock())
+            "Profile › Lock: lock the phone and keep your session on it.",
             // ChooserActivity.enterResumeMode: "Welcome back, <name>", unlockBtn "Resume", "enter your PIN"
             "The sign-in screen then shows Welcome back and your profile name. Enter your passphrase, or your Session "
                     + "PIN if you set one, and tap Resume.",
             // ChooserActivity: resumeAlt "Not you?  Sign in as someone else" -> exitResumeMode
             "Not you? Sign in as someone else: go back to the normal sign-in screen.",
-            // ChooserActivity.createOverColdLockText; ProfileActivity.showSecurity "Auto-wipe when left locked"
+            // ChooserActivity.createOverColdLockText; ProfileActivity.showStandbyWipe "Auto-wipe when left locked"
             "A locked session ends when another sign-in succeeds, when the phone restarts, or after the time set in "
-                    + "Profile › Security › Auto-wipe when left locked. Anything it has not saved is lost.",
-            // ProfileActivity: logoffLabel "Log off"; HelpPages page 3 has the same step. The "Lock or log off" tile opens
-            // this page (NWP-20261130-11).
+                    + "Profile › Settings › Standby and auto-wipe › Auto-wipe when left locked. Anything it has not saved is lost.",
+            // ProfileActivity: sessionButton("Log off", ...); HelpPages page 3 has the same step. The "Lock or log off"
+            // tile opens this page (NWP-20261130-11).
             "Profile › Log off: sign out. A saved profile saves to your store first.",
         },
     };

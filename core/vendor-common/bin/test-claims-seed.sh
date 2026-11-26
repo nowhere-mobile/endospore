@@ -97,6 +97,7 @@ stat() { echo "stat \$*" >> "\$ROOT/calls"; echo 4321:8765; }
 chown() { echo "chown \$*" >> "\$ROOT/calls"; [ "\$FAILCHOWN" != 1 ]; }
 restorecon() { echo "restorecon \$*" >> "\$ROOT/calls"; return 0; }
 od_shipped_prep() { return 0; }; od_park_var() { :; }   # NWP-20261130-03
+in_lanes_early() { return 0; }; _ms() { echo 0; }; _invw=12   # NWP-20261211-04: the restore's elif starts lanes M and K first
 : > "\$LOG"
 . "$W/pre.sh"
 . "$W/restore.sh"

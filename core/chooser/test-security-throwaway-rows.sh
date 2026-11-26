@@ -6,29 +6,35 @@
 # "Auto-wipe when left locked", but changing either does nothing" (NWP-20261112-22 builds the throwaway half). The
 # gate reads both values only at sign-in (ChooserActivity.applyRoamedPrefs) and a throwaway is never signed into
 # again, so the two pickers saved a choice nothing read. An OFFLINE sign-in of a stored profile reports LOCAL too,
-# so the guard is `local && !offlineSession`, the Profile menu's rule. Pinned in ProfileActivity.showSecurity:
-#   s1 `final boolean throwaway = local && !offlineSession;` (and `local` is still "LOCAL".equals(sessionType));
-#   s2 the "Auto standby when idle" row (label and showIdlePicker action) is added only under `!throwaway`;
-#   s3 the "Auto-wipe when left locked" row (label and showWipePicker action) likewise;
-#   s4 the "Always-on VPN" row (label and showVpnPicker action) is under no `if`;
+# so the guard is `local && !offlineSession`, the Profile menu's rule.
+# NWP-20261213-06 moved these rows into Settings (docs/product-decisions.md 2026-11-20): the rules into SettingsRows,
+# the rows into ProfileActivity.showSettings and its pages showStandbyWipe and showPassKeyPin. Pinned there:
+#   s1 SettingsRows.throwaway is `local(sessionType) && !offline`, and local is "LOCAL".equals(sessionType);
+#   s2 Settings adds "Standby and auto-wipe" (showStandbyWipe) only under SettingsRows.standby, which is !throwaway,
+#      and that page adds "Auto standby when idle" (showIdlePicker) under no `if`;
+#   s3 the page adds "Auto-wipe when left locked" (showWipePicker) under no `if`;
+#   s4 the "Always-on VPN" row (label and showVpnPicker action) is under SettingsRows.vpn, which is `true`;
 #   s5 the note "This session isn't saved, so it uses the standard standby and wipe times." is set once, only under
-#      `throwaway`, MUTED at 13 sp and added to the screen, between sectionCard( and finishMenuScreen(;
-#   s6 Change passphrase (`!local && name != null`), Use a security key, Session PIN and Tie to this phone (`!local`)
-#      keep their guards.
+#      SettingsRows.throwawayNote (throwaway), MUTED at 13 sp and added to the screen, between the Security card and
+#      the Preferences card;
+#   s6 Change passphrase (changePass: `!local && hasName`), Use a security key, Session PIN (showPassKeyPin) and Tie
+#      to this phone (showSettings) keep their guards, each `!local`, and so does the page's own row (passKeyPin).
 # All in FUNCTIONAL form: comments are stripped (string literals kept, they are what is matched) before any match,
 # and the method and every `if` span are found by string-aware bracket matching. python3 is required and the suite
 # FAILS without it.
 #
 # Mutants (each must be CONVICTED under every shell found of bash, sh, dash, mksh; one that does not apply is a
-# failure): M1 the idle row's guard removed; M2 the wipe row's guard removed; M3 the VPN row guarded; M4 the note's
-# condition inverted; M5 the note's text changed; M6 `&& !offlineSession` dropped from throwaway.
+# failure): M1 the Standby and auto-wipe row's guard removed (s2); M2 SettingsRows.standby always true (s2); M3 the
+# VPN row guarded by tie (s4); M4 the note's condition inverted (s5); M5 the note's text changed (s5); M6
+# `&& !offline` dropped from SettingsRows.throwaway (s1).
 #
 #   bash test-security-throwaway-rows.sh            # the pins
 #   bash test-security-throwaway-rows.sh --mutate   # ... plus the mutants
-# Override the source with SECROWS_PA.
+# Override the sources with SECROWS_PA and SECROWS_SR.
 
 HERE=$(cd "$(dirname "$0")" && pwd) || exit 2
 PA=${SECROWS_PA:-$HERE/src/com/nowhere/chooser/ProfileActivity.java}
+SR=${SECROWS_SR:-$HERE/src/com/nowhere/chooser/SettingsRows.java}
 W=$(mktemp -d) || exit 2
 trap 'rm -rf "$W"' EXIT
 
@@ -108,74 +114,100 @@ def innermost(spans, i):
     g = guards(spans, i)
     return min(g, key=lambda s: s[2] - s[1]) if g else None
 
-def check(pa):
-    code = strip(open(pa, encoding='utf-8').read())
-    m = re.search(r'private\s+void\s+showSecurity\s*\(\s*\)\s*\{', code)
-    if not m: print('CONTROL: showSecurity not found'); return 2
+def method(code, name):
+    m = re.search(r'private\s+void\s+' + name + r'\s*\(\s*\)\s*\{', code)
+    if not m: return None
     o = m.end() - 1; e = match(code, o, '{', '}')
-    if e < 0: print('CONTROL: showSecurity body unmatched'); return 2
-    body = code[o + 1:e]
-    nb = norm(body)
-    spans = ifs(body)
+    return None if e < 0 else code[o + 1:e]
+
+def rules(code):
+    """SettingsRows: rule name -> its normalised return expression."""
+    out = {}
+    for m in re.finditer(r'static\s+boolean\s+(\w+)\s*\([^)]*\)\s*\{', code):
+        o = m.end() - 1; e = match(code, o, '{', '}')
+        if e < 0: continue
+        r = re.fullmatch(r'\s*return\s+(.*?);\s*', code[o + 1:e], re.S)
+        if r: out[m.group(1)] = norm(r.group(1))
+    return out
+
+RULE_ARGS = 'st,offline,hasName'
+
+def check(pa, sr):
+    code = strip(open(pa, encoding='utf-8').read())
+    rcode = strip(open(sr, encoding='utf-8').read())
+    body = method(code, 'showSettings'); page = method(code, 'showStandbyWipe'); pkp = method(code, 'showPassKeyPin')
+    if body is None: print('CONTROL: showSettings not found'); return 2
+    if page is None: print('CONTROL: showStandbyWipe not found'); return 2
+    if pkp is None: print('CONTROL: showPassKeyPin not found'); return 2
+    rl = rules(rcode)
+    spans = ifs(body); pspans = ifs(page); kspans = ifs(pkp)
     res = {}
 
-    def row(label, action, want):
-        """The row's label and its action are each added once, and each sits innermost under `want` (None = no if)."""
+    def row(src, sp, label, action, want):
+        """The row's label and its action are each added once in src, and each sits innermost under `want`
+        (None = no if)."""
         fl = []
         for tok in ('labels.add("%s")' % label, 'actions.add(()->%s())' % action):
-            hits = [mm.start() for mm in re.finditer(r'\s*'.join(map(re.escape, tok)), body)]
+            hits = [mm.start() for mm in re.finditer(r'\s*'.join(map(re.escape, tok)), src)]
             if len(hits) != 1: fl.append('%s appears %d times, want 1' % (tok, len(hits))); continue
-            g = innermost(spans, hits[0])
+            g = innermost(sp, hits[0])
             if want is None:
-                if guards(spans, hits[0]): fl.append('%s is under if (%s)' % (tok, g[0]))
+                if guards(sp, hits[0]): fl.append('%s is under if (%s)' % (tok, g[0]))
             elif g is None: fl.append('%s is unconditional, want if (%s)' % (tok, want))
             elif g[0] != want: fl.append('%s is under if (%s), want if (%s)' % (tok, g[0], want))
         return fl
 
-    # s1
-    fl = []
-    if nb.count('finalbooleanthrowaway=local&&!offlineSession;') != 1:
-        fl.append('throwaway is not defined once as `local && !offlineSession`')
-    if nb.count('finalbooleanlocal="LOCAL".equals(sessionType);') != 1:
-        fl.append('control: local is not "LOCAL".equals(sessionType)')
+    def rule(name, want):
+        got = rl.get(name)
+        if got != want: return ['SettingsRows.%s returns <%s>, want <%s>' % (name, got, want)]
+        return []
+
+    # s1 the throwaway test: LOCAL and not offline, and local is "LOCAL".equals(sessionType)
+    fl = rule('throwaway', 'local(sessionType)&&!offline') + rule('local', '"LOCAL".equals(sessionType)')
     res['s1'] = fl
-    res['s2'] = row('Auto standby when idle', 'showIdlePicker', '!throwaway')
-    res['s3'] = row('Auto-wipe when left locked', 'showWipePicker', '!throwaway')
-    res['s4'] = row('Always-on VPN', 'showVpnPicker', None)
-    # s5
-    fl = []
+    # s2/s3 the idle and wipe rows: on the Standby and auto-wipe page, which Settings adds only under the standby rule
+    fl = row(body, spans, 'Standby and auto-wipe', 'showStandbyWipe', 'SettingsRows.standby(%s)' % RULE_ARGS)
+    fl += rule('standby', '!throwaway(sessionType,offline)')
+    res['s2'] = fl + row(page, pspans, 'Auto standby when idle', 'showIdlePicker', None)
+    res['s3'] = row(page, pspans, 'Auto-wipe when left locked', 'showWipePicker', None)
+    # s4 the VPN row: under the vpn rule, which holds for every session
+    res['s4'] = row(body, spans, 'Always-on VPN', 'showVpnPicker', 'SettingsRows.vpn(%s)' % RULE_ARGS) + rule('vpn', 'true')
+    # s5 the note
+    fl = rule('throwawayNote', 'throwaway(sessionType,offline)')
     lit = '"' + NOTE.replace('\\', '\\\\').replace('"', '\\"') + '"'
     hits = [mm.start() for mm in re.finditer(re.escape(lit), body)]
+    want = 'SettingsRows.throwawayNote(%s)' % RULE_ARGS
     if len(hits) != 1: fl.append('the note text appears %d times, want 1' % len(hits))
     else:
         h = hits[0]
         sm = re.search(r'(\w+)\s*\.\s*setText\s*\(\s*$', body[:h])
         g = innermost(spans, h)
         if not sm: fl.append('the note text is not the argument of a .setText(')
-        if g is None: fl.append('the note is unconditional, want if (throwaway)')
-        elif g[0] != 'throwaway': fl.append('the note is under if (%s), want if (throwaway)' % g[0])
+        if g is None: fl.append('the note is unconditional, want if (%s)' % want)
+        elif g[0] != want: fl.append('the note is under if (%s), want if (%s)' % (g[0], want))
         if sm and g is not None:
             v = re.escape(sm.group(1)); blk = norm(body[g[1]:g[2] + 1])
             if not re.search(v + r'\.setTextSize\(TypedValue\.COMPLEX_UNIT_SP,13\);', blk): fl.append('the note is not 13 sp')
             if not re.search(v + r'\.setTextColor\(MUTED\);', blk): fl.append('the note is not MUTED')
             if not re.search(r'll\.addView\(' + v + r'[,)]', blk): fl.append('the note is never added to the screen')
-            sc = body.find('sectionCard('); fm = body.find('finishMenuScreen(')
-            if sc < 0 or fm < 0: fl.append('control: sectionCard( or finishMenuScreen( missing')
-            elif not (sc < g[1] and g[2] < fm): fl.append('the note block is not between sectionCard( and finishMenuScreen(')
+            sc = body.find('sectionCard(ll, "Security"'); pc = body.find('sectionCard(ll, "Preferences"')
+            if sc < 0 or pc < 0: fl.append('control: the Security or Preferences sectionCard( is missing')
+            elif not (sc < g[1] and g[2] < pc): fl.append('the note block is not between the Security and the Preferences card')
     res['s5'] = fl
-    # s6
-    fl = []
-    for label, action, want in (('Use a security key', 'showAddSecurityKey', '!local'),
-                                ('Session PIN', 'showSessionPin', '!local'),
-                                ('Tie to this phone', 'showPhoneTie', '!local')):
-        fl += row(label, action, want)
-    cp = [mm.start() for mm in re.finditer(re.escape('labels.add("Change passphrase")'), body)]
-    ca = [mm.start() for mm in re.finditer(r'actions\.add\(\s*\(\s*\)\s*->\s*showChangePass\s*\(\s*name\s*\)\s*\)', body)]
+    # s6 the other Security rows keep their guards
+    fl = row(pkp, kspans, 'Use a security key', 'showAddSecurityKey', 'SettingsRows.securityKey(%s)' % RULE_ARGS)
+    fl += row(pkp, kspans, 'Session PIN', 'showSessionPin', 'SettingsRows.pin(%s)' % RULE_ARGS)
+    fl += row(body, spans, 'Tie to this phone', 'showPhoneTie', 'SettingsRows.tie(%s)' % RULE_ARGS)
+    for r in ('securityKey', 'pin', 'tie', 'passKeyPin'): fl += rule(r, '!local(sessionType)')
+    fl += rule('changePass', '!local(sessionType)&&hasName')
+    fl += row(body, spans, 'Passphrase, key and PIN', 'showPassKeyPin', 'SettingsRows.passKeyPin(%s)' % RULE_ARGS)
+    cp = [mm.start() for mm in re.finditer(re.escape('labels.add("Change passphrase")'), pkp)]
+    ca = [mm.start() for mm in re.finditer(r'actions\.add\(\s*\(\s*\)\s*->\s*showChangePass\s*\(\s*name\s*\)\s*\)', pkp)]
     for what, hs in (('Change passphrase label', cp), ('showChangePass(name) action', ca)):
         if len(hs) != 1: fl.append('%s appears %d times, want 1' % (what, len(hs))); continue
-        g = innermost(spans, hs[0])
-        if g is None or g[0] != '!local&&name!=null':
-            fl.append('%s is under if (%s), want if (!local && name != null)' % (what, g[0] if g else 'nothing'))
+        g = innermost(kspans, hs[0])
+        if g is None or g[0] != 'SettingsRows.changePass(%s)' % RULE_ARGS:
+            fl.append('%s is under if (%s), want if (SettingsRows.changePass(...))' % (what, g[0] if g else 'nothing'))
     res['s6'] = fl
 
     bad = 0
@@ -190,36 +222,41 @@ def sub1(t, old, new):
     if t.count(old) != 1: return None
     return t.replace(old, new)
 
-def mutate(q, pa, out):
-    t = open(pa, encoding='utf-8').read(); n = None
+def mutate(q, pa, sr, out_pa, out_sr):
+    t = open(pa, encoding='utf-8').read(); r = open(sr, encoding='utf-8').read(); n = t; m = r
     if q == 'M1':
-        n = sub1(t, 'if (!throwaway) { labels.add("Auto standby when idle");', '{ labels.add("Auto standby when idle");')
+        n = sub1(t, 'if (SettingsRows.standby(st, offline, hasName)) { labels.add("Standby and auto-wipe");',
+                 '{ labels.add("Standby and auto-wipe");')
     elif q == 'M2':
-        n = sub1(t, 'if (!throwaway) { labels.add("Auto-wipe when left locked");', '{ labels.add("Auto-wipe when left locked");')
+        # NWP-20261122-22: anchored on the next rule's comment, "Always-on VPN"; the one it named ("Accessibility and
+        # usage access", SettingsRows.carriedAccess) is gone.
+        m = sub1(r, '        return !throwaway(sessionType, offline);\n    }\n\n    /** "Always-on VPN"',
+                 '        return true;\n    }\n\n    /** "Always-on VPN"')
     elif q == 'M3':
-        n = sub1(t, 'labels.add("Always-on VPN");                actions.add(() -> showVpnPicker());',
-                 'if (!throwaway) { labels.add("Always-on VPN"); actions.add(() -> showVpnPicker()); }')
+        n = sub1(t, 'if (SettingsRows.vpn(st, offline, hasName)) { labels.add("Always-on VPN");',
+                 'if (SettingsRows.tie(st, offline, hasName)) { labels.add("Always-on VPN");')
     elif q == 'M4':
-        n = sub1(t, '        if (throwaway) {\n            TextView note', '        if (!throwaway) {\n            TextView note')
+        n = sub1(t, 'if (SettingsRows.throwawayNote(st, offline, hasName)) {', 'if (!SettingsRows.throwawayNote(st, offline, hasName)) {')
     elif q == 'M5':
         n = sub1(t, 'so it uses the standard standby and wipe times."', 'so it uses the default standby and wipe times."')
     elif q == 'M6':
-        n = sub1(t, 'final boolean throwaway = local && !offlineSession;', 'final boolean throwaway = local;')
-    if n is None: return 2
-    open(out, 'w', encoding='utf-8').write(n)
+        m = sub1(r, 'return local(sessionType) && !offline;', 'return local(sessionType);')
+    if n is None or m is None or (n == t and m == r): return 2
+    open(out_pa, 'w', encoding='utf-8').write(n)
+    open(out_sr, 'w', encoding='utf-8').write(m)
     return 0
 
 if __name__ == '__main__':
     try:
-        if sys.argv[1] == 'check': rc = check(sys.argv[2])
-        else: rc = mutate(sys.argv[2], sys.argv[3], sys.argv[4])
+        if sys.argv[1] == 'check': rc = check(sys.argv[2], sys.argv[3])
+        else: rc = mutate(sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5], sys.argv[6])
     except Exception as e:   # a scanner crash is BROKEN (2), never a conviction (1)
         print('CONTROL: scanner error: %r' % (e,)); rc = 2
     sys.exit(rc)
 PYEOF
 
 if [ "$1" = "--check-only" ]; then
-  python3 -I "$W/scan.py" check "$2"
+  python3 -I "$W/scan.py" check "$2" "$3"
   exit $?
 fi
 
@@ -229,22 +266,24 @@ for s in bash sh dash mksh; do command -v "$s" >/dev/null 2>&1 && SHELLS="$SHELL
 BAD=0
 
 [ -r "$PA" ] || { echo "FAIL: cannot read $PA"; exit 2; }
+[ -r "$SR" ] || { echo "FAIL: cannot read $SR"; exit 2; }
 
-out=$(python3 -I "$W/scan.py" check "$PA" 2>&1); rc=$?
+out=$(python3 -I "$W/scan.py" check "$PA" "$SR" 2>&1); rc=$?
 echo "$out"
 [ $rc -eq 0 ] || BAD=1
 for s in $SHELLS; do
-  o=$("$s" "$0" --check-only "$PA" 2>&1); r=$?
+  o=$("$s" "$0" --check-only "$PA" "$SR" 2>&1); r=$?
   if [ $r -eq 0 ]; then echo "ok   under $s"; else echo "FAIL under $s (rc=$r)"; BAD=1; fi
 done
 
 if [ "$1" = "--mutate" ] && [ $BAD -eq 0 ]; then
   for q in M1 M2 M3 M4 M5 M6; do
     f=$(mktemp -p "$W") || exit 2
-    python3 -I "$W/scan.py" mut "$q" "$PA" "$f"; mrc=$?
+    g=$(mktemp -p "$W") || exit 2
+    python3 -I "$W/scan.py" mut "$q" "$PA" "$SR" "$f" "$g"; mrc=$?
     if [ $mrc -ne 0 ]; then echo "BROKEN $q: mutant did not apply"; BAD=1; continue; fi
     for s in $SHELLS; do
-      o=$("$s" "$0" --check-only "$f" 2>&1); r=$?
+      o=$("$s" "$0" --check-only "$f" "$g" 2>&1); r=$?
       if [ $r -eq 1 ]; then echo "convicted $q under $s"
       else echo "NOT CONVICTED $q under $s (rc=$r)"; BAD=1; fi
     done

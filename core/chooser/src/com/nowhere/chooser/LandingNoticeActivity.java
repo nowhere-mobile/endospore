@@ -58,14 +58,22 @@ import android.widget.TextView;
  *
  * NWP-20261207-12 (Q106 S6b, O3): a sign-in whose background media set is large says so once. When this card's sweep
  * is open, MediaLandingNoticeActivity.check records the decision in MediaLanding and sends {@link #ACTION_MEDIA}; the
- * card then shows {@link MediaLanding#IN_CARD} between the rows and the line under them. sync() reads the record too,
- * so a card that starts or is recreated after the decision still shows it.
+ * card then shows the media row between the rows and the line under them: since NWP-20261211-20, frame P2-Row
+ * (approved by Chester 2026-11-20), the last row of the list after a thin divider, a picture icon in the accent,
+ * {@link MediaLanding#ROW_LABEL} and {@link MediaLanding#ROW_STATE}. sync() reads the record too, so a card that starts
+ * or is recreated after the decision still shows it.
  *
  * NWP-20261208-24 (backlog "Up to four separate pop-ups can land together right after sign-in ..."; design approved
  * 2026-11-17, NWP-20261116-48): the last-save line and the skip notice fold into this card while it is up. Each check
  * adds its words to {@link LandingQueue} and sends {@link #ACTION_NOTICE}; sync() draws every line not drawn yet, in
  * the gate's amber, under the title (or the from-5 headline), and records each folded skip notice shown. The card
  * reports itself shown at onCreate and gone when it finishes, so the Google Play setup card waits until it closes.
+ *
+ * NWP-20261211-20 (Chester, 2026-11-20: "after clicking got it, is it possible to get the window back? Maybe by tapping
+ * the notification?"): a tap on the sweep's progress notification starts this card with {@link #EXTRA_REOPEN} and no
+ * other extra. The card then reads the sweep and its rows from LandingLine.Sweep at that moment, not from the
+ * notification, so a notification posted earlier never reopens a stale card. No current sweep, or its card already up
+ * ({@link #up}), finishes at once. Otherwise the card is built as at its first start and sync() draws the live state.
  */
 public class LandingNoticeActivity extends Activity {
     static final String EXTRA_COUNT = "nowhere.landing.count";
@@ -83,6 +91,11 @@ public class LandingNoticeActivity extends Activity {
     static final String EXTRA_OK = "nowhere.landing.ok";
     /** long: the card's sweep in {@link LandingLine.Sweep}. */
     static final String EXTRA_SWEEP = "nowhere.landing.sweep";
+    /** NWP-20261211-20: boolean: reopen the card of the current sweep (UnarchiveService.applyReopen). */
+    static final String EXTRA_REOPEN = "nowhere.landing.reopen";
+
+    /** NWP-20261211-20: the sweep whose card is on screen, 0 for none. Set at onCreate, cleared at onDestroy. */
+    private static volatile long up;
 
     private final Handler handler = new Handler(Looper.getMainLooper());
     private GatePalette look = GatePalette.DARK;
@@ -102,8 +115,8 @@ public class LandingNoticeActivity extends Activity {
     private Button pauseBtn, stopBtn;
     /** The small card's line under the rows: KEEP, or the paused or stopped line. */
     private TextView holdLine;
-    /** NWP-20261207-12: the media sentence, hidden until this sign-in's decision put it in the card. */
-    private TextView mediaLine;
+    /** NWP-20261207-12: the media row (NWP-20261211-20), hidden until this sign-in's decision put it in the card. */
+    private View mediaLine;
     /** NWP-20261208-24: the folded notices' lines, hidden until the first one; and how many of them are drawn. */
     private LinearLayout noticeBox;
     private int noticeDrawn;
@@ -120,12 +133,23 @@ public class LandingNoticeActivity extends Activity {
         super.onCreate(b);
         // NWP-20261201-32 (row "The landing card drops an app ..."): the dialog theme finishes on any outside touch; only Got it, Back and the close after the sweep close the card.
         setFinishOnTouchOutside(false);
-        pkgs = getIntent() != null ? getIntent().getStringArrayExtra(EXTRA_PKGS) : null;
-        if (pkgs == null || pkgs.length == 0) { finish(); return; } // the service never sends it; nothing to say
+        if (getIntent() != null && getIntent().getBooleanExtra(EXTRA_REOPEN, false)) {
+            // NWP-20261211-20: a tap on the progress notification. The sweep and its rows are read now, from the record.
+            // A recreated card keeps the sweep it was showing (onSaveInstanceState), so it still closes when that sweep
+            // ends and reports itself gone, as a card from a first start does.
+            long open = b != null ? b.getLong(EXTRA_SWEEP, 0L) : LandingLine.reopen(LandingLine.Sweep.current(), up);
+            pkgs = b != null ? b.getStringArray(EXTRA_PKGS) : LandingLine.Sweep.pkgs(open);
+            if (open == 0 || pkgs == null || pkgs.length == 0) { finish(); return; } // no sweep, or its card is up
+            sweep = open;
+        } else {
+            pkgs = getIntent() != null ? getIntent().getStringArrayExtra(EXTRA_PKGS) : null;
+            if (pkgs == null || pkgs.length == 0) { finish(); return; } // the service never sends it; nothing to say
+            sweep = getIntent().getLongExtra(EXTRA_SWEEP, 0L);
+        }
+        up = sweep;
         int n = pkgs.length;
         labels = new String[n];
         landed = new boolean[n];
-        sweep = getIntent().getLongExtra(EXTRA_SWEEP, 0L);
         LandingQueue.cardShown(sweep); // NWP-20261208-24: the Play card and the alone notices wait until it is gone
         big = LandingLine.big(n);
 
@@ -255,27 +279,69 @@ public class LandingNoticeActivity extends Activity {
         card.addView(noticeBox);
     }
 
-    /** NWP-20261207-12: show the media sentence when this sign-in's decision put it in the card. */
+    /** NWP-20261207-12: show the media row when this sign-in's decision put it in the card. */
     private void showMedia() {
         if (mediaLine != null && MediaLanding.shownFor(MediaLandingNoticeActivity.serial(this))) mediaLine.setVisibility(View.VISIBLE);
     }
 
-    /** NWP-20261207-12: the media sentence's slot, under the rows, hidden by default. */
+    /**
+     * NWP-20261207-12: the media row's slot, under the rows, hidden by default. NWP-20261211-20, frame P2-Row (approved
+     * by Chester 2026-11-20): a 1 dp divider in the frame's dim line, then a row laid out as addRows' rows: a picture
+     * icon in the accent, {@link MediaLanding#ROW_LABEL} and, right-aligned in the muted colour, {@link MediaLanding#ROW_STATE}.
+     */
     private void addMediaLine(LinearLayout card) {
-        TextView t = new TextView(this);
-        t.setText(MediaLanding.IN_CARD);
-        t.setTextSize(15);
-        t.setTextColor(look.ink);
-        t.setPadding(0, dp(12), 0, 0);
-        t.setVisibility(View.GONE);
-        card.addView(t);
-        mediaLine = t;
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setVisibility(View.GONE);
+
+        View divider = new View(this);
+        divider.setBackgroundColor(look.panelLn);
+        LinearLayout.LayoutParams dl = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(1));
+        dl.topMargin = dp(12);
+        box.addView(divider, dl);
+
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(0, dp(10), 0, 0);
+        android.widget.ImageView icon = new android.widget.ImageView(this);
+        icon.setImageResource(android.R.drawable.ic_menu_gallery);
+        icon.setImageTintList(ColorStateList.valueOf(look.accent));
+        LinearLayout.LayoutParams il = new LinearLayout.LayoutParams(dp(20), dp(20));
+        il.rightMargin = dp(12);
+        row.addView(icon, il);
+        TextView label = new TextView(this);
+        label.setText(MediaLanding.ROW_LABEL);
+        label.setTextSize(16);
+        label.setTextColor(look.ink);
+        label.setSingleLine(true);
+        label.setEllipsize(TextUtils.TruncateAt.END);
+        row.addView(label, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        TextView state = new TextView(this);
+        state.setText(MediaLanding.ROW_STATE);
+        state.setTextSize(14);
+        state.setTextColor(look.muted);
+        state.setSingleLine(true);
+        state.setPadding(dp(12), 0, 0, 0);
+        row.addView(state);
+        box.addView(row);
+
+        card.addView(box);
+        mediaLine = box;
+    }
+
+    /** NWP-20261211-20: a reopened card's sweep and rows, for its recreate (a first start reads them from its intent). */
+    @Override protected void onSaveInstanceState(Bundle out) {
+        super.onSaveInstanceState(out);
+        out.putLong(EXTRA_SWEEP, sweep);
+        out.putStringArray(EXTRA_PKGS, pkgs);
     }
 
     @Override protected void onDestroy() {
         handler.removeCallbacksAndMessages(null);
         // NWP-20261208-24: closed, not recreated. The Play card and the alone notices may show now.
         if (isFinishing()) LandingQueue.cardGone(sweep);
+        if (up == sweep) up = 0; // NWP-20261211-20: this card is no longer on screen; a newer card's id stays
         if (receiver != null) {
             try { unregisterReceiver(receiver); } catch (Throwable ignore) {}
             receiver = null;

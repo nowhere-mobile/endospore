@@ -17,6 +17,10 @@
 #   ChooserActivity's two methods are wired with no dialog and no showGateHelpPage; T18 each topic's step cards read its
 #   words verbatim, in order, then the support line, tile 0's "Also see: Gate settings" opens that page, and Back on the
 #   first card closes the topic; T19 a chevron turns 90 exactly while its topic is open.
+# NWP-20261122-22 (Chester, 2026-11-22: duplicate links): Skip shows on every intro step but the last, whose Done
+# already goes to Help home (GateHelpHome.skipShown); T7, T8 and T14 hold that. T4 holds the trimmed short pages: Your
+# apps names the Apps tab, Saving does not repeat the intro's line, and Calls and SIMs points at the Owner topic
+# instead of repeating its SIM lines step. test-gate-kb-reveal-java.sh runs skipShown's own cases.
 #
 # ⚠ IT FAILS WHEN THERE IS NO JAVAC, IT NEVER SKIPS. javac comes from PATH, else from the build host's JDK below;
 # the version is printed first so the log proves which compiler ran.
@@ -179,5 +183,18 @@ mut "H28 the topic runs HelpCards.text on a step" GateHelpTopic "T18" \
   || fails=$((fails+1))
 mut "H29 an AlertDialog back in a tile's click" ChooserActivity "T17" \
   's/(\@Override public void close\(\) \{ setContentView\(gateView\); \}\n)/$1            public void openTile(int i) { new android.app.AlertDialog.Builder(ChooserActivity.this).setMessage(GateHelpHome.tileBody(i)).show(); }\n/ or die' \
+  || fails=$((fails+1))
+mut "H30 Skip back on the last intro step" GateHelpScreen "T7 T8" \
+  's/if \(GateHelpHome\.skipShown\(step\)\) \{/if (true) {/ or die' || fails=$((fails+1))
+mut "H31 skipShown true on the last step" GateHelpHome "T7 T8" \
+  's/return i >= 0 && i < INTRO\.length - 1;/return i >= 0 \&\& i < INTRO.length;/ or die' || fails=$((fails+1))
+mut "H32 Your apps sent to Profile › Settings again" GateHelpHome "T4" \
+  's/"Your apps is the Apps tab in Profile once you are signed in\."/"Your apps is in Profile › Settings once you are signed in."/ or die' \
+  || fails=$((fails+1))
+mut "H33 Calls and SIMs repeats the Owner page's SIM lines step" GateHelpHome "T4" \
+  's/"The owner binds each SIM to its profiles in Owner settings › Lines & calls\. The Owner topic says how\.",/"Owner settings › Lines & calls › SIM lines: bind each SIM to the profile(s) that get its calls and messages.",/ or die' \
+  || fails=$((fails+1))
+mut "H34 Saving repeats the intro's line" GateHelpHome "T4" \
+  's/(\n(\s*)"Back up now and the other saving controls are in Profile › Data)/\n$2"Your profile saves to your store while you use it.",$1/ or die' \
   || fails=$((fails+1))
 [ "$fails" -eq 0 ] && echo "== all mutations convicted" || { echo "== $fails mutation(s) not convicted"; exit 1; }

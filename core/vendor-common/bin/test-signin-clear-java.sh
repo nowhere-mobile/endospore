@@ -293,9 +293,10 @@ logs2 = [xs[mm.start():xs.find(";", mm.start())] for mm in re.finditer(r"\bLog\.
 ok(len(logs2) == 2 and not any("+" in l or "getText" in l for l in logs2),
    "closeScreenOffSurfaces logs two constant lines that print no field and no name")
 
-# 17. the two links record the screen
-for link, b in (("forgotLink", "buildRecoverScreen"), ("addPhoneLink", "buildAddPhoneScreen")):
-    lb = block(s, link + ".setOnClickListener(")
+# 17. the two links record the screen (NWP-20261211-10: Forgot opens from the Trouble sheet, openTroubleSheet)
+for link, anchor, b in (("the Trouble sheet's Forgot", "private void openTroubleSheet(", "buildRecoverScreen"),
+                        ("addPhoneLink", "addPhoneLink.setOnClickListener(", "buildAddPhoneScreen")):
+    lb = block(s, anchor)
     t = norm(s[lb[0]:lb[1] + 1]) if lb else ""
     a1 = t.find("gateSubScreen = " + b + "();")
     a2 = t.find("setContentView(gateSubScreen);")
@@ -423,7 +424,7 @@ smut "N9 the gen check removed from buildAddPhoneScreen's success branch" 's/(pr
 smut "N10 offerSnapshotRecovery no longer keeps the dialog" 's/snapshotOffer = (SheetDialog\.confirm\(this, SigninLossSheets\.snapshotOffer\(\))/$1/' || fails=$((fails+1))
 smut "N11 Reset's failure touches the views again" 's/(private View buildRecoverScreen\(\).*?)\n[ \t]*if \(gen != gateSubScreenGen\) return;[^\n]*/$1/s' || fails=$((fails+1))
 smut "N12 Reset's Cancel keeps gateSubScreen" 's/(private View buildRecoverScreen\(\).*?)gateSubScreen = null; (setContentView\(gateView\);)/$1$2/s' || fails=$((fails+1))
-smut "N13 forgotLink's click no longer records the screen" 's/gateSubScreen = buildRecoverScreen\(\);[^\n]*\n[ \t]*setContentView\(gateSubScreen\);/setContentView(buildRecoverScreen());/' || fails=$((fails+1))
+smut "N13 the Trouble sheet's Forgot no longer records the screen" 's/gateSubScreen = buildRecoverScreen\(\);[^\n]*\n[ \t]*setContentView\(gateSubScreen\);/setContentView(buildRecoverScreen());/' || fails=$((fails+1))
 smut "N14 addPhoneLink's click no longer records the screen" 's/gateSubScreen = buildAddPhoneScreen\(\);[^\n]*\n[ \t]*setContentView\(gateSubScreen\);/setContentView(buildAddPhoneScreen());/' || fails=$((fails+1))
 smut "N15 a log line prints the name field" 's/("screen off: closed the couldn.t-load offer \(NWP-20261118-07\)")/$1 + profileField.getText()/' || fails=$((fails+1))
 smut "N16 a call in onPause" 's/(protected void onPause\(\) \{\n)/$1        closeScreenOffSurfaces();\n/' || fails=$((fails+1))

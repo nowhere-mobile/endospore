@@ -197,5 +197,5 @@ mut "M5 syncPicker no longer assigned"          chooser "S2"                's/s
 mut "M6 the isShowing guard removed"            chooser "S2"                's/\n\s+if \(syncPicker != null && syncPicker\.isShowing\(\)\) return;//' || fails=$((fails+1))
 mut "M7 the onPause dismiss removed"            chooser "S3"                's/\n\s+if \(syncPicker != null\) \{ syncPicker\.dismiss\(\); syncPicker = null; \}//' || fails=$((fails+1))
 mut "M8 roamLogin before restoreSrcUnit is set" chooser "S5"                's/(\n\s+restoreSrcUnit = units\.get\(which\)\[0\];[^\n]*)(\n\s+roamLogin\(name, pw, false\);[^\n]*)/$2$1/' || fails=$((fails+1))
-mut "M9 a Cancel builder put back"              chooser "S1"                's/(\n(\s+)SheetDialog\.picker\(this, GateSheets\.restore\(labels\))/\n$2new android.app.AlertDialog.Builder(this).setTitle("Restore data from…").setNegativeButton("Cancel", null).show();$1/' || fails=$((fails+1))
+mut "M9 a Cancel builder put back"              chooser "S1"                's/(\n(\s+)restorePicker = SheetDialog\.picker\(this, GateSheets\.restore\(labels\))/\n$2new android.app.AlertDialog.Builder(this).setTitle("Restore data from…").setNegativeButton("Cancel", null).show();$1/' || fails=$((fails+1))
 [ "$fails" -eq 0 ] && echo "== all 9 mutations convicted" || { echo "== $fails mutation(s) not convicted"; exit 1; }

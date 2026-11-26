@@ -179,7 +179,9 @@ else
 fi
 S=$(body 'private View buildOwnerChangePassScreen()')
 if lt "$(ln 'OwnerPassChange.floorError(' "$S")" "$(ln 'new Thread(' "$S")" && printf '%s\n' "$S" | grep -cF 'changeOwnerPassSerialized(' >/dev/null \
-   && [ "$(body 'private View buildOwnerMenu()' | grep -cF 'buildOwnerChangePassScreen()')" = 1 ]; then
+   && [ "$(body 'private View buildOwnerGroup(String id)' | grep -cF 'buildOwnerChangePassScreen()')" = 1 ] \
+   && [ "$(body 'private View buildOwnerGroup(String id)' | grep -cF 'case "passphrase":')" = 1 ]; then
+  # NWP-20261211-14: the Device passphrase row is the "passphrase" case of buildOwnerGroup (Owner settings › This phone).
   ok "the change screen checks OwnerPassChange.floorError before it starts the worker, and the owner menu offers it"
 else
   no "the change screen does not check floorError before its worker, or the owner menu does not offer it"

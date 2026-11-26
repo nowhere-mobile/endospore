@@ -4,14 +4,16 @@
 # WHY THIS IS COMMITTED. Backlog row "A 179-second login, 95% of it bulk media restored INLINE before the gate opens",
 # Q106 slice S6 (docs/media-after-gate.md §8 row S6), the decision of 2026-11-02, O3: the landing line mentions media
 # only for a large set, over 200 files or 50 MB; a smaller set shows only the notification. A sign-in whose background
-# set is large says so once: a sentence in the Auto sweep's card when it is open, else a one-line card with Got it.
-# The words are drafts (MediaLanding's javadoc).
+# set is large says so once: a row in the Auto sweep's card when it is open, else a one-line card with Got it. The
+# card's row is frame P2-Row, approved by Chester 2026-11-20 (NWP-20261211-20); the alone card's words are drafts
+# (MediaLanding's javadoc).
 #
 # WHAT RUNS. MediaLanding (pure, java.* only) is compiled with MediaStatus, LandingLine, AppDeps and
 # core/chooser/tests/media-landing/MediaLandingCases and run: C1-C5 large() at 201 / 200 files, 50 MiB + 1 byte /
 # exactly 50 MiB / 50 MB of 1000, null and a short array; C6 show() once per user serial (a cold-lock resume is the
-# same serial); C7 the words; C8 LandingLine.Sweep.open(); C9 the process-static record; C10 a daemon reply end to
-# end through MediaStatus.route and restoring; C11 the constants; C12 firstRestoring's 30-second deadline on a
+# same serial); C7 the words (ROW_LABEL and ROW_STATE verbatim, ALONE unchanged, no digit); C8
+# LandingLine.Sweep.open(); C9 the process-static record; C10 a daemon reply end to end through MediaStatus.route and
+# restoring; C11 the constants; C12 firstRestoring's 30-second deadline on a
 # simulated clock (a timely reply is read; no ask starts at or after 30 s; a reply that arrives after 30 s is
 # discarded; each ask and sleep is bounded by the time left; an interrupt ends the wait).
 # WHAT IS PINNED BY ANCHOR (the chooser cannot be compiled off the build host; comments are stripped first):
@@ -20,10 +22,11 @@
 #   P2 check() writes the stamp before it marks the record, before sendBroadcast and before startActivity; it marks
 #      the record once, only in the Sweep.open() arm and before the broadcast; the else arm starts the card. And
 #      (NWP-20261119-37) it waits once, LandingQueue.awaitDecided(LandingQueue.DECIDE_MS), after the stamp and before
-#      the open() branch, so a card the sweep begins after the media read still takes the sentence.
+#      the open() branch, so a card the sweep begins after the media read still takes the row.
 #   P3 the manifest's MediaLandingNoticeActivity entry is exported="false", excluded from recents, a dialog.
 #   P4 LandingNoticeActivity adds ACTION_MEDIA to the filter before its one RECEIVER_NOT_EXPORTED registration, its
-#      receiver and sync() show the sentence, which reads the record and starts hidden.
+#      receiver and sync() show the media row, which reads the record and starts hidden; addMediaLine sets
+#      MediaLanding.ROW_LABEL and MediaLanding.ROW_STATE (NWP-20261211-20).
 #   P5 the activity's one DaemonSocket call is roundTripLines("GET-MEDIA-STATUS\n", (int) cap) inside check()'s
 #      MediaLanding.firstRestoring ask, read through MediaStatus slot 3, with the elapsed-realtime clock; check()
 #      decides with MediaLanding.large and show.
@@ -33,7 +36,7 @@
 # The merger's full javac / `m NowhereChooser` covers MediaLandingNoticeActivity, LandingNoticeActivity and
 # UnarchiveService themselves.
 #
-# What this does NOT prove: the handset check (a sign-in of a photo-heavy profile shows the sentence once, a small set
+# What this does NOT prove: the handset check (a sign-in of a photo-heavy profile shows the media line once, a small set
 # does not) is S7's.
 #
 # ⚠ IT FAILS WHEN THERE IS NO JAVAC, IT NEVER SKIPS. javac comes from PATH, else from the build host's JDK below.
@@ -268,17 +271,18 @@ elif which == 'P4':
     adds = [x.start() for x in re.finditer(r'\bf\.addAction\(ACTION_MEDIA\);', m)]
     if len(adds) != 1: fail("f.addAction(ACTION_MEDIA); occurs %d times, want 1" % len(adds))
     if not adds[0] < regs[0]: fail("ACTION_MEDIA is added after the receiver is registered")
-    if 'if (ACTION_MEDIA.equals(a)) showMedia();' not in src: fail("the receiver does not show the sentence on ACTION_MEDIA")
+    if 'if (ACTION_MEDIA.equals(a)) showMedia();' not in src: fail("the receiver does not show the media row on ACTION_MEDIA")
     yo, yc = body(r'^    private void sync\(\)')
     if not re.search(r'\bshowMedia\(\);', src[yo:yc]): fail("sync() does not call showMedia()")
     ho, hc = body(r'^    private void showMedia\(\)')
     if 'MediaLanding.shownFor(' not in src[ho:hc]: fail("showMedia() does not read MediaLanding.shownFor")
     ao, ac = body(r'^    private void addMediaLine\(LinearLayout card\)')
     ab = src[ao:ac]
-    if 'setText(MediaLanding.IN_CARD)' not in ab: fail("the media line is not MediaLanding.IN_CARD")
+    if 'setText(MediaLanding.ROW_LABEL)' not in ab or 'setText(MediaLanding.ROW_STATE)' not in ab:
+        fail("the media row does not show MediaLanding.ROW_LABEL and MediaLanding.ROW_STATE")
     if 'setVisibility(View.GONE)' not in ab: fail("the media line does not start hidden")
     if len(re.findall(r'\baddMediaLine\(card\);', m)) != 2: fail("addMediaLine(card) is not called in both layouts")
-    print("PASS P4 ACTION_MEDIA is in the filter before the one RECEIVER_NOT_EXPORTED registration; the receiver and sync() show the hidden IN_CARD line from the record")
+    print("PASS P4 ACTION_MEDIA is in the filter before the one RECEIVER_NOT_EXPORTED registration; the receiver and sync() show the hidden media row from the record")
 elif which == 'P5':
     ds = [x.start() for x in re.finditer(r'DaemonSocket\.', src)]
     if len(ds) != 1: fail("DaemonSocket. occurs %d times, want 1" % len(ds))
@@ -444,7 +448,7 @@ convict X7 cases "$LL" "Sweep.open() ignores done (C8 closed after end)"
 convict X8 cases "$ML" "large() reads done bytes for total (C3 done is not total)"
 convict X9 P2 "$ACT" "the record never marked"
 convict X10 P7 "$ACT" "the broadcast not package-local"
-convict X11 P4 "$LA" "sync() never shows the sentence"
+convict X11 P4 "$LA" "sync() never shows the media row"
 convict X12 P6 "$ACT" "the alone card at the top"
 convict X13 P2 "$ACT" "the record marked before the open() branch"
 convict X14 P2 "$ACT" "the record marked in the alone arm too"

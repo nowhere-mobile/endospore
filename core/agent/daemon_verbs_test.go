@@ -500,6 +500,8 @@ var opaqueAllowed = map[string][]string{
 	// ---- call sites whose request is built from a variable or a ternary
 	// The gate's Wi-Fi adopt record: WifiMirrorLine.adoptRequest builds the request.
 	"ChooserActivity.java#maybeMirrorWifi": {"WIFI-ADOPT"},
+	// The user-switch watcher's receiver: SigninHomeClock.onSwitched builds "SIGNIN-HOME\n<uid>\n..." (NWP-20261211-16).
+	"ChooserActivity.java#onReceive": {"SIGNIN-HOME"},
 	// The gate's NFC tap: buildGateNfcVerb() returns FIDO2-NFC-RESUME when resuming a session, else FIDO2-NFC-ASSERT.
 	"ChooserActivity.java#tryArmGateNfc": {"FIDO2-NFC-RESUME", "FIDO2-NFC-ASSERT"},
 	// ownerInboxReq(verb, tail) builds "<verb>\nv1\n..." and returns null without a session; the verb is its literal argument,
@@ -519,9 +521,10 @@ var opaqueAllowed = map[string][]string{
 	// "OTA-AFTER-LOGOFF\n0\n" and OTA-STATUS in that order through the roundTrip(msg) callback probeSession hands it,
 	// stopping at the first with no answer (NWP-20261113-06).
 	"ProfileActivity.java#probeSession": {"GET-SESSION-TYPE", "GET-OFFLINE", "GET-SESSION-NAME", "OTA-AFTER-LOGOFF", "OTA-STATUS"},
-	// The Storage screen's wallet repair: showStorage sends WalletRepairCopy.CHECK_REQUEST, "REPAIR-WALLET\nCHECK\n",
-	// and, from the dialog's positive button, CONFIRM_REQUEST, "REPAIR-WALLET\nCONFIRM\n" (NWP-20261103-06).
-	"ProfileActivity.java#showStorage": {"REPAIR-WALLET"},
+	// The Storage card's wallet repair: buildStorageCard sends WalletRepairCopy.CHECK_REQUEST, "REPAIR-WALLET\nCHECK\n",
+	// and, from the dialog's positive button, CONFIRM_REQUEST, "REPAIR-WALLET\nCONFIRM\n" (NWP-20261103-06; the
+	// card of the Data screen since NWP-20261213-05).
+	"ProfileActivity.java#buildStorageCard": {"REPAIR-WALLET"},
 	// Profile's claim notice: showConfirm sends ClaimNoticeCopy.GET_REQUEST, "GET-CLAIM-NOTICE\n", and, from either
 	// button of the sheet, ClaimNoticeCopy.ackRequest(n), "CLAIM-NOTICE-SHOWN\n<n>\n" (NWP-20261208-04).
 	"ProfileActivity.java#showConfirm": {"GET-CLAIM-NOTICE", "CLAIM-NOTICE-SHOWN"},

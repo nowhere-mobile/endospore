@@ -214,6 +214,22 @@ public class LandingQueueCases {
         check("C13 the decision releases a waiting place()", got13.get() == LandingQueue.Place.CARD && el13 < 3000,
                 "place=" + got13.get() + " after " + el13 + " ms");
 
+        // C14 (NWP-20261211-20) a card reopened from the progress notification after Got it is up again: shown, gone,
+        // shown again. A notice folds into it (CARD for an open sweep), and awaitGone holds until its second gone.
+        LandingQueue.resetForTest();
+        LandingQueue.decided(71);
+        LandingQueue.cardShown(71);
+        LandingQueue.cardGone(71);
+        LandingQueue.cardShown(71);
+        LandingQueue.Place p14 = place(5000, id -> true, 3000);
+        Thread g14 = bg(() -> LandingQueue.awaitGone(50));
+        sleep(250);
+        boolean held14 = g14.isAlive();
+        LandingQueue.cardGone(71);
+        join(g14, 3000);
+        check("C14 a reopened card is up again", p14 == LandingQueue.Place.CARD && held14 && !g14.isAlive(),
+                "place=" + p14 + " held=" + held14 + " alive=" + g14.isAlive());
+
         if (fails != 0) {
             System.out.println("LandingQueueCases: " + fails + " FAILED");
             System.exit(1);

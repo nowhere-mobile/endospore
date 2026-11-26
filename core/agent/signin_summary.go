@@ -9,13 +9,15 @@ package main
 //
 // So the `in` op writes them a second time, to $STATE/signin-summary.<uid> (the state tmpfs). The `in` arm exports
 // NOWHERE_SIGNIN_SUMMARY for that uid only; every sign-in is a new user, so a refused or later attempt writes
-// another uid's file and never touches a live or parked session's. Three writers append, one line each:
+// another uid's file and never touches a live or parked session's. Four writers append (handleSigninHome three lines
+// at once, the others one line each):
 //
 //	v=1 scope=<vault|de|media|apps|sys> ms=<n> chunks=<n> cached=<n> fetched=<n> heal_ms=<n> store_reads=<n> cap_calls=<n>
 //	    fetched_bytes=<n> wait_ms=<n> write_ms=<n> unfetched_pkgs=<n> unfetched_bytes=<n> unfetched_chunks=<n>
 //	    (scope=media only) ... user_files=<n> user_bytes=<n> other_files=<n> other_bytes=<n>, or ... indexed=0   signinSummaryAppend
 //	v=1 parked apps=<n> ce_kib=<n> de_kib=<n>, or v=1 parked apps=<n> size=unknown   od_parked_report (roamd)
 //	v=1 phase=<in|reap|reown|acct> ms=<n>                                            _ssum (roamd)
+//	v=1 phase=<home|create|switch> ms=<n>                                            handleSigninHome (SIGNIN-HOME, the gate)
 //	v=1 appsindex pkgs=<n>                                                           signinSummaryAppendApps
 //	v=1 appsseal stored=<n> dormant=<n> adopted=<n> carried=<n> dropped=<n> published=<n> lost=<n> vanished=<n>
 //	    guard=<none|passed|refused>                                                  signinSummaryAppendApps (apps_seal_evidence.go)
@@ -50,6 +52,13 @@ package main
 //	signin_reown_ms          "<n>" the wait for the CE reown and relabel (a background job beside the #de restore, so only the wait counts, NWP-20261210-04), the #de tree's reown and relabel and the #media tail, added
 //	signin_acct_ms           "<n>" acct_restore, which holds the #sys restore
 //	signin_apps_index_pkgs   "<n>" the restored #apps head's app-index lines (the placeholders the sign-in can raise)
+//	signin_home_ms           "<n>" the gate's Unlock or Create tap to ACTION_USER_SWITCHED for this user (NWP-20261211-16)
+//	signin_create_ms         "<n>" the gate's createroamuser-total: user creation and the SSAID seed
+//	signin_switch_ms         "<n>" the gate's switchToUser to ACTION_USER_SWITCHED: the switch alone
+//
+// The three gate keys are written once per sign-in, after its switch (signin_home.go); a later line of one REPLACES the
+// earlier, where the reown lines add. A Resume is not timed. They sit OUTSIDE the signin_in_ms sum below: home spans
+// create, the gap before op=in, op=in itself, the grant and the switch, so it would count each of those twice.
 //
 // NWP-20261208-01 (backlog: "P1: On-demand apps that are not on the phone at a sign-out are dropped from the `#apps`
 // code list, ..."): the lastseal keys describe the last #apps seal of THIS profile on THIS handset since boot. The
@@ -99,8 +108,9 @@ import (
 // signinSummaryPrefix names a sign-in's file in the state tmpfs: signin-summary.<uid>.
 const signinSummaryPrefix = "signin-summary."
 
-// signinSummaryMaxBytes bounds what a report reads of the file. The fifteen lines a sign-in writes (five scopes, parked,
-// three reown, two reap, the other two phases, appsindex and appsseal) fit at their widest (TestSigninSummaryWidestFits).
+// signinSummaryMaxBytes bounds what a report reads of the file. The eighteen lines a sign-in writes (five scopes, parked,
+// three reown, two reap, the other two roamd phases, the three gate phases, appsindex and appsseal) fit at their widest
+// (TestSigninSummaryWidestFits).
 const signinSummaryMaxBytes = 4096
 
 // signinSummaryScope is the CLOSED map from the roam worker's NOWHERE_PHASE to a scope word. Any other phase writes
@@ -117,7 +127,10 @@ var signinSummaryScope = map[string]string{
 // signinSummaryAppsSealRe are the file's only accepted line shapes.
 var signinSummaryScopeRe = regexp.MustCompile(`^v=1 scope=(vault|de|media|apps|sys) ms=([0-9]{1,12}) chunks=([0-9]{1,12}) cached=([0-9]{1,12}) fetched=([0-9]{1,12}) heal_ms=([0-9]{1,12}) store_reads=([0-9]{1,12}) cap_calls=([0-9]{1,12}) fetched_bytes=([0-9]{1,15}) wait_ms=([0-9]{1,12}) write_ms=([0-9]{1,12}) unfetched_pkgs=([0-9]{1,12}) unfetched_bytes=([0-9]{1,15}) unfetched_chunks=([0-9]{1,12})(?: user_files=([0-9]{1,12}) user_bytes=([0-9]{1,15}) other_files=([0-9]{1,12}) other_bytes=([0-9]{1,15})| (indexed=0))?$`)
 var signinSummaryParkedRe = regexp.MustCompile(`^v=1 parked apps=([0-9]{1,9})(?: ce_kib=([0-9]{1,12}) de_kib=([0-9]{1,12})| (size=unknown))$`)
-var signinSummaryPhaseRe = regexp.MustCompile(`^v=1 phase=(in|reap|reown|acct) ms=([0-9]{1,12})$`)
+var signinSummaryPhaseRe = regexp.MustCompile(`^v=1 phase=(in|reap|reown|acct|home|create|switch) ms=([0-9]{1,12})$`)
+
+// signinSummaryOnce are the phases of which a later line REPLACES the earlier: the gate's one-per-sign-in record.
+var signinSummaryOnce = map[string]bool{"home": true, "create": true, "switch": true}
 var signinSummaryAppsIndexRe = regexp.MustCompile(`^v=1 appsindex pkgs=([0-9]{1,9})$`)
 var signinSummaryAppsSealRe = regexp.MustCompile(`^v=1 appsseal stored=([0-9]{1,9}) dormant=([0-9]{1,9}) adopted=([0-9]{1,9}) carried=([0-9]{1,9}) dropped=([0-9]{1,9}) published=([0-9]{1,9}) lost=([0-9]{1,9}) vanished=([0-9]{1,9}) guard=(none|passed|refused)$`)
 
@@ -180,7 +193,7 @@ func signinSummaryStatus(path string) map[string]string {
 		return out
 	}
 	heal := map[string]int64{}  // per scope: a later line of a scope replaces its earlier one, as every other key does
-	phase := map[string]int64{} // per word: the reown lines add
+	phase := map[string]int64{} // per word: the reown lines add, a gate phase's later line replaces (signinSummaryOnce)
 	for _, l := range strings.Split(strings.TrimSuffix(string(b), "\n"), "\n") {
 		if m := signinSummaryScopeRe.FindStringSubmatch(l); m != nil {
 			s := m[1]
@@ -222,6 +235,10 @@ func signinSummaryStatus(path string) map[string]string {
 		}
 		if m := signinSummaryPhaseRe.FindStringSubmatch(l); m != nil {
 			n, _ := strconv.ParseInt(m[2], 10, 64) // at most 12 digits, so it cannot fail
+			if signinSummaryOnce[m[1]] {
+				phase[m[1]] = n
+				continue
+			}
 			phase[m[1]] += n
 			continue
 		}
@@ -251,7 +268,7 @@ func signinSummaryStatus(path string) map[string]string {
 }
 
 // mergeSigninSummary adds the summary of the session's own sign-in (uid) to an in-session report's status, after
-// buildIssueReportWith (so outside its size trim: about 3 KiB at most, the widest file's 83 keys). It deletes every
+// buildIssueReportWith (so outside its size trim: about 3 KiB at most, the widest file's 86 keys). It deletes every
 // caller-sent signin_* and lastseal_apps_* key first, so only this file can set one. Never at device scope: a gate report carries no
 // sign-in's numbers.
 func mergeSigninSummary(status map[string]string, uid string, deviceScope bool) {

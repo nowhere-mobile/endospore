@@ -86,10 +86,10 @@ locked_arm(){
     on && index($0, "} else if (tries < 30) {") { exit }
     on { print }'
 }
-# owner_menu <ChooserActivity.java>: buildOwnerMenu, to its closing brace (4 spaces and a brace)
+# owner_menu <ChooserActivity.java>: buildOwnerHome (NWP-20261211-14: the Owner settings home), to its closing brace (4 spaces and a brace)
 owner_menu(){
   nocomment "$1" | awk '
-    $0 == "    private View buildOwnerMenu() {" { on = 1 }
+    $0 == "    private View buildOwnerHome() {" { on = 1 }
     on { print }
     on && /^    }$/ { exit }'
 }
@@ -116,9 +116,9 @@ pins(){
   if [ "$n" = 2 ]; then echo "ok ChooserActivity.java calls GateLockToken.runAsync exactly twice"
   else echo "no ChooserActivity.java calls GateLockToken.runAsync $n time(s), not twice"; fi
   menu=$(owner_menu "$act")
-  n=$(grep -cF 'GateLockToken.addNotice(this, ll, MUTED);' <<<"$menu")
-  if [ "$n" = 1 ]; then echo "ok buildOwnerMenu adds the gate-lock notice once"
-  else echo "no buildOwnerMenu adds the gate-lock notice $n time(s), not once"; fi
+  n=$(grep -cF 'GateLockToken.addNotice(this, notes, MUTED);' <<<"$menu")
+  if [ "$n" = 1 ]; then echo "ok buildOwnerHome adds the gate-lock notice once"
+  else echo "no buildOwnerHome adds the gate-lock notice $n time(s), not once"; fi
   code=$(nocomment "$tok")
   n=$(grep -cF 'dpm.resetPasswordWithToken(admin, null, token, 0)' <<<"$code")
   m=$(grep -c 'resetPasswordWithToken(' <<<"$code")
@@ -222,7 +222,7 @@ if [ "$MUTATE" = yes ] && [ "$rc" = 0 ] && [ "$prc" = 0 ]; then
     's/\n *GateLockToken\.runAsync\(this, "start"\);//; s/(\n            android\.util\.Log\.w\("NowhereChooser", "clearAffiliationIds", t\);\n        \}\n)/$1        GateLockToken.runAsync(this, "start");\n/'
   mutate act "the rearm call moved to the not-confirmed arm" \
     's/\n *GateLockToken\.runAsync\(this, "rearm"\);[^\n]*//; s/(owner: re-arm not confirmed[^\n]*\n)/$1            GateLockToken.runAsync(this, "rearm");\n/'
-  mutate act "the Owner settings line removed" 's/\n *GateLockToken\.addNotice\(this, ll, MUTED\);[^\n]*//'
+  mutate act "the Owner settings line removed" 's/\n *GateLockToken\.addNotice\(this, notes, MUTED\);[^\n]*//'
   mutate token "the clear passes an empty password" 's/resetPasswordWithToken\(admin, null, token, 0\)/resetPasswordWithToken(admin, "", token, 0)/'
   mutate token "a Log line names the hex token" 's/(": " \+ line)\);/$1 + toHex(readToken(ctx)));/'
   mutate token "the token file written with a FileWriter" \

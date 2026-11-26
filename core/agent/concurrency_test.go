@@ -68,6 +68,8 @@ func TestConcurrentSafeCmd(t *testing.T) {
 		"WIFI-ADOPT",
 		// NWP-20261106-07 (Q065): the gate's shown-failure record, a writer under its own mutex, sent while a stalled sign-in may hold sessionMu.
 		"SIGNIN-SHOWN",
+		// NWP-20261211-16: the gate's tap-to-home record (the GATE-TIMING case), sent while GRANT-PERMS may hold sessionMu.
+		"SIGNIN-HOME",
 		// NWP-20261114-13: the first-run agreement screen's ring probe, a pure os.Getenv read (the GET-STOREFRONT case).
 		"GET-OS-AGREEMENT",
 		// NWP-20261114-16: asked at the tap; a head read, nothing written (the SEAL-DELTA case).

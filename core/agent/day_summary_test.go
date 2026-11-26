@@ -98,7 +98,7 @@ func TestDaySummaryShapesRoundTrip(t *testing.T) {
 	dsSetup(t, "dstest01", "41", 41*100000+10123)
 	dsMarkerOn(t, "41")
 	lines := []string{
-		"v=1 t=1800000000 ev=signin ms=1200+-+3400+56+7",
+		"v=1 t=1800000000 ev=signin ms=1200+-+3400+56+7 home=-",
 		"v=1 t=1800000000 ev=save ms=8123 rc=partial",
 		"v=1 t=1800000000 ev=save ms=8123 rc=ok kib=2069",
 		"v=1 t=1800000000 ev=sweep apps=12 ok=11 fail=1 ms=90000",
@@ -209,7 +209,7 @@ func TestDaySummaryKeepsSigninAndSweepUnderSaves(t *testing.T) {
 	dsSetup(t, "dstest25", "67", 67*100000+10123)
 	dsMarkerOn(t, "67")
 	now := int64(1800000000)
-	signin := fmt.Sprintf("v=1 t=%d ev=signin ms=1200+300+10+5000+1", now-20*3600)
+	signin := fmt.Sprintf("v=1 t=%d ev=signin ms=1200+300+10+5000+1 home=9000", now-20*3600)
 	sweep := fmt.Sprintf("v=1 t=%d ev=sweep apps=12 ok=11 fail=1 ms=90000", now-19*3600)
 	daySummaryAppend("67", signin)
 	daySummaryAppend("67", sweep)
@@ -260,7 +260,7 @@ func TestDaySummaryKeptBudget(t *testing.T) {
 		}
 		return n
 	}
-	signin := fmt.Sprintf("v=1 t=%d ev=signin ms=1200+300+10+5000+1", now-20*3600)
+	signin := fmt.Sprintf("v=1 t=%d ev=signin ms=1200+300+10+5000+1 home=9000", now-20*3600)
 	dsPlant(t, "68", signin+"\n")
 	var sweeps []string
 	for i := 0; i < 200; i++ {
@@ -400,7 +400,7 @@ func TestDaySummaryOnBeta(t *testing.T) {
 	if !dsExists(daySummaryMarker("48")) {
 		t.Fatal("no marker after on")
 	}
-	if got, want := dsRead(t, daySummaryPath("48")), "v=1 t=1800000000 ev=signin ms=1500+-+2500+-+40\n"; got != want {
+	if got, want := dsRead(t, daySummaryPath("48")), "v=1 t=1800000000 ev=signin ms=1500+-+2500+-+40 home=-\n"; got != want {
 		t.Errorf("the seeded file %q, want %q", got, want)
 	}
 	// A second on keeps the file it has.

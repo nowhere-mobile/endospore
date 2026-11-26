@@ -18,6 +18,11 @@
 # The cases print every MENUS label; C6 finds each one as a string literal in ProfileActivity, so MENUS cannot drift
 # from the screen. C5 pins the in-place topics: showHelp calls menuScreen once, and showHelpPage calls none.
 #
+# NWP-20261122-22: the four tabs are the doors. ProfileTabs (pure) is compiled with the cases so that a step whose path
+# stops at a tab (Profile › Apps, Profile › Data) is the one kind that draws no panel; case 14 pins MENUS' keys and the
+# "Profile" (Lock, Log off only: the Session tab has no menu card), "Profile › Data" and "Profile › Settings › Report an
+# issue" menus.
+#
 # ⚠ IT FAILS WHEN THERE IS NO JAVAC, IT NEVER SKIPS. javac comes from PATH, else from the build host's JDK below;
 # the version is printed first so the log proves which compiler ran.
 #
@@ -37,6 +42,7 @@ SRC="$root/core/chooser/src/com/nowhere/chooser"
 CARDS="${HELP_CARDS_SRC:-$SRC/HelpCards.java}"
 PAGES="${HELP_PAGES_SRC:-$SRC/HelpPages.java}"
 PROFILE="${HELP_PROFILE_SRC:-$SRC/ProfileActivity.java}"
+TABS="$SRC/ProfileTabs.java"
 CASES="$root/core/chooser/tests/help-cards/HelpCardsCases.java"
 HOST_JDK=/mnt/build/lineage/prebuilts/jdk/jdk21/linux-x86/bin
 
@@ -64,6 +70,7 @@ suite() {
   mkdir -p "$d/src/com/nowhere/chooser"
   cp "$cards" "$d/src/com/nowhere/chooser/HelpCards.java"
   cp "$pages" "$d/src/com/nowhere/chooser/HelpPages.java"
+  cp "$TABS" "$d/src/com/nowhere/chooser/ProfileTabs.java"
   cp "$CASES" "$d/src/com/nowhere/chooser/HelpCardsCases.java"
   if ! "$JAVAC" -encoding UTF-8 -d "$d/out" "$d"/src/com/nowhere/chooser/*.java; then rm -rf "$d"; return 3; fi
   out=$("$JAVA" -Djava.io.tmpdir="$W" -Dfile.encoding=UTF-8 -cp "$d/out" com.nowhere.chooser.HelpCardsCases 2>&1); rc=$?
@@ -145,6 +152,13 @@ menus_check() {
     n=$(printf '%s\n' "$src" | grep -cF "\"$l\"")
     [ "$n" -ge 1 ] || { echo "  FAIL  MENUS label <$l> is no string literal in ProfileActivity" >&2; bad=1; }
   done <<< "$labels"
+  # NWP-20261213-02: MENUS' "Profile" opens with the Session tab's two buttons, as the screen labels them.
+  n=$(printf '%s\n' "$labels" | head -2 | tr '\n' '|')
+  [ "$n" = "Lock|Log off|" ] || { echo "  FAIL  C6 MENUS \"Profile\" does not start with Lock, Log off: <$n>" >&2; bad=1; }
+  n=$(printf '%s\n' "$src" | grep -cF 'sessionButton("Lock", true, () -> doColdLock())')
+  [ "$n" -eq 1 ] || { echo "  FAIL  C6 Lock is not the Session tab's filled button ($n)" >&2; bad=1; }
+  n=$(printf '%s\n' "$src" | grep -cF 'sessionButton("Log off", false, () -> doLogoff())')
+  [ "$n" -ge 1 ] || { echo "  FAIL  C6 Log off is not the Session tab's outlined button ($n)" >&2; bad=1; }
   [ "$bad" -eq 0 ]
 }
 
@@ -212,7 +226,22 @@ mut "MC12 panel() highlights the first row" cards \
 mut "MC13 the panel window drops the highlighted row" cards \
   's/Math\.min\(at - 1, all\.length - shown\)/Math.min(at + 1, all.length - shown)/' || fails=$((fails+1))
 mut "MC14 a MENUS row renamed" cards 's/"Tie to this phone"/"Tie to the phone"/' || fails=$((fails+1))
-mut "MC15 a Security row renamed on the screen" profile \
+mut "MC14b MENUS keeps the old Lock label" cards \
+  's/m\.put\("Profile", new String\[\] \{"Lock", "Log off"\}/m.put("Profile", new String[] {"Lock — keep on this device", "Log off"}/' \
+  || fails=$((fails+1))
+mut "MC14d the old Profile home menu back in MENUS" cards \
+  's/m\.put\("Profile", new String\[\] \{"Lock", "Log off"\}\);/m.put("Profile", new String[] {"Lock", "Log off", "Storage", "Settings", "Your data", "Report an issue", "Help"});/' \
+  || fails=$((fails+1))
+mut "MC14e a tab given a panel" cards \
+  's/m\.put\("Profile", new String\[\] \{"Lock", "Log off"\}\);/m.put("Profile", new String[] {"Lock", "Log off", "Apps"});/' \
+  || fails=$((fails+1))
+mut "MC14f the old Report an issue menu key" cards \
+  's/m\.put\("Profile › Settings › Report an issue",/m.put("Profile › Report an issue",/' || fails=$((fails+1))
+mut "MC14g a step back on the removed Your data menu" pages \
+  's/"Profile › Data › Back up now: /"Profile › Your data › Back up now: /' || fails=$((fails+1))
+mut "MC14c Lock no longer the filled button" profile \
+  's/sessionButton\("Lock", true, \(\) -> doColdLock\(\)\)/sessionButton("Lock", false, () -> doColdLock())/' || fails=$((fails+1))
+mut "MC15 a Standby and auto-wipe row renamed on the screen" profile \
   's/labels\.add\("Auto-wipe when left locked"\)/labels.add("Auto-wipe when locked")/' || fails=$((fails+1))
 mut "MC16 TOPIC_ICONS one short" cards 's/^[^\n]*\/\/ Privacy controls\n//m' || fails=$((fails+1))
 mut "MC17 a topic opens on its own screen" profile \

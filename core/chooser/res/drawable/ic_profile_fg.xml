@@ -1,0 +1,30 @@
+<!-- Profile adaptive-icon FOREGROUND, the Doorway (NWP-20261213-08). Decision: docs/product-decisions.md
+     2026-11-20 "DECIDED: the Profile app is redesigned with four tabs (Session, Apps, Data, Settings) and its
+     launcher icon becomes P3, the Doorway", first bullet: an arch in ink, stroke 5, round caps; a figure in the
+     accent, head radius 7.5, shoulders an arc of stroke 6. This is Profile's OWN icon, everywhere; the spore
+     (ic_nowhere*) stays the gate's brand mark. No disc here: the dark canvas is the BACKGROUND layer
+     (@color/nowhere_icon_bg, mipmap-anydpi-v26/ic_profile.xml).
+     Why the group scales: the approved frame P3-Icon draws its disc over its WHOLE 108 viewBox, but a launcher
+     shows only the inner circle of an adaptive canvas (radius 36 of 54). The frame's coordinates bare would
+     draw the glyph 1.5x too large, past the 33-unit safe zone. The 2/3 scale about the centre (strokes scale
+     with it) puts the arch's furthest edge 22.4 units from centre, ~62% of the visible circle, as in the frame and as the
+     spore's sizing rule (ic_nowhere_fg.xml). Endospore overrides this file in grey; keep the geometry in step. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <group android:scaleX="0.6666667" android:scaleY="0.6666667"
+        android:pivotX="54" android:pivotY="54">
+        <path android:strokeColor="#EAF1EE"
+            android:strokeWidth="5"
+            android:strokeLineCap="round"
+            android:pathData="M37,80 V50 a17,17 0 0,1 34,0 V80" />
+        <path android:fillColor="#4FD6AC"
+            android:pathData="M54,52 m-7.5,0 a7.5,7.5 0 1,0 15,0 a7.5,7.5 0 1,0 -15,0 Z" />
+        <path android:strokeColor="#4FD6AC"
+            android:strokeWidth="6"
+            android:strokeLineCap="round"
+            android:pathData="M44,77 a10,9 0 0,1 20,0" />
+    </group>
+</vector>

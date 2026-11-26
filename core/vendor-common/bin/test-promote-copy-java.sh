@@ -45,7 +45,7 @@ else
        "build VM." >&2
   exit 2
 fi
-"$JAVAC" -version || { echo "FAIL: $JAVAC does not run" >&2; exit 2; }
+"$JAVAC" -J-XX:-UsePerfData -J-Djava.io.tmpdir="$W" -version || { echo "FAIL: $JAVAC does not run" >&2; exit 2; }
 [ -f "$CASES" ] || { echo "FAIL: missing $CASES" >&2; exit 2; }
 
 # build <PromoteCopy.java> <dir> -> compiles PromoteCopy with the cases alone into <dir>/out; 0 ok, 3 no compile.
@@ -54,7 +54,7 @@ build() {
   mkdir -p "$d/src/com/nowhere/chooser"
   cp "$src" "$d/src/com/nowhere/chooser/PromoteCopy.java"
   cp "$CASES" "$d/src/com/nowhere/chooser/PromoteCopyCases.java"
-  "$JAVAC" -encoding UTF-8 -d "$d/out" "$d"/src/com/nowhere/chooser/*.java || return 3
+  "$JAVAC" -J-XX:-UsePerfData -J-Djava.io.tmpdir="$W" -encoding UTF-8 -d "$d/out" "$d"/src/com/nowhere/chooser/*.java || return 3
 }
 
 # suite <PromoteCopy.java> -> 0 pass, 1 a case failed or the class is missing, 3 did not compile.
@@ -63,7 +63,7 @@ suite() {
   [ -f "$src" ] || { echo "  FAIL  PromoteCopy.java does not exist" >&2; return 1; }
   d=$(mktemp -d -p "$W") || return 3
   build "$src" "$d" || { rm -rf "$d"; return 3; }
-  out=$("$JAVA" -Djava.io.tmpdir="$W" -Dfile.encoding=UTF-8 -cp "$d/out" com.nowhere.chooser.PromoteCopyCases 2>&1); rc=$?
+  out=$("$JAVA" -XX:-UsePerfData -Djava.io.tmpdir="$W" -Dfile.encoding=UTF-8 -cp "$d/out" com.nowhere.chooser.PromoteCopyCases 2>&1); rc=$?
   echo "$out"
   rm -rf "$d"
   [ "$rc" -eq 0 ] && return 0
@@ -96,13 +96,13 @@ codes_check() {
     | grep -vE 'fmt\.Fprint\(conn, "[^"]*\\n"\)|fmt\.Fprintf\(conn, "WEAK %s\\n", reason\)|fmt\.Fprintf\(conn, "OK RECOVERY %s\\n", [A-Za-z_][A-Za-z0-9_]*\)|^func [A-Za-z0-9_]+\(conn net\.Conn,|(^|[^A-Za-z0-9_.])(promoteGuards|promoteToStore)\(conn, ')
   if [ -n "$odd" ]; then echo "  FAIL  a PROMOTE2 function sends a reply this suite cannot read as a literal: $odd" >&2; return 1; fi
   case "$live" in *'fmt.Fprintf(conn, "WEAK %s\n", reason)'*) codes=$(printf '%s\nWEAK\n' "$codes" | sort -u) ;; esac
-  if printf '%s\n' "$live" | grep -qE 'fmt\.Fprintf\(conn, "OK RECOVERY %s\\n", [A-Za-z_][A-Za-z0-9_]*\)'; then
+  if grep -qE 'fmt\.Fprintf\(conn, "OK RECOVERY %s\\n", [A-Za-z_][A-Za-z0-9_]*\)' <<<"$live"; then
     codes=$(printf '%s\nOK RECOVERY\n' "$codes" | sort -u)
   fi
   n=$(printf '%s\n' "$codes" | awk 'NF { n++ } END { print n + 0 }')
   if [ "$n" -lt 12 ]; then echo "  FAIL  extraction found $n codes in the PROMOTE2 functions, want at least 12" >&2; return 1; fi
   for want in ERR-SESSION WEAK "OK RECOVERY"; do
-    printf '%s\n' "$codes" | grep -qxF -- "$want" || { echo "  FAIL  extraction found no $want" >&2; bad=1; }
+    grep -qxF -- "$want" <<<"$codes" || { echo "  FAIL  extraction found no $want" >&2; bad=1; }
   done
   # The probe takes each code as one argument (OK RECOVERY has a space); a payload form gets a sample payload.
   while IFS= read -r code; do
@@ -115,7 +115,7 @@ codes_check() {
   done <<<"$codes"
   d=$(mktemp -d -p "$W") || return 1
   build "$src" "$d" || { rm -rf "$d"; echo "  FAIL  PromoteCopy does not compile" >&2; return 1; }
-  out=$("$JAVA" -Djava.io.tmpdir="$W" -Dfile.encoding=UTF-8 -cp "$d/out" com.nowhere.chooser.PromoteCopyCases probe \
+  out=$("$JAVA" -XX:-UsePerfData -Djava.io.tmpdir="$W" -Dfile.encoding=UTF-8 -cp "$d/out" com.nowhere.chooser.PromoteCopyCases probe \
     "${probe[@]}" 2>&1) || { echo "  FAIL  the probe did not run: $out" >&2; rm -rf "$d"; return 1; }
   rm -rf "$d"
   n=$(printf '%s\n' "$out" | awk -F '\t' 'NF == 3 { n++ } END { print n + 0 }')
@@ -147,7 +147,7 @@ source_checks() {
   n=$(printf '%s\n' "$hb" | awk '/"ERR-/ { n++ } END { print n + 0 }')
   [ "$n" -eq 0 ] || { echo "  FAIL  handlePromoteReply holds an \"ERR- literal" >&2; bad=1; }
   for n in 'PromoteCopy\.recovery\(r\)' 'PromoteCopy\.text\(r\)'; do
-    printf '%s\n' "$hb" | grep -qE "$n" || { echo "  FAIL  handlePromoteReply does not use ${n//\\/}" >&2; bad=1; }
+    [[ $hb =~ $n ]] || { echo "  FAIL  handlePromoteReply does not use ${n//\\/}" >&2; bad=1; }
   done
   [ "$bad" -eq 0 ]
 }

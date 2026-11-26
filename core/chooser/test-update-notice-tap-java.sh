@@ -247,7 +247,7 @@ mut "M5 FLAG_IMMUTABLE dropped" U4 tap 's/ \| PendingIntent\.FLAG_IMMUTABLE//' |
 mut "M6 FLAG_ACTIVITY_SINGLE_TOP dropped" U3 tap 's/ \| Intent\.FLAG_ACTIVITY_SINGLE_TOP//' || fails=$((fails+1))
 mut "M7 getActivity on uc.getApplicationContext()" U4 tap 's/PendingIntent\.getActivity\(uc,/PendingIntent.getActivity(uc.getApplicationContext(),/' || fails=$((fails+1))
 mut "M8 act scrolls before the probe answers" U5 tap 's/if \(!probed\) return Act\.WAIT;/if (!probed) return Act.SCROLL;/' || fails=$((fails+1))
-mut "M9 apply's openUpdateIfAsked() removed" P3 profile 's/(if \(shownView == confirmView\) showConfirm\(\);\n)[ \t]*openUpdateIfAsked\(\);\n/$1/' || fails=$((fails+1))
+mut "M9 apply's openUpdateIfAsked() removed" P3 profile 's/(if \(shownView == confirmView\) showConfirm\(\);\n(?:[^\n]*\n){0,6}?)[ \t]*openUpdateIfAsked\(\);\n/$1/' || fails=$((fails+1))
 mut "M10 onNewIntent's openUpdateIfAsked() removed" P3 profile 's/(openYourAppsIfAsked\(\);\n)[ \t]*openUpdateIfAsked\(\);\n/$1/' || fails=$((fails+1))
 mut "M11 setAutoCancel(true) added" P2 chooser 's/(\n( +)b\.setContentIntent\(UpdateNoticeTap\.pending\(uc\)\);)/$1\n$2b.setAutoCancel(true);/' || fails=$((fails+1))
 [ "$fails" -eq 0 ] && echo "== all mutations convicted" || { echo "== $fails mutation(s) not convicted"; exit 1; }

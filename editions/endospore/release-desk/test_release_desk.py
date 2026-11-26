@@ -499,6 +499,109 @@ class DeskTest(unittest.TestCase):
         self.assertFalse(t.is_alive())
         self.assert_refused(first[0], "changed after it was handed out")
 
+    # ---- several signatures at once (NWP-20261211-23) ----
+    BN2 = "2026112002"
+    DEVS2 = ["lynx", "tokay", "comet", "caiman", "komodo"]
+
+    def open_bn2(self):
+        """BN2 with five devices whose webfactory zips share one byte string, so their five manifests are identical.
+        good.manifest is that manifest, and every one of them is handed out."""
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(desk.cmd_open([self.BN2, COMMIT] + self.DEVS2), 0)
+        zip_bytes = os.urandom(4096)
+        man = self.manifest_bytes(zip_bytes)
+        for d in self.DEVS2:
+            write(desk.webfactory_path(self.BN2, d), zip_bytes)
+            write(desk.manifest_path(self.BN2, d), man)
+        write(self.fix + "/good.manifest", man)
+        st, _, d = self.req("GET", "/api/manifests")
+        self.assertEqual(sorted(i["device"] for i in json.loads(d) if i["bn"] == self.BN2), sorted(self.DEVS2))
+
+    def post_sig2(self, dev):
+        st, _, d = self.req("POST", "/api/signatures", None, {"bn": self.BN2, "device": dev, "sig": GOOD_SIG})
+        return st, json.loads(d)
+
+    def hold_agent(self):
+        """The agent stub holds every check until agentgo exists; -> the read end of the FIFO it signals on."""
+        fifo = self.fix + "/agent.fifo"
+        os.mkfifo(fifo)
+        write(self.fix + "/agentblock", "")
+        return os.open(fifo, os.O_RDONLY | os.O_NONBLOCK)
+
+    def wait_agent(self, fd, replies):
+        r, _, _ = select.select([fd], [], [], 10)
+        if not r:
+            self.fail("the agent check did not start within 10 s (replies: %r)" % replies)
+        self.assertEqual(os.read(fd, 1), b"x")
+
+    def test_five_signatures_from_one_drop_are_all_placed(self):
+        self.open_bn2()
+        fd = self.hold_agent()
+        replies = {}
+        ts = [threading.Thread(target=lambda d=d: replies.__setitem__(d, self.post_sig2(d))) for d in self.DEVS2]
+        try:
+            for t in ts:
+                t.start()
+            self.wait_agent(fd, replies)
+            # One signature is in the agent check and the four others wait for it: not one is answered busy.
+            self.wait_for(lambda: self.srv.inflight == 5)
+            self.assertEqual(replies, {})
+        finally:
+            write(self.fix + "/agentgo", "")
+            os.close(fd)
+            for t in ts:
+                t.join(30)
+        self.assertEqual([t.is_alive() for t in ts], [False] * 5)
+        self.assertEqual(replies, dict((d, (200, {"result": "placed"})) for d in self.DEVS2))
+        for d in self.DEVS2:
+            self.assertEqual(read(desk.sig_path(self.BN2, d)), GOOD_SIG)
+        self.assertEqual(len(self.agent_calls()), 5)
+        self.assertNotIn("busy", [l["result"] for l in self.log()])
+
+    def test_signature_queue_wait_is_bounded(self):
+        self.open_bn2()
+        old = desk.SIG_QUEUE_WAIT
+        desk.SIG_QUEUE_WAIT = 0.3
+        fd = self.hold_agent()
+        first, second = [], []
+        t = threading.Thread(target=lambda: first.append(self.post_sig2("lynx")))
+        t2 = threading.Thread(target=lambda: second.append(self.post_sig2("tokay")))
+        try:
+            t.start()
+            self.wait_agent(fd, first)
+            t0 = time.monotonic()
+            t2.start()
+            t2.join(5)
+            waited = time.monotonic() - t0
+            self.assertFalse(t2.is_alive(), "the queued signature did not answer within 5 s")
+            # It queued for SIG_QUEUE_WAIT before it gave up: busy at once would be the pre-queue Desk.
+            self.assertGreaterEqual(waited, 0.25)
+            self.assertEqual(second, [(409, {"error": "busy"})])
+            self.assertFalse(os.path.exists(desk.sig_path(self.BN2, "tokay")))
+        finally:
+            desk.SIG_QUEUE_WAIT = old
+            write(self.fix + "/agentgo", "")
+            os.close(fd)
+            t.join(30)
+            t2.join(30)
+        self.assertFalse(t.is_alive())
+        self.assertEqual(first, [(200, {"result": "placed"})])
+        self.assertEqual(len(self.agent_calls()), 1)
+
+    def test_drop_handler_sends_one_after_another(self):
+        # The page's JS is not executed here (no JS engine in CI): this pins its shape, and the server queue above is
+        # the behaviour. One drop is ONE promise chain, so its files reach /api/signatures one after another.
+        js = desk.SCRIPT
+        start = js.index("dz.addEventListener('drop',")
+        end = js.index("\nfunction sign(", start)
+        drop = js[start:end]
+        self.assertEqual(js.count("fetch('/api/signatures'"), 1)
+        chain = drop.find("q=q.then(")
+        self.assertGreaterEqual(chain, 0, drop)
+        self.assertGreater(drop.find("fetch('/api/signatures'"), chain, drop)
+        self.assertIn(".catch(function(){})", drop[chain:])
+        self.assertIn("var q=Promise.resolve();", drop[:drop.index("for(var i=0;")])
+
     def test_never_handed_out_is_refused(self):
         self.assert_refused(self.post_sig(), "never handed out")
         self.assertEqual(self.agent_calls(), [])
@@ -1128,6 +1231,15 @@ MUTANTS = [
      "if self.server.private:", "test_unix_forwarded_host"),
     ("F3 forwarded host not read", 'if self.server.private and host == "localhost":', "if False:",
      "test_unix_forwarded_host"),
+    # several signatures at once, NWP-20261211-23
+    ("Q1 signatures do not queue", "SIG_LOCK.acquire(timeout=SIG_QUEUE_WAIT)", "SIG_LOCK.acquire(blocking=False)",
+     "test_five_signatures_from_one_drop_are_all_placed"),
+    ("Q2 the signature queue is unbounded", "SIG_LOCK.acquire(timeout=SIG_QUEUE_WAIT)", "SIG_LOCK.acquire()",
+     "test_signature_queue_wait_is_bounded"),
+    ("Q3 a signature waits for any child", 'if not CHILD_LOCK.acquire(blocking=False):\n        log_action(login, "signature"',
+     'if not CHILD_LOCK.acquire(timeout=SIG_QUEUE_WAIT):\n        log_action(login, "signature"',
+     "test_second_child_is_409"),
+    ("Q4 the drop's files sent at once", "q=q.then(", "q.then(", "test_drop_handler_sends_one_after_another"),
 ]
 CHILD_TIMEOUT = 120
 

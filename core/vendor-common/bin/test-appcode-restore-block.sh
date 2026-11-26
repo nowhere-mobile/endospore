@@ -30,6 +30,8 @@
 # is now the arm's two CHOOSER0= and APPCODE= lines (set in the parent, before the lanes start) followed by lane A's
 # group, from its `{   # lane A` line to its closing `} &`, which the suite runs as `}` (in the foreground), so the
 # group's variables reach the checks. test-in-scope-lanes.sh runs the lanes as the arm starts them.
+# NWP-20261211-04: the CHOOSER0= and APPCODE= lines moved into in_lanes_early, which the arm runs before the vault restore
+# (two-space indent); lane A's group still starts once the vault landed, so the block is those two lines and the group.
 #
 # The mutants edit the EXTRACTED block, not a copy of roamd, because M2 removes an extraction anchor: on a copy it would
 # only ever reach EXTRACTION FAILED. --mutate also proves the refusals: an anchor missing or doubled, a /data path the
@@ -55,8 +57,8 @@ SHELLS=""; for s in bash sh dash mksh; do command -v "$s" >/dev/null 2>&1 && SHE
 PRINT_SHIM='command -v print >/dev/null 2>&1 || print() { _pn=1; while [ $# -gt 0 ]; do case "$1" in -rn|-nr) _pn=0; shift ;; -r) shift ;; --) shift; break ;; *) break ;; esac; done; if [ "$_pn" = 1 ]; then printf "%s\n" "$*"; else printf "%s" "$*"; fi; }'
 sq() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"; }
 
-ANCHOR_FIRST='      CHOOSER0="/data/user/0/com.nowhere.chooser/files"'
-ANCHOR_APPCODE='      APPCODE="$CHOOSER0/.appcode"'
+ANCHOR_FIRST='  CHOOSER0="/data/user/0/com.nowhere.chooser/files"'   # NWP-20261211-04: in in_lanes_early
+ANCHOR_APPCODE='  APPCODE="$CHOOSER0/.appcode"'
 ANCHOR_LANE='        {   # lane A: #apps code -> user 0'"'"'s .appcode'
 ANCHOR_RM='            rm -rf "$APPCODE"'
 ANCHOR_END='        } &'
@@ -82,7 +84,7 @@ extract_block() {
   [ "$(printf '%s\n' "$raw" | head -n 2 | tail -n 1)" = "$ANCHOR_APPCODE" ] || { echo "EXTRACTION FAILED: '$ANCHOR_APPCODE' does not follow '$ANCHOR_FIRST' in $f" >&2; exit 2; }
   # Only the forms the block uses are rewritten, so the check below can still find any other /data path.
   printf '%s\n' "$raw" | sed -E 's#([" ])/data/#\1$ROOT/data/#g' > "$out"
-  c=$(grep -cxF -- '      CHOOSER0="$ROOT/'"$FILES"'"' "$out")
+  c=$(grep -cxF -- '  CHOOSER0="$ROOT/'"$FILES"'"' "$out")
   [ "$c" = 1 ] || { echo "RE-ROOT INCOMPLETE: the first line was not rewritten in $f" >&2; exit 2; }
   # The block runs a real rm -rf: this check comes before any child starts.
   live=$(sed -E -e 's/^[[:space:]]*#.*$//' -e 's/[[:space:]]#.*$//' -e 's#\$ROOT/data/##g' "$out")
@@ -127,7 +129,7 @@ AGENT
     cat <<'STUB'
 name=zqprofile; pass=zqpass; uid=11; _innet=""
 LOG="$ROOT/log"; AGENT="$ROOT/agent"
-_inlanes="$ROOT/lanes"; _inshare=6; NOWHERE_PROGRESS=""   # set by the arm before the lanes start (NWP-20261210-03)
+_inlanes="$ROOT/lanes"; _inshare=6; NOWHERE_PROGRESS=""; _tlanes=0   # set by the arm before the lanes start (NWP-20261210-03; _tlanes NWP-20261211-05)
 stat() { for _a in "$@"; do :; done; if [ "$_a" = "$ROOT/data/user/0/com.nowhere.chooser/files" ]; then echo 10077; else echo 0; fi; }
 chown() { printf '%s\n' "$*" >> "$ROOT/chown.argv"; }
 restorecon() { printf '%s\n' "$*" >> "$ROOT/restorecon.argv"; }
@@ -229,9 +231,9 @@ edit() {
 import sys
 m, src, dst = sys.argv[1:]
 s = open(src, 'rb').read()
-FIRST = b'      CHOOSER0="/data/user/0/com.nowhere.chooser/files"\n'
+FIRST = b'  CHOOSER0="/data/user/0/com.nowhere.chooser/files"\n'
 FAIL_RM = b'            rm -rf "$APPCODE"\n'
-APPCODE_LINE = b'      APPCODE="$CHOOSER0/.appcode"\n'
+APPCODE_LINE = b'  APPCODE="$CHOOSER0/.appcode"\n'
 LANE_LINE = b"        {   # lane A: #apps code -> user 0's .appcode\n"
 R = {
   # Mutants of the block.

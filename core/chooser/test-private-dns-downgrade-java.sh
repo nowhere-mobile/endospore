@@ -7,15 +7,16 @@
 # without encryption" writes the marker, then private DNS Off (never the opportunistic mode); at every start and every
 # network change strict mode comes back only when the marker is there, then the marker goes.
 #
-# WHAT RUNS. PrivateDnsDowngrade (pure Java) is compiled with tests/private-dns-downgrade/PrivateDnsDowngradeCases.java
-# ALONE and RUN: blocked, prompt (the gate in front, the declined network, a new network), the downgrade's order and
+# WHAT RUNS. PrivateDnsDowngrade (pure Java) is compiled with PopupSheet (its sheet() model, NWP-20261211-22) and
+# tests/private-dns-downgrade/PrivateDnsDowngradeCases.java, and RUN: blocked, prompt (the gate in front, the declined network, a new network), the downgrade's order and
 # value, the restore with and without the marker, a downgrade then a restart, the Gate's callback sequences (RF-001),
 # and the decided words. The words are read from h49 #2 in docs/product-decisions.md by this suite AND held here as literals, so a drift in either fails.
 # WHAT IS PINNED BY ANCHOR (PrivateDnsWatch, ChooserActivity and NowhereApp need the Android SDK): (P1) start returns
 # outside user 0 first; (P2) start restores before it registers the network callback; (P3/P4) onAvailable and onLost
 # restore; (P5) no opportunistic literal in either new file; (P6) the reflection fallback is false; (P7)
 # ChooserActivity.onCreate starts the watcher after its user-0 guard; (P8) the marker path, Settings.Global.putString,
-# and no mode literal in the watcher; (P9) the buttons and the dismissal go through the Gate by token; (P10)
+# and no mode literal in the watcher; (P9) the buttons and the dismissal go through the Gate by token (NWP-20261211-22:
+# a held design A sheet, PrivateDnsDowngrade.sheet(), Stay private in slot 0, Continue in slot 1, no AlertDialog); (P10)
 # NowhereApp.onCreate starts the watcher; (P11) start takes a Context and watches the gate through the Application;
 # (P12) every network and gate callback feeds PrivateDnsDowngrade.Gate. The merger's full javac covers them.
 # RF-001: the Gate (pure) runs callback SEQUENCES in the cases: a new default network, a lost one, the signal clearing
@@ -32,7 +33,8 @@
 # feeds each switch; (P15) the receiver's user-0 guard is its first statement, before PrivateDnsWatch.onChoice, and
 # onChoice refuses an unstarted watch and goes through the Gate by token; (P16) the notification's PendingIntent is
 # FLAG_IMMUTABLE and built from the session user's context, carrying the token to PrivateDnsPromptActivity; (P17) the
-# notification and the session dialog use the decided words through PrivateDnsDowngrade (no literal copy); (P18) no new
+# notification and the session dialog use the decided words through PrivateDnsDowngrade (no literal copy; the session
+# dialog is the same held sheet as the gate's, slot 0 CHOICE_STAY, slot 1 CHOICE_CONTINUE); (P18) no new
 # file path (P8's marker stays the only one), and the session dialog sends only from its buttons; (P19) a closed prompt
 # cancels the notification in the user it went to, and a choice cancels only its own token's.
 # RF-001 (review of NWP-20261127-07): the session dialog lives in another user's process and can outlive user 0's
@@ -122,7 +124,7 @@ echo "ok the h49 #2 words match the literals"
 cases() { # cases <PrivateDnsDowngrade.java> [quiet]: 0 pass, 1 a case failed, 2 did not compile
   local dg=$1 quiet=${2:-} cls out rc=0
   cls=$(mktemp -d -p "$W") || return 2
-  if ! out=$("$JAVAC" -J-Djava.io.tmpdir="$W" -encoding UTF-8 -d "$cls" "$dg" "$CASES" 2>&1); then
+  if ! out=$("$JAVAC" -J-Djava.io.tmpdir="$W" -encoding UTF-8 -d "$cls" "$dg" "$SRC/PopupSheet.java" "$CASES" 2>&1); then
     [ -z "$quiet" ] && printf '%s\n' "$out"
     rm -rf "$cls"; return 2
   fi
@@ -212,13 +214,14 @@ if 'Settings.Global.putString(' not in pw:
     bad.append('(P8) PrivateDnsWatch does not write through Settings.Global.putString')
 if re.search(r'"(?:off|hostname)"', pw):
     bad.append('(P8) PrivateDnsWatch holds a mode literal of its own')
-# P9 the buttons
-if 'setPositiveButton(PrivateDnsDowngrade.CONTINUE, (d, w) -> gate.onContinue(token))' not in pw:
-    bad.append('(P9) the Continue button does not go through gate.onContinue(token)')
-if 'setNegativeButton(PrivateDnsDowngrade.STAY, (d, w) -> gate.onStay(token))' not in pw:
-    bad.append('(P9) the Stay button does not go through gate.onStay(token)')
-if 'setOnDismissListener(d -> gate.onDismissed(token))' not in pw:
+# P9 the buttons: NWP-20261211-22, a held design A sheet whose slot 0 is Stay private and slot 1 Continue
+if not re.search(r'SheetDialog\.confirmHeld\(a,\s*PrivateDnsDowngrade\.sheet\(\),\s*new Runnable\[\]\s*\{\s*'
+                 r'\(\) -> gate\.onStay\(token\),\s*\(\) -> gate\.onContinue\(token\)\s*\}\)', pw):
+    bad.append('(P9) the gate sheet does not send slot 0 to gate.onStay(token) and slot 1 to gate.onContinue(token)')
+if 'd.setOnDismissListener(x -> gate.onDismissed(token));' not in pw:
     bad.append('(P9) the dismissal does not go through gate.onDismissed(token)')
+if 'AlertDialog' in pw:
+    bad.append('(P9) PrivateDnsWatch still names AlertDialog')
 if re.search(r'PrivateDnsDowngrade\.downgrade\(', pw):
     bad.append('(P9) PrivateDnsWatch calls PrivateDnsDowngrade.downgrade itself, around the Gate')
 # P10 every process birth starts the watcher
@@ -301,11 +304,13 @@ for need in ('.setContentTitle(PrivateDnsDowngrade.TITLE)', '.setContentText(Pri
              'bigText(PrivateDnsDowngrade.BODY)'):
     if need not in ps:
         bad.append('(P17) postSession does not hold %r' % need)
-for need in ('.setTitle(PrivateDnsDowngrade.TITLE)', '.setMessage(PrivateDnsDowngrade.BODY)', '.setCancelable(false)',
-             '.setPositiveButton(PrivateDnsDowngrade.CONTINUE, (d, w) -> send(PrivateDnsDowngrade.CHOICE_CONTINUE))',
-             '.setNegativeButton(PrivateDnsDowngrade.STAY, (d, w) -> send(PrivateDnsDowngrade.CHOICE_STAY))'):
-    if need not in pa:
-        bad.append('(P17) PrivateDnsPromptActivity does not hold %r' % need)
+if not re.search(r'SheetDialog\.confirmHeld\(this,\s*PrivateDnsDowngrade\.sheet\(\),\s*new Runnable\[\]\s*\{\s*'
+                 r'\(\) -> send\(PrivateDnsDowngrade\.CHOICE_STAY\),\s*'
+                 r'\(\) -> send\(PrivateDnsDowngrade\.CHOICE_CONTINUE\)\s*\}\)', pa):
+    bad.append('(P17) PrivateDnsPromptActivity does not show the held PrivateDnsDowngrade.sheet() with CHOICE_STAY in '
+               'slot 0 and CHOICE_CONTINUE in slot 1')
+if 'AlertDialog' in pa:
+    bad.append('(P17) PrivateDnsPromptActivity still names AlertDialog')
 lits = lambda src: re.findall(r'"((?:[^"\\]|\\.)*)"', src)
 for name, src in (('PrivateDnsWatch', pw), ('PrivateDnsPromptActivity', pa), ('PrivateDnsChoiceReceiver', pr)):
     for l in lits(src):

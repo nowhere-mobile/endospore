@@ -30,6 +30,10 @@ type simBinding struct {
 	Label      string // owner-set display name (shown at the gate)
 	Visibility string // "open" | "notify" | "private"
 	Owners     []bindingOwner
+	// RelayOff is the SIM's gate switch for the call relay (NWP-20261214-03, docs/call-relay.md 6.2a): false, the zero
+	// value, is ON, so a SIM bound for the first time and every line written before the switch existed read on. Written
+	// as a sixth field "norelay" only when off (serializeLine); set by SET-SIM-RELAY (setSimRelay); removed with the line.
+	RelayOff bool
 }
 
 func normVisibility(v string) string {
@@ -43,7 +47,7 @@ func normVisibility(v string) string {
 	}
 }
 
-// serialize: one line per SIM -- sub_id|iccid|label_b64|visibility|ref1:pub1,ref2:pub2 . The delimiters | : ,
+// serialize: one line per SIM -- sub_id|iccid|label_b64|visibility|ref1:pub1,ref2:pub2[|norelay] . The delimiters | : ,
 // are absent from hex (ref) and base64 (pub, label_b64) alphabets, so they never collide. SIMs with no owners
 // are dropped (a binding with nobody to deliver to is meaningless).
 func serializeBindings(bs []simBinding) string {
@@ -72,9 +76,16 @@ func serializeLine(b simBinding) string {
 	if len(parts) == 0 {
 		return ""
 	}
-	return strconv.Itoa(b.SubID) + "|" + b.ICCID + "|" + base64.StdEncoding.EncodeToString([]byte(b.Label)) + "|" +
+	line := strconv.Itoa(b.SubID) + "|" + b.ICCID + "|" + base64.StdEncoding.EncodeToString([]byte(b.Label)) + "|" +
 		normVisibility(b.Visibility) + "|" + strings.Join(parts, ",")
+	if b.RelayOff { // NWP-20261214-03: an ON line stays the five fields it always was, byte for byte
+		line += "|" + relayOffField
+	}
+	return line
 }
+
+// relayOffField is the sixth field of a SIM line whose call-relay gate switch is off (NWP-20261214-03).
+const relayOffField = "norelay"
 
 // parseBindings is the lines of s that read back byte for byte, in file order. NWP-20260930-04: a line that does not
 // is left out here and kept as damaged by parseBindingsText (bindings_check.go), for the readers that must not read
@@ -191,9 +202,10 @@ func setBindingOwner(subID int, iccid, label, visibility, profileRef, telPub str
 		}
 	}
 	if target == nil {
-		bs = append(bs, simBinding{ICCID: iccid})
+		bs = append(bs, simBinding{ICCID: iccid}) // a SIM bound for the first time: its relay switch is on
 		target = &bs[len(bs)-1]
 	}
+	// NWP-20261214-03: a re-bind or a new co-owner keeps the SIM's relay switch (target.RelayOff) as it is.
 	target.SubID = subID
 	target.Label = label
 	target.Visibility = normVisibility(visibility)
@@ -233,6 +245,72 @@ func damagedOnlyTag(prev map[string]map[string]bool, damaged []string, iccid str
 		}
 	}
 	return nil
+}
+
+// setSimRelay is SET-SIM-RELAY (NWP-20261214-03, docs/call-relay.md 6.2a): it turns the call-relay gate switch of one
+// bound SIM on or off, matched by normICCID, so a padded ICCID and an unpadded one are one SIM. "ERR damaged" for an
+// unreadable file, or when no good line names the SIM and a damaged line does; "NOTFOUND" when no line names it;
+// "OK UNCHANGED" when the switch is already so; nothing is written for any of those. Else "OK" after the write, or
+// "ERR io". The owners do not change, so no link change is recorded, and the pairing records are not touched: the gate
+// switch off only stops phone A sending rings for the SIM. Caller holds telMu, and has checked the request with
+// simRelayRefusal. The log line names the outcome class only, never the ICCID or the label.
+func setSimRelay(iccid string, on bool) string {
+	reply := setSimRelayReply(iccid, on)
+	fmt.Fprintf(os.Stderr, "[logind] SET-SIM-RELAY: %s\n", strings.TrimSuffix(reply, "\n"))
+	return reply
+}
+
+func setSimRelayReply(iccid string, on bool) string {
+	st := readBindingsState()
+	if st.unreadable {
+		return "ERR damaged\n"
+	}
+	want := normICCID(iccid)
+	var target *simBinding
+	for i := range st.lines {
+		if normICCID(st.lines[i].ICCID) == want {
+			target = &st.lines[i]
+			break
+		}
+	}
+	if target == nil {
+		for _, row := range st.damaged {
+			if damagedLineICCID(row) == want {
+				return "ERR damaged\n"
+			}
+		}
+		return "NOTFOUND\n"
+	}
+	if target.RelayOff == !on {
+		return "OK UNCHANGED\n"
+	}
+	target.RelayOff = !on
+	if err := writeBindingsMarked(st.lines, st.damaged, marksAfter(st)); err != nil {
+		return bindingsWriteFailed(err)
+	}
+	return "OK\n"
+}
+
+// simRelayRefusal is SET-SIM-RELAY's refusal of a malformed request, given before the file is read: "ERR\n" for an
+// ICCID that normalises to nothing or holds '|', a CR or a LF, or a flag other than "0" or "1", else "".
+func simRelayRefusal(iccid, flag string) string {
+	if !mineICCIDStorable(iccid) || (flag != "0" && flag != "1") {
+		return "ERR\n"
+	}
+	return ""
+}
+
+// relayOffReply is GET-BINDINGS' relay-switch lines from the state it already read (NWP-20261214-03): one
+// "RELAY-OFF <iccid>" per good line whose call-relay gate switch is off, in file order. Like the marks it holds no '|',
+// so the chooser's two GET-BINDINGS parsers (bindingSummaries, BindingMarks.parse) skip it.
+func relayOffReply(st bindingsState) string {
+	out := ""
+	for _, b := range st.lines {
+		if b.RelayOff {
+			out += "RELAY-OFF " + b.ICCID + "\n"
+		}
+	}
+	return out
 }
 
 // removeBindingOwner drops one owner from a SIM, or the whole SIM if profileRef == "", and returns how many SIM

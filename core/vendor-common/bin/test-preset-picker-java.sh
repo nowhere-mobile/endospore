@@ -11,14 +11,17 @@
 # of settings a pick changes before the preview (2026-11-03). PresetPicker is pure
 # java.util and is compiled here with ProfilePresets, WipeChoice, WipeOnSave, SettingsText, ProfileActivity.prefValueIn
 # (lifted by signature) and its cases. Source pins (comments stripped) hold what the cases cannot:
-#   P1 the throwaway branch of showPreferences has no Preset row;  P2 no branch of showPreferences has it;
+#   P1 showSettings (every session's rows) has no Preset row;  P2 nor have its three pages or showPreferences;
 #   P3 each hand-change write path calls presetGuard before its writer;
 #   P4 the picker never writes netloc=, geocoder= or a tie (SE-TIE / SE-UNTIE), and never calls presetGuard;
 #   P5 applyPreset sends the live prefs to the gate;
 #   P6 PresetPicker's file names and defaults equal ProfileActivity's;  P7 its screen-value lists equal the ternaries;
 #   P8 presetGuard only switches on PresetPicker.guardAction, and its WRITE_ONLY arm saves no Custom;
 #   P9 showConfirm adds the Privacy level card once, only under PresetPicker.cardShown(local, offline), after the
-#      Update card and before the menu, built from its own views (no sectionCard);
+#      Update card and before the menu, built from its own views (no sectionCard), the shown level beside the scale
+#      and the whole card the dropdown's door (NWP-20261213-02); (Superseded by NWP-20261122-22: "before the menu" --
+#      the Session tab has no menu card; the card is the last part added before showConfirm's ScrollView, and
+#      test-profile-home-fit-java.sh / test-settings-tab-java.sh pin that the menu card is gone.)
 #   P10 showPresetPicker shows PresetSheet.picker over dropdownNames and goes to pickPreset;
 #   P11 pickPreset shows PresetSheet.count before it opens showPresetPreview;
 #   P12 applyPreset returns to Profile home (showConfirm), never to Preferences;
@@ -113,16 +116,20 @@ pins() {
   paf=$(mktemp -p "$W") || return 1
   printf '%s\n' "$pa" > "$paf"
 
-  # P1 / P2: no branch of Preferences has a Preset row (NWP-20261126-09: it is the card on Profile home).
-  b=$(meth "$paf" showPreferences)
-  [ -n "$b" ] || { echo "  FAIL  P1 showPreferences( not found" >&2; return 1; }
-  tw=$(printf '%s\n' "$b" | awk '/if \("LOCAL"\.equals\(sessionType\) && !offlineSession\) \{/ { f = 1 } f { print } f && /return;/ { exit }')
-  [ -n "$tw" ] || { echo "  FAIL  P1 showPreferences has no throwaway branch" >&2; bad=1; }
-  if has "$tw" "Preset" || has "$tw" "showPresetPicker"; then
-    echo "  FAIL  P1 the throwaway branch of showPreferences offers a Preset row" >&2; bad=1
-  fi
+  # P1 / P2: Settings has no Preset row (NWP-20261126-09: it is the card on Profile home). NWP-20261213-06: Preferences
+  # is a group of Settings, so P1 reads showSettings (every session's rows, the throwaway's included) and P2 its three
+  # pages; showPreferences only delegates.
+  b=$(meth "$paf" showSettings)
+  [ -n "$b" ] || { echo "  FAIL  P1 showSettings( not found" >&2; return 1; }
   for k in "showPresetPicker" "presetShown(" "Preset"; do
-    has "$b" "$k" && { echo "  FAIL  P2 showPreferences holds $k (the Preset row left Preferences)" >&2; bad=1; }
+    has "$b" "$k" && { echo "  FAIL  P1 showSettings holds $k (the Preset row left Preferences)" >&2; bad=1; }
+  done
+  for m in showPassKeyPin showStandbyWipe showNetPrefs showPreferences; do
+    b=$(meth "$paf" "$m")
+    [ -n "$b" ] || { echo "  FAIL  P2 $m( not found" >&2; bad=1; continue; }
+    for k in "showPresetPicker" "presetShown(" "Preset"; do
+      has "$b" "$k" && { echo "  FAIL  P2 $m holds $k (the Preset row left Preferences)" >&2; bad=1; }
+    done
   done
 
   # P3: each hand-change write path calls the guard before its writer.
@@ -203,18 +210,19 @@ pins() {
   has "$arm" "write.run();" || { echo "  FAIL  P8 presetGuard's WRITE_ONLY arm does not write" >&2; bad=1; }
   has "$arm" "presetSaveCustom(" && { echo "  FAIL  P8 presetGuard's WRITE_ONLY arm saves a Custom" >&2; bad=1; }
 
-  # P9: the card on Profile home, guarded, once, between the Update card and the menu.
+  # P9: the card on Profile home, guarded, once, between the Update card and the ScrollView that shows ll
+  # (NWP-20261122-22: there is no menu card after it any more).
   b=$(meth "$paf" showConfirm)
   k='if (PresetPicker.cardShown(local, offline)) addPrivacyLevelCard(ll);'
-  g=$(first_line "$b" "$k"); w=$(first_line "$b" "addUpdateCard(ll"); v=$(first_line "$b" "sectionCard(ll, null,")
+  g=$(first_line "$b" "$k"); w=$(first_line "$b" "addUpdateCard(ll"); v=$(first_line "$b" "sc.addView(ll);")
   if [ -z "$g" ] || [ -z "$w" ] || [ -z "$v" ] || [ "$g" -lt "$w" ] || [ "$g" -gt "$v" ] || [ "$(count "$b" "$k")" -ne 1 ] \
      || [ "$(count "$b" "addPrivacyLevelCard(")" -ne 1 ]; then
-    echo "  FAIL  P9 showConfirm does not add the card once, under PresetPicker.cardShown(local, offline), after the Update card and before the menu" >&2; bad=1
+    echo "  FAIL  P9 showConfirm does not add the card once, under PresetPicker.cardShown(local, offline), after the Update card and before ll is shown" >&2; bad=1
   fi
   [ "$(count "$pa" "addPrivacyLevelCard(")" -eq 2 ] \
     || { echo "  FAIL  P9 addPrivacyLevelCard is not declared once and called once (from showConfirm)" >&2; bad=1; }
   b=$(meth "$paf" addPrivacyLevelCard)
-  for k in "PresetPicker.CARD_TITLE" "PresetPicker.scalePos(shown)" "PresetPicker.SCALE.size()" "PresetPicker.rowOf(shown)" "showPresetPicker()"; do
+  for k in "PresetPicker.CARD_TITLE" "PresetPicker.scalePos(shown)" "PresetPicker.SCALE.size()" 'pick.setText(shown + " ▾");' "card.setOnClickListener(v -> showPresetPicker());"; do
     has "$b" "$k" || { echo "  FAIL  P9 addPrivacyLevelCard does not use $k" >&2; bad=1; }
   done
   has "$b" "sectionCard(" && { echo "  FAIL  P9 addPrivacyLevelCard calls sectionCard (build the card from its own views)" >&2; bad=1; }
@@ -302,7 +310,8 @@ mut "M1 Standard's location line is on"          class 's/(m\.put\(ProfilePreset
 mut "M2 Hardened has no tie line"                class 's/(m\.put\(ProfilePresets\.HARDENED, Arrays\.asList\()TIE_YES, /$1/' || fails=$((fails+1))
 mut "M3 current defaults idle to 5"              class 's/static final String IDLE_DEFAULT = "15";/static final String IDLE_DEFAULT = "5";/' || fails=$((fails+1))
 mut "M4 the reclaim save runs without the guard" pa    's/presetGuard\(PresetPicker\.change\("reclaim", Long\.toString\(opts\[which\]\)\), \(\) -> \{(.*?)\}, null\);/{$1}/s' || fails=$((fails+1))
-mut "M5 the Preset row left in the stored branch" pa  's/(\n *)(if \(MobileData\.offered\(sessionType, offlineSession\)\) \{)/$1rows.add(0, "Preset: " + presetShown());$1acts.add(0, () -> showPresetPicker());$1$2/' || fails=$((fails+1))
+mut "M5 a Preset row on the Mobile data, hotspot, location page" pa  's/(\n *)(if \(MobileData\.offered\(sessionType, offlineSession\)\) \{)/$1rows.add(0, "Preset: " + presetShown());$1acts.add(0, () -> showPresetPicker());$1$2/' || fails=$((fails+1))
+mut "M5b a Preset row in Settings" pa  's/(\n *)(if \(SettingsRows\.timeZone\(st, offline, hasName\)\) \{)/$1labels.add("Preset: " + presetShown());$1actions.add(() -> showPresetPicker());$1$2/' || fails=$((fails+1))
 mut "M6 plan writes unchanged rows"              class 's/if \(to == null \|\| to\.equals\(current\.get\(r\.key\)\)\) continue;/if (to == null) continue;/' || fails=$((fails+1))
 mut "M7 current ignores wipesaved"               class 's/prefValue\(prefsText, WipeOnSave\.PREF\)/""/' || fails=$((fails+1))
 mut "M8 applyPreset writes netloc"               pa    's/(\n *)(boolean prefs = false;)/$1setPref(PREF_NETLOC, "1");$1$2/' || fails=$((fails+1))
@@ -324,4 +333,5 @@ mut "M23 Apply returns to Preferences"           pa    's/(private void applyPre
 mut "M24 the dropdown always lists Custom"       class 's/if \(savedCustom\) c\.add\(ProfilePresets\.CUSTOM\);/c.add(ProfilePresets.CUSTOM);/' || fails=$((fails+1))
 mut "M25 a preview link line changed"            pa    's/boolean offered = tie \? !"LOCAL"\.equals\(sessionType\)/boolean offered = tie ? true/' || fails=$((fails+1))
 mut "M26 Unshielded says every new app is Auto"  class 's/new store apps start on Auto, others On-demand/new apps start on Auto/' || fails=$((fails+1))
-[ "$fails" -eq 0 ] && echo "== all 26 mutations convicted" || { echo "== $fails mutation(s) not convicted"; exit 1; }
+mut "M27 the card added after ll is shown"       pa    's/\n *if \(PresetPicker\.cardShown\(local, offline\)\) addPrivacyLevelCard\(ll\);(.*?\n( *)sc\.addView\(ll\);)/$1\n$2if (PresetPicker.cardShown(local, offline)) addPrivacyLevelCard(ll);/s' || fails=$((fails+1))
+[ "$fails" -eq 0 ] && echo "== all 27 mutations convicted" || { echo "== $fails mutation(s) not convicted"; exit 1; }

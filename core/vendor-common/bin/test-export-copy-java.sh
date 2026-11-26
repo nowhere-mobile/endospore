@@ -42,10 +42,11 @@ check() {
   local ec=$1 pa=$2 mg=$3 out rc src line
   JAVAC=$JAVAC JAVA=$JAVA bash "$ROOT/core/chooser/tests/export-copy/run.sh" "$ec" || return 1
   src=$(cat "$pa")
-  # (s1) the line after the Export a copy button adds a view holding ExportCopy.UNDER_BUTTON
+  # (s1) a view holding ExportCopy.UNDER_BUTTON follows the Export a copy button. NWP-20261213-05: the button
+  # shares a row with Restore a snapshot on the Data screen, so the note follows that row, within 8 lines.
   line=$(grep -n 'secondaryButton("Export a copy"' <<<"$src" | head -1 | cut -d: -f1)
   [ -n "$line" ] || { echo "FAIL s1: no Export a copy button"; return 1; }
-  out=$(sed -n "$((line+1)),$((line+4))p" <<<"$src")
+  out=$(sed -n "$((line+1)),$((line+8))p" <<<"$src")
   case "$out" in *ExportCopy.UNDER_BUTTON*) ;; *) echo "FAIL s1: no view holding ExportCopy.UNDER_BUTTON under the button"; return 1 ;; esac
   # (s2) startExport's success line calls ExportCopy.doneText
   case "$src" in *"st.setText(ExportCopy.doneText("*) ;; *) echo "FAIL s2: the success line does not call ExportCopy.doneText"; return 1 ;; esac

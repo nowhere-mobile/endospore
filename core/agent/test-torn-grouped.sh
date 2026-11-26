@@ -35,7 +35,7 @@ PY
   else echo "  SURVIVED  $1"; fails=$((fails+1)); fi
   cp "$W/$SEAL.orig" "$SEAL"
 }
-mut "G1 writeEntriesTar calls writeTarEntry again" "$SEAL" 'writeGroupedEntryChecked\(tw, e.path, e.info, e.rel\)\n' 'writeTarEntryChecked(tw, e.path, e.info, e.rel)
+mut "G1 grouped entry skips its whole-read check" "$SEAL" 'writeGroupedEntrySummed\(tw, e.path, e.info, e.rel, key\)' 'writeTarEntrySummed(tw, e.path, e.info, e.rel, key)
 '
 mut "G2 the post-read whole-check is always true" "$SEAL" 'whole := int64\(len\(buf\)\) == info.Size\(\)[^\n]*\n' 'whole := true
 '
@@ -45,7 +45,7 @@ mut "G4 the second read loops until whole" "$SEAL" 'buf, fi, ok, err = read\(\)\
 		for ok && err == nil && (int64(len(buf)) != fi.Size() || !fi.ModTime().Equal(first.ModTime())) {
 			first = fi
 			if _, err = f.Seek(0, io.SeekStart); err != nil {
-				return false, err
+				return false, es, err
 			}
 			buf, fi, ok, err = read()
 		}

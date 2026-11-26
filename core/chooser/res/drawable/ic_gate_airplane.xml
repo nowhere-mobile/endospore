@@ -1,0 +1,12 @@
+<!-- The B3 redesign (docs/product-decisions.md 2026-11-20): a white stroke, no fill; the caller tints it. NWP-20261211-15: the Airplane mode row of Gate settings; a plane seen from above, nose up. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <path android:strokeColor="#FFFFFFFF"
+        android:strokeWidth="1.8"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M12,2.5c0.8,0 1.5,0.9 1.5,2v5l7,4.5v2l-7,-2.2v4.2l2,1.5v1.5l-3.5,-1l-3.5,1v-1.5l2,-1.5v-4.2l-7,2.2v-2l7,-4.5v-5c0,-1.1 0.7,-2 1.5,-2z" />
+</vector>

@@ -24,13 +24,22 @@
 #     runs the same number of times whatever the bundle count, and `basename` never runs;
 #   - the single-package keystore_register call (odrestore, the tap: no batch argument) still runs its own
 #     restorecon, chown and chmod of the import dir and of the staged file, twice each, as before.
+#   - NWP-20261211-09, the grant maps only the bundles it stages (a planted 3-row KS_MAP, pm listing 40 packages):
+#     K1 the real arm with no bundle runs pm -U 0 times, leaves KS_MAP byte-identical, logs the `no restored bundle`
+#     line once and one TIMING grant-keystore, and completes (OK); K2 with 2 bundles KS_MAP is the 3 planted rows plus
+#     exactly those 2, both are staged as <ns>.keys and gone from keystore-in, pm -U ran once, and the grant summary
+#     counts 2 rows added (K2b: 0 when both rows were already there); K3 keystore_register_all with no argument maps all
+#     40 listed packages plus the 3 planted rows, with today's summary line; K4 (source) appcode_seal's call takes no
+#     argument and the grant arm's is `keystore_register_all grant`.
 # The arm, keystore_register_all, keystore_register and ks_in_dir are extracted from nowhere_roamd.sh BY ANCHOR,
 # never copied; every other helper the arm calls is a no-op stub. restorecon, chown, chmod, mv, date and basename are
 # stubs that log each call (mv still moves).
 #
 # Mutants: M1-M5 above the bounded cost; m1 the per-file restorecon back inside the loop; m2 the one restorecon over
 # the staged files dropped; m3 the import dir prepared per bundle again; m4 batch mode leaks into the single-package
-# call. A mutated copy that any shell refuses as a syntax error is a mutant FAILURE, never a conviction.
+# call; k1 the grant arm's call loses `grant` (K1, K2, K4); k2 the no-bundle return removed (K1); k3 the whole-listing
+# merge skipped in both modes (K3); k4 appcode_seal passes `grant` (K4); k5 grant mode skips the bundle loop (K2). A
+# mutated copy that any shell refuses as a syntax error is a mutant FAILURE, never a conviction.
 #
 #   bash test-grant-keystore-sweep.sh            # the cases
 #   bash test-grant-keystore-sweep.sh --mutate   # ... plus mutants that must each CONVICT the suite under every shell
@@ -190,6 +199,84 @@ suite() {
   [ "$(cnt "$T/co")" = 2 ] && [ "$(cnt "$T/cm")" = 2 ] && ok "single-package call: chown and chmod ran twice each" \
     || no "single-package call: chown ran $(cnt "$T/co"), chmod $(cnt "$T/cm") time(s), want 2 each"
 
+  # ---- NWP-20261211-09: the grant maps only the bundles it stages; every other caller sweeps whole ----
+  # kprep <dir> [<body> <last line>] -> prep, plus a planted 3-row KS_MAP (namespaces pm does not list) and a 40-package
+  # listing com.ex.k1 .. com.ex.k40, uid 1010200+k.
+  kprep() {
+    local d="$1" i=1
+    prep "$@"
+    printf '%s\n' '1010901 com.ex.planted1' '1010902 com.ex.planted2' '1010903 com.ex.planted3' > "$d/data/nowhere/keystore-map"
+    cp "$d/data/nowhere/keystore-map" "$d/map0"
+    : > "$d/pmfix"
+    while [ "$i" -le 40 ]; do printf 'package:com.ex.k%d uid:%d\n' "$i" $((1010200+i)) >> "$d/pmfix"; i=$((i+1)); done
+  }
+
+  # K1: the real arm, no bundle in keystore-in/<uid>.
+  T=$(mktemp -d -p "$W") || return 2
+  kprep "$T"
+  "$sh_" "$T/run.sh" >/dev/null 2>&1
+  n=$(grep -c -- '-U' "$T/pmlog" 2>/dev/null); n=${n:-0}
+  [ "$n" = 0 ] && ok "K1 no bundle: pm -U ran 0 times" || no "K1 no bundle: pm -U ran $n time(s), want 0"
+  cmp -s "$T/map0" "$T/data/nowhere/keystore-map" && ok "K1 no bundle: KS_MAP is byte-identical" \
+    || no "K1 no bundle: KS_MAP changed ($(grep -c . "$T/data/nowhere/keystore-map" 2>/dev/null) row(s))"
+  n=$(grep -cxF '[roamd] keystore sweep (grant): no restored bundle -> no listing, map unchanged (NWP-20261211-09)' "$T/log" 2>/dev/null)
+  [ "$n" = 1 ] && ok "K1 no bundle: the 'no restored bundle' line, once" || no "K1 no bundle: ${n:-0} 'no restored bundle' line(s), want 1"
+  n=$(grep -c '^\[roamd\] TIMING grant-keystore ' "$T/log" 2>/dev/null)
+  [ "$n" = 1 ] && ok "K1 no bundle: one TIMING grant-keystore line" || no "K1 no bundle: ${n:-0} TIMING grant-keystore line(s), want 1"
+  [ "$(cat "$T/res" 2>/dev/null)" = OK ] && ok "K1 no bundle: the arm completed (OK)" || no "K1 no bundle: res='$(cat "$T/res" 2>/dev/null)'"
+
+  # K2: the real arm, 2 bundles whose packages are among the 40 listed.
+  T=$(mktemp -d -p "$W") || return 2
+  kprep "$T"
+  run="$T/data/misc/keystore/nowhere-import"
+  printf 'k7-keys\n'  > "$T/data/nowhere/keystore-in/10/com.ex.k7.keys"
+  printf 'k23-keys\n' > "$T/data/nowhere/keystore-in/10/com.ex.k23.keys"
+  "$sh_" "$T/run.sh" >/dev/null 2>&1
+  { cat "$T/map0"; printf '%s\n' '1010207 com.ex.k7' '1010223 com.ex.k23'; } | sort > "$T/want"
+  [ "$(sort "$T/data/nowhere/keystore-map" 2>/dev/null)" = "$(cat "$T/want")" ] \
+    && ok "K2 two bundles: KS_MAP is the 3 planted rows plus exactly the 2 bundles' rows" \
+    || no "K2 two bundles: KS_MAP holds $(grep -c . "$T/data/nowhere/keystore-map" 2>/dev/null) row(s), want those 5"
+  [ "$(cat "$run/1010207.keys" 2>/dev/null)" = k7-keys ] && [ "$(cat "$run/1010223.keys" 2>/dev/null)" = k23-keys ] \
+    && [ ! -e "$T/data/nowhere/keystore-in/10/com.ex.k7.keys" ] && [ ! -e "$T/data/nowhere/keystore-in/10/com.ex.k23.keys" ] \
+    && ok "K2 two bundles: both staged as <ns>.keys and gone from keystore-in" \
+    || no "K2 two bundles: not staged: import dir holds '$(ls "$run" 2>/dev/null | tr '\n' ' ')'"
+  n=$(grep -c -- '-U' "$T/pmlog" 2>/dev/null); n=${n:-0}
+  [ "$n" = 1 ] && ok "K2 two bundles: pm -U ran once" || no "K2 two bundles: pm -U ran $n time(s), want 1"
+  n=$(grep -cxF '[roamd] keystore sweep (grant) registered 2 restored package(s) (0 unresolvable), 2 bundle(s) staged (NWP-20261211-09)' "$T/log" 2>/dev/null)
+  [ "$n" = 1 ] && ok "K2 two bundles: the grant summary counts 2 rows added, 2 staged" \
+    || no "K2 two bundles: no grant summary 'registered 2 ... 2 bundle(s) staged' (log: $(grep 'keystore sweep' "$T/log" | tr '\n' ' '))"
+
+  # K2b: the same, with both namespaces already mapped: the rows added are 0, the bundles still staged.
+  T=$(mktemp -d -p "$W") || return 2
+  kprep "$T"
+  printf '%s\n' '1010207 com.ex.k7' '1010223 com.ex.k23' >> "$T/data/nowhere/keystore-map"
+  printf 'k7-keys\n'  > "$T/data/nowhere/keystore-in/10/com.ex.k7.keys"
+  printf 'k23-keys\n' > "$T/data/nowhere/keystore-in/10/com.ex.k23.keys"
+  "$sh_" "$T/run.sh" >/dev/null 2>&1
+  n=$(grep -cxF '[roamd] keystore sweep (grant) registered 0 restored package(s) (0 unresolvable), 2 bundle(s) staged (NWP-20261211-09)' "$T/log" 2>/dev/null)
+  [ "$n" = 1 ] && [ "$(grep -c . "$T/data/nowhere/keystore-map")" = 5 ] \
+    && ok "K2b rows already mapped: the summary counts 0 rows added, 2 staged; KS_MAP keeps 5 rows" \
+    || no "K2b rows already mapped: summary or map wrong (log: $(grep 'keystore sweep' "$T/log" | tr '\n' ' '))"
+
+  # K3: keystore_register_all with no argument (appcode_seal, every `out`), the same listing: today's whole sweep.
+  T=$(mktemp -d -p "$W") || return 2
+  kprep "$T" "$body1" 'keystore_register_all'
+  "$sh_" "$T/run.sh" >/dev/null 2>&1
+  { cat "$T/map0"; sed -n 's/^package:\([^ ]*\) uid:\([0-9]*\)$/\2 \1/p' "$T/pmfix"; } | sort > "$T/want"
+  [ "$(sort "$T/data/nowhere/keystore-map" 2>/dev/null)" = "$(cat "$T/want")" ] \
+    && ok "K3 no argument: KS_MAP holds all 40 listed rows plus the 3 planted ones" \
+    || no "K3 no argument: KS_MAP holds $(grep -c . "$T/data/nowhere/keystore-map" 2>/dev/null) row(s), want 43"
+  n=$(grep -c '^\[roamd\] keystore sweep registered 43 package(s) before teardown (0 unresolvable), 0 bundle(s) staged ' "$T/log" 2>/dev/null)
+  [ "$n" = 1 ] && ok "K3 no argument: today's summary line, 43 package(s)" || no "K3 no argument: no 'keystore sweep registered 43 package(s) before teardown' line"
+
+  # K4 (source): appcode_seal calls the whole sweep; the grant arm calls grant mode.
+  n=$(sed -n '/^appcode_seal() {$/,/^}$/p' "$f" | grep 'keystore_register_all')
+  [ "$n" = '  keystore_register_all' ] && ok "K4 appcode_seal's call line takes no argument" \
+    || no "K4 appcode_seal's call line is '$n', want '  keystore_register_all'"
+  n=$(sed -n '/^  grant)$/,/^    ;;$/p' "$f" | grep 'keystore_register_all')
+  [ "$n" = '    _tt=$(_ms); keystore_register_all grant; _tlog grant-keystore "$_tt"' ] \
+    && ok "K4 the grant arm's call line is 'keystore_register_all grant'" || no "K4 the grant arm's call line is '$n'"
+
   rm -f "$body" "$body1"
   [ -n "$quiet" ] || printf '  [%s] (%d ok, %d failed)\n' "$sh_" "$p" "$x"
   [ "$x" = 0 ]
@@ -209,7 +296,7 @@ done
 
 echo; echo "== mutants (each MUST be convicted under every shell) =="
 MRC=0
-CALL='^    _tt=\$(_ms); keystore_register_all; _tlog grant-keystore "\$_tt"$'
+CALL='^    _tt=\$(_ms); keystore_register_all grant; _tlog grant-keystore "\$_tt"$'
 mutant() {  # $1 label, then sed arguments
   local m mb s_ label="$1"; shift
   m=$(mktemp -p "$W") || { MRC=1; return; }
@@ -247,5 +334,15 @@ mutant "m3 the import dir is prepared per bundle again (keystore_register's batc
   -e 's#^\( *\)if \[ "\$_kb" != batch \]; then *\# NWP-20261119-08: the sweep prepares the dir in batch mode$#\1if :; then#'
 mutant "m4 batch mode leaks into the single-package call" \
   -e 's#^\( *\)local _kb="\${3:-}"#\1local _kb=batch#'
+mutant "k1 the grant arm's call loses 'grant' (K1: pm ran; K2: 43 rows; K4)" \
+  -e 's#^    _tt=\$(_ms); keystore_register_all grant; #    _tt=$(_ms); keystore_register_all; #'
+mutant "k2 the no-bundle return is removed (K1: pm ran, the map changed)" \
+  -e '/no restored bundle -> no listing, map unchanged/{n;/^      return 0$/d;}'
+mutant "k3 the whole-listing merge is skipped in both modes (K3: 3 rows, want 43)" \
+  -e 's#^  if \[ "\$_kmode" != grant \]; then$#  if false; then#'
+mutant "k4 appcode_seal passes 'grant' (K4: appcode_seal's call line)" \
+  -e '/^appcode_seal() {$/,/^}$/s#^  keystore_register_all$#  keystore_register_all grant#'
+mutant "k5 grant mode skips the bundle loop (K2: nothing staged, 3 rows)" \
+  -e 's#^  if _kad=\$(ks_in_dir) && \[ -d "\$_kad" \]; then$#  if [ "$_kmode" != grant ] \&\& _kad=$(ks_in_dir) \&\& [ -d "$_kad" ]; then#'
 echo; [ "$MRC" = 0 ] && echo "all mutants convicted" || echo "SOME MUTANTS NOT CONVICTED"
 exit $MRC

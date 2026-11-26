@@ -12,36 +12,94 @@
 # precedence de, sys, media, apps, keys. A regression here is silent on a device: a lane that runs serially again costs the
 # sign-in its time back; a lane before the vault lands restores for a profile the gate never admitted; a lane writing the
 # foreground's progress file makes the bar jump between labels; a status read as 0 lands a sign-in whose scope failed.
+# NWP-20261211-04 (cause 8): lanes M (#media) and K (#keys) now start BESIDE the vault restore, in in_lanes_early, the first
+# term of its elif, so the NEEDKEY and could-not-tell arms start none; the vault gets the rest of the budget (12 of 24)
+# while they run. Lane A (#apps code), #de and #sys still start once it landed: #de reads the keep list the vault writes,
+# #sys writes the CE user dir, and lane A rewrites user 0's shared .appcode, which a sign-in that does not land must leave
+# alone. A vault that fails stops M and K (a stop file, then TERM to each pid file's children and the pid) and removes
+# what they staged before the BLANK. A regression is silent too: a lane that waits for the vault again costs the sign-in
+# its time back; a lane A that starts early removes the shared .appcode for a profile the gate never admitted; a failure
+# arm that waits for the downloads holds a damaged vault's BLANK for minutes.
+# (Superseded by NWP-20261122-21: "the vault gets the rest of the budget (12 of 24) while they run" and "#de and #sys
+# still start once it landed: #de reads the keep list the vault writes, #sys writes the CE user dir" -- the vault keeps
+# the whole budget, and #de (lane D) and #sys (lane S) start beside it in in_lanes_early. Lane D's restore waits only for
+# the vault's keep-ready signal before it reads the keep list (NOWHERE_KEEP_WAIT; the vault names the file in
+# NOWHERE_KEEP_READY and the arm creates it again at the vault's landing). Lane S writes only acct-hold-<uid>
+# (acct_fetch); acct_restore still runs after the CE barrier and reads lane S's status instead of restoring. A vault that
+# fails stops D and S too and removes acct-hold-<uid>. Each reown is told `owned` when the restore that wrote its dir left
+# its owned marker. A regression is silent: a lane D that reads the keep list before the vault wrote it fetches every
+# parked app's DE data; a status read wrong lands a sign-in whose #de or #sys could not reach the store; a failure arm
+# that leaves the hold leaves the profile's account rows in cleartext.)
 #
 # The arm is EXTRACTED by anchor, never copied, and re-rooted to a temp tree, with the REAL qn, in_scope_tokens,
-# ks_in_dir, acct_restore, keystore_fetch, restore_media_tail and _restore_tail_prog (so the tail's "finishing" lines
-# are real). $AGENT is an executable stub, so every agent restore is a real process and
-# sees its real environment. Per store ref it appends `start <scope> <ms> W=<NOWHERE_DOWNLOAD_WORKERS> P=<NOWHERE_PROGRESS>`
+# ks_in_dir, acct_restore, acct_fetch, keystore_fetch, in_lanes_early, restore_media_tail and _restore_tail_prog (so the
+# tail's "finishing" lines are real). A roamd without in_lanes_early (origin/main before NWP-20261211-04) gets an empty one,
+# and one without acct_fetch (before NWP-20261122-21) none, so its cases fail on their assertions, never on extraction.
+# $AGENT is an executable stub, so every agent restore is a real
+# process and sees its real environment. Per store ref it appends `start <scope> <ms> W=<NOWHERE_DOWNLOAD_WORKERS> P=<NOWHERE_PROGRESS>`
 # and later `end <scope> <ms>` to one event file, writes a progress line `<phase> <n> 2 <scope>`, sleeps and exits per case.
+# THE KEEP-LIST HANDOFF, as the agent does it: after a first pass (SL1_<scope> seconds) a restore whose command names
+# NOWHERE_KEEP_READY creates that file and records `keepready <scope> <ms>` (unless NOSIG_<scope> is set: a vault that
+# never ran the pass that signals); a restore whose command names NOWHERE_KEEP_WAIT then waits for that file (3 s at most,
+# `keepwait-timeout <scope>` when it ran out); the #de restore records `keepread de <ms>` when it reads the keep list. A
+# restore that ends 0 creates the NOWHERE_RESTORE_OWNED marker its command names (unless OWN0_<scope> is set).
+# It records `term <scope>` when it gets a TERM, and every pid it and its sleeps have, so each case kills what is left.
+# WAITF_<scope> names files under sim/ that it waits for (5 s at most) before it ends: the V cases use it to fail the
+# vault only once the lanes reached a known point. Every runner is bounded by `timeout 8`, so a failure arm that waits
+# for a download fails its 5 s check instead of stalling the suite.
 # The helpers the arm calls record `call <name>` in the same file, so the file is in real-time order. The arm's `sleep`
 # is 0.05 s, except in the L7 cases, where it is real and an INDEPENDENT reader samples the shared progress file (only
 # that file, never a lane's) every 500 ms, as the login daemon does. Cases run under every shell found among bash, sh,
 # dash and mksh (the device's /system/bin/sh), each in a CHILD of that shell, which records its identity.
-#   L1  all 0: the vault ends before any other start; the #media, #apps and #keys starts precede the #de end, and the #de
-#       start precedes their ends (they overlap); reown-de after the #de end; restore_media_tail after the #media end;
-#       OK 11; the IN line's tokens are origin/main's `(+de +media)`; one TIMING in-lanes line; no lane file left.
-#   L2  every concurrent call's W is 6 with no NOWHERE_DOWNLOAD_WORKERS and 2 with 8; the vault's is the whole budget
-#       (empty: the agent's own 24; 8 with 8); a lane's P ends in .<lane>, the foreground's is NOWHERE_PROGRESS.
+#   L1  all 0: the #media and #keys starts precede the vault's end, the #apps, #de and #sys starts follow it
+#       (NWP-20261211-04); the #media, #apps and #keys starts precede the #de end, and the #de start precedes their ends
+#       (they overlap); reown-de after the #de end; restore_media_tail after the #media end; OK 11; the IN line's tokens
+#       are origin/main's `(+de +media)`; one TIMING in-lanes line; no lane file left.
+#       (Superseded by NWP-20261122-21: "the #apps, #de and #sys starts follow it" -- the #apps start follows the vault's
+#       end, the #de and #sys starts precede it. Also: exactly one #sys restore (acct_restore does not fetch again), and
+#       the CE and DE reowns are each told `owned`: the vault and lane D left their owned markers.)
+#   L2  every concurrent call's W is 6 with no NOWHERE_DOWNLOAD_WORKERS and 2 with 8; the vault's is the rest while M and
+#       K run beside it (12; 4 with 8); a lane's P ends in .<lane>, the foreground's is NOWHERE_PROGRESS.
+#       (Superseded by NWP-20261122-21: "the vault's is the rest while M and K run beside it (12; 4 with 8)" -- the vault's
+#       W is the whole budget, 24 and 8; #de's P ends in .D and #sys's in .S, the vault's is NOWHERE_PROGRESS.)
+#   LD1 lane D (NWP-20261122-21): the vault signals keep-ready after a 0.5 s first pass and ends 0.5 s later: the #de
+#       start precedes the signal, the #de keep-list read follows it and precedes the vault's end; no keep wait ran out.
+#   LD2 the vault never signals: the #de keep-list read follows the vault's end (the arm's keep-ready at the landing), and
+#       no keep wait ran out.
+#   LS1 lane S (NWP-20261122-21): #sys 5: BLANK NET naming sys, from lane S's status; one #sys restore; no hold left.
+#   LO  neither the vault nor lane D leaves an owned marker: the CE and DE reowns run whole (not `owned`).
 #   L3  #de 5 and #apps 5: BLANK NET naming de; no .appcode, acct hold, .pre or lane dir left; no landing step; no rescan.
 #   L3b #de 5 and #apps 0: as L3, and lane A's restored set is removed by the BLANK NET arm.
 #   L4  #keys 5 only: BLANK NET naming keys.
 #   L5  #media 1: lands, `!media(rc=1)` as today, no rescan.     L5b no media dir: the media token is `-media`.
 #   L6  lane M dies before it writes its status: the missing status file reads as 1 (`!media(rc=1)`), never 0.
 #   L7  the labels the shared progress file shows to a 500 ms reader: the foreground's, then media, finishing (the real
-#       media tail), appcode, keys; each shows, and never an earlier one after a later one. Three timings: L7 the lanes
-#       still run when the foreground ends; L7b every lane ended before the foreground (RF-001: a lane that ended early
-#       flashed past unseen); L7c #media still runs while #apps and #keys have ended.
+#       media tail), appcode, keys; each shows, and never an earlier one after a later one. Timings: L7 the lanes still
+#       run when the foreground ends; L7c all three still run when it ends, #apps and #keys end while #media is relayed;
+#       L7d lane M is held (a test barrier, never production code) after its tail wrote "finishing" until the foreground
+#       ends, so the #media frame and the tail's frame are both waiting at the join. NWP-20261211-05 flipped L7b: every
+#       lane ended before the foreground, and NO lane label shows (the join does not relay or dwell on an ended lane);
+#       the bar never steps back.
+#   J1  every lane ends before the foreground (NWP-20261211-05, backlog cause 10): each lane's TIMING precedes the
+#       foreground's in-fg; the join relays no frame, and its one TIMING in-join is under 300 ms (the old dwell was 0.6 s
+#       per source, four sources).
 #   L8  the lane dir cannot be made (RF-002): no lane runs; a stale .appcode set and keystore-in/11.pre planted from a
 #       previous sign-in are both removed; the sign-in lands with `!media(rc=1)` and logs that no lane started.
+#   V1  the vault exits 1 while the #media and #keys stubs sleep 30 s: BLANK within 5 s; both stubs got TERM; no
+#       keystore-in/11.pre, lane dir or lane progress file left; a planted .appcode set survives untouched; no landing.
+#       (Superseded in part by NWP-20261122-21: the #de and #sys stubs sleep 30 s beside them and get TERM too, no
+#       acct-hold-11 is left, and only the #apps restore never starts: #de and #sys start beside the vault by design.)
+#   V2  the vault exits 5: BLANK NET within 5 s, the same stops and clean-up.
+#   V3  a key-enrolled profile signs in with no key (NEEDKEY): no restore starts at all.
+#   V4  the vault exits 1 before lane M wrote its pid (lane M is held between its first stop check and its agent): BLANK
+#       within 5 s and no agent left running (the lane's own check of the stop file after its pid write).
+#   V5  all 0: OK 11 and exactly one TIMING in-vault line.
+#   V6  the lane dir cannot be made and the vault exits 1: BLANK; a planted .appcode set survives; no keystore-in/11.pre.
 #
 #   bash test-in-scope-lanes.sh              # the cases
-#   bash test-in-scope-lanes.sh --mutate     # ... plus mutants of roamd that must each CONVICT under every shell
-#   bash test-in-scope-lanes.sh <old roamd>  # L1 fails against origin/main's serial arm
+#   bash test-in-scope-lanes.sh --mutate     # ... plus mutants of roamd that must each CONVICT under every shell, each
+#                                            # by its named assertion in its named case (only that case runs)
+#   bash test-in-scope-lanes.sh <old roamd>  # L1 and V1 fail against origin/main's arm (lanes after the vault)
 #
 # Pure logic -- no device. Exit 0 all pass, 1 a check failed, 2 the harness could not extract or run (never a pass).
 set -uo pipefail
@@ -86,11 +144,20 @@ nleft() { printf '%s\n' "$1" | sed -E 's/(^|[[:space:]])#.*$//' | sed 's#\$ROOT/
 # the lane's subshell, before exiting). Events go to sim/events, in real-time order.
 AGENT_SRC='#!/bin/sh
 R=$(dirname "$0")
-case "$1" in restore) ;; *) exit 1 ;; esac
+echo "$$" >> "$R/sim/pids"
+case "$1" in
+  restore) ;;
+  fido2-is-enrolled) . "$R/sim/case"; exit "${RC_fido2:-1}" ;;
+  *) exit 1 ;;
+esac
 case "$3" in *"#"*) sc=${3#*#} ;; *) sc=vault ;; esac
 . "$R/sim/case"
-eval "rc=\${RC_$sc:-0}; sl=\${SL_$sc:-0}; kl=\${KILL_$sc:-}"
+eval "rc=\${RC_$sc:-0}; sl=\${SL_$sc:-0}; kl=\${KILL_$sc:-}; wf=\${WAITF_$sc:-}; sl1=\${SL1_$sc:-0}; nosig=\${NOSIG_$sc:-}; own0=\${OWN0_$sc:-}"
 ms() { date +%s%3N; }
+_s=""
+trap "echo \"term \$sc\" >> \"\$R/sim/events\"; [ -z \"\$_s\" ] || kill \"\$_s\" 2>/dev/null; exit 143" TERM
+# nap <seconds>: a sleep a TERM interrupts at once (a trapped signal waits for a foreground child)
+nap() { sleep "$1" & _s=$!; echo "$_s" >> "$R/sim/pids"; wait "$_s"; }
 prog() {
   [ -n "${NOWHERE_PROGRESS:-}" ] || return 0
   printf "%s %s 2 %s\n" "${NOWHERE_PHASE:-data}" "$1" "$sc" > "$NOWHERE_PROGRESS.tmp" && mv -f "$NOWHERE_PROGRESS.tmp" "$NOWHERE_PROGRESS"
@@ -103,20 +170,41 @@ case "$sc" in
   sys) mkdir -p "$5/ce"; echo rows > "$5/ce/accounts_ce.db" ;;
   keys) : > "$5/x.keys" ;;
 esac
-sleep "$sl"
+: > "$R/sim/started.$sc"
+# THE KEEP-LIST HANDOFF (NWP-20261122-21): the first pass, the keep-ready signal, the keep wait, the keep-list read
+nap "$sl1"
+if [ -n "${NOWHERE_KEEP_READY:-}" ] && [ -z "$nosig" ]; then
+  : > "$NOWHERE_KEEP_READY"; echo "keepready $sc $(ms)" >> "$R/sim/events"
+fi
+if [ -n "${NOWHERE_KEEP_WAIT:-}" ]; then
+  n=0; while [ ! -e "$NOWHERE_KEEP_WAIT" ] && [ "$n" -lt 60 ]; do sleep 0.05; n=$((n+1)); done
+  [ -e "$NOWHERE_KEEP_WAIT" ] || echo "keepwait-timeout $sc $(ms)" >> "$R/sim/events"
+fi
+[ "$sc" != de ] || echo "keepread de $(ms)" >> "$R/sim/events"
+for f in $wf; do
+  n=0; while [ ! -e "$R/sim/$f" ] && [ "$n" -lt 100 ]; do sleep 0.05; n=$((n+1)); done
+done
+[ -z "$wf" ] || nap 0.3
+nap "$sl" || nap 2   # a stop TERMs the children first, then this process: wait here for that TERM
 prog 2
 echo "end $sc $(ms)" >> "$R/sim/events"
 [ -n "$kl" ] && kill -9 "$PPID"
+# a restore that owned its whole scope says so (core/agent/restore_owner.go)
+[ "$rc" != 0 ] || [ -z "${NOWHERE_RESTORE_OWNED:-}" ] || [ -n "$own0" ] || : > "$NOWHERE_RESTORE_OWNED"
 exit "$rc"
 '
 
-suite() {  # suite <roamd.sh> <shell> [quiet] -> 0 all ok, 1 a case failed, 2 the harness could not run
-  local f="$1" SH="$2" quiet="${3:-}" p=0 x=0 QN IST KID ACR KSF RTP RMT IN RI R S n PF want vw sc RK _l2w NOID=0 WRONGSH=0 HARN="" HARNN=0 HARN1=""
+# suite <roamd.sh> <shell> [quiet [<case id>]] -> 0 all ok, 1 a case failed, 2 the harness could not run. With a case id,
+# only that case runs (a mutant's named case). When FAILS names a file, every failed check appends its label there.
+suite() {
+  local f="$1" SH="$2" quiet="${3:-}" only="${4:-}" p=0 x=0 _j1 VDL QN IST KID ACR ACF KSF IEL RTP RMT IN RI R S n PF want vw sc RK _l2w EL NOID=0 WRONGSH=0 HARN="" HARNN=0 HARN1=""
   say() { [ -n "$quiet" ] || printf '%s\n' "$1"; }
   chk() {
     local l="$1"; shift
-    if "$@"; then p=$((p+1)); say "  ok    [$SH] $l"; else x=$((x+1)); say "  FAIL  [$SH] $l"; fi
+    if "$@"; then p=$((p+1)); say "  ok    [$SH] $l"
+    else x=$((x+1)); say "  FAIL  [$SH] $l"; [ -z "${FAILS:-}" ] || printf '%s\n' "$l" >> "$FAILS"; fi
   }
+  on() { [ -z "$only" ] || [ "$only" = "$1" ]; }   # on <case id>: that case runs
   eqv() { [ "$1" = "$2" ]; }
   absent() { [ ! -e "$1" ]; }
   holds() { [ -f "$1" ] && [ "$(cat "$1")" = "$2" ]; }
@@ -133,24 +221,28 @@ suite() {  # suite <roamd.sh> <shell> [quiet] -> 0 all ok, 1 a case failed, 2 th
 
   QN=$(fn_of "$f" qn); IST=$(fn_of "$f" in_scope_tokens); KID=$(fn_of "$f" ks_in_dir)
   ACR=$(fn_of "$f" acct_restore); KSF=$(fn_of "$f" keystore_fetch)
+  ACF=$(fn_of "$f" acct_fetch)   # NWP-20261122-21: lane S's #sys restore; absent before it (acct_restore restored itself)
   RTP=$(fn_of "$f" _restore_tail_prog); RMT=$(fn_of "$f" restore_media_tail)
+  IEL=$(fn_of "$f" in_lanes_early)   # NWP-20261211-04: absent on origin/main, whose arm never calls it
+  [ -n "$IEL" ] || IEL='in_lanes_early() { return 0; }'
   IN=$(arm_of "$f" in)
   for n in QN IST KID ACR KSF RTP RMT; do
     eval "[ -n \"\$$n\" ]" || { echo "EXTRACTION FAILED: a function ($n) not found in $f" >&2; return 2; }
   done
   case "$IN" in *'echo "NEEDKEY" > "$RES"'*'"${name}#de"'*'echo "OK $uid" > "$RES"'*) ;;
     *) echo "EXTRACTION FAILED: the in arm in $f" >&2; return 2 ;; esac
-  case "$IN" in *'"${name}#media"'*'"${name}#apps"'*) ;; *) echo "EXTRACTION FAILED: the #media or #apps restore in the in arm of $f" >&2; return 2 ;; esac
-  RI=$(reroot "$IN"); ACR=$(reroot "$ACR")
+  case "$IEL$IN" in *'"${name}#apps"'*) ;; *) echo "EXTRACTION FAILED: the #apps restore in in_lanes_early or the in arm of $f" >&2; return 2 ;; esac
+  case "$IEL$IN" in *'"${name}#media"'*) ;; *) echo "EXTRACTION FAILED: the #media restore in in_lanes_early or the in arm of $f" >&2; return 2 ;; esac
+  RI=$(reroot "$IN"); ACR=$(reroot "$ACR"); ACF=$(reroot "$ACF"); IEL=$(reroot "$IEL")
   n=$(printf '%s\n' "$RI" | grep -o '\$ROOT/data/' | grep -c .)
   [ "$n" -ge 5 ] || { echo "RE-ROOT FAILED: the in arm has $n rewritten paths, want >= 5" >&2; return 2; }
   RMT=$(printf '%s\n' "$RMT" | sed '1s/^restore_media_tail() {$/_rmt_real() {/')
-  n=$(nleft "$RI$ACR$KSF$RMT$RTP")
+  n=$(nleft "$RI$ACR$ACF$KSF$IEL$RMT$RTP")
   [ "$n" = 0 ] || { echo "RE-ROOT INCOMPLETE: $n absolute /data path(s) left in live code" >&2; return 2; }
 
   harness_check() {
     local e
-    e=$(grep -m1 -E 'not found|unbound variable|parameter not set|syntax error|Syntax error|bad substitution|Bad substitution' "$1/sim/stderr" 2>/dev/null)
+    e=$(grep -m1 -E 'not found|unbound variable|parameter not set|syntax error|Syntax error|bad substitution|Bad substitution|BARRIER TIMEOUT' "$1/sim/stderr" 2>/dev/null)
     [ -z "$e" ] || { HARN="$HARN [$e]"; HARNN=$((HARNN+1)); [ -n "$HARN1" ] || HARN1="$e"; }
   }
   idcheck() {
@@ -172,8 +264,13 @@ export NOWHERE_PROGRESS="$STATE/roam.progress"   # exported at the head of the s
 rec() { printf 'call %s\n' "$*" >> "$ROOT/sim/events"; }
 pw() { printf '%s\n' "$ROOT/sim/pw"; }
 pwv() { [ -z "$1" ] || pw "$1"; }
-_ms() { date +%s%3N; }
-_tlog() { printf 'TIMING %s\n' "$1" >> "$ROOT/sim/tlog"; }
+# sim/slowms holds lane M between its first stop check and its agent (V4): its first _ms marks sim/m_ms, then waits 1 s
+_ms() {
+  case "${NOWHERE_PROGRESS:-}" in *.M) if [ -e "$ROOT/sim/slowms" ] && [ ! -e "$ROOT/sim/m_ms" ]; then : > "$ROOT/sim/m_ms"; command sleep 1; fi ;; esac
+  date +%s%3N
+}
+_tlog() { printf 'TIMING %s %s\n' "$1" "$(( $(_ms) - ${2:-0} ))" >> "$ROOT/sim/tlog"; rec "tlog $1"; }
+mv() { case "$*" in *"/relay "*) rec relay ;; esac; command mv "$@"; }   # the join's relay of a lane frame
 od_fetch_data() { return 0; }; od_listed() { return 1; }; od_block_app() { return 0; }; od_unblock_app() { :; }; od_pending_clear() { :; }; od_block_installed() { :; }; od_shipped_prep() { return 0; }; od_park_var() { :; }; od_unf_path() { echo "$STATE/odfetch.$1/unfetched.$2"; }
 _sum0=0; _sumt=0; _se_v=""; _fh_v=""   # set above the `in` arm in the script
 acct_mark_file() { return 1; }
@@ -185,13 +282,26 @@ for t in relabel_launcher rescan_media ks_signin_reset keystore_restore tz_surfa
          hold_ondemand od_parked_report reap_stale_ondemand reap_orphan_provisioned uiderrors_floor_commit stop_mediad; do
   eval "$t() { rec $t; }"
 done
-restore_media_tail() { rec restore_media_tail; _rmt_real "$@"; }
-remap_per_pkg() { case "$1" in *user_de*) rec remap_per_pkg de ;; *) rec remap_per_pkg ce ;; esac; }
+# L7d's barrier: lane M stays running after its tail until the foreground's #sys restore ended, plus 0.4 s, so it is
+# still running when the join starts. Bounded: a timeout is a harness error, never a conviction.
+# (Superseded by NWP-20261122-21: "until the foreground's #sys restore ended" -- #sys runs in lane S beside the vault, so
+# the barrier is the foreground's own end, its TIMING in-fg, at the join's start.)
+restore_media_tail() {
+  rec restore_media_tail; _rmt_real "$@"
+  [ -e "$ROOT/sim/l7d" ] || return 0
+  _bw=0
+  while ! grep -qx "call tlog in-fg" "$ROOT/sim/events" 2>/dev/null; do
+    _bw=$((_bw+1)); [ "$_bw" -lt 200 ] || { echo "BARRIER TIMEOUT: L7d lane M" >&2; return 0; }
+    command sleep 0.05
+  done
+  command sleep 0.4
+}
+remap_per_pkg() { case "$1" in *user_de*) rec remap_per_pkg de ${2:+"$2"} ;; *) rec remap_per_pkg ce ${2:+"$2"} ;; esac; }   # $2: owned (NWP-20261122-21)
 bt_reset() { rec bt_reset; BT_RESTORED=0; return 0; }
 restorecon() { :; }
 mkdir() { case "$*" in *in-lanes.*) [ -e "$ROOT/sim/nolanedir" ] && return 1 ;; esac; command mkdir "$@"; }
 STUB
-      printf '%s\n' "$QN" "$IST" "$KID" "$ACR" "$KSF" "$RTP" "$RMT"
+      printf '%s\n' "$QN" "$IST" "$KID" "$ACR" "$ACF" "$KSF" "$IEL" "$RTP" "$RMT"
       printf 'case "$op" in\n%s\nesac\n' "$RI"
     } > "$1"
   }
@@ -201,16 +311,32 @@ STUB
     mkdir -p "$R/sim" "$S" "$R/data/nowhere" "$R/data/user/11/com.nowhere.chooser/files" \
       "$R/data/user/0/com.nowhere.chooser/files" "$R/data/system/users/11" "$R/data/user_de/11"
     [ "$1" = 1 ] && mkdir -p "$R/data/media/11"
-    : > "$R/sim/events"; : > "$R/sim/seen"
+    : > "$R/sim/events"; : > "$R/sim/seen"; : > "$R/sim/pids"
     printf '%s\n' "$2" > "$R/sim/case"
     printf '%s' "$AGENT_SRC" > "$R/agent"; chmod +x "$R/agent"
     return 0
   }
-  run_in() {  # run_in [<NOWHERE_DOWNLOAD_WORKERS>]
+  # run_in [<NOWHERE_DOWNLOAD_WORKERS>]: EL is the runner's wall in ms. Bounded at 8 s; then every pid an agent stub
+  # recorded (and its children) is killed, so no case leaves a process behind.
+  run_in() {
+    local t0 t1 q
     mkrunner "$R/sim/run.sh" "$R" "${1:--}"
-    "$SH" "$R/sim/run.sh" >/dev/null 2>>"$R/sim/stderr"
+    t0=$(date +%s%3N)
+    timeout -k 1 8 "$SH" "$R/sim/run.sh" >/dev/null 2>>"$R/sim/stderr"
+    t1=$(date +%s%3N); EL=$((t1 - t0))
+    alive > "$R/sim/alive"
+    reap_stubs
     harness_check "$R"
     idcheck "$R"
+  }
+  # alive: the agent stubs (and their sleeps) still running
+  alive() { local q n=0; while read -r q; do kill -0 "$q" 2>/dev/null && n=$((n+1)); done < "$R/sim/pids"; printf '%s' "$n"; }
+  reap_stubs() {
+    local q
+    [ "$(alive)" = 0 ] && return 0
+    command sleep 0.2
+    while read -r q; do pkill -KILL -P "$q" 2>/dev/null; kill -KILL "$q" 2>/dev/null; done < "$R/sim/pids"
+    command sleep 0.2
   }
   lanes_gone() {
     [ -z "$(ls -A "$S" | grep -E '^in-lanes|^roam\.progress\.')" ]
@@ -238,89 +364,155 @@ STUB
   fi
   command rm -f "$PF"
 
-  say "== L1: all 0 -> the lanes start once the vault landed and overlap #de =="
-  mkroot 1 'SL_vault=0.2; SL_de=0.6; SL_sys=0.1; SL_media=0.2; SL_apps=0.2; SL_keys=0.2'; run_in
-  chk "L1 the vault ends before any other start" \
-    eval '_v=$(ln_of "^end vault "); _o=$(grep -nE "^start (de|sys|media|apps|keys) " "$R/sim/events" | head -n 1 | cut -d: -f1); [ "$_v" -gt 0 ] && [ -n "$_o" ] && [ "$_v" -lt "$_o" ]'
-  chk "L1 the #media, #apps and #keys starts precede the #de end" \
-    eval 'before "^start media " "^end de " && before "^start apps " "^end de " && before "^start keys " "^end de "'
-  chk "L1 the #de start precedes the #media, #apps and #keys ends (they overlap)" \
-    eval 'before "^start de " "^end media " && before "^start de " "^end apps " && before "^start de " "^end keys "'
-  chk "L1 reown-de after the #de end" before "^end de " "^call remap_per_pkg de$"
-  chk "L1 restore_media_tail after the #media end" before "^end media " "^call restore_media_tail$"
-  chk "L1 the #sys restore after the #de end" before "^end de " "^start sys "
-  landed L1 '+de +media'
-  chk "L1 one rescan, after the lanes' join" eqv "$(ncall rescan_media)" 1
-  chk "L1 one TIMING in-lanes line" eqv "$(grep -cx 'TIMING in-lanes' "$R/sim/tlog" 2>/dev/null)" 1
-  chk "L1 the #apps set stays for the gate" eval '[ -f "$R/$APPCODE_REL/manifest.tsv" ]'
-  chk "L1 no lane dir and no lane progress file left" lanes_gone
-  [ -n "$quiet" ] && [ "$x" != 0 ] && return 1
-  command rm -rf "$R"
-
-  say ""
-  say "== L2: one download budget; each lane its own progress file =="
-  for _l2w in - 8; do
-    mkroot 1 'SL_de=0.2; SL_media=0.1'; run_in "$_l2w"
-    if [ "$_l2w" = - ]; then want=6; vw=""; else want=2; vw=8; fi
-    chk "L2 ($_l2w) the vault's W is the whole budget ('$vw', got '$(wof vault)')" eqv "$(wof vault)" "$vw"
-    for sc in de sys media apps keys; do
-      chk "L2 ($_l2w) the #$sc restore's W is $want (got '$(wof $sc)')" eqv "$(wof $sc)" "$want"
-    done
-    chk "L2 ($_l2w) the vault's, #de's and #sys's P is NOWHERE_PROGRESS" \
-      eval '[ "$(pof vault)" = "$S/roam.progress" ] && [ "$(pof de)" = "$S/roam.progress" ] && [ "$(pof sys)" = "$S/roam.progress" ]'
-    chk "L2 ($_l2w) lane M's P ends in .M, A's in .A, K's in .K" \
-      eval '[ "$(pof media)" = "$S/roam.progress.M" ] && [ "$(pof apps)" = "$S/roam.progress.A" ] && [ "$(pof keys)" = "$S/roam.progress.K" ]'
+  if on L1; then
+    say "== L1: all 0 -> #media and #keys start beside the vault, #apps, #de and #sys once it landed; the lanes overlap #de =="
+    mkroot 1 'SL_vault=0.3; SL_de=0.8; SL_sys=0.1; SL_media=1.0; SL_apps=0.3; SL_keys=1.0'; run_in
+    chk "L1 the #media and #keys starts precede the vault's end (NWP-20261211-04)" \
+      eval 'before "^start media " "^end vault " && before "^start keys " "^end vault "'
+    chk "L1 the #apps start follows the vault's end" before "^end vault " "^start apps "
+    chk "L1 the #de and #sys starts precede the vault's end (lanes D and S, NWP-20261122-21)" \
+      eval 'before "^start de " "^end vault " && before "^start sys " "^end vault "'
+    chk "L1 exactly one #sys restore (acct_restore read lane S's status, it did not fetch again)" \
+      eqv "$(grep -c '^start sys ' "$R/sim/events")" 1
+    chk "L1 the CE reown is told owned (the vault left its ce-owned marker)" eqv "$(ncall 'remap_per_pkg ce owned')" 1
+    chk "L1 the DE reown is told owned (lane D's restore left its de-owned marker)" eqv "$(ncall 'remap_per_pkg de owned')" 1
+    chk "L1 the #media, #apps and #keys starts precede the #de end" \
+      eval 'before "^start media " "^end de " && before "^start apps " "^end de " && before "^start keys " "^end de "'
+    chk "L1 the #de start precedes the #media, #apps and #keys ends (they overlap)" \
+      eval 'before "^start de " "^end media " && before "^start de " "^end apps " && before "^start de " "^end keys "'
+    chk "L1 reown-de after the #de end" before "^end de " "^call remap_per_pkg de( owned)?$"
+    chk "L1 restore_media_tail after the #media end" before "^end media " "^call restore_media_tail$"
+    landed L1 '+de +media'
+    chk "L1 one rescan, after the lanes' join" eqv "$(ncall rescan_media)" 1
+    chk "L1 one TIMING in-lanes line" eqv "$(grep -c '^TIMING in-lanes ' "$R/sim/tlog" 2>/dev/null)" 1
+    chk "L1 the #apps set stays for the gate" eval '[ -f "$R/$APPCODE_REL/manifest.tsv" ]'
+    chk "L1 no lane dir and no lane progress file left" lanes_gone
+    [ -n "$quiet" ] && [ "$x" != 0 ] && return 1
     command rm -rf "$R"
-  done
-  [ -n "$quiet" ] && [ "$x" != 0 ] && return 1
+  fi
 
   say ""
-  say "== L3: #de 5 and #apps 5 -> BLANK NET (de) =="
-  mkroot 1 'RC_de=5; RC_apps=5'; run_in
-  blank L3 de
-  [ -n "$quiet" ] && [ "$x" != 0 ] && return 1
-  command rm -rf "$R"
-  say "== L3b: #de 5 and #apps 0 -> BLANK NET (de), and lane A's set is removed =="
-  mkroot 1 'RC_de=5'; run_in
-  blank L3b de
-  [ -n "$quiet" ] && [ "$x" != 0 ] && return 1
-  command rm -rf "$R"
+  if on L2; then
+    say "== L2: one download budget; each lane its own progress file =="
+    for _l2w in - 8; do
+      mkroot 1 'SL_de=0.2; SL_media=0.1'; run_in "$_l2w"
+      if [ "$_l2w" = - ]; then want=6; vw=24; else want=2; vw=8; fi
+      chk "L2 ($_l2w) the vault's W is the whole budget (NWP-20261122-21) ('$vw', got '$(wof vault)')" eqv "$(wof vault)" "$vw"
+      for sc in de sys media apps keys; do
+        chk "L2 ($_l2w) the #$sc restore's W is $want (got '$(wof $sc)')" eqv "$(wof $sc)" "$want"
+      done
+      chk "L2 ($_l2w) the vault's P is NOWHERE_PROGRESS" eqv "$(pof vault)" "$S/roam.progress"
+      chk "L2 ($_l2w) lane M's P ends in .M, A's in .A, K's in .K" \
+        eval '[ "$(pof media)" = "$S/roam.progress.M" ] && [ "$(pof apps)" = "$S/roam.progress.A" ] && [ "$(pof keys)" = "$S/roam.progress.K" ]'
+      chk "L2 ($_l2w) lane D's P ends in .D, S's in .S (NWP-20261122-21)" \
+        eval '[ "$(pof de)" = "$S/roam.progress.D" ] && [ "$(pof sys)" = "$S/roam.progress.S" ]'
+      command rm -rf "$R"
+    done
+    [ -n "$quiet" ] && [ "$x" != 0 ] && return 1
+  fi
 
   say ""
-  say "== L4: #keys 5 only -> BLANK NET (keys) =="
-  mkroot 1 'RC_keys=5'; run_in
-  blank L4 keys
-  [ -n "$quiet" ] && [ "$x" != 0 ] && return 1
-  command rm -rf "$R"
+  # NWP-20261122-21: lane D (#de) starts beside the vault and reads the keep list only once the vault said it is final
+  if on LD1; then
+    say "== LD1: lane D starts beside the vault; its keep-list read waits for the vault's keep-ready signal =="
+    mkroot 1 'SL1_vault=0.5; SL_vault=0.5; SL_de=0.1'; run_in
+    chk "LD1 the #de start precedes the vault's keep-ready signal (lane D beside the vault)" before "^start de " "^keepready vault "
+    chk "LD1 the #de keep-list read follows the vault's keep-ready signal" before "^keepready vault " "^keepread de "
+    chk "LD1 the #de keep-list read precedes the vault's end (the vault's signal ended the wait)" before "^keepread de " "^end vault "
+    chk "LD1 no keep wait ran out" eqv "$(ln_of '^keepwait-timeout ')" 0
+    landed LD1 '+de +media'
+    [ -n "$quiet" ] && [ "$x" != 0 ] && return 1
+    command rm -rf "$R"
+  fi
+  if on LD2; then
+    say "== LD2: the vault never signals: the arm's keep-ready at the vault's landing ends lane D's wait =="
+    mkroot 1 'NOSIG_vault=1; SL_vault=0.5; SL_de=0.1'; run_in
+    chk "LD2 the vault sent no keep-ready signal" eqv "$(ln_of '^keepready vault ')" 0
+    chk "LD2 the #de keep-list read follows the vault's end" before "^end vault " "^keepread de "
+    chk "LD2 no keep wait ran out" eqv "$(ln_of '^keepwait-timeout ')" 0
+    landed LD2 '+de +media'
+    [ -n "$quiet" ] && [ "$x" != 0 ] && return 1
+    command rm -rf "$R"
+  fi
+  # NWP-20261122-21: lane S (#sys) fetches beside the vault; acct_restore reads its status
+  if on LS1; then
+    say "== LS1: lane S's #sys exits 5 -> BLANK NET (sys), from the status acct_restore read =="
+    mkroot 1 'RC_sys=5'; run_in
+    blank LS1 sys
+    chk "LS1 exactly one #sys restore" eqv "$(grep -c '^start sys ' "$R/sim/events")" 1
+    [ -n "$quiet" ] && [ "$x" != 0 ] && return 1
+    command rm -rf "$R"
+  fi
+  if on LO; then
+    say "== LO: no owned marker from the vault or lane D: both reowns run whole =="
+    mkroot 1 'OWN0_vault=1; OWN0_de=1'; run_in
+    chk "LO the CE reown runs whole (not owned)" eval '[ "$(ncall "remap_per_pkg ce")" = 1 ] && [ "$(ncall "remap_per_pkg ce owned")" = 0 ]'
+    chk "LO the DE reown runs whole (not owned)" eval '[ "$(ncall "remap_per_pkg de")" = 1 ] && [ "$(ncall "remap_per_pkg de owned")" = 0 ]'
+    landed LO '+de +media'
+    [ -n "$quiet" ] && [ "$x" != 0 ] && return 1
+    command rm -rf "$R"
+  fi
 
   say ""
-  say "== L5: #media 1 lands as today, no rescan =="
-  mkroot 1 'RC_media=1; SL_de=0.3'; run_in
-  landed L5 '+de !media(rc=1)'
-  chk "L5 no rescan" eqv "$(ncall rescan_media)" 0
-  [ -n "$quiet" ] && [ "$x" != 0 ] && return 1
-  command rm -rf "$R"
-  say "== L5b: no media dir -> the media token is -media =="
-  mkroot 0 ''; run_in
-  landed L5b '+de -media'
-  chk "L5b no #media restore ran" eqv "$(ln_of '^start media ')" 0
-  [ -n "$quiet" ] && [ "$x" != 0 ] && return 1
-  command rm -rf "$R"
+  if on L3; then
+    say "== L3: #de 5 and #apps 5 -> BLANK NET (de) =="
+    mkroot 1 'RC_de=5; RC_apps=5'; run_in
+    blank L3 de
+    [ -n "$quiet" ] && [ "$x" != 0 ] && return 1
+    command rm -rf "$R"
+  fi
+  if on L3b; then
+    say "== L3b: #de 5 and #apps 0 -> BLANK NET (de), and lane A's set is removed =="
+    mkroot 1 'RC_de=5'; run_in
+    blank L3b de
+    [ -n "$quiet" ] && [ "$x" != 0 ] && return 1
+    command rm -rf "$R"
+  fi
 
   say ""
-  say "== L6: lane M dies before its status file: read as 1, never 0 =="
-  mkroot 1 'KILL_media=1'; run_in
-  landed L6 '+de !media(rc=1)'
-  chk "L6 no rescan" eqv "$(ncall rescan_media)" 0
-  [ -n "$quiet" ] && [ "$x" != 0 ] && return 1
-  command rm -rf "$R"
+  if on L4; then
+    say "== L4: #keys 5 only -> BLANK NET (keys) =="
+    mkroot 1 'RC_keys=5'; run_in
+    blank L4 keys
+    [ -n "$quiet" ] && [ "$x" != 0 ] && return 1
+    command rm -rf "$R"
+  fi
+
+  say ""
+  if on L5; then
+    say "== L5: #media 1 lands as today, no rescan =="
+    mkroot 1 'RC_media=1; SL_de=0.3'; run_in
+    landed L5 '+de !media(rc=1)'
+    chk "L5 no rescan" eqv "$(ncall rescan_media)" 0
+    [ -n "$quiet" ] && [ "$x" != 0 ] && return 1
+    command rm -rf "$R"
+  fi
+  if on L5b; then
+    say "== L5b: no media dir -> the media token is -media =="
+    mkroot 0 ''; run_in
+    landed L5b '+de -media'
+    chk "L5b no #media restore ran" eqv "$(ln_of '^start media ')" 0
+    [ -n "$quiet" ] && [ "$x" != 0 ] && return 1
+    command rm -rf "$R"
+  fi
+
+  say ""
+  if on L6; then
+    say "== L6: lane M dies before its status file: read as 1, never 0 =="
+    mkroot 1 'KILL_media=1'; run_in
+    landed L6 '+de !media(rc=1)'
+    chk "L6 no rescan" eqv "$(ncall rescan_media)" 0
+    [ -n "$quiet" ] && [ "$x" != 0 ] && return 1
+    command rm -rf "$R"
+  fi
 
   say ""
   # L7: the labels a 500 ms reader of the SHARED file sees. Rank: vault, de, sys 0; media 1; finishing 2; apps 3; keys 4.
-  # l7 <case id> <case lines>
+  # l7 <case id> <all|none> <case lines> [l7d]: all, the reader sees every label in order; none, no lane label at all
   l7() {
-    local id="$1" rp
-    mkroot 1 "$2"; : > "$R/sim/realsleep"
+    local id="$1" mode="$2" rp
+    mkroot 1 "$3"; : > "$R/sim/realsleep"
+    [ "${4:-}" = l7d ] && : > "$R/sim/l7d"
     ( while [ ! -e "$R/sim/stop" ]; do
         [ -s "$S/roam.progress" ] && cat "$S/roam.progress" >> "$R/sim/seen" 2>/dev/null
         command sleep 0.5
@@ -329,42 +521,160 @@ STUB
     run_in
     : > "$R/sim/stop"; wait "$rp"
     RK=$(awk '{r=0; if ($1=="finishing") r=2; else if ($4=="media") r=1; else if ($4=="apps") r=3; else if ($4=="keys") r=4; printf "%d", r}' "$R/sim/seen")
-    chk "$id the reader saw the foreground, then media, finishing, appcode and keys (ranks '$RK')" \
-      eval 'case "$RK" in 0*1*2*3*4*) true ;; *) false ;; esac'
+    if [ "$mode" = all ]; then
+      chk "$id the reader saw the foreground, then media, finishing, appcode and keys (ranks '$RK')" \
+        eval 'case "$RK" in 0*1*2*3*4*) true ;; *) false ;; esac'
+      chk "$id each lane's label is its own phase (media, appcode)" \
+        eval '[ "$(grep -c "^appcode .* apps$" "$R/sim/seen")" -gt 0 ] && [ "$(grep -c "^media .* media$" "$R/sim/seen")" -gt 0 ]'
+    else
+      chk "$id the reader saw the foreground and no ended lane's label (ranks '$RK')" \
+        eval 'case "$RK" in 0*) case "$RK" in *[1-4]*) false ;; *) true ;; esac ;; *) false ;; esac'
+    fi
     chk "$id never an earlier label after a later one (ranks '$RK')" \
       eval 'printf "%s\n" "$RK" | awk "{for(i=2;i<=length(\$0);i++) if (substr(\$0,i,1) < substr(\$0,i-1,1)) exit 1}"'
-    chk "$id each lane's label is its own phase (media, appcode)" \
-      eval '[ "$(grep -c "^appcode .* apps$" "$R/sim/seen")" -gt 0 ] && [ "$(grep -c "^media .* media$" "$R/sim/seen")" -gt 0 ]'
     landed "$id" '+de +media'
     chk "$id no lane dir and no lane progress file left" lanes_gone
     command rm -rf "$R"
   }
   say ""
-  say "== L7: the lanes still run when the foreground ends; a 500 ms reader sees each label once, in order =="
-  l7 L7 'SL_vault=0.6; SL_de=0.1; SL_media=1.0; SL_apps=1.5; SL_keys=2.0'
-  [ -n "$quiet" ] && [ "$x" != 0 ] && return 1
-  say "== L7b: every lane ended before the foreground; each label still shows =="
-  l7 L7b 'SL_vault=0.6; SL_de=1.5; SL_media=0.1; SL_apps=0.1; SL_keys=0.1'
-  [ -n "$quiet" ] && [ "$x" != 0 ] && return 1
-  say "== L7c: #apps and #keys ended while #media is relayed; each label still shows =="
-  l7 L7c 'SL_vault=0.6; SL_de=0.1; SL_media=1.2; SL_apps=0.1; SL_keys=0.1'
-  [ -n "$quiet" ] && [ "$x" != 0 ] && return 1
+  if on L7; then
+    say "== L7: the lanes still run when the foreground ends; a 500 ms reader sees each label once, in order =="
+    l7 L7 all 'SL_vault=0.6; SL_de=0.1; SL_media=1.0; SL_apps=1.5; SL_keys=2.0'
+    [ -n "$quiet" ] && [ "$x" != 0 ] && return 1
+  fi
+  if on L7b; then
+    say "== L7b: every lane ended before the foreground; no lane label shows, and the bar never steps back =="
+    l7 L7b none 'SL_vault=0.6; SL_de=1.5; SL_media=0.1; SL_apps=0.1; SL_keys=0.1'
+    [ -n "$quiet" ] && [ "$x" != 0 ] && return 1
+  fi
+  if on L7c; then
+    say "== L7c: all lanes still run at the join; #apps and #keys end while #media is relayed; each label still shows =="
+    l7 L7c all 'SL_vault=0.6; SL_de=0.1; SL_media=1.6; SL_apps=0.8; SL_keys=1.4'
+    [ -n "$quiet" ] && [ "$x" != 0 ] && return 1
+  fi
+  if on L7d; then
+    say "== L7d: lane M runs at the join with both its #media frame and its tail's frame written; each label shows =="
+    l7 L7d all 'SL_vault=0.6; SL_de=0.3; SL_sys=0.1; SL_media=0.1; SL_apps=1.2; SL_keys=1.9' l7d
+    [ -n "$quiet" ] && [ "$x" != 0 ] && return 1
+  fi
+  if on J1; then
+    say "== J1: every lane ends before the foreground: the join relays nothing and takes under 300 ms =="
+    mkroot 1 'SL_vault=0.2; SL_de=1.5; SL_media=0.1; SL_apps=0.1; SL_keys=0.1'; : > "$R/sim/realsleep"; run_in
+    chk "J1 each lane's TIMING (lane-M, lane-A, lane-K) precedes the foreground's in-fg" \
+      eval 'before "^call tlog lane-M$" "^call tlog in-fg$" && before "^call tlog lane-A$" "^call tlog in-fg$" && before "^call tlog lane-K$" "^call tlog in-fg$"'
+    # only the relays after the foreground's in-fg are the join's: the #de wait relays lane D's frames before it (NWP-20261122-21)
+    _j1=$(awk '$0 == "call tlog in-fg" { f = 1 } f && $0 == "call relay" { n++ } END { print n + 0 }' "$R/sim/events")
+    chk "J1 the join relayed no lane frame (relays after in-fg: $_j1)" eqv "$_j1" 0
+    _j1=$(grep '^TIMING in-join ' "$R/sim/tlog" 2>/dev/null)
+    chk "J1 one TIMING in-join, a number under 300 ms ('$_j1')" \
+      eval 'case "$_j1" in "TIMING in-join "*) ;; *) false ;; esac && [ "$(printf "%s\n" "$_j1" | grep -c .)" = 1 ] && _j1=${_j1#TIMING in-join } && case "$_j1" in ""|*[!0-9]*) false ;; *) [ "$_j1" -lt 300 ] ;; esac'
+    landed J1 '+de +media'
+    chk "J1 no lane dir and no lane progress file left" lanes_gone
+    [ -n "$quiet" ] && [ "$x" != 0 ] && return 1
+    command rm -rf "$R"
+  fi
 
   say ""
-  say "== L8: the lane dir cannot be made: no lane runs, and a previous sign-in's staging is removed =="
-  mkroot 1 ''; : > "$R/sim/nolanedir"
-  mkdir -p "$R/$APPCODE_REL/x.app" "$R/data/nowhere/keystore-in/11.pre"
-  echo stale > "$R/$APPCODE_REL/manifest.tsv"; : > "$R/data/nowhere/keystore-in/11.pre/x.keys"
-  run_in
-  landed L8 '+de !media(rc=1)'
-  chk "L8 the log says no lane started" has_log "$R/roam.log" "IN restore lanes NOT started: no lane dir (user 11)"
-  chk "L8 no lane restore ran (#media, #apps, #keys)" \
-    eval '[ "$(ln_of "^start media ")$(ln_of "^start apps ")$(ln_of "^start keys ")" = 000 ]'
-  chk "L8 the stale .appcode set is removed" absent "$R/$APPCODE_REL"
-  chk "L8 the stale keystore-in/11.pre is removed" absent "$R/data/nowhere/keystore-in/11.pre"
-  chk "L8 no lane dir and no lane progress file left" lanes_gone
-  [ -n "$quiet" ] && [ "$x" != 0 ] && return 1
-  command rm -rf "$R"
+  if on L8; then
+    say "== L8: the lane dir cannot be made: no lane runs, and a previous sign-in's staging is removed =="
+    mkroot 1 ''; : > "$R/sim/nolanedir"
+    mkdir -p "$R/$APPCODE_REL/x.app" "$R/data/nowhere/keystore-in/11.pre"
+    echo stale > "$R/$APPCODE_REL/manifest.tsv"; : > "$R/data/nowhere/keystore-in/11.pre/x.keys"
+    run_in
+    landed L8 '+de !media(rc=1)'
+    chk "L8 the log says no lane started" has_log "$R/roam.log" "IN restore lanes NOT started: no lane dir (user 11)"
+    chk "L8 no lane restore ran (#media, #apps, #keys)" \
+      eval '[ "$(ln_of "^start media ")$(ln_of "^start apps ")$(ln_of "^start keys ")" = 000 ]'
+    chk "L8 the stale .appcode set is removed" absent "$R/$APPCODE_REL"
+    chk "L8 the stale keystore-in/11.pre is removed" absent "$R/data/nowhere/keystore-in/11.pre"
+    chk "L8 no lane dir and no lane progress file left" lanes_gone
+    [ -n "$quiet" ] && [ "$x" != 0 ] && return 1
+    command rm -rf "$R"
+  fi
+
+  say ""
+  # NWP-20261211-04: a vault that fails stops lanes M and K and removes what they staged; lane A never starts.
+  # plant_appcode: a set in user 0's .appcode that this sign-in must leave alone; appcode_kept: it is still there, as planted
+  plant_appcode() { mkdir -p "$R/$APPCODE_REL/held.app"; echo planted > "$R/$APPCODE_REL/manifest.tsv"; echo apk > "$R/$APPCODE_REL/held.app/base.apk"; }
+  appcode_kept() { holds "$R/$APPCODE_REL/manifest.tsv" planted && holds "$R/$APPCODE_REL/held.app/base.apk" apk && [ "$(ls -A "$R/$APPCODE_REL" | wc -l)" = 2 ]; }
+  # vfail <id> <reply>: the checks every failed-vault case shares
+  vfail() {
+    chk "$1 the reply is exactly $2" holds "$R/res" "$2"
+    chk "$1 the reply came within 5 s (${EL} ms)" eval '[ "$EL" -lt 5000 ]'
+    chk "$1 the #media and #keys agents got TERM" \
+      eval '[ "$(grep -cx "term media" "$R/sim/events")" -ge 1 ] && [ "$(grep -cx "term keys" "$R/sim/events")" -ge 1 ]'
+    chk "$1 no keystore-in/11.pre left" absent "$R/data/nowhere/keystore-in/11.pre"
+    chk "$1 no lane dir and no lane progress file left" lanes_gone
+    chk "$1 the planted .appcode set survives untouched" appcode_kept
+    # (Superseded by NWP-20261122-21: "no #apps, #de or #sys restore" -- #de and #sys start beside the vault by design;
+    # the checks below say they were stopped and what lane S staged is gone.)
+    chk "$1 no #apps restore and no landing step" \
+      eval '[ "$(ln_of "^start apps ")" = 0 ] && [ "$(ncall ks_signin_reset)$(ncall keystore_restore)$(ncall stop_mediad)" = 000 ]'
+    chk "$1 the #de and #sys agents got TERM (lanes D and S stopped)" \
+      eval '[ "$(grep -cx "term de" "$R/sim/events")" -ge 1 ] && [ "$(grep -cx "term sys" "$R/sim/events")" -ge 1 ]'
+    chk "$1 no acct-hold-11 left (what lane S staged)" absent "$R/data/nowhere/acct-hold-11"
+    chk "$1 no reown ran" eval '[ "$(grep -c "^call remap_per_pkg " "$R/sim/events")" = 0 ]'
+  }
+  # the #de and #sys stubs (lanes D and S, NWP-20261122-21) download for 30 s beside #media and #keys
+  VDL='WAITF_vault="started.media started.keys started.de started.sys"; SL_media=30; SL_keys=30; SL_de=30; SL_sys=30'
+  if on V1; then
+    say "== V1: the vault exits 1 while #media, #keys, #de and #sys download: all stop, BLANK at once =="
+    mkroot 1 "RC_vault=1; $VDL"; plant_appcode; run_in
+    vfail V1 BLANK
+    [ -n "$quiet" ] && [ "$x" != 0 ] && return 1
+    command rm -rf "$R"
+  fi
+  if on V2; then
+    say "== V2: the vault exits 5 while #media, #keys, #de and #sys download: BLANK NET, the same stops =="
+    mkroot 1 "RC_vault=5; $VDL"; plant_appcode; run_in
+    vfail V2 "BLANK NET"
+    [ -n "$quiet" ] && [ "$x" != 0 ] && return 1
+    command rm -rf "$R"
+  fi
+
+  if on V3; then
+    say "== V3: a key-enrolled profile with no key (NEEDKEY) starts no restore =="
+    mkroot 1 'RC_fido2=0'; run_in
+    chk "V3 the reply is NEEDKEY" holds "$R/res" NEEDKEY
+    chk "V3 no restore started at all" eqv "$(grep -c '^start ' "$R/sim/events")" 0
+    chk "V3 no lane dir and no lane progress file left" lanes_gone
+    [ -n "$quiet" ] && [ "$x" != 0 ] && return 1
+    command rm -rf "$R"
+  fi
+
+  if on V4; then
+    say "== V4: the vault exits 1 before lane M wrote its pid: the lane stops its own agent =="
+    mkroot 1 'RC_vault=1; WAITF_vault="m_ms"; SL_media=30'; : > "$R/sim/slowms"; run_in
+    chk "V4 lane M passed its first stop check before the vault failed" eval '[ -e "$R/sim/m_ms" ]'
+    chk "V4 the reply is exactly BLANK" holds "$R/res" BLANK
+    chk "V4 the reply came within 5 s (${EL} ms)" eval '[ "$EL" -lt 5000 ]'
+    chk "V4 no agent was left running when the arm ended" eval '[ "$(cat "$R/sim/alive" 2>/dev/null)" = 0 ]'
+    chk "V4 no lane dir and no lane progress file left" lanes_gone
+    [ -n "$quiet" ] && [ "$x" != 0 ] && return 1
+    command rm -rf "$R"
+  fi
+
+  if on V5; then
+    say "== V5: all 0: OK and one TIMING in-vault line =="
+    mkroot 1 ''; run_in
+    landed V5 '+de +media'
+    chk "V5 exactly one TIMING in-vault line" eqv "$(grep -c '^TIMING in-vault ' "$R/sim/tlog" 2>/dev/null)" 1
+    [ -n "$quiet" ] && [ "$x" != 0 ] && return 1
+    command rm -rf "$R"
+  fi
+
+  if on V6; then
+    say "== V6: no lane dir and the vault exits 1: user 0's .appcode is left alone =="
+    mkroot 1 'RC_vault=1'; : > "$R/sim/nolanedir"; plant_appcode
+    mkdir -p "$R/data/nowhere/keystore-in/11.pre"; : > "$R/data/nowhere/keystore-in/11.pre/x.keys"
+    run_in
+    chk "V6 the reply is exactly BLANK" holds "$R/res" BLANK
+    chk "V6 the planted .appcode set survives untouched" appcode_kept
+    chk "V6 no keystore-in/11.pre left" absent "$R/data/nowhere/keystore-in/11.pre"
+    chk "V6 no lane dir and no lane progress file left" lanes_gone
+    [ -n "$quiet" ] && [ "$x" != 0 ] && return 1
+    command rm -rf "$R"
+  fi
 
   say ""
   chk "the harness ran clean (no undefined function, unbound variable or parse error)" eqv "$HARN" ""
@@ -394,9 +704,18 @@ mutate_to() {
 import sys
 m, src, dst = sys.argv[1:]
 s = open(src).read()
-LM = '        } &\n        _mpid=$!\n'
+LM = '    } &\n    _mpid=$!\n'
 LA = '        } &\n        _apid=$!\n'
-LK = '        } &\n        _kpid=$!\n'
+LK = '    } &\n    _kpid=$!\n'
+# NWP-20261211-04: lane K's block in in_lanes_early, lane A's at the vault's landing
+KBLK = ('    {   # lane K: #keys -> keystore-in/<uid>.pre\n'
+        '      NOWHERE_PROGRESS="${NOWHERE_PROGRESS:+$NOWHERE_PROGRESS.K}"\n'
+        '      keystore_fetch; _ksrc=$?\n'
+        '      _tlog lane-K "$_tlanes"   # NWP-20261211-05: lane K\'s wall\n'
+        '      echo "$_ksrc" > "$_inlanes/K"\n'
+        '    } &\n    _kpid=$!\n')
+a0 = s.index('        # App CODE restore (#200)')
+ABLK = s[a0:s.index(LA, a0) + len(LA)]
 VERDICT = ('      if [ "$_derc" = 5 ]; then _innet=de\n'
            '      elif [ "${_acrc:-}" = 5 ]; then _innet=sys\n'
            '      elif [ "$_mdrc" = 5 ]; then _innet=media\n'
@@ -413,8 +732,8 @@ RESCAN = ('      if [ -z "$_innet" ] && [ "$_mdrc" = 0 ]; then\n'
 R = {
   'N1': [(LM, '        }\n        _mpid=""\n'), (LA, '        }\n        _apid=""\n'), (LK, '        }\n        _kpid=""\n')],
   'N2': [('    _ceok=""; _innet=""; _cerp=""\n', '    _ceok=""; _innet=""; _cerp=""\n    { keystore_fetch; } >/dev/null 2>&1 &\n')],
-  'N3': [('      _inshare=$(( _inw / 4 ))\n', '      _inshare=$_inw\n')],
-  'N4': [('          NOWHERE_PROGRESS="${NOWHERE_PROGRESS:+$NOWHERE_PROGRESS.M}"\n', '          :\n')],
+  'N3': [('  _inshare=$(( _inw / 4 ))\n', '  _inshare=$_inw\n')],
+  'N4': [('      NOWHERE_PROGRESS="${NOWHERE_PROGRESS:+$NOWHERE_PROGRESS.M}"\n', '      :\n')],
   'N5': [(VERDICT, REVERSED)],
   'N6': [('      rm -rf "$APPCODE" "$_inlanes" 2>> "$LOG"\n', '      rm -rf "$_inlanes" 2>> "$LOG"\n')],
   'N7': [('      _mdrc=1; _aprc=1; _ksrc=1\n', '      _mdrc=0; _aprc=0; _ksrc=0\n')],
@@ -422,9 +741,36 @@ R = {
   'N9': [(RESCAN, ''), (LM, LM + '        rescan_media "$uid"\n')],
   'N10': [('      for _ln in M T A K; do\n', '      for _ln in M T A K M; do\n')],
   'N11': [('            [ "$_lk" -ge 3 ] && break   # shown for 0.6 s: the daemon has read it\n', '            break\n')],
-  'N12': [('          NOWHERE_PROGRESS="${_inpb:+$_inpb.T}"   # the tail\'s "finishing" lines: its own file, read by the join as T\n', '')],
-  'N13': [('        rm -rf "$APPCODE" 2>> "$LOG"\n        if _inksd=$(ks_in_dir); then rm -rf "$_inksd.pre" 2>> "$LOG"; fi\n', '')],
-  'C1': [('      _inshare=$(( _inw / 4 ))\n', '      # a comment the cases cannot see\n      _inshare=$(( _inw / 4 ))\n')],
+  'N12': [('      NOWHERE_PROGRESS="${_inpb:+$_inpb.T}"   # the tail\'s "finishing" lines: its own file, read by the join as T\n', '')],
+  'N13': [('        rm -rf "$APPCODE" 2>> "$LOG"\n      fi\n', '        :\n      fi\n'),
+          ('    if _inksd=$(ks_in_dir); then rm -rf "$_inksd.pre" 2>> "$LOG"; fi\n', '')],
+  # NWP-20261211-04
+  'E1': [(KBLK, ''), (LA, LA + KBLK)],
+  'E2': [(ABLK, '        :\n'), (KBLK, KBLK + ABLK)],
+  'E3': [('          { pkill -TERM -P "$_lp"; kill -TERM "$_lp"; } 2>/dev/null\n', '          :\n')],
+  'E4': [('      if _kpd=$(ks_in_dir); then rm -rf "$_kpd.pre" 2>> "$LOG"; fi   # what lane K staged\n', '')],
+  # (Superseded by NWP-20261122-21: E5 was "the vault keeps the whole budget", which is now the code; E5 is the split back.)
+  'E5': [('  _invw=$_inw   # NWP-20261122-21: the vault keeps the whole budget\n', '  _invw=$(( _inw - 2 * _inshare ))\n')],
+  # NWP-20261122-21: lanes D and S
+  'S1': [('NOWHERE_RESTORE_OWNED="$_inlanes/de-owned" NOWHERE_KEEP_WAIT="$_inkr" ', 'NOWHERE_RESTORE_OWNED="$_inlanes/de-owned" ')],
+  'S2': [('      [ -z "$_inkr" ] || ( : > "$_inkr" ) 2>> "$LOG"   # the subshell form', '      :   # the subshell form')],
+  'S3': [('NOWHERE_KEEP_READY="$_inkr" NOWHERE_DOWNLOAD_WORKERS="$_invw" ', 'NOWHERE_DOWNLOAD_WORKERS="$_invw" ')],
+  'S4': [('        if [ -f "$_inlanes/D" ]; then read -r _derc < "$_inlanes/D" || _derc=1; fi\n', '')],
+  'S5': [('if [ -n "$_slrc" ]; then acct_restore "$uid" "$_slrc"; else acct_restore "$uid"; fi; _acrc=$?', 'acct_restore "$uid" 0; _acrc=$?')],
+  'S6': [('if [ -n "$_slrc" ]; then acct_restore "$uid" "$_slrc"; else acct_restore "$uid"; fi; _acrc=$?', 'acct_restore "$uid"; _acrc=$?')],
+  'S7': [('      rm -rf "/data/nowhere/acct-hold-$uid" 2>> "$LOG"   # NWP-20261122-21: what lane S staged, account rows in cleartext\n', '')],
+  'S8': [('          echo "$_dag" > "$_inlanes/D.pid"\n', '')],
+  'S9': [('        echo "$_sag" > "$_inlanes/S.pid"\n', '')],
+  'O1': [('remap_per_pkg "$USERDIR" "$_ceo"', 'remap_per_pkg "$USERDIR"')],
+  'O2': [('        _derl=1   # lane D ran this restore: its owned marker may stand (the DE reown below)\n', '')],
+  'O3': [('      _ceo=""; [ -n "$_inkr" ] && [ -e "$_inlanes/ce-owned" ] && _ceo=owned\n', '      _ceo=owned\n')],
+  'O4': [('        _deo=""; [ -n "$_derl" ] && [ -e "$_inlanes/de-owned" ] && _deo=owned', '        _deo=owned')],
+  'E6': [('    if [ -n "$_probe" ]; then\n      :   # the key check could not tell', '    in_lanes_early\n    if [ -n "$_probe" ]; then\n      :   # the key check could not tell')],
+  'E7': [('          [ -e "$_inlanes/stop" ] && { pkill -TERM -P "$_mag"; kill -TERM "$_mag"; } 2>/dev/null\n', '')],
+  'E8': [('    if _inksd=$(ks_in_dir); then rm -rf "$_inksd.pre" 2>> "$LOG"; fi\n', '    rm -rf "$APPCODE" 2>> "$LOG"\n    if _inksd=$(ks_in_dir); then rm -rf "$_inksd.pre" 2>> "$LOG"; fi\n')],
+  'D1': [('        case "$_lend" in *"$_lf"*) continue ;; esac   # ended before the join: not relayed, no dwell (NWP-20261211-05)\n', '')],
+  'D2': [('        if [ -e "$_inlanes/$_lf" ] || ! kill -0 "$_lp" 2>/dev/null; then\n          _lend="$_lend$_lf"\n', '        if :; then\n          _lend="$_lend$_lf"\n')],
+  'C1': [('  _inshare=$(( _inw / 4 ))\n', '  # a comment the cases cannot see\n  _inshare=$(( _inw / 4 ))\n')],
 }
 for a, b in R[m]:
     if s.count(a) != 1:
@@ -434,38 +780,71 @@ open(dst, 'w').write(s)
 PY
 }
 MFAIL=0
-# mut <id> <want: convict|survive> <description>
+# mut <id> convict <case> <assertion> <description>: only <case> runs, and the mutant is CONVICTED under a shell only when
+# the check labelled <assertion> (a prefix of its label) failed there. A failure of another check never counts: an early
+# case's failure would hide whether the named assertion sees the mutant at all (RF-001).
+# mut <id> survive - - <description>: every case runs and all pass.
 mut() {
-  local id="$1" want="$2" desc="$3" t s r
+  local id="$1" want="$2" cs="$3" as="$4" desc="$5" t s r fl hit
   t=$(mktemp -p "$W") || exit 2
   if ! mutate_to "$id" "$t" || cmp -s "$t" "$SUT"; then echo "  FAIL  mutant did not apply: $id $desc"; MFAIL=1; command rm -f "$t"; return; fi
   for s in $SHELLS; do
-    suite "$t" "$s" quiet >/dev/null 2>&1; r=$?
+    fl=$(mktemp -p "$W") || exit 2
     if [ "$want" = convict ]; then
-      if [ "$r" = 1 ]; then echo "  ok    CONVICTED [$s]: $id $desc"
-      else echo "  FAIL  NOT CONVICTED [$s] (rc=$r): $id $desc"; MFAIL=1; fi
+      FAILS="$fl" suite "$t" "$s" quiet "$cs" >/dev/null 2>&1; r=$?
+      hit=$(awk -v a="$as" 'index($0, a) == 1 { n++ } END { print n + 0 }' "$fl")
+      if [ "$r" = 1 ] && [ "$hit" -gt 0 ]; then echo "  ok    CONVICTED [$s] by '$as': $id $desc"
+      else
+        echo "  FAIL  NOT CONVICTED [$s] by '$as' (rc=$r): $id $desc"; MFAIL=1
+        sed 's/^/          failed instead: /' "$fl"
+      fi
     else
+      FAILS="$fl" suite "$t" "$s" quiet >/dev/null 2>&1; r=$?
       if [ "$r" = 0 ]; then echo "  ok    SURVIVED as it must [$s]: $id $desc"
       else echo "  FAIL  the control mutant did not survive [$s] (rc=$r): $id $desc"; MFAIL=1; fi
     fi
+    command rm -f "$fl"
   done
   command rm -f "$t"
 }
 command -v python3 >/dev/null 2>&1 || { echo "FAIL: no python3 on this host -- the mutants did NOT run" >&2; exit 2; }
-echo "== mutants (each must CONVICT under every shell found) =="
-mut N1 convict "the lanes run in the foreground (L1: no overlap with #de)"
-mut N2 convict "a lane starts before the vault lands (L1: the vault does not end before every other start)"
-mut N3 convict "the download share is not divided (L2: W is 24, not 6)"
-mut N4 convict "lane M writes NOWHERE_PROGRESS (L2: its P is the foreground's)"
-mut N5 convict "the verdict's precedence reversed (L3: BLANK NET names apps, not de)"
-mut N6 convict "the BLANK NET arm keeps APPCODE (L3b: lane A's set is left)"
-mut N7 convict "a missing status file read as 0 (L6: +media for a lane that died)"
-mut N8 convict "_mdrc not read back from lane M (L5b: !media(rc=1) for a skip)"
-mut N9 convict "the rescan before the join (L5: a rescan after a #media 1)"
-mut N10 convict "the relay goes back to lane M after K (L7: media after keys)"
-mut N11 convict "the relay does not hold a lane's frame for the daemon's poll (L7b: media, finishing, appcode unseen)"
-mut N12 convict "the media tail writes lane M's progress file (L7b: its finishing lines replace the media label)"
-mut N13 convict "no lane dir, and the stale staging is kept (L8: the planted .appcode set and .pre are left)"
-mut C1 survive "control: a comment line added (must SURVIVE)"
+echo "== mutants (each must CONVICT under every shell found, by the assertion it names) =="
+mut N1 convict L1 "L1 the #de start precedes the #media, #apps and #keys ends" "the lanes run in the foreground (no overlap with #de)"
+mut N2 convict V3 "V3 no restore started at all" "a lane starts before the key guards (a NEEDKEY sign-in starts the #keys restore)"
+mut N3 convict L2 "L2 (-) the #de restore's W is 6" "the download share is not divided (W is 24, not 6)"
+mut N4 convict L2 "L2 (-) lane M's P ends in .M" "lane M writes NOWHERE_PROGRESS (its P is the foreground's)"
+mut N5 convict L3 "L3 the BLANK NET line names de" "the verdict's precedence reversed (BLANK NET names apps, not de)"
+mut N6 convict L3b "L3b no .appcode left" "the BLANK NET arm keeps APPCODE (lane A's set is left)"
+mut N7 convict L6 "L6 the IN line names" "a missing status file read as 0 (+media for a lane that died)"
+mut N8 convict L5b "L5b the IN line names" "_mdrc not read back from lane M (!media(rc=1) for a skip)"
+mut N9 convict L5 "L5 no rescan" "the rescan before the join (a rescan after a #media 1)"
+mut N10 convict L7 "L7 never an earlier label after a later one" "the relay goes back to lane M after K (media after keys)"
+mut N11 convict L7c "L7c the reader saw the foreground, then media" "the relay does not hold a lane's frame for the daemon's poll (media, finishing, appcode unseen)"
+mut N12 convict L7d "L7d the reader saw the foreground, then media" "the media tail writes lane M's progress file (its finishing lines replace the media label)"
+mut N13 convict L8 "L8 the stale .appcode set is removed" "no lane dir, and the stale staging is kept (the planted .appcode set is left)"
+mut E1 convict L1 "L1 the #media and #keys starts precede the vault's end" "lane K starts after the vault again"
+mut E2 convict V1 "V1 the planted .appcode set survives untouched" "lane A starts beside the vault (the planted .appcode set is replaced)"
+mut E3 convict V1 "V1 the reply came within 5 s" "the failure arm sends no TERM (the BLANK waits for the downloads)"
+mut E4 convict V1 "V1 no keystore-in/11.pre left" "the failure arm leaves keystore-in/<uid>.pre"
+mut E5 convict L2 "L2 (-) the vault's W is the whole budget" "the vault's budget split again beside the lanes (its W is 12, not 24)"
+mut S1 convict LD1 "LD1 the #de keep-list read follows the vault's keep-ready signal" "lane D started without NOWHERE_KEEP_WAIT (it reads the keep list before the vault wrote it)"
+mut S2 convict LD2 "LD2 no keep wait ran out" "the arm's keep-ready touch at the vault's landing removed (a vault that never signals holds lane D)"
+mut S3 convict LD1 "LD1 the #de keep-list read precedes the vault's end" "the vault's command names no NOWHERE_KEEP_READY (lane D waits for the landing)"
+mut S4 convict L3b "L3b the BLANK NET line names de" "lane D's status not read (a #de exit 5 reads as 1 and the sign-in lands)"
+mut S5 convict LS1 "LS1 the BLANK NET line names sys" "lane S's status ignored (acct_restore told 0 for a #sys exit 5)"
+mut S6 convict L1 "L1 exactly one #sys restore" "acct_restore fetches #sys again after lane S"
+mut S7 convict V1 "V1 no acct-hold-11 left" "the vault-failure arm leaves acct-hold-<uid> (lane S's account rows in cleartext)"
+mut S8 convict V1 "V1 the reply came within 5 s" "lane D writes no pid file (the failure arm cannot stop its agent; the BLANK waits for its download)"
+mut S9 convict V1 "V1 the reply came within 5 s" "lane S writes no pid file (the failure arm cannot stop its agent; the BLANK waits for its download)"
+mut O1 convict L1 "L1 the CE reown is told owned" "the CE reown ignores the vault's owned marker"
+mut O2 convict L1 "L1 the DE reown is told owned" "the DE reown ignores lane D's owned marker (_derl never set)"
+mut O3 convict LO "LO the CE reown runs whole" "the CE reown told owned with no marker"
+mut O4 convict LO "LO the DE reown runs whole" "the DE reown told owned with no marker"
+mut E6 convict V3 "V3 no restore started at all" "in_lanes_early runs before the key guards (a NEEDKEY sign-in starts #media and #keys)"
+mut E7 convict V4 "V4 the reply came within 5 s" "lane M does not check the stop after its pid write (its agent runs on)"
+mut E8 convict V6 "V6 the planted .appcode set survives untouched" "the no-lane-dir path removes .appcode before the vault"
+mut D1 convict J1 "J1 the join relayed no lane frame" "an ended lane is still relayed and dwells (relays, and in-join over 300 ms)"
+mut D2 convict L7c "L7c the reader saw the foreground, then media" "a lane still running at the join is not relayed (media, finishing, appcode, keys unseen)"
+mut C1 survive - - "control: a comment line added (must SURVIVE)"
 [ "$MFAIL" = 0 ] || exit 1
-echo "all mutants convicted, the control survived"
+echo "all mutants convicted by their named assertions, the control survived"

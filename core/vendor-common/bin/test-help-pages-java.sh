@@ -10,7 +10,10 @@
 # combo screen (NWP-20261130-11; test-gate-help-combo-java.sh runs that screen's own cases), whose topics open in place
 # (GateHelpTopic, NWP-20261208-26; the page dialog showGateHelpPage is gone) and show moreLine with no words of their
 # own, and none of these reads HelpPages. Both Profile home arrays end with a
-# "Help" row that runs showHelp; showHelp lists
+# "Help" row that runs showHelp; (Superseded by NWP-20261122-22: "Both Profile home arrays end with a "Help" row that
+# runs showHelp" -- the Session tab has no menu card. Help's one door is the Settings tab's "?": the sheet's first card,
+# "Help", runs showHelp and its second runs showReportIssue; a session the sheet is not offered to (a LOCAL one) runs
+# showHelp from the "?" directly; showConfirm runs no showHelp and draws no sectionCard.) showHelp lists
 # HelpPages.TITLES and opens a topic in place through showHelpPage, which builds its step cards from HelpPages.steps
 # through HelpCards.cards, shows moreLine and runs close on Back from the first card (NWP-20261122-08,
 # NWP-20261126-08); no Help method, the card screen's helpers (HELP_PAGE_HELPERS below) included, reads a profile name or a daemon reply.
@@ -24,6 +27,8 @@
 # NWP-20261130-14 (decision 2026-11-06): Backup moved from Gate settings to Owner settings. The cases pin that Gate
 # settings does not name it and that the same Owner settings step does, byte for byte. Owner settings is now 648.
 # NWP-20261130-11 adds the log-off step to the gate's page 3, which keeps within the limit (5 steps).
+# NWP-20261122-22: Report a device issue moves from Gate settings to Owner settings, joined to its System settings
+# step; that page's other unpinned steps are shortened so it keeps to 6 steps and 650 characters (now 647).
 #
 # ⚠ IT FAILS WHEN THERE IS NO JAVAC, IT NEVER SKIPS. javac comes from PATH, else from the build host's JDK below;
 # the version is printed first so the log proves which compiler ran.
@@ -92,7 +97,7 @@ HELP_PAGE_HELPERS='helpCardPicture helpCardDrop helpCardFling helpCardChips help
 # source_check <ChooserActivity.java> <ProfileActivity.java> <HelpPages.java> <GateHelpPages.java> <GateHelpTopic.java>
 # -> 0 when the wiring holds, 1 otherwise.
 source_check() {
-  local chooser="$1" profile="$2" pages="$3" gatepages="$4" topic="$5" gate gatenav topicsrc home help page cardsrc h body k n lits rest arrays f bad=0
+  local chooser="$1" profile="$2" pages="$3" gatepages="$4" topic="$5" gate gatenav topicsrc home help page cardsrc h body k n lits rest settings f bad=0
   gate=$(method "$chooser" 'private void showGateHelp\\(\\)')
   gatenav=$(method "$chooser" 'private GateHelpScreen\\.Nav gateHelpNav\\(\\)')
   home=$(method "$profile" 'private void showConfirm\\(\\)')
@@ -132,26 +137,15 @@ source_check() {
   n=$(printf '%s\n%s\n' "$gate" "$topicsrc" | grep -cE 'startActivity|Intent|WebView|Uri\.|AlertDialog')
   [ "$n" -eq 0 ] || { echo "  FAIL  the gate's Help leaves the gate (an activity, a link, a dialog)" >&2; bad=1; }
 
-  # S2 both home arrays: "Help" last, and the runnable at the same index is showHelp.
-  arrays=$(printf '%s\n' "$home" | perl -0ne '
-    my @calls = /sectionCard\(ll, null,(.*?)\}, false, ProfileHomeFit\.MENU_GAP\);/sg;
-    print scalar(@calls), "\n";
-    for my $c (@calls) {
-      my ($l) = $c =~ /new String\[\]\{(.*?)\}/s; my ($r) = $c =~ /new Runnable\[\]\{(.*)$/s;
-      my @l = map { s/^\s+|\s+$//gr } split /,/, ($l // "");
-      my @r = map { s/^\s+|\s+$//gr } split /,(?=\s*\(\) ->)/, ($r // "");
-      my ($li) = grep { $l[$_] eq q{"Help"} } 0..$#l; my ($ri) = grep { $r[$_] eq q{() -> showHelp()} } 0..$#r;
-      printf "%d %d %s %s\n", scalar(@l), scalar(@r), $li // "-", $ri // "-";
-    }')
-  n=$(printf '%s\n' "$arrays" | head -1)
-  [ "$n" = 2 ] || { echo "  FAIL  showConfirm has $n home arrays, want 2 (stored and throwaway)" >&2; bad=1; }
-  while read -r nl nr li ri; do
-    [ -n "$nl" ] || continue
-    if [ "$li" = - ] || [ "$ri" = - ] || [ "$nl" != "$nr" ] || [ "$li" != "$ri" ] || [ "$li" != "$((nl - 1))" ]; then
-      echo "  FAIL  a home array: $nl labels, $nr runnables, \"Help\" at <$li>, showHelp at <$ri>; want Help last, at the" \
-           "same index" >&2; bad=1
-    fi
-  done < <(printf '%s\n' "$arrays" | tail -n +2)
+  # S2 Help's door (NWP-20261122-22: it was the last row of both home arrays): the Settings tab's "?". Under
+  # SettingsRows.helpSheet its sheet's first card is "Help" and index 0 runs showHelp, the other Report an issue;
+  # otherwise the "?" runs showHelp itself. showConfirm runs no showHelp and draws no menu card.
+  settings=$(method "$profile" 'private void showSettings\\(\\)')
+  [ -n "$settings" ] || { echo "  FAIL  showSettings not found in $profile" >&2; bad=1; }
+  printf '%s\n' "$settings" | perl -0ne 'exit(/if \(SettingsRows\.helpSheet\(st, offline, hasName\)\) \{\s*help\.setOnClickListener\(v -> SheetDialog\.picker\(this, new PopupSheet\.Picker\("Help and Report an issue",\s*java\.util\.Arrays\.asList\(\s*new PopupSheet\.Option\("Help", [^\n]*\n\s*new PopupSheet\.Option\("Report an issue", [^\n]*\n\s*idx -> \{ if \(idx == 0\) showHelp\(\); else showReportIssue\(\); \}\)\);\s*\} else \{\s*help\.setOnClickListener\(v -> showHelp\(\)\);\s*\}/s ? 0 : 1)' \
+    || { echo "  FAIL  the Settings tab's \"?\" is not Help's door: the sheet's first card Help runs showHelp under SettingsRows.helpSheet, else the \"?\" runs showHelp" >&2; bad=1; }
+  n=$(printf '%s\n' "$home" | grep -cE 'showHelp\(|sectionCard\(')
+  [ "$n" -eq 0 ] || { echo "  FAIL  showConfirm runs showHelp or draws a menu card again ($n lines)" >&2; bad=1; }
 
   # S3 Profile › Help: the list is HelpPages.TITLES, and a topic opens in place under its row (NWP-20261126-08); its
   # cards come from HelpPages.steps through HelpCards.cards, moreLine shows under the last, and Back on the first
@@ -233,13 +227,21 @@ mut "M2 two titles swapped" pages \
 mut "M3 a body given the word secure" pages 's/tap the mode beside an app/tap the mode beside a secure app/' \
   || fails=$((fails+1))
 mut "M4 a body over 650 characters" gate \
-  's/("Enter your profile name and passphrase, then tap Unlock\.")/$1 . " + \"" . ("x" x 600) . "\""/e' \
+  's/("Enter your profile name and passphrase, then tap the arrow\.")/$1 . " + \"" . ("x" x 600) . "\""/e' \
   || fails=$((fails+1))
 mut "M5 a page with 2 steps" pages \
   's/(\{ \/\/ page 5[^\n]*\n(?:\s*"[^\n]*\n(?:\s*\+ "[^\n]*\n)*){2})(?:\s*"[^\n]*\n(?:\s*\+ "[^\n]*\n)*)+/$1/' \
   || fails=$((fails+1))
-mut "M6 the throwaway array's Help row removed" profile \
-  's/(new String\[\]\{"Security", "Preferences"), "Help"\}(,\s*new Runnable\[\]\{\(\) -> showSecurity\(\), \(\) -> showPreferences\(\)), \(\) -> showHelp\(\)\}/$1}$2}/' \
+# (Superseded by NWP-20261122-22: M6 was "the throwaway array's Help row removed"; the arrays are gone. M6, M6b and
+# M6c break the door that replaced them.)
+mut "M6 a LOCAL session's \"?\" opens no Help" profile \
+  's/\} else \{ \/\/ a LOCAL session'"'"'s home had Help and no Report an issue\n(\s*)help\.setOnClickListener\(v -> showHelp\(\)\);/} else {\n$1help.setOnClickListener(v -> {});/ or die "M6"' \
+  || fails=$((fails+1))
+mut "M6b the sheet's Help card opens Report an issue" profile \
+  's/idx -> \{ if \(idx == 0\) showHelp\(\); else showReportIssue\(\); \}/idx -> { if (idx == 1) showHelp(); else showReportIssue(); }/ or die "M6b"' \
+  || fails=$((fails+1))
+mut "M6c the Help row back on Profile home" profile \
+  's/(\n(\s*)\/\/ NWP-20261213-02: no Done link\.)/\n$2sectionCard(ll, null, new String[]{"Help"}, new Runnable[]{() -> showHelp()}, false, ProfileHomeFit.CARD_GAP);$1/ or die "M6c"' \
   || fails=$((fails+1))
 mut "M7 GateHelpTopic shows its own support line, not GateHelpPages.moreLine()" topic \
   's/GateHelpPages\.moreLine\(\)/"More help is on the support pages."/ or die "M7"' \
@@ -258,21 +260,23 @@ mut "M11 the Owner settings page removed" gate \
    s/^\s+\{ \/\/ page 2: Owner settings\n.*?^\s+\},\n//ms or die "M11: page"' \
   || fails=$((fails+1))
 mut "M12 a seventh step on a gate page" gate \
-  's/^(\s+)("Lock screen clock: [^\n]*"\n\s+\+ "[^\n]*",)$/$1$2\n$1"Tap Back.",/m or die "M12"' \
+  's/^(\s+)("The gate › Lock screen clock: [^\n]*"\n\s+\+ "[^\n]*",)$/$1$2\n$1"Tap Back.",/m or die "M12"' \
   || fails=$((fails+1))
 mut "M13 (G6) the sun/moon step reverted to its text before NWP-20261124-15" gate \
   's/"The sun or moon left of \? switches between light and dark, unless the owner has locked the look in Owner "\n\s+\+ "settings\.",/"The sun or moon left of ? switches between light and dark.",/ or die "M13"' \
   || fails=$((fails+1))
+# NWP-20261122-22: M14 and M16 anchor on the step's new words ("The sliders at the top right open Settings"; it said
+# "The gear at the top right opens Settings").
 mut "M14 Store settings named on Gate settings again" gate \
-  's/"The gear at the top right opens Settings\. Wi-Fi: join a network\.",/"The gear at the top right opens Settings. Wi-Fi: join a network. Store settings: choose where profiles are saved.",/ or die "M14"' \
+  's/"The sliders at the top right open Settings\. Wi-Fi: join a network\.",/"The sliders at the top right open Settings. Wi-Fi: join a network. Store settings: choose where profiles are saved.",/ or die "M14"' \
   || fails=$((fails+1))
 mut "M15 Store settings dropped from Owner settings" gate \
-  's/ Store settings: choose where profiles "\n\s+\+ "are saved\. Backup: choose how often\.",/",/ or die "M15"' \
+  's/ Your data › Store settings and "\n\s+\+ "Backup: where profiles are saved, and how often\.",/",/ or die "M15"' \
   || fails=$((fails+1))
 mut "M16 Backup named on Gate settings (case: Backup under Owner settings only)" gate \
-  's/"The gear at the top right opens Settings\. Wi-Fi: join a network\.",/"The gear at the top right opens Settings. Wi-Fi: join a network. Backup: choose how often.",/ or die "M16"' \
+  's/"The sliders at the top right open Settings\. Wi-Fi: join a network\.",/"The sliders at the top right open Settings. Wi-Fi: join a network. Backup: choose how often.",/ or die "M16"' \
   || fails=$((fails+1))
 mut "M17 Backup dropped from Owner settings (case: GateHelpPages.body(2) has no step WANT_OWNER_STORE)" gate \
-  's/are saved\. Backup: choose how often\.",/are saved.",/ or die "M17"' \
+  's/Your data › Store settings and "\n(\s+)\+ "Backup: where profiles are saved, and how often\.",/Your data › Store settings: "\n${1}+ "where profiles are saved.",/ or die "M17"' \
   || fails=$((fails+1))
 [ "$fails" -eq 0 ] && echo "== all mutations convicted" || { echo "== $fails mutation(s) not convicted"; exit 1; }

@@ -399,7 +399,7 @@ func TestSigninSummaryPrefetchCountsCapCalls(t *testing.T) {
 	}
 }
 
-// The thirteen lines a sign-in writes, every field at its widest, fit the reader's bound and read back.
+// The eighteen lines a sign-in writes, every field at its widest, fit the reader's bound and read back.
 func TestSigninSummaryWidestFits(t *testing.T) {
 	n := "999999999999"
 	b15 := "999999999999999"
@@ -411,7 +411,7 @@ func TestSigninSummaryWidestFits(t *testing.T) {
 	}
 	b.WriteString("v=1 scope=media " + wide + " user_files=" + n + " user_bytes=999999999999999 other_files=" + n + " other_bytes=999999999999999\n")
 	b.WriteString("v=1 parked apps=999999999 ce_kib=" + n + " de_kib=" + n + "\n")
-	for _, w := range []string{"in", "reap", "reap", "reown", "reown", "reown", "acct"} {
+	for _, w := range []string{"in", "reap", "reap", "reown", "reown", "reown", "acct", "home", "create", "switch"} { // NWP-20261211-16: the gate's three
 		b.WriteString("v=1 phase=" + w + " ms=" + n + "\n")
 	}
 	n9 := "999999999" // NWP-20261208-01: the #apps index count and the last #apps seal's record
@@ -428,6 +428,9 @@ func TestSigninSummaryWidestFits(t *testing.T) {
 	if got["signin_media_unfetched_bytes"] != b15 || got["signin_vault_fetched_bytes"] != b15 || got["signin_sys_write_ms"] != n {
 		t.Errorf("the widest file: media unfetched_bytes %q vault fetched_bytes %q sys write_ms %q", got["signin_media_unfetched_bytes"],
 			got["signin_vault_fetched_bytes"], got["signin_sys_write_ms"])
+	}
+	if got["signin_home_ms"] != n || got["signin_create_ms"] != n || got["signin_switch_ms"] != n {
+		t.Errorf("the widest file: home %q create %q switch %q", got["signin_home_ms"], got["signin_create_ms"], got["signin_switch_ms"])
 	}
 	if got["signin_apps_index_pkgs"] != n9 || got["lastseal_apps_vanished"] != n9 || got["lastseal_apps_guard"] != "refused" {
 		t.Errorf("the widest file: apps index %q lastseal vanished %q guard %q", got["signin_apps_index_pkgs"],

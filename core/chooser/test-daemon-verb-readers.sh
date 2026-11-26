@@ -94,12 +94,13 @@ ChooserActivity:doGateRollback -> ROLLBACK-GATE # gateRollbackRequest
 ChooserActivity:refreshCreditLostNotice -> CLEAR-CREDIT-LOST # creditLostClearCommand
 ChooserActivity:evictRecheck -> EVICT-RECHECK,EVICT-RECHECK-SAVED # WipeOnSave.recheckVerb
 ChooserActivity:maybeMirrorWifi -> WIFI-ADOPT # WifiMirrorLine.adoptRequest
+ChooserActivity:ensureUserSwitchWatcher -> SIGNIN-HOME # SigninHomeClock.onSwitched, a one-line OK / ERR-ARGS / ERR-STATE reply (NWP-20261211-16)
 ChooserActivity:saveDeviceName -> SET-DEVICE-LABEL # DeviceName.request, a one-line OK / ERR-ARGS / ERR reply
 ChooserActivity:startSyncStatusWatcher -> PREFETCH-ARM,PREFETCH-DISARM,REKEY-WAIT-NET,REKEY-WAIT-WIFI,REKEY-ARM,REKEY-WAIT-BATTERY # ternaries
 ProfileActivity:doLogoffImpl -> EXPECT-SHRINK-INFERRED # StringBuilder ip
 ProfileActivity:runTieVerb -> SE-TIE,SE-UNTIE # verb parameter
 ProfileActivity:addCreditsScreen -> CLAIM,CLAIM2 # PlanChoice.claimRequest
-ProfileActivity:showStorage -> REPAIR-WALLET # WalletRepairCopy.CHECK_REQUEST / CONFIRM_REQUEST, one-line replies
+ProfileActivity:buildStorageCard -> REPAIR-WALLET # WalletRepairCopy.CHECK_REQUEST / CONFIRM_REQUEST, one-line replies
 ProfileActivity:showConfirm -> GET-CLAIM-NOTICE,CLAIM-NOTICE-SHOWN # ClaimNoticeCopy.GET_REQUEST / ackRequest(n), one-line replies
 ProfileActivity:probeSession -> GET-SESSION-TYPE,GET-OFFLINE,GET-SESSION-NAME,OTA-AFTER-LOGOFF # the Sender ProfileProbe.run asks (the verb comes from ProfileProbe), one-line replies; OTA-STATUS stays a literal roundTripLines
 TelArrival:untilAnswered -> SEAL-TEL,SEAL-MMS # telRequest / mmsRequest from SmsDeliverReceiver
@@ -111,7 +112,7 @@ UnarchiveService:restoreOnlyListLocked -> RESTORE-ODDATA # OdRestoreList.request
 ShrinkAndroidSender:send -> EXPECT-SHRINK-ANDROID # ShrinkAndroidArm.payload, a one-line OK / NONE / ERR / BUSY reply (NWP-20261210-01)'
 # VERB File:method COUNT # why the one-line read is correct. COUNT = one-line calls of VERB in that method.
 export ARG_DEPENDENT='REPORT-ISSUE ProfileActivity:sendReportOn 1 # the send (reportRequestJson(.., false)) gets one OK <ticket> / ERR-... line; core/agent report_issue.go handleReportIssue writes more only for the preview
-REPORT-ISSUE ChooserActivity:buildReportScreen 1 # same: gateReportJson(.., false) is the send; handleReportIssue answers it with one line
+REPORT-ISSUE ChooserActivity:sendGateReportOn 1 # same: gateReportJson(.., false) is the send; handleReportIssue answers it with one line
 GET-OTA-TIME ChooserActivity:otaTimeCheck 1 # core/agent main.go name == "GET-OTA-TIME" writes exactly one line (otaTimeGet(): HH:MM or empty)
 GET-OTA-TIME ChooserActivity:onResume 1 # same arm, always one line
 GET-OTA-TIME ChooserActivity:showOtaTimePicker 1 # same arm, always one line

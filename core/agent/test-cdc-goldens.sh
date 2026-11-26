@@ -35,7 +35,7 @@ mut "C1 packChunk returns its input"     main.go 'return zstdEnc.EncodeAll(c, ni
 mut "C2 seal nonce from an unkeyed hash" main.go 'mac := hmac.New(sha256.New, key)' 'mac := sha256.New()'
 mut "C3 tar uid 1"                       incremental_seal.go 'hdr.Uid, hdr.Gid = 0, 0' 'hdr.Uid, hdr.Gid = 1, 0'
 mut "C4 cdcMax 128 KiB"                  main.go 'cdcMax  = 4 * 1024 * 1024' 'cdcMax  = 128 * 1024'
-mut "C5 fragment gets a trailer"         incremental_seal.go 'return torn, tw.Flush()' 'return torn, tw.Close()'
+mut "C5 fragment gets a trailer"         incremental_seal.go 'return torn, es, tw.Flush()' 'return torn, es, tw.Close()'
 mut "C6 gear seed +1"                    main.go 'x := uint64(0x9E3779B97F4A7C15)' 'x := uint64(0x9E3779B97F4A7C16)'
 mut "C7 cdcMask 2^19-1"                  main.go 'cdcMask = (1 << 20) - 1' 'cdcMask = (1 << 19) - 1'
 mut "C8 cdcMin 512 KiB"                  main.go 'cdcMin  = 256 * 1024' 'cdcMin  = 512 * 1024'

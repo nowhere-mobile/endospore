@@ -84,7 +84,11 @@ IFS= read -r -d '' P_CARD_ASK <<'EOF'
         }, "nowhere-update-card-notes").start();
 EOF
 IFS= read -r -d '' P_CARD_BUTTON <<'EOF'
-        card.addView(accentButton("Sign out & install", () -> confirmSignOutAndInstall(local)), btnLp(dp(12)));
+        install.setOnClickListener(v -> confirmSignOutAndInstall(local));
+        LinearLayout.LayoutParams ilp = new LinearLayout.LayoutParams(WRAP, WRAP);
+        ilp.topMargin = dp(8);
+        ilp.gravity = Gravity.START;
+        card.addView(install, ilp);
     }
 EOF
 IFS= read -r -d '' P_CARD_WHEN <<'EOF'
@@ -175,7 +179,7 @@ mut "C1 the version line opens what's new"           C 's/swCurrent\.setOnClickL
 mut "C2 the update line opens what's in it"          C 's/msg\.setOnClickListener\(v -> showOtaNotes\(OtaNotes\.Mode\.NEW\)\);/msg.setOnClickListener(v -> showOtaNotes(OtaNotes.Mode.IN_IT));/' || fails=$((fails+1))
 mut "C3 the dialog title is fixed"                   C 's/GateNoticeSheets\.otaNotes\(view\.title, view\.body\)/GateNoticeSheets.otaNotes("What\x27s new", view.body)/' || fails=$((fails+1))
 mut "C4 the mode never reaches render"               C 's/roundTripLines\("OTA-NOTES\x5cn", 5000\), mode\);/roundTripLines("OTA-NOTES\x5cn", 5000), OtaNotes.Mode.NEW);/' || fails=$((fails+1))
-mut "C5 a third line opens the notes"                C 's/(        TextView swHdr = new TextView\(this\);\n)/$1        swHdr.setOnClickListener(v -> showOtaNotes(OtaNotes.Mode.NEW));\n/' || fails=$((fails+1))
+mut "C5 a third line opens the notes"                C 's/(        final LinearLayout swCard = gsCard\(\);\n)/$1        swCard.setOnClickListener(v -> showOtaNotes(OtaNotes.Mode.NEW));\n/' || fails=$((fails+1))
 mut "C6 the notes read runs on the UI thread"       C 's/\}, "nowhere-ota-notes"\)\.start\(\);/}, "nowhere-ota-notes").run();/' || fails=$((fails+1))
 mut "C7 the notes thread never starts"              C 's/\}, "nowhere-ota-notes"\)\.start\(\);/}, "nowhere-ota-notes");/' || fails=$((fails+1))
 # Profile's Update card (NWP-20261124-14): K by the cases, P by a pin
@@ -184,7 +188,7 @@ mut "K2 an unended reply drawn as text"              O 's/        if \(!parse\(l
 mut "K3 the card shows the running notes"            O 's/return render\(lines, Mode\.NEW\)\.body;/return render(lines, Mode.NEW).body + "\x5cn" + bullets(parse(lines).running.points);/' || fails=$((fails+1))
 mut "K4 the heading words changed"                   O 's/"What\x27s in this update"/"What\x27s new"/' || fails=$((fails+1))
 mut "P1 the notes asked on the UI thread"            P 's/\}, "nowhere-update-card-notes"\)\.start\(\);/}, "nowhere-update-card-notes").run();/' || fails=$((fails+1))
-mut "P2 a second button on the card"                 P 's/(        card\.addView\(accentButton\("Sign out & install", \(\) -> confirmSignOutAndInstall\(local\)\), btnLp\(dp\(12\)\)\);\n)/$1        card.addView(secondaryButton("Not now", () -> {}), btnLp(dp(10)));\n/' || fails=$((fails+1))
+mut "P2 a second button on the card"                 P 's/(        card\.addView\(install, ilp\);\n)/$1        card.addView(secondaryButton("Not now", () -> {}), btnLp(dp(10)));\n/' || fails=$((fails+1))
 mut "P3 the notes thread never starts"               P 's/\}, "nowhere-update-card-notes"\)\.start\(\);/}, "nowhere-update-card-notes");/' || fails=$((fails+1))
 mut "P4 the card bypasses cardNotes"                 P 's/OtaNotes\.cardNotes\(DaemonSocket\.roundTripLines\("OTA-NOTES\x5cn", 5000\)\)/OtaNotes.render(DaemonSocket.roundTripLines("OTA-NOTES\x5cn", 5000), OtaNotes.Mode.NEW).body/' || fails=$((fails+1))
 mut "P5 a replaced card still written"               P 's/ \|\| !card\.isAttachedToWindow\(\)\)/)/' || fails=$((fails+1))

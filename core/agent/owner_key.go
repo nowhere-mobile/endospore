@@ -556,7 +556,7 @@ func ownerKeyIOErr(err error) string {
 func ownerModeCmd(name string) bool {
 	switch name {
 	case "GET-TELPUB", "SET-BINDING", "GET-BINDINGS", "DELETE-BINDING", "GET-NOTICE-NUMBER", "SET-NOTICE-NUMBER",
-		"REPAIR-BINDINGS", "SET-SIM-MINE":
+		"REPAIR-BINDINGS", "SET-SIM-MINE", "SET-SIM-RELAY":
 		return true
 	}
 	return false
@@ -662,6 +662,9 @@ func refusedStoreConfigCaller(conn net.Conn, name string) bool {
 // SET-DEVICE-LABEL (NWP-20261114-24) is one: only the gate's first-run setup names the phone.
 // DROP-SSAID (NWP-20261115-01) is one: only the user-0 gate abandons a sign-in's user, and a roamed caller would remove
 // another user's SSAID files.
+// SIGNIN-HOME (NWP-20261211-16) is one: only the gate times a sign-in, and a roamed session could write its own numbers.
+// SSAID-PREP (NWP-20261211-07) is one: only the gate creates a sign-in's user, and a roamed caller would replace the
+// gate's prepared SSAID seed.
 // RERUN-REAP (NWP-20261125-15) is one: only the gate re-runs a teardown, and a roamed caller could queue the removal of
 // another user.
 func gateOnlyCmd(name string) bool {
@@ -674,6 +677,10 @@ func gateOnlyCmd(name string) bool {
 		"REKEY-ARM", "REKEY-DISARM", "REKEY-WAIT-WIFI", "REKEY-WAIT-NET", "REKEY-WAIT-BATTERY":
 		return true
 	case "SAVE-NET-UNMETERED", "SAVE-NET-METERED":
+		return true
+	case "SIGNIN-HOME":
+		return true
+	case "SSAID-PREP": // its own case: test-gate-only-verbs.sh pins the SEED-SSAID line byte for byte
 		return true
 	}
 	return false

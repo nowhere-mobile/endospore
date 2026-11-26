@@ -16,7 +16,7 @@
 #   S4 Send shows no "Sending…" status line, and sendReportOn and renderReportResult hold no StatusLine.busy( or
 #      StatusLine.error(;
 #   S5 a failure changes the sheet to failed(reply), and its Try again (inPlace) sends the same noteText again.
-# The repair sheet's wiring in showStorage is pinned by core/chooser/tests/wallet-repair/run.sh (U10 there).
+# The repair sheet's wiring in buildStorageCard is pinned by core/chooser/tests/wallet-repair/run.sh (U10 there).
 #
 # ⚠ IT FAILS WHEN THERE IS NO JAVAC, IT NEVER SKIPS. javac comes from PATH, else from the build host's JDK below;
 # the version is printed first so the log proves which compiler ran.

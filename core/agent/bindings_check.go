@@ -23,6 +23,8 @@ import (
 // trusted only when it reads back byte for byte through serializeLine, with no CR; any other line is DAMAGED, and so
 // is the file's last line when it has no newline (it was cut short, and may have lost an owner). The file is FLAWED
 // when it has a damaged line, no "v1" header, or no content at all. Only an ABSENT file means there are no SIM links.
+// A SIM line has five fields, or six when its call-relay gate switch is off, the sixth exactly "norelay" (NWP-20261214-03,
+// parseLineStrict).
 //   - Every reader uses the lines that read back, exactly as before: v1 and v2 arrivals on those lines, TEL-OWNER and
 //     the TEL-OWNED lists (the #158 outbound gate and the #176 SIM scope, which the chooser acts on), GET-BINDINGS.
 //   - A v2 arrival on a SIM that no good line holds is UNRESOLVED while the file is flawed, never unbound: its line
@@ -170,16 +172,23 @@ func parseBindingsText(s string) bindingsState {
 }
 
 // parseLineStrict parses one line and reports false unless serializeLine writes it back byte for byte and it holds no
-// CR. That refuses a line without its five fields, a sub_id serializeLine would not write ("+2", "02"), an ICCID that
-// normalises to nothing, a label that is not canonical base64, a visibility other than the three serializeLine writes
-// (normVisibility would read it as "open", the least private dial), and an owner list with no owner or with any pair
-// that is not "<ref>:<pub>" (the old reader dropped that co-owner silently).
+// CR. That refuses a line without its five fields (or six, the sixth exactly "norelay"), a sub_id serializeLine would
+// not write ("+2", "02"), an ICCID that normalises to nothing, a label that is not canonical base64, a visibility other
+// than the three serializeLine writes (normVisibility would read it as "open", the least private dial), and an owner
+// list with no owner or with any pair that is not "<ref>:<pub>" (the old reader dropped that co-owner silently).
+//
+// NWP-20261214-03: THE RELAY SWITCH FIELD. A sixth field "norelay" says the SIM's call-relay gate switch is off
+// (docs/call-relay.md 6.2a); a line without it reads on, so every line written before the field existed reads on and
+// nothing on disk changes for a SIM whose switch was never turned off. Any other sixth field, or a seventh, fails the
+// read-back and is damaged. A daemon from before this change reads a "norelay" line as damaged, so its SIM reads
+// UNRESOLVED there, never unbound and never the device owner's -- the safe direction the header above requires.
 func parseLineStrict(line string) (simBinding, bool) {
 	if strings.ContainsRune(line, '\r') {
 		return simBinding{}, false
 	}
 	f := strings.Split(line, "|")
-	if len(f) != 5 {
+	relayOff := len(f) == 6 && f[5] == relayOffField
+	if len(f) != 5 && !relayOff {
 		return simBinding{}, false
 	}
 	sub, err := strconv.Atoi(f[0])
@@ -190,7 +199,7 @@ func parseLineStrict(line string) (simBinding, bool) {
 	if err != nil {
 		return simBinding{}, false
 	}
-	b := simBinding{SubID: sub, ICCID: f[1], Label: string(lb), Visibility: f[3]} // any other dial fails the read-back
+	b := simBinding{SubID: sub, ICCID: f[1], Label: string(lb), Visibility: f[3], RelayOff: relayOff} // any other dial fails the read-back
 	for _, pair := range strings.Split(f[4], ",") {
 		kv := strings.Split(pair, ":")
 		if len(kv) != 2 || kv[0] == "" || kv[1] == "" {

@@ -168,7 +168,8 @@ lifecycle_check() {
   s=$(mktemp -p "$W") || return 1
   strip "$f" > "$s"
   rb=$(awk '/private void resume\(final String pass, final boolean keyAlreadyAsserted\)/ { on = 1 } on { print } on && /^    }$/ { exit }' "$s")
-  start=$(printf '%s\n' "$rb" | awk '/if \(resumeBusy\) return;/ { getline; print; exit }')
+  # NWP-20261211-17: the busy check became a block (it logs before its return); the start line follows its close.
+  start=$(printf '%s\n' "$rb" | awk '/if \(resumeBusy\) return;/ { getline; print; exit } /if \(resumeBusy\) \{$/ { blk = 1; next } blk && /^ *\}$/ { getline; print; exit }')
   land=$(printf '%s\n' "$rb" | awk '/if \(switchToUser\(fuid, ownedLbls\)\) \{/ { getline; print; exit }')
   dest=$(awk '/protected void onDestroy\(\)/ { on = 1 } on { print } on && /^    }$/ { exit }' "$s")
   flow=$(awk '/private void consumeNoneRemoval\(\)/ { on = 1 } on && /boolean flow = / { sub(/^.*boolean flow = /, ""); sub(/;.*$/, ""); print; exit }' "$s")

@@ -233,7 +233,7 @@ suite() {
     mkdev; reply "$v"
     np reap >/dev/null
     x=$(cat "$T/log" 2>/dev/null)
-    if [ "$(logn)" = 1 ] && printf '%s\n' "$x" | grep -qxE '\[roamd\] netpolicy wifi templates \([a-z]+\): (reset\([0-9]+\)|none|failed\([a-z]+\)) \(NWP-20261210-19\) DATE' \
+    if [ "$(logn)" = 1 ] && grep -qxE '\[roamd\] netpolicy wifi templates \([a-z]+\): (reset\([0-9]+\)|none|failed\([a-z]+\)) \(NWP-20261210-19\) DATE' <<< "$x" \
        && [ "$(printf '%s\n' "$x" | sed -E -f "$R/scrub.sed")" = "$x" ]; then
       ok "C7 reply '$v': one line of fixed tokens and digits, scrub-stable"
     else no "C7 reply '$v' log: '$x'"; fi
@@ -330,7 +330,7 @@ mut() {
       continue
     fi
     case "$rc" in
-      1) if printf '%s\n' "$o" | grep -q "^  FAIL  \[${LABELS[$i]}\] $want "; then echo "  convicted [${LABELS[$i]}] $lb (by $want)"
+      1) if grep -q "^  FAIL  \[${LABELS[$i]}\] $want " <<< "$o"; then echo "  convicted [${LABELS[$i]}] $lb (by $want)"
          else echo "  WRONG     [${LABELS[$i]}] $lb -- failed, but not by $want"; fails=$((fails+1)); fi ;;
       0) echo "  SURVIVED  [${LABELS[$i]}] $lb"; fails=$((fails+1)) ;;
       *) echo "  BROKEN    [${LABELS[$i]}] $lb -- the harness could not run it (rc=$rc), which is not a conviction"; fails=$((fails+1)) ;;

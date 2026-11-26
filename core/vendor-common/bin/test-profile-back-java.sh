@@ -4,11 +4,14 @@
 # WHY THIS IS COMMITTED. The row "The Profile app closes on Back from any screen and never shows in recent apps",
 # parts (1) and (2). ProfileActivity swaps its screens in place, and Back (the button or the swipe) ran
 # super.onBackPressed() from every one of them, so the whole app closed from Profile › Preferences › Your apps.
-# ProfileBack holds the decision (pure java.lang) and is compiled here with its cases: a sub-screen with a parent goes
-# there (B1), one without goes to Profile home (B2), Profile home leaves the app (B3), a sign-out swallows Back on any
-# screen (B4), and the API 33+ callback is unregistered only on home with no sign-out, so the platform shows its peek
-# there (B5). Source checks (comments stripped) pin the wiring in ProfileActivity and the manifest:
-#   P1 onBackPressed calls goBack, and super.onBackPressed() appears once, inside goBack;
+# ProfileBack holds the decision (pure java.lang) and is compiled here, with ProfileTabs, against its cases. Since
+# NWP-20261213-01 (Profile's four tabs) it takes the shown tab root, null on a sub-screen: a sub-screen with a parent
+# goes there (B1), one without goes to the last tab (TAB, B2), the Session root leaves the app and the Apps, Data and
+# Settings roots go to Session (HOME) with or without a target (B3), a sign-out swallows Back on any screen (B4), and
+# the API 33+ callback is unregistered only on the Session root with no sign-out, so the platform shows its peek there
+# (B5). Source checks (comments stripped) pin the wiring in ProfileActivity and the manifest:
+#   P1 onBackPressed calls goBack, and super.onBackPressed() appears once, inside goBack, which asks
+#      ProfileBack.decide with the shown tab;
 #   P2 finishMenuScreen(ll, onBack, head) wires its link through backLink;
 #   P3 no back.setOnClickListener( outside backLink and Help's card Back;
 #   P4 the setContentView override moves pendingBack into backTarget and calls syncBackCallback();
@@ -35,6 +38,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../../.." && pwd)
 SRC="$root/core/chooser/src/com/nowhere/chooser"
 BACK="${PROFILE_BACK_SRC:-$SRC/ProfileBack.java}"
+TABS="${PROFILE_TABS_SRC:-$SRC/ProfileTabs.java}"
 PROFILE="${PROFILE_ACTIVITY_SRC:-$SRC/ProfileActivity.java}"
 MANIFEST="${CHOOSER_MANIFEST:-$root/core/chooser/AndroidManifest.xml}"
 HOST_JDK=/mnt/build/lineage/prebuilts/jdk/jdk21/linux-x86/bin
@@ -61,31 +65,40 @@ public class ProfileBackCases {
         if (!want.equals(got)) { bad++; System.out.println("FAIL " + id + ": got " + got + ", want " + want); }
     }
     public static void main(String[] a) {
-        eq("B1 a sub-screen with a parent", ProfileBack.decide(false, false, true), ProfileBack.Act.TARGET);
-        eq("B2 a sub-screen without a parent", ProfileBack.decide(false, false, false), ProfileBack.Act.HOME);
-        eq("B3 home, a target recorded", ProfileBack.decide(false, true, true), ProfileBack.Act.LEAVE);
-        eq("B3 home, no target", ProfileBack.decide(false, true, false), ProfileBack.Act.LEAVE);
-        for (boolean home : new boolean[] {false, true})
+        final ProfileTabs.Tab S = ProfileTabs.Tab.SESSION;
+        eq("B1 a sub-screen with a parent", ProfileBack.decide(false, null, true), ProfileBack.Act.TARGET);
+        eq("B2 a sub-screen without a parent", ProfileBack.decide(false, null, false), ProfileBack.Act.TAB);
+        eq("B3 Session root, a target recorded", ProfileBack.decide(false, S, true), ProfileBack.Act.LEAVE);
+        eq("B3 Session root, no target", ProfileBack.decide(false, S, false), ProfileBack.Act.LEAVE);
+        for (ProfileTabs.Tab t : new ProfileTabs.Tab[] {ProfileTabs.Tab.APPS, ProfileTabs.Tab.DATA, ProfileTabs.Tab.SETTINGS})
             for (boolean target : new boolean[] {false, true})
-                eq("B4 sign-out, home=" + home + " target=" + target, ProfileBack.decide(true, home, target),
+                eq("B3 " + t + " root, target=" + target, ProfileBack.decide(false, t, target), ProfileBack.Act.HOME);
+        java.util.List<ProfileTabs.Tab> roots = new java.util.ArrayList<>(java.util.Arrays.asList(ProfileTabs.Tab.values()));
+        roots.add(null);
+        for (ProfileTabs.Tab t : roots)
+            for (boolean target : new boolean[] {false, true})
+                eq("B4 sign-out, root=" + t + " target=" + target, ProfileBack.decide(true, t, target),
                         ProfileBack.Act.SWALLOW);
-        eq("B5 callback on a sub-screen", ProfileBack.wantCallback(false, false), true);
-        eq("B5 no callback on home", ProfileBack.wantCallback(false, true), false);
-        eq("B5 callback during sign-out on a sub-screen", ProfileBack.wantCallback(true, false), true);
-        eq("B5 callback during sign-out on home", ProfileBack.wantCallback(true, true), true);
+        for (ProfileTabs.Tab t : roots) {
+            eq("B5 callback, root=" + t, ProfileBack.wantCallback(false, t), t != S);
+            eq("B5 callback during sign-out, root=" + t, ProfileBack.wantCallback(true, t), true);
+        }
         if (bad > 0) { System.out.println(bad + " of " + n + " cases failed"); System.exit(1); }
         System.out.println("ok " + n + " cases");
     }
 }
 JAVA
 
-# cases <ProfileBack.java> -> 0 pass, 1 a case failed or the class is missing, 3 did not compile.
+# cases <ProfileBack.java> -> 0 pass, 1 a case failed or the class is missing, 3 did not compile. ProfileTabs.java (the
+# Tab type decide takes, NWP-20261213-01) is copied beside each copy, the mutants' included.
 cases() {
   local back="$1" d out rc
   [ -f "$back" ] || { echo "  FAIL  ProfileBack.java does not exist (the Back decision is not built)"; return 1; }
+  [ -f "$TABS" ] || { echo "  FAIL  ProfileTabs.java does not exist (the tab type is not built)"; return 1; }
   d=$(mktemp -d -p "$W") || return 3
   mkdir -p "$d/src/com/nowhere/chooser"
   cp "$back" "$d/src/com/nowhere/chooser/ProfileBack.java"
+  cp "$TABS" "$d/src/com/nowhere/chooser/ProfileTabs.java"
   cp "$CASES" "$d/src/com/nowhere/chooser/ProfileBackCases.java"
   if ! "$JAVAC" -encoding UTF-8 -d "$d/out" "$d"/src/com/nowhere/chooser/*.java; then rm -rf "$d"; return 3; fi
   out=$("$JAVA" -Djava.io.tmpdir="$W" -Dfile.encoding=UTF-8 -cp "$d/out" com.nowhere.chooser.ProfileBackCases 2>&1)
@@ -127,7 +140,7 @@ source_check() {
   [ "$(count "$all" 'super.onBackPressed()')" = 1 ] || {
     echo "  PIN   P1 super.onBackPressed() is not called exactly once in ProfileActivity"; bad=1; }
   [ "$(count "$gob" 'super.onBackPressed()')" = 1 ] || { echo "  PIN   P1 super.onBackPressed() is not inside goBack"; bad=1; }
-  [ "$(count "$gob" 'ProfileBack.decide(loggingOff, shownView == confirmView, backTarget != null)')" = 1 ] || {
+  [ "$(count "$gob" 'ProfileBack.decide(loggingOff, shownTab, backTarget != null)')" = 1 ] || {
     echo "  PIN   P1 goBack does not ask ProfileBack.decide with the live state"; bad=1; }
 
   # P2 finishMenuScreen wires its link through backLink.
@@ -236,10 +249,11 @@ mut() {
 }
 fails=0
 mut "M1 the SWALLOW check removed (B4)" back 's/^\s*if \(loggingOff\) return Act\.SWALLOW;\n//m' || fails=$((fails+1))
-mut "M2 the HOME arm returns LEAVE (B2)" back 's/return Act\.HOME;/return Act.LEAVE;/' || fails=$((fails+1))
-mut "M3 wantCallback always true (B5)" back 's/return loggingOff \|\| !atHome;/return true;/' || fails=$((fails+1))
+mut "M2 the TAB arm returns LEAVE (B2)" back 's/return Act\.TAB;/return Act.LEAVE;/' || fails=$((fails+1))
+mut "M3 wantCallback always true (B5)" back 's/return loggingOff \|\| root != ProfileTabs\.Tab\.SESSION;/return true;/' \
+  || fails=$((fails+1))
 mut "M4 one Back link reverted to a bare setOnClickListener (P3)" profile \
-  's/backLink\(back, this::showSecurity\);/back.setOnClickListener(v -> showSecurity());/' || fails=$((fails+1))
+  's/backLink\(back, this::showPassKeyPin\);/back.setOnClickListener(v -> showPassKeyPin());/' || fails=$((fails+1))
 mut "M5 the attribute moved to <application> (P7)" manifest \
   's/\n[ \t]*android:enableOnBackInvokedCallback="true"//; s/<application /<application android:enableOnBackInvokedCallback="true" /' \
   || fails=$((fails+1))

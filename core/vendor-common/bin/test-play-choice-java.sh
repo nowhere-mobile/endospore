@@ -7,9 +7,9 @@
 # never off (every older profile has no flag), the row's text with the decided not-installed draft verbatim, the
 # keep-mode a Play stack member gets at install, and Off dropping Play Store alone (B1 (i)). The PINS check the wiring
 # the cases cannot see, on the sources with comments stripped:
-#   P1  showYourApps calls playRow(ll) once, before the intro note; playRow's first statement returns unless
-#       PlayChoice.offered(isInstalledPkg(GOS_STORE_PKG), sessionType, offlineSession) -- no row on Diaspore, in a
-#       throwaway or offline.
+#   P1  showYourApps calls playRow(more) once (the "⋯" sheet's controls, NWP-20261213-04), before the intro note;
+#       playRow's first statement returns unless PlayChoice.offered(isInstalledPkg(GOS_STORE_PKG), sessionType,
+#       offlineSession) -- no row on Diaspore, in a throwaway or offline.
 #       playState reads play.wanted through PlayChoice.effective(..., gosStorePresent(this)), so a flag roamed to a phone
 #       without the GrapheneOS App Store (Diaspore) reads as absent; gosStorePresent asks for GOS_STORE_PKG.
 #   P1b paintPlayRow reads kept from the keep-set and installed from isOnDevicePkg (installed or archived) once, and
@@ -150,11 +150,11 @@ def pos(hay, needle):
     return hay.find(needle)
 
 # P1
-p_call = sya.count('playRow(ll);')
+p_call = sya.count('playRow(more);')
 p_note = pos(sya, 'TextViewnote=newTextView(this);')
-pin('P1 showYourApps calls playRow(ll) once, before the intro note',
-    p_call == 1 and p_note >= 0 and pos(sya, 'playRow(ll);') < p_note,
-    'calls=%d, playRow at %d, note at %d' % (p_call, pos(sya, 'playRow(ll);'), p_note))
+pin('P1 showYourApps calls playRow(more) once, before the intro note',
+    p_call == 1 and p_note >= 0 and pos(sya, 'playRow(more);') < p_note,
+    'calls=%d, playRow at %d, note at %d' % (p_call, pos(sya, 'playRow(more);'), p_note))
 GUARD = 'if(!PlayChoice.offered(isInstalledPkg(GOS_STORE_PKG),sessionType,offlineSession))return;'
 pin('P1 playRow starts by returning unless PlayChoice.offered(isInstalledPkg(GOS_STORE_PKG), sessionType, offlineSession)',
     prow.startswith('privatevoidplayRow(LinearLayoutll){' + GUARD), 'playRow head: ' + prow[:160])
@@ -390,7 +390,7 @@ mut 'M10b playRow passes false for kept to rowText' act 's/PlayChoice\.rowText\(
 mut 'M10c playRow passes false for kept to tap' act 's/PlayChoice\.tap\(st, kept, installed\)/PlayChoice.tap(st, false, installed)/'
 mut 'M11 turnPlayOff goes on when the flag did not land' act 's/if \(playState\(\) != PlayChoice\.State\.OFF\) \{/if (false) {/'
 mut 'M11b turnPlayOff drops before it writes the flag' act 's/(    private void turnPlayOff\(\) \{\n)(\s*cfgPut\(PlayChoice\.CFG_KEY, PlayChoice\.raw\(PlayChoice\.State\.OFF\)\);\n)/$1        for (String q : PlayChoice.offDrops()) applyKeepModeOffThread(q, null, null, null);\n$2/'
-mut 'M12 showYourApps no longer draws the row' act 's/\n\s*playRow\(ll\); \/\/ NWP-20261122-06[^\n]*//'
+mut 'M12 showYourApps no longer draws the row' act 's/\n\s*playRow\(more\); \/\/ NWP-20261122-06[^\n]*//'
 mut 'M13 the tap answers swapped' act 's/case OPEN_STORE: openGosStore\(\); break;/case OPEN_STORE: confirmPlayOff(); break;/'
 # RF-001: a roamed flag acts only where the GrapheneOS App Store is installed.
 mut 'M14 effective ignores the GrapheneOS App Store' cls 's/return gosStorePresent \? stored : State\.ABSENT;/return stored;/'

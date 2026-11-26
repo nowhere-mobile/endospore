@@ -489,6 +489,24 @@ final class LandingLine {
         static synchronized boolean open() {
             return id != 0 && !done;
         }
+
+        /** NWP-20261211-20: the recorded sweep's id while it has not ended, else 0. A paused or waiting sweep is
+         *  current; a stopped, dropped or ended one is not. A tap on the sweep's progress notification reopens the card
+         *  of this sweep ({@link LandingLine#reopen}). */
+        static synchronized long current() {
+            return id != 0 && !done ? id : 0;
+        }
+    }
+
+    /** NWP-20261211-20: the request code of the progress notification's content intent, which reopens the card. The
+     *  family below it is taken: FG_ID 0x0A2D, its Pause and Stop, OlderCopy's and SweepFailNotice's ids, 0x0A2E..0x0A30. */
+    static final int REOPEN_REQUEST = 0x0A31;
+
+    /** NWP-20261211-20: the sweep a tap on the progress notification reopens the card for: {@code open}, the current
+     *  sweep ({@link Sweep#current}), unless it is 0 (no sweep) or {@code up}, the sweep whose card is on screen now
+     *  (no second card). 0 means: open nothing. */
+    static long reopen(long open, long up) {
+        return open != 0 && open != up ? open : 0;
     }
 
     /** Show the card? Only on the switch-landing sweep ({@code landing}), with apps to fetch, for a known sign-in

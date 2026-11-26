@@ -274,14 +274,15 @@ suite() {  # suite <roamd.sh> [quiet] -> 0 all ok, 1 a case failed, 2 the harnes
     logsays "2 grant(s) withheld"; clean
     verdict "D12 a grant line is withheld by the user-fixed and user-set,user-fixed forms too"
 
+    # NWP-20261122-21: the window is 16 (gwin_add), so 24 declines are needed to reach it.
     many=""; i=0
-    while [ "$i" -lt 14 ]; do many="${many}com.foo flags:user-set:android.permission.P$i$NL"; i=$((i+1)); done
+    while [ "$i" -lt 24 ]; do many="${many}com.foo flags:user-set:android.permission.P$i$NL"; i=$((i+1)); done
     why=""; SLOW=0.3 run "$fn" "$sh" "" - "$many" com.foo
-    [ "$(grep -c '^flags com.foo android.permission.P[0-9]* user-set$' "$D/calls")" = 14 ] || why="$why not all 14 declines applied;"
+    [ "$(grep -c '^flags com.foo android.permission.P[0-9]* user-set$' "$D/calls")" = 24 ] || why="$why not all 24 declines applied;"
     mx=$(sort -n "$D/conc" | tail -1); mx=${mx:-0}
-    [ "$mx" -ge 1 ] && [ "$mx" -le 6 ] || why="$why $mx set-permission-flags in flight at once, the cap is 6;"
-    logsays "+ 14 declined kept"; clean
-    verdict "D13 at most 6 declines in flight"
+    [ "$mx" -ge 1 ] && [ "$mx" -le 16 ] || why="$why $mx set-permission-flags in flight at once, the cap is 16;"
+    logsays "+ 24 declined kept"; clean
+    verdict "D13 at most 16 declines in flight"
 
     why=""; CALLS="grant_perms_for $UIDV com.foo 1${NL}grant_perms_for $UIDV com.foo 1" \
       run "$fn" "$sh" "" - "com.foo flags:user-set:$NOTIF${NL}com.foo $CAM$NL" com.foo

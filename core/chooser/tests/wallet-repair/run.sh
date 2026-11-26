@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # run.sh <WalletRepairCopy.java> <ProfileActivity.java> <scratch-dir> -- NWP-20261103-06.
-# Compiles the copy with Cases.java and runs them, then checks showStorage's wiring. $JAVAC / $JAVA come from the
+# Compiles the copy with Cases.java and runs them, then checks buildStorageCard's wiring. $JAVAC / $JAVA come from the
 # caller; every temp is made under <scratch-dir>. Exit 0 pass, 1 a case or source check failed, 3 did not compile.
 set -uo pipefail
 
@@ -18,8 +18,8 @@ echo "$out"
 [ "$rc" -eq 0 ] || bad=1
 
 # cnt <regex>: the non-comment lines on stdin matching it.
-body=$(awk '/private void showStorage\(\) \{/ { on = 1 } on { print } on && /^    }$/ { exit }' "$PA")
-if [ -z "$body" ]; then echo "  FAIL  showStorage not found in $PA"; exit 1; fi
+body=$(awk '/private void buildStorageCard\(final LinearLayout ll\) \{/ { on = 1 } on { print } on && /^    }$/ { exit }' "$PA")
+if [ -z "$body" ]; then echo "  FAIL  buildStorageCard not found in $PA"; exit 1; fi
 cnt() { RE="$1" awk '$0 !~ /^[ \t]*\/\// && $0 ~ ENVIRON["RE"] { n++ } END { print n + 0 }'; }
 # blk <lines>: how many times <lines> occur consecutively, byte for byte, in the lines on stdin.
 blk() {
@@ -36,7 +36,7 @@ blk() {
 }
 
 n=$(printf '%s\n' "$body" | cnt 'sendDaemon\(WalletRepairCopy\.CHECK_REQUEST\)')
-[ "$n" -eq 1 ] || { echo "  FAIL  showStorage does not send CHECK exactly once"; bad=1; }
+[ "$n" -eq 1 ] || { echo "  FAIL  buildStorageCard does not send CHECK exactly once"; bad=1; }
 n=$(printf '%s\n' "$body" | cnt 'if \(WalletRepairCopy\.offerRepair\(repairCheck\)\)')
 [ "$n" -eq 1 ] || { echo "  FAIL  the offer is not gated on offerRepair(repairCheck)"; bad=1; }
 # The offer, byte for byte: CHECK on the plan thread itself (not in a UI post), after GET-ENTITLEMENT and before
@@ -70,7 +70,7 @@ n=$(printf '%s\n' "$body" | blk "$pos")
 # reply. A second read that failed ("") would paint a live plan as the free tier, and every GET-USAGE repaint after
 # it would repeat that. Over the CONFIRM thread's non-comment lines, from its CONFIRM line to its start(): the body
 # is written once, by the pinned repaint; lastBill[0] and lastEnt[0] are never assigned; and CONFIRM is its only
-# daemon call. Across showStorage, a GET-BILLING request is built exactly once, in any send form.
+# daemon call. Across buildStorageCard, a GET-BILLING request is built exactly once, in any send form.
 repaint='                                    if (lastBill[0] != null) body.setText(formatBilling(lastBill[0], lastEnt[0]));'
 creg=$(printf '%s\n' "$body" | awk '
   !on && $0 == "                            final String r = sendDaemon(WalletRepairCopy.CONFIRM_REQUEST);" { on = 1 }
@@ -90,7 +90,7 @@ else
   [ "$n" -eq 1 ] || { echo "  FAIL  the CONFIRM thread makes a daemon call other than CONFIRM"; bad=1; }
 fi
 n=$(printf '%s\n' "$body" | cnt '"GET-BILLING')
-[ "$n" -eq 1 ] || { echo "  FAIL  showStorage does not read GET-BILLING exactly once"; bad=1; }
+[ "$n" -eq 1 ] || { echo "  FAIL  buildStorageCard does not read GET-BILLING exactly once"; bad=1; }
 n=$(cat "$PA" "$(dirname "$PA")/ChooserActivity.java" | cnt '"REPAIR-WALLET')
 [ "$n" -eq 0 ] || { echo "  FAIL  a literal REPAIR-WALLET request is built outside WalletRepairCopy"; bad=1; }
 # The offer is the shared sheet, not an AlertDialog: the green Not now (slot 0, null) is the safe way out and the

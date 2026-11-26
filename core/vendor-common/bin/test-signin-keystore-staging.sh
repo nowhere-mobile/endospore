@@ -41,6 +41,11 @@
 # wrote `data`, which the gate shows as "Restoring your profile", after "Restoring your apps"; `appcode` would make the
 # sign-in summary write a second scope=apps line. U9 asserts what keystore_fetch's agent call sees in NOWHERE_PHASE.
 #
+# NWP-20261122-21 (S3, V5): lane S runs the REAL acct_fetch (the #sys restore into acct-hold-<uid>) beside the vault
+# restore, so a FAILED vault has asked for #sys too. The simulated #sys restore stages a hold file whatever its status,
+# and the simulated vault restore waits until it has, so S3's byte-for-byte check also proves the failure arm removed
+# the hold. acct_restore stays a no-op stub: what it does with the hold is test-acct-place.sh's.
+#
 #   bash test-signin-keystore-staging.sh              # the cases
 #   bash test-signin-keystore-staging.sh --mutate     # ... plus mutants of roamd that must each CONVICT under every shell
 #
@@ -69,7 +74,7 @@ PLANTED_MAP='1110001 com.ex.a
 1010003 com.ex.c'
 
 suite() {  # suite <roamd.sh> [quiet] [shells] -> 0 all ok, 1 a check failed, 2 the harness could not run
-  local f="$1" quiet="${2:-}" shells="${3:-$SHELLS}" p=0 x=0 QN IN RI KR KSD KID UDR KRS KFS n sh R HARN="" fa fn u I kf
+  local f="$1" quiet="${2:-}" shells="${3:-$SHELLS}" p=0 x=0 QN IN RI KR KSD KID UDR KRS KFS IEL ACF n sh R HARN="" fa fn u I kf
   say() { [ -n "$quiet" ] || printf '%s\n' "$1"; }
   chk() {
     local l="$1"; shift
@@ -93,8 +98,13 @@ suite() {  # suite <roamd.sh> [quiet] [shells] -> 0 all ok, 1 a check failed, 2 
     eval "[ -n \"\$$fn\" ]" || { echo "EXTRACTION FAILED: ks_in_dir, userdir_has_record or keystore_restore not found in $f" >&2; return 2; }
   done
   KFS=$(fn_of "$f" keystore_fetch)   # NWP-20261207-06: absent on a roamd without the fix; the cases then fail
-  KID=$(reroot "$KID"); UDR=$(reroot "$UDR"); KRS=$(reroot "$KRS"); KFS=$(reroot "$KFS")
-  n=$(nleft "$KID$UDR$KRS$KFS")
+  IEL=$(fn_of "$f" in_lanes_early)   # NWP-20261211-04: lane K (keystore_fetch) starts in it, beside the vault restore
+  [ -n "$IEL" ] || IEL='in_lanes_early() { return 0; }'   # a roamd before NWP-20261211-04: the arm never calls it
+  ACF=$(fn_of "$f" acct_fetch)   # NWP-20261122-21: lane S (in in_lanes_early) runs it beside the vault restore
+  [ -n "$ACF" ] || { echo "EXTRACTION FAILED: function acct_fetch not found in $f" >&2; return 2; }
+  KID=$(reroot "$KID"); UDR=$(reroot "$UDR"); KRS=$(reroot "$KRS"); KFS=$(reroot "$KFS"); IEL=$(reroot "$IEL"); ACF=$(reroot "$ACF")
+  case "$ACF" in *'"$ROOT/data/nowhere/acct-hold-'*) ;; *) echo "RE-ROOT FAILED: acct_fetch's hold path" >&2; return 2 ;; esac
+  n=$(nleft "$KID$UDR$KRS$KFS$IEL$ACF")
   [ "$n" = 0 ] || { echo "RE-ROOT INCOMPLETE: ks_in_dir, userdir_has_record or keystore_restore keeps $n absolute /data path(s)" >&2; return 2; }
   case "$IN" in *'echo "NEEDKEY" > "$RES"'*'echo "BLANK" > "$RES"'*'headblobs'*) ;; *) echo "EXTRACTION FAILED: the in arm in $f" >&2; return 2 ;; esac
   [ "$(printf '%s\n' "$KSD" | grep -c .)" = 4 ] || { echo "EXTRACTION FAILED: the four KS_ definitions in $f" >&2; return 2; }
@@ -108,6 +118,8 @@ suite() {  # suite <roamd.sh> [quiet] [shells] -> 0 all ok, 1 a check failed, 2 
   printf '%s\n' "$UDR" > "$W/udr.sh"
   printf '%s\n' "$KRS" > "$W/krs.sh"
   printf '%s\n' "$KFS" > "$W/kfs.sh"
+  printf '%s\n' "$IEL" > "$W/iel.sh"
+  printf '%s\n' "$ACF" > "$W/acf.sh"
   printf 'case "$op" in\n%s\nesac\n' "$RI" > "$W/arm.sh"
 
   harness_check() {
@@ -120,6 +132,8 @@ suite() {  # suite <roamd.sh> [quiet] [shells] -> 0 all ok, 1 a check failed, 2 
 op=in; name=zqprofile; pass=pw; keymode=""; srcunit=""; sesec=""
 [ "$SIM_MODE" = needkey ] && keymode=nfcfirst
 LOG="$ROOT/roam.log"; RES="$ROOT/res"; STATE="$ROOT/state"; USERDIR="$ROOT/data/user/$uid"; AGENT=agent_sim
+# simwait <file>: up to 4 s for the file to exist, on REAL sleeps (`command sleep`: the arm's sleep is stubbed)
+simwait() { _simw=0; while [ ! -e "$1" ]; do [ "$_simw" -ge 200 ] && return 1; command sleep 0.02; _simw=$((_simw+1)); done; return 0; }
 agent_sim() {
   case "$1" in
     fido2-is-enrolled)
@@ -132,6 +146,9 @@ agent_sim() {
     fido2-hmac) printf '%s\n' aabbccddeeff00112233445566778899; printf '%s' P > "$5/.fido2slots.pre" ;;
     restore)
       echo "restore $3" >> "$ROOT/calls"
+      # NWP-20261122-21: #sys (lane S) stages a hold whatever its status; the vault ends only once it has
+      case "$3" in *'#sys') mkdir -p "$5/ce"; echo rows > "$5/ce/accounts_ce.db"; : > "$ROOT/sim/sys.started" ;; esac
+      case "$3" in zqprofile) for _simd in "$STATE"/in-lanes.*; do [ -d "$_simd" ] && simwait "$ROOT/sim/sys.started"; done ;; esac
       case "$SIM_MODE" in
         blank) return 1 ;;
         blanknet) return 5 ;;
@@ -168,7 +185,7 @@ if [ -n "$GREPFAIL" ]; then
   grep() { case "$*" in *-vE*keystore-map*) printf partial; return 2 ;; esac; command grep "$@"; }
 fi
 EOF
-  libs() { printf '. "%s"\n' "$W/pre.sh" "$W/ksd.sh" "$W/qn.sh" "$W/ksdir.sh" "$W/udr.sh" "$W/kr.sh" "$W/kfs.sh" "$W/krs.sh"; }
+  libs() { printf '. "%s"\n' "$W/pre.sh" "$W/ksd.sh" "$W/qn.sh" "$W/ksdir.sh" "$W/udr.sh" "$W/kr.sh" "$W/kfs.sh" "$W/acf.sh" "$W/iel.sh" "$W/krs.sh"; }
   # run_case <root> <shell> <ok|blank|blanknet|probe5|probe2|needkey> [appcode] [grepfail]: the REAL arm in <shell>
   run_case() {
     local ROOT="$1" s="$2" mode="$3" appcode="" gf="" a
@@ -265,7 +282,18 @@ EOF
       run_case "$R" "$sh" "$fa" appcode
       chk "S3 [$sh] $fa: every planted file is byte for byte as it was" eqv "$(snap "$R")" "$before"
       chk "S11 [$sh] $fa: user 10's staged import is untouched" held "$R/data/misc/keystore/nowhere-import/1010004.keys" k10
-      chk "K3 [$sh] $fa: keystore_restore was never called" no_line "$R/calls" 'restore zqprofile#keys'
+      # NWP-20261211-04: lane K starts beside the vault restore, so a FAILED vault (blank, blanknet) may have asked for
+      # #keys; nothing it fetched stays staged. A REFUSED sign-in (needkey, probe5, probe2) starts no lane at all.
+      case "$fa" in
+        blank|blanknet) chk "K3 [$sh] $fa: no keystore-in/11.pre is left" absent "$R/data/nowhere/keystore-in/11.pre" ;;
+        *) chk "K3 [$sh] $fa: no #keys restore was asked of the agent" no_line "$R/calls" 'restore zqprofile#keys' ;;
+      esac
+      # NWP-20261122-21: lane S, likewise, fetched #sys beside a FAILED vault, and its hold is gone (the snap above covers
+      # its file too); a REFUSED sign-in asked for no #sys
+      case "$fa" in
+        blank|blanknet) chk "V5 [$sh] $fa: lane S fetched #sys beside the vault, and no acct-hold-11 is left" eval 'has_line "$R/calls" "restore zqprofile#sys" && absent "$R/data/nowhere/acct-hold-11"' ;;
+        *) chk "V5 [$sh] $fa: no #sys restore was asked of the agent, and no acct-hold-11 exists" eval 'no_line "$R/calls" "restore zqprofile#sys" && absent "$R/data/nowhere/acct-hold-11"' ;;
+      esac
       chk "S3 [$sh] $fa: keystore_push was never called" no_line "$R/calls" keystore_push
       command rm -rf "$R"
     done
@@ -384,9 +412,13 @@ EOF
     say "== [$sh] S6: source pins on the arm =="
     n=$(armcode | grep -cF 'ks_signin_reset "$uid"')
     chk "S6 [$sh] exactly one ks_signin_reset \"\$uid\" in the arm" eqv "$n" 1
-    a=$(lineno 'NOWHERE_PHASE=apps NOWHERE_CLAIMS_SEED'); kf=$(lineno 'keystore_fetch; _ksrc=$?'); v=$(lineno 'if [ -n "$_innet" ]; then'); b=$(lineno 'ks_signin_reset "$uid"'); c=$(lineno 'keystore_restore   # #210 p2')
-    chk "S6 [$sh] it follows the CE restore, keystore_fetch and the scope verdict, and precedes keystore_restore (NWP-20261207-06)" eval '[ -n "$a" ] && [ -n "$kf" ] && [ -n "$v" ] && [ -n "$b" ] && [ -n "$c" ] && [ "$a" -lt "$kf" ] && [ "$kf" -lt "$v" ] && [ "$v" -lt "$b" ] && [ "$b" -lt "$c" ]'
-    chk "S6 [$sh] exactly one keystore_fetch call in the arm (NWP-20261207-06)" eqv "$(armcode | sed -E 's/[[:space:]]#[[:space:]].*$//' | grep -c 'keystore_fetch')" 1
+    # NWP-20261211-04: keystore_fetch runs in lane K, which in_lanes_early starts as the first term of the CE restore's
+    # elif, so the fetch starts with the CE restore (the same line) and still precedes the verdict
+    a=$(lineno 'NOWHERE_PHASE=apps NOWHERE_CLAIMS_SEED'); kf=$(lineno 'elif in_lanes_early && od_shipped_prep && '); v=$(lineno 'if [ -n "$_innet" ]; then'); b=$(lineno 'ks_signin_reset "$uid"'); c=$(lineno 'keystore_restore   # #210 p2')
+    chk "S6 [$sh] it follows the CE restore (whose elif starts keystore_fetch's lane) and the scope verdict, and precedes keystore_restore (NWP-20261207-06, NWP-20261211-04)" eval '[ -n "$a" ] && [ -n "$kf" ] && [ -n "$v" ] && [ -n "$b" ] && [ -n "$c" ] && [ "$a" = "$kf" ] && [ "$kf" -lt "$v" ] && [ "$v" -lt "$b" ] && [ "$b" -lt "$c" ]'
+    chk "S6 [$sh] exactly one keystore_fetch call in the arm and in_lanes_early, in lane K (NWP-20261207-06, NWP-20261211-04)" \
+      eval '[ "$(armcode | sed -E "s/[[:space:]]#[[:space:]].*\$//" | grep -c keystore_fetch)/$(printf "%s\n" "$IEL" | grep -vE "^[[:space:]]*#" | sed -E "s/[[:space:]]#[[:space:]].*\$//" | grep -c keystore_fetch)/$(printf "%s\n" "$IEL" | grep -cxF "      keystore_fetch; _ksrc=\$?")" = 0/1/1 ]'
+    chk "S6 [$sh] exactly one in_lanes_early call in the arm (NWP-20261211-04)" eqv "$(armcode | sed -E 's/[[:space:]]#[[:space:]].*$//' | grep -c 'in_lanes_early')" 1
     chk "S6 [$sh] the arm calls no keystore_push" eqv "$(armcode | grep -c 'keystore_push')" 0
     chk "S6 [$sh] no top-level KS_IMPORT clear on every in" eqv "$(grep -cF '[ "$op" = "in" ] && rm -f "$KS_IMPORT"' "$f")" 0
 
@@ -432,16 +464,17 @@ L_KFR='  if [ "$_kfr" = 5 ]; then rm -rf "$_krd" 2>>"$LOG"; return 5; fi'
 L_PROM='  if [ -e "$_krd" ] || ! mv "$_krd.pre" "$_krd" 2>>"$LOG"; then'
 L_PRE='  _krd="$_krd.pre"'
 L_KFETCH='"$AGENT" restore s3 "${name}#keys"'   # NWP-20261208-29: a part of keystore_fetch's agent line (V4)
+L_HF='      rm -rf "/data/nowhere/acct-hold-$uid" 2>> "$LOG"   # NWP-20261122-21: what lane S staged, account rows in cleartext'
 M_P2='      case "$_ksn" in '"''"'|*[!0-9]*) ;; ??????*) _kso=${_ksn%"${_ksn#?????}"} ;; esac'
 M_P3='    if [ -n "$_kso" ] && userdir_has_record "$_kso"; then _ksj=$((_ksj + 1)); continue; fi'
 M_P4='    if [ -n "$_kso" ] && [ "$_kso" != "$_ksu" ] && userdir_has_record "$_kso"; then continue; fi'
 for l in "$L_CALL" "$L_RF" "$L_PRUNE" "$L_EXP" "$L_KR" "$L_RMIN" "$L_AC" "$L_WB" "$L_RIN" \
-         "$L_KRRM" "$L_KEEP" "$L_GONE" "$L_FLAT" "$L_KID" "$L_IOWN" "$L_IKEEP" "$L_KFR" "$L_PROM" "$L_PRE"; do
+         "$L_KRRM" "$L_KEEP" "$L_GONE" "$L_FLAT" "$L_KID" "$L_IOWN" "$L_IKEEP" "$L_KFR" "$L_PROM" "$L_PRE" "$L_HF"; do
   [ "$(grep -cxF -- "$l" "$SUT")" = 1 ] || { echo "EXTRACTION FAILED: anchor line not unique in $SUT: $l" >&2; exit 2; }
 done
 [ "$(grep -cF -- "$L_KFETCH" "$SUT")" = 1 ] || { echo "EXTRACTION FAILED: keystore_fetch's agent line not unique in $SUT" >&2; exit 2; }
 export L_CALL L_RF L_PRUNE L_EXP L_KR L_RMIN L_AC L_WB L_RIN L_KRRM L_KEEP L_GONE L_FLAT L_KID L_IOWN L_IKEEP \
-       L_KFR L_PROM L_PRE L_KFETCH M_P2 M_P3 M_P4
+       L_KFR L_PROM L_PRE L_KFETCH L_HF M_P2 M_P3 M_P4
 MFAIL=0
 # mut <name> <awk-program>: awk reads the anchors from the environment
 mut() {
@@ -482,5 +515,6 @@ mut "V1 keystore_fetch's rc-5 return dropped (U6 convicts: rc=0, .pre left)" '$0
 mut "V2 keystore_restore's promotion dropped (U8, S1, K1 convict)" '$0 == ENVIRON["L_PROM"] {print "  if [ -e \"$_krd\" ]; then"; next} {print}'
 mut "V3 keystore_fetch writes keystore-in/<uid> directly (U6, U7 convict)" '$0 == ENVIRON["L_PRE"] {next} {print}'
 mut "V4 keystore_fetch's NOWHERE_PHASE=keys dropped (U9 convicts)" 'index($0, ENVIRON["L_KFETCH"]) {sub(/NOWHERE_PHASE=keys /, "")} {print}'
+mut "V5 the failed vault's arm no longer removes the acct-hold (S3, V5 convict)" '$0 == ENVIRON["L_HF"] {next} {print}'
 [ "$MFAIL" = 0 ] || exit 1
 echo "all mutants convicted"

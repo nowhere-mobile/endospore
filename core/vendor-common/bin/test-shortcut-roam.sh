@@ -342,9 +342,9 @@ suite() {
   a=$(printf '%s\n' "$outarm" | grep -n '^    a11y_seal_capture "\$USERDIR" "\$uid"' | head -n 1 | cut -d: -f1)
   b=$(printf '%s\n' "$outarm" | grep -n '^    shortcut_seal_capture "\$USERDIR" "\$uid"' | head -n 1 | cut -d: -f1)
   if [ "$n" = 1 ] && [ -n "$a" ] && [ -n "$b" ] && [ "$b" -gt "$a" ]; then ok "P1 out calls shortcut_seal_capture once, after a11y_seal_capture"; else no "P1 out call missing, repeated or misplaced ($n)"; fi
-  n=$(printf '%s\n' "$grantarm" | grep -c '^    shortcut_apply "\$uid"')
-  a=$(printf '%s\n' "$grantarm" | grep -n '^    a11y_apply "\$uid"' | head -n 1 | cut -d: -f1)
-  b=$(printf '%s\n' "$grantarm" | grep -n '^    shortcut_apply "\$uid"' | head -n 1 | cut -d: -f1)
+  n=$(printf '%s\n' "$grantarm" | grep -c '^      shortcut_apply "\$uid"')
+  a=$(printf '%s\n' "$grantarm" | grep -n '^      a11y_apply "\$uid"' | head -n 1 | cut -d: -f1)
+  b=$(printf '%s\n' "$grantarm" | grep -n '^      shortcut_apply "\$uid"' | head -n 1 | cut -d: -f1)
   c=$(printf '%s\n' "$grantarm" | grep -n 'keystore_register_all' | head -n 1 | cut -d: -f1)
   d=$(printf '%s\n' "$grantarm" | grep -n '^    echo "OK" > "\$RES"' | head -n 1 | cut -d: -f1)
   if [ "$n" = 1 ] && [ -n "$a" ] && [ -n "$b" ] && [ -n "$c" ] && [ -n "$d" ] && [ "$b" -gt "$a" ] && [ "$b" -lt "$c" ] && [ "$b" -lt "$d" ]; then ok "P2 grant calls shortcut_apply once, after a11y_apply, before the keystore sweep and the OK reply"; else no "P2 grant call missing, repeated or misplaced ($n)"; fi
@@ -415,7 +415,7 @@ mutant "M9 a package name in the log" L1 \
 mutant "M10 the out call removed" P1 \
   '/^    shortcut_seal_capture "\$USERDIR" "\$uid"/d'
 mutant "M11 the grant call removed" P2 \
-  '/^    shortcut_apply "\$uid"/d'
+  '/^      shortcut_apply "\$uid"/d'
 mutant "M12 the in clear removed" P3 \
   '/^    rm -f "\$STATE\/.shortcutsapplied.\$uid" 2>\/dev\/null/d'
 mutant "M13 user.xml always placed" A2 \

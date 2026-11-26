@@ -33,6 +33,18 @@
 #      in $STATE (the count file and od_walk's find-status files); the arm's step status is 0 on success
 #   X8 FAILED WALK (NWP-20261209-04): the restorecon walk fails -> the arm's step status is 2 and its WARN line is
 #      written, and the deferred `reowned ext app-data` line is not
+# Since NWP-20261213-09 (backlog row 'An On-demand app's external data hand-back (`/data/media/<n>/Android/data`) fails
+# at every retry when mediad's read-only overlay serves part of the destination') the two counted chown walks prune
+# every mountpoint under the dir, as the relabel walk does, and keep -xdev. Cases A-D run REAL TRAVERSAL: the find and
+# xargs stubs record their argv and then exec the host find and xargs, so the real batch script gets the real NUL
+# names of a real tree under the case root. A simulated mediad overlay root is a line in the case root's
+# sim/mountinfo (od_walk reads it in place of /proc/self/mountinfo); the chown stub refuses that root and every entry
+# under it, as the read-only overlay does:
+#   A an Android/data tree with an overlay -> reown_ext_appdata returns 0, every entry outside the overlay takes
+#     <id>:ext_data_rw, no chown reaches the overlay root or below, and the walk's find holds `-path <root> -prune -o`
+#   B a refused chown OUTSIDE any mountpoint -> status 2, the WARN line, no `reowned ext app-data` line
+#   C an Android/obb tree with an overlay -> the same as A, with ext_obb_rw
+#   D both counted chown walks' find argv hold -xdev
 #
 #   bash test-odrestore-extdata-progress.sh              # the cases, under every shell found
 #   bash test-odrestore-extdata-progress.sh --mutate     # ... plus mutants that must each CONVICT under each shell
@@ -57,6 +69,8 @@ for s in bash sh dash mksh; do
 done
 [ "${#SHELLS[@]}" -gt 0 ] || { echo "no shell found" >&2; exit 2; }
 echo "shells: ${SHELLS[*]}"
+# The host find and xargs, by absolute path, for the real-traversal cases (A-D): the stubs exec them.
+HFIND=$(command -v find) && HXARGS=$(command -v xargs) || { echo "no host find or xargs" >&2; exit 2; }
 
 UID_=15
 PKG=com.example.game
@@ -125,14 +139,28 @@ suite() {  # suite <roamd.sh> [quiet] -> 0 all ok, 1 a case failed, 2 the harnes
     D="$R/data/media/$UID_/Android/data/$PKG"; O="$R/data/media/$UID_/Android/obb/$PKG"
     mkdir -p "$R/sim" "$R/bin" "$R/state" "$R/data/system" "$D"
     : > "$R/sim/reads"; : > "$R/sim/batches"; : > "$R/sim/calls"; : > "$R/sim/findargv"
-    : > "$R/sim/mountinfo"; : > "$R/sim/walks"
+    : > "$R/sim/mountinfo"; : > "$R/sim/walks"; : > "$R/sim/refuse"; : > "$R/sim/owned"; : > "$R/sim/chownpaths"
     echo none > "$R/sim/mode.chown"; echo none > "$R/sim/mode.obb"; echo none > "$R/sim/mode.restorecon"
     echo "$PKG $APPID 0 /data/user/0/$PKG default:targetSdkVersion=34 none 0 1 1234" > "$R/data/system/packages.list"
     printf '#!/bin/sh\necho u:object_r:media_rw_data_file:s0\n' > "$R/bin/stat"
-    # chown, restorecon: each call is one line of sim/calls, its name and argv
-    for t in chown restorecon; do
-      printf '#!/bin/sh\necho "%s $*" >> "%s"\n' "$t" "$R/sim/calls" > "$R/bin/$t"
-    done
+    # restorecon: each call is one line of sim/calls, its name and argv
+    printf '#!/bin/sh\necho "restorecon $*" >> "%s"\n' "$R/sim/calls" > "$R/bin/restorecon"
+    # chown: each call is one line of sim/calls. With sim/real (cases A-D) a `chown -h OWNER PATH...` also checks
+    # each path: one listed in sim/refuse, or under one, is refused (a stderr line, status 1, as the read-only overlay
+    # refuses it); any other is recorded as `OWNER PATH` in sim/owned. Every path goes to sim/chownpaths.
+    cat > "$R/bin/chown" <<EOF
+#!/bin/sh
+S="$R/sim"
+echo "chown \$*" >> "\$S/calls"
+[ -f "\$S/real" ] && [ "\$1" = -h ] || exit 0
+own=\$2; shift 2; rc=0
+for p in "\$@"; do
+  echo "\$p" >> "\$S/chownpaths"; bad=0
+  while IFS= read -r q; do case "\$p" in "\$q"|"\$q"/*) bad=1 ;; esac; done < "\$S/refuse"
+  if [ "\$bad" = 1 ]; then echo "chown: '\$p' to '\$own': Permission denied" >&2; rc=1; else echo "\$own \$p" >> "\$S/owned"; fi
+done
+exit "\$rc"
+EOF
     # find: records its argv (tab-joined) in sim/findargv and, for a -print0 walk (od_walk's), in sim/lastfind too,
     # then writes its root, NUL-terminated, for the xargs stub. It exits 0.
     cat > "$R/bin/find" <<EOF
@@ -143,6 +171,7 @@ d="\$1"; p0=0
 for a in "\$@"; do case "\$a" in -print0) p0=1 ;; esac; done
 [ "\$p0" = 1 ] || exit 0
 { for a in "\$@"; do printf '%s\t' "\$a"; done; echo; } > "\$S/lastfind"
+[ -f "\$S/real" ] && exec "$HFIND" "\$@"
 printf '%s\0' "\$d"
 exit 0
 EOF
@@ -154,11 +183,20 @@ EOF
     # k and records it in sim/batches, then waits for the read that sees the last batch; flat waits for 3 reads and
     # runs nothing; once runs one batch of 2 names at once; none runs nothing. A batch that fails makes it exit 123,
     # as toybox xargs does; sim/xargsrc.<walk>, when present, is its exit status. 60 s safety exit (sim/timeout).
+    # With sim/real (cases A-D) it first reads all of find's output into a file (so find has ended and sim/lastfind
+    # is this walk's), records the walk the same way, then runs the host xargs with the same argv over that file.
     cat > "$R/bin/xargs" <<EOF
 #!/usr/bin/env bash
 S="$R/sim"
 if [ "\$#" -lt 10 ] || [ "\$1 \$2 \$3 \$4 \$5 \$6 \$8" != "-0 -r -n 256 sh -c od_walk" ]; then
   { for a in "\$@"; do printf '%s\t' "\$a"; done; echo; } >> "\$S/xargsbad"; cat > /dev/null; exit 2
+fi
+if [ -f "\$S/real" ]; then
+  t=\$(mktemp -p "\$S") || exit 2
+  cat > "\$t"
+  { printf '%s\t' "\${@:9}" "|"; cat "\$S/lastfind"; } >> "\$S/walks"
+  "$HXARGS" "\$@" < "\$t"; rc=\$?
+  rm -f "\$t"; exit "\$rc"
 fi
 shift 4; cmd=("\$@")
 d=; IFS= read -r -d '' d; cat > /dev/null
@@ -229,6 +267,22 @@ EOF
   argv_of() { local pat; pat=$(printf '\t%s' "$@"); grep -F -- "$pat$(printf '\t')" "$R/sim/walks"; }
   allx() { local l; [ -n "$1" ] || return 1; while IFS= read -r l; do case "$l" in *"	-xdev	"*) ;; *) return 1 ;; esac; done <<< "$1"; }
   nonex() { local l; [ -n "$1" ] || return 1; while IFS= read -r l; do case "$l" in *-xdev*) return 1 ;; esac; done <<< "$1"; }
+  # realtree <dir>: a real tree with ordinary entries and an overlay-sized subtree (files/ContentDownload)
+  realtree() {
+    mkdir -p "$1/files/sub" "$1/files/ContentDownload/deep"
+    : > "$1/files/a.txt"; : > "$1/files/sub/b.txt"; : > "$1/files/ContentDownload/c.bin"; : > "$1/files/ContentDownload/deep/d.bin"
+  }
+  # ownedof <group> <dir>: the sorted `OWNER PATH` lines of every entry of realtree <dir> outside files/ContentDownload
+  ownedof() {
+    local e
+    for e in "" /files /files/a.txt /files/sub /files/sub/b.txt; do echo "$OWNED:$1 $2$e"; done | sort
+  }
+  # under <root>: how many chown paths are <root> or under it (a slash boundary)
+  under() { awk -v r="$1" '$0 == r || index($0, r "/") == 1 {n++} END {print n+0}' "$R/sim/chownpaths"; }
+  # pruned <walks> <root>: the walk's find argv holds `-path <root> -prune -o`
+  pruned() { case "$1" in *"$(printf '\t-path\t%s\t-prune\t-o\t' "$2")"*) ;; *) return 1 ;; esac; }
+  REAL="OD_LABEL_COUNT=\"\$ROOT/sim/cnt\"; OD_LABEL_LOG=\"\$LOG\"; export OD_LABEL_COUNT OD_LABEL_LOG
+reown_ext_appdata '$PKG'; echo \$? > \"\$ROOT/sim/rc\""
   ARMB="pkg='$PKG'
 $ARM
 echo \"\${_odxf-unset}\" > \"\$ROOT/sim/armrc\""
@@ -273,7 +327,7 @@ chown -h $OWNED:ext_obb_rw $O/o1a $O/o1b"
 }restorecon -D $D/b${k}a $D/b${k}b"; done
     chk "$L X3 each restorecon call is restorecon -D <2 names>, never -R" eqv "$(calls restorecon)" "$want"
     chk "$L X3 the restorecon walk's find argv holds -xdev" allx "$(argv_of restorecon -D)"
-    chk "$L X3 the chown walks' find argv (data and obb) hold no -xdev" nonex "$(argv_of chown -h)"
+    chk "$L X3 the chown walks' find argv (data and obb) hold -xdev" allx "$(argv_of chown -h)"
     chk "$L X3 there are two chown walks, data and obb" eqv "$(argv_of chown -h | grep -c .)" 2
     chk "$L X7 no count file is left in \$STATE (X3)" eqv "$(left)" ""
     chk "$L X7 the progress line names no package and no path (X3)" clean "$R/prog"
@@ -334,6 +388,50 @@ chown -R $OWNED:ext_obb_rw $O"
     chk "$L X8 the chown walk ran" eqv "$(calls chown)" "chown -h $OWNED:ext_data_rw $D/o1a $D/o1b"
     chk "$L X8 a failed step writes no reowned ext app-data line" hasnot "$R/roam.log" "reowned ext app-data"
     chk "$L X7 no count file is left in \$STATE (X8)" eqv "$(left)" ""
+
+    say "== $sh A: Android/data with a read-only overlay -> the walk prunes it, status 0, the rest re-owned =="
+    mkroot; : > "$R/sim/real"; realtree "$D"
+    printf '36 25 0:%s / %s rw - fuse mediad rw\n' 41 "$D/files/ContentDownload" > "$R/sim/mountinfo"
+    echo "$D/files/ContentDownload" > "$R/sim/refuse"
+    run "$sh" "$REAL"
+    chk "$L A status 0 with an overlay in Android/data" eqv "$(val "$R/sim/rc")" 0
+    chk "$L A every entry outside the overlay took <id>:ext_data_rw" eqv "$(sort "$R/sim/owned")" "$(ownedof ext_data_rw "$D")"
+    chk "$L A no chown reached the overlay root or below" eqv "$(under "$D/files/ContentDownload")" 0
+    chk "$L A the walk's find prunes the overlay root" pruned "$(argv_of chown -h)" "$D/files/ContentDownload"
+    chk "$L A the reowned ext app-data line is written once" eqv "$(RLOGN)" 1
+    chk "$L A no WARN line" hasnot "$R/roam.log" "WARN"
+    chk "$L X7 nothing is left in \$STATE (A)" eqv "$(left)" ""
+
+    say "== $sh B: a refused chown outside any mountpoint -> status 2, as before =="
+    mkroot; : > "$R/sim/real"; realtree "$D"
+    echo "$D/files/sub/b.txt" > "$R/sim/refuse"
+    run "$sh" "$REAL"
+    chk "$L B status 2 for a refusal outside a mountpoint" eqv "$(val "$R/sim/rc")" 2
+    chk "$L B the refused entry was tried and not re-owned" eqv "$(grep -cxF -- "$D/files/sub/b.txt" "$R/sim/chownpaths"):$(grep -c " $D/files/sub/b.txt\$" "$R/sim/owned")" "1:0"
+    chk "$L B the WARN line is written" has "$R/roam.log" "WARN reown_ext_appdata: a chown walk FAILED -- not reowned, status 2"
+    chk "$L B no reowned ext app-data line" hasnot "$R/roam.log" "reowned ext app-data"
+    chk "$L X7 nothing is left in \$STATE (B)" eqv "$(left)" ""
+
+    say "== $sh C: Android/obb with a read-only overlay -> the obb walk prunes it, status 0, the rest re-owned =="
+    mkroot; : > "$R/sim/real"; rmdir "$D"; realtree "$O"
+    printf '36 25 0:%s / %s rw - fuse mediad rw\n' 42 "$O/files/ContentDownload" > "$R/sim/mountinfo"
+    echo "$O/files/ContentDownload" > "$R/sim/refuse"
+    run "$sh" "$REAL"
+    chk "$L C status 0 with an overlay in Android/obb" eqv "$(val "$R/sim/rc")" 0
+    chk "$L C every entry outside the overlay took <id>:ext_obb_rw" eqv "$(sort "$R/sim/owned")" "$(ownedof ext_obb_rw "$O")"
+    chk "$L C no chown reached the overlay root or below" eqv "$(under "$O/files/ContentDownload")" 0
+    chk "$L C the walk's find prunes the overlay root" pruned "$(argv_of chown -h)" "$O/files/ContentDownload"
+    chk "$L X7 nothing is left in \$STATE (C)" eqv "$(left)" ""
+
+    say "== $sh D: both counted chown walks keep -xdev =="
+    mkroot; : > "$R/sim/real"; realtree "$D"; realtree "$O"
+    run "$sh" "$REAL"
+    chk "$L D status 0 with no mountpoint" eqv "$(val "$R/sim/rc")" 0
+    chk "$L D there are two chown walks, data and obb" eqv "$(argv_of chown -h | grep -c .)" 2
+    chk "$L D the data chown walk's find argv holds -xdev" allx "$(argv_of chown -h "$OWNED:ext_data_rw")"
+    chk "$L D the obb chown walk's find argv holds -xdev" allx "$(argv_of chown -h "$OWNED:ext_obb_rw")"
+    chk "$L D every entry took its owner" eqv "$(sort "$R/sim/owned")" \
+      "$( { "$HFIND" "$D" | sed "s#^#$OWNED:ext_data_rw #"; "$HFIND" "$O" | sed "s#^#$OWNED:ext_obb_rw #"; } | sort)"
   done
 
   [ -z "$HARN" ] || { echo "HARNESS ERROR:$HARN" >&2; return 2; }
@@ -375,7 +473,8 @@ mutate() {  # mutate <id> <label> <convicting assertion> <fn> <from> <to>
   done
   if [ -n "$miss" ]; then echo "  FAIL  NOT CONVICTED by $by under:$miss: $id $label"; MF=$((MF+1)); else echo "  ok    convicted by $by: $id $label"; fi
 }
-L_DW='    if [ -d "/data/media/$uid/Android/data/$pkg" ]; then od_walk none 3 chown -h "$target:ext_data_rw" "/data/media/$uid/Android/data/$pkg" || appid=failed; fi'
+L_DW='    if [ -d "/data/media/$uid/Android/data/$pkg" ]; then od_walk prune 3 chown -h "$target:ext_data_rw" "/data/media/$uid/Android/data/$pkg" -xdev || appid=failed; fi'
+L_DO='    if [ -d "/data/media/$uid/Android/obb/$pkg" ]; then od_walk prune 3 chown -h "$target:ext_obb_rw" "/data/media/$uid/Android/obb/$pkg" -xdev || appid=failed; fi'
 L_IF='  if [ -n "${OD_LABEL_COUNT:-}" ]; then'
 L_RW='      if [ -d "$d" ]; then od_walk prune 2 restorecon -D "$d" -xdev || r=2; fi'
 L_ARM='    od_extdata_watched "$pkg"'
@@ -387,11 +486,11 @@ if ! xform reown_ext_appdata "$L_DW" "$L_DW" > "$c" || ! cmp -s "$SUT" "$c"; the
   echo "  FAIL  the transform does not reproduce $SUT (the anchors moved)"; MF=$((MF+1))
 fi
 mutate M1 "the data walk writes no count" "X1 at least 3 progress lines" reown_ext_appdata "$L_DW" \
-  '    if [ -d "/data/media/$uid/Android/data/$pkg" ]; then OD_LABEL_COUNT= od_walk none 3 chown -h "$target:ext_data_rw" "/data/media/$uid/Android/data/$pkg" || appid=failed; fi'
+  '    if [ -d "/data/media/$uid/Android/data/$pkg" ]; then OD_LABEL_COUNT= od_walk prune 3 chown -h "$target:ext_data_rw" "/data/media/$uid/Android/data/$pkg" -xdev || appid=failed; fi'
 mutate M2 "the re-own is the plain chown -R always" "X1 at least 3 progress lines" reown_ext_appdata "$L_IF" '  if false; then'
 mutate M3 "the re-own is counted even with no count file" "X5" reown_ext_appdata "$L_IF" '  if :; then'
 mutate M4 "the data walk follows links (chown, not chown -h)" "X1 each chown call" reown_ext_appdata "$L_DW" \
-  '    if [ -d "/data/media/$uid/Android/data/$pkg" ]; then od_walk none 2 chown "$target:ext_data_rw" "/data/media/$uid/Android/data/$pkg" || appid=failed; fi'
+  '    if [ -d "/data/media/$uid/Android/data/$pkg" ]; then od_walk prune 2 chown "$target:ext_data_rw" "/data/media/$uid/Android/data/$pkg" -xdev || appid=failed; fi'
 mutate M5 "the restorecon walk keeps -R" "X3 each restorecon call" od_extdata_watched "$L_RW" \
   '      if [ -d "$d" ]; then od_walk prune 3 restorecon -R -D "$d" -xdev || r=2; fi'
 mutate M6 "the restorecon walk drops -D" "X3 each restorecon call" od_extdata_watched "$L_RW" \
@@ -402,8 +501,15 @@ mutate M8 "a progress line on every poll, growth or not" "X4 no progress line" o
   '    cutoff_prog od; last=$cur'
 mutate M9 "the restorecon walk drops -xdev" "X3 the restorecon walk's find argv holds -xdev" od_extdata_watched "$L_RW" \
   '      if [ -d "$d" ]; then od_walk prune 2 restorecon -D "$d" || r=2; fi'
-mutate M10 "the data chown walk gains -xdev" "X3 the chown walks' find argv" reown_ext_appdata "$L_DW" \
+# NWP-20261213-09: X1-X4 (M10 is X2, the data walk's -xdev dropped; it was the inverse before)
+mutate X1 "the data chown walk is not pruned (prune back to none)" "A status 0 with an overlay in Android/data" reown_ext_appdata "$L_DW" \
   '    if [ -d "/data/media/$uid/Android/data/$pkg" ]; then od_walk none 3 chown -h "$target:ext_data_rw" "/data/media/$uid/Android/data/$pkg" -xdev || appid=failed; fi'
+mutate M10/X2 "the data chown walk drops -xdev" "D the data chown walk's find argv holds -xdev" reown_ext_appdata "$L_DW" \
+  '    if [ -d "/data/media/$uid/Android/data/$pkg" ]; then od_walk prune 3 chown -h "$target:ext_data_rw" "/data/media/$uid/Android/data/$pkg" || appid=failed; fi'
+mutate X3 "the obb chown walk is not pruned (prune back to none)" "C status 0 with an overlay in Android/obb" reown_ext_appdata "$L_DO" \
+  '    if [ -d "/data/media/$uid/Android/obb/$pkg" ]; then od_walk none 3 chown -h "$target:ext_obb_rw" "/data/media/$uid/Android/obb/$pkg" -xdev || appid=failed; fi'
+mutate X4 "a refused chown outside a mountpoint does not fail the walk" "B status 2 for a refusal outside a mountpoint" reown_ext_appdata "$L_DW" \
+  '    if [ -d "/data/media/$uid/Android/data/$pkg" ]; then od_walk prune 3 chown -h "$target:ext_data_rw" "/data/media/$uid/Android/data/$pkg" -xdev || :; fi'
 mutate M11 "a failed relabel walk does not fail the step" "X8 the arm's step status is 2" od_extdata_watched "$L_RW" \
   '      if [ -d "$d" ]; then od_walk prune 2 restorecon -D "$d" -xdev || :; fi'
 mutate C "a body comment's wording (no case reads it)" SURVIVE reown_ext_appdata "$L_CMT" \

@@ -440,12 +440,66 @@ func sumSizes(m chunkManifest) int64 {
 	return n
 }
 
+// THE KEEP-LIST HANDOFF (NWP-20261122-21, backlog §B 'A nearly empty profile takes about 85 s from submit to home;
+// target under 60 s'). The #de restore reads the keep list that the vault restore writes (nowhere-appkeep, chooser data,
+// so it lands in the vault's pass 1 and nothing later rewrites it). roamd runs the two side by side: the vault's command
+// names NOWHERE_KEEP_READY, a file it creates once the keep list is final (keepReadySignal); the #de command names
+// NOWHERE_KEEP_WAIT, the same file, and its restore waits for it after its own pass 1, which reads no keep list, and
+// before it reads the list (keepReadyWait). Neither variable set: no file, no wait, as before. roamd also creates the
+// file when the vault restore lands, so a vault that never ran pass 1 (skip off, an empty head) still ends the wait.
+// A wait that runs out reads as a keep list that could not be read: nothing is skipped, every package is fetched, the
+// direction that loses nothing.
+var (
+	keepWaitPoll = 100 * time.Millisecond
+	keepWaitMax  = 30 * time.Minute
+)
+
+// keepReadySignal creates the file NOWHERE_KEEP_READY names, if it names one. A failure is logged; roamd's own signal at
+// the vault's landing still ends the wait.
+func keepReadySignal(profile string) {
+	p := os.Getenv("NOWHERE_KEEP_READY")
+	if p == "" {
+		return
+	}
+	f, err := os.OpenFile(p, os.O_CREATE|os.O_WRONLY, 0o600)
+	if err != nil {
+		fmt.Printf("restore: profile %s keep-ready signal not written (%s) (NWP-20261122-21)\n", logProfile(profile), logSafeErrText(err))
+		return
+	}
+	f.Close()
+}
+
+// keepReadyWait waits until the file NOWHERE_KEEP_WAIT names exists, polling every keepWaitPoll, for at most
+// keepWaitMax. It returns true at once when the variable is unset, and false when the wait ran out.
+func keepReadyWait(profile string) bool {
+	p := os.Getenv("NOWHERE_KEEP_WAIT")
+	if p == "" {
+		return true
+	}
+	t0 := time.Now()
+	for {
+		if _, err := os.Stat(p); err == nil {
+			fmt.Printf("restore: profile %s waited %dms for the vault's keep list (NWP-20261122-21)\n", logProfile(profile), time.Since(t0).Milliseconds())
+			return true
+		}
+		if time.Since(t0) >= keepWaitMax {
+			fmt.Printf("restore: profile %s the vault's keep list was not ready after %s -> nothing skipped (NWP-20261122-21)\n", logProfile(profile), keepWaitMax)
+			return false
+		}
+		time.Sleep(keepWaitPoll)
+	}
+}
+
 // restoreSkippingParked is the restore verb's essential restore for every scope. Off (unfetchedRestorePlan), it is
-// cdcRestore. On, see the file header. It returns the untar's skipped count over both passes.
+// cdcRestore. On, see the file header. It returns the untar's skipped count over both passes. NWP-20261122-21: the
+// vault's keep list is final after its pass 1 (or its whole restore, off), so the keep-ready signal goes there; a
+// restore that reads the keep list waits for that signal first (see THE KEEP-LIST HANDOFF above).
 func restoreSkippingParked(base string, key []byte, profile string, m chunkManifest, dest string) int {
 	cands, list, planPath, on := unfetchedRestorePlan(profile, m)
 	if !on {
-		return cdcRestore(base, key, m, dest)
+		skipped := cdcRestore(base, key, m, dest)
+		keepReadySignal(profile)
+		return skipped
 	}
 	var all [][2]int
 	for _, rs := range cands {
@@ -454,9 +508,12 @@ func restoreSkippingParked(base string, key []byte, profile string, m chunkManif
 	p1 := chunkSel(m, func(i int) bool { return !inRanges(i, all) })
 	ladder := sumSizes(m)
 	skipped := cdcRestoreProg(base, key, p1, dest, 0, ladder, nil)
+	keepReadySignal(profile)
 
 	skip := map[string]bool{}
-	if parked, absent, ok := parkedFromKeep(os.Getenv("NOWHERE_PARK_KEEP"), os.Getenv("NOWHERE_PARK_SHIPPED")); ok {
+	if !keepReadyWait(profile) {
+		fmt.Printf("restore: profile %s unfetched: the keep or shipped list could not be read -> nothing skipped (NWP-20261130-03)\n", logProfile(profile))
+	} else if parked, absent, ok := parkedFromKeep(os.Getenv("NOWHERE_PARK_KEEP"), os.Getenv("NOWHERE_PARK_SHIPPED")); ok {
 		if absent {
 			fmt.Printf("restore: profile %s unfetched: no keep file -> nothing to skip (NWP-20261202-42)\n", logProfile(profile))
 		}

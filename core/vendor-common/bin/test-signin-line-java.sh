@@ -5,7 +5,8 @@
 # states the NWP-20260830-03 rule (Keystore keys roam with app data, with no per-app switch). The line is
 # SignInCopy.YOUR_APPS_LINE, pure java, compiled as-is with SignInLineCases: it is the decided text byte for byte, and
 # it never says an app "stays signed in" (Q081). The PINS below check the wiring the cases cannot see: showYourApps
-# adds a view holding SignInCopy.YOUR_APPS_LINE exactly once, after the intro `note` and before the re-archive row.
+# adds a view holding SignInCopy.YOUR_APPS_LINE exactly once, after the intro `note` and before the "Backups while apps
+# set up" row. Since NWP-20261213-04 all three are in `more`, the controls behind the Apps "⋯" button.
 #
 # ⚠ IT FAILS WHEN THERE IS NO JAVAC, IT NEVER SKIPS. javac comes from PATH, else from the build host's JDK below.
 #
@@ -54,7 +55,7 @@ line_of() {
 # suite <ProfileActivity.java> <SignInCopy.java>
 # -> 0 pass, 1 a case or a pin failed, 2 a source is missing, 3 the class did not compile. Only 1 convicts a mutant.
 suite() {
-  local f="$1" cls="$2" b o v nset nadd lnote lv lrc cnote crc
+  local f="$1" cls="$2" b o v nset nadd lnote lv lsh cnote csh
   [ -f "$f" ] || { echo "  FAIL missing $f" >&2; return 2; }
   [ -f "$cls" ] || { echo "  FAIL missing $cls" >&2; return 2; }
   [ -f "$CASES" ] || { echo "  FAIL missing $CASES" >&2; return 2; }
@@ -73,17 +74,17 @@ suite() {
     echo "  PIN P1 $nset setText(SignInCopy.YOUR_APPS_LINE) in showYourApps, want 1" >&2; return 1; }
   v=$(printf '%s\n' "$b" | perl -ne 'print "$1\n" if /([A-Za-z_]\w*)\.setText\(SignInCopy\.YOUR_APPS_LINE\)/')
   [ -n "$v" ] || { echo "  PIN P1 no view variable holds SignInCopy.YOUR_APPS_LINE" >&2; return 1; }
-  # P2: that view is added to ll exactly once
-  nadd=$(printf '%s\n' "$b" | grep -cE "ll\\.addView\\($v[,)]" || true)
-  [ "$nadd" = 1 ] || { echo "  PIN P2 $nadd ll.addView($v in showYourApps, want 1" >&2; return 1; }
-  # P3: it is added after the intro `note` and before the re-archive row, each of those added exactly once
-  read -r cnote lnote <<<"$(line_of "$b" 'll.addView(note,')"
-  read -r crc lrc <<<"$(line_of "$b" 'll.addView(rcRow,')"
-  lv=$(printf '%s\n' "$b" | grep -nE "ll\\.addView\\($v[,)]" | cut -d: -f1)
-  [ "$cnote" = 1 ] && [ "$crc" = 1 ] || {
-    echo "  PIN P3 ll.addView(note, x$cnote and ll.addView(rcRow, x$crc in showYourApps, want 1 each" >&2; return 1; }
-  [ "$lnote" -lt "$lv" ] && [ "$lv" -lt "$lrc" ] || {
-    echo "  PIN P3 order: note at $lnote, $v at $lv, rcRow at $lrc -- want note < $v < rcRow" >&2; return 1; }
+  # P2: that view is added to more (the "⋯" sheet's controls, NWP-20261213-04) exactly once
+  nadd=$(printf '%s\n' "$b" | grep -cE "more\\.addView\\($v[,)]" || true)
+  [ "$nadd" = 1 ] || { echo "  PIN P2 $nadd more.addView($v in showYourApps, want 1" >&2; return 1; }
+  # P3: it is added after the intro `note` and before the "Backups while apps set up" row, each added exactly once
+  read -r cnote lnote <<<"$(line_of "$b" 'more.addView(note,')"
+  read -r csh lsh <<<"$(line_of "$b" 'more.addView(shRow,')"
+  lv=$(printf '%s\n' "$b" | grep -nE "more\\.addView\\($v[,)]" | cut -d: -f1)
+  [ "$cnote" = 1 ] && [ "$csh" = 1 ] || {
+    echo "  PIN P3 more.addView(note, x$cnote and more.addView(shRow, x$csh in showYourApps, want 1 each" >&2; return 1; }
+  [ "$lnote" -lt "$lv" ] && [ "$lv" -lt "$lsh" ] || {
+    echo "  PIN P3 order: note at $lnote, $v at $lv, shRow at $lsh -- want note < $v < shRow" >&2; return 1; }
   echo "  pins ok"
   return 0
 }
@@ -108,9 +109,9 @@ mut() {
 }
 mut 'M1 the line says apps stay signed in' cls \
   's/"An app\x27s sign-in travels with its data\.([^"]*)"/"Apps stay signed in from one sign-in to the next.$1"/'
-mut 'M2 the view is never added' act 's/\n[ \t]*ll\.addView\(signIn, silp\);//'
+mut 'M2 the view is never added' act 's/\n[ \t]*more\.addView\(signIn, silp\);//'
 mut 'M3 the view is added after the app list' act \
-  's/\n([ \t]*)ll\.addView\(signIn, silp\);//; s/(\n([ \t]*)ll\.addView\(list, new LinearLayout\.LayoutParams\(MATCH, WRAP\)\);)(?![\s\S]*private void showYourApps\(\))/$1\n$2ll.addView(signIn, silp);/'
+  's/\n([ \t]*)more\.addView\(signIn, silp\);//; s/(\n([ \t]*)ll\.addView\(list, new LinearLayout\.LayoutParams\(MATCH, WRAP\)\);)(?![\s\S]*private void showYourApps\(\))/$1\n$2ll.addView(signIn, silp);/'
 mut 'M4 the text is inlined instead of the constant' act \
   's/signIn\.setText\(SignInCopy\.YOUR_APPS_LINE\)/signIn.setText("An app\x27s sign-in travels with its data. To sign out of an app, sign out inside it.")/'
 [ "$fails" = 0 ] || { echo "FAILED: $fails mutant(s) not convicted"; exit 1; }

@@ -122,6 +122,17 @@ public final class OlderCopyCases {
         eq("C8", "the Play page", "market://details?id=com.x.y", OlderCopy.playPageUri("com.x.y"));
         if (bad == b0) System.out.println("ok C8 playPageUri() is the app's Play page");
 
+        b0 = bad; // NWP-20261120-44
+        eq("C9", "frankel's refusal", true, OlderCopy.mixedSet(
+                "android.content.pm.parsing.ApkLite@ea3a41d version code 26091819 inconsistent with 26111619"));
+        eq("C9", "the 2026-10-28 refusal", true, OlderCopy.mixedSet("version code 26091819 inconsistent with 26102651"));
+        eq("C9", "no message", false, OlderCopy.mixedSet(null));
+        eq("C9", "another refusal", false, OlderCopy.mixedSet("INSTALL_FAILED_INSUFFICIENT_STORAGE"));
+        eq("C9", "a signature refusal", false, OlderCopy.mixedSet("Package com.x signatures do not match previously installed version"));
+        eq("C9", "a timeout", false, OlderCopy.mixedSet("no broadcast within the wait"));
+        eq("C9", "no numbers", false, OlderCopy.mixedSet("version code inconsistent with"));
+        if (bad == b0) System.out.println("ok C9 mixedSet() is true exactly for PackageInstaller's mixed-version refusal");
+
         if (bad > 0) System.exit(1);
     }
 }

@@ -63,8 +63,8 @@ public final class CreateColdLockCases {
             + "        if (createMode) readCreateAckGate(); // NWP-20261202-23: re-read at every entry\n"
             + "        passStrength.setVisibility(View.GONE);                              // #79: reappears once they type\n"
             + "        setPassRevealed(false);                                            // re-mask (+ reset toggle) on mode switch\n"
-            + "        unlockBtn.setText(createMode ? \"Create profile\" : \"Unlock\");\n"
-            + "        toggle.setText(createMode ? \"Have a profile?  Sign in\" : \"New here?  Create a profile\");\n"
+            + "        placeUnlockBtn();                                                   // NWP-20261211-10: create's full width, else the arrow\n"
+            + "        toggle.setText(createMode ? \"Have a profile?  Sign in\" : \"Create a profile\");\n"
             + "        result.setText(\"\");\n"
             + "        addPhoneLink.setVisibility(View.GONE); // the offer belonged to the message just cleared\n"
             + "        confirmField.setText(\"\");\n"
@@ -73,6 +73,7 @@ public final class CreateColdLockCases {
             + "    }";
     static final String RESUME_HEAD =
             "    private void enterResumeMode(String name, String uid, boolean needsKey, boolean needsPin) {\n"
+            + "        if (String.valueOf(sGoneOfferUid).equals(uid)) sGoneOfferUid = -1; // NWP-20261211-17: a live offer is newer than the removal\n"
             + "        resumeName = name; resumeUid = uid; resumeNeedsKey = needsKey; resumeNeedsPin = needsPin;\n"
             + "        if (resumeMode) return; // already showing -> just keep name/uid fresh, don't re-toggle / refocus\n"
             + "        resumeMode = true;\n"

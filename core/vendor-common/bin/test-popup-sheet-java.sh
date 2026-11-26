@@ -18,6 +18,8 @@
 #       requestWindowFeature runs once, in window();
 #   P-c buttons() skips the dismiss only for the inPlace marker;
 #   P-d a tap on a button that a change replaced does nothing (the generation check).
+# NWP-20261211-22 (drafts for Chester's mockup): a warning notice's one green button may be CONTINUE as well as GOT_IT,
+# and a working sheet (Working) needs its one sentence; test-last-five-sheets-java.sh pins SheetDialog.working.
 #
 # ⚠ IT FAILS WHEN THERE IS NO JAVAC, IT NEVER SKIPS. javac comes from PATH, else from the build host's JDK below;
 # the version is printed first so the log proves which compiler ran.
@@ -215,7 +217,9 @@ mut "M6 wipe 3 reads Wipe 6 h"                       sheet "chips of Standard"  
 mut "M7 count's green button reads Cancel"           sheet "count no violations"        's/new PopupSheet\.Button\("Review the changes", PopupSheet\.Style\.GREEN_FILLED\)/new PopupSheet.Button("Cancel", PopupSheet.Style.GREEN_FILLED)/' || fails=$((fails+1))
 mut "M8 a link line keeps its linkKey, not offered"  sheet "link case"                  's/open \? linkKey\(i\) : null/linkKey(i)/' || fails=$((fails+1))
 mut "M9 showPresetPicker back to an AlertDialog"     pa    "S1 showPresetPicker"        's/SheetDialog\.picker\(this, PresetSheet\.picker\(saved, presetShown\(\), savedValues\), i -> pickPreset\(names\.get\(i\)\)\);/new android.app.AlertDialog.Builder(this).show();/' || fails=$((fails+1))
-mut "M11 any lone green button is a warning notice" popup "R_WARNING_BUTTONS a lone green that is not Got it" 's/&& GOT_IT\.equals\(buttons\.get\(0\)\.label\) && buttons\.get\(0\)\.style == Style\.GREEN_FILLED;/\&\& buttons.get(0).style == Style.GREEN_FILLED;/' || fails=$((fails+1))
+mut "M11 any lone green button is a warning notice" popup "R_WARNING_BUTTONS a lone green that is not Got it" 's/\(GOT_IT\.equals\(buttons\.get\(0\)\.label\) \|\| CONTINUE\.equals\(buttons\.get\(0\)\.label\)\)/true/' || fails=$((fails+1))
+mut "M22 Continue is no warning notice"             popup "a warning notice: one green Continue" 's/ \|\| CONTINUE\.equals\(buttons\.get\(0\)\.label\)//' || fails=$((fails+1))
+mut "M23 a working sheet accepts no sentence"       popup "R_EMPTY working empty"      's/if \(w == null \|\| w\.text == null \|\| w\.text\.isEmpty\(\)\)/if (w == null)/' || fails=$((fails+1))
 mut "M12 a lone Got it of any style is a warning notice" popup "R_WARNING_BUTTONS a lone outlined Got it" 's/ && buttons\.get\(0\)\.style == Style\.GREEN_FILLED;/;/' || fails=$((fails+1))
 mut "M13 a warning notice breaks the rules again" popup "a warning notice: one green Got it" 's/if \(c\.tone == Tone\.WARNING && !warningNotice/if (c.tone == Tone.WARNING/' || fails=$((fails+1))
 mut "M14 a lone Got it allowed on a destructive sheet" popup "R_GOT_IT_TONE destructive" 's/if \(c\.tone == Tone\.DESTRUCTIVE && buttons\.size\(\) == 1 && GOT_IT\.equals\(buttons\.get\(0\)\.label\)\) out\.add\(R_GOT_IT_TONE\);//' || fails=$((fails+1))
@@ -227,4 +231,4 @@ mut "M18 progress() closable on Back"               dialog "P-a"                
 mut "M19 an inPlace action closes the sheet"        dialog "P-c"                       's/if \(!\(action instanceof InPlace\)\) dlg\.dismiss\(\);/dlg.dismiss();/' || fails=$((fails+1))
 mut "M20 a stale tap acts"                          dialog "P-d"                       's/ \|\| \(fresh != null && !fresh\.getAsBoolean\(\)\)//' || fails=$((fails+1))
 mut "M21 Live.confirm makes a second Dialog"        dialog "P-b"                       's/(void confirm\(PopupSheet\.Confirm m, Runnable\[\] actions\) \{\n)/${1}            new Dialog(ctx).show();\n/' || fails=$((fails+1))
-[ "$fails" -eq 0 ] && echo "== all 21 mutations convicted" || { echo "== $fails mutation(s) not convicted"; exit 1; }
+[ "$fails" -eq 0 ] && echo "== all 23 mutations convicted" || { echo "== $fails mutation(s) not convicted"; exit 1; }

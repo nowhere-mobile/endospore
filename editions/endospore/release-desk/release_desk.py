@@ -27,7 +27,10 @@ private (`server.private is True`, the Unix socket above; README "Known limits /
 Desk answers 403. A failed device offers Retry this device, which reruns the script for that device alone.
 
 The Desk runs ONE child at a time (§4.2): a preflight, a verify, the agent's signature check or a signing session,
-which holds the lock until the script ends. A second request while one runs is answered 409 "busy".
+which holds the lock until the script ends. A second request while one runs is answered 409 "busy", EXCEPT that a
+signature placement waits for the signature placement before it (up to SIG_QUEUE_WAIT seconds, on SIG_LOCK), and the
+page sends a drop's files one after another. A signature that arrives while a preflight, a verify or a signing session
+runs is still answered 409 "busy" at once.
 
 Stdlib only. Pinned by test_release_desk.py (--mutate).
 """
@@ -105,6 +108,9 @@ CHECK_WORDS = {
 UNREADABLE = "The preflight's output could not be read."
 
 CHILD_LOCK = threading.Lock()   # ONE child at a time across the Desk (§4.2)
+SIG_LOCK = threading.Lock()     # signature placements queue behind each other on this, then take CHILD_LOCK
+SIG_QUEUE_WAIT = 600            # seconds: five signatures, each an agent check bounded by AGENT_TIMEOUT plus a
+                                # webfactory sha256
 ACTIVE_BN = None                # the release a signing session runs for; written only by the session, under the lock
 
 # Draft words for Chester. Every word stage 5 adds to the page and its replies.
@@ -822,6 +828,19 @@ def place_signature(login, bn, dev, sig):
     rec = load_release(bn)
     if rec is None or dev not in release_devices(rec):
         return 404, {"result": "refused", "reason": "unknown release or device"}
+    # Lock order is always SIG_LOCK then CHILD_LOCK; nothing else takes SIG_LOCK. Only signatures queue, and only
+    # behind signatures: anything else holding CHILD_LOCK still answers this one 409 at once.
+    if not SIG_LOCK.acquire(timeout=SIG_QUEUE_WAIT):
+        log_action(login, "signature", bn, dev, "busy")
+        return 409, {"error": "busy"}
+    try:
+        return place_signature_locked(login, bn, dev, sig)
+    finally:
+        SIG_LOCK.release()
+
+
+def place_signature_locked(login, bn, dev, sig):
+    """place_signature under SIG_LOCK: CHILD_LOCK, then the three checks of §5.4 and the write."""
     if not CHILD_LOCK.acquire(blocking=False):
         log_action(login, "signature", bn, dev, "busy")
         return 409, {"error": "busy"}
@@ -895,13 +914,15 @@ if(r.status==409){document.getElementById('msg').textContent='The Desk is busy w
 for(var i=0;i<b.length;i++)b[i].disabled=false;}else{location.reload();}});});}
 var dz=document.getElementById('drop');
 if(dz){dz.addEventListener('dragover',function(e){e.preventDefault();});
-dz.addEventListener('drop',function(e){e.preventDefault();var fs=e.dataTransfer.files;
+dz.addEventListener('drop',function(e){e.preventDefault();var fs=e.dataTransfer.files;var q=Promise.resolve();
 for(var i=0;i<fs.length;i++)(function(f){var out=document.getElementById('dropout');var li=document.createElement('li');
 out.appendChild(li);var m=f.name.match(/%s/);
 if(!m){li.textContent=f.name+': not a Manifest Signer .sig file';return;}
-f.text().then(function(t){return fetch('/api/signatures',{method:'POST',headers:{'Content-Type':'application/json'},
-body:JSON.stringify({bn:m[2],device:m[1],sig:t.trim()})});}).then(function(r){return r.json();}).then(function(j){
-li.textContent=f.name+': '+(j.result=='refused'?'refused: '+j.reason:(j.result||j.error));});})(fs[i]);});}
+q=q.then(function(){return f.text().then(function(t){return fetch('/api/signatures',{method:'POST',
+headers:{'Content-Type':'application/json'},body:JSON.stringify({bn:m[2],device:m[1],sig:t.trim()})});})
+.then(function(r){return r.json();}).then(function(j){
+li.textContent=f.name+': '+(j.result=='refused'?'refused: '+j.reason:(j.result||j.error));});})
+.catch(function(){});})(fs[i]);});}
 function sign(d){var f=document.getElementById(d?'pp-'+d:'pp');var q={passphrase:f.value};f.value='';
 if(d)q.device=d;var b=document.querySelectorAll('button');for(var i=0;i<b.length;i++)b[i].disabled=true;
 fetch('/api'+location.pathname+'/sign',{method:'POST',headers:{'Content-Type':'application/json'},

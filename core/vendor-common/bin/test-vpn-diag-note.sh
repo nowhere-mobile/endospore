@@ -78,6 +78,7 @@ CS=$(grep -F 'rm -f "$STATE/.declined.$uid"' "$SUT" | grep -F '# NWP-20261128-36
 #   printf                               -> at each OK token printed, `yes` or `no` in $ROOT/order: does the note exist
 STUBS=$(cat <<'EOF'
 timeout(){ shift 1; "$@"; }
+vpn_app_waiting(){ return 1; }   # NWP-20261211-06: installed and fetched; test-vpn-defer-uninstalled.sh runs the real one
 cmd(){ return 0; }
 am(){ return 0; }
 sleep(){ return 0; }

@@ -36,7 +36,8 @@ import java.util.function.IntConsumer;
  * buttons and is not scrolled. A box under a picker's cards saves through its callback and never closes the sheet
  * (NWP-20261206-04). A live sheet (confirmLive, NWP-20261208-28) is one Dialog whose content changes in place: a
  * progress state with a spinner and no buttons, which Back and a touch outside do not close, then a confirmation; an
- * action wrapped in inPlace runs without closing it, and a tap on a button a change replaced does nothing.
+ * action wrapped in inPlace runs without closing it, and a tap on a button a change replaced does nothing. A working
+ * sheet (working, NWP-20261211-22) is a held spinner and one sentence that only its caller closes.
  */
 final class SheetDialog {
     private SheetDialog() {}
@@ -203,6 +204,27 @@ final class SheetDialog {
         panel.addView(slot, slp);
         panel.addView(buttons(ctx, p, m, dlg, actions), topMargin(ctx, 16));
         window(dlg, panel);
+        return dlg;
+    }
+
+    // DRAFT (NWP-20261211-22): mockup for Chester
+    /** NWP-20261211-22: a working sheet, the spinner beside the one sentence of m, with no title and no buttons. Held:
+     *  Back and a touch outside do not close it, only the caller's dismiss() when its work ends. Returns the shown
+     *  sheet, or null for a null model. */
+    static Dialog working(Context ctx, PopupSheet.Working m) {
+        warn(PopupSheet.violations(m));
+        if (m == null) return null;
+        GatePalette p = GatePalette.active();
+        Dialog dlg = new Dialog(ctx);
+        LinearLayout panel = panel(ctx, p);
+        panel.setOrientation(LinearLayout.HORIZONTAL);
+        panel.setBaselineAligned(false);
+        panel.setGravity(Gravity.CENTER_VERTICAL);
+        panel.addView(new SpinnerIcon(ctx, p), new LinearLayout.LayoutParams(dp(ctx, 44), dp(ctx, 44)));
+        LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(0, WRAP, 1f);
+        tlp.leftMargin = dp(ctx, 16);
+        panel.addView(text(ctx, m.text, 16, p.ink), tlp);
+        show(dlg, panel, true);
         return dlg;
     }
 

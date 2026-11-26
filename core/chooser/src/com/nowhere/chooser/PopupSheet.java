@@ -23,6 +23,9 @@ import java.util.Locale;
  * and no red-outlined risk (NWP-20261208-28): the Confirm says so with retry. A lone "Got it" is never destructive.
  * A progress sheet (Progress) is the routine tone with no buttons: a title that ends in "…", one context sentence and
  * one line; SheetDialog.Live shows it, then changes it in place to the result (NWP-20261208-28).
+ * NWP-20261211-22 (drafts, for Chester's mockup): a warning notice may say "Continue" (CONTINUE, Q098's word) as its
+ * one green button as well as "Got it"; a working sheet (Working) is a spinner beside one sentence, with no title and
+ * no buttons, held until its caller closes it.
  *
  * Pure java.util so a javac suite can compile it off the build host (core/vendor-common/bin/test-popup-sheet-java.sh).
  */
@@ -36,6 +39,8 @@ final class PopupSheet {
     static final String CURRENT_SUFFIX = "· current";
     static final String NOT_NOW = "Not now";
     static final String GOT_IT = "Got it";
+    /** The build warning's one button (Q098, docs/product-decisions.md 2026-10-20: "It never blocks and has Continue"). */
+    static final String CONTINUE = "Continue";
     /** The first words that may not sit on a green button. */
     static final List<String> DESTRUCTIVE_VERBS = Collections.unmodifiableList(Arrays.asList("Delete", "Erase", "Wipe", "Remove", "Discard", "Unbind", "Clear", "Reset", "Drop", "Forget", "Leave", "Uninstall"));
 
@@ -148,6 +153,16 @@ final class PopupSheet {
         }
     }
 
+    // DRAFT (NWP-20261211-22): mockup for Chester
+    /** A sheet that shows one sentence while its caller's work runs: a spinner, the sentence, no title and no buttons. */
+    static final class Working {
+        final String text;
+
+        Working(String text) {
+            this.text = text;
+        }
+    }
+
     private static <T> List<T> copy(List<T> in) {
         return in == null ? Collections.<T>emptyList() : Collections.unmodifiableList(new ArrayList<>(in));
     }
@@ -201,6 +216,17 @@ final class PopupSheet {
         return out;
     }
 
+    /** One fixed reason per breach of a working sheet's rules: its sentence is there and holds no "&". Never throws. */
+    static List<String> violations(Working w) {
+        List<String> out = new ArrayList<>();
+        if (w == null || w.text == null || w.text.isEmpty()) {
+            out.add(R_EMPTY);
+            return out;
+        }
+        ampersand(w.text, out);
+        return out;
+    }
+
     /** One fixed reason per breach of a confirmation's rules; empty when it has none. Never throws. */
     static List<String> violations(Confirm c) {
         List<String> out = new ArrayList<>();
@@ -220,8 +246,10 @@ final class PopupSheet {
         }
         int green = count(buttons, Style.GREEN_FILLED);
         // A warning notice: one green "Got it" and no other button. It answers the warning rule (NWP-20261206-08).
+        // DRAFT (NWP-20261211-22): mockup for Chester. The build warning's "Continue" is the one other lone green label.
         boolean warningNotice = c.tone == Tone.WARNING && buttons.size() == 1
-                && GOT_IT.equals(buttons.get(0).label) && buttons.get(0).style == Style.GREEN_FILLED;
+                && (GOT_IT.equals(buttons.get(0).label) || CONTINUE.equals(buttons.get(0).label))
+                && buttons.get(0).style == Style.GREEN_FILLED;
         // A retry warning: a green retry of the same action, then an outlined Not now; no red-outlined risk (NWP-20261208-28).
         boolean retryWarning = c.tone == Tone.WARNING && c.retry && buttons.size() == 2
                 && buttons.get(0).style == Style.GREEN_FILLED

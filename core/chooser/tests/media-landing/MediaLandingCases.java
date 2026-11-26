@@ -48,11 +48,14 @@ public final class MediaLandingCases {
         ok("C6 not large", !MediaLanding.show(false, null, "7"), "a small set does not show");
         ok("C6 no stamp", MediaLanding.show(true, null, "7"), "no stamp yet shows");
 
-        // C7: the words.
-        ok("C7 words", !MediaLanding.IN_CARD.isEmpty() && !MediaLanding.ALONE.isEmpty()
-                && !MediaLanding.IN_CARD.equals(MediaLanding.ALONE), "IN_CARD and ALONE are non-empty and differ");
-        ok("C7 no digit", !MediaLanding.IN_CARD.matches(".*[0-9].*") && !MediaLanding.ALONE.matches(".*[0-9].*"),
-                "the words carry no number");
+        // C7: the words. The card's row is frame P2-Row's, approved by Chester 2026-11-20 (NWP-20261211-20), verbatim;
+        // the alone card's sentence is unchanged.
+        ok("C7 row label", "Photos & files".equals(MediaLanding.ROW_LABEL), "ROW_LABEL is \"Photos & files\"");
+        ok("C7 row state", "in the background".equals(MediaLanding.ROW_STATE), "ROW_STATE is \"in the background\"");
+        ok("C7 alone", ("Your photos and files are coming back in the background. You can use the phone now; progress "
+                + "shows in your notifications.").equals(MediaLanding.ALONE), "ALONE is unchanged");
+        ok("C7 no digit", !MediaLanding.ROW_LABEL.matches(".*[0-9].*") && !MediaLanding.ROW_STATE.matches(".*[0-9].*")
+                && !MediaLanding.ALONE.matches(".*[0-9].*"), "the words carry no number");
         ok("C7 button", !LandingLine.GOT_IT.isEmpty(), "the button word is LandingLine.GOT_IT");
 
         // C9: the process-static record.

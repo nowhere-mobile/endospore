@@ -33,6 +33,9 @@ final class GatePalette {
     /** Dark icons on the system bars: the light set only. */
     final boolean lightBars;
     final int scanBg, scanInk, scanShadow;
+    final int tabBg, tabLn, tabPill, tabIdle;
+    // The B3 redesign (docs/product-decisions.md 2026-11-20).
+    final int glyph, secondary, subtle, footnote, dangerText, chipBg, chipLn, chipTx, cardLn, divider, chevron, buttonLn, dangerLn;
 
     private GatePalette(boolean light) {
         // role       = light ?    LIGHT   :    DARK       // the storefront light role
@@ -83,6 +86,25 @@ final class GatePalette {
         scanBg     = 0xFF0B0F14;
         scanInk    = 0xFFFFFFFF;
         scanShadow = 0xCC000000;
+        // The Profile tab bar (docs/product-decisions.md 2026-11-20, NWP-20261213-01).
+        tabBg      = light ? 0xFFFFFFFF : 0xFF0D1218;   // the bar's ground
+        tabLn      = light ? 0xFFCDD6E0 : 0xFF1E2731;   // the 1dp line above the bar
+        tabPill    = light ? 0xFFDCEFE8 : 0xFF0E2A23;   // the active tab's pill
+        tabIdle    = light ? 0xFF5A6878 : 0xFF8FA0AE;   // an idle tab's icon and label
+        // The B3 redesign (docs/product-decisions.md 2026-11-20).
+        glyph      = light ? 0xFF5A6878 : 0xFF8595A4;
+        secondary  = light ? 0xFF57606A : 0xFFA7B3BF;
+        subtle     = light ? 0xFF5A6878 : 0xFF8FA0AE;
+        footnote   = light ? 0xFF5C6570 : 0xFF7E8C99;
+        dangerText = light ? 0xFFB3401B : 0xFFE87A7A;
+        chipBg     = light ? 0xFFE6F4EF : 0xFF12201D;
+        chipLn     = light ? 0xFFB7DDCF : 0xFF1D3A33;
+        chipTx     = light ? 0xFF0B3D2E : 0xFFCDEFE3;
+        cardLn     = light ? 0xFFD0D7DE : 0xFF1E2731;
+        divider    = light ? 0xFFE3E8EE : 0xFF1C252F;
+        chevron    = light ? 0xFF8C959F : 0xFF5C6A78;
+        buttonLn   = light ? 0xFFCDD6E0 : 0xFF2C3946;
+        dangerLn   = light ? 0xFFE8C4B8 : 0xFF3A2226;
     }
 
     static final GatePalette DARK = new GatePalette(false);

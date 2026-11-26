@@ -9,7 +9,7 @@
 # WHAT IS PINNED BY ANCHOR (ProfileActivity cannot be compiled off the build host): (a) onRowChange calls
 # refreshPendingRow only inside a `MODE_PENDING.get() == 0` condition; (b) refreshPendingRow calls
 # UnarchiveService.pendingAutoApps inside a `new Thread(` body, never after runOnUiThread; (c) it checks
-# isAttachedToWindow() before touching ll; (e) a superseded recount (older ticket) never draws; (f) the ticket is per build of the list, not an Activity field; (d) the first build no longer adds the row with a bare ll.addView; and
+# isAttachedToWindow() before touching ll, on the screen it was given, never on ll (NWP-20261213-04); (e) a superseded recount (older ticket) never draws; (f) the ticket is per build of the list, not an Activity field; (d) the first build no longer adds the row with a bare ll.addView; and
 # applyPendingRow asks PendingRow.action.
 # NWP-20261117-40: the end of an auto sweep redraws an open Your apps, so the suite reads UnarchiveService too:
 # (g) sweepAuto sends ACTION_SWEEP_DONE once, scoped with setPackage(getPackageName()), inside a try, after its
@@ -151,6 +151,11 @@ use = [m.start() for m in re.finditer(r'\bll\.|applyPendingRow\(', tail)]
 first_ll = min([u for u in use if not tail[u:].startswith('ll.isAttachedToWindow')] or [-1])
 if a < 0 or (first_ll >= 0 and first_ll < a):
     bad.append('(c) refreshPendingRow does not check isAttachedToWindow() before touching ll')
+# NWP-20261213-04: the check is on the SCREEN, not on ll: ll is the "⋯" sheet's controls, off the window whenever the
+# sheet is closed, and a check on it would drop every recount the open screen asked for.
+if 'View screen, LinearLayout ll,' not in refresh_sig or tail.find('if (!screen.isAttachedToWindow()) return;') != a - len('if (!screen.') \
+        or 'll.isAttachedToWindow()' in nc(refresh):
+    bad.append('(c) refreshPendingRow does not check the screen (not ll) is attached before drawing')
 
 # (e) a recount that is not the newest asked for never draws: the ticket is taken before the thread starts and
 # compared on the UI thread before applyPendingRow
@@ -170,7 +175,7 @@ if not (0 <= tk < t) or cmp_ < 0 or ap < 0 or cmp_ > ap:
 # (d) the first build goes through the one apply path
 if 'll.addView(installPendingRow(pendingAuto.size())' in src:
     bad.append('(d) the first build still adds the row with a bare ll.addView')
-if 'applyPendingRow(ll, summary, pendingRowView, pendingShown, pendingAuto.size())' not in src:
+if 'applyPendingRow(more, summary, pendingRowView, pendingShown, pendingAuto.size())' not in src:
     bad.append('(d) the first build does not call applyPendingRow')
 if 'PendingRow.action(' not in apply_:
     bad.append('(d) applyPendingRow does not ask PendingRow.action')
@@ -279,7 +284,7 @@ if src.count(RCV) == 1:
     pa2 = u.find('sizes.putAll(')
     lp = u.find('new java.util.ArrayList<>(keepRowSizePaints)')
     lb = braced(u, lp) if lp >= 0 else ''
-    rt = u.find('refreshPendingRow(ll, summary, pendingRowView, pendingShown, pendingTicket, true)')
+    rt = u.find('refreshPendingRow(ll, more, summary, pendingRowView, pendingShown, pendingTicket, true)')
     if not (0 <= pa2 < lp) or '.accept(sizes)' not in lb:
         bad.append('(k) the sweepDone block does not run the size repaints after sizes.putAll')
     if not (0 <= lp < rt) or 'MODE_PENDING.get() == 0' not in u[u.rfind('\n', 0, rt) + 1:u.find('\n', rt)]:
@@ -383,7 +388,8 @@ mutant "W1 REPLACE never chosen" pr 'if \(n > 0 && shown != n\) return REPLACE;'
 mutant "W2 REMOVE never chosen" pr 'if \(n == 0 && shown > 0\) return REMOVE;' 'if (n == 0 && shown > 0) return NONE;'
 mutant "W3 drain condition dropped" pa 'if \(MODE_PENDING\.get\(\) == 0\) refreshPendingRow\(' 'refreshPendingRow('
 mutant "W4 pendingAutoApps on the UI thread" pa '(private void refreshPendingRow\(.*?)n = UnarchiveService\.pendingAutoApps\(this, false\)\.size\(\);(.*?runOnUiThread\(\(\) -> \{)' '\1n = 0;\2 final int m = UnarchiveService.pendingAutoApps(this, false).size();'
-mutant "W5 attached check dropped" pa '\n[^\n]*if \(!ll\.isAttachedToWindow\(\)\) return;[^\n]*' ''
+mutant "W5 attached check dropped" pa '\n[^\n]*if \(!screen\.isAttachedToWindow\(\)\) return;[^\n]*' ''
+mutant "W8 recount checks ll, not the screen" pa 'if \(!screen\.isAttachedToWindow\(\)\) return;' 'if (!ll.isAttachedToWindow()) return;'
 mutant "W7 ticket shared by every build" pa 'java\.util\.concurrent\.atomic\.AtomicInteger pendingRowTicket, boolean sweepEnded\) \{' 'int unusedTicket, boolean sweepEnded) {'
 mutant "W6 superseded recount still draws" pa '\n[^\n]*if \(ticket != pendingRowTicket\.get\(\)\) return;[^\n]*' ''
 mutant "G1 the sweep-done broadcast removed" us '\n[^\n]*sendBroadcast\(new Intent\(ACTION_SWEEP_DONE\)[^\n]*' ''
@@ -398,9 +404,9 @@ mutant "I2 updateSummary.run() dropped" pa '(sizes\.putAll\(fresh\);[^\n]*\n\s*)
 mutant "I3 recount outside MODE_PENDING" pa '(sizes\.putAll\(fresh\);.*?)if \(MODE_PENDING\.get\(\) == 0\) refreshPendingRow\(' '\1refreshPendingRow('
 mutant "J1 putAll in the measuring thread" pa '(\n\s*)(runOnUiThread\(\(\) -> \{\n\s*if \(!ll\.isAttachedToWindow\(\)\) return; // sweep done[^\n]*\n\s*)sizes\.putAll\(fresh\);' '\1sizes.putAll(fresh);\1\2'
 mutant "K1 sweepEnded REPLACE branch removed" pr '\n[^\n]*if \(sweepEnded && n > 0\) return REPLACE;[^\n]*' ''
-mutant "K2 sweepDone recount passes false" pa '(sizes\.putAll\(fresh\);.*?refreshPendingRow\(ll, summary, pendingRowView, pendingShown, pendingTicket), true\)' '\1, false)'
+mutant "K2 sweepDone recount passes false" pa '(sizes\.putAll\(fresh\);.*?refreshPendingRow\(ll, more, summary, pendingRowView, pendingShown, pendingTicket), true\)' '\1, false)'
 mutant "K3 size repaint loop removed" pa '\n[^\n]*for \(java\.util\.function\.Consumer<java\.util\.Map<String, Long>> r : new java\.util\.ArrayList<>\(keepRowSizePaints\)\) \{\n[^\n]*\n[^\n]*\}' ''
-mutant "K4 onRowChange recount passes true" pa '(final Runnable onRowChange = \(\) -> \{.*?refreshPendingRow\(ll, summary, pendingRowView, pendingShown, pendingTicket)\);' '\1, true);'
+mutant "K4 onRowChange recount passes true" pa '(final Runnable onRowChange = \(\) -> \{.*?refreshPendingRow\(ll, more, summary, pendingRowView, pendingShown, pendingTicket)\);' '\1, true);'
 mutant "K5 size view only when it has text" pa '(private LinearLayout appKeepRow\(.*?\n(\s*))col\.addView\(sub\);' '\1if ((sizeBytes != null && sizeBytes > 0) || sideloaded) col.addView(sub);'
 mutant "K6 size repaint ignores the re-measured map" pa 'paintSize\.accept\(sizes\.get\(pkg\)\)' 'paintSize.accept(sizeBytes)'
 mutant "K7 keepRowSizePaints never cleared" pa '\n[^\n]*keepRowSizePaints\.clear\(\);[^\n]*' ''

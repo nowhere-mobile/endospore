@@ -1,0 +1,12 @@
+<!-- The B3 redesign (docs/product-decisions.md 2026-11-20): a white stroke, no fill; the caller tints it. NWP-20261213-02: the Session tab's header, for a throwaway or a session with no name. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <path android:strokeColor="#FFFFFFFF"
+        android:strokeWidth="1.8"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M8,8a4,4 0 1,0 8,0a4,4 0 1,0 -8,0 M4,21a8,7 0 0,1 16,0" />
+</vector>

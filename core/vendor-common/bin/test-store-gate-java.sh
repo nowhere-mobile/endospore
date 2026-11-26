@@ -24,7 +24,7 @@
 # NWP-20261126-03 (decision 2026-11-03, "... Store settings moves to Owner settings"): the Store settings row leaves
 # Gate settings (s2) and is an Owner settings row (s13). That menu opens only through DEST_MENU's verify, so the row
 # opens buildStoreScreen() with no second verify; its storeBackTo and storeOnSaved reopen buildOwnerMenu(), so Back
-# and a save return to Owner settings, never to the gate. s14: with no route from Gate settings, the Store Cancel and
+# and a save return to Owner settings (since NWP-20261211-14 the Your data page, buildOwnerGroup), never to the gate. s14: with no route from Gate settings, the Store Cancel and
 # the DEST_STORE Cancel fall back to gateView, not buildSettingsScreen(). First run's store step is unchanged: it
 # still opens the screen through openStoreSettings and DEST_STORE (s1, s3).
 #
@@ -95,9 +95,11 @@ source_checks() {
   scv=$(awk '/public void setContentView\(android\.view\.View view\)/ { on = 1 } on { print } on && /^    }$/ { exit }' "$f")
   pause=$(awk '/protected void onPause\(\)/ { on = 1 } on { print } on && /^    }$/ { exit }' "$f")
   open=$(awk '/private void openStoreSettings\(\)/ { on = 1 } on { print } on && /^    }$/ { exit }' "$f")
-  owner=$(awk '/private View buildOwnerMenu\(\)/ { on = 1 } on { print } on && /^    }$/ { exit }' "$f")
-  orow=$(printf '%s\n' "$owner" | awk '/settingsRow\("Store settings"/ { on = 1 } on { print } on && /WRAP\)\);/ { exit }')
-  obrow=$(printf '%s\n' "$owner" | awk '/settingsRow\("Backup"/ { on = 1 } on { print } on && /WRAP\)\);/ { exit }')
+  # NWP-20261211-14: the owner rows are buildOwnerGroup's cases (Store settings and Backup on the Your data page); a
+  # row runs from its osRow( to its case's break;.
+  owner=$(awk '/private View buildOwnerGroup\(String id\)/ { on = 1 } on { print } on && /^    }$/ { exit }' "$f")
+  orow=$(printf '%s\n' "$owner" | awk '/osRow\(p, key, "Store settings"/ { on = 1 } on && /^ *break;$/ { exit } on { print }')
+  obrow=$(printf '%s\n' "$owner" | awk '/osRow\(p, key, "Backup"/ { on = 1 } on && /^ *break;$/ { exit } on { print }')
   obackup=$(awk '/private View buildOwnerBackupScreen\(\)/ { on = 1 } on { print } on && /^    }$/ { exit }' "$f")
   picker=$(awk '/private void showSyncIntervalPicker\(Runnable onChanged\)/ { on = 1 } on { print } on && /^    }$/ { exit }' "$f")
   store=$(awk '/private View buildStoreScreen\(\)/ { on = 1 } on { print } on && /^    }$/ { exit }' "$f")
@@ -106,7 +108,7 @@ source_checks() {
   vcancel=$(printf '%s\n' "$verify" | awk '/cancel\.setOnClickListener\(v -> \{$/ { on = 1 } on { print } on && /^        \}\);$/ { exit }')
   answer=$(printf '%s\n' "$verify" | awk '/^                runOnUiThread\(\(\) -> \{$/ { on = 1; next } on && /^                \}\);$/ { exit } on { print }')
   [ -n "$open" ]   || { echo "  FAIL  openStoreSettings not found" >&2; bad=1; }
-  [ -n "$owner" ]  || { echo "  FAIL  buildOwnerMenu() not found" >&2; bad=1; }
+  [ -n "$owner" ]  || { echo "  FAIL  buildOwnerGroup(String id) not found" >&2; bad=1; }
   [ -n "$store" ]  || { echo "  FAIL  buildStoreScreen() not found" >&2; bad=1; }
   [ -n "$picker" ] || { echo "  FAIL  showSyncIntervalPicker(Runnable) not found" >&2; bad=1; }
   [ -n "$vcancel" ] || { echo "  FAIL  the verify screen's Cancel listener not found" >&2; bad=1; }
@@ -132,8 +134,8 @@ source_checks() {
   [ "$(count "$settings" '"Store settings"')" -eq 0 ] || { echo "  FAIL  s2: buildSettingsScreen still holds \"Store settings\"" >&2; bad=1; }
   [ "$(count "$settings" 'openStoreSettings')" -eq 0 ] || { echo "  FAIL  s2: buildSettingsScreen still calls openStoreSettings" >&2; bad=1; }
   [ "$(count "$settings" 'buildStoreScreen')" -eq 0 ] || { echo "  FAIL  s2: buildSettingsScreen calls buildStoreScreen" >&2; bad=1; }
-  [ "$(count "$owner" 'settingsRow\("Store settings"')" -eq 1 ] \
-    || { echo "  FAIL  s13: buildOwnerMenu does not hold exactly one Store settings row" >&2; bad=1; }
+  [ "$(count "$owner" 'osRow\(p, key, "Store settings"')" -eq 1 ] && [ "$(count "$owner" '^ *case "store":$')" -eq 1 ] \
+    || { echo "  FAIL  s13: buildOwnerGroup does not hold exactly one Store settings row" >&2; bad=1; }
   n=$(printf '%s\n' "$orow" | tr '\n' ' ' | grep -cE 'storeBackTo = \(\) -> setContentView\(buildOwnerMenu\(\)\); storeOnSaved = storeBackTo; setContentView\(buildStoreScreen\(\)\);')
   [ "$n" -eq 1 ] \
     || { echo "  FAIL  s13: the owner row does not set storeBackTo to reopen buildOwnerMenu(), then storeOnSaved, then open buildStoreScreen()" >&2; bad=1; }
@@ -217,8 +219,8 @@ source_checks() {
   # NWP-20261130-14 (decision 2026-11-06): Backup leaves Gate settings for Owner settings.
   [ "$(count "$settings" '"Backup"|bkRow|showSyncIntervalPicker|SYNC-INTERVAL|buildOwnerBackupScreen')" -eq 0 ] \
     || { echo "  FAIL  s15: buildSettingsScreen still holds a Backup entry or shortcut" >&2; bad=1; }
-  [ "$(count "$owner" 'settingsRow\("Backup"')" -eq 1 ] \
-    || { echo "  FAIL  s16: buildOwnerMenu does not hold exactly one Backup row" >&2; bad=1; }
+  [ "$(count "$owner" 'osRow\(p, key, "Backup"')" -eq 1 ] \
+    || { echo "  FAIL  s16: buildOwnerGroup does not hold exactly one Backup row" >&2; bad=1; }
   [ "$(count "$obrow" 'setContentView\(buildOwnerBackupScreen\(\)\)')" -eq 1 ] \
     || { echo "  FAIL  s16: the owner row does not open buildOwnerBackupScreen()" >&2; bad=1; }
   n=$(( $(count "$all" 'buildOwnerBackupScreen\(\)') - $(count "$all" 'private View buildOwnerBackupScreen\(\)') ))
@@ -290,7 +292,7 @@ mutb() { # mutb <sNN> <label> <perl-expr>   (mutates ChooserActivity.java; the c
 }
 fails=0
 mut "G1 needsOwnerVerify returns false" 's/return ownerSecretSet; \}/return false; }/' || fails=$((fails+1))
-muts "G2 the Store settings row is back on Gate settings" 's/(\n *ll\.addView\(settingsRow\("Wi-Fi", "Join a network",)/\n        ll.addView(settingsRow("Store settings", "Where your encrypted data is saved",\n                v -> openStoreSettings()), new LinearLayout.LayoutParams(MATCH, WRAP));$1/' || fails=$((fails+1))
+muts "G2 the Store settings row is back on Gate settings" 's/(\n *connCard\.addView\(gsRow\(R\.drawable\.ic_gate_wifi, ACCENT, "Wi-Fi",)/\n        ll.addView(settingsRow("Store settings", "Where your encrypted data is saved",\n                v -> openStoreSettings()), new LinearLayout.LayoutParams(MATCH, WRAP));$1/' || fails=$((fails+1))
 mut "G3 keepsOwnerPass true for DEST_STORE" 's/return dest == DEST_MENU \|\| dest == DEST_INBOX;/return dest != DEST_DEVICE;/' || fails=$((fails+1))
 muts "G4 the DEST_STORE arm opens buildOwnerMenu()" 's/if \(dest == StoreGate\.DEST_STORE\) setContentView\(buildStoreScreen\(\)\);/if (dest == StoreGate.DEST_STORE) setContentView(buildOwnerMenu());/' || fails=$((fails+1))
 muts "G5 the first-run branch calls buildStoreScreen() directly" 's/(storeOnSaved = this::showFirstRunOwner;[^\n]*\n\s*)openStoreSettings\(\);/$1setContentView(buildStoreScreen());/' || fails=$((fails+1))
@@ -316,19 +318,19 @@ muts "V7 the guard back inside the DEST_DEVICE arm only (a late DEST_MENU answer
 muts "V8 ownerSessionPass set above the guard (a late answer holds the passphrase)" 's/\n *if \(StoreGate\.keepsOwnerPass\(dest\)\) ownerSessionPass = p;[^\n]*//; s/(\n *)(if \(\(r == 0 \|\| r == -7\) && !StoreGate)/$1if (r == 0 \&\& StoreGate.keepsOwnerPass(dest)) ownerSessionPass = p;$1$2/' || fails=$((fails+1))
 muts "V9 a late answer leaves the passphrase in the field" 's/\{ pf\.setText\(""\); go\.setEnabled\(true\); msg\.setText\(""\); return; \}/{ go.setEnabled(true); msg.setText(""); return; }/' || fails=$((fails+1))
 muts "V10 the guard limited to r == 0 (a late -7 lands over the gate)" 's/\(r == 0 \|\| r == -7\) && !StoreGate/r == 0 \&\& !StoreGate/' || fails=$((fails+1))
-muts "O1 the owner row removed" 's/\n *ll\.addView\(settingsRow\("Store settings", "Where your encrypted data is saved", v -> \{\n[^\n]*\n *\}\), new LinearLayout\.LayoutParams\(MATCH, WRAP\)\);//' || fails=$((fails+1))
+muts "O1 the owner row removed" 's/\n *row = osRow\(p, key, "Store settings", "Where your encrypted data is saved", v -> \{\n[^\n]*\n *\}\);/\n                    row = null;/' || fails=$((fails+1))
 muts "O2 the owner row opens openStoreSettings() (a second verify)" 's/(storeOnSaved = storeBackTo; )setContentView\(buildStoreScreen\(\)\);/${1}openStoreSettings();/' || fails=$((fails+1))
 muts "O3 the owner row's storeBackTo opens buildSettingsScreen()" 's/storeBackTo = \(\) -> setContentView\(buildOwnerMenu\(\)\);/storeBackTo = () -> setContentView(buildSettingsScreen());/' || fails=$((fails+1))
 muts "O4 the Store Cancel fallback is buildSettingsScreen()" 's/(cancel\.setOnClickListener\(v -> \{ if \(storeBackTo != null\) storeBackTo\.run\(\); else setContentView\()gateView\)/${1}buildSettingsScreen())/' || fails=$((fails+1))
 muts "O5 the DEST_STORE Cancel fallback is buildSettingsScreen()" 's/(else if \(storeBackTo != null\) storeBackTo\.run\(\);\n *else setContentView\()gateView\);/${1}buildSettingsScreen());/' || fails=$((fails+1))
 BR='ll.addView(settingsRow("Backup", "How often your data is saved", v -> setContentView(buildOwnerBackupScreen())), new LinearLayout.LayoutParams(MATCH, WRAP));'
 export BR
-mutb s15 "B1 the Backup header is back on Gate settings" 's/(\n *ll\.addView\(settingsRow\("Wi-Fi", "Join a network",)/\n        TextView bkHdr = new TextView(this);\n        bkHdr.setText("Backup");$1/' || fails=$((fails+1))
-mutb s15 "B2 a Backup shortcut on Gate settings, with its row still in Owner settings" 's/(\n *ll\.addView\(settingsRow\("Wi-Fi", "Join a network",)/\n        $ENV{BR}$1/' || fails=$((fails+1))
-mutb s16 "B2b the same shortcut under another label, seen by the one-caller count" 's/(\n *ll\.addView\(settingsRow\("Wi-Fi", "Join a network",)/\n        ll.addView(settingsRow("Saving", "", v -> setContentView(buildOwnerBackupScreen())), new LinearLayout.LayoutParams(MATCH, WRAP));$1/' || fails=$((fails+1))
-mutb s16 "B3 the owner Backup row removed" 's/\n *ll\.addView\(settingsRow\("Backup", "How often your data is saved",\n[^\n]*//' || fails=$((fails+1))
-mutb s16 "B4 the owner Backup row opens the verify, not the screen" 's/(settingsRow\("Backup", "How often your data is saved",\n *v -> )setContentView\(buildOwnerBackupScreen\(\)\)/$1setContentView(buildOwnerVerifyScreen(StoreGate.DEST_DEVICE))/' || fails=$((fails+1))
-mutb s17 "B4b the owner Backup row asks for the verify first" 's/(settingsRow\("Backup", "How often your data is saved",\n *v -> )setContentView\(buildOwnerBackupScreen\(\)\)/$1\{ if (!deviceControlsOpen()) openDeviceVerify(); else setContentView(buildOwnerBackupScreen()); }/' || fails=$((fails+1))
+mutb s15 "B1 the Backup header is back on Gate settings" 's/(\n *connCard\.addView\(gsRow\(R\.drawable\.ic_gate_wifi, ACCENT, "Wi-Fi",)/\n        TextView bkHdr = new TextView(this);\n        bkHdr.setText("Backup");$1/' || fails=$((fails+1))
+mutb s15 "B2 a Backup shortcut on Gate settings, with its row still in Owner settings" 's/(\n *connCard\.addView\(gsRow\(R\.drawable\.ic_gate_wifi, ACCENT, "Wi-Fi",)/\n        $ENV{BR}$1/' || fails=$((fails+1))
+mutb s16 "B2b the same shortcut under another label, seen by the one-caller count" 's/(\n *connCard\.addView\(gsRow\(R\.drawable\.ic_gate_wifi, ACCENT, "Wi-Fi",)/\n        ll.addView(settingsRow("Saving", "", v -> setContentView(buildOwnerBackupScreen())), new LinearLayout.LayoutParams(MATCH, WRAP));$1/' || fails=$((fails+1))
+mutb s16 "B3 the owner Backup row removed" 's/\n *row = osRow\(p, key, "Backup", "How often your data is saved",\n[^\n]*/\n                    row = null;/' || fails=$((fails+1))
+mutb s16 "B4 the owner Backup row opens the verify, not the screen" 's/(osRow\(p, key, "Backup", "How often your data is saved",\n *v -> )setContentView\(buildOwnerBackupScreen\(\)\)/$1setContentView(buildOwnerVerifyScreen(StoreGate.DEST_DEVICE))/' || fails=$((fails+1))
+mutb s17 "B4b the owner Backup row asks for the verify first" 's/(osRow\(p, key, "Backup", "How often your data is saved",\n *v -> )setContentView\(buildOwnerBackupScreen\(\)\)/$1\{ if (!deviceControlsOpen()) openDeviceVerify(); else setContentView(buildOwnerBackupScreen()); }/' || fails=$((fails+1))
 mutb s6 "B5 the cadence line keeps the separate verify" 's/bkRow\.setOnClickListener\(v -> showSyncIntervalPicker\(refreshBkRow\)\);/bkRow.setOnClickListener(v -> { if (deviceControlsOpen()) showSyncIntervalPicker(refreshBkRow); else openDeviceVerify(); });/' || fails=$((fails+1))
 mutb s17 "B5b the screen asks for the verify before it opens" 's/(private View buildOwnerBackupScreen\(\) \{\n)/$1        if (!deviceControlsOpen()) openDeviceVerify();\n/' || fails=$((fails+1))
 mutb s6 "B6 the picker opens from a second place" 's/(private View buildOwnerBackupScreen\(\) \{\n)/$1        showSyncIntervalPicker(() -> { });\n/' || fails=$((fails+1))

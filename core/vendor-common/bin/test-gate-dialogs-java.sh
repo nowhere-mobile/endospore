@@ -8,13 +8,15 @@
 # from the dark Theme.Nowhere, so on a light gate every confirmation, help sheet and refusal opened dark; and
 # QrScanActivity drew three colour literals. Now themes.xml holds GateDialogLight (the platform's light alert dialog
 # with GatePalette.LIGHT.accent) and GateLightDialogs (only alertDialogTheme, naming it); applyGateLook overlays
-# GateLightDialogs on the gate's theme under p.lightBars, directly before applyGateBars; dialogContext() gives the two
-# dialogs that build their own views (the time picker and the notice lines) the dialog's theme; and QrScanActivity
-# reads three GatePalette roles that keep a camera's dark surround in both looks.
+# GateLightDialogs on the gate's theme under p.lightBars, directly before applyGateBars; dialogContext() gives the time
+# picker the dialog's theme; and QrScanActivity reads three GatePalette roles that keep a camera's dark surround in both
+# looks. NWP-20261211-22 moved the gate's "Notices" popup to the design A sheet, so its lines now take the sheet's
+# colours, GatePalette.active() ink and accent, and no longer the dialog theme (T7).
 # The CASES (core/chooser/tests/gate-dialogs/GateDialogCases.java, compiled with GatePalette.java as-is) check the three
 # roles equal the old literals in both sets and that the hint meets WCAG AA. The PINS check the wiring the cases cannot
 # see: T1-T4 themes.xml (both styles, the overlay names the light dialog, its accent equals the LIGHT accent, the boot
-# frames stay black), T5 applyGateLook, T6 no colour literal in QrScanActivity, T7-T9 the dialog-themed views.
+# frames stay black), T5 applyGateLook, T6 no colour literal in QrScanActivity, T7 the notice lines in the sheet's
+# palette, T8-T9 the dialog-themed time picker.
 #
 # ⚠ IT FAILS WHEN THERE IS NO JAVAC, IT NEVER SKIPS. javac comes from PATH, else from the build host's JDK below.
 #
@@ -189,13 +191,16 @@ suite() {
     one "$b" "$want" T6 >/dev/null || fails=1
   done
 
-  # T7 showNoticePopup builds each notice line in the dialog's theme.
+  # T7 showNoticePopup draws each notice line and the inbox link in GatePalette.active()'s ink and accent, the colours
+  # of the sheet it sits on (NWP-20261211-22), and no longer in the dialog theme.
   b=$(nocomment "$(body "$f" 'private void showNoticePopup() {')")
   if [ -z "$b" ]; then echo "--- FAIL T7: no showNoticePopup() in $f" >&2; fails=1
   else
-    one "$b" 'final Context dc = dialogContext();' T7 >/dev/null || fails=1
-    one "$b" 'TextView line = new TextView(dc);' T7 >/dev/null || fails=1
-    none "$b" 'TextView line = new TextView(this);' T7 || fails=1
+    one "$b" 'final GatePalette pal = GatePalette.active();' T7 >/dev/null || fails=1
+    one "$b" 'line.setTextColor(pal.ink);' T7 >/dev/null || fails=1
+    one "$b" 'inbox.setTextColor(pal.accent);' T7 >/dev/null || fails=1
+    none "$b" 'dialogContext()' T7 || fails=1
+    none "$b" 'setTextColor(ACCENT)' T7 || fails=1
   fi
 
   # T8 showOtaTimePicker builds its TimePicker in the dialog's theme.
@@ -254,7 +259,7 @@ mut 'M3 GateDialogLight accent changed' theme 's/(colorAccent">)#FF087658/${1}#F
 mut 'M4 alertDialogTheme names the dark platform dialog' theme 's/(alertDialogTheme">)\@style\/GateDialogLight/${1}\@android:style\/Theme.Material.Dialog.Alert/' 'T2'
 mut 'M5 the QR background back to its literal' qr 's/root\.setBackgroundColor\(pal\.scanBg\)/root.setBackgroundColor(0xFF0B0F14)/' 'T6'
 mut 'M6 LIGHT scanBg made light' cls 's/scanBg(\s*)= 0xFF0B0F14;/scanBg$1= light ? 0xFFF6F8FA : 0xFF0B0F14;/' 'LIGHT scanBg'
-mut 'M7 the notice line back to the activity theme' act 's/TextView line = new TextView\(dc\);/TextView line = new TextView(this);/' 'T7'
+mut 'M7 the notice line loses the palette ink' act 's/\n[ \t]*line\.setTextColor\(pal\.ink\);//' 'T7'
 mut 'M8 the TimePicker back to the activity theme' act 's/new android\.widget\.TimePicker\(dialogContext\(\)\)/new android.widget.TimePicker(this)/' 'T8'
 mut 'M9 dialogContext resolves dialogTheme' act 's/android\.R\.attr\.alertDialogTheme, tv/android.R.attr.dialogTheme, tv/' 'T9'
 [ "$fails" = 0 ] || { echo "FAILED: $fails mutant(s) not convicted"; exit 1; }

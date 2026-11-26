@@ -1,0 +1,9 @@
+<!-- Profile's own adaptive icon, the Doorway (NWP-20261213-08; docs/product-decisions.md 2026-11-20, the
+     Profile redesign, first bullet: "It is Profile's icon everywhere"). ProfileActivity and <application> name
+     it; the gate's activities pin the spore (ic_nowhere.xml) explicitly. Background: the same brand canvas #0B0F14 as the spore. The MONOCHROME layer is what
+     a themed-icons launcher draws in one colour. -->
+<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+    <background android:drawable="@color/nowhere_icon_bg" />
+    <foreground android:drawable="@drawable/ic_profile_fg" />
+    <monochrome android:drawable="@drawable/ic_profile_mono" />
+</adaptive-icon>

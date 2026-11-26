@@ -59,7 +59,8 @@
 #   N10 the same with the whole odfetch dir missing: ERR-NOTREADY, the op stops
 #   N11 an unreadable list and od_listed: it counts as listed
 #   U1  od_unf_path prints the path when the list exists AND when it does not; nothing for a bad uid
-#   P1  the vault restore hands over the ce list, the #de restore the de list; no other restore names one
+#   P1  every vault restore hands over the ce list, every #de restore the de list (lane D and the serial one); no other
+#       restore names one
 #   P2  _push names the ce list for vault and the de list for de
 #   P3  odrestore blocks a listed app, then fetches, before its hold probe, and answers ERR-NOTREADY on a failure;
 #       od_unblock_app decides both OK replies and nothing else
@@ -256,8 +257,15 @@ pin() {
   local sut="$1" label="$2" in_op commit cs ok=1
   case "$label" in
     P1)
-      grep -q 'NOWHERE_UNFETCHED_LIST="$(od_park_var ce)"' "$sut" && grep -q 'NOWHERE_UNFETCHED_LIST="$(od_park_var de)" NOWHERE_SE_SECRET="$(pwv "$_se_v")" NOWHERE_FIDO2_HMAC="$(pwv "$_fh_v")" "$AGENT" restore s3 "${name}#de"' "$sut" || ok=0
-      [ "$(grep -c 'NOWHERE_UNFETCHED_LIST="$(od_park_var' "$sut")" = 2 ] || ok=0
+      # NWP-20261122-24: the rule, not a count. There is more than one #de restore since lane D (NWP-20261122-21: the
+      # lanes path and the serial one), so every vault restore names the ce list, every #de restore the de list, and
+      # no other line names one. A fixed count of 2 failed main the day lane D merged.
+      local nv nd
+      nv=$(grep -c 'restore s3 "$name" ' "$sut"); nd=$(grep -c 'restore s3 "${name}#de"' "$sut")
+      [ "$nv" -ge 1 ] && [ "$nd" -ge 1 ] || ok=0
+      [ "$(grep 'restore s3 "$name" ' "$sut" | grep -c 'NOWHERE_UNFETCHED_LIST="$(od_park_var ce)"')" = "$nv" ] || ok=0
+      [ "$(grep 'restore s3 "${name}#de"' "$sut" | grep -c 'NOWHERE_UNFETCHED_LIST="$(od_park_var de)" NOWHERE_SE_SECRET="$(pwv "$_se_v")" NOWHERE_FIDO2_HMAC="$(pwv "$_fh_v")" "$AGENT" restore s3 "${name}#de"')" = "$nd" ] || ok=0
+      [ "$(grep -c 'NOWHERE_UNFETCHED_LIST="$(od_park_var' "$sut")" = $((nv + nd)) ] || ok=0
       grep -E 'restore s3 "\$\{name\}#(media|apps|sys|keys)"' "$sut" | grep -q UNFETCHED && ok=0 ;;
     P2)
       grep -q 'vault) _unf=$(od_unf_path "$uid" ce)' "$sut" && grep -q 'de) _unf=$(od_unf_path "$uid" de)' "$sut" \
@@ -383,4 +391,9 @@ mutant "R55 a failed fetch leaves the stage behind (RF-011)" T2 's/^      rm -rf
 mutant "R56 a late retry leaves its block on a restored app (RF-011)" L7 's/^      elif \[ "\$_had" = 0 \] \&\& ! od_listed "\$pkg"; then$/      elif false; then/'
 mutant "R57 a late retry lifts a block it did not set (RF-011)" L8 's/^      elif \[ "\$_had" = 0 \] \&\& ! od_listed "\$pkg"; then$/      elif ! od_listed "$pkg"; then/'
 mutant "R51 od_unblock_app keeps a mode a record (RF-011)" L6 's/^      a) _ok=1 ;;.*$/      a) _ok=0 ;;/'
+# NWP-20261122-24: P1 had no mutant, and a fixed count let lane D's second #de restore fail main
+mutant "R65 lane D's #de restore drops the de list" P1 '/de-owned/s/ NOWHERE_UNFETCHED_LIST="\$(od_park_var de)"//'
+mutant "R66 the serial #de restore names the ce list" P1 '/_derc=\$?/s/(od_park_var de)/(od_park_var ce)/'
+mutant "R67 the vault restore names the de list" P1 '/NOWHERE_PHASE=apps/s/(od_park_var ce)/(od_park_var de)/'
+mutant "R68 the #media restore names a list" P1 '/NOWHERE_PHASE=media NOWHERE_SE/s/NOWHERE_PHASE=media /NOWHERE_PHASE=media NOWHERE_UNFETCHED_LIST="$(od_park_var de)" /'
 [ "$mfails" = 0 ] && echo "== all mutations convicted" || { echo "== $mfails mutation(s) not convicted"; exit 1; }

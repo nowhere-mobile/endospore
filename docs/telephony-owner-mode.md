@@ -60,6 +60,13 @@ the dial governs what a stranger at the gate sees, a property of the line — is
   §"PARTLY DECIDED ALREADY" below and `product-decisions.md` 2026-09-01 / 2026-09-24. Its inbound is sealed to
   a device-owner key and read behind the owner passphrase; its outbound is the owner's, from owner mode at the
   gate; no profile may remove the record — only the owner or a reboot.
+- The binding also holds the SIM's **call-relay gate switch** (`call-relay.md` §6.2a; `NWP-20261214-03`):
+  one per SIM, shared by every owner of the line, **on by default** when a SIM is bound. It is written as a sixth field
+  `norelay` on the SIM's line only when it is off, so every line written before the field existed reads on
+  (`bindings.go` `serializeLine`, `bindings_check.go` `parseLineStrict`). Owner mode sets it with `SET-SIM-RELAY`
+  (gate only), `GET-BINDINGS` lists a `RELAY-OFF <iccid>` line for each SIM whose switch is off, and the switch is
+  removed with the SIM's line. A daemon from before the field reads an off line as damaged, so its SIM reads
+  UNRESOLVED there, never the device owner's. Nothing reads the switch yet: the relay (call-relay.md §14, R4) will.
   ⚠ SUPERSEDED TEXT, kept so the history reads: this bullet used to say *"inbound falls back to
   notify-content-free-and-wipe (nothing to deliver, so nothing is retained)"*. ✅ BUILT `NWP-20261001-01`/`-02`
   (device-unproven): the v2 wire now seals an unbound arrival to the device-owner inbox (`sealArrival` →

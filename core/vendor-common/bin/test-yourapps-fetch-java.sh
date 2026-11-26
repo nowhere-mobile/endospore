@@ -1,16 +1,29 @@
 #!/usr/bin/env bash
 # test-yourapps-fetch-java.sh [--mutate] -- a tap on a Your apps icon with no code asks with the size, then fetches,
-# run under javac (NWP-20261205-12).
+# run under javac (NWP-20261205-12); every other icon opens its app, offers the keep-mode picker or says why
+# (NWP-20261213-07).
 #
 # WHY THIS IS COMMITTED. The backlog row "Tapping an app that is not on the phone in Your apps does not fetch it"
 # (DECIDED UNBUILT 2026-11-06; the row is the record): Chester, '"Your Apps", can we make tapping on an icon of an app
 # will materialize it if not already installed?', and "lets follow the same style as play setup". So the tap sizes the
 # app (APP-FETCH-SIZE), asks in dn-1023 #5's question (PlayFetchAskActivity), and on Download starts UnarchiveService
-# as StoreService.materializeOwn does. Which rows ask is nApps' Download rule, StoreService.mayMaterializeOwn.
-# YourAppsFetch (sizeSet, message) and PlayFetchAsk.CONFIRMED (the one-shot mark that keeps materializeLocked from
-# asking twice) are pure and compiled here with their cases. Source checks pin the wiring the cases cannot see:
-#   S1 the icon listener only behind keepRowFetch, filled through mayMaterializeOwn on the list thread;
-#   S2 yourAppsTap's order: the rule, the size, the ask, and only after YES the rule again, the mark, the start;
+# as StoreService.materializeOwn does.
+# NWP-20261213-07 (the backlog row "An app's icon in Profile › Your apps does nothing when tapped unless the app is
+# kept, not on the phone and still has its placeholder ..."; decision docs/product-decisions.md 2026-11-20): EVERY icon
+# acts on a tap, through YourAppsFetch.tapAction -- an installed app opens (whatever its mode), a kept On-demand or
+# Auto app with no code asks and fetches with or without its placeholder, an Off app gets the keep-mode picker, and
+# the rest say why in one line (CANT_OPEN, CANT_FETCH). Which rows fetch is YourAppsFetch.fetchable, this screen's own
+# rule: it needs no placeholder, so it is no longer nApps' StoreService.mayMaterializeOwn (which stays unchanged).
+# YourAppsFetch (tapAction, fetchable, the reasons, sizeSet, message) and PlayFetchAsk.CONFIRMED (the one-shot mark
+# that keeps materializeLocked from asking twice) are pure and compiled here with their cases (T1-T16 every tapAction
+# input against a written table, F1-F5 fetchable, W1 the reasons, C1-C6, K1-K7). Source checks pin the wiring the
+# cases cannot see:
+#   S1 one icon listener for every row, yourAppsTap(pkg, chip::performClick), set after the chip and outside the
+#      keepRowFetch guard (ICON_DESC only inside it); keepRowFetch filled through YourAppsFetch.fetchable on the list
+#      thread, with no mayMaterializeOwn( or archivedHere( left there;
+#   S2 yourAppsTap: one tapAction( before any branch; TAP_OPEN starts the launch intent, CANT_OPEN on a failure;
+#      TAP_FETCH in order the size, the ask, YES, the fetchable re-check, the mark, the one start (EXTRA_PKG only);
+#      TAP_OFFER_KEEP runs offerKeep; TAP_CANT_OPEN and TAP_CANT_FETCH toast their constant; no log line names pkg;
 #   S3 materializeLocked takes the mark only for a tap (`!quiet`) and skips the ask on it;
 #   S4 the activity's body reads EXTRA_PLAY, default true (the Play setup's words);
 #   S5 one asker never ends another's question (dismiss(t) by token, the LIVE token).
@@ -102,41 +115,66 @@ sources() {
   [ -n "$lt" ] || { echo "  FAIL  S1 ProfileActivity: showYourApps' list thread not found" >&2; return 1; }
   [ -n "$ml" ] || { echo "  FAIL  S3 UnarchiveService: materializeLocked not found" >&2; return 1; }
   [ -n "$oc" ] && [ -n "$a5" ] && [ -n "$a4" ] || { echo "  FAIL  S4 PlayFetchAskActivity: onCreate or an ask overload not found" >&2; return 1; }
-  # S1a: one icon listener in appKeepRow, calling yourAppsTap(pkg), inside the keepRowFetch.contains(pkg) block.
+  # S1a: one icon listener in appKeepRow, yourAppsTap(pkg, chip::performClick), after the chip is made and NOT inside
+  # the `if (keepRowFetch.contains(pkg)) {` guard; ICON_DESC appears only inside that guard.
   r=$(printf '%s\n' "$kr" | awk '
     index($0, "if (keepRowFetch.contains(pkg)) {") && !g { g = NR }
-    g && !c && NR > g && /^        }$/ { c = NR }
-    index($0, "icon.setOnClickListener(") { n++; l = NR; if (index($0, "yourAppsTap(pkg)")) y = 1 }
-    END { if (n == 1 && y && g && c && g < l && l < c) print "ok"
-          else print "bad: listeners=" n+0 " calls-yourAppsTap=" y+0 " guard=" g+0 " listener=" l+0 " close=" c+0 }')
-  [ "$r" = ok ] || { echo "  FAIL  S1a appKeepRow: $r (want one icon.setOnClickListener(... yourAppsTap(pkg) ...) inside \`if (keepRowFetch.contains(pkg)) {\`)" >&2; return 1; }
+    g && !c && NR > g && /^        }/ { c = NR }
+    index($0, "final TextView chip = new TextView(this);") && !ch { ch = NR }
+    index($0, "icon.setOnClickListener(") { n++; l = NR; if (index($0, "yourAppsTap(pkg, chip::performClick)")) y = 1 }
+    index($0, "YourAppsFetch.ICON_DESC") { d++; if (g && NR > g && (!c || NR < c)) di++ }
+    END { if (n == 1 && y && g && c && ch && ch < l && !(g < l && l < c) && d >= 1 && d == di) print "ok"
+          else print "bad: listeners=" n+0 " calls-yourAppsTap(pkg, chip::performClick)=" y+0 " guard=" g+0 "-" c+0 " chip=" ch+0 " listener=" l+0 " icon-desc=" d+0 " in-guard=" di+0 }')
+  [ "$r" = ok ] || { echo "  FAIL  S1a appKeepRow: $r (want one icon.setOnClickListener(v -> yourAppsTap(pkg, chip::performClick)) after the chip, outside \`if (keepRowFetch.contains(pkg)) {\`, and ICON_DESC only inside it)" >&2; return 1; }
   # S1b: no PM or keep-set read for it on the UI thread.
   r=$(printf '%s\n' "$kr" | awk 'index($0, "mayMaterializeOwn(") || index($0, "deferredKeepSet(") { c++ } END { print c+0 }')
   [ "$r" = 0 ] || { echo "  FAIL  S1b appKeepRow reads mayMaterializeOwn( or deferredKeepSet( on the UI thread ($r line(s))" >&2; return 1; }
-  # S1c: the list thread clears keepRowFetch, reads the keep-set once before the loop, and adds only under the rule.
+  # S1c: the list thread clears keepRowFetch, reads the keep-set once before the loop, and adds only under
+  # YourAppsFetch.fetchable( -- no mayMaterializeOwn( or archivedHere( left in it (no placeholder is needed).
   r=$(printf '%s\n' "$lt" | awk '
     index($0, "keepRowFetch.clear();") && !cl { cl = NR }
     index($0, "deferredKeepSet(this)") { k++; kl = NR }
-    index($0, "keepRowFetch.add(") { a++; al = NR; if (index($0, "StoreService.mayMaterializeOwn(")) g = 1
-          else if (index(prev, "StoreService.mayMaterializeOwn(") && prev ~ /^ *if \(/) g = 1 }
+    index($0, "mayMaterializeOwn(") || index($0, "archivedHere(") { old++ }
+    index($0, "keepRowFetch.add(") { a++; al = NR; if (index($0, "YourAppsFetch.fetchable(")) g = 1
+          else if (index(prev, "YourAppsFetch.fetchable(") && prev ~ /^ *if \(/) g = 1 }
     { prev = $0 }
-    END { if (cl && k == 1 && a == 1 && g && cl < kl && kl < al) print "ok"
-          else print "bad: clear=" cl+0 " keep-set-reads=" k+0 " adds=" a+0 " guarded=" g+0 }')
-  [ "$r" = ok ] || { echo "  FAIL  S1c showYourApps list thread: $r (want keepRowFetch.clear(); one deferredKeepSet(this); one keepRowFetch.add( under \`if (StoreService.mayMaterializeOwn(\`)" >&2; return 1; }
-  # S2: yourAppsTap's order, and the start only after YES.
+    END { if (cl && k == 1 && a == 1 && g && !old && cl < kl && kl < al) print "ok"
+          else print "bad: clear=" cl+0 " keep-set-reads=" k+0 " adds=" a+0 " guarded=" g+0 " mayMaterializeOwn/archivedHere=" old+0 }')
+  [ "$r" = ok ] || { echo "  FAIL  S1c showYourApps list thread: $r (want keepRowFetch.clear(); one deferredKeepSet(this); one keepRowFetch.add( under \`if (YourAppsFetch.fetchable(\`; no mayMaterializeOwn( or archivedHere()" >&2; return 1; }
+  # S2: yourAppsTap reads, then calls tapAction ONCE before any branch, and each branch does its one thing. The
+  # branch of a line is the last `case YourAppsFetch.TAP_<X>:` above it.
   r=$(printf '%s\n' "$tap" | awk '
-    index($0, "mayMaterializeOwn(") { m++; if (m == 1) m1 = NR; if (m == 2) m2 = NR }
-    index($0, "\"APP-FETCH-SIZE\\n\"") && !s { s = NR }
-    index($0, "PlayFetchAskActivity.ask(") { k++; kl = NR; if (index($0, ", play, ")) kp = 1 }
-    index($0, "== PlayFetchAsk.Reply.YES") && !y { y = NR }
-    index($0, "CONFIRMED.mark(") { mk++; mkl = NR }
-    index($0, "startForegroundService(") { f++; fl = NR }
+    index($0, "mayMaterializeOwn(") { mm++ }
+    index($0, "getLaunchIntentForPackage(pkg)") && !gl { gl = NR }
+    index($0, "YourAppsFetch.tapAction(") { ta++; tal = NR; if (index($0, "launch != null")) tln = 1 }
+    match($0, /case YourAppsFetch\.TAP_[A-Z_]+:/) { b = substr($0, RSTART + 23, RLENGTH - 24); if (!fb) fb = NR }
+    /^ *default:/ { b = "DEFAULT" }
+    index($0, "Log.") && index($0, "pkg") { lp++ }
+    b == "OPEN" && index($0, "startActivity(") && index($0, "FLAG_ACTIVITY_NEW_TASK") { os++ }
+    b == "OPEN" && index($0, "Toast.makeText(") && index($0, "YourAppsFetch.CANT_OPEN") { ot++ }
+    b == "OFFER_KEEP" && index($0, "offerKeep.run()") { ok++ }
+    b == "CANT_OPEN" && index($0, "Toast.makeText(") && index($0, "YourAppsFetch.CANT_OPEN") { co++ }
+    b == "CANT_FETCH" && index($0, "Toast.makeText(") && index($0, "YourAppsFetch.CANT_FETCH") { cf++ }
+    index($0, "\"APP-FETCH-SIZE\\n\"") && !s { s = NR; sb = b }
+    index($0, "PlayFetchAskActivity.ask(") { k++; kl = NR; kb = b; if (index($0, ", play, ")) kp = 1 }
+    index($0, "== PlayFetchAsk.Reply.YES") && !y { y = NR; yb = b }
+    index($0, "YourAppsFetch.fetchable(") { fr++; frl = NR; frb = b }
+    index($0, "CONFIRMED.mark(") { mk++; mkl = NR; mkb = b }
+    index($0, "startForegroundService(") { f++; fl = NR; fb2 = b }
     fl && !fe { st = st $0; if (index($0, ";")) fe = NR }
     index($0, "KEEP_ROW_WRITES") { kw++ }
     END { ex = index(st, "UnarchiveService.EXTRA_PKG") && !index(st, "EXTRA_ID")
-          if (m == 2 && k == 1 && kp && mk == 1 && f == 1 && ex && !kw && m1 < s && s < kl && kl < y && y < m2 && m2 < mkl && mkl < fl) print "ok"
-          else print "bad: rule=" m+0 "@" m1+0 "," m2+0 " size=" s+0 " ask=" k+0 "@" kl+0 " play=" kp+0 " yes=" y+0 " mark=" mk+0 "@" mkl+0 " start=" f+0 "@" fl+0 " extra-pkg=" ex+0 " keep-row-writes=" kw+0 }')
-  [ "$r" = ok ] || { echo "  FAIL  S2 yourAppsTap: $r (want rule < APP-FETCH-SIZE < ask(..., play, ...) < == YES < rule < CONFIRMED.mark( < the one startForegroundService(... UnarchiveService.EXTRA_PKG ...))" >&2; return 1; }
+          head = ta == 1 && tln && gl && gl < tal && fb && tal < fb
+          fetch = sb == "FETCH" && kb == "FETCH" && yb == "FETCH" && frb == "FETCH" && mkb == "FETCH" && fb2 == "FETCH" \
+                  && k == 1 && kp && fr == 1 && mk == 1 && f == 1 && ex && !kw \
+                  && s < kl && kl < y && y < frl && frl < mkl && mkl < fl
+          if (head && fetch && os == 1 && ot == 1 && ok == 1 && co == 1 && cf == 1 && !mm && !lp) print "ok"
+          else print "bad: tapAction=" ta+0 "@" tal+0 " launch-read=" gl+0 " hasLaunch-arg=" tln+0 " first-case=" fb+0 \
+                     " size=" s+0 " ask=" k+0 "@" kl+0 " play=" kp+0 " yes=" y+0 " recheck=" fr+0 "@" frl+0 \
+                     " mark=" mk+0 "@" mkl+0 " start=" f+0 "@" fl+0 " extra-pkg=" ex+0 " fetch-branch=" (sb kb yb frb mkb fb2) \
+                     " keep-row-writes=" kw+0 " open-start=" os+0 " open-fail-toast=" ot+0 " offer-keep=" ok+0 \
+                     " cant-open-toast=" co+0 " cant-fetch-toast=" cf+0 " mayMaterializeOwn=" mm+0 " log-names-pkg=" lp+0 }')
+  [ "$r" = ok ] || { echo "  FAIL  S2 yourAppsTap: $r (want getLaunchIntentForPackage(pkg) < one tapAction(..., launch != null, ...) < the first case; TAP_OPEN startActivity(... FLAG_ACTIVITY_NEW_TASK) and a CANT_OPEN toast; TAP_FETCH APP-FETCH-SIZE < ask(..., play, ...) < == YES < fetchable( < CONFIRMED.mark( < the one startForegroundService(... EXTRA_PKG, no EXTRA_ID ...); TAP_OFFER_KEEP offerKeep.run(); TAP_CANT_OPEN / TAP_CANT_FETCH toast their constant; no mayMaterializeOwn(, no Log line naming pkg)" >&2; return 1; }
   # S3: materializeLocked takes the mark once, only for a tap, before the ask; the ask's if begins `!asked &&`.
   r=$(printf '%s\n' "$ml" | awk '
     index($0, "PlayFetchAsk.CONFIRMED.take(") { t++; tl = NR; if (index($0, "!quiet && PlayFetchAsk.CONFIRMED.take(")) q = 1 }
@@ -195,7 +233,7 @@ echo "ok: cases + source check"
 
 command -v perl >/dev/null 2>&1 || { echo "FAIL: --mutate needs perl, and there is none -- refusing to report" >&2; exit 1; }
 echo "== mutations (each must be CONVICTED -- a mutant that does not compile or does not apply proves nothing)"
-mut() { # mut <label> <file: yaf|pfa|pa|una|act> <perl-expr>
+mut() { # mut <label> <file: yaf|pfa|pa|una|act> <perl-expr> <the assertion that must convict it, e.g. S2 or T>
   local d c rc orig out why
   d=$(mktemp -d -p "$W") || return 1
   case "$2" in
@@ -216,22 +254,35 @@ mut() { # mut <label> <file: yaf|pfa|pa|una|act> <perl-expr>
   why=$(printf '%s\n' "$out" | awk '/FAIL/ { sub(/^ +/, ""); print; exit }')
   case "$rc" in
     0) echo "  SURVIVED  $1"; return 1 ;;
-    1) echo "  convicted $1 -- $why"; return 0 ;;
+    1) case "$why" in
+         "FAIL  $4"*) echo "  convicted $1 -- $why"; return 0 ;;
+         *) echo "  WRONG     $1 -- convicted by another assertion than $4: $why"; return 1 ;;
+       esac ;;
     *) echo "  BROKEN    $1 -- the mutant did not compile (rc=$rc)"; return 1 ;;
   esac
 }
 fails=0
-mut "X1 keepRowFetch filled without the mayMaterializeOwn test" pa  's/\n *if \(StoreService\.mayMaterializeOwn\(UnarchiveService\.hasInstalledCode\(this, p\)[^\n]*//' || fails=$((fails+1))
-mut "X2 sizeSet keeps a dep with code"                  yaf 's/d != null && !hasCode\.test\(d\)/d != null/' || fails=$((fails+1))
-mut "X3 message(-1, false) returns PlayFetchAsk.UNKNOWN" yaf 's/return playStack \? PlayFetchAsk\.UNKNOWN : UNKNOWN_APP;/return PlayFetchAsk.UNKNOWN;/' || fails=$((fails+1))
-mut "X4 take does not remove the mark"                  pfa 's/Long t = marks\.remove\(pkg\);/Long t = marks.get(pkg);/' || fails=$((fails+1))
-mut "X5 take ignores CONFIRM_MS"                        pfa 's/ && now - t <= CONFIRM_MS;/;/' || fails=$((fails+1))
-mut "X6 materializeLocked takes CONFIRMED for quiet too" una 's/boolean asked = !quiet && /boolean asked = /' || fails=$((fails+1))
-mut "X7 !asked dropped from the ask's if"               una 's/if \(!asked && PlayFetchAsk\.needsAsk\(/if (PlayFetchAsk.needsAsk(/' || fails=$((fails+1))
-mut "X8 yourAppsTap marks before the ask's reply"       pa  's/(\n *PlayFetchAsk\.Reply reply = PlayFetchAskActivity\.ask\([^\n]*)(.*?)(\n *PlayFetchAsk\.CONFIRMED\.mark\([^\n]*)/$3$1$2/s' || fails=$((fails+1))
-mut "X9 the EXTRA_PLAY default flipped to false"        act 's/getBooleanExtra\(EXTRA_PLAY, true\)/getBooleanExtra(EXTRA_PLAY, false)/' || fails=$((fails+1))
-mut "X10 the icon listener outside the keepRowFetch guard" pa 's/(\n *if \(keepRowFetch\.contains\(pkg\)\) \{)(.*?)(\n *icon\.setOnClickListener\(v -> yourAppsTap\(pkg\)\);)/$3$1$2/s' || fails=$((fails+1))
-mut "X11 dismiss(t) finishes without the token test"    act 's/if \(a != null && a\.token == t\)/if (a != null)/' || fails=$((fails+1))
-mut "X12 showing() ignores the live token"              act 's/return current != null \|\| LIVE\.get\(\) != 0;/return current != null;/' || fails=$((fails+1))
-mut "X13 onCreate shows a stale question"               act 's/\n *if \(token != LIVE\.get\(\)\) \{ finish\(\); return; \}//' || fails=$((fails+1))
+mut "X1 keepRowFetch filled without the fetchable test"  pa  's/\n *if \(YourAppsFetch\.fetchable\(UnarchiveService\.hasInstalledCode\(this, p\)[^\n]*//' S1c || fails=$((fails+1))
+mut "X2 sizeSet keeps a dep with code"                  yaf 's/d != null && !hasCode\.test\(d\)/d != null/' C1 || fails=$((fails+1))
+mut "X3 message(-1, false) returns PlayFetchAsk.UNKNOWN" yaf 's/return playStack \? PlayFetchAsk\.UNKNOWN : UNKNOWN_APP;/return PlayFetchAsk.UNKNOWN;/' C5 || fails=$((fails+1))
+mut "X4 take does not remove the mark"                  pfa 's/Long t = marks\.remove\(pkg\);/Long t = marks.get(pkg);/' K2 || fails=$((fails+1))
+mut "X5 take ignores CONFIRM_MS"                        pfa 's/ && now - t <= CONFIRM_MS;/;/' K4 || fails=$((fails+1))
+mut "X6 materializeLocked takes CONFIRMED for quiet too" una 's/boolean asked = !quiet && /boolean asked = /' S3 || fails=$((fails+1))
+mut "X7 !asked dropped from the ask's if"               una 's/if \(!asked && PlayFetchAsk\.needsAsk\(/if (PlayFetchAsk.needsAsk(/' S3 || fails=$((fails+1))
+mut "X8 yourAppsTap marks before the ask's reply"       pa  's/(\n *PlayFetchAsk\.Reply reply = PlayFetchAskActivity\.ask\([^\n]*)(.*?)(\n *PlayFetchAsk\.CONFIRMED\.mark\([^\n]*)/$3$1$2/s' S2 || fails=$((fails+1))
+mut "X9 the EXTRA_PLAY default flipped to false"        act 's/getBooleanExtra\(EXTRA_PLAY, true\)/getBooleanExtra(EXTRA_PLAY, false)/' S4 || fails=$((fails+1))
+mut "X10 the icon listener removed"                     pa  's/\n *icon\.setOnClickListener\(v -> yourAppsTap\(pkg, chip::performClick\)\);[^\n]*//' S1a || fails=$((fails+1))
+mut "X11 dismiss(t) finishes without the token test"    act 's/if \(a != null && a\.token == t\)/if (a != null)/' S5a || fails=$((fails+1))
+mut "X12 showing() ignores the live token"              act 's/return current != null \|\| LIVE\.get\(\) != 0;/return current != null;/' S5d || fails=$((fails+1))
+mut "X13 onCreate shows a stale question"               act 's/\n *if \(token != LIVE\.get\(\)\) \{ finish\(\); return; \}//' S5e || fails=$((fails+1))
+mut "X14 tapAction opens with no launch intent"         yaf 's/return hasLaunch \? TAP_OPEN : TAP_CANT_OPEN;/return TAP_OPEN;/' T || fails=$((fails+1))
+mut "X15 the Off test before the code test"             yaf 's/(\n *if \(hasCode\) return [^\n]*)(.*?)(\n *if \(!kept\) return TAP_OFFER_KEEP;)/$3$1$2/s' T || fails=$((fails+1))
+mut "X16 the list thread needs a placeholder again"     pa  's/if \(YourAppsFetch\.fetchable\(UnarchiveService\.hasInstalledCode\(this, p\), kept\.contains\(p\)\)\)/if (StoreService.mayMaterializeOwn(UnarchiveService.hasInstalledCode(this, p), archivedHere(this, p), kept.contains(p)))/' S1c || fails=$((fails+1))
+mut "X17 an Off app with no code says CANT_FETCH"       yaf 's/if \(!kept\) return TAP_OFFER_KEEP;/if (!kept) return TAP_CANT_FETCH;/' T || fails=$((fails+1))
+mut "X18 TAP_OPEN does not start the app"               pa  's/\n *app\.startActivity\(open\.addFlags\(Intent\.FLAG_ACTIVITY_NEW_TASK\)\);//' S2 || fails=$((fails+1))
+mut "X19 TAP_CANT_OPEN shows no toast"                  pa  's/(case YourAppsFetch\.TAP_CANT_OPEN:)\n *main\.post\([^;]*;/$1/' S2 || fails=$((fails+1))
+mut "X20 TAP_OFFER_KEEP does not run offerKeep"         pa  's/\n *main\.post\(\(\) -> offerKeep\.run\(\)\);//' S2 || fails=$((fails+1))
+mut "X21 fetchable ignores hasCode"                     yaf 's/return !hasCode && deferredKept;/return deferredKept;/' F || fails=$((fails+1))
+mut "X22 the after-YES re-check removed"                pa  's/\n *if \(!YourAppsFetch\.fetchable\([^;]*;//' S2 || fails=$((fails+1))
+mut "X23 the icon listener inside the keepRowFetch guard" pa 's/(\n *if \(keepRowFetch\.contains\(pkg\)\) \{)(.*?)(\n *icon\.setOnClickListener\(v -> yourAppsTap\(pkg, chip::performClick\)\);[^\n]*)/$1$3$2/s' S1a || fails=$((fails+1))
 [ "$fails" -eq 0 ] && echo "== all mutations convicted" || { echo "== $fails mutation(s) not convicted"; exit 1; }

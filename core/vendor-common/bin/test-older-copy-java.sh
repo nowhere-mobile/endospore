@@ -20,6 +20,7 @@
 #       for any other refused, kept, not installed app; NORMAL otherwise.
 #   C7  OlderCopy.rowLine and rowButton: the decided words for each state, and the button on PLAY only.
 #   C8  OlderCopy.playPageUri is market://details?id=<pkg>.
+#   C9  OlderCopy.mixedSet is true exactly for PackageInstaller's "version code <a> inconsistent with <b>" (NWP-20261120-44).
 #   S1  in materializeLocked, OlderCopy.older( is called once, inside an `if (quiet) {` block that opens after
 #       PlayNeed.decide( and closes directly before `updateNoticePhase("Installing");` and `ok = installApks(pkg, apks);`;
 #       the block reads base.apk's version (getPackageArchiveInfo) and the archived placeholder's (getPackageInfo with
@@ -44,6 +45,9 @@
 #       OlderCopy.playPageUri(pkg), targeted at OlderCopy.PLAY.
 #   S11 launchApp consumes PLAY_PAGE_AFTER only for OlderCopy.PLAY, the tap worker's finally clears it, and
 #       AppInstallReceiver's ADDED branch removes pkg from OLDER_COPY before decide().
+#   S12 NWP-20261120-44: right after materializeLocked's installApks, a failed install whose message mixedSet
+#       recognises adds pkg to OLDER_COPY, calls rmTree(dir), sets matEnd = SweepOutcome.OLDER_COPY and returns false;
+#       installApks clears lastInstallMsg first and sets it from the status message after its log line.
 #
 # It needs a JDK, and it FAILS when there is none. javac/java come from PATH, then the build VM's prebuilt JDK 21.
 # --mutate re-runs it against broken copies of OlderCopy, AppCodeManifest, UnarchiveService, ProfileActivity and
@@ -203,6 +207,11 @@ sources() {
     exit($c =~ /finally \{[^\n]*\n(?:\s*if [^\n]*TapMemory\.remove[^\n]*\n)\s*if \(mine\) LIVE_TAPS\.remove\(pkg\);\s*if \(OlderCopy\.PLAY\.equals\(pkg\)\) PLAY_PAGE_AFTER\.set\(null\);/s ? 0 : 1);' <<<"$whole" || bad=1
   pin S11 "AppInstallReceiver's ADDED branch forgets the refusal before decide" '
     exit($c =~ /boolean replacing = intent\.getBooleanExtra\(Intent\.EXTRA_REPLACING, false\);\s*UnarchiveService\.OLDER_COPY\.remove\(pkg\);\s*(?:OdDataBarrierHost\.onPackageAdded\(context, pkg\);\s*)?decide\(context, pkg, replacing, "broadcast"\);/ ? 0 : 1);' <<<"$recv" || bad=1
+  pin S12 "a failed install of a mixed-version set ends older-copy, right after the install" '
+    exit($c =~ /\n\s*ok = installApks\(pkg, apks\);\s*if \(!ok && OlderCopy\.mixedSet\(lastInstallMsg\)\) \{\s*android\.util\.Log\.i\([^;]*\);\s*OLDER_COPY\.add\(pkg\);\s*rmTree\(dir\);\s*matEnd = SweepOutcome\.OLDER_COPY;\s*return false;\s*\}/s ? 0 : 1);' <<<"$mloc" || bad=1
+  pin S12 "installApks clears the message first and records it after its status line" '
+    $c =~ /private boolean installApks\(String pkg, List<File> apks\) throws Exception \{\s*lastInstallMsg = null;/ or exit 1;
+    exit($c =~ /"unarchive install " \+ pkg \+ " status=" \+ st\[0\]\s*\+ \(stMsg\[0\] != null \? " \(" \+ stMsg\[0\] \+ "\)" : ""\)\);\s*lastInstallMsg = stMsg\[0\];/s ? 0 : 1);' <<<"$whole" || bad=1
   return "$bad"
 }
 
@@ -281,4 +290,10 @@ mut "R20 every row reads its meta, not only a refused one" "$P" 's/if \(Unarchiv
 mut "R21 the line reads the wrong meta file" "$P" 's/"nowhere-appmeta"\), pkg\), "meta"\);(\s*return new String)/"nowhere-appmeta"), pkg), "manifest");$1/' S7 || fails=$((fails+1))
 mut "R22 the line's text not set" "$P" 's/^[ \t]*olderLine\.setText\(line\);\n//m' S8 || fails=$((fails+1))
 mut "R23 launchApp opens the Play page for any app" "$U" 's/if \(OlderCopy\.PLAY\.equals\(pkg\)\) \{([^\n]*\n\s*String page)/if (true) {$1/' S11 || fails=$((fails+1))
+mut "X1 mixedSet true for any message" "$O" 's/return installMessage != null\n\s*&& java[^;]*;/return installMessage != null;/' C9 || fails=$((fails+1))
+mut "X2 mixedSet matches no numbers" "$O" 's/version code \[0-9\]\+ inconsistent with \[0-9\]\+/version code 0 inconsistent with 0/' C9 || fails=$((fails+1))
+mut "X3 the mixed-set branch removed" "$U" 's/if \(!ok && OlderCopy\.mixedSet\(lastInstallMsg\)\)/if (false)/' S12 || fails=$((fails+1))
+mut "X4 the mixed-set branch does not remember the app" "$U" 's/(mix two "\n[^\n]*\n)(\s*)OLDER_COPY\.add\(pkg\);\n/$1/' S12 || fails=$((fails+1))
+mut "X5 the message never recorded" "$U" 's/^[ \t]*lastInstallMsg = stMsg\[0\];[^\n]*\n//m' S12 || fails=$((fails+1))
+mut "X6 a stale message kept from the last install" "$U" 's/^[ \t]*lastInstallMsg = null;[^\n]*\n//m' S12 || fails=$((fails+1))
 [ "$fails" -eq 0 ] && echo "== all mutations convicted" || { echo "== $fails mutation(s) not convicted"; exit 1; }

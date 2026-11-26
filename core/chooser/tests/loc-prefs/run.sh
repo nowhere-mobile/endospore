@@ -135,11 +135,12 @@ if [ -n "$t1" ] && [ -n "$k1" ] && [ -n "$t2" ] && [ -n "$k2" ] && [ "$t1" -lt "
   pass "the Network location row stores under netloc and the Geocoding row under geocoder"
 else fail "the two rows' keys (title/key lines: ${t1:-none} ${k1:-none} ${t2:-none} ${k2:-none})"; fi
 
-# Preferences offers the screen in one branch, decided by locOffered, and nowhere else. The four mentions are its
+# Settings' Mobile data, hotspot, location page (showNetPrefs, NWP-20261213-06; Preferences before it) offers the
+# screen in one branch, decided by locOffered, and nowhere else. The four mentions are its
 # definition, that branch's row, the redraw inside its own switch handler (pinned above), which only that screen
 # reaches, and the preset preview's "Location" link (NWP-20261122-02), which is tappable only under the same
 # locOffered test.
-lo=$(line_of '            if (locOffered(sessionType, offlineSession, locServicesAvailable())) {')
+lo=$(line_of '        if (locOffered(sessionType, offlineSession, locServicesAvailable())) {')
 calls=$(grep -c 'showLocationServices()' "$SRC" || true)
 rows=$(grep -c '() -> showLocationServices()' "$SRC" || true)
 call=$(grep -n '() -> showLocationServices()' "$SRC" | cut -d: -f1 | head -n 1 || true)
@@ -149,8 +150,8 @@ plink=$(line_of '                    else showLocationServices();')
 if [ -n "$lo" ] && [ "$calls" = 4 ] && [ "$rows" = 1 ] && [ -n "$redraw" ] && [ -n "$call" ] && [ "$call" -gt "$lo" ] \
    && [ $((call - lo)) -le 4 ] && [ -n "$plo" ] && [ -n "$plink" ] && [ "$plink" -gt "$plo" ] \
    && [ $((plink - plo)) -le 8 ]; then
-  pass "Preferences offers Location services only in the branch locOffered decides"
-else fail "the Preferences branch for Location services (locOffered line ${lo:-none}, call ${call:-none}, $rows row(s), redraw ${redraw:-none}, $calls mention(s))"; fi
+  pass "showNetPrefs offers Location services only in the branch locOffered decides"
+else fail "the showNetPrefs branch for Location services (locOffered line ${lo:-none}, call ${call:-none}, $rows row(s), redraw ${redraw:-none}, $calls mention(s))"; fi
 
 [ -n "$(line_of '        return new java.io.File(LOC_PROVIDER_APK).isFile();')" ] \
   && pass "the provider test is the provider file" || fail "locServicesAvailable no longer tests the provider file"

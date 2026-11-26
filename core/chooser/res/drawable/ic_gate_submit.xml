@@ -1,0 +1,13 @@
+<!-- NWP-20261211-10: the B3 gate's submit arrow (Unlock and Resume), drawn in onAccent. White stroke, no fill: the caller tints it. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <path
+        android:strokeColor="#FFFFFFFF"
+        android:strokeWidth="2"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M5,12h13M13,6l6,6l-6,6"/>
+</vector>

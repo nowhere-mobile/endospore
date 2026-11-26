@@ -21,6 +21,10 @@
 # always-on VPN, fixed tokens, no name). bootwake_vpnapp is extracted too; `pm query-services` answers from $ROOT/svc
 # and `settings` from $ROOT/aov.
 # NWP-20261210-16 (the R cases, R mutants): the log line also reads the stopped flags back after the pass, as counts.
+# NWP-20261211-11 (the V12 NOSRC and V13 NOSRC cases, NOSRC mutants): kind `vpnonly` (an app that RESTORE-ODDATA answered
+# `OK NOSRC` for) runs only the deferred always-on VPN apply and sends nothing. V12 NOSRC runs the REAL vpn_deferred_retry
+# chain (vpn_apply_choice, vpn_pick_consume, vpn_diag_note, extracted too) with the helper, `cmd` and `settings` stubbed
+# as test-vpn-apply-on-install.sh stubs them.
 set -uo pipefail
 
 MUTATE=no; SUT=""
@@ -60,6 +64,13 @@ L=$(awk '/^bootwake_list\(\) \{/{on=1} on{print} on&&/^}$/{exit}' "$SUT")
 V=$(awk '/^bootwake_vpnapp\(\) \{/{on=1} on{print} on&&/^}$/{exit}' "$SUT")
 A=$(awk -v l="  bootwake)" '$0==l{on=1} on{print} on&&/^    ;;$/{exit}' "$SUT")
 ODH=$(grep -m1 -E '^ODHOLD=' "$SUT")
+# NWP-20261211-11: the real deferred-apply chain, for the V12 NOSRC case only.
+fn() { awk -v l="$1() {" '$0==l{on=1} on{print} on&&/^}$/{exit}' "$SUT"; }
+VC=$(fn vpn_apply_choice); VK=$(fn vpn_pick_consume); VR=$(fn vpn_deferred_retry); VDN=$(fn vpn_diag_note)
+VT=$(grep -m1 -E '^VPN_APPLY_TRIES=' "$SUT")
+case "$VC$VK$VR$VDN" in *'np.VpnAlwaysOn'*'nowhere-vpn-pick'*'.vpndeferred'*'.vpndiag.'*) ;;
+  *) echo "EXTRACTION FAILED: the deferred VPN apply chain in $SUT" >&2; exit 2 ;; esac
+[ -n "$VT" ] || { echo "EXTRACTION FAILED: VPN_APPLY_TRIES= not found in $SUT" >&2; exit 2; }
 case "$F" in *'cutoff_run()'*) ;; *) echo "EXTRACTION FAILED: the cutoff functions in $SUT" >&2; exit 2 ;; esac
 case "$A" in *'cutoff_run boot'*) ;; *) echo "EXTRACTION FAILED: the bootwake arm in $SUT" >&2; exit 2 ;; esac
 case "$L" in *'query-receivers'*) ;; *) echo "EXTRACTION FAILED: bootwake_list in $SUT" >&2; exit 2 ;; esac
@@ -92,7 +103,12 @@ n=$(nleft "$RA")
 #   date (no argument)                                 -> records in $ROOT/atline whether $RES exists yet
 STUBS=$(cat <<'EOF'
 # NWP-20261130-04: test-vpn-apply-on-install.sh runs the real one in this arm. Here it records its place (V11).
-vpn_deferred_retry(){ echo "vdr $1 $2" >> "$ROOT/calls"; }
+# NWP-20261211-06: it sets VPN_DR_WHY as the real one does; the VPN lines end with it (vp below).
+vpn_deferred_retry(){ echo "vdr $1 $2" >> "$ROOT/calls"; VPN_DR_WHY=applied; }
+# NWP-20261211-06 (merge with NWP-20261211-11): the real vpn_deferred_retry (V12) now asks vpn_app_waiting whether the app
+# can take the apply; every case here has the app installed and fetched, so it answers "not waiting" (1). The real one
+# reads `pm list packages` and the unfetched lists, which this fake device does not have.
+vpn_app_waiting(){ return 1; }
 settings(){ echo "settings $*" >> "$ROOT/calls"; cat "$ROOT/aov" 2>/dev/null; return 0; }
 date(){
   if [ $# = 0 ]; then
@@ -162,6 +178,23 @@ am(){
 EOF
 )
 BODY=$(printf '%s\n' "$ODH" "$F" "$L" "$V" 'umask 022' 'case "$op" in' "$RA" 'esac')
+# NWP-20261211-11: the V12 NOSRC body. The real chain comes after STUBS, so its vpn_deferred_retry replaces the recorder.
+# Its stubs: `timeout` takes vpn_apply_choice's `timeout <s>` form too; `settings` answers $ROOT/live/<key> (null when empty) and records each read in calls; the helper records
+# `helper U P M`, writes the live settings as the framework does, and records in $ROOT/atreply whether $RES exists yet.
+VSTUBS=$(cat <<'EOF'
+settings(){ echo "settings $*" >> "$ROOT/calls"; if [ -s "$ROOT/live/$5" ]; then cat "$ROOT/live/$5"; else echo null; fi; return 0; }
+cmd(){ echo "cmd $*" >> "$ROOT/calls"; return 0; }
+timeout(){ if [ "$1" = -k ]; then shift 3; echo "via-timeout $1 $2" >> "$ROOT/tcalls"; else shift 1; fi; "$@"; }
+app_process(){
+  echo "helper $3 $4 $5" >> "$ROOT/calls"
+  if [ -e "$RES" ]; then echo present >> "$ROOT/atreply"; else echo absent >> "$ROOT/atreply"; fi
+  echo "$4" > "$ROOT/live/always_on_vpn_app"
+  if [ "$5" = defer ]; then echo "$4" > "$ROOT/live/nowhere_vpn_lockdown_pending"; else echo 0 > "$ROOT/live/always_on_vpn_lockdown"; fi
+  return 0
+}
+EOF
+)
+BODYV=$(printf '%s\n' "$VSTUBS" "$VK" "$VC" "$VT" "$VDN" "$VR" "$BODY")
 
 # The session of the cases. Declaring (7): android, com.car.key, com.clock, com.dup, com.nowhere.chooser, com.vpn.tail,
 # com.held. Candidates (4): com.car.key, com.clock, com.dup, com.vpn.tail -- the chooser and the framework are fixed
@@ -189,14 +222,16 @@ session() {
   printf '%s\n' com.vpn.tail > "$d/aov"
   printf '%s\n' "$d"
 }
-# run <root> [srcunit] [budget]: the arm over the device, from <root>/run.sh under "$SHP". RES lands in <root>/res.
+# run <root> [srcunit] [budget] [kind] [body]: the arm over the device, from <root>/run.sh under "$SHP". RES lands in
+# <root>/res. kind is line 6 of the request (skind, empty by default); body is BODY unless given (NWP-20261211-11).
 run() {
-  local d="$1" s="${2:-}" b="${3:-45}"
-  case "$s$b" in *"'"*) echo "run: a quote in the arguments" >&2; return 2 ;; esac
+  local d="$1" s="${2:-}" b="${3:-45}" k="${4:-}" y="${5:-$BODY}"
+  case "$s$b$k" in *"'"*) echo "run: a quote in the arguments" >&2; return 2 ;; esac
   {
-    printf "ROOT='%s'; uid=10; STATE=\"\$ROOT/state\"; RES=\"\$ROOT/res\"; LOG=\"\$ROOT/log\"; srcunit='%s'; op=bootwake\n" "$d" "$s"
+    printf "ROOT='%s'; uid=10; STATE=\"\$ROOT/state\"; RES=\"\$ROOT/res\"; LOG=\"\$ROOT/log\"; srcunit='%s'; skind='%s'; op=bootwake\n" "$d" "$s" "$k"
     printf "NOWHERE_CUTOFF_BUDGET='%s'; NOWHERE_CUTOFF_PAR=8; ACCT_AUTH_PKG=com.google.android.gms\n" "$b"
-    printf '%s\n' "$STUBS" "$BODY"
+    printf "VPN_USER_ROOT=\"\$ROOT/data/user\"; NOWHERE_VPN_JAR=\"\$ROOT/vpn.jar\"\n"
+    printf '%s\n' "$STUBS" "$y"
     # NWP-20261202-35: the arm clears CUTOFF_BOOTOUT, so the next op of the worker sends as cutoffwake does.
     printf '%s\n' 'printf '"'"'probe CUTOFF_BOOTOUT=[%s]\n'"'"' "${CUTOFF_BOOTOUT:-}" > "$ROOT/probe"'
   } > "$d/run.sh" || return 2
@@ -226,7 +261,7 @@ noform() { [ ! -e "$1/state/.cutoff.10.bootwake.form" ]; }
 vline() { grep -m1 '^\[roamd\] bootwake user 10: one package is a VPN app: ' "$1/log"; }
 uline() { grep -m1 '^\[roamd\] bootwake user 10: one package: VPN check unread ' "$1/log"; }
 vlines() { grep -c 'NWP-20261205-16' "$1/log"; }
-vp() { printf 'one package is a VPN app: boot receiver %s, always-on VPN %s (NWP-20261205-16)' "$1" "$2"; }
+vp() { printf 'one package is a VPN app: boot receiver %s, always-on VPN %s (NWP-20261205-16), deferred apply applied' "$1" "$2"; }
 oneline() { grep -c '^\[roamd\] bootwake user 10: one package: boot broadcasts sent to ' "$1/log"; }
 # NWP-20261210-16: the stopped read-back clauses of the bootwake line.
 rb() { printf 'after the pass %s of %s read stopped=false, %s still stopped, %s of %s declaring none still stopped (NWP-20261210-16)' "$@"; }
@@ -562,6 +597,48 @@ cases() {
         || no "(R7) read-back at call [$ll], last broadcast at [$lb], lists [$(tr '\n' ' ' < "$d/lists")]"
     fi
   done
+
+  # NWP-20261211-11: kind `vpnonly`, the daemon's op after RESTORE-ODDATA answered `OK NOSRC` (installed, no stored
+  # data). The deferred always-on VPN that names the package applies; nothing is listed and nothing is sent.
+  echo "== [$SH] one package with no stored data: VPN only (NWP-20261211-11) =="
+  local vn vl
+  vl='[roamd] bootwake user 10: one package with no stored data: deferred VPN apply only, no broadcast (NWP-20261211-11) '
+  d=$(session); mkdir -p "$d/live" "$d/data/user/10/com.vpn.tail" "$d/data/user/10/com.nowhere.chooser/files"
+  ( : > "$d/vpn.jar" ); ( : > "$d/atreply" ); printf '%s\n' 'com.vpn.tail 1 capture' > "$d/state/.vpndeferred.10"
+  run "$d" com.vpn.tail 45 vpnonly "$BODYV"
+  [ -z "$(herr "$d")" ] || no "harness: $(herr "$d")"
+  vn=$(grep -c '^helper ' "$d/calls")
+  { [ "$vn" = 1 ] && grep -qxF 'helper 10 com.vpn.tail defer' "$d/calls" \
+    && grep -qF '[roamd] always-on VPN: applied on install of com.vpn.tail for user 10 ' "$d/log" \
+    && [ ! -e "$d/state/.vpndeferred.10" ]; } \
+    && ok "(V12 NOSRC) vpnonly runs the deferred apply: the helper once, applied on install, the deferral cleared" \
+    || no "(V12 NOSRC) helper calls $vn, calls [$(tr '\n' ' ' < "$d/calls")], log [$(cat "$d/log")]"
+  { [ "$(sends "$d")" = 0 ] && ! grep -qE '^(list|query|svcquery|broadcast|unstop) ' "$d/calls" && [ ! -s "$d/lists" ]; } \
+    && ok "(V12 NOSRC) no pm listing, no receiver query, no unstop and no broadcast" \
+    || no "(V12 NOSRC) calls [$(tr '\n' ' ' < "$d/calls")]"
+  { [ "$(res "$d")" = "BOOTWAKE 0 0" ] && [ "$(cat "$d/atreply")" = absent ] && ! grep -qx present "$d/atline"; } \
+    && ok "(V12 NOSRC) the reply is BOOTWAKE 0 0, after the apply and after every log line" \
+    || no "(V12 NOSRC) answer [$(res "$d")], reply at the helper [$(cat "$d/atreply")], at the log lines [$(tr '\n' ' ' < "$d/atline")]"
+  e=$(grep -cF "$vl" "$d/log")
+  { [ "$e" = 1 ] && [ "$(oneline "$d")" = 0 ] && ! grep -F "$vl" "$d/log" | grep -qF com.vpn.tail; } \
+    && ok "(V12 NOSRC) one VPN-only line with no package name, and no broadcast line" \
+    || no "(V12 NOSRC) VPN-only lines $e, broadcast lines $(oneline "$d"), log [$(cat "$d/log")]"
+  s=$(ls -A "$d/state" | grep '^\.cutoff\.10\.bootwake' | tr '\n' ' ')
+  [ -z "$s" ] && ok "(V12 NOSRC) no scratch file is left" || no "(V12 NOSRC) left [$s]"
+  # The control: the same session with an empty kind still sends the package its broadcasts.
+  d=$(session); run "$d" com.car.key 45 "" "$BODY"
+  { [ "$(sends "$d")" = 3 ] && [ "$(res "$d")" = "BOOTWAKE 1 $DECL" ]; } \
+    && ok "(V12 NOSRC) control: an empty kind still sends one package its broadcasts" \
+    || no "(V12 NOSRC) control: $(sends "$d") call(s), answer [$(res "$d")]"
+
+  for k in "" -evil; do
+    d=$(session); printf '%s\n' 'com.vpn.tail 1 capture' > "$d/state/.vpndeferred.10"
+    run "$d" "$k" 45 vpnonly
+    { [ "$(res "$d")" = ERR-PKG ] && [ ! -s "$d/calls" ] && [ -e "$d/state/.vpndeferred.10" ] && [ "$(oneline "$d")" = 0 ] \
+      && ! grep -qF "$vl" "$d/log"; } \
+      && ok "(V13 NOSRC) vpnonly with srcunit=[$k]: ERR-PKG, no call at all, the deferral kept" \
+      || no "(V13 NOSRC) vpnonly with srcunit=[$k]: answer [$(res "$d")], calls [$(tr '\n' ' ' < "$d/calls")], log [$(cat "$d/log")]"
+  done
 }
 
 # Parse first, then every case, under each shell.
@@ -714,6 +791,19 @@ if [ "$MUTATE" = yes ]; then
   mutate_by R5 "the reply carries the new counts" 'echo "BOOTWAKE $_bsent $_bdecl" > "$RES"' \
     'echo "BOOTWAKE $_bsent $_bdecl $_bra $_brc" > "$RES"'
   mutate_by R7 "the read-back moves after the reply" "$RBL" '' "$REPLY" "$REPLY$RBL"
+  # NWP-20261211-11: the VPN-only branch.
+  VAPPLY='      vpn_deferred_retry "$uid" "$srcunit"
+'
+  VREPLY='      echo "BOOTWAKE 0 0" > "$RES"   # last: the daemon'"'"'s next op can start at the reply'"'"'s first byte
+'
+  mutate_by "V12 NOSRC" "the vpnonly branch is removed" 'elif [ "$skind" = vpnonly ] && cutoff_pkgok "$srcunit"; then' \
+    'elif false; then'
+  mutate_by "V12 NOSRC" "the vpnonly branch's vpn_deferred_retry call is removed" "$VAPPLY" ''
+  VLINE=$(grep -m1 -F 'deferred VPN apply only, no broadcast (NWP-20261211-11)' "$SUT")"
+"
+  mutate_by "V12 NOSRC" "the vpnonly reply moves before the apply" "$VAPPLY$VLINE$VREPLY" "$VREPLY$VAPPLY$VLINE"
+  mutate_by "V13 NOSRC" "vpnonly with no srcunit runs the all-package pass" \
+    'if [ "$skind" = vpnonly ] && [ -z "$srcunit" ]; then' 'if false; then'
   rm -rf "$M"
 fi
 

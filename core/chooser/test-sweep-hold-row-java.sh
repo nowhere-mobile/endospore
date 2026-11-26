@@ -154,7 +154,7 @@ sources() {
 $pa" || bad=1
 
   pin R5 "the build registers an ACTION_SWEEP_STATE receiver (not exported, under isAttachedToWindow) after the first applyPendingRow and before onRowChange, re-applies the row on the UI thread with no recount, and unregisters it on detach" '
-      my $a = index($c, "applyPendingRow(ll, summary, pendingRowView, pendingShown, pendingAuto.size());");
+      my $a = index($c, "applyPendingRow(more, summary, pendingRowView, pendingShown, pendingAuto.size());");
       my $o = index($c, "final Runnable onRowChange");
       exit 1 unless $a >= 0 && $o > $a;
       my $seg = substr($c, $a, $o - $a);
@@ -163,7 +163,7 @@ $pa" || bad=1
       $g =~ /registerReceiver\((\w+), new android\.content\.IntentFilter\(UnarchiveService\.ACTION_SWEEP_STATE\),\s*android\.content\.Context\.RECEIVER_NOT_EXPORTED\);/ or exit 1;
       my $v = $1;
       exit 1 unless $g =~ /final android\.content\.BroadcastReceiver \Q$v\E = new android\.content\.BroadcastReceiver\(\)/;
-      exit 1 unless $g =~ /runOnUiThread\(\(\) -> \{\s*if \(!ll\.isAttachedToWindow\(\)\) return;\s*if \(MODE_PENDING\.get\(\) == 0 && pendingShown\[0\] > 0\)\s*applyPendingRow\(ll, summary, pendingRowView, pendingShown, pendingShown\[0\]\);\s*\}\);/;
+      exit 1 unless $g =~ /runOnUiThread\(\(\) -> \{\s*if \(!ll\.isAttachedToWindow\(\)\) return;\s*if \(MODE_PENDING\.get\(\) == 0 && pendingShown\[0\] > 0\)\s*applyPendingRow\(more, summary, pendingRowView, pendingShown, pendingShown\[0\]\);\s*\}\);/;
       exit 1 if $g =~ /pendingAutoApps|refreshPendingRow|new Thread/;
       $g =~ /ll\.addOnAttachStateChangeListener\(.*?public void onViewDetachedFromWindow\(View v\) $B/s or exit 1;
       exit 1 unless $1 =~ /unregisterReceiver\(\Q$v\E\);/;

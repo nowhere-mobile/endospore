@@ -48,7 +48,7 @@ extract() {
 
 # shellsuite <roamd> <shell> [quiet] -> 0 when every case behaved
 shellsuite() {
-  local f="$1" sh_="$2" quiet="${3:-}" p=0 x=0 body T u got fn arm c
+  local f="$1" sh_="$2" quiet="${3:-}" p=0 x=0 body T u got fn arm c ACR
   ok() { p=$((p+1)); [ -n "$quiet" ] || printf '  ok    [%s] %s\n' "$sh_" "$1"; }
   no() { x=$((x+1)); [ -n "$quiet" ] || printf '  FAIL  [%s] %s\n' "$sh_" "$1"; }
   body=$(mktemp -p "$W") || return 2
@@ -139,6 +139,8 @@ shellsuite() {
   # ---- D: the brackets in the whole arm ----
   arm=$(mktemp -p "$W") || return 2
   awk '$0 == "  in)" {f=1} f{print} f&&/^    ;;$/{exit}' "$f" > "$arm"
+  # NWP-20261211-04: lane M (#media and its tail) starts in in_lanes_early, which the arm calls; its lines are read with it
+  awk '$0 == "in_lanes_early() {" {f=1} f{print} f&&/^\}$/{exit}' "$f" >> "$arm"
   # adj <label> <regex of a line> <regex of the next line>: exactly one such pair of lines in the arm
   adj() {
     local got_
@@ -148,24 +150,30 @@ shellsuite() {
   adj "the pre-arm reap line follows the file's export" '^      export NOWHERE_SIGNIN_SUMMARY=' '^    _ssum reap "\$_sumt"'
   adj "signin_in_ms ends right before the commit of the OK reply" '^      _ssum in "\$_sum0"$' '^      uiderrors_floor_commit "\$_uefloor"'
   adj "the OK reply is next" '^      uiderrors_floor_commit "\$_uefloor"' '^      echo "OK \$uid" > "\$RES"; _inres=OK$'
-  # NWP-20261210-03: the #media, #apps and #keys lanes start at the vault restore's success
-  adj "the lanes start at the vault restore's success" '^      _ceok=1$' '^      # NWP-20261210-03 \(backlog'
-  adj "the lanes' setup ends with its no-lane-dir branch" '^        echo "\[roamd\] IN restore lanes NOT started' '^      fi$'
+  # NWP-20261210-03: the lanes start at the vault restore's success. NWP-20261211-04: lanes M and K start beside it, in
+  # in_lanes_early; the vault's TIMING line and then lane A's setup follow its success
+  adj "the vault's TIMING in-vault line follows the vault restore's success" '^      _ceok=1$' '^      _tlog in-vault "\$_tv"'
+  adj "lane A's setup ends with its no-lane-dir branch" '^        rm -rf "\$APPCODE" 2>> "\$LOG"$' '^      fi$'
+  adj "in_lanes_early's setup ends with its no-lane-dir branch" '^    echo "\[roamd\] IN restore lanes NOT started' '^  fi$'
   # NWP-20261210-04: the CE reown runs as a background job; its bracket is the barrier's wait, on the barrier's one line.
   c=$(grep -cxF '      if [ -n "$_cerp" ]; then _sumt=$(_ms); _tt=$(_ms); wait "$_cerp" 2>/dev/null; _tlog reown-ce-wait "$_tt"; _ssum reown "$_sumt"; _cerp=""; fi' "$arm")
   [ "$c" = 1 ] && ok "D the CE reown bracket is the barrier's wait" || no "D the barrier line with the CE reown bracket: $c, want 1"
   adj "the #de reown starts in its success branch" '^      if \[ "\$_derc" = 0 \]; then$' '^        _sumt=\$\(_ms\)$'
   adj "the #de reown ends after its restorecon" '_tlog restorecon-de ' '^        _ssum reown "\$_sumt"$'
-  # NWP-20261210-03: the #media restore and its tail run in lane M, two spaces deeper
-  adj "the #media reown starts before the tail" '^          if \[ "\$_mdrc" = 0 \]; then$' '^            _sumt=\$\(_ms\)$'
-  adj "the #media tail is next" '^            _sumt=\$\(_ms\)$' '^            restore_media_tail "\$MEDIADIR"$'
-  adj "the #media reown ends after the tail" '^            restore_media_tail "\$MEDIADIR"$' '^            _ssum reown "\$_sumt"$'
-  adj "acct starts right before acct_restore" '^        _sumt=\$\(_ms\)$' '^        acct_restore "\$uid"'
-  adj "acct ends after acct_restore" '^        acct_restore "\$uid"' '^        _ssum acct "\$_sumt"$'
+  # NWP-20261210-03: the #media restore and its tail run in lane M. NWP-20261211-04: lane M is in in_lanes_early, and a
+  # stopped lane (the vault failed) skips the tail
+  adj "the #media reown starts before the tail" '^      if \[ "\$_mdrc" = 0 \] && \[ ! -e "\$_inlanes/stop" \]; then$' '^        _sumt=\$\(_ms\)$'
+  adj "the #media tail is next" '^        _sumt=\$\(_ms\)$' '^        restore_media_tail "\$MEDIADIR"$'
+  adj "the #media reown ends after the tail" '^        restore_media_tail "\$MEDIADIR"$' '^        _ssum reown "\$_sumt"$'
+  # NWP-20261122-21: lane S fetched #sys beside the vault, so acct_restore takes lane S's status when there is one; the
+  # bracket is still the one line that calls it (lane S's wait before it is TIMING sys-wait, outside the bracket)
+  ACR='^        if \[ -n "\$_slrc" \]; then acct_restore "\$uid" "\$_slrc"; else acct_restore "\$uid"; fi; _acrc=\$\?'
+  adj "acct starts right before acct_restore" '^        _sumt=\$\(_ms\)$' "$ACR"
+  adj "acct ends after acct_restore" "$ACR" '^        _ssum acct "\$_sumt"$'
   adj "reap ends after reap_orphan_provisioned" '^      reap_orphan_provisioned "\$CHOOSER0' '^      _ssum reap "\$_sumt"$'
   adj "reap starts right before reap_stale_ondemand" '^      _sumt=\$\(_ms\)$' '^      reap_stale_ondemand "\$CHOOSER0'
   c=$(grep -c '_ssum reown "\$_sumt"' "$arm")
-  [ "$c" = 3 ] && ok "D the arm holds exactly three reown lines" || no "D the arm holds $c reown lines, want 3"
+  [ "$c" = 3 ] && ok "D the arm and in_lanes_early hold exactly three reown lines" || no "D the arm and in_lanes_early hold $c reown lines, want 3"
   got=$(awk '/^_ms\(\) \{/{a=NR} /^ *_sum0=/{n++; b=NR} /^\[ -f "\$REQ" \]/{c=NR} END{print (n==1 && a && a<b && b<c)}' "$f")
   [ "$got" = 1 ] && ok "D _sum0 is set once, after _ms and before the request is read" \
     || no "D _sum0 is not set once, between _ms and the request read"
@@ -272,7 +280,7 @@ smut "m18 _ssum reap removed" -e '/^      _ssum reap "\$_sumt"$/d'
 smut "m19 _ssum acct removed" -e '/^        _ssum acct "\$_sumt"$/d'
 smut "m20 the CE _ssum reown removed" -e 's/_tlog reown-ce-wait "\$_tt"; _ssum reown "\$_sumt"; /_tlog reown-ce-wait "$_tt"; /'
 smut "m21 the #de _ssum reown removed" -e '/_tlog restorecon-de /{n;/_ssum reown/d;}'
-smut "m22 the #media _ssum reown removed" -e '/^            restore_media_tail "\$MEDIADIR"$/{n;/_ssum reown/d;}'
+smut "m22 the #media _ssum reown removed" -e '/^        restore_media_tail "\$MEDIADIR"$/{n;/_ssum reown/d;}'
 smut "m23 _sum0 removed" -e '/^_sum0=\$(_ms)$/d'
 smut "m24 _ssum guards the raw start with a numeric test" -e 's/^  case "\${2:-}" in .*) return 0 ;; esac$/  [ "${2:-0}" -gt 0 ] || return 0/'
 # m25-m28: the start of signin_in_ms and the pre-arm reap line. Each names the case that convicts it.
@@ -299,4 +307,6 @@ mut "m34 the six split groups made optional" signin_summary.go \
 mut "m35 the writer prints the write time as wait_ms" signin_summary.go 'atomic\.LoadInt64\(&restoreWaitNs\)' 'atomic.LoadInt64(&restoreWriteNs)'
 # m36: TestSigninSummaryStatusFull's signin_media_user_files (it reads the vault's fetched_bytes group).
 mut "m36 the media groups not renumbered" signin_summary.go '= m\[15\], m\[16\]' '= m[9], m[10]'
-[ "$fails" -eq 0 ] && echo "== all 36 mutations convicted" || { echo "== $fails mutation(s) not convicted"; exit 1; }
+# NWP-20261122-21: m37, case D's "acct starts right before acct_restore" (the acct line now takes lane S's status).
+smut "m37 acct's start removed" -e '/^      if \[ -z "\$_innet" \]; then$/{n;/^        _sumt=\$(_ms)$/d;}'
+[ "$fails" -eq 0 ] && echo "== all 37 mutations convicted" || { echo "== $fails mutation(s) not convicted"; exit 1; }

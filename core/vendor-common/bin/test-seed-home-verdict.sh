@@ -82,7 +82,7 @@ extract() {  # extract <roamd.sh>: seed_home, then the op arm's body (label and 
 run_case() {
   local sh="$1" blk="$2" desc="$3" tool="$4" ldb="$5" stubs="${6:-}" mode="${7:-}" d rc t
   d=$(mktemp -d -p "$W") || exit 2
-  mkdir -p "$d/user/com.android.launcher3/databases"
+  mkdir -p "$d/user/com.android.launcher3/databases" "$d/state"   # NWP-20261215-01: the arm reads $STATE/.syncdue.<uid>
   : > "$d/am"; : > "$d/aurora"; : > "$d/sleeps"
   [ "$ldb" = yes ] && : > "$d/user/com.android.launcher3/databases/launcher.db"
   [ "$ldb" = old ] && : > "$d/user/com.android.launcher3/databases/launcher.db" && touch -d "@$(( $(date +%s) - 100 ))" "$d/user/com.android.launcher3/databases/launcher.db"
@@ -95,11 +95,12 @@ run_case() {
   {
     printf '%s; printf "%%s|%%s\\n" "$_id" "$_pr" >> %s\n' "$IDPROBE" "$(sq "$d/shell.id")"
     printf '%s\n' "$PRINT_SHIM"
-    printf 'd=%s; RES=%s; LOG=%s; uid=10; USERDIR=%s; _sl=0\n' "$(sq "$d")" "$(sq "$d/res")" "$(sq "$d/log")" "$(sq "$d/user")"
+    printf 'd=%s; RES=%s; LOG=%s; STATE=%s; uid=10; USERDIR=%s; _sl=0\n' "$(sq "$d")" "$(sq "$d/res")" "$(sq "$d/log")" "$(sq "$d/state")" "$(sq "$d/user")"
     cat <<'STUB'
 am() { echo "$*" >> "$d/am"; }
 sleep() { _sl=$((_sl+1)); if [ "$_sl" -gt 30 ]; then echo RUNAWAY > "$d/runaway"; exit 97; fi; echo "$1" >> "$d/sleeps"; if [ "$_sl" = "${DB_ON_SLEEP:-}" ]; then : > "$d/user/com.android.launcher3/databases/launcher.db"; fi; }
 seed_aurora_installer() { echo "$1" >> "$d/aurora"; }
+sync_apply() { echo "$1" >> "$d/syncapply"; }
 STUB
     [ -z "$stubs" ] || printf '%s\n' "$stubs"
     sed '/^__ARM__$/,$d' "$blk" | sed -e "s@/system/etc/nowhere/default-home@$d/desc@" -e "s@/system/bin/nowhere_seed_home@$d/tool@"

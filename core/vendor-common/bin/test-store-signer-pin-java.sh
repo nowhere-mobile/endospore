@@ -103,14 +103,14 @@ sources() {
   ' "$svc")
   [ "$c" = ok ] || { echo "  FAIL  getApp: $c (want NOSIGNER mapped to ERR-NOSIGNER before the ERR-INSTALL mapping)" >&2; return 1; }
   c=$(awk '
-    /private void onGet\(/ { in_m = 1 }
+    /static String addOutcome\(/ { in_m = 1 }
     in_m && /"ERR-NOSIGNER"\.equals\(r\)/ { b = NR }
     in_m && b && /its store entry names no publisher signature to check it against, so it isn.t installed\./ { t = NR }
     in_m && /Name the cause the daemon gave/ { g = NR }
     in_m && /^    }$/ { in_m = 0 }
     END { if (b && t && g && b < t && t < g) print "ok"; else print "bad: branch=" b+0 " text=" t+0 " generic=" g+0 }
   ' "$nap")
-  [ "$c" = ok ] || { echo "  FAIL  onGet: $c (want an ERR-NOSIGNER branch with the reason text before the generic else)" >&2; return 1; }
+  [ "$c" = ok ] || { echo "  FAIL  addOutcome: $c (want an ERR-NOSIGNER branch with the reason text before the generic else)" >&2; return 1; }
   return 0
 }
 

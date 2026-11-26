@@ -53,12 +53,12 @@ source_checks() {
   popup=$(body "$f" 'private void showNoticePopup() {')
   destroy=$(body "$f" 'protected void onDestroy() {')
   tn=$(body "$f" 'private java.util.List<String[]> telNotices(java.util.Set<String> skip) {')
-  sum=$(body "$f" 'private String telNoticeSummary(java.util.Set<String> skip) {')
+  sum=$(body "$f" 'private void rebuildNoticeBanner(java.util.Set<String> gone) {')
   guard=$(printf '%s\n' "$popup" | awk '/if \(NoticeTap\.inboxButton\(notices\.get\(i\), owner\)\) \{/ { on = 1 } on { print } on && /^            }$/ { exit }')
   [ -n "$banner" ] || { echo "  FAIL  refreshNoticeBanner not found" >&2; return 1; }
   [ -n "$popup" ]  || { echo "  FAIL  showNoticePopup not found" >&2; return 1; }
   [ -n "$tn" ]     || { echo "  FAIL  telNotices not found" >&2; return 1; }
-  [ -n "$sum" ]    || { echo "  FAIL  telNoticeSummary not found" >&2; return 1; }
+  [ -n "$sum" ]    || { echo "  FAIL  rebuildNoticeBanner not found" >&2; return 1; }
   [ -n "$destroy" ] || { echo "  FAIL  onDestroy not found" >&2; return 1; }
   [ -n "$guard" ]  || { echo "  FAIL  P3: the popup's inboxButton guard not found" >&2; bad=1; }
 
@@ -75,9 +75,9 @@ source_checks() {
     || { echo "  FAIL  P3: the popup does not reach owner verify exactly once, inside the guard" >&2; bad=1; }
   [ "$(count "$popup" 'buildOwnerInboxScreen(')$(count "$popup" 'buildOwnerMenu(')$(count "$popup" 'buildOwnerEnrollScreen(')" = 000 ] \
     || { echo "  FAIL  P3: the popup reaches the inbox, menu or enrolment without the verify" >&2; bad=1; }
-  [ "$(count "$sum" 'java.util.List<String[]> n = telNotices(skip);')" -eq 1 ] \
-    && [ "$(count "$sum" 'return n == null ? null : summarize(n);')" -eq 1 ] \
-    || { echo "  FAIL  P4: telNoticeSummary is not summarize of telNotices" >&2; bad=1; }
+  [ "$(count "$sum" 'final java.util.List<String[]> left = telNotices(gone);')" -eq 1 ] \
+    && [ "$(count "$sum" 'final String summary = left == null ? null : summarize(left);')" -eq 1 ] \
+    || { echo "  FAIL  P4: the rebuild after a cancel is not summarize of telNotices" >&2; bad=1; }
   [ "$(count "$popup" 'NoticeTap.lines(notices)')" -eq 1 ] \
     || { echo "  FAIL  P5: the popup does not take its text from NoticeTap.lines(notices)" >&2; bad=1; }
   local w
@@ -86,14 +86,14 @@ source_checks() {
   done
   [ "$(count "$tn" 'boolean unbound = "unbound".equals(ex.getString("nowhere_line", ""))')" -eq 1 ] \
     && [ "$(count "$tn" '|| title.toString().endsWith(SmsDeliverReceiver.UNBOUND_LINE);')" -eq 1 ] \
-    && [ "$(count "$tn" 'String.valueOf(unbound)});')" -eq 1 ] \
+    && [ "$(count "$tn" 'String.valueOf(unbound), String.valueOf(sbn.getPostTime()), sbn.getKey()});')" -eq 1 ] \
     || { echo "  FAIL  P6: telNotices does not set the sixth field from the nowhere_line extra or the label" >&2; bad=1; }
   [ "$(count "$banner" 'else if (NoticeTap.POPUP.equals(tap)) noticeBanner.setOnClickListener(v -> showNoticePopup());')" -eq 1 ] \
     && [ "$(count "$banner" 'noticeBanner.setClickable(!NoticeTap.NONE.equals(tap));')" -eq 1 ] \
     || { echo "  FAIL  P7: the POPUP branch does not open showNoticePopup, or NONE is not the one untappable answer" >&2; bad=1; }
   [ "$(printf '%s\n' "$banner" | awk 'NR > 1 && $0 !~ /^[ \t]*(\/\/|\*|\/\*)/ { print; exit }')" \
       = '        if (noticePopup != null) { noticePopup.dismiss(); noticePopup = null; }' ] \
-    && [ "$(printf '%s\n' "$popup" | grep -cxF '        noticePopup = new android.app.AlertDialog.Builder(this)')" -eq 1 ] \
+    && [ "$(printf '%s\n' "$popup" | grep -cxF '        noticePopup = SheetDialog.slot(this, GateNoticeSheets.notices(), box, new Runnable[] { null });')" -eq 1 ] \
     || { echo "  FAIL  P8: refreshNoticeBanner does not first dismiss the popup showNoticePopup keeps in noticePopup" >&2; bad=1; }
   [ "$(printf '%s\n' "$popup" | awk 'NR > 1 && $0 !~ /^[ \t]*(\/\/|\*|\/\*)/ { print; exit }')" \
       = '        if (noticePopup != null && noticePopup.isShowing()) return;' ] \
@@ -148,15 +148,15 @@ N=NoticeTap.java; C=ChooserActivity.java
 mutate "M1 a multi-notice list answers NONE" $N 's/^        return POPUP;$/        return NONE;/' || fails=$((fails+1))
 mutate "M2 a single notice answers POPUP" $N 's/if (notices.size() == 1) return inboxButton(notices.get(0), ownerSecretSet) ? VERIFY : NONE;/if (notices.size() == 1) return POPUP;/' || fails=$((fails+1))
 mutate "M3 inboxButton ignores ownerSecretSet" $N 's/return ownerSecretSet \&\& notice != null/return notice != null/' || fails=$((fails+1))
-mutate "M4 the sixth field is always false" $C 's/^                        String.valueOf(unbound)});$/                        "false"});/' || fails=$((fails+1))
+mutate "M4 the sixth field is always false" $C 's/^                        String.valueOf(unbound), String.valueOf(sbn.getPostTime()), sbn.getKey()});$/                        "false", String.valueOf(sbn.getPostTime()), sbn.getKey()});/' || fails=$((fails+1))
 mutate "M5 VERIFY routes to DEST_MENU" $C '/private void refreshNoticeBanner() {/,/^    }$/s/buildOwnerVerifyScreen(StoreGate.DEST_INBOX)/buildOwnerVerifyScreen(StoreGate.DEST_MENU)/' || fails=$((fails+1))
 mutate "M6 a single notice with a count above 1 answers POPUP" $N 's/if (notices.size() == 1) return/if (notices.size() == 1 \&\& "1".equals(notices.get(0)[2])) return/' || fails=$((fails+1))
 mutate "M7 the multi-notice tap does nothing" $C 's/v -> showNoticePopup()/null/' || fails=$((fails+1))
 mutate "M8 the NONE branch reaches owner verify" $C 's/^        else noticeBanner.setOnClickListener(null);$/        else noticeBanner.setOnClickListener(v -> setContentView(buildOwnerVerifyScreen(StoreGate.DEST_INBOX)));/' || fails=$((fails+1))
 mutate "M9 a refresh leaves the popup open" $C '/private void refreshNoticeBanner() {/,/^    }$/{/^        if (noticePopup != null) { noticePopup.dismiss(); noticePopup = null; }$/d;}' || fails=$((fails+1))
 mutate "M10 a NONE banner stays tappable" $C 's/noticeBanner.setClickable(!NoticeTap.NONE.equals(tap));/noticeBanner.setClickable(true);/' || fails=$((fails+1))
-mutate "M11 the popup is not kept where a refresh can close it" $C 's/^        noticePopup = new android.app.AlertDialog.Builder(this)$/        new android.app.AlertDialog.Builder(this)/' || fails=$((fails+1))
+mutate "M11 the popup is not kept where a refresh can close it" $C 's/^        noticePopup = SheetDialog.slot(this, GateNoticeSheets.notices(), box, new Runnable\[\] { null });$/        SheetDialog.slot(this, GateNoticeSheets.notices(), box, new Runnable[] { null });/' || fails=$((fails+1))
 mutate "M12 a second tap opens a second popup over the first" $C '/^        if (noticePopup != null && noticePopup.isShowing()) return;$/d' || fails=$((fails+1))
-mutate "M13 the popup goes to a local that shadows the field" $C 's/^        noticePopup = new android.app.AlertDialog.Builder(this)$/        final android.app.AlertDialog noticePopup = new android.app.AlertDialog.Builder(this)/' || fails=$((fails+1))
+mutate "M13 the popup goes to a local that shadows the field" $C 's/^        noticePopup = SheetDialog.slot(this, GateNoticeSheets.notices(), box, new Runnable\[\] { null });$/        final android.app.Dialog noticePopup = SheetDialog.slot(this, GateNoticeSheets.notices(), box, new Runnable[] { null });/' || fails=$((fails+1))
 mutate "M14 onDestroy leaves an open popup to leak" $C '/protected void onDestroy() {/,/^    }$/{/^        if (noticePopup != null) { noticePopup.dismiss(); noticePopup = null; }$/d;}' || fails=$((fails+1))
 [ "$fails" -eq 0 ] && echo "== all mutations convicted" || { echo "== $fails mutation(s) not convicted"; exit 1; }

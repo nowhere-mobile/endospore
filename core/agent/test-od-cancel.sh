@@ -31,7 +31,7 @@ def once(a, b, text):
 if xf == 'nowrite':
     s = once('if w.cancelled != nil && w.cancelled() {', 'if false {', s)
 elif xf == 'noprecheck':
-    s = once('\tif odCancelRequested() { // Q116', '\tif false { // Q116', s)
+    s = once('\tif o.cancelled != nil && o.cancelled() { // Q116', '\tif false { // Q116', s)
 elif xf == 'noenv':
     s = once('p := os.Getenv("NOWHERE_OD_CANCEL")', 'p := ""', s)
 elif xf == 'plain':

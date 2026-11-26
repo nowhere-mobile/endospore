@@ -52,7 +52,7 @@ IFS= read -r -d '' P_TAP <<'EOF'
         final java.util.concurrent.atomic.AtomicBoolean tapChecking = new java.util.concurrent.atomic.AtomicBoolean();
         final Runnable doTapCheck = () -> {
             if (!tapChecking.compareAndSet(false, true)) return; // a second tap joins the wait already running
-            runOnUiThread(() -> StatusLine.busy(swMsg, "Checking…"));
+            runOnUiThread(() -> { swCheckIcon.setVisibility(View.GONE); StatusLine.busy(swMsg, "Checking…"); });
             new Thread(() -> {
                 try {
                     final OtaCheckWait.Versions before = OtaCheckWait.parse(daemonCmd("OTA-VERSIONS"));
@@ -71,12 +71,15 @@ IFS= read -r -d '' P_TAP <<'EOF'
                             final String[] rp = otaStatusAndProg();
                             final String head = rp[0].isEmpty() ? "" : rp[0].split(" ", 2)[0];
                             runOnUiThread(() -> {
+                                swCheckIcon.setVisibility(View.GONE);
                                 renderOtaStatus(rp[0], rp[1], rp[2], swMsg, check, install, otaBar, otaBelow);
                                 // the check this tap started failed: the cache's "Up to date" is not an answer to it
                                 if (OtaCheckWait.replaceUpToDate(d, head)) StatusLine.error(swMsg, "Couldn't check for updates — is Wi-Fi on?");
+                                else swTick.accept(head);
                             });
                         } else {
                             runOnUiThread(() -> {
+                                swCheckIcon.setVisibility(View.GONE);
                                 swMsg.setTextColor(MUTED);
                                 swMsg.setText("The update service is slow to answer — it keeps trying in the background. Tap Check to ask again.");
                                 otaBelow.setVisibility(View.GONE);

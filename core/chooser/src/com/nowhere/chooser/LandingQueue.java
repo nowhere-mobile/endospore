@@ -65,10 +65,13 @@ final class LandingQueue {
         LandingQueue.class.notifyAll();
     }
 
-    /** The card of sweep {@code id} is on screen (its onCreate). Kept by id; counts only for the decided card. */
+    /** The card of sweep {@code id} is on screen (its onCreate). Kept by id; counts only for the decided card. A card
+     *  reopened from the progress notification after it closed is up again (NWP-20261211-20): its gone report goes, so
+     *  a notice folds into it and the Play card waits for its next close. */
     static synchronized void cardShown(long id) {
         if (id == 0) return;
         SHOWN.add(id);
+        GONE.remove(id);
         LandingQueue.class.notifyAll();
     }
 

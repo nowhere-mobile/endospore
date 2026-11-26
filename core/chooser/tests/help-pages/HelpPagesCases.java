@@ -36,10 +36,11 @@ public final class HelpPagesCases {
 
     /** NWP-20261126-03 (decision 2026-11-03): Store settings moved from Gate settings to Owner settings, so its
      *  sentence is part of Owner settings' Lock screen clock step (page 2 keeps 6 steps). NWP-20261130-14 (decision
-     *  2026-11-06): Backup moved the same way, into the same step. */
+     *  2026-11-06): Backup moved the same way, into the same step. NWP-20261211-14 (decision 2026-11-20): each row
+     *  names its Owner settings group. */
     static final String WANT_OWNER_STORE =
-            "Lock screen clock: show a dim clock while the phone is resting. Store settings: choose where profiles "
-                    + "are saved. Backup: choose how often.";
+            "The gate › Lock screen clock: show a dim clock while the phone rests. Your data › Store settings and "
+                    + "Backup: where profiles are saved, and how often.";
 
     /** B4: a body says what a feature does and how to use it, never what it protects. Titles are exempt. */
     static final String[] B4_WORDS = {

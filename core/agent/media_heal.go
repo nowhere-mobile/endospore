@@ -144,7 +144,13 @@ var healFreeBytes = func(dest string) (int64, error) {
 // and panics on failure, which healFetchOrdered recovers per chunk (so per file here, per APK set in
 // restoreAppCode).
 var healFetchChunk = func(base string, key []byte, version int, h string) ([]byte, error) {
-	return unpackChunk(unseal(key, getChunk(base, h)), version)
+	return healFetchChunkIn(chunkCacheDir, base, key, version, h)
+}
+
+// healFetchChunkIn is healFetchChunk through an explicit chunk cache (NWP-20261214-01: the login daemon's app prefetch
+// keeps its own resume cache, and must not set the process-global chunkCacheDir to get it); a seam for tests.
+var healFetchChunkIn = func(cacheDir, base string, key []byte, version int, h string) ([]byte, error) {
+	return unpackChunk(unseal(key, getChunkIn(cacheDir, base, h)), version)
 }
 
 type healResult struct {
@@ -321,6 +327,7 @@ func healPkgOf(rel string) string {
 // order, a size check, the recorded mode and mtime, the directory's MCS level, then an atomic rename. A
 // failure removes the temporary file, so a short or corrupt copy can never be sealed over the stored one.
 func healFile(base string, key []byte, version int, d deferredFile, dest, target string, until time.Time, progress func(int64)) (err error) {
+	restoreOwnInvalidate() // NWP-20261122-21: a healed file is root's until roamd's reown, so it must run in full
 	dir := filepath.Dir(target)
 	ctx := map[string]string{}
 	if err := healMkdirs(dest, dir, ctx); err != nil {
@@ -395,6 +402,15 @@ func healFile(base string, key []byte, version int, d deferredFile, dest, target
 // hard) is recovered in its own goroutine and becomes this file's error; the rest of the window is stopped.
 // NWP-20261011-01: also the fetch of an on-demand app's APK set (restoreAppCode), which used to be serial.
 func healFetchOrdered(base string, key []byte, version int, chunks []string, write func([]byte) error) error {
+	return healFetchOrderedWith(base, key, version, chunks, func(h string) ([]byte, error) {
+		return healFetchChunk(base, key, version, h)
+	}, write)
+}
+
+// healFetchOrderedWith is healFetchOrdered with the chunk fetch named by the caller (NWP-20261214-01: restoreAppSet
+// picks the seam for its cache). Both goroutines start through goSafe; the per-chunk one still recovers a fetch panic
+// into its result, so the reader always gets one result per dispatched chunk.
+func healFetchOrderedWith(base string, key []byte, version int, chunks []string, fetch func(h string) ([]byte, error), write func([]byte) error) error {
 	type result struct {
 		b   []byte
 		err error
@@ -407,14 +423,14 @@ func healFetchOrdered(base string, key []byte, version int, chunks []string, wri
 	sem := make(chan struct{}, downloadWorkers())
 	done := make(chan struct{})
 	defer close(done)
-	go func() {
+	goSafe("heal-fetch-dispatch", func() {
 		for i, h := range chunks {
 			select {
 			case sem <- struct{}{}:
 			case <-done:
 				return
 			}
-			go func(i int, h string) {
+			goSafe("heal-fetch-chunk", func() {
 				var r result
 				func() {
 					defer func() {
@@ -422,16 +438,16 @@ func healFetchOrdered(base string, key []byte, version int, chunks []string, wri
 							r = result{err: recoveredErr(fmt.Sprintf("chunk %d/%d", i+1, n), p)} // keeps the chain (NWP-20261013-05)
 						}
 					}()
-					b, e := healFetchChunk(base, key, version, h)
+					b, e := fetch(h)
 					if e != nil {
 						e = fmt.Errorf("chunk %d/%d: %w", i+1, n, e)
 					}
 					r = result{b: b, err: e}
 				}()
 				futures[i] <- r // buffered: never blocks, even after the reader has stopped
-			}(i, h)
+			})
 		}
-	}()
+	})
 	for i := 0; i < n; i++ {
 		r := <-futures[i]
 		<-sem

@@ -41,7 +41,7 @@ mut "M3 the repair drops the mine records" bindings_repair.go 'bindingsMarks\{re
 mut "M4 the CLEAN arm writes anyway" bindings_repair.go '(if !st\.flawed \{ // absent, or clean \(rebuilt or not\)\n)(\t+)(return "OK CLEAN\\n")' '\1\2writeBindingsMarked(st.lines, nil, marksAfter(st))\n\2\3'
 mut "M5 SET-SIM-MINE accepted while flawed" bindings_repair.go '(func setSimMine.*?)if st\.flawed \{' '\1if false {'
 mut "M6 GET-BINDINGS omits REBUILT" bindings_repair.go '(func bindingsMarksReply.*?)if st\.rebuilt \{' '\1if false {'
-mut "M7 ownerModeCmd lacks REPAIR-BINDINGS" owner_key.go '"REPAIR-BINDINGS", "SET-SIM-MINE":' '"SET-SIM-MINE":'
+mut "M7 ownerModeCmd lacks REPAIR-BINDINGS" owner_key.go '"REPAIR-BINDINGS", "SET-SIM-MINE", "SET-SIM-RELAY":' '"SET-SIM-MINE", "SET-SIM-RELAY":'
 mut "M8 the TryLock set lacks SET-SIM-MINE" main.go 'name == "REPAIR-BINDINGS" \|\| name == "SET-SIM-MINE" \|\| name == "DELETE-BINDING" \|\|' 'name == "REPAIR-BINDINGS" || name == "DELETE-BINDING" ||'
 mut "M9 SET-SIM-MINE strips a trailing CR before validating" main.go 'iccid, flag := strings\.TrimSuffix\(ei, "\\n"\), strings\.TrimSuffix\(ef, "\\n"\)' 'iccid, flag := strings.TrimRight(ei, "\\r\\n"), strings.TrimRight(ef, "\\r\\n")'
 [ "$fails" -eq 0 ] && echo "== all mutations convicted" || { echo "== $fails mutation(s) not convicted"; exit 1; }

@@ -13,7 +13,12 @@
 # (flags: and other appop lines stay byte for byte); C9 the line round trip; C10-C13 usageOff() on a fake phone: an
 # install and its restore landing between the screen read and the switch, the live grant and the next capture.
 # Pins on ProfileActivity (comments stripped, literals kept, whitespace removed before matching):
-#   P1 showSecurity adds the row (label CarriedAccess.ROW_LABEL, action showCarriedAccess) only under `!throwaway`;
+#   P1 (Superseded by NWP-20261122-22: "showSettings adds the row (label CarriedAccess.ROW_LABEL, action
+#      showCarriedAccess) only under SettingsRows.carriedAccess, which is !throwaway" -- Settings no longer draws the
+#      row and SettingsRows.carriedAccess is gone.) showSettings names neither CarriedAccess.ROW_LABEL nor
+#      showCarriedAccess; the one door is the Apps tab's "⋯" › App access: showCarriedAccess() is called exactly twice,
+#      both in showAppAccess, which offers it on appAccessCarried(), and appAccessCarried is the not-a-throwaway rule
+#      the row had (!("LOCAL".equals(sessionType) && !offlineSession));
 #   P2 showCarriedAccess presents at once (LOADING, then finishMenuScreen, outside every lambda, then
 #      `screen = shownView`, then the read on CARRIED_ACCESS) and fills only while `shownView == screen`, with no
 #      menuScreen/finishMenuScreen/setContentView inside a runOnUiThread;
@@ -157,17 +162,27 @@ def check(pa):
 
     # P1
     fl = []
-    body = method(code, 'showSecurity')
-    if body is None: fl.append('showSecurity not found')
+    body = method(code, 'showSettings')
+    if body is None: fl.append('showSettings not found')
     else:
-        spans = ifs(body)
-        for tok in ('labels.add(CarriedAccess.ROW_LABEL)', 'actions.add(()->showCarriedAccess())'):
-            hits = [mm.start() for mm in re.finditer(r'\s*'.join(map(re.escape, tok)), body)]
-            if len(hits) != 1: fl.append('%s appears %d times, want 1' % (tok, len(hits))); continue
-            g = innermost(spans, hits[0])
-            if g is None: fl.append('%s is unconditional, want if (!throwaway)' % tok)
-            elif g[0] != '!throwaway': fl.append('%s is under if (%s), want if (!throwaway)' % (tok, g[0]))
-    res['P1 the Security row is added only under !throwaway'] = fl
+        nb = norm(body)
+        for tok in ('CarriedAccess.ROW_LABEL', 'showCarriedAccess('):
+            if tok in nb: fl.append('showSettings names %s: Settings draws the carried-access row again' % tok)
+    aa = method(code, 'showAppAccess')
+    if aa is None: fl.append('showAppAccess not found')
+    else:
+        na = norm(aa)
+        if 'AppsMenu.access(CarriedAccess.ROW_LABEL,appAccessCarried(),' not in na:
+            fl.append('showAppAccess does not offer the screen on appAccessCarried()')
+        calls = len(re.findall(r'\bshowCarriedAccess\s*\(\s*\)\s*;', code))
+        inaa = na.count('showCarriedAccess();')
+        if calls != 2 or inaa != 2:
+            fl.append('showCarriedAccess() is called %d times, %d of them in showAppAccess; want 2, both there' % (calls, inaa))
+    rule = method(code, 'appAccessCarried')
+    if rule is None: fl.append('appAccessCarried not found')
+    elif norm(rule) != 'return!("LOCAL".equals(sessionType)&&!offlineSession);':
+        fl.append('appAccessCarried is %s, want the not-a-throwaway rule' % norm(rule))
+    res['P1 Settings draws no carried-access row; App access is its one door, never for a throwaway'] = fl
 
     # P2
     fl = []
@@ -178,9 +193,9 @@ def check(pa):
         ex = spans_of(nb, 'CARRIED_ACCESS.execute(')
         ui = spans_of(nb, 'runOnUiThread(')
         lam = ex + ui
-        fms = [m.start() for m in re.finditer(re.escape('finishMenuScreen(ll,this::showSecurity)'), nb)]
+        fms = [m.start() for m in re.finditer(re.escape('finishMenuScreen(ll,this::backToApps)'), nb)]
         if len(ex) != 1: fl.append('CARRIED_ACCESS.execute( appears %d times, want 1' % len(ex))
-        if len(fms) != 1: fl.append('finishMenuScreen(ll, this::showSecurity) appears %d times, want 1' % len(fms))
+        if len(fms) != 1: fl.append('finishMenuScreen(ll, this::backToApps) appears %d times, want 1' % len(fms))
         if len(ex) == 1 and len(fms) == 1:
             f, x = fms[0], ex[0]
             if inside(lam, f): fl.append('(a) finishMenuScreen is inside a lambda: the screen waits for the read')
@@ -345,8 +360,13 @@ mut() { # mut <label> <kind: ca|pa> <convicting assertion> <perl-expr>
   esac
 }
 fails=0
-mut "M1 the row shown for a throwaway" pa "pin: P1" \
-  's/if \(!throwaway\) \{ (labels\.add\(CarriedAccess\.ROW_LABEL\); actions\.add\(\(\) -> showCarriedAccess\(\)\);) \}/$1/' \
+# (Superseded by NWP-20261122-22: M1 was "the row shown for a throwaway", dropping SettingsRows.carriedAccess from
+# showSettings' row; that row and the rule are gone. M1 and M1b now break the door that replaced it.)
+mut "M1 the row drawn on Settings again" pa "pin: P1" \
+  's/(\n        \/\/ Delete: a deliberate, separate destructive action)/\n        sectionCard(ll, null, new String[]{CarriedAccess.ROW_LABEL}, new Runnable[]{() -> showCarriedAccess()}, false);$1/' \
+  || fails=$((fails+1))
+mut "M1b App access offers the screen to a throwaway" pa "pin: P1" \
+  's/(private boolean appAccessCarried\(\) \{\n\s*)return [^;]*;/${1}return true;/' \
   || fails=$((fails+1))
 mut "M2 framework entries listed" ca "C1" \
   's/\n\s*if \(FRAMEWORK_PKG\.equals\(p\)\) continue;//' || fails=$((fails+1))
@@ -367,7 +387,7 @@ mut "M8 a late read fills any screen" pa "pin: P2" \
   's/\n\s*if \(shownView != screen\) return;\n\s*a11yBody\.removeAllViews\(\);/\n                a11yBody.removeAllViews();/' \
   || fails=$((fails+1))
 mut "M9 the screen presented only after the read" pa "pin: P2" \
-  's/\n        finishMenuScreen\(ll, this::showSecurity\);(.*?if \(shownView != screen\) return;\n)/$1                finishMenuScreen(ll, this::showSecurity);\n/s' \
+  's/\n        finishMenuScreen\(ll, this::backToApps\);(.*?if \(shownView != screen\) return;\n)/$1                finishMenuScreen(ll, this::backToApps);\n/s' \
   || fails=$((fails+1))
 mut "M10 a placeholder row only edits nowhere-perms" pa "pin: P7" \
   's/carriedRow\(r\[1\], r\[2\], "usage", \(\) -> carriedUsageOff\(r\[0\]\)\)/r[2] == null ? carriedRow(r[1], null, "usage", () -> carriedUsageOff(r[0])) : carriedRow(r[1], r[2], "usage-carried", () -> carriedUsageForget(r[0]))/' \
@@ -380,6 +400,10 @@ mut "M12 anyComponent applies the display filter" ca "C6" \
   || fails=$((fails+1))
 mut "M13 the off checks the uid before it forgets the line" ca "C13" \
   's/boolean forgot = ops\.forget\(\);\n(\s*)int uid = ops\.uid\(\);\n\s*if \(uid < 0\) return forgot;/int uid = ops.uid();\n$1if (uid < 0) return ops.forget();\n$1boolean forgot = ops.forget();/' \
+  || fails=$((fails+1))
+# NWP-20261122-22: the screen's one door is Apps › "⋯" › App access, so Back lands on the Apps tab, not Settings.
+mut "M14 Back lands on Settings" pa "pin: P2" \
+  's/finishMenuScreen\(ll, this::backToApps\);(\n\s*final android\.view\.View screen = shownView;)/finishMenuScreen(ll, this::showSecurity);$1/' \
   || fails=$((fails+1))
 if [ "$fails" -ne 0 ]; then echo "FAILED: $fails mutant(s) not convicted"; exit 1; fi
 echo "PASS: every mutant convicted"

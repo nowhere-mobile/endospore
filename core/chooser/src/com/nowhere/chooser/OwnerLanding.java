@@ -2,7 +2,7 @@ package com.nowhere.chooser;
 
 /** NWP-20261129-12: whether an owner action's late answer, or a confirm dialog left open, may still act (pure, java.lang only).
  *  Slice D's rule (ChooserActivity.onPause, NWP-20261001-02) ends owner mode on a screen-off: it drops ownerSessionPass
- *  and shows the gate. "Back to gate" does the same. An action that started in owner mode and is answered after that
+ *  and shows the gate. The owner home's "Gate" back does the same. An action that started in owner mode and is answered after that
  *  must open nothing, because every owner screen leads back to the owner menu, which asks no passphrase. buildReportScreen
  *  guards its callbacks for the same reason (NWP-20260819-01).
  *

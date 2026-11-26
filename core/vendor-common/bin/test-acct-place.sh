@@ -19,6 +19,11 @@
 # removed as on any agent failure. Any other agent failure still returns 0. Both cases run under every shell found,
 # and each status mutant must fail its named case under every shell.
 #
+# NWP-20261122-21: the agent restore is acct_fetch (a fresh hold, the agent's status), which lane S runs beside the
+# vault; acct_restore UID STATUS then voids the marks and checks the hold by that status without restoring again. The
+# cases run acct_fetch alone and acct_restore with each status, under every shell found; a mutant of the new branch must
+# fail its named case under every shell.
+#
 #   bash test-acct-place.sh            # the cases
 #   bash test-acct-place.sh --mutate   # ... plus mutations that must each CONVICT the suite
 #
@@ -49,7 +54,7 @@ done
 
 # --- extraction: the functions, by name --------------------------------------------------------------------
 FUNCS=""
-for fn in pw qn acct_mark_file acct_mark_hashes acct_restore acct_reload; do
+for fn in pw qn acct_mark_file acct_mark_hashes acct_fetch acct_restore acct_reload; do
   body=$(sed -n "/^$fn() {\$/,/^}\$/p" "$SUT")
   case "$body" in
     "$fn() {"*) FUNCS="$FUNCS$body"$'\n' ;;
@@ -59,7 +64,7 @@ done
 REWRITTEN=$(printf '%s\n' "$FUNCS" \
   | sed -e 's#/data/nowhere/#$T/nowhere/#g' -e 's#/data/system_ce/#$T/system_ce/#g' -e 's#/data/system_de/#$T/system_de/#g')
 changed=$(diff <(printf '%s\n' "$FUNCS") <(printf '%s\n' "$REWRITTEN") | grep -c '^>')
-WANT=${ACCT_WANT:-13}   # a mutant that deletes path-bearing lines passes its own count
+WANT=${ACCT_WANT:-14}   # a mutant that deletes path-bearing lines passes its own count
 [ "$changed" = "$WANT" ] || { echo "EXTRACTION FAILED -- path rewrite changed $changed lines, want $WANT ($SUT)" >&2; exit 2; }
 [ ! -e /system/bin/nowhere_db_fix ] || { echo "refusing to run: /system/bin/nowhere_db_fix exists on this host" >&2; exit 2; }
 
@@ -198,6 +203,31 @@ for RSH in "${SHELLS[@]}"; do
 done
 RSH=bash
 
+echo "== NWP-20261122-21: acct_fetch, and acct_restore with lane S's status, in every shell =="
+# acct_fetch replaces a stale hold with a fresh one, runs the agent restore into it and returns the agent's status.
+# acct_restore UID STATUS never runs the agent: it checks the hold lane S fetched, by STATUS, exactly as it checks its own.
+LANE_CE='mkdir -p '"$HOLD"'/ce; printf NEWCE > '"$HOLD"'/ce/accounts_ce.db'
+SEEDMARKS='mkdir -p "$T/user/10/com.nowhere.chooser/files"; printf "h1\nh2\n" > $T/user/10/com.nowhere.chooser/files/nowhere-acct-marks'
+for RSH in "${SHELLS[@]}"; do
+  t="[$(basename "$RSH")]"
+  run net "$CE" 'mkdir -p '"$HOLD"'; printf OLD > '"$HOLD"'/stale' 'acct_fetch 10; echo "rc=$?"; [ -e '"$HOLD"'/stale ] && echo stale=left || echo stale=gone; [ -f '"$HOLD"'/ce/accounts_ce.db ] && echo ce=yes'
+  case "$(out)" in *rc=5*stale=gone*ce=yes*) ok "$t acct_fetch: a fresh hold, the agent's status returned" ;; *) no "$t acct_fetch: a fresh hold, the agent's status returned -- $(out)" ;; esac; done_
+
+  run fail "" "$LANE_CE" 'acct_restore 10 0; echo "rc=$?"; ls '"$HOLD"'/ce'
+  case "$(out)" in *rc=0*accounts_ce.db*) ok "$t lane S status 0: the fetched hold is kept, no agent run" ;; *) no "$t lane S status 0: the fetched hold is kept, no agent run -- $(out)" ;; esac
+  case "$(log)" in *"staged (hold) ce=yes de=no"*) ok "$t lane S status 0: the staged line" ;; *) no "$t lane S status 0: the staged line -- $(log)" ;; esac; done_
+
+  run ok "" "$LANE_CE" 'acct_restore 10 5; echo "rc=$?"; [ -e '"$HOLD"' ] && echo hold=left || echo hold=gone'
+  case "$(out)" in *rc=5*hold=gone*) ok "$t lane S status 5: the hold goes and acct_restore returns 5" ;; *) no "$t lane S status 5: the hold goes and acct_restore returns 5 -- $(out)" ;; esac; done_
+
+  run ok "" "$LANE_CE" 'acct_restore 10 1; echo "rc=$?"; [ -e '"$HOLD"' ] && echo hold=left || echo hold=gone'
+  case "$(out)" in *rc=0*hold=gone*) ok "$t lane S status 1: the hold goes and acct_restore returns 0" ;; *) no "$t lane S status 1: the hold goes and acct_restore returns 0 -- $(out)" ;; esac; done_
+
+  run ok "" "$LANE_CE; $SEEDMARKS" 'acct_restore 10 0'
+  [ ! -e "$TT/user/10/com.nowhere.chooser/files/nowhere-acct-marks" ] && ok "$t lane S status 0: the marks are still voided" || no "$t lane S status 0: the marks file survived"; done_
+done
+RSH=bash
+
 echo "== NWP-20261104-05: acct_restore voids an earlier session's account marks, in every shell =="
 MARKS='$T/user/10/com.nowhere.chooser/files/nowhere-acct-marks'
 SEEDMARKS='mkdir -p "$T/user/10/com.nowhere.chooser/files"; printf "h1\nh2\n" > '"$MARKS"
@@ -234,13 +264,13 @@ if [ "$MUTATE" = yes ]; then
   mutate(){
     if ! sed "$2" "$SUT" > "$M/m.sh" 2>"$M/err"; then no "MUTATION BROKEN (sed): $1"; return; fi
     if cmp -s "$SUT" "$M/m.sh"; then no "MUTATION INERT: $1"; return; fi
-    local o; o=$(ACCT_WANT="${3:-13}" bash "$0" "$M/m.sh" 2>&1); local rc=$?
+    local o; o=$(ACCT_WANT="${3:-14}" bash "$0" "$M/m.sh" 2>&1); local rc=$?
     if [ "$rc" = 0 ]; then no "NOT CONVICTED: $1 -- suite passes on broken code"
     elif [ "$rc" = 2 ]; then no "MUTATION BROKE EXTRACTION: $1 -- $o"
     else ok "convicted: $1 (case: $(printf '%s\n' "$o" | grep -m1 FAIL | sed 's/^ *FAIL  //'))"; fi
   }
   mutate "the stale -wal/-shm rm is dropped (CE and DE)" \
-         '/^    rm -f "\/data\/system_\(ce\|de\)\/\$uid\/accounts_\(ce\|de\)\.db-wal"/d' 11
+         '/^    rm -f "\/data\/system_\(ce\|de\)\/\$uid\/accounts_\(ce\|de\)\.db-wal"/d' 12
   mutate "reload-user runs before the copy (the detach-user line becomes a reload-user)" \
          's#^  cmd account detach-user "\$uid"#  cmd account reload-user "$uid"#'
   mutate "the final hold rm is dropped" \
@@ -272,7 +302,7 @@ if [ "$MUTATE" = yes ]; then
     local o sh t
     if ! sed "$2" "$SUT" > "$M/m.sh" 2>"$M/err"; then no "MUTATION BROKEN (sed): $1"; return; fi
     if cmp -s "$SUT" "$M/m.sh"; then no "MUTATION INERT: $1"; return; fi
-    o=$(ACCT_WANT="${3:-13}" bash "$0" "$M/m.sh" 2>&1)
+    o=$(ACCT_WANT="${3:-14}" bash "$0" "$M/m.sh" 2>&1)
     case "$o" in *"EXTRACTION FAILED"*) no "MUTATION BROKE EXTRACTION: $1"; return ;; esac
     for sh in "${SHELLS[@]}"; do
       t="[$(basename "$sh")]"
@@ -280,26 +310,37 @@ if [ "$MUTATE" = yes ]; then
     done
   }
   mutate_all "the whole-copy check is deleted (P1 leaves the torn db)" \
-         '/^    for _acf in "\$hold"\/ce\/accounts_ce\.db\*; do$/,/^    done$/d' 11
+         '/^    for _acf in "\$hold"\/ce\/accounts_ce\.db\*; do$/,/^    done$/d' 12
   mutate_all "the rm -f of the torn files is deleted (P1 leaves the torn db)" \
-         '/^      rm -f "\/data\/system_ce\/\$uid\/"accounts_ce\.db\* 2>>"\$LOG"$/d' 12
+         '/^      rm -f "\/data\/system_ce\/\$uid\/"accounts_ce\.db\* 2>>"\$LOG"$/d' 13
   mutate_all "the -wal leg is removed (P2 leaves the torn -wal)" \
          's#^    for _acf in "\$hold"/ce/accounts_ce\.db\*; do$#    for _acf in "$hold"/ce/accounts_ce.db; do#'
   mutate_all "the size comparison is inverted (P3 removes a whole db)" \
          's#\[ "\$_acs" = "\$(stat#[ "$_acs" != "$(stat#'
-  # The void moved after the agent restore: it must fail the failing-agent case under EVERY shell found.
-  sed '/^  if mf=\$(acct_mark_file "\$uid")/,/^  fi$/{H;d};/NOWHERE_PHASE=accounts "\$AGENT" restore s3/G' "$SUT" > "$M/m.sh"
+  # The void moved after the agent restore: it must fail the ordering case under EVERY shell found. (NWP-20261122-21: the
+  # agent restore is acct_fetch, called from acct_restore's fetch line, so the void block moves after that line.)
+  sed '/^  if mf=\$(acct_mark_file "\$uid") && \[ -f "\$mf" \]; then$/,/^  fi$/{H;d};/^  if \[ "\$#" -ge 2 \]; then _arc=\$2; else acct_fetch "\$uid"; _arc=\$?; fi$/G' "$SUT" > "$M/m.sh"
   if cmp -s "$SUT" "$M/m.sh"; then no "MUTATION INERT: the void moved after the agent restore"
   else
     o=$(bash "$0" "$M/m.sh" 2>&1)
     for sh in "${SHELLS[@]}"; do
       t="[$(basename "$sh")]"
       case "$o" in
-        *"  FAIL  $t the agent fails: the marks file survived"*) ok "convicted under $t: the void moved after the agent restore" ;;
+        *"  FAIL  $t the marks file was still there when the agent restore ran"*) ok "convicted under $t: the void moved after the agent restore" ;;
         *) no "NOT CONVICTED under $t: the void moved after the agent restore" ;;
       esac
     done
   fi
+  # NWP-20261122-21: lane S's status ignored -- acct_restore fetches again. The status-0 case runs a failing agent stub.
+  mutate_case "acct_restore ignores lane S's status and fetches again" \
+         's#^  if \[ "\$\#" -ge 2 \]; then _arc=\$2; else acct_fetch "\$uid"; _arc=\$?; fi$#  acct_fetch "$uid"; _arc=$?#' \
+         "lane S status 0: the fetched hold is kept, no agent run"
+  mutate_case "lane S's status is read as success" \
+         's#^  if \[ "\$\#" -ge 2 \]; then _arc=\$2; else#  if [ "$\#" -ge 2 ]; then _arc=0; else#' \
+         "lane S status 5: the hold goes and acct_restore returns 5"
+  mutate_case "acct_fetch keeps a stale hold" \
+         's#^  rm -rf "\$hold"; mkdir -p "\$hold" 2>>"\$LOG"$#  mkdir -p "$hold" 2>>"$LOG"#' \
+         "acct_fetch: a fresh hold, the agent's status returned"
   rm -rf "$M"
 fi
 

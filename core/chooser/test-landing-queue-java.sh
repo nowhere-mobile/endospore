@@ -14,7 +14,9 @@
 # CARD; C4 a card whose sweep is done holds place() until it is gone, then ALONE; C5 a gone card is ALONE; C6 a card
 # never shown frees awaitGone after showMs; C6b a shown card holds it past showMs; C7 the first decision wins; C8 a
 # report for another id is ignored; C9 the lines keep their order; C10 each skip time is taken once; C11 and C12 a
-# shown or gone report that comes before the decision counts; C13 the decision releases a waiting place().
+# shown or gone report that comes before the decision counts; C13 the decision releases a waiting place(); C14
+# (NWP-20261211-20) a card shown, gone and shown again (reopened from the progress notification) is up again: place()
+# is CARD for an open sweep and awaitGone holds until its second gone.
 # WHAT IS PINNED BY ANCHOR (the chooser cannot be compiled off the build host; comments are stripped first):
 #   N1 LastSaveNoticeActivity.check and SkipNoticeActivity.check each ask LandingQueue.place once, after the stamp write
 #      (last save) or the parse's NONE return (skip notice), and start their own card only after the CARD arm, which
@@ -37,7 +39,7 @@
 # ⚠ IT FAILS WHEN THERE IS NO JAVAC, IT NEVER SKIPS. javac comes from PATH, else from the build host's JDK below.
 #
 #   bash test-landing-queue-java.sh            # the cases and the pins
-#   bash test-landing-queue-java.sh --mutate   # ... plus mutants M1-M16 that must each CONVICT the suite
+#   bash test-landing-queue-java.sh --mutate   # ... plus mutants M1-M17 that must each CONVICT the suite
 set -uo pipefail
 
 MUTATE=no
@@ -286,7 +288,7 @@ PY
 }
 
 fails=0
-if cases "$Q"; then echo "PASS cases C1-C13"; else echo "FAIL cases"; fails=$((fails + 1)); fi
+if cases "$Q"; then echo "PASS cases C1-C14"; else echo "FAIL cases"; fails=$((fails + 1)); fi
 pin N1 "$LS" || fails=$((fails + 1))
 pin N1 "$SK" || fails=$((fails + 1))
 pin N2 "$LS" || fails=$((fails + 1))
@@ -348,6 +350,8 @@ elif mid == 'M14':
             app.startActivity(new Intent(app, SkipNoticeActivity.class)''')
 elif mid == 'M15':
     t = rep(s, '        f.addAction(ACTION_NOTICE);\n', '')
+elif mid == 'M17':
+    t = rep(s, '        SHOWN.add(id);\n        GONE.remove(id);\n', '        SHOWN.add(id);\n')
 elif mid == 'M16':
     t = rep(s, '        long[] skipShown = LandingQueue.takeSkipTimes();\n        java.util.List<String> notices = LandingQueue.lines();\n',
             '        java.util.List<String> notices = LandingQueue.lines();\n        long[] skipShown = LandingQueue.takeSkipTimes();\n')
@@ -392,6 +396,7 @@ convict M13 cases "$Q" "a gone report before the decision is dropped (C12)"
 convict M14 N1 "$SK" "the CARD arm falls through to the alone card (N1)"
 convict M15 N4 "$LA" "ACTION_NOTICE not registered (N4)"
 convict M16 N4 "$LA" "sync() takes the skip times after it reads the lines (N4)"
+convict M17 cases "$Q" "cardShown keeps the gone report: a reopened card is not up (C14)"
 
 if [ "$MFAILS" -ne 0 ]; then echo "FAIL: $MFAILS mutant check(s) failed"; exit 1; fi
-echo "OK: all 16 mutants convicted"
+echo "OK: all 17 mutants convicted"

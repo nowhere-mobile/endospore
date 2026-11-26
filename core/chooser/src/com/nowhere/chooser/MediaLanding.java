@@ -7,12 +7,13 @@ package com.nowhere.chooser;
  * Decision (docs/product-decisions.md), 2026-11-02 "user media restored after the gate needs no regroup and no
  * re-upload, ... says so on the landing line only for a large set, ...", O3: the landing line mentions media only for a
  * large set, over 200 files or 50 MB; a smaller set shows only the notification (S6a). MediaLandingNoticeActivity.check
- * reads the set from mediad's RESTORING line and puts {@link #IN_CARD} in the Auto sweep's card when one is open, else
- * shows {@link #ALONE} in a one-line card of its own. Both close with {@link LandingLine#GOT_IT}.
+ * reads the set from mediad's RESTORING line and shows the {@link #ROW_LABEL} row in the Auto sweep's card when one is
+ * open, else shows {@link #ALONE} in a one-line card of its own. Both close with {@link LandingLine#GOT_IT}.
  *
- * ⚠ THE WORDS ARE DRAFTS. §6 gives only an example of the merged words, and h50 #5's line has since become the
- * checklist card (2026-11-03, option D), so neither sentence nor its place is decided verbatim. Chester approved the
- * words in advance on 2026-11-15; he reviews the mockup in 0.5.58 and corrects the words on the handset (O3).
+ * The card's row is decided: frame P2-Row, approved by Chester 2026-11-20 (NWP-20261211-20): the last row of the
+ * card's app list, after a thin divider, a picture icon in the accent, {@link #ROW_LABEL} and {@link #ROW_STATE}. The
+ * alone card's sentence is still a draft from §6's example: Chester approved it in advance on 2026-11-15 and corrects
+ * it on the handset (O3).
  *
  * Inferences this slice makes: 50 MB is {@link #BYTES_OVER} = 50 MiB, the unit the notification's humanBytes shows;
  * "over" is strictly greater, for files and for bytes; the set is the FIRST valid RESTORING line's total bytes and
@@ -22,9 +23,10 @@ package com.nowhere.chooser;
  * 1. An apps card that begins after the alone card was started gives two cards. The sentence is in the alone card
  *    only, because the alone arm does not set the record. Each card closes with Got it.
  * 2. A user who closes the apps card with Got it before the media decision, while its sweep still runs, does not see
- *    the sentence: the sweep is open, so it goes to a card that is gone. A missed line is the safe side.
- * 3. The record is process-static. A card recreated in a new chooser process does not show the sentence.
- * 4. The apps card closes LandingLine.CLOSE_AFTER_MS after its sweep ends; the sentence goes with it. The
+ *    the row then: the sweep is open, so it goes to a card that is gone. A tap on the sweep's progress notification
+ *    reopens the card (NWP-20261211-20), and the reopened card shows the row from the record.
+ * 3. The record is process-static. A card recreated in a new chooser process does not show the row.
+ * 4. The apps card closes LandingLine.CLOSE_AFTER_MS after its sweep ends; the row goes with it. The
  *    notification stays.
  * 5. A RESTORING line that first appears WAIT_MS or more after the switch-landing is not read, and a reply that
  *    arrives at or after that deadline is discarded ({@link #firstRestoring}). The notification still shows the
@@ -43,8 +45,10 @@ final class MediaLanding {
     /** The longest one GET-MEDIA-STATUS round trip may take; firstRestoring also bounds it by the time left. */
     static final long ASK_MS = 5000;
 
-    /** DRAFT (§6's example): the sentence in the Auto sweep's card. */
-    static final String IN_CARD = "Your photos and files are coming back too. Progress shows in your notifications.";
+    /** The media row in the Auto sweep's card: its label and its state. Approved frame P2-Row, Chester 2026-11-20
+     *  (NWP-20261211-20). */
+    static final String ROW_LABEL = "Photos & files";
+    static final String ROW_STATE = "in the background";
     /** DRAFT (§6's example): the one-line card when no Auto sweep card is open. */
     static final String ALONE = "Your photos and files are coming back in the background. You can use the phone now; progress shows in your notifications.";
 

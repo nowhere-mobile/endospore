@@ -15,9 +15,11 @@ import java.util.Set;
  * SEARCH. Chester, 2026-10-16: "your apps - can we add a filter on top? I've about 50 apps and getting harder to find
  * the app I am looking for". A field pinned above the list filters it as you type: every term typed must appear,
  * anywhere and in any order, in the app's label as the row shows it or in its package name, ignoring case and accents.
- * Text only, so a mode change never makes a row appear or vanish. While a search is active the kept rows cannot be
- * reordered: a move among the matches has no single meaning in the whole install order (DECIDED 2026-10-12), so the
- * handles hide and the line under the field says to clear the search.
+ * Text only, so a mode change never makes a row appear or vanish here. The keep-mode filter, AppsTab's, does
+ * (NWP-20261213-03): its chips show the rows of one mode, and a row switched to another mode leaves that filter's list
+ * at the next re-apply. While a search is active the kept rows cannot be reordered: a move among the matches has no
+ * single meaning in the whole install order (DECIDED 2026-10-12), so the handles hide and the line under the field says
+ * to clear the search.
  *
  * FOLDING is per character and locale-free: String.toLowerCase() with no locale folds 'I' to a dotless i on a Turkish
  * phone, and "instagram" no longer finds "Instagram". It runs after NFKD with the combining marks dropped, so an

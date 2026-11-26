@@ -1,8 +1,8 @@
 package com.nowhere.chooser;
 
 import android.app.Activity;
-import android.app.AlertDialog;
 import android.app.Application;
+import android.app.Dialog;
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
@@ -58,7 +58,7 @@ final class PrivateDnsWatch {
     private static Activity front;                // the resumed gate, or null
     private static boolean gateResumed;           // a ChooserActivity is resumed
     private static int currentUser = -1;          // the current user (ActivityManager), -1 unread
-    private static AlertDialog dialog;            // the showing gate dialog, or null
+    private static Dialog dialog;                 // the showing gate sheet, or null
     private static Method brokenMethod;
     private static boolean brokenLogged;
 
@@ -220,19 +220,21 @@ final class PrivateDnsWatch {
             return false;
         }
 
-        /** The decided dialog on the resumed gate. */
+        /** The decided prompt on the resumed gate, as a held design A sheet (NWP-20261211-22). */
         private boolean showGate(long token) {
             Activity a = front;
             if (a == null) return false;
             try {
-                dialog = new AlertDialog.Builder(a)
-                        .setTitle(PrivateDnsDowngrade.TITLE)
-                        .setMessage(PrivateDnsDowngrade.BODY)
-                        .setCancelable(false) // a choice is required; a back press must not loop the prompt
-                        .setPositiveButton(PrivateDnsDowngrade.CONTINUE, (d, w) -> gate.onContinue(token))
-                        .setNegativeButton(PrivateDnsDowngrade.STAY, (d, w) -> gate.onStay(token))
-                        .setOnDismissListener(d -> gate.onDismissed(token))
-                        .show();
+                // Held: a choice is required; a back press must not loop the prompt. Slot 0 is Stay private, slot 1
+                // Continue without encryption (PrivateDnsDowngrade.sheet).
+                Dialog d = SheetDialog.confirmHeld(a, PrivateDnsDowngrade.sheet(),
+                        new Runnable[] { () -> gate.onStay(token), () -> gate.onContinue(token) });
+                if (d == null) return false;
+                // A sheet button dismisses the sheet first and then runs its choice, and Dialog delivers onDismiss by a
+                // message on the main thread, after that tap returns: the choice reaches the Gate before
+                // onDismissed, as the plain dialog's buttons did.
+                d.setOnDismissListener(x -> gate.onDismissed(token));
+                dialog = d;
                 return true;
             } catch (Throwable t) {
                 dialog = null;
@@ -289,7 +291,7 @@ final class PrivateDnsWatch {
         @Override
         public void dismiss() {
             cancelSession();
-            AlertDialog d = dialog;
+            Dialog d = dialog;
             dialog = null;
             if (d == null) return;
             try {

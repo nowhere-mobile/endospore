@@ -49,7 +49,7 @@ PY
 mut "m1 the play set returns app" "TestSealWriterClass TestSealWriterTallyNamesTheChangedWriter" seal_writer.go \
   'return "play"' 'return "app"'
 mut "m2 a group hit counted as a miss" TestSealWriterTallyNamesTheChangedWriter incremental_seal.go \
-  'sc\.noteGroup\(key, gs\.start, gs\.end, true, true, regFiles\)\n' $'sc.noteGroup(key, gs.start, gs.end, true, true, regFiles)\n\t\t\t\tsc.noteWriterGroupMiss(g)\n'
+  'sc\.noteGroup\(key, gs\.start, gs\.end, true, true, regFiles, nil\)\n' $'sc.noteGroup(key, gs.start, gs.end, true, true, regFiles, nil)\n\t\t\t\tsc.noteWriterGroupMiss(g)\n'
 mut "m3 the since test dropped, every file counted" TestSealWriterTallyNamesTheChangedWriter seal_writer.go \
   'if sc\.writer\.since\.IsZero\(\) \|\| info\.ModTime\(\)\.Before\(sc\.writer\.since\) \{' 'if sc.writer.since.IsZero() {'
 mut "m4 the line prints the map keys, keyed by the package" TestSealWriterLineNamesNoPackage seal_writer.go \

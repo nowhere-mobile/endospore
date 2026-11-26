@@ -80,10 +80,10 @@ do_branch(){
     on { print }
     on && /^            }$/ { exit }'
 }
-# owner_menu <ChooserActivity.java>: buildOwnerMenu, to its closing brace (4 spaces and a brace)
+# owner_menu <ChooserActivity.java>: buildOwnerHome (NWP-20261211-14: the Owner settings home), to its closing brace (4 spaces and a brace)
 owner_menu(){
   nocomment "$1" | awk '
-    $0 == "    private View buildOwnerMenu() {" { on = 1 }
+    $0 == "    private View buildOwnerHome() {" { on = 1 }
     on { print }
     on && /^    }$/ { exit }'
 }
@@ -121,11 +121,11 @@ pins(){
   fi
   # P2 the Owner settings notice follows the gate-lock notice
   menu=$(owner_menu "$act")
-  n=$(grep -cF 'GateBiometricRemove.addNotice(this, ll, MUTED);' <<<"$menu")
-  a=$(lineof "$menu" 'GateLockToken.addNotice(this, ll, MUTED);')
-  b=$(lineof "$menu" 'GateBiometricRemove.addNotice(this, ll, MUTED);')
-  if [ "$n" = 1 ] && [ -n "$a" ] && [ -n "$b" ] && [ "$b" -gt "$a" ]; then echo "ok P2 buildOwnerMenu adds the biometric notice once, after the gate-lock notice"
-  else echo "no P2 buildOwnerMenu adds the biometric notice $n time(s), line ${b:-none} vs the gate-lock notice ${a:-none}"; fi
+  n=$(grep -cF 'GateBiometricRemove.addNotice(this, notes, MUTED);' <<<"$menu")
+  a=$(lineof "$menu" 'GateLockToken.addNotice(this, notes, MUTED);')
+  b=$(lineof "$menu" 'GateBiometricRemove.addNotice(this, notes, MUTED);')
+  if [ "$n" = 1 ] && [ -n "$a" ] && [ -n "$b" ] && [ "$b" -gt "$a" ]; then echo "ok P2 buildOwnerHome adds the biometric notice once, after the gate-lock notice"
+  else echo "no P2 buildOwnerHome adds the biometric notice $n time(s), line ${b:-none} vs the gate-lock notice ${a:-none}"; fi
   # P3 one call in the whole activity: gate start only (the return from System settings is not decided)
   code=$(nocomment "$act")
   n=$(grep -c 'GateBiometricRemove\.runAsync(' <<<"$code")
@@ -255,7 +255,7 @@ if [ "$MUTATE" = yes ] && [ "$rc" = 0 ] && [ "$prc" = 0 ]; then
     's/\n *GateBiometricRemove\.runAsync\(this, "start"\);//; s/(\n            android\.util\.Log\.w\("NowhereChooser", "clearAffiliationIds", t\);\n        \}\n)/$1        GateBiometricRemove.runAsync(this, "start");\n/'
   mutate act "P3 a second call on the return from System settings" \
     's/(\n *GateLockToken\.runAsync\(this, "rearm"\);)/$1 GateBiometricRemove.runAsync(this, "rearm");/'
-  mutate act "M7 (P2) the menu call dropped" 's/\n *GateBiometricRemove\.addNotice\(this, ll, MUTED\);[^\n]*//'
+  mutate act "M7 (P2) the menu call dropped" 's/\n *GateBiometricRemove\.addNotice\(this, notes, MUTED\);[^\n]*//'
   mutate manifest "M8 (P4) USE_BIOMETRIC_INTERNAL dropped" 's/\n *<uses-permission android:name="android\.permission\.USE_BIOMETRIC_INTERNAL"\/>//'
   mutate manifest "M8 (P4) MANAGE_FINGERPRINT dropped" 's/\n *<uses-permission android:name="android\.permission\.MANAGE_FINGERPRINT"\/>//'
   mutate manifest "M8 (P4) MANAGE_BIOMETRIC dropped" 's/\n *<uses-permission android:name="android\.permission\.MANAGE_BIOMETRIC"\/>//'

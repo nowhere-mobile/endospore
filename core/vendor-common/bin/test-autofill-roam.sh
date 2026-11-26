@@ -360,9 +360,9 @@ INVALID!"; do
   a=$(printf '%s\n' "$outarm" | grep -n '^    a11y_seal_capture "\$USERDIR" "\$uid"' | head -n 1 | cut -d: -f1)
   b=$(printf '%s\n' "$outarm" | grep -n '^    autofill_seal_capture "\$USERDIR" "\$uid"' | head -n 1 | cut -d: -f1)
   if [ "$n" = 1 ] && [ -n "$a" ] && [ -n "$b" ] && [ "$b" -gt "$a" ]; then ok "P1 out calls autofill_seal_capture once, after a11y_seal_capture"; else no "P1 out call missing, repeated or misplaced ($n)"; fi
-  n=$(printf '%s\n' "$grantarm" | grep -c '^    autofill_apply "\$uid"')
-  a=$(printf '%s\n' "$grantarm" | grep -n '^    a11y_apply "\$uid"' | head -n 1 | cut -d: -f1)
-  b=$(printf '%s\n' "$grantarm" | grep -n '^    autofill_apply "\$uid"' | head -n 1 | cut -d: -f1)
+  n=$(printf '%s\n' "$grantarm" | grep -c '^      autofill_apply "\$uid"')
+  a=$(printf '%s\n' "$grantarm" | grep -n '^      a11y_apply "\$uid"' | head -n 1 | cut -d: -f1)
+  b=$(printf '%s\n' "$grantarm" | grep -n '^      autofill_apply "\$uid"' | head -n 1 | cut -d: -f1)
   if [ "$n" = 1 ] && [ -n "$a" ] && [ -n "$b" ] && [ "$b" -gt "$a" ]; then ok "P2 grant calls autofill_apply once, after a11y_apply"; else no "P2 grant call missing, repeated or misplaced ($n)"; fi
   n=$(printf '%s\n' "$inarm" | grep -c '^    rm -f "\$STATE/.autofillapplied.\$uid" 2>/dev/null')
   if [ "$n" = 1 ]; then ok "P3 in clears .autofillapplied for its uid"; else no "P3 in's marker clear missing or repeated ($n)"; fi
@@ -426,7 +426,7 @@ mutant "A6 apply marks after a failed put" \
 mutant "A7 the out call removed" \
   '/^    autofill_seal_capture "\$USERDIR" "\$uid"/d'
 mutant "A8 the grant call removed" \
-  '/^    autofill_apply "\$uid"/d'
+  '/^      autofill_apply "\$uid"/d'
 mutant "A9 the in arm's .autofillapplied clear dropped" \
   '/^    rm -f "\$STATE\/.autofillapplied.\$uid" 2>\/dev\/null/d'
 mutant "A10 apply marks after an empty listing" \

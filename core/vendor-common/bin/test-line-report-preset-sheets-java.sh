@@ -10,9 +10,10 @@
 # here with their cases (C1-C6). Source pins (comments stripped, braces counted outside literals) hold what the cases
 # cannot:
 #   Q1 buildBindSimScreen's Unbind row and buildReportScreen's send.setOnClickListener statement hold no
-#      AlertDialog.Builder (control: What's sent and renderGateReportResult keep theirs);
+#      AlertDialog.Builder; since NWP-20261211-21 What's sent and renderGateReportResult hold none either;
 #   Q2 the DELETE-BINDING send sits in unbindLine's slot 0, after the OwnerLanding guard, and slot 1 is null;
-#   Q3 the REPORT-ISSUE gateReportJson(noteText, false) send sits in gateSendReport's slot 0, and slot 1 is null;
+#   Q3 gateSendReport is a confirmLive sheet whose slot 0 is SheetDialog.inPlace of sendGateReportOn, which sends
+#      REPORT-ISSUE gateReportJson(noteText, false), and slot 1 is null (NWP-20261211-21);
 #   Q4 presetGuard's ASK arm holds no AlertDialog.Builder; slot 0 and the sheet's cancel listener run onCancel; slot 1
 #      writes, then saves the Custom only under SettingLanded.landed(.
 #
@@ -123,7 +124,7 @@ mut "M5 presetGuard's write moved to slot 0"  prof   "Q4 presetGuard's ASK arm" 
 mut "M6 presetGuard's cancel listener gone"   prof   "Q4 presetGuard's ASK arm" \
   's/\n[ ]*if \(d != null\) d\.setOnCancelListener\(x -> \{ if \(onCancel != null\) onCancel\.run\(\); \}\);//' || fails=$((fails+1))
 mut "M7 the report send moved to slot 1"      act    "Q3 Send report's slot 0" \
-  's/LineReportPresetSheets\.gateSendReport\(\), new Runnable\[\] \{ \(\) -> \{/LineReportPresetSheets.gateSendReport(), new Runnable[] { null, () -> {/; s/(renderGateReportResult\(reply, noteText, msg, root\); \}\);\n\s*\}\)\.start\(\);\n\s*)\}, null \}, null\)\);/$1} }, null));/' || fails=$((fails+1))
+  's/(LineReportPresetSheets\.gateSendReport\(\), new Runnable\[\] \{)(\s*)(SheetDialog\.inPlace\(\(\) -> sendGateReportOn\([^\n]*?\)\)), null \}\);/$1$2null, $3 });/' || fails=$((fails+1))
 mut "M8 Unbind's slot-0 guard removed"        act    "Q2 Unbind's slot 0" \
   's/(LineReportPresetSheets\.unbindLine\(\), new Runnable\[\] \{ \(\) -> \{)\n[ ]*if \(!OwnerLanding[^\n]*/$1/' || fails=$((fails+1))
 mut "M9 an AlertDialog back in the Unbind row" act   "Q1 the Unbind row" \

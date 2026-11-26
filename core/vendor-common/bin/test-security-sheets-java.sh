@@ -121,7 +121,7 @@ pins() {
   { [ "$(nlines "$wb" 'writeWipePref(')" -eq 1 ] \
       && [ "$(nlines "$wb" 'if (writeWipePref(idx)) live = sendLivePrefs();')" -eq 1 ] \
       && ordered "$wb" "$WIPE_CALL" 'presetGuard(PresetPicker.change("wipe", String.valueOf(idx)), () -> {' \
-           'if (writeWipePref(idx)) live = sendLivePrefs();' '}, () -> showSecurity()));'; } \
+           'if (writeWipePref(idx)) live = sendLivePrefs();' '}, () -> showStandbyWipe()));'; } \
     || { echo "  FAIL  S3 showWipePicker does not write through writeWipePref(idx) inside the presetGuard lambda" >&2; bad=1; }
 
   { [ "$(nlines "$vb" 'writeVpnPick(')" -eq 1 ] \

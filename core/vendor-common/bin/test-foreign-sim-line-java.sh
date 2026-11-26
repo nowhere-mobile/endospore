@@ -10,7 +10,8 @@
 # has no identifier that could carry a SIM's identity or holder; the sign-in tail, lockOwnerSimsToBound's owns-nothing
 # return, applyOwnerSimLock and reapplyLiveTelVerdict all reach ChooserActivity.sendSimCase; the send is an explicit
 # intent to SimCaseReceiver with FLAG_INCLUDE_STOPPED_PACKAGES; the receiver is not exported and stores the decoded
-# case; and showPreferences draws the line under the rows card, past the throwaway branch.
+# case; and showSettings draws the line under the Preferences card, only under SettingsRows.simLine (no throwaway).
+# NWP-20261213-06 moved the line from Preferences into Settings (docs/product-decisions.md 2026-11-20).
 #
 # ⚠ IT FAILS WHEN THERE IS NO JAVAC, IT NEVER SKIPS (a suite that quietly passes because its tool is missing reads
 # exactly like one that ran). javac comes from PATH, else from the build host's JDK below; the version is printed first.
@@ -142,14 +143,16 @@ pins() {
   grep -q -F 'stored = ForeignSimLine.decode(intent.getStringExtra(EXTRA_CASE));' "$rcv" || {
     echo "  PIN P8 SimCaseReceiver does not store ForeignSimLine.decode of EXTRA_CASE" >&2; return 1; }
 
-  # P9: showPreferences draws the line after the throwaway return and the rows card, before the Google card
-  b=$(body "$prof" 'private void showPreferences(')
-  pre=${b#*'finishMenuScreen(ll);'*'return;'}
-  [[ "$pre" != "$b" ]] || { echo "  PIN P9 showPreferences has no throwaway return" >&2; return 1; }
+  # P9: showSettings draws the line, under SettingsRows.simLine (no line for a throwaway), directly under the Preferences
+  # card, and before addGoogleSignOutCard (NWP-20261213-06 moved it from showPreferences). (Superseded by
+  # NWP-20261122-22: "before addGoogleSignOutCard" -- Settings draws no Google accounts card; the line is before the
+  # Delete link, the next thing showSettings draws.)
+  b=$(body "$prof" 'private void showSettings(')
+  [ -n "$b" ] || { echo "  PIN P9 ProfileActivity has no showSettings" >&2; return 1; }
   [ "$(count "$b" 'ForeignSimLine.line(SimCaseReceiver.stored())')" -eq 1 ] || {
-    echo "  PIN P9 showPreferences does not read ForeignSimLine.line(SimCaseReceiver.stored()) exactly once" >&2; return 1; }
-  printf '%s\n' "$pre" | perl -0ne 'exit(/sectionCard\(ll, null, rows\.toArray[^\n]*\n\s*\}\n(?:\s*\/\/[^\n]*\n)*\s*String simLine = ForeignSimLine\.line\(SimCaseReceiver\.stored\(\)\);\n\s*if \(simLine != null\) \{.*?ll\.addView\(note, nlp\);\n\s*\}\n\s*addGoogleSignOutCard\(ll\);/s ? 0 : 1)' || {
-    echo "  PIN P9 showPreferences does not draw the line directly under the rows card, before addGoogleSignOutCard" >&2; return 1; }
+    echo "  PIN P9 showSettings does not read ForeignSimLine.line(SimCaseReceiver.stored()) exactly once" >&2; return 1; }
+  printf '%s\n' "$b" | perl -0ne 'exit(/sectionCard\(ll, "Preferences", [^\n]*\n(?:\s*\/\/[^\n]*\n)*\s*String simLine = SettingsRows\.simLine\(st, offline, hasName\) \? ForeignSimLine\.line\(SimCaseReceiver\.stored\(\)\) : null;\n\s*if \(simLine != null\) \{.*?ll\.addView\(note, nlp\);\n\s*\}\n.*?if \(SettingsRows\.delete\(st, offline, hasName\)\) \{/s ? 0 : 1)' || {
+    echo "  PIN P9 showSettings does not draw the line under SettingsRows.simLine, directly under the Preferences card, before the Delete link" >&2; return 1; }
   return 0
 }
 
@@ -206,5 +209,7 @@ mut "A7 FLAG_INCLUDE_STOPPED_PACKAGES dropped"      act  's/(new Intent\(app, Si
 mut "A8 the send targets another receiver"          act  's/new Intent\(app, SimCaseReceiver\.class\)/new Intent(app, PrefsLiveReceiver.class)/' || fails=$((fails+1))
 mut "M1 the receiver is exported"                   man  's/(<receiver android:name="\.SimCaseReceiver" android:exported=)"false"/$1"true"/' || fails=$((fails+1))
 mut "R1 the receiver keeps the raw extra unread"    rcv  's/stored = ForeignSimLine\.decode\(intent\.getStringExtra\(EXTRA_CASE\)\);/stored = new ForeignSimLine.Case(false, 1);/' || fails=$((fails+1))
-mut "P1 showPreferences draws no line"              prof 's/        String simLine = ForeignSimLine\.line\(SimCaseReceiver\.stored\(\)\);\n/        String simLine = null;\n/' || fails=$((fails+1))
+mut "P1 showSettings draws no line"                 prof 's/        String simLine = SettingsRows\.simLine\(st, offline, hasName\) \? ForeignSimLine\.line\(SimCaseReceiver\.stored\(\)\) : null;\n/        String simLine = null;\n/' || fails=$((fails+1))
+mut "P2 a throwaway draws the line"                 prof 's/String simLine = SettingsRows\.simLine\(st, offline, hasName\) \? /String simLine = true ? /' || fails=$((fails+1))
+mut "P3 the line drawn below the Delete link"       prof 's/(\n        String simLine = .*?\n        \}\n)(.*?\n        if \(SettingsRows\.delete\(st, offline, hasName\)\) \{.*?\n        \}\n)/\n$2$1/s' || fails=$((fails+1))
 [ "$fails" -eq 0 ] && echo "== all mutations convicted" || { echo "== $fails mutation(s) not convicted"; exit 1; }

@@ -73,8 +73,42 @@ for f in "$SRC" "$PRO" "$RUN"; do [ -f "$f" ] || { echo "FAIL: missing $f" >&2; 
 # Each starts at a declaration, a method's signature or the brace that ends the statement before it (the header says
 # why); a block added here starts the same way, or an `if (false)` line above it passes.
 IFS= read -r -d '' P_HEAD <<'EOF'
-        final LinearLayout head = menuScreen("Your apps", "keep an app and it comes back on any nowhere phone");
-        head.setPadding(dp(22), dp(44), dp(22), dp(4));
+        final GatePalette pal = GatePalette.active();
+        final LinearLayout head = new LinearLayout(this);
+        head.setOrientation(LinearLayout.VERTICAL);
+        head.setBackground(appsHeadBackground(pal));
+        head.setPadding(dp(16), dp(30), dp(16), dp(10));
+        final LinearLayout titleRow = new LinearLayout(this);
+        titleRow.setOrientation(LinearLayout.HORIZONTAL);
+        titleRow.setBaselineAligned(true);
+        final TextView title = new TextView(this);
+        title.setText(AppsTab.TITLE);
+        title.setTextColor(pal.title);
+        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 34);
+        title.setTypeface(GateFonts.heading(this, 300));
+        title.setLetterSpacing(-0.5f / 34f); // -0.5px at 34sp
+        title.setPadding(dp(8), 0, 0, 0);
+        titleRow.addView(title, new LinearLayout.LayoutParams(WRAP, WRAP));
+        // The number of rows, set when they land (pkgs.size()); empty while the list loads.
+        final TextView appCount = new TextView(this);
+        appCount.setTextColor(pal.subtle);
+        appCount.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        LinearLayout.LayoutParams aclp = new LinearLayout.LayoutParams(0, WRAP, 1f);
+        aclp.leftMargin = dp(10);
+        titleRow.addView(appCount, aclp);
+        head.addView(titleRow, new LinearLayout.LayoutParams(MATCH, WRAP));
+        // The keep-mode filter, per visit and All first. Like the query it says which apps the profile has, so it is
+        // never stored and never logged.
+        final AppsTab.Filter[] filter = { AppsTab.Filter.ALL };
+        // NWP-20261213-04: the "⋯" button, the head's first child, at its end above the title. Its sheet opens today's
+        // screens (AppsMenu) and holds the controls the approved frame does not draw above the list (Chester,
+        // 2026-11-20: "let's do behind \"...\""), each unchanged in words and behaviour.
+        final AppsMenuButton menuButton = new AppsMenuButton(this);
+        menuButton.setContentDescription(AppsMenu.describe(appsMenuEntries()));
+        menuButton.setOnClickListener(v -> showAppsMenu());
+        LinearLayout.LayoutParams mblp = new LinearLayout.LayoutParams(dp(44), dp(44));
+        mblp.gravity = Gravity.END;
+        head.addView(menuButton, 0, mblp);
         final LinearLayout ll = new LinearLayout(this);
 EOF
 IFS= read -r -d '' P_FIELD <<'EOF'
@@ -117,10 +151,24 @@ IFS= read -r -d '' P_HEADROW <<'EOF'
         final LinearLayout searchRow = new LinearLayout(this);
         searchRow.setOrientation(LinearLayout.HORIZONTAL);
         searchRow.setGravity(Gravity.CENTER_VERTICAL);
+        // NWP-20261213-03: the row is the field (44dp, radius 14, fieldBg, 1dp cardLn) with the magnifier at its start.
+        GradientDrawable srbg = new GradientDrawable();
+        srbg.setColor(pal.fieldBg);
+        srbg.setCornerRadius(dp(14));
+        srbg.setStroke(dp(1), pal.cardLn);
+        searchRow.setBackground(srbg);
+        searchRow.setPadding(dp(14), 0, dp(14), 0);
+        android.widget.ImageView glass = new android.widget.ImageView(this);
+        glass.setImageDrawable(appsSearchGlyph(pal.subtle));
+        glass.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        searchRow.addView(glass, new LinearLayout.LayoutParams(dp(18), dp(18)));
+        search.setBackground(null);
+        search.setPadding(dp(10), 0, 0, 0);
+        search.setTextColor(pal.ink);
         searchRow.addView(search, new LinearLayout.LayoutParams(0, WRAP, 1f));
         searchRow.addView(clear, new LinearLayout.LayoutParams(WRAP, WRAP));
-        LinearLayout.LayoutParams srlp = new LinearLayout.LayoutParams(MATCH, WRAP);
-        srlp.topMargin = dp(14);
+        LinearLayout.LayoutParams srlp = new LinearLayout.LayoutParams(MATCH, dp(44));
+        srlp.topMargin = dp(12);
         head.addView(searchRow, srlp);
 EOF
 IFS= read -r -d '' P_WATCH <<'EOF'
@@ -135,9 +183,9 @@ IFS= read -r -d '' P_WATCH <<'EOF'
         search.addTextChangedListener(new android.text.TextWatcher() {
             @Override public void afterTextChanged(android.text.Editable s) {
                 clear.setVisibility(s.length() > 0 ? View.VISIBLE : View.GONE);
-                if (!applyYourAppsFilter(list, s, count)) return;
+                if (!applyYourAppsFilter(list, s, count, filter[0])) return;
                 // Searching: bring the list's top under the head, so the matches fill the space above the keyboard
-                // rather than the note and the settings rows.
+                // rather than the Save automatically row (NWP-20261213-04: the note is behind the "⋯").
                 if (ll.getParent() instanceof android.widget.ScrollView) {
                     final android.widget.ScrollView sv = (android.widget.ScrollView) ll.getParent();
                     sv.post(() -> sv.scrollTo(0, list.getTop()));
@@ -146,6 +194,36 @@ IFS= read -r -d '' P_WATCH <<'EOF'
             @Override public void beforeTextChanged(CharSequence s, int a, int b, int c) {}
             @Override public void onTextChanged(CharSequence s, int a, int b, int c) {}
         });
+        // NWP-20261213-03: the filter chips, one row that scrolls sideways, between the search and the count line. A tap
+        // picks the chip's keep mode for this visit and re-applies the list; the counts are set when the rows land.
+        final AppsTab.Filter[] filters = AppsTab.Filter.values();
+        final TextView[] chips = new TextView[filters.length];
+        final LinearLayout chipRow = new LinearLayout(this);
+        chipRow.setOrientation(LinearLayout.HORIZONTAL);
+        for (final AppsTab.Filter f : filters) {
+            final TextView c = new TextView(this);
+            c.setText(f.word);
+            c.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+            c.setGravity(Gravity.CENTER);
+            c.setPadding(dp(12), 0, dp(12), 0);
+            c.setOnClickListener(v -> {
+                filter[0] = f;
+                for (AppsTab.Filter g : filters) paintAppsChip(chips[g.ordinal()], g == filter[0], pal);
+                applyYourAppsFilter(list, search.getText(), count, filter[0]);
+            });
+            paintAppsChip(c, f == filter[0], pal);
+            chips[f.ordinal()] = c;
+            LinearLayout.LayoutParams chlp = new LinearLayout.LayoutParams(WRAP, dp(34));
+            if (f.ordinal() > 0) chlp.leftMargin = dp(8);
+            chipRow.addView(c, chlp);
+        }
+        final android.widget.HorizontalScrollView chipScroll = new android.widget.HorizontalScrollView(this);
+        chipScroll.setHorizontalScrollBarEnabled(false);
+        chipScroll.addView(chipRow);
+        chipScroll.setVisibility(View.GONE); // shown when the rows land
+        LinearLayout.LayoutParams cslp = new LinearLayout.LayoutParams(MATCH, WRAP);
+        cslp.topMargin = dp(12);
+        head.addView(chipScroll, head.indexOfChild(count), cslp);
 EOF
 IFS= read -r -d '' P_PRESENT <<'EOF'
         final android.widget.ProgressBar spin = new android.widget.ProgressBar(this);
@@ -159,14 +237,16 @@ IFS= read -r -d '' P_PRESENT <<'EOF'
 EOF
 IFS= read -r -d '' P_FINISH <<'EOF'
     private void finishMenuScreen(LinearLayout ll, Runnable onBack, LinearLayout head) {
-        TextView back = new TextView(this);
-        back.setText("Back");
-        back.setTextColor(ACCENT);
-        back.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
-        back.setGravity(Gravity.CENTER);
-        back.setPadding(dp(8), dp(22), dp(8), dp(8));
-        ll.addView(back, new LinearLayout.LayoutParams(MATCH, WRAP));
-        backLink(back, onBack);
+        if (pendingTab == null) { // NWP-20261213-01: a tab's root has the bar, not a Back link
+            TextView back = new TextView(this);
+            back.setText("Back");
+            back.setTextColor(ACCENT);
+            back.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+            back.setGravity(Gravity.CENTER);
+            back.setPadding(dp(8), dp(22), dp(8), dp(8));
+            ll.addView(back, new LinearLayout.LayoutParams(MATCH, WRAP));
+            backLink(back, onBack);
+        }
         if (head == null) presentMenuScreen(ll);
         else presentMenuScreen(head, ll);
     }
@@ -201,11 +281,13 @@ IFS= read -r -d '' P_AZ <<'EOF'
                 keepRowWake.clear(); // the map outlives the visit: a stale entry would paint an old default
                 for (String p : pkgs) if (keptNow.contains(p)) keepRowWake.put(p, UnarchiveService.wakeOnRestore(this, p));
                 // NWP-20261205-12: which rows' icons fetch on a tap, here and not per row on the UI thread -- the code
-                // and archive reads are PackageManager work, as keepRowWake's. The rule is nApps' Download rule.
+                // read is PackageManager work, as keepRowWake's. NWP-20261213-07: YourAppsFetch.fetchable, no code and
+                // On-demand or Auto. No placeholder is needed: UnarchiveService's tap start fetches from the store with
+                // or without one (NWP-20261207-07), so a kept app whose placeholder is gone fetches too.
                 keepRowFetch.clear(); // the set outlives the visit, as keepRowWake does
                 final java.util.Set<String> kept = deferredKeepSet(this); // read ONCE
                 for (String p : pkgs)
-                    if (StoreService.mayMaterializeOwn(UnarchiveService.hasInstalledCode(this, p), archivedHere(this, p), kept.contains(p)))
+                    if (YourAppsFetch.fetchable(UnarchiveService.hasInstalledCode(this, p), kept.contains(p)))
                         keepRowFetch.add(p);
             } catch (Throwable ignore) {}
 EOF
@@ -217,6 +299,9 @@ IFS= read -r -d '' P_EMPTY <<'EOF'
             // screen that already takes a visible moment to build.
             runOnUiThread(() -> {
                 ll.removeView(spin);
+                // NWP-20261213-03: the app count beside the title, once the rows land -- "0" for an empty list too. The
+                // rows never change this visit, so the number does not either.
+                appCount.setText(String.valueOf(pkgs.size()));
                 if (pkgs.isEmpty()) {
                     TextView empty = new TextView(this);
                     empty.setText("No apps to keep yet — apps you install will show up here.");
@@ -234,8 +319,9 @@ IFS= read -r -d '' P_FILL <<'EOF'
                 final Runnable onRowChange = () -> {
                     updateSummary.run();
                     // Only when drained: the enqueue call runs before setAppMode has written the keep-set.
-                    if (MODE_PENDING.get() == 0) refreshPendingRow(ll, summary, pendingRowView, pendingShown, pendingTicket);
-                    applyYourAppsFilter(list, search.getText(), count);
+                    if (MODE_PENDING.get() == 0) refreshPendingRow(ll, more, summary, pendingRowView, pendingShown, pendingTicket);
+                    recount.run();
+                    applyYourAppsFilter(list, search.getText(), count, filter[0]);
                 };
                 keepRowPaints.clear(); // NWP-20260821-11: drop the previous build's runnables with its views
                 keepRowSizePaints.clear(); // NWP-20261119-30: and their size repaints
@@ -243,7 +329,8 @@ IFS= read -r -d '' P_FILL <<'EOF'
                 for (String p : pkgs)
                     list.addView(appKeepRow(p, sizes.get(p), Boolean.TRUE.equals(side.get(p)), onRowChange),
                             new LinearLayout.LayoutParams(MATCH, WRAP));
-                applyYourAppsFilter(list, search.getText(), count); // NWP-20261016-48: a query typed while the list loaded
+                addYourAppsSections(list); // NWP-20261213-03: "Kept" above the kept rows, "Off" above the first row not kept
+                applyYourAppsFilter(list, search.getText(), count, filter[0]); // NWP-20261016-48: a query typed while the list loaded
                 // NWP-20261117-40: the end of a sweep re-measures the sizes, redraws the summary line and recounts the
                 // install row. Before, only a drained mode change did, so after "Install pending apps now" the open
                 // screen kept the waiting row, "Started" and "~0 B on this device" (lynx 2026102901).
@@ -267,7 +354,7 @@ IFS= read -r -d '' P_FILL <<'EOF'
                                     for (java.util.function.Consumer<java.util.Map<String, Long>> r : new java.util.ArrayList<>(keepRowSizePaints)) {
                                         try { r.accept(sizes); } catch (Throwable ignore) {}
                                     }
-                                    if (MODE_PENDING.get() == 0) refreshPendingRow(ll, summary, pendingRowView, pendingShown, pendingTicket, true);
+                                    if (MODE_PENDING.get() == 0) refreshPendingRow(ll, more, summary, pendingRowView, pendingShown, pendingTicket, true);
                                 });
                             }, "nowhere-sweepdone").start();
                         }
@@ -295,10 +382,11 @@ EOF
 IFS= read -r -d '' P_SHOWS <<'EOF'
         final ModePreview orderWake = m -> {
             tag.kept = m != null;
+            tag.mode = m; // NWP-20261213-03: what the keep-mode filter tests
             handle.setVisibility(AppFilter.reorderable(m != null, tag.searching) ? View.VISIBLE : View.INVISIBLE);
 EOF
 IFS= read -r -d '' P_APPLY <<'EOF'
-    private boolean applyYourAppsFilter(LinearLayout list, CharSequence q, TextView count) {
+    private boolean applyYourAppsFilter(LinearLayout list, CharSequence q, TextView count, AppsTab.Filter filter) {
         String[] terms = AppFilter.terms(q);
         boolean searching = terms.length > 0;
         int shown = 0, total = 0;
@@ -308,13 +396,14 @@ IFS= read -r -d '' P_APPLY <<'EOF'
             if (!(row.getTag() instanceof KeepRowTag)) continue;
             KeepRowTag t = (KeepRowTag) row.getTag();
             total++;
-            t.searching = searching;
-            boolean hit = AppFilter.matches(terms, t.key);
+            t.searching = searching || filter != AppsTab.Filter.ALL;
+            boolean hit = AppFilter.matches(terms, t.key) && AppsTab.passes(filter, t.mode);
             row.setVisibility(hit ? View.VISIBLE : View.GONE);
             if (hit) { shown++; if (t.kept) keptShown = true; }
             if (t.handle != null)
-                t.handle.setVisibility(AppFilter.reorderable(t.kept, searching) ? View.VISIBLE : View.INVISIBLE);
+                t.handle.setVisibility(AppsTab.reorderable(t.kept, searching, filter) ? View.VISIBLE : View.INVISIBLE);
         }
+        recountYourAppsSections(list);
         String line = AppFilter.countLine(q, shown, total, keptShown);
         count.setText(line == null ? "" : line);
         count.setVisibility(line == null ? View.GONE : View.VISIBLE);
@@ -543,11 +632,11 @@ mut "S6 the other rows are dropped"                   O 's/\n        out\.addAll
 mut "S7 the kept block goes last"                     O 's/        out\.addAll\(rest\);\n        return out;/        rest.addAll(out);\n        return rest;/' || fails=$((fails+1))
 # the call sites -- each convicted by a pin, except C14, C15, C29-C31 and C40, which prove the absence checks (C6 also
 # fails the checks' control, which it rewrites)
-mut "C1 a query typed while loading is not applied"   P 's/\n                applyYourAppsFilter\(list, search\.getText\(\), count\); \/\/ NWP-20261016-48: a query typed while the list loaded//' || fails=$((fails+1))
-mut "C2 a keystroke does not filter"                  P 's/if \(!applyYourAppsFilter\(list, s, count\)\) return;/if (s.length() == 0) return;/' || fails=$((fails+1))
+mut "C1 a query typed while loading is not applied"   P 's/\n                applyYourAppsFilter\(list, search\.getText\(\), count, filter\[0\]\); \/\/ NWP-20261016-48: a query typed while the list loaded//' || fails=$((fails+1))
+mut "C2 a keystroke does not filter"                  P 's/if \(!applyYourAppsFilter\(list, s, count, filter\[0\]\)\) return;/if (s.length() == 0) return;/' || fails=$((fails+1))
 mut "C3 a repaint shows the handle under a search"    P 's/handle\.setVisibility\(AppFilter\.reorderable\(m != null, tag\.searching\) \?/handle.setVisibility(m != null ?/' || fails=$((fails+1))
-mut "C4 Clear leaves the handles hidden"              P 's/\n            if \(t\.handle != null\)\n                t\.handle\.setVisibility\(AppFilter\.reorderable\(t\.kept, searching\) \? View\.VISIBLE : View\.INVISIBLE\);//' || fails=$((fails+1))
-mut "C5 the row never learns a search is active"      P 's/\n            t\.searching = searching;//' || fails=$((fails+1))
+mut "C4 Clear leaves the handles hidden"              P 's/\n            if \(t\.handle != null\)\n                t\.handle\.setVisibility\(AppsTab\.reorderable\(t\.kept, searching, filter\) \? View\.VISIBLE : View\.INVISIBLE\);//' || fails=$((fails+1))
+mut "C5 the row never learns a search is active"      P 's/\n            t\.searching = searching \|\| filter != AppsTab\.Filter\.ALL;//' || fails=$((fails+1))
 mut "C6 the field is a bare EditText"                 P 's/final EditText search = textField\("Search your apps"\);/final EditText search = new android.widget.EditText(this); search.setHint("Search your apps");/' || fails=$((fails+1))
 mut "C7 a mode change leaves the search stale"        P 's/Boolean\.TRUE\.equals\(side\.get\(p\)\), onRowChange\)/Boolean.TRUE.equals(side.get(p)), updateSummary)/' || fails=$((fails+1))
 mut "C8 the other rows are left in found order"       P 's/                pkgs\.clear\(\);\n                pkgs\.addAll\(listed\);\n//' || fails=$((fails+1))
@@ -558,7 +647,7 @@ mut "C12 a row that does not match is removed"        P 's/row\.setVisibility\(h
 mut "C13 a row has no key to match"                   P 's/\n        tag\.key = AppFilter\.key\(rowLabel, pkg\);[^\n]*//' || fails=$((fails+1))
 mut "C14 the query is logged"                         P 's/(        head\.addView\(searchRow, srlp\);\n)/$1        android.util.Log.i("NowhereChooser", "your apps search " + search.getText());\n/' \
     "BACK  a log line in Your apps (the query is profile content)" || fails=$((fails+1))
-mut "C15 the query is written to the files dir"       P 's/(                applyPendingRow\(ll, summary, pendingRowView, pendingShown, pendingAuto\.size\(\)\);\n)/$1                try (java.io.FileWriter w = new java.io.FileWriter(new java.io.File(getFilesDir(), "q"))) { w.write(search.getText().toString()); } catch (Throwable ignore) {}\n/' \
+mut "C15 the query is written to the files dir"       P 's/(                applyPendingRow\(more, summary, pendingRowView, pendingShown, pendingAuto\.size\(\)\);\n)/$1                try (java.io.FileWriter w = new java.io.FileWriter(new java.io.File(getFilesDir(), "q"))) { w.write(search.getText().toString()); } catch (Throwable ignore) {}\n/' \
     "BACK  a file write in Your apps (the files dir roams)" || fails=$((fails+1))
 mut "C16 the search key leaves the keyboard up"       P 's/            hideKeyboard\(true\);\n            return true;/            return true;/' || fails=$((fails+1))
 mut "C17 the keyboard stays up after you leave"       P 's/\{ hideKeyboard\(false\); \}/{}/' || fails=$((fails+1))
@@ -569,7 +658,7 @@ mut "C21 the label cache read without the lock"       P 's/private synchronized 
 mut "C22 a label looked up without the lock"          P 's/synchronized \(this\) \{ cached = labelCache\(\)\.get\(pkg\); \}/{ cached = labelCache().get(pkg); }/' || fails=$((fails+1))
 mut "C23 the count line is not announced"             P 's/\n        count\.setAccessibilityLiveRegion\(View\.ACCESSIBILITY_LIVE_REGION_POLITE\);//' || fails=$((fails+1))
 mut "C24 hidden rows are counted as matches"          P 's/if \(hit\) \{ shown\+\+; if \(t\.kept\) keptShown = true; \}/shown++; if (hit \&\& t.kept) keptShown = true;/' || fails=$((fails+1))
-mut "C25 the search filters the whole screen"         P 's/if \(!applyYourAppsFilter\(list, s, count\)\) return;/if (!applyYourAppsFilter(ll, s, count)) return;/' || fails=$((fails+1))
+mut "C25 the search filters the whole screen"         P 's/if \(!applyYourAppsFilter\(list, s, count, filter\[0\]\)\) return;/if (!applyYourAppsFilter(ll, s, count, filter[0])) return;/' || fails=$((fails+1))
 mut "C26 the search scrolls away with the list"       P 's/        head\.addView\(searchRow, srlp\);/        ll.addView(searchRow, srlp);/' || fails=$((fails+1))
 mut "C27 hideKeyboard never drops the field's focus" P 's/            if \(clear && f != null\) f\.clearFocus\(\);\n//' || fails=$((fails+1))
 mut "C28 the labels sorted by package, not as shown"  P 's/otherLabels\.put\(p, String\.valueOf\(keptLabel\(p\)\)\);/otherLabels.put(p, p);/' || fails=$((fails+1))
@@ -610,13 +699,13 @@ mut "C42 the search key no longer hides the keyboard" P 's/\n(        search\.se
     "PIN   the field is a SafeEdit filter that learns nothing, takes no drag, and puts the keyboard away on search and on leaving" || fails=$((fails+1))
 mut "C43 Clear is never wired"                        P 's/(        clear\.setPadding\(dp\(14\), dp\(12\), dp\(4\), dp\(12\)\);\n)(        clear\.setContentDescription\("Clear search"\);\n        clear\.setVisibility\(View\.GONE\);\n        clear\.setOnClickListener\(v -> search\.setText\(""\)\);\n)/$1        \/*\n$2        *\/\n/' \
     "PIN   Clear empties the field, and shows only with text" || fails=$((fails+1))
-mut "C44 the field is never put in the head"          P 's/(        searchRow\.setGravity\(Gravity\.CENTER_VERTICAL\);\n)(        searchRow\.addView\(search, )/$1        if (false)\n$2/' \
+mut "C44 the field is never put in the head"          P 's/\n(        searchRow\.addView\(search, )/\n        if (false)\n$1/' \
     "PIN   the field and Clear sit in the head" || fails=$((fails+1))
 mut "C45 the search never filters"                    P 's/(        head\.addView\(count, cnlp\);\n)(        search\.addTextChangedListener\()/$1        if (false)\n$2/' \
     "PIN   the count line sits in the head, hidden and announced, and every keystroke re-applies the search and brings the matches up" || fails=$((fails+1))
 mut "C46 Your apps is never presented"                P 's/\n(        finishMenuScreen\(ll, this::showPreferences, head\);)/\n        if (false)\n$1/' \
     "PIN   Your apps is presented with its head pinned" || fails=$((fails+1))
-mut "C47 Back does nothing"                           P 's/\n(        backLink\(back, onBack\);\n        if \(head == null\))/\n        if (false)\n$1/' \
+mut "C47 Back does nothing"                           P 's/\n(            backLink\(back, onBack\);\n        \}\n        if \(head == null\))/\n            if (false)\n$1/' \
     "PIN   finishMenuScreen adds Back and presents a head outside the scroll" || fails=$((fails+1))
 mut "C48 the order block is commented out"            P 's/\n(                java\.util\.List<String> sorted = KeepOrder\.keptFirst\(pkgs, keptNow\);\n(?:.*\n){10}                \/\/ NWP-20261012-06: each kept row\x27s "Wake for notifications"[^\n]*\n)/\n                \/*\n$1                *\/\n/' \
     "PIN   the other rows go A to Z after keptFirst, on the list thread" || fails=$((fails+1))

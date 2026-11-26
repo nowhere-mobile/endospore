@@ -160,12 +160,18 @@ public final class HelpCardsCases {
                 "BACK <" + HelpCards.BACK + "> and NEXT <" + HelpCards.NEXT + "> must be two labels");
 
         // 8 path and text on real steps, and on steps with no path.
-        pathText("Profile › Security › Use a security key: ", new String[] {"Profile", "Security", "Use a security key"},
+        pathText("Profile › Settings › Passphrase, key and PIN › Use a security key: ",
+                new String[] {"Profile", "Settings", "Passphrase, key and PIN", "Use a security key"},
                 "Add a key that you touch");
-        pathText("Profile › Lock — keep on this device: ", new String[] {"Profile", "Lock — keep on this device"},
+        pathText("Profile › Lock: ", new String[] {"Profile", "Lock"},
                 "Lock the phone");
-        pathText("Profile › Report an issue › View what's sent: ",
-                new String[] {"Profile", "Report an issue", "View what's sent"}, "Read a report");
+        // NWP-20261122-22: Report an issue is under the Settings tab's "?" (it was a Profile home row), and Your apps and
+        // the saving steps start at a tab (Profile › Apps, Profile › Data).
+        pathText("Profile › Settings › Report an issue › View what's sent: ",
+                new String[] {"Profile", "Settings", "Report an issue", "View what's sent"}, "Tap ? at the top of Settings");
+        pathText("Profile › Apps: ", new String[] {"Profile", "Apps"}, "Tap the mode beside an app");
+        pathText("Profile › Data: ", new String[] {"Profile", "Data"}, "Your profile saves to your store");
+        pathText("Profile › Data › Back up now: ", new String[] {"Profile", "Data", "Back up now"}, "Save your latest");
         pathText("Sign in on any nowhere phone", new String[0], "Sign in on any nowhere phone");
         pathText("The apps you keep come back with you.", new String[0], "The apps you keep");
         check(HelpCards.path(null).length == 0, "path(null) is not empty");
@@ -173,27 +179,38 @@ public final class HelpCardsCases {
         check(HelpCards.path("Profile › Security without a colon").length == 0, "a step with no \": \" has a path");
 
         // 9 the panel for Use a security key, and the nulls.
-        String[] key = {"Profile", "Security", "Use a security key"};
+        String[] key = {"Profile", "Settings", "Passphrase, key and PIN", "Use a security key"};
         panelOk(key, "Use a security key");
         HelpCards.Panel kp = HelpCards.panel(key);
         check(kp != null && kp.rows.length <= HelpCards.PANEL_ROWS, "the security key panel shows more than "
                 + HelpCards.PANEL_ROWS + " rows");
         check(HelpCards.panel(new String[] {"Profile", "Nowhere", "X"}) == null, "an unknown menu draws a panel");
-        check(HelpCards.panel(new String[] {"Profile", "Security", "No such row"}) == null, "an unknown row draws a panel");
+        check(HelpCards.panel(new String[] {"Profile", "Settings", "No such row"}) == null, "an unknown row draws a panel");
         check(HelpCards.panel(new String[0]) == null, "an empty path draws a panel");
         check(HelpCards.panel(null) == null, "a null path draws a panel");
 
-        // 10 every HelpPages step with a path draws a panel, so a renamed row or menu fails here.
-        int pathed = 0;
+        // 10 every HelpPages step with a path draws a panel, so a renamed row or menu fails here. (Superseded by
+        // NWP-20261122-22: "every HelpPages step with a path draws a panel" -- a step whose path stops at a Profile tab,
+        // Profile › <a ProfileTabs label>, draws none: a tab is the bar's, no menu row. Every other pathed step draws
+        // one, and a two-part path that names no tab is no exemption.)
+        java.util.Set<String> tabs = new HashSet<>();
+        for (ProfileTabs.Tab t : ProfileTabs.Tab.values()) tabs.add(ProfileTabs.label(t));
+        int pathed = 0, tabbed = 0;
         for (int p = 0; p < HelpPages.TITLES.length; p++) {
             for (String st : HelpPages.steps(p)) {
                 String[] pa = HelpCards.path(st);
                 if (pa.length == 0) continue;
                 pathed++;
+                if (pa.length == 2 && pa[0].equals(HelpCards.ROOT) && tabs.contains(pa[1])) {
+                    tabbed++;
+                    check(HelpCards.panel(pa) == null, "page " + p + " step <" + st + "> stops at a tab but draws a panel");
+                    continue;
+                }
                 panelOk(pa, "page " + p + " step <" + st + ">");
             }
         }
         check(pathed >= 10, "only " + pathed + " HelpPages steps have a path");
+        check(tabbed == 2, tabbed + " HelpPages steps stop at a tab, want 2 (Profile › Apps, Profile › Data)");
 
         // 11 the window sweep: every row of every menu is shown and highlighted in its own window.
         for (Map.Entry<String, String[]> e : HelpCards.MENUS.entrySet()) {
@@ -208,9 +225,9 @@ public final class HelpCardsCases {
                 panelOk(pa, "MENUS <" + e.getKey() + "> row <" + r + ">");
             }
         }
-        check(!HelpCards.MENUS.containsKey("Profile › Preferences")
-                || !String.join("\n", HelpCards.MENUS.get("Profile › Preferences")).contains("Preset"),
-                "MENUS lists a Preset row in Preferences");
+        check(!HelpCards.MENUS.containsKey("Profile › Settings")
+                || !String.join("\n", HelpCards.MENUS.get("Profile › Settings")).contains("Preset"),
+                "MENUS lists a Preset row in Settings");
 
         // 12 one icon per topic: a single BMP symbol, no two alike.
         check(HelpCards.TOPIC_ICONS.length == HelpPages.TITLES.length, "TOPIC_ICONS has " + HelpCards.TOPIC_ICONS.length
@@ -234,6 +251,26 @@ public final class HelpCardsCases {
         check(HelpCards.dots(1, 3).equals("○ ● ○"), "dots(1, 3) is <" + HelpCards.dots(1, 3) + ">");
         check(HelpCards.dots(0, 1).equals("●"), "dots(0, 1) is <" + HelpCards.dots(0, 1) + ">");
         check(HelpCards.dots(0, 0).isEmpty(), "dots(0, 0) is <" + HelpCards.dots(0, 0) + ">");
+
+        // 14 NWP-20261122-22: the menus are the four tabs' doors. "Profile" is the Session tab's two buttons and no menu
+        // card; the Data tab is a menu of its own; Report an issue is under Settings; the old Profile home menus are gone.
+        check(Arrays.equals(HelpCards.MENUS.get("Profile"), new String[] {"Lock", "Log off"}),
+                "MENUS \"Profile\" is " + Arrays.toString(HelpCards.MENUS.get("Profile")) + ", want [Lock, Log off]");
+        check(Arrays.equals(HelpCards.MENUS.get("Profile › Data"), new String[] {"Start or extend a plan",
+                "What's using space", "Plans & buying storage", "Back up now", "Export a copy", "Restore a snapshot"}),
+                "MENUS \"Profile › Data\" is " + Arrays.toString(HelpCards.MENUS.get("Profile › Data")));
+        check(Arrays.equals(HelpCards.MENUS.get("Profile › Settings › Report an issue"),
+                new String[] {"View what's sent", "Send report"}),
+                "MENUS \"Profile › Settings › Report an issue\" is "
+                        + Arrays.toString(HelpCards.MENUS.get("Profile › Settings › Report an issue")));
+        List<String> wantKeys = Arrays.asList("Profile", "Profile › Settings", "Profile › Settings › Passphrase, key and PIN",
+                "Profile › Settings › Standby and auto-wipe", "Profile › Settings › Mobile data, hotspot, location",
+                "Profile › Data", "Profile › Settings › Report an issue");
+        check(new ArrayList<>(HelpCards.MENUS.keySet()).equals(wantKeys),
+                "MENUS keys are " + HelpCards.MENUS.keySet() + ", want " + wantKeys);
+        String[] settings = HelpCards.MENUS.get("Profile › Settings");
+        check(settings != null && settings.length > 0 && "Mobile data, hotspot, location".equals(settings[settings.length - 1]),
+                "MENUS \"Profile › Settings\" does not end at Mobile data, hotspot, location: " + Arrays.toString(settings));
 
         if (fails > 0) {
             System.out.println("HelpCardsCases: " + fails + " failed");

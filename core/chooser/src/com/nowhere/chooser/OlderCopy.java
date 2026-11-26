@@ -21,6 +21,14 @@ final class OlderCopy {
         return fetchedVc > 0 && fetchedVc < placeholderVc;
     }
 
+    /** NWP-20261120-44: true when PackageInstaller refused a set because its APKs carry different version codes, its
+     *  message "... version code <a> inconsistent with <b>" (frankel 0.5.60, NW-93d10124d97d: 26091819 against
+     *  26111619). Any other message, or none, is false, so every other failure ends as it did before. */
+    static boolean mixedSet(String installMessage) {
+        return installMessage != null
+                && java.util.regex.Pattern.compile("version code [0-9]+ inconsistent with [0-9]+").matcher(installMessage).find();
+    }
+
     /** Play Store's package: the installer an app updated from Play records (AppCodeManifest.installer). */
     static final String PLAY = "com.android.vending";
 

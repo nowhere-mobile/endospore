@@ -24,6 +24,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
 	"io/fs"
 	"os"
@@ -483,6 +484,9 @@ func attrPkgForRel(rel string) string {
 type pkgAcct struct {
 	single map[int]string // chunk index -> the one package that owns it
 	groups []groupSpan    // [start,end) spans emitted by one flushGroup, with per-package weights
+	// sum collects the per-unit content digest (NWP-20261209-02, pkg_sum.go). nil = off: the writers then hash nothing
+	// and both caches behave exactly as before. pushProfile sets it only when pkgSumScope says so.
+	sum *pkgSumBuilder
 }
 
 type groupSpan struct {
@@ -673,6 +677,7 @@ type scanEntry struct {
 	Mode   uint32   `json:"o"`
 	Fmt    int      `json:"f,omitempty"` // tarEntryFormat these chunks were sealed under; 0 = pre-versioning
 	Chunks []string `json:"c"`
+	H      string   `json:"h,omitempty"` // NWP-20261209-02: the content hash of the bytes sealed (pkg_sum.go); "" = not stored
 }
 type scanRec struct {
 	R string    `json:"r"`
@@ -693,6 +698,8 @@ type fileScanCache struct {
 	m   map[string]scanEntry
 
 	groups   map[string][]string // group key -> chunk hashes, loaded from groupcache.<tag>
+	gHashes  map[string][]string // NWP-20261209-02: group key -> its members' content hashes (groupRec.H)
+	fileSums map[string]string   // NWP-20261209-02: rel -> the content hash of a large file this walk sealed or reused
 	gPending []groupPending      // groups THIS walk chunked from a clean read; sealCacheRefresh stores them
 	gUsed    map[string]bool     // keys this walk reused or chunked clean; saveGroups keeps only these
 	gHits    int                 // groups this walk reused by hash
@@ -711,12 +718,17 @@ type fileScanCache struct {
 type groupRec struct {
 	K string   `json:"k"`
 	C []string `json:"c"`
+	// H is per member, in walk order: the content hash of a regular member, "" for any other (NWP-20261209-02). Never
+	// a rel: the file keeps the no-rel property. A record without it is a miss when the digest is on.
+	H []string `json:"h,omitempty"`
 }
 
-// groupPending is a group THIS walk chunked from a clean read: its key and its [start,end) manifest indices.
+// groupPending is a group THIS walk chunked from a clean read: its key, its [start,end) manifest indices, and its
+// members' content hashes (nil when the digest is off).
 type groupPending struct {
 	key        string
 	start, end int
+	h          []string
 }
 
 func scanCachePath(tag string) string {
@@ -736,7 +748,7 @@ func groupCachePath(tag string) string {
 }
 
 func newFileScanCache(dk []byte) *fileScanCache {
-	sc := &fileScanCache{tag: contentCacheTagFor(dk), m: map[string]scanEntry{}, groups: map[string][]string{}}
+	sc := &fileScanCache{tag: contentCacheTagFor(dk), m: map[string]scanEntry{}, groups: map[string][]string{}, gHashes: map[string][]string{}}
 	if p := groupCachePath(sc.tag); p != "" {
 		// NWP-20261201-12: sealCacheRefresh rewrites this file once a head commits, so its time is the last seal's.
 		if fi, err := os.Stat(p); err == nil {
@@ -750,6 +762,9 @@ func newFileScanCache(dk []byte) *fileScanCache {
 				var rec groupRec
 				if json.Unmarshal([]byte(line), &rec) == nil && rec.K != "" && len(rec.C) > 0 {
 					sc.groups[rec.K] = rec.C
+					if rec.H != nil {
+						sc.gHashes[rec.K] = rec.H
+					}
 				}
 			}
 		}
@@ -796,8 +811,38 @@ func (sc *fileScanCache) get(rel string, mtime, size int64, mode uint32) []strin
 
 func (sc *fileScanCache) put(rel string, mtime, size int64, mode uint32, chunks []string) {
 	sc.mu.Lock()
-	sc.m[rel] = scanEntry{Mtime: mtime, Size: size, Mode: mode, Fmt: tarEntryFormat, Chunks: append([]string(nil), chunks...)}
+	sc.m[rel] = scanEntry{Mtime: mtime, Size: size, Mode: mode, Fmt: tarEntryFormat, Chunks: append([]string(nil), chunks...), H: sc.fileSums[rel]}
 	sc.mu.Unlock()
+}
+
+// noteFileSum records the content hash of a large file this walk sealed or reused, for put (NWP-20261209-02).
+func (sc *fileScanCache) noteFileSum(rel, h string) {
+	if sc == nil || h == "" {
+		return
+	}
+	sc.mu.Lock()
+	if sc.fileSums == nil {
+		sc.fileSums = map[string]string{}
+	}
+	sc.fileSums[rel] = h
+	sc.mu.Unlock()
+}
+
+// getSumIf is getIf that, when want is set, also returns the stored content hash, and MISSES an entry that has none
+// (written by an older build, or with the digest off): the file is read once, its chunks are the same, nothing new
+// uploads (NWP-20261209-02). want false = getIf exactly.
+func (sc *fileScanCache) getSumIf(use bool, rel string, mtime, size int64, mode uint32, want bool) ([]string, string) {
+	cs := sc.getIf(use, rel, mtime, size, mode)
+	if cs == nil || !want {
+		return cs, ""
+	}
+	sc.mu.Lock()
+	h := sc.m[rel].H
+	sc.mu.Unlock()
+	if !isPsumHex(h) {
+		return nil, "" // no stored content hash: read it once
+	}
+	return cs, h
 }
 
 // save rewrites the cache atomically, keeping only the rels seen in THIS seal so a deleted file's entry can't
@@ -831,6 +876,7 @@ func (sc *fileScanCache) save(keep map[string]bool) {
 func (sc *fileScanCache) beginWalk() {
 	sc.mu.Lock()
 	sc.gPending, sc.gUsed = nil, map[string]bool{}
+	sc.fileSums = map[string]string{}
 	sc.gHits, sc.gTotal, sc.gSkipped = 0, 0, 0
 	sc.gRead, sc.gReadNanos = 0, 0
 	sc.writer.reset()
@@ -862,10 +908,32 @@ func (sc *fileScanCache) getGroupIf(use bool, key string) []string {
 	return sc.getGroup(key)
 }
 
+// getGroupSumIf is getGroupIf that, when want is set, also returns the members' stored content hashes, and MISSES a
+// record whose hashes are absent or do not fit g (one per member; 32 hex for a regular member, "" for any other).
+// want false = getGroupIf exactly (NWP-20261209-02).
+func (sc *fileScanCache) getGroupSumIf(use bool, key string, want bool, g []walkEnt) ([]string, []string) {
+	cs := sc.getGroupIf(use, key)
+	if cs == nil || !want {
+		return cs, nil
+	}
+	sc.mu.Lock()
+	hs := sc.gHashes[key]
+	sc.mu.Unlock()
+	if len(hs) != len(g) {
+		return nil, nil // written without content hashes: read it once
+	}
+	for i, e := range g {
+		if reg := e.info.Mode().IsRegular(); reg && !isPsumHex(hs[i]) || !reg && hs[i] != "" {
+			return nil, nil
+		}
+	}
+	return cs, hs
+}
+
 // noteGroup counts a flushed group. A hit keeps its key for saveGroups; a clean miss also queues [start,end) for
 // sealCacheRefresh. A torn miss (a member changed, vanished or failed while it was read) is neither kept nor
 // queued, so its old entry drops at the next save and the next walk reads it again.
-func (sc *fileScanCache) noteGroup(key string, start, end int, hit, clean bool, files int) {
+func (sc *fileScanCache) noteGroup(key string, start, end int, hit, clean bool, files int, h []string) {
 	sc.mu.Lock()
 	defer sc.mu.Unlock()
 	if sc.gUsed == nil {
@@ -879,16 +947,24 @@ func (sc *fileScanCache) noteGroup(key string, start, end int, hit, clean bool, 
 		sc.gSkipped += files
 	case clean && start >= 0:
 		sc.gUsed[key] = true
-		sc.gPending = append(sc.gPending, groupPending{key, start, end})
+		sc.gPending = append(sc.gPending, groupPending{key, start, end, h})
 	}
 }
 
-func (sc *fileScanCache) putGroup(key string, chunks []string) {
+func (sc *fileScanCache) putGroup(key string, chunks, h []string) {
 	sc.mu.Lock()
 	if sc.groups == nil {
 		sc.groups = map[string][]string{}
 	}
+	if sc.gHashes == nil {
+		sc.gHashes = map[string][]string{}
+	}
 	sc.groups[key] = append([]string(nil), chunks...)
+	if h != nil {
+		sc.gHashes[key] = append([]string(nil), h...)
+	} else {
+		delete(sc.gHashes, key) // chunked with the digest off: no hashes for these chunks
+	}
 	sc.mu.Unlock()
 }
 
@@ -933,7 +1009,7 @@ func (sc *fileScanCache) saveGroups() {
 		if !sc.gUsed[k] || len(cs) == 0 {
 			continue
 		}
-		if b, err := json.Marshal(groupRec{K: k, C: cs}); err == nil {
+		if b, err := json.Marshal(groupRec{K: k, C: cs, H: sc.gHashes[k]}); err == nil {
 			f.Write(b)
 			f.Write([]byte("\n"))
 		}
@@ -970,7 +1046,7 @@ next:
 			}
 			hs = append(hs, h)
 		}
-		sc.putGroup(g.key, hs)
+		sc.putGroup(g.key, hs, g.h)
 	}
 	sc.saveGroups()
 }
@@ -1202,10 +1278,21 @@ func walkChunksExcl(src string, sc *fileScanCache, threshold int64, forceFull bo
 		// hash -- no file opened, no pipe, no goroutine -- exactly as the large-file arm reuses a scan-cache hit.
 		// The key covers every input of the group's tar bytes and the group starts its own cdcSplit, so its
 		// chunks are the ones a clean read would produce. forceFull bypasses it as it bypasses the file cache.
+		// NWP-20261209-02: with the digest on, a hit also needs every member's stored content hash, and it hands them
+		// to the builder with no read; a record without them is a miss (read once, same chunks).
+		want := acct != nil && acct.sum != nil
+		if mixed && want {
+			acct.sum.foldMixed(unit, g)
+		}
 		var key string
 		if sc != nil {
 			key = groupCacheKey(g)
-			if cached := sc.getGroupIf(!forceFull, key); cached != nil {
+			if cached, hs := sc.getGroupSumIf(!forceFull, key, want, g); cached != nil {
+				if want {
+					for i, e := range g {
+						acct.sum.addHit(e.rel, e.info, hs[i]) // the stored hash: no file is opened
+					}
+				}
 				for _, h := range cached {
 					i := emitCached(h)
 					if gs.start < 0 {
@@ -1214,7 +1301,7 @@ func walkChunksExcl(src string, sc *fileScanCache, threshold int64, forceFull bo
 					gs.end = i + 1
 				}
 				bump(regBytes) // skipped the read -> credit its bytes to progress at once
-				sc.noteGroup(key, gs.start, gs.end, true, true, regFiles)
+				sc.noteGroup(key, gs.start, gs.end, true, true, regFiles, nil)
 				if acct != nil && gs.start >= 0 {
 					acct.groups = append(acct.groups, gs)
 				}
@@ -1229,11 +1316,16 @@ func walkChunksExcl(src string, sc *fileScanCache, threshold int64, forceFull bo
 		// clean is written before CloseWithError, which is what ends cdcSplit's read, so reading it after the
 		// split returns is ordered behind that write (the tarErr argument in pushProfile's legacy arm).
 		clean := false
+		var sums []entrySum // NWP-20261209-02: written before CloseWithError, so ordered as clean is
+		var sumKey []byte
+		if want {
+			sumKey = acct.sum.key
+		}
 		readT0 := time.Now() // NWP-20261202-15: the read's wall time, the emitSeal waits on the seal pool included
 		pr, pw := io.Pipe()
 		go func() {
-			c, err := writeEntriesTarChecked(pw, g)
-			clean = c
+			c, ss, err := writeEntriesTarSummed(pw, g, sumKey)
+			clean, sums = c, ss
 			pw.CloseWithError(err)
 		}()
 		cdcSplit(pr, func(c []byte) {
@@ -1243,8 +1335,20 @@ func walkChunksExcl(src string, sc *fileScanCache, threshold int64, forceFull bo
 			}
 			gs.end = i + 1
 		})
+		var gh []string // the members' content hashes, for the group cache: "" for a non-regular member
+		if want {
+			for _, es := range sums {
+				acct.sum.add(es)
+			}
+			if len(sums) == len(g) {
+				gh = make([]string, len(g))
+				for i, es := range sums {
+					gh[i] = es.h
+				}
+			}
+		}
 		if sc != nil {
-			sc.noteGroup(key, gs.start, gs.end, false, clean, regFiles)
+			sc.noteGroup(key, gs.start, gs.end, false, clean, regFiles, gh)
 			sc.noteGroupRead(readT0)
 		}
 		if acct != nil && gs.start >= 0 {
@@ -1443,7 +1547,12 @@ func walkChunksExcl(src string, sc *fileScanCache, threshold int64, forceFull bo
 			// every seal with a plain `cp` (no `-p`), so every staged APK has a fresh mtime and this cache never
 			// hits. Adding `cp -p` as an optimisation -- an obvious thing for someone to do -- would have made
 			// the whole carry silently inert. Recording it in both arms removes that coupling entirely.
-			if cached := sc.getIf(!forceFull, rel, mt, sz, md); cached != nil {
+			want := acct != nil && acct.sum != nil // NWP-20261209-02: a hit then needs the stored content hash
+			if cached, ch := sc.getSumIf(!forceFull, rel, mt, sz, md, want); cached != nil {
+				if want {
+					acct.sum.addHit(rel, info, ch)
+					sc.noteFileSum(rel, ch) // so put keeps it
+				}
 				start, end := -1, -1
 				for _, h := range cached {
 					i := emitCached(h)
@@ -1462,18 +1571,24 @@ func walkChunksExcl(src string, sc *fileScanCache, threshold int64, forceFull bo
 				// `go` statement (goStmtAllowed pins walkChunks). The goroutine closes the pipe with the WRITE error
 				// only: a tear is not an error to the reader -- cdcSplit panics on a non-nil one and the whole seal
 				// would be refused.
+				var sumKey []byte
+				if want {
+					sumKey = acct.sum.key
+				}
+				var es entrySum // NWP-20261209-02: the entry the LAST read wrote
 				read := func(inf os.FileInfo) (start, end int, torn bool, err error) {
 					start, end = -1, -1
 					pr, pw := io.Pipe()
 					type readRes struct {
 						torn bool
+						es   entrySum
 						err  error
 					}
 					done := make(chan readRes, 1)
 					go func() {
-						tn, e := writeEntryTarChecked(pw, p, inf, rel)
+						tn, s, e := writeEntryTarSummed(pw, p, inf, rel, sumKey)
 						pw.CloseWithError(e)
-						done <- readRes{tn, e}
+						done <- readRes{tn, s, e}
 					}()
 					cdcSplit(pr, func(c []byte) {
 						i := emitSeal(c)
@@ -1484,6 +1599,7 @@ func walkChunksExcl(src string, sc *fileScanCache, threshold int64, forceFull bo
 						end = i
 					})
 					r := <-done
+					es = r.es
 					return start, end, r.torn, r.err
 				}
 				start, end, torn, werr := read(info)
@@ -1535,6 +1651,10 @@ func walkChunksExcl(src string, sc *fileScanCache, threshold int64, forceFull bo
 					seen[rel] = false
 				} else {
 					ranges = append(ranges, scanRange{rel, recMt, recSz, recMd, start, end + 1, 0})
+					if want {
+						acct.sum.add(es) // only the read whose range is kept: never a discarded torn read
+						sc.noteFileSum(rel, es.h)
+					}
 				}
 			}
 		} else {
@@ -1744,6 +1864,14 @@ var sealAfterEssentialCopy = func(path string) {}
 // writeTarEntryChecked is the single source of per-entry tar bytes. torn reports that the file changed between the
 // walk stat the header was built from and this copy (see below); the bytes written are the same either way.
 func writeTarEntryChecked(tw *tar.Writer, p string, info os.FileInfo, rel string) (torn bool, err error) {
+	torn, _, err = writeTarEntrySummed(tw, p, info, rel, nil)
+	return torn, err
+}
+
+// writeTarEntrySummed is writeTarEntryChecked that, with a non-nil key, also reports the entry it wrote and the
+// content hash of the bytes it copied (NWP-20261209-02, pkg_sum.go): the hash is taken from the same copy, through a
+// MultiWriter, so no file is read twice. A nil key hashes nothing; the bytes written are the same either way.
+func writeTarEntrySummed(tw *tar.Writer, p string, info os.FileInfo, rel string, key []byte) (torn bool, es entrySum, err error) {
 	// NWP-20260821-06 (ticket NW-b8b659735124, root-caused on lynx): SYMLINKS are SKIPPED, not carried.
 	// AliExpress's bundled U4 WebView plants absolute hash->hash symlinks in its v8_cache -- the first app
 	// data we carry that symlinks inside itself -- and before the lnk_file sepolicy grant the seal walk's
@@ -1765,29 +1893,38 @@ func writeTarEntryChecked(tw *tar.Writer, p string, info os.FileInfo, rel string
 	// entire point of the ticket.
 	if info.Mode()&os.ModeSymlink != 0 {
 		fmt.Fprintf(os.Stderr, "[seal] skip symlink %q (regenerable; symlinks are not roamed -- NWP-20260821-06)\n", rel)
-		return false, nil
+		return false, es, nil
 	}
 	hdr, err := tar.FileInfoHeader(info, "")
 	if err != nil {
-		return false, nil // matches tarDirTo: a bad header skips the entry rather than aborting the seal
+		return false, es, nil // matches tarDirTo: a bad header skips the entry rather than aborting the seal
 	}
 	hdr.Name = rel
 	normalizeTarOwnership(hdr)
+	es = entrySum{rel: filepath.ToSlash(rel), typ: hdr.Typeflag, mode: hdr.Mode}
 	if !info.Mode().IsRegular() {
-		return false, tw.WriteHeader(hdr)
+		err = tw.WriteHeader(hdr)
+		es.ok = err == nil
+		return false, es, err
 	}
 	f, err := sealOpenFile(p)
 	if err != nil {
-		return false, nil // vanished after the walk -> skip entirely (no header), matches tarDirTo
+		return false, es, nil // vanished after the walk -> skip entirely (no header), matches tarDirTo
 	}
 	defer f.Close()
 	if err := tw.WriteHeader(hdr); err != nil {
-		return false, err
+		return false, es, err
+	}
+	var dst io.Writer = tw
+	var mac hash.Hash
+	if key != nil {
+		mac = newContentMAC(key)
+		dst = io.MultiWriter(tw, mac)
 	}
 	sealAfterEssentialCopy(p)
-	n, err := io.CopyN(tw, f, hdr.Size)
+	n, err := io.CopyN(dst, f, hdr.Size)
 	if err != nil && err != io.EOF {
-		return false, err
+		return false, es, err
 	}
 	// NWP-20261024-03: report a TORN read -- the file changed between the walk stat the header was built from and
 	// this copy. A short copy is one; a post-copy fstat that disagrees with the header's size (growth: the copy was
@@ -1799,10 +1936,13 @@ func writeTarEntryChecked(tw *tar.Writer, p string, info os.FileInfo, rel string
 		torn = true
 	}
 	if n < hdr.Size { // shrank mid-seal: zero-pad to the declared size so the tar stays consistent
-		_, err = io.CopyN(tw, zeroReader{}, hdr.Size-n)
-		return torn, err
+		_, err = io.CopyN(dst, zeroReader{}, hdr.Size-n)
 	}
-	return torn, nil
+	es.size, es.ok = hdr.Size, err == nil
+	if mac != nil {
+		es.h = sumHex(mac)
+	}
+	return torn, es, err
 }
 
 func writeEntryTar(w io.Writer, p string, info os.FileInfo, rel string) error {
@@ -1812,12 +1952,18 @@ func writeEntryTar(w io.Writer, p string, info os.FileInfo, rel string) error {
 
 // writeEntryTarChecked is writeEntryTar that also reports a torn read (NWP-20261024-03).
 func writeEntryTarChecked(w io.Writer, p string, info os.FileInfo, rel string) (bool, error) {
+	torn, _, err := writeEntryTarSummed(w, p, info, rel, nil)
+	return torn, err
+}
+
+// writeEntryTarSummed is writeEntryTarChecked that also reports the entry it wrote (writeTarEntrySummed).
+func writeEntryTarSummed(w io.Writer, p string, info os.FileInfo, rel string, key []byte) (bool, entrySum, error) {
 	tw := tar.NewWriter(w)
-	torn, err := writeTarEntryChecked(tw, p, info, rel)
+	torn, es, err := writeTarEntrySummed(tw, p, info, rel, key)
 	if err != nil {
-		return torn, err
+		return torn, es, err
 	}
-	return torn, tw.Flush()
+	return torn, es, tw.Flush()
 }
 
 // sealAfterGroupedRead runs in writeGroupedEntry once a small file's bytes are read into memory and before the
@@ -1839,16 +1985,25 @@ func writeEntriesTar(w io.Writer, ents []walkEnt) error {
 // walk stat describes (NWP-20261119-01): clean is false when any member changed while it was read, vanished, or
 // was skipped. Only a clean group may enter the group cache. The bytes written are the same either way.
 func writeEntriesTarChecked(w io.Writer, ents []walkEnt) (clean bool, err error) {
+	clean, _, err = writeEntriesTarSummed(w, ents, nil)
+	return clean, err
+}
+
+// writeEntriesTarSummed is writeEntriesTarChecked that also reports, parallel to ents, the entry each member wrote
+// (writeGroupedEntrySummed; NWP-20261209-02). A nil key hashes nothing.
+func writeEntriesTarSummed(w io.Writer, ents []walkEnt, key []byte) (clean bool, sums []entrySum, err error) {
 	tw := tar.NewWriter(w)
 	clean = true
+	sums = make([]entrySum, 0, len(ents))
 	for _, e := range ents {
-		c, err := writeGroupedEntryChecked(tw, e.path, e.info, e.rel)
+		c, es, err := writeGroupedEntrySummed(tw, e.path, e.info, e.rel, key)
 		if err != nil {
-			return false, err
+			return false, sums, err
 		}
+		sums = append(sums, es)
 		clean = clean && c
 	}
-	return clean, tw.Flush()
+	return clean, sums, tw.Flush()
 }
 
 // writeGroupedEntry writes one entry of a group. A group's chunks span several files, so an entry cannot be discarded
@@ -1866,9 +2021,16 @@ func writeGroupedEntry(tw *tar.Writer, p string, info os.FileInfo, rel string) e
 // writeTarEntryChecked reported a tear, or its header could not be built (NWP-20261119-01). A symlink skip and a
 // non-regular header are clean: both follow from the stat alone. The bytes written are unchanged.
 func writeGroupedEntryChecked(tw *tar.Writer, p string, info os.FileInfo, rel string) (clean bool, err error) {
-	fallback := func() (bool, error) {
-		torn, err := writeTarEntryChecked(tw, p, info, rel)
-		return !torn, err
+	clean, _, err = writeGroupedEntrySummed(tw, p, info, rel, nil)
+	return clean, err
+}
+
+// writeGroupedEntrySummed is writeGroupedEntryChecked that also reports the entry it wrote: the content hash is of buf,
+// the bytes last read and written (NWP-20261209-02). A nil key hashes nothing; the bytes written are the same.
+func writeGroupedEntrySummed(tw *tar.Writer, p string, info os.FileInfo, rel string, key []byte) (clean bool, es entrySum, err error) {
+	fallback := func() (bool, entrySum, error) {
+		torn, es, err := writeTarEntrySummed(tw, p, info, rel, key)
+		return !torn, es, err
 	}
 	if !info.Mode().IsRegular() {
 		return fallback()
@@ -1880,7 +2042,7 @@ func writeGroupedEntryChecked(tw *tar.Writer, p string, info os.FileInfo, rel st
 	}
 	f, err := sealOpenFile(p)
 	if err != nil {
-		return false, nil // vanished after the walk -> skip entirely (no header), matches writeTarEntry
+		return false, es, nil // vanished after the walk -> skip entirely (no header), matches writeTarEntry
 	}
 	defer f.Close()
 	sealAfterEssentialCopy(p)
@@ -1895,28 +2057,28 @@ func writeGroupedEntryChecked(tw *tar.Writer, p string, info os.FileInfo, rel st
 	}
 	buf, fi, ok, err := read()
 	if err != nil {
-		return false, err
+		return false, es, err
 	}
 	if !ok {
-		_, err := writeTarEntryChecked(tw, p, info, rel)
-		return false, err
+		_, es, err := writeTarEntrySummed(tw, p, info, rel, key)
+		return false, es, err
 	}
 	whole := int64(len(buf)) == info.Size() && fi.Size() == info.Size() && fi.ModTime().Equal(info.ModTime())
 	hdrInfo := info
 	if !whole {
 		fmt.Fprintf(os.Stderr, "[seal] %q changed while it was read -> reading it once more\n", rel)
 		if _, err := f.Seek(0, io.SeekStart); err != nil {
-			_, err := writeTarEntryChecked(tw, p, info, rel)
-			return false, err
+			_, es, err := writeTarEntrySummed(tw, p, info, rel, key)
+			return false, es, err
 		}
 		first := fi
 		buf, fi, ok, err = read()
 		if err != nil {
-			return false, err
+			return false, es, err
 		}
 		if !ok {
-			_, err := writeTarEntryChecked(tw, p, info, rel)
-			return false, err
+			_, es, err := writeTarEntrySummed(tw, p, info, rel, key)
+			return false, es, err
 		}
 		if int64(len(buf)) != fi.Size() || !fi.ModTime().Equal(first.ModTime()) {
 			fmt.Fprintf(os.Stderr, "[seal] %q changed while it was read twice -> sealed as last read\n", rel)
@@ -1925,16 +2087,22 @@ func writeGroupedEntryChecked(tw *tar.Writer, p string, info os.FileInfo, rel st
 	}
 	hdr, err := tar.FileInfoHeader(hdrInfo, "")
 	if err != nil {
-		return false, nil // matches writeTarEntry: a bad header skips the entry rather than aborting the seal
+		return false, es, nil // matches writeTarEntry: a bad header skips the entry rather than aborting the seal
 	}
 	hdr.Name = rel
 	normalizeTarOwnership(hdr)
 	hdr.Size = int64(len(buf))
 	if err := tw.WriteHeader(hdr); err != nil {
-		return false, err
+		return false, es, err
 	}
 	_, err = tw.Write(buf)
-	return whole, err
+	es = entrySum{rel: filepath.ToSlash(rel), typ: hdr.Typeflag, mode: hdr.Mode, size: hdr.Size, ok: err == nil}
+	if key != nil {
+		mac := newContentMAC(key)
+		mac.Write(buf)
+		es.h = sumHex(mac)
+	}
+	return whole, es, err
 }
 
 // tarEntryFormat is the version of the BYTES writeTarEntry emits for a given file. Bump it whenever this

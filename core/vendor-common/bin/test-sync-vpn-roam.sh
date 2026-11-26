@@ -36,6 +36,11 @@
 # NWP-20261202-39: ready_cases, under every shell found, each line tagged [<sh>]: vpn_apply's readiness gate (F1-F4).
 # Its mutants M1-M4 print one verdict per shell and are convicted only by the cases each one names.
 #
+# NWP-20261215-01: due_cases, under every shell found, each line tagged [<sh>]: on the installed path the grant leaves
+# $STATE/.syncdue.<uid> and the seed-home op runs the sync apply after the switch (docs/product-decisions.md
+# 2026-11-21, option (a)); a marker the grant cannot write means the grant applies itself (Y1-Y6). Its mutants print
+# one verdict per shell and are convicted only by the cases each one names.
+#
 #   bash test-sync-vpn-roam.sh                      # the cases
 #   bash test-sync-vpn-roam.sh --mutate             # ... plus mutations that must each CONVICT the suite
 #   MUTJOBS=8 bash test-sync-vpn-roam.sh --mutate   # the same, 8 mutants at a time; verdicts print in order
@@ -101,6 +106,8 @@ am(){ echo "am $*" >> "$T/trace"; }
 # arm reads it as installed (its NWP-20261122-03 read); every other pm call answers nothing, as before.
 pm(){ local _pa; case "$*" in "list packages -U "*) for _pa; do :; done; printf 'package:%s uid:1110234\n' "$_pa" ;; esac; return 0; }
 sleep(){ :; }
+# NWP-20261211-06: every VPN app here is installed and fetched; test-vpn-defer-uninstalled.sh runs the real one.
+vpn_app_waiting(){ return 1; }
 # roamd runs under mksh, where print exists; qn and the WG raise line use `print -r --` and run under bash here.
 print() { local nl=1; while [ $# -gt 0 ]; do case "$1" in -rn|-nr) nl=0; shift ;; -r) shift ;; --) shift; break ;; *) break ;; esac; done; if [ "$nl" = 1 ]; then printf "%s\n" "$*"; else printf "%s" "$*"; fi; }
 EOS
@@ -655,26 +662,9 @@ sync_seal_capture '$U' 10"
     && ok "S-W5: the pend lines merge into the existing record, sorted, with no temp left" || no "S-W5: the pend-line merge is wrong"
   done_fx
 
-  # ================================ ordering: strictly after acct_reload, both paths =======================
-  grant_run() {  # grant_run <deferred y|n> -> trace in $T/trace
-    local body; body=$(printf '%s\n' "$GRANT" | sed "s#/data/#$T/data/#g")
-    mkdir -p "$T/data/nowhere"
-    [ "$1" = y ] && mkdir -p "$T/data/user/10/com.nowhere.chooser/.nowhere-odhold/com.google.android.gms"
-    run "ACCT_AUTH_PKG=com.google.android.gms; PLAY_STORE_PKG=com.android.vending
-nav_apply(){ echo nav_apply >> \"\$T/trace\"; }; aod_apply(){ echo aod_apply >> \"\$T/trace\"; }; home_pin(){ echo home_pin >> \"\$T/trace\"; }; a11y_apply(){ :; }; autofill_apply(){ :; }; shortcut_apply(){ :; }; keystore_register_all(){ :; }; ks_in_dir(){ return 1; }
-grant_perms_for(){ :; }; _ms(){ echo 0; }; _tlog(){ :; }
-acct_reload(){ echo acct_reload >> \"\$T/trace\"; }; sync_apply(){ echo sync_apply >> \"\$T/trace\"; }
-$body"
-  }
-  order() { grep -E '^(acct_reload|sync_apply)$' "$T/trace" 2>/dev/null | tr '\n' ' '; }
-  fresh; grant_run n
-  [ "$(order)" = "acct_reload sync_apply " ] && ok "grant (installed path): sync_apply runs once, STRICTLY after acct_reload" || no "grant order: $(order)"
-  done_fx
-  fresh; grant_run y
-  [ -z "$(order)" ] && logged 'sync: apply for user 10 deferred' \
-    && ok "grant (deferred path): neither the reload nor the apply runs, and the deferral is logged" || no "grant deferred path ran an apply"
-  done_fx
-
+  # ================================ ordering: strictly after acct_reload ===================================
+  # The grant's two paths and the seed-home op that applies after the installed path's reload are due_cases' Y1-Y6
+  # (NWP-20261215-01), under every shell; odrestore's deferred reload is here.
   GBLK=$(printf '%s\n' "$ODRES" | sed -n '/^    if \[ "\$pkg" = "\$ACCT_AUTH_PKG" \]; then$/,/^    fi$/p')
   if has acct_reload "$GBLK"; then
     gms_run() {
@@ -905,6 +895,139 @@ $VPNUP" >/dev/null 2>&1
   [ "$x" = 0 ]
 }
 
+# due_cases <script> <shell> [quiet] -> 0 iff the sign-in's account-sync apply runs in the seed-home op, after the
+# switch to home (NWP-20261215-01; docs/product-decisions.md 2026-11-21, option (a)), under that shell. Each line is
+# tagged [<sh>] and names its case (Y1-Y6); bash runs as bash --posix, as in trunc_cases. Y1-Y4 stub acct_reload and
+# sync_apply with trace lines; Y5 runs the `in` arm's extracted clear line alone, not the whole arm; Y6 runs the REAL
+# sync functions with the helper stub. Every name it assigns is local.
+due_cases() {
+  local f="$1" sh="$2" quiet="${3:-}" psh p=0 x=0 FNS GRANT SEED CLR T U FILES good okr GSTUB SSTUB s
+  psh="$sh"; [ "$sh" = bash ] && psh="bash --posix"
+  ok(){ p=$((p+1)); [ -n "$quiet" ] || printf '  ok    [%s] %s\n' "$sh" "$1"; }
+  no(){ x=$((x+1)); printf '  FAIL  [%s] %s\n' "$sh" "$1"; }   # also in quiet mode: verdict reads the case ids
+
+  FNS=$(extract_fns "$f") || { no "Y0 EXTRACTION FAILED -- a sync/vpn function moved in $f"; return 1; }
+  GRANT=$(arm "$f" grant); SEED=$(arm "$f" seed-home)
+  CLR=$(arm "$f" in | sed -n '/^    rm -f "\$STATE\/.vpnapplied.\$uid" /{N;p;}')
+  has acct_reload "$GRANT" || { no "Y0 EXTRACTION FAILED -- the grant arm"; return 1; }
+  has 'seed_home "$uid"' "$SEED" || { no "Y0 EXTRACTION FAILED -- the seed-home arm"; return 1; }
+  has '.syncapplied.$uid' "$CLR" || { no "Y0 EXTRACTION FAILED -- the in arm's marker clear"; return 1; }
+  dfresh() {
+    T=$(mktemp -d -p "$W") || exit 2; U="$T/data/user/10"; FILES="$U/com.nowhere.chooser/files"
+    mkdir -p "$FILES" "$T/state" "$T/live" "$T/fw" "$T/data/nowhere" "$T/data/system/sync" "$T/data/system_ce/10"
+    : > "$T/fw/nowhere-vpnao.jar"; : > "$T/fw/nowhere-syncroam.jar"
+    printf 'tz=\nlocale=en-US\n' > "$FILES/nowhere-prefs"
+    good="$T/good"; printf 'nowhere-sync 1\nmaster 1\nsync 1 com.google gmail-ls %s\nsync 0 com.google com.android.calendar %s\nend 2\n' "$ACCT" "$ACCT" > "$good"
+    okr="$T/okr"; printf 'OK master=1 rows=2 applied=2 pending=0 mismatch=0\n' > "$okr"
+  }
+  # drun <syncout> <shell text>: as suite's run, under $psh, REACHED echoed after the text, stdout kept in $T/out.
+  # $psh is unquoted on purpose: for bash it is two words, "bash --posix".
+  drun() {
+    T="$T" U="$U" LOG="$T/log" STATE="$T/state" RES="$T/res" SYNC_USER_ROOT="$T/data/user" VPN_USER_ROOT="$T/data/user" \
+      SYNC_FP_ROOT="$T/data" NOWHERE_VPN_JAR="$T/fw/nowhere-vpnao.jar" NOWHERE_SYNC_JAR="$T/fw/nowhere-syncroam.jar" \
+      APMODE=ok SETFAIL=0 SYNCOUT="$1" SYNCRC=0 TIMEOUTRC="" PICKWRITE="" \
+      $psh -c "name='$PROF'; uid=10; USERDIR='$U'
+$STUBS
+$FNS
+$2
+echo REACHED" > "$T/out" 2>/dev/null
+  }
+  # The grant's stubs. pm lists the Play Store for the user, so the grant's force-stop runs; am (STUBS) traces.
+  GSTUB='ACCT_AUTH_PKG=com.google.android.gms; PLAY_STORE_PKG=com.android.vending
+nav_apply(){ :; }; aod_apply(){ :; }; home_pin(){ :; }; a11y_apply(){ :; }; autofill_apply(){ :; }; shortcut_apply(){ :; }; keystore_register_all(){ :; }; ks_in_dir(){ return 1; }
+grant_perms_for(){ :; }; _ms(){ echo 0; }; _tlog(){ :; }
+pm(){ case "$*" in "list packages --user "*) echo package:com.android.vending ;; esac; return 0; }
+acct_reload(){ echo acct_reload >> "$T/trace"; }'
+  SSTUB='seed_home(){ echo seed_home >> "$T/trace"; SEED_VERDICT="OK seeded"; }; seed_aurora_installer(){ :; }
+acct_reload(){ echo acct_reload >> "$T/trace"; }'
+  dgrant() { drun "${2:-}" "$GSTUB
+$1
+$(printf '%s\n' "$GRANT" | sed "s#/data/#$T/data/#g")"; }
+  dseed() { drun "${2:-}" "$SSTUB
+$1
+$SEED"; }
+  TRSTUB='sync_apply(){ echo sync_apply >> "$T/trace"; }'
+  # dseq: the trace's checkin kick, reload, apply, Play force-stop and seed, in order, one word each
+  dseq() { sed -En -e 's/^am .*android.server.checkin.CHECKIN.*/checkin/p' -e 's/^am force-stop .*com.android.vending$/forcestop/p' \
+    -e '/^(acct_reload|sync_apply|seed_home)$/p' "$T/trace" 2>/dev/null | tr '\n' ' '; }
+  dlogged() { grep -qF -- "$1" "$T/log" 2>/dev/null; }
+  reached() { [ "$(tail -n 1 "$T/out" 2>/dev/null)" = REACHED ]; }
+
+  # Y1: the installed path reloads and leaves the due marker; the apply is not run here.
+  dfresh; dgrant "$TRSTUB"
+  s=$(dseq)
+  if reached && [ "$s" = "checkin acct_reload forcestop " ] && [ -f "$T/state/.syncdue.10" ] && [ "$(cat "$T/res" 2>/dev/null)" = OK ] \
+     && dlogged 'sync: apply for user 10 moved after the switch -> seed-home (NWP-20261215-01)'; then
+    ok "Y1 grant (installed): checkin kick, acct_reload, Play force-stop, NO sync_apply; .syncdue.10 left; logged; OK"
+  else no "Y1 grant (installed): seq '$s', marker $([ -f "$T/state/.syncdue.10" ] && echo set || echo absent), reply '$(cat "$T/res" 2>/dev/null)'"; fi
+  rm -rf "$T"
+  # Y2: the deferred path: no reload, no apply, no marker; both deferral lines logged.
+  dfresh; mkdir -p "$U/com.nowhere.chooser/.nowhere-odhold/com.google.android.gms"; dgrant "$TRSTUB"
+  s=$(dseq)
+  if reached && [ -z "$s" ] && [ ! -e "$T/state/.syncdue.10" ] && [ -f "$T/data/nowhere/acct-deferred-10" ] \
+     && dlogged 'GRANT acct_reload DEFERRED' && dlogged 'sync: apply for user 10 deferred with the account reload -> odrestore'; then
+    ok "Y2 grant (deferred): no acct_reload, no sync_apply, no .syncdue.10; both deferrals logged"
+  else no "Y2 grant (deferred): seq '$s', marker $([ -e "$T/state/.syncdue.10" ] && echo set || echo absent)"; fi
+  rm -rf "$T"
+  # Y3: the marker cannot be written (a directory there): the grant applies once, after the reload, and replies.
+  dfresh; mkdir "$T/state/.syncdue.10"; dgrant "$TRSTUB"
+  s=$(dseq)
+  if reached && [ "$s" = "checkin acct_reload sync_apply forcestop " ] && [ "$(cat "$T/res" 2>/dev/null)" = OK ] \
+     && dlogged 'sync: due marker for user 10 not written -> applied in the grant (NWP-20261215-01)'; then
+    ok "Y3 grant (.syncdue.10 a directory): sync_apply once, after acct_reload, in the grant; logged; OK"
+  else no "Y3 grant (.syncdue.10 a directory): seq '$s', reply '$(cat "$T/res" 2>/dev/null)'"; fi
+  # ... and that directory is no marker to seed-home: no second apply.
+  : > "$T/trace"; dseed "$TRSTUB"; s=$(dseq)
+  if reached && [ "$s" = "seed_home " ]; then ok "Y3 seed-home after the fallback: no second apply"
+  else no "Y3 seed-home after the fallback: seq '$s'"; fi
+  rm -rf "$T"
+  # Y4: seed-home with the marker applies once, BEFORE the page-2 seed, and removes the marker; again: no apply.
+  dfresh; : > "$T/state/.syncdue.10"; dseed "$TRSTUB"; s=$(dseq)
+  if reached && [ "$s" = "sync_apply seed_home " ] && [ ! -e "$T/state/.syncdue.10" ] && [ "$(cat "$T/res" 2>/dev/null)" = "OK seeded" ]; then
+    ok "Y4 seed-home with .syncdue.10: sync_apply once, before seed_home, no acct_reload; the marker is gone; the verdict is the reply"
+  else no "Y4 seed-home with .syncdue.10: seq '$s', marker $([ -e "$T/state/.syncdue.10" ] && echo set || echo gone), reply '$(cat "$T/res" 2>/dev/null)'"; fi
+  dseed "$TRSTUB"; s=$(dseq)
+  if reached && [ "$s" = "sync_apply seed_home seed_home " ]; then ok "Y4 a second seed-home applies nothing"
+  else no "Y4 a second seed-home: seq '$s'"; fi
+  rm -rf "$T"
+  dfresh; dseed "$TRSTUB"; s=$(dseq)
+  if reached && [ "$s" = "seed_home " ] && ! dlogged 'sync:'; then ok "Y4 seed-home with no marker: no sync_apply and no sync line"
+  else no "Y4 seed-home with no marker: seq '$s'"; fi
+  rm -rf "$T"
+  # Y5: the `in` arm's clear line (extracted and run alone) removes this uid's due marker.
+  dfresh; : > "$T/state/.syncdue.10"; : > "$T/state/.syncapplied.10"
+  drun "" "$CLR"
+  if reached && [ ! -e "$T/state/.syncdue.10" ] && [ ! -e "$T/state/.syncapplied.10" ]; then ok "Y5 the in arm's marker clear removes .syncdue.10"
+  else no "Y5 the in arm's marker clear left .syncdue.10 $([ -e "$T/state/.syncdue.10" ] && echo present || echo gone)"; fi
+  rm -rf "$T"
+  # Y6: the REAL sync_apply / sync_apply_once / sync_seal_capture: grant, seal (kept), seed-home (applied), seal (captures).
+  dfresh; cp "$good" "$FILES/nowhere-sync"
+  dgrant "" "$okr"
+  if reached && [ ! -e "$T/apargs" ] && [ -f "$T/state/.syncdue.10" ]; then ok "Y6 grant (installed, real sync_apply): no helper run, the marker left"
+  else no "Y6 grant (installed, real sync_apply): helper '$(cat "$T/apargs" 2>/dev/null)'"; fi
+  drun "$good" "sync_seal_capture '$U' 10"
+  if [ ! -e "$T/apargs" ] && cmp -s "$FILES/nowhere-sync" "$good" && dlogged 'sync: not applied yet this session for user 10'; then
+    ok "Y6 a seal before seed-home keeps the record (not applied yet)"
+  else no "Y6 a seal before seed-home: helper '$(cat "$T/apargs" 2>/dev/null)'"; fi
+  dseed "" "$okr"
+  if reached && [ "$(cat "$T/apargs" 2>/dev/null)" = "apply 10" ] && [ -e "$T/state/.syncapplied.10" ] && dlogged 'sync: applied for user 10: OK'; then
+    ok "Y6 seed-home applies the record (sync: applied for user 10)"
+  else no "Y6 seed-home: helper '$(cat "$T/apargs" 2>/dev/null)', marker $([ -e "$T/state/.syncapplied.10" ] && echo set || echo absent)"; fi
+  rm -f "$T/apargs"; drun "$good" "sync_seal_capture '$U' 10"
+  if [ -e "$T/apargs" ]; then ok "Y6 the next seal captures"; else no "Y6 the seal after seed-home did not capture"; fi
+  rm -rf "$T"
+  # ... and with no seed-home the seals neither apply nor capture: the record stands byte for byte.
+  dfresh; cp "$good" "$FILES/nowhere-sync"
+  dgrant "" "$okr"; drun "$okr" "sync_apply_retry 10; sync_seal_capture '$U' 10"; drun "$good" "sync_apply_retry 10; sync_seal_capture '$U' 10"
+  if [ ! -e "$T/apargs" ] && [ ! -e "$T/state/.syncapplied.10" ] && cmp -s "$FILES/nowhere-sync" "$good"; then
+    ok "Y6 no seed-home: the seals neither apply nor capture; the record is unchanged"
+  else no "Y6 no seed-home: helper '$(cat "$T/apargs" 2>/dev/null)'"; fi
+  rm -rf "$T"
+
+  [ -n "$quiet" ] || printf '  [%s] (%d ok, %d failed)\n' "$sh" "$p" "$x"
+  [ "$x" = 0 ]
+}
+
 echo "== as committed =="
 suite "$SUT"; RC=$?
 for s in $SHELLS; do
@@ -912,6 +1035,8 @@ for s in $SHELLS; do
   trunc_cases "$SUT" "$s" || RC=1
   echo "== vpnup readiness gate as committed [$s] =="
   ready_cases "$SUT" "$s" || RC=1
+  echo "== sync apply after the switch as committed [$s] =="
+  due_cases "$SUT" "$s" || RC=1
 done
 [ "$MUTATE" = no ] && { echo; [ "$RC" = 0 ] && echo "suite passed" || echo "suite FAILED"; exit $RC; }
 [ "$RC" = 0 ] || { echo; echo "suite already failing -- fix that before mutating"; exit $RC; }
@@ -926,19 +1051,21 @@ apply_mut() {  # $1 dest, $2.. sed args
   ! cmp -s "$d" "$SUT"
 }
 # verdict <mutant|control|trunc> <label> <sed args...> -> one line, or one line per shell for trunc (judged by
-# trunc_cases). verdict ready <label> <case ids> <sed args...> -> one line per shell, judged by ready_cases: CONVICTED
-# only when every named case fails under that shell, and the line names the failing cases. A mutant, a trunc mutant
-# and a ready mutant must be CONVICTED; a control must SURVIVE.
+# trunc_cases). verdict ready|due <label> <case ids> <sed args...> -> one line per shell, judged by ready_cases (F ids)
+# or due_cases (Y ids, NWP-20261215-01): CONVICTED only when every named case fails under that shell, and the line
+# names the failing cases. A mutant, a trunc mutant, a ready mutant and a due mutant must be CONVICTED; a control
+# must SURVIVE.
 verdict() {
-  local kind="$1" l="$2" m tag="" sh ids="" out got id miss; shift 2; m=$(mktemp -p "$W") || exit 2
-  [ "$kind" = ready ] && { ids="$1"; shift; }
+  local kind="$1" l="$2" m tag="" sh ids="" out got id miss cf=ready_cases; shift 2; m=$(mktemp -p "$W") || exit 2
+  case "$kind" in ready|due) ids="$1"; shift ;; esac
+  [ "$kind" = due ] && cf=due_cases
   [ "$kind" = control ] && tag="CONTROL: "
   if ! apply_mut "$m" "$@"; then
     printf '  ⚠ NOT APPLIED  %s%s -- sed failed or changed nothing; NOT a conviction\n' "$tag" "$l"; rm -f "$m"; return
   fi
-  if [ "$kind" = ready ]; then
+  if [ "$kind" = ready ] || [ "$kind" = due ]; then
     for sh in $SHELLS; do
-      out=$(ready_cases "$m" "$sh" quiet); got=$(sed -n 's/^  FAIL  \[[^]]*\] \(F[0-9]\) .*/\1/p' <<<"$out" | tr '\n' ' ')
+      out=$($cf "$m" "$sh" quiet); got=$(sed -n 's/^  FAIL  \[[^]]*\] \([FY][0-9]\) .*/\1/p' <<<"$out" | sort -u | tr '\n' ' ')
       miss=""; for id in $ids; do case " $got" in *" $id "*) ;; *) miss="$miss $id" ;; esac; done
       if [ -z "$miss" ]; then printf '  convicted   %s [%s] by %s\n' "$l" "$sh" "${got% }"
       else printf '  ⚠ SURVIVED  %s [%s] -- not convicted by%s (failed: %s)\n' "$l" "$sh" "$miss" "${got:-none}"; fi
@@ -963,7 +1090,7 @@ verdict() {
 MN=0; EXP=0; MTMP=$(mktemp -d -p "$W") || exit 2
 queue() {
   MN=$((MN + 1))
-  case "$1" in trunc|ready) EXP=$((EXP + NSH)) ;; *) EXP=$((EXP + 1)) ;; esac
+  case "$1" in trunc|ready|due) EXP=$((EXP + NSH)) ;; *) EXP=$((EXP + 1)) ;; esac
   if [ "${MUTJOBS:-1}" -gt 1 ]; then
     while [ "$(jobs -rp | wc -l)" -ge "$MUTJOBS" ]; do command sleep 0.2; done
     verdict "$@" > "$MTMP/$MN.res" &
@@ -975,11 +1102,28 @@ mutant() { queue mutant "$@"; }
 control() { queue control "$@"; }
 truncmut() { queue trunc "$@"; }
 readymut() { queue ready "$@"; }
-mutant "grant applies sync BEFORE acct_reload" \
-  -e '/^      sync_apply "\$uid"   # NWP-20261010-15: STRICTLY after acct_reload/d' \
-  -e 's/^      acct_reload "\$uid"$/      sync_apply "$uid"\n      acct_reload "$uid"/'
-mutant "grant's deferred branch applies sync anyway (before the accounts exist)" \
+duemut() { queue due "$@"; }
+# NWP-20261215-01: the sign-in's sync apply runs in seed-home, after the switch (due_cases, Y ids, every shell).
+duemut "the grant's failed-marker fallback applies sync BEFORE acct_reload (Y3)" "Y3" \
+  -e '/^  grant)$/,/^    ;;$/{/^        sync_apply "\$uid"   # NWP-20261010-15: STRICTLY after acct_reload/d;}' \
+  -e '/^  grant)$/,/^    ;;$/s/^      acct_reload "\$uid"$/      sync_apply "$uid"\n      acct_reload "$uid"/'
+duemut "grant's deferred branch applies sync anyway (before the accounts exist) (Y2)" "Y2" \
   -e 's/^      echo "\[roamd\] sync: apply for user \$uid deferred.*$/      sync_apply "$uid"/'
+duemut "sync_apply left in the grant beside the due marker (Y1)" "Y1" \
+  -e '/^  grant)$/,/^    ;;$/s/^\(        echo "\[roamd\] sync: apply for user \$uid moved after the switch.*\)$/\1\n        sync_apply "$uid"/'
+duemut "sync_apply dropped from seed-home (Y4, Y6)" "Y4 Y6" \
+  -e '/^  seed-home)$/,/^    ;;$/{/^      sync_apply "\$uid"$/d;}'
+duemut "acct_reload moved into seed-home with the apply (Y1, Y4)" "Y1 Y4" \
+  -e '/^  grant)$/,/^    ;;$/{/^      acct_reload "\$uid"$/d;}' \
+  -e '/^  seed-home)$/,/^    ;;$/s/^      sync_apply "\$uid"$/      acct_reload "$uid"\n      sync_apply "$uid"/'
+duemut "the due marker is written on the deferred path too (Y2)" "Y2" \
+  -e 's#^\(      echo "\[roamd\] sync: apply for user \$uid deferred with the account reload.*\)$#\1\n      ( : > "$STATE/.syncdue.$uid" ) 2>>"$LOG"#'
+duemut "seed-home applies without checking the due marker (Y4)" "Y4" \
+  -e '/^  seed-home)$/,/^    ;;$/s/^    if \[ -f "\$STATE\/.syncdue.\$uid" \]; then$/    if true; then/'
+duemut "the grant's failed-marker fallback is removed (Y3)" "Y3" \
+  -e '/^  grant)$/,/^    ;;$/{/^        sync_apply "\$uid"   # NWP-20261010-15/d;}'
+duemut "the in arm's marker clear no longer names .syncdue (Y5)" "Y5" \
+  -e '/^  in)$/,/^    ;;$/s/ "\$STATE\/.vpnwhy.\$uid" "\$STATE\/.syncdue.\$uid" \\$/ "$STATE\/.vpnwhy.$uid" \\/'
 mutant "sync capture runs before this session's apply" \
   -e 's/^  if \[ ! -e "\$STATE\/.syncapplied.\$_uid" \]; then$/  if false; then/'
 mutant "vpn capture runs before this session's apply" \
@@ -1073,7 +1217,7 @@ mutant "a malformed stat line is accepted" \
 mutant "F1: the deferred carry replaces a VPN the user chose this session" \
   -e 's/^  if \[ "\$_live" != null \] && \[ "\$_live" != "\$_pkg" \]; then$/  if false; then/'
 mutant "F1: an unreadable live setting is taken as a different choice" \
-  -e 's/^  \[ -n "\$_live" \] || return 0$/  :/'
+  -e 's/^  \[ -n "\$_live" \] || { VPN_DR_WHY=liveunread; return 0; }$/  :/'
 mutant "F2: the seal retry re-chooses (and applies this session's pick)" \
   -e 's/^  _r=\$(vpn_apply_choice "\$_uid" "\$_src" "\$_pkg" "\$_lock" .*$/  _r=$(vpn_apply "$_uid")/'
 mutant "F2: the retry consumes whatever pick is there" \

@@ -366,8 +366,8 @@ suite() {
   pl=$(printf '%s\n' "$outarm" | grep -B1 '^    a11y_seal_capture "\$USERDIR" "\$uid"' | head -n 1)
   case "$pl" in *'aod_seal_capture "$USERDIR" "$uid"'*) pl=yes ;; *) pl=no ;; esac
   if [ "$n" = 1 ] && [ "$pl" = yes ]; then ok "P1 out calls a11y_seal_capture once, right after aod_seal_capture"; else no "P1 out call missing, repeated or misplaced ($n, after aod: $pl)"; fi
-  n=$(printf '%s\n' "$grantarm" | grep -c '^    a11y_apply "\$uid"')
-  pl=$(printf '%s\n' "$grantarm" | grep -B1 '^    a11y_apply "\$uid"' | head -n 1)
+  n=$(printf '%s\n' "$grantarm" | grep -c '^      a11y_apply "\$uid"')
+  pl=$(printf '%s\n' "$grantarm" | grep -B1 '^      a11y_apply "\$uid"' | head -n 1)
   case "$pl" in *'aod_apply "$uid"'*) pl=yes ;; *) pl=no ;; esac
   if [ "$n" = 1 ] && [ "$pl" = yes ]; then ok "P2 grant calls a11y_apply once, right after aod_apply"; else no "P2 grant call missing, repeated or misplaced ($n, after aod: $pl)"; fi
   n=$(printf '%s\n' "$inarm" | grep -c '^    rm -f "\$STATE/.a11yapplied.\$uid" 2>/dev/null')
@@ -432,7 +432,7 @@ mutant "N8 the framework rule narrowed to the no-/ form" \
 mutant "N9 the out call removed" \
   '/^    a11y_seal_capture "\$USERDIR" "\$uid"/d'
 mutant "N10 the grant call removed" \
-  '/^    a11y_apply "\$uid"  #/d'
+  '/^      a11y_apply "\$uid"  #/d'
 mutant "N11 the in arm's marker clear dropped" \
   '/^    rm -f "\$STATE\/.a11yapplied.\$uid" 2>\/dev\/null/d'
 mutant "N12 apply keeps a live null as an entry" \

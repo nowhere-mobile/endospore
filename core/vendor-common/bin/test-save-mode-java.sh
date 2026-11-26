@@ -71,4 +71,7 @@ mut "M6 SAVE-NET sent only on a change" ChooserActivity \
 mut "M7 the picker gains a Cancel button" ProfileActivity \
   's/(\n(\s+))(SheetDialog\.picker\(this, StorageSheets\.saveMode\(cur\[0\]\))/$1new android.app.AlertDialog.Builder(this).setNegativeButton("Cancel", null).show();$1$3/' \
   "the picker has no Cancel or OK button" || fails=$((fails+1))
+mut "M8 the row goes back to Your apps" ProfileActivity \
+  's/(\n( +)playRow\(more\);[^\n]*\n)/$1$2addSaveModeRow(ll);\n/' \
+  "the row is on Data, not Your apps" || fails=$((fails+1))
 [ "$fails" -eq 0 ] && echo "== all mutations convicted" || { echo "== $fails mutation(s) not convicted"; exit 1; }

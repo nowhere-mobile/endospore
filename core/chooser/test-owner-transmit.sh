@@ -68,7 +68,8 @@ else
 fi
 
 echo "== transmit is two-way and reachable =="
-grep -q 'setContentView(buildMessagesCallsMenu())' "$SUT" && ok "the owner menu opens the Messages & calls submenu" || no "no Messages & calls submenu entry"
+# NWP-20261211-14: Inbox and Compose are rows of Owner settings › Lines & calls (buildOwnerGroup's cases).
+grep -q 'row = osRow(p, key, "Inbox", ' "$SUT" && grep -q 'row = osRow(p, key, "Compose", ' "$SUT" && ok "Owner settings › Lines & calls holds the Inbox and Compose rows" || no "no Inbox or Compose row on Lines & calls"
 grep -q 'setContentView(buildOwnerComposeScreen(null, -1))' "$SUT" && ok "Compose is an owner-menu entry (initiate)" || no "no Compose owner-menu entry"
 grep -q 'setContentView(buildOwnerComposeScreen(from, arrivedSub, when))' "$SUT" && ok "Reply opens Compose pre-filled with the sender" || no "no Reply-to-Compose wiring"
 grep -q 'createForSubscriptionId(sim.subId)' "$SUT" && ok "the text is sent on the unbound SIM's own subId" || no "SMS not pinned to the unbound SIM's subId"

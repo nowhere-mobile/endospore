@@ -181,7 +181,7 @@ PY
 
 smut "m1 the write removed" -e '/^           printf .v=1 bundles=/,/ "\$STATE\/grant-timing" 2>\/dev\/null$/c\           :'
 smut "m2 bundles counted after the sweep" \
-  -e '/^    _gtb=0; /{h;d;}' -e '/^    _tt=\$(_ms); keystore_register_all; _tlog grant-keystore "\$_tt"$/G'
+  -e '/^    _gtb=0; /{h;d;}' -e '/^    _tt=\$(_ms); keystore_register_all grant; _tlog grant-keystore "\$_tt"$/G'
 mut "m3 the deviceScope guard dropped" report_issue.go 'if !deviceScope \{(\n\t+for k, v := range grantTimingStatus)' 'if true {\1'
 mut "m4 the reader accepts a non-digit value" grant_timing.go 'bundles=\(\[0-9\]\{1,9\}\)' 'bundles=([^ ]{1,9})'
 smut "m5 the top-of-arm rm removed" -e '/^    if \[ -n "\${STATE:-}" \]; then rm -f "\$STATE\/grant-timing" 2>\/dev\/null; fi$/d'

@@ -16,15 +16,32 @@
 #   the #de restore is running then and `no-overlap` otherwise, then writes ce-reown-end;
 #   restorecon -R "$USERDIR" sleeps 0.3 s and writes ce-relabel-end;
 #   relabel_launcher, acct_restore, nowhere_db_fix (the MMS remap) and the $RES write record whether the CE marks exist.
+# (Superseded by NWP-20261122-21: "the agent's #de restore ... waits (bounded) until the CE stub has decided" and
+# "polls ... for de-start, records `overlap` when the #de restore is running then" -- #de starts as lane D beside the vault
+# restore (in_lanes_early), long before the CE job, so a CE job in the FOREGROUND would still find it running and the
+# check could not see the `&` dropped. The #de side the CE job now runs beside is the arm's wait for lane D and the DE
+# reown after it: remap_per_pkg of the DE dir writes de-reown-start, and the CE stub polls (0.1 s, at most 5 s; not at all
+# when the case's #de fails, so no DE reown runs) for de-reown-start and records `overlap` when it appears inside the CE
+# job, `no-overlap` otherwise. The #de stub writes de-start, waits (bounded) for the file NOWHERE_KEEP_WAIT names, as the
+# agent does, then writes de-end; the vault stub creates the file NOWHERE_KEEP_READY names.)
+# NWP-20261122-21: #sys's restore runs as lane S beside the vault: acct_fetch is a stub that stages acct-hold-11, records the CE marks, writes sys-fetched and returns the case's
+# #sys status; the vault stub waits (bounded) for sys-fetched, a vault slower than the #sys fetch. acct_restore is a stub
+# of its contract: with a second argument it uses that status, without one it calls acct_fetch; 5 stays 5, else 0.
 #   O1 vault 0, #de 0: `overlap` recorded (the CE reown ran while the #de restore ran)
+#      (Superseded by NWP-20261122-21: "while the #de restore ran" -- while the arm's #de side ran: the DE reown started
+#      inside the CE job.)
 #   O2 the MMS remap (TELDB present) runs only after ce-relabel-end, and its log line follows the barrier's
 #      TIMING reown-ce-wait line
 #   O3 #de exit 5 (BLANK NET): RES is written only after ce-relabel-end; the same for a #sys exit 5
 #   O4 the vault restore fails: no background job, nothing waited, RES is BLANK as before
+#      (Superseded in part by NWP-20261122-21: "nothing waited" -- lanes D and S start beside the vault, and the failure
+#      arm stops and waits for them: no CE job and no DE reown runs, and no acct-hold-11 is left.)
 #   O5 the log holds exactly one each of TIMING reown-ce, restorecon-ce and reown-ce-wait; the summary holds two
 #      `phase=reown` lines (the CE wait and the #de tail; no media dir, so no #media tail)
 #   O6 relabel_launcher runs before ce-reown-start
 #   O7 acct_restore runs only after ce-relabel-end (it removes the account marks under $USERDIR)
+#   O8 (NWP-20261122-21) lane S's #sys fetch ran before ce-reown-start (beside the vault), exactly once: acct_restore
+#      read its status and did not fetch again
 # #media, #apps and keystore_fetch are NOT pinned to the barrier: they never write $USERDIR.
 #
 #   bash test-signin-ce-reown-overlap.sh              # the cases
@@ -73,7 +90,7 @@ reroot() { printf '%s\n' "$1" | sed -E -e 's#([" ])/data/#\1$ROOT/data/#g' -e 's
 nleft() { printf '%s\n' "$1" | sed -E 's/(^|[[:space:]])#.*$//' | sed 's#\$ROOT/data/##g' | grep -cE '(^|[^[:alnum:]_])/data/'; }
 
 suite() {  # suite <roamd.sh> <shell> [quiet] -> 0 all ok, 1 a case failed, 2 the harness could not run
-  local f="$1" SH="$2" quiet="${3:-}" p=0 x=0 QN IST KID MS TL SS IN RI R n PF NOID=0 WRONGSH=0 HARN="" HARNN=0 HARN1=""
+  local f="$1" SH="$2" quiet="${3:-}" p=0 x=0 QN IST KID MS TL SS IEL IN RI R n PF NOID=0 WRONGSH=0 HARN="" HARNN=0 HARN1=""
   say() { [ -n "$quiet" ] || printf '%s\n' "$1"; }
   chk() {
     local l="$1"; shift
@@ -93,15 +110,17 @@ suite() {  # suite <roamd.sh> <shell> [quiet] -> 0 all ok, 1 a case failed, 2 th
   MS=$(line_fn_of "$f" _ms)
   TL=$(line_fn_of "$f" _tlog)
   IN=$(arm_of "$f" in)
+  IEL=$(fn_of "$f" in_lanes_early)   # NWP-20261211-04: lanes M and K start in it, beside the vault restore
+  [ -n "$IEL" ] || IEL='in_lanes_early() { return 0; }'   # a roamd before NWP-20261211-04: the arm never calls it
   for n in QN IST KID SS MS TL; do
     eval "[ -n \"\$$n\" ]" || { echo "EXTRACTION FAILED: helper $n not found in $f" >&2; return 2; }
   done
   case "$IN" in *'echo "NEEDKEY" > "$RES"'*'"${name}#de"'*'acct_restore "$uid"'*'nowhere_db_fix mms-remap'*'echo "OK $uid" > "$RES"'*) ;;
     *) echo "EXTRACTION FAILED: the in arm in $f" >&2; return 2 ;; esac
-  RI=$(reroot "$IN")
+  RI=$(reroot "$IN"); IEL=$(reroot "$IEL")
   n=$(printf '%s\n' "$RI" | grep -o '\$ROOT/data/' | grep -c .)
   [ "$n" -ge 5 ] || { echo "RE-ROOT FAILED: the in arm has $n rewritten paths, want >= 5" >&2; return 2; }
-  n=$(nleft "$RI")
+  n=$(nleft "$RI$IEL")
   [ "$n" = 0 ] || { echo "RE-ROOT INCOMPLETE: the in arm keeps $n absolute /data path(s) in live code" >&2; return 2; }
   n=$(printf '%s\n' "$RI" | grep -c '\$ROOT/system/bin/nowhere_db_fix mms-remap')
   [ "$n" = 1 ] || { echo "RE-ROOT FAILED: the MMS remap's nowhere_db_fix ($n rewritten, want 1)" >&2; return 2; }
@@ -151,10 +170,13 @@ agent_sim() {
     restore)
       rec "agent restore $3"
       case "$3" in
-        prof) return "$VAULT_RC" ;;
+        prof)
+          [ -z "${NOWHERE_KEEP_READY:-}" ] || : > "$NOWHERE_KEEP_READY"
+          waitfor 50 "$M/sys-fetched"
+          return "$VAULT_RC" ;;
         'prof#de')
           : > "$M/de-start"
-          waitfor 50 "$M/overlap" "$M/no-overlap" "$M/ce-reown-end"
+          if [ -n "${NOWHERE_KEEP_WAIT:-}" ]; then waitfor 30 "$NOWHERE_KEEP_WAIT" || rec "keepwait-timeout"; fi
           : > "$M/de-end"
           return "$DE_RC" ;;
         *) return 1 ;;
@@ -169,9 +191,10 @@ _se_v=""; _fh_v=""
 remap_per_pkg() {
   if [ "$1" = "$USERDIR" ]; then
     : > "$M/ce-reown-start"
-    if waitfor 50 "$M/de-start" && [ ! -e "$M/de-end" ]; then : > "$M/overlap"; else : > "$M/no-overlap"; fi
+    if [ "$DE_RC" = 0 ] && waitfor 50 "$M/de-reown-start"; then : > "$M/overlap"; else : > "$M/no-overlap"; fi
     : > "$M/ce-reown-end"
   else
+    : > "$M/de-reown-start"
     rec "remap_per_pkg other"
   fi
 }
@@ -180,7 +203,19 @@ restorecon() {
   if [ "$l" = "$USERDIR" ]; then command sleep 0.3; : > "$M/ce-relabel-end"; else rec "restorecon other"; fi
 }
 relabel_launcher() { mark relabel_launcher; }
-acct_restore() { mark acct_restore; return "$SYS_RC"; }
+# NWP-20261122-21: lane S's #sys restore into the hold, and acct_restore's contract around it
+acct_fetch() {
+  mkdir -p "$ROOT/data/nowhere/acct-hold-$1/ce"; : > "$ROOT/data/nowhere/acct-hold-$1/ce/accounts_ce.db"
+  mark acct_fetch; : > "$M/sys-fetched"
+  return "$SYS_RC"
+}
+acct_restore() {
+  local _r
+  mark acct_restore
+  if [ "$#" -ge 2 ]; then _r=$2; else acct_fetch "$1"; _r=$?; fi
+  [ "$_r" = 5 ] && return 5
+  return 0
+}
 # the $RES write: each reply records the CE marks at the moment it is written
 echo() {
   case "$*" in "OK $uid"|BLANK|"BLANK NET"|NEEDKEY) mark "res" ;; esac
@@ -194,7 +229,7 @@ done
 bt_reset() { BT_RESTORED=0; return 0; }
 sleep() { return 0; }   # the arm's own waits; the stubs above call `command sleep`
 STUB
-      printf '%s\n' "$MS" "$TL" "$SS" "$QN" "$IST" "$KID"
+      printf '%s\n' "$MS" "$TL" "$SS" "$QN" "$IST" "$KID" "$IEL"
       printf '_sum0=$(_ms); _sumt=$_sum0\n'
       printf 'case "$op" in\n%s\nesac\n' "$RI"
       # every assertion reads marks taken at the moment of each step, so this trailing wait hides nothing: it only
@@ -239,7 +274,7 @@ STUB
 
   say "== O1 O2 O5 O6 O7: vault 0, #de 0, #sys 0, MMS db present -> lands, the CE job overlapped the #de restore =="
   mkroot 1; run_in 0 0 0
-  chk "O1 the CE reown ran while the #de restore ran (overlap recorded)" eval '[ -e "$R/m/overlap" ] && absent "$R/m/no-overlap"'
+  chk "O1 the CE reown ran while the #de side ran (the DE reown started inside it: overlap recorded)" eval '[ -e "$R/m/overlap" ] && absent "$R/m/no-overlap"'
   chk "O2 the MMS remap ran, after ce-relabel-end" eqv "$(ord mms-mms-remap)" "mms-mms-remap reown-start relabel-end"
   chk "O2 the MMS remap's log line follows the barrier's TIMING reown-ce-wait line" eval \
     '_w=$(grep -n "^\[roamd\] TIMING reown-ce-wait " "$R/roam.log" | head -n 1 | cut -d: -f1); _r=$(grep -n "^\[roamd\] remapped MMS part._data -> user 11 " "$R/roam.log" | head -n 1 | cut -d: -f1); [ -n "$_w" ] && [ -n "$_r" ] && [ "$_w" -lt "$_r" ]'
@@ -250,6 +285,9 @@ STUB
     eqv "$(count "$R/state/signin-summary.11" '^v=1 phase=reown ms=[0-9]+$')" 2
   chk "O6 relabel_launcher ran before ce-reown-start" eqv "$(ord relabel_launcher)" "relabel_launcher - -"
   chk "O7 acct_restore ran after ce-relabel-end" eqv "$(ord acct_restore)" "acct_restore reown-start relabel-end"
+  chk "O8 lane S's #sys fetch ran before ce-reown-start (beside the vault)" eqv "$(ord acct_fetch)" "acct_fetch - -"
+  chk "O8 the #sys fetch ran exactly once (acct_restore read lane S's status)" eqv "$(count "$R/m/order" '^acct_fetch ')" 1
+  chk "O8 no keep wait ran out" eqv "$(count "$R/sim/calls" '^keepwait-timeout$')" 0
   chk "the reply is OK 11, written after ce-relabel-end" eval 'holds "$R/res" "OK 11" && [ "$(ord res)" = "res reown-start relabel-end" ]'
   command rm -rf "$R"
 
@@ -260,6 +298,7 @@ STUB
   chk "O3 #de 5: RES written after ce-relabel-end" eqv "$(ord res)" "res reown-start relabel-end"
   chk "O3 #de 5: no acct_restore, no MMS remap" eval '[ -z "$(ord acct_restore)" ] && [ -z "$(ord mms-mms-remap)" ]'
   chk "O3 #de 5: one TIMING reown-ce-wait line" eqv "$(count "$R/roam.log" '^\[roamd\] TIMING reown-ce-wait [0-9-]+ms ')" 1
+  chk "O3 #de 5: no acct-hold-11 left (what lane S staged)" absent "$R/data/nowhere/acct-hold-11"
   command rm -rf "$R"
 
   say ""
@@ -277,7 +316,10 @@ STUB
   chk "O4 no CE job ran" eval 'absent "$R/m/ce-reown-start" && absent "$R/m/ce-relabel-end"'
   chk "O4 no TIMING reown-ce, restorecon-ce or reown-ce-wait line" \
     eqv "$(count "$R/roam.log" '^\[roamd\] TIMING (reown-ce|restorecon-ce|reown-ce-wait) ')" 0
-  chk "O4 no #de restore, no launcher relabel" eval '[ "$(count "$R/sim/calls" "^agent restore prof#de$")" = 0 ] && [ -z "$(ord relabel_launcher)" ]'
+  # (Superseded by NWP-20261122-21: "O4 no #de restore" -- lane D starts it beside the vault by design, and the failure
+  # arm stops it; test-in-scope-lanes.sh V1 pins the stop. What a failed vault must never reach is the DE reown.)
+  chk "O4 no DE reown, no launcher relabel" eval 'absent "$R/m/de-reown-start" && [ -z "$(ord relabel_launcher)" ]'
+  chk "O4 no acct-hold-11 left (what lane S staged)" absent "$R/data/nowhere/acct-hold-11"
   command rm -rf "$R"
 
   say ""
@@ -303,14 +345,15 @@ if [ "$MUTATE" = no ]; then exit "$rc"; fi
 
 # --- mutants ------------------------------------------------------------------------------------------------
 # Each is a transform of roamd's text, by exact line; a mutant that changes nothing is a failure of the suite.
-L_JOB='      ( _cett=$(_ms); remap_per_pkg "$USERDIR"; _tlog reown-ce "$_cett"; _cett=$(_ms); restorecon -R "$USERDIR" 2>> "$LOG"; _tlog restorecon-ce "$_cett" ) &'
+L_JOB='      ( _cett=$(_ms); remap_per_pkg "$USERDIR" "$_ceo"; _tlog reown-ce "$_cett"; _cett=$(_ms); restorecon -R "$USERDIR" 2>> "$LOG"; _tlog restorecon-ce "$_cett" ) &'
 L_BAR='      if [ -n "$_cerp" ]; then _sumt=$(_ms); _tt=$(_ms); wait "$_cerp" 2>/dev/null; _tlog reown-ce-wait "$_tt"; _ssum reown "$_sumt"; _cerp=""; fi'
 L_LAU='      relabel_launcher "$uid" "$USERDIR"   # rewrite home-layout serial so the launcher keeps it (see above)'
-L_ACG='        acct_restore "$uid"; _acrc=$?   # #DIA-20260802-02: restore the AccountManager account rows (name#sys) BEFORE provisionRoamedApps installs the authenticator'
+L_ACG='        if [ -n "$_slrc" ]; then acct_restore "$uid" "$_slrc"; else acct_restore "$uid"; fi; _acrc=$?   # #DIA-20260802-02: restore the AccountManager account rows (name#sys) BEFORE provisionRoamedApps installs the authenticator'
 L_SYF='        if [ "$_acrc" = 5 ]; then _innet=sys; fi'
 L_MMF='          unset _mmsrc'
 L_CMT='      # NWP-20261210-04: the CE reown and relabel run as ONE background job, beside the #de restore and its tail below.'
-for l in "$L_JOB" "$L_BAR" "$L_LAU" "$L_ACG" "$L_SYF" "$L_MMF" "$L_CMT"; do
+L_HLD='      rm -rf "/data/nowhere/acct-hold-$uid" 2>> "$LOG"   # NWP-20261122-21: what lane S staged, account rows in cleartext'
+for l in "$L_JOB" "$L_BAR" "$L_LAU" "$L_ACG" "$L_SYF" "$L_MMF" "$L_CMT" "$L_HLD"; do
   [ "$(grep -cxF -- "$l" "$SUT")" = 1 ] || { echo "EXTRACTION FAILED: anchor line not unique in $SUT: $l" >&2; exit 2; }
 done
 # mut <name> <want CONVICTED|SURVIVED> <ERE of the convicting assertion's label> <awk-program>: convicted only when the
@@ -318,7 +361,7 @@ done
 mut() {
   local name="$1" want="$2" re="$3" prog="$4" t s r out
   t=$(mktemp -p "$W")
-  awk -v JOB="$L_JOB" -v BAR="$L_BAR" -v LAU="$L_LAU" -v ACG="$L_ACG" -v SYF="$L_SYF" -v MMF="$L_MMF" -v CMT="$L_CMT" \
+  awk -v JOB="$L_JOB" -v BAR="$L_BAR" -v LAU="$L_LAU" -v ACG="$L_ACG" -v SYF="$L_SYF" -v MMF="$L_MMF" -v CMT="$L_CMT" -v HLD="$L_HLD" \
     "$prog" "$SUT" > "$t"
   if cmp -s "$t" "$SUT"; then echo "  FAIL  mutant did not apply: $name"; MFAIL=1; command rm -f "$t"; return; fi
   for s in $SHELLS; do
@@ -343,6 +386,10 @@ mut "M5 relabel_launcher moved into the job after the remap (O6 convicts)" CONVI
   '$0==LAU{next} $0==JOB{sub(/_tlog reown-ce "\$_cett";/, "_tlog reown-ce \"$_cett\"; relabel_launcher \"$uid\" \"$USERDIR\";"); print; next} {print}'
 mut "M6 the barrier moved after acct_restore, before the MMS remap (O7 convicts)" CONVICTED 'O7 ' \
   '$0==BAR{next} {print} $0==SYF{getline; print; print BAR}'
+mut "M8 acct_restore fetches #sys again after lane S (O8 convicts: two fetches)" CONVICTED 'O8 the #sys fetch ran exactly once' \
+  '$0==ACG{print "        acct_restore \"$uid\"; _acrc=$?"; next} {print}'
+mut "M9 the vault-failure arm leaves acct-hold-<uid> (O4 convicts)" CONVICTED 'O4 no acct-hold-11 left' \
+  '$0==HLD{next} {print}'
 mut "M7 control: a comment's wording changed" SURVIVED '' \
   '$0==CMT{print "      # NWP-20261210-04: the CE reown and the relabel run as ONE job in the background."; next} {print}'
 [ "$MFAIL" = 0 ] || exit 1

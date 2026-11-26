@@ -155,7 +155,10 @@ suite() {  # suite <roamd.sh> [quiet] -> 0 all ok, 1 a case failed, 2 the harnes
   # --baseline run (old code, which has none of them) may proceed without them.
   # qn (NWP-20261008-09): the in arm prints the profile name through it.
   # reap_retry_add / reap_retry_run (NWP-20261114-15): the reap now calls both; test-reap-retry.sh is their suite.
-  for fn in extra_user_paths userdir_has_record userdir_census userdir_census_fold reap_userdir_settle reap_userdir_take userdir_pending_add userdir_recheck reap_retry_add reap_retry_run qn; do
+  # in_lanes_early and ks_in_dir (NWP-20261211-04): the in arm's vault restore starts lanes M and K in the first, and a
+  # failed vault removes keystore-in/<uid>.pre through the second; test-in-scope-lanes.sh is their suite.
+  # acct_fetch (NWP-20261122-21): lane S, which in_lanes_early starts beside the vault restore, runs it.
+  for fn in extra_user_paths userdir_has_record userdir_census userdir_census_fold reap_userdir_settle reap_userdir_take userdir_pending_add userdir_recheck reap_retry_add reap_retry_run qn in_lanes_early ks_in_dir acct_fetch; do
     t=$(fn_of "$f" "$fn")
     if [ -z "$t" ] && { [ "$BASE" = no ] || [ "$fn" = extra_user_paths ]; }; then
       echo "EXTRACTION FAILED: function $fn not found in $f" >&2; return 2
@@ -163,7 +166,7 @@ suite() {  # suite <roamd.sh> [quiet] -> 0 all ok, 1 a case failed, 2 the harnes
     # NWP-20261104-14: the baseline (old code) has neither re-check function; a no-op stands in so the [new]
     # cases fail by behaviour and not by an undefined command tripping guard H.
     if [ -z "$t" ] && [ "$BASE" = yes ]; then
-      case "$fn" in userdir_pending_add|userdir_recheck|reap_retry_add|reap_retry_run) t="$fn() { :; }" ;; esac
+      case "$fn" in userdir_pending_add|userdir_recheck|reap_retry_add|reap_retry_run|in_lanes_early|acct_fetch) t="$fn() { :; }" ;; esac
     fi
     FUNCS="$FUNCS$t"$'\n'
   done
@@ -295,10 +298,14 @@ suite() {  # suite <roamd.sh> [quiet] -> 0 all ok, 1 a case failed, 2 the harnes
   # written, before roamd's next line -- the worst case of what its poll really does (runWorkerHeld removes $RES
   # on its first non-empty read and does not wait for roamd to exit). echo is wrapped to do that for the three
   # replies, and sim/consumed keeps what it took.
+  # NWP-20261122-21: every restore the agent is asked for is a line in sim/restores. Lane S's #sys restore (the REAL
+  # acct_fetch) stages a hold whatever its status, and the vault restore ends only once it has (up to 4 s, on real
+  # sleeps: the arm's sleep is the scripted clock), so a failed vault's arm always has a hold to remove.
   run_in() {
     ( ROOT="$1"; uid="$2"; SIM_MODE="$3"; op=in; name=prof; pass=pw; keymode=""; srcunit=""; sesec=""
       [ "$3" = needkey ] && keymode=nfcfirst
       LOG="$ROOT/roam.log"; RES="$ROOT/res"; STATE="$ROOT/state"; USERDIR="$ROOT/data/user/$uid"; AGENT=agent_sim
+      KS_IN="$ROOT/data/nowhere/keystore-in"   # NWP-20261211-04: ks_in_dir, for a failed vault's .pre removal
       if [ "${4:-}" = consume ]; then
         echo() {
           builtin echo "$@"
@@ -308,7 +315,16 @@ suite() {  # suite <roamd.sh> [quiet] -> 0 all ok, 1 a case failed, 2 the harnes
       agent_sim() {
         case "$1" in
           fido2-is-enrolled) [ "$SIM_MODE" = needkey ] ;;
-          restore) [ "$SIM_MODE" = ok ] ;;
+          restore)
+            echo "restore $3" >> "$ROOT/sim/restores"
+            case "$3" in *'#sys') mkdir -p "$5/ce"; echo rows > "$5/ce/accounts_ce.db"; : > "$ROOT/sim/sys.started" ;; esac
+            if [ "$3" = prof ]; then
+              for _simd in "$STATE"/in-lanes.*; do
+                [ -d "$_simd" ] || continue
+                _simw=0; while [ ! -e "$ROOT/sim/sys.started" ] && [ "$_simw" -lt 200 ]; do command sleep 0.02; _simw=$((_simw + 1)); done
+              done
+            fi
+            [ "$SIM_MODE" = ok ] ;;
           *) return 1 ;;
         esac
       }
@@ -993,6 +1009,13 @@ suite() {  # suite <roamd.sh> [quiet] -> 0 all ok, 1 a case failed, 2 the harnes
     chk new "$n $v -> the seed is gone" absent "$R/$U/11/nowhere-ssaid-seed"
     chk guard "$n ... and ONLY the seed: users/11 and its other file are untouched" eqv "$(cat "$R/$U/11/settings_secure.xml" 2>/dev/null)" KEEP
     chk new "$n ... and the log says so, with the uid only" has "$lg" "[roamd] roam-in for user 11 did not land -- its SSAID seed removed (NWP-20261003-01)"
+    # NWP-20261122-21: lane S fetches #sys into acct-hold-11 beside the vault; a sign-in that does not land keeps no
+    # hold (the failed vault's arm removes it), and a refused one never starts the lane
+    case "$t" in
+      blank) chk new "$n lane S asked for #sys beside the failed vault" has "$(cat "$R/sim/restores" 2>/dev/null)" "restore prof#sys" ;;
+      *) chk guard "$n a refusal asks for no restore at all" absent "$R/sim/restores" ;;
+    esac
+    chk guard "$n ... and no acct-hold-11 is left" absent "$R/data/nowhere/acct-hold-11"
     command rm -rf "$R"
   done
   # The seed may already be CONSUMED: SEED-SSAID runs before the user is started and the restore can take
@@ -1560,6 +1583,8 @@ if [ "$MUTATE" = yes ] && [ "$BASE" = no ]; then
   mutate 'IN: the verdict is read back from $RES (a reply the agent already took reads as not landed)' \
     's@^    case "\$_inres" in$@    _inres=""; [ -f "$RES" ] \&\& read -r _inres < "$RES"\n    case "$_inres" in@' \
     'INh a sign-in that landed keeps its seed' 'INh \.\.\. and its settings_ssaid\.xml' 'INh \.\.\. and logs no line'
+  mutate "IN: the failed vault's arm keeps lane S's acct-hold (NWP-20261122-21)" \
+    's@^      rm -rf "/data/nowhere/acct-hold-\$uid" 2>> "\$LOG"   # NWP-20261122-21: what lane S staged.*$@      :@' 'INa \.\.\. and no acct-hold-11 is left'
   mutate 'IN: the verdict starts as OK (a reply that never said OK keeps the seed)' \
     's@^    _inres=""$@    _inres=OK@' 'INa BLANK -> the seed is gone' 'INi BLANK with the reply already taken'
   # R5, the re-check (NWP-20261104-14). Each R5 case in the per-shell loop runs under every shell found and is

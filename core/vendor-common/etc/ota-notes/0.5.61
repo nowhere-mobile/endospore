@@ -1,0 +1,8 @@
+version 0.5.61
+previous 0.5.60
+- A new look for the sign-in screen, Gate settings and Owner settings, in dark and light.
+- Profile has four tabs, Session, Apps, Data and Settings, and a new icon.
+- Signing in is faster: more of your profile downloads at the same time.
+- An app saved with parts from two versions now comes back at sign-in instead of being refused.
+- Game and streaming app downloads come back with the app again.
+- An always-on VPN app that installs after sign-in now turns on once it is installed.

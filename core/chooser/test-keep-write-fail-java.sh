@@ -94,9 +94,9 @@ fails=0
 mut "K1 the catch back to return true" si 's/( {16}\/\/ is the over-plan gate.s, in the caller[^\n]*\n) {16}return wrote;/$1                return true;/' || fails=$((fails+1))
 mut "K2 wrote = true moved above writeAtomic" si 's/( {16})(writeAtomic\(f, sb\.toString\(\)\);)\n {16}wrote = true;/$1wrote = true;\n$1$2/' || fails=$((fails+1))
 mut "K3 getAppReply maps not-kept-not-overPlan to OK-SESSION-ONLY" ss 's/\(overPlan \? "OK-SESSION-ONLY " : "OK-UNSAVED "\)/"OK-SESSION-ONLY "/' || fails=$((fails+1))
-mut "K4 the napps OK-UNSAVED branch moved after the generic OK" sa 's/( {16}\} else if \(r\.startsWith\("OK-UNSAVED"\)\) \{\n.*?\n)( {16}\} else if \(r\.startsWith\("OK-OFF"\)\) \{\n.*?\n)( {16}\} else if \(r\.startsWith\("OK"\)\) \{\n.*?\n)/$2$3$1/s' 4 || fails=$((fails+1))
+mut "K4 the napps OK-UNSAVED branch moved after the generic OK" sa 's/( {8}\} else if \(r\.startsWith\("OK-UNSAVED"\)\) \{\n.*?\n)( {8}\} else if \(r\.startsWith\("OK-OFF"\)\) \{\n.*?\n)( {8}\} else if \(r\.startsWith\("OK"\)\) \{\n.*?\n)/$2$3$1/s' 3 || fails=$((fails+1))
 mut "K5 getAppReply answers OK under an Off default" ss 's/\(notKeptByDefault \? "OK-OFF " : "OK "\)/"OK "/' || fails=$((fails+1))
-mut "K6 the napps OK-OFF branch moved after the generic OK" sa 's/( {16}\} else if \(r\.startsWith\("OK-OFF"\)\) \{\n.*?\n)( {16}\} else if \(r\.startsWith\("OK"\)\) \{\n.*?\n)/$2$1/s' 2 || fails=$((fails+1))
+mut "K6 the napps OK-OFF branch moved after the generic OK" sa 's/( {8}\} else if \(r\.startsWith\("OK-OFF"\)\) \{\n.*?\n)( {8}\} else if \(r\.startsWith\("OK"\)\) \{\n.*?\n)/$2$1/s' 2 || fails=$((fails+1))
 mut "K7 getApp passes false for the flag" ss 's/getAppReply\(kept, overPlan, offDefault && !StoreInstaller\.keepSetHas\(StoreService\.this, pkg\), pkg\)/getAppReply(kept, overPlan, false, pkg)/' || fails=$((fails+1))
 mut "K8 getApp drops the keepSetHas term" ss 's/offDefault && !StoreInstaller\.keepSetHas\(StoreService\.this, pkg\), pkg\)/offDefault, pkg)/' || fails=$((fails+1))
 [ "$fails" -eq 0 ] && echo "== all mutations convicted" || { echo "== $fails mutation(s) not convicted"; exit 1; }

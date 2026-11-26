@@ -30,54 +30,55 @@ final class HelpPages {
     private static final String[][] STEPS = {
         { // page 0: Your profile on any phone
             "Sign in on any nowhere phone with your profile name and passphrase.",
-            "The apps you keep come back with you. Choose them in Profile › Preferences › Your apps.",
-            "Profile › Security › Use a security key: add a key that you touch when you sign in.",
-            "Profile › Security › Tie to this phone: choose whether this phone's security chip is needed to open your "
+            "The apps you keep come back with you. Choose them in Profile › Apps.",
+            "Profile › Settings › Passphrase, key and PIN › Use a security key: add a key that you touch when you sign in.",
+            "Profile › Settings › Tie to this phone: choose whether this phone's security chip is needed to open your "
                     + "profile.",
         },
         { // page 1: Your apps
-            "Profile › Preferences › Your apps: tap the mode beside an app to choose how it comes back.",
+            "Profile › Apps: tap the mode beside an app to choose how it comes back.",
             "Off — removed at logoff.",
             "On-demand — icon only, downloads when you tap it.",
             "Auto — downloads by itself after you sign in.",
             "Keep installed — ready to use the moment you sign in.",
-            "Profile › Preferences › Configuration: choose what a newly installed app starts as.",
+            "Profile › Settings › Configuration: choose what a newly installed app starts as.",
         },
         { // page 2: Saving and storage
-            "Profile › Your data: your profile saves to your store automatically while you use it.",
-            "Profile › Your data › Back up now: save your latest changes now.",
-            "Profile › Your data › Export a copy: put your contacts, calendar, texts, calls, photos and files in your "
+            "Profile › Data: your profile saves to your store automatically while you use it.",
+            "Profile › Data › Back up now: save your latest changes now.",
+            "Profile › Data › Export a copy: put your contacts, calendar, texts, calls, photos and files in your "
                     + "store as one copy.",
-            "Profile › Your data › Restore a snapshot: go back to an earlier saved version.",
-            "Profile › Storage › What's using space: see what takes room on this phone and in your plan.",
+            "Profile › Data › Restore a snapshot: go back to an earlier saved version.",
+            "Profile › Data › What's using space: see what takes room on this phone and in your plan.",
             "A throwaway profile is erased on log off or power off. Tap Save to your store in Profile to keep it.",
         },
         { // page 3: Locking and signing out
-            "Profile › Lock — keep on this device: lock the phone and keep your session on it.",
+            "Profile › Lock: lock the phone and keep your session on it.",
             "Profile › Log off: sign out. A saved profile saves to your store first.",
-            "Profile › Security › Auto standby when idle: choose how long the phone waits before it goes into standby.",
-            "Profile › Security › Auto-wipe when left locked: choose how long a locked session stays before it is "
+            "Profile › Settings › Standby and auto-wipe › Auto standby when idle: choose how long the phone waits before it goes into standby.",
+            "Profile › Settings › Standby and auto-wipe › Auto-wipe when left locked: choose how long a locked session stays before it is "
                     + "erased.",
-            "Profile › Security › Session PIN: set a short PIN to unlock this phone.",
+            "Profile › Settings › Passphrase, key and PIN › Session PIN: set a short PIN to unlock this phone.",
         },
         { // page 4: Calls, texts and SIMs -- the session side only
             "Calls and texts that arrive on a bound SIM while its profile is signed out appear in that profile when it "
                     + "next signs in.",
             // ChooserActivity.applyOwnerSimLock (the SIMs it does not own are hidden from it) and
             // blockOutboundTelephony (#158: a profile that owns no SIM)
-            "While this profile is signed in, it calls and texts only on the SIMs bound to it in Owner settings › SIM "
-                    + "lines. With none bound, it cannot call or text.",
-            // ProfileActivity.showPreferences: the "Mobile data" row, MobileData.offered; showMobileData
-            "Profile › Preferences › Mobile data: turn this phone's mobile data on or off while this profile is signed "
+            "While this profile is signed in, it calls and texts only on the SIMs bound to it in Owner settings › Lines "
+                    + "& calls › SIM lines. With none bound, it cannot call or text.",
+            // ProfileActivity.showNetPrefs: the "Mobile data" row, MobileData.offered; showMobileData
+            "Profile › Settings › Mobile data, hotspot, location › Mobile data: turn this phone's mobile data on or off while this profile is signed "
                     + "in. A throwaway or offline session does not show it.",
         },
         { // page 5: Privacy controls
-            "Profile › Preferences › Location services: turn on Network location or Geocoding, only while this profile "
+            "Profile › Settings › Mobile data, hotspot, location › Location services: turn on Network location or Geocoding, only while this profile "
                     + "is signed in.",
-            "Profile › Preferences › Hotspot & tethering: share this phone's connection while this profile is signed "
+            "Profile › Settings › Mobile data, hotspot, location › Hotspot & tethering: share this phone's connection while this profile is signed "
                     + "in.",
-            "Profile › Security › Always-on VPN: pick a VPN app to keep on for the whole session.",
-            "Profile › Report an issue › View what's sent: read a report before you tap Send report.",
+            "Profile › Settings › Always-on VPN: pick a VPN app to keep on for the whole session.",
+            "Profile › Settings › Report an issue › View what's sent: tap ? at the top of Settings, then Report an issue. Read a "
+                    + "report before you tap Send report.",
         },
     };
 
