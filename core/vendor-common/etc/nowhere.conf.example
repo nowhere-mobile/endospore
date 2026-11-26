@@ -119,6 +119,28 @@ S3_SECRET_KEY=__PROVISION_ME__
 # mediad export it, ON by default since S7's lynx run (NWP-20261116-58). Set it to 0 to restore every user-media
 # file before the gate, as builds before it did.
 #NOWHERE_MEDIA_AFTER_GATE=0
+#
+# NOWHERE_MEDIA_AFTER_GATE_ALL -- all of shared storage restores after the gate, not only Q106's folders (NWP-20261217-01);
+# database, native-code and .nomedia files still restore first. roamd exports it, OFF by default until the device run.
+# The beta ring sets 1 (NWP-20261125-33).
+#NOWHERE_MEDIA_AFTER_GATE_ALL=0
+
+# NOWHERE_CALL_RELAY -- the call relay (docs/call-relay.md, NWP-20261217-16). OFF by default; only the exact value 1
+# turns it on, and the login daemon exports it. Today it gates the pairing: while it is off, RELAY-PAIR refuses and
+# RELAY-STATUS answers OFF, so the Profile switch cannot pair a SIM; RELAY-OFF still removes a pairing. When R4 is
+# built it will also gate the ring: phone A sends no relay while it is off. 1 opens the gate case only (phone A at
+# the gate, in owner mode or at the cold-lock resume screen). Phone A relaying inside the owner's own session also
+# waits for convergence slice 8 (call-relay.md 11). No ring turns it on before the relay's own acceptance passes
+# (call-relay.md 13). A rental phone is off unless the operator's signed configuration turns it on (call-relay.md 9).
+#NOWHERE_CALL_RELAY=0
+
+# NOWHERE_CONVERGE -- the convergence of two or more phones on one profile (docs/multi-device-convergence.md;
+# core/agent/converge.go, NWP-20261209-03; the call log's base table, rec_base.go, NWP-20261217-05). roamd exports it.
+# Unset, empty or 0 = off: nothing runs and nothing is written. measure = the bases and per-app verdicts are written on
+# the state tmpfs and COUNTS are logged (the changed-on-both rate, and the sign-in summary's recbase size line), and
+# nothing a seal publishes changes. 1 = the first-wins carry (slice 8's decision, with NOWHERE_SEQ_GUARD). Any other
+# value is off. The beta ring sets measure (NWP-20261125-29).
+#NOWHERE_CONVERGE=0
 
 # NOTE: there is intentionally no NOWHERE_PROFILE / NOWHERE_PASS here. Identity is the blind-login
 # chooser's job -- it hands the profile + passphrase to the daemon at login, and the sync is

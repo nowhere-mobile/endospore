@@ -113,9 +113,23 @@ func TestOddataCensus_ListInSession(t *testing.T) {
 		"org.fossify.clock": "ERR-NOTREADY",
 		"org.fossify.music": "ERR-FOO",
 	}, nil)
+	// The session phase sends `OK NOSRC` (org.fossify.notes) to bootWakeVpnOnly in a goroutine. Without this fake it
+	// ran the real worker trigger, which wrote into dest after the test returned and broke t.TempDir's cleanup.
+	vpnRan := make(chan struct{}, 4)
+	oldVpn := bootWakeVpnOnlyWorker
+	t.Cleanup(func() { bootWakeVpnOnlyWorker = oldVpn })
+	bootWakeVpnOnlyWorker = func(dest, op, name, pass, uid, seSecret, kind, srcUnit, intent string, onProg func(string)) string {
+		vpnRan <- struct{}{}
+		return "BOOTWAKE 0 0\n"
+	}
 	bootWakeGate.arm("11") // after odCensusFake: bootWakeFakes clears the gate at entry and in its Cleanup
 	t.Cleanup(bootWakeGate.clear)
 	lines, stderr := odCensusRun(t, dest, "org.fossify.math org.fossify.notes org.fossify.clock org.fossify.music")
+	select {
+	case <-vpnRan:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the OK NOSRC restore did not run its VPN-only bootwake within 5 s")
+	}
 	odListEqual(t, "reply", lines, []string{
 		"org.fossify.math OK org.fossify.math",
 		"org.fossify.notes OK NOSRC",

@@ -99,6 +99,13 @@ var gateLogVerbs = map[string]bool{
 	// NWP-20261208-08: the gate's input-stall evidence (codes from GateInputProbe.Rule), never a title, text or class name
 	"input-stall": true, "input-stall-why": true, "input-stall-win": true, "input-stall-vri": true,
 	"input-stall-focus": true, "input-stall-ime": true, "input-stall-stage": true, "input-stall-clear": true,
+	// NWP-20261216-01: InputDispatcher's codes for the gate window, from roamd's inputprobe when an input-stall
+	// trace fires (input_probe.go); -unread is a dump or reply that did not parse, -err a busy lane or an ERR reply
+	"inputprobe-focus": true, "inputprobe-conn": true, "inputprobe-waitq": true, "inputprobe-outq": true,
+	"inputprobe-oldest": true, "inputprobe-anr": true, "inputprobe-unread": true, "inputprobe-err": true,
+	// NWP-20261217-18: the end of one Wi-Fi recovery observation after a user switch (wifi_recovery.go): its status, the
+	// switch-to-VALIDATED time and the switch-to-first-store-read time. Integers only; never which network or session
+	"wifi-recovery-status": true, "wifi-recovery-valid": true, "wifi-recovery-store": true,
 	// the record of a rejection -- never the rejected text itself
 	"trace-unknown": true,
 }
@@ -114,7 +121,18 @@ var gateLogVerbs = map[string]bool{
 //	fields how many tab-separated fields a wire line carried (0-3), an INTEGER. Shape, not content.
 //	       For bars-light: the gate window's two light-bar bits (0, 8, 16 or 24), a property of the gate.
 //	       For input-stall-*: a fixed code from GateInputProbe.Rule.
+//	       For inputprobe-* (NWP-20261216-01), InputDispatcher's view of the gate window: inputprobe-focus 0 no
+//	       focused window, 1 the gate, 2 another window; inputprobe-conn 0 no gate connection, 1 responsive,
+//	       2 unresponsive; inputprobe-waitq and inputprobe-outq the connection's wait and outbound queue counts,
+//	       capped at 99; inputprobe-anr 1 when the last ANR names this gate window, else 0.
+//	       inputprobe-oldest carries `ms` instead: the age of the oldest queued event, capped at 600000, -1 if none.
+//	       inputprobe-unread and inputprobe-err carry no key.
 //	n      a count of Wi-Fi networks, 0..32, an INTEGER; never which.
+//	       For wifi-recovery-status (NWP-20261217-18): the observation's status, an INTEGER: 1 the Wi-Fi network
+//	       validated after the switch, 2 no validation by the 60 s deadline, 3 superseded by the next switch,
+//	       -1 no usable snapshot. wifi-recovery-valid and wifi-recovery-store carry `ms` instead: milliseconds
+//	       from the switch to VALIDATED, and from the switch to the first completed store read after it, -1
+//	       when unavailable. Three lines per observation; never a label, a switch offset or a network.
 //	sec    a gate Wi-Fi join (wifi-join-*), an INTEGER of three digits: hundreds = reused a saved entry (0/1);
 //	       tens = how the gate configured it (1 open, 2 psk, 3 eap, 0 none); units = the AP's advertised
 //	       security in the gate's last scan (0 not seen, 1 open, 2 psk, 3 psk+sae, 4 sae only, 5 eap, 6 owe,

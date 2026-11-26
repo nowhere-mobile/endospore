@@ -1,0 +1,19 @@
+NetworkProviders for:
+  WifiNetworkFactory
+Current Networks:
+  NetworkAgentInfo{network{105} ni{WIFI CONNECTED} lp{{InterfaceName: wlan0 LinkAddresses: [ 192.168.1.37/24 ] Routes: [ 0.0.0.0/0 -> 192.168.1.1 wlan0 ]}} owner=com.example.private.wifitool user=11}
+Network event log (Nowhere synthetic):
+  2026-11-23 01:12:58.100 netId=100 transports=CELLULAR event=CONNECTED
+  2026-11-23 01:12:58.900 netId=100 transports=CELLULAR event=VALIDATED
+  2026-11-23 01:20:06.000 netId=104 transports=WIFI event=CONNECTED
+  2026-11-23 01:20:11.000 netId=104 transports=WIFI event=VALIDATED
+  2026-11-23 01:27:58.150 netId=104 transports=WIFI event=DISCONNECTED
+  2026-11-23 01:28:03.500 netId=105 transports=WIFI event=CONNECTED
+  2026-11-23 01:28:03.900 netId=105 transports=WIFI event=VALIDATED
+end of network event log
+Validation logs (Nowhere synthetic):
+  2026-11-23 01:20:08.000 netId=104 probe=DNS result=SUCCESS
+  2026-11-23 01:28:03.700 netId=105 probe=DNS result=SUCCESS
+  2026-11-23 01:28:03.800 netId=105 probe=HTTPS result=SUCCESS
+  2026-11-23 01:28:03.810 netId=105 probe=HTTP result=SUCCESS
+end of validation logs

@@ -32,6 +32,11 @@
 #      left in $STATE (the count file and od_walk's find-status file); od_label_watched returns od_relabel's status
 #      (1 for an unexpected CE dir context), and 2 when a walk failed (NWP-20261209-04: find's status is read now),
 #      with no success line of the pair in $LOG
+#   H7 EXTERNAL WITH AN OVERLAY (NWP-20261123-31): a real Android/data tree with a mediad overlay listed in the case's
+#      mountinfo, whose entries the chown stub refuses as the read-only overlay does -> reown_restored's walk prunes it
+#      and takes -xdev, no chown reaches the overlay, the pair returns 0 and the hold is released (frankel 0.5.61,
+#      NW-9f73e7a72254: the unpruned walk failed every tap and the app stayed suspended). The find and xargs stubs run
+#      the real find and every batch over the real names here (mode real).
 #
 #   bash test-odrestore-handback-progress.sh              # the cases, under every shell found
 #   bash test-odrestore-handback-progress.sh --mutate     # ... plus mutants that must each CONVICT under each shell
@@ -63,6 +68,7 @@ APPID=10234
 OWNED=$((UID_ * 100000 + APPID))
 CTX='u:object_r:app_data_file:s0:c15,c256,c512,c768'
 NENT=6
+REALFIND=$(PATH=/usr/bin:/bin command -v find) || { echo "no real find" >&2; exit 2; }
 # bash has no `print`; mi_path uses it (mksh's builtin) only for an escaped mountinfo line.
 PRINT_SHIM='print() { local nl=1; while [ $# -gt 0 ]; do case "$1" in -rn|-nr) nl=0; shift ;; -r) shift ;; --) shift; break ;; *) break ;; esac; done; if [ "$nl" = 1 ]; then printf "%s\n" "$*"; else printf "%s" "$*"; fi; }'
 
@@ -96,7 +102,7 @@ suite() {  # suite <roamd.sh> [quiet] -> 0 all ok, 1 a case failed, 2 the harnes
   case "$PROG" in *'NOWHERE_PROGRESS.tmp'*'mv -f'*) ;; *) echo "EXTRACTION FAILED: cutoff_prog in $f" >&2; return 2 ;; esac
   case "$MIP" in *'sed'*) ;; *) echo "EXTRACTION FAILED: mi_path in $f" >&2; return 2 ;; esac
   case "$OW" in *'done < /proc/self/mountinfo'*'find "$root" "$@" -print0'*'xargs -0 -r -n 256 sh -c'*) ;; *) echo "EXTRACTION FAILED: od_walk in $f" >&2; return 2 ;; esac
-  case "$RO" in *'/data/system/packages.list'*'return 1'*'od_walk none '*'chown'*'"$pkgdir"'*'chown -R "$target:$target" "$pkgdir" 2>> "$LOG"'*'reowned restored'*'return 0'*) ;; *) echo "EXTRACTION FAILED: reown_restored in $f" >&2; return 2 ;; esac
+  case "$RO" in *'/data/system/packages.list'*'return 1'*'od_walk '*' chown'*'"$pkgdir"'*'chown -R "$target:$target" "$pkgdir" 2>> "$LOG"'*'reowned restored'*'return 0'*) ;; *) echo "EXTRACTION FAILED: reown_restored in $f" >&2; return 2 ;; esac
   case "$RR" in *'stat -c '\''%C'\'' "$d"'*'od_walk none 3 chcon -h "$ctx"'*'relabelled $n restored entr(ies)'*) ;; *) echo "EXTRACTION FAILED: relabel_restored in $f" >&2; return 2 ;; esac
   case "$ODR" in *'/data/media/*)'*'od_walk prune '*'restorecon'*'"$2"'*'relabel_restored "$2"'*) ;; *) echo "EXTRACTION FAILED: od_relabel in $f" >&2; return 2 ;; esac
   case "$OLD" in *'done < "$1"'*) ;; *) echo "EXTRACTION FAILED: od_label_done in $f" >&2; return 2 ;; esac
@@ -118,7 +124,7 @@ suite() {  # suite <roamd.sh> [quiet] -> 0 all ok, 1 a case failed, 2 the harnes
     mkdir -p "$R/sim" "$R/bin" "$R/state" "$R/data/system" "$R/data/user/$UID_/$PKG" \
              "$R/data/media/$UID_/Android/data/$PKG"
     : > "$R/sim/reads"; : > "$R/sim/batches"; : > "$R/sim/badctx"; : > "$R/sim/calls"; : > "$R/sim/findargv"
-    : > "$R/sim/mountinfo"; : > "$R/sim/walkargv"
+    : > "$R/sim/mountinfo"; : > "$R/sim/walkargv"; : > "$R/sim/refuse"
     echo none > "$R/sim/mode.chown"; echo once > "$R/sim/mode.chcon"; echo none > "$R/sim/mode.restorecon"
     echo "$PKG $APPID 0 /data/user/0/$PKG default:targetSdkVersion=34 none 0 1 1234" > "$R/data/system/packages.list"
     # stat: -c %C prints the app context, or a system one for a dir listed in sim/badctx.
@@ -127,15 +133,29 @@ suite() {  # suite <roamd.sh> [quiet] -> 0 all ok, 1 a case failed, 2 the harnes
 if grep -qxF -- "\$3" "$R/sim/badctx"; then echo u:object_r:system_data_file:s0; else echo '$CTX'; fi
 EOF
     # chown, chcon, restorecon: each call is one line of sim/calls, its name and argv
-    for t in chown chcon restorecon; do
+    for t in chcon restorecon; do
       printf '#!/bin/sh\necho "%s $*" >> "%s"\n' "$t" "$R/sim/calls" > "$R/bin/$t"
     done
+    # chown: the same line, and a refusal (stderr, status 1) of a name listed in sim/refuse or under one, as mediad's
+    # read-only overlay refuses a chown of its files (H7).
+    cat > "$R/bin/chown" <<EOF
+#!/bin/sh
+echo "chown \$*" >> "$R/sim/calls"
+for a in "\$@"; do
+  while IFS= read -r r; do
+    [ -n "\$r" ] || continue
+    case "\$a" in "\$r"|"\$r"/*) echo "chown: \$a: Permission denied" >&2; exit 1 ;; esac
+  done < "$R/sim/refuse"
+done
+exit 0
+EOF
     # find: records its argv (tab-joined). A -print listing prints NENT entries and exits 0. A -print0 walk (od_walk's)
     # writes its root, NUL-terminated, for the xargs stub, and exits with sim/findrc when present, else 0.
     cat > "$R/bin/find" <<EOF
 #!/usr/bin/env bash
 S="$R/sim"
 { for a in "\$@"; do printf '%s\t' "\$a"; done; echo; } >> "\$S/findargv"
+[ -f "\$S/realfind" ] && exec "$REALFIND" "\$@"
 d="\$1"; pr=0; p0=0
 for a in "\$@"; do case "\$a" in -print) pr=1 ;; -print0) p0=1 ;; esac; done
 if [ "\$pr" = 1 ]; then i=0; while [ "\$i" -lt $NENT ]; do echo "\$d/e\$i"; i=\$((i+1)); done; exit 0; fi
@@ -157,6 +177,13 @@ if [ "\$#" -lt 10 ] || [ "\$1 \$2 \$3 \$4 \$5 \$6 \$8" != "-0 -r -n 256 sh -c od
   { for a in "\$@"; do printf '%s\t' "\$a"; done; echo; } >> "\$S/xargsbad"; cat > /dev/null; exit 2
 fi
 shift 4; cmd=("\$@")
+if [ "\$(cat "\$S/mode.\${cmd[5]}" 2>/dev/null)" = real ]; then
+  printf '%s\t' "\${cmd[@]:4}" >> "\$S/walkargv"; echo >> "\$S/walkargv"
+  names=(); while IFS= read -r -d '' n; do names+=("\$n"); done
+  rc=0; i=0
+  while [ "\$i" -lt "\${#names[@]}" ]; do "\${cmd[@]}" "\${names[@]:i:256}" || rc=123; i=\$((i+256)); done
+  exit "\$rc"
+fi
 d=; IFS= read -r -d '' d; cat > /dev/null
 printf '%s\t' "\${cmd[@]:4}" >> "\$S/walkargv"; echo >> "\$S/walkargv"
 waitr() {
@@ -319,6 +346,20 @@ EOF
     chk "$L H6 a failed chown walk skips the relabel" eqv "$(calls chcon)" ""
     chk "$L H6 a failed chown walk writes no reowned restored line" hasnot "$R/roam.log" "reowned restored"
     chk "$L H6 no count file is left in \$STATE (failed chown walk)" eqv "$(left)" ""
+
+    say "== $sh H7: Android/data with a mediad overlay -> the reown walk prunes it, takes -xdev, the pair returns 0 =="
+    mkroot; EXT="$R/data/media/$UID_/Android/data"; E="$EXT/$PKG"; OV="$E/files/Download/.of/81573741"
+    mkdir -p "$OV/a" "$E/files/keep"; : > "$E/top"; : > "$E/files/keep/k1"; : > "$OV/v1.nfv"; : > "$OV/a/v2.nfs"
+    printf '36 25 0:%s / %s rw - fuse mediad rw\n' 41 "$OV" > "$R/sim/mountinfo"; echo "$OV" > "$R/sim/refuse"
+    : > "$R/sim/realfind"; echo real > "$R/sim/mode.chown"; echo none > "$R/sim/mode.restorecon"
+    run "$sh" "$(watched "$EXT" "$E")"
+    chk "$L H7 the pair returns 0 with an overlay under the app's Android/data" eqv "$(val "$R/sim/rc")" 0
+    chk "$L H7 no chown reached the overlay root or below" eqv "$(calls chown | grep -cF "$OV")" 0
+    chk "$L H7 every entry outside the overlay was chowned" eqv "$(calls chown | tr ' ' '\n' | grep -c "^$E")" "$("$REALFIND" "$E" -path "$OV" -prune -o -print | grep -c .)"
+    chk "$L H7 the walk's find prunes the overlay root" has "$R/sim/findargv" "$(printf '\t-path\t%s\t-prune\t-o\t' "$OV")"
+    chk "$L H7 the walk's find takes -xdev" has "$R/sim/findargv" "$(printf '\t-xdev\t')"
+    chk "$L H7 the reowned restored line is written (the hold is released)" has "$R/roam.log" "$RLOG"
+    chk "$L H7 no walk failed" hasnot "$R/roam.log" "walk FAILED"
   done
 
   [ -z "$HARN" ] || { echo "HARNESS ERROR:$HARN" >&2; return 2; }
@@ -363,7 +404,7 @@ mutate() {  # mutate <id> <label> <convicting assertion> <fn> <from> <to>
   done
   if [ -n "$miss" ]; then echo "  FAIL  NOT CONVICTED by $by under:$miss: $id $label"; MF=$((MF+1)); else echo "  ok    convicted by $by: $id $label"; fi
 }
-L_RW='    od_walk none 3 chown -h "$target:$target" "$pkgdir" \'
+L_RW='    od_walk prune 3 chown -h "$target:$target" "$pkgdir" -xdev \'
 L_RIF='  if [ -n "${OD_LABEL_COUNT:-}" ]; then'
 L_EW='      od_walk prune 1 restorecon "$2" \'
 L_BATCH=$(grep -m1 -F '    | xargs -0 -r -n 256 sh -c ' "$SUT")
@@ -375,11 +416,15 @@ if ! xform reown_restored "$L_RW" "$L_RW" > "$c" || ! cmp -s "$SUT" "$c"; then
   echo "  FAIL  the transform does not reproduce $SUT (the anchors moved)"; MF=$((MF+1))
 fi
 mutate X1 "the reown walk writes no count" "H1 at least 3 progress lines" reown_restored "$L_RW" \
-  '    OD_LABEL_COUNT= od_walk none 3 chown -h "$target:$target" "$pkgdir" \'
+  '    OD_LABEL_COUNT= od_walk prune 3 chown -h "$target:$target" "$pkgdir" -xdev \'
 mutate X2 "the reown is the plain chown -R always" "H1 at least 3 progress lines" reown_restored "$L_RIF" '  if false; then'
 mutate X3 "the reown is counted even with no count file" "H4" reown_restored "$L_RIF" '  if :; then'
 mutate X4 "the reown walk follows links (chown, not chown -h)" "H1 each chown call" reown_restored "$L_RW" \
-  '    od_walk none 2 chown "$target:$target" "$pkgdir" \'
+  '    od_walk prune 2 chown "$target:$target" "$pkgdir" -xdev \'
+mutate X10 "the reown walk prunes no overlay (NWP-20261123-31)" "H7 the pair returns 0" reown_restored "$L_RW" \
+  '    od_walk none 3 chown -h "$target:$target" "$pkgdir" \'
+mutate X11 "the reown walk drops -xdev (NWP-20261123-31)" "H7 the walk's find takes -xdev" reown_restored "$L_RW" \
+  '    od_walk prune 3 chown -h "$target:$target" "$pkgdir" \'
 mutate X5 "the external volumes take the plain restorecon -R always" "H2 at least 3 progress lines" od_relabel "$L_EW" \
   '      { restorecon -R "$2" 2>>"$LOG"; : od_walk prune 1 restorecon "$2"; } \'
 mutate X6 "the external walk writes no count" "H2 at least 3 progress lines" od_relabel "$L_EW" \

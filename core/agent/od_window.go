@@ -249,6 +249,7 @@ func resetOdWindow() {
 	odMaterializeUntil, sealsHeldSince, holdsEndedAt = time.Time{}, time.Time{}, time.Time{}
 	autoSweepUntil, autoSweepBegan, autoSweepRuns = time.Time{}, time.Time{}, 0
 	sealHoldValue = ""
+	sweepHoldState, sweepHoldCard, sweepHoldUID = "", 0, "" // NWP-20261217-20: the sweep's Pause or Stop ends with the session
 	saveModeValue, saveNetUnmetered, saveNetAt = "", false, time.Time{}
 	odWindowEpoch++
 	pendingReapMu.Unlock()

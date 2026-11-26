@@ -24,6 +24,11 @@
 #       INSTALL (NWP-20261203-23), and the Install tap stays a by-hand start.
 #   H13 a sweep that stops on a busy remembered tap puts a waiting Resume back to paused, on the card too, and tells it.
 #   H14 the completion broadcast follows the close of the card, and the card closes only on Sweep.done.
+#   H15 (NWP-20261217-24, h62 #5) onCreate installs sendSweepHold as SweepHold's sink; sendSweepHold queues
+#       DaemonSocket.roundTrip(line, 2000) on one single-thread executor; sweepAuto, while not armed, seeds from a literal
+#       GET-SWEEP-HOLD before the held return, logs "hold seeded", and a by-hand start clears a seeded hold.
+#   The cases also run five daemon-copy scenarios (send, seed-paused, seed-stopped, seed-after-pause, reject), each in
+#   a fresh JVM: V wire lines, K sends and arming, D seeds.
 #
 # It needs a JDK, and it FAILS when there is none: a Java suite that skips without one would read green on a runner
 # that never ran it. javac/java come from PATH, then the build VM's prebuilt JDK 21.
@@ -60,7 +65,13 @@ cases() {
   d=$(mktemp -d -p "$W")
   "$JAVAC" -J-Djava.io.tmpdir="$W" -encoding UTF-8 -d "$d" "$1/$CH/SweepHold.java" "$1/$CH/SweepJoin.java" "$1/$CH/LandingLine.java" \
     "$1/$CH/SweepOutcome.java" "$1/$CH/SignOutGate.java" "$CASES" || return 3
-  "$JAVA" -Djava.io.tmpdir="$W" -cp "$d" com.nowhere.chooser.SweepHoldCases
+  local rc=0 sc
+  "$JAVA" -Djava.io.tmpdir="$W" -cp "$d" com.nowhere.chooser.SweepHoldCases || rc=1
+  # NWP-20261217-24: the daemon-copy scenarios, each in a fresh JVM (seed acts once per process).
+  for sc in send seed-paused seed-stopped seed-after-pause reject; do
+    "$JAVA" -Djava.io.tmpdir="$W" -cp "$d" com.nowhere.chooser.SweepHoldCases "$sc" || rc=1
+  done
+  return "$rc"
 }
 
 # code <file> <signature line>: the method from its signature to its closing `    }`, with whole-line comments dropped
@@ -286,6 +297,18 @@ $repause" || bad=1
       exit 0;' <<<"$sweep
 <<<SPLIT>>>
 $notice" || bad=1
+
+  pin H15 "onCreate installs sendSweepHold, which queues the line on one thread; sweepAuto seeds from GET-SWEEP-HOLD while unarmed, before the held return, and a by-hand start clears a seeded hold" '
+      my ($s, $f) = split /\n<<<SPLIT>>>\n/, $c, 2;
+      exit 1 unless $f =~ /public void onCreate\(\) \{\s*super\.onCreate\(\);\s*SweepHold\.sink = UnarchiveService::sendSweepHold;\s*\}/;
+      exit 1 unless $f =~ /SWEEP_HOLD_IO =\s*java\.util\.concurrent\.Executors\.newSingleThreadExecutor\(\);/;
+      exit 1 unless $f =~ /private static void sendSweepHold\(String line\) \{\s*SWEEP_HOLD_IO\.execute\(\(\) -> \{(?:(?!\n    \}).)*?DaemonSocket\.roundTrip\(line, 2000\)/s;
+      $s =~ /if \(!SweepHold\.armed\(\)\) \{(?:(?!\n        \}).)*?DaemonSocket\.roundTrip\("GET-SWEEP-HOLD\\n", 2000\)(?:(?!\n        \}).)*?if \(SweepHold\.seed\(\w+\)\) \{[^}]*?"#130 sweep: hold seeded \("[^}]*?if \(byHand\) SweepHold\.clear\(\);[^}]*\}\s*\}/s or exit 1;
+      my $p = $-[0];
+      my $h = index($s, "if (!byHand && SweepHold.held()) {"); exit 1 if $h < 0 || $h < $p;
+      exit 0;' <<<"$sweep
+<<<SPLIT>>>
+$svc" || bad=1
   return "$bad"
 }
 
@@ -364,7 +387,7 @@ mut "M35 a stopped card says the paused line" "$L" 's/return stopped \? STOPPED_
 mut "M36 a card with every app landed keeps the held line" "$L" 's/^[ \t]*if \(landed == total\) return null;\n//m' "W3 a paused card with every app landed" || fails=$((fails+1))
 mut "M37 begin keeps paused" "$L" 's/(done = false;\n\s*waiting = false;\n\s*)paused = false;\n/$1/' "S6 begin after a pause resets paused" || fails=$((fails+1))
 mut "M38 stop does not end the card" "$L" 's/(stopped = true;\n\s*paused = false;\n\s*)done = true;/$1done = false;/' "S4 done is true after stop" || fails=$((fails+1))
-mut "M39 clear keeps STOPPED" "$H" 's/(static void clear\(\) \{\n\s*synchronized \(LOCK\) \{\n\s*if \(state == State\.PAUSED\) resumedCard = card;\n\s*)state = State\.NONE;\n/$1/' "T4 clear resets STOPPED" || fails=$((fails+1))
+mut "M39 clear keeps STOPPED" "$H" 's/(static void clear\(\) \{\n\s*synchronized \(LOCK\) \{\n\s*if \(state == State\.PAUSED\) resumedCard = card;\n\s*State before = state;\n\s*long cardBefore = card;\n\s*)state = State\.NONE;\n/$1/' "T4 clear resets STOPPED" || fails=$((fails+1))
 mut "M40 pause overrides a stop" "$H" 's/^[ \t]*if \(state == State\.STOPPED\) return;\n//m' "T3 pause from STOPPED changes nothing" || fails=$((fails+1))
 mut "M41 resume keeps a failed app settled" "$L" 's/^[ \t]*if \(!landed\[i\]\) settled\[i\] = false;\n//m' "S8 a resume lands a retry" || fails=$((fails+1))
 mut "M43 sweepAuto does not take the resumed card" "$U" 's/long resumed = SweepHold\.takeResumed\(\);/long resumed = 0L;/' H10 || fails=$((fails+1))
@@ -385,4 +408,15 @@ mut "M57 the completion broadcast goes before the close" "$U" 's/(        SweepH
 mut "M58 a cut pass of a paused sweep reads as continued" "$H" 's/if \(state == State\.PAUSED\) return Close\.PAUSE;/if (state == State.PAUSED) return Close.CONTINUE;/' "C2 a cut pass of a paused sweep pauses" || fails=$((fails+1))
 mut "M42 resume reopens a landed app" "$L" 's/if \(!landed\[i\]\) settled\[i\] = false;/settled[i] = false;/' "S9 a resume keeps a landed app" || fails=$((fails+1))
 mut "M59 the busy stop does not re-pause a waiting Resume" "$U" 's/^[ \t]*repauseResumed\(\);[^\n]*\n//m' H13 || fails=$((fails+1))
+# NWP-20261217-24 (h62 #5): the daemon's copy of the hold.
+mut "M60 stop no longer sends" "$H" 's/(state = State\.STOPPED;\n\s*card = 0;\n)\s*publish\(before, cardBefore\);\n/$1/' "K3 pause then stop send exactly two lines in order" || fails=$((fails+1))
+mut "M61 seed applies while not NONE" "$H" 's/if \(s != State\.NONE && state == State\.NONE\) \{/if (s != State.NONE) {/' "D5 seed after a local pause changes nothing" || fails=$((fails+1))
+mut "M62 the once-per-process flag removed" "$H" 's/^[ \t]*if \(seeded\) return false;\n//m' "D3 seed twice applies once" || fails=$((fails+1))
+mut "M63 wire swaps paused and stopped" "$H" 's/s == State\.PAUSED \? "paused" : s == State\.STOPPED \? "stopped"/s == State.PAUSED ? "stopped" : s == State.STOPPED ? "paused"/' "V1 wire PAUSED" || fails=$((fails+1))
+mut "M64 the armed check removed" "$H" 's/if \(!armed \|\| \(before/if ((before/' "K2 after seed(BLANK) a pause sends nothing" || fails=$((fails+1))
+mut "M65 the sink is never installed" "$U" 's/^[ \t]*SweepHold\.sink = UnarchiveService::sendSweepHold;\n//m' H15 || fails=$((fails+1))
+mut "M66 sweepAuto never seeds" "$U" 's/if \(SweepHold\.seed\(holdReply\)\) \{/if (false) {/' H15 || fails=$((fails+1))
+mut "M67 a by-hand start keeps a seeded hold" "$U" 's/^[ \t]*if \(byHand\) SweepHold\.clear\(\); \/\/ the by-hand start[^\n]*\n//m' H15 || fails=$((fails+1))
+mut "M68 the seed moves after the held return" "$U" 's/(        \/\/ NWP-20261217-24 \(h62 #5\): a new process.*?\n        \}\n)((?:        \/\/[^\n]*\n)*        if \(!byHand && SweepHold\.held\(\)\) \{.*?\n        \}\n)/$2$1/s' H15 || fails=$((fails+1))
+mut "M69 a malformed card arms the sender" "$H" 's/if \(ch < .0. \|\| ch > .9.\) return false;/if (ch < \x270\x27 || ch > \x279\x27) break;/' "K2 seed(HOLD paused +3) arms nothing" || fails=$((fails+1))
 [ "$fails" -eq 0 ] && echo "== all mutations convicted" || { echo "== $fails mutation(s) not convicted"; exit 1; }

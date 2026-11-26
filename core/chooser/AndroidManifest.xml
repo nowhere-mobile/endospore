@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.nowhere.chooser"
-    android:versionCode="724"
-    android:versionName="9.59">
+    android:versionCode="731"
+    android:versionName="9.66">
   <uses-sdk android:minSdkVersion="24" android:targetSdkVersion="34"/>
   <!-- #747 (DIA-20260818-08): the storefront UI now lives in its OWN package (nApps) so it appears in
        Settings > Apps as its own app. It cannot talk to the login daemon: the daemon pins the first peer's
@@ -456,10 +456,11 @@
               android:noHistory="true"
               android:launchMode="singleTop"/>
     <!-- dn-1023 #5 (NWP-20261114-14): the question a tap asks before it fetches the Play stack ("About 130 MB, 2–3
-         minutes. Download now?"). Shown and awaited by UnarchiveService.materializeLocked; same theme and flags as
-         the card above, so it floats over the launcher and never lingers in recents. -->
+         minutes. Download now?"). Shown and awaited by UnarchiveService.materializeLocked and the Your apps tap.
+         NWP-20261217-26: it is the design A sheet, held; the activity is translucent, as PrivateDnsPromptActivity's
+         above, so only the sheet shows over the launcher, and it never lingers in recents. -->
     <activity android:name=".PlayFetchAskActivity" android:exported="false"
-              android:theme="@android:style/Theme.Material.Dialog.NoActionBar"
+              android:theme="@android:style/Theme.Translucent.NoTitleBar"
               android:excludeFromRecents="true"
               android:noHistory="true"/>
     <!-- NWP-20261119-15 (h49 #1, Q055): the question a tap asks before it installs a Play client on an Endospore profile

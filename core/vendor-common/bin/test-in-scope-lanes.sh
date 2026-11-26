@@ -30,6 +30,14 @@
 # its owned marker. A regression is silent: a lane D that reads the keep list before the vault wrote it fetches every
 # parked app's DE data; a status read wrong lands a sign-in whose #de or #sys could not reach the store; a failure arm
 # that leaves the hold leaves the profile's account rows in cleartext.)
+# (Superseded by NWP-20261216-02, cause 14: "Lane A (#apps code) ... still start once it landed" and "a lane A that starts
+# early removes the shared .appcode for a profile the gate never admitted" -- lane A starts beside the vault too, in
+# in_lanes_early, and restores into user 0's files/.appcode.stage, never into .appcode. The join, after the vault landed,
+# renames the stage onto .appcode only when lane A's status is 0 and the stage holds manifest.tsv; every other case
+# removes the stage and leaves .appcode byte for byte as it was. A vault that fails stops lane A and removes its stage.
+# A regression is silent: a lane A that waits for the vault costs the sign-in 3-4 s; a move before the vault's verdict or
+# a restore into .appcode replaces the shared set for a profile the gate never admitted; a stage left behind keeps a
+# profile's app list and APKs in cleartext on user 0's storage.)
 #
 # The arm is EXTRACTED by anchor, never copied, and re-rooted to a temp tree, with the REAL qn, in_scope_tokens,
 # ks_in_dir, acct_restore, acct_fetch, keystore_fetch, in_lanes_early, restore_media_tail and _restore_tail_prog (so the
@@ -85,6 +93,12 @@
 #       per source, four sources).
 #   L8  the lane dir cannot be made (RF-002): no lane runs; a stale .appcode set and keystore-in/11.pre planted from a
 #       previous sign-in are both removed; the sign-in lands with `!media(rc=1)` and logs that no lane started.
+#       (Superseded by NWP-20261216-02: "a stale .appcode set ... removed" -- no #apps restore ran, so the planted
+#       .appcode stays byte for byte and only a planted stale .appcode.stage is removed.)
+#   L9  (NWP-20261216-02) #apps exits 1: the sign-in lands, the planted .appcode stays byte for byte, no stage, no move.
+#   L10 (NWP-20261216-02) #apps exits 0 with no manifest.tsv: as L9.
+#   L1 also (NWP-20261216-02): the #apps start precedes the vault's end; exactly one move of the stage onto .appcode, and
+#       no stage left.
 #   V1  the vault exits 1 while the #media and #keys stubs sleep 30 s: BLANK within 5 s; both stubs got TERM; no
 #       keystore-in/11.pre, lane dir or lane progress file left; a planted .appcode set survives untouched; no landing.
 #       (Superseded in part by NWP-20261122-21: the #de and #sys stubs sleep 30 s beside them and get TERM too, no
@@ -95,6 +109,10 @@
 #       within 5 s and no agent left running (the lane's own check of the stop file after its pid write).
 #   V5  all 0: OK 11 and exactly one TIMING in-vault line.
 #   V6  the lane dir cannot be made and the vault exits 1: BLANK; a planted .appcode set survives; no keystore-in/11.pre.
+#   (NWP-20261216-02: V1 and V2 also check that the #apps agent got TERM and that no stage is left; "only the #apps
+#   restore never starts" above is superseded: lane A starts beside the vault.)
+#   V7  (NWP-20261216-02) lane A ended with a whole set in its stage, and then the vault exits 1: BLANK; the planted
+#       .appcode survives byte for byte; no stage; no move.
 #
 #   bash test-in-scope-lanes.sh              # the cases
 #   bash test-in-scope-lanes.sh --mutate     # ... plus mutants of roamd that must each CONVICT under every shell, each
@@ -137,6 +155,7 @@ idok(){
 fn_of() { awk -v n="$2" '$0 == n "() {" {f=1} f{print} f&&/^\}$/{exit}' "$1"; }
 arm_of() { awk -v a="  $2)" '$0 == a {f=1} f{print} f&&/^    ;;$/{exit}' "$1"; }
 APPCODE_REL=data/user/0/com.nowhere.chooser/files/.appcode
+STAGE_REL=data/user/0/com.nowhere.chooser/files/.appcode.stage   # NWP-20261216-02: lane A's stage
 reroot() { printf '%s\n' "$1" | sed -E 's#([" ])/data/#\1$ROOT/data/#g'; }
 nleft() { printf '%s\n' "$1" | sed -E 's/(^|[[:space:]])#.*$//' | sed 's#\$ROOT/data/##g' | grep -cE '(^|[^[:alnum:]_])/data/'; }
 
@@ -166,7 +185,7 @@ echo "start $sc $(ms) W=${NOWHERE_DOWNLOAD_WORKERS-} P=${NOWHERE_PROGRESS-}" >> 
 prog 1
 case "$sc" in
   vault) printf "org.example.held\n" > "$R/state/claims.seed" ;;
-  apps) mkdir -p "$5/x.app"; : > "$5/x.app/base.apk"; : > "$5/manifest.tsv" ;;
+  apps) mkdir -p "$5/x.app"; : > "$5/x.app/base.apk"; [ -n "${NOMAN_apps:-}" ] || : > "$5/manifest.tsv" ;;
   sys) mkdir -p "$5/ce"; echo rows > "$5/ce/accounts_ce.db" ;;
   keys) : > "$5/x.keys" ;;
 esac
@@ -188,6 +207,7 @@ done
 nap "$sl" || nap 2   # a stop TERMs the children first, then this process: wait here for that TERM
 prog 2
 echo "end $sc $(ms)" >> "$R/sim/events"
+: > "$R/sim/ended.$sc"
 [ -n "$kl" ] && kill -9 "$PPID"
 # a restore that owned its whole scope says so (core/agent/restore_owner.go)
 [ "$rc" != 0 ] || [ -z "${NOWHERE_RESTORE_OWNED:-}" ] || [ -n "$own0" ] || : > "$NOWHERE_RESTORE_OWNED"
@@ -270,12 +290,12 @@ _ms() {
   date +%s%3N
 }
 _tlog() { printf 'TIMING %s %s\n' "$1" "$(( $(_ms) - ${2:-0} ))" >> "$ROOT/sim/tlog"; rec "tlog $1"; }
-mv() { case "$*" in *"/relay "*) rec relay ;; esac; command mv "$@"; }   # the join's relay of a lane frame
+mv() { case "$*" in *"/relay "*) rec relay ;; *"/.appcode.stage "*) rec mv-stage ;; esac; command mv "$@"; }   # the join's relay of a lane frame; NWP-20261216-02: the stage's move
 od_fetch_data() { return 0; }; od_listed() { return 1; }; od_block_app() { return 0; }; od_unblock_app() { :; }; od_pending_clear() { :; }; od_block_installed() { :; }; od_shipped_prep() { return 0; }; od_park_var() { :; }; od_unf_path() { echo "$STATE/odfetch.$1/unfetched.$2"; }
 _sum0=0; _sumt=0; _se_v=""; _fh_v=""   # set above the `in` arm in the script
 acct_mark_file() { return 1; }
 sleep() { if [ -e "$ROOT/sim/realsleep" ]; then command sleep "$1"; else command sleep 0.05; fi; }
-for t in usb_host remap_media_db insert_deferred_media remap_tree reown_ext_appdata keystore_push uiderrors_floor_take _ssum; do
+for t in usb_host remap_media_db insert_deferred_media remap_tree reown_ext_appdata keystore_push uiderrors_floor_take _ssum rec_base_call; do
   eval "$t() { :; }"
 done
 for t in relabel_launcher rescan_media ks_signin_reset keystore_restore tz_surface sroam_surface \
@@ -352,6 +372,7 @@ STUB
       eval '[ "$(ncall ks_signin_reset)$(ncall keystore_restore)$(ncall stop_mediad)" = 000 ]'
     chk "$1 no rescan" eqv "$(ncall rescan_media)" 0
     chk "$1 no .appcode left" absent "$R/$APPCODE_REL"
+    chk "$1 no .appcode.stage left" absent "$R/$STAGE_REL"
     chk "$1 no account hold left" absent "$R/data/nowhere/acct-hold-11"
     chk "$1 no keystore-in/11.pre left" absent "$R/data/nowhere/keystore-in/11.pre"
     chk "$1 no lane dir and no lane progress file left" lanes_gone
@@ -369,7 +390,7 @@ STUB
     mkroot 1 'SL_vault=0.3; SL_de=0.8; SL_sys=0.1; SL_media=1.0; SL_apps=0.3; SL_keys=1.0'; run_in
     chk "L1 the #media and #keys starts precede the vault's end (NWP-20261211-04)" \
       eval 'before "^start media " "^end vault " && before "^start keys " "^end vault "'
-    chk "L1 the #apps start follows the vault's end" before "^end vault " "^start apps "
+    chk "L1 the #apps start precedes the vault's end (lane A beside the vault, NWP-20261216-02)" before "^start apps " "^end vault "
     chk "L1 the #de and #sys starts precede the vault's end (lanes D and S, NWP-20261122-21)" \
       eval 'before "^start de " "^end vault " && before "^start sys " "^end vault "'
     chk "L1 exactly one #sys restore (acct_restore read lane S's status, it did not fetch again)" \
@@ -386,6 +407,9 @@ STUB
     chk "L1 one rescan, after the lanes' join" eqv "$(ncall rescan_media)" 1
     chk "L1 one TIMING in-lanes line" eqv "$(grep -c '^TIMING in-lanes ' "$R/sim/tlog" 2>/dev/null)" 1
     chk "L1 the #apps set stays for the gate" eval '[ -f "$R/$APPCODE_REL/manifest.tsv" ]'
+    chk "L1 exactly one move of the stage onto .appcode, after the vault's end (NWP-20261216-02)" \
+      eval '[ "$(ncall mv-stage)" = 1 ] && before "^end vault " "^call mv-stage$"'
+    chk "L1 no .appcode.stage left" absent "$R/$STAGE_REL"
     chk "L1 no lane dir and no lane progress file left" lanes_gone
     [ -n "$quiet" ] && [ "$x" != 0 ] && return 1
     command rm -rf "$R"
@@ -574,29 +598,53 @@ STUB
     command rm -rf "$R"
   fi
 
+  # plant_appcode: a set in user 0's .appcode that this sign-in must leave alone; appcode_kept: it is still there, as planted
+  plant_appcode() { mkdir -p "$R/$APPCODE_REL/held.app"; echo planted > "$R/$APPCODE_REL/manifest.tsv"; echo apk > "$R/$APPCODE_REL/held.app/base.apk"; }
+  appcode_kept() { holds "$R/$APPCODE_REL/manifest.tsv" planted && holds "$R/$APPCODE_REL/held.app/base.apk" apk && [ "$(ls -A "$R/$APPCODE_REL" | wc -l)" = 2 ] && [ "$(ls -A "$R/$APPCODE_REL/held.app")" = base.apk ]; }
   say ""
   if on L8; then
-    say "== L8: the lane dir cannot be made: no lane runs, and a previous sign-in's staging is removed =="
-    mkroot 1 ''; : > "$R/sim/nolanedir"
-    mkdir -p "$R/$APPCODE_REL/x.app" "$R/data/nowhere/keystore-in/11.pre"
-    echo stale > "$R/$APPCODE_REL/manifest.tsv"; : > "$R/data/nowhere/keystore-in/11.pre/x.keys"
+    say "== L8: the lane dir cannot be made: no lane runs; a previous sign-in's .pre and stage go, .appcode stays =="
+    mkroot 1 ''; : > "$R/sim/nolanedir"; plant_appcode
+    mkdir -p "$R/$STAGE_REL/old.app" "$R/data/nowhere/keystore-in/11.pre"
+    echo stale > "$R/$STAGE_REL/manifest.tsv"; : > "$R/data/nowhere/keystore-in/11.pre/x.keys"
     run_in
     landed L8 '+de !media(rc=1)'
     chk "L8 the log says no lane started" has_log "$R/roam.log" "IN restore lanes NOT started: no lane dir (user 11)"
     chk "L8 no lane restore ran (#media, #apps, #keys)" \
       eval '[ "$(ln_of "^start media ")$(ln_of "^start apps ")$(ln_of "^start keys ")" = 000 ]'
-    chk "L8 the stale .appcode set is removed" absent "$R/$APPCODE_REL"
+    chk "L8 the planted .appcode stays byte for byte (no #apps restore ran, NWP-20261216-02)" appcode_kept
+    chk "L8 the stale .appcode.stage is removed" absent "$R/$STAGE_REL"
+    chk "L8 no move of a stage" eqv "$(ncall mv-stage)" 0
     chk "L8 the stale keystore-in/11.pre is removed" absent "$R/data/nowhere/keystore-in/11.pre"
     chk "L8 no lane dir and no lane progress file left" lanes_gone
+    [ -n "$quiet" ] && [ "$x" != 0 ] && return 1
+    command rm -rf "$R"
+  fi
+  # NWP-20261216-02: a landed sign-in whose lane A failed, or ended 0 with no manifest, leaves .appcode as it was
+  if on L9; then
+    say "== L9: #apps exits 1: the sign-in lands, .appcode stays byte for byte, no stage =="
+    mkroot 1 'RC_apps=1'; plant_appcode; run_in
+    landed L9 '+de +media'
+    chk "L9 the planted .appcode stays byte for byte" appcode_kept
+    chk "L9 no .appcode.stage left" absent "$R/$STAGE_REL"
+    chk "L9 no move of the stage" eqv "$(ncall mv-stage)" 0
+    [ -n "$quiet" ] && [ "$x" != 0 ] && return 1
+    command rm -rf "$R"
+  fi
+  if on L10; then
+    say "== L10: #apps exits 0 with no manifest.tsv: the sign-in lands, .appcode stays byte for byte, no stage =="
+    mkroot 1 'NOMAN_apps=1'; plant_appcode; run_in
+    landed L10 '+de +media'
+    chk "L10 the planted .appcode stays byte for byte" appcode_kept
+    chk "L10 no .appcode.stage left" absent "$R/$STAGE_REL"
+    chk "L10 no move of the stage" eqv "$(ncall mv-stage)" 0
     [ -n "$quiet" ] && [ "$x" != 0 ] && return 1
     command rm -rf "$R"
   fi
 
   say ""
   # NWP-20261211-04: a vault that fails stops lanes M and K and removes what they staged; lane A never starts.
-  # plant_appcode: a set in user 0's .appcode that this sign-in must leave alone; appcode_kept: it is still there, as planted
-  plant_appcode() { mkdir -p "$R/$APPCODE_REL/held.app"; echo planted > "$R/$APPCODE_REL/manifest.tsv"; echo apk > "$R/$APPCODE_REL/held.app/base.apk"; }
-  appcode_kept() { holds "$R/$APPCODE_REL/manifest.tsv" planted && holds "$R/$APPCODE_REL/held.app/base.apk" apk && [ "$(ls -A "$R/$APPCODE_REL" | wc -l)" = 2 ]; }
+  # (Superseded by NWP-20261216-02: "lane A never starts" -- it starts beside the vault, is stopped too, and its stage goes.)
   # vfail <id> <reply>: the checks every failed-vault case shares
   vfail() {
     chk "$1 the reply is exactly $2" holds "$R/res" "$2"
@@ -608,15 +656,18 @@ STUB
     chk "$1 the planted .appcode set survives untouched" appcode_kept
     # (Superseded by NWP-20261122-21: "no #apps, #de or #sys restore" -- #de and #sys start beside the vault by design;
     # the checks below say they were stopped and what lane S staged is gone.)
-    chk "$1 no #apps restore and no landing step" \
-      eval '[ "$(ln_of "^start apps ")" = 0 ] && [ "$(ncall ks_signin_reset)$(ncall keystore_restore)$(ncall stop_mediad)" = 000 ]'
+    # (Superseded by NWP-20261216-02: "no #apps restore" -- lane A starts beside the vault; it is stopped, its stage goes.)
+    chk "$1 no landing step and no move of the stage" \
+      eval '[ "$(ncall ks_signin_reset)$(ncall keystore_restore)$(ncall stop_mediad)$(ncall mv-stage)" = 0000 ]'
+    chk "$1 the #apps agent got TERM (lane A stopped)" eval '[ "$(grep -cx "term apps" "$R/sim/events")" -ge 1 ]'
+    chk "$1 no .appcode.stage left (what lane A staged)" absent "$R/$STAGE_REL"
     chk "$1 the #de and #sys agents got TERM (lanes D and S stopped)" \
       eval '[ "$(grep -cx "term de" "$R/sim/events")" -ge 1 ] && [ "$(grep -cx "term sys" "$R/sim/events")" -ge 1 ]'
     chk "$1 no acct-hold-11 left (what lane S staged)" absent "$R/data/nowhere/acct-hold-11"
     chk "$1 no reown ran" eval '[ "$(grep -c "^call remap_per_pkg " "$R/sim/events")" = 0 ]'
   }
   # the #de and #sys stubs (lanes D and S, NWP-20261122-21) download for 30 s beside #media and #keys
-  VDL='WAITF_vault="started.media started.keys started.de started.sys"; SL_media=30; SL_keys=30; SL_de=30; SL_sys=30'
+  VDL='WAITF_vault="started.media started.keys started.de started.sys started.apps"; SL_media=30; SL_keys=30; SL_de=30; SL_sys=30; SL_apps=30'
   if on V1; then
     say "== V1: the vault exits 1 while #media, #keys, #de and #sys download: all stop, BLANK at once =="
     mkroot 1 "RC_vault=1; $VDL"; plant_appcode; run_in
@@ -676,6 +727,20 @@ STUB
     command rm -rf "$R"
   fi
 
+  # NWP-20261216-02: lane A ended with a whole set in its stage before the vault failed
+  if on V7; then
+    say "== V7: lane A ended with a whole set, then the vault exits 1: .appcode stays byte for byte, no stage =="
+    mkroot 1 'RC_vault=1; WAITF_vault="ended.apps"'; plant_appcode; run_in
+    chk "V7 lane A's agent ended before the vault's" before "^end apps " "^end vault "
+    chk "V7 the reply is exactly BLANK" holds "$R/res" BLANK
+    chk "V7 the planted .appcode set survives untouched" appcode_kept
+    chk "V7 no .appcode.stage left" absent "$R/$STAGE_REL"
+    chk "V7 no move of the stage" eqv "$(ncall mv-stage)" 0
+    chk "V7 no lane dir and no lane progress file left" lanes_gone
+    [ -n "$quiet" ] && [ "$x" != 0 ] && return 1
+    command rm -rf "$R"
+  fi
+
   say ""
   chk "the harness ran clean (no undefined function, unbound variable or parse error)" eqv "$HARN" ""
   if [ "$NOID" = 1 ]; then echo "HARNESS ERROR: a runner left no identity: $SH did not launch it" >&2; return 2; fi
@@ -705,7 +770,7 @@ import sys
 m, src, dst = sys.argv[1:]
 s = open(src).read()
 LM = '    } &\n    _mpid=$!\n'
-LA = '        } &\n        _apid=$!\n'
+LA = '    } &\n    _apid=$!\n'
 LK = '    } &\n    _kpid=$!\n'
 # NWP-20261211-04: lane K's block in in_lanes_early, lane A's at the vault's landing
 KBLK = ('    {   # lane K: #keys -> keystore-in/<uid>.pre\n'
@@ -714,8 +779,14 @@ KBLK = ('    {   # lane K: #keys -> keystore-in/<uid>.pre\n'
         '      _tlog lane-K "$_tlanes"   # NWP-20261211-05: lane K\'s wall\n'
         '      echo "$_ksrc" > "$_inlanes/K"\n'
         '    } &\n    _kpid=$!\n')
-a0 = s.index('        # App CODE restore (#200)')
+a0 = s.index('    # App CODE restore (#200)')
 ABLK = s[a0:s.index(LA, a0) + len(LA)]
+VLAND = '      _tlog in-vault "$_tv"   # NWP-20261211-04: the vault restore\'s wall, from its start to here\n'
+ACHOWN = '        _tlog appcode-chown "$_tt"\n'
+PUBIF = '      if [ "$_aprc" = 0 ] && [ -f "$APPCODE_STAGE/manifest.tsv" ] && [ ! -e "$_inlanes/stop" ]; then\n        rm -rf "$APPCODE" 2>> "$LOG"\n'
+LFAILRM = '        rm -rf "$APPCODE_STAGE"\n'
+JOINRM = '      rm -rf "$APPCODE_STAGE" 2>> "$LOG"\n'
+VFAILRM = '      rm -rf "$APPCODE_STAGE" 2>> "$LOG"   # NWP-20261216-02: what lane A staged, after its wait; .appcode stays as it was\n'
 VERDICT = ('      if [ "$_derc" = 5 ]; then _innet=de\n'
            '      elif [ "${_acrc:-}" = 5 ]; then _innet=sys\n'
            '      elif [ "$_mdrc" = 5 ]; then _innet=media\n'
@@ -735,18 +806,27 @@ R = {
   'N3': [('  _inshare=$(( _inw / 4 ))\n', '  _inshare=$_inw\n')],
   'N4': [('      NOWHERE_PROGRESS="${NOWHERE_PROGRESS:+$NOWHERE_PROGRESS.M}"\n', '      :\n')],
   'N5': [(VERDICT, REVERSED)],
-  'N6': [('      rm -rf "$APPCODE" "$_inlanes" 2>> "$LOG"\n', '      rm -rf "$_inlanes" 2>> "$LOG"\n')],
+  'N6': [('      rm -rf "$APPCODE" "$APPCODE_STAGE" "$_inlanes" 2>> "$LOG"\n', '      rm -rf "$APPCODE_STAGE" "$_inlanes" 2>> "$LOG"\n')],
   'N7': [('      _mdrc=1; _aprc=1; _ksrc=1\n', '      _mdrc=0; _aprc=0; _ksrc=0\n')],
   'N8': [('      if [ -f "$_inlanes/M" ]; then read -r _mdrc < "$_inlanes/M" || _mdrc=1; fi\n', '')],
   'N9': [(RESCAN, ''), (LM, LM + '        rescan_media "$uid"\n')],
   'N10': [('      for _ln in M T A K; do\n', '      for _ln in M T A K M; do\n')],
   'N11': [('            [ "$_lk" -ge 3 ] && break   # shown for 0.6 s: the daemon has read it\n', '            break\n')],
   'N12': [('      NOWHERE_PROGRESS="${_inpb:+$_inpb.T}"   # the tail\'s "finishing" lines: its own file, read by the join as T\n', '')],
-  'N13': [('        rm -rf "$APPCODE" 2>> "$LOG"\n      fi\n', '        :\n      fi\n'),
-          ('    if _inksd=$(ks_in_dir); then rm -rf "$_inksd.pre" 2>> "$LOG"; fi\n', '')],
+  # (Superseded by NWP-20261216-02: N13 also dropped the no-lane-dir rm of .appcode, which is gone by design.)
+  'N13': [('    if _inksd=$(ks_in_dir); then rm -rf "$_inksd.pre" 2>> "$LOG"; fi\n', '')],
   # NWP-20261211-04
-  'E1': [(KBLK, ''), (LA, LA + KBLK)],
-  'E2': [(ABLK, '        :\n'), (KBLK, KBLK + ABLK)],
+  # (Superseded by NWP-20261216-02: "(LA, LA + KBLK)" -- lane A is in in_lanes_early too, so E1 puts lane K at the vault's landing.)
+  'E1': [(KBLK, ''), (VLAND, VLAND + KBLK)],
+  # (Superseded by NWP-20261216-02: E2 was "lane A starts beside the vault", which is now the code; E2 is the move back.)
+  'E2': [(ABLK, ''), (VLAND, VLAND + ABLK)],
+  # NWP-20261216-02: lane A's stage
+  'P1': [(ACHOWN, ACHOWN + '        rm -rf "$APPCODE"; mv "$APPCODE_STAGE" "$APPCODE"\n')],
+  'P2': [('"$(pw "$pass")" "$APPCODE_STAGE" >> "$LOG" 2>&1 &', '"$(pw "$pass")" "$APPCODE" >> "$LOG" 2>&1 &')],
+  'P3': [(VFAILRM, '')],
+  'P4': [(LFAILRM, ''), (JOINRM, '')],
+  'P5': [(PUBIF, PUBIF.replace(' && [ -f "$APPCODE_STAGE/manifest.tsv" ]', ''))],
+  'P6': [('        echo "$_aag" > "$_inlanes/A.pid"\n', '')],
   'E3': [('          { pkill -TERM -P "$_lp"; kill -TERM "$_lp"; } 2>/dev/null\n', '          :\n')],
   'E4': [('      if _kpd=$(ks_in_dir); then rm -rf "$_kpd.pre" 2>> "$LOG"; fi   # what lane K staged\n', '')],
   # (Superseded by NWP-20261122-21: E5 was "the vault keeps the whole budget", which is now the code; E5 is the split back.)
@@ -821,9 +901,15 @@ mut N9 convict L5 "L5 no rescan" "the rescan before the join (a rescan after a #
 mut N10 convict L7 "L7 never an earlier label after a later one" "the relay goes back to lane M after K (media after keys)"
 mut N11 convict L7c "L7c the reader saw the foreground, then media" "the relay does not hold a lane's frame for the daemon's poll (media, finishing, appcode unseen)"
 mut N12 convict L7d "L7d the reader saw the foreground, then media" "the media tail writes lane M's progress file (its finishing lines replace the media label)"
-mut N13 convict L8 "L8 the stale .appcode set is removed" "no lane dir, and the stale staging is kept (the planted .appcode set is left)"
+mut N13 convict L8 "L8 the stale keystore-in/11.pre is removed" "no lane dir, and the stale keystore-in/11.pre is kept"
 mut E1 convict L1 "L1 the #media and #keys starts precede the vault's end" "lane K starts after the vault again"
-mut E2 convict V1 "V1 the planted .appcode set survives untouched" "lane A starts beside the vault (the planted .appcode set is replaced)"
+mut E2 convict L1 "L1 the #apps start precedes the vault's end" "lane A starts only after the vault landed again (NWP-20261216-02)"
+mut P1 convict V7 "V7 the planted .appcode set survives untouched" "the move before the vault's verdict (lane A moves its stage onto .appcode itself)"
+mut P2 convict V7 "V7 the planted .appcode set survives untouched" "the restore straight into \$APPCODE"
+mut P3 convict V7 "V7 no .appcode.stage left" "the vault-failure arm leaves lane A's stage"
+mut P4 convict L9 "L9 no .appcode.stage left" "the stage left after a failure (the lane's and the join's rm of the stage removed)"
+mut P5 convict L10 "L10 the planted .appcode stays byte for byte" "the move run when the manifest is missing (the join removes .appcode)"
+mut P6 convict V1 "V1 the reply came within 5 s" "lane A writes no pid file (the failure arm cannot stop its agent; the BLANK waits for its download)"
 mut E3 convict V1 "V1 the reply came within 5 s" "the failure arm sends no TERM (the BLANK waits for the downloads)"
 mut E4 convict V1 "V1 no keystore-in/11.pre left" "the failure arm leaves keystore-in/<uid>.pre"
 mut E5 convict L2 "L2 (-) the vault's W is the whole budget" "the vault's budget split again beside the lanes (its W is 12, not 24)"

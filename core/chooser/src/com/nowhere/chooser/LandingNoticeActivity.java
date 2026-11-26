@@ -204,6 +204,9 @@ public class LandingNoticeActivity extends Activity {
             moreRow.setTextSize(15);
             moreRow.setTextColor(look.accent);
             moreRow.setPadding(0, dp(12), 0, 0);
+            // NWP-20261216-12: the card opens outside touch mode, so this first focusable view drew the default focus
+            // highlight (a gray band) until the first app landed. It stays focusable for a keyboard and TalkBack.
+            moreRow.setDefaultFocusHighlightEnabled(false);
             moreRow.setOnClickListener(v -> {
                 try {
                     startActivity(new Intent(this, ProfileActivity.class)

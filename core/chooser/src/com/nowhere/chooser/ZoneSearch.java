@@ -10,6 +10,9 @@ import java.util.Locale;
  * locale: under tr-TR "Europe/Istanbul".toLowerCase() is "europe/ıstanbul" (dotless i), and "istanbul" never matched.
  * The label formats its digits with Locale.ROOT too, so the offset reads the same in every locale. The offset is a
  * parameter, so test-zone-search-java.sh runs the label without a clock or zone data.
+ *
+ * NWP-20261217-31: automaticSummary is the picker's line when no zone is chosen. It names the zone Android resolved
+ * ("Automatic: New York (EST)"); the id and its short name are parameters, so it too runs without zone data.
  */
 final class ZoneSearch {
     private ZoneSearch() {}
@@ -38,5 +41,17 @@ final class ZoneSearch {
         int off = Math.abs(offsetMinutes);
         return olsonId.replace('_', ' ') + "  (GMT" + sign
                 + String.format(Locale.ROOT, "%02d:%02d", off / 60, off % 60) + ")";
+    }
+
+    /**
+     * "Automatic: New York (EST)" for ("America/New_York", "EST"): the id's last path segment with '_' as a space, then
+     * the short name in brackets, left out when it is null or empty. An id with no '/' or one under "Etc/" (null, "",
+     * "GMT", "UTC", "Etc/UTC") names no place, so it keeps the old "Currently: Automatic (your location)".
+     */
+    static String automaticSummary(String id, String shortName) {
+        if (id == null || id.indexOf('/') < 0 || id.startsWith("Etc/")) return "Currently: Automatic (your location)";
+        String city = id.substring(id.lastIndexOf('/') + 1).replace('_', ' ');
+        if (shortName == null || shortName.isEmpty()) return "Automatic: " + city;
+        return "Automatic: " + city + " (" + shortName + ")";
     }
 }

@@ -223,7 +223,7 @@ echo() {
 }
 for t in usb_host remap_media_db insert_deferred_media rescan_media remap_tree reown_ext_appdata keystore_push uiderrors_floor_take \
          restore_media_tail ks_signin_reset keystore_restore tz_surface sroam_surface hold_ondemand od_parked_report \
-         reap_stale_ondemand reap_orphan_provisioned uiderrors_floor_commit stop_mediad keystore_fetch; do
+         reap_stale_ondemand reap_orphan_provisioned uiderrors_floor_commit stop_mediad keystore_fetch rec_base_call; do
   eval "$t() { :; }"
 done
 bt_reset() { BT_RESTORED=0; return 0; }

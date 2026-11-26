@@ -22,7 +22,10 @@ import (
 //   - <pkg>.part  the set while it downloads (plaintext APKs, as appcode-reuse/ holds them);
 //   - <pkg>       the whole set, renamed from <pkg>.part only after every file landed and was size-checked;
 //   - .odchunks   SEALED chunks a cut fetch landed, so the next try fetches only the missing ones (NWP-20261210-10).
-// Removed by: roamd's materializeapp op (the set it copied), handleMaterializeApp on every reply (<pkg>, <pkg>.part),
+//   - .oddata/<pkg> SEALED chunks of the app's skipped data, for the worker's fetch-oddata (NWP-20261216-03,
+//     oddata_prefetch.go). A package name never starts with a dot, so no package's set is this directory.
+// Removed by: roamd's materializeapp op (the set it copied), handleMaterializeApp on every reply (<pkg>, <pkg>.part,
+// .oddata/<pkg>),
 // the next fetch of another session (every <uid> but its own), and staging_boot (the boot sweep).
 //
 // Logs carry counts, milliseconds and an error code only: no package, profile or path.
@@ -41,6 +44,9 @@ var appPrefetchProgEvery = time.Second
 
 // materializeWorker runs MATERIALIZE-APP's worker op. Tests replace it.
 var materializeWorker = triggerRoamWorkerKind
+
+// materializeAppSet is MATERIALIZE-APP's APK prefetch (prefetchAppSet). Tests replace it (NWP-20261216-03).
+var materializeAppSet = prefetchAppSet
 
 // appPrefetchMetaMu serializes the stage preparation (the removal of ended sessions' stages and the mkdir) and the
 // session check before it. It is never held over a store read or a worker wait.
@@ -111,8 +117,9 @@ func appPrefetchStageDirs(uid, pkg string) (final, part string) {
 	return filepath.Join(d, pkg), filepath.Join(d, pkg+".part")
 }
 
-// removeAppPrefetchStage removes uid's stage of pkg (the set and its .part). handleMaterializeApp defers it on every
-// reply. It refuses a uid or package it could not have staged, and a <uid> that is a link.
+// removeAppPrefetchStage removes uid's stage of pkg (the set, its .part and, since NWP-20261216-03, its sealed-data
+// stage .oddata/<pkg>). handleMaterializeApp defers it on every reply. It refuses a uid or package it could not have
+// staged, and a <uid> that is a link.
 func removeAppPrefetchStage(uid, pkg string) {
 	if !allDigits(uid) || !validPkgName(pkg) {
 		return
@@ -123,6 +130,9 @@ func removeAppPrefetchStage(uid, pkg string) {
 	final, part := appPrefetchStageDirs(uid, pkg)
 	_ = os.RemoveAll(final)
 	_ = os.RemoveAll(part)
+	if odDataStageParentOK(uid) {
+		_ = os.RemoveAll(odDataStageDir(uid, pkg))
+	}
 }
 
 // appPrefetchPrepare makes uid's stage for pkg: it removes every other <uid> (ended sessions) and this package's

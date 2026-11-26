@@ -202,8 +202,8 @@ func TestRenewBatch_PaidSendsBatchesTokensOnlyFirst(t *testing.T) {
 		if r.Periods != reqs[0].Periods {
 			t.Fatalf("request %d periods %d != %d", i, r.Periods, reqs[0].Periods)
 		}
-		if !reflect.DeepEqual(r.Prior, reqs[0].Prior) || len(r.Prior) != 1 || r.Prior[0] != oldKey {
-			t.Fatalf("request %d prior %v, want [old key] on every batch", i, shortAll(r.Prior))
+		if !reflect.DeepEqual(r.Prior, reqs[0].Prior) || len(r.Prior) != 2 || r.Prior[0] != oldKey || r.Prior[1] != writeAuth(f.name, f.p1) { // NWP-20261215-02: with its W
+			t.Fatalf("request %d prior %v, want [old key, its W] on every batch", i, shortAll(r.Prior))
 		}
 	}
 	if got := renewBatchUnion(t, reqs); !reflect.DeepEqual(got, want) {

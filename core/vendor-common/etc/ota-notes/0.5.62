@@ -1,0 +1,8 @@
+version 0.5.62
+previous 0.5.61
+- Home-screen shortcuts you pinned come back after sign-in, even when their app installs later in the session.
+- Signing in is faster: your apps download alongside the rest of your profile.
+- Auto sweep's Pause and Stop now hold for the whole session, even after the phone locks.
+- The time zone setting names the zone it picked automatically, such as "Automatic: New York (EST)".
+- The offer to download an app again from the store now opens as a sheet at the bottom of the screen.
+- Your photos and files arrive after you are signed in, so you reach your home screen sooner.

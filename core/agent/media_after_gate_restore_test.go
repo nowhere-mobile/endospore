@@ -301,7 +301,7 @@ func TestMediaRestorePlan_SplitLineIsCountsOnly(t *testing.T) {
 	if len(lines) != 1 || strings.Count(out, "\n") != 1 {
 		t.Fatalf("the plan printed %q, want exactly one split line", out)
 	}
-	re := regexp.MustCompile(`^restore: #media split -- pre-gate (\d+) chunks / background (\d+) files, (\d+) bytes \(NWP-20261125-03\)$`)
+	re := regexp.MustCompile(`^restore: #media split -- pre-gate (\d+) chunks / background (\d+) files, (\d+) bytes, rule q106 \(NWP-20261125-03\)$`)
 	g := re.FindStringSubmatch(lines[0])
 	if g == nil {
 		t.Fatalf("the split line %q is not in the counts-only shape", lines[0])

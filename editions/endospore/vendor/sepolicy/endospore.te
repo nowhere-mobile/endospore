@@ -75,7 +75,16 @@ allow endospore_priv {
     power_service
     connectivity_service
     user_service
+    input_service
+    wifi_service
 }:service_manager find;
+# wifi_service (NWP-20261217-17): roamd's read-only wifirecovery runs `dumpsys wifi` after a user switch; dumpsys first
+# checkService("wifi")s the WifiService, so it needs wifi_service:find, the same trap as input_service and `dumpsys
+# user` here. `dumpsys connectivity` is covered by connectivity_service above, and `ip` and `ping` by
+# net_domain(endospore_priv); if a user build denies either, its fields read -1 and nothing else is granted for them.
+# input_service (NWP-20261216-01): roamd's read-only inputprobe runs `dumpsys input` when the gate's input-stall trace
+# fires; dumpsys first checkService("input")s the InputManager, so it needs input_service:find, the same trap as
+# `dumpsys user` below: permissive on userdebug hides it, and on a USER build the dump comes back empty (unread).
 # user_service (#137): roamd's relabel_launcher runs `dumpsys user` to read THIS ephemeral user's serialNo
 # (the /data/system/users XML is binary ABX, not greppable) so it can rewrite the restored launcher.db's
 # favorites.profileId to match -- else Launcher3 drops every home/dock item and the home layout never roams.
@@ -97,6 +106,11 @@ allow system_server endospore_priv:fd use;
 # (falls back to a public resolver -> intermittent false-offline on the roam/switch window), and roamd's
 # relabel_launcher `dumpsys` silently no-ops (#137 home-layout roam). Enforced (permissive=0) on user builds.
 allow system_server endospore_priv:fifo_file write;
+# statusbar_service (NWP-20261217-21): roamd runs the read-only barsprobe, one dumpsys statusbar for every issue
+# report. dumpsys first looks up the status bar service, so it needs statusbar_service:find, the same trap as
+# dumpsys user above: permissive on userdebug hides it, and on a USER build the dump comes back empty (unread).
+# The pipe write above is already allowed.
+allow endospore_priv statusbar_service:service_manager find;
 
 # owner_ok / provision read device-policy + user state under /data/system (device_owner_*.xml etc).
 allow endospore_priv system_data_file:dir r_dir_perms;

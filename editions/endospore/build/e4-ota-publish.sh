@@ -40,7 +40,7 @@
 #                     one the ring already offers (a deliberate rollback). Without it that is refused. It never
 #                     overrides an UNREADABLE ring marker: a marker that cannot be read cannot be compared.
 #   --without-canary  NWP-20261202-12: publish a fleet device with no canary pass for <version>. Without it a device
-#                     that is not the canary (husky) is refused until editions/endospore/canary-pass/<version> records
+#                     that is not the canary (frankel since 2026-11-24) is refused until editions/endospore/canary-pass/<version> records
 #                     the canary's passed smoke test (canary-guard.sh). Chester's call only; the guard logs it on stderr.
 #
 # After publishing, on the device (or via the gate "Check for updates"): nowhere_otad ota-checks ota/lynx/version,
@@ -104,7 +104,7 @@ OTAZIP="${1:?usage: e4-ota-publish.sh --device <dev> [--ring <name>|--beta] [--s
 VERSION="${2:?need <version> (semver, strictly > the baked device stamp; enforced below)}"
 CONF="${3:?need <store-conf with S3_* creds>}"
 AGENT="${4:-/tmp/agent_host}"
-# NWP-20261202-12 (docs/product-decisions.md, 2026-11-04 h57 #2): a fleet device publishes <version> only after husky's
+# NWP-20261202-12 (docs/product-decisions.md, 2026-11-04 h57 #2): a fleet device publishes <version> only after the canary's
 # smoke passed for it (editions/endospore/canary-pass/<version>, read from this checkout), or with --without-canary,
 # logged. Before the agent is run and before any store call.
 sh "$(dirname "$0")/canary-guard.sh" "$DEV" "$VERSION" ${WITHOUT_CANARY:+--without-canary} || exit 2

@@ -398,7 +398,7 @@ func TestWriteCapBound_FallsBackToTheGetOnlyForAGatewayWithoutPostCap(t *testing
 	// 405 is what every fielded gateway answers a POST to its `GET /cap` route: the one fallback.
 	atomic.StoreInt32(&postCode, http.StatusMethodNotAllowed)
 	atomic.StoreInt32(&gets, 0)
-	u0, h0, err0 := g.writeCapBound("ref/x", "prof", prior)
+	u0, h0, err0 := g.writeCapBound("ref/x", "prof", prior, "")
 	if err0 != nil || u0 != "http://store/plain?ref=ref/x" || h0 != nil { // the fake echoes the decoded ref
 		t.Errorf("POST /cap -> 405: url=%q hdrs=%v err=%v, want the plain GET cap and nil headers", u0, h0, err0)
 	}
@@ -408,7 +408,7 @@ func TestWriteCapBound_FallsBackToTheGetOnlyForAGatewayWithoutPostCap(t *testing
 	// ...and a 404 is NOT: a later gateway may use it for a refusal, which must never become a profile-less GET.
 	atomic.StoreInt32(&postCode, http.StatusNotFound)
 	atomic.StoreInt32(&gets, 0)
-	if _, _, err := g.writeCapBound("ref/x", "prof", prior); err == nil {
+	if _, _, err := g.writeCapBound("ref/x", "prof", prior, ""); err == nil {
 		t.Error("POST /cap -> 404 returned a cap")
 	}
 	if atomic.LoadInt32(&gets) != 0 {
@@ -417,7 +417,7 @@ func TestWriteCapBound_FallsBackToTheGetOnlyForAGatewayWithoutPostCap(t *testing
 
 	atomic.StoreInt32(&postCode, http.StatusOK)
 	atomic.StoreInt32(&gets, 0)
-	u, h, err := g.writeCapBound("blob/y", "prof", prior)
+	u, h, err := g.writeCapBound("blob/y", "prof", prior, "")
 	if err != nil || u != "http://store/bound" || h["If-None-Match"] != "*" {
 		t.Errorf("POST /cap -> 200: url=%q hdrs=%v err=%v, want the bound cap and its headers", u, h, err)
 	}
@@ -430,7 +430,7 @@ func TestWriteCapBound_FallsBackToTheGetOnlyForAGatewayWithoutPostCap(t *testing
 
 	atomic.StoreInt32(&postCode, http.StatusForbidden)
 	atomic.StoreInt32(&gets, 0)
-	if _, _, err := g.writeCapBound("ref/z", "prof", nil); err == nil {
+	if _, _, err := g.writeCapBound("ref/z", "prof", nil, ""); err == nil {
 		t.Error("POST /cap -> 403 (held by another profile) returned a cap")
 	}
 	if atomic.LoadInt32(&gets) != 0 {
@@ -456,7 +456,7 @@ func TestEveryLeaseFlavourAsksForBoundCaps(t *testing.T) {
 	gw := newGatewayClient(srv.URL, gwDefault)
 	refs := map[string]int64{"blob/a": 1}
 	prior := []string{strings.Repeat("cd", 32)}
-	if _, _, err := gw.lease(nil, nil, refs); err != nil {
+	if _, _, err := gw.lease(nil, nil, refs, nil); err != nil {
 		t.Fatalf("lease: %v", err)
 	}
 	if _, _, err := gw.leaseEntitled("p", nil, nil, refs, 1, 0, "", nil); err != nil {
@@ -661,8 +661,9 @@ func TestARotationNamesTheOldBillingKeyAsPriorAndRecordsIt(t *testing.T) {
 		if l.Profile != newKey {
 			t.Errorf("lease %d metered under %s, want the NEW profile", i, short(l.Profile))
 		}
-		if len(l.Prior) != 1 || l.Prior[0] != oldKey {
-			t.Errorf("lease %d prior = %v, want exactly the OLD billing key. The recovery ref and the tombstones it writes "+
+		// NWP-20261215-02: the old key is paired with its write authority (cleanPrior, §11.5).
+		if len(l.Prior) != 2 || l.Prior[0] != oldKey || l.Prior[1] != writeAuth(name, oldpass) {
+			t.Errorf("lease %d prior = %v, want exactly the OLD billing key and its W. The recovery ref and the tombstones it writes "+
 				"are rows tagged with the old key; without prior the gateway refuses the whole lease 403.", i, shortAll(l.Prior))
 		}
 	}
@@ -718,8 +719,9 @@ func TestARecoveryNamesTheRecordedBillingKeyAsPrior(t *testing.T) {
 		t.Fatal("the recovery sent no lease")
 	}
 	for i, l := range leases {
-		if len(l.Prior) != 1 || l.Prior[0] != oldKey {
-			t.Errorf("lease %d prior = %v, want the billing key the index recorded under the old credential", i, shortAll(l.Prior))
+		// NWP-20261215-02: and the W the index recorded beside it (!wauth, §11.5).
+		if len(l.Prior) != 2 || l.Prior[0] != oldKey || l.Prior[1] != writeAuth(name, p1) {
+			t.Errorf("lease %d prior = %v, want the billing key and the W the index recorded under the old credential", i, shortAll(l.Prior))
 		}
 	}
 	if getRef("s3", oldDe) != "" {
@@ -851,8 +853,9 @@ func TestTheRetagRecordRidesLaterLeasesUntilPayRentSettlesIt(t *testing.T) {
 		t.Fatal("the seal sent no lease")
 	}
 	for i, l := range leases {
-		if len(l.Prior) != 1 || l.Prior[0] != oldKey {
-			t.Errorf("seal lease %d prior = %v, want the recorded old key", i, shortAll(l.Prior))
+		// NWP-20261215-02: this process derived the old key, so the registry pairs it with its W.
+		if len(l.Prior) != 2 || l.Prior[0] != oldKey || l.Prior[1] != writeAuthFor(oldKey) || writeAuthFor(oldKey) == "" {
+			t.Errorf("seal lease %d prior = %v, want the recorded old key and its W", i, shortAll(l.Prior))
 		}
 	}
 	mu.Unlock()
@@ -870,7 +873,7 @@ func TestTheRetagRecordRidesLaterLeasesUntilPayRentSettlesIt(t *testing.T) {
 	if len(rent) == 0 {
 		t.Fatal("payRent sent no lease")
 	}
-	if l := rent[0]; len(l.Prior) != 1 || l.Prior[0] != oldKey {
+	if l := rent[0]; len(l.Prior) != 2 || l.Prior[0] != oldKey || l.Prior[1] != writeAuthFor(oldKey) || writeAuthFor(oldKey) == "" {
 		t.Errorf("payRent's lease prior = %v, want the recorded old key -- this is the one lease that names every row", shortAll(l.Prior))
 	}
 	if got := retagOf(t, name, p2); len(got) != 0 {
@@ -893,7 +896,7 @@ func TestPayRentsPaidArmSendsAndSettlesTheRetagRecord(t *testing.T) {
 		mu.Unlock()
 		t.Fatalf("want exactly one ENTITLED lease, got %d -- the fixture did not reach the paid arm", len(*leases))
 	}
-	if l := (*leases)[0]; len(l.Prior) != 1 || l.Prior[0] != oldKey {
+	if l := (*leases)[0]; len(l.Prior) != 2 || l.Prior[0] != oldKey || l.Prior[1] != writeAuth(name, p1) { // NWP-20261215-02: with its W
 		t.Errorf("the paid arm's lease prior = %v, want the recorded old key", shortAll(l.Prior))
 	}
 	mu.Unlock()
@@ -1224,7 +1227,7 @@ func TestPriorNeverNamesTheLeasesOwnProfileOnTheWire(t *testing.T) {
 	if _, _, err := gw.leaseEntitled(me, nil, nil, refs, 1, 0, "", sent); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := gw.writeCapBound("ref/x", me, sent); err != nil {
+	if _, _, err := gw.writeCapBound("ref/x", me, sent, ""); err != nil {
 		t.Fatal(err)
 	}
 	names := []string{"leaseFree", "leaseEntitled", "writeCapBound"}

@@ -1,6 +1,8 @@
 # The Release Desk, read-only (docs/release-desk.md §7 stage 4, NWP-20261202-24). A systemd USER unit of the signing
 # user, started by nowhere-release-desk.socket. It exits after 900 s with no request and no child.
-# The tailnet name stays out of the repo: the env file holds one line, NOWHERE_DESK_NAME=<tailnet name>.
+# The tailnet name and the maintainer's login stay out of the repo, in the env file: NOWHERE_DESK_NAME=<tailnet name>,
+# NOWHERE_DESK_MAINTAINER=<the maintainer's Tailscale login>, and the optional NOWHERE_AGENT and NOWHERE_OTA_STORE_CONF
+# (README "Install", step 3).
 [Unit]
 Description=Nowhere Release Desk, read-only, on its private socket (stage 4, NWP-20261202-24; NWP-20261205-06)
 Requires=nowhere-release-desk.socket

@@ -29,6 +29,8 @@ func TestConcurrentSafeCmd(t *testing.T) {
 		// NWP-20260901-25 (#145 S1): pure reads of pendingReapMu/sealMu state + one tmpfs file. Serialized,
 		// a progress poll during a login or materialise froze the very bar it was feeding.
 		"SEAL-STATUS", "GET-SYNC-STATUS", "GET-SWEEP", "AUTO-SWEEP", "AUTO-SWEEP-APP", "AUTO-SWEEP-STEP",
+		"SWEEP-PASS", "GET-SWEEP-PASS", // NWP-20261216-05: the first send of a sweep pass, and the gate's kick check
+		"SET-SWEEP-HOLD", "GET-SWEEP-HOLD", // NWP-20261217-20: the sweep's Pause or Stop, in RAM under pendingReapMu
 		"PLACEHOLDER-OUTCOMES", // NWP-20261127-08: a sign-in sends it while it holds sessionMu
 		"TELINGEST-SEEN",       // NWP-20261129-02: a session whose seals hold sessionMu for minutes sends it
 		// NWP-20261117-27: one atomic read; a materialise or a sign-in holds sessionMu for minutes.
@@ -80,6 +82,8 @@ func TestConcurrentSafeCmd(t *testing.T) {
 		"GET-PREFS",
 		// NWP-20261205-01: the session's last-save line, one tmpfs read and the marker (the GET-SESSION-NAME case).
 		"GET-LASTSAVE",
+		// NWP-20261217-23: the session's not-restored apps list, one tmpfs read and the marker (the GET-LASTSAVE case).
+		"GET-APPS-NOT-RESTORED",
 		// NWP-20261117-23: the gate's media and prefetch polls, each a read of one RAM file published by rename.
 		"GET-MEDIA-STATUS", "GET-MEDIA-APP-PROGRESS", "GET-PREFETCH-METERED",
 		// NWP-20261114-34: the gate's landed-counter poll, a read of one RAM file published by rename.

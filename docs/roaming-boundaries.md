@@ -31,6 +31,11 @@ sync, restored on login, wiped on power-off.
   treat them as still reset every login until it is. Storage Scopes cannot roam as built (blocked by design),
   Contact Scopes are blocked, Sensors stays as written)*. See the per-app-settings rows in `backlog.md`.
 - Most app data under `/data/data/<pkg>` and `/data/user/N`.
+- The call relay's profile side (`docs/call-relay.md` §6.2, §6.2a; R2, `NWP-20261214-02`): the profile's relay
+  keypair, its list of paired phones and its per-SIM profile switch are sealed in the vault's `Relay` field
+  (`core/agent/relay_pair.go` `sealRelay`), so they roam with the profile. A switch turned off on any phone is off
+  everywhere from that phone's next save. The relay itself is designed, not built (R4), and its flag
+  `NOWHERE_CALL_RELAY` is off on every ring (`NWP-20261217-16`).
 
 The clean mechanism for full fidelity is the **per-user model** (see the session-lifecycle item in
 backlog.md): make each identity an Android user and roam its entire `/data/user/N`, which already
@@ -50,6 +55,10 @@ not roam, by design:
   moving the data to a new device triggers re-verification (an SMS code), and rapid device-hopping
   trips anti-fraud.
 - **DRM** — ~~Widevine L1 keys are per-device; roamed media licenses won't validate.~~ **Superseded 2026-11-10 (`docs/product-decisions.md`, “the public DRM claim becomes ‘may be limited to SD’ …”), measured on lynx (Endospore `2026111001`, unlocked):** the platform reports Widevine L1. An app's offline licenses and its DRM certificates are not in the app's data but in ONE device-wide store, `/data/vendor/mediadrm/IDM1013/{L1,L3}/`, which Nowhere neither seals nor wipes, so on the SAME phone a license survives a roam (an L3 offline license restored and played in the next session with no new license request) as long as the app's own data (its keySetId and the encrypted content) roams too. On ANOTHER phone it cannot: the store is not carried and its licenses are bound to the phone's device keys. ⚠ Decided the same day: the store's licenses and per-app certificates are wiped at every sign-out (`docs/backlog.md` §B, the DRM row; not built yet). Once built, an offline download goes online once after each sign-in for a new license. A streaming app may still ask for a new download after a roam for reasons of its own: frankel, 2026-11-10, unproven cause, same row.
+
+- **Phone A's call relay pairings** (`/data/nowhere/relay-pairs`, `docs/call-relay.md` §6.2): user-0 config on
+  the phone that holds the SIM, like `bindings.conf`. It never roams. It holds phone A's own device key for each
+  pairing, and it is deleted with the binding or by the profile's switch off (`docs/threat-model.md` §2).
 
 ### 3. Roams whether you want it to or not — a session that is ordinary app data
 A login or session token that an app keeps in its own CE app data — cookies, WebView IndexedDB /

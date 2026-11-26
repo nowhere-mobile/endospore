@@ -85,12 +85,22 @@
 # a 60-folder sweep makes exactly 7 date calls (main made 3), so no stamp runs per entry. Mutants P1-P6 must
 # convict and the control PC must survive. PH1-PH5 fail on main by design (it has no phase line and no _ms).
 #
+# NWP-20261216-06: every block runs under a bound. On 2026-11-22 W7 failed under sh on a loaded build box (load ~85):
+# its 400-entry block hit the flat 60 s bound, and the only signs were a missing summary, missing SWEEP-FAILED lines
+# and C4 survivors. run_block now takes an optional bound (default 60 s). W7's fixtures pass the bound that `mixed`
+# computes, 60 + ceil(entries / 2) s, where entries = stuck + 3 x gone (w7_bound; mixed 40 120 is 400 entries, 260 s).
+# A block killed by its bound (timeout's status 124) prints `  TIMED OUT after <n>s: <case>, harness line <k>
+# (<shell>)` and counts as a failed check; the block's status is returned unchanged. T1-T4 drive run_block itself
+# (T1: a sleeping block past a 0.3 s bound). Mutant H1, run on a copy of this harness, drops the TIMED OUT line;
+# T1 must convict it under every shell.
+#
 #   bash test-mediad-sweep.sh            # the cases
 #   bash test-mediad-sweep.sh --mutate   # ... plus mutations that must each CONVICT the suite
+#   bash test-mediad-sweep.sh --timeout-probe   # T1-T4 only (mutant H1 runs this on its copy)
 set -uo pipefail
 
-MUTATE=no; SUT=""
-for a in "$@"; do case "$a" in --mutate) MUTATE=yes ;; *) SUT="$a" ;; esac; done
+MUTATE=no; PROBE=no; SUT=""
+for a in "$@"; do case "$a" in --mutate) MUTATE=yes ;; --timeout-probe) PROBE=yes ;; *) SUT="$a" ;; esac; done
 SUT="${SUT:-$(dirname "$0")/nowhere_mediad.sh}"
 [ -f "$SUT" ] || { echo "no such script: $SUT" >&2; exit 2; }
 
@@ -139,7 +149,7 @@ needs "the stale sweep" "$STALEBLK" 'stale overlay detached' 'stale bind detache
 case "$STALEBLK" in *"unset _smt _smtrc") ;; *) extract_fail "the stale sweep (no end)" ;; esac
 
 # LOG_SCRUB_SED by name from roamd (beside this file, not $SUT: a mutant copy lives in $W), and a positive control.
-ROAMD="$(dirname "$0")/nowhere_roamd.sh"
+ROAMD="${SWEEP_ROAMD:-$(dirname "$0")/nowhere_roamd.sh}"   # SWEEP_ROAMD: mutant H1 runs a copy from $W
 eval "$(grep -m1 '^LOG_SCRUB_SED=' "$ROAMD")"
 [ -n "${LOG_SCRUB_SED:-}" ] || { echo "EXTRACTION FAILED: LOG_SCRUB_SED in $ROAMD" >&2; exit 2; }
 [ "$MS" = "$(grep -m1 '^_ms() { ' "$ROAMD")" ] || extract_fail "_ms (not the same line as roamd's)"
@@ -216,7 +226,7 @@ EOF
 chmod +x "$W/stubbin/umount" "$W/stubbin/date"
 
 # ---- helpers --------------------------------------------------------------------------------------------------
-FAILS=0; CD=""; CASEBIN=""; AFTERFAIL=""; CATFROM=""; CATALT=""; UMOUNT_ERR=""; XT=""; SHOPT=""
+FAILS=0; CD=""; CASEBIN=""; AFTERFAIL=""; CATFROM=""; CATALT=""; UMOUNT_ERR=""; XT=""; SHOPT=""; FIXNAME=""; FIXBOUND=60
 ok() { [ -n "${QUIET:-}" ] || printf '  ok    %s\n' "$1"; }
 no() { FAILS=$((FAILS + 1)); printf '  FAIL  %s\n' "$1"; }
 
@@ -227,7 +237,7 @@ new_case() {
   : > "$CD/mounts"; : > "$CD/calls"; : > "$CD/fail"; : > "$CD/modes"; : > "$CD/pmodes"
   : > "$CD/state/mediad.sweep"
   echo 1763500000000 > "$CD/clock"              # NWP-20261210-29: a 13-digit start, as on a device (mksh wraps it)
-  CASEBIN=""; AFTERFAIL=""; CATFROM=""; CATALT=""; UMOUNT_ERR=""; XT=""; SHOPT=""
+  CASEBIN=""; AFTERFAIL=""; CATFROM=""; CATALT=""; UMOUNT_ERR=""; XT=""; SHOPT=""; FIXNAME=""; FIXBOUND=60
 }
 
 # case_cat <from-call> [<alt-file>]: put a `cat` of this case's own on PATH for this case only. It prints the
@@ -262,10 +272,11 @@ plant_dir() { mkdir "$CD/state/$1"; : > "$CD/state/$1/entry"; }
 
 # mixed <stuck> <gone>: a fresh case of <stuck> layers whose umount fails and that stay mounted (one path each, in
 # the fail file) and <gone> layers at three paths that detach, so each leaves two pending entries already gone. The
-# block runs traced (set -x, to $CD/xtrace).
+# block runs traced (set -x, to $CD/xtrace). It sets FIXBOUND, the bound W7 passes to run_block (w7_bound), and
+# FIXNAME, which a TIMED OUT line prints.
 mixed() {
   local k
-  new_case; XT="$CD/xtrace"
+  new_case; XT="$CD/xtrace"; FIXNAME="mixed $1 $2"; FIXBOUND=$(w7_bound "$1" "$2")
   for k in $(seq 1 "$2"); do
     printf 'g%s /data/user/10/com.x/files/G%s fuse.nowheremedia rw 0 0\n' "$k" "$k"
     printf 'g%s /data_mirror/data_ce/null/10/com.x/files/G%s fuse.nowheremedia rw 0 0\n' "$k" "$k"
@@ -293,10 +304,26 @@ tracework() {
 # unreadable: replace the fixture with a directory.
 unreadable() { rm -f "$CD/mounts"; mkdir "$CD/mounts"; }
 
-# run_block <shell> <block-text>: run a block in a subshell of that shell against $CD. The block runs under the
-# device's printf limit (NWP-20261115-05): the printf stub is test-stop-mediad-verify.sh's.
+# w7_bound <stuck> <gone> (NWP-20261216-06): the bound in seconds of a `mixed <stuck> <gone>` block. The fixture
+# lists stuck + 3 x gone entries (each gone layer at three paths; the one non-media line is not an entry), and the
+# bound is 60 + ceil(entries / 2): 60 s of headroom plus 0.5 s per entry. mixed 40 120 -> 400 entries -> 260 s.
+w7_bound() { echo $((60 + ($1 + 3 * $2 + 1) / 2)); }
+
+# case_at <line>: the id of the case whose heading comment (`# C1: ...`, `# W7 (RF-001): ...`) is the nearest one at
+# or above <line> of this harness. An id holds a digit after its capitals, or is all capitals with a colon.
+case_at() {
+  awk -v n="$1" 'NR > n { exit }
+    $1 == "#" && ($2 ~ /^[A-Z]+[0-9]/ || $2 ~ /^[A-Z][A-Z]+:$/) { id = $2; sub(/:$/, "", id) }
+    END { print (id == "" ? "?" : id) }' "$0"
+}
+
+# run_block <shell> <block-text> [<bound-seconds>]: run a block in a subshell of that shell against $CD. The block
+# runs under the device's printf limit (NWP-20261115-05): the printf stub is test-stop-mediad-verify.sh's. It is
+# killed after <bound-seconds> (default 60; W7 passes FIXBOUND). A kill by the bound (timeout's status 124) prints one
+# TIMED OUT line that names the case and the shell, and counts as a failed check (NWP-20261216-06). The status of
+# the block is returned unchanged, 124 included.
 run_block() {
-  local sh="$1" text txt
+  local sh="$1" bound="${3:-60}" text txt rc
   text=$(printf '%s\n' "$2" | sed "s#/proc/mounts#$CD/mounts#g")
   txt='umask 022
 STATE="$ROOT/state"; LOG="$ROOT/log"; SWEEP="$STATE/mediad.sweep"
@@ -321,7 +348,13 @@ eval "$BLK"'
       CATCNT="$CD/catcnt" FIXTURE="$CD/mounts" CALLS="$CD/calls" FAILF="$CD/fail" \
       LISTF="$CD/state/mediad.sweep.list" MODEF="$CD/modes" PENDF="$CD/state/mediad.sweep.pending" PMODEF="$CD/pmodes" \
       DATECNT="$CD/datecnt" ROOT="$CD" UNESC="$UNESC" BLK="$text" \
-      timeout 60 "$sh" $SHOPT -c "$txt" >/dev/null 2>&1
+      timeout "$bound" "$sh" $SHOPT -c "$txt" >/dev/null 2>&1
+  rc=$?
+  if [ "$rc" -eq 124 ]; then
+    FAILS=$((FAILS + 1))
+    printf '  TIMED OUT after %ss: %s, harness line %s (%s)\n' "$bound" "$(case_at "${BASH_LINENO[0]}")${FIXNAME:+ ($FIXNAME)}" "${BASH_LINENO[0]}" "$(basename "$sh")"
+  fi
+  return "$rc"
 }
 # SHOPT is unquoted on purpose: empty, it must vanish. The NWP-20261125-13 cases set it to --posix under bash.
 
@@ -415,11 +448,72 @@ run_script() { # run_script <shell> <R>
       CLOCKF="$2/clock" DATEALL="$2/dateall" timeout 60 "$1" "$2/run/mediad.sh" ) >/dev/null 2>&1
 }
 
+# case_timeout: put a `timeout` on PATH for this case only, which appends its bound to $CD/bounds and runs the real
+# timeout (NWP-20261216-06). run_block's `env PATH=... timeout` finds it first.
+REAL_TIMEOUT=$(command -v timeout) || { echo "no timeout command found" >&2; exit 2; }
+case_timeout() {
+  CASEBIN="$CD/bin"; mkdir -p "$CASEBIN"; : > "$CD/bounds"
+  printf '#!/bin/sh\nprintf "%%s\\n" "$1" >> "%s/bounds"\nexec "%s" "$@"\n' "$CD" "$REAL_TIMEOUT" > "$CASEBIN/timeout"
+  chmod +x "$CASEBIN/timeout"
+}
+
+# timeout_probe <shell> (NWP-20261216-06): run_block's bound and its TIMED OUT line. Each run_block runs in a command
+# substitution, so a TIMED OUT line is captured and its FAILS increment stays in that subshell.
+timeout_probe() {
+  local sh="$1" label out rc lines bounds s g want b
+  label=$(basename "$sh")
+
+  # T1: a block that sleeps past a 0.3 s bound is killed: status 124 and one TIMED OUT line for T1 and this shell.
+  new_case
+  out=$(run_block "$sh" 'sleep 5' 0.3); rc=$?
+  if [ "$rc" = 124 ]; then ok "T1 a block past its bound returns 124 ($label)"
+  else no "T1 a block past its bound returned $rc, not 124 ($label)"; fi
+  lines=$(printf '%s\n' "$out" | grep -cxE "  TIMED OUT after 0\.3s: T1, harness line [0-9]+ \($label\)")
+  if [ "$lines" = 1 ]; then ok "T1 the TIMED OUT line names the bound, the case and the shell ($label)"
+  else no "T1 the TIMED OUT line is missing or wrong: '$out' ($label)"; fi
+
+  # T2: a block that fails by itself inside its bound keeps its own status and prints no TIMED OUT line.
+  new_case
+  out=$(run_block "$sh" 'exit 3' 30); rc=$?
+  if [ "$rc" = 3 ] && [ -z "$out" ]; then ok "T2 a block's own nonzero status is kept, no TIMED OUT line ($label)"
+  else no "T2 a block's exit 3 came back as $rc with '$out' ($label)"; fi
+
+  # T3: with no bound, a block runs under 60 s (every case but W7).
+  new_case; case_timeout
+  out=$(run_block "$sh" ':'); rc=$?
+  read -r bounds < "$CD/bounds"
+  if [ "$rc" = 0 ] && [ "${bounds:-}" = 60 ]; then ok "T3 the default bound is 60 s ($label)"
+  else no "T3 the default bound is '${bounds:-}', rc $rc, not 60 s ($label)"; fi
+
+  # T4: W7's bound is 60 + ceil((stuck + 3 x gone) / 2) s for each of its five fixtures, mixed sets it, run_block
+  # passes it to timeout, and each of W7's five run_block calls passes FIXBOUND.
+  for want in '40 120 260' '10 5 73' '10 50 140' '20 5 78' '30 5 83'; do
+    set -- $want; s=$1; g=$2; b=$3
+    mixed "$s" "$g"; case_timeout
+    out=$(run_block "$sh" ':' "$FIXBOUND"); rc=$?
+    read -r bounds < "$CD/bounds"
+    if [ "$FIXBOUND" = "$b" ] && [ "$(w7_bound "$s" "$g")" = "$b" ] && [ "${bounds:-}" = "$b" ]; then
+      ok "T4 mixed $s $g runs under a ${b}s bound ($label)"
+    else no "T4 mixed $s $g: FIXBOUND '$FIXBOUND', timeout got '${bounds:-}', not ${b}s ($label)"; fi
+  done
+  lines=$(awk '/^    mixed [0-9]+ [0-9]+/ { m = 1 } m && /run_block / { if (/run_block "\$sh" "\$SWEEPBLK" "\$FIXBOUND"/) n++; m = 0 }
+    END { print n + 0 }' "$0")
+  if [ "$lines" = 5 ]; then ok "T4 each of W7's five run_block calls passes FIXBOUND ($label)"
+  else no "T4 $lines of W7's five run_block calls pass FIXBOUND ($label)"; fi
+}
+
+if [ "$PROBE" = yes ]; then
+  for sh in $SHELLS; do timeout_probe "$sh"; done
+  if [ "$FAILS" -gt 0 ]; then echo "FAILED: $FAILS check(s)"; exit 1; fi
+  echo "PASS: run_block bound probe"; exit 0
+fi
+
 suite() {
   local sh label L R modes line bad want got rc S e n su
   echo "shells:$SHELLS"
   for sh in $SHELLS; do
     label=$(basename "$sh")
+    timeout_probe "$sh"
 
     # C1: one mount listed at three paths -> one detach, two already gone.
     new_case
@@ -603,7 +697,7 @@ suite() {
     # list for it: P x S work. Now the work after the loop must not grow with the already-gone entries at all, and
     # must grow by the same amount for each further still-mounted mount (traced commands, tracework).
     mixed 40 120
-    run_block "$sh" "$SWEEPBLK"; L=$(logtext)
+    run_block "$sh" "$SWEEPBLK" "$FIXBOUND"; L=$(logtext)
     if has "$L" 'sweep done: 120 detached, 240 already gone, 40 FAILED, 0 unverified'; then
       ok "W7 40 stuck, 120 detached: 240 already gone, 40 FAILED ($label)"
     else no "W7 summary is not '120 detached, 240 already gone, 40 FAILED, 0 unverified' ($label)"; fi
@@ -615,12 +709,12 @@ suite() {
     if [ "$got" = 40 ] && [ "$(grep -c 'SWEEP-FAILED' "$CD/log")" = 40 ]; then ok "W7 each stuck mount is SWEEP-FAILED once, quoted ($label)"
     else no "W7 not exactly one quoted SWEEP-FAILED line for each of the 40 stuck mounts ($label)"; fi
     c4 W7 "$label"
-    mixed 10 5; run_block "$sh" "$SWEEPBLK"; S=$(tracework)
-    mixed 10 50; run_block "$sh" "$SWEEPBLK"; e=$(tracework)
+    mixed 10 5; run_block "$sh" "$SWEEPBLK" "$FIXBOUND"; S=$(tracework)
+    mixed 10 50; run_block "$sh" "$SWEEPBLK" "$FIXBOUND"; e=$(tracework)
     if [ "$S" -gt 0 ] && [ "$S" = "$e" ]; then ok "W7 the reporting work does not grow with 90 more already-gone entries ($label)"
     else no "W7 the reporting work grew with the already-gone entries: $S then $e traced commands ($label)"; fi
-    mixed 20 5; run_block "$sh" "$SWEEPBLK"; n=$(tracework)
-    mixed 30 5; run_block "$sh" "$SWEEPBLK"; got=$(tracework)
+    mixed 20 5; run_block "$sh" "$SWEEPBLK" "$FIXBOUND"; n=$(tracework)
+    mixed 30 5; run_block "$sh" "$SWEEPBLK" "$FIXBOUND"; got=$(tracework)
     if [ "$n" -gt "$S" ] && [ $((n - S)) = $((got - n)) ]; then ok "W7 each further still-mounted mount adds the same reporting work ($label)"
     else no "W7 the reporting work is not linear in the still-mounted count: $S, $n, $got traced commands ($label)"; fi
 
@@ -1293,6 +1387,27 @@ open(dst, "w").write("\n".join(out))
 PY
 then convict 'the sweep moved below the req read' "$copy" C5 C5b
 else echo "  BROKEN    the sweep moved below the req read -- an anchor is missing"; MFAILS=$((MFAILS + 1)); fi
+
+# H1 (NWP-20261216-06): a HARNESS mutant. A copy of this harness without run_block's TIMED OUT line runs only T1-T4
+# (--timeout-probe); T1's line check must fail under every shell, and no other check may.
+H1_LINE="^    printf '  TIMED OUT after "
+copy=$(mktemp -p "$W")
+grep -v "$H1_LINE" "$0" > "$copy"
+if [ "$(grep -c "$H1_LINE" "$0")" != 1 ] || ! bash -n "$copy"; then
+  echo "  BROKEN    H1 the TIMED OUT line dropped -- the line is not in the harness exactly once"; MFAILS=$((MFAILS + 1))
+else
+  out=$(TMPDIR="$W" SWEEP_ROAMD="$ROAMD" bash "$copy" --timeout-probe "$SUT" 2>&1); rc=$?
+  miss=""
+  for sh in $SHELLS; do
+    failed_on "$out" 'T1 the TIMED OUT line' "$(basename "$sh")" || miss="$miss $(basename "$sh")"
+  done
+  other=$(printf '%s\n' "$out" | grep -c '^  FAIL  ' ); nsh=$(set -- $SHELLS; echo $#)
+  if [ "$rc" = 2 ]; then echo "  BROKEN    H1 the TIMED OUT line dropped -- the copy no longer extracts or parses"; MFAILS=$((MFAILS + 1))
+  elif [ "$rc" != 1 ]; then echo "  SURVIVED  H1 the TIMED OUT line dropped (rc $rc)"; MFAILS=$((MFAILS + 1))
+  elif [ -n "$miss" ]; then echo "  UNCONVICTED H1 the TIMED OUT line dropped -- T1 passed under:$miss"; MFAILS=$((MFAILS + 1))
+  elif [ "$other" != "$nsh" ]; then echo "  UNCONVICTED H1 the TIMED OUT line dropped -- $other FAIL lines, not $nsh"; MFAILS=$((MFAILS + 1))
+  else echo "  convicted H1 the TIMED OUT line dropped (every shell)"; fi
+fi
 
 if [ "$MFAILS" -gt 0 ]; then echo "FAILED: $MFAILS mutant(s) not convicted"; exit 1; fi
 echo "PASS: all mutants convicted"

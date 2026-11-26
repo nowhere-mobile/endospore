@@ -424,6 +424,9 @@ public class ChooserActivity extends Activity {
         // holding a 12-word recovery phrase from a legacy->vault migration login; nothing else would ever
         // remove it, so without this the fix would only protect phones that had never run the old code.
         purgeLoginResult();
+        // NWP-20261217-22, row "The gate's status bar can lose every icon but the battery ...": count the Wi-Fi state
+        // changes this gate process sees, once per process on the application context (GateBarsEvidence).
+        GateBarsEvidence.register(this);
         // NWP-20261115-15: the owner's look, before the first view is built (docs/product-decisions.md, 2026-10-26).
         applyGateLook();
         mirrorGateLook();
@@ -984,7 +987,7 @@ public class ChooserActivity extends Activity {
         bottomRow.setGravity(Gravity.CENTER_VERTICAL);
         bottomRow.setPadding(dp(28), dp(4), dp(28), dp(20));
         TextView footer = new TextView(this);
-        footer.setText("No account · nothing kept here");
+        footer.setText("no account · nothing kept on this device");
         footer.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
         footer.setTextColor(pal.footnote);
         footer.setTypeface(GateFonts.body(this, 400));
@@ -2315,11 +2318,18 @@ public class ChooserActivity extends Activity {
                 // onWindowFocusChanged / lockRetry from re-arming LockTask mid-cover.
                 try {
                     android.app.StatusBarManager sb = (android.app.StatusBarManager) getSystemService("statusbar");
-                    if (sb != null) sb.disable(android.app.StatusBarManager.DISABLE_EXPAND
-                            | android.app.StatusBarManager.DISABLE_RECENT
-                            | android.app.StatusBarManager.DISABLE_HOME
-                            | android.app.StatusBarManager.DISABLE_BACK);
-                } catch (Throwable ignore) {}
+                    if (sb != null) {
+                        final int sbMask = android.app.StatusBarManager.DISABLE_EXPAND
+                                | android.app.StatusBarManager.DISABLE_RECENT
+                                | android.app.StatusBarManager.DISABLE_HOME
+                                | android.app.StatusBarManager.DISABLE_BACK;
+                        sb.disable(sbMask);
+                        // NWP-20261217-22: evidence only, the mask that went through (GateBarsEvidence).
+                        GateBarsEvidence.noteDisable(sbMask, false, android.os.SystemClock.elapsedRealtime());
+                    }
+                } catch (Throwable ignore) {
+                    GateBarsEvidence.noteDisable(0, true, android.os.SystemClock.elapsedRealtime());
+                }
                 // A BRANDED loading splash (wordmark + subtitle + spinner) rather than a bare dark screen,
                 // so the ~1.5s switch window reads as an intentional "logging you in" step, not a black flicker.
                 // task_411df89a: this cover is shared by the switch-IN (login/resume) and the COLD-LOCK
@@ -2473,8 +2483,10 @@ public class ChooserActivity extends Activity {
                     // roamed session's status bar is unaffected.
                     try {
                         dpm.setStatusBarDisabled(new android.content.ComponentName(this, AdminReceiver.class), true);
+                        GateBarsEvidence.notePolicy(false, android.os.SystemClock.elapsedRealtime()); // NWP-20261217-22
                     } catch (Throwable t) {
                         android.util.Log.w("NowhereChooser", "setStatusBarDisabled", t);
+                        GateBarsEvidence.notePolicy(true, android.os.SystemClock.elapsedRealtime());
                     }
                     startLockTask();
                     int st = ((android.app.ActivityManager) getSystemService(ACTIVITY_SERVICE)).getLockTaskModeState();
@@ -2495,13 +2507,17 @@ public class ChooserActivity extends Activity {
         try {
             android.app.StatusBarManager sb =
                     (android.app.StatusBarManager) getSystemService("statusbar");
-            sb.disable(lock
+            final int sbMask = lock
                     ? (android.app.StatusBarManager.DISABLE_EXPAND
                        | android.app.StatusBarManager.DISABLE_RECENT
                        | android.app.StatusBarManager.DISABLE_HOME
                        | android.app.StatusBarManager.DISABLE_BACK)
-                    : android.app.StatusBarManager.DISABLE_NONE);
+                    : android.app.StatusBarManager.DISABLE_NONE;
+            sb.disable(sbMask);
+            // NWP-20261217-22: evidence only, the mask that went through (GateBarsEvidence).
+            GateBarsEvidence.noteDisable(sbMask, false, android.os.SystemClock.elapsedRealtime());
         } catch (Exception ignore) {
+            GateBarsEvidence.noteDisable(0, true, android.os.SystemClock.elapsedRealtime());
         }
         // If we want to be locked but aren't yet, retry on a timer. The big case: on a fresh /data the
         // first-boot provision sets device-owner LATE (the device-policy service isn't ready at boot), so
@@ -5394,8 +5410,40 @@ public class ChooserActivity extends Activity {
                     sw.putExtra(UnarchiveService.EXTRA_WAKE, restoredOk.toArray(new String[0]));
                 appCtx.startServiceAsUser(sw, android.os.UserHandle.of(uid));
                 android.util.Log.i("NowhereChooser", "#130 auto-materialise sweep kicked -> user " + uid);
+                // NWP-20261216-05: did a sweep pass begin? A start swallowed by a half-restarted service is re-sent
+                // once, on this thread (SweepKickCheck).
+                SweepKickCheck.run(new SweepKickIo(appCtx, uid, sw));
             } catch (Throwable t) { android.util.Log.w("NowhereChooser", "#130 auto sweep kick", t); }
         }).start();
+    }
+
+    /** NWP-20261216-05: the device side of SweepKickCheck for kickAutoMaterialise -- elapsedRealtime, the two
+     *  lock-free daemon reads (2 s each), the target user check, and the re-kick, which re-sends the SAME start
+     *  intent (EXTRA_SWEEP and EXTRA_WAKE) to the same user. */
+    private static final class SweepKickIo implements SweepKickCheck.Io {
+        private final android.content.Context appCtx;
+        private final int uid;
+        private final android.content.Intent sw;
+
+        SweepKickIo(android.content.Context appCtx, int uid, android.content.Intent sw) {
+            this.appCtx = appCtx;
+            this.uid = uid;
+            this.sw = sw;
+        }
+
+        @Override public long now() { return android.os.SystemClock.elapsedRealtime(); }
+        @Override public void sleep(long ms) throws InterruptedException { Thread.sleep(ms); }
+        @Override public boolean current() {
+            try { return android.app.ActivityManager.getCurrentUser() == uid; }
+            catch (Throwable t) { return false; }
+        }
+        @Override public String passReply() { return DaemonSocket.roundTrip("GET-SWEEP-PASS\n", 2000); }
+        @Override public String sweepReply() { return DaemonSocket.roundTrip("GET-SWEEP\n", 2000); }
+        @Override public void rekick() {
+            try { appCtx.startServiceAsUser(sw, android.os.UserHandle.of(uid)); }
+            catch (Throwable t) { android.util.Log.w("NowhereChooser", "#130 sweep re-kick", t); }
+        }
+        @Override public void log(String line) { android.util.Log.i("NowhereChooser", line); }
     }
 
     private void unlock(final String name, final String pw) {
@@ -7623,6 +7671,7 @@ public class ChooserActivity extends Activity {
             GateNoticeEvidence.put(this, st); // NWP-20261204-12, row "After a sign-out the gate can show a missed call from inside the session, and a location icon": the gate's own notices, the missed-call delegation and the location grant, counts and fixed classes only
             GateLossLog.put(this, st); // NWP-20261211-19, row "An issue report counts the gate's "may not have been saved" notices but not why or when each was posted, so the cause is lost once logcat rotates": each loss notice's reason class, kind and UTC post time, no line, number or profile
             GateStrayCrashes.put(this, st); // NWP-20261210-24, row "Stray broadcasts wake providers ...": counts and fixed codes only (Q121)
+            GateBarsEvidence.put(this, st); // NWP-20261217-22, row "The gate's status bar can lose every icon but the battery ...": integers and fixed tokens only (Q121)
             try { st.put("chooser_version", getPackageManager().getPackageInfo(getPackageName(), 0).versionName); } catch (Exception ignore) {}
             o.put("status", st);
             return o.toString();
@@ -9265,6 +9314,9 @@ public class ChooserActivity extends Activity {
             group.add(chip); chips.addView(chip, new LinearLayout.LayoutParams(WRAP, WRAP));
         }
         ll.addView(chips, fieldLp(dp(14)));
+        // NWP-20261216-07: the call-relay gate switch sits here, beside the dial; the read below fills it (bound SIMs only).
+        final LinearLayout relaySlot = new LinearLayout(this); relaySlot.setOrientation(LinearLayout.VERTICAL);
+        ll.addView(relaySlot, new LinearLayout.LayoutParams(MATCH, WRAP));
         final EditText nameF = field("profile name", false); ll.addView(nameF, fieldLp(dp(11)));
         // #81/NWP-20260821-10: wrapped, like every other masked field. This one was missed by the #81
         // sweep and reported on device by Chester -- and it is the WORST place to omit it: the owner is
@@ -9275,6 +9327,54 @@ public class ChooserActivity extends Activity {
         final Button bind = accentButton("Bind profile"); ll.addView(bind, new LinearLayout.LayoutParams(MATCH, WRAP));
         final TextView msg = new TextView(this); msg.setTextColor(MUTED); msg.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13); msg.setGravity(Gravity.CENTER);
         LinearLayout.LayoutParams mlp = new LinearLayout.LayoutParams(MATCH, WRAP); mlp.topMargin = dp(12); ll.addView(msg, mlp);
+        // NWP-20261216-07 (docs/call-relay.md 6.2a, slice R2): the SIM's call-relay gate switch, default on. It shows only
+        // when this SIM has a binding line in the GET-BINDINGS reply read here (an unbound SIM answers SET-SIM-RELAY
+        // with NOTFOUND); manual entry reads nothing. Its state is that same reply's RELAY-OFF lines. Off the UI thread:
+        // GET-BINDINGS waits on the daemon's session lock (NWP-20260924-10). Unbind needs no step: the field goes with the line.
+        if (!manual) {
+            final boolean relayOwned = ownerSessionPass != null;
+            new Thread(() -> {
+                final java.util.List<String> lines = bindingReply();
+                final java.util.List<String[]> sums = bindingSummaries(lines);
+                final java.util.Set<String> relayOff = RelaySwitch.offIccids(lines);
+                boolean hasLine = false;
+                if (sums != null && sums != TelArrival.DAMAGED_BINDINGS) for (String[] e : sums) if (e.length >= 5 && iccEq(sim.iccid, e[1])) { hasLine = true; break; }
+                final boolean bound = hasLine;
+                runOnUiThread(() -> {
+                    if (!OwnerLanding.lands(relayOwned, ownerSessionPass != null)) return; // owner mode ended before the answer
+                    if (!bound) return; // NWP-20261216-07: only a bound SIM has the switch
+                    final android.widget.Switch relaySw = GateSwitch.style(new android.widget.Switch(this), GatePalette.active());
+                    relaySw.setText("Answer on my other phones");
+                    relaySw.setTextColor(MUTED); relaySw.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+                    relaySlot.addView(relaySw, fieldLp(dp(2)));
+                    TextView relayNote = new TextView(this); relayNote.setText("Relay calls to this SIM to your profile's other phones");
+                    relayNote.setTextColor(MUTED); relayNote.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11); relayNote.setPadding(dp(2), dp(0), dp(2), dp(12));
+                    relaySlot.addView(relayNote, new LinearLayout.LayoutParams(MATCH, WRAP));
+                    final boolean[] relayNow = {RelaySwitch.isOn(sim.iccid, relayOff)};
+                    relaySw.setChecked(relayNow[0]); // state first, THEN the listener, so loading never writes back
+                    relaySw.setOnCheckedChangeListener(new android.widget.CompoundButton.OnCheckedChangeListener() {
+                        @Override
+                        public void onCheckedChanged(android.widget.CompoundButton sw, boolean wanted) {
+                            final boolean previous = relayNow[0];
+                            final boolean owned = ownerSessionPass != null;
+                            final android.widget.CompoundButton.OnCheckedChangeListener self = this;
+                            sw.setEnabled(false); // one write at a time
+                            new Thread(() -> {
+                                final String r = sendDaemon("SET-SIM-RELAY\n" + sim.iccid + "\n" + (wanted ? "1" : "0") + "\n");
+                                runOnUiThread(() -> {
+                                    if (!OwnerLanding.lands(owned, ownerSessionPass != null)) return; // NWP-20261129-12: open nothing over the gate
+                                    relayNow[0] = RelaySwitch.afterSet(r, wanted, previous);
+                                    // Detach first: setChecked would fire this listener again and send the old value.
+                                    sw.setOnCheckedChangeListener(null); sw.setChecked(relayNow[0]); sw.setOnCheckedChangeListener(self);
+                                    sw.setEnabled(true);
+                                    if (relayNow[0] != wanted) { msg.setTextColor(MUTED); StatusLine.error(msg, BindingMarks.FAILED); }
+                                });
+                            }, "nowhere-sim-relay").start();
+                        }
+                    });
+                });
+            }, "nowhere-sim-relay-read").start();
+        }
         bind.setOnClickListener(v -> {
             final String iccid = iccidF.getText().toString().trim();
             final String label = labelF.getText().toString().trim();

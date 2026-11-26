@@ -16,14 +16,23 @@ package main
 // root = "" would skip the link guard.
 //
 // Its temps are `.nwsync-*` (writeMaterializedVia), which S3's walks skip (isMediaTempName).
+//
+// NWP-20261217-02: A PARKED APP'S FILE LANDS IN ITS HOLD. The 2026-11-22 decision moves all of shared storage after the
+// gate, Android/data and Android/obb included (MGa, NOWHERE-2078). hold_ondemand (nowhere_roamd.sh) moves every kept
+// app's Android/{data,obb}/<pkg> into the chooser's hold at sign-in, before the gate, so such a rel finds no package dir.
+// landerHoldTarget lands it in the hold beside the rest of that app's data, and odrestore's hand-back returns it with
+// the hold. A held result is never recorded in the landed roster: see landBackground.
 
 import (
 	"archive/tar"
 	"bytes"
 	"cmp"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
@@ -78,6 +87,10 @@ func landerOrder(m chunkManifest, rels []string) []string {
 	return out
 }
 
+// landerBgSplit is the lander's split, a seam: media_lander_hold_test.go selects Android/data and Android/obb rels through
+// it (NWP-20261217-02). Production takes bgSplitRule, with the rule the marker recorded (NWP-20261217-01).
+var landerBgSplit = bgSplitRule
+
 // landerTarget resolves where rel lands and the root its link guard starts from. An unders mountpoint covers rel when
 // it equals or contains rel's directory, and the longest one wins: the target is that mapping's hidden directory plus
 // the remainder, with the hidden directory as root. With none, the target is dest/rel with dest as root. The root is
@@ -98,6 +111,56 @@ func landerTarget(dest, rel string, unders map[string]string) (target, root stri
 	hidden := unders[best]
 	rest := strings.TrimPrefix(target, best+string(filepath.Separator))
 	return filepath.Join(hidden, rest), hidden
+}
+
+// landerHoldTarget is where rel lands while hold_ondemand has parked its app (NWP-20261217-02). For rel
+// Android/<kind>/<pkg>/<rest>, kind data or obb, pkg not the chooser and rest not empty, it is
+// Android/<kind>/<chooserPkg>/<odHoldDirName>/<pkg>/<rest>, and ok only when all three hold:
+//
+//   - dest/Android/<kind>/<pkg> does not exist (Lstat, ENOENT only): an app that is here, or a path in any other
+//     state, takes the canonical path as today;
+//   - the hold's package dir is a real directory (Lstat: a link is refused);
+//   - the held rel's parent directory exists: the held write creates no directory (writeMaterializedDirs).
+//
+// Every other rel is not ok. It uses chooserPkg and odHoldDirName, the hold's one spelling.
+func landerHoldTarget(dest, rel string) (heldRel string, ok bool) {
+	parts := strings.SplitN(rel, "/", 4)
+	if len(parts) != 4 || parts[0] != "Android" || (parts[1] != "data" && parts[1] != "obb") {
+		return "", false
+	}
+	kind, pkg, rest := parts[1], parts[2], parts[3]
+	if pkg == "" || pkg == "." || pkg == ".." || pkg == chooserPkg || rest == "" {
+		return "", false
+	}
+	for _, seg := range strings.Split(rest, "/") {
+		if seg == "" || seg == "." || seg == ".." {
+			return "", false
+		}
+	}
+	kindDir := filepath.Join(dest, "Android", kind)
+	if _, err := os.Lstat(filepath.Join(kindDir, pkg)); !errors.Is(err, fs.ErrNotExist) {
+		return "", false
+	}
+	if st, err := os.Lstat(filepath.Join(kindDir, chooserPkg, odHoldDirName, pkg)); err != nil || !st.Mode().IsDir() {
+		return "", false
+	}
+	heldRel = "Android/" + kind + "/" + chooserPkg + "/" + odHoldDirName + "/" + pkg + "/" + rest
+	parent := filepath.Dir(filepath.Join(dest, filepath.FromSlash(heldRel)))
+	if st, err := os.Lstat(parent); err != nil || !st.Mode().IsDir() {
+		return "", false
+	}
+	return heldRel, true
+}
+
+// landerHeldRel is true for a rel inside the chooser's hold, Android/{data,obb}/<chooserPkg>/<odHoldDirName>/...:
+// bgLander.onWritten lists no such path (NWP-20261217-02). It is an app's private data, not a media file.
+func landerHeldRel(rel string) bool {
+	for _, kind := range []string{"data", "obb"} {
+		if strings.HasPrefix(rel, "Android/"+kind+"/"+chooserPkg+"/"+odHoldDirName+"/") {
+			return true
+		}
+	}
+	return false
 }
 
 // landerRelOK refuses a rel that could leave dest. It tests components: a file named IMG..1.jpg is real.
@@ -121,6 +184,56 @@ func spanIsOneEntry(frag []byte) bool {
 	return len(bytes.Trim(frag[len(frag)-rd.Len():], "\x00")) == 0
 }
 
+// landerFetchSpan is fetchEssSpan one chunk at a time (NWP-20261217-25): the same fragment and the same errors, and
+// for each chunk its content-cache line (`<contentKey(m.Version, plaintext sha256)> <sealed hash>`) and its sealed
+// hash. getChunk checks each blob's hash, so every hash returned was read from the store. The caller records them
+// only after the whole span passed its checks.
+func landerFetchSpan(base string, key []byte, m chunkManifest, r essRegion) (frag []byte, lines, sealed []string, err error) {
+	if r.S < 0 || r.E > len(m.Chunks) || r.E <= r.S {
+		return nil, nil, nil, fmt.Errorf("span [%d,%d) is not backed by the head's %d chunk(s)", r.S, r.E, len(m.Chunks))
+	}
+	var buf bytes.Buffer
+	buf.Grow(int(r.Size) + 1024)
+	for i := r.S; i < r.E; i++ {
+		b, err := fetchEssSpan(base, key, m, essRegion{S: i, E: i + 1}, nil)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		ph := sha256.Sum256(b)
+		lines = append(lines, contentKey(m.Version, hex.EncodeToString(ph[:]))+" "+m.Chunks[i])
+		sealed = append(sealed, m.Chunks[i])
+		buf.Write(b)
+	}
+	return buf.Bytes(), lines, sealed, nil
+}
+
+// landerRecordCache gives the seal what a restore gives it for a chunk it decrypts (NWP-20261217-25): the content-cache
+// lines under dk's tag, and the sealed hashes as present in the blob cache. Without them the first seal after a boot
+// re-seals every landed file and, finding no blob-cache entry (the split restore seeds only the pre-gate chunks),
+// uploads it again. mediad's script exports no NOWHERE_BLOBCACHE, so both files are written by the explicit path under
+// dir, as recordPresent writes the file another process reads. Best effort: a failed write costs only that upload.
+// It logs nothing: a line holds a content hash.
+func landerRecordCache(dir string, dk []byte, lines, sealed []string) {
+	if dir == "" || len(lines) == 0 {
+		return
+	}
+	present := make(map[string]bool, len(sealed))
+	for _, h := range sealed {
+		present[h] = true
+	}
+	recordPresent(blobCachePathIn(dir), present)
+	// The name is contentCachePath's, under dir instead of NOWHERE_BLOBCACHE.
+	p := filepath.Join(dir, "contentcache."+contentCacheTagFor(dk))
+	contentCacheMu.Lock()
+	defer contentCacheMu.Unlock()
+	f, err := os.OpenFile(p, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	_, _ = f.WriteString(strings.Join(lines, "\n") + "\n")
+}
+
 // landerInput is what one landBackground run works on. A nil seam takes its production behaviour.
 type landerInput struct {
 	base      string
@@ -138,13 +251,17 @@ type landerInput struct {
 	onSettled func(rel string, landedHere bool)                                           // once per rel landed (true), present-skipped or copy-dropped (false)
 	onWritten func(rel string)                                                            // inside commit, after a write that landed rel
 	commit    func(write func() error) error                                              // wraps each write; errLanderStopped ends the run as a stop does
+	cacheDir  string                                                                      // the seal's cache dir (roamd's NOWHERE_BLOBCACHE); "" records nothing
+	manifest  string                                                                      // the head's manifest blob, loaded from the store; recorded present under cacheDir
+	all       bool                                                                        // the split rule, from the marker (aftergateAll), never the env (NWP-20261217-01)
 }
 
 // landerCounts is one run's result. skipped holds both a rel found present and a copy dropped because a file appeared
 // in the fetch window. pending is what is still unresolved at return.
+// held counts writes into an app's hold (NWP-20261217-02): such a rel stays pending, so it is in pending too.
 type landerCounts struct {
-	landed, skipped, damaged, pending int
-	bytes                             int64
+	landed, skipped, damaged, pending, held int
+	bytes                                   int64
 }
 
 // landBackground lands bgSplit(m)'s rels minus those the landed roster holds, in landerOrder, and returns when none
@@ -173,12 +290,25 @@ type landerCounts struct {
 // the rename and the digest is the present-skip above, and a landing the user deletes during a later fetch stays
 // deleted after a kill. Batching the digests lost that deletion: the restart found neither file nor digest.
 //
+// A rel whose app hold_ondemand parked lands in the hold (NWP-20261217-02, landerHoldTarget), and a held result is
+// NEVER RECORDED in the landed roster and never settled. The hand-back (odrestore, nowhere_roamd.sh) copies the hold to
+// the canonical dir and then removes the hold, and nothing serialises it with mediad: a write into the hold after its
+// cp passed that directory and before its rm -rf is lost, and a digest for it would make the next seal drop the rel as
+// a user deletion. So a held landing, and a file found present at the held path, write no digest, call no onSettled
+// and leave the rel pending, fetching nothing more while the held file is there. The rel settles only at its canonical
+// path, once the hand-back made it: present there (the copy carried it) is the present-skip, absent (the race) is a
+// normal landing. Until then the seal reads it as unlanded and carries it by span, beside the walked hold copy. So a
+// parked app's rels keep the set, and its RESTORING count, non-empty until its hand-back.
+//
 // It logs one line of counts only: a rel names a user's file, and a fetch or write error can name a path, so no error is
 // logged here.
 func landBackground(in landerInput, m chunkManifest) landerCounts {
+	var spanLines, spanSealed []string // the last default fetch's content-cache lines and chunk hashes (landerFetchSpan)
 	if in.fetch == nil {
 		in.fetch = func(base string, key []byte, m chunkManifest, r essRegion) ([]byte, error) {
-			return fetchEssSpan(base, key, m, r, nil) // the background lander runs outside any seal: no frame
+			frag, lines, sealed, err := landerFetchSpan(base, key, m, r)
+			spanLines, spanSealed = lines, sealed
+			return frag, err
 		}
 	}
 	if in.stop == nil {
@@ -207,7 +337,7 @@ func landBackground(in landerInput, m chunkManifest) landerCounts {
 	}
 	held := loadLandedRoster(in.ref, in.dk)
 	wasCorrupt := loadCorruptRoster(in.ref, in.dk)
-	bg, _ := bgSplit(m)
+	bg, _ := landerBgSplit(m, in.all) // the rule the restore split with (NWP-20261217-01)
 	var pending []string
 	for _, rel := range landerOrder(m, bg) {
 		if !held(rel) {
@@ -215,6 +345,11 @@ func landBackground(in landerInput, m chunkManifest) landerCounts {
 		}
 	}
 	in.onStart(pending)
+	// NWP-20261217-25: the head's manifest blob is in the store (this run loaded it from there), but the restore seeds
+	// only its chunks, so the first seal re-posts an unchanged manifest. Record it present as the restore does a chunk.
+	if in.cacheDir != "" && in.manifest != "" {
+		recordPresent(blobCachePathIn(in.cacheDir), map[string]bool{in.manifest: true})
+	}
 
 	var c landerCounts
 	record := func(rel string) { appendLandedRoster(in.ref, in.dk, rel) }
@@ -241,9 +376,19 @@ func landBackground(in landerInput, m chunkManifest) landerCounts {
 				damaged(rel)
 				continue
 			}
-			target, root := landerTarget(in.dest, rel, in.unders)
+			// The hold first, then landerTarget, so an overlay's hidden directory still wins through unders.
+			at := rel
+			heldRel, inHold := landerHoldTarget(in.dest, rel)
+			if inHold {
+				at = heldRel
+			}
+			target, root := landerTarget(in.dest, at, in.unders)
 			if err := noLinkBelow(root, filepath.Dir(target)); err != nil {
 				next = append(next, rel)
+				continue
+			}
+			if _, err := os.Lstat(target); inHold && err == nil {
+				next = append(next, rel) // held: no fetch, no digest, no onSettled; it settles at its canonical path
 				continue
 			}
 			if _, err := os.Lstat(target); err == nil {
@@ -252,6 +397,7 @@ func landBackground(in landerInput, m chunkManifest) landerCounts {
 				in.onSettled(rel, false)
 				continue
 			}
+			spanLines, spanSealed = nil, nil
 			frag, err := in.fetch(in.base, in.key, m, m.Ess[rel])
 			if err != nil {
 				if isCorruptErr(err) {
@@ -267,8 +413,41 @@ func landBackground(in landerInput, m chunkManifest) landerCounts {
 				damaged(rel)
 				continue
 			}
+			if inHold {
+				// No directory is created (writeMaterializedDirs): a hold the hand-back removed fails the write. The
+				// file takes appExtOwner's owner for a hold path, the chooser's external dir; the hand-back's
+				// reown_ext_appdata (nowhere_roamd.sh, odrestore) then gives it the app's owner, as every held file.
+				err = in.commit(func() error {
+					if err := writeMaterializedDirs(target, root, hdr, data, renameNoReplace, false); err != nil {
+						return err
+					}
+					in.onWritten(heldRel) // bgLander.onWritten lists no hold path (landerHeldRel)
+					return nil
+				})
+				if errors.Is(err, errLanderStopped) {
+					next = append(next, pending[i:]...)
+					stopped = true
+					break
+				}
+				if err == nil {
+					c.held++
+				}
+				next = append(next, rel) // held, refused or failed: no digest, no onSettled
+				continue
+			}
+			landerRecordCache(in.cacheDir, in.dk, spanLines, spanSealed) // only now: the span passed every check
 			err = in.commit(func() error {
+				// NWP-20261217-25: the rename moves the parent's mtime, and the seal writes directory mtimes into
+				// the tar headers, so put it back as healFile does: the landed directory then matches the head.
+				dir := filepath.Dir(target)
+				var parentMt time.Time
+				if fi, e := os.Stat(dir); e == nil {
+					parentMt = fi.ModTime()
+				}
 				err := writeMaterializedVia(target, root, hdr, data, renameNoReplace)
+				if err == nil && !parentMt.IsZero() {
+					_ = os.Chtimes(dir, parentMt, parentMt) // best effort: a failure costs a re-upload, never data
+				}
 				if err == nil {
 					in.onWritten(rel)
 				}
@@ -308,7 +487,11 @@ func landBackground(in landerInput, m chunkManifest) landerCounts {
 		wait = min(wait*2, landerWaitMax)
 	}
 	c.pending = len(pending)
-	fmt.Printf("media lander: landed %d file(s), %d bytes; %d skipped, %d pending, %d damaged (NWP-20261129-08)\n",
-		c.landed, c.bytes, c.skipped, c.pending, c.damaged)
+	heldNote := ""
+	if c.held > 0 { // NWP-20261217-02: a count, never a rel or a package
+		heldNote = fmt.Sprintf(", held %d", c.held)
+	}
+	fmt.Printf("media lander: landed %d file(s), %d bytes; %d skipped, %d pending, %d damaged%s (NWP-20261129-08)\n",
+		c.landed, c.bytes, c.skipped, c.pending, c.damaged, heldNote)
 	return c
 }

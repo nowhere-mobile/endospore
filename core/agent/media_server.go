@@ -281,6 +281,9 @@ func finishRestore(profile, pass, restoredHead string, skipped int) {
 		// returns without either -- so the roster can never read a short restore as the user deleting what
 		// it failed to fetch.
 		writeLoginRoster(profileRefV2(profile, pass), restoredHead)
+		// NWP-20261217-06: and the restored head's round tag, for the sign-in's compare (round_tag.go). Only here: an
+		// incomplete restore writes no tag, so its scope says nothing.
+		writeRestoreRoundTag(profile)
 		// NWP-20260822-05: and tell mediad this #media restore was CLEAN, so a deferred dir it later has to
 		// recreate is judged a benign #92 scar rather than a short come-down. Reached only with skipped==0
 		// and no earlier fail(), which is precisely the definition of "everything the manifest named was

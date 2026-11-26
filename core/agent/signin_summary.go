@@ -15,12 +15,19 @@ package main
 //	v=1 scope=<vault|de|media|apps|sys> ms=<n> chunks=<n> cached=<n> fetched=<n> heal_ms=<n> store_reads=<n> cap_calls=<n>
 //	    fetched_bytes=<n> wait_ms=<n> write_ms=<n> unfetched_pkgs=<n> unfetched_bytes=<n> unfetched_chunks=<n>
 //	    (scope=media only) ... user_files=<n> user_bytes=<n> other_files=<n> other_bytes=<n>, or ... indexed=0   signinSummaryAppend
+//	    (after user_files.. only, when mediaRestorePlan ran) ... split=<0|1> bg_files=<n> bg_bytes=<n> pre_other_files=<n>
+//	    pre_other_bytes=<n>
 //	v=1 parked apps=<n> ce_kib=<n> de_kib=<n>, or v=1 parked apps=<n> size=unknown   od_parked_report (roamd)
 //	v=1 phase=<in|reap|reown|acct> ms=<n>                                            _ssum (roamd)
 //	v=1 phase=<home|create|switch> ms=<n>                                            handleSigninHome (SIGNIN-HOME, the gate)
 //	v=1 appsindex pkgs=<n>                                                           signinSummaryAppendApps
 //	v=1 appsseal stored=<n> dormant=<n> adopted=<n> carried=<n> dropped=<n> published=<n> lost=<n> vanished=<n>
 //	    guard=<none|passed|refused>                                                  signinSummaryAppendApps (apps_seal_evidence.go)
+//	v=1 recbase kind=call rows=<n> dup=<n> field_bytes=<n> table_bytes=<n>         recBaseSummaryAppend (rec_base.go)
+//
+// NWP-20261217-03 (backlog: All of shared storage restores after the gate, ...): the user_files.. form may end in the
+// split mediaRestorePlan made. The group is optional, as a restore that never planned (a test, an older caller) has
+// none, and it is refused on an indexed=0 line and on any other scope.
 //
 // The scope line's fields are mandatory: the file is on the tmpfs, so the image that reads it is the image that wrote it.
 //
@@ -44,6 +51,11 @@ package main
 //	signin_media_other_files "<n>" the other essential files
 //	signin_media_other_bytes "<n>" their plaintext bytes
 //	signin_media_indexed     "1" the head carries the per-file index, "0" it does not
+//	signin_media_split       "1" the restore streamed only the pre-gate part (mediaRestorePlan), "0" it restored the whole set
+//	signin_media_bg_files    "<n>" essential files the split left to the background restore after the gate (0 with no split)
+//	signin_media_bg_bytes    "<n>" their plaintext bytes
+//	signin_media_pre_other_files "<n>" "other" essential files (not user media) that restored before the gate
+//	signin_media_pre_other_bytes "<n>" their plaintext bytes (the selected files' sizes, not the sealed bytes fetched)
 //	signin_parked_apps       "<n>" On-demand/Auto apps whose data the restores fetched only to park
 //	signin_parked_ce_kib     "<n>" their CE size (absent when du gave no size)
 //	signin_parked_de_kib     "<n>" their DE size (likewise)
@@ -55,6 +67,10 @@ package main
 //	signin_home_ms           "<n>" the gate's Unlock or Create tap to ACTION_USER_SWITCHED for this user (NWP-20261211-16)
 //	signin_create_ms         "<n>" the gate's createroamuser-total: user creation and the SSAID seed
 //	signin_switch_ms         "<n>" the gate's switchToUser to ACTION_USER_SWITCHED: the switch alone
+//	signin_recbase_call_rows "<n>" the call log rows the call base table read (NWP-20261217-05; only with NOWHERE_CONVERGE)
+//	signin_recbase_call_dup  "<n>" the rows whose identity an earlier row already had
+//	signin_recbase_call_field_bytes "<n>" the payload a `#rec` call record would hold, summed over the rows
+//	signin_recbase_call_table_bytes "<n>" the base table file's size
 //
 // The three gate keys are written once per sign-in, after its switch (signin_home.go); a later line of one REPLACES the
 // earlier, where the reown lines add. A Resume is not timed. They sit OUTSIDE the signin_in_ms sum below: home spans
@@ -108,8 +124,8 @@ import (
 // signinSummaryPrefix names a sign-in's file in the state tmpfs: signin-summary.<uid>.
 const signinSummaryPrefix = "signin-summary."
 
-// signinSummaryMaxBytes bounds what a report reads of the file. The eighteen lines a sign-in writes (five scopes, parked,
-// three reown, two reap, the other two roamd phases, the three gate phases, appsindex and appsseal) fit at their widest
+// signinSummaryMaxBytes bounds what a report reads of the file. The nineteen lines a sign-in writes (five scopes, parked,
+// three reown, two reap, the other two roamd phases, the three gate phases, appsindex, appsseal and recbase) fit at their widest
 // (TestSigninSummaryWidestFits).
 const signinSummaryMaxBytes = 4096
 
@@ -123,9 +139,9 @@ var signinSummaryScope = map[string]string{
 	"accounts": "sys",
 }
 
-// signinSummaryScopeRe, signinSummaryParkedRe, signinSummaryPhaseRe, signinSummaryAppsIndexRe and
-// signinSummaryAppsSealRe are the file's only accepted line shapes.
-var signinSummaryScopeRe = regexp.MustCompile(`^v=1 scope=(vault|de|media|apps|sys) ms=([0-9]{1,12}) chunks=([0-9]{1,12}) cached=([0-9]{1,12}) fetched=([0-9]{1,12}) heal_ms=([0-9]{1,12}) store_reads=([0-9]{1,12}) cap_calls=([0-9]{1,12}) fetched_bytes=([0-9]{1,15}) wait_ms=([0-9]{1,12}) write_ms=([0-9]{1,12}) unfetched_pkgs=([0-9]{1,12}) unfetched_bytes=([0-9]{1,15}) unfetched_chunks=([0-9]{1,12})(?: user_files=([0-9]{1,12}) user_bytes=([0-9]{1,15}) other_files=([0-9]{1,12}) other_bytes=([0-9]{1,15})| (indexed=0))?$`)
+// signinSummaryScopeRe, signinSummaryParkedRe, signinSummaryPhaseRe, signinSummaryAppsIndexRe,
+// signinSummaryAppsSealRe and signinSummaryRecBaseRe are the file's only accepted line shapes.
+var signinSummaryScopeRe = regexp.MustCompile(`^v=1 scope=(vault|de|media|apps|sys) ms=([0-9]{1,12}) chunks=([0-9]{1,12}) cached=([0-9]{1,12}) fetched=([0-9]{1,12}) heal_ms=([0-9]{1,12}) store_reads=([0-9]{1,12}) cap_calls=([0-9]{1,12}) fetched_bytes=([0-9]{1,15}) wait_ms=([0-9]{1,12}) write_ms=([0-9]{1,12}) unfetched_pkgs=([0-9]{1,12}) unfetched_bytes=([0-9]{1,15}) unfetched_chunks=([0-9]{1,12})(?: user_files=([0-9]{1,12}) user_bytes=([0-9]{1,15}) other_files=([0-9]{1,12}) other_bytes=([0-9]{1,15})| (indexed=0))?(?: split=([01]) bg_files=([0-9]{1,12}) bg_bytes=([0-9]{1,15}) pre_other_files=([0-9]{1,12}) pre_other_bytes=([0-9]{1,15}))?$`)
 var signinSummaryParkedRe = regexp.MustCompile(`^v=1 parked apps=([0-9]{1,9})(?: ce_kib=([0-9]{1,12}) de_kib=([0-9]{1,12})| (size=unknown))$`)
 var signinSummaryPhaseRe = regexp.MustCompile(`^v=1 phase=(in|reap|reown|acct|home|create|switch) ms=([0-9]{1,12})$`)
 
@@ -133,14 +149,19 @@ var signinSummaryPhaseRe = regexp.MustCompile(`^v=1 phase=(in|reap|reown|acct|ho
 var signinSummaryOnce = map[string]bool{"home": true, "create": true, "switch": true}
 var signinSummaryAppsIndexRe = regexp.MustCompile(`^v=1 appsindex pkgs=([0-9]{1,9})$`)
 var signinSummaryAppsSealRe = regexp.MustCompile(`^v=1 appsseal stored=([0-9]{1,9}) dormant=([0-9]{1,9}) adopted=([0-9]{1,9}) carried=([0-9]{1,9}) dropped=([0-9]{1,9}) published=([0-9]{1,9}) lost=([0-9]{1,9}) vanished=([0-9]{1,9}) guard=(none|passed|refused)$`)
+var signinSummaryRecBaseRe = regexp.MustCompile(`^v=1 recbase kind=call rows=([0-9]{1,9}) dup=([0-9]{1,9}) field_bytes=([0-9]{1,12}) table_bytes=([0-9]{1,12})$`)
 
 // signinSummaryAppsSealKeys are the appsseal line's keys, in the order of its fields.
 var signinSummaryAppsSealKeys = []string{"stored", "dormant", "adopted", "carried", "dropped", "published", "lost", "vanished", "guard"}
+
+// signinSummaryMediaSplitKeys are the split group's keys (NWP-20261217-03), in the order of its fields.
+var signinSummaryMediaSplitKeys = []string{"split", "bg_files", "bg_bytes", "pre_other_files", "pre_other_bytes"}
 
 // signinSummaryAppend appends this restore's summary line to NOWHERE_SIGNIN_SUMMARY, called once in the restore
 // verb's CDC branch, after its `restore:` line. restMs holds healMs, so ms takes it out and heal_ms carries it: a heal
 // must count once in the sum the file header states. Every error is ignored: a diagnostic never fails a restore.
 func signinSummaryAppend(m chunkManifest, restMs, healMs int64) {
+	split, planned := mediaSplitTake() // NWP-20261217-03: this restore's plan, taken by its own line, whatever the scope
 	path := os.Getenv("NOWHERE_SIGNIN_SUMMARY")
 	if path == "" || !filepath.IsAbs(path) {
 		return
@@ -161,6 +182,14 @@ func signinSummaryAppend(m chunkManifest, restMs, healMs int64) {
 	if word == "media" {
 		if uf, ub, of, ob, indexed := mediaUserShare(m); indexed {
 			line += fmt.Sprintf(" user_files=%d user_bytes=%d other_files=%d other_bytes=%d", uf, ub, of, ob)
+			if planned {
+				s := 0
+				if split.split {
+					s = 1
+				}
+				line += fmt.Sprintf(" split=%d bg_files=%d bg_bytes=%d pre_other_files=%d pre_other_bytes=%d", s,
+					split.bgFiles, split.bgBytes, split.preOtherFiles, split.preOtherBytes)
+			}
 		} else {
 			line += " indexed=0"
 		}
@@ -200,6 +229,9 @@ func signinSummaryStatus(path string) map[string]string {
 			if (s == "media") != (m[15] != "" || m[19] != "") {
 				return unreadable // the share extras or indexed=0 belong to, and are required on, the media line only
 			}
+			if m[20] != "" && m[15] == "" {
+				return unreadable // the split group follows the share extras only: never indexed=0, never another scope
+			}
 			out["signin_"+s+"_ms"], out["signin_"+s+"_chunks"] = m[2], m[3]
 			out["signin_"+s+"_cached"], out["signin_"+s+"_fetched"] = m[4], m[5]
 			out["signin_"+s+"_store_reads"], out["signin_"+s+"_cap_calls"] = m[7], m[8]
@@ -212,13 +244,18 @@ func signinSummaryStatus(path string) map[string]string {
 				continue
 			}
 			// A later media line replaces the earlier one whole, so the keys always describe one line.
-			for _, k := range []string{"user_files", "user_bytes", "other_files", "other_bytes", "indexed"} {
+			for _, k := range append([]string{"user_files", "user_bytes", "other_files", "other_bytes", "indexed"}, signinSummaryMediaSplitKeys...) {
 				delete(out, "signin_media_"+k)
 			}
 			if m[15] != "" {
 				out["signin_media_user_files"], out["signin_media_user_bytes"] = m[15], m[16]
 				out["signin_media_other_files"], out["signin_media_other_bytes"] = m[17], m[18]
 				out["signin_media_indexed"] = "1"
+				if m[20] != "" {
+					for i, k := range signinSummaryMediaSplitKeys {
+						out["signin_media_"+k] = m[20+i]
+					}
+				}
 			} else {
 				out["signin_media_indexed"] = "0"
 			}
@@ -252,6 +289,11 @@ func signinSummaryStatus(path string) map[string]string {
 			}
 			continue
 		}
+		if m := signinSummaryRecBaseRe.FindStringSubmatch(l); m != nil { // NWP-20261217-05
+			out["signin_recbase_call_rows"], out["signin_recbase_call_dup"] = m[1], m[2]
+			out["signin_recbase_call_field_bytes"], out["signin_recbase_call_table_bytes"] = m[3], m[4]
+			continue
+		}
 		return unreadable
 	}
 	if len(heal) > 0 {
@@ -268,7 +310,7 @@ func signinSummaryStatus(path string) map[string]string {
 }
 
 // mergeSigninSummary adds the summary of the session's own sign-in (uid) to an in-session report's status, after
-// buildIssueReportWith (so outside its size trim: about 3 KiB at most, the widest file's 86 keys). It deletes every
+// buildIssueReportWith (so outside its size trim: about 3 KiB at most, the widest file's 95 keys). It deletes every
 // caller-sent signin_* and lastseal_apps_* key first, so only this file can set one. Never at device scope: a gate report carries no
 // sign-in's numbers.
 func mergeSigninSummary(status map[string]string, uid string, deviceScope bool) {

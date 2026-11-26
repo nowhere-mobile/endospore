@@ -19,8 +19,12 @@
 # Writes nothing. POSIX sh: it runs under bash, dash and mksh.
 set -u
 # The canary devices, a word list (2026-10-30: husky publishes alone, first; long term the canary is named devices, not
-# a model).
-CANARY_DEVICES="husky"
+# a model). 2026-11-24 (NWP-20261124-42): frankel is the canary while husky's Wi-Fi fault is being replaced; husky is a
+# fleet device until then and needs a pass like any other.
+CANARY_DEVICES="frankel"
+# The devices a pass file may name: the canary, plus an earlier canary whose committed passes must stay valid, so a
+# promote of a version husky smoke-tested (0.5.56 .. 0.5.61) is not refused for naming it.
+PASS_CANARIES="frankel husky"
 USAGE="usage: canary-guard.sh <device> <version> [--without-canary]"
 case "$#" in
   2 ) WITHOUT="" ;;
@@ -37,6 +41,7 @@ HERE="$(cd "$(dirname "$0")" && pwd)" || exit 2
 DIR="${NOWHERE_CANARY_PASS_DIR:-$HERE/../canary-pass}"
 [ -d "$DIR" ] || { echo "canary-guard: no canary-pass directory at $DIR -- this is not a full checkout; refusing" >&2; exit 2; }
 is_canary() { case " $CANARY_DEVICES " in *" $1 "*) return 0 ;; esac; return 1; }
+is_pass_canary() { case " $PASS_CANARIES " in *" $1 "*) return 0 ;; esac; return 1; }
 is_canary "$DEV" && exit 0
 F="$DIR/$VER"
 bad() {
@@ -52,7 +57,7 @@ if [ -e "$F" ] || [ -L "$F" ]; then
   L2=$(sed -n 2p "$F")
   L3=$(sed -n 3p "$F")
   printf '%s\n' "$L1" | grep -Eq '^canary [a-z0-9]+$' || bad "line 1 is not 'canary <device>'"
-  is_canary "${L1#canary }" || bad "line 1 names '${L1#canary }', which is not a canary device ($CANARY_DEVICES)"
+  is_pass_canary "${L1#canary }" || bad "line 1 names '${L1#canary }', which is not a canary device ($PASS_CANARIES)"
   printf '%s\n' "$L2" | grep -Eq '^build [0-9]{10}$' || bad "line 2 is not 'build <10 digits>'"
   printf '%s\n' "$L3" | grep -Eq '^smoke pass [0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])$' || bad "line 3 is not 'smoke pass YYYY-MM-DD'"
   echo "canary-guard: $DEV $VER follows canary ${L1#canary } build ${L2#build }, smoke passed ${L3#smoke pass }"
@@ -62,5 +67,5 @@ if [ -n "$WITHOUT" ]; then
   echo "canary-guard: WITHOUT CANARY: $DEV $VER is published with no canary pass (--without-canary)" >&2
   exit 0
 fi
-echo "refusing: $DEV $VER has no canary pass -- commit editions/endospore/canary-pass/$VER after husky's smoke passes, or pass --without-canary (docs/product-decisions.md, 2026-11-04 h57 #2)" >&2
+echo "refusing: $DEV $VER has no canary pass -- commit editions/endospore/canary-pass/$VER after the canary's smoke passes, or pass --without-canary (docs/product-decisions.md, 2026-11-04 h57 #2)" >&2
 exit 2

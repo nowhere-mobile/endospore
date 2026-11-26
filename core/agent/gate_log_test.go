@@ -18,6 +18,10 @@ import (
 
 func gateLogTestFile(t *testing.T) string {
 	t.Helper()
+	// A sign-in in an earlier test may have left its Wi-Fi recovery observation running (it lives up to
+	// wifiRecWindow past the sign-in). End it and wait for its summary BEFORE this test takes over gate.log, so
+	// its wifi-recovery-* lines can never land in this test's file.
+	wifiRecQuiesce(t)
 	p := filepath.Join(t.TempDir(), "gate.log")
 	old := gateLogPath
 	gateLogPath = p

@@ -141,6 +141,7 @@ func TestVaultGoldenEveryField(t *testing.T) {
 		TelPriv:     "dGVscHJpdg==",
 		ReleaseGen:  3,
 		Scopes:      "c2NvcGVz",
+		Relay:       "cmVsYXk=",
 	}
 	vaultGoldSlotsCover(t, v.Slots)
 	vaultGoldNonZero(t, reflect.ValueOf(v.History[0]))
@@ -153,10 +154,10 @@ func TestVaultGoldenEveryField(t *testing.T) {
 	if t.Failed() {
 		return
 	}
-	want := `DSPRVLT1{"v":1,"slots":[{"kind":"se","wrapped":"c2U=","label_sealed":"c2VhbGVk"},{"kind":"fido2","wrapped":"Zmlkbw==","cred_id":"Y3JlZA==","salt":"c2FsdA==","uv":true,"added":1700000001,"label":"key","transport":"nfc"},{"kind":"recovery","wrapped":"cmVj"}],"manifest":"%M","recovery_ref":"%R","version":7,"last_seal":1700000000,"history":[{"version":6,"manifest":"%C","time":1699990000,"kind":"manual"}],"head_kind":"manual","sig":"","hardened":true,"pin":"cGlu","tel_pub":"dGVscHVi","tel_priv":"dGVscHJpdg==","release_gen":3,"scopes":"c2NvcGVz"}`
-	vaultGoldCheck(t, v, vaultGoldExpand(want), 732,
-		"7bfa98656b75a357b1c25d20067d7529abc79b7222175e298c7680ed0f7aa631",
-		"2YdyZi0pHvzynRDV+21MKkDPbuy1Eke66Ip7VSraBK8=")
+	want := `DSPRVLT1{"v":1,"slots":[{"kind":"se","wrapped":"c2U=","label_sealed":"c2VhbGVk"},{"kind":"fido2","wrapped":"Zmlkbw==","cred_id":"Y3JlZA==","salt":"c2FsdA==","uv":true,"added":1700000001,"label":"key","transport":"nfc"},{"kind":"recovery","wrapped":"cmVj"}],"manifest":"%M","recovery_ref":"%R","version":7,"last_seal":1700000000,"history":[{"version":6,"manifest":"%C","time":1699990000,"kind":"manual"}],"head_kind":"manual","sig":"","hardened":true,"pin":"cGlu","tel_pub":"dGVscHVi","tel_priv":"dGVscHJpdg==","release_gen":3,"scopes":"c2NvcGVz","relay":"cmVsYXk="}`
+	vaultGoldCheck(t, v, vaultGoldExpand(want), 751,
+		"01113390211c2a60cab6d70985abc7e8bbcedcb2421f100a9ea2f5dba1896aba",
+		"ATiYJ1LAE6+ydB1afDQkOiuGp5az3Ko/jHM1GMfHWQs=")
 }
 
 func TestVaultGoldenFieldCounts(t *testing.T) {
@@ -165,7 +166,7 @@ func TestVaultGoldenFieldCounts(t *testing.T) {
 		got  int
 		want int
 	}{
-		{"vault", reflect.TypeOf(vault{}).NumField(), 15},
+		{"vault", reflect.TypeOf(vault{}).NumField(), 16},
 		{"keyslot", reflect.TypeOf(keyslot{}).NumField(), 9},
 		{"headSnap", reflect.TypeOf(headSnap{}).NumField(), 4},
 	} {

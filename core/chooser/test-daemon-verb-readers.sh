@@ -102,10 +102,12 @@ ProfileActivity:runTieVerb -> SE-TIE,SE-UNTIE # verb parameter
 ProfileActivity:addCreditsScreen -> CLAIM,CLAIM2 # PlanChoice.claimRequest
 ProfileActivity:buildStorageCard -> REPAIR-WALLET # WalletRepairCopy.CHECK_REQUEST / CONFIRM_REQUEST, one-line replies
 ProfileActivity:showConfirm -> GET-CLAIM-NOTICE,CLAIM-NOTICE-SHOWN # ClaimNoticeCopy.GET_REQUEST / ackRequest(n), one-line replies
+ProfileActivity:relayCallsRow -> RELAY-PAIR,RELAY-OFF # a ternary on the switch state, a one-line OK / OK UNCHANGED / ERR-... reply (NWP-20261217-11)
 ProfileActivity:probeSession -> GET-SESSION-TYPE,GET-OFFLINE,GET-SESSION-NAME,OTA-AFTER-LOGOFF # the Sender ProfileProbe.run asks (the verb comes from ProfileProbe), one-line replies; OTA-STATUS stays a literal roundTripLines
 TelArrival:untilAnswered -> SEAL-TEL,SEAL-MMS # telRequest / mmsRequest from SmsDeliverReceiver
 UnarchiveService:sweepAuto -> AUTO-SWEEP-APP # SweepOutcome.request, a one-line OK / ERR-ARG reply
 UnarchiveService:sweepStallSend -> AUTO-SWEEP-STEP # SweepStall.request, a one-line OK / ERR-ARG reply
+UnarchiveService:sendSweepHold -> SET-SWEEP-HOLD # SweepHold.wire, a one-line reply (NWP-20261217-24)
 SkipNoticeActivity:markShown -> SKIP-NOTICE-SHOWN # SkipNoticeCopy.shownRequest, a one-line OK / ERR reply
 GateTrace:ev -> GATE-TRACE # both ev overloads pass a token to send
 UnarchiveService:restoreOnlyListLocked -> RESTORE-ODDATA # OdRestoreList.request, a list of 2..CHUNK names, read with roundTripLines: one "<pkg> <reply>" line per app, then END <n> (NWP-20261128-16)
@@ -128,7 +130,7 @@ RESTORE-ODDATA UnarchiveService:materializeMember 1 # same: one name, one line'
 export KNOWN_MULTI='FETCH-APP FETCH-ICON GET-APPS GET-BINDINGS GET-CATALOG GET-DOZE-APPS GET-HEALTH GET-INGEST GET-LOGOFF-REFUSAL
 GET-MEDIA-APP-PROGRESS GET-MEDIA-STATUS GET-OTA-TIME GET-OWNER-INBOX GET-PREFS GET-RELOGIN GET-SEAL-BLIND
 GET-SNAPSHOTS GET-STORAGE-BREAKDOWN GET-STORAGE-BREAKDOWN-CACHED GET-STORE GET-TELINGEST GET-WIFI-MIRROR GRANT-PERMS LIST-FIDO2
-LIST-MEDIA-APPS LIST-UNITS OTA-NOTES OTA-STATUS READ-OWNER-ITEM REPORT-ISSUE RESTORE-ODDATA
+LIST-MEDIA-APPS LIST-UNITS OTA-NOTES OTA-STATUS READ-OWNER-ITEM RELAY-STATUS REPORT-ISSUE RESTORE-ODDATA
 SEAL-DELTA SEAL-DELTA-WALK SEARCH-APPS SE-PROGRESS TEL-LIVE-OWNED TEL-OWNED-ICCIDS TEL-OWNED-LABELS'
 
 # The scanner: one awk program over every file. Prints findings and a summary; exits 1 on any finding.

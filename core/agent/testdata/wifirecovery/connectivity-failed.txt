@@ -1,0 +1,29 @@
+NetworkProviders for:
+  WifiNetworkFactory
+Current Networks:
+  NetworkAgentInfo{network{105} ni{WIFI CONNECTED} lp{{InterfaceName: wlan0 LinkAddresses: [ 192.168.1.37/24 ] Routes: [ 0.0.0.0/0 -> 192.168.1.1 wlan0 ]}} owner=com.example.private.wifitool user=11}
+Network event log (Nowhere synthetic):
+  2026-11-23 01:12:58.100 netId=100 transports=CELLULAR event=CONNECTED
+  2026-11-23 01:12:58.900 netId=100 transports=CELLULAR event=VALIDATED
+  2026-11-23 01:20:06.000 netId=104 transports=WIFI event=CONNECTED
+  2026-11-23 01:20:11.000 netId=104 transports=WIFI event=VALIDATED
+  2026-11-23 01:27:58.150 netId=104 transports=WIFI event=DISCONNECTED
+  2026-11-23 01:28:03.500 netId=105 transports=WIFI event=CONNECTED
+  2026-11-23 01:28:04.000 netId=101 transports=VPN|WIFI event=CONNECTED
+  2026-11-23 01:28:04.200 netId=101 transports=VPN|WIFI event=VALIDATED
+  2026-11-23 01:28:05.000 netId=100 transports=CELLULAR event=VALIDATED
+  2026-11-23 01:28:33.600 netId=105 transports=WIFI event=NETWORK_STATUS_UNWANTED_VALIDATION_FAILED
+  2026-11-23 01:28:33.700 netId=105 transports=WIFI event=NETWORK_STATUS_UNWANTED_DISABLE_AUTOJOIN
+end of network event log
+Validation logs (Nowhere synthetic):
+  2026-11-23 01:20:08.000 netId=104 probe=DNS result=SUCCESS
+  2026-11-23 01:28:04.100 netId=105 probe=DNS result=FAIL
+  2026-11-23 01:28:04.150 netId=100 probe=DNS result=FAIL
+  2026-11-23 01:28:04.300 netId=105 probe=HTTPS result=FAIL
+  2026-11-23 01:28:04.310 netId=105 probe=HTTP result=FAIL
+  2026-11-23 01:28:14.100 netId=105 probe=DNS result=FAIL
+  2026-11-23 01:28:14.300 netId=105 probe=HTTPS result=FAIL
+  2026-11-23 01:28:14.320 netId=105 probe=HTTP result=SUCCESS
+  2026-11-23 01:28:24.100 netId=105 probe=DNS result=FAIL
+  2026-11-23 01:28:24.200 netId=101 probe=HTTPS result=FAIL
+end of validation logs

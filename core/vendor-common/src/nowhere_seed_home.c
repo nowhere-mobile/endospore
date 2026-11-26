@@ -11,7 +11,12 @@
 // release image is a capability we do not want present, whatever the file mode says. This binary does one
 // job, takes no SQL from its caller, and is SELinux-labelled so only endospore_priv may exec it.
 //
-// Usage:  nowhere_seed_home <launcher.db> <default-home>
+// Usage:  nowhere_seed_home <launcher.db> <default-home>                       (the page-2 seed)
+//         nowhere_seed_home save-shortcuts <launcher.db> <owners> <out>          (NWP-20261217-08)
+//         nowhere_seed_home put-shortcuts <launcher.db> <P> <rows>               (NWP-20261217-08)
+//
+// Any other argument count, or five arguments whose first is neither mode word, is usage (exit 2). An image whose
+// tool predates the two modes answers exit 2 to both, which roamd reads as `nomode` and then does nothing more.
 //
 // Exit codes are DISTINCT so roamd can log a truthful reason -- the old shell path reported a missing
 // sqlite3 as "no serial from launcher.db", which blamed the launcher for a build-configuration problem on
@@ -23,10 +28,52 @@
 //   4  cannot read the default-home descriptor
 //   5  no profile serial in launcher.db (the launcher has not imported its dock yet)
 //   6  a database error while writing
+//
+// THE TWO SHORTCUT MODES (NWP-20261217-08). docs/product-decisions.md, 2026-11-22: "a pinned shortcut whose app comes
+// back later in the session returns by saving its home-screen row at sign-in (option (a)), not by a framework patch".
+// Launcher3 deletes the launcher.db row (favorites, itemType=6) of a pinned deep shortcut whose app is not installed
+// when the session lands, so roamd saves those rows first and puts them back when the app is installed later.
+//
+// save-shortcuts <launcher.db> <owners> <out>: <owners> holds one package per line; a line that is not a package name
+// ([A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+) is ignored and counted as `badowner`. At most MAX_OWNERS (4096) valid
+// lines; one more is exit 4. Every favorites row with itemType=6 whose intent's `;package=<P>;` token names a listed
+// owner (the whole token value, never a substring) is written to <out> when its container is -100 (desktop) or -101
+// (hotseat); one in a folder (container > 0) is counted as `infolder` and never written. <out> is written whole, through
+// <out>.tmp (0600) and a rename, so a failed save leaves the previous <out> in place.
+//   stdout `saved <n> infolder <f> badowner <b>`; exit 0, 2 usage, 3 cannot open the db, 4 cannot read <owners> or
+//   write <out>, 6 a db error.
+// save ISSUES NO WRITE STATEMENT: SELECTs only. It still opens READ-WRITE (never CREATE): a READ-ONLY connection
+// cannot checkpoint, so on a WAL-mode launcher.db it leaves a launcher.db-wal and -shm behind (host-measured, SQLite
+// 3.50.4), and roamd's root process creates them with a label Launcher3 cannot use. A read-write connection removes
+// them when it closes.
+//
+// The <out> line, TAB-separated, one per row, ordered by _id:
+//   <P> v1 <container> <screen> <cellX> <cellY> <spanX> <spanY> <rank> <hex title> <hex intent>
+// Both texts are lower-case hex of their UTF-8 bytes, so a TAB or a newline in a title cannot split a line; an empty
+// title is an empty field.
+//
+// put-shortcuts <launcher.db> <P> <rows>: in ONE transaction (BEGIN IMMEDIATE), inserts each line of <rows> whose
+// first field is P as an itemType=6 row with profileId = the serial the page-2 seed reads (the first container=-101
+// row) and restored=0. Lines of other owners are ignored and not counted. Not inserted, and counted: `dup` (an
+// itemType=6 row with the same intent exists), `occupied` (hotseat: a -101 row on the same screen; desktop: a -100 row
+// on the same screen whose cell rectangle overlaps; a hotseat or folder row never occupies a desktop cell),
+// `malformed` (a NUL byte in any field, a wrong field count or version, bad hex, a number out of range, a container
+// other than -100/-101, or an intent whose `;package=` token is not P). Screen, cellX, cellY and rank are
+// 0..2147483647, spanX and spanY 1..1000.
+// The checks run inside the transaction, so they see rows inserted earlier in it. Nothing to insert rolls back; any
+// insert error rolls back everything and exits 6.
+//   stdout `put <n> dup <d> occupied <o> malformed <m>`; exit 0, 2 usage, 3 cannot open the db, 4 cannot read
+//   <rows>, 5 no -101 row (no serial), 6 a db error.
+//
+// Neither mode prints a package, a title, an intent, a path or an SQLite message, on stdout or stderr: counts and
+// fixed words only.
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <unistd.h>
 #include <sqlite3.h>
 
 #define MAX_LINE 1024
@@ -46,7 +93,12 @@ static int scalar(sqlite3 *db, const char *sql, long long *out) {
     return found ? 0 : -1;
 }
 
+static int save_shortcuts(const char *dbp, const char *ownersp, const char *outp);
+static int put_shortcuts(const char *dbp, const char *pkg, const char *rowsp);
+
 int main(int argc, char **argv) {
+    if (argc == 5 && strcmp(argv[1], "save-shortcuts") == 0) return save_shortcuts(argv[2], argv[3], argv[4]);
+    if (argc == 5 && strcmp(argv[1], "put-shortcuts") == 0) return put_shortcuts(argv[2], argv[3], argv[4]);
     if (argc != 3) {
         fprintf(stderr, "usage: %s <launcher.db> <default-home>\n", argv[0]);
         return 2;
@@ -177,5 +229,369 @@ int main(int argc, char **argv) {
     printf("seeded %d\n", rows);
     if (bad) fprintf(stderr, "seed-home: %d malformed line(s) skipped\n", bad);
     sqlite3_close(db);
+    return 0;
+}
+
+// ---- the shortcut modes (NWP-20261217-08; the header says what and why) -------------------------------------------
+
+#define MAX_OWNERS 4096
+#define MAX_OWNER_LEN 255
+#define MAX_ROW_LINE (1024 * 1024)
+#define MAX_COORD 2147483647LL
+#define MAX_SPAN 1000LL
+
+// [A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+ over exactly n bytes.
+static int is_package(const char *s, size_t n) {
+    if (n == 0 || n > MAX_OWNER_LEN) return 0;
+    if (!((s[0] >= 'A' && s[0] <= 'Z') || (s[0] >= 'a' && s[0] <= 'z'))) return 0;
+    int dots = 0;
+    size_t seg = 1;   // bytes in the current segment
+    for (size_t i = 1; i < n; i++) {
+        char c = s[i];
+        if (c == '.') {
+            if (seg == 0) return 0;
+            dots++; seg = 0;
+        } else if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_') {
+            seg++;
+        } else {
+            return 0;
+        }
+    }
+    return dots > 0 && seg > 0;
+}
+
+// The value of the intent's FIRST `;package=` token, up to the next ';'. Intent.toUri() escapes a ';' inside a value,
+// so the first such token is the intent's own package. Returns 0 when there is none or it is not closed by ';'.
+static int intent_package(const char *in, size_t n, const char **pkg, size_t *plen) {
+    static const char tok[] = ";package=";
+    const size_t tl = sizeof tok - 1;
+    for (size_t i = 0; i + tl <= n; i++) {
+        if (memcmp(in + i, tok, tl) != 0) continue;
+        size_t s = i + tl, e = s;
+        while (e < n && in[e] != ';') e++;
+        if (e >= n) return 0;
+        *pkg = in + s; *plen = e - s;
+        return 1;
+    }
+    return 0;
+}
+
+static int hex_put(FILE *o, const unsigned char *b, size_t n) {
+    static const char dig[] = "0123456789abcdef";
+    for (size_t i = 0; i < n; i++) {
+        if (fputc(dig[b[i] >> 4], o) == EOF || fputc(dig[b[i] & 15], o) == EOF) return -1;
+    }
+    return 0;
+}
+
+static int save_fail(sqlite3 *db, FILE *o, const char *tmp, int rc) {
+    if (o) fclose(o);
+    if (tmp) unlink(tmp);
+    if (db) sqlite3_close(db);
+    return rc;
+}
+
+static int save_shortcuts(const char *dbp, const char *ownersp, const char *outp) {
+    sqlite3 *db = NULL;
+    if (sqlite3_open_v2(dbp, &db, SQLITE_OPEN_READWRITE, NULL) != SQLITE_OK) {
+        fprintf(stderr, "save-shortcuts: cannot open launcher.db\n");
+        if (db) sqlite3_close(db);
+        return 3;
+    }
+
+    // The owners, in a bounded table: one more valid line than MAX_OWNERS is exit 4, never a silent cut.
+    static char owners[MAX_OWNERS][MAX_OWNER_LEN + 1];
+    static size_t olen[MAX_OWNERS];
+    int nowners = 0, badowner = 0;
+    FILE *of = fopen(ownersp, "r");
+    if (!of) {
+        fprintf(stderr, "save-shortcuts: cannot read the owners\n");
+        return save_fail(db, NULL, NULL, 4);
+    }
+    char *line = NULL; size_t cap = 0; ssize_t got;
+    while ((got = getline(&line, &cap, of)) != -1) {
+        size_t n = (size_t)got;
+        if (n && line[n - 1] == '\n') n--;
+        if (!is_package(line, n)) { badowner++; continue; }
+        if (nowners == MAX_OWNERS) {
+            fprintf(stderr, "save-shortcuts: more than %d owners\n", MAX_OWNERS);
+            free(line); fclose(of);
+            return save_fail(db, NULL, NULL, 4);
+        }
+        memcpy(owners[nowners], line, n); owners[nowners][n] = '\0'; olen[nowners] = n;
+        nowners++;
+    }
+    int rerr = ferror(of);
+    free(line); fclose(of);
+    if (rerr) {
+        fprintf(stderr, "save-shortcuts: cannot read the owners\n");
+        return save_fail(db, NULL, NULL, 4);
+    }
+
+    // <out>.tmp: a stale one (a crash mid-save) is removed, then the file is created exclusively, so a link planted
+    // at that path is never followed.
+    size_t ol = strlen(outp);
+    char *tmp = malloc(ol + 5);
+    if (!tmp) return save_fail(db, NULL, NULL, 4);
+    memcpy(tmp, outp, ol); memcpy(tmp + ol, ".tmp", 5);
+    unlink(tmp);
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    FILE *o = fd >= 0 ? fdopen(fd, "w") : NULL;
+    if (!o) {
+        if (fd >= 0) { close(fd); unlink(tmp); }
+        free(tmp);
+        fprintf(stderr, "save-shortcuts: cannot write the output\n");
+        return save_fail(db, NULL, NULL, 4);
+    }
+
+    const char *sel = "SELECT container,screen,cellX,cellY,spanX,spanY,rank,title,intent FROM favorites"
+                      " WHERE itemType=6 ORDER BY _id;";
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(db, sel, -1, &st, NULL) != SQLITE_OK) {
+        fprintf(stderr, "save-shortcuts: cannot read the favorites\n");
+        int r = save_fail(db, o, tmp, 6); free(tmp); return r;
+    }
+    int saved = 0, infolder = 0, werr = 0, rc;
+    while ((rc = sqlite3_step(st)) == SQLITE_ROW) {
+        const unsigned char *intent = sqlite3_column_text(st, 8);
+        size_t ilen = (size_t)sqlite3_column_bytes(st, 8);
+        const char *pkg; size_t plen;
+        if (!intent || !intent_package((const char *)intent, ilen, &pkg, &plen)) continue;
+        int listed = 0;
+        for (int i = 0; i < nowners && !listed; i++)
+            if (olen[i] == plen && memcmp(owners[i], pkg, plen) == 0) listed = 1;
+        if (!listed) continue;
+        long long container = sqlite3_column_int64(st, 0);
+        if (container > 0) { infolder++; continue; }
+        if (container != CONTAINER_DESKTOP && container != CONTAINER_HOTSEAT) continue;
+        const unsigned char *title = sqlite3_column_text(st, 7);
+        size_t tlen = title ? (size_t)sqlite3_column_bytes(st, 7) : 0;
+        if (fprintf(o, "%.*s\tv1\t%lld\t%lld\t%lld\t%lld\t%lld\t%lld\t%lld\t", (int)plen, pkg, container,
+                    sqlite3_column_int64(st, 1), sqlite3_column_int64(st, 2), sqlite3_column_int64(st, 3),
+                    sqlite3_column_int64(st, 4), sqlite3_column_int64(st, 5), sqlite3_column_int64(st, 6)) < 0) werr = 1;
+        if (hex_put(o, title, tlen) != 0) werr = 1;
+        if (fputc('\t', o) == EOF) werr = 1;
+        if (hex_put(o, intent, ilen) != 0) werr = 1;
+        if (fputc('\n', o) == EOF) werr = 1;
+        saved++;
+    }
+    sqlite3_finalize(st);
+    if (rc != SQLITE_DONE) {
+        fprintf(stderr, "save-shortcuts: cannot read the favorites\n");
+        int r = save_fail(db, o, tmp, 6); free(tmp); return r;
+    }
+    // Close the db BEFORE the rename: the read-write close is what removes a WAL db's -wal and -shm.
+    if (sqlite3_close(db) != SQLITE_OK) {
+        fprintf(stderr, "save-shortcuts: cannot close launcher.db\n");
+        int r = save_fail(NULL, o, tmp, 6); free(tmp); return r;
+    }
+    if (fflush(o) != 0 || ferror(o)) werr = 1;
+    if (fclose(o) != 0) werr = 1;
+    if (werr || rename(tmp, outp) != 0) {
+        fprintf(stderr, "save-shortcuts: cannot write the output\n");
+        unlink(tmp); free(tmp);
+        return 4;
+    }
+    free(tmp);
+    printf("saved %d infolder %d badowner %d\n", saved, infolder, badowner);
+    return 0;
+}
+
+static int hex_val(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    return -1;
+}
+
+// Lower-case hex of n chars into out (n/2 bytes). 0 on success.
+static int hex_decode(const char *s, size_t n, unsigned char *out) {
+    if (n % 2) return -1;
+    for (size_t i = 0; i < n; i += 2) {
+        int h = hex_val(s[i]), l = hex_val(s[i + 1]);
+        if (h < 0 || l < 0) return -1;
+        out[i / 2] = (unsigned char)(h << 4 | l);
+    }
+    return 0;
+}
+
+// A decimal in [lo, hi]: digits only (a leading '-' allowed), no empty field, no trailing text, no overflow.
+static int parse_num(const char *s, long long lo, long long hi, long long *v) {
+    if (!*s) return -1;
+    const char *p = s + (*s == '-');
+    if (!*p) return -1;
+    for (const char *q = p; *q; q++) if (*q < '0' || *q > '9') return -1;
+    errno = 0;
+    char *end = NULL;
+    long long x = strtoll(s, &end, 10);
+    if (errno || !end || *end || x < lo || x > hi) return -1;
+    *v = x;
+    return 0;
+}
+
+static int has_row(sqlite3_stmt *st, int *err) {
+    int rc = sqlite3_step(st);
+    sqlite3_reset(st);
+    if (rc == SQLITE_ROW) return 1;
+    if (rc != SQLITE_DONE) *err = 1;
+    return 0;
+}
+
+static int put_fail(sqlite3 *db, sqlite3_stmt **sts, int nst, FILE *f, char *line, int rc) {
+    for (int i = 0; i < nst; i++) if (sts[i]) sqlite3_finalize(sts[i]);
+    sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+    if (f) fclose(f);
+    free(line);
+    sqlite3_close(db);
+    return rc;
+}
+
+static int put_shortcuts(const char *dbp, const char *pkg, const char *rowsp) {
+    size_t pl = strlen(pkg);
+    if (!is_package(pkg, pl)) {
+        fprintf(stderr, "put-shortcuts: the owner is not a package name\n");
+        return 2;
+    }
+    sqlite3 *db = NULL;
+    if (sqlite3_open_v2(dbp, &db, SQLITE_OPEN_READWRITE, NULL) != SQLITE_OK) {
+        fprintf(stderr, "put-shortcuts: cannot open launcher.db\n");
+        if (db) sqlite3_close(db);
+        return 3;
+    }
+    FILE *f = fopen(rowsp, "r");
+    if (!f) {
+        fprintf(stderr, "put-shortcuts: cannot read the rows\n");
+        sqlite3_close(db);
+        return 4;
+    }
+    // IMMEDIATE: the write lock is taken before the checks, so no other writer can fill a cell between a check and
+    // the insert it allows.
+    if (sqlite3_exec(db, "BEGIN IMMEDIATE", NULL, NULL, NULL) != SQLITE_OK) {
+        fprintf(stderr, "put-shortcuts: cannot begin\n");
+        fclose(f); sqlite3_close(db);
+        return 6;
+    }
+
+    enum { S_SERIAL, S_DUP, S_HOT, S_DESK, S_INS, S_N };
+    static const char *const sql[S_N] = {
+        "SELECT profileId FROM favorites WHERE container=-101 LIMIT 1;",
+        "SELECT 1 FROM favorites WHERE itemType=6 AND intent=?1 LIMIT 1;",
+        "SELECT 1 FROM favorites WHERE container=-101 AND screen=?1 LIMIT 1;",
+        "SELECT 1 FROM favorites WHERE container=-100 AND screen=?1"
+        " AND cellX < ?2 + ?4 AND ?2 < cellX + coalesce(spanX,1)"
+        " AND cellY < ?3 + ?5 AND ?3 < cellY + coalesce(spanY,1) LIMIT 1;",
+        "INSERT INTO favorites (title,intent,container,screen,cellX,cellY,spanX,spanY,rank,itemType,profileId,restored)"
+        " VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,6,?10,0);",
+    };
+    sqlite3_stmt *sts[S_N] = {0};
+    char *line = NULL;
+    for (int i = 0; i < S_N; i++) {
+        if (sqlite3_prepare_v2(db, sql[i], -1, &sts[i], NULL) != SQLITE_OK) {
+            fprintf(stderr, "put-shortcuts: cannot prepare\n");
+            return put_fail(db, sts, S_N, f, line, 6);
+        }
+    }
+
+    // The serial, as the page-2 seed reads it. No -101 row is exit 5; a failed query is exit 6.
+    long long serial = 0;
+    int rc = sqlite3_step(sts[S_SERIAL]);
+    if (rc == SQLITE_DONE) {
+        fprintf(stderr, "put-shortcuts: no profile serial (launcher has not imported its dock yet)\n");
+        return put_fail(db, sts, S_N, f, line, 5);
+    }
+    if (rc != SQLITE_ROW) {
+        fprintf(stderr, "put-shortcuts: cannot read the serial\n");
+        return put_fail(db, sts, S_N, f, line, 6);
+    }
+    serial = sqlite3_column_int64(sts[S_SERIAL], 0);
+    sqlite3_reset(sts[S_SERIAL]);
+
+    int nput = 0, dup = 0, occ = 0, malformed = 0, dberr = 0;
+    size_t cap = 0; ssize_t got;
+    unsigned char *title = NULL, *intent = NULL;
+    while ((got = getline(&line, &cap, f)) != -1) {
+        size_t n = (size_t)got;
+        if (n && line[n - 1] == '\n') line[--n] = '\0';
+        // Split on TAB, keeping empty fields; one past eleven so a twelfth is SEEN.
+        // Each field's length is its BYTE length (to the next TAB or the line end), never strlen: an embedded NUL
+        // would otherwise hide the bytes after it from the version, number and hex checks.
+        char *fld[12]; size_t fl[12]; int nf = 0;
+        char *s = line;
+        for (;;) {
+            if (nf == 12) break;
+            char *t = memchr(s, '\t', (size_t)(line + n - s));
+            fld[nf] = s;
+            fl[nf++] = (size_t)((t ? t : line + n) - s);
+            if (!t) break;
+            *t = '\0'; s = t + 1;
+        }
+        if (fl[0] != pl || memcmp(fld[0], pkg, pl) != 0) continue;   // another owner's line (pkg holds no NUL)
+        int hasnul = 0;
+        for (int i = 0; i < nf && !hasnul; i++) if (memchr(fld[i], '\0', fl[i])) hasnul = 1;
+        if (hasnul || n > MAX_ROW_LINE || nf != 11 || strcmp(fld[1], "v1") != 0) { malformed++; continue; }
+        long long v[7];
+        static const long long lo[7] = {-101, 0, 0, 0, 1, 1, 0};
+        static const long long hi[7] = {-100, MAX_COORD, MAX_COORD, MAX_COORD, MAX_SPAN, MAX_SPAN, MAX_COORD};
+        int bad = 0;
+        for (int i = 0; i < 7 && !bad; i++) if (parse_num(fld[2 + i], lo[i], hi[i], &v[i]) != 0) bad = 1;
+        if (bad) { malformed++; continue; }
+        size_t thl = fl[9], ihl = fl[10];
+        free(title); free(intent);
+        title = malloc(thl / 2 + 1); intent = malloc(ihl / 2 + 1);
+        if (!title || !intent) { dberr = 1; break; }
+        if (ihl == 0 || hex_decode(fld[9], thl, title) != 0 || hex_decode(fld[10], ihl, intent) != 0) {
+            malformed++; continue;
+        }
+        const char *ip; size_t ipl;
+        if (!intent_package((const char *)intent, ihl / 2, &ip, &ipl) || ipl != pl || memcmp(ip, pkg, pl) != 0) {
+            malformed++; continue;
+        }
+
+        sqlite3_bind_text(sts[S_DUP], 1, (const char *)intent, (int)(ihl / 2), SQLITE_TRANSIENT);
+        int isdup = has_row(sts[S_DUP], &dberr);
+        if (dberr) break;
+        if (isdup) { dup++; continue; }
+
+        int taken;
+        if (v[0] == CONTAINER_HOTSEAT) {
+            sqlite3_bind_int64(sts[S_HOT], 1, v[1]);
+            taken = has_row(sts[S_HOT], &dberr);
+        } else {
+            for (int i = 0; i < 5; i++) sqlite3_bind_int64(sts[S_DESK], i + 1, v[1 + i]);
+            taken = has_row(sts[S_DESK], &dberr);
+        }
+        if (dberr) break;
+        if (taken) { occ++; continue; }
+
+        sqlite3_stmt *ins = sts[S_INS];
+        sqlite3_bind_text(ins, 1, (const char *)title, (int)(thl / 2), SQLITE_TRANSIENT);
+        sqlite3_bind_text(ins, 2, (const char *)intent, (int)(ihl / 2), SQLITE_TRANSIENT);
+        for (int i = 0; i < 7; i++) sqlite3_bind_int64(ins, 3 + i, v[i]);
+        sqlite3_bind_int64(ins, 10, serial);
+        rc = sqlite3_step(ins);
+        sqlite3_reset(ins);
+        if (rc != SQLITE_DONE) { dberr = 1; break; }
+        nput++;
+    }
+    free(title); free(intent);
+    if (dberr) {
+        fprintf(stderr, "put-shortcuts: a database error, nothing inserted\n");
+        return put_fail(db, sts, S_N, f, line, 6);
+    }
+    if (ferror(f)) {
+        fprintf(stderr, "put-shortcuts: cannot read the rows, nothing inserted\n");
+        return put_fail(db, sts, S_N, f, line, 4);
+    }
+    for (int i = 0; i < S_N; i++) sqlite3_finalize(sts[i]);
+    fclose(f); free(line);
+    if (nput == 0) {
+        sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+    } else if (sqlite3_exec(db, "COMMIT", NULL, NULL, NULL) != SQLITE_OK) {
+        fprintf(stderr, "put-shortcuts: commit failed, nothing inserted\n");
+        sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+        sqlite3_close(db);
+        return 6;
+    }
+    sqlite3_close(db);
+    printf("put %d dup %d occupied %d malformed %d\n", nput, dup, occ, malformed);
     return 0;
 }

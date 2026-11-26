@@ -1,0 +1,85 @@
+#!/usr/bin/env bash
+# test-relay-pair.sh [--mutate] -- runs relay_pair_test.go (NWP-20261214-02): call relay R2, the pairing half. The
+# profile's relay keypair and per-SIM switch sealed in the vault, phone A's record in relay-pairs (trusted only when it
+# reads back), the session verbs RELAY-PAIR, RELAY-OFF and RELAY-STATUS, and the record deleted with the binding.
+# --mutate re-runs it against a COPY of core/agent under a temp root, relay_pair.go, bindings.go and main.go broken in
+# turn; the checked-out tree is never touched. Each mutant must be CONVICTED by a `--- FAIL` that names its assertion;
+# one that fails to apply, or fails to compile, counts as a failure. The control mutant (a comment) must SURVIVE.
+set -uo pipefail
+cd "$(dirname "$0")"
+. ./suite-report.sh
+W=$(mktemp -d) || exit 2
+trap 'rm -rf "$W"' EXIT
+mkdir -p "$W/gotmp" "$W/tmp"
+export GOTMPDIR="$W/gotmp" TMPDIR="$W/tmp"
+RUN=(go test -count=1 -run '^TestRelayPair' .)
+
+out=$("${RUN[@]}" 2>&1); rc=$?
+report_plain_run "$rc" "$out" || exit 1
+[ "${1:-}" = --mutate ] || exit 0
+
+cp -a . "$W/agent"
+fails=0
+# mut <label> <file in the copy> <python-regex pattern> <replacement> <the assertion text that must convict it>
+# An empty assertion text marks the control: it must compile and pass.
+mut() {
+  local res f
+  for f in relay_pair.go bindings.go main.go; do cp -f "$f" "$W/agent/$f"; done
+  python3 - "$W/agent/$2" "$3" "$4" <<'PY' || { echo "  INERT     $1 -- the mutation did not apply"; fails=$((fails+1)); return; }
+import re,sys
+p,pat,rep=sys.argv[1:4]
+s=open(p).read()
+n,c=re.subn(pat,rep,s,count=1,flags=re.S)
+if c!=1 or n==s: sys.exit(1)
+open(p,'w').write(n)
+PY
+  res=$(cd "$W/agent" && "${RUN[@]}" 2>&1)
+  if [[ "$res" == *'build failed'* || "$res" == *'[setup failed]'* ]]; then
+    echo "  BROKEN    $1 -- did not compile"; fails=$((fails+1))
+  elif [ -z "$5" ]; then
+    if [[ "$res" == *'--- FAIL'* ]]; then echo "  CONVICTED $1 -- the control must survive"; fails=$((fails+1))
+    else echo "  survived  $1 (control)"; fi
+  elif [[ "$res" == *'--- FAIL'* && "$res" == *"$5"* ]]; then echo "  convicted $1 -- $5"
+  elif [[ "$res" == *'--- FAIL'* ]]; then echo "  WRONG     $1 -- failed, but not on: $5"; fails=$((fails+1))
+  else echo "  SURVIVED  $1"; fails=$((fails+1)); fi
+}
+mut "M1 the read-back compare skipped" relay_pair.go 'if serializeRelayPair\(p\) != line \{' 'if false {' \
+  'P3 a non-canonical field: read as 1 trusted'
+mut "M2 the device key-pair check skipped" relay_pair.go 'if !relayKeyPairMatches\(dpriv, dpub\) \{' 'if false {' \
+  'P3 a mismatched dev pub: read as 1 trusted'
+mut "M3 relayPairFor without the binding check" relay_pair.go 'if !relayBacked\(p, readBindingsState\(\)\.lines\) \{' 'if false {' \
+  'P3: relayPairFor trusted a record no bindings line backs'
+mut "M4 removeBindingOwner keeps the record" bindings.go '\n\trelayPairsOnUnbind\(iccid, profileRef\)[^\n]*' '' \
+  'P2: Unbind all left the SIM'
+mut "M5 removeBindingOwnerEverywhere keeps the record" bindings.go '\n\trelayPairsOnProfileGone\(profileRef\)[^\n]*' '' \
+  "P2: a deleted profile's relay record survived"
+mut "M6 renameBindingOwnerEverywhereLocked does not re-key" bindings.go '\n\trelayPairsOnRename\(oldRef, newRef\)[^\n]*' '' \
+  'P2: a rename did not re-key'
+mut "M7 RELAY-OFF keeps the sims entry" relay_pair.go 'rs\.Sims = append\(rs\.Sims\[:i\], rs\.Sims\[i\+1:\]\.\.\.\)' '_ = i' \
+  "P4: RELAY-OFF kept the SIM's vault entry"
+mut "M8 RELAY-OFF keeps the record" relay_pair.go 'if had \{\n(\t+)if derr := dropRelayPairs\("off"' 'if false {\n\1if derr := dropRelayPairs("off"' \
+  "P4: RELAY-OFF kept this phone's record"
+mut "M9 the owner check skipped" relay_pair.go '(func ownedBinding.*?)if o\.ProfileRef == ref \{' '\1if o.ProfileRef == ref || true {' \
+  'P5: RELAY-PAIR of a SIM this profile does not own'
+mut "M10 sessionCaller skipped" relay_pair.go 'if !sessionCaller\(conn, uid\) \{' 'if false {' \
+  'from another user'
+mut "M11 no removal on a refused publish" relay_pair.go 'if wrote \{' 'if wrote && false {' \
+  'P5: a refused publish left the record'
+mut "M12 carryForward without Relay" main.go '\n\tnv\.Relay = old\.Relay[^\n]*' '' \
+  'P6: carryForward dropped Relay'
+mut "M13 relay-pairs written 0644" relay_pair.go 'os\.O_TRUNC, 0o600\)' 'os.O_TRUNC, 0o644)' \
+  'P1: relay-pairs mode 644'
+mut "M14 the post-write read-back skipped" relay_pair.go 'if bad != 0 \|\| !relayPairsEqual\(got, ps\) \{' 'if (bad != 0 || !relayPairsEqual(got, ps)) && false {' \
+  'P3: a rename that did not read back was accepted'
+mut "M15 RELAY-OFF reads an unreadable relay-pairs as no record" relay_pair.go '(func hasRelayPair.*?)return false, err' '\1return false, nil' \
+  'P4: RELAY-OFF over an unreadable relay-pairs, no vault entry'
+mut "M16 the last removal skips the directory sync" relay_pair.go '(// Synced when the file is already gone too[^\n]*\n\t+)if err := relayPairsDirSync\(dir\)' '\1if err := error(nil)' \
+  'P4: RELAY-OFF removed the last record and did not sync the directory'
+mut "M17 a failed directory sync of the last removal is ignored" relay_pair.go '(// Synced when the file is already gone too[^\n]*\n\t+)if err := relayPairsDirSync\(dir\); err != nil' '\1if err := relayPairsDirSync(dir); err != nil && false' \
+  'P4: the last record'"'"'s removal reported success although the directory sync failed'
+mut "M18 RELAY-STATUS drops the label field (NWP-20261217-11)" relay_pair.go 'sb\.WriteString\(b\.ICCID \+ " " \+ state \+ " " \+ label \+ "\\n"\)' 'sb.WriteString(b.ICCID + " " + state + "\\n"); _ = label' \
+  'P7: RELAY-STATUS label field'
+mut "M19 an empty label is not written as - (NWP-20261217-11)" relay_pair.go 'label := "-"' 'label := ""' \
+  'P7: RELAY-STATUS label field'
+mut "C1 control: a comment changed" relay_pair.go '// newRelayDeviceKey mints' '// newRelayDeviceKey makes' ''
+[ "$fails" -eq 0 ] && echo "== all mutations convicted, the control survived" || { echo "== $fails mutation(s) not as required"; exit 1; }

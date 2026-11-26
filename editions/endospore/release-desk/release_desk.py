@@ -32,6 +32,15 @@ signature placement waits for the signature placement before it (up to SIG_QUEUE
 page sends a drop's files one after another. A signature that arrives while a preflight, a verify or a signing session
 runs is still answered 409 "busy" at once.
 
+Stage 6, §9.5 slice 5 (NWP-20261217-30): after a Verify in which every device passes, the Desk writes the release's
+SBOM with ci/gen-sbom.py, still under CHILD_LOCK. It reads the version and source commit out of each signed
+target-files zip, requires the ENDOSPORE_REPO checkout at that commit and unmodified, and never rewrites an SBOM that
+is already there (README "Verify writes the SBOM").
+
+Public checks (NWP-20261217-29, docs/release-desk.md §9.4 check 6): per device with a placed .sig, the release page runs
+runbook §7's four fetches against NOWHERE_DESK_INSTALLER_BASE and compares the edge's manifest and .sig byte for byte
+with the bytes the Desk handed out and placed. No redirect is followed and no edge body is kept.
+
 Stdlib only. Pinned by test_release_desk.py (--mutate).
 """
 
@@ -54,8 +63,11 @@ import tempfile
 import termios
 import threading
 import time
+import urllib.error
+import urllib.request
+import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlsplit
+from urllib.parse import urljoin, urlsplit
 
 PORT = 8770
 IDLE = 900
@@ -107,6 +119,23 @@ CHECK_WORDS = {
 }
 UNREADABLE = "The preflight's output could not be read."
 
+# The SBOM step of Verify (docs/release-desk.md §9.2 step 3, §9.4 check 9, NWP-20261217-30). Each refusal is one of
+# these fixed reasons, or gen-sbom's own first REFUSED line.
+SBOM_REASONS = {
+    "artifact": "artifact unreadable",
+    "versions": "versions differ",
+    "version": "version not X.Y.Z",
+    "commits": "source commits differ",
+    "head": "checkout not at the source commit",
+    "modified": "checkout modified",
+    "timeout": "gen-sbom ran past its time limit",
+    "no start": "gen-sbom did not start",
+    "no file": "gen-sbom wrote no file",
+}
+SBOM_VERSION_RE = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+")   # gen-sbom.py's own --version rule
+SOURCE_COMMIT_RE = re.compile(r"[0-9a-f]{40}")
+GIT_TIMEOUT = 60
+
 CHILD_LOCK = threading.Lock()   # ONE child at a time across the Desk (§4.2)
 SIG_LOCK = threading.Lock()     # signature placements queue behind each other on this, then take CHILD_LOCK
 SIG_QUEUE_WAIT = 600            # seconds: five signatures, each an agent check bounded by AGENT_TIMEOUT plus a
@@ -139,6 +168,16 @@ DESK_WORDS = {
     "busy": "The Desk is busy with another task. Try again later.",
     "this device has not failed": "This device has not failed.",
     "use Retry this device": "A device is already signed. Use Retry this device for each failed device.",
+    # the public checks, NWP-20261217-29
+    "public heading": "Public checks",
+    "public run": "Run the public checks",
+    "public after sig": "after its signature is placed",
+    "no installer base": "The installer address is not set. Ask the maintainer to set NOWHERE_DESK_INSTALLER_BASE.",
+    "no signature placed": "Place this device's signature first.",
+    "public a": "The public manifest names this build.",
+    "public b": "The public manifest signature is there.",
+    "public c": "The public image has the size the signed manifest pins.",
+    "public d": "The public manifest and signature are the exact files the Desk gave out and placed.",
 }
 
 
@@ -182,6 +221,39 @@ def repo():
 
 def agent_path():
     return os.environ.get("NOWHERE_AGENT") or "/tmp/agent_host"
+
+
+def maintainer_login():
+    """The maintainer's Tailscale login, from NOWHERE_DESK_MAINTAINER in the Desk's env file (docs/release-desk.md
+    §9.3, §9.6 Q2). None when it is unset, empty or not a login. Read on every call: an env edit takes effect at the
+    Desk's restart, and a test can set it."""
+    v = (os.environ.get("NOWHERE_DESK_MAINTAINER") or "").strip()
+    return v if LOGIN_RE.fullmatch(v) else None
+
+
+def is_maintainer(login):
+    """True only when the maintainer is named and login is that login EXACTLY: no case folding, no prefix, no domain
+    match. The gate refuses the maintainer's acts with it, and the forms of those acts hide themselves with it."""
+    m = maintainer_login()
+    return m is not None and login == m
+
+
+# The maintainer's acts (docs/release-desk.md §9.2): step 1 opens a release, step 6 records the canary pass. The gate
+# answers 403 to every other login on these, and to every login while NOWHERE_DESK_MAINTAINER is unset, before any
+# handler reads the body. A maintainer-only handler is added ONLY behind a row of this table.
+MAINTAINER_ROUTES = (
+    ("POST", r"/api/open"),
+    ("POST", r"/api/release/([0-9]{10})/canary-pass"),
+)
+
+
+def maintainer_route(method, path):
+    """-> (True, the build number or None) when method and path are a maintainer act, else (False, None)."""
+    for meth, pattern in MAINTAINER_ROUTES:
+        m = re.fullmatch(pattern, path)
+        if meth == method and m:
+            return True, (m.group(1) if m.groups() else None)
+    return False, None
 
 
 def rel_dir(bn, dev):
@@ -401,9 +473,99 @@ def verify(login, rec):
     out, err = sub("results", bn, "verify.stdout"), sub("results", bn, "verify.stderr")
     rc = run_child(argv, env, out, err)
     res = {"devices": parse_verify(rc, read_text(out), devs), "rc": rc, "utc": utc_now(), "login": login}
-    write_atomic(sub("results", bn, "verify.json"), json.dumps(res).encode("utf-8"))
     log_action(login, "verify", bn, "-", " ".join("%s:%s" % kv for kv in sorted(res["devices"].items())))
+    res["sbom"] = sbom(login, rec, res["devices"])
+    write_atomic(sub("results", bn, "verify.json"), json.dumps(res).encode("utf-8"))
     return res
+
+
+# ---- the SBOM (§9.2 step 3, §9.4 check 9) ----------------------------------------------------------------------------
+
+def sbom_path(bn, version):
+    return os.path.join(tree(), "releases", bn, "nowhere-phone-%s-%s.spdx.json" % (version, bn))
+
+
+def read_artifact(bn, dev):
+    """-> (version, source commit), each stripped, from the device's SIGNED target-files zip."""
+    with zipfile.ZipFile(os.path.join(rel_dir(bn, dev), "%s-target_files.zip" % dev)) as z:
+        return (z.read("SYSTEM/etc/nowhere-ota-version").decode("utf-8").strip(),
+                z.read("SYSTEM/etc/nowhere/source-commit").decode("utf-8").strip())
+
+
+def git_out(*args):
+    """`git -C <repo> args`, bounded. -> its stdout, or None when it did not run or exited non-zero."""
+    try:
+        p = subprocess.run(["git", "-C", repo()] + list(args), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                           stderr=subprocess.DEVNULL, env=child_env(), timeout=GIT_TIMEOUT)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return p.stdout.decode("utf-8", "replace") if p.returncode == 0 else None
+
+
+def first_refused(path):
+    for ln in read_text(path).splitlines():
+        if ln.startswith("gen-sbom: REFUSED"):
+            return ln.strip()
+    return ""
+
+
+def sbom(login, rec, devices):
+    """Verify's SBOM step, under the CHILD_LOCK the handler holds. -> {result, file, reason}; logged, never its
+    output. The output of an earlier attempt is removed first, so Details never shows an old refusal."""
+    bn = rec["bn"]
+    out, err = sub("results", bn, "sbom.stdout"), sub("results", bn, "sbom.stderr")
+    for p in (out, err):
+        try:
+            os.unlink(p)
+        except FileNotFoundError:
+            pass
+    res = sbom_step(rec, devices, out, err)
+    log_action(login, "sbom", bn, "-", res["result"])
+    return res
+
+
+def sbom_step(rec, devices, out, err):
+    bn, devs = rec["bn"], release_devices(rec)
+
+    def no(why):
+        return {"result": "not written", "file": "", "reason": SBOM_REASONS.get(why, why)}
+
+    if not devs or any(devices.get(d) != "pass" for d in devs):
+        return {"result": "skipped", "file": "", "reason": ""}
+    arts = []
+    for d in devs:
+        try:
+            arts.append(read_artifact(bn, d))
+        except (OSError, KeyError, ValueError, EOFError, RuntimeError, zipfile.BadZipFile):
+            return no("artifact")
+    version, src = arts[0]
+    if len(set(v for v, _ in arts)) != 1:
+        return no("versions")
+    if not SBOM_VERSION_RE.fullmatch(version):
+        return no("version")
+    if len(set(c for _, c in arts)) != 1 or not SOURCE_COMMIT_RE.fullmatch(src):
+        return no("commits")
+    # runbook §3's "from a checkout at the verified commit", made a check
+    head = (git_out("rev-parse", "HEAD") or "").strip()
+    if head != src:
+        return no("head")
+    if not head.startswith(rec["commit"]):
+        return no("head")
+    status = git_out("status", "--porcelain", "--untracked-files=no")
+    if status is None or status.strip():
+        return no("modified")
+    path = sbom_path(bn, version)
+    if os.path.exists(path):   # never rewritten: the file records `created`
+        return {"result": "already written", "file": os.path.basename(path), "reason": ""}
+    argv = ["python3", "-I", os.path.join(repo(), "ci/gen-sbom.py"), "--repo", repo(), "--version", version,
+            "--build", bn, "--created", utc_now(), "-o", path]
+    try:
+        rc = run_child(argv, child_env(), out, err)
+    except OSError:
+        return no("no start")
+    if rc == 0 and os.path.isfile(path):
+        return {"result": "written", "file": os.path.basename(path), "reason": ""}
+    return no(first_refused(err) or ("timeout" if rc == -9 else "no file"))
 
 
 # ---- signing (§4.3 item 3) -------------------------------------------------------------------------------------------
@@ -899,6 +1061,218 @@ def done(login, bn, dev, status, result):
     return status, {"result": result}
 
 
+# ---- public checks (runbook §7; docs/release-desk.md §9.4 check 6, §9.5 slice 11; NWP-20261217-29) ----------------
+#
+# The four fetches of runbook §7, made by the Desk from the build host against the public installer edge, per device
+# with a placed .sig. The edge's manifest and .sig are compared byte for byte with the files on disk and with the hash
+# of the bytes the Desk handed out, so the chain from §5.4 to the edge is closed by one program. Nothing here sends a
+# cache-busting query: the check is what the edge serves. A remote body never reaches a reply, a file or the log.
+
+INSTALLER_BASE_RE = re.compile(r"https://[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*")
+IMAGE_PATH_RE = re.compile(r"[A-Za-z0-9._/-]+")
+FETCH_TIMEOUT = 30
+SIG_MAX = 4096
+REDIRECT_URL_MAX = 512
+PUBLIC_IDS = ("a", "b", "c", "d")
+
+
+def installer_base():
+    """NOWHERE_DESK_INSTALLER_BASE, exactly https://<lowercase host>: no path, query, fragment, port or userinfo,
+    no space and no trailing slash. -> the base, or None (unset or anything else)."""
+    v = os.environ.get("NOWHERE_DESK_INSTALLER_BASE")
+    if v is None or not INSTALLER_BASE_RE.fullmatch(v):
+        return None
+    return v
+
+
+def image_path_ok(dev, path):
+    prefix = "/install/endospore/%s/" % dev
+    return (isinstance(path, str) and len(path) > len(prefix) and path.startswith(prefix)
+            and IMAGE_PATH_RE.fullmatch(path) is not None and ".." not in path and "//" not in path
+            and "?" not in path and "#" not in path and ":" not in path)
+
+
+def public_urls(base, dev, manifest):
+    """Pure. -> (manifest URL, .sig URL, image URL or None). `manifest` is the SIGNED manifest on disk, parsed; the
+    image URL is base + its images[0].url, and None unless that path is under /install/endospore/<dev>/ with no
+    "..", "//", "?", "#" or scheme in it."""
+    man = "%s/install/endospore/%s/manifest.json" % (base, dev)
+    try:
+        path = manifest["images"][0]["url"]
+    except (KeyError, IndexError, TypeError):
+        path = None
+    return man, man + ".sig", (base + path if image_path_ok(dev, path) else None)
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Refuse every redirect: urllib then raises the 3xx as an HTTPError and never requests the Location."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def fetch(method, url, cap):
+    """The one network call of the public checks; tests replace it. -> (status, headers with lowercase names, body of
+    at most `cap` bytes). A 3xx is returned as itself, never followed. Raises OSError (URLError, a timeout) or
+    http.client.HTTPException when there is no answer."""
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+    req = urllib.request.Request(url, method=method, headers={"User-Agent": "nowhere-release-desk"})
+    try:
+        r = opener.open(req, timeout=FETCH_TIMEOUT)
+    except urllib.error.HTTPError as e:
+        r = e
+    try:
+        status = r.code
+        headers = dict((k.lower(), v) for k, v in (r.headers.items() if r.headers is not None else ()))
+        body = b""
+        if method != "HEAD" and cap > 0 and r.fp is not None:
+            body = r.read(cap) or b""
+        return status, headers, body[:cap]
+    finally:
+        r.close()
+
+
+def public_get(method, url, cap):
+    """fetch() judged for HTTP 200. -> (body or None, headers, failure (reason, url) or None). A GET reads one byte
+    past `cap`, so a body longer than its cap fails here: a capped prefix is never compared as if it were the body."""
+    try:
+        status, headers, body = fetch(method, url, cap + 1 if cap > 0 else 0)
+    except Exception:  # noqa: BLE001 -- any failure to get an answer is one fixed reason; no exception text is kept
+        return None, {}, ("no answer", url)
+    if 300 <= status < 400:
+        loc = str(headers.get("location", ""))[:REDIRECT_URL_MAX]
+        return None, headers, ("redirect refused", "%s -> %s" % (url, urljoin(url, loc)))
+    if status != 200:
+        return None, headers, ("not HTTP 200", url)
+    if len(body) > cap:
+        return None, headers, ("edge body is over its cap", url)
+    return body, headers, None
+
+
+def check(cid, failure=None):
+    if failure is None:
+        return {"id": cid, "ok": True, "reason": "ok", "url": ""}
+    return {"id": cid, "ok": False, "reason": failure[0], "url": failure[1]}
+
+
+def read_bytes(path, cap):
+    try:
+        with open(path, "rb") as f:
+            return f.read(cap + 1)
+    except OSError:
+        return None
+
+
+def run_public_checks(bn, dev, base):
+    """The four checks for one device, each judged on its own. -> [check a, b, c, d]. The caller holds CHILD_LOCK."""
+    disk_man = read_manifest(bn, dev)
+    disk_sig = read_bytes(sig_path(bn, dev), SIG_MAX)
+    want = read_text(os.path.join(state_dir(), "handouts", bn, dev)).strip()
+    try:
+        signed = json.loads(disk_man.decode("utf-8"))
+    except (AttributeError, ValueError):
+        signed = None
+    man_url, sig_url, img_url = public_urls(base, dev, signed)
+
+    # a. GET manifest.json: 200, and its "build" is this release.
+    em_body, em_headers, fail = public_get("GET", man_url, MANIFEST_MAX)
+    if fail is None:
+        try:
+            em = json.loads(em_body.decode("utf-8"))
+        except ValueError:
+            em = None
+        if not isinstance(em, dict) or em.get("build") != bn:
+            fail = ("build is not this release", man_url)
+    a = check("a", fail)
+
+    # b. GET manifest.json.sig: 200.
+    es_body, es_headers, fail = public_get("GET", sig_url, SIG_MAX)
+    b = check("b", fail)
+
+    # c. HEAD the SIGNED manifest's image URL: 200, Content-Length == the SIGNED images[0].size. The edge manifest
+    # is never read here.
+    try:
+        size = signed["images"][0]["size"]
+        if type(size) is not int or size < 0:
+            size = None
+    except (KeyError, IndexError, TypeError):
+        size = None
+    if size is None:
+        c = check("c", ("signed manifest unreadable", ""))
+    elif img_url is None:
+        raw = signed["images"][0].get("url")
+        c = check("c", ("image URL not on the installer path", (base + raw)[:REDIRECT_URL_MAX]
+                        if isinstance(raw, str) else ""))
+    else:
+        _, ih, fail = public_get("HEAD", img_url, 0)
+        if fail is None:
+            try:
+                clen = int(ih.get("content-length", ""))
+            except ValueError:
+                clen = None
+            if clen != size:
+                fail = ("Content-Length is not the signed size", img_url)
+        c = check("c", fail)
+
+    # d. The edge's bytes are the Desk's bytes: the manifest equals the one on disk and its sha256 is the handout
+    # record; the .sig equals the placed file. Byte for byte, nothing stripped.
+    fail = None
+    if em_body is None:
+        fail = ("edge manifest not fetched", man_url)
+    elif disk_man is None:
+        fail = ("manifest on disk unreadable", man_url)
+    elif em_headers.get("content-length") not in (None, str(len(em_body))):
+        fail = ("edge manifest is not the manifest on disk", man_url)
+    elif em_body != disk_man:
+        fail = ("edge manifest is not the manifest on disk", man_url)
+    elif not want:
+        fail = ("manifest was never handed out", man_url)
+    elif hashlib.sha256(em_body).hexdigest() != want:
+        fail = ("edge manifest is not the manifest handed out", man_url)
+    elif es_body is None:
+        fail = ("edge signature not fetched", sig_url)
+    elif disk_sig is None or len(disk_sig) > SIG_MAX:
+        fail = ("placed signature unreadable", sig_url)
+    elif es_body != disk_sig:
+        fail = ("edge signature is not the placed signature", sig_url)
+    d = check("d", fail)
+    return [a, b, c, d]
+
+
+def sig_placed(bn, dev):
+    return os.path.isfile(sig_path(bn, dev))
+
+
+def public_check(login, bn, dev):
+    """POST /api/release/<BN>/public/<dev>. -> (http status, reply). The reply and the result file hold only the four
+    check lines; the log holds pass or fail and the failed ids."""
+    rec = load_release(bn)
+    if rec is None or dev not in release_devices(rec):
+        return 404, {"error": "unknown release or device"}
+    base = installer_base()
+    if base is None:
+        log_action(login, "public", bn, dev, "refused: no installer base")
+        return 409, {"error": "no installer base"}
+    if not sig_placed(bn, dev):
+        log_action(login, "public", bn, dev, "refused: no signature placed")
+        return 409, {"error": "no signature placed"}
+    if not CHILD_LOCK.acquire(blocking=False):
+        log_action(login, "public", bn, dev, "busy")
+        return 409, {"error": "busy"}
+    try:
+        if not sig_placed(bn, dev):
+            log_action(login, "public", bn, dev, "refused: no signature placed")
+            return 409, {"error": "no signature placed"}
+        checks = run_public_checks(bn, dev, base)
+        res = {"utc": utc_now(), "login": login, "checks": checks}
+        write_atomic(sub("results", bn, "public-%s.json" % dev), (json.dumps(res, indent=1) + "\n").encode("utf-8"))
+        failed = [x["id"] for x in checks if not x["ok"]]
+        log_action(login, "public", bn, dev, "fail " + ",".join(failed) if failed else "pass")
+        return 200, res
+    finally:
+        CHILD_LOCK.release()
+
+
 # ---- pages -----------------------------------------------------------------------------------------------------------
 
 STYLE = """body{font:15px/1.4 system-ui,sans-serif;margin:2em;max-width:60em;color:#222}
@@ -910,7 +1284,8 @@ button{font-size:1em;padding:.3em .8em}"""
 SCRIPT = """function run(u){var b=document.querySelectorAll('button');for(var i=0;i<b.length;i++)b[i].disabled=true;
 document.getElementById('msg').textContent='Running. This can take some minutes.';
 fetch(u,{method:'POST'}).then(function(r){return r.json().then(function(j){
-if(r.status==409){document.getElementById('msg').textContent='The Desk is busy with another check. Try again later.';
+if(r.status==409){document.getElementById('msg').textContent=j.error=='busy'?
+'The Desk is busy with another check. Try again later.':(W[j.error]||j.error);
 for(var i=0;i<b.length;i++)b[i].disabled=false;}else{location.reload();}});});}
 var dz=document.getElementById('drop');
 if(dz){dz.addEventListener('dragover',function(e){e.preventDefault();});
@@ -990,6 +1365,37 @@ def sign_section(rec, private):
     return "".join(b)
 
 
+def public_section(rec):
+    """Runbook §7's four checks per device, after Manifests. A device without a placed .sig waits for it."""
+    bn = rec["bn"]
+    e = html.escape
+    b = ["<h2>%s</h2>" % e(DESK_WORDS["public heading"])]
+    if installer_base() is None:
+        b.append("<p class=fail>%s</p>" % e(DESK_WORDS["no installer base"]))
+    b.append("<table>")
+    for dev in release_devices(rec):
+        if not sig_placed(bn, dev):
+            b.append("<tr><td>%s</td><td class=small>%s</td></tr>" % (e(dev), e(DESK_WORDS["public after sig"])))
+            continue
+        b.append("<tr><td>%s</td><td><button onclick=\"run('/api/release/%s/public/%s')\">%s</button></td></tr>" % (
+            e(dev), bn, dev, e(DESK_WORDS["public run"])))
+        last = read_json(os.path.join(state_dir(), "results", bn, "public-%s.json" % dev))
+        if not isinstance(last, dict) or not isinstance(last.get("checks"), list):
+            continue
+        b.append("<tr><td></td><td class=small>Last run %s</td></tr>" % e(str(last.get("utc", ""))))
+        for x in last["checks"]:
+            if not isinstance(x, dict):
+                continue
+            ok = x.get("ok") is True
+            words = DESK_WORDS.get("public " + str(x.get("id")), str(x.get("id")))
+            more = "" if ok else " %s <span class=small>%s</span>" % (e(str(x.get("reason", ""))),
+                                                                     e(str(x.get("url", ""))))
+            b.append("<tr class=%s><td>%s</td><td>%s%s</td></tr>" % (
+                "ok" if ok else "fail", "&#10003;" if ok else "&#10007;", e(words), more))
+    b.append("</table>")
+    return "".join(b)
+
+
 def release_page(rec, private):
     bn = rec["bn"]
     e = html.escape
@@ -1021,6 +1427,16 @@ def release_page(rec, private):
         b.append("<p>Last run %s: %s <a href=\"/release/%s/details/verify\">Details</a></p>" % (
             e(vf.get("utc", "")), " ".join("%s <span class=%s>%s</span>" % (
                 e(d), "ok" if r == "pass" else "fail", r) for d, r in sorted((vf.get("devices") or {}).items())), bn))
+        sb = vf.get("sbom") if isinstance(vf.get("sbom"), dict) else {}
+        line = {"written": "SBOM written: %s", "already written": "SBOM already written: %s"}.get(sb.get("result"))
+        if line:
+            line = "<p>%s" % (line % e(str(sb.get("file", ""))))
+        elif sb.get("result") == "not written":
+            line = "<p><span class=fail>SBOM not written: %s</span>" % e(str(sb.get("reason", "")))
+        if line:
+            if os.path.exists(os.path.join(state_dir(), "results", bn, "sbom.stderr")):
+                line += " <a href=\"/release/%s/details/sbom\">Details</a>" % bn
+            b.append(line + "</p>")
     b.append("<h2>Manifests</h2><table>")
     for dev in release_devices(rec):
         name = "%s-manifest-%s.json" % (dev, bn)
@@ -1039,6 +1455,7 @@ def release_page(rec, private):
                 st = "<span class=fail>%s</span>, %s" % (e(last["result"]), st)
         b.append("<tr><td>%s</td><td>%s%s</td></tr>" % (e(name), st, det))
     b.append("</table><div id=drop>Drop the Manifest Signer's .sig files here.</div><ul id=dropout></ul>")
+    b.append(public_section(rec))
     return page("Release " + bn, "".join(b), refresh=state == "signing")
 
 
@@ -1165,7 +1582,8 @@ class Handler(BaseHTTPRequestHandler):
         return "https://" + host if host == self.server.name else "http://" + host
 
     def gate(self, path):
-        """Login header, then Host, then (POST except /api/signatures) Origin. -> True when the request may go on.
+        """Login header, then Host, then (POST except /api/signatures) Origin, then the maintainer's acts
+        (MAINTAINER_ROUTES). -> True when the request may go on.
 
         The Host is the tailnet name; only a TCP Desk also accepts 127.0.0.1:<port>. The sign route is never
         exempt: it is not a CORS route."""
@@ -1184,6 +1602,10 @@ class Handler(BaseHTTPRequestHandler):
         if self.command == "POST" and path != "/api/signatures":
             if self.headers.get("Origin") != self.own_origin(host):
                 return self.deny("cross-origin request")
+        act, bn = maintainer_route(self.command, path)
+        if act and not is_maintainer(self.login()):
+            log_action(self.login(), "maintainer-only", bn or "-", "-", "refused")
+            return self.deny("maintainer only")
         return True
 
     def deny(self, why):
@@ -1256,7 +1678,7 @@ class Handler(BaseHTTPRequestHandler):
             if sg is None:
                 return self.json(404, {"error": "no signing session"})
             return self.json(200, sg)
-        m = re.fullmatch(r"/release/([0-9]{10})/details/(preflight|verify|sign|sig-[a-z0-9]+)", path)
+        m = re.fullmatch(r"/release/([0-9]{10})/details/(preflight|verify|sbom|sign|sig-[a-z0-9]+)", path)
         if m and load_release(m.group(1)) is not None:
             bn, kind = m.groups()
             d = os.path.join(state_dir(), "results", bn)
@@ -1264,6 +1686,8 @@ class Handler(BaseHTTPRequestHandler):
                 text = read_text(os.path.join(d, "preflight.stderr"))
             elif kind == "verify":
                 text = read_text(os.path.join(d, "verify.stdout")) + read_text(os.path.join(d, "verify.stderr"))
+            elif kind == "sbom":
+                text = read_text(os.path.join(d, "sbom.stderr"))
             elif kind == "sign":
                 text = read_text(os.path.join(d, "sign.out"))
             else:
@@ -1280,6 +1704,11 @@ class Handler(BaseHTTPRequestHandler):
         m = re.fullmatch(r"/api/release/([0-9]{10})/sign", path)
         if m:
             return self.sign(m.group(1))
+        m = re.fullmatch(r"/api/release/([0-9]{10})/public/([a-z0-9]+)", path)
+        if m:
+            self.drain()
+            status, reply = public_check(self.login(), m.group(1), m.group(2))
+            return self.json(status, reply)
         m = re.fullmatch(r"/api/release/([0-9]{10})/(preflight|verify)", path)
         if not m:
             return self.json(404, {"error": "not found"})
@@ -1396,6 +1825,9 @@ def cmd_serve(argv):
         sys.stderr.write("release_desk.py serve: --name is empty\n")
         return 2
     state_dir()
+    if maintainer_login() is None:
+        sys.stderr.write("release_desk.py serve: NOWHERE_DESK_MAINTAINER is not set: the maintainer's forms answer "
+                         "403 to every login\n")
     try:
         desk = make_server(name, port, idle, systemd_fd(os.environ, os.getpid()), path=path)
     except (UnsafeSocketPath, OSError) as ex:

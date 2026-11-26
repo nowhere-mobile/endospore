@@ -268,6 +268,30 @@ public class UnarchiveService extends Service {
 
     @Override public IBinder onBind(Intent intent) { return null; }
 
+    /** NWP-20261217-24 (h62 #5): SweepHold's changes go to the login daemon, which keeps them in RAM for the session so
+     *  Pause and Stop survive a cold lock. Installed here because every Pause and Stop is made while a sweep of this
+     *  service runs in this process. A static assignment: a second onCreate installs the same sender. */
+    @Override
+    public void onCreate() {
+        super.onCreate();
+        SweepHold.sink = UnarchiveService::sendSweepHold;
+    }
+
+    /** One thread for every SET-SWEEP-HOLD, so two quick choices reach the daemon in the order they were made. */
+    private static final java.util.concurrent.ExecutorService SWEEP_HOLD_IO =
+            java.util.concurrent.Executors.newSingleThreadExecutor();
+
+    /** Queues {@code line}, which SweepHold.wire built ("SET-SWEEP-HOLD\n<paused|stopped|none>\n<card>\n"). Never waits:
+     *  SweepHold calls it under its lock, on the main thread too. A failed send changes nothing and is not retried. */
+    private static void sendSweepHold(String line) {
+        SWEEP_HOLD_IO.execute(() -> {
+            String reply = "";
+            try { reply = DaemonSocket.roundTrip(line, 2000); } catch (Throwable ignored) { }
+            if (reply.isEmpty() || reply.startsWith("ERR") || reply.equals("BLANK"))
+                android.util.Log.w("NowhereChooser", "#130 sweep: the hold did not reach the daemon (NWP-20261217-24)");
+        });
+    }
+
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         final int unarchiveId = intent != null ? intent.getIntExtra(EXTRA_ID, -1) : -1;
@@ -1449,6 +1473,7 @@ public class UnarchiveService extends Service {
     }
 
     private void sweepAuto(boolean byHand) {
+        try { DaemonSocket.roundTrip("SWEEP-PASS\n", 2000); } catch (Throwable ignored) { } // NWP-20261216-05: for the gate's kick check
         // NWP-20261126-02: re-arm the beta diagnostic reports at each landing (the agent's marker died with the last session).
         try { DiagReportJob.arm(this); }
         catch (Throwable t) { android.util.Log.w("NowhereChooser", "diag reports arm (NWP-20261126-02)", t); }
@@ -1546,6 +1571,16 @@ public class UnarchiveService extends Service {
                     + " the Auto apps wait for the next sweep (NWP-20261203-03)");
             repauseResumed();
             return;
+        }
+        // NWP-20261217-24 (h62 #5): a new process takes the hold the login daemon kept across a cold lock, once. This
+        // runs on the sweep's worker thread. A reply that is not NONE or HOLD (an older daemon answers BLANK) arms nothing.
+        if (!SweepHold.armed()) {
+            String holdReply = "";
+            try { holdReply = DaemonSocket.roundTrip("GET-SWEEP-HOLD\n", 2000); } catch (Throwable ignored) { }
+            if (SweepHold.seed(holdReply)) {
+                android.util.Log.i("NowhereChooser", "#130 sweep: hold seeded (" + SweepHold.word() + ")");
+                if (byHand) SweepHold.clear(); // the by-hand start ends it, as its clear before sw.start() does
+            }
         }
         // NWP-20261201-13: a paused or stopped sweep starts no Auto app, whoever kicks it in this process (a network
         // re-kick, a joined rerun, a landing kick). After the remembered taps: a remembered tap is the user's request.

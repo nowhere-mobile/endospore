@@ -11,6 +11,11 @@
 # once in the file and never from materializeMember or sweepAuto; the manifest declares the activity unexported.
 # h49 #9 (DECIDED 2026-10-31; NWP-20261119-27) adds PlayFetchAsk.WHERE, where the download's progress shows, between
 # the size and the question on both bodies; M10 and M11 drop it from each.
+# NWP-20261217-26 (docs/backlog.md, "Popups are plain dialogs: the choice pickers and the confirmations move to one
+# bottom-sheet design", design A): the question is a held design A sheet. PlayFetchAsk.sheet is compiled with
+# PopupSheet.java and its cases check the model and PopupSheet.violations. Q1-Q6 pin PlayFetchAskActivity.java and its
+# manifest entry: one SheetDialog.confirmHeld( after GatePalette.use(, one Back key listener, no plain Button or
+# setTheme(, and the translucent theme. M12-M17 break each.
 #
 # ⚠ IT FAILS WHEN THERE IS NO JAVAC, IT NEVER SKIPS. javac comes from PATH, else from the build host's JDK below;
 # the version is printed first so the log proves which compiler ran.
@@ -32,6 +37,8 @@ SUT="$SRC/PlayFetchAsk.java"
 UNA="$SRC/UnarchiveService.java"
 MANIFEST="$root/core/chooser/AndroidManifest.xml"
 CASES="$root/core/chooser/tests/play-fetch-ask/PlayFetchAskCases.java"
+SHEET="$SRC/PopupSheet.java"
+ACT="$SRC/PlayFetchAskActivity.java"
 HOST_JDK=/mnt/build/lineage/prebuilts/jdk/jdk21/linux-x86/bin
 
 if command -v javac >/dev/null 2>&1 && command -v java >/dev/null 2>&1; then
@@ -45,7 +52,8 @@ else
 fi
 "$JAVAC" -version || { echo "FAIL: $JAVAC does not run" >&2; exit 2; }
 [ -f "$CASES" ] || { echo "FAIL: missing $CASES" >&2; exit 2; }
-[ -f "$UNA" ] && [ -f "$MANIFEST" ] || { echo "FAIL: missing UnarchiveService.java or AndroidManifest.xml" >&2; exit 2; }
+[ -f "$UNA" ] && [ -f "$MANIFEST" ] && [ -f "$SHEET" ] && [ -f "$ACT" ] || {
+  echo "FAIL: missing UnarchiveService.java, AndroidManifest.xml, PopupSheet.java or PlayFetchAskActivity.java" >&2; exit 2; }
 
 # suite <PlayFetchAsk.java> -> 0 pass, 1 a case failed or the class is missing (the only codes that convict a
 # mutant), 3 the class or the cases did not compile.
@@ -56,6 +64,7 @@ suite() {
   mkdir -p "$d/src/com/nowhere/chooser"
   cp "$src" "$d/src/com/nowhere/chooser/PlayFetchAsk.java"
   cp "$CASES" "$d/src/com/nowhere/chooser/PlayFetchAskCases.java"
+  cp "$SHEET" "$d/src/com/nowhere/chooser/PopupSheet.java"
   if ! "$JAVAC" -encoding UTF-8 -d "$d/out" "$d"/src/com/nowhere/chooser/*.java; then rm -rf "$d"; return 3; fi
   out=$("$JAVA" -Djava.io.tmpdir="$W" -Dfile.encoding=UTF-8 -cp "$d/out" com.nowhere.chooser.PlayFetchAskCases 2>&1); rc=$?
   echo "$out"
@@ -120,29 +129,74 @@ sources() {
   return 0
 }
 
+# sheetsrc <PlayFetchAskActivity.java> <AndroidManifest.xml> -> 0 when the question is the held design A sheet
+# (NWP-20261217-26), 1 (with the reason) when not. Comment lines (//, *, /*) never count as code.
+sheetsrc() {
+  local act="$1" man="$2" code r bad=0
+  code=$(awk '/^ *(\/\/|\*|\/\*)/ { next } { sub(/[ \t]+\/\/.*$/, ""); print }' "$act")
+  # Q1: one held sheet, and no sheet that Back or an outside touch closes.
+  r=$(printf '%s\n' "$code" | awk 'index($0, "SheetDialog.confirmHeld(") { h++ } index($0, "SheetDialog.confirm(") { c++ } END { print h+0 " " c+0 }')
+  [ "$r" = "1 0" ] || { echo "  FAIL  Q1 PlayFetchAskActivity: SheetDialog.confirmHeld( / SheetDialog.confirm( occur \"$r\" times, want \"1 0\"" >&2; bad=1; }
+  # Q2: the look is made active before the sheet is drawn.
+  r=$(printf '%s\n' "$code" | awk '
+    index($0, "GatePalette.use(look);") && !u { u = NR }
+    index($0, "SheetDialog.confirmHeld(") && !h { h = NR }
+    END { if (u && h && u < h) print "ok"; else print "bad: GatePalette.use=" u+0 " confirmHeld=" h+0 }')
+  [ "$r" = ok ] || { echo "  FAIL  Q2 PlayFetchAskActivity: $r (want GatePalette.use(look); before SheetDialog.confirmHeld()" >&2; bad=1; }
+  # Q3: one key listener; it names KEYCODE_BACK and answers Not now on ACTION_UP.
+  r=$(printf '%s\n' "$code" | awk '
+    index($0, "setOnKeyListener(") { n++; on = 1 }
+    on && index($0, "KeyEvent.KEYCODE_BACK") { k = 1 }
+    on && index($0, "KeyEvent.ACTION_UP") { up = 1 }
+    on && index($0, "answer(false)") { a = 1 }
+    on && /^ *}\);$/ { on = 0 }
+    END { print n+0 " " k+0 " " up+0 " " a+0 }')
+  [ "$r" = "1 1 1 1" ] || { echo "  FAIL  Q3 PlayFetchAskActivity: setOnKeyListener( count, KEYCODE_BACK, ACTION_UP, answer(false) = \"$r\", want \"1 1 1 1\"" >&2; bad=1; }
+  # Q4: no plain Button. Q5: no setTheme(.
+  r=$(printf '%s\n' "$code" | awk 'index($0, "new Button(") { c++ } END { print c+0 }')
+  [ "$r" = 0 ] || { echo "  FAIL  Q4 PlayFetchAskActivity: $r \`new Button(\` line(s), want 0" >&2; bad=1; }
+  r=$(printf '%s\n' "$code" | awk 'index($0, "setTheme(") { c++ } END { print c+0 }')
+  [ "$r" = 0 ] || { echo "  FAIL  Q5 PlayFetchAskActivity: $r \`setTheme(\` line(s), want 0" >&2; bad=1; }
+  # Q6: the manifest entry is translucent, so only the sheet shows.
+  r=$(awk '
+    index($0, "<activity android:name=\".PlayFetchAskActivity\"") { on = 1 }
+    on && index($0, "android:theme=\"@android:style/Theme.Translucent.NoTitleBar\"") { t++ }
+    on && index($0, "android:theme=") { a++ }
+    on && index($0, "/>") { on = 0 }
+    END { print t+0 " " a+0 }' "$man")
+  [ "$r" = "1 1" ] || { echo "  FAIL  Q6 AndroidManifest.xml: PlayFetchAskActivity's theme is not @android:style/Theme.Translucent.NoTitleBar (translucent, themes: $r)" >&2; bad=1; }
+  return "$bad"
+}
+
 echo "== $SUT"
 ok=yes
 suite "$SUT" || ok=no
 sources "$UNA" "$MANIFEST" || ok=no
+sheetsrc "$ACT" "$MANIFEST" || ok=no
 [ "$ok" = yes ] || { echo "FAILED"; exit 1; }
 echo "ok: cases + source check"
 [ "$MUTATE" = yes ] || exit 0
 
 command -v perl >/dev/null 2>&1 || { echo "FAIL: --mutate needs perl, and there is none -- refusing to report" >&2; exit 1; }
 echo "== mutations (each must be CONVICTED -- a mutant that does not compile or does not apply proves nothing)"
-mut() { # mut <label> <file: ask|una> <perl-expr>
+mut() { # mut <label> <file: ask|una|act|man> <perl-expr>
   local d c rc orig out why
   d=$(mktemp -d -p "$W") || return 1
   case "$2" in
     ask) orig="$SUT"; c="$d/PlayFetchAsk.java" ;;
+    act) orig="$ACT"; c="$d/PlayFetchAskActivity.java" ;;
+    man) orig="$MANIFEST"; c="$d/AndroidManifest.xml" ;;
     *) orig="$UNA"; c="$d/UnarchiveService.java" ;;
   esac
   cp "$orig" "$c"
   if ! perl -0pi -e "$3" "$c"; then echo "  ERROR     $1 -- perl failed on the mutation"; rm -rf "$d"; return 1; fi
   if cmp -s "$orig" "$c"; then echo "  INERT     $1 -- the mutation changed nothing"; rm -rf "$d"; return 1; fi
-  if [ "$2" = ask ]; then out=$(suite "$c" 2>&1); rc=$?
-  else out=$(sources "$c" "$MANIFEST" 2>&1); rc=$?
-  fi
+  case "$2" in
+    ask) out=$(suite "$c" 2>&1); rc=$? ;;
+    act) out=$(sheetsrc "$c" "$MANIFEST" 2>&1); rc=$? ;;
+    man) out=$(sheetsrc "$ACT" "$c" 2>&1); rc=$? ;;
+    *) out=$(sources "$c" "$MANIFEST" 2>&1); rc=$? ;;
+  esac
   rm -rf "$d"
   why=$(printf '%s\n' "$out" | awk '/FAIL/ { sub(/^ +/, ""); print; exit }')
   case "$rc" in
@@ -163,4 +217,11 @@ mut "M8 the call site passes false for quiet"  una 's/PlayFetchAsk\.needsAsk\(qu
 mut "M9 the ask runs for a dep too"            una 's/(private boolean materializeMember\(String pkg\) \{\n)/$1        PlayFetchAsk.needsAsk(false, null, null);\n/' || fails=$((fails+1))
 mut "M10 WHERE dropped from the size arm"      ask 's/ minutes\. " \+ WHERE \+ " Download now\?"/ minutes. Download now?"/' || fails=$((fails+1))
 mut "M11 WHERE dropped from UNKNOWN"           ask 's/a large download\. " \+ WHERE \+ " Download now\?"/a large download. Download now?"/' || fails=$((fails+1))
+# NWP-20261217-26: the design A sheet.
+mut "M12 Download outlined"                    ask 's/PopupSheet\.Button\("Download", PopupSheet\.Style\.GREEN_FILLED\)/PopupSheet.Button("Download", PopupSheet.Style.OUTLINED)/' || fails=$((fails+1))
+mut "M13 the buttons swapped"                  ask 's/(new PopupSheet\.Button\("Download", [^)]*\)),(\s*)(new PopupSheet\.Button\(PopupSheet\.NOT_NOW, [^)]*\))/$3,$2$1/' || fails=$((fails+1))
+mut "M14 confirm instead of confirmHeld"       act 's/SheetDialog\.confirmHeld\(this, (.*?)\}\);/SheetDialog.confirm(this, $1}, null);/s' || fails=$((fails+1))
+mut "M15 a plain Button left in"               act 's/(\n *GatePalette\.use\(look\);\n)/$1        android.widget.Button old = new Button(this);\n/' || fails=$((fails+1))
+mut "M16 the Back key listener removed"        act 's/\n *dialog\.setOnKeyListener\(.*?\n *\}\);\n/\n/s' || fails=$((fails+1))
+mut "M17 the old dialog theme in the manifest" man 's/(<activity android:name="\.PlayFetchAskActivity"[^\n]*\n *android:theme=)"\@android:style\/Theme\.Translucent\.NoTitleBar"/$1"\@android:style\/Theme.Material.Dialog.NoActionBar"/' || fails=$((fails+1))
 [ "$fails" -eq 0 ] && echo "== all mutations convicted" || { echo "== $fails mutation(s) not convicted"; exit 1; }

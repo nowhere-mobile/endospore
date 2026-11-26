@@ -77,6 +77,8 @@ cp() {
   command cp "$@"
 }
 _ms() { echo 1000; }
+# NWP-20261217-09: shortcut_apply ends by calling shortcut_rows_grant (test-shortcut-homerows.sh pins it).
+shortcut_rows_grant() { :; }
 STUB
 }
 

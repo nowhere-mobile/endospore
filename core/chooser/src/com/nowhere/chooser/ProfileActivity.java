@@ -151,6 +151,13 @@ public class ProfileActivity extends Activity {
     // the probe's answer can redraw the bar in place when it changes the tab set (redrawTabBar).
     private LinearLayout tabFrame;
     private ProfileTabs.Tab[] barTabs;
+    // NWP-20261217-11: Settings > Calls, the call relay's profile switch. relayGen is bumped by every showSettings and
+    // showRelayCalls draw, so a RELAY-* answer meant for an earlier screen is dropped; relayRowsCache is one
+    // RELAY-STATUS answer that lists a SIM, taken by the next showSettings (the one redraw the probe asks for);
+    // relayCallsView is the Calls screen shown, so a late answer never draws over another screen. UI thread only.
+    private int relayGen;
+    private java.util.List<RelayCalls.Row> relayRowsCache;
+    private android.view.View relayCallsView;
     // NWP-20261213-01: the one routing table, tab -> the method that draws its root screen. S01, A01, D01 and T01 each
     // change only their own row.
     private final java.util.EnumMap<ProfileTabs.Tab, Runnable> tabRoutes = new java.util.EnumMap<>(ProfileTabs.Tab.class);
@@ -1275,6 +1282,17 @@ public class ProfileActivity extends Activity {
                 locOffered(st, offline, locServicesAvailable()))) {
             labels.add("Mobile data, hotspot, location"); actions.add(() -> showNetPrefs());
         }
+        // NWP-20261217-11: "Calls", the call relay's profile switch (docs/call-relay.md 6.2a), the LAST Preferences row:
+        // a stored, online session whose profile owns a SIM on this phone. RELAY-STATUS is read off the UI thread
+        // (probeRelayCalls); an answer that lists a SIM redraws Settings once, from relayRowsCache. Any other answer
+        // adds no row and no line.
+        final java.util.List<RelayCalls.Row> relayRows = relayRowsCache;
+        relayRowsCache = null;
+        final int relayGenNow = ++relayGen;
+        if (SettingsRows.calls(st, offline, hasName)) {
+            if (RelayCalls.shows(relayRows)) { labels.add("Calls"); actions.add(() -> showRelayCalls(relayRows, null)); }
+            else probeRelayCalls(relayGenNow);
+        }
         sectionCard(ll, "Preferences", labels.toArray(new String[0]), actions.toArray(new Runnable[0]), false);
         // NWP-20261122-13 (h52 #3, docs/product-decisions.md 2026-11-01): while the phone has an active SIM this
         // profile does not own, one muted line under Preferences, in stored and offline sessions alike. The case is the
@@ -1324,6 +1342,128 @@ public class ProfileActivity extends Activity {
 
 
         finishMenuScreen(ll);
+    }
+
+    /** NWP-20261217-11: reads RELAY-STATUS off the UI thread for the Settings draw numbered gen. An answer that lists a
+     *  SIM redraws Settings once, and only while that draw is still the screen shown; any other answer changes
+     *  nothing. */
+    private void probeRelayCalls(final int gen) {
+        new Thread(() -> {
+            final java.util.List<RelayCalls.Row> rows =
+                    RelayCalls.parse(DaemonSocket.roundTripLines("RELAY-STATUS\n", DaemonReadCap.LONG_MS));
+            if (!RelayCalls.shows(rows)) return;
+            runOnUiThread(() -> {
+                if (gen != relayGen || shownTab != ProfileTabs.Tab.SETTINGS || loggingOff || isFinishing() || isDestroyed()) return;
+                relayRowsCache = rows;
+                showSettings();
+            });
+        }, "relay-status").start();
+    }
+
+    /** The muted line under a Calls row whose change did not land, and the Calls screen's only line when RELAY-STATUS
+     *  gave no answer. The sentence is showPhoneTie's, reused verbatim. */
+    private static final String RELAY_FAILED = "Couldn't check this right now. Go back and try again.";
+
+    /** NWP-20261217-11: Settings > Calls, the call relay's profile switch (docs/call-relay.md 6.2a): one switch per SIM
+     *  this profile owns on this phone, in the vault, roaming with the profile, default off. On sends RELAY-PAIR with
+     *  an EMPTY endpoint line (the ring endpoint is the relay app's push registration, a later slice); off sends
+     *  RELAY-OFF. failedIccid is the SIM whose last change did not land: its row keeps the muted failure line. Back
+     *  returns to Settings. No log line names a SIM, a label or the profile. */
+    private void showRelayCalls(final java.util.List<RelayCalls.Row> rows, final String failedIccid) {
+        final int gen = ++relayGen;
+        LinearLayout ll = menuScreen("Calls", null);
+        if (!RelayCalls.shows(rows)) {
+            TextView none = new TextView(this);
+            none.setText(RELAY_FAILED);
+            none.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+            none.setTextColor(MUTED);
+            LinearLayout.LayoutParams nlp = new LinearLayout.LayoutParams(MATCH, WRAP);
+            nlp.topMargin = dp(18);
+            ll.addView(none, nlp);
+        }
+        final java.util.ArrayList<android.widget.Switch> all = new java.util.ArrayList<>();
+        for (RelayCalls.Row r : rows) {
+            ll.addView(relayCallsRow(r, gen, r.iccid.equals(failedIccid), all), new LinearLayout.LayoutParams(MATCH, WRAP));
+        }
+        finishMenuScreen(ll, this::showSettings);
+        relayCallsView = shownView;
+    }
+
+    /** True while the Calls screen drawn as gen is the one shown. */
+    private boolean relayCallsLive(int gen) {
+        return gen == relayGen && shownView == relayCallsView && !loggingOff && !isFinishing() && !isDestroyed();
+    }
+
+    /** One Calls row: the SIM's label ("SIM" when it has none; never its ICCID or number), the switch's words under
+     *  it, the switch, and the muted failure line (shown when failed). A change disables every switch on the screen
+     *  until RELAY-STATUS has been read again and the rows redrawn from it. */
+    private LinearLayout relayCallsRow(final RelayCalls.Row r, final int gen, boolean failed,
+                                       final java.util.ArrayList<android.widget.Switch> all) {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(dp(4), dp(14), dp(4), dp(2));
+        LinearLayout col = new LinearLayout(this);
+        col.setOrientation(LinearLayout.VERTICAL);
+        TextView lab = new TextView(this);
+        lab.setText(r.label != null ? r.label : "SIM");
+        lab.setTextColor(INK);
+        lab.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        col.addView(lab);
+        TextView sub = new TextView(this);
+        sub.setText("Ring my other phones for calls to this SIM");
+        sub.setTextColor(MUTED);
+        sub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        col.addView(sub);
+        LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(0, WRAP, 1f);
+        clp.rightMargin = dp(10);
+        row.addView(col, clp);
+        final android.widget.Switch sw = GateSwitch.style(new android.widget.Switch(this), GatePalette.active());
+        sw.setChecked(r.on); // before the listener, so the first draw sends nothing
+        all.add(sw);
+        row.addView(sw, new LinearLayout.LayoutParams(WRAP, WRAP));
+        box.addView(row, new LinearLayout.LayoutParams(MATCH, WRAP));
+        final TextView fail = new TextView(this);
+        fail.setText(RELAY_FAILED);
+        fail.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        fail.setTextColor(MUTED);
+        fail.setPadding(dp(4), dp(2), dp(4), dp(4));
+        fail.setVisibility(failed ? android.view.View.VISIBLE : android.view.View.GONE);
+        box.addView(fail, new LinearLayout.LayoutParams(MATCH, WRAP));
+        final android.widget.CompoundButton.OnCheckedChangeListener[] l = new android.widget.CompoundButton.OnCheckedChangeListener[1];
+        l[0] = (b, on) -> {
+            for (android.widget.Switch s : all) s.setEnabled(false);
+            fail.setVisibility(android.view.View.GONE);
+            new Thread(() -> {
+                final RelayCalls.Toggle t = RelayCalls.toggled(sendDaemon(on
+                        ? "RELAY-PAIR\n" + r.iccid + "\n\n"
+                        : "RELAY-OFF\n" + r.iccid + "\n"));
+                Log.i("NowhereChooser", "relay calls: " + (on ? "on " : "off ") + t + " (NWP-20261217-11)");
+                runOnUiThread(() -> {
+                    if (!relayCallsLive(gen)) return;
+                    String again = null;
+                    if (t == RelayCalls.Toggle.REVERT) {
+                        hsSetChecked(sw, l[0], !on);
+                        fail.setVisibility(android.view.View.VISIBLE);
+                        again = r.iccid;
+                    }
+                    rereadRelayCalls(gen, again);
+                });
+            }, "relay-toggle").start();
+        };
+        sw.setOnCheckedChangeListener(l[0]);
+        return box;
+    }
+
+    /** Reads RELAY-STATUS again off the UI thread and redraws the Calls screen from it, while it is still shown. */
+    private void rereadRelayCalls(final int gen, final String failedIccid) {
+        new Thread(() -> {
+            final java.util.List<RelayCalls.Row> rows =
+                    RelayCalls.parse(DaemonSocket.roundTripLines("RELAY-STATUS\n", DaemonReadCap.LONG_MS));
+            runOnUiThread(() -> { if (relayCallsLive(gen)) showRelayCalls(rows, failedIccid); });
+        }, "relay-status").start();
     }
 
     /** NWP-20261213-06: Settings' "Passphrase, key and PIN" page -- the three rows Security held, each on its own rule and
@@ -4964,23 +5104,33 @@ public class ProfileActivity extends Activity {
                     final String token = wr[0] == null ? "" : wr[0].trim();
                     String line = null;
                     boolean active = false;
+                    boolean bodyParsed = false;
                     if (wr[1] != null && !wr[1].isEmpty()) {
-                        org.json.JSONObject w = new org.json.JSONObject(wr[1]);
-                        long cb = w.optLong("changedBytes", 0) + w.optLong("deferredChangedBytes", 0);
-                        long cf = w.optLong("changedFiles", 0) + w.optLong("deferredChangedFiles", 0);
-                        long bl = w.optLong("blind", 0);
-                        // Deleted files count too (#media head lists, the vault and #de scan caches); a scope whose
-                        // deletions were not checked is said; the second line says small app-file deletions are not
-                        // counted (DeltaLine, h56 #6, NWP-20261128-11).
-                        long db = w.optLong("deletedBytes", 0);
-                        long df = w.optLong("deletedFiles", 0);
-                        org.json.JSONArray du = w.optJSONArray("deletedUnknown");
-                        boolean dun = du != null && du.length() > 0;
-                        line = DeltaLine.line(cb, cf, bl, db, df, dun, ProfileActivity::fmtBytes);
-                        active = DeltaLine.active(cb, cf, df);
-                    } else if (token.startsWith("ERR-WORKER-BUSY")) {
-                        line = "The phone is busy \u2014 the change count will show next time.";
-                    } // NOBASE / LOCAL / NONE: the headline already tells that story; no row.
+                        try {
+                            org.json.JSONObject w = new org.json.JSONObject(wr[1]);
+                            long cb = w.optLong("changedBytes", 0) + w.optLong("deferredChangedBytes", 0);
+                            long cf = w.optLong("changedFiles", 0) + w.optLong("deferredChangedFiles", 0);
+                            long bl = w.optLong("blind", 0);
+                            // Deleted files count too (#media head lists, the vault and #de scan caches); a scope
+                            // whose deletions were not checked is said; the second line says small app-file
+                            // deletions are not counted (DeltaLine, h56 #6, NWP-20261128-11).
+                            long db = w.optLong("deletedBytes", 0);
+                            long df = w.optLong("deletedFiles", 0);
+                            org.json.JSONArray du = w.optJSONArray("deletedUnknown");
+                            boolean dun = du != null && du.length() > 0;
+                            line = DeltaLine.line(cb, cf, bl, db, df, dun, ProfileActivity::fmtBytes);
+                            active = DeltaLine.active(cb, cf, df);
+                            bodyParsed = true;
+                        } catch (org.json.JSONException je) {
+                            // A bad body is UNREAD below, never no row (NWP-20261217-28).
+                        }
+                    }
+                    // No figures: NONE / LOCAL / NOBASE give no row (the headline tells that story), ERR-WORKER-BUSY
+                    // the busy line, and a timeout, ERR-* or a missing or bad body UNREAD, so a failed walk says so
+                    // and replaces the previous count (NWP-20261217-28). The log names a fixed class, never the reply.
+                    if (!bodyParsed) line = DeltaLine.walkLine(token, false);
+                    String cls = DeltaLine.walkUnreadClass(token, bodyParsed);
+                    if (cls != null) Log.w("NowhereChooser", "seal-delta-walk unread: " + cls);
                     final String fl = line;
                     final boolean fact = active;
                     runOnUiThread(() -> {
@@ -4991,7 +5141,14 @@ public class ProfileActivity extends Activity {
                         changedTv.setVisibility(View.VISIBLE);
                     });
                 } catch (Throwable t) {
-                    Log.w("NowhereChooser", "seal-delta-walk", t);
+                    // Whatever failed, the row says the count was not made; the log holds no reply or exception text.
+                    Log.w("NowhereChooser", "seal-delta-walk unread: bad-body");
+                    runOnUiThread(() -> {
+                        if (changedTv == null) return;
+                        changedTv.setText(DeltaLine.UNREAD);
+                        changedTv.setTextColor(MUTED);
+                        changedTv.setVisibility(View.VISIBLE);
+                    });
                 }
                 // The cadence sentence, patched from the daemon so the copy can never drift again.
                 try {
@@ -7428,8 +7585,9 @@ public class ProfileActivity extends Activity {
      * out again will most likely fail the same way -- and never advises a retry. MEDIA (FAILED MEDIA) is a logoff
      * that never sealed because a media mount survived the sweep: below two failed sweeps in a row a retry is the
      * advice; from two the phone has already retried (NWP-20261117-03), so the text names the restart instead. RETRY keeps the advice above, except for the
-     * one guard it is false for (the stored copy could not be READ, which is not "changed while the save was
-     * running"). With no reply the text is byte-identical to before, which is what an older daemon gets.
+     * guards it is false for: the stored copy could not be READ, which is not "changed while the save was
+     * running"; and (NWP-20261217-07, h51 #2) the stored head names a deferred piece the store does not hold
+     * (deferred-missing) or could not answer for (deferred-unchecked). With no reply the text is byte-identical to before, which is what an older daemon gets.
      * {@code at} renders unix seconds as a time for the cause line (the activity passes {@code this::fmtWhen}).
      */
     private static String logoffFailMessage(String why, String refusal, String reason,
@@ -7443,6 +7601,19 @@ public class ProfileActivity extends Activity {
                      + refusalCause(refusal, at) + "\n\n"
                      + "Your stored copy is intact, and you're still signed in. You can keep using this session, "
                      + "or end it without saving.";
+            }
+            // NWP-20261217-07 (h51 #2, docs/product-decisions.md 2026-11-01): the stored head names a deferred piece
+            // the store does not hold. The decided draft, verbatim, between two phrases the dialogs already use. No
+            // "intact" (with a piece missing it is not), no other device, no discard: the restore page fills the gap.
+            if (refusalNames(refusal, "deferred-missing")) {
+                return "Couldn't save this session. Some of this profile's files are missing from your store. "
+                     + "Run the restore again from your export folder to bring them back. You're still signed in.";
+            }
+            // The store could not answer for a piece: claim no missing file, only that nothing was saved over it.
+            if (refusalNames(refusal, "deferred-unchecked")) {
+                return "Couldn't save this session — nowhere couldn't check that all of this profile's files are in "
+                     + "your store, so it didn't save over your stored copy. You're still signed in. "
+                     + "Signing out again may work.";
             }
             if (refusalNames(refusal, "unreadable-head")) {
                 return "Couldn't save this session — nowhere couldn't read your stored copy to check it first, so "
@@ -7741,6 +7912,15 @@ public class ProfileActivity extends Activity {
                     // unlock material (a cleared chip stash), so the sign-in-changed sentence would be false here.
                     s = "This phone can no longer unlock this profile to save it: its own unlock information for "
                       + "this profile was cleared. " + since;
+                    break;
+                case "deferred-missing":
+                    // NWP-20261217-07 (h51 #2): the decided draft, verbatim. Scope-agnostic: the gap is the profile's.
+                    s = "Some of this profile's files are missing from your store. Run the restore again from your "
+                      + "export folder to bring them back.";
+                    break;
+                case "deferred-unchecked":
+                    s = "nowhere couldn't check that all of this profile's files are in your store, so it didn't save "
+                      + "over your stored copy.";
                     break;
                 case "deleted":
                 case "fence":
@@ -10488,8 +10668,12 @@ public class ProfileActivity extends Activity {
         ll.addView(t, new LinearLayout.LayoutParams(MATCH, WRAP));
 
         String cur = readPrefValue("tz");
+        java.util.TimeZone tz = java.util.TimeZone.getDefault();
         TextView curTv = new TextView(this);
-        curTv.setText("Currently: " + (cur.isEmpty() ? "Automatic (your location)" : cur));
+        curTv.setText(cur.isEmpty()
+                ? ZoneSearch.automaticSummary(tz.getID(), tz.getDisplayName(tz.inDaylightTime(new java.util.Date()),
+                        java.util.TimeZone.SHORT, java.util.Locale.getDefault()))
+                : "Currently: " + cur);
         curTv.setTextColor(MUTED);
         curTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
         curTv.setGravity(Gravity.CENTER);

@@ -514,6 +514,9 @@ var opaqueAllowed = map[string][]string{
 	"GateTrace.java#send": {"GATE-TRACE"},
 	// The Tie screen's two buttons: tie, or untie.
 	"ProfileActivity.java#showPhoneTie": {"SE-TIE", "SE-UNTIE"},
+	// Settings > Calls: each SIM's switch sends "RELAY-PAIR\n<iccid>\n\n" when turned on and "RELAY-OFF\n<iccid>\n" when
+	// turned off (NWP-20261217-11).
+	"ProfileActivity.java#relayCallsRow": {"RELAY-PAIR", "RELAY-OFF"},
 	// The Add credit screen's Redeem: PlanChoice.claimRequest builds "CLAIM\n<code>\n" when convert-or-keep was not
 	// asked, else "CLAIM2\n<code>\n<keep|convert>\n" (NWP-20261031-11).
 	"ProfileActivity.java#addCreditsScreen": {"CLAIM", "CLAIM2"},
@@ -551,6 +554,9 @@ var opaqueAllowed = map[string][]string{
 	// The Auto sweep's restore-only retries: OdRestoreList.request(keep) builds "RESTORE-ODDATA\n<pkg> <pkg>...\n" for
 	// 2..OdRestoreList.CHUNK apps in one request (NWP-20261128-16).
 	"UnarchiveService.java#restoreOnlyListLocked": {"RESTORE-ODDATA"},
+	// The Auto sweep's Pause and Stop in the daemon's RAM: SweepHold.wire builds "SET-SWEEP-HOLD\n<paused|stopped|none>\n<card>\n"
+	// and sendSweepHold queues it (NWP-20261217-24, h62 #5).
+	"UnarchiveService.java#sendSweepHold": {"SET-SWEEP-HOLD"},
 	// First run's phone name: saveDeviceName sends DeviceName.request(label), "SET-DEVICE-LABEL\n<label>\n" (NWP-20261114-28).
 	"ChooserActivity.java#saveDeviceName": {"SET-DEVICE-LABEL"},
 	// The #119 skip notice's card: markShown sends SkipNoticeCopy.shownRequest(time), "SKIP-NOTICE-SHOWN\n<time>\n",
@@ -673,7 +679,9 @@ func verbIn(l []string, s string) bool {
 // GET-LASTSAVE: sent by NWP-20261205-02's LastSaveNoticeActivity; harvest 66's M06 gate-verb task adds its arm.
 // GET-CLAIM-NOTICE, CLAIM-NOTICE-SHOWN: sent by NWP-20261208-04's Profile home (C04b, ProfileActivity.showConfirm);
 // C04a of harvest 69 (NOWHERE-1929) adds both arms.
-var chooserVerbsAwaitingArm = map[string]bool{"CLAIM-NOTICE-SHOWN": true, "GET-CLAIM-NOTICE": true, "GET-HEALTH": true, "GET-LASTSAVE": true, "MEDIA-RESTART": true}
+// GET-SWEEP-HOLD, SET-SWEEP-HOLD: sent by NWP-20261217-24's SweepHold (UnarchiveService.sweepAuto and sendSweepHold);
+// SHa of harvest 76 (NOWHERE-2098) adds both arms.
+var chooserVerbsAwaitingArm = map[string]bool{"CLAIM-NOTICE-SHOWN": true, "GET-CLAIM-NOTICE": true, "GET-HEALTH": true, "GET-LASTSAVE": true, "GET-SWEEP-HOLD": true, "MEDIA-RESTART": true, "SET-SWEEP-HOLD": true}
 
 // senderFiles are the chooser files that touch the daemon socket. A file that starts to and is not here fails.
 var senderFiles = map[string]bool{

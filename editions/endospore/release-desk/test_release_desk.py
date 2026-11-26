@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Pins release_desk.py, the Release Desk (docs/release-desk.md §7 stage 4, NWP-20261202-24; stage 5,
 NWP-20261205-04: the passphrase field, the signing session, Retry this device; and the private socket,
-NWP-20261205-06).
+NWP-20261205-06; and the maintainer's acts, NWP-20261217-27).
 
     python3 editions/endospore/release-desk/test_release_desk.py            the suite
     python3 editions/endospore/release-desk/test_release_desk.py --mutate   every broken copy must be convicted
@@ -20,7 +20,9 @@ import base64
 import contextlib
 import io
 import hashlib
+from html import escape as html_escape
 import http.client
+import http.server
 import importlib.util
 import json
 import os
@@ -35,6 +37,7 @@ import tempfile
 import threading
 import time
 import unittest
+import zipfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 DESK_PATH = os.environ.get("RELEASE_DESK_PATH") or os.path.join(HERE, "release_desk.py")
@@ -52,11 +55,13 @@ except BaseException:
 
 NAME = "desk.example.ts.net"
 LOGIN = "chester@example.com"
+OTHER = LOGIN.replace("chester", "operator")   # a second fixture login: never the maintainer
 GOOD = {"Host": NAME, "Tailscale-User-Login": LOGIN, "Origin": "https://" + NAME}
 BN = "2026112001"
 COMMIT = "3f2a9c1d"
 VERSION = "0.5.60"
 GOOD_SIG = "R" * 86
+EDGE = "https://installer.example"   # the public checks' fixture installer base (a reserved name)
 MARKER = "zz-manifest-marker-1773"
 
 PASS = "corr3ct horse-\u00e9 battery"
@@ -155,6 +160,26 @@ fi
 echo "ota-release-check: $2: the release signature does not verify"; exit 1
 """
 
+# The stub ci/gen-sbom.py of the fixture's git repo. It records its argv and whether python3 ran it isolated (-I),
+# then acts on $FIX/gensbom.mode: "ok" writes the -o file, "refuse" prints two REFUSED lines and exits 1.
+GENSBOM_STUB = r"""import json, os, sys
+fix = os.environ["FIX"]
+with open(os.path.join(fix, "gensbom.calls"), "a") as f:
+    f.write(json.dumps({"argv": sys.argv[1:], "isolated": sys.flags.isolated}) + "\n")
+mode = open(os.path.join(fix, "gensbom.mode")).read().strip()
+if mode == "refuse":
+    sys.stderr.write("gen-sbom: reading core/agent/go.mod\n")
+    sys.stderr.write("gen-sbom: REFUSED -- core/agent/go.mod: example.org/m v1.0.0 has no row\n")
+    sys.stderr.write("gen-sbom: REFUSED -- default-apps.manifest: a second refusal\n")
+    sys.exit(1)
+with open(sys.argv[sys.argv.index("-o") + 1], "w") as f:
+    f.write('{"spdxVersion": "SPDX-2.3"}\n')
+"""
+BN2 = "2026112002"
+SBOM_VERSION = "0.5.61"   # the signed artifacts' version; the fixture's manifests say VERSION
+GIT_ENV = {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+GIT_ID = ["-c", "user.name=t", "-c", "user.email=t@example.invalid"]
+
 
 def write(path, data, mode=None):
     os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -209,7 +234,7 @@ class DeskTest(unittest.TestCase):
         for d in self.devs:
             zip_bytes = os.urandom(4096)
             write(self.webfactory(d), zip_bytes)
-            write(self.manifest(d), self.manifest_bytes(zip_bytes))
+            write(self.manifest(d), self.manifest_bytes(zip_bytes, dev=d))
         write(f + "/good.manifest", read(self.manifest("lynx"), "rb"))
         write(f + "/pf.stdout", "")
         write(f + "/pf.stderr", "the script's own words\n")
@@ -218,6 +243,7 @@ class DeskTest(unittest.TestCase):
         write(f + "/vf.rc", "0")
         write(f + "/sign.mode", "happy")
         self.old_env = dict(os.environ)
+        os.environ.pop("NOWHERE_DESK_MAINTAINER", None)   # each maintainer test names its own
         os.environ.update({"NOWHERE_DESK_STATE": self.state, "ENDOSPORE_TREE": self.tree,
                            "ENDOSPORE_REPO": self.repo, "NOWHERE_AGENT": self.agent, "FIX": f})
         with contextlib.redirect_stdout(io.StringIO()):
@@ -250,10 +276,11 @@ class DeskTest(unittest.TestCase):
         return "%s/%s-webfactory-%s.zip" % (self.rel(d), d, BN)
 
     @staticmethod
-    def manifest_bytes(zip_bytes, extra=""):
+    def manifest_bytes(zip_bytes, extra="", dev="lynx", url=None):
         m = {"edition": "endospore", "build": BN, "notes": MARKER,
              "images": [{"partition": "factory", "size": len(zip_bytes),
-                         "sha256": hashlib.sha256(zip_bytes).hexdigest()}],
+                         "sha256": hashlib.sha256(zip_bytes).hexdigest(),
+                         "url": url or "/install/endospore/%s/%s/img/factory.zip" % (dev, VERSION)}],
              "ota": {"version": VERSION, "severity": "ordinary"}}
         return (json.dumps(m, indent=1) + extra + "\n").encode()
 
@@ -418,6 +445,181 @@ class DeskTest(unittest.TestCase):
                                            ["lynx", "tokay"]), {"lynx": "pass", "tokay": "fail"})
         self.assertEqual(desk.parse_verify(0, "== lynx ==\n    ok    a\n== tokay ==\nnothing\n", ["lynx", "tokay"]),
                          {"lynx": "pass", "tokay": "fail"})
+
+    # ---- the SBOM (§9.2 step 3, §9.4 check 9, NWP-20261217-30) ----
+    def git(self, *args):
+        return subprocess.run(["git", "-C", self.repo] + GIT_ID + list(args), check=True, stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL).stdout.decode().strip()
+
+    def sbom_fixture(self, commit=None, versions=None, sources=None):
+        """The fixture's repo as a git repo with the stub gen-sbom.py, at one commit; a second release BN2 opened at
+        that HEAD (or `commit`); and per device a signed target_files.zip holding the version and source commit.
+        -> HEAD."""
+        os.environ.update(GIT_ENV)
+        write(self.repo + "/ci/gen-sbom.py", GENSBOM_STUB)
+        write(self.repo + "/tracked.txt", "one\n")
+        write(self.fix + "/gensbom.mode", "ok")
+        self.git("init", "-q")
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "fixture")
+        head = self.git("rev-parse", "HEAD")
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(desk.cmd_open([BN2, commit or head[:12], "lynx", "tokay"]), 0)
+        for i, d in enumerate(self.devs):
+            self.target_files(d, (versions or [SBOM_VERSION] * 2)[i], (sources or [head] * 2)[i])
+        return head
+
+    def target_files(self, d, version, source):
+        p = "%s/releases/%s/release-%s-%s/%s-target_files.zip" % (self.tree, BN2, d, BN2, d)
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with zipfile.ZipFile(p, "w") as z:
+            z.writestr("SYSTEM/build.prop", "ro.build.version.incremental=%s\n" % BN2)
+            if version is not None:
+                z.writestr("SYSTEM/etc/nowhere-ota-version", version + "\n")
+            z.writestr("SYSTEM/etc/nowhere/source-commit", source + "\n")
+
+    def sbom_file(self, version=SBOM_VERSION):
+        return "%s/releases/%s/nowhere-phone-%s-%s.spdx.json" % (self.tree, BN2, version, BN2)
+
+    def gensbom_calls(self):
+        p = self.fix + "/gensbom.calls"
+        return [json.loads(l) for l in read(p).splitlines()] if os.path.exists(p) else []
+
+    def verify2(self, out="== lynx ==\n    ok    a\n== tokay ==\n    ok    b\n", rc=0):
+        write(self.fix + "/vf.stdout", out)
+        write(self.fix + "/vf.rc", str(rc))
+        st, _, d = self.req("POST", "/api/release/%s/verify" % BN2)
+        self.assertEqual(st, 200, d)
+        res = json.loads(d)
+        self.assertEqual(desk.read_json(self.state + "/results/%s/verify.json" % BN2)["sbom"], res["sbom"])
+        return res
+
+    def page2(self):
+        st, _, d = self.req("GET", "/release/" + BN2)
+        self.assertEqual(st, 200)
+        return d.decode()
+
+    def assert_sbom_refused(self, res, reason):
+        self.assertEqual(res["sbom"], {"result": "not written", "file": "", "reason": reason})
+        self.assertEqual(self.gensbom_calls(), [])
+        self.assertFalse(os.path.exists(self.sbom_file()))
+        self.assertIn("SBOM not written: " + reason, self.page2())
+
+    def test_sbom_written_when_every_device_passes(self):
+        head = self.sbom_fixture()
+        write(self.repo + "/untracked.txt", "an untracked file is not a modified checkout\n")
+        res = self.verify2()
+        self.assertEqual(res["devices"], {"lynx": "pass", "tokay": "pass"})
+        name = os.path.basename(self.sbom_file())
+        self.assertEqual(res["sbom"], {"result": "written", "file": name, "reason": ""})
+        self.assertTrue(os.path.isfile(self.sbom_file()))
+        calls = self.gensbom_calls()
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]["isolated"], 1, "python3 runs gen-sbom.py without -I")
+        a = calls[0]["argv"]
+        self.assertEqual(a[:8], ["--repo", self.repo, "--version", SBOM_VERSION, "--build", BN2, "--created", a[7]])
+        self.assertRegex(a[7], r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$")
+        self.assertEqual(a[8:], ["-o", self.sbom_file()])
+        self.assertNotIn(VERSION, a)   # the artifact's version, not the manifests' or the checkout's
+        page = self.page2()
+        self.assertIn("SBOM written: " + name, page)
+        self.assertIn("/release/%s/details/sbom" % BN2, page)
+        self.assertIn(("sbom", BN2, "written"), [(l["action"], l["bn"], l["result"]) for l in self.log()])
+        self.assertEqual(self.git("rev-parse", "HEAD"), head)
+
+    def test_sbom_skipped_when_a_device_fails(self):
+        self.sbom_fixture()
+        res = self.verify2("== lynx ==\n    ok    a\n== tokay ==\n    ok    b\n    FAIL  c\n", 1)
+        self.assertEqual(res["devices"], {"lynx": "fail", "tokay": "fail"})
+        self.assertEqual(res["sbom"], {"result": "skipped", "file": "", "reason": ""})
+        self.assertEqual(self.gensbom_calls(), [], "gen-sbom ran after a failed device")
+        self.assertFalse(os.path.exists(self.sbom_file()))
+        self.assertNotIn("SBOM", self.page2())
+        self.assertIn(("sbom", BN2, "skipped"), [(l["action"], l["bn"], l["result"]) for l in self.log()])
+
+    def test_sbom_versions_differ(self):
+        self.sbom_fixture(versions=[SBOM_VERSION, "0.5.62"])
+        self.assert_sbom_refused(self.verify2(), "versions differ")
+        self.assertFalse(os.path.exists(self.sbom_file("0.5.62")))
+
+    def test_sbom_artifact_and_version_refusals(self):
+        head = self.sbom_fixture(versions=[SBOM_VERSION, None])
+        self.assert_sbom_refused(self.verify2(), "artifact unreadable")
+        os.unlink("%s/releases/%s/release-tokay-%s/tokay-target_files.zip" % (self.tree, BN2, BN2))
+        self.assert_sbom_refused(self.verify2(), "artifact unreadable")
+        write("%s/releases/%s/release-tokay-%s/tokay-target_files.zip" % (self.tree, BN2, BN2), b"not a zip")
+        self.assert_sbom_refused(self.verify2(), "artifact unreadable")
+        for d in self.devs:
+            self.target_files(d, "0.5.61.1", head)
+        self.assert_sbom_refused(self.verify2(), "version not X.Y.Z")
+        self.target_files("tokay", SBOM_VERSION, "b" * 40)
+        self.target_files("lynx", SBOM_VERSION, head)
+        self.assert_sbom_refused(self.verify2(), "source commits differ")
+        for d in self.devs:
+            self.target_files(d, SBOM_VERSION, head[:12])
+        self.assert_sbom_refused(self.verify2(), "source commits differ")
+
+    def test_sbom_head_not_the_source_commit(self):
+        head = self.sbom_fixture(sources=["a" * 40] * 2)
+        self.assertNotEqual(head, "a" * 40)
+        self.assert_sbom_refused(self.verify2(), "checkout not at the source commit")
+
+    def test_sbom_head_not_the_release_commit(self):
+        self.sbom_fixture(commit="0123abcd")
+        self.assert_sbom_refused(self.verify2(), "checkout not at the source commit")
+
+    def test_sbom_modified_checkout(self):
+        self.sbom_fixture()
+        write(self.repo + "/tracked.txt", "two\n")
+        self.assert_sbom_refused(self.verify2(), "checkout modified")
+
+    def test_sbom_existing_is_kept(self):
+        self.sbom_fixture()
+        write(self.sbom_file(), b"the bytes of an earlier SBOM\n")
+        res = self.verify2()
+        self.assertEqual(res["sbom"], {"result": "already written", "file": os.path.basename(self.sbom_file()),
+                                       "reason": ""})
+        self.assertEqual(read(self.sbom_file(), "rb"), b"the bytes of an earlier SBOM\n")
+        self.assertEqual(self.gensbom_calls(), [], "gen-sbom ran over an existing SBOM")
+        self.assertIn("SBOM already written: " + os.path.basename(self.sbom_file()), self.page2())
+
+    def test_sbom_gen_refusal(self):
+        self.sbom_fixture()
+        write(self.fix + "/gensbom.mode", "refuse")
+        line = "gen-sbom: REFUSED -- core/agent/go.mod: example.org/m v1.0.0 has no row"
+        res = self.verify2()
+        self.assertEqual(res["sbom"], {"result": "not written", "file": "", "reason": line})
+        self.assertFalse(os.path.exists(self.sbom_file()))
+        page = self.page2()
+        self.assertIn("SBOM not written: " + line, page)
+        self.assertIn("/release/%s/details/sbom" % BN2, page)
+        st, _, d = self.req("GET", "/release/%s/details/sbom" % BN2)
+        self.assertEqual(st, 200)
+        self.assertIn("a second refusal", d.decode())
+        self.assertNotIn(line, read(self.state + "/log.jsonl"))
+        # a later attempt that does not run gen-sbom leaves no Details of the old refusal
+        write(self.repo + "/tracked.txt", "two\n")
+        self.assertEqual(self.verify2()["sbom"]["reason"], "checkout modified")
+        self.assertNotIn("/details/sbom", self.page2())
+
+    def test_sbom_older_verify_record_renders(self):
+        self.sbom_fixture()
+        write(self.state + "/results/%s/verify.json" % BN2,
+              json.dumps({"devices": {"lynx": "pass", "tokay": "pass"}, "rc": 0, "utc": "x", "login": LOGIN}))
+        page = self.page2()
+        self.assertIn("lynx <span class=ok>pass</span>", page)
+        self.assertNotIn("SBOM", page)
+
+    def test_real_gen_sbom_declares_the_flags_the_desk_passes(self):
+        real = os.path.join(HERE, "..", "..", "..", "ci", "gen-sbom.py")
+        p = subprocess.run([sys.executable, "-I", real, "--help"], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        usage = p.stdout.decode()
+        for flag in ("--repo", "--version", "--build", "--created", "-o"):
+            self.assertRegex(usage, r"(^|[\s\[])%s[\s\]]" % flag, flag)
+        src = read(DESK_PATH)
+        for flag in ('"--repo"', '"--version"', '"--build"', '"--created"', '"-o"'):
+            self.assertIn(flag, src)
 
     # ---- CORS ----
     def test_cors_null_on_two_routes_and_absent_elsewhere(self):
@@ -1142,6 +1344,430 @@ class DeskTest(unittest.TestCase):
             self.assertEqual(desk.cmd_serve(["--name", NAME, "--port", "1", "--socket", "x"]), 2)
         self.assertIn("--socket PATH", err.getvalue())
 
+    # ---- the maintainer's acts, docs/release-desk.md §9.3 and §9.5 slice 1, NWP-20261217-27 ----
+    OPEN = "/api/open"
+    CANARY = "/api/release/%s/canary-pass" % BN
+    ACT_BODY = {"commit": MARKER}   # a body the gate must never read or log
+
+    def as_login(self, login):
+        return dict(GOOD, **{"Tailscale-User-Login": login})
+
+    def act(self, path, login, method="POST"):
+        st, _, d = self.req(method, path, self.as_login(login), self.ACT_BODY if method == "POST" else None)
+        return st, json.loads(d)
+
+    def refusals(self):
+        p = self.state + "/log.jsonl"
+        return [l for l in self.log() if l["action"] == "maintainer-only"] if os.path.exists(p) else []
+
+    def assert_refused_once(self, path, bn, login=OTHER):
+        before = len(self.refusals())
+        self.assertEqual(self.act(path, login), (403, {"error": "maintainer only"}))
+        new = self.refusals()[before:]
+        self.assertEqual([(l["login"], l["bn"], l["device"], l["result"]) for l in new], [(login, bn, "-", "refused")])
+        self.assertNotIn(MARKER, read(self.state + "/log.jsonl"))
+
+    def test_open_is_maintainer_only(self):
+        os.environ["NOWHERE_DESK_MAINTAINER"] = LOGIN
+        self.assert_refused_once(self.OPEN, "-")
+
+    def test_canary_pass_is_maintainer_only(self):
+        os.environ["NOWHERE_DESK_MAINTAINER"] = LOGIN
+        self.assert_refused_once(self.CANARY, BN)
+
+    def test_the_maintainer_passes_the_gate(self):
+        os.environ["NOWHERE_DESK_MAINTAINER"] = LOGIN
+        for path in (self.OPEN, self.CANARY):
+            self.assertEqual(self.act(path, LOGIN), (404, {"error": "not found"}), path)
+        self.assertEqual(self.refusals(), [])
+
+    def test_unset_maintainer_refuses_every_login(self):
+        for value in (None, "", "   ", "two words"):
+            if value is None:
+                os.environ.pop("NOWHERE_DESK_MAINTAINER", None)
+            else:
+                os.environ["NOWHERE_DESK_MAINTAINER"] = value
+            self.assertIsNone(desk.maintainer_login(), value)
+            self.assertFalse(desk.is_maintainer(LOGIN), value)
+            self.assert_refused_once(self.OPEN, "-", LOGIN)
+            self.assert_refused_once(self.CANARY, BN, LOGIN)
+
+    def test_maintainer_login_is_read_per_call_and_stripped(self):
+        os.environ["NOWHERE_DESK_MAINTAINER"] = "  %s \n" % LOGIN
+        self.assertEqual(desk.maintainer_login(), LOGIN)
+        self.assertTrue(desk.is_maintainer(LOGIN))
+        os.environ["NOWHERE_DESK_MAINTAINER"] = OTHER
+        self.assertEqual(desk.maintainer_login(), OTHER)
+        self.assertFalse(desk.is_maintainer(LOGIN))
+        self.assertEqual(self.act(self.OPEN, OTHER), (404, {"error": "not found"}))
+
+    def test_near_logins_are_refused(self):
+        os.environ["NOWHERE_DESK_MAINTAINER"] = LOGIN
+        for login in (LOGIN + "x", LOGIN[:-1], LOGIN.upper(), LOGIN.split("@")[0]):
+            self.assertFalse(desk.is_maintainer(login), login)
+            self.assert_refused_once(self.OPEN, "-", login)
+            self.assert_refused_once(self.CANARY, BN, login)
+
+    def test_only_post_on_the_exact_paths_is_an_act(self):
+        os.environ["NOWHERE_DESK_MAINTAINER"] = LOGIN
+        for login in (LOGIN, OTHER):
+            for path in (self.OPEN, self.CANARY):
+                self.assertEqual(self.act(path, login, "GET"), (404, {"error": "not found"}), (login, path))
+            for path in (self.OPEN + "/x", "/api/release/202611200/canary-pass", self.CANARY + "/x"):
+                self.assertEqual(self.act(path, login), (404, {"error": "not found"}), (login, path))
+        self.assertEqual(self.refusals(), [])
+
+    def test_the_maintainer_check_comes_after_login_host_and_origin(self):
+        os.environ["NOWHERE_DESK_MAINTAINER"] = LOGIN
+        h = self.as_login(OTHER)
+        for bad, why in ((dict(h, Origin="https://evil.example"), "cross-origin request"),
+                         (dict(h, Host="evil.example"), "wrong host")):
+            st, _, d = self.req("POST", self.OPEN, bad, self.ACT_BODY)
+            self.assertEqual((st, json.loads(d)), (403, {"error": why}))
+        self.assertEqual(self.refusals(), [])
+
+    def test_refused_before_any_body_read(self):
+        os.environ["NOWHERE_DESK_MAINTAINER"] = LOGIN
+
+        class NoRead(object):
+            def __getattr__(self, name):
+                raise AssertionError("the gate read the body (%s)" % name)
+
+        h = desk.Handler.__new__(desk.Handler)
+        h.server, h.command, h.path, h.request_version = self.srv, "POST", self.OPEN, "HTTP/1.1"
+        h.requestline, h.client_address = "POST %s HTTP/1.1" % self.OPEN, ("127.0.0.1", 0)
+        h.headers = dict(self.as_login(OTHER), **{"Content-Length": "40"})
+        h.rfile, h.wfile = NoRead(), io.BytesIO()
+        h.do_POST()
+        out = h.wfile.getvalue()
+        self.assertEqual(out.split(b"\r\n", 1)[0].split(b" ")[1], b"403", out[:40])
+        self.assertTrue(out.endswith(b'{"error": "maintainer only"}'), out[-60:])
+
+    def test_existing_posts_unchanged_for_other_logins(self):
+        os.environ["NOWHERE_DESK_MAINTAINER"] = LOGIN
+        h = self.as_login(OTHER)
+        write(self.fix + "/pf.stdout", self.ALL_OK + "PREFLIGHT\tOK\t-\tend\tPASS\n")
+        st, _, d = self.req("POST", "/api/release/%s/preflight" % BN, h)
+        self.assertEqual(st, 200, d)
+        self.assertIn("ready", json.loads(d))
+        st, _, d = self.req("POST", "/api/release/%s/verify" % BN, h)
+        self.assertEqual(st, 200, d)
+        self.assertIn("devices", json.loads(d))
+        st, d = self.post_sig("!", headers=h)
+        self.assertEqual((st, d), (400, {"result": "refused", "reason": "bad request"}))
+        st, _, d = self.req("POST", "/api/release/%s/sign" % BN, h, {"passphrase": PASS})
+        self.assertEqual((st, json.loads(d)), (403, {"error": "not private"}))
+        self.assertEqual(self.refusals(), [])
+
+    def serve_stderr(self, value):
+        if value is None:
+            os.environ.pop("NOWHERE_DESK_MAINTAINER", None)
+        else:
+            os.environ["NOWHERE_DESK_MAINTAINER"] = value
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(desk.cmd_serve(["--name", NAME, "--port", "0", "--idle", "0"]), 0)
+        return err.getvalue()
+
+    def test_serve_says_when_the_maintainer_is_not_set(self):
+        line = ("release_desk.py serve: NOWHERE_DESK_MAINTAINER is not set: the maintainer's forms answer 403 to "
+                "every login\n")
+        self.assertEqual(self.serve_stderr(None), line)
+        self.assertEqual(self.serve_stderr(""), line)
+        self.assertEqual(self.serve_stderr("two words"), line)
+        self.assertEqual(self.serve_stderr(LOGIN), "")
+
+
+    # ---- public checks (runbook §7; §9.4 check 6, §9.5 slice 11; NWP-20261217-29) ----
+    def placed(self, dev="lynx"):
+        """The device's manifest handed out and its .sig placed, as the Desk leaves them."""
+        desk.record_handout(LOGIN, BN, dev, read(self.manifest(dev), "rb"), "listed")
+        write(self.sig(dev), GOOD_SIG)
+
+    def edge(self, over=None, dev="lynx"):
+        """A fake edge keyed by (method, URL) serving exactly the files on disk; `over` replaces routes. Every call is
+        recorded in self.calls."""
+        man, sig = read(self.manifest(dev), "rb"), read(self.sig(dev), "rb")
+        img = json.loads(man)["images"][0]
+        self.routes = {("GET", self.murl(dev)): (200, {}, man), ("GET", self.murl(dev) + ".sig"): (200, {}, sig),
+                       ("HEAD", EDGE + img["url"]): (200, {"content-length": str(img["size"])}, b"")}
+        self.routes.update(over or {})
+        self.calls = []
+
+        def fake(method, url, cap):
+            self.calls.append((method, url, cap))
+            st, h, body = self.routes.get((method, url), (404, {}, b"not here"))
+            return st, dict(h), body[:cap]
+
+        old = desk.fetch
+        desk.fetch = fake
+        self.addCleanup(setattr, desk, "fetch", old)
+        os.environ["NOWHERE_DESK_INSTALLER_BASE"] = EDGE
+
+    @staticmethod
+    def murl(dev="lynx"):
+        return "%s/install/endospore/%s/manifest.json" % (EDGE, dev)
+
+    def img_url(self, dev="lynx"):
+        return EDGE + json.loads(read(self.manifest(dev), "rb"))["images"][0]["url"]
+
+    def public(self, dev="lynx", headers=None):
+        st, _, d = self.req("POST", "/api/release/%s/public/%s" % (BN, dev), headers)
+        self.replies.append(d)
+        return st, json.loads(d)
+
+    def checks(self, dev="lynx"):
+        st, j = self.public(dev)
+        self.assertEqual(st, 200, j)
+        self.assertEqual([c["id"] for c in j["checks"]], ["a", "b", "c", "d"])
+        return {c["id"]: c for c in j["checks"]}
+
+    def oks(self, c):
+        return "".join(k for k in "abcd" if c[k]["ok"])
+
+    def test_public_all_four_pass(self):
+        self.placed()
+        self.edge()
+        c = self.checks()
+        self.assertEqual(self.oks(c), "abcd", c)
+        self.assertEqual(self.calls, [("GET", self.murl(), desk.MANIFEST_MAX + 1), ("GET", self.murl() + ".sig", 4097),
+                                      ("HEAD", self.img_url(), 0)])
+        self.assertEqual(self.img_url(), EDGE + "/install/endospore/lynx/%s/img/factory.zip" % VERSION)
+        for _, u, _ in self.calls:
+            self.assertNotIn("?", u)
+        saved = json.loads(read(self.state + "/results/%s/public-lynx.json" % BN))
+        self.assertEqual(saved["checks"], [c[k] for k in "abcd"])
+        self.assertEqual(saved["login"], LOGIN)
+        last = self.log()[-1]
+        self.assertEqual({k: v for k, v in last.items() if k != "utc"},
+                         {"login": LOGIN, "action": "public", "bn": BN, "device": "lynx", "result": "pass"})
+        pg = self.page()
+        self.assertLess(pg.index("<h2>Manifests</h2>"), pg.index("<h2>Public checks</h2>"))
+        self.assertIn("run('/api/release/%s/public/lynx')" % BN, pg)
+        self.assertNotIn("/public/tokay", pg)
+        self.assertIn("after its signature is placed", pg)
+        self.assertEqual(pg.count("<tr class=ok><td>&#10003;</td>"), 4)
+        self.assertEqual(self.rstate(), "waiting for preflight")
+
+    def test_public_build_mismatch_fails_a(self):
+        self.placed()
+        other = read(self.manifest("lynx"), "rb").replace(('"build": "%s"' % BN).encode(), b'"build": "2026112002"')
+        self.edge({("GET", self.murl()): (200, {}, other)})
+        c = self.checks()
+        self.assertFalse(c["a"]["ok"])
+        self.assertEqual((c["a"]["reason"], c["a"]["url"]), ("build is not this release", self.murl()))
+        self.assertEqual(self.oks(c), "bc")
+        self.assertEqual(self.log()[-1]["result"], "fail a,d")
+        pg = self.page()
+        self.assertIn("build is not this release", pg)
+        self.assertIn(self.murl(), pg)
+
+    def test_public_sig_404_fails_b(self):
+        self.placed()
+        self.edge({("GET", self.murl() + ".sig"): (404, {}, b"")})
+        c = self.checks()
+        self.assertEqual((c["b"]["reason"], c["b"]["url"]), ("not HTTP 200", self.murl() + ".sig"))
+        self.assertEqual(self.oks(c), "ac")
+
+    def test_public_content_length_off_by_one_fails_c(self):
+        self.placed()
+        size = json.loads(read(self.manifest("lynx"), "rb"))["images"][0]["size"]
+        self.edge({("HEAD", self.img_url()): (200, {"content-length": str(size + 1)}, b"")})
+        c = self.checks()
+        self.assertEqual((c["c"]["reason"], c["c"]["url"]), ("Content-Length is not the signed size", self.img_url()))
+        self.assertEqual(self.oks(c), "abd")
+
+    def test_public_edge_size_only_differs_c_passes_d_fails(self):
+        self.placed()
+        m = json.loads(read(self.manifest("lynx"), "rb"))
+        m["images"][0]["size"] += 1
+        self.edge({("GET", self.murl()): (200, {}, (json.dumps(m, indent=1) + "\n").encode())})
+        c = self.checks()
+        self.assertTrue(c["c"]["ok"], c["c"])
+        self.assertTrue(c["a"]["ok"], c["a"])
+        self.assertEqual((c["d"]["reason"], c["d"]["url"]), ("edge manifest is not the manifest on disk", self.murl()))
+
+    def test_public_disk_rewritten_after_handout_fails_d(self):
+        self.placed()
+        self.edge()   # the edge serves the handed-out bytes
+        write(self.manifest("lynx"), self.manifest_bytes(read(self.webfactory("lynx"), "rb"), " "))
+        c = self.checks()
+        self.assertFalse(c["d"]["ok"], c["d"])
+        self.assertEqual(c["d"]["url"], self.murl())
+        self.assertEqual(self.oks(c), "abc")
+
+    def test_public_edge_sig_different_fails_d(self):
+        self.placed()
+        self.edge({("GET", self.murl() + ".sig"): (200, {}, (GOOD_SIG + "\n").encode())})
+        c = self.checks()
+        self.assertEqual((c["d"]["reason"], c["d"]["url"]),
+                         ("edge signature is not the placed signature", self.murl() + ".sig"))
+        self.assertEqual(self.oks(c), "abc")
+
+    def test_public_handout_not_disk_fails_d(self):
+        self.placed()
+        write(self.state + "/handouts/%s/lynx" % BN, hashlib.sha256(b"other bytes").hexdigest())
+        self.edge()
+        c = self.checks()
+        self.assertEqual(c["d"]["reason"], "edge manifest is not the manifest handed out")
+        self.assertEqual(self.oks(c), "abc")
+        os.unlink(self.state + "/handouts/%s/lynx" % BN)
+        c = self.checks()
+        self.assertEqual(c["d"]["reason"], "manifest was never handed out")
+
+    def test_public_redirect_fails_naming_both(self):
+        self.placed()
+        self.edge({("GET", self.murl()): (301, {"location": "/elsewhere/manifest.json"}, b"")})
+        c = self.checks()
+        self.assertEqual(c["a"]["reason"], "redirect refused")
+        self.assertEqual(c["a"]["url"], "%s -> %s/elsewhere/manifest.json" % (self.murl(), EDGE))
+        self.assertEqual(self.oks(c), "bc")
+        self.assertNotIn(("GET", EDGE + "/elsewhere/manifest.json", desk.MANIFEST_MAX + 1), self.calls)
+
+    def test_public_edge_body_past_a_full_size_manifest_fails(self):
+        # RF-001: a disk manifest of exactly MANIFEST_MAX bytes; the edge serves it plus a suffix and no
+        # Content-Length. The capped prefix equals the disk bytes, so only the over-cap read can catch it.
+        man = read(self.manifest("lynx"), "rb")
+        full = man + b" " * (desk.MANIFEST_MAX - len(man))
+        write(self.manifest("lynx"), full)
+        self.placed()
+        self.edge({("GET", self.murl()): (200, {}, full + b"WRONG-EDGE-SUFFIX")})
+        c = self.checks()
+        self.assertEqual((c["a"]["reason"], c["a"]["url"]), ("edge body is over its cap", self.murl()))
+        self.assertEqual((c["d"]["reason"], c["d"]["url"]), ("edge manifest not fetched", self.murl()))
+        self.assertEqual(self.oks(c), "bc")
+        self.edge()   # the same full-size manifest, served exactly, passes all four
+        self.assertEqual(self.oks(self.checks()), "abcd")
+        sig = read(self.sig("lynx"), "rb")
+        self.edge({("GET", self.murl() + ".sig"): (200, {}, sig + b"\n" * (4097 - len(sig)))})
+        c = self.checks()
+        self.assertEqual((c["b"]["reason"], c["b"]["url"]), ("edge body is over its cap", self.murl() + ".sig"))
+        self.assertEqual(self.oks(c), "ac")
+
+    def test_public_base_refusals(self):
+        self.placed()
+        self.edge()
+        for base in (None, "http://installer.example", "https://installer.example/x", "https://installer.example:8443",
+                     "https://Installer.example", "https://u@installer.example", "https://installer.example/",
+                     "https://installer.example?q", "https://installer.example#f", " https://installer.example",
+                     "https://installer.example\n", "", "https://"):
+            if base is None:
+                os.environ.pop("NOWHERE_DESK_INSTALLER_BASE", None)
+            else:
+                os.environ["NOWHERE_DESK_INSTALLER_BASE"] = base
+            self.assertEqual(self.public(), (409, {"error": "no installer base"}), repr(base))
+            self.assertIsNone(desk.installer_base(), repr(base))
+        self.assertEqual(self.calls, [])
+        not_set = "<p class=fail>%s</p>" % html_escape(desk.DESK_WORDS["no installer base"])
+        self.assertIn(not_set, self.page())
+        os.environ["NOWHERE_DESK_INSTALLER_BASE"] = EDGE
+        self.assertEqual(desk.installer_base(), EDGE)
+        self.assertNotIn(not_set, self.page())
+
+    def test_public_image_url_outside_the_path_is_never_fetched(self):
+        zip_bytes = read(self.webfactory("lynx"), "rb")
+        for url in ("/install/endospore/tokay/%s/img/factory.zip" % VERSION, "/install/endospore/lynx/../x.zip",
+                    "/install/endospore/lynx//x.zip", "/install/endospore/lynx/x.zip?a", "/install/endospore/lynx/x#a",
+                    "https://evil.example/install/endospore/lynx/x.zip", "/install/endospore/lynx/", "/elsewhere",
+                    "/install/endospore/lynx/a:b"):
+            write(self.manifest("lynx"), self.manifest_bytes(zip_bytes, url=url))
+            self.placed()
+            self.edge()
+            c = self.checks()
+            self.assertEqual(c["c"]["reason"], "image URL not on the installer path", url)
+            self.assertEqual([m for m, _, _ in self.calls], ["GET", "GET"], url)
+            self.assertEqual(self.oks(c), "abd", url)
+            self.assertIsNone(desk.public_urls(EDGE, "lynx", json.loads(read(self.manifest("lynx"), "rb")))[2])
+        self.assertEqual(desk.public_urls(EDGE, "lynx", {"images": [{"url": "/install/endospore/lynx/1/img/f.zip"}]}),
+                         (self.murl(), self.murl() + ".sig", EDGE + "/install/endospore/lynx/1/img/f.zip"))
+
+    def test_public_no_sig_is_409_and_fetches_nothing(self):
+        desk.record_handout(LOGIN, BN, "lynx", read(self.manifest("lynx"), "rb"), "listed")
+        write(self.sig("lynx"), GOOD_SIG)
+        self.edge()
+        os.unlink(self.sig("lynx"))
+        self.assertEqual(self.public(), (409, {"error": "no signature placed"}))
+        self.assertEqual(self.calls, [])
+        self.assertFalse(os.path.exists(self.state + "/results/%s/public-lynx.json" % BN))
+
+    def test_public_busy_is_409(self):
+        self.placed()
+        self.edge()
+        self.assertTrue(desk.CHILD_LOCK.acquire(blocking=False))
+        try:
+            self.assertEqual(self.public(), (409, {"error": "busy"}))
+        finally:
+            desk.CHILD_LOCK.release()
+        self.assertEqual(self.calls, [])
+        self.assertEqual(self.oks(self.checks()), "abcd")
+
+    def test_public_unknown_and_cross_origin(self):
+        self.placed()
+        self.edge()
+        self.assertEqual(self.public("pixel")[0], 404)
+        st, _, _ = self.req("POST", "/api/release/2026112099/public/lynx")
+        self.assertEqual(st, 404)
+        self.assertEqual(self.public(headers=dict(GOOD, Origin="https://evil.example"))[0], 403)
+        self.assertEqual(self.calls, [])
+
+    def test_public_log_and_reply_carry_no_body(self):
+        self.placed()
+        body = b"EDGE-BODY-SENTINEL-4711"
+        self.edge({("GET", self.murl() + ".sig"): (200, {}, body),
+                     ("GET", self.murl()): (200, {}, read(self.manifest("lynx"), "rb") + body)})
+        c = self.checks()
+        self.assertEqual(self.oks(c), "bc")
+        text = read(self.state + "/log.jsonl") + read(self.state + "/results/%s/public-lynx.json" % BN)
+        text += b"".join(self.replies).decode() + self.page()
+        for secret in (body.decode(), MARKER, GOOD_SIG):
+            self.assertNotIn(secret, text)
+
+    def test_public_real_fetch_refuses_redirect_and_caps(self):
+        seen = []
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def answer(self, body):
+                seen.append((self.command, self.path))
+                if self.path.endswith("/manifest.json"):
+                    self.send_response(301)
+                    self.send_header("Location", "/second")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                if self.command != "HEAD":
+                    self.wfile.write(body)
+
+            def do_GET(self):
+                self.answer(b"B" * 10000)
+
+            def do_HEAD(self):
+                self.answer(b"B" * 10000)
+
+        srv = http.server.HTTPServer(("127.0.0.1", 0), H)
+        t = threading.Thread(target=srv.serve_forever, args=(0.05,), daemon=True)
+        t.start()
+        try:
+            base = "http://127.0.0.1:%d" % srv.server_address[1]
+            st, h, body = desk.fetch("GET", base + "/big", 100)
+            self.assertEqual((st, len(body)), (200, 100))
+            st, h, body = desk.fetch("HEAD", base + "/big", 0)
+            self.assertEqual((st, h.get("content-length"), body), (200, "10000", b""))
+            self.placed()
+            c = {x["id"]: x for x in desk.run_public_checks(BN, "lynx", base)}
+            man = base + "/install/endospore/lynx/manifest.json"
+            self.assertEqual((c["a"]["ok"], c["a"]["reason"]), (False, "redirect refused"))
+            self.assertEqual(c["a"]["url"], "%s -> %s/second" % (man, base))
+            self.assertNotIn(("GET", "/second"), seen)
+            self.assertIn(("GET", "/install/endospore/lynx/manifest.json"), seen)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            t.join(10)
 
 # (name, exact old text in release_desk.py, new text, the test that must convict it)
 MUTANTS = [
@@ -1240,6 +1866,48 @@ MUTANTS = [
      'if not CHILD_LOCK.acquire(timeout=SIG_QUEUE_WAIT):\n        log_action(login, "signature"',
      "test_second_child_is_409"),
     ("Q4 the drop's files sent at once", "q=q.then(", "q.then(", "test_drop_handler_sends_one_after_another"),
+    # the maintainer's acts, NWP-20261217-27
+    ("M1 the maintainer guard removed from the gate", "if act and not is_maintainer(self.login()):", "if False:",
+     "test_open_is_maintainer_only"),
+    ("M2 a login that starts with the maintainer's passes", "return m is not None and login == m",
+     "return m is not None and login.startswith(m)", "test_near_logins_are_refused"),
+    ("M3 unset maintainer allows every login", "return m is not None and login == m", "return m is None or login == m",
+     "test_unset_maintainer_refuses_every_login"),
+    ("M4 the canary-pass row dropped", '    ("POST", r"/api/release/([0-9]{10})/canary-pass"),\n', "",
+     "test_canary_pass_is_maintainer_only"),
+    ("M5 the guard on every POST", "if act and not is_maintainer(self.login()):",
+     'if (act or self.command == "POST") and not is_maintainer(self.login()):',
+     "test_existing_posts_unchanged_for_other_logins"),
+    # the SBOM, NWP-20261217-30
+    ("B1 the SBOM after a failed device", 'if not devs or any(devices.get(d) != "pass" for d in devs):',
+     "if not devs:", "test_sbom_skipped_when_a_device_fails"),
+    ("B2 the first device's version taken without comparing", "if len(set(v for v, _ in arts)) != 1:", "if False:",
+     "test_sbom_versions_differ"),
+    ("B3 the HEAD check dropped", "if head != src:", "if False:", "test_sbom_head_not_the_source_commit"),
+    ("B4 the porcelain check dropped", "if status is None or status.strip():", "if status is None:",
+     "test_sbom_modified_checkout"),
+    ("B5 an existing SBOM rewritten", "if os.path.exists(path):   # never rewritten", "if False:   # never rewritten",
+     "test_sbom_existing_is_kept"),
+    ("B6 -I dropped", '["python3", "-I", ', '["python3", ', "test_sbom_written_when_every_device_passes"),
+    # the public checks, NWP-20261217-29
+    ("P1 the build comparison removed", 'if not isinstance(em, dict) or em.get("build") != bn:',
+     "if not isinstance(em, dict):", "test_public_build_mismatch_fails_a"),
+    ("P2 Content-Length against the edge manifest's size", "if clen != size:",
+     'if clen != json.loads(em_body.decode("utf-8"))["images"][0]["size"]:',
+     "test_public_edge_size_only_differs_c_passes_d_fails"),
+    ("P3 the manifest byte comparison removed", "elif em_body != disk_man:", "elif False:",
+     "test_public_disk_rewritten_after_handout_fails_d"),
+    ("P4 the .sig comparison removed", "elif es_body != disk_sig:", "elif False:",
+     "test_public_edge_sig_different_fails_d"),
+    ("P5 redirects followed", "headers, newurl):\n        return None",
+     "headers, newurl):\n        return urllib.request.HTTPRedirectHandler.redirect_request("
+     "self, req, fp, code, msg, headers, newurl)", "test_public_real_fetch_refuses_redirect_and_caps"),
+    ("P6 http:// accepted as the installer base", 'INSTALLER_BASE_RE = re.compile(r"https://',
+     'INSTALLER_BASE_RE = re.compile(r"https?://', "test_public_base_refusals"),
+    ("P7 the .sig-placed precondition removed", "def sig_placed(bn, dev):\n    return os.path.isfile(",
+     "def sig_placed(bn, dev):\n    return True or os.path.isfile(", "test_public_no_sig_is_409_and_fetches_nothing"),
+    ("P8 a capped prefix judged as the edge body", "fetch(method, url, cap + 1 if cap > 0 else 0)",
+     "fetch(method, url, cap)", "test_public_edge_body_past_a_full_size_manifest_fails"),
 ]
 CHILD_TIMEOUT = 120
 

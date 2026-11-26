@@ -22,8 +22,10 @@
 # applies the look before its first view; no nApps source but NappsLook holds a colour literal; no LocalSocket and no
 # INTERNET permission; the manifest declares AppDetailActivity exported="false"; the page's two links send
 # "your-apps" and "help-your-apps" (equal to LandingLine's) to ProfileActivity; M's words appear verbatim;
-# MaterializingActivity and PlayFetchAskActivity read GatePalette.GLOBAL_KEY before super.onCreate and take the light
-# dialog theme only in light mode; MaterializingActivity's spinner takes look.accent, not StatusLine.BUSY.
+# MaterializingActivity and PlayFetchAskActivity read GatePalette.GLOBAL_KEY before super.onCreate; MaterializingActivity
+# takes the light dialog theme only in light mode, and PlayFetchAskActivity sets no theme and calls GatePalette.use(look)
+# before it draws its design A sheet (NWP-20261217-26); MaterializingActivity's spinner takes look.accent, not
+# StatusLine.BUSY.
 #
 # Exit codes: 0 pass, 1 a case or a pin failed (or a mutant survived), 2 a source is missing or no javac. A cases
 # compile failure does not stop the pins: they still run, and the suite then fails.
@@ -180,6 +182,28 @@ read_before() {
   echo "$lsuper"
 }
 
+# use_before <file> <pin> -> the look read through forLook before super.onCreate, then GatePalette.use(look) after it
+# and before the one SheetDialog.confirmHeld( (the sheet draws in GatePalette.active()), and no setTheme( in onCreate
+# (NWP-20261217-26: the question is a design A sheet over a translucent activity, so no dialog theme is set).
+use_before() {
+  local f="$1" pin="$2" b lsuper lread luse lsheet n bad=0
+  b=$(nocomment "$(body "$f" 'protected void onCreate(Bundle b) {')")
+  [ -n "$b" ] || { echo "--- FAIL ${pin}: no onCreate(Bundle b) in $f" >&2; return 1; }
+  lsuper=$(one "$b" 'super.onCreate(b);' "$pin") || return 1
+  lread=$(one "$b" "$GREAD" "$pin") || bad=1
+  luse=$(one "$b" 'GatePalette.use(look);' "$pin use") || bad=1
+  lsheet=$(one "$b" 'SheetDialog.confirmHeld(' "$pin sheet") || bad=1
+  if [ "$bad" = 0 ]; then
+    [ "$lread" -lt "$lsuper" ] || { echo "--- FAIL ${pin}: the look is read at $lread, not before super.onCreate at $lsuper" >&2; bad=1; }
+    [ "$lsuper" -lt "$luse" ] && [ "$luse" -lt "$lsheet" ] || {
+      echo "--- FAIL ${pin} use: GatePalette.use(look); at $luse is not after super.onCreate ($lsuper) and before the sheet ($lsheet)" >&2; bad=1; }
+  fi
+  n=$(printf '%s\n' "$b" | grep -c 'setTheme(' || true)
+  [ "$n" = 0 ] || { echo "--- FAIL ${pin} theme: $n setTheme( lines in onCreate, want 0 (the sheet takes the look)" >&2; bad=1; }
+  [ "$bad" = 0 ] || return 1
+  echo "$lsuper"
+}
+
 # tree <dir> -> a copy of every source the suite reads: <dir>/napps (every nApps .java and the manifest) and
 # <dir>/chooser (CFILES)
 tree() {
@@ -331,10 +355,11 @@ WORDS
   # D5 no in-screen Back link on the page (#74c): the system Back returns to the list.
   none_re "$(nocomment "$(cat "$ad")")" '"[^"]*\bBack\b[^"]*"' 'D5 a Back link on the app page' || fails=1
 
-  # M1/M2 MaterializingActivity; P1/P2 PlayFetchAskActivity: the Global key through forLook, then the light dialog
-  # theme only in light mode, both before super.onCreate.
+  # M1/M2 MaterializingActivity: the Global key through forLook, then the light dialog theme only in light mode, both
+  # before super.onCreate. P1 PlayFetchAskActivity: the Global key through forLook before super.onCreate, then
+  # GatePalette.use(look) before its design A sheet is drawn (NWP-20261217-26).
   read_before "$ma" "$GREAD" "$GTHEME" 'M1' >/dev/null || fails=1
-  read_before "$pf" "$GREAD" "$GTHEME" 'P1' >/dev/null || fails=1
+  use_before "$pf" 'P1' >/dev/null || fails=1
 
   # M3 the spinner takes the look's accent, not the dark set's StatusLine.BUSY.
   b=$(nocomment "$(cat "$ma")")
@@ -388,7 +413,7 @@ mut 'X3 a DARK value changed' $NL_ 's/0xFF8FA3A6/0xFF8FA3A7/' 'D1 DARK muted'
 mut 'X4 LIGHT warn below 4.5:1' $NL_ 's/(warn\s*= light \? )0xFF8A5A00/${1}0xFFC08A2E/' 'A1 LIGHT warn'
 mut "X5 NappsLook's key misspelt" $NL_ 's/"nowhere\.gate_look"/"nowhere.gate_lok"/' 'N1'
 mut "X6 MaterializingActivity's read removed" chooser/MaterializingActivity.java 's/\n[ \t]*look = GatePalette\.forLook\([^\n]*//' 'M1'
-mut "X7 PlayFetchAskActivity's setTheme unconditional" chooser/PlayFetchAskActivity.java 's/if \(look == GatePalette\.LIGHT\) setTheme\(/setTheme(/' 'P1 theme'
+mut "X7 PlayFetchAskActivity's GatePalette.use dropped" chooser/PlayFetchAskActivity.java 's/\n[ \t]*GatePalette\.use\(look\);//' 'P1 use'
 mut 'X8 a StoreActivity field back to a literal' $SA_ 's/static int BG(\s+)= NappsLook\.DARK\.bg;/static int BG${1}= 0xFF0E1214;/' 'S1'
 mut 'X9 the spinner back on StatusLine.BUSY' chooser/MaterializingActivity.java 's/valueOf\(look\.accent\)/valueOf(StatusLine.BUSY)/' 'M3'
 mut 'X10 applyLook removed from onCreate' $SA_ 's/\n[ \t]*applyLook\(light\);//' 'S4'

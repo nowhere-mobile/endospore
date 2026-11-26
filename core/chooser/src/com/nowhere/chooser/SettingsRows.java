@@ -75,6 +75,13 @@ final class SettingsRows {
         return true;
     }
 
+    /** "Calls", the call relay's profile switch (NWP-20261217-11, docs/call-relay.md 6.2a): a stored session that is
+     *  online. RELAY-PAIR, RELAY-OFF and RELAY-STATUS answer a LOCAL or offline session ERR-NOTSTORED. The row is drawn
+     *  only when RELAY-STATUS also lists a SIM (RelayCalls.shows). */
+    static boolean calls(String sessionType, boolean offline, boolean hasName) {
+        return "STORED".equals(sessionType) && !offline && hasName;
+    }
+
     /** "Mobile data, hotspot, location": shown when one of its rows is. mobile, hotspot and loc are the answers of
      *  MobileData.offered, Hotspot.offered and ProfileActivity.locOffered. */
     static boolean net(String sessionType, boolean offline, boolean hasName, boolean mobile, boolean hotspot, boolean loc) {

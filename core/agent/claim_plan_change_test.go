@@ -301,7 +301,7 @@ func TestClaimPlanChange_ALeaseWithoutBuyGBNeverCarriesTheField(t *testing.T) {
 	if _, _, err := g.leaseEntitled("cpcnobuy", nil, nil, map[string]int64{"blob/x": 1}, 1, 0, planChangeKeep, nil); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := g.leaseEntitledExpire("cpcnobuy", nil, nil, map[string]int64{"blob/x": 1}, 1, 0, planChangeKeep, nil, nil, nil); err != nil {
+	if _, _, err := g.leaseEntitledExpire("cpcnobuy", nil, nil, map[string]int64{"blob/x": 1}, 1, 0, planChangeKeep, nil, nil, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	if _, _, err := g.leaseEntitled("cpcnobuy", nil, nil, map[string]int64{"blob/x": 1}, 1, 0, planChangeConvert, nil); err != nil {

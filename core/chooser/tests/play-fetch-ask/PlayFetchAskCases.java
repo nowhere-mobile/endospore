@@ -5,7 +5,7 @@ import java.util.Collections;
 import java.util.List;
 import java.util.function.Predicate;
 
-/** Cases for PlayFetchAsk (NWP-20261114-14; WHERE, NWP-20261119-27), run by core/vendor-common/bin/test-play-fetch-ask-java.sh. */
+/** Cases for PlayFetchAsk (NWP-20261114-14; WHERE, NWP-20261119-27; the design A sheet, NWP-20261217-26), run by core/vendor-common/bin/test-play-fetch-ask-java.sh. */
 public class PlayFetchAskCases {
     static int failed;
 
@@ -106,6 +106,26 @@ public class PlayFetchAskCases {
         th.join();
 
         check("the static ASKER exists", PlayFetchAsk.ASKER != null, true);
+
+        // NWP-20261217-26: sheet() is the question as a design A sheet, routine: the label, the body, Download green
+        // in slot 0 and Not now outlined in slot 1, with the dialog's words exactly.
+        String body = PlayFetchAsk.message(136314880L);
+        PopupSheet.Confirm c = PlayFetchAsk.sheet("Maps", body);
+        check("sheet tone is ROUTINE", c.tone, PopupSheet.Tone.ROUTINE);
+        check("sheet title is the label", c.title, "Maps");
+        check("sheet context is the body", c.context, body);
+        check("sheet has no lines", c.lines.size(), 0);
+        check("sheet has two buttons", c.buttons.size(), 2);
+        check("slot 0 says Download", c.buttons.get(0).label, "Download");
+        check("slot 0 is GREEN_FILLED", c.buttons.get(0).style, PopupSheet.Style.GREEN_FILLED);
+        check("slot 1 says Not now", c.buttons.get(1).label, "Not now");
+        check("slot 1 is PopupSheet.NOT_NOW", c.buttons.get(1).label, PopupSheet.NOT_NOW);
+        check("slot 1 is OUTLINED", c.buttons.get(1).style, PopupSheet.Style.OUTLINED);
+        check("sheet breaks no popup rule", PopupSheet.violations(c), Collections.emptyList());
+        PopupSheet.Confirm n = PlayFetchAsk.sheet(null, PlayFetchAsk.UNKNOWN);
+        check("null label -> empty title", n.title, "");
+        check("null label: the context is the body", n.context, PlayFetchAsk.UNKNOWN);
+        check("null label: no popup rule broken", PopupSheet.violations(n), Collections.emptyList());
 
         if (failed > 0) {
             System.out.println(failed + " case(s) FAILED");

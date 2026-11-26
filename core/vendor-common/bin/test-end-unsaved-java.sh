@@ -172,6 +172,11 @@ mut "H2 lastSaveHeldText returns the old sentence"      's/return refusalCause\(
 mut "H3 lastSaveHeldText accepts a non-blocking scope"  's/if \(blockingScope\(s\[0\]\) && ("refused"\.equals\(s\[1\]\)\) return refusalCause)/if ($1/' || fails=$((fails+1))
 mut "H4 Back up now always says the data areas are saved" 's/\+ \(fDataRefused \? \(fHeld != null \? "\. " \+ fHeld : "\."\) : "\. Your data areas are saved\."\)\);/+ ". Your data areas are saved.");/' || fails=$((fails+1))
 mut "H5 Your data drops lastSaveHeldText"               's/String held = lastSaveHeldText\(verdict, o\.optString\("scopes", ""\), this::fmtWhen\);/String held = null;/' || fails=$((fails+1))
+# NWP-20261217-07 (h51 #2): a save refused deferred-missing / deferred-unchecked gets its own line, and stays RETRY.
+mut "M-D1 the deferred-missing dialog removed (D1)"      's/\n\s*if \(refusalNames\(refusal, "deferred-missing"\)\) \{\n.*?\n\s*\}//s' || fails=$((fails+1))
+mut "M-D2 the two deferred dialog tokens swapped (D3)"   's/refusalNames\(refusal, "deferred-missing"\)/SWAPPED_D2/; s/refusalNames\(refusal, "deferred-unchecked"\)/refusalNames(refusal, "deferred-missing")/; s/SWAPPED_D2/refusalNames(refusal, "deferred-unchecked")/' || fails=$((fails+1))
+mut "M-D3 guardFinal classes deferred-missing FINAL (D6)" 's/return "shrink"\.equals\(g\)/return "deferred-missing".equals(g) || "shrink".equals(g)/' || fails=$((fails+1))
+mut "M-D4 refusalCause drops the deferred-missing case (D5)" 's/\n\s*case "deferred-missing":\n\s*\/\/ NWP-20261217-07[^\n]*\n\s*s = [^;]*;\n\s*break;//' || fails=$((fails+1))
 mutg() { # mutg <label> <perl-expr> -- as mut, on ChooserActivity.java (the gate's notice, NWP-20261013-20)
   local d m rc; d=$(mktemp -d -p "$W"); m="$d/ChooserActivity.java"
   if ! perl -0pe "$2" "$GATE" > "$m"; then echo "  ERROR     $1 -- perl failed on the mutation"; rm -rf "$d"; return 1; fi

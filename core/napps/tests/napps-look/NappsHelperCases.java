@@ -36,7 +36,7 @@ final class NappsHelperCases {
     /** The notice string renderCatalog built before M, restated: the badges must carry exactly its parts. */
     private static String oldNotice(boolean notCurated, String[] af, String incompat) {
         StringBuilder notice = new StringBuilder();
-        if (notCurated) notice.append("Not curated by Nowhere");
+        if (notCurated) notice.append("Not curated by nowhere");
         if (af != null && af.length > 0) {
             if (notice.length() > 0) notice.append(" · ");
             notice.append("⚠ ");
@@ -85,7 +85,7 @@ final class NappsHelperCases {
         List<NappsBadges.Badge> row = NappsBadges.row(47990842L, "fdroid", NappsAction.GREY,
                 NappsBadges.notices(true, new String[] {"Ads"}, "Not built for this phone"));
         same("B2 row order", texts(row),
-                "~46 MB | F-Droid | In your apps · not on this phone yet | Not curated by Nowhere | ⚠ Ads | Not built for this phone");
+                "~46 MB | F-Droid | In your apps · not on this phone yet | Not curated by nowhere | ⚠ Ads | Not built for this phone");
         check("B2 grey is accent", row.size() > 2 && row.get(2).kind == NappsBadges.Kind.ACCENT, "the grey line is not ACCENT");
         check("B2 size is meta", row.get(0).kind == NappsBadges.Kind.META, "the size is not META");
         same("B3 no size, no source, no grey", texts(NappsBadges.row(0, "", null, null)), "");
@@ -93,12 +93,13 @@ final class NappsHelperCases {
         same("B4 no size", NappsBadges.size(0), null);
         same("B5 source fdroid", NappsBadges.sourceLabel("fdroid"), "F-Droid");
         same("B5 source play", NappsBadges.sourceLabel("play"), "Google Play");
+        same("B5 source nowhere", NappsBadges.sourceLabel("nowhere"), "nowhere");
         same("B5 source other", NappsBadges.sourceLabel("izzy"), "izzy");
         same("B5 source none", NappsBadges.sourceLabel(" "), null);
         same("B6 subline", NappsBadges.pageSubline("Cast", "fdroid"), "Cast · F-Droid");
         same("B6 subline no category", NappsBadges.pageSubline("", "fdroid"), "F-Droid");
         same("B6 subline no source", NappsBadges.pageSubline("Cast", ""), "Cast");
-        same("B7 curated words", NappsBadges.CURATED, "Curated by Nowhere");
+        same("B7 curated words", NappsBadges.CURATED, "Curated by nowhere");
         check("B8 notCurated by the pkg marker", NappsBadges.notCurated("a.b", "a.b"), "iconRef == pkg is curated");
         check("B8 curated by its icon", !NappsBadges.notCurated("a.b", "https://x/icon.png"), "an https icon is not curated");
         check("B8 no icon", !NappsBadges.notCurated("a.b", ""), "an empty iconRef is not curated");

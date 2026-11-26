@@ -18,7 +18,7 @@ import java.util.List;
 final class NappsBadges {
     private NappsBadges() {}
 
-    /** META: the size and the source (grey on surface2). ACCENT: the grey line and "Curated by Nowhere" (accent).
+    /** META: the size and the source (grey on surface2). ACCENT: the grey line and "Curated by nowhere" (accent).
      *  WARN: a notice (warn). */
     enum Kind { META, ACCENT, WARN }
 
@@ -34,8 +34,8 @@ final class NappsBadges {
         @Override public String toString() { return kind + ":" + text; }
     }
 
-    static final String NOT_CURATED = "Not curated by Nowhere";
-    static final String CURATED = "Curated by Nowhere";
+    static final String NOT_CURATED = "Not curated by nowhere";
+    static final String CURATED = "Curated by nowhere";
     /** At most this many anti-features are named, as before M. */
     static final int MAX_ANTI = 4;
 
@@ -79,7 +79,7 @@ final class NappsBadges {
         return sizeBytes > 0 ? "~" + humanBytes(sizeBytes) : null;
     }
 
-    /** The catalog's source word as M shows it: "fdroid" is "F-Droid", "nowhere" is "Nowhere", "play" is "Google
+    /** The catalog's source word as M shows it: "fdroid" is "F-Droid", "nowhere" is "nowhere", "play" is "Google
      *  Play"; any other word as it stands; null for none. */
     static String sourceLabel(String source) {
         if (source == null) return null;
@@ -87,7 +87,7 @@ final class NappsBadges {
         if (s.isEmpty()) return null;
         switch (s) {
             case "fdroid":  return "F-Droid";
-            case "nowhere": return "Nowhere";
+            case "nowhere": return "nowhere";
             case "play":    return "Google Play";
             default:        return s;
         }

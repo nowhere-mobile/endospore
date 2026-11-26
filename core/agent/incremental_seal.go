@@ -1091,6 +1091,9 @@ func groupCacheKey(g []walkEnt) string {
 // they stop sharing the chooser's group pro rata and become exact.
 func groupUnit(rel string, info os.FileInfo) string {
 	r := filepath.ToSlash(rel)
+	if u := convergeKeysUnit(r, info.IsDir()); u != "" {
+		return u // NWP-20261209-03: a #keys seal with NOWHERE_CONVERGE=1 groups each <pkg>.keys bundle as its own unit
+	}
 	if hp := chooserPkg + "/" + odHoldDirName + "/"; strings.HasPrefix(r, hp) && len(r) > len(hp) {
 		rest := r[len(hp):]
 		if i := strings.IndexByte(rest, '/'); i >= 0 {
@@ -1708,6 +1711,9 @@ func walkChunksExcl(src string, sc *fileScanCache, threshold int64, forceFull bo
 		rel, _ := filepath.Rel(src, p)
 		if rel == "." {
 			return nil
+		}
+		if convergeKeysSkip(rel, info.IsDir()) {
+			return nil // NWP-20261209-03: this bundle takes the remote side; the carry re-emits the stored one by hash
 		}
 		if info.IsDir() {
 			if dropPkgForRel(rel, dropPkgs) {

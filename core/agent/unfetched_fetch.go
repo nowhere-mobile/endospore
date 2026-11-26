@@ -625,6 +625,18 @@ func fetchOdData(base, name, pass, pkg, ceRoot, deRoot, dir string) (ceB, deB in
 	return ceB, deB, fetched, nil
 }
 
+// fetchOdDataStaged is fetchOdData with every chunk read through stage, the login daemon's sealed stage of pkg's data
+// (NWP-20261216-03, odStageReader): a chunk the stage holds whole comes from there, any other from the store as before.
+// stage "" reads every chunk from the store. The reader's counts are returned for the verb's one line.
+func fetchOdDataStaged(base, name, pass, pkg, ceRoot, deRoot, dir, stage string) (ceB, deB int64, fetched bool, sr *odStageReader, err error) {
+	sr = &odStageReader{dir: stage, next: cdcFetchChunk}
+	prev := cdcFetchChunk
+	cdcFetchChunk = sr.chunk // one verb is one process: this fetch's chunks, and nothing else, read through it
+	defer func() { cdcFetchChunk = prev }()
+	ceB, deB, fetched, err = fetchOdData(base, name, pass, pkg, ceRoot, deRoot, dir)
+	return ceB, deB, fetched, sr, err
+}
+
 // odScopedErr is a failure in one scope of a fetch. Its text is the scope and the error's code only (errCode, Q001): a
 // filesystem error repeats the source and target paths unquoted, the app's own file names among them, and roam.log's
 // scrub leaves an unquoted path in place, so the text roamd logs must not hold one.
@@ -854,6 +866,9 @@ func odFetchFailedLine(pkg string, err error, ms int64) string {
 // runFetchOdData is the fetch-oddata verb: fetch-oddata <store> <name> <pass> <pkg> <ceRoot> <deRoot>, the odfetch dir
 // in NOWHERE_ODFETCH_DIR. Exit 0 when placed or when both lists were read and neither names pkg ("not unfetched"), 1 on a failure,
 // exitStoreUnreachable when the bare head could not be read. One log line, never a path inside the app.
+// NWP-20261216-03: every chunk is read through NOWHERE_ODDATA_STAGE, the login daemon's sealed stage of this app's
+// data (odStageReader), and from the store only when the stage lacks it or holds it damaged; one more line gives the
+// counts staged and fetched, with no package.
 func runFetchOdData(args []string) {
 	base, name, pass, pkg, ceRoot, deRoot := args[0], args[1], args[2], args[3], args[4], args[5]
 	dir := os.Getenv("NOWHERE_ODFETCH_DIR")
@@ -871,7 +886,8 @@ func runFetchOdData(args []string) {
 		os.Exit(1)
 	}
 	t0 := time.Now()
-	ceB, deB, fetched, err := fetchOdData(base, name, pass, pkg, ceRoot, deRoot, dir)
+	ceB, deB, fetched, sr, err := fetchOdDataStaged(base, name, pass, pkg, ceRoot, deRoot, dir, os.Getenv(odDataStageEnv))
+	fmt.Println(odStageCountsLine(sr))
 	if err != nil {
 		fmt.Println(odFetchFailedLine(pkg, err, time.Since(t0).Milliseconds()))
 		os.Exit(1)

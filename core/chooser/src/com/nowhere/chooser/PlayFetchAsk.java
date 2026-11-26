@@ -10,8 +10,9 @@ import java.util.function.Predicate;
  * needs the Play stack shows the size and asks before the fetch starts. An app set to Auto is not asked: the Auto
  * sweep (#130, {@code quiet}) never reaches the question.
  *
- * Pure: no android.* import, so test-play-fetch-ask-java.sh compiles it with its cases under javac. The dialog is
- * {@link PlayFetchAskActivity}; the call site is UnarchiveService.materializeLocked.
+ * Pure: no android.* import, so test-play-fetch-ask-java.sh compiles it (with PopupSheet) and its cases under javac.
+ * The question is {@link PlayFetchAskActivity}, a design A sheet built by {@link #sheet}; the call site is
+ * UnarchiveService.materializeLocked.
  *
  * ⚠ The words are the recommendation's example, NOT final copy: the building slice shows them to Chester. The minutes
  * assume about 1 MB/s.
@@ -50,6 +51,17 @@ final class PlayFetchAsk {
         long mb = Math.max(1, Math.round(bytes / 1048576.0));
         long lo = Math.max(1, mb / 60);
         return "About " + mb + " MB, " + lo + "–" + (lo + 1) + " minutes. " + WHERE + " Download now?";
+    }
+
+    /** NWP-20261217-26: the question as the design A sheet (docs/backlog.md, "Popups are plain dialogs: the choice
+     *  pickers and the confirmations move to one bottom-sheet design"), routine: the app's label as the title (empty
+     *  when it is not known), body as the context, then "Download" green in slot 0 and "Not now" outlined in slot 1.
+     *  The words are the dialog's. PlayFetchAskActivity draws it held. */
+    static PopupSheet.Confirm sheet(String label, String body) {
+        return new PopupSheet.Confirm(PopupSheet.Tone.ROUTINE, label == null ? "" : label, body,
+                java.util.Collections.emptyList(),
+                java.util.Arrays.asList(new PopupSheet.Button("Download", PopupSheet.Style.GREEN_FILLED),
+                        new PopupSheet.Button(PopupSheet.NOT_NOW, PopupSheet.Style.OUTLINED)));
     }
 
     /** APP-FETCH-SIZE's reply: "OK <bytes> <files>" gives bytes; NONE, LOCAL, ERR-PKG, ERR, a miss or junk give -1. */

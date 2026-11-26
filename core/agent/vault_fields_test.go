@@ -38,6 +38,7 @@ func TestVaultFieldsAreClassified(t *testing.T) {
 		"TelPriv":    "#135 telephony privkey, sealed under the DK, which a rebuild does not change",
 		"Scopes":     "NWP-20260915-02 the scope index -- sealed under the DK, so it survives a rebuild",
 		"ReleaseGen": "NWP-20261029-04 the release generation -- a rebuild must not make other handsets miss a release",
+		"Relay":      "NWP-20261214-02 the call relay's profile side -- sealed under the DK, so it survives a rebuild",
 	}
 	// RESET: deliberately NOT carried. Each entry is a decision, recorded so it cannot be mistaken for an
 	// oversight later -- which is the failure mode this whole test exists to prevent.

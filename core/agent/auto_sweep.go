@@ -410,3 +410,61 @@ func handleAutoSweepStep(conn net.Conn, r *bufio.Reader) {
 		autoSweepStepKinds[k], autoSweepStepTokens[s], i, n, secs)
 	fmt.Fprint(conn, "OK\n")
 }
+
+// NWP-20261216-05 (the backlog row "The gate never checks that the Auto sweep it kicked actually ran, so a sweep
+// service that Android leaves half-restarted swallows every start until a lock"): the gate kicks the sweep with one
+// service start and, until now, never checked that a pass ran. GET-SWEEP cannot tell: it answers LIVE only while an
+// AUTO-SWEEP lease is live, the lease ends with the pass, and a pass with nothing to do returns before it takes the
+// lease at all. So the chooser's sweepAuto sends SWEEP-PASS as its first statement, and the gate's kick check asks
+// GET-SWEEP-PASS how long ago the last pass began (SweepKickCheck.java). RAM only: no store, no session file, no
+// log line, no worker lane.
+
+var (
+	// sweepPassAt is when the last sweep pass of this session began (monotonic); zero when none. Guarded by
+	// pendingReapMu.
+	sweepPassAt time.Time
+	// sweepPassEpoch is odWindowEpoch when sweepPassAt was set. resetOdWindow bumps the epoch at the session
+	// boundary that clears autoSweepBegan, so a pass recorded under an older epoch reads as none. Guarded by
+	// pendingReapMu.
+	sweepPassEpoch uint64
+)
+
+// sweepPassNow is the clock SWEEP-PASS and GET-SWEEP-PASS read: time.Now keeps the monotonic reading. A var so a
+// test can move it.
+var sweepPassNow = time.Now
+
+// handleSweepPass is "SWEEP-PASS" -> "OK": a sweep pass began now. Lock-free (pendingReapMu only).
+func handleSweepPass(conn net.Conn) {
+	now := sweepPassNow()
+	pendingReapMu.Lock()
+	sweepPassAt, sweepPassEpoch = now, odWindowEpoch
+	pendingReapMu.Unlock()
+	fmt.Fprint(conn, "OK\n")
+}
+
+// sweepPassAge is the whole seconds since the last pass of this session began, and false when there is none (no
+// pass, or one recorded before the last session boundary). A clock read that goes back reads as 0. PURE.
+func sweepPassAge(now, at time.Time, atEpoch, epoch uint64) (int64, bool) {
+	if at.IsZero() || atEpoch != epoch {
+		return 0, false
+	}
+	age := now.Sub(at)
+	if age < 0 {
+		age = 0
+	}
+	return int64(age / time.Second), true
+}
+
+// handleGetSweepPass is "GET-SWEEP-PASS" -> "PASS <whole seconds since the last pass began>" or "NONE" (no pass this
+// session). A pure read under pendingReapMu, on the lock-free allowlist.
+func handleGetSweepPass(conn net.Conn) {
+	now := sweepPassNow()
+	pendingReapMu.Lock()
+	age, ok := sweepPassAge(now, sweepPassAt, sweepPassEpoch, odWindowEpoch)
+	pendingReapMu.Unlock()
+	if ok {
+		fmt.Fprintf(conn, "PASS %d\n", age)
+		return
+	}
+	fmt.Fprint(conn, "NONE\n")
+}

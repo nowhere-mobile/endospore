@@ -1,21 +1,24 @@
 package com.nowhere.chooser;
 
 import android.app.Activity;
+import android.app.Dialog;
 import android.content.Context;
 import android.content.Intent;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
-import android.view.Gravity;
-import android.view.ViewGroup;
-import android.widget.Button;
-import android.widget.LinearLayout;
-import android.widget.TextView;
+import android.view.KeyEvent;
 
 /**
  * dn-1023 #5 (NWP-20261114-14): the question a tap asks before it fetches the Play stack. It shows the app's label,
  * {@link PlayFetchAsk#message(long)}, "Download" and "Not now". Back, and a close without an answer (onDestroy), count
- * as Not now. Dialog-themed (manifest) and not cancelable by an outside tap, like {@link MaterializingActivity}.
+ * as Not now.
+ *
+ * NWP-20261217-26: the question is the design A sheet (docs/backlog.md, "Popups are plain dialogs: the choice pickers
+ * and the confirmations move to one bottom-sheet design"), {@link PlayFetchAsk#sheet}, drawn held by
+ * {@link SheetDialog#confirmHeld} in the gate's look over a translucent activity (manifest), as
+ * {@link PrivateDnsPromptActivity} does. Held, so a touch outside decides nothing; a key listener on the sheet makes
+ * Back answer Not now. The sheet's dismissal finishes the activity.
  *
  * {@link #ask} runs on the UnarchiveService worker: it opens a token on {@link PlayFetchAsk#ASKER}, starts this
  * activity and waits. The service and this activity share one process per user, so the static holder is shared.
@@ -36,6 +39,7 @@ public class PlayFetchAskActivity extends Activity {
     /** NWP-20261205-12: the token whose ask waits now, 0 for none. Set with ASKER.open() under one lock. */
     private static final java.util.concurrent.atomic.AtomicLong LIVE = new java.util.concurrent.atomic.AtomicLong();
     private long token;
+    private Dialog dialog; // the showing sheet, or null
 
     @Override protected void onCreate(Bundle b) {
         // NWP-20261117-31: the gate's one device-wide look (docs/product-decisions.md, 2026-10-29, the inference that
@@ -46,7 +50,6 @@ public class PlayFetchAskActivity extends Activity {
         } catch (Throwable t) {
             android.util.Log.w("NowhereChooser", "play-fetch ask look not read, dark: " + t);
         }
-        if (look == GatePalette.LIGHT) setTheme(android.R.style.Theme_Material_Light_Dialog_NoActionBar);
         super.onCreate(b);
         Intent in = getIntent();
         token = in != null ? in.getLongExtra(EXTRA_TOKEN, -1) : -1;
@@ -55,42 +58,21 @@ public class PlayFetchAskActivity extends Activity {
         String pkg = in != null ? in.getStringExtra(EXTRA_PKG) : null;
         long bytes = in != null ? in.getLongExtra(EXTRA_BYTES, -1) : -1;
 
-        int pad = Math.round(24 * getResources().getDisplayMetrics().density);
-        LinearLayout col = new LinearLayout(this);
-        col.setOrientation(LinearLayout.VERTICAL);
-        col.setPadding(pad, pad, pad, pad / 2);
-
         CharSequence label = label(pkg);
-        if (label != null && label.length() > 0) {
-            TextView title = new TextView(this);
-            title.setText(label);
-            title.setTextSize(20);
-            title.setPadding(0, 0, 0, pad / 2);
-            col.addView(title);
-        }
-        TextView body = new TextView(this);
-        body.setText(in == null || in.getBooleanExtra(EXTRA_PLAY, true) ? PlayFetchAsk.message(bytes) : YourAppsFetch.message(bytes, false));
-        body.setTextSize(16);
-        col.addView(body);
-
-        LinearLayout buttons = new LinearLayout(this);
-        buttons.setOrientation(LinearLayout.HORIZONTAL);
-        buttons.setGravity(Gravity.END);
-        buttons.setPadding(0, pad / 2, 0, 0);
-        Button notNow = new Button(this);
-        notNow.setText("Not now");
-        notNow.setOnClickListener(v -> answer(false));
-        buttons.addView(notNow, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        Button download = new Button(this);
-        download.setText("Download");
-        download.setOnClickListener(v -> answer(true));
-        buttons.addView(download, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        col.addView(buttons);
-
-        setContentView(col);
-        setFinishOnTouchOutside(false); // an outside tap must not decide a ~130 MB download either way
+        String body = in == null || in.getBooleanExtra(EXTRA_PLAY, true) ? PlayFetchAsk.message(bytes) : YourAppsFetch.message(bytes, false);
+        // NWP-20261217-26: the sheet takes the look (SheetDialog draws in GatePalette.active()). Held: an outside tap
+        // must not decide a ~130 MB download either way. Slot 0 is Download, slot 1 Not now.
+        GatePalette.use(look);
+        dialog = SheetDialog.confirmHeld(this, PlayFetchAsk.sheet(label != null ? label.toString() : null, body),
+                new Runnable[] {() -> answer(true), () -> answer(false)});
+        if (dialog == null) { finish(); return; }
+        // A held sheet ignores Back; Back still counts as Not now, answered once, on the key's release.
+        dialog.setOnKeyListener((d, keyCode, e) -> {
+            if (keyCode != KeyEvent.KEYCODE_BACK) return false;
+            if (e.getAction() == KeyEvent.ACTION_UP && !e.isCanceled()) answer(false);
+            return true;
+        });
+        dialog.setOnDismissListener(d -> finish());
         final PlayFetchAskActivity prev = current;
         if (prev != null && prev != this && prev.token != token) prev.finish(); // its ask was retired by ours; its buttons are dead
         current = this;
@@ -117,6 +99,14 @@ public class PlayFetchAskActivity extends Activity {
     }
 
     @Override protected void onDestroy() {
+        Dialog d = dialog;
+        dialog = null;
+        if (d != null) {
+            try {
+                d.dismiss();
+            } catch (Throwable ignored) {
+            }
+        }
         super.onDestroy();
         PlayFetchAsk.ASKER.answer(token, false); // a no-op once answered, or for a stale token
         if (current == this) current = null;

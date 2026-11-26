@@ -58,6 +58,22 @@ public class TelSubCases {
         eq("call row", null, TelSub.rowTag(row("call 1 3 0 KzE -" + GOLDEN)));
         eq("call row with a slot", null, TelSub.rowTag(row("call 1 3 0 KzE - " + slot)));
 
+        // a call row's tag: f[5] after its one leading '-' (NWP-20261216-10)
+        String tagB = TelSub.simTag(ICCID_B);
+        eq("call tagged second SIM", 7, TelSub.subFor(TelSub.callTag(row("call 1 3 0 KzE -" + tagB)), TWO));
+        eq("call tagged first SIM", 3, TelSub.subFor(TelSub.callTag(row("call 1 3 0 KzE -" + GOLDEN)), TWO));
+        eq("call tagged, retry", GOLDEN, TelSub.callTag(row("call 1 3 0 KzE -" + GOLDEN + " 2")));
+        eq("call untagged", null, TelSub.callTag(row("call 1 3 0 KzE -")));
+        eq("call untagged maps to NO_SUB", TelSub.NO_SUB, TelSub.subFor(TelSub.callTag(row("call 1 3 0 KzE -")), TWO));
+        eq("call departed SIM", TelSub.NO_SUB, TelSub.subFor(TelSub.callTag(row("call 1 3 0 KzE -0123456789abcdef")), TWO));
+        eq("call short tag", null, TelSub.callTag(row("call 1 3 0 KzE -" + GOLDEN.substring(1))));
+        eq("call uppercase tag", null, TelSub.callTag(row("call 1 3 0 KzE -ABCDEF0123456789")));
+        eq("call missing prefix", null, TelSub.callTag(row("call 1 3 0 KzE " + GOLDEN)));
+        eq("call two prefixes", null, TelSub.callTag(row("call 1 3 0 KzE --" + GOLDEN)));
+        eq("call short row", null, TelSub.callTag(row("call 1 3 0 -" + GOLDEN)));
+        eq("non-call parser: an sms row", null, TelSub.callTag(row("sms 1 0 0 KzE -" + GOLDEN + " " + slot)));
+        eq("sms unchanged", GOLDEN, TelSub.rowTag(row("sms 1 0 0 KzE aGk= " + slot)));
+
         // what the insert carries
         ContentValues v = new ContentValues();
         eq("file returns the mapped sub", 3, TelSub.file(v, GOLDEN, TWO));

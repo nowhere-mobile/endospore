@@ -44,10 +44,10 @@ PY
 }
 mut "C1 the HMAC label changed" blob_release.go 'blobReleaseLabel = "nowhere-blob-release-v1"' 'blobReleaseLabel = "nowhere-blob-release-v2"'
 mut "C2 the proof keyed by the bare hex" blob_release.go 'hmacSHA256\(blobReleaseKey\(dk\), \[\]byte\(key\)\)' 'hmacSHA256(blobReleaseKey(dk), []byte(strings.TrimPrefix(key, "blob/")))'
-mut "C3 the free arm passes nil" main.go 'leaseFreeExpire\(profile, b, prior, fe, releaseCommits\(sess\.dk, b\)\)' 'leaseFreeExpire(profile, b, prior, fe, nil)'
+mut "C3 the free arm passes nil" main.go 'leaseFreeExpire\(profile, b, prior, fe, releaseCommits\(sess\.dk, b\)' 'leaseFreeExpire(profile, b, prior, fe, nil'
 mut "C4 releaseCommits includes ref/ keys" blob_release.go 'if !strings\.HasPrefix\(k, "blob/"\) \{' 'if !strings.HasPrefix(k, "blob/") && !strings.HasPrefix(k, "ref/") {'
 mut "C5 the entitled arm uses a map computed before the first doFold" main.go \
   '(\t\tprofile = profileRefV2\(sess\.base, sess\.pass\)\n)' $'\t\tprofile = profileRefV2(sess.base, sess.pass)\n\t\tstaleRelease := releaseCommits(sess.dk, refs)\n' \
-  'leaseEntitledExpire\(profile, plain, blind, batches\[0\], periods, buyGB, w\.planChange\(\), prior, expireFor\(batches\[0\]\), releaseCommits\(sess\.dk, batches\[0\]\)\)' 'leaseEntitledExpire(profile, plain, blind, batches[0], periods, buyGB, w.planChange(), prior, expireFor(batches[0]), staleRelease)'
-mut "C6 the 409 retry passes nil" main.go 'leaseEntitledExpire\(profile, nil, nil, batches\[0\], periods, 0, "", prior, expireFor\(batches\[0\]\), releaseCommits\(sess\.dk, batches\[0\]\)\)' 'leaseEntitledExpire(profile, nil, nil, batches[0], periods, 0, "", prior, expireFor(batches[0]), nil)'
+  'leaseEntitledExpire\(profile, plain, blind, batches\[0\], periods, buyGB, w\.planChange\(\), prior, expireFor\(batches\[0\]\), releaseCommits\(sess\.dk, batches\[0\]\)' 'leaseEntitledExpire(profile, plain, blind, batches[0], periods, buyGB, w.planChange(), prior, expireFor(batches[0]), staleRelease'
+mut "C6 the 409 retry passes nil" main.go 'leaseEntitledExpire\(profile, nil, nil, batches\[0\], periods, 0, "", prior, expireFor\(batches\[0\]\), releaseCommits\(sess\.dk, batches\[0\]\)' 'leaseEntitledExpire(profile, nil, nil, batches[0], periods, 0, "", prior, expireFor(batches[0]), nil'
 [ "$fails" -eq 0 ] && echo "== all mutations convicted" || { echo "== $fails mutation(s) not convicted"; exit 1; }

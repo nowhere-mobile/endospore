@@ -1,0 +1,37 @@
+INPUT MANAGER (dumpsys input)
+
+Input Manager Service (Java) State:
+  Gesture Monitors (implemented as spy windows):
+    <none>
+
+Input Reader State (Nums of device: 2):
+  Device 3: synaptics_tcm_touch
+    EventHub Devices: [ 4 ]
+    Generation: 24
+    IsExternal: false
+
+Input Dispatcher State:
+  DispatchEnabled: true
+  DispatchFrozen: false
+  InputFilterEnabled: false
+  FocusedDisplayId: 0
+  FocusedApplications:
+    displayId=0, name='ActivityRecord{5e1c0d2 u0 com.nowhere.chooser/.ChooserActivity t3}', dispatchingTimeout=5000ms
+  FocusedWindows:
+    displayId=0, name='9d3f0e1 com.nowhere.chooser/com.nowhere.chooser.ChooserActivity'
+  FocusRequests:
+    displayId=0 result='OK'
+  Pointer Capture Requested: false
+  Current Window with Pointer Capture: None
+  TouchStatesByDisplay:
+    0 : touchState: down=true, split=true, deviceId=3, source=TOUCHSCREEN
+  Display: 0
+    logicalWidth=1080, logicalHeight=2400
+    Windows:
+      0: name='9d3f0e1 com.nowhere.chooser/com.nowhere.chooser.ChooserActivity', id=41, displayId=0, inputConfig=0x0, alpha=1.00, frame=[0,0][1080,2400]
+      1: name='Wallpaper BBQ wrapper#120', id=12, displayId=0, inputConfig=NOT_TOUCHABLE, alpha=1.00
+  Global monitors on display 0:
+    0: 'PointerEventDispatcher0 (server)'
+  RecentQueue: length=2
+    MotionEvent(deviceId=3, eventTime=1210554000, source=TOUCHSCREEN, displayId=0, action=DOWN, actionButton=0x00000000, flags=0x00000000, metaState=0x00000000, buttonState=0x00000000, classification=NONE, edgeFlags=0x00000000, xPrecision=1.0, yPrecision=1.0, xCursorPosition=nan, yCursorPosition=nan, pointers=[0: (540.0, 1800.0)]), policyFlags=0x62000000, age=12500ms
+    MotionEvent(deviceId=3, eventTime=1213554000, source=TOUCHSCREEN, displayId=0, action=UP, pointers=[0: (540.0, 1800.0)]), policyFlags=0x62000000, age=9500ms

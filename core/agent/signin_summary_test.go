@@ -30,6 +30,7 @@ func signinSummaryCounters(t *testing.T, hits, miss int64) {
 	atomic.StoreInt64(&traceGetN, 21)
 	atomic.StoreInt64(&traceCapN, 2)
 	signinSplitCounters(t)
+	signinMSReset(t)
 	t.Cleanup(func() {
 		atomic.StoreInt64(&chunkHits, h0)
 		atomic.StoreInt64(&chunkMiss, m0)
@@ -399,7 +400,7 @@ func TestSigninSummaryPrefetchCountsCapCalls(t *testing.T) {
 	}
 }
 
-// The eighteen lines a sign-in writes, every field at its widest, fit the reader's bound and read back.
+// The nineteen lines a sign-in writes, every field at its widest, fit the reader's bound and read back.
 func TestSigninSummaryWidestFits(t *testing.T) {
 	n := "999999999999"
 	b15 := "999999999999999"
@@ -409,7 +410,8 @@ func TestSigninSummaryWidestFits(t *testing.T) {
 	for _, s := range []string{"vault", "de", "apps", "sys"} {
 		b.WriteString("v=1 scope=" + s + " " + wide + "\n")
 	}
-	b.WriteString("v=1 scope=media " + wide + " user_files=" + n + " user_bytes=999999999999999 other_files=" + n + " other_bytes=999999999999999\n")
+	b.WriteString("v=1 scope=media " + wide + " user_files=" + n + " user_bytes=999999999999999 other_files=" + n + " other_bytes=999999999999999" +
+		" split=1 bg_files=" + n + " bg_bytes=" + b15 + " pre_other_files=" + n + " pre_other_bytes=" + b15 + "\n") // NWP-20261217-03
 	b.WriteString("v=1 parked apps=999999999 ce_kib=" + n + " de_kib=" + n + "\n")
 	for _, w := range []string{"in", "reap", "reap", "reown", "reown", "reown", "acct", "home", "create", "switch"} { // NWP-20261211-16: the gate's three
 		b.WriteString("v=1 phase=" + w + " ms=" + n + "\n")
@@ -418,6 +420,7 @@ func TestSigninSummaryWidestFits(t *testing.T) {
 	b.WriteString("v=1 appsindex pkgs=" + n9 + "\n")
 	b.WriteString("v=1 appsseal stored=" + n9 + " dormant=" + n9 + " adopted=" + n9 + " carried=" + n9 + " dropped=" + n9 +
 		" published=" + n9 + " lost=" + n9 + " vanished=" + n9 + " guard=refused\n")
+	b.WriteString("v=1 recbase kind=call rows=" + n9 + " dup=" + n9 + " field_bytes=" + n + " table_bytes=" + n + "\n") // NWP-20261217-05
 	if b.Len() > signinSummaryMaxBytes {
 		t.Fatalf("the widest file is %d bytes, over the reader's %d", b.Len(), signinSummaryMaxBytes)
 	}
@@ -429,12 +432,20 @@ func TestSigninSummaryWidestFits(t *testing.T) {
 		t.Errorf("the widest file: media unfetched_bytes %q vault fetched_bytes %q sys write_ms %q", got["signin_media_unfetched_bytes"],
 			got["signin_vault_fetched_bytes"], got["signin_sys_write_ms"])
 	}
+	if got["signin_media_split"] != "1" || got["signin_media_bg_bytes"] != b15 || got["signin_media_pre_other_files"] != n {
+		t.Errorf("the widest file: media split %q bg_bytes %q pre_other_files %q", got["signin_media_split"],
+			got["signin_media_bg_bytes"], got["signin_media_pre_other_files"])
+	}
+	t.Logf("the widest file: %d bytes of %d", b.Len(), signinSummaryMaxBytes)
 	if got["signin_home_ms"] != n || got["signin_create_ms"] != n || got["signin_switch_ms"] != n {
 		t.Errorf("the widest file: home %q create %q switch %q", got["signin_home_ms"], got["signin_create_ms"], got["signin_switch_ms"])
 	}
 	if got["signin_apps_index_pkgs"] != n9 || got["lastseal_apps_vanished"] != n9 || got["lastseal_apps_guard"] != "refused" {
 		t.Errorf("the widest file: apps index %q lastseal vanished %q guard %q", got["signin_apps_index_pkgs"],
 			got["lastseal_apps_vanished"], got["lastseal_apps_guard"])
+	}
+	if got["signin_recbase_call_dup"] != n9 || got["signin_recbase_call_table_bytes"] != n {
+		t.Errorf("the widest file: recbase dup %q table_bytes %q", got["signin_recbase_call_dup"], got["signin_recbase_call_table_bytes"])
 	}
 }
 
@@ -812,6 +823,253 @@ func TestSigninSummaryUnfetchedCounts(t *testing.T) {
 	for i, c := range []*int64{&restoreUnfetchedPkgs, &restoreUnfetchedBytes, &restoreUnfetchedChunks} {
 		if n := atomic.LoadInt64(c); n != 0 {
 			t.Errorf("the skip off: counter %d = %d, want 0", i, n)
+		}
+	}
+}
+
+// NWP-20261217-03 (backlog: All of shared storage restores after the gate, ...): the #media line carries the split
+// mediaRestorePlan made: split, the background files and bytes, and the "other" files and bytes still before the gate.
+
+// signinMSReset clears the plan's record for one test and after it, so no other test's plan reaches its line.
+func signinMSReset(t *testing.T) {
+	t.Helper()
+	mediaSplitTake()
+	t.Cleanup(func() { mediaSplitTake() })
+}
+
+// signinMSPkg and signinMSFile are a package and a file name the fixture's rels hold; no key or value may hold either.
+const (
+	signinMSPkg  = "com.example.secretpkg"
+	signinMSFile = "holiday-secret-name"
+)
+
+// signinMSHead is an indexed #media head: user media that splits, user media that never does (a .db and a
+// .nomedia), an Android/data file, and a .db under Android/data. Each file is one exclusive chunk, each size distinct.
+func signinMSHead() chunkManifest {
+	return chunkManifest{
+		Chunks: []string{"c0", "c1", "c2", "c3", "c4", "c5"},
+		EssIdx: true,
+		Ess: map[string]essRegion{
+			"DCIM/Camera/" + signinMSFile + ".jpg": {S: 0, E: 1, Size: 1000},
+			"Download/" + signinMSFile + ".pdf":    {S: 1, E: 2, Size: 200},
+			"Pictures/k.db":                        {S: 2, E: 3, Size: 40000},
+			"DCIM/.nomedia":                        {S: 3, E: 4, Size: 7},
+			"Android/data/" + signinMSPkg + "/files/" + signinMSFile + ".bin": {S: 4, E: 5, Size: 300},
+			"Android/data/" + signinMSPkg + "/databases/x.db":                 {S: 5, E: 6, Size: 50},
+		},
+	}
+}
+
+// signinMSRun runs mediaRestorePlan for profile and then the #media summary line, and returns the line and its keys.
+func signinMSRun(t *testing.T, profile string, m chunkManifest) (string, map[string]string) {
+	t.Helper()
+	p := filepath.Join(t.TempDir(), "signin-summary.10")
+	t.Setenv("NOWHERE_SIGNIN_SUMMARY", p)
+	t.Setenv("NOWHERE_PHASE", "media")
+	captureStdout(t, func() { mediaRestorePlan(profile, "correct horse battery staple", "head0", m) })
+	signinSummaryAppend(m, 10, 0)
+	line := signinSummaryRead(t, p)
+	return line, signinSummaryStatus(p)
+}
+
+// signinMSWant checks the five split keys against want (nil: none of them).
+func signinMSWant(t *testing.T, label string, got map[string]string, want []string) {
+	t.Helper()
+	for i, k := range []string{"split", "bg_files", "bg_bytes", "pre_other_files", "pre_other_bytes"} { // its own list: m41
+		v, ok := got["signin_media_"+k]
+		switch {
+		case want == nil && ok:
+			t.Errorf("%s: signin_media_%s = %q, want no key", label, k, v)
+		case want != nil && v != want[i]:
+			t.Errorf("%s: signin_media_%s = %q, want %q", label, k, v, want[i])
+		}
+	}
+}
+
+// (a) A split head: split=1 and the exact counts, computed from the bg list bgSplit returns (MGa may widen it); the
+// user-media .db and .nomedia stay before the gate and never count as "other".
+func TestSigninSummaryMediaSplitCounts(t *testing.T) {
+	signinSummaryCounters(t, 0, 0)
+	t.Setenv("NOWHERE_STATE", t.TempDir())
+	t.Setenv("NOWHERE_MEDIA_AFTER_GATE", "1")
+	m := signinMSHead()
+	bg, _ := bgSplit(m)
+	in := map[string]bool{}
+	var bgBytes, preBytes int64
+	preFiles := 0
+	for _, rel := range bg {
+		in[rel] = true
+		bgBytes += m.Ess[rel].Size
+	}
+	for _, rel := range []string{"Pictures/k.db", "DCIM/.nomedia", "Android/data/" + signinMSPkg + "/databases/x.db"} {
+		if in[rel] {
+			t.Fatalf("the fixture's %s is in bg: the rule changed, this test proves less", rel)
+		}
+	}
+	if !in["DCIM/Camera/"+signinMSFile+".jpg"] || !in["Download/"+signinMSFile+".pdf"] {
+		t.Fatalf("the fixture's user media is not in bg %v", bg)
+	}
+	for rel, e := range m.Ess {
+		if !in[rel] && !isUserMediaRel(rel) {
+			preFiles++
+			preBytes += e.Size
+		}
+	}
+	// The Android/data .db stays before the gate under any rule; the .bin goes either way.
+	if preFiles < 1 || preBytes < 50 {
+		t.Fatalf("pre-gate other: %d files %d bytes, want at least the .db", preFiles, preBytes)
+	}
+	want := []string{"1", strconv.Itoa(len(bg)), strconv.FormatInt(bgBytes, 10), strconv.Itoa(preFiles), strconv.FormatInt(preBytes, 10)}
+	line, got := signinMSRun(t, "signinmssplit#media", m)
+	suffix := " split=1 bg_files=" + want[1] + " bg_bytes=" + want[2] + " pre_other_files=" + want[3] + " pre_other_bytes=" + want[4] + "\n"
+	if !strings.HasSuffix(line, " other_files=2 other_bytes=350"+suffix) {
+		t.Errorf("the split line %q, want it to end %q", line, " other_files=2 other_bytes=350"+suffix)
+	}
+	signinMSWant(t, "split", got, want)
+	if got["signin_summary"] != "" || got["signin_media_other_files"] != "2" {
+		t.Errorf("the split line read back: %v", got)
+	}
+
+	// (d) No key or value holds the fixture's package or file name; the control: the fixture's rels do.
+	var rels strings.Builder
+	for rel := range m.Ess {
+		rels.WriteString(rel + "\n")
+	}
+	for _, n := range []string{signinMSPkg, signinMSFile} {
+		if !strings.Contains(rels.String(), n) {
+			t.Fatalf("control: the fixture's rels do not hold %q", n)
+		}
+		if strings.Contains(line, n) {
+			t.Errorf("the summary line holds %q: %q", n, line)
+		}
+		for k, v := range got {
+			if strings.Contains(k, n) || strings.Contains(v, n) {
+				t.Errorf("the key %s=%q holds %q", k, v, n)
+			}
+		}
+	}
+	for k, v := range got {
+		if !signinSummaryDigits.MatchString(v) {
+			t.Errorf("%s = %q, want digits only", k, v)
+		}
+	}
+}
+
+// (b) Every arm that does not split records split=0, nothing in the background, and the share's "other" counts.
+func TestSigninSummaryMediaNoSplit(t *testing.T) {
+	signinSummaryCounters(t, 0, 0)
+	head := signinMSHead()
+	noIdx := signinMSHead()
+	noIdx.EssIdx = false
+	onlyOther := chunkManifest{Chunks: []string{"c0", "c1"}, EssIdx: true, Ess: map[string]essRegion{
+		"Android/data/" + signinMSPkg + "/a.db": {S: 0, E: 1, Size: 11},
+		"Documents/" + signinMSFile + ".db":     {S: 1, E: 2, Size: 22},
+	}}
+	stateFile := filepath.Join(t.TempDir(), "state-is-a-file")
+	if err := os.WriteFile(stateFile, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		label, flag, profile, state string
+		m                           chunkManifest
+	}{
+		{"flag off", "", "signinmsoff#media", t.TempDir(), head},
+		{"flag 0", "0", "signinmszero#media", t.TempDir(), head},
+		{"not #media", "1", "signinmsvault", t.TempDir(), head},
+		{"no EssIdx", "1", "signinmsnoidx#media", t.TempDir(), noIdx},
+		{"empty bg", "1", "signinmsempty#media", t.TempDir(), onlyOther},
+		{"receipts off", "1", "signinmsnorcpt#media", "", head},
+		{"the marker cannot be written", "1", "signinmsnomark#media", stateFile, head},
+	} {
+		t.Setenv("NOWHERE_MEDIA_AFTER_GATE", c.flag)
+		t.Setenv("NOWHERE_STATE", c.state)
+		_, _, of, ob, _ := mediaUserShare(c.m)
+		line, got := signinMSRun(t, c.profile, c.m)
+		want := []string{"0", "0", "0", strconv.Itoa(of), strconv.FormatInt(ob, 10)}
+		if !strings.Contains(line, " split=0 bg_files=0 bg_bytes=0 ") {
+			t.Errorf("%s: %q, want split=0 and nothing in the background", c.label, line)
+		}
+		signinMSWant(t, c.label, got, want)
+		if got["signin_media_pre_other_files"] != got["signin_media_other_files"] ||
+			got["signin_media_pre_other_bytes"] != got["signin_media_other_bytes"] {
+			t.Errorf("%s: pre_other %s/%s, want other_files/other_bytes %s/%s", c.label, got["signin_media_pre_other_files"],
+				got["signin_media_pre_other_bytes"], got["signin_media_other_files"], got["signin_media_other_bytes"])
+		}
+	}
+
+	// A head with no index at all writes indexed=0 and no split group, though its plan made a record.
+	t.Setenv("NOWHERE_MEDIA_AFTER_GATE", "1")
+	t.Setenv("NOWHERE_STATE", t.TempDir())
+	line, got := signinMSRun(t, "signinmsbare#media", chunkManifest{Chunks: []string{"c0"}})
+	if !strings.HasSuffix(line, " indexed=0\n") || got["signin_summary"] != "" {
+		t.Errorf("no index: %q (%v), want an indexed=0 line with no split group", line, got)
+	}
+	signinMSWant(t, "no index", got, nil)
+
+	// The record is taken once: a second line with no plan before it has no split group.
+	p := filepath.Join(t.TempDir(), "signin-summary.10")
+	t.Setenv("NOWHERE_SIGNIN_SUMMARY", p)
+	captureStdout(t, func() { mediaRestorePlan("signinmsonce#media", "x", "head0", head) })
+	signinSummaryAppend(head, 1, 0)
+	signinSummaryAppend(head, 2, 0)
+	lines := strings.Split(strings.TrimSuffix(signinSummaryRead(t, p), "\n"), "\n")
+	if len(lines) != 2 || !strings.Contains(lines[0], " split=1 ") || strings.Contains(lines[1], " split=") {
+		t.Errorf("one plan, two lines: %q, want the split group on the first line only", lines)
+	}
+	// And with no plan at all, the writer omits the group.
+	mediaSplitTake()
+	p = filepath.Join(t.TempDir(), "signin-summary.10")
+	t.Setenv("NOWHERE_SIGNIN_SUMMARY", p)
+	signinSummaryAppend(head, 3, 0)
+	if l := signinSummaryRead(t, p); strings.Contains(l, " split=") || !strings.Contains(l, " other_bytes=350\n") {
+		t.Errorf("no plan: %q, want the share extras and no split group", l)
+	}
+}
+
+// (c) The reader: the group is optional on the indexed line, refused anywhere else, and a later media line replaces
+// an earlier one whole.
+func TestSigninSummaryMediaSplitReader(t *testing.T) {
+	const base = "v=1 scope=media ms=1 chunks=2 cached=0 fetched=2 heal_ms=0 store_reads=0 cap_calls=0 fetched_bytes=0 wait_ms=0 write_ms=0 unfetched_pkgs=0 unfetched_bytes=0 unfetched_chunks=0"
+	const share = " user_files=1 user_bytes=9 other_files=6 other_bytes=600"
+	const group = " split=1 bg_files=4 bg_bytes=4000 pre_other_files=2 pre_other_bytes=250"
+	got := signinSummaryStatus(signinSummaryPlant(t, t.TempDir(), "s", base+share+group+"\n"))
+	signinMSWant(t, "the group", got, []string{"1", "4", "4000", "2", "250"})
+	if got["signin_media_other_files"] != "6" || got["signin_media_indexed"] != "1" {
+		t.Errorf("the group: share keys %v", got)
+	}
+
+	got = signinSummaryStatus(signinSummaryPlant(t, t.TempDir(), "s", base+share+"\n"))
+	if got["signin_summary"] != "" || got["signin_media_other_files"] != "6" || got["signin_media_indexed"] != "1" {
+		t.Errorf("an indexed line without the group: %v, want it read", got)
+	}
+	signinMSWant(t, "no group", got, nil)
+
+	// A later media line without the group clears the earlier group's five keys.
+	got = signinSummaryStatus(signinSummaryPlant(t, t.TempDir(), "s", base+share+group+"\n"+base+share+"\n"))
+	if got["signin_summary"] != "" {
+		t.Errorf("two media lines: %v", got)
+	}
+	signinMSWant(t, "a later line without the group", got, nil)
+	got = signinSummaryStatus(signinSummaryPlant(t, t.TempDir(), "s", base+share+group+"\n"+base+" indexed=0\n"))
+	signinMSWant(t, "a later indexed=0 line", got, nil)
+
+	const vault = "v=1 scope=vault ms=1 chunks=2 cached=0 fetched=2 heal_ms=0 store_reads=0 cap_calls=0 fetched_bytes=0 wait_ms=0 write_ms=0 unfetched_pkgs=0 unfetched_bytes=0 unfetched_chunks=0"
+	for _, c := range []struct{ label, body string }{
+		{"the group on indexed=0", base + " indexed=0" + group},
+		{"the group on a vault line", vault + group},
+		{"the group without the share", base + group},
+		{"split=2", base + share + " split=2 bg_files=4 bg_bytes=4000 pre_other_files=2 pre_other_bytes=250"},
+		{"a partial group", base + share + " split=1 bg_files=4 bg_bytes=4000"},
+		{"the group out of order", base + share + " split=1 bg_bytes=4000 bg_files=4 pre_other_files=2 pre_other_bytes=250"},
+		{"a letter in bg_files", base + share + " split=1 bg_files=4x bg_bytes=4000 pre_other_files=2 pre_other_bytes=250"},
+		{"a negative pre_other_bytes", base + share + " split=1 bg_files=4 bg_bytes=4000 pre_other_files=2 pre_other_bytes=-250"},
+		{"a 16-digit bg_bytes", base + share + " split=1 bg_files=4 bg_bytes=1234567890123456 pre_other_files=2 pre_other_bytes=250"},
+		{"a 13-digit pre_other_files", base + share + " split=1 bg_files=4 bg_bytes=4000 pre_other_files=1234567890123 pre_other_bytes=250"},
+		{"the group twice", base + share + group + group},
+	} {
+		got := signinSummaryStatus(signinSummaryPlant(t, t.TempDir(), "s", c.body+"\n"))
+		if len(got) != 1 || got["signin_summary"] != "unreadable" {
+			t.Errorf("%s: %v, want exactly signin_summary=unreadable", c.label, got)
 		}
 	}
 }

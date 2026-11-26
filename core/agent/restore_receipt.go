@@ -295,7 +295,9 @@ func writeRestoreReceipt(ref, head string) {
 	}
 	if publishReceiptFile(f, []byte(head+"\n")) != nil {
 		fmt.Fprintln(os.Stderr, "restore receipt not updated -- the previous one stands (#72)")
+		return
 	}
+	convergeWriteBase(ref, head) // NWP-20261209-03: the base (B2) beside the receipt; a no-op with NOWHERE_CONVERGE off
 }
 
 // restoreReceiptHead returns the head this session last KNEW for ref -- the head it restored at login,

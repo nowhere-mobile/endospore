@@ -2063,6 +2063,8 @@ func handleReportIssue(conn net.Conn, dest, reqLine string) {
 	for k, v := range otaInstallMarker(dest) {
 		rep.Status[k] = v
 	}
+	// NWP-20261217-21: device-level, every scope, like the OTA marker. The fetch waits at most gateBarsWait.
+	mergeGateBars(&rep, func() string { return fetchGateBars(dest) })
 	mergeCrashes(&rep, req.CrashAccess, req.Crashes, name, deviceScope)                                               // NWP-20261128-17 (Q121): session scope only
 	mergeGmsState(&rep, func() string { return fetchGmsState(dest, name, uid) }, deviceScope, nameSpellings(name)...) // NWP-20261201-01: session scope only
 	mergeOdholdLog(&rep, uid, deviceScope, nameSpellings(name)...)                                                    // NWP-20261206-15: session scope only, this session's uid only

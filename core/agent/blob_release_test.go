@@ -197,7 +197,8 @@ func TestSealReleaseCommitIsComputedAtEachLeaseCall(t *testing.T) {
 			t.Errorf("a lease call has too few arguments: %s", c[0])
 			continue
 		}
-		if want := "releaseCommits(sess.dk, " + args[refsAt] + ")"; args[len(args)-1] != want {
+		// NWP-20261215-03: the heads' sums ride after it, so the release argument is the one before last.
+		if want := "releaseCommits(sess.dk, " + args[refsAt] + ")"; len(args) < 2 || args[len(args)-2] != want {
 			t.Errorf("a lease call does not pass %s as its argument: %s", want, c[0])
 		}
 	}

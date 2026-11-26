@@ -19,6 +19,8 @@
 #      phase=reap ms=35000 and phase=in ms=36000.
 # NWP-20261203-09 (backlog: A sign-in fetches every CE vault chunk fresh: ...): each scope line also carries the restore
 # split (restore_split.go): fetched_bytes, wait_ms, write_ms and the parked skip's three counts; m29-m36 break it.
+# NWP-20261217-03 (backlog: All of shared storage restores after the gate, ...): the #media line also carries the split
+# mediaRestorePlan made (split, bg_files/bytes, pre_other_files/bytes); m38-m42 break it.
 # test-od-parked-report.sh pins od_parked_report's own append.
 # --mutate breaks each guard in turn on a COPY (the roamd script or the Go package); each mutant must be CONVICTED
 # (the shell one under every shell; the Go ones by a real `--- FAIL`). One that fails to apply or compile is a failure.
@@ -153,7 +155,9 @@ shellsuite() {
   # NWP-20261210-03: the lanes start at the vault restore's success. NWP-20261211-04: lanes M and K start beside it, in
   # in_lanes_early; the vault's TIMING line and then lane A's setup follow its success
   adj "the vault's TIMING in-vault line follows the vault restore's success" '^      _ceok=1$' '^      _tlog in-vault "\$_tv"'
-  adj "lane A's setup ends with its no-lane-dir branch" '^        rm -rf "\$APPCODE" 2>> "\$LOG"$' '^      fi$'
+  # (Superseded by NWP-20261216-02: "lane A's setup ends with its no-lane-dir branch" -- lane A starts in in_lanes_early, and
+  # the join moves its stage onto .appcode; the stage's removal follows the publication and precedes TIMING in-join.)
+  adj "the join removes lane A's stage right before TIMING in-join" '^      rm -rf "\$APPCODE_STAGE" 2>> "\$LOG"$' '^      _tlog in-join "\$_tj"'
   adj "in_lanes_early's setup ends with its no-lane-dir branch" '^    echo "\[roamd\] IN restore lanes NOT started' '^  fi$'
   # NWP-20261210-04: the CE reown runs as a background job; its bracket is the barrier's wait, on the barrier's one line.
   c=$(grep -cxF '      if [ -n "$_cerp" ]; then _sumt=$(_ms); _tt=$(_ms); wait "$_cerp" 2>/dev/null; _tlog reown-ce-wait "$_tt"; _ssum reown "$_sumt"; _cerp=""; fi' "$arm")
@@ -309,4 +313,20 @@ mut "m35 the writer prints the write time as wait_ms" signin_summary.go 'atomic\
 mut "m36 the media groups not renumbered" signin_summary.go '= m\[15\], m\[16\]' '= m[9], m[10]'
 # NWP-20261122-21: m37, case D's "acct starts right before acct_restore" (the acct line now takes lane S's status).
 smut "m37 acct's start removed" -e '/^      if \[ -z "\$_innet" \]; then$/{n;/^        _sumt=\$(_ms)$/d;}'
-[ "$fails" -eq 0 ] && echo "== all 37 mutations convicted" || { echo "== $fails mutation(s) not convicted"; exit 1; }
+# NWP-20261217-03 (backlog: All of shared storage restores after the gate, ...): the #media line's split group. Each names
+# the assertion that convicts it.
+# m38: TestSigninSummaryMediaSplitCounts's exact pre_other (the user-media .db and .nomedia stay before the gate).
+mut "m38 pre_other counts user media" media_after_gate.go '!inBg\[rel\] && !isUserMediaRel\(rel\)' '!inBg[rel]'
+# m39: TestSigninSummaryMediaNoSplit's split=0 on every arm that does not split.
+mut "m39 the plan always records split=1" media_after_gate.go \
+  'rec := mediaSplitRec\{preOtherFiles: otherFiles' 'rec := mediaSplitRec{split: true, preOtherFiles: otherFiles'
+# m40: TestSigninSummaryMediaSplitReader's "an indexed line without the group" (an old line must still read).
+mut "m40 the split group made mandatory" signin_summary.go \
+  '(pre_other_bytes=\(\[0-9\]\{1,15\}\)\))\?\$' '\1$'
+# m41: TestSigninSummaryMediaSplitReader's "the group" values (bg_files 4, pre_other_files 2).
+mut "m41 the reader swaps bg_files and pre_other_files" signin_summary.go \
+  '\{"split", "bg_files", "bg_bytes", "pre_other_files", "pre_other_bytes"\}' '{"split", "pre_other_files", "bg_bytes", "bg_files", "pre_other_bytes"}'
+# m42: TestSigninSummaryMediaSplitReader's "a later line without the group".
+mut "m42 the five split keys left out of the delete list" signin_summary.go \
+  'append\((\[\]string\{"user_files", "user_bytes", "other_files", "other_bytes", "indexed"\}), signinSummaryMediaSplitKeys\.\.\.\)' '\1'
+[ "$fails" -eq 0 ] && echo "== all 42 mutations convicted" || { echo "== $fails mutation(s) not convicted"; exit 1; }

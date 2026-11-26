@@ -44,7 +44,7 @@ mut "M3 the != own compare dropped" app_claim.go \
   'if t := strings\.TrimSpace\(l\); t != own \{' \
   'if t := strings.TrimSpace(l); t != "" {'
 mut "M4 a scoped seal writes the labels" main.go \
-  '(\n\tmj, _ := json\.Marshal\(chunkManifest\{)' \
+  '(\n\tnewM := chunkManifest\{)' \
   '\n\tif labelsIdx == nil {\n\t\tlabelsIdx = map[string]string{claimUnit: deviceLabel()}\n\t}\1'
 mut "M5 the seal writes no names" main.go \
   'holderNames\(labelsIdx, ownLabel\)\)' \

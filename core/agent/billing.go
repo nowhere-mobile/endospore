@@ -828,7 +828,11 @@ type entitlementInfo struct {
 // read), so during such a window nothing bounds adds -- storage can run past the plan; no money moves.
 func (g *gatewayClient) entitlement(profile string) (entitlementInfo, int, error) {
 	var e entitlementInfo
-	code, err := g.postJSON("/entitlement", map[string]string{"profile": profile}, &e)
+	body := map[string]string{"profile": profile}
+	if w := writeAuthFor(profile); w != "" { // NWP-20261215-02 (§11.3): the write authority beside the profile
+		body["write_auth"] = w
+	}
+	code, err := g.postJSON("/entitlement", body, &e)
 	if err == nil && code != http.StatusOK {
 		return e, code, fmt.Errorf("entitlement: HTTP %d", code)
 	}
@@ -846,9 +850,17 @@ type rebindResp struct {
 // ⚠ THE code != 200 BRANCH IS NOT OPTIONAL. postJSONReasonOn returns err == nil on EVERY non-2xx,
 // so checking only err would read a 404 from a gateway that predates the endpoint, or a 503 from one
 // whose ledger is wedged, as a successful move.
+//
+// NWP-20261215-02 (§11.5): old_write_auth / new_write_auth ride beside old/new only when this session knows the W
+// of BOTH keys (a rotation derives both; a recovery reads the old one from !wauth). One alone would name a grant
+// the gateway cannot pair, so then neither is sent and the request is today's.
 func (g *gatewayClient) rebind(oldRef, newRef string) (int, int, error) {
 	var out rebindResp
-	code, reason, err := g.postJSONReason("/rebind", map[string]string{"old": oldRef, "new": newRef}, &out)
+	body := map[string]string{"old": oldRef, "new": newRef}
+	if ow, nw := writeAuthFor(oldRef), writeAuthFor(newRef); ow != "" && nw != "" {
+		body["old_write_auth"], body["new_write_auth"] = ow, nw
+	}
+	code, reason, err := g.postJSONReason("/rebind", body, &out)
 	if err != nil {
 		return 0, code, err
 	}
@@ -1807,6 +1819,10 @@ type leaseReq struct {
 	Refs        map[string]int64 `json:"refs"`
 	Free        bool             `json:"free,omitempty"`    // free-tier lease (no tokens; gateway meters per profile)
 	Profile     string           `json:"profile,omitempty"` // the pseudonymous profileRef the free quota is metered under
+	// WriteAuth is the profile's write authority W (NWP-20261215-02, docs/store-write-authorization.md §11.3),
+	// from writeAuthFor(Profile) inside the senders, never from a caller. Absent for a throwaway and for a P this
+	// session did not derive. Profile keeps being sent beside it during the migration (§11.6 step 1).
+	WriteAuth string `json:"write_auth,omitempty"`
 
 	// SkipPresent asks the gateway to report which blobs it ALREADY holds rather than issuing a write cap
 	// for them, so we do not re-upload bytes the store has (NWP-20260828-10). Always set: there is never a
@@ -1847,6 +1863,13 @@ type leaseReq struct {
 	// R5). Its keys are always a subset of Refs. The gateway keeps a commitment only on a blob row THIS lease
 	// creates and never changes it afterwards. An older gateway ignores the field.
 	ReleaseCommit map[string]string `json:"release_commit,omitempty"`
+	// RefSums is ref/ key -> lowercase hex SHA-256 of the exact bytes this flush will PUT to that head
+	// (NWP-20261215-03, docs/store-write-authorization.md §11.7). The gateway signs it into the head's cap as
+	// x-amz-checksum-sha256 and returns it in CapHeaders, so the store refuses other bytes with 400 BadDigest. A
+	// tombstone declares the empty body's sum. Blob keys are never in it: their key binds their bytes. Its keys are a
+	// subset of Refs. capFlush computes it at every lease call (headSums), because a re-fold changes the wallet
+	// head's bytes. A lease that PUTs nothing (a renewal) sends none. An older gateway ignores the field.
+	RefSums map[string]string `json:"ref_sums,omitempty"`
 }
 
 // leaseExpire is one `expire` entry: the proof, 64 lowercase hex, whose hash is the key, and when the row goes.
@@ -1916,10 +1939,11 @@ type leaseInfo struct {
 	capAt map[string]int64
 }
 
-func (g *gatewayClient) lease(tokens []Token, blind []BlindToken, refs map[string]int64) (leaseInfo, int, error) {
+// lease is the profile-less paid lease (a throwaway's seal, the legacy arm). sums is leaseReq.RefSums; nil sends none.
+func (g *gatewayClient) lease(tokens []Token, blind []BlindToken, refs map[string]int64, sums map[string]string) (leaseInfo, int, error) {
 	var out leaseInfo
 	code, reason, err := g.postJSONReasonOn(g.leaseClient(len(refs)), "/lease",
-		leaseReq{Tokens: tokens, BlindTokens: blind, Refs: refs, SkipPresent: true, BoundCaps: true}, &out)
+		leaseReq{Tokens: tokens, BlindTokens: blind, Refs: refs, SkipPresent: true, BoundCaps: true, RefSums: sums}, &out)
 	out.Reason = reason
 	return out, code, err
 }
@@ -1931,14 +1955,14 @@ func (g *gatewayClient) lease(tokens []Token, blind []BlindToken, refs map[strin
 // the way the old client always did -- never breaks.
 // prior: the billing keys this profile's rows may still be tagged with (leaseReq.Prior); nil when none.
 func (g *gatewayClient) leaseEntitled(profile string, tokens []Token, blind []BlindToken, refs map[string]int64, periods int64, buyGB int, planChange string, prior []string) (leaseInfo, int, error) {
-	return g.leaseEntitledExpire(profile, tokens, blind, refs, periods, buyGB, planChange, prior, nil, nil)
+	return g.leaseEntitledExpire(profile, tokens, blind, refs, periods, buyGB, planChange, prior, nil, nil, nil)
 }
 
-// leaseEntitledExpire is leaseEntitled carrying the bracket's `expire` marks (leaseReq.Expire) and the per-blob `release` commitments (leaseReq.ReleaseCommit); nil sends none.
-func (g *gatewayClient) leaseEntitledExpire(profile string, tokens []Token, blind []BlindToken, refs map[string]int64, periods int64, buyGB int, planChange string, prior []string, expire map[string]leaseExpire, release map[string]string) (leaseInfo, int, error) {
+// leaseEntitledExpire is leaseEntitled carrying the bracket's `expire` marks (leaseReq.Expire), the per-blob `release` commitments (leaseReq.ReleaseCommit) and the heads' declared sums (leaseReq.RefSums); nil sends none.
+func (g *gatewayClient) leaseEntitledExpire(profile string, tokens []Token, blind []BlindToken, refs map[string]int64, periods int64, buyGB int, planChange string, prior []string, expire map[string]leaseExpire, release map[string]string, sums map[string]string) (leaseInfo, int, error) {
 	var out leaseInfo
 	code, reason, conflict, err := g.postJSONRefusalOn(g.leaseClient(len(refs)), "/lease",
-		leaseReq{Tokens: tokens, BlindTokens: blind, Refs: refs, Profile: profile, Periods: periods, BuyGB: buyGB, PlanChange: planChangeFor(buyGB, planChange), SkipPresent: true, BoundCaps: true, Prior: cleanPrior(profile, prior), Expire: expire, ReleaseCommit: release}, &out,
+		leaseReq{Tokens: tokens, BlindTokens: blind, Refs: refs, Profile: profile, Periods: periods, BuyGB: buyGB, PlanChange: planChangeFor(buyGB, planChange), SkipPresent: true, BoundCaps: true, Prior: cleanPrior(profile, prior), Expire: expire, ReleaseCommit: release, RefSums: sums, WriteAuth: writeAuthFor(profile)}, &out,
 		leaseConflictRead(len(tokens)+len(blind)))
 	out.Reason = reason
 	out.SpentNonces = spentNamed(conflict)
@@ -1956,13 +1980,26 @@ func (g *gatewayClient) leaseEntitledExpire(profile string, tokens []Token, blin
 // on every seal, renewal and delete with nothing able to clear it. Applied inside the three senders that pair
 // `prior` with a profile (leaseFree, leaseEntitled, writeCapBound), so no caller can forget it. Keeps the
 // NEWEST keys when it has to drop some, the same order billRetagPush keeps.
+//
+// NWP-20261215-02 (§11.3, §11.5): prior also NAMES THE OLD W. Each kept key k is followed by writeAuthFor(k) when
+// this session knows it (a rotation derived it, a recovery read it from !wauth), because a row a migrated
+// gateway tagged with T(W) moves only for that W in prior; a key nobody derived goes alone, as today. An entry
+// equal to the request's own write_auth is dropped too (400 otherwise). The billRetagMax bound counts entries,
+// not pairs.
 func cleanPrior(profile string, prior []string) []string {
 	var out []string
 	seen := map[string]bool{profile: true}
+	if w := writeAuthFor(profile); w != "" {
+		seen[w] = true
+	}
 	for _, k := range prior {
 		if !seen[k] && isContentHash(k) {
 			seen[k] = true
 			out = append(out, k)
+			if w := writeAuthFor(k); w != "" && !seen[w] {
+				seen[w] = true
+				out = append(out, w)
+			}
 		}
 	}
 	if len(out) > billRetagMax {
@@ -1977,14 +2014,14 @@ func cleanPrior(profile string, prior []string) []string {
 // (403). No wallet is touched -- the free path spends nothing.
 // prior: the billing keys this profile's rows may still be tagged with (leaseReq.Prior); nil when none.
 func (g *gatewayClient) leaseFree(profile string, refs map[string]int64, prior []string) (leaseInfo, int, error) {
-	return g.leaseFreeExpire(profile, refs, prior, nil, nil)
+	return g.leaseFreeExpire(profile, refs, prior, nil, nil, nil)
 }
 
-// leaseFreeExpire is leaseFree carrying the bracket's `expire` marks (leaseReq.Expire) and the per-blob `release` commitments (leaseReq.ReleaseCommit); nil sends none.
-func (g *gatewayClient) leaseFreeExpire(profile string, refs map[string]int64, prior []string, expire map[string]leaseExpire, release map[string]string) (leaseInfo, int, error) {
+// leaseFreeExpire is leaseFree carrying the bracket's `expire` marks (leaseReq.Expire), the per-blob `release` commitments (leaseReq.ReleaseCommit) and the heads' declared sums (leaseReq.RefSums); nil sends none.
+func (g *gatewayClient) leaseFreeExpire(profile string, refs map[string]int64, prior []string, expire map[string]leaseExpire, release map[string]string, sums map[string]string) (leaseInfo, int, error) {
 	var out leaseInfo
 	code, reason, err := g.postJSONReasonOn(g.leaseClient(len(refs)), "/lease",
-		leaseReq{Free: true, Profile: profile, Refs: refs, SkipPresent: true, BoundCaps: true, Prior: cleanPrior(profile, prior), Expire: expire, ReleaseCommit: release}, &out)
+		leaseReq{Free: true, Profile: profile, Refs: refs, SkipPresent: true, BoundCaps: true, Prior: cleanPrior(profile, prior), Expire: expire, ReleaseCommit: release, RefSums: sums, WriteAuth: writeAuthFor(profile)}, &out)
 	out.Reason = reason
 	return out, code, err
 }
@@ -2046,10 +2083,14 @@ func (g *gatewayClient) writeCap(ref string) (string, error) {
 // (NWP-20261009-02, docs/store-write-authorization.md §5). The profile rides in a BODY, never a query string
 // or a header, so it can never land in a proxy's access log -- it is the bare head's store key.
 type capBoundReq struct {
-	Ref     string   `json:"ref"`
-	Profile string   `json:"profile,omitempty"` // profileRefV2 of the lease holder; absent for a throwaway
-	Prior   []string `json:"prior,omitempty"`   // leaseReq.Prior, same rule
-	Bound   bool     `json:"bound"`             // always true: a re-minted blob cap is bound like a leased one
+	Ref       string   `json:"ref"`
+	Profile   string   `json:"profile,omitempty"`    // profileRefV2 of the lease holder; absent for a throwaway
+	WriteAuth string   `json:"write_auth,omitempty"` // leaseReq.WriteAuth, same rule (NWP-20261215-02)
+	Prior     []string `json:"prior,omitempty"`      // leaseReq.Prior, same rule
+	Bound     bool     `json:"bound"`                // always true: a re-minted blob cap is bound like a leased one
+	// Sum is, for a ref/ key, the lowercase hex SHA-256 of the bytes the PUT will send (leaseReq.RefSums, same rule;
+	// a tombstone sends the empty body's sum). Never sent for a blob key: its key binds it (NWP-20261215-03).
+	Sum string `json:"sum,omitempty"`
 }
 
 // capBoundResp is POST /cap's reply: the presigned PUT URL and, for a blob, the headers signed into it.
@@ -2069,9 +2110,14 @@ type capBoundResp struct {
 // is the gateway's verdict on THIS write and is returned as an error rather than retried unauthenticated:
 // the profile-less GET is answered only under the transition knob, and falling back to it on a refusal
 // would turn an ownership verdict into a second attempt without identity.
-func (g *gatewayClient) writeCapBound(ref, profile string, prior []string) (string, map[string]string, error) {
+//
+// sum is the hex SHA-256 of the bytes the PUT will send (capBoundReq.Sum); it is dropped for a blob key.
+func (g *gatewayClient) writeCapBound(ref, profile string, prior []string, sum string) (string, map[string]string, error) {
 	var c capBoundResp
-	code, reason, err := g.postJSONReason("/cap", capBoundReq{Ref: ref, Profile: profile, Prior: cleanPrior(profile, prior), Bound: true}, &c)
+	if strings.HasPrefix(ref, "blob/") {
+		sum = ""
+	}
+	code, reason, err := g.postJSONReason("/cap", capBoundReq{Ref: ref, Profile: profile, WriteAuth: writeAuthFor(profile), Prior: cleanPrior(profile, prior), Bound: true, Sum: sum}, &c)
 	if err != nil {
 		return "", nil, err
 	}
@@ -2510,7 +2556,7 @@ func leaseRefsLocked(g *gatewayClient, q quoteInfo, w *Wallet, profile string, r
 		if !ok {
 			return leaseInfo{}, errInsufficientCredit
 		}
-		info, code, err = g.lease(plain, blind, refs)
+		info, code, err = g.lease(plain, blind, refs, nil) // a renewal PUTs nothing, so it declares no sums (NWP-20261215-03)
 		if err != nil {
 			return leaseInfo{}, err
 		}

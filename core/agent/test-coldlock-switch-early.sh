@@ -94,7 +94,7 @@ jmut() {
     echo "  INERT     $label -- the mutation did not apply"; fails=$((fails+1))
   fi
 }
-SW='\tpendingReapMu\.Lock\(\)\n\tpendingSwitchUID = uid // phase 1: switch to the gate\n\tpendingReapMu\.Unlock\(\)\n'
+SW='\tpendingReapMu\.Lock\(\)\n\tpendingSwitchGen\+\+[^\n]*\n\tpendingSwitchUID = uid // phase 1: switch to the gate\n\tpendingReapMu\.Unlock\(\)\n'
 mut "M1 the switch moved back below the sweep" main.go \
   "($SW)(.*?\\tcoldLockSweepMedia\\(dest, name, pass, uid\\)\\n)" '\2\1'
 mut "M2 the switch moved above btpark" main.go \

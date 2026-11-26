@@ -194,7 +194,7 @@ mktemp() {
   _mt=$(command mktemp "$@") || return 1
   printf '%s\n' "$_mt" >> "$ROOT/sim/mktemps"; printf '%s\n' "$_mt"
 }
-for t in usb_host remap_media_db insert_deferred_media remap_tree reown_ext_appdata keystore_push uiderrors_floor_take _ssum; do
+for t in usb_host remap_media_db insert_deferred_media remap_tree reown_ext_appdata keystore_push uiderrors_floor_take _ssum rec_base_call; do
   eval "$t() { :; }"
 done
 for t in relabel_launcher rescan_media ks_signin_reset keystore_restore tz_surface sroam_surface od_parked_report \

@@ -70,6 +70,11 @@
 #   K1  a fetch writes the pending marker BEFORE fetch-oddata runs, and the marker stays after a good fetch (2b)
 #   K2  a fetch that fails keeps the marker; K3 the marker goes at an OK reply and stays at ERR-NOTREADY (a kept hold, a
 #       failed unblock); K4 a marker that cannot be written refuses the fetch; K5 a package on neither list writes none
+#   M5  materializeapp hands the login daemon's sealed stage of the app's data (matapp/<uid>/.oddata/<pkg>) to fetch-oddata
+#       as NOWHERE_ODDATA_STAGE (NWP-20261216-03)
+#   M6  the same with no stage: fetch-oddata runs with NOWHERE_ODDATA_STAGE empty, and the reply is OK
+#   M7  a link at the stage, at its .oddata, at its <uid> or at matapp: the stage is not handed on, the fetch still runs
+#   M8  odrestore hands no stage, whatever is at the path (only materializeapp has a prefetch)
 #
 #   bash test-od-fetch.sh            # the cases
 #   bash test-od-fetch.sh --mutate   # ... plus mutants that must each CONVICT their case under EACH shell
@@ -108,6 +113,7 @@ case "$1" in
     # NWP-20261205-18: roamd hands the factor as a staged @file:; resolve and consume it as the agent does
     case "$h" in @file:*) f=${h#@file:}; echo "$f" > "$D/fetchfile"; h=$(cat "$f"); rm -f "$f" ;; esac
     echo "hmac=$h" > "$D/fetchenv"; env | grep -c deadbeef > "$D/rawenv"
+    echo "stage=${NOWHERE_ODDATA_STAGE-UNSET}" > "$D/stageenv"
     [ -e "$D/user/com.nowhere.chooser/files/.appcode/$5" ] && echo early > "$D/early"
     [ -e "$D/state/odfetch.12/pending.$5" ] && echo marked > "$D/premark"
     [ -n "${FETCH_UNLIST:-}" ] && : > "$D/state/odfetch.12/unfetched.ce"
@@ -151,7 +157,7 @@ EOF
     awk '/^    if \[ "\$_odxf" = 2 \]; then$/{f=1} f{print} f&&/^    fi$/{exit}' "$sut"
     echo '}'
     echo 'run_mat() { srcunit="$1"; case materializeapp in'
-    op_of "$sut" materializeapp
+    op_of "$sut" materializeapp | sed 's|/data/nowhere/matapp|$D/matapp|g'
     echo 'esac; }'
   } > "$d/lib.sh"
   local out rc
@@ -252,6 +258,13 @@ K3='M="$STATE/odfetch.12/pending.com.example.od"; B="$STATE/odfetch.12/blocked.c
 K4='echo com.example.od > "$STATE/odfetch.12/unfetched.ce"; mkdir "$STATE/odfetch.12/pending.com.example.od"; ( run_mat com.example.od ); [ ! -e "$CALLS" ] || { echo "calls: $(cat "$CALLS")"; exit 1; }; [ "$(cat "$RES")" = ERR-FETCH ] || { echo "reply $(cat "$RES")"; exit 1; }'
 K5='( run_mat com.example.inst ); [ ! -e "$STATE/odfetch.12/pending.com.example.inst" ] || { echo "marker for an unlisted package"; exit 1; }'
 
+# the login daemon's sealed stage of the app's data reaches fetch-oddata (NWP-20261216-03)
+MS='S="$D/matapp/12/.oddata/com.example.od"; echo com.example.od > "$STATE/odfetch.12/unfetched.ce"; stageis() { [ "$(cat "$D/stageenv")" = "stage=$1" ] || { echo "env: $(cat "$D/stageenv")"; exit 1; }; }; '
+M5="$MS"'mkdir -p "$S"; ( run_mat com.example.od ); stageis "$S"; case "$(cat "$RES")" in OK*) ;; *) echo "reply $(cat "$RES")"; exit 1;; esac'
+M6="$MS"'( run_mat com.example.od ); stageis ""; case "$(cat "$RES")" in OK*) ;; *) echo "reply $(cat "$RES")"; exit 1;; esac'
+M7="$MS"'mkdir -p "$D/real/x" "$D/matapp/12/.oddata"; ln -s "$D/real/x" "$S"; ( run_mat com.example.od ); stageis ""; rm -rf "$D/matapp/12"; mkdir -p "$D/matapp/12" "$D/real/od/com.example.od"; ln -s "$D/real/od" "$D/matapp/12/.oddata"; ( run_mat com.example.od ); stageis ""; rm -rf "$D/matapp/12"; mkdir -p "$D/real/u/.oddata/com.example.od"; ln -s "$D/real/u" "$D/matapp/12"; ( run_mat com.example.od ); stageis ""; rm -rf "$D/matapp" "$CALLS"; mkdir -p "$D/real/m/12/.oddata/com.example.od"; ln -s "$D/real/m" "$D/matapp"; ( run_mat com.example.od ); stageis ""; [ "$(tr "\n" " " < "$CALLS")" = "fetch-oddata restore-app " ] || { echo "calls: $(cat "$CALLS")"; exit 1; }'
+M8="$MS"'mkdir -p "$S"; ( run_odr com.example.od ); stageis ""'
+
 # pins <sut> <label>: static checks on the real script's hand-over lines.
 pin() {
   local sut="$1" label="$2" in_op commit cs ok=1
@@ -298,7 +311,7 @@ pin() {
   return 1
 }
 
-for c in T1 T2 T3 T4 T5 T6 L7 L8 M1 M2 M3 M4 O1 O2 O3 O4 O5 O6 O7 O8 O9 O10 O11 O12 O13 O14 L1 L2 L3 L4 L5 L6 L9 S1 B1 B2 B3 B4 B5 B6 B7 B8 Y1 Y2 Y3 Y4 N1 N2 N3 N4 N5 N6 N7 N8 N9 N10 N11 U1 K1 K2 K3 K4 K5; do check "$SUT" "$c" "${!c}"; done
+for c in T1 T2 T3 T4 T5 T6 L7 L8 M1 M2 M3 M4 O1 O2 O3 O4 O5 O6 O7 O8 O9 O10 O11 O12 O13 O14 L1 L2 L3 L4 L5 L6 L9 S1 B1 B2 B3 B4 B5 B6 B7 B8 Y1 Y2 Y3 Y4 N1 N2 N3 N4 N5 N6 N7 N8 N9 N10 N11 U1 K1 K2 K3 K4 K5 M5 M6 M7 M8; do check "$SUT" "$c" "${!c}"; done
 for p in P1 P2 P3 P4 P5 P6; do pin "$SUT" "$p"; done
 [ "$fails" = 0 ] || { echo "== $fails case(s) failed"; exit 1; }
 echo "== all cases passed"
@@ -320,8 +333,15 @@ mutant() { # mutant <label> <case> <sed-expr>: the case must FAIL against the mu
   esac
   rm -f "$m"
 }
-mutant "R1 a failed fetch still stages the APK" M2 's/^    if ! od_fetch_data "\$pkg"; then$/    if false; then/'
-mutant "R2 materializeapp skips the fetch" M1 's/^    if ! od_fetch_data "\$pkg"; then$/    if false; then/'
+mutant "R1 a failed fetch still stages the APK" M2 's/^    if ! od_fetch_data "\$pkg" "\/data\/nowhere\/matapp\/\$uid\/.oddata\/\$pkg"; then$/    if false; then/'
+mutant "R2 materializeapp skips the fetch" M1 's/^    if ! od_fetch_data "\$pkg" "\/data\/nowhere\/matapp\/\$uid\/.oddata\/\$pkg"; then$/    if false; then/'
+mutant "V1 the stage is not handed to fetch-oddata (NWP-20261216-03)" M5 's/ NOWHERE_ODDATA_STAGE="\$_ost"//'
+mutant "V2 materializeapp passes no stage (NWP-20261216-03)" M5 's/^    if ! od_fetch_data "\$pkg" "\/data\/nowhere\/matapp\/\$uid\/.oddata\/\$pkg"; then$/    if ! od_fetch_data "$pkg"; then/'
+mutant "V3 a link at the stage is handed on (NWP-20261216-03)" M7 's/ \&\& \[ ! -L "\$2" \]//'
+mutant "V4 a link at the stage's .oddata is handed on (NWP-20261216-03, RF-001)" M7 's/ \&\& \[ ! -L "\${2%\/\*}" \]//'
+mutant "V6 a link at the stage's <uid> is handed on (NWP-20261216-03)" M7 's/ \&\& \[ ! -L "\${2%\/\*\/\*}" \]//'
+mutant "V7 a link at matapp is handed on (NWP-20261216-03, RF-001)" M7 's/ \&\& \[ ! -L "\${2%\/\*\/\*\/\*}" \]//'
+mutant "V5 any path is handed on (NWP-20261216-03)" M6 's/^  if \[ -n "\${2:-}" \] \&\& \[ -d "\$2" \]/  if [ -n "${2:-}" ]/'
 mutant "R3 od_unf_path names only an existing list" U1 's|^  echo "\$STATE/odfetch.\$1/unfetched.\$2"$|  [ -f "$STATE/odfetch.$1/unfetched.$2" ] \&\& echo "$STATE/odfetch.$1/unfetched.$2"|'
 mutant "R4 _push names the ce list for de" P2 's/de) _unf=$(od_unf_path "$uid" de)/de) _unf=$(od_unf_path "$uid" ce)/'
 mutant "R5 odrestore ignores a failed fetch" P3 's/^    od_fetch_data "\$pkg" || { echo "ERR-NOTREADY"/    od_fetch_data "$pkg" || true || { echo "ERR-NOTREADY"/'

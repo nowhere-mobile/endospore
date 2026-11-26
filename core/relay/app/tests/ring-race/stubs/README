@@ -1,0 +1,6 @@
+Test-only stand-ins for the Android types RelayConnectionService.java uses, so test-ring-race-java.sh can compile that
+file UNCHANGED and drive its Telecom extras round trip (ExtrasRoundTripCases.java). They model only what the service
+calls. Bundle is a map. TelecomManager records the extras addNewIncomingCall receives; the cases hand that same bundle
+to ConnectionRequest, as Telecom does (TelecomManager.addNewIncomingCall: "passed through to the ConnectionService").
+Handler.post runs at once. com/nowhere/relay/ring holds stand-ins for RelayConnection and RelayPhoneAccount, which
+need notification and PhoneAccount types this suite does not model. None of these files is in any build.

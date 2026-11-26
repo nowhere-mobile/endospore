@@ -82,7 +82,7 @@ pins() {
   fi
   n=$(printf '%s\n' "$inarm" | grep -cxF -- '      export NOWHERE_LASTSAVE_OUT="$STATE/lastsave.$uid" ;; esac')
   if [ "$n" = 1 ]; then echo "  ok    R11 pin: the in arm exports NOWHERE_LASTSAVE_OUT"; else echo "  FAIL  R11 pin: the in arm exports NOWHERE_LASTSAVE_OUT $n time(s), want 1"; bad=$((bad+1)); fi
-  case "$inarm" in *'rm -f "$STATE/lastsave.$uid" 2>/dev/null'*)
+  case "$inarm" in *'rm -f "$STATE/lastsave.$uid" '*' 2>/dev/null'*)
     echo "  ok    the in arm removes a recycled uid's lastsave note" ;;
     *) echo "  FAIL  the in arm does not remove a recycled uid's lastsave note"; bad=$((bad+1)) ;; esac
   return "$bad"

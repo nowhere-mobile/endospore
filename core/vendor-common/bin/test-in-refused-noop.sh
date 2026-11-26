@@ -223,7 +223,7 @@ _se_v=""; _fh_v=""   # set at the top level in the script (NWP-20261205-18); the
 sleep() { return 0; }
 for t in usb_host relabel_launcher remap_per_pkg _tlog _ssum acct_restore remap_tree reown_ext_appdata \
          keystore_push keystore_fetch keystore_restore ks_signin_reset hold_ondemand od_parked_report reap_stale_ondemand reap_orphan_provisioned restorecon \
-         uiderrors_floor_take uiderrors_floor_commit tz_surface sroam_surface; do
+         uiderrors_floor_take uiderrors_floor_commit tz_surface sroam_surface rec_base_call; do
   eval "$t() { :; }"
 done
 in_scope_tokens() { printf '+de +media'; }   # NWP-20261113-15: the IN line's scope tokens
@@ -642,7 +642,7 @@ L_SM='      stop_mediad   # NWP-20261117-16: a predecessor'"'"'s media daemon go
 L_AP='      _tlog in-tail-mediad "$_tit"; _tit=$(_ms)'
 L_OR='      echo "OK $uid" > "$RES"; _inres=OK'
 # NWP-20261122-21: the failed vault's arm waits for lanes D and S by pid, then removes what lane S staged
-L_LW='      for _lp in "$_mpid" "$_kpid" "$_dpid" "$_spid"; do   # NWP-20261122-21: lanes D and S too (D'"'"'s writes go with the user)'
+L_LW='      for _lp in "$_mpid" "$_apid" "$_kpid" "$_dpid" "$_spid"; do   # NWP-20261122-21: lanes D and S too (D'"'"'s writes go with the user); NWP-20261216-02: lane A'
 L_HF='      rm -rf "/data/nowhere/acct-hold-$uid" 2>> "$LOG"   # NWP-20261122-21: what lane S staged, account rows in cleartext'
 for l in "$L_PK" "$L_RR" "$L_RF" "$L_SL" "$L_IF" "$L_CE" "$L_PC" "$L_HM" "$L_PF" "$L_PB" "$L_PM" "$L_MK" "$L_P1" "$L_DL" "$L_FN" "$L_HU" "$L_SM" "$L_AP" "$L_OR" "$L_LW" "$L_HF" '  in)'; do
   [ "$(grep -cxF -- "$l" "$SUT")" = 1 ] || { echo "EXTRACTION FAILED: anchor line not unique in $SUT: $l" >&2; exit 2; }

@@ -9,6 +9,14 @@
 # numeric field and a sixth field are malformed), and that every committed Endospore default-home descriptor seeds
 # with zero malformed lines.
 #
+# The two shortcut modes (NWP-20261217-08, option (a) of docs/product-decisions.md 2026-11-22): save-shortcuts writes
+# only the listed owners' itemType=6 desktop/hotseat rows (S1; a look-alike package and an app row are controls),
+# counts a folder row (S2), hex-encodes a hard title so it round-trips into put-shortcuts byte for byte (S3), writes
+# nothing to the db (S4) and leaves a WAL db with no -wal or -shm (S5); put-shortcuts inserts with the hotseat serial
+# (P1), only P's lines (P2), counts dup (P3), occupied (P4, a hotseat row never occupies a desktop cell) and malformed
+# (P5, a NUL byte in a field included) lines, commits nothing when a row fails (P6) and exits 5 with no hotseat row
+# (P7); neither prints a package, title or intent (N1). A tagged mutant ([S1] ...) is convicted only by a FAIL of its own case.
+#
 # Same toolchain checks as test-nowhere-db-fix.sh (NWP-20261015-23): no skip arm -- a host without cc, python3 or the
 # SQLite headers FAILS (exit 2). Fixtures are built with python3's sqlite3 module.
 #
@@ -66,6 +74,63 @@ c.commit()
 PY
 fixture() { python3 "$W/fixture.py" "$@" || { echo "fixture failed: $*" >&2; exit 2; }; }
 q() { python3 -c 'import sqlite3,sys; print(sqlite3.connect(sys.argv[1]).execute(sys.argv[2]).fetchall())' "$1" "$2"; }
+
+# sfixture.py <db> <kind> (NWP-20261217-08): Launcher3's favorites columns plus rank. kind = full (two listed owners'
+# deep-shortcut rows on the desktop and the hotseat, an unlisted owner's, a look-alike package's, one in a folder, and
+# itemType=0 app rows of the same package) | wal (full, in WAL mode, closed cleanly) | empty (the hotseat app rows only)
+# | occupied (empty plus rows filling three of the cells the full rows use) | check (empty, with CHECK (cellX < 2)) |
+# nohotseat (no -101 row at all) | notable (no favorites table).
+cat > "$W/sfixture.py" <<'PY'
+import sqlite3, sys
+path, kind = sys.argv[1], sys.argv[2]
+c = sqlite3.connect(path)
+if kind == "wal":
+    c.execute("PRAGMA journal_mode=WAL")
+if kind == "notable":
+    c.execute("CREATE TABLE other (x INTEGER)"); c.commit(); c.close(); sys.exit(0)
+chk = ", CHECK (cellX < 2)" if kind == "check" else ""
+c.execute("CREATE TABLE favorites (_id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT, intent TEXT, container INTEGER, "
+          "screen INTEGER, cellX INTEGER, cellY INTEGER, spanX INTEGER, spanY INTEGER, itemType INTEGER, "
+          "appWidgetId INTEGER NOT NULL DEFAULT -1, iconPackage TEXT, iconResource TEXT, icon BLOB, "
+          "appWidgetProvider TEXT, modified INTEGER NOT NULL DEFAULT 0, restored INTEGER NOT NULL DEFAULT 0, "
+          "profileId INTEGER DEFAULT 0, rank INTEGER NOT NULL DEFAULT 0, options INTEGER NOT NULL DEFAULT 0, "
+          "appWidgetSource INTEGER NOT NULL DEFAULT -1" + chk + ")")
+def app(container, screen, x, y, pkg, prof):
+    c.execute("INSERT INTO favorites(title,intent,container,screen,cellX,cellY,spanX,spanY,itemType,profileId) "
+              "VALUES ('',?,?,?,?,?,1,1,0,?)",
+              ("#Intent;action=android.intent.action.MAIN;category=android.intent.category.LAUNCHER;"
+               "launchFlags=0x10200000;component=%s/.Main;end" % pkg, container, screen, x, y, prof))
+def deep(pkg, sid):
+    return ("#Intent;action=android.intent.action.MAIN;category=com.android.launcher3.DEEP_SHORTCUT;"
+            "package=%s;component=%s/.Main;S.shortcut_id=%s;end" % (pkg, pkg, sid))
+def sc(container, screen, x, y, sx, sy, rank, title, intent):
+    c.execute("INSERT INTO favorites(title,intent,container,screen,cellX,cellY,spanX,spanY,rank,itemType,profileId) "
+              "VALUES (?,?,?,?,?,?,?,?,?,6,7)", (title, intent, container, screen, x, y, sx, sy, rank))
+if kind != "nohotseat":
+    app(-101, 0, 0, 0, "org.example.browser", 7)         # the serial: the FIRST hotseat row, an itemType=0 app row
+    app(-101, 1, 1, 0, "com.example.mail", 107)
+if kind in ("full", "wal"):
+    sc(-100, 0, 1, 1, 1, 1, 0, "Bank", deep("org.example.browser", "bank-1"))
+    sc(-101, 2, 2, 0, 1, 1, 2, "News", deep("com.example.reader", "news-2"))
+    sc(-100, 0, 2, 2, 1, 1, 0, "Elsewhere", deep("net.example.other", "other-3"))
+    sc(-100, 1, 0, 0, 1, 1, 0, "Lookalike", deep("org.example.browser.beta", "beta-4"))
+    sc(12, 0, 0, 0, 1, 1, 1, "Foldered", deep("org.example.browser", "folder-5"))
+    app(-100, 3, 0, 0, "org.example.browser", 7)          # the browser's own app icon on the desktop
+    sc(-100, 1, 2, 3, 2, 1, 0, "Tab\there\nné ☃", deep("org.example.browser", "odd-6"))
+    sc(-100, 2, 0, 0, 1, 1, 0, "", deep("org.example.browser", "empty-7"))
+if kind == "occupied":
+    app(-100, 0, 1, 1, "com.example.mail", 7)            # on Bank's cell
+    app(-100, 1, 3, 3, "com.example.mail", 7)            # on the right half of odd-6's 2x1 cell
+    app(-100, 1, 4, 3, "com.example.mail", 7)            # beside it, overlapping nothing
+    app(-101, 2, 0, 0, "com.example.mail", 7)            # hotseat screen 2: News's slot; same screen/cell as empty-7
+    app(12, 2, 0, 0, "com.example.mail", 7)              # in a folder, at empty-7's coordinates
+c.commit()
+c.close()
+PY
+sfixture() { python3 "$W/sfixture.py" "$@" || { echo "sfixture failed: $*" >&2; exit 2; }; }
+# n1 <log> <cmd...>: runs one new-mode invocation, appends its stdout and stderr to <log> for the N1 scan; rc in $RC,
+# stdout in $OUT.
+n1() { local log="$1"; shift; OUT="$("$@" 2>"$log.err")"; RC=$?; { printf '%s\n' "$OUT"; cat "$log.err"; } >> "$log"; }
 
 run_suite() { # $1=binary
   local T="$1" db out err rc d
@@ -165,6 +230,176 @@ run_suite() { # $1=binary
     eq "[$dev] every seeded row is on screen 1 or later" "$(q "$d/r.db" 'SELECT count(*) FROM favorites WHERE container=-100 AND screen<1')" "[(0,)]"
   done
   eq "five committed default-home descriptors found" "$n" 5
+
+  shortcut_cases "$T"
+}
+
+shortcut_cases() { # $1=binary (NWP-20261217-08: save-shortcuts / put-shortcuts)
+  local T="$1" d log src out rows s c i
+  d="$W/sc"; rm -rf "$d"; mkdir -p "$d"
+  log="$d/n1.log"; : > "$log"
+  printf 'org.example.browser\ncom.example.reader\nnot a package\n..bad\n' > "$d/owners"
+  src="$d/launcher.db"; sfixture "$src" full
+
+  # ---- S1, S2: what save writes ------------------------------------------------------------------------------------
+  eq "S1 control: the fixture holds the unlisted and look-alike owners' deep shortcuts" \
+     "$(q "$src" "SELECT count(*) FROM favorites WHERE itemType=6 AND (intent LIKE '%package=net.example.other;%' OR intent LIKE '%package=org.example.browser.beta;%')")" "[(2,)]"
+  n1 "$log" "$T" save-shortcuts "$src" "$d/owners" "$d/out"
+  eq "S1 save: exit 0" "$RC" 0
+  eq "S1 save: stdout counts (4 saved, 1 in a folder, 2 bad owner lines)" "$OUT" "saved 4 infolder 1 badowner 2"
+  eq "S1 save: the lines' owners and containers, in _id order" "$(cut -f1-3 "$d/out" | tr '\t\n' ' |')" \
+     "org.example.browser v1 -100|com.example.reader v1 -101|org.example.browser v1 -100|org.example.browser v1 -100|"
+  eq "S1 save: <out> is mode 0600" "$(stat -c %a "$d/out")" "600"
+  eq "S1 save: the first line, byte for byte" "$(head -1 "$d/out")" \
+     "$(python3 -c 'import sys; t=b"Bank"; i=b"#Intent;action=android.intent.action.MAIN;category=com.android.launcher3.DEEP_SHORTCUT;package=org.example.browser;component=org.example.browser/.Main;S.shortcut_id=bank-1;end"; sys.stdout.write("org.example.browser\tv1\t-100\t0\t1\t1\t1\t1\t0\t%s\t%s" % (t.hex(), i.hex()))')"
+  eq "S1 save: the hotseat line keeps its screen, cell and rank" "$(sed -n 2p "$d/out" | cut -f3-9 | tr '\t' ' ')" "-101 2 2 0 1 1 2"
+  eq "S1 save: an empty title is an empty field" "$(sed -n 4p "$d/out" | cut -f10)" ""
+  eq "S1 save: no .tmp is left beside <out>" "$(ls "$d" | grep -c 'out\.tmp')" "0"
+  eq "S2 save: no line carries a folder container" "$(cut -f3 "$d/out" | grep -cv '^-10[01]$')" "0"
+  eq "S2 save: the folder row is not written (4 lines)" "$(wc -l < "$d/out")" "4"
+
+  # ---- S3: a hard title round-trips save -> put byte for byte ------------------------------------------------------
+  eq "S3 save: the hard title's field is lower-case hex" "$(sed -n 3p "$d/out" | cut -f10)" \
+     "$(python3 -c 'import sys; sys.stdout.write("Tab\there\nné ☃".encode().hex())')"
+  sfixture "$d/to.db" empty
+  n1 "$log" "$T" put-shortcuts "$d/to.db" org.example.browser "$d/out"
+  eq "S3 put: exit 0, 3 put" "$RC/$OUT" "0/put 3 dup 0 occupied 0 malformed 0"
+  s="SELECT hex(title),hex(intent),container,screen,cellX,cellY,spanX,spanY,rank FROM favorites WHERE itemType=6 AND container IN (-100,-101) AND intent LIKE '%package=org.example.browser;%' ORDER BY _id"
+  eq "S3 round trip: title, intent and geometry identical" "$(q "$d/to.db" "$s")" "$(q "$src" "$s")"
+
+  # ---- S4: save writes nothing (rollback journal) ------------------------------------------------------------------
+  c="$(sha256sum < "$src")"
+  n1 "$log" "$T" save-shortcuts "$src" "$d/owners" "$d/out2"
+  eq "S4 save twice: same stdout" "$OUT" "saved 4 infolder 1 badowner 2"
+  eq "S4 save: the db file's bytes are unchanged" "$(sha256sum < "$src")" "$c"
+  eq "S4 save: no journal left beside the db" "$(ls "$d" | grep -c 'launcher\.db-')" "0"
+
+  # ---- S5: a WAL-mode db is left with no -wal and no -shm ----------------------------------------------------------
+  mkdir -p "$d/wal"; sfixture "$d/wal/launcher.db" wal
+  eq "S5 control: the fixture is in WAL mode" "$(q "$d/wal/launcher.db" 'PRAGMA journal_mode')" "[('wal',)]"
+  rm -f "$d/wal/launcher.db-wal" "$d/wal/launcher.db-shm"   # the PRAGMA's own read just made them; the fixture closed clean
+  c="$(q "$d/wal/launcher.db" 'SELECT * FROM favorites ORDER BY _id')"
+  n1 "$log" "$T" save-shortcuts "$d/wal/launcher.db" "$d/owners" "$d/out3"
+  eq "S5 save on WAL: exit 0 and the same counts" "$RC/$OUT" "0/saved 4 infolder 1 badowner 2"
+  eq "S5 save on WAL: no launcher.db-wal or -shm left" "$(ls "$d/wal" | tr '\n' ' ')" "launcher.db "
+  eq "S5 save on WAL: the rows are unchanged" "$(q "$d/wal/launcher.db" 'SELECT * FROM favorites ORDER BY _id')" "$c"
+  rm -f "$d/wal/launcher.db-wal" "$d/wal/launcher.db-shm"
+
+  # ---- save's exit codes ---------------------------------------------------------------------------------------------
+  cp "$d/out" "$d/keep"
+  n1 "$log" "$T" save-shortcuts "$d/missing.db" "$d/owners" "$d/keep"
+  eq "save: missing db -> exit 3, no stdout" "$RC/$OUT" "3/"
+  [ ! -e "$d/missing.db" ] && ok "save: ... and no db file was created" || no "save: a db file was created"
+  n1 "$log" "$T" save-shortcuts "$src" "$d/none" "$d/keep"
+  eq "save: missing owners -> exit 4" "$RC/$OUT" "4/"
+  eq "save: ... and the previous <out> is kept" "$(cmp -s "$d/out" "$d/keep" && echo same)" "same"
+  n1 "$log" "$T" save-shortcuts "$src" "$d/owners" "$d/nodir/out"
+  eq "save: <out> in a missing dir -> exit 4" "$RC/$OUT" "4/"
+  sfixture "$d/nt.db" notable
+  n1 "$log" "$T" save-shortcuts "$d/nt.db" "$d/owners" "$d/keep"
+  eq "save: no favorites table -> exit 6, <out> kept, no .tmp" "$RC/$OUT/$(cmp -s "$d/out" "$d/keep" && echo same)/$(ls "$d" | grep -c 'keep\.tmp')" "6//same/0"
+  python3 -c 'import sys; sys.stdout.write("".join("a.p%d\n" % i for i in range(4096)))' > "$d/o4096"
+  n1 "$log" "$T" save-shortcuts "$src" "$d/o4096" "$d/o1"
+  eq "save: 4096 owners is the cap, accepted" "$RC/$OUT" "0/saved 0 infolder 0 badowner 0"
+  eq "save: ... an empty capture is an empty 0600 file" "$(wc -c < "$d/o1")/$(stat -c %a "$d/o1")" "0/600"
+  printf 'org.example.browser\n' >> "$d/o4096"
+  n1 "$log" "$T" save-shortcuts "$src" "$d/o4096" "$d/keep"
+  eq "save: 4097 owners -> exit 4, <out> kept" "$RC/$OUT/$(cmp -s "$d/out" "$d/keep" && echo same)" "4//same"
+
+  # ---- P1, P2, P3: put -------------------------------------------------------------------------------------------------
+  sfixture "$d/p.db" empty
+  n1 "$log" "$T" put-shortcuts "$d/p.db" org.example.browser "$d/out"
+  eq "P1 put: exit 0, 3 put" "$RC/$OUT" "0/put 3 dup 0 occupied 0 malformed 0"
+  eq "P1 put: itemType 6, the FIRST hotseat row's serial, restored 0" \
+     "$(q "$d/p.db" 'SELECT DISTINCT itemType,profileId,restored FROM favorites WHERE itemType=6')" "[(6, 7, 0)]"
+  eq "P2 put: only P's lines (3 rows, all of P)" \
+     "$(q "$d/p.db" "SELECT count(*), sum(intent LIKE '%;package=org.example.browser;%') FROM favorites WHERE itemType=6")" "[(3, 3)]"
+  n1 "$log" "$T" put-shortcuts "$d/p.db" com.example.reader "$d/out"
+  eq "P2 put: the other owner's hotseat line, on its own" "$RC/$OUT" "0/put 1 dup 0 occupied 0 malformed 0"
+  eq "P2 put: ... at its hotseat slot and rank" "$(q "$d/p.db" "SELECT container,screen,cellX,rank FROM favorites WHERE intent LIKE '%news-2%'")" "[(-101, 2, 2, 2)]"
+  n1 "$log" "$T" put-shortcuts "$d/p.db" org.example.browser "$d/out"
+  eq "P3 put again: put 0 dup 3" "$RC/$OUT" "0/put 0 dup 3 occupied 0 malformed 0"
+  eq "P3 put again: still 4 shortcut rows" "$(q "$d/p.db" 'SELECT count(*) FROM favorites WHERE itemType=6')" "[(4,)]"
+
+  # ---- P4: occupied cells --------------------------------------------------------------------------------------------
+  sfixture "$d/oc.db" occupied
+  n1 "$log" "$T" put-shortcuts "$d/oc.db" org.example.browser "$d/out"
+  eq "P4 put: two desktop cells taken (one by a 2x1 overlap), empty-7 inserted beside a hotseat row at its coordinates" \
+     "$RC/$OUT" "0/put 1 dup 0 occupied 2 malformed 0"
+  eq "P4 put: the inserted row is empty-7" "$(q "$d/oc.db" "SELECT screen,cellX,cellY FROM favorites WHERE itemType=6")" "[(2, 0, 0)]"
+  n1 "$log" "$T" put-shortcuts "$d/oc.db" com.example.reader "$d/out"
+  eq "P4 put: a hotseat slot taken on the same screen" "$RC/$OUT" "0/put 0 dup 0 occupied 1 malformed 0"
+
+  # ---- P5: malformed lines -------------------------------------------------------------------------------------------
+  python3 - "$d/out" "$d/bad" <<'PY'
+import sys
+good = open(sys.argv[1]).read().split("\n")[0].split("\t")
+def L(f): return "\t".join(f)
+def w(i, v): f = list(good); f[i] = v; return L(f)
+other = good[10].replace("6f72672e6578616d706c652e62726f77736572", "6e65742e6578616d706c652e6f74686572")  # package=net.example.other
+lines = [
+    L(good[:10]),                 # 10 fields
+    L(good + ["x"]),              # 12 fields
+    w(1, "v2"),                   # version
+    w(9, "abc"),                  # odd hex
+    w(9, "4A"),                   # upper-case hex
+    w(9, "zz"),                   # not hex
+    w(10, ""),                    # empty intent
+    w(3, "x"),                    # screen not a number
+    w(3, ""),                     # screen empty
+    w(3, "99999999999999999999"), # overflow
+    w(2, "-102"),                 # not desktop/hotseat
+    w(2, "12"),                   # a folder
+    w(6, "0"),                    # span 0
+    w(4, "-1"),                   # negative cell
+    w(10, other),                 # an intent naming another package
+    "org.example.browser",        # one field
+    w(9, "41\x00zz"),             # an embedded NUL hides bad hex from strlen (RF-001)
+    w(10, good[10] + "\x00zz"),   # the same in the intent
+    w(1, "v1\x00x"),              # ... in the version
+    w(3, good[3] + "\x00x"),      # ... in a number
+    w(0, "org.example.browser\x00x"),  # a NUL in the owner field: another owner's line, not counted
+    w(0, "com.example.reader"),   # another owner's line: ignored, not counted
+    w(4, "5"),                    # the good line moved to a free cell: inserted
+]
+open(sys.argv[2], "w").write("\n".join(lines) + "\n")
+PY
+  sfixture "$d/m.db" empty
+  n1 "$log" "$T" put-shortcuts "$d/m.db" org.example.browser "$d/bad"
+  eq "P5 put: 20 malformed counted (4 hold a NUL), the other owners' lines not, the good line put" "$RC/$OUT" "0/put 1 dup 0 occupied 0 malformed 20"
+  eq "P5 put: one shortcut row" "$(q "$d/m.db" 'SELECT count(*) FROM favorites WHERE itemType=6')" "[(1,)]"
+
+  # ---- P6, P7 and put's exit codes -----------------------------------------------------------------------------------
+  sfixture "$d/ck.db" check
+  n1 "$log" "$T" put-shortcuts "$d/ck.db" org.example.browser "$d/out"
+  eq "P6 put: a CHECK failing the second row -> exit 6, no stdout" "$RC/$OUT" "6/"
+  eq "P6 put: ... nothing committed" "$(q "$d/ck.db" 'SELECT count(*) FROM favorites WHERE itemType=6')" "[(0,)]"
+  sfixture "$d/nh.db" nohotseat
+  n1 "$log" "$T" put-shortcuts "$d/nh.db" org.example.browser "$d/out"
+  eq "P7 put: no -101 row -> exit 5, no stdout" "$RC/$OUT" "5/"
+  eq "P7 put: ... nothing inserted" "$(q "$d/nh.db" 'SELECT count(*) FROM favorites')" "[(0,)]"
+  n1 "$log" "$T" put-shortcuts "$d/m.db" org.example.browser "$d/none"
+  eq "put: missing rows -> exit 4" "$RC/$OUT" "4/"
+  n1 "$log" "$T" put-shortcuts "$d/missing.db" org.example.browser "$d/out"
+  eq "put: missing db -> exit 3, none created" "$RC/$OUT/$([ -e "$d/missing.db" ] && echo made)" "3//"
+  n1 "$log" "$T" put-shortcuts "$d/nt.db" org.example.browser "$d/out"
+  eq "put: no favorites table -> exit 6" "$RC/$OUT" "6/"
+  n1 "$log" "$T" put-shortcuts "$d/m.db" "not;a package" "$d/out"
+  eq "put: an owner that is not a package name -> exit 2" "$RC/$OUT" "2/"
+  n1 "$log" "$T" put-shortcuts "$d/m.db" org.example.browser
+  eq "put with one argument short -> exit 2" "$RC" 2
+  n1 "$log" "$T" save-shortcuts "$src" "$d/owners" "$d/out" extra
+  eq "save with one argument extra -> exit 2" "$RC" 2
+  n1 "$log" "$T" shortcuts "$src" "$d/owners" "$d/out"
+  eq "an unknown mode word -> exit 2" "$RC" 2
+
+  # ---- N1: no package, title or intent on stdout or stderr -----------------------------------------------------------
+  eq "N1 control: the scanned output is not empty" "$( [ -s "$log" ] && echo yes)" "yes"
+  for s in org.example.browser com.example.reader net.example.other Bank News Lookalike Foldered "Tab" "S.shortcut_id" \
+           "#Intent" "DEEP_SHORTCUT" "$d" "no such" "table"; do
+    i="$(grep -cF -- "$s" "$log")"
+    eq "N1 no '$s' on stdout or stderr" "$i" "0"
+  done
 }
 
 echo "== the real tool =="
@@ -196,6 +431,26 @@ PY
     "rollback on a failed insert replaced by commit@@sqlite3_finalize(st);
             sqlite3_exec(db, \"ROLLBACK\", NULL, NULL, NULL);@@sqlite3_finalize(st);
             sqlite3_exec(db, \"COMMIT\", NULL, NULL, NULL);"
+
+    # NWP-20261217-08: each is convicted only by a FAIL of the case in its [tag].
+    "save without the owners filter [S1]@@        if (!listed) continue;
+@@"
+    "save writes folder rows [S2]@@if (container > 0) { infolder++; continue; }@@if (container > 0) { infolder++; } else"
+    "title not hex-encoded [S3]@@if (hex_put(o, title, tlen) != 0) werr = 1;@@if (fwrite(title, 1, tlen, o) != tlen) werr = 1;"
+    "put uses profileId 0 [P1]@@sqlite3_bind_int64(ins, 10, serial);@@sqlite3_bind_int64(ins, 10, 0 * serial);"
+    "put without the occupancy check [P4]@@if (taken) { occ++; continue; }@@if (taken && 0) { occ++; continue; }"
+    "put commits row by row [P6]@@        nput++;
+@@        nput++; sqlite3_exec(db, \"COMMIT; BEGIN IMMEDIATE\", NULL, NULL, NULL);
+"
+    "save prints the package to stderr [N1]@@        saved++;
+@@        saved++; fprintf(stderr, \"%.*s\\n\", (int)plen, pkg);
+"
+    "save opens with SQLITE_OPEN_READONLY [S5]@@sqlite3_open_v2(dbp, &db, SQLITE_OPEN_READWRITE, NULL) != SQLITE_OK) {
+        fprintf(stderr, \"save-shortcuts@@sqlite3_open_v2(dbp, &db, SQLITE_OPEN_READONLY, NULL) != SQLITE_OK) {
+        fprintf(stderr, \"save-shortcuts"
+    "a hotseat row occupies a desktop cell [P4]@@WHERE container=-100 AND screen=?1@@WHERE container IN (-100,-101) AND screen=?1"
+    "put measures fields with strlen, not their byte length [P5]@@if (hasnul || n > MAX_ROW_LINE@@if (n > MAX_ROW_LINE"
+    "owner matched as a substring [S1]@@if (olen[i] == plen && memcmp(owners[i], pkg, plen) == 0)@@if (olen[i] <= plen && memcmp(owners[i], pkg, olen[i]) == 0)"
   )
   CONVICTED=0; MFAIL=0
   for m in "${mutants[@]}"; do
@@ -204,7 +459,9 @@ PY
     if ! build "$W/mut.c" "$W/mut"; then no "mutant '$name' does not compile"; MFAIL=$((MFAIL+1)); continue; fi
     b0=$FAIL
     run_suite "$W/mut" >"$W/mut.log" 2>&1
-    if [ "$FAIL" -gt "$b0" ]; then echo "  convicted: $name"; CONVICTED=$((CONVICTED+1))
+    tag=""; case "$name" in *"["*"]") tag="${name##*[}"; tag="${tag%]}" ;; esac
+    if [ "$FAIL" -gt "$b0" ] && { [ -z "$tag" ] || grep -q "^  FAIL  $tag " "$W/mut.log"; }; then
+      echo "  convicted: $name"; CONVICTED=$((CONVICTED+1))
     else echo "  SURVIVED: $name"; MFAIL=$((MFAIL+1)); fi
   done
   echo "mutants convicted: $CONVICTED of ${#mutants[@]}"

@@ -83,6 +83,9 @@ export NOWHERE_STATE=/data/nowhere/state
 # #91 slice 3: per-unit head model, enabled PER-DEVICE via the conf (default off). Sourced from the conf above;
 # export it so the daemon's headKey/putHead see it. Staged rollout: NOWHERE_MULTIDEVICE=1 in nowhere.conf.
 export NOWHERE_MULTIDEVICE="${NOWHERE_MULTIDEVICE:-0}"
+# NWP-20261217-16: the call relay's flag (docs/call-relay.md 11), default off. Only "1" is on; relay_flag.go reads it
+# in this daemon. While off, RELAY-PAIR answers ERR-OFF and RELAY-STATUS answers OFF; RELAY-OFF still works.
+export NOWHERE_CALL_RELAY="${NOWHERE_CALL_RELAY:-0}"
 # NWP-20260822-24 (-08f): two knobs that were DOCUMENTED as conf-settable and silently inert, because this
 # launcher sources the conf but never exported them -- so the agent's os.Getenv always saw "".
 #   ACTIVATION_JITTER_EPOCHS (billing.go): beta.conf sets 0 to remove the 0-2 day plan-activation delay on

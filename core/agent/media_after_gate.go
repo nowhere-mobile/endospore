@@ -29,6 +29,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 
 	"golang.org/x/sys/unix"
 )
@@ -37,6 +38,17 @@ import (
 // off. nowhere.conf.example documents it commented; roamd and mediad export it (S5, NWP-20261202-18), "0" unless
 // the conf sets it, until S7 flips the default.
 func mediaAfterGateOn() bool { return os.Getenv("NOWHERE_MEDIA_AFTER_GATE") == "1" }
+
+// mediaAfterGateAllOn is NOWHERE_MEDIA_AFTER_GATE_ALL (NWP-20261217-01), on only when it is exactly "1", as
+// mediaAfterGateOn. It widens the split from Q106's folders to all of shared storage (docs/product-decisions.md,
+// 2026-11-22). It means nothing without NOWHERE_MEDIA_AFTER_GATE. ONLY mediaRestorePlan reads it: the restore
+// records the rule it split with in the after-gate marker, and the seal and the lander read the rule from the
+// marker (aftergateAll), never from the env, so the three agree for one session. roamd exports it, "0" unless the
+// conf sets it, until the device run; mediad reads the marker and needs no export.
+func mediaAfterGateAllOn() bool { return os.Getenv("NOWHERE_MEDIA_AFTER_GATE_ALL") == "1" }
+
+// aftergateRuleAll is the marker's second field when the restore split with the widened rule (NWP-20261217-01).
+const aftergateRuleAll = "all"
 
 // aftergateFile maps a store ref to the AFTER-GATE MARKER (docs/media-after-gate.md §5 item 1): the head a #media
 // restore split, so the background files of that head had not all landed when the gate opened. It has the login
@@ -57,6 +69,9 @@ func aftergateFile(ref string) string {
 //
 // False when rosterHead is "" (no roster: aftergateMarkerPresent covers that case), when receipts are off, when the
 // marker is absent, and when it is readable and names another head (an earlier sign-in's split, not this one).
+//
+// NWP-20261217-01: the head is the marker's FIRST whitespace field. A narrow marker is the head alone, as before; a
+// widened one is "<head> all" (aftergateAll reads the second field).
 func aftergateActive(ref, rosterHead string) bool {
 	f := aftergateFile(ref)
 	if rosterHead == "" || f == "" {
@@ -69,7 +84,30 @@ func aftergateActive(ref, rosterHead string) bool {
 	if err != nil {
 		return true // the marker exists and cannot be read: read as present (§5), never as absent
 	}
-	return strings.TrimSpace(string(b)) == rosterHead
+	fields := strings.Fields(string(b))
+	return len(fields) > 0 && fields[0] == rosterHead
+}
+
+// aftergateAll is the rule the restore split with, read from the marker (NWP-20261217-01): true when aftergate.<ref>'s
+// second whitespace field is exactly "all", the widened rule of mediaAfterGateAllOn. The seal and the lander ask it,
+// never the env, so a flag changed in the session cannot make them disagree with the restore.
+//
+// True also when the marker exists but cannot be read, the conservative side: the widened rule names a superset of
+// the narrow rule's background rels, so the seal carries every unlanded one by its span and nothing is dropped. The
+// cost is at most one deletion of a pre-gate file that comes back once. False when the marker is absent, when
+// receipts are off or ref is empty, and when the marker is narrow (the head alone).
+func aftergateAll(ref string) bool {
+	f := aftergateFile(ref)
+	if f == "" {
+		return false
+	}
+	b, err := os.ReadFile(f)
+	if err != nil {
+		// Absent reads as narrow. A marker that exists and cannot be read reads as the wider rule, which drops nothing.
+		return !errors.Is(err, fs.ErrNotExist)
+	}
+	fields := strings.Fields(string(b))
+	return len(fields) > 1 && fields[1] == aftergateRuleAll
 }
 
 // aftergateMarkerPresent is true when aftergate.<ref> exists in any form: a file, a directory, or a path whose
@@ -191,12 +229,13 @@ func unionDigestRoster(f, tmpPrefix string, dk []byte, rels []string) {
 	}
 }
 
-// unlandedBackground is the set of bgSplit(restoredM)'s background rels that landed does not hold. A nil landed
-// reads as nothing landed. These rels are not on the phone because the lander has not placed them yet, not because
+// unlandedBackground is the set of bgSplitRule(restoredM, all)'s background rels that landed does not hold. A nil
+// landed reads as nothing landed. all is the rule the restore split with, read from the marker (aftergateAll), never
+// from the env (NWP-20261217-01). These rels are not on the phone because the lander has not placed them yet, not because
 // the user deleted them: the seal takes them out of the carry's restored set, so they fall to its default arm and
 // are carried by span, and out of the post-seal sync's list, because the lander owns them.
-func unlandedBackground(restoredM chunkManifest, landed func(rel string) bool) map[string]bool {
-	bg, _ := bgSplit(restoredM)
+func unlandedBackground(restoredM chunkManifest, landed func(rel string) bool, all bool) map[string]bool {
+	bg, _ := bgSplitRule(restoredM, all)
 	out := map[string]bool{}
 	for _, rel := range bg {
 		if landed == nil || !landed(rel) {
@@ -246,7 +285,20 @@ func isMediaTempName(name string) bool {
 // ⚠ THE SPLIT IS NEVER ON WITHOUT ITS MARKER (§5 item 1). aftergate.<ref> is published BEFORE this returns, so
 // before cdcRestore streams a chunk and before finishRestore writes the roster. A marker that cannot be written
 // (receipts off included) returns m unchanged, and the whole set restores inline, as today.
+//
+// NWP-20261217-01: under NOWHERE_MEDIA_AFTER_GATE_ALL as well, it splits with the widened rule (bgSplitRule(m, true))
+// and the marker reads "<head> all", so the seal and the lander split the same way. Without it the marker is the head
+// alone, the same bytes as before. This is the one place the widened flag is read.
+//
+// NWP-20261217-03: every call, flag off included, records its split once (mediaSplitNote) for the sign-in summary's
+// #media line (signinSummaryAppend): split=1 with the counts of the bg list it streamed without, or split=0 with
+// nothing in the background. A package variable, not a file: nothing about the restore changes.
 func mediaRestorePlan(profile, pass, restoredHead string, m chunkManifest) chunkManifest {
+	// NWP-20261217-03: every return records the split this call made, once, for the sign-in summary's #media line.
+	// The default is "no split": nothing in the background, and every "other" file restores before the gate.
+	_, _, otherFiles, otherBytes, _ := mediaUserShare(m)
+	rec := mediaSplitRec{preOtherFiles: otherFiles, preOtherBytes: otherBytes}
+	defer func() { mediaSplitNote(rec) }()
 	if !mediaAfterGateOn() || !isSharedMediaScope(profile) {
 		return m
 	}
@@ -258,24 +310,83 @@ func mediaRestorePlan(profile, pass, restoredHead string, m chunkManifest) chunk
 	if f != "" {
 		_ = os.Remove(f)
 	}
-	bg, pre := bgSplit(m)
+	all := mediaAfterGateAllOn()
+	bg, pre := bgSplitRule(m, all)
 	if len(bg) == 0 {
-		return m // no per-file index, or nothing in Q106's list: the share line already says which
+		return m // no per-file index, or nothing the rule moves: the share line already says which
 	}
-	if f == "" || publishReceiptFile(f, []byte(restoredHead)) != nil {
+	marker, rule := restoredHead, "q106"
+	if all {
+		marker, rule = restoredHead+" "+aftergateRuleAll, aftergateRuleAll
+	}
+	if f == "" || publishReceiptFile(f, []byte(marker)) != nil {
 		fmt.Println("restore: #media split -- the after-gate marker could not be written, so the whole set restores inline (NWP-20261125-03)")
 		return m
 	}
-	var size int64
-	for _, rel := range bg {
-		size += m.Ess[rel].Size
-	}
-	// Counts only: no profile name, no path, no rel.
-	fmt.Printf("restore: #media split -- pre-gate %d chunks / background %d files, %d bytes (NWP-20261125-03)\n",
-		len(pre), len(bg), size)
+	rec = mediaSplitCounts(m, bg)
+	size := rec.bgBytes
+	// Counts only: no profile name, no path, no rel. The rule word is "q106" or "all" (NWP-20261217-01).
+	fmt.Printf("restore: #media split -- pre-gate %d chunks / background %d files, %d bytes, rule %s (NWP-20261125-03)\n",
+		len(pre), len(bg), size, rule)
 	out := m
 	out.Chunks = pre // a fresh slice from bgSplit: never aliases m.Chunks
 	return out
+}
+
+// mediaSplitRec is what one mediaRestorePlan call decided (NWP-20261217-03), counts only: no profile, no path,
+// no package, no file name. split is true only when the marker was published and the pre-gate list streams.
+// bgFiles and bgBytes are the files the background restore lands after the gate; preOtherFiles and preOtherBytes
+// are the essential files outside Q106's list (isUserMediaRel) that still restore before the gate.
+type mediaSplitRec struct {
+	split         bool
+	bgFiles       int
+	bgBytes       int64
+	preOtherFiles int
+	preOtherBytes int64
+}
+
+// mediaSplitMu guards mediaSplitLast, the record of the last mediaRestorePlan call of this process that no summary
+// line has taken yet (nil: none). One restore process makes one call and writes one summary line after it.
+var (
+	mediaSplitMu   sync.Mutex
+	mediaSplitLast *mediaSplitRec
+)
+
+// mediaSplitNote records r as the last plan's split, replacing any record not yet taken.
+func mediaSplitNote(r mediaSplitRec) {
+	mediaSplitMu.Lock()
+	mediaSplitLast = &r
+	mediaSplitMu.Unlock()
+}
+
+// mediaSplitTake returns the record mediaSplitNote left and clears it, so a record is read at most once.
+func mediaSplitTake() (mediaSplitRec, bool) {
+	mediaSplitMu.Lock()
+	defer mediaSplitMu.Unlock()
+	if mediaSplitLast == nil {
+		return mediaSplitRec{}, false
+	}
+	r := *mediaSplitLast
+	mediaSplitLast = nil
+	return r, true
+}
+
+// mediaSplitCounts is the record of a split made with bg, the list bgSplit returned. It reads membership from bg
+// itself and never repeats bgSplit's rule, so it stays right when that rule changes.
+func mediaSplitCounts(m chunkManifest, bg []string) mediaSplitRec {
+	r := mediaSplitRec{split: true, bgFiles: len(bg)}
+	inBg := make(map[string]bool, len(bg))
+	for _, rel := range bg {
+		inBg[rel] = true
+		r.bgBytes += m.Ess[rel].Size
+	}
+	for rel, e := range m.Ess {
+		if !inBg[rel] && !isUserMediaRel(rel) {
+			r.preOtherFiles++
+			r.preOtherBytes += e.Size
+		}
+	}
+	return r
 }
 
 // bgSplit splits a #media head into the rels the background restore lands after the gate (bg, sorted) and the
@@ -317,7 +428,17 @@ func mediaRestorePlan(profile, pass, restoredHead string, m chunkManifest) chunk
 // never takes this arm.
 //
 // Pure: it never fetches, never logs and never aliases m.Chunks.
-func bgSplit(m chunkManifest) (bg []string, preGate []string) {
+//
+// bgSplit is bgSplitRule(m, false), Q106's rule.
+func bgSplit(m chunkManifest) (bg []string, preGate []string) { return bgSplitRule(m, false) }
+
+// bgSplitRule is bgSplit with the rule's first test chosen by all (NWP-20261217-01, docs/product-decisions.md,
+// 2026-11-22: all of shared storage restores after the gate). With all false the first test is isUserMediaRel, Q106's
+// list. With all true every rel of m.Ess may go to bg, and every other test above still holds: mediaDeferForbidden
+// (which also keeps the on-demand hold, /.nowhere-odhold/, and the /databases/, /shared_prefs/, /no_backup/ and
+// /logs/ dirs first, through mediaDenyDirs), .nomedia, the valid span and the exclusive cover. Directories and the
+// tar trailer stay pre-gate, because no region covers them.
+func bgSplitRule(m chunkManifest, all bool) (bg []string, preGate []string) {
 	if !m.EssIdx || len(m.Ess) == 0 {
 		return nil, slices.Clone(m.Chunks)
 	}
@@ -337,7 +458,7 @@ func bgSplit(m chunkManifest) (bg []string, preGate []string) {
 
 	drop := make([]bool, n)
 	for rel, r := range m.Ess {
-		if !isUserMediaRel(rel) || mediaDeferForbidden(rel) || path.Base(rel) == ".nomedia" || !valid(r) {
+		if (!all && !isUserMediaRel(rel)) || mediaDeferForbidden(rel) || path.Base(rel) == ".nomedia" || !valid(r) {
 			continue
 		}
 		exclusive := true

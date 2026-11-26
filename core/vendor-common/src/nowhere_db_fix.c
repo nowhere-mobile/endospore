@@ -51,6 +51,18 @@
 //       Read-only. roamd runs it on a COPY of calllog.db and its -wal, never on the live provider's file: the
 //       sign-out seal's evidence line for an owner's call that ends during the seal (NWP-20261206-21; F11's row,
 //       "An owner's own call that ends during the logoff seal is destroyed with the user").
+//   nowhere_db_fix calllog-rows <calllog.db>
+//       Reads `calls` in _id order and prints one line per row, six TAB-separated fields:
+//         <number> TAB <date> TAB <duration> TAB <type> TAB <new> TAB <is_read> LF
+//       number: the column's bytes as stored (text or blob) as lower-case hex, `x` when empty, `-` when NULL.
+//       The other five: the integer in decimal (a leading `-` when negative), `-` when NULL, `?` for any other
+//       storage class (never coerced). Then one line `end <n>`, n the number of row lines printed; a reader that
+//       does not see it, or sees another count, treats the output as unread.
+//       Read-only, and it prints call data only to its caller's pipe, never to a log. roamd runs it on a COPY of
+//       calllog.db and its -wal, as for calllog-ended-after: closing the last connection checkpoints a -wal into
+//       its db. Convergence slice 3, the call-log base table built at sign-in before the user is switched in
+//       (NWP-20261217-04; docs/multi-device-convergence.md section 5.3, identity in section 6.3: number, date,
+//       duration and type as stored; new and is_read are mutable state, not identity).
 //
 // Exit codes are DISTINCT so the callers can log a truthful reason (the whole lesson of the sqlite3 era was
 // silent failure):
@@ -58,7 +70,9 @@
 //   2  bad usage / invalid argument
 //   3  cannot open the database
 //   6  a database error while writing (telscrub: the VACUUM or the closing WAL checkpoint failed), or while
-//      reading (accounts-count / accounts-google / calllog-ended-after: the table cannot be read)
+//      reading (accounts-count / accounts-google / calllog-ended-after / calllog-rows: the table cannot be read;
+//      calllog-rows then prints nothing on stdout when the statement cannot be prepared, and no `end` line when a
+//      step fails after some rows were printed)
 //
 // media-remap and media-insert, which wrote MediaProvider's database, are deleted (NWP-20261208-07;
 // docs/product-decisions.md, 2026-11-10): nothing in a sign-in writes that database. Either name now exits 2.
@@ -128,6 +142,31 @@ static int acct_name_printable(const unsigned char *s, int n) {
     for (int i = 0; i < n; i++)
         if (s[i] < 0x20 || s[i] == 0x7f) return 0;
     return 1;
+}
+
+// calllog-rows' number field: the stored bytes as lower-case hex, so a TAB, LF or NUL inside cannot split a line or
+// a field. The type is read BEFORE the bytes (a later sqlite3_column_type is undefined after a conversion).
+static void put_hex_field(sqlite3_stmt *st, int col) {
+    if (sqlite3_column_type(st, col) == SQLITE_NULL) {
+        fputs("-", stdout); /* NULL number */
+        return;
+    }
+    const unsigned char *b = sqlite3_column_blob(st, col);
+    int n = sqlite3_column_bytes(st, col);
+    if (!b || n <= 0) {
+        fputs("x", stdout); /* zero bytes */
+        return;
+    }
+    for (int i = 0; i < n; i++) printf("%02x", b[i]);
+}
+
+// calllog-rows' integer fields: decimal for an INTEGER, `-` for NULL, `?` for text, real or blob (never coerced).
+static void put_int_field(sqlite3_stmt *st, int col) {
+    switch (sqlite3_column_type(st, col)) {
+    case SQLITE_INTEGER: printf("%lld", (long long)sqlite3_column_int64(st, col)); break;
+    case SQLITE_NULL: fputs("-", stdout); break;
+    default: fputs("?", stdout); break; /* not an integer */
+    }
 }
 
 int main(int argc, char **argv) {
@@ -292,6 +331,49 @@ int main(int argc, char **argv) {
         return 0;
     }
 
+    /* calllog-rows <calllog.db> (NWP-20261217-04; docs/multi-device-convergence.md section 5.3): the call-log rows'
+     * identity fields (number, date, duration, type, taken as stored, section 6.3) and their read state (new,
+     * is_read), for convergence slice 3's base table. The format is the header's; CV3b's roamd helper reads it.
+     * Read-only: one fixed SELECT, nothing from the caller but the path. It prints call data only to its caller's
+     * pipe; the caller must never log it. Run on a COPY of calllog.db and its -wal, never on the live file.
+     *
+     * The statement is prepared before anything is printed, so a missing table or column prints nothing on stdout.
+     * `end <n>` follows only SQLITE_DONE: a step error after some rows leaves no `end`, and the reader treats the
+     * output as unread. Either error is one stderr line naming the op, ending in a newline. */
+    if (strcmp(op, "calllog-rows") == 0) {
+        if (argc != 3) goto usage;
+        if (open_db(argv[2], &db) != 0) return 3;
+        sqlite3_stmt *st = NULL;
+        if (sqlite3_prepare_v2(db, "SELECT number, date, duration, type, new, is_read FROM calls ORDER BY _id;", -1,
+                               &st, NULL) != SQLITE_OK) {
+            fprintf(stderr, "calllog-rows: %s\n", sqlite3_errmsg(db)); /* calllog-rows prepare */
+            sqlite3_finalize(st);
+            sqlite3_close(db);
+            return 6;
+        }
+        unsigned long long rows = 0;
+        int rc;
+        while ((rc = sqlite3_step(st)) == SQLITE_ROW) {
+            put_hex_field(st, 0);
+            for (int c = 1; c < 6; c++) {
+                fputc('\t', stdout);
+                put_int_field(st, c);
+            }
+            fputc('\n', stdout);
+            rows++;
+        }
+        if (rc != SQLITE_DONE) {
+            fprintf(stderr, "calllog-rows: %s\n", sqlite3_errmsg(db));
+            sqlite3_finalize(st);
+            sqlite3_close(db);
+            return 6;
+        }
+        printf("end %llu\n", rows);
+        sqlite3_finalize(st);
+        sqlite3_close(db);
+        return 0;
+    }
+
     if (strcmp(op, "telscrub") == 0) {
         if (argc < 4) goto usage;
         for (int i = 3; i < argc; i++)
@@ -334,6 +416,7 @@ usage:
             "       nowhere_db_fix telscrub <db> <table>...\n"
             "       nowhere_db_fix accounts-count <accounts_ce.db>\n"
             "       nowhere_db_fix accounts-google <accounts_ce.db>\n"
-            "       nowhere_db_fix calllog-ended-after <calllog.db> <ms>\n");
+            "       nowhere_db_fix calllog-ended-after <calllog.db> <ms>\n"
+            "       nowhere_db_fix calllog-rows <calllog.db>\n");
     return 2;
 }

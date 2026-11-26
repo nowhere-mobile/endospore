@@ -47,8 +47,8 @@ mut "M2 planPurchase is fed batch 0's bytes" \
 mut "M3 a failed later batch is skipped instead of failing the flush" \
   'if rerr != nil \|\| rcode != http\.StatusOK \{' 'if rerr != nil {'
 mut "M4 the 409 retry sends the whole map" \
-  'info, pcode, err = gw\.leaseEntitledExpire\(profile, nil, nil, batches\[0\], periods, 0, "", prior, expireFor\(batches\[0\]\), releaseCommits\(sess\.dk, batches\[0\]\)\)' \
-  'info, pcode, err = gw.leaseEntitledExpire(profile, nil, nil, refs, periods, 0, "", prior, expireFor(refs), releaseCommits(sess.dk, refs))'
+  'info, pcode, err = gw\.leaseEntitledExpire\(profile, nil, nil, batches\[0\], periods, 0, "", prior, expireFor\(batches\[0\]\), releaseCommits\(sess\.dk, batches\[0\]\), headSums\(st, batches\[0\]\)\)' \
+  'info, pcode, err = gw.leaseEntitledExpire(profile, nil, nil, refs, periods, 0, "", prior, expireFor(refs), releaseCommits(sess.dk, refs), headSums(st, refs))'
 mut "M5 the later batches' write caps are not merged" \
   'dst\.WriteCaps\[k\] = v' '_, _ = k, v'
 mut "M6 the settlement and save run after the later batches" \

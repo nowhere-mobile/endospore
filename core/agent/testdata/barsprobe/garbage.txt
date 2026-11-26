@@ -1,0 +1,2 @@
+Can't find service: statusbar
+com.example.fixturepkg token=android.os.BinderProxy@fixturetok1 mDisabled1 0x7670000

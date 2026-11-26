@@ -218,6 +218,7 @@ acct_reload() { :; }
 sync_apply() { :; }
 a11y_apply() { :; }
 autofill_apply() { :; }
+shortcut_late() { :; }   # NWP-20261217-10
 cp() { command cp -R "$2" "$3"; }
 od_fetch_data() { return 0; }; od_listed() { return 1; }; od_block_app() { return 0; }; od_unblock_app() { :; }; od_pending_clear() { :; }; od_block_installed() { :; }; od_shipped_prep() { return 0; }; od_park_var() { :; }; od_unf_path() { echo "$STATE/odfetch.$1/unfetched.$2"; }   # NWP-20261130-03
 od_watched() { shift; "$@" 2>&1; }

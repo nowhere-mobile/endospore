@@ -10,9 +10,11 @@ The Desk does these things:
 - It lists the releases that the maintainer opened, with the state of each release.
 - It runs `sign-release.sh --preflight-only` and shows one line for each check, green, amber or red.
 - It signs the device images through `sign-release.sh` (stage 5, below).
-- It runs `verify-release.sh` and shows pass or fail for each device.
+- It runs `verify-release.sh` and shows pass or fail for each device. After a verify in which every device
+  passes, it writes the release's SBOM (below).
 - It gives each waiting installer manifest to the Manifest Signer.
 - It receives each signature and places it only after its own three checks (§5.4).
+- It runs the four public checks of runbook §7 for each device and compares the edge's bytes with its own (below).
 
 ## Sign the device images (stage 5)
 
@@ -53,6 +55,36 @@ A session is "signed" only when every device of the release is signed, so a Retr
 failed device. If the Desk itself dies, the kernel sends HUP to the session, and the script's HUP
 trap removes the key dirs.
 
+## Verify writes the SBOM (stage 6, §9.5 slice 5)
+
+Design: `docs/release-desk.md` §9.2 step 3 and §9.4 check 9. Work ID `NWP-20261217-30`.
+
+After `verify-release.sh`, the Desk writes the release's SPDX SBOM only when every device of the release passes.
+It holds the Desk's one child slot for this step too. The Desk does these checks first, and writes nothing when one
+fails:
+
+1. It reads each device's signed artifact, `releases/<BN>/release-<dev>-<BN>/<dev>-target_files.zip`. It takes
+   `SYSTEM/etc/nowhere-ota-version` and `SYSTEM/etc/nowhere/source-commit` from it. A missing zip or entry gives
+   "artifact unreadable".
+2. All devices must carry the same version ("versions differ"). The version must be X.Y.Z, the rule of
+   `ci/gen-sbom.py` ("version not X.Y.Z").
+3. All devices must carry the same 40-hex source commit ("source commits differ").
+4. The `ENDOSPORE_REPO` checkout must be at that source commit, and that commit must start with the release's
+   commit ("checkout not at the source commit").
+5. No tracked file of the checkout is modified: `git status --porcelain --untracked-files=no` is empty
+   ("checkout modified").
+
+The Desk then runs `python3 -I <repo>/ci/gen-sbom.py --repo <repo> --version <V> --build <BN> --created <UTC now>
+-o <tree>/releases/<BN>/nowhere-phone-<V>-<BN>.spdx.json`. The version comes from the signed artifact. The Desk
+keeps an existing SBOM file and never runs gen-sbom over it, because the file records its `created` time.
+
+The release page shows one line under Verify: "SBOM written: <file>", "SBOM already written: <file>" or "SBOM not
+written: <reason>". The reason is one of the fixed reasons above, or the first `gen-sbom: REFUSED` line. When
+gen-sbom gives no REFUSED line, the reason is "gen-sbom ran past its time limit", "gen-sbom did not start" or
+"gen-sbom wrote no file". Details
+shows gen-sbom's standard error (`results/<BN>/sbom.stderr`). The page shows no line when a device did not pass.
+`verify.json` holds the result as `sbom`, and `log.jsonl` gets one `sbom` line with the result only.
+
 ## Files
 
 | File | What it is |
@@ -78,7 +110,13 @@ when nobody is logged in.
    Add `NOWHERE_OTA_STORE_CONF=<path to the store conf>` on another line: `sign-release.sh` reads the published
    OTA marker of every ring through it, and the Desk hands the script its own environment, so without it the
    preflight's `ota-conf` line is red (*"The build host has no store settings for the update check"*), as it
-   was at the first real signing (0.5.59, 2026-11-19, `NWP-20261119-34`). After editing the file, run
+   was at the first real signing (0.5.59, 2026-11-19, `NWP-20261119-34`).
+   Add `NOWHERE_DESK_MAINTAINER=<the maintainer's Tailscale login>` on another line. The login stays out of the
+   repo, like the name. "The maintainer" below says what it gates.
+   Add `NOWHERE_DESK_INSTALLER_BASE=https://<the installer host>` on another line for the public checks (below).
+   The value is exactly `https://` and a lowercase host: no path, no trailing slash, no port, no query and no user.
+   If the line is missing or has any other form, the page says that it is not set and every public check answers
+   409. After editing the file, run
    `systemctl --user restart nowhere-release-desk.service`; an open release survives the restart.
 4. Build the host agent once (the phone's own signature check):
    `(cd core/agent && CGO_ENABLED=0 GOOS=linux go build -o /tmp/agent_host .)`.
@@ -103,6 +141,23 @@ If `tailscale serve` has no `unix:` target, use the old TCP socket. In `nowhere-
 two lines `ListenStream=%t/nowhere-release-desk.sock` and `SocketMode=0600` with `ListenStream=127.0.0.1:8770`.
 Then run `tailscale serve --bg --https=443 http://127.0.0.1:8770`. The Desk is then usable READ-ONLY. Stage 5's Sign
 stays refused on a TCP port, because the Desk does not mark a TCP port private.
+
+## The maintainer
+
+Design: `docs/release-desk.md` §9.3 and §9.6 Q2 (`NWP-20261217-27`). Two acts of the release are the
+maintainer's alone (§9.2):
+
+- Step 1, open a release: `POST /api/open`.
+- Step 6, record the canary pass: `POST /api/release/<BN>/canary-pass`.
+
+`NOWHERE_DESK_MAINTAINER` in the env file names the maintainer's Tailscale login (Install, step 3). The Desk compares
+the caller's login with it exactly: a different case, a prefix or a longer login is a different login. The Desk
+answers 403 `maintainer only` to every other login on these two routes. It does this after the login, Host and
+Origin checks and before it reads the body. It writes one `maintainer-only` line to `log.jsonl` for each refusal.
+When `NOWHERE_DESK_MAINTAINER` is not set, the Desk answers 403 to every login, and `serve` writes one line about it
+to standard error at start. The Desk has no handler for the two routes yet, so the maintainer gets 404 `not found`.
+The Open form and the canary-pass form come in later slices (§9.5 slices 2 and 8). The `open` command in a shell
+stays valid (§9.6 Q11).
 
 ## Open a release (the maintainer)
 
@@ -136,18 +191,52 @@ The Desk places a signature only when all of these checks pass:
 
 The Desk refuses a different signature when a `.sig` file is already there. It writes nothing for a refusal.
 
+## Public checks (`NWP-20261217-29`)
+
+Design: `docs/release-desk.md` §9.2 step 9, §9.4 check 6 and §9.5 slice 11. After the Desk places a device's `.sig`,
+the release page shows "Run the public checks" for that device, in the section "Public checks" after Manifests. A
+device without a placed `.sig` shows "after its signature is placed". The Desk makes the requests itself, from the
+build host, to the installer base in `NOWHERE_DESK_INSTALLER_BASE` (Install, step 3). These are the four fetches of
+`docs/release-runbook.md` §7:
+
+| Check | Request | Pass |
+| --- | --- | --- |
+| a | `GET <base>/install/endospore/<dev>/manifest.json` | HTTP 200, and its `build` is the release's build number. |
+| b | `GET <base>/install/endospore/<dev>/manifest.json.sig` | HTTP 200. |
+| c | `HEAD <base>` + `images[0].url` of the signed manifest on disk | HTTP 200, and `Content-Length` is `images[0].size` of the signed manifest on disk. |
+| d | No request: it compares the bodies of a and b | The edge's manifest is byte for byte the manifest on disk, and its sha256 is the Desk's handout record (`handouts/<BN>/<dev>`). The edge's `.sig` is byte for byte the placed `.sig` file. |
+
+Each check is judged alone, so a failed check never hides another. Check c never reads the edge's manifest: the
+size and the URL come from the signed manifest on disk. The image URL must start with `/install/endospore/<dev>/`
+and must not hold `..`, `//`, `?`, `#` or a scheme. If it does, check c fails ("image URL not on the installer
+path") and the Desk does not request it. The Desk follows no redirect: a redirect is a failure that names both URLs.
+It adds no query to a URL, because the check is about what the edge serves. It reads at most 1 MiB of a manifest and
+4096 bytes of a `.sig`, and no body of a `HEAD`. It reads one byte more than each limit. A body longer than its
+limit fails its check ("edge body is over its cap"), so the Desk never compares a cut body with the bytes on disk.
+Each request has a 30-second timeout.
+
+The page shows the last run of each device as four lines, green or red. A red line shows its reason and its URL.
+The Desk writes the last run to `results/<BN>/public-<dev>.json` and one log line with `pass` or `fail` and the
+failed check ids. It never writes an edge body to a file, a reply or the log. The checks take the Desk's one child
+slot, so a run during another task gets 409 "busy". They do not change the release's state.
+
+A red check d with a correct origin means that the edge serves other bytes. Read again after a minute. If it stays
+red, the edge needs a purge, and the purge is Chester's (Cloudflare). The fetch by hand from outside, runbook §7,
+stays valid.
+
 ## State and log
 
 - `NOWHERE_DESK_STATE` (default `~/.local/state/nowhere-release-desk`, mode 0700) holds the open releases, the last
   preflight and verify output, the handout hashes, and each release's signing session: `results/<BN>/sign.json`
   (the device states and the result) and `results/<BN>/sign.out` (the script's output). Neither holds the
-  passphrase.
+  passphrase. `results/<BN>/public-<dev>.json` holds the last public checks of a device.
 - `log.jsonl` in that directory is append-only. Each line has the time, the Tailscale login, the action, the build
   number, the device and the result. It never holds manifest bytes, signature bytes or a child's output.
 - Other settings: `ENDOSPORE_TREE` and `ENDOSPORE_REPO` (the same defaults as `sign-release.sh`), `NOWHERE_AGENT`
-  (default `/tmp/agent_host`).
+  (default `/tmp/agent_host`), `NOWHERE_DESK_INSTALLER_BASE` (no default; the public checks need it).
 
-The Desk runs one child at a time: a preflight, a verify, a signature check or a signing session. It answers a
+The Desk runs one child at a time: a preflight, a verify, a signature check, a signing session or the public
+checks of one device. It answers a
 second request with 409 "busy", with one exception: a signature placement waits for the signature placement before
 it, for up to `SIG_QUEUE_WAIT` (600 seconds). The page also sends the files of one drop one after another. A
 signature that arrives during a preflight, a verify or a signing session still gets 409 "busy" at once.

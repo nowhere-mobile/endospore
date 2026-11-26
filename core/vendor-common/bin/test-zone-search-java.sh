@@ -8,6 +8,12 @@
 # (comments stripped) pin that showTimezonePicker matches through ZoneSearch and lower-cases nothing itself, and that
 # zoneLabel builds its text with ZoneSearch.label.
 #
+# NWP-20261217-31: with no override the picker's summary read only "Currently: Automatic (your location)" and never
+# named the zone Android resolved. ZoneSearch.automaticSummary now gives "Automatic: New York (EST)" from the default
+# zone's id and short name; the source checks pin that showTimezonePicker passes TimeZone.getDefault()'s id and
+# daylight-aware short name to it when the override is empty, keeps "Currently: " + the override, and that the old
+# literal is gone from ProfileActivity (it lives only in ZoneSearch, as the fallback).
+#
 # ⚠ IT FAILS WHEN THERE IS NO JAVAC, IT NEVER SKIPS.
 #
 #   bash test-zone-search-java.sh            # the cases and the source checks
@@ -63,7 +69,7 @@ strip_comments() {
 
 # source_check <ProfileActivity.java> -> 0 when the wiring holds, 1 otherwise.
 source_check() {
-  local profile="$1" code picker label bad=0
+  local profile="$1" code picker label flat bad=0
   command -v perl >/dev/null 2>&1 || { echo "  FAIL  no perl: the comment-stripped source checks cannot run" >&2; return 1; }
   code=$(strip_comments "$profile") || { echo "  FAIL  could not strip comments from $profile" >&2; return 1; }
   picker=$(printf '%s\n' "$code" | awk '/private void showTimezonePicker\(\) \{/ { on = 1 } on { print } on && /^    }$/ { exit }')
@@ -86,6 +92,16 @@ source_check() {
   fi
   grep -qF 'ZoneSearch.label(' <<<"$label" \
     || { echo "  FAIL  S4 zoneLabel does not build its text with ZoneSearch.label" >&2; bad=1; }
+  # S5-S7 (NWP-20261217-31): the body on one line, every run of white space as one space, so a wrapped call matches.
+  flat=$(printf '%s\n' "$picker" | tr -s ' \t\n' '   ')
+  grep -qF 'java.util.TimeZone tz = java.util.TimeZone.getDefault();' <<<"$flat" \
+    || { echo "  FAIL  S5 showTimezonePicker does not read tz from java.util.TimeZone.getDefault()" >&2; bad=1; }
+  grep -qF 'curTv.setText(cur.isEmpty() ? ZoneSearch.automaticSummary(tz.getID(), tz.getDisplayName(tz.inDaylightTime(new java.util.Date()), java.util.TimeZone.SHORT, java.util.Locale.getDefault())) : "Currently: " + cur);' <<<"$flat" \
+    || { echo "  FAIL  S6 showTimezonePicker does not show automaticSummary(tz id, tz short name) for an empty override" \
+              "and \"Currently: \" + the override otherwise" >&2; bad=1; }
+  if grep -qF 'Automatic (your location)' <<<"$code"; then
+    echo "  FAIL  S7 ProfileActivity still holds the old \"Automatic (your location)\" literal" >&2; bad=1
+  fi
   [ "$bad" -eq 0 ]
 }
 
@@ -128,4 +144,8 @@ mut "Z2 fold lower-cases in the default locale" 's/toLowerCase\(Locale\.ROOT\)\.
 mut "Z3 label drops the minutes of a half-hour offset" 's/off \/ 60, off % 60/off \/ 60, 0/' || fails=$((fails+1))
 mutsrc "Z4 the rebuild's id.toLowerCase().contains(q) restored" 's/ZoneSearch\.matches\(id, q\)/q.isEmpty() || id.toLowerCase().contains(q)/' || fails=$((fails+1))
 mutsrc "Z5 the match call only inside a line comment" 's/if \(ZoneSearch\.matches\(id, q\)\) \{/if (true) { \/\/ if (ZoneSearch.matches(id, q)) {/' || fails=$((fails+1))
+mut "Z6 city is the whole id (convicted by A1, A2)" 's/String city = id\.substring\(id\.lastIndexOf\(\x27\/\x27\) \+ 1\)/String city = id/' || fails=$((fails+1))
+mut "Z7 no fallback for Etc/ (convicted by A4 Etc/UTC)" 's/ \|\| id\.startsWith\("Etc\/"\)//' || fails=$((fails+1))
+mut "Z8 the short name dropped (convicted by A1, A5)" 's/return "Automatic: " \+ city \+ " \(" \+ shortName \+ "\)";/return "Automatic: " + city;/' || fails=$((fails+1))
+mutsrc "Z9 ProfileActivity prints the old literal for Automatic (convicted by S6, S7)" 's/curTv\.setText\(cur\.isEmpty\(\).*?: "Currently: " \+ cur\);/curTv.setText("Currently: " + (cur.isEmpty() ? "Automatic (your location)" : cur));/s' || fails=$((fails+1))
 [ "$fails" -eq 0 ] && echo "== all mutations convicted" || { echo "== $fails mutation(s) not convicted"; exit 1; }

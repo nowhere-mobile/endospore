@@ -62,5 +62,5 @@ mut "M10 the progress pre-walk prices a media temp" main.go \
 mut "M11 a marker without a roster is not a split" main.go \
   '\(aftergateActive\(rcptRef, splitRH\) \|\| \(splitRH == "" && aftergateMarkerPresent\(rcptRef\)\)\)' '(aftergateActive(rcptRef, splitRH))'
 mut "M12 the landed roster is read after the walk, not before it" main.go \
-  'unlandedBackground\(restoredM, landedPre\)' 'unlandedBackground(restoredM, loadLandedRoster(rcptRef, dk)); _ = landedPre'
+  'unlandedBackground\(restoredM, landedPre, aftergateAll\(rcptRef\)\)' 'unlandedBackground(restoredM, loadLandedRoster(rcptRef, dk), aftergateAll(rcptRef)); _ = landedPre'
 [ "$fails" -eq 0 ] && echo "== all mutations convicted" || { echo "== $fails mutation(s) not convicted"; exit 1; }

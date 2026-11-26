@@ -25,6 +25,21 @@
 #   A7  the agent exits 5 (store unreachable) after a partial tree that holds manifest.tsv: as A2. The manifest is what
 #       makes this case pin the exit status. _aprc is 5 after the block and the lane's status file holds 5, so the join's
 #       verdict ends the sign-in as BLANK NET (NWP-20261201-16; test-in-scope-net-blank.sh F runs that verdict).
+# (Superseded by NWP-20261216-02, backlog §B 'A nearly empty profile takes about 85 s from submit to home; target under 60
+# s', cause 14: A1-A7 above name .appcode. Lane A now restores into files/.appcode.stage beside the vault, and the join,
+# after the vault landed, renames the stage onto .appcode. So the block is now four parts: the CHOOSER0=, APPCODE= and
+# APPCODE_STAGE= lines of in_lanes_early; lane A's group there; the join's status read of lane A, which the harness writes
+# as one `read`; and the join's publication, from its PUBLISH LANE A'S STAGE comment to its `rm -rf "$APPCODE_STAGE"`.
+# Every case plants a previous set in .appcode (held.app, a manifest.tsv) and a stale stage (old.app). The checks are:
+#   A1  the stale .appcode.stage/old.app/base.apk is gone and the agent sees an empty stage (in A2, A3, A4, A6 and A7)
+#   A2  the agent writes an APK and exits 1: no stage, the planted .appcode byte for byte, no chown, no restorecon, no mv
+#   A3  the agent writes an APK, exits 0, writes no manifest.tsv: as A2 (the move never runs without a manifest)
+#   A4  the agent writes the APK and manifest.tsv and exits 0: one mv of the stage onto .appcode, no stage left, .appcode
+#       holds the new set and not the planted one, the chown and restorecon ran on the STAGE, one success line
+#   A5  CHOOSER0 is missing: no agent call, no stage, no .appcode
+#   A6  mkdir is refused: the refused mkdir is the stage's, no agent call, as A2
+#   A7  the agent exits 5 after a partial tree that holds manifest.tsv: as A2; _aprc and the status file hold 5
+#   A8  the agent's argument is the stage, never .appcode (in A2, A3, A4 and A7).)
 #
 # NWP-20261210-03: the block is lane A, a background group the `in` arm starts once the vault restore landed. The block
 # is now the arm's two CHOOSER0= and APPCODE= lines (set in the parent, before the lanes start) followed by lane A's
@@ -59,29 +74,36 @@ sq() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"; }
 
 ANCHOR_FIRST='  CHOOSER0="/data/user/0/com.nowhere.chooser/files"'   # NWP-20261211-04: in in_lanes_early
 ANCHOR_APPCODE='  APPCODE="$CHOOSER0/.appcode"'
-ANCHOR_LANE='        {   # lane A: #apps code -> user 0'"'"'s .appcode'
-ANCHOR_RM='            rm -rf "$APPCODE"'
-ANCHOR_END='        } &'
+ANCHOR_STAGE='  APPCODE_STAGE="$CHOOSER0/.appcode.stage"   # NWP-20261216-02: lane A'"'"'s stage; the join renames it onto $APPCODE'
+ANCHOR_LANE='    {   # lane A: #apps code -> user 0'"'"'s .appcode.stage (NWP-20261216-02; LANE A above)'
+ANCHOR_RM='        rm -rf "$APPCODE_STAGE"'
+ANCHOR_END='    } &'
+ANCHOR_PUB='      # NWP-20261216-02: PUBLISH LANE A'"'"'S STAGE. This branch runs only after the vault landed. The join moves the stage'
+ANCHOR_PUBEND='      rm -rf "$APPCODE_STAGE" 2>> "$LOG"'
 FILES='data/user/0/com.nowhere.chooser/files'
 SUCCESS='[roamd] IN "zqprofile" #apps code restored → user0 chooser '
 
 # extract_block <roamd.sh> <out file> -> the re-rooted block; exit 2 when it cannot be read or re-rooted exactly.
 extract_block() {
   local f="$1" out="$2" a c raw live
-  for a in "$ANCHOR_FIRST" "$ANCHOR_APPCODE" "$ANCHOR_LANE" "$ANCHOR_RM"; do
+  for a in "$ANCHOR_FIRST" "$ANCHOR_APPCODE" "$ANCHOR_STAGE" "$ANCHOR_LANE" "$ANCHOR_RM" "$ANCHOR_PUB" "$ANCHOR_PUBEND"; do
     c=$(grep -cxF -- "$a" "$f")
     [ "$c" = 1 ] || { echo "EXTRACTION FAILED: '$a' appears $c times as a whole line in $f (want 1)" >&2; exit 2; }
   done
-  # The two parent lines, then lane A's group; the group's closing `} &` is printed as `}`.
-  raw=$(awk -v first="$ANCHOR_FIRST" -v ac="$ANCHOR_APPCODE" -v lane="$ANCHOR_LANE" -v rm_line="$ANCHOR_RM" -v end="$ANCHOR_END" '
-    $0 == first || $0 == ac { print; next }
+  # The three parent lines, then lane A's group; the group's closing `} &` is printed as `}`. Then the join's status read
+  # (one `read`, as the join reads it) and the join's publication.
+  raw=$(awk -v first="$ANCHOR_FIRST" -v ac="$ANCHOR_APPCODE" -v st="$ANCHOR_STAGE" -v lane="$ANCHOR_LANE" -v rm_line="$ANCHOR_RM" -v end="$ANCHOR_END" '
+    $0 == first || $0 == ac || $0 == st { print; next }
     $0 == lane { on = 1 }
     on && $0 == rm_line { seen = 1 }
-    on && seen && $0 == end { print "        }"; done = 1; exit }
+    on && seen && $0 == end { print "    }"; done = 1; exit }
     on { print }
     END { if (!done) print "NO-END" }' "$f")
-  [ "$(printf '%s\n' "$raw" | tail -n 1)" = "        }" ] || { echo "EXTRACTION FAILED: no '$ANCHOR_END' after the failure arm's rm in $f" >&2; exit 2; }
+  [ "$(printf '%s\n' "$raw" | tail -n 1)" = "    }" ] || { echo "EXTRACTION FAILED: no '$ANCHOR_END' after the failure arm's rm in $f" >&2; exit 2; }
   [ "$(printf '%s\n' "$raw" | head -n 2 | tail -n 1)" = "$ANCHOR_APPCODE" ] || { echo "EXTRACTION FAILED: '$ANCHOR_APPCODE' does not follow '$ANCHOR_FIRST' in $f" >&2; exit 2; }
+  pub=$(awk -v a="$ANCHOR_PUB" -v b="$ANCHOR_PUBEND" '$0 == a { on = 1 } on { print } on && $0 == b { done = 1; exit } END { if (!done) print "NO-END" }' "$f")
+  [ "$(printf '%s\n' "$pub" | tail -n 1)" = "$ANCHOR_PUBEND" ] || { echo "EXTRACTION FAILED: no '$ANCHOR_PUBEND' after the join's publication comment in $f" >&2; exit 2; }
+  raw=$(printf '%s\n%s\n%s\n' "$raw" '      _aprc=1; if [ -f "$_inlanes/A" ]; then read -r _aprc < "$_inlanes/A" || _aprc=1; fi   # the join (harness)' "$pub")
   # Only the forms the block uses are rewritten, so the check below can still find any other /data path.
   printf '%s\n' "$raw" | sed -E 's#([" ])/data/#\1$ROOT/data/#g' > "$out"
   c=$(grep -cxF -- '  CHOOSER0="$ROOT/'"$FILES"'"' "$out")
@@ -100,8 +122,9 @@ run_case() {
   root=$(mktemp -d -p "$W") || { HARNESS_ERR="no case dir"; return; }
   ROOT_DIR="$root"
   if [ "$chooser" = yes ]; then
-    mkdir -p "$root/$FILES/.appcode/old.app"
-    : > "$root/$FILES/.appcode/old.app/base.apk"
+    mkdir -p "$root/$FILES/.appcode.stage/old.app" "$root/$FILES/.appcode/held.app"
+    : > "$root/$FILES/.appcode.stage/old.app/base.apk"
+    echo planted > "$root/$FILES/.appcode/manifest.tsv"; echo apk > "$root/$FILES/.appcode/held.app/base.apk"
   fi
   : > "$root/log"
   mkdir -p "$root/lanes"   # the arm's lane dir; lane A writes its status there as its last step
@@ -134,6 +157,7 @@ stat() { for _a in "$@"; do :; done; if [ "$_a" = "$ROOT/data/user/0/com.nowhere
 chown() { printf '%s\n' "$*" >> "$ROOT/chown.argv"; }
 restorecon() { printf '%s\n' "$*" >> "$ROOT/restorecon.argv"; }
 mkdir() { printf '%s\n' "$*" >> "$ROOT/mkdir.argv"; [ "$MKDIR_MODE" = real ] || return 1; command mkdir "$@"; }
+mv() { printf '%s\n' "$*" >> "$ROOT/mv.argv"; command mv "$@"; }
 _ms() { echo 0; }
 _tlog() { :; }
 qn() { printf '"%s"' "$1"; }
@@ -166,23 +190,29 @@ cases() {
   go() {
     run_case "$sh" "$block" "$2" "$3" "$4"
     if [ -n "$HARNESS_ERR" ]; then echo "HARNESS ERROR $1 [$sh]: $HARNESS_ERR" >&2; return 2; fi
-    R="$ROOT_DIR"; AC="$R/$FILES/.appcode"
+    R="$ROOT_DIR"; AC="$R/$FILES/.appcode"; ST="$R/$FILES/.appcode.stage"
   }
   no_success() { [ "$(grep -cF -- '#apps code restored' "$R/log")" = 0 ]; }
-  # stale_gone <case> [saw]: A1 inside this case; with `saw`, the agent ran and saw an empty .appcode.
+  # held: the planted .appcode is byte for byte as it was (two entries, their bytes)
+  held() { [ "$(cat "$AC/manifest.tsv" 2>/dev/null)" = planted ] && [ "$(cat "$AC/held.app/base.apk" 2>/dev/null)" = apk ] \
+    && [ "$(ls -A "$AC" 2>/dev/null | tr '\n' ' ')" = "held.app manifest.tsv " ] && [ "$(ls -A "$AC/held.app" 2>/dev/null)" = base.apk ]; }
+  # stale_gone <case> [saw]: A1 inside this case; with `saw`, the agent ran and saw an empty stage.
   stale_gone() {
-    chk "A1 [$sh] ($1) the stale .appcode/old.app/base.apk is gone" [ ! -e "$AC/old.app/base.apk" ]
-    [ "${2:-}" = saw ] && chk "A1 [$sh] ($1) the agent saw an empty .appcode (saw '$(tr '\n' ' ' < "$R/agent.saw" 2>/dev/null)')" \
+    chk "A1 [$sh] ($1) the stale .appcode.stage/old.app/base.apk is gone" [ ! -e "$ST/old.app/base.apk" ]
+    [ "${2:-}" = saw ] && chk "A1 [$sh] ($1) the agent saw an empty stage (saw '$(tr '\n' ' ' < "$R/agent.saw" 2>/dev/null)')" \
       eval '[ -f "$R/agent.saw" ] && [ ! -s "$R/agent.saw" ]'
     return 0
   }
   agent_ran_once() {
-    chk "$1 [$sh] one agent call, restore of the #apps scope into .appcode (got '$(cat "$R/agent.argv" 2>/dev/null)')" \
-      [ "$(cat "$R/agent.argv" 2>/dev/null)" = "restore|s3|zqprofile#apps|pw-zqpass|$AC|" ]
+    chk "A8 [$sh] ($1) one agent call, restore of the #apps scope into the stage, never .appcode (got '$(cat "$R/agent.argv" 2>/dev/null)')" \
+      [ "$(cat "$R/agent.argv" 2>/dev/null)" = "restore|s3|zqprofile#apps|pw-zqpass|$ST|" ]
   }
-  # nothing_left <case>: the fate every failed restore shares.
+  # nothing_left <case>: the fate every failed restore shares: no stage, .appcode as planted, nothing moved
   nothing_left() {
-    chk "$1 [$sh] no .appcode remains" [ ! -e "$AC" ]
+    chk "$1 [$sh] no stage remains" [ ! -e "$ST" ]
+    if [ "$1" = A5 ]; then chk "$1 [$sh] no .appcode" [ ! -e "$AC" ]
+    else chk "$1 [$sh] the planted .appcode is byte for byte as it was" held; fi
+    chk "$1 [$sh] no mv (got '$(cat "$R/mv.argv" 2>/dev/null)')" [ ! -e "$R/mv.argv" ]
     chk "$1 [$sh] no chown (got '$(cat "$R/chown.argv" 2>/dev/null)')" [ ! -e "$R/chown.argv" ]
     chk "$1 [$sh] no restorecon (got '$(cat "$R/restorecon.argv" 2>/dev/null)')" [ ! -e "$R/restorecon.argv" ]
     chk "$1 [$sh] no success line" no_success
@@ -196,11 +226,15 @@ cases() {
 
   go A4 ok real yes || return 2
   stale_gone A4 saw; agent_ran_once A4
-  chk "A4 [$sh] .appcode remains with the APK and manifest.tsv" eval '[ -f "$AC/x.app/base.apk" ] && [ -f "$AC/manifest.tsv" ]'
-  chk "A4 [$sh] chown -R to the owner stat printed for CHOOSER0, on .appcode (got '$(cat "$R/chown.argv" 2>/dev/null)')" \
-    [ "$(cat "$R/chown.argv" 2>/dev/null)" = "-R 10077:10077 $AC" ]
-  chk "A4 [$sh] restorecon -R -D on .appcode (got '$(cat "$R/restorecon.argv" 2>/dev/null)')" \
-    [ "$(cat "$R/restorecon.argv" 2>/dev/null)" = "-R -D $AC" ]
+  chk "A4 [$sh] one mv, of the stage onto .appcode (got '$(cat "$R/mv.argv" 2>/dev/null)')" \
+    [ "$(cat "$R/mv.argv" 2>/dev/null)" = "$ST $AC" ]
+  chk "A4 [$sh] no stage remains" [ ! -e "$ST" ]
+  chk "A4 [$sh] .appcode holds the new APK and manifest.tsv, not the planted set" \
+    eval '[ -f "$AC/x.app/base.apk" ] && [ -f "$AC/manifest.tsv" ] && [ ! -e "$AC/held.app" ] && [ "$(cat "$AC/manifest.tsv")" != planted ]'
+  chk "A4 [$sh] chown -R to the owner stat printed for CHOOSER0, on the stage (got '$(cat "$R/chown.argv" 2>/dev/null)')" \
+    [ "$(cat "$R/chown.argv" 2>/dev/null)" = "-R 10077:10077 $ST" ]
+  chk "A4 [$sh] restorecon -R -D on the stage (got '$(cat "$R/restorecon.argv" 2>/dev/null)')" \
+    [ "$(cat "$R/restorecon.argv" 2>/dev/null)" = "-R -D $ST" ]
   c=$(grep -cF -- "$SUCCESS" "$R/log")
   chk "A4 [$sh] one '#apps code restored' line in \$LOG (got $c)" [ "$c" = 1 ]
 
@@ -210,9 +244,8 @@ cases() {
   nothing_left A5
 
   go A6 ok refuse yes || return 2
-  stale_gone A6
-  chk "A6 [$sh] the refused mkdir is the one for .appcode (got '$(cat "$R/mkdir.argv" 2>/dev/null)')" \
-    [ "$(cat "$R/mkdir.argv" 2>/dev/null)" = "-p $AC" ]
+  chk "A6 [$sh] the refused mkdir is the one for the stage (got '$(cat "$R/mkdir.argv" 2>/dev/null)')" \
+    [ "$(cat "$R/mkdir.argv" 2>/dev/null)" = "-p $ST" ]
   chk "A6 [$sh] mkdir refused: no agent call" [ "$(n_lines "$R/agent.argv")" = 0 ]
   nothing_left A6
 
@@ -232,18 +265,26 @@ import sys
 m, src, dst = sys.argv[1:]
 s = open(src, 'rb').read()
 FIRST = b'  CHOOSER0="/data/user/0/com.nowhere.chooser/files"\n'
-FAIL_RM = b'            rm -rf "$APPCODE"\n'
-APPCODE_LINE = b'  APPCODE="$CHOOSER0/.appcode"\n'
-LANE_LINE = b"        {   # lane A: #apps code -> user 0's .appcode\n"
+FAIL_RM = b'        rm -rf "$APPCODE_STAGE"\n'
+LANE_LINE = b"    {   # lane A: #apps code -> user 0's .appcode.stage (NWP-20261216-02; LANE A above)\n"
+PUB_IF = b'      if [ "$_aprc" = 0 ] && [ -f "$APPCODE_STAGE/manifest.tsv" ] && [ ! -e "$_inlanes/stop" ]; then\n        rm -rf "$APPCODE" 2>> "$LOG"\n'
 R = {
   # Mutants of the block.
-  'M1': (b'\n          rm -rf "$APPCODE"\n', b'\n'),
+  'M1': (b'\n      rm -rf "$APPCODE_STAGE"\n', b'\n'),
   'M2': (b'\n' + FAIL_RM, b'\n'),
-  'M3': (b' && [ -f "$APPCODE/manifest.tsv" ]; then', b'; then'),
-  'M4': (b'stat -c %u "$CHOOSER0"', b'stat -c %u "$APPCODE"'),
-  'M5': (b'\n            restorecon -R -D "$APPCODE" 2>>"$LOG"\n', b'\n'),
-  'M6': (b'if [ -d "$CHOOSER0" ] && mkdir', b'if mkdir'),
-  'M7': (b'\n            _aprc=$?\n', b'\n            _aprc=0\n'),
+  # NWP-20261216-02: the lane's manifest test; M3b, the join's
+  'M3': (b'\n      if [ "$_aprc" = 0 ] && [ -f "$APPCODE_STAGE/manifest.tsv" ] && [ ! -e "$_inlanes/stop" ]; then\n        _tlog', b'\n      if [ "$_aprc" = 0 ] && [ ! -e "$_inlanes/stop" ]; then\n        _tlog'),
+  'M3b': (PUB_IF, PUB_IF.replace(b' && [ -f "$APPCODE_STAGE/manifest.tsv" ]', b'')),
+  'M4': (b'stat -c %u "$CHOOSER0"', b'stat -c %u "$APPCODE_STAGE"'),
+  'M5': (b'\n        restorecon -R -D "$APPCODE_STAGE" 2>>"$LOG"\n', b'\n'),
+  'M6': (b'elif [ -d "$CHOOSER0" ] && mkdir', b'elif mkdir'),
+  'M7': (b'\n        wait "$_aag"; _aprc=$?\n', b'\n        wait "$_aag"; _aprc=0\n'),
+  # NWP-20261216-02: the restore straight into $APPCODE; the stage left after the join; the move run on any status
+  'M8': (b'"$(pw "$pass")" "$APPCODE_STAGE" >> "$LOG" 2>&1 &', b'"$(pw "$pass")" "$APPCODE" >> "$LOG" 2>&1 &'),
+  # The lane removes a failed stage AND the join removes the stage on every path, so each of M2 and M10 drops the lane's
+  # rm with the join's step it names: either alone is covered by the other, by design.
+  'M2': [(b'\n' + FAIL_RM, b'\n'), (b'\n      rm -rf "$APPCODE_STAGE" 2>> "$LOG"\n', b'\n')],
+  'M10': [(b'\n' + FAIL_RM, b'\n'), (PUB_IF, PUB_IF.replace(b'[ "$_aprc" = 0 ] && ', b''))],
   # Edits of a copy of roamd, which the suite must refuse.
   'X1': (b'\n' + FIRST, b'\n'),
   'X2': (b'\n' + FAIL_RM, b'\n'),
@@ -251,10 +292,11 @@ R = {
   'X4': (b'\n' + FAIL_RM, b'\n' + FAIL_RM + FAIL_RM),
   'X5': (b'\n' + LANE_LINE, b'\n' + LANE_LINE + b'          X=/data/leak\n'),
 }
-a, b = R[m]
-if s.count(a) != 1:
-    sys.exit('%s matched %d times (want 1)' % (m, s.count(a)))
-open(dst, 'wb').write(s.replace(a, b, 1))
+for a, b in (R[m] if isinstance(R[m], list) else [R[m]]):
+    if s.count(a) != 1:
+        sys.exit('%s matched %d times (want 1)' % (m, s.count(a)))
+    s = s.replace(a, b, 1)
+open(dst, 'wb').write(s)
 PY
 }
 
@@ -263,13 +305,16 @@ PY
 run_mutants() {
   local block="$1" bad=0 entry m named desc c sh rc out k n miss
   for entry in \
-    "M1|A1|the pre-restore rm removed" \
-    "M2|A2 A3|the failure arm's rm removed" \
-    "M3|A3|the manifest.tsv test removed" \
-    "M4|A4|the chown's owner read from .appcode, not CHOOSER0" \
+    "M1|A1|the pre-restore rm of the stage removed" \
+    "M3|A3|the lane's manifest.tsv test removed (the stage is chowned without a manifest)" \
+    "M3b|A3|the join's manifest.tsv test removed (the move runs when the manifest is missing)" \
+    "M4|A4|the chown's owner read from the stage, not CHOOSER0" \
     "M5|A4|the restorecon removed" \
     "M6|A5|the CHOOSER0 test removed" \
-    "M7|A7|the agent's exit status ignored"; do
+    "M7|A7|the agent's exit status ignored" \
+    "M8|A8 A2|the restore straight into \$APPCODE" \
+    "M2|A2 A3|the stage left after a failure (the lane's and the join's rm of the stage removed)" \
+    "M10|A7|the move run on any status (the lane's rm and the join's status test removed: an exit 5 set is moved)"; do
     IFS='|' read -r m named desc <<< "$entry"
     c=$(mktemp -p "$W") || return 1
     if ! edit "$m" "$block" "$c"; then echo "  FAIL  $m did not apply: $desc"; bad=1; continue; fi

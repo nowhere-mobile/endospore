@@ -30,10 +30,11 @@ func TestCreateVaultMintsTheScopeIndex(t *testing.T) {
 			"is precisely the lost-phone case, and it would recover to an empty profile.")
 	}
 	// NWP-20260917-04: +1 for the RESERVED scopeBillKey entry, which is not a scope -- it records the
-	// profile's own billing key so a recovery can name the plan it is moving off.
-	if len(idx) != len(scopeIndexSuffixes)+1 {
+	// profile's own billing key so a recovery can name the plan it is moving off. NWP-20261215-02: +1 more for
+	// scopeWauthKey, the write authority beside it.
+	if len(idx) != len(scopeIndexSuffixes)+2 {
 		t.Errorf("index has %d entries, want %d -- it must be DERIVED for every scope, not observed",
-			len(idx), len(scopeIndexSuffixes)+1)
+			len(idx), len(scopeIndexSuffixes)+2)
 	}
 	if billKeyOf(idx) != profileRefV2(name, pass) {
 		t.Error("a brand-new vault does not record its billing key, so its first RECOVERY could not name " +

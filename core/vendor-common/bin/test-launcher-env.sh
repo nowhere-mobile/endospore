@@ -63,6 +63,9 @@ NOWHERE_SEQ_GUARD|roamd|worker-only: login-daemon never runs pushProfile; nowher
 NOWHERE_CARRY_ESSENTIAL|roamd|worker-only: pushProfile is reached only by the `push` subcommand (main.go:17172); the daemon never self-execs and calls no seal that reaches carryEssential/essIndexOn|main.go:carryEssential (pushProfile)
 NOWHERE_CARRY_ESSENTIAL_MEDIA|roamd|worker-only: same trace as NOWHERE_CARRY_ESSENTIAL|media_carry.go:carryEssentialMedia, essIndexOn (pushProfile)
 NOWHERE_MEDIA_AFTER_GATE|roamd mediad|login and otad never restore #media or run the lander|media_after_gate.go:mediaAfterGateOn (mediaRestorePlan in the restore roamd runs; startBgLander in mediad)
+NOWHERE_MEDIA_AFTER_GATE_ALL|roamd|mediad reads the marker; login and otad never restore #media|media_after_gate.go:mediaAfterGateAllOn (mediaRestorePlan)
+NOWHERE_CALL_RELAY|login|login-daemon-only: the RELAY-PAIR and RELAY-STATUS handlers run only in the login daemon|relay_flag.go:relayFlagOn (relay_pair.go:handleRelayPair, handleRelayStatus)
+NOWHERE_CONVERGE|roamd|worker-only: login-daemon has none by design (round_tag.go, THE SIGN-IN: compareRoundTags is gated by the tag files); mediad and otad publish no vault, #de or #keys head and run no rec-base|converge.go:convergeMode (the pushProfile and restore plans roamd runs), rec_base.go:recBaseRun (the rec_base_call of roamd), round_tag.go
 '
 
 FAILS=0
@@ -240,6 +243,8 @@ mutate 'login no longer exports NOWHERE_OS_AGREEMENT' login \
   '/^  export NOWHERE_OS_AGREEMENT$/d' 'login (sh) does not export NOWHERE_OS_AGREEMENT'
 mutate 'login drops the ACTIVATION_JITTER_EPOCHS export line' login \
   '/^\[ -n "\$\{ACTIVATION_JITTER_EPOCHS:-\}" \] && export ACTIVATION_JITTER_EPOCHS$/d' 'login (sh) does not export ACTIVATION_JITTER_EPOCHS'
+mutate 'login no longer exports NOWHERE_CALL_RELAY' login \
+  '/^export NOWHERE_CALL_RELAY=/d' 'login (sh) does not export NOWHERE_CALL_RELAY'
 mutate 'roamd no longer exports NOWHERE_SEQ_GUARD' roamd \
   '/^export NOWHERE_SEQ_GUARD=/d' 'roamd (sh) does not export NOWHERE_SEQ_GUARD'
 mutate 'otad drops GATEWAY_URL from its export line' otad \

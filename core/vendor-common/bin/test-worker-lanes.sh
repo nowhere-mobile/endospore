@@ -105,6 +105,15 @@ is REFUSED cred healthprobe ""      "cred lane refuses healthprobe (no credentia
 is ALLOWED ro  vpnstate ""          "ro lane accepts vpnstate (NWP-20261202-43: the issue report's always-on VPN read)"
 is REFUSED ro  vpnstate "x"         "ro lane refuses a passphrase on vpnstate (it needs only the uid)"
 is REFUSED cred vpnstate ""         "cred lane refuses vpnstate (no credential, so it is not that lane's)"
+is ALLOWED ro  inputprobe ""        "ro lane accepts inputprobe (NWP-20261216-01: the gate's one dumpsys input read)"
+is REFUSED ro  inputprobe "x"       "ro lane refuses a passphrase on inputprobe (it needs no credential)"
+is REFUSED cred inputprobe ""       "cred lane refuses inputprobe (no credential, so it is not that lane's)"
+is ALLOWED ro  wifirecovery ""      "ro lane accepts wifirecovery (NWP-20261217-17: the Wi-Fi recovery reads after a user switch)"
+is REFUSED ro  wifirecovery "x"     "ro lane refuses a passphrase on wifirecovery (it needs no credential)"
+is REFUSED cred wifirecovery ""     "cred lane refuses wifirecovery (no credential, so it is not that lane's)"
+is ALLOWED ro  barsprobe ""         "ro lane accepts barsprobe (NWP-20261217-21: the issue report's one dumpsys statusbar read)"
+is REFUSED ro  barsprobe "x"        "ro lane refuses a passphrase on barsprobe (it needs no credential)"
+is REFUSED cred barsprobe ""        "cred lane refuses barsprobe (no credential, so it is not that lane's)"
 
 echo "== $t no credential reaches the RO lane: not the passphrase, not the chip secret (NWP-20261110-17) =="
 # Line 5 carries the session's SE secret, which opens a TIED profile's vault, #de and #sys exactly as the
@@ -187,6 +196,18 @@ if [ "$MUTATE" = yes ]; then
          's@^\(    storagebreakdown|sealdelta|uiderrors|alarmrelay.*\)|vpnstate@\1@'
   mutate "userdir_recheck's guard comment drops vpnstate from the read-only lane's ops" \
          's@, healthprobe, vpnstate) are arms of that@, healthprobe) are arms of that@' static
+  mutate "ro lane closed to inputprobe (the gate's input-stall evidence is inputprobe-err: ERR-LANE)" \
+         's@^    inputprobe) ;;@    inputprobeX) ;;@'
+  mutate "userdir_recheck's guard comment drops inputprobe from the read-only lane's ops" \
+         's@, odblock, inputprobe, barsprobe, healthprobe@, odblock, barsprobe, healthprobe@' static
+  mutate "ro lane closed to wifirecovery (every Wi-Fi recovery read answers ERR-LANE)" \
+         's@^    wifirecovery) ;;@    wifirecoveryX) ;;@'
+  mutate "userdir_recheck's guard comment drops wifirecovery from the read-only lane's ops" \
+         's@, playrestart, wifirecovery, gmsstate@, playrestart, gmsstate@' static
+  mutate "ro lane closed to barsprobe (every issue report says gate_bars_now=unavailable: ERR-LANE)" \
+         's@^    barsprobe) ;;@    barsprobeX) ;;@'
+  mutate "userdir_recheck's guard comment drops barsprobe from the read-only lane's ops" \
+         's@, inputprobe, barsprobe, healthprobe@, inputprobe, healthprobe@' static
   mutate "userdir_recheck's guard comment drops alarmrelay from the read-only lane's ops" \
          's@ops (sealdelta, storagebreakdown, uiderrors, alarmrelay@ops (sealdelta, storagebreakdown, uiderrors@' static
   mutate "S1 ro lane's chip-secret refusal deleted (the secret rides into storagebreakdown's environment)" \

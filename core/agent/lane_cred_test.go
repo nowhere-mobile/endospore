@@ -45,11 +45,13 @@ func TestCredLaneMembershipIsExactlyTwoOps(t *testing.T) {
 				"not meet the membership bar (sub-second, no store, no roamed tree)", op, op)
 		}
 	}
-	ro := []string{"storagebreakdown", "sealdelta", "uiderrors",
+	ro := []string{"storagebreakdown", "sealdelta", "uiderrors", "wifirecovery", // wifirecovery: NWP-20261217-18, no credential, no uid
 		"alarmrelay", // NWP-20261108-02 (Q183): one `am startservice`, uid only, must not queue behind an abandoned RW op
 		"gmsstate",   // NWP-20261201-01: two read-only activity-manager dumps for an issue report
 		"gmsexits",   // NWP-20261201-02: one `dumpsys activity exit-info`, uid only, for an issue report
 		"mediaexits", // NWP-20261208-06: two `dumpsys activity exit-info` reads, uid only, for an issue report
+		"inputprobe", // NWP-20261216-01: one `dumpsys input` when the gate's input-stall trace fires, no uid
+		"barsprobe",  // NWP-20261217-21: one `dumpsys statusbar` for every issue report, no uid
 		"vpnstate"}   // NWP-20261202-43: three secure-settings reads and one package dump for an issue report
 	for _, op := range ro {
 		if got := laneFor(op); got.svc != laneRO.svc {

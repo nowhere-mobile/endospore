@@ -507,6 +507,30 @@ final class TelIngest {
                 v.put("duration", Long.parseLong(f[3]));
                 v.put("new", 1);
                 missedCall = callType == android.provider.CallLog.Calls.MISSED_TYPE; // 3 -> owner needs a ping at login
+                // NWP-20261216-10: the call log names the line the call came in on. The row's SIM (TelSub.callTag) maps
+                // to its active subscription, and that subscription to its PhoneAccount as placeOwnerCall finds it. Only
+                // the two PHONE_ACCOUNT columns are written: an unknown column makes the insert throw and loses the
+                // call. No match, or any failure, leaves the row as before (no account) and never fails the insert.
+                sub = TelSub.subFor(TelSub.callTag(f), sims);
+                if (sub != TelSub.NO_SUB) {
+                    try {
+                        android.telecom.TelecomManager tc = ctx.getSystemService(android.telecom.TelecomManager.class);
+                        android.telephony.TelephonyManager tm = ctx.getSystemService(android.telephony.TelephonyManager.class);
+                        android.telecom.PhoneAccountHandle acct = null;
+                        for (android.telecom.PhoneAccountHandle h : tc.getCallCapablePhoneAccounts()) {
+                            try { if (tm.getSubscriptionId(h) == sub) { acct = h; break; } } catch (Throwable ig) {}
+                        }
+                        if (acct != null) {
+                            String comp = acct.getComponentName().flattenToString();
+                            String id = acct.getId();
+                            v.put(android.provider.CallLog.Calls.PHONE_ACCOUNT_COMPONENT_NAME, comp);
+                            v.put(android.provider.CallLog.Calls.PHONE_ACCOUNT_ID, id);
+                        }
+                    } catch (Throwable t) {
+                        v.remove(android.provider.CallLog.Calls.PHONE_ACCOUNT_COMPONENT_NAME);
+                        v.remove(android.provider.CallLog.Calls.PHONE_ACCOUNT_ID);
+                    }
+                }
             } else return false;
             // Dedup / re-verify strategy differs by kind (#135 Part 3):
             //  - SMS: insertedThisRun guards the 3 passes against a double-insert (#371). Its cost: a row that

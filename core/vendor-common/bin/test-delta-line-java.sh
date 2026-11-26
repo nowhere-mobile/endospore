@@ -9,6 +9,12 @@
 # changes since the last save.", and every line carries "Deletions of small app files are not counted.". Drop a
 # link (the field not read, the guard gone, the sentence gone) and the screen says the wrong thing again, with green CI.
 #
+# A WALK THAT GAVE NO FIGURES SAYS SO (NWP-20261217-28). On a phone with no internet the walk timed out or answered
+# ERR-IDX, and the row was simply hidden (or, on a refresh, kept the previous count). DeltaLine.walkLine now picks
+# the row for every reply that is not a parsed body: NONE / LOCAL / NOBASE no row, ERR-WORKER-BUSY the busy line,
+# and anything else (an empty token, ERR-*, an OK head with a missing or bad body) "Couldn’t count the changes on
+# this phone right now.", in MUTED; the block's catch paints the same, and the log names a fixed class only.
+#
 # DeltaLine is pure java.lang and is compiled here with its cases (written below into the suite's temp dir). Source
 # pins (comment lines stripped) hold loadSealDelta's SEAL-DELTA-WALK block in ProfileActivity.
 #
@@ -58,7 +64,7 @@ final class DeltaLineCases {
     static int fails = 0;
 
     static void eq(String name, String got, String want) {
-        if (got != null && got.equals(want)) { System.out.println("ok   " + name); return; }
+        if (got == null ? want == null : got.equals(want)) { System.out.println("ok   " + name); return; }
         System.out.println("FAIL " + name + ": got [" + got + "] want [" + want + "]");
         fails++;
     }
@@ -131,6 +137,37 @@ final class DeltaLineCases {
         yes("active bytes", DeltaLine.active(1, 0, 0), "active(1,0,0) is false");
         yes("active files", DeltaLine.active(0, 1, 0), "active(0,1,0) is false");
 
+        // W: the row for a walk reply that is not a parsed body (NWP-20261217-28).
+        String unread = "Couldn’t count the changes on this phone right now.";
+        eq("W0 UNREAD text", DeltaLine.UNREAD, unread);
+        eq("W1 empty token (timeout, IOException) is UNREAD", DeltaLine.walkLine("", false), unread);
+        eq("W1 null token is UNREAD", DeltaLine.walkLine(null, false), unread);
+        eq("W2 ERR-IDX is UNREAD", DeltaLine.walkLine("ERR-IDX", false), unread);
+        eq("W3 ERR-WORKER is UNREAD", DeltaLine.walkLine("ERR-WORKER", false), unread);
+        eq("W3 another ERR-* is UNREAD", DeltaLine.walkLine("ERR-SCAN", false), unread);
+        eq("W3 an unknown head is UNREAD", DeltaLine.walkLine("WAT", false), unread);
+        eq("W4 OK head with no body is UNREAD", DeltaLine.walkLine("OK 120", false), unread);
+        eq("W5 ERR-WORKER-BUSY is the old busy line, byte for byte", DeltaLine.walkLine("ERR-WORKER-BUSY", false),
+                "The phone is busy \u2014 the change count will show next time.");
+        eq("W5 ERR-WORKER-BUSY with a suffix", DeltaLine.walkLine("ERR-WORKER-BUSY roam", false), DeltaLine.BUSY);
+        eq("W6 NONE gives no row", DeltaLine.walkLine("NONE", false), null);
+        eq("W6 LOCAL gives no row", DeltaLine.walkLine("LOCAL", false), null);
+        eq("W6 NOBASE gives no row", DeltaLine.walkLine("NOBASE", false), null);
+        eq("W6 NOBASE padded gives no row", DeltaLine.walkLine(" NOBASE\r", false), null);
+        eq("W7 a parsed body is line()'s row", DeltaLine.walkLine("OK 120", true), null);
+
+        // K: the fixed logcat class of an UNREAD walk, never the reply text.
+        eq("K1 empty token", DeltaLine.walkUnreadClass("", false), "timeout");
+        eq("K2 ERR-IDX", DeltaLine.walkUnreadClass("ERR-IDX", false), "err-idx");
+        eq("K3 ERR-WORKER", DeltaLine.walkUnreadClass("ERR-WORKER", false), "err-worker");
+        eq("K4 another ERR-*", DeltaLine.walkUnreadClass("ERR-SCAN secret/path", false), "err-other");
+        eq("K4 an unknown head", DeltaLine.walkUnreadClass("WAT", false), "err-other");
+        eq("K5 OK head with no body", DeltaLine.walkUnreadClass("OK 120", false), "bad-body");
+        eq("K6 busy logs nothing", DeltaLine.walkUnreadClass("ERR-WORKER-BUSY", false), null);
+        eq("K6 NONE logs nothing", DeltaLine.walkUnreadClass("NONE", false), null);
+        eq("K6 NOBASE logs nothing", DeltaLine.walkUnreadClass("NOBASE", false), null);
+        eq("K6 a parsed body logs nothing", DeltaLine.walkUnreadClass("OK 120", true), null);
+
         if (fails > 0) { System.out.println(fails + " case(s) failed"); System.exit(1); }
     }
 }
@@ -152,22 +189,49 @@ suite() {
   return 1
 }
 
-# wblock <ProfileActivity.java>: the SEAL-DELTA-WALK block, from its read to its repaint, comment lines dropped.
+# wblock <ProfileActivity.java>: the SEAL-DELTA-WALK block, from its read through its catch to the cadence comment
+# that follows it, comment lines dropped. The last line is @@END only when that comment was reached.
 wblock() {
   awk 'index($0, "daemonLenReply(\"SEAL-DELTA-WALK\\n\"") { on = 1 }
-       on && $0 !~ /^[ \t]*(\/\/|\*|\/\*)/ { print }
-       on && index($0, "changedTv.setVisibility(View.VISIBLE);") { exit }' "$1"
+       on && index($0, "// The cadence sentence, patched from the daemon") { print "@@END"; exit }
+       on && $0 !~ /^[ \t]*(\/\/|\*|\/\*)/ { print }' "$1"
 }
+# wcatch <block>: the block's catch arm, from its catch line to the end.
+wcatch() { printf '%s\n' "$1" | awk 'index($0, "} catch (Throwable t) {") { on = 1 } on { print }'; }
 # fcount <body> <literal>: lines holding the fixed string.
 fcount() { printf '%s\n' "$1" | S="$2" awk 'index($0, ENVIRON["S"]) { n++ } END { print n + 0 }'; }
 
 # pins <ProfileActivity.java> -> 0 when the wiring holds, 1 otherwise.
 pins() {
-  local pa="$1" bad=0 blk s
+  local pa="$1" bad=0 blk cat s
   blk=$(wblock "$pa")
   [ -n "$blk" ] || { echo "  FAIL  pins: the SEAL-DELTA-WALK block was not found" >&2; return 1; }
-  [ "$(fcount "$blk" 'changedTv.setVisibility(View.VISIBLE);')" -eq 1 ] \
-    || { echo "  FAIL  pins: the SEAL-DELTA-WALK block does not end at its repaint" >&2; bad=1; }
+  [ "$(printf '%s\n' "$blk" | tail -n 1)" = "@@END" ] \
+    || { echo "  FAIL  pins: the SEAL-DELTA-WALK block does not end at the cadence comment" >&2; bad=1; }
+  [ "$(fcount "$blk" 'changedTv.setVisibility(View.VISIBLE);')" -eq 2 ] \
+    || { echo "  FAIL  P6 the SEAL-DELTA-WALK block does not hold exactly two repaints (the reply, the catch's UNREAD)" >&2
+         bad=1; }
+  [ "$(fcount "$blk" 'daemonLenReply("SEAL-DELTA-WALK\n", 45000);')" -eq 1 ] \
+    || { echo "  FAIL  P4 the SEAL-DELTA-WALK read is not capped at 45000 ms" >&2; bad=1; }
+  [ "$(fcount "$blk" 'DeltaLine.walkLine(')" -eq 1 ] \
+    || { echo "  FAIL  P5 the SEAL-DELTA-WALK block does not call DeltaLine.walkLine once" >&2; bad=1; }
+  [ "$(fcount "$blk" 'if (!bodyParsed) line = DeltaLine.walkLine(token, false);')" -eq 1 ] \
+    || { echo "  FAIL  P5 a walk with no parsed body does not take DeltaLine.walkLine's row" >&2; bad=1; }
+  [ "$(fcount "$blk" 'bodyParsed = true;')" -eq 1 ] && [ "$(fcount "$blk" 'catch (org.json.JSONException je)')" -eq 1 ] \
+    || { echo "  FAIL  P5 a bad JSON body does not fall to DeltaLine.walkLine" >&2; bad=1; }
+  cat=$(wcatch "$blk")
+  for s in 'runOnUiThread(() -> {' 'if (changedTv == null) return;' 'changedTv.setText(DeltaLine.UNREAD);' \
+           'changedTv.setTextColor(MUTED);' 'changedTv.setVisibility(View.VISIBLE);'; do
+    [ "$(fcount "$cat" "$s")" -eq 1 ] || { echo "  FAIL  P6 the catch does not paint UNREAD in MUTED: no $s" >&2; bad=1; }
+  done
+  [ "$(fcount "$blk" 'setTextColor(')" -eq 2 ] && [ "$(fcount "$blk" 'changedTv.setTextColor(fact ? ACCENT : MUTED);')" -eq 1 ] \
+    || { echo "  FAIL  P6 the block paints a colour other than the reply's and the catch's MUTED" >&2; bad=1; }
+  [ "$(fcount "$(cat "$pa")" 'the change count will show next time')" -eq 0 ] \
+    || { echo "  FAIL  P7 ProfileActivity still holds the busy literal (it lives in DeltaLine.BUSY)" >&2; bad=1; }
+  [ "$(fcount "$blk" 'Log.')" -eq 2 ] \
+    && [ "$(fcount "$blk" 'if (cls != null) Log.w("NowhereChooser", "seal-delta-walk unread: " + cls);')" -eq 1 ] \
+    && [ "$(fcount "$cat" 'Log.w("NowhereChooser", "seal-delta-walk unread: bad-body");')" -eq 1 ] \
+    || { echo "  FAIL  P8 the block logs something other than a fixed seal-delta-walk unread class" >&2; bad=1; }
   for s in 'DeltaLine.line(' 'DeltaLine.active('; do
     [ "$(fcount "$blk" "$s")" -eq 1 ] || { echo "  FAIL  P1 the SEAL-DELTA-WALK block does not call $s once" >&2; bad=1; }
   done
@@ -188,15 +252,15 @@ echo "pins: ok"
 command -v perl >/dev/null 2>&1 || { echo "FAIL: --mutate needs perl, and there is none -- refusing to report" >&2; exit 1; }
 echo "== mutations (each must be CONVICTED -- a mutant that does not compile or does not apply proves nothing)"
 mut() { # mut <label> <perl-expr>   (mutates DeltaLine.java; the cases must fail)
-  local d c rc; d=$(mktemp -d -p "$W") || return 1; c="$d/DeltaLine.java"
+  local d c rc why; d=$(mktemp -d -p "$W") || return 1; c="$d/DeltaLine.java"
   cp "$SUT" "$c"
   if ! perl -0pi -e "$2" "$c"; then echo "  ERROR     $1 -- perl failed on the mutation"; rm -rf "$d"; return 1; fi
   if cmp -s "$SUT" "$c"; then echo "  INERT     $1 -- the mutation did not apply"; rm -rf "$d"; return 1; fi
-  suite "$c" >/dev/null 2>&1; rc=$?
+  why=$(suite "$c" 2>&1); rc=$?
   rm -rf "$d"
   case "$rc" in
     0) echo "  SURVIVED  $1"; return 1 ;;
-    1) echo "  CONVICTED $1"; return 0 ;;
+    1) echo "  CONVICTED $1 -- $(printf '%s\n' "$why" | grep -m1 '^FAIL' | sed 's/^FAIL //')"; return 0 ;;
     *) echo "  BROKEN    $1 -- the mutant did not compile (rc=$rc)"; return 1 ;;
   esac
 }
@@ -223,4 +287,17 @@ mutpin "M5 loadSealDelta does not call DeltaLine.line" \
   || fails=$((fails+1))
 mutpin "M6 loadSealDelta does not read deletedFiles" \
   's/long df = w\.optLong\("deletedFiles", 0\);/long df = 0;/' || fails=$((fails+1))
-[ "$fails" -eq 0 ] && echo "PASS: 6 of 6 mutants convicted" || { echo "== $fails mutant(s) not convicted"; exit 1; }
+mut "M7 walkLine gives no row for an empty token (the reported bug)" \
+  's/(String t = token == null \? "" : token\.trim\(\);)/$1\n        if (t.isEmpty()) return null;/' \
+  || fails=$((fails+1))
+mut "M8 walkLine gives no row for ERR-IDX" \
+  's/(String t = token == null \? "" : token\.trim\(\);)/$1\n        if (t.equals("ERR-IDX")) return null;/' \
+  || fails=$((fails+1))
+mut "M9 walkLine shows UNREAD for NOBASE" 's/ \|\| t\.equals\("NOBASE"\)//' || fails=$((fails+1))
+mutpin "M10 the catch's UNREAD paint removed" \
+  's/(Log\.w\("NowhereChooser", "seal-delta-walk unread: bad-body"\);\n)\s*runOnUiThread\(\(\) -> \{\n[^}]*?changedTv\.setVisibility\(View\.VISIBLE\);\n\s*\}\);\n/$1/' \
+  || fails=$((fails+1))
+mutpin "M11 UNREAD painted ACCENT" \
+  's/(changedTv\.setText\(DeltaLine\.UNREAD\);\n\s*changedTv\.setTextColor\()MUTED/${1}ACCENT/' \
+  || fails=$((fails+1))
+[ "$fails" -eq 0 ] && echo "PASS: 11 of 11 mutants convicted" || { echo "== $fails mutant(s) not convicted"; exit 1; }

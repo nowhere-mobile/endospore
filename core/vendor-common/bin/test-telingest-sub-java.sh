@@ -7,6 +7,8 @@
 # SMS and MMS the gate delivered into it"). The decision is two small rules that nothing off a device would catch being
 # dropped: the row carries its SIM's subscription, and a row that does not read back is not acknowledged. TelSub holds
 # the rules and runs here for real, against TelSubCases; the PINS below check that TelIngest goes through them.
+# Since NWP-20261216-10 a delivered call is filed under its SIM too: TelSub.callTag reads the row's tag, and the call
+# arm puts that SIM's PhoneAccount (the two PHONE_ACCOUNT columns, nothing else) inside a guard that cannot fail the insert.
 #
 # ⚠ IT FAILS WHEN THERE IS NO JAVAC, IT NEVER SKIPS (see test-storage-usage-java.sh). javac comes from PATH, else from
 # the build host's JDK below. The version is printed first so the log proves which compiler ran.
@@ -80,6 +82,18 @@ pins() {
   unpin "readOk is set anywhere but readBackRows" "$(perl -0pe 's/\QreadOk[i] = readBack(present, unknown);\E//' <<<"$c")" 'readOk\[[^\]]*\]\s*=[^=]' || return 1
   pin "the batch logs its one line, built only by the tally" "$r" 'Log\.i\("NowhereChooser", tally\.line\(live, TelSub\.notReadBack\(reply, everOk, readOk\)\)\);' || return 1
   if [ "$(grep -o 'tally\.line(' <<<"$c" | grep -c .)" != 1 ]; then echo "  PIN   more than one batch line" >&2; return 1; fi
+  # NWP-20261216-10: the call arm, from its branch to the next. It files the row's SIM as a PhoneAccount, writes only
+  # the five call columns and the two PHONE_ACCOUNT ones (an unknown column throws and loses the call), and a failed
+  # account lookup leaves the row as before.
+  local k cols
+  k=$(perl -0ne 'print $1 if /(\} else if \(isCall\) \{.*?\} else return false;)/s' <<<"$d")
+  pin "the call arm files the row's SIM through TelSub.callTag" "$k" 'sub = TelSub\.subFor\(TelSub\.callTag\(f\), sims\);\s*if \(sub != TelSub\.NO_SUB\) \{\s*try \{' || return 1
+  pin "the call arm takes the account of that subscription only" "$k" 'for \(android\.telecom\.PhoneAccountHandle h : tc\.getCallCapablePhoneAccounts\(\)\) \{\s*try \{ if \(tm\.getSubscriptionId\(h\) == sub\) \{ acct = h; break; \} \} catch \(Throwable ig\) \{\}\s*\}' || return 1
+  pin "the call arm puts the two PHONE_ACCOUNT columns only inside its match guard" "$k" 'if \(acct != null\) \{\s*String comp = acct\.getComponentName\(\)\.flattenToString\(\);\s*String id = acct\.getId\(\);\s*v\.put\(android\.provider\.CallLog\.Calls\.PHONE_ACCOUNT_COMPONENT_NAME, comp\);\s*v\.put\(android\.provider\.CallLog\.Calls\.PHONE_ACCOUNT_ID, id\);\s*\}\s*\} catch \(Throwable t\) \{\s*v\.remove\(android\.provider\.CallLog\.Calls\.PHONE_ACCOUNT_COMPONENT_NAME\);\s*v\.remove\(android\.provider\.CallLog\.Calls\.PHONE_ACCOUNT_ID\);\s*\}\s*\}' || return 1
+  cols=$(perl -ne 'print "$1\n" while /\bv\.put\(([^,]+),/g' <<<"$k" | tr '\n' ' ')
+  if [ "$cols" != '"number" "date" "type" "duration" "new" android.provider.CallLog.Calls.PHONE_ACCOUNT_COMPONENT_NAME android.provider.CallLog.Calls.PHONE_ACCOUNT_ID ' ]; then
+    echo "  PIN   the call arm writes only its five columns and the two PHONE_ACCOUNT ones (got: $cols)" >&2; return 1
+  fi
 }
 
 # suite <TelIngest.java> <TelSub.java> -> 0 pass, 1 a case or a pin failed, 3 the classes did not compile. Only 1 may
@@ -139,4 +153,14 @@ mut "m18 the batch line is gone" "the batch logs its one line" ti 's/android\.ut
 mut "m19 a call row needs a read-back" "FAIL call landed" ts 's/"sms"\.equals\(kind\) \|\| "mms"\.equals\(kind\) \? readOk : landed;/readOk;/'
 mut "m20 the SMS insert ignores the row's tag" "deliver files an SMS" ti 's/sub = TelSub\.file\(v, TelSub\.rowTag\(f\), sims\);/sub = TelSub.file(v, null, sims);/'
 mut "m21 the MMS insert ignores the row's tag" "deliverMms files an MMS" ti 's/int sub = TelSub\.file\(pdu, TelSub\.rowTag\(f\), sims\);/int sub = TelSub.file(pdu, null, sims);/'
+# NWP-20261216-10: the call arm's SIM.
+mut "m22 callTag answers the first SIM" "FAIL call tagged second SIM" ts 's/(static String callTag\(String\[\] f\) \{\n)/$1        if (f.length >= 6 \&\& "call".equals(f[0]) \&\& f[5].length() > 1) return "cb8e5339c47c9acc";\n/'
+mut "m23 callTag ignores the tag" "FAIL call tagged second SIM" ts 's/String t = f\[5\]\.substring\(1\);\n        return isSimTag\(t\) \? t : null;/return null;/'
+mut "m24 callTag keeps the leading '-'" "FAIL call tagged second SIM" ts 's/String t = f\[5\]\.substring\(1\);/String t = f[5];/'
+mut "m25 the call arm takes the first SIM" "the call arm files the row's SIM through TelSub.callTag" ti 's/sub = TelSub\.subFor\(TelSub\.callTag\(f\), sims\);/sub = sims.subIds.length > 0 ? sims.subIds[0] : TelSub.NO_SUB;/'
+mut "m26 the call arm ignores the row's tag" "the call arm files the row's SIM through TelSub.callTag" ti 's/sub = TelSub\.subFor\(TelSub\.callTag\(f\), sims\);/sub = TelSub.subFor(null, sims);/'
+mut "m27 the call arm takes any account" "the call arm takes the account of that subscription only" ti 's/if \(tm\.getSubscriptionId\(h\) == sub\) \{ acct = h; break; \}/{ acct = h; break; }/'
+mut "m28 the account columns outside the guard" "the call arm puts the two PHONE_ACCOUNT columns only inside" ti 's/if \(acct != null\) \{\n(\s*String comp)/{\n$1/'
+mut "m29 the call arm writes subscription_id" "the call arm writes only its five columns" ti 's/(                v\.put\("new", 1\);\n)/$1                v.put("subscription_id", 1);\n/'
+mut "m30 a failed lookup leaves a half account" "the call arm puts the two PHONE_ACCOUNT columns only inside" ti 's/\s*v\.remove\(android\.provider\.CallLog\.Calls\.PHONE_ACCOUNT_COMPONENT_NAME\);\n\s*v\.remove\(android\.provider\.CallLog\.Calls\.PHONE_ACCOUNT_ID\);//'
 [ "$fails" -eq 0 ] && echo "== all mutations convicted" || { echo "== $fails mutation(s) not convicted"; exit 1; }

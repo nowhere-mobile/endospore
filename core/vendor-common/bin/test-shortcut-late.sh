@@ -1,0 +1,362 @@
+#!/usr/bin/env bash
+# test-shortcut-late.sh [<nowhere_roamd.sh>] [--mutate] -- a pinned shortcut whose owner is installed later in the
+# session comes back (NWP-20261217-10).
+#
+# docs/product-decisions.md 2026-11-22 chose option (a): the return puts the owner's saved home-screen row back. The
+# odrestore op calls `shortcut_late <uid> <pkg>`. For an owner in the record's .waiting it stages the owner's
+# ShortcutService files, unloads the user, puts the saved launcher.db rows back (nowhere_seed_home put-shortcuts),
+# unloads again, compares the launcher files' checksums, places by rename, and verifies after a third unload. Every
+# failure here is silent on a device: a pin placed before a failed put loses the row for good (the seal then drops
+# the owner and its lines); a placement after a launcher write, or one a stale reload saved over, leaves a row
+# without its pin; a row inserted under a running Launcher3 without its restart collides with the next new item; an
+# owner taken off .waiting after a failed attempt never gets another; a log line that names a package outlives the
+# session in roam.log.
+#
+# shortcut_xml, shortcut_pins and shortcut_late are extracted from nowhere_roamd.sh BY ANCHOR, each exactly once,
+# never copied. pm, cmd (it counts the unloads, can rewrite the live launcher file at unload 2 and can drop the
+# owner's block at unload 3), abx2xml/xml2abx (a text copy), chown, chcon, restorecon, am, cksum, stat and the
+# nowhere_seed_home tool are stubbed. Every case runs under every shell found (bash, sh, dash, mksh).
+#
+#   L1  a waiting owner with lines: put first, then placed, three unloads, launcher restarted, record updated
+#   L1b no lines recorded: placed, no tool call, no restart        L2  a package not waiting: nothing at all
+#   L3  no applied marker: nothing at all                          L4  the live file changes at unload 2: raced
+#   L5  the first unload fails: nothing placed                     L6  tool exit 2 and exit 6: nothing placed
+#   L7  the live file already lists the owner: no second block     L8  no log line names a package, label or id
+#   L9  the owner's block gone after unload 3: raced               L10 the stage dir is gone after every case
+#   P1  the odrestore op calls shortcut_late in the has-code branch only, after keystore_register
+#
+#   bash test-shortcut-late.sh            # the cases + the source pin
+#   bash test-shortcut-late.sh --mutate   # ... plus mutants that must each CONVICT, under every shell
+set -uo pipefail
+
+W=$(mktemp -d) || exit 2
+trap 'rm -rf "$W"' EXIT
+
+MUTATE=no; SUT=""
+for a in "$@"; do case "$a" in --mutate) MUTATE=yes ;; *) SUT="$a" ;; esac; done
+SUT="${SUT:-$(dirname "$0")/nowhere_roamd.sh}"
+[ -f "$SUT" ] || { echo "no such script: $SUT" >&2; exit 2; }
+
+SHELLS=""
+for s in bash sh dash mksh; do command -v "$s" >/dev/null 2>&1 && SHELLS="$SHELLS $s"; done
+[ -n "$SHELLS" ] || { echo "no shell to run under" >&2; exit 2; }
+echo "shells:$SHELLS"
+
+# The tool stub: an executable, because roamd runs it by path. It logs its call, notes whether the owner's package
+# file was already placed (rows first), makes a -wal beside the db on success, prints TOOLOUT and exits TOOLRC.
+TOOL="$W/nowhere_seed_home"
+cat > "$TOOL" <<'EOF'
+#!/bin/sh
+echo "tool $*" >> "$CALLS"
+[ -e "$LIVE/packages/com.x.browser.xml" ] && echo "tool-after-placement" >> "$CALLS"
+[ "$1" = put-shortcuts ] || exit 2
+rc="${TOOLRC:-0}"
+[ "$rc" = 0 ] && : > "$2-wal"
+printf '%s\n' "${TOOLOUT:-put 1 dup 0 occupied 0 malformed 0}"
+exit "$rc"
+EOF
+chmod 755 "$TOOL"
+
+extract() {  # $1 = script, $2 = dest lib -> 0 iff each function is found exactly once
+  local f="$1" dest="$2" fn n
+  : > "$dest"
+  for fn in shortcut_xml shortcut_pins shortcut_late; do
+    n=$(grep -c "^${fn}() {\$" "$f")
+    if [ "$n" != 1 ]; then echo "EXTRACTION FAILED: ${fn}() found $n times" >&2; return 1; fi
+    sed -n "/^${fn}() {\$/,/^}\$/p" "$f" >> "$dest"
+  done
+  cat >> "$dest" <<'STUB'
+pm() { echo "pm $*" >> "$CALLS"; return 0; }
+# cmd: counts the unloads in $FX/unloads; UNLOADFAIL=<n> fails the n-th; RACE2 rewrites the live launcher file at
+# unload 2 (a launcher write between unload 1 and the placement); DROP3 drops the owner's block at unload 3 (a stale
+# reload saved over the placement).
+cmd() {
+  local n
+  echo "cmd $*" >> "$CALLS"
+  case "$*" in "shortcut unload-user --user "*) ;; *) return 0 ;; esac
+  n=$(cat "$FX/unloads" 2>/dev/null); n=$(( ${n:-0} + 1 )); echo "$n" > "$FX/unloads"
+  [ "$n" = "${UNLOADFAIL:-0}" ] && return 1
+  if [ "$n" = 2 ] && [ -n "${RACE2:-}" ]; then echo '<!-- launcher write -->' >> "$LIVE/launchers/com.android.launcher310.xml"; fi
+  if [ "$n" = 3 ] && [ -n "${DROP3:-}" ]; then
+    awk '/package-name="com.x.browser"/ {d=1} !d {print} d && /^<\/package>/ {d=0}' "$LIVE/launchers/com.android.launcher310.xml" > "$FX/drop" \
+      && command mv -f "$FX/drop" "$LIVE/launchers/com.android.launcher310.xml"
+  fi
+  return 0
+}
+# abx2xml indents as Android's Abx does (setFeature indent-output): two spaces per nesting level, so a parser that
+# matches tags at column zero sees none in its raw output (RF-001: L7 and L1k convict a read without shortcut_xml).
+abx2xml() {
+  echo "abx2xml" >> "$CALLS"
+  awk '/^<\// { d-- } { s = ""; for (i = 0; i < d; i++) s = s "  "; print s $0 }
+    /^<[A-Za-z]/ && !/\/>[ \t\r]*$/ && !/<\/[A-Za-z][^>]*>[ \t\r]*$/ { d++ }' "$1" > "$2"
+}
+xml2abx() { echo "xml2abx" >> "$CALLS"; command cp "$1" "$2"; }
+# Each failure path prints an error that NAMES a package path, as the real tool does, so a helper that sends the stream
+# to $LOG leaks it (L8).
+chown() { echo "chown $*" >> "$CALLS"; echo "chown: $LIVE/packages/com.x.browser.xml: note" >&2; return 0; }
+chcon() { echo "chcon $*" >> "$CALLS"; return 0; }
+restorecon() { echo "restorecon $*" >> "$CALLS"; echo "restorecon: $LIVE/packages/com.x.browser.xml: note" >&2; return 0; }
+am() { echo "am $*" >> "$CALLS"; return 0; }
+cksum() { echo "cksum" >> "$CALLS"; command cksum "$@"; }
+stat() { case "$2" in %u:%g) echo 10057:10057 ;; %C) echo u:object_r:app_data_file:s0:c512,c768 ;; *) return 1 ;; esac; }
+_ms() { echo 1000; }
+STUB
+}
+
+HDR="<?xml version='1.0' encoding='utf-8' standalone='yes' ?>"
+# browserxml <uid-or-@U@>: the owner's package file (its id, label, URL and bitmap path are the L8 probes)
+browserxml() {
+  printf '%s\n' "$HDR" '<package name="com.x.browser" call-count="0" last-reset="0">' \
+    "<shortcut id=\"s10bank\" title=\"MyBankLabel\" intent-base=\"https://bank.example/\" bitmap-path=\"/data/system_ce/$1/shortcut_service/bitmaps/com.x.browser/1010.png\" />" \
+    '</package>'
+}
+# block <pkg> <user> <pin>: one launcher-file <package> block
+block() { printf '%s\n' "<package package-name=\"$1\" package-user=\"$2\">" "<pin value=\"$3\" />" '</package>'; }
+
+# suite <roamd> <shell> [quiet] -> 0 iff every check holds under that shell
+suite() {
+  local sut="$1" sh="$2" quiet="${3:-}" p=0 x=0
+  local d; d=$(mktemp -d -p "$W") || exit 2
+  local lib="$d/lib.sh" root="$d/root" st="$d/state" fx="$d/fx" clog="$d/clog" all="$d/all" calls="$d/calls"
+  local live="$d/root/ce/10/shortcut_service" rec="$d/root/user/10/com.nowhere.chooser/files/nowhere-shortcuts"
+  local stg="$d/root/ce/10/.nowhere-shortcuts-late-stage" ldb="$d/root/user/10/com.android.launcher3/databases/launcher.db"
+  local LL="$d/root/ce/10/shortcut_service/launchers/com.android.launcher310.xml"
+  ok() { p=$((p+1)); [ -n "$quiet" ] || printf '  ok   [%s] %s\n' "$sh" "$1"; }
+  no() { x=$((x+1)); printf '  FAIL [%s] %s\n' "$sh" "$1"; }
+  # chk <id> <text> <cmd...>: the id is what a mutant names
+  chk() { local id="$1" t="$2"; shift 2; if "$@"; then ok "$id $t"; else no "$id $t"; fi; }
+  : > "$all"
+  local have=yes f
+  if ! extract "$sut" "$lib"; then
+    have=no
+    for f in L1 L1b L2 L3 L4 L5 L6 L7 L8 L9 L10; do no "$f not run: shortcut_late is not in the script"; done
+  fi
+
+  # run "<VAR=val ...>" [<pkg>]: one shortcut_late call for user 10 under $sh, with the logs fresh
+  run() {
+    local e="$1" pk="${2:-com.x.browser}"
+    : > "$clog"; : > "$calls"; rm -f "$fx/unloads"
+    # shellcheck disable=SC2086
+    env $e FX="$fx" STATE="$st" LOG="$clog" CALLS="$calls" LIVE="$live" SHORTCUT_CE_ROOT="$root/ce" \
+      SHORTCUT_USER_ROOT="$root/user" SEEDHOME_TOOL="$TOOL" "$sh" -c '. "$1"; shift; "$@"' x "$lib" shortcut_late 10 "$pk" \
+      </dev/null >/dev/null 2>&1
+    cat "$clog" >> "$all"
+  }
+  # reset: user 10 signed in, its apply ran; the record holds com.x.keep (placed at sign-in) and com.x.browser
+  # (waiting, with a bitmap and a saved row); the live launcher file holds com.x.keep's block and another user's.
+  reset() {
+    rm -rf "$root" "$st" "$fx"
+    mkdir -p "$live/packages" "$live/launchers" "$live/bitmaps" "$rec/packages" "$rec/launchers" "$rec/bitmaps/com.x.browser" \
+      "$st" "$fx" "${ldb%/*}"
+    : > "$st/.shortcutsapplied.10"
+    printf '%s\n' "$HDR" '<user locales="en-US" />' > "$rec/user.xml"
+    printf '%s\n' "$HDR" '<user locales="en-US" />' > "$live/shortcuts.xml"
+    browserxml @U@ > "$rec/packages/com.x.browser.xml"
+    printf 'PNG1010' > "$rec/bitmaps/com.x.browser/1010.png"
+    { printf '%s\n' "$HDR" '<launcher-pins package-name="com.android.launcher3" launcher-user="@U@">'
+      block com.x.keep @U@ k1; block com.x.browser @U@ s10bank; printf '%s\n' '</launcher-pins>'; } > "$rec/launchers/com.android.launcher3.xml"
+    { printf '%s\n' "$HDR" '<launcher-pins package-name="com.android.launcher3" launcher-user="10">'
+      block com.x.keep 10 k1; block com.x.foreign 100 f1; printf '%s\n' '</launcher-pins>'; } > "$LL"
+    printf '%s\n' com.x.browser com.x.later > "$rec/.waiting"
+    printf '%s\n' 'com.x.browser 1 6 0 0 2 1 1 68747470733a2f2f62616e6b' 'com.x.later 1 6 0 0 3 1 1 6c61746572' > "$rec/homerows"
+    : > "$ldb"
+  }
+  logs() { [ "$(grep -c 'shortcuts: late return for user 10: ' "$clog")" = 1 ] && grep -qF -- "$1" "$clog"; }
+  nolog() { [ ! -s "$clog" ]; }
+  n() { local c; c=$(grep -c -- "$1" "$calls" 2>/dev/null); echo "${c:-0}"; }
+  waiting() { grep -qxF com.x.browser "$rec/.waiting" 2>/dev/null; }
+  notwaiting() { [ -f "$rec/.waiting" ] && ! grep -qxF com.x.browser "$rec/.waiting" && grep -qxF com.x.later "$rec/.waiting"; }
+  lines() { [ "$(grep -c '^com.x.browser ' "$rec/homerows" 2>/dev/null)" = 1 ]; }
+  nolines() { [ -f "$rec/homerows" ] && ! grep -q '^com.x.browser ' "$rec/homerows" && grep -q '^com.x.later ' "$rec/homerows"; }
+  nblk() { local c; c=$(grep -c 'package-name="com.x.browser" package-user="10"' "$LL" 2>/dev/null); echo "${c:-0}"; }
+  placed() { [ "$(cat "$live/packages/com.x.browser.xml" 2>/dev/null)" = "$(browserxml 10)" ]; }
+  nothing() { [ ! -e "$live/packages/com.x.browser.xml" ] && [ ! -e "$live/bitmaps/com.x.browser" ] && [ "$(nblk)" = 0 ]; }
+  stopped() { [ "$(n '^am force-stop --user 10 com.android.launcher3$')" = 1 ]; }
+  nostop() { [ "$(n '^am ')" = 0 ]; }
+  nostage() { [ ! -e "$stg" ]; }
+  eqv() { [ "$1" = "$2" ]; }
+
+  if [ "$have" = yes ]; then
+    # L1 a waiting owner with lines
+    reset; run ""
+    chk L1a "the put ran once: put-shortcuts <launcher.db> <owner> <homerows>" eqv "$(n "^tool put-shortcuts $ldb com.x.browser $rec/homerows\$")$(n '^tool ')" 11
+    chk L1b1 "the put ran before any file was placed (rows first)" eqv "$(n '^tool-after-placement')" 0
+    chk L1c "the package file placed, converted to user 10" placed
+    chk L1d "the bitmap placed" cmp -s "$live/bitmaps/com.x.browser/1010.png" "$rec/bitmaps/com.x.browser/1010.png"
+    chk L1e "the owner's block inserted once, the other owners' blocks intact" \
+      eqv "$(nblk) $(grep -c 'com.x.keep" package-user="10"' "$LL") $(grep -c 'com.x.foreign" package-user="100"' "$LL") $(grep -c '^</launcher-pins>' "$LL")" "1 1 1 1"
+    chk L1f "three unloads" eqv "$(n '^cmd shortcut unload-user --user 10$')" 3
+    chk L1g "the launcher force-stopped once (the put inserted a row)" stopped
+    chk L1h "the owner is off .waiting, the other waiting owner kept" notwaiting
+    chk L1i "the owner's homerows line dropped, the other owner's kept" nolines
+    chk L1j "the -wal took launcher.db's owner and label" \
+      eqv "$(n "^chown 10057:10057 $ldb-wal\$")$(n "^chcon -h u:object_r:app_data_file:s0:c512,c768 $ldb-wal\$")" 11
+    chk L1k "placed: one log line with the counts" logs ': placed rows put=1 dup=0 occupied=0 0 ms (NWP-20261217-10)'
+    chk L1l "the record files stay 0600" eqv "$(find "$rec/.waiting" "$rec/homerows" -perm 600 | wc -l | tr -d ' ')" 2
+    chk L10 "L1: the stage dir is gone" nostage
+
+    # L1b no lines recorded for the owner
+    reset; printf '%s\n' 'com.x.later 1 6 0 0 3 1 1 6c61746572' > "$rec/homerows"; run ""
+    chk L1b "no lines: placed, no tool call, no force-stop" eqv "$(placed && echo y)$(n '^tool ')$(nostop && echo y)" y0y
+    chk L1b2 "no lines: the owner is off .waiting" notwaiting
+    chk L1b3 "no lines: placed, with zero counts" logs ': placed rows put=0 dup=0 occupied=0 '
+    chk L10 "L1b: the stage dir is gone" nostage
+
+    # L2 a package not waiting (its package file is in the record)
+    reset; printf '%s\n' com.x.later > "$rec/.waiting"; run ""
+    chk L2 "a package not waiting: no unload, no tool, no log line, nothing placed" \
+      eqv "$(n '^cmd ')$(n '^tool ')$(nolog && echo y)$(nothing && echo y)" 00yy
+    chk L10 "L2: the stage dir is gone" nostage
+
+    # L3 no applied marker (and a stale stage from an earlier attempt)
+    reset; rm -f "$st/.shortcutsapplied.10"; mkdir -p "$stg/.w"; run ""
+    chk L3 "no applied marker: no unload, no tool, no log line, nothing placed" \
+      eqv "$(n '^cmd ')$(n '^tool ')$(nolog && echo y)$(nothing && echo y)" 00yy
+    chk L10 "L3: the stage dir is gone" nostage
+
+    # L4 the live launcher file changes at unload 2
+    reset; run "RACE2=1"
+    chk L4 "the live file changed at unload 2: nothing placed" nothing
+    chk L4b "raced: the owner stays waiting with its lines" eqv "$(waiting && echo y)$(lines && echo y)" yy
+    chk L4c "raced: the launcher force-stopped (the put inserted)" stopped
+    chk L4d "raced: logged, two unloads" eqv "$(logs ': raced rows put=1 ' && echo y)$(n '^cmd shortcut unload-user')" y2
+    chk L10 "L4: the stage dir is gone" nostage
+
+    # L5 the first unload fails
+    reset; run "UNLOADFAIL=1"
+    chk L5 "unload 1 fails: nothing placed, no tool call, the owner waiting with its lines" \
+      eqv "$(nothing && echo y)$(n '^tool ')$(waiting && echo y)$(lines && echo y)" y0yy
+    chk L5b "unload-failed is logged" logs ': unload-failed rows put=0 '
+    chk L10 "L5: the stage dir is gone" nostage
+    # L5c the second unload fails after a put
+    reset; run "UNLOADFAIL=2"
+    chk L5c "unload 2 fails: nothing placed, waiting with its lines, launcher restarted" \
+      eqv "$(nothing && echo y)$(waiting && echo y)$(lines && echo y)$(stopped && echo y)" yyyy
+    chk L10 "L5c: the stage dir is gone" nostage
+
+    # L6 tool exit 2 (a tool that predates the mode), then exit 6 (a db error)
+    for f in 2:nomode 6:dbfail; do
+      reset; run "TOOLRC=${f%%:*}"
+      chk "L6" "tool exit ${f%%:*}: nothing placed" nothing
+      chk "L6b" "tool exit ${f%%:*}: no unload 2" eqv "$(n '^cmd shortcut unload-user')" 1
+      chk "L6c" "tool exit ${f%%:*}: the owner waiting, its lines kept" eqv "$(waiting && echo y)$(lines && echo y)" yy
+      chk "L6d" "tool exit ${f%%:*}: no force-stop" nostop
+      chk "L6e" "tool exit ${f%%:*}: logged ${f#*:}" logs ": ${f#*:} rows put=0 "
+      chk L10 "L6 exit ${f%%:*}: the stage dir is gone" nostage
+    done
+
+    # L7 the live launcher file already lists the owner
+    reset
+    { printf '%s\n' "$HDR" '<launcher-pins package-name="com.android.launcher3" launcher-user="10">'
+      block com.x.keep 10 k1; block com.x.browser 10 s10bank; printf '%s\n' '</launcher-pins>'; } > "$LL"
+    run ""
+    chk L7 "the live file lists the owner: one block, not two" eqv "$(nblk)" 1
+    chk L7b "the live file lists the owner: placed, off .waiting" eqv "$(placed && echo y)$(notwaiting && echo y)" yy
+    chk L10 "L7: the stage dir is gone" nostage
+
+    # L9 a stale reload drops the owner's block between unload 2 and unload 3
+    reset; run "DROP3=1"
+    chk L9 "the block gone after unload 3: raced" logs ': raced rows put=1 '
+    chk L9b "raced after placement: the owner waiting with its lines" eqv "$(waiting && echo y)$(lines && echo y)" yy
+    chk L9c "raced after placement: the launcher force-stopped" stopped
+    chk L10 "L9: the stage dir is gone" nostage
+
+    # L8 no log line, in any case above, names a package, a label, an id or a URL
+    chk L8 "no log line names a package, label, id or URL" \
+      eqv "$( [ -s "$all" ] && echo y)$(grep -cF -e 'com.x.' -e 'MyBankLabel' -e 's10bank' -e 'bank.example' -e '6c61746572' "$all")" y0
+  fi
+
+  # P1 the odrestore op: one call in the has-code branch, after keystore_register; none in the no-code branch
+  local arm nocode hascode a b
+  arm=$(awk '/^  odrestore\)$/{f=1;print;next} f&&/^  [a-z-]+\)$/{exit} f{print}' "$sut")
+  nocode=$(printf '%s\n' "$arm" | awk '/^    if \[ "\$_odcode" = no \]; then$/{f=1;next} f&&/^    else$/{exit} f{print}')
+  hascode=$(printf '%s\n' "$arm" | awk '/^    if \[ "\$_odcode" = no \]; then$/{f=1;next} f&&/^    else$/{g=1;next} g&&/^    fi$/{exit} g{print}')
+  a=$(printf '%s\n' "$hascode" | grep -n '^      keystore_register "\$pkg" "\$_odns"$' | head -n 1 | cut -d: -f1)
+  b=$(printf '%s\n' "$hascode" | grep -n '^      shortcut_late "\$uid" "\$pkg"' | head -n 1 | cut -d: -f1)
+  if [ -n "$nocode" ] && [ -n "$hascode" ] && [ "$(printf '%s\n' "$hascode" | grep -c 'shortcut_late ')" = 1 ] \
+    && [ "$(printf '%s\n' "$nocode" | grep -c 'shortcut_late')" = 0 ] && [ -n "$a" ] && [ -n "$b" ] && [ "$b" -gt "$a" ]; then
+    ok "P1 odrestore calls shortcut_late \"\$uid\" \"\$pkg\" once in the has-code branch, after keystore_register, never in the no-code branch"
+  else
+    no "P1 odrestore's shortcut_late call missing, repeated, misplaced or in the no-code branch"
+  fi
+
+  rm -rf "$d"
+  [ -n "$quiet" ] || printf '  [%s] (%d ok, %d failed)\n' "$sh" "$p" "$x"
+  [ "$x" = 0 ]
+}
+
+RC=0
+for s in $SHELLS; do
+  echo "== as committed [$s] =="
+  suite "$SUT" "$s" || RC=1
+done
+if [ "$MUTATE" = no ]; then echo; [ "$RC" = 0 ] && echo "suite passed" || echo "suite FAILED"; exit $RC; fi
+[ "$RC" = 0 ] || { echo; echo "suite already failing -- fix that before mutating"; exit $RC; }
+
+echo; echo "== mutations (each MUST be convicted under every shell, by the assertion its label names) =="
+MRC=0
+# mutant <label> <assertion id> <awk program>: the program rewrites roamd's text, with the anchors in ENVIRON. A
+# mutant that changes nothing is not evidence. Convicted only when the suite fails AND the named assertion is among
+# its failures, under each shell's own tag.
+mutant() {
+  local m sh out; m=$(mktemp -p "$W")
+  awk "$3" "$SUT" > "$m" 2>/dev/null
+  if [ ! -s "$m" ] || cmp -s "$m" "$SUT"; then
+    printf '  ⚠ NOT APPLIED  %s -- the transform changed nothing; NOT a conviction\n' "$1"; MRC=1; rm -f "$m"; return
+  fi
+  for sh in $SHELLS; do
+    out=$(suite "$m" "$sh" quiet 2>&1)
+    if [ $? = 0 ]; then printf '  ⚠ SURVIVED  %s [%s]\n' "$1" "$sh"; MRC=1
+    elif [ -z "$(printf '%s\n' "$out" | grep -F "FAIL [$sh] $2 ")" ]; then printf '  ⚠ NOT BY %s  %s [%s]\n' "$2" "$1" "$sh"; printf '%s\n' "$out" | sed 's/^/        /'; MRC=1
+    else printf '  convicted by %-4s %s [%s]\n' "$2" "$1" "$sh"; fi
+  done
+  rm -f "$m"
+}
+# Each anchor is an exact line of shortcut_late (or the odrestore op) and must be there exactly once.
+export A_WAIT='  grep -qxF -- "$_pkg" "$_rec/.waiting" 2>/dev/null || return 0'
+export A_RACED='    [ "$_bad" = 0 ] || { _cls=raced; break; }'
+export A_V3='    # VERIFY: UNLOAD 3 saves what the service holds; a good placement survives it.'
+export A_VSTART='    _cls=raced'
+export A_ROWS='    # ROWS FIRST: the owner'"'"'s saved home-screen rows, before any ShortcutService file is placed.'
+export A_U2='    # UNLOAD 2, then the checksums: a launcher file written since unload 1 places nothing.'
+export A_WNEW='    { awk -v p="$_pkg" '"'"'$0 != p'"'"' "$_rec/.waiting" > "$_rec/.waiting.new" && chmod 600 "$_rec/.waiting.new" \'
+export A_NOMODE='        2) _cls=nomode; break ;;'
+export A_STOP='  [ "$_stop" = yes ] && am force-stop --user "$_uid" com.android.launcher3 </dev/null >/dev/null 2>&1'
+export A_DECL='  local _rows=0; local _put=0; local _dup=0; local _occ=0; local _stop=no'
+export A_LOG='  echo "[roamd] shortcuts: late return for user $_uid: $_cls rows put=$_put dup=$_dup occupied=$_occ $(( $(_ms 2>/dev/null) - ${_t0:-0} )) ms (NWP-20261217-10)" >> "$LOG"'
+export A_NORM1='          && shortcut_xml "$_uid" "$_uid" "$_stg/.w/r" "$_stg/.w/l"; } 2>/dev/null || { _bad=1; continue; }'
+export A_NORM3='      shortcut_xml "$_uid" "$_uid" "$_stg/.w/r" "$_stg/.w/v" 2>/dev/null || continue'
+export A_NOCODE='      _odt5=$_odt4; _odt6=$_odt4; _odt7=$_odt4; _odt8=$_odt4; _odt11=$_odt4'
+for l in "$A_WAIT" "$A_RACED" "$A_V3" "$A_VSTART" "$A_ROWS" "$A_U2" "$A_WNEW" "$A_NOMODE" "$A_STOP" "$A_DECL" "$A_LOG" "$A_NORM1" "$A_NORM3" "$A_NOCODE"; do
+  [ "$(grep -cxF -- "$l" "$SUT")" = 1 ] || { echo "EXTRACTION FAILED: anchor line not unique in $SUT: $l" >&2; exit 2; }
+done
+mutant "M1 a package not waiting is placed (the .waiting guard removed)" L2 \
+  '$0 == ENVIRON["A_WAIT"] {next} {print}'
+mutant "M2 no checksum compare after unload 2" L4 \
+  '$0 == ENVIRON["A_RACED"] {print "    _bad=0"; next} {print}'
+mutant "M3 no third unload" L9 \
+  '$0 == ENVIRON["A_V3"] {print; getline; print "    if false; then _cls=unload-failed; break; fi"; next} {print}'
+mutant "M4 no verify after the third unload" L9 \
+  '$0 == ENVIRON["A_VSTART"] {print "    _cls=placed"; next} {print}'
+mutant "M5 placed before the put (the rows block moved after the placement)" L6 \
+  '$0 == ENVIRON["A_ROWS"] {h=1} $0 == ENVIRON["A_U2"] {h=0} h {b = b $0 "\n"; next} $0 == ENVIRON["A_V3"] {printf "%s", b} {print}'
+mutant "M6 the owner kept on .waiting after success" L1h \
+  '$0 == ENVIRON["A_WNEW"] {sub(/\$0 != p/, "1")} {print}'
+mutant "M7 the owner's lines dropped after a failed put" L6c \
+  '$0 == ENVIRON["A_NOMODE"] {print "        2) awk -v p=\"$_pkg\" '"'"'$1 != p'"'"' \"$_rec/homerows\" > \"$_rec/homerows.new\"; mv -f \"$_rec/homerows.new\" \"$_rec/homerows\"; _cls=nomode; break ;;"; next} {print}'
+mutant "M8 no force-stop after a put" L1g \
+  '$0 == ENVIRON["A_STOP"] {next} {print}'
+mutant "M9 no force-stop when a put was followed by a race" L4c \
+  '$0 == ENVIRON["A_RACED"] {print "    [ \"$_bad\" = 0 ] || { _cls=raced; _stop=no; break; }"; next} {print}'
+mutant "M10 force-stop with no rows" L1b \
+  '$0 == ENVIRON["A_DECL"] {print "  local _rows=0; local _put=0; local _dup=0; local _occ=0; local _stop=yes"; next} {print}'
+mutant "M11 the log line names the package" L8 \
+  '$0 == ENVIRON["A_LOG"] {sub(/late return for user \$_uid:/, "late return for user $_uid $_pkg:")} {print}'
+mutant "M12 the call in the no-code branch" P1 \
+  '$0 == ENVIRON["A_NOCODE"] {print; print "      shortcut_late \"$uid\" \"$pkg\""; next} {print}'
+mutant "M13 the live launcher file read raw, not normalized, before the duplicate check (RF-001)" L7 \
+  '$0 == ENVIRON["A_NORM1"] {print "          && cp \"$_stg/.w/r\" \"$_stg/.w/l\"; } 2>/dev/null || { _bad=1; continue; }"; next} {print}'
+mutant "M14 the placed launcher file read raw, not normalized, at the verify (RF-001)" L1k \
+  '$0 == ENVIRON["A_NORM3"] {print "      cp \"$_stg/.w/r\" \"$_stg/.w/v\" 2>/dev/null || continue"; next} {print}'
+echo; [ "$MRC" = 0 ] && echo "all mutations convicted" || echo "⚠ a mutation survived, did not apply, or was not convicted by its named assertion"
+exit $MRC

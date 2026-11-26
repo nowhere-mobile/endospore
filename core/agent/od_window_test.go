@@ -800,14 +800,14 @@ func TestOdWindowSessionBoundaryResetsArePinned(t *testing.T) {
 	}{
 		{"main.go", "handleLogout", 2, []string{
 			// the throwaway (either marker, NWP-20261017-04): the session ends at once
-			"clearLocalSession(dest)\nclearOfflineSession(dest)\nforgetUiderrorsFloor(dest)\nresetOdWindow()\npendingReapMu.Lock()\npendingSwitchUID = uid",
+			"clearLocalSession(dest)\nclearOfflineSession(dest)\nforgetUiderrorsFloor(dest)\nresetOdWindow()\npendingReapMu.Lock()\npendingSwitchGen++\npendingSwitchUID = uid",
 			// the landed seal: the session ends here, never on a failed logoff -- the reap is queued in the verdict's
 			// critical section (released from a defer, NWP-20261014-66), and both keep-signed-in arms return before this
 			"pendingReapUID = uid\nreturn false, false, sealPartial\n}()",
 			"return\n}\nforgetUiderrorsFloor(dest)\nresetOdWindow()\nif p := partial; p != \"\" {",
 		}},
 		{"main.go", "handleDelete", 1, []string{"})\nresetOdWindow()\nif uid != \"\" {"}},
-		{"main.go", "handleRollback", 1, []string{"forgetUiderrorsFloor(dest)\nresetOdWindow()\npendingReapMu.Lock()\npendingSwitchUID = uid"}},
+		{"main.go", "handleRollback", 1, []string{"forgetUiderrorsFloor(dest)\nresetOdWindow()\npendingReapMu.Lock()\npendingSwitchGen++\npendingSwitchUID = uid"}},
 		{"main.go", "handleRoamIn", 1, []string{"if name == \"\" || uid == \"\" {\nfmt.Fprint(conn, \"BLANK\\n\")\nreturn\n}\nresetOdWindow()\nif !storeConfigured() {"}},
 		{"main.go", "handleRoamInOffline", 1, []string{"if name == \"\" || uid == \"\" {\nfmt.Fprint(conn, \"BLANK\\n\")\nreturn\n}\nresetOdWindow()"}},
 	} {

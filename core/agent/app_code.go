@@ -333,23 +333,33 @@ func handleMaterializeApp(conn net.Conn, dest, pkg string, stream bool) {
 		// NWP-20261214-01: the APK set downloads HERE, before the op queues for the RW slot (app_prefetch.go), so the
 		// slot is held only for the app's skipped-data fetch and placing the set. The package's lock is held to the
 		// worker's reply, and the stage is removed on every reply (LIFO: before the lock is released).
-		// rwPriorityOp("materializeapp", "staged") stays false: the op still holds the slot for the data fetch, so
-		// it stays a bulk op that yields to queued priority ops (rw_priority.go).
+		// rwPriorityOp("materializeapp", "staged") stays false: the op still holds the slot to decrypt and place the
+		// app's data (and to fetch any chunk the stage lacks), so it stays a bulk op that yields to queued priority
+		// ops (rw_priority.go).
 		unlockPkg := lockAppPkg(pkg)
 		defer unlockPkg()
 		defer removeAppPrefetchStage(uid, pkg)
-		staged, reply := prefetchAppSet(dest, name, pass, uid, pkg, prog)
+		staged, reply := materializeAppSet(dest, name, pass, uid, pkg, prog)
 		if reply != "" {
 			return reply
 		}
+		// NWP-20261216-03: the SEALED chunks of the app's skipped data download here too (oddata_prefetch.go), into
+		// matapp/<uid>/.oddata/<pkg>; roamd's materializeapp hands that stage to fetch-oddata, which decrypts and places
+		// in the slot and fetches from the store only what the stage lacks. No key, no passphrase, no plaintext here.
+		odStaged, odReply := prefetchOdData(dest, name, uid, pkg)
+		if odReply != "" {
+			return odReply
+		}
 		kind := "" // the stage could not be made: the worker fetches the set, as before this slice
-		if staged {
-			// The fetch can take minutes. A sign-out and a new sign-in in that time must not hand this set to the
+		if staged || odStaged > 0 {
+			// The fetch can take minutes. A sign-out and a new sign-in in that time must not hand this stage to the
 			// new session's worker op: the op reads the session it runs in, not the one that asked.
 			if n, _, u := readRoamSession(dest); n != name || u != uid {
 				fmt.Fprint(os.Stderr, "[matapp] ERR-CANCELLED (session changed) (NWP-20261214-01)\n")
 				return "ERR-CANCELLED"
 			}
+		}
+		if staged {
 			kind = "staged" // roam.req line 6
 		}
 		// pkg rides the srcUnit slot (roam.req line 7).

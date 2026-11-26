@@ -12,6 +12,10 @@
 #     `[ -d ]` on a staging that exists, reads UNREACHABLE;
 #   - report <n>/LEFT when the staging survives the remove;
 #   - append to `_swept` exactly once on every path, and never print an entry name.
+# NWP-20261216-02: the sign-in's lane A restores into files/.appcode.stage beside the vault, so the category treats the
+# stage and .appcode as one staging (S cases): a left stage goes with .appcode absent and with both present, its packages
+# are counted, a live session keeps it, a symbolic link at it is UNREACHABLE and removes nothing, ABSENT needs a listing
+# that names neither, and a stage the rm leaves reads LEFT.
 # The marker check is sound only while BOOT-SWEEP is not in main.go's concurrentSafeCmd (it then holds sessionMu, as
 # ROAM-IN does); the last case pins that.
 #
@@ -95,6 +99,12 @@ mkstage(){   # mkstage <root>: manifest + two packages + a sibling of .appcode
   echo apk2 > "$1/files/.appcode/com.example.chat/base.apk"
   echo keep > "$1/files/other/f"
 }
+mkstg(){   # mkstg <root>: lane A's stage beside .appcode, a manifest + one package
+  mkdir -p "$1/files/.appcode.stage/com.example.mail" "$1/files/other"
+  echo "com.example.mail	1	1	x	base.apk" > "$1/files/.appcode.stage/manifest.tsv"
+  echo apk3 > "$1/files/.appcode.stage/com.example.mail/base.apk"
+  echo keep > "$1/files/other/f"
+}
 snap(){ ( cd "$1" && find files state elsewhere -print 2>/dev/null | sort && find files state elsewhere -type f -exec cksum {} + 2>/dev/null | sort ); }
 
 echo "== position =="
@@ -159,6 +169,30 @@ T=$(mktree); mkstage "$T"; S=$(runblk "$sh" "$T" RMFAIL=1)
 [ "$S" = " appcode0=2/LEFT" ] && ok "$tag a failing rm reports appcode0=2/LEFT" || no "$tag reported '$S'"
 [ -f "$T/files/.appcode/manifest.tsv" ] && ok "$tag the staging is intact" || no "$tag the staging changed"
 once "$S" && ok "$tag appears exactly once in _swept" || no "$tag _swept has '$S'"
+
+echo "== $tag S: lane A's stage beside .appcode (NWP-20261216-02) =="
+T=$(mktree); mkstg "$T"; S=$(runblk "$sh" "$T")
+[ "$S" = " appcode0=1" ] && ok "$tag S1 a left stage with no .appcode reads appcode0=1" || no "$tag S1 reported '$S', want ' appcode0=1'"
+[ ! -e "$T/files/.appcode.stage" ] && ok "$tag S1 the left stage is gone" || no "$tag S1 the left stage survived"
+[ -f "$T/files/other/f" ] && ok "$tag S1 a sibling in the files dir is untouched" || no "$tag S1 a sibling was removed"
+if grep -q -e com.example -e manifest -e base.apk "$T/log" "$T/stderr" 2>/dev/null; then no "$tag S1 an entry name was printed"
+else ok "$tag S1 no entry name in the log or stderr"; fi
+T=$(mktree); mkstage "$T"; mkstg "$T"; S=$(runblk "$sh" "$T")
+[ "$S" = " appcode0=3" ] && ok "$tag S2 .appcode and the stage: appcode0=3 (2 + 1)" || no "$tag S2 reported '$S', want ' appcode0=3'"
+[ ! -e "$T/files/.appcode" ] && [ ! -e "$T/files/.appcode.stage" ] && ok "$tag S2 both are gone" || no "$tag S2 one survived"
+once "$S" && ok "$tag S2 appears exactly once in _swept" || no "$tag S2 _swept has '$S'"
+T=$(mktree); mkstage "$T"; mkstg "$T"; echo 1234 > "$T/state/.roamsession"; B=$(snap "$T"); S=$(runblk "$sh" "$T"); A=$(snap "$T")
+[ "$S" = " appcode0=KEPT:session" ] && [ "$A" = "$B" ] && ok "$tag S3 a live session keeps the stage too, byte for byte" || no "$tag S3 reported '$S' or the tree changed"
+T=$(mktree); mkstage "$T"; mkdir -p "$T/elsewhere"; echo keep > "$T/elsewhere/sentinel"; ln -s "$T/elsewhere" "$T/files/.appcode.stage"
+B=$(snap "$T"); S=$(runblk "$sh" "$T"); A=$(snap "$T")
+[ "$S" = " appcode0=UNREACHABLE" ] && ok "$tag S4 a symbolic link at the stage: appcode0=UNREACHABLE" || no "$tag S4 reported '$S'"
+[ -f "$T/elsewhere/sentinel" ] && [ -L "$T/files/.appcode.stage" ] && [ "$A" = "$B" ] && ok "$tag S4 the link, its target and .appcode are left" || no "$tag S4 something was removed"
+T=$(mktree); mkdir -p "$T/files/.appcode.stage"; S=$(runblk "$sh" "$T" DENY_D="$T/files/.appcode.stage")
+[ "$S" = " appcode0=UNREACHABLE" ] && [ -d "$T/files/.appcode.stage" ] && ok "$tag S5 [ -d ] denied on a stage the listing names: UNREACHABLE, not ABSENT" || no "$tag S5 reported '$S'"
+T=$(mktree); mkstage "$T"; mkstg "$T"; B=$(snap "$T"); S=$(runblk "$sh" "$T" DENY_LS="$T/files/.appcode.stage"); A=$(snap "$T")
+[ "$S" = " appcode0=UNREACHABLE" ] && [ "$A" = "$B" ] && ok "$tag S6 a stage that cannot be counted: UNREACHABLE, nothing removed" || no "$tag S6 reported '$S' or the tree changed"
+T=$(mktree); mkstg "$T"; S=$(runblk "$sh" "$T" RMFAIL=1)
+[ "$S" = " appcode0=1/LEFT" ] && [ -f "$T/files/.appcode.stage/manifest.tsv" ] && ok "$tag S7 a stage the rm leaves: appcode0=1/LEFT" || no "$tag S7 reported '$S'"
 done
 
 if [ "$MUTATE" = yes ]; then
@@ -174,11 +208,18 @@ if [ "$MUTATE" = yes ]; then
     rm -rf "$m"
   }
   mutate "A1: the marker check is removed" roamd 's@^  elif \[ -s "\$STATE/.roamsession" \]; then$@  elif false; then@'
-  mutate "A2: the symlink check is removed" roamd 's@^  if \[ -L "\$_ac" \]; then$@  if false; then@'
+  mutate "A2: the symlink check is removed" roamd 's@^  if \[ -L "\$_ac" \] || \[ -L "\$_acstg" \]; then$@  if false; then@'
   mutate "A3: the absent branch reports ABSENT without listing the parent" roamd 's@^  elif _l=\$(ls -1A "\$_acp" 2>/dev/null); then$@  elif true; then@'
-  mutate "A4: the post-rm re-check is removed" roamd 's@^      if \[ -e "\$_ac" \]; then _swept=@      if false; then _swept=@'
+  mutate "A4: the post-rm re-check is removed" roamd 's@^      if \[ -e "\$_ac" \] || \[ -e "\$_acstg" \]; then _swept=@      if false; then _swept=@'
   mutate "A5: BOOT-SWEEP joins concurrentSafeCmd" main 's@^\tcase "POLL-REAP", "ACK-REAP",$@\tcase "POLL-REAP", "ACK-REAP", "BOOT-SWEEP",@'
-  mutate "A6: the .appcode membership check is dropped" roamd 's@^    case "\$(printf .%s\\n. "\$_l" | grep -cxF .appcode)" in$@    case 0 in@'
+  mutate "A6: the .appcode membership check is dropped" roamd 's@^    case "\$(printf .%s\\n. "\$_l" | grep -cxF -e .appcode -e .appcode.stage)" in$@    case 0 in@'
+  # NWP-20261216-02: the stage
+  mutate "S1/S2: the stage is not removed" roamd 's@^      rm -rf "\$_ac" "\$_acstg" 2>/dev/null$@      rm -rf "$_ac" 2>/dev/null@'
+  mutate "S1: a stage alone is not looked at" roamd 's@^  elif \[ -d "\$_ac" \] || \[ -d "\$_acstg" \]; then$@  elif [ -d "$_ac" ]; then@'
+  mutate "S4: the stage's symlink check is removed" roamd 's@^  if \[ -L "\$_ac" \] || \[ -L "\$_acstg" \]; then$@  if [ -L "$_ac" ]; then@'
+  mutate "S5: ABSENT ignores the stage in the listing" roamd 's@ grep -cxF -e .appcode -e .appcode.stage)" in$@ grep -cxF .appcode)" in@'
+  mutate "S6: an unreadable stage is removed blind" roamd 's@^    if \[ -n "\$_acu" \]; then$@    if false; then@'
+  mutate "S7: the post-rm re-check ignores the stage" roamd 's@^      if \[ -e "\$_ac" \] || \[ -e "\$_acstg" \]; then _swept=@      if [ -e "$_ac" ]; then _swept=@'
 fi
 
 echo

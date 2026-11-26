@@ -28,6 +28,7 @@ public class SettingsTabCases {
     static final String NOT_THROWAWAY  = "TTFTTTTT"; // standby, configuration, simLine
     static final String ALWAYS         = "TTTTTTTT"; // vpn, timeZone
     static final String THROWAWAY_ONLY = "FFTFFFFF"; // throwawayNote
+    static final String STORED_ONLINE  = "TFFFFFFF"; // calls (NWP-20261217-11): the RELAY-* verbs need a stored, online session
     static final String NEVER          = "FFFFFFFF";
 
     interface Rule {
@@ -75,6 +76,7 @@ public class SettingsTabCases {
         rule("helpSheet", SettingsRows::helpSheet, NOT_LOCAL, NOT_LOCAL);
         rule("delete", SettingsRows::delete, NOT_LOCAL, NEVER);
         rule("simLine", SettingsRows::simLine, NOT_THROWAWAY, NOT_THROWAWAY);
+        rule("calls", SettingsRows::calls, STORED_ONLINE, NEVER);
 
         net("net-none", false, false, false, NEVER);
         net("net-mobile", true, false, false, NOT_LOCAL);

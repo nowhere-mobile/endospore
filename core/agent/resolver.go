@@ -294,6 +294,12 @@ func refreshNet(force bool) {
 	}
 	adopted, usedFallback := dnsAdopt(addrs, keep, fallbackAddrs())
 	dnsServers = adopted
+	if len(addrs) == 0 { // NWP-20261217-18: the Wi-Fi recovery observer's counters, every event (wifi_recovery.go)
+		wifiRecResEmpty.Add(1)
+		if !usedFallback {
+			wifiRecResKept.Add(1)
+		}
+	}
 	// NWP-20261129-29: a kept list IS the current list, so the change-only egress line below cannot show a keep. The
 	// empty run says so itself, once at its start and once at its end. This runs before a good discovery zeroes
 	// dnsEmptySince, and outside the egress block because a fall can leave the list unchanged. "silent" is a state of
@@ -1611,6 +1617,7 @@ type dotBootstrap struct {
 // dotUnreachable logs the strict-mode failure -- at most once per host per dnsKeepMax, since on a network
 // that blocks 853 EVERY lookup fails and login.log does not need one line each -- and returns it typed.
 func dotUnreachable(host string, err error) error {
+	wifiRecResDot.Add(1) // NWP-20261217-18: every call, never only the rate-limited line below
 	dotMu.Lock()
 	if time.Since(dotLogAt[host]) > dnsKeepMax {
 		dotLogAt[host] = time.Now()

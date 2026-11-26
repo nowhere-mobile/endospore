@@ -117,6 +117,19 @@ const billRetagMax = 8
 // billRetagMax of them. It exists only beside an outstanding !bill-prev, and dropBillPrev clears both.
 const scopeBillMidKey = "!bill-mid"
 
+// scopeWauthKey records the profile's write authority W for the current credential (NWP-20261215-02,
+// docs/store-write-authorization.md §11.5): wauthRec in write_auth.go, Ref billRefPrefix and W in Wrapped. A
+// recovery reads it back (wauthOf), because the 12-word phrase does not give the old passphrase and so cannot
+// derive the old W. Every bare seal writes it, as it writes !bill. It records nothing an attacker does not
+// already have: whoever knew that passphrase can recompute W, and it sits inside the DK seal.
+//
+// The three twins below are RESERVED here and written by the deferred slice (the cross-session prior and the
+// /rebind retry by W): they are excluded by isScopeSuffix now, so no walker in this build takes one for a scope.
+const scopeWauthKey = "!wauth"
+const scopeWauthPrevKey = "!wauth-prev"   // the W twin of !bill-prev (deferred)
+const scopeWauthRetagKey = "!wauth-retag" // the W twin of !bill-retag (deferred)
+const scopeWauthMidKey = "!wauth-mid"     // the W twin of !bill-mid (deferred)
+
 // billRefPrefix makes the recorded ref UNRESOLVABLE, and that is the entire backward-compatibility
 // argument rather than a decoration.
 //
@@ -334,10 +347,11 @@ func roundCauseOK(c string) bool {
 }
 
 // isScopeSuffix separates real scopes from the reserved keys. Every walker that does store I/O or
-// re-points a head must consult it, or it will treat the billing records, the round record and the SSAID
-// record as scopes.
+// re-points a head must consult it, or it will treat the billing records, the write-authority records,
+// the round record and the SSAID record as scopes.
 func isScopeSuffix(k string) bool {
 	return k != scopeBillKey && k != scopeBillPrevKey && k != scopeBillRetagKey && k != scopeBillMidKey && k != scopeRoundKey &&
+		k != scopeWauthKey && k != scopeWauthPrevKey && k != scopeWauthRetagKey && k != scopeWauthMidKey &&
 		k != scopeSsaidKey
 }
 
@@ -475,6 +489,7 @@ func deriveScopeIndex(name, pass string, dk []byte) map[string]scopeRec {
 	// NWP-20260917-04: and the profile's own billing key, so a recovery can name the plan it moves off.
 	// Derived like everything else here and just as cheap -- profileRefV2 reuses the memoised deriveKey.
 	idx[scopeBillKey] = billKeyRec(name, pass)
+	idx[scopeWauthKey] = wauthRec(name, pass) // NWP-20261215-02: and its write authority, for the same reason
 	return idx
 }
 

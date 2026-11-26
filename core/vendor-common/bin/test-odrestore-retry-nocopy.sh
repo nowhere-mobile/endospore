@@ -149,6 +149,7 @@ sync_apply() { :; }
 vpn_preconsent_off() { :; }
 a11y_apply() { :; }
 autofill_apply() { :; }
+shortcut_late() { :; }   # NWP-20261217-10
 # stat: -c %u answers the planted owner; -c %i the real inode (rc 1 when sim/inode-fail exists)
 stat() {
   case "$2" in

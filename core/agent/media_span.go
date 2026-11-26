@@ -221,6 +221,14 @@ func writeMaterialized(target, root string, hdr *tar.Header, data []byte) error 
 // writeMaterializedVia is writeMaterialized with its last step passed in: finalize moves the finished temp to target.
 // The lander passes renameNoReplace (media_lander.go). A finalize error leaves no temp, through the deferred Remove.
 func writeMaterializedVia(target, root string, hdr *tar.Header, data []byte, finalize func(tmp, target string) error) error {
+	return writeMaterializedDirs(target, root, hdr, data, finalize, true)
+}
+
+// writeMaterializedDirs is writeMaterializedVia with a choice of directory creation. With mkdirs false it creates NO
+// directory, neither through mkdirOwnedBelow nor through MkdirAll: a missing parent fails CreateTemp and nothing is
+// written. The lander's write into an app's hold takes that (NWP-20261217-02, media_lander.go landerHoldTarget): the
+// hand-back can remove the hold at any time, and a directory made again after it would be an orphan nobody hands back.
+func writeMaterializedDirs(target, root string, hdr *tar.Header, data []byte, finalize func(tmp, target string) error, mkdirs bool) error {
 	dir := filepath.Dir(target)
 	if root != "" {
 		if err := noLinkBelow(root, dir); err != nil {
@@ -231,7 +239,9 @@ func writeMaterializedVia(target, root string, hdr *tar.Header, data []byte, fin
 	if err != nil {
 		return err
 	}
-	if appExt {
+	if !mkdirs {
+		// No directory: a parent the hand-back removed fails CreateTemp below, and the rel stays pending.
+	} else if appExt {
 		if err := mkdirOwnedBelow(pkgDir, dir, uid, gid); err != nil {
 			return err
 		}

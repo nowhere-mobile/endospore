@@ -67,6 +67,7 @@ the dial governs what a stranger at the gate sees, a property of the line — is
   (gate only), `GET-BINDINGS` lists a `RELAY-OFF <iccid>` line for each SIM whose switch is off, and the switch is
   removed with the SIM's line. A daemon from before the field reads an off line as damaged, so its SIM reads
   UNRESOLVED there, never the device owner's. Nothing reads the switch yet: the relay (call-relay.md §14, R4) will.
+  Owner mode's binding screen shows the switch, as *"Answer on my other phones"*, only for a SIM that already has a binding line (`NWP-20261216-07`).
   ⚠ SUPERSEDED TEXT, kept so the history reads: this bullet used to say *"inbound falls back to
   notify-content-free-and-wipe (nothing to deliver, so nothing is retained)"*. ✅ BUILT `NWP-20261001-01`/`-02`
   (device-unproven): the v2 wire now seals an unbound arrival to the device-owner inbox (`sealArrival` →
@@ -175,6 +176,25 @@ Applying the one principle across every device state:
 Rationale for the "different user" row: interrupting user B's private session with user A's call is both a
 privacy leak and the fragile cross-user-overlay case; treating the owner as absent (missed + sealed) is
 cleaner on both counts. Flippable to "shared-phone" semantics later if wanted; default is no.
+
+### Call relay by phone A's state — designed, not built (R4)
+
+The call relay (`docs/call-relay.md`) adds one more outcome to the matrix above: whether phone A, the
+phone holding the SIM, sends a ring to the owning profile's other phones. This table follows the matrix instead of
+adding a column to it. The decision is `call-relay.md` §8.2 (Q1). **Designed, not built (R4):** no build sends a
+relay. The flag `NOWHERE_CALL_RELAY` (call-relay.md §11, `NWP-20261217-16`) is off on every ring. Every "yes" also
+needs the SIM's gate switch and the profile's switch on (call-relay.md §6.2a). A relay changes nothing in the
+"Record goes to" column: phone A's record stays the record (call-relay.md §5.5).
+
+| Phone A's state (the matrix row) | Relay sent? |
+|---|---|
+| **At the gate** | **Yes** |
+| **Owner mode** (at the gate, behind the owner passphrase) | **Yes** |
+| **Cold-locked** (the resume screen in front) | **Yes** |
+| **Owner logged in** — the owning profile's own session, unlocked or warm-locked | **Yes**, but only after convergence slice 8 (call-relay.md §11) |
+| **Different user logged in** — another profile's session | **No**: that session keeps the behaviour in the matrix above |
+| **SIM bound to NO profile** — the device owner's line | **Never** |
+| A call inside the **emergency-callback window** (any state) | **Never**: it rings phone A only (call-relay.md §8.5) |
 
 ### The unbound row is the one with open questions (`NWP-20260822-02`) — answered 2026-09-01, below
 

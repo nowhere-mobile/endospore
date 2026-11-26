@@ -1,0 +1,3 @@
+192.168.1.1 dev wlan0 lladdr f0:9f:c2:5a:6b:01 router REACHABLE
+192.168.1.20 dev wlan0 lladdr 3c:22:fb:10:20:30 STALE
+10.64.12.1 dev rmnet_data1  FAILED

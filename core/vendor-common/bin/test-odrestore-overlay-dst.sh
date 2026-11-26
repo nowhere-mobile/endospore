@@ -158,6 +158,7 @@ sync_apply() { :; }
 vpn_preconsent_off() { :; }
 a11y_apply() { :; }
 autofill_apply() { :; }
+shortcut_late() { :; }   # NWP-20261217-10
 # _ref <path>: 0 when the kernel would refuse a write at <path> -- a listed overlay target or under one (the trailing
 # slash: files/ContentDownload2 is not under files/Content), or a path the case lists as refused.
 _ref() {

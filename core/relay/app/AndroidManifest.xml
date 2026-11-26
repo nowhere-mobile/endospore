@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- com.nowhere.relay (docs/call-relay.md 6.1; NWP-20261217-13): the call relay app, platform-signed like the chooser
+     and its own package, so libwebrtc stays out of the device-owner process. No sharedUserId. This slice holds phone
+     B's ring side only; it is in no image until a later slice adds its module and staging. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="com.nowhere.relay"
+    android:versionCode="1"
+    android:versionName="0.1">
+  <uses-sdk android:minSdkVersion="30" android:targetSdkVersion="34"/>
+  <!-- 6.1: phone A's downlink capture and uplink injection (granted by the platform signature), phone B's microphone,
+       the network, and the self-managed calls of 6.5. -->
+  <uses-permission android:name="android.permission.CALL_AUDIO_INTERCEPTION"/>
+  <uses-permission android:name="android.permission.RECORD_AUDIO"/>
+  <uses-permission android:name="android.permission.INTERNET"/>
+  <uses-permission android:name="android.permission.MANAGE_OWN_CALLS"/>
+  <!-- A self-managed call: its ring is a full-screen notification, and its service runs as a phone call. -->
+  <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+  <uses-permission android:name="android.permission.FOREGROUND_SERVICE_PHONE_CALL"/>
+  <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT"/>
+  <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+
+  <application android:allowBackup="false">
+    <!-- Bound only by Telecom: the permission guard is what keeps any other app from binding it. -->
+    <service android:name=".ring.RelayConnectionService"
+             android:exported="true"
+             android:permission="android.permission.BIND_TELECOM_CONNECTION_SERVICE"
+             android:foregroundServiceType="phoneCall">
+      <intent-filter>
+        <action android:name="android.telecom.ConnectionService"/>
+      </intent-filter>
+    </service>
+
+    <!-- The ring screen: opened only by the connection's own full-screen notification. Over a warm-locked keyguard
+         it shows and turns the screen on (6.5). -->
+    <activity android:name=".ring.RingActivity"
+              android:exported="false"
+              android:showWhenLocked="true"
+              android:turnScreenOn="true"
+              android:launchMode="singleTop"
+              android:excludeFromRecents="true"
+              android:theme="@android:style/Theme.DeviceDefault.NoActionBar"/>
+  </application>
+</manifest>

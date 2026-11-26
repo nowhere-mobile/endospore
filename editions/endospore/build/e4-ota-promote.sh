@@ -18,7 +18,7 @@
 #   --force        write even when target >= source (re-point / roll the general ring BACK to an older
 #                  staged build); normally refused as a no-op/downgrade
 #   --without-canary  NWP-20261202-12: promote a fleet device's version with no canary pass for it. Without it a
-#                  device that is not the canary (husky) is refused until editions/endospore/canary-pass/<version>
+#                  device that is not the canary (frankel since 2026-11-24) is refused until editions/endospore/canary-pass/<version>
 #                  records the canary's passed smoke test (canary-guard.sh). Chester's call only; the guard logs it.
 #
 # Ring -> marker ref: "stable" is the bare ota/<dev>/version (what every device reads by default); any other
@@ -151,7 +151,7 @@ if SRC="$(read_ring "$FROM")"; then :; else
   esac
 fi
 [ -n "$SRC" ] || { echo "refusing: the '$FROM' ring marker is empty/unparseable"; exit 2; }
-# NWP-20261202-12 (docs/product-decisions.md, 2026-11-04 h57 #2): a fleet device gets $SRC only after husky's smoke
+# NWP-20261202-12 (docs/product-decisions.md, 2026-11-04 h57 #2): a fleet device gets $SRC only after the canary's smoke
 # passed for it (editions/endospore/canary-pass/<version>, read from this checkout), or with --without-canary, logged.
 # Before the target read, the prompt and the ota-mark.
 sh "$(dirname "$0")/canary-guard.sh" "$DEV" "$SRC" ${WITHOUT_CANARY:+--without-canary} || exit 2

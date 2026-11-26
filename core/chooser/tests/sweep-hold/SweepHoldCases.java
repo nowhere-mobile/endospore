@@ -3,7 +3,8 @@ package com.nowhere.chooser;
 import java.util.Arrays;
 
 /** NWP-20261201-13: the Auto sweep's Pause and Stop. Runs SweepHold and LandingLine as they are, under plain javac; the
- *  first check needs a fresh JVM, which this class is. */
+ *  first check needs a fresh JVM, which this class is. NWP-20261217-24: with one argument it runs one daemon-copy
+ *  scenario instead, each in its own fresh JVM. */
 public final class SweepHoldCases {
     private static int fails;
 
@@ -166,7 +167,129 @@ public final class SweepHoldCases {
         freshHold();
     }
 
+    // ---- NWP-20261217-24 (h62 #5): the daemon's copy. Each scenario runs in its own JVM (the suite passes its name),
+    //      because seed acts once per process and arming lasts for the process. ----
+
+    private static final java.util.List<String> SENT = new java.util.ArrayList<>();
+
+    private static void record() { SweepHold.sink = SENT::add; }
+
+    private static String w(String word, long card) { return "SET-SWEEP-HOLD\n" + word + "\n" + card + "\n"; }
+
+    /** Armed by NONE: each change is one line, in order; no change sends nothing. */
+    private static void sendScenario() {
+        record();
+        ok(!SweepHold.armed(), "K0 a fresh JVM is not armed");
+        ok(!SweepHold.seed("NONE"), "K1 seed(NONE) applies no hold");
+        ok(SweepHold.armed(), "K1 seed(NONE) arms the sender");
+        eq(SENT.size(), 0, "K1 arming sends nothing");
+        SweepHold.pause(5L);
+        SweepHold.stop();
+        eq(SENT, java.util.Arrays.asList(w("paused", 5), w("stopped", 0)), "K3 pause then stop send exactly two lines in order");
+        SweepHold.clear();
+        eq(SENT.size(), 3, "K4 a by-hand clear of a stop sends one line");
+        eq(SENT.get(SENT.size() - 1), w("none", 0), "K4 a by-hand clear sends none");
+        SweepHold.clear();
+        eq(SENT.size(), 3, "K4 a clear with nothing held sends nothing");
+        SweepHold.takeResumed();
+        SweepHold.pause(6L);
+        SweepHold.pause(6L);
+        eq(SENT.size(), 4, "K5 a second pause while PAUSED sends nothing");
+        SweepHold.pause(8L);
+        eq(SENT.get(SENT.size() - 1), w("paused", 8), "K5 a pause with a new card sends the card a Resume continues");
+        eq(SweepHold.resume(), 8L, "K6 resume returns the card");
+        eq(SENT.get(SENT.size() - 1), w("none", 0), "K6 resume sends none");
+        int n = SENT.size();
+        SweepHold.resume();
+        eq(SENT.size(), n, "K6 a second resume sends nothing");
+        SweepHold.stop();
+        SweepHold.stop();
+        eq(SENT.size(), n + 1, "K7 a second stop sends nothing");
+        SweepHold.pause(9L);
+        eq(SENT.size(), n + 1, "K7 a pause from STOPPED sends nothing");
+        ok(!SweepHold.seed("HOLD paused 3"), "K8 a later seed in an armed process applies nothing");
+        eq(SweepHold.state(), SweepHold.State.STOPPED, "K8 a later seed leaves the state");
+    }
+
+    /** "HOLD paused 9" from NONE: PAUSED with card 9, and a Resume continues that card. Applies once. */
+    private static void seedPausedScenario() {
+        record();
+        ok(SweepHold.seed("HOLD paused 9"), "D1 seed(HOLD paused 9) applies from NONE");
+        eq(SweepHold.state(), SweepHold.State.PAUSED, "D1 the seed sets PAUSED");
+        ok(SweepHold.armed(), "D1 a HOLD reply arms the sender");
+        eq(SENT.size(), 0, "D1 a seed sends nothing");
+        eq(SweepHold.resume(), 9L, "D2 resume after the seed returns card 9");
+        eq(SweepHold.takeResumed(), 9L, "D2 takeResumed after resume returns 9");
+        eq(SENT, java.util.Arrays.asList(w("none", 0)), "D2 the resume sends none");
+        ok(!SweepHold.seed("HOLD stopped 4"), "D3 seed twice applies once");
+        eq(SweepHold.state(), SweepHold.State.NONE, "D3 seed twice applies once (state)");
+    }
+
+    /** "HOLD stopped 0" from NONE: STOPPED with no card. */
+    private static void seedStoppedScenario() {
+        record();
+        ok(SweepHold.seed("HOLD stopped 0"), "D4 seed(HOLD stopped 0) applies from NONE");
+        eq(SweepHold.state(), SweepHold.State.STOPPED, "D4 the seed sets STOPPED");
+        eq(SweepHold.resume(), 0L, "D4 resume leaves a seeded stop");
+        SweepHold.clear();
+        eq(SENT, java.util.Arrays.asList(w("none", 0)), "D4 a by-hand clear of a seeded stop sends none");
+    }
+
+    /** A local pause before the seed wins; the daemon then gets the local state. */
+    private static void seedAfterPauseScenario() {
+        record();
+        SweepHold.pause(4L);
+        eq(SENT.size(), 0, "D5 a pause before the arm is proven sends nothing");
+        ok(!SweepHold.seed("HOLD stopped 2"), "D5 seed after a local pause changes nothing");
+        eq(SweepHold.state(), SweepHold.State.PAUSED, "D5 seed after a local pause changes nothing (state)");
+        eq(SENT, java.util.Arrays.asList(w("paused", 4)), "D5 the arm sends the local pause the daemon does not have");
+        eq(SweepHold.resume(), 4L, "D5 the local card stays");
+    }
+
+    /** ERR, BLANK, null and malformed replies change nothing and arm nothing: a pause after them sends nothing. NONE then
+     *  arms the sender, and the next pause sends one line. */
+    private static void rejectScenario() {
+        record();
+        String[] bad = {"ERR", "BLANK", null, "", "HOLD x 1", "HOLD paused -2", "HOLD paused", "HOLD paused 9 9",
+                "HOLD paused 99999999999999999999", "HOLD paused +3", "NONE 1", "hold paused 3", "OK"};
+        for (String r : bad) {
+            String id = String.valueOf(r);
+            ok(!SweepHold.seed(r), "K2 seed(" + id + ") applies nothing");
+            eq(SweepHold.state(), SweepHold.State.NONE, "K2 seed(" + id + ") changes nothing");
+            ok(!SweepHold.armed(), "K2 seed(" + id + ") arms nothing");
+            SweepHold.pause(1L);
+            eq(SENT.size(), 0, "K2 after seed(" + id + ") a pause sends nothing");
+            SweepHold.clear();
+            SweepHold.takeResumed();
+        }
+        ok(!SweepHold.seed("NONE"), "K9 seed(NONE) applies no hold");
+        SweepHold.pause(2L);
+        eq(SENT, java.util.Arrays.asList(w("paused", 2)), "K9 after seed(NONE) the next pause sends one line");
+        SweepHold.clear();
+        ok(!SweepHold.seed("HOLD paused 7"), "K9 NONE used up the seed");
+        eq(SweepHold.state(), SweepHold.State.NONE, "K9 NONE used up the seed (state)");
+    }
+
     public static void main(String[] a) {
+        if (a.length == 1) {
+            switch (a[0]) {
+                case "send": sendScenario(); break;
+                case "seed-paused": seedPausedScenario(); break;
+                case "seed-stopped": seedStoppedScenario(); break;
+                case "seed-after-pause": seedAfterPauseScenario(); break;
+                case "reject": rejectScenario(); break;
+                default: System.out.println("FAIL unknown scenario " + a[0]); fails++;
+            }
+            System.out.println(fails == 0 ? "all cases passed (" + a[0] + ")" : fails + " case(s) failed (" + a[0] + ")");
+            System.exit(fails == 0 ? 0 : 1);
+        }
+        // ---- the wire line ----
+        eq(SweepHold.wire(SweepHold.State.PAUSED, 9L), "SET-SWEEP-HOLD\npaused\n9\n", "V1 wire PAUSED");
+        eq(SweepHold.wire(SweepHold.State.STOPPED, 0L), "SET-SWEEP-HOLD\nstopped\n0\n", "V1 wire STOPPED");
+        eq(SweepHold.wire(SweepHold.State.NONE, 0L), "SET-SWEEP-HOLD\nnone\n0\n", "V1 wire NONE");
+        // An unarmed process sends nothing, whatever changes (an older daemon).
+        record();
+
         // ---- SweepHold ----
         eq(SweepHold.state(), SweepHold.State.NONE, "T1 a fresh JVM is NONE");
         ok(!SweepHold.held(), "T1 a fresh JVM is not held");
@@ -311,6 +434,8 @@ public final class SweepHoldCases {
         eq(LandingLine.headline(5, 5), "All 5 apps are back", "W3 only every app landed says All");
         ok(!LandingLine.heldLine(true, false, 4, 5).contains("All"), "W3 a paused card with an app left does not say All");
         ok(!LandingLine.heldLine(false, true, 4, 5).contains("All"), "W3 a stopped card with an app left does not say All");
+
+        eq(SENT.size(), 0, "V2 an unarmed process sent nothing through every change above");
 
         System.out.println(fails == 0 ? "all cases passed" : fails + " case(s) failed");
         System.exit(fails == 0 ? 0 : 1);

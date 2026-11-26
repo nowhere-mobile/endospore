@@ -309,7 +309,7 @@ d/z"
       body="$(printf "%s='%s'\n" op odrestore srcunit "$PKG" RES "$C/res" ACCT_AUTH_PKG com.example.authenticator)"$'\n'
       body="$body$(printf '%s\n' 'USERDIR="$ROOT/data/user/$uid"' "$ODH" "$PKGOK")"$'\n'
       for t in am pidof pkg_live_pids grant_perms_for keystore_register wait_acct_authenticator acct_reload sync_apply \
-               a11y_apply autofill_apply vpn_preconsent_off od_unblock_app od_pending_clear od_block_installed od_park_var; do
+               a11y_apply autofill_apply shortcut_late vpn_preconsent_off od_unblock_app od_pending_clear od_block_installed od_park_var; do
         body="$body$t() { :; }"$'\n'
       done
       body="$body"'od_fetch_data() { return 0; }; od_listed() { return 1; }; od_block_app() { return 0; }; od_shipped_prep() { return 0; }

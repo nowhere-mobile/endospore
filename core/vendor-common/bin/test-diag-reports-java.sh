@@ -23,7 +23,7 @@
 #      it with the job's stop flag and onStopJob sets that flag; sendScheduled sends one REPORT-ISSUE with
 #      ProfileActivity.reportStatus and the run's keys, no note, no preview, no ticket row, no loop.
 #   S4 the manifest declares .DiagReportJob with BIND_JOB_SERVICE, not exported.
-#   S5 sweepAuto's first statement is `try { DiagReportJob.arm(this); }`.
+#   S5 sweepAuto's first statement is `try { DiagReportJob.arm(this); }`, after only NWP-20261216-05's SWEEP-PASS send.
 #   S6 schedule() is one periodic 1 h job, NETWORK_TYPE_ANY, not persisted, and returns its record code.
 #   NWP-20261202-08, the scheduled sender's run record (RUNS_FILE, carried in a report as diag_job):
 #   D8 record keeps the newest 16 lines, skips an unparsable one, never throws; jobStatus ages in minutes (capped,
@@ -202,9 +202,9 @@ $send")
   verdict S4 "$out" || bad=1
 
   out=$(perl -0777 -ne '
-    if (/\A    private void sweepAuto\(boolean byHand\) \{\n\s*try \{ DiagReportJob\.arm\(this\); \}\n\s*catch \(Throwable t\) \{ android\.util\.Log\.w\([^\n]*\); \}\n/) {
+    if (/\A    private void sweepAuto\(boolean byHand\) \{\n(?:\s*try \{ DaemonSocket\.roundTrip\("SWEEP-PASS\\n", \d+\); \} catch \(Throwable \w+\) \{ \}\s*\n)?\s*try \{ DiagReportJob\.arm\(this\); \}\n\s*catch \(Throwable t\) \{ android\.util\.Log\.w\([^\n]*\); \}\n/) {
       print "ok S5 sweepAuto arms the diagnostic reports first\n";
-    } else { print "FAIL S5 the first statement of sweepAuto is not `try { DiagReportJob.arm(this); }` with a logging catch\n"; }
+    } else { print "FAIL S5 the first statement of sweepAuto (after the SWEEP-PASS send) is not `try { DiagReportJob.arm(this); }` with a logging catch\n"; }
   ' <<<"$sweep")
   verdict S5 "$out" || bad=1
 

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # test-landing-line-java.sh [--mutate] -- NWP-20261122-15, NWP-20261126-05, NWP-20261130-09,
-# NWP-20261201-32, NWP-20261203-28: the sign-in's Auto sweep shows ONE dismissible checklist card, once per sign-in, when it has apps to fetch, and it lists Play services.
+# NWP-20261201-32, NWP-20261203-28, NWP-20261216-12: the sign-in's Auto sweep shows ONE dismissible checklist card, once per sign-in, when it has apps to fetch, and it lists Play services.
 #
 # WHY. The switch-landing sweep materialises quietly, so a sign-in with 40 Auto apps pending landed on an empty-looking
 # home for most of an hour with only a shade notification. DECIDED 2026-11-01 (h50 #5, docs/product-decisions.md
@@ -69,6 +69,9 @@
 # "+<n> more"; its click only finishes the card and names no SweepHold, tap*, broadcast, service or activity start.
 # (P22, NWP-20261208-31) no string literal in the comment-stripped LandingLine.java equals "Welcome back" or starts
 # with "Welcome": the card never greets, and the switch overlay owns the phrase.
+# (P23, NWP-20261216-12) every construction of the "+<n> more" row calls setDefaultFocusHighlightEnabled(false) once
+# before card.addView(moreRow), and nothing turns it on; (P24) the row is never made non-focusable, so a keyboard and
+# TalkBack still reach it (its click listener is P10's). M94-M96 name the pin that must fail, and the helper checks it.
 # The merger's full javac / `m NowhereChooser` covers UnarchiveService, LandingNoticeActivity and ProfileActivity.
 #
 # What this does NOT prove: the card on a handset in both looks (sign-ins with 2 and with 12 Auto apps pending: the
@@ -435,6 +438,25 @@ else:
     if 'moreRow.setText(LandingLine.more(' not in la:
         bad.append('(P10) the more row does not show LandingLine.more')
 
+    # P23 (NWP-20261216-12) every construction of the "+<n> more" row turns off its default focus highlight before the
+    # row joins the card: the card opens outside touch mode, so the first focusable view drew a gray band until the
+    # first app landed. P24: the row stays focusable for a keyboard and TalkBack (its click listener is P10's).
+    hl = 'moreRow.setDefaultFocusHighlightEnabled(false);'
+    built = [m.start() for m in re.finditer(r'moreRow\s*=\s*new TextView\(', la)]
+    if not built:
+        bad.append('(P23) the card never builds the more row')
+    for at in built:
+        add = la.find('card.addView(moreRow);', at)
+        nxt = la.find('moreRow = new TextView(', at + 1)
+        end = add if add >= 0 else len(la)
+        if nxt >= 0: end = min(end, nxt)
+        if la[at:end].count(hl) != 1 or add < 0:
+            bad.append('(P23) a more row is not given %s once, before card.addView(moreRow);' % hl)
+    if re.search(r'moreRow\.setDefaultFocusHighlightEnabled\((?!false\))', la):
+        bad.append('(P23) the more row turns its default focus highlight on')
+    if re.search(r'moreRow\.setFocusable\(\s*(false|View\.NOT_FOCUSABLE)\s*\)', la):
+        bad.append('(P24) the more row is made non-focusable')
+
 # P11 ProfileActivity honours the extra once, from the first menu and from onNewIntent
 if not os.path.isfile(pa_path):
     bad.append('(P11) ProfileActivity.java is missing')
@@ -658,8 +680,8 @@ if os.path.isfile(la_path):
                                % call21)
 
 for b in bad: print('PIN FAILED: ' + b)
-if not bad: print('ok P1-P22 the LANDING flag, the sweepAuto block, the stamp, the manifest entry, the per-app broadcast, '
-                  'the card, the Your apps hook, the Play services row, the kept row names, the outside tap, the installing state, the Got it at every size and a title that does not greet')
+if not bad: print('ok P1-P24 the LANDING flag, the sweepAuto block, the stamp, the manifest entry, the per-app broadcast, '
+                  'the card, the Your apps hook, the Play services row, the kept row names, the outside tap, the installing state, the Got it at every size and a title that does not greet, and a more row with no focus band')
 sys.exit(1 if bad else 0)
 PY
 }
@@ -682,8 +704,9 @@ echo "test-landing-line-java: cases and pins pass"
 [ "$MUTATE" -eq 1 ] || exit 0
 
 fails=0
-mutant() { # mutant <name> <which: ll|us|mf|la|pa> <python-regex> <replacement>
-  local name=$1 which=$2 pat=$3 rep=$4 d src orig mll mus mmf mla mpa rc=0
+mutant() { # mutant <name> <which: ll|us|mf|la|pa> <python-regex> <replacement> [<pin tag, e.g. P23>]
+  # With a tag, the mutant counts as convicted only when that pin is the one that fails.
+  local name=$1 which=$2 pat=$3 rep=$4 tag=${5:-} d src orig mll mus mmf mla mpa rc=0 pout
   d=$(mktemp -d -p "$W") || return 1
   mll="$d/LandingLine.java"; mus="$d/UnarchiveService.java"; mmf="$d/AndroidManifest.xml"
   mla="$d/LandingNoticeActivity.java"; mpa="$d/ProfileActivity.java"
@@ -706,6 +729,13 @@ PY
     echo "  $name: ⚠ NOT APPLIED"; fails=$((fails + 1)); rm -rf "$d"; return
   fi
   suite "$mll" "$mus" "$mmf" "$mla" "$mpa" quiet; rc=$?
+  if [ "$rc" -eq 1 ] && [ -n "$tag" ]; then
+    pout=$(pins "$mus" "$mmf" "$mla" "$mpa" "$mll" 2>&1)
+    case "$pout" in
+      *"PIN FAILED: ($tag)"*) ;;
+      *) echo "  $name: ⚠ FAILED, BUT NOT ON ($tag)"; fails=$((fails + 1)); rm -rf "$d"; return ;;
+    esac
+  fi
   if [ "$rc" -eq 1 ]; then echo "  $name: convicted"
   elif [ "$rc" -eq 0 ]; then echo "  $name: ⚠ SURVIVED"; fails=$((fails + 1))
   else echo "  $name: ⚠ DID NOT COMPILE/EXTRACT"; fails=$((fails + 1)); fi
@@ -810,5 +840,9 @@ mutant "M90 the from-5 Got it is below Pause and Stop (P21)" la '(card\.addView\
 mutant "M91 Got it is not filled with the accent (P21)" la 'fill\.setColor\(look\.accent\);' 'fill.setColor(look.bg);'
 mutant "M92 TITLE back to \"Welcome back\" (C13, P22)" ll 'static final String TITLE = "Your apps are coming back";' 'static final String TITLE = "Welcome back";'
 mutant "M93 TITLE with a trailing period (C13)" ll 'static final String TITLE = "Your apps are coming back";' 'static final String TITLE = "Your apps are coming back.";'
+# NWP-20261216-12. Each names the assertion that convicts it, and the helper checks that pin is the one that fails.
+mutant "M94 the more row's focus highlight call removed (P23)" la '\n[^\n]*moreRow\.setDefaultFocusHighlightEnabled\(false\);' '' P23
+mutant "M95 the more row made non-focusable (P24)" la '(\n([ \t]*)moreRow\.setDefaultFocusHighlightEnabled\(false\);)' '\1\n\2moreRow.setFocusable(false);' P24
+mutant "M96 the more row's focus highlight call passes true (P23)" la 'moreRow\.setDefaultFocusHighlightEnabled\(false\)' 'moreRow.setDefaultFocusHighlightEnabled(true)' P23
 if [ "$fails" -ne 0 ]; then echo "test-landing-line-java: FAIL -- $fails mutant(s) not convicted"; exit 1; fi
 echo "test-landing-line-java: all mutants convicted"

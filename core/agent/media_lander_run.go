@@ -168,9 +168,13 @@ func (l *bgLander) onSettled(rel string, landedHere bool) {
 	})
 }
 
-// onWritten lists a landed path. commit calls it under mu, so it takes no lock.
+// onWritten lists a landed path. commit calls it under mu, so it takes no lock. A rel in an app's hold is not listed
+// (NWP-20261217-02): it is that app's private data, and the hand-back moves it, so no path to it is right for the scan.
 func (l *bgLander) onWritten(rel string) {
 	if strings.ContainsAny(rel, "\n\r") { // the list is one path per line
+		return
+	}
+	if landerHeldRel(rel) {
 		return
 	}
 	p := filepath.Join(l.dest, filepath.FromSlash(rel))
@@ -280,7 +284,8 @@ func startBgLander(base, scope, pass, mediaDir, stateDir string, mounts []mediaM
 	if err := recovered(func() { key, _, ok = bgResolveKey(base, scope, pass) }); err != nil || !ok {
 		return refuse("store")
 	}
-	m, load := classifyManifestLoad(base, key, rosterManifest(base, rh)) // NWP-20261119-33: a vault head names its manifest
+	mh := rosterManifest(base, rh)
+	m, load := classifyManifestLoad(base, key, mh) // NWP-20261119-33: a vault head names its manifest
 	if load != mlOK {
 		return refuse("manifest")
 	}
@@ -293,7 +298,9 @@ func startBgLander(base, scope, pass, mediaDir, stateDir string, mounts []mediaM
 		prog = &mediaServer{progPath: filepath.Join(stateDir, mediaProgressFile)}
 	}
 	l := newBgLander(stateDir, mediaDir, unders, m, prog)
-	in := l.wire(landerInput{base: base, key: key, dk: key, ref: ref, dest: mediaDir, unders: unders})
+	// all is the rule the restore recorded in the marker, never NOWHERE_MEDIA_AFTER_GATE_ALL (NWP-20261217-01).
+	in := l.wire(landerInput{base: base, key: key, dk: key, ref: ref, dest: mediaDir, unders: unders,
+		cacheDir: stateDir, manifest: mh, all: aftergateAll(ref)}) // NWP-20261217-25: roamd exports this same dir as the seal's NOWHERE_BLOBCACHE
 	goSafe("media lander", func() {
 		defer close(l.done)
 		defer l.finish()

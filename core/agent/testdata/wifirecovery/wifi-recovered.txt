@@ -1,0 +1,17 @@
+Wi-Fi is enabled
+Verbose logging is on
+Stay-awake conditions: 0
+WifiSettingsConfigStore user switch log (Nowhere synthetic):
+  2026-11-23 01:12:56.004 Handling user switch for 0
+  2026-11-23 01:20:04.511 Handling user switch for 11
+  2026-11-23 01:20:04.530 WIFI_DISABLED
+  2026-11-23 01:20:05.240 WIFI_ENABLED
+  2026-11-23 01:27:58.120 Handling user switch for 0
+  2026-11-23 01:27:58.140 setting wifi state to: 0
+  2026-11-23 01:27:58.150 WIFI_DISABLED
+  2026-11-23 01:27:58.830 WIFI_ENABLED
+end of user switch log
+WifiConfigManager configured networks (Nowhere synthetic):
+  networkId=3 SSID="Kestrel-Home-5G" BSSID=f0:9f:c2:5a:6b:7c randomizedMac=da:a1:19:3e:44:01 ip=192.168.1.37 creator=com.example.private.wifitool user=11 lastConnected=2026-11-23 01:28:03.402 allowAutojoin=true
+  networkId=5 SSID="Corner-Cafe-Guest" BSSID=0a:1b:2c:3d:4e:5f randomizedMac=da:a1:19:3e:44:02 ip=10.20.30.40 creator=com.example.private.wifitool user=0 lastConnected=2026-11-20 09:00:00.000 allowAutojoin=true
+end of configured networks

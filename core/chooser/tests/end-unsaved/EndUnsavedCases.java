@@ -498,6 +498,64 @@ public final class EndUnsavedCases {
         check("H6 held: a saved scope is not a refusal", Lifted.lastSaveHeldText("refused", "SCOPE vault ok 0", at) == null,
                 Lifted.lastSaveHeldText("refused", "SCOPE vault ok 0", at));
 
+        // ---- NWP-20261217-07 (h51 #2): a save refused because the stored head names a deferred piece the store does
+        // not hold (deferred-missing), or one the store could not answer for (deferred-unchecked). Both are RETRY.
+        final String missingDraft = "Some of this profile's files are missing from your store. "
+                + "Run the restore again from your export folder to bring them back.";
+        final String uncheckedLine = "nowhere couldn't check that all of this profile's files are in your store, "
+                + "so it didn't save over your stored copy.";
+        final String missingDialog = "Couldn't save this session. " + missingDraft + " You're still signed in.";
+        final String uncheckedDialog = "Couldn't save this session — " + uncheckedLine
+                + " You're still signed in. Signing out again may work.";
+        final String retryMissingMedia = "REFUSED RETRY 1728551000\nSCOPE media refused:deferred-missing 0\nSAVED 0\n";
+        final String retryMissingVault = "REFUSED RETRY 1728551000\nSCOPE vault refused:deferred-missing 0\nSAVED 0\n";
+        final String retryUnchecked = "REFUSED RETRY 1728551000\nSCOPE media refused:deferred-unchecked 0\nSAVED 0\n";
+        final String retryBoth = "REFUSED RETRY 1728551000\nSCOPE vault refused:deferred-unchecked 0\n"
+                + "SCOPE media refused:deferred-missing 0\nSAVED 0\n";
+        final String retryBothRev = "REFUSED RETRY 1728551000\nSCOPE media refused:deferred-missing 0\n"
+                + "SCOPE vault refused:deferred-unchecked 0\nSAVED 0\n";
+        String d1 = lfm("REFUSED", retryMissingMedia);
+        check("D1 deferred-missing: the dialog is the decided draft", missingDialog.equals(d1), d1);
+        check("D1 deferred-missing: holds the draft verbatim", d1.contains(missingDraft), d1);
+        check("D1 deferred-missing: says still signed in", d1.contains("You're still signed in"), d1);
+        check("D1 deferred-missing: not the race sentence", !d1.contains("changed while the save was running"), d1);
+        check("D1 deferred-missing: never says intact", !d1.contains("intact"), d1);
+        check("D1 deferred-missing: names no other device", !d1.contains("another") && !d1.contains("other phone"), d1);
+        check("D1 deferred-missing: offers no discard", !d1.contains("without saving"), d1);
+        String d2 = lfm("REFUSED", retryMissingVault);
+        check("D2 deferred-missing on vault: the same dialog", missingDialog.equals(d2), d2);
+        check("D2 deferred-missing on vault: not the race sentence nor intact",
+                !d2.contains("changed while the save was running") && !d2.contains("intact"), d2);
+        String d3 = lfm("REFUSED", retryUnchecked);
+        check("D3 deferred-unchecked: its own dialog", uncheckedDialog.equals(d3), d3);
+        check("D3 deferred-unchecked: not the missing draft", !d3.contains(missingDraft) && !d3.contains("missing"), d3);
+        check("D3 deferred-unchecked: not the race sentence nor intact",
+                !d3.contains("changed while the save was running") && !d3.contains("intact"), d3);
+        String d4 = lfm("REFUSED", retryBoth), d4r = lfm("REFUSED", retryBothRev);
+        check("D4 both named: the missing draft wins", missingDialog.equals(d4), d4);
+        check("D4 both named, other order: the missing draft wins", missingDialog.equals(d4r), d4r);
+        String d5 = Lifted.lastSaveHeldText("refused", "SCOPE media refused:deferred-missing 0", at);
+        check("D5 held: deferred-missing gives the draft verbatim", missingDraft.equals(d5), d5);
+        String d5u = Lifted.lastSaveHeldText("refused", "SCOPE vault refused:deferred-unchecked 0", at);
+        check("D5 held: deferred-unchecked gives its own sentence", uncheckedLine.equals(d5u), d5u);
+        String d5b = Lifted.lastSaveHeldText("refused",
+                "SCOPE vault refused:deferred-missing 0\nSCOPE media refused:deferred-missing 0", at);
+        check("D5 held: two scopes say the draft once", missingDraft.equals(d5b), d5b);
+        String d5f = Lifted.refusalCause("REFUSED FINAL 1\nSCOPE de refused:shrink 0\nSCOPE media refused:deferred-missing 0\n"
+                + "SCOPE vault refused:deferred-missing 0\n", at);
+        check("D5 final cause beside the draft, said once", d5f.contains("is missing data that your stored copy has")
+                && d5f.indexOf(missingDraft) >= 0 && d5f.indexOf(missingDraft) == d5f.lastIndexOf(missingDraft), d5f);
+        for (String g : new String[]{"deferred-missing", "deferred-unchecked"}) {
+            check("D6 guardFinal: " + g + " is RETRY", !Lifted.guardFinal(g), g);
+        }
+        for (String r : new String[]{retryMissingMedia, retryMissingVault, retryUnchecked, retryBoth}) {
+            check("D6 no END offer: " + r.split("\n")[1], !Lifted.offerEndUnsaved("REFUSED", r), r);
+            check("D6 no discard exit: " + r.split("\n")[1], "".equals(Lifted.failedDialogExit("REFUSED", r)),
+                    Lifted.failedDialogExit("REFUSED", r));
+        }
+        String d7 = lfm("REFUSED", RETRY_STALE);
+        check("D7 control: a stale RETRY keeps the old text byte for byte", OLD_REFUSED.equals(d7), d7);
+
         System.out.println(runs + " checks, " + fails + " failed");
         if (fails > 0) System.exit(1);
     }

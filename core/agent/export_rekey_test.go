@@ -695,7 +695,7 @@ func TestRotationRetiresTheOldExportOnlyAfterItCommits(t *testing.T) {
 		}
 		last := all[len(all)-1]
 		expectMarks(t, "the old export's mark", last, expireNow, docs, b)
-		if last.Profile != profileRefV2(name, newpass) || strings.Join(last.Prior, ",") != profileRefV2(name, oldpass) {
+		if last.Profile != profileRefV2(name, newpass) || strings.Join(last.Prior, ",") != profileRefV2(name, oldpass)+","+writeAuth(name, oldpass) { // NWP-20261215-02: with its W
 			t.Fatal("the old export's lease is not made as the new profile naming the old one as prior")
 		}
 		for _, r := range all[:len(all)-1] {

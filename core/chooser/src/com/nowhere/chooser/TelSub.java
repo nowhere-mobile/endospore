@@ -34,11 +34,19 @@ final class TelSub {
     }
 
     /** The tag in an SMS row's f[6] or an MMS row's f[3], at exactly that position (the agent's rowTag), else null. An
-     *  older row has no slot, and a call row keeps its tag in its body slot and is never filed under a subscription. */
+     *  older row has no slot, and a call row keeps its tag in its body slot: callTag reads it (NWP-20261216-10). */
     static String rowTag(String[] f) {
         int slot = "sms".equals(f[0]) ? 6 : "mms".equals(f[0]) ? 3 : -1;
         if (slot < 0 || f.length <= slot || !f[slot].startsWith("sim:")) return null;
         String t = f[slot].substring(4);
+        return isSimTag(t) ? t : null;
+    }
+
+    /** The tag of a call row, else null: f[5] is "-" (untagged) or "-&lt;tag&gt;" (the agent's serializeTelIngest),
+     *  so the tag is what follows exactly one leading '-', when that passes isSimTag (NWP-20261216-10). */
+    static String callTag(String[] f) {
+        if (f.length < 6 || !"call".equals(f[0]) || !f[5].startsWith("-")) return null;
+        String t = f[5].substring(1);
         return isSimTag(t) ? t : null;
     }
 

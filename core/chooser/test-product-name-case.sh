@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# test-product-name-case.sh [--mutate] [SUT root] -- no user-visible chooser string writes the product as "Nowhere"
-# (NWP-20261210-30).
+# test-product-name-case.sh [--mutate] [SUT root] -- no user-visible chooser or nApps string writes the product as
+# "Nowhere" (NWP-20261210-30; core/napps since NWP-20261217-32).
 #
 # WHY THIS IS COMMITTED. docs/product-decisions.md, 2026-11-15, "DECIDED: the product's name is written "nowhere" in
 # user-visible text": wherever user-visible text names the product it is written nowhere, lower-case, at the start of a
@@ -8,24 +8,26 @@
 # the public repos' names are out of scope. The backlog row is 'User-visible text writes the product's name as
 # "Nowhere"; Chester wants it written "nowhere"' (docs/backlog.md, section C).
 #
-# WHAT IT SCANS. The SCANNER below (python3) reads, under the SUT root (default: this repo):
-#   - core/chooser/src/**/*.java: comments are stripped (never inside a string), then every string literal is taken.
+# WHAT IT SCANS. The SCANNER below (python3) reads, under the SUT root (default: this repo), the same files of each
+# of the two modules in ROOTS, core/chooser (the gate) and core/napps (the nApps store), with the same rules:
+#   - <module>/src/**/*.java: comments are stripped (never inside a string), then every string literal is taken.
 #     A literal is refused when it holds the word Nowhere (\bNowhere\b), unless that occurrence is followed by
 #     " Mobile LLC" (the legal name), or the literal sits in a statement (the text since the previous ; { or }) that
 #     calls Log.v|d|i|w|e|wtf( (log text, never shown to a user).
-#   - core/chooser/AndroidManifest.xml and core/chooser/res/**/*.xml: comments are skipped; the word is refused in any
+#   - <module>/AndroidManifest.xml and <module>/res/**/*.xml: comments are skipped; the word is refused in any
 #     android:label, android:description or android:title value and in any <string> body.
 # Identifiers (NowhereApp, Theme.Nowhere, com.nowhere.*) never match: they are not literals, and \b keeps a word
 # inside a longer name from matching. Each hit prints as file:line; then a count. Exit 0 clean, 1 on any hit, 2 on a
 # scan that read no file.
 #
-# THE CASES. R1 runs the scanner over the real tree: 0 hits, and at least 100 Java files read (a control that proves
-# it ran). F1-F8 are fixtures under $W, each its own SUT root. E1 runs this script over an empty SUT directory and
+# THE CASES. R1 runs the scanner over the real tree: 0 hits, at least 100 chooser Java files read and at least 1
+# nApps Java file read (two controls, counted apart, so a scan that silently skips one module fails). F1-F9 are
+# fixtures under $W, each its own SUT root. E1 runs this script over an empty SUT directory and
 # expects exit 2, not 1 (it runs only from the default SUT). --mutate breaks a copy of the tree (source mutants), of
 # the scanner (scanner mutants) or of this script (M8, M9, convicted by E1); each must be CONVICTED by the case its
 # label names. One control mutant (a comment in the scanner) must SURVIVE.
 #
-#   bash core/chooser/test-product-name-case.sh            # R1 + F1-F8
+#   bash core/chooser/test-product-name-case.sh            # R1 + F1-F9 + E1
 #   bash core/chooser/test-product-name-case.sh --mutate   # ... plus the mutants
 set -uo pipefail
 
@@ -163,28 +165,42 @@ def scan_xml(path, rel, hits):
                 hits.append('%s:%d' % (rel, src.count('\n', 0, m.start(g)) + 1 + html.unescape(value).count('\n', 0, w.start())))
 
 
-def main(root):
-    hits, java_n, xml_n = [], 0, 0
-    src_root = os.path.join(root, 'core/chooser/src')
-    for d, _, files in sorted(os.walk(src_root)):
+# The modules scanned, each with the same rules. Every one of them must be read (R1's controls).
+ROOTS = ('core/chooser', 'core/napps')
+
+
+def scan_module(root, mod, hits):
+    """Scan one module's Java sources, manifest and resource XML; return (java files read, XML files read)."""
+    java_n, xml_n = 0, 0
+    for d, _, files in sorted(os.walk(os.path.join(root, mod, 'src'))):
         for fn in sorted(files):
             if fn.endswith('.java'):
                 p = os.path.join(d, fn)
                 scan_java(p, os.path.relpath(p, root), hits)
                 java_n += 1
     xmls = []
-    man = os.path.join(root, 'core/chooser/AndroidManifest.xml')
+    man = os.path.join(root, mod, 'AndroidManifest.xml')
     if os.path.isfile(man):
         xmls.append(man)
-    for d, _, files in sorted(os.walk(os.path.join(root, 'core/chooser/res'))):
+    for d, _, files in sorted(os.walk(os.path.join(root, mod, 'res'))):
         xmls += [os.path.join(d, fn) for fn in sorted(files) if fn.endswith('.xml')]
     for p in xmls:
         scan_xml(p, os.path.relpath(p, root), hits)
         xml_n += 1
+    return java_n, xml_n
+
+
+def main(root):
+    hits, java_n, xml_n = [], {}, 0
+    for mod in ROOTS:
+        j, x = scan_module(root, mod, hits)
+        java_n[mod] = j
+        xml_n += x
     for h in hits:
         print(h)
-    print('hits=%d java_files=%d xml_files=%d' % (len(hits), java_n, xml_n))
-    if java_n + xml_n == 0:
+    print('hits=%d chooser_java_files=%d napps_java_files=%d xml_files=%d'
+          % (len(hits), java_n.get('core/chooser', 0), java_n.get('core/napps', 0), xml_n))
+    if sum(java_n.values()) + xml_n == 0:
         print('FAIL: the scan read no file under %s' % root, file=sys.stderr)
         return 2
     return 1 if hits else 0
@@ -200,18 +216,24 @@ scan() {
   python3 -I "$1" "$2"
 }
 
-# r1 <scanner> <root>: the real tree has 0 hits, and the scan read at least 100 Java files.
+# r1 <scanner> <root>: the real tree has 0 hits, the scan read at least 100 chooser Java files and at least 1 nApps
+# Java file (each counted apart, so a scan that skips core/napps fails even while the chooser count holds).
 # Returns 2 when the scanner read no file at all (its own exit 2), so the public command can exit 2 too (RF-001).
 r1() {
-  local out rc n
+  local out rc n nn
   out=$(scan "$1" "$2" 2>&1); rc=$?
   if [ "$rc" -eq 2 ]; then
     echo "--- FAIL R1 control: the scan read no file ($2)"; return 2
   fi
-  n=$(printf '%s\n' "$out" | sed -n 's/.*java_files=\([0-9]*\).*/\1/p' | tail -n 1)
+  n=$(printf '%s\n' "$out" | sed -n 's/.* chooser_java_files=\([0-9]*\).*/\1/p' | tail -n 1)
   case "$n" in ''|*[!0-9]*) n=0 ;; esac
   if [ "$n" -lt 100 ]; then
     echo "--- FAIL R1 control: the scan read $n Java files, fewer than 100 ($2)"; return 1
+  fi
+  nn=$(printf '%s\n' "$out" | sed -n 's/.* napps_java_files=\([0-9]*\).*/\1/p' | tail -n 1)
+  case "$nn" in ''|*[!0-9]*) nn=0 ;; esac
+  if [ "$nn" -lt 1 ]; then
+    echo "--- FAIL R1 control: the scan read $nn nApps Java files, fewer than 1 ($2)"; return 1
   fi
   if [ "$rc" -ne 0 ]; then
     echo "--- FAIL R1 the real tree writes the product as \"Nowhere\" (rc=$rc):"
@@ -267,8 +289,10 @@ F7=$(fixture f7 core/chooser/AndroidManifest.xml '<manifest xmlns:android="http:
   <application android:label="Nowhere" android:name=".NowhereApp" />
 </manifest>')
 F8=$(fixture f8 "$J" 'class F { String s = "// Nowhere"; }')
+JN=core/napps/src/com/nowhere/napps/F.java
+F9=$(fixture f9 "$JN" 'class F { static final String CURATED = "Curated by Nowhere"; }')
 
-# checks <scanner> <real root>: R1 and F1-F8; every failing case prints a "--- FAIL <case>" line.
+# checks <scanner> <real root>: R1 and F1-F9; every failing case prints a "--- FAIL <case>" line.
 # Returns 2 when R1's scan read no file, 1 on any other failing case, 0 when every case passes.
 checks() {
   local f=0 r=0
@@ -281,6 +305,7 @@ checks() {
   fx "$1" "F6 identifiers and lower-case nowhere are allowed"  allowed - "$F6" || f=1
   fx "$1" "F7 a manifest android:label is refused"             refused "core/chooser/AndroidManifest.xml:3" "$F7" || f=1
   fx "$1" "F8 a comment-looking string is refused"             refused "$J:1" "$F8" || f=1
+  fx "$1" "F9 an nApps literal is refused"                     refused "$JN:1" "$F9" || f=1
   [ "$r" -eq 0 ] || f=$r
   return "$f"
 }
@@ -315,10 +340,12 @@ echo "== mutations (each must be CONVICTED -- a mutant that does not apply prove
 
 # A copy of the scanned part of the SUT, for the source mutants.
 TREE="$W/tree"
-mkdir -p "$TREE/core/chooser"
-cp -R "$SUT/core/chooser/src" "$TREE/core/chooser/src" || { echo "FAIL: could not copy the tree" >&2; exit 1; }
-[ -d "$SUT/core/chooser/res" ] && cp -R "$SUT/core/chooser/res" "$TREE/core/chooser/res"
-cp "$SUT/core/chooser/AndroidManifest.xml" "$TREE/core/chooser/AndroidManifest.xml" || exit 1
+for mod in chooser napps; do
+  mkdir -p "$TREE/core/$mod"
+  cp -R "$SUT/core/$mod/src" "$TREE/core/$mod/src" || { echo "FAIL: could not copy the tree" >&2; exit 1; }
+  [ ! -d "$SUT/core/$mod/res" ] || cp -R "$SUT/core/$mod/res" "$TREE/core/$mod/res" || exit 1
+  cp "$SUT/core/$mod/AndroidManifest.xml" "$TREE/core/$mod/AndroidManifest.xml" || exit 1
+done
 
 # verdict <label> <out file> <rc> <convicting text>: CONVICTED only when the checks fail AND the output holds
 # <convicting text> (a fixed string: the failing case the label names).
@@ -364,6 +391,10 @@ srcmut "S3 StoreScreenCopy's managed line back (R1)" "$D/StoreScreenCopy.java" \
   's/the managed nowhere store\./the managed Nowhere store./' "--- FAIL R1 " || fails=$((fails+1))
 srcmut "S4 a manifest label \"Nowhere\" added (R1)" "core/chooser/AndroidManifest.xml" \
   's/<application /<application android:label="Nowhere" /' "--- FAIL R1 " || fails=$((fails+1))
+srcmut "S5 NappsBadges CURATED back to \"Curated by Nowhere\" (R1 names NappsBadges.java)" \
+  "core/napps/src/com/nowhere/napps/NappsBadges.java" \
+  's/CURATED = "Curated by nowhere";/CURATED = "Curated by Nowhere";/' "core/napps/src/com/nowhere/napps/NappsBadges.java:" \
+  || fails=$((fails+1))
 
 scanmut "M1a the LLC exemption dropped (R1 names OsAgreement:102)" \
   's/\(\?! Mobile LLC\)//' "OsAgreement.java:102" || fails=$((fails+1))
@@ -383,8 +414,14 @@ scanmut "M6 comment stripping applied inside strings (F8)" \
   's/(            while j < n and src\[j\] != \x27"\x27 and src\[j\] != \x27\\n\x27:\n)/$1                if src.startswith(\x27\/\/\x27, j):\n                    break\n/' \
   "--- FAIL F8 " || fails=$((fails+1))
 scanmut "M7 the file-count control removed and the scan root misspelled (R1 control)" \
-  's/core\/chooser\/src\x27/core\/chooser\/scr\x27/; s/    if java_n \+ xml_n == 0:\n.*?\n        return 2\n//s' \
+  's/ROOTS = \(\x27core\/chooser\x27/ROOTS = (\x27core\/chorser\x27/; s/    if sum\(java_n\.values\(\)\) \+ xml_n == 0:\n.*?\n        return 2\n//s' \
   "--- FAIL R1 control:" || fails=$((fails+1))
+scanmut "M10a the nApps root dropped from the scan (R1 nApps control)" \
+  's/ROOTS = \(\x27core\/chooser\x27, \x27core\/napps\x27\)/ROOTS = (\x27core\/chooser\x27,)/' \
+  "--- FAIL R1 control: the scan read 0 nApps Java files" || fails=$((fails+1))
+scanmut "M10b the nApps root dropped from the scan (F9)" \
+  's/ROOTS = \(\x27core\/chooser\x27, \x27core\/napps\x27\)/ROOTS = (\x27core\/chooser\x27,)/' \
+  "--- FAIL F9 " || fails=$((fails+1))
 # selfmut <label> <perl-expr> <convicting text>: a mutant of a copy of this script, convicted by E1 on that copy.
 selfmut() {
   local m out rc

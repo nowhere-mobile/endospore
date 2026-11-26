@@ -25,6 +25,11 @@
 #   F  vault, #de, #media 0, #apps 5 -> BLANK NET naming apps; the #apps restore ran once; no stop, no landing
 #                                  step, no .appcode left
 #   G  #apps 1 (damage)         -> lands as today: OK 11, `+de +media`, one stop, no .appcode left
+#   (Superseded by NWP-20261216-02, backlog §B 'A nearly empty profile takes about 85 s from submit to home; target under
+#   60 s', cause 14: "no .appcode left" in G -- lane A restores into files/.appcode.stage beside the vault, and the join
+#   moves the stage onto .appcode only on a 0 with a manifest, so G plants a previous .appcode and checks that it stays
+#   byte for byte and that no stage is left. D checks that the set reached .appcode and no stage is left; F and every
+#   BLANK NET case check that neither .appcode nor the stage is left.)
 #
 # NWP-20261207-06 (docs/product-decisions.md, "eight answers to harvest 62 ...", 2026-11-09, #6): the #sys restore
 # (acct_restore) and the #keys restore follow the same rule. The #keys store request moved out of the landing into
@@ -93,6 +98,7 @@ idok(){
 fn_of() { awk -v n="$2" '$0 == n "() {" {f=1} f{print} f&&/^\}$/{exit}' "$1"; }
 arm_of() { awk -v a="  $2)" '$0 == a {f=1} f{print} f&&/^    ;;$/{exit}' "$1"; }
 APPCODE_REL=data/user/0/com.nowhere.chooser/files/.appcode
+STAGE_REL=data/user/0/com.nowhere.chooser/files/.appcode.stage   # NWP-20261216-02: lane A's stage
 reroot() { printf '%s\n' "$1" | sed -E 's#([" ])/data/#\1$ROOT/data/#g'; }
 nleft() { printf '%s\n' "$1" | sed -E 's/(^|[[:space:]])#.*$//' | sed 's#\$ROOT/data/##g' | grep -cE '(^|[^[:alnum:]_])/data/'; }
 
@@ -199,7 +205,7 @@ od_fetch_data() { return 0; }; od_listed() { return 1; }; od_block_app() { retur
 _sum0=0; _sumt=0   # set above the `in` arm in the script (NWP-20261130-08); this harness runs the arm alone under set -u
 _se_v=""; _fh_v=""   # set at the top level in the script (NWP-20261205-18); the same reason
 sleep() { return 0; }
-for t in usb_host rescan_media remap_per_pkg _tlog _ssum remap_tree reown_ext_appdata keystore_push restorecon uiderrors_floor_take; do
+for t in usb_host rescan_media remap_per_pkg _tlog _ssum remap_tree reown_ext_appdata keystore_push restorecon uiderrors_floor_take rec_base_call; do
   eval "$t() { :; }"
 done
 for t in relabel_launcher restore_media_tail ks_signin_reset keystore_restore tz_surface sroam_surface hold_ondemand \
@@ -281,6 +287,7 @@ STUB
     chk "$1 no account hold is left" absent "$R/data/nowhere/acct-hold-11"
     chk "$1 no keystore-in/11.pre left" absent "$R/data/nowhere/keystore-in/11.pre"
     chk "$1 no .appcode left" absent "$R/$APPCODE_REL"
+    chk "$1 no .appcode.stage left (NWP-20261216-02)" absent "$R/$STAGE_REL"
     chk "$1 no lane dir left (NWP-20261210-03)" eval '[ -z "$(ls -A "$S" | grep "^in-lanes")" ]'
   }
   # lanes_ran <case>: the #media, #apps and #keys lanes each ran once, whatever the foreground did (NWP-20261210-03)
@@ -355,6 +362,7 @@ STUB
   landed_common D '+de +media'
   chk "D restore_media_tail ran" called "$R" restore_media_tail
   chk "D the #apps set stays for the gate" eval '[ -f "$R/$APPCODE_REL/manifest.tsv" ]'
+  chk "D no .appcode.stage left (the join moved it onto .appcode, NWP-20261216-02)" absent "$R/$STAGE_REL"
   lanes_ds D
   chk "D acct_restore ran once, with lane S's status, and the hold lane S staged is left for acct_reload" \
     eval '[ "$(ncalls "$R" "acct_restore 2")" = 1 ] && [ -f "$R/data/nowhere/acct-hold-11/ce/accounts_ce.db" ]'
@@ -375,13 +383,20 @@ STUB
   chk "F the BLANK NET line names apps" has_log "$R/roam.log" 'IN "prof" BLANK NET (the apps restore could not reach the store)'
   lanes_ran F
   chk "F the BLANK NET reply leaves no .appcode" eval 'holds "$R/res" "BLANK NET" && absent "$R/$APPCODE_REL"'
+  chk "F the BLANK NET reply leaves no .appcode.stage (NWP-20261216-02)" absent "$R/$STAGE_REL"
   command rm -rf "$R"
 
   say ""
   say "== G: #apps 1 (damage, a missing chunk) still lands with no app code =="
-  mkroot 1; run_in 0 0 1
+  mkroot 1
+  mkdir -p "$R/$APPCODE_REL/held.app"; echo planted > "$R/$APPCODE_REL/manifest.tsv"; echo apk > "$R/$APPCODE_REL/held.app/base.apk"
+  run_in 0 0 1
   landed_common G '+de +media'
-  chk "G the #apps restore ran before the landing's media stop, and left no .appcode" eval '_ga=$(grep -nxF "agent restore prof#apps" "$R/sim/calls" | head -n 1 | cut -d: -f1); _gs=$(grep -n "^stop_mediad" "$R/sim/calls" | head -n 1 | cut -d: -f1); [ -n "$_ga" ] && [ -n "$_gs" ] && [ "$_ga" -lt "$_gs" ] &&  absent "$R/$APPCODE_REL"'
+  # (Superseded by NWP-20261216-02: "and left no .appcode" -- a failed lane A leaves the previous .appcode byte for byte)
+  chk "G the #apps restore ran before the landing's media stop" eval '_ga=$(grep -nxF "agent restore prof#apps" "$R/sim/calls" | head -n 1 | cut -d: -f1); _gs=$(grep -n "^stop_mediad" "$R/sim/calls" | head -n 1 | cut -d: -f1); [ -n "$_ga" ] && [ -n "$_gs" ] && [ "$_ga" -lt "$_gs" ]'
+  chk "G the planted .appcode stays byte for byte (NWP-20261216-02)" \
+    eval 'holds "$R/$APPCODE_REL/manifest.tsv" planted && holds "$R/$APPCODE_REL/held.app/base.apk" apk && [ "$(ls -A "$R/$APPCODE_REL" | tr "\n" " ")" = "held.app manifest.tsv " ] && [ "$(ls -A "$R/$APPCODE_REL/held.app")" = base.apk ]'
+  chk "G no .appcode.stage left (NWP-20261216-02)" absent "$R/$STAGE_REL"
   lanes_ds G
   command rm -rf "$R"
 
@@ -455,7 +470,7 @@ L_OR='      echo "OK $uid" > "$RES"; _inres=OK'
 L_AP='      elif [ "$_aprc" = 5 ]; then _innet=apps'
 # NWP-20261210-03: lane A's status read back at the join, and the BLANK NET arm's .appcode removal
 L_AR='      if [ -f "$_inlanes/A" ]; then read -r _aprc < "$_inlanes/A" || _aprc=1; fi'
-L_AB='      rm -rf "$APPCODE" "$_inlanes" 2>> "$LOG"'
+L_AB='      rm -rf "$APPCODE" "$APPCODE_STAGE" "$_inlanes" 2>> "$LOG"'   # NWP-20261216-02: the stage too
 # NWP-20261207-06; NWP-20261210-03: the verdict reads #sys and #keys at the join, and lane K runs keystore_fetch
 L_SY='      elif [ "${_acrc:-}" = 5 ]; then _innet=sys'
 L_KF='      elif [ "$_ksrc" = 5 ]; then _innet=keys'
@@ -469,8 +484,13 @@ L_SR='        if [ -f "$_inlanes/S" ]; then read -r _slrc < "$_inlanes/S" || _sl
 L_AC='        if [ -n "$_slrc" ]; then acct_restore "$uid" "$_slrc"; else acct_restore "$uid"; fi; _acrc=$?   # #DIA-20260802-02: restore the AccountManager account rows (name#sys) BEFORE provisionRoamedApps installs the authenticator'
 L_HB='      rm -rf "/data/nowhere/acct-hold-$uid" 2>> "$LOG"'
 L_KR='      [ -z "$_inkr" ] || ( : > "$_inkr" ) 2>> "$LOG"   # the subshell form: a failed bare redirection ends mksh (NWP-20261114-09)'
+# NWP-20261216-02: the join's publication test (lane A's own success test is the same line, the first of the two; M25
+# edits the second), the join's stage removal, and lane A's own removal of a failed stage
+L_PI='      if [ "$_aprc" = 0 ] && [ -f "$APPCODE_STAGE/manifest.tsv" ] && [ ! -e "$_inlanes/stop" ]; then'
+L_PJ='      rm -rf "$APPCODE_STAGE" 2>> "$LOG"'
+L_LF='        rm -rf "$APPCODE_STAGE"'
 for l in "$L_MD" "$L_GD" "$L_BN" "$L_VF" "$L_CE" "$L_SM" "$L_HO" "$L_OR" "$L_AP" "$L_AR" "$L_AB" \
-         "$L_SY" "$L_KF" "$L_KL" "$L_PR" "$L_CALL" "$L_DR" "$L_SR" "$L_AC" "$L_HB" "$L_KR"; do
+         "$L_SY" "$L_KF" "$L_KL" "$L_PR" "$L_CALL" "$L_DR" "$L_SR" "$L_AC" "$L_HB" "$L_KR" "$L_PJ" "$L_LF"; do
   [ "$(grep -cxF -- "$l" "$SUT")" = 1 ] || { echo "EXTRACTION FAILED: anchor line not unique in $SUT: $l" >&2; exit 2; }
 done
 # mut <name> <awk-program>: convicted only by a failing line under EACH shell found; a harness error (rc 2) under any
@@ -480,7 +500,7 @@ mut() {
   t=$(mktemp -p "$W")
   awk -v MD="$L_MD" -v GD="$L_GD" -v BN="$L_BN" -v VF="$L_VF" -v CE="$L_CE" -v SM="$L_SM" -v HO="$L_HO" -v OR="$L_OR" \
     -v AP="$L_AP" -v AR="$L_AR" -v AB="$L_AB" -v SY="$L_SY" -v KF="$L_KF" -v KL="$L_KL" -v PR="$L_PR" -v CALL="$L_CALL" \
-    -v DR="$L_DR" -v SR="$L_SR" -v AC="$L_AC" -v HB="$L_HB" -v KR="$L_KR" \
+    -v DR="$L_DR" -v SR="$L_SR" -v AC="$L_AC" -v HB="$L_HB" -v KR="$L_KR" -v PI="$L_PI" -v PJ="$L_PJ" -v LF="$L_LF" \
     "$prog" "$SUT" > "$t"
   if cmp -s "$t" "$SUT"; then echo "  FAIL  mutant did not apply: $name"; MFAIL=1; command rm -f "$t"; return; fi
   for s in $SHELLS; do
@@ -513,7 +533,11 @@ mut "M9 any non-zero #apps status treated as 5 (G convicts)" \
 mut "M10 lane A's status never read back at the join (F convicts: the sign-in lands)" \
   '$0==AR{next} {print}'
 mut "M11 the BLANK NET arm's .appcode removal dropped (A convicts: lane A's set is left)" \
-  '$0==AB{print "      rm -rf \"$_inlanes\" 2>> \"$LOG\""; next} {print}'
+  '$0==AB{print "      rm -rf \"$APPCODE_STAGE\" \"$_inlanes\" 2>> \"$LOG\""; next} {print}'
+mut "M24 the BLANK NET arm's, the join's and the lane's stage removals dropped (F and G convict: lane A's stage is left; NWP-20261216-02)" \
+  '$0==AB{print "      rm -rf \"$APPCODE\" \"$_inlanes\" 2>> \"$LOG\""; next} $0==PJ{next} $0==LF{next} {print}'
+mut "M25 the join moves the stage on any status (G convicts: the #apps exit-1 set replaces the planted .appcode; NWP-20261216-02)" \
+  '$0==PI && ++npi == 2 {print "      if [ -f \"$APPCODE_STAGE/manifest.tsv\" ] && [ ! -e \"$_inlanes/stop\" ]; then"; next} $0==LF{next} {print}'
 mut "M12 the #sys rc-5 check removed (H convicts: the sign-in lands)" \
   '$0==SY{next} {print}'
 # M13 moved from the verdict to lane S's status (NWP-20261122-21). It was "any non-zero acct_restore status treated as

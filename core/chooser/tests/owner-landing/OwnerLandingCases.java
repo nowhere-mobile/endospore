@@ -4,7 +4,8 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Paths;
 
-/** NWP-20261129-12: OwnerLanding executed, and its eight sites in ChooserActivity read from the source.
+/** NWP-20261129-12: OwnerLanding executed, and its ten sites in ChooserActivity read from the source
+ *  (NWP-20261216-07 added the relay switch's two: its read and its SET-SIM-RELAY answer).
  *  The source reader removes comments and counts braces outside string and char literals. Every pin compares
  *  comment-stripped code, so a guard that is commented out counts as absent. Exit 1 when any case fails. */
 public final class OwnerLandingCases {
@@ -149,6 +150,7 @@ public final class OwnerLandingCases {
         pin("P1 Unbind", () -> landingGuarded(blockAt(c, BIND), "sendDaemon(\"DELETE-BINDING\\n\""));
         pin("P1 Mark-mine", () -> landingGuarded(blockAt(c, BIND), "sendDaemon(\"SET-SIM-MINE\\n\""));
         pin("P1 Save", () -> landingGuarded(blockAt(c, STORE), "sendDaemon(\"SET-STORE\\n\""));
+        pin("P1 Relay", () -> landingGuarded(blockAt(c, BIND), "sendDaemon(\"SET-SIM-RELAY\\n\""));
 
         System.out.println("== P2: the Repair and Unbind sheets' slot-0 actions start with the guard ==");
         pin("P2 Repair", () -> first(blockAt(c, REPAIR), "new Runnable[] { () -> {").startsWith(GUARD));
@@ -163,10 +165,12 @@ public final class OwnerLandingCases {
                 "SheetDialog.confirm(this, LineReportPresetSheets.unbindLine()", THREAD));
         pin("P3 Mark-mine", () -> ownBefore(blockAt(blockAt(c, BIND), "BindingMarks.MARK_SUMMARY, v -> {"), THREAD));
         pin("P3 Save", () -> ownBefore(blockAt(blockAt(c, STORE), "save.setOnClickListener(v -> {"), THREAD));
-        check("P3 the file holds six reads", count(c, OWN) == 6);
+        pin("P3 Relay", () -> ownBefore(blockAt(blockAt(c, BIND),
+                "public void onCheckedChanged(android.widget.CompoundButton sw, boolean wanted) {"), THREAD));
+        check("P3 the file holds seven reads", count(c, OWN) == 7);
 
-        System.out.println("== P4: the eight sites and no others ==");
-        check("P4 OwnerLanding.lands( occurs eight times", count(c, "OwnerLanding.lands(") == 8);
+        System.out.println("== P4: the ten sites and no others ==");
+        check("P4 OwnerLanding.lands( occurs ten times", count(c, "OwnerLanding.lands(") == 10);
 
         System.out.println("== P5 (control): buildReportScreen keeps its own guards ==");
         pin("P5 buildReportScreen's callback returns when the screen is gone",

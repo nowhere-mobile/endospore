@@ -1,0 +1,13 @@
+    mDisabled1=0x7670000
+    mDisabled2=0x15
+    mDisabled1=0x1
+    mDisabled2=0x1
+  mDisableRecords.size=0
+  mCurrentUserId=0
+  mIcons=
+
+clock -> StatusBarIcon(icon=Icon(typ=RESOURCE pkg=com.example.fixtureicons id=0x7f080001) visible user=0 )
+
+wifi -> StatusBarIcon(icon=Icon(typ=RESOURCE pkg=com.example.fixtureicons id=0x7f080002) visible user=0 ) "Fixture Wi-Fi description"
+  mCurrentRequestAddTilePackages=[
+  ]

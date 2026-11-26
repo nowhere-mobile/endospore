@@ -373,6 +373,7 @@ func removeBindingOwner(iccid, profileRef string) (int, error) {
 	if err := writeBindingsMarked(out, damaged, marksAfter(st)); err != nil {
 		return changed, err
 	}
+	relayPairsOnUnbind(iccid, profileRef) // NWP-20261214-02: the call relay pairing goes with the binding
 	recordLinkChanges(prev, linkSnapshot(out), unknown)
 	return changed, nil
 }
@@ -438,6 +439,7 @@ func removeBindingOwnerEverywhere(profileRef string) (int, error) {
 	if err := writeBindingsMarked(out, damaged, marksAfter(st)); err != nil {
 		return changed, err
 	}
+	relayPairsOnProfileGone(profileRef) // NWP-20261214-02: a deleted profile's relay pairings go with its bindings
 	recordLinkChanges(prev, linkSnapshot(out), nil)
 	return changed, nil
 }
@@ -553,6 +555,7 @@ func renameBindingOwnerEverywhereLocked(oldRef, newRef string) (int, error) {
 	if err := writeBindingsMarked(bs, st.damaged, marksAfter(st)); err != nil {
 		return changed, err
 	}
+	relayPairsOnRename(oldRef, newRef) // NWP-20261214-02: the relay pairings follow the owner to the new ref
 	// This is the same owner continuing under a new credential, not an unbind/rebind. Rewrite that identity in the
 	// in-memory link history instead of recording remove(oldRef)+add(newRef): an MMS can be stamped before the
 	// rotation and reach the daemon afterwards, and the latter would classify it REMOVED and discard it.

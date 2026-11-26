@@ -199,7 +199,8 @@ func TestPushGuard_EveryRefusalInPushProfileNamesAReason(t *testing.T) {
 			continue
 		}
 		if !refusalReasonFinal(why) && why != "unreadable-head" && why != "aftergate-no-carry" && why != "mounts-unread" &&
-			why != "unfetched-unknown" && why != "unfetched-dropped" && why != "deferred-missing" && why != "deferred-unchecked" {
+			why != "unfetched-unknown" && why != "unfetched-dropped" && why != "deferred-missing" && why != "deferred-unchecked" &&
+			why != "converge-carry" && why != "converge-head-moved" {
 			t.Errorf("reason %q is classed RETRY by accident -- classify it in refusalReasonFinal", why)
 		}
 		found[why]++
@@ -209,9 +210,12 @@ func TestPushGuard_EveryRefusalInPushProfileNamesAReason(t *testing.T) {
 		"unfetched-unknown": 1, "unfetched-dropped": 2, "aftergate-no-carry": 1,
 		// h51 #2 (NWP-20261207-02): one site sets "deferred-missing", then "deferred-unchecked" when nothing was missing;
 		// the scan credits the nearer line. Both are RETRY: the restore page re-run fills the gap.
-		"deferred-unchecked": 1}
-	if refusals != 20 {
-		t.Errorf("pushProfile has %d refusal sites, want 20 -- a new guard needs a reason and a class", refusals)
+		"deferred-unchecked": 1,
+		// NWP-20261209-03 (converge.go, NOWHERE_CONVERGE=1 only): a skipped unit not carried, and a head that moved after
+		// the round's verdicts. Both are RETRY: the next round takes its verdicts against the current head.
+		"converge-carry": 1, "converge-head-moved": 1}
+	if refusals != 22 {
+		t.Errorf("pushProfile has %d refusal sites, want 22 -- a new guard needs a reason and a class", refusals)
 	}
 	for k, n := range want {
 		if found[k] != n {

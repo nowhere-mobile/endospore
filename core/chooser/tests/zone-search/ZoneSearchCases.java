@@ -2,7 +2,10 @@ package com.nowhere.chooser;
 
 import java.util.Locale;
 
-/** NWP-20261117-43: the time zone search and its row label. Exit 0 when every case holds, 1 otherwise. */
+/**
+ * NWP-20261117-43: the time zone search and its row label. NWP-20261217-31: the Automatic summary line.
+ * Exit 0 when every case holds, 1 otherwise.
+ */
 public final class ZoneSearchCases {
     private static int bad = 0;
 
@@ -30,6 +33,16 @@ public final class ZoneSearchCases {
         boolean ok = whole ? got.equals(want) : got.endsWith(want);
         check(label, ok, "label(\"" + id + "\", " + off + ") = \"" + got + "\", want "
                 + (whole ? "" : "a text ending ") + "\"" + want + "\"");
+    }
+
+    private static void summary(String label, String id, String shortName, String want) {
+        String got = ZoneSearch.automaticSummary(id, shortName);
+        check(label, want.equals(got), "automaticSummary(" + q(id) + ", " + q(shortName) + ") = " + q(got)
+                + ", want " + q(want));
+    }
+
+    private static String q(String s) {
+        return s == null ? "null" : "\"" + s + "\"";
     }
 
     public static void main(String[] args) {
@@ -64,6 +77,27 @@ public final class ZoneSearchCases {
         labelIs("C5 St Johns half hour behind", "America/St_Johns", -210, "(GMT-03:30)", false);
         labelIs("C5 Kolkata half hour ahead", "Asia/Kolkata", 330, "(GMT+05:30)", false);
         labelIs("C5 London zero offset", "Europe/London", 0, "(GMT+00:00)", false);
+        // C6 (NWP-20261217-31): the Automatic line names the zone Android resolved, as the backlog row's example reads.
+        summary("A1 New York with EST", "America/New_York", "EST", "Automatic: New York (EST)");
+        summary("A2 Buenos Aires: the last path segment, '_' as a space", "America/Argentina/Buenos_Aires",
+                "GMT-03:00", "Automatic: Buenos Aires (GMT-03:00)");
+        summary("A3 an empty short name leaves the brackets out", "America/New_York", "", "Automatic: New York");
+        summary("A3 a null short name leaves the brackets out", "America/New_York", null, "Automatic: New York");
+        String old = "Currently: Automatic (your location)";
+        summary("A4 a null id keeps the old line", null, "EST", old);
+        summary("A4 an empty id keeps the old line", "", "EST", old);
+        summary("A4 GMT keeps the old line", "GMT", "GMT", old);
+        summary("A4 UTC keeps the old line", "UTC", "UTC", old);
+        summary("A4 Etc/UTC keeps the old line", "Etc/UTC", "UTC", old);
+        summary("A4 Etc/GMT+5 keeps the old line", "Etc/GMT+5", "GMT-05:00", old);
+        summary("A5 the short name is in the line", "Europe/London", "BST", "Automatic: London (BST)");
+        Locale before = Locale.getDefault();
+        Locale.setDefault(Locale.forLanguageTag("tr-TR"));
+        try {
+            summary("A6 tr-TR Istanbul reads the same", "Europe/Istanbul", "TRT", "Automatic: Istanbul (TRT)");
+        } finally {
+            Locale.setDefault(before);
+        }
         if (bad != 0) {
             System.out.println(bad + " case(s) failed");
             System.exit(1);

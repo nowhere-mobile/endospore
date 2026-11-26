@@ -25,7 +25,7 @@
 #      TAP_FETCH in order the size, the ask, YES, the fetchable re-check, the mark, the one start (EXTRA_PKG only);
 #      TAP_OFFER_KEEP runs offerKeep; TAP_CANT_OPEN and TAP_CANT_FETCH toast their constant; no log line names pkg;
 #   S3 materializeLocked takes the mark only for a tap (`!quiet`) and skips the ask on it;
-#   S4 the activity's body reads EXTRA_PLAY, default true (the Play setup's words);
+#   S4 the activity's sheet body reads EXTRA_PLAY, default true (the Play setup's words);
 #   S5 one asker never ends another's question (dismiss(t) by token, the LIVE token).
 #
 # ⚠ IT FAILS WHEN THERE IS NO JAVAC, IT NEVER SKIPS. javac comes from PATH, else from the build host's JDK below;
@@ -75,6 +75,7 @@ suite() {
   mkdir -p "$d/src/com/nowhere/chooser"
   cp "$yaf" "$d/src/com/nowhere/chooser/YourAppsFetch.java"
   cp "$pfa" "$d/src/com/nowhere/chooser/PlayFetchAsk.java"
+  cp "$SRC/PopupSheet.java" "$d/src/com/nowhere/chooser/PopupSheet.java" # PlayFetchAsk.sheet's model (NWP-20261217-26)
   cp "$CASES" "$d/src/com/nowhere/chooser/YourAppsFetchCases.java"
   if ! "$JAVAC" -encoding UTF-8 -d "$d/out" "$d"/src/com/nowhere/chooser/*.java; then rm -rf "$d"; return 3; fi
   out=$("$JAVA" -Djava.io.tmpdir="$W" -Dfile.encoding=UTF-8 -cp "$d/out" com.nowhere.chooser.YourAppsFetchCases 2>&1); rc=$?
@@ -183,8 +184,8 @@ sources() {
           else print "bad: take=" t+0 "@" tl+0 " under-!quiet=" q+0 " needsAsk=" n+0 " if-!asked=" b+0 }')
   [ "$r" = ok ] || { echo "  FAIL  S3 materializeLocked: $r (want \`!quiet && PlayFetchAsk.CONFIRMED.take(\` once, before \`if (!asked && PlayFetchAsk.needsAsk(quiet, deps,\`)" >&2; return 1; }
   # S4: the body reads EXTRA_PLAY with default true; the 5-argument ask puts it; the 4-argument one passes true.
-  r=$(printf '%s\n' "$oc" | awk 'index($0, "body.setText(") && index($0, "getBooleanExtra(EXTRA_PLAY, true)") && index($0, "PlayFetchAsk.message(bytes)") && index($0, "YourAppsFetch.message(bytes, false)") { c++ } END { print c+0 }')
-  [ "$r" = 1 ] || { echo "  FAIL  S4 onCreate: the body line does not read getBooleanExtra(EXTRA_PLAY, true) into PlayFetchAsk.message(bytes) / YourAppsFetch.message(bytes, false) ($r)" >&2; return 1; }
+  r=$(printf '%s\n' "$oc" | awk 'index($0, "String body = ") && index($0, "getBooleanExtra(EXTRA_PLAY, true)") && index($0, "PlayFetchAsk.message(bytes)") && index($0, "YourAppsFetch.message(bytes, false)") { c++ } END { print c+0 }')
+  [ "$r" = 1 ] || { echo "  FAIL  S4 onCreate: the sheet's body line (String body = ) does not read getBooleanExtra(EXTRA_PLAY, true) into PlayFetchAsk.message(bytes) / YourAppsFetch.message(bytes, false) ($r)" >&2; return 1; }
   r=$(printf '%s\n' "$a5" | awk 'index($0, ".putExtra(EXTRA_PLAY, play)") { c++ } END { print c+0 }')
   [ "$r" = 1 ] || { echo "  FAIL  S4 ask(..., play, waitMs) does not put EXTRA_PLAY ($r)" >&2; return 1; }
   r=$(printf '%s\n' "$a4" | awk 'index($0, "return ask(ctx, pkg, bytes, true, waitMs);") { c++ } END { print c+0 }')
@@ -215,11 +216,11 @@ sources() {
   r=$(printf '%s\n' "$oc" | awk '
     index($0, "token = in != null") && !tk { tk = NR }
     index($0, "if (token != LIVE.get()) { finish(); return; }") && !st { st = NR }
-    index($0, "setContentView(") && !sc { sc = NR }
+    index($0, "SheetDialog.confirmHeld(") && !sc { sc = NR }
     index($0, "prev.finish()") { p++; if (index($0, "prev.token != token")) pg++ }
     END { if (tk && tk < st && st < sc && p == 1 && pg == 1) print "ok"
-          else print "bad: token=" tk+0 " stale-check=" st+0 " setContentView=" sc+0 " prev.finish=" p+0 " guarded=" pg+0 }')
-  [ "$r" = ok ] || { echo "  FAIL  S5e onCreate: $r (want the token read < \`if (token != LIVE.get()) { finish(); return; }\` < setContentView, and prev.finish() only under prev.token != token)" >&2; return 1; }
+          else print "bad: token=" tk+0 " stale-check=" st+0 " confirmHeld=" sc+0 " prev.finish=" p+0 " guarded=" pg+0 }')
+  [ "$r" = ok ] || { echo "  FAIL  S5e onCreate: $r (want the token read < \`if (token != LIVE.get()) { finish(); return; }\` < SheetDialog.confirmHeld(, and prev.finish() only under prev.token != token)" >&2; return 1; }
   return 0
 }
 

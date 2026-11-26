@@ -13,10 +13,11 @@ func TestScopeIndexRoundTrips(t *testing.T) {
 	idx := deriveScopeIndex(name, pass, dk)
 
 	// NWP-20260917-04: +1 for the RESERVED scopeBillKey entry, which is not a scope -- it records the
-	// profile's own billing key so a recovery can name the plan it is moving off.
-	if len(idx) != len(scopeIndexSuffixes)+1 {
-		t.Fatalf("index has %d entries, want %d (one per scope, derived not observed, plus the billing record)",
-			len(idx), len(scopeIndexSuffixes)+1)
+	// profile's own billing key so a recovery can name the plan it is moving off. NWP-20261215-02: +1 more for
+	// scopeWauthKey, the write authority beside it.
+	if len(idx) != len(scopeIndexSuffixes)+2 {
+		t.Fatalf("index has %d entries, want %d (one per scope, derived not observed, plus the billing and write-authority records)",
+			len(idx), len(scopeIndexSuffixes)+2)
 	}
 	got, ok := openScopeIndex(dk, sealScopeIndex(dk, idx))
 	if !ok {

@@ -10,6 +10,7 @@
 # converges on; it now removes them after the cutoff record (NWP-20261011-04). The odbatch3 glob keeps its dot, so
 # the reap of uid 10 never takes uid 100's list. This suite plants the records of three uids, drives the REAL
 # extracted cleanstorage op under every shell found, and asserts what is gone and what survived.
+# NWP-20261216-03 (R4, R5): the reap also removes the departed uid's on-demand app stage, /data/nowhere/matapp/<uid>.
 #
 #   bash test-reap-session-records.sh                        # the cases
 #   bash test-reap-session-records.sh --mutate               # ... plus mutants that must each be CONVICTED
@@ -134,7 +135,22 @@ case_R3() {  # the cutoff record of uid 10 still goes (the existing line)
   mkroot; run "$R" "$1" "$2"
   chk "uid 10's cutoff record gone" eqv "$([ -e "$R/state/.cutoff.10" ] && echo present)" ""
 }
-CASES="R1 R2 R3"
+# NWP-20261216-03 (RF-002): the reap removes the departed uid's on-demand app stage, matapp/<uid>, which a login
+# daemon killed mid-prefetch leaves behind; another session's stage and the matapp root stay.
+mkstage() {  # mkstage <dir>: an APK set, a sealed-data stage and a resume chunk, as app_prefetch.go lays them out
+  mkdir -p "$1/com.example.app" "$1/.oddata/com.example.app" "$1/.odchunks"
+  echo apk > "$1/com.example.app/base.apk"; echo sealed > "$1/.oddata/com.example.app/h1"; echo sealed > "$1/.odchunks/h2"
+}
+case_R4() {  # the reap of uid 10 takes matapp/10 whole; matapp/11 and matapp itself stay
+  mkroot; mkstage "$R/data/nowhere/matapp/10"; mkstage "$R/data/nowhere/matapp/11"; run "$R" "$1" "$2"
+  chk "matapp/10 gone" eqv "$([ -e "$R/data/nowhere/matapp/10" ] && echo present)" ""
+  chk "matapp/11 kept whole" eqv "$(cat "$R/data/nowhere/matapp/11/com.example.app/base.apk" "$R/data/nowhere/matapp/11/.oddata/com.example.app/h1" "$R/data/nowhere/matapp/11/.odchunks/h2" 2>&1 | tr '\n' ' ')" "apk sealed sealed "
+}
+case_R5() {  # a link at matapp is not followed: its target's <uid> stays
+  mkroot; mkstage "$R/elsewhere/10"; ln -s "$R/elsewhere" "$R/data/nowhere/matapp"; run "$R" "$1" "$2"
+  chk "the link's target kept" eqv "$(cat "$R/elsewhere/10/com.example.app/base.apk" 2>&1)" apk
+}
+CASES="R1 R2 R3 R4 R5"
 
 # run_cases <body> <cases> <quiet>: every case under every shell. RUN_FAILED lists `<case>[<shell>]` per failure.
 run_cases() {
@@ -197,6 +213,24 @@ if [ "$MUTATE" = yes ] && [ "$rc" = 0 ]; then
   mutant M2-odbatch3-glob-widened R2 '"$STATE/.odbatch3.$uid".*' '"$STATE/.odbatch3.$uid"*'
   mutant M3-declined-dropped R1 ' "$STATE/.declined.$uid"' ''
   mutant M4-od-unparked-dropped R1 ' "$STATE/od-unparked.$uid" ' ' '
+  # smutant <id> <convicting case> <sed-expr>: the same, for the NWP-20261216-03 matapp line
+  smutant() {
+    local id="$1" by="$2" m mb sh_ convicted=1
+    m=$(mktemp -p "$W"); mb=$(mktemp -p "$W")
+    sed "$3" "$SUT" > "$m"
+    if cmp -s "$SUT" "$m"; then echo "  FAIL  $id: the mutant did not apply"; rc=1; return; fi
+    if ! build_body "$m" "$mb" 2>/dev/null; then echo "  FAIL  $id: the mutant could not be extracted"; rc=1; return; fi
+    run_cases "$mb" "$by" quiet
+    for sh_ in $SHELLS; do
+      if has "$RUN_FAILED" "$by[$sh_]"; then echo "  CONVICTED $id by $by [$sh_]"
+      else echo "  SURVIVED  $id ($by passes under $sh_)"; convicted=0; fi
+    done
+    [ "$convicted" = 1 ] || rc=1
+  }
+  ML='^  \[ ! -L \/data\/nowhere\/matapp \] \&\& rm -rf "\/data\/nowhere\/matapp\/\$uid" 2>\/dev\/null$'
+  smutant M5-matapp-not-reaped R4 "/$ML/d"
+  smutant M6-matapp-reaped-whole R4 "s/$ML/  rm -rf \/data\/nowhere\/matapp 2>\/dev\/null/"
+  smutant M7-matapp-link-followed R5 "s/$ML/  rm -rf \"\/data\/nowhere\/matapp\/\$uid\" 2>\/dev\/null/"
 fi
 
 if [ "$rc" = 0 ]; then echo "PASS: test-reap-session-records.sh"; else echo "FAILED: test-reap-session-records.sh"; fi

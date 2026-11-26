@@ -1,0 +1,13 @@
+  displayId=1
+    mDisabled1=0x3f0000
+    mDisabled2=0x1
+  mDisableRecords.size=1
+    [0] userId=0 what1=0x003F0000 what2=0x00000001 pkg=com.example.fixturepkg token=android.os.BinderProxy@fixturetok1
+  mCurrentUserId=0
+  mIcons=
+
+clock -> StatusBarIcon(icon=Icon(typ=RESOURCE pkg=com.example.fixtureicons id=0x7f080001) visible user=0 )
+
+wifi -> StatusBarIcon(icon=Icon(typ=RESOURCE pkg=com.example.fixtureicons id=0x7f080002) visible user=0 ) "Fixture Wi-Fi description"
+  mCurrentRequestAddTilePackages=[
+  ]

@@ -276,6 +276,7 @@ func repointScopes(base, name string, idx map[string]scopeRec, newpass string, d
 	// not sealed under a build carrying -04) gets no !bill-prev either: recording an empty previous key
 	// would make every later login attempt a carry it can never name.
 	next[scopeBillKey] = billKeyRec(name, newpass)
+	next[scopeWauthKey] = wauthRec(name, newpass) // NWP-20261215-02: the write authority follows the credential
 	// ⚠⚠ NWP-20260917-16: AN OUTSTANDING RECORD WINS OVER THE CURRENT KEY, AND THE COMMENT
 	// ABOVE ASSERTED THIS BEFORE THE CODE DID IT. The previous line read `billKeyOf(idx)`, which is
 	// idx[!bill] -- the key of the change that just happened -- not idx[!bill-prev], which is where a

@@ -169,7 +169,7 @@ od_fetch_data() { return 0; }; od_listed() { return 1; }; od_block_app() { retur
 sleep() { return 0; }
 for t in stop_mediad usb_host relabel_launcher remap_per_pkg _tlog _ssum acct_restore remap_tree reown_ext_appdata \
          hold_ondemand od_parked_report reap_stale_ondemand reap_orphan_provisioned restorecon \
-         uiderrors_floor_take uiderrors_floor_commit tz_surface sroam_surface; do
+         uiderrors_floor_take uiderrors_floor_commit tz_surface sroam_surface rec_base_call; do
   eval "$t() { :; }"
 done
 in_scope_tokens() { printf '+de +media'; }   # NWP-20261113-15: the IN line's scope tokens
@@ -424,11 +424,12 @@ EOF
 
     say "== [$sh] K4: source pins on the keystore_restore call =="
     chk "K4 [$sh] exactly one keystore_restore call in the arm" eqv "$(armcode | grep -cxE '[[:space:]]*keystore_restore([[:space:]].*)?')" 1
-    e=$(lineno '_tlog appcode-agent "$_tt"   # the blank/failed arm')
-    a=""; [ -n "$e" ] && a=$(printf '%s\n' "$IN" | awk -v s="$e" 'NR > s && /^          fi$/ {print NR; exit}')
+    # (Superseded by NWP-20261216-02: "the #apps block's fi" -- the #apps restore runs in lane A, in in_lanes_early, and the
+    # arm's #apps step is the join's publication of lane A's stage; its last line is the join's removal of the stage.)
+    a=$(lineno '      rm -rf "$APPCODE_STAGE" 2>> "$LOG"')
     b=$(printf '%s\n' "$IN" | grep -nE '^[[:space:]]*keystore_restore([[:space:]]|$)' | head -1 | cut -d: -f1)
     c=$(printf '%s\n' "$IN" | grep -nF '# Roamed prefs' | head -1 | cut -d: -f1)
-    chk "K4 [$sh] it follows the #apps block's fi and precedes # Roamed prefs" eval '[ -n "$a" ] && [ -n "$b" ] && [ -n "$c" ] && [ "$a" -lt "$b" ] && [ "$b" -lt "$c" ]'
+    chk "K4 [$sh] it follows the join's publication of lane A's stage and precedes # Roamed prefs" eval '[ -n "$a" ] && [ -n "$b" ] && [ -n "$c" ] && [ "$a" -lt "$b" ] && [ "$b" -lt "$c" ]'
   done
 
   chk "the harness ran clean (no undefined function, unbound variable or parse error)" eqv "$HARN" ""
@@ -457,7 +458,7 @@ L_FLAT='  for _ksf in "$KS_IN"/*.keys; do [ -e "$_ksf" ] || continue; rm -f "$_k
 L_KID='  case "$_u" in '"''"'|*[!0-9]*) return 1 ;; esac'
 L_AC='[ "$op" = "in" ] && rm -f "$STATE"/.armcred.* 2>/dev/null   # DIA-20260813-09: a new session must re-arm before ARM-PIN may claim PINSET'
 L_WB='    if [ "$_ksr" = 0 ] || [ "$_ksr" = 1 ]; then mv -f "$_kst" "$KS_MAP" 2>>"$LOG" || { _ksd=0; echo "[roamd] IN keystore-map rewrite FAILED -- the map is unchanged (NWP-20261124-24)" >> "$LOG"; }; else _ksd=0; fi'
-L_RIN='            print -r -- "[roamd] IN $(qn "$name") #apps code restored → user0 chooser $(date)" >> "$LOG"'
+L_RIN='          print -r -- "[roamd] IN $(qn "$name") #apps code restored → user0 chooser $(date)" >> "$LOG"'   # NWP-20261216-02: in the join's publication
 L_IOWN='      case "$_ksn" in '"''"'|*[!0-9]*) ;; ??????*) _kso=${_ksn%?????} ;; esac'
 L_IKEEP='    if [ -n "$_kso" ] && [ "$_kso" != "$_ksu" ] && userdir_has_record "$_kso"; then _ksj=$((_ksj + 1)); continue; fi'
 L_KFR='  if [ "$_kfr" = 5 ]; then rm -rf "$_krd" 2>>"$LOG"; return 5; fi'
@@ -498,7 +499,7 @@ mut "M6 the keystore_push retry is restored" '$0 == ENVIRON["L_KR"] {print "    
 mut "M7 this uid's keystore-in dir is not cleared" '$0 == ENVIRON["L_RMIN"] {next} {print}'
 mut "M8 the top-level import clear is restored" '$0 == ENVIRON["L_AC"] {print "[ \"$op\" = \"in\" ] && rm -f \"$KS_IMPORT\"/*.keys 2>/dev/null"} {print}'
 mut "M9 the map is written back whatever grep said" '$0 == ENVIRON["L_WB"] {print "    mv -f \"$_kst\" \"$KS_MAP\" 2>>\"$LOG\""; next} {print}'
-mut "N1 the keystore_restore call moved back inside the #apps branch" '$0 == ENVIRON["L_KR"] {next} {print} $0 == ENVIRON["L_RIN"] {print "        keystore_restore"}'
+mut "N1 the keystore_restore call moved back inside the #apps branch (since NWP-20261216-02, the join's publication)" '$0 == ENVIRON["L_KR"] {next} {print} $0 == ENVIRON["L_RIN"] {print "        keystore_restore"}'
 mut "N2 a second keystore_restore call added inside the #apps branch" '{print} $0 == ENVIRON["L_RIN"] {print "        keystore_restore"}'
 mut "N3 the keystore_restore call moved above ks_signin_reset" '$0 == ENVIRON["L_KR"] {next} $0 == ENVIRON["L_CALL"] {print "      keystore_restore"} {print}'
 mut "N4 the keystore_restore call removed" '$0 == ENVIRON["L_KR"] {next} {print}'

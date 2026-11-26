@@ -13,7 +13,8 @@
 # send, each with and without a name, against a table written out by hand; and net with each offered flag alone, all
 # and none. The PINS (comments stripped, string literals kept) hold the wiring in ProfileActivity:
 #   PIN security-delegate / preferences-delegate  showSecurity and showPreferences are exactly `showSettings();`
-#   PIN settings-rules     showSettings consults every row rule, showPassKeyPin its three
+#   PIN settings-rules     showSettings consults every row rule, showPassKeyPin its three; "Calls" (NWP-20261217-11)
+#                          is added only inside if (SettingsRows.calls(...))
 #   PIN settings-order     showSettings sweeps first (after its tabRoot, the Settings tab's root since the merge with
 #                          NWP-20261213-01's tab bar), adds the "Security" card before the "Preferences" card, the
 #                          headless card after both, then addGoogleSignOutCard (Superseded by NWP-20261122-22: "the
@@ -167,7 +168,7 @@ if settings is None: fl.append('showSettings not found')
 else:
     # NWP-20261122-22: yourApps, held and carriedAccess are gone with their rows (PIN removed-doors).
     for r in ('passKeyPin', 'standby', 'tie', 'vpn', 'throwawayNote', 'configuration', 'timeZone', 'helpSheet',
-              'delete', 'simLine'):
+              'delete', 'simLine', 'calls'):
         if settings.count('SettingsRows.%s(%s)' % (r, ARGS)) != 1:
             fl.append('showSettings does not consult SettingsRows.%s(%s) once' % (r, ARGS))
     if settings.count('SettingsRows.net(%s,MobileData.offered(st,offline),Hotspot.offered(st,offline),'
@@ -187,6 +188,11 @@ else:
     t = norm('labels.add("Mobile data, hotspot, location");actions.add(()->showNetPrefs());')
     i = settings.find(t)
     if i < 0 or not (guard(settings, i) or '').startswith('SettingsRows.net('): fl.append('the row Mobile data, hotspot, location is not under SettingsRows.net')
+    # NWP-20261217-11: "Calls" is added only inside if (SettingsRows.calls(...)), around its RelayCalls.shows test
+    # (test-relay-calls-java.sh pins the inner test, the probe and the screen).
+    i = settings.find('labels.add("Calls");')
+    if i < 0 or not any(c == 'SettingsRows.calls(%s)' % ARGS for c, o, e in ifs(settings) if o <= i <= e):
+        fl.append('the row Calls is not inside if (SettingsRows.calls(%s))' % ARGS)
 if pkp is None: fl.append('showPassKeyPin not found')
 else:
     for row, rule, act in (('Change passphrase', 'changePass', 'showChangePass(name)'),
@@ -402,6 +408,10 @@ mut "X5 helpSheet true offline" sr "CASE helpSheet-offline" \
   's/(static boolean helpSheet\([^)]*\) \{\n\s*return )!local\(sessionType\);/${1}!local(sessionType) || offline;/' || fails=$((fails+1))
 mut "X6 delete true when offline" sr "CASE delete-offline" \
   's/return hasName && !local\(sessionType\);/return hasName && (!local(sessionType) || offline);/' || fails=$((fails+1))
+mut "X7 calls true offline (NWP-20261217-11)" sr "CASE calls-stored-offline" \
+  's/return "STORED"\.equals\(sessionType\) && !offline && hasName;/return "STORED".equals(sessionType) \&\& hasName;/' || fails=$((fails+1))
+mut "P10 the Calls row outside SettingsRows.calls (NWP-20261217-11)" pa "PIN settings-rules" \
+  's/(final int relayGenNow = \+\+relayGen;\n\s*)if \(SettingsRows\.calls\(st, offline, hasName\)\) \{\n(\s*)(if \(RelayCalls\.shows\(relayRows\)\) \{[^\n]*\n)(\s*else probeRelayCalls\(relayGenNow\);\n)\s*\}\n/${1}${3}${2}if (SettingsRows.calls(st, offline, hasName)) probeRelayCalls(relayGenNow);\n/' || fails=$((fails+1))
 mut "P1 showPreferences draws its old screen again" pa "PIN preferences-delegate" \
   's/(private void showPreferences\(\) \{\n)        showSettings\(\);/$1        LinearLayout ll = menuScreen("Preferences", "how this profile behaves");\n        sectionCard(ll, null, new String[]{"Time zone"}, new Runnable[]{() -> showTimezonePicker()}, false);\n        finishMenuScreen(ll);/' \
   || fails=$((fails+1))

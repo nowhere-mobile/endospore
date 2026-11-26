@@ -174,6 +174,7 @@ suite() {  # suite <roamd.sh> <sh> [quiet] -> 0 all ok, 1 a case failed, 2 the h
         printf '%s() { echo "%s $*" >> "$C"; }\n' "$t" "$t"
       done
       printf '%s\n' 'vpn_preconsent_off() { :; }'
+      printf '%s\n' 'shortcut_late() { :; }   # NWP-20261217-10'
       printf '%s\n' 'od_watched() { shift; "$@" 2>&1; }'
       printf '%s\n' 'od_label_watched() { reown_restored "$2"; od_relabel "$1" "$2"; }'
       printf '%s\n' 'od_extdata_watched() { ( STATE=; od_extdata_watched_real "$@" ); }   # NWP-20261208-13' "$EXW"

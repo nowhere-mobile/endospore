@@ -123,8 +123,8 @@ suite() {
   case "$rc" in 0) ;; 1) fails=1 ;; 3) echo "  the class or the cases did not compile" >&2; nocompile=1 ;; *) return 2 ;; esac
 
   # W1/W2 every Switch the two activities build goes through GateSwitch.style(..., GatePalette.active()).
-  wrapped "$act" W1 7 || fails=1
-  wrapped "$prof" W2 8 || fails=1
+  wrapped "$act" W1 8 || fails=1 # the 8th: the binding form's call-relay switch (NWP-20261216-07)
+  wrapped "$prof" W2 9 || fails=1 # the 9th: Settings > Calls, the call relay's profile switch (NWP-20261217-11)
 
   # S0 GateSwitch.java exists and declares style once.
   if [ ! -f "$gs" ]; then

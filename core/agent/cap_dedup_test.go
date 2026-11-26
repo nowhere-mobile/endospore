@@ -38,7 +38,7 @@ func TestEveryLeaseFlavourOptsIntoSkipPresent(t *testing.T) {
 
 	gw := newGatewayClient(srv.URL, gwDefault)
 	refs := map[string]int64{"blob/a": 1}
-	if _, _, err := gw.lease(nil, nil, refs); err != nil {
+	if _, _, err := gw.lease(nil, nil, refs, nil); err != nil {
 		t.Fatalf("lease: %v", err)
 	}
 	if _, _, err := gw.leaseEntitled("p", nil, nil, refs, 1, 0, "", nil); err != nil {

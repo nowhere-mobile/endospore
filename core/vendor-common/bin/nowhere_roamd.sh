@@ -191,11 +191,19 @@ export NOWHERE_CARRY_ESSENTIAL_MEDIA="${NOWHERE_CARRY_ESSENTIAL_MEDIA:-1}"
 # multi-device.md's stale "roamd does not set NOWHERE_CARRY_ESSENTIAL" note, which I corrected in this
 # same session. A flag is not shipped until something exports it.
 export NOWHERE_SEQ_GUARD="${NOWHERE_SEQ_GUARD:-0}"
+# NWP-20261209-03 (slice 1b of docs/multi-device-convergence.md): first-wins carry across the vault, #de, #keys and
+# #apps (core/agent/converge.go). OFF by default and on every ring: unset/0 = off, "measure" = counts only, 1 = on.
+export NOWHERE_CONVERGE="${NOWHERE_CONVERGE:-0}"
 # NWP-20261202-18 (S5 of docs/media-after-gate.md §8, Q106): user media restored after the gate. The `restore`
 # this daemon runs reads it (media_after_gate.go:mediaAfterGateOn, from mediaRestorePlan); on only when exactly
 # "1". ON by default since S7's lynx run (NWP-20261116-58, docs/media-after-gate.md §8); a conf that sets it to 0
 # (the device conf or a ring conf) turns it off. mediad exports the same flag, with the same default, for its lander.
 export NOWHERE_MEDIA_AFTER_GATE="${NOWHERE_MEDIA_AFTER_GATE:-1}"
+# NWP-20261217-01 (docs/product-decisions.md, 2026-11-22: "all of shared storage restores after the gate, not only
+# Q106's folders"): the widened split, on only when exactly "1" and only with NOWHERE_MEDIA_AFTER_GATE. The `restore`
+# this daemon runs reads it once (media_after_gate.go:mediaAfterGateAllOn, from mediaRestorePlan) and records the rule
+# in the after-gate marker. OFF by default until the device run. mediad needs no export: its lander reads the marker.
+export NOWHERE_MEDIA_AFTER_GATE_ALL="${NOWHERE_MEDIA_AFTER_GATE_ALL:-0}"
 export SSL_CERT_DIR=/system/etc/security/cacerts
 # The agent auto-discovers the device's own per-network DNS (privacy: no public-resolver leak), with a
 # public fallback only if discovery fails. Set NOWHERE_DNS=host[:port] to force a specific resolver.
@@ -248,7 +256,11 @@ export NOWHERE_BLOBCACHE="$STATE"
 #    Android/data would fail this walk at every tap. ~~The chown walks keep no prune: `chown -R` crossed the overlays
 #    and mediad answers that chown (NWP-20260908-19).~~ (superseded by NWP-20261213-09: reown_ext_appdata's two
 #    counted chown walks take prune and -xdev too, since mediad's read-only overlay refuses their chown
-#    (od_extdata_watched's header). reown_restored's chown walk still takes none.)
+#    (od_extdata_watched's header). ~~reown_restored's chown walk still takes none.~~ (superseded by NWP-20261123-31:
+#    reown_restored's counted walk takes prune and -xdev too. Its walk is od_label_watched's hand-back of every volume,
+#    the shared-storage one included, so an app whose Android/data has a mediad overlay under it -- an app's offline
+#    downloads or content packs -- failed that walk at every tap: each chown in the overlay is EPERM, xargs exits 124,
+#    the hold was kept and the app stayed suspended (frankel 0.5.61, beta report NW-9f73e7a72254).)
 #  - The tool's stderr goes to $LOG through xargs's. No WARN line names a package or a path.
 #  - Device check left to the merger: xargs is toybox like find, and each batch execs /system/bin/sh from roamd's
 #    domain, as the `-exec sh -c` form did; a lynx tap-restore must show no AVC denial for find, xargs or sh.
@@ -307,9 +319,16 @@ reown_restored() {
   target=$((uid * 100000 + appid))
   # NWP-20261207-05: `chown -h` on every entry find lists (the dir itself included) changes what `chown -R` changed:
   # toybox chown -R implies -h and never follows a link (its help text, toys/posix/chgrp.c: "-R Recurse into
-  # subdirectories (implies -h)"). No -xdev, as -R has none. chown's stderr goes to OD_LABEL_LOG ($LOG).
+  # subdirectories (implies -h)"). ~~No -xdev, as -R has none.~~ (superseded by NWP-20261123-31: the counted walk
+  # prunes every mountpoint under PKGDIR and takes -xdev, as reown_ext_appdata's walks do since NWP-20261213-09. A
+  # mediad overlay's files are mediad's to serve and it refuses their chown, so walking into one failed the whole
+  # hand-back and kept the hold for good. A CE or DE dir has no mountpoint under it, so its walk is unchanged.)
+  # chown's stderr goes to OD_LABEL_LOG ($LOG).
+  # The uncounted `chown -R` below (sign-in's remap_per_pkg, and od_label_watched's foreground fallback when its count
+  # file cannot be made) keeps no prune on purpose: its status is not read, so an overlay's EPERM lines cannot keep a
+  # hold -- they reach $LOG and the next step runs -- and sign-in's CE/DE reown stays exactly as it was.
   if [ -n "${OD_LABEL_COUNT:-}" ]; then
-    od_walk none 3 chown -h "$target:$target" "$pkgdir" \
+    od_walk prune 3 chown -h "$target:$target" "$pkgdir" -xdev \
       || { echo "[roamd] WARN reown_restored: the chown walk FAILED -- not reowned, status 2 (NWP-20261209-04)" >> "$LOG"; return 2; }
   else
     chown -R "$target:$target" "$pkgdir" 2>> "$LOG"
@@ -1018,8 +1037,13 @@ $1
 # NWP-20261130-03: od_fetch_data PKG -- place PKG's skipped CE/DE data into its on-demand hold before anything installs
 # or restores it. 0 when both lists were read and neither names PKG, or the fetch placed it; 1 on a failure (the list
 # keeps PKG) and when a list is missing or unreadable: an unknown state never permits an install or a restore.
+# NWP-20261216-03: od_fetch_data PKG [STAGE] -- STAGE (materializeapp only) is the login daemon's sealed stage of PKG's
+# data, /data/nowhere/matapp/<uid>/.oddata/<pkg> (oddata_prefetch.go). fetch-oddata reads each chunk from it, checked
+# against its hash, and from the store only what it lacks. A STAGE that is not a directory, or a link at it or at any
+# of its three parents (.oddata, <uid>, matapp), is not handed on: the fetch then reads every chunk from the store.
 od_fetch_data() {
-  local pkg="$1" _st _t0 _rc _vol _pm
+  local pkg="$1" _st _t0 _rc _vol _pm _ost=""
+  if [ -n "${2:-}" ] && [ -d "$2" ] && [ ! -L "$2" ] && [ ! -L "${2%/*}" ] && [ ! -L "${2%/*/*}" ] && [ ! -L "${2%/*/*/*}" ]; then _ost="$2"; fi
   od_list_state "$pkg"; _st=$?
   case "$_st" in
     0) ;;
@@ -1037,7 +1061,7 @@ od_fetch_data() {
   # staged for the fetch below (NWP-20261205-18).
   [ -f "$STATE/.fido2hmac" ] && _fh_v="$(cat "$STATE/.fido2hmac")"
   _t0=$(_ms)
-  NOWHERE_ODFETCH_DIR="$STATE/odfetch.$uid" NOWHERE_PHASE=apps NOWHERE_OD_CANCEL="$STATE/od-cancel" \
+  NOWHERE_ODFETCH_DIR="$STATE/odfetch.$uid" NOWHERE_PHASE=apps NOWHERE_OD_CANCEL="$STATE/od-cancel" NOWHERE_ODDATA_STAGE="$_ost" \
     NOWHERE_SE_SECRET="$(pwv "$_se_v")" NOWHERE_FIDO2_HMAC="$(pwv "$_fh_v")" "$AGENT" fetch-oddata s3 "$name" "$(pw "$pass")" "$pkg" "/data/user/$uid" "/data/user_de/$uid" >> "$LOG" 2>&1
   _rc=$?
   if [ "$_rc" != 0 ]; then
@@ -2596,6 +2620,19 @@ rm -f "$REQ"                           # consume creds immediately -- RAM-only, 
 # healthprobe (NWP-20261201-08) qualifies because it reads one `dumpsys activity oom` for the login daemon's health
 # checks and writes only $RES and $LOG, so there is nothing the RW lane could be mutating. It takes no passphrase. It
 # is here because the login daemon's domain may not run `dumpsys activity`, and a check must not wait behind a seal.
+# inputprobe (NWP-20261216-01) qualifies because it reads one `dumpsys input` when the gate's input-stall trace fires,
+# and writes only $RES and $LOG, so there is nothing the RW lane could be mutating. It takes no passphrase and no uid
+# (the gate is user 0). It is here because neither the chooser's nor the login daemon's domain may run `dumpsys input`.
+# wifirecovery (NWP-20261217-17) qualifies because it reads `dumpsys wifi`, `dumpsys connectivity`, `ip route show
+# table all` and `ip neigh show` after a user switch, and writes only $RES and $LOG, so there is nothing the RW lane
+# could be mutating. It may send ONE ICMP echo to the Wi-Fi router (only when the current Wi-Fi network is not
+# validated), and it changes no setting. The agent keeps the dumps in memory and prints one line of integers, so
+# nothing of them persists. It takes no passphrase: line 2 carries since_ms and line 4 until_ms. It is here because
+# the login daemon's domain may not run those dumps.
+# barsprobe (NWP-20261217-21) qualifies because it reads one `dumpsys statusbar` for an issue report, and writes only
+# $RES and $LOG, so there is nothing the RW lane could be mutating. It takes no passphrase and no uid (the status bar's
+# disable flags are the device's). It is here because neither the chooser's nor the login daemon's domain may run
+# `dumpsys statusbar`.
 #
 # vpnstate (NWP-20261202-43) qualifies because it runs three read-only `settings get` reads and at most one read-only
 # `dumpsys package` for an issue report, and writes only $RES and $LOG, so there is nothing the RW lane could be
@@ -2628,6 +2665,9 @@ if [ "$LANE" = "ro" ]; then
   case "$op" in
     storagebreakdown|sealdelta|uiderrors|alarmrelay|healthprobe|playrestart|gmsexits|mediaexits|gmsstate|vpnstate) ;;
     odblock) ;;
+    wifirecovery) ;;
+    inputprobe) ;;
+    barsprobe) ;;
     *) echo "ERR-LANE" > "$RES" 2>/dev/null; chmod 600 "$RES" 2>/dev/null
        echo "[roamd] ro-lane REFUSED op=$op (not on the read-only allowlist) $(date)" >> "$LOG"
        exit 0 ;;
@@ -3127,7 +3167,7 @@ KSDROP_EOF
     done
     _ka=$((_ka + 1))
     _kwl=0; if [ -f "$STATE/seal.refusal-why" ]; then _kwl=$(wc -l < "$STATE/seal.refusal-why" 2>/dev/null | tr -cd '0-9'); [ -n "$_kwl" ] || _kwl=0; fi   # NWP-20261203-22: this attempt's mark
-    NOWHERE_CARRY_ESSENTIAL=0 NOWHERE_CARRY_ESSENTIAL_MEDIA=0 \
+    NOWHERE_ROUND="$(cat "$STATE/converge.round" 2>/dev/null)" NOWHERE_CARRY_ESSENTIAL=0 NOWHERE_CARRY_ESSENTIAL_MEDIA=0 \
       NOWHERE_SE_SECRET="$(pwv "$_se_v")" NOWHERE_FIDO2_HMAC="$(pwv "$_fh_v")" timeout -k 5 3600 "$AGENT" push s3 "${name}#keys" "$(pw "$pass")" "$KSTAGE" >> "$LOG" 2>&1; kret=$?
     [ "$kret" = 0 ] && break
     print -r -- "[roamd] OUT $(qn "$name") #keys push attempt $_ka rc=$kret $(date)" >> "$LOG"
@@ -5590,8 +5630,14 @@ EOT
 #
 # RESIDUAL (the handset proof settles it): the design assumes the unload saves synchronously and the next call reloads
 # from disk. If it does not, the fallback is a framework patch with a docs/framework-patches.md row, a later slice.
-# DEFERRED: an absent owner's shortcut coming back when the app is installed later in the session (its launcher.db row
-# is gone by then). Logs carry COUNTS, a class word and the uid only, never a package, an id, a URL or a label.
+# BUILT (NWP-20261217-10, docs/product-decisions.md 2026-11-22, "a pinned shortcut whose app comes back later in the
+# session returns by saving its home-screen row at sign-in (option (a)), not by a framework patch"): an owner installed
+# later in the session gets its shortcut back from the odrestore op's shortcut_late, which puts the owner's saved
+# home-screen row (homerows) back into launcher.db, then places its ShortcutService state between two unloads and
+# verifies it after a third. Two residuals: a bundled system owner installed later never reaches odrestore
+# (AppInstallReceiver.heal skips bundled system apps), so it returns at the next sign-in; and a saved row whose cell was
+# taken this session (`occupied`) is dropped. Logs carry COUNTS, a class word and the uid only, never a package, an id,
+# a URL or a label.
 
 # shortcut_xml FROM TO IN OUT: one tag per line (a break before every `<`, blank lines dropped), and in each attribute
 # exactly two rewrites: (a) a value that starts with /data/system_ce/FROM/ gets /data/system_ce/TO/; (b) the value of an
@@ -5746,6 +5792,12 @@ EOT
   done
   if [ "$_bad" = 0 ] && [ -s "$_w/carry" ]; then
     cut -d' ' -f1 "$_w/carry" | LC_ALL=C sort -u > "$_new/.waiting" 2>/dev/null || _bad=1
+  fi
+  # NWP-20261217-09: the waiting owners' home-screen rows (homerows, saved by shortcut_rows_grant) ride along; the
+  # rows of an owner that left .waiting are dropped. No matching row -> no file.
+  if [ "$_bad" = 0 ] && [ -s "$_new/.waiting" ] && [ -f "$_rec/homerows" ]; then
+    awk -F'\t' 'FILENAME == ARGV[1] { k[$0] = 1; next } ($1 in k)' "$_new/.waiting" "$_rec/homerows" > "$_w/h" 2>/dev/null || _bad=1
+    if [ "$_bad" = 0 ] && [ -s "$_w/h" ]; then mv -f "$_w/h" "$_new/homerows" 2>/dev/null || _bad=1; fi
   fi
   if [ "$_bad" = 0 ] && [ ! -f "$_new/user.xml" ] && [ -f "$_rec/user.xml" ] && [ "$((_nn+_nw))" != 0 ]; then
     cp "$_rec/user.xml" "$_new/user.xml" 2>/dev/null || _bad=1
@@ -5910,6 +5962,286 @@ shortcut_apply() {
     return 0
   fi
   echo "[roamd] shortcuts: placed for user $_uid: $_np owner(s), $_nw waiting for install, userfile=$_uf, $(( $(_ms) - _t0 )) ms (NWP-20261202-13) $(date)" >> "$LOG"
+  shortcut_rows_grant "$_uid"
+  return 0
+}
+
+# NWP-20261217-09, option (a) of docs/product-decisions.md 2026-11-22, "a pinned shortcut whose app comes back later in
+# the session returns by saving its home-screen row at sign-in (option (a)), not by a framework patch". Launcher3
+# deletes the launcher.db itemType=6 row of a shortcut whose owner it cannot find, so the row of an owner this grant
+# left waiting is saved HERE, before switch-in: relabel_launcher has put the roamed launcher.db in place and Launcher3
+# has not loaded it yet. THE RECORD (the contract's (4)) is homerows in nowhere-shortcuts beside .waiting, 0600,
+# written only by roamd, holding only lines of owners in .waiting; one line per row, TAB-separated, as
+# nowhere_seed_home save-shortcuts writes it. The seal carries the waiting owners' lines on.
+# Run as the LAST step of shortcut_apply's success path (after the marker), so the grant lane's order is unchanged:
+#   PUT: an owner with homerows lines that is not in .waiting was placed by this grant: put-shortcuts puts its rows
+#        back; exit 0 drops its lines, any other exit keeps them for the next grant (a duplicate is skipped as `dup`).
+#   SAVE: with .waiting non-empty, save-shortcuts reads the waiting owners' rows; each waiting owner keeps the rows just
+#        saved, else its old lines. homerows.new, then mv; removed when empty.
+# After every tool call, each launcher.db -wal, -shm and -journal takes launcher.db's owner and SELinux context: a file
+# this root process creates takes bare s0 (seed_aurora_installer's note), and Launcher3 could not open its db.
+# It never blocks the sign-in: each failure keeps the old homerows. Tool stderr goes to /dev/null and its stdout is
+# read for counts only. An image whose tool predates the modes answers exit 2 (nomode): nothing more is done. The log
+# line carries counts and a class word: ok, nodb, notool, nomode, dbfail, nodock or writefail.
+shortcut_rows_grant() {
+  local _uid="$1"; local _rec="${SHORTCUT_USER_ROOT:-/data/user}/$1/com.nowhere.chooser/files/nowhere-shortcuts"
+  local _db="${SHORTCUT_USER_ROOT:-/data/user}/$1/com.android.launcher3/databases/launcher.db"
+  local _tool="${SEEDHOME_TOOL:-/system/bin/nowhere_seed_home}"
+  local _hr; local _wt; local _w; local _m; local _p; local _s; local _out; local _rc; local _n; local _own; local _ctx; local _fix; local _old
+  local _cls=ok; local _np=0; local _ns=0; local _nk=0; local _nd=0; local _nt=0; local _abort=0
+  _hr="$_rec/homerows"; _wt="$_rec/.waiting"; _w="$_rec/.homerows.w"
+  if [ -f "$_hr" ]; then
+    _nt=$(grep -c '' "$_hr" 2>/dev/null)
+    case "$_nt" in ''|*[!0-9]*) _nt=0 ;; esac
+  fi
+  _nk=$_nt
+  if [ ! -s "$_wt" ] && [ "$_nt" = 0 ]; then
+    rm -f "$_hr" 2>/dev/null; _nk=0
+  elif [ ! -f "$_db" ]; then
+    _cls=nodb
+  elif [ ! -x "$_tool" ]; then
+    _cls=notool
+  else
+    rm -rf "$_w" 2>/dev/null
+    if ! ( umask 077; mkdir "$_w" && : > "$_w/jobs" && : > "$_w/retry" && : > "$_w/saved" ) 2>/dev/null; then
+      _cls=writefail; _abort=1
+    else
+      # The jobs: one put per owner of homerows that is not waiting, then one save when any owner is waiting.
+      if [ "$_nt" != 0 ]; then
+        cut -f1 "$_hr" 2>/dev/null | LC_ALL=C sort -u | while IFS= read -r _p; do
+          [ -n "$_p" ] || continue
+          [ -s "$_wt" ] && grep -qxF -- "$_p" "$_wt" 2>/dev/null && continue
+          printf 'put %s\n' "$_p"
+        done >> "$_w/jobs" 2>/dev/null || _abort=1
+      fi
+      if [ -s "$_wt" ]; then printf 'save -\n' >> "$_w/jobs" 2>/dev/null || _abort=1; fi
+      [ "$_abort" = 0 ] || _cls=writefail
+    fi
+    while [ "$_abort" = 0 ] && read -r _m _p; do
+      if [ "$_m" = put ]; then
+        _out=$("$_tool" put-shortcuts "$_db" "$_p" "$_hr" </dev/null 2>/dev/null); _rc=$?
+      else
+        _out=$("$_tool" save-shortcuts "$_db" "$_wt" "$_w/saved" </dev/null 2>/dev/null); _rc=$?
+      fi
+      # The fix-up: launcher.db's owner and context onto each side file the tool's connection left, stdio /dev/null.
+      _fix=0
+      _own=$(stat -c %u:%g "$_db" 2>/dev/null); _ctx=$(stat -c %C "$_db" 2>/dev/null)
+      for _s in -wal -shm -journal; do
+        [ -e "$_db$_s" ] || continue
+        { [ -n "$_own" ] && [ -n "$_ctx" ] && chown "$_own" "$_db$_s" </dev/null >/dev/null 2>&1 \
+          && chcon -h "$_ctx" "$_db$_s" </dev/null >/dev/null 2>&1; } || _fix=1
+      done
+      if [ "$_rc" = 2 ]; then
+        _cls=nomode; _abort=1
+      elif [ "$_fix" != 0 ]; then
+        _cls=writefail
+        [ "$_m" = put ] || _abort=1
+      elif [ "$_rc" != 0 ]; then
+        if [ "$_cls" = ok ]; then
+          case "$_rc" in 4) _cls=writefail ;; 5) _cls=nodock ;; *) _cls=dbfail ;; esac
+        fi
+        [ "$_m" = put ] || _abort=1
+      fi
+      if [ "$_m" = put ]; then
+        if [ "$_rc" = 0 ] && [ "$_fix" = 0 ]; then
+          _n=${_out#put }; _n=${_n%% *}
+          case "$_out" in put\ *) ;; *) _n=0 ;; esac
+          case "$_n" in ''|*[!0-9]*) _n=0 ;; esac
+          _np=$((_np+_n))
+        else
+          printf '%s\n' "$_p" >> "$_w/retry" 2>/dev/null || { _cls=writefail; _abort=1; }
+        fi
+      fi
+    done < "$_w/jobs"
+    if [ "$_abort" = 0 ]; then
+      _old="$_hr"; [ -f "$_hr" ] || _old=/dev/null
+      # The new homerows: each waiting owner's rows just saved, else its old lines; then a failed put's old lines.
+      if awk -F'\t' -v out="$_w/new" -v wt="$_wt" -v rt="$_w/retry" '
+          BEGIN { while ((getline l < wt) > 0) w[l] = 1; while ((getline l < rt) > 0) r[l] = 1 }
+          FILENAME == ARGV[1] { if ($1 in w) { s[$1] = 1; print > out; ns++ }; next }
+          (($1 in w) && !($1 in s)) || ($1 in r) { print > out; nk++ }
+          END { printf "%d %d\n", ns, nk }' "$_w/saved" "$_old" > "$_w/n" 2>/dev/null \
+        && read -r _ns _nk < "$_w/n"; then
+        case "$_ns" in ''|*[!0-9]*) _ns=0 ;; esac
+        case "$_nk" in ''|*[!0-9]*) _nk=0 ;; esac
+        if [ "$((_ns+_nk))" = 0 ]; then
+          rm -f "$_hr" 2>/dev/null || _abort=1
+        elif ! { mv -f "$_w/new" "$_hr.new" && chmod 600 "$_hr.new" && mv -f "$_hr.new" "$_hr"; } 2>/dev/null; then
+          _abort=1
+        fi
+        [ "$_abort" = 0 ] || _cls=writefail
+      else
+        _cls=writefail; _abort=1
+      fi
+    fi
+    if [ "$_abort" != 0 ]; then _ns=0; _nk=$_nt; fi
+    rm -rf "$_w" "$_hr.new" 2>/dev/null
+  fi
+  _nd=$((_nt-_nk)); [ "$_nd" -ge 0 ] || _nd=0
+  echo "[roamd] shortcuts: home rows for user $_uid: put=$_np saved=$_ns kept=$_nk dropped=$_nd ($_cls) (NWP-20261217-09) $(date)" >> "$LOG"
+  return 0
+}
+
+# NWP-20261217-10 (docs/product-decisions.md 2026-11-22, option (a)): `shortcut_late <uid> <pkg>`, from the odrestore
+# op, gives a WAITING owner its pinned shortcut back when its app is installed later in the session. It does nothing,
+# and logs nothing, unless this session's apply ran ($STATE/.shortcutsapplied.<uid>), <pkg> is a line of the record's
+# .waiting and the record holds packages/<pkg>.xml. Then, in this order:
+#   STAGE   (before any unload) in <CE root>/<uid>/.nowhere-shortcuts-late-stage: the package file and its bitmaps,
+#           and each record launcher file's `<pkg> @U@` block, converted to <uid>.
+#   UNLOAD 1, then each launcher file is built in the stage: the live one (abx2xml) with the staged block inserted,
+#           unless it already lists `<pkg> <uid>`; with no live file, the block alone as shortcut_apply builds one.
+#           shortcuts.xml from the record only when the live one is absent. Each live launcher file's cksum (or its
+#           absence) is recorded.
+#   ROWS FIRST: the owner's homerows lines go back into launcher.db (nowhere_seed_home put-shortcuts) before any
+#           ShortcutService file is placed. Once a pin is live the seal drops the owner from .waiting and its lines
+#           with it, so a pin placed before a failed put would lose the row. Any tool exit but 0 places nothing.
+#   UNLOAD 2, the checksums compared (a change: raced, nothing placed), then renames only, and shortcut_apply's
+#           chown, chmod and restorecon.
+#   VERIFY: UNLOAD 3 and the placed launcher files read back. A stale reload between unload 2 and the renames saves
+#           over them; then the block is gone (raced) and <pkg> stays waiting with its lines.
+# Launcher3 caches its next item id at load, so a put that inserted a row restarts it, whatever the placement did.
+# Only full success takes <pkg> off .waiting and drops its homerows lines (an `occupied` line with them: the cell was
+# taken this session). Every error stream goes to /dev/null (paths name packages); the one log line carries counts,
+# a class word and the uid. The stage is removed on every return.
+shortcut_late() {
+  local _uid="$1"; local _pkg="$2"; local _rec="${SHORTCUT_USER_ROOT:-/data/user}/$1/com.nowhere.chooser/files/nowhere-shortcuts"
+  local _live="${SHORTCUT_CE_ROOT:-/data/system_ce}/$1/shortcut_service"; local _stg="${SHORTCUT_CE_ROOT:-/data/system_ce}/$1/.nowhere-shortcuts-late-stage"
+  local _ldb="${SHORTCUT_USER_ROOT:-/data/user}/$1/com.android.launcher3/databases/launcher.db"
+  local _tool="${SEEDHOME_TOOL:-/system/bin/nowhere_seed_home}"
+  local _nl='
+'
+  local _t0; local _f; local _n; local _c; local _o; local _x; local _rc; local _out; local _cnt; local _cls=""; local _bad=0
+  local _rows=0; local _put=0; local _dup=0; local _occ=0; local _stop=no
+  rm -rf "$_stg" 2>/dev/null
+  [ -e "$STATE/.shortcutsapplied.$_uid" ] || return 0
+  [ -n "$(printf '%s\n' "$_pkg" | grep -Ex '[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+' 2>/dev/null)" ] || return 0
+  grep -qxF -- "$_pkg" "$_rec/.waiting" 2>/dev/null || return 0
+  [ -f "$_rec/packages/$_pkg.xml" ] || return 0
+  _t0=$(_ms 2>/dev/null)
+  while :; do
+    if ! command -v xml2abx >/dev/null 2>&1 || ! command -v abx2xml >/dev/null 2>&1; then _cls=notool; break; fi
+    # STAGE: every conversion from the record happens here, before the first unload.
+    mkdir -p "$_stg/packages" "$_stg/launchers" "$_stg/bitmaps" "$_stg/.w" 2>/dev/null || { _cls=stagefail; break; }
+    { printf '%s @U@\n' "$_pkg" > "$_stg/.w/keys" && ( : > "$_stg/.w/names" ) && ( : > "$_stg/.w/ck" ); } 2>/dev/null || { _cls=stagefail; break; }
+    { shortcut_xml @U@ "$_uid" "$_rec/packages/$_pkg.xml" "$_stg/.w/x" \
+      && xml2abx "$_stg/.w/x" "$_stg/packages/$_pkg.xml" </dev/null >/dev/null 2>&1; } 2>/dev/null || _bad=1
+    if [ -d "$_rec/bitmaps/$_pkg" ]; then cp -R "$_rec/bitmaps/$_pkg" "$_stg/bitmaps/" 2>/dev/null || _bad=1; fi
+    for _f in "$_rec"/launchers/*.xml; do
+      [ "$_bad" = 0 ] && [ -f "$_f" ] || continue
+      _n=${_f##*/}; _n=${_n%.xml}
+      [ -n "$(printf '%s\n' "$_n" | grep -Ex '[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+' 2>/dev/null)" ] || continue
+      shortcut_pins blocks "$_stg/.w/keys" "$_f" > "$_stg/.w/b" 2>/dev/null || { _bad=1; continue; }
+      [ -s "$_stg/.w/b" ] || continue
+      { shortcut_xml @U@ "$_uid" "$_stg/.w/b" "$_stg/.w/blk.$_n" && printf '%s\n' "$_n" >> "$_stg/.w/names"; } 2>/dev/null || _bad=1
+    done
+    [ "$_bad" = 0 ] && [ -s "$_stg/.w/names" ] || { _cls=stagefail; break; }
+    # UNLOAD 1: the live launcher files are read only after it.
+    if ! cmd shortcut unload-user --user "$_uid" </dev/null >/dev/null 2>&1; then _cls=unload-failed; break; fi
+    while IFS= read -r _n; do
+      _f="$_live/launchers/$_n$_uid.xml"
+      if [ -f "$_f" ]; then
+        _c=$(cksum "$_f" 2>/dev/null) || { _bad=1; continue; }
+        printf '%s %s\n' "$_n" "$_c" >> "$_stg/.w/ck" 2>/dev/null || _bad=1
+        # abx2xml indents its output: shortcut_xml (FROM = TO = <uid>, no rewrite) puts every tag at column zero,
+        # where shortcut_pins matches it.
+        { abx2xml "$_f" "$_stg/.w/r" </dev/null >/dev/null 2>&1 \
+          && shortcut_xml "$_uid" "$_uid" "$_stg/.w/r" "$_stg/.w/l"; } 2>/dev/null || { _bad=1; continue; }
+        _o=$(shortcut_pins list "$_stg/.w/l" 2>/dev/null)
+        case "$_nl$_o$_nl" in *"$_nl$_pkg $_uid$_nl"*) continue ;; esac
+        { shortcut_pins insert "$_stg/.w/blk.$_n" "$_stg/.w/l" > "$_stg/.w/m" \
+          && xml2abx "$_stg/.w/m" "$_stg/launchers/$_n$_uid.xml" </dev/null >/dev/null 2>&1; } 2>/dev/null || _bad=1
+      else
+        printf '%s absent\n' "$_n" >> "$_stg/.w/ck" 2>/dev/null || _bad=1
+        { shortcut_pins keep "$_stg/.w/keys" "$_rec/launchers/$_n.xml" > "$_stg/.w/k" \
+          && shortcut_xml @U@ "$_uid" "$_stg/.w/k" "$_stg/.w/x" \
+          && xml2abx "$_stg/.w/x" "$_stg/launchers/$_n$_uid.xml" </dev/null >/dev/null 2>&1; } 2>/dev/null || _bad=1
+      fi
+    done < "$_stg/.w/names"
+    if [ ! -f "$_live/shortcuts.xml" ] && [ -f "$_rec/user.xml" ]; then
+      printf '%s absent\n' .user >> "$_stg/.w/ck" 2>/dev/null || _bad=1
+      { shortcut_xml @U@ "$_uid" "$_rec/user.xml" "$_stg/.w/x" \
+        && xml2abx "$_stg/.w/x" "$_stg/shortcuts.xml" </dev/null >/dev/null 2>&1; } 2>/dev/null || _bad=1
+    fi
+    [ "$_bad" = 0 ] || { _cls=stagefail; break; }
+    # ROWS FIRST: the owner's saved home-screen rows, before any ShortcutService file is placed.
+    _rows=$(awk -v p="$_pkg" '$1 == p { n++ } END { print n + 0 }' "$_rec/homerows" 2>/dev/null)
+    case "$_rows" in ''|*[!0-9]*) _rows=0 ;; esac
+    if [ "$_rows" != 0 ]; then
+      if [ ! -x "$_tool" ]; then _cls=notool; break; fi
+      _out=$("$_tool" put-shortcuts "$_ldb" "$_pkg" "$_rec/homerows" </dev/null 2>/dev/null); _rc=$?
+      case "$_rc" in
+        0) ;;
+        2) _cls=nomode; break ;;
+        4) _cls=writefail; break ;;
+        5) _cls=nodock; break ;;
+        *) _cls=dbfail; break ;;
+      esac
+      _cnt=$(printf '%s\n' "$_out" | awk 'NF == 8 && $1 == "put" && $3 == "dup" && $5 == "occupied" && $7 == "malformed" \
+        && $2 ~ /^[0-9]+$/ && $4 ~ /^[0-9]+$/ && $6 ~ /^[0-9]+$/ && $8 ~ /^[0-9]+$/ { print $2 " " $4 " " $6; exit }')
+      # An exit 0 whose line does not parse may have inserted rows: restart the launcher, place nothing.
+      [ -n "$_cnt" ] || { _stop=yes; _cls=dbfail; break; }
+      _put=${_cnt%% *}; _x=${_cnt#* }; _dup=${_x%% *}; _occ=${_x#* }
+      [ "$_put" = 0 ] || _stop=yes
+      # The put may have made launcher.db's -wal, -shm or -journal as root: each takes the db's owner and label.
+      _o=$(stat -c %u:%g "$_ldb" 2>/dev/null); _c=$(stat -c %C "$_ldb" 2>/dev/null)
+      for _x in -wal -shm -journal; do
+        [ -e "$_ldb$_x" ] || continue
+        { [ -n "$_o" ] && chown "$_o" "$_ldb$_x" </dev/null >/dev/null 2>&1; } || _bad=1
+        { [ -n "$_c" ] && chcon -h "$_c" "$_ldb$_x" </dev/null >/dev/null 2>&1; } || _bad=1
+      done
+      [ "$_bad" = 0 ] || { _cls=placefail; break; }
+    fi
+    # UNLOAD 2, then the checksums: a launcher file written since unload 1 places nothing.
+    if ! cmd shortcut unload-user --user "$_uid" </dev/null >/dev/null 2>&1; then _cls=unload-failed; break; fi
+    while IFS= read -r _x; do
+      _n=${_x%% *}; _c=${_x#* }
+      if [ "$_n" = .user ]; then _f="$_live/shortcuts.xml"; else _f="$_live/launchers/$_n$_uid.xml"; fi
+      if [ "$_c" = absent ]; then [ ! -e "$_f" ] || _bad=1; else [ "$(cksum "$_f" 2>/dev/null)" = "$_c" ] || _bad=1; fi
+    done < "$_stg/.w/ck"
+    [ "$_bad" = 0 ] || { _cls=raced; break; }
+    # PLACE: renames only, no conversion between unload 2 and here; then shortcut_apply's owner, mode and label.
+    mkdir -p "$_live/packages" "$_live/launchers" "$_live/bitmaps" 2>/dev/null || _bad=1
+    for _f in "$_stg"/packages/*.xml "$_stg"/launchers/*.xml; do
+      [ -f "$_f" ] || continue
+      mv -f "$_f" "$_live/${_f#"$_stg"/}" 2>/dev/null || _bad=1
+    done
+    if [ -d "$_stg/bitmaps/$_pkg" ]; then
+      rm -rf "$_live/bitmaps/$_pkg" 2>/dev/null; mv -f "$_stg/bitmaps/$_pkg" "$_live/bitmaps/$_pkg" 2>/dev/null || _bad=1
+    fi
+    if [ -f "$_stg/shortcuts.xml" ]; then mv -f "$_stg/shortcuts.xml" "$_live/shortcuts.xml" 2>/dev/null || _bad=1; fi
+    chown -R system:system "$_live" </dev/null >/dev/null 2>&1 || _bad=1
+    find "$_live" -type d -exec chmod 700 {} + </dev/null >/dev/null 2>&1 || _bad=1
+    find "$_live" -type f -exec chmod 600 {} + </dev/null >/dev/null 2>&1 || _bad=1
+    restorecon -R "$_live" </dev/null >/dev/null 2>&1 || _bad=1
+    [ "$_bad" = 0 ] || { _cls=placefail; break; }
+    # VERIFY: UNLOAD 3 saves what the service holds; a good placement survives it.
+    if ! cmd shortcut unload-user --user "$_uid" </dev/null >/dev/null 2>&1; then _cls=unload-failed; break; fi
+    _cls=raced
+    while IFS= read -r _n; do
+      _f="$_live/launchers/$_n$_uid.xml"
+      [ -f "$_f" ] && abx2xml "$_f" "$_stg/.w/r" </dev/null >/dev/null 2>&1 || continue
+      shortcut_xml "$_uid" "$_uid" "$_stg/.w/r" "$_stg/.w/v" 2>/dev/null || continue
+      _o=$(shortcut_pins list "$_stg/.w/v" 2>/dev/null)
+      case "$_nl$_o$_nl" in *"$_nl$_pkg $_uid$_nl"*) _cls=placed ;; esac
+    done < "$_stg/.w/names"
+    [ "$_cls" = placed ] || break
+    # Full success: the owner's homerows lines go, then the owner leaves .waiting (each a .new, then mv). Lines
+    # first: a .waiting written without them still leaves the record holding only waiting owners' lines.
+    if [ -f "$_rec/homerows" ]; then
+      { awk -v p="$_pkg" '$1 != p' "$_rec/homerows" > "$_rec/homerows.new" && chmod 600 "$_rec/homerows.new" \
+        && mv -f "$_rec/homerows.new" "$_rec/homerows"; } </dev/null >/dev/null 2>&1 || { _cls=waitfail; break; }
+      [ -s "$_rec/homerows" ] || rm -f "$_rec/homerows" 2>/dev/null
+    fi
+    { awk -v p="$_pkg" '$0 != p' "$_rec/.waiting" > "$_rec/.waiting.new" && chmod 600 "$_rec/.waiting.new" \
+      && mv -f "$_rec/.waiting.new" "$_rec/.waiting"; } </dev/null >/dev/null 2>&1 || { _cls=waitfail; break; }
+    [ -s "$_rec/.waiting" ] || rm -f "$_rec/.waiting" 2>/dev/null
+    break
+  done
+  rm -rf "$_stg" "$_rec/homerows.new" "$_rec/.waiting.new" 2>/dev/null
+  # A row inserted under a running Launcher3 needs its restart (its cached next item id would collide); after a failed
+  # placement the restart drops the unpinned row, and the kept lines put it back at the retry.
+  [ "$_stop" = yes ] && am force-stop --user "$_uid" com.android.launcher3 </dev/null >/dev/null 2>&1
+  echo "[roamd] shortcuts: late return for user $_uid: $_cls rows put=$_put dup=$_dup occupied=$_occ $(( $(_ms 2>/dev/null) - ${_t0:-0} )) ms (NWP-20261217-10)" >> "$LOG"
   return 0
 }
 
@@ -7743,7 +8075,7 @@ userdir_pending_add() {
 # written by the re-check that clears the directory. Every periodic seal is a read-write-lane op and nothing
 # trims the ledger yet (Q143), so a row per retry would leave an unbounded on-disk timeline of the session's seals.
 # ⚠ READ-WRITE LANE ONLY. It is called at the top of cleanstorage and once before the top-level `case "$op"`,
-# guarded by [ "$LANE" = rw ]: the read-only lane's ops (sealdelta, storagebreakdown, uiderrors, alarmrelay, playrestart, gmsstate, gmsexits, mediaexits, odblock, healthprobe, vpnstate) are arms of that
+# guarded by [ "$LANE" = rw ]: the read-only lane's ops (sealdelta, storagebreakdown, uiderrors, alarmrelay, playrestart, wifirecovery, gmsstate, gmsexits, mediaexits, odblock, inputprobe, barsprobe, healthprobe, vpnstate) are arms of that
 # same case, so an unguarded call would remove directories from the read-only lane, concurrently with the
 # read-write lane, on every SEAL-DELTA poll.
 # RESIDUAL: the triggers are the next read-write-lane op and the timer every few minutes that Q037 also names,
@@ -8198,6 +8530,10 @@ if [ "$op" = "cleanstorage" ]; then
   # NWP-20261130-03: the session's unfetched lists and plans. After the loop above removed the user's data trees, so
   # no vault or #de seal of this uid can follow.
   [ -n "${STATE:-}" ] && rm -rf "$STATE/odfetch.$uid" 2>/dev/null
+  # NWP-20261216-03: and its on-demand app stage, matapp/<uid> (an APK set, .oddata's sealed chunks, .odchunks). The
+  # login daemon removes it at each reply, but a daemon killed mid-download leaves it, with the package name. The uid
+  # is checked numeric above; a link at matapp is never followed (a link at <uid> is removed, not its target).
+  [ ! -L /data/nowhere/matapp ] && rm -rf "/data/nowhere/matapp/$uid" 2>/dev/null
   # DIA-20260816-03: and the paths outside the /data/<tree>/<uid> shape (see extra_user_paths above).
   for _xp in $(extra_user_paths "$uid"); do
     rm -rf "$_xp" 2>> "$LOG"
@@ -9151,30 +9487,45 @@ if [ "$op" = "bootsweep" ]; then
   #    be read, or that names `.appcode`, reads UNREACHABLE.
   #  - NO POLICY CHANGE: the `in` arm already removes this path as roamd, and endospore_priv holds the create/remove set
   #    on app_data_file_type.
+  #  - NWP-20261216-02: THE STAGE BESIDE IT. The `in` arm's lane A restores into files/.appcode.stage beside the vault
+  #    and the join renames it onto .appcode once the vault landed, so a crash, a dead battery or a reboot during a
+  #    sign-in can leave the stage, which holds the same cleartext. This category treats the two paths as one staging:
+  #    a symbolic link at either is UNREACHABLE and nothing is removed; a live session keeps both; the count is the
+  #    packages of both; both are removed, and either one left reads LEFT; ABSENT only when the listing names neither.
   _acp="/data/user/0/com.nowhere.chooser/files"
   _ac="/data/user/0/com.nowhere.chooser/files/.appcode"
-  if [ -L "$_ac" ]; then
+  _acstg="/data/user/0/com.nowhere.chooser/files/.appcode.stage"
+  if [ -L "$_ac" ] || [ -L "$_acstg" ]; then
     echo "[roamd] bootsweep: the gate's .appcode staging is a symbolic link -- not followed, not removed $(date)" >> "$LOG"
     _swept="$_swept appcode0=UNREACHABLE"
   elif [ -s "$STATE/.roamsession" ]; then
     _swept="$_swept appcode0=KEPT:session"
-  elif [ -d "$_ac" ]; then
-    if _l=$(ls -1A "$_ac" 2>/dev/null); then
-      _n=0; [ -n "$_l" ] && _n=$(printf '%s\n' "$_l" | grep -cvxF manifest.tsv)
-      rm -rf "$_ac" 2>/dev/null
-      if [ -e "$_ac" ]; then _swept="$_swept appcode0=$_n/LEFT"
-      else _swept="$_swept appcode0=$_n"; fi
-    else
+  elif [ -d "$_ac" ] || [ -d "$_acstg" ]; then
+    _n=0; _acu=""
+    for _acd in "$_ac" "$_acstg"; do
+      [ -d "$_acd" ] || continue
+      if _l=$(ls -1A "$_acd" 2>/dev/null); then
+        [ -n "$_l" ] && _n=$(( _n + $(printf '%s\n' "$_l" | grep -cvxF manifest.tsv) ))
+      else
+        _acu=1
+      fi
+    done
+    if [ -n "$_acu" ]; then
       _swept="$_swept appcode0=UNREACHABLE"
+    else
+      rm -rf "$_ac" "$_acstg" 2>/dev/null
+      if [ -e "$_ac" ] || [ -e "$_acstg" ]; then _swept="$_swept appcode0=$_n/LEFT"
+      else _swept="$_swept appcode0=$_n"; fi
     fi
   elif _l=$(ls -1A "$_acp" 2>/dev/null); then
-    case "$(printf '%s\n' "$_l" | grep -cxF .appcode)" in
+    case "$(printf '%s\n' "$_l" | grep -cxF -e .appcode -e .appcode.stage)" in
       0) _swept="$_swept appcode0=ABSENT" ;;
       *) _swept="$_swept appcode0=UNREACHABLE" ;;
     esac
   else
     _swept="$_swept appcode0=UNREACHABLE"
   fi
+  unset _acstg _acd _acu
   # --- fix 11: locglobals (NWP-20261016-45) ---
   # Network location and geocoding are DEVICE settings that persist across a reboot, so a session that ended without a
   # release (a power loss, a reboot fallback, RESTART-UNSAVED) would leave its choice on for whoever signs in next.
@@ -10691,6 +11042,39 @@ calllog_late() { # <uid> <ms the #de push ended>
   echo "[roamd] calllog after #de: $_v (user $1) $(date)" >> "$LOG"
 }
 
+# NWP-20261217-05 (docs/multi-device-convergence.md §5.3 B2, §6.3 K2, §10 row 3; D2 of the 2026-11-17 roam-anywhere
+# decision): the call log's BASE TABLE, behind NOWHERE_CONVERGE (measure or 1; anything else returns at once, one
+# `case`). At sign-in, before the switch (the base must exist before the user can change a call row), the restored
+# call log's rows go from nowhere_db_fix calllog-rows through a pipe to the agent's rec-base verb. The agent keys each
+# row by its K2 identity (an HMAC under a DK-derived merge key) and writes identity -> record digest to the state
+# tmpfs, beside the restore receipts, and prints the size measurement D2 asks for before `#rec`'s format is fixed.
+# The live db is never opened: the db and its -wal are copied into $STATE first, as calllog_late does, and the stage
+# never outlives the call. With no db, no tool or a failed copy the agent still runs, on an empty stdin: that is a
+# parse failure, which removes this profile's earlier table (no base, no merge), and reads no key. Best-effort: it
+# never fails the sign-in. The line holds a fixed word or the agent's exit code and the uid; the agent's own line
+# holds counts only. Reads the global name and pass; never assigns them.
+rec_base_call() { # <uid>
+  local _db="/data/user_de/$1/com.android.providers.contacts/databases/calllog.db" _st="$STATE/recbase" _v="" _r
+  case "${NOWHERE_CONVERGE:-}" in measure|1) ;; *) return 0 ;; esac
+  rm -rf "$_st"
+  if [ ! -f "$_db" ]; then _v="unread no-db"
+  elif [ ! -x /system/bin/nowhere_db_fix ]; then _v="unread no-tool"
+  elif ! { mkdir -p "$_st" 2>>"$LOG" && cp "$_db" "$_st/" 2>>"$LOG" && { [ ! -e "$_db-wal" ] || cp "$_db-wal" "$_st/" 2>>"$LOG"; }; }; then
+    _v="unread copy"
+  fi
+  if [ -n "$_v" ]; then
+    NOWHERE_SE_SECRET="$(pwv "$_se_v")" NOWHERE_FIDO2_HMAC="$(pwv "$_fh_v")" timeout -k 5 30 "$AGENT" rec-base s3 "$name" "$(pw "$pass")" call </dev/null >> "$LOG" 2>&1
+    rm -rf "$_st"
+    echo "[roamd] rec base call: $_v (user $1)" >> "$LOG"
+    return 0
+  fi
+  /system/bin/nowhere_db_fix calllog-rows "$_st/calllog.db" 2>>"$LOG" | NOWHERE_SE_SECRET="$(pwv "$_se_v")" NOWHERE_FIDO2_HMAC="$(pwv "$_fh_v")" timeout -k 5 30 "$AGENT" rec-base s3 "$name" "$(pw "$pass")" call >> "$LOG" 2>&1
+  _r=$?
+  rm -rf "$_st"   # the stage never outlives the call
+  echo "[roamd] rec base call: rc=$_r (user $1)" >> "$LOG"
+  return 0
+}
+
 # ---------------------------------------------------------------------------------------------------------
 # #DIA-20260802-02: roam the AccountManager ACCOUNT ROWS so a signed-in account (e.g. sandboxed Play's Google
 # account) survives the roam. They live in /data/system_ce/<uid>/accounts_ce.db (+ /data/system_de/<uid>/
@@ -11624,7 +12008,8 @@ keystore_fetch() {
 # directly, never in $( ) or a subshell) and starts lanes M (#media) and K (#keys), which then run BESIDE the vault
 # restore. Lane A (#apps code), #de and #sys still start once the vault landed; the arm's comment (a) says why.
 # (Superseded in part by NWP-20261122-21: "#de ... still start once the vault landed" -- lane D starts #de here too, and
-# its restore waits for the vault's keep list itself; see LANE D below.) Always returns 0.
+# its restore waits for the vault's keep list itself; see LANE D below. Superseded by NWP-20261216-02: "Lane A (#apps
+# code) ... still start once the vault landed" -- lane A starts here too, into a stage; see LANE A below.) Always returns 0.
 # ONE DOWNLOAD BUDGET: each concurrent agent restore gets _inshare, a quarter of NOWHERE_DOWNLOAD_WORKERS (24 when unset,
 #   not a number, under 4, or seven digits or more); the vault restore gets _invw, the rest (_inw - 2*_inshare: 12 of 24),
 #   while M and K run beside it. With no lane dir, no lane runs and both are the whole budget. Prefix only, never exported.
@@ -11646,12 +12031,21 @@ keystore_fetch() {
 # STOP: a lane checks $_inlanes/stop before its agent starts (status 1, no agent) and again after it wrote the agent's pid
 #   to $_inlanes/<lane>.pid. The vault-failure arm writes the stop, TERMs every pid file's children and then the pid, and
 #   waits for the lanes by pid; it never waits for a download to finish.
+# LANE A (NWP-20261216-02, cause 14): #apps code -> $APPCODE_STAGE, user 0's files/.appcode.stage, beside the vault. The
+#   lane never writes $APPCODE: user 0's .appcode is shared, and a sign-in that does not land leaves it byte for byte as
+#   it was. The lane removes a stale stage first, restores into the stage, and chowns and relabels the stage. At the
+#   join, and only there, the vault has landed: when lane A's status is 0 and the stage holds manifest.tsv, the join
+#   removes $APPCODE and renames the stage onto it (one rename, on one filesystem). Every other case removes the stage
+#   and leaves $APPCODE alone. A vault that fails stops lane A like the other lanes and removes its stage after the
+#   lane's wait, so no late write can make the stage again.
 # NO LANE DIR: the stale keystore-in/<uid>.pre is removed here. The stale .appcode is NOT: it is user 0's, and a sign-in
-#   whose vault fails leaves it alone, so the vault's landing removes it.
+#   whose vault fails leaves it alone. (Superseded by NWP-20261216-02: "so the vault's landing removes it" -- with no lane
+#   dir no #apps restore ran, so the join removes only a stale stage and leaves .appcode as it was.)
 in_lanes_early() {
   MEDIADIR="/data/media/$uid"
   CHOOSER0="/data/user/0/com.nowhere.chooser/files"
   APPCODE="$CHOOSER0/.appcode"
+  APPCODE_STAGE="$CHOOSER0/.appcode.stage"   # NWP-20261216-02: lane A's stage; the join renames it onto $APPCODE
   _inw=${NOWHERE_DOWNLOAD_WORKERS:-24}
   case "$_inw" in ''|*[!0-9]*|???????*) _inw=24 ;; esac   # seven digits or more would pass mksh's 32-bit arithmetic
   while :; do case "$_inw" in 0?*) _inw=${_inw#0} ;; *) break ;; esac; done   # 010 is ten, never octal
@@ -11705,6 +12099,49 @@ in_lanes_early() {
       echo "$_ksrc" > "$_inlanes/K"
     } &
     _kpid=$!
+    # App CODE restore (#200): restore the opted-in user-installed APK bytes (the name#apps scope) for USER 0's chooser,
+    # so the device-owner chooser can PackageInstaller them back for the roamed user (the su:s0 worker can't pm-install --
+    # the device-owner wall). Root writes there, then chown+relabel to the chooser's user-0 uid so it reads its own files.
+    # An absent scope (nothing opted in) or a failed restore leaves no new set: the chooser installs nothing, and the
+    # sign-in lands. The exception is exit 5, the store could not be reached (NWP-20261201-16, docs/product-decisions.md,
+    # "twenty answers to harvest 60 ...", #5): that ends the sign-in at the verdict, which is why this lane is joined
+    # before it. The chooser deletes .appcode after install (amnesia). (Superseded by NWP-20261216-02: "we rm it first so
+    # a stale set from a prior login can't linger" -- the lane restores into $APPCODE_STAGE and removes a stale stage
+    # first; the join moves the stage onto .appcode once the vault landed; LANE A above.)
+    {   # lane A: #apps code -> user 0's .appcode.stage (NWP-20261216-02; LANE A above)
+      NOWHERE_PROGRESS="${NOWHERE_PROGRESS:+$NOWHERE_PROGRESS.A}"
+      rm -rf "$APPCODE_STAGE"
+      # _tt spans the WALL of the agent invocation (fork + conf + head resolution + restore), which the
+      # agent's own key=/restore= line does NOT fully cover -- head= starts inside the process. The delta
+      # between this and the agent's head+restore sum is process start + pw() staging + rm/mkdir.
+      _tt=$(_ms)
+      # _aprc is the agent's exit status, `skip` when it never ran (no chooser files dir, or the mkdir failed), or 1
+      # when the vault failed before this lane began.
+      _aprc=skip
+      if [ -e "$_inlanes/stop" ]; then
+        _aprc=1   # the vault failed before this lane began: no agent
+      elif [ -d "$CHOOSER0" ] && mkdir -p "$APPCODE_STAGE" 2>>"$LOG"; then
+        NOWHERE_DOWNLOAD_WORKERS="$_inshare" NOWHERE_PHASE=appcode NOWHERE_SE_SECRET="$(pwv "$_se_v")" NOWHERE_FIDO2_HMAC="$(pwv "$_fh_v")" "$AGENT" restore s3 "${name}#apps" "$(pw "$pass")" "$APPCODE_STAGE" >> "$LOG" 2>&1 &
+        _aag=$!
+        echo "$_aag" > "$_inlanes/A.pid"
+        [ -e "$_inlanes/stop" ] && { pkill -TERM -P "$_aag"; kill -TERM "$_aag"; } 2>/dev/null
+        wait "$_aag"; _aprc=$?
+      fi
+      if [ "$_aprc" = 0 ] && [ -f "$APPCODE_STAGE/manifest.tsv" ] && [ ! -e "$_inlanes/stop" ]; then
+        _tlog appcode-agent "$_tt"
+        _tt=$(_ms)
+        cuid=$(stat -c %u "$CHOOSER0" 2>/dev/null)
+        [ -n "$cuid" ] && chown -R "$cuid:$cuid" "$APPCODE_STAGE" 2>>"$LOG"
+        restorecon -R -D "$APPCODE_STAGE" 2>>"$LOG"
+        _tlog appcode-chown "$_tt"
+      else
+        _tlog appcode-agent "$_tt"   # the blank/failed arm still reports the wall -- an empty scope's cost was invisible before
+        rm -rf "$APPCODE_STAGE"
+      fi
+      _tlog lane-A "$_tlanes"   # NWP-20261211-05: lane A's wall
+      echo "$_aprc" > "$_inlanes/A"
+    } &
+    _apid=$!
     if [ -d "$DEDIR" ]; then
       _inkr="$_inlanes/keep-ready"
       {   # lane D: #de -> /data/user_de/<uid> (NWP-20261122-21; LANE D above)
@@ -11740,7 +12177,8 @@ in_lanes_early() {
     # No lane dir, no lane: every restore keeps the whole budget, and the join reads all three statuses as 1 (damage), so
     # the sign-in lands with `!media(rc=1)` and no #apps or #keys set, as a failed restore does. Lane K removes the
     # previous sign-in's .pre before it restores; no lane runs, so this removes it here, else keystore_restore would
-    # promote a stale .pre. The stale .appcode goes at the vault's landing, in the `in` arm.
+    # promote a stale .pre. (Superseded by NWP-20261216-02: "The stale .appcode goes at the vault's landing, in the `in`
+    # arm" -- no #apps restore ran, so the join removes only a stale .appcode.stage and leaves .appcode as it was.)
     if _inksd=$(ks_in_dir); then rm -rf "$_inksd.pre" 2>> "$LOG"; fi
     _inshare=$_inw; _invw=$_inw
     echo "[roamd] IN restore lanes NOT started: no lane dir (user $uid) (NWP-20261210-03) $(date)" >> "$LOG"
@@ -12117,8 +12555,9 @@ case "$op" in
     export NOWHERE_HEAL_UNTIL=$(( $(date +%s) + 2400 ))
     export NOWHERE_HEAL_AFTER_LANDING=1   # NWP-20261202-17: the vault heal of unkept apps runs in mediad after landing (media_heal_late.go); kept apps and #de still heal here
     # NWP-20261204-01 (h58 #1): the bare restore's last-save note (noteLastRound), which the daemon reads at the OK.
-    # Per uid, as the summary below; the rm drops a recycled uid's leftover.
-    case "$uid" in ''|*[!0-9]*) ;; *) rm -f "$STATE/lastsave.$uid" 2>/dev/null
+    # Per uid, as the summary below; the rm drops a recycled uid's leftover, and its round tags (NWP-20261217-06,
+    # core/agent/round_tag.go), so they never compare.
+    case "$uid" in ''|*[!0-9]*) ;; *) rm -f "$STATE/lastsave.$uid" "$STATE/lastsave.$uid".rnd.vault "$STATE/lastsave.$uid".rnd.de "$STATE/lastsave.$uid".rnd.media 2>/dev/null
       export NOWHERE_LASTSAVE_OUT="$STATE/lastsave.$uid" ;; esac
     # NWP-20261122-09: this sign-in's restore and parked summary for the issue report (signinSummaryAppend,
     # od_parked_report; core/agent/signin_summary.go). Per uid, so a refused or later attempt -- always a new user --
@@ -12339,12 +12778,17 @@ case "$op" in
       #     - #apps code (lane A) reads nothing the vault writes, but it removes and rewrites user 0's SHARED .appcode
       #       (the on-demand chunk keep of NWP-20261210-10 lives there). A sign-in whose vault fails must leave that
       #       alone, so lane A starts here.
+      #       (Superseded by NWP-20261216-02: "so lane A starts here" -- lane A starts beside the vault, in
+      #       in_lanes_early, and restores into user 0's .appcode.stage; the join below renames the stage onto .appcode
+      #       only after the vault landed, and every other case removes the stage; LANE A, above in_lanes_early.)
       #     None of the lanes writes $USERDIR, so none waits for the CE reown.
       # (b) the DE reown and restorecon follow #de; the MMS remap follows #de (it rewrites DE paths in the CE db) and
       #     the CE reown. All stay in the foreground, in today's order. (Superseded in part by NWP-20261210-04: "the CE
       #     reown ... stay in the foreground" -- the CE reown and relabel run as one background job, joined at its one
       #     barrier before acct_restore, and the MMS remap follows that barrier.)
       # (c) restore_media_tail follows #media, in lane M; the .appcode chown and restorecon follow #apps, in lane A.
+      #     (Superseded by NWP-20261216-02: "the .appcode chown and restorecon" -- lane A chowns and relabels its stage,
+      #     and the join renames the stage onto .appcode.)
       # (d) keystore_fetch only stages keystore-in/<uid>.pre; keystore_restore still promotes it at the landing, after
       #     ks_signin_reset.
       # (e) acct_restore (#sys) ends before the OK, because provisionRoamedApps runs after it: unchanged, foreground.
@@ -12358,51 +12802,8 @@ case "$op" in
       # the #media label before the join shows it. The join relays M, T, A, K in that order: the gate's bar shows each
       # label once, in the old order. A lane's LAST step writes its status to $_inlanes/<lane>: a child's variables
       # never reach here.
-      if [ -d "$_inlanes" ]; then
-        # App CODE restore (#200): restore the opted-in user-installed APK bytes (the name#apps scope) into the
-        # USER-0 chooser's files dir so the device-owner chooser can PackageInstaller them back for the roamed
-        # user (the su:s0 worker can't pm-install -- the device-owner wall). Root writes there, then chown+relabel
-        # to the chooser's user-0 uid so it reads its own files. An absent scope (nothing opted in) or a failed
-        # restore just leaves no .appcode → the chooser installs nothing, and the sign-in lands. The exception is
-        # exit 5, the store could not be reached (NWP-20261201-16, docs/product-decisions.md, "twenty answers to
-        # harvest 60 ...", #5): that ends the sign-in at the verdict below, which is why this lane is joined before it
-        # and not run with the landing steps. The chooser deletes .appcode after install (amnesia); we rm it first so
-        # a stale set from a prior login can't linger. (Superseded by NWP-20261210-03: "A #de, #sys or #media exit 5
-        # has already ended the sign-in, so it skips this" -- the lane runs beside them and the verdict ranks them.)
-        {   # lane A: #apps code -> user 0's .appcode
-          NOWHERE_PROGRESS="${NOWHERE_PROGRESS:+$NOWHERE_PROGRESS.A}"
-          rm -rf "$APPCODE"
-          # _tt spans the WALL of the agent invocation (fork + conf + head resolution + restore), which the
-          # agent's own key=/restore= line does NOT fully cover -- head= starts inside the process. The delta
-          # between this and the agent's head+restore sum is process start + pw() staging + rm/mkdir.
-          _tt=$(_ms)
-          # _aprc is the agent's exit status, or `skip` when it never ran (no chooser files dir, or the mkdir failed).
-          _aprc=skip
-          if [ -d "$CHOOSER0" ] && mkdir -p "$APPCODE" 2>>"$LOG"; then
-            NOWHERE_DOWNLOAD_WORKERS="$_inshare" NOWHERE_PHASE=appcode NOWHERE_SE_SECRET="$(pwv "$_se_v")" NOWHERE_FIDO2_HMAC="$(pwv "$_fh_v")" "$AGENT" restore s3 "${name}#apps" "$(pw "$pass")" "$APPCODE" >> "$LOG" 2>&1
-            _aprc=$?
-          fi
-          if [ "$_aprc" = 0 ] && [ -f "$APPCODE/manifest.tsv" ]; then
-            _tlog appcode-agent "$_tt"
-            _tt=$(_ms)
-            cuid=$(stat -c %u "$CHOOSER0" 2>/dev/null)
-            [ -n "$cuid" ] && chown -R "$cuid:$cuid" "$APPCODE" 2>>"$LOG"
-            restorecon -R -D "$APPCODE" 2>>"$LOG"
-            _tlog appcode-chown "$_tt"
-            print -r -- "[roamd] IN $(qn "$name") #apps code restored → user0 chooser $(date)" >> "$LOG"
-          else
-            _tlog appcode-agent "$_tt"   # the blank/failed arm still reports the wall -- an empty scope's cost was invisible before
-            rm -rf "$APPCODE"
-          fi
-          _tlog lane-A "$_tlanes"   # NWP-20261211-05: lane A's wall
-          echo "$_aprc" > "$_inlanes/A"
-        } &
-        _apid=$!
-      else
-        # No lane dir (in_lanes_early started no lane): lane A removes the previous sign-in's .appcode before it
-        # restores, so this removes it here, now that the vault landed. Else the chooser would install a stale set.
-        rm -rf "$APPCODE" 2>> "$LOG"
-      fi
+      # NWP-20261216-02: lane A (#apps code) started beside the vault, in in_lanes_early, into user 0's .appcode.stage;
+      # the join below moves the stage onto .appcode. Nothing here touches .appcode (LANE A, above in_lanes_early).
       relabel_launcher "$uid" "$USERDIR"   # rewrite home-layout serial so the launcher keeps it (see above)
       # NWP-20261210-04: the CE reown and relabel run as ONE background job, beside the #de restore and its tail below.
       # It is safe because nothing in the foreground writes $USERDIR until the barrier: the #de restore writes only
@@ -12412,7 +12813,8 @@ case "$op" in
       # top level, and every path reaches it, a #de exit 5 included: the MMS remap and the verdict follow it. (#media, #apps
       # and keystore_fetch run in the lanes started at the vault's landing, NWP-20261210-03; none writes $USERDIR, so none
       # waits for this job. Superseded in part by NWP-20261211-04: lanes M and K start beside the vault restore; lane A
-      # still starts at its landing.) relabel_launcher stays in the foreground BEFORE the fork: it writes launcher.db as
+      # still starts at its landing. Superseded by NWP-20261216-02: "lane A still starts at its landing" -- it starts
+      # beside the vault restore too.) relabel_launcher stays in the foreground BEFORE the fork: it writes launcher.db as
       # root, and the reown must follow it. TIMING reown-ce and restorecon-ce now time the background job; TIMING
       # reown-ce-wait is what the sign-in still waits for it, and the CE `_ssum reown` counts that wait
       # (core/agent/signin_summary.go).
@@ -12543,6 +12945,7 @@ case "$op" in
           esac
           unset _mmsrc
         fi
+        rec_base_call "$uid"   # NWP-20261217-05: the call log's base table (B2), before the switch; off unless NOWHERE_CONVERGE
       fi
       # NWP-20261210-03: the JOIN. The foreground chain has ended. Relay the lanes' progress in the order M (#media),
       # T (#media's tail), A, K: while a source is unfinished, its file is copied over NOWHERE_PROGRESS every 0.2 s
@@ -12605,6 +13008,19 @@ case "$op" in
       case "$_mdrc" in skip|[0-9]|[0-9][0-9]|[0-9][0-9][0-9]) ;; *) _mdrc=1 ;; esac
       case "$_aprc" in skip|[0-9]|[0-9][0-9]|[0-9][0-9][0-9]) ;; *) _aprc=1 ;; esac
       case "$_ksrc" in [0-9]|[0-9][0-9]|[0-9][0-9][0-9]) ;; *) _ksrc=1 ;; esac
+      # NWP-20261216-02: PUBLISH LANE A'S STAGE. This branch runs only after the vault landed. The join moves the stage
+      # onto user 0's .appcode only when lane A's status is 0 and the stage holds manifest.tsv: it removes the old
+      # .appcode and renames the stage onto it, once. When the old .appcode is still there after the rm, there is no
+      # rename (mv would put the stage INSIDE it). Every other case (lane A failed or skipped, no manifest, no lane dir)
+      # leaves .appcode as it was. The stage is removed on every path. The remove and the rename are two steps, not one
+      # atomic replace: a crash between them leaves no .appcode and a stage, which the boot sweep's appcode0 removes.
+      if [ "$_aprc" = 0 ] && [ -f "$APPCODE_STAGE/manifest.tsv" ] && [ ! -e "$_inlanes/stop" ]; then
+        rm -rf "$APPCODE" 2>> "$LOG"
+        if [ ! -e "$APPCODE" ] && [ ! -L "$APPCODE" ] && mv "$APPCODE_STAGE" "$APPCODE" 2>> "$LOG"; then
+          print -r -- "[roamd] IN $(qn "$name") #apps code restored → user0 chooser $(date)" >> "$LOG"
+        fi
+      fi
+      rm -rf "$APPCODE_STAGE" 2>> "$LOG"
       _tlog in-join "$_tj"   # NWP-20261211-05: the join's wall: the relay, the pid waits and the status reads
       _tlog in-lanes "$_tlanes"
       rm -rf "$_inlanes" 2>> "$LOG"
@@ -12636,6 +13052,9 @@ case "$op" in
       # the stop file after it writes one and TERMs its own agent. Nothing here waits for a download to finish, so a
       # damaged vault on a large #media profile does not hold the BLANK. Then what they staged goes: keystore-in/<uid>.pre,
       # the lane progress files and the lane dir. User 0's .appcode is left alone: lane A never started.
+      # (Superseded by NWP-20261216-02: "lane A never started" -- lane A started beside the vault and restores into
+      # user 0's .appcode.stage. It is stopped and waited for with the other lanes, and then its stage is removed, after
+      # the wait, so no late write makes it again. User 0's .appcode is still left alone: lane A never writes it.)
       if [ -d "$_inlanes" ]; then
         ( : > "$_inlanes/stop" ) 2>> "$LOG"   # the subshell form: a failed bare redirection ends mksh (NWP-20261114-09)
         for _lpf in "$_inlanes"/*.pid; do
@@ -12645,9 +13064,10 @@ case "$op" in
           { pkill -TERM -P "$_lp"; kill -TERM "$_lp"; } 2>/dev/null
         done
       fi
-      for _lp in "$_mpid" "$_kpid" "$_dpid" "$_spid"; do   # NWP-20261122-21: lanes D and S too (D's writes go with the user)
+      for _lp in "$_mpid" "$_apid" "$_kpid" "$_dpid" "$_spid"; do   # NWP-20261122-21: lanes D and S too (D's writes go with the user); NWP-20261216-02: lane A
         [ -n "$_lp" ] && wait "$_lp"
       done
+      rm -rf "$APPCODE_STAGE" 2>> "$LOG"   # NWP-20261216-02: what lane A staged, after its wait; .appcode stays as it was
       if _kpd=$(ks_in_dir); then rm -rf "$_kpd.pre" 2>> "$LOG"; fi   # what lane K staged
       rm -rf "/data/nowhere/acct-hold-$uid" 2>> "$LOG"   # NWP-20261122-21: what lane S staged, account rows in cleartext
       rm -rf "$_inlanes" 2>> "$LOG"
@@ -12685,8 +13105,9 @@ case "$op" in
       # this removal also covers a copy that a crashed earlier attempt left, so no fetched #keys bundle stays staged.
       if _kpd=$(ks_in_dir); then rm -rf "$_kpd.pre" 2>> "$LOG"; fi
       # NWP-20261210-03: lane A may have left an #apps set for user 0's chooser; nothing installs it on this path. The
-      # lane dir is removed at the join; this covers it again.
-      rm -rf "$APPCODE" "$_inlanes" 2>> "$LOG"
+      # lane dir is removed at the join; this covers it again. NWP-20261216-02: the join removed lane A's stage; this
+      # covers it again.
+      rm -rf "$APPCODE" "$APPCODE_STAGE" "$_inlanes" 2>> "$LOG"
       echo "BLANK NET" > "$RES"
     elif [ "$_ceok" = 1 ]; then
       # NWP-20261211-05 (backlog §B 'A nearly empty profile takes about 85 s from submit to home; target under 60 s',
@@ -13023,6 +13444,17 @@ case "$op" in
     # (the agent's seal_stop.go). Only here: cleanstorage's keystore_push runs the same verb, and its retry ladder
     # ends with the reap destroying the dump, so a #keys push must never stop. roamd runs one op per process.
     export NOWHERE_SEAL_STOPPABLE=1
+    # NWP-20261209-03: one fresh convergence round per save pass (periodic or sign-out), for every push below; the
+    # bare vault push takes the round's sides and the #de, #apps and the reap's #keys pushes apply them. Kept on the
+    # state tmpfs so cleanstorage's keystore_push joins the same round (a missing id is the agent's no-round doubt).
+    NOWHERE_ROUND="$(cat /proc/sys/kernel/random/uuid 2>/dev/null)"
+    [ -n "$NOWHERE_ROUND" ] || NOWHERE_ROUND="$(date +%s).$$.$RANDOM"
+    export NOWHERE_ROUND
+    # With NOWHERE_CONVERGE off nothing is written: off leaves no convergence state on the tmpfs.
+    case "$NOWHERE_CONVERGE" in
+      measure|1) echo "$NOWHERE_ROUND" > "$STATE/converge.round" 2>> "$LOG" ;;
+      *) rm -f "$STATE/converge.round" 2>> "$LOG" ;;
+    esac
     # NWP-20261117-02: hold nowhere_seal from here to the end of the op. The battery cost is accepted (decision
     # 2026-10-28): the phone stays awake for the length of each seal. The traps are set before the acquire, so a
     # signal between the two still releases. They depart from otad's `trap wl_release EXIT INT TERM HUP` on purpose:
@@ -13800,6 +14232,58 @@ EOF_MT
     unset _hpw
     exit 0
     ;;
+  inputprobe)
+    # NWP-20261216-01: InputDispatcher's view of the gate window, when the gate's input-stall trace fires; why it is
+    # here and on the RO lane is above the allowlist. The agent reduces the dump to one line of integers, so no window
+    # title, package or event reaches $RES. `timeout 5` bounds the dump, so the lane is never held by it.
+    # ⚠ dumpsys stderr goes to /dev/null, never $LOG. ⚠ RENAME INTO $RES, never write in place (see healthprobe). The
+    # first word for the log line is read from $RES.part BEFORE the mv; after the mv this arm neither reads nor writes $RES.
+    timeout 5 dumpsys input </dev/null 2>/dev/null | "$AGENT" inputprobe > "$RES.part" 2>>"$LOG"
+    [ -s "$RES.part" ] || echo "ERR-READ the agent printed nothing" > "$RES.part"
+    chmod 600 "$RES.part" 2>>"$LOG"
+    _ipw=$(head -n 1 "$RES.part" 2>/dev/null | cut -d' ' -f1 | cut -c1-40)
+    mv -f "$RES.part" "$RES" 2>>"$LOG"
+    echo "[roamd] inputprobe -> $_ipw $(date)" >> "$LOG"
+    unset _ipw
+    exit 0
+    ;;
+  wifirecovery)
+    # NWP-20261217-17: how Wi-Fi came back after a user switch, as one line of integers (wifi_recovery_probe.go); why
+    # it is here and on the RO lane is above the allowlist. Line 2 ($name) is since_ms and line 4 ($uid) until_ms. Both
+    # are checked as decimal strings only: mksh's arithmetic is 32-bit and epoch ms overflow it, so the agent compares
+    # them. `timeout 8` bounds the agent above its own 6 s deadline, so the lane is never held by it.
+    # ⚠ agent stderr goes to /dev/null, never $LOG. ⚠ RENAME INTO $RES, never write in place (see healthprobe). The
+    # first word for the log line is read from $RES.part BEFORE the mv; after the mv this arm neither reads nor writes $RES.
+    _wra=yes
+    case "$name" in ''|*[!0-9]*) _wra=no ;; esac
+    case "$uid" in ''|*[!0-9]*) _wra=no ;; esac
+    if [ "$_wra" = yes ]; then
+      timeout 8 "$AGENT" wifirecovery "$name" "$uid" "$(date +%z)" > "$RES.part" 2>/dev/null
+      [ -s "$RES.part" ] || echo "ERR-READ the agent printed nothing" > "$RES.part"
+    else
+      echo "ERR-ARGS" > "$RES.part"
+    fi
+    chmod 600 "$RES.part" 2>>"$LOG"
+    _wrw=$(head -n 1 "$RES.part" 2>/dev/null | cut -d' ' -f1 | cut -c1-40)
+    mv -f "$RES.part" "$RES" 2>>"$LOG"
+    echo "[roamd] wifirecovery -> $_wrw $(date)" >> "$LOG"
+    unset _wra _wrw
+    ;;
+  barsprobe)
+    # NWP-20261217-21: the status bar's live disable flags for display 0, for every issue report; why it is here and on
+    # the RO lane is above the allowlist. The agent reduces the dump to one line of numbers, so no package, token, user
+    # id or icon slot reaches $RES. `timeout 5` bounds the dump, so the lane is never held by it.
+    # ⚠ dumpsys stderr goes to /dev/null, never $LOG. ⚠ RENAME INTO $RES, never write in place (see healthprobe). The
+    # first word for the log line is read from $RES.part BEFORE the mv; after the mv this arm neither reads nor writes $RES.
+    timeout 5 dumpsys statusbar </dev/null 2>/dev/null | "$AGENT" barsprobe > "$RES.part" 2>>"$LOG"
+    [ -s "$RES.part" ] || echo "ERR-READ the agent printed nothing" > "$RES.part"
+    chmod 600 "$RES.part" 2>>"$LOG"
+    _bpw=$(head -n 1 "$RES.part" 2>/dev/null | cut -d' ' -f1 | cut -c1-40)
+    mv -f "$RES.part" "$RES" 2>>"$LOG"
+    echo "[roamd] barsprobe -> $_bpw $(date)" >> "$LOG"
+    unset _bpw
+    exit 0
+    ;;
   vpnstate)
     # NWP-20261202-43: the live always-on VPN state of this session's user, for REPORT-ISSUE. LOCAL op -- three
     # read-only `settings get` reads and, when an app is set, one read-only `dumpsys package` of that app
@@ -13895,7 +14379,8 @@ EOF_MT
     rm -rf "$APPCODE/$pkg"                 # clear any stale set for THIS pkg; leave sibling in-flight apps alone
     # NWP-20261130-03: the app's skipped data comes back FIRST, into its hold. A failed fetch stages no APK, so the
     # placeholder stays archived: an app is never launchable before its data is back.
-    if ! od_fetch_data "$pkg"; then
+    # NWP-20261216-03: the login daemon's sealed stage of this app's data rides along; it removes the stage at its reply.
+    if ! od_fetch_data "$pkg" "/data/nowhere/matapp/$uid/.oddata/$pkg"; then
       if [ -n "$MSTAGE" ]; then rm -rf "$MSTAGE"; fi
       if test -e "$STATE/od-cancel"; then
         echo "[roamd] materializeapp $pkg CANCELLED for a sign-out $(date)" >> "$LOG"; echo "ERR-CANCELLED" > "$RES"
@@ -14568,7 +15053,7 @@ EOF_MT
     _odt4=$(_ms 2>/dev/null)
     if [ "$_odcode" = no ]; then
       echo "[roamd] odrestore $pkg -> no code for user $uid yet: grant, a11y, autofill and Keystore steps left to its install (NWP-20261122-03) $(date)" >> "$LOG"
-      _odt5=$_odt4; _odt6=$_odt4; _odt7=$_odt4; _odt8=$_odt4
+      _odt5=$_odt4; _odt6=$_odt4; _odt7=$_odt4; _odt8=$_odt4; _odt11=$_odt4
     else
       grant_perms_for "$uid" "$pkg" "$_first" ${odbatch:+"$odbatch"}
       _odt5=$(_ms 2>/dev/null)
@@ -14584,6 +15069,8 @@ EOF_MT
       # when that read gave none, so keystore_register lists the packages itself as before.
       keystore_register "$pkg" "$_odns"
       _odt8=$(_ms 2>/dev/null)
+      shortcut_late "$uid" "$pkg"  # NWP-20261217-10: a waiting owner's pinned shortcut and its saved home-screen row
+      _odt11=$(_ms 2>/dev/null)
     fi
     # NWP-20261125-08: the list's last op (i = n) removes the list's -3 read HERE, after the grant step and outside
     # grant_perms_for: an archived placeholder skips that function, which would otherwise leave the file behind until
@@ -14689,7 +15176,7 @@ EOF_MT
     _odrep=ERR; _odr=; read -r _odr 2>/dev/null < "$RES"
     case "$_odr" in "OK NOSRC") _odrep=NOSRC ;; OK*) _odrep=OK ;; ERR-NOTREADY) _odrep=NOTREADY ;; esac
     _odpos=one; [ -n "$odbatch" ] && _odpos="$_odbi/$_odbn"
-    echo "[roamd] odrestore steps user $uid $_odpos: stop=$(( ${_odt2:-0} - ${_odt1:-0} )) copy=$(( ${_odt3:-0} - ${_odt2:-0} )) pmread=$(( ${_odt4:-0} - ${_odt3:-0} )) grant=$(( ${_odt5:-0} - ${_odt4:-0} )) shared3=${GPF3_MS}:${GPF3_SRC} a11y=$(( ${_odt6:-0} - ${_odt5:-0} )) autofill=$(( ${_odt7:-0} - ${_odt6:-0} )) keystore=$(( ${_odt8:-0} - ${_odt7:-0} )) ext=$(( ${_odt9:-0} - ${_odt8:-0} )) total=$(( ${_odt10:-0} - ${_odt0:-0} )) code=${_odcode:-unknown} reply=$_odrep (NWP-20261202-16) $(date)" >> "$LOG"
+    echo "[roamd] odrestore steps user $uid $_odpos: stop=$(( ${_odt2:-0} - ${_odt1:-0} )) copy=$(( ${_odt3:-0} - ${_odt2:-0} )) pmread=$(( ${_odt4:-0} - ${_odt3:-0} )) grant=$(( ${_odt5:-0} - ${_odt4:-0} )) shared3=${GPF3_MS}:${GPF3_SRC} a11y=$(( ${_odt6:-0} - ${_odt5:-0} )) autofill=$(( ${_odt7:-0} - ${_odt6:-0} )) keystore=$(( ${_odt8:-0} - ${_odt7:-0} )) shortcut=$(( ${_odt11:-0} - ${_odt8:-0} )) ext=$(( ${_odt9:-0} - ${_odt11:-0} )) total=$(( ${_odt10:-0} - ${_odt0:-0} )) code=${_odcode:-unknown} reply=$_odrep (NWP-20261202-16) $(date)" >> "$LOG"
     ;;
   silence-alarm)
     # NWP-20260913-07 (#151): stop the clock app that is ringing inside the roamed session, on behalf of the
