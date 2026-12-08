@@ -1,14 +1,18 @@
 #!/usr/bin/env bash
-# test-gate-airplane-java.sh [--mutate] -- the gate Settings Airplane mode switch, run under javac (NWP-20261109-21).
+# test-gate-airplane-java.sh [--mutate] -- the gate's Airplane mode control, run under javac (NWP-20261109-21; the
+# shade's tile since NWP-20261225-14).
 #
 # WHY THIS IS COMMITTED. The gate's own airplane value is what roamd's dtclaim records when the next session first
 # comes to the front and dtrelease restores at its release (docs/product-decisions.md, 2026-10-20, Q072).
 # GateAirplane.java decides the bound and the words and is pure Java, so it is compiled here and run against
 # GateAirplaneCases; the screen glue in ChooserActivity.java (which javac cannot compile off the build host) is pinned
-# by anchor: the switch once in buildSettingsScreen between the Wi-Fi row and the Software update label, the single
-# setAirplaneMode write reached only from inside a Thread, the bounded re-read, the switch set from the READ value,
-# the verdict on the switch's own line (apMsg, never swMsg), and no settings-key write of airplane_mode_on anywhere
-# in the chooser.
+# by anchor. NWP-20261225-14 (docs/product-decisions.md 2026-12-03, "the gate shade adds a Wi-Fi tile and an Airplane
+# mode tile; Airplane mode leaves gate Settings ...") moved the control from gate Settings to the shade's tile, so the
+# pins are: buildSettingsScreen names no GateAirplane; the tile once in buildGateShade, with the offline-session line;
+# the single setAirplaneMode write inside a try, reached only from the tile's named Thread (setGateAirplane( twice:
+# the declaration and that call); the bounded re-read; the tile, its fill and the line set from the READ value; the
+# verdict on the tile's own subtitle (never swMsg or a Toast); every open reads airplane_mode_on again; and no
+# settings-key write of airplane_mode_on anywhere in the chooser.
 #
 # ⚠ IT FAILS WHEN THERE IS NO JAVAC, IT NEVER SKIPS. javac comes from PATH, else from the build host's JDK.
 #
@@ -67,29 +71,30 @@ line() {
 
 # suite <GateAirplane.java> <ChooserActivity.java>: 0 pass, 1 a case or a pin failed, 2 extraction, 3 compile.
 suite() {
-  local ga="$1" ca="$2" d settings setter block thread rest n lw ld lr lb lc ll f
+  local ga="$1" ca="$2" d settings setter shade tap show readt thread rest n f
   [ -f "$ga" ] || { echo "  PIN   GateAirplane.java does not exist" >&2; return 1; }
   [ -f "$ca" ] || { echo "  PIN   ChooserActivity.java does not exist" >&2; return 1; }
   settings=$(body "$ca" 'private View buildSettingsScreen\(\)')
   setter=$(body "$ca" 'private Boolean setGateAirplane\(boolean want\)')
+  shade=$(body "$ca" 'private View buildGateShade\(')
+  tap=$(body "$ca" 'private void tapShadeAirplane\(\)')
+  show=$(body "$ca" 'private void showShadeAirplane\(boolean want, Boolean seen\)')
+  readt=$(body "$ca" 'private void readShadeTiles\(\)')
   [ -n "$settings" ] || { echo "  PIN   buildSettingsScreen not found" >&2; return 2; }
+  [ -n "$shade" ] || { echo "  PIN   buildGateShade not found" >&2; return 2; }
 
-  # P1: the switch, once, in buildSettingsScreen, after the Wi-Fi row and before the Software update label (the B3
-  # cards, NWP-20261211-15: the block starts after the divider that closes the Wi-Fi row and its name read).
-  n=$(count "$settings" 'apSw.setText(GateAirplane.ROW);')
-  [ "$n" = 1 ] || { echo "  PIN   buildSettingsScreen has the Airplane mode switch $n times, not once" >&2; return 1; }
+  # P1 (NWP-20261225-14): the Airplane mode control is the shade's tile, once, and gate Settings holds no GateAirplane
+  # reference (docs/product-decisions.md 2026-12-03: "Airplane mode leaves gate Settings").
+  n=$(printf '%s\n' "$settings" | grep -vE '^[[:space:]]*(//|\*|/\*)' | grep -cF 'GateAirplane' || true)
+  [ "$n" = 0 ] || { echo "  PIN   buildSettingsScreen's code names GateAirplane on $n line(s), want 0" >&2; return 1; }
+  n=$(count "$shade" 'shadeAirTile = shadeTile(GateAirplane.ROW, shadeAirSub);')
+  [ "$n" = 1 ] || { echo "  PIN   buildGateShade has the Airplane mode tile $n times, not once" >&2; return 1; }
+  n=$(grep -cF 'shadeTile(GateAirplane.ROW' "$ca" || true)
+  [ "$n" = 1 ] || { echo "  PIN   ChooserActivity has the Airplane mode tile $n times, not once" >&2; return 1; }
   n=$(grep -cF 'setText(GateAirplane.ROW)' "$ca" || true)
-  [ "$n" = 1 ] || { echo "  PIN   ChooserActivity has the Airplane mode switch $n times, not once" >&2; return 1; }
-  lw=$(line "$settings" 'gsRow(R.drawable.ic_gate_wifi, ACCENT, "Wi-Fi"')
-  ld=$(line "$settings" 'connCard.addView(gsDivider(), gsDividerLp());')
-  lr=$(line "$settings" 'apSw.setText(GateAirplane.ROW);')
-  lb=$(line "$settings" 'cards.addView(gsLabel("Software update")')
-  { [ "$lw" -gt 0 ] && [ "$ld" -gt "$lw" ] && [ "$lr" -gt "$ld" ] && [ "$lb" -gt "$lr" ]; } \
-    || { echo "  PIN   the switch is not between the Wi-Fi row ($lw) and the Software update label ($lb): line $lr" >&2; return 1; }
-  block=$(printf '%s\n' "$settings" | sed -n "$((ld + 1)),$((lb - 1))p")
-  case "$block" in *"new android.widget.Switch(this)"*) ;; *) echo "  PIN   the block has no android.widget.Switch" >&2; return 1 ;; esac
-  case "$block" in *"TextView apSub = gsSub(GateAirplane.SUB);"*) ;; *) echo "  PIN   the subtitle is not under the switch" >&2; return 1 ;; esac
-  case "$block" in *"final TextView apMsg = new TextView(this);"*) ;; *) echo "  PIN   the block has no own result line apMsg" >&2; return 1 ;; esac
+  [ "$n" = 0 ] || { echo "  PIN   ChooserActivity still sets a control's text to GateAirplane.ROW ($n)" >&2; return 1; }
+  case "$shade" in *"shadeAirLine.setText(GateAirplane.SUB);"*) ;; *) echo "  PIN   the shade has no offline-session line" >&2; return 1 ;; esac
+  case "$shade" in *"shadeAirTile.setOnClickListener(v -> tapShadeAirplane());"*) ;; *) echo "  PIN   the tile's tap does not run tapShadeAirplane" >&2; return 1 ;; esac
 
   # P2: the one write, in a try, followed by a re-read bounded by settled().
   [ -n "$setter" ] || { echo "  PIN   setGateAirplane not found" >&2; return 1; }
@@ -100,30 +105,34 @@ suite() {
   printf '%s\n' "$setter" | perl -0ne 'exit(/while \(true\) \{.*?AIRPLANE_MODE_ON.*?GateAirplane\.settled\(want, seen, [^\n]*break;\s*[^\n]*sleep\(GateAirplane\.STEP_MS\)/s ? 0 : 1)' \
     || { echo "  PIN   the re-read loop is not bounded by GateAirplane.settled" >&2; return 1; }
 
-  # P3: the helper is reached only from inside the named Thread.
-  thread=$(printf '%s\n' "$block" | awk '/new Thread\(\(\) -> \{/ { on = 1 } on { print } on && /"nowhere-gate-airplane"\)\.start\(\);/ { exit }')
-  case "$thread" in *"setGateAirplane(want)"*) ;; *) echo "  PIN   setGateAirplane is not called inside the named Thread" >&2; return 1 ;; esac
-  rest=$(printf '%s\n' "$block" | awk '/new Thread\(\(\) -> \{/ { skip = 1 } !skip { print } skip && /"nowhere-gate-airplane"\)\.start\(\);/ { skip = 0 }')
+  # P3: the helper is reached only from inside the tile's named Thread: its declaration and that one call.
+  [ -n "$tap" ] || { echo "  PIN   tapShadeAirplane not found" >&2; return 1; }
+  thread=$(printf '%s\n' "$tap" | awk '/new Thread\(\(\) -> \{/ { on = 1 } on { print } on && /"nowhere-gate-airplane"\)\.start\(\);/ { exit }')
+  case "$thread" in *"final Boolean seen = setGateAirplane(want);"*) ;; *) echo "  PIN   setGateAirplane is not called inside the named Thread" >&2; return 1 ;; esac
+  rest=$(printf '%s\n' "$tap" | awk '/new Thread\(\(\) -> \{/ { skip = 1 } !skip { print } skip && /"nowhere-gate-airplane"\)\.start\(\);/ { skip = 0 }')
   case "$rest" in *"setGateAirplane("*) echo "  PIN   setGateAirplane is called outside the Thread" >&2; return 1 ;; esac
   n=$(grep -c 'setGateAirplane(' "$ca" || true)
   [ "$n" = 2 ] || { echo "  PIN   setGateAirplane( appears $n times, not its declaration and the one call" >&2; return 1; }
+  case "$tap" in *"final boolean want = !shadeAirOn;"*) ;; *) echo "  PIN   the tap does not want the opposite of the last read" >&2; return 1 ;; esac
 
-  # P4: the switch is set from the read value, with the listener detached.
-  printf '%s\n' "$thread" | perl -0ne 'exit(/apSw\.setOnCheckedChangeListener\(null\);\s*apSw\.setChecked\(seen != null && seen\);/s ? 0 : 1)' \
-    || { echo "  PIN   the switch is not set from the read value with its listener detached" >&2; return 1; }
-  n=$(printf '%s\n' "$block" | grep -c 'setChecked(want\|setChecked(!want\|setChecked(c)\|setChecked(b' || true)
-  [ "$n" = 0 ] || { echo "  PIN   the switch is set from the tapped value" >&2; return 1; }
+  # P4: the tile, its fill and the offline-session line are set from the READ value.
+  case "$thread" in *"showShadeAirplane(want, seen);"*) ;; *) echo "  PIN   the thread does not show the read value" >&2; return 1 ;; esac
+  [ -n "$show" ] || { echo "  PIN   showShadeAirplane not found" >&2; return 1; }
+  for f in 'shadeAirOn = seen;' 'shadeAirTile.setEnabled(seen != null);' 'paintShadeTile(shadeAirTile, seen);' \
+      'shadeAirLine.setVisibility(Boolean.TRUE.equals(seen) ? View.VISIBLE : View.GONE);'; do
+    case "$show" in *"$f"*) ;; *) echo "  PIN   showShadeAirplane does not hold <$f>" >&2; return 1 ;; esac
+  done
+  n=$(printf '%s\n' "$tap" "$show" | grep -cE 'paintShadeTile\([^,]*, want|shadeAirOn = want|setChecked\(want|equals\(want\)' || true)
+  [ "$n" = 0 ] || { echo "  PIN   the tile is set from the tapped value" >&2; return 1; }
 
-  # P5: the verdict goes to the switch's own line, never the Software update line or a Toast.
-  case "$thread" in *"apMsg.setText(GateAirplane.toast(want, seen));"*) ;; *) echo "  PIN   the verdict is not written to apMsg" >&2; return 1 ;; esac
-  case "$block" in *swMsg*|*settingVerdict*|*"Toast."*) echo "  PIN   the block references swMsg, settingVerdict or a Toast" >&2; return 1 ;; esac
+  # P5: the verdict is the tile's own subtitle (GateShade.airplaneSub), never another line or a Toast.
+  case "$show" in *"shadeAirSub.setText(GateShade.airplaneSub(want, seen));"*) ;; *) echo "  PIN   the verdict is not the tile's subtitle" >&2; return 1 ;; esac
+  case "$tap$show" in *swMsg*|*settingVerdict*|*"Toast."*) echo "  PIN   the tile references swMsg, settingVerdict or a Toast" >&2; return 1 ;; esac
 
-  # P6: the initial state is the read, set before the listener is wired.
-  case "$block" in *"android.provider.Settings.Global.AIRPLANE_MODE_ON, 0) == 1;"*) ;; *) echo "  PIN   the switch's state is not read from airplane_mode_on" >&2; return 1 ;; esac
-  lc=$(line "$block" 'apSw.setChecked(apOn);')
-  ll=$(printf '%s\n' "$block" | grep -nF 'apSw.setOnCheckedChangeListener(apSelf[0]);' | tail -1 | cut -d: -f1)
-  { [ "$lc" -gt 0 ] && [ "${ll:-0}" -gt "$lc" ]; } \
-    || { echo "  PIN   the read state is not set before the listener is wired" >&2; return 1; }
+  # P6: every open reads airplane_mode_on again and sets the tile from it.
+  case "$(body "$ca" 'private boolean prepareGateShade\(\)')" in *"readShadeTiles();"*) ;; *) echo "  PIN   prepareGateShade does not read the tiles" >&2; return 1 ;; esac
+  case "$readt" in *"android.provider.Settings.Global.AIRPLANE_MODE_ON, 0) == 1;"*) ;; *) echo "  PIN   the tile's state is not read from airplane_mode_on" >&2; return 1 ;; esac
+  case "$readt" in *"showShadeAirplane(air != null && air, air);"*) ;; *) echo "  PIN   the open does not show the read airplane value" >&2; return 1 ;; esac
 
   # P7: no settings-key write of airplane_mode_on in any chooser source (the given ChooserActivity included).
   for f in "$ca" $(find "$root/core/chooser/src" -name '*.java' ! -name ChooserActivity.java); do
@@ -180,10 +189,12 @@ mut() {
 fails=0
 mut "M1 settled ignores the time bound" ga 's/ \|\| elapsedMs >= READBACK_MS//' || fails=$((fails+1))
 mut "M2 the toast confirms without the read-back" ga 's/if \(seen != null && seen == want\) return want/if (true) return want/' || fails=$((fails+1))
-mut "M3 the switch set from the tapped value" ca 's/apSw\.setChecked\(seen != null && seen\);/apSw.setChecked(want);/' || fails=$((fails+1))
+mut "M3 the tile's fill from the tapped value" ca 's/paintShadeTile\(shadeAirTile, seen\);/paintShadeTile(shadeAirTile, want);/' || fails=$((fails+1))
 mut "M4 the write moved onto the UI thread" ca 's/new Thread\(\(\) -> \{\n(\s*)final Boolean seen = setGateAirplane\(want\);/final Boolean seen = setGateAirplane(want);\n$1new Thread(() -> {/' || fails=$((fails+1))
-mut "M5 the block removed from buildSettingsScreen" ca 's/\n        \/\/ Airplane mode beside Wi-Fi \(NWP-20261109-21.*?\n(\n        \/\/ Messages & calls \(#146\))/\n$1/s' || fails=$((fails+1))
+mut "M5 the apSw block restored in gate Settings" ca 's/(\n        \/\/ Messages & calls \(#146\))/\n        final android.widget.Switch apSw = GateSwitch.style(new android.widget.Switch(this), GatePalette.active());\n        apSw.setText(GateAirplane.ROW);\n        connCard.addView(apSw, new LinearLayout.LayoutParams(MATCH, WRAP));\n$1/' || fails=$((fails+1))
 mut "M6 a Settings.Global.putInt write added" ca 's/(\n(\s*)final Boolean seen = setGateAirplane\(want\);)/\n$2android.provider.Settings.Global.putInt(getContentResolver(),\n$2        android.provider.Settings.Global.AIRPLANE_MODE_ON, want ? 1 : 0);$1/' || fails=$((fails+1))
-mut "M7 the verdict written to swMsg instead of apMsg" ca 's/apMsg\.setText\(GateAirplane\.toast/swMsg.setText(GateAirplane.toast/' || fails=$((fails+1))
+mut "M7 the verdict written to swMsg, not the tile" ca 's/shadeAirSub\.setText\(GateShade\.airplaneSub/swMsg.setText(GateShade.airplaneSub/' || fails=$((fails+1))
+mut "M8 the offline-session line always VISIBLE" ca 's/shadeAirLine\.setVisibility\(Boolean\.TRUE\.equals\(seen\) \? View\.VISIBLE : View\.GONE\);/shadeAirLine.setVisibility(View.VISIBLE);/' || fails=$((fails+1))
+mut "M9 a second setGateAirplane caller" ca 's/(\n(\s*)shadeAirTile\.setOnClickListener\(v -> tapShadeAirplane\(\)\);)/$1\n$2new Thread(() -> setGateAirplane(false), "nowhere-gate-airplane-off").start();/' || fails=$((fails+1))
 [ "$fails" = 0 ] || { echo "FAILED: $fails mutant(s) not convicted"; exit 1; }
-echo "== all mutations convicted"
+echo "== all 9 mutations convicted"

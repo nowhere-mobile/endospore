@@ -623,7 +623,10 @@ var (
 		"clearStaleHit":         "resets sealStaleHit, for capWriteTo",
 		"clearSealExpectations": "resets sealStaleHit, for pushProfile",
 		"pushProfile":           "the bracket of the `push` process, which runs no other",
+		"pushRefusalNow":        "reads the `push` process's refusal for the converge retry",
+		"setPushStaleRefusal":   "sets the `push` process's stale refusal after the converge retry",
 		"main":                  "the `push` verb reads the refusal of its process's one bracket",
+		"exitStatus":            "the `push` process's exit stashes its one bracket's lease 5xx (NWP-20261220-05)",
 	}
 	// A func literal passed to one of these runs inside the bracket, holding capBracketMu.
 	verdictBracketFns = map[string]bool{"capWrite": true, "capWriteNoLogin": true, "capWriteAttr": true,

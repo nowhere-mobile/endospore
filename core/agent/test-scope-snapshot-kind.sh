@@ -50,7 +50,7 @@ s = s.replace(old, "\t\toutgoing = \"\"\n")
 '
 # K2: manual entries a scope vault already holds are not demoted.
 K2='
-old = "\t\t\tv.History = demoteManualSnaps(v.History)\n"
+old = "\t\tv.History = demoteManualSnaps(v.History)\n"
 if s.count(old) != 1:
     sys.exit(1)
 s = s.replace(old, "")

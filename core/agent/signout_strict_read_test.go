@@ -25,7 +25,7 @@ func strictReadStepDone(t *testing.T) <-chan struct{} {
 	t.Helper()
 	done := make(chan struct{})
 	old := logoutWalletStep
-	logoutWalletStep = func(d, name, pass string, se []byte, gen, u string) (bool, error) {
+	logoutWalletStep = func(d, name, pass string, se []byte, gen, u string) (logoutWalletResult, error) {
 		defer close(done)
 		return old(d, name, pass, se, gen, u)
 	}

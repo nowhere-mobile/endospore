@@ -45,6 +45,8 @@ extract() {
     printf '%s\n' "$piece" >> "$2"
     printf '%s\n' "$piece" >> "$3"
   done
+  # NWP-20261224-10: the arm reads _pc (/proc/stat); a stub keeps its counts empty, so the timing line is unchanged.
+  printf '%s\n' '_pc() { _PC=""; }' >> "$2"
   piece=$(sed -n '/^  grant)$/,/^    ;;$/p' "$f" | sed '1d;$d')
   [ -n "$piece" ] || return 1
   printf '%s\n' "$piece" >> "$2"

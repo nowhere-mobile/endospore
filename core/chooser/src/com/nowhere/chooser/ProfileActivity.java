@@ -158,6 +158,9 @@ public class ProfileActivity extends Activity {
     private int relayGen;
     private java.util.List<RelayCalls.Row> relayRowsCache;
     private android.view.View relayCallsView;
+    // NWP-20261220-13: bumped by every showSettings draw, so a SE-STATUS, LIST-FIDO2 or PIN-STATUS answer read for an
+    // earlier draw never sets a second line (settingsLive). UI thread only.
+    private int settingsGen;
     // NWP-20261213-01: the one routing table, tab -> the method that draws its root screen. S01, A01, D01 and T01 each
     // change only their own row.
     private final java.util.EnumMap<ProfileTabs.Tab, Runnable> tabRoutes = new java.util.EnumMap<>(ProfileTabs.Tab.class);
@@ -375,6 +378,7 @@ public class ProfileActivity extends Activity {
         }
         openYourAppsIfAsked();
         openUpdateIfAsked();
+        openDataIfAsked();
     }
 
     /** NWP-20261126-05: the landing card's "+<n> more" row starts this screen with EXTRA_OPEN = OPEN_YOUR_APPS, and it
@@ -437,6 +441,19 @@ public class ProfileActivity extends Activity {
         }
     }
 
+    /** NWP-20261218-10: the "free storage is full" notice starts this screen with EXTRA_OPEN = FreeFullNotice.OPEN_DATA,
+     *  and it opens the Data tab. FreeFullNotice.tap decides: WAIT keeps the extra until the probe answers; DROP (no
+     *  Data tab in this session) and OPEN remove it, so it is honoured once. UI thread only. */
+    private void openDataIfAsked() {
+        Intent in = getIntent();
+        String open = in == null ? null : in.getStringExtra(LandingLine.EXTRA_OPEN);
+        FreeFullNotice.Tap act = FreeFullNotice.tap(open, probed,
+                ProfileTabs.allowed(ProfileTabs.Tab.DATA, "LOCAL".equals(sessionType), offlineSession));
+        if (act == FreeFullNotice.Tap.NONE || act == FreeFullNotice.Tap.WAIT) return;
+        in.removeExtra(LandingLine.EXTRA_OPEN);
+        if (act == FreeFullNotice.Tap.OPEN) showData();
+    }
+
     /** The session probe: throwaway or stored, offline, the profile's name and the OS update offer. Re-run from the
      *  status line when the first try got no answer. NWP-20261113-06: ProfileProbe draws the menu before the first
      *  read, each read waits 5 s at most, and the probe stops at the first request with no answer. */
@@ -472,6 +489,7 @@ public class ProfileActivity extends Activity {
                             else if (ProfileTabs.barStale(shownTab, barTabs, "LOCAL".equals(sessionType), offlineSession))
                                 redrawTabBar();
                             openUpdateIfAsked();
+                            openDataIfAsked(); // NWP-20261218-10
                         });
                     }
                 }), "nowhere-profile-probe").start();
@@ -533,6 +551,8 @@ public class ProfileActivity extends Activity {
         // NWP-20261213-02: the Session tab (frames B-Home, B-Home-light, B-Throwaway): the session card, then the Update
         // card while an update is offered, then Privacy level. SessionTab.parts decides what the card holds, with the
         // conditions this screen had before the redesign.
+        // NWP-20261220-12: the identity card, then the "This session" card of shortcuts (the save row and Privacy level
+        // moved into it), then the Update card. Each shortcut is a part only where its screen is offered.
         LinearLayout ll = new LinearLayout(this);
         ll.setOrientation(LinearLayout.VERTICAL);
         ll.setBackgroundColor(p.bg);
@@ -601,11 +621,17 @@ public class ProfileActivity extends Activity {
         card.addView(header, new LinearLayout.LayoutParams(MATCH, WRAP));
         if (supportEndTv != null) card.addView(supportEndTv, sessionPartLp());
 
-        // --- the parts below the header, in SessionTab's order. The Update and Privacy level cards follow the card. ---
+        // --- the parts below the header, in SessionTab's order. The "This session" card and the Update card follow. ---
         final OtaUpdate.Status us = updateStatus;
-        final SessionTab.Part[] parts = SessionTab.parts(sessionType, offline, us.avail);
+        final ForeignSimLine.Case simCase = SimCaseReceiver.stored();
+        final SessionTab.Offers offers = new SessionTab.Offers(name != null, MobileData.offered(sessionType, offline),
+                Hotspot.offered(sessionType, offline), locOffered(sessionType, offline, locServicesAvailable()),
+                simCase != null, appAccessGoogleCount());
+        final SessionTab.Part[] parts = SessionTab.parts(sessionType, offline, us.avail, offers);
         LinearLayout actions = null;
+        LinearLayout shortcuts = null;
         for (SessionTab.Part part : parts) {
+            if (shortcuts == null && SessionTab.inCard(part)) shortcuts = sessionShortcutsCard(ll);
             switch (part) {
                 case OFFLINE_NOTE: {
                     // --- offline session (#49): explain the state instead of offering Save (this is an existing
@@ -620,7 +646,7 @@ public class ProfileActivity extends Activity {
                     // NWP-20260901-28 (#145 S4): the stored session's save status, read off-thread (SEAL-DELTA's RAM
                     // half is instant), and the door to the screen that explains it. NWP-20261213-02: it is its own row
                     // now, with Back up; a read that fails says so instead of leaving the busy line up.
-                    LinearLayout saveRow = sessionSaveRow(card, () -> { showYourData(); doBackup(); });
+                    LinearLayout saveRow = sessionSaveRow(shortcuts, () -> { showYourData(); doBackup(); });
                     final android.view.View dot = saveRow.getChildAt(0);
                     final TextView stv = (TextView) saveRow.getChildAt(1);
                     StatusLine.busy(stv, "Checking what's saved…");
@@ -637,8 +663,10 @@ public class ProfileActivity extends Activity {
                             final long lastOK = o.optLong("lastOK", 0);
                             final String run = o.optString("run", "");
                             // NWP-20261104-09 (Q058): the last attempt's verdict is part of the line, and a failed save
-                            // is soft red.
-                            final String verdict = o.optString("verdict", "");
+                            // is soft red. NWP-20261220-06: a failed save whose cause is "server" (a gateway 5xx)
+                            // says the server refused it; with no cause the line is what it was before.
+                            final String verdict = SaveStatusLine.verdictOf(o.optString("verdict", ""),
+                                    o.optString("cause", ""));
                             final String line = SaveStatusLine.text(run, lastOK > 0 ? fmtAgo(lastOK) : null, verdict);
                             final boolean err = run.isEmpty() && SaveStatusLine.isError(verdict);
                             final String saved = SessionTab.saveText(line);
@@ -689,7 +717,24 @@ public class ProfileActivity extends Activity {
                     actions.addView(sessionButton("Log off", false, () -> doLogoff()), olp);
                     break;
                 }
-                default: // UPDATE and PRIVACY are the cards below
+                // --- NWP-20261220-12: the "This session" card's shortcuts, each a part only where its screen is offered.
+                case STORAGE:
+                    sessionStorageRow(shortcuts);
+                    break;
+                case GOOGLE:
+                    sessionShortcut(shortcuts, SessionTab.GOOGLE_TITLE, SessionTab.googleLine(offers.googleCount),
+                            () -> showGoogleAccounts());
+                    break;
+                case SIM:
+                    sessionSimRow(shortcuts, simCase);
+                    break;
+                case PRIVACY:
+                    addPrivacyLevelCard(shortcuts);
+                    break;
+                case STANDBY:
+                    sessionStandbyRow(shortcuts, SettingsRows.tie(sessionType, offline, name != null));
+                    break;
+                default: // UPDATE is the card below
                     break;
             }
         }
@@ -702,7 +747,8 @@ public class ProfileActivity extends Activity {
         // NWP-20261126-09: the Privacy level card (docs/product-decisions.md 2026-11-03), after the Update card and
         // before the menu (Superseded by NWP-20261122-22: "before the menu" -- the Session tab has no menu card, so it
         // is the last card). A throwaway is LOCAL and not offline, and shows none (A7); an offline stored session shows it.
-        if (PresetPicker.cardShown(local, offline)) addPrivacyLevelCard(ll);
+        // (Superseded by NWP-20261220-12: "after the Update card ... the last card" -- Privacy level is a row of the
+        // "This session" card, the PRIVACY part, on the same PresetPicker.cardShown rule.)
 
         // NWP-20261122-22: no menu card. The old Profile menu stayed here "until the four tabs reach each row another way"
         // (NWP-20261213-02), and they all do: Storage and Your data are the Data tab's two cards, Settings is its own tab,
@@ -734,7 +780,7 @@ public class ProfileActivity extends Activity {
         }
     }
 
-    /** NWP-20261213-02: the Session tab's card: radius 24, fieldBg, a 1dp cardLn edge, 20dp padding. */
+    /** NWP-20261213-02: the Session tab's card: radius 24, fieldBg, a 1dp cardLn edge, SESSION_PAD padding. */
     private LinearLayout sessionCard(LinearLayout parent) {
         final GatePalette p = GatePalette.active();
         LinearLayout card = new LinearLayout(this);
@@ -750,7 +796,176 @@ public class ProfileActivity extends Activity {
         return card;
     }
 
-    /** NWP-20261213-02: a part of the session card below the header, 18dp under the one before it. */
+    /** NWP-20261220-12: the "This session" card below the identity card, in sessionCard's look, under its header; the
+     *  card is returned for its rows. */
+    private LinearLayout sessionShortcutsCard(LinearLayout parent) {
+        android.view.View gap = new android.view.View(this);
+        parent.addView(gap, new LinearLayout.LayoutParams(MATCH, dp(ProfileHomeFit.CARD_GAP)));
+        LinearLayout card = sessionCard(parent);
+        TextView head = new TextView(this);
+        head.setText(SessionTab.CARD_TITLE);
+        head.setTextSize(TypedValue.COMPLEX_UNIT_SP, 18);
+        head.setTypeface(sessionHeading(500));
+        head.setTextColor(GatePalette.active().title);
+        card.addView(head, new LinearLayout.LayoutParams(MATCH, WRAP));
+        return card;
+    }
+
+    /** NWP-20261220-12: one shortcut of the "This session" card: radius 14 on bg like the save row, the title over the
+     *  value (a second line only when value is not null), then the chevron; a tap anywhere runs open. The value view is
+     *  returned for a value that lands later. The text wraps, and the row is at least a 48dp tap target. */
+    private TextView sessionShortcut(LinearLayout card, String title, String value, final Runnable open) {
+        final GatePalette p = GatePalette.active();
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(dp(14), dp(ProfileHomeFit.SAVE_PAD), dp(14), dp(ProfileHomeFit.SAVE_PAD));
+        row.setMinimumHeight(dp(ProfileHomeFit.MIN_TOUCH));
+        GradientDrawable sbg = new GradientDrawable();
+        sbg.setColor(p.bg);
+        sbg.setCornerRadius(dp(14));
+        row.setBackground(sbg);
+        row.setOnClickListener(v -> open.run());
+
+        LinearLayout col = new LinearLayout(this);
+        col.setOrientation(LinearLayout.VERTICAL);
+        row.addView(col, new LinearLayout.LayoutParams(0, WRAP, 1f));
+        TextView t = new TextView(this);
+        t.setText(title);
+        t.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        t.setTypeface(sessionBody(500));
+        t.setTextColor(p.ink);
+        col.addView(t, new LinearLayout.LayoutParams(MATCH, WRAP));
+        TextView val = new TextView(this);
+        val.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        val.setTypeface(sessionBody(400));
+        val.setTextColor(p.subtle);
+        sessionValue(val, value);
+        LinearLayout.LayoutParams vlp = new LinearLayout.LayoutParams(MATCH, WRAP);
+        vlp.topMargin = dp(2);
+        col.addView(val, vlp);
+
+        TextView chev = new TextView(this);
+        chev.setText("›");
+        chev.setTextSize(TypedValue.COMPLEX_UNIT_SP, 20);
+        chev.setTextColor(p.chevron);
+        chev.setPadding(dp(8), 0, 0, 0);
+        row.addView(chev, new LinearLayout.LayoutParams(WRAP, WRAP));
+
+        card.addView(row, sessionPartLp());
+        return val;
+    }
+
+    /** NWP-20261220-12: a shortcut's second line: the value, or no line at all for null (a read that failed). */
+    private void sessionValue(TextView val, String value) {
+        if (value == null) {
+            // The text goes first: StatusLine's spinner stops only when its span leaves the text, and a hidden
+            // view that keeps it posts a frame every 33 ms for as long as the view lives.
+            val.setText("");
+            val.setVisibility(android.view.View.GONE);
+            return;
+        }
+        val.setText(value);
+        val.setVisibility(android.view.View.VISIBLE);
+    }
+
+    /** NWP-20261220-12: v is on the Session tab that is shown now: a later Session draw, another tab, a log off or a
+     *  finished activity drops a read that lands for an older draw. UI thread. */
+    private boolean sessionLive(android.view.View v) {
+        if (loggingOff || isFinishing() || isDestroyed() || shownView == null || shownView != confirmView) return false;
+        for (android.view.ViewParent q = v.getParent(); q != null; q = q.getParent()) {
+            if (q == confirmView) return true;
+        }
+        return false;
+    }
+
+    /** NWP-20261220-12: Storage, opening the Data tab. Its value is the Data tab's: GET-USAGE's bytes= and
+     *  GET-ENTITLEMENT's covered= ("<used> of <plan>"), then how long the plan runs (sessionPlanTerm). The reads run
+     *  off the UI thread under the Data tab's busy line; either figure missing leaves no second line. */
+    private void sessionStorageRow(LinearLayout card) {
+        final TextView val = sessionShortcut(card, SessionTab.STORAGE_TITLE, "", () -> showData());
+        StatusLine.busy(val, "Checking your plan…");
+        new Thread(() -> {
+            String line = null;
+            try {
+                final String billReply = sendDaemon("GET-BILLING\n").trim();
+                final DaemonReply u = sendDaemonReply("GET-USAGE\n");
+                long occ = -1;
+                if (usageReason(u.text, u.reason()) == null && u.text != null && u.text.startsWith("OK")) {
+                    for (String tok : u.text.split("\\s+")) {
+                        if (tok.startsWith("bytes=")) {
+                            try { occ = Long.parseLong(tok.substring(6)); } catch (NumberFormatException ignore) { }
+                        }
+                    }
+                }
+                final String entReply = sendDaemon("GET-ENTITLEMENT\n").trim();
+                final long covered = DataTab.coveredFrom(entReply);
+                line = SessionTab.storageLine(occ < 0 ? null : humanBytes(occ), covered <= 0 ? null : humanBytes(covered),
+                        sessionPlanTerm(billReply, entitledFrom(entReply)));
+            } catch (Throwable t) {
+                line = null;
+            }
+            // A view no longer on the Session tab gets null, so the busy line's spinner stops there too.
+            final String shown = line;
+            runOnUiThread(() -> sessionValue(val, sessionLive(val) ? shown : null));
+        }, "session-storage").start();
+    }
+
+    /** NWP-20261220-12: how long the plan runs, in the Data tab's Storage card's words: SessionTab.planTerm on the
+     *  same GET-BILLING and GET-ENTITLEMENT answers, against this phone's clock. A pending purchase is "starting
+     *  shortly"; a paid plan the gateway does not show (moving to a new passphrase, or not held) states no term, never
+     *  "free tier". */
+    private static String sessionPlanTerm(String billReply, long entitled) {
+        return SessionTab.planTerm(billReply, entitled, System.currentTimeMillis() / 1000L);
+    }
+
+    /** NWP-20261220-12: SIM, opening "Mobile data, hotspot, location". The value names only what the gate's SIM case
+     *  and RELAY-STATUS say: no SIM owned, or the labels of the SIMs this profile owns, and how many the owner keeps.
+     *  RELAY-STATUS is read only when the case says the profile owns a SIM, off the UI thread with probeRelayCalls'
+     *  cap, once per draw; until it lands, and when it answers OFF, ERR or nothing, the SIM is "Assigned to this
+     *  profile". Only each row's label is copied out of the reply. */
+    private void sessionSimRow(LinearLayout card, final ForeignSimLine.Case c) {
+        final TextView val = sessionShortcut(card, SessionTab.SIM_TITLE,
+                SessionTab.simLine(c.ownsAny, null, c.notOwned), () -> showNetPrefs());
+        if (!c.ownsAny) return;
+        new Thread(() -> {
+            final java.util.List<RelayCalls.Row> rows =
+                    RelayCalls.parse(DaemonSocket.roundTripLines("RELAY-STATUS\n", DaemonReadCap.LONG_MS));
+            if (!RelayCalls.shows(rows)) return;
+            final String[] labels = new String[rows.size()];
+            for (int i = 0; i < labels.length; i++) labels[i] = rows.get(i).label;
+            final String line = SessionTab.simLine(true, labels, c.notOwned);
+            runOnUiThread(() -> { if (sessionLive(val)) sessionValue(val, line); });
+        }, "session-sim").start();
+    }
+
+    /** NWP-20261220-12: Standby and auto-wipe, opening that screen. The value is the two current choices, as the idle
+     *  and wipe pickers mark them, and, where Tie to this phone is offered (tieOffered) and SE-STATUS answers, the tie
+     *  state. A prefs file that exists and cannot be read gives no second line; a missing file is the defaults. */
+    private void sessionStandbyRow(LinearLayout card, final boolean tieOffered) {
+        String text;
+        try {
+            java.io.File f = new java.io.File(getFilesDir(), PREFS_FILE);
+            text = f.exists() ? new String(java.nio.file.Files.readAllBytes(f.toPath()),
+                    java.nio.charset.StandardCharsets.UTF_8) : "";
+        } catch (Throwable t) {
+            text = null;
+        }
+        final int idle = text == null ? -1 : StandbySheets.current(prefValueIn(text, "idle"));
+        final int wipe = text == null ? -1 : WipeChoice.selected(prefValueIn(text, "wipe"), prefValueIn(text, WipeOnSave.PREF));
+        final TextView val = sessionShortcut(card, SessionTab.STANDBY_TITLE, SessionTab.standbyLine(idle, wipe, null),
+                () -> showStandbyWipe());
+        if (!tieOffered || SessionTab.standbyLine(idle, wipe, null) == null) return;
+        new Thread(() -> {
+            final String tie = SessionTab.tieText(sendDaemon("SE-STATUS\n"));
+            if (tie == null) return;
+            final String line = SessionTab.standbyLine(idle, wipe, tie);
+            runOnUiThread(() -> { if (sessionLive(val)) sessionValue(val, line); });
+        }, "session-tie").start();
+    }
+
+    /** NWP-20261213-02: a part of the session card below the header, or a row of the "This session" card, PART_GAP
+     *  under the one before it. */
     private LinearLayout.LayoutParams sessionPartLp() {
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(MATCH, WRAP);
         lp.topMargin = dp(ProfileHomeFit.PART_GAP);
@@ -809,13 +1024,15 @@ public class ProfileActivity extends Activity {
     }
 
     /** NWP-20261213-02: the save row: radius 14 on bg, an 8dp dot, the save text (child 1, weight 1), then "Back up".
-     *  Child 0 is the dot. */
+     *  Child 0 is the dot. NWP-20261225-25: a one-line row is a one-line shortcut's height, MIN_TOUCH: the SAVE_PAD
+     *  above and below the text is inside the save text's and Back up's tap targets, not around them. */
     private LinearLayout sessionSaveRow(LinearLayout card, final Runnable backUp) {
         final GatePalette p = GatePalette.active();
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(Gravity.CENTER_VERTICAL);
-        row.setPadding(dp(14), dp(ProfileHomeFit.SAVE_PAD), dp(14), dp(ProfileHomeFit.SAVE_PAD));
+        row.setPadding(dp(14), 0, dp(14), 0);
+        row.setMinimumHeight(dp(ProfileHomeFit.MIN_TOUCH));
         GradientDrawable rbg = new GradientDrawable();
         rbg.setColor(p.bg);
         rbg.setCornerRadius(dp(14));
@@ -832,6 +1049,7 @@ public class ProfileActivity extends Activity {
         stv.setGravity(Gravity.CENTER_VERTICAL);
         // The text sets its own height, at least a 48dp tap target: a save text that wraps (large text, a long failure)
         // makes the row higher instead of being clipped to Back up's height.
+        stv.setPadding(0, dp(ProfileHomeFit.SAVE_PAD), 0, dp(ProfileHomeFit.SAVE_PAD));
         stv.setMinHeight(dp(ProfileHomeFit.MIN_TOUCH));
         LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(0, WRAP, 1f);
         slp.leftMargin = dp(10);
@@ -843,7 +1061,7 @@ public class ProfileActivity extends Activity {
         backUpLink.setTypeface(sessionBody(500));
         backUpLink.setTextColor(p.accent);
         backUpLink.setGravity(Gravity.CENTER);
-        backUpLink.setPadding(dp(8), 0, 0, 0);
+        backUpLink.setPadding(dp(8), dp(ProfileHomeFit.SAVE_PAD), 0, dp(ProfileHomeFit.SAVE_PAD));
         backUpLink.setMinHeight(dp(ProfileHomeFit.MIN_TOUCH));
         backUpLink.setMinWidth(dp(ProfileHomeFit.MIN_TOUCH));
         backUpLink.setOnClickListener(v -> backUp.run());
@@ -1033,8 +1251,7 @@ public class ProfileActivity extends Activity {
                         if (ok) {
                             doLogoffForInstall();
                         } else {
-                            android.widget.Toast.makeText(this, "Couldn't start the update. Nothing changed — try again.",
-                                    android.widget.Toast.LENGTH_LONG).show();
+                            noticeSheet(PopupSheet.Tone.WARNING, "Couldn't start the update. Nothing changed — try again.");
                         }
                     });
                 }, "nowhere-signout-install").start(), null }, null);
@@ -1100,6 +1317,175 @@ public class ProfileActivity extends Activity {
         return row;
     }
 
+    /** NWP-20261220-13: sectionCard for the Settings tab: each row has an icon tile (SettingsValues' icon kind, in the
+     *  Security or the Preferences tint) and, under its label, a muted second line naming its current value (null = no
+     *  line). Returns each row's second-line view, in order, so a value read off the UI thread can be set when it lands.
+     *  The four lists are one row per index; a mismatch is a programming error and draws nothing. */
+    private TextView[] settingsCard(LinearLayout parent, String header, java.util.List<String> labels,
+                                    java.util.List<Runnable> actions, java.util.List<Integer> icons,
+                                    java.util.List<String> values, boolean security) {
+        int n = labels.size();
+        if (actions.size() != n || icons.size() != n || values.size() != n) {
+            throw new IllegalStateException("settingsCard: " + n + " labels, " + actions.size() + " actions, "
+                    + icons.size() + " icons, " + values.size() + " values");
+        }
+        TextView h = new TextView(this);
+        h.setText(header.toUpperCase(java.util.Locale.US));
+        h.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        h.setTextColor(MUTED);
+        h.setLetterSpacing(0.08f);
+        h.setPadding(dp(8), dp(26), dp(8), dp(8));
+        parent.addView(h, new LinearLayout.LayoutParams(MATCH, WRAP));
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        GradientDrawable cbg = new GradientDrawable();
+        cbg.setColor(FIELD_BG);
+        cbg.setCornerRadius(dp(14));
+        cbg.setStroke(dp(1), FIELD_LN);
+        card.setBackground(cbg);
+        parent.addView(card, new LinearLayout.LayoutParams(MATCH, WRAP));
+        TextView[] lines = new TextView[n];
+        for (int i = 0; i < n; i++) {
+            if (i > 0) {
+                android.view.View div = new android.view.View(this);
+                div.setBackgroundColor(FIELD_LN);
+                LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(MATCH, Math.max(1, dp(0.5f)));
+                dlp.leftMargin = dp(64); // under the text, not the icon
+                card.addView(div, dlp);
+            }
+            lines[i] = new TextView(this);
+            card.addView(settingsRow(labels.get(i), actions.get(i), icons.get(i), values.get(i), security, lines[i]));
+        }
+        return lines;
+    }
+
+    /** One Settings row: the icon tile, the label with its second line under it (line, GONE while value is null), and
+     *  the chevron. The tile and glyph colours are GatePalette roles (SettingsValues.tile / glyph); the icon is
+     *  decorative, so a screen reader reads the label once. */
+    private LinearLayout settingsRow(String label, final Runnable onClick, int icon, String value, boolean security,
+                                     TextView line) {
+        final GatePalette p = GatePalette.active();
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(dp(14), dp(11), dp(16), dp(11));
+        row.setMinimumHeight(dp(ProfileHomeFit.MIN_TOUCH));
+        android.widget.ImageView iv = new android.widget.ImageView(this);
+        iv.setImageResource(settingsIcon(icon));
+        iv.setColorFilter(SettingsValues.glyph(p, security));
+        iv.setScaleType(android.widget.ImageView.ScaleType.CENTER_INSIDE);
+        iv.setPadding(dp(7), dp(7), dp(7), dp(7));
+        GradientDrawable tbg = new GradientDrawable();
+        tbg.setColor(SettingsValues.tile(p, security));
+        tbg.setCornerRadius(dp(10));
+        iv.setBackground(tbg);
+        iv.setImportantForAccessibility(android.view.View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        LinearLayout.LayoutParams ilp = new LinearLayout.LayoutParams(dp(36), dp(36));
+        ilp.rightMargin = dp(14);
+        row.addView(iv, ilp);
+        LinearLayout col = new LinearLayout(this);
+        col.setOrientation(LinearLayout.VERTICAL);
+        TextView l = new TextView(this);
+        l.setText(label);
+        l.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        l.setTextColor(INK);
+        col.addView(l, new LinearLayout.LayoutParams(MATCH, WRAP));
+        line.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        line.setTextColor(MUTED);
+        line.setLineSpacing(dp(2), 1f);
+        LinearLayout.LayoutParams vlp = new LinearLayout.LayoutParams(MATCH, WRAP);
+        vlp.topMargin = dp(2);
+        col.addView(line, vlp);
+        settingsLine(line, value);
+        row.addView(col, new LinearLayout.LayoutParams(0, WRAP, 1f));
+        TextView chev = new TextView(this);
+        chev.setText("›"); // a right chevron
+        chev.setTextSize(TypedValue.COMPLEX_UNIT_SP, 18);
+        chev.setTextColor(MUTED);
+        LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(WRAP, WRAP);
+        clp.leftMargin = dp(8);
+        row.addView(chev, clp);
+        row.setOnClickListener(v -> onClick.run());
+        return row;
+    }
+
+    /** Sets a Settings row's second line: value, or no line at all for null (GONE, so it takes no space). */
+    private static void settingsLine(TextView line, String value) {
+        line.setText(value == null ? "" : value);
+        line.setVisibility(value == null ? android.view.View.GONE : android.view.View.VISIBLE);
+    }
+
+    /** The vector drawable of a SettingsValues icon kind. */
+    private static int settingsIcon(int kind) {
+        switch (kind) {
+            case SettingsValues.ICON_CREDENTIALS: return R.drawable.ic_settings_credentials;
+            case SettingsValues.ICON_STANDBY: return R.drawable.ic_settings_standby;
+            case SettingsValues.ICON_TIE: return R.drawable.ic_settings_tie;
+            case SettingsValues.ICON_VPN: return R.drawable.ic_settings_vpn;
+            case SettingsValues.ICON_CONFIGURATION: return R.drawable.ic_settings_configuration;
+            case SettingsValues.ICON_TIME_ZONE: return R.drawable.ic_settings_time_zone;
+            case SettingsValues.ICON_NETWORK: return R.drawable.ic_settings_network;
+            case SettingsValues.ICON_CALLS: return R.drawable.ic_settings_calls;
+            default: throw new IllegalArgumentException("settingsIcon: unknown kind " + kind);
+        }
+    }
+
+    /** True while the Settings draw numbered gen is the screen shown: line is still on the window, and the session is
+     *  not signing out. A late answer for an earlier draw or another screen sets nothing. */
+    private boolean settingsLive(int gen, TextView line) {
+        return gen == settingsGen && line.isAttachedToWindow() && shownTab == ProfileTabs.Tab.SETTINGS && !loggingOff
+                && !isFinishing() && !isDestroyed();
+    }
+
+    /** NWP-20261220-13: reads SE-STATUS off the UI thread and, while the Settings draw gen is shown, sets the Tie row's
+     *  second line from a good answer. Any other answer leaves the row with no line. */
+    private void readTieLine(final int gen, final TextView line) {
+        new Thread(() -> {
+            final String v = SettingsValues.tie(sendDaemon("SE-STATUS\n"));
+            if (v == null) return;
+            runOnUiThread(() -> { if (settingsLive(gen, line)) settingsLine(line, v); });
+        }, "settings-tie").start();
+    }
+
+    /** NWP-20261220-13: reads LIST-FIDO2 (when key) and PIN-STATUS (when pin) off the UI thread, as showAddSecurityKey and
+     *  showSessionPin read them, and sets the "Passphrase, key and PIN" line only when every read it made answered. A
+     *  factor the session is not offered is not read and is left out of the line. */
+    private void readCredentialsLine(final int gen, final TextView line, final boolean key, final boolean pin) {
+        new Thread(() -> {
+            int k = SettingsValues.FACTOR_EXCLUDED, n = SettingsValues.FACTOR_EXCLUDED;
+            if (key) {
+                final java.util.List<String[]> keys = Fido2KeyList.parse(sendDaemonMulti("LIST-FIDO2\n"));
+                k = SettingsValues.keyFactor(keys != null, keys == null ? 0 : keys.size());
+            }
+            if (pin) n = SettingsValues.pinFactor(sendDaemon("PIN-STATUS\n").trim());
+            final String v = SettingsValues.credentials(k, n);
+            if (v == null) return;
+            runOnUiThread(() -> { if (settingsLive(gen, line)) settingsLine(line, v); });
+        }, "settings-credentials").start();
+    }
+
+    /** How many of RELAY-STATUS's SIM rows are switched on. */
+    private static int relayOn(java.util.List<RelayCalls.Row> rows) {
+        int on = 0;
+        for (RelayCalls.Row r : rows) if (r.on) on++;
+        return on;
+    }
+
+    /** The Always-on VPN row's second line: the app showVpnPicker marks current (vpnCurrent()[0]), by its label, or
+     *  "Off". vpnCurrent reads a file and Settings.Secure, no daemon, as showVpnPicker reads it on the UI thread. */
+    private String vpnLine() {
+        final String pkg = vpnCurrent()[0];
+        return SettingsValues.vpn(pkg, pkg == null || pkg.isEmpty() ? null : appLabel(pkg));
+    }
+
+    /** The Time zone row's second line: the line showTimezonePicker shows under its title. */
+    private String timeZoneLine() {
+        java.util.TimeZone tz = java.util.TimeZone.getDefault();
+        return SettingsValues.timeZone(readPrefValue("tz"), ZoneSearch.automaticSummary(tz.getID(),
+                tz.getDisplayName(tz.inDaylightTime(new java.util.Date()), java.util.TimeZone.SHORT,
+                        java.util.Locale.getDefault())));
+    }
+
     /** A titled sub-screen header (title + one muted line) on the standard menu background; callers add the card(s)
      *  then a Back link. Factors the boilerplate shared by the menu's child screens (DIA-20260628-08). */
     private LinearLayout menuScreen(String title, String subtitle) {
@@ -1115,7 +1501,7 @@ public class ProfileActivity extends Activity {
         t.setGravity(Gravity.CENTER);
         ll.addView(t, new LinearLayout.LayoutParams(MATCH, WRAP));
 
-        if (subtitle == null) return ll; // NWP-20261213-06: Settings' three pages have no subtitle
+        if (subtitle == null) return ll; // NWP-20261213-06: Settings' pages have no subtitle
         TextView sub = new TextView(this);
         sub.setText(subtitle);
         sub.setTextColor(MUTED);
@@ -1254,14 +1640,22 @@ public class ProfileActivity extends Activity {
         head.addView(help, new LinearLayout.LayoutParams(dp(44), dp(44)));
         ll.addView(head, new LinearLayout.LayoutParams(MATCH, WRAP));
 
-        // Security, in the frame's order.
+        // Security, in the frame's order. NWP-20261220-13: each row also has an icon kind and a second line (null = none
+        // yet), one per index (settingsCard). Tie and "Passphrase, key and PIN" are read from the daemon off the UI
+        // thread and get their line when a good answer lands; until then, and on a failed read, they have none.
+        final int gen = ++settingsGen;
         java.util.ArrayList<String> labels = new java.util.ArrayList<>();
         java.util.ArrayList<Runnable> actions = new java.util.ArrayList<>();
-        if (SettingsRows.passKeyPin(st, offline, hasName)) { labels.add("Passphrase, key and PIN"); actions.add(() -> showPassKeyPin()); }
-        if (SettingsRows.standby(st, offline, hasName)) { labels.add("Standby and auto-wipe"); actions.add(() -> showStandbyWipe()); }
-        if (SettingsRows.tie(st, offline, hasName)) { labels.add("Tie to this phone"); actions.add(() -> showPhoneTie()); } // NWP-20261006-09: opt-in, undoable
-        if (SettingsRows.vpn(st, offline, hasName)) { labels.add("Always-on VPN"); actions.add(() -> showVpnPicker()); } // #159: kill-switch VPN that survives roam
-        sectionCard(ll, "Security", labels.toArray(new String[0]), actions.toArray(new Runnable[0]), false);
+        java.util.ArrayList<Integer> icons = new java.util.ArrayList<>();
+        java.util.ArrayList<String> values = new java.util.ArrayList<>();
+        int credAt = -1, tieAt = -1;
+        if (SettingsRows.passKeyPin(st, offline, hasName)) { labels.add("Passphrase, key and PIN"); actions.add(() -> showPassKeyPin()); credAt = icons.size(); icons.add(SettingsValues.ICON_CREDENTIALS); values.add(null); }
+        if (SettingsRows.standby(st, offline, hasName)) { labels.add("Standby and auto-wipe"); actions.add(() -> showStandbyWipe()); icons.add(SettingsValues.ICON_STANDBY); values.add(SettingsValues.standby(StandbySheets.current(readPrefValue("idle")), WipeChoice.selected(readPrefValue("wipe"), readPrefValue(WipeOnSave.PREF)))); }
+        if (SettingsRows.tie(st, offline, hasName)) { labels.add("Tie to this phone"); actions.add(() -> showPhoneTie()); tieAt = icons.size(); icons.add(SettingsValues.ICON_TIE); values.add(null); } // NWP-20261006-09: opt-in, undoable
+        if (SettingsRows.vpn(st, offline, hasName)) { labels.add("Always-on VPN"); actions.add(() -> showVpnPicker()); icons.add(SettingsValues.ICON_VPN); values.add(vpnLine()); } // #159: kill-switch VPN that survives roam
+        TextView[] lines = settingsCard(ll, "Security", labels, actions, icons, values, true);
+        if (credAt >= 0) readCredentialsLine(gen, lines[credAt], SettingsRows.securityKey(st, offline, hasName), SettingsRows.pin(st, offline, hasName));
+        if (tieAt >= 0) readTieLine(gen, lines[tieAt]);
         if (SettingsRows.throwawayNote(st, offline, hasName)) {
             TextView note = new TextView(this);
             note.setText("This session isn't saved, so it uses the standard standby and wipe times.");
@@ -1276,38 +1670,42 @@ public class ProfileActivity extends Activity {
         // Preferences.
         labels = new java.util.ArrayList<>();
         actions = new java.util.ArrayList<>();
-        if (SettingsRows.configuration(st, offline, hasName)) { labels.add("Configuration"); actions.add(() -> showConfiguration()); }
-        if (SettingsRows.timeZone(st, offline, hasName)) { labels.add("Time zone"); actions.add(() -> showTimezonePicker()); }
+        icons = new java.util.ArrayList<>();
+        values = new java.util.ArrayList<>();
+        // NWP-20261122-13 (h52 #3, docs/product-decisions.md 2026-11-01): while the phone has an active SIM this
+        // profile does not own, one muted line. The case is the one the gate last sent (SimCaseReceiver); it is redrawn
+        // on the next showSettings. NWP-20261220-13: it is the second line of "Mobile data, hotspot, location", under
+        // the same rule, and no longer a paragraph under the card.
+        String simLine = SettingsRows.simLine(st, offline, hasName) ? ForeignSimLine.line(SimCaseReceiver.stored()) : null;
+        if (SettingsRows.configuration(st, offline, hasName)) { labels.add("Configuration"); actions.add(() -> showConfiguration()); icons.add(SettingsValues.ICON_CONFIGURATION); values.add(SettingsValues.configuration(cfg(CFG_MEDIA_DEFAULT))); }
+        if (SettingsRows.timeZone(st, offline, hasName)) { labels.add("Time zone"); actions.add(() -> showTimezonePicker()); icons.add(SettingsValues.ICON_TIME_ZONE); values.add(timeZoneLine()); }
         if (SettingsRows.net(st, offline, hasName, MobileData.offered(st, offline), Hotspot.offered(st, offline),
                 locOffered(st, offline, locServicesAvailable()))) {
             labels.add("Mobile data, hotspot, location"); actions.add(() -> showNetPrefs());
+            icons.add(SettingsValues.ICON_NETWORK); values.add(SettingsValues.network(simLine));
         }
         // NWP-20261217-11: "Calls", the call relay's profile switch (docs/call-relay.md 6.2a), the LAST Preferences row:
         // a stored, online session whose profile owns a SIM on this phone. RELAY-STATUS is read off the UI thread
         // (probeRelayCalls); an answer that lists a SIM redraws Settings once, from relayRowsCache. Any other answer
-        // adds no row and no line.
+        // adds no line. NWP-20261220-13: the row's second line is counted from that same answer.
+        // NWP-20261204-31: the row no longer waits on that answer. On lynx 2026120403 a stored, online session whose
+        // profile owns a SIM never showed it, though RELAY-STATUS answered "ok (1 SIM)"; and a BUSY (the agent's TryLock
+        // set, answered unlogged while a sign-in's sweep or a seal holds sessionMu) hid it with no retry. The row is
+        // drawn for every stored, online session; the Calls screen reads RELAY-STATUS itself and retries a BUSY or an
+        // empty answer. The probe still fills the row's second line when it answers in time.
         final java.util.List<RelayCalls.Row> relayRows = relayRowsCache;
         relayRowsCache = null;
         final int relayGenNow = ++relayGen;
+        // NWP-20261205-19: the row stays directly inside if (SettingsRows.calls(..)), with one value: the count when
+        // RelayCalls.shows the cached answer, else none and a probe (the settings-tab and relay-calls pins).
         if (SettingsRows.calls(st, offline, hasName)) {
-            if (RelayCalls.shows(relayRows)) { labels.add("Calls"); actions.add(() -> showRelayCalls(relayRows, null)); }
-            else probeRelayCalls(relayGenNow);
+            labels.add("Calls"); actions.add(() -> openRelayCalls()); icons.add(SettingsValues.ICON_CALLS);
+            values.add(RelayCalls.shows(relayRows) ? SettingsValues.calls(relayOn(relayRows)) : null);
+            if (!RelayCalls.shows(relayRows)) probeRelayCalls(relayGenNow);
+            Log.i("NowhereChooser", "relay calls row: shown, line " + (values.get(values.size() - 1) == null ? "probing"
+                    : "counted") + " (NWP-20261204-31)");
         }
-        sectionCard(ll, "Preferences", labels.toArray(new String[0]), actions.toArray(new Runnable[0]), false);
-        // NWP-20261122-13 (h52 #3, docs/product-decisions.md 2026-11-01): while the phone has an active SIM this
-        // profile does not own, one muted line under Preferences, in stored and offline sessions alike. The case is the
-        // one the gate last sent (SimCaseReceiver); it is redrawn on the next showSettings.
-        String simLine = SettingsRows.simLine(st, offline, hasName) ? ForeignSimLine.line(SimCaseReceiver.stored()) : null;
-        if (simLine != null) {
-            TextView note = new TextView(this);
-            note.setText(simLine);
-            note.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
-            note.setTextColor(MUTED);
-            note.setLineSpacing(dp(3), 1f);
-            LinearLayout.LayoutParams nlp = new LinearLayout.LayoutParams(MATCH, WRAP);
-            nlp.topMargin = dp(12);
-            ll.addView(note, nlp);
-        }
+        settingsCard(ll, "Preferences", labels, actions, icons, values, false);
 
         // NWP-20261122-22: no card of the doors Security and Preferences held that the decision's two groups do not name
         // (Your apps, Apps this device is holding, Offline media, Accessibility and usage access) and no Google accounts
@@ -1349,15 +1747,63 @@ public class ProfileActivity extends Activity {
      *  nothing. */
     private void probeRelayCalls(final int gen) {
         new Thread(() -> {
-            final java.util.List<RelayCalls.Row> rows =
-                    RelayCalls.parse(DaemonSocket.roundTripLines("RELAY-STATUS\n", DaemonReadCap.LONG_MS));
+            final java.util.List<String> reply = DaemonSocket.roundTripLines("RELAY-STATUS\n", DaemonReadCap.LONG_MS);
+            final java.util.List<RelayCalls.Row> rows = RelayCalls.parse(reply);
+            Log.i("NowhereChooser", "relay calls probe: " + relayReplyClass(reply)
+                    + " (NWP-20261204-31)");
             if (!RelayCalls.shows(rows)) return;
             runOnUiThread(() -> {
-                if (gen != relayGen || shownTab != ProfileTabs.Tab.SETTINGS || loggingOff || isFinishing() || isDestroyed()) return;
+                final boolean live = gen == relayGen && shownTab == ProfileTabs.Tab.SETTINGS && !loggingOff
+                        && !isFinishing() && !isDestroyed();
+                Log.i("NowhereChooser", "relay calls probe redraw: " + (live ? "drawn" : "dropped gen=" + (gen == relayGen)
+                        + " tab=" + (shownTab == ProfileTabs.Tab.SETTINGS) + " loggingOff=" + loggingOff)
+                        + " (NWP-20261204-31)");
+                if (!live) return;
                 relayRowsCache = rows;
                 showSettings();
             });
         }, "relay-status").start();
+    }
+
+    /** The first word of a daemon reply, for a log line: never a SIM, a label or the profile ("none" for no reply). */
+    private static String relayReplyClass(java.util.List<String> reply) {
+        if (reply == null || reply.isEmpty()) return "none";
+        String w = reply.get(0).trim().split(" ")[0];
+        return w.matches("[A-Z-]{1,20}") ? w : "other";
+    }
+
+    /** NWP-20261204-31: the Calls row's tap. Draws the Calls screen with "Checking…", reads RELAY-STATUS off the UI
+     *  thread -- up to four tries two seconds apart while the answer is BUSY or empty -- and redraws the screen from
+     *  the rows while it is still the one shown. An OK with no SIM says the profile owns none on this phone. */
+    private void openRelayCalls() {
+        final int gen = ++relayGen;
+        LinearLayout ll = menuScreen("Calls", null);
+        final TextView wait = new TextView(this);
+        StatusLine.busy(wait, "Checking…");
+        wait.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        wait.setTextColor(MUTED);
+        LinearLayout.LayoutParams wlp = new LinearLayout.LayoutParams(MATCH, WRAP);
+        wlp.topMargin = dp(18);
+        ll.addView(wait, wlp);
+        finishMenuScreen(ll, this::showSettings);
+        relayCallsView = shownView;
+        new Thread(() -> {
+            java.util.List<String> reply = null;
+            for (int i = 0; i < 4; i++) {
+                reply = DaemonSocket.roundTripLines("RELAY-STATUS\n", DaemonReadCap.LONG_MS);
+                String c = relayReplyClass(reply);
+                Log.i("NowhereChooser", "relay calls screen: try " + (i + 1) + " " + c + " (NWP-20261204-31)");
+                if (!"BUSY".equals(c) && !"none".equals(c)) break;
+                try { Thread.sleep(2000); } catch (InterruptedException e) { return; }
+            }
+            final boolean ok = "OK".equals(relayReplyClass(reply));
+            final java.util.List<RelayCalls.Row> rows = RelayCalls.parse(reply);
+            runOnUiThread(() -> {
+                if (!relayCallsLive(gen)) return;
+                if (ok && rows.isEmpty()) { wait.setText("This profile has no SIM on this phone."); return; }
+                showRelayCalls(rows, null);
+            });
+        }, "relay-calls").start();
     }
 
     /** The muted line under a Calls row whose change did not land, and the Calls screen's only line when RELAY-STATUS
@@ -1366,8 +1812,8 @@ public class ProfileActivity extends Activity {
 
     /** NWP-20261217-11: Settings > Calls, the call relay's profile switch (docs/call-relay.md 6.2a): one switch per SIM
      *  this profile owns on this phone, in the vault, roaming with the profile, default off. On sends RELAY-PAIR with
-     *  an EMPTY endpoint line (the ring endpoint is the relay app's push registration, a later slice); off sends
-     *  RELAY-OFF. failedIccid is the SIM whose last change did not land: its row keeps the muted failure line. Back
+     *  the relay app's ring endpoint (RelayCalls.pairFrame; empty until the relay app stored one through
+     *  RelayHandoffReceiver, NWP-20261220-18); off sends RELAY-OFF. failedIccid is the SIM whose last change did not land: its row keeps the muted failure line. Back
      *  returns to Settings. No log line names a SIM, a label or the profile. */
     private void showRelayCalls(final java.util.List<RelayCalls.Row> rows, final String failedIccid) {
         final int gen = ++relayGen;
@@ -1438,7 +1884,7 @@ public class ProfileActivity extends Activity {
             fail.setVisibility(android.view.View.GONE);
             new Thread(() -> {
                 final RelayCalls.Toggle t = RelayCalls.toggled(sendDaemon(on
-                        ? "RELAY-PAIR\n" + r.iccid + "\n\n"
+                        ? RelayCalls.pairFrame(r.iccid, RelayHandoffReceiver.storedEndpoint(getApplicationContext()))
                         : "RELAY-OFF\n" + r.iccid + "\n"));
                 Log.i("NowhereChooser", "relay calls: " + (on ? "on " : "off ") + t + " (NWP-20261217-11)");
                 runOnUiThread(() -> {
@@ -1467,7 +1913,7 @@ public class ProfileActivity extends Activity {
     }
 
     /** NWP-20261213-06: Settings' "Passphrase, key and PIN" page -- the three rows Security held, each on its own rule and
-     *  opening today's screen. Back returns to Settings. */
+     *  opening today's screen, and since NWP-20261223-12 a fourth, "Portable app keys". Back returns to Settings. */
     private void showPassKeyPin() {
         final String name = profileName();
         final String st = sessionType;
@@ -1480,9 +1926,83 @@ public class ProfileActivity extends Activity {
         // Delete gate in showSettings). Every other row here is a nameless frame.
         if (SettingsRows.changePass(st, offline, hasName)) { labels.add("Change passphrase"); actions.add(() -> showChangePass(name)); }
         if (SettingsRows.securityKey(st, offline, hasName)) { labels.add("Use a security key"); actions.add(() -> showAddSecurityKey()); } // #81: FIDO2 2FA
+        // NWP-20261223-12: portable Keystore keys, docs/portable-keys.md §7.7 slice 3 (held off: PortableKeys.canTurnOn).
+        if (SettingsRows.portableKeys(st, offline, hasName)) { labels.add("Portable app keys"); actions.add(() -> showPortableKeys()); }
         if (SettingsRows.pin(st, offline, hasName)) { labels.add("Session PIN"); actions.add(() -> showSessionPin()); } // #81 item 3: remembered PIN
         sectionCard(ll, null, labels.toArray(new String[0]), actions.toArray(new Runnable[0]), false);
         finishMenuScreen(ll, this::showSettings);
+    }
+
+    /** NWP-20261223-12: the "Portable app keys" page (docs/portable-keys.md §7.7 slice 3; docs/product-decisions.md
+     *  2026-11-24 and 2026-12-02). The per-profile switch, off by default, with the three decided risks and the
+     *  security-key recommendation at it, and the other consequences behind "More" (§6 question 9 (b)).
+     *
+     *  HELD OFF (question 7 (a)): while PortableKeys.canTurnOn() is false the switch is drawn unchecked and disabled, it
+     *  has no listener, so a tap changes nothing, and the not-yet line says why. Nothing here talks to the daemon: the
+     *  verbs that set the choice are a later slice, and the gate is not opened before they land. Back returns to
+     *  Passphrase, key and PIN. */
+    private void showPortableKeys() {
+        LinearLayout ll = menuScreen(PortableKeys.TITLE, null);
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(dp(4), dp(20), dp(4), dp(6));
+        TextView lab = new TextView(this);
+        lab.setText(PortableKeys.TITLE);
+        lab.setTextColor(INK);
+        lab.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        LinearLayout.LayoutParams llp = new LinearLayout.LayoutParams(0, WRAP, 1f);
+        llp.rightMargin = dp(10);
+        row.addView(lab, llp);
+        final android.widget.Switch sw = GateSwitch.style(new android.widget.Switch(this), GatePalette.active());
+        sw.setChecked(PortableKeys.checkedAtDraw());
+        sw.setEnabled(PortableKeys.canTurnOn());
+        row.addView(sw, new LinearLayout.LayoutParams(WRAP, WRAP));
+        ll.addView(row, new LinearLayout.LayoutParams(MATCH, WRAP));
+        for (String line : PortableKeys.atSwitch()) {
+            TextView t = new TextView(this);
+            t.setText(line);
+            t.setTextColor(FIELD_TX);
+            t.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+            t.setLineSpacing(dp(3), 1f);
+            LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(MATCH, WRAP);
+            tlp.topMargin = dp(10);
+            ll.addView(t, tlp);
+        }
+        if (!PortableKeys.canTurnOn()) {
+            TextView note = new TextView(this);
+            note.setText(PortableKeys.NOT_YET);
+            note.setTextColor(MUTED);
+            note.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+            LinearLayout.LayoutParams nlp = new LinearLayout.LayoutParams(MATCH, WRAP);
+            nlp.topMargin = dp(16);
+            ll.addView(note, nlp);
+        }
+        TextView more = new TextView(this);
+        more.setText(PortableKeys.MORE_LINK);
+        more.setTextColor(ACCENT);
+        more.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        more.setPadding(dp(4), dp(18), dp(4), dp(4));
+        more.setOnClickListener(v -> showPortableKeysMore());
+        ll.addView(more, new LinearLayout.LayoutParams(WRAP, WRAP));
+        finishMenuScreen(ll, this::showPassKeyPin);
+    }
+
+    /** NWP-20261223-12: the "More" page of Portable app keys: the consequences question 9 (b) puts behind the link,
+     *  one line each. Back returns to the switch. */
+    private void showPortableKeysMore() {
+        LinearLayout ll = menuScreen(PortableKeys.TITLE, null);
+        for (String line : PortableKeys.more()) {
+            TextView t = new TextView(this);
+            t.setText(line);
+            t.setTextColor(FIELD_TX);
+            t.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+            t.setLineSpacing(dp(3), 1f);
+            LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(MATCH, WRAP);
+            tlp.topMargin = dp(14);
+            ll.addView(t, tlp);
+        }
+        finishMenuScreen(ll, this::showPortableKeys);
     }
 
     /** NWP-20261213-06: Settings' "Standby and auto-wipe" page -- the two auto-lock backstops Security held, each
@@ -1675,8 +2195,7 @@ public class ProfileActivity extends Activity {
                     hsSetChecked(sw, l[0], true);
                     sw.setEnabled(true);
                     if (!isFinishing() && !isDestroyed() && shownView == screen)
-                        android.widget.Toast.makeText(ProfileActivity.this, CarriedAccess.OFF_FAILED,
-                                android.widget.Toast.LENGTH_LONG).show();
+                        noticeSheet(PopupSheet.Tone.WARNING, CarriedAccess.OFF_FAILED);
                 });
             });
         };
@@ -2689,9 +3208,12 @@ public class ProfileActivity extends Activity {
     }
 
     /** Render past report tickets as a table (ticket · raised · status, note below) at the bottom of the
-     *  Report-an-issue screen. No-op when there are none. Reuses the sectionCard chrome. */
+     *  Report-an-issue screen. No-op when there are none. Reuses the sectionCard chrome.
+     *  Paged (NWP-20261218-19; Chester, 2026-11-25, chose paging): the newest five show, newest first, and a
+     *  "Show older" row under them adds five per tap until none remain (ReportPager). The tap count lives in this
+     *  table only, so opening the screen again starts at five. */
     private void ticketTable(LinearLayout parent) {
-        org.json.JSONArray a = readTickets();
+        final org.json.JSONArray a = readTickets();
         if (a.length() == 0) return;
 
         TextView header = new TextView(this);
@@ -2702,7 +3224,7 @@ public class ProfileActivity extends Activity {
         header.setPadding(dp(8), dp(26), dp(8), dp(8));
         parent.addView(header, new LinearLayout.LayoutParams(MATCH, WRAP));
 
-        LinearLayout card = new LinearLayout(this);
+        final LinearLayout card = new LinearLayout(this);
         card.setOrientation(LinearLayout.VERTICAL);
         GradientDrawable cbg = new GradientDrawable();
         cbg.setColor(FIELD_BG);
@@ -2711,50 +3233,71 @@ public class ProfileActivity extends Activity {
         card.setBackground(cbg);
         card.setPadding(dp(16), dp(12), dp(16), dp(12));
 
-        for (int i = 0; i < a.length(); i++) {
-            org.json.JSONObject o = a.optJSONObject(i);
-            if (o == null) continue;
-            if (i > 0) {
-                android.view.View div = new android.view.View(this);
-                div.setBackgroundColor(FIELD_LN);
-                LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(MATCH, Math.max(1, dp(0.5f)));
-                dlp.topMargin = dp(10); dlp.bottomMargin = dp(10);
-                card.addView(div, dlp);
-            }
-            LinearLayout row = new LinearLayout(this);
-            row.setOrientation(LinearLayout.HORIZONTAL);
-            TextView tkt = new TextView(this);
-            tkt.setText(o.optString("ticket", "—"));
-            tkt.setTextColor(INK);
-            tkt.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
-            tkt.setTypeface(android.graphics.Typeface.MONOSPACE);
-            row.addView(tkt, new LinearLayout.LayoutParams(0, WRAP, 2f));
-            TextView when = new TextView(this);
-            when.setText(snapDate(o.optLong("raised", 0)));
-            when.setTextColor(MUTED);
-            when.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
-            row.addView(when, new LinearLayout.LayoutParams(0, WRAP, 2f));
-            TextView st = new TextView(this);
-            st.setText(o.optString("status", "Submitted"));
-            st.setTextColor(ACCENT);
-            st.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
-            st.setGravity(Gravity.END);
-            row.addView(st, new LinearLayout.LayoutParams(0, WRAP, 1f));
-            card.addView(row, new LinearLayout.LayoutParams(MATCH, WRAP));
+        // Screen state only: the "Show older" taps on this table. Nothing persists it.
+        final int[] taps = {0};
+        final android.content.Context ctx = this;
+        Runnable render = new Runnable() {
+            @Override public void run() {
+                card.removeAllViews();
+                final int shown = ReportPager.shown(a.length(), taps[0]);
+                for (int i = 0; i < shown; i++) {
+                    org.json.JSONObject o = a.optJSONObject(i);
+                    if (o == null) continue;
+                    if (i > 0) {
+                        android.view.View div = new android.view.View(ctx);
+                        div.setBackgroundColor(FIELD_LN);
+                        LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(MATCH, Math.max(1, dp(0.5f)));
+                        dlp.topMargin = dp(10); dlp.bottomMargin = dp(10);
+                        card.addView(div, dlp);
+                    }
+                    LinearLayout row = new LinearLayout(ctx);
+                    row.setOrientation(LinearLayout.HORIZONTAL);
+                    TextView tkt = new TextView(ctx);
+                    tkt.setText(o.optString("ticket", "—"));
+                    tkt.setTextColor(INK);
+                    tkt.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+                    tkt.setTypeface(android.graphics.Typeface.MONOSPACE);
+                    row.addView(tkt, new LinearLayout.LayoutParams(0, WRAP, 2f));
+                    TextView when = new TextView(ctx);
+                    when.setText(snapDate(o.optLong("raised", 0)));
+                    when.setTextColor(MUTED);
+                    when.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+                    row.addView(when, new LinearLayout.LayoutParams(0, WRAP, 2f));
+                    TextView st = new TextView(ctx);
+                    st.setText(o.optString("status", "Submitted"));
+                    st.setTextColor(ACCENT);
+                    st.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+                    st.setGravity(Gravity.END);
+                    row.addView(st, new LinearLayout.LayoutParams(0, WRAP, 1f));
+                    card.addView(row, new LinearLayout.LayoutParams(MATCH, WRAP));
 
-            String note = o.optString("note", "");
-            if (!note.isEmpty()) {
-                TextView nt = new TextView(this);
-                nt.setText(note);
-                nt.setTextColor(MUTED);
-                nt.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
-                nt.setMaxLines(2);
-                nt.setEllipsize(android.text.TextUtils.TruncateAt.END);
-                LinearLayout.LayoutParams ntlp = new LinearLayout.LayoutParams(MATCH, WRAP);
-                ntlp.topMargin = dp(3);
-                card.addView(nt, ntlp);
+                    String note = o.optString("note", "");
+                    if (!note.isEmpty()) {
+                        TextView nt = new TextView(ctx);
+                        nt.setText(note);
+                        nt.setTextColor(MUTED);
+                        nt.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+                        nt.setMaxLines(2);
+                        nt.setEllipsize(android.text.TextUtils.TruncateAt.END);
+                        LinearLayout.LayoutParams ntlp = new LinearLayout.LayoutParams(MATCH, WRAP);
+                        ntlp.topMargin = dp(3);
+                        card.addView(nt, ntlp);
+                    }
+                }
+                if (ReportPager.hasMore(a.length(), taps[0])) {
+                    TextView older = new TextView(ctx);
+                    older.setText("Show older");
+                    older.setTextColor(ACCENT);
+                    older.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+                    older.setGravity(Gravity.CENTER);
+                    older.setPadding(dp(8), dp(12), dp(8), dp(4));
+                    final Runnable self = this;
+                    older.setOnClickListener(v -> { taps[0]++; self.run(); });
+                    card.addView(older, new LinearLayout.LayoutParams(MATCH, WRAP));
+                }
             }
-        }
+        };
+        render.run();
         parent.addView(card, new LinearLayout.LayoutParams(MATCH, WRAP));
     }
 
@@ -3038,12 +3581,27 @@ public class ProfileActivity extends Activity {
                             // the list is reloaded on EVERY reply. A lost reply ("") can follow a vault write
                             // that committed, so the screen shows the daemon's list, never the old one on a guess.
                             working.dismiss();
-                            android.widget.Toast.makeText(this, Fido2KeyList.removeText(r),
-                                    android.widget.Toast.LENGTH_LONG).show();
+                            removeKeyNotice(r);
                             loadEnrolledKeys(keyList, enroll);
                         });
                     }, "nowhere-fido2-remove").start();
                 }, null }, null) }, null);
+    }
+
+    /** docs/product-decisions.md 2026-12-03, by outcome, for a REMOVE-FIDO2-KEY reply, in Fido2KeyList.removeText's
+     *  words: a removal the reloaded list shows is no notice unless it leaves the passphrase only (a consequence,
+     *  ROUTINE); a reply whose next step the user takes elsewhere is ROUTINE; a failure, or no answer, is a WARNING.
+     *  The whole first token is matched, as removeText does. UI thread. */
+    private void removeKeyNotice(String r) {
+        final String[] rt = (r == null ? "" : r).trim().split("\\s+");
+        if (rt[0].equals("OK")) {
+            if (rt.length >= 2 && rt[1].equals("false")) noticeSheet(PopupSheet.Tone.ROUTINE, Fido2KeyList.removeText(r));
+        } else if (rt[0].equals("ERR-NOSESSION") || rt[0].equals("ERR-NOKEY") || rt[0].equals("ERR-WRONGKEY")
+                || rt[0].equals("ERR-NOTSTORED")) {
+            noticeSheet(PopupSheet.Tone.ROUTINE, Fido2KeyList.removeText(r));
+        } else {
+            noticeSheet(PopupSheet.Tone.WARNING, Fido2KeyList.removeText(r));
+        }
     }
 
     /** #81 item 3 (DIA-20260704-40): the remembered session PIN. A 4-16 digit LOCAL convenience credential --
@@ -3289,18 +3847,14 @@ public class ProfileActivity extends Activity {
             runOnUiThread(() -> {
                 for (Button b : buttons) b.setEnabled(true);
                 if (r.startsWith("OK")) {
-                    android.widget.Toast.makeText(this, "SE-TIE".equals(verb)
-                            ? "Tied to this phone" : "Untied — your passphrase opens it on any phone",
-                            android.widget.Toast.LENGTH_LONG).show();
-                    showPhoneTie();
+                    showPhoneTie(); // the redrawn screen shows the tie: no notice (docs/product-decisions.md 2026-12-03)
                 } else if ("ERR-PASS".equals(r) || "ERR-WORKER-BUSY".equals(r) || "ERR-NOCREDIT".equals(r)
                         || "BUSY".equals(r)) {
                     StatusLine.error(msg, TieCopy.failText(r)); // nothing changed: say why where the user typed
                 } else {
                     // No reply (the read ran out, so the tie may still finish), a store refusal, or the state changed
                     // under us: show what is true now.
-                    android.widget.Toast.makeText(this, TieCopy.failText(r),
-                            android.widget.Toast.LENGTH_LONG).show();
+                    noticeSheet(PopupSheet.Tone.WARNING, TieCopy.failText(r));
                     showPhoneTie();
                 }
             });
@@ -3360,7 +3914,7 @@ public class ProfileActivity extends Activity {
                     set.setEnabled(true);
                     final String err = PinCopy.setText(r); // NWP-20261124-10: the whole reply, BUSY and no answer included
                     if (err == null) {
-                        android.widget.Toast.makeText(this, "PIN saved — active after your next sign-in", android.widget.Toast.LENGTH_LONG).show();
+                        noticeSheet(PopupSheet.Tone.ROUTINE, "PIN saved — active after your next sign-in");
                         showPassKeyPin();
                     } else {
                         StatusLine.error(msg, err);
@@ -3391,7 +3945,7 @@ public class ProfileActivity extends Activity {
             runOnUiThread(() -> {
                 final String err = PinCopy.clearText(r); // NWP-20261124-10: the whole reply, BUSY and no answer included
                 if (err == null) {
-                    android.widget.Toast.makeText(this, "PIN removed — active after your next sign-in", android.widget.Toast.LENGTH_LONG).show();
+                    noticeSheet(PopupSheet.Tone.ROUTINE, "PIN removed — active after your next sign-in");
                     showPassKeyPin();
                 } else {
                     StatusLine.error(msg, err);
@@ -3569,7 +4123,7 @@ public class ProfileActivity extends Activity {
         final ProfilePresets.Choice c = ProfilePresets.choose(PresetPicker.shown(cur, presetLast()), picked, cur,
                 presetSavedCustom());
         if (c.valuesToApply == null) {
-            android.widget.Toast.makeText(this, PresetPicker.NO_CUSTOM, android.widget.Toast.LENGTH_LONG).show();
+            noticeSheet(PopupSheet.Tone.ROUTINE, PresetPicker.NO_CUSTOM);
             return;
         }
         SheetDialog.confirm(this, PresetSheet.count(picked, PresetPicker.changeCount(cur, c.valuesToApply)),
@@ -3612,7 +4166,7 @@ public class ProfileActivity extends Activity {
      *  land says APPLY_FAILED and the rows written stay. A prefs write is sent to the gate, as the Security pickers do. */
     private void applyPreset(String picked, java.util.Map<String, String> cur, ProfilePresets.Choice c) {
         if (!presetSaveCustom(c.savedCustomAfter)) {
-            android.widget.Toast.makeText(this, PresetPicker.APPLY_FAILED, android.widget.Toast.LENGTH_LONG).show();
+            noticeSheet(PopupSheet.Tone.WARNING, PresetPicker.APPLY_FAILED);
             showConfirm();
             return;
         }
@@ -3642,7 +4196,7 @@ public class ProfileActivity extends Activity {
         }
         if (!PresetPicker.unapplied(c.valuesToApply, presetCurrent()).isEmpty()) ok = false;
         if (prefs) sendLivePrefs();
-        if (!ok) android.widget.Toast.makeText(this, PresetPicker.APPLY_FAILED, android.widget.Toast.LENGTH_LONG).show();
+        if (!ok) noticeSheet(PopupSheet.Tone.WARNING, PresetPicker.APPLY_FAILED);
         showConfirm();
     }
 
@@ -3837,7 +4391,7 @@ public class ProfileActivity extends Activity {
 
     private void googleSignOutFailed(final String why) {
         runOnUiThread(() -> {
-            android.widget.Toast.makeText(this, GoogleSignOut.failLine(why), android.widget.Toast.LENGTH_LONG).show();
+            noticeSheet(PopupSheet.Tone.WARNING, GoogleSignOut.failLine(why));
             showGoogleAccounts();
         });
     }
@@ -3948,7 +4502,7 @@ public class ProfileActivity extends Activity {
             // NWP-20261124-23: a failed save says so, tells mediad nothing and redraws from the file. Posted: a
             // focus loss can come from leaving this screen, and the redraw must not pull the user back into it.
             if (!writeBudgetBytes(b)) {
-                android.widget.Toast.makeText(this, SettingsSaveCopy.NOT_SAVED, android.widget.Toast.LENGTH_LONG).show();
+                noticeSheet(PopupSheet.Tone.WARNING, SettingsSaveCopy.NOT_SAVED);
                 ll.post(() -> { if (ll.isAttachedToWindow()) showOfflineMedia(); });
                 return;
             }
@@ -3981,7 +4535,7 @@ public class ProfileActivity extends Activity {
             // NWP-20261124-23: a failed save says so, tells the daemon nothing and redraws from the file (the switch
             // is rebuilt with setChecked before its listener is set, so the redraw does not fire this again).
             if (!writePrefetchMetered(on)) {
-                android.widget.Toast.makeText(this, SettingsSaveCopy.NOT_SAVED, android.widget.Toast.LENGTH_LONG).show();
+                noticeSheet(PopupSheet.Tone.WARNING, SettingsSaveCopy.NOT_SAVED);
                 showOfflineMedia();
                 return;
             }
@@ -3995,8 +4549,8 @@ public class ProfileActivity extends Activity {
                 for (int i = 0; i < 2 && !ok; i++) {
                     try { ok = sendDaemon("SET-PREFETCH-METERED\n" + v + "\n").startsWith("OK"); } catch (Throwable ignore) {}
                 }
-                if (!ok) runOnUiThread(() -> android.widget.Toast.makeText(this,
-                        "Saved. It takes effect from your next sign-in.", android.widget.Toast.LENGTH_LONG).show());
+                if (!ok) runOnUiThread(() -> noticeSheet(PopupSheet.Tone.ROUTINE,
+                        "Saved. It takes effect from your next sign-in."));
             }).start();
         });
         mrow.addView(msw, new LinearLayout.LayoutParams(WRAP, WRAP));
@@ -4026,7 +4580,7 @@ public class ProfileActivity extends Activity {
             // A failed save says so and redraws from the file, as the mobile-data switch does. No daemon call: the
             // session's CredentialService reads the file at each ask, so a change applies to the next ask.
             if (!writeScanUnmetered(on)) {
-                android.widget.Toast.makeText(this, SettingsSaveCopy.NOT_SAVED, android.widget.Toast.LENGTH_LONG).show();
+                noticeSheet(PopupSheet.Tone.WARNING, SettingsSaveCopy.NOT_SAVED);
                 showOfflineMedia();
             }
         });
@@ -4196,15 +4750,11 @@ public class ProfileActivity extends Activity {
             // NWP-20261124-23: a failed save says so, tells mediad nothing and redraws: the segment is rebuilt from
             // nowhere-pins and nowhere-media-tiers, which is what the seal reads.
             if (!applyTier(app, idx)) {
-                android.widget.Toast.makeText(this, SettingsSaveCopy.NOT_SAVED, android.widget.Toast.LENGTH_LONG).show();
+                noticeSheet(PopupSheet.Tone.WARNING, SettingsSaveCopy.NOT_SAVED);
                 showOfflineMedia();
                 return;
             }
-            boolean essential = idx == 0;
-            String msg = essential ? "Keeping " + appLabel(app) + " on this phone — downloading now…"
-                    : idx == 1 ? appLabel(app) + " will auto-download in the background"
-                    : appLabel(app) + " will stream on demand";
-            android.widget.Toast.makeText(this, msg, android.widget.Toast.LENGTH_SHORT).show();
+            // The segment shows the chosen tier: no notice (docs/product-decisions.md 2026-12-03).
             new Thread(() -> sendDaemon("PIN-MATERIALIZE\n")).start(); // re-read pins/tiers + (de)materialize in mediad
             if (onToggle != null) onToggle.run(); // refresh the "X of Y GB" budget summary
         });
@@ -4400,8 +4950,7 @@ public class ProfileActivity extends Activity {
                             cfgPut(CFG_MEDIA_DEFAULT, idx == 0 ? "essential" : idx == 1 ? "prefetch" : "ondemand");
                             if (!SettingLanded.landed(PresetPicker.change(CFG_MEDIA_DEFAULT,
                                     PresetPicker.MEDIA_SCREEN_VALUES.get(idx)), presetCurrent())) {
-                                android.widget.Toast.makeText(this, SettingLanded.NOT_SAVED,
-                                        android.widget.Toast.LENGTH_LONG).show();
+                                noticeSheet(PopupSheet.Tone.WARNING, SettingLanded.NOT_SAVED);
                                 showConfiguration();
                             }
                         },
@@ -4471,8 +5020,7 @@ public class ProfileActivity extends Activity {
                             cfgPut(key, i == 0 ? APPDEF_OFF : i == 1 ? MODE_ONDEMAND : i == 2 ? MODE_AUTO : MODE_INSTALLED);
                             if (!SettingLanded.landed(PresetPicker.change(key,
                                     PresetPicker.APPDEF_SCREEN_VALUES.get(i)), presetCurrent())) {
-                                android.widget.Toast.makeText(this, SettingLanded.NOT_SAVED,
-                                        android.widget.Toast.LENGTH_LONG).show();
+                                noticeSheet(PopupSheet.Tone.WARNING, SettingLanded.NOT_SAVED);
                                 showConfiguration();
                             }
                         },
@@ -4810,6 +5358,29 @@ public class ProfileActivity extends Activity {
         syncNoteTv = note;
 
         ll.addView(accentButton("Back up now", () -> doBackup()), btnLp(0));
+        // NWP-20261225-19: the status line and the bar sit directly under Back up now, where the user's eyes are at the
+        // tap. At the card's end (below Export, Restore, the note and Save automatically) they were drawn below the tab
+        // bar, so a tap's start, progress and refusal were never seen (lynx batch 6).
+        dataStatusTv = new TextView(this); // shared status line for both actions
+        dataStatusTv.setTextColor(MUTED);
+        dataStatusTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        dataStatusTv.setGravity(Gravity.CENTER);
+        dataStatusTv.setLineSpacing(dp(4), 1f);
+        LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(MATCH, WRAP);
+        dlp.topMargin = dp(20);
+        ll.addView(dataStatusTv, dlp);
+
+        // #88: a visual progress bar under the status line -- determinate %-driven for "Back up now" (from
+        // SEAL-STATUS), indeterminate for "Export a copy" (a single-blob upload with no % yet). Hidden when idle.
+        dataBar = new android.widget.ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+        dataBar.setMax(100);
+        dataBar.setVisibility(View.GONE);
+        dataBar.setProgressTintList(android.content.res.ColorStateList.valueOf(ACCENT));
+        dataBar.setIndeterminateTintList(android.content.res.ColorStateList.valueOf(ACCENT));
+        LinearLayout.LayoutParams barLp = new LinearLayout.LayoutParams(MATCH, WRAP);
+        barLp.topMargin = dp(14);
+        ll.addView(dataBar, barLp);
+
         // NWP-20261213-05: Export a copy and Restore a snapshot side by side, the copy's note under both.
         LinearLayout copyRow = new LinearLayout(this);
         copyRow.setOrientation(LinearLayout.HORIZONTAL);
@@ -4830,26 +5401,6 @@ public class ProfileActivity extends Activity {
         exlp.topMargin = dp(6);
         ll.addView(exportNote, exlp);
         addSaveModeRow(ll);
-
-        dataStatusTv = new TextView(this); // shared status line for both actions
-        dataStatusTv.setTextColor(MUTED);
-        dataStatusTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
-        dataStatusTv.setGravity(Gravity.CENTER);
-        dataStatusTv.setLineSpacing(dp(4), 1f);
-        LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(MATCH, WRAP);
-        dlp.topMargin = dp(20);
-        ll.addView(dataStatusTv, dlp);
-
-        // #88: a visual progress bar under the status line -- determinate %-driven for "Back up now" (from
-        // SEAL-STATUS), indeterminate for "Export a copy" (a single-blob upload with no % yet). Hidden when idle.
-        dataBar = new android.widget.ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
-        dataBar.setMax(100);
-        dataBar.setVisibility(View.GONE);
-        dataBar.setProgressTintList(android.content.res.ColorStateList.valueOf(ACCENT));
-        dataBar.setIndeterminateTintList(android.content.res.ColorStateList.valueOf(ACCENT));
-        LinearLayout.LayoutParams barLp = new LinearLayout.LayoutParams(MATCH, WRAP);
-        barLp.topMargin = dp(14);
-        ll.addView(dataBar, barLp);
     }
 
     // NWP-20260901-28 (#145 S4): the delta screen's views. They stay set after the screen is left (nothing clears
@@ -5226,6 +5777,19 @@ public class ProfileActivity extends Activity {
         st.setTextColor(ACCENT);
         st.setText("Backing up…");
         dataBarIndeterminate(); // #88: show activity immediately; flips to determinate once the seal reports a %
+        // NWP-20261225-19: bring the line and the bar into view once they are laid out, at the tap only. The Session
+        // card's Back up opens this screen at its top, and a tap on it can come with the line scrolled away. Progress
+        // and the verdict write the same views and never scroll the screen again.
+        final View bar = dataBar;
+        st.getViewTreeObserver().addOnGlobalLayoutListener(new android.view.ViewTreeObserver.OnGlobalLayoutListener() {
+            @Override
+            public void onGlobalLayout() {
+                st.getViewTreeObserver().removeOnGlobalLayoutListener(this);
+                st.requestRectangleOnScreen(new android.graphics.Rect(0, 0, Math.max(st.getWidth(), bar.getWidth()),
+                        Math.max(st.getHeight(), bar.getBottom() - st.getTop())));
+            }
+        });
+        st.requestLayout(); // a layout pass comes even when nothing above changed size
         new Thread(() -> {
             final String[] wait = new String[1];
             final DaemonReply br = sendDaemonReply("BACKUP\n", wait);
@@ -5748,8 +6312,9 @@ public class ProfileActivity extends Activity {
 
     /** Send the bundle to the daemon's length-prefixed EXPORT ("EXPORT\n<len>\n<bytes>") -> it seals + stores it. */
     private String sendExport(byte[] bundle) {
+        LocalSocket s = null;
         try {
-            LocalSocket s = DaemonSocket.connect(); // NWP-20261005-19: bounded connect
+            s = DaemonSocket.connect(); // NWP-20261005-19: bounded connect
             if (s == null) throw new java.io.IOException("daemon connect timed out");
             s.setSoTimeout(ExportCopy.READ_MS); // NWP-20261124-21: outlasts the EXPORT arm's deadline
             OutputStream os = s.getOutputStream();
@@ -5757,19 +6322,21 @@ public class ProfileActivity extends Activity {
             os.write(bundle);
             os.flush();
             String line = new BufferedReader(new InputStreamReader(s.getInputStream(), "UTF-8")).readLine();
-            s.close();
             return line == null ? "" : line.trim();
         } catch (Exception e) {
             Log.w("NowhereChooser", "sendExport", e);
             return "";
+        } finally {
+            if (s != null) try { s.close(); } catch (Throwable ignore) {}
         }
     }
 
     /** Multi-line daemon request: returns the whole reply (every line) -- for verbs like GET-SNAPSHOTS that
      *  stream a list. (sendDaemon reads only the first line.) */
     private String sendDaemonMulti(String msg) {
+        LocalSocket s = null;
         try {
-            LocalSocket s = DaemonSocket.connect(); // NWP-20261005-19: bounded connect
+            s = DaemonSocket.connect(); // NWP-20261005-19: bounded connect
             if (s == null) throw new java.io.IOException("daemon connect timed out");
             s.setSoTimeout(DaemonReadCap.forRequest(msg)); // NWP-20261210-14: 10 s for a quick verb, else 90 s
             OutputStream os = s.getOutputStream();
@@ -5779,11 +6346,12 @@ public class ProfileActivity extends Activity {
             StringBuilder sb = new StringBuilder();
             String line;
             while ((line = br.readLine()) != null) sb.append(line).append('\n');
-            s.close();
             return sb.toString();
         } catch (Exception e) {
             Log.w("NowhereChooser", "sendDaemonMulti", e);
             return "";
+        } finally {
+            if (s != null) try { s.close(); } catch (Throwable ignore) {}
         }
     }
 
@@ -5916,11 +6484,20 @@ public class ProfileActivity extends Activity {
                     tv.setText("Restoring an earlier version…\nSigning you out"); // the reap switches us to the gate
                 } else {
                     getWindow().clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-                    android.widget.Toast.makeText(this, SnapshotCopy.rollbackReply(r), android.widget.Toast.LENGTH_LONG).show();
+                    noticeSheet(rollbackTone(r), SnapshotCopy.rollbackReply(r));
                     showSnapshots(); // refresh -- the list may have changed since it was shown
                 }
             });
         }).start();
+    }
+
+    /** docs/product-decisions.md 2026-12-03, by outcome: the tone of the sheet that shows a ROLLBACK reply that is not
+     *  OK. A throwaway, a gone version or no session is a dead end (ROUTINE); a busy phone, no answer or a refusal is a
+     *  failure (WARNING). The whole first token is matched. */
+    private static PopupSheet.Tone rollbackTone(String r) {
+        final String rf = (r == null ? "" : r).trim().split("\\s+", 2)[0];
+        return rf.equals("LOCAL") || rf.equals("NOSNAP") || rf.equals("NONE")
+                ? PopupSheet.Tone.ROUTINE : PopupSheet.Tone.WARNING;
     }
 
     /** Ask before deleting ONE retained version (docs/product-decisions.md 2026-10-19): never the current state, and
@@ -5936,7 +6513,12 @@ public class ProfileActivity extends Activity {
         new Thread(() -> {
             final String r = sendDaemon("DELETE-SNAPSHOT\n" + version + "\n").trim();
             runOnUiThread(() -> {
-                android.widget.Toast.makeText(this, SnapshotCopy.deleteReply(r), android.widget.Toast.LENGTH_LONG).show();
+                // docs/product-decisions.md 2026-12-03, by outcome: a delete the redrawn list shows is no notice; a gone
+                // version, a throwaway or no session is a dead end (routine); a failure or no answer is a warning.
+                final String df = r.split("\\s+", 2)[0];
+                if (df.equals("NOSNAP") || df.equals("LOCAL") || df.equals("NONE"))
+                    noticeSheet(PopupSheet.Tone.ROUTINE, SnapshotCopy.deleteReply(r));
+                else if (!df.equals("OK")) noticeSheet(PopupSheet.Tone.WARNING, SnapshotCopy.deleteReply(r));
                 showSnapshots();
             });
         }).start();
@@ -6084,10 +6666,12 @@ public class ProfileActivity extends Activity {
         body.setLineSpacing(dp(4), 1f);
         body.setPadding(dp(8), dp(4), dp(8), dp(4));
         if (!held.isEmpty()) {
+            // NWP-20261218-18: one comma-separated sentence, in held order (Chester, 2026-11-15: "Can we make this a
+            // comma separated list"). The Release rows below still name each app, one row per app.
+            java.util.List<String> heldLabels = new java.util.ArrayList<>();
+            for (String pkg : held) heldLabels.add(appLabel(pkg));
             StringBuilder sb = new StringBuilder();
-            for (String pkg : held) {
-                sb.append("\u2022 ").append(appLabel(pkg)).append("\n");
-            }
+            sb.append(HeldAppsText.join(heldLabels)).append(".\n");
             // "Each save tells" rather than "is told": the set on screen may not be published yet. The
             // file is written just after a save and read by the NEXT one, so a freshly held app is still
             // unpublished, and asserting otherwise would be false for a whole seal cycle.
@@ -6186,8 +6770,8 @@ public class ProfileActivity extends Activity {
                 AppHeld.release(this, pkg);
                 runOnUiThread(this::showHeldApps);
             }, "nowhere-heldrelease").start();
-            android.widget.Toast.makeText(this, "Released. It takes a few minutes to reach your "
-                    + "other device.", android.widget.Toast.LENGTH_LONG).show();
+            noticeSheet(PopupSheet.Tone.ROUTINE, "Released. It takes a few minutes to reach your "
+                    + "other device.");
         }, null }, null);
     }
 
@@ -6272,6 +6856,16 @@ public class ProfileActivity extends Activity {
         if (d != null) d.setCancelable(false);
     }
 
+    /** docs/product-decisions.md 2026-12-03 ("the chooser's toasts go ..."): a notice that stays until it is dismissed,
+     *  where a toast was. The words are the toast's own, as the sheet's title, with one green "Got it": WARNING for a
+     *  failure, ROUTINE for a consequence or a dead end with no step the chooser can take. Nothing shows once this
+     *  screen is finishing. UI thread. */
+    private void noticeSheet(PopupSheet.Tone tone, String words) {
+        if (words == null || words.isEmpty() || isFinishing() || isDestroyed()) return;
+        SheetDialog.confirm(this, new PopupSheet.Confirm(tone, words, "", java.util.Collections.emptyList(),
+                java.util.Collections.singletonList(new PopupSheet.Button(PopupSheet.GOT_IT, PopupSheet.Style.GREEN_FILLED))), null, null);
+    }
+
     /** NWP-20261010-10: the busy state while a sign-out exit runs. Without it the screen showed nothing for up to the
      *  90 s the daemon may take (the wallet save is a store round trip). Not cancelable: the request cannot be.
      *  NWP-20261211-22: a held design A working sheet (SheetDialog.working), the spinner beside msg. */
@@ -6321,9 +6915,11 @@ public class ProfileActivity extends Activity {
         // Offline (Q070): no wallet save is attempted, so the text must not promise one.
         final android.app.Dialog working = showWorking(offline ? "Ending this session without saving…"
                 : "Saving your storage credit, then ending this session…");
+        SignOutBegunReceiver.sendBegun(this); // NWP-20261220-16: before the END-UNSAVED write
         new Thread(() -> {
             final String r = sendDaemon("END-UNSAVED\n");
             final String err = endUnsavedReplyMessage(r);
+            if (err != null) SignOutBegunReceiver.sendEnded(this); // refused: the session stays signed in
             final String lost = creditLostWarning(r);
             final boolean again = err != null && endUnsavedMayRetry(r);
             final boolean media = "ERR-MEDIA".equals(r == null ? "" : r.trim());
@@ -6374,9 +6970,11 @@ public class ProfileActivity extends Activity {
      *  session. Same time budget as END-UNSAVED. */
     private void restartUnsaved() {
         final android.app.Dialog working = showWorking("Saving your storage credit, then restarting…");
+        SignOutBegunReceiver.sendBegun(this); // NWP-20261220-16: before the RESTART-UNSAVED write
         new Thread(() -> {
             final String r = sendDaemon("RESTART-UNSAVED\n");
             final String err = restartUnsavedReplyMessage(r);
+            if (err != null) SignOutBegunReceiver.sendEnded(this); // refused: the session stays signed in
             final String lost = creditLostWarning(r);
             runOnUiThread(() -> {
                 working.dismiss();
@@ -6406,6 +7004,7 @@ public class ProfileActivity extends Activity {
     private void showEndingSession(boolean restart, String warning) {
         loggingOff = true;
         syncBackCallback();
+        hideNavForCover();
         getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         TextView tv = new TextView(this);
         if (restart) {
@@ -6462,8 +7061,10 @@ public class ProfileActivity extends Activity {
                     }
                 } else if ("FAILED".equals(act) || "UNKNOWN".equals(act)) {
                     final String msg = "FAILED".equals(act) ? restartFailedMessage() : restartUnknownMessage();
+                    SignOutBegunReceiver.sendEnded(this); // NWP-20261220-16: no restart, the session stays signed in
                     runOnUiThread(() -> {
                         loggingOff = false;
+                        restoreNavAfterCover();
                         getWindow().clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
                         showConfirm();
                         showNotice(msg);
@@ -6534,6 +7135,7 @@ public class ProfileActivity extends Activity {
     }
 
     private void doLogoffImpl(final boolean forInstall) {
+        SignOutBegunReceiver.sendBegun(this); // NWP-20261220-16: FIRST, so the gate's hand-switch watcher stands aside
         mirrorWifiToGate(); // #98: capture BEFORE the session stops (best-effort)
         DozeAppsMirror.capture(this); // NWP-20261002-02: seal this profile's own Doze-exempt apps. Removes nothing
                                       // (NWP-20261002-03): the gate drops them when this user is removed, so a
@@ -6587,6 +7189,7 @@ public class ProfileActivity extends Activity {
         getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON); // don't sleep mid-logoff
         loggingOff = true; // from here on, block Back + re-front on Home/recents until the reap tears this down
         syncBackCallback();
+        hideNavForCover();
         // ...and drop this task from Recents so it can't be swipe-CLOSED there mid-seal. #143 made the seal
         // SYNCHRONOUS, so this screen now lives for the whole upload (not ~1.5 s) -- long enough to wander into
         // recents and kill it. With Recents-exclusion + onUserLeaveHint (re-front) + Back-swallow, the screen
@@ -6750,8 +7353,10 @@ public class ProfileActivity extends Activity {
                 // sealFailed branch does, or the lock's save publishes an empty held list.
                 new Thread(() -> AppHeld.refresh(this), "nowhere-heldrebuild").start();
                 Log.i("NowhereProfile", "sign-out refused while a cold lock lands; standing down without a reboot (Q067)");
+                SignOutBegunReceiver.sendEnded(this); // NWP-20261220-16: refused, so the watcher judges as before
                 runOnUiThread(() -> {
                     loggingOff = false;
+                    restoreNavAfterCover();
                     finish();
                 });
                 return;
@@ -6924,8 +7529,10 @@ public class ProfileActivity extends Activity {
                     // NWP-20260825-13: ask WHICH app blocked it, while still off the main thread. A refusal
                     // used to be a toast with no app named and no way forward -- see showSealRefusedDialog.
                     final String[] blocked = refusedFail ? sealBlindPkgs() : new String[0];
+                    SignOutBegunReceiver.sendEnded(this); // NWP-20261220-16: the seal failed, the session stays signed in
                     runOnUiThread(() -> {
                         loggingOff = false;
+                        restoreNavAfterCover();
                         getWindow().clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
                         try {
                             android.app.ActivityManager am2 = (android.app.ActivityManager) getSystemService(ACTIVITY_SERVICE);
@@ -6950,7 +7557,7 @@ public class ProfileActivity extends Activity {
                     // stored. Before this the same logoff was reported as an unqualified success, and #apps is
                     // exactly the scope whose loss the user meets later as "all my apps are gone".
                     final String pm = partialMessage(partial);
-                    runOnUiThread(() -> android.widget.Toast.makeText(this, pm, android.widget.Toast.LENGTH_LONG).show());
+                    runOnUiThread(() -> noticeSheet(PopupSheet.Tone.WARNING, pm));
                 }
                 runOnUiThread(() -> {
                     bar.done(); // DIA-20260813-02: the seal is DONE -- all five segments full, whatever emitted
@@ -7019,6 +7626,7 @@ public class ProfileActivity extends Activity {
         getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         loggingOff = true; // unescapable until the stop tears it down (same swallow-Back + re-front as logoff)
         syncBackCallback();
+        hideNavForCover();
         try {
             android.app.ActivityManager am = (android.app.ActivityManager) getSystemService(ACTIVITY_SERVICE);
             for (android.app.ActivityManager.AppTask t : am.getAppTasks()) t.setExcludeFromRecents(true);
@@ -7034,13 +7642,13 @@ public class ProfileActivity extends Activity {
             if (!lr.startsWith("OK LOCKING") && !lr.startsWith("OK LOGOFF")) {
                 runOnUiThread(() -> {
                     loggingOff = false;
+                    restoreNavAfterCover();
                     getWindow().clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
                     try {
                         android.app.ActivityManager am2 = (android.app.ActivityManager) getSystemService(ACTIVITY_SERVICE);
                         for (android.app.ActivityManager.AppTask tk : am2.getAppTasks()) tk.setExcludeFromRecents(false);
                     } catch (Throwable ignore) {}
-                    android.widget.Toast.makeText(this, "Couldn't lock this session. Try again.",
-                            android.widget.Toast.LENGTH_LONG).show();
+                    noticeSheet(PopupSheet.Tone.WARNING, "Couldn't lock this session. Try again.");
                     showConfirm();
                 });
                 return;
@@ -7058,14 +7666,27 @@ public class ProfileActivity extends Activity {
     }
 
     /** NWP-20261005-09: the line under "Locking…" for a COLD-LOCK-STATUS reply. "WAITING <op> <secs>" is a lock
-     *  queued behind the worker ("out" = a backup); anything else -- LOCKING, NONE, an older daemon that does not
-     *  know the verb, a socket error -- has nothing to explain, so the line stays hidden. */
+     *  queued behind the worker ("out" = a backup): its last sentence states the time waited, because that wait has
+     *  no bound. NWP-20261226-05 (docs/product-decisions.md 2026-12-04): "WAITING <op> <secs> <left>" is the bounded
+     *  wait for an op the phone gave up on, and its last sentence states the time left instead, "Locking within <n>
+     *  minute(s).", n = <left> seconds rounded UP to minutes and never 0. A three-field reply (the queue wait, or an
+     *  older daemon) keeps the elapsed sentence. Anything else -- LOCKING, NONE, an older daemon that does not know
+     *  the verb, a socket error, a <left> that is not a whole number of seconds -- has nothing to explain, so the line
+     *  stays hidden. */
     static String coldLockWhy(String reply) {
         String[] f = reply.split(" ");
-        if (f.length != 3 || !"WAITING".equals(f[0])) return "";
+        if ((f.length != 3 && f.length != 4) || !"WAITING".equals(f[0])) return "";
         long secs;
         try { secs = Long.parseLong(f[2]); } catch (NumberFormatException e) { return ""; }
         String what = "out".equals(f[1]) ? "Finishing a backup first." : "Finishing another task first.";
+        if (f.length == 4) {
+            long left;
+            try { left = Long.parseLong(f[3]); } catch (NumberFormatException e) { return ""; }
+            if (left < 0) return "";
+            long n = Math.max(1, (left + 59) / 60);
+            return what + " The phone locks itself as soon as it's done, so you can put it down.\nLocking within "
+                    + (n == 1 ? "1 minute." : n + " minutes.");
+        }
         long min = secs / 60;
         String waited = min < 1 ? "under a minute" : (min == 1 ? "1 minute" : min + " minutes");
         return what + " The phone locks itself as soon as it's done, so you can put it down.\nWaiting " + waited + ".";
@@ -7102,9 +7723,8 @@ public class ProfileActivity extends Activity {
             try { landed = sendDaemon("SET-GATE-ALARM\n" + line + "\n").startsWith("OK"); } catch (Throwable ignore) {}
         }
         if (!landed && when > 0) {
-            runOnUiThread(() -> android.widget.Toast.makeText(this,
-                    "Your next alarm couldn't be handed to the locked phone, so it may not ring.",
-                    android.widget.Toast.LENGTH_LONG).show());
+            runOnUiThread(() -> noticeSheet(PopupSheet.Tone.ROUTINE,
+                    "Your next alarm couldn't be handed to the locked phone, so it may not ring."));
         }
         return when;
     }
@@ -7317,14 +7937,14 @@ public class ProfileActivity extends Activity {
                 // keyguard re-key failed -> nothing changed; retry. The same for no reply and for every code with no
                 // copy of its own. A FRESH ceremony: the Save handler disabled its button ("Saving…"), so leaving the
                 // old screen up left nothing to tap.
-                android.widget.Toast.makeText(this, PromoteCopy.text(r), android.widget.Toast.LENGTH_LONG).show();
+                noticeSheet(PopupSheet.Tone.WARNING, PromoteCopy.text(r));
                 showSaveCeremony();
                 break;
             case BACK:
                 // NOSTORE, and #49: an offline-started session is an existing stored profile, not a throwaway --
                 // saving it would collide with the real one. (The menu hides Save for offline; this is a fallback.)
-                // A retry cannot succeed, so back to the Profile hub.
-                android.widget.Toast.makeText(this, PromoteCopy.text(r), android.widget.Toast.LENGTH_LONG).show();
+                // A retry cannot succeed, so back to the Profile hub, under a sheet of promoteBackTone(r)'s tone.
+                noticeSheet(promoteBackTone(r), PromoteCopy.text(r));
                 showConfirm();
                 break;
             case EXISTS: {
@@ -7359,6 +7979,13 @@ public class ProfileActivity extends Activity {
                 break;
             }
         }
+    }
+
+    /** docs/product-decisions.md 2026-12-03, for a PROMOTE2 reply of PromoteCopy.Kind.BACK: NOSTORE and ERR-OFFLINE are
+     *  dead ends whose step (Settings → Store, reconnecting) this screen cannot take, so ROUTINE; ERR-NAME is a refusal,
+     *  so WARNING. The whole reply is matched, as PromoteCopy.kind does. */
+    private static PopupSheet.Tone promoteBackTone(String r) {
+        return "ERR-NAME".equals(r) ? PopupSheet.Tone.WARNING : PopupSheet.Tone.ROUTINE;
     }
 
     /** Show the 12-word recovery code once after a promote -- the ONLY way back in if the passphrase is forgotten
@@ -7447,8 +8074,9 @@ public class ProfileActivity extends Activity {
      *  It writes no field, so a reader beside the sign-out loop cannot change that loop's sealStatusReason. */
     private static String sealStatus(String[] reason) {
         reason[0] = null;
+        LocalSocket s = null;
         try {
-            LocalSocket s = DaemonSocket.connect(); // NWP-20261005-19: bounded connect
+            s = DaemonSocket.connect(); // NWP-20261005-19: bounded connect
             if (s == null) throw new java.io.IOException("daemon connect timed out");
             s.setSoTimeout(8000);
             s.getOutputStream().write("SEAL-STATUS\n".getBytes("UTF-8"));
@@ -7460,10 +8088,11 @@ public class ProfileActivity extends Activity {
             if (line != null && line.startsWith("FAILED")) {
                 try { reason[0] = sealReasonOf(in.readLine()); } catch (Exception ignore) {}
             }
-            s.close();
             return line;
         } catch (Exception e) {
             return null;
+        } finally {
+            if (s != null) try { s.close(); } catch (Throwable ignore) {}
         }
     }
 
@@ -8467,6 +9096,37 @@ public class ProfileActivity extends Activity {
         }
     }
 
+    /** NWP-20261220-25: a sign-out cover ("Logging off…", "Ending session…", the stop and delete screens) hides the
+     *  navigation bar, so no gesture handle invites the swipe away that the cover's own text warns against. A swipe
+     *  shows the bar for a moment only (transient); onWindowFocusChanged hides it again. This is a request of this
+     *  window only: it does not block a gesture, and it is no Lock Task and no pinning (see NO PINNING in
+     *  doLogoffImpl). Back, onUserLeaveHint and the Recents exclusion stay as they are. API 30+; never throws. */
+    private void hideNavForCover() {
+        if (android.os.Build.VERSION.SDK_INT < 30) return;
+        try {
+            android.view.WindowInsetsController c = getWindow().getInsetsController();
+            if (c == null) return;
+            c.setSystemBarsBehavior(android.view.WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+            c.hide(android.view.WindowInsets.Type.navigationBars());
+        } catch (Throwable t) {
+            android.util.Log.w("NowhereChooser", "covernav hide");
+        }
+    }
+
+    /** NWP-20261220-25: the cover gave way and this window shows the menu again: show the navigation bar and put
+     *  back the default behaviour. An exit that ends the window needs no call: the next window draws its own bars. */
+    private void restoreNavAfterCover() {
+        if (android.os.Build.VERSION.SDK_INT < 30) return;
+        try {
+            android.view.WindowInsetsController c = getWindow().getInsetsController();
+            if (c == null) return;
+            c.show(android.view.WindowInsets.Type.navigationBars());
+            c.setSystemBarsBehavior(android.view.WindowInsetsController.BEHAVIOR_DEFAULT);
+        } catch (Throwable t) {
+            android.util.Log.w("NowhereChooser", "covernav restore");
+        }
+    }
+
     @Override
     protected void onDestroy() {
         super.onDestroy();
@@ -8493,6 +9153,14 @@ public class ProfileActivity extends Activity {
             startActivity(new Intent(this, ProfileActivity.class)
                     .addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT | Intent.FLAG_ACTIVITY_SINGLE_TOP));
         }
+    }
+
+    /** NWP-20261220-25: while a sign-out cover stands, a transient reveal or the re-front must not leave the gesture
+     *  handle up: hide the navigation bar again each time this window gains focus. */
+    @Override
+    public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        if (hasFocus && loggingOff) hideNavForCover();
     }
 
     private int dp(float v) {
@@ -8787,11 +9455,30 @@ public class ProfileActivity extends Activity {
         // it was caught on the FLASHED build rather than in review.
         // NWP-20261213-05: it sits beside "What's using space", and "Plans & buying storage" takes the full width
         // under the two.
+        // NWP-20261218-10: "Your free 1 GB is full." above the two buttons, only when FREE-FULL answers FULL
+        // (FreeFullNotice.dataLine); the plan button then reads "Start a plan". No count beside it (Q008).
+        final TextView freeFull = new TextView(this);
+        freeFull.setTextColor(ACCENT);
+        freeFull.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        freeFull.setGravity(Gravity.CENTER);
+        freeFull.setVisibility(View.GONE);
+        ll.addView(freeFull, btnLp(0));
         LinearLayout planRow = new LinearLayout(this);
         planRow.setOrientation(LinearLayout.HORIZONTAL);
         LinearLayout.LayoutParams prl = new LinearLayout.LayoutParams(0, WRAP, 1f);
         prl.rightMargin = dp(5);
-        planRow.addView(accentButton("Start or extend a plan", () -> showAddCredits()), prl);
+        final Button planBtn = accentButton("Start or extend a plan", () -> showAddCredits());
+        planRow.addView(planBtn, prl);
+        new Thread(() -> {
+            String line = FreeFullNotice.dataLine(DaemonSocket.roundTrip("FREE-FULL\n", FreeFullNotice.READ_CAP_MS));
+            if (line == null) return;
+            freeFull.post(() -> { // View.post: runs once the card is attached, and never for a card a redraw dropped
+                if (isFinishing() || isDestroyed()) return;
+                freeFull.setText(line);
+                freeFull.setVisibility(View.VISIBLE);
+                planBtn.setText(FreeFullNotice.START_PLAN);
+            });
+        }, "nowhere-free-full-line").start();
         // DIA-20260804-05: the ranked "what is actually using space" list. Replaces the old "Free up space"
         // button here -- that button's ONE action (purge the streamed-media cache) now lives on that screen as
         // a row alongside everything else competing for the same space, which is the comparison the user
@@ -9311,17 +9998,10 @@ public class ProfileActivity extends Activity {
                     final String r = sendDaemon("FREE-MEDIA-CACHE\n").trim();
                     runOnUiThread(() -> {
                         if (isFinishing() || isDestroyed()) return;
-                        String msg;
-                        if (r.startsWith("OK")) {
-                            long freed = 0;
-                            String[] p = r.split("\\s+");
-                            if (p.length > 1) { try { freed = Long.parseLong(p[1]); } catch (NumberFormatException ignore) {} }
-                            msg = freed > 0 ? "Freed " + humanBytes(freed) + " of streamed media"
-                                            : "Media cache already clear";
-                        } else {
-                            msg = r.startsWith("NONE") ? "No active session" : "Couldn't free space — try again";
-                        }
-                        android.widget.Toast.makeText(this, msg, android.widget.Toast.LENGTH_LONG).show();
+                        // docs/product-decisions.md 2026-12-03: a clear the re-measured screen shows is no notice; no
+                        // session is a dead end (routine); a failure is a warning.
+                        if (r.startsWith("NONE")) noticeSheet(PopupSheet.Tone.ROUTINE, "No active session");
+                        else if (!r.startsWith("OK")) noticeSheet(PopupSheet.Tone.WARNING, "Couldn't free space — try again");
                         // NWP-20261016-49: MEASURE AGAIN rather than set this row to 0. Clear deletes only the
                         // complete cache entries: a partly fetched file, the tombstone lists and anything streamed
                         // since all stay, so a zeroed row claimed the phone was emptier than it is, while the
@@ -9381,6 +10061,8 @@ public class ProfileActivity extends Activity {
                                           final TextView device) {
         LinearLayout row = storageInfoRow(StorageFolders.title(f.name),
                 StorageFolders.line(humanBytes(f.bytes), humanBytes(f.store), si.foldersMeasured), null);
+        // NWP-20261218-14: Delete from store is offered on its own, before Free on this phone's early return.
+        if (DeleteFolderPlan.rowOffer(f.store, si.foldersMeasured)) addDeleteFolderLink(row, f, list, device);
         if (!StorageFolders.freeOffer(f.name, f.store, si.foldersMeasured)) return row;
         final TextView link = new TextView(this);
         link.setText(FreeOnPhone.LINK);
@@ -9394,8 +10076,10 @@ public class ProfileActivity extends Activity {
                 runOnUiThread(() -> {
                     if (isFinishing() || isDestroyed()) return;
                     long freed = StorageFolders.freedBytes(r);
-                    android.widget.Toast.makeText(this, StorageFolders.freeMessage(r, humanBytes(Math.max(freed, 0))),
-                            android.widget.Toast.LENGTH_LONG).show();
+                    // docs/product-decisions.md 2026-12-03: a free the re-measured screen shows is no notice; no
+                    // session is a dead end (routine); a failure is a warning.
+                    if (freed < 0) noticeSheet("NONE".equals(r) ? PopupSheet.Tone.ROUTINE : PopupSheet.Tone.WARNING,
+                            StorageFolders.freeMessage(r, humanBytes(Math.max(freed, 0))));
                     // Measure again rather than zero the row (NWP-20261016-49), and only while this screen is still
                     // the one showing.
                     if (freed > 0 && list.isAttachedToWindow()) {
@@ -9409,6 +10093,79 @@ public class ProfileActivity extends Activity {
         });
         ((LinearLayout) row.getChildAt(0)).addView(link);
         return row;
+    }
+
+    /** Delete from store under a folder row's line (NWP-20261218-14, h51 #4). A tap asks DELETE-MEDIA-FOLDER for the
+     *  folder's plan off the UI thread; DeleteFolderPlan leaves out parked data and anything changed since the last
+     *  save, and the decided confirmation names that set's size. An empty set offers no Delete. Delete sends the plan's
+     *  token back: the daemon hands exactly the confirmed set to mediad, which tombstones each untouched on-demand stub
+     *  (the record a Files app unlink makes), drops each saved file the restore has not landed yet, and unlinks each
+     *  unchanged restored file no app holds open, so the next save records them deleted; then MediaStore rescans the set's paths (MediaScanReceiver's call), so it forgets the removed files,
+     *  and the screen measures again. No storage permission: the files are removed by the agent, never here.
+     *  Nothing here logs a folder or file name. */
+    private void addDeleteFolderLink(final LinearLayout row, final StorageFolder f, final LinearLayout list,
+                                     final TextView device) {
+        final TextView link = new TextView(this);
+        link.setText(DeleteFolderPlan.LINK);
+        link.setTextColor(ACCENT);
+        link.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        link.setPadding(0, dp(6), 0, dp(2));
+        link.setOnClickListener(v -> {
+            link.setEnabled(false);
+            new Thread(() -> {
+                final DeleteFolderPlan plan = DeleteFolderPlan.parse(
+                        sendDaemonMulti(DeleteFolderPlan.queryRequest(f.name)));
+                runOnUiThread(() -> {
+                    if (isFinishing() || isDestroyed()) return;
+                    if (plan == null || !plan.offer()) {
+                        link.setEnabled(true);
+                        if (plan == null) noticeSheet(PopupSheet.Tone.WARNING, DeleteFolderPlan.FAILED);
+                        else noticeSheet(PopupSheet.Tone.ROUTINE, DeleteFolderPlan.NOTHING);
+                        return;
+                    }
+                    PopupSheet.Confirm m = new PopupSheet.Confirm(PopupSheet.Tone.DESTRUCTIVE,
+                            DeleteFolderPlan.title(StorageFolders.title(f.name)),
+                            DeleteFolderPlan.body(humanBytes(plan.bytes)), new java.util.ArrayList<>(),
+                            java.util.Arrays.asList(
+                                    new PopupSheet.Button(DeleteFolderPlan.DELETE, PopupSheet.Style.RED_FILLED),
+                                    new PopupSheet.Button(DeleteFolderPlan.CANCEL, PopupSheet.Style.OUTLINED)));
+                    final boolean[] deleting = { false };
+                    android.app.Dialog d = SheetDialog.confirm(this, m, new Runnable[] { () -> {
+                        deleting[0] = true;
+                        new Thread(() -> {
+                        final String r = sendDaemon(plan.applyRequest(f.name)).trim();
+                        if (DeleteFolderPlan.deleted(r) > 0) {
+                            // MediaScanReceiver's rescan, of the confirmed set only: a removed path drops its row.
+                            try {
+                                android.media.MediaScannerConnection.scanFile(this, plan.scanPaths(
+                                        android.os.Environment.getExternalStorageDirectory().getAbsolutePath()),
+                                        null, null);
+                            } catch (Exception e) {
+                                Log.w("NowhereChooser", "delete-folder rescan: " + e.getClass().getSimpleName());
+                            }
+                        }
+                        runOnUiThread(() -> {
+                            if (isFinishing() || isDestroyed()) return;
+                            // docs/product-decisions.md 2026-12-03: a delete lands at the next save (a consequence)
+                            // and a changed folder is a dead end, both routine; a failure is a warning.
+                            noticeSheet(DeleteFolderPlan.deleted(r) > 0 || "ERR-PLAN".equals(r)
+                                    ? PopupSheet.Tone.ROUTINE : PopupSheet.Tone.WARNING,
+                                    DeleteFolderPlan.applyMessage(r, plan.count));
+                            if (list.isAttachedToWindow()) {
+                                showStorageBreakdown();
+                                return;
+                            }
+                            link.setEnabled(true);
+                            paintDeviceLine(device);
+                        });
+                        }, "nowhere-delete-folder").start();
+                    }, null }, null);
+                    // Cancel, Back or a touch outside: nothing was deleted, and the link can be tapped again.
+                    if (d != null) d.setOnDismissListener(x -> { if (!deleting[0]) link.setEnabled(true); });
+                });
+            }, "nowhere-delete-folder-plan").start();
+        });
+        ((LinearLayout) row.getChildAt(0)).addView(link);
     }
 
     /** One app row: label, measured size + what happens to it on the next phone, (when actionable) the
@@ -9515,8 +10272,8 @@ public class ProfileActivity extends Activity {
                             free.setTextColor(MUTED);
                             free.setClickable(false);
                         } else {
-                            android.widget.Toast.makeText(this, FreeOnPhone.message(verdict),
-                                    android.widget.Toast.LENGTH_LONG).show();
+                            noticeSheet("job".equals(verdict) ? PopupSheet.Tone.ROUTINE : PopupSheet.Tone.WARNING,
+                                    FreeOnPhone.message(verdict));
                             free.setEnabled(true);
                         }
                     });
@@ -9615,12 +10372,14 @@ public class ProfileActivity extends Activity {
                 recordTurnedOff(pkg);   // so captureAppDrops can name it even once PM stops presenting it
                 clearedStorageThisSession = true;
             }
+            // NWP-20261225-17: "No active session." is a dead end, not a failure, so it is ROUTINE like a saved drop;
+            // a refused or unknown answer, BUSY and a keep-set that did not land stay a WARNING.
+            final boolean noSession = !ok && r.startsWith("NONE");
             runOnUiThread(() -> {
                 if (isFinishing() || isDestroyed()) return;
                 if (saved) repaint.run();
-                android.widget.Toast.makeText(this,
-                        StorageDropCopy.line(ok, saved, r, rep.failed(), rep.reason(), keptLabel(pkg)),
-                        android.widget.Toast.LENGTH_LONG).show();
+                noticeSheet(saved || noSession ? PopupSheet.Tone.ROUTINE : PopupSheet.Tone.WARNING,
+                        StorageDropCopy.line(ok, saved, r, rep.failed(), rep.reason(), keptLabel(pkg)));
             });
         }).start();
     }
@@ -9866,8 +10625,7 @@ public class ProfileActivity extends Activity {
                 startActivity(new android.content.Intent(android.content.Intent.ACTION_VIEW,
                         android.net.Uri.parse(plansUrl())));
             } catch (Throwable e) {
-                android.widget.Toast.makeText(this, "No browser here — scan the QR with another device",
-                        android.widget.Toast.LENGTH_LONG).show();
+                noticeSheet(PopupSheet.Tone.ROUTINE, "No browser here — scan the QR with another device");
             }
         }), btnLp(0));
 
@@ -10045,7 +10803,7 @@ public class ProfileActivity extends Activity {
             scanTargetField = codeF;
             try { startActivityForResult(new Intent(this, QrScanActivity.class), REQ_SCAN); }
             catch (Throwable t) {
-                android.widget.Toast.makeText(this, "Couldn't open the scanner.", android.widget.Toast.LENGTH_SHORT).show();
+                noticeSheet(PopupSheet.Tone.WARNING, "Couldn't open the scanner.");
             }
         });
 
@@ -10753,8 +11511,14 @@ public class ProfileActivity extends Activity {
         // the roamed tz= then), or not saved -- instead of "Time zone: X" before the reply, whatever the reply was.
         new Thread(() -> {
             final String reply = saved ? sendDaemon("SET-TZ\n" + olson + "\n") : ""; // live: daemon -> su:s0 worker
-            runOnUiThread(() -> android.widget.Toast.makeText(this,
-                    ProfileReplies.tzToast(saved, reply, olson), android.widget.Toast.LENGTH_SHORT).show());
+            // NWP-20261225-18: not saved is a failure; saved but not applied now takes effect at the next sign-in; an
+            // applied zone is an echo (the Time zone row shows it), so it says nothing.
+            runOnUiThread(() -> {
+                if (!saved) noticeSheet(PopupSheet.Tone.WARNING, ProfileReplies.tzToast(saved, reply, olson));
+                else if (!ProfileReplies.tzApplied(reply)) {
+                    noticeSheet(PopupSheet.Tone.ROUTINE, ProfileReplies.tzToast(saved, reply, olson));
+                }
+            });
         }).start();
         showPreferences();
     }
@@ -10778,7 +11542,7 @@ public class ProfileActivity extends Activity {
         // An image with no helper (Diaspore ships none) cannot apply a pick at all: say so instead of promising it.
         String unsupported = vpnUnsupportedText(new java.io.File(VPN_HELPER_JAR).isFile());
         if (unsupported != null) {
-            android.widget.Toast.makeText(this, unsupported, android.widget.Toast.LENGTH_LONG).show();
+            noticeSheet(PopupSheet.Tone.ROUTINE, unsupported);
             showSecurity(); return;
         }
         final java.util.List<String> pkgs = new java.util.ArrayList<>();
@@ -10794,8 +11558,7 @@ public class ProfileActivity extends Activity {
             }
         } catch (Throwable t) { android.util.Log.w("NowhereChooser", "vpn enum", t); }
         if (pkgs.size() == 1) {
-            android.widget.Toast.makeText(this, "No VPN app installed yet — install one, set up a tunnel, then pick it here",
-                    android.widget.Toast.LENGTH_LONG).show();
+            noticeSheet(PopupSheet.Tone.ROUTINE, "No VPN app installed yet — install one, set up a tunnel, then pick it here");
             showSecurity(); return;
         }
         final String[] current = vpnCurrent();
@@ -10804,10 +11567,8 @@ public class ProfileActivity extends Activity {
         SheetDialog.picker(this, SecuritySheets.vpn(labels, pkgs.indexOf(current[0])), idx -> {
             String pkg = pkgs.get(idx);
             String lock = vpnPickLockdown(current, pkg);
-            android.widget.Toast.makeText(this, writeVpnPick(pkg, lock)
-                    ? vpnPickToast(labels.get(idx), pkg, lock)
-                    : "Couldn't save the VPN choice — try again",
-                    android.widget.Toast.LENGTH_LONG).show();
+            if (writeVpnPick(pkg, lock)) noticeSheet(PopupSheet.Tone.ROUTINE, vpnPickToast(labels.get(idx), pkg, lock));
+            else noticeSheet(PopupSheet.Tone.WARNING, "Couldn't save the VPN choice — try again");
             showSecurity();
         });
     }
@@ -11072,10 +11833,11 @@ public class ProfileActivity extends Activity {
             boolean live = false;
             if (ok) live = sendLivePrefs();
             if (!ok) {
-                android.widget.Toast.makeText(this, SettingLanded.NOT_SAVED, android.widget.Toast.LENGTH_LONG).show();
+                noticeSheet(PopupSheet.Tone.WARNING, SettingLanded.NOT_SAVED);
                 undo.run();
             } else {
-                android.widget.Toast.makeText(this, StandbySheets.toast(toastIdx, live), android.widget.Toast.LENGTH_LONG).show();
+                // A live save too (Chester, 2026-12-04: "(b) Keep rows, sheet"): the rows do not show the value.
+                noticeSheet(PopupSheet.Tone.ROUTINE, StandbySheets.toast(toastIdx, live));
                 landed.run();
             }
         }, undo);
@@ -11121,10 +11883,10 @@ public class ProfileActivity extends Activity {
                     // NWP-20261125-22: the toast follows the file read back, not the write's own answer.
                     final boolean saved = SettingLanded.landed(PresetPicker.change("wipe", String.valueOf(idx)),
                             presetCurrent());
-                    if (!saved) android.widget.Toast.makeText(this, SettingLanded.NOT_SAVED,
-                            android.widget.Toast.LENGTH_LONG).show();
-                    else android.widget.Toast.makeText(this, "Auto-wipe " + WipeChoice.LABELS[idx].toLowerCase()
-                            + (live ? "" : " — applies next sign-in"), android.widget.Toast.LENGTH_LONG).show();
+                    // A live save too (Chester, 2026-12-04: "(b) Keep rows, sheet"): the rows do not show the value.
+                    if (!saved) noticeSheet(PopupSheet.Tone.WARNING, SettingLanded.NOT_SAVED);
+                    else noticeSheet(PopupSheet.Tone.ROUTINE, "Auto-wipe " + WipeChoice.LABELS[idx].toLowerCase()
+                            + (live ? "" : " — applies next sign-in"));
                     showStandbyWipe();
                 }, () -> showStandbyWipe()));
     }
@@ -11308,8 +12070,10 @@ public class ProfileActivity extends Activity {
                     boolean stillChosen = locPrefOn(readPrefValue(key)) == want;
                     String t = saved ? locApplyToast(title, key, on, reply, stillChosen)
                             : locNotSavedToast(title, key, want, reply, stillChosen);
-                    if (t != null) android.widget.Toast.makeText(ProfileActivity.this, t,
-                            android.widget.Toast.LENGTH_LONG).show();
+                    // NWP-20261225-18: a failed or unconfirmed change is a failure; a confirmed on carries the session
+                    // limit; a confirmed off is an echo of the switch, so it says nothing.
+                    if (!saved || !locApplied(reply, key, on)) noticeSheet(PopupSheet.Tone.WARNING, t);
+                    else if (on) noticeSheet(PopupSheet.Tone.ROUTINE, t);
                 });
             });
         });
@@ -11377,14 +12141,21 @@ public class ProfileActivity extends Activity {
         LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(MATCH, WRAP);
         slp.topMargin = dp(12);
         ll.addView(save, slp);
+        // NWP-20261225-18: the button reads "Saved" after a save and "Save" again once either field is edited.
+        android.text.TextWatcher edited = new android.text.TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence s, int st, int c, int a) {}
+            @Override public void onTextChanged(CharSequence s, int st, int b, int c) {}
+            @Override public void afterTextChanged(android.text.Editable s) { save.setText("Save"); }
+        };
+        nameF.addTextChangedListener(edited);
+        pwF.addTextChangedListener(edited);
         save.setOnClickListener(v -> {
             String n = nameF.getText().toString();
             String p = pwF.getText().toString();
-            String t;
-            if (!Hotspot.validSsid(n)) t = HS_BAD_NAME;
-            else if (!Hotspot.validPassphrase(p)) t = HS_BAD_PASS;
-            else t = saveHotspot(n, p) ? "Saved" : "Couldn't save — try again.";
-            android.widget.Toast.makeText(ProfileActivity.this, t, android.widget.Toast.LENGTH_LONG).show();
+            if (!Hotspot.validSsid(n)) noticeSheet(PopupSheet.Tone.WARNING, HS_BAD_NAME);
+            else if (!Hotspot.validPassphrase(p)) noticeSheet(PopupSheet.Tone.WARNING, HS_BAD_PASS);
+            else if (saveHotspot(n, p)) save.setText("Saved");
+            else noticeSheet(PopupSheet.Tone.WARNING, "Couldn't save — try again.");
         });
 
         final android.widget.Switch[] sws = new android.widget.Switch[3];
@@ -11448,7 +12219,7 @@ public class ProfileActivity extends Activity {
             // Nothing valid is saved to start with: say which part, and put the switch back.
             hsSetChecked(sw, l, false);
             final String why = saved[0] == null ? HS_BAD_NAME : HS_BAD_PASS;
-            android.widget.Toast.makeText(this, why, android.widget.Toast.LENGTH_LONG).show();
+            noticeSheet(PopupSheet.Tone.WARNING, why);
             return;
         }
         HS_APPLY.execute(() -> {
@@ -11457,8 +12228,10 @@ public class ProfileActivity extends Activity {
             runOnUiThread(() -> {
                 boolean confirmed = on ? Hotspot.okOn(type).equals(reply) : Hotspot.okOff(type).equals(reply);
                 hsSetChecked(sw, l, confirmed ? on : !on);
-                android.widget.Toast.makeText(ProfileActivity.this, Hotspot.toast(type, on, reply),
-                        android.widget.Toast.LENGTH_LONG).show();
+                // NWP-20261225-18: an unconfirmed change is a failure; a confirmed on carries the session limit; a
+                // confirmed off is an echo of the switch, so it says nothing.
+                if (!confirmed) noticeSheet(PopupSheet.Tone.WARNING, Hotspot.toast(type, on, reply));
+                else if (on) noticeSheet(PopupSheet.Tone.ROUTINE, Hotspot.toast(type, on, reply));
             });
         });
     }
@@ -11546,8 +12319,9 @@ public class ProfileActivity extends Activity {
                     boolean stillChosen = MobileData.choice(readPrefValue(MobileData.PREF)).equals(want);
                     String t = saved ? MobileData.applyToast(on, reply, stillChosen)
                             : MobileData.notSavedToast(nowOn, reply, stillChosen);
-                    if (t != null) android.widget.Toast.makeText(ProfileActivity.this, t,
-                            android.widget.Toast.LENGTH_LONG).show();
+                    // NWP-20261225-18: a failed or unconfirmed change is a failure; a confirmed one carries the
+                    // session limit.
+                    noticeSheet(saved && MobileData.applied(reply, on) ? PopupSheet.Tone.ROUTINE : PopupSheet.Tone.WARNING, t);
                 });
             });
         });
@@ -11602,8 +12376,8 @@ public class ProfileActivity extends Activity {
                     boolean stillChosen = MobileData.roamChoice(readPrefValue(MobileData.ROAM_PREF)).equals(want);
                     String t = saved ? MobileData.roamApplyToast(on, reply, stillChosen)
                             : MobileData.roamNotSavedToast(nowOn, reply, stillChosen);
-                    if (t != null) android.widget.Toast.makeText(ProfileActivity.this, t,
-                            android.widget.Toast.LENGTH_LONG).show();
+                    // NWP-20261225-18: as the Mobile data row.
+                    noticeSheet(saved && MobileData.roamApplied(reply, on) ? PopupSheet.Tone.ROUTINE : PopupSheet.Tone.WARNING, t);
                 });
             });
         });
@@ -11724,6 +12498,7 @@ public class ProfileActivity extends Activity {
                         // watchDeleted reboots if the switch does not come (Q117).
                         loggingOff = true;
                         syncBackCallback();
+                        hideNavForCover();
                         TextView done = new TextView(this);
                         done.setText("Profile deleted");
                         done.setTextColor(RED);
@@ -11806,8 +12581,9 @@ public class ProfileActivity extends Activity {
             android.util.Log.w("NowhereChooser", "sendDaemon(" + DaemonSocket.verbOf(msg)
                     + ") on the MAIN THREAD -- can ANR", new Throwable("main-thread daemon call"));
         }
+        LocalSocket s = null;
         try {
-            LocalSocket s = DaemonSocket.connect(); // NWP-20261005-19: bounded connect
+            s = DaemonSocket.connect(); // NWP-20261005-19: bounded connect
             if (s == null) throw new java.io.IOException("daemon connect timed out");
             s.setSoTimeout(DaemonReadCap.forRequest(msg)); // NWP-20261210-14: 10 s for a quick verb, else 90 s
             OutputStream os = s.getOutputStream();
@@ -11818,10 +12594,11 @@ public class ProfileActivity extends Activity {
             if (DaemonSocket.moreBuffered(br)) // NWP-20261011-63: the verb only -- later lines carry passphrases
                 android.util.Log.e("NowhereChooser", "sendDaemon(" + DaemonSocket.verbOf(msg) + "): the reply has more "
                         + "than one line and only the first was read -- use DaemonSocket.roundTripLines");
-            s.close();
             return line == null ? "" : line.trim();
         } catch (Exception e) {
             return "";
+        } finally {
+            if (s != null) try { s.close(); } catch (Throwable ignore) {}
         }
     }
 
@@ -11875,8 +12652,9 @@ public class ProfileActivity extends Activity {
      *  the socket, so the read returns null at once. */
     private DaemonReply sendDaemonReply(String msg, String[] second) {
         final int cap = DaemonReadCap.forRequest(msg); // NWP-20261210-14: 10 s for a quick verb, else 90 s
+        LocalSocket s = null;
         try {
-            LocalSocket s = DaemonSocket.connect(); // NWP-20261005-19: bounded connect
+            s = DaemonSocket.connect(); // NWP-20261005-19: bounded connect
             if (s == null) throw new java.io.IOException("daemon connect timed out");
             s.setSoTimeout(cap);
             OutputStream os = s.getOutputStream();
@@ -11887,7 +12665,6 @@ public class ProfileActivity extends Activity {
             if (second != null && line != null && line.trim().equals("OK")) {
                 try { second[0] = br.readLine(); } catch (java.io.IOException ignore) {}
             }
-            s.close();
             return new DaemonReply(line, false, false);
         } catch (java.io.InterruptedIOException te) {
             // SocketTimeoutException extends this; LocalSocket reports read timeouts here.
@@ -11900,6 +12677,8 @@ public class ProfileActivity extends Activity {
             android.util.Log.w("NowhereChooser", "daemon " + verb + ": unreachable (" + e.getClass().getSimpleName()
                     + ") (NWP-20260826-01)");
             return new DaemonReply("", false, true);
+        } finally {
+            if (s != null) try { s.close(); } catch (Throwable ignore) {}
         }
     }
 
@@ -13654,7 +14433,11 @@ public class ProfileActivity extends Activity {
      *  NWP-20261119-14 (Q042, h49 #1): with the "Download over mobile data" switch off and no Wi-Fi the grey line says
      *  the apps wait for Wi-Fi (AutoPendingCopy), and a link under it opens Offline media, which holds the switch.
      *  NWP-20261203-23: mode is HoldRow's. While a sweep runs (RUNNING) the row offers Pause and Stop in place of
-     *  Install, so the sweep can be held with its landing card closed; a pause resumes from this row's Install. */
+     *  Install, so the sweep can be held with its landing card closed; a pause resumes from this row's Install.
+     *  NWP-20261223-14 (backlog "Pause on the Auto sweep's card, notification and Your apps row says nothing until the
+     *  app in flight finishes ..."): PAUSING and STOPPING say the sweep's pausing or stopping line with both chips inert
+     *  until the app in flight finishes; the RUNNING chips record the request on the sweep and redraw the row at once.
+     *  A PAUSED row also offers Stop (docs/product-decisions.md 2026-12-02), which ends the paused sweep at once. */
     private LinearLayout installPendingRow(int n, boolean allowMetered, boolean onWifi, int mode) {
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
@@ -13664,7 +14447,10 @@ public class ProfileActivity extends Activity {
         LinearLayout col = new LinearLayout(this);
         col.setOrientation(LinearLayout.VERTICAL);
         TextView lab = new TextView(this);
-        lab.setText(HoldRow.label(mode)); // NWP-20261201-13, NWP-20261203-23
+        long cur = LandingLine.Sweep.current(); // NWP-20261223-14: the sweep's recorded line, for PAUSING and STOPPING
+        String line = mode == HoldRow.PAUSING ? LandingLine.Sweep.pausingLine(cur)
+                : mode == HoldRow.STOPPING ? LandingLine.Sweep.stoppingLine(cur) : null;
+        lab.setText(HoldRow.label(mode, line)); // NWP-20261201-13, NWP-20261203-23
         lab.setTextColor(INK);
         lab.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
         col.addView(lab);
@@ -13694,15 +14480,37 @@ public class ProfileActivity extends Activity {
                     t.setOnClickListener(null);
                 }
             };
+            // NWP-20261223-14: each records its request on the sweep with the kept name of the app in flight, and
+            // tells this screen, so the row redraws as PAUSING or STOPPING at once. The name is never logged.
             pause.setOnClickListener(v -> {
-                if (HoldRow.mode(SweepJoin.running(), SweepHold.state()) == HoldRow.RUNNING) SweepHold.pause(UnarchiveService.passCard());
+                if (HoldRow.mode(SweepJoin.running(), SweepHold.state()) == HoldRow.RUNNING) {
+                    SweepHold.pause(UnarchiveService.passCard());
+                    long now = LandingLine.Sweep.current();
+                    LandingLine.Sweep.requestPause(now, LandingLine.Sweep.inFlightLabel(now));
+                    sendBroadcast(new Intent(UnarchiveService.ACTION_SWEEP_STATE).setPackage(getPackageName()));
+                }
                 inert.run();
             });
             stop.setOnClickListener(v -> {
-                if (HoldRow.mode(SweepJoin.running(), SweepHold.state()) == HoldRow.RUNNING) SweepHold.stop();
+                if (HoldRow.mode(SweepJoin.running(), SweepHold.state()) == HoldRow.RUNNING) {
+                    SweepHold.stop();
+                    long now = LandingLine.Sweep.current();
+                    LandingLine.Sweep.requestStop(now, LandingLine.Sweep.inFlightLabel(now));
+                    sendBroadcast(new Intent(UnarchiveService.ACTION_SWEEP_STATE).setPackage(getPackageName()));
+                }
                 inert.run();
             });
             for (TextView t : new TextView[] {pause, stop}) {
+                LinearLayout.LayoutParams hlp = new LinearLayout.LayoutParams(WRAP, WRAP);
+                hlp.leftMargin = dp(8);
+                row.addView(t, hlp);
+            }
+            return row;
+        }
+        if (mode == HoldRow.PAUSING || mode == HoldRow.STOPPING) { // NWP-20261223-14: wait for the app in flight
+            for (TextView t : new TextView[] {holdChip(LandingLine.PAUSE), holdChip(LandingLine.STOP)}) {
+                t.setEnabled(false);
+                t.setAlpha(0.4f);
                 LinearLayout.LayoutParams hlp = new LinearLayout.LayoutParams(WRAP, WRAP);
                 hlp.leftMargin = dp(8);
                 row.addView(t, hlp);
@@ -13739,6 +14547,23 @@ public class ProfileActivity extends Activity {
         LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(WRAP, WRAP);
         clp.leftMargin = dp(8);
         row.addView(chip, clp);
+        if (mode == HoldRow.PAUSED) { // NWP-20261223-14 (decision 2026-12-02): a paused sweep keeps Stop
+            final TextView stop = holdChip(LandingLine.STOP);
+            stop.setOnClickListener(v -> {
+                if (HoldRow.mode(SweepJoin.running(), SweepHold.state()) == HoldRow.PAUSED) {
+                    SweepHold.stop();
+                    LandingLine.Sweep.stop(LandingLine.Sweep.current());
+                    sendBroadcast(new Intent(LandingNoticeActivity.ACTION_APP).setPackage(getPackageName()));
+                    sendBroadcast(new Intent(UnarchiveService.ACTION_SWEEP_STATE).setPackage(getPackageName()));
+                }
+                stop.setEnabled(false);
+                stop.setAlpha(0.4f);
+                stop.setOnClickListener(null);
+            });
+            LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(WRAP, WRAP);
+            slp.leftMargin = dp(8);
+            row.addView(stop, slp);
+        }
         return row;
     }
 
@@ -13848,7 +14673,7 @@ public class ProfileActivity extends Activity {
             StoreInstaller.writeAtomic(new java.io.File(getFilesDir(), SealHold.FILE), val);
         } catch (Throwable t) {
             Log.w("NowhereChooser", "writeSealHold", t);
-            android.widget.Toast.makeText(this, SealHold.afterSave(false, null), android.widget.Toast.LENGTH_LONG).show();
+            noticeSheet(PopupSheet.Tone.WARNING, SealHold.afterSave(false, null));
             return false;
         }
         SEAL_HOLD_IO.execute(() -> {
@@ -13858,8 +14683,9 @@ public class ProfileActivity extends Activity {
             try { reply = sendDaemon("SET-SEAL-HOLD\n" + val + "\n" + android.os.UserHandle.myUserId() + "\n"); }
             catch (Throwable ignore) {}
             final String msg = SealHold.afterSave(true, reply);
-            if (msg != null) runOnUiThread(() -> android.widget.Toast.makeText(this, msg,
-                    android.widget.Toast.LENGTH_LONG).show());
+            // NWP-20261225-18: ERR applies from the next sign-in; any other reply but OK leaves the outcome unknown.
+            final PopupSheet.Tone tone = "ERR".equals(reply) ? PopupSheet.Tone.ROUTINE : PopupSheet.Tone.WARNING;
+            if (msg != null) runOnUiThread(() -> noticeSheet(tone, msg));
         });
         return true;
     }
@@ -13908,7 +14734,7 @@ public class ProfileActivity extends Activity {
             StoreInstaller.writeAtomic(new java.io.File(getFilesDir(), SaveMode.FILE), val);
         } catch (Throwable t) {
             Log.w("NowhereChooser", "writeSaveMode", t);
-            android.widget.Toast.makeText(this, SaveMode.afterSave(false, null), android.widget.Toast.LENGTH_LONG).show();
+            noticeSheet(PopupSheet.Tone.WARNING, SaveMode.afterSave(false, null));
             return false;
         }
         SAVE_MODE_IO.execute(() -> {
@@ -13918,8 +14744,9 @@ public class ProfileActivity extends Activity {
             try { reply = sendDaemon("SET-SAVE-MODE\n" + val + "\n" + android.os.UserHandle.myUserId() + "\n"); }
             catch (Throwable ignore) {}
             final String msg = SaveMode.afterSave(true, reply);
-            if (msg != null) runOnUiThread(() -> android.widget.Toast.makeText(this, msg,
-                    android.widget.Toast.LENGTH_LONG).show());
+            // NWP-20261225-18: ERR applies from the next sign-in; any other reply but OK leaves the outcome unknown.
+            final PopupSheet.Tone tone = "ERR".equals(reply) ? PopupSheet.Tone.ROUTINE : PopupSheet.Tone.WARNING;
+            if (msg != null) runOnUiThread(() -> noticeSheet(tone, msg));
         });
         return true;
     }
@@ -13994,8 +14821,7 @@ public class ProfileActivity extends Activity {
             presetGuard(PresetPicker.change("reclaim", Long.toString(opts[which])), () -> {
                 // NWP-20261124-23: not saved -- the chip keeps the choice the file still holds
                 if (!setReclaimIdleMs(opts[which])) {
-                    android.widget.Toast.makeText(this, SettingsSaveCopy.NOT_SAVED,
-                            android.widget.Toast.LENGTH_LONG).show();
+                    noticeSheet(PopupSheet.Tone.WARNING, SettingsSaveCopy.NOT_SAVED);
                     return;
                 }
                 cur[0] = opts[which];
@@ -15523,7 +16349,7 @@ public class ProfileActivity extends Activity {
     private void turnPlayOn() {
         cfgPut(PlayChoice.CFG_KEY, PlayChoice.raw(PlayChoice.State.ON));
         if (playState() != PlayChoice.State.ON) {
-            android.widget.Toast.makeText(this, "Couldn't save that change — try again.", android.widget.Toast.LENGTH_SHORT).show();
+            noticeSheet(PopupSheet.Tone.WARNING, "Couldn't save that change — try again.");
             return;
         }
         for (String p : PlayChoice.onMarks(this::isOnDevicePkg)) applyKeepModeOffThread(p, MODE_ONDEMAND, null, null);
@@ -15559,14 +16385,14 @@ public class ProfileActivity extends Activity {
             case NONE:
             default:
                 android.util.Log.i("NowhereChooser", GosStoreLink.LOG_NONE);
-                android.widget.Toast.makeText(this, "Couldn't open the GrapheneOS App Store.", android.widget.Toast.LENGTH_SHORT).show();
+                noticeSheet(PopupSheet.Tone.WARNING, "Couldn't open the GrapheneOS App Store.");
                 return;
         }
         start.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
         try {
             startActivity(start);
         } catch (Throwable t) {
-            android.widget.Toast.makeText(this, "Couldn't open the GrapheneOS App Store.", android.widget.Toast.LENGTH_SHORT).show();
+            noticeSheet(PopupSheet.Tone.WARNING, "Couldn't open the GrapheneOS App Store.");
         }
     }
 
@@ -15585,7 +16411,7 @@ public class ProfileActivity extends Activity {
             }
         } catch (Throwable t) {
             UnarchiveService.PLAY_PAGE_AFTER.set(null);
-            android.widget.Toast.makeText(this, "Couldn't open Play Store.", android.widget.Toast.LENGTH_SHORT).show();
+            noticeSheet(PopupSheet.Tone.WARNING, "Couldn't open Play Store.");
         }
     }
 
@@ -15611,7 +16437,7 @@ public class ProfileActivity extends Activity {
     private void turnPlayOff() {
         cfgPut(PlayChoice.CFG_KEY, PlayChoice.raw(PlayChoice.State.OFF));
         if (playState() != PlayChoice.State.OFF) {
-            android.widget.Toast.makeText(this, "Couldn't save that change — try again.", android.widget.Toast.LENGTH_SHORT).show();
+            noticeSheet(PopupSheet.Tone.WARNING, "Couldn't save that change — try again.");
             return;
         }
         for (String p : PlayChoice.offDrops()) applyKeepModeOffThread(p, null, null, null);
@@ -15993,7 +16819,7 @@ public class ProfileActivity extends Activity {
                     final boolean held = wakeHeld[0];
                     runOnUiThread(() -> {
                         if (isFinishing() || isDestroyed()) return;
-                        android.widget.Toast.makeText(this, KeepOrder.WAKE_NOT_SAVED, android.widget.Toast.LENGTH_SHORT).show();
+                        noticeSheet(PopupSheet.Tone.WARNING, KeepOrder.WAKE_NOT_SAVED);
                         if (wakeTaps[0] != tap) return; // a later tap is queued: its own outcome sets the check
                         wakeReverting[0] = true;
                         wake.setChecked(held);
@@ -16329,7 +17155,7 @@ public class ProfileActivity extends Activity {
             if (StoreInstaller.reorderKeepLines(app, order)) return;
             runOnUiThread(() -> {
                 if (isFinishing() || isDestroyed()) return;
-                android.widget.Toast.makeText(this, KeepOrder.ORDER_NOT_SAVED, android.widget.Toast.LENGTH_SHORT).show();
+                noticeSheet(PopupSheet.Tone.WARNING, KeepOrder.ORDER_NOT_SAVED);
                 // a later drag or move is queued (its own outcome rules), or the owner left Your apps (it reads the file anew)
                 if (write != keepOrderWrites || !list.isAttachedToWindow()) return;
                 showYourApps();
@@ -16439,8 +17265,7 @@ public class ProfileActivity extends Activity {
                                 app.startActivity(open.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
                             } catch (Throwable t) {
                                 Log.w("NowhereChooser", "Your apps tap: open failed");
-                                android.widget.Toast.makeText(app, YourAppsFetch.CANT_OPEN,
-                                        android.widget.Toast.LENGTH_SHORT).show();
+                                noticeSheet(PopupSheet.Tone.WARNING, YourAppsFetch.CANT_OPEN);
                             }
                         });
                         break;
@@ -16463,8 +17288,7 @@ public class ProfileActivity extends Activity {
                                 PlayFetchAsk.CONFIRMED.clear(pkg);
                                 Log.w("NowhereChooser", "Your apps tap: UnarchiveService did not start: "
                                         + t.getClass().getSimpleName());
-                                main.post(() -> android.widget.Toast.makeText(app, "Couldn't start the download.",
-                                        android.widget.Toast.LENGTH_SHORT).show());
+                                main.post(() -> noticeSheet(PopupSheet.Tone.WARNING, "Couldn't start the download."));
                             }
                         }
                         break;
@@ -16473,12 +17297,10 @@ public class ProfileActivity extends Activity {
                         main.post(() -> offerKeep.run());
                         break;
                     case YourAppsFetch.TAP_CANT_OPEN:
-                        main.post(() -> android.widget.Toast.makeText(app, YourAppsFetch.CANT_OPEN,
-                                android.widget.Toast.LENGTH_SHORT).show());
+                        main.post(() -> noticeSheet(PopupSheet.Tone.WARNING, YourAppsFetch.CANT_OPEN));
                         break;
                     case YourAppsFetch.TAP_CANT_FETCH:
-                        main.post(() -> android.widget.Toast.makeText(app, YourAppsFetch.CANT_FETCH,
-                                android.widget.Toast.LENGTH_SHORT).show());
+                        main.post(() -> noticeSheet(PopupSheet.Tone.WARNING, YourAppsFetch.CANT_FETCH));
                         break;
                     default:
                         break;
@@ -16712,8 +17534,7 @@ public class ProfileActivity extends Activity {
             final boolean refused = !unsaved && dropped.contains(pkg); // #136: the plan gate dropped THIS add
             MODE_PENDING.decrementAndGet();                // decrement BEFORE the repaint, so the count is right
             runOnUiThread(() -> {
-                if (unsaved) android.widget.Toast.makeText(this, "Couldn't save that change — try again.",
-                        android.widget.Toast.LENGTH_SHORT).show();
+                if (unsaved) noticeSheet(PopupSheet.Tone.WARNING, "Couldn't save that change — try again.");
                 else if (refused) showOverPlanDialog(pkg, null); // surfaced HERE, on the screen the user tapped
                 if (paint != null) paint.run();             // re-reads storage -> reverts the previewed chip
                 // NWP-20260821-11: setAppMode also reconciles the sandboxed-Play stack, so it can change the

@@ -329,7 +329,7 @@ func TestErrLineSourcePins(t *testing.T) {
 		{"snapshot_delete.go", "handleDeleteSnapshot", `snapshot delete %q user %s FAILED: `, "logSafeErrText("},
 		{"ota_mandatory.go", "refreshOtaMandatory", `[ota] release metadata for %s not used: `, "logSafeErrText("},
 		{"build_warning_fetch.go", "fetchBuildWarning", `[build-warning] not fetched: `, "logSafeErrText("},
-		{"logout_wallet.go", "sealLogoutWalletAndDrop", `NOT published, kept (`, "logSafeErrText("},
+		{"logout_wallet.go", "publishLogoutWallet", `NOT published, kept (`, "logSafeErrText("},
 		{"scope_rekey_job.go", "largeScopeRekeyStep", `progress record unreadable (`, "logSafeErrText("},
 		{"scope_rekey_job.go", "rekeyOnce", `"[logind] rekey %s: %`, "logSafeErrText("},
 		{"se_tie.go", "sessionTie", `not re-keyed: `, "logSafeErrText("},

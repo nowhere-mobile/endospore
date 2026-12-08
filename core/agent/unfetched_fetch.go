@@ -229,10 +229,17 @@ type odPlan struct {
 	Pkgs   map[string]odPlanPkg `json:"pkgs"`
 }
 
+// odPlanPkg is one package's entry. V, Footer and FSize are set only by converge-park (NWP-20261211-03, converge_swap.go),
+// which plans a package from the CURRENT stored head after the sign-in: that head's version and footer go in the entry,
+// and the plan-level ones, which the packages the sign-in parked still use, stay as they are. An entry without them
+// takes the plan's (fetchOdScope).
 type odPlanPkg struct {
 	Chunks []string `json:"chunks"`
 	Sizes  []int64  `json:"sizes,omitempty"`
 	Bytes  int64    `json:"bytes"`
+	V      int      `json:"v,omitempty"`
+	Footer string   `json:"footer,omitempty"`
+	FSize  int64    `json:"fsize,omitempty"`
 }
 
 func readOdPlan(path string) (odPlan, error) {
@@ -687,7 +694,12 @@ func fetchOdScope(base, profile, pass, pkg, root, list, planPath, done string) (
 	if perr != nil {
 		return 0, fmt.Errorf("plan unreadable: %s", errCode(perr))
 	}
-	if !had || len(pp.Chunks) == 0 || plan.Footer == "" {
+	// The entry's own head (converge-park) when it names a footer, else the plan's: the three go together.
+	v, footer, fsize := plan.V, plan.Footer, plan.FSize
+	if pp.Footer != "" {
+		v, footer, fsize = pp.V, pp.Footer, pp.FSize
+	}
+	if !had || len(pp.Chunks) == 0 || footer == "" {
 		return 0, errors.New("no plan entry")
 	}
 	key, _, ok := resolveKey(base, profile, pass)
@@ -700,16 +712,19 @@ func fetchOdScope(base, profile, pass, pkg, root, list, planPath, done string) (
 	if err := os.MkdirAll(stage, 0o700); err != nil {
 		return 0, err
 	}
-	m := chunkManifest{Version: plan.V, Chunks: append(append([]string{}, pp.Chunks...), plan.Footer)}
+	m := chunkManifest{Version: v, Chunks: append(append([]string{}, pp.Chunks...), footer)}
 	if len(pp.Sizes) == len(pp.Chunks) {
-		m.Sizes = append(append([]int64{}, pp.Sizes...), plan.FSize)
+		m.Sizes = append(append([]int64{}, pp.Sizes...), fsize)
 	}
 	if skipped, err := odDownload(base, key, m, stage); err != nil {
 		return 0, err
 	} else if skipped != 0 {
 		return 0, fmt.Errorf("%d entries not written", skipped)
 	}
-	if err := placeOdStage(stage, root, pkg); err != nil {
+	// NWP-20261211-03 (RF-001): an entry of its own head (converge-park's swap) REPLACES the hold. A hold already there
+	// is another head's copy (an earlier swap attempt, or the sign-in's), and an overlay would keep its files that the
+	// current head deleted. A sign-in entry still overlays, as before.
+	if err := placeOdStageMode(stage, root, pkg, pp.Footer != ""); err != nil {
 		return 0, err
 	}
 	if err := publishReceiptFile(done, odDoneToken(pkg, pp.Chunks)); err != nil {
@@ -765,7 +780,13 @@ func odFinish(plan odPlan, planPath, list, done, pkg string, had bool) error {
 // merges them as hold_ondemand does (when both exist, the canonical copy is laid over the held copy: a file in both
 // takes the canonical copy, a file only the hold has survives), and places the result on the hold target: by a rename
 // when there is no target, or laid over an existing one (the stored copy wins). The caller writes the done marker after.
-func placeOdStage(stage, root, pkg string) error {
+func placeOdStage(stage, root, pkg string) error { return placeOdStageMode(stage, root, pkg, false) }
+
+// placeOdStageMode is placeOdStage; with replace set (NWP-20261211-03, a converge-park entry), an existing hold target
+// is REPLACED, not laid over: it is renamed aside into the stage (which the seal skips and the caller removes), the
+// staged copy is renamed into its place, and only then is the old copy dropped with the stage. When the second rename
+// fails, the old hold is put back, so a failed placement keeps the hold it found.
+func placeOdStageMode(stage, root, pkg string, replace bool) error {
 	ents, err := os.ReadDir(stage)
 	if err != nil {
 		return err
@@ -824,8 +845,24 @@ func placeOdStage(stage, root, pkg string) error {
 	case !ti.IsDir():
 		return errors.New("the hold is not a directory")
 	}
-	return overlayTree(src, target)
+	if !replace {
+		return overlayTree(src, target)
+	}
+	aside := filepath.Join(stage, ".replaced-hold")
+	if err := os.Rename(target, aside); err != nil {
+		return err
+	}
+	if err := odHoldSwapIn(src, target); err != nil {
+		if rerr := os.Rename(aside, target); rerr != nil {
+			return fmt.Errorf("hold not restored: %s", errCode(rerr))
+		}
+		return err
+	}
+	return nil
 }
+
+// odHoldSwapIn renames the staged copy into the hold target; a seam for tests, which fail it.
+var odHoldSwapIn = os.Rename
 
 // odRename is overlayTree's rename, a seam for tests: nothing else makes a rename into a held directory fail for root.
 var odRename = os.Rename

@@ -11,8 +11,11 @@
 #   - never follow a symbolic link, read ABSENT only when a parent lists and lacks the missing element, and read
 #     UNREACHABLE for any other failure;
 #   - report counts only: no file name in DRM_LINE, the log or stderr.
-# The source checks pin the one call in the cleanstorage op (after the Bluetooth clear, before reap_userdir_settle,
-# not gated on reap_live_other) and the delete-only grant. Since NWP-20261116-37 the grant is on the public attribute
+# The source checks pin the one call in the cleanstorage op (after the Bluetooth clear, before reap_userdir_settle)
+# and the grant. (Superseded by NWP-20261219-01: "not gated on reap_live_other" and "the delete-only grant" -- the call
+# now sits in the DRM-REAP block's no-other-session branch, after the #drm seal, and the grant also reads and writes
+# for the seal and the lay-down; test-drm-roam.sh runs that block. The name arms moved into drm_trace, the one
+# classifier, extracted here with drm_wipe.) Since NWP-20261116-37 the grant is on the public attribute
 # nowhere_drm_store_file (sepolicy_public/nowhere_drm.te), which the device type joins in sepolicy_vendor/nowhere_drm.te;
 # no live rule in endospore.te may name mediadrm_vendor_data_file, the device-only type whose name there broke every
 # Endospore policy compile. These pins are text: only the GrapheneOS policy compile on the build host proves it builds.
@@ -62,7 +65,8 @@ ok(){ PASS=$((PASS+1)); printf '  ok    [%s] %s\n' "$SH" "$1"; }
 no(){ FAIL=$((FAIL+1)); printf '  FAIL  [%s] %s\n' "$SH" "$1"; }
 
 # --- extraction -----------------------------------------------------------------------------------------
-FN=$(awk '/^drm_wipe\(\) \{$/ { on = 1 } on { print } on && /^}$/ { exit }' "$SUT")
+FN=$(awk '/^drm_trace\(\) \{$/ { on = 1 } on { print } on && /^}$/ { exit }' "$SUT"
+     awk '/^drm_wipe\(\) \{$/ { on = 1 } on { print } on && /^}$/ { exit }' "$SUT")
 # The cleanstorage op, from its dispatch line to its first column-0 `fi`, with line numbers.
 OP=$(awk '/^if \[ "\$op" = "cleanstorage" \]; then$/ { on = 1 } on { print NR ":" $0 } on && /^fi$/ { exit }' "$SUT")
 FN_LINE=$(grep -n '^drm_wipe() {$' "$SUT" | head -1 | cut -d: -f1)
@@ -171,9 +175,9 @@ echo "== [$SH] (g) source: one call in the cleanstorage op, and the delete-only 
 [ -n "$FN" ] && ok "drm_wipe() is defined in roamd" || no "drm_wipe() is not defined in roamd"
 [ -n "$FN_LINE" ] && [ -n "$OP_LINE" ] && [ "$FN_LINE" -lt "$OP_LINE" ] && ok "drm_wipe() is defined above the cleanstorage op" \
   || no "drm_wipe() is not defined above the cleanstorage op"
-c=$(printf '%s\n' "$OP" | grep -c '^[0-9]*:  drm_wipe reap "\$uid"$')
+c=$(printf '%s\n' "$OP" | grep -c '^[0-9]*:    drm_wipe reap "\$uid"$')
 [ "$c" = 1 ] && ok "the cleanstorage op holds exactly one drm_wipe reap \"\$uid\"" || no "the cleanstorage op holds $c drm_wipe reap calls"
-lc=$(printf '%s\n' "$OP" | grep '^[0-9]*:  drm_wipe reap "\$uid"$' | head -1 | cut -d: -f1)
+lc=$(printf '%s\n' "$OP" | grep '^[0-9]*:    drm_wipe reap "\$uid"$' | head -1 | cut -d: -f1)
 lb=$(printf '%s\n' "$OP" | grep '^[0-9]*:  elif \[ "\$_rbrc" != 2 \]; then' | head -1 | cut -d: -f1)
 ls_=$(printf '%s\n' "$OP" | grep '^[0-9]*:  reap_userdir_settle "\$uid"$' | head -1 | cut -d: -f1)
 if [ -n "$lc" ] && [ -n "$lb" ] && [ -n "$ls_" ] && [ "$lb" -lt "$lc" ] && [ "$lc" -lt "$ls_" ]; then
@@ -182,14 +186,16 @@ else no "the call is not between the Bluetooth clear ($lb) and reap_userdir_sett
 gate=""
 if [ -n "$lc" ] && [ -n "$lb" ]; then
   gate=$(printf '%s\n' "$OP" | awk -F: -v a="$lb" -v b="$lc" '$1 > a && $1 < b' | cut -d: -f2- \
-    | grep -v '^[[:space:]]*#' | grep -e 'reap_live_other' -e '^[[:space:]]*\(if\|fi\|elif\|else\)\b' || true)
+    | grep -v '^[[:space:]]*#' | grep -c -e '^  if reap_live_other "\$uid" >/dev/null; then$' -e '^  else$' || true)
 fi
-[ -n "$lc" ] && [ -z "$gate" ] && ok "the call is not inside a reap_live_other branch" \
-  || no "the call is gated or missing: '$gate'"
-DIRL='allow endospore_priv nowhere_drm_store_file:dir { getattr search open read write remove_name };'
-FILEL='allow endospore_priv nowhere_drm_store_file:{ file lnk_file } { getattr unlink };'
+[ -n "$lc" ] && [ "$gate" = 2 ] && ok "the call is in the no-other-session branch of the reap's reap_live_other test (NWP-20261219-01)" \
+  || no "the call is not in the reap_live_other else branch, or is missing: '$gate'"
+DIRL='allow endospore_priv nowhere_drm_store_file:dir { getattr search open read write add_name remove_name create setattr };'
+FILEL='allow endospore_priv nowhere_drm_store_file:file { getattr open read create write setattr rename unlink };'
+LNKL='allow endospore_priv nowhere_drm_store_file:lnk_file { getattr unlink };'
 [ "$(grep -cxF -- "$DIRL" "$TE")" = 1 ] && ok "endospore.te holds the dir allow line" || no "endospore.te lacks the dir allow line"
 [ "$(grep -cxF -- "$FILEL" "$TE")" = 1 ] && ok "endospore.te holds the file allow line" || no "endospore.te lacks the file allow line"
+[ "$(grep -cxF -- "$LNKL" "$TE")" = 1 ] && ok "endospore.te holds the lnk_file allow line" || no "endospore.te lacks the lnk_file allow line"
 live=$(grep -v '^[[:space:]]*#' "$TE" | grep -c 'mediadrm_vendor_data_file' || true)
 [ "$live" = 0 ] && ok "no live endospore.te rule names mediadrm_vendor_data_file" \
   || no "endospore.te names the device-only type in $live live line(s): the private policy cannot see it"
@@ -200,10 +206,10 @@ ven=$(grep -v -e '^[[:space:]]*#' -e '^[[:space:]]*$' "$VENTE" || true)
 [ "$ven" = 'typeattribute mediadrm_vendor_data_file nowhere_drm_store_file;' ] \
   && ok "the vendor policy puts the device type into the attribute and does nothing else" \
   || no "the vendor policy is not exactly the typeattribute line: '$ven'"
-fl=$(grep '^allow endospore_priv nowhere_drm_store_file:{' "$TE" || true)
+fl=$(grep '^allow endospore_priv nowhere_drm_store_file:lnk_file' "$TE" || true)
 case "$fl" in
-  *" read "*|*" read}"*|*"{read "*) no "the file-class line grants read: '$fl'" ;;
-  *) ok "no read in the file-class line" ;;
+  *" read "*|*" read}"*|*"{read "*) no "the lnk_file line grants read: '$fl'" ;;
+  *) ok "no read in the lnk_file line: a link is never followed" ;;
 esac
 dl=$(grep '^allow endospore_priv nowhere_drm_store_file:dir' "$TE" || true)
 case "$dl" in *rmdir*) no "the dir line grants rmdir" ;; *) ok "no rmdir in the dir line" ;; esac
@@ -245,25 +251,26 @@ if [ "$MUTATE" = yes ]; then
     done
   }
   R='/^drm_wipe() {$/,/^}$/'
-  mutate "the *.lic arm removed" roamd "$R{/^        \\*\\.lic)\$/,/fi ;;\$/d}"
-  mutate "the dotfile arm removed from the wipe" roamd "$R"'{/^        \.\*) _dwkept=\$((_dwkept + 1)) ;;$/d}'
-  mutate "the dotfile arm removed from the re-list" roamd "$R"'{/^        \.\*) ;;$/d}'
-  mutate "the cert pattern widened to cert*.bin" roamd "$R"'s/^        cert?\*\.bin)$/        cert*.bin)/'
-  mutate "the cert arm removed" roamd "$R{/^        cert?\\*\\.bin)\$/,/fi ;;\$/d}"
-  mutate "the cleanstorage call removed" roamd '/^  drm_wipe reap "\$uid"$/d'
-  mutate "the call wrapped in if ! reap_live_other" roamd \
-    's/^  drm_wipe reap "\$uid"$/  if ! reap_live_other "$uid" >\/dev\/null; then\n  drm_wipe reap "$uid"\n  fi/'
-  mutate "a name echoed to \$LOG" roamd "$R"'s/rm -f "\$_dwd\/\$_dwb" 2>\/dev\/null; _dwlic=/echo "$_dwb" >> "$LOG"; &/'
+  C='/^drm_trace() {$/,/^}$/'
+  mutate "the *.lic arm removed" roamd "$C"'{/^    \*\.lic) DRM_T=lic; return 0 ;;$/d}'
+  mutate "the dotfile arm removed from the classifier" roamd "$C"'{/^    \.\*) return 1 ;;$/d}'
+  mutate "the cert pattern widened to cert*.bin" roamd "$C"'s/^    cert?\*\.bin) DRM_T=cert; return 0 ;;$/    cert*.bin) DRM_T=cert; return 0 ;;/'
+  mutate "the cert arm removed" roamd "$C"'{/^    cert?\*\.bin) DRM_T=cert; return 0 ;;$/d}'
+  mutate "the wipe skips the classifier" roamd "$R"'s/^      if drm_trace "\$_dwb" && { \[ -f/      if { [ -f/'
+  mutate "the cleanstorage call removed" roamd '/^    drm_wipe reap "\$uid"$/d'
+  mutate "the call moved out of the live-other guard" roamd \
+    '/^    drm_wipe reap "\$uid"$/d; s/^  # DRM-REAP-END$/  drm_wipe reap "$uid"\n  # DRM-REAP-END/'
+  mutate "a name echoed to \$LOG" roamd "$R"'s/^        rm -f "\$_dwd\/\$_dwb" 2>\/dev\/null$/        echo "$_dwb" >> "$LOG"; &/'
   mutate "UNREACHABLE replaced by ABSENT" roamd "$R"'s/UNREACHABLE/ABSENT/g'
   mutate "the left count forced to 0" roamd "$R"'s/left=\$_dwleft/left=0/'
   mutate "the [ ! -L ] test removed" roamd "$R"'s/\[ -d "\$_dwp" \] && \[ ! -L "\$_dwp" \] && continue/[ -d "$_dwp" ] \&\& continue/'
-  mutate "the file allow line removed" te '/^allow endospore_priv nowhere_drm_store_file:{ file lnk_file }/d'
-  mutate "read added to the file allow line" te \
-    's/^\(allow endospore_priv nowhere_drm_store_file:{ file lnk_file } { getattr\) unlink };$/\1 read unlink };/'
+  mutate "the file allow line removed" te '/^allow endospore_priv nowhere_drm_store_file:file /d'
+  mutate "read added to the lnk_file allow line" te \
+    's/^\(allow endospore_priv nowhere_drm_store_file:lnk_file { getattr\) unlink };$/\1 read unlink };/'
   mutate "the grant names the device-only type again (the 0.5.58 break)" te \
     's/^allow endospore_priv nowhere_drm_store_file:dir /allow endospore_priv mediadrm_vendor_data_file:dir /'
   mutate "rmdir added to the dir allow line" te \
-    's/^\(allow endospore_priv nowhere_drm_store_file:dir { getattr search open read write remove_name\) };$/\1 rmdir };/'
+    's/^\(allow endospore_priv nowhere_drm_store_file:dir { getattr search open read write add_name remove_name create setattr\) };$/\1 rmdir };/'
   mutate "the public attribute removed" pub '/^attribute nowhere_drm_store_file;$/d'
   mutate "the vendor policy grants instead of joining" ven \
     's/^typeattribute mediadrm_vendor_data_file nowhere_drm_store_file;$/allow endospore_priv mediadrm_vendor_data_file:file unlink;/'

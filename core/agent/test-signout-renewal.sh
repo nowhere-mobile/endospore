@@ -43,8 +43,8 @@ mut "M2a the same-epoch skip removed (wallet file)" billing.go \
   "$(one "r'(func signOutRenewalDue\(w \*Wallet, nowEpoch int64\) bool \{\n\treturn )w\.RenewedEpoch < nowEpoch \|\| renewalDue\(w, nowEpoch\)'" "lambda m: m.group(1) + 'true'")"
 mut "M2b the same-epoch skip removed (no wallet file)" billing.go \
   "$(one "r'(func noWalletSignOutDue\(meterKey string, nowEpoch int64\) bool \{\n(?:.*\n)*?\treturn )sim\.RenewedEpoch < nowEpoch\n'" "lambda m: m.group(1) + 'sim.RenewedEpoch <= nowEpoch\n'")"
-mut "M3 the renewal runs after logoutWalletStep" main.go \
-  "$(one "r'(\t\tgoSafe\(\"logout-wallet\", func\(\) \{\n)(\t\t\tlogoutRenewStep[^\n]*\n)(\t\t\tlogoutWalletStep[^\n]*\n)'" "lambda m: m.group(1) + m.group(3) + m.group(2)")"
+mut "M3 the renewal runs after the wallet step (logoutWalletThenForget)" main.go \
+  "$(one "r'(\t\tgoSafe\(\"logout-wallet\", func\(\) \{\n)(\t\t\tlogoutRenewStep[^\n]*\n)(\t\t\tlogoutWalletThenForget[^\n]*\n)'" "lambda m: m.group(1) + m.group(3) + m.group(2)")"
 mut "M4 the GATEWAY_URL guard removed" logout_renew.go \
   "$(one "r'\tif gw == \"\" \{\n\t\treturn // managed-store billing not configured on this device\n\t\}\n'" "''")"
 mut "M5 the periodic path takes the sign-out rule" billing.go \

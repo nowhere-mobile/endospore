@@ -4,25 +4,47 @@
 # with each piece broken in turn, injected with `go test -overlay`, so the source tree is never edited. Each mutant must be
 # CONVICTED by a `--- FAIL` of the test named for it; one that does not apply, does not compile, or fails another test only
 # counts as a failure. M17 restores RF-007's defect. M16 changes only manifest metadata (no restored file, no chunk count): Off and Measure compare
-# every published byte, so it must still be convicted (RF-006).
+# every published byte, so it must still be convicted (RF-006). NWP-20261220-07 (slice 7) adds two twowriter_test.go tests
+# that assert with the flag on, and M18-M21, which break the data scopes' carry (converge.go) and the round tag
+# (round_tag.go, main.go) under them. NWP-20261225-12 adds U6-U10: a unit unknown in a partial head (`punk`) takes
+# today's path for that unit only (converge.go, main.go), and a retry refuses a plan with one (converge_retry.go). U11
+# and U12 break the round-wide unknown set: collected before the index guard, and read by every scope's plan. U13
+# reads a scope's base only after its stored head read, so an unreadable head drops that base's unknown units.
 set -uo pipefail
 cd "$(dirname "$0")"
 . ./suite-report.sh
 W=$(mktemp -d) || exit 2
 trap 'rm -rf "$W"' EXIT
 export TMPDIR="$W" GOTMPDIR="$W"
-RUN_RE='Converge'
+RUN_RE='Converge|TestTwoWriters_ALaterSealFromAStaleHandset|TestTwoWriters_LegsFromDifferentRounds'
 
 out=$(go test -count=1 -run "$RUN_RE" -v . 2>&1); rc=$?
 report_plain_run "$rc" "$out" || exit 1
 [ "${1:-}" = --mutate ] || exit 0
 
 fails=0
+# NWP-20261221-04: MUTJOBS=<n> (default 1, the serial run) judges n mutants at once through ci/mutjobs.sh. The parent
+# writes each mutant and its overlay in declaration order; the judge reads them through `go vet/test -overlay`, so the
+# judges share nothing and print their verdicts in declaration order.
+. ../../ci/mutjobs.sh || exit 2
+mj_init "$W/judge" || exit 2
+judge() { # judge <label> <want test> <overlay>: one mutant's verdict, run as a job by mj_run
+  local label="$1" want="$2" ov="$3" out rc
+  if ! out=$(go vet -overlay "$ov" . 2>&1); then
+    echo "  NOCOMPILE $label"; head -5 <<<"$out"; return 1
+  fi
+  out=$(go test -count=1 -overlay "$ov" -run "$RUN_RE" . 2>&1); rc=$?
+  if ! score_mutant "$label" "$rc" "$out"; then return 1; fi
+  if [[ "$out" != *"--- FAIL: $want "* ]]; then
+    echo "  WRONG-TEST $label -- $want did not fail"; return 1
+  fi
+  return 0
+}
 mut() { # mut <label> <want test> <file> <old> <new>: replaces the FIRST exact match of old in file
-  local label="$1" want="$2" src="$3" m ov out rc
+  local label="$1" want="$2" src="$3" m ov
   shift 3
-  m=$(mktemp -p "$W" mut.XXXX.go) && ov=$(mktemp -p "$W" ov.XXXX.json) || { echo "  INERT     $label -- no temp file"; fails=$((fails+1)); return; }
-  python3 -I - "$src" "$m" "$@" <<'PY' || { echo "  INERT     $label -- the mutation did not apply"; fails=$((fails+1)); return; }
+  m=$(mktemp -p "$W" mut.XXXX.go) && ov=$(mktemp -p "$W" ov.XXXX.json) || { mj_now "  INERT     $label -- no temp file" 1; return; }
+  python3 -I - "$src" "$m" "$@" <<'PY' || { mj_now "  INERT     $label -- the mutation did not apply" 1; return; }
 import sys
 src, dst, pairs = sys.argv[1], sys.argv[2], sys.argv[3:]
 s = open(src).read()
@@ -34,14 +56,7 @@ for k in range(0, len(pairs), 2):
 open(dst, 'w').write(s)
 PY
   printf '{"Replace":{"%s":"%s"}}\n' "$PWD/$src" "$m" >"$ov"
-  if ! out=$(go vet -overlay "$ov" . 2>&1); then
-    echo "  NOCOMPILE $label"; head -5 <<<"$out"; fails=$((fails+1)); return
-  fi
-  out=$(go test -count=1 -overlay "$ov" -run "$RUN_RE" . 2>&1); rc=$?
-  if ! score_mutant "$label" "$rc" "$out"; then fails=$((fails+1)); return; fi
-  if [[ "$out" != *"--- FAIL: $want "* ]]; then
-    echo "  WRONG-TEST $label -- $want did not fail"; fails=$((fails+1))
-  fi
+  mj_run "$label" judge "$label" "$want" "$ov"
 }
 mut "M1 measure applies the verdicts" TestConvergeMeasure converge.go \
   $'\tp.apply = p.mode == cvOn\n\treturn p\n}\n\n// convergeKeySet' $'\tp.apply = p.mode != cvOff\n\treturn p\n}\n\n// convergeKeySet'
@@ -79,4 +94,33 @@ mut "M16 measure changes the published metadata, not the files" TestConvergeMeas
   $'\tpkgBytes = mergeCarried(pkgBytes, cvPkg)' $'\tif cvPlan != nil {\n\t\tpkgBytes = mergeCarried(pkgBytes, map[string]int64{"cv.measure": 1})\n\t}\n\tpkgBytes = mergeCarried(pkgBytes, cvPkg)'
 mut "M17 a local removal is not a discard (RF-007)" TestConvergeRemovedLocalDiscard converge.go \
   $'\t\tcase localMoved && local != nil:' $'\t\tcase localMoved && inL:'
+mut "M18 the data scopes never apply the verdicts" TestTwoWriters_ALaterSealFromAStaleHandsetMustNotReplaceNewerWork converge.go \
+  $'\tp.rby = oldM.PkgBy // NWP-20261211-02: the winner of each unit, for the discard list\n\tp.apply = p.mode == cvOn' \
+  $'\tp.rby = oldM.PkgBy // NWP-20261211-02: the winner of each unit, for the discard list\n\tp.apply = false'
+mut "M19 no push carries a round tag" TestTwoWriters_LegsFromDifferentRoundsMustBeDetectable round_tag.go \
+  $'func pushRoundTag(profile, pass string) *roundTag {\n\tif convergeMode() != cvOn {' \
+  $'func pushRoundTag(profile, pass string) *roundTag {\n\tif true {'
+mut "M20 the compare adds no round part" TestTwoWriters_LegsFromDifferentRoundsMustBeDetectable round_tag.go \
+  'add = append(add, w+"=round")' '_ = add'
+mut "M21 every scope copies the stored vault head's q" TestTwoWriters_LegsFromDifferentRoundsMustBeDetectable main.go \
+  $'\tpushRnd := pushRoundTag(profile, pass)\n' \
+  $'\tpushRnd := pushRoundTag(profile, pass)\n\tif bare, sc := convergeSplit(profile); pushRnd != nil && sc != "" {\n\t\tif _, vm, ok := convergeRemoteHead(base, bare, pass); ok && vm.Rnd != nil {\n\t\t\tpushRnd.Q = vm.Rnd.Q\n\t\t}\n\t}\n'
+mut "U6 the round puts an unknown unit in Remote" TestConvergeUnknownUnindexedCounterpart converge.go \
+  $'\tfor u := range unk {\n\t\tdelete(remote, u)' $'\tfor u := range unk {\n\t\t_ = u'
+mut "U7 a partial base read as unindexed-base" TestConvergeUnknownUnits converge.go \
+  'b.Sum, unk, b.Idx = pkgSumPartOf(m)' $'b.Sum, unk, b.Idx = pkgSumPartOf(m)\n\t\tb.Idx = b.Idx && len(unk) == 0'
+mut "U8 Gone deletes a remote-unknown unit" TestConvergeUnknownGone converge.go \
+  '&& !p.remote[u] && !p.unk[u] {' '&& !p.remote[u] {'
+mut "U9 a partial seal hands convergeLocalSums no index" TestConvergeUnknownDiscard main.go \
+  'locIdx := pkgIdx || len(pkgUnk) > 0' 'locIdx := pkgIdx'
+mut "U10 retake without its unknown guard" TestConvergeUnknownRetake converge_retry.go \
+  $'\tif len(c.plan.unk) > 0 {' $'\tif false {'
+mut "U11 the round skips the unknown sets of a scope with no index (RF-001)" TestConvergeUnknownUnindexedCounterpart converge.go \
+  $'\t\trs, rUnk, rIdx := pkgSumPartOf(m)\n' $'\t\trs, rUnk, rIdx := pkgSumPartOf(m)\n\t\tif !hasB || !b.Idx || !rIdx {\n\t\t\tcontinue\n\t\t}\n'
+mut "U12 a scope's plan ignores the round's unknown units (RF-002)" TestConvergeUnknownGoneAcrossScopes converge.go \
+  'range [][]string{r.Unk, b.Unk} {' 'range [][]string{b.Unk} {'
+mut "U13 the round reads a base only after its stored head read (RF-001)" TestConvergeUnknownBaseUnreadableRemote converge.go \
+  $'\t\tif hasB {\n\t\t\tfor _, u := range b.Unk {\n\t\t\t\tunk[u] = true\n\t\t\t}\n\t\t}\n\t\th, m := head, oldM\n' $'\t\th, m := head, oldM\n' \
+  $'\t\tr.Heads[sc] = h\n' $'\t\tr.Heads[sc] = h\n\t\tif hasB {\n\t\t\tfor _, u := range b.Unk {\n\t\t\t\tunk[u] = true\n\t\t\t}\n\t\t}\n'
+mj_drain; fails=$((fails + MJ_FAILS))
 [ "$fails" -eq 0 ] && echo "== all mutations convicted" || { echo "== $fails mutation(s) not convicted"; exit 1; }

@@ -284,9 +284,20 @@ public class CredentialService extends Service {
         // profile's own SMS app, which only this user's chooser can read from its CE dir (SmsRoleRoam.applyAtSignIn).
         // NWP-20261202-05: then the profile's other default apps (DefaultRoleRoam), after the SMS apply has granted the
         // notification listener their capture rides on.
+        // NWP-20261224-11: then the call relay's re-pair from the vault's endpoint (RelayHandoffReceiver.repairAtSignIn),
+        // in its own try, so its failure is logged by class and never skips finishUnit().
         if (intent != null && intent.getBooleanExtra("smsrole", false)) {
             new Thread(() -> {
-                try { SmsRoleRoam.applyAtSignIn(this); DefaultRoleRoam.applyAtSignIn(this); } finally { finishUnit(); }
+                try {
+                    SmsRoleRoam.applyAtSignIn(this); DefaultRoleRoam.applyAtSignIn(this);
+                    try {
+                        RelayHandoffReceiver.repairAtSignIn(this);
+                    } catch (Throwable t) {
+                        android.util.Log.w("NowhereChooser", "relay sign-in: failed " + t.getClass().getName());
+                    }
+                } finally {
+                    finishUnit();
+                }
             }, "nowhere-smsrole").start();
             return START_NOT_STICKY;
         }
@@ -301,7 +312,11 @@ public class CredentialService extends Service {
         if (intent != null && intent.getBooleanExtra("telingest", false)) {
             final boolean live = intent.getBooleanExtra("live", false); // #149: live delivery skips the roam-in settle
             new Thread(() -> {
-                try { TelIngest.run(this, live); } finally { finishUnit(); }
+                try {
+                    TelIngest.run(this, live);
+                    // NWP-20261225-05: at sign-in only, apply the agent's merged call plan (RecCallApply); a live delivery does not.
+                    if (!live) RecCallApply.run(this);
+                } finally { finishUnit(); }
             }, "nowhere-telingest").start();
             return START_NOT_STICKY;
         }

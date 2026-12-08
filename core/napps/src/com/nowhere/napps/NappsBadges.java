@@ -80,7 +80,10 @@ final class NappsBadges {
     }
 
     /** The catalog's source word as M shows it: "fdroid" is "F-Droid", "nowhere" is "nowhere", "play" is "Google
-     *  Play"; any other word as it stands; null for none. */
+     *  Play", "bitwarden" is "Bitwarden repo"; any other word as it stands; null for none. "bitwarden" is the source
+     *  id of Bitwarden's own F-Droid repository, the first vendor-run repository the index carries
+     *  (docs/product-decisions.md 2026-12-01, "nApps lists apps from vendor-run F-Droid repositories ..."; that
+     *  decision has nApps name the source on the row and the app page). */
     static String sourceLabel(String source) {
         if (source == null) return null;
         String s = source.trim();
@@ -89,6 +92,7 @@ final class NappsBadges {
             case "fdroid":  return "F-Droid";
             case "nowhere": return "nowhere";
             case "play":    return "Google Play";
+            case "bitwarden": return "Bitwarden repo";
             default:        return s;
         }
     }

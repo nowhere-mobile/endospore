@@ -14,6 +14,8 @@ import android.telecom.PhoneAccountHandle;
 import android.telecom.TelecomManager;
 import android.util.Log;
 
+import com.nowhere.relay.call.PhoneBCall;
+
 import java.util.HashMap;
 import java.util.Map;
 import java.util.UUID;
@@ -27,7 +29,13 @@ import java.util.UUID;
  * {@link #cancel} (the rendezvous), and {@link #setSignal} (the rendezvous's {@link RingSignal}). Without a
  * RingSignal a local Answer ends the ring locally: nothing is sent and nothing claims to be.
  *
- * No log line here holds a number, a label or a call id: fixed text and states only. Ring data lives in RAM only.
+ * <p>The in-call side (R5a, phone B; NWP-20261221-03): when phone A confirms the win, the call opens its
+ * {@link PhoneBCall} through the {@link MediaDoor} R5b installs ({@link #setMedia}) and accepts it. With no door there
+ * is no PhoneBCall: the call is still active, and only Hang up acts. {@link InCallActivity} calls {@link #inCallMute},
+ * {@link #inCallKey} and {@link #inCallHangUp}; phone A's end of the call comes in through {@link #ended}.
+ *
+ * No log line here holds a number, a label, a call id or a digit: fixed text and states only. Call data lives in RAM
+ * only.
  */
 public final class RelayConnectionService extends ConnectionService {
 
@@ -37,6 +45,12 @@ public final class RelayConnectionService extends ConnectionService {
         void sendAccept(String callId);
         /** This phone hung up the active {@code callId}; phone A ends the carrier call (5.4). */
         void sendEnd(String callId);
+    }
+
+    /** Opens the media of an active call; R5b implements it. The service then calls {@link PhoneBCall#accept}. */
+    public interface MediaDoor {
+        /** The media of {@code callId}, or null when it cannot open. */
+        PhoneBCall open(String callId);
     }
 
     static final String TAG = "NowhereRelay";
@@ -50,7 +64,10 @@ public final class RelayConnectionService extends ConnectionService {
     private static final Map<String, Pending> PENDING = new HashMap<>();
     private static RingSignal sSignal;              // main thread only
     private static RelayConnection sCurrent;        // main thread only
-    private static Runnable sScreenListener;        // main thread only: the ring screen's repaint
+    private static Runnable sScreenListener;        // main thread only: the ring or in-call screen's repaint
+    private static MediaDoor sMedia;                // main thread only: null until R5b installs it
+    private static PhoneBCall sCall;                // main thread only: the active call's media, or null
+    private static long sActiveSince;               // main thread only: elapsedRealtime at ACTIVATE, 0 when none
 
     private static final class Pending {
         final String callId, number, label;
@@ -86,6 +103,9 @@ public final class RelayConnectionService extends ConnectionService {
     /** Installs the rendezvous's signal door. */
     public static void setSignal(RingSignal signal) { MAIN.post(() -> sSignal = signal); }
 
+    /** Installs R5b's media door; null removes it. */
+    public static void setMedia(MediaDoor door) { MAIN.post(() -> sMedia = door); }
+
     /** Phone A confirms this phone won. */
     public static void won(String callId) { MAIN.post(() -> apply(callId, RACE.won(callId))); }
 
@@ -94,6 +114,12 @@ public final class RelayConnectionService extends ConnectionService {
 
     /** The far end hung up, or phone A answered; before its ring, it is remembered (RingRace). */
     public static void cancel(String callId) { MAIN.post(() -> apply(callId, RACE.cancel(callId))); }
+
+    /**
+     * Phone A says the active call ended: the far end hung up, or the path is lost (5.4, 5.6). R5b calls it when the
+     * PhoneBCall ends by FAR_END or LOST. Nothing is sent back to phone A.
+     */
+    public static void ended(String callId) { MAIN.post(() -> apply(callId, RACE.remoteEnd(callId))); }
 
     // ===== Telecom =====
 
@@ -165,12 +191,19 @@ public final class RelayConnectionService extends ConnectionService {
     /** Decline, from Telecom or from the ring screen: this phone stops ringing and sends nothing. */
     static void localDecline(RelayConnection c) { apply(c.callId, RACE.localDecline(c.callId)); }
 
-    /** Telecom asks the call to end (a headset button, a carrier call taking priority, ...). */
+    /**
+     * Telecom asks the call to end (a headset button, a carrier call taking priority, ...), or the in-call screen's
+     * Hang up. An active call's PhoneBCall hangs up first (it sends HANGUP and ends with HUNG_UP); then phone A is
+     * told.
+     */
     static void localDisconnect(RelayConnection c) {
         RingRace.State st = RACE.stateOf(c.callId);
         RingRace.Step s;
-        if (st == RingRace.State.ACTIVE) s = RACE.localHangup(c.callId);
-        else if (st == RingRace.State.RINGING) s = RACE.localDecline(c.callId);
+        if (st == RingRace.State.ACTIVE) {
+            PhoneBCall call = sCall;
+            if (call != null && c == sCurrent) call.hangUp();
+            s = RACE.localHangup(c.callId);
+        } else if (st == RingRace.State.RINGING) s = RACE.localDecline(c.callId);
         else s = RACE.release(c.callId);
         apply(c.callId, s);
         RingSignal signal = sSignal;
@@ -189,12 +222,76 @@ public final class RelayConnectionService extends ConnectionService {
         }
         switch (s.action) {
             case SEND_ACCEPT: c.acceptSent(); break;
-            case ACTIVATE: c.activate(); break;
-            case DISCONNECT: c.end(disconnectCode(s.cause)); sCurrent = null; break;
+            case ACTIVATE:
+                c.activate();
+                sActiveSince = SystemClock.elapsedRealtime();
+                openCall(callId);
+                break;
+            case DISCONNECT:
+                c.end(disconnectCode(s.cause));
+                endCall();
+                sActiveSince = 0L;
+                sCurrent = null;
+                break;
             default: return;
         }
         Log.i(TAG, "call " + s.state);
         screenChanged();
+    }
+
+    /** Opens and accepts the active call's PhoneBCall when R5b's door is installed; else there is none. */
+    private static void openCall(String callId) {
+        MediaDoor door = sMedia;
+        if (door == null || sCall != null) return;
+        PhoneBCall call;
+        try {
+            call = door.open(callId);
+        } catch (RuntimeException e) {
+            Log.w(TAG, "media not opened: " + e.getClass().getSimpleName());
+            return;
+        }
+        if (call == null) { Log.w(TAG, "media not opened"); return; }
+        sCall = call;
+        call.accept();
+    }
+
+    /** The connection ended: a PhoneBCall that is still open ends with FAR_END and closes its link; it is cleared. */
+    private static void endCall() {
+        PhoneBCall call = sCall;
+        sCall = null;
+        if (call != null && call.state() != PhoneBCall.State.ENDED) call.onEnded(PhoneBCall.EndReason.FAR_END);
+    }
+
+    // ===== the in-call screen's entry points (main thread) =====
+
+    /** True when the active call has its media, so Mute and Keypad act. */
+    static boolean inCallHasCall() { return sCall != null; }
+
+    /** True while the active call's media is muted. */
+    static boolean inCallMuted() {
+        PhoneBCall call = sCall;
+        return call != null && call.muted();
+    }
+
+    /** elapsedRealtime when the current call went active; 0 when no call is active. */
+    static long inCallSince() { return sActiveSince; }
+
+    /** Mute (true) or unmute (false) the active call's microphone. */
+    static void inCallMute(boolean mute) {
+        PhoneBCall call = sCall;
+        if (call != null) call.setMuted(mute);
+    }
+
+    /** One keypad key, sent to phone A as DTMF. */
+    static void inCallKey(char key) {
+        PhoneBCall call = sCall;
+        if (call != null) call.keypad(key);
+    }
+
+    /** The in-call screen's Hang up: the same path as Telecom's disconnect. */
+    static void inCallHangUp() {
+        RelayConnection c = sCurrent;
+        if (c != null) localDisconnect(c);
     }
 
     /** RingRace's cause -> Telecom's DisconnectCause code. */
@@ -204,6 +301,7 @@ public final class RelayConnectionService extends ConnectionService {
             case CANCELED: return DisconnectCause.CANCELED;
             case REJECTED: return DisconnectCause.REJECTED;
             case LOCAL: return DisconnectCause.LOCAL;
+            case REMOTE: return DisconnectCause.REMOTE;
             case ERROR: return DisconnectCause.ERROR;
             default: return DisconnectCause.UNKNOWN;
         }

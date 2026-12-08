@@ -48,7 +48,8 @@ import (
 // profileFootprint excludes it: the index answers "where does this profile's state live", and a wallet whose
 // head is unfindable after a recovery is a lost wallet. Excluding it from the LEASE set is a separate and
 // correct decision (see docs/profile-snapshot.md) and this does not change it.
-var scopeIndexSuffixes = []string{"#de", "#sys", "#media", "#apps", "#keys", "#wallet"}
+// NWP-20261225-07: #rec is slice 3's record scope (docs/multi-device-convergence.md §1, the #rec row).
+var scopeIndexSuffixes = []string{"#de", "#sys", "#media", "#apps", "#drm", "#rec", "#keys", "#wallet"}
 
 // scopeBillKey is a RESERVED index key that is not a scope at all (NWP-20260917-04). It records the
 // profile's own BILLING key -- profileRefV2(name, pass), the value the gateway keys entitlement grants
@@ -123,12 +124,13 @@ const scopeBillMidKey = "!bill-mid"
 // derive the old W. Every bare seal writes it, as it writes !bill. It records nothing an attacker does not
 // already have: whoever knew that passphrase can recompute W, and it sits inside the DK seal.
 //
-// The three twins below are RESERVED here and written by the deferred slice (the cross-session prior and the
-// /rebind retry by W): they are excluded by isScopeSuffix now, so no walker in this build takes one for a scope.
+// The three twins below record the W of each key their !bill twin names (NWP-20261218-08; the shape and the
+// slot rule are in write_auth.go, setWauthTwin and pairWauthTwin). isScopeSuffix excludes them, so no walker in
+// this build takes one for a scope.
 const scopeWauthKey = "!wauth"
-const scopeWauthPrevKey = "!wauth-prev"   // the W twin of !bill-prev (deferred)
-const scopeWauthRetagKey = "!wauth-retag" // the W twin of !bill-retag (deferred)
-const scopeWauthMidKey = "!wauth-mid"     // the W twin of !bill-mid (deferred)
+const scopeWauthPrevKey = "!wauth-prev"   // the W twin of !bill-prev
+const scopeWauthRetagKey = "!wauth-retag" // the W twin of !bill-retag
+const scopeWauthMidKey = "!wauth-mid"     // the W twin of !bill-mid
 
 // billRefPrefix makes the recorded ref UNRESOLVABLE, and that is the entire backward-compatibility
 // argument rather than a decoration.
@@ -158,8 +160,12 @@ func billKeyRec(name, pass string) scopeRec {
 func billKeyOf(idx map[string]scopeRec) string { return billRefOf(idx, scopeBillKey) }
 
 // billPrevOf returns the billing key a credential change moved off and has not yet confirmed carrying,
-// or "" when there is no outstanding carry.
-func billPrevOf(idx map[string]scopeRec) string { return billRefOf(idx, scopeBillPrevKey) }
+// or "" when there is no outstanding carry. It also records that key's W from !wauth-prev, when the twin
+// names one, so the retry presents W beside P (NWP-20261218-08).
+func billPrevOf(idx map[string]scopeRec) string {
+	pairWauthTwin(idx, scopeBillPrevKey)
+	return billRefOf(idx, scopeBillPrevKey)
+}
 
 func billRefOf(idx map[string]scopeRec, key string) string {
 	r := idx[key].Ref
@@ -172,10 +178,18 @@ func billRefOf(idx map[string]scopeRec, key string) string {
 // billRetagOf returns the billing keys the profile's rows may still be tagged with, oldest first, or nil when
 // nothing is outstanding. Only 64-hex entries are kept: the gateway refuses any other shape in `prior`, so a
 // damaged entry must drop out here rather than fail every lease that carries the record (NWP-20261009-02).
-func billRetagOf(idx map[string]scopeRec) []string { return billKeyListOf(idx, scopeBillRetagKey) }
+// Like billPrevOf, it records each key's W from its twin (!wauth-retag).
+func billRetagOf(idx map[string]scopeRec) []string {
+	pairWauthTwin(idx, scopeBillRetagKey)
+	return billKeyListOf(idx, scopeBillRetagKey)
+}
 
-// billMidOf returns the intermediate billing keys of an unsettled chained change, oldest first, or nil.
-func billMidOf(idx map[string]scopeRec) []string { return billKeyListOf(idx, scopeBillMidKey) }
+// billMidOf returns the intermediate billing keys of an unsettled chained change, oldest first, or nil. Like
+// billPrevOf, it records each key's W from its twin (!wauth-mid).
+func billMidOf(idx map[string]scopeRec) []string {
+	pairWauthTwin(idx, scopeBillMidKey)
+	return billKeyListOf(idx, scopeBillMidKey)
+}
 
 func billKeyListOf(idx map[string]scopeRec, key string) []string {
 	raw := billRefOf(idx, key)
@@ -214,9 +228,10 @@ func billRetagPush(idx map[string]scopeRec, key, current string) map[string]scop
 	}
 	if len(keys) == 0 {
 		delete(idx, scopeBillRetagKey)
-		return idx
+	} else {
+		idx[scopeBillRetagKey] = billRetagRec(keys)
 	}
-	idx[scopeBillRetagKey] = billRetagRec(keys)
+	setWauthTwin(idx, scopeBillRetagKey) // NWP-20261218-08: the W of each key, in the same slots
 	return idx
 }
 
@@ -278,7 +293,8 @@ func ssaidOf(idx map[string]scopeRec) string {
 // roamd's out op writes it at the end of a round that left a scope unsaved (roundRecord in main.go, the
 // round-record verb); a benign part (sys=pending-placement) and an unchanged scope never count. The next bare
 // seal that lands deletes it (pushProfile), in the same head or not at all. The bare restore reads it
-// (noteLastRound). A credential change (rotate, recover) rebuilds the index and drops it.
+// (noteLastRound). ~~A credential change (rotate, recover) rebuilds the index and drops it.~~ *(superseded by
+// NWP-20261226-08: carried verbatim, as !ssaid is)*
 //
 // The value is billRefPrefix, then "r1:", the unix second it was written, ":", and the hex of the parts
 // (`<scope>=<cause>`, comma-joined). The p2: prefix keeps an older walker safe, for the reason billRefPrefix

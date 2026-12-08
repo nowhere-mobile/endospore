@@ -58,8 +58,9 @@ public class TelBannerCases {
                 sd.contains("title = count + (isCall") && sd.contains("\" new messages\"") && sd.contains("title + \"  -  \" + line"));
         yes("the receiver looks the old notice up by the id it posts under", sd.contains("old.getId() != nid") && sd.contains("nm.notify(TEL_CHANNEL, nid, b.build());"));
         yes("the banner reads each notice's count and its line", ca.contains("ex.getInt(\"nowhere_count\", 1)") && ca.contains("notices.add(new String[]{noticeLabel(sbn),"));
-        yes("the banner rebuild after a cancel hands telNotices' entries to summarize",
-                ca.contains("final java.util.List<String[]> left = telNotices(gone);") && ca.contains("final String summary = left == null ? null : summarize(left);"));
+        // NWP-20261220-24: the rebuild draws the "While you were away" card, which groups as summarize does.
+        yes("the banner rebuild after a cancel hands telNotices' entries to GateNoticeCard.rows",
+                ca.contains("final java.util.List<String[]> left = telNotices(gone);") && ca.contains("final GateNoticeCard.Card card = GateNoticeCard.rows(left);"));
         yes("R1 the receiver keys an answered call apart, and a missed call keeps \"c\"",
                 sd.contains("(isCall ? (callType == 1 ? \"ci\" : \"c\") : \"m\")") && !sd.contains("(isCall ? \"c\" : \"m\")"));
         yes("R2 the receiver marks which call a call notice is",

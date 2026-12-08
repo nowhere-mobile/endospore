@@ -8,14 +8,17 @@
 # uninstall tombstones. DECIDED 2026-10-30 (docs/product-decisions.md, h48 #2): the index comes from turning this flag
 # on. The export is PROCESS-WIDE and the flag is #apps-only, so the #keys, #sys and data pushes pin it to 0 at their
 # call sites (NWP-20260908-01) and appcode_seal passes it through. This suite pins the default, that an explicit 0
-# still switches it off, the three pins and the pass-through.
+# still switches it off, the five pins and the pass-through. NWP-20261219-01 added the fourth: drm_push, the #drm
+# scope's push, pins it to 0 like the #keys and #sys pushes (a DRM licence set carries no app code). NWP-20261225-04
+# added the fifth: rec_save_call's push of the #rec scope (merged call records, no app code).
 #
 # Checks: (A) exactly one `export NOWHERE_CARRY_ESSENTIAL=` line; (B) that line, evaluated under every POSIX shell
 # present (sh, plus dash and mksh if found), reads 1 from unset, 1 from empty, 0 from "0", 1 from "1" -- a case that
 # prints no value FAILS, so a line that does not evaluate never passes; (C) keystore_push, acct_seal and the out op's
 # data push _push (the task text's "seal_wl_end": that helper only releases the wakelock; _push is the push the out
-# op runs under it), each extracted by its `name() {` anchor, hold exactly one NOWHERE_CARRY_ESSENTIAL=0 pin each, the
-# whole file holds exactly three, and appcode_seal passes NOWHERE_CARRY_ESSENTIAL="$NOWHERE_CARRY_ESSENTIAL".
+# op runs under it), drm_push and rec_save_call, each extracted by its `name() {` anchor, hold exactly one
+# NOWHERE_CARRY_ESSENTIAL=0 pin each, the whole file holds exactly five, and appcode_seal passes
+# NOWHERE_CARRY_ESSENTIAL="$NOWHERE_CARRY_ESSENTIAL".
 # Pin counts skip comment lines (first non-blank `#`): the export's own comment names NOWHERE_CARRY_ESSENTIAL=0 as
 # the way to turn the carry off.
 #
@@ -107,9 +110,10 @@ run_checks() {
     no "export lines: $n, want exactly 1"
   fi
 
-  # (C) the three pins, one per function body. _push is nested in the out op, so its anchor and end are indented.
+  # (C) the five pins, one per function body. _push is nested in the out op, so its anchor and end are indented.
   for spec in 'keystore_push|^keystore_push\(\) \{|^\}' 'acct_seal|^acct_seal\(\) \{|^\}' \
-              '_push|^    _push\(\) \{|^    \}'; do
+              '_push|^    _push\(\) \{|^    \}' 'drm_push|^drm_push\(\) \{|^\}' \
+              'rec_save_call|^rec_save_call\(\) \{|^\}'; do
     fn=${spec%%|*}; anchor=${spec#*|}; end=${anchor#*|}; anchor=${anchor%%|*}
     b=$(body "$roamd" "$anchor" "$end")
     case "$b" in
@@ -120,8 +124,8 @@ run_checks() {
     else no "$fn: $n NOWHERE_CARRY_ESSENTIAL=0 pins, want 1"; fi
   done
   n=$(pins "$(cat "$roamd")")
-  if [ "$n" = 3 ]; then ok "whole file: 3 code-line pins"
-  else no "whole file: $n pins, want 3"; fi
+  if [ "$n" = 5 ]; then ok "whole file: 5 code-line pins"
+  else no "whole file: $n pins, want 5"; fi
 
   b=$(body "$roamd" '^appcode_seal\(\) \{' '^\}')
   case "$b" in
@@ -186,6 +190,10 @@ mutant M6 '/^    _push() {/,/^    }/s/NOWHERE_CARRY_ESSENTIAL=0 //' \
   'FAIL  _push: 0 NOWHERE_CARRY_ESSENTIAL=0 pins, want 1'
 mutant M7 '/^appcode_seal() {/,/^}/s/NOWHERE_CARRY_ESSENTIAL="\$NOWHERE_CARRY_ESSENTIAL"/NOWHERE_CARRY_ESSENTIAL=0/' \
   'FAIL  appcode_seal does not pass the flag through'
+mutant M8 '/^drm_push() {/,/^}/s/NOWHERE_CARRY_ESSENTIAL=0 //' \
+  'FAIL  drm_push: 0 NOWHERE_CARRY_ESSENTIAL=0 pins, want 1'
+mutant M9 '/^rec_save_call() {/,/^}/s/NOWHERE_CARRY_ESSENTIAL=0 //' \
+  'FAIL  rec_save_call: 0 NOWHERE_CARRY_ESSENTIAL=0 pins, want 1' 'FAIL  whole file: 4 pins, want 5'
 
 echo "$PASS passed, $FAIL failed"
 [ "$FAIL" = 0 ]

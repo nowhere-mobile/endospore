@@ -94,6 +94,12 @@ final class NappsHelperCases {
         same("B5 source fdroid", NappsBadges.sourceLabel("fdroid"), "F-Droid");
         same("B5 source play", NappsBadges.sourceLabel("play"), "Google Play");
         same("B5 source nowhere", NappsBadges.sourceLabel("nowhere"), "nowhere");
+        same("B5 source bitwarden", NappsBadges.sourceLabel("bitwarden"), "Bitwarden repo");
+        same("B5 row bitwarden", texts(NappsBadges.row(47990842L, "bitwarden", null, null)), "~46 MB | Bitwarden repo");
+        List<NappsBadges.Badge> bw = NappsBadges.row(0, "bitwarden", null, null);
+        check("B5 row bitwarden is meta", bw.size() == 1 && bw.get(0).kind == NappsBadges.Kind.META,
+                "the Bitwarden repo badge is not one META badge");
+        same("B5 subline bitwarden", NappsBadges.pageSubline("Security", "bitwarden"), "Security · Bitwarden repo");
         same("B5 source other", NappsBadges.sourceLabel("izzy"), "izzy");
         same("B5 source none", NappsBadges.sourceLabel(" "), null);
         same("B6 subline", NappsBadges.pageSubline("Cast", "fdroid"), "Cast · F-Droid");

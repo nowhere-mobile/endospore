@@ -29,6 +29,33 @@
 # bytes unchanged by every run (rollback-journal fixtures only: closing the last connection checkpoints a -wal into
 # its db, which is why roamd runs the verb on a copy); R8 a negative date keeps its `-`. Each mutant Qn names the
 # case that must convict it, and the mutant loop requires a FAIL line of that case.
+# NWP-20261224-01 adds sms-rows, the read half of convergence slice 4's SMS and MMS base table (same section 5.3;
+# identity in section 6.3). Its output is the contract CV4b's agent parses and CV4d's roamd helper pipes, so S1-S9
+# pin it byte for byte against AOSP-shaped sms, pdu, addr and part tables: S1 two SMS and two MMS (a TAB, LF and NUL
+# body, a NULL address, an empty body, a NULL m_id) and `end 4`; S2 addr tokens sorted by their bytes whatever the
+# insert order, `.` for no addr and no text; S3 text parts in seq then _id order, a NULL text `-`, the smil part not
+# counted as media, one image counted; S4 `?` for a non-integer date, `-` for a NULL msg_box; S5 a missing table
+# (sms, part, addr) or column (seen, m_id, seq): exit 6, empty stdout, one stderr line; S6 exit 3 on a missing file
+# (not created), exit 2 on no path or an extra argument; S7 the db's bytes unchanged by every run; S8 a row only in
+# a copied -wal, with a db-alone control; S9 a step error ("integer overflow", from a `pdu` VIEW whose second row's
+# date is abs(-9223372036854775808)) after rows were printed: those rows, no `end`, exit 6. Each mutant Nn Sm must
+# be convicted by a FAIL line of case Sm.
+# NWP-20261224-05 adds contacts-rows, convergence slice 5's contacts read tool (docs/multi-device-convergence.md
+# section 8), pinned byte for byte on an AOSP-shaped contacts2.db: P1 two local raw contacts in _id order (`-` for the
+# one with no id row) and a synced one only counted, `end 2 1`; P2 `+` for two id rows (and `-`, `x`, `?`); P3 rows
+# and bytes without the id row (a blob data15 counts its bytes); P4 account_type set with a NULL name is synced; P5
+# no `data` table or no `version` column: exit 6, empty stdout, one stderr line; P6 exit 3 on a missing file, exit 2
+# on no path or an extra argument; P7 a -wal row read, with a db-alone control, and the db's bytes unchanged. Each
+# mutant Kn names the case Pm that must convict it.
+# NWP-20261224-06 adds calendar-rows, convergence slice 5's calendar read tool (docs/multi-device-convergence.md
+# section 8): E1 a LOCAL calendar's two events (one with a NULL uid2445) and a synced calendar's event, only counted:
+# `end 2 1`; E2 reminders and attendees inserted out of order print sorted by bytes (two attendees of one name, so
+# the emails decide), and an event with none prints `.` twice; E3 a description holding a TAB and an LF stays one hex
+# field, a NULL dtend prints `-`, a text dtstart `?`; E4 account_type `local` (lower case) and NULL are synced; E5 no
+# `Reminders` table or no `uid2445` column: exit 6, empty stdout, one stderr line; E6 exit 3 on a missing file, 2 on
+# no path or an extra argument; E7 the db's bytes unchanged, and an event only in a copied -wal is read; E8 `Events`
+# as a VIEW whose second row raises "integer overflow" while it is stepped: the first line, no `end`, exit 6. Each
+# mutant Ln names the case Em that must convict it.
 #
 # No skip arm: a host without a compiler or the SQLite headers FAILS (exit 2). Fixtures are built with python3's
 # sqlite3 module. The gate's table lists are extracted from nowhere_gate.sh by anchor, not retyped.
@@ -193,6 +220,279 @@ elif kind in ("rows1", "rows2", "rows3", "rows8", "rowswal", "rowsnoisread"):
         shutil.copy(path, posixpath.join(sys.argv[3], "calllog.db"))
         shutil.copy(path + "-wal", posixpath.join(sys.argv[3], "calllog.db-wal"))
         shutil.copy(path, posixpath.join(sys.argv[4], "calllog.db"))
+elif kind.startswith("sms"):
+    # sms-rows (NWP-20261224-01): AOSP-shaped `sms`, `pdu`, `addr` and `part`, the identity columns among unrelated
+    # ones. smswal <path> <dir: the db and its -wal> <dir: the db alone>.
+    if kind == "smswal":
+        c.execute("PRAGMA journal_mode=WAL")
+        c.execute("PRAGMA wal_autocheckpoint=0")
+    sms_cols = ["_id INTEGER PRIMARY KEY", "thread_id INTEGER", "address TEXT", "person INTEGER", "date INTEGER",
+                "date_sent INTEGER DEFAULT 0", "protocol INTEGER", "read INTEGER DEFAULT 0", "status INTEGER DEFAULT -1",
+                "type INTEGER", "reply_path_present INTEGER", "subject TEXT", "body TEXT", "service_center TEXT",
+                "locked INTEGER DEFAULT 0", "sub_id INTEGER DEFAULT -1", "error_code INTEGER DEFAULT 0",
+                "creator TEXT", "seen INTEGER DEFAULT 0"]
+    pdu_cols = ["_id INTEGER PRIMARY KEY AUTOINCREMENT", "thread_id INTEGER", "date INTEGER",
+                "date_sent INTEGER DEFAULT 0", "msg_box INTEGER", "read INTEGER DEFAULT 0", "m_id TEXT", "sub TEXT",
+                "sub_cs INTEGER", "ct_t TEXT", "m_type INTEGER", "m_size INTEGER", "tr_id TEXT",
+                "locked INTEGER DEFAULT 0", "sub_id INTEGER DEFAULT -1", "seen INTEGER DEFAULT 0", "creator TEXT",
+                "text_only INTEGER DEFAULT 0"]
+    addr_cols = ["_id INTEGER PRIMARY KEY", "msg_id INTEGER", "contact_id INTEGER", "address TEXT", "type INTEGER",
+                 "charset INTEGER"]
+    part_cols = ["_id INTEGER PRIMARY KEY AUTOINCREMENT", "mid INTEGER", "seq INTEGER DEFAULT 0", "ct TEXT",
+                 "name TEXT", "chset INTEGER", "cd TEXT", "fn TEXT", "cid TEXT", "cl TEXT", "_data TEXT", "text TEXT"]
+    drop = {"smsnoseen": ("sms", "seen INTEGER DEFAULT 0"), "smsnomid": ("pdu", "m_id TEXT"),
+            "smsnoseq": ("part", "seq INTEGER DEFAULT 0")}.get(kind)
+    tables = {"sms": sms_cols, "pdu": pdu_cols, "addr": addr_cols, "part": part_cols}
+    if drop:
+        tables[drop[0]] = [x for x in tables[drop[0]] if x != drop[1]]
+    skip = {"smsnosms": "sms", "smsnopart": "part", "smsnoaddr": "addr"}.get(kind)
+    for name, cols in tables.items():
+        if name == skip:
+            continue
+        if name == "pdu" and kind == "sms9":
+            # S9: `pdu` is a VIEW over pdu_t; its date is abs(date), and the second row stores the int64 minimum,
+            # so SQLite raises "integer overflow" while stepping to that row, after the first row was returned.
+            c.execute("CREATE TABLE pdu_t (%s)" % ", ".join(cols))
+            c.execute("CREATE VIEW pdu AS SELECT _id, m_id, msg_box, abs(date) AS date, date_sent, read, seen, "
+                      "locked, sub FROM pdu_t")
+            continue
+        c.execute("CREATE TABLE %s (%s)" % (name, ", ".join(cols)))
+    if skip != "addr":
+        c.execute("CREATE INDEX addr_msg ON addr(msg_id)")
+    if skip != "part":
+        c.execute("CREATE INDEX part_mid ON part(mid)")
+    def sms(i, ty, ad, dt, ds, body, rd, sn, lk):
+        c.execute("INSERT INTO sms(_id, thread_id, type, address, date, date_sent, body, read, seen, locked, "
+                  "service_center, creator) VALUES (?,7,?,?,?,?,?,?,?,?,'+15550000','com.example.planted')",
+                  (i, ty, ad, dt, ds, body, rd, sn, lk))
+    def pdu(i, mid, box, dt, ds, rd, sn, lk, table="pdu"):
+        c.execute("INSERT INTO %s(_id, thread_id, m_id, msg_box, date, date_sent, read, seen, locked, sub, m_type) "
+                  "VALUES (?,7,?,?,?,?,?,?,?,'Planted subject',132)" % table, (i, mid, box, dt, ds, rd, sn, lk))
+    def addr(mid, ty, ad):
+        c.execute("INSERT INTO addr(msg_id, contact_id, type, address, charset) VALUES (?,0,?,?,106)", (mid, ty, ad))
+    def part(mid, seq, ct, text):
+        c.execute("INSERT INTO part(mid, seq, ct, name, _data, text) VALUES (?,?,?,'planted.bin',"
+                  "'/data/user_de/0/com.android.providers.telephony/app_parts/PART_9',?)", (mid, seq, ct, text))
+    if kind in ("sms1", "smsnopart", "smsnoaddr", "smsnoseq", "smsnomid"):
+        sms(1, 1, "+15550101", 1700000000001, 1700000000000, "a\tb\nc\x00d", 1, 1, 0)
+        sms(2, 2, None, 1700000000002, 0, "", 0, 0, 1)
+        if kind != "smsnomid":
+            pdu(1, "mid-1@x", 1, 1700000001, 1700000000, 1, 1, 0)
+            pdu(2, None, 2, 1700000002, 0, 0, 0, 0)
+        if kind == "sms1":
+            addr(1, 137, "+15550101")
+            part(1, -1, "application/smil", "<smil/>")
+            part(1, 0, "text/plain", "hi")
+            addr(2, 151, "+15550102")
+            part(2, 0, "text/plain", "yo")
+    elif kind == "sms2":
+        pdu(1, "m2", 1, 5, 0, 1, 1, 0)
+        addr(1, 151, "+15550199")  # inserted out of their byte order: 151:..99, 137:..01, 151:..00
+        addr(1, 137, "+15550101")
+        addr(1, 151, "+15550100")
+        pdu(2, "m3", 1, 6, 0, 1, 1, 0)  # no addr row, no part row
+        addr(99, 130, "+15550999")  # another message's row: never in pdu 1 or 2
+    elif kind == "sms3":
+        pdu(1, "m3", 1, 5, 0, 1, 1, 0)
+        part(1, 2, "text/plain", "c")         # _id 1
+        part(1, -1, "application/smil", "s")  # _id 2: neither a text nor media
+        part(1, 1, "image/jpeg", None)        # _id 3: the one media part
+        part(1, 0, "text/plain", "a")         # _id 4
+        part(1, 0, "text/plain", None)        # _id 5: same seq as _id 4, so after it; NULL text prints -
+        pdu(2, "m4", 1, 6, 0, 1, 1, 0)
+        part(2, 0, "Text/Plain", "z")         # not exactly text/plain: media, not a text
+        part(2, 1, None, None)                # a NULL ct is neither: media
+    elif kind == "sms4":
+        sms(1, 1, "+1", "yesterday", 2.5, "b", 1, None, b"\x01")
+        pdu(1, "m4", None, "x", 0, 1, 1, 0)
+        addr(1, None, "+1")
+        addr(1, "to", "+2")
+    elif kind == "sms9":
+        sms(1, 1, "+1", 5, 0, "b", 1, 1, 0)
+        pdu(1, "1", 1, 5, 0, 0, 0, 0, table="pdu_t")
+        pdu(2, "2", 1, -9223372036854775808, 0, 0, 0, 0, table="pdu_t")
+    elif kind == "smswal":
+        c.commit()
+        c.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        sms(9, 1, "+1", 9000, 0, "w", 1, 1, 0)  # in the -wal only
+        c.commit()
+        # Copied while this connection is open, so its close cannot checkpoint the row into the db first (S8).
+        shutil.copy(path, posixpath.join(sys.argv[3], "mmssms.db"))
+        shutil.copy(path + "-wal", posixpath.join(sys.argv[3], "mmssms.db-wal"))
+        shutil.copy(path, posixpath.join(sys.argv[4], "mmssms.db"))
+elif kind in ("cr1", "cr2", "cr3", "cr4", "crnodata", "crnover", "crwal"):
+    # contacts-rows (NWP-20261224-05): AOSP-shaped contacts2.db, the columns it reads among unrelated ones.
+    if kind == "crwal":  # crwal <path> <dir: the db and its -wal> <dir: the db alone>
+        c.execute("PRAGMA journal_mode=WAL")
+        c.execute("PRAGMA wal_autocheckpoint=0")
+    c.execute("CREATE TABLE accounts (_id INTEGER PRIMARY KEY AUTOINCREMENT, account_name TEXT, account_type TEXT, "
+              "data_set TEXT)")
+    c.execute("CREATE TABLE raw_contacts (_id INTEGER PRIMARY KEY AUTOINCREMENT, account_id INTEGER REFERENCES "
+              "accounts(_id), sourceid TEXT, backup_id TEXT, raw_contact_is_read_only INTEGER NOT NULL DEFAULT 0, "
+              + ("" if kind == "crnover" else "version INTEGER NOT NULL DEFAULT 1, ") +
+              "dirty INTEGER NOT NULL DEFAULT 0, deleted INTEGER NOT NULL DEFAULT 0, contact_id INTEGER, "
+              "display_name TEXT, sync1 TEXT)")
+    c.execute("CREATE TABLE mimetypes (_id INTEGER PRIMARY KEY AUTOINCREMENT, mimetype TEXT NOT NULL)")
+    if kind != "crnodata":
+        c.execute("CREATE TABLE data (_id INTEGER PRIMARY KEY AUTOINCREMENT, package_id INTEGER, mimetype_id INTEGER "
+                  "NOT NULL, raw_contact_id INTEGER NOT NULL, hash_id TEXT, is_read_only INTEGER NOT NULL DEFAULT 0, "
+                  "is_primary INTEGER NOT NULL DEFAULT 0, is_super_primary INTEGER NOT NULL DEFAULT 0, data_version "
+                  "INTEGER NOT NULL DEFAULT 0, " + ", ".join("data%d TEXT" % i for i in range(1, 16)) +
+                  ", data_sync1 TEXT, data_sync2 TEXT, data_sync3 TEXT, data_sync4 TEXT, carrier_presence INTEGER)")
+    # The private type is NOT the first mimetype row, so an id read by position would be wrong.
+    mt = {}
+    for m in ("vnd.android.cursor.item/name", "vnd.android.cursor.item/phone_v2", "vnd.android.cursor.item/vnd.nowhere.id"):
+        mt[m] = c.execute("INSERT INTO mimetypes(mimetype) VALUES (?)", (m,)).lastrowid
+    NAME, PHONE, NID = mt["vnd.android.cursor.item/name"], mt["vnd.android.cursor.item/phone_v2"], mt["vnd.android.cursor.item/vnd.nowhere.id"]
+    def acct(i, name, typ):
+        c.execute("INSERT INTO accounts(_id, account_name, account_type) VALUES (?,?,?)", (i, name, typ))
+    def raw(i, a, version=1, deleted=0):
+        if kind == "crnover":
+            c.execute("INSERT INTO raw_contacts(_id, account_id, deleted, display_name) VALUES (?,?,?,'Planted Name')", (i, a, deleted))
+        else:
+            c.execute("INSERT INTO raw_contacts(_id, account_id, version, deleted, display_name) VALUES (?,?,?,?,'Planted Name')",
+                      (i, a, version, deleted))
+    def data(r, m, d1=None, d2=None, d3=None, d15=None):
+        if kind == "crnodata":
+            return
+        c.execute("INSERT INTO data(mimetype_id, raw_contact_id, data1, data2, data3, data15, data_sync1) "
+                  "VALUES (?,?,?,?,?,?,'sync-planted')", (m, r, d1, d2, d3, d15))
+    if kind in ("cr1", "crnodata", "crnover"):
+        acct(1, None, None)                        # the AOSP local account
+        acct(2, "u@example.com", "com.google")     # a synced account
+        raw(5, 1, 1, 1)                            # inserted out of _id order
+        raw(4, 2, 7, 0)
+        raw(3, 1, 2, 0)
+        data(4, NID, "synced-id")                  # the synced row's id and name are never printed
+        data(4, NAME, "Synced Planted")
+        data(3, NID, "n3")
+        data(3, NAME, "B")                         # 28 + 1 bytes
+    elif kind == "cr2":
+        acct(1, None, None)
+        raw(1, 1); raw(2, 1); raw(3, 1, "v")       # a text version stays text: ?
+        data(1, NID, "n1"); data(1, NID, "n1")     # two id rows, the same id: still +
+        data(2, NID, None)                         # one id row, data1 NULL: -
+        data(3, NID, "")                           # one id row, data1 empty: x
+    elif kind == "cr3":
+        acct(1, None, None)
+        raw(1, 1, 4, 0)
+        data(1, NID, "nid-3")                      # not counted in rows or bytes
+        data(1, NAME, "A", None, "\u00e9")        # 28 + 1 + 2 (two UTF-8 bytes)
+        data(1, PHONE, "12", 2, None, b"\x00\xff")  # 32 + 2 + 1 (the integer 2 as text) + 2 (a blob)
+    elif kind == "cr4":
+        acct(1, None, "com.example.sync")          # account_type set, account_name NULL: synced
+        acct(2, None, None)
+        raw(1, 1); raw(2, 2)
+        raw(3, 9)                                  # an account that does not exist: synced, never local
+        data(1, NAME, "S")
+    else:  # crwal
+        acct(1, None, None)
+        c.commit()
+        c.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        raw(1, 1, 3, 0)                            # in the -wal only
+        data(1, NID, "w")
+        c.commit()
+        shutil.copy(path, posixpath.join(sys.argv[3], "contacts2.db"))
+        shutil.copy(path + "-wal", posixpath.join(sys.argv[3], "contacts2.db-wal"))
+        shutil.copy(path, posixpath.join(sys.argv[4], "contacts2.db"))
+elif kind in ("cal1", "cal2", "cal3", "cal4", "calnorem", "calnouid", "calwal", "calview"):
+    # calendar-rows (NWP-20261224-06): AOSP-shaped Calendars, Events, Reminders and Attendees, the read columns among
+    # unrelated ones. calwal <path> <dir: the db and its -wal> <dir: the db alone>, as rowswal.
+    if kind == "calwal":
+        c.execute("PRAGMA journal_mode=WAL")
+        c.execute("PRAGMA wal_autocheckpoint=0")
+    c.execute("CREATE TABLE Calendars (_id INTEGER PRIMARY KEY, account_name TEXT, account_type TEXT, _sync_id TEXT, "
+              "name TEXT, calendar_displayName TEXT, calendar_color INTEGER, visible INTEGER NOT NULL DEFAULT 1, "
+              "sync_events INTEGER NOT NULL DEFAULT 0, ownerAccount TEXT)")
+    ev_cols = ("_id INTEGER PRIMARY KEY AUTOINCREMENT, _sync_id TEXT, dirty INTEGER, lastSynced INTEGER DEFAULT 0, "
+               "calendar_id INTEGER NOT NULL, title TEXT, eventLocation TEXT, description TEXT, eventColor INTEGER, "
+               "eventStatus INTEGER, selfAttendeeStatus INTEGER NOT NULL DEFAULT 0, dtstart INTEGER, dtend INTEGER, "
+               "eventTimezone TEXT, duration TEXT, allDay INTEGER NOT NULL DEFAULT 0, accessLevel INTEGER NOT NULL "
+               "DEFAULT 0, availability INTEGER NOT NULL DEFAULT 0, hasAlarm INTEGER NOT NULL DEFAULT 0, rrule TEXT, "
+               "rdate TEXT, exrule TEXT, exdate TEXT, original_id INTEGER, deleted INTEGER NOT NULL DEFAULT 0, "
+               "eventEndTimezone TEXT, organizer TEXT" + ("" if kind == "calnouid" else ", uid2445 TEXT"))
+    if kind == "calview":
+        # Events is a VIEW whose dtstart is abs() of the stored one: the second row's abs(-9223372036854775808)
+        # raises "integer overflow" while it is stepped, after the first row was returned (E8).
+        c.execute("CREATE TABLE EventsRaw (%s)" % ev_cols)
+        c.execute("CREATE VIEW Events AS SELECT _id, calendar_id, title, eventLocation, description, abs(dtstart) AS "
+                  "dtstart, dtend, eventTimezone, duration, allDay, accessLevel, availability, rrule, rdate, exrule, "
+                  "exdate, deleted, eventEndTimezone, uid2445 FROM EventsRaw")
+        evt = "EventsRaw"
+    else:
+        c.execute("CREATE TABLE Events (%s)" % ev_cols)
+        evt = "Events"
+    if kind != "calnorem":
+        c.execute("CREATE TABLE Reminders (_id INTEGER PRIMARY KEY, event_id INTEGER, minutes INTEGER, "
+                  "method INTEGER NOT NULL DEFAULT 0)")
+        c.execute("CREATE INDEX remindersEventIdIndex ON Reminders (event_id)")
+    c.execute("CREATE TABLE Attendees (_id INTEGER PRIMARY KEY, event_id INTEGER, attendeeName TEXT, attendeeEmail "
+              "TEXT, attendeeStatus INTEGER, attendeeRelationship INTEGER, attendeeType INTEGER, attendeeIdentity "
+              "TEXT, attendeeIdNamespace TEXT)")
+    c.execute("CREATE INDEX attendeesEventIdIndex ON Attendees (event_id)")
+    def cal(i, atype, aname="Imported"):
+        c.execute("INSERT INTO Calendars(_id, account_name, account_type, name, calendar_displayName, ownerAccount) "
+                  "VALUES (?,?,?,?,?,?)", (i, aname, atype, aname, aname, aname))
+    # ev(_id, calendar_id, uid2445, deleted, title, eventLocation, description, dtstart, dtend, duration,
+    #    eventTimezone, eventEndTimezone, allDay, rrule, rdate, exrule, exdate, availability, accessLevel)
+    def ev(*r):
+        c.execute("INSERT INTO %s(_id, calendar_id, uid2445, deleted, title, eventLocation, description, dtstart, "
+                  "dtend, duration, eventTimezone, eventEndTimezone, allDay, rrule, rdate, exrule, exdate, "
+                  "availability, accessLevel, organizer, eventStatus) VALUES (%s, 'planted@example.com', 1)"
+                  % (evt, ",".join("?" * len(r))), r)
+    def rem(e, m, meth):
+        c.execute("INSERT INTO Reminders(event_id, minutes, method) VALUES (?,?,?)", (e, m, meth))
+    def att(e, email, name, rel, typ, st):
+        c.execute("INSERT INTO Attendees(event_id, attendeeEmail, attendeeName, attendeeRelationship, attendeeType, "
+                  "attendeeStatus, attendeeIdentity) VALUES (?,?,?,?,?,?,'id')", (e, email, name, rel, typ, st))
+    if kind in ("cal1", "calnorem", "calnouid"):
+        cal(1, "LOCAL")
+        cal(2, "com.google", "planted@example.com")
+        if kind == "calnouid":
+            c.execute("INSERT INTO Events(_id, calendar_id, title) VALUES (1, 1, 'Lunch')")
+        else:
+            ev(1, 1, "u1@nowhere", 0, "Lunch", "Cafe", "", 1700000000000, 1700003600000, None, "UTC", None, 0, None,
+               None, None, None, 0, 0)
+            ev(2, 2, "sync@example.com", 0, "Synced Secret", "Office", "planted", 1700000000000, 1700003600000, None,
+               "UTC", None, 0, None, None, None, None, 0, 0)
+            ev(3, 1, None, 1, "Run", None, None, 1700000000000, None, "PT1H", "Europe/Berlin", "Europe/Berlin", 1,
+               "FREQ=DAILY", None, None, "20231115T000000Z", 1, 2)
+        if kind == "cal1":
+            att(2, "boss@example.com", "Boss", 2, 1, 1)  # a synced event's attendee: never printed
+            rem(2, 15, 1)
+    elif kind == "cal2":
+        cal(1, "LOCAL")
+        ev(1, 1, "u2@nowhere", 0, "Meeting", None, None, 1, 2, None, "UTC", None, 0, None, None, None, None, 0, 0)
+        ev(2, 1, "u3@nowhere", 0, "Alone", None, None, 3, 4, None, "UTC", None, 0, None, None, None, None, 0, 0)
+        # Inserted out of byte order; by bytes "10:1" sorts before "5:1", and with one name the emails decide.
+        rem(1, 5, 1)
+        rem(1, 10, 1)
+        att(1, "zed@example.com", "Same", 1, 1, 0)
+        att(1, "amy@example.com", "Same", 2, 1, 1)
+    elif kind == "cal3":
+        cal(1, "LOCAL")
+        ev(1, 1, "u4@nowhere", 0, "T", None, "a\tb\nc", "soon", None, None, None, None, 0, None, None, None, None, 0,
+           0)
+    elif kind == "cal4":
+        cal(1, "LOCAL")
+        cal(2, "local", "lower")
+        cal(3, None, "nulltype")
+        ev(1, 2, "u5@nowhere", 0, "Lower", None, None, 1, 2, None, None, None, 0, None, None, None, None, 0, 0)
+        ev(2, 3, "u6@nowhere", 0, "Null", None, None, 1, 2, None, None, None, 0, None, None, None, None, 0, 0)
+    elif kind == "calview":
+        cal(1, "LOCAL")
+        ev(1, 1, "u7@nowhere", 0, "First", None, None, 5, 6, None, None, None, 0, None, None, None, None, 0, 0)
+        ev(2, 1, "u8@nowhere", 0, "Second", None, None, -9223372036854775808, 6, None, None, None, 0, None, None,
+           None, None, 0, 0)
+    else:  # calwal
+        cal(1, "LOCAL")
+        c.commit()
+        c.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        ev(9, 1, "u9@nowhere", 0, "Wal", None, None, 7, 8, None, None, None, 0, None, None, None, None, 0, 0)
+        c.commit()
+        shutil.copy(path, posixpath.join(sys.argv[3], "calendar.db"))
+        shutil.copy(path + "-wal", posixpath.join(sys.argv[3], "calendar.db-wal"))
+        shutil.copy(path, posixpath.join(sys.argv[4], "calendar.db"))
 elif kind == "calllognotable":
     c.execute("CREATE TABLE other (x INTEGER)")
 elif kind == "analytics":
@@ -343,6 +643,9 @@ run_suite() {
   eq "C8 an unreadable db prints one line, -1, which the roamd parse (tr -cd '0-9-') keeps" "$rc $(wc -l < "$d/cl.out" | tr -d ' ') $(tr -cd '0-9-' < "$d/cl.out")" "6 1 -1"
 
   rows_case "$T" "$d"
+  sms_case "$T" "$d"
+  contacts_case "$T" "$d"
+  cal_case "$T" "$d"
 
   echo "== telscrub: the gate's table list, rollback-journal mode =="
   scrub_case "$T" "$d" delete
@@ -439,6 +742,98 @@ rows_case() {
   r7_run "$T" 0 "$d/r7-rows1.db"
 }
 
+# sms_case <tool> <dir>: sms-rows (NWP-20261224-01), S1-S9. Output is captured in files and compared byte for byte
+# with cmp against the expected lines written out here.
+sms_case() {
+  local T="$1" d="$2" rc g b f
+  echo "== sms-rows =="
+  fx sms1 "$d/s1.db"; fx sms2 "$d/s2.db"; fx sms3 "$d/s3.db"; fx sms4 "$d/s4.db"; fx sms9 "$d/s9.db"
+  for f in smsnosms smsnopart smsnoaddr smsnoseq smsnomid smsnoseen; do fx "$f" "$d/$f.db"; done
+
+  printf 's\t1\t2b3135353530313031\t1700000000001\t1700000000000\t6109620a630064\t1\t1\t0\n' > "$d/s1.want"
+  printf 's\t2\t-\t1700000000002\t0\tx\t0\t0\t1\n' >> "$d/s1.want"
+  printf 'm\t6d69642d314078\t1\t1700000001\t1700000000\t1\t1\t0\t137:2b3135353530313031\t6869\t0\n' >> "$d/s1.want"
+  printf 'm\t-\t2\t1700000002\t0\t0\t0\t0\t151:2b3135353530313032\t796f\t0\nend 4\n' >> "$d/s1.want"
+  "$T" sms-rows "$d/s1.db" > "$d/s1.out" 2>/dev/null; rc=$?
+  cmp -s "$d/s1.out" "$d/s1.want" && ok "S1 two SMS then two MMS: address, body and m_id as hex (TAB/LF/NUL body one field, NULL -, empty x), then end 4" ||
+    no "S1 two SMS then two MMS: address, body and m_id as hex (TAB/LF/NUL body one field, NULL -, empty x), then end 4 (exit $rc, got '$(head -c 600 "$d/s1.out" | tr '\t\n\0' '>/@')')"
+  eq "S1 exits 0" "$rc" 0
+
+  printf 'm\t6d32\t1\t5\t0\t1\t1\t0\t137:2b3135353530313031,151:2b3135353530313030,151:2b3135353530313939\t.\t0\n' > "$d/s2.want"
+  printf 'm\t6d33\t1\t6\t0\t1\t1\t0\t.\t.\t0\nend 2\n' >> "$d/s2.want"
+  "$T" sms-rows "$d/s2.db" > "$d/s2.out" 2>/dev/null; rc=$?
+  cmp -s "$d/s2.out" "$d/s2.want" && ok "S2 addr tokens sorted by their bytes whatever the insert order; no addr and no text print . and ." ||
+    no "S2 addr tokens sorted by their bytes whatever the insert order; no addr and no text print . and . (exit $rc, got '$(head -c 600 "$d/s2.out" | tr '\t\n' '>/')')"
+
+  printf 'm\t6d33\t1\t5\t0\t1\t1\t0\t.\t61,-,63\t1\n' > "$d/s3.want"
+  printf 'm\t6d34\t1\t6\t0\t1\t1\t0\t.\t.\t2\nend 2\n' >> "$d/s3.want"
+  "$T" sms-rows "$d/s3.db" > "$d/s3.out" 2>/dev/null; rc=$?
+  cmp -s "$d/s3.out" "$d/s3.want" && ok "S3 text parts in seq then _id order, NULL text -, smil not media, one image media 1; Text/Plain and NULL ct are media" ||
+    no "S3 text parts in seq then _id order, NULL text -, smil not media, one image media 1; Text/Plain and NULL ct are media (exit $rc, got '$(head -c 600 "$d/s3.out" | tr '\t\n' '>/')')"
+
+  printf 's\t1\t2b31\t?\t?\t62\t1\t-\t?\nm\t6d34\t-\t?\t0\t1\t1\t0\t-:2b31,?:2b32\t.\t0\nend 2\n' > "$d/s4.want"
+  "$T" sms-rows "$d/s4.db" > "$d/s4.out" 2>/dev/null; rc=$?
+  cmp -s "$d/s4.out" "$d/s4.want" && ok "S4 a text or real date prints ?, a NULL msg_box -, a NULL or text addr type -: or ?:" ||
+    no "S4 a text or real date prints ?, a NULL msg_box -, a NULL or text addr type -: or ?: (exit $rc, got '$(head -c 600 "$d/s4.out" | tr '\t\n' '>/')')"
+
+  for f in smsnosms smsnopart smsnoaddr smsnoseq smsnomid smsnoseen; do
+    "$T" sms-rows "$d/$f.db" > "$d/s5.out" 2> "$d/s5.err"; rc=$?
+    eq "S5 $f: exit 6 and empty stdout" "$rc $(wc -c < "$d/s5.out" | tr -d ' ')" "6 0"
+    case "$(wc -l < "$d/s5.err" | tr -d ' ') $(head -c 10 "$d/s5.err")" in
+      "1 sms-rows: ") [ -z "$(tail -c1 "$d/s5.err")" ] && ok "S5 $f: one stderr line 'sms-rows: <error>' ending in LF" || no "S5 $f: stderr unterminated" ;;
+      *) no "S5 $f: one stderr line 'sms-rows: <error>' ending in LF (got '$(tr '\n' '/' < "$d/s5.err")')" ;;
+    esac
+  done
+
+  "$T" sms-rows "$d/sgone.db" >/dev/null 2>&1; rc=$?
+  eq "S6 missing file: exits 3 and is not created" "$rc $([ -e "$d/sgone.db" ] && echo created || echo absent)" "3 absent"
+  "$T" sms-rows "$d/s1.db" >/dev/null 2>&1; g=$?
+  "$T" sms-rows >/dev/null 2>&1; b=$?; eq "S6 no path exits 2 where a valid path exits 0" "$g $b" "0 2"
+  "$T" sms-rows "$d/s1.db" x >/dev/null 2>&1; b=$?; eq "S6 an extra argument exits 2 where a valid path exits 0" "$g $b" "0 2"
+
+  # S7: fresh rollback-journal fixtures, so the first run of any build is the one measured.
+  for f in sms1 sms3 smsnopart sms9; do
+    fx "$f" "$d/s7-$f.db"
+    [ -s "$d/s7-$f.db" ] && ok "S7 control: $f exists and is non-empty" || no "S7 control: $f is missing or empty"
+  done
+  s7_run "$T" 0 "$d/s7-sms1.db"
+  s7_run "$T" 0 "$d/s7-sms3.db"
+  s7_run "$T" 6 "$d/s7-smsnopart.db"
+  s7_run "$T" 6 "$d/s7-sms9.db"
+  s7_run "$T" 2 "$d/s7-sms1.db" x
+  s7_run "$T" 0 "$d/s7-sms1.db"
+
+  mkdir -p "$d/sw" "$d/swa"
+  fx smswal "$d/sw.db" "$d/sw" "$d/swa"
+  printf 's\t1\t2b31\t9000\t0\t77\t1\t1\t0\nend 1\n' > "$d/s8.want"
+  "$T" sms-rows "$d/sw/mmssms.db" > "$d/s8.out" 2>/dev/null; rc=$?
+  cmp -s "$d/s8.out" "$d/s8.want" && ok "S8 a row only in the copied -wal is printed, then end 1" ||
+    no "S8 a row only in the copied -wal is printed, then end 1 (exit $rc, got '$(tr '\t\n' '>/' < "$d/s8.out")')"
+  "$T" sms-rows "$d/swa/mmssms.db" > "$d/s8a.out" 2>/dev/null; rc=$?
+  eq "S8 control: the db copied alone prints end 0 alone" "$rc $(tr '\n' '/' < "$d/s8a.out")" "0 end 0/"
+
+  printf 's\t1\t2b31\t5\t0\t62\t1\t1\t0\nm\t31\t1\t5\t0\t0\t0\t0\t.\t.\t0\n' > "$d/s9.want"
+  "$T" sms-rows "$d/s9.db" > "$d/s9.out" 2> "$d/s9.err"; rc=$?
+  cmp -s "$d/s9.out" "$d/s9.want" && ok "S9 a step error after the first MMS: the rows before it, and no end line" ||
+    no "S9 a step error after the first MMS: the rows before it, and no end line (exit $rc, got '$(tr '\t\n' '>/' < "$d/s9.out")')"
+  eq "S9 exits 6" "$rc" 6
+  case "$(wc -l < "$d/s9.err" | tr -d ' ') $(head -c 10 "$d/s9.err")" in
+    "1 sms-rows: ") [ -z "$(tail -c1 "$d/s9.err")" ] && ok "S9 one stderr line 'sms-rows: <error>' ending in LF" || no "S9 stderr unterminated" ;;
+    *) no "S9 one stderr line 'sms-rows: <error>' ending in LF (got '$(tr '\n' '/' < "$d/s9.err")')" ;;
+  esac
+}
+
+# s7_run <tool> <want exit> <db> [extra arg]: `sms-rows <db> [extra]`; the db's sha256 is the same after the run.
+s7_run() {
+  local T="$1" want="$2" db="$3" before after rc
+  shift 3
+  before="$(sha256sum < "$db")"
+  "$T" sms-rows "$db" "$@" >/dev/null 2>&1; rc=$?
+  after="$(sha256sum < "$db")"
+  eq "S7 sms-rows $(basename "$db")${1:+ $1}: exit $want and the db bytes are unchanged" \
+     "$rc $([ "$before" = "$after" ] && echo unchanged || echo changed)" "$want unchanged"
+}
+
 # r7_run <tool> <want exit> <db> [extra arg]: `calllog-rows <db> [extra]`; the db's sha256 is the same after the run.
 r7_run() {
   local T="$1" want="$2" db="$3" before after rc
@@ -448,6 +843,148 @@ r7_run() {
   after="$(sha256sum < "$db")"
   eq "R7 calllog-rows $(basename "$db")${1:+ $1}: exit $want and the db bytes are unchanged" \
      "$rc $([ "$before" = "$after" ] && echo unchanged || echo changed)" "$want unchanged"
+}
+
+# contacts_case <tool> <dir>: contacts-rows (NWP-20261224-05), P1-P7. Output is compared byte for byte with cmp.
+contacts_case() {
+  local T="$1" d="$2" rc g b f before after
+  echo "== contacts-rows =="
+  fx cr1 "$d/p1.db"; fx cr2 "$d/p2.db"; fx cr3 "$d/p3.db"; fx cr4 "$d/p4.db"
+  fx crnodata "$d/p5a.db"; fx crnover "$d/p5b.db"
+
+  printf 'c\t6e33\t2\t0\t1\t29\nc\t-\t1\t1\t0\t0\nend 2 1\n' > "$d/p1.want"
+  "$T" contacts-rows "$d/p1.db" > "$d/p1.out" 2>/dev/null; rc=$?
+  cmp -s "$d/p1.out" "$d/p1.want" && ok "P1 two local raw contacts in _id order (- for no id row), the synced one only counted: end 2 1" ||
+    no "P1 two local raw contacts in _id order (- for no id row), the synced one only counted: end 2 1 (exit $rc, got '$(head -c 400 "$d/p1.out" | tr '\t\n' '>/')')"
+  eq "P1 exits 0" "$rc" 0
+
+  printf 'c\t+\t1\t0\t0\t0\nc\t-\t1\t0\t0\t0\nc\tx\t?\t0\t0\t0\nend 3 0\n' > "$d/p2.want"
+  "$T" contacts-rows "$d/p2.db" > "$d/p2.out" 2>/dev/null; rc=$?
+  cmp -s "$d/p2.out" "$d/p2.want" && ok "P2 two id rows print +, a NULL id -, an empty id x, a text version ?" ||
+    no "P2 two id rows print +, a NULL id -, an empty id x, a text version ? (exit $rc, got '$(tr '\t\n' '>/' < "$d/p2.out")')"
+
+  printf 'c\t6e69642d33\t4\t0\t2\t68\nend 1 0\n' > "$d/p3.want"
+  "$T" contacts-rows "$d/p3.db" > "$d/p3.out" 2>/dev/null; rc=$?
+  cmp -s "$d/p3.out" "$d/p3.want" && ok "P3 a name and a phone row: rows 2, bytes 68 (mimetypes, UTF-8, an integer, a blob data15; the id row not counted)" ||
+    no "P3 a name and a phone row: rows 2, bytes 68 (exit $rc, got '$(tr '\t\n' '>/' < "$d/p3.out")')"
+
+  printf 'c\t-\t1\t0\t0\t0\nend 1 2\n' > "$d/p4.want"
+  "$T" contacts-rows "$d/p4.db" > "$d/p4.out" 2>/dev/null; rc=$?
+  cmp -s "$d/p4.out" "$d/p4.want" && ok "P4 account_type set with a NULL name, and a missing account, are synced: end 1 2" ||
+    no "P4 account_type set with a NULL name, and a missing account, are synced: end 1 2 (exit $rc, got '$(tr '\t\n' '>/' < "$d/p4.out")')"
+
+  for f in p5a p5b; do
+    "$T" contacts-rows "$d/$f.db" > "$d/p5.out" 2> "$d/p5.err"; rc=$?
+    eq "P5 $f: exit 6 and empty stdout" "$rc $(wc -c < "$d/p5.out" | tr -d ' ')" "6 0"
+    case "$(wc -l < "$d/p5.err" | tr -d ' ') $(head -c 15 "$d/p5.err")" in
+      "1 contacts-rows: ") [ -z "$(tail -c1 "$d/p5.err")" ] && ok "P5 $f: one stderr line 'contacts-rows: <error>' ending in LF" || no "P5 $f: stderr unterminated" ;;
+      *) no "P5 $f: one stderr line 'contacts-rows: <error>' ending in LF (got '$(tr '\n' '/' < "$d/p5.err")')" ;;
+    esac
+  done
+
+  "$T" contacts-rows "$d/pgone.db" >/dev/null 2>&1; rc=$?
+  eq "P6 missing file: exits 3 and is not created" "$rc $([ -e "$d/pgone.db" ] && echo created || echo absent)" "3 absent"
+  "$T" contacts-rows "$d/p1.db" >/dev/null 2>&1; g=$?
+  "$T" contacts-rows >/dev/null 2>&1; b=$?; eq "P6 no path exits 2 where a valid path exits 0" "$g $b" "0 2"
+  "$T" contacts-rows "$d/p1.db" x >/dev/null 2>&1; b=$?; eq "P6 an extra argument exits 2 where a valid path exits 0" "$g $b" "0 2"
+
+  mkdir -p "$d/pw" "$d/pwa"
+  fx crwal "$d/pw.db" "$d/pw" "$d/pwa"
+  printf 'c\t77\t3\t0\t0\t0\nend 1 0\n' > "$d/p7.want"
+  "$T" contacts-rows "$d/pw/contacts2.db" > "$d/p7.out" 2>/dev/null; rc=$?
+  cmp -s "$d/p7.out" "$d/p7.want" && ok "P7 a raw contact only in the copied -wal is printed, then end 1 0" ||
+    no "P7 a raw contact only in the copied -wal is printed, then end 1 0 (exit $rc, got '$(tr '\t\n' '>/' < "$d/p7.out")')"
+  "$T" contacts-rows "$d/pwa/contacts2.db" > "$d/p7a.out" 2>/dev/null; rc=$?
+  eq "P7 control: the db copied alone prints end 0 0 alone" "$rc $(tr '\n' '/' < "$d/p7a.out")" "0 end 0 0/"
+
+  # P7: fresh rollback-journal fixtures, so the first run of any build is the one measured.
+  for f in cr1 cr2 cr3 cr4 crnodata; do
+    fx "$f" "$d/p7-$f.db"
+    before="$(sha256sum < "$d/p7-$f.db")"
+    "$T" contacts-rows "$d/p7-$f.db" >/dev/null 2>&1; rc=$?
+    after="$(sha256sum < "$d/p7-$f.db")"
+    eq "P7 contacts-rows $f: exit $([ "$f" = crnodata ] && echo 6 || echo 0) and the db bytes are unchanged" \
+       "$rc $([ "$before" = "$after" ] && echo unchanged || echo changed)" "$([ "$f" = crnodata ] && echo 6 || echo 0) unchanged"
+  done
+}
+
+# wl <field>...: one expected output line, the fields joined by TAB, then LF.
+wl() { local IFS=$'\t'; printf '%s\n' "$*"; }
+
+# cal_case <tool> <dir>: calendar-rows (NWP-20261224-06), E1-E8. Output is captured in files and compared byte for
+# byte with cmp, as rows_case does.
+cal_case() {
+  local T="$1" d="$2" rc g b f
+  echo "== calendar-rows =="
+  fx cal1 "$d/e1.db"; fx cal2 "$d/e2.db"; fx cal3 "$d/e3.db"; fx cal4 "$d/e4.db"
+  fx calnorem "$d/e5r.db"; fx calnouid "$d/e5u.db"; fx calview "$d/e8.db"
+
+  { wl e 7531406e6f7768657265 0 4c756e6368 43616665 x 1700000000000 1700003600000 - 555443 - 0 - - - - 0 0 . .
+    wl e - 1 52756e - - 1700000000000 - 50543148 4575726f70652f4265726c696e 4575726f70652f4265726c696e 1 \
+       465245513d4441494c59 - - 3230323331313135543030303030305a 1 2 . .
+    echo "end 2 1"; } > "$d/e1.want"
+  "$T" calendar-rows "$d/e1.db" > "$d/e1.out" 2>/dev/null; rc=$?
+  cmp -s "$d/e1.out" "$d/e1.want" && ok "E1 the LOCAL calendar's two events (one with no uid2445) in _id order, the synced event only counted: end 2 1" ||
+    no "E1 the LOCAL calendar's two events (one with no uid2445) in _id order, the synced event only counted: end 2 1 (exit $rc, got '$(head -c 600 "$d/e1.out" | tr '\t\n' '>/')')"
+  eq "E1 exits 0" "$rc" 0
+
+  { wl e 7532406e6f7768657265 0 4d656574696e67 - - 1 2 - 555443 - 0 - - - - 0 0 10:1,5:1 \
+       616d79406578616d706c652e636f6d:53616d65:2:1:1,7a6564406578616d706c652e636f6d:53616d65:1:1:0
+    wl e 7533406e6f7768657265 0 416c6f6e65 - - 3 4 - 555443 - 0 - - - - 0 0 . .
+    echo "end 2 0"; } > "$d/e2.want"
+  "$T" calendar-rows "$d/e2.db" > "$d/e2.out" 2>/dev/null; rc=$?
+  cmp -s "$d/e2.out" "$d/e2.want" && ok "E2 reminders and attendees inserted out of order print sorted by bytes; an event with none prints . twice" ||
+    no "E2 reminders and attendees inserted out of order print sorted by bytes; an event with none prints . twice (exit $rc, got '$(head -c 600 "$d/e2.out" | tr '\t\n' '>/')')"
+
+  { wl e 7534406e6f7768657265 0 54 - 6109620a63 '?' - - - - 0 - - - - 0 0 . .
+    echo "end 1 0"; } > "$d/e3.want"
+  "$T" calendar-rows "$d/e3.db" > "$d/e3.out" 2>/dev/null; rc=$?
+  cmp -s "$d/e3.out" "$d/e3.want" && ok "E3 a description holding a TAB and an LF is one hex field, a NULL dtend prints -, a text dtstart prints ?" ||
+    no "E3 a description holding a TAB and an LF is one hex field, a NULL dtend prints -, a text dtstart prints ? (exit $rc, got '$(tr '\t\n' '>/' < "$d/e3.out")')"
+
+  "$T" calendar-rows "$d/e4.db" > "$d/e4.out" 2>/dev/null; rc=$?
+  eq "E4 account_type 'local' (lower case) and NULL are synced, not local: end 0 2 alone" "$rc $(tr '\n' '/' < "$d/e4.out")" "0 end 0 2/"
+
+  for f in e5r e5u; do
+    "$T" calendar-rows "$d/$f.db" > "$d/e5.out" 2> "$d/e5.err"; rc=$?
+    eq "E5 $f: exit 6 and empty stdout" "$rc $(wc -c < "$d/e5.out" | tr -d ' ')" "6 0"
+    case "$(wc -l < "$d/e5.err" | tr -d ' ') $(head -c 15 "$d/e5.err")" in
+      "1 calendar-rows: ") [ -z "$(tail -c1 "$d/e5.err")" ] && ok "E5 $f: one stderr line 'calendar-rows: <error>' ending in LF" || no "E5 $f: stderr unterminated" ;;
+      *) no "E5 $f: one stderr line 'calendar-rows: <error>' ending in LF (got '$(tr '\n' '/' < "$d/e5.err")')" ;;
+    esac
+  done
+
+  "$T" calendar-rows "$d/egone.db" >/dev/null 2>&1; rc=$?
+  eq "E6 missing file: exits 3 and is not created" "$rc $([ -e "$d/egone.db" ] && echo created || echo absent)" "3 absent"
+  "$T" calendar-rows "$d/e1.db" >/dev/null 2>&1; g=$?
+  "$T" calendar-rows >/dev/null 2>&1; b=$?; eq "E6 no path exits 2 where a valid path exits 0" "$g $b" "0 2"
+  "$T" calendar-rows "$d/e1.db" x >/dev/null 2>&1; b=$?; eq "E6 an extra argument exits 2 where a valid path exits 0" "$g $b" "0 2"
+
+  # E7: a fresh rollback-journal fixture, so the first run of any build is the one measured.
+  fx cal1 "$d/e7.db"
+  [ -s "$d/e7.db" ] && ok "E7 control: the calendar db exists and is non-empty" || no "E7 control: the calendar db is missing or empty"
+  g="$(sha256sum < "$d/e7.db")"
+  "$T" calendar-rows "$d/e7.db" >/dev/null 2>&1; rc=$?
+  b="$(sha256sum < "$d/e7.db")"
+  eq "E7 calendar-rows exits 0 and the db bytes are unchanged" "$rc $([ "$g" = "$b" ] && echo unchanged || echo changed)" "0 unchanged"
+  mkdir -p "$d/ew" "$d/ewa"
+  fx calwal "$d/ew.db" "$d/ew" "$d/ewa"
+  { wl e 7539406e6f7768657265 0 57616c - - 7 8 - - - 0 - - - - 0 0 . .
+    echo "end 1 0"; } > "$d/e7w.want"
+  "$T" calendar-rows "$d/ew/calendar.db" > "$d/e7w.out" 2>/dev/null; rc=$?
+  cmp -s "$d/e7w.out" "$d/e7w.want" && ok "E7 an event only in the copied -wal is printed, then end 1 0" ||
+    no "E7 an event only in the copied -wal is printed, then end 1 0 (exit $rc, got '$(tr '\t\n' '>/' < "$d/e7w.out")')"
+  "$T" calendar-rows "$d/ewa/calendar.db" > "$d/e7a.out" 2>/dev/null; rc=$?
+  eq "E7 control: the db copied alone prints end 0 0 alone" "$rc $(tr '\n' '/' < "$d/e7a.out")" "0 end 0 0/"
+
+  wl e 7537406e6f7768657265 0 4669727374 - - 5 6 - - - 0 - - - - 0 0 . . > "$d/e8.want"
+  "$T" calendar-rows "$d/e8.db" > "$d/e8.out" 2> "$d/e8.err"; rc=$?
+  cmp -s "$d/e8.out" "$d/e8.want" && ok "E8 a step error after the first event: that event's line and no end line" ||
+    no "E8 a step error after the first event: that event's line and no end line (exit $rc, got '$(tr '\t\n' '>/' < "$d/e8.out")')"
+  case "$rc $(wc -l < "$d/e8.err" | tr -d ' ') $(head -c 15 "$d/e8.err")" in
+    "6 1 calendar-rows: ") ok "E8 exits 6 with one stderr line 'calendar-rows: <error>'" ;;
+    *) no "E8 exits 6 with one stderr line 'calendar-rows: <error>' (exit $rc, got '$(tr '\n' '/' < "$d/e8.err")')" ;;
+  esac
 }
 
 # scrub_case <tool> <dir> <delete|wal>
@@ -525,6 +1062,22 @@ PY
     "Q5 R1 calllog-rows no end line|printf(\"end %llu\\n\", rows);|(void)rows;"
     "Q6 R5 calllog-rows prepare failure prints end 0|fprintf(stderr, \"calllog-rows: %s\\n\", sqlite3_errmsg(db)); /* calllog-rows prepare */|printf(\"end 0\\n\"); fprintf(stderr, \"calllog-rows: %s\\n\", sqlite3_errmsg(db));"
     "Q7 R7 calllog-rows writes PRAGMA user_version=1 after the open|if (sqlite3_prepare_v2(db, \"SELECT number, date|sqlite3_exec(db, \"PRAGMA user_version=1;\", NULL, NULL, NULL); if (sqlite3_prepare_v2(db, \"SELECT number, date"
+    "N1 S2 sms-rows addr tokens not sorted|if (addrs->n > 1) qsort(addrs->v, addrs->n, sizeof(*addrs->v), tok_cmp); /* sms-rows addr sort */|(void)tok_cmp;"
+    "N2 S3 sms-rows text parts in _id order only|ORDER BY seq, _id;|ORDER BY _id;"
+    "N3 S3 sms-rows smil part counted as media|ct NOT IN ('text/plain', 'application/smil')|ct NOT IN ('text/plain')"
+    "N4 S9 sms-rows end printed after a step error|fprintf(stderr, \"sms-rows: %s\\n\", err); /* sms-rows error */|printf(\"end %llu\\n\", rows); fprintf(stderr, \"sms-rows: %s\\n\", err);"
+    "N5 S1 sms-rows address printed raw, not hex|put_hex_field(s, 1); /* sms address */|fputs(sqlite3_column_text(s, 1) ? (const char *)sqlite3_column_text(s, 1) : \"\", stdout);"
+    "N6 S1 sms-rows NULL m_id printed as x|put_hex_field(p, 1); /* pdu m_id */|if (sqlite3_column_type(p, 1) == SQLITE_NULL) fputs(\"x\", stdout); else put_hex_field(p, 1);"
+    "K1 P1 contacts-rows prints synced rows|\"FROM raw_contacts r WHERE \" NW_LOCAL \" ORDER BY r._id;\"|\"FROM raw_contacts r WHERE 1 OR \" NW_LOCAL \" ORDER BY r._id;\""
+    "K2 P3 contacts-rows counts the private row in rows|\"(SELECT COUNT(*) FROM data d WHERE d.raw_contact_id = r._id AND NOT \" NW_IS_ID \"), \"|\"(SELECT COUNT(*) FROM data d WHERE d.raw_contact_id = r._id), \""
+    "K3 P2 contacts-rows reads two id rows as the first|if (ids == 1)|if (ids >= 1)"
+    "K4 P4 contacts-rows decides local by account_name NULL|a.account_type IS NULL)\"|a.account_name IS NULL)\""
+    "K5 P1 contacts-rows end without the synced count|printf(\"end %llu %lld\\n\", rows, synced);|printf(\"end %llu\\n\", rows); (void)synced;"
+    "L1 E1 calendar-rows prints synced events|WHERE \" CAL_LOCAL \" ORDER BY e._id;\"|ORDER BY e._id;\""
+    "L2 E2 calendar-rows reminders not sorted|if (rl.n > 1) qsort(rl.v, rl.n, sizeof(*rl.v), cmp_bytes);|(void)cmp_bytes;"
+    "L3 E2 calendar-rows attendees sorted by name only|static int cmp_bytes(const void *a, const void *b) {|static int cmp_name(const void *a, const void *b) { const char *x = strchr(*(char *const *)a, ':') + 1, *y = strchr(*(char *const *)b, ':') + 1; size_t lx = strcspn(x, \":\"), ly = strcspn(y, \":\"); int r = strncmp(x, y, lx < ly ? lx : ly); return r ? r : (lx > ly) - (lx < ly); } static int cmp_bytes(const void *a, const void *b) {|qsort(al.v, al.n, sizeof(*al.v), cmp_bytes);|qsort(al.v, al.n, sizeof(*al.v), cmp_name);"
+    "L4 E4 calendar-rows LOCAL matched case-insensitively|#define CAL_LOCAL \"c.account_type = 'LOCAL' COLLATE BINARY\"|#define CAL_LOCAL \"c.account_type = 'LOCAL' COLLATE NOCASE\""
+    "L5 E8 calendar-rows end printed after a step error|fprintf(stderr, \"calendar-rows: %s\\n\", sqlite3_errmsg(db)); /* calendar-rows events step */|printf(\"end %llu 0\\n\", rows); fprintf(stderr, \"calendar-rows: %s\\n\", sqlite3_errmsg(db));"
     "telscrub aborts on the first failed DELETE|if (exec_fmt(db, argv[i], \"DELETE FROM \\\"%s\\\";\", argv[i]) == 0) cleared++;|if (exec_fmt(db, argv[i], \"DELETE FROM \\\"%s\\\";\", argv[i]) != 0) { sqlite3_close(db); return 6; } else cleared++;"
   )
   CONVICTED=0; MFAIL=0
@@ -536,9 +1089,10 @@ PY
     if ! build "$W/mut.c" "$W/mut"; then no "mutant '$name' does not compile"; MFAIL=$((MFAIL+1)); continue; fi
     b0=$FAIL
     run_suite "$W/mut" >"$W/mut.log" 2>&1
-    # A mutant named `Qn Rm ...` is convicted only by a FAIL line of case Rm, never by an unrelated failure.
+    # A mutant named `Qn Rm ...` (calllog-rows), `Nn Sm ...` (sms-rows), `Kn Pm ...` (contacts-rows) or `Ln Em ...`
+    # (calendar-rows) is convicted only by a FAIL line of case Rm, Sm, Pm or Em, never by an unrelated failure.
     case_id=""
-    if [[ "$name" =~ ^Q[0-9]+\ (R[0-9]+)\  ]]; then case_id="${BASH_REMATCH[1]}"; fi
+    if [[ "$name" =~ ^[QNKL][0-9]+\ ([RSPE][0-9]+)\  ]]; then case_id="${BASH_REMATCH[1]}"; fi
     if [ "$FAIL" -gt "$b0" ] && { [ -z "$case_id" ] || grep -q "^  FAIL  $case_id " "$W/mut.log"; }; then
       echo "  convicted: $name"; CONVICTED=$((CONVICTED+1))
     elif [ "$FAIL" -gt "$b0" ]; then echo "  NOT CONVICTED BY $case_id: $name"; MFAIL=$((MFAIL+1))

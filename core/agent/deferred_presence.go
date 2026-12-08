@@ -56,7 +56,7 @@ func deferredPresenceFile(profile, pass string) string {
 }
 
 // deferredPresenceScopes are the suffixes one sign-in restores; settleSignInPresence settles each one's file.
-var deferredPresenceScopes = []string{"", "#de", "#media", "#apps", "#sys", "#keys"}
+var deferredPresenceScopes = []string{"", "#de", "#media", "#apps", "#sys", "#keys", "#drm"}
 
 // deferredPresencePaths is the pending file of every scope of profile, in deferredPresenceScopes's order.
 func deferredPresencePaths(stateDir, profile, pass string) []string {

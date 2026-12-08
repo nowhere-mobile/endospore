@@ -40,6 +40,7 @@ The same applies to `AGENTS.md`: it documents *some* of these patches and omits 
 | `carrierconfig2-sms-to-mms.sh` | Endospore · auto | CarrierConfig2.apk (`/system_ext/priv-app`) | system_ext | logcat `CarrierServiceImpl: nowhere: sms-to-mms thresholds (NWP-20261130-15): parts set 7, length set 1071` at each carrier-config load; `dumpsys carrier_config` shows `smsToMmsTextThreshold = 7` and `smsToMmsTextLengthThreshold = 1071`; grep the APK's `classes*.dex` for `nowhere: sms-to-mms thresholds (NWP-20261130-15)`, with the control `missing CSettingsDir`. BUILT (`NWP-20261130-15`), not yet on a device. Pinned by `test-carrierconfig2-sms-to-mms.sh` |
 | `keyguard-roaming-noocclude.sh` | Both · auto EN / auto DIA (`apply-patches.sh`) | services.jar (`ActivityRecord`, `ActivityTaskManagerService`) | system | since `NWP-20261013-08` (PATCH_VERSION; refuses an older copy, exit 3): services.jar's `classes*.dex` holds `nowhere: in-call lock exemption on (NWP-20261013-08)` with the control `Duplicate startWrite call?`; device: logcat `ActivityTaskManager: nowhere: in-call lock exemption on (NWP-20261013-08)` when a call rings, `... off ...` when it ends, and `mKeyguardOccluded=false` under a roamed warm lock with no call |
 | `systemui-no-restart-doze.sh` | Both · auto EN / auto DIA (`apply-patches.sh`) | SystemUI.apk (`/system_ext`) | system_ext | logcat `RestartDozeListener: Nowhere: NOT restarting sleep state`. Pinned by `test-framework-patch-anchors.sh` |
+| `systemui-gate-shade-pull.sh` | Both · auto EN / auto DIA (`apply-patches.sh`) | SystemUI.apk (`/system_ext`) | system_ext | logcat `PhoneStatusBarViewController: Nowhere: gate shade pull sent (NWP-20261206-30)` on a pull from the status bar at the gate, then the chooser's `gate shade pull received (NWP-20261206-30)`. Pinned by `test-framework-patch-anchors.sh` |
 | `settings-fallbackhome-resume.sh` | Endospore · auto | Settings.apk | system * | strings `Resuming` / `Finishing booting` in the built Settings.apk |
 | `gos-chooser-grant.sh` | Endospore · auto | services.jar (full `m`) | system | logcat `gos apply user=<N>: <n> applied` — absence tell: `gos apply: ALL <n> writes failed`. Build log: `[gos-chooser-grant] mask 0x1ffffc2 ⊆ live flag indices (<count> constants)` |
 | `vpn-lockdown-on-first-connect.sh` | Endospore · auto | services.jar (full `m`; `VpnManagerService` + `Vpn`) | system | logcat `Nowhere: VPN block armed at the first connection for user <N>` when a tunnel first comes up; `always_on_vpn_lockdown` reads 0 after the permission tap and 1 after the first connection — absence tell: 1 straight after the tap |
@@ -470,6 +471,32 @@ An image built before this revision, or from a tree that carried only the old gu
 ⚠ `system_ext` reflash, not `system`.
 ⚠ Method lessons attached to this slice in worklog: n=1 cannot close an intermittent bug; polled `screencap` at ~550 ms **misses** the event — record with `screenrecord` and tile the frames.
 ⚠ Do **not** re-tune the chooser's boot-wake intervals. The same trace showed the watcher polled on the **main looper** and took 3.77 s to answer a 100 ms poll, because at boot the main thread is building the gate — the intervals were never the limit. It now has its own HandlerThread, and the code comment says so in as many words.
+
+---
+
+### systemui-gate-shade-pull.sh
+
+**Patches** `frameworks/base/packages/SystemUI/src/com/android/systemui/statusbar/phone/PhoneStatusBarViewController.kt`, the legacy `PhoneStatusBarViewTouchHandler`: a helper `nowhereGatePull(event)` with two fields after `private val cachedEvents = mutableListOf<MotionEvent>()`, and a call to it as the first line of `onTouchEvent`'s `if (!centralSurfaces.commandQueuePanelsEnabled) {` branch.
+
+**Why it exists.** The gate (user 0) disables the system shade with `StatusBarManager.DISABLE_EXPAND`, by design (its own shade, NWP-20261224-07), and SystemUI then drops every touch on the status bar in that branch (`return false`). The status bar's window takes every touch in its strip, so a pull from the very top of the screen, where an Android user starts one, never reached the gate (Chester on lynx `2026120604`, 2026-12-06: *"android users will be used to swiping from the top of the screen - is there anyway for something similar to that to work?"*).
+
+**Why it has to be a framework patch.** The touch is SystemUI's: it never reaches an app, and an app cannot put a touchable window over the status bar.
+
+**What it changes.** In that branch, and only while the current user is 0, the status bar keeps the gesture (returns true) and on a downward move past the touch slop sends ONE explicit broadcast per pull: action `com.nowhere.chooser.action.GATE_SHADE_PULL`, package `com.nowhere.chooser`, user 0, logging `Nowhere: gate shade pull sent (NWP-20261206-30)` (or `... not sent: <exception class>`). The chooser's `GateShadePullReceiver` is exported only behind `android.permission.STATUS_BAR_SERVICE` (signature), acts only in user 0, and calls `ChooserActivity.onGateShadePull`, which opens the shade through `openGateShade` when `GateShade.pullOpens` holds (the foreground gate, its own screen, the shade closed); `openGateShade` keeps its form-lock guard. The shade slides open; it does not follow the finger from the status bar. The system shade stays disabled, and in any other user nothing changes.
+
+**Lands in** SystemUI, an APK in `/system_ext` → **system_ext** reflash (the chooser half is in `/system`, so a test flash needs both).
+
+**Scope and who applies it.** Both editions: `build-device.sh` `GOS_MANDATED_PATCHES` (Endospore) and `apply-patches.sh` (Diaspore). Anchors read on GrapheneOS `2026110200`; the LineageOS class is AOSP's, not yet run there.
+
+**Which handler.** The legacy `PhoneStatusBarViewTouchHandler` runs while `status_bar_event_forwarding_modernization` and `scene_container` are off; both are ENABLED only in the tree's `trunk_staging` release config (`build/release/aconfig/trunk_staging/com.android.systemui/`), not the release config device builds use (read 2026-12-06). A tree that turns both on routes the status bar elsewhere: the patch still applies, but a pull then logs nothing.
+
+**Idempotency.** It greps for `NWP-20261206-30` and exits 0 on a hit. Each anchor must occur exactly once, else it exits non-zero and changes nothing; the pristine file is copied to `<file>.diaspore-orig` only after both anchors are found.
+
+**If it is not applied.** Quiet degradation: a pull from the status bar at the gate does nothing, as before; a drag starting just under the status bar still opens the shade (NWP-20261206-28), and so does a tap on the handle.
+
+**Verifying.** Artifact: `SystemUI.apk` holds `Nowhere: gate shade pull sent (NWP-20261206-30)` with the stock `top edge touch ignored` as control (`patch-markers.tsv`). Device: at the gate, a pull from the status bar logs `PhoneStatusBarViewController: Nowhere: gate shade pull sent (NWP-20261206-30)` and `NowhereChooser: gate shade pull received (NWP-20261206-30)`, and the shade opens.
+
+**Work ID:** NWP-20261206-30.
 
 ---
 

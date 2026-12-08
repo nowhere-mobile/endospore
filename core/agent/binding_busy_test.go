@@ -80,10 +80,11 @@ func TestBindingReadsAnswerWhileSessionMuIsHeld(t *testing.T) {
 	bindingBusyFixture(t)
 	t.Setenv("GATEWAY_URL", "") // no store, so GET-TELPUB answers from its own handler (TestOwnerModeVerbsServeTheGate)
 	t.Setenv("S3_ENDPOINT", "")
+	t.Setenv("NOWHERE_CALL_RELAY", "") // NWP-20261220-21: the flag off, so GET-BINDINGS ends with RELAY-FLAG OFF
 	sessionMu.Lock()
 	defer sessionMu.Unlock()
 	for _, c := range []struct{ req, want string }{
-		{"GET-BINDINGS\n", "OK\n3|" + iccidX + "|" + b64s("L") + "|open|1"},
+		{"GET-BINDINGS\n", "OK\n3|" + iccidX + "|" + b64s("L") + "|open|1\nRELAY-FLAG OFF"},
 		{"TEL-OWNER\ncarol\npw-carol\n", "YES"},
 		{"TEL-OWNER\nstranger\npw\n", "NO"},
 		{"TEL-OWNED-ICCIDS\ncarol\npw-carol\n", "OK\n" + iccidX},

@@ -55,7 +55,12 @@
 #
 # stop_mediad is extracted BY ANCHOR and run with setprop/getprop/sleep stubbed and /proc/mounts rewritten to a
 # fixture file, a path that does not exist, or an empty file. Every case runs under each of bash, sh, dash and mksh found
-# (mksh reads a non-number in `[ x -lt N ]` as 0, silently, where bash and dash error).
+# (mksh reads a non-number in `[ x -lt N ]` as 0, silently, where bash and dash error), each binary once: a sh that
+# resolves to bash is left out, as it would run the same cases under the same interpreter again.
+#
+# NWP-20261220-09: the shell list, extraction by name, the print shim and the mutant runner come from the shared roamd
+# harness, roamd-harness-lib.sh. MUTJOBS=<n> judges n mutants at once (default 1); the verdicts print in list order.
+# --mutate also convicts three mutants of the harness itself (HM1-HM3), each by a check the real harness passes.
 #
 #   bash test-stop-mediad-verify.sh            # the cases
 #   bash test-stop-mediad-verify.sh --mutate   # ... plus mutations that must each CONVICT the suite, per shell
@@ -70,29 +75,45 @@ SUT="${SUT:-$(dirname "$0")/nowhere_roamd.sh}"
 W=$(mktemp -d) || exit 2
 trap 'command chmod -R u+rwx "$W" 2>/dev/null; command rm -rf "$W"' EXIT
 
-SHELLS=""
-for s in bash sh dash mksh; do command -v "$s" >/dev/null 2>&1 && SHELLS="$SHELLS $s"; done
-[ -n "$SHELLS" ] || { echo "no shell found" >&2; exit 2; }
+# The shared roamd harness (NWP-20261220-09): the shell list, extraction by name, the print shim and the mutant runner.
+# RH_LIB names another copy of it, which the HM checks of --mutate use to run this suite over a broken harness.
+RH_LIB="${RH_LIB:-$(dirname "$0")/roamd-harness-lib.sh}"
+[ -f "$RH_LIB" ] || { echo "no such harness: $RH_LIB" >&2; exit 2; }
+# shellcheck source=/dev/null
+. "$RH_LIB"
 
-# The function runs from its `stop_mediad() {` line to the first column-0 `}` after it.
-extract() { awk 'index($0,"stop_mediad() {")==1{on=1} on{print} on&&/^}$/{exit}' "$1"; }
+# Each shell once, by its resolved path: on a runner whose sh is bash, the cases run once under that binary.
+SHELLS=$(rh_shells) || { echo "no shell found" >&2; exit 2; }
 
 # The same shim as test-log-name-scrub.sh's PRINT_SHIM: bash and dash have no `print`; mksh (the device's sh) does.
-PRINT_SHIM='print() { local nl=1; while [ $# -gt 0 ]; do case "$1" in -rn|-nr) nl=0; shift ;; -r) shift ;; --) shift; break ;; *) break ;; esac; done; if [ "$nl" = 1 ]; then printf "%s\n" "$*"; else printf "%s" "$*"; fi; }'
+PRINT_SHIM=$(rh_print_shim)
+
+# load <script> -- stop_mediad, qn and the LOG_SCRUB_SED= line, each by name, ONCE per script, not once per shell.
+# suite() checks what was found under each shell, as it did when it extracted them itself.
+L_SRC=""; L_FN=""; L_QN=""; L_SCRUB=""
+load() {
+  local t0=${EPOCHREALTIME/./}
+  L_SRC=$1
+  L_FN=$(rh_fn "$1" stop_mediad 2>/dev/null)
+  L_QN=$(rh_qn "$1" 2>/dev/null)
+  L_SCRUB=$(rh_scrub_sed "$1" 2>/dev/null)
+  rh_time extract "$1" all "$t0"
+}
 
 # suite <script> <quiet|""> <shell>
 suite() {
-  local f="$1" quiet="${2:-}" sh="$3" p=0 x=0 fn QN SCRUB L S want R
+  local f="$1" quiet="${2:-}" sh="$3" p=0 x=0 fn QN SCRUB L S want R t0=${EPOCHREALTIME/./}
   ok(){ p=$((p+1)); [ -n "$quiet" ] || printf '  ok    [%s] %s\n' "$sh" "$1"; }
   no(){ x=$((x+1)); [ -n "$quiet" ] || printf '  FAIL  [%s] %s\n' "$sh" "$1"; }
 
-  fn=$(extract "$f")
+  [ "$L_SRC" = "$f" ] || load "$f"
+  fn=$L_FN
   case "$fn" in *'ctl.start nowhere_mediad'*'media mounts clear'*) ;; *) no "EXTRACTION FAILED -- stop_mediad moved in $f"; return 2 ;; esac
   "$sh" -n <<<"$fn" 2>/dev/null || { no "THE FUNCTION DOES NOT PARSE under $sh in $f"; return 2; }
 
-  QN=$(awk 'index($0,"qn() {")==1{on=1} on{print} on&&$0=="}"{exit}' "$f")
+  QN=$L_QN
   case "$QN" in *sed*) ;; *) no "EXTRACTION FAILED -- qn in $f"; return 2 ;; esac
-  SCRUB=$(grep -m1 '^LOG_SCRUB_SED=' "$f")
+  SCRUB=$L_SCRUB
   [ -n "$SCRUB" ] || { no "EXTRACTION FAILED -- LOG_SCRUB_SED in $f"; return 2; }
   eval "$SCRUB"
 
@@ -209,6 +230,7 @@ STUBS
   # _ticks <field 4 of a _runx line> <max>: true when the call slept at most <max> ticks (a non-number is false)
   _ticks() { case "$1" in ''|*[!0-9]*) return 1 ;; esac; [ "$1" -le "$2" ]; }
 
+  rh_time setup "$f" "$sh" "$t0"
   [ "$(_run '/dev/block/dm-48 /data ext4 rw 0 0')" = "1|clear|GONE" ] \
     && ok "a readable table, no media mount: one attempt, media mounts clear" || no "a clean table was not one attempt + clear"
   [ "$(_run 'nowheremedia /data/user/10/com.x/files fuse.nowheremedia rw 0 0')" = "2|survive1|GONE" ] \
@@ -350,68 +372,114 @@ EOF_F
     ok "S18 a loaded phone and a dead mediad: each attempt ends on a 2000 ms clock grace, ERR 96"
   else no "S18 a loaded phone: the grace read getprop at $g1 ms and $g2 ms after the kicks, want 2000-2400 (or no ERR 96)"; fi
   command rm -rf "$d18"
+  rh_time cases "$f" "$sh" "$t0"
   [ -n "$quiet" ] || printf '  -- %d ok, %d failed\n' "$p" "$x"
   [ "$x" -eq 0 ] && return 0 || return 1
 }
 
 echo "== $SUT (shells:$SHELLS)"
 rc=0
+load "$SUT"
 for sh in $SHELLS; do suite "$SUT" "" "$sh" || rc=1; done
 [ "$rc" -eq 0 ] || { echo "FAILED"; exit 1; }
 [ "$MUTATE" = yes ] || exit 0
 
 command -v perl >/dev/null 2>&1 || { echo "FAIL: --mutate needs perl, and there is none -- refusing to report" >&2; exit 1; }
 echo "== mutations (each must be CONVICTED under each shell's own line)"
-mut() { # mut <label> <perl-expr>
-  local m rc sh bad=0; m=$(mktemp -p "$W")
-  if ! perl -0pe "$2" "$SUT" > "$m"; then echo "  ERROR     $1 -- perl failed on the mutation"; command rm -f "$m"; return 1; fi
-  if [ ! -s "$m" ]; then echo "  ERROR     $1 -- the mutant is empty"; command rm -f "$m"; return 1; fi
-  if cmp -s "$SUT" "$m"; then echo "  INERT     $1 -- the mutation changed nothing"; command rm -f "$m"; return 1; fi
+# The verdict lines are the ones this suite always printed; the shared runner judges MUTJOBS mutants at once (default
+# 1), each in its own directory under $W, and prints the verdicts in the order below.
+stop_say() { # stop_say <what> <kind> <label> -- a mutation that cannot be judged
+  case "$2:$1" in
+    mut:error-cmd)   echo "  ERROR     $3 -- perl failed on the mutation" ;;
+    mut:error-empty) echo "  ERROR     $3 -- the mutant is empty" ;;
+    mut:inert)       echo "  INERT     $3 -- the mutation changed nothing" ;;
+    ctl:error-cmd)   echo "  ERROR     $3 -- perl failed" ;;
+    ctl:error-empty) echo "  ERROR     $3 -- the control is empty" ;;
+    *)               echo "  INERT     $3 -- the control changed nothing" ;;
+  esac
+}
+stop_judge() { # stop_judge <mut|ctl> <label> <copy> -- the cases under each shell in turn, quiet
+  local rc sh bad=0
   for sh in $SHELLS; do
-    suite "$m" quiet "$sh"; rc=$?
+    suite "$3" quiet "$sh"; rc=$?
+    if [ "$1" = ctl ]; then
+      if [ "$rc" = 0 ]; then echo "  survived  $2 [$sh] (the control, as it must)"; else echo "  KILLED    $2 [$sh] -- the control failed the suite (rc=$rc)"; bad=1; fi
+      continue
+    fi
     case "$rc" in
-      1) echo "  convicted $1 [$sh]" ;;
-      0) echo "  SURVIVED  $1 [$sh]"; bad=1 ;;
-      *) echo "  BROKEN    $1 [$sh] -- the mutant no longer extracts or parses (rc=$rc)"; bad=1 ;;
+      1) echo "  convicted $2 [$sh]" ;;
+      0) echo "  SURVIVED  $2 [$sh]"; bad=1 ;;
+      *) echo "  BROKEN    $2 [$sh] -- the mutant no longer extracts or parses (rc=$rc)"; bad=1 ;;
     esac
   done
-  command rm -f "$m"
   return $bad
 }
-fails=0
-mut "S1 the old grep | wc -l count restored" 's/(stop_mediad\(\) \{\n(?:.*\n)*?    )_mt=\$\(cat [^\n]*\n    if [^\n]*then\n/$1_mt=""; _mtrc=0\n    if true; then\n/' || fails=$((fails+1))
-mut "S2 UNREAD breaks the loop"             's/(could not read the mount table \$\(date\)" >> "\$LOG"\n)/$1      break\n/' || fails=$((fails+1))
-mut "S3 an empty read counted as readable"  's/(stop_mediad\(\) \{\n(?:.*\n)*?    if \[ "\$_mtrc" -eq 0 \]) && \[ -n "\$_mt" \]; then/$1; then/' || fails=$((fails+1))
-mut "S4 the unreadable verdict says clear"  's/(stop_mediad\(\) \{\n(?:.*\n)*?  )if \[ "\$_unread" -eq 1 \]; then/$1if false; then/' || fails=$((fails+1))
-mut "S6 stop_mediad's survivor line bare" 's/print -r -- "\[roamd\]   still mounted: \$\(qn "\$mnt"\)"/echo "[roamd]   still mounted: \$mnt"/' || fails=$((fails+1))
+RH_SRC=$SUT; RH_JUDGE=stop_judge; RH_SAY=stop_say
+mut() { rh_mut "$1" perl -0pe "$2"; } # mut <label> <perl-expr>
+mut "S1 the old grep | wc -l count restored" 's/(stop_mediad\(\) \{\n(?:.*\n)*?    )_mt=\$\(cat [^\n]*\n    if [^\n]*then\n/$1_mt=""; _mtrc=0\n    if true; then\n/'
+mut "S2 UNREAD breaks the loop"             's/(could not read the mount table \$\(date\)" >> "\$LOG"\n)/$1      break\n/'
+mut "S3 an empty read counted as readable"  's/(stop_mediad\(\) \{\n(?:.*\n)*?    if \[ "\$_mtrc" -eq 0 \]) && \[ -n "\$_mt" \]; then/$1; then/'
+mut "S4 the unreadable verdict says clear"  's/(stop_mediad\(\) \{\n(?:.*\n)*?  )if \[ "\$_unread" -eq 1 \]; then/$1if false; then/'
+mut "S6 stop_mediad's survivor line bare" 's/print -r -- "\[roamd\]   still mounted: \$\(qn "\$mnt"\)"/echo "[roamd]   still mounted: \$mnt"/'
 # NWP-20261113-03: the wait follows the sweep, under a bound scaled by the count and capped inside the stall budget.
-mut "S7 the marker wait not scaled by the count" 's/_bound=\$\(\(50 \+ 5 \* _n\)\)/_bound=50/' || fails=$((fails+1))
-mut "S8 the stopped-oneshot early exit removed" 's/\n *\[ "\$_ce" -ge 2000 \] && \[ "\$\(getprop init\.svc\.nowhere_mediad\)" != "running" \] && break//' || fails=$((fails+1))
-mut "S9 the table read before the wait"         's/(stop_mediad\(\) \{\n(?:.*\n)*?    setprop ctl\.start nowhere_mediad\n)((?:.*\n)*?)(    _mt=\$\(cat \/proc\/mounts 2>>"\$LOG"\); _mtrc=\$\?\n)/$1$3$2/' || fails=$((fails+1))
-mut "S10 the cap raised to 1200 ticks"          's/\[ "\$_bound" -gt 550 \] && _bound=550/[ "\$_bound" -gt 1200 ] && _bound=1200/' || fails=$((fails+1))
-mut "S11 the cap removed"                       's/\n *\[ "\$_bound" -gt 550 \] && _bound=550//' || fails=$((fails+1))
-mut "S12 the table piped through printf"        's/left=\$\(grep (-e [^<]*)<<EOF_MT \| wc -l\n\$_mt\nEOF_MT\n\)/left=\$(printf "%s\\n" "\$_mt" | grep $1| wc -l)/' || fails=$((fails+1))
-mut "S14 the marker write is bare"              's/\( : > "\$STATE\/mediad\.sweep" \); chmod 600/: > "\$STATE\/mediad.sweep"; chmod 600/' || fails=$((fails+1))
+mut "S7 the marker wait not scaled by the count" 's/_bound=\$\(\(50 \+ 5 \* _n\)\)/_bound=50/'
+mut "S8 the stopped-oneshot early exit removed" 's/\n *\[ "\$_ce" -ge 2000 \] && \[ "\$\(getprop init\.svc\.nowhere_mediad\)" != "running" \] && break//'
+mut "S9 the table read before the wait"         's/(stop_mediad\(\) \{\n(?:.*\n)*?    setprop ctl\.start nowhere_mediad\n)((?:.*\n)*?)(    _mt=\$\(cat \/proc\/mounts 2>>"\$LOG"\); _mtrc=\$\?\n)/$1$3$2/'
+mut "S10 the cap raised to 1200 ticks"          's/\[ "\$_bound" -gt 550 \] && _bound=550/[ "\$_bound" -gt 1200 ] && _bound=1200/'
+mut "S11 the cap removed"                       's/\n *\[ "\$_bound" -gt 550 \] && _bound=550//'
+mut "S12 the table piped through printf"        's/left=\$\(grep (-e [^<]*)<<EOF_MT \| wc -l\n\$_mt\nEOF_MT\n\)/left=\$(printf "%s\\n" "\$_mt" | grep $1| wc -l)/'
+mut "S14 the marker write is bare"              's/\( : > "\$STATE\/mediad\.sweep" \); chmod 600/: > "\$STATE\/mediad.sweep"; chmod 600/'
 # NWP-20261210-26: the waits end by the clock, ticks only as a backstop and when the clock cannot be read.
-mut "T1 the marker wait's clock deadline removed (S15)"      's/\n *\[ "\$_ce" -ge "\$_dl" \] && break//' || fails=$((fails+1))
-mut "T2 the waited line back to ticks / 10 (S15)"            's/waited \$\(\(_ce \/ 1000\)\)\.\$\(\(_ce % 1000 \/ 100\)\)s/waited \$((i \/ 10)).\$((i % 10))s/' || fails=$((fails+1))
-mut "T3 the deadline in the wrong unit, _bound x 10 (S1)"    's/_dl=\$\(\(_bound \* 100\)\)/_dl=\$((_bound * 10))/' || fails=$((fails+1))
-mut "T4 the marker wait's tick backstop removed (S16 stuck)" 's/while \[ "\$i" -lt "\$_bound" \]; do/while true; do/' || fails=$((fails+1))
-mut "T5 the 0-stamp sanitising removed (S16 kick0)"          's/; case "\$_c0" in \x27\x27\|0\|\*\[!0-9\]\*\) _c0= ;; esac//g' || fails=$((fails+1))
-mut "T6 the idle wait's clock removed (S15's total)"         's/(_ce=\$\(\(j \* 100\)\)\n *)\[ "\$_ce" -lt 3000 \] && /$1/' || fails=$((fails+1))
-mut "T7 getprop read from the first pass again (S15 grace)"  's/\[ "\$_ce" -ge 2000 \] && (\[ "\$\(getprop)/$1/' || fails=$((fails+1))
-mut "T8 the start grace back on 20 ticks (S18)"              's/\[ "\$_ce" -ge 2000 \] && (\[ "\$\(getprop)/[ "\$i" -ge 20 ] && $1/' || fails=$((fails+1))
+mut "T1 the marker wait's clock deadline removed (S15)"      's/\n *\[ "\$_ce" -ge "\$_dl" \] && break//'
+mut "T2 the waited line back to ticks / 10 (S15)"            's/waited \$\(\(_ce \/ 1000\)\)\.\$\(\(_ce % 1000 \/ 100\)\)s/waited \$((i \/ 10)).\$((i % 10))s/'
+mut "T3 the deadline in the wrong unit, _bound x 10 (S1)"    's/_dl=\$\(\(_bound \* 100\)\)/_dl=\$((_bound * 10))/'
+mut "T4 the marker wait's tick backstop removed (S16 stuck)" 's/while \[ "\$i" -lt "\$_bound" \]; do/while true; do/'
+mut "T5 the 0-stamp sanitising removed (S16 kick0)"          's/; case "\$_c0" in \x27\x27\|0\|\*\[!0-9\]\*\) _c0= ;; esac//g'
+mut "T6 the idle wait's clock removed (S15's total)"         's/(_ce=\$\(\(j \* 100\)\)\n *)\[ "\$_ce" -lt 3000 \] && /$1/'
+mut "T7 getprop read from the first pass again (S15 grace)"  's/\[ "\$_ce" -ge 2000 \] && (\[ "\$\(getprop)/$1/'
+mut "T8 the start grace back on 20 ticks (S18)"              's/\[ "\$_ce" -ge 2000 \] && (\[ "\$\(getprop)/[ "\$i" -ge 20 ] && $1/'
 # The control: a comment's wording changes nothing the cases see, so it must SURVIVE under every shell.
-ctl() { # ctl <label> <perl-expr>
-  local m rc sh bad=0; m=$(mktemp -p "$W")
-  perl -0pe "$2" "$SUT" > "$m" || { echo "  ERROR     $1 -- perl failed"; command rm -f "$m"; return 1; }
-  if cmp -s "$SUT" "$m"; then echo "  INERT     $1 -- the control changed nothing"; command rm -f "$m"; return 1; fi
-  for sh in $SHELLS; do
-    suite "$m" quiet "$sh"; rc=$?
-    if [ "$rc" = 0 ]; then echo "  survived  $1 [$sh] (the control, as it must)"; else echo "  KILLED    $1 [$sh] -- the control failed the suite (rc=$rc)"; bad=1; fi
-  done
-  command rm -f "$m"
-  return $bad
+ctl() { rh_ctl "$1" perl -0pe "$2"; } # ctl <label> <perl-expr>
+ctl "C1 a comment's wording" 's/a tick count is not a time/a tick count was never a time/'
+rh_flush; fails=$?
+
+# NWP-20261220-09: the harness's own mutants. Each HM mutant of the harness must FAIL a check that the real harness
+# passes. HM1 and HM3 run no case; HM2 runs the plain cases once each way; none runs a mutation pass.
+echo "== the harness's mutants (each must be CONVICTED by its check)"
+HM_DIR=$(mktemp -d -p "$W")
+# The probe: the real runner over three probe judges, two at once; with RH_PROBE_NOVERDICT=1 the second judge exits
+# before it leaves a verdict. The run must print P2 as BROKEN, between the two others, and fail.
+probe_judge() { [ "${RH_PROBE_NOVERDICT:-}" = 1 ] && [ "$2" = P2 ] && exit 3; echo "  convicted $2"; return 0; }
+hm_probe() { # hm_probe <harness>
+  local out rc
+  out=$(. "$1"; W=$(mktemp -d -p "$HM_DIR") || exit 2
+        RH_JUDGE=probe_judge; MUTJOBS=2; RH_PROBE_NOVERDICT=1
+        rh_mut P1 perl -0pe 's/\A/# probe 1\n/'; rh_mut P2 perl -0pe 's/\A/# probe 2\n/'; rh_mut P3 perl -0pe 's/\A/# probe 3\n/'
+        rh_flush); rc=$?
+  [ "$rc" = 1 ] && [ "$out" = "$(printf '  convicted P1\n  BROKEN    P2 -- the judge left no verdict\n  convicted P3')" ]
 }
-ctl "C1 a comment's wording" 's/a tick count is not a time/a tick count was never a time/' || fails=$((fails+1))
+# The plain cases with bash, sh, dash and mksh all one bash binary: each case line must carry the [bash] tag only.
+hm_shells() { # hm_shells <harness>
+  local out d b n t
+  d=$(mktemp -d -p "$HM_DIR"); b=$(command -v bash)
+  for t in bash sh dash mksh; do ln -s "$b" "$d/$t"; done
+  out=$(PATH="$d:$PATH" RH_LIB="$1" bash "$0" "$SUT" 2>/dev/null) || return 1
+  n=$(printf '%s\n' "$out" | grep -cE '^  (ok|FAIL)  +\[')
+  t=$(printf '%s\n' "$out" | grep -cE '^  (ok|FAIL)  +\[bash\] ')
+  [ "$n" -gt 0 ] && [ "$n" = "$t" ]
+}
+# Extraction of a function that is not there must fail, not print an empty block.
+hm_fn() { (. "$1"; ! rh_fn "$SUT" no_such_function_here >/dev/null 2>&1); } # hm_fn <harness>
+hm() { # hm <label> <perl-expr> <check>
+  local m
+  m=$(mktemp -p "$HM_DIR")
+  if ! perl -0pe "$2" "$RH_LIB" > "$m" || [ ! -s "$m" ]; then echo "  ERROR     $1 -- perl failed on the harness"; return 1; fi
+  if cmp -s "$RH_LIB" "$m"; then echo "  INERT     $1 -- the mutation changed nothing"; return 1; fi
+  if ! "$3" "$RH_LIB"; then echo "  BROKEN    $1 -- its check fails on the real harness"; return 1; fi
+  if "$3" "$m"; then echo "  SURVIVED  $1"; return 1; fi
+  echo "  convicted $1"
+}
+hm "HM1 the collector reads a missing verdict as convicted" 's/echo "  BROKEN    \$l -- the judge left no verdict"; echo 1 > "\$q\/printed"/echo "  convicted \$l"; echo 0 > "\$q\/printed"/' hm_probe || fails=$((fails+1))
+hm "HM2 rh_shells without the dedup by resolved path"      's/\n *case "\$seen" in \*" \$r "\*\) [^\n]*//' hm_shells || fails=$((fails+1))
+hm "HM3 rh_fn prints an empty block for a missing name"     's/\|\| \{ echo "rh_fn: no complete [^\n]*return 1; \}/|| return 0/' hm_fn || fails=$((fails+1))
 [ "$fails" -eq 0 ] && echo "== all mutations convicted" || { echo "== $fails mutation(s) not convicted"; exit 1; }

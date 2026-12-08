@@ -16,6 +16,12 @@
 # user-0 / roaming-user / no-user arms of the reap verdict, the guard, and the installer filter. Since NWP-20261129-11
 # (decided 2026-11-05, h59 #12) it also pins the mixed case: a package installed for user 0 or the roaming user AND
 # for another user is uninstalled --user 0 and --user <ruid> only, so that the other user's copy and data stay.
+# Since NWP-20261218-07 (decided 2026-11-24, "a departing profile's app code is removed at its sign-out ...") it pins
+# the per-boot memory -- a record installed for no user whose USER_ALL call ran this boot (rc 0 or not) makes no pm
+# call again this boot, keyed on its name only, in $STATE (the tmpfs): a record pm refused, and a record removed with
+# rc 0 and re-created by a later session (an archived placeholder PackageManager keeps across removeUser), at its old
+# codePath or a new one; a reboot tries it once more; a record of that name installed for user 0 is still reaped -- and
+# the log: one count line per run, no package name in it for any outcome.
 #
 # The function is extracted from nowhere_roamd.sh BY ANCHOR, never copied, and the extraction is asserted (exit 2 if
 # it is empty or truncated), so a stale copy cannot keep passing after the real code moves. pm, dumpsys and timeout
@@ -65,13 +71,16 @@ SHELLS="${SHELLS# }"
 # --- the stubs, POSIX only (they run under dash) ----------------------------------------------------------------
 # pm: `list packages -a -i` answers $D/pmlist; `uninstall <pkg>` and `uninstall --user <n> <pkg>` append exactly that
 # line to $D/calls (roamd sends pm's stdout to /dev/null, so the record goes to a file) and read their stdin to the
-# end, as a call with no </dev/null would eat the rest of the function's package list. dumpsys: `package <pkg>` answers $D/dumpsys/<pkg> with
+# end, as a call with no </dev/null would eat the rest of the function's package list. An uninstall of a package
+# named on a line of $D/fail returns 1 (pm refused it), any other returns 0. dumpsys: `package <pkg>` answers $D/dumpsys/<pkg> with
 # `/` mapped to `_`; absent -> nothing. timeout: drops `-k 5 30`. Any other argv is recorded in $D/unexpected.
 STUBS=$(cat <<'EOS'
 pm() {
   if [ "$*" = "list packages -a -i" ]; then cat "$D/pmlist"
   elif [ "$1" = uninstall ] && [ $# = 2 ]; then cat >/dev/null; echo "uninstall $2" >> "$D/calls"
+    if grep -qxF -- "$2" "$D/fail" 2>/dev/null; then return 1; fi
   elif [ "$1" = uninstall ] && [ "$2" = --user ] && [ $# = 4 ]; then cat >/dev/null; echo "uninstall --user $3 $4" >> "$D/calls"
+    if grep -qxF -- "$4" "$D/fail" 2>/dev/null; then return 1; fi
   else echo "pm $*" >> "$D/unexpected"; return 1
   fi
 }
@@ -99,6 +108,7 @@ fx_dump() {  # <pkg> <codePath> [N:true|N:false ...]
 fx_manifest() { printf '%s\tv1\tabc123\n' "$1" >> "$D/manifest.tsv"; }
 fx_apps_list() { printf '%s\n' "$1" >> "$D/$KEEPDIR/nowhere-apps.list"; }
 fx_appkeep() { printf '%s\t1\t2026-10-11\n' "$1" >> "$D/$KEEPDIR/nowhere-appkeep"; }
+fx_fail() { printf '%s\n' "$1" >> "$D/fail"; }   # pm refuses every uninstall of <pkg>
 dapp() { printf '/data/app/~~x/%s-y' "$1"; }
 # reapable <pkg> [users...] -- a chooser-installed /data/app package; with no user args, installed for user 0.
 reapable() { local p="$1"; shift; fx_pm "$p" com.nowhere.chooser; fx_dump "$p" "$(dapp "$p")" "${@:-0:true}"; }
@@ -106,21 +116,26 @@ reapable() { local p="$1"; shift; fx_pm "$p" com.nowhere.chooser; fx_dump "$p" "
 RUID=11
 CTRL=com.example.leak   # a user-0 leftover every case carries, so "nothing uninstalled" can never pass vacuously
 
-# run <shell> <fn-file>: run the function once in a fresh process. Sets OUTRC, CALLS, LOGTXT, UNEXP.
+# run <shell> <fn-file>: run the function once in a fresh process. Sets OUTRC, CALLS, LOGTXT, UNEXP. Each run starts
+# with no calls, no log and nothing unexpected; $D/state ($STATE, the per-boot tmpfs) is kept, so a second run is a
+# second sign-in of the same boot. `reboot` empties it.
+reboot() { command rm -rf "$D/state"; mkdir "$D/state"; }
 run() {
   local sh="$1" fn="$2"
-  { printf 'D=%s\nLOG=$D/log\nUSERDIR=$D/user\n' "'$D'"
+  command rm -f "$D/calls" "$D/log" "$D/unexpected"
+  { printf 'D=%s\nLOG=$D/log\nUSERDIR=$D/user\nSTATE=$D/state\n' "'$D'"
     printf '%s\n' "$STUBS"
     cat "$fn"
     printf 'reap_orphan_provisioned "$D/manifest.tsv" %s\n' "$RUID"
   } > "$D/run.sh"
   "$sh" "$D/run.sh" > "$D/out" 2>&1; OUTRC=$?
   CALLS=$(cat "$D/calls" 2>/dev/null); LOGTXT=$(cat "$D/log" 2>/dev/null); UNEXP=$(cat "$D/unexpected" 2>/dev/null)
+  return 0
 }
 
 # suite <fn-file> [quiet] -> 0 iff every case behaved under every shell. Own counters, never touches globals.
 suite() {
-  local fn="$1" quiet="${2:-}" p=0 x=0 sh c lbl ctrl D OUTRC CALLS LOGTXT UNEXP gl
+  local fn="$1" quiet="${2:-}" p=0 x=0 pre sh c lbl ctrl D OUTRC CALLS LOGTXT UNEXP gl
   ok(){ p=$((p+1)); [ -n "$quiet" ] || printf '  ok    %s\n' "$1"; }
   no(){ x=$((x+1)); [ -n "$quiet" ] || printf '  FAIL  %s\n' "$1"; }
 
@@ -136,15 +151,22 @@ suite() {
     no "$lbl: calls=[${CALLS//$'\n'/; }] want [${1//$'\n'/; }] rc=$OUTRC unexpected=[$UNEXP] out=[$(tr '\n' ' ' < "$D/out")]"
     return 1
   }
-  # logs <fixed text> / nolog <pkg> -- a log line is (or no log line about <pkg> is) present
-  logs() { has "$1" "$LOGTXT" && return 0; no "$lbl: log lacks [$1]; log=[${LOGTXT//$'\n'/ | }]"; return 1; }
-  nolog() { has " $1 " "$LOGTXT" || return 0; no "$lbl: log names $1 although it must be left alone; log=[${LOGTXT//$'\n'/ | }]"; return 1; }
+  # summary <reaped> <skipped_other> <mixed> <failed> <skipped_tried> -- the run logged exactly ONE line, the count
+  # line, with these counts, and no fixture package name appears anywhere in the log (NWP-20261218-07). Every
+  # fixture name starts with com. and no other log text holds that, so the name check needs no list.
+  summary() {
+    local want="[roamd] reap-orphan-provisioned reaped=$1 skipped_other=$2 mixed=$3 failed=$4 skipped_tried=$5 (NWP-20261218-07) "
+    if [ -n "$LOGTXT" ] && [ "${LOGTXT#*$'\n'}" = "$LOGTXT" ] && [ "${LOGTXT#"$want"}" != "$LOGTXT" ]; then :
+    else no "$lbl: log is not the one count line [$want...]; log=[${LOGTXT//$'\n'/ | }]"; return 1; fi
+    if has "com." "$LOGTXT"; then no "$lbl: the log names a package; log=[$LOGTXT]"; return 1; fi
+    return 0
+  }
   # the control's uninstall line, last in every case's pmlist
   ctrl="uninstall $CTRL"
 
   for sh in $SHELLS; do
-    for c in a b c d e f g h i j k l m n o; do
-      D=$(mktemp -d -p "$TMP"); mkdir -p "$D/dumpsys" "$D/$KEEPDIR"
+    for c in a b c d e f g h i j k l m n o p q r s t; do
+      D=$(mktemp -d -p "$TMP"); mkdir -p "$D/dumpsys" "$D/$KEEPDIR" "$D/state"
       case "$c" in
         a) lbl="a [$sh] a package in the keep-installed manifest is kept"
            reapable com.example.kept; fx_manifest com.example.kept; fx_manifest com.example.other ;;
@@ -176,40 +198,72 @@ suite() {
            reapable com.example.mine2 11:true 12:true ;;
         n) lbl="n [$sh] h59 #12: user 0, the roaming user AND another profile: two per-user calls, user 0 first"
            reapable com.example.all 0:true 11:true 12:true ;;
-        o) lbl="o [$sh] h59 #12: two other profiles: both kept, named on one log line"
+        o) lbl="o [$sh] h59 #12: two other profiles: both kept, only user 0's copy goes"
            reapable com.example.two 0:true 12:true 13:true ;;
+        p) lbl="p [$sh] NWP-20261218-07: a record installed for nobody that pm refused is not tried again this boot, once after a reboot"
+           fx_pm com.example.stuck com.nowhere.chooser; fx_dump com.example.stuck "$(dapp com.example.stuck)"
+           fx_fail com.example.stuck ;;
+        q) lbl="q [$sh] NWP-20261218-07: a record removed with rc 0 and re-created by a later session is not tried again this boot, once after a reboot"
+           fx_pm com.example.back com.nowhere.chooser; fx_dump com.example.back "$(dapp com.example.back)" ;;
+        r) lbl="r [$sh] NWP-20261218-07: a name tried as a record for nobody that a later session installs for user 0 is reaped again"
+           fx_pm com.example.again com.nowhere.chooser; fx_dump com.example.again "$(dapp com.example.again)" ;;
+        s) lbl="s [$sh] NWP-20261218-07: every outcome in one run is counted, and no package is named"
+           fx_pm com.example.stuck2 com.nowhere.chooser; fx_dump com.example.stuck2 "$(dapp com.example.stuck2)"
+           fx_fail com.example.stuck2
+           reapable com.example.theirs 12:true
+           reapable com.example.mixfail 0:true 11:true 12:true; fx_fail com.example.mixfail ;;
+        t) lbl="t [$sh] NWP-20261218-07: an empty enumeration still logs the count line, all zero"
+           fx_pm com.example.store2 null; fx_dump com.example.store2 "$(dapp com.example.store2)" 0:true ;;
       esac
-      reapable "$CTRL"
-      run "$sh" "$fn"
+      [ "$c" = t ] || reapable "$CTRL"
+      run "$sh" "$fn"; pre=$((p + x))
       case "$c" in
-        a) expect "$ctrl" && nolog com.example.kept && ok "$lbl" ;;
-        b) expect "$ctrl" && nolog com.example.vpn && ok "$lbl" ;;
-        c) expect "$ctrl" && nolog com.example.appkeep && ok "$lbl" ;;
-        d) expect "$ctrl" && nolog com.example.bundled && ok "$lbl" ;;
-        e) expect "$ctrl" \
-             && logs "reap-orphan-provisioned SKIP com.google.android.youtube -- installed for user(s) 12, none of them user 0 or $RUID" \
-             && logs "reap-orphan-provisioned SKIP com.android.vending -- installed for user(s) 12, none of them user 0 or $RUID" \
-             && ok "$lbl" ;;
-        f) expect "uninstall com.example.user0"$'\n'"$ctrl" \
-             && logs "reap-orphan-provisioned com.example.user0 (rc=0) installed=[0]" && ok "$lbl" ;;
-        g) expect "uninstall com.example.mine"$'\n'"$ctrl" \
-             && logs "reap-orphan-provisioned com.example.mine (rc=0) installed=[$RUID]" && ok "$lbl" ;;
-        h) expect "uninstall com.example.dangling"$'\n'"$ctrl" \
-             && logs "reap-orphan-provisioned com.example.dangling (rc=0) installed=[none]" && ok "$lbl" ;;
-        i) expect "uninstall --user 0 com.example.both"$'\n'"$ctrl" \
-             && logs "reap-orphan-provisioned com.example.both --user 0 (rc=0) kept for user(s) 12 " && ok "$lbl" ;;
-        j) expect "$ctrl" && nolog com.example.store && ok "$lbl" ;;
-        k) expect "uninstall com.foo"$'\n'"$ctrl" \
-             && logs "reap-orphan-provisioned com.foo (rc=0)" && nolog com.foo.bar && ok "$lbl" ;;
-        l) expect "$ctrl" && nolog com.example/evil && ok "$lbl" ;;
-        m) expect "uninstall --user $RUID com.example.mine2"$'\n'"$ctrl" \
-             && logs "reap-orphan-provisioned com.example.mine2 --user $RUID (rc=0) kept for user(s) 12 " && ok "$lbl" ;;
+        a|b|c|d|j|l) expect "$ctrl" && summary 1 0 0 0 0 && ok "$lbl" ;;
+        e) expect "$ctrl" && summary 1 2 0 0 0 && ok "$lbl" ;;
+        f) expect "uninstall com.example.user0"$'\n'"$ctrl" && summary 2 0 0 0 0 && ok "$lbl" ;;
+        g) expect "uninstall com.example.mine"$'\n'"$ctrl" && summary 2 0 0 0 0 && ok "$lbl" ;;
+        h) expect "uninstall com.example.dangling"$'\n'"$ctrl" && summary 2 0 0 0 0 && ok "$lbl" ;;
+        i) expect "uninstall --user 0 com.example.both"$'\n'"$ctrl" && summary 1 0 1 0 0 && ok "$lbl" ;;
+        k) expect "uninstall com.foo"$'\n'"$ctrl" && summary 2 0 0 0 0 && ok "$lbl" ;;
+        m) expect "uninstall --user $RUID com.example.mine2"$'\n'"$ctrl" && summary 1 0 1 0 0 && ok "$lbl" ;;
         n) expect "uninstall --user 0 com.example.all"$'\n'"uninstall --user $RUID com.example.all"$'\n'"$ctrl" \
-             && logs "reap-orphan-provisioned com.example.all --user 0 (rc=0) kept for user(s) 12 " \
-             && logs "reap-orphan-provisioned com.example.all --user $RUID (rc=0) kept for user(s) 12 " && ok "$lbl" ;;
-        o) expect "uninstall --user 0 com.example.two"$'\n'"$ctrl" \
-             && logs "reap-orphan-provisioned com.example.two --user 0 (rc=0) kept for user(s) 12 13 " && ok "$lbl" ;;
+             && summary 1 0 1 0 0 && ok "$lbl" ;;
+        o) expect "uninstall --user 0 com.example.two"$'\n'"$ctrl" && summary 1 0 1 0 0 && ok "$lbl" ;;
+        # p: sign-in 1 tries it and pm refuses; the memory file is root-only; sign-in 2 (same boot) makes no call for
+        # it; after a reboot sign-in 3 tries it once more. The user-0 control is not memory-eligible and goes every time.
+        p) expect "uninstall com.example.stuck"$'\n'"$ctrl" && summary 1 0 0 1 0 \
+             && { [ "$(stat -c %a "$D/state/reap-orphan-provisioned.tried" 2>/dev/null)" = 600 ] \
+                  || { no "$lbl: the per-boot memory is not a mode-600 file"; false; }; } \
+             && run "$sh" "$fn" && expect "$ctrl" && summary 1 0 0 0 1 \
+             && reboot && run "$sh" "$fn" && expect "uninstall com.example.stuck"$'\n'"$ctrl" && summary 1 0 0 1 0 \
+             && ok "$lbl" ;;
+        # q: the re-creation path. installArchivedPlaceholder raises the record for a session's user and PM keeps it
+        # across removeUser, so after each sign-out the stub's pmlist still lists it installed for nobody. pm removes it
+        # with rc 0 at sign-in 1; the memory file holds its name; sign-in 2 sees the re-created record at the SAME
+        # codePath and sign-in 3 at a NEW one, and neither makes a call for it; after a reboot sign-in 4 reaps it once.
+        q) expect "uninstall com.example.back"$'\n'"$ctrl" && summary 2 0 0 0 0 \
+             && { [ "$(cat "$D/state/reap-orphan-provisioned.tried" 2>/dev/null)" = com.example.back ] \
+                  || { no "$lbl: the rc 0 call did not leave exactly its name in the per-boot memory"; false; }; } \
+             && run "$sh" "$fn" && expect "$ctrl" && summary 1 0 0 0 1 \
+             && fx_dump com.example.back "/data/app/~~z/com.example.back-w" \
+             && run "$sh" "$fn" && expect "$ctrl" && summary 1 0 0 0 1 \
+             && reboot && run "$sh" "$fn" && expect "uninstall com.example.back"$'\n'"$ctrl" && summary 2 0 0 0 0 \
+             && ok "$lbl" ;;
+        # r: the memory covers ONLY a record installed for no user. The name was tried as such at sign-in 1; a later
+        # session installs it for user 0, and sign-in 2 still sends it the USER_ALL call (the breadth is unchanged).
+        r) expect "uninstall com.example.again"$'\n'"$ctrl" && summary 2 0 0 0 0 \
+             && fx_dump com.example.again "$(dapp com.example.again)" 0:true \
+             && run "$sh" "$fn" && expect "uninstall com.example.again"$'\n'"$ctrl" && summary 2 0 0 0 0 && ok "$lbl" ;;
+        # s: two failed per-user calls of one mixed package count failed once; a failed USER_ALL counts failed, not
+        # reaped; the second sign-in of the boot skips the refused record and still tries the mixed one.
+        s) expect "uninstall com.example.stuck2"$'\n'"uninstall --user 0 com.example.mixfail"$'\n'"uninstall --user $RUID com.example.mixfail"$'\n'"$ctrl" \
+             && summary 1 1 1 2 0 \
+             && run "$sh" "$fn" \
+             && expect "uninstall --user 0 com.example.mixfail"$'\n'"uninstall --user $RUID com.example.mixfail"$'\n'"$ctrl" \
+             && summary 1 1 1 1 1 && ok "$lbl" ;;
+        t) expect "" && summary 0 0 0 0 0 && ok "$lbl" ;;
       esac
+      [ $((p + x)) != "$pre" ] || no "$lbl: the case reached no verdict (a step of its chain failed)"
       command rm -rf "$D"
     done
   done
@@ -240,7 +294,7 @@ if [ "$MUTATE" = yes ]; then
       esac
     done
   }
-  # m1 deletes the four-line #647 guard (if / echo SKIP / continue / fi): the first `    fi` after its `if` is its own.
+  # m1 deletes the four-line #647 guard (if / the SKIP count / continue / fi): the first `    fi` after its `if` is its own.
   mutate 'm1 the #647 guard is gone (DIA-20260811-07 again)'      '/^    if \[ "\$reap" != 1 \]; then$/,/^    fi$/d'
   mutate 'm2 a user-0 install no longer counts as a leak'          's/\[ "\$u" = 0 \]/[ "$u" = 99 ]/'
   mutate 'm3 the keep-set is ignored'                              '/grep -qxF "\$p" && continue/d'
@@ -248,12 +302,21 @@ if [ "$MUTATE" = yes ]; then
   mutate 'm5 the keep-set match is a substring match'              's/grep -qxF/grep -qF/'
   mutate 'm6 malformed package names reach pm'                     's@case "\$p" in ""|\*/\*|\*" "\*) continue;; esac@case "$p" in "") continue;; esac@'
   mutate 'm7 the mixed case is back to USER_ALL'                   's/^    if \[ -n "\$_others" \]; then$/    if false; then/'
-  mutate 'm8 the --user 0 call is dropped'                         '/pm uninstall --user 0 /d'
-  mutate 'm9 the --user "$ruid" call is dropped'                   '/pm uninstall --user "\$ruid" /d'
+  mutate 'm8 the --user 0 call is dropped'                         's/^\( *\)timeout -k 5 30 pm uninstall --user 0 .*/\1:/'
+  mutate 'm9 the --user "$ruid" call is dropped'                   's/^\( *\)timeout -k 5 30 pm uninstall --user "\$ruid" .*/\1:/'
   mutate 'm10 _others counts user 0 too (f becomes per-user)'      's/^      if \[ "\$u" = 0 \]; then _in0=1$/      if [ "$u" = 0 ]; then _in0=1; _others="${_others:+$_others }$u"/'
   mutate 'm11 the two per-user calls swap order'                   '/^      if \[ "\$_in0" = 1 \]; then$/,/^      fi$/{H;d;};/^      if \[ "\$_inr" = 1 \]; then$/,/^      fi$/{/^      fi$/{G;s/\n\n/\n/;};}'
   mutate 'm12 the --user 0 call loses its stdin redirect'          '/pm uninstall --user 0 /s@ </dev/null@@'
   mutate 'm13 the --user "$ruid" call loses its stdin redirect'    '/pm uninstall --user "\$ruid" /s@ </dev/null@@'
+  # NWP-20261218-07. The cross-profile SKIP dropped is m1 above (case e convicts it).
+  mutate 'm14 the per-boot memory is ignored (p, q, s)'         's/^      if grep -qxF -- "\$p" "\$_tried" 2>\/dev\/null; then$/      if false; then/'
+  mutate 'm15 a package name is logged (summary, every case)'      '/; _rc=\$?$/a\    echo "[roamd] reap-orphan-provisioned $p (rc=$_rc)" >> "$LOG"'
+  mutate 'm16 a record tried this boot is uninstalled again (p, q)' '/^        _nt=\$((_nt + 1))$/{n;d;}'
+  mutate 'm17 the memory keys on name and codePath (q)'            's/grep -qxF -- "\$p" "\$_tried"/grep -qxF -- "$p $cp" "$_tried"/; s/printf '"'"'%s\\n'"'"' "\$p" >> "\$_tried"/printf '"'"'%s %s\\n'"'"' "$p" "$cp" >> "$_tried"/'
+  mutate 'm18 a failed USER_ALL counts as reaped (p, s)'           's/^    if \[ "\$_rc" = 0 \]; then _nr=/    if true; then _nr=/'
+  mutate 'm19 the summary line is gone (every case)'               '/reap-orphan-provisioned reaped=/d'
+  mutate 'm20 only a failed call is remembered (q)'                '/^      ( umask 077; printf .*_tried/d; s/else _nf=\$((_nf + 1)); fi$/else _nf=$((_nf + 1)); [ -z "$inst" ] \&\& printf "%s\\n" "$p" >> "$_tried"; fi/'
+  mutate 'm21 a user-0 record is remembered and skipped too (r)'   '/^    # NWP-20261218-07: a record installed for no user whose USER_ALL/,/^    if \[ -z "\$inst" \]; then$/s/^    if \[ -z "\$inst" \]; then$/    if true; then/'
   echo
   [ "${MFAIL:-0}" = 0 ] && echo "ALL MUTATIONS BEHAVED" || { echo "PROBLEM: a mutation did not behave"; FAILED=1; }
 fi

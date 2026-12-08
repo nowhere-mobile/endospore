@@ -2,8 +2,10 @@ package com.nowhere.chooser;
 
 /** NWP-20261216-07 (docs/call-relay.md 6.2a, slice R2): the call-relay gate switch of one SIM, on owner mode's SIM
  *  binding form. GET-BINDINGS lists, after its binding lines, one "RELAY-OFF <iccid>" per SIM whose switch is off
- *  (relayOffReply, core/agent/bindings.go); a SIM with no such line is on, the default. SET-SIM-RELAY
- *  ("SET-SIM-RELAY\n<iccid>\n<0|1>\n") answers OK | OK UNCHANGED | NOTFOUND | ERR damaged | ERR io | ERR | BUSY.
+ *  (relayOffReply, core/agent/bindings.go); a SIM with no such line is on, the default. NWP-20261220-21 (call relay
+ *  R7): while NOWHERE_CALL_RELAY is off it also lists "RELAY-FLAG OFF" (relayFlagReply), and the form then shows no
+ *  switch (docs/call-relay.md 6.2a). SET-SIM-RELAY ("SET-SIM-RELAY\n<iccid>\n<0|1>\n") answers OK | OK UNCHANGED |
+ *  NOTFOUND | ERR damaged | ERR io | ERR | BUSY.
  *  Pure java.* so test-relay-switch-java.sh runs it under javac. It keeps no state and logs nothing. */
 final class RelaySwitch {
     private RelaySwitch() {}
@@ -22,6 +24,18 @@ final class RelaySwitch {
             }
         }
         return off;
+    }
+
+    /** True only for an OK reply holding the exact line "RELAY-FLAG OFF": the relay is off on this phone, so owner
+     *  mode shows no gate switch. Null, empty, NONE, BUSY and ERR damaged give false, as does a lookalike line, so an
+     *  unread flag never hides the owner's way to turn relaying off. */
+    static boolean flagOff(java.util.List<String> lines) {
+        if (lines == null || lines.isEmpty() || lines.get(0) == null || !lines.get(0).trim().equals("OK")) return false;
+        for (int i = 1; i < lines.size(); i++) {
+            String t = lines.get(i) == null ? "" : lines.get(i).trim();
+            if (t.equals("RELAY-FLAG OFF")) return true;
+        }
+        return false;
     }
 
     /** True unless a RELAY-OFF mark names this SIM (BindFormFields.iccEq, so a trailing 'F' filler is one SIM). */

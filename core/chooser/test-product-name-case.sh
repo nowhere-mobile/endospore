@@ -396,8 +396,10 @@ srcmut "S5 NappsBadges CURATED back to \"Curated by Nowhere\" (R1 names NappsBad
   's/CURATED = "Curated by nowhere";/CURATED = "Curated by Nowhere";/' "core/napps/src/com/nowhere/napps/NappsBadges.java:" \
   || fails=$((fails+1))
 
-scanmut "M1a the LLC exemption dropped (R1 names OsAgreement:102)" \
-  's/\(\?! Mobile LLC\)//' "OsAgreement.java:102" || fails=$((fails+1))
+# NWP-20261221-02 (merge round 2026-12-01): the file, not a line. The agreement text at Create moved the first
+# "Nowhere Mobile LLC" literal from line 102, and any later edit of OsAgreement.java would move it again.
+scanmut "M1a the LLC exemption dropped (R1 names OsAgreement.java)" \
+  's/\(\?! Mobile LLC\)//' "OsAgreement.java:" || fails=$((fails+1))
 scanmut "M1b the LLC exemption dropped (F3)" \
   's/\(\?! Mobile LLC\)//' "--- FAIL F3 " || fails=$((fails+1))
 scanmut "M2 the Log exemption dropped (F4)" \

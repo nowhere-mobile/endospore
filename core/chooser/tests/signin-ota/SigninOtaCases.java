@@ -107,7 +107,7 @@ public final class SigninOtaCases {
         if (body == null) {
             check("wiring: roamLogin found", false, "missing");
         } else {
-            String pre = "if (signInHeldForUpdate(otaStatusAndProg()[0])) {\n                hideRestore();\n                showMsg(UPDATE_INSTALLING_TEXT);\n                return;\n            }";
+            String pre = "if (signInHeldForUpdate(tp.otaState)) {\n                hideRestore();\n                showMsg(UPDATE_INSTALLING_TEXT);\n                return;\n            }";
             int refuse = once(body, "if (isCreate && createRefusedForColdLock(coldLock0)) {");
             int hold = once(body, pre);
             int credit = once(body, "try { pc = sendDaemon(\"GET-PARKED-CREDIT\\n\"); } catch (Throwable ignore) {}");

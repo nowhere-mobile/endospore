@@ -14,6 +14,9 @@
 # verify only, so there is ONE enrol form and it is always the required one. NWP-20261006-06 moved these checks from
 # that form's `required` flag to its whole body; they had failed on main since that merge.
 # NWP-20261113-36 also pins the enrol subtitle's copy: "no recovery" stated once, the "Required" reason kept.
+# NWP-20261224-12: while first run is not done the heal draws a plain cover, not the enrol form, and the GET-STORE
+# answer chooses. The heal pins now read the whole heal block (FirstBootScreen.atStart picks the enrol form or the
+# cover) and the startup thread's ENROL arm, which draws the enrol form for every answer but configured=no.
 #
 #   bash test-owner-mandatory.sh            # the invariants
 #   bash test-owner-mandatory.sh --mutate   # ... plus mutations that must each CONVICT the suite
@@ -73,19 +76,34 @@ else
 fi
 
 echo "== the boot-time heal: the gate does not stand with no owner secret =="
-HEAL=$(grep -n 'if (!switchingIn && !ownerSecretSet())' "$SUT" | head -1 | cut -d: -f1)
+HEAL=$(grep -n 'if (!switchingIn && !ownerSecretSet()) {' "$SUT" | head -1 | cut -d: -f1)
 if [ -n "$HEAL" ]; then
   ok "the heal check exists (line $HEAL)"
-  NXT=$(sed -n "$((HEAL+1))p" "$SUT")
-  case "$NXT" in
-    *'setContentView(buildOwnerEnrollScreen(false));'*) ok "…and it presents the (required) enrol form" ;;
-    *) no "…but it does not present the required enrol form (next line: ${NXT})" ;;
-  esac
-  STORE=$(grep -n 'GET-STORE' "$SUT" | head -1 | cut -d: -f1)
+  # The heal block: from the check to its closing brace at the check's own indent.
+  HB=$(awk -v h="$HEAL" 'NR >= h { print } NR > h && /^        }$/ { exit }' "$SUT")
+  ATS=$(grep -c 'FirstBootScreen.atStart(' <<<"$HB")
+  if [ "$ATS" = 1 ] \
+     && grep -qxF '            if (FirstBootScreen.atStart(ownerSecretSet(), firstRunDone(), switchingIn) == FirstBootScreen.COVER) {' <<<"$HB" \
+     && grep -qxF '                setContentView(buildCoverView("")); firstBootCover = true;' <<<"$HB" \
+     && grep -qxF '            } else setContentView(buildOwnerEnrollScreen(false));' <<<"$HB" \
+     && [ "$(grep -c 'setContentView(' <<<"$HB")" = 2 ]; then
+    ok "…and atStart chooses between the (required) enrol form and the first-boot cover"
+  else
+    no "…but atStart does not choose between buildOwnerEnrollScreen(false) and buildCoverView( inside the heal block"
+  fi
+  STORE=$(grep -n 'sendDaemon[A-Za-z]*("GET-STORE' "$SUT" | head -1 | cut -d: -f1) # the first SEND, not a comment
   if [ -n "$STORE" ] && [ "$HEAL" -lt "$STORE" ]; then
     ok "…and it runs BEFORE the first-run store check (heal $HEAL < store $STORE)"
   else
     no "…but it runs after the store check ($HEAL vs $STORE) -- managed units would reach the gate first"
+  fi
+  # The startup thread: the first GET-STORE send after the heal, to its }).start();.
+  TH=$(awk -v h="$HEAL" 'NR > h && index($0, "sendDaemonLines(\"GET-STORE\\n\")") { on = 1 } on { print } on && index($0, "}).start();") { exit }' "$SUT")
+  if grep -qF 'final int next = FirstBootScreen.afterStore(configuredNo, firstRunDone(), ownerSecretSet(), firstBootCover);' <<<"$TH" \
+     && [ "$(grep -A2 -F 'else if (next == FirstBootScreen.ENROL) {' <<<"$TH" | grep -cxF '                    setContentView(buildOwnerEnrollScreen(false));')" = 1 ]; then
+    ok "…and under the cover, every store answer but configured=no draws the enrol form (the thread's ENROL arm)"
+  else
+    no "…but the store thread has no ENROL arm drawing the enrol form -- a baked store leaves the cover with no secret"
   fi
 else
   no "the boot-time heal is GONE -- managed units (which never see first-run) stand at the gate with no secret"
@@ -119,7 +137,8 @@ fi
 if [ "$MUTATE" = yes ]; then
   echo
   echo "== mutations (each MUST be convicted) =="
-  M=$(mktemp -d)
+  M=$(mktemp -d) || exit 2
+  trap 'rm -rf "$M"' EXIT
   mutate(){
     if ! sed "$2" "$SUT" > "$M/m.java" 2>"$M/err"; then no "MUTATION BROKEN (sed): $1"; return; fi
     if cmp -s "$SUT" "$M/m.java"; then no "MUTATION INERT: $1"; return; fi
@@ -133,11 +152,15 @@ if [ "$MUTATE" = yes ]; then
   mutate "an optional second enrol form re-added" \
          's|^    private View buildOwnerEnrollScreen(final boolean firstRun) {$|    private View buildOwnerEnrollScreen() { return buildOwnerEnrollScreen(false); }\n&|'
   mutate "the heal opens something other than the enrol form" \
-         's/setContentView(buildOwnerEnrollScreen(false));/setContentView(gateView);/'
+         's/} else setContentView(buildOwnerEnrollScreen(false));/} else setContentView(gateView);/'
+  mutate "the heal draws the cover unconditionally" \
+         's/if (FirstBootScreen.atStart(ownerSecretSet(), firstRunDone(), switchingIn) == FirstBootScreen.COVER) {/if (true) {/'
+  mutate "the cover kept on an ENROL answer (the thread's ENROL arm draws nothing)" \
+         '/else if (next == FirstBootScreen.ENROL) {/,/^                }$/{/setContentView(buildOwnerEnrollScreen(false));/d}'
   mutate "Skip setup jumps straight past the owner step again" \
          's/skip.setOnClickListener(v -> showFirstRunOwner());/skip.setOnClickListener(v -> finishFirstRun());/'
   mutate "the boot-time heal deleted" \
-         '/if (!switchingIn \&\& !ownerSecretSet())/,+2d'
+         '/if (!switchingIn \&\& !ownerSecretSet())/,+4d'
   mutate "the emergency link dropped from the required screen" \
          's/^        ll.addView(emergencyLink(), /        if (false) ll.addView(emergencyLink(), /'
   mutate "the dropped second no-recovery sentence re-added to the enrol subtitle" \

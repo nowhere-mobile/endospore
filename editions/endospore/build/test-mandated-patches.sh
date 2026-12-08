@@ -3,7 +3,8 @@
 # loop of build-device.sh (NWP-20261019-03).
 #
 # A framework patch that no build script applies ships in no image unless someone remembered, and every producer
-# logs success (#210/#112, keystore-roam.sh). This suite pins that systemui-no-restart-doze.sh is on the list, that
+# logs success (#210/#112, keystore-roam.sh). This suite pins that systemui-no-restart-doze.sh (and, NWP-20261206-30,
+# systemui-gate-shade-pull.sh) is on the list, that
 # every listed name exists, and that the loop runs each once and FAILS the build when one fails or is missing.
 #
 # The block (`^GOS_MANDATED_PATCHES=` through the loop's `^done$`) is lifted from build-device.sh by anchor, never
@@ -63,6 +64,9 @@ t1(){ # <block-file>
   is "T1: every listed name exists in editions/diaspore/build/patches" "$missing" ""
   case " $list " in *" systemui-no-restart-doze.sh "*) ok "T1: systemui-no-restart-doze.sh is mandated" ;;
     *) no "T1: systemui-no-restart-doze.sh is NOT on the list" ;; esac
+  # NWP-20261206-30: the gate's pull-down on the status bar.
+  case " $list " in *" systemui-gate-shade-pull.sh "*) ok "T1: systemui-gate-shade-pull.sh is mandated" ;;
+    *) no "T1: systemui-gate-shade-pull.sh is NOT on the list" ;; esac
 }
 
 t2(){ # <block-file>
@@ -122,7 +126,8 @@ cases "$BLK"
 if [ "$MUTATE" = yes ]; then
   echo "== mutants =="
   MUTANTS=(
-    "systemui dropped from the list@@T1@@s.replace(' systemui-no-restart-doze.sh\"','\"',1)"
+    "systemui dropped from the list@@T1@@s.replace(' systemui-no-restart-doze.sh systemui-gate-shade-pull.sh\"',' systemui-gate-shade-pull.sh\"',1)"
+    "the gate pull dropped from the list@@T1@@s.replace(' systemui-gate-shade-pull.sh\"','\"',1)"
     "failure arm replaced by || true@@T3@@re.sub(r'\\|\\| \\{ echo FAILED;.*?\\}\\n','|| true\\n',s,count=1,flags=re.S)"
     "the [ -e ] guard removed@@T4@@re.sub(r'  \\[ -e \"\\\$p\" \\] \\|\\| fail[^\\n]*\\n','',s,count=1)"
     "the for-n line removed@@T2@@re.sub(r'for n in \\\$GOS_MANDATED_PATCHES;[^\\n]*\\n','',s,count=1)"

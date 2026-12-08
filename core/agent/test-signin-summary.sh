@@ -17,6 +17,18 @@
 #      the CE reown's bracket is the barrier's wait, NWP-20261210-04);
 #   E  the real timer lines in file order behind a stub clock: 35 s of work before the arm and 1 s after it give
 #      phase=reap ms=35000 and phase=in ms=36000.
+# NWP-20261224-10 (backlog: A sign-in starts a process for nearly every step, and on a phone where a process start is
+# expensive that roughly doubles the sign-in): C also runs the REAL _pc (extracted by name) on a fake stat file named by
+# _PROC_STAT: a good pair writes procs=<end minus start>; a missing, unreadable or non-digit file and an end below the
+# start write the line without it. D also pins: every _ssum call passes a third argument, every bracket's start and
+# _sum0 read _pc beside them, _pc's body forks nothing, and endospore.te holds the proc_stat read once. m43-m50.
+# NWP-20261226-10 (the same row, step 2a): the restore inside `in` is split into three brackets, in_vault (the vault
+# restore, from its start in the elif chain to TIMING in-vault, on the landing path and on the failed one), in_lanes
+# (from the lanes' start in in_lanes_early to TIMING in-lanes) and in_tail (from _ttail to TIMING in-tail). D also pins:
+# each new start reads _pc beside its clock, each `_ssum in_*` passes its start count, both in-vault paths write
+# in_vault, and each line comes before the unset of its start. E runs the real bracket edges in the order a sign-in runs
+# them (in_lanes_early, the first term of the elif, before the vault start) behind the stub clock AND the real _pc on a
+# fake stat file: the landing path, the failed path, and a failed path whose vault never started. m51-m55.
 # NWP-20261203-09 (backlog: A sign-in fetches every CE vault chunk fresh: ...): each scope line also carries the restore
 # split (restore_split.go): fetched_bytes, wait_ms, write_ms and the parked skip's three counts; m29-m36 break it.
 # NWP-20261217-03 (backlog: All of shared storage restores after the gate, ...): the #media line also carries the split
@@ -33,6 +45,8 @@ export TMPDIR="$W" GOTMPDIR="$W"
 TESTS='TestSigninSummary'
 ROAMD=../vendor-common/bin/nowhere_roamd.sh
 [ -f "$ROAMD" ] || { echo "no such script: $ROAMD" >&2; exit 2; }
+TE=../../editions/endospore/vendor/sepolicy/endospore.te   # NWP-20261224-10: case D's proc_stat read
+[ -f "$TE" ] || { echo "no such file: $TE" >&2; exit 2; }
 SHELLS="bash sh"
 for s in dash mksh; do command -v "$s" >/dev/null 2>&1 && SHELLS="$SHELLS $s"; done
 
@@ -48,9 +62,9 @@ extract() {
   printf '%s\n' "$piece" > "$out"
 }
 
-# shellsuite <roamd> <shell> [quiet] -> 0 when every case behaved
+# shellsuite <roamd> <shell> [quiet] [endospore.te] -> 0 when every case behaved
 shellsuite() {
-  local f="$1" sh_="$2" quiet="${3:-}" p=0 x=0 body T u got fn arm c ACR
+  local f="$1" sh_="$2" quiet="${3:-}" te="${4:-$TE}" p=0 x=0 body T u got fn arm c ACR pcf
   ok() { p=$((p+1)); [ -n "$quiet" ] || printf '  ok    [%s] %s\n' "$sh_" "$1"; }
   no() { x=$((x+1)); [ -n "$quiet" ] || printf '  FAIL  [%s] %s\n' "$sh_" "$1"; }
   body=$(mktemp -p "$W") || return 2
@@ -102,12 +116,16 @@ shellsuite() {
   # ---- C: _ssum ----
   fn=$(mktemp -p "$W") || return 2
   awk '$0 == "_ssum() {" {f=1} f{print} f&&/^}$/{exit}' "$f" > "$fn"
-  if [ ! -s "$fn" ]; then
-    no "C EXTRACTION FAILED -- no _ssum in $f"
+  # NWP-20261224-10: the real _pc, by name, beside it
+  pcf=$(mktemp -p "$W") || return 2
+  awk '$0 == "_pc() {" {f=1} f{print} f&&/^}$/{exit}' "$f" > "$pcf"
+  if [ ! -s "$fn" ] || [ ! -s "$pcf" ]; then
+    no "C EXTRACTION FAILED -- no _ssum or no _pc in $f"
   else
-    # ssum_run <dir> <now> <word> <start>: _ssum behind a stub clock, under this shell
+    # ssum_run <dir> <now> <word> <start> [pstart]: _ssum behind a stub clock, under this shell. The stat file is
+    # $1/stat, absent unless a case plants it.
     ssum_run() {
-      { cat "$fn"; printf '_ms() { echo %s; }\n_ssum "%s" "%s"\necho "rc=$?"\n' "$2" "$3" "$4"; } > "$1/run.sh"
+      { cat "$pcf" "$fn"; printf '_PROC_STAT=%s\n_ms() { echo %s; }\n_ssum "%s" "%s" "%s"\necho "rc=$?"\n' "$1/stat" "$2" "$3" "$4" "${5:-}"; } > "$1/run.sh"
       "$sh_" "$1/run.sh" >"$1/out" 2>"$1/err"
     }
     T=$(mktemp -d -p "$W") || return 2
@@ -133,6 +151,41 @@ shellsuite() {
       got=$(cat "$T/out" 2>/dev/null)
       [ "$got" = rc=0 ] && ok "C now=$1 start='${3:-}': returns 0" || no "C now=$1 start='${3:-}': '$got', want rc=0"
     done
+    # NWP-20261224-10: the processes count. A fake stat file in /proc/stat's shape; _pc reads its processes line.
+    # pstat <file> <processes>: write it
+    pstat() { printf 'cpu  1 2 3 4\ncpu0 1 2 3 4\nintr 99 1 2\nctxt 12345\nbtime 1700000000\nprocesses %s\nprocs_running 2\n' "$2" > "$1"; }
+    for c in '5000 5432 procs=432' '5000 5000 procs=0' '2147480000 2147490000 procs=10000'; do
+      # shellcheck disable=SC2086
+      set -- $c
+      rm -f "$T/s"; pstat "$T/stat" "$2"
+      ssum_run "$T" 1250 reown 1000 "$1"
+      got=$(cat "$T/s" 2>/dev/null)
+      [ "$got" = "v=1 phase=reown ms=250 $3" ] && ok "C counter $1 to $2: $3" || no "C counter $1 to $2: '$got', want 'v=1 phase=reown ms=250 $3'"
+      [ ! -s "$T/err" ] && ok "C counter $1 to $2: nothing on stderr" || no "C counter $1 to $2: stderr: $(head -n 1 "$T/err")"
+    done
+    # Each of these writes the line without procs, nothing on stderr, and returns 0: no stat file, an unreadable
+    # one (a directory), a non-digit or a leading-zero counter, a stat file with no processes line, an end below the
+    # start, and no or a bad start.
+    for c in 'none 5000 5432' 'dir 5000 5432' 'bad 5000 54x2' 'bad 5000 05432' 'noline 5000 5432' 'bad 5432 5000' \
+             'bad - 5432' 'bad x1 5432' 'bad 012 5432'; do
+      # shellcheck disable=SC2086
+      set -- $c
+      rm -rf "$T/s" "$T/stat"
+      case "$1" in
+        dir) mkdir "$T/stat" ;;
+        bad) pstat "$T/stat" "$3" ;;
+        noline) printf 'cpu  1 2 3 4\nctxt 12345\n' > "$T/stat" ;;
+      esac
+      u=$2; [ "$u" = - ] && u=
+      ssum_run "$T" 1250 reown 1000 "$u"
+      got=$(cat "$T/s" 2>/dev/null)
+      [ "$got" = "v=1 phase=reown ms=250" ] && ok "C stat $1 start='$u' end=$3: no procs" \
+        || no "C stat $1 start='$u' end=$3: '$got', want 'v=1 phase=reown ms=250'"
+      [ ! -s "$T/err" ] && ok "C stat $1 start='$u' end=$3: nothing on stderr" || no "C stat $1 start='$u' end=$3: stderr: $(head -n 1 "$T/err")"
+      got=$(cat "$T/out" 2>/dev/null)
+      [ "$got" = rc=0 ] && ok "C stat $1 start='$u' end=$3: returns 0" || no "C stat $1 start='$u' end=$3: '$got', want rc=0"
+    done
+    rm -rf "$T/stat"
     unset NOWHERE_SIGNIN_SUMMARY
     rm -f "$T/s"; ssum_run "$T" 1250 reap 1000
     [ ! -e "$T/s" ] && ok "C no NOWHERE_SIGNIN_SUMMARY: no file" || no "C no NOWHERE_SIGNIN_SUMMARY: a file was written"
@@ -149,8 +202,8 @@ shellsuite() {
     got_=$(A_="$2" B_="$3" awk 'p && $0 ~ ENVIRON["B_"] {n++} {p = ($0 ~ ENVIRON["A_"])} END {print n+0}' "$arm")
     [ "$got_" = 1 ] && ok "D $1" || no "D $1 ($got_ such pairs of lines, want 1)"
   }
-  adj "the pre-arm reap line follows the file's export" '^      export NOWHERE_SIGNIN_SUMMARY=' '^    _ssum reap "\$_sumt"'
-  adj "signin_in_ms ends right before the commit of the OK reply" '^      _ssum in "\$_sum0"$' '^      uiderrors_floor_commit "\$_uefloor"'
+  adj "the pre-arm reap line follows the file's export" '^      export NOWHERE_SIGNIN_SUMMARY=' '^    _ssum reap "\$_sumt" "\$\{_sump:-\}"'
+  adj "signin_in_ms ends right before the commit of the OK reply" '^      _ssum in "\$_sum0" "\$\{_sum0p:-\}"$' '^      uiderrors_floor_commit "\$_uefloor"'
   adj "the OK reply is next" '^      uiderrors_floor_commit "\$_uefloor"' '^      echo "OK \$uid" > "\$RES"; _inres=OK$'
   # NWP-20261210-03: the lanes start at the vault restore's success. NWP-20261211-04: lanes M and K start beside it, in
   # in_lanes_early; the vault's TIMING line and then lane A's setup follow its success
@@ -160,51 +213,133 @@ shellsuite() {
   adj "the join removes lane A's stage right before TIMING in-join" '^      rm -rf "\$APPCODE_STAGE" 2>> "\$LOG"$' '^      _tlog in-join "\$_tj"'
   adj "in_lanes_early's setup ends with its no-lane-dir branch" '^    echo "\[roamd\] IN restore lanes NOT started' '^  fi$'
   # NWP-20261210-04: the CE reown runs as a background job; its bracket is the barrier's wait, on the barrier's one line.
-  c=$(grep -cxF '      if [ -n "$_cerp" ]; then _sumt=$(_ms); _tt=$(_ms); wait "$_cerp" 2>/dev/null; _tlog reown-ce-wait "$_tt"; _ssum reown "$_sumt"; _cerp=""; fi' "$arm")
+  c=$(grep -cxF '      if [ -n "$_cerp" ]; then _sumt=$(_ms); _pc; _sump=$_PC; _tt=$(_ms); wait "$_cerp" 2>/dev/null; _tlog reown-ce-wait "$_tt"; _ssum reown "$_sumt" "${_sump:-}"; _cerp=""; fi' "$arm")
   [ "$c" = 1 ] && ok "D the CE reown bracket is the barrier's wait" || no "D the barrier line with the CE reown bracket: $c, want 1"
-  adj "the #de reown starts in its success branch" '^      if \[ "\$_derc" = 0 \]; then$' '^        _sumt=\$\(_ms\)$'
-  adj "the #de reown ends after its restorecon" '_tlog restorecon-de ' '^        _ssum reown "\$_sumt"$'
+  adj "the #de reown starts in its success branch" '^      if \[ "\$_derc" = 0 \]; then$' '^        _sumt=\$\(_ms\); _pc; _sump=\$_PC$'
+  adj "the #de reown ends after its restorecon" '_tlog restorecon-de ' '^        _ssum reown "\$_sumt" "\$\{_sump:-\}"$'
   # NWP-20261210-03: the #media restore and its tail run in lane M. NWP-20261211-04: lane M is in in_lanes_early, and a
   # stopped lane (the vault failed) skips the tail
-  adj "the #media reown starts before the tail" '^      if \[ "\$_mdrc" = 0 \] && \[ ! -e "\$_inlanes/stop" \]; then$' '^        _sumt=\$\(_ms\)$'
-  adj "the #media tail is next" '^        _sumt=\$\(_ms\)$' '^        restore_media_tail "\$MEDIADIR"$'
-  adj "the #media reown ends after the tail" '^        restore_media_tail "\$MEDIADIR"$' '^        _ssum reown "\$_sumt"$'
+  adj "the #media reown starts before the tail" '^      if \[ "\$_mdrc" = 0 \] && \[ ! -e "\$_inlanes/stop" \]; then$' '^        _sumt=\$\(_ms\); _pc; _sump=\$_PC$'
+  adj "the #media tail is next" '^        _sumt=\$\(_ms\); _pc; _sump=\$_PC$' '^        restore_media_tail "\$MEDIADIR"$'
+  adj "the #media reown ends after the tail" '^        restore_media_tail "\$MEDIADIR"$' '^        _ssum reown "\$_sumt" "\$\{_sump:-\}"$'
   # NWP-20261122-21: lane S fetched #sys beside the vault, so acct_restore takes lane S's status when there is one; the
   # bracket is still the one line that calls it (lane S's wait before it is TIMING sys-wait, outside the bracket)
   ACR='^        if \[ -n "\$_slrc" \]; then acct_restore "\$uid" "\$_slrc"; else acct_restore "\$uid"; fi; _acrc=\$\?'
-  adj "acct starts right before acct_restore" '^        _sumt=\$\(_ms\)$' "$ACR"
-  adj "acct ends after acct_restore" "$ACR" '^        _ssum acct "\$_sumt"$'
-  adj "reap ends after reap_orphan_provisioned" '^      reap_orphan_provisioned "\$CHOOSER0' '^      _ssum reap "\$_sumt"$'
-  adj "reap starts right before reap_stale_ondemand" '^      _sumt=\$\(_ms\)$' '^      reap_stale_ondemand "\$CHOOSER0'
-  c=$(grep -c '_ssum reown "\$_sumt"' "$arm")
+  adj "acct starts right before acct_restore" '^        _sumt=\$\(_ms\); _pc; _sump=\$_PC$' "$ACR"
+  adj "acct ends after acct_restore" "$ACR" '^        _ssum acct "\$_sumt" "\$\{_sump:-\}"$'
+  adj "reap ends after reap_orphan_provisioned" '^      reap_orphan_provisioned "\$CHOOSER0' '^      _ssum reap "\$_sumt" "\$\{_sump:-\}"$'
+  adj "reap starts right before reap_stale_ondemand" '^      _sumt=\$\(_ms\); _pc; _sump=\$_PC$' '^      reap_stale_ondemand "\$CHOOSER0'
+  c=$(grep -c '_ssum reown "\$_sumt" "\${_sump:-}"' "$arm")
   [ "$c" = 3 ] && ok "D the arm and in_lanes_early hold exactly three reown lines" || no "D the arm and in_lanes_early hold $c reown lines, want 3"
   got=$(awk '/^_ms\(\) \{/{a=NR} /^ *_sum0=/{n++; b=NR} /^\[ -f "\$REQ" \]/{c=NR} END{print (n==1 && a && a<b && b<c)}' "$f")
   [ "$got" = 1 ] && ok "D _sum0 is set once, after _ms and before the request is read" \
     || no "D _sum0 is not set once, between _ms and the request read"
+  # NWP-20261224-10: the processes count. Every _ssum call passes the bracket's start count as its third argument.
+  c=$(grep -cE '^[^#]*_ssum (in|reap|reown|acct) ' "$f")
+  u=$(grep -cE '^[^#]*_ssum (reap|reown|acct) "\$_sumt" "\$\{_sump:-\}"($|[ ;])|^[^#]*_ssum in "\$_sum0" "\$\{_sum0p:-\}"$' "$f")
+  [ "$c" = 7 ] && [ "$u" = 7 ] && ok "D the seven _ssum calls each pass the start count" \
+    || no "D $c _ssum calls, $u of them with the start count, want 7 and 7"
+  # Each _ssum bracket's start reads _pc beside it (a bracket without it would count from the last read's value): the six
+  # _sumt brackets (two reap, three reown, acct) and _sum0. The sys-wait _sumt feeds only a TIMING line, so it has none.
+  c=$(grep -cE '_sumt=\$\(_ms\); _pc; _sump=\$_PC($|[; ])' "$f")
+  u=$(grep -cE '_sumt=\$\(_ms\)($|[; ])' "$f")
+  [ "$c" = 6 ] && [ "$u" = 7 ] && ok "D each of the six _sumt brackets reads _pc at its start (and sys-wait does not)" \
+    || no "D $c of $u _sumt starts read _pc, want 6 of 7"
+  c=$(grep -cxF '_sum0=$(_ms); _pc; _sum0p=$_PC' "$f")
+  [ "$c" = 1 ] && ok "D _sum0 reads _pc beside it" || no "D the _sum0 line with its _pc: $c, want 1"
+  # _pc forks nothing: no command substitution, no backquote, no pipe in its body.
+  got=$(awk '$0 == "_pc() {" {f=1} f{print} f&&/^}$/{exit}' "$f" | grep -v '^ *#')
+  case "$got" in
+    '') no "D no _pc in the script" ;;
+    *'$('*|*'`'*|*'|'*) no "D _pc's body forks: $(printf '%s' "$got" | tr '\n' ' ')" ;;
+    *'done < "${_PROC_STAT:-/proc/stat}"'*) ok "D _pc reads /proc/stat on a redirect and forks nothing" ;;
+    *) no "D _pc does not read \${_PROC_STAT:-/proc/stat} on a redirect" ;;
+  esac
+  # NWP-20261226-10: the three `in` sub-steps. Each start reads _pc beside its clock, once in the script.
+  for c in '_tv=$(_ms) && { _pc; _tvp=$_PC; } && NOWHERE_RESTORE_OWNER=' '_tlanes=$(_ms); _pc; _tlp=$_PC' \
+           '_ttail=$(_ms); _pc; _ttp=$_PC; _btrd='; do
+    u=$(grep -cF "$c" "$arm")
+    [ "$u" = 1 ] && ok "D the start reads _pc beside its clock: $c" || no "D the start '$c': $u, want 1"
+  done
+  c=$(grep -cE '(_tv|_tlanes|_ttail)=\$\(_ms\)' "$f")
+  [ "$c" = 3 ] && ok "D the three sub-step clocks start once each" || no "D $c sub-step clock starts, want 3"
+  # Each `_ssum in_*` passes its start count: two in_vault (both paths), one in_lanes, one in_tail.
+  c=$(grep -cE '^[^#]*_ssum in_' "$f")
+  u=$(grep -cE '^      _ssum in_vault "\$_tv" "\$\{_tvp:-\}"($| )|^      _ssum in_lanes "\$_tlanes" "\$\{_tlp:-\}"($| )|^      _ssum in_tail "\$_ttail" "\$\{_ttp:-\}"($| )' "$f")
+  [ "$c" = 4 ] && [ "$u" = 4 ] && ok "D the four _ssum in_* calls each pass the start count" \
+    || no "D $c _ssum in_* calls, $u of them with the start count, want 4 and 4"
+  adj "the landing path writes in_vault after its TIMING line" '^      _tlog in-vault "\$_tv"' '^      _ssum in_vault "\$_tv" "\$\{_tvp:-\}"'
+  adj "the failed path writes in_vault after its TIMING line" '^      \[ -z "\$_tv" \] \|\| _tlog in-vault "\$_tv"' '^      _ssum in_vault "\$_tv" "\$\{_tvp:-\}"'
+  adj "in_lanes follows TIMING in-lanes" '^      _tlog in-lanes "\$_tlanes"$' '^      _ssum in_lanes "\$_tlanes" "\$\{_tlp:-\}"'
+  adj "in_tail follows TIMING in-tail, before its unset" '^      _tlog in-tail "\$_ttail"$' '^      _ssum in_tail "\$_ttail" "\$\{_ttp:-\}"'
+  adj "the tail's unset is next and drops _ttp" '^      _ssum in_tail ' '^      unset _btrd _btpid _btjrc _btjn _tit _ttail _ttp$'
+  # in_lanes is written before the unset of its start, and both of the lanes' unsets drop _tlp
+  got=$(awk '/^      _ssum in_lanes /{a=NR} /^      unset .* _tlanes _tlp /{n++; if (!b) b=NR} END{print (n==2 && a && a<b)}' "$arm")
+  [ "$got" = 1 ] && ok "D in_lanes comes before the lanes' unset, and both unsets drop _tlp" \
+    || no "D in_lanes is not before the lanes' unset, or an unset of _tlanes keeps _tlp"
+  c=$(grep -cxF 'allow endospore_priv proc_stat:file { getattr open read };' "$te")
+  [ "$c" = 1 ] && ok "D endospore.te lets endospore_priv read proc_stat, once" || no "D endospore.te holds the proc_stat read $c times, want 1"
 
-  # ---- E: work before the arm is in the total and in the reap key ----
-  if [ -s "$fn" ]; then
-    T=$(mktemp -d -p "$W") || return 2
-    echo 1000000 > "$T/clock"
-    {
-      cat "$fn"
-      printf 'CLOCK=%s\nLANE=rw\nNOWHERE_SIGNIN_SUMMARY=%s\n' "$T/clock" "$T/s"
-      cat <<'EOS'
+  # ---- E: work before the arm is in the total and in the reap key; the three `in` sub-steps ----
+  # NWP-20261226-10: the real _pc on a fake stat file; advance <ms> <processes> moves the clock and the counter. The
+  # sub-steps' edges run in the order a sign-in runs them: the lanes' start (in_lanes_early, the elif's first term), the
+  # vault's start (the elif's own link, cut out of its line), then the arm's lines in file order. Three runs:
+  #   s  the vault landed:  reap 35000/500, in_vault 40000/300, in_lanes 52100/1210, in_tail 3000/80, in 91100/1810
+  #   f  the vault failed:  reap, then in_vault 2000/30 from the failed path
+  #   n  the vault never started (an empty _tv): reap alone
+  if [ -s "$fn" ] && [ -s "$pcf" ]; then
+    for mode in s f n; do
+      T=$(mktemp -d -p "$W") || return 2
+      echo 1000000 > "$T/clock"
+      printf 'cpu  1 2 3 4\nprocesses 5000\nprocs_running 2\n' > "$T/stat"
+      {
+        cat "$pcf" "$fn"
+        printf 'CLOCK=%s\nPSTAT=%s\n_PROC_STAT=%s\nSTATE=%s\nLOG=/dev/null\nLANE=rw\nNOWHERE_SIGNIN_SUMMARY=%s\n' "$T/clock" "$T/stat" "$T/stat" "$T" "$T/s"
+        cat <<'EOS'
 export NOWHERE_SIGNIN_SUMMARY
 _ms() { cat "$CLOCK"; }
-advance() { echo $(( $(cat "$CLOCK") + $1 )) > "$CLOCK"; }
-reap_retry_run() { advance 30000; }
-userdir_recheck() { advance 5000; }
+_tlog() { :; }
+advance() {
+  echo $(( $(cat "$CLOCK") + $1 )) > "$CLOCK"
+  printf 'cpu  1 2 3 4\nprocesses %s\nprocs_running 2\n' $(( $(sed -n 's/^processes //p' "$PSTAT") + $2 )) > "$PSTAT"
+}
+reap_retry_run() { advance 30000 400; }
+userdir_recheck() { advance 5000 100; }
 EOS
-      # The real lines, in the script's own order, so a start moved past the two steps gives a short total.
-      awk '/^ *_sum0=\$\(_ms\)/ || /^_sumt=\$\(_ms\)/ || /^\[ "\$LANE" = rw \] && (reap_retry_run|userdir_recheck)$/ || /^    _ssum reap "\$_sumt"/ {print}
-           /^      _ssum in "\$_sum0"$/ {print "advance 1000"; print}' "$f"
-    } > "$T/run.sh"
-    "$sh_" "$T/run.sh" >/dev/null 2>"$T/err"
-    got=$(tr '\n' ';' < "$T/s" 2>/dev/null)
-    [ "$got" = "v=1 phase=reap ms=35000;v=1 phase=in ms=36000;" ] && ok "E 35 s before the arm: reap 35000, in 36000" \
-      || no "E 35 s before the arm and 1 s after it: '$got', want reap 35000 and in 36000"
-    [ ! -s "$T/err" ] && ok "E nothing on stderr" || no "E stderr: $(head -n 1 "$T/err")"
+        # The real lines, in the script's own order, so a start moved past the two steps gives a short total.
+        awk '/^ *_sum0=\$\(_ms\)/ || /^_sumt=\$\(_ms\)/ || /^\[ "\$LANE" = rw \] && (reap_retry_run|userdir_recheck)$/ || /^    _ssum reap "\$_sumt"/ {print}' "$f"
+        awk '/^  _tlanes=\$\(_ms\)/ {print; print "advance 100 10"}' "$f"
+        FRAG=$(sed -n 's/^    elif in_lanes_early && od_shipped_prep && \(.*\) && NOWHERE_RESTORE_OWNER=.*/\1/p' "$f")
+        [ "$mode" = n ] && FRAG=:
+        MODE=$mode FRAG=$FRAG awk '
+          /^    elif in_lanes_early && od_shipped_prep && / { e = NR; print ENVIRON["FRAG"]; print (ENVIRON["MODE"] == "s" ? "advance 40000 300" : "advance 2000 30"); next }
+          /^      _rrc=\$\?$/ { r = NR }
+          ENVIRON["MODE"] == "s" && e && !r {
+            if ($0 ~ /^      _tlog in-lanes /) print "advance 12000 900"
+            if ($0 ~ /_tlog in-vault|_ssum in_vault|_tlog in-lanes|_ssum in_lanes|^      unset .*_tlanes/) print
+          }
+          ENVIRON["MODE"] == "s" && r {
+            if ($0 ~ /_ttail=\$\(_ms\)/) { print; print "advance 3000 80" }
+            if ($0 ~ /_tlog in-tail "|_ssum in_tail|^      unset .*_ttail/) print
+            if ($0 ~ /^      _ssum in "/) { print "advance 1000 20"; print; exit }
+          }
+          ENVIRON["MODE"] != "s" && r {
+            if ($0 ~ /_rrc=\$\?$|_tlog in-vault|_ssum in_vault/) print
+            if ($0 ~ /^      unset _inshare /) { print; exit }
+          }' "$f"
+      } > "$T/run.sh"
+      "$sh_" "$T/run.sh" >/dev/null 2>"$T/err"
+      got=$(tr '\n' ';' < "$T/s" 2>/dev/null)
+      case $mode in
+        s) want='v=1 phase=reap ms=35000 procs=500;v=1 phase=in_vault ms=40000 procs=300;v=1 phase=in_lanes ms=52100 procs=1210;v=1 phase=in_tail ms=3000 procs=80;v=1 phase=in ms=91100 procs=1810;' ;;
+        f) want='v=1 phase=reap ms=35000 procs=500;v=1 phase=in_vault ms=2000 procs=30;' ;;
+        n) want='v=1 phase=reap ms=35000 procs=500;' ;;
+      esac
+      [ "$got" = "$want" ] && ok "E run $mode: $want" || no "E run $mode: '$got', want '$want'"
+      [ ! -s "$T/err" ] && ok "E run $mode: nothing on stderr" || no "E run $mode: stderr: $(head -n 1 "$T/err")"
+    done
+  else
+    no "E EXTRACTION FAILED -- no _ssum or no _pc in $f"
   fi
 
   [ -n "$quiet" ] || printf '  [%s] (%d ok, %d failed)\n' "$sh_" "$p" "$x"
@@ -279,18 +414,18 @@ mut "m15 the batch prefetch is not counted" main.go \
   'traceSince\(&traceCapN, &traceCapNs, func\(\) \{\n\t\t\tcaps, ttl, err = gw\.readCaps\(keys\[i:end\]\)\n\t\t\}\)' 'caps, ttl, err = gw.readCaps(keys[i:end])'
 mut "m16 restoreHeal does not time the heal" media_heal.go 'hr\.ms = time\.Since\(hStart\)\.Milliseconds\(\)' '_ = hStart'
 # m17-m23: shell half case D (m23: its "_sum0 is set once"). m24: case C, the sign-bit start under mksh and the non-digit starts under bash and dash.
-smut "m17 _ssum in removed" -e '/^      _ssum in "\$_sum0"$/d'
-smut "m18 _ssum reap removed" -e '/^      _ssum reap "\$_sumt"$/d'
-smut "m19 _ssum acct removed" -e '/^        _ssum acct "\$_sumt"$/d'
-smut "m20 the CE _ssum reown removed" -e 's/_tlog reown-ce-wait "\$_tt"; _ssum reown "\$_sumt"; /_tlog reown-ce-wait "$_tt"; /'
+smut "m17 _ssum in removed" -e '/^      _ssum in "\$_sum0" "\${_sum0p:-}"$/d'
+smut "m18 _ssum reap removed" -e '/^      _ssum reap "\$_sumt" "\${_sump:-}"$/d'
+smut "m19 _ssum acct removed" -e '/^        _ssum acct "\$_sumt" "\${_sump:-}"$/d'
+smut "m20 the CE _ssum reown removed" -e 's/_tlog reown-ce-wait "\$_tt"; _ssum reown "\$_sumt" "\${_sump:-}"; /_tlog reown-ce-wait "$_tt"; /'
 smut "m21 the #de _ssum reown removed" -e '/_tlog restorecon-de /{n;/_ssum reown/d;}'
 smut "m22 the #media _ssum reown removed" -e '/^        restore_media_tail "\$MEDIADIR"$/{n;/_ssum reown/d;}'
-smut "m23 _sum0 removed" -e '/^_sum0=\$(_ms)$/d'
+smut "m23 _sum0 removed" -e '/^_sum0=\$(_ms); _pc; _sum0p=\$_PC$/d'
 smut "m24 _ssum guards the raw start with a numeric test" -e 's/^  case "\${2:-}" in .*) return 0 ;; esac$/  [ "${2:-0}" -gt 0 ] || return 0/'
 # m25-m28: the start of signin_in_ms and the pre-arm reap line. Each names the case that convicts it.
 # m25, m26: case E's exact lines, the total short by the 35 s. m27: case E, no reap line. m28: case D's "pre-arm reap line".
-smut "m25 _sum0 starts on the arm's first line" -e '/^_sum0=\$(_ms)$/d' -e '/^  in)$/a\    _sum0=$(_ms)'
-smut "m26 _sum0 starts after the two steps" -e '/^_sum0=\$(_ms)$/d' -e '/^\[ "\$LANE" = rw \] \&\& userdir_recheck$/a\_sum0=$(_ms)'
+smut "m25 _sum0 starts on the arm's first line" -e '/^_sum0=\$(_ms); _pc; _sum0p=\$_PC$/d' -e '/^  in)$/a\    _sum0=$(_ms); _pc; _sum0p=$_PC'
+smut "m26 _sum0 starts after the two steps" -e '/^_sum0=\$(_ms); _pc; _sum0p=\$_PC$/d' -e '/^\[ "\$LANE" = rw \] \&\& userdir_recheck$/a\_sum0=$(_ms); _pc; _sum0p=$_PC'
 smut "m27 the pre-arm reap line removed" -e '/^    _ssum reap "\$_sumt"/d'
 smut "m28 the pre-arm reap line before the file's rm" -e '/^    _ssum reap "\$_sumt"/d' \
   -e '/^    case "\$uid" in .*rm -f "\$STATE\/signin-summary\.\$uid"/i\    _ssum reap "$_sumt"'
@@ -312,7 +447,7 @@ mut "m35 the writer prints the write time as wait_ms" signin_summary.go 'atomic\
 # m36: TestSigninSummaryStatusFull's signin_media_user_files (it reads the vault's fetched_bytes group).
 mut "m36 the media groups not renumbered" signin_summary.go '= m\[15\], m\[16\]' '= m[9], m[10]'
 # NWP-20261122-21: m37, case D's "acct starts right before acct_restore" (the acct line now takes lane S's status).
-smut "m37 acct's start removed" -e '/^      if \[ -z "\$_innet" \]; then$/{n;/^        _sumt=\$(_ms)$/d;}'
+smut "m37 acct's start removed" -e '/^      if \[ -z "\$_innet" \]; then$/{n;/^        _sumt=\$(_ms); _pc; _sump=\$_PC$/d;}'
 # NWP-20261217-03 (backlog: All of shared storage restores after the gate, ...): the #media line's split group. Each names
 # the assertion that convicts it.
 # m38: TestSigninSummaryMediaSplitCounts's exact pre_other (the user-media .db and .nomedia stay before the gate).
@@ -329,4 +464,35 @@ mut "m41 the reader swaps bg_files and pre_other_files" signin_summary.go \
 # m42: TestSigninSummaryMediaSplitReader's "a later line without the group".
 mut "m42 the five split keys left out of the delete list" signin_summary.go \
   'append\((\[\]string\{"user_files", "user_bytes", "other_files", "other_bytes", "indexed"\}), signinSummaryMediaSplitKeys\.\.\.\)' '\1'
-[ "$fails" -eq 0 ] && echo "== all 42 mutations convicted" || { echo "== $fails mutation(s) not convicted"; exit 1; }
+# NWP-20261224-10: the processes count. Each names the case that convicts it.
+# m43: D, _pc forks. m44: C, the procs field dropped. m45: C, a negative count written. m46, m47: D, a bracket's _pc removed.
+smut "m43 _pc forks" -e 's/^          \*) _PC=\$_v ;;$/          *) _PC=$(echo "$_v") ;;/'
+smut "m44 _ssum drops procs" -e 's/^  echo "v=1 phase=\$1 ms=\$_d\$_p"/  echo "v=1 phase=$1 ms=$_d"/'
+smut "m45 _ssum writes a negative count" -e 's/^      if \[ "\$_p" -ge 0 \]; then _p=" procs=\$_p"; else _p=""; fi ;;$/      _p=" procs=$_p" ;;/'
+smut "m46 the acct bracket's _pc removed" -e '/^        _sumt=\$(_ms); _pc; _sump=\$_PC$/{N;s/^\(        _sumt=\$(_ms)\); _pc; \(_sump=\$_PC\n        if \[ -n "\$_slrc" \]; then acct_restore\)/\1; \2/;}'
+smut "m47 the _sum0 _pc removed" -e 's/^_sum0=\$(_ms); _pc; _sum0p=\$_PC$/_sum0=$(_ms); _sum0p=$_PC/'
+# m48: D, _ssum in without its start count. m49: TestSigninSummaryPhaseProcs, the reown procs summed. m50: D, endospore.te.
+smut "m48 _ssum in without its start count" -e 's/^      _ssum in "\$_sum0" "\${_sum0p:-}"$/      _ssum in "$_sum0"/'
+mut "m49 the reown procs replaced instead of summed" signin_summary.go '\t\t\t\tprocs\[m\[1\]\] \+= pn' '\t\t\t\tprocs[m[1]] = pn'
+tm=$(mktemp -p "$W") || exit 2
+sed '/^allow endospore_priv proc_stat:file { getattr open read };$/d' "$TE" > "$tm"
+if cmp -s "$TE" "$tm"; then echo "  INERT     m50 the proc_stat read removed -- the mutation did not apply"; fails=$((fails+1))
+else
+  for s_ in $SHELLS; do
+    if shellsuite "$ROAMD" "$s_" quiet "$tm"; then echo "  SURVIVED  [$s_] m50 the proc_stat read removed"; fails=$((fails+1))
+    else echo "  convicted [$s_] m50 the proc_stat read removed"; fi
+  done
+fi
+# NWP-20261226-10: the three `in` sub-steps. Each names the case that convicts it.
+# m51: D's start-count calls and E run s's in_vault line. m52: D's tail start and E run s's in_tail count.
+# m53: D's failed-path adjacency and E run f's in_vault line.
+smut "m51 in_vault's third argument dropped" -e '/^      _tlog in-vault "\$_tv"/{n;s/^\(      _ssum in_vault "\$_tv"\) "\${_tvp:-}"/\1/;}'
+smut "m52 the _pc read at in_tail's start removed" -e 's/^      _ttail=\$(_ms); _pc; _ttp=\$_PC; /      _ttail=$(_ms); _ttp=$_PC; /'
+smut "m53 the failed in-vault path's _ssum removed" -e '/^      \[ -z "\$_tv" \] || _tlog in-vault /{n;/^      _ssum in_vault /d;}'
+# m54: TestSigninSummaryInSubsteps and TestSigninSummaryWidestFits, the in_lanes keys. m55: TestSigninSummaryInSubsteps,
+# the two in_vault lines' sum (a once-phase's second line replaces).
+mut "m54 in_lanes dropped from signinSummaryPhaseRe" signin_summary.go \
+  'reown\|in_vault\|in_lanes\|in_tail\|acct\|' 'reown|in_vault|in_tail|acct|'
+mut "m55 in_vault put in signinSummaryOnce" signin_summary.go \
+  'signinSummaryOnce = map\[string\]bool\{"home": true' 'signinSummaryOnce = map[string]bool{"in_vault": true, "home": true'
+[ "$fails" -eq 0 ] && echo "== all 55 mutations convicted" || { echo "== $fails mutation(s) not convicted"; exit 1; }

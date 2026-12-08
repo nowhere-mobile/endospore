@@ -10,7 +10,8 @@
 # core/chooser/tests/mobile-data/run.sh compiles it directly and runs MobileDataCases; core/chooser/tests/loc-prefs runs
 # the prefsText / prefsUpdated cases against ProfileActivity; the PINS below check that ProfileActivity's Android-only
 # glue (a) offers the row only through MobileData.offered, (b) writes the pref before sending APPLY-MOBILE-DATA and
-# (c) toasts only through MobileData.applyToast / notSavedToast. ProfileActivity itself is compiled by the merger's full
+# (c) speaks only through MobileData.applyToast / notSavedToast, in a ROUTINE sheet only for a saved change roamd read
+# back and a WARNING sheet otherwise (NWP-20261225-18, the toasts go). ProfileActivity itself is compiled by the merger's full
 # javac check / `m NowhereChooser`, not here.
 #
 # ⚠ IT FAILS WHEN THERE IS NO JAVAC, IT NEVER SKIPS (exit 2), like the other javac suites.
@@ -66,12 +67,12 @@ suite() {
   [ "$(grep -c 'sendDaemon("APPLY-MOBILE-DATA' "$pa")" = 2 ] || { echo "  PIN   APPLY-MOBILE-DATA is not sent exactly twice (the two rows)" >&2; return 1; }
   [ "$(grep -c 'setPref(MobileData\.PREF' "$pa")" = 1 ] || { echo "  PIN   the pref is not written exactly once" >&2; return 1; }
   pin "$pa" "the switch does not toast only through MobileData.applyToast / notSavedToast" \
-    'String t = saved \? MobileData\.applyToast\(on, reply, stillChosen\)\n\s*: MobileData\.notSavedToast\(nowOn, reply, stillChosen\);\n\s*if \(t != null\) android\.widget\.Toast\.makeText' || return 1
+    'String t = saved \? MobileData\.applyToast\(on, reply, stillChosen\)\n\s*: MobileData\.notSavedToast\(nowOn, reply, stillChosen\);\n(?:\s*\/\/[^\n]*\n)*\s*noticeSheet\(saved && MobileData\.applied\(reply, on\) \? PopupSheet\.Tone\.ROUTINE : PopupSheet\.Tone\.WARNING, t\);\n' || return 1
   pin "$pa" "the Data roaming row does not write the pref (setPref) BEFORE it sends APPLY-MOBILE-DATA" \
     'final boolean saved = setPref\(MobileData\.ROAM_PREF, on \? "1" : "0"\);(?:(?!sendDaemon).)*?MD_APPLY\.execute\(\(\) -> \{\n\s*final String reply = sendDaemon\("APPLY-MOBILE-DATA\\n"\);' || return 1
   [ "$(grep -c 'setPref(MobileData\.ROAM_PREF' "$pa")" = 1 ] || { echo "  PIN   the roaming pref is not written exactly once" >&2; return 1; }
   pin "$pa" "the Data roaming row does not toast only through MobileData.roamApplyToast / roamNotSavedToast" \
-    'String t = saved \? MobileData\.roamApplyToast\(on, reply, stillChosen\)\n\s*: MobileData\.roamNotSavedToast\(nowOn, reply, stillChosen\);\n\s*if \(t != null\) android\.widget\.Toast\.makeText' || return 1
+    'String t = saved \? MobileData\.roamApplyToast\(on, reply, stillChosen\)\n\s*: MobileData\.roamNotSavedToast\(nowOn, reply, stillChosen\);\n(?:\s*\/\/[^\n]*\n)*\s*noticeSheet\(saved && MobileData\.roamApplied\(reply, on\) \? PopupSheet\.Tone\.ROUTINE : PopupSheet\.Tone\.WARNING, t\);\n' || return 1
   if grep -q 'Data roaming on\|Data roaming off\|Data roaming is now' "$pa"; then
     echo "  PIN   ProfileActivity spells Data roaming toast copy itself" >&2; return 1; fi
   pin "$pa" "the Data roaming switch's initial state is not MobileData.switchChecked over the stored choice and the phone" \
@@ -133,6 +134,9 @@ mut "T7 the roaming toast is spelled in ProfileActivity" pa 's/String t = saved 
 mut "T8 the roaming toast ignores stillChosen"  md 's/(static String roamApplyToast\([^\n]*\n)        if \(!stillChosen\) return null;/${1}        if (false) return null;/' || fails=$((fails+1))
 mut "T9 the roaming row reads Mobile data's key" pa 's/(sw\.setChecked\(MobileData\.switchChecked\(MobileData\.roamChoice\(readPrefValue\()MobileData\.ROAM_PREF/${1}MobileData.PREF/' || fails=$((fails+1))
 mut "T10 notSavedToast claims roaming without a read-back" md 's/        if \(!roamApplied\(reply, nowOn\)\) \{/        if (false) {/' || fails=$((fails+1))
+mut "K13 an unsaved Mobile data change (a failure) at ROUTINE tone" pa 's/noticeSheet\(saved && MobileData\.applied\(reply, on\) \?/noticeSheet(MobileData.applied(reply, on) ?/' || fails=$((fails+1))
+mut "K14 an unconfirmed Mobile data change (a failure) at ROUTINE tone" pa 's/noticeSheet\(saved && MobileData\.applied\(reply, on\) \?/noticeSheet(saved ?/' || fails=$((fails+1))
+mut "T12 an unconfirmed roaming change (a failure) at ROUTINE tone" pa 's/noticeSheet\(saved && MobileData\.roamApplied\(reply, on\) \?/noticeSheet(saved ?/' || fails=$((fails+1))
 mut "T11 the roaming key is renamed"            md 's/ROAM_PREF = "dataroaming"/ROAM_PREF = "roaming"/' || fails=$((fails+1))
 [ "$fails" -eq 0 ] || { echo "FAILED: $fails mutant(s) not convicted"; exit 1; }
 echo "all mutants convicted"

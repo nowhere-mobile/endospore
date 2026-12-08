@@ -46,8 +46,14 @@ export JAVAC JAVA
 # Only 1 may convict a mutant; 2 and 3 prove nothing about the logic.
 #
 # PIN 3's block, byte for byte: after an OK Clear the screen is measured again (showStorageBreakdown re-walks the row
-# and the total together), only while it is still the screen showing, and the toast comes first.
-PIN3_TOAST='                        android.widget.Toast.makeText(this, msg, android.widget.Toast.LENGTH_LONG).show();'
+# and the total together), only while it is still the screen showing, and the notice comes first. NWP-20261225-17
+# (docs/product-decisions.md 2026-12-03): the toast is gone; a clear the re-measured screen shows has no notice, no
+# session is a ROUTINE sheet and a failure a WARNING sheet (their kinds are pinned by test-notice-sheets-java.sh too).
+PIN3_NOTICE=$(cat <<'BLOCK'
+                        if (r.startsWith("NONE")) noticeSheet(PopupSheet.Tone.ROUTINE, "No active session");
+                        else if (!r.startsWith("OK")) noticeSheet(PopupSheet.Tone.WARNING, "Couldn't free space — try again");
+BLOCK
+)
 PIN3_BLOCK=$(cat <<'BLOCK'
                         if (r.startsWith("OK") && list.isAttachedToWindow()) {
                             showStorageBreakdown();
@@ -56,7 +62,7 @@ PIN3_BLOCK=$(cat <<'BLOCK'
                         paintDeviceLine(device); // the reclaimed space should show at once
 BLOCK
 )
-export PIN3_TOAST PIN3_BLOCK
+export PIN3_NOTICE PIN3_BLOCK
 suite() {
   local f="$1"
   # PIN 1: the Storage screen decides through usageReason(u.text, u.reason()) and renders a reason via showReason,
@@ -66,13 +72,13 @@ suite() {
   # PIN 2: the storage-breakdown screen reads GET-USAGE through sendDaemonReply and decides the same way.
   perl -0ne 'exit(/final DaemonReply u = sendDaemonReply\("GET-USAGE\\n"\);\n\s*final String why = usageReason\(u\.text, u\.reason\(\)\);[^\n]*\n\s*runOnUiThread\(\(\) -> \{\n[^\n]*\n\s*if \(why == null\) \{ stored\.setText\(formatUsage\(u\.text\)\); return; \}/ ? 0 : 1)' "$f" || {
     echo "  PIN   the storage-breakdown screen no longer reads GET-USAGE through usageReason" >&2; return 1; }
-  # PIN 3: inside the FREE-MEDIA-CACHE handler (its sendDaemon to its thread's start), the toast, then only comment
+  # PIN 3: inside the FREE-MEDIA-CACHE handler (its sendDaemon to its thread's start), the notice, then only comment
   # lines, then PIN3_BLOCK; no renderStorageList in that handler, and the old `si.cacheBytes = 0` nowhere in the file.
   perl -0ne 'my $i = index($_, q{sendDaemon("FREE-MEDIA-CACHE\n")}); exit 1 if $i < 0;
     my $j = index($_, q|}).start();|, $i); exit 1 if $j < 0;
     my $h = substr($_, $i, $j - $i);
     exit 1 if $h =~ /renderStorageList\(/ || /si\.cacheBytes\s*=\s*0\b/;
-    exit($h =~ /\Q$ENV{PIN3_TOAST}\E\n(?:[ ]*\/\/[^\n]*\n)*\Q$ENV{PIN3_BLOCK}\E/ ? 0 : 1)' "$f" || {
+    exit($h =~ /\Q$ENV{PIN3_NOTICE}\E\n(?:[ ]*\/\/[^\n]*\n)*\Q$ENV{PIN3_BLOCK}\E/ ? 0 : 1)' "$f" || {
     echo "  PIN   an OK Clear on Streamed maps and photos no longer measures the screen again" >&2; return 1; }
 
   bash "$RUN" "$f"
@@ -119,9 +125,9 @@ mut "M16 the breakdown reads through sendDaemon again" 's/final DaemonReply u = 
 mut "M17 usageReason ignores failReason"              's/if \(failReason != null\) return/if (false) return/' || fails=$((fails+1))
 mut "M18 usageReason drops the UNMEASURED arm"        's/text\.startsWith\("UNMEASURED"\)/text.startsWith("UNMEASURED-NEVER")/' || fails=$((fails+1))
 mut "M19 the Storage screen bypasses usageReason"     's/final String why = usageReason\(u\.text, u\.reason\(\)\);\n(\s*)if \(why != null\) \{/final String why = usageNoAnswer(u.text);\n$1if (why != null) {/' || fails=$((fails+1))
-mut "M20 an OK Clear zeroes the row again"            's/(: "Media cache already clear";\n)/$1                            si.cacheBytes = 0;\n                            renderStorageList(list, si, device, labels, droppable, bundled, installed);\n/; s/ {24}if \(r\.startsWith\("OK"\) && list\.isAttachedToWindow\(\)\) \{\n {28}showStorageBreakdown\(\);\n {28}return;\n {24}\}\n//' || fails=$((fails+1))
+mut "M20 an OK Clear zeroes the row again"            's/(else if \(!r\.startsWith\("OK"\)\) noticeSheet[^\n]*\n)/$1                            si.cacheBytes = 0;\n                            renderStorageList(list, si, device, labels, droppable, bundled, installed);\n/; s/ {24}if \(r\.startsWith\("OK"\) && list\.isAttachedToWindow\(\)\) \{\n {28}showStorageBreakdown\(\);\n {28}return;\n {24}\}\n//' || fails=$((fails+1))
 mut "M21 an OK Clear no longer measures again"       's/\n {28}showStorageBreakdown\(\);\n {28}return;(\n {24}\}\n {24}paintDeviceLine)/$1/' || fails=$((fails+1))
 mut "M22 the screen measures again once it is gone"  's/if \(r\.startsWith\("OK"\) && list\.isAttachedToWindow\(\)\) \{/if (r.startsWith("OK")) {/' || fails=$((fails+1))
 mut "M23 a failed Clear measures again too"          's/if \(r\.startsWith\("OK"\) && list\.isAttachedToWindow\(\)\) \{/if (list.isAttachedToWindow()) {/' || fails=$((fails+1))
-mut "M24 the re-measure returns before the toast"    's/(\n {24}android\.widget\.Toast\.makeText\(this, msg, android\.widget\.Toast\.LENGTH_LONG\)\.show\(\);)((?:\n {24}\/\/[^\n]*)*)(\n {24}if \(r\.startsWith\("OK"\) && list\.isAttachedToWindow\(\)\) \{\n {28}showStorageBreakdown\(\);\n {28}return;\n {24}\})/$2$3$1/' || fails=$((fails+1))
+mut "M24 the re-measure returns before the notice"   's/(\n {24}if \(r\.startsWith\("NONE"\)\) noticeSheet[^\n]*\n {24}else if \(!r\.startsWith\("OK"\)\) noticeSheet[^\n]*)((?:\n {24}\/\/[^\n]*)*)(\n {24}if \(r\.startsWith\("OK"\) && list\.isAttachedToWindow\(\)\) \{\n {28}showStorageBreakdown\(\);\n {28}return;\n {24}\})/$2$3$1/' || fails=$((fails+1))
 [ "$fails" -eq 0 ] && echo "== all mutations convicted" || { echo "== $fails mutation(s) not convicted"; exit 1; }

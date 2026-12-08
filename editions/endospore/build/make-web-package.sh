@@ -52,6 +52,22 @@ IN_FACTORY="$REL_DIR/$DEVICE-factory-$BN.zip"
 IN_INSTALL="$REL_DIR/$DEVICE-install-$BN.zip"
 OUT="$REL_DIR/$DEVICE-webfactory-$BN.zip"
 
+# >>> dl-url (NWP-20261219-04; test-web-package-dl-url.sh runs this block, extracted by these two anchors)
+# The manifest's image URL is the webfactory zip on the public R2 bucket nowhere-dl, at the immutable key
+# ci/publish-images.sh uploads it to: <base>/endospore/<device>/<OTA version>/<device>-webfactory-<BN>.zip
+# (docs/product-decisions.md, 2026-11-13). The base is NOWHERE_DL_BASE, default https://dl.nowhere.mobile, and is
+# https://<host> only: a path, port, query or trailing slash would mint a URL no key matches.
+dl_base_ok() {
+  [[ $1 =~ ^https://[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$ ]]
+}
+image_url() { # image_url <base> <device> <OTA version> <webfactory file name>
+  [[ $2 =~ ^[a-z0-9]+$ && $3 =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && $4 == "$2-webfactory-"[0-9]*".zip" ]] || return 1
+  printf '%s/endospore/%s/%s/%s' "$1" "$2" "$3" "$4"
+}
+# <<< dl-url
+DL_BASE="${NOWHERE_DL_BASE:-https://dl.nowhere.mobile}"
+dl_base_ok "$DL_BASE" || { echo "[web-package] NOWHERE_DL_BASE must be https://<host> with no path, port or trailing slash" >&2; exit 1; }
+
 for f in "$IN_FACTORY" "$IN_INSTALL"; do
   [ -f "$f" ] || { echo "[web-package] MISSING $f -- run script/generate-release.sh first" >&2; exit 1; }
 done
@@ -154,7 +170,10 @@ echo "[web-package] factory zip  : $IN_FACTORY (UNCHANGED -- still the CLI artif
 #     release sign -manifest <this file> -key <offline release key>          # the key box
 #     publish-installer.sh endospore <dev> <webfactory zip> <manifest> <sig> # the storefront; it re-hashes
 #
-# The version segment in the image URL is decoration on the storefront's disk path (installer.go reads the
+# The image URL is the dl URL above (NWP-20261219-04); its version segment is the OTA version and its file name holds
+# the whole build number, so a same-day re-cut is a new URL too. REL_VER stays the manifest's "version" field.
+# History, for the storefront path a manifest signed before NWP-20261219-04 still holds: the version segment in that
+# image URL is decoration on the storefront's disk path (installer.go reads the
 # flat <dir>/endospore/<device>/), but it is REAL in the browser/CDN cache key under immutable+max-age=1y,
 # so it must move with every BUILD -- same-day re-cuts included. It is therefore the WHOLE build number,
 # counter and all (NWP-20261011-06): the date-only form shipped before it rendered 2026091306 and
@@ -201,6 +220,9 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 OTA_JSON="$(bash "$HERE/ota-release-fields.sh" "$OTA_VER" "$HERE/../ota-mandatory/$OTA_VER")" \
   || { echo "[web-package] the release's OTA metadata is not valid (above)" >&2; exit 1; }
 echo "[web-package] ota          : $OTA_JSON"
+IMG_URL="$(image_url "$DL_BASE" "$DEVICE" "$OTA_VER" "${OUT##*/}")" \
+  || { echo "[web-package] cannot derive the image URL from device '$DEVICE' and OTA version '$OTA_VER'" >&2; exit 1; }
+echo "[web-package] image url    : $IMG_URL"
 
 cat > "$MANIFEST" <<EOF
 {
@@ -217,7 +239,7 @@ cat > "$MANIFEST" <<EOF
   "images": [
     {
       "partition": "factory",
-      "url": "/install/endospore/$DEVICE/$REL_VER/img/factory.zip",
+      "url": "$IMG_URL",
       "size": $OUT_LEN,
       "sha256": "$OUT_SHA"
     }
@@ -242,5 +264,6 @@ python3 -c "import json,sys; json.load(open(sys.argv[1]))" "$MANIFEST" \
 
 echo "[web-package] manifest     : $MANIFEST"
 echo "[web-package] next (key box): release sign -manifest $MANIFEST -key <offline release key>"
+echo "[web-package] first (build host): bash ci/publish-images.sh endospore $OTA_VER <releases/$BN dir> --r2   # the zip at $IMG_URL (runbook §6)"
 echo "[web-package] then (storefront): publish-installer.sh endospore $DEVICE $OUT $MANIFEST $MANIFEST.sig"
 echo "[web-package] and (build host): copy $(basename "$MANIFEST").sig back beside $MANIFEST -- e4-ota-publish.sh publishes the signed manifest with the OTA (NWP-20261011-05)"

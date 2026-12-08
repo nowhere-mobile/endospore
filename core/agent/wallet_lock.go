@@ -317,7 +317,9 @@ func removeWallet(walletPath string) {
 // dropWalletIfUnchanged is a sign-out's removal of the wallet it has just published (NWP-20261017-02): wallet.json
 // leaves the state dir only while it is still the departed session's file -- generation gen, holding exactly basis,
 // the bytes that were published -- so a bearer token is never left in the tmpfs after its session, and never taken
-// from one that has since been replaced or has moved on. It returns whether it dropped, and the reason when not.
+// from one that has since been replaced or has moved on. It returns whether it dropped, the reason when not, and,
+// whenever it moved the generation on (a drop, or a removal that failed after the bump), the generation it moved the
+// wallet to (postGen, NWP-20261220-10).
 //
 // The lock is taken with lockWalletWithin and anything but walletLocked KEEPS the file: the lock fails open, and a
 // drop that raced a writer is the loss this exists to prevent. Under it the generation is bumped before the
@@ -325,24 +327,30 @@ func removeWallet(walletPath string) {
 // Removes the wallet, its temp file, the staged copy (walletPrevPath), the seen-set files (.seen, .seen.tmp,
 // .seen.bad), the plan-moving marker and the restored-token record (.restored, .restored.tmp). NEVER the .lock, the .gen, a .landed-*
 // proof (a departed session's late publisher still asks about its generation) or the .creditlost notice.
-func dropWalletIfUnchanged(walletPath, gen string, basis []byte) (bool, string) {
+func dropWalletIfUnchanged(walletPath, gen string, basis []byte) (dropped bool, why, postGen string) {
 	unlock, state := lockWalletWithin(walletPath, walletSignInWait)
 	defer unlock()
 	switch state {
 	case walletLockBusy:
-		return false, "lock busy"
+		return false, "lock busy", ""
 	case walletLockUnavailable:
-		return false, "lock unavailable"
+		return false, "lock unavailable", ""
 	}
 	if !walletAtGeneration(walletPath, gen) {
-		return false, "the wallet changed hands"
+		return false, "the wallet changed hands", ""
 	}
 	cur, err := os.ReadFile(walletPath)
 	if err != nil || !bytes.Equal(cur, basis) {
-		return false, "the wallet changed since it was published"
+		return false, "the wallet changed since it was published", ""
 	}
 	if err := bumpWalletGeneration(walletPath); err != nil {
-		return false, fmt.Sprintf("the generation could not be moved on: %v", err)
+		return false, fmt.Sprintf("the generation could not be moved on: %v", err), ""
+	}
+	// NWP-20261220-10: the generation this drop moved the wallet to, read under the same lock and returned even when
+	// a removal below fails. A retried sign-out publish checks it before its forget: a sign-in after the drop moves
+	// it again. An unreadable one is "", which no check accepts.
+	if g, gerr := walletGenerationErr(walletPath); gerr == nil && g != walletGenUnreadable {
+		postGen = g
 	}
 	// A removal that fails (anything but already-gone) leaves bearer tokens in the tmpfs: say so, never "dropped".
 	var left []string
@@ -356,10 +364,10 @@ func dropWalletIfUnchanged(walletPath, gen string, basis []byte) (bool, string) 
 			left = append(left, filepath.Base(p))
 		}
 	}
-	if len(left) > 0 {
-		return false, "could not remove " + strings.Join(left, ", ")
+	if len(left) > 0 { // the generation still moved: postGen says so, a retried sign-out's check needs it
+		return false, "could not remove " + strings.Join(left, ", "), postGen
 	}
-	return true, ""
+	return true, "", postGen
 }
 
 // walletRemoveFile is os.Remove; a seam so a test can fail a removal.

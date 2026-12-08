@@ -106,9 +106,10 @@ check() {
     echo "FAIL s6: TieCopy.READ_MS ($readms ms) does not outlast handleSETie's deadline (seTieSlotWait ${slot_s} s + $mins min = $limit_ms ms)"
     return 1
   fi
-  # (s7) the reply block words its replies through TieCopy.failText, in the status line and in the toast
+  # (s7) the reply block words its replies through TieCopy.failText, in the status line and, NWP-20261225-17
+  # (docs/product-decisions.md 2026-12-03), in a WARNING sheet where the toast was
   case "$run" in *"StatusLine.error(msg, TieCopy.failText(r));"*) ;; *) echo "FAIL s7: runTieVerb does not show TieCopy.failText(r) in the status line"; return 1 ;; esac
-  case "$run" in *"Toast.makeText(this, TieCopy.failText(r),"*) ;; *) echo "FAIL s7: runTieVerb does not toast TieCopy.failText(r)"; return 1 ;; esac
+  case "$run" in *"noticeSheet(PopupSheet.Tone.WARNING, TieCopy.failText(r));"*) ;; *) echo "FAIL s7: runTieVerb does not show TieCopy.failText(r) in a WARNING sheet"; return 1 ;; esac
   case "$run" in *'"Couldn'"'"'t change it'*) echo "FAIL s7: runTieVerb words a reply itself (\"Couldn't change it\")"; return 1 ;; esac
   echo "  ok   source checks s1 s2 s3 ($n click line(s)) s4 s5 ($k read(s)) s6 ($readms > $limit_ms ms) s7"
 }
@@ -147,4 +148,5 @@ mut "M9 failText(\"\") falls to the default line" tc 's/\n\s*if \(r\.isEmpty\(\)
 mut "M10 failText matches ERR-PASS by startsWith" tc 's/"ERR-PASS"\.equals\(r\)/r.startsWith("ERR-PASS")/' "FAIL ERR-PASSWORD is not ERR-PASS" || fails=$((fails+1))
 mut "M11 se_tie.go's deadline raised to 20 minutes (copy)" se 's/seTieSlotWait \+ 10\*time\.Minute/seTieSlotWait + 20*time.Minute/' "FAIL s6" || fails=$((fails+1))
 mut "M12 seTieSlotWait raised to 5 minutes (copy)" se 's/^var seTieSlotWait = 60 \* time\.Second$/var seTieSlotWait = 5 * time.Minute/m' "FAIL s6" || fails=$((fails+1))
+mut "M13 the tie failure sheet made ROUTINE" pa 's/noticeSheet\(PopupSheet\.Tone\.WARNING, TieCopy\.failText\(r\)\);/noticeSheet(PopupSheet.Tone.ROUTINE, TieCopy.failText(r));/' "FAIL s7" || fails=$((fails+1))
 [ "$fails" -eq 0 ] && echo "== all mutations convicted" || { echo "== $fails mutation(s) not convicted"; exit 1; }

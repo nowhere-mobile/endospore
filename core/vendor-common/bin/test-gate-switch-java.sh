@@ -9,8 +9,10 @@
 # core/chooser/tests/gate-switch/GateSwitchCases.java. The cases check each LIGHT knob meets 3:1 on bg and on fieldBg,
 # on and off differ, and the existing DARK roles are unchanged. GateSwitch.java uses android.*, so the PINS check it
 # by source: its first statement returns for a dark palette, it sets both tint lists from the switch roles, and it
-# holds no colour literal. They also check that every Switch ChooserActivity (8) and ProfileActivity (8; the 7th is the
-# carried-access row, NWP-20261207-17, the 8th the Offline media scan-network row, NWP-20261208-19) builds goes through GateSwitch.style(..., GatePalette.active()), and that
+# holds no colour literal. They also check that every Switch ChooserActivity (8; the shade's Auto, NWP-20261224-07, is
+# one; gate Settings' Airplane mode switch left with NWP-20261225-14) and ProfileActivity (10; the 7th is the
+# carried-access row, NWP-20261207-17, the 8th the Offline media scan-network row, NWP-20261208-19, the 9th Calls,
+# NWP-20261217-11, the 10th Portable app keys, NWP-20261223-12) builds goes through GateSwitch.style(..., GatePalette.active()), and that
 # ChooserActivity holds no colour literal.
 #
 # ⚠ IT FAILS WHEN THERE IS NO JAVAC, IT NEVER SKIPS. javac comes from PATH, else from the build host's JDK below.
@@ -123,8 +125,10 @@ suite() {
   case "$rc" in 0) ;; 1) fails=1 ;; 3) echo "  the class or the cases did not compile" >&2; nocompile=1 ;; *) return 2 ;; esac
 
   # W1/W2 every Switch the two activities build goes through GateSwitch.style(..., GatePalette.active()).
-  wrapped "$act" W1 8 || fails=1 # the 8th: the binding form's call-relay switch (NWP-20261216-07)
-  wrapped "$prof" W2 9 || fails=1 # the 9th: Settings > Calls, the call relay's profile switch (NWP-20261217-11)
+  wrapped "$act" W1 8 || fails=1 # the binding form's call-relay switch (NWP-20261216-07), the gate shade's Auto
+  # (NWP-20261224-07); NWP-20261225-14 took gate Settings' Airplane mode switch (apSw) out: the shade has a tile
+  wrapped "$prof" W2 10 || fails=1 # the 9th: Settings > Calls, the call relay's profile switch (NWP-20261217-11);
+  # the 10th: Settings > Passphrase, key and PIN > Portable app keys (NWP-20261223-12)
 
   # S0 GateSwitch.java exists and declares style once.
   if [ ! -f "$gs" ]; then
@@ -193,12 +197,13 @@ mut() {
   fi
 }
 mut 'M1 the dark return removed' gs 's/\n[ \t]*if \(sw == null \|\| p == null \|\| !p\.lightBars\) return sw;//' 'S1'
-mut 'M2 one ChooserActivity site unwrapped (apSw)' act 's/(apSw = )GateSwitch\.style\(new android\.widget\.Switch\(this\), GatePalette\.active\(\)\)/${1}new android.widget.Switch(this)/' 'W1'
+mut 'M2 one ChooserActivity site unwrapped (autoSw; apSw until NWP-20261225-14)' act 's/(autoSw = )GateSwitch\.style\(new android\.widget\.Switch\(this\), GatePalette\.active\(\)\)/${1}new android.widget.Switch(this)/' 'W1'
 mut 'M3 one ProfileActivity site unwrapped (the hotspot row)' prof 's/row\.addView\(GateSwitch\.style\(new android\.widget\.Switch\(this\), GatePalette\.active\(\)\),/row.addView(new android.widget.Switch(this),/' 'W2'
 mut 'M4 setThumbTintList removed' gs 's/\n[ \t]*sw\.setThumbTintList\(.*?\);//s' 'S2'
 mut 'M5 LIGHT switchThumbOff lightened below 3:1' cls 's/(switchThumbOff\s*= light \? )0xFF6E7781/${1}0xFF9AA3AD/' 'contrast switchThumbOff'
 mut 'M6 switchThumbOn equals switchThumbOff' cls 's/(switchThumbOn\s*= light \? )0xFF087658/${1}0xFF6E7781/' 'thumb on differs'
 mut 'M7 a colour literal in GateSwitch' gs 's/p\.fieldLn, p\.switchThumbOn/0xFFCDD6E0, p.switchThumbOn/' 'S4'
 mut 'M8 a site styled from DARK, not active()' act 's/(ownerSw = GateSwitch\.style\(new android\.widget\.Switch\(this\), )GatePalette\.active\(\)/${1}GatePalette.DARK/' 'W1'
+mut 'M9 the gate shade Auto unwrapped (NWP-20261224-07)' act 's/(shadeAuto = )GateSwitch\.style\(new android\.widget\.Switch\(this\), GatePalette\.active\(\)\)/${1}new android.widget.Switch(this)/' 'W1'
 [ "$fails" = 0 ] || { echo "FAILED: $fails mutant(s) not convicted"; exit 1; }
 echo "all mutants convicted"

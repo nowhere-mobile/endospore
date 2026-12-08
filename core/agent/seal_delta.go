@@ -89,6 +89,9 @@ type sealDeltaReply struct {
 	// cases", case (2): with only Verdict and Parts the chooser could not tell a shrink-guard refusal of the vault
 	// from a concurrent change. Scope and guard tokens only; omitted when empty, so an older chooser sees nothing new.
 	Scopes string `json:"scopes,omitempty"`
+	// Cause is why a "fail" verdict failed when the daemon knows: "server" when the gateway refused a lease 5xx
+	// (NWP-20261220-05, recordSeal's sealCause). Omitted otherwise, so an older chooser sees nothing new.
+	Cause string `json:"cause,omitempty"`
 	// LastStart / LastOK: #145 Signal 1.
 	LastStart   int64            `json:"lastStart"`          // unix sec; 0 = no seal dispatched this daemon lifetime
 	LastOK      int64            `json:"lastOK"`             // unix sec; 0 = none LANDED this daemon lifetime
@@ -248,6 +251,7 @@ func handleSealDelta(conn net.Conn, dest string) {
 	r.Parts = sealParts
 	r.Reason = sealReason
 	r.Scopes = sealScopes // NWP-20261113-08: the row's case (2), the guard behind each refused scope
+	r.Cause = sealCause   // NWP-20261220-05: "server" behind a 5xx-refused save, else omitted
 	sealMu.Unlock()
 	r.LastStart = lastSealStartedAt.Load()
 	r.LastOK = lastSealOKAt.Load()

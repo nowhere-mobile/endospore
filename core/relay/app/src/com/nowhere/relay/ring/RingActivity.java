@@ -1,6 +1,7 @@
 package com.nowhere.relay.ring;
 
 import android.app.Activity;
+import android.content.Intent;
 import android.graphics.drawable.GradientDrawable;
 import android.os.Bundle;
 import android.view.Gravity;
@@ -19,6 +20,8 @@ import android.widget.TextView;
  *
  * It only forwards taps to the connection it was opened for. When that connection is no longer the current one, or no
  * longer rings, the screen closes; a stale screen never answers the next call. It keeps nothing across recreation.
+ * When phone A confirms this phone won, the call is active: the screen opens {@link InCallActivity} and closes
+ * (NWP-20261221-03).
  */
 public final class RingActivity extends Activity {
 
@@ -61,7 +64,19 @@ public final class RingActivity extends Activity {
         return st == RingRace.State.RINGING || st == RingRace.State.ACCEPT_SENT;
     }
 
+    /** True when this screen's connection is still the current one and phone A confirmed the win. */
+    private boolean nowActive() {
+        RelayConnection c = conn;
+        return c != null && c == RelayConnectionService.current()
+                && RelayConnectionService.RACE.stateOf(c.callId) == RingRace.State.ACTIVE;
+    }
+
     private void repaint() {
+        if (nowActive()) {
+            startActivity(new Intent(this, InCallActivity.class));
+            finish();
+            return;
+        }
         if (!stillMine()) { finish(); return; }
         boolean waiting = RelayConnectionService.RACE.stateOf(conn.callId) == RingRace.State.ACCEPT_SENT;
         if (answerBtn != null) answerBtn.setEnabled(!waiting);

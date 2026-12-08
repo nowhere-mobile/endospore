@@ -73,9 +73,9 @@ pins() {
   pin "deliverMms files an MMS through TelSub.file" "$m" 'int sub = TelSub\.file\(pdu, TelSub\.rowTag\(f\), sims\);.*insert\(Uri\.parse\("content://mms"\), pdu\)' || return 1
   pin "deliver counts a row the provider took" "$d" 'if \(ins != null && !isCall\) tally\.inserted\(sub\);' || return 1
   pin "deliverMms counts a row the provider took" "$m" 'if \(mmsUri == null\) return false;\s*(?:seen\.inserted\("mms", when\);\s*)?tally\.inserted\(sub\);' || return 1
-  pin "an SMS lookup goes through TelSub.lookup before the insert" "$d" 'Boolean found = exists\(ctx, uri, when\);\s*int step = rowStep\(isCall \? found : TelSub\.lookup\(canReadMessages\(ctx\), found\)\);\s*if \(step == DONE\) return true;.*insert\(uri, v\)' || return 1
+  pin "an SMS lookup goes through TelSub.lookup before the insert" "$d" 'Boolean found = isCall \? callExists\(ctx, from, when, durSec, callType\) : smsExists\(ctx, from, when, body\);\s*int step = rowStep\(isCall \? found : TelSub\.lookup\(canReadMessages\(ctx\), found\)\);\s*if \(step == DONE\) return true;.*insert\(uri, v\)' || return 1
   pin "an MMS lookup goes through TelSub.lookup before the insert" "$m" 'int step = rowStep\(TelSub\.lookup\(canReadMessages\(ctx\), mmsExists\(ctx, when\)\)\);\s*if \(step == DONE\) return true;.*insert\(Uri\.parse\("content://mms"\), pdu\)' || return 1
-  pin "the read-back asks both providers through TelSub.lookup" "$b" 'TelSub\.lookup\(canRead, mms \? mmsExists\(ctx, when\)\s*: exists\(ctx, android\.provider\.Telephony\.Sms\.Inbox\.CONTENT_URI, when\)\);\s*readOk\[i\] = readBack\(present, unknown\);' || return 1
+  pin "the read-back asks both providers through TelSub.lookup" "$b" 'TelSub\.lookup\(canRead, mms \? mmsExists\(ctx, when\)\s*: smsExists\(ctx, decTok\(f\[4\]\), when, decTok\(f\[5\]\)\)\);\s*readOk\[i\] = readBack\(present, unknown\);' || return 1
   pin "ackLanded asks TelSub.ackable" "$a" 'if \(f\.length < 2 \|\| !TelSub\.ackable\(f\[0\], everOk\[i\], readOk\[i\]\)\) continue;.*keys\.append\(f\[0\]\)' || return 1
   pin "each pass delivers, reads back, then acknowledges" "$r" 'deliver\(ctx, reply\.get\(i\), insertedThisRun, notified, unknown, sims, tally, seen\).*?readBackRows\(ctx, reply, everOk, readOk, unknown\);\s*ackLanded\(ctx, reply, everOk, readOk, acked, false, unknown\);' || return 1
   pin "the run's final acknowledgement takes readOk" "$r" 'ackLanded\(ctx, reply, everOk, readOk, acked, true, unknown\);' || return 1
@@ -148,7 +148,7 @@ mut "m13 simTag keeps the f filler" "FAIL golden, f filler" ts 's/return s\.ends
 mut "m14 an unread ICCID matches its own tag" "FAIL an empty ICCID" ts 's/iccid != null && !norm\(iccid\)\.isEmpty\(\) && /iccid != null && /'
 mut "m15 the tally counts -1 as real" "FAIL tally fell back" ts 's/if \(sub == NO_SUB\) fellBack\+\+; else real\+\+;/real++;/'
 mut "m16 rowTag ignores the slot position" "FAIL sms, the slot after a retry" ts 's/int slot = "sms"\.equals\(f\[0\]\) \? 6 : "mms"\.equals\(f\[0\]\) \? 3 : -1;/int slot = "sms".equals(f[0]) || "mms".equals(f[0]) ? f.length - 1 : -1;/'
-mut "m17 the MMS read-back skips the row" "the read-back asks both providers" ti 's/mms \? mmsExists\(ctx, when\)\n\s*: exists\(ctx, android\.provider\.Telephony\.Sms\.Inbox\.CONTENT_URI, when\)/exists(ctx, android.provider.Telephony.Sms.Inbox.CONTENT_URI, when)/'
+mut "m17 the MMS read-back skips the row" "the read-back asks both providers" ti 's/mms \? mmsExists\(ctx, when\)\n\s*: smsExists\(ctx, decTok\(f\[4\]\), when, decTok\(f\[5\]\)\)/smsExists(ctx, decTok(f[4]), when, decTok(f[5]))/'
 mut "m18 the batch line is gone" "the batch logs its one line" ti 's/android\.util\.Log\.i\("NowhereChooser", tally\.line\(live, TelSub\.notReadBack\(reply, everOk, readOk\)\)\);//'
 mut "m19 a call row needs a read-back" "FAIL call landed" ts 's/"sms"\.equals\(kind\) \|\| "mms"\.equals\(kind\) \? readOk : landed;/readOk;/'
 mut "m20 the SMS insert ignores the row's tag" "deliver files an SMS" ti 's/sub = TelSub\.file\(v, TelSub\.rowTag\(f\), sims\);/sub = TelSub.file(v, null, sims);/'

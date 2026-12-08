@@ -26,32 +26,42 @@ SRC=$PWD
 cd "$W/pkg" || exit 2
 
 fails=0
+# NWP-20261220-22: MUTJOBS=<n> (default 1, the serial run) judges n mutants at once through ci/mutjobs.sh. The parent
+# writes each mutant to its own file under $W and the judge reads it through `go vet/test -overlay`, so no judge edits
+# the package copy and the judges share nothing; the verdicts print in declaration order.
+. "$SRC/../../ci/mutjobs.sh" || exit 2
+mj_init "$W/judge" || exit 2
+judge() { # judge <label> <required --- FAIL test> <overlay>: one mutant's verdict, run as a job by mj_run
+  local label="$1" want="$2" ov="$3" out nl=$'\n'
+  if ! out=$(go vet -overlay "$ov" . 2>&1); then
+    echo "  NOCOMPILE $label"; head -5 <<<"$out"; return 1
+  fi
+  out=$(go test -count=1 -overlay "$ov" -run "$PAT" . 2>&1)
+  if [[ "$nl$out" == *"$nl"*"--- FAIL: $want "* ]]; then
+    echo "  convicted $label: --- FAIL: $want"
+  elif [[ "$nl$out" == *"$nl"*'--- FAIL'* ]]; then
+    echo "  WRONG-FAIL $label -- failed, but not in $want:"; grep -- '--- FAIL' <<<"$out"; return 1
+  elif [[ "$nl$out" != *"${nl}ok"* ]]; then
+    echo "  NOFAIL-LINE $label -- failed without a --- FAIL line"; tail -15 <<<"$out"; return 1
+  else
+    echo "  SURVIVED  $label"; return 1
+  fi
+}
 mut() { # mut <label> <file> <required --- FAIL test> <python-regex pattern> <replacement> [<pattern> <replacement>]...
-  local label="$1" src="$2" want="$3" out nl=$'\n'
-  python3 - "$src" "${@:4}" <<'PY' || { echo "  INERT     $label -- the mutation did not apply"; fails=$((fails+1)); cp "$SRC/$src" "$src"; return; }
+  local label="$1" src="$2" want="$3" d
+  d=$(mktemp -d -p "$W" mut.XXXX) || { mj_now "  INERT     $label -- no temp dir" 1; return; }
+  python3 - "$src" "$d/$src" "${@:4}" <<'PY' || { mj_now "  INERT     $label -- the mutation did not apply" 1; return; }
 import re,sys
-src=sys.argv[1]
-rest=sys.argv[2:]
+src,dst=sys.argv[1],sys.argv[2]
+rest=sys.argv[3:]
 s=open(src).read()
 for pat,rep in zip(rest[0::2],rest[1::2]):
     s,c=re.subn(pat,lambda _m:rep,s,count=1,flags=re.S)
     if c!=1: sys.exit(1)
-open(src,'w').write(s)
+open(dst,'w').write(s)
 PY
-  if ! out=$(go vet . 2>&1); then
-    echo "  NOCOMPILE $label"; head -5 <<<"$out"; fails=$((fails+1)); cp "$SRC/$src" "$src"; return
-  fi
-  out=$(go test -count=1 -run "$PAT" . 2>&1)
-  if [[ "$nl$out" == *"$nl"*"--- FAIL: $want "* ]]; then
-    echo "  convicted $label: --- FAIL: $want"
-  elif [[ "$nl$out" == *"$nl"*'--- FAIL'* ]]; then
-    echo "  WRONG-FAIL $label -- failed, but not in $want:"; grep -- '--- FAIL' <<<"$out"; fails=$((fails+1))
-  elif [[ "$nl$out" != *"${nl}ok"* ]]; then
-    echo "  NOFAIL-LINE $label -- failed without a --- FAIL line"; tail -15 <<<"$out"; fails=$((fails+1))
-  else
-    echo "  SURVIVED  $label"; fails=$((fails+1))
-  fi
-  cp "$SRC/$src" "$src"
+  printf '{"Replace":{"%s":"%s"}}\n' "$PWD/$src" "$d/$src" > "$d/ov.json"
+  mj_run "$label" judge "$label" "$want" "$d/ov.json"
 }
 mut "F1 the skip ignores the park set" unfetched_fetch.go TestUnfetchedRestore_SkipsParkedSpans \
   'if parked\[p\] \{' 'if parked[p] && false {'
@@ -146,4 +156,5 @@ mut "P5 OD-DATA-PENDING is serialized (2b)" main.go TestOdDataPending_TakesNoLan
   '\t\t"OD-DATA-PENDING",\n' $'\n'
 mut "P6 the verb queues a worker op (2b)" unfetched_fetch.go TestOdDataPending_TakesNoLane \
   'fmt\.Fprint\(conn, odDataPending\(dest, uid, pkg\)\+"\\n"\)' 'odBarrierWorker(dest, "odblock", name, "", uid, "", "", pkg, "", nil); fmt.Fprint(conn, odDataPending(dest, uid, pkg)+"\n")'
+mj_drain; fails=$((fails + MJ_FAILS))
 [ "$fails" -eq 0 ] && echo "== all mutations convicted" || { echo "== $fails mutation(s) not convicted"; exit 1; }

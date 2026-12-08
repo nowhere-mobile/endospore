@@ -12,7 +12,7 @@
 #   P2 dismissLossNotices cancels only a TEL_CHANNEL notice whose key it was given AND that still carries a
 #      nowhere_class, and never calls cancelTelNotices;
 #   P3 cancelTelNotices keeps its loss-notice skip;
-#   P4 every branch that hides the banner hides the Dismiss, and the banner text goes through bannerText;
+#   P4 every branch that hides the banner hides the Dismiss, and the card's loss row goes through bannerText;
 #   P5 the one new log line is the count line;
 #   P6 the Dismiss opens the owner verify (DEST_LOSS) when a device passphrase is set and dismisses directly only in
 #      its else arm; DEST_LOSS dismisses only inside the verify's r == 0 arm.
@@ -63,7 +63,7 @@ lines() { printf '%s\n' "$1" | S="$2" awk '{ t = $0; sub(/^[ \t]+/, "", t) } t =
 
 # source_checks <dir with ChooserActivity.java> -> 0 when every check holds; each failure names its P<n>.
 source_checks() {
-  local f="$1/ChooserActivity.java" bad=0 all tn dis can ref reb bind ver r0 l_tel l_key l_cls l_can l_ex l_skip l_canc
+  local f="$1/ChooserActivity.java" bad=0 all tn dis can ref reb ren bind ver r0 l_tel l_key l_cls l_can l_ex l_skip l_canc
   local l_if l_else n
   [ -f "$f" ] || { echo "  FAIL  P0: ChooserActivity.java missing" >&2; return 1; }
   all=$(strip < "$f")
@@ -72,10 +72,11 @@ source_checks() {
   can=$(body "$f" 'private void cancelTelNotices(java.util.Set<String> labels) {' | strip)
   ref=$(body "$f" 'private void refreshNoticeBanner() {' | strip)
   reb=$(body "$f" 'private void rebuildNoticeBanner(java.util.Set<String> gone) {' | strip)
+  ren=$(body "$f" 'private void renderNoticeCard(GateNoticeCard.Card card, long now) {' | strip)
   bind=$(body "$f" 'private void bindLossDismiss(final java.util.Set<String> keys) {' | strip)
   ver=$(body "$f" 'private View buildOwnerVerifyScreen(final int dest) {' | strip)
   r0=$(printf '%s\n' "$ver" | awk '/^                    if \(r == 0\) \{$/ { on = 1 } on { print } on && /^                    }$/ { exit }')
-  local -a need=(tn dis can ref reb bind ver r0)
+  local -a need=(tn dis can ref reb ren bind ver r0)
   local v
   for v in "${need[@]}"; do [ -n "${!v}" ] || { echo "  FAIL  P0: the $v body was not found" >&2; bad=1; }; done
   [ "$bad" -eq 0 ] || return 1
@@ -103,22 +104,27 @@ source_checks() {
   [ "$l_skip" -gt 0 ] && [ "$l_canc" -gt "$l_skip" ] \
     || { echo "  FAIL  P3: cancelTelNotices lost its loss-notice skip before nm.cancel" >&2; bad=1; }
 
-  # P4: the Dismiss hides with the banner; the text goes through bannerText.
+  # P4: the Dismiss hides with the banner; the loss text goes through bannerText.
+  # NWP-20261220-24 changed three pins here, deliberately, to the "While you were away" card's form: the no-summary
+  # GONE pair is now the no-notices pair (card.count == 0); the one noticeBanner.setText(bannerText(summary, ...)) is
+  # now renderNoticeCard(card, ...) in the refresh and in the rebuild, and bannerText is applied to the loss row only,
+  # with that row's own entries; and no noticeBanner.setText( is left anywhere.
   [ "$(lines "$ref" 'if (coverShown || sOwnerSession) { noticeBanner.setVisibility(View.GONE); lossDismiss.setVisibility(View.GONE); return; }')" -eq 1 ] \
     || { echo "  FAIL  P4: refreshNoticeBanner's cover/owner-session branch does not hide the Dismiss" >&2; bad=1; }
-  [ "$(lines "$ref" 'if (summary == null) { noticeBanner.setVisibility(View.GONE); lossDismiss.setVisibility(View.GONE); return; }')" -eq 1 ] \
-    || { echo "  FAIL  P4: refreshNoticeBanner's no-summary branch does not hide the Dismiss" >&2; bad=1; }
+  [ "$(lines "$ref" 'if (card.count == 0) { noticeBanner.setVisibility(View.GONE); lossDismiss.setVisibility(View.GONE); return; }')" -eq 1 ] \
+    || { echo "  FAIL  P4: refreshNoticeBanner's no-notices branch does not hide the Dismiss" >&2; bad=1; }
   # every line that hides the banner hides the Dismiss too, except where the gate layout creates the banner hidden
   n=$(printf '%s\n' "$all" | awk '{ t = $0; sub(/^[ \t]+/, "", t) } t != "noticeBanner.setVisibility(View.GONE);" && index(t, "noticeBanner.setVisibility(View.GONE)") && !index(t, "lossDismiss.setVisibility(View.GONE)") { n++ } END { print n + 0 }')
   [ "$n" -eq 0 ] && [ "$(lines "$all" 'noticeBanner.setVisibility(View.GONE);')" -eq 1 ] && [ "$(lines "$all" 'lossDismiss.setVisibility(View.GONE);')" -eq 1 ] \
     || { echo "  FAIL  P4: $n line(s) hide the banner but not the Dismiss" >&2; bad=1; }
-  [ "$(lines "$ref" 'noticeBanner.setText(LossNoticeStamp.bannerText(summary, notices, System.currentTimeMillis(), java.util.TimeZone.getDefault(), java.util.Locale.getDefault(), android.text.format.DateFormat.is24HourFormat(this)));')" -eq 1 ] \
-    && [ "$(count "$ref" 'noticeBanner.setText(')" -eq 1 ] \
-    || { echo "  FAIL  P4: refreshNoticeBanner does not set its text through LossNoticeStamp.bannerText" >&2; bad=1; }
+  [ "$(lines "$ref" 'renderNoticeCard(card, System.currentTimeMillis());')" -eq 1 ] \
+    && [ "$(lines "$ren" 't.setText(GateNoticeCard.LOSS.equals(r.kind) ? LossNoticeStamp.bannerText(r.text, r.entries, now, java.util.TimeZone.getDefault(), java.util.Locale.getDefault(), is24h) : r.text);')" -eq 1 ] \
+    && [ "$(count "$ren" 'LossNoticeStamp.')" -eq 1 ] && [ "$(count "$all" 'noticeBanner.setText(')" -eq 0 ] \
+    || { echo "  FAIL  P4: refreshNoticeBanner does not draw the card with the loss row's text through LossNoticeStamp.bannerText" >&2; bad=1; }
   [ "$(lines "$ref" 'bindLossDismiss(LossNoticeStamp.dismissKeys(notices));')" -eq 1 ] \
     || { echo "  FAIL  P4: refreshNoticeBanner does not bind the Dismiss to the keys it shows" >&2; bad=1; }
-  [ "$(count "$reb" 'noticeBanner.setText(LossNoticeStamp.bannerText(summary, left, now,')" -eq 1 ] \
-    && [ "$(count "$reb" 'noticeBanner.setText(')" -eq 1 ] && [ "$(lines "$reb" 'bindLossDismiss(keys);')" -eq 1 ] \
+  [ "$(lines "$reb" 'renderNoticeCard(card, now);')" -eq 1 ] \
+    && [ "$(lines "$reb" 'final GateNoticeCard.Card card = GateNoticeCard.rows(left);')" -eq 1 ] && [ "$(lines "$reb" 'bindLossDismiss(keys);')" -eq 1 ] \
     && [ "$(lines "$reb" 'final java.util.List<String[]> left = telNotices(gone);')" -eq 1 ] \
     || { echo "  FAIL  P4: the rebuild after a cancel does not read telNotices(gone) and go through bannerText and bindLossDismiss" >&2; bad=1; }
   [ "$(lines "$can" 'rebuildNoticeBanner(gone);')" -eq 1 ] && [ "$(lines "$dis" 'rebuildNoticeBanner(gone);')" -eq 1 ] \
@@ -228,5 +234,7 @@ mutate "FAIL  P1:" "M7a field 7 holds the label (telNotices)" $C 's/String\.valu
 mutate "FAIL  T3:" "M7b dismissKeys takes the label (field 0)" $L 's/if \(n\[7\] != null && !n\[7\]\.isEmpty\(\)\) out\.add\(n\[7\]\);/if (n[0] != null \&\& !n[0].isEmpty()) out.add(n[0]);/' || fails=$((fails+1))
 mutate "FAIL  P6:" "M8 the click dismisses directly although an owner secret is set" $C 's/if \(ownerSecretSet\(\)\) \{ pendingLossKeys = keys; setContentView\(buildOwnerVerifyScreen\(StoreGate\.DEST_LOSS\)\); \}\n *else new Thread/new Thread/' || fails=$((fails+1))
 mutate "FAIL keepsOwnerPass(DEST_LOSS)" "M9 keepsOwnerPass(DEST_LOSS) true" $G 's/return dest == DEST_MENU \|\| dest == DEST_INBOX;/return dest == DEST_MENU || dest == DEST_INBOX || dest == DEST_LOSS;/' || fails=$((fails+1))
+mutate "FAIL  P4:" "M10 the loss row loses its time line" $C 's/t\.setText\(GateNoticeCard\.LOSS\.equals\(r\.kind\) \? LossNoticeStamp\.bannerText\(r\.text, r\.entries, now, java\.util\.TimeZone\.getDefault\(\), java\.util\.Locale\.getDefault\(\), is24h\) : r\.text\);/t.setText(r.text);/' || fails=$((fails+1))
+mutate "FAIL  P4:" "M11 the no-notices branch leaves the Dismiss up" $C 's/if \(card\.count == 0\) \{ noticeBanner\.setVisibility\(View\.GONE\); lossDismiss\.setVisibility\(View\.GONE\); return; \}/if (card.count == 0) { noticeBanner.setVisibility(View.GONE); return; }/' || fails=$((fails+1))
 control "C1 dismissKeys sizes its set" $L 's/LinkedHashSet<String> out = new LinkedHashSet<>\(\);/LinkedHashSet<String> out = new LinkedHashSet<>(8);/' || fails=$((fails+1))
 [ "$fails" -eq 0 ] && echo "== all mutations convicted, the control survived" || { echo "== $fails mutation(s) not as required"; exit 1; }

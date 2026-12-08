@@ -53,6 +53,10 @@ type clwRecorder struct {
 	// NWP-20261004-01: the pre-stop steps, each recorded as the teardown looked when it ran. Their own seams, not
 	// coldLockWorker, so the op sequences the tests below pin keep meaning what they say.
 	relays, sweeps []clwCall
+	// NWP-20261219-01: the coldLockDRMPush calls, the tie state each was handed, and an optional gate the push waits on.
+	drms     []clwCall
+	drmTies  []drmTieState
+	drmBlock chan struct{}
 }
 
 // preStop records a coldLockRelayAlarm or coldLockSweepMedia call. The worker op is named for the snapshot only.
@@ -200,6 +204,17 @@ func clwSetup(t *testing.T) (string, *clwRecorder, *clwHold) {
 	prevRelay, prevSweep := coldLockRelayAlarm, coldLockSweepMedia
 	coldLockRelayAlarm = rec.preStop(&rec.relays, "alarmrelay")
 	coldLockSweepMedia = rec.preStop(&rec.sweeps, "coldsweep")
+	prevDRM := coldLockDRMPush
+	drmRec := rec.preStop(&rec.drms, "drmparkpush")
+	coldLockDRMPush = func(dest, name, pass, uid string, tie drmTieState) {
+		rec.mu.Lock()
+		rec.drmTies = append(rec.drmTies, tie)
+		rec.mu.Unlock()
+		drmRec(dest, name, pass, uid)
+		if rec.drmBlock != nil {
+			<-rec.drmBlock
+		}
+	}
 	hold := &clwHold{}
 	t.Cleanup(func() {
 		hold.give()
@@ -220,6 +235,7 @@ func clwSetup(t *testing.T) (string, *clwRecorder, *clwHold) {
 		coldLockWorker = prev
 		coldLockStopMediad = prevStop
 		coldLockRelayAlarm, coldLockSweepMedia = prevRelay, prevSweep
+		coldLockDRMPush = prevDRM
 		lastPresentAt.Store(0)
 		pendingReapMu.Lock()
 		pendingSwitchUID, pendingLockUID, pendingRearmUID = "", "", ""

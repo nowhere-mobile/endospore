@@ -7,7 +7,9 @@
 # SaveStatusLine holds the words (pure, java.lang only) and is compiled here with its cases; source pins over
 # ProfileActivity.showConfirm check that the SEAL-DELTA verdict reaches it and that an error line is painted through
 # StatusLine.error. Since NWP-20261213-02 the line is the Session tab's save row, without its "Signed in · " prefix
-# (SessionTab.saveText).
+# (SessionTab.saveText). Since NWP-20261220-06 SaveStatusLine.verdictOf turns a failed save whose SEAL-DELTA cause is
+# "server" (a gateway 5xx) into the verdict "server", "last save failed: the server refused the save"; the pins check
+# that the read passes verdictOf's result, not the raw verdict, to both text() and isError().
 #
 # ⚠ IT FAILS WHEN THERE IS NO JAVAC, IT NEVER SKIPS. javac comes from PATH, else from the build host's JDK below.
 #
@@ -61,7 +63,8 @@ source_check() {
   [ "$n" -eq 1 ] || { echo "  FAIL  showConfirm reads SEAL-DELTA $n times, want 1 (control)" >&2; bad=1; }
   local pin
   for pin in \
-    'final String verdict = o.optString("verdict", "");' \
+    'final String verdict = SaveStatusLine.verdictOf(o.optString("verdict", ""),' \
+    'o.optString("cause", ""));' \
     'final String line = SaveStatusLine.text(run, lastOK > 0 ? fmtAgo(lastOK) : null, verdict);' \
     'final boolean err = run.isEmpty() && SaveStatusLine.isError(verdict);' \
     'final String saved = SessionTab.saveText(line);' \
@@ -113,8 +116,15 @@ mut "M1 refused worded as a failed save" 's/last save held back/last save failed
 mut "M2 saved-ago variant dropped" 's/return saved \? "Signed in · saved " \+ savedAgo \+ " · last try failed" : /return /' || fails=$((fails+1))
 mut "M3 run no longer first" 's/(        if \(run != null[^\n]*\n)(.*?)(        if \(saved\))/$2$1$3/s' || fails=$((fails+1))
 mut "M4 isError true for refused" 's/"fail"\.equals\(verdict\) \|\| "nocredit"\.equals\(verdict\)/"fail".equals(verdict) || "nocredit".equals(verdict) || "refused".equals(verdict)/' || fails=$((fails+1))
+mut "M5 server falls through to the saved/not-saved line (V1)" 's/        if \("server"\.equals\(verdict\)\) return [^\n]*\n//' || fails=$((fails+1))
+mut "M6 isError false for server (V2)" 's/ \|\| "server"\.equals\(verdict\);/;/' || fails=$((fails+1))
+mut "M7 verdictOf ignores the cause (V3)" 's/"fail"\.equals\(verdict\) && "server"\.equals\(cause\)/"fail".equals(verdict)/' || fails=$((fails+1))
+mut "M8 verdictOf maps any verdict with the cause server (V3)" 's/"fail"\.equals\(verdict\) && ("server"\.equals\(cause\))/$1/' || fails=$((fails+1))
 mutsrc "S1 the run guard dropped (red saving now while a failed save is retried)" 's/run\.isEmpty\(\) && //' || fails=$((fails+1))
 mutsrc "S2 a failure line painted grey" 's/if \(err\) StatusLine\.error\(stv, saved\); else stv\.setText\(saved\);/stv.setText(saved);/' || fails=$((fails+1))
 mutsrc "S3 SaveStatusLine.text handed \"\" for the verdict" 's/(SaveStatusLine\.text\(run, lastOK > 0 \? fmtAgo\(lastOK\) : null, )verdict\)/$1"")/' || fails=$((fails+1))
 mutsrc "S4 the verdict not read" 's/o\.optString\("verdict", ""\)/""/' || fails=$((fails+1))
+mutsrc "S5 the raw verdict passed to isError (pin)" 's/SaveStatusLine\.isError\(verdict\)/SaveStatusLine.isError(o.optString("verdict", ""))/' || fails=$((fails+1))
+mutsrc "S6 the raw verdict passed to text (pin)" 's/(SaveStatusLine\.text\(run, lastOK > 0 \? fmtAgo\(lastOK\) : null, )verdict\)/$1o.optString("verdict", ""))/' || fails=$((fails+1))
+mutsrc "S7 the cause not read (pin)" 's/o\.optString\("cause", ""\)/""/' || fails=$((fails+1))
 [ "$fails" -eq 0 ] && echo "== all mutations convicted" || { echo "== $fails mutation(s) not convicted"; exit 1; }

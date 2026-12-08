@@ -1,0 +1,87 @@
+package main
+
+// NWP-20261211-01: the BASELINE ADAPTER of test-converge-retry.sh --baseline. It is not compiled into the agent (the
+// .txt suffix): the suite overlays it as converge_retry.go on the base revision's converge.go and main.go, so
+// converge_retry_test.go compiles against code that has no retry. Every name here is what the tests call; every body
+// is the base's behaviour: no retry, no re-take, no merge, no backoff, no read-back.
+
+import (
+	"math/rand"
+	"time"
+)
+
+const convergeRetries = 3
+
+var (
+	convergeSleep        = time.Sleep
+	convergeRand         = rand.Float64
+	convergeReadBackHook func()
+	convergeRetryPutHook func()
+)
+
+func convergeBackoff(k int) time.Duration { return 0 }
+
+type convergeRetryOps struct {
+	stop  func() bool
+	read  func() (head string, m chunkManifest, ok bool)
+	build func(head string, m chunkManifest) (string, bool)
+	put   func(head, val string) convergePut
+}
+
+type convergePut int
+
+const (
+	cpLanded convergePut = iota
+	cpStale
+	cpTerminal
+)
+
+type convergeRetryResult struct {
+	attempts int
+	landed   bool
+	stopped  bool
+	val      string
+}
+
+func convergeRetryLoop(ops convergeRetryOps) convergeRetryResult { return convergeRetryResult{} }
+
+type convergeRetaken struct {
+	m       chunkManifest
+	flip    map[string]bool
+	discard map[string]bool
+	pin     map[string]bool
+}
+
+func convergeRetake(bsum, local map[string]string, pinned map[string]bool, walked, remote chunkManifest) (convergeRetaken, bool) {
+	return convergeRetaken{m: walked}, false
+}
+
+func convergeRetakeShared(scope string, old, m, rm chunkManifest, unit, label string, now int64) chunkManifest {
+	return m
+}
+
+func convergeRetakeApps(old, walked, rm chunkManifest, sealIdx func([]byte, essRegion) ([]string, []int64, bool)) (convergeRetaken, bool) {
+	return convergeRetaken{m: walked}, false
+}
+
+type convergeRun struct {
+	base, profile, pass, rcptRef string
+	dk                           []byte
+	plan                         *convergePlan
+	local                        map[string]string
+	walked                       chunkManifest
+	old                          chunkManifest
+	val                          string
+	vault                        bool
+}
+
+func (c *convergeRun) retake(rm chunkManifest) (convergeRetaken, bool) { return convergeRetaken{m: c.walked}, false }
+func (c *convergeRun) eligible(flushed bool) bool                       { return false }
+func (c *convergeRun) after(flushed bool) string                        { return "" }
+
+func convergeRoundAddRemote(bare, pass, scope string, flip map[string]bool) int { return 0 }
+func convergeNotePublished(bare, pass, scope string, local map[string]string, m chunkManifest) {}
+
+type convergePublished struct{ Local map[string][]string }
+
+func convergePublishedFile(bare, pass, round string) string { return "" }

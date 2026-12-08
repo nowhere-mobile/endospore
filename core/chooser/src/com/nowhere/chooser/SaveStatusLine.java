@@ -6,7 +6,9 @@ package com.nowhere.chooser;
  *
  * The inputs are what SEAL-DELTA reports: {@code run} (a save in flight, "" when none), {@code savedAgo} (the
  * formatted age of the last good save, null when there is none) and {@code verdict} (the last attempt's outcome:
- * "" | ok | fail | nocredit | refused; anything else is treated as none). First match wins.
+ * "" | ok | fail | nocredit | refused | server; anything else is treated as none). First match wins. "server" is
+ * not a SEAL-DELTA verdict: {@link #verdictOf} makes it from "fail" with the cause "server", a gateway 5xx
+ * (NWP-20261220-06; docs/monitoring.md section 5's words, "the server refused the save").
  */
 final class SaveStatusLine {
     private SaveStatusLine() {}
@@ -15,6 +17,7 @@ final class SaveStatusLine {
         final boolean saved = savedAgo != null && !savedAgo.isEmpty();
         if (run != null && !run.isEmpty()) return "Signed in · saving now…";
         if ("nocredit".equals(verdict)) return "Signed in · last save failed: plan out of credit";
+        if ("server".equals(verdict)) return "Signed in · last save failed: the server refused the save";
         if ("fail".equals(verdict)) {
             return saved ? "Signed in · saved " + savedAgo + " · last try failed" : "Signed in · last save failed";
         }
@@ -25,6 +28,15 @@ final class SaveStatusLine {
 
     /** True when the line reports a failed save and is painted soft red; a held-back save is not a failure. */
     static boolean isError(String verdict) {
-        return "fail".equals(verdict) || "nocredit".equals(verdict);
+        return "fail".equals(verdict) || "nocredit".equals(verdict) || "server".equals(verdict);
+    }
+
+    /**
+     * The verdict the line is drawn from, given SEAL-DELTA's {@code verdict} and {@code cause}: a failed save whose
+     * cause is "server" (the gateway answered 5xx) becomes "server"; every other pair keeps its verdict, so an agent
+     * that sends no cause gives the line it gave before.
+     */
+    static String verdictOf(String verdict, String cause) {
+        return "fail".equals(verdict) && "server".equals(cause) ? "server" : verdict;
     }
 }

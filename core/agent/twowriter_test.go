@@ -26,10 +26,14 @@ package main
 // mean either duplicating resolveKeyHead, so the test stops exercising the real path, or reaching for
 // restoreSet, which reads the priority-manifest shape of the restore-set verb and cannot open a CDC
 // manifest at all. The head is the smaller and the truer observable.
+// Two tests need more than the head, and read through test helpers that walk the real restore path: the
+// #media drop and the sequential overwrite read the restored files (restoreManifest), and the cross-scope
+// skew reads the sign-in's last-save note (rtRestore, compareRoundTags) -- NWP-20261220-07.
 
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -231,43 +235,67 @@ func TestTwoWriterHarnessCanSeeWhatItClaimsToSee(t *testing.T) {
 
 // Both handsets are signed in. B took its copy first; A then does work and seals. B, still holding its
 // older tree, seals afterwards -- and because nothing moved DURING B's push, expectRef sees got == want
-// and permits it. A's work is replaced with no refusal anywhere.
+// and permits it. With the convergence flag off, A's work is replaced with no refusal anywhere, and
+// TestConvergeOff pins that flag-off behaviour.
+//
+// THE FIX IS THE FIRST-WINS CARRY, NOT A REFUSAL (docs/multi-device-convergence.md §9.1). With
+// NOWHERE_CONVERGE=1 a unit (a package) takes the remote side when its stored digest moved from the base
+// this handset restored. B restored the head A published first, so that head is B's base; A's later seal
+// moved the package; B changed nothing; B's seal therefore carries A's copy by hash. B's seal may be
+// accepted or refused -- either way the stored package must be A's newer work, and B must not list a
+// discard, because B changed nothing.
 //
 // The bare scope is the CE app-data tree (_push vault "$name" "$USERDIR", USERDIR=/data/user/$uid), so
-// this is the largest and most user-visible leg, not metadata.
+// this is the largest and most user-visible leg, not metadata. Its units are packages, so the shared
+// file lives in a package directory: a loose root file is not a unit.
+//
+// THE OBSERVABLE IS THE STORED CONTENT, NOT HEAD EQUALITY, and that distinction was learned the hard way
+// while building this: a fix-simulation gave B a tree byte-identical to A's and the head STILL moved,
+// because A's seal was incremental (it had a warm scan cache) while B's was cold, and the two produce
+// different manifests for the same bytes. "The head did not move" is therefore not a property a correct
+// system would satisfy. "The account still holds A's work" is.
 func TestTwoWriters_ALaterSealFromAStaleHandsetMustNotReplaceNewerWork(t *testing.T) {
-	a, b := twoWriters(t, "seqover", "correct horse battery staple")
+	t.Setenv("NOWHERE_STATE", t.TempDir()) // arm per-handset state: each `as` installs its own dir
+	t.Setenv("NOWHERE_CONVERGE", "1")
+	t.Setenv("NOWHERE_SEQ_GUARD", "0")
+	a0, b0 := twoWriters(t, "seqover", "correct horse battery staple")
+	a, b := twCv(a0), twCv(b0)
+	const rel = "com.nowhere.shared/files/shared.txt"
 
 	// The account starts with something both handsets have seen.
-	a.put("shared.txt", "original")
-	if msg := a.seal(""); msg != "" {
-		t.Fatalf("setup seal: %s", msg)
+	a.write("", rel, "original")
+	if msg, l := a.sealIn("s1", ""); msg != "" {
+		t.Fatalf("setup seal: %s\n%s", msg, l)
 	}
-	b.put("shared.txt", "original") // B logged in here: its tree mirrors what it restored
+	b.login("") // B signs in here: its tree is restored from the head A published, and that head is its base
 
 	// A does real work and seals it.
-	a.put("shared.txt", "A's newer work")
-	if msg := a.seal(""); msg != "" {
-		t.Fatalf("A's second seal: %s", msg)
+	a.write("", rel, "A's newer work")
+	if msg, l := a.sealIn("s2", ""); msg != "" {
+		t.Fatalf("A's second seal: %s\n%s", msg, l)
 	}
-	afterA := a.head("")
+	if got := a.stored("", rel); got != "A's newer work" {
+		t.Fatalf("setup: after A's second seal the account holds %q", got)
+	}
 
 	// B, which has done nothing since and knows nothing of A's work, seals its stale tree.
-	refused := b.seal("")
-	afterB := a.head("")
-
-	// THE OBSERVABLE IS THE REFUSAL, NOT HEAD EQUALITY, and that distinction was learned the hard way
-	// while building this: a fix-simulation gave B a tree byte-identical to A's and the head STILL moved,
-	// because A's seal was incremental (it had a warm scan cache) while B's was cold, and the two produce
-	// different manifests for the same bytes. "The head did not move" is therefore not a property a
-	// correct system would satisfy. "The stale writer was told no" is.
-	if refused != "" {
-		return
+	refused, log := b.sealIn("s3", "")
+	if got := a.stored("", rel); got != "A's newer work" {
+		t.Fatalf("a stale handset's later seal was %s and the account now holds %q where A's newer work "+
+			"was -- the first-wins carry did not keep the package A changed.\n%s", outcome(refused), got, log)
 	}
-	knownDefect(t, "backlog: There is NO TWO-WRITER TEST anywhere in the tree, at any level",
-		"a stale handset's later seal was %s and moved the account head %s -> %s. Nothing refused it, "+
-			"because nothing moved WHILE it was in flight -- which is the shape the guard cannot see.",
-		outcome(refused), short(afterA), short(afterB))
+	if d := cvDiscards(b); d != "" {
+		t.Fatalf("B changed nothing, yet its seal listed a discard of A's change: %q\n%s", d, log)
+	}
+	if ln := cvLine(log, "vault"); refused == "" && !strings.Contains(ln, " discard=0 ") {
+		t.Fatalf("B changed nothing, yet its seal counted a discard: %q\n%s", ln, log)
+	}
+}
+
+// twCv gives a handset the convergence tests' per-scope view, its bare scope being its live tree, so the
+// tests below seal in a round, sign in and read the stored head as converge_test.go's phones do.
+func twCv(h *handset) *cvPhone {
+	return &cvPhone{handset: h, dirs: map[string]string{"": h.work, "#de": h.t.TempDir()}, cache: h.t.TempDir()}
 }
 
 // The same shape on #media, which stays ACCOUNT-SHARED under every flag setting (isPerUnitRef excludes
@@ -351,43 +379,46 @@ func TestTwoWriters_AStaleHandsetMustNotLowerTheAccountsPlan(t *testing.T) {
 
 // The scopes are separate refs sealed in sequence with no transaction and no shared generation. When one
 // leg fails and the others succeed -- which is what a partial seal IS, and partial seals are routine --
-// the stored profile pairs legs from different moments and nothing at restore notices. This is the state
-// lynx was left in on 2026-09-07: CE refused while #de, #media and #apps sealed.
+// the stored profile pairs legs from different moments. This is the state lynx was left in on 2026-09-07:
+// CE refused while #de, #media and #apps sealed.
+//
+// The property is NOT that the legs match -- a partial seal is legitimate and must stay so. It is that the
+// mixture is DETECTABLE, so a sign-in can say "these do not belong together". With NOWHERE_CONVERGE=1
+// every head carries its round tag (round_tag.go); the restore writes each scope's tag beside the
+// last-save note and compareRoundTags adds `de=round` when #de comes from another round than the vault.
+// The check runs through that shipped path: the restore with NOWHERE_LASTSAVE_OUT set, then the compare.
 func TestTwoWriters_LegsFromDifferentRoundsMustBeDetectable(t *testing.T) {
-	a, _ := twoWriters(t, "skew", "correct horse battery staple")
+	t.Setenv("NOWHERE_STATE", t.TempDir())
+	t.Setenv("NOWHERE_CONVERGE", "1")
+	t.Setenv("NOWHERE_SEQ_GUARD", "0")
+	t.Cleanup(func() { restoreRnd = nil })
+	a0, _ := twoWriters(t, "skew", "correct horse battery staple")
+	a := twCv(a0)
 
 	// Round one: both legs sealed together, consistently.
-	a.put("f.txt", "round-1")
-	if msg := a.seal(""); msg != "" {
-		t.Fatalf("round-1 CE: %s", msg)
-	}
-	if msg := a.seal("#de"); msg != "" {
-		t.Fatalf("round-1 DE: %s", msg)
-	}
-	ceRound1 := a.head("")
+	a.change("com.nowhere.skew", "round-1", "", "#de")
+	a.save("k1", "", "#de")
 
 	// Round two: the user does more work and only the #de leg lands.
-	a.put("f.txt", "round-2")
-	if msg := a.seal("#de"); msg != "" {
-		t.Fatalf("round-2 DE: %s", msg)
+	a.change("com.nowhere.skew", "round-2", "", "#de")
+	a.save("k2", "#de")
+
+	dir := t.TempDir()
+	rtRestore(a, filepath.Join(dir, "lastsave.10"), 0, "", "#de")
+	if line, _ := rtCompare(t, dir); lastSaveLine(dir, "10") != "de=round" {
+		t.Fatalf("the vault is a round older than #de, and the sign-in's note is %q, want de=round: "+
+			"nothing told the reader that the legs belong to different seal rounds", line)
 	}
 
-	// The property is NOT that the legs match -- a partial seal is legitimate and must stay so. It is
-	// that the mixture is DETECTABLE, so a restore can say "these do not belong together".
-	if legsOrderable() {
-		return
+	// The negative control: a round that seals both legs leaves no `round` part.
+	a.change("com.nowhere.skew", "round-3", "", "#de")
+	a.save("k3", "", "#de")
+	clean := t.TempDir()
+	rtRestore(a, filepath.Join(clean, "lastsave.10"), 0, "", "#de")
+	if line, _ := rtCompare(t, clean); strings.Contains(line, "round") {
+		t.Fatalf("a round that sealed both legs left the note %q: a consistent profile reads as skewed", line)
 	}
-	knownDefect(t, "backlog: the scopes advance INDEPENDENTLY with no consistency rule",
-		"the CE leg is still round-1 (%s) while #de is a round newer (%s), and nothing in either head "+
-			"can tell that they belong to different seal rounds.",
-		short(ceRound1), short(a.head("#de")))
 }
-
-// legsOrderable reports whether anything lets a reader tell which seal round a scope head belongs to.
-// It is false today: chunkManifest.Version is a FORMAT flag (1, or 2 for zstd) and there is no
-// generation, timestamp or writer id on any head. Two different hashes prove the legs DIFFER, which was
-// never in doubt; ORDERING them is the thing that does not exist.
-func legsOrderable() bool { return false }
 
 // ---------------------------------------------------------------------------------------------------
 // found while BUILDING this harness: identical content does not produce identical chunks

@@ -500,6 +500,16 @@ var opaqueAllowed = map[string][]string{
 	// ---- call sites whose request is built from a variable or a ternary
 	// The gate's Wi-Fi adopt record: WifiMirrorLine.adoptRequest builds the request.
 	"ChooserActivity.java#maybeMirrorWifi": {"WIFI-ADOPT"},
+	"RelayRing.java#ring":                  {"RELAY-RING"},        // RelayCalls.ringFrame (NWP-20261128-67)
+	"RelayRing.java#cancel":                {"RELAY-RING-CANCEL"}, // RelayCalls.cancelFrame
+	// The relay app's hand-off: RelayCalls.openFrame builds "RELAY-OPEN\n<ring>\n" (NWP-20261220-18).
+	"RelayHandoffReceiver.java#open": {"RELAY-OPEN"},
+	// The hand-off's re-pair thread: a rotated endpoint goes out as RelayCalls.pairFrame, "RELAY-PAIR\n<iccid>\n<endpoint>\n",
+	// once per SIM RELAY-STATUS lists on (NWP-20261221-05).
+	"RelayHandoffReceiver.java#repair": {"RELAY-PAIR"},
+	// The hand-off's thread keeps the relay app's endpoint in the vault first: RelayCalls.endpointFrame builds
+	// "RELAY-ENDPOINT\n<endpoint>\n" (NWP-20261224-11).
+	"RelayHandoffReceiver.java#repairLater": {"RELAY-ENDPOINT"},
 	// The user-switch watcher's receiver: SigninHomeClock.onSwitched builds "SIGNIN-HOME\n<uid>\n..." (NWP-20261211-16).
 	"ChooserActivity.java#onReceive": {"SIGNIN-HOME"},
 	// The gate's NFC tap: buildGateNfcVerb() returns FIDO2-NFC-RESUME when resuming a session, else FIDO2-NFC-ASSERT.
@@ -514,8 +524,8 @@ var opaqueAllowed = map[string][]string{
 	"GateTrace.java#send": {"GATE-TRACE"},
 	// The Tie screen's two buttons: tie, or untie.
 	"ProfileActivity.java#showPhoneTie": {"SE-TIE", "SE-UNTIE"},
-	// Settings > Calls: each SIM's switch sends "RELAY-PAIR\n<iccid>\n\n" when turned on and "RELAY-OFF\n<iccid>\n" when
-	// turned off (NWP-20261217-11).
+	// Settings > Calls: each SIM's switch sends RelayCalls.pairFrame, "RELAY-PAIR\n<iccid>\n<endpoint>\n", when turned
+	// on (NWP-20261220-18) and "RELAY-OFF\n<iccid>\n" when turned off (NWP-20261217-11).
 	"ProfileActivity.java#relayCallsRow": {"RELAY-PAIR", "RELAY-OFF"},
 	// The Add credit screen's Redeem: PlanChoice.claimRequest builds "CLAIM\n<code>\n" when convert-or-keep was not
 	// asked, else "CLAIM2\n<code>\n<keep|convert>\n" (NWP-20261031-11).
@@ -534,6 +544,10 @@ var opaqueAllowed = map[string][]string{
 	// The logoff's inferred-orphan list: "EXPECT-SHRINK-INFERRED\n" then the package names, appended to a builder. It
 	// is in doLogoffImpl, the body doLogoff() and doLogoffForInstall() share since NWP-20261017-17.
 	"ProfileActivity.java#doLogoffImpl": {"EXPECT-SHRINK-INFERRED"},
+	// A folder row's Delete from store: DeleteFolderPlan.queryRequest(folder) builds "DELETE-MEDIA-FOLDER\nquery\n<folder>\n"
+	// and, from the confirmation's Delete, plan.applyRequest(folder) builds "DELETE-MEDIA-FOLDER\napply\n<folder>\n<token>\n"
+	// (NWP-20261218-14).
+	"ProfileActivity.java#addDeleteFolderLink": {"DELETE-MEDIA-FOLDER"},
 	// The gate's rollback fallback: gateRollbackRequest(name, pw, se) builds "ROLLBACK-GATE\n<name>\n<pass>\n<se>\n" (NWP-20261016-20).
 	"ChooserActivity.java#doGateRollback": {"ROLLBACK-GATE"},
 	// The gate's credit-lost notice: OK sends creditLostClearCommand(stamp), "CLEAR-CREDIT-LOST\n<stamp>\n" (NWP-20261013-20).
@@ -681,16 +695,23 @@ func verbIn(l []string, s string) bool {
 // C04a of harvest 69 (NOWHERE-1929) adds both arms.
 // GET-SWEEP-HOLD, SET-SWEEP-HOLD: sent by NWP-20261217-24's SweepHold (UnarchiveService.sweepAuto and sendSweepHold);
 // SHa of harvest 76 (NOWHERE-2098) adds both arms.
-var chooserVerbsAwaitingArm = map[string]bool{"CLAIM-NOTICE-SHOWN": true, "GET-CLAIM-NOTICE": true, "GET-HEALTH": true, "GET-LASTSAVE": true, "GET-SWEEP-HOLD": true, "MEDIA-RESTART": true, "SET-SWEEP-HOLD": true}
+// GET-REC-PLAN, REC-PLAN-DONE: sent by NWP-20261225-05's RecCallApply (the call-log merge plan at sign-in);
+// CV3Wb of harvest 83 (NOWHERE-2235) adds both arms.
+var chooserVerbsAwaitingArm = map[string]bool{"CLAIM-NOTICE-SHOWN": true, "GET-CLAIM-NOTICE": true, "GET-HEALTH": true, "GET-LASTSAVE": true, "GET-REC-PLAN": true, "GET-SWEEP-HOLD": true, "MEDIA-RESTART": true, "REC-PLAN-DONE": true, "SET-SWEEP-HOLD": true}
 
 // senderFiles are the chooser files that touch the daemon socket. A file that starts to and is not here fails.
 var senderFiles = map[string]bool{
 	"AppInstallReceiver.java": true, "BackupNowReceiver.java": true, "ChooserActivity.java": true, "HealthFixReceiver.java": true,
-	"CredentialService.java": true, "DaemonSocket.java": true, "DiagReportJob.java": true, "DozeAppsMirror.java": true, "EmergencyWindow.java": true, "GateAlarmActivity.java": true, "GateTrace.java": true,
+	"CredentialService.java": true, "DaemonSocket.java": true, "DiagReportJob.java": true, "DozeAppsMirror.java": true, "EmergencyWindow.java": true, "FreeFullNotice.java": true, "GateAlarmActivity.java": true, "GateTrace.java": true,
 	"IdleLogoffReceiver.java": true, "Ingest.java": true, "LastSaveNoticeActivity.java": true, "MediaFixReceiver.java": true, "MediaLandingNoticeActivity.java": true, "NfcFido2.java": true, "OdDataBarrierHost.java": true, "OtaUpdate.java": true,
 	"OtaTimeReceiver.java": true, "OtaWakeReceiver.java": true, "ProfileActivity.java": true, "ReloginReceiver.java": true,
 	"ShrinkAndroidSender.java": true, "SkipNoticeActivity.java": true, "SmsDeliverReceiver.java": true, "StoreService.java": true, "TelArrival.java": true, "TelIngest.java": true,
+	// The call relay: phone A's hand-off (NWP-20261128-67) and the relay app's door (NWP-20261220-18).
+	"RelayCalls.java": true, "RelayRing.java": true, "RelayHandoffReceiver.java": true,
+	"ConvergeSwapReceiver.java": true, "ConvergeSwapRelay.java": true, // NWP-20261220-08: the swap trigger
 	"UnarchiveService.java": true, "WifiMirror.java": true,
+	"DiscardNoticeActivity.java": true, "DiscardNowReceiver.java": true, "DiscardNowRelay.java": true,
+	"RecCallApply.java": true, "RecCallPlan.java": true, // NWP-20261225-05: the call-log merge plan (RecCallPlan only names DaemonSocket in a comment)
 }
 
 func TestDaemonVerbs(t *testing.T) {

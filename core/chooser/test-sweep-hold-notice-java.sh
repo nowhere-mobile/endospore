@@ -14,6 +14,12 @@
 #   N3  the EXTRA_HOLD arm precedes startForegroundNotice in onStartCommand, re-checks offer, maps pause to
 #       SweepHold.pause(passCard()) and stop to SweepHold.stop(), re-posts while work runs AND stops the service when idle,
 #       returns, and names no ACTIVE increment or decrement, Thread, DaemonSocket, daemon call, wake lock or package.
+#   N5  (NWP-20261223-14) each of the four FG_ID writers calls applyPausingLine once, after applyHoldWait and before
+#       its post.
+#   N6  applyPausingLine reads HoldNotice.line(SweepJoin.running(), SweepHold.state(), the current sweep's pausingLine),
+#       returns on null, and sets the line as the content text and the first line of the big text. N3 also pins that
+#       the Pause word records requestPause with the current sweep's inFlightLabel and tells the card.
+#   C3  (NWP-20261223-14) HoldNotice.line: the recorded line, or "Pausing…", only while running and PAUSED.
 #   N4  sweepAuto sets PASS_CARD = card after Sweep.begin and before the empty-work return; sweepAutoJoined resets
 #       PASS_CARD = 0 first in its loop after NWP-20261203-03's sweepPassBegin(); startSweepWatch(); (neither reads
 #       PASS_CARD), before LANDING.set and sweepAuto(. PASS_CARD and passCard() exist.
@@ -22,7 +28,9 @@
 #   M1-M4 drop applyHoldActions from startForegroundNotice / updateNotice / updateNoticeBytes / updateNoticePhase (N1);
 #   M5 offer ignores the state (C1); M6 running() returns rerun (C2); M7 FLAG_MUTABLE in applyHoldActions (N2);
 #   M8 the stop word calls pause (N3); M9 the arm skips the offer re-check (N3); M10 the arm increments ACTIVE (N3);
-#   M11 no stopSelfSafely when idle (N3); M12 PASS_CARD never reset (N4).
+#   M11 no stopSelfSafely when idle (N3); M12 PASS_CARD never reset (N4); M13 line() null while pausing (C3); M14 the
+#   Pause arm records nothing (N3); M15 it does not tell the card (N3); M16-M17 a writer drops applyPausingLine (N5);
+#   M18-M19 the line is not the collapsed text or the first big-text line (N6).
 #
 # It needs a JDK, and it FAILS when there is none: a Java suite that skips without one would read green on a runner
 # that never ran it. javac/java come from PATH, then the build VM's prebuilt JDK 21.
@@ -95,20 +103,21 @@ pin() {
 export B_RE='(\{(?:[^{}"]++|"(?:[^"\\\n]|\\.)*+"|(?-1))*+\})'
 
 sources() {
-  local r=$1 bad=0 u sfn un unb unp aha osc sa saj whole
+  local r=$1 bad=0 u sfn un unb unp aha apl osc sa saj whole
   u=$r/$CH/UnarchiveService.java
   sfn=$(code "$u" "    private void startForegroundNotice() {")
   un=$(code "$u" "    private void updateNotice(CharSequence title, String pkg) {")
   unb=$(code "$u" "    private void updateNoticeBytes(String pkg, long doneB, long totalB) {")
   unp=$(code "$u" "    private void updateNoticePhase(String verb) {")
   aha=$(code "$u" "    private void applyHoldActions(Notification.Builder b) {")
+  apl=$(code "$u" "    private void applyPausingLine(Notification.Builder b, CharSequence title, CharSequence body) {")
   osc=$(code "$u" "    public int onStartCommand(Intent intent, int flags, int startId) {")
   sa=$(code "$u" "    private void sweepAuto(boolean byHand) {")
   saj=$(code "$u" "    private void sweepAutoJoined(boolean byHand) {")
   whole=$(codefile "$u")
   local missing="" pair name text
   for pair in "startForegroundNotice:$sfn" "updateNotice:$un" "updateNoticeBytes:$unb" "updateNoticePhase:$unp" \
-              "applyHoldActions:$aha" "onStartCommand:$osc" "sweepAuto:$sa" "sweepAutoJoined:$saj"; do
+              "applyHoldActions:$aha" "applyPausingLine:$apl" "onStartCommand:$osc" "sweepAuto:$sa" "sweepAutoJoined:$saj"; do
     name=${pair%%:*}; text=${pair#*:}
     [ -n "$text" ] || missing="$missing $name"
   done
@@ -126,6 +135,31 @@ sources() {
       my $a = index($c, "applyHoldActions("); my $p = index($c, $ENV{POST});
       exit(@n == 1 && $a >= 0 && $p > $a ? 0 : 1);' <<<"$text" || bad=1
   done
+
+  # N5 (NWP-20261223-14): each FG_ID writer calls applyPausingLine once, after applyHoldWait and before its post.
+  for pair in "startForegroundNotice|startForeground(FG_ID" "updateNotice|nm.notify(FG_ID" \
+              "updateNoticeBytes|nm.notify(FG_ID" "updateNoticePhase|nm.notify(FG_ID"; do
+    w=${pair%%|*}; post=${pair#*|}
+    case "$w" in
+      startForegroundNotice) text=$sfn ;; updateNotice) text=$un ;; updateNoticeBytes) text=$unb ;; *) text=$unp ;;
+    esac
+    POST=$post pin N5 "$w calls applyPausingLine once, after applyHoldWait and before $post" '
+      my @n = ($c =~ /\bapplyPausingLine\(/g);
+      my $a = index($c, "applyPausingLine("); my $p = index($c, $ENV{POST});
+      my $w = rindex($c, "applyHoldWait(");
+      exit(@n == 1 && $w >= 0 && $a > $w && $p > $a ? 0 : 1);' <<<"$text" || bad=1
+  done
+
+  pin N6 "applyPausingLine reads HoldNotice.line of the running flag, the hold and the current sweep's pausingLine, returns on null, and sets the line as the content text and the first line of the big text" '
+    my $l = q{String line = HoldNotice.line(SweepJoin.running(), SweepHold.state(),};
+    my $r = q{LandingLine.Sweep.pausingLine(LandingLine.Sweep.current()));};
+    exit 1 unless $c =~ /\Q$l\E\s*\Q$r\E\s*if \(line == null\) return;\s*StringBuilder (\w+) = new StringBuilder\(line\);/;
+    my $big = $1;
+    exit 1 unless $c =~ /b\.setContentText\(line\);/;
+    exit 1 unless $c =~ /b\.setStyle\(new Notification\.BigTextStyle\(\)\.setBigContentTitle\(title\)\.bigText\(\Q$big\E\)\);/;
+    exit 1 unless $c =~ /catch \(Throwable /;
+    exit 1 if $c =~ /Log\.\w+\([^;]*\+\s*(?:line|\w+)\b/;
+    exit 0;' <<<"$apl" || bad=1
 
   pin N2 "applyHoldActions gates on offer and adds Pause and Stop as immutable getService intents" '
     my $B = $ENV{B_RE};
@@ -153,10 +187,11 @@ sources() {
     my $ok = 0;
     while ($arm =~ /if \(\Q$g\E\) $B/g) {
       my $blk = $1;
-      $ok = 1 if $blk =~ /HoldNotice\.HOLD_PAUSE\.equals\(\Q$v\E\)\)\s*SweepHold\.pause\(passCard\(\)\);/
+      $ok = 1 if $blk =~ /HoldNotice\.HOLD_PAUSE\.equals\(\Q$v\E\)\)\s*\{\s*SweepHold\.pause\(passCard\(\)\);\s*long (\w+) = LandingLine\.Sweep\.current\(\);\s*LandingLine\.Sweep\.requestPause\(\1, LandingLine\.Sweep\.inFlightLabel\(\1\)\);\s*tellCard\(\);\s*\}/
               && $blk =~ /HoldNotice\.HOLD_STOP\.equals\(\Q$v\E\)\)\s*SweepHold\.stop\(\);/
               && $blk !~ /HOLD_STOP\.equals\(\Q$v\E\)\)\s*SweepHold\.pause/
-              && $blk !~ /HOLD_PAUSE\.equals\(\Q$v\E\)\)\s*SweepHold\.stop/;
+              && $blk !~ /HOLD_PAUSE\.equals\(\Q$v\E\)\)\s*\{?\s*SweepHold\.stop/
+              && $blk !~ /requestStop/;
     }
     exit 1 unless $ok;
     exit 1 unless $arm =~ /if \(ACTIVE\.get\(\) > 0\) startForegroundNotice\(\);\s*else stopSelfSafely\(\);/;
@@ -227,5 +262,13 @@ mut "M9 the arm skips the offer re-check" "$U" 's/(final String hold = .*?)if \(
 mut "M10 the arm increments ACTIVE" "$U" 's/(if \(hold != null\) \{\n)/$1            ACTIVE.incrementAndGet();\n/' N3 || fails=$((fails+1))
 mut "M11 the arm leaves an idle service running" "$U" 's/if \(ACTIVE\.get\(\) > 0\) startForegroundNotice\(\); else stopSelfSafely\(\);/if (ACTIVE.get() > 0) startForegroundNotice();/' N3 || fails=$((fails+1))
 mut "M12 PASS_CARD is never reset" "$U" 's/^[ \t]*PASS_CARD = 0;[^\n]*\n//m' N4 || fails=$((fails+1))
+# NWP-20261223-14
+mut "M13 HoldNotice.line returns null while pausing" HoldNotice.java 's/return recorded != null \? recorded : LandingLine\.PAUSING;/return null;/' "C3 running, PAUSED, a record" || fails=$((fails+1))
+mut "M14 the notification Pause records nothing" "$U" 's/\n[ \t]*LandingLine\.Sweep\.requestPause\(current, LandingLine\.Sweep\.inFlightLabel\(current\)\);//' N3 || fails=$((fails+1))
+mut "M15 the notification Pause does not tell the card" "$U" 's/(LandingLine\.Sweep\.requestPause\(current, [^\n]*)\n[ \t]*tellCard\(\);/$1/' N3 || fails=$((fails+1))
+mut "M16 updateNoticeBytes drops the pausing line" "$U" 's/(private void updateNoticeBytes\(.*?)[ \t]*applyPausingLine\(b, t, bytes\);\n/$1/s' "N5 updateNoticeBytes" || fails=$((fails+1))
+mut "M17 startForegroundNotice drops the pausing line" "$U" 's/^[ \t]*applyPausingLine\(nb, [^\n]*\n//m' "N5 startForegroundNotice" || fails=$((fails+1))
+mut "M18 the pausing line is not the collapsed text" "$U" 's/^[ \t]*b\.setContentText\(line\);\n//m' N6 || fails=$((fails+1))
+mut "M19 the pausing line is not the first big-text line" "$U" 's/StringBuilder big = new StringBuilder\(line\);/StringBuilder big = new StringBuilder();/' N6 || fails=$((fails+1))
 if [ "$fails" -ne 0 ]; then echo "test-sweep-hold-notice-java: $fails mutant(s) NOT convicted"; exit 1; fi
 echo "test-sweep-hold-notice-java: every mutant convicted"

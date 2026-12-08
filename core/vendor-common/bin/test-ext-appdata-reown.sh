@@ -15,9 +15,9 @@
 #                       regex, since NWP-20261111-11: a look-alike listed earlier took the chown), rc 1 when it is
 #                       unresolvable, locals scoped. Without it a Unity/il2cpp game reads files/il2cpp/unity.ver
 #                       as EACCES and never starts after a roam (DIA-20260730);
-#   S1 (source, once)   roamd holds no `grep -m1 "^$<var> " /data/system/packages.list` lookup left and exactly four
+#   S1 (source, once)   roamd holds no `grep -m1 "^$<var> " /data/system/packages.list` lookup left and exactly five
 #                       exact awk lookups (reown_restored, reown_ext_appdata, odrestore's hold check, NWP-20261111-22;
-#                       od_served_copy's owner, NWP-20261121-02).
+#                       od_served_copy's owner, NWP-20261121-02; conv_dest_owned, convswap's owner test, NWP-20261211-03).
 #
 #   bash test-ext-appdata-reown.sh              # the cases, under every shell present (bash, sh, dash, mksh)
 #   bash test-ext-appdata-reown.sh --mutate     # ... plus mutants of roamd that must each CONVICT
@@ -206,8 +206,8 @@ echo "$own"'
   sh=source
   n=$(grep -cE 'grep -m1 "\^\$[A-Za-z_]* " /data/system/packages\.list' "$f")
   c=$(grep -cF -- "$LOOKUP" "$f")
-  if [ "$n" = 0 ] && [ "$c" = 4 ]; then ok "S1 no grep-regex packages.list lookup left, four exact lookups"
-  else bad "S1 no grep-regex packages.list lookup left, four exact lookups" "old-form lines $n (want 0), exact lookups $c (want 4)"; fi
+  if [ "$n" = 0 ] && [ "$c" = 5 ]; then ok "S1 no grep-regex packages.list lookup left, five exact lookups"
+  else bad "S1 no grep-regex packages.list lookup left, five exact lookups" "old-form lines $n (want 0), exact lookups $c (want 5)"; fi
   [ -z "$HARN" ] || { echo "HARNESS ERROR:$HARN" >&2; return 2; }
   say "passed $p, failed $x (shells:$SHELLS)"
   [ "$x" = 0 ]
@@ -239,11 +239,13 @@ L_RR_AWK='  appid=$(NW_PKG="$name" awk '"'"'$1 == ENVIRON["NW_PKG"] { print $2; 
 L_RR_OLD='  appid=$(grep -m1 "^$name " /data/system/packages.list 2>/dev/null | cut -d'"' '"' -f2)'
 L_OD_AWK='            _odappid=$(NW_PKG="$pkg" awk '"'"'$1 == ENVIRON["NW_PKG"] { print $2; exit }'"'"' /data/system/packages.list 2>/dev/null)'
 L_OD_OLD='            _odappid=$(grep -m1 "^$pkg " /data/system/packages.list 2>/dev/null | cut -d" " -f2)'
+L_CS_AWK='  _csappid=$(NW_PKG="$_cspkg" awk '"'"'$1 == ENVIRON["NW_PKG"] { print $2; exit }'"'"' /data/system/packages.list 2>/dev/null)'
+L_CS_OLD='  _csappid=$(grep -m1 "^$_cspkg " /data/system/packages.list 2>/dev/null | cut -d" " -f2)'
 for pair in "reown_ext_appdata:$L_DATA" "reown_ext_appdata:$L_OBB" "reown_ext_appdata:$L_TGT" "reown_ext_appdata:$L_GUARD" \
             "reown_ext_appdata:$L_LOC" "reown_ext_appdata:$L_AWK" "remap_tree:$L_RGUARD" "remap_tree:$L_RCHOWN" "remap_tree:$L_RLOC"; do
   [ "$(fn_of "$SUT" "${pair%%:*}" | grep -cxF -- "${pair#*:}")" = 1 ] || { echo "EXTRACTION FAILED: anchor line not unique in ${pair%%:*} of $SUT: ${pair#*:}" >&2; exit 2; }
 done
-for l in "$L_RR_AWK" "$L_OD_AWK"; do
+for l in "$L_RR_AWK" "$L_OD_AWK" "$L_CS_AWK"; do
   [ "$(grep -cxF -- "$l" "$SUT")" = 1 ] || { echo "EXTRACTION FAILED: anchor line not unique in $SUT: $l" >&2; exit 2; }
 done
 # conv <name> <mutant-file>: run the suite on the mutant
@@ -293,5 +295,6 @@ mut "M11 the exact lookup reverted to the old grep regex (E8)" reown_ext_appdata
 mut_src "M12 reown_restored's lookup reverted to the grep regex (S1)" "$L_RR_AWK" "$L_RR_OLD"
 mut_src "M13 reown_ext_appdata's lookup reverted to the grep regex (S1)" "$L_AWK" "$L_OLDGREP"
 mut_src "M14 odrestore's lookup reverted to the grep regex (S1)" "$L_OD_AWK" "$L_OD_OLD"
+mut_src "M15 conv_dest_owned's lookup reverted to the grep regex (S1)" "$L_CS_AWK" "$L_CS_OLD"
 [ "$MFAIL" = 0 ] || exit 1
 echo "all mutants convicted"

@@ -171,14 +171,16 @@ func TestSkipNoticeOldVaultSurvivesRotation(t *testing.T) {
 }
 
 // skipNoticeFix is one profile on a test store, phone A (which acts) and phone B (which signed in with the old
-// passphrase and skips). B holds the bare receipt for the vault it restored, and a scope receipt naming something
+// passphrase and skips). B restored the first head h0 (a vault that never sealed, LastSeal 0), then sealed once for
+// real: h1, whose vault want carries the save time. B's bare receipt names h1, and a scope receipt names something
 // else, so a mutant that opens the DK from the scope's receipt opens nothing.
 type skipNoticeFix struct {
 	s                *skipNoticeStore
 	base             string
 	name, oldp, newp string
 	dirA, dirB       string
-	h0               string
+	h0, h1           string
+	want             *vault // the vault at h1, read back from the store: want.LastSeal is the last landed save
 	dk0              []byte
 	src              string
 	unitID           string
@@ -186,7 +188,11 @@ type skipNoticeFix struct {
 
 const skipNoticeLabel = "Test Phone 7"
 
-var skipNoticeClock = time.Unix(1_800_000_037, 0)
+// setSkipClock pins the skip's own clock d after the last landed save, so a writer that names the skip's time fails.
+func (f *skipNoticeFix) setSkipClock(d time.Duration) {
+	at := time.Unix(f.want.LastSeal, 0).Add(d)
+	skipNoticeNow = func() time.Time { return at }
+}
 
 func newSkipNoticeFix(t *testing.T, name string) *skipNoticeFix {
 	t.Helper()
@@ -206,7 +212,6 @@ func newSkipNoticeFix(t *testing.T, name string) *skipNoticeFix {
 	oldLP, oldModel, oldUP, oldNow := deviceLabelPath, deviceModelFn, unitIDPath, skipNoticeNow
 	deviceLabelPath, unitIDPath = lp, up
 	deviceModelFn = func() string { return "Model Seed" }
-	skipNoticeNow = func() time.Time { return skipNoticeClock }
 	t.Cleanup(func() { deviceLabelPath, deviceModelFn, unitIDPath, skipNoticeNow = oldLP, oldModel, oldUP, oldNow })
 	if err := os.WriteFile(filepath.Join(f.src, "note.txt"), []byte("unsaved work"), 0o600); err != nil {
 		t.Fatal(err)
@@ -224,6 +229,22 @@ func newSkipNoticeFix(t *testing.T, name string) *skipNoticeFix {
 	}
 	f.phoneB(t)
 	writeRestoreReceipt(profileRefV2(name, f.oldp), f.h0)
+	// NWP-20261225-15: one real seal on phone B lands h1; its receipt advance is what the notice's time reads.
+	out := captureStdout(t, func() { pushProfile(f.base, name, f.oldp, f.src) })
+	if sealRefused {
+		t.Fatalf("setup: the landed seal was refused\n%s", out)
+	}
+	f.h1 = getRef(f.base, headKey(f.base, name, f.oldp))
+	if f.h1 == "" || f.h1 == f.h0 {
+		t.Fatalf("setup: the seal did not land a new bare head\n%s", out)
+	}
+	if f.want, isV = parseVault(getHeadBlob(f.base, f.h1)); !isV || f.want.LastSeal == 0 {
+		t.Fatal("setup: the landed head is not a vault with a save time")
+	}
+	if got := restoreReceiptHead(profileRefV2(name, f.oldp)); got != f.h1 {
+		t.Fatalf("setup: the landed seal did not advance the bare receipt to its head: %.12s", got)
+	}
+	f.setSkipClock(7 * time.Minute)
 	other := sha256.Sum256([]byte("a scope manifest head, not the vault"))
 	writeRestoreReceipt(profileRefV2(name+"#de", f.oldp), hex.EncodeToString(other[:]))
 	return f
@@ -277,8 +298,8 @@ func (f *skipNoticeFix) checkNotice(t *testing.T, want string) {
 	if err := json.Unmarshal(pt, &m); err != nil {
 		t.Fatalf("the notice is not JSON: %v", err)
 	}
-	if len(m) != 2 || m["phone"] != skipNoticeLabel || m["time"] != float64(skipNoticeClock.Unix()/60*60) {
-		t.Fatalf("the notice must hold exactly {phone %q, time %d}; got %v", skipNoticeLabel, skipNoticeClock.Unix()/60*60, m)
+	if len(m) != 2 || m["phone"] != skipNoticeLabel || m["time"] != float64(skipNoticeMinute(f)) {
+		t.Fatalf("the notice must hold exactly {phone %q, time %d} (the last landed save); got %v", skipNoticeLabel, skipNoticeMinute(f), m)
 	}
 	if strings.Contains(string(pt), f.unitID) || regexp.MustCompile(`[0-9a-fA-F]{16,}`).Match(pt) {
 		t.Fatalf("the notice carries a unit id or a long hex run: %s", pt)
@@ -334,7 +355,10 @@ func TestSkipNoticeNotWrittenAfterDelete(t *testing.T) {
 func TestSkipNoticeFailedRecoveryReadWritesNothing(t *testing.T) {
 	f := newSkipNoticeFix(t, "skn-t3")
 	want := skipNoticeWant(f.dk0)
-	v, _ := parseVault(getHeadBlob(f.base, f.h0))
+	v, isV := parseVault(getHeadBlob(f.base, f.h1))
+	if !isV || v.LastSeal != f.want.LastSeal || v.RecoveryRef == "" {
+		t.Fatal("setup: the landed vault has no save time or no recovery entry point")
+	}
 	f.rotate(t)
 	f.s.failGet(v.RecoveryRef, true)
 	refs0, blobs0 := f.s.snapshot()
@@ -354,18 +378,91 @@ func TestSkipNoticeFailedRecoveryReadWritesNothing(t *testing.T) {
 func TestSkipNoticeWrittenWhenVaultNamesNoRecovery(t *testing.T) {
 	f := newSkipNoticeFix(t, "skn-t4")
 	want := skipNoticeWant(f.dk0)
-	v, _ := parseVault(getHeadBlob(f.base, f.h0))
-	v.RecoveryRef = ""
+	v, _ := parseVault(getHeadBlob(f.base, f.h1))
+	v.RecoveryRef = "" // the save time stays
 	signVault(v, f.dk0)
-	h1 := postBlob(f.base, serializeVault(v))
-	writeRestoreReceipt(profileRefV2(f.name, f.oldp), h1)
+	h2 := postBlob(f.base, serializeVault(v))
+	writeRestoreReceipt(profileRefV2(f.name, f.oldp), h2)
 	putRef(f.base, profileRefV2(f.name, f.oldp), "") // the bare head is a tombstone
 	out := f.push(t, f.name)
 	if !strings.Contains(out, "push: skip notice written") {
 		t.Fatalf("want the written outcome line:\n%s", out)
 	}
-	if _, ok := f.s.ref(want); !ok {
+	val, ok := f.s.ref(want)
+	if !ok {
 		t.Fatal("a vault naming no recovery entry point did not get the notice")
+	}
+	pt, ok := unwrap(f.dk0, val)
+	var rec skipNoticeRecord
+	if !ok || json.Unmarshal(pt, &rec) != nil {
+		t.Fatal("the notice does not open under the profile DK")
+	}
+	if rec.Time != skipNoticeMinute(f) {
+		t.Fatalf("the notice names %d, want the last landed save's minute %d", rec.Time, skipNoticeMinute(f))
+	}
+}
+
+// TestSkipNoticeTimeIsTheLastLandedSave: h48 #5 as recorded 2026-12-04 (device batch 6 named the skip's 06:26 where
+// the right time was the 06:11 save phone B restored). A change made after the last landed save, a rotation on phone
+// A, then two skips on phone B minutes apart: each notice names the last landed save, never either skip.
+func TestSkipNoticeTimeIsTheLastLandedSave(t *testing.T) {
+	f := newSkipNoticeFix(t, "skn-t7")
+	want := skipNoticeWant(f.dk0)
+	if err := os.WriteFile(filepath.Join(f.src, "note.txt"), []byte("the change that never reached the store"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f.rotate(t)
+	_, blobs0 := f.s.snapshot()
+
+	f.setSkipClock(9 * time.Minute)
+	out := f.push(t, f.name+"#de") // the scope exit
+	if !strings.Contains(out, "bare head is a TOMBSTONE") || !strings.Contains(out, "push: skip notice written") {
+		t.Fatalf("the scope push did not take the scope tombstone exit and write the notice:\n%s", out)
+	}
+	f.checkNotice(t, want)
+
+	f.setSkipClock(15 * time.Minute)
+	out = f.push(t, f.name) // the bare exit
+	if !strings.Contains(out, "tombstoned -> skip") || !strings.Contains(out, "push: skip notice written") {
+		t.Fatalf("the bare push did not take the bare tombstone exit and write the notice:\n%s", out)
+	}
+	f.checkNotice(t, want)
+
+	if got := restoreReceiptHead(profileRefV2(f.name, f.oldp)); got != f.h1 {
+		t.Fatal("a skip moved the bare restore receipt off the last landed head")
+	}
+	if _, blobs1 := f.s.snapshot(); !reflect.DeepEqual(blobs0, blobs1) {
+		t.Fatal("a skip stored a blob: the change reached the store")
+	}
+}
+
+// TestSkipNoticeNotWrittenWithoutASaveTime: a receipt vault with LastSeal 0 (never sealed, or older than
+// DIA-20260625-05) has no true time to name, so neither tombstone exit writes a notice, and the skip stays a skip.
+func TestSkipNoticeNotWrittenWithoutASaveTime(t *testing.T) {
+	f := newSkipNoticeFix(t, "skn-t8")
+	want := skipNoticeWant(f.dk0)
+	v0, isV := parseVault(getHeadBlob(f.base, f.h0))
+	if !isV || v0.LastSeal != 0 {
+		t.Fatal("setup: the first head is not a vault without a save time")
+	}
+	f.rotate(t)
+	writeRestoreReceipt(profileRefV2(f.name, f.oldp), f.h0) // phone B's session restored h0 and never sealed
+	refs0, blobs0 := f.s.snapshot()
+	for _, p := range []string{f.name + "#de", f.name} {
+		out := f.push(t, p)
+		if !strings.Contains(out, "push: skip notice not written (no save time)") {
+			t.Fatalf("push %q: want the no-save-time line:\n%s", p, out)
+		}
+		if !strings.Contains(out, "bare head is a TOMBSTONE") && !strings.Contains(out, "tombstoned -> skip") {
+			t.Fatalf("push %q: did not take a tombstone exit:\n%s", p, out)
+		}
+	}
+	refs1, blobs1 := f.s.snapshot()
+	if _, ok := refs1[want]; ok {
+		t.Fatal("a vault with no save time got a notice")
+	}
+	if !reflect.DeepEqual(refs0, refs1) || !reflect.DeepEqual(blobs0, blobs1) {
+		t.Fatal("a skip with no save time stored something")
 	}
 }
 

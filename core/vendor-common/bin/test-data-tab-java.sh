@@ -9,10 +9,14 @@
 #   S1 showStorage() and showYourData() are exactly showData();
 #   S2 showData builds the Storage card, then the Your data card, then finishMenuScreen(ll), loadSealDelta() and
 #      startSaveLinesPoll(savedHeadTv), in that order (a tabRoot(ProfileTabs.Tab.DATA) may come first);
-#   S3 buildYourDataCard calls addSaveModeRow( once, after Restore a snapshot and before dataStatusTv;
+#   S3 buildYourDataCard calls addSaveModeRow( once, after Restore a snapshot;
 #   S4 showYourApps has no Save automatically row;
 #   S5 buildStorageCard keeps its three actions and has no setContentView;
-#   S6 no 0x colour literal or parseColor in the five new methods or DataTab.java.
+#   S6 no 0x colour literal or parseColor in the five new methods or DataTab.java;
+#   S7 (NWP-20261225-19) buildYourDataCard adds Back up now, dataStatusTv, dataBar, then the Export/Restore row, each
+#      once, so a tap's start, progress and refusal are drawn under the button, not below the tab bar;
+#   S8 (NWP-20261225-19) doBackup brings that line into view once, from a layout callback, after its "Backing up…"
+#      line and before its Thread starts, so progress and the verdict never scroll the screen again.
 #
 # ⚠ IT FAILS WHEN THERE IS NO JAVAC, IT NEVER SKIPS. javac comes from PATH, else from the build host's JDK below.
 #
@@ -100,4 +104,15 @@ mut "M7 a 0xFF0B0F14 literal in dataCard" screen 's/cbg\.setColor\(FIELD_BG\);\n
 mut "M8 Plans & buying storage is dropped" screen \
   's/\n *ll\.addView\(secondaryButton\("Plans & buying storage", \(\) -> showPlans\(\)\), btnLp\(dp\(10\)\)\);//' S5 \
   || fails=$((fails+1))
-[ "$fails" -eq 0 ] && echo "== all 8 mutations convicted" || { echo "== $fails mutation(s) not convicted"; exit 1; }
+mut "M9 the status line back at the card's end" screen \
+  's/\n *ll\.addView\(dataStatusTv, dlp\);//; s/(\n( +)addSaveModeRow\(ll\);)/$1\n$2ll.addView(dataStatusTv, dlp);/' S7 \
+  || fails=$((fails+1))
+mut "M10 the bar above Back up now" screen \
+  's/\n *ll\.addView\(dataBar, barLp\);//; s/(\n( +))(ll\.addView\(accentButton\("Back up now")/$1ll.addView(dataBar, barLp);$1$3/' S7 \
+  || fails=$((fails+1))
+mut "M11 the tap's scroll is removed" screen 's/\n *st\.requestRectangleOnScreen\(new android\.graphics\.Rect\([^;]*;//' S8 \
+  || fails=$((fails+1))
+mut "M12 the scroll runs inside the poll loop" screen \
+  'my $b; s/(\n +final View bar = dataBar;.*?\n +st\.requestLayout\(\);[^\n]*)//s and $b = $1; s/(\n +misses = 0;)/$1$b/' S8 \
+  || fails=$((fails+1))
+[ "$fails" -eq 0 ] && echo "== all 12 mutations convicted" || { echo "== $fails mutation(s) not convicted"; exit 1; }

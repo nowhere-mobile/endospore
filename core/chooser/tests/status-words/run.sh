@@ -120,7 +120,8 @@ k3() {
 }
 k3
 
-# K4: coldLockStatusLine still formats the three replies coldLockWhy reads.
+# K4: coldLockStatusLine still formats the replies coldLockWhy reads: the queue wait's three fields, the bounded
+# wait's four (NWP-20261226-05), LOCKING and NONE.
 k4() {
   local cs lit
   cs=$(body_go coldLockStatusLine)
@@ -129,7 +130,8 @@ k4() {
     return
   fi
   pass "K4 control: coldLockStatusLine found"
-  for lit in 'fmt.Sprintf("WAITING %s %d", op, secs)' 'return "LOCKING"' 'return "NONE"'; do
+  for lit in 'fmt.Sprintf("WAITING %s %d", op, secs)' 'fmt.Sprintf("WAITING %s %d %d", op, secs, left)' \
+             'return "LOCKING"' 'return "NONE"'; do
     if has "$cs" "$lit"; then
       pass "K4 coldLockStatusLine holds $lit"
     else
@@ -152,6 +154,11 @@ k5() {
     pass "K5 the daemon's seal op is \"out\""
   else
     fail "K5 seal op" "coldlock_status_test.go no longer pins \"WAITING out 125\" -- change core/agent/main.go and ProfileActivity.coldLockWhy together"
+  fi
+  if has "$t" '"WAITING out 125 150"'; then
+    pass "K5 the daemon pins the bounded wait's four fields (NWP-20261226-05)"
+  else
+    fail "K5 bounded wait" "coldlock_status_test.go no longer pins \"WAITING out 125 150\" -- change core/agent/main.go and ProfileActivity.coldLockWhy together"
   fi
   if has "$cw" '"out".equals(f[1])'; then
     pass "K5 coldLockWhy reads the seal op as \"out\""

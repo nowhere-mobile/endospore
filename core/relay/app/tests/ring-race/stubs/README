@@ -2,5 +2,7 @@ Test-only stand-ins for the Android types RelayConnectionService.java uses, so t
 file UNCHANGED and drive its Telecom extras round trip (ExtrasRoundTripCases.java). They model only what the service
 calls. Bundle is a map. TelecomManager records the extras addNewIncomingCall receives; the cases hand that same bundle
 to ConnectionRequest, as Telecom does (TelecomManager.addNewIncomingCall: "passed through to the ConnectionService").
-Handler.post runs at once. com/nowhere/relay/ring holds stand-ins for RelayConnection and RelayPhoneAccount, which
-need notification and PhoneAccount types this suite does not model. None of these files is in any build.
+Handler.post runs at once. SystemClock returns SystemClock.fixed when a case sets it (InCallRoundTripCases.java, the
+in-call doors of NWP-20261221-03, which also compiles src/com/nowhere/relay/call UNCHANGED: PhoneBCall is pure Java).
+com/nowhere/relay/ring holds stand-ins for RelayConnection and RelayPhoneAccount, which need notification and
+PhoneAccount types this suite does not model. None of these files is in any build.

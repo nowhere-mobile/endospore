@@ -91,8 +91,11 @@ func isPlayDownloadPath(rel string) bool {
 // MediaProvider is already running when the restore lands, and it holds no file lock on its database, so every
 // outside write lands under the live provider (lynx 2026111001: the CE restore truncated external.db and its
 // -wal/-shm in place -> SQLITE_IOERR_FSTAT and a corrupt index). MediaProvider builds its index by scanning, as for
-// a new user. Like playDownloadRel this is a by-name exclusion of another app's files, not a list to grow: a
-// rename of the module or the files makes the skip silent and the files roam again.
+// a new user. picker.db is the photo picker's database, written by the same running provider: lynx device batch 3
+// (NWP-20261203-42) showed the CE restore writing picker.db, -wal and -shm under it. Like playDownloadRel this is a
+// by-name exclusion of another app's files, not a list to grow: a MediaProvider database joins it only from a device
+// observation of it being written under the live provider, as picker.db did. A rename of the module or the files
+// makes the skip silent and the files roam again.
 var (
 	mediaProviderPkgs = map[string]bool{
 		"com.android.providers.media.module":        true,
@@ -101,13 +104,14 @@ var (
 	mediaProviderDBNames = map[string]bool{
 		"external.db": true, "external.db-wal": true, "external.db-shm": true, "external.db-journal": true,
 		"internal.db": true, "internal.db-wal": true, "internal.db-shm": true, "internal.db-journal": true,
+		"picker.db": true, "picker.db-wal": true, "picker.db-shm": true, "picker.db-journal": true,
 	}
 )
 
 // isMediaProviderDBRel reports whether rel (slash form, relative to a CE or #de scope root) is exactly
-// <pkg>/databases/<db><sfx> for a MediaProvider module, external.db or internal.db, and "", -wal, -shm or
-// -journal. Nothing else: not the databases dir, not another file in it, and not the same names deeper (so the
-// #media scope, whose rels start at Android/ or a user folder, never matches). NWP-20261202-02: every seal walker
+// <pkg>/databases/<db><sfx> for a MediaProvider module, external.db, internal.db or picker.db (NWP-20261225-11),
+// and "", -wal, -shm or -journal. Nothing else: not the databases dir, not another file in it, and not the same
+// names deeper (so the #media scope, whose rels start at Android/ or a user folder, never matches). NWP-20261202-02: every seal walker
 // skips these files (priced for the shrink guard, as Play's cache) and untarFrom never writes them.
 func isMediaProviderDBRel(rel string) bool {
 	parts := strings.Split(strings.TrimPrefix(rel, "/"), "/")
@@ -464,6 +468,7 @@ type mediaServer struct {
 		done, total int64
 		left        int
 		waiting     bool // NWP-20261207-11: the lander is parked on transient fetch errors, published RESTORE-WAITING
+		heldApps    int  // NWP-20261218-03: every pending rel is a held one, of this many parked apps, published RESTORE-HELD
 	}
 }
 
@@ -523,13 +528,18 @@ func (s *mediaServer) markDamaged(key, rel string, i int) {
 }
 
 // setRestoring publishes the lander's progress (NWP-20261201-14): numbers only, and left 0 ends the line.
-func (s *mediaServer) setRestoring(done, total int64, left int) {
+// NWP-20261218-03: heldApps > 0 says every rel left is a held one (its app parked until its hand-back), and how many
+// distinct apps they belong to: the RESTORE-HELD line, written only with the RESTORING line. Left 0 clears it.
+func (s *mediaServer) setRestoring(done, total int64, left, heldApps int) {
 	s.progMu.Lock()
 	defer s.progMu.Unlock()
 	if s.progPath == "" {
 		return
 	}
-	s.restoring.done, s.restoring.total, s.restoring.left = done, total, left
+	if left <= 0 || heldApps < 0 {
+		heldApps = 0
+	}
+	s.restoring.done, s.restoring.total, s.restoring.left, s.restoring.heldApps = done, total, left, heldApps
 	s.writeProg()
 }
 
@@ -801,6 +811,10 @@ func (s *mediaServer) writeProg() {
 	if s.restoring.left > 0 && s.restoring.waiting {
 		// NWP-20261207-11: the lander is parked on transient fetch errors -- the token alone, no number (§6, O3).
 		lines += "RESTORE-WAITING\n"
+	}
+	if s.restoring.left > 0 && s.restoring.heldApps > 0 {
+		// NWP-20261218-03: only held app files are left -- a count of apps, never a package name (§6).
+		lines += fmt.Sprintf("RESTORE-HELD %d\n", s.restoring.heldApps)
 	}
 	tmp := s.progPath + ".tmp"
 	if os.WriteFile(tmp, []byte(lines), 0o600) == nil {

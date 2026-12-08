@@ -12,6 +12,8 @@
 # intent to SimCaseReceiver with FLAG_INCLUDE_STOPPED_PACKAGES; the receiver is not exported and stores the decoded
 # case; and showSettings draws the line under the Preferences card, only under SettingsRows.simLine (no throwaway).
 # NWP-20261213-06 moved the line from Preferences into Settings (docs/product-decisions.md 2026-11-20).
+# NWP-20261220-13 made it the second line of the "Mobile data, hotspot, location" row (Superseded: "draws the line
+# under the Preferences card" -- it is that row's second line, inside the card, under the same SettingsRows.simLine).
 #
 # ⚠ IT FAILS WHEN THERE IS NO JAVAC, IT NEVER SKIPS (a suite that quietly passes because its tool is missing reads
 # exactly like one that ran). javac comes from PATH, else from the build host's JDK below; the version is printed first.
@@ -151,8 +153,13 @@ pins() {
   [ -n "$b" ] || { echo "  PIN P9 ProfileActivity has no showSettings" >&2; return 1; }
   [ "$(count "$b" 'ForeignSimLine.line(SimCaseReceiver.stored())')" -eq 1 ] || {
     echo "  PIN P9 showSettings does not read ForeignSimLine.line(SimCaseReceiver.stored()) exactly once" >&2; return 1; }
-  printf '%s\n' "$b" | perl -0ne 'exit(/sectionCard\(ll, "Preferences", [^\n]*\n(?:\s*\/\/[^\n]*\n)*\s*String simLine = SettingsRows\.simLine\(st, offline, hasName\) \? ForeignSimLine\.line\(SimCaseReceiver\.stored\(\)\) : null;\n\s*if \(simLine != null\) \{.*?ll\.addView\(note, nlp\);\n\s*\}\n.*?if \(SettingsRows\.delete\(st, offline, hasName\)\) \{/s ? 0 : 1)' || {
-    echo "  PIN P9 showSettings does not draw the line under SettingsRows.simLine, directly under the Preferences card, before the Delete link" >&2; return 1; }
+  # (Superseded by NWP-20261220-13: "directly under the Preferences card" -- the line is the second line of the
+  # "Mobile data, hotspot, location" row, under SettingsRows.net, inside the Preferences card, and no paragraph draws
+  # it. test-settings-tab-java.sh PIN I3 pins the same from its side.)
+  printf '%s\n' "$b" | perl -0ne 'exit(/\n\s*String simLine = SettingsRows\.simLine\(st, offline, hasName\) \? ForeignSimLine\.line\(SimCaseReceiver\.stored\(\)\) : null;\n.*?\n\s*if \(SettingsRows\.net\(st, offline, hasName, [^{]*\{\n\s*labels\.add\("Mobile data, hotspot, location"\);[^\n]*\n\s*icons\.add\(SettingsValues\.ICON_NETWORK\); values\.add\(SettingsValues\.network\(simLine\)\);\n\s*\}\n.*?settingsCard\(ll, "Preferences", [^\n]*\n.*?if \(SettingsRows\.delete\(st, offline, hasName\)\) \{/s ? 0 : 1)' || {
+    echo "  PIN P9 showSettings does not make the line the network row's second line, under SettingsRows.simLine, in the Preferences card, before the Delete link" >&2; return 1; }
+  if [[ "$b" == *'setText(simLine)'* ]]; then
+    echo "  PIN P9 showSettings still draws the line as a paragraph" >&2; return 1; fi
   return 0
 }
 

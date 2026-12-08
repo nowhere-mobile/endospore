@@ -54,7 +54,7 @@ mut() { # mut <label> <perl-expr> <case the mutant must fail>
 fails=0
 mut "T1 APPLYING does not hold" 's/ \|\| otaStatusLine\.startsWith\("APPLYING"\)//' \
   "held: 'APPLYING 0.6.0' holds a sign-in" || fails=$((fails+1))
-mut "T2 the update check removed" 's/            if \(signInHeldForUpdate\(otaStatusAndProg\(\)\[0\]\)\) \{\n.*?\n            \}\n//s' \
+mut "T2 the update check removed" 's/            if \(signInHeldForUpdate\(tp\.otaState\)\) \{\n.*?\n            \}\n//s' \
   "wiring: the update check comes after the create refusal and before GET-PARKED-CREDIT" || fails=$((fails+1))
 mut "T3 the ROAM-IN arm keeps the user" 's/(if \(replyIsOtaRefusal\(reply\)\) \{\n)\s*if \(uid >= 0\) stopRoamUser\(uid\);\n/$1/' \
   "wiring: a ROAM-IN answered ERR-OTA stops the user, says why and returns before the verdict" || fails=$((fails+1))

@@ -1413,6 +1413,7 @@ func handleRestartUnsaved(conn net.Conn, dest string) {
 		return
 	}
 	if sealAnnounced() {
+		fmt.Fprintf(os.Stderr, "[logind] restart-unsaved user %s: BUSY -- a seal is running or queued\n", uid)
 		fmt.Fprint(conn, "BUSY seal\n")
 		return
 	}
@@ -1451,6 +1452,7 @@ func handleRestartUnsaved(conn net.Conn, dest string) {
 	select {
 	case laneRW.slot <- struct{}{}:
 	case <-time.After(endUnsavedSlotWait):
+		fmt.Fprintf(os.Stderr, "[logind] restart-unsaved user %s: BUSY -- the worker slot stayed held\n", uid)
 		fmt.Fprint(conn, "BUSY slot\n")
 		return
 	}

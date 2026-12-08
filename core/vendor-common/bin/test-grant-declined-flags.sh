@@ -173,7 +173,7 @@ suite() {  # suite <roamd.sh> [quiet] -> 0 all ok, 1 a case failed, 2 the harnes
 
   # W1: the call sites, once. Login declines (no filter); odrestore passes its first-install flag; nothing else declines.
   sh=script; why=""
-  [ "$(grep -c '^    _tt=$(_ms); grant_perms_for "$uid"; _tlog grant-135 "$_tt"$' "$f")" = 1 ] \
+  [ "$(grep -c '^    _tt=$(_ms); _pc; _gpp0=$_PC; grant_perms_for "$uid"; _pc; _gpp1=$_PC; _tlog grant-135 "$_tt"$' "$f")" = 1 ] \
     || why="$why the login call is not 'grant_perms_for \"\$uid\"';"
   [ "$(grep -c '^      grant_perms_for "$uid" "$pkg" "$_first" ${odbatch:+"$odbatch"}$' "$f")" = 1 ] \
     || why="$why odrestore does not pass its first-install flag as DECLINES;"

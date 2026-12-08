@@ -103,9 +103,9 @@ final class PassReveal {
         if (b != null) b.setToggleEnabled(enabled, alpha);
     }
 
-    /** Hide the toggle entirely for fields where reveal is not wanted. The cold-lock resume screen uses this for
-     *  a NUMERIC PIN: that was a deliberate call (a short PIN is far less error-prone than a passphrase, so the
-     *  reveal buys little and costs shoulder-surfing risk), and this keeps it, rather than silently reversing it. */
+    /** Hide the toggle entirely for fields where reveal is not wanted. The cold-lock resume screen no longer hides
+     *  it for a PIN (NWP-20260823-08 (i)), and since NWP-20261218-17 a PIN resume has no field at all: its pad carries
+     *  its own eye ({@link #eye}). */
     static void setToggleVisible(EditText f, boolean visible) {
         RevealBox b = boxOf(f);
         if (b != null) b.setToggleVisible(visible);
@@ -120,6 +120,27 @@ final class PassReveal {
         View target = (b != null) ? b : f;
         target.setVisibility(visible ? View.VISIBLE : View.GONE);
         if (!visible && b != null) b.setRevealed(false);  // never leave a hidden field revealed for its next show
+    }
+
+    /** NWP-20261218-17: the same eye for a secret that is not an EditText -- the cold-lock PIN pad, whose digits are
+     *  never in a text field. The caller owns the reveal state and calls {@link #showEye} whenever it changes. */
+    static ImageView eye(Context c, int tint) {
+        float d = c.getResources().getDisplayMetrics().density;
+        ImageView b = new ImageView(c);
+        b.setImageDrawable(new EyeDrawable(tint, d));
+        b.setScaleType(ImageView.ScaleType.CENTER);
+        b.setClickable(true);
+        b.setFocusable(true);
+        b.setBackground(null);
+        showEye(b, false, "PIN");
+        return b;
+    }
+
+    /** Draw {@code b} (made by {@link #eye}) slashed while {@code revealed}, and announce the action a tap does next. */
+    static void showEye(ImageView b, boolean revealed, String secret) {
+        if (b.getDrawable() instanceof EyeDrawable) ((EyeDrawable) b.getDrawable()).setSlashed(revealed);
+        b.invalidate();
+        b.setContentDescription((revealed ? "Hide " : "Show ") + secret);
     }
 
     private static RevealBox boxOf(EditText f) {

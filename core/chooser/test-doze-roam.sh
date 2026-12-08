@@ -461,6 +461,7 @@ PIN
 )
 PIN_LOGOFF=$(cat <<'PIN'
     private void doLogoffImpl(final boolean forInstall) {
+        SignOutBegunReceiver.sendBegun(this); // NWP-20261220-16: FIRST, so the gate's hand-switch watcher stands aside
         mirrorWifiToGate(); // #98: capture BEFORE the session stops (best-effort)
         DozeAppsMirror.capture(this); // NWP-20261002-02: seal this profile's own Doze-exempt apps. Removes nothing
                                       // (NWP-20261002-03): the gate drops them when this user is removed, so a
@@ -537,7 +538,7 @@ c_apply(){     once "$PIN_APPLY" "$1"; }      # read outside the lock; read + re
 c_applycall(){ once "$PIN_APPLYCALL" "$1"; }  # provision -> prefs -> doze apply -> home role, contiguous
 c_lockshared(){ once "$PIN_LOCK" "$1"; }      # PUSH_DOZE_LOCK is package-visible to the sweep
 c_appcall(){   once "$PIN_APPCALL" "$1"; }    # NowhereApp registers the sweep at process birth
-c_logoff(){    once "$PIN_LOGOFF_WRAP" "$1" && once "$PIN_LOGOFF" "$1"; }  # doLogoff routes through doLogoffImpl (NWP-20261017-17), whose 2nd statement is the capture, before LOGOUT is sent
+c_logoff(){    once "$PIN_LOGOFF_WRAP" "$1" && once "$PIN_LOGOFF" "$1"; }  # doLogoff routes through doLogoffImpl (NWP-20261017-17), whose 3rd statement is the capture (after the SignOutBegun send, NWP-20261220-16), before LOGOUT is sent
 c_relogin(){   once "$PIN_RELOGIN" "$1"; }    # capture sits between the Wi-Fi capture and the RELOGIN connect
 c_dispatch(){  once "$PIN_DISPATCH" "$1" && [ "$(grep -c '"GET-DOZE-APPS"' "$1")" = "1" ]; }  # ... and nothing else in main.go answers the verb
 c_handler(){   once "$PIN_HANDLER" "$1" && [ "$(grep -c '"doze-apps\.out"' "$1")" = "2" ]; }  # framed, ONE write; in main.go only it + the offline truncation name the file

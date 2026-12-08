@@ -92,7 +92,7 @@ suite() {
   case "$thread" in *"b.setChecked(seen != null && seen);"*) ;; *) echo "  PIN   the switch is not set from the read value" >&2; return 1 ;; esac
   n=$(printf '%s\n' "$screen" | grep -c 'setChecked(want\|setChecked(!want\|setChecked(c)' || true)
   [ "$n" = 0 ] || { echo "  PIN   the switch is set from the tapped value" >&2; return 1; }
-  case "$thread" in *"GateMobileData.toast(want, seen)"*) ;; *) echo "  PIN   the toast does not say what was read" >&2; return 1 ;; esac
+  case "$thread" in *"GateMobileData.toast(want, seen)"*) ;; *) echo "  PIN   the notice does not say what was read" >&2; return 1 ;; esac
 
   # P4: the read.
   case "$data" in *".isDataEnabled()"*) ;; *) echo "  PIN   gateDataOn does not read isDataEnabled()" >&2; return 1 ;; esac

@@ -31,8 +31,21 @@ public final class HelpPagesCases {
     /** NWP-20261124-15: Gate settings' sun/moon step. The owner can hide the sun/moon (GateLookGlyph.OWNER_ONLY_KEY),
      *  so the step says the owner can lock the look in Owner settings (NWP-20261130-13). */
     static final String WANT_GATE_LOOK =
-            "The sun or moon left of ? switches between light and dark, unless the owner has locked the look in Owner "
-                    + "settings.";
+            "The sun or moon in the shade switches between light and dark, unless the owner has locked the look in "
+                    + "Owner settings.";
+
+    /** NWP-20261224-07 (docs/product-decisions.md 2026-12-03): the gate's controls moved from the top bar into the
+     *  gate's own shade, so Gate settings opens with the shade and names no top-right icon; Settings and the sun/moon
+     *  are shade buttons, and Owner settings' shield step names the shade. */
+    static final String WANT_GATE_SHADE =
+            "Swipe down from the top, or tap the handle, for Wi-Fi, Airplane mode and brightness. Find light and "
+                    + "dark, Owner settings, Help and Settings there too.";
+    /** NWP-20261225-14 (docs/product-decisions.md 2026-12-03): Airplane mode is a tile in the gate's shade, no longer
+     *  a gate Settings row; the step keeps the offline-session meaning. Wi-Fi stays a Settings step too. */
+    static final String WANT_GATE_AIRPLANE =
+            "Airplane mode is a tile in the shade. A sign-in with it on is an offline session.";
+    static final String WANT_GATE_SETTINGS = "Tap Settings in the shade. Wi-Fi: join a network.";
+    static final String WANT_OWNER_SHIELD = "Owner settings: the shield in the shade. Your device passphrase opens it.";
 
     /** NWP-20261126-03 (decision 2026-11-03): Store settings moved from Gate settings to Owner settings, so its
      *  sentence is part of Owner settings' Lock screen clock step (page 2 keeps 6 steps). NWP-20261130-14 (decision
@@ -99,6 +112,22 @@ public final class HelpPagesCases {
         pages("GateHelpPages", GateHelpPages.TITLES, GateHelpPages::body);
         check(Arrays.asList(GateHelpPages.body(1).split("\n\n")).contains(WANT_GATE_LOOK),
                 "GateHelpPages.body(1) has no step \"" + WANT_GATE_LOOK + "\"");
+        // NWP-20261224-07: the shade, first on Gate settings; Settings and the shield in the shade; no "top right".
+        check(GateHelpPages.body(1).split("\n\n")[0].equals(WANT_GATE_SHADE),
+                "GateHelpPages.body(1)'s first step is not \"" + WANT_GATE_SHADE + "\"");
+        check(Arrays.asList(GateHelpPages.body(1).split("\n\n")).contains(WANT_GATE_SETTINGS),
+                "GateHelpPages.body(1) has no step \"" + WANT_GATE_SETTINGS + "\"");
+        // NWP-20261225-14: Airplane mode is a tile in the shade; no Gate settings step names it as a Settings row.
+        check(Arrays.asList(GateHelpPages.body(1).split("\n\n")).contains(WANT_GATE_AIRPLANE),
+                "GateHelpPages.body(1) has no step \"" + WANT_GATE_AIRPLANE + "\"");
+        check(!GateHelpPages.body(1).contains("Airplane mode:"),
+                "GateHelpPages.body(1) still names Airplane mode as a Settings row (\"Airplane mode:\")");
+        check(Arrays.asList(GateHelpPages.body(2).split("\n\n")).contains(WANT_OWNER_SHIELD),
+                "GateHelpPages.body(2) has no step \"" + WANT_OWNER_SHIELD + "\"");
+        for (int i = 0; i < GateHelpPages.TITLES.length; i++) {
+            String b = GateHelpPages.body(i).toLowerCase(Locale.ROOT);
+            check(!b.contains("top right") && !b.contains("top-right"), "GateHelpPages.body(" + i + ") names the top right");
+        }
         // NWP-20261126-03 (decision 2026-11-03): Store settings is named under Owner settings, not Gate settings.
         check(!GateHelpPages.body(1).contains("Store settings"), "GateHelpPages.body(1) still names Store settings");
         // NWP-20261130-14 (decision 2026-11-06): so is Backup, in the same step.

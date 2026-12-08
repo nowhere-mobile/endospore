@@ -69,7 +69,10 @@ mut() { # mut <label> <perl-expr> [<lines-that-must-change>]
   esac
 }
 fails=0
-mut "M1 the pending probe is sent unconditionally" 's/            if \(supersedeColdUid <= 0\) \{\n(                try \{ pendingColdUid = )/            if (true) {\n$1/' || fails=$((fails+1))
+# NWP-20261225-20: M1b replaces M1 ("the pending probe is sent unconditionally"), whose line is gone: roamLogin no
+# longer sends the probe; TapProbes does, and test-create-coldlock-java.sh's B3 ("the pending probe asked although a
+# uid was named") convicts that rule. M1b breaks the guard on the reply roamLogin still reads.
+mut "M1b the pending reply is read although a uid was named" 's/            if \(supersedeColdUid <= 0\) \{\n(                pendingColdUid = parsePendingColdLock\(tp\.pendingReply\);)/            if (true) {\n$1/' || fails=$((fails+1))
 mut "M2 pendingColdUid is fed to the credit probe" 's/parkedCreditProbeDue\(isCreate, supersedeColdUid, /parkedCreditProbeDue(isCreate, pendingColdUid > 0 ? pendingColdUid : supersedeColdUid, /' || fails=$((fails+1))
 mut "M3 the pending reap runs before the commit check" 's/(            int pendingColdUid = -1;\n)/$1            if (pendingColdUid > 0) { reapSupersededColdLock(appCtx, pendingColdUid, -1); }\n/' || fails=$((fails+1))
 mut "M4 the unlocked guard is dropped" 's/return pendingUid > 0 && pendingUid != newUid && !stillUnlocked;/return pendingUid > 0 \&\& pendingUid != newUid;/' || fails=$((fails+1))

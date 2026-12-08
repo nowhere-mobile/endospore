@@ -80,6 +80,9 @@ func storeXfer(req *http.Request, est int64) (*http.Response, error) {
 	total := atomic.AddInt64(&storeXferInflight, est)
 	c := *storeHTTP
 	c.Timeout = 0
+	if t := storeXferFresh.Load(); t != nil {
+		c.Transport = t // NWP-20261220-14: the sign-in's one no-byte stall retry dials a fresh connection
+	}
 	ctx, cancel := context.WithCancelCause(req.Context())
 	req = req.WithContext(ctx)
 	dl := time.NewTimer(storeXferDeadline(total))

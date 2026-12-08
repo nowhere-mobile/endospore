@@ -93,7 +93,10 @@ func TestConcurrentSafeCmd(t *testing.T) {
 		// NWP-20261118-06: the kept storage count; a RAM read and a goSafe start.
 		"STORAGE-COUNT-START", "GET-STORAGE-BREAKDOWN-CACHED",
 		// NWP-20261125-15: one RAM phase under pendingReapMu; the gate calls it while a DELETE may hold sessionMu.
-		"RERUN-REAP"}
+		"RERUN-REAP",
+		// NWP-20261220-15 (wifi-retention-spec §2.4): the owner network list, read at teardown and boot while a logoff may
+		// hold sessionMu, and written by rename under its own wifiOwnerMu.
+		"GET-WIFI-OWNER", "PUT-WIFI-OWNER"}
 	for _, c := range mayRunFree {
 		if !concurrentSafeCmd(c) {
 			t.Errorf("%q is a pure read and should run outside sessionMu, got serialized", c)

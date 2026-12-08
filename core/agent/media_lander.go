@@ -51,6 +51,10 @@ const (
 // errLanderStopped is a commit seam's refusal: the lander was stopped, so nothing was written and the rel stays pending.
 var errLanderStopped = errors.New("media lander stopped")
 
+// errLanderDropped is the commit seam's other refusal (NWP-20261218-14): Delete from store took the rel before it landed,
+// so nothing was written, and the landed roster already records it.
+var errLanderDropped = errors.New("media lander: deleted from the store")
+
 // renameat2 is a seam: a test returns EINVAL through it to force renameNoReplace's fallback.
 var renameat2 = unix.Renameat2
 
@@ -163,6 +167,15 @@ func landerHeldRel(rel string) bool {
 	return false
 }
 
+// landerHeldPkg is the package of a rel landerHoldTarget resolved, Android/<kind>/<pkg>/...: only counted, never logged.
+func landerHeldPkg(rel string) string {
+	parts := strings.SplitN(rel, "/", 4)
+	if len(parts) < 3 {
+		return ""
+	}
+	return parts[2]
+}
+
 // landerRelOK refuses a rel that could leave dest. It tests components: a file named IMG..1.jpg is real.
 func landerRelOK(rel string) bool {
 	return rel != "" && !strings.HasPrefix(rel, "/") && !slices.Contains(strings.Split(rel, "/"), "..")
@@ -250,10 +263,14 @@ type landerInput struct {
 	onStart   func(pending []string)                                                      // once, before any fetch, also with an empty set
 	onSettled func(rel string, landedHere bool)                                           // once per rel landed (true), present-skipped or copy-dropped (false)
 	onWritten func(rel string)                                                            // inside commit, after a write that landed rel
+	onAllHeld func(apps int)                                                              // NWP-20261218-03: every pending rel is held, of apps parked apps; 0 when not
 	commit    func(write func() error) error                                              // wraps each write; errLanderStopped ends the run as a stop does
 	cacheDir  string                                                                      // the seal's cache dir (roamd's NOWHERE_BLOBCACHE); "" records nothing
 	manifest  string                                                                      // the head's manifest blob, loaded from the store; recorded present under cacheDir
 	all       bool                                                                        // the split rule, from the marker (aftergateAll), never the env (NWP-20261217-01)
+	dropped   func(rel string) bool                                                       // NWP-20261218-14: Delete from store took rel; nil: none
+	holdFirst func() []string                                                             // NWP-20261218-01: media.holdfirst's names, asked between files only; nil: none
+	onHeld    func(body string)                                                           // NWP-20261218-01: media.holdpending's text at each file and pass; nil: none
 }
 
 // landerCounts is one run's result. skipped holds both a rel found present and a copy dropped because a file appeared
@@ -285,6 +302,11 @@ type landerCounts struct {
 //   - A pass that sleeps calls onPark first (NWP-20261207-11, §6): true when it PARKED, that is it landed none and at
 //     least one fetch failed transiently. A pass whose only failures are link refusals, corrupt spans or write errors
 //     does not park: none of them is the network.
+//   - HELD FIRST (NWP-20261218-01, media_hold_first.go): before each file it asks holdFirst for roamd's request, and
+//     takes the rels under Android/data/<pkg>/ and Android/obb/<pkg>/ of each listed package first, in the order
+//     listed; each pass starts again in landerOrder. onHeld gets each package's count of rels whose file is not
+//     present, in the hold or at the canonical path, before the first fetch, between files and before each wait. With
+//     no request, the order is landerOrder's exactly.
 //
 // A rel's digest is recorded after its rename (or its skip) and before the next fetch (NWP-20261130-17): a kill between
 // the rename and the digest is the present-skip above, and a landing the user deletes during a later fetch stays
@@ -332,19 +354,50 @@ func landBackground(in landerInput, m chunkManifest) landerCounts {
 	if in.onWritten == nil {
 		in.onWritten = func(string) {}
 	}
+	if in.onAllHeld == nil {
+		in.onAllHeld = func(int) {}
+	}
 	if in.commit == nil {
 		in.commit = func(write func() error) error { return write() }
+	}
+	if in.dropped == nil {
+		in.dropped = func(string) bool { return false }
+	}
+	if in.holdFirst == nil {
+		in.holdFirst = func() []string { return nil }
+	}
+	if in.onHeld == nil {
+		in.onHeld = func(string) {}
 	}
 	held := loadLandedRoster(in.ref, in.dk)
 	wasCorrupt := loadCorruptRoster(in.ref, in.dk)
 	bg, _ := landerBgSplit(m, in.all) // the rule the restore split with (NWP-20261217-01)
 	var pending []string
+	rank := map[string]int{} // NWP-20261218-01: landerOrder's place, so a held-first pass leaves the next pass in it
 	for _, rel := range landerOrder(m, bg) {
 		if !held(rel) {
+			rank[rel] = len(pending)
 			pending = append(pending, rel)
 		}
 	}
 	in.onStart(pending)
+	// NWP-20261218-01: the counts are over this run's unsettled rels at the start and never over the shrinking set: a
+	// rel the corrupt roster holds or a damaged span leaves the set, and still counts while its file is absent.
+	hf := newHoldFirstCounts(pending, m, in.dest, in.unders)
+	var req []string
+	honoured := map[string]bool{}
+	early := 0
+	// Every call hands the body on, an unchanged one too: onHeld's writer skips a body it has already published and
+	// tries again a body whose write failed, so one failed write never holds a count past the next file or pass.
+	heldCounts := func() { in.onHeld(hf.body(req)) }
+	readReq := func() {
+		req = in.holdFirst()
+		for _, p := range req {
+			honoured[p] = true
+		}
+		heldCounts()
+	}
+	readReq() // before any fetch, so a listed name with no rels reads <pkg> 0 0 at once
 	// NWP-20261217-25: the head's manifest blob is in the store (this run loaded it from there), but the restore seeds
 	// only its chunks, so the first seal re-posts an unchanged manifest. Record it present as the restore does a chunk.
 	if in.cacheDir != "" && in.manifest != "" {
@@ -361,16 +414,35 @@ func landBackground(in landerInput, m chunkManifest) landerCounts {
 		in.onDamaged(rel)
 	}
 	wait := landerWaitMin
+	// NWP-20261218-03: heldShown is the count onAllHeld last reported. unheld takes it back the moment a pass meets a rel
+	// that is not held, so the chooser never reads "only held files are left" while a file is still on its way.
+	heldShown := 0
+	unheld := func() {
+		if heldShown != 0 {
+			heldShown = 0
+			in.onAllHeld(0)
+		}
+	}
 	for len(pending) > 0 {
 		before := c.landed
 		transient := 0 // NWP-20261207-11: fetches this pass that failed and may succeed later
 		stopped := false
 		var next []string
-		for i, rel := range pending {
+		heldRels := 0                 // NWP-20261218-03: rels this pass left pending because their file is in the hold
+		heldPkgs := map[string]bool{} // ... and their apps: a data and an obb rel of one app count once
+		q := newHoldFirstQueue(pending)
+		for q.left() > 0 {
 			if in.stop() {
-				next = append(next, pending[i:]...)
+				next = append(next, q.rest()...)
 				stopped = true
 				break
+			}
+			readReq() // between files: the request is never read while a file is fetched or written
+			rel, byPkg := q.take(req)
+			if in.dropped(rel) { // NWP-20261218-14: deleted from the store before it landed; never fetched or written
+				c.skipped++
+				in.onSettled(rel, false)
+				continue
 			}
 			if !landerRelOK(rel) || wasCorrupt(rel) {
 				damaged(rel)
@@ -384,10 +456,13 @@ func landBackground(in landerInput, m chunkManifest) landerCounts {
 			}
 			target, root := landerTarget(in.dest, at, in.unders)
 			if err := noLinkBelow(root, filepath.Dir(target)); err != nil {
+				unheld()
 				next = append(next, rel)
 				continue
 			}
 			if _, err := os.Lstat(target); inHold && err == nil {
+				heldRels++
+				heldPkgs[landerHeldPkg(rel)] = true
 				next = append(next, rel) // held: no fetch, no digest, no onSettled; it settles at its canonical path
 				continue
 			}
@@ -397,6 +472,7 @@ func landBackground(in landerInput, m chunkManifest) landerCounts {
 				in.onSettled(rel, false)
 				continue
 			}
+			unheld() // a file still to fetch is not a held one
 			spanLines, spanSealed = nil, nil
 			frag, err := in.fetch(in.base, in.key, m, m.Ess[rel])
 			if err != nil {
@@ -425,18 +501,27 @@ func landBackground(in landerInput, m chunkManifest) landerCounts {
 					return nil
 				})
 				if errors.Is(err, errLanderStopped) {
-					next = append(next, pending[i:]...)
+					next = append(append(next, rel), q.rest()...)
 					stopped = true
 					break
 				}
 				if err == nil {
 					c.held++
+					heldRels++
+					heldPkgs[landerHeldPkg(rel)] = true
+					if byPkg {
+						early++
+					}
 				}
 				next = append(next, rel) // held, refused or failed: no digest, no onSettled
 				continue
 			}
 			landerRecordCache(in.cacheDir, in.dk, spanLines, spanSealed) // only now: the span passed every check
 			err = in.commit(func() error {
+				// NWP-20261218-14: under commit's lock, so a Delete from store that took rel during the fetch wins.
+				if in.dropped(rel) {
+					return errLanderDropped
+				}
 				// NWP-20261217-25: the rename moves the parent's mtime, and the seal writes directory mtimes into
 				// the tar headers, so put it back as healFile does: the landed directory then matches the head.
 				dir := filepath.Dir(target)
@@ -454,9 +539,14 @@ func landBackground(in landerInput, m chunkManifest) landerCounts {
 				return err
 			})
 			if errors.Is(err, errLanderStopped) {
-				next = append(next, pending[i:]...)
+				next = append(append(next, rel), q.rest()...)
 				stopped = true
 				break
+			}
+			if errors.Is(err, errLanderDropped) {
+				c.skipped++
+				in.onSettled(rel, false)
+				continue
 			}
 			if errors.Is(err, os.ErrExist) {
 				c.skipped++
@@ -470,13 +560,29 @@ func landBackground(in landerInput, m chunkManifest) landerCounts {
 			}
 			c.landed++
 			c.bytes += int64(len(data))
+			if byPkg {
+				early++
+			}
 			record(rel)
 			in.onSettled(rel, true)
 		}
+		// A held-first pass took rels out of order: the next pass starts again in landerOrder. Without a request next
+		// is already in that order.
+		slices.SortStableFunc(next, func(a, b string) int { return cmp.Compare(rank[a], rank[b]) })
 		pending = next
 		if stopped || len(pending) == 0 {
 			break
 		}
+		// NWP-20261218-03: only when every rel left is held is the user's own restore done; the count is of apps.
+		apps := 0
+		if heldRels == len(pending) {
+			apps = len(heldPkgs)
+		}
+		if apps != heldShown {
+			heldShown = apps
+			in.onAllHeld(apps)
+		}
+		heldCounts() // the last file of the pass may have landed one: publish before the wait
 		if c.landed > before {
 			wait = landerWaitMin
 		}
@@ -493,5 +599,8 @@ func landBackground(in landerInput, m chunkManifest) landerCounts {
 	}
 	fmt.Printf("media lander: landed %d file(s), %d bytes; %d skipped, %d pending, %d damaged%s (NWP-20261129-08)\n",
 		c.landed, c.bytes, c.skipped, c.pending, c.damaged, heldNote)
+	if len(honoured) > 0 { // NWP-20261218-01: counts only, never a package or a rel
+		fmt.Printf("media lander: held-first %d pkg(s), %d rel(s) landed early (NWP-20261218-01)\n", len(honoured), early)
+	}
 	return c
 }

@@ -196,10 +196,11 @@ func TestBindingsRepairDirectoryAtThePathIsErrIo(t *testing.T) {
 // in its padded spelling, the same SIM), and unmarked.
 func TestBindingsRepairSetSimMineRoundTrip(t *testing.T) {
 	repairFixture(t, "v1\n"+repairGood(iccidX)+"\n#rebuilt\n")
+	t.Setenv("NOWHERE_CALL_RELAY", "") // NWP-20261220-21: the flag off, so GET-BINDINGS ends with RELAY-FLAG OFF
 	if got := driveLogin(t, t.TempDir(), "SET-SIM-MINE\n"+iccidY+"\n1\n"); got != "OK" {
 		t.Fatalf("SET-SIM-MINE answered %q, want OK", got)
 	}
-	want := "OK\n2|" + iccidX + "|" + b64s("L") + "|open|1\nREBUILT\nMINE " + iccidY
+	want := "OK\n2|" + iccidX + "|" + b64s("L") + "|open|1\nREBUILT\nMINE " + iccidY + "\nRELAY-FLAG OFF"
 	if got := driveLogin(t, t.TempDir(), "GET-BINDINGS\n"); got != want {
 		t.Fatalf("GET-BINDINGS answered\n%q\nwant\n%q", got, want)
 	}
@@ -282,13 +283,14 @@ func TestBindingsRepairSetSimMineRaisesTheHorizon(t *testing.T) {
 // TestBindingsRepairGetBindingsListsTheMarks: GET-BINDINGS lists REBUILT and the mine records after the SIM lines and
 // before DAMAGED, and a rebuilt file with no good line answers them, not NONE.
 func TestBindingsRepairGetBindingsListsTheMarks(t *testing.T) {
+	t.Setenv("NOWHERE_CALL_RELAY", "") // NWP-20261220-21: the flag off, so a reply with a good line holds RELAY-FLAG OFF
 	for _, c := range []struct{ body, want string }{
 		{"v1\n#rebuilt\n#mine|" + iccidY + "|\n", "OK\nREBUILT\nMINE " + iccidY},
 		{"v1\n#rebuilt\n", "OK\nREBUILT"},
 		{"v1\n#rebuilt\n#mine|" + iccidY + "|\n#3|" + iccidZ + "|\n", "OK\nREBUILT\nMINE " + iccidY + "\nDAMAGED"},
 		{"v1\n" + repairGood(iccidX) + "\n#rebuilt\n#mine|" + iccidY + "|\n#3|" + iccidZ + "|\n",
-			"OK\n2|" + iccidX + "|" + b64s("L") + "|open|1\nREBUILT\nMINE " + iccidY + "\nDAMAGED"},
-		{"v1\n" + repairGood(iccidX) + "\n", "OK\n2|" + iccidX + "|" + b64s("L") + "|open|1"},
+			"OK\n2|" + iccidX + "|" + b64s("L") + "|open|1\nREBUILT\nMINE " + iccidY + "\nRELAY-FLAG OFF\nDAMAGED"},
+		{"v1\n" + repairGood(iccidX) + "\n", "OK\n2|" + iccidX + "|" + b64s("L") + "|open|1\nRELAY-FLAG OFF"},
 		{"v1\n", "NONE"},
 	} {
 		repairFixture(t, c.body)

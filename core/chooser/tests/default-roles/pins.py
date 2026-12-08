@@ -10,7 +10,10 @@ import sys
 CH = "core/chooser/src/com/nowhere/chooser"
 ROAMD = "core/vendor-common/bin/nowhere_roamd.sh"
 RM = '      rm -f "$USERDIR/com.nowhere.chooser/files/nowhere-roles-applied" 2>>"$LOG"'
-TRY = "try { SmsRoleRoam.applyAtSignIn(this); DefaultRoleRoam.applyAtSignIn(this); } finally { finishUnit(); }"
+# NWP-20261224-11 changed TRY: the call relay's sign-in re-pair runs after DefaultRoleRoam, in its own try.
+TRY = ("try { SmsRoleRoam.applyAtSignIn(this); DefaultRoleRoam.applyAtSignIn(this); try { "
+       "RelayHandoffReceiver.repairAtSignIn(this); } catch (Throwable t) { android.util.Log.w(\"NowhereChooser\", "
+       "\"relay sign-in: failed \" + t.getClass().getName()); } } finally { finishUnit(); }")
 LOOP = "h.post(() -> { for (String r : DefaultRoles.ROLES) DefaultRoleRoam.capture(this, r); });"
 LISTEN = "if (DefaultRoles.isRole(roleName)) h.post(() -> DefaultRoleRoam.capture(this, roleName));"
 SMSLISTEN = "if (android.app.role.RoleManager.ROLE_SMS.equals(roleName)) h.post(() -> SmsRoleRoam.capture(this));"

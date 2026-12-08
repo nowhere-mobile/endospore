@@ -121,7 +121,8 @@ for k, v in controls.items():
     if v is None:
         print('  CONTROL %s not found exactly once (or its braces do not balance)' % k); sys.exit(2)
 og = flat(controls['openGosStore'])
-TOAST = 'android.widget.Toast.makeText(this,"Couldn\'topentheGrapheneOSAppStore.",android.widget.Toast.LENGTH_SHORT).show();'
+# NWP-20261225-18 (docs/product-decisions.md 2026-12-03, the toasts go): the failure is a WARNING sheet, not a toast.
+TOAST = 'noticeSheet(PopupSheet.Tone.WARNING,"Couldn\'topentheGrapheneOSAppStore.");'
 
 def block(code, start):
     """The text after `start` up to the next `case`/`default:`/closing of the switch, or '' when start is absent."""
@@ -157,12 +158,12 @@ pin('G5 PLAY_ENTRY starts the link at the resolved activity and logs LOG_ENTRY',
 pin('G6 STORE_LIST starts the launch intent and logs LOG_LIST',
     block(og, 'caseSTORE_LIST:') == 'start=launch;android.util.Log.i("NowhereChooser",GosStoreLink.LOG_LIST);break;',
     block(og, 'caseSTORE_LIST:') or 'no caseSTORE_LIST:')
-pin('G7 NONE logs LOG_NONE, shows the toast and returns',
+pin('G7 NONE logs LOG_NONE, shows the WARNING sheet and returns',
     block(og, 'caseNONE:default:') == 'android.util.Log.i("NowhereChooser",GosStoreLink.LOG_NONE);' + TOAST + 'return;',
     block(og, 'caseNONE:default:') or 'no caseNONE:default:')
 
 START = 'start.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK);try{startActivity(start);}catch(Throwablet){' + TOAST + '}'
-pin('G8 one start with FLAG_ACTIVITY_NEW_TASK; a throw shows the toast',
+pin('G8 one start with FLAG_ACTIVITY_NEW_TASK; a throw shows the WARNING sheet',
     og.count(START) == 1 and og.count('startActivity(') == 1, 'startActivity=%d' % og.count('startActivity('))
 
 logs = re.findall(r'Log\.\w\(([^;]*)\);', og)
@@ -238,7 +239,9 @@ mut 'M4 openGosStore starts the launch intent on PLAY_ENTRY (G5)' pro 's/start =
 mut 'M4b PLAY_ENTRY starts the package-only link, no resolved activity (G5)' pro 's/\n\s*link\.setClassName\(ri\.activityInfo\.packageName, ri\.activityInfo\.name\);//'
 mut 'M5 the resolve check removed: entryResolves hard-coded true (G4)' pro 's/GosStoreLink\.route\(ri != null && ri\.activityInfo != null, /GosStoreLink.route(true, /'
 mut 'M5b resolved with MATCH_DEFAULT_ONLY, which never resolves on the store filter (G3)' pro 's/resolveActivity\(link, 0\)/resolveActivity(link, android.content.pm.PackageManager.MATCH_DEFAULT_ONLY)/'
-mut 'M6 the NONE toast removed (G7)' pro 's/(GosStoreLink\.LOG_NONE\);)\n\s*android\.widget\.Toast\.makeText[^\n]*/$1/'
+mut 'M6 the NONE sheet removed (G7)' pro 's/(GosStoreLink\.LOG_NONE\);)\n\s*noticeSheet\([^\n]*/$1/'
+mut 'M11 the NONE failure at ROUTINE tone (G7)' pro 's/(GosStoreLink\.LOG_NONE\);\n\s*noticeSheet\(PopupSheet\.Tone\.)WARNING/${1}ROUTINE/'
+mut 'M12 the start failure toasted again (G8)' pro 's/(catch \(Throwable t\) \{\n\s*)noticeSheet\(PopupSheet\.Tone\.WARNING, ("Couldn.t open the GrapheneOS App Store\.")\);/${1}android.widget.Toast.makeText(this, $2, android.widget.Toast.LENGTH_SHORT).show();/'
 mut 'M7 a log line names the package (G9)' pro 's/GosStoreLink\.LOG_ENTRY\)/GosStoreLink.LOG_ENTRY + " " + GosStoreLink.ENTRY_PKG)/'
 mut 'M8 route never returns NONE (C4)' cls 's/return launchIntentPresent \? Route\.STORE_LIST : Route\.NONE;/return Route.STORE_LIST;/'
 mut 'M9 the row no longer opens the store (G10)' pro 's/case OPEN_STORE: openGosStore\(\); break;/case OPEN_STORE: break;/'

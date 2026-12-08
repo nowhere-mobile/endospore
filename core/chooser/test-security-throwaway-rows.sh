@@ -190,8 +190,9 @@ def check(pa, sr):
             if not re.search(v + r'\.setTextSize\(TypedValue\.COMPLEX_UNIT_SP,13\);', blk): fl.append('the note is not 13 sp')
             if not re.search(v + r'\.setTextColor\(MUTED\);', blk): fl.append('the note is not MUTED')
             if not re.search(r'll\.addView\(' + v + r'[,)]', blk): fl.append('the note is never added to the screen')
-            sc = body.find('sectionCard(ll, "Security"'); pc = body.find('sectionCard(ll, "Preferences"')
-            if sc < 0 or pc < 0: fl.append('control: the Security or Preferences sectionCard( is missing')
+            # NWP-20261220-13: the two cards are settingsCard (an icon and a second line per row).
+            sc = body.find('settingsCard(ll, "Security"'); pc = body.find('settingsCard(ll, "Preferences"')
+            if sc < 0 or pc < 0: fl.append('control: the Security or Preferences settingsCard( is missing')
             elif not (sc < g[1] and g[2] < pc): fl.append('the note block is not between the Security and the Preferences card')
     res['s5'] = fl
     # s6 the other Security rows keep their guards

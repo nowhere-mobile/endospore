@@ -66,6 +66,8 @@ extract() {
     [ -n "$piece" ] || return 1
     printf '%s\n' "$piece" >> "$out"
   done
+  # NWP-20261224-10: the arm reads _pc (/proc/stat); a stub keeps its counts empty, so the timing line is unchanged.
+  printf '%s\n' '_pc() { _PC=""; }' >> "$out"
   for fn in ks_in_dir keystore_register keystore_register_all; do
     piece=$(sed -n "/^$fn() {\$/,/^}\$/p" "$f")
     [ -n "$piece" ] || return 1
@@ -274,7 +276,7 @@ suite() {
   [ "$n" = '  keystore_register_all' ] && ok "K4 appcode_seal's call line takes no argument" \
     || no "K4 appcode_seal's call line is '$n', want '  keystore_register_all'"
   n=$(sed -n '/^  grant)$/,/^    ;;$/p' "$f" | grep 'keystore_register_all')
-  [ "$n" = '    _tt=$(_ms); keystore_register_all grant; _tlog grant-keystore "$_tt"' ] \
+  [ "$n" = '    _tt=$(_ms); _pc; _gpk0=$_PC; keystore_register_all grant; _pc; _gpk1=$_PC; _tlog grant-keystore "$_tt"' ] \
     && ok "K4 the grant arm's call line is 'keystore_register_all grant'" || no "K4 the grant arm's call line is '$n'"
 
   rm -f "$body" "$body1"
@@ -296,7 +298,7 @@ done
 
 echo; echo "== mutants (each MUST be convicted under every shell) =="
 MRC=0
-CALL='^    _tt=\$(_ms); keystore_register_all grant; _tlog grant-keystore "\$_tt"$'
+CALL='^    _tt=\$(_ms); _pc; _gpk0=\$_PC; keystore_register_all grant; _pc; _gpk1=\$_PC; _tlog grant-keystore "\$_tt"$'
 mutant() {  # $1 label, then sed arguments
   local m mb s_ label="$1"; shift
   m=$(mktemp -p "$W") || { MRC=1; return; }
@@ -335,7 +337,7 @@ mutant "m3 the import dir is prepared per bundle again (keystore_register's batc
 mutant "m4 batch mode leaks into the single-package call" \
   -e 's#^\( *\)local _kb="\${3:-}"#\1local _kb=batch#'
 mutant "k1 the grant arm's call loses 'grant' (K1: pm ran; K2: 43 rows; K4)" \
-  -e 's#^    _tt=\$(_ms); keystore_register_all grant; #    _tt=$(_ms); keystore_register_all; #'
+  -e 's#^    _tt=\$(_ms); _pc; _gpk0=\$_PC; keystore_register_all grant; #    _tt=$(_ms); _pc; _gpk0=$_PC; keystore_register_all; #'
 mutant "k2 the no-bundle return is removed (K1: pm ran, the map changed)" \
   -e '/no restored bundle -> no listing, map unchanged/{n;/^      return 0$/d;}'
 mutant "k3 the whole-listing merge is skipped in both modes (K3: 3 rows, want 43)" \

@@ -20,6 +20,7 @@ import (
 // NWP-20261211-16 adds SIGNIN-HOME: only the gate times a sign-in from its tap to the switch.
 // NWP-20261201-03 adds SAVE-NET-UNMETERED and SAVE-NET-METERED: only the gate's slow tick reports the network.
 // NWP-20261211-07 adds SSAID-PREP: only the gate creates a sign-in's user and prepares its SSAID seed.
+// NWP-20261220-15 adds GET-WIFI-OWNER and PUT-WIFI-OWNER: the owner network list is user 0's (wifi-retention-spec §2.4).
 // session's chooser shares the gate's appId and SELinux domain, so the accept-time pin alone cannot tell the two apart.
 // The seams (ownerPeerUID, the worker, the reap queue) are package-global, so nothing here is parallel.
 
@@ -31,6 +32,7 @@ var gateOnlyVerbs = []string{
 	"REKEY-ARM", "REKEY-DISARM", "REKEY-WAIT-WIFI", "REKEY-WAIT-NET", "REKEY-WAIT-BATTERY",
 	"RERUN-REAP",
 	"SAVE-NET-UNMETERED", "SAVE-NET-METERED",
+	"GET-WIFI-OWNER", "PUT-WIFI-OWNER",
 }
 
 // gateOnlyGrantTail reads the stubbed grant tail (seed-home, then bootwake) that the GRANT-PERMS fixture installed.
@@ -270,6 +272,26 @@ func gateOnlyFixture(t *testing.T, verb string, plan []abPlan) (f *abInit, rest 
 				t.Errorf("%s: a sign-in summary was written", label)
 			}
 		}
+	case "GET-WIFI-OWNER", "PUT-WIFI-OWNER":
+		// A valid owner list: a refused GET reads nothing and a refused PUT leaves it byte for byte.
+		old := wifiOwnerPath
+		wifiOwnerPath = filepath.Join(t.TempDir(), "wifi-owner")
+		t.Cleanup(func() { wifiOwnerPath = old })
+		list := "v1\n" + wifiOwnerTestSalt + "\n" + wifiOwnerTestH1 + "\n"
+		if err := os.WriteFile(wifiOwnerPath, []byte(list), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		rest = "x\n"
+		if verb == "PUT-WIFI-OWNER" {
+			rest = "1\n" + wifiOwnerTestSalt + "\n" + wifiOwnerTestH2 + "\n"
+		}
+		return f, rest, func(t *testing.T, label string) {
+			t.Helper()
+			if b, err := os.ReadFile(wifiOwnerPath); err != nil || string(b) != list {
+				t.Errorf("%s: the owner list is %q (%v), want %q", label, b, err, list)
+			}
+			atomicFileNoTmp(t, wifiOwnerPath)
+		}
 	case "SET-DEVICE-LABEL":
 		p := useTempDeviceLabel(t)
 		return f, "Roamed name\n", func(t *testing.T, label string) {
@@ -426,6 +448,8 @@ func TestGateOnlyVerbs_GateAndRootReachTheHandler(t *testing.T) {
 					rest, want = "\n", "ERR-UID"
 				case "EVICT-RECHECK-SAVED":
 					want = "OK GONE" // the fixture's marker is user 15's, the request names 16
+				case "GET-WIFI-OWNER":
+					want = "OK\n" + wifiOwnerTestSalt + "\n" + wifiOwnerTestH1
 				}
 				reply, _, answered := gateOnlyDrive(t, f.dest, verb, rest, 10*time.Second)
 				if !answered {
@@ -485,6 +509,10 @@ func TestGateOnlyVerbs_GateAndRootReachTheHandler(t *testing.T) {
 						"SET-OTA-TIME": "07:30", "SET-SYNC-INTERVAL": "300"}[verb]
 					if b, err := os.ReadFile(path); err != nil || strings.TrimSpace(string(b)) != val {
 						t.Errorf("%s: the file holds %q (%v), want %q", verb, b, err, val)
+					}
+				case "PUT-WIFI-OWNER":
+					if b, err := os.ReadFile(wifiOwnerPath); err != nil || string(b) != "v1\n"+wifiOwnerTestSalt+"\n"+wifiOwnerTestH2+"\n" {
+						t.Errorf("the owner list holds %q (%v), want the PUT's salt and hash", b, err)
 					}
 				case "SET-DEVICE-LABEL":
 					if b, err := os.ReadFile(deviceLabelPath); err != nil || string(b) != "Roamed name\n" {

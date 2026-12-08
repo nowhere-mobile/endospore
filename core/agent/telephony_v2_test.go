@@ -630,6 +630,7 @@ func TestAFieldThatWouldNotReadBackIsRefused(t *testing.T) {
 // raw newline in SET-BINDING shifted every later request field.
 func TestALabelHoldingAPipeRoundTripsBase64(t *testing.T) {
 	asGate(t)
+	t.Setenv("NOWHERE_CALL_RELAY", "1") // NWP-20261220-21: the flag on, so the reply is OK and the SIM line only
 	for _, label := range []string{"Work|Home", "Work\nHome"} {
 		t.Run(strconv.Quote(label), func(t *testing.T) {
 			telFixture(t)
@@ -661,6 +662,7 @@ func TestALabelHoldingAPipeRoundTripsBase64(t *testing.T) {
 // and leaves bindings.conf byte-identical.
 func TestANonBase64LabelIsRefusedUnwritten(t *testing.T) {
 	asGate(t)
+	t.Setenv("NOWHERE_CALL_RELAY", "") // NWP-20261220-21: the flag off, so GET-BINDINGS ends with RELAY-FLAG OFF
 	telFixture(t)
 	bindFor(t, iccidY, "refC")
 	before, _ := os.ReadFile(bindingsPath)
@@ -671,7 +673,7 @@ func TestANonBase64LabelIsRefusedUnwritten(t *testing.T) {
 	if after, _ := os.ReadFile(bindingsPath); string(after) != string(before) {
 		t.Fatalf("the refused write changed the file:\n%s", after)
 	}
-	if got := driveLogin(t, t.TempDir(), "GET-BINDINGS\n"); got != "OK\n2|"+iccidY+"|"+b64s("L")+"|open|1" {
+	if got := driveLogin(t, t.TempDir(), "GET-BINDINGS\n"); got != "OK\n2|"+iccidY+"|"+b64s("L")+"|open|1\nRELAY-FLAG OFF" {
 		t.Fatalf("GET-BINDINGS after the refusal replied %q", got)
 	}
 }

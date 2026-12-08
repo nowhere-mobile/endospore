@@ -11,6 +11,17 @@
 #      clears FLAG_SECURE otherwise, all before super.setContentView(view);
 #   R4 (keep) each sign-out block still drops its task from Recents at runtime after `loggingOff = true;`, and
 #      onUserLeaveHint still re-fronts the screen while loggingOff.
+# NWP-20261220-25, the row "The sign-out screens show the system gesture handle, inviting the swipe away that their
+# own text warns against": every sign-out cover hides the navigation bar for its whole life and restores it when the
+# cover gives way and this window shows the menu again. No Lock Task, no pinning.
+#   R5 every `loggingOff = true;` is followed by hideNavForCover() before the next setContentView, thread start or
+#      method end, and showEndingSession, doLogoffImpl, doColdLock and showDeleteConfirm each hold one;
+#   R6 every `loggingOff = false;` (the field excluded) is next followed by restoreNavAfterCover(); that helper is
+#      guarded to API 30, null-safe, shows navigationBars() with BEHAVIOR_DEFAULT and logs a fixed text only;
+#   R7 hideNavForCover is guarded to API 30, null-safe, hides WindowInsets.Type.navigationBars() with
+#      BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE (never BEHAVIOR_DEFAULT) and logs a fixed text only;
+#   R8 onWindowFocusChanged calls super and hides again only when it has focus AND loggingOff;
+#   R9 ProfileActivity calls neither startLockTask nor startSystemLockTaskMode (pins what stays absent).
 # Pins are per element and per method, never a manifest-wide count of excludeFromRecents.
 #
 # ⚠ IT FAILS WHEN THERE IS NO PYTHON3 (AND, FOR --mutate, NO PERL). IT NEVER SKIPS.
@@ -133,6 +144,79 @@ ul = method(pa, 'protected void onUserLeaveHint()')
 if not ('if (loggingOff)' in ul and 'startActivity(' in ul and 'FLAG_ACTIVITY_REORDER_TO_FRONT' in ul):
     bad.append('R4 onUserLeaveHint no longer re-fronts the screen while loggingOff')
 
+# R5-R9 (NWP-20261220-25): the sign-out covers hide the navigation bar.
+lines = pa.split('\n')
+def method_end(pos):
+    # Offset of the first line that is exactly "    }" after pos; len(pa) when none.
+    k = pa.find('\n    }\n', pos)
+    return len(pa) if k < 0 else k
+on_re = re.compile(r'(?<![\w.])loggingOff\s*=\s*true\s*;')
+ons = list(on_re.finditer(pa))
+if len(ons) < 4:
+    bad.append('R5 only %d loggingOff = true; statement(s), want 4 or more' % len(ons))
+for m in ons:
+    rest = pa[m.end():method_end(m.end())]
+    stops = [x for x in (rest.find('setContentView('), rest.find('new Thread(')) if x >= 0]
+    stop = min(stops) if stops else len(rest)
+    h = rest.find('hideNavForCover();')
+    if h < 0 or h > stop:
+        ln = pa.count('\n', 0, m.start()) + 1
+        bad.append('R5 loggingOff = true; at stripped line %d is not followed by hideNavForCover() before the '
+                   'next setContentView, thread start or method end' % ln)
+for sig in ('private void showEndingSession(', 'private void doLogoffImpl(', 'private void doColdLock()',
+            'private void showDeleteConfirm('):
+    b = method(pa, sig)
+    if not b:
+        bad.append('R5 no %s in ProfileActivity' % sig.split('(')[0])
+    elif not on_re.search(b) or 'hideNavForCover();' not in b:
+        bad.append('R5 %s does not hide the navigation bar after loggingOff = true;' % sig.split('(')[0])
+
+off_re = re.compile(r'(?<![\w.])loggingOff\s*=\s*false\s*;')
+offs = [m for m in off_re.finditer(pa) if not re.search(r'boolean\s+$', pa[max(0, m.start() - 20):m.start()])]
+if len(offs) < 4:
+    bad.append('R6 only %d loggingOff = false; statement(s), want 4 or more' % len(offs))
+for m in offs:
+    if not re.match(r'\s*restoreNavAfterCover\(\);', pa[m.end():]):
+        ln = pa.count('\n', 0, m.start()) + 1
+        bad.append('R6 loggingOff = false; at stripped line %d is not next followed by restoreNavAfterCover();' % ln)
+
+GUARD = r'if \(android\.os\.Build\.VERSION\.SDK_INT < 30\) return;'
+FIXED_LOG = r'catch \(Throwable t\) \{\s*android\.util\.Log\.w\("NowhereChooser", "[^"\\]*"\);\s*\}'
+def nav_helper(tag, sig, verb, behaviour, other):
+    b = method(pa, sig)
+    if not b:
+        bad.append('%s no %s in ProfileActivity' % (tag, sig)); return
+    g = re.search(GUARD, b); ic = b.find('getInsetsController()')
+    if not g or ic < 0 or g.start() > ic:
+        bad.append('%s %s is not guarded by SDK_INT >= 30 before getInsetsController()' % (tag, sig))
+    if not re.search(r'if \(c == null\) return;', b):
+        bad.append('%s %s is not null-safe on the insets controller' % (tag, sig))
+    if not re.search(r'c\.' + verb + r'\((android\.view\.)?WindowInsets\.Type\.navigationBars\(\)\);', b):
+        bad.append('%s %s does not %s WindowInsets.Type.navigationBars()' % (tag, sig, verb))
+    if not re.search(r'c\.setSystemBarsBehavior\((android\.view\.)?WindowInsetsController\.' + behaviour + r'\);', b) \
+            or other in b:
+        bad.append('%s %s does not set %s (and only it)' % (tag, sig, behaviour))
+    if 'statusBars()' in b or 'systemBars()' in b:
+        bad.append('%s %s touches more than the navigation bar' % (tag, sig))
+    if not re.search(FIXED_LOG, b) or len(re.findall(r'Log\.', b)) != 1:
+        bad.append('%s %s does not log one fixed text only in its catch' % (tag, sig))
+nav_helper('R7', 'private void hideNavForCover()', 'hide', 'BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE', 'BEHAVIOR_DEFAULT')
+nav_helper('R6', 'private void restoreNavAfterCover()', 'show', 'BEHAVIOR_DEFAULT', 'BEHAVIOR_SHOW_TRANSIENT')
+
+wf = method(pa, 'public void onWindowFocusChanged(boolean hasFocus)')
+if not wf:
+    bad.append('R8 no onWindowFocusChanged(boolean hasFocus) override in ProfileActivity')
+else:
+    if 'super.onWindowFocusChanged(hasFocus);' not in wf:
+        bad.append('R8 onWindowFocusChanged does not call super.onWindowFocusChanged(hasFocus);')
+    if wf.count('hideNavForCover();') != 1 or \
+            not re.search(r'if \((hasFocus && loggingOff|loggingOff && hasFocus)\) hideNavForCover\(\);', wf):
+        bad.append('R8 onWindowFocusChanged does not hide again only while hasFocus && loggingOff')
+
+for call in ('startLockTask(', 'startSystemLockTaskMode('):
+    if call in pa:
+        bad.append('R9 ProfileActivity calls %s (no Lock Task and no pinning on the sign-out covers)' % call[:-1])
+
 for b in bad:
     print('  PIN   ' + b)
 print('ok' if not bad else 'FAILED (%d)' % len(bad))
@@ -194,4 +278,21 @@ mut "M7 sign-out's setExcludeFromRecents(true) removed (R4)" profile \
   R4 || fails=$((fails+1))
 mut "M8 showRecovery sets pendingSecure after its setContentView(sc) (R2)" profile \
   's/^([ \t]*pendingSecure = true;[^\n]*\n)([ \t]*setContentView\(sc\);\n)/$2$1/m' R2 || fails=$((fails+1))
+# NWP-20261220-25: C1-C6 are the task's M1-M6 (a distinct prefix, so the labels above keep their meaning).
+mut "C1 (task M1) the hide dropped from doLogoffImpl (R5)" profile \
+  's/(loggingOff = true; \/\/ from here on, block Back[^\n]*\n[^\n]*\n)[ \t]*hideNavForCover\(\);\n/$1/' R5 || fails=$((fails+1))
+mut "C2 (task M2) the hide dropped from showEndingSession (R5)" profile \
+  's/(private void showEndingSession\(boolean restart, String warning\) \{\n[^\n]*\n[^\n]*\n)[ \t]*hideNavForCover\(\);\n/$1/' \
+  R5 || fails=$((fails+1))
+mut "C3 (task M3) the restore dropped from the failed sign-out branch (R6)" profile \
+  's/(sealBlindPkgs\(\) : new String\[0\];\n(?:[^\n]*\n)?[ \t]*runOnUiThread\(\(\) -> \{\n[ \t]*loggingOff = false;\n)[ \t]*restoreNavAfterCover\(\);\n/$1/' \
+  R6 || fails=$((fails+1))
+mut "C4 (task M4) BEHAVIOR_DEFAULT instead of the transient behaviour in the hide (R7)" profile \
+  's/WindowInsetsController\.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE\)/WindowInsetsController.BEHAVIOR_DEFAULT)/' R7 \
+  || fails=$((fails+1))
+mut "C5 (task M5) the focus re-hide without the loggingOff test (R8)" profile \
+  's/if \(hasFocus && loggingOff\) hideNavForCover\(\);/if (hasFocus) hideNavForCover();/' R8 || fails=$((fails+1))
+mut "C6 (task M6) the SDK_INT guard dropped from the hide (R7)" profile \
+  's/(private void hideNavForCover\(\) \{\n)[ \t]*if \(android\.os\.Build\.VERSION\.SDK_INT < 30\) return;\n/$1/' R7 \
+  || fails=$((fails+1))
 [ "$fails" -eq 0 ] && echo "== all mutations convicted" || { echo "== $fails mutation(s) not convicted"; exit 1; }

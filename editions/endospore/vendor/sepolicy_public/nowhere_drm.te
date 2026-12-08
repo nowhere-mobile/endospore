@@ -10,7 +10,8 @@
 # never name endospore_priv, which stays private. This attribute is the meeting point:
 #   - vendor/endospore/sepolicy_vendor puts mediadrm_vendor_data_file into it, on a device whose vendor policy
 #     declares that type;
-#   - vendor/endospore/sepolicy/endospore.te grants endospore_priv delete-only access to it.
+#   - vendor/endospore/sepolicy/endospore.te grants endospore_priv access to it: delete-only until NWP-20261219-01,
+#     which added the read and write the #drm seal and lay-down need (see that file).
 # On a device that does not join it, the attribute holds no type and the grant reaches nothing.
 # Same pattern the Pixel trees use themselves: their system_ext public types.te declares hal_face_debug_* attributes
 # that their vendor policy fills.

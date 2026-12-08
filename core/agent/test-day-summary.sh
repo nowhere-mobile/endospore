@@ -30,12 +30,27 @@ fails=0
 # TestDaySummaryBetaHostMatchesRings reads ../vendor-common/etc/rings, and a copy without it failed that test for every
 # mutant, so every mutant read as convicted whatever it broke (NWP-20261128-29).
 VC=$(cd ../vendor-common && pwd) || exit 2
+# NWP-20261221-04: MUTJOBS=<n> (default 1, the serial run) judges n mutants at once through ci/mutjobs.sh. The parent
+# builds each mutant's own package copy in declaration order; the judge runs the tests in that copy, scores it, prints
+# the "by <test>" lines inside its verdict and removes the copy, so the judges share nothing.
+. ../../ci/mutjobs.sh || exit 2
+mj_init "$W/judge" || exit 2
+judge() { # judge <label> <copy root>: one mutant's verdict, run as a job by mj_run
+  local label="$1" R="$2" res mrc
+  res=$(cd "$R/agent" && go test -count=1 -timeout 180s -run "$TESTS" -v . 2>&1); mrc=$?
+  rm -rf "$R"
+  if score_mutant "$label" "$mrc" "$res"; then
+    sed -n 's/^--- FAIL: \([^ ]*\).*/      by \1/p' <<<"$res"
+    return 0
+  fi
+  return 1
+}
 mut() {
-  local label=$1 file=$2 R P res mrc
-  R=$(mktemp -d -p "$W") || { fails=$((fails+1)); return; }
+  local label=$1 file=$2 R P
+  R=$(mktemp -d -p "$W") || { mj_now "  INERT     $label -- no temp dir" 1; return; }
   P="$R/agent"
-  { cp -a . "$P" && ln -s "$VC" "$R/vendor-common"; } || { fails=$((fails+1)); rm -rf "$R"; return; }
-  python3 - "$P/$file" "$3" "$4" <<'PY' || { echo "  INERT     $label -- the mutation did not apply"; fails=$((fails+1)); rm -rf "$R"; return; }
+  { cp -a . "$P" && ln -s "$VC" "$R/vendor-common"; } || { mj_now "  INERT     $label -- the package copy failed" 1; rm -rf "$R"; return; }
+  python3 - "$P/$file" "$3" "$4" <<'PY' || { mj_now "  INERT     $label -- the mutation did not apply" 1; rm -rf "$R"; return; }
 import re, sys
 p, pat, repl = sys.argv[1:4]
 s = open(p).read()
@@ -43,13 +58,7 @@ n, k = re.subn(pat, lambda m: m.expand(repl), s, count=1)
 if k != 1 or n == s: sys.exit(1)
 open(p, 'w').write(n)
 PY
-  res=$(cd "$P" && go test -count=1 -timeout 180s -run "$TESTS" -v . 2>&1); mrc=$?
-  if score_mutant "$label" "$mrc" "$res"; then
-    sed -n 's/^--- FAIL: \([^ ]*\).*/      by \1/p' <<<"$res"
-  else
-    fails=$((fails+1))
-  fi
-  rm -rf "$R"
+  mj_run "$label" judge "$label" "$R"
 }
 
 mut "m1 the caller check dropped" day_summary.go \
@@ -70,7 +79,7 @@ mut "m7 the 24 h prune removed" day_summary.go \
   'ok && now-t <= int64\(daySummaryMaxAge/time\.Second\)' 'ok && now-t <= 1<<40'
 mut "m8 the 16 KiB prune removed" day_summary.go \
   'for size > daySummaryMaxBytes && len\(keep\) > 1 \{' 'for false && size > daySummaryMaxBytes && len(keep) > 1 {'
-mut "m9 the deferred save writer removed from triggerRoamWorkerKind" main.go \
+mut "m9 the deferred save writer removed from triggerRoamWorkerGated" main.go \
   '\n\tdefer daySummaryRecordSave\(op, intent, uid, dest, time\.Now\(\)\.Round\(0\), &res\)[^\n]*' ''
 mut "m10 manual saves not recorded" day_summary.go \
   '\(intent != "periodic" && intent != "manual"\)' 'intent != "periodic"'
@@ -115,6 +124,7 @@ mut "A4 the take does not remove the record" day_summary.go \
   '\t_ = os\.Remove\(path\)\n\tnow := daySummaryNow\(\)' '\tnow := daySummaryNow()'
 mut "A5 the vpn line's s is always -" day_summary.go \
   's = strconv\.FormatInt\(d, 10\)' '_ = d'
-mut "A6 the vpn take removed from triggerRoamWorkerKind" main.go \
+mut "A6 the vpn take removed from triggerRoamWorkerGated" main.go \
   '\n\tdefer daySummaryVpnAfterOp\(op, uid\)[^\n]*' ''
+mj_drain; fails=$((fails + MJ_FAILS))
 [ "$fails" -eq 0 ] && echo "== all 32 mutations convicted" || { echo "== $fails mutation(s) not convicted"; exit 1; }

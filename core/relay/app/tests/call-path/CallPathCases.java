@@ -1,3 +1,4 @@
+import com.nowhere.relay.call.CallAudio;
 import com.nowhere.relay.call.LossRule;
 import com.nowhere.relay.call.PhoneACall;
 import com.nowhere.relay.call.PhoneBCall;
@@ -38,6 +39,22 @@ public final class CallPathCases {
             rigs.add(this);
         }
 
+        /**
+         * Phone B accepts, then one 20 ms tick of phone A alone, which reads the mode back (FakeAudio: 4 unless a
+         * case sets it) and starts the call.
+         */
+        void accept() {
+            b.accept();
+            clock.now += TICK;
+            a.tick();
+        }
+
+        /** Phone A's tick alone, 20 ms later. */
+        void tickA() {
+            clock.now += TICK;
+            a.tick();
+        }
+
         /** One 20 ms interval: the clock moves, then phone A's and phone B's ticks. */
         void step() {
             clock.now += TICK;
@@ -49,6 +66,13 @@ public final class CallPathCases {
             int n = 0;
             for (String s : ev) if (s.equals(e)) n++;
             return n;
+        }
+
+        /** The event list without the reads of the mode. */
+        List<String> calls() {
+            List<String> out = new ArrayList<>();
+            for (String s : ev) if (!s.equals("mode")) out.add(s);
+            return out;
         }
 
         List<String> since(int mark) {
@@ -87,7 +111,7 @@ public final class CallPathCases {
     // FakeAudio.inject unchanged.
     static void localLoopback() {
         Rig r = new Rig();
-        r.b.accept();
+        r.accept();
         check("LOCAL_LOOPBACK", r.active(), "the accepted call is not ACTIVE on both phones: " + r.states());
         check("LOCAL_LOOPBACK", r.heard.isEmpty(), "a downlink frame from before ACTIVE reached phone B");
         byte[] down = f(1, 2, 3, -4);
@@ -100,42 +124,153 @@ public final class CallPathCases {
             "phone B's frame did not reach FakeAudio.inject unchanged");
     }
 
-    // The order on accept (6.4): answer, the mode, muteMic(true), then the downlink and the uplink.
+    // The order on accept (6.4 as amended): answer, the request for the screening mode, the mode read back as 4,
+    // muteMic(true), then the downlink and the uplink.
     static void acceptOrder() {
         Rig r = new Rig();
-        r.b.accept();
-        List<String> want = Arrays.asList("answer", "setRedirectMode", "muteMic(true)", "startDownlink", "startUplink");
+        r.accept();
+        List<String> want = Arrays.asList("answer", "requestScreeningMode", "mode", "muteMic(true)", "startDownlink",
+            "startUplink");
         check("ACCEPT_ORDER", r.ev.equals(want), "accept called " + r.ev + ", want " + want);
     }
 
+    // MODE_CALL_SCREENING is the only mode asked for, once; a mode that reads 4 late, inside the read-back window,
+    // still starts the call, and nothing is muted or started before that read.
     static void screeningFallback() {
         Rig r = new Rig();
-        r.audio.redirectOk = false;
+        r.audio.script(2, 2, 2);
         r.b.accept();
-        List<String> want = Arrays.asList("answer", "setRedirectMode", "setScreeningMode", "muteMic(true)",
-            "startDownlink", "startUplink");
-        check("SCREENING_FALLBACK", r.ev.equals(want), "redirect refused called " + r.ev + ", want " + want);
+        for (int i = 0; i < 3; i++) r.tickA();
+        check("SCREENING_FALLBACK", r.a.state() == PhoneACall.State.STARTING
+            && r.calls().equals(Arrays.asList("answer", "requestScreeningMode")),
+            "a mode that read 2 for 60 ms did not keep the call STARTING untouched: " + r.ev + ", " + r.states());
+        r.tickA();
+        List<String> want = Arrays.asList("answer", "requestScreeningMode", "muteMic(true)", "startDownlink",
+            "startUplink");
+        check("SCREENING_FALLBACK", r.calls().equals(want), "a late mode 4 called " + r.calls() + ", want " + want);
         check("SCREENING_FALLBACK", r.active(), "the screening call is not ACTIVE: " + r.states());
+        check("SCREENING_FALLBACK", r.count("requestScreeningMode") == 1, "the screening mode was asked for again");
     }
 
-    // Both modes refused: hang up at once, ENDED(UNAVAILABLE), no stream started, phone A's microphone untouched.
+    // The request for the mode throws: hang up at once, ENDED(UNAVAILABLE), no stream started, phone A's microphone
+    // untouched, and the mode given back once the leg ended (it counts as asked for).
     static void modesRefused() {
         Rig r = new Rig();
-        r.audio.redirectOk = false;
-        r.audio.screeningOk = false;
+        r.audio.requestThrows = true;
         r.b.accept();
-        List<String> want = Arrays.asList("answer", "setRedirectMode", "setScreeningMode", "hangUp");
-        check("MODES_REFUSED", r.ev.equals(want), "both modes refused called " + r.ev + ", want " + want);
+        List<String> want = Arrays.asList("answer", "requestScreeningMode", "hangUp", "restoreMode");
+        check("MODES_REFUSED", r.ev.equals(want), "a refused request called " + r.ev + ", want " + want);
         check("MODES_REFUSED", !r.carrier.up, "the carrier call stayed up with no mode");
         check("MODES_REFUSED", r.b.state() == PhoneBCall.State.ENDED && r.b.reason() == PhoneBCall.EndReason.UNAVAILABLE,
             "phone B did not end UNAVAILABLE: " + r.states());
         check("MODES_REFUSED", r.a.state() == PhoneACall.State.ENDED, "phone A did not end: " + r.states());
+        // The request returns but the mode stays 2 (R0 in a session): the read-back ends the call at 300 ms.
+        Rig s = new Rig();
+        s.audio.modeValue = 2;
+        s.b.accept();
+        for (int i = 0; i < 15; i++) s.tickA();
+        check("MODES_REFUSED", s.calls().equals(want) && s.b.reason() == PhoneBCall.EndReason.UNAVAILABLE
+            && s.a.state() == PhoneACall.State.ENDED, "a mode that stayed 2 called " + s.calls() + ", " + s.states());
+    }
+
+    // The read-back (6.4 as amended): after the accept nothing is muted or started; the first tick reads the mode and
+    // only then mutes, starts the downlink and the uplink, and the call is ACTIVE.
+    static void modeReadback() {
+        Rig r = new Rig();
+        r.b.accept();
+        check("MODE_READBACK", r.a.state() == PhoneACall.State.STARTING
+            && r.ev.equals(Arrays.asList("answer", "requestScreeningMode")),
+            "the accept went past the request before any read: " + r.ev + ", " + r.states());
+        r.tickA();
+        List<String> want = Arrays.asList("answer", "requestScreeningMode", "mode", "muteMic(true)", "startDownlink",
+            "startUplink");
+        check("MODE_READBACK", r.ev.equals(want), "the first tick called " + r.ev + ", want " + want);
+        check("MODE_READBACK", r.active(), "a mode read as 4 did not make the call ACTIVE: " + r.states());
+        // A first read of 2: the call stays STARTING with nothing muted or started; the next read of 4 starts it.
+        Rig s = new Rig();
+        s.audio.script(2);
+        s.b.accept();
+        s.tickA();
+        check("MODE_READBACK", s.a.state() == PhoneACall.State.STARTING
+            && s.ev.equals(Arrays.asList("answer", "requestScreeningMode", "mode")),
+            "a first read of 2 muted or started something: " + s.ev + ", " + s.states());
+        s.tickA();
+        check("MODE_READBACK", s.active() && s.ev.equals(Arrays.asList("answer", "requestScreeningMode", "mode", "mode",
+            "muteMic(true)", "startDownlink", "startUplink")), "a second read of 4 called " + s.ev + ", " + s.states());
+    }
+
+    // The mode reads 2 for 300 ms of ticks: still STARTING at 280 ms; at 300 ms ended UNAVAILABLE, the leg hung up,
+    // phone B told UNAVAILABLE, no mute and no stream ever, and the mode given back once, only after the leg ended.
+    static void readbackTimeout() {
+        Rig r = new Rig();
+        r.audio.modeValue = 2;
+        r.carrier.slowHangUp = true;
+        r.b.accept();
+        for (int i = 0; i < 14; i++) r.tickA();
+        check("READBACK_TIMEOUT", r.a.state() == PhoneACall.State.STARTING && r.count("hangUp") == 0
+            && r.b.state() == PhoneBCall.State.ACTIVE, "the call ended before 300 ms: " + r.states());
+        r.tickA();
+        check("READBACK_TIMEOUT", r.a.reason() == PhoneBCall.EndReason.UNAVAILABLE
+            && r.b.reason() == PhoneBCall.EndReason.UNAVAILABLE && r.count("hangUp") == 1,
+            "300 ms of mode 2 did not end the call UNAVAILABLE with a hang-up: " + r.states() + ", " + r.ev);
+        check("READBACK_TIMEOUT", r.count("restoreMode") == 0, "the mode was given back before the leg ended: " + r.ev);
+        r.carrier.disconnect();
+        r.a.onCarrierEnded();
+        check("READBACK_TIMEOUT", r.calls().equals(Arrays.asList("answer", "requestScreeningMode", "hangUp",
+            "restoreMode")) && r.a.state() == PhoneACall.State.ENDED,
+            "the end did not give the mode back once, with no mute, stream or unmute: " + r.calls());
+    }
+
+    // The watch: an ACTIVE call whose mode reads 2 at one tick ends UNAVAILABLE at that tick; the streams stop and the
+    // leg is hung up, and the mode and the microphone come back only once the carrier reports the leg ended (5.6).
+    static void modeWatch() {
+        Rig r = new Rig();
+        r.carrier.slowHangUp = true;
+        r.accept();
+        for (int i = 0; i < 5; i++) r.step();
+        check("MODE_WATCH", r.active(), "the call did not stay ACTIVE while the mode read 4: " + r.states());
+        r.audio.modeValue = 2;
+        int mark = r.ev.size();
+        r.tickA();
+        check("MODE_WATCH", r.a.reason() == PhoneBCall.EndReason.UNAVAILABLE
+            && r.b.reason() == PhoneBCall.EndReason.UNAVAILABLE,
+            "a mode of 2 did not end the call UNAVAILABLE at once: " + r.states());
+        check("MODE_WATCH", r.since(mark).equals(Arrays.asList("mode", "stopAll", "hangUp")),
+            "the watch's tick called " + r.since(mark) + ", want [mode, stopAll, hangUp]");
+        for (int i = 0; i < 10; i++) r.step();
+        check("MODE_WATCH", r.count("restoreMode") == 0 && r.count("muteMic(false) legEnded=false") == 0
+            && r.count("muteMic(false) legEnded=true") == 0, "the mode or the microphone came back with the leg up: "
+            + r.ev);
+        mark = r.ev.size();
+        r.carrier.disconnect();
+        r.a.onCarrierEnded();
+        check("MODE_WATCH", r.since(mark).equals(Arrays.asList("restoreMode", "muteMic(false) legEnded=true"))
+            && r.a.state() == PhoneACall.State.ENDED, "the leg's end called " + r.since(mark)
+            + ", want [restoreMode, muteMic(false) legEnded=true]");
+    }
+
+    // A read of the mode that throws in an ACTIVE call counts as a mode that left 4.
+    static void modeThrows() {
+        Rig r = new Rig();
+        r.accept();
+        check("MODE_THROWS", r.active(), "the call did not start: " + r.states());
+        r.audio.modeThrows = true;
+        r.tickA();
+        check("MODE_THROWS", r.a.reason() == PhoneBCall.EndReason.UNAVAILABLE && r.count("hangUp") == 1
+            && r.count("stopAll") == 1, "a mode read that threw did not end the call: " + r.states() + ", " + r.ev);
+        // In STARTING too: a throwing read never starts the call, and ends it at 300 ms.
+        Rig s = new Rig();
+        s.audio.modeThrows = true;
+        s.b.accept();
+        for (int i = 0; i < 15; i++) s.tickA();
+        check("MODE_THROWS", s.count("muteMic(true)") == 0 && s.count("startDownlink") == 0
+            && s.a.reason() == PhoneBCall.EndReason.UNAVAILABLE, "a throwing read started the call: " + s.ev);
     }
 
     // B mute: phone B sends no microphone frame but zero-filled ones; phone A injects silence until UNMUTE.
     static void remoteMute() {
         Rig r = new Rig();
-        r.b.accept();
+        r.accept();
         int mark = r.ev.size();
         r.b.setMuted(true);
         r.b.setMuted(true);
@@ -163,7 +298,7 @@ public final class CallPathCases {
     // reaches phone A from the link directly.
     static void dtmfValidation() {
         Rig r = new Rig();
-        r.b.accept();
+        r.accept();
         int mark = r.ev.size();
         r.b.keypad('5');
         check("DTMF_VALIDATION", r.since(mark).equals(Arrays.asList("playDtmf(5)", "stopDtmf")),
@@ -182,7 +317,7 @@ public final class CallPathCases {
     // B hangs up: the carrier call is hung up, phone B ends HUNG_UP, and the teardown order holds.
     static void bHangUp() {
         Rig r = new Rig();
-        r.b.accept();
+        r.accept();
         int mark = r.ev.size();
         r.b.hangUp();
         List<String> want = Arrays.asList("stopAll", "hangUp", "restoreMode", "muteMic(false) legEnded=true");
@@ -195,7 +330,7 @@ public final class CallPathCases {
     // The carrier leg ends (the far end hung up): phone B ends FAR_END. Both the callback and the tick see it.
     static void farEnd() {
         Rig r = new Rig();
-        r.b.accept();
+        r.accept();
         r.carrier.disconnect();
         r.a.onCarrierEnded();
         check("FAR_END", r.b.state() == PhoneBCall.State.ENDED && r.b.reason() == PhoneBCall.EndReason.FAR_END,
@@ -203,7 +338,7 @@ public final class CallPathCases {
         check("FAR_END", r.count("hangUp") == 0 && r.a.state() == PhoneACall.State.ENDED,
             "phone A hung up a leg that was gone, or did not end");
         Rig t = new Rig();
-        t.b.accept();
+        t.accept();
         t.carrier.disconnect();
         t.step();
         check("FAR_END", t.b.reason() == PhoneBCall.EndReason.FAR_END, "the tick missed a gone leg: " + t.states());
@@ -212,7 +347,7 @@ public final class CallPathCases {
     // 15 s of no media from phone B: phone A hangs up and phone B ends LOST; 14.9 s does not.
     static void lossBoundary() {
         Rig r = new Rig();
-        r.b.accept();
+        r.accept();
         for (int t = TICK; t <= 14_900; t += TICK) {
             r.audio.downlink(f(1, 1, 1, 1));
             r.step();
@@ -234,7 +369,7 @@ public final class CallPathCases {
     // During a gap phone A injects silence on every tick and never the last frame again.
     static void gapSilence() {
         Rig r = new Rig();
-        r.b.accept();
+        r.accept();
         r.b.micFrame(f(3, 1, 4, 1));
         r.step();
         check("GAP_SILENCE", r.count("injectSilence") == 0, "a tick with a fresh frame injected silence too");
@@ -248,7 +383,7 @@ public final class CallPathCases {
     // Inbound media resets each phone's rule.
     static void mediaResets() {
         Rig r = new Rig();
-        r.b.accept();
+        r.accept();
         for (int t = TICK; t <= 10_000; t += TICK) r.step();
         r.b.micFrame(f(2, 2, 2, 2));
         r.audio.downlink(f(2, 2, 2, 2));
@@ -260,7 +395,7 @@ public final class CallPathCases {
         // Phone B's own rule, with phone A's ENDED lost on the path: media from A resets it too.
         Rig s = new Rig();
         s.link.failEnded = true;
-        s.b.accept();
+        s.accept();
         for (int t = TICK; t <= 10_000; t += TICK) { s.clock.now += TICK; s.b.tick(); }
         s.audio.downlink(f(2, 2, 2, 2));
         for (int t = TICK; t <= 14_980; t += TICK) { s.clock.now += TICK; s.b.tick(); }
@@ -273,7 +408,7 @@ public final class CallPathCases {
     // Control events are not media: a stream of them does not hold off the 15 s rule.
     static void controlNoReset() {
         Rig r = new Rig();
-        r.b.accept();
+        r.accept();
         for (int t = TICK; t <= 15_000; t += TICK) {
             r.clock.now += TICK;
             if (t % 1000 == 0) {
@@ -292,21 +427,21 @@ public final class CallPathCases {
     static void teardownSafe() {
         PhoneBCall.EndReason[] seen = new PhoneBCall.EndReason[4];
         Rig r1 = new Rig();
-        r1.b.accept();
+        r1.accept();
         r1.b.hangUp();
         seen[0] = r1.a.reason();
         Rig r2 = new Rig();
-        r2.b.accept();
+        r2.accept();
         r2.audio.alive = false;
         r2.step();
         seen[1] = r2.a.reason();
         Rig r3 = new Rig();
-        r3.b.accept();
+        r3.accept();
         for (int t = TICK; t <= 15_000; t += TICK) r3.step();
         seen[2] = r3.a.reason();
         Rig r4 = new Rig();
         r4.audio.failUplink = true;
-        r4.b.accept();
+        r4.accept();
         seen[3] = r4.a.reason();
         check("TEARDOWN_SAFE", Arrays.equals(seen, new PhoneBCall.EndReason[] {PhoneBCall.EndReason.HUNG_UP,
             PhoneBCall.EndReason.UNAVAILABLE, PhoneBCall.EndReason.LOST, PhoneBCall.EndReason.UNAVAILABLE}),
@@ -332,7 +467,7 @@ public final class CallPathCases {
     static void delayedDisconnect() {
         Rig r = new Rig();
         r.carrier.slowHangUp = true;
-        r.b.accept();
+        r.accept();
         r.b.hangUp();
         for (int i = 0; i < 10; i++) r.step();
         check("DELAYED_DISCONNECT", r.a.state() == PhoneACall.State.STOPPING, "phone A left STOPPING with the leg up: "
@@ -348,7 +483,7 @@ public final class CallPathCases {
         // The same through the tick, with no carrier callback.
         Rig t = new Rig();
         t.carrier.slowHangUp = true;
-        t.b.accept();
+        t.accept();
         t.b.hangUp();
         t.step();
         t.carrier.disconnect();
@@ -362,14 +497,15 @@ public final class CallPathCases {
     // audio back; a leg that connects after the hang-up is hung up again; the mode and the microphone come back only
     // once the leg has ended.
     static void pendingAnswer() {
-        // Both modes refused, the answer still pending: the hang-up cancels it, and a late connect finds it ended.
+        // The mode never reads 4, the answer still pending: the hang-up cancels it, and a late connect finds it ended.
         Rig r = new Rig();
         r.carrier.pendingAnswer = true;
-        r.audio.redirectOk = false;
-        r.audio.screeningOk = false;
+        r.audio.modeValue = 2;
         r.b.accept();
-        List<String> want = Arrays.asList("answer", "setRedirectMode", "setScreeningMode", "hangUp");
-        check("PENDING_ANSWER", r.ev.equals(want), "modes refused on a pending answer called " + r.ev + ", want " + want);
+        for (int i = 0; i < 15; i++) r.tickA();
+        List<String> want = Arrays.asList("answer", "requestScreeningMode", "hangUp", "restoreMode");
+        check("PENDING_ANSWER", r.calls().equals(want), "modes refused on a pending answer called " + r.calls()
+            + ", want " + want);
         r.carrier.connect();
         r.step();
         check("PENDING_ANSWER", !r.carrier.up && r.a.state() == PhoneACall.State.ENDED
@@ -379,9 +515,9 @@ public final class CallPathCases {
         Rig q = new Rig();
         q.carrier.pendingAnswer = true;
         q.carrier.slowHangUp = true;
-        q.audio.redirectOk = false;
-        q.audio.screeningOk = false;
+        q.audio.modeValue = 2;
         q.b.accept();
+        for (int i = 0; i < 15; i++) q.tickA();
         q.step();
         q.carrier.connect();
         q.step();
@@ -393,10 +529,10 @@ public final class CallPathCases {
         check("PENDING_ANSWER", q.a.state() == PhoneACall.State.ENDED && q.count("hangUp") == 2,
             "the refused leg did not end once it was down: " + q.ev);
 
-        // Redirect taken, the answer pending: early ticks keep the call and the protection; no tone plays yet.
+        // The screening mode held, the answer pending: early ticks keep the call and the protection; no tone plays.
         Rig s = new Rig();
         s.carrier.pendingAnswer = true;
-        s.b.accept();
+        s.accept();
         for (int i = 0; i < 10; i++) s.step();
         s.b.keypad('5');
         check("PENDING_ANSWER", s.active() && s.count("hangUp") == 0 && s.count("stopAll") == 0
@@ -414,7 +550,7 @@ public final class CallPathCases {
         Rig h = new Rig();
         h.carrier.pendingAnswer = true;
         h.carrier.slowHangUp = true;
-        h.b.accept();
+        h.accept();
         h.b.hangUp();
         h.step();
         check("PENDING_ANSWER", h.count("hangUp") == 1 && h.a.state() == PhoneACall.State.STOPPING
@@ -437,14 +573,14 @@ public final class CallPathCases {
     // The audio side died: phone A hangs up the carrier call.
     static void audioDeath() {
         Rig r = new Rig();
-        r.b.accept();
+        r.accept();
         r.audio.alive = false;
         r.step();
         check("AUDIO_DEATH", r.count("hangUp") == 1 && !r.carrier.up, "a dead audio side did not hang up the call");
         check("AUDIO_DEATH", r.b.reason() == PhoneBCall.EndReason.UNAVAILABLE, "phone B did not end: " + r.states());
         Rig s = new Rig();
         s.audio.failUplink = true;
-        s.b.accept();
+        s.accept();
         check("AUDIO_DEATH", s.count("hangUp") == 1 && s.count("stopAll") == 1
             && s.b.reason() == PhoneBCall.EndReason.UNAVAILABLE, "a failed setup did not end the call: " + s.ev);
     }
@@ -455,7 +591,7 @@ public final class CallPathCases {
         r.link.failEnded = true;
         r.link.dropAMedia = true;
         r.link.dropBMedia = true;
-        r.b.accept();
+        r.accept();
         for (int t = TICK; t <= 15_000; t += TICK) r.step();
         check("LOST_SEND_FAILURE", r.count("hangUp") == 1 && r.a.state() == PhoneACall.State.ENDED,
             "a failed ENDED send kept the carrier call: " + r.states());
@@ -466,7 +602,7 @@ public final class CallPathCases {
     // A second accept and late terminal events change nothing.
     static void terminalIdempotence() {
         Rig r = new Rig();
-        r.b.accept();
+        r.accept();
         r.a.onAccepted();
         check("TERMINAL_IDEMPOTENCE", r.count("answer") == 1 && r.count("startDownlink") == 1, "a second accept restarted");
         r.b.hangUp();
@@ -493,7 +629,7 @@ public final class CallPathCases {
     // A muted, healthy call stays connected for 60 s: phone B's zero-filled frames are media for phone A's rule.
     static void mutedConnected60s() {
         Rig r = new Rig();
-        r.b.accept();
+        r.accept();
         r.b.setMuted(true);
         int sent = r.link.sentByB.size();
         for (int t = TICK; t <= 60_000; t += TICK) {
@@ -520,7 +656,7 @@ public final class CallPathCases {
     static void mutedMediaLoss() {
         Rig r = new Rig();
         r.link.dropBMedia = true;
-        r.b.accept();
+        r.accept();
         r.b.setMuted(true);
         for (int t = TICK; t <= 14_900; t += TICK) {
             r.audio.downlink(f(4, 4, 4, 4));
@@ -539,10 +675,15 @@ public final class CallPathCases {
 
     public static void main(String[] args) {
         if (LossRule.LOSS_MILLIS <= 0) throw new AssertionError();
+        check("MODE_READBACK", CallAudio.MODE_CALL_SCREENING == 4, "CallAudio.MODE_CALL_SCREENING is not 4");
         localLoopback();
         acceptOrder();
         screeningFallback();
         modesRefused();
+        modeReadback();
+        readbackTimeout();
+        modeWatch();
+        modeThrows();
         remoteMute();
         dtmfValidation();
         bHangUp();
@@ -560,6 +701,7 @@ public final class CallPathCases {
         mutedConnected60s();
         mutedMediaLoss();
         teardownSweep();
+        CarrierWireCases.run(); // NWP-20261223-04: the carrier leg's wire and state (CarrierWireCases.java)
         if (!failed.isEmpty()) {
             System.out.println("FAILED " + failed.size() + " of " + checks + " checks");
             System.exit(1);

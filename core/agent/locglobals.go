@@ -45,6 +45,13 @@ var locGlobalsWorker = func(dest, op, why, uid string) string {
 	return triggerRoamWorker(dest, op, why, "", uid, "", nil)
 }
 
+// locGlobalsWorkerGone is locGlobalsWorker with a caller check (NWP-20261225-01): the live switch's claim, dropped at
+// the lane when the Profile screen's request was closed while it waited (triggerRoamWorkerGated). A variable so a test
+// can stand in for roamd; the sign-in, resume and release paths keep locGlobalsWorker.
+var locGlobalsWorkerGone = func(dest, op, why, uid string, gone func() bool) string {
+	return triggerRoamWorkerGated(gone, dest, op, why, "", uid, "", "", "", "", nil)
+}
+
 // claimLocGlobals applies the session uid's own location choice and returns roamd's verdict. "OK UNAVAILABLE" without
 // a worker run on an image with no provider.
 func claimLocGlobals(dest, uid, why string) string {
@@ -52,6 +59,20 @@ func claimLocGlobals(dest, uid, why string) string {
 		return "OK UNAVAILABLE"
 	}
 	out := locGlobalsWorker(dest, "locapply", why, uid)
+	if !strings.HasPrefix(out, "OK") {
+		fmt.Fprintf(os.Stderr, "[logind] locglobals: %s claim for user %s answered %s (NWP-20261016-45)\n",
+			why, uid, logVal(locReplyToken(out)))
+	}
+	return out
+}
+
+// claimLocGlobalsGone is claimLocGlobals through locGlobalsWorkerGone: the live switch's claim, which a closed caller
+// cancels at the lane (NWP-20261225-01). Same support check, reply and log as claimLocGlobals.
+func claimLocGlobalsGone(dest, uid, why string, gone func() bool) string {
+	if !locGlobalsSupported() {
+		return "OK UNAVAILABLE"
+	}
+	out := locGlobalsWorkerGone(dest, "locapply", why, uid, gone)
 	if !strings.HasPrefix(out, "OK") {
 		fmt.Fprintf(os.Stderr, "[logind] locglobals: %s claim for user %s answered %s (NWP-20261016-45)\n",
 			why, uid, logVal(locReplyToken(out)))
@@ -121,7 +142,7 @@ func handleApplyLocation(conn net.Conn, dest string) {
 		fmt.Fprint(conn, "NONE\n")
 		return
 	}
-	fmt.Fprintf(conn, "%s\n", locReplyToken(claimLocGlobals(dest, uid, "live")))
+	fmt.Fprintf(conn, "%s\n", locReplyToken(claimLocGlobalsGone(dest, uid, "live", callerGoneProbe(conn))))
 }
 
 // locReplyToken reduces a worker reply to its first line, at most 80 characters of the set roamd's verdicts use.

@@ -62,6 +62,12 @@ final class LandingLine {
     static final String PAUSED_LINE = "Paused. The rest wait until you resume.";
     static final String STOPPED_LINE = "Stopped. The rest install when you tap them.";
     static final String RESUME_ROW = "Resume installing apps";
+    /** NWP-20261218-16: the card's line from a Stop tap until the sweep stops, when no app was in flight. A draft for
+     *  Chester. {@link #stoppingLine} names the app in flight. */
+    static final String STOPPING = "Stopping…";
+    /** NWP-20261223-14: the line on the card, the notification and Your apps' row from a Pause until the sweep pauses,
+     *  when no app was in flight. A draft for Chester. {@link #pausingLine} names the app in flight. */
+    static final String PAUSING = "Pausing…";
     /** NWP-20261203-23: Your apps' row while a sweep runs, beside Pause and Stop. A draft for Chester. */
     static final String RUNNING_ROW = "Installing apps";
     /** The glyphs beside READY and COMING (the mockup's tick and clock). Text, not emoji, so they take the text colour. */
@@ -148,6 +154,24 @@ final class LandingLine {
         return stopped ? STOPPED_LINE : null;
     }
 
+    /** NWP-20261218-16 (backlog "Stop on the Auto sweep's card disables Stop and Pause but leaves the card up"): the
+     *  line a card shows from a Stop tap until the sweep stops after the app in flight. {@code app} is that app's name
+     *  as the card already shows it; null or empty (none in flight) reads {@link #STOPPING}. The ellipsis is U+2026.
+     *  A draft for Chester. */
+    static String stoppingLine(String app) {
+        if (app == null || app.isEmpty()) return STOPPING;
+        return "Stopping after " + app + "…";
+    }
+
+    /** NWP-20261223-14 (backlog "Pause on the Auto sweep's card, notification and Your apps row says nothing until the
+     *  app in flight finishes ..."): the line from a Pause until the sweep pauses after the app in flight. {@code app}
+     *  is that app's name as the card already shows it; null or empty (none in flight) reads {@link #PAUSING}. The
+     *  ellipsis is U+2026. A draft for Chester. */
+    static String pausingLine(String app) {
+        if (app == null || app.isEmpty()) return PAUSING;
+        return "Pausing after " + app + "…";
+    }
+
     /** The last row of the card from ROWS_MAX + 1 apps. */
     static String more(int n) {
         return "+" + n + " more";
@@ -228,6 +252,16 @@ final class LandingLine {
         private static String[] labels = new String[0];
         /** Rows, -1 for none: the one the sweep works on now, the app to go back to after a dep, the last to land. */
         private static int installing = -1, resume = -1, lastLanded = -1;
+        /** NWP-20261218-16: Stop was tapped on the card and the sweep has not stopped yet; and the name the card showed
+         *  for the app in flight at the tap, null for none. RAM only, never logged. Every close of the sweep (stop, end,
+         *  drop), a pause, a resume and a new begin clear both. */
+        private static boolean stopping;
+        private static String stoppingApp;
+        /** NWP-20261223-14: Pause was asked for (card, notification or Your apps) and the sweep has not paused yet; and
+         *  the kept name of the app in flight at the request, null for none. RAM only, never logged. Cleared as the
+         *  stopping record is: by every close (stop, end, drop), a pause, a resume and a new begin. */
+        private static boolean pausing;
+        private static String pausingApp;
 
         /** A new card sweep over {@code work}, the card's rows ({@link #cardPkgs}); returns its id (never 0). */
         static synchronized long begin(String[] work) {
@@ -240,6 +274,10 @@ final class LandingLine {
             waiting = false;
             paused = false;
             stopped = false;
+            stopping = false;
+            stoppingApp = null;
+            pausing = false;
+            pausingApp = null;
             installing = resume = lastLanded = -1;
             return id;
         }
@@ -307,6 +345,10 @@ final class LandingLine {
             if (sweep == 0 || sweep != id) return;
             done = true;
             dropped = sweep;
+            stopping = false;
+            stoppingApp = null;
+            pausing = false;
+            pausingApp = null;
         }
 
         /** NWP-20261208-23: a later begin replaced the waiting card's record, or the sweep dropped it. An adopted card
@@ -426,6 +468,10 @@ final class LandingLine {
             done = true;
             installing = -1;
             resume = -1;
+            stopping = false;
+            stoppingApp = null;
+            pausing = false;
+            pausingApp = null;
         }
 
         /** NWP-20261201-13: the sweep held the rest for a resume. Not ended, so the card stays. */
@@ -434,6 +480,10 @@ final class LandingLine {
             paused = true;
             stopped = false;
             done = false;
+            stopping = false;
+            stoppingApp = null;
+            pausing = false;
+            pausingApp = null;
         }
 
         /** NWP-20261201-13: the sweep stopped after the app in flight. Ended, so the card closes. */
@@ -442,6 +492,10 @@ final class LandingLine {
             stopped = true;
             paused = false;
             done = true;
+            stopping = false;
+            stoppingApp = null;
+            pausing = false;
+            pausingApp = null;
         }
 
         /** NWP-20261201-13: the sweep goes on from the next app. The resumed pass retries an app that failed before
@@ -449,9 +503,56 @@ final class LandingLine {
         static synchronized void resume(long sweep) {
             if (sweep != id || sweep == 0) return;
             paused = false;
+            stopping = false;
+            stoppingApp = null;
+            pausing = false;
+            pausingApp = null;
             for (int i = 0; i < settled.length; i++) {
                 if (!landed[i]) settled[i] = false;
             }
+        }
+
+        /** NWP-20261218-16: the card's Stop tap, after SweepHold.stop(). The card says {@link LandingLine#stoppingLine}
+         *  of {@code app} until the sweep stops ({@link #stop}) or ends. It does not end the sweep: the service does, after
+         *  the app in flight, and only then does the card close. Returns false and records nothing for id 0, another
+         *  sweep, an ended sweep, a waiting one or a paused one. */
+        static synchronized boolean requestStop(long sweep, String app) {
+            if (sweep == 0 || sweep != id || done || waiting || paused) return false;
+            stopping = true;
+            stoppingApp = app;
+            return true;
+        }
+
+        /** NWP-20261218-16: the recorded sweep's stopping line, or null when Stop was not tapped, the sweep has closed
+         *  since, or {@code sweep} is not the recorded one. */
+        static synchronized String stoppingLine(long sweep) {
+            return sweep == id && sweep != 0 && stopping ? LandingLine.stoppingLine(stoppingApp) : null;
+        }
+
+        /** NWP-20261223-14: a Pause from the card, the notification or Your apps' row, after SweepHold.pause. The card,
+         *  the notification and the row say {@link LandingLine#pausingLine} of {@code app} until the sweep pauses
+         *  ({@link #pause}) or closes. It does not pause the sweep: the service does, after the app in flight. Returns
+         *  false and records nothing for id 0, another sweep, an ended sweep, a waiting one, a paused one, or one whose
+         *  Stop was already asked for. */
+        static synchronized boolean requestPause(long sweep, String app) {
+            if (sweep == 0 || sweep != id || done || waiting || paused || stopping) return false;
+            pausing = true;
+            pausingApp = app;
+            return true;
+        }
+
+        /** NWP-20261223-14: the recorded sweep's pausing line, or null when no Pause was asked for, the sweep has paused
+         *  or closed since, or {@code sweep} is not the recorded one. */
+        static synchronized String pausingLine(long sweep) {
+            return sweep == id && sweep != 0 && pausing ? LandingLine.pausingLine(pausingApp) : null;
+        }
+
+        /** NWP-20261223-14: the kept name of the recorded sweep's installing row ({@link #keepLabel}), for a Pause or Stop
+         *  that does not come from the card; null for no installing row, a row with no kept name yet, or another sweep.
+         *  It never reads a fresh name. RAM only, never logged. */
+        static synchronized String inFlightLabel(long sweep) {
+            if (sweep != id || sweep == 0 || installing < 0 || installing >= labels.length) return null;
+            return labels[installing];
         }
 
         static synchronized boolean paused(long sweep) {

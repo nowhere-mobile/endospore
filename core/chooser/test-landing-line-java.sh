@@ -72,6 +72,25 @@
 # (P23, NWP-20261216-12) every construction of the "+<n> more" row calls setDefaultFocusHighlightEnabled(false) once
 # before card.addView(moreRow), and nothing turns it on; (P24) the row is never made non-focusable, so a keyboard and
 # TalkBack still reach it (its click listener is P10's). M94-M96 name the pin that must fail, and the helper checks it.
+# NWP-20261218-16 (backlog "Stop on the Auto sweep's card disables Stop and Pause but leaves the card up"): the sweep
+# stops after the app in flight, so the card stays up after a Stop tap. LandingStoppingCases (generated below, compiled
+# with LandingLine) runs S1-S9: "Stopping after <app>…" after a tap with an app in flight (S1), "Stopping…" without one
+# (S2), STOPPED_LINE replaces it at the close (S3), the name outlives the app's outcome (S4), the tap does not end the
+# sweep and the close does, so the card still closes (S5), a normal end and a drop clear it (S6), id 0, another sweep,
+# an ended, waiting or paused sweep record nothing (S7), a new begin, a pause and a resume forget it (S8). (P25) pins
+# the card: tapStop calls SweepHold.stop(), then Sweep.requestStop with label() of the installing row (the name the row
+# already shows), then sync(), and logs nothing; render() lets the stopping line replace the held line before either
+# card size draws it, and keeps both hold buttons inert while it shows. M97-M110 name the case or pin that convicts them.
+# NWP-20261223-14 (backlog "Pause on the Auto sweep's card, notification and Your apps row says nothing until the app in
+# flight finishes ..."; docs/product-decisions.md 2026-12-02 "a paused Auto sweep keeps Stop"): LandingLineCases runs
+# PS1-PS9, the stopping cases for a Pause: "Pausing after <app>…" and "Pausing…", the guards (id 0, another, ended,
+# waiting, paused, stopping), and the clears (pause, stop, end, drop, resume, a new begin); PS10 is inFlightLabel, the
+# kept name of the installing row. (P26) pins the card: tapPause records requestPause with label() of the installing
+# row after SweepHold.pause and before holdButtonsInert(), then sync(); render() lets the pausing line replace the held
+# line and keeps both buttons inert while the sweep's record holds it, so a re-render and a card reopened from the
+# notification stay inert; Stop is enabled on !ended && !waiting; tapStop's paused arm calls SweepHold.stop() and
+# LandingLine.Sweep.stop(sweep), with no requestStop, and tells Your apps. P25 reads the running Stop after that arm.
+# M111-M125 name the case or pin that convicts them.
 # The merger's full javac / `m NowhereChooser` covers UnarchiveService, LandingNoticeActivity and ProfileActivity.
 #
 # What this does NOT prove: the card on a handset in both looks (sign-ins with 2 and with 12 Auto apps pending: the
@@ -79,7 +98,10 @@
 # device follow-up, and so does a sign-in with Google Play On that shows Play services from the first second, and a
 # handset sweep that installs Play Store and shows one name on its row throughout, and a tap
 # outside the card on a handset during a sweep, which must leave the card up, and a sign-in with 5 or more Auto apps
-# pending where Got it is tapped mid-sweep and the progress notification keeps counting.
+# pending where Got it is tapped mid-sweep and the progress notification keeps counting, and (NWP-20261218-16) a lynx
+# sign-in where Stop is tapped mid-sweep: the card says "Stopping after <app>…", then "Stopped. ..." and closes, and
+# (NWP-20261223-14) a long install paused from the card, then the card reopened from the notification, both buttons
+# inert with "Pausing after <app>…", and a paused card stopped with its Stop.
 #
 #   bash test-landing-line-java.sh              # the cases and the pins
 #   bash test-landing-line-java.sh --mutate     # ... plus mutants that must each CONVICT the suite
@@ -112,6 +134,114 @@ for f in "$CASES" "$US" "$MF" "$PA" "$AD"; do
   if [ ! -f "$f" ]; then echo "test-landing-line-java: FAIL -- $f is missing"; exit 2; fi
 done
 
+# NWP-20261218-16: the stopping cases, generated inside $W and compiled with LandingLine.java next to LandingLineCases.
+STOPDIR=$(mktemp -d -p "$W") || exit 2
+STOPCASES="$STOPDIR/LandingStoppingCases.java"
+cat >"$STOPCASES" <<'JAVA'
+package com.nowhere.chooser;
+
+/** NWP-20261218-16: the card's stopping line, from a Stop tap until the sweep stops (test-landing-line-java.sh). */
+public class LandingStoppingCases {
+    static int fails = 0;
+
+    static void eq(String what, String got, String want) {
+        boolean same = want == null ? got == null : want.equals(got);
+        if (same) { System.out.println("ok " + what); return; }
+        fails++;
+        System.out.println("FAIL " + what + ": got " + (got == null ? "null" : "\"" + got + "\"")
+                + ", want " + (want == null ? "null" : "\"" + want + "\""));
+    }
+
+    static void is(String what, boolean got, boolean want) {
+        if (got == want) { System.out.println("ok " + what); return; }
+        fails++;
+        System.out.println("FAIL " + what + ": got " + got + ", want " + want);
+    }
+
+    public static void main(String[] a) {
+        String[] rows = {"p.one", "p.two", "p.three"};
+
+        // S1 an app in flight: the line names it, as the card shows it.
+        long s1 = LandingLine.Sweep.begin(rows);
+        LandingLine.Sweep.started(s1, "p.two");
+        eq("S1 no stopping line before the tap", LandingLine.Sweep.stoppingLine(s1), null);
+        is("S1 the tap is recorded", LandingLine.Sweep.requestStop(s1, "Two Maps"), true);
+        eq("S1 the line names the app in flight", LandingLine.Sweep.stoppingLine(s1), "Stopping after Two Maps…");
+        eq("S1 stoppingLine words", LandingLine.stoppingLine("Two Maps"), "Stopping after Two Maps…");
+
+        // S4 the app's outcome ends its row's installing state; the line keeps the name until the sweep stops.
+        LandingLine.Sweep.outcome(s1, "p.two", true);
+        eq("S4 the name outlives the app's outcome", LandingLine.Sweep.stoppingLine(s1), "Stopping after Two Maps…");
+
+        // S5 the tap does not end the sweep: the card stays up until the service stops it.
+        is("S5 the tap does not end the sweep", LandingLine.Sweep.done(s1), false);
+        is("S5 the tap is not the stop", LandingLine.Sweep.stopped(s1), false);
+
+        // S3 the close: STOPPED_LINE replaces the stopping line, and the sweep reads ended, so the card closes.
+        LandingLine.Sweep.stop(s1);
+        eq("S3 the close clears the stopping line", LandingLine.Sweep.stoppingLine(s1), null);
+        is("S3 the close reads stopped", LandingLine.Sweep.stopped(s1), true);
+        eq("S3 the card's line at the close is STOPPED_LINE", LandingLine.heldLine(false, true, 1, 3),
+                "Stopped. The rest install when you tap them.");
+        is("S5 the close ends the sweep, so the card closes", LandingLine.Sweep.done(s1), true);
+
+        // S2 no app in flight.
+        long s2 = LandingLine.Sweep.begin(rows);
+        is("S2 the tap is recorded", LandingLine.Sweep.requestStop(s2, null), true);
+        eq("S2 no app in flight: Stopping…", LandingLine.Sweep.stoppingLine(s2), "Stopping…");
+        eq("S2 an empty name: Stopping…", LandingLine.stoppingLine(""), "Stopping…");
+        eq("S2 the STOPPING word", LandingLine.STOPPING, "Stopping…");
+
+        // S6 a pass that finished every app ends the card: the line goes. A dropped card has none either.
+        LandingLine.Sweep.end(s2);
+        eq("S6 a normal end clears the stopping line", LandingLine.Sweep.stoppingLine(s2), null);
+        long s6 = LandingLine.Sweep.beginWaiting(rows);
+        LandingLine.Sweep.go(s6);
+        LandingLine.Sweep.requestStop(s6, "One");
+        LandingLine.Sweep.drop(s6);
+        eq("S6 a drop clears the stopping line", LandingLine.Sweep.stoppingLine(s6), null);
+
+        // S7 the guards: nothing is recorded for id 0, another sweep, an ended, a waiting or a paused sweep.
+        long s7 = LandingLine.Sweep.begin(rows);
+        is("S7 id 0 records nothing", LandingLine.Sweep.requestStop(0, "One"), false);
+        is("S7 another sweep records nothing", LandingLine.Sweep.requestStop(s7 + 1, "One"), false);
+        eq("S7 the recorded sweep has no line", LandingLine.Sweep.stoppingLine(s7), null);
+        eq("S7 id 0 reads no line", LandingLine.Sweep.stoppingLine(0), null);
+        LandingLine.Sweep.end(s7);
+        is("S7 an ended sweep records nothing", LandingLine.Sweep.requestStop(s7, "One"), false);
+        eq("S7 an ended sweep has no line", LandingLine.Sweep.stoppingLine(s7), null);
+        long s7w = LandingLine.Sweep.beginWaiting(rows);
+        is("S7 a waiting sweep records nothing", LandingLine.Sweep.requestStop(s7w, "One"), false);
+        eq("S7 a waiting sweep has no line", LandingLine.Sweep.stoppingLine(s7w), null);
+        long s7p = LandingLine.Sweep.begin(rows);
+        LandingLine.Sweep.pause(s7p);
+        is("S7 a paused sweep records nothing", LandingLine.Sweep.requestStop(s7p, "One"), false);
+        eq("S7 a paused sweep has no line", LandingLine.Sweep.stoppingLine(s7p), null);
+
+        // S8 nothing carries over: a new begin, a pause and a resume forget the tap.
+        long s8 = LandingLine.Sweep.begin(rows);
+        LandingLine.Sweep.requestStop(s8, "One");
+        long s8n = LandingLine.Sweep.begin(rows);
+        eq("S8 a new sweep has no stopping line", LandingLine.Sweep.stoppingLine(s8n), null);
+        LandingLine.Sweep.requestStop(s8n, "One");
+        LandingLine.Sweep.pause(s8n);
+        eq("S8 a pause clears the stopping line", LandingLine.Sweep.stoppingLine(s8n), null);
+        long s8r = LandingLine.Sweep.begin(rows);
+        LandingLine.Sweep.requestStop(s8r, "One");
+        LandingLine.Sweep.resume(s8r);
+        eq("S8 a resume clears the stopping line", LandingLine.Sweep.stoppingLine(s8r), null);
+
+        // S9 another sweep's id reads no line while the recorded sweep is stopping.
+        long s9 = LandingLine.Sweep.begin(rows);
+        LandingLine.Sweep.requestStop(s9, "One");
+        eq("S9 another sweep reads no line", LandingLine.Sweep.stoppingLine(s9 + 1), null);
+
+        System.out.println(fails == 0 ? "ok S1-S9 the stopping line" : "FAIL " + fails + " stopping case(s)");
+        System.exit(fails == 0 ? 0 : 1);
+    }
+}
+JAVA
+
 cases() { # cases <LandingLine.java> [quiet]: 0 pass, 1 a case failed, 2 did not compile
   local ll=$1 quiet=${2:-} cls out rc=0
   cls=$(mktemp -d -p "$W") || return 2
@@ -119,12 +249,16 @@ cases() { # cases <LandingLine.java> [quiet]: 0 pass, 1 a case failed, 2 did not
     [ -z "$quiet" ] && echo "FAIL $ll is missing"
     rm -rf "$cls"; return 1
   fi
-  if ! out=$("$JAVAC" -J-Djava.io.tmpdir="$W" -encoding UTF-8 -d "$cls" "$ll" "$AD" "$CASES" 2>&1); then
+  if ! out=$("$JAVAC" -J-Djava.io.tmpdir="$W" -encoding UTF-8 -d "$cls" "$ll" "$AD" "$CASES" "$STOPCASES" 2>&1); then
     [ -z "$quiet" ] && printf '%s\n' "$out"
     rm -rf "$cls"; return 2
   fi
   out=$("$JAVA" -Djava.io.tmpdir="$W" -Dfile.encoding=UTF-8 -Dstdout.encoding=UTF-8 -cp "$cls" \
     com.nowhere.chooser.LandingLineCases 2>&1) || rc=$?
+  [ -z "$quiet" ] && printf '%s\n' "$out"
+  # NWP-20261218-16: the stopping cases; a failure here fails the run as a LandingLineCases failure does.
+  out=$("$JAVA" -Djava.io.tmpdir="$W" -Dfile.encoding=UTF-8 -Dstdout.encoding=UTF-8 -cp "$cls" \
+    com.nowhere.chooser.LandingStoppingCases 2>&1) || rc=1
   [ -z "$quiet" ] && printf '%s\n' "$out"
   rm -rf "$cls"
   [ "$rc" -eq 0 ] && return 0
@@ -679,9 +813,134 @@ if os.path.isfile(la_path):
                     bad.append('(P21) the from-5 arm does not call %s once, after "+<n> more" and before addHoldRow'
                                % call21)
 
+# P25 (NWP-20261218-16, backlog "Stop on the Auto sweep's card disables Stop and Pause but leaves the card up"): the Stop
+# tap records the stopping line with the name the installing row already shows, then draws it at once; render() lets it
+# replace the held line before either card size draws the line, and keeps both hold buttons inert while it shows. The
+# name is never logged. Never one() here: it exits 2, and a mutant that exits 2 is a failure, not a conviction.
+if os.path.isfile(la_path):
+    la25 = strip(io.open(la_path, encoding='utf-8').read())
+    sig25 = 'private void tapStop() {'
+    if la25.count(sig25) != 1:
+        bad.append('(P25) %s is declared %d times, not once' % (sig25, la25.count(sig25)))
+    else:
+        t0, t1 = block(la25, la25.index(sig25))
+        ts = la25[t0:t1]
+        # NWP-20261223-14: a paused sweep's Stop is its own arm (P26). P25 reads the running sweep's Stop after it.
+        pa25 = ts.find('if (LandingLine.Sweep.paused(sweep)) {')
+        if pa25 >= 0:
+            ts = ts[block(ts, pa25)[1]:]
+        hs = ts.find('SweepHold.stop();')
+        ins = ts.find('int now = LandingLine.Sweep.installing(sweep);')
+        rq = ts.find('LandingLine.Sweep.requestStop(sweep, now >= 0 && now < pkgs.length ? label(now) : null);')
+        sy = ts.find('sync();')
+        if not (0 <= hs < ins < rq < sy):
+            bad.append('(P25) tapStop does not call SweepHold.stop(), read the installing row, record requestStop with '
+                       'label() of it, then sync(), in that order')
+        if ts.count('requestStop(') != 1:
+            bad.append('(P25) tapStop records the stop %d times, not once' % ts.count('requestStop('))
+        for t in ('Log.', 'getPackageManager', 'System.out', 'printStackTrace'):
+            if t in ts:
+                bad.append('(P25) tapStop holds %s: the name comes from label() and is never logged' % t)
+    rd25 = la25.find('private void render() {')
+    if rd25 < 0:
+        bad.append('(P25) LandingNoticeActivity has no render()')
+    else:
+        r0, r1 = block(la25, rd25)
+        rs = la25[r0:r1]
+        hl = rs.find('String line = LandingLine.heldLine(')
+        gs = rs.find('String stopping = LandingLine.Sweep.stoppingLine(sweep);')
+        ov = rs.find('if (stopping != null) line = stopping;')
+        b2 = rs.find('setHoldButton(stopBtn, ')
+        ib = rs.find('if (stopping != null) holdButtonsInert();')
+        sm = rs.find('holdLine.setText(line != null ? line : LandingLine.KEEP);')
+        bg = rs.find('if (line != null) headline.setText(line);')
+        if not (0 <= hl < gs < ov < sm and ov < bg):
+            bad.append('(P25) render() does not let the stopping line replace the held line before both card sizes '
+                       'draw it')
+        if not (0 <= b2 < ib < sm):
+            bad.append('(P25) render() does not keep both hold buttons inert while the stopping line shows')
+        if rs.count('stopping') != 5:
+            bad.append('(P25) render() names stopping %d times, not 5' % rs.count('stopping'))
+
+# P26 (NWP-20261223-14, backlog "Pause on the Auto sweep's card, notification and Your apps row says nothing until the
+# app in flight finishes ..."; docs/product-decisions.md 2026-12-02 "a paused Auto sweep keeps Stop"): the Pause tap
+# records the pausing line on the sweep with the name the installing row shows, after SweepHold.pause and before the
+# buttons go inert, and draws it at once; render() lets the pausing line replace the held line before either card size
+# draws it and keeps both buttons inert while it shows, read from the sweep, so a re-render and a reopened card keep
+# them inert; Stop is enabled on !ended && !waiting (a paused card keeps it); tapStop returns only on an ended sweep, and
+# its paused arm calls SweepHold.stop() and LandingLine.Sweep.stop(sweep) with no requestStop, tells Your apps
+# (package-local ACTION_SWEEP_STATE), turns the buttons inert and syncs. Nothing logs the name.
+if os.path.isfile(la_path):
+    la26 = strip(io.open(la_path, encoding='utf-8').read())
+    sig26 = 'private void tapPause() {'
+    if la26.count(sig26) != 1:
+        bad.append('(P26) %s is declared %d times, not once' % (sig26, la26.count(sig26)))
+    else:
+        p0, p1 = block(la26, la26.index(sig26))
+        tp = la26[p0:p1]
+        hp = tp.find('SweepHold.pause(sweep);')
+        ins = tp.find('int now = LandingLine.Sweep.installing(sweep);')
+        rq = tp.find('LandingLine.Sweep.requestPause(sweep, now >= 0 && now < pkgs.length ? label(now) : null);')
+        ib = tp.find('holdButtonsInert();')
+        sy = tp.find('sync();')
+        if not (0 <= hp < ins < rq < ib < sy):
+            bad.append('(P26) tapPause does not call SweepHold.pause(sweep), read the installing row, record requestPause '
+                       'with label() of it, turn the buttons inert, then sync(), in that order')
+        if tp.count('requestPause(') != 1:
+            bad.append('(P26) tapPause records the pause %d times, not once' % tp.count('requestPause('))
+        for t in ('Log.', 'getPackageManager', 'System.out', 'printStackTrace'):
+            if t in tp:
+                bad.append('(P26) tapPause holds %s: the name comes from label() and is never logged' % t)
+    rd26 = la26.find('private void render() {')
+    if rd26 < 0:
+        bad.append('(P26) LandingNoticeActivity has no render()')
+    else:
+        r0, r1 = block(la26, rd26)
+        rs = la26[r0:r1]
+        hl = rs.find('String line = LandingLine.heldLine(')
+        gp = rs.find('String pausing = LandingLine.Sweep.pausingLine(sweep);')
+        ov = rs.find('if (pausing != null) line = pausing;')
+        b2 = rs.find('setHoldButton(stopBtn, ')
+        ib = rs.find('if (pausing != null) holdButtonsInert();')
+        sm = rs.find('holdLine.setText(line != null ? line : LandingLine.KEEP);')
+        bg = rs.find('if (line != null) headline.setText(line);')
+        if not (0 <= hl < gp < ov < sm and ov < bg):
+            bad.append('(P26) render() does not let the pausing line replace the held line before both card sizes draw it')
+        if not (0 <= b2 < ib < sm):
+            bad.append('(P26) render() does not keep both hold buttons inert while the pausing line shows')
+        if rs.count('pausing') != 5:
+            bad.append('(P26) render() names pausing %d times, not 5' % rs.count('pausing'))
+        if rs.count('setHoldButton(stopBtn, !ended && !waiting);') != 1 or rs.count('setHoldButton(stopBtn, ') != 1:
+            bad.append('(P26) render() does not enable Stop on !ended && !waiting: a paused card keeps Stop')
+    sig26s = 'private void tapStop() {'
+    if la26.count(sig26s) == 1:
+        s0, s1 = block(la26, la26.index(sig26s))
+        st = la26[s0:s1]
+        g = st.find('if (LandingLine.Sweep.done(sweep)) return;')
+        if g < 0 or 'paused(sweep)) return;' in st:
+            bad.append('(P26) tapStop does not return on an ended sweep alone: a paused card\'s Stop must act')
+        pa = st.find('if (LandingLine.Sweep.paused(sweep)) {')
+        if pa < 0 or pa < g:
+            bad.append('(P26) tapStop has no paused arm after its ended guard')
+        else:
+            a0, a1 = block(st, pa)
+            arm = st[a0:a1]
+            h = arm.find('SweepHold.stop();')
+            l = arm.find('LandingLine.Sweep.stop(sweep);')
+            b = arm.find('sendBroadcast(new Intent(UnarchiveService.ACTION_SWEEP_STATE).setPackage(getPackageName()));')
+            i = arm.find('holdButtonsInert();')
+            y = arm.find('sync();')
+            r = arm.find('return;')
+            if not (0 <= h < l < b < i < y < r):
+                bad.append('(P26) tapStop\'s paused arm does not call SweepHold.stop(), LandingLine.Sweep.stop(sweep), tell '
+                           'Your apps, turn the buttons inert, sync() and return, in that order')
+            if 'requestStop(' in arm or arm.count('sendBroadcast(') != 1:
+                bad.append('(P26) tapStop\'s paused arm records a stop request or sends more than one broadcast')
+
 for b in bad: print('PIN FAILED: ' + b)
-if not bad: print('ok P1-P24 the LANDING flag, the sweepAuto block, the stamp, the manifest entry, the per-app broadcast, '
-                  'the card, the Your apps hook, the Play services row, the kept row names, the outside tap, the installing state, the Got it at every size and a title that does not greet, and a more row with no focus band')
+if not bad: print('ok P1-P26 the LANDING flag, the sweepAuto block, the stamp, the manifest entry, the per-app broadcast, '
+                  'the card, the Your apps hook, the Play services row, the kept row names, the outside tap, the installing state, the Got it at every size and a title that does not greet, a more row with no focus band, '
+                  'the stopping line, and the pausing line with Stop on a paused card')
 sys.exit(1 if bad else 0)
 PY
 }
@@ -844,5 +1103,36 @@ mutant "M93 TITLE with a trailing period (C13)" ll 'static final String TITLE = 
 mutant "M94 the more row's focus highlight call removed (P23)" la '\n[^\n]*moreRow\.setDefaultFocusHighlightEnabled\(false\);' '' P23
 mutant "M95 the more row made non-focusable (P24)" la '(\n([ \t]*)moreRow\.setDefaultFocusHighlightEnabled\(false\);)' '\1\n\2moreRow.setFocusable(false);' P24
 mutant "M96 the more row's focus highlight call passes true (P23)" la 'moreRow\.setDefaultFocusHighlightEnabled\(false\)' 'moreRow.setDefaultFocusHighlightEnabled(true)' P23
+# NWP-20261218-16: the stopping line. Each names the case or pin that convicts it; a pin tag is checked by the helper.
+mutant "M97 no stopping line (S1, S2)" ll 'return sweep == id && sweep != 0 && stopping \? LandingLine\.stoppingLine\(stoppingApp\) : null;' 'return null;'
+mutant "M98 the line is kept after the close (S3)" ll '(stopped = true;\n[^\n]*paused = false;\n[^\n]*done = true;)\n[^\n]*stopping = false;' '\1'
+mutant "M99 the label missing from the line (S1)" ll 'return "Stopping after " \+ app \+ "…";' 'return STOPPING;'
+mutant "M100 the tap records no label (S1)" ll 'stoppingApp = app;' 'stoppingApp = null;'
+mutant "M101 the tap ends the sweep, so the card closes before it stops (S5)" ll '(stopping = true;\n[^\n]*stoppingApp = app;)' '\1\n            done = true;'
+mutant "M102 a normal end keeps the line (S6)" ll '(resume = -1;\n[^\n]*)stopping = false;(\n[^\n]*stoppingApp = null;\n[^\n]*pausing = false;\n[^\n]*pausingApp = null;\n        \}\n\n        /\*\* NWP-20261201-13: the sweep held)' '\1\2'
+mutant "M103 the tap ignores the guards (S7)" ll 'if \(sweep == 0 \|\| sweep != id \|\| done \|\| waiting \|\| paused\) return false;' 'if (sweep == 0) return false;'
+mutant "M104 a new begin keeps the old tap (S8)" ll '(stopped = false;\n[^\n]*)stopping = false;(\n[^\n]*stoppingApp = null;\n[^\n]*pausing = false;\n[^\n]*pausingApp = null;\n[^\n]*installing = resume = lastLanded = -1;)' '\1\2'
+mutant "M105 tapStop records no stop (P25)" la '\n[^\n]*LandingLine\.Sweep\.requestStop\(sweep, [^\n]*' '' P25
+mutant "M106 tapStop records no label (P25)" la 'requestStop\(sweep, now >= 0 && now < pkgs\.length \? label\(now\) : null\)' 'requestStop(sweep, null)' P25
+mutant "M107 render never shows the stopping line (P25)" la '\n[^\n]*if \(stopping != null\) line = stopping;' '' P25
+mutant "M108 render enables the buttons while stopping (P25)" la '\n[^\n]*if \(stopping != null\) holdButtonsInert\(\);' '' P25
+mutant "M109 tapStop logs the name (P25)" la '(\n([ \t]*)holdButtonsInert\(\);\n[ \t]*sync\(\);\n    \}\n\n    private void tapResume)' '\n\2android.util.Log.i("NowhereChooser", "stop " + label(now));\1' P25
+mutant "M110 tapStop never draws the line at once (P25)" la '(holdButtonsInert\(\);)\n[ \t]*sync\(\);(\n    \}\n\n    private void tapResume)' '\1\2' P25
+# NWP-20261223-14: the pausing line and Stop on a paused card. Each names the case or pin that convicts it.
+mutant "M111 requestPause records nothing (PS1, PS2)" ll '(static synchronized boolean requestPause\(long sweep, String app\) \{\n[^\n]*\n)[^\n]*pausing = true;\n' '\1'
+mutant "M112 pause() leaves the pausing record (PS3)" ll '(paused = true;\n[^\n]*stopped = false;\n[^\n]*done = false;\n[^\n]*stopping = false;\n[^\n]*stoppingApp = null;)\n[^\n]*pausing = false;' '\1'
+mutant "M113 stop() leaves the pausing record (PS6)" ll '(stopped = true;\n[^\n]*paused = false;\n[^\n]*done = true;\n[^\n]*stopping = false;\n[^\n]*stoppingApp = null;)\n[^\n]*pausing = false;' '\1'
+mutant "M114 a new begin keeps the pausing record (PS8)" ll '(stoppingApp = null;)\n[^\n]*pausing = false;(\n[^\n]*pausingApp = null;\n[^\n]*installing = resume = lastLanded = -1;)' '\1\2'
+mutant "M115 requestPause ignores a stop already asked for (PS7)" ll ' \|\| paused \|\| stopping\) return false;' ' || paused) return false;'
+mutant "M116 inFlightLabel ignores the sweep id (PS10)" ll 'if \(sweep != id \|\| sweep == 0 \|\| installing < 0' 'if (installing < 0'
+mutant "M117 render drops the pausing inert (P26)" la '\n[^\n]*if \(pausing != null\) holdButtonsInert\(\);' '' P26
+mutant "M118 render never shows the pausing line (P26)" la '\n[^\n]*if \(pausing != null\) line = pausing;' '' P26
+mutant "M119 tapPause skips requestPause (P26)" la '\n[^\n]*LandingLine\.Sweep\.requestPause\(sweep, [^\n]*' '' P26
+mutant "M120 tapPause never draws the line at once (P26)" la '(private void tapPause\(\) \{.*?holdButtonsInert\(\);)\n[ \t]*sync\(\);' '\1' P26
+mutant "M121 Stop enable restored to !paused (P26)" la 'setHoldButton\(stopBtn, !ended && !waiting\);' 'setHoldButton(stopBtn, !ended && !paused && !waiting);' P26
+mutant "M122 tapStop returns on paused (P26)" la 'if \(LandingLine\.Sweep\.done\(sweep\)\) return;(\n\s*if \(LandingLine\.Sweep\.paused\(sweep\)\) \{)' 'if (LandingLine.Sweep.done(sweep) || LandingLine.Sweep.paused(sweep)) return;\1' P26
+mutant "M123 the paused arm skips LandingLine.Sweep.stop (P26)" la '\n[^\n]*LandingLine\.Sweep\.stop\(sweep\);' '' P26
+mutant "M124 the paused arm records a stop request (P26)" la '(\n([ \t]*)LandingLine\.Sweep\.stop\(sweep\);)' '\1\n\2LandingLine.Sweep.requestStop(sweep, null);' P26
+mutant "M125 the paused arm does not tell Your apps (P26)" la '\n[^\n]*sendBroadcast\(new Intent\(UnarchiveService\.ACTION_SWEEP_STATE\)[^\n]*' '' P26
 if [ "$fails" -ne 0 ]; then echo "test-landing-line-java: FAIL -- $fails mutant(s) not convicted"; exit 1; fi
 echo "test-landing-line-java: all mutants convicted"

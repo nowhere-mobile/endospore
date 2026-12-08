@@ -36,7 +36,7 @@ PRE_LINE='    rm -f "$STATE/claims.seed" 2>> "$LOG"'
 CLAIMS_RM='      rm -f "$USERDIR/com.nowhere.chooser/files/nowhere-claims" 2>>"$LOG"'
 HELD_RM='      rm -f "$USERDIR/com.nowhere.chooser/files/nowhere-appheld.list" 2>>"$LOG"'
 INSTALL_IF='      if [ -f "$STATE/claims.seed" ]; then'
-RESTORE_PAT='"$AGENT" restore s3 "$name" "$(pw "$pass")" "$USERDIR"'
+RESTORE_PAT='"$AGENT" restore s3 "$(pw "$name")" "$(pw "$pass")" "$USERDIR"'   # NWP-20261218-06: the name is staged
 
 lineno() {  # lineno <file> <exact line> -> the 1-based numbers of every line equal to it
   awk -v l="$2" '$0 == l {print NR}' "$1"

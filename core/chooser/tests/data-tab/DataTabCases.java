@@ -6,7 +6,7 @@ import java.nio.file.Paths;
 import java.util.regex.Pattern;
 
 // NWP-20261213-05: the cases for Profile's Data screen -- DataTab's bar arithmetic and reply reader (C1), and, read as
-// data with comments stripped, the wiring in ProfileActivity (S1-S6). args: ProfileActivity.java, DataTab.java.
+// data with comments stripped, the wiring in ProfileActivity (S1-S8). args: ProfileActivity.java, DataTab.java.
 // A failed check prints "FAIL <case> <what>", so test-data-tab-java.sh --mutate can name the case that convicts.
 public final class DataTabCases {
     static int fails = 0, runs = 0;
@@ -120,10 +120,39 @@ public final class DataTabCases {
                 && count(d, "loadSealDelta(") == 1 && count(d, "startSaveLinesPoll(") == 1, fin + " " + lsd + " " + poll);
         check("S2 a tabRoot call in showData is its first statement, for DATA", rootOk, d);
 
-        // S3: Save automatically is in the Your data card, once, after Restore a snapshot and before the status line.
-        int rs = yours.indexOf("\"Restore a snapshot\""), sm = yours.indexOf("addSaveModeRow("), st = yours.indexOf("dataStatusTv");
-        check("S3 buildYourDataCard calls addSaveModeRow( once, after Restore a snapshot and before dataStatusTv",
-                count(yours, "addSaveModeRow(") == 1 && rs >= 0 && rs < sm && sm < st, rs + " " + sm + " " + st);
+        // S3: Save automatically is in the Your data card, once, after Restore a snapshot.
+        int rs = yours.indexOf("\"Restore a snapshot\""), sm = yours.indexOf("addSaveModeRow(");
+        check("S3 buildYourDataCard calls addSaveModeRow( once, after Restore a snapshot",
+                count(yours, "addSaveModeRow(") == 1 && rs >= 0 && rs < sm, rs + " " + sm);
+
+        // S7 (NWP-20261225-19): the status line and the bar sit directly under Back up now, before the Export a copy /
+        // Restore a snapshot row, where the user's eyes are at the tap; each is added to the card once.
+        String[] order = { "ll.addView(accentButton(\"Back up now\"", "ll.addView(dataStatusTv,", "ll.addView(dataBar,",
+            "ll.addView(copyRow," };
+        int prev = -1;
+        boolean ordered = true;
+        StringBuilder at = new StringBuilder();
+        for (String o : order) {
+            int i = yours.indexOf(o);
+            at.append(o).append('@').append(i).append(" x").append(count(yours, o)).append("; ");
+            if (count(yours, o) != 1 || i <= prev) ordered = false;
+            prev = i;
+        }
+        check("S7 buildYourDataCard adds Back up now, dataStatusTv, dataBar, then the Export/Restore row, each once",
+                ordered, at);
+
+        // S8 (NWP-20261225-19): doBackup brings the status line and the bar into view once, at the tap: after its first
+        // "Backing up…" setText and before its Thread starts, through a callback that runs once they are laid out.
+        // Progress and the verdict (in the Thread) never scroll the screen again.
+        String bk = body(pa, "private void doBackup() {");
+        int first = bk.indexOf("st.setText(\"Backing up…\");"), thr = bk.indexOf("new Thread("),
+                rect = bk.indexOf("requestRectangleOnScreen("), lay = bk.indexOf("addOnGlobalLayoutListener(");
+        check("S8 doBackup calls requestRectangleOnScreen once, after its Backing up… line and before its Thread, from a "
+                + "layout callback", count(bk, "requestRectangleOnScreen(") == 1 && count(bk, "addOnGlobalLayoutListener(") == 1
+                && first >= 0 && first < lay && lay < rect && rect < thr,
+                "setText@" + first + " layout@" + lay + " rect@" + rect + " Thread@" + thr);
+        check("S8 doBackup has no other scroll (scrollTo, smoothScroll, fullScroll)", !bk.isEmpty()
+                && !bk.contains("scrollTo(") && !bk.contains("smoothScroll") && !bk.contains("fullScroll("), bk.isEmpty() ? "no doBackup" : "a scroll");
 
         // S4: and it is gone from Your apps.
         check("S4 showYourApps holds no Save automatically row", !apps.isEmpty() && !apps.contains("\"Save automatically\"")

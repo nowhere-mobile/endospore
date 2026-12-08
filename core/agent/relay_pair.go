@@ -52,12 +52,15 @@ type relayPair struct {
 	DevPriv  string // phone A's device private key for this pairing (unwrapped: phone A rings at the gate)
 }
 
-// relaySealed is the plaintext of vault.Relay.
+// relaySealed is the plaintext of vault.Relay. Ep (NWP-20261223-06, docs/product-decisions.md 2026-12-01, answer 1)
+// is the profile's current ring endpoint, kept so phone A's chooser can re-pair at sign-in after phone B's endpoint
+// rotated. A field sealed before it existed opens with Ep "": omitempty keeps such a field byte-identical until a write.
 type relaySealed struct {
 	V    int             `json:"v"`
 	Priv string          `json:"priv"` // base64 raw X25519 private key
 	Pub  string          `json:"pub"`  // base64 raw X25519 public key
 	Sims []relaySimEntry `json:"sims"`
+	Ep   string          `json:"ep,omitempty"` // the profile's current ring endpoint, "" when none is kept
 }
 
 // relaySimEntry is one SIM the profile relays: the profile switch for that SIM is on.
@@ -73,6 +76,8 @@ var (
 	errRelayNoEntry   = errors.New("relay: no entry for that SIM")
 	errRelayUntrusted = errors.New("relay: the written record did not read back")
 	errRelayEndpoint  = errors.New("relay: the endpoint is not storable")
+	// errRelayUnchanged aborts a vault edit that would change nothing: relayEditVault then publishes no head.
+	errRelayUnchanged = errors.New("relay: nothing to change")
 )
 
 // relayEndpointOK reports whether an endpoint may be stored: empty, or an https:// URL of at most relayEndpointMax
@@ -607,8 +612,9 @@ func ownedBinding(iccid, ref string) (simBinding, bool) {
 
 // ---- the session verbs ----
 
-// relaySession is the shared gate of the three verbs: a live session, a caller of the session's own Android user, and
-// a stored profile. It answers the refusal itself and returns ok=false.
+// relaySession is the shared gate of the session verbs (RELAY-PAIR, RELAY-OFF, RELAY-STATUS, RELAY-ENDPOINT,
+// RELAY-ENDPOINT-GET): a live session, a caller of the session's own Android user, and a stored profile. It answers the
+// refusal itself and returns ok=false.
 func relaySession(conn net.Conn, dest, verb string) (nm, ps string, ok bool) {
 	nm, ps, uid := readRoamSession(dest)
 	if nm == "" || uid == "" {
@@ -644,8 +650,13 @@ func relayReply(conn net.Conn, verb, class, reply string) {
 }
 
 // handleRelayPair answers "RELAY-PAIR\n<iccid>\n<endpoint>\n": the profile switch on for that SIM, and this phone's
-// record of the pairing. Replies OK | ERR-OFF | ERR-NOTOWNER | ERR-NOSESSION | DENIED | ERR-NOTSTORED | ERR. ERR-OFF is the
-// flag off (relay_flag.go): it comes after the two argument lines are read and before the session check.
+// record of the pairing. Replies OK | OK UNCHANGED | ERR-OFF | ERR-NOTOWNER | ERR-NOSESSION | DENIED | ERR-NOTSTORED | ERR.
+// ERR-OFF is the flag off (relay_flag.go): it comes after the two argument lines are read and before the session check.
+// OK UNCHANGED (NWP-20261223-06) is an unchanged pairing: this phone's record for (SIM, profile) already holds the
+// endpoint and the profile's public key, the vault's entry for the SIM names that record's device key, and a non-empty
+// endpoint is the one the vault already keeps. Then no device key is minted and nothing is written, so the chooser's sign-in
+// re-pair costs nothing when phone B's endpoint did not rotate. A non-empty endpoint it pairs becomes the vault's kept
+// endpoint (Ep); an empty one never clears it.
 func handleRelayPair(conn net.Conn, r *bufio.Reader, dest, base string) {
 	const verb = "relay-pair"
 	iccid, ok1 := relayArg(r)
@@ -686,15 +697,20 @@ func handleRelayPair(conn net.Conn, r *bufio.Reader, dest, base string) {
 					return err
 				}
 			}
-			dpub, dpriv, err := newRelayDeviceKey()
-			if err != nil {
-				return err
-			}
 			telMu.Lock()
 			defer telMu.Unlock()
 			b, owned := ownedBinding(iccid, ref) // re-checked under the lock the bindings writers hold
 			if !owned {
 				return errRelayNotOwner
+			}
+			if rec, ok := relayPairFor(tag, ref); ok && rec.Endpoint == ep && rec.RelayPub == rs.Pub && (ep == "" || rs.Ep == ep) {
+				if i := rs.entry(tag); i >= 0 && rs.Sims[i].Dev == rec.DevPub {
+					return errRelayUnchanged // an unchanged pairing: no device key is minted and nothing is written
+				}
+			}
+			dpub, dpriv, err := newRelayDeviceKey()
+			if err != nil {
+				return err
 			}
 			wrote = true
 			if err := putRelayPair(relayPair{Tag: tag, Ref: ref, RelayPub: rs.Pub, Endpoint: ep, DevPub: dpub, DevPriv: dpriv}); err != nil {
@@ -706,9 +722,16 @@ func handleRelayPair(conn net.Conn, r *bufio.Reader, dest, base string) {
 			} else {
 				rs.Sims = append(rs.Sims, e)
 			}
+			if ep != "" { // an empty endpoint never clears the kept one
+				rs.Ep = ep
+			}
 			return sealRelay(cur, dk, rs)
 		})
 	})
+	if errors.Is(err, errRelayUnchanged) { // nothing was written: no record to clean up
+		relayReply(conn, verb, "unchanged", "OK UNCHANGED\n")
+		return
+	}
 	telMu.Lock()
 	defer telMu.Unlock()
 	if err != nil {
@@ -850,4 +873,93 @@ func handleRelayStatus(conn net.Conn, dest, base string) {
 	}
 	fmt.Fprintf(os.Stderr, "[logind] %s: ok (%d SIM(s))\n", verb, n)
 	fmt.Fprint(conn, sb.String())
+}
+
+// handleRelayEndpoint answers "RELAY-ENDPOINT\n<endpoint>\n" (NWP-20261223-06): the profile's current ring endpoint,
+// kept in the vault's relay field (Ep) so phone A's chooser re-pairs with it at sign-in after phone B's endpoint
+// rotated (docs/product-decisions.md 2026-12-01, answer 1). Replies OK | OK UNCHANGED | ERR-OFF | ERR-NOSESSION |
+// DENIED | ERR-NOTSTORED | ERR. OK UNCHANGED is the vault already keeping that endpoint, or a profile with no relay
+// field: the relay was never turned on, so nothing is kept and no keypair is minted. Neither publishes a head. ERR-OFF
+// is the flag off, after the argument is read and before the session check. ERR is a cut request, an empty or
+// non-storable endpoint (relayEndpointOK), or a vault that does not open or publish. No ownership check: the field is
+// the profile's own, and phone B owns no binding.
+func handleRelayEndpoint(conn net.Conn, r *bufio.Reader, dest, base string) {
+	const verb = "relay-endpoint"
+	ep, ok := relayArg(r)
+	if !relayFlagOn() {
+		relayReply(conn, verb, "off", "ERR-OFF\n")
+		return
+	}
+	if !ok {
+		relayReply(conn, verb, "refused: an argument did not arrive", "ERR\n")
+		return
+	}
+	nm, ps, ok := relaySession(conn, dest, verb)
+	if !ok {
+		return
+	}
+	if ep == "" || !relayEndpointOK(ep) {
+		relayReply(conn, verb, "refused: endpoint", "ERR\n")
+		return
+	}
+	loadFido2HmacEnv(dest)
+	conn.SetDeadline(time.Now().Add(60 * time.Second))
+	err := daemonVaultErr(func() error {
+		return relayEditVault(base, nm, ps, seFromSession(dest), func(cur *vault, dk []byte) error {
+			rs, err := openRelay(cur, dk)
+			if err != nil {
+				return err
+			}
+			if rs == nil { // the relay was never turned on: nothing is kept, no keypair is minted
+				return errRelayUnchanged
+			}
+			if rs.Ep == ep {
+				return errRelayUnchanged
+			}
+			rs.Ep = ep
+			return sealRelay(cur, dk, rs)
+		})
+	})
+	if errors.Is(err, errRelayUnchanged) {
+		relayReply(conn, verb, "unchanged", "OK UNCHANGED\n")
+		return
+	}
+	if err != nil {
+		relayReply(conn, verb, "failed", "ERR\n")
+		return
+	}
+	relayReply(conn, verb, "ok", "OK\n")
+}
+
+// handleRelayEndpointGet answers "RELAY-ENDPOINT-GET\n" (NWP-20261223-06): "OK <base64 of the endpoint>" for the
+// endpoint the vault's relay field keeps, "OK -" when it keeps none (no relay field, or one sealed before Ep). It
+// writes nothing: the RELAY-STATUS read path. Replies also ERR-OFF (the flag off, before the session check) |
+// ERR-NOSESSION | DENIED | ERR-NOTSTORED | ERR (the vault does not open).
+func handleRelayEndpointGet(conn net.Conn, dest, base string) {
+	const verb = "relay-endpoint-get"
+	if !relayFlagOn() {
+		relayReply(conn, verb, "off", "ERR-OFF\n")
+		return
+	}
+	nm, ps, ok := relaySession(conn, dest, verb)
+	if !ok {
+		return
+	}
+	loadFido2HmacEnv(dest)
+	conn.SetDeadline(time.Now().Add(60 * time.Second))
+	var rs *relaySealed
+	err := daemonVaultErr(func() error {
+		var err error
+		rs, err = relayReadVault(base, nm, ps, seFromSession(dest))
+		return err
+	})
+	if err != nil {
+		relayReply(conn, verb, "failed", "ERR\n")
+		return
+	}
+	if rs == nil || rs.Ep == "" {
+		relayReply(conn, verb, "ok: none kept", "OK -\n")
+		return
+	}
+	relayReply(conn, verb, "ok", "OK "+base64.StdEncoding.EncodeToString([]byte(rs.Ep))+"\n")
 }

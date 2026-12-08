@@ -62,10 +62,11 @@ out_run(){
   cat > "$T/agent.sh" <<EOF
 #!/bin/sh
 echo "\$3 \${NOWHERE_PUSH_STAT:-unset}" >> "$T/agent"
+# NWP-20261218-06: roamd stages the profile argument through pw, so the agent sees pw's output (pw:<profile>).
 case "\$3" in
-  probe) k=11; r=$2 ;;
-  'probe#de') k=$3; r=0 ;;
-  'probe#media') k=$4; r=0 ;;
+  pw:probe) k=11; r=$2 ;;
+  'pw:probe#de') k=$3; r=0 ;;
+  'pw:probe#media') k=$4; r=0 ;;
   *) k=99; r=0 ;;
 esac
 [ -n "\${NOWHERE_PUSH_STAT:-}" ] && [ "\$k" != none ] && echo "kib=\$k up=1 local=2" > "\$NOWHERE_PUSH_STAT"
@@ -79,10 +80,10 @@ EOF
     printf 'unset NOWHERE_PUSH_STAT APPCODE_PUSH_MS\n'
     for f in bt_seal_capture nav_seal_capture aod_seal_capture a11y_seal_capture autofill_seal_capture shortcut_seal_capture tz_seal_capture \
              vpn_deferred_retry vpn_seal_capture sync_apply_retry sync_seal_capture sroam_seal_capture ks_stage_drop restorecon chown \
-             seal_wl_release seal_susp seal_wl_end bt_reset am calllog_late; do   # calllog_late: NWP-20261206-22
+             seal_wl_release seal_susp seal_wl_end bt_reset am calllog_late rec_save_call; do   # calllog_late: NWP-20261206-22; rec_save_call: NWP-20261225-04
       printf '%s(){ :; }\n' "$f"
     done
-    printf 'pw(){ echo pw; }\n'
+    printf 'pw(){ printf "pw:%%s\\n" "$1"; }\n'   # NWP-20261218-06: names what it staged, so a push keys on its profile
     printf 'od_unf_path(){ echo "$STATE/odfetch.$1/unfetched.$2"; }\n'   # NWP-20261130-03
     if [ "${5:-}" = tick ]; then
       printf '_ms(){ local _n; _n=$(cat "$T/clock" 2>/dev/null || echo 0); _n=$((_n + 100)); echo "$_n" > "$T/clock"; echo "$_n"; }\n'
@@ -119,7 +120,7 @@ for s in $SHELLS; do
   # S2: nothing left behind in $STATE but the split itself.
   left=$(cd "$T/state" && ls -A | grep -v '^seal-split$' | tr '\n' ' ')
   [ -z "$left" ] && ok "$s: S2 no pushstat.* or seal-split.tmp left in \$STATE" || no "$s: S2 left in \$STATE: $left"
-  bad=$(grep -v -e '^probe .*/state/pushstat\.vault$' -e '^probe#de .*/state/pushstat\.de$' -e '^probe#media .*/state/pushstat\.media$' "$T/agent" | tr '\n' ' ')
+  bad=$(grep -v -e '^pw:probe .*/state/pushstat\.vault$' -e '^pw:probe#de .*/state/pushstat\.de$' -e '^pw:probe#media .*/state/pushstat\.media$' "$T/agent" | tr '\n' ' ')
   [ -z "$bad" ] && ok "$s: S1 each _push names its own pushstat.<label>" || no "$s: S1 pushes without their own stat path: $bad"
   got=$(grep '^appcode_seal ' "$T/calls")
   [ "$got" = "appcode_seal unset" ] && ok "$s: S1 NOWHERE_PUSH_STAT is unset again after acct_seal" \
@@ -194,9 +195,10 @@ done
 if [ "${SEALSPLIT_SKIP_PIN:-0}" != 1 ]; then
   echo "== source pin =="
   # P2: the real acct_seal sets ACCT_PUSHED on the line just above its #sys push (two lines: the env prefix, the push).
+  # NWP-20261218-06: the push names its profile through pw ("$(pw "${name}#sys")"), so the pins below match that form.
   AS=$(awk '$0 == "acct_seal() {" {f=1} f{print} f&&/^\}$/{exit}' "$ROAMD")
   case "$AS" in 'acct_seal() {'*'"${name}#sys"'*'}') ;; *) echo "EXTRACTION FAILED: acct_seal -- anchors moved" >&2; exit 2 ;; esac
-  pos=$(printf '%s\n' "$AS" | awk '/^  ACCT_PUSHED=1( |$)/ {a=NR} /"\$AGENT" push s3 "\$\{name\}#sys"/ {p=NR} END {print a+0, p+0}')
+  pos=$(printf '%s\n' "$AS" | awk '/^  ACCT_PUSHED=1( |$)/ {a=NR} /"\$AGENT" push s3 "\$\(pw "\$\{name\}#sys"\)"/ {p=NR} END {print a+0, p+0}')
   set -- $pos
   if [ "$1" -gt 0 ] && [ "$2" = $(( $1 + 2 )) ]; then ok "acct_seal sets ACCT_PUSHED just before its #sys push"
   else no "acct_seal does not set ACCT_PUSHED just before its #sys push (lines: set $1, push $2)"; fi
@@ -206,7 +208,7 @@ if [ "${SEALSPLIT_SKIP_PIN:-0}" != 1 ]; then
     /^  _apt0=\$\(_ms\)/ && !t {t=NR}
     /^  for lim in / && !l {l=NR}
     /^      NOWHERE_PUSH_STAT="\$STATE\/pushstat\.apps" \\$/ {e=NR}
-    /"\$AGENT" push s3 "\$\{name\}#apps"/ {p=NR}
+    /"\$AGENT" push s3 "\$\(pw "\$\{name\}#apps"\)"/ {p=NR}
     /^  done$/ && l && !d {d=NR}
     /^  APPCODE_PUSH_MS=\$\(\( \$\(_ms\) - _apt0 \)\)/ {m=NR}
     END {print t+0, l+0, e+0, p+0, d+0, m+0}')

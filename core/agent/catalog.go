@@ -59,7 +59,7 @@ type catalogEntry struct {
 	Category    string `json:"category,omitempty"`
 	Description string `json:"description,omitempty"`
 	SizeBytes   int64  `json:"sizeBytes,omitempty"`   // total install size, for the UI
-	Source      string `json:"source"`                // "fdroid" | "nowhere" | ... (provenance badge + gate)
+	Source      string `json:"source"`                // "fdroid" | "nowhere" | "play" | a vendor F-Droid repository's id ("bitwarden") (provenance badge + gate)
 	SigningCert string `json:"signingCert,omitempty"` // hex SHA-256 of the expected APK signing cert (matches Android's signing-cert digest; install-time gate)
 	IconRef     string `json:"iconRef,omitempty"`     // icon URL / embedded data: ref / (in search results) the pkg -> local icon pack
 	// Carried by the full trimmed F-Droid index (index.go) for search: compatibility filtering + anti-feature

@@ -4,6 +4,7 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
+	"strings"
 	"sync"
 )
 
@@ -18,10 +19,10 @@ import (
 // ⚠ W IS A CREDENTIAL. It rides only in a JSON request body (§11.3): never a URL, a header, argv, a log line or
 // a file of its own. The one place it persists is the !wauth record, inside the DK-sealed scope index.
 //
-// This is slice A1's first half (§11.9): the derivation, write_auth on every write request that names a
-// profile, and the !wauth record at every bare seal. The !wauth-prev / -retag / -mid twins (a prior across
-// sessions, and the /rebind retry by W) are the deferred slice that needs this one on main: until it lands, a
-// plan carry that fails inside the change is retried by P only.
+// This is slice A1 (§11.9): the derivation, write_auth on every write request that names a profile, and the
+// !wauth record at every bare seal (NWP-20261215-02); and the !wauth-prev / -retag / -mid twins beside their
+// !bill records (NWP-20261218-08), so a plan carry, a re-tag and a recovery retried in a LATER session name the
+// prior key's W too, not P alone. The twins are the end of this file.
 
 // writeAuthLabel is §11.2's label, distinct from every other label under K (nowhere-ref-v2,
 // nowhere-bootstrap-ref-v2). nowhere-cloud C2 pins the same known-answer rows (write_auth_test.go).
@@ -100,4 +101,71 @@ func wauthOf(idx map[string]scopeRec) string {
 		return ""
 	}
 	return rec.Wrapped
+}
+
+// The !wauth-prev / -retag / -mid twins (NWP-20261218-08, §11.5, §11.9): each records the W of the keys its !bill
+// twin names, so a retry in a later session, which holds no old passphrase, can still present the old W.
+//
+// ⚠ THE SHAPE IS wauthRec's. Ref is the bare billRefPrefix and the W values are in Wrapped, comma-joined, one SLOT
+// per key of the !bill twin, in the same order. A 0.5.60/0.5.61 walker takes a twin for a scope and asks the store
+// for "p2:" alone, which resolves to nothing; no W ever reaches a store URL.
+//
+// ⚠ SLOTS ARE POSITIONAL, AND AN EMPTY SLOT IS "W NOT KNOWN". W cannot be derived from P, so a reader never guesses:
+// a twin whose slot count differs from its !bill twin's key count pairs nothing, and a slot that is not 64 lowercase
+// hex pairs nothing for that one key. A twin with no known slot is not written at all. With no twin the readers
+// pair nothing and every request is today's.
+
+// wauthTwinOf maps each !bill twin key to its W twin key.
+var wauthTwinOf = map[string]string{
+	scopeBillPrevKey:  scopeWauthPrevKey,
+	scopeBillRetagKey: scopeWauthRetagKey,
+	scopeBillMidKey:   scopeWauthMidKey,
+}
+
+// billKeysRawOf returns every comma-separated entry of the !bill record at key, unfiltered, so a slot index of its
+// W twin names the same entry. nil when the record is absent or not in the billRefPrefix shape.
+func billKeysRawOf(idx map[string]scopeRec, key string) []string {
+	raw := billRefOf(idx, key)
+	if raw == "" {
+		return nil
+	}
+	return strings.Split(raw, ",")
+}
+
+// pairWauthTwin records, in the RAM registry, the W the twin of billKey names for each key the !bill record
+// names. It is called by billPrevOf, billRetagOf and billMidOf, so every caller of those (the carry retry, the
+// re-tag lease, payRent, a rotation or a recovery) has the old W in hand for cleanPrior and /rebind.
+func pairWauthTwin(idx map[string]scopeRec, billKey string) {
+	rec, ok := idx[wauthTwinOf[billKey]]
+	if !ok || rec.Ref != billRefPrefix {
+		return
+	}
+	keys := billKeysRawOf(idx, billKey)
+	ws := strings.Split(rec.Wrapped, ",")
+	if len(keys) == 0 || len(ws) != len(keys) {
+		return
+	}
+	for i, p := range keys {
+		noteWriteAuth(p, ws[i])
+	}
+}
+
+// setWauthTwin rewrites the W twin of billKey for the keys its !bill record names now: one slot per key, the W
+// this session knows for it (writeAuthFor) or "". No known slot removes the twin. Call it after every change to
+// the !bill record, and after the pre-change record was read, so the registry holds the pairs the old twin named.
+func setWauthTwin(idx map[string]scopeRec, billKey string) {
+	twin := wauthTwinOf[billKey]
+	keys := billKeysRawOf(idx, billKey)
+	ws := make([]string, len(keys))
+	known := false
+	for i, p := range keys {
+		if ws[i] = writeAuthFor(p); ws[i] != "" {
+			known = true
+		}
+	}
+	if !known {
+		delete(idx, twin)
+		return
+	}
+	idx[twin] = scopeRec{Ref: billRefPrefix, Wrapped: strings.Join(ws, ",")}
 }

@@ -23,6 +23,15 @@ import java.util.Set;
  *                     roam.progress file in the session's tmpfs dir; nothing else.
  *   GET-SYNC-INTERVAL (handler ~:13581) syncIntervalGet reads one local file and an environment fallback.
  *   GET-SEAL-LANDED   (handler ~:13634) writes the atomic lastLandedSealStartedAt.
+ *   GET-COLDLOCK      (handler ~:12661, handleGetColdLock ~:20608; NWP-20261225-20) copies RAM cold-lock state under
+ *                     coldLockMu, reads the local .coldlock marker in the tmpfs state dir (readColdLock, one
+ *                     os.ReadFile) and, when it names a user, stats /data/system/users/<uid> (androidUserGone in
+ *                     roamsession_marker.go, two os.Stat calls). The gate asks it at every Create and sign-in tap
+ *                     (TapProbes).
+ *   GET-COLDLOCK-PENDING (handler ~:12668; NWP-20261225-20) coldLockPendingUID reads RAM under coldLockMu and
+ *                     logoffMu (logoffInFlight); nothing else. Asked by the same tap when GET-COLDLOCK names no uid.
+ *                     Both cold-lock handlers hold their mutexes only to copy or compare a few fields: no hold of
+ *                     coldLockMu spans store, worker or network work.
  * Add a verb only with the same two checks and a line here; the suite core/chooser/test-daemon-read-cap-java.sh
  * refuses a QUICK verb that concurrentSafeCmd does not list.
  *
@@ -35,6 +44,8 @@ final class DaemonReadCap {
     static final Set<String> QUICK = Collections.unmodifiableSet(new HashSet<>(Arrays.asList(
             "SEAL-STATUS",
             "GET-SYNC-INTERVAL",
+            "GET-COLDLOCK",
+            "GET-COLDLOCK-PENDING",
             "GET-SEAL-LANDED")));
 
     private DaemonReadCap() {}

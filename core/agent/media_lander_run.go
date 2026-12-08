@@ -19,6 +19,14 @@ package main
 // NWP-20261207-11 (S6b half 1, §6, §10 O3): a pass that parked on transient fetch errors publishes RESTORE-WAITING (the
 // token alone, no number) after the RESTORING line, until the next file lands or the run ends. Stop clears the state
 // with no publish, as above.
+//
+// NWP-20261218-03: a pass that ends with every pending rel held (its app parked, its file in the hold until the
+// hand-back) publishes RESTORE-HELD <apps> after the RESTORING line, a count of distinct apps only, until a rel that is
+// not held is met again or the set is empty.
+// NWP-20261218-01 (HELD FIRST, media_hold_first.go): the lander reads roamd's $STATE/media.holdfirst between files and
+// publishes $STATE/media.holdpending under mu, by rename. Stop and finish remove it, and after Stop nothing publishes
+// it again. A back-off wait ends early when the request changes, so a name roamd adds during a 10-minute wait has its
+// line within holdFirstPoll, not at the end of the wait.
 
 import (
 	"errors"
@@ -58,7 +66,70 @@ type bgLander struct {
 	list     []string // landed paths not flushed yet, guarded by mu
 	wrote    int      // NWP-20261114-34: files this run landed, guarded by mu
 	parked   bool     // NWP-20261207-11: the last pass parked on transient fetch errors, guarded by mu
+	heldApps int      // NWP-20261218-03: every pending rel is held, of this many apps (0: not so), guarded by mu
+	ref      string   // NWP-20261218-14: the landed roster's ref and key, for dropPending
+	dk       []byte
+	dropMu   sync.Mutex
+	dropSet  map[string]bool        // rels Delete from store took before they landed, guarded by dropMu
+	heldBody string                 // NWP-20261218-01: media.holdpending as last written, guarded by mu
+	req      atomic.Pointer[string] // NWP-20261218-01: the request the run last read, its names joined
 }
+
+// mediaBgLander is this mediad's running lander, for Delete from store's not-landed files (NWP-20261218-14).
+var mediaBgLander atomic.Pointer[bgLander]
+
+// isDropped says Delete from store took rel. It takes dropMu only, so commit's write (under mu) can ask it.
+func (l *bgLander) isDropped(rel string) bool {
+	l.dropMu.Lock()
+	defer l.dropMu.Unlock()
+	return l.dropSet[rel]
+}
+
+func (l *bgLander) setDropped(rel string, on bool) {
+	l.dropMu.Lock()
+	defer l.dropMu.Unlock()
+	if l.dropSet == nil {
+		l.dropSet = map[string]bool{}
+	}
+	if on {
+		l.dropSet[rel] = true
+	} else {
+		delete(l.dropSet, rel)
+	}
+}
+
+// dropPending is Delete from store's deletion of one saved file that has not landed yet (NWP-20261218-14). Under mu, so
+// no landing is in progress and none starts: when rel is still unlanded (not in the landed roster) and nothing is at its
+// path, the lander is told never to land it, and its digest joins the landed roster. The next seal then reads it as
+// landed and absent, and drops it as a deletion (the carry's roster arm), as it drops a landed file the user deleted.
+// It never removes a file: a file an app writes at that path stays, and the next save keeps it (then skipped).
+func (l *bgLander) dropPending(rel string) int {
+	if l == nil {
+		return deleteSkipped
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.stopped.Load() || l.ref == "" || loadLandedRoster(l.ref, l.dk)(rel) {
+		return deleteSkipped
+	}
+	target, _ := landerTarget(l.dest, rel, l.unders)
+	if _, err := os.Lstat(target); !errors.Is(err, fs.ErrNotExist) {
+		return deleteSkipped
+	}
+	l.setDropped(rel, true)
+	appendLandedRoster(l.ref, l.dk, rel)
+	if !loadLandedRoster(l.ref, l.dk)(rel) {
+		l.setDropped(rel, false) // no record: the lander lands it as before, and nothing was deleted
+		return deleteFailed
+	}
+	if _, err := os.Lstat(target); !errors.Is(err, fs.ErrNotExist) {
+		return deleteSkipped // an app wrote it meanwhile: the next save keeps that file
+	}
+	return deleteDone
+}
+
+// holdFirstPoll is how often a back-off wait looks at media.holdfirst (NWP-20261218-01). A seam for tests.
+var holdFirstPoll = 2 * time.Second
 
 func newBgLander(stateDir, dest string, unders map[string]string, m chunkManifest, prog *mediaServer) *bgLander {
 	return &bgLander{done: make(chan struct{}), wake: make(chan struct{}), stateDir: stateDir, dest: dest, unders: unders, m: m, prog: prog}
@@ -74,6 +145,10 @@ func (l *bgLander) wire(in landerInput) landerInput {
 	in.onSettled = l.onSettled
 	in.onWritten = l.onWritten
 	in.onDamaged = l.onDamaged
+	in.dropped = l.isDropped
+	in.holdFirst = l.holdFirst
+	in.onHeld = l.onHeld
+	in.onAllHeld = l.onAllHeld
 	return in
 }
 
@@ -92,11 +167,52 @@ func (l *bgLander) sleep(d time.Duration) bool {
 	l.unlessStopped(l.flushListLocked)
 	t := time.NewTimer(d)
 	defer t.Stop()
-	select {
-	case <-l.wake:
-		return false
-	case <-t.C:
-		return true
+	poll := time.NewTicker(holdFirstPoll)
+	defer poll.Stop()
+	for {
+		select {
+		case <-l.wake:
+			return false
+		case <-t.C:
+			return true
+		case <-poll.C:
+			if l.reqChanged() { // NWP-20261218-01: a new request starts the next pass now
+				return true
+			}
+		}
+	}
+}
+
+// holdFirst reads the request between files (landBackground) and keeps it for reqChanged.
+func (l *bgLander) holdFirst() []string {
+	req := readHoldFirst(l.stateDir)
+	j := strings.Join(req, "\n")
+	l.req.Store(&j)
+	return req
+}
+
+// reqChanged is true when media.holdfirst names other packages than the run last read.
+func (l *bgLander) reqChanged() bool {
+	last := ""
+	if p := l.req.Load(); p != nil {
+		last = *p
+	}
+	return strings.Join(readHoldFirst(l.stateDir), "\n") != last
+}
+
+// onHeld publishes media.holdpending, or removes it for "" (NWP-20261218-01). A failed write keeps the old state, so
+// the next call tries again; it never writes counts it did not compute.
+func (l *bgLander) onHeld(body string) {
+	l.unlessStopped(func() { l.writeHeldLocked(body) })
+}
+
+// writeHeldLocked writes body when it differs from what is there. Caller holds mu.
+func (l *bgLander) writeHeldLocked(body string) {
+	if body == l.heldBody || l.stateDir == "" {
+		return
+	}
+	if writeHoldPending(l.stateDir, body) == nil {
+		l.heldBody = body
 	}
 }
 
@@ -112,7 +228,18 @@ func (l *bgLander) Stop() {
 	}
 	close(l.wake)
 	l.parked = false // no publish: after Stop the lander says nothing
+	l.heldApps = 0
 	l.flushListLocked()
+	l.clearHeldLocked()
+}
+
+// clearHeldLocked removes media.holdpending (NWP-20261218-01): roamd reads no count from a lander that has ended.
+// Caller holds mu.
+func (l *bgLander) clearHeldLocked() {
+	if l.stateDir != "" {
+		_ = os.Remove(filepath.Join(l.stateDir, mediaHoldPendingFile))
+	}
+	l.heldBody = ""
 }
 
 // doneC is closed when the run has ended. A nil lander has none.
@@ -133,7 +260,15 @@ func (l *bgLander) unlessStopped(fn func()) {
 	fn()
 }
 
-func (l *bgLander) publishLocked() { l.prog.setRestoring(l.doneB, l.totalB, l.left) }
+func (l *bgLander) publishLocked() { l.prog.setRestoring(l.doneB, l.totalB, l.left, l.heldApps) }
+
+// onAllHeld publishes the count of parked apps whose held files are all that is left, 0 when that is no longer so.
+func (l *bgLander) onAllHeld(apps int) {
+	l.unlessStopped(func() {
+		l.heldApps = apps
+		l.publishLocked()
+	})
+}
 
 func (l *bgLander) onStart(pending []string) {
 	l.unlessStopped(func() {
@@ -206,8 +341,10 @@ func (l *bgLander) finish() {
 	l.unlessStopped(func() {
 		l.setParkedLocked(false)
 		l.flushListLocked()
+		l.clearHeldLocked()
 		if l.left > 0 {
 			l.left = 0
+			l.heldApps = 0
 			l.publishLocked()
 		}
 		if l.wrote > 0 { // NWP-20261114-34: the Gallery learns of the landed files by a rescan
@@ -271,6 +408,7 @@ func startBgLander(base, scope, pass, mediaDir, stateDir string, mounts []mediaM
 	if !isSharedMediaScope(scope) || stateDir == "" {
 		return refuse("not eligible")
 	}
+	_ = os.Remove(filepath.Join(stateDir, mediaHoldPendingFile)) // NWP-20261218-01: an earlier mediad's, killed before its finish
 	ref := profileRefV2(scope, pass)
 	rh := loginRosterHead(ref)
 	if rh == "" || rh == loginRosterNone {
@@ -298,6 +436,7 @@ func startBgLander(base, scope, pass, mediaDir, stateDir string, mounts []mediaM
 		prog = &mediaServer{progPath: filepath.Join(stateDir, mediaProgressFile)}
 	}
 	l := newBgLander(stateDir, mediaDir, unders, m, prog)
+	l.ref, l.dk = ref, key
 	// all is the rule the restore recorded in the marker, never NOWHERE_MEDIA_AFTER_GATE_ALL (NWP-20261217-01).
 	in := l.wire(landerInput{base: base, key: key, dk: key, ref: ref, dest: mediaDir, unders: unders,
 		cacheDir: stateDir, manifest: mh, all: aftergateAll(ref)}) // NWP-20261217-25: roamd exports this same dir as the seal's NOWHERE_BLOBCACHE
@@ -313,5 +452,6 @@ func startBgLander(base, scope, pass, mediaDir, stateDir string, mounts []mediaM
 		}()
 		landBackground(in, m)
 	})
+	mediaBgLander.Store(l)
 	return l
 }

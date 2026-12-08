@@ -112,6 +112,7 @@ dt_release() { rel_stub dt "$1" "$2" "OK RESTORED 1"; DT_VERDICT="$RV"; }
 dr_release() { rel_stub dr "$1" "$2" "BASELINE"; DR_VERDICT="$RV"; }
 hs_release() { rel_stub hs "$1" "$2" "OK RELEASED"; HS_VERDICT="$RV"; }
 np_release() { :; }; reap_live_other() { return 1; }   # NWP-20261210-19: the netpolicy reset and its guard are test-netpolicy-release.sh's
+immersive_confirm_apply() { :; }   # NWP-20261224-09: the bootsweep head marks user 0; test-immersive-confirm.sh runs the real one
 getprop() { [ "$1" = sys.boot_completed ] && [ -f "$ROOT/bc" ] && cat "$ROOT/bc"; return 0; }
 service() { if [ -f "$ROOT/svc" ]; then cat "$ROOT/svc"; else echo "Service settings: found"; fi; }
 EOS

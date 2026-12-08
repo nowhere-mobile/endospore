@@ -37,9 +37,44 @@ SBOM with ci/gen-sbom.py, still under CHILD_LOCK. It reads the version and sourc
 target-files zip, requires the ENDOSPORE_REPO checkout at that commit and unmodified, and never rewrites an SBOM that
 is already there (README "Verify writes the SBOM").
 
+Stage 6, §9.5 slice 3 (NWP-20261224-14): the release page's Checkout section puts ENDOSPORE_REPO, the Desk's own
+linked worktree and never the main clone, at the release's commit: fetch, checkout --detach, then
+verified-commit-guard.sh from that commit, under CHILD_LOCK. Any failure, or a modified tracked file, is a refusal
+(put_checkout; README "The release checkout").
+
+Stage 6, §9.5 slice 4 (NWP-20261225-21): the release page's Build button queues each device not built. A tick (each
+release-page GET and each pass of the serve loop) moves the queue one step under CHILD_LOCK, taken without waiting: it
+puts the checkout at the release's commit, then starts build-device.sh <dev> <BN> as the transient user unit
+nowhere-build-<BN>-<dev> (systemd-run --user, VARIANT=user, the record's out dir, never --release), one device at a time
+across the Desk. A device reads built only when its unit has ended and its output holds the three self-assert lines with
+the Desk's own values and its BUILD DONE line. Sign, Preflight, Verify and Checkout wait while a build is pending
+(README "Build the devices").
+
 Public checks (NWP-20261217-29, docs/release-desk.md §9.4 check 6): per device with a placed .sig, the release page runs
 runbook §7's four fetches against NOWHERE_DESK_INSTALLER_BASE and compares the edge's manifest and .sig byte for byte
 with the bytes the Desk handed out and placed. No redirect is followed and no edge body is kept.
+
+The Open form, §9.5 slice 2 (NWP-20261224-13): the maintainer's login sees a form on the first page that takes the
+build number, the devices and the verified commit typed in full (40 hex). POST /api/open checks the commit is on
+origin/main after a fetch, shows the values back, and writes the record only on confirmation, through the same
+write_release as `open` in a shell.
+
+The canary passed (NWP-20261225-22, docs/release-desk.md §9.2 step 6, §9.5 slice 8 part 1): after the canary's OTA is
+published, the maintainer's form writes editions/endospore/canary-pass/<version> in the Desk's checkout at the release's
+commit, the three lines canary-guard.sh reads. The version is the canary's signed build's; an existing pass is never
+overwritten (README "The canary passed").
+
+The canary's OTA (NWP-20261224-15, docs/release-desk.md §9.2 step 5, §9.5 slice 7): the one release device that
+canary-guard.sh's CANARY_DEVICES names, after its Verify pass and its placed .sig, is published by e4-ota-publish.sh with
+a fixed argv (the stable ring, no flag) and the store conf NOWHERE_OTA_STORE_CONF names, which only the children source.
+The Desk then reads the store's marker back. A published canary is never published again (README "Publish the OTA").
+
+The installer (NWP-20261225-24, docs/release-desk.md §9.2 step 8, §9.5 slice 10): per device, the release page sends the
+signed manifest, its .sig and (for a storefront-hosted image) the webfactory zip over ssh to the beta storefront's
+publish-only forced command (NOWHERE_DESK_INSTALLER_SSH and NOWHERE_DESK_INSTALLER_KEY). Only after the zip matches the
+signed pin and the manifest is the one the Desk handed out; the canary only after its OTA is published on this Desk, a
+fleet device only after canary-pass/<version>. A dl release sends no zip. A published installer is never published
+again (README "Publish the installer").
 
 Stdlib only. Pinned by test_release_desk.py (--mutate).
 """
@@ -53,6 +88,7 @@ import json
 import os
 import re
 import select
+import shutil
 import signal
 import socket
 import socketserver
@@ -116,6 +152,9 @@ CHECK_WORDS = {
     "stale-keys": "A signing session ended without removing its keys. Ask the maintainer to remove them.",
     "upstream-gate": "GrapheneOS changed its signing scripts. Ask the maintainer to check them before signing.",
     "session": "Another program of the signing user is running. Close it, or ask the maintainer.",
+    # The Desk's own line, not the script's (NWP-20261220-27): agent_fresh() over the host agent.
+    "agent": "The Desk's copy of the phone's signature check is older than this release's code. Ask the maintainer "
+             "to rebuild it.",
 }
 UNREADABLE = "The preflight's output could not be read."
 
@@ -162,6 +201,10 @@ DESK_WORDS = {
     "result timed out": "The signing session ran too long. The Desk stopped it. The keys were removed.",
     "result ended without a result": "The signing session ended without a result. Ask the maintainer.",
     "started": "The signing session started.",
+    "times head": ("Device", "State", "Started (UTC)", "Ended (UTC)", "Took"),
+    "session times": "Session started %s, ended %s, took %s.",
+    "session running": "Session started %s, still signing.",
+    "still signing": "signing…",
     "not private": "The Desk is not on its private socket. It cannot sign.",
     "run the preflight first": "Run the preflight first.",
     "bad request": "Type the passphrase. Do not use control characters.",
@@ -238,12 +281,14 @@ def is_maintainer(login):
     return m is not None and login == m
 
 
-# The maintainer's acts (docs/release-desk.md §9.2): step 1 opens a release, step 6 records the canary pass. The gate
+# The maintainer's acts (docs/release-desk.md §9.2): step 1 opens a release, step 6 records the canary pass, step 11
+# opens the marker bump PR with the work ID the maintainer types (§9.6 Q10, NWP-20261224-16). The gate
 # answers 403 to every other login on these, and to every login while NOWHERE_DESK_MAINTAINER is unset, before any
 # handler reads the body. A maintainer-only handler is added ONLY behind a row of this table.
 MAINTAINER_ROUTES = (
     ("POST", r"/api/open"),
     ("POST", r"/api/release/([0-9]{10})/canary-pass"),
+    ("POST", r"/api/release/([0-9]{10})/bump"),
 )
 
 
@@ -274,6 +319,23 @@ def webfactory_path(bn, dev):
 
 def utc_now():
     return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def parse_utc(v):
+    """A utc_now() stamp -> datetime, or None for anything else."""
+    try:
+        return datetime.datetime.strptime(v, "%Y-%m-%dT%H:%M:%SZ")
+    except (TypeError, ValueError):
+        return None
+
+
+def took(start, end):
+    """'Xm Ys' from start to end (two utc_now() stamps), or '' when either is missing or end is before start."""
+    a, b = parse_utc(start), parse_utc(end)
+    if a is None or b is None or b < a:
+        return ""
+    secs = int((b - a).total_seconds())
+    return "%dm %ds" % (secs // 60, secs % 60)
 
 
 def write_atomic(path, data, mode=0o600):
@@ -340,24 +402,108 @@ def parse_open_args(argv):
     return bn, commit, devs
 
 
+def release_is_open(bn):
+    """True when bn already has a release record. The one predicate for "already open", in the shell and the form."""
+    return os.path.exists(sub("releases", bn + ".json"))
+
+
+def write_release(bn, commit, devs, who):
+    """Write the release record of a parsed open (bn, commit, [(dev, out or None)]) and log it. -> the record.
+    Both the shell (`release_desk.py open`) and the maintainer's Open form (POST /api/open) write through this one
+    function, so the record has one shape. Raises Refused("already open") when bn has a record: nothing is
+    overwritten."""
+    if release_is_open(bn):
+        raise Refused("already open")
+    rec = {"bn": bn, "commit": commit,
+           "devices": [dict({"device": d}, **({"out": o} if o is not None else {})) for d, o in devs],
+           "opened_utc": utc_now(), "opened_by": who}
+    write_atomic(sub("releases", bn + ".json"), (json.dumps(rec, indent=1) + "\n").encode("utf-8"))
+    log_action(who, "open", bn, ",".join(d for d, _ in devs), "opened")
+    return rec
+
+
 def cmd_open(argv):
     try:
         bn, commit, devs = parse_open_args(argv)
     except UsageError as e:
         sys.stderr.write("usage: release_desk.py open <BN> <verified-commit> <dev>[:<out-dir>]...\n    %s\n" % e)
         return 2
-    path = sub("releases", bn + ".json")
-    if os.path.exists(path):
+    try:
+        write_release(bn, commit, devs, "shell:" + getpass.getuser())
+    except Refused:
         sys.stderr.write("release_desk.py: release %s is already open\n" % bn)
         return 1
-    who = "shell:" + getpass.getuser()
-    rec = {"bn": bn, "commit": commit,
-           "devices": [dict({"device": d}, **({"out": o} if o is not None else {})) for d, o in devs],
-           "opened_utc": utc_now(), "opened_by": who}
-    write_atomic(path, (json.dumps(rec, indent=1) + "\n").encode("utf-8"))
-    log_action(who, "open", bn, ",".join(d for d, _ in devs), "opened")
     print("release %s opened: %s at %s" % (bn, " ".join(d for d, _ in devs), commit))
     return 0
+
+
+# The words of the maintainer's Open form and of POST /api/open (docs/release-desk.md §9.4 Open, §9.5 slice 2,
+# NWP-20261224-13). Draft words for Chester. parse_open_args' own words are not copied here: a reply carries them as
+# they are.
+OPEN_WORDS = {
+    "heading": "Open a release",
+    "help": "Open a release after you verify its commit. Type the commit in full, from the place where you verified "
+            "it. The Desk checks that the commit is on origin/main. Then it shows the values for you to confirm.",
+    "bn label": "Build number",
+    "devices label": "Devices",
+    "devices help": "Put a space between two devices. To name a build output, add a colon and the output folder, "
+                    "for example: lynx tokay:out-tokay",
+    "commit label": "Verified commit, typed in full (40 characters)",
+    "out": "output folder",
+    "check": "Check",
+    "checking": "The Desk checks the commit against origin/main.",
+    "check these": "Check these values. If they are correct, open the release.",
+    "open": "Open this release",
+    "opening": "The Desk opens the release.",
+    "bad request": "The request is not complete. Fill in every field.",
+    "full commit": "Type the commit in full: 40 lowercase hex characters.",
+    "already open": "This release is already open. Nothing was changed.",
+    "busy": "The Desk is busy with another task. Try again later.",
+    "fetch failed": "fetch failed. Nothing was opened.",
+    "not on main": "This commit is not on origin/main after a fetch.",
+    "network": "The Desk did not answer. Nothing was opened. Try again.",
+    "unsure": "The Desk did not answer. The release can be open now. Reload this page and look for it in the "
+              "release list before you try again.",
+}
+
+
+def open_from_form(login, req):
+    """POST /api/open, for the maintainer (the gate's MAINTAINER_ROUTES row refused every other login). req is the
+    checked body {bn, devices, commit, confirm}. -> (status, reply).
+
+    The checks run in this order, on every request, the confirming one too: parse_open_args, the full commit, the
+    record, then under CHILD_LOCK a fetch of origin and the commit's ancestry to refs/remotes/origin/main. The fetch is
+    a check, never a source: nothing is read from the checkout's HEAD. confirm false writes nothing; confirm true opens
+    what the request names. The Desk keeps no pending state between the two."""
+    def refuse(status, key, bn="-", reason=None):
+        log_action(login, "open", bn, "-", "refused: " + key)
+        return status, {"error": key, "reason": reason or OPEN_WORDS[key]}
+
+    try:
+        bn, commit, devs = parse_open_args([req["bn"], req["commit"]] + req["devices"].split())
+    except UsageError as e:
+        return refuse(400, "usage", reason=str(e))
+    if not SOURCE_COMMIT_RE.fullmatch(commit):
+        return refuse(400, "full commit", bn)
+    if release_is_open(bn):
+        return refuse(409, "already open", bn)
+    if not CHILD_LOCK.acquire(blocking=False):
+        return refuse(409, "busy", bn)
+    try:
+        if git_out("fetch", "-q", "origin") is None:
+            return refuse(400, "fetch failed", bn)
+        if git_out("merge-base", "--is-ancestor", commit, "refs/remotes/origin/main") is None:
+            return refuse(400, "not on main", bn)
+        shown = [dict({"device": d}, **({"out": o} if o is not None else {})) for d, o in devs]
+        if req["confirm"] is not True:
+            return 200, {"confirm": {"bn": bn, "commit": commit, "devices": shown}}
+        try:
+            write_release(bn, commit, devs, "desk:" + login)
+        except Refused:
+            return refuse(409, "already open", bn)
+        return 200, {"opened": bn}
+    finally:
+        CHILD_LOCK.release()
 
 
 def load_release(bn):
@@ -457,8 +603,14 @@ def preflight(login, rec):
             rec["commit"]]
     argv += [d["device"] + (":" + d["out"] if d.get("out") else "") for d in rec["devices"]]
     out, err = sub("results", bn, "preflight.stdout"), sub("results", bn, "preflight.stderr")
-    rc = run_child(argv, dict(os.environ), out, err)
+    rc = run_child(argv, child_env(), out, err)
     res = parse_preflight(rc, read_text(out))
+    fresh = agent_fresh()
+    res["lines"].append({"level": "OK" if fresh == "fresh" else "FAIL", "device": "-", "check": "agent",
+                         "text": "host agent " + ("freshness unknown" if fresh == "unknown" else fresh),
+                         "words": CHECK_WORDS["agent"]})
+    if fresh != "fresh":
+        res["ready"] = False
     res.update({"utc": utc_now(), "login": login})
     write_atomic(sub("results", bn, "preflight.json"), json.dumps(res).encode("utf-8"))
     log_action(login, "preflight", bn, "-", "ready" if res["ready"] else ("not ready" if res["readable"] else "red"))
@@ -468,7 +620,7 @@ def preflight(login, rec):
 def verify(login, rec):
     bn, devs = rec["bn"], release_devices(rec)
     argv = ["bash", os.path.join(repo(), "editions/endospore/build/verify-release.sh"), bn] + devs
-    env = dict(os.environ)
+    env = child_env()
     env["TREE"] = tree()
     out, err = sub("results", bn, "verify.stdout"), sub("results", bn, "verify.stderr")
     rc = run_child(argv, env, out, err)
@@ -568,6 +720,385 @@ def sbom_step(rec, devices, out, err):
     return no(first_refused(err) or ("timeout" if rc == -9 else "no file"))
 
 
+# ---- the release checkout (§9.3 option (b), §9.4 check 1, §9.5 slice 3, NWP-20261224-14) -----------------------------
+
+# Draft words for Chester. Every word the Checkout section adds to the page and its replies. A short commit in the
+# record is refused with PUB_WORDS["commit"].
+CHECKOUT_WORDS = {
+    "heading": "Checkout",
+    "button": "Put the checkout at this release's commit",
+    "never": "The checkout is not yet at this release's commit. Put it there before a build.",
+    "ok": "The checkout is at %s since %s.",
+    "refused": "Refused at %s: %s",
+    "not worktree": ("The Desk's checkout is not its own release worktree. The Desk does not move the main clone. "
+                     "Ask the maintainer."),
+    "modified": "A tracked file in the Desk's checkout is modified. The Desk did not move the checkout. Ask the "
+                "maintainer.",
+    "fetch": "The Desk could not fetch the code. Try again later, or ask the maintainer.",
+    "checkout": "The Desk could not put the checkout at the release's commit. Ask the maintainer.",
+    "guard": "The commit check did not pass. Ask the maintainer.",
+}
+GUARD_REL = "editions/endospore/build/verified-commit-guard.sh"
+
+
+def git_dir_of(flag):
+    """`git rev-parse <flag>` in repo() as a real absolute path, or None."""
+    v = git_out("rev-parse", flag)
+    v = v.strip() if v is not None else ""
+    return os.path.realpath(os.path.join(repo(), v)) if v else None
+
+
+def put_checkout(login, rec):
+    """Put the Desk's release worktree (repo(), ENDOSPORE_REPO) at the release's commit: fetch, detach, then
+    verified-commit-guard.sh from that commit. -> {result, head, reason, utc, login}, written to
+    results/<BN>/checkout.json (the guard's one line at most, never more of a child's output) and logged.
+
+    The caller holds CHILD_LOCK for the whole call. Slice 4 (Build) calls this before EVERY build, under that lock,
+    and builds only on "ok". Each refusal is a fixed word and comes before HEAD or a tracked file moves, except a
+    guard refusal (its own first line), which can leave HEAD at the commit. Untracked files (a canary-pass file) are
+    kept: checkout --detach leaves them. Preflight, sign, verify and the SBOM step keep reading repo(), which is
+    this worktree."""
+    commit = rec.get("commit") if isinstance(rec.get("commit"), str) else ""
+    reason, ok = checkout_step(commit)
+    head = "" if reason == PUB_WORDS["commit"] else (git_out("rev-parse", "HEAD") or "").strip()
+    res = {"result": "ok" if ok else "refused", "head": head, "reason": reason, "utc": utc_now(), "login": login}
+    write_atomic(sub("results", rec["bn"], "checkout.json"), json.dumps(res).encode("utf-8"))
+    log_action(login, "checkout", rec["bn"], "-", res["result"])
+    return res
+
+
+def checkout_step(commit):
+    """The steps of put_checkout, in order. -> (reason, ok): the guard's success line, or the refusal."""
+    w = CHECKOUT_WORDS
+    if not SOURCE_COMMIT_RE.fullmatch(commit):
+        return PUB_WORDS["commit"], False
+    gd, cd = git_dir_of("--git-dir"), git_dir_of("--git-common-dir")
+    if gd is None or cd is None or gd == cd:   # a main clone: §9.3 option (a) was rejected
+        return w["not worktree"], False
+    dirty = git_out("status", "--porcelain", "--untracked-files=no")
+    if dirty is None or dirty.strip():   # checkout --detach would carry the edits along
+        return w["modified"], False
+    if git_out("fetch", "-q", "origin") is None:
+        return w["fetch"], False
+    if git_out("checkout", "-q", "--detach", commit) is None:
+        return w["checkout"], False
+    try:
+        p = subprocess.run(["sh", os.path.join(repo(), GUARD_REL), repo(), commit], stdin=subprocess.DEVNULL,
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=child_env(), timeout=GIT_TIMEOUT)
+    except (OSError, subprocess.TimeoutExpired):
+        return w["guard"], False
+    out = p.stdout.decode("utf-8", "replace").splitlines()
+    err = [ln.strip() for ln in p.stderr.decode("utf-8", "replace").splitlines() if ln.strip()]
+    if p.returncode != 0:
+        return (err[0] if err else w["guard"]), False
+    return (out[0].strip() if out else ""), True
+
+
+def checkout_section(bn):
+    e, w = html.escape, CHECKOUT_WORDS
+    b = ["<h2>%s</h2><p><button onclick=\"run('/api/release/%s/checkout')\">%s</button></p>" % (
+        e(w["heading"]), bn, e(w["button"]))]
+    co = read_json(os.path.join(state_dir(), "results", bn, "checkout.json"))
+    if not isinstance(co, dict):
+        b.append("<p>%s</p>" % e(w["never"]))
+    elif co.get("result") == "ok":
+        b.append("<p class=ok>%s</p><p class=small>%s</p>" % (
+            e(w["ok"] % (co.get("head", ""), co.get("utc", ""))), e(str(co.get("reason", "")))))
+    else:
+        b.append("<p class=fail>%s</p>" % e(w["refused"] % (co.get("utc", ""), co.get("reason", ""))))
+    return "".join(b)
+
+
+# ---- building the devices (§9.2 step 2, §9.3 "Running a build", §9.4 checks 1-3, §9.5 slice 4, NWP-20261225-21) ------
+
+# Draft words for Chester. Every word the Build section adds to the page and its replies.
+BUILD_WORDS = {
+    "heading": "Build",
+    "button": "Build the devices",
+    "rebuild": "Rebuild this device",
+    "queued": "queued",
+    "building": "building",
+    "built": "built",
+    "failed": "failed",
+    "never": "No device is built yet. The Desk builds one device at a time.",
+    "running": "A build runs. This page reloads every 10 seconds.",
+    "head": ("Device", "State", "Unit", "Started (UTC)", "Ended (UTC)", "Took", "Self-check lines"),
+    "bn": "built build_number.txt = %s",
+    "osref": "image os-ref = %s",
+    "imgbn": "image build number = %s",
+    "missing": "(the line is missing)",
+    "no done": "The build did not end with its BUILD DONE line.",
+    "failed line": "The build printed a FAILED line.",
+    "bad lines": "A self-check line is red.",
+    "not started": "the build did not start",
+    "checkout": "The Desk could not put the checkout at the release's commit.",
+    "pending": "A build is pending. Wait for it to finish.",
+    "signed": "A device of this release is signed, or a signing session runs. A new build would orphan the "
+              "signatures. Ask the maintainer.",
+    "not failed": "This device has not failed.",
+    "all built": "Every device of this release is built.",
+    "unknown device": "This device is not in the release.",
+}
+BUILD_SCRIPT = "editions/endospore/build/build-device.sh"
+BUILD_KEYS = ("bn", "osref", "imgbn")
+BUILD_LINES = (("bn", re.compile(r"\s*built build_number\.txt\s*=\s*(.*?)\s*")),
+               ("osref", re.compile(r"\s*image os-ref\s*=\s*(.*?)\s*\(want ([^)]*)\)\s*")),
+               ("imgbn", re.compile(r"\s*image build number\s*=\s*(.*?)\s*\(want ([^)]*)\)\s*")))
+BUILD_ENDED = ("inactive", "failed")   # every other ActiveState, or no answer, keeps a device "building"
+
+
+def build_unit(bn, dev):
+    return "nowhere-build-%s-%s" % (bn, dev)
+
+
+def build_path(bn):
+    return sub("results", bn, "build.json")
+
+
+def build_out_path(bn, dev):
+    return sub("results", bn, "build-%s.out" % dev)
+
+
+def load_build(bn):
+    """results/<BN>/build.json's devices: {dev: {state, unit, login, queued_utc, started_utc, ended_utc, checks,
+    reason}}, or {}."""
+    rec = read_json(os.path.join(state_dir(), "results", bn, "build.json"))
+    devs = rec.get("devices") if isinstance(rec, dict) else None
+    return {d: e for d, e in devs.items() if isinstance(e, dict)} if isinstance(devs, dict) else {}
+
+
+def save_build(bn, devs):
+    write_atomic(build_path(bn), (json.dumps({"devices": devs}, indent=1) + "\n").encode("utf-8"))
+
+
+def build_pending_in(bn):
+    return any(e.get("state") in ("queued", "building") for e in load_build(bn).values())
+
+
+def build_pending():
+    """True while any device of any open release is queued or building. Sign, Preflight, Verify and Checkout wait
+    on it, and the Desk does not exit on idle while it holds."""
+    return any(build_pending_in(rec["bn"]) for rec in list_releases())
+
+
+def build_argv(rec, dev):
+    """The transient user unit that builds one device (§9.3 "Running a build"). A user unit gets the user manager's
+    environment, never the Desk's: only these values reach it, and never --release (the build is kind dev to
+    ring-for-build.sh, as runbook §1's command is)."""
+    bn = rec["bn"]
+    out = next((d.get("out") for d in rec["devices"] if d["device"] == dev), None) or "out-" + dev
+    argv = ["systemd-run", "--user", "--unit=" + build_unit(bn, dev), "--collect",
+            "-p", "StandardOutput=truncate:" + build_out_path(bn, dev),
+            "--working-directory=" + repo(), "--setenv=VARIANT=user", "--setenv=OUT_DIR=" + out,
+            "--setenv=ENDOSPORE_REPO=" + repo()]
+    if os.environ.get("ENDOSPORE_TREE"):
+        argv.append("--setenv=ENDOSPORE_TREE=" + os.environ["ENDOSPORE_TREE"])
+    return argv + ["bash", os.path.join(repo(), BUILD_SCRIPT), dev, bn]
+
+
+def unit_state(unit):
+    """The unit's ActiveState, or None when systemctl gave no answer (which never reads as ended)."""
+    rc, text = run_bounded(["systemctl", "--user", "show", "-p", "ActiveState", "--value", unit], child_env(),
+                           GIT_TIMEOUT)
+    return text.strip() if rc == 0 else None
+
+
+def parse_build(path, bn, dev):
+    """Read a build's whole output. -> (checks, done, failed). checks holds a key for each self-assert line found:
+    True only when every copy of it holds the Desk's own expectation (<BN>, os-<dev>, <BN>), never the "want" the
+    script printed. done: this device's BUILD DONE line. failed: any `FAILED:` line."""
+    want = {"bn": bn, "osref": "os-" + dev, "imgbn": bn}
+    done_re = re.compile(r"== \[[^\]]*\] %s BUILD DONE \(no --release\)\.\s*" % re.escape(dev))
+    checks, done, failed = {}, False, False
+    try:
+        with open(path, "rb") as f:
+            for raw in f:
+                ln = raw.decode("utf-8", "replace").rstrip("\r\n")
+                if "FAILED:" in ln:
+                    failed = True
+                if done_re.fullmatch(ln):
+                    done = True
+                for key, rx in BUILD_LINES:
+                    m = rx.fullmatch(ln)
+                    if m:
+                        ok = m.group(1) == want[key]
+                        checks[key] = ok and checks.get(key, True)
+    except OSError:
+        pass
+    return checks, done, failed
+
+
+def build_end(rec, devs, dev, state, reason, checks=None):
+    e = devs[dev]
+    e.update({"state": state, "ended_utc": utc_now(), "reason": reason})
+    if checks is not None:
+        e["checks"] = checks
+    save_build(rec["bn"], devs)
+    log_action(e.get("login") or "-", "build", rec["bn"], dev, state if state == "built" else "failed: " + reason)
+
+
+def build_finish(rec, devs, dev):
+    """A "building" device: nothing while its unit runs; once it has ended, built or failed from its output."""
+    if unit_state(build_unit(rec["bn"], dev)) not in BUILD_ENDED:
+        return
+    checks, done, failed = parse_build(build_out_path(rec["bn"], dev), rec["bn"], dev)
+    ok = all(checks.get(k) is True for k in BUILD_KEYS) and done and not failed
+    w = BUILD_WORDS
+    reason = "" if ok else w["failed line"] if failed else w["bad lines"] if not all(
+        checks.get(k) is True for k in BUILD_KEYS) else w["no done"]
+    build_end(rec, devs, dev, "built" if ok else "failed", reason, checks)
+
+
+def build_start(rec, devs, dev):
+    """Start one queued device: the checkout at the release's commit first (§9.4 check 1), then its unit."""
+    bn, e = rec["bn"], devs[dev]
+    login = e.get("login") or "-"
+    co = put_checkout(login, rec)
+    if co.get("result") != "ok" or co.get("head") != rec["commit"]:
+        return build_end(rec, devs, dev, "failed", co.get("reason") or BUILD_WORDS["checkout"])
+    unit = build_unit(bn, dev)
+    run_bounded(["systemctl", "--user", "reset-failed", unit], child_env(), GIT_TIMEOUT)   # a failed unit stays loaded
+    try:
+        os.unlink(build_out_path(bn, dev))   # an earlier run's output must never read as this run's
+    except FileNotFoundError:
+        pass
+    e.update({"state": "building", "unit": unit, "started_utc": utc_now(), "ended_utc": None, "checks": {},
+              "reason": ""})
+    save_build(bn, devs)
+    rc, _ = run_bounded(build_argv(rec, dev), child_env(), GIT_TIMEOUT)
+    if rc == -9:   # no answer in time: the unit may run; the next tick reads its state
+        return log_action(login, "build", bn, dev, "started (systemd-run timed out)")
+    if rc != 0:
+        return build_end(rec, devs, dev, "failed", BUILD_WORDS["not started"])
+    log_action(login, "build", bn, dev, "started")
+
+
+def build_step():
+    """One step of the queue across every open release: finish the building device, or start the oldest queued one."""
+    recs, queued, building = {}, [], []
+    for rec in list_releases():
+        bn, order = rec["bn"], release_devices(rec)
+        recs[bn] = rec
+        devs = load_build(bn)
+        for dev in order:
+            st = (devs.get(dev) or {}).get("state")
+            if st == "building":
+                building.append((bn, dev))
+            elif st == "queued":
+                queued.append((str(devs[dev].get("queued_utc") or ""), bn, order.index(dev), dev))
+    for bn, dev in building:
+        build_finish(recs[bn], load_build(bn), dev)
+    if building:
+        return   # one device at a time across the Desk (§9.4 check 3)
+    if queued:
+        _, bn, _, dev = min(queued)
+        build_start(recs[bn], load_build(bn), dev)
+
+
+def build_tick():
+    """Run build_step under CHILD_LOCK, taken WITHOUT waiting: busy, it does nothing. The build is not a child of the
+    Desk (§9.3): the lock is held only for the step."""
+    if not CHILD_LOCK.acquire(blocking=False):
+        return
+    try:
+        build_step()
+    except Exception as ex:  # noqa: BLE001 -- a page or the watch loop must not die of a tick
+        sys.stderr.write("release_desk.py: build tick: %s\n" % ex)
+    finally:
+        CHILD_LOCK.release()
+
+
+def queue_build(login, rec, device):
+    """POST /api/release/<BN>/build (device None: every device not built) or .../build/<dev> (one FAILED device).
+    -> (status, reply). Every refusal queues nothing."""
+    bn, order, w = rec["bn"], release_devices(rec), BUILD_WORDS
+    what = device or ",".join(order)
+    if device is not None and device not in order:
+        return 404, {"error": w["unknown device"]}
+    if not CHILD_LOCK.acquire(blocking=False):
+        log_action(login, "build", bn, what, "busy")
+        return 409, {"error": "busy"}
+    try:
+        devs = load_build(bn)
+        signed = ((load_sign(bn) or {}).get("devices") or {})
+        if ACTIVE_BN is not None or any(signed.get(d) == "signed" for d in order):
+            refusal = w["signed"]
+        elif any((devs.get(d) or {}).get("state") in ("queued", "building") for d in order):
+            refusal = w["pending"]
+        elif device is not None and (devs.get(device) or {}).get("state") != "failed":
+            refusal = w["not failed"]
+        else:
+            targets = [device] if device is not None else [
+                d for d in order if (devs.get(d) or {}).get("state") != "built"]
+            refusal = None if targets else w["all built"]
+        if refusal:
+            log_action(login, "build", bn, what, "refused: " + refusal)
+            return 409, {"error": refusal}
+        now = utc_now()
+        for d in targets:
+            devs[d] = {"state": "queued", "unit": build_unit(bn, d), "login": login, "queued_utc": now,
+                       "started_utc": None, "ended_utc": None, "checks": {}, "reason": ""}
+        save_build(bn, devs)
+        log_action(login, "build", bn, ",".join(targets), "queued")
+        return 202, {"result": "queued", "devices": targets}
+    finally:
+        CHILD_LOCK.release()
+
+
+def read_tail(path, cap=1 << 20):
+    """The last cap bytes of path: a build's self-check lines are at its end."""
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            f.seek(max(0, f.tell() - cap))
+            return f.read().decode("utf-8", "replace")
+    except OSError:
+        return ""
+
+
+def build_section(rec):
+    e, w, bn = html.escape, BUILD_WORDS, rec["bn"]
+    devs = load_build(bn)
+    b = ["<h2>%s</h2><p><button onclick=\"run('/api/release/%s/build')\">%s</button></p>" % (
+        e(w["heading"]), bn, e(w["button"]))]
+    if not devs:
+        b.append("<p>%s</p>" % e(w["never"]))
+        return "".join(b)
+    if build_pending_in(bn):
+        b.append("<p>%s</p>" % e(w["running"]))
+    b.append("<table><tr>%s</tr>" % "".join("<th>%s</th>" % e(h) for h in w["head"]))
+    want = {"bn": bn, "osref": "os-%s", "imgbn": bn}
+    for dev in release_devices(rec):
+        d = devs.get(dev)
+        if d is None:
+            continue
+        st = str(d.get("state", ""))
+        cls = {"built": "ok", "failed": "fail"}.get(st, "")
+        checks = d.get("checks") if isinstance(d.get("checks"), dict) else {}
+        lines = []
+        for k in BUILD_KEYS:
+            good = checks.get(k) is True
+            text = w[k] % (want[k] % dev if k == "osref" else want[k])
+            if k not in checks:
+                text += " " + w["missing"]
+            lines.append("<div class=%s>%s %s</div>" % ("ok" if good else "fail", "&#10003;" if good else "&#10007;",
+                                                         e(text)))
+        extra = ""
+        if d.get("reason"):
+            extra += "<div class=fail>%s</div>" % e(str(d["reason"]))
+        if os.path.exists(os.path.join(state_dir(), "results", bn, "build-%s.out" % dev)):
+            extra += "<div><a href=\"/release/%s/details/build-%s\">Details</a></div>" % (bn, dev)
+        if st == "failed":
+            extra += "<div><button onclick=\"run('/api/release/%s/build/%s')\">%s</button></div>" % (
+                bn, dev, e(w["rebuild"]))
+        b.append("<tr><td>%s</td><td class=%s>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s%s</td></tr>"
+                 % (e(dev), cls or "small", e(w[st] if st in ("queued", "building", "built", "failed") else st),
+                    e(str(d.get("unit", ""))), e(str(d.get("started_utc") or "")), e(str(d.get("ended_utc") or "")),
+                    e(took(d.get("started_utc"), d.get("ended_utc"))), "".join(lines), extra))
+    b.append("</table>")
+    return "".join(b)
+
+
 # ---- signing (§4.3 item 3) -------------------------------------------------------------------------------------------
 
 def sign_path(bn):
@@ -603,8 +1134,10 @@ def valid_passphrase(v):
 
 
 def child_env():
-    """The Desk's environment minus `password` and `PW`: the passphrase reaches the script only through the pty."""
-    return {k: v for k, v in os.environ.items() if k not in ("password", "PW")}
+    """The Desk's environment minus `password` and `PW`: the passphrase reaches the script only through the pty. Minus
+    an inherited PUBLISH_TOKEN and PUBLISH_REPLACE_HISTORY too: step 10's token reaches its two --push children only.
+    Minus the Gitea bot's token (GITEA_TOKEN_NAME): only gitea_call() reads it, and no child ever inherits it."""
+    return {k: v for k, v in os.environ.items() if k not in ("password", "PW", GITEA_TOKEN_NAME) + PUB_TOKEN_NAMES}
 
 
 def sign_argv(rec, devs):
@@ -625,14 +1158,21 @@ SIGN_LINES = (
 )
 
 
-def parse_sign_line(line, devs, st):
-    """One line of the script's output. -> True when a device of this session changed state."""
+def parse_sign_line(line, devs, st, now=None):
+    """One line of the script's output. -> True when a device of this session changed state. A device's first
+    "signing" stamps its start and its "signed" or "failed" stamps its end, in st["times"] (shown on the page)."""
     if SIGN_WRONG in line:
         st["wrong"] = True
     for rx, state in SIGN_LINES:
         m = rx.fullmatch(line)
         if m and m.group(1) in devs and st["devices"].get(m.group(1)) != state:
             st["devices"][m.group(1)] = state
+            t = st.setdefault("times", {}).setdefault(m.group(1), {})
+            stamp = now or utc_now()
+            if state == "signing":
+                t.setdefault("start", stamp)
+            else:
+                t["end"] = stamp
             return True
     return False
 
@@ -809,7 +1349,9 @@ def begin_sign(login, rec, passphrase, device):
         return 409, {"error": "busy"}
     started = False
     try:
-        if (read_json(os.path.join(state_dir(), "results", bn, "preflight.json")) or {}).get("ready") is not True:
+        if build_pending():   # a build would move the images under the session (§9.4 check 3)
+            refusal = BUILD_WORDS["pending"]
+        elif (read_json(os.path.join(state_dir(), "results", bn, "preflight.json")) or {}).get("ready") is not True:
             refusal = "run the preflight first"
         else:
             cur = (load_sign(bn) or {}).get("devices") or {}
@@ -828,8 +1370,11 @@ def begin_sign(login, rec, passphrase, device):
             devices.setdefault(d, "waiting")
         for d in devs:
             devices[d] = "waiting"
+        times = dict((load_sign(bn) or {}).get("times") or {}) if device is not None else {}
+        for d in devs:
+            times.pop(d, None)   # a retried device's times are its new run's
         st = {"result": "running", "devices": devices, "session": devs, "prev": prev, "rc": None, "login": login,
-              "started_utc": utc_now(), "ended_utc": None}
+              "started_utc": utc_now(), "ended_utc": None, "times": times}
         ACTIVE_BN = bn
         save_sign(bn, st)
         log_action(login, "sign", bn, what, "started")
@@ -843,6 +1388,14 @@ def begin_sign(login, rec, passphrase, device):
 
 
 def release_state(rec):
+    """The release's one state word, for the index, its page and the signing gates.
+
+    A release reads "done" only once step 11's marker bump PR exists (docs/release-desk.md §9.2, §9.5 slice 14,
+    NWP-20261226-11): this release's own results/<BN>/bump.json is a dict whose result is opened, reused or already
+    bumped (origin/main's marker is already past this version, so step 11's work is done). Every .sig placed without
+    that record reads "manifests signed"; a refused bump, or a missing, unreadable or non-dict record, reads the same.
+    The PR's existence is enough for step 10 too: bump_body writes "It worked" for each push half that succeeded and
+    "Not run yet" for each that did not, so the PR names step 10's state either way. Step 10 alone changes nothing."""
     bn, devs = rec["bn"], release_devices(rec)
     pf = read_json(os.path.join(state_dir(), "results", bn, "preflight.json")) or {}
     vf = read_json(os.path.join(state_dir(), "results", bn, "verify.json")) or {}
@@ -851,7 +1404,10 @@ def release_state(rec):
         sigs = [os.path.isfile(sig_path(bn, d)) for d in devs]
         mans = [os.path.isfile(manifest_path(bn, d)) for d in devs]
         if all(sigs):
-            return "done"
+            bumped = read_json(os.path.join(state_dir(), "results", bn, "bump.json"))
+            if isinstance(bumped, dict) and bumped.get("result") in ("opened", "reused", "already bumped"):
+                return "done"
+            return "manifests signed"
         if any(m and not s for m, s in zip(mans, sigs)):
             return "waiting for manifest signatures"
         return "verified"
@@ -958,12 +1514,33 @@ def check_webfactory(bn, dev, size, sha):
         raise Refused("webfactory zip does not match the manifest")
 
 
+def agent_fresh():
+    """Is the host agent built from this checkout's core/agent? -> "fresh" | "stale" | "unknown" (NWP-20261220-27).
+    check-agent-fresh.sh decides: exit 0 fresh, exit 1 stale. Any other exit, a timeout or a script that does not
+    start is "unknown", and "unknown" is never "fresh". Its output is discarded: it names paths, and the Desk's log
+    carries only the fixed word its callers write."""
+    argv = ["bash", os.path.join(repo(), "editions/endospore/build/check-agent-fresh.sh"), agent_path()]
+    try:
+        rc = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                            env=child_env(), timeout=10).returncode
+    except (OSError, subprocess.SubprocessError):
+        return "unknown"
+    if rc == 0:
+        return "fresh"
+    if rc == 1:
+        return "stale"
+    return "unknown"
+
+
 def check_agent(bn, dev, data, sig, version, sdir):
     """The phone's own check: `<agent> ota-release-check <manifest> <sig> <dev> <version> <ota-mandatory file>`, run
     on a private copy of exactly the bytes checked above. -> the agent's first output line."""
     agent = agent_path()
     if not (os.path.isfile(agent) and os.access(agent, os.X_OK)):
         raise Refused("agent missing")
+    fresh = agent_fresh()
+    if fresh != "fresh":
+        raise Refused("agent stale" if fresh == "stale" else "agent freshness unknown")
     man, sg = os.path.join(sdir, "manifest.json"), os.path.join(sdir, "manifest.json.sig")
     with open(man, "wb") as f:
         f.write(data)
@@ -971,7 +1548,7 @@ def check_agent(bn, dev, data, sig, version, sdir):
         f.write(sig)
     mand = os.path.join(repo(), "editions/endospore/ota-mandatory", version)
     p = subprocess.Popen([agent, "ota-release-check", man, sg, dev, version, mand], stdin=subprocess.DEVNULL,
-                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=child_env())
     try:
         out, _ = p.communicate(timeout=AGENT_TIMEOUT)
     except subprocess.TimeoutExpired:
@@ -1092,16 +1669,41 @@ def image_path_ok(dev, path):
             and "?" not in path and "#" not in path and ":" not in path)
 
 
+# NWP-20261219-04: a manifest made since then names its image on the public R2 bucket nowhere-dl, absolute:
+# https://dl.nowhere.mobile/endospore/<device>/<OTA version>/<device>-webfactory-<BN>.zip (docs/product-decisions.md,
+# 2026-11-13). The host is dl.nowhere.mobile or NOWHERE_DL_BASE's (https://<host> only, as make-web-package.sh takes
+# it); no port, userinfo, query or fragment, and the device's own prefix and file name.
+DL_HOST_DEFAULT = "dl.nowhere.mobile"
+DL_URL_RE = re.compile(r"https://([a-z0-9.-]+)/endospore/([a-z0-9]+)/[0-9]+\.[0-9]+\.[0-9]+/([a-z0-9]+)-webfactory-[0-9]{10}\.zip")
+
+
+def dl_host():
+    v = os.environ.get("NOWHERE_DL_BASE", "https://" + DL_HOST_DEFAULT)
+    return v[len("https://"):] if INSTALLER_BASE_RE.fullmatch(v) else DL_HOST_DEFAULT
+
+
+def dl_url_ok(dev, url):
+    m = DL_URL_RE.fullmatch(url) if isinstance(url, str) else None
+    return (m is not None and m.group(1) in (DL_HOST_DEFAULT, dl_host())
+            and m.group(2) == dev and m.group(3) == dev)
+
+
 def public_urls(base, dev, manifest):
-    """Pure. -> (manifest URL, .sig URL, image URL or None). `manifest` is the SIGNED manifest on disk, parsed; the
-    image URL is base + its images[0].url, and None unless that path is under /install/endospore/<dev>/ with no
-    "..", "//", "?", "#" or scheme in it."""
+    """Pure. -> (manifest URL, .sig URL, image URL or None). `manifest` is the SIGNED manifest on disk, parsed. Its
+    images[0].url is either an absolute dl URL (dl_url_ok), HEADed as it is, or a storefront path under
+    /install/endospore/<dev>/ with no "..", "//", "?", "#" or scheme in it, HEADed as base + path; else None. The
+    manifest and its .sig are always on the storefront base."""
     man = "%s/install/endospore/%s/manifest.json" % (base, dev)
     try:
         path = manifest["images"][0]["url"]
     except (KeyError, IndexError, TypeError):
         path = None
-    return man, man + ".sig", (base + path if image_path_ok(dev, path) else None)
+    img = None
+    if image_path_ok(dev, path):
+        img = base + path
+    elif dl_url_ok(dev, path):
+        img = path
+    return man, man + ".sig", img
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -1201,8 +1803,8 @@ def run_public_checks(bn, dev, base):
         c = check("c", ("signed manifest unreadable", ""))
     elif img_url is None:
         raw = signed["images"][0].get("url")
-        c = check("c", ("image URL not on the installer path", (base + raw)[:REDIRECT_URL_MAX]
-                        if isinstance(raw, str) else ""))
+        c = check("c", ("image URL not on the installer path", (raw if raw.startswith("https://") else base + raw)
+                        [:REDIRECT_URL_MAX] if isinstance(raw, str) else ""))
     else:
         _, ih, fail = public_get("HEAD", img_url, 0)
         if fail is None:
@@ -1268,9 +1870,2098 @@ def public_check(login, bn, dev):
         write_atomic(sub("results", bn, "public-%s.json" % dev), (json.dumps(res, indent=1) + "\n").encode("utf-8"))
         failed = [x["id"] for x in checks if not x["ok"]]
         log_action(login, "public", bn, dev, "fail " + ",".join(failed) if failed else "pass")
+        if all(public_passed(bn, d) for d in release_devices(rec)):
+            try:
+                pub_identity(rec, keep=True)   # step 10 reads it if releases/<BN> is gone later
+            except Refused:
+                pass
         return 200, res
     finally:
         CHILD_LOCK.release()
+
+
+# ---- source and images (§9.2 step 10, §9.5 slice 12, NWP-20261219-03) -----------------------------------------------
+#
+# Runbook §8b and §8c on the Desk. One child at a time under CHILD_LOCK (§4.2): a fetch, a DETACHED worktree of the
+# release's commit under the state dir, then the CHECKOUT's ci/publish-source.sh and ci/publish-images.sh run in it,
+# dry first, --push second. The GitHub token (§9.6 Q7 (a)) is held only in memory: it reaches the two --push children
+# as PUBLISH_TOKEN in their environment and nothing else; their output is captured in memory and the token is cut out
+# of it before it is written or shown. The worktree is removed after every run.
+
+PUB_REMOTE = "https://github.com/nowhere-mobile/endospore.git"
+PUB_REPO = "nowhere-mobile/endospore"
+PUB_TIMEOUT = 4 * 3600          # a push uploads every zip of the release
+PUB_HISTORY_PAGES = 30          # main's history, 100 commits a page; more refuses as incomplete
+TOKEN_RE = re.compile(r"[A-Za-z0-9_-]{1,255}")   # the character set publish-images.sh itself accepts
+MARKER_PATH = "core/vendor-common/etc/nowhere-ota-version"
+PUB_TOKEN_NAMES = ("PUBLISH_TOKEN", "PUBLISH_REPLACE_HISTORY")   # never inherited by any child of the Desk
+ACTIVE_PUB = None               # the release a publication session runs for; written only under CHILD_LOCK
+
+PUB_WORDS = {
+    "heading": "Source and images",
+    "dry": "Run the dry runs",
+    "push": "Push",
+    "field": "GitHub token",
+    "hidden": "The dry runs open when every check below holds.",
+    "source-only": ("This release's images dir is gone from the build host. Push publishes the source only. "
+                    "A source-only push is allowed: runbook §8b comes before §8c."),
+    "running": "The Desk is running the dry runs or the push. This page reloads every 10 seconds.",
+    "commit": "The release record does not name a full 40-character commit. Ask the maintainer to open it again.",
+    "public": "A device has no public-check pass on this Desk: %s. Run the public checks first.",
+    "canary": "No canary-pass file for %s in this checkout or in origin/main. The maintainer records the canary first.",
+    "artifact": "The signed build of %s cannot be read, and the Desk holds no earlier reading of it.",
+    "versions": "The signed builds carry different versions.",
+    "artifact-commit": "A signed build was made from %s, not from the release's commit.",
+    "fetch": "git fetch failed. Nothing was run.",
+    "worktree": "The Desk could not make a worktree at the release's commit.",
+    "head": "The worktree is not at the release's commit. Nothing was run.",
+    "marker": "The commit's OTA marker is %s, not %s, the version of the signed build. Nothing was pushed.",
+    "history": "The Desk could not read all of GitHub main's history. Try again later.",
+    "ambiguous": "GitHub main holds %d snapshots of this version and commit. Ask the maintainer.",
+    "conflict": "GitHub main holds a %s snapshot of another commit. Ask the maintainer.",
+    "newer": ("GitHub main holds %s, a newer release, and no snapshot of %s. A push now puts an older source over "
+              "a newer one. Nothing was run."),
+    "order": ("Publish the sources in version order, the oldest first: the Desk never puts an older source over a "
+              "newer one. The images of a release publish while GitHub main holds its source snapshot, at the head "
+              "or behind a newer one."),
+    "guard": "Another program of the signing user runs. End it and stop act_runner, then push again.",
+    "no dry run": "Run the dry runs first.",
+    "dry not clean": "The last dry run is not clean. Read it, fix the cause, and run it again.",
+    "stale": "The last dry run was for another commit, version, images dir or script. Run it again.",
+    "bad request": "Type the token. It holds only letters, digits, - and _.",
+    "not private": "The Desk is not on its private socket. It cannot take a token.",
+    "busy": "The Desk is busy with another task. Try again later.",
+    "cleanup": "The Desk could not remove its worktree. Ask the maintainer.",
+    "error": "The run ended without a result. Ask the maintainer.",
+}
+
+
+def pub_path(bn):
+    return sub("results", bn, "publish.json")
+
+
+def pub_out_path(bn, kind):
+    return sub("results", bn, "publish-%s.out" % kind)
+
+
+def identity_path(bn):
+    return sub("results", bn, "identity.json")
+
+
+def releases_dir(bn):
+    return os.path.join(tree(), "releases", bn)
+
+
+def public_passed(bn, dev):
+    r = read_json(os.path.join(state_dir(), "results", bn, "public-%s.json" % dev))
+    if not isinstance(r, dict) or not isinstance(r.get("checks"), list):
+        return False
+    got = {x.get("id"): x.get("ok") for x in r["checks"] if isinstance(x, dict)}
+    return all(got.get(c) is True for c in PUBLIC_IDS)
+
+
+def pub_identity(rec, keep=False):
+    """-> (version, commit, from) read from every device's SIGNED target-files zip (`from` "artifacts"), or, when the
+    release's dir is gone, from the reading the Desk kept while it was there (`from` "kept"). Raises Refused. A kept
+    reading is never used while the artifacts exist: they are read again and must agree."""
+    bn, devs = rec["bn"], release_devices(rec)
+    kept = read_json(os.path.join(state_dir(), "results", bn, "identity.json"))
+    arts, missing = [], []
+    for d in devs:
+        try:
+            arts.append(read_artifact(bn, d))
+        except (OSError, KeyError, ValueError, EOFError, RuntimeError, zipfile.BadZipFile):
+            missing.append(d)
+    if missing:
+        if (os.path.isdir(releases_dir(bn)) or not isinstance(kept, dict) or kept.get("devices") != devs
+                or kept.get("commit") != rec["commit"]):
+            raise Refused(PUB_WORDS["artifact"] % ", ".join(missing))
+        return kept["version"], kept["commit"], "kept"
+    if len(set(v for v, _ in arts)) != 1 or not SBOM_VERSION_RE.fullmatch(arts[0][0]):
+        raise Refused(PUB_WORDS["versions"])
+    for _, c in arts:
+        if c != rec["commit"]:
+            raise Refused(PUB_WORDS["artifact-commit"] % c[:12])
+    version = arts[0][0]
+    if keep:
+        write_atomic(identity_path(bn), json.dumps({"bn": bn, "devices": devs, "version": version,
+                                                    "commit": rec["commit"], "utc": utc_now()}).encode("utf-8"))
+    return version, rec["commit"], "artifacts"
+
+
+CANARY_SEEN = set()             # versions whose canary-pass file an origin/main lookup found; read when the lock is busy
+
+
+def canary_pass(version, locked=False):
+    """The canary-pass file, in the checkout or in origin/main: step 10's (pub_prereq's) stand-in for "every device's
+    OTA is published". Step 7 (the fleet OTA publish, fleet_local) does NOT use it: it reads the pass file in the
+    checkout only, where canary-guard.sh reads it, so an origin/main hit here can never open a fleet publish the script
+    then refuses. Replacing this check with every device's Desk OTA record (§9.5 rows 7 and 12) is a follow-on, named
+    in docs/backlog.md. The origin/main lookup starts git, so it
+    runs only under CHILD_LOCK (§4.2): the caller's (`locked`), or one the page takes without waiting. While another
+    child holds the lock, a page or a POST starts nothing: it reads an earlier lookup's pass, or refuses as busy."""
+    rel = "editions/endospore/canary-pass/" + version
+    if os.path.isfile(os.path.join(repo(), rel)):
+        return True
+    if not locked:
+        if not CHILD_LOCK.acquire(blocking=False):
+            if version in CANARY_SEEN:
+                return True
+            raise Refused(PUB_WORDS["busy"])
+    try:
+        seen = git_out("cat-file", "-e", "refs/remotes/origin/main:" + rel) is not None
+    finally:
+        if not locked:
+            CHILD_LOCK.release()
+    if seen:
+        CANARY_SEEN.add(version)
+    else:
+        CANARY_SEEN.discard(version)
+    return seen
+
+
+def pub_prereq(rec, keep=False, locked=False):
+    """The one predicate for step 10, used by the page and by every POST. -> (version, commit, from). Raises Refused.
+    It reads the canary-pass file, not "OTA published": the fleet publish (step 7, fleet_local) reads the same pass
+    file as step 6's gate, and replacing it here with every device's Desk OTA record (§9.5 rows 7 and 12) is a
+    follow-on, named in docs/backlog.md. It also reads the record's full commit, every device's public-check pass on
+    this Desk, and the version of the signed build, never a typed one. `locked`: the caller holds CHILD_LOCK."""
+    bn, devs = rec["bn"], release_devices(rec)
+    if not SOURCE_COMMIT_RE.fullmatch(rec.get("commit") or ""):
+        raise Refused(PUB_WORDS["commit"])
+    failed = [d for d in devs if not public_passed(bn, d)]
+    if not devs or failed:
+        raise Refused(PUB_WORDS["public"] % ", ".join(failed or ["-"]))
+    version, commit, how = pub_identity(rec, keep)
+    if not canary_pass(version, locked):
+        raise Refused(PUB_WORDS["canary"] % version)
+    return version, commit, how
+
+
+def gh_history():
+    """GitHub main of the public repo, unauthenticated: -> [(sha, first line of the message)]. Tests replace it. Raises
+    Refused when a page cannot be read or the history is longer than PUB_HISTORY_PAGES pages."""
+    out = []
+    for page_n in range(1, PUB_HISTORY_PAGES + 1):
+        url = "https://api.github.com/repos/%s/commits?sha=main&per_page=100&page=%d" % (PUB_REPO, page_n)
+        try:
+            status, _, body = fetch("GET", url, 8 << 20)
+            rows = json.loads(body.decode("utf-8")) if status == 200 else None
+        except Exception:  # noqa: BLE001 -- no answer is one fixed refusal
+            rows = None
+        if not isinstance(rows, list):
+            raise Refused(PUB_WORDS["history"])
+        for r in rows:
+            try:
+                out.append((r["sha"], r["commit"]["message"].split("\n", 1)[0]))
+            except (KeyError, TypeError, AttributeError):
+                raise Refused(PUB_WORDS["history"])
+        if len(rows) < 100:
+            return out
+    raise Refused(PUB_WORDS["history"])
+
+
+SNAP_RE = re.compile(r"Publish endospore ([0-9]+)\.([0-9]+)\.([0-9]+) \(source: nowhere-phone@[0-9a-f]{12}\)")
+
+
+def snapshot(version, commit):
+    """-> the sha of GitHub main's ONE snapshot of this version and commit, or None when main has none. gh_history() is
+    newest first, so its first row is main's head. The snapshot is looked for anywhere in main's history, so a rerun
+    after a newer release finds it, and its images then publish on it: ci/publish-images.sh (its `snapshot` mode)
+    also reads main's whole history since NWP-20261219-03, not only the head. Raises Refused:
+      "ambiguous" when main holds two snapshots of this version and commit;
+      "conflict" when main holds a snapshot of this version from another commit, with or without this commit's;
+      "newer" when main has no snapshot of this version and its head is a newer version's: a source push now would
+        put an older tree on main over a newer one. So sources publish in version order (the page says so)."""
+    want = "Publish endospore %s (source: nowhere-phone@%s)" % (version, commit[:12])
+    hist = gh_history()
+    hits, other = [], False
+    for sha, first in hist:
+        if first == want:
+            hits.append(sha)
+        elif first.startswith("Publish endospore %s (source: " % version):
+            other = True
+    if len(hits) > 1:
+        raise Refused(PUB_WORDS["ambiguous"] % len(hits))
+    if other:
+        # A snapshot of this version from another commit, beside this commit's or alone: ci/publish-images.sh counts
+        # every snapshot of the version on every page and refuses two, so the Desk refuses first, before a source
+        # push or an images run could target a commit the record does not name (RF-005).
+        raise Refused(PUB_WORDS["conflict"] % version)
+    head = SNAP_RE.fullmatch(hist[0][1]) if hist else None
+    if hits:
+        return hits[0]
+    if head and tuple(int(x) for x in head.groups()) > tuple(int(x) for x in version.split(".")):
+        raise Refused(PUB_WORDS["newer"] % ("%s.%s.%s" % head.groups(), version))
+    return None
+
+
+def pub_env(token=None):
+    """child_env() without any inherited PUBLISH_TOKEN or PUBLISH_REPLACE_HISTORY; the token only when given."""
+    env = {k: v for k, v in child_env().items() if k not in PUB_TOKEN_NAMES}
+    if token is not None:
+        env["PUBLISH_TOKEN"] = token
+    return env
+
+
+def run_pub(argv, cwd, env, secret=None):
+    """One publication child, its own process group, stdin /dev/null, stdout and stderr captured together in memory.
+    -> (rc, text). The token is cut out of the text before anything else sees it. rc -9: killed at PUB_TIMEOUT."""
+    try:
+        p = subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                             stderr=subprocess.STDOUT, start_new_session=True)
+    except OSError:
+        return 127, "the Desk could not start %s\n" % os.path.basename(argv[1] if len(argv) > 1 else argv[0])
+    try:
+        data, _ = p.communicate(timeout=PUB_TIMEOUT)
+        rc = p.returncode
+    except subprocess.TimeoutExpired:
+        stop_group(p, signal.SIGKILL)
+        data, _ = p.communicate()
+        rc = -9
+    if secret:
+        data = data.replace(secret.encode("utf-8"), b"[token]")
+    return rc, data[-(1 << 20):].decode("utf-8", "replace")
+
+
+def git_wt(wt, *args):
+    try:
+        p = subprocess.run(["git", "-C", wt] + list(args), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                           stderr=subprocess.DEVNULL, env=pub_env(), timeout=GIT_TIMEOUT)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return p.stdout.decode("utf-8", "replace") if p.returncode == 0 else None
+
+
+def check_marker(wt, version):
+    """Runbook §8b's marker check: the worktree commit's OTA marker is the signed build's version. Raises Refused."""
+    got = (git_wt(wt, "show", "HEAD:" + MARKER_PATH) or "").strip()
+    if got != version:
+        raise Refused(PUB_WORDS["marker"] % (got or "missing", version))
+
+
+def worktree_path(bn):
+    """A new, unused path under <state>/worktrees for this run's worktree."""
+    d = os.path.join(state_dir(), "worktrees")
+    os.makedirs(d, mode=0o700, exist_ok=True)
+    wt = tempfile.mkdtemp(dir=d, prefix=bn + ".")
+    os.rmdir(wt)
+    return wt
+
+
+def make_worktree(wt, commit):
+    """git fetch, then a DETACHED worktree of commit at wt, whose HEAD must be commit. Raises Refused; the caller
+    removes wt in every case."""
+    if git_out("fetch", "-q", "origin") is None:
+        raise Refused(PUB_WORDS["fetch"])
+    if git_out("worktree", "add", "-q", "--detach", wt, commit) is None:
+        raise Refused(PUB_WORDS["worktree"])
+    if (git_wt(wt, "rev-parse", "HEAD") or "").strip() != commit:
+        raise Refused(PUB_WORDS["head"])
+
+
+def drop_worktree(wt):
+    """git worktree remove --force, then prune. -> True when the worktree is gone."""
+    if wt is None:
+        return True
+    git_out("worktree", "remove", "--force", wt)
+    git_out("worktree", "prune")
+    if os.path.exists(wt):
+        shutil.rmtree(wt, ignore_errors=True)
+        git_out("worktree", "prune")
+    return not os.path.exists(wt)
+
+
+def script_ids():
+    """The sha256 of the checkout's two publication scripts and their policy files: a dry run counts only for them."""
+    out = {}
+    for rel in ("ci/publish-source.sh", "ci/publish-images.sh", "ci/publish-docs.tsv", "ci/publish-held.tsv"):
+        p = os.path.join(repo(), rel)
+        out[rel] = file_sha256(p) if os.path.isfile(p) else ""
+    return out
+
+
+def source_argv(push):
+    return ["bash", os.path.join(repo(), "ci/publish-source.sh"), "endospore"] + (["--push"] if push else [])
+
+
+def images_argv(version, bn, push):
+    return ["bash", os.path.join(repo(), "ci/publish-images.sh"), "endospore", version,
+            releases_dir(bn)] + (["--push"] if push else [])
+
+
+PUB_DOCS_RE = re.compile(r"\[publish\] docs: published [0-9]+, held back [0-9]+, unclassified ([0-9]+); links OK")
+
+
+def parse_source_dry(rc, text):
+    """Runbook §8b's dry-run reading. -> {clean, docs, scan, blocks, refusal}."""
+    lines = text.splitlines()
+    docs = [m.group(1) for m in (PUB_DOCS_RE.fullmatch(l) for l in lines) if m]
+    blocks = [l for l in lines if l.startswith("[publish] !!")]
+    aborts = [l for l in lines if l.startswith("[publish] ABORT")]
+    scan = "[publish] secret-scan: clean" in lines
+    clean = rc == 0 and docs == ["0"] and scan and not blocks and not aborts
+    refusal = ""
+    if not clean:
+        refusal = (blocks + aborts + [""])[0] or ("exit code %d" % rc if rc else "the dry run's lines are missing")
+    return {"clean": clean, "docs": docs[0] if docs else "", "scan": scan, "blocks": blocks, "refusal": refusal}
+
+
+def image_names(rec, version):
+    bn = rec["bn"]
+    zips = ["%s-%s-%s.zip" % (d, k, bn) for d in release_devices(rec) for k in ("factory", "ota_update", "webfactory")]
+    return zips, "endospore-%s-%s-SHA256SUMS.txt" % (version, bn)
+
+
+def pinned_webfactory(bn, dev):
+    """-> the webfactory sha256 the device's signed manifest pins, or None when the manifest is missing or malformed."""
+    try:
+        pin = json.loads(read_manifest(bn, dev).decode("utf-8"))["images"][0]["sha256"]
+    except (AttributeError, ValueError, KeyError, IndexError, TypeError):
+        return None
+    return pin if isinstance(pin, str) and re.fullmatch(r"[0-9a-f]{64}", pin) else None
+
+
+IMG_ASSET_RE = re.compile(r"\[images\] asset (\S+) ([0-9]+) bytes")
+IMG_ROUTE_RE = re.compile(r"\[images\] route (\S+) (github|r2 \S+)")
+IMG_SHA_RE = re.compile(r"\[images\] sha256 (\S+) ([0-9a-f]{64})")
+IMG_SUM_RE = re.compile(r"([0-9a-f]{64})  (\S+)")
+IMG_MANIFEST_RE = re.compile(r"\[images\] manifest (\S+) matched (dl|legacy)")
+IMG_READY_RE = re.compile(r"\[images\] readiness (\S+) (blocked|unverified)(:.*)?")
+
+
+def parse_images_dry(rc, text, rec, version):
+    """Runbook §8c's dry-run reading, for both shapes of ci/publish-images.sh's report. The checkpoint's (legacy):
+    `asset <name> <n> bytes` lines and the sha256sum lines. NOWHERE-2144's (revised, chosen when any route, sha256 or
+    readiness line appears): per zip an asset, a route (github, or r2 <key>) and a sha256 line, a matched manifest line
+    per webfactory, and for the checksum file an asset and a github route, no hash. Every expected name exactly once,
+    nothing else; any `readiness ... blocked` line is unclean, and so is a device whose signed manifest pins no readable
+    webfactory sha256. -> {clean, assets, refusal}."""
+    bn = rec["bn"]
+    zips, sums = image_names(rec, version)
+    lines = text.splitlines()
+    revised = any(IMG_ROUTE_RE.fullmatch(l) or IMG_SHA_RE.fullmatch(l) or IMG_READY_RE.fullmatch(l) for l in lines)
+    assets, routes, shas, mans, problems, blocked = {}, {}, {}, {}, [], []
+
+    def once(table, name, value, what):
+        if name in table:
+            problems.append("%s %s is listed twice" % (what, name))
+        table[name] = value
+
+    for l in lines:
+        m = IMG_ASSET_RE.fullmatch(l)
+        if m:
+            once(assets, m.group(1), int(m.group(2)), "asset")
+            continue
+        m = IMG_ROUTE_RE.fullmatch(l)
+        if m:
+            once(routes, m.group(1), m.group(2), "route")
+            continue
+        m = IMG_SHA_RE.fullmatch(l) or (None if revised else IMG_SUM_RE.fullmatch(l))
+        if m:
+            name, sha = (m.group(1), m.group(2)) if l.startswith("[images]") else (m.group(2), m.group(1))
+            once(shas, name, sha, "sha256 of")
+            continue
+        m = IMG_MANIFEST_RE.fullmatch(l)
+        if m:
+            once(mans, m.group(1), m.group(2), "manifest of")
+            continue
+        m = IMG_READY_RE.fullmatch(l)
+        if m and m.group(2) == "blocked":
+            blocked.append(l)
+    for name in sorted(set(assets) - set(zips) - {sums}):
+        problems.append("asset %s is not one of this release's" % name)
+    for name in zips + [sums]:
+        if name not in assets:
+            problems.append("no asset line for " + name)
+    for name in zips:
+        if name not in shas:
+            problems.append("no sha256 for " + name)
+        if revised and name not in routes:
+            problems.append("no route for " + name)
+    if revised and routes.get(sums) != "github":
+        problems.append("no github route for " + sums)
+    for d in release_devices(rec):
+        wf = "%s-webfactory-%s.zip" % (d, bn)
+        if revised and wf not in mans:
+            problems.append("no matched manifest for " + wf)
+        pin = pinned_webfactory(bn, d)
+        if pin is None:
+            problems.append("no readable signed manifest for " + wf)
+        elif wf in shas and shas[wf] != pin:
+            problems.append("%s is not the zip the signed manifest pins" % wf)
+    refusals = [l for l in lines if l.startswith("[images] ") and not (
+        IMG_ASSET_RE.fullmatch(l) or IMG_ROUTE_RE.fullmatch(l) or IMG_SHA_RE.fullmatch(l)
+        or IMG_MANIFEST_RE.fullmatch(l) or IMG_READY_RE.fullmatch(l) or l.startswith("[images] dry run: "))]
+    clean = rc == 0 and not problems and not blocked
+    refusal = ""
+    if not clean:
+        refusal = (blocked + refusals + problems + [""])[0] or "exit code %d" % rc
+    rows = [{"name": n, "bytes": assets.get(n), "sha256": shas.get(n, ""), "route": routes.get(n, "")}
+            for n in zips + [sums] if n in assets]
+    return {"clean": clean, "revised": revised, "assets": rows, "refusal": refusal}
+
+
+def load_pub(bn):
+    rec = read_json(os.path.join(state_dir(), "results", bn, "publish.json"))
+    if not isinstance(rec, dict):
+        return {}
+    for k in ("dry", "push"):
+        if isinstance(rec.get(k), dict) and rec[k].get("result") == "running" and ACTIVE_PUB != bn:
+            rec[k]["result"] = "error"
+    return rec
+
+
+def save_pub(bn, rec):
+    write_atomic(pub_path(bn), (json.dumps(rec, indent=1) + "\n").encode("utf-8"))
+
+
+def dry_ok(rec, d, version, commit, snap):
+    """Push's gate on the last dry run. -> None, or the refusal key. The source half must be clean unless GitHub main
+    already holds this release's snapshot; the images half must be clean unless the images dir is gone."""
+    if not isinstance(d, dict) or d.get("result") != "done":
+        return "no dry run"
+    if (d.get("commit"), d.get("version"), d.get("dir"), d.get("devices"), d.get("images_present"),
+            d.get("scripts")) != (commit, version, releases_dir(rec["bn"]), release_devices(rec),
+                                  os.path.isdir(releases_dir(rec["bn"])), script_ids()):
+        return "stale"
+    src = (d.get("source") or {}).get("clean") is True
+    img = (d.get("images") or {}).get("clean") is True
+    if not (src or snap) or not (img or not d.get("images_present")):
+        return "dry not clean"
+    return None
+
+
+def pub_session(login, rec, push, box, st):
+    """The thread of a dry run (push False) or a push (push True). It holds CHILD_LOCK, taken by begin_pub, and
+    releases it LAST, after the worktree is removed. `box` holds the token for a push; it is emptied at the end."""
+    global ACTIVE_PUB
+    bn = rec["bn"]
+    kind = "push" if push else "dry"
+    wt, out = None, []
+    try:
+        version, commit, how = pub_prereq(rec, keep=True, locked=True)
+        st.update({"version": version, "commit": commit, "identity": how, "dir": releases_dir(bn),
+                   "devices": release_devices(rec), "images_present": os.path.isdir(releases_dir(bn)),
+                   "scripts": script_ids()})
+        snap = snapshot(version, commit)
+        st["snapshot"] = snap or ""
+        if push:
+            why = dry_ok(rec, load_pub(bn).get("dry"), version, commit, snap)
+            if why:
+                raise Refused(PUB_WORDS[why])
+        wt = worktree_path(bn)
+        make_worktree(wt, commit)
+        check_marker(wt, version)
+        if not push:
+            rc, text = run_pub(source_argv(False), wt, dict(pub_env(), PUBLISH_VERSION=version))
+            out.append(text)
+            st["source"] = dict(parse_source_dry(rc, text), rc=rc)
+            if st["images_present"]:
+                rc, text = run_pub(images_argv(version, bn, False), wt, pub_env())
+                out.append(text)
+                st["images"] = dict(parse_images_dry(rc, text, rec, version), rc=rc)
+            st["result"] = "done"
+            return
+        g = [os.path.join(repo(), "editions/endospore/build/sitting-guard.sh"), str(os.getpid())]
+        grc, gtext = run_pub(["sh"] + g, wt, pub_env())
+        out.append(gtext)
+        if grc != 0:
+            raise Refused(PUB_WORDS["guard"], gtext)
+        if snap:
+            st["source"] = {"ok": True, "line": "source already published", "snapshot": snap}
+        else:
+            check_marker(wt, version)
+            env = dict(pub_env(box[0]), PUBLISH_VERSION=version, PUB_REMOTE=PUB_REMOTE)
+            rc, text = run_pub(source_argv(True), wt, env, box[0])
+            env = None
+            out.append(text)
+            want = "[publish] pushed endospore %s to %s (main)" % (version, PUB_REMOTE)
+            line = next((l for l in text.splitlines() if l in (want, "[publish] no change since last publish")), "")
+            st["source"] = {"ok": rc == 0 and bool(line), "line": line, "rc": rc}
+            if not st["source"]["ok"]:
+                st["result"] = "source push failed"
+                return
+        if not st["images_present"]:
+            st["images"] = {"ok": False, "line": "", "skipped": True}
+            st["result"] = "source only"
+            return
+        check_marker(wt, version)
+        rc, text = run_pub(images_argv(version, bn, True), wt, pub_env(box[0]), box[0])
+        out.append(text)
+        rx = re.compile(r"\[images\] (published|already published) endospore %s build %s: [0-9]+ assets (to|at) "
+                        r"(https://github\.com/\S+)" % (re.escape(version), bn))
+        hit = next((m for m in (rx.fullmatch(l) for l in text.splitlines()) if m), None)
+        st["images"] = {"ok": rc == 0 and hit is not None, "line": hit.group(0) if hit else "", "rc": rc,
+                        "url": hit.group(3) if hit else ""}
+        st["result"] = "published" if st["images"]["ok"] else "images push failed"
+    except Refused as r:
+        st["result"], st["refusal"] = "refused", r.reason
+        if r.detail and r.detail not in out:
+            out.append(r.detail)
+    except Exception:  # noqa: BLE001 -- recorded as one fixed result; no exception text is kept
+        st["result"] = "error"
+    finally:
+        tok = box[0] if box else None
+        box.clear()
+        try:
+            if not drop_worktree(wt):
+                st["result"], st["refusal"] = "refused", PUB_WORDS["cleanup"]
+            text = "\n".join(out)
+            if tok:
+                text = text.replace(tok, "[token]")
+            write_atomic(pub_out_path(bn, kind), text.encode("utf-8"))
+            st["ended_utc"] = utc_now()
+            whole = load_pub(bn)
+            whole[kind] = st
+            save_pub(bn, whole)
+            log_action(login, "publish-" + kind, bn, "-", st["result"])
+        finally:
+            tok = None
+            ACTIVE_PUB = None
+            CHILD_LOCK.release()
+
+
+def begin_pub(login, rec, push, token=None):
+    """POST /api/release/<BN>/publish/(dry|push). -> (status, reply). Refusals that need no child come back at once;
+    the rest is recorded by the session."""
+    global ACTIVE_PUB
+    bn = rec["bn"]
+    kind = "push" if push else "dry"
+    try:
+        version, commit, _ = pub_prereq(rec)
+        if push:
+            dry = load_pub(bn).get("dry")
+            why = dry_ok(rec, dry, version, commit, (dry or {}).get("snapshot") or None)
+            if why:
+                raise Refused(PUB_WORDS[why])   # the session checks again, against GitHub main as it is then
+    except Refused as r:
+        log_action(login, "publish-" + kind, bn, "-", "refused")
+        return 409, {"error": r.reason}
+    if not CHILD_LOCK.acquire(blocking=False):
+        log_action(login, "publish-" + kind, bn, "-", "busy")
+        return 409, {"error": "busy"}
+    try:
+        ACTIVE_PUB = bn
+        st = {"result": "running", "login": login, "started_utc": utc_now(), "ended_utc": None}
+        whole = load_pub(bn)
+        whole[kind] = st
+        save_pub(bn, whole)
+        log_action(login, "publish-" + kind, bn, "-", "started")
+        threading.Thread(target=pub_session, args=(login, rec, push, [token] if push else [], st),
+                         daemon=True).start()
+    except BaseException:
+        ACTIVE_PUB = None
+        CHILD_LOCK.release()
+        raise
+    return 202, {"result": "started"}
+
+
+def pub_open(rec):
+    """-> (version, how, None) when step 10 may run, else (None, None, the reason)."""
+    try:
+        version, _, how = pub_prereq(rec)
+    except Refused as r:
+        return None, None, r.reason
+    return version, how, None
+
+
+def pub_section(rec, private):
+    bn = rec["bn"]
+    e = html.escape
+    b = ["<h2>%s</h2>" % e(PUB_WORDS["heading"])]
+    version, how, why = pub_open(rec)
+    if why:
+        b.append("<p class=small>%s</p><p class=fail>%s</p>" % (e(PUB_WORDS["hidden"]), e(why)))
+        return "".join(b)
+    pr = load_pub(bn)
+    dry, push = pr.get("dry") or {}, pr.get("push") or {}
+    present = os.path.isdir(releases_dir(bn))
+    b.append("<p>Version %s, commit %s.</p>" % (e(version), e(rec["commit"])))
+    b.append("<p class=small>%s</p>" % e(PUB_WORDS["order"]))
+    if not present:
+        b.append("<p class=warn>%s</p>" % e(PUB_WORDS["source-only"]))
+    if ACTIVE_PUB == bn:
+        b.append("<p>%s</p>" % e(PUB_WORDS["running"]))
+    b.append("<p><button onclick=\"run('/api/release/%s/publish/dry')\">%s</button></p>" % (bn, e(PUB_WORDS["dry"])))
+    for label, st in (("Dry run", dry), ("Push", push)):
+        if not st:
+            continue
+        times = "started %s, ended %s, took %s" % (st.get("started_utc") or "-", st.get("ended_utc") or "-",
+                                                   took(st.get("started_utc"), st.get("ended_utc")) or "-")
+        b.append("<p>%s: <b>%s</b> <span class=small>%s</span></p>" % (e(label), e(str(st.get("result"))), e(times)))
+        if st.get("refusal"):
+            b.append("<p class=fail>%s</p>" % e(str(st["refusal"])))
+    src, img = dry.get("source") or {}, dry.get("images") or {}
+    if src:
+        b.append("<p>Source: %s</p>" % ("<span class=ok>clean: unclassified 0; links OK; secret-scan: clean</span>"
+                                        if src.get("clean") else "<span class=fail>%s</span>" % e(src.get("refusal", ""))))
+    if dry.get("snapshot"):
+        b.append("<p>GitHub main already holds this snapshot, %s: source already published.</p>" % e(dry["snapshot"]))
+    if img:
+        b.append("<p>Images: %s</p><table>" % ("<span class=ok>clean</span>" if img.get("clean")
+                                               else "<span class=fail>%s</span>" % e(img.get("refusal", ""))))
+        for a in img.get("assets") or []:
+            b.append("<tr><td>%s</td><td>%s bytes</td><td class=small>%s</td><td>%s</td></tr>" % (
+                e(a["name"]), e(str(a["bytes"])), e(a["sha256"]), e(a["route"])))
+        b.append("</table>")
+    for half in ("source", "images"):
+        line = (push.get(half) or {}).get("line")
+        if line:
+            b.append("<p class=ok>It worked: %s</p>" % e(line))
+    if dry or push:
+        b.append("<p><a href=\"/release/%s/details/publish-dry\">Details of the dry run</a>%s</p>" % (
+            bn, " <a href=\"/release/%s/details/publish-push\">Details of the push</a>" % bn if push else ""))
+    if private and dry_ok(rec, dry, version, rec["commit"], dry.get("snapshot") or None) is None:
+        b.append("<p><label>%s <input type=password autocomplete=off id=gt></label> "
+                 "<button onclick=\"pubpush()\">%s</button></p>" % (e(PUB_WORDS["field"]), e(PUB_WORDS["push"])))
+    return "".join(b)
+
+
+# ---- the canary's OTA (§9.2 step 5, §9.5 slice 7, NWP-20261224-15) ---------------------------------------------------
+# ---- and the fleet's (§9.2 step 7, §9.5 slice 8 part 2, NWP-20261225-23): the same argv, session and record ---------
+
+OTA_TIMEOUT = 2 * 3600          # a publish pushes the whole payload to the store; then its process group is killed
+OTA_SCRIPT = "editions/endospore/build/e4-ota-publish.sh"
+CANARY_GUARD = "editions/endospore/build/canary-guard.sh"
+CANARY_LINE_RE = re.compile(r'CANARY_DEVICES="([a-z0-9 ]*)"')
+# The marker read: the store conf is sourced by the child shell only, never opened by the Desk (§9.3, §9.6 Q5).
+OTA_READ_SH = ('. "$1" && export S3_ENDPOINT S3_REGION S3_BUCKET S3_ACCESS_KEY S3_SECRET_KEY && '
+               'exec "$2" ota-check s3')
+MARK_UPDATE_RE = re.compile(r"ota-check: UPDATE -> ([0-9]+\.[0-9]+(\.[0-9]+)?)")
+MARK_UPTODATE_RE = re.compile(r"ota-check: UPTODATE \(latest ([0-9]+\.[0-9]+(\.[0-9]+)?)\)")
+MARK_ABSENT = "ota-check: no published OS version"
+ACTIVE_OTA = None               # (BN, device) of the publish session that runs; written only under CHILD_LOCK
+DEV_PHONE = "lynx"              # runbook §5: the lynx dev phone is read over adb before lynx's fleet publish
+
+OTA_WORDS = {
+    "heading": "Publish the OTA: the canary",
+    "guard": "The Desk cannot read CANARY_DEVICES in canary-guard.sh. Nothing can be published from here.",
+    "no canary": "None of this release's devices is the canary (%s). Ask the maintainer.",
+    "two canaries": "This release holds more than one canary device (%s). Ask the maintainer.",
+    "canary": "The canary is %s, from canary-guard.sh.",
+    "verify": "The canary did not pass Verify. Run Verify first.",
+    "sig": "The canary's installer manifest has no placed .sig. Step 4 comes before step 5.",
+    "conf": "NOWHERE_OTA_STORE_CONF does not name a file. Set it in the Desk's env file and restart the Desk.",
+    "zip": "The canary's OTA zip is not on the build host: %s.",
+    "version": "The canary's signed build cannot be read, or its version is not N.N.N.",
+    "stale": "The host agent is stale, or its freshness is unknown. Rebuild it, then publish.",
+    "published": "The canary's OTA is published. The Desk never publishes it again.",
+    "button": "Publish the canary's OTA",
+    "retry": "Retry the publish",
+    "busy": "The Desk is busy with another task. Try again later.",
+    "running": "The Desk is publishing the canary's OTA. This page reloads every 10 seconds.",
+    "result running": "Running",
+    "result published": "Published",
+    "result refused": "The script refused. Nothing was published.",
+    "result failed": "The publish failed. Read Details.",
+    "result error": "The run ended without a result. Ask the maintainer.",
+    "timeout": "The publish ran past 2 hours. The Desk stopped it.",
+    "no sig line": "no signed manifest: an ordinary release",
+    "refuse notes missing": "The release has no OTA notes in the checkout. The maintainer adds them.",
+    "refuse notes invalid": "The release's OTA notes are not valid. The maintainer corrects them.",
+    "refuse notes changed": "The notes changed after this build. The image must be built again.",
+    "refuse notes chain": ("The previous version has no published notes. The maintainer publishes them first: the "
+                           "notes-only publish, docs/release-desk.md §9.2. The Desk has no --first-notes."),
+    "refuse notes store": "The store did not answer for the previous version's notes. Retry.",
+    "refuse mandatory": "This version is mandatory and its installer manifest has no .sig. Place the .sig first.",
+    "refuse signed": "The signed installer manifest does not pass the phone's own check. Ask the maintainer.",
+    "refuse image": "The version is not the version baked into the image. Ask the maintainer.",
+    "refuse later": ("The stable ring already offers a later version. A rollback needs --force, which is not on the "
+                     "Desk. Ask the maintainer."),
+    "refuse ring": "The Desk could not read the stable ring's marker. Nothing was written. Retry.",
+    "refuse agent": "The host agent is stale. Rebuild it, then retry.",
+    "refuse canary": "canary-guard.sh refused this device. Ask the maintainer.",
+    "refuse other": "The script refused. Read Details.",
+    "marker reads": "The store's marker reads %s (read %s).",
+    "marker absent": "The store holds no marker for this device (read %s).",
+    "marker unreadable": "The Desk could not read the store's marker (read %s).",
+    "marker not yet": "Read it again in a few minutes; never publish again to make it take.",
+    "marker equal": "The marker is the version of this release.",
+    "phones": "Phones see it within 15 minutes of %s.",
+    "read again": "Read the marker again",
+    "not published": "The OTA of %s is not published.",
+    # the fleet (§9.2 step 7)
+    "fleet heading": "Publish the OTA: the fleet",
+    "fleet none": "This release has no device other than the canary.",
+    "fleet waiting": ("Waiting for the canary's smoke pass: %s is not in the Desk's checkout. canary-guard.sh reads it "
+                      "there."),
+    "fleet published": "The OTA of %s is published. The Desk never publishes it again.",
+    "fleet verify": "%s did not pass Verify. Run Verify first.",
+    "fleet sig": "The installer manifest of %s has no placed .sig. Step 4 comes before step 7.",
+    "fleet zip": "The OTA zip of %s is not on the build host: %s.",
+    "fleet version": "The signed build of %s cannot be read, or it is not %s, the canary's version.",
+    "fleet ready": "%s is ready to publish.",
+    "fleet button": "Publish the OTA of %s",
+    "fleet running": "The Desk is publishing the OTA of %s. This page reloads every 10 seconds.",
+    "dev phone": ("Before lynx: read the lynx dev phone over adb (build, baked version, /data/nowhere/ota-auto), then "
+                  "adb kill-server (runbook §5)."),
+}
+
+# The first `refusing:` / `REFUSING:` line of e4-ota-publish.sh (or of a guard it runs), with its indented next lines,
+# -> its words. First match wins.
+OTA_REFUSALS = (
+    ("has no published notes", "refuse notes chain"),
+    ("no OTA notes for", "refuse notes missing"),
+    ("are not valid", "refuse notes invalid"),
+    ("baked notes", "refuse notes changed"),
+    ("notes from the store", "refuse notes store"),
+    ("but there is no signed manifest", "refuse mandatory"),
+    ("signed manifest for", "refuse signed"),
+    ("but this image bakes", "refuse image"),
+    ("target_files.zip not found", "refuse image"),
+    ("already offers", "refuse later"),
+    ("could not read the", "refuse ring"),
+    ("is STALE", "refuse agent"),
+    ("has no canary pass", "refuse canary"),
+)
+
+
+def canary_devices():
+    """The words of canary-guard.sh's `CANARY_DEVICES="..."` line, read as text: never sourced, never run. [] when the
+    script cannot be read or holds no such line, and then the step stays closed."""
+    try:
+        with open(os.path.join(repo(), CANARY_GUARD), "rb") as f:
+            text = f.read(1 << 16).decode("utf-8", "replace")
+    except OSError:
+        return []
+    for ln in text.splitlines():
+        m = CANARY_LINE_RE.fullmatch(ln.strip())
+        if m:
+            return m.group(1).split()
+    return []
+
+
+def release_canary(rec):
+    """-> the ONE release device canary-guard.sh names. Raises Refused for none or two."""
+    canaries = canary_devices()
+    if not canaries:
+        raise Refused(OTA_WORDS["guard"])
+    hits = [d for d in release_devices(rec) if d in canaries]
+    if not hits:
+        raise Refused(OTA_WORDS["no canary"] % ", ".join(canaries))
+    if hits[1:]:
+        raise Refused(OTA_WORDS["two canaries"] % ", ".join(hits))
+    return hits[0]
+
+
+def ota_path(bn, dev):
+    return sub("results", bn, "ota-%s.json" % dev)
+
+
+def ota_out_path(bn, dev):
+    return sub("results", bn, "ota-%s.out" % dev)
+
+
+def ota_zip(bn, dev):
+    return os.path.join(rel_dir(bn, dev), "%s-ota_update-%s.zip" % (dev, bn))
+
+
+def ota_conf():
+    """The path in NOWHERE_OTA_STORE_CONF, or None when it names no file. The Desk never opens it."""
+    p = os.environ.get("NOWHERE_OTA_STORE_CONF") or ""
+    return p if p and os.path.isfile(p) else None
+
+
+def load_ota(bn, dev):
+    """results/<BN>/ota-<dev>.json, or {}. A "running" record with no live session for it reads as "error"."""
+    r = read_json(os.path.join(state_dir(), "results", bn, "ota-%s.json" % dev))
+    if not isinstance(r, dict):
+        return {}
+    if r.get("result") == "running" and ACTIVE_OTA != (bn, dev):
+        r["result"] = "error"
+    return r
+
+
+def save_ota(bn, dev, st):
+    write_atomic(ota_path(bn, dev), (json.dumps(st, indent=1) + "\n").encode("utf-8"))
+
+
+def verify_passed(bn, dev):
+    vf = read_json(os.path.join(state_dir(), "results", bn, "verify.json"))
+    return isinstance(vf, dict) and isinstance(vf.get("devices"), dict) and vf["devices"].get(dev) == "pass"
+
+
+def ota_local(rec):
+    """The page's predicate for the canary's publish: no child, no lock. -> (dev, version, zip). Raises Refused."""
+    bn = rec["bn"]
+    dev = release_canary(rec)
+    if load_ota(bn, dev).get("result") == "published":
+        raise Refused(OTA_WORDS["published"])
+    if not verify_passed(bn, dev):
+        raise Refused(OTA_WORDS["verify"])
+    if not sig_placed(bn, dev):
+        raise Refused(OTA_WORDS["sig"])
+    if ota_conf() is None:
+        raise Refused(OTA_WORDS["conf"])
+    zp = ota_zip(bn, dev)
+    if not os.path.isfile(zp):
+        raise Refused(OTA_WORDS["zip"] % os.path.basename(zp))
+    try:
+        version = read_artifact(bn, dev)[0]
+    except (OSError, KeyError, ValueError, EOFError, RuntimeError, zipfile.BadZipFile):
+        version = ""
+    if not SBOM_VERSION_RE.fullmatch(version):
+        raise Refused(OTA_WORDS["version"])
+    return dev, version, zp
+
+
+def signed_version(bn, dev):
+    """The version in dev's SIGNED target-files, or "" when it cannot be read or is not N.N.N."""
+    try:
+        v = read_artifact(bn, dev)[0]
+    except (OSError, KeyError, ValueError, EOFError, RuntimeError, zipfile.BadZipFile):
+        return ""
+    return v if SBOM_VERSION_RE.fullmatch(v) else ""
+
+
+def fleet_local(rec, dev):
+    """The page's predicate for a fleet device's publish (§9.2 step 7): no child, no lock. -> (dev, version, zip).
+    Raises Refused. Step 6's gate is the canary-pass file of the canary's signed version IN THE DESK'S CHECKOUT, the
+    one canary-guard.sh (run by e4-ota-publish.sh from this checkout) reads. Never canary_pass(): its origin/main arm
+    would open a button the script then refuses. The pass file's contents stay canary-guard.sh's to judge."""
+    bn = rec["bn"]
+    canary = release_canary(rec)
+    if load_ota(bn, dev).get("result") == "published":
+        raise Refused(OTA_WORDS["fleet published"] % dev)
+    version = signed_version(bn, canary)
+    if not version:
+        raise Refused(OTA_WORDS["version"])
+    if not os.path.isfile(os.path.join(repo(), PASS_DIR + version)):
+        raise Refused(OTA_WORDS["fleet waiting"] % (PASS_DIR + version))
+    if not verify_passed(bn, dev):
+        raise Refused(OTA_WORDS["fleet verify"] % dev)
+    if not sig_placed(bn, dev):
+        raise Refused(OTA_WORDS["fleet sig"] % dev)
+    if ota_conf() is None:
+        raise Refused(OTA_WORDS["conf"])
+    zp = ota_zip(bn, dev)
+    if not os.path.isfile(zp):
+        raise Refused(OTA_WORDS["fleet zip"] % (dev, os.path.basename(zp)))
+    if signed_version(bn, dev) != version:
+        raise Refused(OTA_WORDS["fleet version"] % (dev, version))
+    return dev, version, zp
+
+
+def ota_ready(rec, dev):
+    """dev's page predicate: ota_local for the canary, fleet_local for any other release device. -> (dev, version,
+    zip). Raises Refused."""
+    return ota_local(rec) if dev == release_canary(rec) else fleet_local(rec, dev)
+
+
+def ota_prereq(rec, dev=None):
+    """The full predicate, under CHILD_LOCK only: dev's page predicate (the canary's when dev is None) and a fresh host
+    agent. -> (dev, version, zip)."""
+    dev, version, zp = ota_local(rec) if dev is None else ota_ready(rec, dev)
+    if agent_fresh() != "fresh":
+        raise Refused(OTA_WORDS["stale"])
+    return dev, version, zp
+
+
+def ota_argv(dev, zp, version, conf):
+    """e4-ota-publish.sh's fixed argv: the stable ring, no other flag, ever (§9.6 Q8)."""
+    return ["bash", os.path.join(repo(), OTA_SCRIPT), "--device", dev, zp, version, conf, agent_path()]
+
+
+def run_bounded(argv, env, timeout):
+    """One child, its own process group, stdin /dev/null, stdout and stderr together. -> (rc, text). rc -9: it ran past
+    timeout and its group was killed."""
+    try:
+        p = subprocess.Popen(argv, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                             stderr=subprocess.STDOUT, start_new_session=True)
+    except OSError:
+        return 127, "the Desk could not start %s\n" % os.path.basename(argv[1] if len(argv) > 1 else argv[0])
+    try:
+        data, _ = p.communicate(timeout=timeout)
+        rc = p.returncode
+    except subprocess.TimeoutExpired:
+        stop_group(p, signal.SIGKILL)
+        data, _ = p.communicate()
+        rc = -9
+    return rc, data[-(1 << 20):].decode("utf-8", "replace")
+
+
+def parse_ota(rc, text, dev, version, zp):
+    """e4-ota-publish.sh's output -> {result, lines, refusal, raw}. "published" only on rc 0 AND its own published
+    line for this zip, this device and this version on the stable ring."""
+    want = re.compile(r"\[e4-ota-publish\] published %s as os-%s, version %s on the 'stable' ring "
+                      r"\(ref ota/%s/version, was \S+\)" % (re.escape(os.path.basename(zp)), re.escape(dev),
+                                                            re.escape(version), re.escape(dev)))
+    lines, refused, hit, block, inblock = [], "", "", [], False
+    for ln in text.splitlines():
+        s = ln.strip()
+        # The script indents a refusal's next lines (the mandatory refusal names the missing .sig on its second line),
+        # so the words are chosen from the whole block; "raw" stays the first line.
+        if inblock and s and ln[:1] in (" ", "\t"):
+            block.append(s)
+            continue
+        inblock = False
+        if want.fullmatch(s):
+            hit = s
+        elif (s.startswith("[e4-ota-publish] device ") or s.startswith("ota-notes-put: ")
+              or s.startswith("ota-release-put: ") or s.startswith("ota-mark: ")):
+            lines.append(s)
+        elif s.startswith("[e4-ota-publish] no signed manifest at "):
+            lines.append(OTA_WORDS["no sig line"])
+        elif not refused and (s.startswith("refusing:") or s.startswith("REFUSING:")):
+            refused, block, inblock = s, [s], True
+    if hit:
+        lines.append(hit)
+    res = {"lines": lines, "rc": rc}
+    if rc == 0 and hit:
+        res["result"] = "published"
+    elif refused:
+        res["result"] = "refused"
+        res["raw"] = refused
+        whole = " ".join(block)
+        key = next((k for needle, k in OTA_REFUSALS if needle in whole), "refuse other")
+        res["refusal"] = OTA_WORDS[key]
+    else:
+        res["result"] = "failed"
+        if rc == -9:
+            res["refusal"] = OTA_WORDS["timeout"]
+    return res
+
+
+def parse_marker(rc, text):
+    """read_ring's three outcomes (e4-ota-publish.sh): a version only from rc 0 + the UPDATE line or rc 1 + the
+    UPTODATE line; absent only from rc 3 + its exact line; anything else unreadable. -> (outcome, version)."""
+    rx = {0: MARK_UPDATE_RE, 1: MARK_UPTODATE_RE}.get(rc)
+    lines = text.splitlines()
+    if rx is not None:
+        hits = [m.group(1) for m in (rx.fullmatch(l) for l in lines) if m]
+        if hits:
+            return "version", hits[-1]
+    if rc == 3 and MARK_ABSENT in lines:
+        return "absent", None
+    return "unreadable", None
+
+
+def read_marker(dev):
+    """The store's marker for dev, read under the caller's CHILD_LOCK, bounded by AGENT_TIMEOUT. -> {result, version,
+    utc}. The child's output is parsed and dropped: the record keeps only the outcome."""
+    conf = ota_conf()
+    if conf is None:
+        return {"result": "unreadable", "version": None, "utc": utc_now()}
+    env = dict(child_env(), NOWHERE_OTA_VERSION_REF="ota/%s/version" % dev)
+    rc, text = run_bounded(["bash", "-c", OTA_READ_SH, "_", conf, agent_path()], env, AGENT_TIMEOUT)
+    outcome, v = parse_marker(rc, text)
+    return {"result": outcome, "version": v, "utc": utc_now()}
+
+
+def ota_session(login, rec, dev, version, zp, st):
+    """The publish thread. It holds CHILD_LOCK, taken by begin_ota, and releases it LAST, after the record is written.
+    After a published run it reads the store's marker back, still under the lock."""
+    global ACTIVE_OTA
+    bn = rec["bn"]
+    text = ""
+    try:
+        conf = ota_conf()
+        if conf is None:
+            raise Refused(OTA_WORDS["conf"])
+        ota_env = child_env()  # OTA publish entry environment
+        rc, text = run_bounded(ota_argv(dev, zp, version, conf), ota_env, OTA_TIMEOUT)
+        st.update(parse_ota(rc, text, dev, version, zp))
+        if st["result"] == "published":
+            # The publish is saved BEFORE the marker is read: a restart or a failure during the read-back must
+            # never leave a "running" or "error" record that would offer the publish again (never republish).
+            st["published_utc"] = st["ended_utc"] = utc_now()
+            write_atomic(ota_out_path(bn, dev), text.encode("utf-8"))
+            save_ota(bn, dev, st)
+            try:
+                st["marker"] = read_marker(dev)
+            except Exception:  # noqa: BLE001 -- the marker alone reads unreadable; the publish stands
+                st["marker"] = {"result": "unreadable", "version": None, "utc": utc_now()}
+    except Refused as r:
+        st["result"], st["refusal"] = "refused", r.reason
+    except Exception:  # noqa: BLE001 -- recorded as one fixed result; no exception text is kept
+        if st.get("result") != "published":
+            st["result"] = "error"
+    finally:
+        try:
+            write_atomic(ota_out_path(bn, dev), text.encode("utf-8"))
+            st["ended_utc"] = utc_now()
+            save_ota(bn, dev, st)
+            log_action(login, "ota-publish", bn, dev, st["result"])
+        finally:
+            ACTIVE_OTA = None
+            CHILD_LOCK.release()
+
+
+def begin_ota(login, rec, dev):
+    """POST /api/release/<BN>/ota/<dev>/publish, for the canary (step 5) or a fleet device (step 7). -> (status,
+    reply). The page's checks first, then CHILD_LOCK without waiting, then the same checks and the agent's freshness
+    under the lock, then the session thread. Both run the one fixed argv: no flag, ever (§9.6 Q8)."""
+    global ACTIVE_OTA
+    bn = rec["bn"]
+    try:
+        ota_ready(rec, dev)
+    except Refused as r:
+        log_action(login, "ota-publish", bn, dev, "refused")
+        return 409, {"error": r.reason}
+    if not CHILD_LOCK.acquire(blocking=False):
+        log_action(login, "ota-publish", bn, dev, "busy")
+        return 409, {"error": "busy"}
+    try:
+        try:
+            _, version, zp = ota_prereq(rec, dev)
+        except Refused as r:
+            CHILD_LOCK.release()
+            log_action(login, "ota-publish", bn, dev, "refused")
+            return 409, {"error": r.reason}
+        ACTIVE_OTA = (bn, dev)
+        st = {"result": "running", "login": login, "device": dev, "version": version, "zip": zp,
+              "started_utc": utc_now(), "ended_utc": None}
+        save_ota(bn, dev, st)
+        log_action(login, "ota-publish", bn, dev, "started")
+        threading.Thread(target=ota_session, args=(login, rec, dev, version, zp, st), daemon=True).start()
+    except BaseException:
+        ACTIVE_OTA = None
+        CHILD_LOCK.release()
+        raise
+    return 202, {"result": "started"}
+
+
+def ota_readback(login, rec, dev):
+    """POST /api/release/<BN>/ota/<dev>/readback: the marker read again, after a published run only. Under CHILD_LOCK,
+    bounded by AGENT_TIMEOUT. -> (status, reply). It never publishes."""
+    bn = rec["bn"]
+    st = load_ota(bn, dev)
+    if st.get("result") != "published":
+        return 409, {"error": OTA_WORDS["not published"] % dev}
+    if not CHILD_LOCK.acquire(blocking=False):
+        log_action(login, "ota-readback", bn, dev, "busy")
+        return 409, {"error": "busy"}
+    try:
+        st = load_ota(bn, dev)
+        st["marker"] = read_marker(dev)
+        save_ota(bn, dev, st)
+    finally:
+        CHILD_LOCK.release()
+    log_action(login, "ota-readback", bn, dev, st["marker"]["result"])
+    return 200, {"result": st["marker"]["result"], "version": st["marker"]["version"]}
+
+
+def ota_section(rec):
+    """§9.2 steps 5 and 7, after Manifests: the canary, then the fleet. It starts no child and takes no lock: ota_local
+    and fleet_local only (the fleet's pass gate is a file test in the checkout)."""
+    e = html.escape
+    b = ["<h2>%s</h2>" % e(OTA_WORDS["heading"])]
+    try:
+        canary = release_canary(rec)
+    except Refused as r:
+        b.append("<p class=fail>%s</p>" % e(r.reason))
+        return "".join(b)
+    b.append("<p>%s</p>" % e(OTA_WORDS["canary"] % canary))
+    b.append(ota_block(rec, canary, False))
+    b.append("<h2>%s</h2>" % e(OTA_WORDS["fleet heading"]))
+    fleet = [d for d in release_devices(rec) if d != canary]
+    if not fleet:
+        b.append("<p>%s</p>" % e(OTA_WORDS["fleet none"]))
+    for d in fleet:
+        b.append("<h3>%s</h3>" % e(d))
+        b.append(ota_block(rec, d, True))
+    return "".join(b)
+
+
+def ota_block(rec, dev, fleet):
+    """One device's publish: its record, its marker read-back and its one button. `fleet`: a step 7 device, judged by
+    fleet_local; else the canary, judged by ota_local."""
+    bn = rec["bn"]
+    e = html.escape
+    b = ["<div id=\"ota-%s\">" % e(dev)]
+    st = load_ota(bn, dev)
+    res = st.get("result")
+    if ACTIVE_OTA == (bn, dev):
+        b.append("<p>%s</p>" % e(OTA_WORDS["fleet running"] % dev if fleet else OTA_WORDS["running"]))
+    if st:
+        times = "started %s, ended %s, took %s" % (st.get("started_utc") or "-", st.get("ended_utc") or "-",
+                                                   took(st.get("started_utc"), st.get("ended_utc")) or "-")
+        b.append("<p>%s %s: <b class=%s>%s</b> <span class=small>%s</span></p>" % (
+            e(str(st.get("device", dev))), e(str(st.get("version", ""))), "ok" if res == "published" else "fail",
+            e(OTA_WORDS.get("result " + str(res), str(res))), e(times)))
+        for ln in st.get("lines") or []:
+            b.append("<p class=small>%s</p>" % e(str(ln)))
+        if st.get("refusal"):
+            b.append("<p class=fail>%s</p>" % e(str(st["refusal"])))
+        if os.path.exists(os.path.join(state_dir(), "results", bn, "ota-%s.out" % dev)):
+            b.append("<p><a href=\"/release/%s/details/ota-%s\">Details</a></p>" % (bn, dev))
+    if res == "published":
+        mk = st.get("marker") or {}
+        when = str(mk.get("utc") or "-")
+        if mk.get("result") == "version":
+            b.append("<p>%s</p>" % e(OTA_WORDS["marker reads"] % (mk.get("version"), when)))
+        elif mk.get("result") == "absent":
+            b.append("<p class=fail>%s</p>" % e(OTA_WORDS["marker absent"] % when))
+        else:
+            b.append("<p class=fail>%s</p>" % e(OTA_WORDS["marker unreadable"] % when))
+        if mk.get("result") == "version" and mk.get("version") == st.get("version"):
+            b.append("<p class=ok>%s</p>" % e(OTA_WORDS["marker equal"]))
+        else:
+            b.append("<p class=warn>%s</p>" % e(OTA_WORDS["marker not yet"]))
+        b.append("<p>%s</p>" % e(OTA_WORDS["phones"] % (st.get("published_utc") or st.get("ended_utc") or "-")))
+        b.append("<p><button onclick=\"run('/api/release/%s/ota/%s/readback')\">%s</button></p>" % (
+            bn, dev, e(OTA_WORDS["read again"])))
+    elif res != "running":
+        try:
+            fleet_local(rec, dev) if fleet else ota_local(rec)
+        except Refused as r:
+            b.append("<p class=fail>%s</p>" % e(r.reason))
+        else:
+            if fleet:
+                b.append("<p>%s</p>" % e(OTA_WORDS["fleet ready"] % dev))
+            if res in ("refused", "failed", "error"):
+                label = OTA_WORDS["retry"]
+            else:
+                label = OTA_WORDS["fleet button"] % dev if fleet else OTA_WORDS["button"]
+            note = ""
+            if fleet and dev == DEV_PHONE:
+                note = " <span class=warn>%s</span>" % e(OTA_WORDS["dev phone"])
+            b.append("<p><button onclick=\"run('/api/release/%s/ota/%s/publish')\">%s</button>%s</p>" % (
+                bn, dev, e(label), note))
+    b.append("</div>")
+    return "".join(b)
+
+
+
+# ---- the canary passed (§9.2 step 6, §9.5 slice 8 part 1, NWP-20261225-22) ------------------------------------------
+#
+# The maintainer records the canary's smoke pass on the page. The Desk writes editions/endospore/canary-pass/<version>
+# in its own checkout (repo(), the linked worktree at the release's commit, §9.3 "The checkout"), the same three lines
+# the operator wrote by hand before: canary-guard.sh reads that file at the fleet publish. The file stays untracked;
+# the bump PR (§9.5 slice 13) commits it and then removes the checkout's copy. The version comes from the canary's
+# SIGNED target-files, never from the request. An existing pass is never overwritten.
+
+# ## New words (NWP-20261225-22): every word the canary-passed form adds to the page, its replies and its record.
+PASS_FORM_WORDS = {
+    "heading": "The canary passed",
+    "help": ("When the canary's smoke test passes, record it here. The Desk writes the canary-pass file for the "
+             "release's version in its checkout. canary-guard.sh reads that file when the fleet publishes."),
+    "build label": "The canary's build number",
+    "date label": "The day the smoke test passed (UTC)",
+    "button": "Record the canary's smoke pass",
+    "recording": "The Desk records the canary's smoke pass.",
+    "recorded": "The canary's smoke pass is recorded for %s:",
+    "waiting": "Waiting for the maintainer to record the canary's smoke pass.",
+    "after publish": "The form opens after the canary's OTA is published.",
+    "bad request": "Type the build number (10 digits) and the date as YYYY-MM-DD.",
+    "busy": "The Desk is busy with another task. Try again later.",
+    "not published": "The canary's OTA is not published. Step 5 comes before step 6. Nothing was written.",
+    "build": "The build number is not this release's build number. Nothing was written.",
+    "version": "The canary's signed build cannot be read, or its version is not N.N.N. Nothing was written.",
+    "published utc": "The canary's OTA record has no publish time. Nothing was written.",
+    "future": "The date is after today (UTC). Nothing was written.",
+    "before publish": "The date is before the day the canary's OTA was published (UTC). Nothing was written.",
+    "head": "The Desk's checkout is not at the release's commit. Put the checkout first. Nothing was written.",
+    "no dir": "The Desk's checkout has no editions/endospore/canary-pass directory. Nothing was written.",
+    "different": "a different pass is already recorded for %s",
+    "error": "The Desk could not write the canary-pass file. Ask the maintainer.",
+    "already recorded": "already recorded",
+    "network": "The Desk did not answer. Reload this page before you try again.",
+}
+PASS_DATE_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
+
+
+def pass_date(v):
+    """-> the datetime.date of v when v is exactly YYYY-MM-DD and a real day, else None. No other spelling."""
+    if not isinstance(v, str) or not PASS_DATE_RE.fullmatch(v):
+        return None
+    try:
+        d = datetime.date.fromisoformat(v)
+    except ValueError:
+        return None
+    return d if d.isoformat() == v else None
+
+
+def pass_bytes(canary, build, date):
+    """The three lines canary-guard.sh reads (editions/endospore/canary-pass/README)."""
+    return ("canary %s\nbuild %s\nsmoke pass %s\n" % (canary, build, date)).encode("ascii")
+
+
+def pass_record_path(bn):
+    return sub("results", bn, "canary-pass.json")
+
+
+def read_pass(path):
+    """-> the bytes of the regular file at path (never through a symlink), at most PASS_FILE_MAX + 1, or None."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None
+        return os.read(fd, PASS_FILE_MAX + 1)
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+
+
+def write_pass(path, data):
+    """Create path with data, mode 0644, only when no file is there. -> "recorded", or "already recorded" when the
+    same bytes are there. Raises Refused when anything else is there: it is never overwritten."""
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+    except FileExistsError:
+        if read_pass(path) == data:
+            return "already recorded"
+        raise Refused(PASS_FORM_WORDS["different"] % os.path.basename(path))
+    try:
+        try:
+            os.fchmod(fd, 0o644)   # a repo file the bump PR commits, whatever the Desk's umask
+            view = memoryview(data)
+            while view:
+                view = view[os.write(fd, view):]
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except BaseException:
+        os.unlink(path)   # only the file this call created: a half-written pass is never a pass
+        raise
+    return "recorded"
+
+
+def pass_step(rec, req, res):
+    """The canary pass, under CHILD_LOCK. req is the checked body {build, date}. Fills res; raises Refused."""
+    bn = rec["bn"]
+    canary = release_canary(rec)
+    res["canary"] = canary
+    st = load_ota(bn, canary)
+    if st.get("result") != "published":
+        raise Refused(PASS_FORM_WORDS["not published"])
+    if req["build"] != bn:
+        raise Refused(PASS_FORM_WORDS["build"])
+    try:
+        version = read_artifact(bn, canary)[0]
+    except (OSError, KeyError, ValueError, EOFError, RuntimeError, zipfile.BadZipFile):
+        version = ""
+    if not isinstance(version, str) or not SBOM_VERSION_RE.fullmatch(version):
+        raise Refused(PASS_FORM_WORDS["version"])
+    res["version"] = version
+    published = parse_utc(st.get("published_utc"))
+    if published is None:
+        raise Refused(PASS_FORM_WORDS["published utc"])
+    day = pass_date(req["date"])
+    if day > datetime.datetime.now(datetime.timezone.utc).date():
+        raise Refused(PASS_FORM_WORDS["future"])
+    if day < published.date():
+        raise Refused(PASS_FORM_WORDS["before publish"])
+    head = git_out("rev-parse", "HEAD")
+    if head is None or head.strip() != rec["commit"]:
+        raise Refused(PASS_FORM_WORDS["head"])
+    d = os.path.join(repo(), PASS_DIR)
+    if os.path.islink(d.rstrip("/")) or not os.path.isdir(d):
+        raise Refused(PASS_FORM_WORDS["no dir"])
+    res["result"] = write_pass(os.path.join(d, version), pass_bytes(canary, bn, req["date"]))
+
+
+def record_pass(login, rec, req):
+    """POST /api/release/<BN>/canary-pass after the gate and the body check. -> (status, reply). Holds CHILD_LOCK
+    throughout, taken without waiting: it starts git, and one child at a time runs on the Desk (§4.2). A refusal
+    writes no file: only a pass that is written, or found the same, is recorded in results/<BN>/canary-pass.json."""
+    bn = rec["bn"]
+    if not CHILD_LOCK.acquire(blocking=False):
+        log_action(login, "canary-pass", bn, "-", "busy")
+        return 409, {"error": "busy", "reason": PASS_FORM_WORDS["busy"]}
+    res = {"result": "refused", "version": "", "canary": "-"}
+    try:
+        try:
+            pass_step(rec, req, res)
+        except Refused as r:
+            res["result"], res["reason"] = "refused", r.reason
+        except OSError:
+            res["result"], res["reason"] = "refused", PASS_FORM_WORDS["error"]
+        if res["result"] != "refused":
+            write_atomic(pass_record_path(bn), (json.dumps({
+                "result": res["result"], "version": res["version"], "canary": res["canary"], "build": req["build"],
+                "date": req["date"], "utc": utc_now(), "login": login}, indent=1) + "\n").encode("utf-8"))
+        log_action(login, "canary-pass", bn, res["canary"], res["result"])
+    finally:
+        CHILD_LOCK.release()
+    if res["result"] == "refused":
+        return 409, {"result": "refused", "reason": res["reason"]}
+    return 200, {"result": res["result"], "version": res["version"]}
+
+
+def recorded_pass(bn, canary):
+    """The page's read: (version, the pass file's text) from the Desk's checkout, or None. No child, no lock."""
+    try:
+        signed = read_artifact(bn, canary)[0]
+    except (OSError, KeyError, ValueError, EOFError, RuntimeError, zipfile.BadZipFile):
+        return None
+    if not SBOM_VERSION_RE.fullmatch(signed):
+        return None
+    data = read_pass(os.path.join(repo(), PASS_DIR, signed))
+    if data is None or len(data) > PASS_FILE_MAX:
+        return None
+    return signed, data.decode("utf-8", "replace")
+
+
+def pass_section(rec, login):
+    """§9.2 step 6, after the canary's OTA. Every login sees the recorded pass, or the waiting line; the maintainer
+    sees the form once the canary's OTA record is published. It starts no child and takes no lock."""
+    bn = rec["bn"]
+    e = html.escape
+    b = ["<h2>%s</h2>" % e(PASS_FORM_WORDS["heading"])]
+    try:
+        canary = release_canary(rec)
+    except Refused as r:
+        b.append("<p class=fail>%s</p>" % e(r.reason))
+        return "".join(b)
+    got = recorded_pass(bn, canary)
+    if got is not None:
+        b.append("<p class=ok>%s</p><pre id=cp-lines>%s</pre>" % (e(PASS_FORM_WORDS["recorded"] % got[0]),
+                                                                   e(got[1])))
+        return "".join(b)
+    b.append("<p>%s</p>" % e(PASS_FORM_WORDS["waiting"]))
+    published = load_ota(bn, canary).get("result") == "published"
+    form = is_maintainer(login) and published
+    if not form:
+        if is_maintainer(login):
+            b.append("<p class=small>%s</p>" % e(PASS_FORM_WORDS["after publish"]))
+        return "".join(b)
+    b.append("<p class=small>%s</p><form id=cpf onsubmit=\"return false\"><table>"
+             "<tr><td><label for=cp-build>%s</label></td><td><input id=cp-build inputmode=numeric maxlength=10 "
+             "size=12 autocomplete=off value=\"%s\"></td></tr>"
+             "<tr><td><label for=cp-date>%s</label></td><td><input id=cp-date type=date autocomplete=off value=\"\">"
+             "</td></tr></table><button type=button onclick=\"cpass()\">%s</button></form><p id=cp-msg></p>"
+             "<script>var CP=%s;\nfunction cpass(){var b=document.querySelectorAll('#cpf button');"
+             "for(var i=0;i<b.length;i++)b[i].disabled=true;var m=document.getElementById('cp-msg');"
+             "m.textContent=CP['recording'];var q={build:document.getElementById('cp-build').value.trim(),"
+             "date:document.getElementById('cp-date').value.trim()};"
+             "fetch('/api'+location.pathname+'/canary-pass',{method:'POST',headers:{'Content-Type':"
+             "'application/json'},body:JSON.stringify(q)}).then(function(r){return r.json().then(function(j){"
+             "if(r.status==200){location.reload();return;}m.textContent=j.reason||j.error;"
+             "for(var i=0;i<b.length;i++)b[i].disabled=false;});}).catch(function(){m.textContent=CP['network'];"
+             "for(var i=0;i<b.length;i++)b[i].disabled=false;});}</script>" % (
+                 e(PASS_FORM_WORDS["help"]), e(PASS_FORM_WORDS["build label"]), bn, e(PASS_FORM_WORDS["date label"]),
+                 e(PASS_FORM_WORDS["button"]), json.dumps(PASS_FORM_WORDS).replace("<", "\\u003c")))
+    return "".join(b)
+
+# ---- the installer (§9.2 step 8, §9.5 slice 10, NWP-20261225-24) ---------------------------------------------------
+#
+# The Desk publishes each device's installer to the beta storefront box through the publish-only forced command of
+# nowhere-cloud deploy/nowhere-publish-installer-shell (§9.3 "A path to the storefront box", option (a); nowhere-cloud
+# deploy/installer-deploy.md §3c). The remote command is `publish-installer endospore <dev> <m> <s> <z|->` and stdin
+# carries the manifest, the .sig and the zip, exactly those byte counts. A dl-hosted release sends no zip (`-`).
+# The key file is NOWHERE_DESK_INSTALLER_KEY: only ssh opens it, never the Desk. `-F /dev/null` keeps a user ssh config
+# (SendEnv, another key, another host) out of the command. FORCE=1 is not on the Desk (§9.4): no argv carries it, and
+# the wrapper gives the publisher PATH and LANG only.
+
+INSTALLER_TIMEOUT = 3600        # one publish, the zip included; then the ssh child's process group is killed
+INSTALLER_CHUNK = 1 << 20       # the zip is written to ssh's stdin in reads of at most this many bytes
+INSTALLER_OUT_MAX = 1 << 20     # the last bytes of the child's output that the Desk keeps
+INSTALLER_SSH_RE = re.compile(r"root@[a-z0-9.-]+")
+INSTALLER_SAME_VERSION = "is already published with a different zip"
+ACTIVE_INSTALLER = None         # (BN, device) of the installer session that runs; written only under CHILD_LOCK
+
+INSTALLER_WORDS = {
+    "heading": "Publish the installer",
+    "no ssh": ("NOWHERE_DESK_INSTALLER_SSH is not root@<host> (the host in lowercase letters, digits, dots and "
+               "hyphens). Set it in the Desk's env file and restart the Desk. Nothing can be published from here."),
+    "no key": ("NOWHERE_DESK_INSTALLER_KEY does not name a file. Set it in the Desk's env file and restart the "
+               "Desk. Nothing can be published from here."),
+    "sig": "The installer manifest has no placed .sig. Place the .sig first.",
+    "sig unreadable": "The placed .sig cannot be read, or it is too large.",
+    "manifest": "The installer manifest cannot be read.",
+    "handout": "The installer manifest is not the one the Desk gave out for signing. Ask the maintainer.",
+    "fields": "The installer manifest's version, image size or image sha256 cannot be read.",
+    "version": "The signed build's version is not the manifest's version %s. Ask the maintainer.",
+    "canary ota": "%s is the canary. Its installer waits for its OTA, published on this Desk.",
+    "fleet": "This device waits for the canary pass of %s (canary-pass/%s).",
+    "url": "The manifest's image URL is not a dl URL or a storefront path of this device. Ask the maintainer.",
+    "pin": "The webfactory zip does not match the size and sha256 in the signed manifest.",
+    "published": "The installer is published. The Desk never publishes it again.",
+    "button": "Publish the installer",
+    "retry": "Retry the publish",
+    "running": "The Desk is publishing an installer. This page reloads every 10 seconds.",
+    "result running": "Running",
+    "result published": "Published",
+    "result refused": "The storefront refused. Nothing was published.",
+    "result failed": "The publish failed. Read Details.",
+    "result error": "The run ended without a result. Ask the maintainer.",
+    "rc 100": ("The storefront refused the command: its forced command is not installed, or it is not this "
+               "version. Ask Chester (nowhere-cloud deploy/installer-deploy.md §3c)."),
+    "rc 101": "The storefront received less or more than the Desk declared. Retry.",
+    "rc 102": "Another publish runs on the storefront. Retry later.",
+    "rc 255": "ssh could not connect to the storefront, or the storefront's host key is unknown. Ask the maintainer.",
+    "same version": ("This version is already published with a different zip. Rebuild under a new build number. "
+                     "FORCE=1 is not on the Desk."),
+    "refuse other": "publish-installer.sh refused. Read Details.",
+    "no ok line": "The run ended without the publisher's OK line. Nothing is taken as published. Read Details.",
+    "send": "The Desk could not send every byte to ssh. Retry.",
+    "timeout": "The publish ran past 1 hour. The Desk stopped it.",
+    "start": "The Desk could not start ssh.",
+}
+
+
+def installer_settings():
+    """-> (root@<host>, key path) from the Desk's env file. Raises Refused when either is missing. The key is a file
+    the Desk only names on ssh's argv: it never opens it."""
+    target = os.environ.get("NOWHERE_DESK_INSTALLER_SSH") or ""
+    if not INSTALLER_SSH_RE.fullmatch(target):
+        raise Refused(INSTALLER_WORDS["no ssh"])
+    key = os.environ.get("NOWHERE_DESK_INSTALLER_KEY") or ""
+    if not key or not os.path.isfile(key):
+        raise Refused(INSTALLER_WORDS["no key"])
+    return target, key
+
+
+def installer_path(bn, dev):
+    return sub("results", bn, "installer-%s.json" % dev)
+
+
+def installer_out_path(bn, dev):
+    return sub("results", bn, "installer-%s.out" % dev)
+
+
+def load_installer(bn, dev):
+    """results/<BN>/installer-<dev>.json, or {}. A "running" record with no live session for it reads as "error"."""
+    r = read_json(os.path.join(state_dir(), "results", bn, "installer-%s.json" % dev))
+    if not isinstance(r, dict):
+        return {}
+    if r.get("result") == "running" and ACTIVE_INSTALLER != (bn, dev):
+        r["result"] = "error"
+    return r
+
+
+def save_installer(bn, dev, st):
+    write_atomic(installer_path(bn, dev), (json.dumps(st, indent=1) + "\n").encode("utf-8"))
+
+
+def installer_check(rec, dev, locked=False, quick=False):
+    """The checks of §9.4 checks 4 and 5 before an installer leaves the Desk. -> (version, manifest bytes, .sig bytes,
+    zip path or None for a dl release). Raises Refused. `locked`: the caller holds CHILD_LOCK (canary_pass then runs
+    its git lookup without taking it). `quick`: the page's view, which compares the zip's size and skips its sha256;
+    every POST runs the full check."""
+    bn = rec["bn"]
+    if not sig_placed(bn, dev):
+        raise Refused(INSTALLER_WORDS["sig"])
+    sig = read_bytes(sig_path(bn, dev), SIG_MAX)
+    if not sig or len(sig) > SIG_MAX:
+        raise Refused(INSTALLER_WORDS["sig unreadable"])
+    data = read_manifest(bn, dev)
+    if data is None:
+        raise Refused(INSTALLER_WORDS["manifest"])
+    try:
+        check_handout(bn, dev, data)
+        version, size, sha = manifest_fields(data)
+    except Refused as r:
+        raise Refused(INSTALLER_WORDS["fields" if r.reason == "manifest fields unreadable" else "handout"])
+    try:
+        built = read_artifact(bn, dev)[0]
+    except (OSError, KeyError, ValueError, EOFError, RuntimeError, zipfile.BadZipFile):
+        built = ""
+    if built != version:
+        raise Refused(INSTALLER_WORDS["version"] % version)
+    canary = release_canary(rec)
+    if dev == canary:
+        if load_ota(bn, dev).get("result") != "published":
+            raise Refused(INSTALLER_WORDS["canary ota"] % dev)
+    elif not canary_pass(version, locked):
+        raise Refused(INSTALLER_WORDS["fleet"] % (version, version))
+    url = json.loads(data.decode("utf-8"))["images"][0].get("url")
+    if dl_url_ok(dev, url):
+        zp = None
+    elif image_path_ok(dev, url):
+        zp = webfactory_path(bn, dev)
+    else:
+        raise Refused(INSTALLER_WORDS["url"])
+    if zp is not None and size < 1:
+        raise Refused(INSTALLER_WORDS["pin"])
+    try:
+        if quick:
+            if os.stat(webfactory_path(bn, dev)).st_size != size:
+                raise Refused("")
+        else:
+            check_webfactory(bn, dev, size, sha)
+    except (Refused, OSError):
+        raise Refused(INSTALLER_WORDS["pin"])
+    if load_installer(bn, dev).get("result") == "published":
+        raise Refused(INSTALLER_WORDS["published"])
+    return version, data, sig, zp
+
+
+def installer_local(rec, dev):
+    """The full predicate without the lock (its canary-pass lookup takes CHILD_LOCK without waiting, or reads an earlier
+    lookup). -> (version, manifest bytes, .sig bytes, zip path or None). Raises Refused."""
+    return installer_check(rec, dev)
+
+
+def installer_argv(target, key, dev, m, s, z):
+    """The one ssh command line. z is the zip's byte count, or None for a dl release (`-`)."""
+    return ["ssh", "-F", "/dev/null", "-i", key, "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes",
+            "-o", "StrictHostKeyChecking=yes", "-o", "ConnectTimeout=30", "-T", target,
+            "publish-installer endospore %s %d %d %s" % (dev, m, s, "-" if z is None else "%d" % z)]
+
+
+def fd_sha256(fd):
+    h = hashlib.sha256()
+    while True:
+        b = os.read(fd, INSTALLER_CHUNK)
+        if not b:
+            return h.hexdigest()
+        h.update(b)
+
+
+def write_all(fd, data):
+    view = memoryview(data)
+    while view:
+        view = view[os.write(fd, view):]
+
+
+def run_installer(argv, env, parts, zfd, zsize, timeout):
+    """ssh in its own process group. A writer thread sends the parts, then zsize bytes of zfd in INSTALLER_CHUNK reads,
+    then closes stdin; this thread reads stdout and stderr together, so a full pipe on either side never deadlocks.
+    -> (rc, text, send error). rc -9: it ran past timeout and its group was killed."""
+    try:
+        p = subprocess.Popen(argv, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                             stderr=subprocess.STDOUT, start_new_session=True)
+    except OSError:
+        return 127, "", INSTALLER_WORDS["start"]
+    err = []
+
+    def writer():
+        out = p.stdin.fileno()
+        try:
+            for b in parts:
+                write_all(out, b)
+            left = zsize if zfd is not None else 0
+            while left > 0:
+                b = os.read(zfd, min(INSTALLER_CHUNK, left))
+                if not b:
+                    err.append("short")
+                    break
+                write_all(out, b)
+                left -= len(b)
+        except OSError:
+            err.append("pipe")
+        finally:
+            try:
+                p.stdin.close()
+            except OSError:
+                pass
+
+    w = threading.Thread(target=writer, daemon=True)
+    w.start()
+    buf = bytearray()
+    rfd = p.stdout.fileno()
+    deadline = time.monotonic() + timeout
+    killed = False
+    try:
+        while True:
+            left = deadline - time.monotonic()
+            if left <= 0 and not killed:
+                stop_group(p, signal.SIGKILL)
+                killed, deadline = True, time.monotonic() + 30
+                continue
+            if left <= 0:
+                break   # killed and still no EOF after 30 s: the output stops here
+            if not select.select([rfd], [], [], min(left, 1.0))[0]:
+                continue
+            b = os.read(rfd, 65536)
+            if not b:
+                break
+            buf += b
+            if len(buf) > INSTALLER_OUT_MAX:
+                del buf[:len(buf) - INSTALLER_OUT_MAX]
+    finally:
+        try:
+            p.wait(timeout=max(deadline - time.monotonic(), 0.1))
+        except subprocess.TimeoutExpired:
+            stop_group(p, signal.SIGKILL)
+            killed = True
+            p.wait()
+        p.stdout.close()
+        w.join(30)
+    if w.is_alive() and not err:
+        err.append("writer")
+    return (-9 if killed else p.returncode), buf.decode("utf-8", "replace"), (INSTALLER_WORDS["send"] if err else None)
+
+
+def parse_installer(rc, text, dev, bn, send_err=None):
+    """The forced command's output -> {result, lines, refusal, raw, rc}. "published" only on rc 0 AND the publisher's
+    exact OK line for this device and this build, and every byte sent."""
+    ok = "publish: OK -- endospore/%s build %s is live and verified at the origin" % (dev, bn)
+    lines, first, hit = [], "", False
+    for ln in text.splitlines():
+        s = ln.rstrip()
+        if s.startswith("publish: "):
+            lines.append(s)
+            first = first or s
+            hit = hit or s == ok
+        elif s.startswith("  image ") or s.startswith("  served "):
+            lines.append(s)
+    res = {"lines": lines, "rc": rc}
+    if rc == 0 and hit and send_err is None:
+        res["result"] = "published"
+        return res
+    if rc in (100, 101, 102, 255):
+        res["result"] = "refused" if rc in (100, 102) else "failed"
+        res["refusal"] = INSTALLER_WORDS["rc %d" % rc]
+    elif INSTALLER_SAME_VERSION in text:
+        res["result"], res["refusal"] = "refused", INSTALLER_WORDS["same version"]
+    elif rc == -9:
+        res["result"], res["refusal"] = "failed", INSTALLER_WORDS["timeout"]
+    elif send_err is not None:
+        res["result"], res["refusal"] = "failed", send_err
+    elif rc != 0 and first:
+        res["result"], res["refusal"] = "refused", INSTALLER_WORDS["refuse other"]
+    elif rc == 0:
+        res["result"], res["refusal"] = "failed", INSTALLER_WORDS["no ok line"]
+    else:
+        res["result"] = "failed"
+    if first and res["result"] != "published":
+        res["raw"] = first
+    return res
+
+
+def installer_session(login, rec, dev, target, key, data, sig, zp, st):
+    """The publish thread. It holds CHILD_LOCK, taken by begin_installer, and releases it LAST, after the record is
+    written. The zip is opened ONCE: its fstat size and its sha256 are checked on that fd, which is then rewound and
+    sent, so the bytes sent are the bytes checked."""
+    global ACTIVE_INSTALLER
+    bn = rec["bn"]
+    text, zfd = "", None
+    try:
+        _, size, sha = manifest_fields(data)
+        if zp is not None:
+            zfd = os.open(zp, os.O_RDONLY)
+            if os.fstat(zfd).st_size != size or fd_sha256(zfd) != sha:
+                raise Refused(INSTALLER_WORDS["pin"])
+            os.lseek(zfd, 0, os.SEEK_SET)
+        argv = installer_argv(target, key, dev, len(data), len(sig), size if zp is not None else None)
+        rc, text, send_err = run_installer(argv, child_env(), (data, sig), zfd, size, INSTALLER_TIMEOUT)
+        st.update(parse_installer(rc, text, dev, bn, send_err))
+        if st["result"] == "published":
+            st["published_utc"] = utc_now()
+    except Refused as r:
+        st["result"], st["refusal"] = "refused", r.reason
+    except Exception:  # noqa: BLE001 -- recorded as one fixed result; no exception text is kept
+        st["result"] = "error"
+    finally:
+        try:
+            if zfd is not None:
+                os.close(zfd)
+            write_atomic(installer_out_path(bn, dev), text.encode("utf-8"))
+            st["ended_utc"] = utc_now()
+            save_installer(bn, dev, st)
+            log_action(login, "installer-publish", bn, dev, st["result"])
+        finally:
+            ACTIVE_INSTALLER = None
+            CHILD_LOCK.release()
+
+
+def begin_installer(login, rec, dev):
+    """POST /api/release/<BN>/installer/<dev>/publish. -> (status, reply). The settings and the checks, then CHILD_LOCK
+    without waiting, then every check again under the lock, then the session thread."""
+    global ACTIVE_INSTALLER
+    bn = rec["bn"]
+    try:
+        installer_settings()
+        installer_local(rec, dev)
+    except Refused as r:
+        log_action(login, "installer-publish", bn, dev, "refused")
+        return 409, {"error": r.reason}
+    if not CHILD_LOCK.acquire(blocking=False):
+        log_action(login, "installer-publish", bn, dev, "busy")
+        return 409, {"error": "busy"}
+    try:
+        try:
+            target, key = installer_settings()
+            version, data, sig, zp = installer_check(rec, dev, locked=True)
+        except Refused as r:
+            CHILD_LOCK.release()
+            log_action(login, "installer-publish", bn, dev, "refused")
+            return 409, {"error": r.reason}
+        ACTIVE_INSTALLER = (bn, dev)
+        st = {"result": "running", "login": login, "device": dev, "version": version,
+              "hosted": "storefront" if zp is not None else "dl", "started_utc": utc_now(), "ended_utc": None}
+        save_installer(bn, dev, st)
+        log_action(login, "installer-publish", bn, dev, "started")
+        threading.Thread(target=installer_session, args=(login, rec, dev, target, key, data, sig, zp, st),
+                         daemon=True).start()
+    except BaseException:
+        ACTIVE_INSTALLER = None
+        CHILD_LOCK.release()
+        raise
+    return 202, {"result": "started"}
+
+
+def installer_section(rec):
+    """§9.2 step 8, after the OTA sections and before Public checks: per device its state, the gate it waits on, and
+    its button. It starts no child: installer_check(quick=True) only."""
+    bn = rec["bn"]
+    e = html.escape
+    b = ["<h2>%s</h2>" % e(INSTALLER_WORDS["heading"])]
+    try:
+        installer_settings()
+    except Refused as r:
+        b.append("<p class=fail>%s</p>" % e(r.reason))
+        return "".join(b)
+    if (ACTIVE_INSTALLER or ("",))[0] == bn:
+        b.append("<p>%s</p>" % e(INSTALLER_WORDS["running"]))
+    b.append("<table>")
+    for dev in release_devices(rec):
+        st = load_installer(bn, dev)
+        res = st.get("result")
+        cell = []
+        if st:
+            times = "started %s, ended %s, took %s" % (st.get("started_utc") or "-", st.get("ended_utc") or "-",
+                                                       took(st.get("started_utc"), st.get("ended_utc")) or "-")
+            cell.append("<b class=%s>%s</b> <span class=small>%s</span>" % (
+                "ok" if res == "published" else "fail", e(INSTALLER_WORDS.get("result " + str(res), str(res))),
+                e(times)))
+            for ln in st.get("lines") or []:
+                cell.append("<div class=small>%s</div>" % e(str(ln)))
+            if st.get("refusal"):
+                cell.append("<div class=fail>%s</div>" % e(str(st["refusal"])))
+            if os.path.exists(os.path.join(state_dir(), "results", bn, "installer-%s.out" % dev)):
+                cell.append("<div><a href=\"/release/%s/details/installer-%s\">Details</a></div>" % (bn, dev))
+        if res not in ("published", "running"):
+            try:
+                installer_check(rec, dev, quick=True)
+                label = INSTALLER_WORDS["retry"] if res in ("refused", "failed", "error") else INSTALLER_WORDS["button"]
+                cell.append("<button onclick=\"run('/api/release/%s/installer/%s/publish')\">%s</button>" % (
+                    bn, dev, e(label)))
+            except Refused as r:
+                cell.append("<div class=small>%s</div>" % e(r.reason))
+        b.append("<tr><td>%s</td><td>%s</td></tr>" % (e(dev), "".join(cell)))
+    b.append("</table>")
+    return "".join(b)
+
+
+# ---- the marker bump PR (§9.2 step 11, §9.5 slice 13, NWP-20261224-16) ----------------------------------------------
+#
+# Runbook §8: right after a release, a PR raises MARKER_PATH to the next version and commits the release's
+# canary-pass file. The maintainer types the work ID (§9.6 Q10); the Desk opens the PR through the Gitea API with the
+# bot account's token from its env file (§9.3 "A Gitea token, for step 11", option (b): write to nowhere-phone only,
+# no merge to main). The Desk writes the branch with ONE contents-API commit and never runs `git push`: a push would put
+# the token on a child's argv or in its environment. child_env() strips GITEA_TOKEN_NAME, and only gitea_call() reads
+# it. A branch that exists is reused only when it holds exactly the two files; it is never forced.
+
+GITEA_TOKEN_NAME = "NOWHERE_DESK_GITEA_TOKEN"
+GITEA_API_RE = re.compile(r"(https://[a-z0-9.-]+(:[0-9]{1,5})?|http://127\.0\.0\.1:[0-9]{1,5})(/[A-Za-z0-9._~-]+)*"
+                          r"/api/v1")   # http only for 127.0.0.1, which the tests use
+GITEA_REPO_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,99}/[A-Za-z0-9_][A-Za-z0-9_.-]{0,99}")
+GITEA_PATH_RE = re.compile(r"/[A-Za-z0-9._~/-]*(\?[A-Za-z0-9._~=&-]*)?")
+GITEA_TIMEOUT = 30
+GITEA_MAX = 4 << 20             # bytes of one API answer; a longer one reads as no answer
+GITEA_PR_PAGES = 10             # open PRs, 50 a page
+WORK_ID_RE = re.compile(r"NWP-[0-9]{8}-[0-9]{2}")
+PASS_DIR = "editions/endospore/canary-pass/"
+PASS_FILE_MAX = 4096
+
+# ## New words (NWP-20261224-16): every word the bump PR adds to the page, its replies, its record and its PR.
+BUMP_WORDS = {
+    "heading": "The marker bump PR",
+    "field": "Work ID",
+    "open": "Open the bump PR",
+    "hidden": "The bump PR opens when the checks of the source and images step hold.",
+    "maintainer only": "Only the maintainer opens the bump PR.",
+    "bad request": "Type the work ID, for example NWP-20261224-16.",
+    "settings": ("The Gitea settings in the Desk's env file are missing or wrong: NOWHERE_DESK_GITEA_API, "
+                 "NOWHERE_DESK_GITEA_REPO and NOWHERE_DESK_GITEA_TOKEN. Ask the maintainer."),
+    "fetch": "git fetch failed. Nothing was written.",
+    "marker": "The OTA marker on origin/main cannot be read. Nothing was written.",
+    "already bumped": "already bumped: %s",
+    "lower": ("The OTA marker on origin/main is %s, lower than %s, the version of the signed build. "
+              "Nothing was written."),
+    "pass": "The canary-pass file for %s cannot be read. Nothing was written.",
+    "other content": "a branch of that name holds other content",
+    "api": "The Gitea API did not give the expected answer. Try again later.",
+    "error": "The bump ended without a result. Ask the maintainer.",
+    "opened": "The bump PR is open:",
+    "reused": "The bump PR was already open:",
+    "no link": "The PR exists, but its address is not on the Gitea host. Look for the branch on Gitea.",
+    "pass removed": "The Desk removed the untracked canary-pass file from the checkout.",
+    "pass kept": "The canary-pass file is tracked in the checkout. The Desk did not touch it.",
+    "step 10": "Step 10, beside this PR (runbook §8b and §8c):",
+    "it worked": "It worked: %s",
+    "not run": "Not run yet: %s",
+    "source": "the source push (runbook §8b)",
+    "images": "the images push (runbook §8c)",
+    "canary": "The canary pass, %s:",
+    "opened by": "The Release Desk opened this PR for release %s.",
+    "worklog": "The worklog row is the assistant's (docs/release-desk.md §9.6 Q10).",
+    "why api": ("The Desk made this branch through the Gitea contents API, not with a git push. "
+                "A git push gives the bot's token to a child process, on its argv or in its environment. "
+                "Through the API, only the Desk itself holds the token."),
+}
+
+
+def gitea_settings():
+    """-> (API base, owner/name) when all three settings are present and well formed, else None. The token is checked
+    for shape only: it is never returned, and only gitea_call() reads it."""
+    api = os.environ.get("NOWHERE_DESK_GITEA_API") or ""
+    name = os.environ.get("NOWHERE_DESK_GITEA_REPO") or ""
+    if (GITEA_API_RE.fullmatch(api) is None or GITEA_REPO_RE.fullmatch(name) is None
+            or TOKEN_RE.fullmatch(os.environ.get(GITEA_TOKEN_NAME) or "") is None):
+        return None
+    return api, name
+
+
+def gitea_call(method, path, body):
+    """One call to the Gitea API at NOWHERE_DESK_GITEA_API; tests replace it. path is relative to the API base.
+    -> (status, the answer's JSON or None). Header `Authorization: token <t>`, no proxy, no redirect followed (a 3xx
+    comes back as its status), at most GITEA_TIMEOUT seconds and GITEA_MAX bytes. Raises Refused with fixed words when
+    there is no answer: never the exception's text or the answer's body."""
+    cfg = gitea_settings()
+    if cfg is None or GITEA_PATH_RE.fullmatch(path) is None or ".." in path:
+        raise Refused(BUMP_WORDS["settings"])
+    data = None if body is None else json.dumps(body).encode("utf-8")
+    req = urllib.request.Request(cfg[0] + path, data=data, method=method, headers={
+        "User-Agent": "nowhere-release-desk", "Accept": "application/json",
+        "Authorization": "token " + os.environ.get(GITEA_TOKEN_NAME, "")})
+    if data is not None:
+        req.add_header("Content-Type", "application/json")
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+    status, raw = None, b""
+    try:
+        try:
+            r = opener.open(req, timeout=GITEA_TIMEOUT)
+        except urllib.error.HTTPError as ex:
+            r = ex
+        try:
+            status = r.code
+            raw = (r.read(GITEA_MAX + 1) or b"") if r.fp is not None else b""
+        finally:
+            r.close()
+    except Exception:  # noqa: BLE001 -- no answer is one fixed refusal; no exception text is kept
+        status = None
+    finally:
+        req = None   # the Request holds the token header
+    if status is None or len(raw) > GITEA_MAX:
+        raise Refused(BUMP_WORDS["api"])
+    try:
+        return status, (json.loads(raw.decode("utf-8")) if raw else None)
+    except (ValueError, UnicodeDecodeError):
+        return status, None
+
+
+def bump_path(bn):
+    return sub("results", bn, "bump.json")
+
+
+def vtuple(v):
+    return tuple(int(x) for x in v.split("."))
+
+
+def pr_url_ok(url, api):
+    """True when url is an http(s) address on the API base's own origin (scheme, host and port), with no user part."""
+    if not isinstance(url, str) or len(url) > 512 or re.search(r"[\x00-\x20\x7f\"'<>\\]", url):
+        return False
+    try:
+        a, u = urlsplit(api), urlsplit(url)
+        return ((u.scheme, u.hostname, u.port) == (a.scheme, a.hostname, a.port) and u.username is None
+                and u.password is None)
+    except ValueError:
+        return False
+
+
+def branch_file(name, branch, path):
+    """-> the bytes of path on branch, or None when the branch has no such file. Raises Refused."""
+    st, obj = gitea_call("GET", "/repos/%s/contents/%s?ref=%s" % (name, path, branch), None)
+    if st == 404:
+        return None
+    try:
+        if st == 200 and obj.get("encoding") == "base64":
+            return base64.b64decode(obj["content"])
+    except (AttributeError, KeyError, TypeError, ValueError):
+        pass
+    raise Refused(BUMP_WORDS["api"])
+
+
+def branch_holds(name, branch, files):
+    """-> True when the branch exists and holds exactly these bytes at these paths, False when it does not exist.
+    Raises Refused when it exists with other content (it is never forced) or when the API does not answer."""
+    st, _ = gitea_call("GET", "/repos/%s/branches/%s" % (name, branch), None)
+    if st == 404:
+        return False
+    if st != 200:
+        raise Refused(BUMP_WORDS["api"])
+    for path, data in files.items():
+        if branch_file(name, branch, path) != data:
+            raise Refused(BUMP_WORDS["other content"])
+    return True
+
+
+def find_pr(name, branch):
+    """-> the open PR whose head is branch and whose base is main, or None. Raises Refused."""
+    for page_n in range(1, GITEA_PR_PAGES + 1):
+        st, rows = gitea_call("GET", "/repos/%s/pulls?state=open&limit=50&page=%d" % (name, page_n), None)
+        if st != 200 or not isinstance(rows, list):
+            raise Refused(BUMP_WORDS["api"])
+        for p in rows:
+            try:
+                if p["head"]["ref"] == branch and p["base"]["ref"] == "main":
+                    return p
+            except (KeyError, TypeError):
+                raise Refused(BUMP_WORDS["api"])
+        if len(rows) < 50:
+            return None
+    raise Refused(BUMP_WORDS["api"])
+
+
+def bump_body(bn, version, pass_rel, pass_bytes):
+    """Runbook §8's description: step 10's It-worked lines (or which half has not run), the pass file's lines, why the
+    branch came through the contents API and not a git push, and Q10's sentence. Only a push half that succeeded
+    counts; a dry run never does."""
+    push = load_pub(bn).get("push") or {}
+    out = [BUMP_WORDS["opened by"] % bn, "", BUMP_WORDS["step 10"], ""]
+    for half in ("source", "images"):
+        h = push.get(half) if isinstance(push.get(half), dict) else {}
+        line = h.get("line") if h.get("ok") is True and isinstance(h.get("line"), str) else ""
+        out.append("- " + (BUMP_WORDS["it worked"] % line if line else BUMP_WORDS["not run"] % BUMP_WORDS[half]))
+    out += ["", BUMP_WORDS["canary"] % ("`%s`" % pass_rel), ""]
+    out += ["    " + l for l in pass_bytes.decode("utf-8", "replace").splitlines()]
+    out += ["", BUMP_WORDS["why api"], "", BUMP_WORDS["worklog"]]
+    return "\n".join(out) + "\n"
+
+
+def tracked_rc(rel):
+    """`git ls-files --error-unmatch` of rel in the checkout: 0 tracked, 1 untracked, anything else (or None)
+    unknown."""
+    try:
+        p = subprocess.run(["git", "-C", repo(), "ls-files", "--error-unmatch", "--", rel], stdin=subprocess.DEVNULL,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=child_env(), timeout=GIT_TIMEOUT)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return p.returncode
+
+
+def drop_pass(rel):
+    """After the PR exists: remove the checkout's pass file only when git says it is untracked. -> "removed", "kept"
+    or "" (no file). A tracked file, or an unknown answer, keeps it."""
+    p = os.path.join(repo(), rel)
+    if not os.path.isfile(p):
+        return ""
+    rc = tracked_rc(rel)
+    if rc == 1:
+        os.unlink(p)
+        return "removed"
+    return "kept"
+
+
+def bump_step(rec, work_id, res):
+    """The bump, under CHILD_LOCK. Fills res; raises Refused."""
+    bn = rec["bn"]
+    version, _, _ = pub_prereq(rec, locked=True)
+    cfg = gitea_settings()
+    if cfg is None:
+        raise Refused(BUMP_WORDS["settings"])
+    api, name = cfg
+    if git_out("fetch", "-q", "origin") is None:
+        raise Refused(BUMP_WORDS["fetch"])
+    main = "refs/remotes/origin/main:"
+    marker = (git_out("show", main + MARKER_PATH) or "").strip()
+    blob = (git_out("rev-parse", main + MARKER_PATH) or "").strip()
+    if not SBOM_VERSION_RE.fullmatch(marker) or not re.fullmatch(r"[0-9a-f]{40}([0-9a-f]{24})?", blob):
+        raise Refused(BUMP_WORDS["marker"])
+    have, want = vtuple(marker), vtuple(version)
+    if have > want:
+        res["result"], res["reason"] = "already bumped", BUMP_WORDS["already bumped"] % marker
+        return
+    if have < want:
+        raise Refused(BUMP_WORDS["lower"] % (marker, version))
+    nxt = "%d.%d.%d" % (want[0], want[1], want[2] + 1)
+    branch = "%s-ota-marker-%s" % (work_id.lower(), nxt)
+    subject = "%s: bump the OTA marker to %s after %s" % (work_id, nxt, version)
+    res.update(branch=branch, next=nxt)
+    rel = PASS_DIR + version
+    on_main = git_out("show", main + rel)
+    if on_main is not None:
+        pass_bytes = on_main.encode("utf-8")
+    else:
+        try:
+            with open(os.path.join(repo(), rel), "rb") as f:
+                pass_bytes = f.read(PASS_FILE_MAX + 1)
+        except OSError:
+            pass_bytes = b""
+    if not pass_bytes or len(pass_bytes) > PASS_FILE_MAX:
+        raise Refused(BUMP_WORDS["pass"] % version)
+    files = {MARKER_PATH: (nxt + "\n").encode("utf-8"), rel: pass_bytes}
+    if not branch_holds(name, branch, files):
+        ops = [{"operation": "update", "path": MARKER_PATH, "sha": blob,
+                "content": base64.b64encode(files[MARKER_PATH]).decode("ascii")}]
+        if on_main is None:
+            ops.append({"operation": "create", "path": rel, "content": base64.b64encode(pass_bytes).decode("ascii")})
+        st, _ = gitea_call("POST", "/repos/%s/contents" % name,
+                           {"branch": "main", "new_branch": branch, "message": subject, "files": ops})
+        if st != 201 and not branch_holds(name, branch, files):   # another call made it first: judge its content
+            raise Refused(BUMP_WORDS["api"])
+    pr = find_pr(name, branch)
+    res["result"] = "reused" if pr is not None else "opened"
+    if pr is None:
+        st, pr = gitea_call("POST", "/repos/%s/pulls" % name, {"base": "main", "head": branch, "title": subject,
+                                                               "body": bump_body(bn, version, rel, pass_bytes)})
+        if st != 201 or not isinstance(pr, dict):
+            pr = find_pr(name, branch)   # another call opened it first
+            res["result"] = "reused"
+            if pr is None:
+                raise Refused(BUMP_WORDS["api"])
+    url = pr.get("html_url") if isinstance(pr, dict) else None
+    res["url"] = url if pr_url_ok(url, api) else ""
+    res["pass"] = drop_pass(rel)
+
+
+def open_bump_pr(login, rec, work_id):
+    """POST /api/release/<BN>/bump after the gate and the body check. -> (status, reply). Holds CHILD_LOCK throughout:
+    it starts git, and one child at a time runs on the Desk (§4.2)."""
+    bn = rec["bn"]
+    if not CHILD_LOCK.acquire(blocking=False):
+        log_action(login, "bump", bn, "-", "busy")
+        return 409, {"error": "busy"}
+    res = {"result": "refused", "branch": "", "next": "", "url": "", "utc": "", "login": login}
+    try:
+        try:
+            bump_step(rec, work_id, res)
+        except Refused as r:
+            res["result"], res["reason"] = "refused", r.reason
+        except Exception:  # noqa: BLE001 -- recorded as one fixed result; no exception text is kept
+            res["result"], res["reason"] = "refused", BUMP_WORDS["error"]
+        res["utc"] = utc_now()
+        write_atomic(bump_path(bn), (json.dumps(res, indent=1) + "\n").encode("utf-8"))
+        log_action(login, "bump", bn, "-", res["result"])
+    finally:
+        CHILD_LOCK.release()
+    reply = {k: res[k] for k in ("result", "branch", "next", "url", "reason") if res.get(k)}
+    return (409 if res["result"] == "refused" else 200), reply
+
+
+def bump_section(rec, login):
+    """After Source and images: the last bump's result (its PR link, or the refusal), then the form, for the
+    maintainer only and only when step 10's checks hold."""
+    bn = rec["bn"]
+    e = html.escape
+    b = ["<h2>%s</h2>" % e(BUMP_WORDS["heading"])]
+    last = read_json(os.path.join(state_dir(), "results", bn, "bump.json"))
+    if isinstance(last, dict):
+        r = str(last.get("result", ""))
+        if r in ("opened", "reused"):
+            url = last.get("url")
+            if isinstance(url, str) and url:
+                b.append("<p class=ok>%s <a href=\"%s\">%s</a></p>" % (e(BUMP_WORDS[r]), e(url), e(url)))
+            else:
+                b.append("<p class=warn>%s</p>" % e(BUMP_WORDS["no link"]))
+            b.append("<p class=small>%s, marker %s, %s</p>" % (
+                e(str(last.get("branch", ""))), e(str(last.get("next", ""))), e(str(last.get("utc", "")))))
+            if last.get("pass") in ("removed", "kept"):
+                b.append("<p class=small>%s</p>" % e(BUMP_WORDS["pass " + last["pass"]]))
+        else:
+            b.append("<p class=%s>%s <span class=small>%s</span></p>" % (
+                "warn" if r == "already bumped" else "fail", e(str(last.get("reason", r))),
+                e(str(last.get("utc", "")))))
+    _, _, why = pub_open(rec)
+    if why:
+        b.append("<p class=small>%s</p>" % e(BUMP_WORDS["hidden"]))
+    elif is_maintainer(login):
+        b.append("<p><label>%s <input id=wid autocomplete=off size=18></label> <button onclick=\"bumppr()\">%s</button>"
+                 "</p>" % (e(BUMP_WORDS["field"]), e(BUMP_WORDS["open"])))
+    else:
+        b.append("<p class=small>%s</p>" % e(BUMP_WORDS["maintainer only"]))
+    return "".join(b)
 
 
 # ---- pages -----------------------------------------------------------------------------------------------------------
@@ -1304,6 +3995,41 @@ fetch('/api'+location.pathname+'/sign',{method:'POST',headers:{'Content-Type':'a
 body:JSON.stringify(q)}).then(function(r){q=null;return r.json().then(function(j){
 if(r.status==202){location.reload();return;}
 document.getElementById('msg').textContent=W[j.error]||j.error;for(var i=0;i<b.length;i++)b[i].disabled=false;});});}
+function bumppr(){var f=document.getElementById('wid');var q={work_id:f.value.trim()};
+var b=document.querySelectorAll('button');for(var i=0;i<b.length;i++)b[i].disabled=true;
+fetch('/api'+location.pathname+'/bump',{method:'POST',headers:{'Content-Type':'application/json'},
+body:JSON.stringify(q)}).then(function(r){return r.json().then(function(j){
+if(r.status==200||j.result=='refused'){location.reload();return;}
+document.getElementById('msg').textContent=W[j.error]||j.error;for(var i=0;i<b.length;i++)b[i].disabled=false;});});}
+function pubpush(){var f=document.getElementById('gt');var q={token:f.value};f.value='';
+var b=document.querySelectorAll('button');for(var i=0;i<b.length;i++)b[i].disabled=true;
+fetch('/api'+location.pathname+'/publish/push',{method:'POST',headers:{'Content-Type':'application/json'},
+body:JSON.stringify(q)}).then(function(r){q=null;return r.json().then(function(j){
+if(r.status==202){location.reload();return;}
+document.getElementById('msg').textContent=W[j.error]||j.error;for(var i=0;i<b.length;i++)b[i].disabled=false;});});}
+var OP=null;
+function omsg(t){document.getElementById('o-msg').textContent=t;}
+function obtn(on){var b=document.querySelectorAll('#openf button,#o-confirm button');
+for(var i=0;i<b.length;i++)b[i].disabled=!on;}
+function odrop(){OP=null;document.getElementById('o-confirm').hidden=true;}
+function opost(q){return fetch('/api/open',{method:'POST',headers:{'Content-Type':'application/json'},
+body:JSON.stringify(q)}).then(function(r){return r.json().then(function(j){return [r.status,j];});});}
+function ofail(j){obtn(true);omsg(j.reason||O[j.error]||j.error);}
+function ocheck(){odrop();var v=function(i){return document.getElementById(i).value.trim();};
+var q={bn:v('o-bn'),devices:v('o-dev'),commit:v('o-commit'),confirm:false};obtn(false);omsg(O['checking']);
+opost(q).then(function(a){var j=a[1];if(a[0]!=200||!j.confirm){ofail(j);return;}OP=j.confirm;
+var t=document.getElementById('o-values');t.textContent='';
+var rows=[[O['bn label'],OP.bn],[O['commit label'],OP.commit],[O['devices label'],OP.devices.map(function(d){
+return d.device+(d.out?' ('+O['out']+' '+d.out+')':'');}).join(', ')]];
+rows.forEach(function(r){var tr=document.createElement('tr');r.forEach(function(x){var td=document.createElement('td');
+td.textContent=x;tr.appendChild(td);});t.appendChild(tr);});
+document.getElementById('o-confirm').hidden=false;obtn(true);omsg(O['check these']);})
+.catch(function(){obtn(true);omsg(O['network']);});}
+function oconfirm(){if(!OP)return;var q={bn:OP.bn,commit:OP.commit,devices:OP.devices.map(function(d){
+return d.device+(d.out?':'+d.out:'');}).join(' '),confirm:true};obtn(false);omsg(O['opening']);
+opost(q).then(function(a){var j=a[1];if(a[0]==200&&j.opened){location.href='/release/'+j.opened;return;}
+odrop();ofail(j);}).catch(function(){odrop();obtn(true);omsg(O['unsure']);});}
+var of=document.getElementById('openf');if(of)of.addEventListener('input',odrop);
 """ % SIGFILE_RE
 
 
@@ -1317,7 +4043,27 @@ def page(title, body, script=True, refresh=False):
             ).encode("utf-8")
 
 
-def index_page():
+def open_section():
+    """The maintainer's Open form (docs/release-desk.md §9.4 Open). index_page renders it only for the maintainer."""
+    e = html.escape
+    return ("<h2>%s</h2><p class=small>%s</p>"
+            "<form id=openf onsubmit=\"return false\"><table>"
+            "<tr><td><label for=o-bn>%s</label></td><td><input id=o-bn inputmode=numeric maxlength=10 size=12 "
+            "autocomplete=off></td></tr>"
+            "<tr><td><label for=o-dev>%s</label></td><td><input id=o-dev size=40 autocomplete=off>"
+            "<div class=small>%s</div></td></tr>"
+            "<tr><td><label for=o-commit>%s</label></td><td><input id=o-commit size=42 maxlength=40 "
+            "autocomplete=off spellcheck=false></td></tr>"
+            "</table><button type=button onclick=\"ocheck()\">%s</button></form>"
+            "<div id=o-confirm hidden><table id=o-values></table>"
+            "<button type=button onclick=\"oconfirm()\">%s</button></div>"
+            "<p id=o-msg></p><script>var O=%s;</script>" % (
+                e(OPEN_WORDS["heading"]), e(OPEN_WORDS["help"]), e(OPEN_WORDS["bn label"]),
+                e(OPEN_WORDS["devices label"]), e(OPEN_WORDS["devices help"]), e(OPEN_WORDS["commit label"]),
+                e(OPEN_WORDS["check"]), e(OPEN_WORDS["open"]), json.dumps(OPEN_WORDS).replace("<", "\\u003c")))
+
+
+def index_page(login):
     rows = []
     for rec in list_releases():
         bn = rec["bn"]
@@ -1326,6 +4072,8 @@ def index_page():
             html.escape(release_state(rec))))
     body = "<h2>Releases</h2>"
     body += "<table>%s</table>" % "".join(rows) if rows else "<p>No release is open. The maintainer opens one.</p>"
+    if is_maintainer(login):
+        return page("Releases", open_section() + body)
     return page("Releases", body, script=False)
 
 
@@ -1343,17 +4091,31 @@ def sign_section(rec, private):
     b = ["<h2>%s</h2>" % e(DESK_WORDS["sign heading"])]
     if sg:
         b.append("<p>%s</p>" % e(DESK_WORDS.get("result " + str(sg.get("result")), str(sg.get("result")))))
-    b.append("<table>")
+    if sg.get("started_utc"):
+        if sg.get("ended_utc"):
+            b.append("<p class=small>%s</p>" % e(DESK_WORDS["session times"] % (
+                sg["started_utc"], sg["ended_utc"], took(sg["started_utc"], sg["ended_utc"]) or "-")))
+        else:
+            b.append("<p class=small>%s</p>" % e(DESK_WORDS["session running"] % sg["started_utc"]))
+    times = sg.get("times") or {}
+    b.append("<table><tr>%s<td></td></tr>" % "".join("<th>%s</th>" % e(h) for h in DESK_WORDS["times head"]))
     for dev in release_devices(rec):
         ds = states.get(dev, "waiting")
+        t = times.get(dev) or {}
+        start, end = t.get("start") or "", t.get("end") or ""
+        if ds == "signing" and start:
+            end_cell, took_cell = DESK_WORDS["still signing"], ""
+        else:
+            end_cell, took_cell = end, took(start, end)
         cls = {"signed": "ok", "failed": "fail"}.get(ds, "")
         retry = ""
         if is_open and ds == "failed":
             retry = (" <input type=password autocomplete=off id=pp-%s aria-label=\"%s\"> "
                      "<button onclick=\"sign('%s')\">%s</button>") % (dev, e(DESK_WORDS["field"]), dev,
                                                                     e(DESK_WORDS["retry"]))
-        b.append("<tr><td>%s</td><td class=%s>%s</td><td>%s</td></tr>" % (
-            e(dev), cls or "small", e(DESK_WORDS.get(ds, ds)), retry))
+        b.append("<tr><td>%s</td><td class=%s>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td></tr>" % (
+            e(dev), cls or "small", e(DESK_WORDS.get(ds, ds)), e(start or "-"), e(end_cell or "-"),
+            e(took_cell or "-"), retry))
     b.append("</table>")
     if sg:
         b.append("<p><a href=\"/release/%s/details/sign\">Details</a></p>" % bn)
@@ -1396,7 +4158,7 @@ def public_section(rec):
     return "".join(b)
 
 
-def release_page(rec, private):
+def release_page(rec, private, login):
     bn = rec["bn"]
     e = html.escape
     pf = read_json(os.path.join(state_dir(), "results", bn, "preflight.json"))
@@ -1405,7 +4167,7 @@ def release_page(rec, private):
     b = ["<p><a href=\"/\">All releases</a></p>",
          "<h2>Release %s</h2><p>Commit %s, opened by %s. State: <b>%s</b>.</p>" % (
              bn, e(rec["commit"]), e(rec.get("opened_by", "")), e(state)),
-         "<p id=msg></p>",
+         "<p id=msg></p>", checkout_section(bn), build_section(rec),
          "<h2>Preflight</h2><p><button onclick=\"run('/api/release/%s/preflight')\">Run the preflight</button></p>" % bn]
     if pf:
         if not pf.get("readable"):
@@ -1455,8 +4217,14 @@ def release_page(rec, private):
                 st = "<span class=fail>%s</span>, %s" % (e(last["result"]), st)
         b.append("<tr><td>%s</td><td>%s%s</td></tr>" % (e(name), st, det))
     b.append("</table><div id=drop>Drop the Manifest Signer's .sig files here.</div><ul id=dropout></ul>")
+    b.append(ota_section(rec))
+    b.append(pass_section(rec, login))
+    b.append(installer_section(rec))
     b.append(public_section(rec))
-    return page("Release " + bn, "".join(b), refresh=state == "signing")
+    b.append(pub_section(rec, private))
+    b.append(bump_section(rec, login))
+    return page("Release " + bn, "".join(b), refresh=state == "signing" or ACTIVE_PUB == bn or build_pending_in(bn)
+                or (ACTIVE_OTA or ("",))[0] == bn or (ACTIVE_INSTALLER or ("",))[0] == bn)
 
 
 # ---- the server ------------------------------------------------------------------------------------------------------
@@ -1510,7 +4278,8 @@ class UnixDesk(Desk):
 
 def idle_expired(desk, now):
     with desk.act_lock:
-        return desk.inflight == 0 and not CHILD_LOCK.locked() and now - desk.last_activity >= desk.idle
+        quiet = desk.inflight == 0 and not CHILD_LOCK.locked() and now - desk.last_activity >= desk.idle
+    return quiet and not build_pending()   # a queue to drive keeps the Desk up
 
 
 def systemd_fd(env, pid):
@@ -1654,7 +4423,7 @@ class Handler(BaseHTTPRequestHandler):
         if not self.gate(path):
             return
         if path == "/":
-            return self.reply(200, index_page(), "text/html; charset=utf-8")
+            return self.reply(200, index_page(self.login()), "text/html; charset=utf-8")
         if path == "/api/manifests":
             return self.json(200, handout(self.login()), cors=True)
         m = re.fullmatch(r"/release/([0-9]{10})", path)
@@ -1662,7 +4431,8 @@ class Handler(BaseHTTPRequestHandler):
             rec = load_release(m.group(1))
             if rec is None:
                 return self.json(404, {"error": "unknown release"})
-            return self.reply(200, release_page(rec, getattr(self.server, "private", False) is True),
+            build_tick()
+            return self.reply(200, release_page(rec, getattr(self.server, "private", False) is True, self.login()),
                               "text/html; charset=utf-8")
         m = re.fullmatch(r"/release/([0-9]{10})/manifest/([a-z0-9]+)", path)
         if m:
@@ -1678,7 +4448,8 @@ class Handler(BaseHTTPRequestHandler):
             if sg is None:
                 return self.json(404, {"error": "no signing session"})
             return self.json(200, sg)
-        m = re.fullmatch(r"/release/([0-9]{10})/details/(preflight|verify|sbom|sign|sig-[a-z0-9]+)", path)
+        m = re.fullmatch(r"/release/([0-9]{10})/details/(preflight|verify|sbom|sign|publish-dry|publish-push|"
+                         r"sig-[a-z0-9]+|ota-[a-z0-9]+|build-[a-z0-9]+|installer-[a-z0-9]+)", path)
         if m and load_release(m.group(1)) is not None:
             bn, kind = m.groups()
             d = os.path.join(state_dir(), "results", bn)
@@ -1690,6 +4461,12 @@ class Handler(BaseHTTPRequestHandler):
                 text = read_text(os.path.join(d, "sbom.stderr"))
             elif kind == "sign":
                 text = read_text(os.path.join(d, "sign.out"))
+            elif kind.startswith("build-"):
+                if kind[6:] not in release_devices(load_release(bn)):
+                    return self.json(404, {"error": "not found"})
+                text = read_tail(os.path.join(d, kind + ".out"))
+            elif kind.startswith("publish-") or kind.startswith("ota-") or kind.startswith("installer-"):
+                text = read_text(os.path.join(d, kind + ".out"))
             else:
                 text = read_text(os.path.join(state_dir(), "sigs", bn, kind[4:] + ".out"))
             return self.reply(200, text.encode("utf-8"), "text/plain; charset=utf-8")
@@ -1701,14 +4478,37 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == "/api/signatures":
             return self.signatures()
+        if path == "/api/open":
+            return self.open_release()
         m = re.fullmatch(r"/api/release/([0-9]{10})/sign", path)
         if m:
             return self.sign(m.group(1))
+        m = re.fullmatch(r"/api/release/([0-9]{10})/publish/(dry|push)", path)
+        if m:
+            return self.publish(m.group(1), m.group(2) == "push")
+        m = re.fullmatch(r"/api/release/([0-9]{10})/ota/([a-z0-9]+)/(publish|readback)", path)
+        if m:
+            return self.ota(*m.groups())
+        m = re.fullmatch(r"/api/release/([0-9]{10})/installer/([a-z0-9]+)/publish", path)
+        if m:
+            return self.installer(*m.groups())
+        m = re.fullmatch(r"/api/release/([0-9]{10})/bump", path)
+        if m:
+            return self.bump_pr(m.group(1))
+        m = re.fullmatch(r"/api/release/([0-9]{10})/canary-pass", path)
+        if m:
+            return self.canary_pass(m.group(1))
         m = re.fullmatch(r"/api/release/([0-9]{10})/public/([a-z0-9]+)", path)
         if m:
             self.drain()
             status, reply = public_check(self.login(), m.group(1), m.group(2))
             return self.json(status, reply)
+        m = re.fullmatch(r"/api/release/([0-9]{10})/checkout", path)
+        if m:
+            return self.checkout(m.group(1))
+        m = re.fullmatch(r"/api/release/([0-9]{10})/build(?:/([a-z0-9]+))?", path)
+        if m:
+            return self.build(*m.groups())
         m = re.fullmatch(r"/api/release/([0-9]{10})/(preflight|verify)", path)
         if not m:
             return self.json(404, {"error": "not found"})
@@ -1721,10 +4521,42 @@ class Handler(BaseHTTPRequestHandler):
             log_action(login, m.group(2), rec["bn"], "-", "busy")
             return self.json(409, {"error": "busy"})
         try:
+            if build_pending():   # a preflight or a verify reads the images a build writes
+                log_action(login, m.group(2), rec["bn"], "-", "refused: " + BUILD_WORDS["pending"])
+                return self.json(409, {"error": BUILD_WORDS["pending"]})
             res = preflight(login, rec) if m.group(2) == "preflight" else verify(login, rec)
         finally:
             CHILD_LOCK.release()
         self.json(200, res)
+
+    def checkout(self, bn):
+        """POST /api/release/<BN>/checkout, no body: put_checkout under CHILD_LOCK, taken without waiting."""
+        self.drain()
+        rec = load_release(bn)
+        if rec is None:
+            return self.json(404, {"error": "unknown release"})
+        login = self.login()
+        if not CHILD_LOCK.acquire(blocking=False):   # the checkout moves the tree a child reads
+            log_action(login, "checkout", bn, "-", "busy")
+            return self.json(409, {"error": "busy"})
+        try:
+            if build_pending():   # the checkout would move the tree under a running build
+                log_action(login, "checkout", bn, "-", "refused: " + BUILD_WORDS["pending"])
+                return self.json(409, {"error": BUILD_WORDS["pending"]})
+            res = put_checkout(login, rec)
+        finally:
+            CHILD_LOCK.release()
+        self.json(200, res)
+
+    def build(self, bn, dev):
+        """POST /api/release/<BN>/build or /api/release/<BN>/build/<dev> (Rebuild this device), no body: queue_build.
+        The build itself starts at the next tick (a page GET or the watch loop), never in this request."""
+        self.drain()
+        rec = load_release(bn)
+        if rec is None:
+            return self.json(404, {"error": "unknown release"})
+        status, reply = queue_build(self.login(), rec, dev)
+        self.json(status, reply)
 
     def drain(self):
         try:
@@ -1733,6 +4565,33 @@ class Handler(BaseHTTPRequestHandler):
             n = 0
         if 0 < n <= BODY_MAX:
             self.rfile.read(n)
+
+    def open_release(self):
+        """POST /api/open, {"bn": s, "devices": "dev[:out] ...", "commit": s, "confirm": bool}: the maintainer's Open
+        form (docs/release-desk.md §9.4 Open). The gate has already answered 403 to every other login, before this
+        reads the body. The body is bounded by BODY_MAX, as sign()'s is."""
+        login = self.login()
+        cl = self.headers.get("Content-Length")
+        if cl is None:
+            return self.json(411, {"error": "length required"})
+        try:
+            n = int(cl)
+        except ValueError:
+            n = -1
+        if n < 0 or n > BODY_MAX:
+            return self.json(413, {"error": "body too large"})
+        try:
+            req = json.loads(self.rfile.read(n).decode("utf-8"))
+            good = (isinstance(req, dict) and set(req) == {"bn", "devices", "commit", "confirm"}
+                    and all(isinstance(req[k], str) for k in ("bn", "devices", "commit"))
+                    and isinstance(req["confirm"], bool))
+        except (ValueError, UnicodeDecodeError):
+            good = False
+        if not good:
+            log_action(login, "open", "-", "-", "refused: bad request")
+            return self.json(400, {"error": "bad request", "reason": OPEN_WORDS["bad request"]})
+        status, reply = open_from_form(login, req)
+        self.json(status, reply)
 
     def sign(self, bn):
         """POST /api/release/<BN>/sign, {"passphrase": s} or {"passphrase": s, "device": d} (Retry this device). The
@@ -1774,6 +4633,124 @@ class Handler(BaseHTTPRequestHandler):
             return self.json(404, {"error": "unknown device"})
         status, reply = begin_sign(login, rec, req.pop("passphrase"), device)
         req = None
+        self.json(status, reply)
+
+    def publish(self, bn, push):
+        """POST /api/release/<BN>/publish/dry (no body) or /publish/push, {"token": t}. The token is checked for
+        shape, handed to begin_pub and dropped here; it is never echoed, logged or stored."""
+        login = self.login()
+        rec = load_release(bn)
+        if not push:
+            self.drain()
+            if rec is None:
+                return self.json(404, {"error": "unknown release"})
+            status, reply = begin_pub(login, rec, False)
+            return self.json(status, reply)
+        if getattr(self.server, "private", None) is not True:
+            self.drain()
+            log_action(login, "publish-push", bn, "-", "refused: not private")
+            return self.json(403, {"error": PUB_WORDS["not private"]})
+        if rec is None:
+            self.drain()
+            return self.json(404, {"error": "unknown release"})
+        cl = self.headers.get("Content-Length")
+        try:
+            n = int(cl if cl is not None else -1)
+        except ValueError:
+            n = -1
+        if n < 0 or n > BODY_MAX:
+            return self.json(413, {"error": "body too large"})
+        try:
+            req = json.loads(self.rfile.read(n).decode("utf-8"))
+            good = (isinstance(req, dict) and set(req) == {"token"} and isinstance(req["token"], str)
+                    and TOKEN_RE.fullmatch(req["token"]) is not None)
+        except (ValueError, UnicodeDecodeError):
+            req, good = None, False
+        if not good:
+            req = None
+            log_action(login, "publish-push", bn, "-", "refused: bad request")
+            return self.json(400, {"error": PUB_WORDS["bad request"]})
+        status, reply = begin_pub(login, rec, True, req.pop("token"))
+        req = None
+        self.json(status, reply)
+
+    def ota(self, bn, dev, kind):
+        """POST /api/release/<BN>/ota/<dev>/publish or /readback, no body. Any body is drained and never read."""
+        self.drain()
+        rec = load_release(bn)
+        if rec is None:
+            return self.json(404, {"error": "unknown release"})
+        if dev not in release_devices(rec):
+            return self.json(404, {"error": "unknown device"})
+        if kind == "publish":
+            status, reply = begin_ota(self.login(), rec, dev)
+        else:
+            status, reply = ota_readback(self.login(), rec, dev)
+        self.json(status, reply)
+
+    def installer(self, bn, dev):
+        """POST /api/release/<BN>/installer/<dev>/publish, no body. Any body is drained and never read."""
+        self.drain()
+        rec = load_release(bn)
+        if rec is None:
+            return self.json(404, {"error": "unknown release"})
+        if dev not in release_devices(rec):
+            return self.json(404, {"error": "unknown device"})
+        status, reply = begin_installer(self.login(), rec, dev)
+        self.json(status, reply)
+
+    def bump_pr(self, bn):
+        """POST /api/release/<BN>/bump, {"work_id": "NWP-YYYYMMDD-NN"}. The gate let only the maintainer this far
+        (MAINTAINER_ROUTES); the body is read here, bounded by BODY_MAX."""
+        login = self.login()
+        rec = load_release(bn)
+        if rec is None:
+            self.drain()
+            return self.json(404, {"error": "unknown release"})
+        cl = self.headers.get("Content-Length")
+        try:
+            n = int(cl if cl is not None else -1)
+        except ValueError:
+            n = -1
+        if n < 0 or n > BODY_MAX:
+            return self.json(413, {"error": "body too large"})
+        try:
+            req = json.loads(self.rfile.read(n).decode("utf-8"))
+            good = (isinstance(req, dict) and set(req) == {"work_id"} and isinstance(req["work_id"], str)
+                    and WORK_ID_RE.fullmatch(req["work_id"]) is not None)
+        except (ValueError, UnicodeDecodeError):
+            req, good = None, False
+        if not good:
+            log_action(login, "bump", bn, "-", "refused: bad request")
+            return self.json(400, {"error": BUMP_WORDS["bad request"]})
+        status, reply = open_bump_pr(login, rec, req["work_id"])
+        self.json(status, reply)
+
+    def canary_pass(self, bn):
+        """POST /api/release/<BN>/canary-pass, {"build": "<10 digits>", "date": "YYYY-MM-DD"}. The gate let only the
+        maintainer this far (MAINTAINER_ROUTES); the body is read here, bounded by BODY_MAX, and never echoed."""
+        login = self.login()
+        rec = load_release(bn)
+        if rec is None:
+            self.drain()
+            return self.json(404, {"error": "unknown release"})
+        cl = self.headers.get("Content-Length")
+        try:
+            n = int(cl if cl is not None else -1)
+        except ValueError:
+            n = -1
+        good = False
+        if 0 <= n <= BODY_MAX:
+            try:
+                req = json.loads(self.rfile.read(n).decode("utf-8"))
+                good = (isinstance(req, dict) and set(req) == {"build", "date"} and isinstance(req["build"], str)
+                        and BN_RE.fullmatch(req["build"]) is not None and pass_date(req["date"]) is not None)
+            except (ValueError, UnicodeDecodeError):
+                good = False
+        if not good:
+            log_action(login, "canary-pass", bn, "-", "refused: bad request")
+            return self.json(400, {"error": "bad request", "reason": PASS_FORM_WORDS["bad request"]})
+        status, reply = record_pass(login, rec, req)
         self.json(status, reply)
 
     def signatures(self):
@@ -1835,7 +4812,10 @@ def cmd_serve(argv):
         return 2
 
     def watch():
-        while not idle_expired(desk, time.monotonic()):
+        while True:
+            build_tick()   # the queue moves with no page open (§9.3 "Running a build")
+            if idle_expired(desk, time.monotonic()):
+                break
             time.sleep(min(5, max(idle, 1)))
         desk.shutdown()
 

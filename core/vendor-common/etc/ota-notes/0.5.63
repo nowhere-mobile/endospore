@@ -1,0 +1,8 @@
+version 0.5.63
+previous 0.5.62
+- Pull down from the top of the sign-in screen for brightness, Wi-Fi and Airplane mode.
+- A new clock on the sign-in screen, and missed calls and texts grouped under "While you were away".
+- Messages that used to vanish after a moment now stay on screen until you close them.
+- Profile's Session tab adds a "This session" card: save status, storage, SIM and standby in one place.
+- Streaming apps keep their offline downloads playable after you sign in again.
+- Back up now shows its progress under the button, and a Session PIN unlocks with a number pad.

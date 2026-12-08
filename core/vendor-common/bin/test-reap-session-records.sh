@@ -69,6 +69,7 @@ np_release() { :; }; reap_live_other() { return 1; }   # NWP-20261210-19: the ne
 ks_reap_clear() { :; }; stop_mediad() { :; }; log_scrub() { :; }; bt_reset() { return 0; }
 reap_pm_census() { RPC_LINE=unread; }   # NWP-20261203-01: test-reap-pm-census.sh runs the real one
 drm_wipe() { DRM_LINE=""; }   # NWP-20261203-08: the DRM store wipe is test-drm-wipe.sh's, not this suite's
+portroot_drop_uid() { PORTROOT_VERDICT=none; }   # NWP-20261223-11: test-portroot-stage.sh runs the real one
 keystore_push() { KS_VERDICT=sealed; }
 sleep() { return 0; }
 getprop() { [ "$1" = sys.system_server.start_count ] && echo 5; return 0; }

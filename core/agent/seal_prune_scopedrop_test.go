@@ -13,7 +13,7 @@ import (
 	"time"
 )
 
-// NWP-20261208-15: a bare-shaped #de, #sys, #keys or #apps seal records the chunks it stopped naming, the next due
+// NWP-20261208-15: a bare-shaped #de, #sys, #keys or #apps (and since NWP-20261218-12 #media) seal records the chunks it stopped naming, the next due
 // bare-vault seal releases them under the BARE vault's release generation, and a bare-shaped scope push checks that
 // generation. test-seal-prune-scopedrop.sh re-runs these tests against copies of seal_prune_release.go and main.go
 // with each guard broken in turn. Every test uses its OWN profile name and its own blob cache dir (sprelSetup or
@@ -293,22 +293,33 @@ func TestSealPruneScopeDropReAddedKept(t *testing.T) {
 	}
 }
 
-func TestSealPruneScopeDropMediaNotRecorded(t *testing.T) {
-	r := sprelSetup(t, "sprsd-media", "scope drop leaves media alone", 4096)
+// NWP-20261218-12: a bare-shaped #media seal records the chunks it stopped naming, as #de does. Until then #media was
+// left out of the records (TestSealPruneScopeDropMediaNotRecorded, superseded by this test).
+func TestSealPruneScopeDropMediaRecorded(t *testing.T) {
+	r := sprelSetup(t, "sprsd-media", "scope drop records media too", 4096)
 	sprscOn(t)
 	media := r.name + "#media"
-	for i := 0; i < 3; i++ {
-		sprscSeal(t, r, media, true)
+	key := deriveKey(media, r.pass)
+	sprscSeal(t, r, media, true)
+	h1 := readHead(r.base, media, r.pass)
+	sprscSeal(t, r, media, true)
+	h2 := readHead(r.base, media, r.pass)
+	if h1 == "" || h2 == "" || h1 == h2 {
+		t.Fatalf("fixture: heads %q, %q", short(h1), short(h2))
 	}
-	de := r.name + "#de"
-	sprscSeal(t, r, de, true)
-	sprscSeal(t, r, de, true)
+	want := sprsdMinus(sprscBlobs(t, r, key, h1), sprscBlobs(t, r, key, h2))
 	recs, _, _ := sprsdRecords(t, r.cache)
-	if len(recs[sprsdTag(r, de)]) == 0 {
-		t.Error("control: two churned #de seals recorded nothing")
+	got := recs[sprsdTag(r, media)]
+	if len(want) == 0 || len(got) != len(want) {
+		t.Errorf("%d record(s) under the #media head, want the %d chunk(s) its seal stopped naming", len(got), len(want))
 	}
-	if n := len(recs[sprsdTag(r, media)]); n != 0 {
-		t.Errorf("%d record(s) under the #media head: bare-shaped #media is a later slice", n)
+	for k := range want {
+		if !got[k] {
+			t.Errorf("%s: the #media seal stopped naming it, but it was not recorded", short(k))
+		}
+	}
+	if n := r.releases(); n != 0 {
+		t.Errorf("%d /release request(s) from a bare-shaped #media seal", n)
 	}
 }
 

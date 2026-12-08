@@ -31,6 +31,10 @@ type renewBatchFixture struct {
 func renewBatchSetup(t *testing.T, name string, tokens int) *renewBatchFixture {
 	t.Helper()
 	t.Setenv("GATEWAY_URL", "")
+	// The P -> W registry is process-wide and resets past writeAuthRegMax entries (noteWriteAuth). Earlier tests
+	// fill it, so a reset could land between rotateVault, which records the old key's W, and payRent, which names
+	// it. Start each fixture with an empty registry: one fixture records far fewer than writeAuthRegMax entries.
+	writeAuthForget()
 	f := &renewBatchFixture{name: name, p1: "old horse battery staple", p2: "new maple stone cloud lantern", failAt: map[int]bool{}, epoch: 42}
 	f.base = newHTTPStore(t)
 	if createVault(f.base, name, f.p1) == "" {

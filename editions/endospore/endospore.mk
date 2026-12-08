@@ -32,6 +32,7 @@ PRODUCT_PACKAGES += \
     NowhereChooser \
     NowhereApps \
     NowherePush \
+    NowhereRelay \
     AuroraStore \
     AuroraServices
 

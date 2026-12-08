@@ -43,6 +43,15 @@ package main
 // bump replaces `.seq` by temp + rename, so no reader ever sees it empty, and a lift that cannot bump removes
 // nothing: a lift can never clear a marker without moving the sequence.
 //
+// THE COLD-LOCK SEQUENCE (NWP-20261225-09; decided 2026-12-03 in docs/product-decisions.md: "a save the daemon
+// gave up on does not seal a user the cold lock has already stopped; its result is discarded"). The daemon gives up
+// on a save that runs past its timeout, but roamd keeps running it, and the cold lock then stops the user under it.
+// NWP-20261203-42 saw such a save publish at 01:55:20, after the stop. So the cold lock's point of no return bumps a
+// SECOND counter, `.coldlock-seq`, and a sampled push refuses every publish once it moved. roamd samples it once per
+// op (NOWHERE_COLDLOCK_SEQ), so a later push of the abandoned op refuses too. It is read and bumped exactly as `.seq`
+// is, and it fails closed the same way. It is SEPARATE from `.seq` on purpose: a cold lock is not a delete, so it
+// never reads as one, never prints the DELETED sentence, and never arms a ref marker that a login would have to lift.
+//
 // LIFETIME is per-boot: the markers live in the RAM state tmpfs (NOWHERE_STATE), so a power-off clears them
 // along with the daemon, roamd and any push they were fencing -- the three things that could have raced. Off
 // device (host CLI, unit tests) NOWHERE_STATE is unset, sealFenceDir() is "", and the whole mechanism is
@@ -95,6 +104,11 @@ const sealFenceSeqName = ".seq"
 // sealFenceSeqTmpName is the bump's temp file, renamed over sealFenceSeqName (bumpSealFenceSeqLocked).
 const sealFenceSeqTmpName = ".seq.tmp"
 
+// coldLockSeqName is the cold-lock publish counter inside sealFenceDir (NWP-20261225-09), and coldLockSeqTmpName the
+// temp a bump renames over it. A leading dot cannot collide with a ref.
+const coldLockSeqName = ".coldlock-seq"
+const coldLockSeqTmpName = ".coldlock-seq.tmp"
+
 var sealFenceMu sync.Mutex
 
 // pushFenceSeq / pushFenceSampled are sampled once at the top of pushProfile. In the DAEMON they stay unset,
@@ -103,6 +117,11 @@ var sealFenceMu sync.Mutex
 // lifts before it writes. Do not "fix" that asymmetry; it is the point.
 var pushFenceSeq int64
 var pushFenceSampled bool
+
+// pushColdLockSeq is the cold-lock sequence this push compares against (NWP-20261225-09), set beside pushFenceSeq
+// and governed by the same pushFenceSampled: from NOWHERE_COLDLOCK_SEQ when roamd set it (one sample per op), else
+// from coldLockSeq() at the push's start.
+var pushColdLockSeq int64
 
 // sealFenceHit records that a publish was actually refused, so the `push` verb can exit exitSealRefused
 // rather than reporting success. Reset per push alongside sealRefused.
@@ -121,7 +140,12 @@ var sealFenceHit bool
 // than "does not exist" (EIO, a directory in its place) or content that does not parse (empty, garbled,
 // overflowing). -1 is never a value a bump writes, so it cannot be mistaken for any sampled sequence.
 func sealFenceSeqLocked(d string) int64 {
-	b, err := os.ReadFile(filepath.Join(d, sealFenceSeqName))
+	return fenceCounterLocked(filepath.Join(d, sealFenceSeqName))
+}
+
+// fenceCounterLocked reads one fence counter file with sealFenceSeqLocked's rules; `.seq` and `.coldlock-seq` share it.
+func fenceCounterLocked(path string) int64 {
+	b, err := os.ReadFile(path)
 	if errors.Is(err, fs.ErrNotExist) {
 		return 0
 	}
@@ -161,6 +185,71 @@ func bumpSealFenceSeqLocked(d string) error {
 		return errors.New("fence sequence unreadable: not advanced")
 	}
 	return writeAtomic(filepath.Join(d, sealFenceSeqTmpName), filepath.Join(d, sealFenceSeqName), []byte(strconv.FormatInt(cur+1, 10)+"\n"))
+}
+
+// coldLockSeq reads the cold-lock counter (NWP-20261225-09) with sealFenceSeq's rules: 0 when the fence is
+// disabled or `.coldlock-seq` definitely does not exist, -1 when it could not be read.
+func coldLockSeq() int64 {
+	d := sealFenceDir()
+	if d == "" {
+		return 0
+	}
+	sealFenceMu.Lock()
+	defer sealFenceMu.Unlock()
+	return fenceCounterLocked(filepath.Join(d, coldLockSeqName))
+}
+
+// bumpColdLockSeq advances the cold-lock counter by one, by temp + rename, as bumpSealFenceSeqLocked does `.seq`. A
+// counter that reads -1 is not advanced. Only the cold lock's point of no return calls it. Inert off-device.
+func bumpColdLockSeq() error {
+	d := sealFenceDir()
+	if d == "" {
+		return nil
+	}
+	sealFenceMu.Lock()
+	defer sealFenceMu.Unlock()
+	if err := os.MkdirAll(d, 0o700); err != nil {
+		return err
+	}
+	cur := fenceCounterLocked(filepath.Join(d, coldLockSeqName))
+	if cur < 0 {
+		return errors.New("cold-lock sequence unreadable: not advanced")
+	}
+	return writeAtomic(filepath.Join(d, coldLockSeqTmpName), filepath.Join(d, coldLockSeqName), []byte(strconv.FormatInt(cur+1, 10)+"\n"))
+}
+
+// parseColdLockSeqEnv reads roamd's per-op sample: a decimal integer, or -1 for anything else (FAIL CLOSED).
+func parseColdLockSeqEnv(v string) int64 {
+	if v == "" || strings.Trim(v, "0123456789") != "" {
+		return -1
+	}
+	n, err := strconv.ParseInt(v, 10, 64)
+	if err != nil {
+		return -1
+	}
+	return n
+}
+
+// sampleColdLockSeq is pushProfile's cold-lock sample: roamd's NOWHERE_COLDLOCK_SEQ when it is set, so every push of
+// one op compares against the value the op began with; coldLockSeq() only when it is unset.
+func sampleColdLockSeq() int64 {
+	if v, ok := os.LookupEnv("NOWHERE_COLDLOCK_SEQ"); ok {
+		return parseColdLockSeqEnv(v)
+	}
+	return coldLockSeq()
+}
+
+// coldLockFenceMoved reports whether a sampled push must refuse because of the cold lock: the counter moved since the
+// sample, or it reads -1 now or did then.
+func coldLockFenceMoved() bool {
+	if !pushFenceSampled {
+		return false
+	}
+	cur := coldLockSeq()
+	if cur < 0 || pushColdLockSeq < 0 {
+		return true
+	}
+	return cur != pushColdLockSeq
 }
 
 // armSealFence marks every ref in refs as un-publishable and bumps the sequence. Call it BEFORE the first
@@ -273,12 +362,18 @@ func sealFenceBlocks(ref string) bool {
 // sealFencePublishBlocked is the check every publish point makes at the moment of writing: this ref is
 // fenced, OR the fence moved (arm or lift) since this push sampled it. storeKey may be a bare ref or the
 // "ref/<hash>" store key form used by putRef and the capFlush batch. A sequence that reads -1 now, or read -1
-// when the push sampled it, blocks: an unreadable counter cannot prove the fence did not move.
+// when the push sampled it, blocks: an unreadable counter cannot prove the fence did not move. The same holds for the
+// cold-lock counter (NWP-20261225-09): a cold lock that stopped this push's user since its op sampled it blocks.
 func sealFencePublishBlocked(storeKey string) bool {
 	ref := strings.TrimPrefix(storeKey, "ref/")
 	if sealFenceBlocks(ref) {
 		return true
 	}
+	return deleteFenceMoved() || coldLockFenceMoved()
+}
+
+// deleteFenceMoved reports whether the arm/lift sequence moved since a sampled push read it (or reads -1).
+func deleteFenceMoved() bool {
 	if !pushFenceSampled {
 		return false
 	}
@@ -291,6 +386,7 @@ func sealFencePublishBlocked(storeKey string) bool {
 
 // noteSealFenceRefusal records the refusal and explains it once, in the vocabulary the rest of the seal
 // guards use (#111: a refusal is never reported as success).
+// A refusal caused only by the cold-lock counter says so and never says DELETED (NWP-20261225-09).
 func noteSealFenceRefusal(what, storeKey string) {
 	sealExpectMu.Lock()
 	sealFenceHit = true
@@ -299,6 +395,11 @@ func noteSealFenceRefusal(what, storeKey string) {
 	short := ref
 	if len(short) > 12 {
 		short = short[:12]
+	}
+	if !sealFenceBlocks(ref) && !deleteFenceMoved() && coldLockFenceMoved() {
+		fmt.Printf("%s: PUBLISH REFUSED for ref %s -- a cold lock stopped this session's user while the seal was in "+
+			"flight; its result is discarded (decided 2026-12-03). Nothing was published for this ref.\n", what, short)
+		return
 	}
 	fmt.Printf("%s: PUBLISH REFUSED for ref %s -- this profile was DELETED while the seal was in flight; "+
 		"writing this pointer would resurrect it (#144). Nothing was published for this ref.\n", what, short)

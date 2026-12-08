@@ -16,7 +16,7 @@
 #   G2 never more than 16 calls in flight, and at least 10 (the window is used, not a smaller one); the INTERNET
 #      default reaches more than 1 in flight.
 #   G3 rolling, not batched: the SIXTEENTH call sleeps 2 s, the others 0.1 s; at least 10 other calls start and end
-#      inside it (FIFO gives 15; a batch barrier of 16 gives 0).
+#      inside it, counting only q17-q34 (FIFO gives 15; a batch barrier of 16 gives 0 on any host).
 #   G4 a failing default grant is not counted in `+ N INTERNET default(s)` and is not in .granted.<uid>; a failing
 #      per-line grant is not in `-> N perms`; the GRANT line equals the reference's.
 #   G5 every successful default's package is in .granted.<uid> while every default call is slow.
@@ -239,7 +239,10 @@ suite() {
     done
     run_fn "$fn" "$sh" "$d" "$UIDV"; harness "$d"
     s6=$(grep -n '^S grant q16 ' "$d/calls" | cut -d: -f1); e6=$(grep -n '^E grant q16 ' "$d/calls" | cut -d: -f1)
-    inside=$(awk -v a="${s6:-0}" -v b="${e6:-0}" 'NR>a && NR<b && $1=="S" { s[$2" "$3]=1 } NR>a && NR<b && $1=="E" && s[$2" "$3] { n++ } END { print n+0 }' "$d/calls")
+    # NWP-20261225-09: count only the calls queued AFTER q16 (q17-q34). A batch barrier cannot start one of them before
+    # q16 ends, so it gives 0 on any host; q01-q15 started before q16 and, on a loaded runner, could write their S line
+    # after q16's, which let the barrier mutant reach 10 under dash once (affected CI, 2026-12-04).
+    inside=$(awk -v a="${s6:-0}" -v b="${e6:-0}" 'NR>a && NR<b && $1=="S" && substr($3,2)+0>16 { s[$2" "$3]=1 } NR>a && NR<b && $1=="E" && s[$2" "$3] { n++ } END { print n+0 }' "$d/calls")
     if [ -n "$s6" ] && [ -n "$e6" ] && [ "$inside" -ge 10 ]; then ok "G3 $inside other calls start and end inside the slow sixteenth call"
     else no "G3 $inside other calls start and end inside the slow sixteenth call, want at least 10 (a batch barrier)"; fi
   ;; esac

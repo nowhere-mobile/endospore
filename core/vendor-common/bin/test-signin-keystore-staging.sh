@@ -98,6 +98,9 @@ suite() {  # suite <roamd.sh> [quiet] [shells] -> 0 all ok, 1 a check failed, 2 
     eval "[ -n \"\$$fn\" ]" || { echo "EXTRACTION FAILED: ks_in_dir, userdir_has_record or keystore_restore not found in $f" >&2; return 2; }
   done
   KFS=$(fn_of "$f" keystore_fetch)   # NWP-20261207-06: absent on a roamd without the fix; the cases then fail
+  # NWP-20261219-01: lane K's #drm fetch is test-drm-roam.sh's; here it stages nothing and answers 0
+  [ -z "$KFS" ] || KFS="$KFS
+drm_fetch() { return 0; }"
   IEL=$(fn_of "$f" in_lanes_early)   # NWP-20261211-04: lane K (keystore_fetch) starts in it, beside the vault restore
   [ -n "$IEL" ] || IEL='in_lanes_early() { return 0; }'   # a roamd before NWP-20261211-04: the arm never calls it
   ACF=$(fn_of "$f" acct_fetch)   # NWP-20261122-21: lane S (in in_lanes_early) runs it beside the vault restore
@@ -148,7 +151,7 @@ agent_sim() {
       echo "restore $3" >> "$ROOT/calls"
       # NWP-20261122-21: #sys (lane S) stages a hold whatever its status; the vault ends only once it has
       case "$3" in *'#sys') mkdir -p "$5/ce"; echo rows > "$5/ce/accounts_ce.db"; : > "$ROOT/sim/sys.started" ;; esac
-      case "$3" in zqprofile) for _simd in "$STATE"/in-lanes.*; do [ -d "$_simd" ] && simwait "$ROOT/sim/sys.started"; done ;; esac
+      case "$3" in pw-zqprofile) for _simd in "$STATE"/in-lanes.*; do [ -d "$_simd" ] && simwait "$ROOT/sim/sys.started"; done ;; esac
       case "$SIM_MODE" in
         blank) return 1 ;;
         blanknet) return 5 ;;
@@ -161,15 +164,17 @@ agent_sim() {
     *) return 1 ;;
   esac
 }
-pw() { printf '%s\n' "$ROOT/sim/pw"; }
+# NWP-20261218-06: roamd stages the profile name through pw too; the stub marks a staged name as pw-<value>
+pw() { if [ "$1" = "$pass" ]; then printf '%s\n' "$ROOT/sim/pw"; else printf 'pw-%s\n' "$1"; fi; }
 pwv() { [ -z "$1" ] || pw "$1"; }
 _se_v=""; _fh_v=""   # set at the top level in the script (NWP-20261205-18)
 _ms() { echo 0; }
+_pc() { _PC=""; }   # NWP-20261224-10: the processes count reads nothing here
 od_fetch_data() { return 0; }; od_listed() { return 1; }; od_block_app() { return 0; }; od_unblock_app() { :; }; od_pending_clear() { :; }; od_block_installed() { :; }; od_shipped_prep() { return 0; }; od_park_var() { :; }; od_unf_path() { echo "$STATE/odfetch.$1/unfetched.$2"; }   # NWP-20261130-03
 sleep() { return 0; }
 for t in stop_mediad usb_host relabel_launcher remap_per_pkg _tlog _ssum acct_restore remap_tree reown_ext_appdata \
          hold_ondemand od_parked_report reap_stale_ondemand reap_orphan_provisioned restorecon \
-         uiderrors_floor_take uiderrors_floor_commit tz_surface sroam_surface rec_base_call; do
+         uiderrors_floor_take uiderrors_floor_commit tz_surface sroam_surface rec_base_call rec_base_sms rec_base_contact rec_base_event; do
   eval "$t() { :; }"
 done
 in_scope_tokens() { printf '+de +media'; }   # NWP-20261113-15: the IN line's scope tokens
@@ -249,14 +254,14 @@ EOF
     chk "S4 [$sh] exactly one reset line" eqv "$(grep -cF 'keystore staging reset for user 11:' "$R/roam.log" 2>/dev/null)" 1
     chk "S4 [$sh] the line is the eight counts" has_line "$R/roam.log" "[roamd] IN keystore staging reset for user 11: 1 bundle(s) left by an earlier session, 0 flat bundle(s) of an older build, 0 departed session dir(s), 0 parked session dir(s) kept, 1 import(s), 0 parked import(s) kept, 2 unsealed dump(s), 2 map row(s) of an earlier user 11 (NWP-20261108-01, NWP-20261112-01)"
     chk "S4 [$sh] it names no package, namespace or profile" eqv "$(grep 'keystore staging reset' "$R/roam.log" 2>/dev/null | grep -cE 'com\.ex|11100|zqprofile')" 0
-    chk "K1 [$sh] no chooser dir: the #keys fetch ran exactly once" eqv "$(nlines "$R/calls" 'restore zqprofile#keys')" 1
+    chk "K1 [$sh] no chooser dir: the #keys fetch ran exactly once" eqv "$(nlines "$R/calls" 'restore pw-zqprofile#keys')" 1
     command rm -rf "$R1"
 
     say "== [$sh] K1: a landed sign-in whose #apps restore leaves no manifest still restores #keys =="
     mkroot; mkdir -p "$R/data/user/0/com.nowhere.chooser/files"
     run_case "$R" "$sh" ok
-    chk "K1 [$sh] the #apps restore ran" has_line "$R/calls" 'restore zqprofile#apps'
-    chk "K1 [$sh] no manifest: the #keys fetch ran exactly once" eqv "$(nlines "$R/calls" 'restore zqprofile#keys')" 1
+    chk "K1 [$sh] the #apps restore ran" has_line "$R/calls" 'restore pw-zqprofile#apps'
+    chk "K1 [$sh] no manifest: the #keys fetch ran exactly once" eqv "$(nlines "$R/calls" 'restore pw-zqprofile#keys')" 1
     chk "K1 [$sh] its bundle survived the arm (it ran after ks_signin_reset)" held "$R/data/nowhere/keystore-in/11/com.ex.r.keys" r
     chk "K1 [$sh] the earlier session's bundle did not" absent "$R/data/nowhere/keystore-in/11/com.ex.a.keys"
     command rm -rf "$R"
@@ -264,12 +269,12 @@ EOF
     say "== [$sh] S2: no keystore_push; keystore_restore runs after the reset =="
     mkroot; mkdir -p "$R/data/user/0/com.nowhere.chooser/files"
     run_case "$R" "$sh" ok appcode
-    chk "S2 [$sh] keystore_restore was called" has_line "$R/calls" 'restore zqprofile#keys'
+    chk "S2 [$sh] keystore_restore was called" has_line "$R/calls" 'restore pw-zqprofile#keys'
     chk "S2 [$sh] keystore_push was never called" no_line "$R/calls" keystore_push
     chk "S2 [$sh] the bundle keystore_restore staged survived the arm" held "$R/data/nowhere/keystore-in/11/com.ex.r.keys" r
     chk "S2 [$sh] the earlier session's bundle did not" absent "$R/data/nowhere/keystore-in/11/com.ex.a.keys"
-    chk "K2 [$sh] with a manifest: the #keys fetch ran exactly once" eqv "$(nlines "$R/calls" 'restore zqprofile#keys')" 1
-    a=$(calline "$R/calls" 'restore zqprofile#apps'); b=$(calline "$R/calls" 'restore zqprofile#keys')
+    chk "K2 [$sh] with a manifest: the #keys fetch ran exactly once" eqv "$(nlines "$R/calls" 'restore pw-zqprofile#keys')" 1
+    a=$(calline "$R/calls" 'restore pw-zqprofile#apps'); b=$(calline "$R/calls" 'restore pw-zqprofile#keys')
     # NWP-20261210-03: the #apps and #keys restores run as two lanes at once, so their order in the calls file is not
     # fixed; both run, once each, before the landing promotes the .pre dir.
     chk "K2 [$sh] the #apps restore ran too, in its own lane" eval '[ -n "$a" ] && [ -n "$b" ]'
@@ -286,13 +291,13 @@ EOF
       # #keys; nothing it fetched stays staged. A REFUSED sign-in (needkey, probe5, probe2) starts no lane at all.
       case "$fa" in
         blank|blanknet) chk "K3 [$sh] $fa: no keystore-in/11.pre is left" absent "$R/data/nowhere/keystore-in/11.pre" ;;
-        *) chk "K3 [$sh] $fa: no #keys restore was asked of the agent" no_line "$R/calls" 'restore zqprofile#keys' ;;
+        *) chk "K3 [$sh] $fa: no #keys restore was asked of the agent" no_line "$R/calls" 'restore pw-zqprofile#keys' ;;
       esac
       # NWP-20261122-21: lane S, likewise, fetched #sys beside a FAILED vault, and its hold is gone (the snap above covers
       # its file too); a REFUSED sign-in asked for no #sys
       case "$fa" in
-        blank|blanknet) chk "V5 [$sh] $fa: lane S fetched #sys beside the vault, and no acct-hold-11 is left" eval 'has_line "$R/calls" "restore zqprofile#sys" && absent "$R/data/nowhere/acct-hold-11"' ;;
-        *) chk "V5 [$sh] $fa: no #sys restore was asked of the agent, and no acct-hold-11 exists" eval 'no_line "$R/calls" "restore zqprofile#sys" && absent "$R/data/nowhere/acct-hold-11"' ;;
+        blank|blanknet) chk "V5 [$sh] $fa: lane S fetched #sys beside the vault, and no acct-hold-11 is left" eval 'has_line "$R/calls" "restore pw-zqprofile#sys" && absent "$R/data/nowhere/acct-hold-11"' ;;
+        *) chk "V5 [$sh] $fa: no #sys restore was asked of the agent, and no acct-hold-11 exists" eval 'no_line "$R/calls" "restore pw-zqprofile#sys" && absent "$R/data/nowhere/acct-hold-11"' ;;
       esac
       chk "S3 [$sh] $fa: keystore_push was never called" no_line "$R/calls" keystore_push
       command rm -rf "$R"
@@ -363,7 +368,7 @@ EOF
       mkdir -p "$R/data/nowhere/keystore-in/10"; echo p > "$R/data/nowhere/keystore-in/10/com.ex.p.keys"
       run_fn "$R" "$sh" "$u" 'keystore_fetch; keystore_restore'
       chk "S8 [$sh] uid '$u': keystore-in holds only user 10's bundle" eqv "$(cd "$R/data/nowhere/keystore-in" && find . -print | LC_ALL=C sort | tr '\n' ' ')" ". ./10 ./10/com.ex.p.keys "
-      chk "S8 [$sh] uid '$u': no #keys restore was asked of the agent" no_line "$R/calls" 'restore zqprofile#keys'
+      chk "S8 [$sh] uid '$u': no #keys restore was asked of the agent" no_line "$R/calls" 'restore pw-zqprofile#keys'
       chk "S8 [$sh] uid '$u': one skipped line" eqv "$(grep -cF 'IN keystore restore skipped: no user id in scope, 0 bundle(s) staged' "$R/roam.log" 2>/dev/null)" 1
       command rm -rf "$R"
     done
@@ -392,7 +397,7 @@ EOF
     run_fn "$R" "$sh" 11 keystore_restore
     chk "U8 [$sh] keystore-in/11 holds exactly the fetched bundle" eval '[ "$(ls -A "$R/data/nowhere/keystore-in/11" 2>/dev/null)" = com.ex.r.keys ] && held "$R/data/nowhere/keystore-in/11/com.ex.r.keys" r'
     chk "U8 [$sh] no keystore-in/11.pre is left" absent "$R/data/nowhere/keystore-in/11.pre"
-    chk "U8 [$sh] no #keys restore was asked of the agent" no_line "$R/calls" 'restore zqprofile#keys'
+    chk "U8 [$sh] no #keys restore was asked of the agent" no_line "$R/calls" 'restore pw-zqprofile#keys'
     chk "U8 [$sh] one restored line counts the bundle" eqv "$(grep -cF '#keys restored (1 bundle(s))' "$R/roam.log" 2>/dev/null)" 1
     command rm -rf "$R"
 
@@ -464,7 +469,7 @@ L_IKEEP='    if [ -n "$_kso" ] && [ "$_kso" != "$_ksu" ] && userdir_has_record "
 L_KFR='  if [ "$_kfr" = 5 ]; then rm -rf "$_krd" 2>>"$LOG"; return 5; fi'
 L_PROM='  if [ -e "$_krd" ] || ! mv "$_krd.pre" "$_krd" 2>>"$LOG"; then'
 L_PRE='  _krd="$_krd.pre"'
-L_KFETCH='"$AGENT" restore s3 "${name}#keys"'   # NWP-20261208-29: a part of keystore_fetch's agent line (V4)
+L_KFETCH='"$AGENT" restore s3 "$(pw "${name}#keys")"'   # NWP-20261208-29: a part of keystore_fetch's agent line (V4)
 L_HF='      rm -rf "/data/nowhere/acct-hold-$uid" 2>> "$LOG"   # NWP-20261122-21: what lane S staged, account rows in cleartext'
 M_P2='      case "$_ksn" in '"''"'|*[!0-9]*) ;; ??????*) _kso=${_ksn%"${_ksn#?????}"} ;; esac'
 M_P3='    if [ -n "$_kso" ] && userdir_has_record "$_kso"; then _ksj=$((_ksj + 1)); continue; fi'

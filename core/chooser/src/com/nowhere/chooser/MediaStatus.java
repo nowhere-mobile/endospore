@@ -6,10 +6,11 @@ import java.util.List;
  *  writes up to five lines -- "LOADING <done> <total> <nfiles> <name>" while a fetch runs, "DAMAGED <nfiles> <name>"
  *  once a chunk is proven corrupt, "INCOMPLETE <napps> <app>" after a short #media restore, (NWP-20261201-14)
  *  "RESTORING <done B> <total B> <files left>" while the after-gate #media restore has files left, numbers only, and
- *  (NWP-20261207-11) "RESTORE-WAITING", the token alone, after it while that restore is parked on the network --
- *  and the daemon relays them whole, or "IDLE". route() returns {loading, damaged, incomplete, restoring, waiting}:
- *  the first line of each kind, trimmed and whole (a name may hold spaces), null when absent; the waiting slot takes
- *  only a line that equals RESTORE-WAITING. Other lines are ignored and the order does not matter. restoring()
+ *  (NWP-20261207-11) "RESTORE-WAITING", the token alone, after it while that restore is parked on the network, and
+ *  (NWP-20261218-03) "RESTORE-HELD <apps>" while every file it has left is a parked app's held file, a count only --
+ *  and the daemon relays them whole, or "IDLE". route() returns {loading, damaged, incomplete, restoring, waiting,
+ *  held}: the first line of each kind, trimmed and whole (a name may hold spaces), null when absent; the waiting slot
+ *  takes only a line that equals RESTORE-WAITING. Other lines are ignored and the order does not matter. restoring()
  *  validates a RESTORING line and restoringPermille() scales its bytes to the notification's 0-1000 bar
  *  (NWP-20261202-28); restoreWaiting() says whether the notification shows WAITING_BODY. java.* only, so
  *  test-media-status-java.sh compiles it with its cases. */
@@ -22,8 +23,12 @@ final class MediaStatus {
     /** The media notification's body while the after-gate restore is parked on the network (§10 O3, NWP-20261207-11). */
     static final String WAITING_BODY = "Waiting for a network";
 
+    /** NWP-20261218-03: the media notification's title when the user's own photos and files are restored and only a
+     *  parked app's files are left (they arrive at that app's install). */
+    static final String RESTORED_TITLE = "Photos and files restored";
+
     static String[] route(List<String> lines) {
-        String[] out = new String[5];
+        String[] out = new String[6];
         if (lines == null) return out;
         for (String raw : lines) {
             if (raw == null) continue;
@@ -32,7 +37,8 @@ final class MediaStatus {
                     : line.startsWith("DAMAGED") ? 1
                     : line.startsWith("INCOMPLETE") ? 2
                     : line.startsWith("RESTORING") ? 3
-                    : line.equals("RESTORE-WAITING") ? 4 : -1;
+                    : line.equals("RESTORE-WAITING") ? 4
+                    : line.startsWith("RESTORE-HELD") ? 5 : -1;
             if (slot >= 0 && out[slot] == null) out[slot] = line;
         }
         return out;
@@ -62,6 +68,48 @@ final class MediaStatus {
      *  and the RESTORE-WAITING line in slot 4. A lone RESTORE-WAITING line is not a restore. */
     static boolean restoreWaiting(String[] routed) {
         return routed != null && routed.length > 4 && restoring(routed[3]) != null && routed[4] != null;
+    }
+
+    /** NWP-20261218-03: the number of parked apps whose held files are all the after-gate restore has left -- a valid
+     *  RESTORING line in slot 3 and "RESTORE-HELD <apps>" in slot 5, apps 1 to 9 digits and above 0. Anything else
+     *  (no RESTORING line, a missing or extra field, a sign, a non-number, 0) -> 0, the restore still runs. */
+    static int restoreHeld(String[] routed) {
+        if (routed == null || routed.length <= 5 || routed[5] == null || restoring(routed[3]) == null) return 0;
+        String[] f = routed[5].trim().split("\\s+");
+        if (f.length != 2 || !f[0].equals("RESTORE-HELD") || !f[1].matches("[0-9]{1,9}")) return 0;
+        return Integer.parseInt(f[1]);
+    }
+
+    /** NWP-20261218-03: whether the RESTORING notice takes its finished form -- only held app files are left and the
+     *  restore is not parked on the network (RESTORE-WAITING outranks RESTORE-HELD). The finished form has
+     *  RESTORED_TITLE, heldBody, no bar, and is not ongoing, so the user can dismiss it. It never says "waiting": a
+     *  parked app can stay parked all session. */
+    static boolean restoreFinished(boolean waiting, int heldApps) {
+        return !waiting && heldApps > 0;
+    }
+
+    /** NWP-20261218-03: the RESTORING notice's title. */
+    static String restoreTitle(boolean waiting, int heldApps) {
+        return restoreFinished(waiting, heldApps) ? RESTORED_TITLE : RESTORING_TITLE;
+    }
+
+    /** NWP-20261218-03: the RESTORING notice's body: WAITING_BODY while parked, heldBody in the finished form, else
+     *  bytes (the "<done> / <total>" text the caller formats). */
+    static String restoreBody(boolean waiting, int heldApps, String bytes) {
+        if (waiting) return WAITING_BODY;
+        if (restoreFinished(waiting, heldApps)) return heldBody(heldApps);
+        return bytes;
+    }
+
+    /** NWP-20261218-03: whether the RESTORING notice draws its byte bar: every form but the finished one. */
+    static boolean restoreBar(boolean waiting, int heldApps) {
+        return !restoreFinished(waiting, heldApps);
+    }
+
+    /** NWP-20261218-03: the finished form's body, for n parked apps (n above 0). */
+    static String heldBody(int n) {
+        return n == 1 ? "Files for 1 app arrive when it is installed"
+                : "Files for " + n + " apps arrive when they are installed";
     }
 
     /** The determinate bar of a parsed RESTORING line: done/total scaled to 0-1000. A total of 0 is a known size (the

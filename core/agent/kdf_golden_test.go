@@ -79,7 +79,8 @@ func TestKDFGoldens_Recovery(t *testing.T) {
 }
 
 func TestKDFGoldens_ScopeSuffixes(t *testing.T) {
-	want := []string{"", "#de", "#media", "#sys", "#apps", "#keys", "#wallet"}
+	// NWP-20261225-07: #rec is slice 3's record scope (docs/multi-device-convergence.md §1, the #rec row).
+	want := []string{"", "#de", "#media", "#sys", "#apps", "#drm", "#rec", "#keys", "#wallet"}
 	if !reflect.DeepEqual(deleteScopeSuffixes, want) {
 		t.Errorf("deleteScopeSuffixes = %q, want %q: a new scope must be added to nowhere-cloud internal/storekey ScopeSuffixes and to cmd/importwasm importScopeSuffixes in the same change", deleteScopeSuffixes, want)
 	}

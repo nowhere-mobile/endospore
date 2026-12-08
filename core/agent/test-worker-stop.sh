@@ -44,15 +44,15 @@ PY
   conv "$1" "$2"
 }
 mut "m1 the stop call removed" TestWorkerStopAbandonedOdrestoreFreesTheLane "$MAIN" \
-  '(if stopOnGiveUp\(op\) \{\n\t+)stopAbandonedWorker\(lane, op\)' '\1_ = lane'
+  'if stopOnGiveUp\(op\) && stopAbandonedWorker\(lane, op, dl\.endAt\) \{' 'if stopOnGiveUp(op) && false {'
 mut "m2 every op stopped" TestWorkerStopNotSentForOtherOps "$STOP" \
   'return op == "odrestore"' 'return op != ""'
 mut "m3 no wait after the stop" TestWorkerStopWaitsForALateStop "$STOP" \
-  'for i := 0; i < workerStopSamples; i\+\+ \{' 'for i := 0; i < 0; i++ {'
+  'for i := 0; i < samples; i\+\+ \{' 'for i := 0; i < 0; i++ {'
 # m4 is convicted by the ignoring init's sample count and overshoot, never by go test's timeout: that fake reports
 # stopped after workerStopSamples+5 samples, so the unbounded loop ends.
 mut "m4 the sample bound removed" TestWorkerStopBoundedWhenInitIgnoresIt "$STOP" \
-  'for i := 0; i < workerStopSamples; i\+\+ \{' 'for i := 0; i >= 0; i++ {'
+  'for i := 0; i < samples; i\+\+ \{' 'for i := 0; i >= 0; i++ {'
 mut "m5 the ctl.stop label line removed" TestWorkerStopPropertyLabelled "$CTX" \
   'ctl\.stop\$nowhere_roamd[ \t]+u:object_r:ctl_nowhere_roamd_prop:s0\n' ''
 [ "$fails" -eq 0 ] && echo "== all mutations convicted" || { echo "== $fails mutation(s) not convicted"; exit 1; }

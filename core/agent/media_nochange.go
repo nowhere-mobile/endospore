@@ -56,12 +56,12 @@ const mediaNoChangeFullLine = "push: profile %s (#media) full path: %s tombs=%d 
 // (a mediaNoChangeWhy token).
 const mediaNoChangeNotKeptLine = "push: profile %s (#media) no-change record not kept: %s (NWP-20261204-22)\n"
 
-// mediaNoChangeWhy is the closed set of reasons, in arm order: the ten that refuse the exit (mediaNoChangeReason),
+// mediaNoChangeWhy is the closed set of reasons, in arm order: the eleven that refuse the exit (mediaNoChangeReason),
 // then the five that keep no record (mediaNoChangeAfterSeal, mediaNoChangeCommit). Every printed reason is one of
 // these literals, never text built from data.
 var mediaNoChangeWhy = [...]string{
 	"no-record", "head-moved", "receipt-head", "digest-doubt", "digest-changed", "forced-full", "walk-doubt",
-	"seal-force", "cap-bracket", "round-tag",
+	"seal-force", "cap-bracket", "round-tag", "live-list",
 	"refused", "not-landed", "arrivals-waiting", "not-flushed", "stopped",
 }
 
@@ -267,6 +267,9 @@ type mediaNoChangeIn struct {
 	// rndStale: this push writes a round tag and the stored head carries another (NWP-20261217-06, round_tag.go). An
 	// unchanged #media must still publish this round's tag, or the next sign-in reads it as a failed leg (h58 #1).
 	rndStale bool
+	// liveStale: the #media Live list this push publishes differs from the stored head's (NWP-20261223-08,
+	// media_live.go): a sign-out seal must drop its own entry, an entry a day old is refreshed, an expired one drops.
+	liveStale bool
 }
 
 // mediaNoChange reports whether this #media push may end after its walk. Every false removes the record, so a
@@ -299,6 +302,8 @@ func mediaNoChangeReason(in mediaNoChangeIn) string {
 			return "cap-bracket"
 		case in.rndStale:
 			return "round-tag"
+		case in.liveStale:
+			return "live-list"
 		}
 		return ""
 	}()

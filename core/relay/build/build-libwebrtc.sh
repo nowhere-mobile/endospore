@@ -46,8 +46,12 @@ LOOPBACK_LABEL=//nowhere_relay_loopback:relay_loopback
 LOOPBACK_NINJA=nowhere_relay_loopback:relay_loopback
 STAGES="depot_tools fetch sync android-arm64 loopback-host loopback-arm64 loopback-run"
 
-GN_ARGS_ANDROID='target_os="android" target_cpu="arm64" is_debug=false rtc_include_tests=false rtc_build_examples=false rtc_build_tools=false use_siso=false'
-GN_ARGS_LOOPBACK_HOST='target_os="linux" target_cpu="x64" is_debug=false rtc_include_tests=false rtc_build_examples=false rtc_build_tools=false rtc_use_x11=false rtc_include_pulse_audio=false use_siso=false treat_warnings_as_errors=false'
+# android_static_analysis="off": with it on, the Java targets' dependency checks run through a build server that only
+# autoninja starts (AUTONINJA_BUILD_ID); this script runs ninja directly, and the relay needs the native library only.
+# The host loopback turns glib and pipewire off: both pull configs through pkg-config, which the box lacks and
+# the script never installs; the loopback uses neither. Both found by the first box run, 2026-12-01 (NWP-20261201-45).
+GN_ARGS_ANDROID='target_os="android" target_cpu="arm64" is_debug=false rtc_include_tests=false rtc_build_examples=false rtc_build_tools=false use_siso=false android_static_analysis="off"'
+GN_ARGS_LOOPBACK_HOST='target_os="linux" target_cpu="x64" is_debug=false rtc_include_tests=false rtc_build_examples=false rtc_build_tools=false rtc_use_x11=false rtc_include_pulse_audio=false use_siso=false treat_warnings_as_errors=false use_glib=false rtc_use_pipewire=false'
 GN_ARGS_LOOPBACK_ARM64="$GN_ARGS_ANDROID treat_warnings_as_errors=false"
 
 DRY_RUN=0
@@ -258,6 +262,10 @@ stage_depot_tools() {
     run mv -- "$DT.partial" "$DT"
   fi
   run git -C "$DT" checkout --force --detach "$DEPOT_TOOLS_REV"
+  # With DEPOT_TOOLS_UPDATE=0 no tool bootstraps depot_tools by itself, so fetch fails with "python3_bin_reldir.txt not
+  # found" (the first box run, 2026-12-01). ensure_bootstrap installs its pinned python and CIPD tools into $DT, using
+  # the work dir's caches exported above, and is a no-op once done.
+  run "$DT/ensure_bootstrap"
   if [ "$DRY_RUN" = 1 ]; then return 0; fi
   head=$(git -C "$DT" rev-parse HEAD)
   if [ "$head" != "$DEPOT_TOOLS_REV" ]; then fail "depot_tools: checkout is at $head, not the pin $DEPOT_TOOLS_REV"; fi

@@ -21,6 +21,18 @@ public final class HoldNoticeCases {
         ok("pause".equals(HoldNotice.HOLD_PAUSE) && "stop".equals(HoldNotice.HOLD_STOP), "C1 the words are pause and stop");
         ok(!HoldNotice.HOLD_PAUSE.equals(HoldNotice.HOLD_STOP), "C1 the two words differ");
 
+        // C3 (NWP-20261223-14): the pausing line, only while a sweep runs and the hold is PAUSED.
+        ok("Pausing after Maps…".equals(HoldNotice.line(true, SweepHold.State.PAUSED, "Pausing after Maps…")),
+                "C3 running, PAUSED, a record: the recorded line");
+        ok("Pausing…".equals(HoldNotice.line(true, SweepHold.State.PAUSED, null)),
+                "C3 running, PAUSED, no record (a sweep with no card): Pausing…");
+        ok(HoldNotice.line(true, SweepHold.State.NONE, "Pausing after Maps…") == null, "C3 running, NONE: no line");
+        ok(HoldNotice.line(true, SweepHold.State.STOPPED, "Pausing after Maps…") == null, "C3 running, STOPPED: no line");
+        for (SweepHold.State s : SweepHold.State.values()) {
+            ok(HoldNotice.line(false, s, "Pausing after Maps…") == null && HoldNotice.line(false, s, null) == null,
+                    "C3 no sweep running, " + s + ": no line");
+        }
+
         // C2: SweepJoin.running() follows the walk, a rerun included.
         SweepJoin.reset();
         ok(!SweepJoin.running(), "C2 idle: not running");

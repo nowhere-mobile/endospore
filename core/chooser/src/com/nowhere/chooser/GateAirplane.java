@@ -1,13 +1,16 @@
 package com.nowhere.chooser;
 
 /**
- * The gate Settings "Airplane mode" switch's pure decisions (NWP-20261109-21; docs/product-decisions.md, 2026-10-20,
+ * The gate's "Airplane mode" control's pure decisions (NWP-20261109-21; docs/product-decisions.md, 2026-10-20,
  * "twenty-eight recommendations accepted", Q072, its changed recommendation).
  *
  * <p>The value the owner sets here is the gate's own: roamd's dtclaim records the phone's airplane value as the
  * baseline when the next session first comes to the front (only when no record exists) and dtrelease restores it at
  * that session's release. Residual: while a session's record exists (a parked session), its release puts the
  * recorded value back over a flip made here.
+ *
+ * <p>NWP-20261225-14 (docs/product-decisions.md 2026-12-03): the control is the gate shade's Airplane mode tile; gate
+ * Settings had it as a switch until then. GateShade.airplaneSub words the tile from toast.
  *
  * <p>Pure java.lang: core/vendor-common/bin/test-gate-airplane-java.sh compiles this file directly.
  */

@@ -400,7 +400,7 @@ func TestSigninSummaryPrefetchCountsCapCalls(t *testing.T) {
 	}
 }
 
-// The nineteen lines a sign-in writes, every field at its widest, fit the reader's bound and read back.
+// The 26 lines a sign-in writes, every field at its widest, fit the reader's bound and read back.
 func TestSigninSummaryWidestFits(t *testing.T) {
 	n := "999999999999"
 	b15 := "999999999999999"
@@ -413,14 +413,28 @@ func TestSigninSummaryWidestFits(t *testing.T) {
 	b.WriteString("v=1 scope=media " + wide + " user_files=" + n + " user_bytes=999999999999999 other_files=" + n + " other_bytes=999999999999999" +
 		" split=1 bg_files=" + n + " bg_bytes=" + b15 + " pre_other_files=" + n + " pre_other_bytes=" + b15 + "\n") // NWP-20261217-03
 	b.WriteString("v=1 parked apps=999999999 ce_kib=" + n + " de_kib=" + n + "\n")
-	for _, w := range []string{"in", "reap", "reap", "reown", "reown", "reown", "acct", "home", "create", "switch"} { // NWP-20261211-16: the gate's three
-		b.WriteString("v=1 phase=" + w + " ms=" + n + "\n")
+	// NWP-20261211-16: the gate's three. NWP-20261226-10: the restore's three sub-steps, in_vault, in_lanes and in_tail.
+	for _, w := range []string{"in", "reap", "reap", "reown", "reown", "reown", "acct", "home", "create", "switch", "in_vault", "in_lanes", "in_tail"} {
+		b.WriteString("v=1 phase=" + w + " ms=" + n + " procs=" + n + "\n") // NWP-20261224-10: procs on every phase line
 	}
 	n9 := "999999999" // NWP-20261208-01: the #apps index count and the last #apps seal's record
 	b.WriteString("v=1 appsindex pkgs=" + n9 + "\n")
 	b.WriteString("v=1 appsseal stored=" + n9 + " dormant=" + n9 + " adopted=" + n9 + " carried=" + n9 + " dropped=" + n9 +
 		" published=" + n9 + " lost=" + n9 + " vanished=" + n9 + " guard=refused\n")
 	b.WriteString("v=1 recbase kind=call rows=" + n9 + " dup=" + n9 + " field_bytes=" + n + " table_bytes=" + n + "\n") // NWP-20261217-05
+	// NWP-20261224-02: the sms and mms base tables' lines.
+	b.WriteString("v=1 recbase kind=sms rows=" + n9 + " dup=" + n9 + " field_bytes=" + n + " table_bytes=" + n + "\n")
+	b.WriteString("v=1 recbase kind=mms rows=" + n9 + " dup=" + n9 + " field_bytes=" + n + " media=" + n + " table_bytes=" + n + "\n")
+	// NWP-20261225-06: the contacts base table's line.
+	b.WriteString("v=1 recbase kind=contact rows=" + n9 + " unminted=" + n9 + " multi=" + n9 + " deleted=" + n9 + " dup=" + n9 +
+		" synced=" + n9 + " field_bytes=" + n + " table_bytes=" + n + "\n")
+	b.WriteString("v=1 recbase kind=event rows=" + n9 + " nouid=" + n9 + " deleted=" + n9 + " dup=" + n9 + " synced=" + n9 +
+		" field_bytes=" + n + " table_bytes=" + n + "\n") // NWP-20261225-08: the calendar's base table
+	// NWP-20261218-11: the three mem phases and the daemon's hwm.
+	for _, p := range []string{"gate", "start", "home"} {
+		b.WriteString("v=1 mem phase=" + p + " avail_kib=" + n + " swap_used_kib=" + n + "\n")
+	}
+	b.WriteString("v=1 mem daemon_hwm_kib=" + n + "\n")
 	if b.Len() > signinSummaryMaxBytes {
 		t.Fatalf("the widest file is %d bytes, over the reader's %d", b.Len(), signinSummaryMaxBytes)
 	}
@@ -446,6 +460,124 @@ func TestSigninSummaryWidestFits(t *testing.T) {
 	}
 	if got["signin_recbase_call_dup"] != n9 || got["signin_recbase_call_table_bytes"] != n {
 		t.Errorf("the widest file: recbase dup %q table_bytes %q", got["signin_recbase_call_dup"], got["signin_recbase_call_table_bytes"])
+	}
+	if got["signin_recbase_sms_dup"] != n9 || got["signin_recbase_sms_table_bytes"] != n || got["signin_recbase_mms_media"] != n ||
+		got["signin_recbase_mms_table_bytes"] != n {
+		t.Errorf("the widest file: recbase sms dup %q table_bytes %q, mms media %q table_bytes %q", got["signin_recbase_sms_dup"],
+			got["signin_recbase_sms_table_bytes"], got["signin_recbase_mms_media"], got["signin_recbase_mms_table_bytes"])
+	}
+	if got["signin_recbase_contact_synced"] != n9 || got["signin_recbase_contact_table_bytes"] != n {
+		t.Errorf("the widest file: recbase contact synced %q table_bytes %q", got["signin_recbase_contact_synced"],
+			got["signin_recbase_contact_table_bytes"])
+	}
+	if got["signin_recbase_event_synced"] != n9 || got["signin_recbase_event_table_bytes"] != n {
+		t.Errorf("the widest file: recbase event synced %q table_bytes %q", got["signin_recbase_event_synced"],
+			got["signin_recbase_event_table_bytes"])
+	}
+	t.Logf("the widest file: %d keys", len(got))
+	if got["signin_mem_start_swap_used_kib"] != n || got["signin_mem_daemon_hwm_kib"] != n {
+		t.Errorf("the widest file: mem start swap_used %q hwm %q", got["signin_mem_start_swap_used_kib"], got["signin_mem_daemon_hwm_kib"])
+	}
+	if got["signin_reown_procs"] != "2999999999997" || got["signin_in_procs"] != n || got["signin_switch_procs"] != n {
+		t.Errorf("the widest file: reown procs %q in procs %q switch procs %q", got["signin_reown_procs"], got["signin_in_procs"],
+			got["signin_switch_procs"])
+	}
+	for _, w := range []string{"in_vault", "in_lanes", "in_tail"} { // NWP-20261226-10
+		if got["signin_"+w+"_ms"] != n || got["signin_"+w+"_procs"] != n {
+			t.Errorf("the widest file: %s ms %q procs %q", w, got["signin_"+w+"_ms"], got["signin_"+w+"_procs"])
+		}
+	}
+}
+
+// NWP-20261226-10 (backlog: A sign-in starts a process for nearly every step, ..., step 2a): roamd splits the `in`
+// arm's restore into in_vault, in_lanes and in_tail. Each word gives signin_<word>_ms and signin_<word>_procs; its
+// lines ADD (both in-vault paths write in_vault, and none is a once-phase); a line without procs gives the ms key only;
+// any other in_* word stays outside the file's shapes.
+func TestSigninSummaryInSubsteps(t *testing.T) {
+	got := signinSummaryStatus(signinSummaryPlant(t, t.TempDir(), "s",
+		"v=1 phase=in_vault ms=41000 procs=310\n"+
+			"v=1 phase=in_lanes ms=52000 procs=1490\n"+
+			"v=1 phase=in_tail ms=7000 procs=120\n"+
+			"v=1 phase=in_vault ms=500 procs=4\n"+
+			"v=1 phase=in_lanes ms=8\n"+
+			"v=1 phase=in_tail ms=3 procs=2\n"+
+			"v=1 phase=in ms=110000 procs=2000\n"))
+	want := map[string]string{
+		"signin_in_vault_ms": "41500", "signin_in_vault_procs": "314",
+		"signin_in_lanes_ms": "52008", "signin_in_lanes_procs": "1490", // the second line has no count: the first one's stays
+		"signin_in_tail_ms": "7003", "signin_in_tail_procs": "122",
+		"signin_in_ms": "110000", "signin_in_procs": "2000",
+	}
+	if len(got) != len(want) {
+		t.Errorf("%d keys %v, want %v", len(got), got, want)
+	}
+	for k, v := range want {
+		if got[k] != v {
+			t.Errorf("%s = %q, want %q", k, got[k], v)
+		}
+	}
+	for _, w := range []string{"in_vault", "in_lanes", "in_tail"} {
+		got := signinSummaryStatus(signinSummaryPlant(t, t.TempDir(), "s", "v=1 phase="+w+" ms=12\n"))
+		if len(got) != 1 || got["signin_"+w+"_ms"] != "12" {
+			t.Errorf("a %s line without procs: %v, want only signin_%s_ms=12", w, got, w)
+		}
+	}
+	// An in_* word roamd does not write gives no key of its own: the line is of no accepted shape, so the file is
+	// unreadable, as for any other unknown phase word.
+	got = signinSummaryStatus(signinSummaryPlant(t, t.TempDir(), "s", "v=1 phase=in_vault ms=1 procs=1\nv=1 phase=in_other ms=1 procs=1\n"))
+	if len(got) != 1 || got["signin_summary"] != "unreadable" || got["signin_in_other_ms"] != "" {
+		t.Errorf("an in_other line: %v, want exactly signin_summary=unreadable", got)
+	}
+}
+
+// NWP-20261224-10 (backlog: A sign-in starts a process for nearly every step, ...): a phase line's procs=<n> gives
+// signin_<phase>_procs. The reap and reown lines add it as they add their ms; a once-phase's later line replaces it; a
+// phase none of whose lines carries it gives no procs key.
+func TestSigninSummaryPhaseProcs(t *testing.T) {
+	got := signinSummaryStatus(signinSummaryPlant(t, t.TempDir(), "s",
+		"v=1 phase=reap ms=25000 procs=40\n"+
+			"v=1 phase=reown ms=30000 procs=1200\n"+
+			"v=1 phase=reown ms=2000 procs=35\n"+
+			"v=1 phase=acct ms=1500\n"+
+			"v=1 phase=reap ms=60000\n"+
+			"v=1 phase=in ms=320000 procs=9000\n"+
+			"v=1 phase=home ms=5 procs=7\n"+
+			"v=1 phase=create ms=6 procs=8\n"+
+			"v=1 phase=home ms=9 procs=11\n"+
+			"v=1 phase=create ms=10\n"))
+	want := map[string]string{
+		"signin_reap_ms": "85000", "signin_reap_procs": "40", // the second reap line has no count: the first one's stays
+		"signin_reown_ms": "32000", "signin_reown_procs": "1235", // both reown lines: ms and procs each summed
+		"signin_acct_ms": "1500", // no count, no key
+		"signin_in_ms":   "320000", "signin_in_procs": "9000",
+		"signin_home_ms": "9", "signin_home_procs": "11", // a once-phase: the later line replaces
+		"signin_create_ms": "10", // the later create line has no count: the earlier count is dropped with its ms
+	}
+	if len(got) != len(want) {
+		t.Errorf("%d keys %v, want %v", len(got), got, want)
+	}
+	for k, v := range want {
+		if got[k] != v {
+			t.Errorf("%s = %q, want %q", k, got[k], v)
+		}
+	}
+	// A line without procs stays valid and gives no procs key (TestSigninSummaryStatusFull pins the whole old shape).
+	got = signinSummaryStatus(signinSummaryPlant(t, t.TempDir(), "s", "v=1 phase=reown ms=3\n"))
+	if len(got) != 1 || got["signin_reown_ms"] != "3" {
+		t.Errorf("a line without procs: %v, want only signin_reown_ms=3", got)
+	}
+	for _, c := range []struct{ label, body string }{
+		{"letters in procs", "v=1 phase=reown ms=3 procs=12a\n"},
+		{"13 digits in procs", "v=1 phase=reown ms=3 procs=1234567890123\n"},
+		{"a negative procs", "v=1 phase=reown ms=3 procs=-1\n"},
+		{"an empty procs", "v=1 phase=reown ms=3 procs=\n"},
+		{"procs before ms", "v=1 phase=reown procs=3 ms=3\n"},
+		{"two procs fields", "v=1 phase=reown ms=3 procs=1 procs=2\n"},
+	} {
+		got := signinSummaryStatus(signinSummaryPlant(t, t.TempDir(), "s", "v=1 phase=in ms=1 procs=1\n"+c.body))
+		if len(got) != 1 || got["signin_summary"] != "unreadable" {
+			t.Errorf("%s: %v, want exactly signin_summary=unreadable", c.label, got)
+		}
 	}
 }
 
@@ -1070,6 +1202,119 @@ func TestSigninSummaryMediaSplitReader(t *testing.T) {
 		got := signinSummaryStatus(signinSummaryPlant(t, t.TempDir(), "s", c.body+"\n"))
 		if len(got) != 1 || got["signin_summary"] != "unreadable" {
 			t.Errorf("%s: %v, want exactly signin_summary=unreadable", c.label, got)
+		}
+	}
+}
+
+// NWP-20261224-02: rec_sms.go's two lines reach their keys beside the call line's, and a malformed one makes the file
+// unreadable, as any other line does.
+func TestSigninSummaryRecSms(t *testing.T) {
+	got := signinSummaryStatus(signinSummaryPlant(t, t.TempDir(), "s",
+		"v=1 recbase kind=call rows=7 dup=0 field_bytes=203 table_bytes=519\n"+
+			"v=1 recbase kind=sms rows=40 dup=2 field_bytes=4100 table_bytes=2900\n"+
+			"v=1 recbase kind=mms rows=5 dup=1 field_bytes=600 media=3 table_bytes=400\n"))
+	want := map[string]string{
+		"signin_recbase_call_rows": "7", "signin_recbase_call_dup": "0", "signin_recbase_call_field_bytes": "203",
+		"signin_recbase_call_table_bytes": "519",
+		"signin_recbase_sms_rows":         "40", "signin_recbase_sms_dup": "2", "signin_recbase_sms_field_bytes": "4100",
+		"signin_recbase_sms_table_bytes": "2900",
+		"signin_recbase_mms_rows":        "5", "signin_recbase_mms_dup": "1", "signin_recbase_mms_field_bytes": "600",
+		"signin_recbase_mms_media": "3", "signin_recbase_mms_table_bytes": "400",
+	}
+	if len(got) != len(want) {
+		t.Errorf("%d keys %v, want %v", len(got), got, want)
+	}
+	for k, v := range want {
+		if got[k] != v {
+			t.Errorf("%s = %q, want %q", k, got[k], v)
+		}
+	}
+	for _, bad := range []string{
+		"v=1 recbase kind=sms rows=1 dup=0 field_bytes=2",
+		"v=1 recbase kind=sms rows=1 dup=0 field_bytes=2 media=1 table_bytes=3",
+		"v=1 recbase kind=mms rows=1 dup=0 field_bytes=2 table_bytes=3",
+		"v=1 recbase kind=mms rows=1 dup=0 field_bytes=2 table_bytes=3 media=1",
+		"v=1 recbase kind=mms rows=1 dup=0 field_bytes=2 media=x table_bytes=3",
+		"v=1 recbase kind=sms rows=1234567890 dup=0 field_bytes=2 table_bytes=3",
+		"v=1 recbase kind=sms rows=1 dup=0 field_bytes=2 table_bytes=3 extra=1",
+	} {
+		if g := signinSummaryStatus(signinSummaryPlant(t, t.TempDir(), "s", "v=1 phase=in ms=5\n"+bad+"\n")); g["signin_summary"] != "unreadable" || len(g) != 1 {
+			t.Errorf("malformed %q: %v, want unreadable alone", bad, g)
+		}
+	}
+}
+
+// NWP-20261225-06: rec_contact.go's line reaches its eight keys beside the sms ones, and a malformed one makes the file
+// unreadable, as any other line does.
+func TestSigninSummaryRecContact(t *testing.T) {
+	got := signinSummaryStatus(signinSummaryPlant(t, t.TempDir(), "s",
+		"v=1 recbase kind=sms rows=40 dup=2 field_bytes=4100 table_bytes=2900\n"+
+			"v=1 recbase kind=contact rows=12 unminted=3 multi=1 deleted=2 dup=1 synced=30 field_bytes=4321 table_bytes=321\n"))
+	want := map[string]string{
+		"signin_recbase_sms_rows": "40", "signin_recbase_sms_dup": "2", "signin_recbase_sms_field_bytes": "4100",
+		"signin_recbase_sms_table_bytes": "2900",
+		"signin_recbase_contact_rows":    "12", "signin_recbase_contact_unminted": "3", "signin_recbase_contact_multi": "1",
+		"signin_recbase_contact_deleted": "2", "signin_recbase_contact_dup": "1", "signin_recbase_contact_synced": "30",
+		"signin_recbase_contact_field_bytes": "4321", "signin_recbase_contact_table_bytes": "321",
+	}
+	if len(got) != len(want) {
+		t.Errorf("%d keys %v, want %v", len(got), got, want)
+	}
+	for k, v := range want {
+		if got[k] != v {
+			t.Errorf("%s = %q, want %q", k, got[k], v)
+		}
+	}
+	for _, bad := range []string{
+		"v=1 recbase kind=contact rows=1 unminted=0 multi=0 deleted=0 dup=0 synced=0 field_bytes=2",
+		"v=1 recbase kind=contact rows=1 multi=0 unminted=0 deleted=0 dup=0 synced=0 field_bytes=2 table_bytes=3",
+		"v=1 recbase kind=contact rows=1 unminted=0 multi=0 deleted=0 dup=0 field_bytes=2 table_bytes=3",
+		"v=1 recbase kind=contact rows=1 unminted=x multi=0 deleted=0 dup=0 synced=0 field_bytes=2 table_bytes=3",
+		"v=1 recbase kind=contact rows=1234567890 unminted=0 multi=0 deleted=0 dup=0 synced=0 field_bytes=2 table_bytes=3",
+		"v=1 recbase kind=contact rows=1 unminted=0 multi=0 deleted=0 dup=0 synced=0 field_bytes=2 table_bytes=3 extra=1",
+		"v=1 recbase kind=contacts rows=1 unminted=0 multi=0 deleted=0 dup=0 synced=0 field_bytes=2 table_bytes=3",
+	} {
+		if g := signinSummaryStatus(signinSummaryPlant(t, t.TempDir(), "s", "v=1 phase=in ms=5\n"+bad+"\n")); g["signin_summary"] != "unreadable" || len(g) != 1 {
+			t.Errorf("malformed %q: %v, want unreadable alone", bad, g)
+		}
+	}
+}
+
+// NWP-20261225-08: rec_event.go's line reaches its seven keys beside the sms and mms lines' keys, which read as before,
+// and a malformed one makes the file unreadable, as any other line does.
+func TestSigninSummaryRecEvent(t *testing.T) {
+	got := signinSummaryStatus(signinSummaryPlant(t, t.TempDir(), "s",
+		"v=1 recbase kind=sms rows=40 dup=2 field_bytes=4100 table_bytes=2900\n"+
+			"v=1 recbase kind=mms rows=5 dup=1 field_bytes=600 media=3 table_bytes=400\n"+
+			"v=1 recbase kind=event rows=12 nouid=3 deleted=2 dup=1 synced=57 field_bytes=2048 table_bytes=1100\n"))
+	want := map[string]string{
+		"signin_recbase_sms_rows": "40", "signin_recbase_sms_dup": "2", "signin_recbase_sms_field_bytes": "4100",
+		"signin_recbase_sms_table_bytes": "2900",
+		"signin_recbase_mms_rows":        "5", "signin_recbase_mms_dup": "1", "signin_recbase_mms_field_bytes": "600",
+		"signin_recbase_mms_media": "3", "signin_recbase_mms_table_bytes": "400",
+		"signin_recbase_event_rows": "12", "signin_recbase_event_nouid": "3", "signin_recbase_event_deleted": "2",
+		"signin_recbase_event_dup": "1", "signin_recbase_event_synced": "57", "signin_recbase_event_field_bytes": "2048",
+		"signin_recbase_event_table_bytes": "1100",
+	}
+	if len(got) != len(want) {
+		t.Errorf("%d keys %v, want %v", len(got), got, want)
+	}
+	for k, v := range want {
+		if got[k] != v {
+			t.Errorf("%s = %q, want %q", k, got[k], v)
+		}
+	}
+	for _, bad := range []string{
+		"v=1 recbase kind=event rows=1 nouid=0 deleted=0 dup=0 synced=0 field_bytes=2",
+		"v=1 recbase kind=event rows=1 dup=0 field_bytes=2 table_bytes=3",
+		"v=1 recbase kind=event rows=1 nouid=0 deleted=0 dup=0 field_bytes=2 table_bytes=3",
+		"v=1 recbase kind=event rows=1 nouid=0 deleted=0 dup=0 synced=x field_bytes=2 table_bytes=3",
+		"v=1 recbase kind=event rows=1 deleted=0 nouid=0 dup=0 synced=0 field_bytes=2 table_bytes=3",
+		"v=1 recbase kind=event rows=1234567890 nouid=0 deleted=0 dup=0 synced=0 field_bytes=2 table_bytes=3",
+		"v=1 recbase kind=event rows=1 nouid=0 deleted=0 dup=0 synced=0 field_bytes=2 table_bytes=3 extra=1",
+	} {
+		if g := signinSummaryStatus(signinSummaryPlant(t, t.TempDir(), "s", "v=1 phase=in ms=5\n"+bad+"\n")); g["signin_summary"] != "unreadable" || len(g) != 1 {
+			t.Errorf("malformed %q: %v, want unreadable alone", bad, g)
 		}
 	}
 }

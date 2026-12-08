@@ -26,6 +26,11 @@
 # a form of (1) and (3). The package-filtered call used to return before the INTERNET default, and the sign-out then
 # captured the unset Network as a deny line. Now that call runs the default; a sign-in call with no file still does not.
 #
+# The U cases (NWP-20261220-01, candidate (1), part (1)): a package-filtered call gives PKGFILTER the INTERNET default
+# even when the -3 read does not list it (an archived placeholder at B=unlisted, a real app still mid-install that -3
+# omits, a failed, partial or empty read). The two carried-line skips still win, the package is still not recorded, a
+# sign-in call still walks the list only, no other unlisted package is granted, and the skip path still runs no pm.
+#
 #   bash test-grant-internet-candidates.sh            # the table and the cases
 #   bash test-grant-internet-candidates.sh --mutate   # ... plus mutations that must each CONVICT under every shell
 set -uo pipefail
@@ -47,7 +52,8 @@ CAM=android.permission.CAMERA
 INET=android.permission.INTERNET
 SKIP="] GRANT (%s) -> skipped: granted this session, not a first install"
 
-# POSIX sh. $D/real: packages with code. $D/ph: archived placeholders. $D/A, $D/B: the two switches. $D/granted is a
+# POSIX sh. $D/real: packages with code. $D/ph: archived placeholders. $D/A, $D/B: the two switches. $D/hide: real
+# packages that -3 (not -a) omits, as for an app still mid-install; pm grant still reaches them. $D/granted is a
 # log of `+ <pkg> <perm>` / `- <pkg> <perm>`; the last line for a pair is its state. Appends only, so the concurrent
 # grant subshells cannot lose a line. Every pm list call adds a `list` line to $D/calls.
 STUBS='
@@ -57,9 +63,10 @@ pm() {
     "list packages")
       echo "list $*" >> "$D/calls"
       [ -e "$D/listfail" ] && return 1
+      [ -e "$D/listempty" ] && return 0
       [ -e "$D/listpartial" ] && { echo "package:$(head -1 "$D/real")"; return 1; }
       [ -e "$D/late" ] && cp "$D/late" "$PFPATH"
-      sed "s/^/package:/" "$D/real"
+      if [ -e "$D/hide" ]; then grep -vxF -f "$D/hide" "$D/real" | sed "s/^/package:/"; else sed "s/^/package:/" "$D/real"; fi
       case " $* " in *" -a "*) sed "s/^/package:/" "$D/ph" ;; *) [ "$(cat "$D/B")" = listed ] && sed "s/^/package:/" "$D/ph" ;; esac
       return 0 ;;
     "grant --user")  echo "grant $4 $5"  >> "$D/calls"; pm_ok "$4" || return 1; echo "+ $4 $5" >> "$D/granted" ;;
@@ -143,7 +150,7 @@ declined_once() { local got; got=$(grep -cxF -- "$1" "$D/state/.declined.$UIDV" 
 clean() { [ -s "$D/unexpected" ] && why="$why unmodelled: $(tr '\n' ';' < "$D/unexpected");"; [ ! -e "$D/state/.grantok" ] || why="$why .grantok left behind;"; command rm -rf "$D"; }
 
 suite() {  # suite <roamd.sh> <shells> [quiet] -> 0 all ok, 1 a case failed, 2 the harness could not run
-  local f="$1" shells="$2" quiet="${3:-}" fn p=0 x=0 sh rc NL why got want note va vb c
+  local f="$1" shells="$2" quiet="${3:-}" fn p=0 x=0 sh rc NL why got want note va vb c c2
   ok() { p=$((p+1)); [ -n "$quiet" ] || printf '  ok    %s\n' "$1"; }
   no() { x=$((x+1)); [ -n "$quiet" ] || printf '  FAIL  %s\n' "$1"; }
   verdict() { if [ -z "$why" ]; then ok "$1 [$sh]"; else no "$1 [$sh] --$why"; fi; }
@@ -267,11 +274,72 @@ suite() {  # suite <roamd.sh> <shells> [quiet] -> 0 all ok, 1 a case failed, 2 t
     no_flags; declined_once $X; clean
     verdict "N5b no file at the start of the call: a file that appears later starts no flags pass"
 
-    # N6: the -3 list fails on the no-file path: the default has no list to run on, and nothing is recorded.
+    # N6: the -3 list fails on the no-file path. PKGFILTER still gets its default (NWP-20261220-01, U5), and nothing is
+    # recorded.
     why=""; CALLS="touch \"\$D/listfail\"${NL}$INSTALL" run "$fn" "$sh" ok unlisted NOFILE "$R$NL" "$X$NL"
     [ -s "$D/state/.granted.$UIDV" ] && why="$why .granted holds '$(tr '\n' ' ' < "$D/state/.granted.$UIDV")';"
-    lists_per_step 1; logged "] GRANT ($X) -> 0 perms (no file) + 0 INTERNET default(s) (user $UIDV)"; clean
+    lists_per_step 1; logged "] GRANT ($X) -> 0 perms (no file) + 1 INTERNET default(s) (user $UIDV)"; clean
     verdict "N6 no file: a failed list records nothing"
+
+    # The U cases (NWP-20261220-01). com.x is absent from the -3 read in each filtered call: an archived placeholder
+    # (B=unlisted) or a real app the read omits ($D/hide). Each runs with a nowhere-perms file and without one.
+    local form perms fl lf real ph pre
+    for form in placeholder midinstall; do
+      for perms in FILE NOFILE; do
+        if [ "$form" = placeholder ]; then real="$R$NL"; ph="$X$NL"; pre=""; else real="$R$NL$X$NL"; ph=""; pre="printf '%s\n' $X > \"\$D/hide\"$NL"; fi
+        if [ "$perms" = FILE ]; then c="$NOLINE"; fl="-> 0 perms + 1 INTERNET default(s)"; else c=NOFILE; fl="-> 0 perms (no file) + 1 INTERNET default(s)"; fi
+
+        # U1: the filtered call grants PKGFILTER its default.
+        why=""; CALLS="${pre}step first${NL}grant_perms_for $UIDV $X 0" run "$fn" "$sh" ok unlisted "$c" "$real" "$ph"
+        got=$(inet $X); [ "$got" = granted ] || why="$why INTERNET is $got;"
+        count 1 "grant $X $INET"; logged "] GRANT ($X) $fl"; clean
+        verdict "U1 $form $perms: an unlisted package gets its INTERNET default"
+
+        # U2: it is not recorded; its next filtered call, now listed, runs the grant phase again and records it.
+        if [ "$form" = placeholder ]; then c2="install_app $X"; else c2="rm -f \"\$D/hide\""; fi
+        why=""; CALLS="${pre}step first${NL}grant_perms_for $UIDV $X 0${NL}step check${NL}cp \"\$STATE/.granted.$UIDV\" \"\$D/rec1\" 2>/dev/null${NL}$c2${NL}step second${NL}grant_perms_for $UIDV $X 0" run "$fn" "$sh" ok unlisted "$c" "$real" "$ph"
+        [ -s "$D/rec1" ] && why="$why .granted after the first call holds '$(tr '\n' ' ' < "$D/rec1")';"
+        count 2 "grant $X $INET"; skipped 0 $X; recorded "$X "; lists_per_step 1 0 1; clean
+        verdict "U2 $form $perms: not recorded, and the next call grants again"
+
+        # U5: a failed list, a list that fails after partial output, and an empty list: PKGFILTER still gets it.
+        for lf in listfail listpartial listempty; do
+          why=""; CALLS="${pre}touch \"\$D/$lf\"${NL}step first${NL}grant_perms_for $UIDV $X 0" run "$fn" "$sh" ok unlisted "$c" "$real" "$ph"
+          count 1 "grant $X $INET"; recorded ""; lists_per_step 1; logged "] GRANT ($X) $fl"; clean
+          verdict "U5 $form $perms $lf: the unlisted package gets its default, nothing is recorded"
+        done
+      done
+
+      # U3: a carried deny line still wins: no grant.
+      why=""; CALLS="${pre}step first${NL}grant_perms_for $UIDV $X 0" run "$fn" "$sh" ok unlisted "$DENY" "$real" "$ph"
+      count 0 "grant $X $INET"; logged "] GRANT ($X) -> 2 perms + 0 INTERNET default(s)"; clean
+      verdict "U3 $form: a carried deny line wins"
+
+      # U4: a carried INTERNET grant line: one per-line grant and no default.
+      why=""; CALLS="${pre}step first${NL}grant_perms_for $UIDV $X 0" run "$fn" "$sh" ok unlisted "$X $INET${NL}$NOLINE" "$real" "$ph"
+      count 1 "grant $X $INET"; logged "] GRANT ($X) -> 1 perms + 0 INTERNET default(s)"; clean
+      verdict "U4 $form: a carried INTERNET grant line, no second grant"
+
+      # U6: a sign-in call with the package unlisted grants it nothing.
+      why=""; CALLS="${pre}$signin" run "$fn" "$sh" ok unlisted "$NOLINE" "$real" "$ph"
+      count 0 "grant $X $INET"; count 1 "grant $R $INET"; clean
+      verdict "U6 $form: a sign-in call does not grant an unlisted package"
+    done
+
+    # U7: another unlisted package is not granted by a filtered call for PKGFILTER.
+    why=""; CALLS="step first${NL}grant_perms_for $UIDV $X 0" run "$fn" "$sh" ok unlisted "$NOLINE" "$R$NL" "$X$NL$Y$NL"
+    count 1 "grant $X $INET"; count 0 "grant $Y $INET"; clean
+    verdict "U7 a filtered call grants no other unlisted package"
+
+    # U8: a recorded package's update takes the skip path: no list and no pm, even when -3 now omits it.
+    why=""; CALLS="step first${NL}grant_perms_for $UIDV $X 0${NL}printf '%s\n' $X > \"\$D/hide\"${NL}step update${NL}grant_perms_for $UIDV $X 0" run "$fn" "$sh" ok unlisted "$NOLINE" "$R$NL$X$NL" ""
+    skipped 1 $X; quiet_after update; lists_per_step 1 0; clean
+    verdict "U8 the skip path runs no grant for an unlisted package"
+
+    # U9: a batch cache that lacks PKGFILTER forces a fresh read; that read omits it too, and the default still runs.
+    why=""; CALLS="printf '%s\n' $X > \"\$D/hide\"${NL}printf '%s\n' $R > \"\$STATE/.odbatch3.$UIDV.b0123abcd\"${NL}step first${NL}grant_perms_for $UIDV $X 0 b0123abcd.2.3" run "$fn" "$sh" ok unlisted "$NOLINE" "$R$NL$X$NL" ""
+    lists_per_step 1; count 1 "grant $X $INET"; recorded ""; clean
+    verdict "U9 a batch cache without the package: a fresh read, the default, no record"
   done
   [ -n "$quiet" ] || printf '  -- %d ok, %d failed\n' "$p" "$x"
   [ "$x" -eq 0 ] && return 0 || return 1
@@ -286,16 +354,18 @@ suite "$SUT" "$ALLSHELLS"; rc=$?
 if [ "$MUTATE" = yes ]; then
   echo
   echo "mutations (each must CONVICT under every shell):"
-  mutate() {  # <label> <sed program>
-    local label="$1" prog="$2" mf r msh
+  mutate() {  # <label> <sed program> [<case>] -- with <case>, a conviction must include a FAIL line for that case
+    local label="$1" prog="$2" want="${3:-}" mf r msh mo
     mf=$(mktemp -p "$W") || { MFAIL=1; return; }
     if ! sed "$prog" "$SUT" > "$mf"; then printf '  ERR   %-58s sed program failed\n' "$label"; MFAIL=1; return; fi
     if cmp -s "$SUT" "$mf"; then printf '  SKIP  %-58s mutation was a NO-OP\n' "$label"; MFAIL=1; return; fi
     for msh in $ALLSHELLS; do
-      suite "$mf" "$msh" quiet >/dev/null 2>&1; r=$?
+      if [ -n "$want" ]; then mo=$(suite "$mf" "$msh" 2>&1); r=$?; else suite "$mf" "$msh" quiet >/dev/null 2>&1; r=$?; mo=""; fi
+      case "$mo" in *"  FAIL  $want"*) ;; *) [ -z "$want" ] || [ "$r" != 1 ] || r=3;; esac
       case "$r" in
         0) printf '  XX    %-58s SURVIVED [%s]\n' "$label" "$msh"; MFAIL=1 ;;
         1) printf '  ok    %-58s convicted [%s]\n' "$label" "$msh" ;;
+        3) printf '  XX    %-58s convicted, but not by %s [%s]\n' "$label" "$want" "$msh"; MFAIL=1 ;;
         *) printf '  ERR   %-58s harness error (rc=%s), not a conviction [%s]\n' "$label" "$r" "$msh"; MFAIL=1 ;;
       esac
     done
@@ -326,6 +396,20 @@ if [ "$MUTATE" = yes ]; then
     "$G"'s/^      _dok=1; echo "\$pkgfilter" >> "\$_dmark" 2>\/dev\/null /      _dok=1; [ "$_gnofile" = 1 ] || echo "$pkgfilter" >> "$_dmark" 2>\/dev\/null /'
   mutate 'M-N6 the flags pass not turned off on the no-file path (N5b)' \
     "$G"'{/^  \[ "\$_gnofile" = 1 \] \&\& _dok=0 /d;}'
+  # NWP-20261220-01: the arm for an unlisted PKGFILTER. A is its range; each mutant must be convicted by its own case.
+  A='/^  \[ "\$_gskip" = 1 \] || \[ -z "\$pkgfilter" \] || for _gpf in \$pkgfilter; do$/,/^  done$/'
+  mutate 'M-U1 the arm for an unlisted PKGFILTER removed (U1)' \
+    "$G"'{'"$A"'d;}' 'U1 '
+  mutate 'M-U2 the arm records the package (U2)' \
+    "$G"'{'"$A"'s/echo "\$_gpf" >> "\$_gok"; }/echo "$_gpf" >> "$_gok"; echo "$_gpf" >> "$_grec"; }/;}' 'U2 '
+  mutate 'M-U3 the deny skip bypassed in the arm (U3)' \
+    "$G"'{'"$A"'{/deny:android.permission.INTERNET/d;};}' 'U3 '
+  mutate 'M-U6 the arm runs on a sign-in call over the -a list (U6)' \
+    "$G"'s/^  \[ "\$_gskip" = 1 \] || \[ -z "\$pkgfilter" \] || for _gpf in \$pkgfilter; do$/  [ "$_gskip" = 1 ] || for _gpf in ${pkgfilter:-$(pm list packages --user "$uid" -a 2>\/dev\/null | sed "s\/^package:\/\/")}; do/' 'U6 '
+  mutate 'M-U7 the arm grants every unlisted package (U7)' \
+    "$G"'s/^  \(\[ "\$_gskip" = 1 \] || \[ -z "\$pkgfilter" \] || for _gpf in \$pkgfilter\); do$/  \1 $(pm list packages --user "$uid" -a 2>\/dev\/null | sed "s\/^package:\/\/"); do/' 'U7 '
+  mutate 'M-U8 the arm outside the _gskip guard (U8)' \
+    "$G"'s/^  \[ "\$_gskip" = 1 \] || \(\[ -z "\$pkgfilter" \] || for _gpf in \$pkgfilter; do\)$/  \1/' 'U8 '
   [ -z "${MFAIL:-}" ] || FAILED=1
 fi
 [ -z "${FAILED:-}" ] || exit 1

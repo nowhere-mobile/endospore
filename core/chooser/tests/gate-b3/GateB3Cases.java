@@ -6,7 +6,9 @@ import java.util.Locale;
 
 /**
  * NWP-20261211-10: the B3 gate's pure pieces (docs/product-decisions.md 2026-11-20): GateClock's formats, the Trouble
- * sheet's model, the thirteen B3 palette roles and their contrast, and GateFonts' choice and fallback. Compiled by
+ * sheet's model, the thirteen B3 palette roles and their contrast, and GateFonts' choice and fallback. NWP-20261224-07
+ * adds GateShade (the gate shade's words, swipe, mayOpen, brightness conversion and time); NWP-20261225-14 its Wi-Fi
+ * and Airplane mode tiles (wifiSub, wifiSettled, airplaneSub, with GateWifiName and GateAirplane). Compiled by
  * core/vendor-common/bin/test-gate-b3-java.sh with the Android stubs beside this file. Each failing case prints
  * "--- FAIL <name>"; the suite's mutants name the case that convicts them.
  */
@@ -37,20 +39,372 @@ public final class GateB3Cases {
 
     private static String hex(int c) { return String.format("0x%08X", c); }
 
+    private static String constant(String f) {
+        try { return String.valueOf(GateClock.class.getDeclaredField(f).get(null)); }
+        catch (ReflectiveOperationException e) { return "missing"; }
+    }
+
+    private static Float metric(String f) {
+        try { return GateClock.class.getDeclaredField(f).getFloat(null); }
+        catch (ReflectiveOperationException | IllegalArgumentException e) { return null; }
+    }
+
+    private static android.widget.TextClock clock(String m, android.content.Context c) {
+        try { return (android.widget.TextClock) GateClock.class.getDeclaredMethod(m, android.content.Context.class).invoke(null, c); }
+        catch (ReflectiveOperationException e) { return null; }
+    }
+
+    /** NWP-20261224-07: the gate shade's pure pieces (docs/product-decisions.md 2026-12-03). */
+    private static void shade(android.content.Context ctx) {
+        check("C-SHADE-WORDS", "Owner settings, Help, Settings".equals(GateShade.HANDLE_DESC)
+                && "Brightness".equals(GateShade.BRIGHTNESS) && "Auto".equals(GateShade.AUTO),
+                GateShade.HANDLE_DESC + " / " + GateShade.BRIGHTNESS + " / " + GateShade.AUTO);
+        // the swipe: inside the edge band (inclusive), past the slop (strict), more down than sideways (strict)
+        float edge = 96f, slop = 24f;
+        check("C-SHADE-SWIPE open", GateShade.opensOnSwipe(10f, 50f, 5f, edge, slop)
+                && GateShade.opensOnSwipe(0f, 25f, 0f, edge, slop) && GateShade.opensOnSwipe(96f, 30f, -29f, edge, slop),
+                "a downward swipe from the top edge does not open the shade");
+        check("C-SHADE-SWIPE band", !GateShade.opensOnSwipe(96.5f, 200f, 0f, edge, slop)
+                && !GateShade.opensOnSwipe(400f, 200f, 0f, edge, slop) && !GateShade.opensOnSwipe(-1f, 200f, 0f, edge, slop),
+                "a swipe that starts outside the top edge band opens the shade");
+        check("C-SHADE-SWIPE slop", !GateShade.opensOnSwipe(10f, 24f, 0f, edge, slop)
+                && !GateShade.opensOnSwipe(10f, 5f, 0f, edge, slop),
+                "a move within the touch slop opens the shade");
+        check("C-SHADE-SWIPE up", !GateShade.opensOnSwipe(10f, -200f, 0f, edge, slop),
+                "an upward swipe opens the shade");
+        check("C-SHADE-SWIPE sideways", !GateShade.opensOnSwipe(10f, 50f, 50f, edge, slop)
+                && !GateShade.opensOnSwipe(10f, 50f, -80f, edge, slop),
+                "a sideways drag opens the shade");
+        // NWP-20261206-28: a 32 dp band sat mostly in the strip the system takes under the status bar (lynx 2026120603)
+        check("C-SHADE-EDGE", GateShade.EDGE_DP == 96, "the top edge band is " + GateShade.EDGE_DP + " dp, not 96");
+        // NWP-20261206-30: SystemUI's pull at the gate opens the shade only on the foreground gate's own screen, closed
+        check("C-SHADE-PULL", GateShade.pullOpens(true, true, false) && !GateShade.pullOpens(false, true, false)
+                && !GateShade.pullOpens(true, false, false) && !GateShade.pullOpens(true, true, true),
+                "pullOpens: " + GateShade.pullOpens(true, true, false) + " " + GateShade.pullOpens(false, true, false)
+                + " " + GateShade.pullOpens(true, false, false) + " " + GateShade.pullOpens(true, true, true));
+        check("C-SHADE-MAYOPEN", GateShade.mayOpen(false) && !GateShade.mayOpen(true),
+                "mayOpen(false) " + GateShade.mayOpen(false) + ", mayOpen(true) " + GateShade.mayOpen(true));
+        // the brightness: 0..100 to 1..255, clamped both ways, monotone, round trip within 1
+        check("C-SHADE-BRIGHTNESS ends", GateShade.toSetting(0) == 1 && GateShade.toSetting(100) == 255
+                && GateShade.fromSetting(1) == 0 && GateShade.fromSetting(255) == 100,
+                GateShade.toSetting(0) + " " + GateShade.toSetting(100) + " " + GateShade.fromSetting(1) + " " + GateShade.fromSetting(255));
+        check("C-SHADE-BRIGHTNESS clamp", GateShade.toSetting(-5) == 1 && GateShade.toSetting(Integer.MIN_VALUE) == 1
+                && GateShade.toSetting(250) == 255 && GateShade.toSetting(Integer.MAX_VALUE) == 255
+                && GateShade.fromSetting(0) == 0 && GateShade.fromSetting(-40) == 0 && GateShade.fromSetting(4000) == 100,
+                "toSetting(-5) " + GateShade.toSetting(-5) + ", toSetting(250) " + GateShade.toSetting(250)
+                        + ", fromSetting(0) " + GateShade.fromSetting(0) + ", fromSetting(4000) " + GateShade.fromSetting(4000));
+        boolean trip = true, mono = true;
+        String bad = "";
+        for (int p = 0; p <= 100; p++) {
+            int v = GateShade.toSetting(p);
+            if (v < 1 || v > 255 || Math.abs(GateShade.fromSetting(v) - p) > 1) { trip = false; bad = "p " + p + " -> " + v; }
+            if (p > 0 && v < GateShade.toSetting(p - 1)) mono = false;
+        }
+        for (int v = 1; v <= 255; v++) {
+            int p = GateShade.fromSetting(v);
+            if (p < 0 || p > 100) { trip = false; bad = "v " + v + " -> " + p; }
+            if (v > 1 && p < GateShade.fromSetting(v - 1)) mono = false;
+        }
+        check("C-SHADE-BRIGHTNESS trip", trip, "a round trip is off by more than 1: " + bad);
+        check("C-SHADE-BRIGHTNESS monotone", mono, "the conversion is not monotone");
+        // NWP-20261225-13: the shade follows the finger. The drag's fraction: travel over height, clamped to 0..1, 0 for
+        // a height of 0 or less (not measured yet)
+        check("C-SHADE-DRAG", GateShade.dragFraction(0f, 400f) == 0f && GateShade.dragFraction(200f, 400f) == 0.5f
+                && GateShade.dragFraction(400f, 400f) == 1f && GateShade.dragFraction(900f, 400f) == 1f
+                && GateShade.dragFraction(-50f, 400f) == 0f && GateShade.dragFraction(100f, 0f) == 0f
+                && GateShade.dragFraction(100f, -400f) == 0f,
+                "dragFraction 0/400 " + GateShade.dragFraction(0f, 400f) + ", 200/400 " + GateShade.dragFraction(200f, 400f)
+                        + ", 900/400 " + GateShade.dragFraction(900f, 400f) + ", -50/400 " + GateShade.dragFraction(-50f, 400f)
+                        + ", 100/0 " + GateShade.dragFraction(100f, 0f) + ", 100/-400 " + GateShade.dragFraction(100f, -400f));
+        // where a release settles: slow, by half way; a downward fling opens, an upward fling closes (at the threshold)
+        float fling = 150f;
+        check("C-SHADE-SETTLE slow", !GateShade.settlesOpen(0.49f, 0f, fling) && GateShade.settlesOpen(0.5f, 0f, fling)
+                && !GateShade.settlesOpen(0.49f, 149f, fling) && GateShade.settlesOpen(0.5f, -149f, fling),
+                "a slow release at 0.49 opens or one at 0.5 closes");
+        check("C-SHADE-SETTLE fling", GateShade.settlesOpen(0.1f, 2000f, fling) && GateShade.settlesOpen(0.1f, 150f, fling)
+                && !GateShade.settlesOpen(0.9f, -2000f, fling) && !GateShade.settlesOpen(0.9f, -150f, fling),
+                "a downward fling at 0.1 does not open, or an upward fling at 0.9 does not close");
+        // RF-001: a sign-in locks the form between the finger's DOWN on the open shade and its upward move past the
+        // slop. lockGateForm(true) has started the close; the move must not start a drag that cancels it, and a release
+        // under a locked form settles closed whatever its fraction or velocity.
+        float slopUp = 24f;
+        boolean unlockedTakes = GateShade.closesOnSwipe(-40f, 0f, slopUp, false);
+        boolean lockedTakes = GateShade.closesOnSwipe(-40f, 0f, slopUp, true);
+        check("C-SHADE-LOCKDRAG", unlockedTakes && !lockedTakes
+                && !GateShade.closesOnSwipe(-24f, 0f, slopUp, false) && !GateShade.closesOnSwipe(-40f, 40f, slopUp, false)
+                && !GateShade.closesOnSwipe(40f, 0f, slopUp, false),
+                "DOWN unlocked, then the lock, then a 40px move up: unlocked takes " + unlockedTakes + ", locked takes "
+                        + lockedTakes + " (want true, false; a move inside the slop, sideways or down takes nothing)");
+        check("C-SHADE-LOCKRELEASE", !GateShade.releaseOpens(true, 0.9f, 0f, fling)
+                && !GateShade.releaseOpens(true, 0.1f, 2000f, fling) && !GateShade.releaseOpens(true, 1f, 0f, fling)
+                && GateShade.releaseOpens(false, 0.9f, 0f, fling) && GateShade.releaseOpens(false, 0.1f, 2000f, fling)
+                && !GateShade.releaseOpens(false, 0.49f, 0f, fling),
+                "a release under a locked form opens the shade, or an unlocked release ignores settlesOpen");
+        // RF-002: a drag that takes the panel mid-animation moves it from where it stands (h 400). An opening animation
+        // taken at -80: up 30 is -110 (never -30, a jump down), down 30 is -50. A closing animation taken at -320: up 30
+        // is -350, down 100 is -220. The gate side starts at -h. The ends clamp; an unmeasured shade is 0.
+        float h4 = 400f;
+        check("C-SHADE-RESUME", GateShade.dragTranslation(-80f, -30f, h4) == -110f
+                && GateShade.dragTranslation(-80f, 30f, h4) == -50f
+                && GateShade.dragTranslation(-320f, -30f, h4) == -350f
+                && GateShade.dragTranslation(-320f, 100f, h4) == -220f
+                && GateShade.dragTranslation(-h4, 200f, h4) == -200f
+                && GateShade.dragTranslation(0f, -30f, h4) == -30f
+                && GateShade.dragTranslation(-80f, 200f, h4) == 0f
+                && GateShade.dragTranslation(-320f, -200f, h4) == -400f
+                && GateShade.dragTranslation(-h4, -50f, h4) == -400f
+                && GateShade.dragTranslation(-80f, 30f, 0f) == 0f,
+                "dragTranslation(-80, -30) " + GateShade.dragTranslation(-80f, -30f, h4) + ", (-80, 30) "
+                        + GateShade.dragTranslation(-80f, 30f, h4) + ", (-320, -30) " + GateShade.dragTranslation(-320f, -30f, h4)
+                        + ", (-320, 100) " + GateShade.dragTranslation(-320f, 100f, h4) + ", (-80, 200) "
+                        + GateShade.dragTranslation(-80f, 200f, h4) + ", (-320, -200) " + GateShade.dragTranslation(-320f, -200f, h4));
+        boolean follows = true;
+        String off = "";
+        for (float st = -h4; st <= 0f; st += 20f) {
+            for (float dy = -h4; dy <= h4; dy += 10f) {
+                float ty = GateShade.dragTranslation(st, dy, h4);
+                boolean ok = ty >= -h4 && ty <= 0f && (dy >= 0f ? ty >= st : ty <= st) && Math.abs(ty - st) <= Math.abs(dy);
+                if (!ok && follows) { follows = false; off = "start " + st + ", dy " + dy + " -> " + ty; }
+            }
+        }
+        check("C-SHADE-RESUME follows", follows, "the panel moved against the finger or past it: " + off);
+        check("C-SHADE-SETTLE time", GateShade.SETTLE_MS == 200L && GateShade.SCRIM_ALPHA == 0.6f,
+                "SETTLE_MS " + GateShade.SETTLE_MS + ", SCRIM_ALPHA " + GateShade.SCRIM_ALPHA);
+        // NWP-20261225-14: the Wi-Fi and Airplane mode tiles' words, the Wi-Fi re-read's bound and both subtitles
+        check("C-SHADE-TILE-WORDS", "Wi-Fi".equals(GateShade.WIFI) && "On".equals(GateShade.ON) && "Off".equals(GateShade.OFF)
+                && GateShade.WIFI_READBACK_MS == 5000,
+                GateShade.WIFI + " / " + GateShade.ON + " / " + GateShade.OFF + " / " + GateShade.WIFI_READBACK_MS);
+        String join = "Join a network";
+        check("C-SHADE-WIFISUB off", "Off".equals(GateShade.wifiSub(Boolean.FALSE, "\"Home\""))
+                && "Off".equals(GateShade.wifiSub(Boolean.FALSE, null)),
+                "a read of off shows " + GateShade.wifiSub(Boolean.FALSE, "\"Home\""));
+        check("C-SHADE-WIFISUB on", "Home".equals(GateShade.wifiSub(Boolean.TRUE, "\"Home\"")),
+                "a read of on with the network \"Home\" shows " + GateShade.wifiSub(Boolean.TRUE, "\"Home\""));
+        check("C-SHADE-WIFISUB on, no name", join.equals(GateShade.wifiSub(Boolean.TRUE, null))
+                && join.equals(GateShade.wifiSub(Boolean.TRUE, "<unknown ssid>")),
+                "a read of on with no name shows " + GateShade.wifiSub(Boolean.TRUE, null));
+        check("C-SHADE-WIFISUB unread", join.equals(GateShade.wifiSub(null, "\"Home\"")) && join.equals(GateShade.wifiSub(null, null)),
+                "no read shows " + GateShade.wifiSub(null, "\"Home\""));
+        check("C-SHADE-WIFISETTLED", GateShade.wifiSettled(true, true, 0) && GateShade.wifiSettled(false, false, 0)
+                && !GateShade.wifiSettled(true, false, 100) && !GateShade.wifiSettled(true, false, 4999)
+                && GateShade.wifiSettled(true, false, 5000) && !GateShade.wifiSettled(true, null, 0)
+                && GateShade.wifiSettled(false, null, 5000),
+                "the Wi-Fi re-read does not end on the wanted read or at 5000 ms");
+        // RF-001: the Wi-Fi tile follows each Wi-Fi state broadcast. The platform's WIFI_STATE_* values (0..4).
+        check("C-SHADE-WIFISTATE", GateShade.WIFI_STATE_DISABLING == 0 && GateShade.WIFI_STATE_DISABLED == 1
+                && GateShade.WIFI_STATE_ENABLING == 2 && GateShade.WIFI_STATE_ENABLED == 3
+                && Boolean.TRUE.equals(GateShade.wifiFromState(3)) && Boolean.FALSE.equals(GateShade.wifiFromState(1))
+                && GateShade.wifiFromState(0) == null && GateShade.wifiFromState(2) == null
+                && GateShade.wifiFromState(4) == null && GateShade.wifiFromState(-1) == null,
+                "states 0..4 read " + GateShade.wifiFromState(0) + " " + GateShade.wifiFromState(1) + " "
+                        + GateShade.wifiFromState(2) + " " + GateShade.wifiFromState(3) + " " + GateShade.wifiFromState(4));
+        // RF-001, both tiles together: Wi-Fi reads on, then the Airplane mode tile turns airplane mode on and the
+        // radio goes DISABLING, DISABLED. The Wi-Fi tile follows each broadcast, so the next Wi-Fi tap wants ON.
+        Boolean shown = Boolean.TRUE;
+        java.util.List<Boolean> seenMoving = new java.util.ArrayList<>();
+        for (int st : new int[] {GateShade.WIFI_STATE_DISABLING, GateShade.WIFI_STATE_DISABLED}) {
+            shown = GateShade.wifiFromState(st);
+            seenMoving.add(shown);
+        }
+        boolean tapWants = shown != null && !shown;
+        // airplane mode off again: ENABLING, ENABLED. The next tap then wants OFF.
+        Boolean back = Boolean.FALSE;
+        for (int st : new int[] {GateShade.WIFI_STATE_ENABLING, GateShade.WIFI_STATE_ENABLED}) back = GateShade.wifiFromState(st);
+        check("C-SHADE-WIFISTATE airplane", seenMoving.get(0) == null && Boolean.FALSE.equals(shown) && tapWants
+                && Boolean.TRUE.equals(back),
+                "after airplane mode turns Wi-Fi off the tile shows " + shown + " (moving: " + seenMoving.get(0)
+                        + "), the next tap wants " + tapWants + "; after it turns Wi-Fi on again: " + back);
+        // RF-001, overlapping callbacks: Wi-Fi reads off; a Wi-Fi tap starts its write, which reads back ON; before its
+        // network-name read ends, the Airplane mode tile turns airplane mode on and the radio goes DISABLING, DISABLED.
+        // Both broadcasts come while the write runs. Its end shows the newest one, so the next tap wants ON.
+        GateShade.WifiWrite w = new GateShade.WifiWrite();
+        boolean began = w.begin(), again = w.begin();
+        boolean tookMoving = w.hear(GateShade.WIFI_STATE_DISABLING), tookOff = w.hear(GateShade.WIFI_STATE_DISABLED);
+        boolean heardDuring = w.heardDuringWrite();
+        Boolean endShows = w.end(Boolean.TRUE);
+        boolean nextWants = endShows != null && !endShows;
+        check("C-SHADE-WIFIWRITE overlap", began && !again && !tookMoving && !tookOff && heardDuring
+                && Boolean.FALSE.equals(endShows) && nextWants && !w.running() && !w.heardDuringWrite(),
+                "begin " + began + "/" + again + ", taken during the write " + tookMoving + "/" + tookOff
+                        + ", heard " + heardDuring + ", the end shows " + endShows + ", the next tap wants " + nextWants);
+        // no broadcast during the write: its end shows the read back; after it, a broadcast sets the tile at once.
+        boolean b2 = w.begin();
+        boolean quietHeard = w.heardDuringWrite();
+        Boolean quiet = w.end(Boolean.TRUE), unread = (w.begin() ? w.end(null) : Boolean.TRUE);
+        boolean takesNow = w.hear(GateShade.WIFI_STATE_ENABLED);
+        check("C-SHADE-WIFIWRITE quiet", b2 && !quietHeard && Boolean.TRUE.equals(quiet) && unread == null && takesNow,
+                "the end shows " + quiet + " and " + unread + "; after it a broadcast is taken now: " + takesNow);
+        // a broadcast from before a write never reaches its end; the newest of several during a write wins.
+        w.begin(); w.hear(GateShade.WIFI_STATE_DISABLED); w.end(Boolean.FALSE);
+        w.begin();
+        Boolean fresh = w.end(Boolean.TRUE);
+        w.begin(); w.hear(GateShade.WIFI_STATE_DISABLED); w.hear(GateShade.WIFI_STATE_ENABLING);
+        Boolean moving = w.end(Boolean.FALSE);
+        check("C-SHADE-WIFIWRITE newest", Boolean.TRUE.equals(fresh) && moving == null,
+                "an earlier write's broadcast gives " + fresh + "; DISABLED then ENABLING gives " + moving);
+        String no = "The phone didn't confirm the change";
+        check("C-SHADE-AIRSUB match", "On".equals(GateShade.airplaneSub(true, true)) && "Off".equals(GateShade.airplaneSub(false, false)),
+                GateShade.airplaneSub(true, true) + " / " + GateShade.airplaneSub(false, false));
+        check("C-SHADE-AIRSUB mismatch", no.equals(GateShade.airplaneSub(true, false)) && no.equals(GateShade.airplaneSub(false, true)),
+                GateShade.airplaneSub(true, false) + " / " + GateShade.airplaneSub(false, true));
+        check("C-SHADE-AIRSUB null", no.equals(GateShade.airplaneSub(true, null)) && no.equals(GateShade.airplaneSub(false, null)),
+                GateShade.airplaneSub(true, null) + " / " + GateShade.airplaneSub(false, null));
+
+        android.widget.TextClock t = GateShade.time(ctx);
+        check("C-SHADE-TIME", t != null && "h:mm".equals(String.valueOf(t.f12)) && "HH:mm".equals(String.valueOf(t.f24)),
+                t == null ? "null" : t.f12 + " / " + t.f24);
+    }
+
+    /** The 140 sp build's date view top: two digit lines of 1.276 em, less its 0.37 em pull, plus its 6dp margin. */
+    static final double DATE_TOP_140 = 2 * 1.276 * 140 - 0.37 * 140 + 6;
+
+    /** NWP-20261224-08: the even gaps, the doubled gap and the unmoved date, computed from GateClock's font model,
+     *  and that model checked against the fonts that ship (-Dgate.font.dir). Every number is read by reflection, so a
+     *  GateClock without one fails here by name. */
+    private static void clockSpacing(Float digit, Float pull) {
+        Float asc = metric("DIGIT_ASCENT_EM"), desc = metric("DIGIT_DESCENT_EM"), ink = metric("DIGIT_INK_EM");
+        Float w = metric("WORDMARK_BASELINE_ABOVE_SP"), inkTop = metric("DATE_INK_TOP_SP");
+        Float top = metric("CLOCK_TOP_SP"), dateTop = metric("DATE_TOP_SP");
+        boolean all = digit != null && pull != null && asc != null && desc != null && ink != null && w != null
+                && inkTop != null && top != null && dateTop != null;
+        String missing = "GateClock lacks one of DIGIT_SP, MINUTES_PULL_SP, DIGIT_ASCENT_EM, DIGIT_DESCENT_EM, "
+                + "DIGIT_INK_EM, WORDMARK_BASELINE_ABOVE_SP, DATE_INK_TOP_SP, CLOCK_TOP_SP, DATE_TOP_SP";
+        if (!all) {
+            for (String c : new String[] {"C-CLOCK-EVEN", "C-CLOCK-DOUBLE", "C-CLOCK-DATETOP", "C-CLOCK-FONT"}) {
+                check(c, false, missing);
+            }
+            return;
+        }
+        double lineSp = (asc + desc) * digit;
+        // The hour's line starts CLOCK_TOP_SP under the top bar; the minutes' line one line lower, less the pull.
+        double hourInkTop = top + (asc - ink) * digit;
+        double hourInkBottom = top + lineSp - desc * digit;
+        double minutesTop = top + lineSp - pull;
+        double minutesInkTop = minutesTop + (asc - ink) * digit;
+        double minutesInkBottom = minutesTop + lineSp - desc * digit;
+        double dateViewTop = minutesTop + lineSp + dateTop;
+        double gap1 = w + hourInkTop;
+        double gap2 = dateViewTop + inkTop - minutesInkBottom;
+        check("C-CLOCK-EVEN", Math.abs(gap1 - gap2) <= 0.5,
+                String.format("wordmark baseline to hour ink %.2f sp, minutes ink to date ink %.2f sp, want equal within 0.5",
+                        gap1, gap2));
+        double inkGap = minutesInkTop - hourInkBottom, want = 2 * 0.178 * 120;
+        check("C-CLOCK-DOUBLE", Math.abs(inkGap - want) <= 0.1,
+                String.format("hour-to-minutes ink gap %.2f sp, want %.2f (twice the 140 sp build's 0.178 em, at 120 sp)",
+                        inkGap, want));
+        check("C-CLOCK-DATETOP", Math.abs(dateViewTop - DATE_TOP_140) <= 0.5,
+                String.format("the date's view top %.2f sp under the top bar, want %.2f (unmoved)", dateViewTop, DATE_TOP_140));
+
+        String dir = System.getProperty("gate.font.dir");
+        try {
+            Font light = Font.read(new java.io.File(dir, "space_grotesk_light.ttf"));
+            Font regular = Font.read(new java.io.File(dir, "space_grotesk_regular.ttf"));
+            Font inter = Font.read(new java.io.File(dir, "inter_regular.ttf"));
+            double fontLine = (light.ascender - light.descender) / (double) light.upem * digit;
+            double fontAsc = light.ascender / (double) light.upem * digit;
+            // The wordmark: 16 sp, font padding (head yMax to yMin), centred in the top bar's 44dp row.
+            double wmView = (regular.yMax - regular.yMin) / (double) regular.upem * 16;
+            double wmBaseline = (44 - wmView) / 2 + regular.yMax / (double) regular.upem * 16;
+            double fontW = 44 - wmBaseline;
+            // The date: 15 sp, font padding (its view top at head yMax), its ink from the cap height.
+            double fontInkTop = (inter.yMax - inter.capHeight) / (double) inter.upem * 15;
+            double eps = 0.05;
+            boolean ok = Math.abs(lineSp - fontLine) <= eps && Math.abs(asc * digit - fontAsc) <= eps
+                    && Math.abs(w - fontW) <= eps && Math.abs(inkTop - fontInkTop) <= eps;
+            check("C-CLOCK-FONT", ok, String.format("the digits' line %.3f sp (fonts %.3f), ascent %.3f sp (fonts %.3f), "
+                    + "wordmark baseline %.3f sp above the bar (fonts %.3f), date ink %.3f sp under its top (fonts %.3f), "
+                    + "want each within %.2f", lineSp, fontLine, asc * digit, fontAsc, w, fontW, inkTop, fontInkTop, eps));
+        } catch (java.io.IOException | RuntimeException e) {
+            check("C-CLOCK-FONT", false, "cannot read the fonts in " + dir + ": " + e);
+        }
+    }
+
+    /** The few TrueType numbers the clock's model uses: head unitsPerEm, yMax and yMin; hhea ascender and descender;
+     *  OS/2 sCapHeight (version 2 and up). */
+    static final class Font {
+        int upem, yMax, yMin, ascender, descender, capHeight;
+
+        static Font read(java.io.File f) throws java.io.IOException {
+            byte[] b = java.nio.file.Files.readAllBytes(f.toPath());
+            java.io.DataInputStream in = new java.io.DataInputStream(new java.io.ByteArrayInputStream(b));
+            in.readInt();
+            int n = in.readUnsignedShort();
+            in.skipBytes(6);
+            int head = -1, hhea = -1, os2 = -1, headLen = 0, hheaLen = 0, os2Len = 0;
+            for (int i = 0; i < n; i++) {
+                byte[] tag = new byte[4];
+                in.readFully(tag);
+                in.readInt();
+                int off = in.readInt(), len = in.readInt();
+                if (off < 0 || len < 0 || (long) off + len > b.length) throw new java.io.IOException(f + ": a table is out of bounds");
+                String t = new String(tag, java.nio.charset.StandardCharsets.US_ASCII);
+                if ("head".equals(t)) { head = off; headLen = len; }
+                else if ("hhea".equals(t)) { hhea = off; hheaLen = len; }
+                else if ("OS/2".equals(t)) { os2 = off; os2Len = len; }
+            }
+            if (head < 0 || headLen < 54 || hhea < 0 || hheaLen < 36 || os2 < 0 || os2Len < 90) {
+                throw new java.io.IOException(f + ": no head, hhea or OS/2 table of the needed length");
+            }
+            Font r = new Font();
+            if (u32(b, head + 12) != 0x5F0F3CF5L) throw new java.io.IOException(f + ": head has no magic number");
+            r.upem = u16(b, head + 18);
+            r.yMin = s16(b, head + 38);
+            r.yMax = s16(b, head + 42);
+            r.ascender = s16(b, hhea + 4);
+            r.descender = s16(b, hhea + 6);
+            if (u16(b, os2) < 2) throw new java.io.IOException(f + ": OS/2 before version 2 has no sCapHeight");
+            r.capHeight = s16(b, os2 + 88);
+            if (r.upem == 0) throw new java.io.IOException(f + ": unitsPerEm is 0");
+            return r;
+        }
+
+        private static int u16(byte[] b, int o) { return ((b[o] & 0xFF) << 8) | (b[o + 1] & 0xFF); }
+        private static int s16(byte[] b, int o) { return (short) u16(b, o); }
+        private static long u32(byte[] b, int o) { return ((long) u16(b, o) << 16) | u16(b, o + 2); }
+    }
+
     public static void main(String[] args) {
         // GateClock: the constants and the formats each TextClock carries.
-        check("C-CLOCK-CONSTANTS", "h".equals(GateClock.HOUR_12) && "HH".equals(GateClock.HOUR_24)
+        // NWP-20261202-46 (option B): the hour is two digits under both settings.
+        check("C-CLOCK-CONSTANTS", "hh".equals(GateClock.HOUR_12) && "HH".equals(GateClock.HOUR_24)
                 && "mm".equals(GateClock.MINUTE), GateClock.HOUR_12 + " " + GateClock.HOUR_24 + " " + GateClock.MINUTE);
-        check("C-CLOCK-SKELETON", "EEEEMMMMd".equals(GateClock.DATE_SKELETON), GateClock.DATE_SKELETON);
         android.content.Context ctx = new android.content.Context();
         android.widget.TextClock h = GateClock.hours(ctx);
-        check("C-CLOCK-HOURS", "h".equals(String.valueOf(h.f12)) && "HH".equals(String.valueOf(h.f24)), h.f12 + " / " + h.f24);
+        check("C-CLOCK-HOURS", "hh".equals(String.valueOf(h.f12)) && "HH".equals(String.valueOf(h.f24)), h.f12 + " / " + h.f24
+                + ", want hh / HH");
         android.widget.TextClock m = GateClock.minutes(ctx);
         check("C-CLOCK-MINUTES", "mm".equals(String.valueOf(m.f12)) && "mm".equals(String.valueOf(m.f24)), m.f12 + " / " + m.f24);
-        android.widget.TextClock d = GateClock.date(ctx);
-        String want = "best:" + Locale.getDefault() + ":EEEEMMMMd";
-        check("C-CLOCK-DATE", want.equals(String.valueOf(d.f12)) && want.equals(String.valueOf(d.f24)),
-                d.f12 + " / " + d.f24 + ", want " + want + " for both");
+
+        // NWP-20261202-46 (option B): the date as ONE line, and the digits' metrics with no gap of their own. Read by
+        // reflection, so a GateClock without them fails here by name instead of the whole file failing to compile.
+        String sk = constant("DATE_SKELETON");
+        check("C-CLOCK-SKELETON", "EEEEMMMMd".equals(sk) && "missing".equals(constant("WEEKDAY_SKELETON"))
+                && "missing".equals(constant("MONTH_DAY_SKELETON")), "date " + sk + ", want EEEEMMMMd and no two-line skeletons");
+        // The stub answers en_US and fr_FR as ICU does (DateFormat stub) and names any other locale, so de_DE shows
+        // the clock asks with the default locale and its own skeleton; the line must carry the answer unchanged.
+        String[][] want = {
+            {"en_US", "EEEE, MMMM d"}, {"fr_FR", "EEEE d MMMM"}, {"de_DE", "best:de_DE:EEEEMMMMd"},
+        };
+        Locale saved = Locale.getDefault();
+        try {
+            for (String[] w : want) {
+                Locale.setDefault("en_US".equals(w[0]) ? Locale.US : "fr_FR".equals(w[0]) ? Locale.FRANCE : Locale.GERMANY);
+                android.widget.TextClock t = clock("date", ctx);
+                check("C-CLOCK-DATE " + w[0], t != null && w[1].equals(String.valueOf(t.f12)) && w[1].equals(String.valueOf(t.f24)),
+                        t == null ? "GateClock has no date(Context)" : t.f12 + " / " + t.f24 + ", want " + w[1] + " for both");
+            }
+        } finally {
+            Locale.setDefault(saved);
+        }
+        // NWP-20261224-08 (docs/product-decisions.md 2026-12-03, item 4): 120 sp, the line 0.9 of it, the minutes'
+        // pull 0.192 of it (the hour-to-minutes ink gap doubled), and still no gap constant.
+        Float digit = metric("DIGIT_SP"), line = metric("LINE_HEIGHT_SP"), gap = metric("GAP_SP");
+        Float pull = metric("MINUTES_PULL_SP");
+        check("C-CLOCK-METRICS", digit != null && line != null && pull != null && gap == null && digit == 120f
+                && Math.abs(line - digit * 0.9f) < 0.001f && Math.abs(pull - digit * 0.192f) < 0.001f,
+                "digit " + digit + " (want 120), line " + line + " (want 0.9 of it), pull " + pull
+                        + " (want 0.192 of it), gap " + gap + " (want none: option B stacks the hour and the minutes)");
+        clockSpacing(digit, pull);
 
         // The Trouble sheet: the words exact, Forgot first, Restore only with multi-device, no rules breach.
         check("C-TROUBLE-WORDS", "Trouble signing in?".equals(GateTroubleSheet.TITLE)
@@ -130,6 +484,8 @@ public final class GateB3Cases {
         check("C-FONTS-THROWS", "fallback:sans-serif:400:false".equals(got)
                 && android.util.Log.warned.contains("NowhereChooser|gate font inter_regular|true"),
                 got + " " + android.util.Log.warned);
+
+        shade(ctx);
 
         System.out.println(failed == 0 ? "GateB3Cases: all cases pass" : "GateB3Cases: " + failed + " case(s) FAILED");
         System.exit(failed == 0 ? 0 : 1);

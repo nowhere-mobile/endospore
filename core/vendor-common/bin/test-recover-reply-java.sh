@@ -84,7 +84,13 @@ codes_check() {
   if [ -n "$odd" ]; then echo "  FAIL  recoverReply returns something this suite cannot read: $odd" >&2; return 1; fi
   n=$(printf '%s\n' "$codes" | awk 'NF { n++ } END { print n + 0 }')
   for code in OK ERR-STORE ERR-MOVED BLANK WEAK; do
-    printf '%s\n' "$codes" | grep -qx -- "$code" || { echo "  FAIL  extraction found no $code in recoverReply" >&2; bad=1; }
+    # A case match, not `printf | grep -q`: under pipefail grep -q can exit before printf writes, and the EPIPE then
+    # fails a pipeline that found the code (seen in CI, NWP-20261225-12).
+    case "
+$codes
+" in *"
+$code
+"*) ;; *) echo "  FAIL  extraction found no $code in recoverReply" >&2; bad=1 ;; esac
   done
   d=$(mktemp -d -p "$W") || return 1
   build "$src" "$d" || { rm -rf "$d"; echo "  FAIL  RecoverCopy does not compile" >&2; return 1; }

@@ -80,11 +80,18 @@ mut "M3 the ERR-STALE case deleted"               $C '            case "ERR-STAL
 mut "M4 every code reads unknown error"           $C 'default:            return code.isEmpty() ? "unknown error" : code;' \
                                                      'default:            return "unknown error";' || fails=$((fails+1))
 mut "M5 the seal op read as seal"                 $P '"out".equals(f[1])' '"seal".equals(f[1])' || fails=$((fails+1))
-mut "M6 a fourth field accepted"                  $P 'if (f.length != 3 || !"WAITING".equals(f[0]))' \
+mut "M6 a fifth field accepted"                   $P 'if ((f.length != 3 && f.length != 4) || !"WAITING".equals(f[0]))' \
                                                      'if (f.length < 3 || !"WAITING".equals(f[0]))' || fails=$((fails+1))
 mut "M7 one minute in the plural"                 $P 'min == 1 ? "1 minute"' 'min == 1 ? "1 minutes"' || fails=$((fails+1))
 mut "M8 otad renames osverify"                    $O 'ph=osverify' 'ph=osverifying' || fails=$((fails+1))
 mut "M9 the wait line gains a unit"               $G '"WAITING %s %d"' '"WAITING %s %ds"' || fails=$((fails+1))
 mut "M10 otaResState gains a FAILED code"         $G 'case "ERR-RESTORE", "ERR-PAYLOAD", "ERR-APPLY", "ERR-CHECK":' \
                                                      'case "ERR-RESTORE", "ERR-PAYLOAD", "ERR-APPLY", "ERR-CHECK", "ERR-SPACE":' || fails=$((fails+1))
+# NWP-20261226-05: the bounded wait's "Locking within <n> minute(s).", one mutant per rounding edge.
+mut "E0 the never-0 floor removed"                $P 'Math.max(1, (left + 59) / 60)' '(left + 59) / 60' || fails=$((fails+1))
+mut "E1 one minute in the plural"                 $P 'n == 1 ? "1 minute."' 'n == 1 ? "1 minutes."' || fails=$((fails+1))
+mut "E60 rounds 60 s up to 2"                     $P '(left + 59) / 60' '(left + 60) / 60' || fails=$((fails+1))
+mut "E61 rounds 61 s down to 1"                   $P '(left + 59) / 60' '(left + 58) / 60' || fails=$((fails+1))
+mut "E150 the bound read from the elapsed field"  $P 'left = Long.parseLong(f[3])' 'left = Long.parseLong(f[2])' || fails=$((fails+1))
+mut "M11 the four-field line gains a unit"        $G '"WAITING %s %d %d"' '"WAITING %s %d %ds"' || fails=$((fails+1))
 [ "$fails" -eq 0 ] && echo "== all mutations convicted" || { echo "== $fails mutation(s) not convicted"; exit 1; }

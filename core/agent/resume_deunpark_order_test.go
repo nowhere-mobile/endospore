@@ -20,7 +20,7 @@ func TestResumeUnparksAfterVerifyBeforeStart(t *testing.T) {
 		t.Fatal(err)
 	}
 	body := strings.Join(stripComments(funcBody(t, string(b), "handleResume")), "\n")
-	iVerify := strings.Index(body, `triggerRoamWorker(dest, "verify"`)
+	iVerify := strings.Index(body, `triggerRoamWorkerGated(callerGoneProbe(conn), dest, "verify"`)
 	iUnpark := strings.Index(body, `triggerRoamWorker(dest, "deunpark", "x", "", uid, "", nil)`)
 	iMark := strings.Index(body, "markRoamSession(dest, name, pass, uid, se)")
 	if iVerify < 0 || iMark < 0 {

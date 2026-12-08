@@ -17,6 +17,12 @@ package main
 // that fails writes nothing; the next skip asks again. The record names the phone (its label, never a unit id) and a
 // minute, with no app list (h48 #5). The reader is NWP-20261125-19, below.
 //
+// NWP-20261225-15: the minute is the last save that really reached the store (h48 #5, the time recorded 2026-12-04),
+// never the skip's own time: "the building slice has to keep those two times apart". That save is the LastSeal of the
+// vault the bare restore receipt names. Only a landed seal advances that receipt (capAfterPublish, after its head PUT),
+// so a skip, which reports "Saved" and lands nothing, never moves it. A vault with no LastSeal (never sealed, or older
+// than DIA-20260625-05) gets no notice: a notice naming any other time would be false.
+//
 // NWP-20261125-19: the READ side's agent half. GET-SKIP-NOTICE opens the DK under the session's CURRENT credential (a
 // rotation keeps the DK, so the new passphrase works out the same address) and answers the notice when its time is
 // later than the profile's shown record. SKIP-NOTICE-SHOWN records the time shown. The chooser's words (h48 #5) and
@@ -41,14 +47,16 @@ import (
 
 const skipNoticeInfo = "nowhere-skip-notice-v1"
 
-// skipNoticeNow is the notice's clock. A var so a test can pin it.
+// skipNoticeNow is the clock of the skip itself. The writer does NOT read it: the notice names the last landed save
+// (NWP-20261225-15). The tests pin it minutes after that save, so a writer that takes the skip's time again (the M7
+// mutant of test-skip-notice.sh) names a minute they refuse.
 var skipNoticeNow = time.Now
 
 // skipNoticeRecord is the sealed body: exactly the phone's label and a unix time at minute precision. No app list,
 // no profile name, no unit id and nothing derived from one.
 type skipNoticeRecord struct {
 	Phone string `json:"phone"` // deviceLabel(): the stored slot label (NWP-20261114-24), else Build.MODEL; may be ""
-	Time  int64  `json:"time"`  // unix seconds, truncated to the minute
+	Time  int64  `json:"time"`  // the last save that reached the store: the receipt vault's LastSeal, truncated to the minute
 }
 
 // skipNoticeRef is the notice's fixed address: hex(HMAC-SHA256(dk, "nowhere-skip-notice-v1")), the leaseable
@@ -129,6 +137,10 @@ func writeSkipNotice(base, profile, pass string) {
 		fmt.Println("push: skip notice not written (could not read)")
 		return
 	}
+	if v.LastSeal == 0 { // no save time: a notice naming another time would be false
+		fmt.Println("push: skip notice not written (no save time)")
+		return
+	}
 	if write, why := skipNoticeRecoveryLive(base, v); !write {
 		fmt.Println("push: skip notice not written (" + why + ")")
 		return
@@ -137,7 +149,7 @@ func writeSkipNotice(base, profile, pass string) {
 	if i := strings.IndexByte(profile, '#'); i >= 0 {
 		bare = profile[:i]
 	}
-	js, err := json.Marshal(skipNoticeRecord{Phone: deviceLabel(), Time: skipNoticeNow().Unix() / 60 * 60})
+	js, err := json.Marshal(skipNoticeRecord{Phone: deviceLabel(), Time: v.LastSeal / 60 * 60})
 	if err != nil {
 		fmt.Println("push: skip notice not written (could not store)")
 		return

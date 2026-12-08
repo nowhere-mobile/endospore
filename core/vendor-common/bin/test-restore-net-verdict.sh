@@ -54,7 +54,8 @@ for s in mksh dash; do command -v "$s" >/dev/null 2>&1 && SHELLS="$SHELLS $s"; d
 roamd_verdict(){             # roamd_verdict <shell> <block> <restore rc>
   local T; T=$(mktemp -d)
   # NWP-20261211-04: the block now begins with the early lanes' stop; no lane ran here, so ks_in_dir finds nothing.
-  printf '%s\n%s\nRES=%s/res; LOG=%s/log; name=p\nks_in_dir(){ return 1; }; _mpid=; _kpid=; _inlanes=/nonexistent/nowhere-lanes\nif false; then :\nelif (exit %s); then echo "OK 10" > "$RES"\nelse\n%s\nfi\ncat "$RES"\n' \
+  # NWP-20261226-10: the block also writes the vault restore's summary line (_ssum in_vault); it is stubbed here.
+  printf '%s\n%s\nRES=%s/res; LOG=%s/log; name=p\nks_in_dir(){ return 1; }; _ssum(){ :; }; _mpid=; _kpid=; _inlanes=/nonexistent/nowhere-lanes\nif false; then :\nelif (exit %s); then echo "OK 10" > "$RES"\nelse\n%s\nfi\ncat "$RES"\n' \
     "$PRINT_SHIM" "$ROAMD_QN" "$T" "$T" "$3" "$2" > "$T/run.sh"
   "$1" "$T/run.sh" 2>&1
   rm -rf "$T"

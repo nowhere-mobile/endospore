@@ -11,7 +11,8 @@
 #   H4  sweepAuto has one early-return held branch and one materialise held branch, and neither names a keep writer.
 #   H5  SweepHold.java exists, imports nothing and names no storage. Its three callers name it. No code line of the five
 #       files mixes it with storage: the "nothing sealed" rule.
-#   H6  the card's Pause and Stop handlers call SweepHold behind their guards, with no I/O, thread, service or broadcast.
+#   H6  the card's Pause and Stop handlers call SweepHold behind their guards, with no I/O, thread, service or broadcast;
+#       since NWP-20261223-14 a paused card's Stop arm stops the sweep at once and sends one ACTION_SWEEP_STATE.
 #   H7  after the loop, SweepHold.close(card, cut) maps PAUSE to Sweep.pause(card), STOP to Sweep.stop(card) and END to
 #       Sweep.end(card). CONTINUE touches nothing: a by-hand start ended the pause and the next pass takes the card.
 #   H8  the EXTRA_RESUME arm follows the netRekick block, calls SweepHold.resume() and sweepAutoJoined(false), and returns
@@ -20,8 +21,9 @@
 #   H10 a Resume continues its card: sweepAuto takes it from SweepHold, calls Sweep.resume and shows no new card.
 #   H11 the card paints Resume, the held lines and the inert buttons, its Resume starts EXTRA_SWEEP + EXTRA_RESUME, and
 #       both layouts have the row, just after the one Got it (NWP-20261203-28).
-#   H12 installPendingRow labels through HoldRow.label(mode), HoldRow.mode reads PAUSED as PAUSED and STOPPED as
-#       INSTALL (NWP-20261203-23), and the Install tap stays a by-hand start.
+#   H12 installPendingRow labels through HoldRow.label(mode, line), HoldRow.mode reads PAUSED as PAUSED and STOPPED as
+#       INSTALL once the sweep ended (NWP-20261203-23), PAUSING and STOPPING while it runs (NWP-20261223-14), and the
+#       Install tap stays a by-hand start.
 #   H13 a sweep that stops on a busy remembered tap puts a waiting Resume back to paused, on the card too, and tells it.
 #   H14 the completion broadcast follows the close of the card, and the card closes only on Sweep.done.
 #   H15 (NWP-20261217-24, h62 #5) onCreate installs sendSweepHold as SweepHold's sink; sendSweepHold queues
@@ -202,9 +204,18 @@ sources() {
         my ($p, $s) = split /\n<<<SPLIT>>>\n/, $c, 2;
         my $g = qr/if \(LandingLine\.Sweep\.done\(sweep\) \|\| LandingLine\.Sweep\.paused\(sweep\)\) return;/;
         exit 1 unless $p =~ /$g\s*SweepHold\.pause\(sweep\);/;
-        exit 1 unless $s =~ /$g\s*SweepHold\.stop\(\);/;
-        for my $b ($p, $s) {
-          exit 1 if $b =~ /\b(?:File|FileOutputStream|Thread|Runnable|startService|startActivity|sendBroadcast|DaemonSocket|getSharedPreferences|keepAuto|keepInMode)\b/;
+        # NWP-20261223-14 (decision 2026-12-02): Stop returns on an ended sweep only. A paused sweep has its own arm, which
+        # stops it at once: SweepHold.stop(), LandingLine.Sweep.stop(sweep) and one package-local ACTION_SWEEP_STATE,
+        # then returns. The running Stop after it calls SweepHold.stop() and still broadcasts nothing.
+        $s =~ /if \(LandingLine\.Sweep\.done\(sweep\)\) return;\s*if \(LandingLine\.Sweep\.paused\(sweep\)\) \{\s*SweepHold\.stop\(\);\s*LandingLine\.Sweep\.stop\(sweep\);\s*sendBroadcast\(new Intent\(UnarchiveService\.ACTION_SWEEP_STATE\)\.setPackage\(getPackageName\(\)\)\);\s*holdButtonsInert\(\);\s*sync\(\);\s*return;\s*\}\s*SweepHold\.stop\(\);/ or exit 1;
+        my $arm = substr($s, $-[0], $+[0] - $-[0]);
+        my $run = substr($s, $+[0]);
+        my $nb = () = $arm =~ /\bsendBroadcast\b/g; exit 1 unless $nb == 1;
+        for my $b ($p, $run, $arm) {
+          exit 1 if $b =~ /\b(?:File|FileOutputStream|Thread|Runnable|startService|startActivity|DaemonSocket|getSharedPreferences|keepAuto|keepInMode)\b/;
+        }
+        for my $b ($p, $run) {
+          exit 1 if $b =~ /\bsendBroadcast\b/;
         }
         exit 0;' <<<"$pause
 <<<SPLIT>>>
@@ -254,7 +265,7 @@ $svc" || bad=1
         exit 1 unless $hold =~ /stopBtn\.setOnClickListener\(v -> tapStop\(\)\);/;
         exit 1 unless $ren =~ /LandingLine\.heldLine\(paused, LandingLine\.Sweep\.stopped\(sweep\), got, pkgs\.length\)/;
         exit 1 unless $ren =~ /pauseBtn\.setText\(paused \? LandingLine\.RESUME : LandingLine\.PAUSE\);/;
-        exit 1 unless $ren =~ /setHoldButton\(pauseBtn, !ended && !waiting\);\s*setHoldButton\(stopBtn, !ended && !paused && !waiting\);/;
+        exit 1 unless $ren =~ /setHoldButton\(pauseBtn, !ended && !waiting\);\s*setHoldButton\(stopBtn, !ended && !waiting\);/;
         exit 1 unless $ren =~ /holdLine\.setText\(line != null \? line : LandingLine\.KEEP\);\s*return;/;
         exit 1 unless $ren =~ /headline\.setText\(LandingLine\.headline\(got, pkgs\.length\)\);\s*if \(line != null\) headline\.setText\(line\);/;
         my $n = () = $f =~ /^\s*addHoldRow\(card\);/mg; exit 1 unless $n == 2;
@@ -269,13 +280,13 @@ $render
 $notice" || bad=1
   fi
 
-  pin H12 "installPendingRow labels through HoldRow.label(mode), HoldRow.mode reads PAUSED as PAUSED and STOPPED as INSTALL, and the Install tap stays a by-hand start" '
+  pin H12 "installPendingRow labels through HoldRow.label(mode, line), HoldRow.mode reads PAUSED as PAUSING or PAUSED and STOPPED as STOPPING or INSTALL, and the Install tap stays a by-hand start" '
       my ($r, $m) = split /\n<<<SPLIT>>>\n/, $c, 2;
-      exit 1 unless $r =~ /lab\.setText\(HoldRow\.label\(mode\)\);/;
+      exit 1 unless $r =~ /lab\.setText\(HoldRow\.label\(mode, line\)\);/;
       exit 1 unless $r =~ /putExtra\(UnarchiveService\.EXTRA_SWEEP, true\)\s*\.putExtra\(UnarchiveService\.EXTRA_BY_HAND, true\)/;
       exit 1 if $r =~ /EXTRA_RESUME/;
-      exit 1 unless $m =~ /if \(s == SweepHold\.State\.PAUSED\) return PAUSED;/;
-      exit 1 unless $m =~ /if \(s == SweepHold\.State\.STOPPED\) return INSTALL;/;
+      exit 1 unless $m =~ /if \(s == SweepHold\.State\.PAUSED\) return sweepRunning \? PAUSING : PAUSED;/;
+      exit 1 unless $m =~ /if \(s == SweepHold\.State\.STOPPED\) return sweepRunning \? STOPPING : INSTALL;/;
       exit 0;' <<<"$row
 <<<SPLIT>>>
 $holdmode" || bad=1
@@ -381,8 +392,8 @@ mut "M29 the card's Resume starts by hand" "$C" 's/UnarchiveService\.EXTRA_RESUM
 mut "M30 a paused card keeps the Pause word" "$C" 's/paused \? LandingLine\.RESUME : LandingLine\.PAUSE/LandingLine.PAUSE/' H11 || fails=$((fails+1))
 mut "M31 the big layout has no row" "$C" 's/(card\.addView\(moreRow\);\n[ \t]*addGotIt\(card\);\n)[ \t]*addHoldRow\(card\);\n/$1/' H11 || fails=$((fails+1))
 mut "M32 the small layout has no row" "$C" 's/(holdLine = keep;\n\s*addGotIt\(card\);\n)[ \t]*addHoldRow\(card\);\n/$1/' H11 || fails=$((fails+1))
-mut "M33 the Your apps row reads a pause as INSTALL" HoldRow.java 's/(State\.PAUSED\) return )PAUSED;/$1INSTALL;/' H12 || fails=$((fails+1))
-mut "M34 the Your apps row reads a stop as PAUSED" HoldRow.java 's/(State\.STOPPED\) return )INSTALL;/$1PAUSED;/' H12 || fails=$((fails+1))
+mut "M33 the Your apps row reads a pause as INSTALL" HoldRow.java 's/(State\.PAUSED\) return sweepRunning \? PAUSING : )PAUSED;/$1INSTALL;/' H12 || fails=$((fails+1))
+mut "M34 the Your apps row reads a stop as PAUSED" HoldRow.java 's/(State\.STOPPED\) return sweepRunning \? STOPPING : )INSTALL;/$1PAUSED;/' H12 || fails=$((fails+1))
 mut "M35 a stopped card says the paused line" "$L" 's/return stopped \? STOPPED_LINE : null;/return stopped ? PAUSED_LINE : null;/' "W2 a stopped card" || fails=$((fails+1))
 mut "M36 a card with every app landed keeps the held line" "$L" 's/^[ \t]*if \(landed == total\) return null;\n//m' "W3 a paused card with every app landed" || fails=$((fails+1))
 mut "M37 begin keeps paused" "$L" 's/(done = false;\n\s*waiting = false;\n\s*)paused = false;\n/$1/' "S6 begin after a pause resets paused" || fails=$((fails+1))

@@ -125,7 +125,7 @@ suite() {
   printf '%s' "$br" | perl -0ne '
     exit 1 if $_ eq "" || /reboot\(/ || /sealStatus\(/;
     my $t = index($_, "new Thread(() -> AppHeld.refresh(this), \"nowhere-heldrebuild\").start();");
-    exit 1 unless /runOnUiThread\(\(\) -> \{\s*loggingOff = false;\s*finish\(\);\s*\}\);\s*return;\s*\}\z/s;
+    exit 1 unless /runOnUiThread\(\(\) -> \{\s*loggingOff = false;\s*(?:restoreNavAfterCover\(\);\s*)?finish\(\);\s*\}\);\s*return;\s*\}\z/s;
     my $u = index($_, "runOnUiThread(");
     exit(($t >= 0 && $t < $u) ? 0 : 1)' || {
     echo "  PIN P11 the lockLanding branch reboots, polls sealStatus, skips AppHeld.refresh before the UI hop, or does not end in runOnUiThread(loggingOff = false; finish();) + return" >&2; return 1; }

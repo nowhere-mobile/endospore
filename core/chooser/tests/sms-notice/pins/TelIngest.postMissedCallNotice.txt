@@ -11,7 +11,7 @@
                     ctx, (int) when, view, android.app.PendingIntent.FLAG_IMMUTABLE);
             android.os.Bundle named = new android.os.Bundle(); // NWP-20261123-24: named "Phone", not the chooser's label
             named.putString(SmsDeliverReceiver.EXTRA_SUBST_APP_NAME, SmsDeliverReceiver.substituteAppName("call"));
-            android.app.Notification.Builder b = new android.app.Notification.Builder(ctx, TEL_CHANNEL)
+            android.app.Notification.Builder b = NotifIcon.preferSmallIcon(new android.app.Notification.Builder(ctx, TEL_CHANNEL)) // NWP-20261218-15: the card shows the small icon
                     .setSmallIcon(R.drawable.ic_notif_call)
                     .addExtras(named)
                     .setContentTitle("Missed call")

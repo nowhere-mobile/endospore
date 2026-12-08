@@ -6,8 +6,9 @@
 #
 # Plain: round_record_test.go; roamd's round_record helper under every shell found (bash, sh, dash, mksh) with a stub
 # agent; source pins on roamd's out op (one call, after appcode_seal, guarded by stopped=0 and non-empty parts) and
-# its in arm (the rm and the NOWHERE_LASTSAVE_OUT export). --mutate breaks COPIES of scope_index.go, main.go and
-# nowhere_roamd.sh eleven ways (R1-R11) under a temp root; the checked-out tree is never touched. Each mutant must be
+# its in arm (the rm and the NOWHERE_LASTSAVE_OUT export). --mutate breaks COPIES of scope_index.go, main.go,
+# scope_repoint.go and nowhere_roamd.sh twelve ways (R1-R12) under a temp root; the checked-out tree is never touched.
+# Each mutant must be
 # CONVICTED: a Go mutant by a `--- FAIL` (one that fails to apply or to compile counts as a failure), a roamd mutant
 # by the pin that names it.
 set -uo pipefail
@@ -42,15 +43,15 @@ helper_case() {
   local sh="$1" src="$2" d argv log hrc
   d=$(mktemp -d -p "$W")
   { printf 'AGENT=%s; LOG=%s/log\n' "$W/agent-stub" "$d"
-    printf 'pw() { echo "@file:x"; }\n'
+    printf 'pw() { echo "@file:$1"; }\n'   # NWP-20261218-06: the name and the passphrase both go through pw
     printf 'pwv() { :; }\n'   # NWP-20261205-18: the call stages the chip secret and the key hmac through pwv
     printf '%s\n' "$HELPER"
     printf 'round_record n p de=failed; echo "$?" > %s/hrc\n' "$d"
   } > "$d/run.sh"
   STUB_ARGV="$d/argv" STUB_RC="$src" "$sh" "$d/run.sh" > /dev/null 2>&1
   argv=$(cat "$d/argv" 2>/dev/null); log=$(cat "$d/log" 2>/dev/null); hrc=$(cat "$d/hrc" 2>/dev/null)
-  [ "$argv" = "round-record s3 n @file:x de=failed" ]
-  say $? "$sh: agent rc $src: argv is round-record s3 <name> <pw file> <parts> [$argv]"
+  [ "$argv" = "round-record s3 @file:n @file:p de=failed" ]
+  say $? "$sh: agent rc $src: argv is round-record s3 <name file> <pw file> <parts> [$argv]"
   case "$log" in *"[roamd] OUT round record: rc=$src (h58 #1) "*) say 0 "$sh: agent rc $src: the log line carries rc=$src" ;;
     *) say 1 "$sh: agent rc $src: the log line is missing: [$log]" ;; esac
   [ "$hrc" = 0 ]
@@ -98,7 +99,7 @@ cp -a . "$W/agent"
 mfails=0
 mut() { # mut <label> <file in the copy> <python-regex pattern> <replacement>
   local res rc f
-  for f in main.go scope_index.go; do cp -f "$f" "$W/agent/$f"; done
+  for f in main.go scope_index.go scope_repoint.go; do cp -f "$f" "$W/agent/$f"; done
   python3 - "$W/agent/$2" "$3" "$4" <<'PY' || { echo "  INERT     $1 -- the mutation did not apply"; mfails=$((mfails+1)); return; }
 import re,sys
 p,pat,rep=sys.argv[1:4]
@@ -145,4 +146,6 @@ mut "R8 handleRoamIn no longer logs the note (TestLastSaveLoggedAtSignIn)" main.
 rmut "R9 the out op's round_record call removed" R9 '^      round_record "\$name" "\$pass" "\$parts"\n' ''
 rmut "R10 the stopped guard removed" R10 '^    if \[ "\$stopped" = 0 \] && \[ -n "\$parts" \]; then\n(      round_record )' '    if [ -n "$parts" ]; then\n\1'
 rmut "R11 the in arm's NOWHERE_LASTSAVE_OUT export removed" R11 '^      export NOWHERE_LASTSAVE_OUT="\$STATE/lastsave\.\$uid" ;; esac$' '      ;; esac'
+mut "R12 repointScopes drops !round (TestRoundRecordSurvivesARotation)" scope_repoint.go \
+  '\n\t\tnext\[scopeRoundKey\] = r\n' '\n'
 [ "$mfails" -eq 0 ] && echo "== all mutations convicted" || { echo "== $mfails mutation(s) not convicted"; exit 1; }

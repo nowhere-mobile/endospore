@@ -29,6 +29,10 @@ func mdSetup(t *testing.T, reply string) *locRec {
 		rec.ch <- c
 		return reply
 	}
+	// NWP-20261225-01: the live switch's claim goes through the gated hook; the same stand-in answers it.
+	prevG := mobileDataWorkerGone
+	mobileDataWorkerGone = func(dest, op, why, uid string, gone func() bool) string { return mobileDataWorker(dest, op, why, uid) }
+	t.Cleanup(func() { mobileDataWorkerGone = prevG })
 	t.Cleanup(func() { mobileDataWorker, mobileDataSupported = prevW, prevS })
 	return rec
 }

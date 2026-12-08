@@ -652,8 +652,8 @@ func TestDaySummarySourcePins(t *testing.T) {
 		t.Fatal(err)
 	}
 	m := string(mainSrc)
-	if !regexp.MustCompile(`func triggerRoamWorkerKind\([^\n]*\) \(res string\) \{\n\tdefer daySummaryRecordSave\(op, intent, uid, dest, time\.Now\(\)\.Round\(0\), &res\)`).MatchString(m) {
-		t.Error("triggerRoamWorkerKind's first statement is not the deferred day-summary writer over its named result")
+	if !regexp.MustCompile(`func triggerRoamWorkerGated\([^\n]*\) \(res string\) \{\n\tdefer daySummaryRecordSave\(op, intent, uid, dest, time\.Now\(\)\.Round\(0\), &res\)`).MatchString(m) {
+		t.Error("triggerRoamWorkerGated's first statement is not the deferred day-summary writer over its named result")
 	}
 	if !regexp.MustCompile(`mergeSigninSummary\(rep\.Status, uid, deviceScope\)[^\n]*\n\tmergeDaySummary\(rep\.Status, uid, deviceScope\)`).Match(rep) {
 		t.Error("handleReportIssue does not call mergeDaySummary right after mergeSigninSummary")

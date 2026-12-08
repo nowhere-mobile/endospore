@@ -16,14 +16,14 @@
 # "promote" announce too and runs its out op as plain "logoff"; a promote seal queued for the slot when a sign-out takes
 # its announce answers SKIP-STOPPED under the slot and leaves the request (promoteStoppedAtSlot, seal_stop.go); a stopped
 # promote records nothing; end to end, "Save to your store" and then Log off write one sign-out seal.
-# --mutate re-runs them against main.go and seal_stop.go with each rule broken in turn, restoring it on exit (the pristine copy lives in
-# one scratch root, never beside the source). Each mutant must be CONVICTED by a real `--- FAIL`; one that fails to
+# --mutate re-runs them against main.go and seal_stop.go with each rule broken in turn, each mutant a copy under the one
+# scratch root read through `go test -overlay`, so the source is never edited. Each mutant must be CONVICTED by a real `--- FAIL`; one that fails to
 # apply or to compile is a failure.
 set -uo pipefail
 cd "$(dirname "$0")"
 W=$(mktemp -d) || exit 2
 . ./suite-report.sh
-trap 'for f in main.go seal_stop.go; do [ -f "$W/$f.orig" ] && cp -f "$W/$f.orig" "$f"; done; rm -rf "$W"' EXIT
+trap 'rm -rf "$W"' EXIT
 export TMPDIR="$W" GOTMPDIR="$W"
 RUN=(go test -count=1 -run 'TestSealStopDaemon|TestManualStop|TestSealKind|TestPromoteStop' -v .)
 
@@ -31,24 +31,32 @@ out=$("${RUN[@]}" 2>&1); rc=$?
 report_plain_run "$rc" "$out" || exit 1
 [ "${1:-}" = --mutate ] || exit 0
 
-cp main.go "$W/main.go.orig"
-cp seal_stop.go "$W/seal_stop.go.orig"
 fails=0
+# NWP-20261220-22: MUTJOBS=<n> (default 1, the serial run) judges n mutants at once through ci/mutjobs.sh. The parent
+# writes each mutant to its own file under $W and the judge reads it through `go test -overlay`, so no judge edits the
+# source and the judges share nothing; the verdicts print in declaration order.
+. ../../ci/mutjobs.sh || exit 2
+mj_init "$W/judge" || exit 2
+judge() { # judge <label> <overlay>: one mutant's verdict, run as a job by mj_run; 0 only for a conviction
+  local label="$1" ov="$2" res
+  res=$("${RUN[@]:0:3}" -overlay "$ov" "${RUN[@]:3}" 2>&1)
+  if [[ "$res" == *$'\n--- FAIL'* || "$res" == '--- FAIL'* ]]; then echo "  convicted $label"
+  elif [[ "$res" == *'build failed'* || "$res" == *'[setup failed]'* ]]; then echo "  BROKEN    $label -- the mutant did not compile"; grep -m3 -E '^#|\.go:[0-9]+' <<<"$res" | sed 's/^/            /'; return 1
+  else echo "  SURVIVED  $label"; return 1; fi
+}
 mut() { # mut <label> <file> <regex pattern> <repl, with \1-style group references> [count, default 1]
-  local label="$1" f="$2" res
-  python3 - "$f" "$3" "$4" "${5:-1}" <<'PY' || { echo "  INERT     $label -- the mutation did not apply"; fails=$((fails+1)); return; }
+  local label="$1" f="$2" d
+  d=$(mktemp -d -p "$W" mut.XXXX) || { mj_now "  INERT     $label -- no temp dir" 1; return; }
+  python3 - "$f" "$3" "$4" "${5:-1}" "$d/$f" <<'PY' || { mj_now "  INERT     $label -- the mutation did not apply" 1; return; }
 import re,sys
-p,pat,rep,want=sys.argv[1],sys.argv[2],sys.argv[3],int(sys.argv[4])
+p,pat,rep,want,dst=sys.argv[1],sys.argv[2],sys.argv[3],int(sys.argv[4]),sys.argv[5]
 s=open(p).read()
 n,c=re.subn(pat,lambda m: m.expand(rep),s,flags=re.S)
 if c!=want: sys.exit(1)
-open(p,'w').write(n)
+open(dst,'w').write(n)
 PY
-  res=$("${RUN[@]}" 2>&1)
-  if [[ "$res" == *$'\n--- FAIL'* || "$res" == '--- FAIL'* ]]; then echo "  convicted $label"
-  elif [[ "$res" == *'build failed'* || "$res" == *'[setup failed]'* ]]; then echo "  BROKEN    $label -- the mutant did not compile"; grep -m3 -E '^#|\.go:[0-9]+' <<<"$res" | sed 's/^/            /'; fails=$((fails+1))
-  else echo "  SURVIVED  $label"; fails=$((fails+1)); fi
-  cp "$W/$f.orig" "$f"
+  printf '{"Replace":{"%s":"%s"}}\n' "$PWD/$f" "$d/$f" > "$d/ov.json"
+  mj_run "$label" judge "$label" "$d/ov.json"
 }
 # The drop block in runWorkerHeld, as one pattern: D3 deletes it, D5 moves it above the abandoned-lane check.
 DROP='\tif op == "out" \{\n\t\t// h47 #1 \(NWP-20261117-04\): drop a sign-out[^\n]*\n(?:\t\t//[^\n]*\n)*\t\tdropSealStop\(dest\)\n\t\}\n'
@@ -111,4 +119,5 @@ mut "D22 the promote helper's intent guard dropped (the sign-out would skip its 
   '\tif intent != "promote" \{\n\t\treturn false\n\t\}\n' ''
 mut "D23 the promote check moved after the drop" main.go \
   "($PCHECK)(.*?)($DROP)" '\2\3\1'
+mj_drain; fails=$((fails + MJ_FAILS))
 [ "$fails" -eq 0 ] && echo "== all mutations convicted" || { echo "== $fails mutation(s) not convicted"; exit 1; }

@@ -14,7 +14,7 @@
                     android.app.PendingIntent.FLAG_IMMUTABLE | android.app.PendingIntent.FLAG_UPDATE_CURRENT);
             android.os.Bundle named = new android.os.Bundle();
             named.putString(SmsDeliverReceiver.EXTRA_SUBST_APP_NAME, SmsDeliverReceiver.substituteAppName(tag.startsWith("mms:") ? "mms" : "sms"));
-            android.app.Notification locked = new android.app.Notification.Builder(ctx, TEL_CHANNEL) // the public version
+            android.app.Notification locked = NotifIcon.preferSmallIcon(new android.app.Notification.Builder(ctx, TEL_CHANNEL)) // the public version; NWP-20261218-15: the card shows the small icon
                     .setSmallIcon(R.drawable.ic_notif_message)
                     .addExtras(named)
                     .setContentTitle("New message")
@@ -22,7 +22,7 @@
                     .setWhen(when)
                     .setShowWhen(true)
                     .build();
-            android.app.Notification.Builder b = new android.app.Notification.Builder(ctx, TEL_CHANNEL)
+            android.app.Notification.Builder b = NotifIcon.preferSmallIcon(new android.app.Notification.Builder(ctx, TEL_CHANNEL)) // NWP-20261218-15: the card shows the small icon
                     .setSmallIcon(R.drawable.ic_notif_message)
                     .setContentTitle(title)
                     .setContentText(body)

@@ -38,10 +38,10 @@ PY
 one() { echo "(lambda r: r[0] if r[1] == 1 else None)(re.subn($1, $2, s, count=1))"; }
 mut "F1 the CLEAN-STORAGE call removed" main.go \
   "$(one "r'\t\tif n, err := strconv.Atoi\(uid\); err == nil && n >= 10 \{\n\t\t\tforgetSessionKeys\(\"reap\"\)\n\t\t\}\n'" "''")"
-mut "F2 the logout-wallet call removed" main.go \
-  "$(one "r'\t\t\tforgetSessionKeys\(\"sign-out wallet published\"\)\n'" "''")"
-mut "F3 the logout-wallet call moved before the step" main.go \
-  "$(one "r'(\t\tgoSafe\(\"logout-wallet\", func\(\) \{\n)(\t\t\tlogoutRenewStep[^\n]*\n)(\t\t\tlogoutWalletStep[^\n]*\n)(\t\t\tforgetSessionKeys[^\n]*\n)'" "lambda m: m.group(1) + m.group(2) + m.group(4) + m.group(3)")"
+mut "F2 the logout-wallet call removed" logout_wallet.go \
+  "$(one "r'\tforgetSessionKeys\(logoutWalletForgetWhy\(r, err\)\)\n'" "''")"
+mut "F3 the logout-wallet call moved before the step" logout_wallet.go \
+  "$(one "r'(?s)(\tr, err := logoutWalletStep\([^\n]*\n)(.*?)\tforgetSessionKeys\(logoutWalletForgetWhy\(r, err\)\)\n'" "lambda m: '\tforgetSessionKeys(\"sign-out wallet published\")\n' + m.group(1) + m.group(2)")"
 mut "F4 the END-UNSAVED call removed" end_unsaved.go \
   "$(one "r'\t\t\tforgetSessionKeys\(\"end-unsaved wallet published\"\)[^\n]*\n'" "''")"
 mut "F5 the final BLANK arm's call removed" main.go \

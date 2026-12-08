@@ -30,7 +30,8 @@ import (
 // session lock held, so no seal interleaves.
 
 // tieSmallScopes are the scopes a tie re-keys at tie time (§5 Q1(b)); #media and #apps follow in the background.
-var tieSmallScopes = []string{"#keys", "#sys", "#de"}
+// NWP-20261225-07: #rec is slice 3's record scope (docs/multi-device-convergence.md §1, the #rec row).
+var tieSmallScopes = []string{"#keys", "#sys", "#de", "#drm", "#rec"}
 
 // scopeRekey is one prepared re-key: everything uploaded, nothing published.
 type scopeRekey struct {

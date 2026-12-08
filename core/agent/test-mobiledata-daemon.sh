@@ -41,5 +41,5 @@ mut "D4 the cold-lock release moved after the switch is published" main.go \
 mut "D5 the gone release removed" roamsession_marker.go '\treleaseMobileDataAsync\(dest, uid, "gone"\)[^\n]*\n' ''
 mut "D6 runWorkerHeld re-checks locapply only" main.go 'op == "locapply" \|\| op == "mdapply"' 'op == "locapply"'
 mut "D7 the verb skips sessionCaller" mobiledata.go 'uid == "" \|\| !sessionCaller\(conn, uid\)' 'uid == ""'
-mut "D8 the verb passes the raw worker reply" mobiledata.go 'locReplyToken\(claimMobileData\(dest, uid, "live"\)\)' 'claimMobileData(dest, uid, "live")'
+mut "D8 the verb passes the raw worker reply" mobiledata.go 'locReplyToken\(claimMobileDataGone\(dest, uid, "live", callerGoneProbe\(conn\)\)\)' 'claimMobileDataGone(dest, uid, "live", callerGoneProbe(conn))'
 [ "$fails" -eq 0 ] && echo "== all mutations convicted" || { echo "== $fails mutation(s) not convicted"; exit 1; }

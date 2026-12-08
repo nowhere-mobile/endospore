@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.nowhere.chooser"
-    android:versionCode="731"
-    android:versionName="9.66">
+    android:versionCode="779"
+    android:versionName="10.14">
   <uses-sdk android:minSdkVersion="24" android:targetSdkVersion="34"/>
   <!-- #747 (DIA-20260818-08): the storefront UI now lives in its OWN package (nApps) so it appears in
        Settings > Apps as its own app. It cannot talk to the login daemon: the daemon pins the first peer's
@@ -10,6 +10,11 @@
        nApps binds StoreService here instead, and the chooser remains the only package on the socket.
        SIGNATURE level: both APKs carry the platform cert, so nothing else on the device can bind it. -->
   <permission android:name="com.nowhere.chooser.permission.STORE"
+              android:protectionLevel="signature"/>
+  <!-- NWP-20261220-18 (call relay R4b): the relay app (com.nowhere.relay) asks the agent for RELAY-STATUS and
+       RELAY-OPEN, and keeps its ring endpoint, through RelayHandoffReceiver: the daemon socket admits only the
+       chooser. SIGNATURE level, as STORE: only an APK signed with the chooser's certificate can send to it. -->
+  <permission android:name="com.nowhere.chooser.permission.RELAY"
               android:protectionLevel="signature"/>
   <!-- No INTERNET / network permission: the app only talks to the root login daemon over the
        /dev/socket/nowhere_login AF_UNIX socket; the daemon does the S3 network itself. -->
@@ -270,6 +275,12 @@
   <uses-permission android:name="android.permission.CALL_AUDIO_INTERCEPTION"/>
   <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS"/>
   <uses-permission android:name="android.permission.RECORD_AUDIO"/>
+  <!-- NWP-20261205-20: PersistentDataBlockManager.getFlashLockState() (docs/fleet-lock-design.md section 7 check 8),
+       read by the debug-only PdbProbeReceiver. signature|privileged, granted by the platform certificate (measured on
+       lynx 2026-12-06); no privapp entry, because the chooser is not privileged. read(), write() and the sizes need
+       no permission: the service lets only the package named by config_persistentDataPackageName call them, and the
+       Endospore NowhereFrameworkOverlay names the chooser. -->
+  <uses-permission android:name="android.permission.READ_OEM_UNLOCK_STATE"/>
   <!-- NWP-20261001-05: DEVICE_POWER (signature|role; granted because the chooser is platform-signed) lets
        ensurePushDozeExemption keep sandboxed Play services on the Doze allow-list by appId (PowerExemptionManager
        getAllowListedAppIds, removeFromPermanentAllowList, addToPermanentAllowList), so FCM push - and a WhatsApp
@@ -427,6 +438,12 @@
     <activity android:name=".SkipNoticeActivity" android:exported="false"
               android:theme="@android:style/Theme.Material.Dialog.NoActionBar"
               android:excludeFromRecents="true"/>
+    <!-- NWP-20261220-04 (2026-11-17 answer 2): the card a sign-in shows when an app's changes on one device were
+         discarded because it was also changed on another. Started by DiscardNoticeActivity.check from
+         UnarchiveService's switch-landing start. Dismissible, not pinned; excluded from recents. -->
+    <activity android:name=".DiscardNoticeActivity" android:exported="false"
+              android:theme="@android:style/Theme.Material.Dialog.NoActionBar"
+              android:excludeFromRecents="true"/>
     <!-- NWP-20261205-02 (h58 #1): the one line a sign-in shows when its last save did not finish. Started by
          LastSaveNoticeActivity.check from UnarchiveService's switch-landing start, once per sign-in. At the top of the
          screen, so it never covers the centred Auto sweep card. Dismissible, not pinned; excluded from recents. -->
@@ -503,6 +520,24 @@
          the boundary because it needs the chooser's privileged authority, which a UI package must not hold. -->
     <service android:name=".StoreService" android:exported="true"
              android:permission="com.nowhere.chooser.permission.STORE"/>
+    <!-- NWP-20261220-18 (call relay R4b): the relay app's ordered broadcasts RELAY_STATE, RELAY_OPEN and RELAY_ENDPOINT,
+         explicit and in the session user. Exported only behind the RELAY signature permission; no intent filter. -->
+    <receiver android:name=".RelayHandoffReceiver" android:exported="true"
+              android:permission="com.nowhere.chooser.permission.RELAY"/>
+    <!-- NWP-20261206-30: SystemUI's pull-down on the status bar at the gate (editions/diaspore/build/patches/
+         systemui-gate-shade-pull.sh) opens the gate's shade. Exported only behind STATUS_BAR_SERVICE, a signature
+         permission SystemUI holds; the receiver acts only in user 0. -->
+    <receiver android:name=".GateShadePullReceiver" android:exported="true"
+              android:permission="android.permission.STATUS_BAR_SERVICE">
+        <intent-filter>
+            <action android:name="com.nowhere.chooser.action.GATE_SHADE_PULL"/>
+        </intent-filter>
+    </receiver>
+    <!-- NWP-20261223-04 (call relay R5a): phone A's carrier leg. The relay app in user 0 binds it with a ring's call id
+         and asks it to answer, hang up and play DTMF on the adopted call; the chooser keeps the Call. Exported only
+         behind the RELAY signature permission; no intent filter; onBind refuses outside user 0. -->
+    <service android:name=".RelayCarrierHost" android:exported="true"
+             android:permission="com.nowhere.chooser.permission.RELAY"/>
     <!-- #204 on-demand apps: foreground worker for materialise-on-tap. Started by UnarchiveReceiver (which gets
          the framework's temporary FGS-start allowlist on the unarchive broadcast); runs in the roamed user,
          fetches the app's deferred APK bytes + installs them. Not exported; started only by our own receiver. -->
@@ -632,15 +667,31 @@
     <!-- NWP-20261119-21: applies, in user 0, a Security-screen idle or wipe change the running session saved. Not
          exported: only the chooser sends it, from its own process in the foreground user. -->
     <receiver android:name=".PrefsLiveReceiver" android:exported="false"/>
+    <!-- NWP-20261220-16: the session's sign-out start and failed end, sent by ProfileActivity in the roamed user to user 0,
+         so the gate's hand-switch watcher stands aside while the session signs itself out. Explicit and not exported,
+         as PrefsLiveReceiver; the only extras are the sender's uid and a fixed end flag. -->
+    <receiver android:name=".SignOutBegunReceiver" android:exported="false"/>
     <!-- NWP-20261210-11, R0: the debug-only call-relay spike. Not exported and no intent-filter, so only root or the
          chooser itself can reach it; it refuses the verb unless ro.debuggable=1. -->
     <receiver android:name=".CallRelaySpikeReceiver" android:exported="false"/>
+    <!-- NWP-20261205-20: the debug-only persistent-data-block probe (fleet-lock-design section 7 checks 7 and 4). Not
+         exported and no intent-filter, so only root or the chooser itself can reach it; it refuses unless
+         ro.debuggable=1. -->
+    <receiver android:name=".PdbProbeReceiver" android:exported="false"/>
     <!-- NWP-20261127-07: takes, in user 0, the choice made on the session's blocked-encrypted-DNS dialog to
          PrivateDnsWatch's Gate. Not exported: only the chooser sends it, from its own process in the foreground user. -->
     <receiver android:name=".PrivateDnsChoiceReceiver" android:exported="false"/>
     <!-- NWP-20261122-13: holds, in the session, the SIM case the gate sends at sign-in and after each re-verdict, for
          the foreign-SIM line on Preferences. Not exported: only the chooser sends it, from its own process in user 0. -->
     <receiver android:name=".SimCaseReceiver" android:exported="false"/>
+    <!-- NWP-20261220-04: in the session, reads GET-DISCARD-NOW and posts the losing device's discard notification when
+         DiscardNowRelay, in user 0, says a seal landed. Not exported: only the chooser sends it, from its own process
+         in user 0. -->
+    <receiver android:name=".DiscardNowReceiver" android:exported="false"/>
+    <!-- NWP-20261220-08: the convergence swap's "not on screen" trigger, in the session: after each landed save and at
+         screen off it sends CONVERGE-SWAP for each lost app that is not on screen. Not exported: only the chooser sends
+         it, from its own process in user 0 (ConvergeSwapRelay). -->
+    <receiver android:name=".ConvergeSwapReceiver" android:exported="false"/>
     <!-- NWP-20261124-09: writes, in a just-created session, the Google Play answer of the create form (play.wanted=1),
          sent once before the switch-in and only for on. Not exported: only the chooser sends it, from its own process
          in user 0. -->

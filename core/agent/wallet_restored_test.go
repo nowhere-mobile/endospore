@@ -249,7 +249,7 @@ func TestRestoredCredit_TheWalletRemovalsTakeTheRecord(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if ok, why := dropWalletIfUnchanged(wp, walletGeneration(wp), basis); !ok {
+	if ok, why, _ := dropWalletIfUnchanged(wp, walletGeneration(wp), basis); !ok {
 		t.Fatalf("dropWalletIfUnchanged = false (%s), want a drop", why)
 	}
 	gone(t, wp, "dropWalletIfUnchanged")

@@ -169,6 +169,7 @@ case "$1" in
   fido2-is-enrolled) . "$R/sim/case"; exit "${RC_fido2:-1}" ;;
   *) exit 1 ;;
 esac
+case "$3" in pw-*) ;; *) echo "bare-profile $3" >> "$R/sim/events"; exit 1 ;; esac   # NWP-20261218-06: the profile arrives through pw
 case "$3" in *"#"*) sc=${3#*#} ;; *) sc=vault ;; esac
 . "$R/sim/case"
 eval "rc=\${RC_$sc:-0}; sl=\${SL_$sc:-0}; kl=\${KILL_$sc:-}; wf=\${WAITF_$sc:-}; sl1=\${SL1_$sc:-0}; nosig=\${NOSIG_$sc:-}; own0=\${OWN0_$sc:-}"
@@ -193,7 +194,9 @@ esac
 # THE KEEP-LIST HANDOFF (NWP-20261122-21): the first pass, the keep-ready signal, the keep wait, the keep-list read
 nap "$sl1"
 if [ -n "${NOWHERE_KEEP_READY:-}" ] && [ -z "$nosig" ]; then
-  : > "$NOWHERE_KEEP_READY"; echo "keepready $sc $(ms)" >> "$R/sim/events"
+  # the event is logged BEFORE the signal file exists (NWP-20261130-23): logged after it, a loaded host let lane D see
+  # the file and log its keep-list read first, and the LD1 order check failed unmutated (3 of 20 stress runs)
+  echo "keepready $sc $(ms)" >> "$R/sim/events"; : > "$NOWHERE_KEEP_READY"
 fi
 if [ -n "${NOWHERE_KEEP_WAIT:-}" ]; then
   n=0; while [ ! -e "$NOWHERE_KEEP_WAIT" ] && [ "$n" -lt 60 ]; do sleep 0.05; n=$((n+1)); done
@@ -230,6 +233,15 @@ suite() {
   holds() { [ -f "$1" ] && [ "$(cat "$1")" = "$2" ]; }
   has_log() { local c; c=$(cat "$1" 2>/dev/null); case "$c" in *"$2"*) return 0 ;; esac; return 1; }
   nolog() { ! has_log "$1" "$2"; }
+  # nostart_within <polls>: 0 iff no `start` line appears in sim/events within <polls> x 0.05 s, on real sleeps
+  nostart_within() {
+    local n=0
+    while [ "$n" -lt "$1" ]; do
+      grep -q '^start ' "$R/sim/events" 2>/dev/null && return 1
+      command sleep 0.05; n=$((n+1))
+    done
+    ! grep -q '^start ' "$R/sim/events" 2>/dev/null
+  }
   # ln_of <regex>: the first line number in sim/events matching it, or 0
   ln_of() { local c; c=$(grep -nE -- "$1" "$R/sim/events" 2>/dev/null | head -n 1 | cut -d: -f1); printf '%s' "${c:-0}"; }
   # before <regex a> <regex b>: both present, a's first line before b's
@@ -241,6 +253,9 @@ suite() {
 
   QN=$(fn_of "$f" qn); IST=$(fn_of "$f" in_scope_tokens); KID=$(fn_of "$f" ks_in_dir)
   ACR=$(fn_of "$f" acct_restore); KSF=$(fn_of "$f" keystore_fetch)
+  # NWP-20261219-01: lane K's #drm fetch is test-drm-roam.sh's; here it stages nothing and answers 0
+  KSF="$KSF
+drm_fetch() { return 0; }"
   ACF=$(fn_of "$f" acct_fetch)   # NWP-20261122-21: lane S's #sys restore; absent before it (acct_restore restored itself)
   RTP=$(fn_of "$f" _restore_tail_prog); RMT=$(fn_of "$f" restore_media_tail)
   IEL=$(fn_of "$f" in_lanes_early)   # NWP-20261211-04: absent on origin/main, whose arm never calls it
@@ -282,20 +297,26 @@ LOG="$ROOT/roam.log"; RES="$ROOT/res"; STATE="$ROOT/state"; USERDIR="$ROOT/data/
 KS_IN="$ROOT/data/nowhere/keystore-in"
 export NOWHERE_PROGRESS="$STATE/roam.progress"   # exported at the head of the script
 rec() { printf 'call %s\n' "$*" >> "$ROOT/sim/events"; }
-pw() { printf '%s\n' "$ROOT/sim/pw"; }
+pw() { printf 'pw-%s\n' "$1"; }   # NWP-20261218-06: carries its value, so the agent stub sees the profile staged, never bare
 pwv() { [ -z "$1" ] || pw "$1"; }
-# sim/slowms holds lane M between its first stop check and its agent (V4): its first _ms marks sim/m_ms, then waits 1 s
+# sim/slowms holds lane M between its first stop check and its agent (V4): its first _ms marks sim/m_ms, then waits
+# until the vault-failure arm wrote the lane dir's stop file (at most 5 s). NWP-20261224-10: this was a fixed 1 s
+# sleep, and on a loaded host the arm wrote the stop after lane M's second check, so the agent ran on (mksh, step 617).
 _ms() {
-  case "${NOWHERE_PROGRESS:-}" in *.M) if [ -e "$ROOT/sim/slowms" ] && [ ! -e "$ROOT/sim/m_ms" ]; then : > "$ROOT/sim/m_ms"; command sleep 1; fi ;; esac
+  case "${NOWHERE_PROGRESS:-}" in *.M) if [ -e "$ROOT/sim/slowms" ] && [ ! -e "$ROOT/sim/m_ms" ]; then
+    : > "$ROOT/sim/m_ms"; _msw=0
+    while [ "$_msw" -lt 100 ] && [ ! -e "${_inlanes:-/nonexistent}/stop" ]; do command sleep 0.05; _msw=$((_msw + 1)); done
+  fi ;; esac
   date +%s%3N
 }
 _tlog() { printf 'TIMING %s %s\n' "$1" "$(( $(_ms) - ${2:-0} ))" >> "$ROOT/sim/tlog"; rec "tlog $1"; }
 mv() { case "$*" in *"/relay "*) rec relay ;; *"/.appcode.stage "*) rec mv-stage ;; esac; command mv "$@"; }   # the join's relay of a lane frame; NWP-20261216-02: the stage's move
 od_fetch_data() { return 0; }; od_listed() { return 1; }; od_block_app() { return 0; }; od_unblock_app() { :; }; od_pending_clear() { :; }; od_block_installed() { :; }; od_shipped_prep() { return 0; }; od_park_var() { :; }; od_unf_path() { echo "$STATE/odfetch.$1/unfetched.$2"; }
-_sum0=0; _sumt=0; _se_v=""; _fh_v=""   # set above the `in` arm in the script
+_pc() { _PC=""; }   # NWP-20261224-10: the processes count reads nothing here
+_sum0=0; _sumt=0; _sum0p=""; _sump=""; _se_v=""; _fh_v=""   # set above the `in` arm in the script
 acct_mark_file() { return 1; }
 sleep() { if [ -e "$ROOT/sim/realsleep" ]; then command sleep "$1"; else command sleep 0.05; fi; }
-for t in usb_host remap_media_db insert_deferred_media remap_tree reown_ext_appdata keystore_push uiderrors_floor_take _ssum rec_base_call; do
+for t in usb_host remap_media_db insert_deferred_media remap_tree reown_ext_appdata keystore_push uiderrors_floor_take _ssum rec_base_call rec_base_sms rec_base_contact rec_base_event; do
   eval "$t() { :; }"
 done
 for t in relabel_launcher rescan_media ks_signin_reset keystore_restore tz_surface sroam_surface \
@@ -344,6 +365,11 @@ STUB
     t0=$(date +%s%3N)
     timeout -k 1 8 "$SH" "$R/sim/run.sh" >/dev/null 2>>"$R/sim/stderr"
     t1=$(date +%s%3N); EL=$((t1 - t0))
+    # NWP-20261130-23: ALIVE_WAIT=<polls> lets a TERMed agent finish exiting (up to <polls> x 0.05 s) before the count.
+    # V4 sets it: the lane TERMs its own agent, which on a loaded host was still on its way out at the instant of a
+    # single count (pci-r1129e step 613, and the stress run of this slice), though nothing runs on. An agent that was
+    # never stopped (E7: SL_media=30) is still alive after it, so the count stays a real check.
+    q=0; while [ "$q" -lt "${ALIVE_WAIT:-0}" ] && [ "$(alive)" != 0 ]; do command sleep 0.05; q=$((q+1)); done
     alive > "$R/sim/alive"
     reap_stubs
     harness_check "$R"
@@ -687,7 +713,10 @@ STUB
     say "== V3: a key-enrolled profile with no key (NEEDKEY) starts no restore =="
     mkroot 1 'RC_fido2=0'; run_in
     chk "V3 the reply is NEEDKEY" holds "$R/res" NEEDKEY
-    chk "V3 no restore started at all" eqv "$(grep -c '^start ' "$R/sim/events")" 0
+    # NWP-20261130-23: a restore started in the background writes its `start` line when its process gets there, not
+    # when the arm returns, so V3 watches sim/events for 2 s instead of reading it once: on a loaded host the single
+    # read came first and N2 (a lane started before the key guards) went unconvicted (pci-r1129c, 2026-11-29).
+    chk "V3 no restore started at all" nostart_within 40
     chk "V3 no lane dir and no lane progress file left" lanes_gone
     [ -n "$quiet" ] && [ "$x" != 0 ] && return 1
     command rm -rf "$R"
@@ -695,7 +724,7 @@ STUB
 
   if on V4; then
     say "== V4: the vault exits 1 before lane M wrote its pid: the lane stops its own agent =="
-    mkroot 1 'RC_vault=1; WAITF_vault="m_ms"; SL_media=30'; : > "$R/sim/slowms"; run_in
+    mkroot 1 'RC_vault=1; WAITF_vault="m_ms"; SL_media=30'; : > "$R/sim/slowms"; ALIVE_WAIT=40 run_in
     chk "V4 lane M passed its first stop check before the vault failed" eval '[ -e "$R/sim/m_ms" ]'
     chk "V4 the reply is exactly BLANK" holds "$R/res" BLANK
     chk "V4 the reply came within 5 s (${EL} ms)" eval '[ "$EL" -lt 5000 ]'
@@ -776,6 +805,9 @@ LK = '    } &\n    _kpid=$!\n'
 KBLK = ('    {   # lane K: #keys -> keystore-in/<uid>.pre\n'
         '      NOWHERE_PROGRESS="${NOWHERE_PROGRESS:+$NOWHERE_PROGRESS.K}"\n'
         '      keystore_fetch; _ksrc=$?\n'
+        # NWP-20261219-01: the #drm fetch beside #keys is part of lane K's block, so E1 moves both
+        '      # NWP-20261219-01: #drm -> $DRM_IN_ROOT/<uid>, after #keys, with its rules: either fetch\'s exit 5 is the lane\'s.\n'
+        '      if [ "$_ksrc" = 0 ]; then drm_fetch; _dfrc=$?; [ "$_dfrc" = 0 ] || _ksrc=$_dfrc; fi\n'
         '      _tlog lane-K "$_tlanes"   # NWP-20261211-05: lane K\'s wall\n'
         '      echo "$_ksrc" > "$_inlanes/K"\n'
         '    } &\n    _kpid=$!\n')
@@ -926,7 +958,9 @@ mut O1 convict L1 "L1 the CE reown is told owned" "the CE reown ignores the vaul
 mut O2 convict L1 "L1 the DE reown is told owned" "the DE reown ignores lane D's owned marker (_derl never set)"
 mut O3 convict LO "LO the CE reown runs whole" "the CE reown told owned with no marker"
 mut O4 convict LO "LO the DE reown runs whole" "the DE reown told owned with no marker"
-mut E6 convict V3 "V3 no restore started at all" "in_lanes_early runs before the key guards (a NEEDKEY sign-in starts #media and #keys)"
+# E6 names the lane-dir check: in_lanes_early's mkdir runs before the NEEDKEY reply, but the background agent's "start"
+# event can land after the reap (seen under mksh on the farm, 2026-11-28), so the start count is a race for this mutant.
+mut E6 convict V3 "V3 no lane dir and no lane progress file left" "in_lanes_early runs before the key guards (a NEEDKEY sign-in leaves its lane dir)"
 mut E7 convict V4 "V4 the reply came within 5 s" "lane M does not check the stop after its pid write (its agent runs on)"
 mut E8 convict V6 "V6 the planted .appcode set survives untouched" "the no-lane-dir path removes .appcode before the vault"
 mut D1 convict J1 "J1 the join relayed no lane frame" "an ended lane is still relayed and dwells (relays, and in-join over 300 ms)"

@@ -333,18 +333,20 @@ func TestRelayGateVerbIsGateOnlyAndAnswersBusy(t *testing.T) {
 }
 
 // G6: TestRelayGateGetBindingsListsRelayOff: GET-BINDINGS lists RELAY-OFF for the SIM whose switch is off and for no
-// other, after the marks and before DAMAGED, and every SIM line stays five fields.
+// other, after the marks and before DAMAGED, and every SIM line stays five fields. NWP-20261220-21: the flag is off
+// here, so RELAY-FLAG OFF follows the RELAY-OFF lines (TestRelayGateGetBindingsSaysTheFlagIsOff).
 func TestRelayGateGetBindingsListsRelayOff(t *testing.T) {
+	t.Setenv("NOWHERE_CALL_RELAY", "")
 	sim := func(iccid string) string { return "2|" + iccid + "|" + b64s("L") + "|open|1\n" }
 	for _, c := range []struct{ body, want string }{
 		{"v1\n" + relayGateLine(iccidX, relayGateOwnerA) + "|norelay\n" + relayGateLine(iccidY, relayGateOwnerA, relayGateOwnerB) + "\n" +
 			"#rebuilt\n#mine|" + iccidZ + "|\n#3|" + iccidRelayW + "|\n",
-			"OK\n" + sim(iccidX) + "2|" + iccidY + "|" + b64s("L") + "|open|2\nREBUILT\nMINE " + iccidZ + "\nRELAY-OFF " + iccidX + "\nDAMAGED"},
+			"OK\n" + sim(iccidX) + "2|" + iccidY + "|" + b64s("L") + "|open|2\nREBUILT\nMINE " + iccidZ + "\nRELAY-OFF " + iccidX + "\nRELAY-FLAG OFF\nDAMAGED"},
 		{"v1\n" + relayGateLine(iccidX, relayGateOwnerA) + "|norelay\n#3|" + iccidRelayW + "|\n",
-			"OK\n" + sim(iccidX) + "RELAY-OFF " + iccidX + "\nDAMAGED"},
+			"OK\n" + sim(iccidX) + "RELAY-OFF " + iccidX + "\nRELAY-FLAG OFF\nDAMAGED"},
 		{"v1\n" + relayGateLine(iccidX, relayGateOwnerA) + "|norelay\n",
-			"OK\n" + sim(iccidX) + "RELAY-OFF " + iccidX},
-		{"v1\n" + relayGateLine(iccidX, relayGateOwnerA) + "\n", "OK\n" + strings.TrimSuffix(sim(iccidX), "\n")},
+			"OK\n" + sim(iccidX) + "RELAY-OFF " + iccidX + "\nRELAY-FLAG OFF"},
+		{"v1\n" + relayGateLine(iccidX, relayGateOwnerA) + "\n", "OK\n" + sim(iccidX) + "RELAY-FLAG OFF"},
 	} {
 		repairFixture(t, c.body)
 		got := driveLogin(t, t.TempDir(), "GET-BINDINGS\n")
@@ -357,4 +359,52 @@ func TestRelayGateGetBindingsListsRelayOff(t *testing.T) {
 			}
 		}
 	}
+}
+
+// G7: TestRelayGateGetBindingsSaysTheFlagIsOff (NWP-20261220-21, call relay R7): while NOWHERE_CALL_RELAY is not
+// exactly "1", GET-BINDINGS holds one "RELAY-FLAG OFF" line after the RELAY-OFF lines and before DAMAGED, so owner
+// mode's SIM form shows no gate switch (docs/call-relay.md 6.2a); with "1" the line is absent. NONE and ERR damaged
+// stay as they are, and the line holds no '|' and does not start with "RELAY-OFF ", so the SIM-line readers skip it.
+func TestRelayGateGetBindingsSaysTheFlagIsOff(t *testing.T) {
+	sim := "2|" + iccidX + "|" + b64s("L") + "|open|1\n"
+	damaged := "v1\n" + relayGateLine(iccidX, relayGateOwnerA) + "|norelay\n#3|" + iccidRelayW + "|\n"
+	clean := "v1\n" + relayGateLine(iccidX, relayGateOwnerA) + "\n"
+	for _, c := range []struct {
+		flag, set bool
+		value     string
+	}{{set: false}, {set: true, value: ""}, {set: true, value: "0"}, {set: true, value: "true"}, {set: true, value: " 1"}, {flag: true, set: true, value: "1"}} {
+		if c.set {
+			t.Setenv("NOWHERE_CALL_RELAY", c.value)
+		} else {
+			old, had := os.LookupEnv("NOWHERE_CALL_RELAY")
+			os.Unsetenv("NOWHERE_CALL_RELAY")
+			if had {
+				t.Cleanup(func() { os.Setenv("NOWHERE_CALL_RELAY", old) })
+			}
+		}
+		marker := "RELAY-FLAG OFF\n"
+		if c.flag {
+			marker = ""
+		}
+		for _, f := range []struct{ body, want string }{
+			{damaged, "OK\n" + sim + "RELAY-OFF " + iccidX + "\n" + marker + "DAMAGED"},
+			{clean, strings.TrimSuffix("OK\n"+sim+marker, "\n")},
+			{"v1\n", "NONE"},
+			{"v1\n#3|" + iccidRelayW + "|\n", "OK\nDAMAGED"},
+		} {
+			repairFixture(t, f.body)
+			if got := driveLogin(t, t.TempDir(), "GET-BINDINGS\n"); got != f.want {
+				t.Errorf("NOWHERE_CALL_RELAY=%q (set %v): GET-BINDINGS of %q answered\n%q\nwant\n%q", c.value, c.set, f.body, got, f.want)
+			}
+		}
+	}
+	if l := strings.TrimSuffix(relayFlagReplyOff(t), "\n"); strings.Contains(l, "|") || strings.HasPrefix(l, "RELAY-OFF ") {
+		t.Errorf("the flag line %q holds a '|' or starts with RELAY-OFF", l)
+	}
+}
+
+// relayFlagReplyOff is relayFlagReply's line with the flag off.
+func relayFlagReplyOff(t *testing.T) string {
+	t.Setenv("NOWHERE_CALL_RELAY", "")
+	return relayFlagReply()
 }

@@ -40,8 +40,8 @@ mut "M1 the read's result forced readable (convicted by UnreadableKeepsTheStored
   "$(one "$READ" "lambda m: m.group(1) + '\t\t\treadable = true\n'")"
 mut "M2 the logoffCreditLost assignment removed (convicted by UnreadableKeepsTheStoredWallet)" main.go \
   "$(one "r'\t\t\t\t\tlogoffCreditLost = true\n'" "''")"
-mut "M3 sealLogoutWalletAndDrop's note check removed (convicted by UnreadableKeepsTheStoredWallet)" logout_wallet.go \
-  "$(one "r'\tif logoutWalletUnreadable\(gen\) \{\n\t\treturn false, errLogoutWalletUnreadable\n\t\}\n'" "''")"
+mut "M3 publishLogoutWallet's note check removed (convicted by UnreadableKeepsTheStoredWallet)" logout_wallet.go \
+  "$(one "r'\tif logoutWalletUnreadable\(gen\) \{\n\t\treturn logoutWalletResult\{\}, errLogoutWalletUnreadable\n\t\}\n'" "''")"
 mut "M4 one try only (convicted by HelperTriesTwiceInOneBound)" signout_strict_read.go \
   "$(one "r'try < 2'" "'try < 1'")"
 mut "M5 the bound removed (convicted by HelperTriesTwiceInOneBound)" signout_strict_read.go \

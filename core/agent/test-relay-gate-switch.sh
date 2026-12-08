@@ -3,7 +3,8 @@
 # call relay's gate switch, one per SIM in bindings.conf (docs/call-relay.md 6.2a). A line without a sixth field reads
 # on, a sixth field exactly "norelay" reads off, any other is damaged; SET-SIM-RELAY sets the switch from the user-0
 # gate only and answers BUSY while sessionMu is held; the binding writers keep the switch; GET-BINDINGS lists one
-# "RELAY-OFF <iccid>" line per SIM whose switch is off. --mutate re-runs it against a COPY of core/agent under a temp
+# "RELAY-OFF <iccid>" line per SIM whose switch is off, then "RELAY-FLAG OFF" while NOWHERE_CALL_RELAY is off
+# (NWP-20261220-21). --mutate re-runs it against a COPY of core/agent under a temp
 # root, bindings.go, bindings_check.go, main.go and owner_key.go broken in turn; the checked-out tree is never touched.
 # Each mutant names the test that must convict it, and is CONVICTED only by that test's `--- FAIL`; one that fails to
 # apply, or fails to compile, counts as a failure. The control mutant changes a comment only and must SURVIVE.
@@ -65,9 +66,15 @@ mut "G5 ownerModeCmd lacks SET-SIM-RELAY" TestRelayGateVerbIsGateOnlyAndAnswersB
 mut "G5 the TryLock set lacks SET-SIM-RELAY" TestRelayGateVerbIsGateOnlyAndAnswersBusy main.go \
   'name == "DELETE-BINDING" \|\| name == "SET-SIM-RELAY" \|\| ' 'name == "DELETE-BINDING" || '
 mut "G6 GET-BINDINGS lists no RELAY-OFF" TestRelayGateGetBindingsListsRelayOff main.go \
-  'bindingsMarksReply\(st\)\+relayOffReply\(st\)\+damagedMarker\(st\)' 'bindingsMarksReply(st)+damagedMarker(st)'
+  'bindingsMarksReply\(st\)\+relayOffReply\(st\)\+relayFlagReply\(\)\+damagedMarker\(st\)' 'bindingsMarksReply(st)+relayFlagReply()+damagedMarker(st)'
 mut "G6 RELAY-OFF comes after DAMAGED" TestRelayGateGetBindingsListsRelayOff main.go \
-  'bindingsMarksReply\(st\)\+relayOffReply\(st\)\+damagedMarker\(st\)' 'bindingsMarksReply(st)+damagedMarker(st)+relayOffReply(st)'
+  'bindingsMarksReply\(st\)\+relayOffReply\(st\)\+relayFlagReply\(\)\+damagedMarker\(st\)' 'bindingsMarksReply(st)+relayFlagReply()+damagedMarker(st)+relayOffReply(st)'
+mut "G7 RELAY-FLAG OFF is written while the flag is on" TestRelayGateGetBindingsSaysTheFlagIsOff bindings.go \
+  '(func relayFlagReply\(\) string \{\n\tif )relayFlagOn\(\)' '\1false'
+mut "G7 RELAY-FLAG OFF comes before the RELAY-OFF lines" TestRelayGateGetBindingsSaysTheFlagIsOff main.go \
+  'bindingsMarksReply\(st\)\+relayOffReply\(st\)\+relayFlagReply\(\)\+damagedMarker\(st\)' 'bindingsMarksReply(st)+relayFlagReply()+relayOffReply(st)+damagedMarker(st)'
+mut "G7 GET-BINDINGS says no RELAY-FLAG OFF" TestRelayGateGetBindingsSaysTheFlagIsOff main.go \
+  'relayOffReply\(st\)\+relayFlagReply\(\)\+damagedMarker\(st\)' 'relayOffReply(st)+damagedMarker(st)'
 mut "C0 a comment changes (the control)" SURVIVE bindings.go \
   '// relayOffField is the sixth field' '// relayOffField: the sixth field'
 [ "$fails" -eq 0 ] && echo "== all mutations convicted, the control survived" || { echo "== $fails mutation(s) not as required"; exit 1; }

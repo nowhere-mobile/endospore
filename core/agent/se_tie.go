@@ -320,7 +320,8 @@ func sessionUntie(base, name, pass string, se []byte) error {
 
 // untieScopes are the scopes an untie reaches: every scope a tie can re-key, small or large. One this phone does not
 // hold tied is skipped.
-var untieScopes = []string{"#keys", "#sys", "#de", "#media", "#apps"}
+// NWP-20261225-07: #rec is slice 3's record scope (docs/multi-device-convergence.md §1, the #rec row).
+var untieScopes = []string{"#keys", "#sys", "#de", "#media", "#apps", "#drm", "#rec"}
 
 // untieSlots is the untie's slot change: every `se` slot dropped, Hardened cleared, and a pass-only slot back unless
 // the vault already has one or has security keys (whose fido2 slots open it with the passphrase plus a key).

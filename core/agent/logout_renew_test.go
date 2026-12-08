@@ -274,11 +274,11 @@ func signOutRenewalWiring(t *testing.T, uid, out string) (steps []string, renews
 		renews = append(renews, logoutCall{dest: d, name: name, uid: u, gen: gen})
 		mu.Unlock()
 	}
-	logoutWalletStep = func(d, name, pass string, se []byte, gen, u string) (bool, error) {
+	logoutWalletStep = func(d, name, pass string, se []byte, gen, u string) (logoutWalletResult, error) {
 		mu.Lock()
 		steps = append(steps, "wallet")
 		mu.Unlock()
-		return false, nil
+		return logoutWalletResult{}, nil
 	}
 	t.Cleanup(func() { logoutRenewStep, logoutWalletStep = oldR, oldW })
 	cutoffWorker(t, dest, map[string]string{"cutoff": "OK 0", "sweepmedia": "OK", "out": out, "cutoffwake": "WAKE OK 0"}, nil)

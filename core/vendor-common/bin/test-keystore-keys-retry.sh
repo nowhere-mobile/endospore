@@ -141,7 +141,7 @@ suite() {  # suite <roamd.sh> [quiet] -> 0 all ok, 1 a case failed, 2 the harnes
   why=""; sh=static
   raw=$(mktemp -p "$W")
   extract "$f" keystore_push "$raw" >/dev/null 2>&1
-  n=$(grep -c '"\$AGENT" push s3 "\${name}#keys"' "$raw")
+  n=$(grep -c '"\$AGENT" push s3 "\$(pw "\${name}#keys")"' "$raw")   # NWP-20261218-06: the profile scope goes through pw
   [ "$n" = 1 ] || why="$why $n #keys push site(s) in keystore_push, want 1;"
   kp=$(grep -n '^ks_prog() {$' "$f" | head -1 | cut -d: -f1)
   early=$(grep -n '^if \[ "\$op" = "cleanstorage" \]; then$' "$f" | head -1 | cut -d: -f1)

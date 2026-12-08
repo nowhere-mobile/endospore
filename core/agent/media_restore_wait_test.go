@@ -136,7 +136,7 @@ func TestMediaRestoreWaitNotNetwork(t *testing.T) {
 // Line: RESTORE-WAITING follows the unchanged RESTORING line, only while the lander waits and files are left.
 func TestMediaRestoreWaitLine(t *testing.T) {
 	s, _ := mbrProg(t)
-	s.setRestoring(10, 100, 3)
+	s.setRestoring(10, 100, 3, 0)
 	s.setRestoreWaiting(true)
 	if got := mbrReadProg(t, s); got != "RESTORING 10 100 3\nRESTORE-WAITING\n" {
 		t.Fatalf("waiting: %q", got)
@@ -150,7 +150,7 @@ func TestMediaRestoreWaitLine(t *testing.T) {
 	s.progMu.Lock()
 	s.dmg = map[string]string{"j": "bad.jpg"}
 	s.progMu.Unlock()
-	s.setRestoring(100, 100, 0)
+	s.setRestoring(100, 100, 0, 0)
 	if got := mbrReadProg(t, s); got != "DAMAGED 1 bad.jpg\n" {
 		t.Fatalf("left 0 must drop both lines: %q", got)
 	}

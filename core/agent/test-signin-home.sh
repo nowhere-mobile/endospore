@@ -54,7 +54,7 @@ PY
   for f in "$SUM" "$HOME_GO" "$DAY" "$OWN"; do cp -f "$W/$f.orig" "$f"; done
 }
 mut "X1 home dropped from the phase shape" "$SUM" 'acct\|home\|create\|switch\) ms=' 'acct|create|switch) ms=' TestSigninHomeKeys
-mut "X2 a later gate line adds instead of replacing" "$SUM" '\t\t\tif signinSummaryOnce\[m\[1\]\] \{\n\t\t\t\tphase\[m\[1\]\] = n\n\t\t\t\tcontinue\n\t\t\t\}\n' '' TestSigninHomeLaterReplaces
+mut "X2 a later gate line adds instead of replacing" "$SUM" '\t\t\tif signinSummaryOnce\[m\[1\]\] \{\n\t\t\t\tphase\[m\[1\]\] = n\n.*?\t\t\t\tcontinue\n\t\t\t\}\n' '' TestSigninHomeLaterReplaces
 mut "X3 the session-uid check removed" "$HOME_GO" 'live == "" \|\| live != uid \{' 'live == "#" {' TestSigninHomeVerb
 mut "X4 the ordering check removed" "$HOME_GO" 'if home < sw \|\| home < create \{' 'if home < 0 {' TestSigninHomeVerb
 mut "X5 the day line's home field dropped" "$DAY" ' home=%s", daySummaryNow\(\)\.Unix\(\), strings\.Join\(parts, "\+"\), home\)' '", daySummaryNow().Unix(), strings.Join(parts, "+")) + strings.Repeat(home, 0)' TestDaySummarySigninHome

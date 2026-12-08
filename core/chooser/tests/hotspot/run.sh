@@ -43,8 +43,8 @@ chk=$(printf '%s\n' "$body" | grep -n 'Hotspot.mayStart(' | head -1 | cut -d: -f
 fw=$(printf '%s\n' "$body" | grep -nE 'wifi\(|tether\(|wifi\.|tether\.|getSystemService|setSoftApConfiguration\(|startTethering\(' | head -1 | cut -d: -f1)
 pin "$([ -n "$chk" ] && [ -n "$fw" ] && [ "$chk" -lt "$fw" ] && echo 0 || echo 1)" "mayStart comes before any WifiManager/TetheringManager call in START"
 lk=$(printf '%s\n' "$body" | grep -n 'synchronized (LOCK)' | head -1 | cut -d: -f1)
-pin "$([ -n "$chk" ] && [ -n "$lk" ] && [ "$lk" -lt "$chk" ] && printf '%s\n' "$body" | grep 'Hotspot.mayStart(' | grep -q 'ActivityManager.getCurrentUser()' && echo 0 || echo 1)" "START reads the foreground and checks mayStart INSIDE the lock the release takes (a queued start sees the session gone)"
-pin "$(printf '%s\n' "$body" | grep -A1 'Hotspot.mayStart(' | grep -q 'R_CALLER' && echo 0 || echo 1)" "a refused start answers ERR-HS caller"
+pin "$([ -n "$chk" ] && [ -n "$lk" ] && [ "$lk" -lt "$chk" ] && grep -q 'ActivityManager.getCurrentUser()' <<<"$(grep 'Hotspot.mayStart(' <<<"$body")" && echo 0 || echo 1)" "START reads the foreground and checks mayStart INSIDE the lock the release takes (a queued start sees the session gone)"
+pin "$(grep -q 'R_CALLER' <<<"$(grep -A1 'Hotspot.mayStart(' <<<"$body")" && echo 0 || echo 1)" "a refused start answers ERR-HS caller"
 own=$(printf '%s\n' "$body" | grep -n '^ *owner = callerUser;$' | cut -d: -f1)
 st=$(printf '%s\n' "$body" | grep -n 'startTethering(' | cut -d: -f1)
 pin "$([ "$(printf '%s\n' "$own" | grep -c .)" -eq 1 ] && [ "$(printf '%s\n' "$st" | grep -c .)" -eq 1 ] && [ "$own" -lt "$st" ] && echo 0 || echo 1)" "the owner is assigned before startTethering"
@@ -71,7 +71,7 @@ done
 region=$(awk '/NWP-20261028-11: Hotspot & tethering\./{on=1} on{print} /---- end NWP-20261028-11/{exit}' "$PA")
 pin "$([ -n "$region" ] && echo 0 || echo 1)" "ProfileActivity: the Hotspot & tethering region found"
 # the Preferences row is offered only through Hotspot.offered(sessionType, offlineSession), directly above its add
-pin "$([ "$(count "$PA" 'rows.add("Hotspot & tethering");')" -eq 1 ] && grep -B1 'rows.add("Hotspot & tethering");' "$PA" | head -1 | grep -qF 'if (Hotspot.offered(sessionType, offlineSession)) {' && echo 0 || echo 1)" "the Preferences row is offered only through Hotspot.offered(sessionType, offlineSession)"
+pin "$([ "$(count "$PA" 'rows.add("Hotspot & tethering");')" -eq 1 ] && grep -qF 'if (Hotspot.offered(sessionType, offlineSession)) {' <<<"$(grep -B1 'rows.add("Hotspot & tethering");' "$PA" | head -1)" && echo 0 || echo 1)" "the Preferences row is offered only through Hotspot.offered(sessionType, offlineSession)"
 # the row sits after Mobile data and before Location services
 mdl=$(grep -n 'rows.add("Mobile data");' "$PA" | head -1 | cut -d: -f1)
 hsl=$(grep -n 'rows.add("Hotspot & tethering");' "$PA" | head -1 | cut -d: -f1)
@@ -80,16 +80,32 @@ pin "$([ -n "$mdl" ] && [ -n "$hsl" ] && [ -n "$ll" ] && [ "$mdl" -lt "$hsl" ] &
 # the saved config: one sibling file, read with parseConfig, written with configText through writeAtomic
 pin "$([ "$(count "$PA" 'static final String HOTSPOT_FILE = "nowhere-hotspot";')" -eq 1 ] && echo 0 || echo 1)" "HOTSPOT_FILE is the sibling file nowhere-hotspot"
 rd=$(awk '/private String\[\] savedHotspot\(\)/{on=1} on{print} on&&/^    }$/{exit}' "$PA")
-pin "$(printf '%s\n' "$rd" | grep -q 'HOTSPOT_FILE' && printf '%s\n' "$rd" | grep -q 'Hotspot.parseConfig(' && echo 0 || echo 1)" "savedHotspot reads HOTSPOT_FILE through Hotspot.parseConfig"
+pin "$(grep -q 'HOTSPOT_FILE' <<<"$rd" && grep -q 'Hotspot.parseConfig(' <<<"$rd" && echo 0 || echo 1)" "savedHotspot reads HOTSPOT_FILE through Hotspot.parseConfig"
 wr=$(awk '/private boolean saveHotspot\(/{on=1} on{print} on&&/^    }$/{exit}' "$PA")
-pin "$(printf '%s\n' "$wr" | grep -q 'Hotspot.configText(' && printf '%s\n' "$wr" | grep -q 'StoreInstaller.writeAtomic(' && printf '%s\n' "$wr" | grep -q 'HOTSPOT_FILE' && echo 0 || echo 1)" "saveHotspot writes Hotspot.configText to HOTSPOT_FILE with writeAtomic"
+pin "$(grep -q 'Hotspot.configText(' <<<"$wr" && grep -q 'StoreInstaller.writeAtomic(' <<<"$wr" && grep -q 'HOTSPOT_FILE' <<<"$wr" && echo 0 || echo 1)" "saveHotspot writes Hotspot.configText to HOTSPOT_FILE with writeAtomic"
 # the START reads the SAVED name and passphrase, never the fields
 tap=$(awk '/private void hsTap\(/{on=1} on{print} on&&/^    }$/{exit}' "$PA")
-pin "$(printf '%s\n' "$tap" | grep -qF 'final String[] saved = savedHotspot();' && printf '%s\n' "$tap" | grep -qF 'HotspotClient.start(ProfileActivity.this, type, saved[0], saved[1])' && [ "$(printf '%s\n' "$tap" | grep -c 'getText(')" -eq 0 ] && echo 0 || echo 1)" "the START sends the saved name and passphrase (savedHotspot), not the fields' text"
+pin "$(grep -qF 'final String[] saved = savedHotspot();' <<<"$tap" && grep -qF 'HotspotClient.start(ProfileActivity.this, type, saved[0], saved[1])' <<<"$tap" && [ "$(printf '%s\n' "$tap" | grep -c 'getText(')" -eq 0 ] && echo 0 || echo 1)" "the START sends the saved name and passphrase (savedHotspot), not the fields' text"
 pin "$([ "$(printf '%s\n' "$region" | grep -c 'HotspotClient.start(')" -eq 1 ] && echo 0 || echo 1)" "one START call site"
-# nothing in the screen logs, toasts or sends to the daemon the name or passphrase
-bad=$(printf '%s\n' "$region" | perl -0ne 'while (/((?:Log\.|Toast\.makeText|sendDaemon\()[^;]*;)/g) { my $c = $1; print "$c\n" if $c =~ /\b(?:nameF|pwF|cfg|saved|ssid|pass|n|p)\b|\.getText\(/ }')
-pin "$([ -z "$bad" ] && echo 0 || echo 1)" "no Log, Toast or sendDaemon statement in the hotspot screen names the name or passphrase"
+# nothing in the screen logs, shows in a notice or sends to the daemon the name or passphrase
+bad=$(printf '%s\n' "$region" | perl -0ne 'while (/((?:Log\.|Toast\.makeText|noticeSheet\(|sendDaemon\()[^;]*;)/g) { my $c = $1; print "$c\n" if $c =~ /\b(?:nameF|pwF|cfg|saved|ssid|pass|n|p)\b|\.getText\(/ }')
+pin "$([ -z "$bad" ] && echo 0 || echo 1)" "no Log, notice sheet, Toast or sendDaemon statement in the hotspot screen names the name or passphrase"
+# NWP-20261225-18 (docs/product-decisions.md 2026-12-03, the toasts go): the screen's notices are sheets by kind. A bad
+# field, a failed save, a refused START and an unconfirmed tap are WARNING; a confirmed on is ROUTINE (it holds only
+# while signed in); a confirmed off and a save are echoes. A save shows on the button, "Saved", until either field is
+# edited ("Save" again). Read as source: javac here cannot run an Android TextWatcher.
+sh=$(awk '/private void showHotspot\(\)/{on=1} on{print} on&&/^    }$/{exit}' "$PA")
+pin "$([ -n "$sh" ] && echo 0 || echo 1)" "ProfileActivity: showHotspot found"
+pin "$([ -n "$sh" ] && [ -n "$tap" ] && [ "$(printf '%s\n%s\n' "$sh" "$tap" | grep -c 'Toast')" -eq 0 ] && echo 0 || echo 1)" "showHotspot and hsTap hold no Toast"
+pin "$(grep -qxF '            if (!Hotspot.validSsid(n)) noticeSheet(PopupSheet.Tone.WARNING, HS_BAD_NAME);' <<<"$sh" && grep -qxF '            else if (!Hotspot.validPassphrase(p)) noticeSheet(PopupSheet.Tone.WARNING, HS_BAD_PASS);' <<<"$sh" && grep -qxF "            else noticeSheet(PopupSheet.Tone.WARNING, \"Couldn't save — try again.\");" <<<"$sh" && echo 0 || echo 1)" "a bad name, a bad passphrase and a failed save each show a WARNING sheet"
+pin "$([ "$(printf '%s\n' "$sh" | grep -cF 'save.setText("Saved")')" -eq 1 ] && grep -qxF '            else if (saveHotspot(n, p)) save.setText("Saved");' <<<"$sh" && echo 0 || echo 1)" "the button reads Saved only when saveHotspot(n, p) returned true"
+sv=$(printf '%s\n' "$sh" | grep -nF 'final Button save = accentBtn("Save");' | cut -d: -f1)
+cl=$(printf '%s\n' "$sh" | grep -nF 'save.setOnClickListener(' | cut -d: -f1)
+nw=$(printf '%s\n' "$sh" | grep -nE '^ *nameF\.addTextChangedListener\(' | cut -d: -f1)
+pw=$(printf '%s\n' "$sh" | grep -nE '^ *pwF\.addTextChangedListener\(' | cut -d: -f1)
+pin "$([ "$(printf '%s\n' "$sh" | grep -c 'addTextChangedListener(')" -eq 2 ] && [ -n "$sv" ] && [ -n "$cl" ] && [ -n "$nw" ] && [ -n "$pw" ] && [ "$(printf '%s\n' "$nw" | wc -l)" -eq 1 ] && [ "$(printf '%s\n' "$pw" | wc -l)" -eq 1 ] && [ "$nw" -gt "$sv" ] && [ "$pw" -gt "$sv" ] && [ "$nw" -lt "$cl" ] && [ "$pw" -lt "$cl" ] && echo 0 || echo 1)" "one TextWatcher registration on nameF and one on pwF, after the Save button and before its click listener"
+pin "$(printf '%s\n' "$sh" | perl -0ne 'exit(/public void afterTextChanged\(android\.text\.Editable s\) \{\s*save\.setText\("Save"\);\s*\}/ ? 0 : 1)' && echo 0 || echo 1)" "the watcher's afterTextChanged sets the button back to Save"
+pin "$(grep -qxF '            noticeSheet(PopupSheet.Tone.WARNING, why);' <<<"$tap" && grep -qxF '                if (!confirmed) noticeSheet(PopupSheet.Tone.WARNING, Hotspot.toast(type, on, reply));' <<<"$tap" && grep -qxF '                else if (on) noticeSheet(PopupSheet.Tone.ROUTINE, Hotspot.toast(type, on, reply));' <<<"$tap" && [ "$(printf '%s\n' "$tap" | grep -c 'noticeSheet(')" -eq 3 ] && echo 0 || echo 1)" "hsTap: a refused START and an unconfirmed tap are WARNING, a confirmed on ROUTINE, a confirmed off nothing"
 pin "$([ "$(printf '%s\n' "$region" | grep -c 'sendDaemon(')" -eq 0 ] && echo 0 || echo 1)" "the hotspot screen sends nothing to the daemon socket"
 # HotspotClient: the bind, the bounded wait, the unbind in a finally, no Log/Toast
 HC="$(dirname "$PA")/HotspotClient.java"
@@ -97,7 +113,7 @@ pin "$([ -f "$HC" ] && grep -qF 'bindServiceAsUser(i, conn, Context.BIND_AUTO_CR
 # prefsText and prefsUpdated stay free of the hotspot (it is not a nowhere-prefs key)
 for fn in 'static String prefsUpdated(' 'static String prefsText('; do
   b=$(awk -v f="$fn" 'index($0,f){on=1} on{print} on&&/^    }$/{exit}' "$PA")
-  pin "$([ -n "$b" ] && ! printf '%s\n' "$b" | grep -qi 'hotspot' && echo 0 || echo 1)" "$fn... has no hotspot key"
+  pin "$([ -n "$b" ] && ! grep -qi 'hotspot' <<<"$b" && echo 0 || echo 1)" "$fn... has no hotspot key"
 done
 [ "$fail" -eq 0 ] && { echo "hotspot pins passed"; exit 0; }
 exit 1

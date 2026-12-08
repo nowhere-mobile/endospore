@@ -2,6 +2,7 @@ package main
 
 import (
 	"crypto/rand"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -157,46 +158,121 @@ func TestStorageBreakdownUnderIsRealFilesNotCache(t *testing.T) {
 // then n bytes written at off. The bytes are random so that no filesystem can store them as a hole.
 func writePart(t *testing.T, p string, size, off int64, n int) {
 	t.Helper()
+	if err := layPart(p, size, off, n); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// layPart is writePart without a *testing.T, so that sparseFixtureDir can probe a filesystem with the same writes.
+func layPart(p string, size, off int64, n int) error {
 	buf := make([]byte, n)
 	if _, err := rand.Read(buf); err != nil {
-		t.Fatal(err)
+		return err
 	}
 	f, err := os.Create(p)
 	if err != nil {
-		t.Fatal(err)
+		return err
 	}
 	defer f.Close()
 	if err := f.Truncate(size); err != nil {
-		t.Fatal(err)
+		return err
 	}
 	if _, err := f.WriteAt(buf, off); err != nil {
-		t.Fatal(err)
+		return err
 	}
-	if err := f.Sync(); err != nil {
-		t.Fatal(err)
-	}
+	return f.Sync()
 }
 
 // partOnDisk is what the filesystem says p takes: its allocated blocks, capped at its apparent size.
 func partOnDisk(t *testing.T, p string) (disk, allocated int64) {
 	t.Helper()
-	fi, err := os.Lstat(p)
+	disk, allocated, err := statOnDisk(p)
 	if err != nil {
 		t.Fatal(err)
 	}
+	return disk, allocated
+}
+
+// statOnDisk is partOnDisk without a *testing.T.
+func statOnDisk(p string) (disk, allocated int64, err error) {
+	fi, err := os.Lstat(p)
+	if err != nil {
+		return 0, 0, err
+	}
 	sys, ok := fi.Sys().(*syscall.Stat_t)
 	if !ok {
-		t.Fatalf("no stat_t for %s", p)
+		return 0, 0, fmt.Errorf("no stat_t for %s", p)
 	}
 	allocated = int64(sys.Blocks) * 512
-	return min(fi.Size(), allocated), allocated
+	return min(fi.Size(), allocated), allocated, nil
+}
+
+// The sparse fixture: one 64 KiB chunk written at 8 MiB into a 64 MiB map.
+const sparseMapSize, sparseOff, sparseWritten = 64 << 20, 8 << 20, 64 << 10
+
+// sparseFixtureProbe says why dir's filesystem cannot host TestStorageBreakdownPartCountsTheDiskItHolds, or nil when
+// it can. It lays out the test's two parts in dir with writePart's writes and applies the test's own two fixture
+// checks to them, then removes them. ZFS (the build box's /mnt/build) fails the first check: it does not report a
+// just-written sparse file's blocks.
+func sparseFixtureProbe(dir string) error {
+	sparse, full := filepath.Join(dir, "probe-sparse.part"), filepath.Join(dir, "probe-full.part")
+	defer os.Remove(sparse)
+	defer os.Remove(full)
+	if err := layPart(sparse, sparseMapSize, sparseOff, sparseWritten); err != nil {
+		return err
+	}
+	if err := layPart(full, 5000, 0, 5000); err != nil {
+		return err
+	}
+	sparseDisk, _, err := statOnDisk(sparse)
+	if err != nil {
+		return err
+	}
+	fullDisk, fullAlloc, err := statOnDisk(full)
+	if err != nil {
+		return err
+	}
+	if sparseDisk < sparseWritten || sparseDisk >= 1<<20 {
+		return fmt.Errorf("it holds %d bytes of a %d-byte sparse file with %d written", sparseDisk, sparseMapSize, sparseWritten)
+	}
+	if fullDisk != 5000 || fullAlloc <= 5000 {
+		return fmt.Errorf("a fully written 5000-byte file holds %d bytes in %d allocated", fullDisk, fullAlloc)
+	}
+	return nil
+}
+
+// sparseFixtureDir returns an empty dir, removed at the end of the test, on a filesystem that keeps a file sparse and
+// reports its blocks at write time, as the device's ext4 and f2fs do. It tries t.TempDir() first, then a dir under
+// /dev/shm (tmpfs on Linux). Where neither qualifies it skips the test and names what it probed and why each failed;
+// it never skips once a dir qualified, so on a suitable filesystem the test runs in full.
+func sparseFixtureDir(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	err := sparseFixtureProbe(dir)
+	if err == nil {
+		return dir
+	}
+	why := []string{fmt.Sprintf("TMPDIR's filesystem (%s): %v", dir, err)}
+	shm, err := os.MkdirTemp("/dev/shm", "nowhere-sparse-")
+	if err != nil {
+		why = append(why, fmt.Sprintf("/dev/shm is unavailable: %v", err))
+	} else {
+		t.Cleanup(func() { os.RemoveAll(shm) })
+		if err = sparseFixtureProbe(shm); err == nil {
+			return shm
+		}
+		why = append(why, fmt.Sprintf("/dev/shm (%s): %v", shm, err))
+	}
+	t.Skipf("no filesystem here keeps a file sparse and reports its blocks at write time (ext4, f2fs, tmpfs): %s",
+		strings.Join(why, "; "))
+	return ""
 }
 
 // The sparse `.part` OrganicMaps' startup header read leaves for every map counts by the disk it holds, not by the
 // whole map its holes stand for: Clear keeps every `.part`, so counted at apparent size the row came back after a
 // Clear at nearly the gigabytes it showed before it, and none of them were on the phone.
 func TestStorageBreakdownPartCountsTheDiskItHolds(t *testing.T) {
-	root := t.TempDir()
+	root := sparseFixtureDir(t)
 	ext := filepath.Join(root, "data", "user", "10", chooserPkg, "files", ".nowhere-media-ext")
 	for _, d := range []string{filepath.Join(root, "data", "user_de", "10"), filepath.Join(root, "data", "media", "10"), ext} {
 		if err := os.MkdirAll(d, 0o755); err != nil {

@@ -10,6 +10,12 @@
 # them; the PINS below check that both readers call moreBuffered right after their readLine and log only verbOf(msg).
 # The check is best-effort (see moreBuffered): a reply line written after the first one is read is still not seen.
 #
+# PIN 4 (NWP-20261225-02): every ProfileActivity method that opens its own daemon socket (sendDaemon, the two-argument
+# sendDaemonReply, sendDaemonMulti, sendExport, sealStatus) closes it in an outer finally, so a read timeout hangs up
+# too. Before, the close ran only after a good read: a caller that gave up kept its socket open until garbage
+# collection, and the daemon could not see that the caller had gone (backlog row "A RESUME the gate gave up on still
+# runs later"). Mutants D1-D5 each remove one method's finally.
+#
 # ⚠ IT FAILS WHEN THERE IS NO JAVAC, IT NEVER SKIPS. A suite that quietly passes because its tool is missing reads
 # exactly like one that ran. javac comes from PATH, else from the build host's JDK below; the CI runner is the build
 # VM, which has it. The version is printed first so the log proves which compiler ran.
@@ -37,6 +43,15 @@ else
        "build VM." >&2
   exit 2
 fi
+# One temp root for the whole run (AGENTS.md "A test suite leaves nothing behind"): run.sh's mktemp and every mutant
+# copy land under it, and every java the suite starts gets -Djava.io.tmpdir inside it through the launcher below.
+W=$(mktemp -d) || exit 2
+trap 'rm -rf "$W"' EXIT
+export TMPDIR="$W"
+JAVA_REAL="$JAVA"
+JAVA="$W/java"
+printf '#!/bin/sh\nexec "%s" -Djava.io.tmpdir="%s" "$@"\n' "$JAVA_REAL" "$W" > "$JAVA" && chmod +x "$JAVA" || {
+  echo "FAIL: cannot write the java launcher in $W" >&2; exit 2; }
 export JAVAC JAVA
 "$JAVAC" -version || { echo "FAIL: $JAVAC does not run" >&2; exit 2; }
 [ -f "$DS" ] && [ -f "$PA" ] && [ -f "$RUN" ] || { echo "FAIL: missing $DS, $PA or $RUN" >&2; exit 2; }
@@ -51,11 +66,28 @@ suite() {
   perl -0ne 'exit(/static String roundTrip\(String msg, int readCapMs\) \{.*?String line = br\.readLine\(\);\n\s*if \(moreBuffered\(br\)\)[^\n]*\n\s*android\.util\.Log\.e\("NowhereChooser", "roundTrip\(" \+ verbOf\(msg\) \+ "\): the reply has more than one line "\n\s*\+ "and only the first was read -- use DaemonSocket\.roundTripLines"\);\n\s*return line == null/s ? 0 : 1)' "$ds" || {
     echo "  PIN   DaemonSocket.roundTrip no longer logs a multi-line reply by verb after its readLine" >&2; return 1; }
   # PIN 2: ProfileActivity.sendDaemon (its own socket code) does the same through the DaemonSocket helpers.
-  perl -0ne 'exit(/private String sendDaemon\(String msg\) \{.*?String line = br\.readLine\(\);\n\s*if \(DaemonSocket\.moreBuffered\(br\)\)[^\n]*\n\s*android\.util\.Log\.e\("NowhereChooser", "sendDaemon\(" \+ DaemonSocket\.verbOf\(msg\) \+ "\): the reply has more "\n\s*\+ "than one line and only the first was read -- use DaemonSocket\.roundTripLines"\);\n\s*s\.close\(\);/s ? 0 : 1)' "$pa" || {
+  perl -0ne 'exit(/private String sendDaemon\(String msg\) \{.*?String line = br\.readLine\(\);\n\s*if \(DaemonSocket\.moreBuffered\(br\)\)[^\n]*\n\s*android\.util\.Log\.e\("NowhereChooser", "sendDaemon\(" \+ DaemonSocket\.verbOf\(msg\) \+ "\): the reply has more "\n\s*\+ "than one line and only the first was read -- use DaemonSocket\.roundTripLines"\);\n\s*return line == null \? "" : line\.trim\(\);/s ? 0 : 1)' "$pa" || {
     echo "  PIN   ProfileActivity.sendDaemon no longer logs a multi-line reply by verb after its readLine" >&2; return 1; }
   # PIN 3: ChooserActivity.sendDaemon still delegates to roundTrip, so PIN 1 covers it.
   grep -qF 'return DaemonSocket.roundTrip(msg, DaemonReadCap.forRequest(msg));' "$root/core/chooser/src/com/nowhere/chooser/ChooserActivity.java" || {
     echo "  PIN   ChooserActivity.sendDaemon no longer delegates to DaemonSocket.roundTrip" >&2; return 1; }
+  # PIN 4: each socket owner, from its signature to the 4-space brace that ends it (so a later method can never supply
+  # a missing finally): `LocalSocket s = null;` then the outer `try {` with no return before it, `s` assigned from
+  # DaemonSocket.connect() inside, and the method's LAST block a finally that closes a non-null s.
+  local sig
+  for sig in 'private String sendDaemon(String msg) {' 'private DaemonReply sendDaemonReply(String msg, String[] second) {' \
+             'private String sendDaemonMulti(String msg) {' 'private String sendExport(byte[] bundle) {' \
+             'private static String sealStatus(String[] reason) {'; do
+    SIG="$sig" perl -0ne '
+      my $sig = quotemeta($ENV{SIG});
+      /\n    $sig\n(.*?)\n    \}\n/s or exit 1;
+      my $b = "\n" . $1;
+      $b =~ /\A(.*?)\n        LocalSocket s = null;\n        try \{\n(.*)\n        \} finally \{\n            if \(s != null\) try \{ s\.close\(\); \} catch \(Throwable ignore\) \{\}\n        \}\z/s or exit 1;
+      my ($pre, $body) = ($1, $2);
+      exit 1 if $pre =~ /\breturn\b/;
+      exit($body =~ /^            s = DaemonSocket\.connect\(\);/m ? 0 : 1);
+    ' "$pa" || { echo "  PIN   ProfileActivity: $sig no longer closes its socket in a finally on every exit" >&2; return 1; }
+  done
   bash "$RUN" "$ds"
 }
 
@@ -65,7 +97,7 @@ suite "$DS" "$PA" || { echo "FAILED"; exit 1; }
 
 echo "== mutations (each must be CONVICTED -- by behaviour or a pin: a mutant that does not extract or compile proves nothing)"
 mut() { # mut <label> <ds|pa> <perl-expr>
-  local d m rc src; d=$(mktemp -d)
+  local d m rc src; d=$(mktemp -d -p "$W")
   case "$2" in ds) src="$DS" ;; pa) src="$PA" ;; *) echo "  ERROR     $1 -- bad target $2"; rm -rf "$d"; return 1 ;; esac
   m="$d/$(basename "$src")"
   if ! perl -0pe "$3" "$src" > "$m"; then echo "  ERROR     $1 -- perl failed on the mutation"; rm -rf "$d"; return 1; fi
@@ -90,5 +122,12 @@ mut "M7 roundTrip skips the check"            ds 's/if \(moreBuffered\(br\)\) \/
 mut "M8 roundTrip logs the whole request"     ds 's/"roundTrip\(" \+ verbOf\(msg\) \+/"roundTrip(" + msg +/' || fails=$((fails+1))
 mut "M9 sendDaemon skips the check"           pa 's/if \(DaemonSocket\.moreBuffered\(br\)\)/if (false)/' || fails=$((fails+1))
 mut "M10 sendDaemon logs the whole request"   pa 's/"sendDaemon\(" \+ DaemonSocket\.verbOf\(msg\) \+ "\): the reply/"sendDaemon(" + msg + "): the reply/' || fails=$((fails+1))
-mut "M11 sendDaemon checks after closing"     pa 's/(\n(\s*)if \(DaemonSocket\.moreBuffered\(br\)\)[^\n]*\n[^\n]*\n[^\n]*\n)(\s*s\.close\(\);\n)/\n$3$1/' || fails=$((fails+1))
+mut "M11 sendDaemon checks after closing"     pa 's/(\n(\s*)if \(DaemonSocket\.moreBuffered\(br\)\))/\n$2s.close();$1/' || fails=$((fails+1))
+# D1-D5 (NWP-20261225-02): one method's finally removed each; the first finally after the signature is that method's.
+dfin='\n        \} finally \{\n            if \(s != null\) try \{ s\.close\(\); \} catch \(Throwable ignore\) \{\}\n(        \}\n    \}\n)'
+mut "D1 sendDaemon closes only on success"      pa "s/(private String sendDaemon\\(String msg\\) \\{.*?)$dfin/\$1\\n\$2/s" || fails=$((fails+1))
+mut "D2 sendDaemonReply closes only on success" pa "s/(private DaemonReply sendDaemonReply\\(String msg, String\\[\\] second\\) \\{.*?)$dfin/\$1\\n\$2/s" || fails=$((fails+1))
+mut "D3 sendDaemonMulti closes only on success" pa "s/(private String sendDaemonMulti\\(String msg\\) \\{.*?)$dfin/\$1\\n\$2/s" || fails=$((fails+1))
+mut "D4 sealStatus closes only on success"      pa "s/(private static String sealStatus\\(String\\[\\] reason\\) \\{.*?)$dfin/\$1\\n\$2/s" || fails=$((fails+1))
+mut "D5 sendExport closes only on success"      pa "s/(private String sendExport\\(byte\\[\\] bundle\\) \\{.*?)$dfin/\$1\\n\$2/s" || fails=$((fails+1))
 [ "$fails" -eq 0 ] && echo "== all mutations convicted" || { echo "== $fails mutation(s) not convicted"; exit 1; }

@@ -12,6 +12,7 @@ import java.util.Map;
  *
  * <pre>
  *   RINGING --localAccept--> ACCEPT_SENT --won--> ACTIVE --localHangup--> ENDED (tells phone A to end, 5.4)
+ *   ACTIVE --remoteEnd--> ENDED                   (phone A says the call ended: REMOTE, sends nothing back, 5.4)
  *   RINGING | ACCEPT_SENT --taken--> TAKEN        (another phone won: ANSWERED_ELSEWHERE)
  *   RINGING | ACCEPT_SENT --cancel--> CANCELLED   (the far end hung up, or phone A answered: CANCELED)
  *   RINGING --localDecline--> DECLINED            (this phone stops ringing; it sends NOTHING, 5.1)
@@ -36,7 +37,7 @@ public final class RingRace {
     public enum Signal { NONE, ACCEPT, END }
 
     /** Why the connection ends; the Android side maps each to a DisconnectCause code. */
-    public enum Cause { NONE, ANSWERED_ELSEWHERE, CANCELED, REJECTED, LOCAL, ERROR }
+    public enum Cause { NONE, ANSWERED_ELSEWHERE, CANCELED, REJECTED, LOCAL, REMOTE, ERROR }
 
     /** One transition's result. */
     public static final class Step {
@@ -137,6 +138,16 @@ public final class RingRace {
         if (!isCurrent(callId) || state != State.ACTIVE) return nothing();
         state = State.ENDED;
         return new Step(state, Action.DISCONNECT, Signal.END, Cause.LOCAL);
+    }
+
+    /**
+     * Phone A says the active call ended: the far end hung up, or phone A lost the path (5.4, 5.6; NWP-20261221-03).
+     * Only an active call ends here; a ring is ended by {@link #cancel}. Nothing is sent back to phone A.
+     */
+    public synchronized Step remoteEnd(String callId) {
+        if (!isCurrent(callId) || state != State.ACTIVE) return nothing();
+        state = State.ENDED;
+        return new Step(state, Action.DISCONNECT, Signal.NONE, Cause.REMOTE);
     }
 
     /** A local failure ended the call (Telecom refused it, or no signal door is installed). Sends nothing. */

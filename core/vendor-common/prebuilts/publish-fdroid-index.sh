@@ -2,7 +2,10 @@
 # publish-fdroid-index.sh -- Phase A pipeline for the app store's full-catalog F-Droid search
 # (docs/store-fdroid-search.md). ONE command, meant to run periodically (cron) on the signing host:
 #
-#   1. trim-fdroid-index.py  -> verify F-Droid's PINNED repo cert (via entry.jar) + trim ALL apps -> index.json
+#   1. trim-fdroid-index.py  -> verify F-Droid's PINNED repo cert (via entry.jar) + trim ALL apps -> index.json,
+#      then each vendor-run F-Droid repository in fdroid-vendor-repos.txt (FDROID_VENDOR_REPOS), verified against
+#      its own pinned cert; a vendor that fails is refused alone, its apps merge with `source: <id>`, main wins a
+#      duplicate (NWP-20261223-10; docs/product-decisions.md 2026-12-01). A missing list fails before any trim.
 #   2. build-icon-pack.py    -> fetch+downscale every icon -> icons.pack (ZIP keyed by pkg, served locally)
 #   3. sign-catalog.sh sign  -> ed25519-sign BOTH with the SEPARATE index key -> index.json.sig / icons.pack.sig
 #   4. write fdroid-index.lock -> the sha256 of all four files plus the index key's public half. The Endospore
@@ -16,13 +19,16 @@
 #
 #   publish-fdroid-index.sh [OUTDIR]        (default /mnt/build/fdroid-index)
 #   env: INDEX_SIGNING_KEY (default /mnt/build/keys/index-signing.key), ABI (default arm64-v8a),
-#        R2_DEST (e.g. "nowhere:nowhere/fdroid" -- if set, step 5 uploads; set without rclone it FAILS)
+#        R2_DEST (e.g. "nowhere:nowhere/fdroid" -- if set, step 5 uploads; set without rclone it FAILS),
+#        FDROID_VENDOR_REPOS (default: fdroid-vendor-repos.txt beside this script)
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 OUT=${1:-/mnt/build/fdroid-index}
 KEY=${INDEX_SIGNING_KEY:-/mnt/build/keys/index-signing.key}
 ABI=${ABI:-arm64-v8a}
+VENDORS=${FDROID_VENDOR_REPOS:-$HERE/fdroid-vendor-repos.txt}
 [ -f "$KEY" ] || { echo "FATAL index signing key not found: $KEY" >&2; exit 1; }
+[ -f "$VENDORS" ] || { echo "FATAL vendor repository list not found: $VENDORS -- nothing trimmed, signed or uploaded" >&2; exit 1; }
 
 # The index key's public half must be the agent's indexPubKey. The Endospore stage checks only the BAKED set; the
 # lazy-refresh set uploaded to the INDEX_URL host had no check, so a run with the wrong INDEX_SIGNING_KEY published
@@ -39,8 +45,8 @@ if [ "$PUB" != "$AGENT_PUB" ]; then
 fi
 mkdir -p "$OUT"
 
-echo "=== [1/5] trim F-Droid index (verifies pinned repo cert) ==="
-python3 "$HERE/trim-fdroid-index.py" "$OUT/index.json" --abi "$ABI"
+echo "=== [1/5] trim F-Droid index + vendor repositories (verifies each pinned repo cert) ==="
+python3 "$HERE/trim-fdroid-index.py" "$OUT/index.json" --abi "$ABI" --vendors "$VENDORS"
 
 echo "=== [2/5] build icon pack ==="
 python3 "$HERE/build-icon-pack.py" "$OUT/index.json" "$OUT/icons.pack" --workers 24

@@ -44,9 +44,9 @@ PY
   conv "$1" "$2"
 }
 mut "R1 the verify busy check removed" TestResumeBusy_AnswersBusyForProvenAndUnprovenAlike \
-  '(cred, uid, se, nil\)\n[^\n]*\n[^\n]*\n)\tif out == workerBusy \{\n\t\tbusy\(\)\n\t\treturn\n\t\}\n' '\1'
+  '(cred, uid, se, "", "", "", nil\)\n[^\n]*\n[^\n]*\n)\tif out == workerBusy \{\n\t\tbusy\(\)\n\t\treturn\n\t\}\n' '\1'
 mut "R2 the verify busy check made proof-dependent" TestResumeBusy_AnswersBusyForProvenAndUnprovenAlike \
-  '\tif out == workerBusy \{\n\t\tbusy\(\)\n\t\treturn\n\t\}\n\tif !proven' '\tif proven && out == workerBusy {\n\t\tbusy()\n\t\treturn\n\t}\n\tif !proven'
+  '\tif out == workerBusy \{\n\t\tbusy\(\)\n\t\treturn\n\t\}\n(\t// NWP-20261225-01: the gate gave up while the verify)' '\tif proven && out == workerBusy {\n\t\tbusy()\n\t\treturn\n\t}\n\1'
 mut "R3 busy no longer drops the key material" TestResumeBusy_NFCStashIsConsumedAndNoKeyMaterialRemains \
   '(busy := func\(\) \{\n)\t\tdropKeyMaterial\(\)\n' '\1'
 mut "R4 the fido2hmac busy check removed" TestResumeBusy_KeyStepOnTheUSBPathIsBusyNotNeedKey \

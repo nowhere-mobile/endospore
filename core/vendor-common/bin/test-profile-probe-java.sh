@@ -255,8 +255,9 @@ pins() {
     echo "  PIN   P5 the retry tap is not withheld while CHECKING"; bad=1; }
   # NWP-20261213-02: the read is the Session tab's SAVE_ROW part, which SessionTab.parts gives only for a session that
   # is not offline, LOCAL, CHECKING or UNKNOWN (pinned by core/chooser/test-session-tab-java.sh, P4 and P5).
-  [ "$(count "$sc" 'final SessionTab.Part[] parts = SessionTab.parts(sessionType, offline, us.avail);')" = 1 ] || {
-    echo "  PIN   P5 the Session tab's parts are not SessionTab.parts(sessionType, offline, us.avail)"; bad=1; }
+  # NWP-20261220-12: parts also takes the destinations' offers (the "This session" card); SAVE_ROW keeps its rule.
+  [ "$(count "$sc" 'final SessionTab.Part[] parts = SessionTab.parts(sessionType, offline, us.avail, offers);')" = 1 ] || {
+    echo "  PIN   P5 the Session tab's parts are not SessionTab.parts(sessionType, offline, us.avail, offers)"; bad=1; }
   i=$(idx "$sc" 'case SAVE_ROW: {'); j=$(idx "$sc" 'daemonLenReply("SEAL-DELTA\n"')
   { [ "$i" -ge 0 ] && [ "$j" -gt "$i" ] && [ "$(count "$sc" 'SEAL-DELTA')" = 1 ] \
       && [ "$(idx "${sc:$i}" 'case SAVE_TO_STORE:')" -gt "$((j - i))" ]; } || {

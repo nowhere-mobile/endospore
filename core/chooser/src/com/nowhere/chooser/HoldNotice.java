@@ -15,4 +15,13 @@ final class HoldNotice {
     static boolean offer(boolean sweepRunning, SweepHold.State s) {
         return sweepRunning && s == SweepHold.State.NONE;
     }
+
+    /** NWP-20261223-14 (backlog "Pause on the Auto sweep's card, notification and Your apps row says nothing until the
+     *  app in flight finishes ..."): the notification's line while a Pause waits for the app in flight. While the sweep
+     *  runs and the hold is PAUSED: {@code recorded} (the sweep's pausing line, LandingLine.Sweep.pausingLine), or
+     *  "Pausing…" without one (a sweep with no card). Else null, and the notification keeps its own text. */
+    static String line(boolean sweepRunning, SweepHold.State s, String recorded) {
+        if (!sweepRunning || s != SweepHold.State.PAUSED) return null;
+        return recorded != null ? recorded : LandingLine.PAUSING;
+    }
 }

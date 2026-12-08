@@ -37,8 +37,9 @@ func TestCredLaneMembershipIsExactlyTwoOps(t *testing.T) {
 		"odrestore", "materializeapp", "stageapp", "fido2-enroll", "delete", "capture", "promote",
 		"coldsweep", "evictcheck", // NWP-20261004-01: the cold lock's pre-stop op and its re-check (alarmrelay moved to RO)
 		"cutoff", "cutoffwake", // NWP-20261011-04: the logoff cutoff stops packages for SECONDS, on the session's own lane
-		"logscrub", // NWP-20261027-02: a failed sign-in's log scrub rides the RW lane, never the cred lane
-		"bootwake"} // NWP-20261114-01: the sign-in boot wake sends broadcasts for up to two budgets, on the RW lane
+		"logscrub",              // NWP-20261027-02: a failed sign-in's log scrub rides the RW lane, never the cred lane
+		"bootwake",              // NWP-20261114-01: the sign-in boot wake sends broadcasts for up to two budgets, on the RW lane
+		"stageroot", "droproot"} // NWP-20261223-11: the portable key-root's staging and its clean-up ride the RW lane
 	for _, op := range rw {
 		if got := laneFor(op); got.svc == laneCred.svc {
 			t.Errorf("laneFor(%q) rides the CRED lane -- that lane runs CONCURRENT with seals, and %q does "+

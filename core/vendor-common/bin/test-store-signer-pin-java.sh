@@ -29,7 +29,7 @@ SRC="$root/core/chooser/src/com/nowhere/chooser"
 SUT="$SRC/StoreSignerPin.java"
 SERVICE="$SRC/StoreService.java"
 INSTALLER="$SRC/StoreInstaller.java"
-NAPPS="$root/core/napps/src/com/nowhere/napps/StoreActivity.java"
+NAPPS="$root/core/napps/src/com/nowhere/napps/AddRefusalText.java" # addOutcome's refusal text (NWP-20261218-20)
 CASES="$root/core/chooser/tests/store-signer-pin/StoreSignerPinCases.java"
 HOST_JDK=/mnt/build/lineage/prebuilts/jdk/jdk21/linux-x86/bin
 
@@ -44,7 +44,7 @@ else
 fi
 "$JAVAC" -version || { echo "FAIL: $JAVAC does not run" >&2; exit 2; }
 [ -f "$CASES" ] || { echo "FAIL: missing $CASES" >&2; exit 2; }
-[ -f "$SERVICE" ] && [ -f "$INSTALLER" ] && [ -f "$NAPPS" ] || { echo "FAIL: missing StoreService.java, StoreInstaller.java or StoreActivity.java" >&2; exit 2; }
+[ -f "$SERVICE" ] && [ -f "$INSTALLER" ] && [ -f "$NAPPS" ] || { echo "FAIL: missing StoreService.java, StoreInstaller.java or AddRefusalText.java" >&2; exit 2; }
 
 # suite <StoreSignerPin.java> -> 0 pass, 1 a case failed or the class is missing (the only codes that convict a
 # mutant), 3 the class or the cases did not compile.
@@ -103,14 +103,14 @@ sources() {
   ' "$svc")
   [ "$c" = ok ] || { echo "  FAIL  getApp: $c (want NOSIGNER mapped to ERR-NOSIGNER before the ERR-INSTALL mapping)" >&2; return 1; }
   c=$(awk '
-    /static String addOutcome\(/ { in_m = 1 }
+    /static String forReply\(/ { in_m = 1 }
     in_m && /"ERR-NOSIGNER"\.equals\(r\)/ { b = NR }
     in_m && b && /its store entry names no publisher signature to check it against, so it isn.t installed\./ { t = NR }
     in_m && /Name the cause the daemon gave/ { g = NR }
     in_m && /^    }$/ { in_m = 0 }
     END { if (b && t && g && b < t && t < g) print "ok"; else print "bad: branch=" b+0 " text=" t+0 " generic=" g+0 }
   ' "$nap")
-  [ "$c" = ok ] || { echo "  FAIL  addOutcome: $c (want an ERR-NOSIGNER branch with the reason text before the generic else)" >&2; return 1; }
+  [ "$c" = ok ] || { echo "  FAIL  AddRefusalText.forReply: $c (want an ERR-NOSIGNER branch with the reason text before the generic else)" >&2; return 1; }
   return 0
 }
 
@@ -130,7 +130,7 @@ mut() { # mut <label> <file: pin|installer|service|napps> <perl-expr>
   case "$2" in
     pin) orig="$SUT"; c="$d/StoreSignerPin.java" ;;
     service) orig="$SERVICE"; c="$d/StoreService.java" ;;
-    napps) orig="$NAPPS"; c="$d/StoreActivity.java" ;;
+    napps) orig="$NAPPS"; c="$d/AddRefusalText.java" ;;
     *) orig="$INSTALLER"; c="$d/StoreInstaller.java" ;;
   esac
   cp "$orig" "$c"

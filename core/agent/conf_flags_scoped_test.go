@@ -79,7 +79,9 @@ var scopeRestrictedFlags = map[string]string{
 	"NOWHERE_CARRY_ESSENTIAL_MEDIA": "#media",
 }
 
-var agentPushRe = regexp.MustCompile(`"\$AGENT" push s3 ("[^"]*")`)
+// The profile argument is matched bare or staged through pw (NWP-20261218-06: `"$(pw "${name}#keys")"`, so the name
+// never sits in argv); either way the capture is the profile expression itself, so a site keeps one key.
+var agentPushRe = regexp.MustCompile(`"\$AGENT" push s3 (?:"\$\(pw )?("[^"]*")`)
 
 // scanPushSites returns every agent push invocation in the given scripts, with the text of the invocation
 // including any environment prefix carried on continuation lines above it. A profile with two sites is an error

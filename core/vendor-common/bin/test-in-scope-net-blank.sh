@@ -176,36 +176,37 @@ agent_sim() {
   case "$1" in
     fido2-is-enrolled) return 1 ;;
     restore)
-      rec "agent restore $3"
+      rec "agent restore ${3#pw-}"   # NWP-20261218-06: the dispatch below takes only the pw form
       case "$3" in
-        prof)
+        pw-prof)
           : > "$ROOT/sim/first"; printf 'org.example.held\n' > "$STATE/claims.seed"
           _simv=S; simwait "$ROOT/sim/sys.started" || _simv=no-S
           if [ -d "$ROOT/data/user_de/11" ]; then simwait "$ROOT/sim/de.started" && _simv="$_simv D" || _simv="$_simv no-D"; fi
           rec "vault saw lanes $_simv"
           return 0 ;;
-        'prof#de')
+        'pw-prof#de')
           : > "$ROOT/sim/de.started"
           if [ -n "${NOWHERE_KEEP_WAIT:-}" ]; then
             if simwait "$NOWHERE_KEEP_WAIT"; then rec "de keep-wait ended"; else rec "de keep-wait TIMEOUT"; return 1; fi
           fi
           return "$DE_RC" ;;
-        'prof#sys') mkdir -p "$5/ce"; echo rows > "$5/ce/accounts_ce.db"; : > "$ROOT/sim/sys.started"; return "$SYS_RC" ;;
-        'prof#media') return "$MD_RC" ;;
-        'prof#apps') mkdir -p "$5/x.app"; : > "$5/x.app/base.apk"; : > "$5/manifest.tsv"; return "$APPS_RC" ;;
+        'pw-prof#sys') mkdir -p "$5/ce"; echo rows > "$5/ce/accounts_ce.db"; : > "$ROOT/sim/sys.started"; return "$SYS_RC" ;;
+        'pw-prof#media') return "$MD_RC" ;;
+        'pw-prof#apps') mkdir -p "$5/x.app"; : > "$5/x.app/base.apk"; : > "$5/manifest.tsv"; return "$APPS_RC" ;;
         *) return 1 ;;
       esac ;;
     *) return 1 ;;
   esac
 }
-pw() { printf '%s\n' "$ROOT/sim/pw"; }
+pw() { printf 'pw-%s\n' "$1"; }   # NWP-20261218-06: carries its value, so the agent stub sees the profile staged, never bare
 pwv() { [ -z "$1" ] || pw "$1"; }
 _ms() { echo 0; }
+_pc() { _PC=""; }   # NWP-20261224-10: the processes count reads nothing here
 od_fetch_data() { return 0; }; od_listed() { return 1; }; od_block_app() { return 0; }; od_unblock_app() { :; }; od_pending_clear() { :; }; od_block_installed() { :; }; od_shipped_prep() { return 0; }; od_park_var() { :; }; od_unf_path() { echo "$STATE/odfetch.$1/unfetched.$2"; }   # NWP-20261130-03
-_sum0=0; _sumt=0   # set above the `in` arm in the script (NWP-20261130-08); this harness runs the arm alone under set -u
+_sum0=0; _sumt=0; _sum0p=""; _sump=""   # set above the `in` arm in the script (NWP-20261130-08); this harness runs the arm alone under set -u
 _se_v=""; _fh_v=""   # set at the top level in the script (NWP-20261205-18); the same reason
 sleep() { return 0; }
-for t in usb_host rescan_media remap_per_pkg _tlog _ssum remap_tree reown_ext_appdata keystore_push restorecon uiderrors_floor_take rec_base_call; do
+for t in usb_host rescan_media remap_per_pkg _tlog _ssum remap_tree reown_ext_appdata keystore_push restorecon uiderrors_floor_take rec_base_call rec_base_sms rec_base_contact rec_base_event; do
   eval "$t() { :; }"
 done
 for t in relabel_launcher restore_media_tail ks_signin_reset keystore_restore tz_surface sroam_surface hold_ondemand \
@@ -228,6 +229,7 @@ keystore_fetch() {
   mkdir -p "$ROOT/data/nowhere/keystore-in/11.pre"; : > "$ROOT/data/nowhere/keystore-in/11.pre/x.keys"
   return "$KEYS_RC"
 }
+drm_fetch() { return 0; }   # NWP-20261219-01: lane K's #drm fetch is test-drm-roam.sh's, not this suite's
 bt_reset() { rec bt_reset; BT_RESTORED=0; return 0; }
 # each stop records whether the CE restore ran (sim/first) and whether the reply was written ($RES)
 stop_mediad() {
@@ -463,7 +465,7 @@ L_MD='      elif [ "$_mdrc" = 5 ]; then _innet=media'
 L_GD='      if [ -z "$_innet" ]; then'
 L_BN='      echo "BLANK NET" > "$RES"'
 L_VF='    if [ -n "$_innet" ]; then'
-L_CE='    elif in_lanes_early && od_shipped_prep && _tv=$(_ms) && NOWHERE_RESTORE_OWNER=pkgdirs NOWHERE_RESTORE_OWNED="${_inkr:+$_inlanes/ce-owned}" NOWHERE_KEEP_READY="$_inkr" NOWHERE_DOWNLOAD_WORKERS="$_invw" NOWHERE_PARK_KEEP="$(od_park_var keep)" NOWHERE_PARK_SHIPPED="$(od_park_var shipped)" NOWHERE_UNFETCHED_LIST="$(od_park_var ce)" NOWHERE_PHASE=apps NOWHERE_CLAIMS_SEED="$STATE/claims.seed" NOWHERE_SE_SECRET="$(pwv "$_se_v")" NOWHERE_FIDO2_HMAC="$(pwv "$_fh_v")" "$AGENT" restore s3 "$name" "$(pw "$pass")" "$USERDIR" >> "$LOG" 2>&1; then'
+L_CE='    elif in_lanes_early && od_shipped_prep && _tv=$(_ms) && { _pc; _tvp=$_PC; } && NOWHERE_RESTORE_OWNER=pkgdirs NOWHERE_RESTORE_OWNED="${_inkr:+$_inlanes/ce-owned}" NOWHERE_KEEP_READY="$_inkr" NOWHERE_DOWNLOAD_WORKERS="$_invw" NOWHERE_PARK_KEEP="$(od_park_var keep)" NOWHERE_PARK_SHIPPED="$(od_park_var shipped)" NOWHERE_UNFETCHED_LIST="$(od_park_var ce)" NOWHERE_PHASE=apps NOWHERE_CLAIMS_SEED="$STATE/claims.seed" NOWHERE_SE_SECRET="$(pwv "$_se_v")" NOWHERE_FIDO2_HMAC="$(pwv "$_fh_v")" "$AGENT" restore s3 "$(pw "$name")" "$(pw "$pass")" "$USERDIR" >> "$LOG" 2>&1; then'
 L_SM='      stop_mediad   # NWP-20261117-16: a predecessor'"'"'s media daemon goes only once this sign-in has landed'
 L_HO='      hold_ondemand "$uid"'
 L_OR='      echo "OK $uid" > "$RES"; _inres=OK'

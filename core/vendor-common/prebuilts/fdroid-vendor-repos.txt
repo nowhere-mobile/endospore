@@ -1,0 +1,36 @@
+# fdroid-vendor-repos.txt -- the vendor-run F-Droid repositories whose apps trim-fdroid-index.py merges into the one
+# signed nApps index, after F-Droid's main repository (publish-fdroid-index.sh step 1 passes this file as --vendors).
+#
+# Decision: docs/product-decisions.md, 2026-12-01, "nApps lists apps from vendor-run F-Droid repositories, each added
+# on request by its own decision, starting with Bitwarden's; no aggregator repositories". The rules it sets:
+#   - Only a vendor-run repository: one run by the maker of the apps it serves. Never an aggregator (IzzyOnDroid)
+#     and never microG's repository.
+#   - Each line is added by its own decision, when someone asks for one of its apps, and only if: its index is
+#     signed and its signing certificate is pinned on its line; its index was updated within the last 90 days when
+#     the line is added; and it serves an app F-Droid's main repository does not.
+#   - Its apps are held to every main-repository rule: each app's own signing certificate is pinned per app, the
+#     anti-feature flags are shown, and the install path is the same. nApps names the source id on the row and page.
+#
+# What the trim does with a line: it fetches <base>/entry.jar, verifies its JAR signature and that the signer's
+# SHA-256 is the pinned one, fetches the index that entry.json names under <base> and checks its sha256. On any
+# failure it REFUSES that repository (none of its apps) and goes on. An index more than 90 days old is skipped.
+# A package F-Droid's main repository also serves keeps main's entry; between vendors the earlier line wins.
+#
+# Line format, three fields separated by spaces:
+#   <id> <repo base URL> <signing-cert SHA-256>
+#   id:   matches [a-z][a-z0-9-]{1,23}; never fdroid, nowhere or play; unique in this file. It is the entry's source.
+#   base: https, a host and a path, no user, port, query or fragment; the directory that holds entry.jar.
+#   pin:  64 lowercase hex characters, the SHA-256 of the repository's signing certificate.
+# A malformed line, a reserved or duplicate id, or a non-https base stops the trim (FATAL) before any fetch.
+#
+# How to pin a certificate: two independent reads must agree, and the comment lines directly above the entry
+# name both URLs, each with the UTC time it was read. Read 1: the SHA-256 that `keytool -printcert -jarfile`
+# prints for <base>/entry.jar after `jarsigner -verify` passes. Read 2: the fingerprint the vendor publishes on a
+# page of its own on a different host. Never pin a remembered fingerprint or one read only once.
+
+# bitwarden: Bitwarden's own repository, for com.x8bit.bitwarden (not in F-Droid's main repository).
+#   read 1, 2026-12-02T20:34:37Z: https://mobileapp.bitwarden.com/fdroid/repo/entry.jar
+#     jarsigner -verify: "jar verified."; keytool SHA256: BC:54:EA:6F:D1:CD:51:75:BC:CC:C4:7C:56:1C:57:26:E1:C3:ED:7E:68:6B:6D:B4:B1:8B:AC:84:3A:3E:FE:6C
+#   read 2, 2026-12-02T20:34:45Z: https://bitwarden.com/download/
+#     "Bitwarden F-Droid app": repository https://mobileapp.bitwarden.com/fdroid/repo, "Fingerprint: BC54EA6FD1CD5175BCCCC47C561C5726E1C3ED7E686B6DB4B18BAC843A3EFE6C"
+bitwarden https://mobileapp.bitwarden.com/fdroid/repo bc54ea6fd1cd5175bcccc47c561c5726e1c3ed7e686b6db4b18bac843a3efe6c

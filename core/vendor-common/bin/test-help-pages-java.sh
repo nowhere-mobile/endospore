@@ -29,6 +29,9 @@
 # NWP-20261130-11 adds the log-off step to the gate's page 3, which keeps within the limit (5 steps).
 # NWP-20261122-22: Report a device issue moves from Gate settings to Owner settings, joined to its System settings
 # step; that page's other unpinned steps are shortened so it keeps to 6 steps and 650 characters (now 647).
+# NWP-20261224-07 (decision 2026-12-03): the gate's controls moved into the gate's own shade. The cases pin Gate
+# settings' first step (the shade), its Settings step and Owner settings' shield step byte for byte, the sun/moon step
+# now reads "in the shade" for "left of ?", and no gate page names the top right (M18).
 #
 # ⚠ IT FAILS WHEN THERE IS NO JAVAC, IT NEVER SKIPS. javac comes from PATH, else from the build host's JDK below;
 # the version is printed first so the log proves which compiler ran.
@@ -263,20 +266,31 @@ mut "M12 a seventh step on a gate page" gate \
   's/^(\s+)("The gate › Lock screen clock: [^\n]*"\n\s+\+ "[^\n]*",)$/$1$2\n$1"Tap Back.",/m or die "M12"' \
   || fails=$((fails+1))
 mut "M13 (G6) the sun/moon step reverted to its text before NWP-20261124-15" gate \
-  's/"The sun or moon left of \? switches between light and dark, unless the owner has locked the look in Owner "\n\s+\+ "settings\.",/"The sun or moon left of ? switches between light and dark.",/ or die "M13"' \
+  's/"The sun or moon in the shade switches between light and dark, unless the owner has locked the look in "\n\s+\+ "Owner settings\.",/"The sun or moon in the shade switches between light and dark.",/ or die "M13"' \
   || fails=$((fails+1))
-# NWP-20261122-22: M14 and M16 anchor on the step's new words ("The sliders at the top right open Settings"; it said
-# "The gear at the top right opens Settings").
+# NWP-20261122-22: M14 and M16 anchor on the step's new words. NWP-20261224-07 re-anchored them on "Tap Settings in
+# the shade" (it said "The sliders at the top right open Settings", and before that "The gear at the top right ...").
 mut "M14 Store settings named on Gate settings again" gate \
-  's/"The sliders at the top right open Settings\. Wi-Fi: join a network\.",/"The sliders at the top right open Settings. Wi-Fi: join a network. Store settings: choose where profiles are saved.",/ or die "M14"' \
+  's/"Tap Settings in the shade\. Wi-Fi: join a network\.",/"Tap Settings in the shade. Wi-Fi: join a network. Store settings: choose where profiles are saved.",/ or die "M14"' \
   || fails=$((fails+1))
 mut "M15 Store settings dropped from Owner settings" gate \
   's/ Your data › Store settings and "\n\s+\+ "Backup: where profiles are saved, and how often\.",/",/ or die "M15"' \
   || fails=$((fails+1))
 mut "M16 Backup named on Gate settings (case: Backup under Owner settings only)" gate \
-  's/"The sliders at the top right open Settings\. Wi-Fi: join a network\.",/"The sliders at the top right open Settings. Wi-Fi: join a network. Backup: choose how often.",/ or die "M16"' \
+  's/"Tap Settings in the shade\. Wi-Fi: join a network\.",/"Tap Settings in the shade. Wi-Fi: join a network. Backup: choose how often.",/ or die "M16"' \
   || fails=$((fails+1))
 mut "M17 Backup dropped from Owner settings (case: GateHelpPages.body(2) has no step WANT_OWNER_STORE)" gate \
   's/Your data › Store settings and "\n(\s+)\+ "Backup: where profiles are saved, and how often\.",/Your data › Store settings: "\n${1}+ "where profiles are saved.",/ or die "M17"' \
   || fails=$((fails+1))
-[ "$fails" -eq 0 ] && echo "== all mutations convicted" || { echo "== $fails mutation(s) not convicted"; exit 1; }
+# NWP-20261224-07: the gate's controls are in the gate's shade, so no gate Help page names the top right again.
+mut "M18 the help page naming top right again (case: no gate page names the top right)" gate \
+  's/"Owner settings: the shield in the shade\. Your device passphrase opens it\.",/"Owner settings: the shield at the top right. Your device passphrase opens it.",/ or die "M18"' \
+  || fails=$((fails+1))
+# NWP-20261225-14: Airplane mode is a tile in the gate's shade (docs/product-decisions.md 2026-12-03), not a Settings row.
+mut "M19 the Airplane mode step back as a Settings row (case: GateHelpPages.body(1) has no step WANT_GATE_AIRPLANE)" gate \
+  's/"Airplane mode is a tile in the shade\. A sign-in with it on is an offline session\.",/"Airplane mode: a sign-in with it on is an offline session.",/ or die "M19"' \
+  || fails=$((fails+1))
+mut "M20 the shade step without Wi-Fi and Airplane mode" gate \
+  's/for Wi-Fi, Airplane mode and brightness\./for brightness./ or die "M20"' \
+  || fails=$((fails+1))
+[ "$fails" -eq 0 ] && echo "== all 22 mutations convicted" || { echo "== $fails mutation(s) not convicted"; exit 1; }

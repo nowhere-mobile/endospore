@@ -306,3 +306,122 @@ func TestLastSaveLoggedAtSignIn(t *testing.T) {
 		t.Fatal("handleRoamIn's OK arm does not log the last-save note to login.log after resetSealSignals()")
 	}
 }
+
+// NWP-20261226-08 (h58 #1): a credential change (rotate, recover) carries the !round record verbatim, as it
+// carries !ssaid, so the restore after a passphrase change still says the last save did not finish. A credential
+// change is not a seal round: it neither clears the record nor writes one; the next bare seal that lands clears it.
+
+// rrRestoreSays checks that a bare restore of (name, pass) says parts were left unsaved, as
+// TestRoundRecordRestoreSaysSo asserts: the roam.log line through logProfile, the 0600 note and the daemon's read.
+func rrRestoreSays(t *testing.T, base, name, pass, parts string) {
+	t.Helper()
+	out := filepath.Join(t.TempDir(), "lastsave.10")
+	t.Setenv("NOWHERE_LASTSAVE_OUT", out)
+	_, _, dk, head := rrVault(t, base, name, pass)
+	log := captureStdout(t, func() { noteLastRound(base, name, dk, head) })
+	if !strings.Contains(log, "-- the last save did not finish: "+parts+" unsaved (h58 #1)") {
+		t.Fatalf("the restore line is missing: %q", log)
+	}
+	if !strings.Contains(log, "restore: profile "+logProfile(name)+" -- ") {
+		t.Fatalf("the restore line does not print the profile through logProfile: %q", log)
+	}
+	b, err := os.ReadFile(out)
+	if err != nil {
+		t.Fatalf("the last-save note was not written: %v", err)
+	}
+	if !regexp.MustCompile(`^v=1 unsaved=` + regexp.QuoteMeta(parts) + ` t=[0-9]+\n$`).Match(b) {
+		t.Fatalf("the last-save note is %q", b)
+	}
+	if st, _ := os.Stat(out); st.Mode().Perm() != 0o600 {
+		t.Fatalf("the last-save note has mode %v, want 0600", st.Mode().Perm())
+	}
+	if got := lastSaveLine(filepath.Dir(out), "10"); got != parts {
+		t.Fatalf("the daemon reads %q back from the restore's note", got)
+	}
+}
+
+// rrCarried checks that (name, pass)'s index holds want, the pre-change !round entry, byte for byte.
+func rrCarried(t *testing.T, base, name, pass string, want scopeRec, wantT int64, wantParts string) {
+	t.Helper()
+	_, idx, _, _ := rrVault(t, base, name, pass)
+	got, ok := idx[scopeRoundKey]
+	if !ok || got != want {
+		t.Fatalf("after the credential change the index holds !round %+v (present=%v), want %+v verbatim", got, ok, want)
+	}
+	if ts, parts, ok := roundOf(idx); !ok || ts != wantT || parts != wantParts {
+		t.Fatalf("roundOf after the credential change = %d %q %v, want %d %q", ts, parts, ok, wantT, wantParts)
+	}
+}
+
+// rrRecorded writes parts as (name, pass)'s round record and returns the entry and what roundOf reads from it.
+func rrRecorded(t *testing.T, base, name, pass, parts string) (scopeRec, int64) {
+	t.Helper()
+	if err := roundRecord(base, name, pass, parts); err != nil {
+		t.Fatalf("roundRecord: %v", err)
+	}
+	_, idx, _, _ := rrVault(t, base, name, pass)
+	ts, p, ok := roundOf(idx)
+	if !ok || p != parts {
+		t.Fatalf("the record reads %q (ok=%v), want %q", p, ok, parts)
+	}
+	return idx[scopeRoundKey], ts
+}
+
+// (h) a rotation carries the record; the restore under the new passphrase still says so.
+func TestRoundRecordSurvivesARotation(t *testing.T) {
+	base := rrStore(t)
+	const name, pass, newpass = "rrrotate", "round record pass six", "round record pass six rotated"
+	rrProfile(t, base, name, pass)
+	rec, ts := rrRecorded(t, base, name, pass, "de=failed")
+	if _, err := rotateVault(base, name, pass, newpass, nil, true); err != nil {
+		t.Fatalf("rotateVault: %v", err)
+	}
+	rrCarried(t, base, name, newpass, rec, ts, "de=failed")
+	rrRestoreSays(t, base, name, newpass, "de=failed")
+	rrSeal(t, base, name, newpass)
+	if _, idx, _, _ := rrVault(t, base, name, newpass); idx[scopeRoundKey].Ref != "" {
+		t.Fatal("the first bare seal after the rotation left the carried record in the index")
+	}
+}
+
+// (i) a recovery carries the record; the restore under the new passphrase still says so.
+func TestRoundRecordSurvivesARecovery(t *testing.T) {
+	base := rrStore(t)
+	const name, pass, newpass = "rrrecover", "round record pass seven", "round record pass seven recovered"
+	words := createVault(base, name, pass)
+	if words == "" {
+		t.Fatal("createVault returned no recovery code")
+	}
+	rrSeal(t, base, name, pass)
+	rec, ts := rrRecorded(t, base, name, pass, "de=failed")
+	if err := recoverVault(base, name, words, newpass); err != nil {
+		t.Fatalf("recoverVault: %v", err)
+	}
+	rrCarried(t, base, name, newpass, rec, ts, "de=failed")
+	rrRestoreSays(t, base, name, newpass, "de=failed")
+}
+
+// (j) a rotation neither writes a record nor clears one; the next bare seal under the new passphrase clears it.
+func TestRoundRecordRotationNeitherClearsNorWrites(t *testing.T) {
+	base := rrStore(t)
+	const clean, cpass, cnew = "rrrotclean", "round record pass eight", "round record pass eight rotated"
+	rrProfile(t, base, clean, cpass)
+	if _, err := rotateVault(base, clean, cpass, cnew, nil, true); err != nil {
+		t.Fatalf("rotateVault: %v", err)
+	}
+	if _, idx, _, _ := rrVault(t, base, clean, cnew); idx[scopeRoundKey].Ref != "" {
+		t.Fatalf("a rotation of a profile with no round record wrote one: %+v", idx[scopeRoundKey])
+	}
+
+	const name, pass, newpass = "rrrotclear", "round record pass nine", "round record pass nine rotated"
+	rrProfile(t, base, name, pass)
+	rrRecorded(t, base, name, pass, "media=timeout")
+	if _, err := rotateVault(base, name, pass, newpass, nil, true); err != nil {
+		t.Fatalf("rotateVault: %v", err)
+	}
+	// That the rotation carried the record is TestRoundRecordSurvivesARotation's to convict; this checks the clear.
+	rrSeal(t, base, name, newpass)
+	if _, idx, _, _ := rrVault(t, base, name, newpass); idx[scopeRoundKey].Ref != "" {
+		t.Fatal("the first bare seal after the rotation left the last round's record in the index")
+	}
+}

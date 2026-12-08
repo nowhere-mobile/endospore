@@ -9,13 +9,23 @@
 # WHAT RUNS: HoldRow, SweepHold, SweepJoin and LandingLine compile with tests/sweep-hold-row/HoldRowCases.java:
 #   K1-K6   HoldRow.mode over running x NONE / PAUSED / STOPPED.
 #   K7-K9   HoldRow.label per mode, verbatim ("Installing apps" is the draft LandingLine.RUNNING_ROW).
+#   K15-K20 (NWP-20261223-14) PAUSING and STOPPING read the recorded line, or "Pausing…" / "Stopping…" without one; the
+#           other modes ignore a line; the five modes are distinct. K3 and K5: a running sweep's pause or stop is
+#           PAUSING or STOPPING until the app in flight finishes.
 #   K10-K14 SweepJoin.running() idle, after enter, after a join, after an exit with a rerun, after the last exit.
 # WHAT IS PINNED (ProfileActivity and UnarchiveService cannot be compiled off the build host; code with comments
 # dropped):
-#   R1 installPendingRow(n, allowMetered, onWifi, mode) labels the row through HoldRow.label(mode).
+#   R1 installPendingRow(n, allowMetered, onWifi, mode) labels the row through HoldRow.label(mode, line), line being
+#      the current sweep's pausingLine (PAUSING) or stoppingLine (STOPPING), else null.
 #   R2 its RUNNING block adds LandingLine.PAUSE and LandingLine.STOP chips; Pause calls
-#      SweepHold.pause(UnarchiveService.passCard()) and Stop SweepHold.stop(), each behind a HoldRow.mode re-check;
-#      the block starts no service or thread, names no File or DaemonSocket, and returns the row.
+#      SweepHold.pause(UnarchiveService.passCard()) and Stop SweepHold.stop(), each behind a HoldRow.mode re-check, then
+#      records requestPause / requestStop with the current sweep's inFlightLabel and sends one package-local
+#      ACTION_SWEEP_STATE, so the row redraws at once (NWP-20261223-14); the block starts no service or thread, names no
+#      File or DaemonSocket, logs nothing, and returns the row.
+#   R8 (NWP-20261223-14) PAUSING and STOPPING draw both chips inert with no click listener, before the Install chip.
+#   R9 (NWP-20261223-14, docs/product-decisions.md 2026-12-02) the PAUSED row keeps its Install chip and adds Stop:
+#      behind a PAUSED re-check it calls SweepHold.stop() and LandingLine.Sweep.stop(LandingLine.Sweep.current()),
+#      sends ACTION_APP and ACTION_SWEEP_STATE to this package, and goes inert.
 #   R3 the Install chip after it stays a by-hand start (EXTRA_SWEEP + EXTRA_BY_HAND) and nothing names EXTRA_RESUME.
 #   R4 applyPendingRow computes the mode once, after rowAction, turns NONE into REPLACE when shown[1] != mode, passes
 #      the mode to installPendingRow and records shown[1]; the build declares pendingShown = {0, -1}.
@@ -29,7 +39,7 @@
 #      tellSweepState sends ACTION_SWEEP_STATE to this package in a try.
 #
 # It needs a JDK and perl, and it FAILS when either is missing: a Java suite that skips would read green on a runner
-# that never ran it. --mutate re-runs it against broken copies (M1-M10); each must FAIL its named check. A mutant that
+# that never ran it. --mutate re-runs it against broken copies (M1-M19); each must FAIL its named check. A mutant that
 # does not apply (INERT) or does not compile (BROKEN) counts as a failure, never a pass.
 #
 #   bash core/chooser/test-sweep-hold-row-java.sh            # the cases and the source checks
@@ -109,25 +119,54 @@ sources() {
   tell=$(code "$r/$CH/UnarchiveService.java" "    private void tellSweepState() {")
   svc=$(codefile "$r/$CH/UnarchiveService.java")
 
-  pin R1 "installPendingRow(n, allowMetered, onWifi, mode) labels the row through HoldRow.label(mode)" '
+  pin R1 "installPendingRow(n, allowMetered, onWifi, mode) labels the row through HoldRow.label(mode, line), line being the current sweep's pausingLine for PAUSING and stoppingLine for STOPPING" '
       exit 1 unless $c =~ /\S/;
-      exit 1 unless $c =~ /\blab\.setText\(HoldRow\.label\(mode\)\);/;
+      exit 1 unless $c =~ /long cur = LandingLine\.Sweep\.current\(\);\s*String line = mode == HoldRow\.PAUSING \? LandingLine\.Sweep\.pausingLine\(cur\)\s*: mode == HoldRow\.STOPPING \? LandingLine\.Sweep\.stoppingLine\(cur\) : null;\s*lab\.setText\(HoldRow\.label\(mode, line\)\);/;
+      my $n = () = $c =~ /HoldRow\.label\(/g; exit 1 unless $n == 1;
       exit 1 if $c =~ /SweepHold\.state\(\) ==/;
       exit 0;' <<<"$row" || bad=1
 
-  pin R2 "the RUNNING block adds Pause and Stop chips that call SweepHold.pause(UnarchiveService.passCard()) and SweepHold.stop() behind a HoldRow.mode re-check, with no service, thread or I/O" '
+  pin R2 "the RUNNING block adds Pause and Stop chips; behind a HoldRow.mode re-check, Pause calls SweepHold.pause(UnarchiveService.passCard()) and records requestPause, Stop calls SweepHold.stop() and records requestStop, each with the current sweep's inFlightLabel, then sends one package-local ACTION_SWEEP_STATE; no service, thread or I/O" '
       my @b; while ($c =~ /if \(mode == HoldRow\.RUNNING\) $B/g) { push @b, $1; }
       exit 1 unless @b == 1;
       my $k = $b[0];
       exit 1 unless $k =~ /\bholdChip\(LandingLine\.PAUSE\)/ && $k =~ /\bholdChip\(LandingLine\.STOP\)/;
-      my $g = qr/if \(HoldRow\.mode\(SweepJoin\.running\(\), SweepHold\.state\(\)\) == HoldRow\.RUNNING\) /;
-      exit 1 unless $k =~ /pause\.setOnClickListener\(v -> \{\s*${g}SweepHold\.pause\(UnarchiveService\.passCard\(\)\);\s*inert\.run\(\);\s*\}\);/;
-      exit 1 unless $k =~ /stop\.setOnClickListener\(v -> \{\s*${g}SweepHold\.stop\(\);\s*inert\.run\(\);\s*\}\);/;
+      my $g = qr/if \(HoldRow\.mode\(SweepJoin\.running\(\), SweepHold\.state\(\)\) == HoldRow\.RUNNING\) \{\s*/;
+      my $now = qr/long now = LandingLine\.Sweep\.current\(\);\s*/;
+      my $tell = qr/sendBroadcast\(new Intent\(UnarchiveService\.ACTION_SWEEP_STATE\)\.setPackage\(getPackageName\(\)\)\);\s*\}\s*/;
+      exit 1 unless $k =~ /pause\.setOnClickListener\(v -> \{\s*${g}SweepHold\.pause\(UnarchiveService\.passCard\(\)\);\s*${now}LandingLine\.Sweep\.requestPause\(now, LandingLine\.Sweep\.inFlightLabel\(now\)\);\s*${tell}inert\.run\(\);\s*\}\);/;
+      exit 1 unless $k =~ /stop\.setOnClickListener\(v -> \{\s*${g}SweepHold\.stop\(\);\s*${now}LandingLine\.Sweep\.requestStop\(now, LandingLine\.Sweep\.inFlightLabel\(now\)\);\s*${tell}inert\.run\(\);\s*\}\);/;
       my $np = () = $k =~ /SweepHold\.pause\(/g; my $ns = () = $k =~ /SweepHold\.stop\(/g;
       exit 1 unless $np == 1 && $ns == 1;
+      my $nb = () = $k =~ /sendBroadcast\(/g; exit 1 unless $nb == 2;
       exit 1 unless $k =~ /setEnabled\(false\);/ && $k =~ /setAlpha\(0\.4f\);/;
-      exit 1 if $k =~ /startService|startForegroundService|new Thread|\bFile\b|DaemonSocket|sendBroadcast/;
+      exit 1 if $k =~ /startService|startForegroundService|new Thread|\bFile\b|DaemonSocket|Log\./;
       exit 1 unless $k =~ /return row;\s*\}\z/;
+      exit 0;' <<<"$row" || bad=1
+
+  pin R8 "PAUSING and STOPPING draw the Pause and Stop chips inert, with no click listener, and return before the Install chip" '
+      my @b; while ($c =~ /if \(mode == HoldRow\.PAUSING \|\| mode == HoldRow\.STOPPING\) $B/g) { push @b, [$1, $+[0]]; }
+      exit 1 unless @b == 1;
+      my ($k, $end) = @{$b[0]};
+      exit 1 unless $k =~ /\bholdChip\(LandingLine\.PAUSE\)/ && $k =~ /\bholdChip\(LandingLine\.STOP\)/;
+      exit 1 unless $k =~ /setEnabled\(false\);/ && $k =~ /setAlpha\(0\.4f\);/;
+      exit 1 if $k =~ /setOnClickListener|SweepHold|requestPause|requestStop|sendBroadcast|startService/;
+      exit 1 unless $k =~ /return row;\s*\}\z/;
+      my $ins = index($c, "chip.setText(\"Install\");"); exit 1 unless $ins > $end;
+      exit 0;' <<<"$row" || bad=1
+
+  pin R9 "the PAUSED row keeps its Install chip and adds a Stop chip that, behind a HoldRow.mode re-check, calls SweepHold.stop() and LandingLine.Sweep.stop(LandingLine.Sweep.current()), tells the card and Your apps, and goes inert" '
+      my $ins = index($c, "chip.setText(\"Install\");"); exit 1 if $ins < 0;
+      my $after = substr($c, $ins);
+      my @b; while ($after =~ /if \(mode == HoldRow\.PAUSED\) $B/g) { push @b, $1; }
+      exit 1 unless @b == 1;
+      my $k = $b[0];
+      exit 1 unless index($after, "row.addView(chip, clp);") >= 0 && index($after, "row.addView(chip, clp);") < index($after, "if (mode == HoldRow.PAUSED)");
+      $k =~ /final TextView (\w+) = holdChip\(LandingLine\.STOP\);/ or exit 1;
+      my $v = $1;
+      exit 1 unless $k =~ /\Q$v\E\.setOnClickListener\(v -> \{\s*if \(HoldRow\.mode\(SweepJoin\.running\(\), SweepHold\.state\(\)\) == HoldRow\.PAUSED\) \{\s*SweepHold\.stop\(\);\s*LandingLine\.Sweep\.stop\(LandingLine\.Sweep\.current\(\)\);\s*sendBroadcast\(new Intent\(LandingNoticeActivity\.ACTION_APP\)\.setPackage\(getPackageName\(\)\)\);\s*sendBroadcast\(new Intent\(UnarchiveService\.ACTION_SWEEP_STATE\)\.setPackage\(getPackageName\(\)\)\);\s*\}\s*\Q$v\E\.setEnabled\(false\);\s*\Q$v\E\.setAlpha\(0\.4f\);\s*\Q$v\E\.setOnClickListener\(null\);\s*\}\);/;
+      exit 1 unless $k =~ /row\.addView\(\Q$v\E, /;
+      exit 1 if $k =~ /requestStop|requestPause|startService|new Thread|Log\./;
       exit 0;' <<<"$row" || bad=1
 
   pin R3 "the Install chip after the RUNNING block stays a by-hand start (EXTRA_SWEEP + EXTRA_BY_HAND), and installPendingRow names no EXTRA_RESUME" '
@@ -236,15 +275,25 @@ R=HoldRow.java
 J=SweepJoin.java
 P=ProfileActivity.java
 U=UnarchiveService.java
-mut "M1 mode() reads a stop as RUNNING" "$R" 's/(State\.STOPPED\) return )INSTALL;/$1RUNNING;/' K5 || fails=$((fails+1))
+mut "M1 mode() reads a stop as RUNNING" "$R" 's/(State\.STOPPED\) return )sweepRunning \? STOPPING : INSTALL;/$1sweepRunning ? RUNNING : INSTALL;/' K5 || fails=$((fails+1))
 mut "M2 mode() is RUNNING with no sweep" "$R" 's/return sweepRunning \? RUNNING : INSTALL;/return RUNNING;/' K2 || fails=$((fails+1))
 mut "M3 the row's Pause calls stop" "$P" 's/SweepHold\.pause\(UnarchiveService\.passCard\(\)\);/SweepHold.stop();/' R2 || fails=$((fails+1))
-mut "M4 the row's Pause drops the mode re-check" "$P" 's/if \(HoldRow\.mode\(SweepJoin\.running\(\), SweepHold\.state\(\)\) == HoldRow\.RUNNING\) (SweepHold\.pause)/$1/' R2 || fails=$((fails+1))
+mut "M4 the row's Pause drops the mode re-check" "$P" 's/if \(HoldRow\.mode\(SweepJoin\.running\(\), SweepHold\.state\(\)\) == HoldRow\.RUNNING\) \{(\s*SweepHold\.pause)/{$1/' R2 || fails=$((fails+1))
 mut "M5 the Install chip gains EXTRA_RESUME" "$P" 's/(\.putExtra\(UnarchiveService\.EXTRA_BY_HAND, true\))(\); \/\/ NWP-20261112-11)/$1.putExtra(UnarchiveService.EXTRA_RESUME, true)$2/' R3 || fails=$((fails+1))
 mut "M6 no replace on a mode change" "$P" 's/^[ \t]*if \(act == PendingRow\.NONE && rowRef\[0\] != null && shown\[1\] != mode\) act = PendingRow\.REPLACE;\n//m' R4 || fails=$((fails+1))
 mut "M7 the sweep-state receiver is never unregistered" "$P" 's/try \{ unregisterReceiver\(sweepState\); \} catch \(Throwable ignore\) \{\}//' R5 || fails=$((fails+1))
 mut "M8 PASS_CARD is never reset" "$U" 's/^[ \t]*PASS_CARD = 0;[^\n]*\n//m' R6 || fails=$((fails+1))
 mut "M9 running() returns rerun" "$J" 's/(static boolean running\(\) \{\s*synchronized \(LOCK\) \{ return )running;/$1rerun;/' K11 || fails=$((fails+1))
 mut "M10 no tellSweepState after the last exit" "$U" 's/if \(next < 0\) \{ tellSweepState\(\); return; \}/if (next < 0) return;/' R7 || fails=$((fails+1))
+# NWP-20261223-14
+mut "M11 mode(true, PAUSED) returns PAUSED" "$R" 's/return sweepRunning \? PAUSING : PAUSED;/return PAUSED;/' K3 || fails=$((fails+1))
+mut "M12 label ignores the recorded pausing line" "$R" 's/return line != null \? line : LandingLine\.PAUSING;/return LandingLine.PAUSING;/' K15 || fails=$((fails+1))
+mut "M13 the PAUSED row loses its Stop chip" "$P" 's/\n[ \t]*row\.addView\(stop, slp\);//' R9 || fails=$((fails+1))
+mut "M14 the paused Stop skips LandingLine.Sweep.stop" "$P" 's/\n[ \t]*LandingLine\.Sweep\.stop\(LandingLine\.Sweep\.current\(\)\);//' R9 || fails=$((fails+1))
+mut "M15 the paused Stop drops the mode re-check" "$P" 's/if \(HoldRow\.mode\(SweepJoin\.running\(\), SweepHold\.state\(\)\) == HoldRow\.PAUSED\) \{/if (true) {/' R9 || fails=$((fails+1))
+mut "M16 a PAUSING row keeps a live chip" "$P" 's/(for \(TextView t : new TextView\[\] \{holdChip\(LandingLine\.PAUSE\), holdChip\(LandingLine\.STOP\)\}\) \{)/$1\n                t.setOnClickListener(v -> SweepHold.stop());/' R8 || fails=$((fails+1))
+mut "M17 the row Pause records nothing" "$P" 's/\n[ \t]*LandingLine\.Sweep\.requestPause\(now, LandingLine\.Sweep\.inFlightLabel\(now\)\);//' R2 || fails=$((fails+1))
+mut "M18 the row Stop does not redraw the row" "$P" 's/(SweepHold\.stop\(\);\s*long now = LandingLine\.Sweep\.current\(\);\s*LandingLine\.Sweep\.requestStop\(now, LandingLine\.Sweep\.inFlightLabel\(now\)\);)\s*sendBroadcast\([^\n]*/$1/' R2 || fails=$((fails+1))
+mut "M19 the row labels with no record" "$P" 's/lab\.setText\(HoldRow\.label\(mode, line\)\);/lab.setText(HoldRow.label(mode, null));/' R1 || fails=$((fails+1))
 if [ "$fails" -ne 0 ]; then echo "test-sweep-hold-row-java: $fails mutant(s) not convicted"; exit 1; fi
 echo "test-sweep-hold-row-java: all mutants convicted"

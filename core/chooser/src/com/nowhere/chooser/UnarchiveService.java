@@ -292,6 +292,109 @@ public class UnarchiveService extends Service {
         });
     }
 
+    /** NWP-20261218-04 (decision 2026-11-23 option (a); Chester 2026-11-25, option 2): the hand-back of an app waits,
+     *  with no time bound, until its pending Android/data and obb are in its hold. While the install notice names an app,
+     *  holdTick asks the daemon HOLD-WAIT for it every HoldWait.POLL_MS; on WAITING the notice says the app's files are
+     *  arriving, and after HoldWait.OPEN_AFTER_S it offers "Open now anyway", which sends HOLD-OPEN-NOW. On NONE nothing
+     *  changes from the notice without this slice. The wait state and its rules live in HoldWait. */
+    static final String EXTRA_HOLD_OPEN = "com.nowhere.chooser.extra.HOLD_OPEN";
+    static final String EXTRA_HOLD_GEN = "com.nowhere.chooser.extra.HOLD_GEN";
+    static final HoldWait HW = new HoldWait();
+
+    /** One thread for the HOLD-WAIT polls and the HOLD-OPEN-NOW sends: never the main thread, never the worker that
+     *  waits in RESTORE-ODDATA. A fixed-delay schedule, so two polls never overlap. */
+    private static final java.util.concurrent.ScheduledExecutorService HOLD_IO =
+            java.util.concurrent.Executors.newSingleThreadScheduledExecutor(r -> {
+                Thread t = new Thread(r, "nowhere-holdwait");
+                t.setDaemon(true);
+                return t;
+            });
+
+    /** Starts the poll for the install members, once. holdTick stops it when no member is left. HW keeps the poll and
+     *  decides both under the lock of its member, so a stop and a new member's start never interleave. */
+    private void holdWatch() {
+        HW.watch(() -> {
+            try {
+                return HOLD_IO.scheduleWithFixedDelay(this::holdTick, HoldWait.POLL_MS, HoldWait.POLL_MS,
+                        java.util.concurrent.TimeUnit.MILLISECONDS);
+            } catch (Throwable t) {
+                android.util.Log.w("NowhereChooser", "hold wait: the poll did not start (NWP-20261218-04)");
+                return null;
+            }
+        });
+    }
+
+    /** One poll, on HOLD_IO: asks HOLD-WAIT for the member HW keeps, and posts the notice again when the reply changes
+     *  what it shows. With no member or no install running, it stops the poll; the next member's qStart starts it again.
+     *  A reply for a member that has moved on is dropped (HoldWait.onReply). */
+    private void holdTick() {
+        try {
+            if (HW.idleStop(() -> ACTIVE.get() > 0)) return;
+            Object[] c = HW.current();
+            if (c == null) return;
+            String p = (String) c[0];
+            long g = (Long) c[1];
+            String reply = "";
+            try { reply = DaemonSocket.roundTrip("HOLD-WAIT\n" + p + "\n", 1500); } catch (Throwable ignored) { }
+            if (HW.onReply(p, g, reply)) holdRepost();
+        } catch (Throwable t) { android.util.Log.w("NowhereChooser", "hold wait: poll failed (NWP-20261218-04)"); }
+    }
+
+    /** The "Open now anyway" tap for (p, g): sends HOLD-OPEN-NOW on HOLD_IO when the action still stands for that member.
+     *  OK puts the notice back to its phase; roamd hands the app back and the install path completes as it does today.
+     *  This never launches the app. */
+    private void holdOpenTap(String p, long g) {
+        if (!HW.canOpen(p, g)) {
+            android.util.Log.i("NowhereChooser", "hold wait: open now ignored (the wait ended) (NWP-20261218-04)");
+            return;
+        }
+        HOLD_IO.execute(() -> {
+            String reply = "";
+            try { reply = DaemonSocket.roundTrip("HOLD-OPEN-NOW\n" + p + "\n", 2000); } catch (Throwable ignored) { }
+            android.util.Log.i("NowhereChooser", "hold wait: open now -> " + ("OK".equals(reply) ? "OK" : "NONE")
+                    + " (NWP-20261218-04)");
+            if (HW.opened(p, g, reply)) holdRepost();
+        });
+    }
+
+    /** Posts the notice again with whatever HW keeps now: updateNotice is the queue renderer's writer. */
+    private void holdRepost() {
+        String named = qNamed();
+        if (named != null) updateNotice(curTitle, named);
+    }
+
+    /** The wait on the notice: the phase title, "<bytes> remaining", and from HoldWait.OPEN_AFTER_S the action and its
+     *  one-line warning. notify() replaces the notification wholesale, so all four FG_ID writers call this after
+     *  applyRoster. With no kept wait for the named member it changes nothing. A throw is logged and never blocks the post. */
+    private void applyHoldWait(Notification.Builder b) {
+        try {
+            FetchQueue.Snapshot q = FQ.snapshot();
+            HoldWait.View v = HW.view(q.named);
+            if (v == null) return;
+            String t = HoldWait.title(friendlyName(v.pkg), q.position, q.total);
+            String left = fmtB(v.bytes) + HoldWait.REMAINING;
+            StringBuilder big = new StringBuilder(left);
+            if (v.action) big.append('\n').append(HoldWait.WARNING);
+            CharSequence roster = rosterText();
+            if (roster != null) big.append('\n').append(roster);
+            b.setContentTitle(t).setContentText(left).setProgress(0, 0, true);
+            b.setStyle(new Notification.BigTextStyle().setBigContentTitle(t).bigText(big));
+            if (v.action) {
+                b.addAction(new Notification.Action.Builder(android.R.drawable.ic_media_play, HoldWait.ACTION,
+                        android.app.PendingIntent.getService(this, FG_ID + 3,
+                                new Intent(this, UnarchiveService.class).putExtra(EXTRA_HOLD_OPEN, v.pkg)
+                                        .putExtra(EXTRA_HOLD_GEN, v.gen),
+                                android.app.PendingIntent.FLAG_IMMUTABLE | android.app.PendingIntent.FLAG_UPDATE_CURRENT)).build());
+            }
+        } catch (Throwable t) { android.util.Log.w("NowhereChooser", "hold wait: the notice was not changed (NWP-20261218-04)"); }
+    }
+
+    @Override
+    public void onDestroy() {
+        HW.unwatch(); // NWP-20261218-04: the poll ends with the service
+        super.onDestroy();
+    }
+
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         final int unarchiveId = intent != null ? intent.getIntExtra(EXTRA_ID, -1) : -1;
@@ -309,11 +412,25 @@ public class UnarchiveService extends Service {
             // Your apps' "Resume installing apps" row. The re-post has no actions; with no work running, the service stops.
             String word = HoldNotice.HOLD_PAUSE.equals(hold) ? HoldNotice.HOLD_PAUSE
                     : HoldNotice.HOLD_STOP.equals(hold) ? HoldNotice.HOLD_STOP : "unknown";
+            // NWP-20261223-14: a Pause is recorded on the sweep with the kept name of the app in flight, so the card,
+            // this notification and Your apps' row say "Pausing after <app>…" until the sweep pauses.
             if (HoldNotice.offer(SweepJoin.running(), SweepHold.state())) {
-                if (HoldNotice.HOLD_PAUSE.equals(hold)) SweepHold.pause(passCard());
-                else if (HoldNotice.HOLD_STOP.equals(hold)) SweepHold.stop();
+                if (HoldNotice.HOLD_PAUSE.equals(hold)) {
+                    SweepHold.pause(passCard());
+                    long current = LandingLine.Sweep.current();
+                    LandingLine.Sweep.requestPause(current, LandingLine.Sweep.inFlightLabel(current));
+                    tellCard();
+                } else if (HoldNotice.HOLD_STOP.equals(hold)) SweepHold.stop();
             }
             android.util.Log.i("NowhereChooser", "#130 sweep: " + word + " from the notification");
+            if (ACTIVE.get() > 0) startForegroundNotice(); else stopSelfSafely();
+            return START_NOT_STICKY;
+        }
+        final String holdOpen = intent != null ? intent.getStringExtra(EXTRA_HOLD_OPEN) : null;
+        if (holdOpen != null) {
+            // NWP-20261218-04: "Open now anyway" from the install notice. It starts no install: the member it names is
+            // already running, and roamd hands that app back once it reads the request.
+            holdOpenTap(holdOpen, intent.getLongExtra(EXTRA_HOLD_GEN, -1L));
             if (ACTIVE.get() > 0) startForegroundNotice(); else stopSelfSafely();
             return START_NOT_STICKY;
         }
@@ -428,6 +545,14 @@ public class UnarchiveService extends Service {
                         ml.setDaemon(true);
                         ml.start();
                     } catch (Throwable t) { android.util.Log.w("NowhereChooser", "media landing line start", t); }
+                    // NWP-20261220-04 (2026-11-17 answer 2): the sign-in notice of a discarded app copy, shown once.
+                    // Its own daemon thread, as the skip notice below: the read may take up to 70 s.
+                    try {
+                        final android.content.Context dnCtx = getApplicationContext();
+                        Thread dn = new Thread(() -> DiscardNoticeActivity.check(dnCtx), "nowhere-discard-notice");
+                        dn.setDaemon(true);
+                        dn.start();
+                    } catch (Throwable t) { android.util.Log.w("NowhereChooser", "discard notice start", t); }
                     try {
                         final android.content.Context appCtx = getApplicationContext();
                         Thread sn = new Thread(() -> SkipNoticeActivity.check(appCtx), "nowhere-skip-notice");
@@ -545,12 +670,15 @@ public class UnarchiveService extends Service {
                 String bytes = fmtB(bt[0]) + " of " + fmtB(bt[1]);
                 nb.setContentText(bytes).setProgress(1000, (int) (bt[0] * 1000 / bt[1]), false);
                 applyRoster(nb, t, bytes);
+                applyHoldWait(nb);
             } else {
                 nb.setContentText(ACTIVE.get() > 0 ? null : "Downloading…")
                   .setProgress(0, 0, true); // indeterminate until materializeAndInstall knows the item count
                 applyRoster(nb, t, null);
+                applyHoldWait(nb);
             }
             applyHoldActions(nb);
+            applyPausingLine(nb, t, bt != null ? fmtB(bt[0]) + " of " + fmtB(bt[1]) : null);
             applyReopen(nb);
             startForeground(FG_ID, nb.build(), ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
         } catch (Throwable t) {
@@ -632,13 +760,16 @@ public class UnarchiveService extends Service {
         // NWP-20260901-04: a new member owns the surface -- drop the previous one's byte frame and phase verb.
         // Clearing the KEY first is what makes the cache safe to read concurrently (see bytesFor).
         bytesPkg = null; bytesDone = 0; bytesTotal = 0; curVerb = null;
+        HW.start(pkg); // NWP-20261218-04: a new member, a new generation; the previous member's wait is gone
         FQ.start(pkg);
         renderQueue();
+        holdWatch();
     }
 
     /** This member is finished (installed, already-whole, or failed -- all three leave the queue, or the
      *  denominator would stall at a number that never comes down). */
     private void qFinish(String pkg) {
+        HW.finish(pkg); // NWP-20261218-04: the member's wait ends with it
         FQ.finish(pkg);
         renderQueue();
     }
@@ -720,7 +851,9 @@ public class UnarchiveService extends Service {
                 b.setProgress(0, 0, true);
             }
             applyRoster(b, title, bytes);
+            applyHoldWait(b);
             applyHoldActions(b);
+            applyPausingLine(b, title, bytes);
             applyReopen(b);
             nm.notify(FG_ID, b.build());
         } catch (Throwable ignore) {}
@@ -782,6 +915,26 @@ public class UnarchiveService extends Service {
         } catch (Throwable t) { android.util.Log.w("NowhereChooser", "#130 sweep: hold actions", t); }
     }
 
+    /** NWP-20261223-14 (backlog "Pause on the Auto sweep's card, notification and Your apps row says nothing until the
+     *  app in flight finishes ..."): while a Pause waits for the app in flight, the notification says so. HoldNotice.line
+     *  gives the sweep's recorded pausing line, or "Pausing…" for a sweep with no card. It becomes the collapsed text and
+     *  the first line of the expanded text, over {@code body} (the caller's byte line, or null) and the roster. It runs
+     *  after applyRoster and applyHoldWait, so neither overwrites it. notify() replaces the notification wholesale, so
+     *  all four FG_ID writers call this, beside applyHoldActions. A throw never blocks the post. */
+    private void applyPausingLine(Notification.Builder b, CharSequence title, CharSequence body) {
+        try {
+            String line = HoldNotice.line(SweepJoin.running(), SweepHold.state(),
+                    LandingLine.Sweep.pausingLine(LandingLine.Sweep.current()));
+            if (line == null) return;
+            StringBuilder big = new StringBuilder(line);
+            if (body != null && body.length() > 0) big.append('\n').append(body);
+            CharSequence roster = rosterText();
+            if (roster != null) big.append('\n').append(roster);
+            b.setContentText(line);
+            b.setStyle(new Notification.BigTextStyle().setBigContentTitle(title).bigText(big));
+        } catch (Throwable t) { android.util.Log.w("NowhereChooser", "#130 sweep: the pausing line was not set"); }
+    }
+
     /** NWP-20261211-20 (Chester, 2026-11-20): a tap on the progress notification brings the Auto sweep's card back
      *  after Got it closed it. Only while a card sweep is current (LandingLine.Sweep.current(): begun, waiting or
      *  paused, not ended). The intent carries no sweep id and no rows: the card reads the record at the tap, so a
@@ -822,7 +975,9 @@ public class UnarchiveService extends Service {
                     .setContentText(bytes)
                     .setProgress(max, cur, false);
             applyRoster(b, t, bytes);
+            applyHoldWait(b);
             applyHoldActions(b);
+            applyPausingLine(b, t, bytes);
             applyReopen(b);
             nm.notify(FG_ID, b.build());
         } catch (Throwable ignore) {}
@@ -853,7 +1008,9 @@ public class UnarchiveService extends Service {
                     .setProgress(0, 0, true);
             // No honest number exists for a PM commit, so no body line -- the beat is named in the title.
             applyRoster(b, t, null);
+            applyHoldWait(b);
             applyHoldActions(b);
+            applyPausingLine(b, t, null);
             applyReopen(b);
             nm.notify(FG_ID, b.build());
         } catch (Throwable ignore) {}

@@ -1,0 +1,539 @@
+package main
+
+// NWP-20261211-02: the agent half of slice 2 (discard_notice.go) on slice 1b's handset model (converge_test.go). Each
+// test has its own profile name; each phone has its own NOWHERE_STATE and its own device label.
+
+import (
+	"bufio"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"net"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+)
+
+// dnClock is the tests' discard clock: a fixed minute a test can move.
+var dnClock = time.Date(2026, 12, 11, 9, 30, 0, 0, time.UTC)
+
+// dnSetup pins the discard clock and gives the test a device-label setter (deviceModelFn stubbed to "").
+func dnSetup(t *testing.T) (setLabel func(string), advance func(time.Duration)) {
+	t.Helper()
+	oldPath, oldModel, oldNow, oldHook := deviceLabelPath, deviceModelFn, discardNoticeNow, discardNoticeBeforeWrite
+	t.Cleanup(func() {
+		deviceLabelPath, deviceModelFn, discardNoticeNow, discardNoticeBeforeWrite = oldPath, oldModel, oldNow, oldHook
+	})
+	deviceLabelPath = filepath.Join(t.TempDir(), "device-label")
+	deviceModelFn = func() string { return "" }
+	now := dnClock
+	discardNoticeNow = func() time.Time { return now }
+	setLabel = func(l string) {
+		t.Helper()
+		if l == "" {
+			os.Remove(deviceLabelPath)
+			return
+		}
+		if err := os.WriteFile(deviceLabelPath, []byte(l+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	advance = func(d time.Duration) { now = now.Add(d) }
+	return setLabel, advance
+}
+
+func dnMinute(d time.Duration) int64 { return dnClock.Add(d).Unix() / 60 }
+
+// dnRefWant computes the record's address INSIDE the test, never through discardNoticeRef.
+func dnRefWant(dk []byte, info string) string {
+	m := hmac.New(sha256.New, dk)
+	m.Write([]byte(info))
+	return hex.EncodeToString(m.Sum(nil))
+}
+
+func dnDK(t *testing.T, p *cvPhone) []byte {
+	t.Helper()
+	dk, _, ok := resolveKey(p.base, p.name, p.pass)
+	if !ok {
+		t.Fatal("the profile's DK does not open")
+	}
+	return dk
+}
+
+// dnRecord opens the stored record; present=false when there is none.
+func dnRecord(t *testing.T, p *cvPhone) (rec discardNoticeRecord, raw string, present bool) {
+	t.Helper()
+	dk := dnDK(t, p)
+	b, ok := getRefBytes(p.base, dnRefWant(dk, "nowhere-discard-notice-v1"))
+	if !ok {
+		return rec, "", false
+	}
+	pt, ok := unwrap(dk, strings.TrimSpace(string(b)))
+	if !ok {
+		t.Fatal("the record does not open under the profile's DK")
+	}
+	if err := json.Unmarshal(pt, &rec); err != nil {
+		t.Fatal(err)
+	}
+	return rec, string(b), true
+}
+
+// dnHead is a scope's stored head manifest.
+func dnHead(t *testing.T, p *cvPhone, scope string) (m chunkManifest) {
+	t.Helper()
+	p.do(func() {
+		key, mb, _, ok := resolveKeyHead(p.base, p.name+scope, p.pass)
+		if !ok {
+			t.Fatalf("scope %q: no head", scope)
+		}
+		pt := unseal(key, mb)
+		if json.Unmarshal(pt[len(cdcMagic):], &m) != nil {
+			t.Fatalf("scope %q: the head does not parse", scope)
+		}
+	})
+	return m
+}
+
+// dnHeadRaw is a scope's stored head manifest as JSON keys, to see whether "pby" is there at all.
+func dnHeadHasPby(t *testing.T, p *cvPhone, scope string) bool {
+	t.Helper()
+	var has bool
+	p.do(func() {
+		key, mb, _, ok := resolveKeyHead(p.base, p.name+scope, p.pass)
+		if !ok {
+			t.Fatalf("scope %q: no head", scope)
+		}
+		var m map[string]json.RawMessage
+		if json.Unmarshal(unseal(key, mb)[len(cdcMagic):], &m) != nil {
+			t.Fatalf("scope %q: the head does not parse", scope)
+		}
+		_, has = m["pby"]
+	})
+	return has
+}
+
+// dnSession is a live session of p's profile for Android user 10, and the caller set to that user.
+func dnSession(t *testing.T, p *cvPhone) string {
+	t.Helper()
+	dest := t.TempDir()
+	if err := writeRoamSession(dest, p.name, p.pass, "10", "", true); err != nil {
+		t.Fatal(err)
+	}
+	old := sessionPeerUID
+	t.Cleanup(func() { sessionPeerUID = old })
+	sessionPeerUID = func(net.Conn) int { return 10*100000 + 10123 }
+	return dest
+}
+
+func dnGet(t *testing.T, p *cvPhone, dest string) (got string) {
+	t.Helper()
+	p.do(func() {
+		got = skipNoticeVerbDrive(t, "", func(c net.Conn, _ *bufio.Reader) { handleGetDiscardNotice(c, dest, p.base) })
+	})
+	return got
+}
+
+func dnShown(t *testing.T, p *cvPhone, dest, req string) (got string) {
+	t.Helper()
+	p.do(func() {
+		got = skipNoticeVerbDrive(t, req, func(c net.Conn, r *bufio.Reader) { handleDiscardNoticeShown(c, r, dest, p.base) })
+	})
+	return got
+}
+
+func dnNow(t *testing.T, p *cvPhone, dest, req string) (got string) {
+	t.Helper()
+	p.do(func() {
+		got = skipNoticeVerbDrive(t, req, func(c net.Conn, r *bufio.Reader) { handleGetDiscardNow(c, r, dest) })
+	})
+	return got
+}
+
+// dnWinnerWorld: A and B change one package; A seals first; B's round discards it. It returns B's save log.
+func dnWinnerWorld(t *testing.T, name, mode string, setLabel func(string)) (a, b *cvPhone, log string) {
+	t.Helper()
+	setLabel("Seed Phone")
+	ps := cvWorld(t, name, mode, 2, "com.a.x")
+	a, b = ps[0], ps[1]
+	setLabel("Phone A")
+	a.change("com.a.x", "A", cvAllScopes...)
+	a.save("w1")
+	setLabel("Phone B")
+	b.change("com.a.x", "B", cvAllScopes...)
+	log = b.save("w2")
+	return a, b, log
+}
+
+func TestDiscardNoticeWinner(t *testing.T) {
+	setLabel, _ := dnSetup(t)
+	a, b, _ := dnWinnerWorld(t, "dnwinner", "1", setLabel)
+	for _, sc := range cvAllScopes {
+		cvWant(t, b, sc, "com.a.x", "A "+sc)
+		if got := dnHead(t, b, sc).PkgBy["com.a.x"]; got != "Phone A" {
+			t.Fatalf("scope %q: B's head names %q as the winner of the package, want A's label", sc, got)
+		}
+	}
+	_ = a
+	rec, _, ok := dnRecord(t, b)
+	if !ok {
+		t.Fatal("B's discarding round wrote no record")
+	}
+	want := discardNoticeEntry{U: "com.a.x", W: "Phone A", L: "Phone B", T: dnMinute(0)}
+	if len(rec.E) != 1 || rec.E[0] != want {
+		t.Fatalf("the record holds %+v, want exactly [%+v]", rec.E, want)
+	}
+}
+
+func TestDiscardNoticeOffMeasure(t *testing.T) {
+	for _, mode := range []string{"0", "measure"} {
+		t.Run(mode, func(t *testing.T) {
+			setLabel, _ := dnSetup(t)
+			_, b, _ := dnWinnerWorld(t, "dnoff"+mode, mode, setLabel)
+			for _, sc := range cvAllScopes {
+				if dnHeadHasPby(t, b, sc) {
+					t.Fatalf("NOWHERE_CONVERGE=%s: scope %q's head carries a pby key", mode, sc)
+				}
+			}
+			if _, _, ok := dnRecord(t, b); ok {
+				t.Fatalf("NOWHERE_CONVERGE=%s wrote a discard record", mode)
+			}
+		})
+	}
+}
+
+func TestDiscardNoticeCarried(t *testing.T) {
+	setLabel, _ := dnSetup(t)
+	setLabel("Seed Phone")
+	ps := cvWorld(t, "dncarried", "1", 2, "com.a.x", "com.b.y")
+	a, b := ps[0], ps[1]
+	setLabel("Phone A")
+	a.change("com.a.x", "A", cvAllScopes...)
+	a.save("c1")
+	setLabel("Phone B")
+	b.change("com.b.y", "B", cvAllScopes...)
+	b.save("c2") // x is taken remote: it keeps A's label; y is B's
+	for _, sc := range cvAllScopes {
+		by := dnHead(t, b, sc).PkgBy
+		if by["com.a.x"] != "Phone A" || by["com.b.y"] != "Phone B" {
+			t.Fatalf("scope %q: B's head pby %v, want x=A (taken remote), y=B", sc, by)
+		}
+	}
+	// A seals again under a new label: y is taken remote (B's label stays), x is unchanged here (A's label stays,
+	// never the new one).
+	setLabel("Phone A2")
+	a.save("c3")
+	for _, sc := range cvAllScopes {
+		by := dnHead(t, a, sc).PkgBy
+		if by["com.a.x"] != "Phone A" || by["com.b.y"] != "Phone B" {
+			t.Fatalf("scope %q: A's later head pby %v, want x=A (unchanged), y=B (taken remote)", sc, by)
+		}
+	}
+}
+
+func TestDiscardNoticeNaming(t *testing.T) {
+	setLabel, _ := dnSetup(t)
+	setLabel("Phone A")
+	es := []discardNoticeEntry{
+		{U: "com.p.one", W: "Phone A", L: "Phone B", T: 10},
+		{U: "com.p.two", W: "Phone C", L: "Phone A", T: 11},
+		{U: "com.p.three", W: "", L: "", T: 12},
+		{U: "com.p.four", W: "Tab\tbed\nphone", L: "Phone A", T: 13},
+	}
+	got := discardNoticeLines(es, 0, true)
+	want := "com.p.one\t\tPhone B\t10\n" + "com.p.two\tPhone C\t\t11\n" + "com.p.three\t\t\t12\n" + "com.p.four\tTabbedphone\t\t13\n"
+	if got != want {
+		t.Fatalf("naming against this phone's label:\n%q\nwant\n%q", got, want)
+	}
+	setLabel("")
+	if got := discardNoticeLines(es[:1], 0, true); got != "com.p.one\tPhone A\tPhone B\t10\n" {
+		t.Fatalf("with no label here, both labels differ: %q", got)
+	}
+}
+
+func TestDiscardNoticeShown(t *testing.T) {
+	setLabel, advance := dnSetup(t)
+	a, b, _ := dnWinnerWorld(t, "dnshown", "1", setLabel)
+	dest := dnSession(t, b)
+	m0 := dnMinute(0)
+	if got, want := dnGet(t, b, dest), fmt.Sprintf("com.a.x\tPhone A\t\t%d\nEND", m0); got != want {
+		t.Fatalf("B's GET-DISCARD-NOTICE: %q, want %q", got, want)
+	}
+	if got := dnShown(t, b, dest, strconv.FormatInt(m0, 10)+"\n"); got != "OK" {
+		t.Fatalf("DISCARD-NOTICE-SHOWN: %q, want OK", got)
+	}
+	if got := dnGet(t, b, dest); got != "NONE" {
+		t.Fatalf("B's GET-DISCARD-NOTICE after the mark: %q, want NONE", got)
+	}
+	setLabel("Phone A")
+	destA := dnSession(t, a)
+	if got := dnGet(t, a, destA); got != "NONE" {
+		t.Fatalf("A's GET-DISCARD-NOTICE after the mark: %q, want NONE", got)
+	}
+	// A lower mark never lowers the record.
+	if got := dnShown(t, a, destA, "1\n"); got != "OK" {
+		t.Fatalf("a lower DISCARD-NOTICE-SHOWN: %q, want OK", got)
+	}
+	// A later discard shows again.
+	advance(3 * time.Minute)
+	a.change("com.a.x", "A3", cvAllScopes...)
+	a.save("w3")
+	setLabel("Phone B")
+	b.change("com.a.x", "B3", cvAllScopes...)
+	b.save("w4")
+	if got, want := dnGet(t, b, dest), fmt.Sprintf("com.a.x\tPhone A\t\t%d\nEND", dnMinute(3*time.Minute)); got != want {
+		t.Fatalf("a later discard: %q, want %q", got, want)
+	}
+}
+
+func TestDiscardNoticeNow(t *testing.T) {
+	setLabel, _ := dnSetup(t)
+	_, b, _ := dnWinnerWorld(t, "dnnow", "1", setLabel)
+	if d := cvDiscards(b); strings.Count(d, "\n") != 3 {
+		t.Fatalf("setup: B's discard list should name the package in three scopes: %q", d)
+	}
+	dest := dnSession(t, b)
+	m0 := dnMinute(0)
+	if got, want := dnNow(t, b, dest, "0\n"), fmt.Sprintf("com.a.x\tPhone A\t\t%d\nEND", m0); got != want {
+		t.Fatalf("GET-DISCARD-NOW 0: %q, want %q (one line however many scopes)", got, want)
+	}
+	if got := dnNow(t, b, dest, strconv.FormatInt(m0, 10)+"\n"); got != "NONE" {
+		t.Fatalf("GET-DISCARD-NOW at the latest minute: %q, want NONE", got)
+	}
+	for _, req := range []string{"0", "x\n", "-1\n"} {
+		if got := dnNow(t, b, dest, req); got != "ERR" {
+			t.Fatalf("GET-DISCARD-NOW %q: %q, want ERR", req, got)
+		}
+	}
+}
+
+// TestDiscardNoticeLosers: B and C both lose one package to A in one minute. The record holds both losses, and
+// GET-DISCARD-NOTICE lists both before the shown mark, so the mark never hides a loss the reply did not show.
+func TestDiscardNoticeLosers(t *testing.T) {
+	setLabel, _ := dnSetup(t)
+	setLabel("Seed Phone")
+	ps := cvWorld(t, "dnlosers", "1", 3, "com.a.x")
+	a, b, c := ps[0], ps[1], ps[2]
+	setLabel("Phone A")
+	a.change("com.a.x", "A", cvAllScopes...)
+	a.save("l1")
+	setLabel("Phone B")
+	b.change("com.a.x", "B", cvAllScopes...)
+	b.save("l2")
+	setLabel("Phone C")
+	c.change("com.a.x", "C", cvAllScopes...)
+	c.save("l3")
+	dest := dnSession(t, c)
+	m0 := dnMinute(0)
+	want := fmt.Sprintf("com.a.x\tPhone A\tPhone B\t%d\ncom.a.x\tPhone A\t\t%d\nEND", m0, m0)
+	if got := dnGet(t, c, dest); got != want {
+		t.Fatalf("C's GET-DISCARD-NOTICE with two losing phones: %q, want %q", got, want)
+	}
+	if got := dnShown(t, c, dest, strconv.FormatInt(m0, 10)+"\n"); got != "OK" {
+		t.Fatalf("DISCARD-NOTICE-SHOWN: %q, want OK", got)
+	}
+	if got := dnGet(t, c, dest); got != "NONE" {
+		t.Fatalf("after the mark: %q, want NONE", got)
+	}
+}
+
+// TestDiscardNoticeNowAll: a local list of 70 discarded packages answers all 70 at cursor 0. The stored record's
+// cap of 64 is not the local reply's: a capped reply would let the chooser's cursor pass six losses unseen.
+func TestDiscardNoticeNowAll(t *testing.T) {
+	setLabel, _ := dnSetup(t)
+	setLabel("Phone A")
+	p := cvWorld(t, "dnnowall", "1", 1, "com.a.x")[0]
+	dest := dnSession(t, p)
+	units, won := map[string]bool{}, map[string]string{}
+	for i := 1; i <= 70; i++ {
+		u := fmt.Sprintf("com.now.p%02d", i)
+		units[u], won[u] = true, "Phone B"
+	}
+	p.do(func() {
+		for _, sc := range cvAllScopes {
+			convergeAppendDiscards(p.name, p.pass, sc, units, won)
+		}
+	})
+	got := dnNow(t, p, dest, "0\n")
+	if n := strings.Count(got, "\n"); n != 70 || !strings.HasSuffix(got, "\nEND") {
+		t.Fatalf("GET-DISCARD-NOW 0 over 70 local packages in three scopes: %d lines, want 70 then END\n%s", n, got)
+	}
+	for i := 1; i <= 70; i++ {
+		if !strings.Contains(got, fmt.Sprintf("com.now.p%02d\tPhone B\t\t", i)) {
+			t.Fatalf("GET-DISCARD-NOW 0 omits package %d:\n%s", i, got)
+		}
+	}
+}
+
+func TestDiscardNoticeUnionRace(t *testing.T) {
+	setLabel, _ := dnSetup(t)
+	setLabel("Seed Phone")
+	ps := cvWorld(t, "dnunion", "1", 3, "com.a.x")
+	a, b, c := ps[0], ps[1], ps[2]
+	setLabel("Phone A")
+	a.change("com.a.x", "A", cvAllScopes...)
+	a.save("u1")
+	setLabel("Phone B")
+	b.change("com.a.x", "B", cvAllScopes...)
+	b.save("u2")
+	setLabel("Phone C")
+	c.change("com.a.x", "C", cvAllScopes...)
+	c.save("u3")
+	rec, _, _ := dnRecord(t, c)
+	if len(rec.E) != 2 || rec.E[0].L != "Phone B" || rec.E[1].L != "Phone C" {
+		t.Fatalf("two handsets' discards: the record holds %+v, want B's and C's", rec.E)
+	}
+
+	// A race: another handset moves the record between this write's read and its write.
+	moved := discardNoticeEntry{U: "com.r.one", W: "X", L: "Y", T: 5}
+	mine := discardNoticeEntry{U: "com.r.two", W: "X", L: "Z", T: 6}
+	discardNoticeBeforeWrite = func() {
+		discardNoticeBeforeWrite = nil
+		c.do(func() { writeDiscardNotice(c.base, c.name, c.pass, []discardNoticeEntry{moved}) })
+	}
+	var out string
+	c.do(func() {
+		out = captureStdout(t, func() { writeDiscardNotice(c.base, c.name, c.pass, []discardNoticeEntry{mine}) })
+	})
+	rec, _, _ = dnRecord(t, c)
+	have := map[string]bool{}
+	for _, e := range rec.E {
+		have[e.U] = true
+	}
+	if !have["com.r.one"] || !have["com.r.two"] || len(rec.E) != 4 {
+		t.Fatalf("after a race the record holds %+v, want both racers' entries and the two earlier ones\n%s", rec.E, out)
+	}
+	if !strings.Contains(out, "push: discard notice written n=1") {
+		t.Fatalf("the retry did not write: %q", out)
+	}
+
+	// A record that keeps moving: one retry, then the fixed line.
+	n := 0
+	discardNoticeBeforeWrite = func() {
+		n++
+		hook := discardNoticeBeforeWrite
+		discardNoticeBeforeWrite = nil
+		c.do(func() {
+			writeDiscardNotice(c.base, c.name, c.pass, []discardNoticeEntry{{U: "com.r.more", L: strconv.Itoa(n), T: 7}})
+		})
+		discardNoticeBeforeWrite = hook
+	}
+	c.do(func() {
+		out = captureStdout(t, func() {
+			writeDiscardNotice(c.base, c.name, c.pass, []discardNoticeEntry{{U: "com.r.lost", T: 8}})
+		})
+	})
+	discardNoticeBeforeWrite = nil
+	if !strings.Contains(out, "push: discard notice lost a race n=1") {
+		t.Fatalf("two refusals: %q, want the lost-a-race line", out)
+	}
+}
+
+func TestDiscardNoticeGate(t *testing.T) {
+	setLabel, _ := dnSetup(t)
+	_, b, _ := dnWinnerWorld(t, "dngate", "1", setLabel)
+	m := strconv.FormatInt(dnMinute(0), 10) + "\n"
+	check := func(what, dest string) {
+		t.Helper()
+		rec0, raw0, _ := dnRecord(t, b)
+		_ = rec0
+		if got := dnGet(t, b, dest); got != "NONE" {
+			t.Fatalf("%s: GET-DISCARD-NOTICE %q, want NONE", what, got)
+		}
+		if got := dnNow(t, b, dest, "0\n"); got != "NONE" {
+			t.Fatalf("%s: GET-DISCARD-NOW %q, want NONE", what, got)
+		}
+		if got := dnShown(t, b, dest, m); got != "NONE" {
+			t.Fatalf("%s: DISCARD-NOTICE-SHOWN %q, want NONE", what, got)
+		}
+		if _, ok := getRefBytes(b.base, dnRefWant(dnDK(t, b), "nowhere-discard-notice-shown-v1")); ok {
+			t.Fatalf("%s: a refused verb wrote the shown record", what)
+		}
+		if _, raw1, _ := dnRecord(t, b); raw1 != raw0 {
+			t.Fatalf("%s: a refused verb wrote the record", what)
+		}
+	}
+	check("no session", t.TempDir())
+	dest := dnSession(t, b)
+	sessionPeerUID = func(net.Conn) int { return 11*100000 + 10123 }
+	check("another user", dest)
+	sessionPeerUID = func(net.Conn) int { return 10*100000 + 10123 }
+	lp := filepath.Join(dest, ".localsession")
+	if err := os.WriteFile(lp, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	check("offline", dest)
+	os.Remove(lp)
+	if got := dnGet(t, b, dest); !strings.HasSuffix(got, "END") {
+		t.Fatalf("the session's own user: %q, want the notice", got)
+	}
+	// The dispatch arms, with no session.
+	for _, req := range []string{"GET-DISCARD-NOTICE\n", "GET-DISCARD-NOW\n0\n", "DISCARD-NOTICE-SHOWN\n60\n"} {
+		if got := driveLogin(t, t.TempDir(), req); got != "NONE" {
+			t.Fatalf("handleLogin %q with no session: %q, want NONE", req, got)
+		}
+	}
+}
+
+func TestDiscardNoticeDeleted(t *testing.T) {
+	setLabel, _ := dnSetup(t)
+	setLabel("Phone A")
+	ps := cvWorld(t, "dndeleted", "1", 1, "com.a.x")
+	p := ps[0]
+	var v *vault
+	p.do(func() { _, v, _ = readVaultHead(p.base, p.name, p.pass) })
+	if v == nil || v.RecoveryRef == "" {
+		t.Fatal("setup: the vault names no recovery entry point")
+	}
+	putRef(p.base, v.RecoveryRef, "") // the tombstone a delete leaves
+	var out string
+	p.do(func() {
+		out = captureStdout(t, func() {
+			writeDiscardNotice(p.base, p.name, p.pass, []discardNoticeEntry{{U: "com.a.x", W: "X", L: "Phone A", T: 9}})
+		})
+	})
+	if _, _, ok := dnRecord(t, p); ok {
+		t.Fatal("a tombstoned recovery entry point: the record was written")
+	}
+	if !strings.Contains(out, "push: discard notice not written (deleted)") {
+		t.Fatalf("want the deleted line: %q", out)
+	}
+}
+
+func TestDiscardNoticeCap(t *testing.T) {
+	setLabel, _ := dnSetup(t)
+	setLabel("Phone A")
+	ps := cvWorld(t, "dncap", "1", 1, "com.a.x")
+	p := ps[0]
+	var add []discardNoticeEntry
+	for i := 1; i <= 70; i++ {
+		add = append(add, discardNoticeEntry{U: fmt.Sprintf("com.cap.p%02d", i), W: "X", L: "Phone A", T: int64(i)})
+	}
+	p.do(func() { writeDiscardNotice(p.base, p.name, p.pass, add) })
+	rec, _, _ := dnRecord(t, p)
+	if len(rec.E) != 64 || rec.E[0].T != 7 || rec.E[63].T != 70 {
+		t.Fatalf("70 entries: the record keeps %d, from %d to %d; want the newest 64 (7..70)", len(rec.E), rec.E[0].T, rec.E[len(rec.E)-1].T)
+	}
+}
+
+func TestDiscardNoticeNoNames(t *testing.T) {
+	setLabel, _ := dnSetup(t)
+	_, _, log := dnWinnerWorld(t, "dnnonames", "1", setLabel)
+	if !strings.Contains(log, "push: discard notice written n=1") {
+		t.Fatalf("setup: no record was written:\n%s", log)
+	}
+	for _, ln := range strings.Split(log, "\n") {
+		if !strings.Contains(ln, "discard") {
+			continue
+		}
+		for _, bad := range []string{"com.a.x", "Phone A", "Phone B", "dnnonames"} {
+			if strings.Contains(ln, bad) {
+				t.Fatalf("a log line names %q: %q", bad, ln)
+			}
+		}
+	}
+}

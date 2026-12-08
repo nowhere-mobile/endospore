@@ -465,7 +465,7 @@ func TestRoundTagOffReader(t *testing.T) {
 	}
 }
 
-// rtOldManifest is chunkManifest as it stood before this slice: no Rnd.
+// rtOldManifest is chunkManifest as it stood before this slice: no Rnd (and no PkgBy, NWP-20261211-02's field).
 type rtOldManifest struct {
 	Version  int                     `json:"v"`
 	Chunks   []string                `json:"chunks"`
@@ -498,7 +498,7 @@ func TestRoundTagOldReader(t *testing.T) {
 		if err := json.Unmarshal(raw, &old); err != nil {
 			t.Fatalf("scope %s: the old shape does not decode a tagged manifest: %v", convergeScopeWord(sc), err)
 		}
-		m.Rnd = nil
+		m.Rnd, m.PkgBy = nil, nil // NWP-20261211-02's pby is also a field the old shape lacks
 		jo, _ := json.Marshal(old)
 		jn, _ := json.Marshal(m)
 		if !bytes.Equal(jo, jn) {

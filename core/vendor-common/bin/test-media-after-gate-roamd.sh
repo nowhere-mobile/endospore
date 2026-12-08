@@ -35,7 +35,8 @@ PASS=0; FAIL=0
 ok(){ PASS=$((PASS+1)); printf '  ok    %s\n' "$1"; }
 no(){ FAIL=$((FAIL+1)); printf '  FAIL  %s\n' "$1"; }
 
-RESTORE='          NOWHERE_DOWNLOAD_WORKERS="$_inshare" NOWHERE_PHASE=media NOWHERE_SE_SECRET="$(pwv "$_se_v")" NOWHERE_FIDO2_HMAC="$(pwv "$_fh_v")" "$AGENT" restore s3 "${name}#media"'
+# NWP-20261218-06: the profile argument is staged through pw, so the name never sits in argv.
+RESTORE='          NOWHERE_DOWNLOAD_WORKERS="$_inshare" NOWHERE_PHASE=media NOWHERE_SE_SECRET="$(pwv "$_se_v")" NOWHERE_FIDO2_HMAC="$(pwv "$_fh_v")" "$AGENT" restore s3 "$(pw "${name}#media")"'
 SKIP='      _mdrc=skip'
 BLOCK='      if [ "$_mdrc" = 0 ] && [ ! -e "$_inlanes/stop" ]; then'
 # NWP-20261210-03: the #media segment is lane M's, a background group, and its restore takes the lane's share of the
@@ -85,7 +86,7 @@ done
 if [ "$x2" = 0 ]; then say 0 "X2: each export gives 1 unset, 1 empty, 1 for 1, 0 for 0, and exports it"
 else say 1 "X2:$why"; fi
 # T1-T3: the lines around the #media restore in in_lanes_early (comments dropped).
-r=$(grep -nF -- '          NOWHERE_DOWNLOAD_WORKERS="$_inshare" NOWHERE_PHASE=media NOWHERE_SE_SECRET="$(pwv "$_se_v")" NOWHERE_FIDO2_HMAC="$(pwv "$_fh_v")" "$AGENT" restore s3 "${name}#media"' "$d/arm" | sed 's/:.*//')
+r=$(grep -nF -- '          NOWHERE_DOWNLOAD_WORKERS="$_inshare" NOWHERE_PHASE=media NOWHERE_SE_SECRET="$(pwv "$_se_v")" NOWHERE_FIDO2_HMAC="$(pwv "$_fh_v")" "$AGENT" restore s3 "$(pw "${name}#media")"' "$d/arm" | sed 's/:.*//')
 case "$r" in ''|*[!0-9]*) r=0 ;; esac
 before=$(sed -n "$((r-1))p" "$d/arm"); wt=$(sed -n "$((r+4))p" "$d/arm"); after=$(sed -n "$((r+5))p" "$d/arm")
 tprog=$(sed -n "$((r+8))p" "$d/arm"); next=$(sed -n "$((r+9))p" "$d/arm")
@@ -114,6 +115,7 @@ pwv(){ [ -z "$1" ] || pw "$1"; }
 : > "$CALLS"
 _ms(){ echo 1000; }
 _tlog(){ echo "tlog $1 $2" >> "$CALLS"; }
+_pc(){ _PC=""; }
 agentstub(){ echo "agent $1" >> "$CALLS"; return "$RC"; }
 pw(){ echo pw; }
 restore_media_tail(){ echo "tail" >> "$CALLS"; _tt=999; }

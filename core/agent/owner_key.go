@@ -667,6 +667,8 @@ func refusedStoreConfigCaller(conn net.Conn, name string) bool {
 // gate's prepared SSAID seed.
 // RERUN-REAP (NWP-20261125-15) is one: only the gate re-runs a teardown, and a roamed caller could queue the removal of
 // another user.
+// GET-WIFI-OWNER and PUT-WIFI-OWNER (NWP-20261220-15) are two: the owner network list is user 0's (wifi-retention-spec
+// §2.4, "Both user-0-only"); a roamed caller could read which networks the owner keeps or replace the list.
 func gateOnlyCmd(name string) bool {
 	switch name {
 	case "CLEAN-STORAGE", "BOOT-SWEEP", "SET-DEVICE-LABEL", "BT-WIPE", "RERUN-REAP", "ACK-REAP", "DROP-SSAID", "CLEAR-COLDLOCK", "CLAIM-COLDLOCK", "GET-GATE-ALARM",
@@ -681,6 +683,8 @@ func gateOnlyCmd(name string) bool {
 	case "SIGNIN-HOME":
 		return true
 	case "SSAID-PREP": // its own case: test-gate-only-verbs.sh pins the SEED-SSAID line byte for byte
+		return true
+	case "GET-WIFI-OWNER", "PUT-WIFI-OWNER": // NWP-20261220-15, wifi-retention-spec §2.4: its own case, the SSAID-PREP reason
 		return true
 	}
 	return false

@@ -3,6 +3,8 @@
 # Both pushProfile tombstone exits write a notice at hex(HMAC(dk, "nowhere-skip-notice-v1")), sealed under the DK,
 # only when the restored vault's recovery entry point still resolves or it names none (h53 #2, 2026-11-02).
 # Backlog row "`pushProfile`'s tombstone skips report "Saved" and the next login tells nobody (#119)".
+# NWP-20261225-15: the notice names the last save that reached the store (the receipt vault's LastSeal, h48 #5), never
+# a skip's own time, and a vault with no save time gets no notice: M7 and M8.
 # --mutate applies each mutant to a pristine copy of its file (every copy restored on exit) and requires a real
 # `--- FAIL`: a mutant that does not apply, or does not compile, is a failure, never a conviction.
 set -uo pipefail
@@ -50,4 +52,8 @@ mutate "M5 the DK opened from the scope's own receipt" skip_notice.go \
   'head := restoreReceiptHead(profileRefV2(bare, pass))' 'head := restoreReceiptHead(profileRefV2(profile, pass))'
 mutate "M6 cap mode: no no-login session before the notice flush" skip_notice.go \
   $'\t\t\t\tcapSetSessionAttr(bare, pass, nil, true) // a no-login session: the free arm, no fold, no spend\n' $'\t\t\t\t_ = bare\n'
+mutate "M7 the notice time from the skip's own clock again" skip_notice.go \
+  'Time: v.LastSeal / 60 * 60})' 'Time: skipNoticeNow().Unix() / 60 * 60})'
+mutate "M8 the no-save-time guard removed (a notice with time 0 is written)" skip_notice.go \
+  'if v.LastSeal == 0 { // no save time' 'if false && v.LastSeal == 0 { // no save time'
 [ "$FAILS" -eq 0 ] && echo "== all mutations convicted" || { echo "== $FAILS mutation(s) not convicted"; exit 1; }

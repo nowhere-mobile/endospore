@@ -91,8 +91,11 @@ suite() {
   db=$(body "$pa" 'private void doDeleteSnapshot(')
   case "$db" in *'DELETE-SNAPSHOT\n'*) ;; *) echo "  PIN   (a) the request is not built in doDeleteSnapshot" >&2; return 1 ;; esac
   case "$db" in *'startsWith("OK")'*) echo "  PIN   (b) doDeleteSnapshot branches on OK" >&2; return 1 ;; esac
-  printf '%s\n' "$db" | perl -0ne 'exit(/runOnUiThread\(\(\) -> \{\s*android\.widget\.Toast\.makeText\(this, SnapshotCopy\.deleteReply\(r\)[^\n]*\n\s*showSnapshots\(\);/ ? 0 : 1)' \
-    || { echo "  PIN   (b) doDeleteSnapshot does not refresh the list after the toast on every reply" >&2; return 1; }
+  # NWP-20261225-17 (docs/product-decisions.md 2026-12-03): no toast. A delete the redrawn list shows has no notice; a
+  # gone version, a throwaway or no session is a ROUTINE sheet; a failure or no answer a WARNING sheet; then the list
+  # is refreshed on every reply.
+  printf '%s\n' "$db" | perl -0ne 'exit(/runOnUiThread\(\(\) -> \{\s*(?:\/\/[^\n]*\n\s*)*final String df = r\.split\("\\\\s\+", 2\)\[0\];\s*if \(df\.equals\("NOSNAP"\) \|\| df\.equals\("LOCAL"\) \|\| df\.equals\("NONE"\)\)\s*noticeSheet\(PopupSheet\.Tone\.ROUTINE, SnapshotCopy\.deleteReply\(r\)\);\s*else if \(!df\.equals\("OK"\)\) noticeSheet\(PopupSheet\.Tone\.WARNING, SnapshotCopy\.deleteReply\(r\)\);\s*showSnapshots\(\);/ ? 0 : 1)' \
+    || { echo "  PIN   (b) doDeleteSnapshot does not refresh the list after the notice on every reply" >&2; return 1; }
   cdb=$(body "$pa" 'private void confirmDeleteSnapshot(')
   case "$cdb" in *'HistorySheets.delete(label)'*) ;; *) echo "  PIN   (c) the sheet is not HistorySheets.delete(label)" >&2; return 1 ;; esac
   case "$cdb" in *'doDeleteSnapshot(version)'*) ;; *) echo "  PIN   (c) Delete does not call doDeleteSnapshot" >&2; return 1 ;; esac
@@ -109,8 +112,14 @@ suite() {
   case "$rb" in *'ROLLBACK\n'*) ;; *) echo "  PIN   (e) doRollback not found, or it no longer sends ROLLBACK" >&2; return 1 ;; esac
   n=$(grep -o 'SnapshotCopy\.rolledBack(r)' <<<"$rb" | wc -l)
   [ "$n" -eq 2 ] || { echo "  PIN   (e) doRollback calls SnapshotCopy.rolledBack(r) $n times, want 2" >&2; return 1; }
+  # NWP-20261225-17: doRollback shows a failed reply's SnapshotCopy.rollbackReply(r) in a sheet whose tone is
+  # rollbackTone(r) (docs/product-decisions.md 2026-12-03; the kinds are pinned by test-notice-sheets-java.sh).
   n=$(grep -o 'SnapshotCopy\.rollbackReply(r)' <<<"$rb" | wc -l)
   [ "$n" -eq 1 ] || { echo "  PIN   (e) doRollback calls SnapshotCopy.rollbackReply(r) $n times, want 1" >&2; return 1; }
+  nb=$(body "$pa" 'private static PopupSheet.Tone rollbackTone(')
+  [ -n "$nb" ] || { echo "  PIN   (e) rollbackTone not found" >&2; return 1; }
+  n=$(grep -o -e '"BUSY"' -e 'startsWith(' -e 'rollbackReply' <<<"$nb" | wc -l)
+  [ "$n" -eq 0 ] || { echo "  PIN   (e) rollbackTone holds $n reply literal(s) or words of its own" >&2; return 1; }
   n=$(grep -o -e '"LOCAL"' -e '"BUSY"' -e '"NOSNAP"' -e 'startsWith("OK")' <<<"$rb" | wc -l)
   [ "$n" -eq 0 ] || { echo "  PIN   (e) doRollback holds $n reply literal(s) of its own" >&2; return 1; }
   codes=$(rollback_codes "$go")

@@ -5,6 +5,7 @@ import com.nowhere.relay.ring.RingRace.Signal;
 import com.nowhere.relay.ring.RingRace.State;
 import com.nowhere.relay.ring.RingRace.Step;
 import com.nowhere.relay.ring.RingText;
+import com.nowhere.relay.ring.InCallText;
 
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
@@ -12,7 +13,8 @@ import java.util.Arrays;
 
 /**
  * NWP-20261217-13: RingRace (phone B's ring state, docs/call-relay.md 5.1, 8.4) and RingText (the ring screen's words,
- * 6.5), compiled unchanged from core/relay/app/src. Each assertion prints its name; a failing one prints
+ * 6.5), and since NWP-20261221-03 RingRace.remoteEnd and InCallText (the in-call screen's words, 5.4), compiled
+ * unchanged from core/relay/app/src. Each assertion prints its name; a failing one prints
  * "FAIL <name>: ..." and the run exits 1.
  */
 public final class RingRaceCases {
@@ -206,6 +208,50 @@ public final class RingRaceCases {
                     + RingText.notificationBody("+15551230000", "Work") + RingText.TITLE;
             if (all.contains(sentinel)) { ok = false; why.append("sentinel in text"); }
             check("NoIdentifierText", ok, why.toString());
+        }
+        // RemoteEnd: phone A says the active call ended -> ENDED, DISCONNECT, nothing sent back, REMOTE (5.4).
+        {
+            RingRace r = new RingRace(new FakeClock());
+            r.ring("c1"); r.localAccept("c1"); r.won("c1");
+            Step other = r.remoteEnd("c2");
+            Step e = r.remoteEnd("c1");
+            Step again = r.remoteEnd("c1");
+            check("RemoteEnd", is(other, State.ACTIVE, Action.NONE, Signal.NONE, Cause.NONE)
+                    && is(e, State.ENDED, Action.DISCONNECT, Signal.NONE, Cause.REMOTE)
+                    && again.action == Action.NONE && again.signal == Signal.NONE
+                    && r.stateOf("c1") == State.ENDED && !r.busy(), other + " " + e + " " + again);
+            check("RemoteEnd.noSignal", e.signal == Signal.NONE, e.toString());
+            RingRace r2 = new RingRace(new FakeClock());
+            r2.ring("c1");
+            Step ringing = r2.remoteEnd("c1");
+            boolean ringOk = ringing.action == Action.NONE && ringing.signal == Signal.NONE && r2.stateOf("c1") == State.RINGING;
+            r2.localAccept("c1");
+            Step sent = r2.remoteEnd("c1");
+            boolean sentOk = sent.action == Action.NONE && sent.signal == Signal.NONE && r2.stateOf("c1") == State.ACCEPT_SENT;
+            check("RemoteEnd.onlyActive", ringOk && sentOk, ringing + " " + sent);
+            RingRace r3 = new RingRace(new FakeClock());
+            Step idle = r3.remoteEnd("c9");
+            r3.ring("c3"); r3.localAccept("c3"); r3.won("c3"); r3.localHangup("c3");
+            Step ended = r3.remoteEnd("c3");
+            check("RemoteEnd.ended", idle.action == Action.NONE && ended.action == Action.NONE
+                    && ended.signal == Signal.NONE && r3.stateOf("c3") == State.ENDED, idle + " " + ended);
+        }
+        // InCallTimer: the gate's mm:ss, zero-padded; the minutes run past 59.
+        {
+            check("InCallTimer", InCallText.timer(0).equals("00:00") && InCallText.timer(65).equals("01:05")
+                    && InCallText.timer(3661).equals("61:01") && InCallText.timer(9).equals("00:09"),
+                    InCallText.timer(0) + " " + InCallText.timer(65) + " " + InCallText.timer(3661) + " " + InCallText.timer(9));
+        }
+        // InCallControls: Mute and Keypad act only with a PhoneBCall; the 12-key pad; the words.
+        {
+            check("InCallControls", !InCallText.controlsLive(false) && InCallText.controlsLive(true),
+                    InCallText.controlsLive(false) + " " + InCallText.controlsLive(true));
+            check("InCallKeys", InCallText.KEYS.equals("123456789*0#") && InCallText.KEYS.length() == 12, InCallText.KEYS);
+            check("InCallWords", InCallText.muteLabel(false).equals("Mute") && InCallText.muteLabel(true).equals("Unmute")
+                    && InCallText.keypadLabel(false).equals("Keypad") && InCallText.keypadLabel(true).equals("Hide keypad")
+                    && InCallText.HANG_UP.equals("Hang up"),
+                    InCallText.muteLabel(false) + "/" + InCallText.muteLabel(true) + "/" + InCallText.keypadLabel(false)
+                            + "/" + InCallText.keypadLabel(true) + "/" + InCallText.HANG_UP);
         }
         System.out.println("cases: " + passed + " passed, " + failed + " failed");
         System.exit(failed == 0 ? 0 : 1);

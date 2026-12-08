@@ -24,7 +24,7 @@ final class SettingsRows {
         return local(sessionType) && !offline;
     }
 
-    /** Security: "Passphrase, key and PIN". Its three rows are each !local, so the page is shown when they are. */
+    /** Security: "Passphrase, key and PIN". Its rows are each !local, so the page is shown when they are. */
     static boolean passKeyPin(String sessionType, boolean offline, boolean hasName) {
         return !local(sessionType);
     }
@@ -36,6 +36,12 @@ final class SettingsRows {
 
     /** "Use a security key" (#81). */
     static boolean securityKey(String sessionType, boolean offline, boolean hasName) {
+        return !local(sessionType);
+    }
+
+    /** "Portable app keys" (NWP-20261223-12, docs/portable-keys.md §7.7 slice 3): securityKey's rule. A throwaway holds
+     *  no stored profile, so it has no keys to carry. */
+    static boolean portableKeys(String sessionType, boolean offline, boolean hasName) {
         return !local(sessionType);
     }
 

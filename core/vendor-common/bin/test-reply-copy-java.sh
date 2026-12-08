@@ -61,7 +61,7 @@ suite() {
   local body; body=$(perl -0ne 'print $1 if /(refreshBkRow = \(\) -> new Thread.*?\}\)\.start\(\);)/s' "$ch")
   case "$body" in *"int sec = 120"*|*prettyInterval*) echo "  PIN   refreshBkRow still renders a default cadence" >&2; return 1 ;; esac
   pin "$ch" "the picker does not read cadenceSaved(SET-SYNC-INTERVAL's reply) and say so when unsaved" \
-    'ReplyCopy\.cadenceSaved\(daemonCmd\("SET-SYNC-INTERVAL\\n" \+ secs\[w\]\)\);.*?if \(!saved\) android\.widget\.Toast' || return 1
+    'ReplyCopy\.cadenceSaved\(daemonCmd\("SET-SYNC-INTERVAL\\n" \+ secs\[w\]\)\);\s*runOnUiThread\(\(\) -> \{\s*if \(!saved\) noticeSheet\(PopupSheet\.Tone\.WARNING, "Not changed — the phone didn.t save it"\);\s*onChanged\.run\(\);' || return 1
   pin "$ch" "showStrength has no muted third state" \
     'private void showStrength\(ReplyCopy\.State state, String text\).*?ReplyCopy\.State\.UNKNOWN \? MUTED' || return 1
   # NWP-20261021-07: the four device-setting controls. Each read decides through flagOf (or OrNull), each SET's reply
@@ -83,9 +83,9 @@ suite() {
   pin "$ch" "the install-time row does not tell no reply from no preference (roundTripLinesOrNull)" \
     'DaemonSocket\.roundTripLinesOrNull\("GET-OTA-TIME\\n", 8000\);\s*runOnUiThread\(\(\) -> timeRow\.setText\(ls == null\s*\? "Install time couldn.t be read right now  ·  tap to set"\s*: ls\.isEmpty\(\)\s*\? "Install time:  Any time' || return 1
   pin "$ch" "the time dialog does not read SET-OTA-TIME's reply (set)" \
-    'ReplyCopy\.settingSaved\(daemonCmd\("SET-OTA-TIME\\n" \+ hhmm\)\);\s*if \(saved\) OtaTimeReceiver\.arm\(getApplicationContext\(\), hhmm\);\s*runOnUiThread\(\(\) -> \{\s*if \(!saved\) android\.widget\.Toast\.makeText\(this,\s*"Couldn.t save that change — try again\."[^\n]*\n\s*onChanged\.run\(\);' || return 1
+    'ReplyCopy\.settingSaved\(daemonCmd\("SET-OTA-TIME\\n" \+ hhmm\)\);\s*if \(saved\) OtaTimeReceiver\.arm\(getApplicationContext\(\), hhmm\);\s*runOnUiThread\(\(\) -> \{\s*if \(!saved\) noticeSheet\(PopupSheet\.Tone\.WARNING, "Couldn.t save that change — try again\."\);\s*onChanged\.run\(\);' || return 1
   pin "$ch" "the time dialog does not read SET-OTA-TIME's reply (any time)" \
-    'ReplyCopy\.settingSaved\(daemonCmd\("SET-OTA-TIME\\n"\)\);\s*if \(saved\) OtaTimeReceiver\.cancel\(getApplicationContext\(\)\);\s*runOnUiThread\(\(\) -> \{\s*if \(!saved\) android\.widget\.Toast\.makeText\(this,\s*"Couldn.t save that change — try again\."[^\n]*\n\s*onChanged\.run\(\);' || return 1
+    'ReplyCopy\.settingSaved\(daemonCmd\("SET-OTA-TIME\\n"\)\);\s*if \(saved\) OtaTimeReceiver\.cancel\(getApplicationContext\(\)\);\s*runOnUiThread\(\(\) -> \{\s*if \(!saved\) noticeSheet\(PopupSheet\.Tone\.WARNING, "Couldn.t save that change — try again\."\);\s*onChanged\.run\(\);' || return 1
   pin "$ch" "the caller's-number switch does not read GET-NOTICE-NUMBER through flagOf and stay disabled on null" \
     'final Boolean on = ReplyCopy\.flagOf\(daemonCmd\("GET-NOTICE-NUMBER"\)\);\s*runOnUiThread\(\(\) -> \{\s*if \(on == null\) \{[^\n]*\n\s*numSw\.setEnabled\(false\);\s*numMsg\.setVisibility\(View\.VISIBLE\);' || return 1
   pin "$ch" "a failed SET-NOTICE-NUMBER does not revert with the listener detached, then say so" \

@@ -58,7 +58,10 @@ public final class CreateColdLockCases {
             + "        genLink.setVisibility(createMode ? View.VISIBLE : View.GONE);       // #79\n"
             + "        playAtCreateSw.setVisibility(PlayAtCreate.offered(gateGosStore, createMode) ? View.VISIBLE : View.GONE); // NWP-20261124-09\n"
             + "        playAtCreateSw.setChecked(false);                                   // NWP-20261124-09: off by default, every time\n"
+            + "        createAgreeText.setVisibility(OsAgreement.createAckShown(createAckReply, createMode) ? View.VISIBLE : View.GONE); // NWP-20261221-02\n"
+            + "        createAgreeBox.setVisibility(OsAgreement.createAckShown(createAckReply, createMode) ? View.VISIBLE : View.GONE); // NWP-20261221-02\n"
             + "        createAckBox.setVisibility(OsAgreement.createAckShown(createAckReply, createMode) ? View.VISIBLE : View.GONE); // NWP-20261202-23\n"
+            + "        createAgreeBox.setChecked(false); // NWP-20261221-02: unticked every time\n"
             + "        createAckBox.setChecked(false); // NWP-20261202-23: unticked every time\n"
             + "        if (createMode) readCreateAckGate(); // NWP-20261202-23: re-read at every entry\n"
             + "        passStrength.setVisibility(View.GONE);                              // #79: reappears once they type\n"
@@ -165,7 +168,7 @@ public final class CreateColdLockCases {
         check("wiring: roamLogin found, and where it ends", login > 0 && end > login, login + " " + end);
         if (login > 0 && end > login) {
             String body = src.substring(login, end);
-            int probe = once(body, "coldLock0 = cl0;");
+            int probe = once(body, "String coldLock0 = tp.coldLock;");
             int refuse = once(body, "if (isCreate && createRefusedForColdLock(coldLock0)) {");
             int shown = once(body, "hideRestore();\n                showCreateOverColdLock(coldLock0);\n                return;\n            }");
             int net = once(body, "final boolean offline = !hasInternetWithGrace(8000);");
@@ -180,6 +183,43 @@ public final class CreateColdLockCases {
             check("wiring: the refusal re-enables the form, shows the dialog and returns, inside its if, before the "
                     + "network wait",
                     refuse > 0 && shown > refuse && net > shown, refuse + " " + shown + " " + net);
+            // NWP-20261225-20: the tap's probes are one TapProbes.run, and a silent daemon ends the tap with
+            // NO_ANSWER before the create refusal, showRestoring, the network wait and any use of the credential.
+            int tapRun = once(body, "final TapProbes.Result tp = TapProbes.run((req, capMs) -> {");
+            String silentBranch = "if (tp.silent) {\n                hideRestore();\n"
+                    + "                showMsg(TapProbes.NO_ANSWER);\n                return;\n            }";
+            int silent = body.indexOf(silentBranch);
+            int restoring = once(body, "showRestoring(name); // swap the gate");
+            int roamUser = once(body, "int uid = createRoamUser(name, pw);");
+            int credit = once(body, "if (parkedCreditProbeDue(isCreate, supersedeColdUid, supersedeLossAcceptedUid)) {");
+            int thread = body.indexOf("new Thread(() -> {");
+            check("wiring: roamLogin calls TapProbes.run once", tapRun > 0 && count(body, "TapProbes.run(") == 1,
+                    tapRun + " " + count(body, "TapProbes.run("));
+            check("wiring: a silent tap re-enables the form, says NO_ANSWER and returns, right after TapProbes.run",
+                    tapRun > 0 && silent > tapRun && body.indexOf(silentBranch, silent + 1) < 0
+                            && body.indexOf("TapProbes.NO_ANSWER") == body.lastIndexOf("TapProbes.NO_ANSWER"),
+                    tapRun + " " + silent);
+            check("wiring: the silent branch comes before the create refusal, showRestoring and the network wait",
+                    silent > 0 && refuse > silent && restoring > silent && net > silent,
+                    silent + " " + refuse + " " + restoring + " " + net);
+            check("wiring: the silent branch comes before CREATE, the sign-in's user and GET-PARKED-CREDIT",
+                    silent > 0 && create > silent && roamUser > silent && credit > silent,
+                    silent + " " + create + " " + roamUser + " " + credit);
+            check("wiring: no credential is used before the silent branch",
+                    thread > 0 && silent > thread
+                            && !java.util.regex.Pattern.compile("\\bpw\\b").matcher(body.substring(thread, silent)).find(),
+                    thread + " " + silent);
+            // This pin is about sendDaemon and otaStatusAndProg: the Sender's literal DaemonSocket.roundTrip calls are
+            // TapProbes' transport. The parked-credit path's later GET-COLDLOCK re-ask is outside the scanned part.
+            String probePart = credit > 0 ? body.substring(0, credit) : body;
+            check("wiring: the probe part sends no GET-COLDLOCK or GET-COLDLOCK-PENDING through sendDaemon and calls "
+                    + "no otaStatusAndProg()",
+                    credit > 0 && !probePart.contains("sendDaemon(\"GET-COLDLOCK") && !probePart.contains("otaStatusAndProg("),
+                    "found");
+            check("wiring: the update hold reads tp.otaState", once(body, "if (signInHeldForUpdate(tp.otaState)) {") > 0,
+                    "missing");
+            check("wiring: the pending uid comes from tp.pendingReply",
+                    once(body, "pendingColdUid = parsePendingColdLock(tp.pendingReply);") > tapRun, "missing");
             check("wiring: ERR-COLDLOCK is handled after the CREATE and before the blank failure, re-enables the form "
                     + "and returns",
                     create > 0 && errc > create && errShown > errc && blank > errShown,
@@ -224,6 +264,12 @@ public final class CreateColdLockCases {
             }
         }
         check("pinned: " + name, false, "no line differs, yet the text does not match");
+    }
+
+    static int count(String s, String key) {
+        int n = 0;
+        for (int i = s.indexOf(key); i >= 0; i = s.indexOf(key, i + 1)) n++;
+        return n;
     }
 
     /** Where key occurs in s, or -1 (reported) unless it occurs exactly once. */

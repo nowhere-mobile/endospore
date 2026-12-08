@@ -44,6 +44,7 @@ func (c *cstSignOut) calls() []string {
 // recorder for the sign-out.
 func cstSetup(t *testing.T, profile string) (string, *clwRecorder, *clwHold, *cstSignOut) {
 	t.Helper()
+	t.Setenv("NOWHERE_STATE", t.TempDir()) // NWP-20261225-09: the cold-lock publish counter lives under it
 	dest, rec, hold := clwSetup(t)
 	rearmClear(t)
 	if err := markRoamSession(dest, profile, "pw", "10", ""); err != nil {
@@ -193,6 +194,15 @@ func cstNotCommitted(t *testing.T, dest string, roam []byte) {
 	}
 }
 
+// cstFenceMoved checks the cold-lock publish counter (NWP-20261225-09): a committed lock moves it exactly once, a lock
+// that did not commit leaves it as it was.
+func cstFenceMoved(t *testing.T, want int64) {
+	t.Helper()
+	if got := coldLockSeq(); got != want {
+		t.Errorf("cold-lock publish counter = %d, want %d: the point of no return moves it once, only when the lock commits", got, want)
+	}
+}
+
 func cstOps(t *testing.T, rec *clwRecorder, want string) {
 	t.Helper()
 	if got := strings.Join(rec.ops(), " "); got != want {
@@ -215,6 +225,7 @@ func TestColdLockStageFailureStoredSessionSignsOut(t *testing.T) {
 	}
 	cstSignedOut(t, so, dest)
 	cstNotCommitted(t, dest, roam)
+	cstFenceMoved(t, 0)
 	if got := nextReapAction(); got != "REARM 10" {
 		t.Errorf("nextReapAction = %q, want REARM 10", got)
 	}
@@ -321,6 +332,7 @@ func TestColdLockStageFailureFido2UnwindFailsCommitsInPlace(t *testing.T) {
 		t.Error(".roamsession survived a committed lock")
 	}
 	cstNoSignOut(t, so)
+	cstFenceMoved(t, 1)
 }
 
 // S5. A clean lock commits exactly main's seven-line marker, through the stage.
@@ -342,6 +354,7 @@ func TestColdLockStageCleanLockWritesTheSevenLineMarker(t *testing.T) {
 	}
 	cstOps(t, rec, "armcred btpark")
 	cstNoSignOut(t, so)
+	cstFenceMoved(t, 1)
 }
 
 // S6. The marker is staged above THE WAIT, and Check B's revoke (user present) removes it.
@@ -359,6 +372,7 @@ func TestColdLockStageCheckBRevokeRemovesTheStage(t *testing.T) {
 	hold.give()
 	rearmIdle(t)
 	cstNotCommitted(t, dest, roam)
+	cstFenceMoved(t, 0)
 	cstOps(t, rec, "armcred")
 	if n := len(laneRW.slot); n != 0 {
 		t.Errorf("the RW slot is still held (%d) after the revoke", n)
@@ -398,6 +412,7 @@ func TestColdLockStageCommitFailureSignsOutAndReleasesTheSlot(t *testing.T) {
 		t.Errorf("the commit rename ran %d time(s), want 1", n)
 	}
 	cstNotCommitted(t, dest, roam)
+	cstFenceMoved(t, 0)
 	cstOps(t, rec, "armcred")
 	if n := rec.stopCount(); n != 0 {
 		t.Errorf("mediad was stopped %d time(s)", n)
@@ -482,6 +497,7 @@ func TestColdLockStageCommitFailureFido2UnwindFailsRetakesTheSlot(t *testing.T) 
 		t.Errorf("the RW slot is still held (%d) after the lock", n)
 	}
 	cstNoSignOut(t, so)
+	cstFenceMoved(t, 1)
 }
 
 // cstNoKeep records coldLockSignOutNoKeep (#7, NWP-20261125-07): each call, and the bar and the RW slot it met.
@@ -631,6 +647,7 @@ func TestColdLockStageFailureFido2InPlaceWriteCommits(t *testing.T) {
 		t.Error(".roamsession survived a committed lock")
 	}
 	cstNoSignOut(t, so)
+	cstFenceMoved(t, 1)
 	if dests, _, _ := nk.calls(); len(dests) != 0 {
 		t.Errorf("coldLockSignOutNoKeep ran %d time(s) after an in-place write that landed", len(dests))
 	}
@@ -650,6 +667,7 @@ func TestColdLockStageFailureFido2InPlaceWriteFailsSignsOutNoKeep(t *testing.T) 
 	cstSignedOutNoKeep(t, nk, dest)
 	rearmIdle(t)
 	cstEndedNoKeep(t, dest, roam, rec, so, w)
+	cstFenceMoved(t, 0)
 }
 
 // S9b. As S4b, through the failed commit rename: the slot is taken again for the in-place write, which fails, so it
@@ -666,6 +684,7 @@ func TestColdLockStageCommitFailureFido2InPlaceWriteFailsSignsOutNoKeep(t *testi
 	cstSignedOutNoKeep(t, nk, dest)
 	rearmIdle(t)
 	cstEndedNoKeep(t, dest, roam, rec, so, w)
+	cstFenceMoved(t, 0)
 }
 
 // S10. The no-keep hand-off clears this lock's sign-out bar, in a coldLockMu hold, before it starts the sign-out
@@ -708,4 +727,41 @@ func TestColdLockStageNoKeepClearsTheBarSource(t *testing.T) {
 	}
 	t.Error(`the no-keep hand-off's coldLockMu hold does not clear coldLockSignOutBar before goSafe("coldlock-nokeep-signout" ` +
 		"-- the sign-out's handleLogout can meet the bar and answer BUSY COLDLOCK")
+}
+
+// NWP-20261225-09: roamd samples the cold-lock publish counter ONCE PER OP, after the request is read and consumed
+// and before the RO lane's allowlist, so every agent push of an abandoned `out` op compares against the value the op
+// began with.
+func TestColdLockPublishFenceRoamdSamplesOncePerOp(t *testing.T) {
+	b, err := os.ReadFile("../vendor-common/bin/nowhere_roamd.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(string(b), "\n")
+	find := func(pred func(string) bool) []int {
+		var at []int
+		for i, l := range lines {
+			if pred(strings.TrimSpace(l)) {
+				at = append(at, i)
+			}
+		}
+		return at
+	}
+	exp := find(func(l string) bool { return strings.HasPrefix(l, "export NOWHERE_COLDLOCK_SEQ=") })
+	if len(exp) != 1 {
+		t.Fatalf("roamd exports NOWHERE_COLDLOCK_SEQ %d time(s), want exactly once", len(exp))
+	}
+	read := find(func(l string) bool { return strings.HasSuffix(l, `< "$REQ"`) && strings.Contains(l, "IFS= read -r op") })
+	consume := find(func(l string) bool { return strings.HasPrefix(l, `rm -f "$REQ"`) })
+	allow := find(func(l string) bool { return strings.Contains(l, "THE RO LANE'S ALLOWLIST") })
+	if len(read) != 1 || len(consume) != 1 || len(allow) != 1 {
+		t.Fatalf("anchors: request read %v, consume %v, RO-lane allowlist %v -- want one of each; this test is stale", read, consume, allow)
+	}
+	if !(read[0] < consume[0] && consume[0] < exp[0] && exp[0] < allow[0]) {
+		t.Fatalf("the export is at line %d; want it after the request read (%d) and consume (%d) and before the RO-lane allowlist (%d)",
+			exp[0]+1, read[0]+1, consume[0]+1, allow[0]+1)
+	}
+	if !strings.Contains(string(b), `"$STATE/seal-fence/.coldlock-seq"`) {
+		t.Fatal(`roamd does not read "$STATE/seal-fence/.coldlock-seq"`)
+	}
 }

@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
-# test-calllog-late.sh [<nowhere_roamd.sh>] [--mutate] -- the sign-out's `calllog after #de` line (NWP-20261206-22).
+# test-calllog-late.sh [<nowhere_roamd.sh>] [--mutate] -- the sign-out's `calllog after vault` line (NWP-20261206-22,
+# NWP-20261201-47: the call log is CE data, sealed by the vault push).
 #
 # WHY THIS IS COMMITTED. The backlog row "An owner's own call that ends during the logoff seal is destroyed with the
 # user" has no evidence of how often it happens. A logoff seal that lands now writes one roam.log line: `late=<n>`
-# (calls that ended after the #de push read the call log, so in no seal) or `unread <class>`. This pins that line:
+# (calls that ended after the vault push read the call log, so in no seal) or `unread <class>`. This pins that line:
 # only a logoff seal writes it, a missing or 0 stamp is never a count, the live db is never handed to the tool (a
 # copy in $STATE is), a tool that fails or prints a non-integer is `unread query` and never `late=0`, the stage never
-# outlives the check, and the out op stamps #de and calls the helper only on the branch that reaches the reap.
+# outlives the check, and the out op stamps the vault push and calls the helper only on the branch that reaches the reap.
 #
 #   bash test-calllog-late.sh            # the cases, under every shell present, and the source pins
 #   bash test-calllog-late.sh --mutate   # ... plus mutations that must each CONVICT the suite, under each shell
@@ -21,7 +22,7 @@ for a in "$@"; do case "$a" in --mutate) MUTATE=yes ;; *) SUT="$a" ;; esac; done
 SUT="${SUT:-$(dirname "$0")/nowhere_roamd.sh}"
 [ -f "$SUT" ] || { echo "no such script: $SUT" >&2; exit 2; }
 [ ! -e /system/bin/nowhere_db_fix ] || { echo "refusing to run: /system/bin/nowhere_db_fix exists on this host" >&2; exit 2; }
-[ ! -e /data/user_de ] || { echo "refusing to run: /data/user_de exists on this host" >&2; exit 2; }
+[ ! -e /data/user ] || { echo "refusing to run: /data/user exists on this host" >&2; exit 2; }
 W=$(mktemp -d) || exit 2
 trap 'rm -rf "$W"' EXIT
 
@@ -32,7 +33,7 @@ no(){ FAIL=$((FAIL+1)); printf '  FAIL  %s\n' "$1"; }
 # --- extraction: the helper, whole, by name ------------------------------------------------------------------
 FN=$(awk 'index($0, "calllog_late() {") == 1 {f=1} f{print} f&&/^\}$/{exit}' "$SUT")
 case "$FN" in
-  'calllog_late() {'*'calllog-ended-after'*'calllog after #de:'*'}') ;;
+  'calllog_late() {'*'calllog-ended-after'*'calllog after vault:'*'}') ;;
   *) echo "EXTRACTION FAILED: calllog_late -- not found by name, or its anchors moved, in $SUT" >&2; exit 2 ;;
 esac
 FN=$(printf '%s\n' "$FN" | sed 's#/system/bin/nowhere_db_fix#$T/bin/nowhere_db_fix#g; s#/data/#$T/data/#g')
@@ -44,7 +45,7 @@ for s in bash sh dash mksh; do command -v "$s" >/dev/null 2>&1 && SHELLS="$SHELL
 [ -n "$SHELLS" ] || { echo "no shell to run under" >&2; exit 2; }
 echo "shells:$SHELLS"
 
-RE='^\[roamd\] calllog after #de: (late=[0-9]+|unread (no-stamp|no-db|no-tool|copy|query)) \(user [0-9]+\) '
+RE='^\[roamd\] calllog after vault: (late=[0-9]+|unread (no-stamp|no-db|no-tool|copy|query)) \(user [0-9]+\) '
 
 # run <shell> <skind> <stamp> <db: db|dbwal|none> <tool: exec|noexec|none> <stub stdout> <stub exit> -> sets T.
 # The stub appends its argv to $T/argv, lists the stage into $T/stage, prints <stub stdout> and a usage line on
@@ -52,7 +53,7 @@ RE='^\[roamd\] calllog after #de: (late=[0-9]+|unread (no-stamp|no-db|no-tool|co
 run(){
   local sh="$1" sk="$2" st="$3" db="$4" tool="$5" out="$6" ex="$7" d
   T=$(mktemp -d -p "$W") || exit 2
-  d="$T/data/user_de/10/com.android.providers.contacts/databases"
+  d="$T/data/user/10/com.android.providers.contacts/databases"
   mkdir -p "$T/state" "$T/bin" "$d"
   case "$db" in
     db) printf 'DB' > "$d/calllog.db" ;;
@@ -77,7 +78,7 @@ STUB
   } > "$T/run.sh"
   : > "$T/log"
   "$sh" "$T/run.sh" > "$T/out" 2>&1
-  LINES=$(grep -F 'calllog after #de:' "$T/log")
+  LINES=$(grep -F 'calllog after vault:' "$T/log")
   local bad=""
   if [ -n "$LINES" ]; then bad=$(printf '%s\n' "$LINES" | grep -vE "$RE"); fi
   [ -z "$bad" ] && ok "L9 [$sh] every line has the closed shape" || no "L9 [$sh] a line outside the closed vocabulary: [$bad]"
@@ -88,7 +89,7 @@ one_line(){
   local n
   n=$(printf '%s' "$LINES" | grep -c .)
   case "$LINES" in
-    *"calllog after #de: $2 (user 10) "*) [ "$n" = 1 ] && ok "$1 one line: $2" || no "$1 want one line [$2], got $n: [$LINES]" ;;
+    *"calllog after vault: $2 (user 10) "*) [ "$n" = 1 ] && ok "$1 one line: $2" || no "$1 want one line [$2], got $n: [$LINES]" ;;
     *) no "$1 want [$2], got [$LINES]" ;;
   esac
 }
@@ -136,7 +137,7 @@ for s in $SHELLS; do
     : > "$T/log"; rm -f "$T/argv"; chmod 0555 "$T/state"
     "$s" "$T/run.sh" > "$T/out" 2>&1
     chmod 0755 "$T/state"
-    LINES=$(grep -F 'calllog after #de:' "$T/log")
+    LINES=$(grep -F 'calllog after vault:' "$T/log")
     one_line "L12 [$s] the stage cannot be made:" "unread copy"; no_stub "L12 [$s]"
   else
     echo "  skip  L12 [$s]: running as root, which ignores a read-only \$STATE"
@@ -145,12 +146,12 @@ done
 
 # --- source pins (comments stripped) -----------------------------------------------------------------------
 echo "== source pins =="
-PUSHDE='    [ -d "/data/user_de/$uid" ] && _push de    "${name}#de"    "/data/user_de/$uid"'
-STAMP='    _de_end=""; [ -d "/data/user_de/$uid" ] && [ "$stopped" = 0 ] && _de_end=$(_ms)'
-CALL='      calllog_late "$uid" "$_de_end"'
+PUSHV='    _push vault "$name" "$USERDIR"'
+STAMP='    _ce_end=""; [ "$stopped" = 0 ] && _ce_end=$(_ms)'
+CALL='      calllog_late "$uid" "$_ce_end"'
 CODE=$(sed -e '/^[[:space:]]*#/d' -e 's/[[:space:]]*#[[:space:]]NWP-[0-9-]*:.*$//' "$SUT")
-nxt=$(printf '%s\n' "$CODE" | awk -v p="$PUSHDE" 'f{print; exit} $0 == p {f=1}')
-[ "$nxt" = "$STAMP" ] && ok "P1 the _de_end stamp directly follows the #de push and holds the stopped guard" || no "P1 the line after the #de push is [$nxt]"
+nxt=$(printf '%s\n' "$CODE" | awk -v p="$PUSHV" 'f{print; exit} $0 == p {f=1}')
+[ "$nxt" = "$STAMP" ] && ok "P1 the _ce_end stamp directly follows the vault push and holds the stopped guard" || no "P1 the line after the vault push is [$nxt]"
 inb=$(printf '%s\n' "$CODE" | awk -v c="$CALL" '
   $0 == "  out)" {arm=1}
   arm && $0 == "    elif [ \"$rc\" = 0 ]; then" {b=1; next}
@@ -195,11 +196,13 @@ if [ "$MUTATE" = yes ]; then
   mutate "M6 a 0 stamp is accepted (L6, stamp 0)" \
          "/^calllog_late() {/,/^}\$/s/^    ''|0|\*\[!0-9\]\*) _v=/    ''|*[!0-9]*) _v=/"
   mutate "M7 the call moves into the failure branch (P2)" \
-         '/^      calllog_late "\$uid" "\$_de_end"$/d; /^      # Name the cause. ERR-NOCREDIT/i\      calllog_late "$uid" "$_de_end"'
+         '/^      calllog_late "\$uid" "\$_ce_end"$/d; /^      # Name the cause. ERR-NOCREDIT/i\      calllog_late "$uid" "$_ce_end"'
   mutate "M8 the stopped guard is dropped from the stamp line (P1)" \
-         's/ \&\& \[ "\$stopped" = 0 \] \&\& _de_end=\$(_ms)/ \&\& _de_end=$(_ms)/'
+         's/_ce_end=""; \[ "\$stopped" = 0 \] \&\& _ce_end=\$(_ms)/_ce_end=""; _ce_end=$(_ms)/'
   mutate "M9 the tool's exit status is not tested (L11: a usage exit prints late=0)" \
          '/^calllog_late() {/,/^}$/s/if \[ "\$_rc" = 0 \]; then case/if true; then case/'
+  mutate "M10 the call log is read at the DE path again (NWP-20261201-47: only calllog_shadow.db is there)" \
+         '/^calllog_late() {/,/^}$/s#"/data/user/\$1/com.android.providers.contacts#"/data/user_de/$1/com.android.providers.contacts#'
   echo "== mutations: $PASS convicted, $FAIL not =="
   [ "$FAIL" = 0 ] || exit 1
 fi

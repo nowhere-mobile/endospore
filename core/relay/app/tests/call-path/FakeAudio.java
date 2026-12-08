@@ -1,17 +1,22 @@
 import com.nowhere.relay.call.CallAudio;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.List;
 
 /**
  * Phone A's audio side, recording every call in order in the event list it shares with FakeCarrier. muteMic(false)
  * is recorded with the carrier leg's state at that moment, so TEARDOWN_SAFE can see an unmute before the leg ended.
+ * Every read of mode() is recorded as "mode"; it answers the next value of modeScript, else modeValue, and throws
+ * while modeThrows is set.
  */
 final class FakeAudio implements CallAudio {
     final List<String> ev;
     final FakeCarrier carrier;
     final List<byte[]> injected = new ArrayList<>();
-    boolean redirectOk = true;
-    boolean screeningOk = true;
+    final ArrayDeque<Integer> modeScript = new ArrayDeque<>();
+    int modeValue = MODE_CALL_SCREENING;
+    boolean modeThrows;
+    boolean requestThrows;
     boolean alive = true;
     boolean failUplink;
     FrameSink sink;
@@ -21,14 +26,21 @@ final class FakeAudio implements CallAudio {
         this.carrier = carrier;
     }
 
-    @Override public boolean setRedirectMode() {
-        ev.add("setRedirectMode");
-        return redirectOk;
+    @Override public void requestScreeningMode() {
+        ev.add("requestScreeningMode");
+        if (requestThrows) throw new SecurityException("mode");
     }
 
-    @Override public boolean setScreeningMode() {
-        ev.add("setScreeningMode");
-        return screeningOk;
+    @Override public int mode() {
+        ev.add("mode");
+        if (modeThrows) throw new IllegalStateException("mode");
+        Integer next = modeScript.poll();
+        return next != null ? next : modeValue;
+    }
+
+    /** The mode reads these values, one per read, then modeValue. */
+    void script(int... values) {
+        for (int v : values) modeScript.add(v);
     }
 
     @Override public void restoreMode() {

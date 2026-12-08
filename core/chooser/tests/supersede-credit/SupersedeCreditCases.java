@@ -155,7 +155,7 @@ public final class SupersedeCreditCases {
         String src = new String(java.nio.file.Files.readAllBytes(java.nio.file.Paths.get(a[0])), "UTF-8");
         String body = method(src, "private void roamLogin(final String name, final String pw, final boolean isCreate, final String keyMode) {");
         if (body != null) {
-            int probe = once(body, "coldLock0 = cl0;");
+            int probe = once(body, "final TapProbes.Result tp = TapProbes.run(");
             int refuse = once(body, "if (isCreate && createRefusedForColdLock(coldLock0)) {");
             int due = once(body, "if (parkedCreditProbeDue(isCreate, supersedeColdUid, supersedeLossAcceptedUid)) {");
             int send = once(body, "try { pc = sendDaemon(\"GET-PARKED-CREDIT\\n\"); } catch (Throwable ignore) {}");

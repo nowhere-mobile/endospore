@@ -205,7 +205,7 @@ cases() {
   }
   agent_ran_once() {
     chk "A8 [$sh] ($1) one agent call, restore of the #apps scope into the stage, never .appcode (got '$(cat "$R/agent.argv" 2>/dev/null)')" \
-      [ "$(cat "$R/agent.argv" 2>/dev/null)" = "restore|s3|zqprofile#apps|pw-zqpass|$ST|" ]
+      [ "$(cat "$R/agent.argv" 2>/dev/null)" = "restore|s3|pw-zqprofile#apps|pw-zqpass|$ST|" ]   # NWP-20261218-06: the scope is staged too
   }
   # nothing_left <case>: the fate every failed restore shares: no stage, .appcode as planted, nothing moved
   nothing_left() {

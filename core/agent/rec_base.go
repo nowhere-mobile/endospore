@@ -13,7 +13,9 @@ package main
 //	end <n>                                                             the row count, last
 //
 // The integers are decimal, `-` is NULL and `?` a non-integer; `x` is an empty number. A tool that failed prints no
-// `end` line, so a short or failed read is a parse failure here, whatever the shell's pipeline status says.
+// `end` line, so a short or failed read is a parse failure here, whatever the shell's pipeline status says. An EMPTY
+// stdin (zero bytes) is not a parse failure: it is roamd's no-db, no-tool or copy path, which runs the verb on
+// /dev/null to remove the earlier table, and reads `unread empty` (NWP-20261218-05). A table with no rows is `end 0`.
 //
 // K2 (§6.3): the merge key is HKDF-SHA256(DK, nil, "nowhere-merge-id-v1"), 32 bytes, so two phones on one profile
 // agree on every identity and nobody without the DK can compute one. Each field is FRAMED: one class byte (`n` NULL,
@@ -34,12 +36,15 @@ package main
 // input rows, duplicates included; field_bytes is the payload a `#rec` call record would hold (each row's number bytes
 // plus the decimal lengths of its five other fields); table_bytes is the written file's size. With an absolute
 // NOWHERE_SIGNIN_SUMMARY the same counts go to the sign-in summary (signin_summary.go). A failure prints
-// `rec base call: unread <parse|key|write>`.
+// `rec base call: unread <empty|parse|key|write>`.
 //
 // PRIVACY: no line holds a number, an identity, a digest, a profile or a path. Counts and fixed words only.
 //
-// NOT HERE: `#rec`'s format, the merge-in plan and the provider writes, the deletion record, the base advance after a
-// publish (1c), SMS/MMS and contacts.
+// NOT HERE: the provider writes, the deletion record and the base advance after a publish (1c). SMS and MMS are
+// rec_sms.go (NWP-20261224-02); contacts are rec_contact.go (NWP-20261225-06), the calendar rec_event.go (NWP-20261225-08).
+// `#rec`'s call record format and the merge-in plan are rec_call.go (NWP-20261223-01).
+// NWP-20261225-03: with NOWHERE_CONVERGE=1 and NOWHERE_REC_SET, the call path then plans the call log's merge-in from
+// the restored `#rec` set (rec_wire.go's recPlanSigninCall).
 
 import (
 	"crypto/hmac"
@@ -198,7 +203,11 @@ type recBaseTable struct {
 
 // buildCallBase keys each row by its identity. A repeated identity keeps the first row's digest and counts a dup.
 func buildCallBase(dk []byte, rows []recCallRow) (recBaseTable, int) {
-	mk := mergeKey(dk)
+	return buildCallBaseMK(mergeKey(dk), rows)
+}
+
+// buildCallBaseMK is buildCallBase under a merge key already derived: rec-save holds the session's key, not the DK.
+func buildCallBaseMK(mk []byte, rows []recCallRow) (recBaseTable, int) {
 	t := recBaseTable{V: 1, Kind: "call", IDs: make(map[string]string, len(rows))}
 	dup := 0
 	for _, r := range rows {
@@ -237,15 +246,25 @@ func recBaseSummaryAppend(rows, dup int, fieldBytes, tableBytes int64) {
 	_ = f.Close()
 }
 
-// recBaseRun is the rec-base verb: args are <store> <profile> <pass> <kind>. It returns the exit code: 0 the table
-// was written or the flag is off, 1 unread, 2 refused (a scoped profile, another kind, a wrong argument count).
+// recBaseRun is the rec-base verb: args are <store> <profile> <pass> <kind>, the kind call, sms (rec_sms.go's
+// recSmsRun), contact (rec_contact.go's recContactRun) or event (rec_event.go's recEventRun, NWP-20261225-08). It returns the exit code: 0 the table was written or the flag is off, 1 unread, 2 refused (a scoped
+// profile, another kind, a wrong argument count).
 func recBaseRun(args []string, in io.Reader, out io.Writer) int {
 	if convergeDir() == "" {
 		return 0
 	}
-	if len(args) != 4 || strings.Contains(args[1], "#") || args[3] != "call" {
-		fmt.Fprintln(out, "rec base: refused (usage: rec-base <store> <profile> <pass> call)")
+	if len(args) != 4 || strings.Contains(args[1], "#") || (args[3] != "call" && args[3] != "sms" && args[3] != "contact" && args[3] != "event") {
+		fmt.Fprintln(out, "rec base: refused (usage: rec-base <store> <profile> <pass> <call|sms|contact|event>)")
 		return 2
+	}
+	if args[3] == "sms" { // NWP-20261224-02: the sms and mms base tables (rec_sms.go)
+		return recSmsRun(args[0], args[1], args[2], in, out)
+	}
+	if args[3] == "contact" { // NWP-20261225-06: the contacts base table (rec_contact.go)
+		return recContactRun(args[0], args[1], args[2], in, out)
+	}
+	if args[3] == "event" { // NWP-20261225-08: the calendar's base table (rec_event.go)
+		return recEventRun(args[0], args[1], args[2], in, out)
 	}
 	base, bare, pass := args[0], args[1], args[2]
 	f := recBaseFile(bare, pass, "call")
@@ -258,6 +277,9 @@ func recBaseRun(args []string, in io.Reader, out io.Writer) int {
 	b, err := io.ReadAll(io.LimitReader(in, recBaseMaxInput+1))
 	if err != nil || len(b) > recBaseMaxInput {
 		return unread("parse")
+	}
+	if len(b) == 0 { // NWP-20261218-05: roamd had no call log to read (its own line names why); no key is resolved
+		return unread("empty")
 	}
 	rows, ok := parseCallRows(b)
 	if !ok {
@@ -288,5 +310,6 @@ func recBaseRun(args []string, in io.Reader, out io.Writer) int {
 	}
 	fmt.Fprintf(out, "rec base call: rows=%d dup=%d field_bytes=%d table_bytes=%d\n", len(rows), dup, fb, st.Size())
 	recBaseSummaryAppend(len(rows), dup, fb, st.Size())
+	recPlanSigninCall(out, bare, pass, mergeKey(dk), rows, t, f) // NWP-20261225-03: the merge-in plan (rec_wire.go)
 	return 0
 }

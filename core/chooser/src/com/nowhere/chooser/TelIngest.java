@@ -104,13 +104,15 @@ final class TelIngest {
         if (!live) { try { Thread.sleep(SETTLE_MS); } catch (InterruptedException ignored) { return; } }
         int verified = 0;
         // insertedThisRun: SMS/MMS dedup across the 3 passes (#371) -- the in-memory guard, kept for a row this run
-        // inserted and cannot see (a fallback row on GrapheneOS 2026110200, NWP-20261130-01). Since NWP-20261006-07 the chooser reads its own
+        // inserted and cannot see (a fallback row on GrapheneOS 2026110200, NWP-20261130-01). NWP-20261224-03: keyed by
+        // the K2 identity (smsK2Key, mmsK2Key; docs/multi-device-convergence.md 6.3), not the time alone, so two texts
+        // in one millisecond are both inserted. Since NWP-20261006-07 the chooser reads its own
         // Messages back (ensureSmsRead), so a text that is ALREADY there -- from an earlier session whose
         // acknowledgement was lost, NWP-20261006-05 -- is found and not inserted again. CALL rows do NOT use it
-        // (a completed exists() is authoritative via READ_CALL_LOG), so their re-verify passes re-check + re-insert a
+        // (a completed callExists() is authoritative via READ_CALL_LOG), so their re-verify passes re-check + re-insert a
         // dropped row. notified: post each missed-call notice once, independent of re-inserts. unknown (NWP-20261112-21):
         // how many row lookups this run did not complete -- counted for the log line after the final acknowledgement.
-        final java.util.Set<Long> insertedThisRun = new java.util.HashSet<>();
+        final java.util.Set<String> insertedThisRun = new java.util.HashSet<>();
         final java.util.Set<Long> notified = new java.util.HashSet<>();
         final int[] unknown = new int[1];
         final TelSeen seen = new TelSeen(); // NWP-20261129-02: this run's read-back evidence
@@ -142,7 +144,7 @@ final class TelIngest {
         android.util.Log.i("NowhereChooser", "telingest" + (live ? " (live)" : "") + ": " + verified + "/"
                 + (reply.size() - 1) + " telephony row(s) verified in " + android.os.Process.myUserHandle());
         // #135 Part 3: GET-TELINGEST already CLAIMED (removed) the mailbox, so a call that never persisted would
-        // be lost. For CALL rows a completed exists() is authoritative; one that did not complete re-stages -- do a
+        // be lost. For CALL rows a completed callExists() is authoritative; one that did not complete re-stages -- do a
         // FINAL check and, for any still missing (or unknown), RE-STAGE it (RESTAGE-TELINGEST) so a later kick (a
         // cold-lock resume re-kick, #385) retries it, rather than dropping it silently. A trailing retry token caps
         // the attempts so a permanently-failing row can't loop; once capped, log it LOUDLY and drop. (With
@@ -152,7 +154,8 @@ final class TelIngest {
             if (restageBase(f, true) >= 0) {
                 try {
                     long when = Long.parseLong(f[1]);
-                    Boolean present = exists(ctx, android.provider.CallLog.Calls.CONTENT_URI, when);
+                    // NWP-20261226-06: found by the call's K2 fields (docs/multi-device-convergence.md 6.3), as deliver() wrote them.
+                    Boolean present = callExists(ctx, decTok(f[4]), when, Long.parseLong(f[3]), Integer.parseInt(f[2]));
                     if (present == null) unknown[0]++;
                     if (Boolean.TRUE.equals(present)) continue; // persisted -> fine; unknown re-stages like absent (the redelivery re-checks)
                     // Retry count = a 7th token (deliver() uses f[0..5]); f[5] echoed VERBATIM: a call row's "-<simTag>" (NWP-20260924-07).
@@ -209,6 +212,8 @@ final class TelIngest {
         // which in-session reports carry (telSlowWait's rule); sign-in and resume deliveries insert through the same
         // deliver() with the same sub_id, and the daemon's "staged <n> sealed telephony item(s)" line already dates
         // them. Counts only.
+        // NWP-20261224-03: this read-back asks by date alone (seen.sms holds times only). It decides nothing: the
+        // insert and the acknowledgement ask smsExists, by the K2 fields.
         if (!live) {
             final boolean canRead = canReadMessages(ctx);
             for (long w : seen.sms) seen.readBack("sms", canRead ? exists(ctx, android.provider.Telephony.Sms.Inbox.CONTENT_URI, w) : null);
@@ -426,7 +431,7 @@ final class TelIngest {
             try {
                 long when = Long.parseLong(f[1]);
                 Boolean present = TelSub.lookup(canRead, mms ? mmsExists(ctx, when)
-                        : exists(ctx, android.provider.Telephony.Sms.Inbox.CONTENT_URI, when));
+                        : smsExists(ctx, decTok(f[4]), when, decTok(f[5])));
                 readOk[i] = readBack(present, unknown);
             } catch (Throwable ignore) {}
         }
@@ -450,7 +455,8 @@ final class TelIngest {
             if ("call".equals(f[0])) {
                 if (!calls) continue;
                 try {
-                    Boolean present = exists(ctx, android.provider.CallLog.Calls.CONTENT_URI, Long.parseLong(f[1]));
+                    // NWP-20261226-06: found by the call's K2 fields (docs/multi-device-convergence.md 6.3), as deliver() wrote them.
+                    Boolean present = callExists(ctx, decTok(f[4]), Long.parseLong(f[1]), Long.parseLong(f[3]), Integer.parseInt(f[2]));
                     if (present == null) unknown[0]++;
                     if (!Boolean.TRUE.equals(present)) continue; // NWP-20261112-21: acknowledged only on a lookup that found it
                 } catch (Throwable t) { continue; }
@@ -468,7 +474,7 @@ final class TelIngest {
      *  a CALL's body slot is "-" or "-<simTag>", never read, NWP-20260924-07; an SMS may carry "sim:&lt;tag&gt;" after its
      *  body, NWP-20261130-01). Returns true when the row is VERIFIED present;
      *  false, inserting nothing, when its lookup did not complete (counted in unknown, NWP-20261112-21). */
-    private static boolean deliver(Context ctx, String line, java.util.Set<Long> insertedThisRun,
+    private static boolean deliver(Context ctx, String line, java.util.Set<String> insertedThisRun,
                                    java.util.Set<Long> notified, int[] unknown, TelSub.Sims sims, TelSub.Tally tally, TelSeen seen) {
         try {
             String[] f = line.split(" ");
@@ -478,6 +484,9 @@ final class TelIngest {
             if (f.length < 6) return false;
             long when = Long.parseLong(f[1]);
             String from = decTok(f[4]);
+            String body = null; // NWP-20261224-03: an SMS body, decoded once; the insert and every K2 look-up use it
+            int callType = 0;   // NWP-20261226-06: a call's type and duration, parsed once; the insert and both
+            long durSec = 0L;   // callExists look-ups use them (docs/multi-device-convergence.md 6.3)
             Uri uri;
             boolean missedCall = false;
             int sub = TelSub.NO_SUB;
@@ -485,9 +494,11 @@ final class TelIngest {
             ContentValues v = new ContentValues();
             if ("sms".equals(f[0])) {
                 uri = android.provider.Telephony.Sms.Inbox.CONTENT_URI;
+                body = decTok(f[5]);
                 v.put("address", from);
-                v.put("body", decTok(f[5]));
+                v.put("body", body);
                 v.put("date", when);
+                v.put("date_sent", 0L); // NWP-20261224-03: stored as smsExists asks for it (SMS_K2_WHERE)
                 v.put("read", 0);
                 // NWP-20261130-01: filed under the real subscription of the SIM it arrived on. The provider's read
                 // filter is sub-associated-with-caller-user, plus sub_id==-1 only for user 0 since GrapheneOS
@@ -500,11 +511,12 @@ final class TelIngest {
                 sub = TelSub.file(v, TelSub.rowTag(f), sims);
             } else if (isCall) {
                 uri = android.provider.CallLog.Calls.CONTENT_URI; // WRITE/READ_CALL_LOG granted per-user (ensureCallLogGrant)
-                int callType = Integer.parseInt(f[2]);            // agent stores CallLog.Calls types (incoming/missed)
+                callType = Integer.parseInt(f[2]);                // agent stores CallLog.Calls types (incoming/missed)
+                durSec = Long.parseLong(f[3]);
                 v.put("number", from);
                 v.put("date", when);
                 v.put("type", callType);
-                v.put("duration", Long.parseLong(f[3]));
+                v.put("duration", durSec);
                 v.put("new", 1);
                 missedCall = callType == android.provider.CallLog.Calls.MISSED_TYPE; // 3 -> owner needs a ping at login
                 // NWP-20261216-10: the call log names the line the call came in on. The row's SIM (TelSub.callTag) maps
@@ -535,28 +547,32 @@ final class TelIngest {
             // Dedup / re-verify strategy differs by kind (#135 Part 3):
             //  - SMS: insertedThisRun guards the 3 passes against a double-insert (#371). Its cost: a row that
             //    VANISHES after an apparently-good insert is never re-checked (the short-circuit hides it). Since
-            //    NWP-20261006-07 exists() below can read Messages (ensureSmsRead), so a text ANOTHER session already
-            //    inserted -- redelivered because its acknowledgement was lost -- is found and not shown twice.
-            //  - CALL: READ_CALL_LOG IS granted (ensureCallLogGrant), so a completed exists() is AUTHORITATIVE. We do
-            //    NOT short-circuit on insertedThisRun -- every pass re-checks exists() and RE-INSERTS a call row that
-            //    the provider dropped after insert. Idempotent because only a completed lookup that found no row
+            //    NWP-20261006-07 the look-up below can read Messages (ensureSmsRead), so a text ANOTHER session already
+            //    inserted -- redelivered because its acknowledgement was lost -- is found and not shown twice. Since
+            //    NWP-20261224-03 a text is found by its K2 fields (smsK2Key, smsExists), so a different text in the
+            //    same millisecond is a new row.
+            //  - CALL: READ_CALL_LOG IS granted (ensureCallLogGrant), so a completed callExists() is AUTHORITATIVE. We
+            //    do NOT short-circuit on insertedThisRun -- every pass re-checks callExists() and RE-INSERTS a call row
+            //    that the provider dropped after insert. Idempotent because only a completed lookup that found no row
             //    inserts: a lookup that did not complete (the provider restarting during bring-up) answers unknown and
-            //    inserts nothing (rowStep RETRY, NWP-20261112-21).
-            if (!isCall && insertedThisRun.contains(when)) return true; // SMS dedup
+            //    inserts nothing (rowStep RETRY, NWP-20261112-21). Since NWP-20261226-06 a call is found by its K2
+            //    fields (number, date, duration, type: CALL_K2_WHERE), so a different call in the same millisecond is
+            //    a new row.
+            if (!isCall && insertedThisRun.contains(smsK2Key(from, when, body))) return true; // SMS dedup
             // NWP-20261130-01: an SMS lookup by a reader without READ_SMS is unknown, never "absent" (TelSub.lookup).
-            Boolean found = exists(ctx, uri, when);
+            Boolean found = isCall ? callExists(ctx, from, when, durSec, callType) : smsExists(ctx, from, when, body);
             int step = rowStep(isCall ? found : TelSub.lookup(canReadMessages(ctx), found));
             if (step == DONE) return true; // present: fresh dedup, or confirmed-persisted on a re-verify pass
             if (step != INSERT) { unknown[0]++; return false; } // NWP-20261112-21: unknown -- insert nothing, ask again later
-            // insert() returns the new row's Uri on success -- trust it on the FIRST insert (an immediate exists()
+            // insert() returns the new row's Uri on success -- trust it on the FIRST insert (an immediate look-up
             // re-read races the provider's async commit and false-negatives). A later re-verify pass then re-checks
-            // exists() (settled by then) and, for a CALL, re-inserts if the row vanished.
+            // callExists() (settled by then) and, for a CALL, re-inserts if the row vanished.
             Uri ins = ctx.getContentResolver().insert(uri, v);
             if (ins != null && !isCall) seen.inserted("sms", when); // NWP-20261129-02: a call is never counted
             if (ins != null && !isCall) tally.inserted(sub); // NWP-20261130-01: the batch line
-            boolean ok = ins != null || readBack(exists(ctx, uri, when), unknown); // read back only on a null result
+            boolean ok = ins != null || readBack(isCall ? callExists(ctx, from, when, durSec, callType) : smsExists(ctx, from, when, body), unknown); // read back only on a null result
             if (ok) {
-                if (!isCall) insertedThisRun.add(when); // SMS: remember it so no later pass re-inserts (calls rely on exists())
+                if (!isCall) insertedThisRun.add(smsK2Key(from, when, body)); // SMS: remember it so no later pass re-inserts (calls rely on callExists())
                 // Post the missed-call notice EXACTLY ONCE per row (notified.add is true only the first time), so a
                 // re-verify re-insert of a vanished call doesn't re-ping the owner. A missed call delivered at
                 // login has no live MissedCallNotifier behind it and the dialer doesn't notify on an inserted row,
@@ -569,7 +585,7 @@ final class TelIngest {
                 // (our NotificationListenerService, enabled at login), which also clears ours once the message is
                 // read: its tag names the row (noticeTag, clearReadNotices -- NWP-20261010-13).
                 if (!isCall && notified.add(when)) {
-                    postRoamedMessageNotice(ctx, noticeTag("sms", when), from, null, decTok(f[5]), null, when);
+                    postRoamedMessageNotice(ctx, noticeTag("sms", when), from, null, body, null, when);
                 }
             }
             return ok;
@@ -592,11 +608,11 @@ final class TelIngest {
      *  via insertedThisRun within a run, and across sessions by the message id it stamps (mmsExists,
      *  NWP-20261006-07). OP_WRITE_SMS (ensureSmsWrite, run())
      *  authorises the mms write too. A lookup that did not complete inserts nothing (unknown, NWP-20261112-21). */
-    private static boolean deliverMms(Context ctx, String[] f, java.util.Set<Long> insertedThisRun, int[] unknown,
+    private static boolean deliverMms(Context ctx, String[] f, java.util.Set<String> insertedThisRun, int[] unknown,
                                       TelSub.Sims sims, TelSub.Tally tally, TelSeen seen) {
         try {
             long when = Long.parseLong(f[1]);
-            if (insertedThisRun.contains(when)) return true; // dedup across the 3 verify passes
+            if (insertedThisRun.contains(mmsK2Key(when))) return true; // dedup across the 3 verify passes
             // NWP-20261006-07: and across sessions -- an MMS an earlier session inserted, redelivered because its
             // acknowledgement was lost (NWP-20261006-05), is already in this profile's Messages. Found by the
             // message id we stamp on every insert below: its date is only in SECONDS, too coarse to name one message.
@@ -734,7 +750,7 @@ final class TelIngest {
                 for (int k = 0; k < total; k++) ok[k] = insertMmsPart(ctx, id, k, cts[k], names[k], datas[k]);
             }
             for (boolean b : ok) seen.part(b); // NWP-20261129-02: each part's final outcome, once
-            insertedThisRun.add(when);
+            insertedThisRun.add(mmsK2Key(when));
             // #150 (i): Bugle imports a sealed MMS delivered at login via its provider sync, but -- unlike a
             // live SMS -- treats the back-dated row as historical catch-up and does NOT raise a notification
             // (verified on lynx: read=0 at insert, no com.android.messaging notice; the owner missed it). MMS
@@ -781,7 +797,7 @@ final class TelIngest {
                     android.app.PendingIntent.FLAG_IMMUTABLE | android.app.PendingIntent.FLAG_UPDATE_CURRENT);
             android.os.Bundle named = new android.os.Bundle();
             named.putString(SmsDeliverReceiver.EXTRA_SUBST_APP_NAME, SmsDeliverReceiver.substituteAppName(tag.startsWith("mms:") ? "mms" : "sms"));
-            android.app.Notification locked = new android.app.Notification.Builder(ctx, TEL_CHANNEL) // the public version
+            android.app.Notification locked = NotifIcon.preferSmallIcon(new android.app.Notification.Builder(ctx, TEL_CHANNEL)) // the public version; NWP-20261218-15: the card shows the small icon
                     .setSmallIcon(R.drawable.ic_notif_message)
                     .addExtras(named)
                     .setContentTitle("New message")
@@ -789,7 +805,7 @@ final class TelIngest {
                     .setWhen(when)
                     .setShowWhen(true)
                     .build();
-            android.app.Notification.Builder b = new android.app.Notification.Builder(ctx, TEL_CHANNEL)
+            android.app.Notification.Builder b = NotifIcon.preferSmallIcon(new android.app.Notification.Builder(ctx, TEL_CHANNEL)) // NWP-20261218-15: the card shows the small icon
                     .setSmallIcon(R.drawable.ic_notif_message)
                     .setContentTitle(title)
                     .setContentText(body)
@@ -894,7 +910,7 @@ final class TelIngest {
                 SmsDeliverReceiver.ensureTelChannel(nm);
                 android.os.Bundle extras = new android.os.Bundle();
                 extras.putString(SmsDeliverReceiver.EXTRA_SUBST_APP_NAME, SmsDeliverReceiver.substituteAppName("sms"));
-                android.app.Notification hidden = new android.app.Notification.Builder(ctx, TEL_CHANNEL) // the public version
+                android.app.Notification hidden = NotifIcon.preferSmallIcon(new android.app.Notification.Builder(ctx, TEL_CHANNEL)) // the public version; NWP-20261218-15: the card shows the small icon
                         .setSmallIcon(R.drawable.ic_notif_message)
                         .addExtras(extras)
                         .setContentTitle("New messages")
@@ -903,7 +919,7 @@ final class TelIngest {
                 android.app.PendingIntent tap = android.app.PendingIntent.getActivity(ctx, MessageGroup.SUMMARY_REQUEST,
                         messageTapIntent(ctx, null),
                         android.app.PendingIntent.FLAG_IMMUTABLE | android.app.PendingIntent.FLAG_UPDATE_CURRENT);
-                android.app.Notification summary = new android.app.Notification.Builder(ctx, TEL_CHANNEL)
+                android.app.Notification summary = NotifIcon.preferSmallIcon(new android.app.Notification.Builder(ctx, TEL_CHANNEL)) // NWP-20261218-15: the card shows the small icon
                         .setSmallIcon(R.drawable.ic_notif_message)
                         .addExtras(extras)
                         .setContentTitle(MessageGroup.summaryText(n))
@@ -1061,11 +1077,66 @@ final class TelIngest {
     /** NWP-20261006-07: the message id stamped on each MMS the chooser inserts, from the row's arrival ms. */
     private static String mmsKey(long when) { return "nowhere:" + when; }
 
+    /** NWP-20261224-03: the K2 identity of an ingested text (docs/multi-device-convergence.md 6.2, 6.3): type, sender,
+     *  arrival ms, date_sent and body. TelIngest files every text in the inbox (type 1) with date_sent 0. */
+    static final String SMS_K2_WHERE = "type=? AND address=? AND date=? AND date_sent=? AND body=?";
+
+    /** NWP-20261224-03: SMS_K2_WHERE's arguments, in its order; a null sender or body is "". */
+    static String[] smsK2Args(String address, long when, String body) {
+        return new String[]{"1", address == null ? "" : address, Long.toString(when), "0", body == null ? "" : body};
+    }
+
+    /** NWP-20261224-03: a text's key in insertedThisRun. The sender's length splits sender from body, so ("a", "bc")
+     *  and ("ab", "c") differ; a null sender or body is "". */
+    static String smsK2Key(String address, long when, String body) {
+        String a = address == null ? "" : address;
+        return "sms " + when + " " + a.length() + ":" + a + (body == null ? "" : body);
+    }
+
+    /** NWP-20261226-06: the K2 identity of an ingested call (docs/multi-device-convergence.md 6.3): number, arrival ms,
+     *  duration in seconds and CallLog type, the four columns deliver() writes. */
+    static final String CALL_K2_WHERE = "number=? AND date=? AND duration=? AND type=?";
+
+    /** NWP-20261226-06: CALL_K2_WHERE's arguments, in its order; a null number is "" (a call with no number). */
+    static String[] callK2Args(String number, long when, long durSec, int type) {
+        return new String[]{number == null ? "" : number, Long.toString(when), Long.toString(durSec), Integer.toString(type)};
+    }
+
+    /** NWP-20261226-06: whether the call log holds the call with these K2 fields -- TRUE found, FALSE the query completed
+     *  with no row, null the lookup did not complete. Two calls in one millisecond are two rows. */
+    private static Boolean callExists(Context ctx, String number, long when, long durSec, int type) {
+        try (Cursor c = ctx.getContentResolver().query(android.provider.CallLog.Calls.CONTENT_URI, new String[]{"_id"},
+                CALL_K2_WHERE, callK2Args(number, when, durSec, type), null)) {
+            if (c == null) return null;
+            return c.moveToFirst();
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    /** NWP-20261224-03: an MMS's key in insertedThisRun: its message id and inbox box, as mmsExists asks. */
+    static String mmsK2Key(long when) {
+        return "mms " + mmsKey(when) + " 1";
+    }
+
+    /** NWP-20261224-03: whether Messages holds the text with these K2 fields -- TRUE found, FALSE the query completed
+     *  with no row, null the lookup did not complete. Two texts in one millisecond are two rows. */
+    private static Boolean smsExists(Context ctx, String address, long when, String body) {
+        try (Cursor c = ctx.getContentResolver().query(android.provider.Telephony.Sms.CONTENT_URI, new String[]{"_id"},
+                SMS_K2_WHERE, smsK2Args(address, when, body), null)) {
+            if (c == null) return null;
+            return c.moveToFirst();
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
     /** NWP-20261006-07, NWP-20261112-21: whether an MMS this chooser inserted for the row arriving at `when` is already
-     *  in Messages -- TRUE found, FALSE the query completed with no row, null the lookup did not complete. */
+     *  in Messages -- TRUE found, FALSE the query completed with no row, null the lookup did not complete. Since
+     *  NWP-20261224-03 by its K2 identity: the message id and the inbox box (msg_box 1) the insert writes. */
     private static Boolean mmsExists(Context ctx, long when) {
         try (Cursor c = ctx.getContentResolver().query(Uri.parse("content://mms"), new String[]{"_id"},
-                "m_id=?", new String[]{mmsKey(when)}, null)) {
+                "m_id=? AND msg_box=?", new String[]{mmsKey(when), "1"}, null)) {
             if (c == null) return null;
             return c.moveToFirst();
         } catch (Throwable t) {
@@ -1133,7 +1204,7 @@ final class TelIngest {
                     ctx, (int) when, view, android.app.PendingIntent.FLAG_IMMUTABLE);
             android.os.Bundle named = new android.os.Bundle(); // NWP-20261123-24: named "Phone", not the chooser's label
             named.putString(SmsDeliverReceiver.EXTRA_SUBST_APP_NAME, SmsDeliverReceiver.substituteAppName("call"));
-            android.app.Notification.Builder b = new android.app.Notification.Builder(ctx, TEL_CHANNEL)
+            android.app.Notification.Builder b = NotifIcon.preferSmallIcon(new android.app.Notification.Builder(ctx, TEL_CHANNEL)) // NWP-20261218-15: the card shows the small icon
                     .setSmallIcon(R.drawable.ic_notif_call)
                     .addExtras(named)
                     .setContentTitle("Missed call")
@@ -1156,7 +1227,7 @@ final class TelIngest {
      *  hard-restricted perm either. But the chooser IS the PROFILE OWNER of the roamed user, and a profile owner
      *  CAN grant its user's apps runtime perms via DevicePolicyManager.setPermissionGrantState -- the one
      *  privileged path that works here. Runs as the roamed user (TelIngest is kicked in it), idempotent. */
-    private static void ensureCallLogGrant(Context ctx) {
+    static void ensureCallLogGrant(Context ctx) {
         try {
             android.app.admin.DevicePolicyManager dpm = ctx.getSystemService(android.app.admin.DevicePolicyManager.class);
             if (dpm == null) return;

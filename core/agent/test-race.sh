@@ -14,10 +14,27 @@
 # it, or it did not run.
 # --mutate re-runs copies of this script with one edit each (M1 -race removed everywhere, M2 an empty FILES list,
 # M3 the -run regex drops a name, M4 the control's DATA RACE assertion inverted); each must exit non-zero with the
-# expected FAIL text. A mutant whose edit does not apply is a failure, never a pass.
+# expected FAIL text. A mutant whose edit does not apply is a failure, never a pass. A mutant that survives prints
+# the last 15 lines of its own output, so the log says why it failed elsewhere (NWP-20261224-18).
+# --control-only runs the FILES/NAMES checks and the CONTROL but not the suite, and then exits 3, so it is never a
+# green step. M1 and M4 run with it: the control's own words convict both, and a second 250-290 s suite run under
+# load could fail them for an unrelated reason (seen 2026-12-03, M4 survived). M2 and M3 stop before the suite. A
+# baseline first runs the unmutated script with --control-only: it must exit 3 with the control passing, so an M1
+# or M4 conviction is the mutant's doing, not the mode's. Under --mutate the suite runs once, the parent's own run.
 set -uo pipefail
+MUTATE=0 CONTROL_ONLY=0
+for a in "$@"; do
+  case "$a" in
+    --mutate) MUTATE=1 ;;
+    --control-only) CONTROL_ONLY=1 ;;
+    *) echo "usage: test-race.sh [--mutate | --control-only]"; exit 2 ;;
+  esac
+done
+[ "$MUTATE" -eq 1 ] && [ "$CONTROL_ONLY" -eq 1 ] && { echo "usage: --mutate and --control-only are exclusive"; exit 2; }
 HERE=$(cd "$(dirname "$0")" && pwd)
+SELF="$HERE/$(basename "$0")"
 cd "${RACE_AGENT_DIR:-$HERE}"
+AGENT_DIR=$(pwd)
 . ./suite-report.sh
 W=$(mktemp -d) || exit 2
 trap 'rm -rf "$W"' EXIT
@@ -81,19 +98,21 @@ go version
 gcc_v=$(gcc --version 2>&1) || { echo "FAIL: gcc is required for -race (cgo)"; exit 1; }
 head -1 <<<"$gcc_v"
 
-out=$(CGO_ENABLED=1 go test -race -count=1 -timeout 15m -v -run "$RE" . 2>&1); rc=$?
-report_plain_run "$rc" "$out" || exit 1
-passed=$(grep -cE '^--- PASS: ' <<<"$out" || true)
-for n in "${NAMES[@]}"; do
-  hit=$(grep -E "^--- PASS: $n \(" <<<"$out" || true)
-  [ -n "$hit" ] || { echo "FAIL: $n has no --- PASS line"; exit 1; }
-done
-[ "$passed" -eq "${#NAMES[@]}" ] || { echo "FAIL: $passed --- PASS lines for ${#NAMES[@]} tests"; exit 1; }
-skips=$(grep -E -- '--- SKIP' <<<"$out" || true)
-[ -z "$skips" ] || { echo "FAIL: a test skipped under -race:"; echo "$skips"; exit 1; }
-races=$(grep -F 'WARNING: DATA RACE' <<<"$out" || true)
-[ -z "$races" ] || { echo "FAIL: the race detector reported a race"; exit 1; }
-echo "ok: ${#NAMES[@]} tests passed under -race"
+if [ "$CONTROL_ONLY" -eq 0 ]; then
+  out=$(CGO_ENABLED=1 go test -race -count=1 -timeout 15m -v -run "$RE" . 2>&1); rc=$?
+  report_plain_run "$rc" "$out" || exit 1
+  passed=$(grep -cE '^--- PASS: ' <<<"$out" || true)
+  for n in "${NAMES[@]}"; do
+    hit=$(grep -E "^--- PASS: $n \(" <<<"$out" || true)
+    [ -n "$hit" ] || { echo "FAIL: $n has no --- PASS line"; exit 1; }
+  done
+  [ "$passed" -eq "${#NAMES[@]}" ] || { echo "FAIL: $passed --- PASS lines for ${#NAMES[@]} tests"; exit 1; }
+  skips=$(grep -E -- '--- SKIP' <<<"$out" || true)
+  [ -z "$skips" ] || { echo "FAIL: a test skipped under -race:"; echo "$skips"; exit 1; }
+  races=$(grep -F 'WARNING: DATA RACE' <<<"$out" || true)
+  [ -z "$races" ] || { echo "FAIL: the race detector reported a race"; exit 1; }
+  echo "ok: ${#NAMES[@]} tests passed under -race"
+fi
 
 # CONTROL: a test that races on purpose must be reported, or the detector did not run.
 cout=$(CGO_ENABLED=1 go test -race -tags racecanary -count=1 -run '^TestRaceCanary$' . 2>&1); crc=$?
@@ -104,14 +123,22 @@ if [ "$crc" -eq 0 ] || [ -z "$creport" ]; then
   exit 1
 fi
 echo "ok: the canary's race was reported (the detector is live)"
+[ "$CONTROL_ONLY" -eq 0 ] || { echo "control only: the suite under -race was not run"; exit 3; }
 
-[ "${1:-}" = --mutate ] || exit 0
+[ "$MUTATE" -eq 1 ] || exit 0
 
 fails=0
-mut() { # mut <label> <expected FAIL text> <python: s=source text; set s to the mutated text>
+tail15() { tail -n 15 <<<"$1" | sed 's/^/    | /'; }
+# BASELINE: the unmutated script under --control-only exits 3 with a live control; M1 and M4 rely on that mode.
+bout=$(RACE_AGENT_DIR="$AGENT_DIR" TMPDIR="$W" bash "$SELF" --control-only 2>&1); brc=$?
+if [ "$brc" -eq 3 ] && [[ "$bout" == *"control only: the suite under -race was not run"* ]] &&
+  [[ "$bout" != *"the race detector did not run"* ]]; then echo "  ok        the control-only baseline (rc=3)"
+else echo "FAIL: the control-only baseline (rc=$brc)"; tail15 "$bout"; fails=$((fails+1)); fi
+mut() { # mut <label> <expected FAIL text> <python: s=source text; set s to the mutated text> [arg to the copy]
   local label="$1" want="$2" code="$3" copy mout mrc
+  local args=("${@:4}")
   copy=$(mktemp -p "$W") || exit 2
-  cp "$HERE/test-race.sh" "$copy"
+  cp "$SELF" "$copy"
   python3 - "$copy" "$code" <<'PY' || { echo "  INERT     $label -- the mutation did not apply"; fails=$((fails+1)); return; }
 import re, sys
 p, code = sys.argv[1:3]
@@ -122,19 +149,19 @@ if ns["s"] == s:
     sys.exit(1)
 open(p, "w").write(ns["s"])
 PY
-  mout=$(RACE_AGENT_DIR="$HERE" TMPDIR="$W" bash "$copy" 2>&1); mrc=$?
+  mout=$(RACE_AGENT_DIR="$AGENT_DIR" TMPDIR="$W" bash "$copy" ${args[@]+"${args[@]}"} 2>&1); mrc=$?
   if [ "$mrc" -ne 0 ] && [[ "$mout" == *"$want"* ]]; then echo "  convicted $label"
-  else echo "  SURVIVED  $label (rc=$mrc, no '$want')"; fails=$((fails+1)); fi
+  else echo "  SURVIVED  $label (rc=$mrc, no '$want'); its last lines:"; tail15 "$mout"; fails=$((fails+1)); fi
   rm -f "$copy"
 }
 mut "M1 -race removed from every go test line" 'the race detector did not run' \
 'n = len(re.findall(r"(go test) -race\b", s))
 assert n >= 2
-s = re.sub(r"(go test) -race\b", r"\1", s)'
+s = re.sub(r"(go test) -race\b", r"\1", s)' --control-only
 mut "M2 an empty FILES list" 'no test files listed' \
 's = re.sub(r"FILES=\(\n.*?\n\)\n", "FILES=()\n", s, count=1, flags=re.S)'
 mut "M3 the regex builder drops the last name" 'the -run regex omits' \
 's = s.replace("${NAMES[*]}", "${NAMES[*]:0:${#NAMES[@]}-1}", 1)'
 mut "M4 the control's DATA RACE assertion inverted" 'the race detector did not run' \
-'s = s.replace("[ -z \"$creport\" ]", "[ -n \"$creport\" ]", 1)'
+'s = s.replace("[ -z \"$creport\" ]", "[ -n \"$creport\" ]", 1)' --control-only
 [ "$fails" -eq 0 ] && echo "== all mutations convicted" || { echo "== $fails mutation(s) not convicted"; exit 1; }

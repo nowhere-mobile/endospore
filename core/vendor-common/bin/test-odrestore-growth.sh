@@ -161,6 +161,7 @@ vpn_preconsent_off() { :; }
 a11y_apply() { :; }
 autofill_apply() { :; }
 shortcut_late() { :; }   # NWP-20261217-10
+od_hold_land_first() { return 0; }   # NWP-20261218-02
 reown_restored() { :; }
 od_relabel() { :; }
 od_label_watched() { reown_restored "$2"; od_relabel "$1" "$2"; }

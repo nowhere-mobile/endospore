@@ -12,9 +12,10 @@ import (
 	"time"
 )
 
-// NWP-20261202-02 (docs/product-decisions.md, 2026-11-10, option A): MediaProvider's external.db and internal.db
-// (with -wal, -shm, -journal, both module names) are never sealed, and a restore of an older head that still
-// carries them leaves them unwritten without withholding the receipt.
+// NWP-20261202-02 (docs/product-decisions.md, 2026-11-10, option A): MediaProvider's external.db and internal.db,
+// and since NWP-20261225-11 the photo picker's picker.db (each with -wal, -shm, -journal, both module names), are
+// never sealed, and a restore of an older head that still carries them leaves them unwritten without withholding
+// the receipt.
 
 const (
 	mpdbPkgAOSP   = "com.android.providers.media.module"
@@ -26,7 +27,7 @@ const (
 func TestMediaProviderDBRelPredicate(t *testing.T) {
 	n := 0
 	for _, pkg := range []string{mpdbPkgAOSP, mpdbPkgGoogle} {
-		for _, db := range []string{"external.db", "internal.db"} {
+		for _, db := range []string{"external.db", "internal.db", "picker.db"} {
 			for _, sfx := range []string{"", "-wal", "-shm", "-journal"} {
 				rel := pkg + "/databases/" + db + sfx
 				n++
@@ -36,8 +37,8 @@ func TestMediaProviderDBRelPredicate(t *testing.T) {
 			}
 		}
 	}
-	if n != 16 {
-		t.Fatalf("fixture: %d positives, want 16", n)
+	if n != 24 {
+		t.Fatalf("fixture: %d positives, want 24", n)
 	}
 	if !isMediaProviderDBRel("/" + mpdbPkgAOSP + "/databases/external.db") {
 		t.Errorf("a leading '/' is not trimmed")
@@ -50,6 +51,11 @@ func TestMediaProviderDBRelPredicate(t *testing.T) {
 		"Android/data/" + mpdbPkgAOSP + "/databases/external.db",
 		"x/" + mpdbPkgAOSP + "/databases/external.db",
 		mpdbPkgAOSP + "/databases/external.db-wal2",
+		mpdbPkgAOSP + "/databases/picker.db-wal2",
+		mpdbPkgGoogle + "/databases/picker.db-wal2",
+		mpdbPkgAOSP + "/databases/picker.dbx",
+		mpdbPkgGoogle + "/databases/picker.dbx",
+		"com.example.app/databases/picker.db",
 		mpdbPkgAOSP + "/files/external.db",
 		mpdbPkgAOSP + "/databases/sub/external.db",
 		"external.db",
@@ -60,8 +66,9 @@ func TestMediaProviderDBRelPredicate(t *testing.T) {
 	}
 }
 
-// mpdbTree writes a CE-shaped scope root: five MediaProvider database files under both module names, a sibling
-// database of the same package and an unrelated app file. Returns the root and the five files' exact bytes.
+// mpdbTree writes a CE-shaped scope root: seven MediaProvider database files under both module names (two of them
+// the photo picker's), a sibling database of the same package and an unrelated app file. Returns the root and the
+// seven files' exact bytes.
 func mpdbTree(t *testing.T) (src string, mpBytes int64) {
 	t.Helper()
 	src = t.TempDir()
@@ -71,6 +78,8 @@ func mpdbTree(t *testing.T) (src string, mpBytes int64) {
 		mpdbPkgAOSP + "/databases/external.db-shm":       200,
 		mpdbPkgGoogle + "/databases/internal.db":         4000,
 		mpdbPkgGoogle + "/databases/internal.db-journal": 50,
+		mpdbPkgGoogle + "/databases/picker.db":           900,
+		mpdbPkgAOSP + "/databases/picker.db-shm":         120,
 	} {
 		iwrite(t, src, rel, bytes.Repeat([]byte("M"), n))
 		mpBytes += int64(n)
@@ -162,12 +171,27 @@ func TestMediaProviderDBNotWrittenByUntarFrom(t *testing.T) {
 		t.Fatal(err)
 	}
 	ino := before.Sys().(*syscall.Stat_t).Ino
+	// NWP-20261225-11: the photo picker's database, live under the Google module, and an absent -shm under AOSP.
+	pick := mpdbPkgGoogle + "/databases/picker.db"
+	pickShm := mpdbPkgAOSP + "/databases/picker.db-shm"
+	pickLive := []byte("LIVE-PICKER")
+	iwrite(t, dir, pick, pickLive)
+	if err := os.Chtimes(filepath.Join(dir, pick), old, old); err != nil {
+		t.Fatal(err)
+	}
+	pickBefore, err := os.Stat(filepath.Join(dir, pick))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pickIno := pickBefore.Sys().(*syscall.Stat_t).Ino
 
 	var buf bytes.Buffer
 	tw := tar.NewWriter(&buf)
 	for _, e := range []struct{ name, body string }{
 		{ext, "SEALED-OLD-INDEX-LONGER-THAN-LIVE"},
 		{ext + "-wal", "SEALED-WAL"},
+		{pick, "SEALED-OLD-PICKER-LONGER-THAN-LIVE"},
+		{pickShm, "SEALED-PICKER-SHM"},
 		{mpdbApp, "app-data"},
 	} {
 		if err := tw.WriteHeader(&tar.Header{Name: e.name, Mode: 0o600, Size: int64(len(e.body)), Typeflag: tar.TypeReg, ModTime: time.Unix(1_700_000_000, 0)}); err != nil {
@@ -202,14 +226,30 @@ func TestMediaProviderDBNotWrittenByUntarFrom(t *testing.T) {
 	if _, err := os.Lstat(filepath.Join(dir, ext+"-wal")); !os.IsNotExist(err) {
 		t.Errorf("external.db-wal exists after the restore (err=%v)", err)
 	}
+	pickAfter, err := os.Stat(filepath.Join(dir, pick))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := pickAfter.Sys().(*syscall.Stat_t).Ino; got != pickIno {
+		t.Errorf("picker.db inode %d -> %d: the restore replaced the live file", pickIno, got)
+	}
+	if pickAfter.Size() != pickBefore.Size() || !pickAfter.ModTime().Equal(pickBefore.ModTime()) {
+		t.Errorf("picker.db size/mtime %d/%v -> %d/%v: the restore wrote it", pickBefore.Size(), pickBefore.ModTime(), pickAfter.Size(), pickAfter.ModTime())
+	}
+	if b, _ := os.ReadFile(filepath.Join(dir, pick)); !bytes.Equal(b, pickLive) {
+		t.Errorf("picker.db content = %q, want %q", b, pickLive)
+	}
+	if _, err := os.Lstat(filepath.Join(dir, pickShm)); !os.IsNotExist(err) {
+		t.Errorf("picker.db-shm exists after the restore (err=%v)", err)
+	}
 	if b, err := os.ReadFile(filepath.Join(dir, mpdbApp)); err != nil || string(b) != "app-data" {
 		t.Errorf("the normal file did not land: %q, %v", b, err)
 	}
-	line := "[restore] left 2 MediaProvider database file(s) of an older seal unrestored (NWP-20261202-02)"
+	line := "[restore] left 4 MediaProvider database file(s) of an older seal unrestored (NWP-20261202-02)"
 	if c := strings.Count(errOut, line); c != 1 {
 		t.Errorf("stderr holds the line %d times, want 1; stderr:\n%s", c, errOut)
 	}
-	if strings.Contains(errOut, "external.db") {
+	if strings.Contains(errOut, "external.db") || strings.Contains(errOut, "picker.db") {
 		t.Errorf("stderr names a path: %s", errOut)
 	}
 }

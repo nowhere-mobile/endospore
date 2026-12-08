@@ -88,6 +88,11 @@ NfcFido2:shuttle - apdu-shuttle # the FIDO2-NFC-* verb comes from the caller'
 # File:method -> VERB[,VERB]. Helper calls whose first argument is not a literal, resolved by hand.
 export NONLITERAL='ChooserActivity:ownerKeyAsync -> OWNER-KEY-NEW,OWNER-KEY-ENSURE # msg = verb + ...
 ChooserActivity:changeOwnerPass -> OWNER-KEY-REWRAP # OwnerPassChange.rewrapRequest
+RelayRing:ring -> RELAY-RING # RelayCalls.ringFrame, a one-line ERR-OFF / DENIED / ERR / OK <class> / OK ring reply (NWP-20261128-67)
+RelayRing:cancel -> RELAY-RING-CANCEL # RelayCalls.cancelFrame, a one-line ERR-OFF / DENIED / ERR / ERR-NOCALL / OK cancel reply
+RelayHandoffReceiver:open -> RELAY-OPEN # RelayCalls.openFrame, a one-line reply (OK ring ... / OK cancel ... / ERR-...) (NWP-20261220-18)
+RelayHandoffReceiver:repair -> RELAY-PAIR # RelayCalls.pairFrame per SIM RELAY-STATUS lists on, a one-line OK / OK UNCHANGED / ERR-... reply (NWP-20261221-05)
+RelayHandoffReceiver:repairLater -> RELAY-ENDPOINT # RelayCalls.endpointFrame, a one-line OK / OK UNCHANGED / ERR-... / BUSY reply (NWP-20261224-11)
 ChooserActivity:buildOwnerInboxScreen -> GET-OWNER-INBOX # ownerInboxReq, read with roundTripLinesOrNull
 ChooserActivity:buildOwnerInboxItemScreen -> READ-OWNER-ITEM # ownerInboxReq, read with roundTripLines
 ChooserActivity:doGateRollback -> ROLLBACK-GATE # gateRollbackRequest
@@ -102,7 +107,8 @@ ProfileActivity:runTieVerb -> SE-TIE,SE-UNTIE # verb parameter
 ProfileActivity:addCreditsScreen -> CLAIM,CLAIM2 # PlanChoice.claimRequest
 ProfileActivity:buildStorageCard -> REPAIR-WALLET # WalletRepairCopy.CHECK_REQUEST / CONFIRM_REQUEST, one-line replies
 ProfileActivity:showConfirm -> GET-CLAIM-NOTICE,CLAIM-NOTICE-SHOWN # ClaimNoticeCopy.GET_REQUEST / ackRequest(n), one-line replies
-ProfileActivity:relayCallsRow -> RELAY-PAIR,RELAY-OFF # a ternary on the switch state, a one-line OK / OK UNCHANGED / ERR-... reply (NWP-20261217-11)
+ProfileActivity:relayCallsRow -> RELAY-PAIR,RELAY-OFF # a ternary on the switch state: RelayCalls.pairFrame (NWP-20261220-18) or the RELAY-OFF literal, a one-line OK / OK UNCHANGED / ERR-... reply (NWP-20261217-11)
+ProfileActivity:addDeleteFolderLink -> DELETE-MEDIA-FOLDER # DeleteFolderPlan.queryRequest read with sendDaemonMulti (OK <token> <n>, then one line per file); applyRequest read with sendDaemon, a one-line OK <deleted> <skipped> <failed> / refusal reply (NWP-20261218-14)
 ProfileActivity:probeSession -> GET-SESSION-TYPE,GET-OFFLINE,GET-SESSION-NAME,OTA-AFTER-LOGOFF # the Sender ProfileProbe.run asks (the verb comes from ProfileProbe), one-line replies; OTA-STATUS stays a literal roundTripLines
 TelArrival:untilAnswered -> SEAL-TEL,SEAL-MMS # telRequest / mmsRequest from SmsDeliverReceiver
 UnarchiveService:sweepAuto -> AUTO-SWEEP-APP # SweepOutcome.request, a one-line OK / ERR-ARG reply
@@ -127,8 +133,8 @@ RESTORE-ODDATA UnarchiveService:restoreOnlyLocked 1 # same: one name, one line; 
 RESTORE-ODDATA UnarchiveService:materializeLocked 1 # same: one name, one line
 RESTORE-ODDATA UnarchiveService:materializeMember 1 # same: one name, one line'
 # Every verb read through a MULTI helper.
-export KNOWN_MULTI='FETCH-APP FETCH-ICON GET-APPS GET-BINDINGS GET-CATALOG GET-DOZE-APPS GET-HEALTH GET-INGEST GET-LOGOFF-REFUSAL
-GET-MEDIA-APP-PROGRESS GET-MEDIA-STATUS GET-OTA-TIME GET-OWNER-INBOX GET-PREFS GET-RELOGIN GET-SEAL-BLIND
+export KNOWN_MULTI='FETCH-APP FETCH-ICON GET-APPS GET-BINDINGS GET-CATALOG GET-DISCARD-NOTICE GET-DISCARD-NOW GET-DOZE-APPS GET-HEALTH GET-INGEST GET-LOGOFF-REFUSAL
+GET-MEDIA-APP-PROGRESS GET-MEDIA-STATUS GET-OTA-TIME GET-OWNER-INBOX GET-PREFS GET-REC-PLAN GET-RELOGIN GET-SEAL-BLIND
 GET-SNAPSHOTS GET-STORAGE-BREAKDOWN GET-STORAGE-BREAKDOWN-CACHED GET-STORE GET-TELINGEST GET-WIFI-MIRROR GRANT-PERMS LIST-FIDO2
 LIST-MEDIA-APPS LIST-UNITS OTA-NOTES OTA-STATUS READ-OWNER-ITEM RELAY-STATUS REPORT-ISSUE RESTORE-ODDATA
 SEAL-DELTA SEAL-DELTA-WALK SEARCH-APPS SE-PROGRESS TEL-LIVE-OWNED TEL-OWNED-ICCIDS TEL-OWNED-LABELS'

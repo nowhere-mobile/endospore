@@ -2,10 +2,11 @@
 # test-landed-media-reseal.sh [--mutate] -- runs the landed-media reseal cases (landed_media_reseal_test.go;
 # NWP-20261217-25): the first #media seal after a boot, over the files the after-gate lander landed, writes no chunk of
 # file content, reuses and net-skips every file chunk, publishes the head it restored, and sends no more bytes than an
-# unchanged warm seal; a span that fails its check records nothing. --mutate
-# re-runs them against a COPY of the package with each part broken in turn; the tree is never touched. Each mutant must
-# be CONVICTED by a real `--- FAIL`; one that fails to apply or to compile is a failure. The control mutant (a comment)
-# must SURVIVE.
+# unchanged warm seal; a span that fails its check records nothing. NWP-20261220-19: the same holds for a new agent
+# process with the state dir kept, restarted after or during the landing; a binary that recorded nothing is measured.
+# --mutate re-runs them against a COPY of the package with each part broken in turn; the tree is never touched. Each
+# mutant must be CONVICTED by a real `--- FAIL`; one that fails to apply or to compile is a failure. The control mutant
+# (a comment) must SURVIVE.
 set -uo pipefail
 cd "$(dirname "$0")"
 W=$(mktemp -d) || exit 2
@@ -32,16 +33,20 @@ open(p, 'w').write(n)
 PY
   )
 }
-# mut <label> <file> <expr>: the mutant must be convicted.
+# mut <label> <file> <expr> [<test>]: the mutant must be convicted; given <test> (a go test -v name, subtest spaces as
+# underscores), by that test's own `--- FAIL` line, so an unrelated failure is never its conviction.
 mut() {
-  local label=$1 file=$2 expr=$3 P res rc
+  local label=$1 file=$2 expr=$3 want=${4:-} P res rc
   P=$(mktemp -d -p "$W") || { fails=$((fails+1)); return; }
   cp -a . "$P/agent" && rm -f "$P"/agent/*.orig
   if ! apply "$P/agent" "$file" "$expr"; then
     echo "  INERT     $label -- the mutation did not apply"; fails=$((fails+1)); rm -rf "$P"; return
   fi
   res=$(cd "$P/agent" && "${RUN[@]}" 2>&1); rc=$?
-  score_mutant "$label" "$rc" "$res" || fails=$((fails+1))
+  if ! score_mutant "$label" "$rc" "$res"; then fails=$((fails+1))
+  elif [ -n "$want" ] && [[ "$res" != *"--- FAIL: $want "* ]]; then
+    echo "  WRONG     $label -- convicted, but not by $want"; tail -n 15 <<<"$res"; fails=$((fails+1))
+  fi
   rm -rf "$P"
 }
 # control <label> <file> <expr>: a mutant that changes no behaviour, which must SURVIVE.
@@ -81,6 +86,15 @@ mut "M6 the lander's manifest record removed" media_lander.go \
 # M7: _FirstSealAfterABootSendsNoLandedChunk/landed convicts it (a new head and the byte bound: the directory chunks).
 mut "M7 the lander's parent mtime restore removed" media_lander.go \
   "$(one "r'\t\t\t\t\t_ = os\.Chtimes\(dir, parentMt, parentMt\)[^\n]*\n'" "''")"
+# M8: _FirstSealAfterANewAgentWithNoReboot/restarted_after_the_landing convicts it (the new agent's run present-skips 7,
+# not 0: the roster it ignores holds every landed rel). NWP-20261220-19.
+mut "M8 the landed roster ignored in landBackground" media_lander.go \
+  "$(one "r'held := loadLandedRoster\(in\.ref, in\.dk\)'" "'held := func(string) bool { return false }'")" \
+  "TestLandedMediaReseal_FirstSealAfterANewAgentWithNoReboot/restarted_after_the_landing"
+# M9: _FirstSealAfterANewAgentWithNoReboot/restarted_mid-landing convicts it (the stopped run reports 0 pending, not 4).
+mut "M9 a stopped run's rest dropped" media_lander.go \
+  "$(one "r'(if in\.stop\(\) \{\n\t+)next = append\(next, q\.rest\(\)\.\.\.\)'" "lambda m: m.group(1) + '_ = q.rest()'")" \
+  "TestLandedMediaReseal_FirstSealAfterANewAgentWithNoReboot/restarted_mid-landing"
 # C1: a comment changes no behaviour, so the suite must pass.
 control "C1 a comment reworded" media_lander.go \
   "$(one "r'// The name is contentCachePath\'s, under dir instead of NOWHERE_BLOBCACHE\.'" "'// The file name is contentCachePath\'s, under dir instead of NOWHERE_BLOBCACHE.'")"

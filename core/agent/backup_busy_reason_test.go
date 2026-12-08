@@ -128,3 +128,39 @@ func TestHandleBackupLogsItsRefusal(t *testing.T) {
 		stop()
 	})
 }
+
+// NWP-20261225-19: the dispatcher's own BUSY for BACKUP (another writer holds sessionMu) leaves one login.log line,
+// so a Back up now tap refused there is not silent. The reply stays a bare BUSY (ReplyCopy.backupBusy's generic
+// text). The DELETE control proves the line is BACKUP's alone: every other TryLock verb logs answerBusy's line instead
+// (NWP-20261226-07, TestBusyReplyTryLockLogged).
+func TestBackupBusyAtSessionLockIsLogged(t *testing.T) {
+	const line = "[logind] manual backup refused BUSY: session-lock\n"
+	send := func(req string) (string, string) {
+		t.Helper()
+		var got string
+		logged := captureStderr(t, func() {
+			sessionMu.Lock()
+			defer sessionMu.Unlock()
+			got = replyWhileHeld(t, 5*time.Second, req, strings.TrimSpace(req))
+		})
+		return got, logged
+	}
+
+	got, logged := send("BACKUP\n")
+	if got != "BUSY" {
+		t.Fatalf("BACKUP while sessionMu is held replied %q, want exactly BUSY", got)
+	}
+	if n := strings.Count(logged, line); n != 1 {
+		t.Errorf("BACKUP refused at the session lock logged %q %d time(s), want once; stderr was %q", line, n, logged)
+	}
+
+	t.Run("DELETE control", func(t *testing.T) {
+		got, logged := send("DELETE\n")
+		if got != "BUSY" {
+			t.Fatalf("DELETE while sessionMu is held replied %q, want exactly BUSY", got)
+		}
+		if strings.Contains(logged, "manual backup refused BUSY: session-lock") {
+			t.Errorf("a DELETE refused at the session lock was logged as a backup; stderr was %q", logged)
+		}
+	})
+}

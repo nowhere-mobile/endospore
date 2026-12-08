@@ -78,7 +78,7 @@ func handleClaimNoticeShown(conn net.Conn, dest, arg string) {
 	defer unlock()
 	switch state {
 	case walletLockBusy:
-		fmt.Fprint(conn, "BUSY\n")
+		answerBusy(conn, "CLAIM-NOTICE-SHOWN", busyWalletBusy)
 		return
 	case walletLocked:
 	default:

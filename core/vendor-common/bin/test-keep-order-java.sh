@@ -170,7 +170,7 @@ IFS= read -r -d '' P_WRITEORDER <<'EOF'
             if (StoreInstaller.reorderKeepLines(app, order)) return;
             runOnUiThread(() -> {
                 if (isFinishing() || isDestroyed()) return;
-                android.widget.Toast.makeText(this, KeepOrder.ORDER_NOT_SAVED, android.widget.Toast.LENGTH_SHORT).show();
+                noticeSheet(PopupSheet.Tone.WARNING, KeepOrder.ORDER_NOT_SAVED);
                 // a later drag or move is queued (its own outcome rules), or the owner left Your apps (it reads the file anew)
                 if (write != keepOrderWrites || !list.isAttachedToWindow()) return;
                 showYourApps();
@@ -346,7 +346,7 @@ IFS= read -r -d '' P_ONWAKE <<'EOF'
                     final boolean held = wakeHeld[0];
                     runOnUiThread(() -> {
                         if (isFinishing() || isDestroyed()) return;
-                        android.widget.Toast.makeText(this, KeepOrder.WAKE_NOT_SAVED, android.widget.Toast.LENGTH_SHORT).show();
+                        noticeSheet(PopupSheet.Tone.WARNING, KeepOrder.WAKE_NOT_SAVED);
                         if (wakeTaps[0] != tap) return; // a later tap is queued: its own outcome sets the check
                         wakeReverting[0] = true;
                         wake.setChecked(held);
@@ -592,10 +592,12 @@ mut "W3 an unsaved check still wakes the app"          P 's/(                   
 mut "W4 the revert shows the tap, not the file"        P 's/wake\.setChecked\(held\);/wake.setChecked(on);/' || fails=$((fails+1))
 mut "W5 the revert re-runs the listener"               P 's/            if \(wakeReverting\[0\]\) return;\n//' || fails=$((fails+1))
 mut "W6 an earlier tap's revert overwrites a later tap" P 's/                        if \(wakeTaps\[0\] != tap\) return;[^\n]*\n//' || fails=$((fails+1))
-mut "W7 a failed wake write says nothing"              P 's/                        android\.widget\.Toast\.makeText\(this, KeepOrder\.WAKE_NOT_SAVED[^\n]*\n//' || fails=$((fails+1))
+mut "W7 a failed wake write says nothing"              P 's/                        noticeSheet\(PopupSheet\.Tone\.WARNING, KeepOrder\.WAKE_NOT_SAVED[^\n]*\n//' || fails=$((fails+1))
 mut "W8 the drag's result is dropped again"            P 's/            if \(StoreInstaller\.reorderKeepLines\(app, order\)\) return;/            StoreInstaller.reorderKeepLines(app, order);\n            if (true) return;/' || fails=$((fails+1))
 mut "W9 a failed order is not redrawn"                 P 's/(!list\.isAttachedToWindow\(\)\) return;\n)                showYourApps\(\);\n/${1}/' || fails=$((fails+1))
-mut "W10 a failed order says nothing"                  P 's/                android\.widget\.Toast\.makeText\(this, KeepOrder\.ORDER_NOT_SAVED[^\n]*\n//' || fails=$((fails+1))
+mut "W10 a failed order says nothing"                  P 's/                noticeSheet\(PopupSheet\.Tone\.WARNING, KeepOrder\.ORDER_NOT_SAVED[^\n]*\n//' || fails=$((fails+1))
+mut "W13 a failed wake write (a failure) at ROUTINE tone" P 's/noticeSheet\(PopupSheet\.Tone\.WARNING, KeepOrder\.WAKE_NOT_SAVED\);/noticeSheet(PopupSheet.Tone.ROUTINE, KeepOrder.WAKE_NOT_SAVED);/' || fails=$((fails+1))
+mut "W14 a failed order toasted again"                 P 's/noticeSheet\(PopupSheet\.Tone\.WARNING, KeepOrder\.ORDER_NOT_SAVED\);/android.widget.Toast.makeText(this, KeepOrder.ORDER_NOT_SAVED, android.widget.Toast.LENGTH_SHORT).show();/' || fails=$((fails+1))
 mut "W11 the wake words claim a save"                  O 's/WAKE_NOT_SAVED = "[^"]*";/WAKE_NOT_SAVED = "Saved.";/' || fails=$((fails+1))
 mut "W12 the order words are empty"                    O 's/ORDER_NOT_SAVED = "[^"]*";/ORDER_NOT_SAVED = "";/' || fails=$((fails+1))
 mut "W13 the revert reads the file anew"               P 's/final boolean held = wakeHeld\[0\];/final boolean held = UnarchiveService.wakeOnRestore(app, pkg);/' || fails=$((fails+1))

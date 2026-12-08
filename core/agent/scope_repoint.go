@@ -345,11 +345,25 @@ func repointScopes(base, name string, idx map[string]scopeRec, newpass string, d
 	if len(carry) > 0 {
 		next[scopeBillRetagKey] = billRetagRec(carry)
 	}
+	// NWP-20261218-08 (§11.5): each !bill record above gets its W twin, slot for slot. The reads of idx above
+	// recorded the pairs the old twins named, and a rotation (profileRefV2 at oldpass) or a recovery (!wauth)
+	// recorded the key this change moves off, so writeAuthFor names every W this session knows.
+	for _, k := range []string{scopeBillPrevKey, scopeBillMidKey, scopeBillRetagKey} {
+		setWauthTwin(next, k)
+	}
 	// NWP-20261122-12 (Q026): the SSAID userkey record is CARRIED VERBATIM from the pre-change index, never
 	// re-derived: it exists to outlive the passphrase that derived it, and `next` is a fresh map, so without
 	// this line every rotation and every recovery would drop it.
 	if uk := ssaidOf(idx); uk != "" {
 		next[scopeSsaidKey] = ssaidRec(uk)
+	}
+	// NWP-20261226-08 (h58 #1, docs/product-decisions.md, 2026-11-04): the seal round record is CARRIED VERBATIM too.
+	// It outlives the passphrase like !ssaid: it is sealed under the DK, which a credential change does not touch, so
+	// the restore after a passphrase change still says the last save did not finish. A credential change is not a seal
+	// round, so it neither clears the record nor writes one; the next bare seal that lands still clears it. It is not
+	// parsed here: a malformed entry reads as none at restore (roundOf), so carrying it changes nothing a reader sees.
+	if r, ok := idx[scopeRoundKey]; ok && r.Ref != "" {
+		next[scopeRoundKey] = r
 	}
 	return next, superseded, nil
 }

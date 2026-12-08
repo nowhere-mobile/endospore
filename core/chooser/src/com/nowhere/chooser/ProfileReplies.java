@@ -33,10 +33,16 @@ final class ProfileReplies {
      *  writePrefetchMetered already words this way (NWP-20261007-08). A pref that was not saved says so. */
     static String tzToast(boolean saved, String reply, String olson) {
         if (!saved) return "Couldn't save the time zone. Try again.";
-        String r = trim(reply);
-        if (r.startsWith("OK APPLIED") || r.startsWith("OK AUTO")) {
+        if (tzApplied(reply)) {
             return (olson == null || olson.isEmpty()) ? "Time zone: Automatic" : "Time zone: " + olson;
         }
         return "Saved. It takes effect from your next sign-in.";
+    }
+
+    /** Whether a SET-TZ reply says the zone is live now: OK APPLIED or OK AUTO (NWP-20261225-18: the Profile screen
+     *  shows no notice then, since the Time zone row shows the choice). */
+    static boolean tzApplied(String reply) {
+        String r = trim(reply);
+        return r.startsWith("OK APPLIED") || r.startsWith("OK AUTO");
     }
 }

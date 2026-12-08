@@ -6,11 +6,12 @@
 # per-SIM gate switch in owner mode, default on. The daemon half is GET-BINDINGS' "RELAY-OFF <iccid>" lines and
 # SET-SIM-RELAY (NWP-20261214-03). RelaySwitch (a pure class, no android import) reads the marks, says whether a SIM's
 # switch is on, and maps SET-SIM-RELAY's reply to the switch's state; it is compiled here with BindFormFields (its iccEq)
-# and its cases (K1-K6). The SOURCE CHECKS (U1-U5) hold ChooserActivity, on its code with the comments stripped: the two
+# and its cases (K1-K7). The SOURCE CHECKS (U1-U5) hold ChooserActivity, on its code with the comments stripped: the two
 # approved strings occur exactly once each (U1), the row is added only for a SIM with a binding line (U2), the only
 # SET-SIM-RELAY send runs on a started worker thread (U3), its reply goes through RelaySwitch.afterSet, restores the
 # switch with the listener detached and shows the screen's failure line (U4), and the binding check and the switch's
-# state come from one GET-BINDINGS read (U5). Source checks run first and each failure is printed; the helper's
+# state come from one GET-BINDINGS read (U5), and NWP-20261220-21: the switch is added only when RelaySwitch.flagOff of
+# that same read is false, so while NOWHERE_CALL_RELAY is off the form shows no switch (U6). Source checks run first and each failure is printed; the helper's
 # absence is reported after them.
 #
 # ⚠ IT FAILS WHEN THERE IS NO JAVAC, IT NEVER SKIPS. javac comes from PATH, else from the build host's JDK below.
@@ -76,6 +77,8 @@ OFF='final java.util.Set<String> relayOff = RelaySwitch.offIccids(lines);'
 HAS='if (sums != null && sums != TelArrival.DAMAGED_BINDINGS) for (String[] e : sums) if (e.length >= 5 && iccEq(sim.iccid, e[1])) { hasLine = true; break; }'
 BOUND='final boolean bound = hasLine;'
 GUARD='if (!bound) return;'
+FLAG='final boolean flagOff = RelaySwitch.flagOff(lines);'
+FGUARD='if (flagOff) return;'
 STATE='final boolean[] relayNow = {RelaySwitch.isOn(sim.iccid, relayOff)};'
 AFTER='relayNow[0] = RelaySwitch.afterSet(r, wanted, previous);'
 RESTORE='sw.setOnCheckedChangeListener(null); sw.setChecked(relayNow[0]); sw.setOnCheckedChangeListener(self);'
@@ -116,6 +119,12 @@ suite() {
   if [ "$(cnt "$rd" 'bindingReply()')" != 1 ] || [ "$(cnt "$rd" 'bindingSummaries()')" != 0 ] || [ "$a" -eq 0 ] || [ "$b" -le "$a" ] || [ "$c" -le "$a" ] \
      || [ "$(cnt "$rd" "$STATE")" != 1 ] || [ "$(at "$rd" 'new Thread(() -> {')" -ge "$a" ] || [ "$(cnt "$rd" '}, "nowhere-sim-relay-read").start();')" != 1 ]; then
     echo "  CHECK U5 the bound test and the switch's state do not come from one GET-BINDINGS read on a worker thread" >&2; bad=1; fi
+  # U6: the flag comes from U5's read (after it, on the worker thread, before the UI hand-off), and its guard returns
+  # before the switch is made.
+  a=$(at "$rd" "$READ"); b=$(at "$rd" "$FLAG"); c=$(at "$rd" 'runOnUiThread(() -> {'); g=$(at "$rd" "$FGUARD")
+  if [ "$(cnt "$rd" "$FLAG")" != 1 ] || [ "$(cnt "$rd" "$FGUARD")" != 1 ] || [ "$(cnt "$rd" 'flagOff(')" != 1 ] \
+     || [ "$a" -eq 0 ] || [ "$b" -le "$a" ] || [ "$c" -le "$b" ] || [ "$g" -le "$c" ] || [ "$(at "$rd" 'final android.widget.Switch relaySw')" -le "$g" ]; then
+    echo "  CHECK U6 the switch is not added only when RelaySwitch.flagOff of the one GET-BINDINGS read is false" >&2; bad=1; fi
   # F0: the helper itself -- missing (origin/main) is reported AFTER the source checks, so all failures show.
   [ -f "$copy" ] || { echo "  FAIL  RelaySwitch.java does not exist" >&2; return 1; }
   if grep -q 'android\.' "$copy"; then echo "  FAIL  RelaySwitch.java mentions android. -- it must stay java.* only" >&2; bad=1; fi
@@ -165,4 +174,7 @@ mut "M1 isOn's default is off"            "--- FAIL K1 no RELAY-OFF line, bound 
 mut "M2 afterSet never reverts"           "--- FAIL K6 \"NOTFOUND\" keeps it off"          copy 's/\? wanted : previous;/? wanted : wanted;/' || fails=$((fails+1))
 mut "M3 isOn matches without iccEq"       "--- FAIL K3 filler on the mark is off"          copy 's/BindFormFields\.iccEq\(iccid, m\)/m.equals(iccid)/' || fails=$((fails+1))
 mut "M4 the bound-only guard is removed"  "CHECK U2"                                       act  's/\n[ ]*if \(!bound\) return;[^\n]*//' || fails=$((fails+1))
+mut "M5 flagOff is true on BUSY"          "--- FAIL K7 BUSY with the line is not off"      copy 's/!lines\.get\(0\)\.trim\(\)\.equals\("OK"\)\) return false;/!lines.get(0).trim().equals("OK") \&\& !lines.get(0).trim().equals("BUSY")) return false;/' || fails=$((fails+1))
+mut "M6 the flag guard is removed"        "CHECK U6"                                       act  's/\n[ ]*if \(flagOff\) return;[^\n]*//' || fails=$((fails+1))
+mut "M7 a second GET-BINDINGS read for the flag" "CHECK U5"                                act  's/RelaySwitch\.flagOff\(lines\)/RelaySwitch.flagOff(bindingReply())/' || fails=$((fails+1))
 [ "$fails" -eq 0 ] && echo "== all mutations convicted" || { echo "== $fails mutation(s) not convicted"; exit 1; }

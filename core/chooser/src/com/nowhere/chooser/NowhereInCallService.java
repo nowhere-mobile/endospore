@@ -31,6 +31,9 @@ import java.util.Map;
  *  - UI (B4.b): surface a full-screen IncomingCallActivity so an open line can be ANSWERED at the gate (or
  *    during cold-lock, over the insecure keyguard, without unlocking). The activity is a thin view; THIS
  *    service is the single source of truth for the Call and for sealing/scrubbing.
+ *  - RELAY (NWP-20261128-67, call relay R4a): hand each adopted incoming call to RelayRing, which asks the daemon to
+ *    ring the owner's other phones (RELAY-RING) and cancels that ring when the call is answered here or ends. The
+ *    daemon applies the relay's rules (docs/call-relay.md 8); the call on this phone is unchanged.
  *
  * Records ONLY when user 0 is foreground; a call arriving while a ROAMED user is foreground is left to the
  * native path (the V1 case, a later slice). The whole surface runs in the persistent user-0 chooser process
@@ -47,6 +50,7 @@ public final class NowhereInCallService extends InCallService {
     static volatile NowhereInCallService INSTANCE;      // set in onCreate, cleared in onDestroy
     private final Handler main = new Handler(Looper.getMainLooper());
     private final Map<Call, Recorder> recorders = new HashMap<>(); // one Recorder per live call (seal-once)
+    private final Map<Call, RelayRing> relays = new HashMap<>();   // NWP-20261128-67: one relay offer per adopted call
     private Call current;                                // the single call we SURFACE (single-line gate)
     private Call pendingEnd;                             // NWP-20261114-02: an answered call an emergency callback displaced
     private volatile UiListener ui;                      // non-null only while the activity is bound
@@ -138,6 +142,7 @@ public final class NowhereInCallService extends InCallService {
         Recorder r = new Recorder(getApplicationContext());
         recorders.put(call, r);
         call.registerCallback(r);
+        offerRelay(call);
         if (current == null) {
             // First inbound: surface the full-screen answer UI.
             current = call;
@@ -208,6 +213,48 @@ public final class NowhereInCallService extends InCallService {
         return false;
     }
 
+    /** NWP-20261128-67 (call relay R4a, docs/call-relay.md 4.1): hand the adopted call to the relay -- RELAY-RING,
+     *  which rings the owner's other phones when every rule of docs/call-relay.md 8 passes -- and cancel the ring
+     *  when the call is answered here or ends (relayEnds; onCallRemoved is the backstop, as for the Recorder).
+     *  otherCallUp is read here, on Telecom's thread: any other call phone A still has up, of either direction
+     *  (8.4: one relayed call at a time). The offer never changes this call: a throw leaves the gate as it was.
+     *  NWP-20261223-04 (R5a): when the ring's reply brings its call id, holdForRelay registers the call with
+     *  RelayCarrierHost under that id, on the main looper. Nothing here answers the call. */
+    private void offerRelay(Call call) {
+        try {
+            if (relays.containsKey(call)) return;
+            boolean otherCallUp = false;
+            for (Call c : getCalls()) {
+                if (c == call) continue;
+                int st = c.getState();
+                if (st != Call.STATE_DISCONNECTED && st != Call.STATE_DISCONNECTING) { otherCallUp = true; break; }
+            }
+            final RelayRing[] mine = new RelayRing[1];
+            mine[0] = RelayRing.offer(getApplicationContext(), call, ActivityManager.getCurrentUser(), otherCallUp,
+                    id -> main.post(() -> holdForRelay(call, mine[0], id)));
+            relays.put(call, mine[0]);
+            call.registerCallback(relayEnds);
+        } catch (Throwable t) {
+            android.util.Log.w("NowhereChooser", "relay ring offer", t);
+        }
+    }
+
+    /** NWP-20261223-04 (R5a): on the main looper, the RelayCarrierHost registry's only thread. Only while the ring is
+     *  still this call's: a call onCallRemoved removed in the meantime is never registered. */
+    private void holdForRelay(Call call, RelayRing ring, String id) {
+        if (ring == null || relays.get(call) != ring) return;
+        RelayCarrierHost.register(id, call);
+    }
+
+    /** Ends a call's relay ring once it is answered here or on its way out (RelayRing.endsRing). */
+    private final Call.Callback relayEnds = new Call.Callback() {
+        @Override public void onStateChanged(Call call, int state) {
+            if (!RelayRing.endsRing(state)) return;
+            RelayRing ring = relays.get(call);
+            if (ring != null) ring.end();
+        }
+    };
+
     /** NWP-20261114-02: move the screen from the current call to `next`. uiForward leaves the old call first, so
      *  its later DISCONNECTED never finishes the screen; the bound screen then repaints from currentCall(). A
      *  DISCONNECTED or DISCONNECTING state is never forwarded here: either would finish the screen, and that
@@ -259,6 +306,14 @@ public final class NowhereInCallService extends InCallService {
             if (r != null) r.finish(call);
         } catch (Throwable t) {
             android.util.Log.w("NowhereChooser", "onCallRemoved seal", t);
+        }
+        try { // NWP-20261128-67: the relay ring's backstop, for the same reason; end() runs once
+            RelayRing ring = relays.remove(call);
+            if (ring != null) ring.end();
+            RelayCarrierHost.unregister(call); // NWP-20261223-04: the carrier leg's hold ends with the call
+            call.unregisterCallback(relayEnds);
+        } catch (Throwable t) {
+            android.util.Log.w("NowhereChooser", "onCallRemoved relay", t);
         }
         if (call == pendingEnd) {
             pendingEnd = null; // NWP-20261114-02: the displaced answered call ended; its Recorder sealed it above

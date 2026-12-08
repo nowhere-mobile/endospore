@@ -21,6 +21,8 @@
 # always-on VPN, fixed tokens, no name). bootwake_vpnapp is extracted too; `pm query-services` answers from $ROOT/svc
 # and `settings` from $ROOT/aov.
 # NWP-20261210-16 (the R cases, R mutants): the log line also reads the stopped flags back after the pass, as counts.
+# NWP-20261220-03 (the P cases, P mutants): a package the query leaves out (a receiver declared exported=false) is
+# found in its own `dumpsys package` (stubbed: $ROOT/dump.<pkg>), from the -3 listing ($ROOT/third) or the srcunit.
 # NWP-20261211-11 (the V12 NOSRC and V13 NOSRC cases, NOSRC mutants): kind `vpnonly` (an app that RESTORE-ODDATA answered
 # `OK NOSRC` for) runs only the deferred always-on VPN apply and sends nothing. V12 NOSRC runs the REAL vpn_deferred_retry
 # chain (vpn_apply_choice, vpn_pick_consume, vpn_diag_note, extracted too) with the helper, `cmd` and `settings` stubbed
@@ -101,6 +103,14 @@ n=$(nleft "$RA")
 #   pm query-services --user U ... -a <ACTION>         -> recorded with its flags; answers $ROOT/svc
 #   settings ...                                       -> recorded; answers $ROOT/aov
 #   date (no argument)                                 -> records in $ROOT/atline whether $RES exists yet
+#   date +%s, when $ROOT/clock exists                  -> a fake clock: each call adds 5 to $ROOT/clock and prints it
+#   pm list packages --user U -3                       -> $ROOT/third (NWP-20261220-03); recorded as `list3 user=U`,
+#                                                         never in $ROOT/lists
+#   dumpsys package <pkg>                              -> $ROOT/dump.<pkg> (nothing when absent), exit 0; exit 1 after
+#                                                         the output when $ROOT/dumpfail.<pkg> exists; recorded as
+#                                                         `dump <pkg>`. With $ROOT/dumpsleep it marks itself in
+#                                                         $ROOT/inflight for 0.3 s and records the count it saw in
+#                                                         $ROOT/maxin
 STUBS=$(cat <<'EOF'
 # NWP-20261130-04: test-vpn-apply-on-install.sh runs the real one in this arm. Here it records its place (V11).
 # NWP-20261211-06: it sets VPN_DR_WHY as the real one does; the VPN lines end with it (vp below).
@@ -114,12 +124,26 @@ date(){
   if [ $# = 0 ]; then
     if [ -e "$RES" ]; then echo present >> "$ROOT/atline"; else echo absent >> "$ROOT/atline"; fi
   fi
+  if [ "${1:-}" = +%s ] && [ -e "$ROOT/clock" ]; then
+    _st_t=$(cat "$ROOT/clock"); _st_t=$((_st_t + 5)); echo "$_st_t" > "$ROOT/clock"; echo "$_st_t"; return 0
+  fi
   command date "$@"
+}
+dumpsys(){
+  [ "$1" = package ] || { echo "unexpected dumpsys $*" >> "$ROOT/calls"; return 0; }
+  echo "dump $2" >> "$ROOT/calls"
+  if [ -e "$ROOT/dumpsleep" ]; then
+    : > "$ROOT/inflight/$2"; ls "$ROOT/inflight" | grep -c . >> "$ROOT/maxin"; sleep 0.3; rm -f "$ROOT/inflight/$2"
+  fi
+  [ -e "$ROOT/dump.$2" ] && cat "$ROOT/dump.$2"
+  [ -e "$ROOT/dumpfail.$2" ] && return 1
+  return 0
 }
 timeout(){ shift 3; echo "via-timeout $1 $2" >> "$ROOT/tcalls"; "$@"; }
 pm(){
   case "$1" in
     list)
+      if [ "${5:-}" = -3 ]; then echo "list3 user=$4" >> "$ROOT/calls"; cat "$ROOT/third" 2>/dev/null; return 0; fi
       echo "list user=$4" >> "$ROOT/calls"
       if [ -e "$RES" ]; then echo "list res=yes" >> "$ROOT/lists"; else echo "list res=no" >> "$ROOT/lists"; fi
       [ -e "$ROOT/listfail" ] && return 0
@@ -204,7 +228,7 @@ NAMES="com.nowhere.chooser android com.car.key com.vpn.tail com.clock com.dup co
 session() {
   local d n
   d=$(mktemp -d -p "$W"); mkdir -p "$d/pk" "$d/state" "$d/data/user/10" "$d/data/user_de/10" "$d/data/media/10/Android/data" \
-    "$d/data/media/10/Android/obb"
+    "$d/data/media/10/Android/obb" "$d/inflight"
   ( : > "$d/calls" ); ( : > "$d/tcalls" ); ( : > "$d/log" ); ( : > "$d/lists" )
   for n in com.nowhere.chooser=false android=false com.car.key=true com.vpn.tail=false com.clock=true com.dup=true \
            com.plain=true com.held=true; do
@@ -220,6 +244,9 @@ session() {
   # the always-on VPN setting. Every other srcunit reads `no` and writes no VPN line.
   printf '%s\n' 'Services:' '  com.vpn.tail/com.tailscale.ipn.IPNService' '  com.other.vpn/.V' > "$d/svc"
   printf '%s\n' com.vpn.tail > "$d/aov"
+  # NWP-20261220-03: the third-party listing (pm list packages -3): the session's own apps. com.plain is the one the
+  # queries do not list, so it is the one package-dump read of the standard session (it has no dump: it adds nothing).
+  printf 'package:%s\n' com.car.key com.vpn.tail com.clock com.dup com.plain com.held > "$d/third"
   printf '%s\n' "$d"
 }
 # run <root> [srcunit] [budget] [kind] [body]: the arm over the device, from <root>/run.sh under "$SHP". RES lands in
@@ -250,7 +277,8 @@ lk() { printf 'broadcast %s 202 %s user=10 stopped=yes' "$1" "$LB"; }
 bt() { printf 'broadcast %s 200 %s user=10 stopped=yes' "$1" "$BB"; }
 # NWP-20261128-37: the bootwake log line of a case, and the parse counts it must end with.
 bwline() { grep -m1 '^\[roamd\] bootwake user 10: ' "$1/log"; }
-pl() { printf 'pm listed %s component line(s), %s no-receivers line(s), %s other line(s) (NWP-20261128-37)' "$1" "$2" "$3"; }
+# NWP-20261220-03: the private count follows, 0 unless a fourth argument is given.
+pl() { printf 'pm listed %s component line(s), %s no-receivers line(s), %s other line(s) (NWP-20261128-37), %s private receiver(s) found by the package dump (NWP-20261220-03)' "$1" "$2" "$3" "${4:-0}"; }
 # fixtures <root> <LOCKED file> <BOOT file>: both receiver listings from files of the case (an empty file: no output).
 # NWP-20261202-35: the clause of the sends that finished delivery.
 sf() { printf 'sends finished: LOCKED_BOOT_COMPLETED %s of %s, BOOT_COMPLETED %s of %s (NWP-20261202-35)' "$1" "$3" "$2" "$3"; }
@@ -407,10 +435,10 @@ cases() {
 
   # B4: the form path is a directory; the op answers and sends as without it, and the line shows ? counts.
   d=$(session); mkdir "$d/state/.cutoff.10.bootwake.form"; run "$d"; BL=$(bwline "$d")
-  case "$BL" in *"(NWP-20261114-01); $(pl '?' '?' '?'); "*) e=yes ;; *) e=no ;; esac
+  case "$BL" in *"(NWP-20261114-01); $(pl '?' '?' '?' '?'); "*) e=yes ;; *) e=no ;; esac
   { [ "$e" = yes ] && [ "$(res "$d")" = "BOOTWAKE $CAND $DECL" ] && [ "$(sends "$d")" = $((UNST + 2 * CAND)) ] \
     && [ -z "$(herr "$d")" ]; } \
-    && ok "(B4) an unwritable form file: BOOTWAKE $CAND $DECL, $((UNST + 2 * CAND)) sends, $(pl '?' '?' '?')" \
+    && ok "(B4) an unwritable form file: BOOTWAKE $CAND $DECL, $((UNST + 2 * CAND)) sends, $(pl '?' '?' '?' '?')" \
     || no "(B4) line [$BL], answer [$(res "$d")], $(sends "$d") call(s), stderr [$(herr "$d")]"
   s=$(ls -A "$d/state" | grep '^\.cutoff\.10\.bootwake' | tr '\n' ' ')
   { [ "$s" = ".cutoff.10.bootwake.form " ] && [ -d "$d/state/.cutoff.10.bootwake.form" ] \
@@ -639,6 +667,112 @@ cases() {
       && ok "(V13 NOSRC) vpnonly with srcunit=[$k]: ERR-PKG, no call at all, the deferral kept" \
       || no "(V13 NOSRC) vpnonly with srcunit=[$k]: answer [$(res "$d")], calls [$(tr '\n' ' ' < "$d/calls")], log [$(cat "$d/log")]"
   done
+
+  # NWP-20261220-03: a receiver the query leaves out (declared exported=false) is found in the package's own dump. The
+  # dump fixtures follow AOSP's IntentResolver.dump form (an action key line, then `<hex> <pkg>/<cls> filter <hex>`
+  # deeper), read from source, not from a device.
+  echo "== [$SH] a private boot receiver, found by the package dump (NWP-20261220-03) =="
+  local pd pk dl tn
+  pk=com.priv.key
+  pd=$(mktemp -d -p "$W")
+  # rt <file> <action> <component token> [<table>]: one dump with the action and the component in one resolver table.
+  rt() {
+    printf '%s\n' 'Activity Resolver Table:' '  Non-Data Actions:' '      android.intent.action.MAIN:' \
+      '        1a2b3c com.priv.key/.Main filter 4d5e6f' '' > "$1"
+    printf '%s\n' "${4:-Receiver Resolver Table:}" '  Non-Data Actions:' "      $2:" "        7a8b9c $3 filter 1f2e3d" \
+      '          Action: "'"${2%:}"'"' '' 'Service Resolver Table:' '  Non-Data Actions:' \
+      '      android.intent.action.VIEW:' '        5c6d7e com.priv.key/.S filter 2b3c4d' '' 'Packages:' \
+      '  Package [com.priv.key] (abc123):' '    userId=10123' >> "$1"
+  }
+  rt "$pd/boot" android.intent.action.BOOT_COMPLETED "$pk/.BootReceiver"
+  rt "$pd/locked" android.intent.action.LOCKED_BOOT_COMPLETED "$pk/com.priv.key.LockedInit"
+  rt "$pd/repl" android.intent.action.PACKAGE_REPLACED "$pk/.BootReceiver"
+  rt "$pd/other" android.intent.action.BOOT_COMPLETED "com.other.app/.BootReceiver"
+  rt "$pd/near" android.intent.action.BOOT_COMPLETED "com.priv.keyx/.BootReceiver"
+  rt "$pd/prefix" android.intent.action.BOOT_COMPLETED_X "$pk/.BootReceiver"
+  rt "$pd/act" android.intent.action.BOOT_COMPLETED "$pk/.BootReceiver" 'Provider Resolver Table:'
+  ( : > "$pd/empty" ); printf '%s\n' 'Unable to find package: com.priv.key' 'Dexopt state:' '  [com.priv.key]' > "$pd/odd"
+  # P9: the boot action names the package only in the Activity table; the receiver table holds another action.
+  printf '%s\n' 'Activity Resolver Table:' '  Non-Data Actions:' '      android.intent.action.BOOT_COMPLETED:' \
+    '        1a2b3c com.priv.key/.Main filter 4d5e6f' '' 'Receiver Resolver Table:' '  Non-Data Actions:' \
+    '      android.intent.action.TIME_SET:' '        7a8b9c com.priv.key/.Clock filter 1f2e3d' > "$pd/acttab"
+  # The next action at the same indent ends the boot action's entries.
+  printf '%s\n' 'Receiver Resolver Table:' '  Non-Data Actions:' '      android.intent.action.BOOT_COMPLETED:' \
+    '      android.intent.action.TIME_SET:' '        7a8b9c com.priv.key/.Clock filter 1f2e3d' > "$pd/next"
+  # privsess <dump file>: the standard session plus com.priv.key (stopped, third-party, absent from both queries).
+  privsess() { local q; q=$(session); echo true > "$q/pk/$pk"; echo "package:$pk" >> "$q/third"; cp "$1" "$q/dump.$pk"; printf '%s\n' "$q"; }
+  # dumped <root>: the packages dumped, sorted, on one line.
+  dumped() { awk '$1=="dump"{print $2}' "$1/calls" | sort | tr '\n' ' '; }
+
+  d=$(privsess "$pd/boot"); run "$d"; BL=$(bwline "$d")
+  [ -z "$(herr "$d")" ] || no "harness: $(herr "$d")"
+  u=$(lineno "$d" "unstop $pk user=10"); a=$(lineno "$d" "$(lk $pk)"); b=$(lineno "$d" "$(bt $pk)")
+  { [ -n "$u" ] && [ -n "$a" ] && [ -n "$b" ] && [ "$u" -lt "$a" ] && [ "$a" -lt "$b" ] \
+    && [ "$(res "$d")" = "BOOTWAKE $((CAND + 1)) $((DECL + 1))" ]; } \
+    && ok "(P1) a package whose only boot receiver is private: unstop, then both broadcasts; BOOTWAKE $((CAND + 1)) $((DECL + 1))" \
+    || no "(P1) $pk: unstop at [$u], LOCKED at [$a], BOOT at [$b], answer [$(res "$d")]"
+  case "$BL" in *"(NWP-20261114-01); $(pl 11 0 3 1); $(sf 5 5 5); "*) e=yes ;; *) e=no ;; esac
+  [ "$e" = yes ] && ok "(P1) the line counts it: $(pl 11 0 3 1)" || no "(P1) line [$BL]"
+  [ "$(names "$d" com.plain)" = 0 ] && ok "(P1) com.plain (dumped, no receiver) is still sent nothing" \
+    || no "(P1) com.plain got $(names "$d" com.plain) call(s)"
+  [ "$(dumped "$d")" = "com.plain $pk " ] && ok "(P6) only the unlisted third-party packages are dumped: com.plain $pk" \
+    || no "(P6) dumped [$(dumped "$d")]"
+  { [ "$(cnt "$d" "list3 user=10")" = 1 ] && [ "$(grep -c '^via-timeout dumpsys package$' "$d/tcalls")" = 2 ] \
+    && [ "$(grep -c '^via-timeout pm list$' "$d/tcalls")" = 3 ] && [ "$(grep -c '^via-timeout pm query-receivers$' "$d/tcalls")" = 2 ]; } \
+    && ok "(P6) one bounded -3 listing, one bounded dump per candidate, the two queries and the two package lists as before" \
+    || no "(P6) list3 $(cnt "$d" "list3 user=10"), tcalls [$(sort "$d/tcalls" | uniq -c | tr '\n' ' ')]"
+  S=$(printf '%s\n' "$BL" | sed -E "$LOG_SCRUB_SED")
+  bad=""; for k in $NAMES $pk BootReceiver; do case "$(cat "$d/log")" in *"$k"*) bad="$bad $k" ;; esac; done
+  { [ -z "$bad" ] && [ "$S" = "$BL" ]; } && ok "(P7) P1's log names no package, and the reap scrub keeps the line" \
+    || no "(P7) P1's log names:$bad; scrubbed [$S]"
+  s=$(ls -A "$d/state" | grep '^\.cutoff\.10\.bootwake' | tr '\n' ' ')
+  [ -z "$s" ] && ok "(P8) the private read's scratch files are gone after the op" || no "(P8) left [$s]"
+
+  d=$(privsess "$pd/locked"); run "$d"; BL=$(bwline "$d")
+  { has "$d" "$(lk $pk)" && has "$d" "$(bt $pk)" && case "$BL" in *"$(pl 11 0 3 1)"*) true ;; *) false ;; esac; } \
+    && ok "(P1) a private LOCKED_BOOT_COMPLETED receiver counts too" || no "(P1) LOCKED: $(names "$d" $pk) call(s), line [$BL]"
+
+  d=$(privsess "$pd/boot"); run "$d" "$pk"; BL=$(bwline "$d")
+  { [ "$(dumped "$d")" = "$pk " ] && [ "$(cnt "$d" "list3 user=10")" = 0 ] \
+    && [ "$(grep -c '^via-timeout dumpsys package$' "$d/tcalls")" = 1 ] && [ "$(sends "$d")" = 3 ] \
+    && [ "$(res "$d")" = "BOOTWAKE 1 $((DECL + 1))" ]; } \
+    && ok "(P2) srcunit=$pk: one dump read, no -3 read, unstop and both broadcasts, BOOTWAKE 1 $((DECL + 1))" \
+    || no "(P2) dumped [$(dumped "$d")], list3 $(cnt "$d" "list3 user=10"), $(sends "$d") send(s), answer [$(res "$d")]"
+  case "$BL" in *"one package: boot broadcasts sent to 1 of 1 "*"$(pl 11 0 3 1)"*) e=yes ;; *) e=no ;; esac
+  [ "$e" = yes ] && ok "(P2) the one-package line: sent to 1 of 1, $(pl 11 0 3 1)" || no "(P2) line [$BL]"
+  d=$(privsess "$pd/boot"); run "$d" com.car.key
+  { [ -z "$(dumped "$d")" ] && [ "$(cnt "$d" "list3 user=10")" = 0 ]; } \
+    && ok "(P6) srcunit=com.car.key (listed by the query): no dump, no -3 read" || no "(P6) srcunit=com.car.key dumped [$(dumped "$d")]"
+
+  for k in repl:P3 other:P4 near:P4 empty:P5 odd:P5 acttab:P9 act:P9 prefix:P10 next:P11; do
+    tn=${k#*:}; d=$(privsess "$pd/${k%%:*}"); run "$d"; BL=$(bwline "$d")
+    { [ "$(names "$d" $pk)" = 0 ] && [ "$(sends "$d")" = $((UNST + 2 * CAND)) ] \
+      && [ "$(res "$d")" = "BOOTWAKE $CAND $DECL" ] && case "$BL" in *"$(pl 11 0 3 0)"*) true ;; *) false ;; esac; } \
+      && ok "($tn) dump [${k%%:*}] adds nothing: no call to $pk, BOOTWAKE $CAND $DECL, 0 private" \
+      || no "($tn) dump [${k%%:*}]: $(names "$d" $pk) call(s) to $pk, $(sends "$d") send(s), answer [$(res "$d")], line [$BL]"
+  done
+  d=$(privsess "$pd/boot"); ( : > "$d/dumpfail.$pk" ); run "$d"
+  { [ "$(names "$d" $pk)" = 0 ] && [ "$(res "$d")" = "BOOTWAKE $CAND $DECL" ]; } \
+    && ok "(P5) a dump that prints the receiver and then fails (a timeout, a kill) adds nothing" \
+    || no "(P5) dumpfail: $(names "$d" $pk) call(s), answer [$(res "$d")]"
+  # Duplicates and bad names in the -3 listing: each candidate is dumped once; a bad name is never dumped.
+  d=$(privsess "$pd/boot"); printf '%s\n' "package:$pk" 'package:-evil' 'package:a b' 'com.bare.name' 'package:' >> "$d/third"; run "$d"
+  [ "$(dumped "$d")" = "com.plain $pk " ] && ok "(P6) a repeated, a bad or an unprefixed -3 line adds no dump" \
+    || no "(P6) dumped [$(dumped "$d")]"
+
+  # The deadline: the fake clock adds 5 s per `date +%s`, the budget is 45 s, so 8 reads start (one batch of
+  # CUTOFF_PAR) and the other 4 never do; com.q8's private receiver is never read, so it is not counted.
+  d=$(privsess "$pd/empty"); echo 1000 > "$d/clock"; ( : > "$d/dumpsleep" )
+  for k in 0 1 2 3 4 5 6 7 8 9; do echo "package:com.q$k" >> "$d/third"; done
+  cp "$pd/boot" "$d/dump.com.q8"; sed -i "s#$pk/#com.q8/#g" "$d/dump.com.q8"
+  run "$d"; BL=$(bwline "$d")
+  dl=$(grep -c '^dump ' "$d/calls"); tn=$(sort -n "$d/maxin" 2>/dev/null | tail -1)
+  { [ "$dl" = 8 ] && [ "$(names "$d" com.q8)" = 0 ] && [ -n "$tn" ] && [ "$tn" -le 8 ] \
+    && case "$BL" in *"$(pl 11 0 3 0)"*) true ;; *) false ;; esac; } \
+    && ok "(P12) past the deadline no new dump starts: 8 of 12 read, at most $tn in flight, com.q8 not counted" \
+    || no "(P12) $dl dump(s), max in flight [$tn], com.q8 $(names "$d" com.q8) call(s), line [$BL]"
+  s=$(ls -A "$d/state" | grep '^\.cutoff\.10\.bootwake' | tr '\n' ' ')
+  [ -z "$s" ] && ok "(P8) P12 leaves no scratch file" || no "(P8) P12 left [$s]"
 }
 
 # Parse first, then every case, under each shell.
@@ -684,7 +818,7 @@ if [ "$MUTATE" = yes ]; then
   mutate "the boot pass runs before the unstop pass" "$UN$BO" "$BO$UN"
   mutate "stopped=false packages are skipped (a stopped-only filter)" \
     'cutoff_run boot "$uid" "$_bf" ' 'cutoff_run boot "$uid" "$_bf.u" '
-  mutate "the receiver filter is dropped" '_blist=$(bootwake_list "$uid" "$_bf.form")' \
+  mutate "the receiver filter is dropped" '_blist=$(bootwake_list "$uid" "$_bf.form" "$srcunit")' \
     "_blist=\$(printf '%s\\n' \"\$_call\" | sed -n 's/^package:\\([^ ]*\\) .*/\\1/p')"
   mutate "the hold check is dropped" '[ -d "$_bv/com.nowhere.chooser/$ODHOLD/$_p" ] && { _bh=1; break; }' ':'
   mutate "the fixed-keep exclusion is dropped" 'case "$_bfixed" in *" $_p "*) continue ;; esac' ':'
@@ -804,6 +938,24 @@ if [ "$MUTATE" = yes ]; then
   mutate_by "V12 NOSRC" "the vpnonly reply moves before the apply" "$VAPPLY$VLINE$VREPLY" "$VREPLY$VAPPLY$VLINE"
   mutate_by "V13 NOSRC" "vpnonly with no srcunit runs the all-package pass" \
     'if [ "$skind" = vpnonly ] && [ -z "$srcunit" ]; then' 'if false; then'
+  # NWP-20261220-03: the private-receiver read of bootwake_list.
+  mutate_by P1 "the package-dump read is dropped" \
+    'if _v=$(timeout -k 2 10 dumpsys package "$_p" </dev/null 2>/dev/null); then' 'if false; then'
+  mutate_by P9 "the Receiver Resolver Table bound is ignored" \
+    'ind == 0 { inr = (s == "Receiver Resolver Table:"); act = 0; next }' 'ind == 0 { inr = 1; act = 0; next }'
+  mutate_by P10 "the action match is a prefix" \
+    's == "android.intent.action.LOCKED_BOOT_COMPLETED:" || s == "android.intent.action.BOOT_COMPLETED:" {' \
+    'index(s, "android.intent.action.LOCKED_BOOT_COMPLETED") == 1 || index(s, "android.intent.action.BOOT_COMPLETED") == 1 {'
+  mutate_by P11 "the next action does not end the boot action's entries" '          act && ind <= ai { act = 0 }
+' ''
+  mutate_by P4 "the package compare is dropped" 'if (index(f[j], P "/") == 1) hit = 1' 'if (index(f[j], "/") > 0) hit = 1'
+  mutate_by P6 "the packages the query listed are dumped too" \
+    'case "$_o$_bpc" in *" $_p "*) continue ;; esac' 'case "$_bpc" in *" $_p "*) continue ;; esac'
+  mutate_by P12 "the private read's deadline is ignored" '[ "$(date +%s)" -lt "$_bpd" ] || break' ':'
+  mutate_by P1 "the private count is left out of the log line" \
+    ', $_bfq private receiver(s) found by the package dump (NWP-20261220-03)' ''
+  mutate_by P8 "the private read's scratch is not removed" '    rm -f "$_bpf.p$_bpk"
+' ''
   rm -rf "$M"
 fi
 

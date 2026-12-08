@@ -29,7 +29,28 @@
 # through saveAckShown; S2 showSaveCeremony resets the reply to null at entry and builds the box unticked and hidden
 # before the Save button; S3 the Save click asks saveStep after the match and empty checks and before sendPromote(pw),
 # and the WAIT and ASK branches return; S4 only sendPromote sets the save pass, so the add-credits detour sends only a
-# pass that passed the check; S5 no code ticks, logs or records the box. Mutants M1-M43.
+# pass that passed the check; S5 no code ticks, logs or records the box.
+#
+# Since NWP-20261221-02 (docs/product-decisions.md, 2026-12-01, "every legal-acceptance screen is built now with DRAFT
+# words behind its gate ...") Create also shows the OS agreement's text (createAgreeText: the DRAFT mark, TITLE and
+# BODY) and its own tick (AGREE) above the acknowledgement, behind the same one gate, and createStep asks until BOTH are
+# ticked. The cases check createStep(reply, agreed, acknowledged), saveStep (createStep with agreed=true) and
+# createAgreeText. Pins A1-A5 check the create form: A1 the text and the agreement box are built unticked and GONE
+# after the Play switch and before the acknowledgement box is added; A2 every createAckBox.setVisibility line has a
+# createAgreeText and a createAgreeBox twin through createAckShown, and setCreateMode unticks the agreement box; A3 the
+# Create click passes the agreement box's own tick to createStep before create(n, p); A4 lockGateForm locks the
+# agreement box and clearSignInFields unticks it; A5 no code ticks it. Pins R1-R2 check the rings: R1 rings/beta.conf
+# and rings/beta-setup.conf each hold exactly one line NOWHERE_OS_AGREEMENT=draft; R2 no other file under
+# core/vendor-common/etc and nothing under editions/ sets the key on an uncommented line, so a prod/stable build (no
+# ring) bakes nothing.
+#
+# Since NWP-20261224-12 (docs/backlog.md, "First boot flashes "Set a device passphrase" for a moment before the OS
+# agreement") a phone with no owner secret and first run not done shows a plain cover until the GET-STORE answer
+# chooses. FirstBootScreen.java (pure java) is compiled by run.sh beside OsAgreement.java; the cases check atStart and
+# afterStore for every input. Pin P1 checks the startup thread: it sends GET-STORE once, calls
+# FirstBootScreen.afterStore with that answer, reads GET-OS-AGREEMENT only for FIRST_RUN, and posts one runOnUiThread
+# whose FIRST_RUN arm calls launchFirstRun(agreement), STORE_HINT arm showStoreHint() and ENROL arm the enrol form, and
+# which clears firstBootCover. Mutants M1-M56.
 #
 # ⚠ IT FAILS WHEN THERE IS NO JAVAC, IT NEVER SKIPS. javac comes from PATH, else from the build host's JDK below.
 #
@@ -45,8 +66,11 @@ root=$(cd "$here/../../.." && pwd)
 SRCDIR="$root/core/chooser/src/com/nowhere/chooser"
 ACT="$SRCDIR/ChooserActivity.java"
 CLS="$SRCDIR/OsAgreement.java"
+FBS="$SRCDIR/FirstBootScreen.java"
 PA="$SRCDIR/ProfileActivity.java"
 RUN="$root/core/chooser/tests/os-agreement/run.sh"
+ETC="$root/core/vendor-common/etc"
+EDS="$root/editions"
 HOST_JDK=/mnt/build/lineage/prebuilts/jdk/jdk21/linux-x86/bin
 
 W=$(mktemp -d) || exit 2
@@ -92,29 +116,54 @@ none() {
   [ "$n" = 0 ] || { echo "  PIN $3 $n lines hold: $2 -- want 0" >&2; return 1; }
 }
 
-# suite <ChooserActivity.java> <OsAgreement.java> <ProfileActivity.java>
+# suite <ChooserActivity.java> <OsAgreement.java> <ProfileActivity.java> <core/vendor-common/etc> <editions>
 # -> 0 pass, 1 a case or a pin failed, 2 a source is missing, 3 the class did not compile. Only 1 convicts a mutant.
 suite() {
-  local f="$1" cls="$2" pa="$3" rc src b lstore lhint lag lui lif lels lm lmark ladd lbody ltitle lg lok len lend lclick lchk
+  local f="$1" cls="$2" pa="$3" etc="$4" eds="$5" rc src b lstore lhint lag lui lif lels lm lmark ladd lbody ltitle lg lok len lend lclick lchk
   local lset lnext n lbuild laddb lstep lcreate lwait lask lmatch lplay span
   local pasrc lreset lmenu lchkd lgone lsave lempty lsen lpro lw la le nall npw nnull lgo k
+  local ltxt ltadd lagb lagadd lackb lv nv ring hits lthr ltend lnone lfr lhs lenr lclr th
   [ -f "$f" ] || { echo "  FAIL missing $f" >&2; return 2; }
   [ -f "$cls" ] || { echo "  FAIL missing $cls" >&2; return 2; }
+  [ -f "$(dirname "$cls")/FirstBootScreen.java" ] || { echo "  FAIL missing FirstBootScreen.java beside $cls" >&2; return 2; }
   [ -f "$pa" ] || { echo "  FAIL missing $pa" >&2; return 2; }
   [ -f "$RUN" ] || { echo "  FAIL missing $RUN" >&2; return 2; }
+  [ -d "$etc/rings" ] || { echo "  FAIL missing $etc/rings" >&2; return 2; }
+  [ -d "$eds" ] || { echo "  FAIL missing $eds" >&2; return 2; }
   TMPDIR="$W" JAVAC="$JAVAC" JAVA="$JAVA" bash "$RUN" "$cls"; rc=$?
   case "$rc" in 0) ;; 1) return 1 ;; 3) echo "  FAIL the class did not compile" >&2; return 3 ;; *) return 2 ;; esac
 
   src=$(grep -v '^[[:space:]]*//' "$f")
 
-  # P1 the first-run thread: inside the configured=no branch, after the done-first-run hint, one read of the ring
-  # signal, given to shouldShow and ANDed with the marker; the next line hands it to launchFirstRun on the UI thread.
-  lstore=$(one "$src" 'if (sendDaemonLines("GET-STORE\n").contains("configured=no")) {' P1) || return 1
-  lhint=$(one "$src" 'if (firstRunDone()) runOnUiThread(this::showStoreHint);' P1) || return 1
-  lag=$(one "$src" 'final boolean agreement = OsAgreement.shouldShow(sendDaemon("GET-OS-AGREEMENT\n")) && !osAgreementAccepted();' P1) || return 1
-  lui=$(one "$src" 'runOnUiThread(() -> launchFirstRun(agreement));' P1) || return 1
-  [ "$lhint" = $((lstore + 1)) ] && [ "$lag" -gt "$lhint" ] && [ "$lag" -le $((lhint + 2)) ] && [ "$lui" = $((lag + 1)) ] || {
-    echo "  PIN P1 order: configured=no at $lstore, hint at $lhint, read at $lag, launch at $lui" >&2; return 1; }
+  # P1 the startup thread (NWP-20261224-12): it sends GET-STORE once and gives the answer to FirstBootScreen.afterStore
+  # on the next line; only the FIRST_RUN answer reads the ring signal, given to shouldShow and ANDed with the marker;
+  # then one runOnUiThread: FIRST_RUN -> launchFirstRun(agreement), STORE_HINT -> showStoreHint(), ENROL -> the enrol
+  # form, and the cover flag cleared. Scoped to the thread: the store settings screen sends GET-STORE too.
+  lstore=$(one "$src" 'final boolean configuredNo = sendDaemonLines("GET-STORE\n").contains("configured=no");' P1) || return 1
+  lthr=$(printf '%s\n' "$src" | sed -n "$((lstore - 1))p")
+  case "$lthr" in *'new Thread(() -> {'*) ;; *) echo "  PIN P1 the line before the GET-STORE send is not new Thread(() -> {: $lthr" >&2; return 1 ;; esac
+  ltend=$(printf '%s\n' "$src" | awk -v s="$lstore" 'NR > s && index($0, "}).start();") { print NR; exit }')
+  [ -n "$ltend" ] || { echo "  PIN P1 no }).start(); after the GET-STORE send at $lstore" >&2; return 1; }
+  th=$(printf '%s\n' "$src" | sed -n "${lstore},${ltend}p")
+  read -r n _ <<<"$(line_of "$th" 'GET-STORE')"
+  [ "$n" = 1 ] || { echo "  PIN P1 the startup thread sends GET-STORE on $n lines, want 1" >&2; return 1; }
+  lnext=$(one "$th" 'final int next = FirstBootScreen.afterStore(configuredNo, firstRunDone(), ownerSecretSet(), firstBootCover);' P1) || return 1
+  lag=$(one "$th" 'final boolean agreement = next == FirstBootScreen.FIRST_RUN' P1) || return 1
+  lhint=$(one "$th" '&& OsAgreement.shouldShow(sendDaemon("GET-OS-AGREEMENT\n")) && !osAgreementAccepted();' P1) || return 1
+  lnone=$(one "$th" 'if (next == FirstBootScreen.NONE) return;' P1) || return 1
+  lui=$(one "$th" 'runOnUiThread(' P1) || return 1
+  lfr=$(one "$th" 'if (next == FirstBootScreen.FIRST_RUN) launchFirstRun(agreement);' P1) || return 1
+  lhs=$(one "$th" 'else if (next == FirstBootScreen.STORE_HINT) showStoreHint();' P1) || return 1
+  lenr=$(one "$th" 'else if (next == FirstBootScreen.ENROL) {' P1) || return 1
+  lset=$(one "$th" 'setContentView(buildOwnerEnrollScreen(false));' P1) || return 1
+  lclr=$(one "$th" 'firstBootCover = false;' P1) || return 1
+  [ "$lnext" = 2 ] && [ "$lag" -gt "$lnext" ] && [ "$lhint" = $((lag + 1)) ] && [ "$lnone" -gt "$lhint" ] \
+    && [ "$lui" -gt "$lnone" ] && [ "$lfr" = $((lui + 1)) ] && [ "$lhs" = $((lfr + 1)) ] && [ "$lenr" = $((lhs + 1)) ] \
+    && [ "$lset" -gt "$lenr" ] && [ "$lset" -le $((lenr + 2)) ] && [ "$lclr" -gt "$lset" ] || {
+    echo "  PIN P1 order: afterStore at $lnext, agreement at $lag/$lhint, NONE at $lnone, runOnUiThread at $lui," \
+      "FIRST_RUN at $lfr, STORE_HINT at $lhs, ENROL at $lenr/$lset, cleared at $lclr" >&2; return 1; }
+  read -r n _ <<<"$(line_of "$th" 'setContentView(')"
+  [ "$n" = 1 ] || { echo "  PIN P1 $n lines of the thread call setContentView(, want 1 (the ENROL arm)" >&2; return 1; }
   read -r n _ <<<"$(line_of "$src" 'GET-OS-AGREEMENT')"
   [ "$n" = 2 ] || { echo "  PIN P1 $n lines name GET-OS-AGREEMENT, want 2 (the first-run read and C1's)" >&2; return 1; }
   none "$src" 'launchFirstRun()' P1 || return 1
@@ -223,7 +272,7 @@ suite() {
   read -r n _ <<<"$(line_of "$b" 'createAckReply =')"
   [ "$n" = 1 ] || { echo "  PIN C1 $n lines assign createAckReply in readCreateAckGate, want 1" >&2; return 1; }
   read -r n _ <<<"$(line_of "$b" 'setVisibility(')"
-  [ "$n" = 1 ] || { echo "  PIN C1 $n setVisibility( lines in readCreateAckGate, want 1" >&2; return 1; }
+  [ "$n" = 3 ] || { echo "  PIN C1 $n setVisibility( lines in readCreateAckGate, want 3 (the text and both boxes)" >&2; return 1; }
   one "$b" 'createAckBox.setVisibility(OsAgreement.createAckShown(createAckReply, createMode) ? View.VISIBLE : View.GONE);' C1 >/dev/null || return 1
   none "$src" 'createAckReply = null' C1 || return 1
 
@@ -242,34 +291,42 @@ suite() {
   n=$(printf '%s\n' "$src" | grep -c 'readCreateAckGate();' || true)
   [ "$n" = 3 ] || { echo "  PIN C2 $n lines call readCreateAckGate();, want 3 (build, setCreateMode, WAIT)" >&2; return 1; }
 
-  # C3 setCreateMode: the three lines, byte for byte, right after the Play switch's untick.
+  # C3 setCreateMode: the six lines, byte for byte, right after the Play switch's untick (since NWP-20261221-02 the
+  # agreement text and box come first, each through createAckShown, and the agreement box is unticked too).
   b=$(body "$f" 'private void setCreateMode(boolean on) {')
   [ -n "$b" ] || { echo "  PIN C3 no setCreateMode(boolean on) in $f" >&2; return 1; }
   lplay=$(one "$b" '        playAtCreateSw.setChecked(false);' C3) || return 1
+  ltxt=$(one "$b" '        createAgreeText.setVisibility(OsAgreement.createAckShown(createAckReply, createMode) ? View.VISIBLE : View.GONE); // NWP-20261221-02' C3) || return 1
+  lagb=$(one "$b" '        createAgreeBox.setVisibility(OsAgreement.createAckShown(createAckReply, createMode) ? View.VISIBLE : View.GONE); // NWP-20261221-02' C3) || return 1
   lstep=$(one "$b" '        createAckBox.setVisibility(OsAgreement.createAckShown(createAckReply, createMode) ? View.VISIBLE : View.GONE); // NWP-20261202-23' C3) || return 1
+  lgo=$(one "$b" '        createAgreeBox.setChecked(false); // NWP-20261221-02: unticked every time' C3) || return 1
   lwait=$(one "$b" '        createAckBox.setChecked(false); // NWP-20261202-23: unticked every time' C3) || return 1
   lask=$(one "$b" '        if (createMode) readCreateAckGate(); // NWP-20261202-23: re-read at every entry' C3) || return 1
-  [ "$lstep" = $((lplay + 1)) ] && [ "$lwait" = $((lplay + 2)) ] && [ "$lask" = $((lplay + 3)) ] || {
-    echo "  PIN C3 order: Play untick at $lplay, box at $lstep, untick at $lwait, re-read at $lask" >&2; return 1; }
+  [ "$ltxt" = $((lplay + 1)) ] && [ "$lagb" = $((lplay + 2)) ] && [ "$lstep" = $((lplay + 3)) ] \
+    && [ "$lgo" = $((lplay + 4)) ] && [ "$lwait" = $((lplay + 5)) ] && [ "$lask" = $((lplay + 6)) ] || {
+    echo "  PIN C3 order: Play untick at $lplay, text at $ltxt, agree box at $lagb, ack box at $lstep," \
+      "agree untick at $lgo, ack untick at $lwait, re-read at $lask" >&2; return 1; }
 
   # C4 the Create click: createStep after the passphrase match and before create(n, p); WAIT and ASK both return.
   b=$(body "$f" 'btn.setOnClickListener(v -> {')
   [ -n "$b" ] || { echo "  PIN C4 no Unlock click in $f" >&2; return 1; }
   b=$(printf '%s\n' "$b" | grep -v '^[[:space:]]*//')
   lmatch=$(one "$b" 'result.setText("passphrases don'"'"'t match"); return;' C4) || return 1
-  lstep=$(one "$b" 'final int ackStep = OsAgreement.createStep(createAckReply, createAckBox != null && createAckBox.isChecked());' C4) || return 1
+  lstep=$(one "$b" 'final int ackStep = OsAgreement.createStep(createAckReply, createAgreeBox != null && createAgreeBox.isChecked(),' C4) || return 1
+  lgo=$(one "$b" '        createAckBox != null && createAckBox.isChecked());' C4) || return 1
+  [ "$lgo" = $((lstep + 1)) ] || { echo "  PIN C4 the acknowledgement tick at $lgo does not follow createStep at $lstep" >&2; return 1; }
   lcreate=$(one "$b" 'create(n, p);' C4) || return 1
   one "$b" 'if (ackStep == OsAgreement.CREATE_WAIT) {' C4 >/dev/null || return 1
   one "$b" 'if (ackStep == OsAgreement.CREATE_ASK) {' C4 >/dev/null || return 1
   lwait=$(one "$b" 'result.setText(OsAgreement.CREATE_WAIT_TEXT); readCreateAckGate(); return;' C4) || return 1
-  lask=$(one "$b" 'result.setText(OsAgreement.CREATE_ACK_NEED); return;' C4) || return 1
+  lask=$(one "$b" 'result.setText(OsAgreement.CREATE_BOTH_NEED); return;' C4) || return 1
   [ "$lmatch" -lt "$lstep" ] && [ "$lstep" -lt "$lwait" ] && [ "$lwait" -lt "$lask" ] && [ "$lask" -lt "$lcreate" ] || {
     echo "  PIN C4 order: match at $lmatch, createStep at $lstep, WAIT at $lwait, ASK at $lask, create at $lcreate" >&2
     return 1; }
 
   # C5 lockGateForm locks the box; clearSignInFields unticks it.
   b=$(body "$f" 'private void lockGateForm(boolean lock) {')
-  one "$b" 'addPhoneLink, playAtCreateSw, createAckBox};' C5 >/dev/null || return 1
+  one "$b" 'addPhoneLink, playAtCreateSw, createAgreeBox, createAckBox};' C5 >/dev/null || return 1
   b=$(body "$f" 'private void clearSignInFields() {')
   one "$b" '        if (createAckBox != null) createAckBox.setChecked(false); // NWP-20261202-23' C5 >/dev/null || return 1
 
@@ -277,6 +334,85 @@ suite() {
   none "$src" 'createAckBox.setChecked(true)' C6 || return 1
   n=$(printf '%s\n' "$src" | grep -cE 'createAckBox\.setChecked\([^f]' || true)
   [ "$n" = 0 ] || { echo "  PIN C6 $n lines call createAckBox.setChecked( with an argument other than false" >&2; return 1; }
+
+  # A1 the agreement at Create (NWP-20261221-02): the text and its own box, built after the Play switch and before the
+  # acknowledgement box is added, unticked and GONE, each added once.
+  lplay=$(one "$src" 'll.addView(playAtCreateSw, playLp);' A1) || return 1
+  ltxt=$(one "$src" 'createAgreeText = new TextView(this);' A1) || return 1
+  one "$src" 'createAgreeText.setText(OsAgreement.createAgreeText());' A1 >/dev/null || return 1
+  one "$src" 'createAgreeText.setTextColor(MUTED);' A1 >/dev/null || return 1
+  ltadd=$(one "$src" 'll.addView(createAgreeText, ' A1) || return 1
+  lagb=$(one "$src" 'createAgreeBox = new android.widget.CheckBox(this);' A1) || return 1
+  one "$src" 'createAgreeBox.setText(OsAgreement.AGREE);' A1 >/dev/null || return 1
+  lagadd=$(one "$src" 'll.addView(createAgreeBox, ' A1) || return 1
+  lackb=$(one "$src" 'createAckBox = new android.widget.CheckBox(this);' A1) || return 1
+  laddb=$(one "$src" 'll.addView(createAckBox, ackLp);' A1) || return 1
+  [ "$lplay" -lt "$ltxt" ] && [ "$ltxt" -lt "$ltadd" ] && [ "$ltadd" -lt "$lagb" ] && [ "$lagb" -lt "$lagadd" ] \
+    && [ "$lagadd" -lt "$lackb" ] && [ "$lackb" -lt "$laddb" ] || {
+    echo "  PIN A1 order: Play at $lplay, text at $ltxt (added $ltadd), agree box at $lagb (added $lagadd)," \
+      "ack box at $lackb (added $laddb)" >&2; return 1; }
+  span=$(printf '%s\n' "$src" | sed -n "${ltxt},${ltadd}p")
+  one "$span" '        createAgreeText.setVisibility(View.GONE);' A1 >/dev/null || return 1
+  span=$(printf '%s\n' "$src" | sed -n "${lagb},${lagadd}p")
+  one "$span" '        createAgreeBox.setChecked(false);' A1 >/dev/null || return 1
+  one "$span" '        createAgreeBox.setVisibility(View.GONE);' A1 >/dev/null || return 1
+
+  # A2 one rule for the three controls: every createAckBox.setVisibility line has a createAgreeText and a
+  # createAgreeBox twin through createAckShown (readCreateAckGate, setCreateMode, the ASK branch), and nothing else
+  # sets their visibility.
+  read -r n _ <<<"$(line_of "$src" 'createAckBox.setVisibility(')"
+  for k in createAgreeText createAgreeBox; do
+    read -r nv _ <<<"$(line_of "$src" "$k.setVisibility(")"
+    [ "$nv" = "$n" ] || { echo "  PIN A2 $nv $k.setVisibility( lines, want $n (one per createAckBox line)" >&2; return 1; }
+    read -r lv _ <<<"$(line_of "$src" "$k.setVisibility(OsAgreement.createAckShown(createAckReply, createMode) ? View.VISIBLE : View.GONE);")"
+    [ "$lv" = 2 ] || { echo "  PIN A2 $lv $k lines through createAckShown, want 2 (readCreateAckGate, setCreateMode)" >&2; return 1; }
+  done
+  b=$(body "$f" 'private void readCreateAckGate() {')
+  for k in createAgreeText createAgreeBox; do
+    one "$b" "$k.setVisibility(OsAgreement.createAckShown(createAckReply, createMode) ? View.VISIBLE : View.GONE);" A2 >/dev/null || return 1
+  done
+  b=$(body "$f" 'btn.setOnClickListener(v -> {')
+  b=$(printf '%s\n' "$b" | grep -v '^[[:space:]]*//')
+  la=$(one "$b" 'if (ackStep == OsAgreement.CREATE_ASK) {' A2) || return 1
+  span=$(printf '%s\n' "$b" | sed -n "$((la + 1)),$((la + 3))p")
+  for k in createAgreeText createAgreeBox createAckBox; do
+    one "$span" "$k.setVisibility(View.VISIBLE);" A2 >/dev/null || return 1
+  done
+  b=$(body "$f" 'private void setCreateMode(boolean on) {')
+  one "$b" '        createAgreeBox.setChecked(false); // NWP-20261221-02: unticked every time' A2 >/dev/null || return 1
+
+  # A3 the Create click passes the agreement box's own tick to createStep (pinned in C4, before create(n, p)); no other
+  # createStep call in the gate.
+  read -r n _ <<<"$(line_of "$src" 'OsAgreement.createStep(')"
+  [ "$n" = 1 ] || { echo "  PIN A3 $n lines call OsAgreement.createStep(, want 1" >&2; return 1; }
+  one "$src" 'OsAgreement.createStep(createAckReply, createAgreeBox != null && createAgreeBox.isChecked(),' A3 >/dev/null || return 1
+
+  # A4 lockGateForm locks the agreement box (C5 pins the array); clearSignInFields unticks it.
+  b=$(body "$f" 'private void lockGateForm(boolean lock) {')
+  one "$b" 'createAgreeBox' A4 >/dev/null || return 1
+  b=$(body "$f" 'private void clearSignInFields() {')
+  one "$b" '        if (createAgreeBox != null) createAgreeBox.setChecked(false); // NWP-20261221-02' A4 >/dev/null || return 1
+
+  # A5 no code ticks the agreement box: every setChecked on it passes false; nothing logs or stores it.
+  n=$(printf '%s\n' "$src" | grep -cE 'createAgreeBox\.setChecked\([^f]' || true)
+  [ "$n" = 0 ] || { echo "  PIN A5 $n lines call createAgreeBox.setChecked( with an argument other than false" >&2; return 1; }
+  n=$(printf '%s\n' "$src" | perl -ne 'print if /\bLog\.|putBoolean|sendDaemon/ && /createAgree/' | wc -l)
+  [ "$n" = 0 ] || { echo "  PIN A5 $n Log, putBoolean or sendDaemon lines name the agreement controls" >&2; return 1; }
+
+  # R1 both beta rings bake the value: exactly one line NOWHERE_OS_AGREEMENT=draft each, and no other assignment.
+  for ring in beta.conf beta-setup.conf; do
+    [ -f "$etc/rings/$ring" ] || { echo "  PIN R1 no $etc/rings/$ring" >&2; return 1; }
+    n=$(grep -cx 'NOWHERE_OS_AGREEMENT=draft' "$etc/rings/$ring" || true)
+    [ "$n" = 1 ] || { echo "  PIN R1 $ring holds $n lines NOWHERE_OS_AGREEMENT=draft, want 1" >&2; return 1; }
+    n=$(grep -cE '^[[:space:]]*(export[[:space:]]+)?NOWHERE_OS_AGREEMENT[[:space:]]*=' "$etc/rings/$ring" || true)
+    [ "$n" = 1 ] || { echo "  PIN R1 $ring sets NOWHERE_OS_AGREEMENT on $n lines, want 1" >&2; return 1; }
+  done
+
+  # R2 no prod/stable path bakes it: no other file under core/vendor-common/etc and nothing under editions/ sets the key
+  # on an uncommented line (nowhere.conf.example's "#NOWHERE_OS_AGREEMENT=draft" is a comment).
+  hits=$(grep -rlE '^[[:space:]]*(export[[:space:]]+)?NOWHERE_OS_AGREEMENT[[:space:]]*=' "$etc" "$eds" 2>/dev/null \
+    | grep -vxF -e "$etc/rings/beta.conf" -e "$etc/rings/beta-setup.conf" || true)
+  [ -z "$hits" ] || { echo "  PIN R2 these files set NOWHERE_OS_AGREEMENT outside the beta rings: $hits" >&2; return 1; }
 
   # Profile's save ceremony (NWP-20261204-09), in ProfileActivity without its comment lines.
   pasrc=$(grep -v '^[[:space:]]*//' "$pa")
@@ -392,26 +528,39 @@ suite() {
 
 echo "== $ACT"
 echo "== $PA"
-suite "$ACT" "$CLS" "$PA" || { echo "FAILED"; exit 1; }
+echo "== $ETC/rings, $EDS"
+suite "$ACT" "$CLS" "$PA" "$ETC" "$EDS" || { echo "FAILED"; exit 1; }
 [ "$MUTATE" = yes ] || exit 0
 
 echo "== mutations (each must be CONVICTED by a case or a pin: rc 1 only)"
 fails=0
-# mut <label> <target: cls|act|pa> <perl-expr>
+# mut <label> <target: cls|fbs|act|pa|beta|example> <perl-expr> (fbs: FirstBootScreen.java)
+# beta and example mutate a copy of core/vendor-common/etc (rings/beta.conf, nowhere.conf.example), so a ring pin reads
+# the mutated copy and never the tree.
 mut() {
-  local label="$1" target="$2" expr="$3" d rc a c p
-  d=$(mktemp -d -p "$W"); a="$d/ChooserActivity.java"; c="$d/OsAgreement.java"; p="$d/ProfileActivity.java"
-  cp "$ACT" "$a"; cp "$CLS" "$c"; cp "$PA" "$p"
+  local label="$1" target="$2" expr="$3" d rc a c p e t fb
+  d=$(mktemp -d -p "$W"); a="$d/ChooserActivity.java"; c="$d/OsAgreement.java"; p="$d/ProfileActivity.java"; e="$d/etc"
+  fb="$d/FirstBootScreen.java"
+  cp "$ACT" "$a"; cp "$CLS" "$c"; cp "$FBS" "$fb"; cp "$PA" "$p"; cp -R "$ETC" "$e"
   case "$target" in
-    cls) perl -0pi -e "$expr" "$c" ;;
-    act) perl -0pi -e "$expr" "$a" ;;
-    pa) perl -0pi -e "$expr" "$p" ;;
+    cls) t="$c" ;;
+    fbs) t="$fb" ;;
+    act) t="$a" ;;
+    pa) t="$p" ;;
+    beta) t="$e/rings/beta.conf" ;;
+    example) t="$e/nowhere.conf.example" ;;
     *) echo "  BAD TARGET $target $label"; fails=$((fails+1)); return ;;
   esac
-  if [ "$target" = cls ] && cmp -s "$c" "$CLS"; then echo "  INERT     $label"; fails=$((fails+1)); return; fi
-  if [ "$target" = act ] && cmp -s "$a" "$ACT"; then echo "  INERT     $label"; fails=$((fails+1)); return; fi
-  if [ "$target" = pa ] && cmp -s "$p" "$PA"; then echo "  INERT     $label"; fails=$((fails+1)); return; fi
-  suite "$a" "$c" "$p" >/dev/null 2>"$d/err"; rc=$?
+  perl -0pi -e "$expr" "$t"
+  case "$target" in
+    cls) cmp -s "$t" "$CLS" ;;
+    fbs) cmp -s "$t" "$FBS" ;;
+    act) cmp -s "$t" "$ACT" ;;
+    pa) cmp -s "$t" "$PA" ;;
+    beta) cmp -s "$t" "$ETC/rings/beta.conf" ;;
+    example) cmp -s "$t" "$ETC/nowhere.conf.example" ;;
+  esac && { echo "  INERT     $label"; fails=$((fails+1)); return; }
+  suite "$a" "$c" "$p" "$e" "$EDS" >/dev/null 2>"$d/err"; rc=$?
   if [ "$rc" = 1 ]; then echo "  CONVICTED $label"
   else echo "  SURVIVED  $label (rc $rc)"; sed 's/^/      /' "$d/err" | head -5; fails=$((fails+1)); fi
 }
@@ -424,7 +573,7 @@ mut 'M6 BODY gains "End User License"' cls 's/(static final String BODY_FROM =\n
 mut 'M7 launchFirstRun(true) goes straight to the welcome' act 's/setContentView\(buildOsAgreementScreen\(\(\) -> setContentView\(buildFirstRunWelcome\(\)\)\)\);/setContentView(buildFirstRunWelcome());/'
 mut 'M8 shouldShow takes "draft" as a prefix' cls 's/"draft"\.equals\(daemonReply\.trim\(\)\)/daemonReply.trim().startsWith("draft")/'
 mut 'M9 shouldShow does not trim the reply' cls 's/"draft"\.equals\(daemonReply\.trim\(\)\)/"draft".equals(daemonReply)/'
-mut 'M10 the first-run thread passes true' act 's/final boolean agreement = OsAgreement\.shouldShow\(sendDaemon\("GET-OS-AGREEMENT\\n"\)\) && !osAgreementAccepted\(\);/final boolean agreement = true;/'
+mut 'M10 the first-run thread passes true' act 's/\n[ \t]*&& OsAgreement\.shouldShow\(sendDaemon\("GET-OS-AGREEMENT\\n"\)\) && !osAgreementAccepted\(\);/;/'
 mut 'M11 the button always enabled' act 's/accept\.setEnabled\(ok\);/accept.setEnabled(true);/'
 mut 'M12 ACK does not name Nowhere' cls 's/ Not nowhere, and not anyone else\./ Not anyone else./'
 mut 'M13 accept does not write the marker' act 's/\n[ \t]*setOsAgreementAccepted\(\);//'
@@ -436,18 +585,18 @@ mut 'M18 ticking the acknowledgement does not re-check' act 's/ack\.setOnChecked
 mut 'M19 the click does not re-check' act 's/\n[ \t]*if \(!OsAgreement\.canContinue\(agree\.isChecked\(\), ack\.isChecked\(\)\)\) return;//'
 mut 'M20 the marker records no time' act 's/\n[ \t]*\.putLong\("os_agreement_accepted_at", System\.currentTimeMillis\(\)\)\.apply\(\);/.apply();/'
 mut 'M21 the gate enables on the agreement alone' act 's/boolean ok = OsAgreement\.canContinue\(agree\.isChecked\(\), ack\.isChecked\(\)\);/boolean ok = agree.isChecked();/'
-mut 'M22 createStep lets an unticked draft go (case createStep draft unticked)' cls 's/return shouldShow\(gateReply\) \? \(acknowledged \? CREATE_GO : CREATE_ASK\) : CREATE_GO;/return CREATE_GO;/'
-mut 'M23 an unread gate goes (case createStep(null, false) is CREATE_WAIT)' cls 's/: CREATE_WAIT;/: CREATE_GO;/'
+mut 'M22 createStep lets an unticked draft go (case createStep draft, neither ticked)' cls 's/return shouldShow\(gateReply\) \? \(agreed && acknowledged \? CREATE_GO : CREATE_ASK\) : CREATE_GO;/return CREATE_GO;/'
+mut 'M23 an unread gate goes (case createStep(null, false, false) is CREATE_WAIT)' cls 's/: CREATE_WAIT;/: CREATE_GO;/'
 mut 'M24 createAckShown ignores createMode (case createAckShown off create mode)' cls 's/return createMode && shouldShow\(gateReply\);/return shouldShow(gateReply);/'
 mut 'M25 setCreateMode drops the untick (pin C3)' act 's/\n[ \t]*createAckBox\.setChecked\(false\); \/\/ NWP-20261202-23: unticked every time//'
-mut 'M26 the ASK branch does not return (pin C4)' act 's/result\.setText\(OsAgreement\.CREATE_ACK_NEED\); return;/result.setText(OsAgreement.CREATE_ACK_NEED);/'
+mut 'M26 the ASK branch does not return (pin C4)' act 's/result\.setText\(OsAgreement\.CREATE_BOTH_NEED\); return;/result.setText(OsAgreement.CREATE_BOTH_NEED);/'
 mut 'M27 create(n, p) moved above the createStep line (pin C4)' act 's/\n[ \t]*create\(n, p\);//; s/(\n[ \t]*final int ackStep = )/\n                create(n, p);$1/'
-mut 'M28 lockGateForm drops the box (pin C5)' act 's/addPhoneLink, playAtCreateSw, createAckBox\}/addPhoneLink, playAtCreateSw}/'
+mut 'M28 lockGateForm drops the box (pin C5)' act 's/addPhoneLink, playAtCreateSw, createAgreeBox, createAckBox\}/addPhoneLink, playAtCreateSw, createAgreeBox}/'
 mut 'M29 clearSignInFields drops the untick (pin C5)' act 's/\n[ \t]*if \(createAckBox != null\) createAckBox\.setChecked\(false\); \/\/ NWP-20261202-23//'
 mut 'M30 readCreateAckGate stores a null reply (pin C1)' act 's/createAckReply = r == null \? "" : r;/createAckReply = r;/'
 mut 'M31 createAckText drops the DRAFT mark (case createAckText holds DRAFT_MARK)' cls 's/return showsDraftMark\(\) \? ACK \+ "\\n" \+ DRAFT_MARK : ACK;/return ACK;/'
 mut 'M32 setCreateMode drops the re-read (pin C2 call count; C3 also holds it)' act 's/\n[ \t]*if \(createMode\) readCreateAckGate\(\); \/\/ NWP-20261202-23: re-read at every entry//'
-mut 'M33 saveStep always goes (case saveStep("draft", false) is CREATE_ASK)' cls 's/return createStep\(gateReply, acknowledged\);/return CREATE_GO;/'
+mut 'M33 saveStep always goes (case saveStep("draft", false) is CREATE_ASK)' cls 's/return createStep\(gateReply, true, acknowledged\);/return CREATE_GO;/'
 mut 'M34 an unread gate goes at Save (case saveStep(null, false) is CREATE_WAIT)' cls 's/(static int saveStep\(String gateReply, boolean acknowledged\) \{\n)/$1        if (gateReply == null) return CREATE_GO;\n/'
 mut 'M35 saveAckShown always true (case saveAckShown("off") is false)' cls 's/(static boolean saveAckShown\(String gateReply\) \{\n\s*)return shouldShow\(gateReply\);/$1return true;/'
 mut 'M36 the saveStep line removed (pin S3)' pa 's/\n[ \t]*final int ackStep = OsAgreement\.saveStep\(saveAckReply, ack\.isChecked\(\)\);//'
@@ -458,5 +607,18 @@ mut 'M40 readSaveAckGate stores a null reply (pin S1)' pa 's/saveAckReply = r ==
 mut 'M41 the box built ticked (pin S2)' pa 's/ack\.setChecked\(false\);/ack.setChecked(true);/'
 mut 'M42 a second pendingSavePass set in showSaveCeremony (pin S4)' pa 's/(\n([ \t]*)save\.setEnabled\(false\);)/\n$2pendingSavePass = passF.getText().toString();$1/'
 mut 'M43 SAVE_ACK_NEED gains "&" (case SAVE_ACK_NEED holds no "&")' cls 's/(SAVE_ACK_NEED = "tick the box)/$1 \&/'
+mut 'M44 createStep ignores agreed (case createStep draft, only the acknowledgement)' cls 's/\? \(agreed && acknowledged \? CREATE_GO : CREATE_ASK\)/? (acknowledged ? CREATE_GO : CREATE_ASK)/g'
+mut 'M45 saveStep passes false for agreed (case saveStep("draft", true) is CREATE_GO)' cls 's/return createStep\(gateReply, true, acknowledged\);/return createStep(gateReply, false, acknowledged);/'
+mut 'M46 createAgreeText drops DRAFT_MARK (case createAgreeText starts with DRAFT_MARK)' cls 's/return showsDraftMark\(\) \? DRAFT_MARK \+ "\\n\\n" \+ text : text;/return text;/'
+mut 'M47 setCreateMode stops unticking the agreement box (pin C3; A2 also holds it)' act 's/\n[ \t]*createAgreeBox\.setChecked\(false\); \/\/ NWP-20261221-02: unticked every time//'
+mut 'M48 the Create click passes true for agreed (pin C4; A3 also holds it)' act 's/OsAgreement\.createStep\(createAckReply, createAgreeBox != null && createAgreeBox\.isChecked\(\),/OsAgreement.createStep(createAckReply, true,/'
+mut 'M49 lockGateForm drops the agreement box (pin C5; A4 also holds it)' act 's/addPhoneLink, playAtCreateSw, createAgreeBox, createAckBox\}/addPhoneLink, playAtCreateSw, createAckBox}/'
+mut 'M50 rings/beta.conf loses its NOWHERE_OS_AGREEMENT=draft line (pin R1)' beta 's/^NOWHERE_OS_AGREEMENT=draft\n//m'
+mut 'M51 nowhere.conf.example sets NOWHERE_OS_AGREEMENT=draft uncommented (pin R2)' example 's/^#NOWHERE_OS_AGREEMENT=draft$/#NOWHERE_OS_AGREEMENT=draft\nNOWHERE_OS_AGREEMENT=draft/m'
+mut 'M52 atStart returns COVER with first run done (case atStart, first run done)' fbs 's/return firstRunDone \? ENROL : COVER;/return COVER;/'
+mut 'M53 afterStore returns NONE for a baked store under the cover (case: the P0 case)' fbs 's/return coverUp && !secretSet \? ENROL : NONE;/return NONE;/'
+mut 'M54 afterStore returns FIRST_RUN with first run done (case afterStore, first run done)' fbs 's/return firstRunDone \? STORE_HINT : FIRST_RUN;/return FIRST_RUN;/'
+mut 'M55 the ENROL arm removed from the thread (pin P1)' act 's/\n[ \t]*else if \(next == FirstBootScreen\.ENROL\) \{.*?\n[ \t]*\}//s'
+mut 'M56 the ring signal read on every store answer (pin P1)' act 's/final boolean agreement = next == FirstBootScreen\.FIRST_RUN\n[ \t]*&& /final boolean agreement = /'
 [ "$fails" = 0 ] || { echo "FAILED: $fails mutant(s) not convicted"; exit 1; }
 echo "all mutants convicted"

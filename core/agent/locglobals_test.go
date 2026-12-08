@@ -43,6 +43,10 @@ func locSetup(t *testing.T, reply string) *locRec {
 		rec.ch <- c
 		return reply
 	}
+	// NWP-20261225-01: the live switch's claim goes through the gated hook; the same stand-in answers it.
+	prevG := locGlobalsWorkerGone
+	locGlobalsWorkerGone = func(dest, op, why, uid string, gone func() bool) string { return locGlobalsWorker(dest, op, why, uid) }
+	t.Cleanup(func() { locGlobalsWorkerGone = prevG })
 	t.Cleanup(func() { locGlobalsWorker, locGlobalsSupported = prevW, prevS })
 	return rec
 }

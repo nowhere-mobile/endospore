@@ -11,7 +11,8 @@
 # The PINS below check the wiring the cases cannot see, in ChooserActivity.buildOwnerEnrollScreen: the field is built
 # only when firstRun, prefilled from DeviceName.seed(Build.MODEL); an invalid name shows one inline line and stops; the
 # send goes through DeviceName.request on the worker thread after a good enrol and before finishFirstRun; its log line
-# never prints the name; the heal form (firstRun=false) is still called once.
+# never prints the name; the heal form (firstRun=false) is still called on exactly two lines (the heal and, since
+# NWP-20261224-12, the startup thread's ENROL arm).
 #
 # ⚠ IT FAILS WHEN THERE IS NO JAVAC, IT NEVER SKIPS. javac comes from PATH, else from the build host's JDK below.
 #
@@ -146,9 +147,10 @@ suite() {
   [ -n "$lg" ] || { echo "  PIN P7 no Log. call in saveDeviceName" >&2; return 1; }
   case " $lg " in *[^A-Za-z0-9_]nm[^A-Za-z0-9_]*)
     echo "  PIN P7 the log line in saveDeviceName prints the name: $lg" >&2; return 1 ;; esac
-  # P8: the heal form is still the false call, once
+  # P8: the heal form is still the false call: once in the onCreate heal and once in the startup thread's ENROL arm
+  # (NWP-20261224-12: under the first-boot cover the store answer draws it)
   n=$(grep -cF 'setContentView(buildOwnerEnrollScreen(false));' "$f" || true)
-  [ "$n" = 1 ] || { echo "  PIN P8 $n setContentView(buildOwnerEnrollScreen(false)); in $f, want 1" >&2; return 1; }
+  [ "$n" = 2 ] || { echo "  PIN P8 $n setContentView(buildOwnerEnrollScreen(false)); in $f, want 2" >&2; return 1; }
   echo "  pins ok"
   return 0
 }

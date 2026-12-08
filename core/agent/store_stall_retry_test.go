@@ -16,6 +16,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/http/httputil"
@@ -351,5 +352,348 @@ func TestSignInRestoreSurvivesAStallPastTheGiveUpWindow(t *testing.T) {
 		if g["blob/"+h] != want {
 			t.Errorf("chunk %s was GET %d time(s), want %d", h[:12], g["blob/"+h], want)
 		}
+	}
+}
+
+// NWP-20261220-14 (backlog §B, "A sign-in whose store read stalls for 30 s fails the whole sign-in ("Couldn't reach
+// your storage") instead of retrying the stalled read once"): armed by armSignInStallRetry, a stall that moved no byte
+// gets ONE retry past the window, after its keep-alive; unarmed, nothing changes.
+
+// signInRetryLine is the fixed part of the armed no-byte retry line.
+const signInRetryLine = "stalled with no byte -- one retry on a fresh connection past the"
+
+// signInRetrySetup is stallRetrySetup plus a clean arm.
+func signInRetrySetup(t *testing.T) {
+	t.Helper()
+	stallRetrySetup(t)
+	resetSignInStallRetryForTest()
+	t.Cleanup(resetSignInStallRetryForTest)
+}
+
+func resetSignInStallRetryForTest() {
+	signInStallRetry.mu.Lock()
+	signInStallRetry.armed, signInStallRetry.used, signInStallRetry.keepAlive = 0, false, nil
+	signInStallRetry.mu.Unlock()
+}
+
+// keepAliveTrue counts its calls and allows the retry.
+func keepAliveTrue(n *int) func() bool { return func() bool { *n++; return true } }
+
+// T1: armed, the first attempt stalls with no byte and the second succeeds.
+func TestStallRetrySignInNoByteRetriedOnce(t *testing.T) {
+	signInRetrySetup(t)
+	keeps := 0
+	defer armSignInStallRetry(keepAliveTrue(&keeps))()
+	calls := 0
+	var err error
+	out := captureStderr(t, func() {
+		err = retryStoreWithin("cap GET ref/x", 10*time.Millisecond,
+			stallingOp(&calls, false, errStallForTest, func(c int) bool { return c == 1 }))
+	})
+	if calls != 2 || err != nil {
+		t.Errorf("an armed no-byte stall made %d call(s) and returned %v, want 2 calls and nil: the sign-in's "+
+			"stalled read must get one retry\n%s", calls, err, out)
+	}
+	if n := strings.Count(out, signInRetryLine); n != 1 || keeps != 1 {
+		t.Errorf("the retry line %q was printed %d time(s) and keepAlive ran %d time(s), want 1 and 1\n%s",
+			signInRetryLine, n, keeps, out)
+	}
+}
+
+// T2: armed, every attempt stalls with no byte: exactly one retry, then the stall error.
+func TestStallRetrySignInNoByteRetryIsOne(t *testing.T) {
+	signInRetrySetup(t)
+	keeps := 0
+	defer armSignInStallRetry(keepAliveTrue(&keeps))()
+	calls := 0
+	var err error
+	out := captureStderr(t, func() {
+		err = retryStoreWithin("cap GET ref/x", 10*time.Millisecond,
+			stallingOp(&calls, false, errStallForTest, func(int) bool { return true }))
+	})
+	if calls != 2 || !errors.Is(err, errStoreXferStall) {
+		t.Errorf("an armed read that always stalls with no byte made %d call(s) (%v), want exactly 2 and the stall "+
+			"error\n%s", calls, err, out)
+	}
+	if !strings.Contains(out, "stopped at 2/5: the 10ms retry window is spent") {
+		t.Errorf("the second stall did not print the stop line\n%s", out)
+	}
+}
+
+// T3: unarmed (after an earlier sign-in's arm ended), the same op keeps today's stop.
+func TestStallRetrySignInUnarmedKeepsTheStop(t *testing.T) {
+	signInRetrySetup(t)
+	keeps := 0
+	armSignInStallRetry(keepAliveTrue(&keeps))()
+	calls := 0
+	var err error
+	out := captureStderr(t, func() {
+		err = retryStoreWithin("cap GET ref/x", 10*time.Millisecond,
+			stallingOp(&calls, false, errStallForTest, func(c int) bool { return c == 1 }))
+	})
+	if calls != 1 || !errors.Is(err, errStoreXferStall) || keeps != 0 {
+		t.Errorf("an unarmed no-byte stall made %d call(s) (%v) and ran keepAlive %d time(s), want 1 call, the "+
+			"stall error and none: only the sign-in's head read is armed", calls, err, keeps)
+	}
+	if !strings.Contains(out, "stopped at 1/5: the 10ms retry window is spent") || strings.Contains(out, signInRetryLine) {
+		t.Errorf("an unarmed read did not print today's stop line alone\n%s", out)
+	}
+}
+
+// T4: armed, an error that is not a stall gets no extra attempt past the window.
+func TestStallRetrySignInOnlyForStall(t *testing.T) {
+	signInRetrySetup(t)
+	keeps := 0
+	defer armSignInStallRetry(keepAliveTrue(&keeps))()
+	calls := 0
+	err := retryStoreWithin("cap GET ref/x", 10*time.Millisecond,
+		stallingOp(&calls, false, errors.New("dial tcp: i/o timeout"), func(c int) bool { return c == 1 }))
+	if calls != 1 || err == nil || keeps != 0 {
+		t.Errorf("an armed i/o timeout made %d call(s) (%v) and ran keepAlive %d time(s), want 1, the error and "+
+			"none: only a stall is retried", calls, err, keeps)
+	}
+}
+
+// T5: the retried attempt reaches the store on a fresh connection, over HTTP/1 and over HTTP/2. The first GET never
+// sends a byte (storeXfer cancels it at the shrunk stall), the second answers. HTTP/1 closes a cancelled request's
+// connection by itself; an HTTP/2 connection outlives the cancelled stream, and without useFreshStoreConn the pool
+// sends the retry down it. The server counts the connections it accepted, and records each request's RemoteAddr.
+func TestStallRetrySignInFreshConnection(t *testing.T) {
+	for _, h2 := range []bool{false, true} {
+		name := "http1"
+		if h2 {
+			name = "http2"
+		}
+		t.Run(name, func(t *testing.T) { stallRetryFreshConnCase(t, h2) })
+	}
+}
+
+func stallRetryFreshConnCase(t *testing.T, h2 bool) {
+	signInRetrySetup(t)
+	oldStall, oldHTTP := storeXferStall, storeHTTP
+	storeXferStall = 200 * time.Millisecond
+	t.Cleanup(func() { storeXferStall, storeHTTP = oldStall, oldHTTP })
+	var mu sync.Mutex
+	var addrs []string
+	var protos []int
+	conns := 0
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		addrs = append(addrs, r.RemoteAddr)
+		protos = append(protos, r.ProtoMajor)
+		n := len(addrs)
+		mu.Unlock()
+		if n == 1 {
+			select { // no header, no byte
+			case <-r.Context().Done():
+			case <-time.After(10 * time.Second):
+			}
+			return
+		}
+		_, _ = w.Write([]byte("the head ref"))
+	}))
+	srv.Config.ConnState = func(_ net.Conn, st http.ConnState) {
+		if st == http.StateNew {
+			mu.Lock()
+			conns++
+			mu.Unlock()
+		}
+	}
+	if h2 {
+		srv.EnableHTTP2 = true
+		srv.StartTLS()
+		storeHTTP = &http.Client{Timeout: oldHTTP.Timeout, Transport: srv.Client().Transport}
+	} else {
+		srv.Start()
+	}
+	t.Cleanup(srv.Close)
+	keeps := 0
+	defer armSignInStallRetry(keepAliveTrue(&keeps))()
+	var got []byte
+	var err error
+	out := captureStderr(t, func() {
+		err = retryStoreWithin("cap GET ref/x", 10*time.Millisecond, func() error {
+			req, rerr := http.NewRequest(http.MethodGet, srv.URL+"/o", nil)
+			if rerr != nil {
+				return rerr
+			}
+			resp, xerr := storeXfer(req, 1<<10)
+			if xerr != nil {
+				return xerr
+			}
+			defer resp.Body.Close()
+			got, xerr = io.ReadAll(resp.Body)
+			return xerr
+		})
+	})
+	mu.Lock()
+	defer mu.Unlock()
+	if err != nil || string(got) != "the head ref" || len(addrs) != 2 {
+		t.Fatalf("the stalled GET's retry returned %q, %v after %d request(s), want the body after 2\n%s", got, err, len(addrs), out)
+	}
+	if want := map[bool]int{false: 1, true: 2}[h2]; protos[0] != want || protos[1] != want {
+		t.Fatalf("the requests used HTTP/%d and HTTP/%d, want HTTP/%d: the case does not test what it names", protos[0], protos[1], want)
+	}
+	if addrs[0] == addrs[1] || conns != 2 {
+		t.Errorf("the retry arrived on the stalled request's connection (%s then %s, %d connection(s) accepted for 2 "+
+			"requests): it must dial a fresh one", addrs[0], addrs[1], conns)
+	}
+	if storeXferFresh.Load() != nil {
+		t.Errorf("the fresh transport is still set after the retried attempt returned: later reads would not share the pool")
+	}
+}
+
+// T6: the bound, and keepAlive runs exactly once, after the stalled attempt and before the retried one.
+func TestStallRetrySignInBound(t *testing.T) {
+	attempt := 2*gwDefault + storeXferStall
+	if attempt >= 120*time.Second {
+		t.Errorf("the retried attempt can take %v (2 x gwDefault %v + storeXferStall %v): it must end under the "+
+			"chooser's and the daemon's 120 s clocks that keepAlive restarts", attempt, gwDefault, storeXferStall)
+	}
+	maxBackoff := s3RetryBase << (storeRetryAttempts - 2)
+	if armed := capGetRetryWindow + attempt + maxBackoff + attempt; armed != 196600*time.Millisecond {
+		t.Errorf("one armed read now costs up to %v, not the 196.6 s stated in main.go: restate the bound in the "+
+			"capGetRetryWindow and signInStallRetry comments", armed)
+	}
+	if extra := maxBackoff + attempt; extra != 91600*time.Millisecond {
+		t.Errorf("the retry now adds up to %v, not the 91.6 s stated in main.go", extra)
+	}
+
+	signInRetrySetup(t)
+	var order []string
+	defer armSignInStallRetry(func() bool { order = append(order, "keepAlive"); return true })()
+	calls := 0
+	err := retryStoreWithin("cap GET ref/x", 10*time.Millisecond, func() error {
+		calls++
+		order = append(order, fmt.Sprintf("attempt %d start", calls))
+		time.Sleep(20 * time.Millisecond)
+		order = append(order, fmt.Sprintf("attempt %d end", calls))
+		if calls == 1 {
+			return errStallForTest
+		}
+		return nil
+	})
+	want := "attempt 1 start,attempt 1 end,keepAlive,attempt 2 start,attempt 2 end"
+	if got := strings.Join(order, ","); got != want || err != nil {
+		t.Errorf("the order was %q (%v), want %q: keepAlive must run once, between the stalled attempt and the retry", got, err, want)
+	}
+}
+
+// T6b: armed, a keepAlive that answers false (no PROGRESS frame sent yet) keeps today's stop.
+func TestStallRetrySignInKeepAliveFalseKeepsTheStop(t *testing.T) {
+	signInRetrySetup(t)
+	keeps := 0
+	defer armSignInStallRetry(func() bool { keeps++; return false })()
+	calls := 0
+	var err error
+	out := captureStderr(t, func() {
+		err = retryStoreWithin("cap GET ref/x", 10*time.Millisecond,
+			stallingOp(&calls, false, errStallForTest, func(c int) bool { return c == 1 }))
+	})
+	if calls != 1 || !errors.Is(err, errStoreXferStall) {
+		t.Errorf("a false keepAlive made %d call(s) (%v), want 1 and the stall error: with no frame to repeat the "+
+			"chooser's clock cannot be restarted, so no retry", calls, err)
+	}
+	if !strings.Contains(out, "stopped at 1/5: the 10ms retry window is spent") || strings.Contains(out, signInRetryLine) {
+		t.Errorf("a false keepAlive did not print today's stop line alone\n%s", out)
+	}
+}
+
+// T7: armed, a give-up clock that has given up stops the read before the retry and before keepAlive.
+func TestStallRetrySignInGiveUpFirst(t *testing.T) {
+	signInRetrySetup(t)
+	clock := setupStoreGiveUp(t)
+	defer armStoreGiveUp("test")()
+	keeps := 0
+	defer armSignInStallRetry(keepAliveTrue(&keeps))()
+	calls := 0
+	var err error
+	out := captureStderr(t, func() {
+		err = retryStoreWithin("cap GET ref/x", 10*time.Millisecond, func() error {
+			calls++
+			time.Sleep(20 * time.Millisecond)
+			*clock = clock.Add(20 * time.Second) // the store stayed silent past storeGiveUpWindow
+			if calls == 1 {
+				return errStallForTest
+			}
+			return nil
+		})
+	})
+	if calls != 1 || !errors.Is(err, errStoreXferStall) || keeps != 0 || strings.Contains(out, signInRetryLine) {
+		t.Errorf("a given-up store made %d call(s) (%v) and ran keepAlive %d time(s), want 1 call, the stall error "+
+			"and none: the give-up clock ends a dead store before the retry\n%s", calls, err, keeps, out)
+	}
+}
+
+// T8: one retry per arm: of two reads under one arm that each stall with no byte, only the first is retried.
+func TestStallRetrySignInOnePerArm(t *testing.T) {
+	signInRetrySetup(t)
+	keeps := 0
+	defer armSignInStallRetry(keepAliveTrue(&keeps))()
+	first, second := 0, 0
+	err1 := retryStoreWithin("cap GET ref/a", 10*time.Millisecond,
+		stallingOp(&first, false, errStallForTest, func(c int) bool { return c == 1 }))
+	err2 := retryStoreWithin("cap GET ref/b", 10*time.Millisecond,
+		stallingOp(&second, false, errStallForTest, func(c int) bool { return c == 1 }))
+	if first != 2 || err1 != nil || second != 1 || !errors.Is(err2, errStoreXferStall) || keeps != 1 {
+		t.Errorf("two stalled reads under one arm made %d and %d call(s) (%v, %v) with %d keepAlive(s), want 2 "+
+			"and 1, nil and the stall error, 1: the arm owns ONE retry", first, second, err1, err2, keeps)
+	}
+}
+
+// keepAliveConn records what signInKeepAlive writes and the deadline it sets.
+type keepAliveConn struct {
+	net.Conn
+	wrote    strings.Builder
+	deadline time.Time
+}
+
+func (c *keepAliveConn) Write(p []byte) (int, error)   { return c.wrote.Write(p) }
+func (c *keepAliveConn) SetDeadline(t time.Time) error { c.deadline = t; return nil }
+
+// signInKeepAlive repeats the last frame and rolls the deadline; with no frame it writes nothing and refuses.
+func TestStallRetrySignInKeepAliveFrame(t *testing.T) {
+	c := &keepAliveConn{}
+	prev := ""
+	ka := signInKeepAlive(c, &prev)
+	if ka() || c.wrote.Len() != 0 || !c.deadline.IsZero() {
+		t.Errorf("with no PROGRESS frame sent keepAlive wrote %q and set deadline %v: it must write nothing and "+
+			"answer false", c.wrote.String(), c.deadline)
+	}
+	prev = "restore 3 7"
+	before := time.Now()
+	if !ka() || c.wrote.String() != "PROGRESS restore 3 7\n" {
+		t.Errorf("keepAlive wrote %q, want the last frame again, %q", c.wrote.String(), "PROGRESS restore 3 7\n")
+	}
+	if d := c.deadline.Sub(before); d < 119*time.Second || d > 121*time.Second {
+		t.Errorf("keepAlive rolled the deadline %v ahead, want 120 s", d)
+	}
+}
+
+// handleRoamIn arms the retry around its roamInHead call only, with signInKeepAlive over the progress frame.
+func TestStallRetrySignInArmsTheHeadRead(t *testing.T) {
+	body := stripComments(funcBody(t, agentSources(t)["main.go"], "handleRoamIn"))
+	at := func(needle string) int {
+		for i, l := range body {
+			if strings.Contains(l, needle) {
+				return i
+			}
+		}
+		return -1
+	}
+	arm := at("disarmHeadRetry := armSignInStallRetry(signInKeepAlive(conn, &prev))")
+	read := at(`roamInHead("s3", name, pass, srcUnit)`)
+	disarm := -1
+	for i, l := range body {
+		if strings.TrimSpace(l) == "disarmHeadRetry()" {
+			disarm = i
+		}
+	}
+	if arm < 0 || read < 0 || disarm < 0 || !(arm < read && read < disarm && disarm == read+1) {
+		t.Errorf("handleRoamIn arms at %d, reads the head at %d and disarms at %d: the arm must wrap the roamInHead "+
+			"call alone", arm, read, disarm)
+	}
+	if n := strings.Count(strings.Join(body, "\n"), "armSignInStallRetry("); n != 1 {
+		t.Errorf("handleRoamIn arms the sign-in stall retry %d times, want 1", n)
 	}
 }

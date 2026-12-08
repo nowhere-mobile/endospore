@@ -85,11 +85,11 @@ func TestKDFForget_ALandedSignOutForgetsAfterItsWalletPublish(t *testing.T) {
 	called, sawKey := false, false
 	k := kdfForgetSeed(t, "kdfforget-b")
 	old := logoutWalletStep
-	logoutWalletStep = func(d, name, pass string, se []byte, gen, u string) (bool, error) {
+	logoutWalletStep = func(d, name, pass string, se []byte, gen, u string) (logoutWalletResult, error) {
 		mu.Lock()
 		called, sawKey = true, kdfForgetHas(k)
 		mu.Unlock()
-		return false, nil
+		return logoutWalletResult{}, nil
 	}
 	t.Cleanup(func() { logoutWalletStep = old })
 	cutoffWorker(t, dest, map[string]string{"cutoff": "OK 0", "sweepmedia": "OK", "out": "OK", "cutoffwake": "WAKE OK 0"}, nil)

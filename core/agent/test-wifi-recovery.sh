@@ -48,7 +48,7 @@ mut "M1 2 s polling restored -> TestWifiRecoverySnapshotBudget" TestWifiRecovery
   'var wifiRecTargets = func() (t []time.Duration) { for d := 2 * time.Second; d < wifiRecWindow; d += 2 * time.Second { t = append(t, d) }; return }()'
 mut "M2 admission removed -> TestWifiRecoveryWorkerDeferral" TestWifiRecoveryWorkerDeferral wifi_recovery.go \
   ' \|\| wifiRecOps != 0 \|\| wifiRecHeld != 0 \|\| wifiRecInFlight \{' ' || wifiRecInFlight {'
-mut "M3 triggerRoamWorkerKind's registration dropped -> TestWifiRecoveryWorkerDeferral" TestWifiRecoveryWorkerDeferral main.go \
+mut "M3 triggerRoamWorkerGated's registration dropped -> TestWifiRecoveryWorkerDeferral" TestWifiRecoveryWorkerDeferral main.go \
   '\tdefer wifiRecoveryEnter\(op, false\)\(\)[^\n]*\n' ''
 mut "M4 runWorkerHeld's registration dropped -> TestWifiRecoveryWorkerDeferral (direct holder)" TestWifiRecoveryWorkerDeferral main.go \
   '\tdefer wifiRecoveryEnter\(op, true\)\(\)[^\n]*\n' ''

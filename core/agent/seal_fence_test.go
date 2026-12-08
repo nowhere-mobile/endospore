@@ -80,8 +80,12 @@ func newHookStore(t *testing.T, h *storeHooks) string {
 func fenceTestEnv(t *testing.T) {
 	t.Helper()
 	t.Setenv("NOWHERE_STATE", t.TempDir())
+	if v, ok := os.LookupEnv("NOWHERE_COLDLOCK_SEQ"); ok { // roamd's per-op sample: no test inherits one
+		os.Unsetenv("NOWHERE_COLDLOCK_SEQ")
+		t.Cleanup(func() { os.Setenv("NOWHERE_COLDLOCK_SEQ", v) })
+	}
 	reset := func() {
-		pushFenceSeq, pushFenceSampled = 0, false
+		pushFenceSeq, pushFenceSampled, pushColdLockSeq = 0, false, 0
 		sealFenceHit, sealRefused = false, false
 	}
 	reset()
@@ -706,4 +710,142 @@ func TestLoginLiftStillFiresAfterAnEarlierLiftConsumedTheTrigger(t *testing.T) {
 	if sealFenceHit {
 		t.Fatal("the seal was still refused after the second lift")
 	}
+}
+
+// NWP-20261225-09 (decided 2026-12-03: a save the daemon gave up on does not seal a user the cold lock has already
+// stopped; its result is discarded). The cold lock's point of no return bumps `.coldlock-seq`; a push that sampled
+// the counter earlier refuses every publish after it and says why, never DELETED. test-fence-seq.sh --mutate.
+
+// clfPlant sets the cold-lock counter to n before a push, so a push that never sampled it (it would compare
+// against 0) is told apart from one that did.
+func clfPlant(t *testing.T, n string) {
+	t.Helper()
+	if err := os.MkdirAll(sealFenceDir(), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sealFenceDir(), coldLockSeqName), []byte(n+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func clfBump(t *testing.T) {
+	t.Helper()
+	if err := bumpColdLockSeq(); err != nil {
+		t.Errorf("bumpColdLockSeq: %v", err)
+	}
+}
+
+// clfVault makes a vault for name and returns its head ref and current head.
+func clfVault(t *testing.T, base, name, pass string) (string, string) {
+	t.Helper()
+	createVault(base, name, pass)
+	ref := headKey(base, name, pass)
+	head := getRef(base, ref)
+	if head == "" {
+		t.Fatal("setup: createVault left no head")
+	}
+	return ref, head
+}
+
+// clfRefused checks a push that the cold-lock fence refused: the head is the one before, the refusal is reported,
+// and the output says cold lock and never DELETED.
+func clfRefused(t *testing.T, base, ref, before, out string) {
+	t.Helper()
+	if got := getRef(base, ref); got != before {
+		t.Fatalf("PUBLISHED after the cold lock: head %q, want the head before the push %q", got, before)
+	}
+	if !sealFenceHit {
+		t.Fatal("the refused publish was not recorded as a refusal (sealFenceHit false): it would read as success")
+	}
+	if !strings.Contains(out, "a cold lock stopped this session's user while the seal was in flight; its result is discarded (decided 2026-12-03)") {
+		t.Fatalf("the refusal does not give the cold-lock cause; output:\n%s", out)
+	}
+	if strings.Contains(out, "DELETED") {
+		t.Fatalf("a cold-lock refusal says DELETED; output:\n%s", out)
+	}
+}
+
+// The abandoned save: a push in flight when the cold lock commits publishes no head.
+func TestColdLockPublishFenceMidPushPublishesNothing(t *testing.T) {
+	fenceTestEnv(t)
+	t.Setenv("NOWHERE_SEAL_FORCE", "1")
+	name, pass := "clfmid", "correct horse battery"
+	var armed, fired bool
+	base := newHookStore(t, &storeHooks{onBlobPost: func() {
+		if !armed || fired {
+			return
+		}
+		fired = true
+		clfBump(t) // the cold lock's point of no return, landing while the push uploads
+	}})
+	ref, before := clfVault(t, base, name, pass)
+	clfPlant(t, "5")
+	armed = true
+	out := captureStdout(t, func() { pushProfile(base, name, pass, seedDir(t, 3)) })
+	if !fired {
+		t.Fatal("setup: the mid-push cold lock never fired -- the push wrote no blobs")
+	}
+	clfRefused(t, base, ref, before, out)
+	if got := coldLockSeq(); got != 6 {
+		t.Fatalf("cold-lock sequence = %d, want 6", got)
+	}
+}
+
+// Control: no cold lock during the push, so its head lands.
+func TestColdLockPublishFenceNoBumpPublishes(t *testing.T) {
+	fenceTestEnv(t)
+	t.Setenv("NOWHERE_SEAL_FORCE", "1")
+	name, pass := "clfctl", "correct horse battery"
+	base := newHookStore(t, nil)
+	ref, before := clfVault(t, base, name, pass)
+	clfPlant(t, "5")
+	out := captureStdout(t, func() { pushProfile(base, name, pass, seedDir(t, 3)) })
+	if got := getRef(base, ref); got == "" || got == before {
+		t.Fatalf("an unfenced push did not publish: head %q (before %q); output:\n%s", got, before, out)
+	}
+	if sealFenceHit {
+		t.Fatal("an unfenced push reported a fence refusal")
+	}
+}
+
+// The abandoned op's NEXT push starts after the bump, but roamd's per-op sample still holds the value before it.
+func TestColdLockPublishFenceLaterPushOfAbandonedOpPublishesNothing(t *testing.T) {
+	fenceTestEnv(t)
+	t.Setenv("NOWHERE_SEAL_FORCE", "1")
+	name, pass := "clflater", "correct horse battery"
+	base := newHookStore(t, nil)
+	ref, before := clfVault(t, base, name, pass)
+	clfPlant(t, "5")
+	t.Setenv("NOWHERE_COLDLOCK_SEQ", "5") // roamd sampled this when the op began
+	clfBump(t)
+	out := captureStdout(t, func() { pushProfile(base, name, pass, seedDir(t, 3)) })
+	clfRefused(t, base, ref, before, out)
+}
+
+// Control: an op started after the bump (drmparkpush, a resumed session) samples the new value and publishes.
+func TestColdLockPublishFenceOpAfterTheBumpPublishes(t *testing.T) {
+	fenceTestEnv(t)
+	t.Setenv("NOWHERE_SEAL_FORCE", "1")
+	name, pass := "clfafter", "correct horse battery"
+	base := newHookStore(t, nil)
+	ref, before := clfVault(t, base, name, pass)
+	clfPlant(t, "5")
+	clfBump(t)
+	t.Setenv("NOWHERE_COLDLOCK_SEQ", "6")
+	pushProfile(base, name, pass, seedDir(t, 3))
+	if got := getRef(base, ref); got == "" || got == before {
+		t.Fatalf("a push of an op that began after the cold lock did not publish: head %q (before %q)", got, before)
+	}
+}
+
+// A garbled per-op sample fails closed: nothing publishes.
+func TestColdLockPublishFenceGarbledEnvBlocks(t *testing.T) {
+	fenceTestEnv(t)
+	t.Setenv("NOWHERE_SEAL_FORCE", "1")
+	name, pass := "clfgarbled", "correct horse battery"
+	base := newHookStore(t, nil)
+	ref, before := clfVault(t, base, name, pass)
+	t.Setenv("NOWHERE_COLDLOCK_SEQ", "unreadable")
+	out := captureStdout(t, func() { pushProfile(base, name, pass, seedDir(t, 3)) })
+	clfRefused(t, base, ref, before, out)
 }

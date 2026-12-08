@@ -122,7 +122,8 @@ suite() {
   [ "$(grep -c 'sweepGoogleMarks();' <<<"$(body "$p" 'private void probeSession(')")" = 1 ] || {
     echo "  PIN P3 the Profile screen does not sweep when it opens" >&2; return 1; }
   b=$(body "$p" 'private void googleSignOutFailed(')
-  [[ "$b" == *'GoogleSignOut.failLine(why)'* ]] || { echo "  PIN P3 the failure does not show failLine" >&2; return 1; }
+  # NWP-20261225-17 (docs/product-decisions.md 2026-12-03): a failure is a WARNING sheet, not a toast.
+  [[ "$b" == *'noticeSheet(PopupSheet.Tone.WARNING, GoogleSignOut.failLine(why));'* ]] || { echo "  PIN P3 the failure does not show failLine in a WARNING sheet" >&2; return 1; }
   # P4: ONE "Google accounts" entry with the count (NWP-20261113-31), on App access since NWP-20261122-22 (it was a
   # Preferences card, then a Settings card); the per-account rows are on showGoogleAccounts, from the offered Google
   # accounts, each opening the decided dialog, Back to the Apps tab (backToApps, which sweeps first; NWP-20261122-22:
@@ -220,7 +221,7 @@ mut "G29 the Google accounts card back on Settings" pa 's/(\n        \/\/ Delete
 mut "G30 App access counts Google accounts for a session not offered them" pa 's/\n\s*if \(!GoogleSignOut\.offered\(sessionType, offlineSession\)\) return 0;//' || fails=$((fails+1))
 mut "G24 the screen's rows do not sign out"  pa 's/\(\) -> confirmGoogleSignOut\(acct\)\)\);/() -> {}));/' || fails=$((fails+1))
 mut "G25 the screen without the offered gate" pa 's/(private void showGoogleAccounts\(\) \{\n)\s*if \(!GoogleSignOut\.offered\(sessionType, offlineSession\)\) \{\n\s*backToApps\(\);\n\s*return;\n\s*\}\n/$1/' || fails=$((fails+1))
-mut "G26 a failed sign-out redraws only Preferences" pa 's/(GoogleSignOut\.failLine\(why\), android\.widget\.Toast\.LENGTH_LONG\)\.show\(\);\n\s*)showGoogleAccounts\(\);/$1showPreferences();/' || fails=$((fails+1))
+mut "G26 a failed sign-out redraws only Preferences" pa 's/(noticeSheet\(PopupSheet\.Tone\.WARNING, GoogleSignOut\.failLine\(why\)\);\n\s*)showGoogleAccounts\(\);/$1showPreferences();/' || fails=$((fails+1))
 mut "G27 a landed sign-out redraws only Preferences" pa 's/runOnUiThread\(\(\) -> showGoogleAccounts\(\)\);/runOnUiThread(() -> showPreferences());/' || fails=$((fails+1))
 mut "G28 the screen draws with no account left" pa 's/\n\s*if \(accts == null \|\| accts\.length == 0\) \{\n\s*backToApps\(\);\n\s*return;\n\s*\}(\n\s*sweepGoogleMarks\(\);\n\s*LinearLayout ll = menuScreen\(GoogleSignOut\.GROUP_LABEL)/$1/' || fails=$((fails+1))
 mut "G31 Back from the accounts lands on Settings" pa 's/(confirmGoogleSignOut\(acct\)\)\);\n\s*\}\n\s*)finishMenuScreen\(ll, this::backToApps\);/$1finishMenuScreen(ll, () -> showPreferences());/' || fails=$((fails+1))

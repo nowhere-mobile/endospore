@@ -22,8 +22,8 @@ type sprmdCase struct {
 }
 
 // sprmdFixture is the #media scope vault with four kept seals and the pruning retention set: the pruning seal is left
-// to the test, so it can publish an export pointer first.
-func sprmdFixture(t *testing.T, name string) *sprmdCase {
+// to the test, so it can publish an export pointer first. hook (at most one) runs after kept seal i.
+func sprmdFixture(t *testing.T, name string, hook ...func(c *sprmdCase, i int)) *sprmdCase {
 	t.Helper()
 	r := sprelSetup(t, name, "the media scope releases what it pruned", 3*cdcMax)
 	sprscOn(t)
@@ -31,6 +31,9 @@ func sprmdFixture(t *testing.T, name string) *sprmdCase {
 	sprscVault(t, r, c.scoped)
 	for i := 0; i < 4; i++ {
 		sprscSeal(t, r, c.scoped, true)
+		if len(hook) > 0 {
+			hook[0](c, i)
+		}
 	}
 	c.before, c.key = snapDelHead(t, r.base, c.scoped, r.pass)
 	sprelPrune(t)
@@ -239,5 +242,59 @@ func TestSealPruneMediaRestoreDistrust(t *testing.T) {
 	}
 	if g, ok := relGenSeen(p, hk); !ok || g != 3 {
 		t.Errorf("record after the #media restore = (%d, %v), want (3, true)", g, ok)
+	}
+}
+
+// NWP-20261220-02: the head this session restored is kept. The roster records the #media head ref's value at the first
+// of the four seals (the vault blob, as sign-in records it); the pruning seal drops that head's manifest from History,
+// but no blob of it is released, and after the GC the carry's read of that manifest is mlOK.
+func TestSealPruneMediaRestoredHeadKept(t *testing.T) {
+	var rh string
+	c := sprmdFixture(t, "sprmd-restored", func(c *sprmdCase, i int) {
+		if i == 0 {
+			rh = readHead(c.r.base, c.scoped, c.r.pass)
+		}
+	})
+	if rh == "" {
+		t.Fatal("fixture: no #media head after the first seal")
+	}
+	writeLoginRoster(profileRefV2(c.scoped, c.r.pass), rh)
+	c.seal(t)
+	mh := rosterManifest(c.r.base, rh)
+	dropped := false
+	for _, m := range c.dropped {
+		dropped = dropped || m == mh
+	}
+	if mh == rh || !dropped {
+		t.Fatal("fixture: the restored head is not a vault whose manifest the pruning seal dropped")
+	}
+	restored := sprscBlobs(t, c.r, c.key, mh)
+	inter := 0
+	for k := range c.want(t) {
+		if restored[k] {
+			inter++
+		}
+	}
+	if inter == 0 {
+		t.Fatal("fixture: no blob of the restored head is in the release set without the fix")
+	}
+	got := c.r.sent(t)
+	if len(got) == 0 {
+		t.Errorf("control: nothing was released\n%s", c.logs)
+	}
+	for k := range restored {
+		if _, ok := got[k]; ok {
+			t.Errorf("%s was released, but the head this session restored names it\n%s", short(k), c.logs)
+		}
+	}
+	c.r.mu.Lock()
+	for k := range got {
+		delete(c.r.objs, k)
+	}
+	c.r.mu.Unlock()
+	capReadCache = map[string]capEntry{}
+	blobCache = nil
+	if _, ml := classifyManifestLoad(c.r.base, c.key, mh); ml != mlOK {
+		t.Errorf("after the release, the carry's read of the head this session restored is load=%d, want %d", int(ml), int(mlOK))
 	}
 }

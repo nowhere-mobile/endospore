@@ -265,7 +265,7 @@ echo "== [$(ts)] source patches =="
 # systemui-no-restart-doze.sh (NWP-20260825-03): tree-agnostic and idempotent; removes SystemUI's boot goToSleep. It lands in
 # SystemUI.apk (/system_ext, so a dev flash needs system_ext). Mandated by NWP-20261019-03: a re-synced tree silently
 # dropped every hand-applied patch before it, and this one's absence logs nothing.
-GOS_MANDATED_PATCHES="sepolicy-app-media-manage.sh keyguard-roaming-noocclude.sh ssaid-userkey-seed.sh keystore-roam.sh sms-raw-no-sim-filter.sh system-userdir-guard.sh systemui-no-restart-doze.sh"
+GOS_MANDATED_PATCHES="sepolicy-app-media-manage.sh keyguard-roaming-noocclude.sh ssaid-userkey-seed.sh keystore-roam.sh sms-raw-no-sim-filter.sh system-userdir-guard.sh systemui-no-restart-doze.sh systemui-gate-shade-pull.sh"
 PATCH_LIST=""
 for n in $GOS_MANDATED_PATCHES; do PATCH_LIST="$PATCH_LIST $REPO/editions/diaspore/build/patches/$n"; done
 for p in $PATCH_LIST "$REPO"/editions/endospore/build/patches/*.sh "$REPO/editions/endospore/devices/$DEV/patches"/*.sh; do

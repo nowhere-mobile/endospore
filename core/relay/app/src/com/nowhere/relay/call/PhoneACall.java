@@ -3,11 +3,17 @@ package com.nowhere.relay.call;
 /**
  * Phone A's side of one relayed call: the phone that holds the SIM (docs/call-relay.md 5.1, 5.4, 5.6, 6.4).
  *
- * <p>Phone A answers the carrier call only when a phone B accepts (5.1). Then, in this order (6.4): the carrier call
- * is answered; MODE_CALL_REDIRECT is asked for, else MODE_CALL_SCREENING; when neither is taken, the carrier call is
- * hung up at once and phone B gets ENDED(UNAVAILABLE), because a connected call with phone A's earpiece live plays the
- * far end's voice into a room phone A cannot see. Else the microphone is muted BEFORE the downlink record and the
- * uplink track start, so the room never reaches the call.
+ * <p>Phone A answers the carrier call only when a phone B accepts (5.1). Then, in this order (6.4 as amended by R0,
+ * section 14): the carrier call is answered and MODE_CALL_SCREENING is asked for, and the call stays STARTING. The
+ * request's outcome is not trusted: each tick reads the mode back. When it reads MODE_CALL_SCREENING, the microphone
+ * is muted BEFORE the downlink record and the uplink track start, so the room never reaches the call, and the call is
+ * ACTIVE. When it has not read MODE_CALL_SCREENING {@link #READBACK_MILLIS} after the accept, the carrier call is hung
+ * up and phone B gets ENDED(UNAVAILABLE), because a connected call with phone A's earpiece live plays the far end's
+ * voice into a room phone A cannot see. The mode counts as asked for from the request on, so the end restores it
+ * whatever the read showed.
+ *
+ * <p>The watch: every tick of an ACTIVE call reads the mode before anything else, and any value but
+ * MODE_CALL_SCREENING (or a read that throws) ends the call with UNAVAILABLE at once.
  *
  * <p>The end of the call undoes it in this order: the streams stop, the carrier leg goes, the mode is restored and
  * only then is the microphone unmuted. Until the carrier confirms that the leg has ended, the microphone stays muted
@@ -27,10 +33,14 @@ public final class PhoneACall {
 
     public enum State { WAITING, STARTING, ACTIVE, STOPPING, ENDED }
 
+    /** R0's read point (section 14): no MODE_CALL_SCREENING read this long after the accept ends the call. */
+    static final long READBACK_MILLIS = 300L;
+
     private final CallAudio audio;
     private final CarrierLeg carrier;
     private final MediaLink link;
     private final LossRule loss;
+    private final LossRule.Clock clock;
 
     private State state = State.WAITING;
     private PhoneBCall.EndReason reason;
@@ -42,6 +52,7 @@ public final class PhoneACall {
     private boolean streams;
     private boolean remoteMuted;
     private boolean frameThisTick;
+    private long acceptedAt;
 
     private final CallAudio.FrameSink downlink = new CallAudio.FrameSink() {
         @Override public void onFrame(byte[] frame) {
@@ -60,6 +71,7 @@ public final class PhoneACall {
         this.carrier = carrier;
         this.link = link;
         this.loss = new LossRule(clock);
+        this.clock = clock;
     }
 
     public State state() {
@@ -76,17 +88,36 @@ public final class PhoneACall {
         return (d >= '0' && d <= '9') || d == '*' || d == '#' || (d >= 'A' && d <= 'D');
     }
 
-    /** ACCEPTED: the ring arbitration chose this phone B. Only the first accept, in WAITING, starts the call. */
+    /**
+     * ACCEPTED: the ring arbitration chose this phone B. Only the first accept, in WAITING, starts the call: it answers
+     * the carrier call and asks for MODE_CALL_SCREENING. Nothing is muted and no stream starts until a tick reads the
+     * mode back.
+     */
     public void onAccepted() {
         if (state != State.WAITING) return;
         state = State.STARTING;
+        acceptedAt = clock.nowMillis();
         try {
             answered = true;
             carrier.answer();
-            boolean mode = audio.setRedirectMode() || audio.setScreeningMode();
-            if (!mode) { end(PhoneBCall.EndReason.UNAVAILABLE); return; }
-            modeSet = true;
             if (state != State.STARTING) return;
+            modeSet = true;
+            audio.requestScreeningMode();
+        } catch (RuntimeException e) {
+            end(PhoneBCall.EndReason.UNAVAILABLE);
+        }
+    }
+
+    // STARTING: the mode read back. MODE_CALL_SCREENING starts the call; anything else, once READBACK_MILLIS have
+    // passed since the accept, ends it.
+    private void readBack() {
+        if (screening()) { startStreams(); return; }
+        if (clock.nowMillis() - acceptedAt >= READBACK_MILLIS) end(PhoneBCall.EndReason.UNAVAILABLE);
+    }
+
+    // The microphone is muted before the downlink record and the uplink track start (6.4).
+    private void startStreams() {
+        try {
             micMuted = true;
             audio.muteMic(true);
             if (state != State.STARTING) return;
@@ -157,13 +188,17 @@ public final class PhoneACall {
     }
 
     /**
-     * The playout tick, once per media interval (20 ms). Ends the call when the audio side died, the carrier leg is
-     * ended or the loss rule expired; else injects silence when no usable frame arrived since the last tick, so a gap
-     * is silence and never a stale frame (5.6). In STOPPING, completes the end once the carrier leg has ended.
+     * The playout tick, once per media interval (20 ms). In STARTING, reads the mode back (see the class comment). In
+     * ACTIVE, ends the call when the mode is not MODE_CALL_SCREENING (read first), when the audio side died, when the
+     * carrier leg is ended or when the loss rule expired; else injects silence when no usable frame arrived since the
+     * last tick, so a gap is silence and never a stale frame (5.6). In STOPPING, completes the end once the carrier
+     * leg has ended.
      */
     public void tick() {
         if (state == State.STOPPING) { finishIfDown(); return; }
+        if (state == State.STARTING) { readBack(); return; }
         if (state != State.ACTIVE) return;
+        if (!screening()) { end(PhoneBCall.EndReason.UNAVAILABLE); return; }
         if (!aliveQuietly()) { end(PhoneBCall.EndReason.UNAVAILABLE); return; }
         if (legEnded()) { end(PhoneBCall.EndReason.FAR_END); return; }
         if (loss.expired()) { end(PhoneBCall.EndReason.LOST); return; }
@@ -271,6 +306,15 @@ public final class PhoneACall {
             return carrier.up();
         } catch (RuntimeException e) {
             return true;
+        }
+    }
+
+    // The mode read now. A read that throws counts as a mode that left MODE_CALL_SCREENING.
+    private boolean screening() {
+        try {
+            return audio.mode() == CallAudio.MODE_CALL_SCREENING;
+        } catch (RuntimeException e) {
+            return false;
         }
     }
 

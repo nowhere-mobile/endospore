@@ -64,7 +64,7 @@ mut $S "G6 the folder in the log line" TestFreeMediaFolderLogNamesNoFolder \
 mut $S "G7 '..' accepted" TestFreeMediaFolderValid \
   ' \|\| f == "\.\."' ''
 mut reap_lists.go "G8 freemedia.keys dropped from isSessionCache" TestReapLists_L1_NoSessionRemovesTheLists \
-  ', "freemedia\.keys"\}' '}'
+  ', "freemedia\.keys", "media-delete\."\}' ', "media-delete."}'
 mut $S "G9 the calls not serialized" TestFreeMediaFolderConcurrent \
   '\tfreeMediaFolderMu\.Lock\(\)\n\tdefer freeMediaFolderMu\.Unlock\(\)\n' '\t_ = &freeMediaFolderMu\n'
 [ "$fails" -eq 0 ] && echo "== all mutations convicted" || { echo "== $fails mutation(s) not convicted"; exit 1; }

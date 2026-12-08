@@ -282,7 +282,7 @@ if not sy[1:].lstrip().startswith('if (LandingLine.Sweep.dropped(sweep)) { finis
 # K7 render() while waiting
 rn = body(la, 'private void render() {')
 for t in ('boolean waiting = LandingLine.Sweep.waiting(sweep);', 'setHoldButton(pauseBtn, !ended && !waiting);',
-          'setHoldButton(stopBtn, !ended && !paused && !waiting);',
+          'setHoldButton(stopBtn, !ended && !waiting);',  # NWP-20261223-14: a paused card keeps Stop
           'if (waiting) headline.setText(LandingLine.waitingHeadline(pkgs.length));',
           'bar.setProgress(waiting ? 0 : got);', 'moreRow.setText(LandingLine.more(more));'):
     if t not in rn:

@@ -320,7 +320,7 @@ pin "SmsDeliverReceiver.postLossNotice" "$(body "$SD" 'static void postLossNotic
             nx.putString("nowhere_class", "unsaved");
             if (substituteAppName(kind) != null) nx.putString(EXTRA_SUBST_APP_NAME, substituteAppName(kind)); // NWP-20261010-13
             nx.putString("nowhere_reason", GateLossLog.reasonOf(reason)); // NWP-20261211-19: the reason class, read by GateLossLog.put
-            nm.notify(TEL_LOSS_TAG, java.util.Objects.hashCode(aid), new android.app.Notification.Builder(gate, TEL_CHANNEL)
+            nm.notify(TEL_LOSS_TAG, java.util.Objects.hashCode(aid), NotifIcon.preferSmallIcon(new android.app.Notification.Builder(gate, TEL_CHANNEL)) // NWP-20261218-15: the card shows the small icon
                     .setSmallIcon(isCall ? R.drawable.ic_notif_call : R.drawable.ic_notif_message).setAutoCancel(true).addExtras(nx)
                     .setContentTitle((isCall ? (callType == 1 ? "Incoming call" : "Missed call") : "New message") + " — may not have been saved").build());
             try { gate.sendBroadcast(new Intent(ACTION_TEL_NOTICE).setPackage(gate.getPackageName())); } catch (Throwable ignore) {}
@@ -365,7 +365,7 @@ pin "SmsDeliverReceiver.postMessageNotice" "$(body "$SD" 'private static void po
                 }
             } catch (Throwable ignore) {}
             if (count > 1) title = count + (isCall ? (callType == 1 ? " incoming calls" : " missed calls") : " new messages");
-            android.app.Notification.Builder b = new android.app.Notification.Builder(ctx, TEL_CHANNEL)
+            android.app.Notification.Builder b = NotifIcon.preferSmallIcon(new android.app.Notification.Builder(ctx, TEL_CHANNEL)) // NWP-20261218-15: the card shows the small icon
                     .setSmallIcon(isCall ? R.drawable.ic_notif_call : R.drawable.ic_notif_message) // NWP-20261010-13: a white envelope, not the legacy glyph; NWP-20261123-24: a handset for a call
                     .setContentTitle(line.isEmpty() ? title : title + "  -  " + line)
                     .setAutoCancel(true);
@@ -971,12 +971,12 @@ PIN
 pin "ChooserActivity.rebuildNoticeBanner" "$(body "$CA" 'private void rebuildNoticeBanner(java.util.Set<String> gone)' '    ')" "$(cat <<'PIN'
     private void rebuildNoticeBanner(java.util.Set<String> gone) {
         final java.util.List<String[]> left = telNotices(gone);
-        final String summary = left == null ? null : summarize(left);
+        final GateNoticeCard.Card card = GateNoticeCard.rows(left);
         final java.util.Set<String> keys = LossNoticeStamp.dismissKeys(left);
         final long now = System.currentTimeMillis();
         runOnUiThread(() -> {
-            if (coverShown || sOwnerSession || summary == null) { noticeBanner.setVisibility(View.GONE); lossDismiss.setVisibility(View.GONE); return; }
-            noticeBanner.setText(LossNoticeStamp.bannerText(summary, left, now, java.util.TimeZone.getDefault(), java.util.Locale.getDefault(), android.text.format.DateFormat.is24HourFormat(this)));
+            if (coverShown || sOwnerSession || card.count == 0) { noticeBanner.setVisibility(View.GONE); lossDismiss.setVisibility(View.GONE); return; }
+            renderNoticeCard(card, now);
             noticeBanner.setVisibility(View.VISIBLE);
             bindLossDismiss(keys);
         });

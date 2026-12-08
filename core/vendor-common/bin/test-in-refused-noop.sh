@@ -26,7 +26,7 @@
 # acct_fetch, into acct-hold-<uid>) beside the vault, so a sign-in whose vault fails has two more restores in flight.
 # The simulated vault waits until both lanes' agents have started; both then stay in flight (#de on NOWHERE_KEEP_WAIT,
 # the vault's keep-ready file, as the real one waits before it reads the keep list; #sys until the vault has ended),
-# and each, when TERMed, takes 0.3 s before it ends and, for #sys, writes into the hold once more, as an agent
+# and each, when TERMed, takes 1.5 s before it ends and, for #sys, writes into the hold once more, as an agent
 # finishing a write would. L1 and L2 prove the failure arm stops and WAITS for both before its reply, and that no hold
 # and no lane process outlive it, with the live session's state put back as in C3 and C4; L5 and L6 leave one lane in
 # flight at a time, so that each lane's own wait is what they test. L3 is the refusal with a DE dir: no lane starts at
@@ -150,10 +150,10 @@ KS_IN="$ROOT/data/nowhere/keystore-in"
 # simwait <file>: up to 4 s for the file to exist, on REAL sleeps (`command sleep`: the arm's sleep is stubbed)
 simwait() { _simw=0; while [ ! -e "$1" ]; do [ "$_simw" -ge 200 ] && return 1; command sleep 0.02; _simw=$((_simw+1)); done; return 0; }
 # NWP-20261122-21: the #de restore of lane D. It records its pid, waits for NOWHERE_KEEP_WAIT as the real one waits
-# before it reads the keep list, and on TERM takes 0.3 s to end; sim/de.ended is written only once it has ended.
+# before it reads the keep list, and on TERM takes 1.5 s to end; sim/de.ended is written only once it has ended.
 sim_de() {
   sh -c 'echo $PPID' > "$ROOT/sim/de.pid"
-  trap 'command sleep 0.3; : > "$ROOT/sim/de.ended"; exit 143' TERM
+  trap 'command sleep 1.5; : > "$ROOT/sim/de.ended"; exit 143' TERM
   : > "$ROOT/sim/de.started"
   # SIMLANES=sonly: this #de restore fails at once (rc 1), so lane S alone is in flight when the vault fails
   if [ "$SIMLANES" = sonly ]; then : > "$ROOT/sim/de.ended"; return 1; fi
@@ -164,12 +164,12 @@ sim_de() {
   : > "$ROOT/sim/de.ended"; return 0
 }
 # the #sys restore of lane S (acct_fetch's agent call): it stages the hold at once and stays in flight until the vault
-# restore has ended; on TERM it takes 0.3 s and writes into the hold once more before it ends, as an agent finishing a
+# restore has ended; on TERM it takes 1.5 s and writes into the hold once more before it ends, as an agent finishing a
 # write would, so only a failure arm that WAITS for lane S before its hold removal leaves no hold
 sim_sys() {
   _simh=$5
   sh -c 'echo $PPID' > "$ROOT/sim/sys.pid"
-  trap 'command sleep 0.3; mkdir -p "$_simh/ce"; echo late > "$_simh/ce/late"; : > "$ROOT/sim/sys.ended"; exit 143' TERM
+  trap 'command sleep 1.5; mkdir -p "$_simh/ce"; echo late > "$_simh/ce/late"; : > "$ROOT/sim/sys.ended"; exit 143' TERM
   mkdir -p "$_simh/ce"; echo rows > "$_simh/ce/accounts_ce.db"
   : > "$ROOT/sim/sys.started"
   # SIMLANES=donly: this #sys restore has ended before the vault fails, so lane D alone is in flight then
@@ -178,6 +178,10 @@ sim_sys() {
   : > "$ROOT/sim/sys.ended"; return 0
 }
 agent_sim() {
+  # NWP-20261218-06: roamd stages the profile argument through pw, as it does the passphrase. Resolve the stub's staged
+  # form back to the value; a bare argument is kept as BARE:<value>, so every check that names a scope fails on it.
+  case "${3-}" in "$ROOT/sim/pw:"*) _sa3=${3#"$ROOT/sim/pw:"} ;; *) _sa3="BARE:${3-}" ;; esac
+  if [ $# -ge 3 ]; then _sa1=$1; _sa2=$2; shift 3; set -- "$_sa1" "$_sa2" "$_sa3" "$@"; fi
   case "$1" in
     fido2-is-enrolled)
       case "$SIM_MODE" in
@@ -214,16 +218,17 @@ agent_sim() {
     *) return 1 ;;
   esac
 }
-pw() { printf '%s\n' "$ROOT/sim/pw"; }
+pw() { printf '%s\n' "$ROOT/sim/pw:$1"; }   # NWP-20261218-06: carries the value, so agent_sim can check it was staged
 pwv() { [ -z "$1" ] || pw "$1"; }
 _ms() { echo 0; }
+_pc() { _PC=""; }   # NWP-20261224-10: the processes count reads nothing here
 od_fetch_data() { return 0; }; od_listed() { return 1; }; od_block_app() { return 0; }; od_unblock_app() { :; }; od_pending_clear() { :; }; od_block_installed() { :; }; od_shipped_prep() { return 0; }; od_park_var() { :; }; od_unf_path() { echo "$STATE/odfetch.$1/unfetched.$2"; }   # NWP-20261130-03
-_sum0=0; _sumt=0   # set above the `in` arm in the script (NWP-20261130-08); this harness runs the arm alone under set -u
+_sum0=0; _sumt=0; _sum0p=""; _sump=""   # set above the `in` arm in the script (NWP-20261130-08); this harness runs the arm alone under set -u
 _se_v=""; _fh_v=""   # set at the top level in the script (NWP-20261205-18); the same reason
 sleep() { return 0; }
 for t in usb_host relabel_launcher remap_per_pkg _tlog _ssum acct_restore remap_tree reown_ext_appdata \
-         keystore_push keystore_fetch keystore_restore ks_signin_reset hold_ondemand od_parked_report reap_stale_ondemand reap_orphan_provisioned restorecon \
-         uiderrors_floor_take uiderrors_floor_commit tz_surface sroam_surface rec_base_call; do
+         keystore_push keystore_fetch drm_fetch keystore_restore ks_signin_reset hold_ondemand od_parked_report reap_stale_ondemand reap_orphan_provisioned restorecon \
+         uiderrors_floor_take uiderrors_floor_commit tz_surface sroam_surface rec_base_call rec_base_sms rec_base_contact rec_base_event; do
   eval "$t() { :; }"
 done
 in_scope_tokens() { printf '+de +media'; }   # NWP-20261113-15: the IN line's scope tokens
@@ -243,6 +248,12 @@ bt_reset() { BT_RESTORED=0; return 0; }
 STUB
       printf '%s\n' "$QN" "$KID" "$ACF" "$IEL"
       printf 'case "$op" in\n%s\nesac\n' "$RI"
+      # NWP-20261130-23: whether each lane had ended, taken the instant the arm returns, in the same process. The
+      # check reads these, never the .ended files later: a lane the arm did not wait for still ends 1.5 s after its
+      # TERM, and on a loaded host the harness's own steps took longer than the old 0.3 s, so a later look found it
+      # ended and L-D survived (pci-r1129c, 2026-11-29).
+      printf '%s\n' '[ ! -e "$ROOT/sim/de.ended" ] || : > "$ROOT/sim/de.ended-at-return"' \
+        '[ ! -e "$ROOT/sim/sys.ended" ] || : > "$ROOT/sim/sys.ended-at-return"'
     } > "$1"
   }
   # run_in <root> <ok|blank|blanknet|probe5|probe2|needkey|twofa|twofablank>: the REAL roam-in arm. ok =
@@ -511,14 +522,14 @@ STUB
   # NWP-20261122-21: lanes D and S. pgone <pid file>: the pid it holds is no longer a process
   pgone() { local q; q=$(cat "$1" 2>/dev/null); [ -n "$q" ] && ! kill -0 "$q" 2>/dev/null; }
   # lanes_stopped <case>: both lanes' agents ran beside the vault and had ENDED when the reply was written (the
-  # runner has returned); then, 0.5 s on, when a lane left running would have written into the hold again, neither
+  # runner has returned); then, 1.7 s on, when a lane left running would have written into the hold again, neither
   # agent is a live process and no hold or lane dir is left
   lanes_stopped() {
     chk "$1 lanes D and S each asked the agent for their restore once" eval '[ "$(grep -cxF "restore prof#de" "$R/sim/calls")" = 1 ] && [ "$(grep -cxF "restore prof#sys" "$R/sim/calls")" = 1 ]'
     chk "$1 both lanes' agents were in flight beside the vault" eval '! grep -q "never started" "$R/sim/calls"'
-    chk "$1 lane D's agent had ended when the arm returned (the failure arm waited for it)" eval '[ -e "$R/sim/de.ended" ]'
-    chk "$1 lane S's agent had ended when the arm returned (the failure arm waited for it)" eval '[ -e "$R/sim/sys.ended" ]'
-    command sleep 0.5
+    chk "$1 lane D's agent had ended when the arm returned (the failure arm waited for it)" eval '[ -e "$R/sim/de.ended-at-return" ]'
+    chk "$1 lane S's agent had ended when the arm returned (the failure arm waited for it)" eval '[ -e "$R/sim/sys.ended-at-return" ]'
+    command sleep 1.7
     chk "$1 neither lane's agent is still running" eval 'pgone "$R/sim/de.pid" && pgone "$R/sim/sys.pid"'
     chk "$1 no acct-hold-11 is left (lane S staged one)" absent "$R/data/nowhere/acct-hold-11"
     chk "$1 no lane dir is left" eval '[ -z "$(ls -A "$R/state" | grep "^in-lanes")" ]'
@@ -549,7 +560,7 @@ STUB
   command rm -rf "$R"
 
   # L5, L6: one lane in flight at a time. Both lanes are TERMed at once, so with both in flight the wait for either one
-  # also covers the other's 0.3 s, and dropping one lane's wait shows nowhere; with one lane left, only its own wait can.
+  # also covers the other's 1.5 s, and dropping one lane's wait shows nowhere; with one lane left, only its own wait can.
   say ""
   say "== L5: a failed CE restore with lane D alone still in flight (lane S already ended) =="
   mkroot de; S="$R/state"
@@ -620,7 +631,7 @@ L_RR='      [ -e "$STATE/restore-receipts" ] && mv "$STATE/restore-receipts" "$P
 L_RF='      for _pn in media.restore-ok .btlogoff .had_account; do [ -e "$STATE/$_pn" ] && mv "$STATE/$_pn" "$PARK/" 2>> "$LOG"; done'
 L_SL='    [ -e "$STATE/.fido2slots" ] && mv "$STATE/.fido2slots" "$PARK/" 2>> "$LOG"'
 L_IF='    if [ -z "$_probe" ] && { [ "$fido2_needed" = 0 ] || [ -n "$fresh_hmac" ]; }; then'
-L_CE='    elif in_lanes_early && od_shipped_prep && _tv=$(_ms) && NOWHERE_RESTORE_OWNER=pkgdirs NOWHERE_RESTORE_OWNED="${_inkr:+$_inlanes/ce-owned}" NOWHERE_KEEP_READY="$_inkr" NOWHERE_DOWNLOAD_WORKERS="$_invw" NOWHERE_PARK_KEEP="$(od_park_var keep)" NOWHERE_PARK_SHIPPED="$(od_park_var shipped)" NOWHERE_UNFETCHED_LIST="$(od_park_var ce)" NOWHERE_PHASE=apps NOWHERE_CLAIMS_SEED="$STATE/claims.seed" NOWHERE_SE_SECRET="$(pwv "$_se_v")" NOWHERE_FIDO2_HMAC="$(pwv "$_fh_v")" "$AGENT" restore s3 "$name" "$(pw "$pass")" "$USERDIR" >> "$LOG" 2>&1; then'
+L_CE='    elif in_lanes_early && od_shipped_prep && _tv=$(_ms) && { _pc; _tvp=$_PC; } && NOWHERE_RESTORE_OWNER=pkgdirs NOWHERE_RESTORE_OWNED="${_inkr:+$_inlanes/ce-owned}" NOWHERE_KEEP_READY="$_inkr" NOWHERE_DOWNLOAD_WORKERS="$_invw" NOWHERE_PARK_KEEP="$(od_park_var keep)" NOWHERE_PARK_SHIPPED="$(od_park_var shipped)" NOWHERE_UNFETCHED_LIST="$(od_park_var ce)" NOWHERE_PHASE=apps NOWHERE_CLAIMS_SEED="$STATE/claims.seed" NOWHERE_SE_SECRET="$(pwv "$_se_v")" NOWHERE_FIDO2_HMAC="$(pwv "$_fh_v")" "$AGENT" restore s3 "$(pw "$name")" "$(pw "$pass")" "$USERDIR" >> "$LOG" 2>&1; then'
 L_PC='    case $? in'
 L_HM='      [ -e "$STATE/.fido2hmac" ] && mv "$STATE/.fido2hmac" "$PARK/" 2>> "$LOG"'
 # The line the OK arm no longer holds (NWP-20261129-17). Its anchor is L_OR; the mutant below puts it back there.

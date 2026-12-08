@@ -89,13 +89,13 @@ mut "B4 END-UNSAVED's slot arm answers a bare BUSY" \
 mut "B5 END-UNSAVED's teardown re-check answers a bare BUSY" \
   "(dropSE := [^\n]*\n\tif why := endUnsavedBlocked\(uid\); why != \"\" \{\n[^\n]*\n\t\tfmt\.Fprint\(conn, )\"BUSY teardown\\\\n\"" '\1"BUSY\\n"'
 mut "B6 RESTART-UNSAVED's seal arm answers a bare BUSY" \
-  "(\tif sealAnnounced\(\) \{\n\t\tfmt\.Fprint\(conn, )\"BUSY seal\\\\n\"" '\1"BUSY\\n"'
+  "(${RU}a seal is running or queued[^\n]*\n\t\tfmt\.Fprint\(conn, )\"BUSY seal\\\\n\"" '\1"BUSY\\n"'
 mut "B7 RESTART-UNSAVED's teardown arm answers a bare BUSY" \
   "(${RU}%s\\\\n\", uid, why\)\n\t\tfmt\.Fprint\(conn, )\"BUSY teardown\\\\n\"" '\1"BUSY\\n"'
 mut "B8 RESTART-UNSAVED's rent arm answers a bare BUSY" \
   "(${RU}a rent payment[^\n]*\n\t\tfmt\.Fprint\(conn, )\"BUSY rent\\\\n\"" '\1"BUSY\\n"'
 mut "B9 RESTART-UNSAVED's slot arm answers a bare BUSY" \
-  "(\tcase <-time\.After\(endUnsavedSlotWait\):\n\t\tfmt\.Fprint\(conn, )\"BUSY slot\\\\n\"" '\1"BUSY\\n"'
+  "(${RU}the worker slot stayed held[^\n]*\n\t\tfmt\.Fprint\(conn, )\"BUSY slot\\\\n\"" '\1"BUSY\\n"'
 mut "B10 RESTART-UNSAVED's seal re-check passes a bare BUSY" \
   'restartRefused\(conn, uid, "BUSY seal",' 'restartRefused(conn, uid, "BUSY",'
 mut "B11 RESTART-UNSAVED's teardown re-check passes a bare BUSY" \

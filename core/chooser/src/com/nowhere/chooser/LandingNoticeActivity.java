@@ -401,16 +401,42 @@ public class LandingNoticeActivity extends Activity {
         return b;
     }
 
+    /** NWP-20261223-14 (backlog "Pause on the Auto sweep's card, notification and Your apps row says nothing until the
+     *  app in flight finishes ..."): the sweep pauses after the app in flight. The card says so at once, "Pausing after
+     *  <app>…" with the name its installing row already shows, or "Pausing…" with no app in flight, and render() keeps
+     *  both buttons inert until the sweep pauses. The request lives on the sweep, so a card reopened from the
+     *  notification reads it too. The name is never logged. */
     private void tapPause() {
         if (LandingLine.Sweep.done(sweep) || LandingLine.Sweep.paused(sweep)) return;
         SweepHold.pause(sweep);
+        int now = LandingLine.Sweep.installing(sweep);
+        LandingLine.Sweep.requestPause(sweep, now >= 0 && now < pkgs.length ? label(now) : null);
         holdButtonsInert();
+        sync();
     }
 
+    /** NWP-20261218-16 (backlog "Stop on the Auto sweep's card disables Stop and Pause but leaves the card up"): the
+     *  sweep stops after the app in flight, so the card stays up until then. It says so at once: "Stopping after <app>…"
+     *  with the name its installing row already shows (label() reads the kept name), or "Stopping…" with no app in
+     *  flight. The name is never logged.
+     *  NWP-20261223-14 (docs/product-decisions.md 2026-12-02, "a paused Auto sweep keeps Stop"): a paused sweep has no
+     *  app in flight, so its Stop ends it at once: both stops, no stopping line, and Your apps is told so its row reads
+     *  "Install pending apps now". The card then closes, as after any stop. */
     private void tapStop() {
-        if (LandingLine.Sweep.done(sweep) || LandingLine.Sweep.paused(sweep)) return;
+        if (LandingLine.Sweep.done(sweep)) return;
+        if (LandingLine.Sweep.paused(sweep)) {
+            SweepHold.stop();
+            LandingLine.Sweep.stop(sweep);
+            sendBroadcast(new Intent(UnarchiveService.ACTION_SWEEP_STATE).setPackage(getPackageName()));
+            holdButtonsInert();
+            sync();
+            return;
+        }
         SweepHold.stop();
+        int now = LandingLine.Sweep.installing(sweep);
+        LandingLine.Sweep.requestStop(sweep, now >= 0 && now < pkgs.length ? label(now) : null);
         holdButtonsInert();
+        sync();
     }
 
     private void tapResume() {
@@ -421,7 +447,8 @@ public class LandingNoticeActivity extends Activity {
         } catch (Throwable t) { android.util.Log.w("NowhereChooser", "landing card: resume the sweep", t); }
     }
 
-    /** A pressed button stays inert until the next sync. */
+    /** A pressed button stays inert until the next sync; after Stop or Pause, render() keeps both inert until the sweep
+     *  stops or pauses. */
     private void holdButtonsInert() {
         setHoldButton(pauseBtn, false);
         setHoldButton(stopBtn, false);
@@ -469,10 +496,19 @@ public class LandingNoticeActivity extends Activity {
         boolean ended = LandingLine.Sweep.done(sweep);
         boolean waiting = LandingLine.Sweep.waiting(sweep); // NWP-20261208-23: the sweep has not started
         String line = LandingLine.heldLine(paused, LandingLine.Sweep.stopped(sweep), got, pkgs.length);
+        // NWP-20261218-16: from the Stop tap until the sweep stops, the stopping line, and both buttons stay inert.
+        String stopping = LandingLine.Sweep.stoppingLine(sweep);
+        if (stopping != null) line = stopping;
+        // NWP-20261223-14: from the Pause until the sweep pauses, the pausing line, and both buttons stay inert. It is
+        // read from the sweep, so a re-render and a card reopened from the notification keep it.
+        String pausing = LandingLine.Sweep.pausingLine(sweep);
+        if (pausing != null) line = pausing;
         pauseBtn.setText(paused ? LandingLine.RESUME : LandingLine.PAUSE);
         stopBtn.setText(LandingLine.STOP);
         setHoldButton(pauseBtn, !ended && !waiting);
-        setHoldButton(stopBtn, !ended && !paused && !waiting);
+        setHoldButton(stopBtn, !ended && !waiting); // NWP-20261223-14: a paused sweep keeps Stop (decision 2026-12-02)
+        if (stopping != null) holdButtonsInert();
+        if (pausing != null) holdButtonsInert();
         if (!big) {
             for (int i = 0; i < pkgs.length; i++) paintRow(i, i, waiting);
             holdLine.setText(line != null ? line : LandingLine.KEEP);

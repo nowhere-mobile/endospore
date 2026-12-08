@@ -142,9 +142,16 @@ func TestVaultGoldenEveryField(t *testing.T) {
 		ReleaseGen:  3,
 		Scopes:      "c2NvcGVz",
 		Relay:       "cmVsYXk=",
+		// NWP-20261223-09: DK and Keys are both set only so the golden covers every portRoot field;
+		// portRootSeal never writes the two together.
+		PortRoot: &portRoot{V: 1, Gen: 2, On: true, DK: "ZGs=", Keys: []portRootKey{
+			{CredID: "cG9ydGNyZWQ=", Salt: "cG9ydHNhbHQ=", UV: true, Added: 1700000002, Label: "pkey", Transport: "usb", Wrapped: "cG9ydA=="},
+		}},
 	}
 	vaultGoldSlotsCover(t, v.Slots)
 	vaultGoldNonZero(t, reflect.ValueOf(v.History[0]))
+	vaultGoldNonZero(t, reflect.ValueOf(*v.PortRoot))
+	vaultGoldNonZero(t, reflect.ValueOf(v.PortRoot.Keys[0]))
 	// every field but Sig (the check clears it) must be set, so the golden really covers them all
 	for i := 0; i < reflect.ValueOf(*v).NumField(); i++ {
 		if name := reflect.TypeOf(*v).Field(i).Name; name != "Sig" && reflect.ValueOf(*v).Field(i).IsZero() {
@@ -154,10 +161,10 @@ func TestVaultGoldenEveryField(t *testing.T) {
 	if t.Failed() {
 		return
 	}
-	want := `DSPRVLT1{"v":1,"slots":[{"kind":"se","wrapped":"c2U=","label_sealed":"c2VhbGVk"},{"kind":"fido2","wrapped":"Zmlkbw==","cred_id":"Y3JlZA==","salt":"c2FsdA==","uv":true,"added":1700000001,"label":"key","transport":"nfc"},{"kind":"recovery","wrapped":"cmVj"}],"manifest":"%M","recovery_ref":"%R","version":7,"last_seal":1700000000,"history":[{"version":6,"manifest":"%C","time":1699990000,"kind":"manual"}],"head_kind":"manual","sig":"","hardened":true,"pin":"cGlu","tel_pub":"dGVscHVi","tel_priv":"dGVscHJpdg==","release_gen":3,"scopes":"c2NvcGVz","relay":"cmVsYXk="}`
-	vaultGoldCheck(t, v, vaultGoldExpand(want), 751,
-		"01113390211c2a60cab6d70985abc7e8bbcedcb2421f100a9ea2f5dba1896aba",
-		"ATiYJ1LAE6+ydB1afDQkOiuGp5az3Ko/jHM1GMfHWQs=")
+	want := `DSPRVLT1{"v":1,"slots":[{"kind":"se","wrapped":"c2U=","label_sealed":"c2VhbGVk"},{"kind":"fido2","wrapped":"Zmlkbw==","cred_id":"Y3JlZA==","salt":"c2FsdA==","uv":true,"added":1700000001,"label":"key","transport":"nfc"},{"kind":"recovery","wrapped":"cmVj"}],"manifest":"%M","recovery_ref":"%R","version":7,"last_seal":1700000000,"history":[{"version":6,"manifest":"%C","time":1699990000,"kind":"manual"}],"head_kind":"manual","sig":"","hardened":true,"pin":"cGlu","tel_pub":"dGVscHVi","tel_priv":"dGVscHJpdg==","release_gen":3,"scopes":"c2NvcGVz","relay":"cmVsYXk=","port_root":{"v":1,"gen":2,"on":true,"dk":"ZGs=","keys":[{"cred_id":"cG9ydGNyZWQ=","salt":"cG9ydHNhbHQ=","uv":true,"added":1700000002,"label":"pkey","transport":"usb","wrapped":"cG9ydA=="}]}}`
+	vaultGoldCheck(t, v, vaultGoldExpand(want), 942,
+		"89986358dc76f8264a3030ea1ec6fec2f3bd8617e765d6641952ac7ab321eb34",
+		"C106YYCAeDzYG8WXxEnLuYiHhv81x3Mmi+DikFBFwFg=")
 }
 
 func TestVaultGoldenFieldCounts(t *testing.T) {
@@ -166,9 +173,11 @@ func TestVaultGoldenFieldCounts(t *testing.T) {
 		got  int
 		want int
 	}{
-		{"vault", reflect.TypeOf(vault{}).NumField(), 16},
+		{"vault", reflect.TypeOf(vault{}).NumField(), 17},
 		{"keyslot", reflect.TypeOf(keyslot{}).NumField(), 9},
 		{"headSnap", reflect.TypeOf(headSnap{}).NumField(), 4},
+		{"portRoot", reflect.TypeOf(portRoot{}).NumField(), 5},
+		{"portRootKey", reflect.TypeOf(portRootKey{}).NumField(), 7},
 	} {
 		if c.got != c.want {
 			t.Errorf("%s has %d fields, the goldens know %d: SET the new field in TestVaultGoldenEveryField's golden first, "+

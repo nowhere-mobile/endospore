@@ -86,11 +86,11 @@ func TestBillingLatchForget_ALandedSignOutForgetsAfterItsRenewal(t *testing.T) {
 		renewed = true
 		mu.Unlock()
 	}
-	logoutWalletStep = func(d, name, pass string, se []byte, gen, u string) (bool, error) {
+	logoutWalletStep = func(d, name, pass string, se []byte, gen, u string) (logoutWalletResult, error) {
 		mu.Lock()
 		walletPublished = true
 		mu.Unlock()
-		return false, nil
+		return logoutWalletResult{}, nil
 	}
 	t.Cleanup(func() { logoutRenewStep, logoutWalletStep = oldR, oldW })
 	cutoffWorker(t, dest, map[string]string{"cutoff": "OK 0", "sweepmedia": "OK", "out": "OK", "cutoffwake": "WAKE OK 0"}, nil)

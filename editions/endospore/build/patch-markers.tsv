@@ -49,6 +49,8 @@ keyguard-roaming-noocclude.sh	services.jar	need	nowhere: in-call lock exemption 
 keyguard-roaming-noocclude.sh	services.jar	control	Duplicate startWrite call?
 systemui-no-restart-doze.sh	SystemUI.apk	need	Nowhere: NOT restarting sleep state (NWP-20260825-03)
 systemui-no-restart-doze.sh	SystemUI.apk	absent	Restarting sleep state
+systemui-gate-shade-pull.sh	SystemUI.apk	need	Nowhere: gate shade pull sent (NWP-20261206-30)
+systemui-gate-shade-pull.sh	SystemUI.apk	control	top edge touch ignored
 sms-raw-no-sim-filter.sh	TelephonyProvider.apk	need	Nowhere: raw query not filtered by SIM links (NWP-20260929-02)
 sms-raw-no-sim-filter.sh	TelephonyProvider.apk	need	Nowhere: raw query not filtered for the gate app (h49 #6)
 sms-raw-no-sim-filter.sh	TelephonyProvider.apk	control	raw/permanentDelete

@@ -101,17 +101,23 @@ block_end() {
   awk -v s="$1" 'NR>=s { n=gsub(/\{/,"{"); c=gsub(/\}/,"}"); depth+=n-c; if (depth==0 && NR>s) { print NR; exit } if (depth==0 && n+c>0) { print NR; exit } }' "$SRC"
 }
 
-SNAP='            int supersedeColdUid = -1;'
+# NWP-20261225-20: the probe itself is TapProbes' (it asks GET-COLDLOCK-PENDING only when GET-COLDLOCK names no uid;
+# test-create-coldlock-java.sh runs that rule, and its B3 mutant convicts a probe asked after a named uid). Here: the
+# reply is read once, from tp.pendingReply, alone in an 'if (supersedeColdUid <= 0)' block after TapProbes.run, and
+# nothing sends GET-COLDLOCK-PENDING through sendDaemon.
+SNAP='            int pendingColdUid = -1;'
 GUARD='            if (supersedeColdUid <= 0) {'
-PROBE='                try { pendingColdUid = parsePendingColdLock(sendDaemon("GET-COLDLOCK-PENDING\n")); } catch (Throwable ignore) {}'
+PROBE='                pendingColdUid = parsePendingColdLock(tp.pendingReply);'
 l_snap=$(line_of "$SNAP"); l_guard=$(line_of "$GUARD"); l_probe=$(line_of "$PROBE")
-l_cl=$(line_of '                String cl0 = sendDaemon("GET-COLDLOCK\n").trim();')
-if [ -n "$l_snap" ] && [ -n "$l_guard" ] && [ -n "$l_probe" ] && [ -n "$l_cl" ] \
+l_tap=$(line_of '            final TapProbes.Result tp = TapProbes.run((req, capMs) -> {')
+if [ -n "$l_snap" ] && [ -n "$l_guard" ] && [ -n "$l_probe" ] && [ -n "$l_tap" ] \
    && [ "$(grep -c 'GET-COLDLOCK-PENDING' "$SRC")" -ge 1 ] \
-   && [ "$(grep -c 'sendDaemon("GET-COLDLOCK-PENDING' "$SRC")" = 1 ] \
-   && [ "$l_probe" = $((l_guard + 1)) ] && [ "$(block_end "$l_guard")" = $((l_probe + 1)) ] && [ "$l_guard" -gt "$l_cl" ]; then
-  pass "the pending probe is sent once, alone in an 'if (supersedeColdUid <= 0)' block after the GET-COLDLOCK snapshot"
-else fail "the pending probe is sent once, alone in an 'if (supersedeColdUid <= 0)' block after the GET-COLDLOCK snapshot"; fi
+   && [ "$(grep -c 'sendDaemon("GET-COLDLOCK-PENDING' "$SRC")" = 0 ] \
+   && [ "$(grep -c 'parsePendingColdLock(tp.pendingReply)' "$SRC")" = 1 ] \
+   && [ "$l_guard" = $((l_snap + 1)) ] && [ "$l_probe" = $((l_guard + 1)) ] && [ "$(block_end "$l_guard")" = $((l_probe + 1)) ] \
+   && [ "$l_snap" -gt "$l_tap" ]; then
+  pass "the pending reply is read once, from tp.pendingReply, alone in an 'if (supersedeColdUid <= 0)' block after TapProbes.run"
+else fail "the pending reply is read once, from tp.pendingReply, alone in an 'if (supersedeColdUid <= 0)' block after TapProbes.run"; fi
 
 n_cr=$(grep -c 'createRefusedForColdLock(' "$SRC" || true)
 n_pc=$(grep -c 'parkedCreditProbeDue(' "$SRC" || true)

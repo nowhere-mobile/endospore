@@ -7,11 +7,11 @@ package com.nowhere.chooser;
  * agreement screen (Nowhere Mobile LLC), with DRAFT text and the affirmative lost-passphrase acknowledgement, shown on
  * beta-ring images only behind one gate".
  *
- * <p>The ring signal (NWP-20261114-13): beta-setup bakes {@code NOWHERE_OS_AGREEMENT=draft}, and the daemon's
- * {@code GET-OS-AGREEMENT} answers {@code draft} or {@code off}. A prod/stable image bakes no ring, so it answers
- * {@code off}. {@link #shouldShow} takes only an exact {@code draft} (after a trim) while the gate is off, so null,
- * "", {@code off}, an {@code ERR} reply or a daemon without the verb all hide the screen. Every failure hides the DRAFT
- * text; no failure shows it.
+ * <p>The ring signal (NWP-20261114-13): beta-setup and, since NWP-20261221-02, beta bake
+ * {@code NOWHERE_OS_AGREEMENT=draft}, and the daemon's {@code GET-OS-AGREEMENT} answers {@code draft} or {@code off}.
+ * A prod/stable image bakes no ring, so it answers {@code off}. {@link #shouldShow} takes only an exact {@code draft}
+ * (after a trim) while the gate is off, so null, "", {@code off}, an {@code ERR} reply or a daemon without the verb all
+ * hide the screen. Every failure hides the DRAFT text; no failure shows it.
  *
  * <p>What the text is (docs/legal-fact-pack.md §2.3, §2.5, §8; docs/legal-checklist.md item 7): disclaimers, service
  * terms and what the phone does and does not keep, from Nowhere Mobile LLC. It is NOT styled or titled as a licence over
@@ -57,15 +57,24 @@ final class OsAgreement {
     // least on rental phones", item 2: Create asks for the same separate, affirmative acknowledgement (ACK) before the
     // profile is made, with the same DRAFT text and behind the same one gate (PRODUCTION_APPROVED). No second flip.
     // Nothing about the acknowledgement is recorded, sent or logged.
+    //
+    // NWP-20261221-02: docs/product-decisions.md, 2026-12-01, "every legal-acceptance screen is built now with DRAFT
+    // words behind its gate; the OS agreement shows at every Create on every phone, and the storefront checkout gets its
+    // acknowledgement": Create also shows the OS agreement (createAgreeText) with its own tick (AGREE), above the
+    // acknowledgement, behind the same one gate. Create goes on only with BOTH ticks. Nothing about either tick is
+    // recorded, sent or logged.
     static final int CREATE_WAIT = 0, CREATE_ASK = 1, CREATE_GO = 2;
 
-    /** What a Create tap does. A null reply means the gate was not read yet: with the gate off, wait and re-read. */
-    static int createStep(String gateReply, boolean acknowledged) {
-        if (gateReply == null) return PRODUCTION_APPROVED ? (acknowledged ? CREATE_GO : CREATE_ASK) : CREATE_WAIT;
-        return shouldShow(gateReply) ? (acknowledged ? CREATE_GO : CREATE_ASK) : CREATE_GO;
+    /** What a Create tap does: with the gate showing the text, go on only when the agreement AND the acknowledgement
+     *  are ticked. A null reply means the gate was not read yet: with the gate off, wait and re-read. */
+    static int createStep(String gateReply, boolean agreed, boolean acknowledged) {
+        if (gateReply == null) {
+            return PRODUCTION_APPROVED ? (agreed && acknowledged ? CREATE_GO : CREATE_ASK) : CREATE_WAIT;
+        }
+        return shouldShow(gateReply) ? (agreed && acknowledged ? CREATE_GO : CREATE_ASK) : CREATE_GO;
     }
 
-    /** True when the create form shows the acknowledgement box: create mode, and the gate shows the text. */
+    /** True when the create form shows the agreement text and both boxes: create mode, and the gate shows the text. */
     static boolean createAckShown(String gateReply, boolean createMode) {
         return createMode && shouldShow(gateReply);
     }
@@ -75,17 +84,25 @@ final class OsAgreement {
         return showsDraftMark() ? ACK + "\n" + DRAFT_MARK : ACK;
     }
 
+    /** The agreement text above the create form's agreement box: {@link #TITLE} and {@link #BODY}, with the DRAFT mark
+     *  first while the text is not approved. */
+    static String createAgreeText() {
+        String text = TITLE + "\n\n" + BODY;
+        return showsDraftMark() ? DRAFT_MARK + "\n\n" + text : text;
+    }
+
     // ---- SAVE (NWP-20261204-09) ----------------------------------------------------------------------------------
     // docs/product-decisions.md, 2026-11-10, "three answers to harvest 63: a claim lapses after 60 minutes, the
     // lost-passphrase acknowledgement also guards Profile's save, and a "None" default app roams in a later slice",
     // answer 2: Profile's save ceremony asks for the same acknowledgement (ACK) before a device-local profile is saved
     // to the store (PROMOTE2), with the same DRAFT text and behind the same one gate (PRODUCTION_APPROVED). One rule:
     // saveStep is createStep, with its codes. No second flip. Nothing about the acknowledgement is recorded, sent or
-    // logged.
+    // logged. Save shows only the acknowledgement (the 2026-12-01 decision changes Create only), so the agreement is
+    // passed as ticked and Save keeps its rule.
 
-    /** What a Save tap does: {@link #createStep}'s rule and its CREATE_WAIT / CREATE_ASK / CREATE_GO codes. */
+    /** What a Save tap does: {@link #createStep}'s rule with the agreement taken as ticked, and its codes. */
     static int saveStep(String gateReply, boolean acknowledged) {
-        return createStep(gateReply, acknowledged);
+        return createStep(gateReply, true, acknowledged);
     }
 
     /** True when the save ceremony shows the acknowledgement box: the gate shows the text. */
@@ -126,8 +143,8 @@ final class OsAgreement {
 
     static final String ACCEPT = "Agree and continue";
 
-    /** Create refused: the box is not ticked (DRAFT). */
-    static final String CREATE_ACK_NEED = "tick the box to confirm you understand, then create the profile";
+    /** Create refused: the agreement box or the acknowledgement box is not ticked (DRAFT). */
+    static final String CREATE_BOTH_NEED = "tick both boxes to agree and confirm, then create the profile";
 
     /** Create refused: the gate is not read yet (DRAFT). */
     static final String CREATE_WAIT_TEXT = "one moment, then tap Create profile again";

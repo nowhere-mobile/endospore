@@ -170,11 +170,11 @@ agent_sim() {
     restore)
       rec "agent restore $3"
       case "$3" in
-        prof)
+        pw-prof)
           [ -z "${NOWHERE_KEEP_READY:-}" ] || : > "$NOWHERE_KEEP_READY"
           waitfor 50 "$M/sys-fetched"
           return "$VAULT_RC" ;;
-        'prof#de')
+        'pw-prof#de')
           : > "$M/de-start"
           if [ -n "${NOWHERE_KEEP_WAIT:-}" ]; then waitfor 30 "$NOWHERE_KEEP_WAIT" || rec "keepwait-timeout"; fi
           : > "$M/de-end"
@@ -184,7 +184,8 @@ agent_sim() {
     *) return 1 ;;
   esac
 }
-pw() { printf '%s\n' "$ROOT/sim/pw"; }
+# NWP-20261218-06: roamd stages the profile name through pw too; the stub marks a staged name as pw-<value>
+pw() { if [ "$1" = "$pass" ]; then printf '%s\n' "$ROOT/sim/pw"; else printf 'pw-%s\n' "$1"; fi; }
 pwv() { [ -z "$1" ] || pw "$1"; }
 od_fetch_data() { return 0; }; od_listed() { return 1; }; od_block_app() { return 0; }; od_unblock_app() { :; }; od_pending_clear() { :; }; od_block_installed() { :; }; od_shipped_prep() { return 0; }; od_park_var() { :; }; od_unf_path() { echo "$STATE/odfetch.$1/unfetched.$2"; }
 _se_v=""; _fh_v=""
@@ -223,14 +224,15 @@ echo() {
 }
 for t in usb_host remap_media_db insert_deferred_media rescan_media remap_tree reown_ext_appdata keystore_push uiderrors_floor_take \
          restore_media_tail ks_signin_reset keystore_restore tz_surface sroam_surface hold_ondemand od_parked_report \
-         reap_stale_ondemand reap_orphan_provisioned uiderrors_floor_commit stop_mediad keystore_fetch rec_base_call; do
+         reap_stale_ondemand reap_orphan_provisioned uiderrors_floor_commit stop_mediad keystore_fetch drm_fetch rec_base_call rec_base_sms rec_base_contact rec_base_event; do
   eval "$t() { :; }"
 done
 bt_reset() { BT_RESTORED=0; return 0; }
 sleep() { return 0; }   # the arm's own waits; the stubs above call `command sleep`
 STUB
       printf '%s\n' "$MS" "$TL" "$SS" "$QN" "$IST" "$KID" "$IEL"
-      printf '_sum0=$(_ms); _sumt=$_sum0\n'
+      # NWP-20261224-10: the processes count reads nothing here, so the summary lines keep their old shape
+      printf '_pc() { _PC=""; }\n_sum0=$(_ms); _pc; _sum0p=$_PC; _sumt=$_sum0; _sump=$_sum0p\n'
       printf 'case "$op" in\n%s\nesac\n' "$RI"
       # every assertion reads marks taken at the moment of each step, so this trailing wait hides nothing: it only
       # keeps a mutant's still-running job from writing into a case root after the runner exits
@@ -346,7 +348,7 @@ if [ "$MUTATE" = no ]; then exit "$rc"; fi
 # --- mutants ------------------------------------------------------------------------------------------------
 # Each is a transform of roamd's text, by exact line; a mutant that changes nothing is a failure of the suite.
 L_JOB='      ( _cett=$(_ms); remap_per_pkg "$USERDIR" "$_ceo"; _tlog reown-ce "$_cett"; _cett=$(_ms); restorecon -R "$USERDIR" 2>> "$LOG"; _tlog restorecon-ce "$_cett" ) &'
-L_BAR='      if [ -n "$_cerp" ]; then _sumt=$(_ms); _tt=$(_ms); wait "$_cerp" 2>/dev/null; _tlog reown-ce-wait "$_tt"; _ssum reown "$_sumt"; _cerp=""; fi'
+L_BAR='      if [ -n "$_cerp" ]; then _sumt=$(_ms); _pc; _sump=$_PC; _tt=$(_ms); wait "$_cerp" 2>/dev/null; _tlog reown-ce-wait "$_tt"; _ssum reown "$_sumt" "${_sump:-}"; _cerp=""; fi'
 L_LAU='      relabel_launcher "$uid" "$USERDIR"   # rewrite home-layout serial so the launcher keeps it (see above)'
 L_ACG='        if [ -n "$_slrc" ]; then acct_restore "$uid" "$_slrc"; else acct_restore "$uid"; fi; _acrc=$?   # #DIA-20260802-02: restore the AccountManager account rows (name#sys) BEFORE provisionRoamedApps installs the authenticator'
 L_SYF='        if [ "$_acrc" = 5 ]; then _innet=sys; fi'

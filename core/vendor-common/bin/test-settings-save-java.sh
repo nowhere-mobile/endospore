@@ -99,4 +99,7 @@ mut "M6 the reclaim action assigns cur[0] before the check (S6)" pa \
 mut "M7 the budget field re-kicks mediad on a failed save (S4)" pa \
   's/(if \(!writeBudgetBytes\(b\)\) \{\n.*?\n)([ \t]*return;)/$1                new Thread(() -> sendDaemon("PIN-MATERIALIZE\\n")).start();\n$2/s' \
   || fails=$((fails+1))
+mut "M8 the tier echo put back after the guard (S5, NWP-20261225-17)" pa \
+  's/(\n([ \t]*)new Thread\(\(\) -> sendDaemon\("PIN-MATERIALIZE\\n"\)\)\.start\(\); \/\/ re-read pins)/\n$2noticeSheet(PopupSheet.Tone.ROUTINE, "Keeping " + appLabel(app) + " on this phone");$1/' \
+  || fails=$((fails+1))
 [ "$fails" -eq 0 ] && echo "== all mutations convicted" || { echo "== $fails mutation(s) not convicted"; exit 1; }

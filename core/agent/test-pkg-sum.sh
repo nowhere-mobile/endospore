@@ -2,7 +2,9 @@
 # test-pkg-sum.sh [--mutate] -- runs pkg_sum_test.go (NWP-20261209-02: a vault, #de or #keys head carries `psum`, a
 # keyed per-unit content digest with mtime excluded, and `pidx`; the scan and group caches store content hashes so a
 # hit reads no file; an old head reads as unindexed; #media, #sys, #apps, #wallet and a full-tar seal write none).
-# --mutate re-runs them against copies of pkg_sum.go / incremental_seal.go with each guard broken in turn, injected
+# NWP-20261225-12: a unit carried unread with no known digest is unknown: the head carries psum for every other unit and
+# `punk`, never pidx (TestPkgSumUnindexed, U1-U5).
+# --mutate re-runs them against copies of pkg_sum.go / incremental_seal.go / main.go with each guard broken in turn, injected
 # with `go test -overlay`, so the source tree is never edited. Each mutant must be CONVICTED by a `--- FAIL` line of
 # the test named for it; one that does not apply, does not compile, or fails without that line counts as a failure.
 set -uo pipefail
@@ -62,4 +64,14 @@ mut "M7 a mixed-group package keeps its own unit" incremental_seal.go TestPkgSum
   'acct\.sum\.foldMixed\(unit, g\)' '_ = g'
 mut "M8 psum written for #media" pkg_sum.go TestPkgSumOtherScopes \
   'strings\.HasSuffix\(profile, "#keys"\)\n' $'strings.HasSuffix(profile, "#keys") || strings.HasSuffix(profile, "#media")\n'
+mut "U1 a carried unit with no digest counted missing again" pkg_sum.go TestPkgSumUnindexed \
+  'unk\[p\] = true // carried unread' 'miss[p] = true // carried unread'
+mut "U2 punk not written" main.go TestPkgSumUnindexed \
+  'PkgUnk: pkgUnk, ' ''
+mut "U3 pidx written beside punk" main.go TestPkgSumUnindexed \
+  'PkgIdx: pkgIdx, PkgUnk: pkgUnk,' 'PkgIdx: pkgIdx || len(pkgUnk) > 0, PkgUnk: pkgUnk,'
+mut "U4 the partial reader accepts a head with neither pidx nor punk" pkg_sum.go TestPkgSumUnindexed \
+  'if len\(m\.PkgUnk\) == 0 \{' 'if false {'
+mut "U5 a unit read this seal kept unknown" pkg_sum.go TestPkgSumUnindexed \
+  'unk := map\[string\]bool\{\}\n' $'unk := map[string]bool{}\n\tfor p := range oldUnk {\n\t\tunk[p] = true\n\t}\n'
 [ "$fails" -eq 0 ] && echo "== all mutations convicted" || { echo "== $fails mutation(s) not convicted"; exit 1; }

@@ -18,12 +18,21 @@ package main
 //	    (after user_files.. only, when mediaRestorePlan ran) ... split=<0|1> bg_files=<n> bg_bytes=<n> pre_other_files=<n>
 //	    pre_other_bytes=<n>
 //	v=1 parked apps=<n> ce_kib=<n> de_kib=<n>, or v=1 parked apps=<n> size=unknown   od_parked_report (roamd)
-//	v=1 phase=<in|reap|reown|acct> ms=<n>                                            _ssum (roamd)
+//	v=1 phase=<in|reap|reown|acct|in_vault|in_lanes|in_tail> ms=<n> [procs=<n>]      _ssum (roamd)
 //	v=1 phase=<home|create|switch> ms=<n>                                            handleSigninHome (SIGNIN-HOME, the gate)
 //	v=1 appsindex pkgs=<n>                                                           signinSummaryAppendApps
 //	v=1 appsseal stored=<n> dormant=<n> adopted=<n> carried=<n> dropped=<n> published=<n> lost=<n> vanished=<n>
 //	    guard=<none|passed|refused>                                                  signinSummaryAppendApps (apps_seal_evidence.go)
 //	v=1 recbase kind=call rows=<n> dup=<n> field_bytes=<n> table_bytes=<n>         recBaseSummaryAppend (rec_base.go)
+//	v=1 recbase kind=sms rows=<n> dup=<n> field_bytes=<n> table_bytes=<n>          recSmsSummaryAppend (rec_sms.go)
+//	v=1 recbase kind=mms rows=<n> dup=<n> field_bytes=<n> media=<n> table_bytes=<n>
+//	                                                                                 recSmsSummaryAppend (rec_sms.go)
+//	v=1 recbase kind=contact rows=<n> unminted=<n> multi=<n> deleted=<n> dup=<n> synced=<n> field_bytes=<n>
+//	    table_bytes=<n>                                                              recContactSummaryAppend (rec_contact.go)
+//	v=1 recbase kind=event rows=<n> nouid=<n> deleted=<n> dup=<n> synced=<n> field_bytes=<n> table_bytes=<n>
+//	                                                                                 recEventSummaryAppend (rec_event.go)
+//	v=1 mem phase=<gate|start|home> avail_kib=<n> swap_used_kib=<n>                 signinMemPublish, the start job, signinMemHome (signin_mem.go)
+//	v=1 mem daemon_hwm_kib=<n>                                                       signinMemHome (signin_mem.go)
 //
 // NWP-20261217-03 (backlog: All of shared storage restores after the gate, ...): the user_files.. form may end in the
 // split mediaRestorePlan made. The group is optional, as a restore that never planned (a test, an older caller) has
@@ -63,6 +72,15 @@ package main
 //	signin_reap_ms           "<n>" reap_retry_run and userdir_recheck before the arm, plus reap_stale_ondemand and reap_orphan_provisioned
 //	signin_reown_ms          "<n>" the wait for the CE reown and relabel (a background job beside the #de restore, so only the wait counts, NWP-20261210-04), the #de tree's reown and relabel and the #media tail, added
 //	signin_acct_ms           "<n>" acct_restore, which holds the #sys restore
+//	signin_in_vault_ms       "<n>" the vault restore, from its start beside in_lanes_early to TIMING in-vault, on the
+//	                         landing path and on the failed one (NWP-20261226-10)
+//	signin_in_lanes_ms       "<n>" the restore lanes, from their start in in_lanes_early to TIMING in-lanes (the join):
+//	                         they run beside the vault and beside the foreground's CE and DE work
+//	signin_in_tail_ms        "<n>" the tail after the verdict, from its start to TIMING in-tail
+//	signin_<phase>_procs     "<n>" the processes the phone started during that phase (in, reap, reown, acct, in_vault,
+//	                         in_lanes or in_tail; added as its ms are; NWP-20261224-10), absent when no line of the
+//	                         phase carried a count. The count is system-wide during the step: in_lanes holds the
+//	                         concurrent CE and DE work, and in holds all three sub-steps (NWP-20261226-10)
 //	signin_apps_index_pkgs   "<n>" the restored #apps head's app-index lines (the placeholders the sign-in can raise)
 //	signin_home_ms           "<n>" the gate's Unlock or Create tap to ACTION_USER_SWITCHED for this user (NWP-20261211-16)
 //	signin_create_ms         "<n>" the gate's createroamuser-total: user creation and the SSAID seed
@@ -71,6 +89,26 @@ package main
 //	signin_recbase_call_dup  "<n>" the rows whose identity an earlier row already had
 //	signin_recbase_call_field_bytes "<n>" the payload a `#rec` call record would hold, summed over the rows
 //	signin_recbase_call_table_bytes "<n>" the base table file's size
+//	signin_recbase_sms_{rows,dup,field_bytes,table_bytes} "<n>" the same four for the sms base table (NWP-20261224-02;
+//	                         only with NOWHERE_CONVERGE): field_bytes is an SMS record's address, body and integers
+//	signin_recbase_mms_{rows,dup,field_bytes,media,table_bytes} "<n>" the same for the mms base table; field_bytes is an
+//	                         MMS record's m_id, integers, addr tokens and text parts, media the summed other-part count
+//	signin_recbase_contact_{rows,unminted,multi,deleted,dup,synced,field_bytes,table_bytes} "<n>" the contacts base
+//	                         table (NWP-20261225-06; only with NOWHERE_CONVERGE): rows the local raw contacts read,
+//	                         unminted, multi, deleted and dup the rows it left out, synced the synced-account raw
+//	                         contacts, field_bytes the `bytes` summed over the rows it holds
+//	signin_recbase_event_{rows,nouid,deleted,dup,synced,field_bytes,table_bytes} "<n>" the calendar's base table
+//	                         (NWP-20261225-08; only with NOWHERE_CONVERGE): rows the events in the table, nouid, deleted
+//	                         and dup the events left out, synced the synced-account events counted and never read
+//	signin_mem_<phase>_avail_kib "<n>" MemAvailable (KiB) at phase gate (SSAID-PREP received), start (15 s after the
+//	                         gate sample) or home (SIGNIN-HOME) (NWP-20261218-11)
+//	signin_mem_<phase>_swap_used_kib "<n>" SwapTotal less SwapFree (KiB) at that phase
+//	signin_mem_daemon_hwm_kib "<n>" the login daemon's VmHWM (KiB) at SIGNIN-HOME: its peak RSS since it started, not
+//	                         this sign-in's alone
+//
+// NWP-20261218-11 (backlog: A sign-in on an 8 GB phone runs out of memory: ...): a later line of one phase replaces the
+// earlier, as the hwm line does. A sign-in with no SSAID-PREP to bind (key-only, offline, recovery) has no gate or
+// start keys, never zeros (signin_mem.go's header).
 //
 // The three gate keys are written once per sign-in, after its switch (signin_home.go); a later line of one REPLACES the
 // earlier, where the reown lines add. A Resume is not timed. They sit OUTSIDE the signin_in_ms sum below: home spans
@@ -91,6 +129,14 @@ package main
 //	lastseal_apps_vanished   "<n>" the packages absent with nothing declaring their removal
 //	lastseal_apps_guard      "none" the seal stopped before the presence guard, "passed" the guard let it
 //	                         through (not proof of the upload), "refused" the guard refused it
+//
+// NWP-20261224-10 (backlog: A sign-in starts a process for nearly every step, and on a phone where a process start is
+// expensive that roughly doubles the sign-in): a phase line may end in procs=<n>, the difference of /proc/stat's
+// `processes` counter across the step (roamd's _pc). The counter is system-wide and counts every fork, threads
+// included, so a step's count includes concurrent work; the phases overlap (in holds the others), so their counts do
+// not add up to a total. The field is optional: a step whose counter read failed (no proc_stat read on the image, a bad
+// value, an end below its start) writes the line without it. Its key follows the ms key's rule: the reap and reown
+// lines add, a once-phase's later line replaces, and a later once-phase line without the field removes the key.
 //
 // NWP-20261130-08 (backlog: The sign-in summary still cannot say where a fifth of op=in goes): the keys account for the op:
 //
@@ -124,9 +170,12 @@ import (
 // signinSummaryPrefix names a sign-in's file in the state tmpfs: signin-summary.<uid>.
 const signinSummaryPrefix = "signin-summary."
 
-// signinSummaryMaxBytes bounds what a report reads of the file. The nineteen lines a sign-in writes (five scopes, parked,
-// three reown, two reap, the other two roamd phases, the three gate phases, appsindex, appsseal and recbase) fit at their widest
-// (TestSigninSummaryWidestFits).
+// signinSummaryMaxBytes bounds what a report reads of the file. The 29 lines a sign-in writes (five scopes, parked,
+// three reown, two reap, the other two roamd phases, the three `in` sub-steps, the three gate phases, appsindex,
+// appsseal, the five recbase kinds, the three mem phases and the mem hwm) fit at their widest
+// (TestSigninSummaryWidestFits). NWP-20261224-10: a 12-digit procs field adds 19 bytes to a phase line.
+// NWP-20261225-06: the contact recbase line adds 174 bytes. NWP-20261226-10: the in_vault, in_lanes and in_tail lines
+// add 161 bytes, so thirteen phase lines; the test logs the widest file at 3661 of 4096.
 const signinSummaryMaxBytes = 4096
 
 // signinSummaryScope is the CLOSED map from the roam worker's NOWHERE_PHASE to a scope word. Any other phase writes
@@ -140,16 +189,35 @@ var signinSummaryScope = map[string]string{
 }
 
 // signinSummaryScopeRe, signinSummaryParkedRe, signinSummaryPhaseRe, signinSummaryAppsIndexRe,
-// signinSummaryAppsSealRe and signinSummaryRecBaseRe are the file's only accepted line shapes.
+// signinSummaryAppsSealRe, signinSummaryRecBaseRe, signinSummaryRecSmsRe, signinSummaryRecMmsRe,
+// signinSummaryRecContactRe, signinSummaryRecEventRe, signinSummaryMemRe and signinSummaryMemHWMRe are the file's only
+// accepted line shapes.
 var signinSummaryScopeRe = regexp.MustCompile(`^v=1 scope=(vault|de|media|apps|sys) ms=([0-9]{1,12}) chunks=([0-9]{1,12}) cached=([0-9]{1,12}) fetched=([0-9]{1,12}) heal_ms=([0-9]{1,12}) store_reads=([0-9]{1,12}) cap_calls=([0-9]{1,12}) fetched_bytes=([0-9]{1,15}) wait_ms=([0-9]{1,12}) write_ms=([0-9]{1,12}) unfetched_pkgs=([0-9]{1,12}) unfetched_bytes=([0-9]{1,15}) unfetched_chunks=([0-9]{1,12})(?: user_files=([0-9]{1,12}) user_bytes=([0-9]{1,15}) other_files=([0-9]{1,12}) other_bytes=([0-9]{1,15})| (indexed=0))?(?: split=([01]) bg_files=([0-9]{1,12}) bg_bytes=([0-9]{1,15}) pre_other_files=([0-9]{1,12}) pre_other_bytes=([0-9]{1,15}))?$`)
 var signinSummaryParkedRe = regexp.MustCompile(`^v=1 parked apps=([0-9]{1,9})(?: ce_kib=([0-9]{1,12}) de_kib=([0-9]{1,12})| (size=unknown))$`)
-var signinSummaryPhaseRe = regexp.MustCompile(`^v=1 phase=(in|reap|reown|acct|home|create|switch) ms=([0-9]{1,12})$`)
+var signinSummaryPhaseRe = regexp.MustCompile(`^v=1 phase=(in|reap|reown|in_vault|in_lanes|in_tail|acct|home|create|switch) ms=([0-9]{1,12})(?: procs=([0-9]{1,12}))?$`)
 
 // signinSummaryOnce are the phases of which a later line REPLACES the earlier: the gate's one-per-sign-in record.
 var signinSummaryOnce = map[string]bool{"home": true, "create": true, "switch": true}
 var signinSummaryAppsIndexRe = regexp.MustCompile(`^v=1 appsindex pkgs=([0-9]{1,9})$`)
 var signinSummaryAppsSealRe = regexp.MustCompile(`^v=1 appsseal stored=([0-9]{1,9}) dormant=([0-9]{1,9}) adopted=([0-9]{1,9}) carried=([0-9]{1,9}) dropped=([0-9]{1,9}) published=([0-9]{1,9}) lost=([0-9]{1,9}) vanished=([0-9]{1,9}) guard=(none|passed|refused)$`)
 var signinSummaryRecBaseRe = regexp.MustCompile(`^v=1 recbase kind=call rows=([0-9]{1,9}) dup=([0-9]{1,9}) field_bytes=([0-9]{1,12}) table_bytes=([0-9]{1,12})$`)
+
+// signinSummaryRecSmsRe and signinSummaryRecMmsRe are rec_sms.go's two lines (NWP-20261224-02).
+var signinSummaryRecSmsRe = regexp.MustCompile(`^v=1 recbase kind=sms rows=([0-9]{1,9}) dup=([0-9]{1,9}) field_bytes=([0-9]{1,12}) table_bytes=([0-9]{1,12})$`)
+var signinSummaryRecMmsRe = regexp.MustCompile(`^v=1 recbase kind=mms rows=([0-9]{1,9}) dup=([0-9]{1,9}) field_bytes=([0-9]{1,12}) media=([0-9]{1,12}) table_bytes=([0-9]{1,12})$`)
+
+// signinSummaryRecContactRe is rec_contact.go's line (NWP-20261225-06); signinSummaryRecContactKeys names its groups.
+var signinSummaryRecContactRe = regexp.MustCompile(`^v=1 recbase kind=contact rows=([0-9]{1,9}) unminted=([0-9]{1,9}) multi=([0-9]{1,9}) deleted=([0-9]{1,9}) dup=([0-9]{1,9}) synced=([0-9]{1,9}) field_bytes=([0-9]{1,12}) table_bytes=([0-9]{1,12})$`)
+var signinSummaryRecContactKeys = []string{"rows", "unminted", "multi", "deleted", "dup", "synced", "field_bytes", "table_bytes"}
+
+// signinSummaryRecEventRe is rec_event.go's line (NWP-20261225-08).
+var signinSummaryRecEventRe = regexp.MustCompile(`^v=1 recbase kind=event rows=([0-9]{1,9}) nouid=([0-9]{1,9}) deleted=([0-9]{1,9}) dup=([0-9]{1,9}) synced=([0-9]{1,9}) field_bytes=([0-9]{1,12}) table_bytes=([0-9]{1,12})$`)
+
+// signinSummaryRecEventKeys are its seven counts, in the line's order.
+var signinSummaryRecEventKeys = []string{"rows", "nouid", "deleted", "dup", "synced", "field_bytes", "table_bytes"}
+
+var signinSummaryMemRe = regexp.MustCompile(`^v=1 mem phase=(gate|start|home) avail_kib=([0-9]{1,12}) swap_used_kib=([0-9]{1,12})$`) // NWP-20261218-11
+var signinSummaryMemHWMRe = regexp.MustCompile(`^v=1 mem daemon_hwm_kib=([0-9]{1,12})$`)
 
 // signinSummaryAppsSealKeys are the appsseal line's keys, in the order of its fields.
 var signinSummaryAppsSealKeys = []string{"stored", "dormant", "adopted", "carried", "dropped", "published", "lost", "vanished", "guard"}
@@ -223,6 +291,7 @@ func signinSummaryStatus(path string) map[string]string {
 	}
 	heal := map[string]int64{}  // per scope: a later line of a scope replaces its earlier one, as every other key does
 	phase := map[string]int64{} // per word: the reown lines add, a gate phase's later line replaces (signinSummaryOnce)
+	procs := map[string]int64{} // per word, as phase; a word with no counted line has no entry (NWP-20261224-10)
 	for _, l := range strings.Split(strings.TrimSuffix(string(b), "\n"), "\n") {
 		if m := signinSummaryScopeRe.FindStringSubmatch(l); m != nil {
 			s := m[1]
@@ -274,9 +343,17 @@ func signinSummaryStatus(path string) map[string]string {
 			n, _ := strconv.ParseInt(m[2], 10, 64) // at most 12 digits, so it cannot fail
 			if signinSummaryOnce[m[1]] {
 				phase[m[1]] = n
+				delete(procs, m[1])
+				if m[3] != "" {
+					procs[m[1]], _ = strconv.ParseInt(m[3], 10, 64) // at most 12 digits, so it cannot fail
+				}
 				continue
 			}
 			phase[m[1]] += n
+			if m[3] != "" {
+				pn, _ := strconv.ParseInt(m[3], 10, 64) // at most 12 digits, so it cannot fail
+				procs[m[1]] += pn
+			}
 			continue
 		}
 		if m := signinSummaryAppsIndexRe.FindStringSubmatch(l); m != nil {
@@ -294,6 +371,37 @@ func signinSummaryStatus(path string) map[string]string {
 			out["signin_recbase_call_field_bytes"], out["signin_recbase_call_table_bytes"] = m[3], m[4]
 			continue
 		}
+		if m := signinSummaryRecSmsRe.FindStringSubmatch(l); m != nil { // NWP-20261224-02
+			out["signin_recbase_sms_rows"], out["signin_recbase_sms_dup"] = m[1], m[2]
+			out["signin_recbase_sms_field_bytes"], out["signin_recbase_sms_table_bytes"] = m[3], m[4]
+			continue
+		}
+		if m := signinSummaryRecMmsRe.FindStringSubmatch(l); m != nil {
+			out["signin_recbase_mms_rows"], out["signin_recbase_mms_dup"] = m[1], m[2]
+			out["signin_recbase_mms_field_bytes"], out["signin_recbase_mms_media"] = m[3], m[4]
+			out["signin_recbase_mms_table_bytes"] = m[5]
+			continue
+		}
+		if m := signinSummaryRecContactRe.FindStringSubmatch(l); m != nil { // NWP-20261225-06
+			for i, k := range signinSummaryRecContactKeys {
+				out["signin_recbase_contact_"+k] = m[i+1]
+			}
+			continue
+		}
+		if m := signinSummaryRecEventRe.FindStringSubmatch(l); m != nil { // NWP-20261225-08
+			for i, k := range signinSummaryRecEventKeys {
+				out["signin_recbase_event_"+k] = m[i+1]
+			}
+			continue
+		}
+		if m := signinSummaryMemRe.FindStringSubmatch(l); m != nil { // NWP-20261218-11
+			out["signin_mem_"+m[1]+"_avail_kib"], out["signin_mem_"+m[1]+"_swap_used_kib"] = m[2], m[3]
+			continue
+		}
+		if m := signinSummaryMemHWMRe.FindStringSubmatch(l); m != nil {
+			out["signin_mem_daemon_hwm_kib"] = m[1]
+			continue
+		}
 		return unreadable
 	}
 	if len(heal) > 0 {
@@ -306,13 +414,17 @@ func signinSummaryStatus(path string) map[string]string {
 	for w, n := range phase {
 		out["signin_"+w+"_ms"] = strconv.FormatInt(n, 10)
 	}
+	for w, n := range procs {
+		out["signin_"+w+"_procs"] = strconv.FormatInt(n, 10)
+	}
 	return out
 }
 
 // mergeSigninSummary adds the summary of the session's own sign-in (uid) to an in-session report's status, after
-// buildIssueReportWith (so outside its size trim: about 3 KiB at most, the widest file's 95 keys). It deletes every
-// caller-sent signin_* and lastseal_apps_* key first, so only this file can set one. Never at device scope: a gate report carries no
-// sign-in's numbers.
+// buildIssueReportWith (so outside its size trim: about 4.6 KiB of key and value text at most, the widest file's 139
+// keys, ten of them procs keys; NWP-20261224-10, and NWP-20261226-10 adds the six in_vault, in_lanes and in_tail keys).
+// It deletes every caller-sent signin_* and lastseal_apps_* key first, so only this file can set one. Never at device
+// scope: a gate report carries no sign-in's numbers.
 func mergeSigninSummary(status map[string]string, uid string, deviceScope bool) {
 	if deviceScope || status == nil || uid == "" || strings.Trim(uid, "0123456789") != "" {
 		return

@@ -108,7 +108,7 @@ func TestMediaBgRun_R1_MediadServeWaits(t *testing.T) {
 // R2: the line alone, its place after the others, and its end.
 func TestMediaBgRun_R2_TheLineIsNumbersAndLast(t *testing.T) {
 	s, _ := mbrProg(t)
-	s.setRestoring(10, 100, 3)
+	s.setRestoring(10, 100, 3, 0)
 	if got := mbrReadProg(t, s); got != "RESTORING 10 100 3\n" {
 		t.Fatalf("alone: %q", got)
 	}
@@ -117,13 +117,13 @@ func TestMediaBgRun_R2_TheLineIsNumbersAndLast(t *testing.T) {
 	s.active = map[string]fetchProg{"k": {name: "big.map", done: 1, total: 2}}
 	s.dmg = map[string]string{"j": "bad.jpg"}
 	s.progMu.Unlock()
-	s.setRestoring(20, 100, 2)
+	s.setRestoring(20, 100, 2, 0)
 	want := "LOADING 1 2 1 big.map\nDAMAGED 1 bad.jpg\nRESTORING 20 100 2\n"
 	if got := mbrReadProg(t, s); got != want {
 		t.Fatalf("with the others: %q, want %q", got, want)
 	}
 
-	s.setRestoring(100, 100, 0)
+	s.setRestoring(100, 100, 0, 0)
 	if got := mbrReadProg(t, s); got != "LOADING 1 2 1 big.map\nDAMAGED 1 bad.jpg\n" {
 		t.Fatalf("left 0 must drop only its own line: %q", got)
 	}
@@ -131,14 +131,14 @@ func TestMediaBgRun_R2_TheLineIsNumbersAndLast(t *testing.T) {
 	s.progMu.Lock()
 	s.active, s.dmg = nil, nil
 	s.progMu.Unlock()
-	s.setRestoring(10, 100, 1)
-	s.setRestoring(100, 100, 0)
+	s.setRestoring(10, 100, 1, 0)
+	s.setRestoring(100, 100, 0, 0)
 	if _, err := os.Stat(s.progPath); !os.IsNotExist(err) {
 		t.Fatalf("left 0 with nothing else must remove the file: %v", err)
 	}
 
 	quiet := &mediaServer{}
-	quiet.setRestoring(1, 2, 3) // progPath "": publishes nothing
+	quiet.setRestoring(1, 2, 3, 0) // progPath "": publishes nothing
 	quiet.markBgDamaged("a/b.jpg")
 	if quiet.restoring.left != 0 || quiet.dmg != nil {
 		t.Fatal("a server with no progress path must hold nothing")

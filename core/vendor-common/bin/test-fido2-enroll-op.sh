@@ -93,6 +93,7 @@ runcase(){
 : > "$d/ran"
 for x in "$@"; do printf '%s\n' "$x"; done > "$d/argv"
 case "$4" in @file:*) cat "${4#@file:}" > "$d/passfile" ;; esac
+case "$3" in @file:*) cat "${3#@file:}" > "$d/namefile" ;; esac
 printf '%s' "${NOWHERE_FIDO2_HMAC+set}" > "$d/hmacset"
 h=${NOWHERE_FIDO2_HMAC-}
 case "$h" in @file:*) f=${h#@file:}; printf '%s' "$f" > "$d/hmacfile"; h=$(cat "$f") ;; esac
@@ -169,7 +170,10 @@ suite() {  # suite <roamd.sh> <shell> [quiet] -> 0 all ok, 1 a case failed, 2 th
   runcase "$s" ssusb op alice "$SECRET" 0
   eq "$(cat "$T/res")" OK "F1 RES is OK"
   eq "$(role)" peripheral "F1 host mode is switched back off"
-  eq "$(sed -n 1p "$T/argv")|$(sed -n 2p "$T/argv")|$(sed -n 3p "$T/argv")|$(wc -l < "$T/argv")" "fido2-enroll|s3|alice|4" "F1 argv is fido2-enroll s3 <name> <4th>"
+  eq "$(sed -n 1p "$T/argv")|$(sed -n 2p "$T/argv")|$(wc -l < "$T/argv")" "fido2-enroll|s3|4" "F1 argv is fido2-enroll s3 <name> <4th>"
+  # NWP-20261218-06: the profile name reaches the agent only as an @file:, like the passphrase
+  case "$(sed -n 3p "$T/argv")" in @file:*) ok "F1 \$3 is an @file: reference" ;; *) no "F1 \$3 is '$(sed -n 3p "$T/argv")'" ;; esac
+  eq "$(cat "$T/namefile" 2>/dev/null)" alice "F1 the file held the profile name"
   case "$(sed -n 4p "$T/argv")" in @file:*) ok "F1 \$4 is an @file: reference" ;; *) no "F1 \$4 is '$(sed -n 4p "$T/argv")'" ;; esac
   eq "$(cat "$T/passfile" 2>/dev/null)" "$SECRET" "F1 the file held the passphrase"
   grep -qF -- "$SECRET" "$T/argv" && no "F1 the passphrase is in argv" || ok "F1 the passphrase is in no argument"
@@ -202,8 +206,8 @@ suite() {  # suite <roamd.sh> <shell> [quiet] -> 0 all ok, 1 a case failed, 2 th
   case "$(cat "$T/hmacfile" 2>/dev/null)" in "$T/state/.pw.roamd."*) ok "F4 stash present: the hmac came as a file staged under STATE" ;; *) no "F4 stash present: the hmac came as a file staged under STATE (got '$(cat "$T/hmacfile" 2>/dev/null)')" ;; esac
   notrun "$s" "$T"; rm -rf "$T"
   runcase "$s" ssusb op alice "$SECRET" 0
-  eq "$(cat "$T/hmacval")|$([ -e "$T/hmacfile" ] && echo file)|$(find "$T/state" -name '.pw.roamd.*' | wc -l | tr -d ' ')" "||1" \
-    "F4 no stash: no hmac is handed (empty or unset, and no file staged for it: one staged file, the passphrase's)"
+  eq "$(cat "$T/hmacval")|$([ -e "$T/hmacfile" ] && echo file)|$(find "$T/state" -name '.pw.roamd.*' | wc -l | tr -d ' ')" "||2" \
+    "F4 no stash: no hmac is handed (empty or unset, and no file staged for it: two staged files, the name's and the passphrase's, NWP-20261218-06)"
   notrun "$s" "$T"; rm -rf "$T"
 
   [ -n "$quiet" ] || echo "== [$s] the name in the log =="
@@ -258,6 +262,8 @@ if [ "$MUTATE" = yes ]; then
     "$R { /^  usb_host off\$/d; s/; echo \"OK\" > \"\\\$RES\"\$/&; usb_host off/; }"
   mutate "passphrase passed in argv instead of by file" \
     "$R s/\"\\\$(pw \"\\\$pass\")\"/\"\\\$pass\"/"
+  mutate "profile name passed in argv instead of by file (NWP-20261218-06)" \
+    "$R s/fido2-enroll s3 \"\\\$(pw \"\\\$name\")\"/fido2-enroll s3 \"\\\$name\"/"
   # retired (NWP-20261205-18): "hmac stash guard dropped". An unguarded _fh_v is empty with no stash, pwv stages
   # nothing, so empty and absent are the same by design (fido2HMAC reads empty as absent): an equivalent mutant.
   mutate "hmac staged even when empty (pwv -> pw)" \

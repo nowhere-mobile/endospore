@@ -40,8 +40,8 @@
 # writeAppModes and applyKeepModeOffThread need an Activity, so pins() checks them in code only: setAppModeLocked's
 # first act under APPKEEP_LOCK is the strict read, whose null returns KEEPSET_UNREADABLE before putAppMode(,
 # recordTurnedOff(, setPlayDep( and reconcilePlayStack(; writeAppModes returns it on either strict read's null before
-# StoreInstaller.writeAtomic( (and calls neither lenient reader); applyKeepModeOffThread tests KEEPSET_UNREADABLE (the
-# Toast) before showOverPlanDialog(.
+# StoreInstaller.writeAtomic( (and calls neither lenient reader); applyKeepModeOffThread tests KEEPSET_UNREADABLE (a
+# WARNING sheet, NWP-20261225-18) before showOverPlanDialog(.
 #
 # ⚠ IT FAILS WHEN THERE IS NO JAVAC, IT NEVER SKIPS (exit 2), like the other javac suites.
 #
@@ -210,10 +210,10 @@ pins() {
   fi
   kb=$(method "$f" 'private void applyKeepModeOffThread\(') || { echo "EXTRACTION FAILED -- applyKeepModeOffThread" >&2; return 2; }
   lk=$(grep -nE '==[[:space:]]*KEEPSET_UNREADABLE([^[:alnum:]_$]|$)' <<<"$kb" | head -1 | cut -d: -f1)
-  lt=$(grep -nE 'Toast[[:space:]]*\.[[:space:]]*makeText[[:space:]]*\(' <<<"$kb" | head -1 | cut -d: -f1)
+  lt=$(grep -nE 'noticeSheet\(PopupSheet\.Tone\.WARNING,' <<<"$kb" | head -1 | cut -d: -f1)
   lo=$(grep -nE 'showOverPlanDialog[[:space:]]*\(' <<<"$kb" | head -1 | cut -d: -f1)
   if [ -n "$lk" ] && [ -n "$lt" ] && [ -n "$lo" ] && [ "$lk" -lt "$lt" ] && [ "$lt" -le "$lo" ]; then
-    echo "  ok    applyKeepModeOffThread tests KEEPSET_UNREADABLE (and toasts) before showOverPlanDialog"
+    echo "  ok    applyKeepModeOffThread tests KEEPSET_UNREADABLE (and shows a WARNING sheet) before showOverPlanDialog"
   else
     echo "  FAIL  applyKeepModeOffThread does not tell the user an unsaved change apart from the over-plan dialog"; bad=1
   fi
@@ -281,4 +281,5 @@ mut "AK3 setAppModeLocked's unreadable-keep-set branch deleted" 's/\n        if 
 mut "AK4 setAppModeLocked's guard moved after putAppMode" 's/\n(        if \(m == null\) \{ \/\/ NWP-20261112-03[^\n]*\n[^\n]*\n            return KEEPSET_UNREADABLE;\n        \}\n)(.*?\n        putAppMode\(m, pkg, mode\);\n)/\n$2$1/s' 4 || fails=$((fails+1))
 mut "AK5 writeAppModes reads the group tokens leniently again" 's/java\.util\.Map<String,String> groups = readAppGroupsStrict\(this\);/java.util.Map<String,String> groups = readAppGroups(this);/' 1 || fails=$((fails+1))
 mut "AK6 applyKeepModeOffThread's sentinel test deleted" 's/final boolean unsaved = dropped == KEEPSET_UNREADABLE;/final boolean unsaved = false;/' 1 || fails=$((fails+1))
+mut "AK7 applyKeepModeOffThread's unsaved notice (a failure) at ROUTINE tone" 's/if \(unsaved\) noticeSheet\(PopupSheet\.Tone\.WARNING,/if (unsaved) noticeSheet(PopupSheet.Tone.ROUTINE,/' 1 || fails=$((fails+1))
 [ "$fails" -eq 0 ] && echo "== all mutations convicted" || { echo "== $fails mutation(s) not convicted"; exit 1; }

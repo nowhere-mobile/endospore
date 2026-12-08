@@ -222,8 +222,11 @@ public final class SettingsSaveCases {
                     && gt.contains("showOfflineMedia(") && gt.trim().matches("(?s).*return;\\s*}$"), gt);
             truth("S5 a failed tier save sends nothing and claims nothing", !gt.contains("sendDaemon(")
                     && !gt.contains("\"Keeping ") && !gt.contains("will auto-download") && !gt.contains("will stream"), gt);
-            truth("S5 the Keeping toast and PIN-MATERIALIZE only after the guard", mr.indexOf("\"Keeping ") > gtEnd
-                    && mr.indexOf("PIN-MATERIALIZE") > gtEnd, "a claim or a send before the result is known");
+            // NWP-20261225-17 (docs/product-decisions.md 2026-12-03): the tier toast was an echo of the segment, so it
+            // is gone; no tier claim is left anywhere in mediaAppRow.
+            truth("S5 PIN-MATERIALIZE only after the guard, and no tier claim", mr.indexOf("PIN-MATERIALIZE") > gtEnd
+                    && !mr.contains("\"Keeping ") && !mr.contains("will auto-download") && !mr.contains("will stream"),
+                    "a claim, or a send before the result is known");
         }
 
         // S6: Re-archive idle apps.

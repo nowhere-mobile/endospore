@@ -9,6 +9,12 @@ package main
 // R1 (TestS3InitRace_StoreSwitchDuringStoreCalls) runs store calls against concurrent SET-STORE switches between two
 // fake stores; run it with -race (test-race.sh, test-s3-init-race.sh). R2 (TestS3InitGlobalsOnlyInSetupAndResets) is
 // the deterministic half: a go/ast scan that keeps the two globals inside s3Init and the two resets.
+//
+// NWP-20261218-21: R1 orders the switches and the store calls by events, not by timing. Each switch applies its own
+// access key, and the switcher waits (up to s3irSwitchWait) until the store it switched to gets a request signed with
+// that key. The workers keep calling until the switcher closes its done channel. Why: on 2026-11-25, under load on the
+// build box, R1 failed with "store b got no request: the switch did not move a store call there" and then passed 10 of
+// 10 alone. The 80 switches had no reference to the workers, so they could all finish before one call reached store b.
 
 import (
 	"crypto/md5"
@@ -34,19 +40,29 @@ import (
 
 // s3irStore is a fake S3 store with one bucket. It answers HEAD of its bucket, HEAD/GET of an object (404 for one it
 // does not hold) and PUT (200 with an ETag), and records "METHOD /path" of every request. It does not refuse a
-// request for another bucket: the test reads the recorded paths, so a cross-store request is a named failure.
+// request for another bucket: the test reads the recorded paths, so a cross-store request is a named failure. It also
+// counts the requests signed with each access key, and signals hit after each request, so R1 can wait for the first
+// request a switch sent to it.
 type s3irStore struct {
 	name   string
 	bucket string
 	mu     sync.Mutex
 	objs   map[string][]byte
 	paths  []string
+	byKey  map[string]int // access key of the SigV4 Credential -> requests signed with it
+	hit    chan struct{}  // capacity 1; a send after each request, dropped when one is pending
 	srv    *httptest.Server
 }
 
+// s3irSwitchWait bounds R1's wait, after one switch, for the first request that switch sent to its store. A pass
+// waits about 10 ms per switch, so the bound costs nothing on a pass; only a switch that moves no call waits it out.
+// It is 10 s, not 2 s: a CPU-quota stall on a loaded farm runner can last longer than 2 s.
+const s3irSwitchWait = 10 * time.Second
+
 func newS3irStore(t *testing.T, name, bucket string) *s3irStore {
 	t.Helper()
-	s := &s3irStore{name: name, bucket: bucket, objs: map[string][]byte{}}
+	s := &s3irStore{name: name, bucket: bucket, objs: map[string][]byte{}, byKey: map[string]int{}}
+	s.hit = make(chan struct{}, 1)
 	s.srv = httptest.NewServer(http.HandlerFunc(s.serve))
 	t.Cleanup(s.srv.Close)
 	return s
@@ -60,6 +76,11 @@ func (s *s3irStore) serve(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.paths = append(s.paths, r.Method+" "+r.URL.Path)
+	s.byKey[s3irAccessKey(r)]++
+	select {
+	case s.hit <- struct{}{}:
+	default:
+	}
 	p := strings.TrimPrefix(r.URL.Path, "/")
 	bk, key, _ := strings.Cut(p, "/")
 	if key == "" { // the bucket itself
@@ -108,14 +129,48 @@ func (s *s3irStore) seen() []string {
 	return append([]string(nil), s.paths...)
 }
 
+// s3irAccessKey is the access key of a SigV4 Authorization header ("... Credential=<ak>/<date>/..."), or "".
+func s3irAccessKey(r *http.Request) string {
+	_, cred, ok := strings.Cut(r.Header.Get("Authorization"), "Credential=")
+	if !ok {
+		return ""
+	}
+	ak, _, _ := strings.Cut(cred, "/")
+	return ak
+}
+
+// signedWith is the number of requests the store got that were signed with access key ak.
+func (s *s3irStore) signedWith(ak string) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.byKey[ak]
+}
+
+// waitSignedWith waits until the store got a request signed with ak, for up to max. It reports whether one came.
+func (s *s3irStore) waitSignedWith(ak string, max time.Duration) bool {
+	deadline := time.NewTimer(max)
+	defer deadline.Stop()
+	for s.signedWith(ak) == 0 {
+		select {
+		case <-s.hit:
+		case <-deadline.C:
+			return s.signedWith(ak) > 0
+		}
+	}
+	return true
+}
+
 func (s *s3irStore) hold(key string, data []byte) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.objs[key] = data
 }
 
-func (s *s3irStore) apply() error {
-	return applyStoreConf(s.srv.URL, "us-east-1", s.bucket, "nwtest-ak-"+s.name, "nwtest-sk-"+s.name)
+// apply switches to the store with access key ak (nwtest-ak-<name>-<gen>), so its requests are told from those of
+// a client an earlier switch built.
+func (s *s3irStore) apply(gen int) (ak string, err error) {
+	ak = fmt.Sprintf("nwtest-ak-%s-%d", s.name, gen)
+	return ak, applyStoreConf(s.srv.URL, "us-east-1", s.bucket, ak, "nwtest-sk-"+s.name)
 }
 
 // checkOwnBucket: every request the store got names its own bucket, as /<bucket> or /<bucket>/<key>.
@@ -134,6 +189,11 @@ func (s *s3irStore) checkOwnBucket(t *testing.T) int {
 // TestS3InitRace_StoreSwitchDuringStoreCalls is R1. Workers call s3Exists, s3GetMax and s3PutGuarded in a loop while
 // one more goroutine switches the store between A and B with applyStoreConf. PASS: no panic, no DATA RACE under -race,
 // and every request each store got names that store's own bucket.
+//
+// Each switch waits for a store call to reach the store it switched to: after switch i the switcher waits until that
+// store got a request signed with switch i's access key, then makes the next switch. The workers run at least iters
+// rounds each, and keep calling until the switcher is done. So the positive control (each store got requests) does not
+// depend on timing: when it fails, a switch really did not move a store call.
 //
 // applyManagedStore is NOT in the concurrent loop. It unsets every S3_* variable, so a store call made after it
 // builds a client against an empty endpoint, and check() panics in s3Init by design (a managed daemon makes no
@@ -165,6 +225,15 @@ func TestS3InitRace_StoreSwitchDuringStoreCalls(t *testing.T) {
 
 	const workers, iters, switches = 4, 150, 80
 	var wg sync.WaitGroup
+	switcherDone := make(chan struct{})
+	switching := func() bool {
+		select {
+		case <-switcherDone:
+			return false
+		default:
+			return true
+		}
+	}
 	call := func(w int) {
 		defer wg.Done()
 		defer func() {
@@ -172,7 +241,7 @@ func TestS3InitRace_StoreSwitchDuringStoreCalls(t *testing.T) {
 				t.Errorf("worker %d panicked in a store call: %v\n%s", w, r, debug.Stack())
 			}
 		}()
-		for i := 0; i < iters; i++ {
+		for i := 0; i < iters || switching(); i++ {
 			s3Exists("k-held")
 			s3Exists("k-miss")
 			s3GetMax("k-held", 0)
@@ -190,6 +259,7 @@ func TestS3InitRace_StoreSwitchDuringStoreCalls(t *testing.T) {
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
+		defer close(switcherDone)
 		defer func() {
 			if r := recover(); r != nil {
 				t.Errorf("the store switcher panicked: %v\n%s", r, debug.Stack())
@@ -200,8 +270,14 @@ func TestS3InitRace_StoreSwitchDuringStoreCalls(t *testing.T) {
 			if i%2 == 0 {
 				s = b
 			}
-			if err := s.apply(); err != nil {
+			ak, err := s.apply(i)
+			if err != nil {
 				t.Errorf("applyStoreConf(%s): %v", s.name, err)
+				return
+			}
+			if !s.waitSignedWith(ak, s3irSwitchWait) {
+				t.Errorf("switch %d to store %s: no request signed with %s reached store %s within %v: the switch did not move a store call there",
+					i, s.name, ak, s.name, s3irSwitchWait)
 				return
 			}
 		}
@@ -226,7 +302,7 @@ func TestS3InitRace_StoreSwitchDuringStoreCalls(t *testing.T) {
 		t.Errorf("applyManagedStore left the store client in place")
 	}
 	before := len(a.seen())
-	if err := a.apply(); err != nil {
+	if _, err := a.apply(switches); err != nil {
 		t.Fatalf("applyStoreConf(a): %v", err)
 	}
 	t.Setenv("GATEWAY_URL", "")

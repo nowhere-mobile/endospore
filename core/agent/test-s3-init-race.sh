@@ -4,12 +4,18 @@
 # (TestS3InitGlobalsOnlyInSetupAndResets, a go/ast scan, plain go test) keeps s3client and s3bucket inside s3Init and the
 # two resets. R1 (TestS3InitRace_StoreSwitchDuringStoreCalls, go test -race) runs store calls against concurrent
 # SET-STORE switches between two fake stores: no panic, no DATA RACE, no request for the other store's bucket. -race
-# needs cgo, so a host without gcc fails here. --mutate re-runs R2 against a COPY of core/agent under a temp root, one
-# caller broken in turn; the checked-out tree is never touched. Each mutant must be CONVICTED by a named `--- FAIL` of
-# R2; one that fails to apply, or fails to compile, counts as a failure. Mutants: M1 s3GetMax's GetObject reads the
-# global s3client; M2 s3PutGuarded's PutObject reads the global s3bucket; M3 s3ExistsErr (export_rekey.go) reads the
-# global s3client; M4 handlePingStore's BucketExists reads both globals. The resets' environment writes under the lock
-# are held by R1's bucket assertion only: convicting their removal needs an interleaving, so they have no CI mutant.
+# needs cgo, so a host without gcc fails here. --mutate re-runs R2 (M1-M4) and R1 (M5) against a COPY of core/agent
+# under a temp root, one mutant in turn; the checked-out tree is never touched. Each mutant must be CONVICTED by a named
+# `--- FAIL` of its test; one that fails to apply, or fails to compile, counts as a failure. Mutants: M1 s3GetMax's
+# GetObject reads the global s3client; M2 s3PutGuarded's PutObject reads the global s3bucket; M3 s3ExistsErr
+# (export_rekey.go) reads the global s3client; M4 handlePingStore's BucketExists reads both globals. The resets'
+# environment writes under the lock are held by R1's bucket assertion only: convicting their removal needs an
+# interleaving, so they have no CI mutant.
+# NWP-20261218-21: R1 waits on events, not timing (the 2026-11-25 load flake "store b got no request"): after each switch
+# the switcher waits, up to 10 s, for a request signed with that switch's access key to reach the store it switched to,
+# and the workers keep calling until the switcher is done. M5 is an R1 mutant, run with -race and -timeout 120s: the
+# switcher no longer applies store b (s3_init_race_test.go in the copy). Its `--- FAIL` of R1 must name the timed-out
+# wait for store b ("switch 0 to store b: no request signed with ...").
 set -uo pipefail
 cd "$(dirname "$0")"
 . ./suite-report.sh
@@ -84,4 +90,36 @@ mut "M3 s3ExistsErr's StatObject reads the global s3client" export_rekey.go s3Ex
 mut "M4 handlePingStore's BucketExists reads the globals" main.go handlePingStore \
   "cl, bk := s3Init()" "cl, _ := s3Init()" \
   "cl.BucketExists(ctx, bk)" "s3client.BucketExists(ctx, s3bucket)"
+mut_r1() { # mut_r1 <label> <must-name> <old> <new>  (one literal replace in the copy's s3_init_race_test.go; runs R1 with -race)
+  local label="$1" must="$2" old="$3" new="$4" res rc named
+  cp -f main.go "$W/agent/main.go"
+  cp -f export_rekey.go "$W/agent/export_rekey.go"
+  cp -f s3_init_race_test.go "$W/agent/s3_init_race_test.go"
+  python3 -I - "$W/agent/s3_init_race_test.go" "$old" "$new" <<'PY' || { echo "  INERT     $label -- the mutation did not apply"; fails=$((fails+1)); return; }
+import sys
+p, old, new = sys.argv[1:4]
+s = open(p).read()
+if s.count(old) != 1:
+    sys.exit(1)
+open(p, "w").write(s.replace(old, new))
+PY
+  res=$(cd "$W/agent" && CGO_ENABLED=1 go test -race -timeout 120s -count=1 -v -run "^$R1\$" . 2>&1); rc=$?
+  named=$(grep -F -- "--- FAIL: $R1 " <<<"$res" || true)
+  if [ "$rc" -ne 0 ] && [ -n "$named" ] && [[ "$res" != *"$must"* ]]; then
+    echo "  BROKEN    $label -- R1 failed, but not on: $must"
+    tail -n 15 <<<"$res"
+    fails=$((fails+1))
+    return
+  fi
+  if [ "$rc" -ne 0 ] && [ -z "$named" ] && [[ "$res" != *'build failed'* ]]; then
+    echo "  BROKEN    $label -- the run failed without a --- FAIL line for $R1"
+    tail -n 15 <<<"$res"
+    fails=$((fails+1))
+    return
+  fi
+  score_mutant "$label" "$rc" "$res" || fails=$((fails+1))
+}
+mut_r1 "M5 the switcher does not apply store b" "switch 0 to store b: no request signed with nwtest-ak-b-0" \
+  "ak, err := s.apply(i)" \
+  'ak, err := fmt.Sprintf("nwtest-ak-%s-%d", s.name, i), error(nil); if s != b { ak, err = s.apply(i) }'
 [ "$fails" -eq 0 ] && echo "== all mutations convicted" || { echo "== $fails mutation(s) not convicted"; exit 1; }

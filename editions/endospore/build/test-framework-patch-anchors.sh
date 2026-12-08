@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # test-framework-patch-anchors.sh [--mutate] -- NWP-20261015-29.
 #
-# WHY THIS IS COMMITTED. endospore-accountsdb-close-ce.sh, ssaid-userkey-seed.sh and systemui-no-restart-doze.sh edit
+# WHY THIS IS COMMITTED. endospore-accountsdb-close-ce.sh, ssaid-userkey-seed.sh, systemui-no-restart-doze.sh and (NWP-20261206-30)
+# systemui-gate-shade-pull.sh edit
 # trees we do not own and are silent when absent (AGENTS.md): no build break, no log line. Each is verified on a build
 # or a device ONLY by a literal that docs/framework-patches.md's register names, so an edit to the text a script writes
 # makes the register's check report "not carried" on a good build, or the reverse. Since NWP-20261004-01 an image
@@ -40,10 +41,12 @@ REGISTER="$REPO/docs/framework-patches.md"
 ACC0="$REPO/editions/endospore/build/patches/endospore-accountsdb-close-ce.sh"
 SSAID0="$REPO/editions/diaspore/build/patches/ssaid-userkey-seed.sh"
 SUI0="$REPO/editions/diaspore/build/patches/systemui-no-restart-doze.sh"
+PULL0="$REPO/editions/diaspore/build/patches/systemui-gate-shade-pull.sh"
 
 ACC_REL=frameworks/base/services/core/java/com/android/server/accounts/AccountsDb.java
 SSAID_REL=frameworks/base/packages/SettingsProvider/src/com/android/providers/settings/SettingsProvider.java
 SUI_REL=frameworks/base/packages/SystemUI/src/com/android/systemui/flags/RestartDozeListener.kt
+PULL_REL=frameworks/base/packages/SystemUI/src/com/android/systemui/statusbar/phone/PhoneStatusBarViewController.kt
 
 # extract <script name>: the register's verify literal as fragments, one per line. Exit 2 when it cannot be read.
 extract(){
@@ -144,6 +147,36 @@ tree_sui(){   # <dir> pristine|drift|dup
     echo 'package com.android.systemui.flags'; echo
     echo 'class RestartDozeListener @Inject constructor() {'
     echo '    companion object { const val RESTART_SLEEP_KEY = "restart_nap_after_start" }'; echo
+    gen
+    [ "$2" = dup ] && gen
+    echo '}'
+  } > "$f"
+}
+
+tree_pull(){   # <dir> pristine|drift|dup  (NWP-20261206-30: PhoneStatusBarViewController's two anchors with context)
+  local f="$1/$PULL_REL"; mkdir -p "$(dirname "$f")"
+  local gate='            if (!centralSurfaces.commandQueuePanelsEnabled) {'
+  [ "$2" = drift ] && gate='            if (!centralSurfaces.panelsEnabled) {'
+  gen(){
+    echo '    inner class PhoneStatusBarViewTouchHandler : Gefingerpoken {'
+    echo '        private val touchSlop = ViewConfiguration.get(mView.context).scaledTouchSlop'
+    echo '        private val cachedEvents = mutableListOf<MotionEvent>()'
+    echo
+    echo '        override fun onTouchEvent(event: MotionEvent): Boolean {'
+    echo '            onTouch(event)'
+    echo
+    echo "            // If panels aren't enabled, ignore the gesture and don't pass it down to the"
+    echo '            // panel view.'
+    echo "$gate"
+    echo '                return false'
+    echo '            }'
+    echo '            return shadeViewController.handleExternalTouch(event)'
+    echo '        }'
+    echo '    }'; echo
+  }
+  {
+    echo 'package com.android.systemui.statusbar.phone'; echo
+    echo 'class PhoneStatusBarViewController {'
     gen
     [ "$2" = dup ] && gen
     echo '}'
@@ -261,13 +294,44 @@ checks(){
   mkdir -p "$W/sui_missing"; run "$SUI" sui_missing
   chk "systemui: missing target file -> non-zero" rc_nonzero
   chk "systemui: missing target file writes nothing" test -z "$(find "$W/sui_missing" -type f)"
+
+  # --- systemui-gate-shade-pull (NWP-20261206-30) ---------------------------------------------------------
+  f="$W/pull/$PULL_REL"
+  lit_out=$(extract systemui-gate-shade-pull.sh) || { echo "  FAIL  EXTRACTION FAILED (systemui-gate-shade-pull)"; rm -rf "$W"; return 2; }
+  mapfile -t lit <<<"$lit_out"
+  tree_pull "$W/pull" pristine; cp "$f" "$W/pull.pristine"
+  chk "pull: pristine lacks the register literal" lacks "$f" "${lit[0]}"
+  run "$PULL" pull
+  chk "pull: pristine -> exit 0" rc_is 0
+  for fr in "${lit[@]}"; do chk "pull: register literal fragment present: $fr" has "$f" "$fr"; done
+  chk "pull: the hook is the branch's first line" has "$f" 'if (nowhereGatePull(event)) return true'
+  chk "pull: one hook" test "$(count "$f" 'if (nowhereGatePull(event)) return true')" = 1
+  chk "pull: the broadcast names the chooser's action and package" has "$f" '"com.nowhere.chooser.action.GATE_SHADE_PULL"'
+  chk "pull: user 0 only" has "$f" 'if (android.app.ActivityManager.getCurrentUser() != 0) return false'
+  chk "pull: the disabled branch's return false is kept" has "$f" '                return false'
+  chk "pull: leaves the pristine copy as <file>.diaspore-orig" cmp -s "$f.diaspore-orig" "$W/pull.pristine"
+  cp "$f" "$W/pull.once"
+  run "$PULL" pull
+  chk "pull: re-run -> exit 0" rc_is 0
+  chk "pull: re-run leaves the file byte-identical" cmp -s "$f" "$W/pull.once"
+  chk "pull: re-run says already applied" has "$W/pull.out" 'already applied'
+  for v in drift dup; do
+    tree_pull "$W/pull_$v" "$v"; cp "$W/pull_$v/$PULL_REL" "$W/pull_$v.orig"
+    run "$PULL" "pull_$v"
+    chk "pull: $v -> non-zero" rc_nonzero
+    chk "pull: $v leaves the file byte-identical" cmp -s "$W/pull_$v/$PULL_REL" "$W/pull_$v.orig"
+    chk "pull: $v writes no .diaspore-orig (the copy follows the asserts)" test ! -e "$W/pull_$v/$PULL_REL.diaspore-orig"
+  done
+  mkdir -p "$W/pull_missing"; run "$PULL" pull_missing
+  chk "pull: missing target file -> non-zero" rc_nonzero
+  chk "pull: missing target file writes nothing" test -z "$(find "$W/pull_missing" -type f)"
   rm -rf "$W"
 }
 
 # run_checks: the checks with the current $ACC/$SSAID/$SUI; output in $OUT, FAIL lines counted into NFAIL.
 run_checks(){ OUT=$(checks 2>&1); local rc=$?; NFAIL=$(grep -c '^  FAIL' <<<"$OUT"); [ "$rc" = 2 ] && NFAIL=$((NFAIL+1)); return 0; }
 
-ACC="$ACC0"; SSAID="$SSAID0"; SUI="$SUI0"
+ACC="$ACC0"; SSAID="$SSAID0"; SUI="$SUI0"; PULL="$PULL0"
 run_checks
 printf '%s\n' "$OUT"
 NPASS=$(grep -c '^  ok' <<<"$OUT")
@@ -281,7 +345,7 @@ if [ "$MUTATE" = yes ]; then
   # mutant <label> <script var: ACC|SSAID|SUI> <old text> <new text>: replace the text once (it must exist), rerun.
   mutant(){
     local label="$1" var="$2" old="$3" new="$4" src dst="$M/$2.sh"
-    case "$var" in ACC) src="$ACC0" ;; SSAID) src="$SSAID0" ;; SUI) src="$SUI0" ;; esac
+    case "$var" in ACC) src="$ACC0" ;; SSAID) src="$SSAID0" ;; SUI) src="$SUI0" ;; PULL) src="$PULL0" ;; esac
     if ! python3 - "$src" "$dst" "$old" "$new" <<'PY'
 import sys
 s = open(sys.argv[1], encoding="utf-8").read()
@@ -290,7 +354,7 @@ if s.count(sys.argv[3]) != 1:
 open(sys.argv[2], "w", encoding="utf-8").write(s.replace(sys.argv[3], sys.argv[4], 1))
 PY
     then echo "  FAIL  mutant did not apply: $label"; LOST=$((LOST+1)); return; fi
-    ACC="$ACC0"; SSAID="$SSAID0"; SUI="$SUI0"
+    ACC="$ACC0"; SSAID="$SSAID0"; SUI="$SUI0"; PULL="$PULL0"
     printf -v "$var" '%s' "$dst"
     run_checks
     if [ "$NFAIL" -gt 0 ]; then echo "  ok    convicted: $label ($NFAIL checks failed)"
@@ -307,6 +371,11 @@ PY
   mutant "systemui: the logged literal edited" SUI 'Nowhere: NOT restarting sleep state' 'Nowhere: not restarting sleep state'
   mutant "systemui: the idempotence marker check removed" SUI 'if grep -q "NWP-20260825-03" "$F"; then' 'if false; then'
   mutant "systemui: the anchor count relaxed to >= 1" SUI 'assert s.count(anchor) == 1' 'assert s.count(anchor) >= 1'
+  mutant "pull: the logged literal edited" PULL 'Log.i(TAG, "Nowhere: gate shade pull sent' 'Log.i(TAG, "Nowhere: gate shade pull was sent'
+  mutant "pull: the idempotence marker check removed" PULL 'if grep -q "NWP-20261206-30" "$F"; then' 'if false; then'
+  mutant "pull: the anchor count relaxed to >= 1" PULL 'if s.count(a) != 1:' 'if s.count(a) < 1:'
+  mutant "pull: the user-0 test dropped" PULL 'getCurrentUser() != 0) return false' 'getCurrentUser() < 0) return false'
+  mutant "pull: the pristine copy dropped" PULL 'shutil.copyfile(f, f + ".diaspore-orig")' 'pass'
   [ "$LOST" = 0 ] || { echo "== $LOST mutant(s) not convicted"; exit 1; }
   echo "== every mutant convicted"
 fi

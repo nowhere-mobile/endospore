@@ -152,6 +152,7 @@ type pkgSumBuilder struct {
 	recs     []pkgSumRec
 	folded   map[string]bool // units with an entry in a mixed group: folded whole into ""
 	unhashed int             // regular-file records with no content hash (a guard; the walk gives none)
+	unk      []string        // NWP-20261225-12: the last finish's unknown units, sorted (unknown())
 }
 
 func newPkgSumBuilder(kind pkgSumKind, dk []byte) *pkgSumBuilder {
@@ -212,22 +213,34 @@ type pkgSumFinishIn struct {
 }
 
 // finish digests every unit. idx is true, and sum written, only when every entry of the scope has a digest:
-// missing counts the units that do not (a deferred entry, an unfetched package with no digest in the old head or
-// not carried, a carried essential region, an unhashed record). missing > 0 gives nil, false.
+// missing counts the units that do not (a deferred entry, an unfetched package not carried, a carried essential
+// region, an unhashed record). missing > 0 gives nil, false.
+//
+// NWP-20261225-12: a package carried unread whose old head holds no digest for it (that head unindexed, the unit
+// absent from its PkgSum, or listed in its PkgUnk) is UNKNOWN, not missing. With no missing unit and at least one
+// unknown, finish gives every other unit's digest and idx false, and unknown() lists the unknown units: the head
+// then carries psum and punk, never pidx. A unit the walk read this seal is never in excluded, so it is never
+// unknown: the first seal that reads it drops it from the list.
 func (b *pkgSumBuilder) finish(in pkgSumFinishIn) (sum map[string]string, idx bool, missing int) {
 	if b == nil {
 		return nil, false, 0
 	}
+	b.unk = nil
 	miss := map[string]bool{}
 	for rel := range in.deferred {
 		miss[pkgSumUnit(b.kind, rel, false)] = true
 	}
-	old, oldOK := pkgSumOf(in.oldM)
+	old, oldUnk, oldOK := pkgSumPartOf(in.oldM)
 	carry := map[string]string{}
+	unk := map[string]bool{}
 	for p := range in.excluded {
-		d, has := old[p]
-		if _, ok := in.carried[p]; !ok || !oldOK || !has {
+		if _, ok := in.carried[p]; !ok {
 			miss[p] = true
+			continue
+		}
+		d, has := old[p]
+		if !oldOK || !has || oldUnk[p] {
+			unk[p] = true // carried unread, and the head it came from holds no digest for it
 			continue
 		}
 		carry[p] = d // a unit carried unread takes the digest of the head it came from
@@ -251,10 +264,23 @@ func (b *pkgSumBuilder) finish(in pkgSumFinishIn) (sum map[string]string, idx bo
 	for p, d := range carry {
 		sum[p] = d
 	}
+	for p := range unk {
+		b.unk = append(b.unk, p)
+	}
+	sort.Strings(b.unk)
 	if len(sum) == 0 {
 		sum = nil
 	}
-	return sum, true, 0
+	return sum, len(b.unk) == 0, 0
+}
+
+// unknown is the sorted units the last finish found carried unread with no known digest (NWP-20261225-12). It is
+// non-empty only when nothing was missing. nil-safe.
+func (b *pkgSumBuilder) unknown() []string {
+	if b == nil {
+		return nil
+	}
+	return b.unk
 }
 
 // digest is HMAC-SHA256(key, "u" || records sorted by rel), the first 16 bytes as hex. A record is u32 len(rel), rel,
@@ -296,4 +322,42 @@ func pkgSumOf(m chunkManifest) (map[string]string, bool) {
 		out[u] = d
 	}
 	return out, true
+}
+
+// pkgSumPartOf is the reader of a head's index that also takes a PARTIAL head (NWP-20261225-12): sum is the digest of
+// every unit the head knows and unk the units it lists unknown (PkgUnk). ok for a pidx head (pkgSumOf's checks, unk
+// empty) and for a head with no pidx and a well-formed non-empty PkgUnk: every PkgSum value 32 lowercase hex, the
+// names sorted, no repeat, no empty name, none also in PkgSum. Any other head, one with neither field included, is
+// UNINDEXED (false). pkgSumOf keeps its meaning (fully indexed only) for its other readers.
+func pkgSumPartOf(m chunkManifest) (sum map[string]string, unk map[string]bool, ok bool) {
+	if m.PkgIdx {
+		if len(m.PkgUnk) != 0 {
+			return nil, nil, false // pidx says every entry is indexed: a head that also lists an unknown unit is malformed
+		}
+		if sum, ok = pkgSumOf(m); !ok {
+			return nil, nil, false
+		}
+		return sum, map[string]bool{}, true
+	}
+	if len(m.PkgUnk) == 0 {
+		return nil, nil, false // no pidx and no punk: this head was not indexed
+	}
+	unk = make(map[string]bool, len(m.PkgUnk))
+	for i, u := range m.PkgUnk {
+		if u == "" || i > 0 && m.PkgUnk[i-1] >= u {
+			return nil, nil, false
+		}
+		if _, has := m.PkgSum[u]; has {
+			return nil, nil, false
+		}
+		unk[u] = true
+	}
+	sum = make(map[string]string, len(m.PkgSum))
+	for u, d := range m.PkgSum {
+		if !isPsumHex(d) {
+			return nil, nil, false
+		}
+		sum[u] = d
+	}
+	return sum, unk, true
 }

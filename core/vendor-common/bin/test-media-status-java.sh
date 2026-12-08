@@ -26,6 +26,10 @@
 # body reads WAITING_BODY, B5 the line in writeProg, and F1 that WAITING_BODY is the O3 words of
 # docs/product-decisions.md.
 #
+# NWP-20261218-03: a sixth line, "RESTORE-HELD <apps>". The restoring notice's title, body and bar now come from
+# MediaStatus.restoreTitle/restoreBody/restoreBar (core/chooser/test-restore-held-java.sh runs them), so D4, D5, D8 and
+# D9 pin those calls with the waiting and heldApps arguments.
+#
 # NWP-20261208-09: the watcher holds the landed rescan while GET-SWEEP reports a live Auto sweep, capped at
 # RESCAN_SWEEP_CAP_MS (60 min). Cases H1-H10 and C1 run MediaStatus.holdRescanForSweep; E2 and E7-E9 pin the
 # watcher's hold, its single requestMediaRescan call and both resets; E10 pins the premise in auto_sweep.go and main.go.
@@ -136,23 +140,23 @@ source_check() {
   fi
   # NWP-20261207-11: the restoring branch passes the parked state.
   has D8 'the watcher does not pass MediaStatus.restoreWaiting(mr) to the restoring notice' \
-    "$body" 'postMediaNotice(app, uid, restLine, MediaStatus.restoreWaiting(mr));' || bad=1
+    "$body" 'postMediaNotice(app, uid, restLine, MediaStatus.restoreWaiting(mr), MediaStatus.restoreHeld(mr));' || bad=1
   local pmn
   pmn=$(printf '%s\n' "$code" \
-    | awk '/private static void postMediaNotice\(Context app, int uid, String status, boolean waiting\) \{/ { on = 1 } on { print } on && /^    }$/ { exit }')
+    | awk '/private static void postMediaNotice\(Context app, int uid, String status, boolean waiting, int heldApps\) \{/ { on = 1 } on { print } on && /^    }$/ { exit }')
   pmn=$(tr -s ' \n' '  ' <<<"$pmn")
   if [ -z "$pmn" ]; then
-    echo "  FAIL  D4 postMediaNotice(Context, int, String, boolean waiting) EXTRACTION FAILED (its signature is not found)" >&2
+    echo "  FAIL  D4 postMediaNotice(Context, int, String, boolean waiting, int heldApps) EXTRACTION FAILED (its signature is not found)" >&2
     bad=1
   else
-    has D5 'postMediaNotice does not title the restoring form with MediaStatus.RESTORING_TITLE' \
-      "$pmn" 'MediaStatus.RESTORING_TITLE' || bad=1
+    has D5 'postMediaNotice does not title the restoring form with MediaStatus.restoreTitle' \
+      "$pmn" 'String title = rest != null ? MediaStatus.restoreTitle(waiting, heldApps)' || bad=1
     has D6 'postMediaNotice does not parse the restoring form with MediaStatus.restoring(' \
       "$pmn" 'MediaStatus.restoring(' || bad=1
     has D7 'postMediaNotice does not give the restoring form a determinate bar from MediaStatus.restoringPermille' \
       "$pmn" 'if (rest != null) { b.setProgress(1000, MediaStatus.restoringPermille(done, total), false);' || bad=1
-    has D9 'postMediaNotice does not give the waiting restoring form the body MediaStatus.WAITING_BODY' \
-      "$pmn" 'String body = rest != null ? (waiting ? MediaStatus.WAITING_BODY :' || bad=1
+    has D9 'postMediaNotice does not give the restoring form the body MediaStatus.restoreBody (WAITING_BODY while parked)' \
+      "$pmn" 'String body = rest != null ? MediaStatus.restoreBody(waiting, heldApps,' || bad=1
   fi
 
   # (b) the premise: writeProg writes the three kinds as separate "\n"-ended lines.
@@ -315,8 +319,8 @@ mutsrc "R11 the watcher checks prefetchActive before the restoring line (D3)" ch
 mutsrc "R12 the watcher drops the restoring branch (D2, D3)" chooser \
   's/\} else if \(MediaStatus\.restoring\(restLine\) != null\) \{.*?(\} else if \(prefetchActive\) \{)/$1/s' \
   || fails=$((fails+1))
-mutsrc "R13 postMediaNotice uses a literal title, not the constant (D5)" chooser \
-  's/\? MediaStatus\.RESTORING_TITLE/? "Restoring photos and files"/' || fails=$((fails+1))
+mutsrc "R13 postMediaNotice uses a literal title, not MediaStatus.restoreTitle (D5)" chooser \
+  's/\? MediaStatus\.restoreTitle\(waiting, heldApps\)/? "Restoring photos and files"/' || fails=$((fails+1))
 mutsrc "R14 the RESTORING format loses its newline (B4)" media 's/"RESTORING %d %d %d\\n"/"RESTORING %d %d %d"/' \
   || fails=$((fails+1))
 mut "R15 restoringPermille gives a zero total the indeterminate -1 (case Q2)" \
@@ -344,9 +348,9 @@ mut "R24 route fills slot 4 by prefix (case W3)" \
   's/line\.equals\("RESTORE-WAITING"\) \? 4/line.startsWith("RESTORE-WAITING") ? 4/' || fails=$((fails+1))
 mut "R25 restoreWaiting ignores slot 3 (case W5a)" 's/ && restoring\(routed\[3\]\) != null//' || fails=$((fails+1))
 mutsrc "R26 the watcher always passes false (D8)" chooser \
-  's/restLine, MediaStatus\.restoreWaiting\(mr\)\)/restLine, false)/' || fails=$((fails+1))
+  's/restLine, MediaStatus\.restoreWaiting\(mr\),/restLine, false,/' || fails=$((fails+1))
 mut "R27 WAITING_BODY text changed (case T2)" 's/"Waiting for a network"/"Waiting for network"/' || fails=$((fails+1))
-mutsrc "R28 the body ignores waiting (D9)" chooser 's/waiting \? MediaStatus\.WAITING_BODY : //' || fails=$((fails+1))
+mutsrc "R28 the body ignores waiting (D9)" chooser 's/MediaStatus\.restoreBody\(waiting, /MediaStatus.restoreBody(false, /' || fails=$((fails+1))
 mutsrc "R29 the RESTORE-WAITING token is misspelt (B5)" media 's/"RESTORE-WAITING\\n"/"RESTORE_WAITING\\n"/' \
   || fails=$((fails+1))
 mutsrc "R30 the O3 words change (F1)" decisions \

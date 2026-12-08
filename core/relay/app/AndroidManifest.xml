@@ -1,7 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- com.nowhere.relay (docs/call-relay.md 6.1; NWP-20261217-13): the call relay app, platform-signed like the chooser
-     and its own package, so libwebrtc stays out of the device-owner process. No sharedUserId. This slice holds phone
-     B's ring side only; it is in no image until a later slice adds its module and staging. -->
+     and its own package, so libwebrtc stays out of the device-owner process. No sharedUserId. It holds phone B's ring
+     side and, since NWP-20261220-17, the app's own NowherePush registration (4.3) and its hand-off to the session
+     chooser. It is in no image until the operator stages core/relay/app and adds NowhereRelay to PRODUCT_PACKAGES
+     (Android.bp). -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.nowhere.relay"
     android:versionCode="1"
@@ -10,6 +12,8 @@
   <!-- 6.1: phone A's downlink capture and uplink injection (granted by the platform signature), phone B's microphone,
        the network, and the self-managed calls of 6.5. -->
   <uses-permission android:name="android.permission.CALL_AUDIO_INTERCEPTION"/>
+  <!-- 6.4: phone A's setMode(MODE_CALL_SCREENING) and setMicrophoneMute (AndroidCallAudio, NWP-20261223-03). -->
+  <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS"/>
   <uses-permission android:name="android.permission.RECORD_AUDIO"/>
   <uses-permission android:name="android.permission.INTERNET"/>
   <uses-permission android:name="android.permission.MANAGE_OWN_CALLS"/>
@@ -18,8 +22,12 @@
   <uses-permission android:name="android.permission.FOREGROUND_SERVICE_PHONE_CALL"/>
   <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT"/>
   <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+  <!-- 4.3: StartReceiver registers at boot; every hand-off to the session chooser's RelayHandoffReceiver needs the
+       chooser's signature permission. -->
+  <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED"/>
+  <uses-permission android:name="com.nowhere.chooser.permission.RELAY"/>
 
-  <application android:allowBackup="false">
+  <application android:allowBackup="false" android:label="Nowhere call relay">
     <!-- Bound only by Telecom: the permission guard is what keeps any other app from binding it. -->
     <service android:name=".ring.RelayConnectionService"
              android:exported="true"
@@ -39,5 +47,35 @@
               android:launchMode="singleTop"
               android:excludeFromRecents="true"
               android:theme="@android:style/Theme.DeviceDefault.NoActionBar"/>
+
+    <!-- The in-call screen (R5a, NWP-20261221-03): opened only by the ring screen once phone A confirms the win. It
+         shows over a warm-locked keyguard (6.5). -->
+    <activity android:name=".ring.InCallActivity"
+              android:exported="false"
+              android:showWhenLocked="true"
+              android:launchMode="singleTop"
+              android:excludeFromRecents="true"
+              android:theme="@android:style/Theme.DeviceDefault.NoActionBar"/>
+
+    <!-- Sent only by the system (BOOT_COMPLETED is a protected broadcast, MY_PACKAGE_REPLACED goes to this package
+         alone), so no sender permission: it reads no extra. roamd's bootwake sends BOOT_COMPLETED explicitly too. -->
+    <receiver android:name=".push.StartReceiver"
+              android:exported="true">
+      <intent-filter>
+        <action android:name="android.intent.action.BOOT_COMPLETED"/>
+        <action android:name="android.intent.action.MY_PACKAGE_REPLACED"/>
+      </intent-filter>
+    </receiver>
+
+    <!-- Sent by NowherePush, which holds no permission to require: the stored token is the guard (PushLink). -->
+    <receiver android:name=".push.PushReceiver"
+              android:exported="true">
+      <intent-filter>
+        <action android:name="org.unifiedpush.android.connector.NEW_ENDPOINT"/>
+        <action android:name="org.unifiedpush.android.connector.MESSAGE"/>
+        <action android:name="org.unifiedpush.android.connector.UNREGISTERED"/>
+        <action android:name="org.unifiedpush.android.connector.REGISTRATION_FAILED"/>
+      </intent-filter>
+    </receiver>
   </application>
 </manifest>

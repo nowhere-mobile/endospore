@@ -88,6 +88,8 @@ public class ProfileRepliesCases {
             eq("tz unsaved empty olson [" + o + "]", ProfileReplies.tzToast(false, "", o),
                     "Couldn't save the time zone. Try again.");
         }
+        for (String r : oks) eq("tzApplied [" + r + "]", ProfileReplies.tzApplied(r), true);
+        for (String r : notOks) eq("tzApplied [" + r + "]", ProfileReplies.tzApplied(r), false);
         if (bad > 0) { System.out.println(bad + " of " + n + " cases failed"); System.exit(1); }
         System.out.println("ok " + n + " cases");
     }
@@ -116,14 +118,18 @@ suite() {
   [ "$n" = 1 ] || { echo "  PIN   ProfileProbe calls ProfileReplies.offline( $n times, not once"; return 1; }
   n=$(count "$probe" '.startsWith("1")')
   [ "$n" = 0 ] || { echo "  PIN   ProfileProbe reads GET-OFFLINE with startsWith(\"1\") again"; return 1; }
+  # NWP-20261225-18 (docs/product-decisions.md 2026-12-03, the toasts go): not saved is a WARNING sheet, saved but not
+  # applied a ROUTINE sheet (it takes effect at the next sign-in), applied nothing (the Time zone row shows it).
   n=$(count "$tz" 'ProfileReplies.tzToast(')
-  [ "$n" = 1 ] || { echo "  PIN   setTzAndApply calls ProfileReplies.tzToast( $n times, not once"; return 1; }
-  n=$(count "$tz" 'Toast.makeText')
-  [ "$n" = 1 ] || { echo "  PIN   setTzAndApply holds $n Toast.makeText, not one"; return 1; }
-  n=$(printf '%s' "$tz" | perl -0ne 'print((/runOnUiThread\(\(\) -> android\.widget\.Toast\.makeText\(this,\s*ProfileReplies\.tzToast\(/s) ? 1 : 0)')
-  [ "$n" = 1 ] || { echo "  PIN   setTzAndApply's Toast is not posted by runOnUiThread"; return 1; }
-  n=$(printf '%s' "$tz" | perl -0ne 'print((index($_,"SET-TZ") >= 0 && index($_,"SET-TZ") < index($_,"Toast.makeText")) ? 1 : 0)')
-  [ "$n" = 1 ] || { echo "  PIN   setTzAndApply toasts before it sends SET-TZ"; return 1; }
+  [ "$n" = 2 ] || { echo "  PIN   setTzAndApply calls ProfileReplies.tzToast( $n times, not twice"; return 1; }
+  n=$(count "$tz" 'Toast')
+  [ "$n" = 2 ] || { echo "  PIN   setTzAndApply holds a Toast besides its two ProfileReplies.tzToast( calls"; return 1; }
+  n=$(count "$tz" 'noticeSheet(')
+  [ "$n" = 2 ] || { echo "  PIN   setTzAndApply calls noticeSheet( $n times, not twice"; return 1; }
+  n=$(printf '%s' "$tz" | perl -0ne 'print((/runOnUiThread\(\(\) -> \{\s*if \(!saved\) noticeSheet\(PopupSheet\.Tone\.WARNING, ProfileReplies\.tzToast\(saved, reply, olson\)\);\s*else if \(!ProfileReplies\.tzApplied\(reply\)\) \{\s*noticeSheet\(PopupSheet\.Tone\.ROUTINE, ProfileReplies\.tzToast\(saved, reply, olson\)\);\s*\}\s*\}\);/s) ? 1 : 0)')
+  [ "$n" = 1 ] || { echo "  PIN   setTzAndApply does not post, by runOnUiThread, a WARNING sheet when not saved, a ROUTINE one when saved but not applied, and nothing when applied"; return 1; }
+  n=$(printf '%s' "$tz" | perl -0ne 'print((index($_,"SET-TZ") >= 0 && index($_,"SET-TZ") < index($_,"noticeSheet(")) ? 1 : 0)')
+  [ "$n" = 1 ] || { echo "  PIN   setTzAndApply shows a notice before it sends SET-TZ"; return 1; }
   d=$(mktemp -d -p "$W") || return 3
   mkdir -p "$d/cls"
   "$JAVAC" -J-Djava.io.tmpdir="$W" -d "$d/cls" "$rp" "$W/cases/ProfileRepliesCases.java" || return 3
@@ -162,13 +168,19 @@ mut() {
 mut "(a) sessionType ignores the GET-OFFLINE answer" rp \
   's/\n\s*if \("LOCAL"\.equals\(t\) && !"1"\.equals\(off\) && !"0"\.equals\(off\)\) return "UNKNOWN";//'
 mut "(b) tzToast treats every saved reply as applied" rp \
-  's/if \(r\.startsWith\("OK APPLIED"\) \|\| r\.startsWith\("OK AUTO"\)\)/if (true)/'
+  's/return r\.startsWith\("OK APPLIED"\) \|\| r\.startsWith\("OK AUTO"\);/return true;/'
 mut "(c) tzToast treats an empty reply as applied" rp \
-  's/if \(r\.startsWith\("OK APPLIED"\)/if (r.isEmpty() || r.startsWith("OK APPLIED")/'
+  's/return r\.startsWith\("OK APPLIED"\)/return r.isEmpty() || r.startsWith("OK APPLIED")/'
 mut "(d) ProfileProbe reads GET-OFFLINE with startsWith again" pp \
   's/ProfileReplies\.offline\(off\)/off.startsWith("1")/'
-mut "(e) setTzAndApply toasts before the reply" pa \
-  's/(final boolean saved = writeTzOverride\(olson\);\n)/$1        android.widget.Toast.makeText(this, ProfileReplies.tzToast(saved, "OK APPLIED", olson), android.widget.Toast.LENGTH_SHORT).show();\n/; s/runOnUiThread\(\(\) -> android\.widget\.Toast\.makeText\(this,\s*ProfileReplies\.tzToast\(saved, reply, olson\), android\.widget\.Toast\.LENGTH_SHORT\)\.show\(\)\);/android.util.Log.i("NowhereChooser", "settz " + reply);/'
+mut "(e) setTzAndApply shows its notice before the reply" pa \
+  's/(final boolean saved = writeTzOverride\(olson\);\n)/$1        noticeSheet(PopupSheet.Tone.ROUTINE, ProfileReplies.tzToast(saved, "OK APPLIED", olson));\n/; s/(\n *)if \(!saved\) noticeSheet\(PopupSheet\.Tone\.WARNING, ProfileReplies\.tzToast\(saved, reply, olson\)\);/$1android.util.Log.i("NowhereChooser", "settz " + reply);/'
+mut "(g) an applied zone (an echo) shown as a sheet" pa \
+  's/else if \(!ProfileReplies\.tzApplied\(reply\)\) \{/else {/'
+mut "(h) an unsaved zone (a failure) at ROUTINE tone" pa \
+  's/if \(!saved\) noticeSheet\(PopupSheet\.Tone\.WARNING, ProfileReplies\.tzToast/if (!saved) noticeSheet(PopupSheet.Tone.ROUTINE, ProfileReplies.tzToast/'
+mut "(i) setTzAndApply toasts again" pa \
+  's/if \(!saved\) noticeSheet\(PopupSheet\.Tone\.WARNING, (ProfileReplies\.tzToast\(saved, reply, olson\))\);/if (!saved) android.widget.Toast.makeText(this, $1, android.widget.Toast.LENGTH_SHORT).show();/'
 mut "(f) offline accepts 10x" rp \
   's/return "1"\.equals\(trim\(offlineReply\)\);/return trim(offlineReply).startsWith("1");/'
 

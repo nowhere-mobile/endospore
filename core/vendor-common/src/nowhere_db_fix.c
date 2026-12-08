@@ -63,6 +63,69 @@
 //       its db. Convergence slice 3, the call-log base table built at sign-in before the user is switched in
 //       (NWP-20261217-04; docs/multi-device-convergence.md section 5.3, identity in section 6.3: number, date,
 //       duration and type as stored; new and is_read are mutable state, not identity).
+//   nowhere_db_fix sms-rows <mmssms.db>
+//       Reads `sms` in _id order (every type: inbox, sent, draft, outbox ...), then `pdu` in _id order, and prints
+//       one line per row, TAB-separated:
+//         s TAB <type> TAB <address> TAB <date> TAB <date_sent> TAB <body> TAB <read> TAB <seen> TAB <locked> LF
+//         m TAB <m_id> TAB <msg_box> TAB <date> TAB <date_sent> TAB <read> TAB <seen> TAB <locked> TAB <addrs> TAB <texts> TAB <media> LF
+//       then one line `end <n>`, n the number of s and m lines printed; a reader that does not see it, or sees
+//       another count, treats the output as unread.
+//       address, body, m_id: calllog-rows' number rule (the stored bytes as lower-case hex, `x` when empty, `-` when
+//       NULL). The integers: calllog-rows' integer rule (decimal, `-` when NULL, `?` for any other storage class,
+//       never coerced). addrs: the pdu's `addr` rows (msg_id = the pdu's _id), each as the token <type>:<address>
+//       (type by the integer rule, address by the hex rule), the tokens sorted by their bytes (strcmp) whatever
+//       order the rows come in, joined by `,`; `.` when the pdu has none. texts: the `text` of the pdu's `part`
+//       rows (mid = the pdu's _id) whose ct is exactly `text/plain`, in seq then _id order, each by the hex rule,
+//       joined by `,`; `.` when none. media: the number of the pdu's `part` rows whose ct is neither `text/plain`
+//       nor `application/smil` (a NULL ct counts), in decimal; the attachment bytes are not read.
+//       Read-only (the db is opened read-only), and it prints message data only to its caller's pipe, never to a
+//       log; stderr carries the op name and SQLite's error text, never a field. roamd runs it on a COPY of
+//       mmssms.db and its -wal, as for calllog-rows: closing the last connection checkpoints a -wal into its db.
+//       Convergence slice 4, the SMS and MMS base table built at sign-in before the user is switched in
+//       (NWP-20261224-01; docs/multi-device-convergence.md section 5.3, identity in section 6.3: for an SMS type,
+//       address, date, date_sent and body; for an MMS m_id, msg_box, date, date_sent, its addr rows and its text
+//       parts; read, seen and locked are mutable state, not identity).
+//   nowhere_db_fix contacts-rows <contacts2.db>
+//       Reads `raw_contacts` in _id order and prints one line per LOCAL raw contact, six TAB-separated fields:
+//         c TAB <nid> TAB <version> TAB <deleted> TAB <rows> TAB <bytes> LF
+//       A raw contact is LOCAL when its account (raw_contacts.account_id -> accounts._id) has account_type NULL, the
+//       AOSP device account. Every other raw contact, an unknown account included, is a synced-account row
+//       (docs/multi-device-convergence.md section 8.3): it is counted and never printed.
+//       nid: data1 of the raw contact's one data row of MIME type `vnd.android.cursor.item/vnd.nowhere.id`, as
+//       calllog-rows prints its number (lower-case hex, `x` when empty, `-` when NULL); `-` also when there is no
+//       such row, `+` when there is more than one. version, deleted: as calllog-rows' integer fields.
+//       rows: the raw contact's data rows other than the private one. bytes: over those rows, the byte length of the
+//       mimetype string plus data1..data15, each as length(CAST(x AS BLOB)), NULL as 0: the size a `#rec` contact
+//       record would carry. Then one line `end <n> <synced>`, n the number of c lines printed and synced the number
+//       of non-local raw contacts; a reader that does not see it, or sees another count, treats the output as unread.
+//       Read-only, and it prints contact data only to its caller's pipe, never to a log. Its caller runs it on a COPY
+//       of contacts2.db and its -wal, as for calllog-rows. Convergence slice 5, the contacts base table: identity C1
+//       and edit signal raw_contacts.version (NWP-20261224-05; docs/multi-device-convergence.md section 8). Nothing
+//       calls it yet, and nothing in this tool mints the id or writes the provider.
+//   nowhere_db_fix calendar-rows <calendar.db>
+//       Reads the events of every LOCAL calendar (Calendars.account_type exactly `LOCAL`, byte for byte: the type
+//       CalendarContract.ACCOUNT_TYPE_LOCAL names and the chooser's own "Imported" calendar uses) in Events._id
+//       order, and prints one line per event, twenty TAB-separated fields:
+//         e TAB <uid2445> TAB <deleted> TAB <title> TAB <eventLocation> TAB <description> TAB <dtstart> TAB <dtend>
+//           TAB <duration> TAB <eventTimezone> TAB <eventEndTimezone> TAB <allDay> TAB <rrule> TAB <rdate>
+//           TAB <exrule> TAB <exdate> TAB <availability> TAB <accessLevel> TAB <reminders> TAB <attendees> LF
+//       Text columns (uid2445, title, eventLocation, description, duration, eventTimezone, eventEndTimezone, rrule,
+//       rdate, exrule, exdate) follow calllog-rows' number rule: lower-case hex, `x` when empty, `-` when NULL. The
+//       integer columns (deleted, dtstart, dtend, allDay, availability, accessLevel) follow its integer rule: decimal,
+//       `-` when NULL, `?` for any other storage class.
+//       reminders: the event's Reminders rows as `<minutes>:<method>` (the integer rule), sorted by bytes (strcmp)
+//       and joined by `,`; `.` when there are none.
+//       attendees: the event's Attendees rows as
+//       `<attendeeEmail>:<attendeeName>:<attendeeRelationship>:<attendeeType>:<attendeeStatus>` (email and name by
+//       the hex rule, the other three by the integer rule), sorted by bytes and joined by `,`; `.` when none.
+//       Then one line `end <n> <synced>`: n the number of event lines printed, synced the number of events of every
+//       other calendar. Those are synced-account rows (section 8.3): counted, never printed. A reader that does not
+//       see the `end` line treats the output as unread.
+//       Read-only, and it prints calendar data only to its caller's pipe, never to a log. The caller runs it on a
+//       COPY of calendar.db and its -wal, as for calllog-rows: closing the last connection checkpoints a -wal into
+//       its db. Convergence slice 5, the calendar's base table (NWP-20261224-06; docs/multi-device-convergence.md
+//       section 8: the event's identity is UID_2445, section 8.1; its digest covers these columns, reminders and
+//       attendees, section 8.2). A later digest input is a new digest version, not a silent change.
 //
 // Exit codes are DISTINCT so the callers can log a truthful reason (the whole lesson of the sqlite3 era was
 // silent failure):
@@ -70,9 +133,11 @@
 //   2  bad usage / invalid argument
 //   3  cannot open the database
 //   6  a database error while writing (telscrub: the VACUUM or the closing WAL checkpoint failed), or while
-//      reading (accounts-count / accounts-google / calllog-ended-after / calllog-rows: the table cannot be read;
-//      calllog-rows then prints nothing on stdout when the statement cannot be prepared, and no `end` line when a
-//      step fails after some rows were printed)
+//      reading (accounts-count / accounts-google / calllog-ended-after / calllog-rows / sms-rows / contacts-rows /
+//      calendar-rows: the table cannot be read; calllog-rows, sms-rows, contacts-rows and calendar-rows then print
+//      nothing on stdout when a statement cannot be prepared, and no `end` line when a step fails after some rows
+//      were printed). calendar-rows also exits 6 when
+//      it cannot allocate memory for an event's reminders or attendees, with no `end` line.
 //
 // media-remap and media-insert, which wrote MediaProvider's database, are deleted (NWP-20261208-07;
 // docs/product-decisions.md, 2026-11-10): nothing in a sign-in writes that database. Either name now exits 2.
@@ -167,6 +232,256 @@ static void put_int_field(sqlite3_stmt *st, int col) {
     case SQLITE_NULL: fputs("-", stdout); break;
     default: fputs("?", stdout); break; /* not an integer */
     }
+}
+
+// sms-rows' token text by put_hex_field's rule (`-` NULL, `x` zero bytes, else lower-case hex), in a malloc'd string
+// after the prefix <pre>; NULL when the allocation fails. The type is read before the bytes, as in put_hex_field.
+static char *hex_token(sqlite3_stmt *st, int col, const char *pre) {
+    int null = sqlite3_column_type(st, col) == SQLITE_NULL;
+    const unsigned char *b = null ? NULL : sqlite3_column_blob(st, col);
+    size_t n = null ? 0 : (size_t)sqlite3_column_bytes(st, col);
+    size_t lp = strlen(pre);
+    char *t = malloc(lp + (b && n > 0 ? 2 * n : 1) + 1);
+    if (!t) return NULL;
+    memcpy(t, pre, lp);
+    char *p = t + lp;
+    if (null) {
+        *p++ = '-';
+    } else if (!b || n == 0) {
+        *p++ = 'x';
+    } else {
+        static const char hx[] = "0123456789abcdef";
+        for (size_t i = 0; i < n; i++) {
+            *p++ = hx[b[i] >> 4];
+            *p++ = hx[b[i] & 15];
+        }
+    }
+    *p = '\0';
+    return t;
+}
+
+// sms-rows' addr token: <type>:<address>, the type by put_int_field's rule and the address by put_hex_field's.
+static char *addr_token(sqlite3_stmt *st) {
+    char ty[32];
+    switch (sqlite3_column_type(st, 0)) {
+    case SQLITE_INTEGER: snprintf(ty, sizeof(ty), "%lld:", (long long)sqlite3_column_int64(st, 0)); break;
+    case SQLITE_NULL: snprintf(ty, sizeof(ty), "-:"); break;
+    default: snprintf(ty, sizeof(ty), "?:"); break; /* addr type not an integer */
+    }
+    return hex_token(st, 1, ty);
+}
+
+// A growable list of malloc'd tokens (one pdu's addrs or texts).
+struct toks {
+    char **v;
+    size_t n, cap;
+};
+
+static int toks_add(struct toks *l, char *t) {
+    if (!t) return -1;
+    if (l->n == l->cap) {
+        size_t cap = l->cap ? l->cap * 2 : 8;
+        char **v = realloc(l->v, cap * sizeof(*v));
+        if (!v) {
+            free(t);
+            return -1;
+        }
+        l->v = v;
+        l->cap = cap;
+    }
+    l->v[l->n++] = t;
+    return 0;
+}
+
+static void toks_clear(struct toks *l) {
+    for (size_t i = 0; i < l->n; i++) free(l->v[i]);
+    l->n = 0;
+}
+
+static int tok_cmp(const void *a, const void *b) {
+    return strcmp(*(char *const *)a, *(char *const *)b);
+}
+
+// sms-rows: one pdu's addr tokens (sorted by their bytes), its text/plain parts (seq, _id order) and its media part
+// count, each child statement reset and bound to the pdu's _id. 0 when every step reached SQLITE_DONE; otherwise
+// -1 with SQLite's message (or "out of memory") in err, taken before anything else can replace it.
+static int pdu_children(sqlite3 *db, sqlite3_stmt *ad, sqlite3_stmt *tx, sqlite3_stmt *md, sqlite3_int64 id,
+                        struct toks *addrs, struct toks *texts, long long *media, char *err, size_t errn) {
+    int rc;
+    toks_clear(addrs);
+    toks_clear(texts);
+    if (sqlite3_reset(ad) != SQLITE_OK || sqlite3_bind_int64(ad, 1, id) != SQLITE_OK ||
+        sqlite3_reset(tx) != SQLITE_OK || sqlite3_bind_int64(tx, 1, id) != SQLITE_OK ||
+        sqlite3_reset(md) != SQLITE_OK || sqlite3_bind_int64(md, 1, id) != SQLITE_OK)
+        goto sqlerr;
+    while ((rc = sqlite3_step(ad)) == SQLITE_ROW)
+        if (toks_add(addrs, addr_token(ad)) != 0) goto oom;
+    if (rc != SQLITE_DONE) goto sqlerr;
+    if (addrs->n > 1) qsort(addrs->v, addrs->n, sizeof(*addrs->v), tok_cmp); /* sms-rows addr sort */
+    while ((rc = sqlite3_step(tx)) == SQLITE_ROW)
+        if (toks_add(texts, hex_token(tx, 0, "")) != 0) goto oom;
+    if (rc != SQLITE_DONE) goto sqlerr;
+    if (sqlite3_step(md) != SQLITE_ROW) goto sqlerr;
+    *media = sqlite3_column_int64(md, 0);
+    if (sqlite3_step(md) != SQLITE_DONE) goto sqlerr;
+    return 0;
+sqlerr:
+    snprintf(err, errn, "%s", sqlite3_errmsg(db));
+    return -1;
+oom:
+    snprintf(err, errn, "out of memory");
+    return -1;
+}
+
+// Prints the tokens joined by `,`, or `.` when there are none.
+static void toks_put(const struct toks *l) {
+    if (l->n == 0) {
+        fputs(".", stdout);
+        return;
+    }
+    for (size_t i = 0; i < l->n; i++) {
+        if (i) fputc(',', stdout);
+        fputs(l->v[i], stdout);
+    }
+}
+
+// calendar-rows' child lists (NWP-20261224-06): each reminder or attendee is encoded into a growing buffer by the
+// same rules as put_hex_field and put_int_field, so no field is cut, whatever its length.
+struct sbuf {
+    char *p;
+    size_t n, cap;
+    int bad; /* an allocation failed: the buffer is unusable */
+};
+
+static void sb_put(struct sbuf *b, const char *s, size_t k) {
+    if (b->bad) return;
+    if (k > SIZE_MAX - b->n - 1) {
+        b->bad = 1;
+        return;
+    }
+    size_t need = b->n + k + 1;
+    if (need > b->cap) {
+        size_t nc = b->cap ? b->cap : 64;
+        while (nc < need) nc = (nc > SIZE_MAX / 2) ? need : nc * 2;
+        char *q = realloc(b->p, nc);
+        if (!q) {
+            b->bad = 1;
+            return;
+        }
+        b->p = q;
+        b->cap = nc;
+    }
+    memcpy(b->p + b->n, s, k);
+    b->n += k;
+    b->p[b->n] = '\0';
+}
+
+// put_hex_field's rule, into a buffer.
+static void sb_hex(struct sbuf *b, sqlite3_stmt *st, int col) {
+    static const char hx[] = "0123456789abcdef";
+    if (sqlite3_column_type(st, col) == SQLITE_NULL) {
+        sb_put(b, "-", 1);
+        return;
+    }
+    const unsigned char *v = sqlite3_column_blob(st, col);
+    int n = sqlite3_column_bytes(st, col);
+    if (!v || n <= 0) {
+        sb_put(b, "x", 1);
+        return;
+    }
+    for (int i = 0; i < n; i++) {
+        char two[2] = {hx[v[i] >> 4], hx[v[i] & 15]};
+        sb_put(b, two, 2);
+    }
+}
+
+// put_int_field's rule, into a buffer.
+static void sb_int(struct sbuf *b, sqlite3_stmt *st, int col) {
+    char num[32];
+    switch (sqlite3_column_type(st, col)) {
+    case SQLITE_INTEGER:
+        snprintf(num, sizeof(num), "%lld", (long long)sqlite3_column_int64(st, col));
+        sb_put(b, num, strlen(num));
+        break;
+    case SQLITE_NULL: sb_put(b, "-", 1); break;
+    default: sb_put(b, "?", 1); break;
+    }
+}
+
+struct slist {
+    char **v;
+    size_t n, cap;
+};
+
+static void slist_clear(struct slist *l) {
+    for (size_t i = 0; i < l->n; i++) free(l->v[i]);
+    l->n = 0;
+}
+
+static int slist_push(struct slist *l, char *s) {
+    if (l->n == l->cap) {
+        size_t nc = l->cap ? l->cap * 2 : 8;
+        if (nc > SIZE_MAX / sizeof(*l->v)) return -1;
+        char **q = realloc(l->v, nc * sizeof(*l->v));
+        if (!q) return -1;
+        l->v = q;
+        l->cap = nc;
+    }
+    l->v[l->n++] = s;
+    return 0;
+}
+
+// Whole encoded entries compared by bytes: the order every phone computes alike.
+static int cmp_bytes(const void *a, const void *b) {
+    return strcmp(*(char *const *)a, *(char *const *)b);
+}
+
+// One event's reminders or attendees: st bound to the event id, every row encoded as its ncol columns joined by `:`,
+// the first nhex by the hex rule and the rest by the integer rule. 0, or -1 after one stderr line. st is reset on
+// every return, so the next event can bind it again.
+static int cal_list(sqlite3 *db, sqlite3_stmt *st, sqlite3_int64 id, int ncol, int nhex, struct slist *out) {
+    slist_clear(out);
+    if (sqlite3_bind_int64(st, 1, id) != SQLITE_OK) {
+        fprintf(stderr, "calendar-rows: %s\n", sqlite3_errmsg(db));
+        sqlite3_reset(st);
+        return -1;
+    }
+    int rc;
+    while ((rc = sqlite3_step(st)) == SQLITE_ROW) {
+        struct sbuf e = {0};
+        for (int c = 0; c < ncol; c++) {
+            if (c) sb_put(&e, ":", 1);
+            if (c < nhex)
+                sb_hex(&e, st, c);
+            else
+                sb_int(&e, st, c);
+        }
+        if (e.bad || !e.p || slist_push(out, e.p) != 0) {
+            free(e.p);
+            fprintf(stderr, "calendar-rows: out of memory\n");
+            sqlite3_reset(st);
+            return -1;
+        }
+    }
+    if (rc != SQLITE_DONE) {
+        fprintf(stderr, "calendar-rows: %s\n", sqlite3_errmsg(db));
+        sqlite3_reset(st);
+        return -1;
+    }
+    sqlite3_reset(st);
+    return 0;
+}
+
+// The list as printed: the entries joined by `,`, or `.` when there are none. 0, or -1 when memory runs out.
+static int cal_join(const struct slist *l, struct sbuf *b) {
+    b->n = 0;
+    if (b->p) b->p[0] = '\0';
+    if (l->n == 0) sb_put(b, ".", 1);
+    for (size_t i = 0; i < l->n; i++) {
+        if (i) sb_put(b, ",", 1);
+        sb_put(b, l->v[i], strlen(l->v[i]));
+    }
+    return b->bad ? -1 : 0;
 }
 
 int main(int argc, char **argv) {
@@ -374,6 +689,291 @@ int main(int argc, char **argv) {
         return 0;
     }
 
+    /* sms-rows <mmssms.db> (NWP-20261224-01; docs/multi-device-convergence.md section 5.3): the SMS and MMS rows'
+     * identity fields (section 6.3) and their read state (read, seen, locked), with an MMS's addr rows, its text
+     * parts and a media part count, for convergence slice 4's base table. The format is the header's; CV4d's roamd
+     * helper pipes it and CV4b's agent parses it.
+     * Read-only: the db is opened SQLITE_OPEN_READONLY, five fixed SELECTs, nothing from the caller but the path. It
+     * prints message data only to its caller's pipe; the caller must never log it. stderr carries `sms-rows: ` and
+     * SQLite's own error text, never the path or a field. Run on a COPY of mmssms.db and its -wal, never on the live
+     * file.
+     *
+     * Every statement is prepared before anything is printed, so a missing table or column prints nothing on
+     * stdout. A pdu's addr rows and text parts are read whole before its line is printed. `end <n>` follows only
+     * SQLITE_DONE of every step: a step error after some rows leaves no `end`, and the reader treats the output as
+     * unread. Either error is one stderr line naming the op, ending in a newline, and exit 6. */
+    if (strcmp(op, "sms-rows") == 0) {
+        if (argc != 3) goto usage;
+        if (sqlite3_open_v2(argv[2], &db, SQLITE_OPEN_READONLY, NULL) != SQLITE_OK) {
+            fprintf(stderr, "sms-rows: %s\n", db ? sqlite3_errmsg(db) : "cannot open the database"); /* sms-rows open */
+            sqlite3_close(db);
+            return 3;
+        }
+        sqlite3_exec(db, "PRAGMA busy_timeout=4000;", NULL, NULL, NULL);
+        static const char *const sql[5] = {
+            "SELECT type, address, date, date_sent, body, read, seen, locked FROM sms ORDER BY _id;",
+            "SELECT _id, m_id, msg_box, date, date_sent, read, seen, locked FROM pdu ORDER BY _id;",
+            "SELECT type, address FROM addr WHERE msg_id = ?1;",
+            "SELECT text FROM part WHERE mid = ?1 AND ct = 'text/plain' ORDER BY seq, _id;",
+            "SELECT COUNT(*) FROM part WHERE mid = ?1 AND (ct IS NULL OR ct NOT IN ('text/plain', 'application/smil'));",
+        };
+        sqlite3_stmt *st[5] = {NULL, NULL, NULL, NULL, NULL};
+        char err[512] = "";
+        int ret = 0;
+        for (int i = 0; i < 5; i++)
+            if (sqlite3_prepare_v2(db, sql[i], -1, &st[i], NULL) != SQLITE_OK) {
+                snprintf(err, sizeof(err), "%s", sqlite3_errmsg(db)); /* sms-rows prepare */
+                ret = 6;
+                break;
+            }
+        sqlite3_stmt *s = st[0], *p = st[1], *ad = st[2], *tx = st[3], *md = st[4];
+        struct toks addrs = {NULL, 0, 0}, texts = {NULL, 0, 0};
+        unsigned long long rows = 0;
+        int rc = SQLITE_DONE;
+        if (ret == 0) {
+            while ((rc = sqlite3_step(s)) == SQLITE_ROW) {
+                fputs("s\t", stdout);
+                put_int_field(s, 0);
+                fputc('\t', stdout);
+                put_hex_field(s, 1); /* sms address */
+                for (int c = 2; c < 4; c++) {
+                    fputc('\t', stdout);
+                    put_int_field(s, c);
+                }
+                fputc('\t', stdout);
+                put_hex_field(s, 4); /* sms body */
+                for (int c = 5; c < 8; c++) {
+                    fputc('\t', stdout);
+                    put_int_field(s, c);
+                }
+                fputc('\n', stdout);
+                rows++;
+            }
+            if (rc != SQLITE_DONE) {
+                snprintf(err, sizeof(err), "%s", sqlite3_errmsg(db));
+                ret = 6;
+            }
+        }
+        if (ret == 0) {
+            while ((rc = sqlite3_step(p)) == SQLITE_ROW) {
+                long long media = 0;
+                if (pdu_children(db, ad, tx, md, sqlite3_column_int64(p, 0), &addrs, &texts, &media, err,
+                                 sizeof(err)) != 0) {
+                    ret = 6;
+                    break;
+                }
+                fputs("m\t", stdout);
+                put_hex_field(p, 1); /* pdu m_id */
+                for (int c = 2; c < 8; c++) {
+                    fputc('\t', stdout);
+                    put_int_field(p, c);
+                }
+                fputc('\t', stdout);
+                toks_put(&addrs);
+                fputc('\t', stdout);
+                toks_put(&texts);
+                printf("\t%lld\n", media);
+                rows++;
+            }
+            if (ret == 0 && rc != SQLITE_DONE) {
+                snprintf(err, sizeof(err), "%s", sqlite3_errmsg(db));
+                ret = 6;
+            }
+        }
+        if (ret != 0) {
+            fflush(stdout);
+            fprintf(stderr, "sms-rows: %s\n", err); /* sms-rows error */
+        } else {
+            printf("end %llu\n", rows); /* sms-rows end */
+        }
+        toks_clear(&addrs);
+        toks_clear(&texts);
+        free(addrs.v);
+        free(texts.v);
+        for (int i = 0; i < 5; i++) sqlite3_finalize(st[i]);
+        sqlite3_close(db);
+        return ret;
+    }
+
+    /* contacts-rows <contacts2.db> (NWP-20261224-05; docs/multi-device-convergence.md section 8): each LOCAL raw
+     * contact's Nowhere id (section 8.1, C1: data1 of a data row of the private MIME type), its version (section 8.2,
+     * the edit signal), its deleted flag and its size, for convergence slice 5's base table. The format is the
+     * header's. Synced-account raw contacts (section 8.3) are counted and never printed. Read-only: fixed SELECTs,
+     * nothing from the caller but the path. It prints contact data only to its caller's pipe; the caller must never
+     * log it. Run on a COPY of contacts2.db and its -wal, never on the live file.
+     *
+     * Both statements are prepared before anything is printed, so a missing table or column prints nothing on
+     * stdout, and the synced count is read before the first c line. Both run in one read transaction, so they see
+     * one snapshot. `end` follows only SQLITE_DONE: a step error after some rows leaves no `end`. Either error is one
+     * stderr line naming the op, ending in a newline. */
+    if (strcmp(op, "contacts-rows") == 0) {
+        if (argc != 3) goto usage;
+        if (open_db(argv[2], &db) != 0) return 3;
+#define NW_ID_MIME "'vnd.android.cursor.item/vnd.nowhere.id'"
+#define NW_LOCAL "EXISTS (SELECT 1 FROM accounts a WHERE a._id = r.account_id AND a.account_type IS NULL)"
+#define NW_IS_ID "d.mimetype_id IN (SELECT m._id FROM mimetypes m WHERE m.mimetype = " NW_ID_MIME ")"
+        static const char *const local_sql =
+            "SELECT (SELECT COUNT(*) FROM data d WHERE d.raw_contact_id = r._id AND " NW_IS_ID "), "
+            "(SELECT d.data1 FROM data d WHERE d.raw_contact_id = r._id AND " NW_IS_ID " LIMIT 1), "
+            "r.version, r.deleted, "
+            "(SELECT COUNT(*) FROM data d WHERE d.raw_contact_id = r._id AND NOT " NW_IS_ID "), "
+            "(SELECT COALESCE(SUM(COALESCE(length(CAST(m.mimetype AS BLOB)), 0)"
+            " + COALESCE(length(CAST(d.data1 AS BLOB)), 0) + COALESCE(length(CAST(d.data2 AS BLOB)), 0)"
+            " + COALESCE(length(CAST(d.data3 AS BLOB)), 0) + COALESCE(length(CAST(d.data4 AS BLOB)), 0)"
+            " + COALESCE(length(CAST(d.data5 AS BLOB)), 0) + COALESCE(length(CAST(d.data6 AS BLOB)), 0)"
+            " + COALESCE(length(CAST(d.data7 AS BLOB)), 0) + COALESCE(length(CAST(d.data8 AS BLOB)), 0)"
+            " + COALESCE(length(CAST(d.data9 AS BLOB)), 0) + COALESCE(length(CAST(d.data10 AS BLOB)), 0)"
+            " + COALESCE(length(CAST(d.data11 AS BLOB)), 0) + COALESCE(length(CAST(d.data12 AS BLOB)), 0)"
+            " + COALESCE(length(CAST(d.data13 AS BLOB)), 0) + COALESCE(length(CAST(d.data14 AS BLOB)), 0)"
+            " + COALESCE(length(CAST(d.data15 AS BLOB)), 0)), 0)"
+            " FROM data d LEFT JOIN mimetypes m ON m._id = d.mimetype_id"
+            " WHERE d.raw_contact_id = r._id AND NOT " NW_IS_ID ") "
+            "FROM raw_contacts r WHERE " NW_LOCAL " ORDER BY r._id;";
+        static const char *const synced_sql = "SELECT COUNT(*) FROM raw_contacts r WHERE NOT " NW_LOCAL ";";
+#undef NW_ID_MIME
+#undef NW_LOCAL
+#undef NW_IS_ID
+        sqlite3_stmt *st = NULL, *sy = NULL;
+        if (sqlite3_exec(db, "BEGIN;", NULL, NULL, NULL) != SQLITE_OK ||
+            sqlite3_prepare_v2(db, local_sql, -1, &st, NULL) != SQLITE_OK ||
+            sqlite3_prepare_v2(db, synced_sql, -1, &sy, NULL) != SQLITE_OK) {
+            fprintf(stderr, "contacts-rows: %s\n", sqlite3_errmsg(db)); /* contacts-rows prepare */
+            sqlite3_finalize(st);
+            sqlite3_finalize(sy);
+            sqlite3_close(db);
+            return 6;
+        }
+        long long synced = 0;
+        int rc = sqlite3_step(sy);
+        if (rc == SQLITE_ROW) {
+            synced = sqlite3_column_int64(sy, 0);
+            rc = sqlite3_step(sy);
+        }
+        if (rc != SQLITE_DONE) {
+            fprintf(stderr, "contacts-rows: %s\n", sqlite3_errmsg(db));
+            sqlite3_finalize(st);
+            sqlite3_finalize(sy);
+            sqlite3_close(db);
+            return 6;
+        }
+        unsigned long long rows = 0;
+        while ((rc = sqlite3_step(st)) == SQLITE_ROW) {
+            fputs("c\t", stdout);
+            long long ids = sqlite3_column_int64(st, 0);
+            if (ids == 1)
+                put_hex_field(st, 1);
+            else
+                fputs(ids == 0 ? "-" : "+", stdout); /* no id row, or more than one */
+            for (int c = 2; c < 6; c++) {
+                fputc('\t', stdout);
+                put_int_field(st, c);
+            }
+            fputc('\n', stdout);
+            rows++;
+        }
+        if (rc != SQLITE_DONE) {
+            fprintf(stderr, "contacts-rows: %s\n", sqlite3_errmsg(db));
+            sqlite3_finalize(st);
+            sqlite3_finalize(sy);
+            sqlite3_close(db);
+            return 6;
+        }
+        printf("end %llu %lld\n", rows, synced);
+        sqlite3_finalize(st);
+        sqlite3_finalize(sy);
+        sqlite3_exec(db, "COMMIT;", NULL, NULL, NULL);
+        sqlite3_close(db);
+        return 0;
+    }
+
+    /* calendar-rows <calendar.db> (NWP-20261224-06; docs/multi-device-convergence.md section 8): every event of a
+     * LOCAL calendar with its UID_2445 and the columns, reminders and attendees its base digest covers (section 8.2),
+     * for convergence slice 5's base table. Events of every other calendar are synced-account rows (section 8.3):
+     * counted, never printed. The format is the header's. Read-only: fixed SELECTs, nothing from the caller but the
+     * path. It prints calendar data only to its caller's pipe; the caller must never log it. Run on a COPY of
+     * calendar.db and its -wal, never on the live file.
+     *
+     * All four statements are prepared before anything is printed, so a missing table or column prints nothing on
+     * stdout. `end` follows only when every statement finished: a step error after some events leaves no `end`, and
+     * the reader treats the output as unread. Each error is one stderr line naming the op, ending in a newline.
+     * `COLLATE BINARY` keeps `LOCAL` exact even if a schema declares the column NOCASE; the synced count is every
+     * event the local predicate does not hold for, an event with no Calendars row or a NULL account_type included. */
+    if (strcmp(op, "calendar-rows") == 0) {
+        if (argc != 3) goto usage;
+        if (open_db(argv[2], &db) != 0) return 3;
+#define CAL_LOCAL "c.account_type = 'LOCAL' COLLATE BINARY"
+        /* The kind of each printed event column, 1..17: h by the hex rule, i by the integer rule. */
+        static const char cal_kind[] = "-hihhhiihhhihhhhii";
+        sqlite3_stmt *ev = NULL, *rem = NULL, *att = NULL, *syn = NULL;
+        struct slist rl = {0}, al = {0};
+        struct sbuf rs = {0}, as = {0};
+        unsigned long long rows = 0;
+        int ret = 6, rc;
+        if (sqlite3_prepare_v2(db,
+                               "SELECT e._id, e.uid2445, e.deleted, e.title, e.eventLocation, e.description, "
+                               "e.dtstart, e.dtend, e.duration, e.eventTimezone, e.eventEndTimezone, e.allDay, "
+                               "e.rrule, e.rdate, e.exrule, e.exdate, e.availability, e.accessLevel FROM Events e "
+                               "JOIN Calendars c ON c._id = e.calendar_id WHERE " CAL_LOCAL " ORDER BY e._id;",
+                               -1, &ev, NULL) != SQLITE_OK ||
+            sqlite3_prepare_v2(db, "SELECT minutes, method FROM Reminders WHERE event_id = ?1;", -1, &rem, NULL) !=
+                SQLITE_OK ||
+            sqlite3_prepare_v2(db,
+                               "SELECT attendeeEmail, attendeeName, attendeeRelationship, attendeeType, attendeeStatus "
+                               "FROM Attendees WHERE event_id = ?1;",
+                               -1, &att, NULL) != SQLITE_OK ||
+            sqlite3_prepare_v2(db,
+                               "SELECT COUNT(*) FROM Events e LEFT JOIN Calendars c ON c._id = e.calendar_id WHERE "
+                               "NOT coalesce(" CAL_LOCAL ", 0);",
+                               -1, &syn, NULL) != SQLITE_OK) {
+            fprintf(stderr, "calendar-rows: %s\n", sqlite3_errmsg(db)); /* calendar-rows prepare */
+            goto cal_done;
+        }
+#undef CAL_LOCAL
+        while ((rc = sqlite3_step(ev)) == SQLITE_ROW) {
+            sqlite3_int64 id = sqlite3_column_int64(ev, 0);
+            if (cal_list(db, rem, id, 2, 0, &rl) != 0 || cal_list(db, att, id, 5, 2, &al) != 0) goto cal_done;
+            if (rl.n > 1) qsort(rl.v, rl.n, sizeof(*rl.v), cmp_bytes); /* reminders by bytes */
+            if (al.n > 1) qsort(al.v, al.n, sizeof(*al.v), cmp_bytes); /* attendees by bytes */
+            if (cal_join(&rl, &rs) != 0 || cal_join(&al, &as) != 0) {
+                fprintf(stderr, "calendar-rows: out of memory\n");
+                goto cal_done;
+            }
+            fputc('e', stdout);
+            for (int c = 1; c <= 17; c++) {
+                fputc('\t', stdout);
+                if (cal_kind[c] == 'i')
+                    put_int_field(ev, c);
+                else
+                    put_hex_field(ev, c);
+            }
+            printf("\t%s\t%s\n", rs.p, as.p);
+            rows++;
+        }
+        if (rc != SQLITE_DONE) {
+            fprintf(stderr, "calendar-rows: %s\n", sqlite3_errmsg(db)); /* calendar-rows events step */
+            goto cal_done;
+        }
+        if (sqlite3_step(syn) != SQLITE_ROW) {
+            fprintf(stderr, "calendar-rows: %s\n", sqlite3_errmsg(db));
+            goto cal_done;
+        }
+        printf("end %llu %lld\n", rows, (long long)sqlite3_column_int64(syn, 0));
+        ret = 0;
+    cal_done:
+        slist_clear(&rl);
+        slist_clear(&al);
+        free(rl.v);
+        free(al.v);
+        free(rs.p);
+        free(as.p);
+        sqlite3_finalize(ev);
+        sqlite3_finalize(rem);
+        sqlite3_finalize(att);
+        sqlite3_finalize(syn);
+        sqlite3_close(db);
+        return ret;
+    }
+
     if (strcmp(op, "telscrub") == 0) {
         if (argc < 4) goto usage;
         for (int i = 3; i < argc; i++)
@@ -417,6 +1017,9 @@ usage:
             "       nowhere_db_fix accounts-count <accounts_ce.db>\n"
             "       nowhere_db_fix accounts-google <accounts_ce.db>\n"
             "       nowhere_db_fix calllog-ended-after <calllog.db> <ms>\n"
-            "       nowhere_db_fix calllog-rows <calllog.db>\n");
+            "       nowhere_db_fix calllog-rows <calllog.db>\n"
+            "       nowhere_db_fix sms-rows <mmssms.db>\n"
+            "       nowhere_db_fix contacts-rows <contacts2.db>\n"
+            "       nowhere_db_fix calendar-rows <calendar.db>\n");
     return 2;
 }

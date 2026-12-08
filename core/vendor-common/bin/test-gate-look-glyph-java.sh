@@ -19,7 +19,8 @@
 # NWP-20261124-15 (docs/product-decisions.md, 2026-11-02, "twenty-four answers ...", #11): the owner can make the look
 # owner-only. The cases add shown() and the exact text of GateLookGlyph.OWNER_ONLY_KEY. G7 pins onCreate: it reads the
 # key once before the glyph is created and sets the glyph GONE from GateLookGlyph.shown(...) before it is added (the
-# view still exists, so lockGateForm dims it). G8 pins toggleGateLook: its second statement, right after the guard,
+# view still exists, so lockGateForm dims it). NWP-20261224-07: the glyph sits in the gate's shade, in a cell with its
+# label; the cell is GONE from the same test, and G1 pins the cell first in the shade's row. G8 pins toggleGateLook: its second statement, right after the guard,
 # returns when the key is true, before the first read and the first write.
 #
 # ⚠ IT FAILS WHEN THERE IS NO JAVAC, IT NEVER SKIPS. javac comes from PATH, else from the build host's JDK below.
@@ -103,7 +104,10 @@ nth() {
 FORBIDDEN='0[xX][0-9A-Fa-f]{8}|parseColor\(|Color\.(BLACK|WHITE|GRAY|DKGRAY|LTGRAY|RED|GREEN|BLUE|YELLOW|CYAN|MAGENTA)\b|Color\.(argb|rgb)\('
 GLYPH_NEW='lookGlyph = new LookGlyphView(this, pal.glyph, getResources().getDisplayMetrics().density, GateLookGlyph.sun(GatePalette.active()));'
 GLYPH_DESC='lookGlyph.setContentDescription(GateLookGlyph.description(GatePalette.active()));'
-GLYPH_CLICK='lookGlyph.setOnClickListener(v -> toggleGateLook());'
+GLYPH_CLICK='lookGlyph.setOnClickListener(v -> { closeGateShade(); toggleGateLook(); });'
+# NWP-20261224-07: the glyph's cell in the gate's shade, its label the glyph's own words; the cell GONE with the glyph.
+LOOK_CELL='LinearLayout lookCell = shadeCell(lookGlyph, GateLookGlyph.description(GatePalette.active()), pal);'
+CELL_GONE='if (!GateLookGlyph.shown(lookOwnerOnly)) lookCell.setVisibility(View.GONE);'
 GUARD='if (loginInProgress || resumeBusy || signingOut || switchingIn || coverShown || nfcLoginInFlight) return;'
 READ='String stored = getSharedPreferences("nowhere_gate", MODE_PRIVATE).getString(GatePalette.KEY, null);'
 WRITE='boolean ok = getSharedPreferences("nowhere_gate", MODE_PRIVATE).edit().putString(GatePalette.KEY, GateLookGlyph.next(stored)).commit();'
@@ -125,34 +129,41 @@ cases() {
 # suite <ChooserActivity.java> <GateLookGlyph.java> <threat-model.md>
 # -> 0 pass, 1 a case or a pin failed, 2 a source is missing, 3 the class did not compile. Only 1 convicts a mutant.
 suite() {
-  local f="$1" gly="$2" tm="$3" rc x b all ln la lb lt ls lr lw lread lfail lif lclose n lo lg lgone lref fails=0
+  local f="$1" gly="$2" tm="$3" rc x b all ln la lb lc lcg lt ls lr lw lread lfail lif lclose n lo lg lgone lref fails=0
   for x in "$f" "$tm" "$PAL" "$CASES"; do [ -f "$x" ] || { echo "  missing $x" >&2; return 2; }; done
   cases "$gly"; rc=$?
   case "$rc" in 0) ;; 1) fails=1 ;; 3) echo "  the class or the cases did not compile" >&2; return 3 ;; *) return 2 ;; esac
   all=$(nocomment "$(cat "$f")")
 
-  # G1 onCreate: the glyph, its sun flag, description and click, added to the top bar (topBar, NWP-20261211-10) once, before the help "?".
+  # G1 onCreate: the glyph, its sun flag, description and click (closing the gate's shade first), put in its labelled
+  # cell once, and that cell added to the gate shade's row (NWP-20261224-07; it was the top bar, NWP-20261211-10) first,
+  # before the shield, the help "?" and the sliders.
   b=$(nocomment "$(body "$f" 'protected void onCreate(Bundle b) {')")
   if [ -z "$b" ]; then echo "--- FAIL G1: no onCreate(Bundle) in $f" >&2; fails=1
   else
-    for x in "$GLYPH_NEW" "$GLYPH_DESC" "$GLYPH_CLICK"; do one "$b" "$x" G1 >/dev/null || fails=1; done
-    if la=$(one "$b" 'topBar.addView(lookGlyph, ' G1) && lb=$(one "$b" 'topBar.addView(helpIcon, ' G1); then
-      [ "$la" -lt "$lb" ] || { echo "--- FAIL G1: the sun/moon at $la is not added before the help \"?\" at $lb" >&2; fails=1; }
+    for x in "$GLYPH_NEW" "$GLYPH_DESC" "$GLYPH_CLICK" "$LOOK_CELL"; do one "$b" "$x" G1 >/dev/null || fails=1; done
+    if la=$(one "$b" 'shadeRow.addView(lookCell, ' G1) && lb=$(one "$b" 'shadeRow.addView(shadeCell(ownerGlyph, ' G1) \
+       && lc=$(one "$b" 'shadeRow.addView(shadeCell(gear, ' G1); then
+      [ "$la" -lt "$lb" ] && [ "$la" -lt "$lc" ] || {
+        echo "--- FAIL G1: the sun/moon's cell at $la is not added before the shield at $lb and the sliders at $lc" >&2; fails=1; }
     else fails=1
     fi
   fi
-  one "$all" 'addView(lookGlyph' G1 >/dev/null || fails=1
+  one "$all" 'shadeCell(lookGlyph' G1 >/dev/null || fails=1
+  n=$(printf '%s\n' "$all" | grep -c 'addView(lookGlyph'); n=${n:-0}
+  [ "$n" = 0 ] || { echo "--- FAIL G1: $n line(s) add lookGlyph outside its shade cell" >&2; fails=1; }
 
   # G7 onCreate: the owner-only key read once, then the glyph created, then GONE from GateLookGlyph.shown(...), then
-  # added; nothing else sets the glyph's visibility.
+  # its shade cell (with its label) GONE from the same test, then the cell added; nothing else sets either's visibility.
   b=$(nocomment "$(body "$f" 'protected void onCreate(Bundle b) {')")
   if lo=$(one "$b" "$OWNER_READ" G7) && lg=$(one "$b" "$GLYPH_NEW" G7) && lgone=$(one "$b" "$OWNER_GONE" G7) \
-     && la=$(one "$b" 'topBar.addView(lookGlyph, ' G7); then
-    [ "$lo" -lt "$lg" ] && [ "$lg" -lt "$lgone" ] && [ "$lgone" -lt "$la" ] || {
-      echo "--- FAIL G7: key read at $lo, glyph created at $lg, GONE at $lgone, added at $la: want that order" >&2; fails=1; }
+     && lcg=$(one "$b" "$CELL_GONE" G7) && la=$(one "$b" 'shadeRow.addView(lookCell, ' G7); then
+    [ "$lo" -lt "$lg" ] && [ "$lg" -lt "$lgone" ] && [ "$lgone" -lt "$lcg" ] && [ "$lcg" -lt "$la" ] || {
+      echo "--- FAIL G7: key read at $lo, glyph created at $lg, GONE at $lgone, cell GONE at $lcg, added at $la: want that order" >&2; fails=1; }
   else fails=1
   fi
   one "$all" 'lookGlyph.setVisibility(' G7 >/dev/null || fails=1
+  one "$all" 'lookCell.setVisibility(' G7 >/dev/null || fails=1
 
   # G2 toggleGateLook.
   b=$(nocomment "$(body "$f" 'private void toggleGateLook() {')")
@@ -181,7 +192,7 @@ suite() {
       if [ "${lif#* }" != 'if (ok) {' ] || [ "$lclose" != 0 ]; then
         echo "--- FAIL G2: recreate() is not inside 'if (ok) {': nearest if above is '${lif#* }', $lclose closing lines between" >&2; fails=1
       fi
-      # d: the failure toast after the success branch.
+      # d: the failure notice after the success branch.
       if lfail=$(one "$b" 'GateLookCopy.FAILED' G2); then
         [ "$lfail" -gt $((lr + 1)) ] || { echo "--- FAIL G2: GateLookCopy.FAILED at $lfail is not after the success branch" >&2; fails=1; }
       else fails=1
@@ -265,12 +276,13 @@ mut 'M3 the guard removed' act 's/\n[ \t]*if \(loginInProgress \|\| resumeBusy[^
 mut 'M4 apply() for commit()' act 's/GateLookGlyph\.next\(stored\)\)\.commit\(\);/GateLookGlyph.next(stored)).apply();/' 'G2'
 mut 'M5 recreate() also on a failed commit' act 's/(private void toggleGateLook\(\).*?\n[^\n]*GateLookCopy\.FAILED[^\n]*)/$1\n        recreate();/s' 'G2'
 mut 'M6 lookGlyph dropped from lockGateForm' act 's/helpIcon, lookGlyph, /helpIcon, /' 'G4'
-mut 'M7 the glyph added after the gear' act 's/(\n[ \t]*topBar\.addView\(lookGlyph,[^\n]*)(.*?\n[ \t]*topBar\.addView\(gear,[^\n]*)/$2$1/s' 'G1'
+mut 'M7 the glyph added after the gear' act 's/(\n[ \t]*shadeRow\.addView\(lookCell,[^\n]*)(.*?\n[ \t]*shadeRow\.addView\(shadeCell\(gear,[^\n]*)/$2$1/s' 'G1'
 mut 'M8 toggleGateLook dropped from the threat-model row' tm 's/^(\| `shared_prefs\/nowhere_gate\.xml` \|[^\n]*)$/my $r = $1; $r =~ s{toggleGateLook}{}g; $r/me' 'G6'
 mut 'M9 a colour literal in LookGlyphView' act 's/(LookGlyphView\(android\.content\.Context c, int color, float density, boolean sun\) \{)/$1\n            int unused = 0xFF000000;/' 'G5'
 mut 'M10 toggleGateLook moved above buildGateLookScreen' act 's/(\n    \/\*\* NWP-20261115-16 \(docs\/product-decisions\.md, 2026-10-26\): the gate.s look.*?)(\n    \/\*\* NWP-20261117-25 \(docs\/product-decisions\.md, 2026-10-29[^\n]*.*?\n    private void toggleGateLook\(\) \{.*?\n    \}\n)/$2$1/s' 'G3'
 mut "M11 a moon that is not the storefront's" act 's/17\.052f \* s, oy \+ 6\.948f \* s, 8\.2f \* s/16.84f * s, oy + 7.16f * s, 7f * s/' 'G5'
 mut 'M12 (G1) the GONE line removed' act 's/\n[ \t]*if \(!GateLookGlyph\.shown\(lookOwnerOnly\)\) lookGlyph\.setVisibility\(View\.GONE\);//' 'G7'
+mut 'M12b (G7) the label left showing while owner-only' act 's/\n[ \t]*if \(!GateLookGlyph\.shown\(lookOwnerOnly\)\) lookCell\.setVisibility\(View\.GONE\);//' 'G7'
 mut "M13 (G2) toggleGateLook's owner-only return removed" act 's/\n[ \t]*if \(getSharedPreferences\("nowhere_gate", MODE_PRIVATE\)\.getBoolean\(GateLookGlyph\.OWNER_ONLY_KEY, false\)\) return;//' 'G8'
 mut 'M14 (G5) shown() always true' glyph 's/return !ownerOnly;/return true;/' 'K9'
 [ "$fails" = 0 ] || { echo "FAILED: $fails mutant(s) not convicted"; exit 1; }

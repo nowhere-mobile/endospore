@@ -20,6 +20,8 @@ import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.WindowInsets;
+import android.view.WindowInsetsController;
 import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
@@ -89,6 +91,8 @@ public class StoreActivity extends Activity {
     private View statusBar;
     private EditText search;
     private String pendingQuery = "";
+    /** NWP-20261221-01: the user's last tap on the switch, true for "All of F-Droid". Only the two tabs set it. */
+    private boolean allChosen = false;
     private boolean indexAsked; // REFRESH-INDEX once per activity (NWP-20261103-14)
     private final Watch watch = new Watch(this::onProgress);
 
@@ -247,8 +251,12 @@ public class StoreActivity extends Activity {
         mlp.topMargin = dp(4);
         ll.addView(meter, mlp);
 
-        // M1: the two-way switch says which list is on screen. It follows the search: "Curated" clears the query,
-        // "All of F-Droid" puts the cursor in the search field, where 2+ letters search the full F-Droid index.
+        // M1: the two-way switch says which list is on screen. "Curated" paints itself at once, clears the query and
+        // brings the curated list back. "All of F-Droid" paints itself in the same frame, puts the ALL_HINT line
+        // ("Type at least 2 letters ...") in the list area for a query under 2 letters, and opens the keyboard
+        // through WindowInsetsController.show(ime()), posted after focus: the old showSoftInput(SHOW_IMPLICIT) was
+        // cancelled by the framework on lynx, so the tap looked dead (NWP-20261221-01). 2+ letters search the full
+        // F-Droid index whichever tab was tapped; listMode decides the list.
         LinearLayout sw = new LinearLayout(this);
         sw.setOrientation(LinearLayout.HORIZONTAL);
         sw.setBackground(round(SURFACE2, 0, 0, dp(18)));
@@ -257,12 +265,31 @@ public class StoreActivity extends Activity {
         tabAll = tab("All of F-Droid");
         sw.addView(tabCurated, new LinearLayout.LayoutParams(0, WRAP, 1f));
         sw.addView(tabAll, new LinearLayout.LayoutParams(0, WRAP, 1f));
-        tabCurated.setOnClickListener(v -> search.setText(""));
+        tabCurated.setOnClickListener(v -> {
+            allChosen = false;
+            paintSwitch(false);
+            boolean wasEmpty = search.getText().length() == 0;
+            search.setText("");
+            if (wasEmpty) reload(""); // setText("") of an empty field need not fire the watcher
+        });
         tabAll.setOnClickListener(v -> {
+            allChosen = true;
+            paintSwitch(true);
+            if (listMode(true, search.getText().toString()) == LIST_ALL_HINT) showAllHint();
             search.requestFocus();
             try {
-                ((android.view.inputmethod.InputMethodManager) getSystemService(INPUT_METHOD_SERVICE))
-                        .showSoftInput(search, android.view.inputmethod.InputMethodManager.SHOW_IMPLICIT);
+                search.post(() -> {
+                    try {
+                        WindowInsetsController c = android.os.Build.VERSION.SDK_INT >= 30
+                                ? search.getWindowInsetsController() : null;
+                        if (c != null) {
+                            c.show(WindowInsets.Type.ime());
+                        } else {
+                            ((android.view.inputmethod.InputMethodManager) getSystemService(INPUT_METHOD_SERVICE))
+                                    .showSoftInput(search, android.view.inputmethod.InputMethodManager.SHOW_IMPLICIT);
+                        }
+                    } catch (Throwable ignore) {}
+                });
             } catch (Throwable ignore) {}
         });
         paintSwitch(false);
@@ -298,7 +325,8 @@ public class StoreActivity extends Activity {
         return t;
     }
 
-    /** The switch shows the list on screen: the full F-Droid index for a query of 2+ letters, else the curated one. */
+    /** The switch shows the list on screen: "All of F-Droid" for a query of 2+ letters or after a tap on that tab
+     *  (listMode not LIST_CURATED), else "Curated". */
     private void paintSwitch(boolean all) {
         TextView on = all ? tabAll : tabCurated, off = all ? tabCurated : tabAll;
         on.setBackground(round(ACCENT, 0, 0, dp(15)));
@@ -349,9 +377,16 @@ public class StoreActivity extends Activity {
         meter.setVisibility(View.VISIBLE);
     }
 
-    /** Empty query -> the curated catalog; >=2 chars -> the full signed index via the daemon's SEARCH-APPS. */
+    /** listMode picks the list. LIST_CURATED: the curated catalog, filtered here by a 1-letter query.
+     *  LIST_ALL_RESULTS: the full signed index via the daemon's SEARCH-APPS. LIST_ALL_HINT: the ALL_HINT line only;
+     *  nothing is fetched and no thread starts. */
     private void reload(final String query) {
         pendingQuery = query;
+        if (listMode(allChosen, query) == LIST_ALL_HINT) {
+            paintSwitch(true);
+            showAllHint();
+            return;
+        }
         if (!bound || store == null) return;
         setStatus(query.isEmpty() ? "Loading apps…" : "Searching…", true);
         new Thread(() -> {
@@ -369,7 +404,12 @@ public class StoreActivity extends Activity {
             final String body = json;
             runOnUiThread(() -> {
                 if (!query.equals(pendingQuery)) return; // a newer keystroke superseded this result
-                paintSwitch(query.length() >= 2);
+                if (listMode(allChosen, query) == LIST_ALL_HINT) { // All was tapped while the curated list loaded
+                    paintSwitch(true);
+                    showAllHint();
+                    return;
+                }
+                paintSwitch(listMode(allChosen, query) != LIST_CURATED);
                 if (body == null || body.isEmpty()) {
                     setStatus("Couldn't load the app catalog. Check your connection and try again.");
                     clearRows();
@@ -389,6 +429,32 @@ public class StoreActivity extends Activity {
             });
         }, "napps-catalog").start();
     }
+
+    /** The list area for LIST_ALL_HINT: one muted line, styled as the "No matches." row; the bottom bar is cleared. */
+    private void showAllHint() {
+        clearRows();
+        TextView hint = new TextView(this);
+        hint.setText(ALL_HINT);
+        hint.setTextColor(MUTED);
+        hint.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        hint.setPadding(dp(4), dp(16), dp(4), dp(4));
+        list.addView(hint);
+        setStatus("");
+    }
+
+    // BEGIN store-switch (lifted verbatim by core/napps/test-store-compat.sh; NWP-20261221-01)
+    static final int LIST_CURATED = 0, LIST_ALL_HINT = 1, LIST_ALL_RESULTS = 2;
+
+    /** Which list a query shows. 2+ letters (trimmed) search the full index whatever the switch says; under 2 letters
+     *  the switch decides: the type-to-search hint after a tap on "All of F-Droid", else the curated list. */
+    static int listMode(boolean allChosen, String query) {
+        String q = query == null ? "" : query.trim();
+        if (q.length() >= 2) return LIST_ALL_RESULTS;
+        return allChosen ? LIST_ALL_HINT : LIST_CURATED;
+    }
+
+    static final String ALL_HINT = "Type at least 2 letters to search the full F-Droid index.";
+    // END store-switch
 
     // BEGIN store-compat (lifted verbatim by core/napps/test-store-compat.sh)
     /** Why this phone cannot run an entry, or null. minSdk 0 / empty nativecode = the entry names no constraint. */
@@ -737,13 +803,9 @@ public class StoreActivity extends Activity {
             s = label + " is already being added.";
         } else if ("ERR-PENDING".equals(r)) {
             s = label + " is still installing — check again in a moment.";
-        } else if ("ERR-NOSIGNER".equals(r)) {
-            // NWP-20261030-05: the store refuses an entry that names no publisher signature.
-            s = "Couldn't add " + label + " — its store entry names no publisher signature to check it against, so it isn't installed.";
         } else {
-            // Name the cause the daemon gave. #140: a screen that cannot say what failed invents a
-            // reason, and the invented one is usually an accusation aimed at the user.
-            s = "Couldn't add " + label + (r.isEmpty() ? "." : " — " + r);
+            // NWP-20261218-20: every refusal -- ERR-OVERPLAN in words, ERR-NOSIGNER, else the daemon's own cause.
+            s = AddRefusalText.forReply(label, r);
         }
         return s;
     }

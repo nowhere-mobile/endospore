@@ -383,22 +383,30 @@ allow endospore_priv {
 allow endospore_priv anr_data_file:dir { getattr search open read write remove_name rmdir };
 allow endospore_priv anr_data_file:{ file lnk_file } { getattr unlink };
 
-# /data/vendor/mediadrm (NWP-20261203-08; docs/product-decisions.md 2026-11-10, item 2). The DRM store keeps every
-# session's offline licenses and per-app, per-origin certificates in one device-wide tree, so they outlive the session.
-# roamd's reap (cleanstorage, drm_wipe) removes the *.lic and cert<origin>.bin files in IDM1013/L1 and IDM1013/L3 at
-# every sign-out and keeps the device's own provisioning files.
+# /data/vendor/mediadrm (NWP-20261203-08; docs/product-decisions.md 2026-11-10, item 2, and 2026-11-26). The DRM store
+# keeps every session's offline licenses and per-app, per-origin certificates in one device-wide tree, so they outlive
+# the session. roamd's reap (cleanstorage, drm_wipe) removes the *.lic and cert<origin>.bin files in IDM1013/L1 and
+# IDM1013/L3 at every sign-out and keeps the device's own provisioning files. Since NWP-20261219-01 those files also
+# ROAM with the profile: the reap and the cold lock first copy them into the #drm scope (drm_capture), and a sign-in
+# or a resume writes them back (drm_lay: a temp file in the same directory, chown media:media, chmod 0600, rename).
 # THE GRANT IS ON AN ATTRIBUTE, NOT ON THE TYPE (NWP-20261116-37). The store is labelled mediadrm_vendor_data_file,
 # which is NOT a platform type: each Pixel declares it in its own generated vendor policy, and this private policy
 # compiles without that in view. Naming the type here (NWP-20261203-08 did, calling it a public platform type) fails
 # every Endospore build with "unknown type mediadrm_vendor_data_file". So vendor/endospore/sepolicy_public declares
 # the public attribute nowhere_drm_store_file, vendor/endospore/sepolicy_vendor puts the device type into it, and
 # inject-product.sh wires that vendor dir only on a device that declares the type. On any other device the attribute
-# is empty and these two lines reach nothing; drm_wipe then reads UNREACHABLE there.
-# DELETE-ONLY, DELIBERATELY: getattr + unlink on the files, and NO file read -- drm_wipe classifies by name and never
-# opens a license or a certificate. No rmdir: the directories belong to the CDM, and the wipe never removes one.
-# The policy compile on the build host is the gate.
-allow endospore_priv nowhere_drm_store_file:dir { getattr search open read write remove_name };
-allow endospore_priv nowhere_drm_store_file:{ file lnk_file } { getattr unlink };
+# is empty and these three lines reach nothing; drm_wipe then reads UNREACHABLE there.
+# NO LONGER DELETE-ONLY (NWP-20261219-01). READ is needed because the seal copies the license and certificate
+# files of the profile (*.lic, cert<origin>.bin) into the #drm stage. It never opens a provisioning file: drm_trace
+# classifies by name first, and cert.bin, oemcert.bin, usgtable.bin, ay64.dat* and persistent.dat are never read.
+# CREATE, WRITE, SETATTR and RENAME are the lay-down (a temp file, chown and chmod, then a rename onto the trace name);
+# add_name is its directory half; dir create and setattr let drm_lay make a missing L1 or L3 under IDM1013. A
+# symbolic link is only removed (getattr + unlink), never read or followed. No rmdir: the directories belong to the
+# CDM. The chown to media (1013) uses the chown and fowner capabilities endospore_priv already holds (the capability
+# line above), so no capability is added. The policy compile on the build host is the gate.
+allow endospore_priv nowhere_drm_store_file:dir { getattr search open read write add_name remove_name create setattr };
+allow endospore_priv nowhere_drm_store_file:file { getattr open read create write setattr rename unlink };
+allow endospore_priv nowhere_drm_store_file:lnk_file { getattr unlink };
 
 # ROUND 2 (still DIA-20260808-06). The first pass fixed the parents, /data/media and both vendor trees, and
 # the new REAP-INCOMPLETE line then named exactly what was still standing:
@@ -463,6 +471,12 @@ allow endospore_priv system_data_file:file create_file_perms;
 
 # the agent sizes its seal pipes from /proc/sys/fs/pipe-max-size.
 allow endospore_priv proc_pipe_conf:file r_file_perms;
+# NWP-20261224-10 (backlog: A sign-in starts a process for nearly every step, and on a phone where a process start is
+# expensive that roughly doubles the sign-in): roamd's _pc reads the `processes` counter of /proc/stat with the shell's
+# own `read`, to count the processes each timed sign-in step starts. roamd runs as endospore_priv on a user build;
+# without this the read fails and no count is written, never a broken line. The minimum for a shell read (no ioctl, no
+# map), and no new type, so the frozen public API is unchanged.
+allow endospore_priv proc_stat:file { getattr open read };
 # roamd maps package -> uid from /data/system/packages.list for the per-package chown.
 allow endospore_priv packages_list_file:file r_file_perms;
 # a roamd sweep stats from / -- harmless, and cheaper to allow than to restructure the walk.

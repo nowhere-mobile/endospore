@@ -301,7 +301,7 @@ mut "A8 the confirm field reveals the passphrase row" act "PIN R" \
 mut "A9 any other focus reveals itself" act "PIN R" 's/(else if \(focus == confirmField\) reveal = \(View\) confirmField\.getParent\(\);\n\s*)else return;/${1}else reveal = focus;/' \
   || fails=$((fails+1))
 mut "A10 no margin" act "PIN R" 's/Math\.max\(f\.bottom, r\.bottom\), dp\(24\)\);/Math.max(f.bottom, r.bottom), 0);/' || fails=$((fails+1))
-mut "A11 a third caller" act "PIN L2" 's/(\n(\s*)android\.widget\.FrameLayout gateFrame = new android\.widget\.FrameLayout\(this\);)/\n$2gateScroll.post(() -> gateKbReveal(gateScroll, gateRoot));$1/' \
+mut "A11 a third caller" act "PIN L2" 's/(\n(\s*)GateFrame gateFrame = new GateFrame\(this, false\);)/\n$2gateScroll.post(() -> gateKbReveal(gateScroll, gateRoot));$1/' \
   || fails=$((fails+1))
 mut "A12 measured in the field's own coordinates" act "PIN R" \
   's/\(\(android\.view\.ViewGroup\) root\)\.offsetDescendantRectToMyCoords\(reveal, r\);//' || fails=$((fails+1))

@@ -2811,6 +2811,11 @@ func profileFootprintRec(base, profile, pass string, se, recEntropy []byte) (map
 		// A reaped #keys head would not look like data loss, it would look like the feature quietly not working:
 		// the app signs out again and nothing says why. Cheap to lease (the bundle is kilobytes).
 		blind = scopeFootprint(base, profile+"#keys", pass, se, refs) || blind
+		// NWP-20261219-01: the profile's DRM licenses and per-origin certificates (the #drm scope, sealed at the reap),
+		// leased for the reason above: a reaped #drm head makes a streaming app ask to provision again after a roam.
+		blind = scopeFootprint(base, profile+"#drm", pass, se, refs) || blind
+		// NWP-20261225-07: the record set and its deletion record (#rec); a reaped #rec would let a deleted call come back.
+		blind = scopeFootprint(base, profile+"#rec", pass, se, refs) || blind
 	}
 	return refs, !blind
 }
@@ -3804,17 +3809,25 @@ func payRentGenRule(g *gatewayClient, base, name, pass, walletPath string, se []
 			if code == http.StatusPaymentRequired {
 				counts = "; " + freeRefusalCounts(ent, entOK, refs)
 			}
+			// NWP-20261218-10: this arm leases no paid term, so a 402 here is a refusal nothing covered: the chooser's
+			// "free 1 GB is full" notice (free_full.go). Any other code records nothing.
+			noteFreeRenewal(walletPath, gen, name, pass, q.CurrentEpoch, code, nil)
 			if finfo.Reason != "" {
 				return leaseInfo{}, false, fmt.Errorf("pay-rent: free tier unavailable for %q (HTTP %d, gateway said: %s%s) -- add credit", name, code, finfo.Reason, counts)
 			}
 			return leaseInfo{}, false, fmt.Errorf("pay-rent: free tier unavailable for %q (HTTP %d%s) -- add credit", name, code, counts)
 		}
+		var laterCodes []int // NWP-20261218-10: a later batch's 402 is the same refusal as batch 0's
 		for _, b := range batches[1:] {
 			_, bcode, berr := g.leaseFree(profileRefV2(name, pass), b, prior)
+			if berr == nil {
+				laterCodes = append(laterCodes, bcode)
+			}
 			if berr != nil || bcode != http.StatusOK {
 				finfo.BatchesShort++
 			}
 		}
+		noteFreeRenewal(walletPath, gen, name, pass, q.CurrentEpoch, code, laterCodes) // NWP-20261218-10: FULL or OK
 		if finfo.BatchesShort == 0 {
 			// The renewal LANDED, every batch of it -- throttle the rest of this epoch. See the note above the
 			// freeUser branch for why this is here and not up there. A short renewal is not latched, so the next
@@ -3892,6 +3905,11 @@ func payRentGenRule(g *gatewayClient, base, name, pass, walletPath string, se []
 	// SIZE is still the gateway's own answer about the account and is true either way, so it is learned
 	// on both arms rather than withheld from the handset that hit the 409.
 	if bought {
+		if !departed {
+			// NWP-20261218-10: a plan covers the profile -> OK (free_full.go). Never for a departed wallet: the
+			// session it was for is gone, and its reply must not clear another session's FULL.
+			noteFreeFull(walletPath, gen, freeFullTag(name, pass), q.CurrentEpoch, false, true)
+		}
 		recordCoverage(w, info, full, q.CurrentEpoch) // the deadline only when every batch landed
 	} else {
 		// recordLease, not learnPlanSize: this lease DID re-stamp the whole footprint, so the renewal

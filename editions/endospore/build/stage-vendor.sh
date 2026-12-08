@@ -47,7 +47,7 @@ rsync -a --delete \
   --exclude 'prebuilts/*.apk' \
   --exclude 'prebuilts/jni/' \
   --exclude 'prebuilts/default-apps-jni.mk' \
-  --exclude '/chooser' --exclude '/pushd' --exclude '/napps' --exclude '/overlay' --exclude '/endospore.mk' \
+  --exclude '/chooser' --exclude '/pushd' --exclude '/napps' --exclude '/relay' --exclude '/overlay' --exclude '/endospore.mk' \
   "$REPO/core/vendor-common/" "$DEST/"
 # >>> tracked prebuilt APKs (NWP-20261011-22)
 # The rsync above excludes prebuilts/*.apk to protect the FETCHED ones, which also kept out the APKs the repo
@@ -73,6 +73,10 @@ rsync -a --delete "$REPO/core/pushd/" "$DEST/pushd/"
 # build failure ("module source path vendor/endospore/napps/AndroidManifest.xml does not exist"), not a silent
 # stale-file bug, which is the good kind of failure.
 rsync -a --delete "$REPO/core/napps/" "$DEST/napps/"
+# NowhereRelay (docs/call-relay.md 6.1, NWP-20261204-31): the call relay app, com.nowhere.relay. Its Android.bp
+# names this copy and the PRODUCT_PACKAGES line in endospore.mk as the two edits that make it live; the .mk line
+# without this copy is a hard Soong failure. It does nothing while NOWHERE_CALL_RELAY is off.
+rsync -a --delete "$REPO/core/relay/app/" "$DEST/relay/"
 # Edition (Pixel + GrapheneOS) delta, if present: the rc override + sepolicy + overlays land in E.2b, so
 # this directory may not exist yet on a pure E.2a checkout -- overlay it only when it does.
 if [ -d "$REPO/editions/endospore/vendor" ]; then

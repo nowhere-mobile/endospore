@@ -149,6 +149,7 @@ suite() {  # suite <roamd.sh> <sh> [quiet] -> 0 all ok, 1 a case failed, 2 the h
       done
       printf '%s\n' 'vpn_preconsent_off() { :; }'
       printf '%s\n' 'shortcut_late() { :; }   # NWP-20261217-10'
+      printf '%s\n' 'od_hold_land_first() { return 0; }   # NWP-20261218-02'
       cat <<'STUBS'
 # the hold's state at the instant of the external re-own: the order assertion for case 4
 reown_ext_appdata() {

@@ -51,6 +51,11 @@
 # ⚠ NO `cmd | grep -q` ANYWHERE IN THIS FILE: under pipefail an early-exiting grep -q makes the writer die of SIGPIPE
 # and the pipeline FAIL although grep matched. Match against a here-string or a file instead.
 #
+# NWP-20261220-09: the shell list (each binary once, by its resolved path), extraction by name and the mutant runner come
+# from the shared roamd harness, roamd-harness-lib.sh. MUTJOBS=<n> judges n mutants at once (default 1), each in its
+# own directory with its own bin/pm; the verdicts print in list order. The control C0 passes through that same path
+# first.
+#
 #   bash test-reap-stale-ondemand.sh            # the cases
 #   bash test-reap-stale-ondemand.sh --mutate   # ... plus mutations that must each CONVICT the suite
 set -uo pipefail
@@ -62,11 +67,15 @@ SUT="${SUT:-$(dirname "$0")/nowhere_roamd.sh}"
 
 W=$(mktemp -d) || exit 2; trap 'rm -rf "$W"' EXIT
 
-SHELLS=""
-for s in bash sh dash mksh; do
-  if command -v "$s" >/dev/null 2>&1; then SHELLS="$SHELLS $s"; else echo "  skip  shell $s not installed"; fi
-done
-[ -n "$SHELLS" ] || { echo "no shell to run under" >&2; exit 2; }
+# The shared roamd harness (NWP-20261220-09): the shell list, extraction by name and the mutant runner. RH_LIB names
+# another copy of it.
+RH_LIB="${RH_LIB:-$(dirname "$0")/roamd-harness-lib.sh}"
+[ -f "$RH_LIB" ] || { echo "no such harness: $RH_LIB" >&2; exit 2; }
+# shellcheck source=/dev/null
+. "$RH_LIB"
+
+# Each shell once, by its resolved path; a shell not installed, or one that is an earlier one's binary, gets a skip line.
+{ SHELLS=$(rh_shells); } 2>&1 || { echo "no shell to run under" >&2; exit 2; }
 
 # pm records its argv, one call per line; it fails (rc 1) for a package listed in $T/pmfail.
 # timeout records its own argv, strips `-k <grace>` and the duration, then runs the rest. For a batch (`... sh -c <script>
@@ -137,9 +146,13 @@ timeout(){
 }
 EOS
 )
-mkdir -p "$W/bin"
-printf '#!/bin/sh\nPM_VIA=exe\n%s\npm "$@"\n' "$STUBS" > "$W/bin/pm"
-chmod 755 "$W/bin/pm"
+# mkpm -- $W/bin/pm, in the current $W: here for the cases, and again in each mutant judge's own $W.
+mkpm() {
+  mkdir -p "$W/bin"
+  printf '#!/bin/sh\nPM_VIA=exe\n%s\npm "$@"\n' "$STUBS" > "$W/bin/pm"
+  chmod 755 "$W/bin/pm"
+}
+mkpm
 
 # extract_fn <script> -> the ODHOLD= line and each function of the list below, each found by its anchor,
 # with every path that opens `"/data/` re-rooted to a literal `"$ROOT/data/` (anchored on the quote, so the
@@ -149,7 +162,7 @@ extract_fn() {
   out=$(sed -n '/^ODHOLD=/p' "$1")
   case "$out" in ODHOLD=*) ;; *) echo ODHOLD >&2; return 1 ;; esac
   for fn in pkgname_ok hold_ondemand userdir_has_record od_other_users od_reap_batch od_reap_batch_run reap_stale_ondemand; do
-    piece=$(sed -n "/^$fn() {\$/,/^}\$/p" "$1")
+    piece=$(rh_fn "$1" "$fn" 2>/dev/null)
     case "$piece" in *"$fn() {"*) ;; *) echo "$fn" >&2; return 1 ;; esac
     out="$out
 $piece"
@@ -159,11 +172,12 @@ $piece"
 
 # suite <script> [quiet] -> 0 iff every case behaved. Own counters, never touches globals.
 suite() {
-  local f="$1" quiet="${2:-}" p=0 x=0 FN T sh moved
+  local f="$1" quiet="${2:-}" p=0 x=0 FN T sh moved t0=${EPOCHREALTIME/./}
   ok(){ p=$((p+1)); [ -n "$quiet" ] || printf '  ok    %s\n' "$1"; }
   no(){ x=$((x+1)); [ -n "$quiet" ] || printf '  FAIL  %s\n' "$1"; }
 
   FN=$(extract_fn "$f" 2>"$W/moved") || { moved=$(cat "$W/moved"); [ -n "$quiet" ] || echo "EXTRACTION FAILED -- ${moved:-a piece} moved in $f" >&2; return 2; }
+  rh_time setup "$f" all "$t0"
 
   # newcase -- a fresh case dir $T, with $T/state as $STATE and the tree under $T/data/.
   newcase() {
@@ -746,6 +760,7 @@ reap_stale_ondemand '${MANARG:-$T/man}' '${UIDARG-10}'; echo \$? > '$T/rc'" >"$T
     done
   done
 
+  rh_time cases "$f" all "$t0"
   [ -n "$quiet" ] || printf '%s passed, %s failed\n' "$p" "$x"
   [ "$x" -eq 0 ]
 }
@@ -757,24 +772,43 @@ suite "$SUT"; RC=$?
 
 if [ "$MUTATE" = yes ]; then
   echo "== mutations: each must be CONVICTED =="
-  MD=$(mktemp -d -p "$W")
-  MISSED=0
-  # mutant <name> <sed expr> -- apply to a copy of the script; a mutant that does not change the copy is a failure.
-  mutant() {
-    local name="$1" expr="$2" m="$MD/m.sh" res rc bad="" t want=""
+  # The verdict lines are the ones this suite always printed; the shared runner judges MUTJOBS mutants at once (default
+  # 1), each in its own directory under $W (with its own bin/pm), and prints the verdicts in the order below.
+  reap_say() { # reap_say <what> <kind> <label> -- a mutation that cannot be judged
+    case "$1" in
+      inert)       echo "  MUTANT DID NOT APPLY  $3" ;;
+      error-empty) echo "  MUTANT DID NOT APPLY  $3 -- the copy is empty" ;;
+      *)           echo "  MUTANT DID NOT APPLY  $3 -- the mutation command failed" ;;
+    esac
+  }
+  # reap_judge <mut|ctl> <label> <copy>. A mutant: a conviction needs rc 1 and a FAIL line under every shell's own
+  # tag, mksh's included. A control must pass the suite under every shell.
+  reap_judge() {
+    local name="$2" m="$3" res rc bad="" t want=""
+    mkpm
+    if [ "$1" = ctl ]; then
+      suite "$m" quiet; rc=$?
+      if [ "$rc" = 0 ]; then echo "  survived  $name (the control, as it must, under:$SHELLS)"; return 0; fi
+      echo "  KILLED    $name -- the control failed the suite (rc=$rc)"; return 1
+    fi
     # a name that ends with "(C<n>)" names the case that must convict it
     case "$name" in *" (C"[0-9]")"|*" (B"[0-9]")"|*" (D"[0-9]")") want=${name##*\(}; want="${want%\)} " ;; esac
-    sed "$expr" "$SUT" > "$m"
-    if cmp -s "$SUT" "$m"; then echo "  MUTANT DID NOT APPLY  $name"; MISSED=$((MISSED+1)); return; fi
     # not quiet: a conviction needs rc 1 and a FAIL line under every shell's own tag, mksh's included
     res=$(suite "$m" 2>&1); rc=$?
     for t in $SHELLS; do
       case "$res" in *"  FAIL  [$t] $want"*) ;; *) bad="$bad $t" ;; esac
     done
-    if [ "$rc" = 0 ]; then echo "  SURVIVED  $name"; MISSED=$((MISSED+1))
-    elif [ "$rc" = 1 ] && [ -z "$bad" ]; then echo "  convicted $name"
-    else echo "  NOT CONVICTED (rc $rc, no FAIL line under:${bad:- none})  $name"; MISSED=$((MISSED+1)); fi
+    if [ "$rc" = 0 ]; then echo "  SURVIVED  $name"; return 1
+    elif [ "$rc" = 1 ] && [ -z "$bad" ]; then echo "  convicted $name"; return 0
+    else echo "  NOT CONVICTED (rc $rc, no FAIL line under:${bad:- none})  $name"; return 1; fi
   }
+  RH_SRC=$SUT; RH_JUDGE=reap_judge; RH_SAY=reap_say
+  # The control first: the script with one comment line more, through the path every mutant takes (its own $W, its
+  # own bin/pm). It must pass, or a broken judge would read as a conviction of every mutant.
+  rh_ctl "C0 one comment line added, judged in its own directory" sed '1s/^/# the control: one comment line more\n/'
+  rh_flush || { echo "RESULT: FAIL (the control C0 did not pass)"; exit 1; }
+  # mutant <name> <sed expr> -- apply to a copy of the script; a mutant that does not change the copy is a failure.
+  mutant() { rh_mut "$1" sed "$2"; }
   mutant "mode case gains installed"      's/case "\$rmode" in ondemand|auto) ;;/case "$rmode" in ondemand|auto|installed) ;;/'
   mutant "mode filter removed"            '/case "\$rmode" in ondemand|auto)/d'
   mutant "name guard removed"             '/case "\$rpkg" in ""|\*\/\*|\*" "\*) continue;; esac/d'
@@ -836,6 +870,7 @@ if [ "$MUTATE" = yes ]; then
   mutant "known set read before any row reaches removal (D4)" '/^        if _kn=\$(timeout -k 2 20 pm list packages -a /d; s/^  _ol="\$_nl"$/&\n'"$KR"'/'
   mutant "absent line dropped (D1)"                     '/absent -- no package record on the phone, no pm call/d'
   mutant "absent check moved after the K classification (D5)" '/# NWP-20261210-07: no record, no pm call$/{h;d;}; /^      set -- "\$@" "A:\$rpkg"$/{x;G;}'
+  rh_flush; MISSED=$?
   [ "$MISSED" -eq 0 ] || { echo "RESULT: FAIL ($MISSED mutant(s) not convicted)"; exit 1; }
 fi
 echo "RESULT: PASS"

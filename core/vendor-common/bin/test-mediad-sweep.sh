@@ -97,15 +97,54 @@
 #   bash test-mediad-sweep.sh            # the cases
 #   bash test-mediad-sweep.sh --mutate   # ... plus mutations that must each CONVICT the suite
 #   bash test-mediad-sweep.sh --timeout-probe   # T1-T4 only (mutant H1 runs this on its copy)
+#   bash test-mediad-sweep.sh --judge-probe     # P1-P3 through ci/mutjobs.sh only (mutant H2 runs this on its copy)
+#
+# NWP-20261220-22: MUTJOBS=<n> (default 1) judges n mutants at once through ci/mutjobs.sh (MUTJOBS_LIB names another
+# copy; mutant H2 does). Every mutant is BUILT in this process, in order; its INERT and BROKEN text checks stay here.
+# Each judge runs as its own job and writes its verdict to its own slot under $W; the verdicts print in declaration
+# order, and a judge that left no verdict is BROKEN, never a pass. --judge-probe judges three planted mutants with
+# MUTJOBS=2: P1 fails its expected case (convicted), P2 passes (SURVIVED), P3's judge is `true` and writes nothing
+# (BROKEN). It prints those three lines in that order and exits 1. Mutant H2, run on a copy of this harness with a
+# copy of the collector that reads a missing verdict as a conviction, is convicted when the probe prints anything
+# else. The failed_on self-checks and H1 run in this process, as before.
 set -uo pipefail
 
-MUTATE=no; PROBE=no; SUT=""
-for a in "$@"; do case "$a" in --mutate) MUTATE=yes ;; --timeout-probe) PROBE=yes ;; *) SUT="$a" ;; esac; done
+MUTATE=no; PROBE=no; JPROBE=no; SUT=""
+for a in "$@"; do case "$a" in --mutate) MUTATE=yes ;; --timeout-probe) PROBE=yes ;; --judge-probe) JPROBE=yes ;; *) SUT="$a" ;; esac; done
 SUT="${SUT:-$(dirname "$0")/nowhere_mediad.sh}"
 [ -f "$SUT" ] || { echo "no such script: $SUT" >&2; exit 2; }
 
 W=$(mktemp -d) || exit 2
 trap 'rm -rf "$W"' EXIT
+
+# The collector (ci/mutjobs.sh). A copy of this harness runs from $W, so the parent names the file by MUTJOBS_LIB.
+MJLIB="${MUTJOBS_LIB:-$(cd "$(dirname "$0")/../../.." 2>/dev/null && pwd)/ci/mutjobs.sh}"
+export MUTJOBS_LIB="$MJLIB"
+
+# score_convict <label> <out> <rc> <expected>...: convict's verdict on one judge's output. One line; 0 = convicted.
+score_convict() {
+  local label="$1" out="$2" rc="$3" e miss=""; shift 3
+  if [ "$rc" -eq 2 ]; then echo "  BROKEN    $label -- the mutant no longer extracts or parses"; return 1; fi
+  if [ "$rc" -eq 0 ]; then echo "  SURVIVED  $label"; return 1; fi
+  for e in "$@"; do
+    case "$out" in *"FAIL  $e "*) ;; *) miss="$miss $e" ;; esac
+  done
+  if [ -n "$miss" ]; then echo "  UNCONVICTED $label -- it failed, but not on:$miss"; return 1; fi
+  echo "  convicted $label"
+}
+
+if [ "$JPROBE" = yes ]; then
+  [ -f "$MJLIB" ] || { echo "no collector: $MJLIB" >&2; exit 2; }
+  . "$MJLIB"
+  MUTJOBS=2; mj_init "$W/judge" || exit 2
+  jp() { score_convict "$1" "$2" "$3" "$4"; }
+  mj_run P1 jp P1 '  FAIL  X1 the planted case (bash)' 1 X1
+  mj_run P2 jp P2 '  ok    X1 the planted case (bash)' 0 X1
+  mj_run P3 true
+  mj_drain
+  [ "$MJ_FAILS" -eq 0 ] || exit 1
+  exit 0
+fi
 
 # Shells: bash, plus sh/dash/mksh where they are a different interpreter (deduped by realpath).
 SHELLS=""; SEEN=" "
@@ -1072,17 +1111,19 @@ if [ "$MUTATE" != yes ]; then echo "PASS: mediad sweep cases"; exit 0; fi
 echo "== mutations (each must be CONVICTED)"
 MFAILS=0
 # mutate <label> <expected-case-label>... -- <sed-program | python>: the copy is $MUT, built by the caller.
-convict() { # convict <label> <copy> <expected>...
-  local label="$1" copy="$2" out rc e miss=""; shift 2
-  if cmp -s "$SUT" "$copy"; then echo "  INERT     $label -- the mutation changed nothing"; MFAILS=$((MFAILS + 1)); return; fi
+# NWP-20261220-22: the judges run through ci/mutjobs.sh, MUTJOBS at once; the verdicts print in declaration order.
+[ -f "$MJLIB" ] || { echo "no collector: $MJLIB" >&2; exit 2; }
+. "$MJLIB"
+mj_init "$W/judge" || exit 2
+judge_convict() { # judge_convict <label> <copy> <expected>...: one judge, run as a job by mj_run
+  local label="$1" copy="$2" out rc; shift 2
   out=$(TMPDIR="$W" bash "$0" "$copy" 2>&1); rc=$?
-  if [ "$rc" -eq 2 ]; then echo "  BROKEN    $label -- the mutant no longer extracts or parses"; MFAILS=$((MFAILS + 1)); return; fi
-  if [ "$rc" -eq 0 ]; then echo "  SURVIVED  $label"; MFAILS=$((MFAILS + 1)); return; fi
-  for e in "$@"; do
-    case "$out" in *"FAIL  $e "*) ;; *) miss="$miss $e" ;; esac
-  done
-  if [ -n "$miss" ]; then echo "  UNCONVICTED $label -- it failed, but not on:$miss"; MFAILS=$((MFAILS + 1)); return; fi
-  echo "  convicted $label"
+  score_convict "$label" "$out" "$rc" "$@"
+}
+convict() { # convict <label> <copy> <expected>...
+  local label="$1" copy="$2"
+  if cmp -s "$SUT" "$copy"; then mj_now "  INERT     $label -- the mutation changed nothing" 1; return; fi
+  mj_run "$label" judge_convict "$@"
 }
 sedmut() { # sedmut <label> <sed-program> <expected>...
   local label="$1" prog="$2" copy; shift 2
@@ -1139,20 +1180,24 @@ fi
 # convict_each <label> <copy> <case>...: like convict, but EVERY shell found must fail EVERY named case on its own
 # line (`  FAIL  <case> ... (<shell>)`): mksh reads a non-number in `[ x -lt N ]` as 0 where bash and dash error, so
 # a mutant convicted under one shell says nothing about another. The new cases' FAIL lines hold no log text.
-convict_each() {
+judge_each() { # judge_each <label> <copy> <case>...: convict_each's judge, run as a job by mj_run
   local label="$1" copy="$2" out rc e sh l miss=""; shift 2
-  if cmp -s "$SUT" "$copy"; then echo "  INERT     $label -- the mutation changed nothing"; MFAILS=$((MFAILS + 1)); return; fi
   out=$(TMPDIR="$W" bash "$0" "$copy" 2>&1); rc=$?
-  if [ "$rc" -eq 2 ]; then echo "  BROKEN    $label -- the mutant no longer extracts or parses"; MFAILS=$((MFAILS + 1)); return; fi
-  if [ "$rc" -eq 0 ]; then echo "  SURVIVED  $label"; MFAILS=$((MFAILS + 1)); return; fi
+  if [ "$rc" -eq 2 ]; then echo "  BROKEN    $label -- the mutant no longer extracts or parses"; return 1; fi
+  if [ "$rc" -eq 0 ]; then echo "  SURVIVED  $label"; return 1; fi
   for sh in $SHELLS; do
     l=$(basename "$sh")
     for e in "$@"; do
       failed_on "$out" "$e" "$l" || miss="$miss $e/$l"
     done
   done
-  if [ -n "$miss" ]; then echo "  UNCONVICTED $label -- it failed, but not on:$miss"; MFAILS=$((MFAILS + 1)); return; fi
+  if [ -n "$miss" ]; then echo "  UNCONVICTED $label -- it failed, but not on:$miss"; return 1; fi
   echo "  convicted $label (every shell)"
+}
+convict_each() {
+  local label="$1" copy="$2"
+  if cmp -s "$SUT" "$copy"; then mj_now "  INERT     $label -- the mutation changed nothing" 1; return; fi
+  mj_run "$label" judge_each "$@"
 }
 sedmut_each() { # sedmut_each <label> <sed-program> <case>...
   local label="$1" prog="$2" copy; shift 2
@@ -1191,7 +1236,7 @@ if t.count(old) != 1:
     sys.exit(1)
 open(dst, "w").write(t.replace(old, new))
 ' "$SUT" "$copy" "$old" "$new"; then convict_each "$label" "$copy" "$@"
-  else echo "  BROKEN    $label -- the text to mutate is not in the script exactly once"; MFAILS=$((MFAILS + 1)); fi
+  else mj_now "  BROKEN    $label -- the text to mutate is not in the script exactly once" 1; fi
 }
 pymut_each 'M1 the per-failure table read restored inside the loop' \
 '        n_pend=$((n_pend + 1))
@@ -1318,7 +1363,7 @@ for i in range(0, len(p), 2):
     t = t.replace(p[i], p[i + 1])
 open(dst, "w").write(t)
 ' "$SUT" "$copy" "${pairs[@]}"; then convict_each "$label" "$copy" "$@"
-  else echo "  BROKEN    $label -- a text to mutate is not in the script exactly once"; MFAILS=$((MFAILS + 1)); fi
+  else mj_now "  BROKEN    $label -- a text to mutate is not in the script exactly once" 1; fi
 }
 pymutn_each 'P1 the after-loop stamp taken before the loop' \
 '  done < "$SWEPT"
@@ -1354,6 +1399,10 @@ pymutn_each 'P7 the entry count taken after classification' \
 ' '  _p3=$(_ms); _pk=$((n_ok + n_pend + n_unk))
 ' -- 'PH6 the phase line'
 # The control: a comment-only edit in the phase block must SURVIVE (the cases pin behaviour, not comment text).
+judge_pc() { # judge_pc <copy>: the control's judge; 0 when the suite passes on it
+  if TMPDIR="$W" bash "$0" "$1" >/dev/null 2>&1; then echo "  survived  PC the control (a comment edit), as it must"
+  else echo "  KILLED    PC the control (a comment edit) failed the suite: a case pins comment text"; return 1; fi
+}
 copy=$(mktemp -p "$W")
 if python3 -I -c '
 import sys
@@ -1363,10 +1412,9 @@ if t.count(old) != 1:
     sys.exit(1)
 open(sys.argv[2], "w").write(t.replace(old, "Four stamps a sweep, and none for an entry."))
 ' "$SUT" "$copy"; then
-  if cmp -s "$SUT" "$copy"; then echo "  INERT     PC the control changed nothing"; MFAILS=$((MFAILS + 1))
-  elif TMPDIR="$W" bash "$0" "$copy" >/dev/null 2>&1; then echo "  survived  PC the control (a comment edit), as it must"
-  else echo "  KILLED    PC the control (a comment edit) failed the suite: a case pins comment text"; MFAILS=$((MFAILS + 1)); fi
-else echo "  BROKEN    PC the control -- the comment text is not in the script exactly once"; MFAILS=$((MFAILS + 1)); fi
+  if cmp -s "$SUT" "$copy"; then mj_now "  INERT     PC the control changed nothing" 1
+  else mj_run 'PC the control' judge_pc "$copy"; fi
+else mj_now "  BROKEN    PC the control -- the comment text is not in the script exactly once" 1; fi
 
 copy=$(mktemp -p "$W")
 if python3 -I - "$SUT" "$copy" <<'PY'
@@ -1386,7 +1434,10 @@ out = lines[:a] + lines[b + 1:c + 1] + blk + lines[c + 1:]
 open(dst, "w").write("\n".join(out))
 PY
 then convict 'the sweep moved below the req read' "$copy" C5 C5b
-else echo "  BROKEN    the sweep moved below the req read -- an anchor is missing"; MFAILS=$((MFAILS + 1)); fi
+else mj_now "  BROKEN    the sweep moved below the req read -- an anchor is missing" 1; fi
+# Every judge ends here; its verdicts are printed in declaration order and each one that is not a conviction fails.
+mj_drain
+MFAILS=$((MFAILS + MJ_FAILS))
 
 # H1 (NWP-20261216-06): a HARNESS mutant. A copy of this harness without run_block's TIMED OUT line runs only T1-T4
 # (--timeout-probe); T1's line check must fail under every shell, and no other check may.
@@ -1407,6 +1458,37 @@ else
   elif [ -n "$miss" ]; then echo "  UNCONVICTED H1 the TIMED OUT line dropped -- T1 passed under:$miss"; MFAILS=$((MFAILS + 1))
   elif [ "$other" != "$nsh" ]; then echo "  UNCONVICTED H1 the TIMED OUT line dropped -- $other FAIL lines, not $nsh"; MFAILS=$((MFAILS + 1))
   else echo "  convicted H1 the TIMED OUT line dropped (every shell)"; fi
+fi
+
+# H2 (NWP-20261220-22): a COLLECTOR mutant. The real harness's --judge-probe must print exactly the three reference
+# verdicts and exit 1. A copy of ci/mutjobs.sh that reads a missing verdict as a conviction, run by a copy of this
+# harness with --judge-probe, must print anything else. An edit, parse or launch failure is BROKEN, never a conviction.
+H2_REF='  convicted P1
+  SURVIVED  P2
+  BROKEN    P3 -- the judge left no verdict'
+H2_OLD="    printf '  BROKEN    %s -- the judge left no verdict\\n' \"\$label\"
+    MJ_FAILS=\$((MJ_FAILS + 1))
+"
+H2_NEW="    printf '  convicted %s\\n' \"\$label\"
+"
+copy=$(mktemp -p "$W"); hlib=$(mktemp -p "$W")
+cp "$0" "$copy"
+out=$(TMPDIR="$W" bash "$0" --judge-probe "$SUT" 2>&1); rc=$?
+if [ "$rc" != 1 ] || [ "$out" != "$H2_REF" ]; then
+  echo "  BROKEN    H2 a missing verdict read as convicted -- the real probe printed (rc $rc): $out"; MFAILS=$((MFAILS + 1))
+elif ! python3 -I -c '
+import sys
+t = open(sys.argv[1]).read()
+if t.count(sys.argv[3]) != 1:
+    sys.exit(1)
+open(sys.argv[2], "w").write(t.replace(sys.argv[3], sys.argv[4]))
+' "$MJLIB" "$hlib" "$H2_OLD" "$H2_NEW" || ! bash -n "$hlib" || ! bash -n "$copy"; then
+  echo "  BROKEN    H2 a missing verdict read as convicted -- the branch is not in the collector exactly once"; MFAILS=$((MFAILS + 1))
+else
+  out=$(TMPDIR="$W" MUTJOBS_LIB="$hlib" bash "$copy" --judge-probe "$SUT" 2>&1); rc=$?
+  if [ "$rc" = 2 ]; then echo "  BROKEN    H2 a missing verdict read as convicted -- the copy did not run (rc 2)"; MFAILS=$((MFAILS + 1))
+  elif [ "$out" = "$H2_REF" ]; then echo "  SURVIVED  H2 a missing verdict read as convicted"; MFAILS=$((MFAILS + 1))
+  else echo "  convicted H2 a missing verdict read as convicted"; fi
 fi
 
 if [ "$MFAILS" -gt 0 ]; then echo "FAILED: $MFAILS mutant(s) not convicted"; exit 1; fi

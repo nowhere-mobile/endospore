@@ -215,6 +215,7 @@ suite() {  # suite <roamd.sh> [quiet] -> 0 all ok, 1 a case failed, 2 the harnes
       DE_PARK_ROOT="$STATE/coldde"   # as roamd defines it (checked at extraction)
       stop_mediad() { :; }; bt_reset() { return 0; }; log_scrub() { :; }
       drm_wipe() { DRM_LINE=""; }   # NWP-20261203-08: the DRM store wipe is test-drm-wipe.sh's, not this suite's
+      portroot_drop_uid() { PORTROOT_VERDICT=none; }   # NWP-20261223-11: test-portroot-stage.sh runs the real one
       loc_release() { :; }   # NWP-20261016-45: the location globals are test-locglobals.sh's, not this suite's
       md_release() { :; }    # NWP-20261026-05: mobile data is test-mobiledata's, not this suite's
       dt_release() { :; }    # NWP-20261027-05: the device toggles are test-devtoggles's, not this suite's
@@ -238,6 +239,7 @@ suite() {  # suite <roamd.sh> [quiet] -> 0 all ok, 1 a case failed, 2 the harnes
       loc_boot() { LOC_BOOT=stub; }   # NWP-20261016-45: test-locglobals.sh runs the real one
       md_boot() { MD_BOOT=stub; }     # NWP-20261026-05: the mobile-data suite runs the real one
       staging_boot() { STAGING_BOOT=stub; }   # NWP-20261107-01: test-bootsweep-staging.sh runs the real one
+      portroot_boot() { PORTROOT_BOOT=none; }   # NWP-20261223-11: test-portroot-stage.sh runs the real one
       dt_boot() { DT_BOOT=stub; }     # NWP-20261027-05: the device-toggles suite runs the real one
       dr_boot() { DR_BOOT=stub; }     # NWP-20261028-07: the data-roaming suite runs the real one
       hs_release() { HS_VERDICT="OK RELEASED"; }   # NWP-20261028-10: the hotspot suite runs the real one
@@ -245,6 +247,7 @@ suite() {  # suite <roamd.sh> [quiet] -> 0 all ok, 1 a case failed, 2 the harnes
       bootsweep_plog_line() { BS_PLOG=" stub"; }   # NWP-20261201-36: test-bootsweep-plog.sh runs the real one
       reap_pm_census() { RPC_LINE=unread; }   # NWP-20261203-01: test-reap-pm-census.sh runs the real one
       base_retry_add() { :; }; base_retry_run() { BASE_CLEARED=0; BASE_LEFT=0; }   # NWP-20261203-02: test-reap-baseline-retry.sh runs the real ones
+      immersive_confirm_apply() { :; }   # NWP-20261224-09: test-immersive-confirm.sh runs the real one
       # stat -c %u answers 1000 (system) unless sim/owner says "<path> <uid>". chown, chmod and restorecon fail
       # for a path listed in sim/ownfail, sim/chmodfail and sim/rcfail respectively, and each leaves a line in
       # sim/calls whether or not it fails. (A test host cannot chown, nor relabel.)
@@ -318,7 +321,7 @@ suite() {  # suite <roamd.sh> [quiet] -> 0 all ok, 1 a case failed, 2 the harnes
           restore)
             echo "restore $3" >> "$ROOT/sim/restores"
             case "$3" in *'#sys') mkdir -p "$5/ce"; echo rows > "$5/ce/accounts_ce.db"; : > "$ROOT/sim/sys.started" ;; esac
-            if [ "$3" = prof ]; then
+            if [ "$3" = pw-prof ]; then
               for _simd in "$STATE"/in-lanes.*; do
                 [ -d "$_simd" ] || continue
                 _simw=0; while [ ! -e "$ROOT/sim/sys.started" ] && [ "$_simw" -lt 200 ]; do command sleep 0.02; _simw=$((_simw + 1)); done
@@ -328,14 +331,16 @@ suite() {  # suite <roamd.sh> [quiet] -> 0 all ok, 1 a case failed, 2 the harnes
           *) return 1 ;;
         esac
       }
-      pw() { printf '%s\n' "$ROOT/sim/pw"; }
+      # NWP-20261218-06: roamd stages the profile name through pw too; the stub marks a staged name as pw-<value>
+      pw() { if [ "$1" = "$pass" ]; then printf '%s\n' "$ROOT/sim/pw"; else printf 'pw-%s\n' "$1"; fi; }
       pwv() { [ -z "$1" ] || pw "$1"; }
       _se_v=""; _fh_v=""   # set at the top level in the script (NWP-20261205-18)
       od_fetch_data() { return 0; }; od_listed() { return 1; }; od_block_app() { return 0; }; od_unblock_app() { :; }; od_pending_clear() { :; }; od_block_installed() { :; }; od_shipped_prep() { return 0; }; od_park_var() { :; }; od_unf_path() { echo "$STATE/odfetch.$1/unfetched.$2"; }   # NWP-20261130-03
       _ms() { echo 0; }
-      _sum0=0; _sumt=0   # set above the `in` arm in the script (NWP-20261130-08); this harness runs the arm alone under set -u
+      _pc() { _PC=""; }   # NWP-20261224-10: the processes count reads nothing here
+      _sum0=0; _sumt=0; _sum0p=""; _sump=""   # set above the `in` arm in the script (NWP-20261130-08); this harness runs the arm alone under set -u
       for t in stop_mediad usb_host relabel_launcher remap_per_pkg _tlog _ssum acct_restore remap_tree reown_ext_appdata \
-               keystore_push keystore_fetch keystore_restore ks_signin_reset hold_ondemand od_parked_report reap_stale_ondemand reap_orphan_provisioned restorecon \n               uiderrors_floor_take uiderrors_floor_commit tz_surface sroam_surface rec_base_call; do  # NWP-20261010-06: the report's sign-in floor
+               keystore_push keystore_fetch drm_fetch keystore_restore ks_signin_reset hold_ondemand od_parked_report reap_stale_ondemand reap_orphan_provisioned restorecon \n               uiderrors_floor_take uiderrors_floor_commit tz_surface sroam_surface rec_base_call rec_base_sms rec_base_contact rec_base_event; do  # NWP-20261010-06: the report's sign-in floor
         eval "$t() { :; }"
       done
       in_scope_tokens() { printf '+de +media'; }   # NWP-20261113-15: the IN line's scope tokens
@@ -1012,7 +1017,7 @@ suite() {  # suite <roamd.sh> [quiet] -> 0 all ok, 1 a case failed, 2 the harnes
     # NWP-20261122-21: lane S fetches #sys into acct-hold-11 beside the vault; a sign-in that does not land keeps no
     # hold (the failed vault's arm removes it), and a refused one never starts the lane
     case "$t" in
-      blank) chk new "$n lane S asked for #sys beside the failed vault" has "$(cat "$R/sim/restores" 2>/dev/null)" "restore prof#sys" ;;
+      blank) chk new "$n lane S asked for #sys beside the failed vault" has "$(cat "$R/sim/restores" 2>/dev/null)" "restore pw-prof#sys" ;;
       *) chk guard "$n a refusal asks for no restore at all" absent "$R/sim/restores" ;;
     esac
     chk guard "$n ... and no acct-hold-11 is left" absent "$R/data/nowhere/acct-hold-11"

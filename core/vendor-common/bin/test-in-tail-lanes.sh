@@ -91,6 +91,7 @@ TIMINGS='lane-M lane-A lane-K lane-D lane-S de-wait sys-wait in-fg in-join in-ta
 AGENT_SRC='#!/bin/sh
 R=$(dirname "$0")
 case "$1" in restore) ;; *) exit 1 ;; esac
+case "$3" in pw-*) ;; *) echo "bare-profile $3" >> "$R/sim/events"; exit 1 ;; esac   # NWP-20261218-06: the profile arrives through pw
 case "$3" in *"#"*) sc=${3#*#} ;; *) sc=vault ;; esac
 . "$R/sim/case"
 eval "rc=\${RC_$sc:-0}; sl=\${SL_$sc:-0}"
@@ -140,6 +141,9 @@ suite() {  # suite <roamd.sh> <shell> [quiet] -> 0 all ok, 1 a case failed, 2 th
 
   QN=$(fn_of "$f" qn); IST=$(fn_of "$f" in_scope_tokens); KID=$(fn_of "$f" ks_in_dir)
   ACR=$(fn_of "$f" acct_restore); KSF=$(fn_of "$f" keystore_fetch)
+  # NWP-20261219-01: lane K's #drm fetch is test-drm-roam.sh's; here it stages nothing and answers 0
+  [ -z "$KSF" ] || KSF="$KSF
+drm_fetch() { return 0; }"
   ACF=$(fn_of "$f" acct_fetch)   # NWP-20261122-21: lane S's #sys restore; absent before it (acct_restore restored itself)
   RTP=$(fn_of "$f" _restore_tail_prog); RMT=$(fn_of "$f" restore_media_tail)
   IN=$(arm_of "$f" in)
@@ -182,11 +186,12 @@ _ms() { command date +%s%3N; }
 date() { case "${1:-}" in +%s*) command date "$@" ;; *) printf 'DATE\n' ;; esac; }
 rec() { printf 'call %s %s\n' "$1" "$(_ms)" >> "$ROOT/sim/events"; }
 recend() { printf 'end %s %s\n' "$1" "$(_ms)" >> "$ROOT/sim/events"; }
-pw() { printf '%s\n' "$ROOT/sim/pw"; }
+pw() { printf 'pw-%s\n' "$1"; }   # NWP-20261218-06: carries its value, so the agent stub sees the profile staged, never bare
 pwv() { [ -z "$1" ] || pw "$1"; }
 _tlog() { printf 'TIMING %s %s\n' "$1" "$(( $(_ms) - ${2:-0} ))" >> "$ROOT/sim/tlog"; }
 od_fetch_data() { return 0; }; od_listed() { return 1; }; od_block_app() { return 0; }; od_unblock_app() { :; }; od_pending_clear() { :; }; od_block_installed() { :; }; od_shipped_prep() { return 0; }; od_park_var() { :; }; od_unf_path() { echo "$STATE/odfetch.$1/unfetched.$2"; }
-_sum0=0; _sumt=0; _se_v=""; _fh_v=""
+_pc() { _PC=""; }   # NWP-20261224-10: the processes count reads nothing here
+_sum0=0; _sumt=0; _sum0p=""; _sump=""; _se_v=""; _fh_v=""
 acct_mark_file() { return 1; }
 sleep() { command sleep 0.05; }
 mktemp() {
@@ -194,7 +199,7 @@ mktemp() {
   _mt=$(command mktemp "$@") || return 1
   printf '%s\n' "$_mt" >> "$ROOT/sim/mktemps"; printf '%s\n' "$_mt"
 }
-for t in usb_host remap_media_db insert_deferred_media remap_tree reown_ext_appdata keystore_push uiderrors_floor_take _ssum rec_base_call; do
+for t in usb_host remap_media_db insert_deferred_media remap_tree reown_ext_appdata keystore_push uiderrors_floor_take _ssum rec_base_call rec_base_sms rec_base_contact rec_base_event; do
   eval "$t() { :; }"
 done
 for t in relabel_launcher rescan_media ks_signin_reset keystore_restore tz_surface sroam_surface od_parked_report \
@@ -361,12 +366,12 @@ mutate_to() {
 import sys
 m, src, dst = sys.argv[1:]
 s = open(src).read()
-START = '      _ttail=$(_ms); _btrd=$(mktemp -d -p "$STATE" 2>> "$LOG") || _btrd=""\n'
+START = '      _ttail=$(_ms); _pc; _ttp=$_PC; _btrd=$(mktemp -d -p "$STATE" 2>> "$LOG") || _btrd=""\n'
 JOB = '      ( _tbt=$(_ms); bt_reset "$USERDIR"; _btjrc=$?; [ -z "$_btrd" ] || echo "$_btjrc ${BT_RESTORED:-}" > "$_btrd/bt" 2>> "$LOG"; _tlog in-tail-bt "$_tbt" ) &\n'
 PID = '      _btpid=$!\n'
 VERDICT = '    if [ -n "$_innet" ]; then\n'
 JOIN_HEAD = '      _tit=$(_ms); wait "$_btpid" 2>/dev/null; _tlog in-tail-bt-wait "$_tit"\n'
-JOIN_TAIL = '      unset _btrd _btpid _btjrc _btjn _tit _ttail\n'
+JOIN_TAIL = '      unset _btrd _btpid _btjrc _btjn _tit _ttail _ttp\n'
 IN_LINE = '      print -r -- "[roamd] IN $(qn "$name") -> user $uid ($(in_scope_tokens "$_derc" "$_mdrc")) $(date)" >> "$LOG"\n'
 def one(a):
     if s.count(a) != 1:

@@ -47,7 +47,7 @@ mut "B3 the noWalletRenewed reset removed" billing.go \
   "$(one "r'(func forgetBillingLatches[\s\S]*?noWalletRenewedMu\.Lock\(\)\n)\tnoWalletRenewed = map\[string\]\*Wallet\{\}\n'" "lambda m: m.group(1)")"
 # B4: _ALandedSignOutForgetsAfterItsRenewal convicts it: the renewal latches again after the forget.
 mut "B4 the logout-wallet forget moved above the renewal" main.go \
-  "$(one "r'(\t\tgoSafe\(\"logout-wallet\", func\(\) \{\n)(\t\t\tlogoutRenewStep[^\n]*\n\t\t\tlogoutWalletStep[^\n]*\n)(\t\t\tforgetSessionKeys[^\n]*\n)'" "lambda m: m.group(1) + m.group(3) + m.group(2)")"
+  "$(one "r'(\t\tgoSafe\(\"logout-wallet\", func\(\) \{\n)(\t\t\tlogoutRenewStep[^\n]*\n)(\t\t\tlogoutWalletThenForget[^\n]*\n)'" "lambda m: m.group(1) + m.group(3) + m.group(2)")"
 # B5: _TheHelperTakesBothLocks convicts it.
 mut "B5 freeRenewedMu removed from the helper" billing.go \
   "$(one "r'(func forgetBillingLatches\(\) \{\n)\tfreeRenewedMu\.Lock\(\)\n(\tfreeRenewedThrough = map\[string\]int64\{\}\n)\tfreeRenewedMu\.Unlock\(\)\n'" "lambda m: m.group(1) + m.group(2)")"

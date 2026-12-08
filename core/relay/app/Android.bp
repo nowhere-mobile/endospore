@@ -1,0 +1,19 @@
+// NowhereRelay (docs/call-relay.md 6.1; NWP-20261220-17): the call relay app, com.nowhere.relay. Platform-signed like
+// NowherePush (core/vendor-common/Android.bp) and its own package, so libwebrtc stays out of the device-owner process.
+// It registers its own NowherePush endpoint only when the session's relay state is on, so it does nothing while
+// NOWHERE_CALL_RELAY is off (core/agent/relay_flag.go).
+//
+// ⚠ INERT UNTIL THE OPERATOR STAGES IT. No image build reads this file yet. Two edits make it live, by the operator
+// (both files are closed to the farm), together in one change and in this order:
+//   1. editions/endospore/build/stage-vendor.sh: rsync core/relay/app/ to $DEST/relay/, beside pushd's, so this
+//      module lands at vendor/endospore/relay.
+//   2. editions/endospore/endospore.mk: add NowhereRelay to PRODUCT_PACKAGES.
+// Step 2 without step 1 breaks the image build: PRODUCT_PACKAGES would name a module that no Android.bp defines.
+android_app {
+    name: "NowhereRelay",
+    srcs: ["src/**/*.java"],
+    manifest: "AndroidManifest.xml",
+    platform_apis: true,
+    certificate: "platform",
+    optimize: { enabled: false },
+}

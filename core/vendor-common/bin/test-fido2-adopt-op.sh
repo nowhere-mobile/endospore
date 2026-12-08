@@ -103,6 +103,7 @@ run_adopt() {
 : > "$d/ran"
 for x in "$@"; do printf '%s\n' "$x"; done > "$d/agent.argv"
 case "$4" in @file:*) cat "${4#@file:}" > "$d/passfile" ;; esac
+case "$3" in @file:*) cat "${3#@file:}" > "$d/namefile" ;; esac
 if [ "$(cat "$d/mode")" = ok ]; then
 STUB
     printf '  printf "%%s\\n" %s > "$5/.fido2slots.pre"\n  printf "%%s\\n" %s\n' "$(sq "$NEWSPEC")" "$(sq "$HMAC")"
@@ -163,8 +164,12 @@ suite() {  # suite <roamd.sh> <shell> [quiet] -> 0 all ok, 1 a case failed, 2 th
   eq "$(cat "$D/state/.fido2slots" 2>/dev/null)" "$NEWSPEC" "O1 .fido2slots is replaced by the staged .pre"
   [ ! -e "$D/state/.fido2slots.pre" ] && ok "O1 no .fido2slots.pre is left" || no "O1 a .fido2slots.pre is left"
   eq "$(tr '\n' ' ' < "$D/usb" 2>/dev/null)" "on off " "O1 usb_host on, then off"
-  eq "$(sed -n 1p "$D/agent.argv")|$(sed -n 2p "$D/agent.argv")|$(sed -n 3p "$D/agent.argv")|$(sed -n 5p "$D/agent.argv")|$(wc -l < "$D/agent.argv" | tr -d ' ')" \
-    "fido2-adopt|s3|alice|$D/state|5" "O1 argv is fido2-adopt s3 <name> <pass> <statedir>"
+  eq "$(sed -n 1p "$D/agent.argv")|$(sed -n 2p "$D/agent.argv")|$(sed -n 5p "$D/agent.argv")|$(wc -l < "$D/agent.argv" | tr -d ' ')" \
+    "fido2-adopt|s3|$D/state|5" "O1 argv is fido2-adopt s3 <name> <pass> <statedir>"
+  # NWP-20261218-06: the profile name reaches the agent only as an @file:, like the passphrase
+  case "$(sed -n 3p "$D/agent.argv")" in @file:*) ok "O1 the name argument is an @file: reference" ;;
+    *) no "O1 the name argument is '$(sed -n 3p "$D/agent.argv")'" ;; esac
+  eq "$(cat "$D/namefile" 2>/dev/null)" alice "O1 the @file: held the profile name"
   case "$(sed -n 4p "$D/agent.argv")" in @file:*) ok "O1 the passphrase argument is an @file: reference" ;;
     *) no "O1 the passphrase argument is '$(sed -n 4p "$D/agent.argv")'" ;; esac
   eq "$(cat "$D/passfile" 2>/dev/null)" "$SECRET" "O1 the @file: held the passphrase"
@@ -263,6 +268,7 @@ if [ "$MUTATE" = yes ]; then
   mutate 'M6 the ERR-ARGS guard is removed'                               '/ERR-ARGS/d'
   mutate 'M7 bare name in the FAILED line'                                '/FAILED for/ s@\$\(qn "\$name"\)@$name@'
   mutate 'M8 the passphrase is passed in argv'                            's@"\$\(pw "\$pass"\)"@"$pass"@'
+  mutate 'M9 the profile name is passed in argv (NWP-20261218-06)'        's@fido2-adopt s3 "\$\(pw "\$name"\)"@fido2-adopt s3 "$name"@'
   # the runner ignores its shell argument and always runs bash: the identity check must convict it under every non-bash shell
   mutate_runner() {
     local s bad="" want="" cp="$mtmp/suite-runner.sh"

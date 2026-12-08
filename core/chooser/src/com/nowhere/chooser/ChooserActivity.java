@@ -79,6 +79,8 @@ public class ChooserActivity extends Activity {
     private TextView passStrength, genLink;            // #79: create-form strength hint + "Generate" link
     private android.widget.Switch playAtCreateSw;      // NWP-20261124-09: the create form's Google Play question
     private boolean gateGosStore;                      // NWP-20261124-09: the GrapheneOS App Store is installed (Endospore)
+    private TextView createAgreeText;                  // NWP-20261221-02: the create form's OS agreement text (DRAFT)
+    private android.widget.CheckBox createAgreeBox;    // NWP-20261221-02: the create form's agreement tick
     private android.widget.CheckBox createAckBox;      // NWP-20261202-23: the create form's lost-passphrase acknowledgement
     private volatile String createAckReply;            // NWP-20261202-23: the gate's reply; null = not read yet
     private android.os.Handler strengthHandler;        // #79: debounce the CHECK-PASSPHRASE round-trip
@@ -87,7 +89,7 @@ public class ChooserActivity extends Activity {
     private TextView installLine; // NWP-20261208-25: "Installing <app> (<i> of <n>)" under the status line during Finishing up
     private volatile long lastSealTs = 0; // "last active" unix ts streamed by the daemon on a returning login (DIA-20260625-05)
     private TextView toggle; // the create-profile / sign-in mode switch (locked during restore)
-    private android.widget.ImageView gear; // the top bar's Gate settings sliders; accent-tinted when an OS update is available (DIA-20260618-04, NWP-20261211-10)
+    private android.widget.ImageView gear; // the gate shade's Gate settings sliders (the top bar's until NWP-20261224-07); accent-tinted when an OS update is available (DIA-20260618-04, NWP-20261211-10)
     private OwnerGlyphView ownerGlyph; // #136 top-bar "Owner settings" shield (NWP-20261211-10) -> owner mode -> user-0 Settings (field so lockGateForm can dim it mid-login)
     private android.content.BroadcastReceiver screenOffRx; // screen on/off: OTA auto-install + keyboard re-nudge
     private android.os.Handler otaTimer;   // periodic check for the preferred-time auto-install (DIA-20260619-01)
@@ -137,6 +139,7 @@ public class ChooserActivity extends Activity {
     private volatile boolean sawRestoreProgress = false; // #70/#75: the restore emitted progress -> the creds were accepted, so a later failure is a connection issue, not a wrong cred
     private String restoreBarLabel; // NWP-20261208-30: the label the restore bar last showed (UI thread only; null = none yet this sign-in)
     private int restoreBarPct;      // NWP-20261208-30: the percent it showed under that label, so the bar never goes back within it
+    private volatile boolean firstBootCover = false; // NWP-20261224-12: the first-boot cover is up (FirstBootScreen.COVER)
     // P4 (DIA-20260625-13): resumable cold-lock. When the daemon reports a cold-locked session (GET-COLDLOCK),
     // the gate fronts a "Welcome back <name>" prompt -- passphrase only, name known -- that RESUMES the user
     // (verify CE in place -> switch in, no re-download) instead of a fresh restore. resumeAlt drops back to the
@@ -165,6 +168,20 @@ public class ChooserActivity extends Activity {
     private Runnable usbKeyFallback = null;
     private volatile boolean resumeNeedsKey = false; // #81: 2FA cold session -> resume re-asserts the security key
     private volatile boolean resumeNeedsPin = false; // #81 item 4: a PIN-locked cold session -> resume prompts for the numeric PIN, not the passphrase
+    // NWP-20261218-17: the cold-lock PIN pad (backlog section C, "At the cold-lock unlock, a profile with a Session PIN
+    // should get a number pad, not the full keyboard"). With resumeNeedsPin, enterResumeMode hides the passphrase row
+    // and shows pinPadView: a row of dots with the eye, then the keys 1-9, delete, 0 and OK. The digits are in pinPad
+    // and in no EditText. resumePinTaken is the PIN one attempt took from the pad (resumeEntry): a key resume reads it
+    // again at the tap, the USB fallback and Retry, so it lives until the attempt ends (WRONG, a screen-off, leaving
+    // resume mode) or the form opens again (lockGateForm(false) puts it back on the pad: the entry stays typed).
+    private final PinPadState pinPad = new PinPadState();
+    private final char[] pinPadGlyphs = new char[PinPadState.MAX_LENGTH]; // the digits drawn while the eye is on
+    private boolean pinPadShown = false, pinPadRevealed = false;
+    private String resumePinTaken = null;
+    private LinearLayout pinPadView;
+    private TextView pinPadDots;
+    private android.widget.ImageView pinPadEye;
+    private final java.util.ArrayList<View> pinPadKeys = new java.util.ArrayList<>();
     private TextView subTitle, footerView, resumeAlt; // gate views toggled between fresh-login and resume modes
     // NWP-20261211-10: "Trouble signing in?" -- locked with the form during any login (Chester), GONE in resume mode.
     // Its sheet (troubleSheet) and the restore device list (restorePicker) close at screen-off (closeScreenOffSurfaces);
@@ -178,13 +195,39 @@ public class ChooserActivity extends Activity {
     private android.graphics.drawable.Drawable gateArrow;
     private TextView addPhoneLink; // NWP-20260915-09: "Passphrase works on your other phone?" -- shown ONLY after a failed sign-in
     private TextView simUnlockLink; // #162: "SIM locked — enter PIN" -- shown only when a SIM is PIN/PUK-locked
-    private TextView helpIcon;   // #113: circled "?" beside the top-right gear -> the gate's Help (folds in the old "Using a security key?")
+    private TextView helpIcon;   // #113: circled "?" in the gate shade, left of the gear (NWP-20261224-07) -> the gate's Help (folds in the old "Using a security key?")
     private LookGlyphView lookGlyph; // NWP-20261117-25: the gate's sun/moon, left of the help "?" (a field so lockGateForm can dim it)
+    // NWP-20261224-07: the gate's own swipe-down shade (GateShade; docs/product-decisions.md 2026-12-03). GONE until
+    // prepareGateShade; its Brightness slider and Auto switch hold user 0's own setting. gateFormLocked mirrors lockGateForm.
+    private View gateShade;
+    // NWP-20261225-13: the shade follows the finger. The panel is what moves (translationY, -height closed .. 0 open),
+    // the scrim fades with it; gateShadeGen counts every drag and settle, so a stale drag or end action does nothing.
+    private View gateShadePanel, gateShadeScrim;
+    private int gateShadeGen;
+    private android.widget.SeekBar shadeBrightness;
+    private android.widget.Switch shadeAuto;
+    private boolean shadeReading;
+    private boolean gateFormLocked;
+    // NWP-20261225-14: the shade's Wi-Fi and Airplane mode tiles. shadeWifiOn / shadeAirOn hold the LAST READ (null:
+    // unread); a tile shows only that. A tile whose write runs is busy, so an open's read leaves it alone. The Wi-Fi
+    // tile's write is shadeWifi (GateShade.WifiWrite): it keeps the newest Wi-Fi broadcast heard while it runs (RF-001).
+    // shadeNameGen counts the open's reads and the Wi-Fi taps: an older name read never lands over a newer state.
+    private GatePalette shadePal;
+    private LinearLayout shadeWifiTile, shadeAirTile;
+    private TextView shadeWifiSub, shadeAirSub, shadeAirLine;
+    private Boolean shadeWifiOn, shadeAirOn;
+    private final GateShade.WifiWrite shadeWifi = new GateShade.WifiWrite();
+    private boolean shadeAirBusy;
+    private int shadeNameGen;
+    // RF-001 (NWP-20261225-14): airplane mode can turn Wi-Fi off, or back on, some time after its own read settles.
+    // shadeWifiRx hears each Wi-Fi state change and sets the Wi-Fi tile from it (onShadeWifiState), so a later tap
+    // never asks for the state the radio already has. Registered at the first open, cleared in onDestroy.
+    private android.content.BroadcastReceiver shadeWifiRx;
     // task_eefa24b6: the locked kiosk disables the notification shade (lockGate omits LOCK_TASK_FEATURE_NOTIFICATIONS),
     // so the content-free "New message"/"Missed call" notice SmsDeliverReceiver posts is invisible. This in-gate
     // banner is the visible surface: it renders the gate's OWN active nowhere_telephony notifications (still content-
     // free -- line label only) and clears when the owner logs in (cancelTelNotices, task_c65700f5).
-    private TextView noticeBanner;
+    private LinearLayout noticeBanner; // NWP-20261220-24: the "While you were away" card (renderNoticeCard)
     private TextView lossDismiss; // NWP-20261211-18: the Dismiss under noticeBanner; shown only while it lists a "may not have been saved" notice
     private java.util.Set<String> pendingLossKeys; // NWP-20261211-18: the loss-notice keys a DEST_LOSS verify dismisses on success (UI thread)
     private android.app.Dialog noticePopup; // NWP-20261105-06: the one per-notice popup (showNoticePopup); refreshNoticeBanner and onDestroy close it
@@ -439,20 +482,23 @@ public class ChooserActivity extends Activity {
                 | android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
 
         // NWP-20261211-10: the B3 gate (docs/product-decisions.md 2026-11-20, "the gate is redesigned as B3"). From the
-        // top: a bar with the spore, the wordmark and the four corner controls; a side clock with the date and the line
-        // under it; a spacer; the form; and the bottom line with Emergency call. ll is the form block: every view in it
+        // top: a bar with the spore and the wordmark (the four controls are in the gate's shade since NWP-20261224-07); a
+        // side clock with the date and the line under it; a spacer; the form; and the bottom line with Emergency call. ll is the form block: every view in it
         // keeps its object, listener and show/hide rule. Each colour is a GatePalette role: this file holds no literal.
         final GatePalette pal = GatePalette.active();
         LinearLayout gateRoot = new LinearLayout(this);
         gateRoot.setOrientation(LinearLayout.VERTICAL);
         gateRoot.setBackgroundColor(BG);
 
-        // The top bar: padding 14/12/0/28, the spore 30x16, the wordmark (ro.nowhere.brand, never a fixed word), then
-        // the shield, the sun/moon, the help ring and the Gate settings sliders, each a 44dp target with a 19dp glyph.
+        // The top bar: padding 14/12/0/28, the spore 30x16 and the wordmark (ro.nowhere.brand, never a fixed word).
+        // NWP-20261224-07 (docs/product-decisions.md 2026-12-03, the gate shade): the shield, the sun/moon, the help
+        // ring and the Gate settings sliders moved into the gate's own shade (shadeRow below). The bar keeps the
+        // height their 44dp row gave it (14dp padding + 44dp), so the clock and everything under it stay put.
         LinearLayout topBar = new LinearLayout(this);
         topBar.setOrientation(LinearLayout.HORIZONTAL);
         topBar.setGravity(Gravity.CENTER_VERTICAL);
         topBar.setPadding(dp(28), dp(14), dp(12), 0);
+        topBar.setMinimumHeight(dp(58));
         SporeView spore = new SporeView(this);
         topBar.addView(spore, new LinearLayout.LayoutParams(dp(30), dp(16)));
         TextView title = new TextView(this);
@@ -467,11 +513,11 @@ public class ChooserActivity extends Activity {
         topBar.addView(title, titleLp);
         // #136: the "Owner settings" shield -> owner mode. An own-drawn shield+keyhole (NO third-party logo). Shown to
         // everyone like Emergency call (it reveals only that owner mode exists). NWP-20261211-10: it moved from the
-        // bottom-right corner into the top bar, left of the sun/moon, so Emergency call takes the bottom right.
+        // bottom-right corner into the top bar, so Emergency call takes the bottom right; NWP-20261224-07 put it in the
+        // gate's shade, right of the sun/moon.
         ownerGlyph = new OwnerGlyphView(this, pal.glyph, getResources().getDisplayMetrics().density);
         ownerGlyph.setContentDescription("Owner settings");
-        ownerGlyph.setOnClickListener(v -> openOwnerMode());
-        topBar.addView(ownerGlyph, new LinearLayout.LayoutParams(dp(44), dp(44)));
+        ownerGlyph.setOnClickListener(v -> { closeGateShade(); openOwnerMode(); });
         // NWP-20261117-25: the gate's sun/moon. A sun while the gate is dark, a moon while it is light: the glyph shows
         // the look a tap switches to. Anyone at the gate can tap it; no owner passphrase (toggleGateLook). While the
         // owner has made the look owner-only (Owner settings › Appearance, NWP-20261124-15, 2026-11-02 #11) the glyph
@@ -481,10 +527,9 @@ public class ChooserActivity extends Activity {
         boolean lookOwnerOnly = getSharedPreferences("nowhere_gate", MODE_PRIVATE).getBoolean(GateLookGlyph.OWNER_ONLY_KEY, false);
         lookGlyph = new LookGlyphView(this, pal.glyph, getResources().getDisplayMetrics().density, GateLookGlyph.sun(GatePalette.active()));
         lookGlyph.setContentDescription(GateLookGlyph.description(GatePalette.active()));
-        lookGlyph.setOnClickListener(v -> toggleGateLook());
+        lookGlyph.setOnClickListener(v -> { closeGateShade(); toggleGateLook(); });
         if (!GateLookGlyph.shown(lookOwnerOnly)) lookGlyph.setVisibility(View.GONE);
         lookGlyph.setPadding(dp(8), dp(8), dp(8), dp(8));
-        topBar.addView(lookGlyph, new LinearLayout.LayoutParams(dp(44), dp(44)));
         // #113: a circled "?" opens the gate's Help (how to sign in, using a security key, recovery). Stays inside
         // Lock-Task (a setContentView swap and dialogs, no new activity). The ring is 19dp, inset in the 44dp target.
         helpIcon = new TextView(this);
@@ -501,7 +546,6 @@ public class ChooserActivity extends Activity {
         helpRing.setStroke(Math.round(getResources().getDisplayMetrics().density * 1.8f), pal.glyph);
         int ringInset = (dp(44) - dp(19)) / 2;
         helpIcon.setBackground(new android.graphics.drawable.InsetDrawable(helpRing, ringInset));
-        topBar.addView(helpIcon, new LinearLayout.LayoutParams(dp(44), dp(44)));
         helpIcon.setOnClickListener(v -> showGateHelp());
         // Gate settings (DIA-20260618-04): device-config (Store settings / Wi-Fi / Software update) lives behind it. An
         // in-app screen swap (setContentView), so it stays inside Lock-Task. NWP-20261211-10: the sliders glyph,
@@ -512,12 +556,23 @@ public class ChooserActivity extends Activity {
         gear.setScaleType(android.widget.ImageView.ScaleType.FIT_CENTER);
         gear.setPadding(ringInset, ringInset, ringInset, ringInset);
         gear.setContentDescription("Settings"); // #152: a screen reader otherwise announces nothing
-        gear.setOnClickListener(v -> setContentView(buildSettingsScreen()));
-        topBar.addView(gear, new LinearLayout.LayoutParams(dp(44), dp(44)));
+        gear.setOnClickListener(v -> { closeGateShade(); setContentView(buildSettingsScreen()); });
+        // NWP-20261224-07: the four controls, each in a cell with its label under it, in the decided order: the
+        // sun/moon (its existing words, GONE with its label while owner-only), Owner settings, Help, Settings. Each
+        // keeps its object, click, description and 44dp target (shadeCell); only its parent changed.
+        LinearLayout shadeRow = new LinearLayout(this);
+        shadeRow.setOrientation(LinearLayout.HORIZONTAL);
+        shadeRow.setGravity(Gravity.CENTER_HORIZONTAL);
+        LinearLayout lookCell = shadeCell(lookGlyph, GateLookGlyph.description(GatePalette.active()), pal);
+        if (!GateLookGlyph.shown(lookOwnerOnly)) lookCell.setVisibility(View.GONE);
+        shadeRow.addView(lookCell, new LinearLayout.LayoutParams(0, WRAP, 1f));
+        shadeRow.addView(shadeCell(ownerGlyph, "Owner settings", pal), new LinearLayout.LayoutParams(0, WRAP, 1f));
+        shadeRow.addView(shadeCell(helpIcon, "Help", pal), new LinearLayout.LayoutParams(0, WRAP, 1f));
+        shadeRow.addView(shadeCell(gear, "Settings", pal), new LinearLayout.LayoutParams(0, WRAP, 1f));
         gateRoot.addView(topBar, new LinearLayout.LayoutParams(MATCH, WRAP));
 
-        // The side clock (GateClock: time and date only, padding 56/28/0/28), then the line under the date: subTitle,
-        // retargeted to "Welcome back, <name>" in resume mode.
+        // The side clock (GateClock: time and date only, padding 0/28/0/28), then the tagline on its own line under
+        // the date (option B, NWP-20261202-46): subTitle, retargeted to "Welcome back, <name>" in resume mode.
         LinearLayout clockBlock = buildGateClock(pal);
         TextView sub = new TextView(this);
         sub.setText("your phone, nowhere");
@@ -543,30 +598,24 @@ public class ChooserActivity extends Activity {
         // shade the notice would normally use is disabled by Lock Task (see lockGate). Content-free: it renders
         // the notice TITLES, which carry only the owner-set line label per the visibility dial, never the body.
         // Hidden until refreshNoticeBanner finds an active notice; cleared on login by cancelTelNotices.
-        noticeBanner = new TextView(this);
+        // NWP-20261220-24: the "While you were away" card (it replaces the NWP-20261211-10 B3 chip): a header with the
+        // notice count, up to three rows (GateNoticeCard.rows: per line and kind, each with its kind's icon) and
+        // "+N more" past them, drawn by renderNoticeCard. GONE with no notices, so the fields keep their place.
+        noticeBanner = new LinearLayout(this);
+        noticeBanner.setOrientation(LinearLayout.VERTICAL);
         noticeBanner.setVisibility(View.GONE);
         // #152: a polite live region so a screen reader announces an arriving telephony notice when the banner's
         // text changes (refreshNoticeBanner), instead of the blind user never learning a message/call came in.
         noticeBanner.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
-        // NWP-20261211-10: the B3 chip: wraps its text, padding 7/12, radius 16, chipBg with a 1dp chipLn edge, 13sp
-        // chipTx, a 14dp message glyph in accent. refreshNoticeBanner is unchanged: it sets the text, the tap and the
-        // visibility only.
-        noticeBanner.setTextColor(pal.chipTx);
-        noticeBanner.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
-        noticeBanner.setTypeface(GateFonts.body(this, 400));
-        noticeBanner.setPadding(dp(12), dp(7), dp(12), dp(7));
+        // NWP-20261211-10: the B3 chip's surface, kept for the card: radius 16, chipBg with a 1dp chipLn edge. The
+        // chip's text, glyph and padding moved to renderNoticeCard's rows (NWP-20261220-24).
+        noticeBanner.setPadding(dp(14), dp(10), dp(14), dp(10));
         android.graphics.drawable.GradientDrawable noticeBg = new android.graphics.drawable.GradientDrawable();
         noticeBg.setColor(pal.chipBg);
         noticeBg.setCornerRadius(dp(16));
         noticeBg.setStroke(Math.max(1, Math.round(getResources().getDisplayMetrics().density)), pal.chipLn);
         noticeBanner.setBackground(noticeBg);
-        android.graphics.drawable.Drawable chipGlyph = getDrawable(R.drawable.ic_gate_message).mutate();
-        chipGlyph.setTint(ACCENT);
-        chipGlyph.setBounds(0, 0, dp(14), dp(14));
-        noticeBanner.setCompoundDrawablesRelative(chipGlyph, null, null, null);
-        noticeBanner.setCompoundDrawablePadding(dp(6));
-        noticeBanner.setGravity(Gravity.CENTER_VERTICAL);
-        LinearLayout.LayoutParams noticeLp = new LinearLayout.LayoutParams(WRAP, WRAP);
+        LinearLayout.LayoutParams noticeLp = new LinearLayout.LayoutParams(MATCH, WRAP);
         noticeLp.bottomMargin = dp(10);
         ll.addView(noticeBanner, noticeLp);
         // NWP-20261211-18: the Dismiss for the banner's "may not have been saved" notices, end-aligned under it with a
@@ -641,6 +690,8 @@ public class ChooserActivity extends Activity {
         gatePassRow.setGravity(Gravity.CENTER_VERTICAL);
         gatePassRow.addView(PassReveal.wrap(passField, MUTED, gateRevGrp), new LinearLayout.LayoutParams(0, WRAP, 1f));
         ll.addView(gatePassRow, fieldLp(dp(10)));
+        pinPadView = buildPinPad(); // NWP-20261218-17: the cold-lock PIN pad, GONE until a PIN resume shows it
+        ll.addView(pinPadView, fieldLp(dp(10)));
 
         confirmField = field("confirm passphrase", true);
         gateField(confirmField);
@@ -732,6 +783,27 @@ public class ChooserActivity extends Activity {
         LinearLayout.LayoutParams playLp = new LinearLayout.LayoutParams(MATCH, WRAP);
         playLp.bottomMargin = dp(20);
         ll.addView(playAtCreateSw, playLp);
+        // NWP-20261221-02 (docs/product-decisions.md, 2026-12-01, "every legal-acceptance screen is built now with DRAFT
+        // words behind its gate ..."): Create shows the OS agreement's text and its own tick above the acknowledgement,
+        // on every phone, behind the same one gate (OsAgreement.createStep wants both ticks). Unticked and hidden here;
+        // they follow the acknowledgement's rule, OsAgreement.createAckShown. Nothing records the tick.
+        createAgreeText = new TextView(this);
+        createAgreeText.setText(OsAgreement.createAgreeText());
+        createAgreeText.setTextColor(MUTED);
+        createAgreeText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        createAgreeText.setVisibility(View.GONE);
+        LinearLayout.LayoutParams agreeTextLp = new LinearLayout.LayoutParams(MATCH, WRAP);
+        agreeTextLp.bottomMargin = dp(12);
+        ll.addView(createAgreeText, agreeTextLp);
+        createAgreeBox = new android.widget.CheckBox(this);
+        createAgreeBox.setText(OsAgreement.AGREE);
+        createAgreeBox.setTextColor(MUTED);
+        createAgreeBox.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        createAgreeBox.setChecked(false);
+        createAgreeBox.setVisibility(View.GONE);
+        LinearLayout.LayoutParams agreeLp = new LinearLayout.LayoutParams(MATCH, WRAP);
+        agreeLp.bottomMargin = dp(12);
+        ll.addView(createAgreeBox, agreeLp);
         // NWP-20261202-23 (docs/product-decisions.md, 2026-11-10, item 2): Create asks for the first-boot screen's
         // lost-passphrase acknowledgement, every time, behind the same one gate (OsAgreement.createStep). Unticked and
         // hidden here; setCreateMode shows it through OsAgreement.createAckShown. Nothing records the tick.
@@ -887,7 +959,7 @@ public class ChooserActivity extends Activity {
         awaitKeyRetry.setPadding(dp(8), dp(12), dp(8), dp(12));
         awaitKeyRetry.setVisibility(View.GONE);
         awaitKeyRetry.setOnClickListener(v -> {
-            if (resumeMode) { resumeBusy = false; sResumeBusy = false; resume(passField.getText().toString()); return; } // #v
+            if (resumeMode) { resumeBusy = false; sResumeBusy = false; resume(resumeEntry()); return; } // #v
             // Re-run the login with the credentials still in the (dimmed) form, now that the key is present.
             String n = profileField.getText().toString();
             String p = passField.getText().toString();
@@ -981,7 +1053,10 @@ public class ChooserActivity extends Activity {
         simUnlockLink.setOnClickListener(v -> setContentView(buildSimPinScreen()));
 
         // The bottom line (padding 4/28/20/28): the footnote left, Emergency call right. footerView is the footnote alone,
-        // so resume mode hides it and never Emergency call: a kiosk must allow 911.
+        // so resume mode hides it and never Emergency call: a kiosk must allow 911. NWP-20261220-23: the footnote takes
+        // what the row leaves (weight 1) and wraps inside its own column; Emergency call wraps its content, one line,
+        // at least 48dp both ways (emergencyLink), and is the row's last child, so a large font, a large display size or
+        // a long translation never shrinks, truncates or moves it.
         LinearLayout bottomRow = new LinearLayout(this);
         bottomRow.setOrientation(LinearLayout.HORIZONTAL);
         bottomRow.setGravity(Gravity.CENTER_VERTICAL);
@@ -1000,8 +1075,7 @@ public class ChooserActivity extends Activity {
         emerg.setTextColor(pal.dangerText);
         emerg.setTypeface(GateFonts.body(this, 500));
         emerg.setPadding(dp(8), 0, 0, 0);
-        emerg.setMinHeight(dp(44));
-        bottomRow.addView(emerg, new LinearLayout.LayoutParams(WRAP, dp(44)));
+        bottomRow.addView(emerg, new LinearLayout.LayoutParams(WRAP, WRAP));
         gateRoot.addView(bottomRow, new LinearLayout.LayoutParams(MATCH, WRAP));
 
         // The gate SCROLLS. A long status message or the create form otherwise grows the column past the screen and
@@ -1019,9 +1093,16 @@ public class ChooserActivity extends Activity {
         gateScroll.getViewTreeObserver().addOnGlobalFocusChangeListener((was, now) -> {
             if (now == profileField || now == passField || now == confirmField) gateScroll.post(() -> gateKbReveal(gateScroll, gateRoot));
         });
-        android.widget.FrameLayout gateFrame = new android.widget.FrameLayout(this);
+        // NWP-20261224-07: a swipe down from the top edge anywhere on the gate pulls the gate's own shade down with the
+        // finger (GateFrame, NWP-20261225-13); a tap on the handle at the top edge opens it too (openGateShade). Both
+        // start from prepareGateShade. The handle is an overlay: it takes no layout room.
+        GateFrame gateFrame = new GateFrame(this, false);
         gateFrame.setBackgroundColor(BG);
         gateFrame.addView(gateScroll);
+        gateFrame.addView(buildGateHandle(pal), new android.widget.FrameLayout.LayoutParams(dp(88), dp(24),
+                Gravity.TOP | Gravity.CENTER_HORIZONTAL));
+        gateShade = buildGateShade(pal, shadeRow);
+        gateFrame.addView(gateShade, new android.widget.FrameLayout.LayoutParams(MATCH, MATCH));
         gateView = gateFrame;
         setContentView(gateView);
 
@@ -1033,7 +1114,7 @@ public class ChooserActivity extends Activity {
                 // -- BEFORE any key/NFC wait -- so the feedback + escape are immediate (they used to appear only
                 // "much later", after the key-wait, on a 2FA resume). resume() re-asserts the same state below; the
                 // NFC key-wait branch keeps it. Cancel (awaitKeyCancel) drops the pending key-wait + re-enables.
-                String rp0 = passField.getText().toString();
+                String rp0 = resumeEntry(); // NWP-20261218-17: the pad's PIN on a PIN resume, else the passphrase field
                 if (rp0.isEmpty()) { result.setTextColor(MUTED); result.setText(resumeNeedsPin ? "enter your PIN" : "enter your passphrase"); return; }
                 lockGateForm(true);
                 hideKeyboard();
@@ -1082,7 +1163,7 @@ public class ChooserActivity extends Activity {
                         // the exact failure -14 existed to fix, at the precise moment the UI asks for a tap.
                         // The hold is released where the key wait actually ENDS: exitResumeMode / hideRestore /
                         // a successful resume.
-                        if (resumeMode && !resumeBusy) resume(passField.getText().toString());
+                        if (resumeMode && !resumeBusy) resume(resumeEntry());
                     };
                     // Generous window: forcing USB host mode (the fallback) DEGRADES the NFC field, so keep it far
                     // out of the way of a real tap -- the user should never feel rushed / never race the flip. A
@@ -1090,7 +1171,7 @@ public class ChooserActivity extends Activity {
                     nfcArmHandler.postDelayed(nfcResumeUsbFallback, 45000); // ~45s of clean NFC before any USB host-flip
                     return;
                 }
-                resume(passField.getText().toString()); return;
+                resume(rp0); return;
             } // P4: resume a cold-locked session
             String n = profileField.getText().toString();
             String p = passField.getText().toString();
@@ -1107,14 +1188,18 @@ public class ChooserActivity extends Activity {
                 if (!p.equals(confirmField.getText().toString())) {
                     result.setTextColor(MUTED); result.setText("passphrases don't match"); return;
                 }
-                // NWP-20261202-23: the lost-passphrase acknowledgement, behind the OS agreement gate (OsAgreement.createStep)
-                final int ackStep = OsAgreement.createStep(createAckReply, createAckBox != null && createAckBox.isChecked());
+                // NWP-20261202-23: the lost-passphrase acknowledgement, behind the OS agreement gate (OsAgreement.createStep);
+                // NWP-20261221-02: and the OS agreement's own tick. Create goes on only with both.
+                final int ackStep = OsAgreement.createStep(createAckReply, createAgreeBox != null && createAgreeBox.isChecked(),
+                        createAckBox != null && createAckBox.isChecked());
                 if (ackStep == OsAgreement.CREATE_WAIT) {
                     result.setTextColor(MUTED); result.setText(OsAgreement.CREATE_WAIT_TEXT); readCreateAckGate(); return;
                 }
                 if (ackStep == OsAgreement.CREATE_ASK) {
+                    createAgreeText.setVisibility(View.VISIBLE);
+                    createAgreeBox.setVisibility(View.VISIBLE);
                     createAckBox.setVisibility(View.VISIBLE);
-                    result.setTextColor(MUTED); result.setText(OsAgreement.CREATE_ACK_NEED); return;
+                    result.setTextColor(MUTED); result.setText(OsAgreement.CREATE_BOTH_NEED); return;
                 }
                 create(n, p);
             } else {
@@ -1186,23 +1271,35 @@ public class ChooserActivity extends Activity {
         // (System settings, Leave Nowhere, OEM unlocking) to whoever taps first. First-run enforces the same
         // invariant as its step 3; THIS covers every path that does not go through first-run: units that
         // shipped while "Set up later" existed, and managed units, whose baked store means the first-run
-        // entry below (configured=no) never fires. Synchronous and BEFORE the store check on purpose: when
-        // first-run is about to launch, its welcome replaces this screen and the requirement is collected at
-        // step 3 instead -- same invariant, nicer path. switchingIn: a mid-login gate relaunch must never
+        // entry below (configured=no) never fires. Synchronous and BEFORE the store check on purpose.
+        // NWP-20261224-12: while first run is not done, the heal draws a plain cover (nothing to tap) instead of
+        // the enrol screen, which used to flash for the GET-STORE round trip before first run replaced it. The
+        // store answer then chooses (FirstBootScreen.afterStore): configured=no goes to first run, and anything
+        // else -- a baked store, or no answer within DaemonSocket's 30 s bound -- draws the enrol screen, so the
+        // gate still never stands without an owner secret. switchingIn: a mid-login gate relaunch must never
         // throw an enrol screen over the switch choreography (with a secret set this is a no-op there anyway).
         if (!switchingIn && !ownerSecretSet()) {
-            setContentView(buildOwnerEnrollScreen(false));
+            if (FirstBootScreen.atStart(ownerSecretSet(), firstRunDone(), switchingIn) == FirstBootScreen.COVER) {
+                setContentView(buildCoverView("")); firstBootCover = true;
+            } else setContentView(buildOwnerEnrollScreen(false));
         }
         new Thread(() -> {
-            if (sendDaemonLines("GET-STORE\n").contains("configured=no")) {
-                if (firstRunDone()) runOnUiThread(this::showStoreHint);
-                else {
-                    // NWP-20261114-11: only a fresh first run reads the ring signal. A turnkey ring (its baked
-                    // GATEWAY_URL answers configured=yes) or a done first run never gets here, so never sees the screen.
-                    final boolean agreement = OsAgreement.shouldShow(sendDaemon("GET-OS-AGREEMENT\n")) && !osAgreementAccepted();
-                    runOnUiThread(() -> launchFirstRun(agreement));
+            final boolean configuredNo = sendDaemonLines("GET-STORE\n").contains("configured=no");
+            final int next = FirstBootScreen.afterStore(configuredNo, firstRunDone(), ownerSecretSet(), firstBootCover);
+            // NWP-20261114-11: only a fresh first run reads the ring signal. A turnkey ring (its baked GATEWAY_URL
+            // answers configured=yes) or a done first run never gets here, so never sees the screen.
+            final boolean agreement = next == FirstBootScreen.FIRST_RUN
+                    && OsAgreement.shouldShow(sendDaemon("GET-OS-AGREEMENT\n")) && !osAgreementAccepted();
+            if (next == FirstBootScreen.NONE) return;
+            runOnUiThread(() -> {
+                if (next == FirstBootScreen.FIRST_RUN) launchFirstRun(agreement);
+                else if (next == FirstBootScreen.STORE_HINT) showStoreHint();
+                else if (next == FirstBootScreen.ENROL) {
+                    android.util.Log.i("NowhereChooser", "first boot: no configured=no under the cover, enrol screen");
+                    setContentView(buildOwnerEnrollScreen(false));
                 }
-            }
+                firstBootCover = false;
+            });
         }).start();
         // Name the primary user "Nowhere" -- it ships unnamed, so the system shows the generic "Owner"
         // (e.g. on the emergency-info card). Device-owner + platform-signed, so setUserName is permitted.
@@ -1617,6 +1714,7 @@ public class ChooserActivity extends Activity {
         // Chester: never leave the passphrase revealed once the gate loses the foreground (screen off / task
         // switch). Re-mask so a revealed credential can't linger on-screen for the next person to glance at.
         setPassRevealed(false);
+        setPinPadRevealed(false); // NWP-20261218-17: the PIN pad's digits go back to dots
         // #81: mask from the DECOR view, not gateView -- the owner-enrol, SIM-PIN and Wi-Fi screens replace the
         // content view and are not under gateView, so masking that alone would miss exactly the screens whose
         // fields were added last.
@@ -1637,6 +1735,7 @@ public class ChooserActivity extends Activity {
     public void setContentView(android.view.View view) {
         endDeviceVisit(); // NWP-20261124-11: leaving Settings (or rebuilding it) ends its verify
         if (getWindow() != null) PassReveal.maskAll(getWindow().getDecorView());
+        setPinPadRevealed(false); // NWP-20261218-17: the PIN pad is not a RevealBox, so maskAll does not reach it
         super.setContentView(view);
     }
 
@@ -1656,6 +1755,10 @@ public class ChooserActivity extends Activity {
         if (noticeRx != null) {
             try { unregisterReceiver(noticeRx); } catch (Exception ignored) {}
             noticeRx = null;
+        }
+        if (shadeWifiRx != null) {
+            try { unregisterReceiver(shadeWifiRx); } catch (Exception ignored) {}
+            shadeWifiRx = null;
         }
         if (otaTimer != null) {
             otaTimer.removeCallbacks(otaTimeCheck);
@@ -1751,6 +1854,7 @@ public class ChooserActivity extends Activity {
         getWindow().getDecorView().postDelayed(() -> {
             try {
                 if (signingOut || resumeBusy || switchingIn) return; // #50: no input field under the switch cover
+                if (pinPadShown) return; // NWP-20261218-17: a PIN resume has the pad and no field to type in
                 android.app.KeyguardManager km2 = (android.app.KeyguardManager) getSystemService(KEYGUARD_SERVICE);
                 if (android.os.Build.VERSION.SDK_INT >= 27 && (km2 == null || !km2.isKeyguardLocked())) setShowWhenLocked(false);
                 // Target the field the user is actually in (so tapping the passphrase doesn't yank focus back to
@@ -1890,8 +1994,7 @@ public class ChooserActivity extends Activity {
                                 final boolean saved = ReplyCopy.settingSaved(daemonCmd("SET-OTA-TIME\n" + hhmm));
                                 if (saved) OtaTimeReceiver.arm(getApplicationContext(), hhmm);
                                 runOnUiThread(() -> {
-                                    if (!saved) android.widget.Toast.makeText(this,
-                                            "Couldn't save that change — try again.", android.widget.Toast.LENGTH_LONG).show();
+                                    if (!saved) noticeSheet(PopupSheet.Tone.WARNING, "Couldn't save that change — try again.");
                                     onChanged.run();
                                 });
                             }).start();
@@ -1900,8 +2003,7 @@ public class ChooserActivity extends Activity {
                             final boolean saved = ReplyCopy.settingSaved(daemonCmd("SET-OTA-TIME\n"));
                             if (saved) OtaTimeReceiver.cancel(getApplicationContext());
                             runOnUiThread(() -> {
-                                if (!saved) android.widget.Toast.makeText(this,
-                                        "Couldn't save that change — try again.", android.widget.Toast.LENGTH_LONG).show();
+                                if (!saved) noticeSheet(PopupSheet.Tone.WARNING, "Couldn't save that change — try again.");
                                 onChanged.run();
                             });
                         }).start(),
@@ -1922,8 +2024,7 @@ public class ChooserActivity extends Activity {
                 new Thread(() -> {
                     final boolean saved = ReplyCopy.cadenceSaved(daemonCmd("SET-SYNC-INTERVAL\n" + secs[w]));
                     runOnUiThread(() -> {
-                        if (!saved) android.widget.Toast.makeText(this,
-                                "Not changed — the phone didn't save it", android.widget.Toast.LENGTH_LONG).show();
+                        if (!saved) noticeSheet(PopupSheet.Tone.WARNING, "Not changed — the phone didn't save it");
                         onChanged.run();
                     });
                 }).start());
@@ -2387,7 +2488,8 @@ public class ChooserActivity extends Activity {
 
     @Override
     public void onBackPressed() {
-        // No escape from the gate.
+        // No escape from the gate. NWP-20261224-07: Back closes the gate's shade when it is open, and does nothing else.
+        if (gateShade != null && gateShade.getVisibility() == View.VISIBLE) closeGateShade();
     }
 
     @Override
@@ -3295,13 +3397,17 @@ public class ChooserActivity extends Activity {
 
     /** The emergency-dialer link. On EVERY screen that stands where the gate stands: a kiosk must allow 911,
      *  and the NWP-20260903-10 required owner-enrol screen replaces the gate until a secret exists, so it
-     *  must carry this exactly as the gate does. com.android.phone is Lock-Task allow-listed. */
+     *  must carry this exactly as the gate does. com.android.phone is Lock-Task allow-listed. NWP-20261220-23: one line
+     *  (single-line, never ellipsized, so the words are never cut) and a tap target of at least 48dp both ways. */
     private TextView emergencyLink() {
         TextView emerg = new TextView(this);
         emerg.setText("Emergency call");
         emerg.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
         emerg.setTextColor(DANGER); // red -- always available
         emerg.setGravity(Gravity.CENTER);
+        emerg.setSingleLine(true);
+        emerg.setMinHeight(dp(48));
+        emerg.setMinWidth(dp(48));
         emerg.setPadding(dp(8), dp(10), dp(8), dp(8));
         emerg.setOnClickListener(v -> {
             try {
@@ -3314,39 +3420,56 @@ public class ChooserActivity extends Activity {
         return emerg;
     }
 
-    /** NWP-20261211-10: the B3 side clock (docs/product-decisions.md 2026-11-20), padding 56/28/0/28: the hours (120sp
-     *  Space Grotesk Light, title), the minutes (the same, accent) and the date (15sp, secondary, 18dp below). Time and
-     *  date only: nothing here reads a profile, a field or the daemon, so blind login is unchanged. onCreate adds
-     *  subTitle under the date. */
+    /** NWP-20261211-10: the B3 side clock (docs/product-decisions.md 2026-11-20), 28dp in from each side, laid out as
+     *  option B by NWP-20261202-46 (docs/product-decisions.md 2026-12-01): the hour (GateClock.DIGIT_SP Space Grotesk
+     *  Light, title, zero-padded) stacked over the minutes (the same, accent), no row or column between them, then the
+     *  date on one line under them (15sp, secondary). NWP-20261224-08 (120 sp, docs/product-decisions.md 2026-12-03,
+     *  item 4): the block's top padding GateClock.CLOCK_TOP_SP, the minutes pulled up GateClock.MINUTES_PULL_SP
+     *  under the hour and the date GateClock.DATE_TOP_SP under them, so the wordmark-to-hour gap equals the
+     *  minutes-to-date gap, the hour-to-minutes gap is double the 140 sp build's and the date stays where that build put
+     *  it (GateClock's font model holds the arithmetic). Time and date only: nothing here reads a profile, a field or
+     *  the daemon, so blind login is unchanged. onCreate adds subTitle under the date. */
     private LinearLayout buildGateClock(GatePalette pal) {
         LinearLayout block = new LinearLayout(this);
         block.setOrientation(LinearLayout.VERTICAL);
-        block.setPadding(dp(28), dp(56), dp(28), 0);
+        block.setPadding(dp(28), spPx(GateClock.CLOCK_TOP_SP), dp(28), 0);
         android.widget.TextClock hours = GateClock.hours(this);
         clockDigits(hours, pal.title);
         block.addView(hours, new LinearLayout.LayoutParams(WRAP, WRAP));
         android.widget.TextClock minutes = GateClock.minutes(this);
         clockDigits(minutes, pal.accent);
-        block.addView(minutes, new LinearLayout.LayoutParams(WRAP, WRAP));
+        LinearLayout.LayoutParams minutesLp = new LinearLayout.LayoutParams(WRAP, WRAP);
+        minutesLp.topMargin = -spPx(GateClock.MINUTES_PULL_SP);
+        block.addView(minutes, minutesLp);
         android.widget.TextClock date = GateClock.date(this);
-        date.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
-        date.setTextColor(pal.secondary);
-        date.setTypeface(GateFonts.body(this, 400));
+        clockDateLine(date, pal.secondary);
         LinearLayout.LayoutParams dateLp = new LinearLayout.LayoutParams(WRAP, WRAP);
-        dateLp.topMargin = dp(18);
+        dateLp.topMargin = spPx(GateClock.DATE_TOP_SP);
         block.addView(date, dateLp);
         return block;
     }
 
-    /** The clock's digits: 120sp Space Grotesk Light, letter-spacing -5px, line height 0.9. */
+    /** The clock's digits: GateClock.DIGIT_SP (120 sp) Space Grotesk Light, letter-spacing -5px at 120sp in ems (so it
+     *  scales with the digits), line height GateClock.LINE_HEIGHT_SP. */
     private void clockDigits(TextView t, int color) {
-        t.setTextSize(TypedValue.COMPLEX_UNIT_SP, 120);
+        t.setTextSize(TypedValue.COMPLEX_UNIT_SP, GateClock.DIGIT_SP);
         t.setTextColor(color);
         t.setTypeface(GateFonts.heading(this, 300));
-        t.setLetterSpacing(-5f / 120f); // -5px at 120sp, in ems
+        t.setLetterSpacing(-5f / 120f);
         t.setIncludeFontPadding(false);
-        t.setLineHeight(Math.round(TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, 108f,
-                getResources().getDisplayMetrics())));
+        t.setLineHeight(spPx(GateClock.LINE_HEIGHT_SP));
+    }
+
+    /** A line of the clock's date: 15sp Inter Regular. */
+    private void clockDateLine(TextView t, int color) {
+        t.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        t.setTextColor(color);
+        t.setTypeface(GateFonts.body(this, 400));
+    }
+
+    /** sp to px, rounded, under the current font scale. */
+    private int spPx(float sp) {
+        return Math.round(TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, sp, getResources().getDisplayMetrics()));
     }
 
     /** NWP-20261211-10: a gate field at the B3 size: 50dp tall, radius 14, 16sp, fieldBg/fieldLn/fieldTx. */
@@ -3641,7 +3764,8 @@ public class ChooserActivity extends Activity {
     }
 
     /** The Settings screen behind the gate's gear (DIA-20260618-04): device-config that used to clutter the
-     *  gate footer — Wi-Fi, Airplane mode, Software update and About. An in-app setContentView swap (like the
+     *  gate footer — Wi-Fi, Software update and About (Airplane mode is a tile in the gate's shade since
+     *  NWP-20261225-14). An in-app setContentView swap (like the
      *  Store/Wi-Fi/Recover screens), so it stays inside Lock-Task — no new activity, no kiosk escape.
      *  NWP-20261211-15: drawn as the B3 frame S1 (docs/product-decisions.md 2026-11-20): a large title and two cards,
      *  Connection and Software update, with About as a third card below them. The controls are today's. */
@@ -3680,88 +3804,23 @@ public class ChooserActivity extends Activity {
         cards.setPadding(dp(16), dp(28), dp(16), 0);
         ll.addView(cards, new LinearLayout.LayoutParams(MATCH, WRAP));
 
-        // CONNECTION: Wi-Fi, then Airplane mode.
+        // CONNECTION: Wi-Fi alone. NWP-20261225-14 (docs/product-decisions.md 2026-12-03, "the gate shade adds a Wi-Fi
+        // tile and an Airplane mode tile; Airplane mode leaves gate Settings, Wi-Fi stays there too"): Airplane mode is a
+        // tile in the gate's shade now (buildGateShade), and the shade is setGateAirplane's only caller.
         cards.addView(gsLabel("Connection"), new LinearLayout.LayoutParams(MATCH, WRAP));
         final LinearLayout connCard = gsCard();
         cards.addView(connCard, gsGap(8));
 
         // NWP-20261211-15: the Wi-Fi row names the network the phone is on (decision 2026-11-20). It starts at the
-        // row's old subtitle; one thread reads the connected network id and that network's SSID from the device owner's
-        // configured-network list (getSSID is location-gated, forgetWifi reads it the same way), and the name lands only
-        // while this screen is still shown. RAM only, and no log names the network.
+        // row's old subtitle; one thread reads the name (readConnectedSsid), and the name lands only while this screen
+        // is still shown. RAM only, and no log names the network.
         final TextView wifiSub = gsSub(GateWifiName.FALLBACK);
         connCard.addView(gsRow(R.drawable.ic_gate_wifi, ACCENT, "Wi-Fi", wifiSub,
                 v -> setContentView(buildWifiScreen())), new LinearLayout.LayoutParams(MATCH, WRAP));
         new Thread(() -> {
-            String raw = null;
-            try {
-                android.net.wifi.WifiManager wm = (android.net.wifi.WifiManager)
-                        getApplicationContext().getSystemService(WIFI_SERVICE);
-                android.net.wifi.WifiInfo info = wm == null ? null : wm.getConnectionInfo();
-                int netId = info == null ? -1 : info.getNetworkId();
-                java.util.List<android.net.wifi.WifiConfiguration> cfgs = netId == -1 ? null : wm.getConfiguredNetworks();
-                if (cfgs != null) {
-                    for (android.net.wifi.WifiConfiguration c : cfgs) {
-                        if (c.networkId == netId) { raw = c.SSID; break; }
-                    }
-                }
-            } catch (RuntimeException e) {
-                raw = null; // the row keeps its fallback; the exception is not logged, so no line can carry a name
-            }
-            final String name = GateWifiName.label(raw);
+            final String name = GateWifiName.label(readConnectedSsid());
             runOnUiThread(() -> { if (sv.isAttachedToWindow()) wifiSub.setText(name); });
         }, "nowhere-gate-wifiname").start();
-        connCard.addView(gsDivider(), gsDividerLp());
-
-        // Airplane mode beside Wi-Fi (NWP-20261109-21; docs/product-decisions.md, 2026-10-20, Q072). The switch sets
-        // the gate's own value: roamd's dtclaim records it when the next session first comes to the front and
-        // dtrelease puts it back at that session's release. Residual: while a session's record exists (a parked
-        // session), that session's release restores its recorded value over a flip made here. The one write is
-        // ConnectivityManager.setAirplaneMode, never a Settings.Global put of airplane_mode_on: the row alone sends
-        // no broadcast and the radios never move. The switch and apMsg show only what was read back.
-        final android.widget.Switch apSw = GateSwitch.style(new android.widget.Switch(this), GatePalette.active());
-        apSw.setText(GateAirplane.ROW);
-        apSw.setTextColor(INK);
-        apSw.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
-        apSw.setTypeface(GateFonts.body(this, 400));
-        LinearLayout apCol = new LinearLayout(this);
-        apCol.setOrientation(LinearLayout.VERTICAL);
-        apCol.addView(apSw, new LinearLayout.LayoutParams(MATCH, WRAP));
-        TextView apSub = gsSub(GateAirplane.SUB);
-        apCol.addView(apSub, new LinearLayout.LayoutParams(MATCH, WRAP));
-        final TextView apMsg = new TextView(this);
-        apMsg.setTextColor(gp.subtle);
-        apMsg.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
-        apCol.addView(apMsg, new LinearLayout.LayoutParams(MATCH, WRAP));
-        connCard.addView(gsIconRow(R.drawable.ic_gate_airplane, gp.glyph, apCol), new LinearLayout.LayoutParams(MATCH, WRAP));
-        Boolean apOn;
-        try {
-            apOn = android.provider.Settings.Global.getInt(getContentResolver(),
-                    android.provider.Settings.Global.AIRPLANE_MODE_ON, 0) == 1;
-        } catch (Throwable e) {
-            apOn = null;
-        }
-        if (apOn == null) {
-            apSw.setEnabled(false);
-        } else {
-            apSw.setChecked(apOn); // state first, THEN the listener, so loading never writes
-            final android.widget.CompoundButton.OnCheckedChangeListener[] apSelf =
-                    new android.widget.CompoundButton.OnCheckedChangeListener[1];
-            apSelf[0] = (b, want) -> {
-                apSw.setEnabled(false);
-                new Thread(() -> {
-                    final Boolean seen = setGateAirplane(want);
-                    runOnUiThread(() -> {
-                        apSw.setOnCheckedChangeListener(null);
-                        apSw.setChecked(seen != null && seen);
-                        apSw.setOnCheckedChangeListener(apSelf[0]);
-                        apSw.setEnabled(seen != null);
-                        apMsg.setText(GateAirplane.toast(want, seen));
-                    });
-                }, "nowhere-gate-airplane").start();
-            };
-            apSw.setOnCheckedChangeListener(apSelf[0]);
-        }
 
         // Messages & calls (#146) LIVED HERE until DIA-20260813-21. This screen needs no authentication, so
         // the caller's-number opt-in was flippable by anyone holding the locked phone; it now lives in the
@@ -4320,6 +4379,17 @@ public class ChooserActivity extends Activity {
         return sp;
     }
 
+    /** NWP-20261225-16 (docs/product-decisions.md, 2026-12-03: the chooser's toasts go): a notice on the bottom sheet,
+     *  which stays until it is dismissed: "Got it" (green, the one button), Back or a tap outside. WARNING for a
+     *  failure, ROUTINE for a consequence the user must know. Null or empty words, or a gate that is finishing or
+     *  destroyed, show nothing. */
+    private void noticeSheet(PopupSheet.Tone tone, String words) {
+        if (words == null || words.isEmpty() || isFinishing() || isDestroyed()) return;
+        SheetDialog.confirm(this, new PopupSheet.Confirm(tone, words, "", java.util.Collections.emptyList(),
+                java.util.Collections.singletonList(new PopupSheet.Button(PopupSheet.GOT_IT, PopupSheet.Style.GREEN_FILLED))),
+                null, null);
+    }
+
     /** NWP-20261006-12 (Chester: "a clickable link on the version number with a popup with few key points", and "it
      *  should include all changes from whats on the device->the latest version"): the OTA summary. OTA-NOTES answers
      *  from the daemon's memory -- the walk from the offered version back to this one ran in the OTA refresh -- so this
@@ -4489,14 +4559,19 @@ public class ChooserActivity extends Activity {
         android.util.Log.w("NowhereChooser", "no launcher to hand off to (" + ris.size() + " home candidates)");
     }
 
-    /** NWP-20261202-23: read the OS agreement gate for the create form off the UI thread, then show or hide the box.
-     *  Any failure stores "" (hides the box, as on the first-boot screen); the reply is never set back to null. */
+    /** NWP-20261202-23: read the OS agreement gate for the create form off the UI thread, then show or hide the box
+     *  (since NWP-20261221-02 also the agreement text and its box, by the same rule).
+     *  Any failure stores "" (hides them, as on the first-boot screen); the reply is never set back to null. */
     private void readCreateAckGate() {
         new Thread(() -> {
             String r;
             try { r = DaemonSocket.roundTrip("GET-OS-AGREEMENT\n", 5000); } catch (Throwable t) { r = ""; }
             createAckReply = r == null ? "" : r;
             runOnUiThread(() -> {
+                if (createAgreeText != null)
+                    createAgreeText.setVisibility(OsAgreement.createAckShown(createAckReply, createMode) ? View.VISIBLE : View.GONE);
+                if (createAgreeBox != null)
+                    createAgreeBox.setVisibility(OsAgreement.createAckShown(createAckReply, createMode) ? View.VISIBLE : View.GONE);
                 if (createAckBox != null)
                     createAckBox.setVisibility(OsAgreement.createAckShown(createAckReply, createMode) ? View.VISIBLE : View.GONE);
             });
@@ -4513,7 +4588,10 @@ public class ChooserActivity extends Activity {
         genLink.setVisibility(createMode ? View.VISIBLE : View.GONE);       // #79
         playAtCreateSw.setVisibility(PlayAtCreate.offered(gateGosStore, createMode) ? View.VISIBLE : View.GONE); // NWP-20261124-09
         playAtCreateSw.setChecked(false);                                   // NWP-20261124-09: off by default, every time
+        createAgreeText.setVisibility(OsAgreement.createAckShown(createAckReply, createMode) ? View.VISIBLE : View.GONE); // NWP-20261221-02
+        createAgreeBox.setVisibility(OsAgreement.createAckShown(createAckReply, createMode) ? View.VISIBLE : View.GONE); // NWP-20261221-02
         createAckBox.setVisibility(OsAgreement.createAckShown(createAckReply, createMode) ? View.VISIBLE : View.GONE); // NWP-20261202-23
+        createAgreeBox.setChecked(false); // NWP-20261221-02: unticked every time
         createAckBox.setChecked(false); // NWP-20261202-23: unticked every time
         if (createMode) readCreateAckGate(); // NWP-20261202-23: re-read at every entry
         passStrength.setVisibility(View.GONE);                              // #79: reappears once they type
@@ -4924,22 +5002,21 @@ public class ChooserActivity extends Activity {
         if (genLink != null) genLink.setVisibility(View.GONE);           // #79
         if (passStrength != null) passStrength.setVisibility(View.GONE); // #79
         setPassRevealed(false);                                          // re-mask (+ reset toggle) after a Generate reveal
-        // Chester: reveal applies to the alphanumeric passphrase resume; a numeric-PIN resume hides it (the PIN
-        // pad isn't the same masked-text field, and a short PIN is far less error-prone to type).
-        // NWP-20260823-08 (i): the eye stays for a PIN resume too -- it was hidden for needsPin, and
-        // Chester ruled that a bug ("resume from cold lock is missing eye when fido2 is enabled"; a
-        // fido2 profile with a remembered PIN is exactly the needsPin case). A cold PIN typo has no
-        // in-place recovery except falling back to the passphrase path, so seeing what you typed
-        // matters MORE here, not less.
+        // NWP-20260823-08 (i): the eye stays for a PIN resume too -- it was hidden for needsPin, and Chester ruled
+        // that a bug ("resume from cold lock is missing eye when fido2 is enabled"; a fido2 profile with a remembered
+        // PIN is exactly the needsPin case). A cold PIN typo has no in-place recovery except falling back to the
+        // passphrase path, so seeing what you typed matters MORE here, not less. NWP-20261218-17: on a PIN resume
+        // that eye is the pad's own (pinPadEye): dots by default, the digits only while it is on.
         PassReveal.setToggleVisible(passField, true);
-        // #81 item 4: a PIN-locked resume takes a numeric PIN (masked number pad), not the alphanumeric
-        // passphrase. Set the field type AFTER setPassFieldsVisible (which forces text-password) so it sticks.
-        passField.setInputType(needsPin
-                ? (InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_VARIATION_PASSWORD)
-                : (InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD));
-        passField.setHint(needsPin ? "PIN" : "passphrase");
-        // #81: keep the number pad INLINE on the resume screen (NO fullscreen extract UI, which covered our screen
-        // on a wrong-PIN retry), + the Done/tick to submit. setInputType above can reset imeOptions, so set last.
+        // NWP-20261218-17 (backlog section C, "At the cold-lock unlock, a profile with a Session PIN should get a
+        // number pad, not the full keyboard"): a PIN-locked resume (#81 item 4) shows the PIN pad in place of the
+        // passphrase row, no text field and no keyboard; a passphrase resume keeps the field. The field below stays
+        // the passphrase field either way.
+        showPinPad(needsPin);
+        passField.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        passField.setHint("passphrase");
+        // #81: keep the keyboard INLINE on the resume screen (NO fullscreen extract UI), + the Done/tick to submit.
+        // setInputType above can reset imeOptions, so set last.
         passField.setImeOptions(android.view.inputmethod.EditorInfo.IME_ACTION_DONE
                 | android.view.inputmethod.EditorInfo.IME_FLAG_NO_FULLSCREEN
                 | android.view.inputmethod.EditorInfo.IME_FLAG_NO_EXTRACT_UI);
@@ -4977,11 +5054,15 @@ public class ChooserActivity extends Activity {
             result.setText("");
         }
         passField.setText("");
-        passField.requestFocus();
-        // #95: actually SHOW the keyboard for the resume prompt. The onResume nudge fired before this mode
-        // existed (GET-COLDLOCK is async), so without this the wake lands on a keyboard-less passphrase field
-        // (only a manual lock/unlock recovered it). profileField is GONE here, so the nudge picks passField.
-        nudgeGateKeyboard();
+        if (needsPin) {
+            hideKeyboard(); // NWP-20261218-17: the pad is the PIN's keyboard; drop one a fresh-login field raised
+        } else {
+            passField.requestFocus();
+            // #95: actually SHOW the keyboard for the resume prompt. The onResume nudge fired before this mode
+            // existed (GET-COLDLOCK is async), so without this the wake lands on a keyboard-less passphrase field
+            // (only a manual lock/unlock recovered it). profileField is GONE here, so the nudge picks passField.
+            nudgeGateKeyboard();
+        }
         showOtaBanner(otaStatus); // NWP-20261011-05: a MANDATORY update stays on the resume screen; any other leaves it
     }
 
@@ -4998,7 +5079,8 @@ public class ChooserActivity extends Activity {
         getWindow().clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         resumeMode = false;
         resumeName = null; resumeUid = null; resumeNeedsKey = false; resumeNeedsPin = false;
-        // #81 item 4: undo any numeric-PIN field type from a PIN-locked resume, back to the passphrase field.
+        // NWP-20261218-17: leaving resume mode empties and hides the PIN pad and brings the passphrase row back.
+        showPinPad(false);
         passField.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
         passField.setHint("passphrase");
         setPassRevealed(false);                                                     // reset the reveal toggle for the fresh-login gate
@@ -5015,6 +5097,176 @@ public class ChooserActivity extends Activity {
         passField.setText("");
         profileField.requestFocus();
         showOtaBanner(otaStatus); // NWP-20261011-05: back on the fresh-login gate, the banner is tappable again
+    }
+
+    /** NWP-20261218-17: the cold-lock PIN pad -- a row of dots with the eye, then 1 2 3 / 4 5 6 / 7 8 9 / delete 0 OK.
+     *  No EditText: a key appends to pinPad, delete drops the last digit, OK taps unlockBtn (the resume submit).
+     *  Built once in onCreate, GONE until showPinPad(true). The keys and the eye lock with the form (lockGateForm). */
+    private LinearLayout buildPinPad() {
+        LinearLayout pad = new LinearLayout(this);
+        pad.setOrientation(LinearLayout.VERTICAL);
+        pad.setVisibility(View.GONE);
+        LinearLayout dotsRow = new LinearLayout(this);
+        dotsRow.setOrientation(LinearLayout.HORIZONTAL);
+        dotsRow.setGravity(Gravity.CENTER_VERTICAL);
+        GradientDrawable dbg = new GradientDrawable();
+        dbg.setColor(FIELD_BG);
+        dbg.setCornerRadius(dp(14));
+        dbg.setStroke(dp(1), FIELD_LN);
+        dotsRow.setBackground(dbg);
+        dotsRow.setMinimumHeight(dp(50));
+        pinPadDots = new TextView(this);
+        pinPadDots.setTextSize(TypedValue.COMPLEX_UNIT_SP, 20);
+        pinPadDots.setTextColor(FIELD_TX);
+        pinPadDots.setTypeface(GateFonts.body(this, 500));
+        pinPadDots.setLetterSpacing(0.3f);
+        pinPadDots.setGravity(Gravity.CENTER);
+        pinPadDots.setSingleLine(true);
+        // the 44dp eye sits on the right, so pad the left as much to keep the dots centred in the box
+        dotsRow.addView(pinPadDots, new LinearLayout.LayoutParams(0, WRAP, 1f));
+        pinPadDots.setPadding(dp(44), 0, 0, 0);
+        pinPadEye = PassReveal.eye(this, MUTED); // NWP-20260823-08 (i): the eye stays on a PIN resume
+        pinPadEye.setOnClickListener(v -> setPinPadRevealed(!pinPadRevealed));
+        dotsRow.addView(pinPadEye, new LinearLayout.LayoutParams(dp(44), dp(50)));
+        pad.addView(dotsRow, new LinearLayout.LayoutParams(MATCH, WRAP));
+        final char[] keys = "123456789<0>".toCharArray(); // '<' is delete, '>' is OK
+        for (int r = 0; r < 4; r++) {
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            for (int c = 0; c < 3; c++) {
+                final char k = keys[r * 3 + c];
+                TextView key = new TextView(this);
+                key.setGravity(Gravity.CENTER);
+                key.setMinHeight(dp(56));
+                key.setSoundEffectsEnabled(false);
+                key.setTypeface(GateFonts.body(this, 500));
+                GradientDrawable kbg = new GradientDrawable();
+                kbg.setCornerRadius(dp(14));
+                if (k == '>') {
+                    kbg.setColor(ACCENT);
+                    key.setText("OK");
+                    key.setTextColor(ON_ACCENT);
+                    key.setTextSize(TypedValue.COMPLEX_UNIT_SP, 17);
+                    key.setOnClickListener(v -> { if (unlockBtn != null && unlockBtn.isEnabled()) unlockBtn.performClick(); });
+                } else {
+                    kbg.setColor(FIELD_BG);
+                    kbg.setStroke(dp(1), FIELD_LN);
+                    key.setTextColor(FIELD_TX);
+                    key.setTextSize(TypedValue.COMPLEX_UNIT_SP, 22);
+                    if (k == '<') {
+                        key.setText("⌫");
+                        key.setContentDescription("Delete");
+                        key.setOnClickListener(v -> { pinPad.delete(); renderPinPad(); });
+                    } else {
+                        key.setText(keys, r * 3 + c, 1); // the key's own label
+                        key.setOnClickListener(v -> { if (pinPad.append(k)) renderPinPad(); });
+                    }
+                }
+                key.setBackground(kbg);
+                LinearLayout.LayoutParams klp = new LinearLayout.LayoutParams(0, WRAP, 1f);
+                klp.leftMargin = c == 0 ? 0 : dp(5);
+                klp.rightMargin = c == 2 ? 0 : dp(5);
+                row.addView(key, klp);
+                pinPadKeys.add(key);
+            }
+            LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(MATCH, WRAP);
+            rlp.topMargin = dp(10);
+            pad.addView(row, rlp);
+        }
+        return pad;
+    }
+
+    private static final char[] PIN_DOTS = "●●●●●●●●●●●●●●●●".toCharArray();
+
+    /** NWP-20261218-17: one dot per digit, or the digits themselves while the eye is on. The digits go to the view
+     *  from pinPadGlyphs, a char array the gate owns and zeroes; never through a String. */
+    private void renderPinPad() {
+        if (pinPadDots == null) return;
+        int n = pinPad.length();
+        if (pinPadRevealed && n > 0) {
+            for (int i = 0; i < n; i++) pinPadGlyphs[i] = pinPad.charAt(i);
+            java.util.Arrays.fill(pinPadGlyphs, n, pinPadGlyphs.length, '\0');
+            pinPadDots.setText(pinPadGlyphs, 0, n);
+            return;
+        }
+        pinPadDots.setText(PIN_DOTS, 0, n);
+        java.util.Arrays.fill(pinPadGlyphs, '\0');
+    }
+
+    /** NWP-20261218-17: the pad's eye. Off draws dots; on draws the digits. Every re-mask of the gate turns it off. */
+    private void setPinPadRevealed(boolean on) {
+        pinPadRevealed = on;
+        if (pinPadEye != null) PassReveal.showEye(pinPadEye, on, "PIN");
+        renderPinPad();
+    }
+
+    /** NWP-20261218-17: the PIN pad in place of the passphrase row (and its arrow), or the row back. Empties the pad. */
+    private void showPinPad(boolean on) {
+        pinPadShown = on;
+        if (gatePassRow != null) gatePassRow.setVisibility(on ? View.GONE : View.VISIBLE);
+        if (pinPadView != null) pinPadView.setVisibility(on ? View.VISIBLE : View.GONE);
+        clearPinPad();
+    }
+
+    /** NWP-20261218-17: empty the pad, drop the PIN an attempt took, and turn the eye off. A screen-off
+     *  (clearSignInFields), leaving resume mode, a wrong PIN and a resume that switched in all call it. */
+    private void clearPinPad() {
+        pinPad.clear();
+        resumePinTaken = null;
+        setPinPadRevealed(false);
+    }
+
+    /** NWP-20261218-17: what the resume submits -- the PIN pad's PIN on a PIN resume, else the passphrase field's
+     *  text. Every resume submit reads it: the arrow or OK, Retry, the USB fallback and a successful NFC tap. */
+    private String resumeEntry() {
+        return pinPadShown ? takePadPin() : passField.getText().toString();
+    }
+
+    /** NWP-20261218-17: as resumeEntry, but a tap that only builds the NFC verb leaves the pad's digits in place. */
+    private String resumeEntryPeek() {
+        return pinPadShown ? peekPadPin() : passField.getText().toString();
+    }
+
+    /** NWP-20261218-17: the PIN this attempt took, else the pad's digits, which leave the pad (toCharsAndWipe) as the
+     *  String today's resume(String) takes; the char copy is zeroed at once. Empty pad -> "" and nothing is taken. */
+    private String takePadPin() {
+        if (resumePinTaken != null) return resumePinTaken;
+        if (pinPad.length() == 0) return "";
+        char[] c = pinPad.toCharsAndWipe();
+        try {
+            resumePinTaken = new String(c);
+        } finally {
+            java.util.Arrays.fill(c, '\0');
+        }
+        renderPinPad();
+        return resumePinTaken;
+    }
+
+    /** NWP-20261218-17: the PIN this attempt took, else a copy of the pad's digits; the pad keeps them. */
+    private String peekPadPin() {
+        if (resumePinTaken != null) return resumePinTaken;
+        char[] c = new char[pinPad.length()];
+        try {
+            for (int i = 0; i < c.length; i++) c[i] = pinPad.charAt(i);
+            return new String(c);
+        } finally {
+            java.util.Arrays.fill(c, '\0');
+        }
+    }
+
+    /** NWP-20261218-17: the form opened again (lockGateForm(false)) with a PIN this attempt took and did not use up
+     *  (Cancel, a failed switch, "couldn't resume"): put it back on the pad, as the passphrase field keeps its text. */
+    private void returnPinToPad() {
+        String t = resumePinTaken;
+        if (t == null) return;
+        resumePinTaken = null;
+        if (!pinPadShown) return;
+        pinPad.clear();
+        for (int i = 0; i < t.length(); i++) {
+            char c = t.charAt(i);
+            if (c >= '0' && c <= '9') pinPad.append(c);
+        }
+        renderPinPad();
     }
 
     /** P4: resume a cold-locked session. The daemon verifies the typed passphrase against the user's cold CE
@@ -5088,7 +5340,7 @@ public class ChooserActivity extends Activity {
                         switchingInCreate = false; // D2: a resume is never a create
                         lockGate(false);
                         if (switchToUser(fuid, ownedLbls)) {
-                            resumeMode = false; sResumeBusy = false; finish(); // NWP-20261123-20: the resume is done
+                            clearPinPad(); resumeMode = false; sResumeBusy = false; finish(); // NWP-20261123-20: the resume is done
                         } else {
                             lockGate(true); // #130: switch didn't take -> re-kiosk the gate; never strand un-locked
                             switchingIn = false; // #50: switch didn't take -> no cover
@@ -5165,6 +5417,7 @@ public class ChooserActivity extends Activity {
                     }
                     else if (v.kind == ResumeReply.WRONG) { // wrong passphrase/PIN
                         passField.setText("");
+                        clearPinPad(); // NWP-20261218-17: a wrong PIN empties the dots, before the form opens again
                         result.setText(resumeNeedsPin ? "wrong PIN" : "wrong passphrase");
                         resumeFailReenable(); // #iv: no-key -> re-enable + refocus for an immediate retype (a key profile keeps Retry/Cancel)
                     }
@@ -5533,8 +5786,9 @@ public class ChooserActivity extends Activity {
                     // marker's slot spec when the head will not resolve, so the field below may carry the PIN
                     // and the assert still works. The daemon stashes the RESUME assertion in .fido2hmac.resume, which
                     // only RESUME adopts; .fido2hmac.pre is the login `in` op's (NWP-20260924-01).
+                    // NWP-20261218-17: with the pad, the PIN an OK already took, else a copy of the pad's digits.
                     if (resumeNeedsKey) {
-                        box[0] = resumeName; box[1] = passField.getText().toString();
+                        box[0] = resumeName; box[1] = resumeEntryPeek();
                     }
                 } else {
                     box[0] = profileField.getText().toString().trim();
@@ -5621,7 +5875,7 @@ public class ChooserActivity extends Activity {
                     // fallback (the tap is finishing the resume), and clear any resumeBusy left by a premature
                     // "Resume" press so this key-backed resume always fires.
                     if (nfcResumeUsbFallback != null) { nfcArmHandler.removeCallbacks(nfcResumeUsbFallback); nfcResumeUsbFallback = null; }
-                    String p = passField.getText().toString();
+                    String p = resumeEntry(); // NWP-20261218-17: the pad hands its PIN over here when no OK took it first
                     disarmGateNfc();
                     resumeBusy = false; sResumeBusy = false;
                     resume(p, true); // the tap already asserted the key -- do not ask for it again
@@ -5756,22 +6010,30 @@ public class ChooserActivity extends Activity {
             // commits, the user chose a NEW session over "Welcome back", so we reap that superseded session
             // DIRECTLY on success (the chooser is the device owner -> removeUser on the spot; no waiting on the
             // async orphan-sweep). A genuine RESUME goes through resume(), never here -> this can't reap a resume.
+            // NWP-20261225-20: the tap's three probes (GET-COLDLOCK; GET-COLDLOCK-PENDING when it names no uid;
+            // OTA-STATUS) run in TapProbes, which stops at the first that does not answer. Each used to wait out its own
+            // cap, so a wedged daemon held "Getting ready…" for minutes. Silence ends the tap here, before any
+            // credential is used: the same words for every name and passphrase, create or sign-in.
+            final TapProbes.Result tp = TapProbes.run((req, capMs) -> {
+                if ("GET-COLDLOCK\n".equals(req)) return DaemonSocket.roundTrip("GET-COLDLOCK\n", capMs);
+                if ("GET-COLDLOCK-PENDING\n".equals(req)) return DaemonSocket.roundTrip("GET-COLDLOCK-PENDING\n", capMs);
+                if ("OTA-STATUS\n".equals(req)) return String.join("\n", DaemonSocket.roundTripLines("OTA-STATUS\n", capMs));
+                return "";
+            });
+            if (tp.silent) {
+                hideRestore();
+                showMsg(TapProbes.NO_ANSWER);
+                return;
+            }
             int supersedeColdUid = -1;
-            String coldLock0 = ""; // NWP-20261010-16: the same answer decides a create, below
-            try {
-                String cl0 = sendDaemon("GET-COLDLOCK\n").trim();
-                coldLock0 = cl0;
-                if (cl0.startsWith("COLDLOCK ")) {
-                    String r0 = cl0.substring(9).trim();
-                    int s0 = r0.indexOf(' ');
-                    if (s0 > 0) supersedeColdUid = Integer.parseInt(r0.substring(0, s0).trim());
-                }
-            } catch (Throwable ignore) {}
+            String coldLock0 = tp.coldLock; // NWP-20261010-16: the same answer decides a create, below
+            supersedeColdUid = TapProbes.coldLockUid(coldLock0);
             // NWP-20261022-25: a lock no unlock can revoke (a hand-switch's) may still be queued for the worker slot, with
-            // no marker yet: GET-COLDLOCK said NONE. Ask for its uid; it feeds only the reap after a commit.
+            // no marker yet: GET-COLDLOCK said NONE, and TapProbes asked GET-COLDLOCK-PENDING. Its uid feeds only the
+            // reap after a commit.
             int pendingColdUid = -1;
             if (supersedeColdUid <= 0) {
-                try { pendingColdUid = parsePendingColdLock(sendDaemon("GET-COLDLOCK-PENDING\n")); } catch (Throwable ignore) {}
+                pendingColdUid = parsePendingColdLock(tp.pendingReply);
             }
             // NWP-20261010-16: no Create while a cold-locked session is parked -- before the network wait, so the
             // refusal is immediate and online or not. A sign-in (isCreate false) still supersedes the parked session.
@@ -5783,7 +6045,7 @@ public class ChooserActivity extends Activity {
             // NWP-20261101-12 (Q062): an update that is staging or applying ends with a reboot, and that reboot ends any
             // session started now. Say so at the tap, for a create and a sign-in alike, before the parked-credit question
             // and the network wait, and before any credential is read: the same words for every name and passphrase.
-            if (signInHeldForUpdate(otaStatusAndProg()[0])) {
+            if (signInHeldForUpdate(tp.otaState)) {
                 hideRestore();
                 showMsg(UPDATE_INSTALLING_TEXT);
                 return;
@@ -6338,17 +6600,26 @@ public class ChooserActivity extends Activity {
      *  GradientDrawable backgrounds have no disabled state), so dim them explicitly. */
     private void lockGateForm(boolean lock) {
         float a = lock ? 0.4f : 1f;
+        // NWP-20261224-07: a locked form closes the gate's shade, and prepareGateShade refuses to open it (GateShade.mayOpen).
+        gateFormLocked = lock;
+        if (lock) closeGateShade();
         // ownerGlyph = the "Owner settings" glyph (owner mode -> user-0 Settings): it MUST lock with the rest
         // mid-login (Chester) -- it was the one control left live, so user-0 Settings was reachable during a
         // login. Emergency call is the only thing that stays reachable.
         // lookGlyph = the gate's sun/moon (NWP-20261117-25): a tap mid-login would recreate() the gate under it.
         View[] vs = {unlockBtn, profileField, passField, confirmField, toggle, gear, troubleLink,
                 gateCodeField, gateScanLink, genLink, resumeAlt, helpIcon, lookGlyph, ownerGlyph,
-                addPhoneLink, playAtCreateSw, createAckBox};
+                addPhoneLink, playAtCreateSw, createAgreeBox, createAckBox};
         // #81: the reveal toggles are SIBLINGS of the fields inside their wrapper, so disabling the EditText
         // would leave the one control that puts a credential on screen live behind a locked form.
         PassReveal.setToggleEnabled(passField, !lock, a);
         PassReveal.setToggleEnabled(confirmField, !lock, a);
+        // NWP-20261218-17: the PIN pad's keys and eye lock with the form; opening the form puts back a PIN the
+        // attempt took and did not use, as the passphrase field keeps its text.
+        for (View k : pinPadKeys) { k.setEnabled(!lock); k.setAlpha(a); }
+        if (pinPadEye != null) { pinPadEye.setEnabled(!lock); pinPadEye.setAlpha(a); }
+        if (lock) setPinPadRevealed(false);
+        else returnPinToPad();
         for (View v : vs) {
             if (v == null) continue;
             v.setEnabled(!lock);
@@ -6499,12 +6770,15 @@ public class ChooserActivity extends Activity {
         for (EditText f : new EditText[] {profileField, passField, confirmField, gateCodeField}) {
             if (f != null && f.length() > 0) held = true;
         }
+        if (pinPad.length() > 0 || resumePinTaken != null) held = true;
         if (profileField != null) profileField.setText("");
         if (passField != null) passField.setText("");
         if (confirmField != null) confirmField.setText("");
         if (gateCodeField != null) gateCodeField.setText("");
         if (playAtCreateSw != null) playAtCreateSw.setChecked(false); // NWP-20261124-09: the Play question back to off
+        if (createAgreeBox != null) createAgreeBox.setChecked(false); // NWP-20261221-02
         if (createAckBox != null) createAckBox.setChecked(false); // NWP-20261202-23
+        clearPinPad(); // NWP-20261218-17: the PIN pad is a sign-in field too; the PIN an attempt took goes with it
         setPassRevealed(false);
         if (held) android.util.Log.i("NowhereChooser", "screen off: sign-in fields cleared (NWP-20261117-09)");
     }
@@ -6519,6 +6793,7 @@ public class ChooserActivity extends Activity {
         // was still in flight from opening the list afterwards (pickRestoreDevice). The list's callback holds the
         // typed name and passphrase, and the 2026-10-29 rule leaves nothing typed on screen after a screen-off.
         gateSurfaceGen++;
+        closeGateShade(); // NWP-20261224-07: a screen-off closes the gate's shade too
         if (troubleSheet != null) { troubleSheet.dismiss(); troubleSheet = null; }
         if (restorePicker != null) { restorePicker.dismiss(); restorePicker = null; }
         if (snapshotOffer != null && snapshotOffer.isShowing()) {
@@ -7840,12 +8115,16 @@ public class ChooserActivity extends Activity {
                 standDownForOwner(new android.content.Intent(
                         android.provider.Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS));
             } else {
-                // Land on plain Settings with the stock ritual spelled out, rather than on a Developer
-                // options screen Android may refuse to show while the flag is still off.
-                android.widget.Toast.makeText(this,
+                // Spell out the stock ritual on a sheet whose "Open Settings" lands on plain Settings, rather than
+                // on a Developer options screen Android may refuse to show while the flag is still off.
+                // NWP-20261225-16: a dead end with a next step (decision 2026-12-03), so the step is the sheet's
+                // green button and "Not now" stays on this screen.
+                SheetDialog.confirm(this, new PopupSheet.Confirm(PopupSheet.Tone.ROUTINE,
                         "Couldn’t switch Developer options on — tap About phone → Build number seven times, then Developer options.",
-                        android.widget.Toast.LENGTH_LONG).show();
-                standDownForOwner();
+                        "", java.util.Collections.emptyList(),
+                        java.util.Arrays.asList(new PopupSheet.Button("Open Settings", PopupSheet.Style.GREEN_FILLED),
+                                new PopupSheet.Button(PopupSheet.NOT_NOW, PopupSheet.Style.OUTLINED))),
+                        new Runnable[] { () -> standDownForOwner(), null }, null);
             }
         });
         LinearLayout.LayoutParams bp = new LinearLayout.LayoutParams(WRAP, WRAP);
@@ -8471,7 +8750,7 @@ public class ChooserActivity extends Activity {
             } catch (Throwable t) {
                 android.util.Log.w("NowhereChooser", "doze_always_on", t);
                 b.setChecked(!c); // never leave the switch claiming a state we failed to write
-                android.widget.Toast.makeText(this, "Couldn't change that setting", android.widget.Toast.LENGTH_SHORT).show();
+                noticeSheet(PopupSheet.Tone.WARNING, "Couldn't change that setting");
             }
         });
 
@@ -8536,7 +8815,7 @@ public class ChooserActivity extends Activity {
                 b.setOnCheckedChangeListener(null);
                 b.setChecked(!c);
                 b.setOnCheckedChangeListener(this);
-                android.widget.Toast.makeText(ChooserActivity.this, GateLookCopy.FAILED, android.widget.Toast.LENGTH_SHORT).show();
+                noticeSheet(PopupSheet.Tone.WARNING, GateLookCopy.FAILED);
             }
         });
 
@@ -8564,7 +8843,7 @@ public class ChooserActivity extends Activity {
             recreate();
             return;
         }
-        android.widget.Toast.makeText(this, GateLookCopy.FAILED, android.widget.Toast.LENGTH_SHORT).show();
+        noticeSheet(PopupSheet.Tone.WARNING, GateLookCopy.FAILED);
     }
 
     /** NWP-20261107-13 (docs/product-decisions.md, 2026-10-20, dn-1026 #5): the gate's own Mobile data value.
@@ -8614,8 +8893,9 @@ public class ChooserActivity extends Activity {
                         b.setChecked(seen != null && seen);
                         b.setOnCheckedChangeListener(self[0]);
                         b.setEnabled(seen != null);
-                        android.widget.Toast.makeText(this, GateMobileData.toast(want, seen),
-                                android.widget.Toast.LENGTH_SHORT).show();
+                        // NWP-20261225-16: a read that confirms the tap is shown by the switch; anything else warns.
+                        if (seen == null || seen.booleanValue() != want)
+                            noticeSheet(PopupSheet.Tone.WARNING, GateMobileData.toast(want, seen));
                     });
                 }, "nowhere-gate-mobiledata").start();
             };
@@ -8663,9 +8943,65 @@ public class ChooserActivity extends Activity {
         return seen;
     }
 
-    /** NWP-20261109-21: the gate Settings Airplane mode switch's one write (Q072), then a re-read until the phone shows
-     *  it or the bound is spent; returns the LAST read (null: unreadable). Off the UI thread only. A failed write
-     *  reads once and claims nothing. */
+    /** NWP-20261211-15, a method since NWP-20261225-14 (gate Settings' Wi-Fi row and the shade's Wi-Fi tile read it):
+     *  the raw SSID of the connected network, read by the connected network id from the device owner's
+     *  configured-network list (getSSID is location-gated, forgetWifi reads it the same way); null when none is known.
+     *  A RuntimeException leaves null and is not logged, so no line can carry a name. Off the UI thread only. */
+    private String readConnectedSsid() {
+        String raw = null;
+        try {
+            android.net.wifi.WifiManager wm = (android.net.wifi.WifiManager)
+                    getApplicationContext().getSystemService(WIFI_SERVICE);
+            android.net.wifi.WifiInfo info = wm == null ? null : wm.getConnectionInfo();
+            int netId = info == null ? -1 : info.getNetworkId();
+            java.util.List<android.net.wifi.WifiConfiguration> cfgs = netId == -1 ? null : wm.getConfiguredNetworks();
+            if (cfgs != null) {
+                for (android.net.wifi.WifiConfiguration c : cfgs) {
+                    if (c.networkId == netId) { raw = c.SSID; break; }
+                }
+            }
+        } catch (RuntimeException e) {
+            raw = null;
+        }
+        return raw;
+    }
+
+    /** NWP-20261225-14: the shade's Wi-Fi tile's one write (docs/product-decisions.md 2026-12-03), then a re-read until
+     *  the phone shows it or the bound is spent (GateShade.wifiSettled); returns the LAST read (null: unreadable). Off
+     *  the UI thread only. A failed write reads once and claims nothing. Wi-Fi off is user 0's device-wide state and
+     *  survives a reboot; the Wi-Fi screen turns it on again. Its one log line names no network. */
+    private Boolean setGateWifi(boolean want) {
+        boolean wrote = false;
+        android.net.wifi.WifiManager wm = null;
+        try {
+            wm = (android.net.wifi.WifiManager) getApplicationContext().getSystemService(WIFI_SERVICE);
+            wrote = wm.setWifiEnabled(want);
+        } catch (Throwable t) {
+            android.util.Log.w("NowhereChooser", "gate wifi: write failed " + t.getClass().getSimpleName());
+        }
+        final long t0 = android.os.SystemClock.elapsedRealtime();
+        Boolean seen;
+        while (true) {
+            try {
+                seen = wm == null ? null : wm.isWifiEnabled();
+            } catch (Throwable e) {
+                seen = null;
+            }
+            if (!wrote || GateShade.wifiSettled(want, seen, android.os.SystemClock.elapsedRealtime() - t0)) break;
+            android.os.SystemClock.sleep(GateAirplane.STEP_MS);
+        }
+        android.util.Log.i("NowhereChooser", "gate wifi want=" + want + " wrote=" + wrote + " -> seen=" + seen);
+        return seen;
+    }
+
+    /** NWP-20261109-21: the Airplane mode one write (Q072), then a re-read until the phone shows it or the bound is
+     *  spent; returns the LAST read (null: unreadable). Off the UI thread only. A failed write reads once and claims
+     *  nothing. NWP-20261225-14: its one caller is the gate shade's Airplane mode tile (it was gate Settings' switch).
+     *  It sets the gate's own value: roamd's dtclaim records it when the next session first comes to the front and
+     *  dtrelease puts it back at that session's release. Residual: while a session's record exists (a parked session),
+     *  that session's release restores its recorded value over a flip made here. The one write is
+     *  ConnectivityManager.setAirplaneMode, never a Settings.Global put of airplane_mode_on: that alone sends no
+     *  broadcast and the radios never move. */
     private Boolean setGateAirplane(boolean want) {
         boolean wrote = false;
         try {
@@ -9267,7 +9603,9 @@ public class ChooserActivity extends Activity {
                             if (!OwnerLanding.lands(owned, ownerSessionPass != null)) return; // NWP-20261129-12: owner mode ended before the answer: open nothing over the gate
                             if (BindingsRepair.ok(r)) {
                                 setContentView(buildBindingScreen());
-                                android.widget.Toast.makeText(this, line, android.widget.Toast.LENGTH_LONG).show();
+                                // NWP-20261225-16: repaired or replaced means binding again, so it stays on a sheet;
+                                // a clean file is what the reloaded SIM lines show, so it gets no notice.
+                                if (!BindingsRepair.CLEAN.equals(line)) noticeSheet(PopupSheet.Tone.ROUTINE, line);
                                 return;
                             }
                             StatusLine.error(status, line);
@@ -9331,18 +9669,22 @@ public class ChooserActivity extends Activity {
         // when this SIM has a binding line in the GET-BINDINGS reply read here (an unbound SIM answers SET-SIM-RELAY
         // with NOTFOUND); manual entry reads nothing. Its state is that same reply's RELAY-OFF lines. Off the UI thread:
         // GET-BINDINGS waits on the daemon's session lock (NWP-20260924-10). Unbind needs no step: the field goes with the line.
+        // NWP-20261220-21 (call relay R7): while NOWHERE_CALL_RELAY is off the same reply says RELAY-FLAG OFF, and the
+        // switch is not shown (call-relay.md 6.2a); an unread flag shows it.
         if (!manual) {
             final boolean relayOwned = ownerSessionPass != null;
             new Thread(() -> {
                 final java.util.List<String> lines = bindingReply();
                 final java.util.List<String[]> sums = bindingSummaries(lines);
                 final java.util.Set<String> relayOff = RelaySwitch.offIccids(lines);
+                final boolean flagOff = RelaySwitch.flagOff(lines);
                 boolean hasLine = false;
                 if (sums != null && sums != TelArrival.DAMAGED_BINDINGS) for (String[] e : sums) if (e.length >= 5 && iccEq(sim.iccid, e[1])) { hasLine = true; break; }
                 final boolean bound = hasLine;
                 runOnUiThread(() -> {
                     if (!OwnerLanding.lands(relayOwned, ownerSessionPass != null)) return; // owner mode ended before the answer
                     if (!bound) return; // NWP-20261216-07: only a bound SIM has the switch
+                    if (flagOff) return; // NWP-20261220-21: no switch while the relay flag is off
                     final android.widget.Switch relaySw = GateSwitch.style(new android.widget.Switch(this), GatePalette.active());
                     relaySw.setText("Answer on my other phones");
                     relaySw.setTextColor(MUTED); relaySw.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
@@ -9503,8 +9845,7 @@ public class ChooserActivity extends Activity {
                     runOnUiThread(() -> {
                         if (!OwnerLanding.lands(owned, ownerSessionPass != null)) return; // NWP-20261129-12: owner mode ended before the answer: open nothing over the gate
                         if (BindingMarks.mineBack(r)) {
-                            setContentView(buildBindingScreen());
-                            android.widget.Toast.makeText(this, line, android.widget.Toast.LENGTH_LONG).show();
+                            setContentView(buildBindingScreen()); // NWP-20261225-16: the SIM row shows the mark; no notice
                             return;
                         }
                         if (BindingMarks.DONE.equals(out)) { msg.setTextColor(ACCENT); msg.setText(line); }
@@ -9706,10 +10047,9 @@ public class ChooserActivity extends Activity {
                     if (!OwnerLanding.lands(owned, ownerSessionPass != null)) return; // NWP-20261129-12: owner mode ended before the answer: open nothing over the gate
                     if (r.startsWith("OK")) {
                         // #27: don't park "store saved" on the gate's SHARED result view -- it lingered onto the
-                        // gate after Settings -> Store -> back. Clear any stale result + show a transient toast.
+                        // gate after Settings -> Store -> back. Clear any stale result. NWP-20261225-16: no notice;
+                        // leaving the saved form is what shows the save.
                         result.setText("");
-                        android.widget.Toast.makeText(ChooserActivity.this, "Store saved",
-                                android.widget.Toast.LENGTH_SHORT).show();
                         if (storeOnSaved != null) storeOnSaved.run(); else setContentView(gateView); // first-run -> finish
                     } else {
                         save.setEnabled(true);
@@ -10066,8 +10406,7 @@ public class ChooserActivity extends Activity {
             runOnUiThread(() -> {
                 cont.setEnabled(true);
                 if (r.startsWith("OK")) {
-                    android.widget.Toast.makeText(ChooserActivity.this, "Store saved", android.widget.Toast.LENGTH_SHORT).show();
-                    showFirstRunOwner(); // #136: device-passphrase step, then finish
+                    showFirstRunOwner(); // #136: device-passphrase step, then finish. NWP-20261225-16: it shows the save; no notice
                 } else {
                     msg.setTextColor(MUTED);
                     StatusLine.error(msg, r.startsWith("ERR-NET")
@@ -10509,7 +10848,7 @@ public class ChooserActivity extends Activity {
                     connect.setEnabled(true);
                     if (r.startsWith("OK")) {
                         stopScanLocation();
-                        android.widget.Toast.makeText(ChooserActivity.this, "Wi-Fi connected", android.widget.Toast.LENGTH_SHORT).show();
+                        // NWP-20261225-16: no notice; the Wi-Fi row in Settings names the network, and first run moves on.
                         // First-run advances to the store step; otherwise land back on Settings (the screen Wi-Fi
                         // opened from -- the store setup needs Wi-Fi) instead of the gate (DIA-20260618-18). A user
                         // who just wanted to sign in taps Back to the gate.
@@ -11101,11 +11440,9 @@ public class ChooserActivity extends Activity {
         if (awaitKeyRetry != null) awaitKeyRetry.setVisibility(View.GONE);
         getWindow().clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         lockGateForm(false);
-        // #81: a PIN retry must bring back the NUMBER pad, not QWERTY -- re-assert the numeric inputType (the IME
-        // re-bind in nudgeGateKeyboard was defaulting a wrong-PIN retry to the regular keyboard). Mirrors enterResumeMode.
-        passField.setInputType(resumeNeedsPin
-                ? (InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_VARIATION_PASSWORD)
-                : (InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD));
+        // NWP-20261218-17: a PIN retry is on the pad, which lockGateForm(false) just enabled: no field, no keyboard.
+        if (pinPadShown) return;
+        passField.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
         passField.setImeOptions(android.view.inputmethod.EditorInfo.IME_ACTION_DONE
                 | android.view.inputmethod.EditorInfo.IME_FLAG_NO_FULLSCREEN
                 | android.view.inputmethod.EditorInfo.IME_FLAG_NO_EXTRACT_UI); // keep the retry number pad INLINE, not fullscreen
@@ -11154,7 +11491,7 @@ public class ChooserActivity extends Activity {
         runOnUiThread(() -> { result.setTextColor(MUTED); result.setText(m); });
     }
 
-    // NWP-20261119-16: the gate's Help, opened from the top-right "?" (#113 folded the old "Using a security key?" link
+    // NWP-20261119-16: the gate's Help, opened from the "?" (the gate shade's Help button since NWP-20261224-07) (#113 folded the old "Using a security key?" link
     // into it). NWP-20261122-05 (decision 2026-11-02): the gate has its own pages, GateHelpPages (signing in, the gate's
     // Settings, Owner settings, a locked phone); Profile › Help reads HelpPages, the session's set.
     // NWP-20261130-11 (chosen 2026-11-06, NWP-20261105-27): the "?" opens the combo screen, GateHelpScreen, and its tiles
@@ -11162,6 +11499,7 @@ public class ChooserActivity extends Activity {
     // setContentView swap, its topics opening in place (NWP-20261208-26), so it stays inside Lock-Task: no activity, no
     // link. Like Settings, it holds no typed secret, so a screen-off leaves it open.
     private void showGateHelp() {
+        closeGateShade(); // NWP-20261224-07: Help's back returns to gateView, which holds the shade: close it first
         runOnUiThread(() -> setContentView(GateHelpScreen.home(this, GatePalette.active(), gateHelpNav())));
     }
 
@@ -11170,6 +11508,547 @@ public class ChooserActivity extends Activity {
             @Override public void show(View v) { setContentView(v); }
             @Override public void close() { setContentView(gateView); }
         };
+    }
+
+    /** NWP-20261224-07 (docs/product-decisions.md 2026-12-03, "the gate's controls move into one swipe-down shade, which
+     *  adds a brightness control ..."): the one start of every opening, the drag (GateFrame) and the handle's tap
+     *  (openGateShade). It refuses while the form is locked (a sign-in, resume or sign-out runs), reads user 0's
+     *  brightness and mode again, and shows the gate's own view closed: the panel one height up, the scrim clear
+     *  (NWP-20261225-13). Returns false when it refused. Never the system shade. UI thread. NWP-20261225-14: it reads
+     *  the Wi-Fi and Airplane mode tiles again too (readShadeTiles), and from then on hears Wi-Fi state changes
+     *  (listenShadeWifi). */
+    private boolean prepareGateShade() {
+        if (!GateShade.mayOpen(gateFormLocked)) return false;
+        if (gateShade == null || gateShadePanel == null || gateShadeScrim == null) return false;
+        readShadeBrightness();
+        holdGateShade();
+        gateShadePanel.setTranslationY(-gateShadeHeight());
+        gateShadeScrim.setAlpha(0f);
+        readShadeTiles();
+        listenShadeWifi();
+        gateShade.setVisibility(View.VISIBLE);
+        gateShade.bringToFront();
+        return true;
+    }
+
+    /** NWP-20261206-30: a pull-down on the status bar at the gate (SystemUI's systemui-gate-shade-pull.sh, through
+     *  GateShadePullReceiver). It opens the shade on the foreground gate only, and only on the gate's own screen, by
+     *  the same openGateShade as the handle's tap; any thread. */
+    static void onGateShadePull() {
+        final ChooserActivity g = sLiveGate;
+        if (g == null) return;
+        g.runOnUiThread(() -> {
+            if (GateShade.pullOpens(sLiveGate == g, g.gateView != null && g.gateView.isAttachedToWindow(),
+                    g.gateShade != null && g.gateShade.getVisibility() == View.VISIBLE)) g.openGateShade();
+        });
+    }
+
+    /** NWP-20261224-07: the handle's tap opens the gate's shade; NWP-20261225-13: it slides down over SETTLE_MS. */
+    private void openGateShade() {
+        if (!prepareGateShade()) return;
+        settleGateShade(true);
+    }
+
+    /** NWP-20261224-07: hides the gate's shade, sliding it up (NWP-20261225-13); it ends GONE. It runs no route. Safe
+     *  before the shade exists. UI thread. */
+    private void closeGateShade() {
+        settleGateShade(false);
+    }
+
+    /** NWP-20261225-13: stops whatever moves the shade (an animation, a drag) and returns the new generation; a drag
+     *  or an end action from an older generation then does nothing. */
+    private int holdGateShade() {
+        if (gateShadePanel != null) gateShadePanel.animate().cancel();
+        if (gateShadeScrim != null) gateShadeScrim.animate().cancel();
+        return ++gateShadeGen;
+    }
+
+    /** NWP-20261225-13: the panel's height, the drag's full travel. Before the first layout it measures the panel at
+     *  the gate's width, so a first drag never shows an unmeasured shade fully open. */
+    private float gateShadeHeight() {
+        if (gateShadePanel == null) return 0f;
+        int h = gateShadePanel.getHeight();
+        if (h <= 0 && gateView != null && gateView.getWidth() > 0) {
+            gateShadePanel.measure(View.MeasureSpec.makeMeasureSpec(gateView.getWidth(), View.MeasureSpec.EXACTLY),
+                    View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
+            h = gateShadePanel.getMeasuredHeight();
+        }
+        if (h <= 0 && gateView != null) h = gateView.getHeight();
+        return h;
+    }
+
+    /** NWP-20261225-13: slides the shade open (translationY 0, the scrim at SCRIM_ALPHA) or closed (one height up, the
+     *  scrim clear, then GONE) over GateShade.SETTLE_MS. A closed shade only stops moving. UI thread. */
+    private void settleGateShade(boolean open) {
+        final int gen = holdGateShade();
+        if (gateShade == null || gateShadePanel == null || gateShadeScrim == null) return;
+        if (!open && gateShade.getVisibility() != View.VISIBLE) return;
+        gateShadePanel.animate().translationY(open ? 0f : -gateShadeHeight()).setDuration(GateShade.SETTLE_MS)
+                .withEndAction(() -> { if (!open && gen == gateShadeGen) gateShade.setVisibility(View.GONE); });
+        gateShadeScrim.animate().alpha(open ? GateShade.SCRIM_ALPHA : 0f).setDuration(GateShade.SETTLE_MS);
+    }
+
+    /** NWP-20261224-07: sets the slider and Auto from user 0's Settings.System values, writing nothing. */
+    private void readShadeBrightness() {
+        if (shadeBrightness == null || shadeAuto == null) return;
+        int v = 128, mode = 0;
+        try {
+            v = android.provider.Settings.System.getInt(getContentResolver(), android.provider.Settings.System.SCREEN_BRIGHTNESS, 128);
+            mode = android.provider.Settings.System.getInt(getContentResolver(), android.provider.Settings.System.SCREEN_BRIGHTNESS_MODE, 0);
+        } catch (Throwable t) {
+            android.util.Log.w("NowhereChooser", "gate shade: brightness not read");
+        }
+        shadeReading = true;
+        shadeBrightness.setProgress(GateShade.fromSetting(v));
+        shadeAuto.setChecked(mode == 1);
+        shadeReading = false;
+    }
+
+    /** NWP-20261225-14: reads Wi-Fi and airplane mode again, each time the shade opens, and sets each tile that is
+     *  not busy from what was read. The network's name is read on a background thread and lands only while the shade
+     *  is VISIBLE, Wi-Fi still reads on, and no newer read or tap came since. Writes nothing; no log names a network. */
+    private void readShadeTiles() {
+        if (shadeWifiTile == null || shadeAirTile == null) return;
+        final int gen = ++shadeNameGen;
+        if (!shadeAirBusy) {
+            Boolean air;
+            try {
+                air = android.provider.Settings.Global.getInt(getContentResolver(),
+                        android.provider.Settings.Global.AIRPLANE_MODE_ON, 0) == 1;
+            } catch (Throwable t) {
+                air = null;
+            }
+            showShadeAirplane(air != null && air, air);
+        }
+        if (shadeWifi.running()) return;
+        Boolean wifi;
+        try {
+            android.net.wifi.WifiManager wm = (android.net.wifi.WifiManager)
+                    getApplicationContext().getSystemService(WIFI_SERVICE);
+            wifi = wm == null ? null : wm.isWifiEnabled();
+        } catch (Throwable t) {
+            wifi = null;
+        }
+        showShadeWifi(wifi, null);
+        if (Boolean.TRUE.equals(wifi)) readShadeWifiName(gen);
+    }
+
+    /** NWP-20261225-14: the network's name for the Wi-Fi tile, read on a background thread. It lands only while the
+     *  shade is VISIBLE, Wi-Fi still reads on, and no newer read or tap came since (gen). No log names a network. */
+    private void readShadeWifiName(final int gen) {
+        new Thread(() -> {
+            final String raw = readConnectedSsid();
+            runOnUiThread(() -> {
+                if (gen != shadeNameGen || gateShade == null || gateShade.getVisibility() != View.VISIBLE) return;
+                if (shadeWifi.running() || !Boolean.TRUE.equals(shadeWifiOn)) return;
+                shadeWifiSub.setText(GateShade.wifiSub(shadeWifiOn, raw));
+            });
+        }, "nowhere-gate-shade-wifiname").start();
+    }
+
+    /** RF-001 (NWP-20261225-14): registers shadeWifiRx once. Airplane mode moves the Wi-Fi radio on its own, often after
+     *  setGateAirplane's read has settled, so the Wi-Fi tile follows each WIFI_STATE_CHANGED broadcast, not only an
+     *  open or its own tap. The first, sticky broadcast is skipped: readShadeTiles has just read the same state. */
+    private void listenShadeWifi() {
+        if (shadeWifiRx != null) return;
+        shadeWifiRx = new android.content.BroadcastReceiver() {
+            @Override public void onReceive(android.content.Context c, Intent i) {
+                if (i == null || isInitialStickyBroadcast()) return;
+                if (!android.net.wifi.WifiManager.WIFI_STATE_CHANGED_ACTION.equals(i.getAction())) return;
+                onShadeWifiState(i.getIntExtra(android.net.wifi.WifiManager.EXTRA_WIFI_STATE,
+                        android.net.wifi.WifiManager.WIFI_STATE_UNKNOWN));
+            }
+        };
+        try {
+            registerReceiver(shadeWifiRx,
+                    new android.content.IntentFilter(android.net.wifi.WifiManager.WIFI_STATE_CHANGED_ACTION),
+                    android.content.Context.RECEIVER_NOT_EXPORTED);
+        } catch (Throwable t) {
+            shadeWifiRx = null;
+            android.util.Log.w("NowhereChooser", "gate shade: wifi state not heard " + t.getClass().getSimpleName());
+        }
+    }
+
+    /** RF-001 (NWP-20261225-14): one Wi-Fi state change, on the UI thread. While the Wi-Fi tile's own write runs, the
+     *  write keeps the state and its end shows it (tapShadeWifi). Else, while the shade is VISIBLE, the tile shows what
+     *  the state reads (GateShade.wifiFromState): on, off, or unread while the radio moves, which takes no tap. An
+     *  older name read never lands over it. */
+    private void onShadeWifiState(int state) {
+        if (shadeWifiTile == null) return;
+        if (!shadeWifi.hear(state)) return;
+        if (gateShade == null || gateShade.getVisibility() != View.VISIBLE) return;
+        final int gen = ++shadeNameGen;
+        final Boolean wifi = GateShade.wifiFromState(state);
+        showShadeWifi(wifi, null);
+        if (Boolean.TRUE.equals(wifi)) readShadeWifiName(gen);
+    }
+
+    /** NWP-20261225-14: a tap on the Wi-Fi tile. It wants the opposite of the last read, disables the tile and writes
+     *  on a named thread; the tile then shows only what setGateWifi read back. No tap while the tile is unread.
+     *  RF-001: when a Wi-Fi broadcast came while the write (or its name read) ran, for example because the Airplane
+     *  mode tile moved the radio, the tile shows that newest broadcast instead, and reads the name again if it is on. */
+    private void tapShadeWifi() {
+        if (shadeWifiOn == null || shadeWifi.running()) return;
+        final boolean want = !shadeWifiOn;
+        shadeWifi.begin();
+        shadeNameGen++;
+        shadeWifiTile.setEnabled(false);
+        new Thread(() -> {
+            final Boolean seen = setGateWifi(want);
+            final String raw = Boolean.TRUE.equals(seen) ? readConnectedSsid() : null;
+            runOnUiThread(() -> {
+                if (!shadeWifi.heardDuringWrite()) {
+                    shadeWifi.end(seen);
+                    showShadeWifi(seen, raw);
+                    return;
+                }
+                final Boolean now = shadeWifi.end(seen);
+                final int gen = ++shadeNameGen;
+                showShadeWifi(now, null);
+                if (Boolean.TRUE.equals(now)) readShadeWifiName(gen);
+            });
+        }, "nowhere-gate-wifi").start();
+    }
+
+    /** NWP-20261225-14: a tap on the Airplane mode tile, as tapShadeWifi: the opposite of the last read, a named
+     *  thread, and only the read-back on the tile, its subtitle and the offline-session line. */
+    private void tapShadeAirplane() {
+        if (shadeAirOn == null || shadeAirBusy) return;
+        final boolean want = !shadeAirOn;
+        shadeAirBusy = true;
+        shadeAirTile.setEnabled(false);
+        new Thread(() -> {
+            final Boolean seen = setGateAirplane(want);
+            runOnUiThread(() -> {
+                shadeAirBusy = false;
+                showShadeAirplane(want, seen);
+            });
+        }, "nowhere-gate-airplane").start();
+    }
+
+    /** NWP-20261225-14: sets the Wi-Fi tile from a read: its subtitle (GateShade.wifiSub), its fill, and enabled only
+     *  when the read is not null. UI thread. */
+    private void showShadeWifi(Boolean seen, String raw) {
+        shadeWifiOn = seen;
+        shadeWifiSub.setText(GateShade.wifiSub(seen, raw));
+        shadeWifiTile.setEnabled(seen != null);
+        paintShadeTile(shadeWifiTile, seen);
+    }
+
+    /** NWP-20261225-14: sets the Airplane mode tile from a read: its subtitle (GateShade.airplaneSub), its fill, the
+     *  offline-session line (GateAirplane.SUB) VISIBLE only while airplane mode reads on, and enabled only when the
+     *  read is not null. want is what was asked (at an open, the read itself); it chooses only the words. UI thread. */
+    private void showShadeAirplane(boolean want, Boolean seen) {
+        shadeAirOn = seen;
+        shadeAirSub.setText(GateShade.airplaneSub(want, seen));
+        shadeAirLine.setVisibility(Boolean.TRUE.equals(seen) ? View.VISIBLE : View.GONE);
+        shadeAirTile.setEnabled(seen != null);
+        paintShadeTile(shadeAirTile, seen);
+    }
+
+    /** NWP-20261225-14: one of the shade's two tiles: a rounded rect in palette roles (chipBg, a chipLn stroke) holding
+     *  its title over its subtitle. It starts disabled and unread; the first read sets it. */
+    private LinearLayout shadeTile(String title, TextView sub) {
+        LinearLayout tile = new LinearLayout(this);
+        tile.setOrientation(LinearLayout.HORIZONTAL);
+        tile.setGravity(Gravity.CENTER_VERTICAL);
+        tile.setMinimumHeight(dp(64));
+        tile.setPadding(dp(14), dp(10), dp(4), dp(10));
+        LinearLayout col = new LinearLayout(this);
+        col.setOrientation(LinearLayout.VERTICAL);
+        TextView t = new TextView(this);
+        t.setText(title);
+        t.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        t.setTypeface(GateFonts.body(this, 500));
+        t.setSingleLine(true);
+        col.addView(t, new LinearLayout.LayoutParams(WRAP, WRAP));
+        sub.setSingleLine(true);
+        sub.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        col.addView(sub, new LinearLayout.LayoutParams(WRAP, WRAP));
+        tile.addView(col, new LinearLayout.LayoutParams(0, WRAP, 1f));
+        tile.setEnabled(false);
+        paintShadeTile(tile, null);
+        return tile;
+    }
+
+    /** NWP-20261225-14: a tile's colours from a read. On: the accent fill, onAccent words and arrow; else chipBg with a
+     *  chipLn stroke, ink and subtle words, the chevron role on the arrow. Palette roles only, no literal. */
+    private void paintShadeTile(LinearLayout tile, Boolean on) {
+        GatePalette p = shadePal != null ? shadePal : GatePalette.active();
+        boolean lit = Boolean.TRUE.equals(on);
+        GradientDrawable g = new GradientDrawable();
+        g.setCornerRadius(dp(16));
+        g.setColor(lit ? p.accent : p.chipBg);
+        g.setStroke(Math.max(1, dp(1)), lit ? p.accent : p.chipLn);
+        tile.setBackground(g);
+        LinearLayout col = (LinearLayout) tile.getChildAt(0);
+        ((TextView) col.getChildAt(0)).setTextColor(lit ? p.onAccent : p.ink);
+        ((TextView) col.getChildAt(1)).setTextColor(lit ? p.onAccent : p.subtle);
+        if (tile.getChildCount() > 1) {
+            ((android.widget.ImageView) tile.getChildAt(1)).setImageTintList(
+                    android.content.res.ColorStateList.valueOf(lit ? p.onAccent : p.chevron));
+        }
+    }
+
+    /** NWP-20261224-07: one of the shade's four round buttons, with its label under it. The button is a 56dp disc
+     *  (chipBg, a chipLn ring: palette roles, no literal) with the control centred in it. The control keeps its object,
+     *  click, description and 44dp target; the label is its existing word. */
+    private LinearLayout shadeCell(View control, String label, GatePalette pal) {
+        LinearLayout cell = new LinearLayout(this);
+        cell.setOrientation(LinearLayout.VERTICAL);
+        cell.setGravity(Gravity.CENTER_HORIZONTAL);
+        GradientDrawable round = new GradientDrawable();
+        round.setShape(GradientDrawable.OVAL);
+        round.setColor(pal.chipBg);
+        round.setStroke(Math.max(1, dp(1)), pal.chipLn);
+        android.widget.FrameLayout disc = new android.widget.FrameLayout(this);
+        disc.setBackground(round);
+        disc.addView(control, new android.widget.FrameLayout.LayoutParams(dp(44), dp(44), Gravity.CENTER));
+        cell.addView(disc, new LinearLayout.LayoutParams(dp(56), dp(56)));
+        TextView t = new TextView(this);
+        t.setText(label);
+        t.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        t.setTextColor(pal.secondary);
+        t.setGravity(Gravity.CENTER_HORIZONTAL);
+        t.setTypeface(GateFonts.body(this, 400));
+        t.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO); // the control already says it
+        LinearLayout.LayoutParams tLp = new LinearLayout.LayoutParams(WRAP, WRAP);
+        tLp.topMargin = dp(6);
+        cell.addView(t, tLp);
+        return cell;
+    }
+
+    /** NWP-20261224-07: the short handle at the top edge of the gate. A tap opens the gate's shade, for TalkBack and
+     *  for anyone who taps it; a drag from the top edge pulls the shade down (GateFrame, NWP-20261225-13). */
+    private View buildGateHandle(GatePalette pal) {
+        android.widget.FrameLayout hit = new android.widget.FrameLayout(this);
+        View bar = new View(this);
+        GradientDrawable g = new GradientDrawable();
+        g.setColor(pal.glyph);
+        g.setCornerRadius(dp(2));
+        bar.setBackground(g);
+        hit.addView(bar, new android.widget.FrameLayout.LayoutParams(dp(36), dp(4), Gravity.CENTER));
+        hit.setContentDescription(GateShade.HANDLE_DESC);
+        hit.setOnClickListener(v -> openGateShade());
+        return hit;
+    }
+
+    /** NWP-20261224-07: the gate's own shade, GONE until prepareGateShade. From the top: the time (GateShade.time) and the
+     *  date (GateClock.date); Brightness with its slider and Auto, both user 0's own setting; then the four buttons.
+     *  A tap outside the panel, a swipe up or Back closes it. Writes are caught and log no value. */
+    private View buildGateShade(GatePalette pal, LinearLayout shadeRow) {
+        GateFrame shade = new GateFrame(this, true);
+        shade.setVisibility(View.GONE);
+        View scrim = new View(this);
+        scrim.setBackgroundColor(pal.bg);
+        scrim.setAlpha(GateShade.SCRIM_ALPHA);
+        scrim.setOnClickListener(v -> closeGateShade());
+        gateShadeScrim = scrim;
+        shade.addView(scrim, new android.widget.FrameLayout.LayoutParams(MATCH, MATCH));
+
+        LinearLayout panel = new LinearLayout(this);
+        panel.setOrientation(LinearLayout.VERTICAL);
+        panel.setClickable(true); // a tap inside the panel stays in it
+        panel.setPadding(dp(24), dp(28), dp(24), dp(20));
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(pal.panel);
+        bg.setStroke(Math.max(1, dp(1)), pal.panelLn);
+        float r = dp(20);
+        bg.setCornerRadii(new float[] { 0, 0, 0, 0, r, r, r, r });
+        panel.setBackground(bg);
+
+        android.widget.TextClock time = GateShade.time(this);
+        time.setTextSize(TypedValue.COMPLEX_UNIT_SP, 40);
+        time.setTextColor(pal.title);
+        time.setTypeface(GateFonts.heading(this, 300));
+        panel.addView(time, new LinearLayout.LayoutParams(WRAP, WRAP));
+        android.widget.TextClock date = GateClock.date(this);
+        date.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        date.setTextColor(pal.secondary);
+        date.setTypeface(GateFonts.body(this, 400));
+        panel.addView(date, new LinearLayout.LayoutParams(WRAP, WRAP));
+
+        // NWP-20261225-14 (docs/product-decisions.md 2026-12-03, "the gate shade adds a Wi-Fi tile and an Airplane mode
+        // tile ..."): under the date, one row of two equal tiles, Wi-Fi then Airplane mode, and under it the
+        // offline-session line, shown only while airplane mode reads on. A tap writes on a named thread and the tile
+        // shows only what was read back; the Wi-Fi tile's arrow opens the Wi-Fi screen, as gate Settings' row does.
+        shadePal = pal;
+        LinearLayout tiles = new LinearLayout(this);
+        tiles.setOrientation(LinearLayout.HORIZONTAL);
+        shadeWifiSub = gsSub(GateWifiName.FALLBACK);
+        shadeWifiTile = shadeTile(GateShade.WIFI, shadeWifiSub);
+        android.widget.ImageView wifiArrow = gsIcon(R.drawable.ic_gate_chevron, pal.chevron);
+        wifiArrow.setScaleType(android.widget.ImageView.ScaleType.CENTER);
+        wifiArrow.setContentDescription(GateShade.WIFI);
+        wifiArrow.setOnClickListener(v -> { closeGateShade(); setContentView(buildWifiScreen()); });
+        shadeWifiTile.addView(wifiArrow, new LinearLayout.LayoutParams(dp(44), dp(44)));
+        shadeWifiTile.setOnClickListener(v -> tapShadeWifi());
+        shadeAirSub = gsSub(GateShade.airplaneSub(false, null));
+        shadeAirTile = shadeTile(GateAirplane.ROW, shadeAirSub);
+        shadeAirTile.setOnClickListener(v -> tapShadeAirplane());
+        LinearLayout.LayoutParams wifiLp = new LinearLayout.LayoutParams(0, WRAP, 1f);
+        wifiLp.rightMargin = dp(6);
+        tiles.addView(shadeWifiTile, wifiLp);
+        LinearLayout.LayoutParams airLp = new LinearLayout.LayoutParams(0, WRAP, 1f);
+        airLp.leftMargin = dp(6);
+        tiles.addView(shadeAirTile, airLp);
+        LinearLayout.LayoutParams tilesLp = new LinearLayout.LayoutParams(MATCH, WRAP);
+        tilesLp.topMargin = dp(20);
+        panel.addView(tiles, tilesLp);
+        shadeAirLine = new TextView(this);
+        shadeAirLine.setText(GateAirplane.SUB);
+        shadeAirLine.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        shadeAirLine.setTextColor(pal.secondary);
+        shadeAirLine.setTypeface(GateFonts.body(this, 400));
+        shadeAirLine.setVisibility(View.GONE);
+        LinearLayout.LayoutParams airLineLp = new LinearLayout.LayoutParams(MATCH, WRAP);
+        airLineLp.topMargin = dp(8);
+        panel.addView(shadeAirLine, airLineLp);
+
+        TextView bLabel = new TextView(this);
+        bLabel.setText(GateShade.BRIGHTNESS);
+        bLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        bLabel.setTextColor(pal.ink);
+        bLabel.setTypeface(GateFonts.body(this, 500));
+        LinearLayout.LayoutParams bLabelLp = new LinearLayout.LayoutParams(WRAP, WRAP);
+        bLabelLp.topMargin = dp(20);
+        panel.addView(bLabel, bLabelLp);
+        LinearLayout bRow = new LinearLayout(this);
+        bRow.setOrientation(LinearLayout.HORIZONTAL);
+        bRow.setGravity(Gravity.CENTER_VERTICAL);
+        shadeBrightness = new android.widget.SeekBar(this);
+        shadeBrightness.setMax(100);
+        shadeBrightness.setContentDescription(GateShade.BRIGHTNESS);
+        shadeBrightness.setProgressTintList(android.content.res.ColorStateList.valueOf(pal.accent));
+        shadeBrightness.setThumbTintList(android.content.res.ColorStateList.valueOf(pal.accent));
+        shadeBrightness.setOnSeekBarChangeListener(new android.widget.SeekBar.OnSeekBarChangeListener() {
+            @Override public void onProgressChanged(android.widget.SeekBar sb, int p, boolean fromUser) {
+                if (!fromUser || shadeReading) return;
+                try {
+                    android.provider.Settings.System.putInt(getContentResolver(), android.provider.Settings.System.SCREEN_BRIGHTNESS, GateShade.toSetting(p));
+                } catch (Throwable t) {
+                    android.util.Log.w("NowhereChooser", "gate shade: brightness not written");
+                }
+            }
+            @Override public void onStartTrackingTouch(android.widget.SeekBar sb) {}
+            @Override public void onStopTrackingTouch(android.widget.SeekBar sb) {}
+        });
+        bRow.addView(shadeBrightness, new LinearLayout.LayoutParams(0, WRAP, 1f));
+        TextView aLabel = new TextView(this);
+        aLabel.setText(GateShade.AUTO);
+        aLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        aLabel.setTextColor(pal.ink);
+        aLabel.setTypeface(GateFonts.body(this, 400));
+        aLabel.setPadding(dp(12), 0, dp(8), 0);
+        bRow.addView(aLabel, new LinearLayout.LayoutParams(WRAP, WRAP));
+        shadeAuto = GateSwitch.style(new android.widget.Switch(this), GatePalette.active());
+        shadeAuto.setContentDescription(GateShade.AUTO);
+        shadeAuto.setOnCheckedChangeListener((b, on) -> {
+            if (shadeReading) return;
+            try {
+                android.provider.Settings.System.putInt(getContentResolver(), android.provider.Settings.System.SCREEN_BRIGHTNESS_MODE, on ? 1 : 0);
+            } catch (Throwable t) {
+                android.util.Log.w("NowhereChooser", "gate shade: brightness mode not written");
+            }
+        });
+        bRow.addView(shadeAuto, new LinearLayout.LayoutParams(WRAP, WRAP));
+        panel.addView(bRow, new LinearLayout.LayoutParams(MATCH, WRAP));
+
+        LinearLayout.LayoutParams rowLp = new LinearLayout.LayoutParams(MATCH, WRAP);
+        rowLp.topMargin = dp(20);
+        panel.addView(shadeRow, rowLp);
+        shade.addView(panel, new android.widget.FrameLayout.LayoutParams(MATCH, WRAP, Gravity.TOP));
+        gateShadePanel = panel;
+        return shade;
+    }
+
+    /** NWP-20261224-07: the gate's frame and the shade's frame. The gate's (closing = false) starts a drag on a swipe
+     *  down from its top edge (GateShade.opensOnSwipe); the shade's (closing = true) starts one on a swipe up. Neither
+     *  takes a tap or a sideways drag (the Brightness slider), so those still reach the view under the finger.
+     *  NWP-20261225-13: the shade follows the finger. While a drag runs, each move sets the panel's translationY from
+     *  the travel and the scrim's alpha from GateShade.dragFraction; a release settles it open or closed by
+     *  GateShade.settlesOpen with the VelocityTracker's velocity; a cancel settles it closed. A close or a locked form
+     *  during the drag bumps gateShadeGen, and the rest of that drag then does nothing. A locked form never starts a
+     *  drag (GateShade.closesOnSwipe) and its release always settles closed (GateShade.releaseOpens), so a drag cannot
+     *  cancel the close that lockGateForm started. A drag moves the panel from where it stood when the drag took it
+     *  (startTy; GateShade.dragTranslation), so taking it mid-animation never makes it jump. */
+    private final class GateFrame extends android.widget.FrameLayout {
+        private final boolean closing;
+        private float downX, downY;
+        private boolean swiped;
+        private int pointer = -1, dragGen;
+        private float startTy;
+        private android.view.VelocityTracker vt;
+
+        GateFrame(Context c, boolean closing) { super(c); this.closing = closing; }
+
+        @Override public boolean onInterceptTouchEvent(android.view.MotionEvent e) {
+            int a = e.getActionMasked();
+            if (a == android.view.MotionEvent.ACTION_DOWN) {
+                downX = e.getX(); downY = e.getY(); swiped = false; pointer = e.getPointerId(0);
+                dropTracker();
+                vt = android.view.VelocityTracker.obtain();
+                vt.addMovement(e);
+                return false;
+            }
+            if (a == android.view.MotionEvent.ACTION_UP || a == android.view.MotionEvent.ACTION_CANCEL) { dropTracker(); return false; }
+            if (a != android.view.MotionEvent.ACTION_MOVE) return false;
+            int i = e.findPointerIndex(pointer);
+            if (i < 0) return false;
+            if (vt != null) vt.addMovement(e);
+            float slop = android.view.ViewConfiguration.get(getContext()).getScaledTouchSlop();
+            float dx = e.getX(i) - downX, dy = e.getY(i) - downY;
+            if (closing) {
+                if (GateShade.closesOnSwipe(dy, dx, slop, gateFormLocked) && gateShadePanel != null) {
+                    swiped = true; dragGen = holdGateShade(); startTy = gateShadePanel.getTranslationY(); return true;
+                }
+                return false;
+            }
+            if (gateShade != null && gateShade.getVisibility() == View.VISIBLE) return false;
+            if (GateShade.opensOnSwipe(downY, dy, dx, dp(GateShade.EDGE_DP), slop) && prepareGateShade()) {
+                swiped = true; dragGen = gateShadeGen; startTy = gateShadePanel.getTranslationY(); return true;
+            }
+            return false;
+        }
+
+        @Override public boolean onTouchEvent(android.view.MotionEvent e) {
+            if (!swiped) return super.onTouchEvent(e);
+            int a = e.getActionMasked();
+            boolean live = dragGen == gateShadeGen && gateShadePanel != null && gateShadeScrim != null;
+            int i = e.findPointerIndex(pointer);
+            if (vt != null && a != android.view.MotionEvent.ACTION_CANCEL) vt.addMovement(e);
+            float h = gateShadeHeight();
+            if (a == android.view.MotionEvent.ACTION_MOVE) {
+                if (!live || i < 0) return true;
+                float dy = e.getY(i) - downY;
+                float ty = GateShade.dragTranslation(startTy, dy, h);
+                gateShadePanel.setTranslationY(ty);
+                gateShadeScrim.setAlpha(GateShade.SCRIM_ALPHA * GateShade.dragFraction(h + ty, h));
+            } else if (a == android.view.MotionEvent.ACTION_UP) {
+                if (live) {
+                    float vy = 0f;
+                    if (vt != null) { vt.computeCurrentVelocity(1000); vy = vt.getYVelocity(pointer); }
+                    float fling = android.view.ViewConfiguration.get(getContext()).getScaledMinimumFlingVelocity();
+                    settleGateShade(GateShade.releaseOpens(gateFormLocked, GateShade.dragFraction(h + gateShadePanel.getTranslationY(), h), vy, fling));
+                }
+                swiped = false;
+                dropTracker();
+            } else if (a == android.view.MotionEvent.ACTION_CANCEL) {
+                if (live) settleGateShade(false);
+                swiped = false;
+                dropTracker();
+            }
+            return true;
+        }
+
+        @Override protected void onDetachedFromWindow() {
+            dropTracker();
+            super.onDetachedFromWindow();
+        }
+
+        private void dropTracker() {
+            if (vt != null) { vt.recycle(); vt = null; }
+        }
     }
 
     // #113: whether the multi-device "Restore from another device" gate link is shown. Off until #91 ships;
@@ -11772,6 +12651,7 @@ public class ChooserActivity extends Activity {
                     }
                     sScreenOn = false; // ACTION_SCREEN_OFF
                     idleTrace("screen off");
+                    ConvergeSwapRelay.screenOff(appCtx); // NWP-20261220-08: no app is on screen: swap the lost ones
                     // #29: arm only on the FIRST screen-off after the last unlock. Re-arming on every screen-off
                     // let a glance/notification (screen on->off without an unlock) restart the countdown, so the
                     // backstop could never elapse. The timer now counts continuously from the lock.
@@ -12315,8 +13195,14 @@ public class ChooserActivity extends Activity {
                     if (prefetchArmedState) { pollDaemon("PREFETCH-DISARM\n"); prefetchArmedState = false; }
                     if (rekeySent != null) { pollDaemon("REKEY-DISARM\n"); rekeySent = null; }
                     sweepNetUid = -1; // NWP-20261112-11: a resume's own kick runs the sweep; never re-kick across the gate
+                    FreeFullNotice.end(app); // NWP-20261218-10: the free-full notice and its latch end with the session
+                    DiscardNowRelay.end(app); // NWP-20261220-04: the discard relay's stamp and latch end with the session
+                    ConvergeSwapRelay.end(app); // NWP-20261220-08: the swap trigger ends with the session
                     continue;
                 }
+                FreeFullNotice.tick(app, uid); // NWP-20261218-10: FREE-FULL at most every 10 min, off this thread
+                DiscardNowRelay.tick(app, uid); // NWP-20261220-04: GET-SEAL-LANDED at most every 60 s, off this thread
+                ConvergeSwapRelay.tick(app, uid); // NWP-20261220-08: a landed save triggers the swap of lost apps
                 // #131: re-assert launcher3 as HOME now that the roamed user is actually RUNNING (foreground). The
                 // pre-switch ensureRoamedHomeRole races on a fresh user's role service (addRoleHolderAsUser returns
                 // ok=false), leaving HOME ambiguous -> the intermittent "Use Launcher as Home" resolver. Here the
@@ -12379,7 +13265,8 @@ public class ChooserActivity extends Activity {
                     postMediaNotice(app, uid, loadLine);
                     mediaShownForUid = uid;
                 } else if (MediaStatus.restoring(restLine) != null) { // after-gate #media restore -> byte bar
-                    postMediaNotice(app, uid, restLine, MediaStatus.restoreWaiting(mr)); // NWP-20261207-11: parked
+                    // NWP-20261207-11: parked; NWP-20261218-03: only held app files left -> the finished form
+                    postMediaNotice(app, uid, restLine, MediaStatus.restoreWaiting(mr), MediaStatus.restoreHeld(mr));
                     mediaShownForUid = uid;
                 } else if (prefetchActive) {          // background (T2) prefetch -> generic indeterminate notice
                     postMediaNotice(app, uid, "PREFETCH");
@@ -13423,16 +14310,28 @@ public class ChooserActivity extends Activity {
      *  spaces). Determinate bar when the total is known; indeterminate otherwise. NWP-20261202-28: or mediad's
      *  "RESTORING <done B> <total B> <files left>" line -> MediaStatus.RESTORING_TITLE with a byte bar, no advisory
      *  and no file name; a RESTORING line MediaStatus.restoring refuses posts nothing. */
-    private static void postMediaNotice(Context app, int uid, String status) { postMediaNotice(app, uid, status, false); }
+    private static void postMediaNotice(Context app, int uid, String status) { postMediaNotice(app, uid, status, false, 0); }
+
+    /** NWP-20261218-03: the uid and count the finished RESTORING form was last posted with, null when another form
+     *  (or none) was posted since. The poller asks every tick; posting the same finished form again would bring back a
+     *  notice the user dismissed. */
+    private static volatile String mediaFinishedPosted = null;
 
     /** postMediaNotice with the parked state (NWP-20261207-11): when waiting, the RESTORING form's body reads
-     *  MediaStatus.WAITING_BODY in place of the byte count; the title and the bar stay. */
-    private static void postMediaNotice(Context app, int uid, String status, boolean waiting) {
+     *  MediaStatus.WAITING_BODY in place of the byte count; the title and the bar stay. NWP-20261218-03: with heldApps
+     *  above 0 and not waiting, only parked apps' held files are left, so the RESTORING form takes its finished form
+     *  (MediaStatus.restoreFinished): MediaStatus.RESTORED_TITLE, MediaStatus.heldBody, no bar, not ongoing, posted
+     *  once per count so a dismissal holds. */
+    private static void postMediaNotice(Context app, int uid, String status, boolean waiting, int heldApps) {
         try {
             long[] rest = null;
+            boolean finished = false;
             if (status.startsWith("RESTORING")) {
                 rest = MediaStatus.restoring(status);
                 if (rest == null) return; // an unparseable RESTORING line posts nothing
+                finished = MediaStatus.restoreFinished(waiting, heldApps);
+                String key = uid + ":" + heldApps;
+                if (finished && key.equals(mediaFinishedPosted)) return; // posted already: a dismissal holds
             }
             boolean prefetch = status.startsWith("PREFETCH"); // #90/#129: a T2 background prefetch (not an on-access LOADING) -> generic title, no byte count
             String[] f = status.split(" ", 5); // LOADING, done, total, nfiles, name...
@@ -13456,10 +14355,10 @@ public class ChooserActivity extends Activity {
                 done = rest[0];
                 total = rest[1];
             }
-            String title = rest != null ? MediaStatus.RESTORING_TITLE
+            String title = rest != null ? MediaStatus.restoreTitle(waiting, heldApps)
                     : prefetch ? "Downloading offline media"
                     : (fname.isEmpty() ? "Loading your media" : "Loading " + prettyMediaName(fname));
-            String body = rest != null ? (waiting ? MediaStatus.WAITING_BODY : humanBytes(done) + " / " + humanBytes(total))
+            String body = rest != null ? MediaStatus.restoreBody(waiting, heldApps, humanBytes(done) + " / " + humanBytes(total))
                     : prefetch ? "Getting your maps & files ready to use offline"
                     : ((total > 0 ? humanBytes(done) + " / " + humanBytes(total) : humanBytes(done))
                        + (nfiles > 1 ? "  (+" + (nfiles - 1) + " more)" : ""));
@@ -13472,10 +14371,12 @@ public class ChooserActivity extends Activity {
                     .setSmallIcon(R.drawable.ic_nowhere_notif) // #i: our mono spore-glyph (notification small icons are tinted single-color)
                     .setContentTitle(title)
                     .setContentText(body)
-                    .setOngoing(true)
+                    .setOngoing(!finished)
                     .setShowWhen(false);
             if (rest == null) b.setStyle(new android.app.Notification.BigTextStyle().bigText(body + "\n\n" + advisory));
-            if (rest != null) {
+            if (rest != null && !MediaStatus.restoreBar(waiting, heldApps)) {
+                b.setProgress(0, 0, false); // NWP-20261218-03: the finished form clears the bar of the same notification id
+            } else if (rest != null) {
                 // A parsed RESTORING line is always a known size, a total of 0 included: a determinate bar.
                 b.setProgress(1000, MediaStatus.restoringPermille(done, total), false);
             } else if (!prefetch && total > 0 && done >= 0 && done <= total) {
@@ -13485,6 +14386,7 @@ public class ChooserActivity extends Activity {
                 b.setProgress(0, 0, true); // prefetch or unknown size -> indeterminate "working" bar
             }
             nm.notify(NOTIF_MEDIA_ID, b.build());
+            mediaFinishedPosted = finished ? uid + ":" + heldApps : null;
         } catch (Throwable t) {
             android.util.Log.w("NowhereChooser", "postMediaNotice", t);
         }
@@ -13496,6 +14398,7 @@ public class ChooserActivity extends Activity {
             Context uc = app.createContextAsUser(android.os.UserHandle.of(uid), 0);
             android.app.NotificationManager nm = uc.getSystemService(android.app.NotificationManager.class);
             if (nm != null) nm.cancel(NOTIF_MEDIA_ID);
+            mediaFinishedPosted = null; // NWP-20261218-03: a later finished form posts again
         } catch (Throwable t) {
             android.util.Log.w("NowhereChooser", "cancelMediaNotice", t);
         }
@@ -14412,51 +15315,56 @@ public class ChooserActivity extends Activity {
     /** The watcher body. Refuses in every ambiguous case: acting wrongly tears down a HEALTHY session, while
      *  declining leaves the pre-existing behaviour. Both branches log, because on a `user` build that log line
      *  is the only way to tell "never fired" from "fired and declined". */
-    private static void handleUserSwitched(Context app, int to) {
+    private static void handleUserSwitched(final Context app, final int to) {
         try {
-            if (to != 0) return; // a switch TO a user is a login/resume; only a switch to the GATE strands one
-            long since = android.os.SystemClock.uptimeMillis() - sGateSwitchAt;
-            if (since < GATE_SWITCH_GRACE_MS) {
-                android.util.Log.i("NowhereChooser", "user-switch: gate-initiated " + since + "ms ago -> no teardown");
-                return;
-            }
-            // NWP-20260923-03 (G4): read coldLockIn through the SAME window applySigningOutUi and onResume already
-            // apply (SWITCH_COVER_MS from coldLockInAt). This was the only unbounded reader that gates a teardown;
-            // showSwitchCover also reads it bare, but only to pick the cover's label. It matters now because an idle
-            // cold lock can be REVOKED while it queues for the worker slot, and a revoked lock leaves coldLockIn set;
-            // unbounded, that stale flag would veto a LATER, legitimate hand-switch teardown and leave that session
-            // CE-unlocked -- the hole NWP-20260922-06 closes.
-            boolean coldLockLive = coldLockIn
-                    && android.os.SystemClock.uptimeMillis() - coldLockInAt < SWITCH_COVER_MS;
-            if (signingOut || coldLockLive || loginInProgress || sOwnerSession) {
-                android.util.Log.i("NowhereChooser", "user-switch: a gate teardown/login owns this -> no teardown");
-                return;
-            }
-            if (!"ACTIVE".equals(pollDaemon("STATUS\n").trim())) {
-                android.util.Log.i("NowhereChooser", "user-switch: no live session -> nothing to tear down");
-                return;
-            }
-            // HAND THE TEARDOWN TO THE DAEMON. Not doColdLock(app, uid) -- that is only PHASE 2b, the
-            // device-owner half, and every existing entry point (ProfileActivity's "Lock", IdleLogoffReceiver)
-            // is daemon-FIRST for reasons that are all load-bearing. handleColdLock (main.go:11516) does the
-            // irreversible pre-stop work and only then queues pendingSwitchUID/pendingLockUID, which is what
-            // drives the reap watcher's doSwitch + doColdLock. Calling 2b alone skips:
-            //   * stopMediad -- mediad's "open fds into the user's CE cache would pin the FBE key past the
-            //     stop (a 'locked' device whose media stayed readable)". That is THIS SLICE'S OWN BUG;
-            //   * the .coldlock marker, the ONLY writer of it -- so the 12h hard-wipe would be armed and then
-            //     decline ("hard-wipe: no cold-lock (resumed/gone) -> skip"), i.e. armed but inert;
-            //   * ...which also makes the next gate onResume reap the user instead of offering RESUME, so a
-            //     session this code promises is resumable is REMOVED, unsealed;
-            //   * removing .roamsession -- STATUS would stay ACTIVE over a stopped user forever;
-            //   * btpark, the credential rekey, and the .sessionpin/.fido2hmac purge.
-            // The plain COLD-LOCK verb, not COLD-LOCK-IDLE: a hand-switch is an explicit act happening NOW, so
-            // it is deliberately not abortable -- the same choice ProfileActivity's "Lock" makes.
-            android.util.Log.w("NowhereChooser",
-                    "user-switch: a live session was left by a hand-switch -> COLD-LOCK (NWP-20260922-06)");
-            markColdLockIncoming(); // #134: the gate shows "Welcome back", not a login-form flash
-            coldWakeAcquire(app);   // hold the CPU across the switch + stop, exactly as the idle path does
-            String reply = pollDaemon("COLD-LOCK\n");
-            android.util.Log.i("NowhereChooser", "user-switch: COLD-LOCK reply=" + reply);
+            // NWP-20261220-16: the decision is HandSwitchVerdict's, and the sequence (the deferral for a session's own
+            // sign-out, then the STATUS read only when the verdict needs it) is SignOutBegunReceiver.runHandSwitch's.
+            // This method supplies the Android side and nothing else. The refusals keep today's order: a switch TO a
+            // user, the gate's own switch within GATE_SWITCH_GRACE_MS, the four gate flags, then (new) a session
+            // sign-out begun within SIGN_OUT_GRACE_MS, then STATUS.
+            SignOutBegunReceiver.runHandSwitch(to, new SignOutBegunReceiver.Env() {
+                @Override public long uptime() { return android.os.SystemClock.uptimeMillis(); }
+                @Override public int currentUser() { return android.app.ActivityManager.getCurrentUser(); }
+                @Override public SignOutBegunReceiver.Guards guards() {
+                    long since = android.os.SystemClock.uptimeMillis() - sGateSwitchAt;
+                    // NWP-20260923-03 (G4): read coldLockIn through the SAME window applySigningOutUi and onResume
+                    // already apply (SWITCH_COVER_MS from coldLockInAt). An idle cold lock can be REVOKED while it
+                    // queues for the worker slot, and a revoked lock leaves coldLockIn set; unbounded, that stale flag
+                    // would veto a LATER, legitimate hand-switch teardown and leave that session CE-unlocked -- the
+                    // hole NWP-20260922-06 closes.
+                    boolean coldLockLive = coldLockIn
+                            && android.os.SystemClock.uptimeMillis() - coldLockInAt < SWITCH_COVER_MS;
+                    return new SignOutBegunReceiver.Guards(since, signingOut, coldLockLive, loginInProgress, sOwnerSession);
+                }
+                @Override public boolean statusActive() { return "ACTIVE".equals(pollDaemon("STATUS\n").trim()); }
+                @Override public void coldLock() {
+                    // HAND THE TEARDOWN TO THE DAEMON. Not doColdLock(app, uid) -- that is only PHASE 2b, the
+                    // device-owner half, and every existing entry point (ProfileActivity's "Lock", IdleLogoffReceiver)
+                    // is daemon-FIRST for reasons that are all load-bearing. handleColdLock (main.go:11516) does the
+                    // irreversible pre-stop work and only then queues pendingSwitchUID/pendingLockUID, which is what
+                    // drives the reap watcher's doSwitch + doColdLock. Calling 2b alone skips:
+                    //   * stopMediad -- mediad's "open fds into the user's CE cache would pin the FBE key past the
+                    //     stop (a 'locked' device whose media stayed readable)". That is THIS SLICE'S OWN BUG;
+                    //   * the .coldlock marker, the ONLY writer of it -- so the 12h hard-wipe would be armed and then
+                    //     decline ("hard-wipe: no cold-lock (resumed/gone) -> skip"), i.e. armed but inert;
+                    //   * ...which also makes the next gate onResume reap the user instead of offering RESUME, so a
+                    //     session this code promises is resumable is REMOVED, unsealed;
+                    //   * removing .roamsession -- STATUS would stay ACTIVE over a stopped user forever;
+                    //   * btpark, the credential rekey, and the .sessionpin/.fido2hmac purge.
+                    // The plain COLD-LOCK verb, not COLD-LOCK-IDLE: a hand-switch is an explicit act happening NOW, so
+                    // it is deliberately not abortable -- the same choice ProfileActivity's "Lock" makes.
+                    android.util.Log.w("NowhereChooser",
+                            "user-switch: a live session was left by a hand-switch -> COLD-LOCK (NWP-20260922-06)");
+                    markColdLockIncoming(); // #134: the gate shows "Welcome back", not a login-form flash
+                    coldWakeAcquire(app);   // hold the CPU across the switch + stop, exactly as the idle path does
+                    String reply = pollDaemon("COLD-LOCK\n");
+                    android.util.Log.i("NowhereChooser", "user-switch: COLD-LOCK reply=" + reply);
+                }
+                @Override public void log(String word) {
+                    android.util.Log.i("NowhereChooser", "user-switch: " + word + " (NWP-20261220-16)");
+                }
+                @Override public void await(Object lock, long ms) throws InterruptedException { lock.wait(ms); }
+            });
         } catch (Throwable t) {
             android.util.Log.w("NowhereChooser", "user-switch watcher", t);
         }
@@ -15097,6 +16005,16 @@ public class ChooserActivity extends Activity {
                     installExistingFor(ri.activityInfo.packageName, uid);
             }
         } catch (Throwable t) { android.util.Log.w("NowhereChooser", "#157 push distributor provision", t); }
+        // NWP-20261220-18 (call relay R4b): install the relay app for the roamed user when this image carries it, beside
+        // the push distributor it registers with. It stays dormant until RelayHandoffReceiver answers RELAY_STATE "on",
+        // which needs NOWHERE_CALL_RELAY on. MATCH_UNINSTALLED_PACKAGES finds it even when no user has it installed.
+        try {
+            final String relayApp = "com.nowhere.relay";
+            getPackageManager().getPackageInfo(relayApp, android.content.pm.PackageManager.MATCH_UNINSTALLED_PACKAGES);
+            installExistingFor(relayApp, uid);
+        } catch (android.content.pm.PackageManager.NameNotFoundException absent) {
+            // not in this image: nothing to install
+        }
         // #200 app-persistence RESTORE: install the opted-in user-installed apps whose APK bytes the worker
         // restored (from the name#apps scope) into files/.appcode. Done BEFORE the GET-APPS install-existing
         // pass so those packages already EXIST on-device when the pass (which lists them via nowhere-apps.list)
@@ -15853,10 +16771,10 @@ public class ChooserActivity extends Activity {
         // multi-owner device shows only "New message"/"Missed call" with no attribution.
         if (coverShown || sOwnerSession) { noticeBanner.setVisibility(View.GONE); lossDismiss.setVisibility(View.GONE); return; }
         java.util.List<String[]> notices = telNotices(java.util.Collections.emptySet());
-        String summary = notices == null ? null : summarize(notices);
-        if (summary == null) { noticeBanner.setVisibility(View.GONE); lossDismiss.setVisibility(View.GONE); return; }
-        // NWP-20261211-18: the banner says when the newest loss notice was posted, so a days-old one does not read as new
-        noticeBanner.setText(LossNoticeStamp.bannerText(summary, notices, System.currentTimeMillis(), java.util.TimeZone.getDefault(), java.util.Locale.getDefault(), android.text.format.DateFormat.is24HourFormat(this)));
+        final GateNoticeCard.Card card = GateNoticeCard.rows(notices);
+        if (card.count == 0) { noticeBanner.setVisibility(View.GONE); lossDismiss.setVisibility(View.GONE); return; }
+        // NWP-20261211-18: the loss row says when the newest loss notice was posted, so a days-old one does not read as new
+        renderNoticeCard(card, System.currentTimeMillis());
         noticeBanner.setVisibility(View.VISIBLE);
         bindLossDismiss(LossNoticeStamp.dismissKeys(notices));
         // NWP-20261006-04 (decided 2026-09-01, landing 2026-09-27): the unassigned line's notice leads to its owner
@@ -15871,6 +16789,60 @@ public class ChooserActivity extends Activity {
         else if (NoticeTap.POPUP.equals(tap)) noticeBanner.setOnClickListener(v -> showNoticePopup());
         else noticeBanner.setOnClickListener(null);
         noticeBanner.setClickable(!NoticeTap.NONE.equals(tap));
+    }
+
+    /** NWP-20261220-24: draw the "While you were away" card into noticeBanner: the header (GateNoticeCard.header, the
+     *  notice count), one row per GateNoticeCard.Row with its kind's icon, and "+N more" when card.more > 0. A loss row
+     *  goes through LossNoticeStamp.bannerText with its own entries, so it keeps its "Posted ..." line; no other row
+     *  shows a time. The rows are not clickable: the card owns the one tap (refreshNoticeBanner). UI thread. */
+    private void renderNoticeCard(GateNoticeCard.Card card, long now) {
+        final GatePalette pal = GatePalette.active();
+        noticeBanner.removeAllViews();
+        TextView head = new TextView(this);
+        head.setText(card.header);
+        head.setTextColor(pal.chipTx);
+        head.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        head.setTypeface(GateFonts.body(this, 600));
+        noticeBanner.addView(head, new LinearLayout.LayoutParams(MATCH, WRAP));
+        final boolean is24h = android.text.format.DateFormat.is24HourFormat(this);
+        for (GateNoticeCard.Row r : card.rows) {
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            row.setPadding(0, dp(6), 0, 0);
+            android.widget.ImageView icon = new android.widget.ImageView(this);
+            icon.setImageDrawable(noticeGlyph(r.kind, pal));
+            icon.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO); // the row's text names it
+            row.addView(icon, new LinearLayout.LayoutParams(dp(16), dp(16)));
+            TextView t = new TextView(this);
+            t.setText(GateNoticeCard.LOSS.equals(r.kind) ? LossNoticeStamp.bannerText(r.text, r.entries, now, java.util.TimeZone.getDefault(), java.util.Locale.getDefault(), is24h) : r.text);
+            t.setTextColor(pal.chipTx);
+            t.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+            t.setTypeface(GateFonts.body(this, 400));
+            LinearLayout.LayoutParams tLp = new LinearLayout.LayoutParams(0, WRAP, 1f);
+            tLp.setMarginStart(dp(8));
+            row.addView(t, tLp);
+            noticeBanner.addView(row, new LinearLayout.LayoutParams(MATCH, WRAP));
+        }
+        if (card.more > 0) {
+            TextView more = new TextView(this);
+            more.setText(GateNoticeCard.moreText(card.more));
+            more.setTextColor(pal.chipTx);
+            more.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+            more.setTypeface(GateFonts.body(this, 400));
+            more.setPadding(dp(24), dp(6), 0, 0);
+            noticeBanner.addView(more, new LinearLayout.LayoutParams(MATCH, WRAP));
+        }
+    }
+
+    /** NWP-20261220-24: the card row's icon for kind: the handset for a missed or an incoming call, the warning glyph in
+     *  the warn colour for the loss notice, the message glyph for a message. */
+    private android.graphics.drawable.Drawable noticeGlyph(String kind, GatePalette pal) {
+        android.graphics.drawable.Drawable d;
+        if (GateNoticeCard.MISSED.equals(kind) || GateNoticeCard.INCOMING.equals(kind)) { d = getDrawable(R.drawable.ic_notif_call).mutate(); d.setTint(ACCENT); }
+        else if (GateNoticeCard.LOSS.equals(kind)) { d = getDrawable(R.drawable.ic_backup_warn).mutate(); d.setTint(pal.warn); }
+        else { d = getDrawable(R.drawable.ic_gate_message).mutate(); d.setTint(ACCENT); }
+        return d;
     }
 
     /** NWP-20261105-06 (Q064, decided 2026-10-20): the per-notice popup a tap on a multi-notice summary opens. Lock
@@ -16080,16 +17052,16 @@ public class ChooserActivity extends Activity {
     }
 
     /** NWP-20261211-18: after cancelTelNotices or dismissLossNotices, rebuild the banner and its Dismiss from the notices
-     *  left, skipping the keys just cancelled (gone). The text goes through LossNoticeStamp.bannerText, as in
-     *  refreshNoticeBanner. Off the UI thread; the views change on it. */
+     *  left, skipping the keys just cancelled (gone). The card goes through renderNoticeCard (a loss row through
+     *  LossNoticeStamp.bannerText), as in refreshNoticeBanner. Off the UI thread; the views change on it. */
     private void rebuildNoticeBanner(java.util.Set<String> gone) {
         final java.util.List<String[]> left = telNotices(gone);
-        final String summary = left == null ? null : summarize(left);
+        final GateNoticeCard.Card card = GateNoticeCard.rows(left);
         final java.util.Set<String> keys = LossNoticeStamp.dismissKeys(left);
         final long now = System.currentTimeMillis();
         runOnUiThread(() -> {
-            if (coverShown || sOwnerSession || summary == null) { noticeBanner.setVisibility(View.GONE); lossDismiss.setVisibility(View.GONE); return; }
-            noticeBanner.setText(LossNoticeStamp.bannerText(summary, left, now, java.util.TimeZone.getDefault(), java.util.Locale.getDefault(), android.text.format.DateFormat.is24HourFormat(this)));
+            if (coverShown || sOwnerSession || card.count == 0) { noticeBanner.setVisibility(View.GONE); lossDismiss.setVisibility(View.GONE); return; }
+            renderNoticeCard(card, now);
             noticeBanner.setVisibility(View.VISIBLE);
             bindLossDismiss(keys);
         });
@@ -16197,12 +17169,32 @@ public class ChooserActivity extends Activity {
         } catch (Throwable t) {
             android.util.Log.w("NowhereChooser", "#156 no_physical_media(user " + uid + ")", t);
         }
+        android.content.pm.PackageManager userPm;
         try {
-            createContextAsUser(android.os.UserHandle.of(uid), 0).getPackageManager()
-                    .setApplicationEnabledSetting("org.lineageos.setupwizard",
-                            android.content.pm.PackageManager.COMPONENT_ENABLED_STATE_DISABLED_USER, 0);
+            userPm = createContextAsUser(android.os.UserHandle.of(uid), 0).getPackageManager();
         } catch (Throwable t) {
-            android.util.Log.w("NowhereChooser", "disable setupwizard", t);
+            android.util.Log.w("NowhereChooser", "disable setupwizard failed: no user context");
+            return;
+        }
+        disableSetupWizardIfPresent(userPm);
+    }
+
+    /** NWP-20261218-22: disable LineageOS's setup wizard for the roamed user ONLY when that user has the package.
+     *  Endospore (GrapheneOS) has no org.lineageos.setupwizard, so the old unconditional disable threw and logged
+     *  a stack at every sign-in. Absent: no call and no log line. Present (Diaspore): disabled exactly as before.
+     *  Any other failure: one fixed warning, without the stack. Run under javac by test-setupwizard-absent-java.sh. */
+    static void disableSetupWizardIfPresent(android.content.pm.PackageManager pm) {
+        final String pkg = "org.lineageos.setupwizard";
+        try {
+            try {
+                pm.getApplicationInfo(pkg, android.content.pm.PackageManager.MATCH_UNINSTALLED_PACKAGES);
+            } catch (android.content.pm.PackageManager.NameNotFoundException absent) {
+                return; // not on this edition: nothing to disable
+            }
+            pm.setApplicationEnabledSetting(pkg,
+                    android.content.pm.PackageManager.COMPONENT_ENABLED_STATE_DISABLED_USER, 0);
+        } catch (Throwable t) {
+            android.util.Log.w("NowhereChooser", "disable setupwizard failed");
         }
     }
 

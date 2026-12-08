@@ -27,11 +27,14 @@ package main
 // stops above sealPruneMediaMaxKeys keys and releases nothing. ~~One later slice: the scope heads that are still bare
 // manifests (a sealed manifest carries no release generation, so no other handset could learn that its cache names
 // released chunks, and it would publish a head naming collected chunks).~~ *(superseded by NWP-20261208-15, below:
-// built for bare-shaped #de, #sys, #keys and #apps heads; bare-shaped #media heads are still a later slice)*
+// built for bare-shaped #de, #sys, #keys and #apps heads; ~~bare-shaped #media heads are still a later slice~~ built
+// by NWP-20261218-12, the BARE-SHAPED #MEDIA HEADS paragraph below)*
 //
-// Every chunk a #media seal carries forward (the essential carry, the deferred carry, materializeCarried,
+// ~~Every chunk a #media seal carries forward (the essential carry, the deferred carry, materializeCarried,
 // newlyArrivedDeferred) comes from the head read at that seal (oldM in pushProfile), never from the restore receipt,
-// so the new head, the kept History and the export pin name every manifest a #media seal can still need. RESIDUAL: a
+// so the new head, the kept History and the export pin name every manifest a #media seal can still need.~~
+// *(superseded by NWP-20261220-02: the after-gate carry and the lander read the head this session restored at every
+// seal; both #media releases keep it while its login roster stands, read strictly at release time)* RESIDUAL: a
 // handset that still streams on demand a file another handset deleted, whose last naming snapshot was dropped, finds
 // its chunks collected. The file is gone from every kept head.
 //
@@ -50,6 +53,40 @@ package main
 // handset's bare push and its scope push in one round, its cache can still name a released chunk: the same accepted
 // window as a vault head's CAS-less read. The record and the release ship behind scopeReleaseOn; the push check ships
 // on.
+//
+// BARE-SHAPED #MEDIA HEADS (NWP-20261218-12). A bare-shaped #media head records and releases the same way, with the
+// #media vault's two additions, both applied AT RELEASE TIME, never at the record: the keep set is the current head's
+// blobs plus the media export's pinned manifest and every chunk it names (sealPruneMediaPin, read strictly: an
+// unreadable pin releases none of the #media records), so an export taken between the record and the release keeps
+// its chunks; and the compare (the records plus the keep set) stops above sealPruneMediaMaxKeys and releases none of
+// them. A bare-shaped head has no History; a #media head that became a vault since is skipped, as every scope's is,
+// so the records never meet a kept History manifest unread.
+//
+// THE HEAD THIS SESSION RESTORED (NWP-20261220-02). Both #media releases (this bare-shaped one and the #media vault's)
+// also keep the head this session restored, its manifest and every chunk it names (sealPruneMediaRestored): the
+// after-gate carry reads that manifest at every seal (loginRosterHead, then rosterManifest) and the lander lands from
+// its spans, so releasing it made every later #media carry load=3 and refused the seal and the sign-out. It is read
+// at release time, strictly, from the login roster, which lives exactly as long as the session's restore-receipts:
+// every push shares one NOWHERE_STATE, and the next sign-in's commit parks the directory (power-off removes it), so a
+// session that ended no longer protects its head. An unreadable restored head releases none of the #media records.
+// Kept records still leave .scopedrop after the attempt (scopeDropDone): those chunks fall to the lease schedule.
+// ~~RESIDUAL: a phone keeps only the head its OWN live session restored, so another handset's #media release can still
+// free it (no phone learns another's sessions).~~ *(superseded by NWP-20261223-08, below)*
+//
+// THE HEADS OTHER LIVE SESSIONS RESTORED (NWP-20261223-08, media_live.go). A session that sees another handset
+// publishing (the head its seal read is not its restore receipt's) lists the head it restored in the #media manifest
+// it seals (chunkManifest.Live), every #media writer carries the list, and both #media releases also keep every
+// listed head that is not expired and not this phone's own (sealPruneMediaLive), its manifest and every chunk it
+// names, read strictly at release time: the vault arm from the manifest this seal published, the bare-shaped arm from
+// the CURRENT #media head. A listed head that cannot be read releases none of the #media records ("another session's
+// head could not be read (<n> kept)"). A keep prints one line, `push: #media release kept <n> other session head(s)`:
+// a count, never a head or a tag. A list that changes refuses the #media no-change exit ("live-list"), so a sign-out
+// seal drops its own entry and an entry a day old is refreshed. RESIDUALS: another handset's release between its
+// publish and this session's first #media seal after it can still free this session's head; a writer on an older
+// image drops Live until the listing session's next full seal re-adds it, and an older image's release ignores it; a
+// session with no #media seal for more than mediaLiveDays (a phone left signed in offline) loses its entry, so
+// another handset's release can free its head again: a phone that died signed in must not pin chunks forever; and a
+// session whose tag cannot be read or made lists nothing.
 
 import (
 	"encoding/hex"
@@ -118,14 +155,15 @@ func sealPruneReleaseEligible(profile string) bool {
 }
 
 // relGenScope: the heads whose chunk cache a release generation distrusts (NWP-20261207-03), the bare vault and the
-// #de, #sys, #keys and #apps scopes, and #media (NWP-20261208-14). Not #wallet or any other suffix. Pure.
+// #de, #sys, #keys and #apps scopes, #media (NWP-20261208-14) and #drm (NWP-20261219-01). Not #wallet or any other
+// suffix. Pure.
 func relGenScope(profile string) bool {
 	i := strings.IndexByte(profile, '#')
 	if i < 0 {
 		return true
 	}
 	switch profile[i:] {
-	case "#de", "#sys", "#keys", "#apps", "#media":
+	case "#de", "#sys", "#keys", "#apps", "#media", "#drm":
 		return true
 	}
 	return false
@@ -140,9 +178,12 @@ func relGenScope(profile string) bool {
 var scopeReleaseOn = true
 
 // sealPruneReleaseSet is every blob a dropped manifest names that neither kept.Manifest nor any kept.History entry
-// names, nor, for a #media head, the export's pinned manifest (sealPruneMediaPin). Any manifest or pin that cannot be
-// read returns (nil, err): nothing is released when anything is unknown. For a #media head only, a compare above
-// sealPruneMediaMaxKeys keys returns errSealPruneTooLarge, checked after each manifest read.
+// names, nor, for a #media head, the export's pinned manifest (sealPruneMediaPin) or the head this session restored
+// (sealPruneMediaRestored, NWP-20261220-02: retention can drop that head from History while the carry still reads it),
+// or a head another live session listed in kept.Manifest (sealPruneMediaLive, NWP-20261223-08; an unreadable one is a
+// *mediaLiveReleaseErr). Any manifest, pin, restored or listed head that cannot be read returns (nil, err): nothing is
+// released when anything is unknown. For a #media head only, a compare above sealPruneMediaMaxKeys keys returns
+// errSealPruneTooLarge, checked after each manifest read.
 func sealPruneReleaseSet(base string, dk []byte, profile, pass string, dropped []string, kept *vault) (map[string]bool, error) {
 	name, scope, scoped := strings.Cut(profile, "#")
 	media := scoped && scope == "media"
@@ -176,11 +217,61 @@ func sealPruneReleaseSet(base string, dk []byte, profile, pass string, dropped [
 		if err := over(keep); err != nil {
 			return nil, err
 		}
+		restored, err := sealPruneMediaRestored(base, dk, profile, pass)
+		if err != nil {
+			return nil, err
+		}
+		for k := range restored {
+			keep[k] = true
+		}
+		if err := over(keep); err != nil {
+			return nil, err
+		}
+		// NWP-20261223-08: every head another live session listed in the manifest this seal published (media_live.go).
+		live, err := mediaLiveOf(base, dk, kept.Manifest)
+		if err != nil {
+			return nil, err
+		}
+		others, err := sealPruneMediaLive(base, dk, live, mediaLiveTagRead(profileRefV2(profile, pass)), mediaLiveDay(mediaLiveNow()))
+		if err != nil {
+			return nil, &mediaLiveReleaseErr{n: len(free)}
+		}
+		for k := range others {
+			keep[k] = true
+		}
+		if err := over(keep); err != nil {
+			return nil, err
+		}
 	}
 	for k := range keep {
 		delete(free, k)
 	}
 	return free, nil
+}
+
+// sealPruneMediaRestored is every blob key of the #media head this session restored (NWP-20261220-02): the head's own
+// blob (a vault envelope, or the bare-shaped manifest itself) and, through manifestBlobsStrict, the manifest it names
+// (rosterManifest) and every chunk and deferred chunk, the lander's spans included. scoped is the #media profile and dk
+// its key. The head is read from the login roster under profileRefV2(scoped, pass): the same file and key the
+// after-gate carry reads, so the release keeps exactly the manifest the next carry opens. No roster, or the
+// loginRosterNone sentinel (sign-in proved there was no #media head): an empty set, nil. A manifest that cannot be
+// read or opened, or any panic: (nil, err). The panic value is dropped and the head is never logged: both can name a
+// blob.
+func sealPruneMediaRestored(base string, dk []byte, scoped, pass string) (set map[string]bool, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			set, err = nil, errManifestUnreadable
+		}
+	}()
+	rh := loginRosterHead(profileRefV2(scoped, pass))
+	if rh == "" || rh == loginRosterNone {
+		return map[string]bool{}, nil
+	}
+	set = map[string]bool{"blob/" + rh: true}
+	if err := manifestBlobsStrict(base, dk, rosterManifest(base, rh), set); err != nil {
+		return nil, err
+	}
+	return set, nil
 }
 
 // sealPruneMediaPin is every blob key the media export's pinned #media manifest names: the manifest's own blob and
@@ -296,6 +387,11 @@ func sealPruneRelease(p *sealPrunePending) {
 	case r := <-done:
 		if errors.Is(r.err, errSealPruneTooLarge) {
 			skipRecord("too many objects to compare")
+			return
+		}
+		var lerr *mediaLiveReleaseErr
+		if errors.As(r.err, &lerr) { // NWP-20261223-08: a count, never the head
+			skipRecord(mediaLiveWhy(lerr.n))
 			return
 		}
 		if r.err != nil {
@@ -431,9 +527,10 @@ func sealPruneRelease(p *sealPrunePending) {
 var scopeDropMinGap = 24 * time.Hour
 var scopeDropMaxKeys = 100000
 
-// scopeDropScopes are the bare-shaped scope heads whose freed chunks are recorded. Not #media: its export pins a
-// manifest, and that pin is a later slice.
-var scopeDropScopes = []string{"#de", "#sys", "#keys", "#apps"}
+// scopeDropScopes are the bare-shaped scope heads whose freed chunks are recorded. #media too (NWP-20261218-12): its
+// release also keeps the export's pinned manifest and is bounded (scopeDropSetOf). #drm
+// (NWP-20261219-01) is a small generic scope, like #sys.
+var scopeDropScopes = []string{"#de", "#sys", "#keys", "#apps", "#media", "#drm"}
 
 // scopeDropSuffix: profile is <name><one of scopeDropScopes>, exactly (not "a#de#x"). Pure.
 func scopeDropSuffix(profile string) bool {
@@ -589,7 +686,8 @@ func scopeDropWrite(cachePath string, byTag map[string]map[string]bool, last int
 	return nil
 }
 
-// scopeDropRecord adds keys under relGenTag(headKey), until that tag holds scopeDropMaxKeys records.
+// scopeDropRecord adds keys under relGenTag(headKey), until that tag holds scopeDropMaxKeys records; what does not fit
+// is counted in one log line (NWP-20261218-12) and stays on the lease schedule.
 func scopeDropRecord(cachePath, headKey string, keys map[string]bool) error {
 	if scopeDropPath(cachePath) == "" || len(keys) == 0 {
 		return nil
@@ -611,11 +709,16 @@ func scopeDropRecord(cachePath, headKey string, keys map[string]bool) error {
 		}
 	}
 	sort.Strings(add)
+	n, m := 0, len(add)
 	for _, k := range add {
 		if len(have) >= scopeDropMaxKeys {
 			break
 		}
 		have[k] = true
+		n++
+	}
+	if n < m { // NWP-20261218-12: counts only; the rest stay on the lease schedule
+		fmt.Printf("push: %d of %d freed object(s) recorded -- the record bound is reached\n", n, m)
 	}
 	return scopeDropWrite(cachePath, byTag, last, haveLast)
 }
@@ -648,6 +751,10 @@ type scopeDropSet struct {
 	tag      string          // relGenTag(ref)
 	key      []byte          // deriveKey(profile, pass), a copy
 	recorded map[string]bool // the records the file held for tag
+	// NWP-20261218-12: set for #media only. The bare profile and its passphrase, so the release reads the export pin
+	// (sealPruneMediaPin) when it compares, never when it records. Never logged.
+	media      bool
+	name, pass string
 }
 
 // scopeDropResult is the set job's answer for one scope: the head it read and what to release, or why not.
@@ -683,7 +790,11 @@ func scopeDropDue(base, profile, pass string, now time.Time) (out []*scopeDropSe
 		if len(byTag[tag]) == 0 {
 			continue
 		}
-		out = append(out, &scopeDropSet{profile: scoped, ref: ref, tag: tag, key: deriveKey(scoped, pass), recorded: byTag[tag]})
+		s := &scopeDropSet{profile: scoped, ref: ref, tag: tag, key: deriveKey(scoped, pass), recorded: byTag[tag]}
+		if sfx == "#media" {
+			s.media, s.name, s.pass = true, profile, pass
+		}
+		out = append(out, s)
 	}
 	return out
 }
@@ -696,7 +807,8 @@ func scopeDropCopy(in []*scopeDropSet) []scopeDropSet {
 		for k := range s.recorded {
 			rec[k] = true
 		}
-		out[i] = scopeDropSet{profile: s.profile, ref: s.ref, tag: s.tag, key: append([]byte(nil), s.key...), recorded: rec}
+		out[i] = scopeDropSet{profile: s.profile, ref: s.ref, tag: s.tag, key: append([]byte(nil), s.key...), recorded: rec,
+			media: s.media, name: s.name, pass: s.pass}
 	}
 	return out
 }
@@ -710,7 +822,13 @@ func scopeDropSets(base string, scopes []scopeDropSet) []scopeDropResult {
 }
 
 // scopeDropSetOf re-reads the scope's head: a vault (re-pointed since the records were made) or an unreadable head is
-// skipped; else the set is the records less every blob the current head names.
+// skipped; else the set is the records less every blob the current head names. For #media (NWP-20261218-12) the
+// keep set also holds the export's pinned manifest and its chunks, read now, strictly; and a compare of more than
+// sealPruneMediaMaxKeys keys (the records plus the keep set), checked after each read, releases none of them. The keep
+// set also holds the head this session restored, its manifest and chunks (sealPruneMediaRestored, NWP-20261220-02),
+// read now, strictly from its login roster: an unreadable one releases none of the #media records. And every head
+// another live session listed in the current #media head (sealPruneMediaLive, NWP-20261223-08), read now, strictly:
+// an unreadable one releases none of the #media records either.
 func scopeDropSetOf(base string, s *scopeDropSet) (res scopeDropResult) {
 	defer func() {
 		if recover() != nil {
@@ -728,6 +846,46 @@ func scopeDropSetOf(base string, s *scopeDropSet) (res scopeDropResult) {
 	if err := manifestBlobsStrict(base, s.key, head, keep); err != nil {
 		return scopeDropResult{why: "the scope head could not be read"}
 	}
+	if s.media {
+		if why := scopeDropMediaOver(len(s.recorded), len(keep)); why != "" {
+			return scopeDropResult{why: why}
+		}
+		pin, err := sealPruneMediaPin(base, s.name, s.pass)
+		if err != nil { // the error is dropped: it can name a blob
+			return scopeDropResult{why: "the export's pinned version could not be read (" + strconv.Itoa(len(s.recorded)) + " kept)"}
+		}
+		for k := range pin {
+			keep[k] = true
+		}
+		if why := scopeDropMediaOver(len(s.recorded), len(keep)); why != "" {
+			return scopeDropResult{why: why}
+		}
+		restored, err := sealPruneMediaRestored(base, s.key, s.profile, s.pass)
+		if err != nil { // the error is dropped: it can name a blob
+			return scopeDropResult{why: "the head this session restored could not be read (" + strconv.Itoa(len(s.recorded)) + " kept)"}
+		}
+		for k := range restored {
+			keep[k] = true
+		}
+		if why := scopeDropMediaOver(len(s.recorded), len(keep)); why != "" {
+			return scopeDropResult{why: why}
+		}
+		// NWP-20261223-08: every head another live session listed in the CURRENT #media head (media_live.go), read now.
+		live, err := mediaLiveOf(base, s.key, head)
+		if err != nil { // the error is dropped: it can name a blob
+			return scopeDropResult{why: "the scope head could not be read"}
+		}
+		others, err := sealPruneMediaLive(base, s.key, live, mediaLiveTagRead(profileRefV2(s.profile, s.pass)), mediaLiveDay(mediaLiveNow()))
+		if err != nil { // the error is dropped: it can name a blob
+			return scopeDropResult{why: mediaLiveWhy(len(s.recorded))}
+		}
+		for k := range others {
+			keep[k] = true
+		}
+		if why := scopeDropMediaOver(len(s.recorded), len(keep)); why != "" {
+			return scopeDropResult{why: why}
+		}
+	}
 	set := map[string]bool{}
 	for k := range s.recorded {
 		if !keep[k] {
@@ -735,6 +893,15 @@ func scopeDropSetOf(base string, s *scopeDropSet) (res scopeDropResult) {
 		}
 	}
 	return scopeDropResult{head: head, set: set}
+}
+
+// scopeDropMediaOver is the skip reason when a #media compare of recorded records against keep keys passes
+// sealPruneMediaMaxKeys, else "". Counts only. Pure.
+func scopeDropMediaOver(recorded, keep int) string {
+	if !sealPruneOverBound(true, recorded+keep) {
+		return ""
+	}
+	return "too many objects to compare (" + strconv.Itoa(recorded+keep) + " over " + strconv.Itoa(sealPruneMediaMaxKeys) + ")"
 }
 
 // scopeDropDone runs after every release attempt that carried scope records: those records go, `last` is written.

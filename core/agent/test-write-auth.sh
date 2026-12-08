@@ -106,9 +106,9 @@ mut "M15 cleanPrior keeps an entry equal to write_auth" billing.go \
 # M16: TestWriteAuthRecordAtEveryBareSeal (repointScopes for newpass) convicts it.
 mut "M16 !wauth not advanced in repointScopes" scope_repoint.go \
   "$(one "r'\tnext\[scopeWauthKey\] = wauthRec\(name, newpass\)[^\n]*\n'" "''")"
-# M17: TestWriteAuthRecordAtEveryBareSeal (the pushProfile backfill) convicts it.
+# M17: TestWriteAuthRecordAtEveryBareSeal (the pushProfile backfill, in sealRepointVault since NWP-20261211-01) convicts it.
 mut "M17 the pushProfile !wauth backfill removed" main.go \
-  "$(one "r'\t\t\t\tif want := wauthRec\(profile, pass\); idx\[scopeWauthKey\] != want \{[^\n]*\n\t\t\t\t\tidx\[scopeWauthKey\] = want\n\t\t\t\t\tchanged = true\n\t\t\t\t\}\n'" "''")"
+  "$(one "r'\t\t\tif want := wauthRec\(profile, pass\); idx\[scopeWauthKey\] != want \{[^\n]*\n\t\t\t\tidx\[scopeWauthKey\] = want\n\t\t\t\tchanged = true\n\t\t\t\}\n'" "''")"
 # C1: a comment changes no behaviour, so the suite must pass.
 control "C1 a comment reworded" write_auth.go \
   "$(one "r'// writeAuthOfKey is W for the root key k\.'" "'// writeAuthOfKey returns W for the root key k.'")"

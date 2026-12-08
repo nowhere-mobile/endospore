@@ -158,7 +158,7 @@ suite() {
     'll\.addView\(mrow, new LinearLayout\.LayoutParams\(MATCH, WRAP\)\);.*\.setText\(ScanNetHold\.LABEL\);.*\.setText\(ScanNetHold\.SUB\);' || bad=1
   pin P5 "the row's switch is not set from readScanUnmetered()" "$d/som" '\.setChecked\(readScanUnmetered\(\)\);' || bad=1
   pin P5 "a failed writeScanUnmetered does not show NOT_SAVED and redraw" "$d/som" \
-    'if \(!writeScanUnmetered\(on\)\) \{\s*android\.widget\.Toast\.makeText\(this, SettingsSaveCopy\.NOT_SAVED, android\.widget\.Toast\.LENGTH_LONG\)\.show\(\);\s*showOfflineMedia\(\);' || bad=1
+    'if \(!writeScanUnmetered\(on\)\) \{\s*noticeSheet\(PopupSheet\.Tone\.WARNING, SettingsSaveCopy\.NOT_SAVED\);\s*showOfflineMedia\(\);' || bad=1
   pin P5 "readScanUnmetered does not read ScanNetHold.FILE through ScanNetHold.on" "$d/rsu" \
     'return ScanNetHold\.on\(SettingsText\.read\(new java\.io\.File\(getFilesDir\(\), ScanNetHold\.FILE\)\)\);' || bad=1
   pin P5 "writeScanUnmetered off does not delete ScanNetHold.FILE" "$d/wsu" \

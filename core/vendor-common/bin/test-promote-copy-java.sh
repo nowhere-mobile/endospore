@@ -88,12 +88,18 @@ codes_check() {
   done
   codes=$(printf '%s\n' "$live" | grep -oE 'fmt\.Fprint\(conn, "[^"]*\\n"\)' \
     | sed -E 's/^fmt\.Fprint\(conn, "([^"]*)\\n"\)$/\1/' | sort -u)
+  # answerBusy (core/agent/busy_reply.go, NWP-20261226-07) logs one line and writes a bare BUSY, byte for byte the
+  # fmt.Fprint(conn, "BUSY\n") it replaced, so a call with a literal verb and a busy* class constant is the code BUSY.
+  if grep -qE 'answerBusy\(conn, "[A-Z0-9-]+", busy[A-Za-z]+\)' <<<"$live"; then
+    codes=$(printf '%s\nBUSY\n' "$codes" | sort -u)
+  fi
   # A reply this extraction cannot read is a failure, never a silent omission. Every line that names conn must be a
   # plain fmt.Fprint(conn, "<literal>\n"), one of the two payload forms -- fmt.Fprintf(conn, "WEAK %s\n", reason) and
   # fmt.Fprintf(conn, "OK RECOVERY %s\n", <identifier>) (any identifier: NOWHERE-1228 adds a repeat-PROMOTE2 write of
-  # the latter) -- a function signature, or the hand-off to promoteGuards / promoteToStore, whose bodies are read too.
+  # the latter) -- a function signature, the hand-off to promoteGuards / promoteToStore, whose bodies are read too, or
+  # answerBusy(conn, "<VERB>", busy<Class>), the bare BUSY above.
   odd=$(printf '%s\n' "$live" | grep -E '(^|[^A-Za-z0-9_])conn([^A-Za-z0-9_]|$)' \
-    | grep -vE 'fmt\.Fprint\(conn, "[^"]*\\n"\)|fmt\.Fprintf\(conn, "WEAK %s\\n", reason\)|fmt\.Fprintf\(conn, "OK RECOVERY %s\\n", [A-Za-z_][A-Za-z0-9_]*\)|^func [A-Za-z0-9_]+\(conn net\.Conn,|(^|[^A-Za-z0-9_.])(promoteGuards|promoteToStore)\(conn, ')
+    | grep -vE 'fmt\.Fprint\(conn, "[^"]*\\n"\)|fmt\.Fprintf\(conn, "WEAK %s\\n", reason\)|fmt\.Fprintf\(conn, "OK RECOVERY %s\\n", [A-Za-z_][A-Za-z0-9_]*\)|^func [A-Za-z0-9_]+\(conn net\.Conn,|(^|[^A-Za-z0-9_.])(promoteGuards|promoteToStore)\(conn, |answerBusy\(conn, "[A-Z0-9-]+", busy[A-Za-z]+\)')
   if [ -n "$odd" ]; then echo "  FAIL  a PROMOTE2 function sends a reply this suite cannot read as a literal: $odd" >&2; return 1; fi
   case "$live" in *'fmt.Fprintf(conn, "WEAK %s\n", reason)'*) codes=$(printf '%s\nWEAK\n' "$codes" | sort -u) ;; esac
   if grep -qE 'fmt\.Fprintf\(conn, "OK RECOVERY %s\\n", [A-Za-z_][A-Za-z0-9_]*\)' <<<"$live"; then

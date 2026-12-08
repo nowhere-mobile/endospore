@@ -15,7 +15,7 @@ public final class MediaStatusCases {
                               String wantIncomplete, String wantRestoring) {
         String[] got = MediaStatus.route(lines);
         String[] want = {wantLoading, wantDamaged, wantIncomplete, wantRestoring};
-        if (got == null || got.length != 5 || !Objects.equals(got[0], want[0]) || !Objects.equals(got[1], want[1])
+        if (got == null || got.length != 6 || !Objects.equals(got[0], want[0]) || !Objects.equals(got[1], want[1])
                 || !Objects.equals(got[2], want[2]) || !Objects.equals(got[3], want[3]) || got[4] != null) {
             System.out.println("  FAIL  " + label + ": route(" + lines + ") = " + Arrays.toString(got) + ", want "
                     + Arrays.toString(want));
@@ -28,7 +28,7 @@ public final class MediaStatusCases {
     /** NWP-20261207-11: route's slots 3 (restoring) and 4 (waiting). */
     private static void checkWait(String label, List<String> lines, String wantRestoring, String wantWaiting) {
         String[] got = MediaStatus.route(lines);
-        if (got == null || got.length != 5 || !Objects.equals(got[3], wantRestoring)
+        if (got == null || got.length != 6 || !Objects.equals(got[3], wantRestoring)
                 || !Objects.equals(got[4], wantWaiting)) {
             System.out.println("  FAIL  " + label + ": route(" + lines + ") = " + Arrays.toString(got) + ", want slot 3 "
                     + wantRestoring + ", slot 4 " + wantWaiting);

@@ -211,7 +211,7 @@ public final class SmsDeliverReceiver extends BroadcastReceiver {
             nx.putString("nowhere_class", "unsaved");
             if (substituteAppName(kind) != null) nx.putString(EXTRA_SUBST_APP_NAME, substituteAppName(kind)); // NWP-20261010-13
             nx.putString("nowhere_reason", GateLossLog.reasonOf(reason)); // NWP-20261211-19: the reason class, read by GateLossLog.put
-            nm.notify(TEL_LOSS_TAG, java.util.Objects.hashCode(aid), new android.app.Notification.Builder(gate, TEL_CHANNEL)
+            nm.notify(TEL_LOSS_TAG, java.util.Objects.hashCode(aid), NotifIcon.preferSmallIcon(new android.app.Notification.Builder(gate, TEL_CHANNEL)) // NWP-20261218-15: the card shows the small icon
                     .setSmallIcon(isCall ? R.drawable.ic_notif_call : R.drawable.ic_notif_message).setAutoCancel(true).addExtras(nx)
                     .setContentTitle((isCall ? (callType == 1 ? "Incoming call" : "Missed call") : "New message") + " — may not have been saved").build());
             try { gate.sendBroadcast(new Intent(ACTION_TEL_NOTICE).setPackage(gate.getPackageName())); } catch (Throwable ignore) {}
@@ -360,7 +360,7 @@ public final class SmsDeliverReceiver extends BroadcastReceiver {
                 }
             } catch (Throwable ignore) {}
             if (count > 1) title = count + (isCall ? (callType == 1 ? " incoming calls" : " missed calls") : " new messages");
-            android.app.Notification.Builder b = new android.app.Notification.Builder(ctx, TEL_CHANNEL)
+            android.app.Notification.Builder b = NotifIcon.preferSmallIcon(new android.app.Notification.Builder(ctx, TEL_CHANNEL)) // NWP-20261218-15: the card shows the small icon
                     .setSmallIcon(isCall ? R.drawable.ic_notif_call : R.drawable.ic_notif_message) // NWP-20261010-13: a white envelope, not the legacy glyph; NWP-20261123-24: a handset for a call
                     .setContentTitle(line.isEmpty() ? title : title + "  -  " + line)
                     .setAutoCancel(true);

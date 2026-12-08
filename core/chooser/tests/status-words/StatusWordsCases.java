@@ -35,6 +35,8 @@ final class StatusWordsCases {
 
     // The fixed middle of every coldLockWhy line, copied from ProfileActivity.
     private static final String MID = " The phone locks itself as soon as it's done, so you can put it down.\nWaiting ";
+    // The same middle before the bounded wait's last sentence (NWP-20261226-05).
+    private static final String MID_BOUND = " The phone locks itself as soon as it's done, so you can put it down.\nLocking within ";
 
     public static void main(String[] args) {
         // otaApplyPhase: one case per phase otad's update_engine case writes.
@@ -57,7 +59,7 @@ final class StatusWordsCases {
         eq("F6 ERR-NEW is shown raw", Lifted.otaFailReason("ERR-NEW"), "ERR-NEW");
         eq("F7 empty", Lifted.otaFailReason(""), "unknown error");
 
-        // coldLockWhy: "WAITING <op> <secs>" from coldLockStatusLine; anything else hides the line.
+        // coldLockWhy: "WAITING <op> <secs> [<left>]" from coldLockStatusLine; anything else hides the line.
         String c1 = Lifted.coldLockWhy("WAITING out 125");
         starts("C1 WAITING out 125 starts", c1, "Finishing a backup first.");
         ends("C1 WAITING out 125 ends", c1, "Waiting 2 minutes.");
@@ -71,7 +73,18 @@ final class StatusWordsCases {
         eq("C3 WAITING out 60 whole", c3, "Finishing a backup first." + MID + "1 minute.");
         ends("C4 WAITING - 0", Lifted.coldLockWhy("WAITING - 0"), "Waiting under a minute.");
         ends("C4 WAITING out 59", Lifted.coldLockWhy("WAITING out 59"), "Waiting under a minute.");
-        for (String r : new String[] {"LOCKING", "NONE", "", "WAITING out", "WAITING out x", "WAITING out 5 extra"}) {
+        // NWP-20261226-05: "WAITING <op> <secs> <left>" is the bounded wait for an abandoned op; the last sentence
+        // states the time left in minutes, rounded up and never 0. One case per rounding edge.
+        eq("L1 WAITING out 5 0 whole", Lifted.coldLockWhy("WAITING out 5 0"), "Finishing a backup first." + MID_BOUND + "1 minute.");
+        eq("L2 WAITING out 5 1 whole", Lifted.coldLockWhy("WAITING out 5 1"), "Finishing a backup first." + MID_BOUND + "1 minute.");
+        eq("L3 WAITING out 5 60 whole", Lifted.coldLockWhy("WAITING out 5 60"), "Finishing a backup first." + MID_BOUND + "1 minute.");
+        eq("L4 WAITING out 5 61 whole", Lifted.coldLockWhy("WAITING out 5 61"), "Finishing a backup first." + MID_BOUND + "2 minutes.");
+        eq("L5 WAITING out 5 150 whole", Lifted.coldLockWhy("WAITING out 5 150"), "Finishing a backup first." + MID_BOUND + "3 minutes.");
+        String l6 = Lifted.coldLockWhy("WAITING - 125 150");
+        starts("L6 WAITING - 125 150 starts", l6, "Finishing another task first.");
+        ends("L6 WAITING - 125 150 ends", l6, "Locking within 3 minutes.");
+        for (String r : new String[] {"LOCKING", "NONE", "", "WAITING out", "WAITING out x", "WAITING out 5 extra",
+                "WAITING out 5 -3", "WAITING out 5 60 x"}) {
             eq("C5 [" + r + "] hides the line", Lifted.coldLockWhy(r), "");
         }
 

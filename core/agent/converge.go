@@ -32,9 +32,9 @@ package main
 // MODES: unset, "" or "0" = off (nothing here runs and no file is written); "measure" = the bases, the round and the
 // verdicts are written and logged, and nothing published changes; "1" = on. Any other value is off.
 //
-// NOT HERE: the retry and the read-back base advance (1c); the notice and the swap (2); the record merge of the
+// NOT HERE: ~~the retry and the read-back base advance (1c);~~ (built by NWP-20261211-01, converge_retry.go) the notice and the swap (2); the record merge of the
 // telephony, contacts and calendar providers (3-5: in 1b their units are verdicted as any opaque unit); the deletion
-// record; the knownDefect conversions in twowriter_test.go (7).
+// record; ~~the knownDefect conversions in twowriter_test.go (7)~~ (built by NWP-20261220-07, twowriter_test.go, except the #media carry-off shape).
 //
 // PRIVACY: state files hold unit (package) names, on the state tmpfs only. Log lines hold counts and fixed words,
 // never a unit, profile or round.
@@ -52,7 +52,6 @@ import (
 	"sort"
 	"strings"
 	"sync"
-	"time"
 )
 
 type convergeModeT int
@@ -141,12 +140,15 @@ func convergeRead(f string, v any) bool {
 // the base (B2)
 // ---------------------------------------------------------------------------------------------------
 
-// convergeBase is one scope's base: the receipt's head and that head's pkgSumOf result.
+// convergeBase is one scope's base: the receipt's head and that head's pkgSumPartOf result.
 type convergeBase struct {
 	V    int               `json:"v"`
 	Head string            `json:"head"`
 	Idx  bool              `json:"idx"` // false: the head was unindexed, or its manifest was not known here
 	Sum  map[string]string `json:"sum,omitempty"`
+	// Unk is the units the head listed unknown (PkgUnk, NWP-20261225-12), sorted. Idx is true for such a partial head:
+	// each unit in Unk takes today's path, and the rest of the scope converges.
+	Unk []string `json:"unk,omitempty"`
 	// AppsOK and Apps are the #apps half: the head's manifest was known here, and each package's digest of its Apps
 	// line and its stored files (convergeAppsSums). The #apps plan exempts a push from STALE BASE only when no app
 	// moved there outside the round's verdicts.
@@ -183,23 +185,57 @@ func convergeBaseFile(ref string) string {
 
 // convergeWriteBase is writeRestoreReceipt's half: the base of ref is the head the receipt now names. A head whose
 // manifest was not noted (or is unindexed) writes an "unindexed" base, never an empty index.
+//
+// NWP-20261211-01 (slice 1c, §5.3): while a push holds the base (convergeHoldBase), the receipt writes of the publish
+// path write no base. The push advances it itself, only on a read-back that shows the head it wrote (convergeReadBack).
 func convergeWriteBase(ref, head string) {
+	convergeHeadsMu.Lock()
+	m, known := convergeHeads[head] // kept: a seal writes the receipt of one head twice (reanchorReceipt and its own)
+	held := convergeBaseHeld
+	convergeHeadsMu.Unlock()
+	if held {
+		return
+	}
+	convergeWriteBaseOf(ref, head, m, known)
+}
+
+// convergeBaseHeld is set by convergeHoldBase for the length of one push (NWP-20261211-01).
+var convergeBaseHeld bool
+
+// convergeHoldBase holds (true) or releases (false) the publish path's base writes.
+func convergeHoldBase(on bool) {
+	convergeHeadsMu.Lock()
+	convergeBaseHeld = on
+	convergeHeadsMu.Unlock()
+}
+
+// convergeWriteBaseOf writes the base of ref: head, and m's digests when known.
+func convergeWriteBaseOf(ref, head string, m chunkManifest, known bool) {
 	f := convergeBaseFile(ref)
 	if f == "" {
 		return
 	}
-	convergeHeadsMu.Lock()
-	m, known := convergeHeads[head] // kept: a seal writes the receipt of one head twice (reanchorReceipt and its own)
-	convergeHeadsMu.Unlock()
 	b := convergeBase{V: 1, Head: head}
 	if known {
-		b.Sum, b.Idx = pkgSumOf(m)
+		var unk map[string]bool
+		b.Sum, unk, b.Idx = pkgSumPartOf(m) // NWP-20261225-12: a partial head is a base too
+		b.Unk = convergeSortedSet(unk)
 		b.AppsOK, b.Apps = true, convergeAppsSums(m)
 	}
 	if convergeWrite(f, b) != nil {
 		os.Remove(f) // a base that may be stale is worse than none: none takes today's path
 		fmt.Println("converge: a base was not written; that scope takes today's path (NWP-20261209-03)")
 	}
+}
+
+// convergeSortedSet is the sorted members of a set (nil when empty).
+func convergeSortedSet(m map[string]bool) []string {
+	var l []string
+	for u := range m {
+		l = append(l, u)
+	}
+	sort.Strings(l)
+	return l
 }
 
 // convergeAppsSums is one digest per package of an #apps head: its Apps line, and each of its stored files (rel,
@@ -336,7 +372,9 @@ func convergeRecordDels(bare, pass string, units map[string]bool) {
 	}
 }
 
-// convergeDiscardFile is slice 2's input: one line per lost unit, "<unit>\t<scope>\t<unix minute>".
+// convergeDiscardFile is slice 2's input: one line per lost unit, "<unit>\t<scope>\t<unix minute>\t<winner>\t<loser>".
+// NWP-20261211-02: the two labels are JSON strings (a tab or a newline cannot split the line): the winner is the
+// stored head's PkgBy entry for the unit, the loser this phone's deviceLabel(). discard_notice.go reads the list.
 func convergeDiscardFile(bare, pass string) string {
 	d := convergeDir()
 	if d == "" {
@@ -345,7 +383,7 @@ func convergeDiscardFile(bare, pass string) string {
 	return filepath.Join(d, "discards", convergeSessionKey(bare, pass))
 }
 
-func convergeAppendDiscards(bare, pass, scope string, units map[string]bool) {
+func convergeAppendDiscards(bare, pass, scope string, units map[string]bool, won map[string]string) {
 	f := convergeDiscardFile(bare, pass)
 	if f == "" || len(units) == 0 || convergeMode() != cvOn {
 		return
@@ -355,10 +393,12 @@ func convergeAppendDiscards(bare, pass, scope string, units map[string]bool) {
 		l = append(l, u)
 	}
 	sort.Strings(l)
-	minute := time.Now().Unix() / 60
+	minute := discardNoticeNow().Unix() / 60
+	lost, _ := json.Marshal(deviceLabel())
 	var b strings.Builder
 	for _, u := range l {
-		fmt.Fprintf(&b, "%s\t%s\t%d\n", u, convergeScopeWord(scope), minute)
+		w, _ := json.Marshal(won[u])
+		fmt.Fprintf(&b, "%s\t%s\t%d\t%s\t%s\n", u, convergeScopeWord(scope), minute, w, lost)
 	}
 	if err := os.MkdirAll(filepath.Dir(f), 0o700); err == nil {
 		if fh, err := os.OpenFile(f, os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0o600); err == nil {
@@ -381,6 +421,9 @@ type convergeRound struct {
 	Heads  map[string]string `json:"heads"`  // scope -> the stored head the sides were taken against
 	Remote []string          `json:"remote"` // units that take the remote side in every scope
 	Gone   []string          `json:"gone"`   // units the #apps head's Gone names
+	// Unk is every unit unknown in any scope's base or stored head (NWP-20261225-12), sorted. Each scope's plan reads
+	// it, so no scope carries, deletes or discards a unit another scope could not judge (one verdict per unit, §9.1).
+	Unk []string `json:"unk,omitempty"`
 	// Q is the round's sequence: every push of the round tags its head with it (NWP-20261217-06, round_tag.go).
 	Q uint64 `json:"q,omitempty"`
 }
@@ -442,8 +485,17 @@ func convergePlanRound(base, profile, pass, head string, oldM chunkManifest) {
 	}
 	r := convergeRound{V: 1, Round: round, Heads: map[string]string{}}
 	remote := map[string]bool{}
-	var maxQ uint64 // NWP-20261217-06: the largest round sequence among the heads read here
+	unk := map[string]bool{} // NWP-20261225-12: units unknown in a scope's base or stored head: no verdict for them
+	var maxQ uint64          // NWP-20261217-06: the largest round sequence among the heads read here
 	for _, sc := range convergeScopes {
+		// The base is read first: its unknown set counts even when the stored head is unreadable or the other side
+		// has no index, so a pin or another scope's movement never puts such a unit in Remote.
+		b, hasB := convergeReadBase(profileRefV2(profile+sc, pass))
+		if hasB {
+			for _, u := range b.Unk {
+				unk[u] = true
+			}
+		}
 		h, m := head, oldM
 		if sc != "" {
 			var ok bool
@@ -455,8 +507,10 @@ func convergePlanRound(base, profile, pass, head string, oldM chunkManifest) {
 			maxQ = m.Rnd.Q
 		}
 		r.Heads[sc] = h
-		b, hasB := convergeReadBase(profileRefV2(profile+sc, pass))
-		rs, rIdx := pkgSumOf(m)
+		rs, rUnk, rIdx := pkgSumPartOf(m)
+		for u := range rUnk {
+			unk[u] = true
+		}
 		if !hasB || !b.Idx || !rIdx {
 			continue // doubt: this scope's movement is not knowable, and its own push takes today's path
 		}
@@ -473,9 +527,13 @@ func convergePlanRound(base, profile, pass, head string, oldM chunkManifest) {
 	for u := range convergeLoadPins(profile, pass) {
 		remote[u] = true
 	}
+	for u := range unk {
+		delete(remote, u) // a unit no digest says moved takes today's path, in every scope (one verdict per unit)
+	}
 	for u := range remote {
 		r.Remote = append(r.Remote, u)
 	}
+	r.Unk = convergeSortedSet(unk)
 	sort.Strings(r.Remote)
 	sort.Strings(r.Gone)
 	r.Q = roundTagNext(maxQ)
@@ -502,10 +560,14 @@ type convergePlan struct {
 	carry   map[string]bool // remote-side units the stored head holds: carried by hash
 	del     map[string]bool // remote-side units absent in the stored head, named in Gone: deleted
 	pinned  map[string]bool
+	unk     map[string]bool // NWP-20261225-12: units unknown in this scope's base or stored head: no verdict, counted
 	bsum    map[string]string
 	rsum    map[string]string
 	carried bool // the carry ran and carried every unit in carry
 	logged  bool // finish ran: one line per round and scope
+	// rby is the stored head's PkgBy (NWP-20261211-02): unit -> the label of the phone that won it. A discard's entry
+	// names it as the winner.
+	rby map[string]string
 }
 
 // convergeTesting is test-only: a hook run after a plan is made, before the walk (to move a head under it).
@@ -553,6 +615,10 @@ func convergePlanFor(profile, pass, head string, oldM chunkManifest) *convergePl
 		gone[u] = true
 	}
 	if sc == "#apps" {
+		p.unk = map[string]bool{} // NWP-20261225-12: the round's unknown units; a retry of this plan is refused
+		for _, u := range r.Unk {
+			p.unk[u] = true
+		}
 		// #apps holds no digest in the verdict (§9.1): the data scopes decide each unit's side. The plan applies, and
 		// lifts STALE BASE (exempt), only when the round accounts for every app that moved here since the base: a
 		// moved app outside the remote side would be replaced by this phone's copy, so that is doubt (today's path).
@@ -604,7 +670,7 @@ func convergePlanFor(profile, pass, head string, oldM chunkManifest) *convergePl
 	case !b.Idx:
 		return doubt("unindexed-base")
 	}
-	rs, rIdx := pkgSumOf(oldM)
+	rs, rUnk, rIdx := pkgSumPartOf(oldM)
 	if !rIdx {
 		if head == "" && len(oldM.Chunks) == 0 {
 			rs = map[string]string{} // no stored head in this scope: nothing to carry, nothing moved
@@ -613,6 +679,21 @@ func convergePlanFor(profile, pass, head string, oldM chunkManifest) *convergePl
 		}
 	}
 	p.bsum, p.rsum = b.Sum, rs
+	// NWP-20261225-12: a unit unknown in the base or the stored head is never carried, deleted, discarded or pinned:
+	// it takes today's path (the local copy), and the rest of the scope converges. The round's set holds the units
+	// unknown in every scope, so a unit unknown in the vault is not deleted in #de either.
+	p.unk = map[string]bool{}
+	for _, l := range [][]string{r.Unk, b.Unk} {
+		for _, u := range l {
+			p.unk[u] = true
+		}
+	}
+	for u := range rUnk {
+		p.unk[u] = true
+	}
+	for u := range p.unk {
+		delete(p.remote, u)
+	}
 	p.carry, p.del = map[string]bool{}, map[string]bool{}
 	dels := convergeLoadDels(bare, pass) // deleted by an earlier round of this session: the base no longer holds them
 	for u := range p.remote {
@@ -630,11 +711,12 @@ func convergePlanFor(profile, pass, head string, oldM chunkManifest) *convergePl
 	}
 	for _, from := range []map[string]bool{convergeKeySet(b.Sum), dels} {
 		for u := range from {
-			if _, has := rs[u]; !has && gone[u] && !p.remote[u] {
+			if _, has := rs[u]; !has && gone[u] && !p.remote[u] && !p.unk[u] {
 				p.remote[u], p.del[u] = true, true // deleted on another phone (Gone names it), or by this session earlier
 			}
 		}
 	}
+	p.rby = oldM.PkgBy // NWP-20261211-02: the winner of each unit, for the discard list
 	p.apply = p.mode == cvOn
 	return p
 }
@@ -822,7 +904,7 @@ func convergeLocalDigests(profile string, dk []byte, src string, want map[string
 
 // convergeCounts are one round's per-verdict counts for one scope.
 type convergeCounts struct {
-	unchanged, local, remote, same, discard, newRemote, deleted, pinned int
+	unchanged, local, remote, same, discard, newRemote, deleted, pinned, unknown int
 }
 
 // finish counts the verdicts, records this scope's discards and pins them, and logs the round's line. local is the
@@ -857,7 +939,14 @@ func (p *convergePlan) finish(local map[string]string) {
 			units[u] = true
 		}
 	}
+	for u := range p.unk {
+		units[u] = true
+	}
 	for u := range units {
+		if p.unk[u] {
+			c.unknown++ // NWP-20261225-12: no digest says what moved: no verdict, no discard, no pin
+			continue
+		}
 		bd, inB := p.bsum[u]
 		rd, inR := p.rsum[u]
 		ld, inL := local[u]
@@ -893,11 +982,11 @@ func (p *convergePlan) finish(local map[string]string) {
 			c.remote++
 		}
 	}
-	convergeAppendDiscards(p.bare, p.pass, p.scope, lost)
+	convergeAppendDiscards(p.bare, p.pass, p.scope, lost, p.rby)
 	convergePin(p.bare, p.pass, pin)
 	convergeRecordDels(p.bare, p.pass, p.del)
-	fmt.Printf("converge %s: scope %s unchanged=%d local=%d remote=%d same=%d discard=%d new=%d deleted=%d pinned=%d doubt=0 (NWP-20261209-03)\n",
-		p.mode, convergeScopeWord(p.scope), c.unchanged, c.local, c.remote, c.same, c.discard, c.newRemote, c.deleted, c.pinned)
+	fmt.Printf("converge %s: scope %s unchanged=%d local=%d remote=%d same=%d discard=%d new=%d deleted=%d pinned=%d unknown=%d doubt=0 (NWP-20261209-03)\n",
+		p.mode, convergeScopeWord(p.scope), c.unchanged, c.local, c.remote, c.same, c.discard, c.newRemote, c.deleted, c.pinned, c.unknown)
 }
 
 // ---------------------------------------------------------------------------------------------------
@@ -929,7 +1018,9 @@ func convergeKeysSkip(rel string, isDir bool) bool {
 }
 
 // convergeLocalSums is the local digest of every unit, for the counts: the walk's index, with the units the walk
-// skipped (the remote side) digested from the local tree. nil when the walk built no index.
+// skipped (the remote side) digested from the local tree. nil when the walk built no index. NWP-20261225-12: a
+// partial index (idx true, a seal with unknown units) counts too; its unknown units are absent from walk, and a unit
+// this seal carried unread with no digest is unknown in the stored head too, so the plan gives it no verdict.
 func convergeLocalSums(profile string, dk []byte, src string, p *convergePlan, walk map[string]string, idx bool) map[string]string {
 	if p == nil || p.why != "" || p.scope == "#apps" || !idx {
 		return nil

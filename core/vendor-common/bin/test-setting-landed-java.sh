@@ -15,12 +15,15 @@
 # stripped) hold what the cases cannot:
 #   S1 presetGuard's WRITE_AND_SAVE and ASK arms call presetSaveCustom only under SettingLanded.landed(, after
 #      write.run();
-#   S2 showConfiguration's media lambda reads back after its cfgPut and, on false, toasts NOT_SAVED and redraws;
+#   S2 showConfiguration's media lambda reads back after its cfgPut and, on false, shows NOT_SAVED in a WARNING sheet
+#      and redraws (the toast is gone, NWP-20261225-17);
 #   S3 appDefaultRow's lambda does the same;
-#   S4 showWipePicker toasts NOT_SAVED on a failed read-back and reaches "applies next sign-in" only when saved;
-#   S5 saveStandby (Auto standby's card tap and box toggle, NWP-20261206-04) toasts NOT_SAVED and runs its undo when
-#      its write failed, and reaches StandbySheets.toast and its landed action only when the write landed
-#      (NWP-20261129-15).
+#   S4 showWipePicker shows NOT_SAVED in a WARNING sheet on a failed read-back and reaches "applies next sign-in", in
+#      a ROUTINE sheet, only when saved;
+#   S5 saveStandby (Auto standby's card tap and box toggle, NWP-20261206-04) shows NOT_SAVED in a WARNING sheet and
+#      runs its undo when its write failed, and reaches StandbySheets.toast, in a ROUTINE sheet, and its landed action
+#      only when the write landed (NWP-20261129-15). The sheets replace the toasts (NWP-20261225-18,
+#      docs/product-decisions.md 2026-12-03; a live save is a ROUTINE sheet too, Chester 2026-12-04).
 #
 # ⚠ IT FAILS WHEN THERE IS NO JAVAC, IT NEVER SKIPS. javac comes from PATH, else from the build host's JDK below;
 # the version is printed first so the log proves which compiler ran.
@@ -98,7 +101,8 @@ block() { printf '%s\n' "$1" | awk -v s="$2" '!f && index($0, s) { f = 1 } f { p
 GUARDED='if (SettingLanded.landed(change, presetCurrent())) presetSaveCustom(g.save);'
 
 # readback <code file> <method> <writer> <read-back if> <screen value> <label> -> 0 when the method reads back after
-# its writer and, on false, toasts NOT_SAVED and redraws.
+# its writer and, on false, shows NOT_SAVED in a WARNING sheet and redraws (NWP-20261225-17, docs/product-decisions.md
+# 2026-12-03: the toast is gone).
 readback() {
   local b w r blk bad=0 k
   b=$(meth "$1" "$2")
@@ -108,7 +112,7 @@ readback() {
     echo "  FAIL  $6 $2 does not read back with $4 after $3" >&2; return 1
   fi
   blk=$(block "$b" "$4")
-  for k in "$5" "presetCurrent()" "SettingLanded.NOT_SAVED" "showConfiguration();"; do
+  for k in "$5" "presetCurrent()" "noticeSheet(PopupSheet.Tone.WARNING, SettingLanded.NOT_SAVED);" "showConfiguration();"; do
     has "$blk" "$k" || { echo "  FAIL  $6 $2's read-back block does not hold $k" >&2; bad=1; }
   done
   [ "$bad" -eq 0 ]
@@ -152,10 +156,10 @@ pins() {
   s='final boolean saved = SettingLanded.landed(PresetPicker.change("wipe", String.valueOf(idx)),'
   wr=$(first_line "$b" "if (writeWipePref(idx)) live = sendLivePrefs();"); sv=$(first_line "$b" "$s")
   { [ "$(count "$b" "$s")" -eq 1 ] && [ -n "$wr" ] && [ -n "$sv" ] && [ "$sv" -gt "$wr" ]; } || ok=0
-  n=$(printf '%s\n' "$b" | grep -nE '^ *if \(!saved\) ' | grep -F -- "SettingLanded.NOT_SAVED" | cut -d: -f1)
+  n=$(printf '%s\n' "$b" | grep -nE '^ *if \(!saved\) ' | grep -F -- "noticeSheet(PopupSheet.Tone.WARNING, SettingLanded.NOT_SAVED);" | cut -d: -f1)
   [ "$(printf '%s\n' "$n" | grep -c .)" -eq 1 ] && [ "$n" -gt "${sv:-0}" ] || ok=0
   e=$(printf '%s\n' "$b" | grep -nF -- '"Auto-wipe "')
-  if [ "$(printf '%s\n' "$e" | grep -c .)" -ne 1 ] || ! [[ "$e" =~ ^[0-9]+:\ *else\  ]]; then
+  if [ "$(printf '%s\n' "$e" | grep -c .)" -ne 1 ] || ! [[ "$e" =~ ^[0-9]+:\ *else\ noticeSheet\(PopupSheet\.Tone\.ROUTINE,\ \"Auto-wipe\ \" ]]; then
     ok=0
   else
     e=${e%%:*}
@@ -164,8 +168,9 @@ pins() {
     s=$(printf '%s\n' "$b" | sed -n "$((e + 1)),\$p" | grep -nE '^ *showStandbyWipe\(\);$' | head -1)
     [ -n "$s" ] || ok=0
   fi
+  has "$b" "Toast" && ok=0
   [ "$ok" -eq 1 ] || {
-    echo "  FAIL  S4 showWipePicker does not toast NOT_SAVED on a failed read-back and the Auto-wipe text only when saved" >&2
+    echo "  FAIL  S4 showWipePicker does not show NOT_SAVED (WARNING) on a failed read-back and the Auto-wipe text (ROUTINE) only when saved" >&2
     bad=1
   }
 
@@ -175,16 +180,21 @@ pins() {
   ok=1
   wr=0
   for s in "if (ok) live = sendLivePrefs();" "if (!ok) {" \
-           "android.widget.Toast.makeText(this, SettingLanded.NOT_SAVED, android.widget.Toast.LENGTH_LONG).show();" \
-           "undo.run();" "} else {" "StandbySheets.toast(toastIdx, live)" "landed.run();"; do
+           "noticeSheet(PopupSheet.Tone.WARNING, SettingLanded.NOT_SAVED);" \
+           "undo.run();" "} else {" "noticeSheet(PopupSheet.Tone.ROUTINE, StandbySheets.toast(toastIdx, live));" \
+           "landed.run();"; do
     [ "$(count "$b" "$s")" -eq 1 ] || { ok=0; break; }
     n=$(first_line "$b" "$s")
     [ "$n" -gt "$wr" ] || { ok=0; break; }
     wr=$n
   done
   [ "$(count "$b" "SettingLanded.NOT_SAVED")" -eq 1 ] || ok=0
+  [ "$(count "$b" "noticeSheet(")" -eq 2 ] || ok=0
+  # live or not, the landed write shows its sheet unconditionally (no guard on the line)
+  [ "$(printf '%s\n' "$b" | grep -cE '^ *noticeSheet\(PopupSheet\.Tone\.ROUTINE, StandbySheets\.toast\(toastIdx, live\)\);$')" -eq 1 ] || ok=0
+  has "$b" "Toast" && ok=0
   [ "$ok" -eq 1 ] || {
-    echo "  FAIL  S5 saveStandby does not toast NOT_SAVED on a failed write and the Auto standby text only when it landed" >&2
+    echo "  FAIL  S5 saveStandby does not show NOT_SAVED (WARNING) on a failed write and the Auto standby text (ROUTINE) only when it landed" >&2
     bad=1
   }
   [ "$bad" -eq 0 ]
@@ -234,11 +244,15 @@ mut "K2 the ASK arm saves unconditionally"           pa    's/(case ASK:.*?)if \
 mut "K3 WRITE_AND_SAVE checks before write.run()"    pa    's/(case WRITE_AND_SAVE:\n)( *write\.run\(\);\n)( *if \(SettingLanded\.landed[^\n]*\n)/$1$3$2/' || fails=$((fails+1))
 mut "K4 appDefaultRow without the read-back"         pa    's/(cfgPut\(key, i == 0 \?[^\n]*\n) *if \(!SettingLanded\.landed\(PresetPicker\.change\(key,.*?\n *\}\n/$1/s' || fails=$((fails+1))
 mut "K5 the media lambda without the redraw"         pa    's/(cfgPut\(CFG_MEDIA_DEFAULT, idx == 0[^\n]*\n.*?)\n *showConfiguration\(\);/$1/s' || fails=$((fails+1))
-mut "K6 the wipe toast regardless of saved"          pa    's/(\n *)else (android\.widget\.Toast\.makeText\(this, "Auto-wipe ")/$1$2/' || fails=$((fails+1))
+mut "K6 the wipe sheet regardless of saved"          pa    's/(\n *)else (noticeSheet\(PopupSheet\.Tone\.ROUTINE, "Auto-wipe ")/$1$2/' || fails=$((fails+1))
 mut "K7 the WRITE_AND_SAVE arm saves unconditionally" pa   's/(case WRITE_AND_SAVE:\n *write\.run\(\);\n *)if \(SettingLanded\.landed\(change, presetCurrent\(\)\)\) /$1/' || fails=$((fails+1))
 mut "K8 landed is true on a null after"              class 's/if \(change == null \|\| after == null\) return false;/if (change == null) return false; if (after == null) return true;/' || fails=$((fails+1))
 mut "K9 NOT_SAVED says it applies"                   class 's/static final String NOT_SAVED = "[^"]*";/static final String NOT_SAVED = "Saved — applies next sign-in.";/' || fails=$((fails+1))
 mut "K10 landed ignores a differing value"           class 's/if \(!Objects\.equals\(e\.getValue\(\), after\.get\(e\.getKey\(\)\)\)\) return false;//' || fails=$((fails+1))
 mut "K11 the wipe read-back is gone"                 pa    's/(\n *)final boolean saved = SettingLanded\.landed\(PresetPicker\.change\("wipe", String\.valueOf\(idx\)\),\n *presetCurrent\(\)\);/$1final boolean saved = true;/' || fails=$((fails+1))
-mut "K12 saveStandby's not-saved branch removed"     pa    's/\n *android\.widget\.Toast\.makeText\(this, SettingLanded\.NOT_SAVED, android\.widget\.Toast\.LENGTH_LONG\)\.show\(\);\n *undo\.run\(\);//' || fails=$((fails+1))
-[ "$fails" -eq 0 ] && echo "== all 12 mutations convicted" || { echo "== $fails mutation(s) not convicted"; exit 1; }
+mut "K12 saveStandby's not-saved branch removed"     pa    's/\n *noticeSheet\(PopupSheet\.Tone\.WARNING, SettingLanded\.NOT_SAVED\);\n *undo\.run\(\);//' || fails=$((fails+1))
+mut "K13 the wipe's not-saved sheet at ROUTINE tone"  pa    's/(if \(!saved\) noticeSheet\(PopupSheet\.Tone\.)WARNING(, SettingLanded\.NOT_SAVED\);)/${1}ROUTINE$2/' || fails=$((fails+1))
+mut "K14 saveStandby's failure toasted again"         pa    's/noticeSheet\(PopupSheet\.Tone\.WARNING, SettingLanded\.NOT_SAVED\);(\n *undo\.run\(\);)/android.widget.Toast.makeText(this, SettingLanded.NOT_SAVED, android.widget.Toast.LENGTH_LONG).show();$1/' || fails=$((fails+1))
+mut "K15 a live standby save shows no sheet"          pa    's/noticeSheet\(PopupSheet\.Tone\.ROUTINE, StandbySheets\.toast\(toastIdx, live\)\);/if (!live) noticeSheet(PopupSheet.Tone.ROUTINE, StandbySheets.toast(toastIdx, live));/' || fails=$((fails+1))
+mut "K16 the media lambda's NOT_SAVED at ROUTINE tone"  pa    's/(cfgPut\(CFG_MEDIA_DEFAULT, idx == 0[^\n]*\n.*?)noticeSheet\(PopupSheet\.Tone\.WARNING, SettingLanded\.NOT_SAVED\);/${1}noticeSheet(PopupSheet.Tone.ROUTINE, SettingLanded.NOT_SAVED);/s' || fails=$((fails+1))
+[ "$fails" -eq 0 ] && echo "== all 16 mutations convicted" || { echo "== $fails mutation(s) not convicted"; exit 1; }

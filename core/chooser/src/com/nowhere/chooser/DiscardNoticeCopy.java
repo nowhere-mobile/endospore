@@ -1,0 +1,268 @@
+package com.nowhere.chooser;
+
+import java.util.ArrayList;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Set;
+import java.util.TreeSet;
+
+/**
+ * NWP-20261220-04 (slice 2's chooser half 1, docs/multi-device-convergence.md §9.5): the discard notice's parser, its
+ * words and the immediate notification's cursor. Pure, java.* only, so core/vendor-common/bin/test-discard-notice-java.sh
+ * compiles and runs it with plain javac.
+ *
+ * Backlog rows "⚠⚠ TELL THE USER WHEN A DIVERGENT COPY WAS DISCARDED ..." (§C) and "TWO SIGNED-IN HANDSETS DESTROY
+ * EACH OTHER'S APP DATA, ON THE SHIPPED DEFAULT ..." (§B). Decisions (docs/product-decisions.md): 2026-09-10 "the first
+ * device wins; the loser's changes are DISCARDED, and the user is TOLD"; 2026-11-17 answer 2 (a notification on the
+ * losing device at once, and the sealed notice at the next sign-in, shown once); 2026-09-12 (name the other device
+ * only when its name is not ambiguous, otherwise "your other device"); 2026-11-20 (a farm task merges without a
+ * mockup; Chester checks the words on the release candidate, "waiver covers both").
+ *
+ * THE REPLY (core/agent/discard_notice.go): GET-DISCARD-NOW and GET-DISCARD-NOTICE answer one line per entry,
+ * "<unit>\t<won>\t<lost>\t<minute>", then END; or NONE; or ERR. won and lost are "" when the label is the same as
+ * this device's or unknown: the agent applies the 2026-09-12 comparison, this class only renders "" as
+ * {@link #OTHER_DEVICE}. A reply without its END line is incomplete and reads as no entries. One bad line is dropped;
+ * the others stay.
+ *
+ * Every word a user sees is here. They are drafts for the release check (decision 2026-11-20). "device", never
+ * "phone": the other device can be any Nowhere device.
+ */
+final class DiscardNoticeCopy {
+    private DiscardNoticeCopy() {}
+
+    // ---- New words (drafts: Chester checks them on the release candidate).
+    static final String TITLE = "Changes not kept";
+    static final String CHANNEL_NAME = "Changes not kept";
+    static final String OK_BUTTON = "OK";
+    /** A won or lost label that is "": the 2026-09-12 rule's own words. */
+    static final String OTHER_DEVICE = "your other device";
+    /** Several different winners in one notification. */
+    static final String OTHER_DEVICES = "your other devices";
+    /** An app whose label this user cannot read. */
+    static final String AN_APP = "An app";
+
+    static final String END = "END";
+    /** The longest unit and label this class accepts; the agent's are far shorter. */
+    static final int MAX_FIELD = 256;
+    /** The largest minute accepted: 12 digits, about 1.9 million years. */
+    static final long MAX_MINUTE = 999_999_999_999L;
+
+    /** One discard: the unit (a package), the winning and the losing device's label ("" = not named) and the unix
+     *  minute. */
+    static final class Entry {
+        final String unit, won, lost;
+        final long minute;
+
+        Entry(String unit, String won, String lost, long minute) {
+            this.unit = unit;
+            this.won = won;
+            this.lost = lost;
+            this.minute = minute;
+        }
+
+        /** The immediate notification's dedup key: the agent's GET-DISCARD-NOW keeps one line per (unit, minute). */
+        String key() {
+            return minute + "\t" + unit;
+        }
+    }
+
+    /** A reply as the socket helper's raw multi-line read returns it (blank lines dropped, nothing trimmed). NONE, ERR, null,
+     *  an empty list or a reply whose last line is not END read as no entries. A line with a bad field is dropped. */
+    static List<Entry> parse(List<String> lines) {
+        List<Entry> out = new ArrayList<>();
+        if (lines == null || lines.isEmpty()) return out;
+        if (!END.equals(lines.get(lines.size() - 1))) return out; // NONE, ERR or a cut reply
+        for (int i = 0; i < lines.size() - 1; i++) {
+            Entry e = line(lines.get(i));
+            if (e != null) out.add(e);
+        }
+        return out;
+    }
+
+    /** One record line, or null when a field is bad: not exactly four tab-separated fields, a unit that is not a
+     *  package name, a label with a control character or too long, a minute that is not a positive decimal. */
+    static Entry line(String s) {
+        if (s == null) return null;
+        String[] f = s.split("\t", -1);
+        if (f.length != 4) return null;
+        if (!unitOk(f[0]) || !labelOk(f[1]) || !labelOk(f[2])) return null;
+        long t = minute(f[3]);
+        if (t <= 0) return null;
+        return new Entry(f[0], f[1], f[2], t);
+    }
+
+    /** A package name: letters, digits, '_' and '.', not empty. */
+    static boolean unitOk(String u) {
+        if (u == null || u.isEmpty() || u.length() > MAX_FIELD) return false;
+        for (int i = 0; i < u.length(); i++) {
+            char c = u.charAt(i);
+            boolean ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '.';
+            if (!ok) return false;
+        }
+        return true;
+    }
+
+    /** A label as the agent sends it: any text without a control character; "" is a label (not named). */
+    static boolean labelOk(String l) {
+        if (l == null || l.length() > MAX_FIELD) return false;
+        for (int i = 0; i < l.length(); i++) {
+            if (Character.isISOControl(l.charAt(i))) return false;
+        }
+        return true;
+    }
+
+    /** The positive decimal minute in d, or -1. No sign, no space, at most 12 digits (no overflow). */
+    static long minute(String d) {
+        if (d == null || d.isEmpty() || d.length() > 12) return -1;
+        for (int i = 0; i < d.length(); i++) {
+            char c = d.charAt(i);
+            if (c < '0' || c > '9') return -1;
+        }
+        long v = Long.parseLong(d);
+        return v > 0 && v <= MAX_MINUTE ? v : -1;
+    }
+
+    /** The minute as milliseconds, for the time format. */
+    static long minuteMs(long minute) {
+        return minute * 60_000L; // minute <= MAX_MINUTE, so no overflow
+    }
+
+    /** The newest minute of es, or 0 for none. */
+    static long newest(List<Entry> es) {
+        long n = 0;
+        for (Entry e : es) n = Math.max(n, e.minute);
+        return n;
+    }
+
+    // ---- Words.
+
+    /** A device label as the words say it: the label, or "your other device" for "". */
+    static String device(String label) {
+        return (label == null || label.isEmpty()) ? OTHER_DEVICE : label;
+    }
+
+    /** An app's label as the words say it: the label, or "An app" when this user cannot read one. */
+    static String app(String label) {
+        return (label == null || label.trim().isEmpty()) ? AN_APP : label;
+    }
+
+    /** The winner the notification names: the one label all entries share, "your other device" when they all
+     *  share "", and "your other devices" when they name more than one. */
+    static String winner(List<Entry> es) {
+        Set<String> w = new LinkedHashSet<>();
+        for (Entry e : es) w.add(e.won == null ? "" : e.won);
+        if (w.size() > 1) return OTHER_DEVICES;
+        return device(w.isEmpty() ? "" : w.iterator().next());
+    }
+
+    /** The distinct units of es, in order. */
+    static List<String> units(List<Entry> es) {
+        Set<String> u = new LinkedHashSet<>();
+        for (Entry e : es) u.add(e.unit);
+        return new ArrayList<>(u);
+    }
+
+    /** The notification's text for the entries es of one read. appLabel is the one app's label (used when es names
+     *  one unit). */
+    static String notificationText(List<Entry> es, String appLabel) {
+        String d = winner(es);
+        int n = units(es).size();
+        String who = n == 1 ? app(appLabel) + " was" : n + " apps were";
+        return who + " also changed on " + d + ", so the changes made on this device were discarded. The copy from "
+                + d + " is kept.";
+    }
+
+    /** The sign-in card's sentence for one entry. time is the formatted minute. */
+    static String cardLine(String appLabel, String won, String lost, String time) {
+        boolean noWon = won == null || won.isEmpty(), noLost = lost == null || lost.isEmpty();
+        if (noWon && noLost) {
+            return app(appLabel) + " was changed on two of your devices at once. One copy was kept and the other's"
+                    + " changes were discarded (" + time + ").";
+        }
+        return app(appLabel) + " was changed on two devices at once. The copy from " + device(won)
+                + " was kept and the changes made on " + device(lost) + " were discarded (" + time + ").";
+    }
+
+    // ---- The immediate notification's progress, kept in the session user's no-backup dir.
+
+    /**
+     * What this session's receiver has told: the cursor it sends with GET-DISCARD-NOW and the (minute, unit) keys
+     * already in a notification. The agent answers only entries later than the cursor; the cursor stays one minute
+     * behind the newest entry seen, so a second unit discarded later in that same minute still comes back, and the
+     * told keys keep the first one from being told twice. Keys at or before the cursor are dropped: the agent never
+     * answers them again.
+     *
+     * The file is bound to one Android user by its token (the user's serial and creation time): the chooser's data
+     * dir roams with the profile, and a cursor from another session (another device's clock) would hide new entries.
+     * It holds no label, no profile name and no passphrase.
+     */
+    static final class Progress {
+        final String token;
+        long cursor;
+        final TreeSet<String> told = new TreeSet<>();
+
+        Progress(String token) {
+            this.token = token == null ? "" : token;
+        }
+
+        /** The entries of es not told yet, in order, one per key. */
+        List<Entry> fresh(List<Entry> es) {
+            List<Entry> out = new ArrayList<>();
+            Set<String> seen = new java.util.HashSet<>();
+            for (Entry e : es) {
+                String k = e.key();
+                if (e.minute <= cursor || told.contains(k) || !seen.add(k)) continue;
+                out.add(e);
+            }
+            return out;
+        }
+
+        /** Record es told (after its notification was posted, or when it held nothing new): add its keys, move the
+         *  cursor to one minute behind the newest, and drop the keys at or before the cursor. */
+        void told(List<Entry> es) {
+            for (Entry e : es) told.add(e.key());
+            long n = newest(es);
+            if (n - 1 > cursor) cursor = n - 1;
+            List<String> drop = new ArrayList<>();
+            for (String k : told) {
+                if (keyMinute(k) <= cursor) drop.add(k);
+            }
+            told.removeAll(drop);
+        }
+
+        /** "v1\t<token>\n<cursor>\n" then one "<minute>\t<unit>\n" per told key. */
+        String serialize() {
+            StringBuilder b = new StringBuilder("v1\t").append(token).append('\n').append(cursor).append('\n');
+            for (String k : told) b.append(k).append('\n');
+            return b.toString();
+        }
+
+        /** The stored progress when its text is well formed and its token is this user's; else a fresh one (cursor
+         *  0), which at worst tells this session's discards once more. */
+        static Progress load(String text, String token) {
+            Progress fresh = new Progress(token);
+            if (text == null || token == null || token.isEmpty()) return fresh;
+            String[] l = text.split("\n", -1);
+            if (l.length < 3 || !("v1\t" + token).equals(l[0])) return fresh;
+            long c;
+            if ("0".equals(l[1])) c = 0;
+            else if ((c = minute(l[1])) < 0) return fresh;
+            Progress p = new Progress(token);
+            p.cursor = c;
+            for (int i = 2; i < l.length; i++) {
+                if (l[i].isEmpty()) continue;
+                int tab = l[i].indexOf('\t');
+                if (tab < 0) return fresh;
+                long t = minute(l[i].substring(0, tab));
+                if (t < 0 || !unitOk(l[i].substring(tab + 1))) return fresh;
+                if (t > c) p.told.add(l[i]);
+            }
+            return p;
+        }
+
+        private static long keyMinute(String k) {
+            int tab = k.indexOf('\t');
+            return tab < 0 ? -1 : minute(k.substring(0, tab));
+        }
+    }
+}

@@ -151,15 +151,19 @@ func lmrBoot(t *testing.T, s *ncStore, a *ncDevice, head string, m chunkManifest
 }
 
 // lmrLand runs landBackground over every background file of m, as mediad does: NOWHERE_BLOBCACHE unset, the state
-// dir and the head's manifest blob given explicitly, as startBgLander gives them.
+// dir and the head's manifest blob given explicitly, as startBgLander gives them. Each opt edits the input before the
+// run (NWP-20261220-19: a stop seam, or the empty cacheDir and manifest of a binary before NWP-20261217-25).
 func lmrLand(t *testing.T, s *ncStore, b *ncDevice, key []byte, head string, m chunkManifest,
-	fetch func(string, []byte, chunkManifest, essRegion) ([]byte, error)) landerCounts {
+	fetch func(string, []byte, chunkManifest, essRegion) ([]byte, error), opts ...func(*landerInput)) landerCounts {
 	t.Helper()
 	prevBC := os.Getenv("NOWHERE_BLOBCACHE")
 	os.Unsetenv("NOWHERE_BLOBCACHE")
 	defer os.Setenv("NOWHERE_BLOBCACHE", prevBC)
 	in := landerInput{base: s.base, key: key, dk: key, ref: profileRefV2(b.name+"#media", b.pass), dest: b.work,
 		sleep: func(time.Duration) bool { return false }, fetch: fetch, cacheDir: b.bc, manifest: head}
+	for _, opt := range opts {
+		opt(&in)
+	}
 	var c landerCounts
 	captureStdout(t, func() { c = landBackground(in, m) })
 	return c
@@ -360,4 +364,118 @@ func TestLandedMediaReseal_ASpanThatFailsItsCheckRecordsNothing(t *testing.T) {
 			t.Errorf("a chunk of the span that failed its check is in the blob cache")
 		}
 	}
+}
+
+// lmrWantCounts fails t unless c is the run's want: landed, skipped, pending, and no damaged rel.
+func lmrWantCounts(t *testing.T, run string, c landerCounts, landed, skipped, pending int) {
+	t.Helper()
+	if c.landed != landed || c.skipped != skipped || c.pending != pending || c.damaged != 0 {
+		t.Fatalf("%s: the lander landed %d, skipped %d, %d pending, %d damaged; want %d, %d, %d, 0",
+			run, c.landed, c.skipped, c.pending, c.damaged, landed, skipped, pending)
+	}
+}
+
+// lmrStopAfter is a landerInput.stop seam that answers true once n rels have settled (onSettled), as mediad stops
+// between files when the agent process ends.
+func lmrStopAfter(n int) func(*landerInput) {
+	return func(in *landerInput) {
+		settled := 0
+		in.onSettled = func(string, bool) { settled++ }
+		in.stop = func() bool { return settled >= n }
+	}
+}
+
+// lmrNoRecord is the lander of every binary before NWP-20261217-25: it writes the landed roster but no cache line and
+// no manifest record.
+func lmrNoRecord(in *landerInput) { in.cacheDir, in.manifest = "", "" }
+
+// lmrSealPair seals b twice, as the landed subtest does: the first seal over the landed files, then an unchanged warm
+// seal with the first seal's no-change record removed, so the warm seal builds. It logs both.
+func lmrSealPair(t *testing.T, b *ncDevice, puts *lmrPuts) (first, warm lmrSealStats) {
+	t.Helper()
+	first = lmrSeal(t, b, puts)
+	if err := os.Remove(b.recordPath()); err != nil && !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+	warm = lmrSeal(t, b, puts)
+	if strings.Contains(warm.out, ncNoChangeMark) {
+		t.Fatalf("the warm seal took the no-change path: it is not a seal to compare with\n%s", warm.out)
+	}
+	t.Logf("first seal after the new agent: %d byte(s) in %d blob(s) and the pointers, %d KiB flushed, %d net-skipped, %d crypto-skipped",
+		first.w.bytes, len(first.w.keys), first.flushKiB, first.netSkip, first.crypto)
+	t.Logf("unchanged warm seal: %d byte(s) in %d blob(s) and the pointers, %d KiB flushed, %d net-skipped, %d crypto-skipped",
+		warm.w.bytes, len(warm.w.keys), warm.flushKiB, warm.netSkip, warm.crypto)
+	return first, warm
+}
+
+// lmrAssertAsWarm is the landed subtest's assertions over a first seal and its warm seal: no chunk of file content
+// written, every file chunk crypto-skipped and net-skipped, every chunk the head names net-skipped, the restored head
+// published unchanged, and no more bytes than the warm seal.
+func lmrAssertAsWarm(t *testing.T, s *ncStore, a, b *ncDevice, restored string, first, warm lmrSealStats) {
+	t.Helper()
+	m2 := headManifestOf(t, s.base, a.name+"#media", a.pass)
+	files, spans := lmrFileChunks(m2)
+	if n := lmrCountIn(first.w.keys, files); n != 0 {
+		t.Errorf("the first seal after the new agent wrote %d chunk(s) of file content; want 0\n%s", n, first.out)
+	}
+	if first.crypto < int64(spans) {
+		t.Errorf("the first seal after the new agent reused %d chunk(s) in sealed form; the files' spans hold %d\n%s",
+			first.crypto, spans, first.out)
+	}
+	if first.netSkip < int64(len(m2.Chunks)) {
+		t.Errorf("the first seal after the new agent net-skipped %d chunk(s); the head names %d; want every one net-skipped\n%s",
+			first.netSkip, len(m2.Chunks), first.out)
+	}
+	if got := b.head("#media"); got != restored {
+		t.Errorf("the first seal after the new agent published a new head; want the restored one\n%s", first.out)
+	}
+	if first.w.bytes > warm.w.bytes {
+		t.Errorf("the first seal after the new agent sent %d byte(s) in %d blob(s) and the pointers; the unchanged warm seal sent %d; want no more",
+			first.w.bytes, len(first.w.keys), warm.w.bytes)
+	}
+}
+
+// TestLandedMediaReseal_FirstSealAfterANewAgentWithNoReboot is the row "The first `#media` seal after a new agent
+// binary with no reboot is not shown to recognise the photos the after-gate lander landed" (NWP-20261220-19): a new
+// agent process with the state dir kept. lmrResetCaches empties the in-memory caches, as a new process starts them;
+// NOWHERE_STATE (the landed roster under restore-receipts) and the blob-cache dir (b.bc) stay. A second lander run then
+// finds the roster's rels and does not visit them, and a seal follows.
+//   - restarted after the landing: the second run lands, skips and leaves pending 0; the seal is held to the landed
+//     subtest's assertions.
+//   - restarted mid-landing: the first run stops after 3 files with 4 pending; the second lands the 4 and skips 0; the
+//     same assertions.
+//   - the old binary recorded nothing: the first run records no cache line (every binary before NWP-20261217-25). This
+//     is MEASURED ONLY: it happens once per device, and every fielded device already runs a recording binary.
+func TestLandedMediaReseal_FirstSealAfterANewAgentWithNoReboot(t *testing.T) {
+	t.Run("restarted after the landing", func(t *testing.T) {
+		s, a, head, m, puts := lmrSetup(t, "lmreseal04")
+		b, key := lmrBoot(t, s, a, head, m, true)
+		lmrWantCounts(t, "the first run", lmrLand(t, s, b, key, head, m, nil), 7, 0, 0)
+		lmrResetCaches() // the new agent binary: a new process, the state dir and b.bc kept
+		lmrWantCounts(t, "the run of the new agent", lmrLand(t, s, b, key, head, m, nil), 0, 0, 0)
+		first, warm := lmrSealPair(t, b, puts)
+		lmrAssertAsWarm(t, s, a, b, head, first, warm)
+	})
+	t.Run("restarted mid-landing", func(t *testing.T) {
+		s, a, head, m, puts := lmrSetup(t, "lmreseal05")
+		b, key := lmrBoot(t, s, a, head, m, true)
+		lmrWantCounts(t, "the stopped run", lmrLand(t, s, b, key, head, m, nil, lmrStopAfter(3)), 3, 0, 4)
+		lmrResetCaches()
+		lmrWantCounts(t, "the run of the new agent", lmrLand(t, s, b, key, head, m, nil), 4, 0, 0)
+		first, warm := lmrSealPair(t, b, puts)
+		lmrAssertAsWarm(t, s, a, b, head, first, warm)
+	})
+	t.Run("the old binary recorded nothing", func(t *testing.T) {
+		s, a, head, m, puts := lmrSetup(t, "lmreseal06")
+		b, key := lmrBoot(t, s, a, head, m, true)
+		lmrWantCounts(t, "the old binary's run", lmrLand(t, s, b, key, head, m, nil, lmrNoRecord), 7, 0, 0)
+		if content, _ := lmrCacheFiles(t, b, key); strings.Contains(content, m.Chunks[m.Ess["DCIM/Camera/IMG_0000.jpg"].S]) {
+			t.Fatal("the old binary's run wrote a content-cache line for a landed file: this is not the old binary")
+		}
+		lmrResetCaches()
+		lmrWantCounts(t, "the run of the new agent", lmrLand(t, s, b, key, head, m, nil), 0, 0, 0)
+		first, warm := lmrSealPair(t, b, puts)
+		t.Logf("MEASURED, not asserted: the one-time first seal after a binary that recorded nothing sent %d byte(s) (%d net-skipped) against a warm %d byte(s)",
+			first.w.bytes, first.netSkip, warm.w.bytes)
+	})
 }

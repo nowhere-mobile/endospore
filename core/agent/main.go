@@ -497,6 +497,7 @@ type vault struct {
 	ReleaseGen  uint64     `json:"release_gen,omitempty"` // NWP-20261029-04: bumped by every DELETE-SNAPSHOT that may release blobs (NOWHERE-736); a handset that sees it differ from the value its blob cache was filled under drops the cache before sealing or seeding it (release_gen.go). omitempty keeps every head that never had a snapshot deleted byte-identical (and verifying on older builds); an image older than this field cannot verify a head that carries it (verifyVault re-serialises the struct it knows), as for Pin/TelPub/Scopes
 	Scopes      string     `json:"scopes,omitempty"`      // NWP-20260915-02: the scope index -- where each of this profile's OTHER heads lives and what key opens it, sealed under kekScopes(DK) (see scope_index.go). omitempty keeps pre-index signatures verifying
 	Relay       string     `json:"relay,omitempty"`       // NWP-20261214-02: the call relay's profile side -- the profile's relay keypair and the SIMs whose profile switch is on, wrap()'d under DK (relay_pair.go), so a head names no paired SIM in the clear. omitempty keeps a never-paired head byte-identical; an image older than this field cannot verify a head that carries it, as for Pin/Scopes
+	PortRoot    *portRoot  `json:"port_root,omitempty"`   // NWP-20261223-09: the portable Keystore key-root envelope (portable_root.go) -- DK-only without a security key, else one record per key with its own clear assertion metadata, which this Sig covers. omitempty keeps a head without it byte-identical; an image older than this field cannot verify a head that carries it, as for Relay
 }
 
 // carryForward copies the fields that must survive a vault REBUILD, and exists because the two
@@ -520,6 +521,7 @@ func carryForward(old, nv *vault) {
 	nv.Scopes = old.Scopes         // NWP-20260915-02: the scope index is DK-sealed and the DK is unchanged by a rebuild
 	nv.ReleaseGen = old.ReleaseGen // NWP-20261029-04: a rebuild must not make other handsets miss a release
 	nv.Relay = old.Relay           // NWP-20261214-02: the relay field is DK-sealed and the DK is unchanged by a rebuild
+	nv.PortRoot = old.PortRoot     // NWP-20261223-09: the key-root envelope opens with the DK (and a key), not the passphrase; a recovery keeps it (answer 11)
 }
 
 // sealKind (#58): a "manual" seal is the explicit "Back up now" -- the daemon sets NOWHERE_SEAL_KIND=manual
@@ -2498,6 +2500,8 @@ func dropBillPrevGuarded(base, name, pass string, dk []byte, mayWrite func() boo
 		}
 		delete(cidx, scopeBillPrevKey)
 		delete(cidx, scopeBillMidKey)
+		delete(cidx, scopeWauthPrevKey) // NWP-20261218-08: the W twins go with their !bill records
+		delete(cidx, scopeWauthMidKey)
 		cur.Scopes = sealScopeIndex(dk, cidx)
 		signVault(cur, dk)
 		vh, ok := postBlobGuarded(base, serializeVault(cur), mayWrite)
@@ -2567,6 +2571,7 @@ func dropBillRetag(base, name, pass string, dk []byte, settled []string) (cleare
 		} else {
 			idx[scopeBillRetagKey] = billRetagRec(keep)
 		}
+		setWauthTwin(idx, scopeBillRetagKey) // NWP-20261218-08: the settled keys' W slots go too
 		return have, keep, true
 	}
 	// The cheap look first, outside any bracket: nearly every renewal finds nothing to clear.
@@ -3393,6 +3398,116 @@ func retryStoreWithin(what string, window time.Duration, op func() error) error 
 // call, each bounded by storeXferStall and storeXferDeadline. A dead store moves no byte and never earns one.
 const storeStallRetries = 2
 
+// NWP-20261220-14 (backlog §B, "A sign-in whose store read stalls for 30 s fails the whole sign-in ("Couldn't reach
+// your storage") instead of retrying the stalled read once"). On lynx 2026112003 the sign-in's head read was cut by
+// storeXferStall with no byte moved; the 30 s stall had already spent the 15 s window, so the read was never retried
+// and the sign-in answered BLANK NET. Tapped again, it landed. handleRoamIn now arms signInStallRetry around its
+// roamInHead call only. While it is armed, retryStoreWithinGuarded retries ONCE, past its window, an attempt that
+// ended with errStoreXferStall and moved no byte since it began. ONE per arm, not per call: headRefWith's probes, the
+// srcUnit read and readHeadVault together get at most one such retry. The retried attempt runs on a fresh connection:
+// storeXfer's cancel closes an HTTP/1 connection, but an HTTP/2 connection outlives a cancelled stream and the pool
+// hands it out again, so useFreshStoreConn gives that one attempt's storeXfer GETs a transport of their own with an
+// empty pool (TestStallRetrySignInFreshConnection, over HTTP/1 and HTTP/2).
+//
+// The give-up clock still ends a dead store (docs/product-decisions.md 2026-10-19, item 5): storeGivenUp runs before
+// the window check, so an armed give-up stops the read first. Nothing else is armed: seals, app fetches, DELETE and
+// the restore processes keep the NWP-20261210-02 rule alone.
+//
+// The keep-alive: two 120 s clocks end the sign-in reply, the chooser's per-read setSoTimeout(120000) in
+// roamInStreaming, which each line it reads restarts, and the daemon's conn.SetDeadline after the restore. The retry
+// cannot fit under them without help: the stalled attempt already spent at least storeXferStall (30 s), and one more
+// attempt costs up to 90 s (capGetRetryWindow), so 30 + 1.6 + 90 = 121.6 s > 120 s. So keepAlive runs after the
+// backoff and immediately before the retried attempt: signInKeepAlive rolls the daemon's deadline and repeats the last
+// PROGRESS frame, which restarts the chooser's read. When no PROGRESS frame was sent, keepAlive writes nothing and
+// returns false, and no retry is taken: a first frame would change which failure text the chooser shows.
+//
+// The bound: one armed read with a no-byte stall is at most window + one attempt + the largest backoff + one more
+// attempt, 15 + 90 + 1.6 + 90 = 196.6 s; a sign-in is at most 91.6 s longer than today, once. Past the keep-alive the
+// retried attempt costs at most 90 s, under both 120 s clocks with 30 s to spare. Unarmed reads keep 106.6 s.
+// TestStallRetrySignInBound pins these numbers.
+var signInStallRetry struct {
+	mu        sync.Mutex
+	armed     int         // nested arms; the retry applies only while this is above zero
+	used      bool        // the arm's one retry is taken; reset only when armed goes 0 -> 1
+	keepAlive func() bool // the outermost arm's keep-alive; nil when unarmed
+}
+
+// armSignInStallRetry allows one no-byte stall retry until the returned func is called. Arms are counted and nested
+// arms share the one retry; the func disarms once only. keepAlive must not block on the store.
+func armSignInStallRetry(keepAlive func() bool) (disarm func()) {
+	if keepAlive == nil {
+		keepAlive = func() bool { return false }
+	}
+	signInStallRetry.mu.Lock()
+	if signInStallRetry.armed == 0 {
+		signInStallRetry.used = false
+		signInStallRetry.keepAlive = keepAlive
+	}
+	signInStallRetry.armed++
+	signInStallRetry.mu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			signInStallRetry.mu.Lock()
+			signInStallRetry.armed--
+			if signInStallRetry.armed == 0 {
+				signInStallRetry.keepAlive = nil
+			}
+			signInStallRetry.mu.Unlock()
+		})
+	}
+}
+
+// takeSignInStallRetry reserves the arm's one retry and returns its keep-alive, or nil when unarmed or already taken.
+// The reservation is made under the lock, so two concurrent reads cannot both take it.
+func takeSignInStallRetry() func() bool {
+	signInStallRetry.mu.Lock()
+	defer signInStallRetry.mu.Unlock()
+	if signInStallRetry.armed == 0 || signInStallRetry.used {
+		return nil
+	}
+	signInStallRetry.used = true
+	return signInStallRetry.keepAlive
+}
+
+// storeXferFresh, when set, is the transport storeXfer sends on instead of storeHTTP's (NWP-20261220-14).
+var storeXferFresh atomic.Pointer[http.Transport]
+
+// useFreshStoreConn makes storeXfer send on a clone of storeHTTP's transport (its dialer, TLS and HTTP/2 settings
+// kept) with an empty pool, so the next GET dials a fresh connection, until end is called; end closes the clone's
+// idle connections. Process-wide: a request another goroutine starts meanwhile dials its own connection too, which
+// costs a dial and nothing else. A test RoundTripper that is not an *http.Transport is left in place.
+func useFreshStoreConn() (end func()) {
+	rt := storeHTTP.Transport
+	if rt == nil {
+		rt = http.DefaultTransport
+	}
+	base, ok := rt.(*http.Transport)
+	if !ok {
+		return func() {}
+	}
+	t := base.Clone()
+	storeXferFresh.Store(t)
+	return func() {
+		storeXferFresh.CompareAndSwap(t, nil)
+		t.CloseIdleConnections()
+	}
+}
+
+// signInKeepAlive is handleRoamIn's keep-alive for the head read's retry: with a PROGRESS frame already sent (*prev
+// non-empty) it rolls conn's deadline 120 s forward, writes the SAME frame again (the chooser's RestorePhase.hold
+// keeps the bar where it is) and returns true; with none, it writes nothing and returns false.
+func signInKeepAlive(conn net.Conn, prev *string) func() bool {
+	return func() bool {
+		if *prev == "" {
+			return false
+		}
+		conn.SetDeadline(time.Now().Add(120 * time.Second))
+		fmt.Fprintf(conn, "PROGRESS %s\n", *prev)
+		return true
+	}
+}
+
 // retryStoreWithinGuarded is retryStoreWithin with a late step's guard (h46 #1, late_work.go; nil = always) asked
 // before EVERY attempt, the first and each retry: once it says no, no new request begins and errLateWriteDenied is
 // returned. An attempt already running is left alone. A denial is not a store answer, so it is never noted.
@@ -3401,6 +3516,13 @@ func retryStoreWithinGuarded(what string, window time.Duration, mayWrite func() 
 	start := time.Now()
 	var err error
 	stallRetries := 0 // NWP-20261210-02: attempts started past the window, at most storeStallRetries
+	// NWP-20261220-14: set for the one no-byte stall retry (useFreshStoreConn); ended when that attempt returns.
+	var endFresh func()
+	defer func() {
+		if endFresh != nil {
+			endFresh()
+		}
+	}()
 	for i := 0; ; i++ {
 		// NWP-20261028-02: armed (a sign-in's restore, a DELETE), a store silent for storeGiveUpWindow is not
 		// retried again in this process; unarmed, storeGivenUp is always false and nothing below changes.
@@ -3413,6 +3535,10 @@ func retryStoreWithinGuarded(what string, window time.Duration, mayWrite func() 
 		}
 		t0 := storeGiveUpNow()
 		err = op()
+		if endFresh != nil {
+			endFresh()
+			endFresh = nil
+		}
 		if errors.Is(err, errLateWriteDenied) {
 			return err // the op's own guard (lateWriteHook) refused a request inside it
 		}
@@ -3433,6 +3559,20 @@ func retryStoreWithinGuarded(what string, window time.Duration, mayWrite func() 
 					logSafeWhat(what), i+2, attempts, window)
 				time.Sleep(s3RetryBase << i)
 				continue
+			}
+			// NWP-20261220-14: armed (the sign-in's head read), a stall that moved no byte gets ONE retry on a fresh
+			// connection (useFreshStoreConn: an HTTP/2 connection survives the stalled stream's cancel); keepAlive
+			// runs after the backoff, immediately before it, and a false answer keeps the stop.
+			if errors.Is(err, errStoreXferStall) && storeXferByteAt.Load() < t0.UnixNano() {
+				if keep := takeSignInStallRetry(); keep != nil {
+					time.Sleep(s3RetryBase << i)
+					if keep() {
+						endFresh = useFreshStoreConn()
+						fmt.Fprintf(os.Stderr, "  retry %s (%d/%d): stalled with no byte -- one retry on a fresh connection past the %v window (NWP-20261220-14)\n",
+							logSafeWhat(what), i+2, attempts, window)
+						continue
+					}
+				}
 			}
 			fmt.Fprintf(os.Stderr, "  retry %s stopped at %d/%d: the %v retry window is spent: %s\n",
 				logSafeWhat(what), i+1, attempts, window, logSafeStoreErr(what, err))
@@ -3826,7 +3966,11 @@ func capGet(key string) ([]byte, bool) { return capGetMax(key, 0) }
 // by storeXferStall or storeXferDeadline; a dead store moves no byte and gets none. materializeapp's worker stall
 // watchdog (roamStallBudget) still bounds an app fetch whose head chunk is retried. A GET whose
 // bytes FLOW is bounded by storeXferDeadline instead, at most storeXferCeil (10 min); a sign-in restore runs on
-// roamInStallTicks (900 s), longer than that ceiling. Fast failures (a reset, #70; the stale-cap 403, #139) still
+// roamInStallTicks (900 s), longer than that ceiling. NWP-20261220-14: the sign-in's head read (handleRoamIn's
+// roamInHead, armed by armSignInStallRetry) also gets ONE retry past the window for a stall that moved no byte, after
+// a keep-alive that restarts both 120 s reply clocks; that one armed read is at most 15 + 90 + 1.6 + 90 = 196.6 s, a
+// sign-in at most 91.6 s longer than before, once, and the retried attempt's 90 s fits under the 120 s clocks with
+// 30 s to spare. Every unarmed read keeps the 106.6 s dead-store worst case above. Fast failures (a reset, #70; the stale-cap 403, #139) still
 // get all five attempts: their backoffs total 3.0 s. TestCapGetFitsTheStallBudget holds these together.
 const capGetRetryWindow = 15 * time.Second
 
@@ -5099,6 +5243,7 @@ func capFlush(n uint64) {
 		// NWP-20261112-13: the free batches that answered 200 before one did not, with a prior; nil otherwise.
 		// The entitled arm's partial-landing record keeps them (see below).
 		var freeLanded map[string]int64
+		freeProbed := false // NWP-20261218-10: the free lease really ran (a skipped probe leaves code 402 by initialisation)
 		// SKIP the free attempt when a paid plan is waiting to start. The free lease would SUCCEED here
 		// (a small profile fits the allowance), return 200, and end the seal -- which is exactly why a
 		// customer under the free tier could never activate the plan they bought. Routing straight to the
@@ -5140,6 +5285,7 @@ func capFlush(n uint64) {
 			}
 			info, code, err = freeLease(freeBatches[0])
 			check(err)
+			freeProbed = true
 			if code == http.StatusOK && len(freeBatches) > 1 {
 				var rest leaseInfo
 				var landed int
@@ -5175,6 +5321,10 @@ func capFlush(n uint64) {
 			// PaidThrough from a free lease is the latch NWP-20260829-06 documents. learnPlanSize touches
 			// nothing else, and what it writes is display-only, so "wallet untouched" still holds for the money.
 			learnPlanSize(w, info)
+			// NWP-20261218-10: the free lease landed -> OK (free_full.go).
+			if walletOurs {
+				noteFreeFull(wpath, walletGen, freeFullTag(sess.base, sess.pass), q.CurrentEpoch, false, false)
+			}
 			saveOurWallet(wpath, w, walletOurs && (!scopeFlush || scopeBought), walletGen) // free lease: no tokens moved; keep the on-disk copy authoritative
 		case http.StatusPaymentRequired: // over the free quota -> the ENTITLED paid path
 			w.FreeFullEpoch = q.CurrentEpoch
@@ -5260,6 +5410,9 @@ func capFlush(n uint64) {
 				// beyond free + plan + wallet -> genuinely needs credit. Carry the gateway's own reason
 				// (NWP-20260904-09): main's recover stashes it for the daemon, which puts it in the verdict.
 				capLeaseRefused = pcode
+				if walletOurs { // NWP-20261218-10 (free_full.go): a wallet not ours reads as {}, which is no evidence of no plan
+					noteSealFreeFull(wpath, walletGen, freeFullTag(sess.base, sess.pass), freeProbed, pcode, false, w, q.CurrentEpoch)
+				}
 				panic(creditRefused(info.Reason))
 			}
 			// NWP-20260906-03: 409 means at least one presented signature was ALREADY REDEEMED (the gateway
@@ -5329,6 +5482,11 @@ func capFlush(n uint64) {
 					info, pcode, err = gw.leaseEntitledExpire(profile, nil, nil, batches[0], periods, 0, "", prior, expireFor(batches[0]), releaseCommits(sess.dk, batches[0]), headSums(st, batches[0]))
 				})
 				check(err)
+			}
+			// NWP-20261218-10: the entitled lease has answered; record FULL or OK for the chooser (free_full.go).
+			if walletOurs {
+				noteSealFreeFull(wpath, walletGen, freeFullTag(sess.base, sess.pass), freeProbed, pcode,
+					pcode == http.StatusOK && leaseBoughtCoverage(info), w, q.CurrentEpoch)
 			}
 			if pcode != http.StatusOK {
 				capLeaseRefused = pcode
@@ -6981,7 +7139,8 @@ func refExists(base, ref string) bool {
 // "" is the bare head itself. #tel is deliberately absent: the telinbox lives on the $NOWHERE_STATE tmpfs
 // (device-local, gone at reboot; purgeLocalProfileState clears the deleted profile's), not the store. When #91 multi-device ships ON, the per-unit
 // heads must join this purge (the flag is OFF everywhere today).
-var deleteScopeSuffixes = []string{"", "#de", "#media", "#sys", "#apps", "#keys", "#wallet"}
+// NWP-20261225-07: #rec is slice 3's record scope (docs/multi-device-convergence.md §1, the #rec row).
+var deleteScopeSuffixes = []string{"", "#de", "#media", "#sys", "#apps", "#drm", "#rec", "#keys", "#wallet"}
 
 // deleteProfile is deleteProfileSE with no chip secret: the delete-profile CLI verb, the restore purge and the tests.
 func deleteProfile(base, name, pass string) string { return deleteProfileSE(base, name, pass, nil) }
@@ -7335,6 +7494,108 @@ func scopeHeadMayBeCreated(base, profile, pass string) bool {
 	return head != "" && !locked
 }
 
+// sealRepointVault repoints a vault v at manifestHash: the outgoing head into History (#58), Version+1, the kind and
+// LastSeal, and on a bare seal the scope index maintenance. It returns the snapshots the prune dropped. pushProfile
+// calls it on the vault it read, and a converge retry (converge_retry.go, NWP-20261211-01) on the vault it RE-READ,
+// so the retry keeps the winner's History, Version and scope index instead of re-signing the walked vault.
+func sealRepointVault(base, profile, pass string, dk []byte, v *vault, manifestHash string) (dropped []string) {
+	// Q141 (docs/product-decisions.md, 2026-10-20): #media and #apps keep only the AUTOMATIC snapshots (about
+	// five days), so a "Back up now" pins neither -- an app switched Off or uninstalled, or a deleted photo,
+	// must not stay leased and restorable behind four pinned saves. Such a scope seals its outgoing head and
+	// its new head as automatic whatever sealKind() says, and manual entries a fielded scope vault already
+	// holds are demoted before the prune so they age out. The bare vault and #de/#sys/#keys keep manual pins.
+	outgoing, kind := v.HeadKind, sealKind()
+	if !scopeKeepsManualPins(profile) {
+		outgoing, kind = "", ""
+		v.History = demoteManualSnaps(v.History)
+	}
+	// NWP-20261204-06: what the prune below may drop, and (after the repoint) the snapshots it did drop.
+	oldHead, oldHist := v.Manifest, append([]headSnap(nil), v.History...)
+	pushSnapshot(v, manifestHash, outgoing) // #58: retain the OUTGOING head (with its kind) before repointing
+	v.Manifest = manifestHash               // keep the keyslots; just repoint the data + both refs
+	v.Version++                             // bump + re-sign so the new head is fresh + tamper-evident
+	v.HeadKind = kind                       // #58: this new head's kind -- manual "Back up now" vs automatic sync/logoff
+	v.LastSeal = time.Now().Unix()          // "last active" for the welcome-back on the next login (DIA-20260625-05)
+	dropped = sealPruneDropped(oldHead, oldHist, v.Manifest, v.History)
+	// NWP-20260915-02: MINT the scope index on a bare seal if the vault has none. This is what migrates a
+	// fielded profile: it happens while the user still holds the passphrase, which is the only moment the
+	// scope keys are derivable at all.
+	//
+	// ⚠ MINT-IF-ABSENT, NEVER RE-DERIVE. Derivation is only CORRECT while a scope head is still a bare
+	// head, whose key really is deriveKey(name#scope, pass). Once a credential change has re-pointed a
+	// scope, its head is a vault wrapping the PRESERVED original key, and deriveKey(name#scope, pass) is
+	// then the KEK that opens that wrapper -- not the key itself. Re-deriving here would overwrite a
+	// correct index with wrappers, and the damage would only surface at the NEXT recovery. So the index
+	// is minted once and thereafter maintained by the paths that actually know the truth: rotateVault and
+	// recoverVault both re-point the scopes and write the resulting index themselves.
+	//
+	// ⚠ GUARDED ON THE BARE SCOPE for the same reason: a re-pointed SCOPE head is itself a vault, and a
+	// scope must never carry an index of its own -- that would be a profile inside a profile.
+	if !strings.Contains(profile, "#") {
+		if v.Scopes == "" {
+			v.Scopes = sealScopeIndex(dk, deriveScopeIndex(profile, pass, dk))
+		}
+		// NWP-20260915-18: ...AND THEN RECORD WHAT IS ACTUALLY THERE. The mint above is a PREDICTION --
+		// deriveScopeIndex never looks at the store -- and createVault makes the same prediction at a moment
+		// when, by construction, not one scope exists. Without this pass a profile would carry "never seen"
+		// for scopes it had been sealing for months, and the tombstone guard in repointScopes could never
+		// fire for it again: -18 would have been traded for the bug NWP-20260906-03 wrote that guard to catch.
+		//
+		// It runs AFTER the mint rather than instead of it, so a profile migrating onto the index records
+		// its existing scopes in the SAME seal rather than a cycle later.
+		//
+		// ⚠ NOT A RE-DERIVATION, so it does not reopen what MINT-IF-ABSENT forbids: observeScopes flips
+		// one bool and never touches Ref or Wrapped, which is the whole of that rule’s concern.
+		//
+		// NWP-20260917-04 rides the same pass, and it is THE BACKFILL: the mint above only reaches a
+		// profile with no index at all, so without this line every profile already carrying one would
+		// never record its billing key and its next RECOVERY would still lose the plan.
+		//
+		// ⚠ IT DOES NOT REOPEN MINT-IF-ABSENT. That rule is about scope KEYS, which a credential
+		// change turns into KEKs, so re-deriving one overwrites the truth with a wrapper. This entry
+		// records no key, and its address is not a prediction: putHead(base, profile, pass, vh) a few
+		// lines below is publishing to exactly it, in this same call.
+		if idx, ok := openScopeIndex(dk, v.Scopes); ok {
+			changed := observeScopes(base, idx)
+			if want := billKeyRec(profile, pass); idx[scopeBillKey].Ref != want.Ref {
+				idx[scopeBillKey] = want
+				changed = true
+			}
+			if want := wauthRec(profile, pass); idx[scopeWauthKey] != want { // NWP-20261215-02: !wauth beside !bill
+				idx[scopeWauthKey] = want
+				changed = true
+			}
+			// NWP-20261122-12 (Q026): the SSAID userkey, MINT IF ABSENT. This is the decided "at the next
+			// online sign-in": the first bare seal of a session records the key SEED-SSAID seeded today, so
+			// no id changes when the build ships. NEVER OVERWRITTEN: a later seal under a changed
+			// passphrase keeps the first value, which is the whole point of recording it.
+			if ssaidOf(idx) == "" {
+				idx[scopeSsaidKey] = ssaidRec(ssaidUserKey(deriveKey(profile, pass)))
+				changed = true
+			}
+			// NWP-20261204-01 (h58 #1): a landed bare seal starts a new round, so the last round's record goes,
+			// with this head or not at all. roundRecord writes it again at the round's end when a scope is left
+			// unsaved.
+			if _, had := idx[scopeRoundKey]; had {
+				delete(idx, scopeRoundKey)
+				changed = true
+			}
+			if changed {
+				v.Scopes = sealScopeIndex(dk, idx)
+			}
+			// NWP-20261009-02: the keys a credential change left this profile's rows tagged with, sent as
+			// `prior` on this seal's lease so the rows it names are re-tagged. The bare seal is the one
+			// seal that holds the profile DK the record is sealed under; payRent's full-footprint lease
+			// is what settles and clears it (dropBillRetag). The flush is deferred, so this lands before
+			// it runs; nil, the common case, sends nothing.
+			if capMode() {
+				capSetSessionPrior(billRetagOf(idx))
+			}
+		}
+	}
+	return dropped
+}
+
 // pushProfile seals srcDir into the profile's store ref (CDC chunks + manifest). A VAULT profile keeps its
 // DK + keyslots (so a rotation/recovery isn't clobbered); a legacy/un-migrated profile seals under the
 // derived key (== DK, so old chunks stay valid).
@@ -7375,6 +7636,12 @@ func pushProfile(base, profile, pass, src string) {
 	// ...and retire it once this push has published. Deferred HERE, before the capMode block below, so
 	// LIFO puts it AFTER capFlush -- in cap mode the pointers are written there, not by putRef.
 	defer endSealExpectations()
+	// NWP-20261211-01 (§5.3): the publish path's base advances only on the read-back the retry step does (cvRun), so
+	// the receipt writes of this push write no base. Released last: registered before every step that publishes.
+	if convergeDir() != "" && convergeScopeOn(profile) {
+		convergeHoldBase(true)
+		defer convergeHoldBase(false)
+	}
 	setProgScope(progScopeOf(profile)) // #113: every progress line this push writes names its scope
 	var summary func() string
 	var statT0 time.Time // NWP-20261123-06: t0, set below, for the push stat this printer writes
@@ -7427,6 +7694,34 @@ func pushProfile(base, profile, pass, src string) {
 		start := time.Now()
 		sealPruneRelease(spr)
 		statT0 = statT0.Add(time.Since(start))
+	}()
+	// NWP-20261211-02: the discard notice is merged into its sealed record AFTER the flush (registered before it, so LIFO
+	// runs it after), only when this push's head landed and nothing refused it (discard_notice.go). It never changes the
+	// verdict. M01a's retry, registered after this, runs before it.
+	dn := discardNoticeBegin(base, profile, pass)
+	defer func() {
+		if dn == nil {
+			return
+		}
+		sealExpectMu.Lock()
+		stale0, fence0 := sealStaleHit, sealFenceHit
+		sealExpectMu.Unlock()
+		defer func() { // the record's own bracket resets the verdict globals: give main the push's verdict back
+			sealExpectMu.Lock()
+			sealStaleHit, sealFenceHit = stale0, fence0
+			sealExpectMu.Unlock()
+		}()
+		dn.recordAfterPush(stale0 || fence0 || sealRefused || sealStopped.Load())
+	}()
+	// NWP-20261211-01: the converge retry and the read-back base advance (converge_retry.go). Registered after the prune
+	// release and the discard notice and before the flush, so LIFO runs it after the flush and before both. Set only
+	// by a publish tail.
+	var cvRun *convergeRun
+	defer func() {
+		if s := cvRun.after(mnoFlushed); s != "" {
+			summary = func() string { return s }
+			dn.headLanded() // a landed retry head is this push's head: the discard notice records its entries
+		}
 	}()
 	if capMode() { // managed mode: buffer all writes, then one batch lease + cap-PUT at the end (no creds)
 		n := capBegin()
@@ -7481,6 +7776,9 @@ func pushProfile(base, profile, pass, src string) {
 	// at flush time. Both bump it, which is what stops a push that started before a delete+recreate from
 	// publishing the OLD vault onto the NEW head at the same ref -- #142 again, with the new DK destroyed.
 	pushFenceSeq, pushFenceSampled = sealFenceSeq(), true
+	// NWP-20261225-09: and the cold-lock sequence, so a save the daemon gave up on publishes nothing once the cold lock
+	// has stopped its user (decided 2026-12-03). roamd's per-op sample wins, so the abandoned op's later pushes refuse too.
+	pushColdLockSeq = sampleColdLockSeq()
 	if sealFenceBlocks(rcptRef) || sealFenceBlocks(profileRefLegacy(profile, pass)) {
 		sealRefusedWhy = "deleted"
 		fmt.Printf("push: profile %s SEAL REFUSED -- this profile was DELETED, so re-sealing it would resurrect it (#144). Nothing was stored.\n", logProfile(profile))
@@ -8031,8 +8329,13 @@ func pushProfile(base, profile, pass, src string) {
 	// snapshot it is unlanded, so the carry keeps its span; a file landed before the snapshot is on the phone
 	// before the walk starts.
 	var landedPre func(rel string) bool
+	// NWP-20261223-08: the #media Live list this seal publishes (media_live.go), worked out once, before the walk, so
+	// the no-change exit can refuse a push whose list differs from the stored one (a sign-out that must drop its own
+	// entry, a daily refresh, an expired entry) and the manifest below publishes this same list.
+	var mediaLiveNew []mediaLive
 	if isSharedMediaScope(profile) {
 		landedPre = loadLandedRoster(rcptRef, dk)
+		mediaLiveNew = mediaLivePush(rcptRef, head, oldM.Live, signOutSeal())
 	}
 	// NWP-20261130-03: this scope's unfetched list (bare vault and #de only), read ONCE, so the walk's exclusion, the
 	// carry and the guard below all judge the same set: a fetch that lands mid-seal cannot make the walk skip a package
@@ -8156,7 +8459,8 @@ func pushProfile(base, profile, pass, src string) {
 			mnoDigest = mediaNoChangeDigest(sealStats.digest, tk, tok)
 			why := mediaNoChangeReason(mediaNoChangeIn{tag: cct, head: head, rcptHead: restoreReceiptHead(rcptRef), digest: mnoDigest,
 				forceFull: forceFull, blind: sealBlind, dropped: sealDropped, discard: len(sealDiscard),
-				deferred: len(deferredR), perr: perr, rndStale: roundTagStale(pushRnd, oldM.Rnd)})
+				deferred: len(deferredR), perr: perr, rndStale: roundTagStale(pushRnd, oldM.Rnd),
+				liveStale: !mediaLiveSame(oldM.Live, mediaLiveNew)})
 			if why == "" {
 				stopProg()
 				fmt.Printf(mediaNoChangeLine, logProfile(profile), short(head), walkD)
@@ -8665,11 +8969,17 @@ func pushProfile(base, profile, pass, src string) {
 	}
 	// NWP-20261209-02: the per-unit content digest (pkg_sum.go), for the bare vault, #de and #keys. Written only when
 	// every entry of the scope has a digest; the line carries counts, never a unit name.
+	// NWP-20261225-12: or when the only entries without one are units carried unread with no known digest (pkgUnk):
+	// then psum holds every other unit and punk names those, and pidx stays off.
 	pkgSum, pkgIdx, pkgSumMissing := acct.sum.finish(pkgSumFinishIn{deferred: deferredMap, excluded: cvPlan.carryExcluded(walkExcl), carried: carriedSpans(unfSpans, cvSpans), oldM: oldM, carriedEss: len(carriedEss)})
+	pkgUnk := acct.sum.unknown()
 	if acct.sum != nil {
-		fmt.Printf("push: profile %s pkg sum index: %d unit(s), %d without a digest (NWP-20261209-02)\n", logProfile(profile), len(pkgSum), pkgSumMissing)
+		fmt.Printf("push: profile %s pkg sum index: %d unit(s), %d without a digest, %d unknown (NWP-20261209-02)\n", logProfile(profile), len(pkgSum), pkgSumMissing, len(pkgUnk))
 	}
-	cvPlan.finish(convergeLocalSums(profile, dk, src, cvPlan, pkgSum, pkgIdx)) // NWP-20261209-03: the round's counts line
+	// NWP-20261225-12: a partial index (pkgUnk) is a local index too, so a partial seal still counts its discards.
+	locIdx := pkgIdx || len(pkgUnk) > 0
+	cvLocal := convergeLocalSums(profile, dk, src, cvPlan, pkgSum, locIdx) // NWP-20261211-01: kept for a retry's verdicts
+	cvPlan.finish(cvLocal)                                                 // NWP-20261209-03: the round's counts line
 	// Read AFTER the union above, so a carried package's line is in the index it publishes -- otherwise the
 	// next handset carries bytes it can never install.
 	var appsIdx map[string]string
@@ -8778,7 +9088,12 @@ func pushProfile(base, profile, pass, src string) {
 	// write a head byte-shaped like one sealed before the flag existed. This marker tells the two apart; only the
 	// seal that actually built the #media per-file index sets it (never NOWHERE_SEAL_FULL, never another scope).
 	essIdxBuilt := mediaEssentialCarryOn(profile) && incrementalSeal()
-	newM := chunkManifest{Version: ver, Chunks: chunks, Sizes: sizes, Deferred: deferredMap, Pkg: pkgBytes, Ess: essMap, EssIdx: essIdxBuilt, Apps: appsIdx, Gone: goneIdx, Claims: claimsIdx, Labels: labelsIdx, PkgSpan: pkgSpans, PkgSum: pkgSum, PkgIdx: pkgIdx, Rnd: pushRnd}
+	newM := chunkManifest{Version: ver, Chunks: chunks, Sizes: sizes, Deferred: deferredMap, Pkg: pkgBytes, Ess: essMap, EssIdx: essIdxBuilt, Apps: appsIdx, Gone: goneIdx, Claims: claimsIdx, Labels: labelsIdx, PkgSpan: pkgSpans, PkgSum: pkgSum, PkgIdx: pkgIdx, PkgUnk: pkgUnk, Rnd: pushRnd, PkgBy: convergePkgBy(cvPlan, profile, pass, pkgSum, pkgIdx, oldM)}
+	// NWP-20261223-08: the #media Live list (media_live.go): a session that sees another handset publishing lists the
+	// head it restored, every writer carries the list, and both #media releases keep every listed head.
+	if isSharedMediaScope(profile) {
+		newM.Live = mediaLiveNew
+	}
 	mj, _ := json.Marshal(newM)
 	// What the OTHER units hold, for the chooser to enforce. Written from the set this seal is about to
 	// publish, so it can never describe a claim that was not recorded.
@@ -9270,100 +9585,9 @@ func pushProfile(base, profile, pass, src string) {
 	}
 	committedHead := manifestHash // NWP-20261123-04: the head this seal publishes; a vault scope's is vh
 	if v != nil {
-		// Q141 (docs/product-decisions.md, 2026-10-20): #media and #apps keep only the AUTOMATIC snapshots (about
-		// five days), so a "Back up now" pins neither -- an app switched Off or uninstalled, or a deleted photo,
-		// must not stay leased and restorable behind four pinned saves. Such a scope seals its outgoing head and
-		// its new head as automatic whatever sealKind() says, and manual entries a fielded scope vault already
-		// holds are demoted before the prune so they age out. The bare vault and #de/#sys/#keys keep manual pins.
-		outgoing, kind := v.HeadKind, sealKind()
-		if !scopeKeepsManualPins(profile) {
-			outgoing, kind = "", ""
-			v.History = demoteManualSnaps(v.History)
-		}
-		// NWP-20261204-06: what the prune below may drop, and (after the repoint) the snapshots it did drop.
-		oldHead, oldHist := v.Manifest, append([]headSnap(nil), v.History...)
-		pushSnapshot(v, manifestHash, outgoing) // #58: retain the OUTGOING head (with its kind) before repointing
-		v.Manifest = manifestHash               // keep the keyslots; just repoint the data + both refs
-		v.Version++                             // bump + re-sign so the new head is fresh + tamper-evident
-		v.HeadKind = kind                       // #58: this new head's kind -- manual "Back up now" vs automatic sync/logoff
-		v.LastSeal = time.Now().Unix()          // "last active" for the welcome-back on the next login (DIA-20260625-05)
-		dropped := sealPruneDropped(oldHead, oldHist, v.Manifest, v.History)
-		// NWP-20260915-02: MINT the scope index on a bare seal if the vault has none. This is what migrates a
-		// fielded profile: it happens while the user still holds the passphrase, which is the only moment the
-		// scope keys are derivable at all.
-		//
-		// ⚠ MINT-IF-ABSENT, NEVER RE-DERIVE. Derivation is only CORRECT while a scope head is still a bare
-		// head, whose key really is deriveKey(name#scope, pass). Once a credential change has re-pointed a
-		// scope, its head is a vault wrapping the PRESERVED original key, and deriveKey(name#scope, pass) is
-		// then the KEK that opens that wrapper -- not the key itself. Re-deriving here would overwrite a
-		// correct index with wrappers, and the damage would only surface at the NEXT recovery. So the index
-		// is minted once and thereafter maintained by the paths that actually know the truth: rotateVault and
-		// recoverVault both re-point the scopes and write the resulting index themselves.
-		//
-		// ⚠ GUARDED ON THE BARE SCOPE for the same reason: a re-pointed SCOPE head is itself a vault, and a
-		// scope must never carry an index of its own -- that would be a profile inside a profile.
-		if !strings.Contains(profile, "#") {
-			if v.Scopes == "" {
-				v.Scopes = sealScopeIndex(dk, deriveScopeIndex(profile, pass, dk))
-			}
-			// NWP-20260915-18: ...AND THEN RECORD WHAT IS ACTUALLY THERE. The mint above is a PREDICTION --
-			// deriveScopeIndex never looks at the store -- and createVault makes the same prediction at a moment
-			// when, by construction, not one scope exists. Without this pass a profile would carry "never seen"
-			// for scopes it had been sealing for months, and the tombstone guard in repointScopes could never
-			// fire for it again: -18 would have been traded for the bug NWP-20260906-03 wrote that guard to catch.
-			//
-			// It runs AFTER the mint rather than instead of it, so a profile migrating onto the index records
-			// its existing scopes in the SAME seal rather than a cycle later.
-			//
-			// ⚠ NOT A RE-DERIVATION, so it does not reopen what MINT-IF-ABSENT forbids: observeScopes flips
-			// one bool and never touches Ref or Wrapped, which is the whole of that rule’s concern.
-			//
-			// NWP-20260917-04 rides the same pass, and it is THE BACKFILL: the mint above only reaches a
-			// profile with no index at all, so without this line every profile already carrying one would
-			// never record its billing key and its next RECOVERY would still lose the plan.
-			//
-			// ⚠ IT DOES NOT REOPEN MINT-IF-ABSENT. That rule is about scope KEYS, which a credential
-			// change turns into KEKs, so re-deriving one overwrites the truth with a wrapper. This entry
-			// records no key, and its address is not a prediction: putHead(base, profile, pass, vh) a few
-			// lines below is publishing to exactly it, in this same call.
-			if idx, ok := openScopeIndex(dk, v.Scopes); ok {
-				changed := observeScopes(base, idx)
-				if want := billKeyRec(profile, pass); idx[scopeBillKey].Ref != want.Ref {
-					idx[scopeBillKey] = want
-					changed = true
-				}
-				if want := wauthRec(profile, pass); idx[scopeWauthKey] != want { // NWP-20261215-02: !wauth beside !bill
-					idx[scopeWauthKey] = want
-					changed = true
-				}
-				// NWP-20261122-12 (Q026): the SSAID userkey, MINT IF ABSENT. This is the decided "at the next
-				// online sign-in": the first bare seal of a session records the key SEED-SSAID seeded today, so
-				// no id changes when the build ships. NEVER OVERWRITTEN: a later seal under a changed
-				// passphrase keeps the first value, which is the whole point of recording it.
-				if ssaidOf(idx) == "" {
-					idx[scopeSsaidKey] = ssaidRec(ssaidUserKey(deriveKey(profile, pass)))
-					changed = true
-				}
-				// NWP-20261204-01 (h58 #1): a landed bare seal starts a new round, so the last round's record goes,
-				// with this head or not at all. roundRecord writes it again at the round's end when a scope is left
-				// unsaved.
-				if _, had := idx[scopeRoundKey]; had {
-					delete(idx, scopeRoundKey)
-					changed = true
-				}
-				if changed {
-					v.Scopes = sealScopeIndex(dk, idx)
-				}
-				// NWP-20261009-02: the keys a credential change left this profile's rows tagged with, sent as
-				// `prior` on this seal's lease so the rows it names are re-tagged. The bare seal is the one
-				// seal that holds the profile DK the record is sealed under; payRent's full-footprint lease
-				// is what settles and clears it (dropBillRetag). The flush is deferred, so this lands before
-				// it runs; nil, the common case, sends nothing.
-				if capMode() {
-					capSetSessionPrior(billRetagOf(idx))
-				}
-			}
-		}
+		// NWP-20261211-01: the repoint is one function, so a converge retry (converge_retry.go) repoints the RE-READ
+		// vault the same way and never re-signs the walked one.
+		dropped := sealRepointVault(base, profile, pass, dk, v, manifestHash)
 		// NWP-20261204-06: a seal that drops snapshots releases their unshared chunks after the flush. The generation
 		// moves in the head this seal signs, so another handset drops its chunk cache before it seals again.
 		// NWP-20261208-15: a bare seal at least scopeDropMinGap after the last such release also releases what the
@@ -9387,6 +9611,11 @@ func pushProfile(base, profile, pass, src string) {
 		// (NWP-20261123-01): hk is the key putHead just wrote.
 		hk, _ := headWriteRef(profile, pass)
 		capAfterPublish(hk, func() { writeRestoreReceipt(rcptRef, vh) })
+		if convergeDir() != "" && convergeScopeOn(profile) { // NWP-20261211-01: the retry and the read-back
+			cvRun = &convergeRun{base: base, profile: profile, pass: pass, rcptRef: rcptRef, dk: dk, plan: cvPlan, local: cvLocal, walked: newM, old: oldM, val: vh, vault: true}
+		}
+		// NWP-20261211-02: the discard notice waits for this head.
+		capAfterPublish(hk, dn.headLanded)
 		if spr != nil { // NWP-20261204-06: the release runs only once this head's PUT landed
 			kept := *v
 			kept.History = append([]headSnap(nil), v.History...)
@@ -9411,6 +9640,11 @@ func pushProfile(base, profile, pass, src string) {
 		// (NWP-20261123-01): hk is the key putHead just wrote.
 		hk, _ := headWriteRef(profile, pass)
 		capAfterPublish(hk, func() { writeRestoreReceipt(rcptRef, manifestHash) })
+		if convergeDir() != "" && convergeScopeOn(profile) { // NWP-20261211-01: the retry and the read-back
+			cvRun = &convergeRun{base: base, profile: profile, pass: pass, rcptRef: rcptRef, dk: dk, plan: cvPlan, local: cvLocal, walked: newM, old: oldM, val: manifestHash}
+		}
+		// NWP-20261211-02: the discard notice waits for this head.
+		capAfterPublish(hk, dn.headLanded)
 		if scopeDropEligible(profile) && head != "" && head != manifestHash {
 			// NWP-20261208-15: the chunks this seal stopped naming, recorded once the head landed; the next due bare
 			// seal releases them (seal_prune_release.go). A read error records nothing.
@@ -10112,19 +10346,34 @@ type chunkManifest struct {
 	// PkgSum is unit -> 32 lowercase hex (16 bytes): a keyed digest of the unit's sealed entries with mtime
 	// excluded (NWP-20261209-02, pkg_sum.go, docs/multi-device-convergence.md §4.3). Units: a package, the
 	// chooser's own files ("com.nowhere.chooser"), and "" (loose root entries, dotless top folders, a package
-	// folded out by a mixed group, a #keys file not named <pkg>.keys). Written only with PkgIdx, by an incremental
-	// seal of the bare vault, #de or #keys. Nothing outside its tests reads it yet; pkgSumOf is the reader.
+	// folded out by a mixed group, a #keys file not named <pkg>.keys). Written only with PkgIdx or a non-empty PkgUnk,
+	// by an incremental seal of the bare vault, #de or #keys. pkgSumOf (fully indexed only) and pkgSumPartOf (a
+	// partial head too, NWP-20261225-12) are the readers.
 	PkgSum map[string]string `json:"psum,omitempty"`
+	// PkgBy is unit -> the label (deviceLabel(), "" if none) of the phone whose local change produced the unit's
+	// PkgSum digest (NWP-20261211-02, discard_notice.go convergePkgBy). Written only with NOWHERE_CONVERGE=1; a discard
+	// names the winner from it.
+	PkgBy map[string]string `json:"pby,omitempty"`
 	// PkgIdx is true when the seal that wrote this head indexed EVERY entry of the scope into PkgSum (the EssIdx
 	// pattern): an empty or absent PkgSum then means "indexed, no unit", never "not measured". A head without it
 	// (every head before this build, a scope or seal that does not index, a seal that carried a unit unread with no
-	// known digest) is unindexed.
+	// known digest) is not fully indexed.
 	PkgIdx bool `json:"pidx,omitempty"`
+	// PkgUnk is the units this seal carried unread with no known digest, sorted package names, never a path
+	// (NWP-20261225-12, pkg_sum.go pkgSumPartOf). A head with it carries PkgSum for every other unit and never PkgIdx,
+	// so pidx keeps its meaning "every entry indexed" and a build without this field reads the head as unindexed.
+	// Convergence takes an unknown unit's own path only (docs/multi-device-convergence.md §4.3).
+	PkgUnk []string `json:"punk,omitempty"`
 	// Rnd is the round this head belongs to: the publishing unit and the round's sequence (NWP-20261217-06,
 	// round_tag.go, docs/multi-device-convergence.md §10 row 6). Written only with NOWHERE_CONVERGE=1 and a
 	// NOWHERE_ROUND; omitempty keeps every other head byte-identical. A sign-in compares the vault's, #de's and
 	// #media's tags (compareRoundTags).
 	Rnd *roundTag `json:"rnd,omitempty"`
+	// Live is the #media list of other live sessions' restored heads (NWP-20261223-08, media_live.go): a session that
+	// sees another handset publishing lists the head it restored, every #media writer carries the list, and both
+	// #media releases keep every listed head. Sealed under the DK with the rest of the manifest; omitempty keeps every
+	// head written without it byte-identical.
+	Live []mediaLive `json:"live,omitempty"`
 }
 
 // essRegion is one essential file's span in Chunks, [S,E), plus the stat a re-emit needs. Short JSON keys
@@ -11273,6 +11522,9 @@ func concurrentSafeCmd(name string) bool {
 		// allowlist they took the blocking sessionMu, so a progress poll during a login or a materialise froze
 		// the very bar it was feeding.
 		"SEAL-STATUS", "GET-SYNC-STATUS",
+		// FREE-FULL (NWP-20261218-10): one bounded read of a tmpfs file and the session marker (free_full.go). The gate's
+		// watcher polls it; serialized, a seal holding sessionMu would stall that thread's other notices.
+		"FREE-FULL",
 		// GET-SEAL-LANDED (NWP-20261117-27): the back-online watcher asks it on its slow tick, to clear the "Back up
 		// now" prompt once a seal announced after the reconnect has landed. It is one atomic read
 		// (lastLandedSealStartedAt): no store, no session file, no lock. A materialise or a sign-in can hold
@@ -11314,6 +11566,10 @@ func concurrentSafeCmd(name string) bool {
 		"SET-SWEEP-HOLD",
 		// GET-SWEEP-HOLD (NWP-20261217-20): read under pendingReapMu only; a resume asks while a materialise holds sessionMu.
 		"GET-SWEEP-HOLD",
+		// HOLD-WAIT + HOLD-OPEN-NOW (NWP-20261218-04): one read of media.holdwait, and for HOLD-OPEN-NOW one temp-file
+		// write of media.holdopen under holdOpenMu -- no store, no session files. The chooser asks while RESTORE-ODDATA
+		// holds sessionMu for the very hand-back that waits; serialized, the wait could never be shown or ended early.
+		"HOLD-WAIT", "HOLD-OPEN-NOW",
 		// PLACEHOLDER-OUTCOMES (NWP-20261127-08): one validated line of counts to stderr (login.log), no store, no
 		// session files. It is sent by a sign-in, which holds sessionMu, so serialised it would wait on itself.
 		"PLACEHOLDER-OUTCOMES",
@@ -11477,10 +11733,28 @@ func concurrentSafeCmd(name string) bool {
 		"TEL-PENDING",
 		"GET-OTA-TIME", "SET-OTA-AUTO", "SET-OTA-TIME", "GET-NOTICE-NUMBER", "SET-NOTICE-NUMBER":
 		return true
+	// GET-WIFI-OWNER (NWP-20261220-15, docs/wifi-retention-spec.md §2.4 and §9): its read points are teardown and boot,
+	// when a logoff may hold sessionMu for a multi-minute seal; it reads one file that PUT-WIFI-OWNER publishes by rename.
+	case "GET-WIFI-OWNER":
+		return true
+	// PUT-WIFI-OWNER (NWP-20261220-15, §2.4): one device-level file write under its own wifiOwnerMu, the SET-OTA-AUTO case.
+	case "PUT-WIFI-OWNER":
+		return true
 	// RERUN-REAP (NWP-20261125-15, h45 #2): the POLL-REAP case. It sets one phase of the RAM queue under pendingReapMu
 	// and reads the session and cold-lock markers; no store, no worker op. Serialized, it would wait behind the DELETE
 	// or CLEAN-STORAGE that holds sessionMu, and the gate's call after its deadline would time out.
 	case "RERUN-REAP":
+		return true
+	// RELAY-OPEN (NWP-20261218-13): phone B opening a ring, which has a 3-second budget (docs/call-relay.md 4.2).
+	// Serialized, a ring waited behind a materialise or a seal and rang after the caller had gone. It reads the vault
+	// through relayReadVault, the RELAY-STATUS path (a head read: no sessionMu, no capWrite bracket, capReadMu only
+	// around the cache map), and keeps its matched handshakes in RAM under its own relayOpenMu (relay_open.go).
+	case "RELAY-OPEN":
+		return true
+	// RELAY-RING and RELAY-RING-CANCEL (NWP-20261218-09, relay_ring_verb.go): a ring has a 3-second budget
+	// (docs/call-relay.md 4.3) and must never wait behind a seal or a sign-in. They take only telMu, through
+	// relayRingTargets and relayRingPush, plus relayCallMu, the call table's own mutex; no session state.
+	case "RELAY-RING", "RELAY-RING-CANCEL":
 		return true
 	}
 	return false
@@ -11497,6 +11771,11 @@ func handleLogin(conn net.Conn, dest string) {
 	r := bufio.NewReader(conn)
 	name, _ := r.ReadString('\n')
 	name = strings.TrimRight(name, "\r\n")
+	// NWP-20261225-01: a user-tapped write whose caller has already hung up is dropped before it acts (caller_gone.go).
+	if callerGoneVerb(name) && callerGone(conn) {
+		logCallerGoneDrop(name, false)
+		return
+	}
 	// NWP-20260927-09: telephony verbs never wait on sessionMu, which can outlast the chooser; they take telMu.
 	if telCmd(name) {
 		handleTelCmd(conn, r, dest, name)
@@ -11543,7 +11822,7 @@ func handleLogin(conn net.Conn, dest string) {
 	// concurrentSafeCmd lists run free -- pure reads such as STATUS/GET-COLDLOCK/OTA-*/the Profile and Storage probes,
 	// and the bindings.conf reads (GET-BINDINGS, TEL-OWNER, TEL-OWNED-*) -- plus a few writers with their own lock, so a
 	// wedged writer can't stall the gate's probes. The verbs in the TryLock set below answer BUSY instead of waiting.
-	if name == "BACKUP" || name == "DELETE" || name == "EXPECT-SHRINK" || name == "EXPECT-SHRINK-INFERRED" || name == "EXPECT-SHRINK-ANDROID" || name == "SET-BINDING" || name == "REPAIR-BINDINGS" || name == "SET-SIM-MINE" || name == "DELETE-BINDING" || name == "SET-SIM-RELAY" || name == "ROLLBACK" || name == "DELETE-SNAPSHOT" || name == "REMOVE-FIDO2-KEY" || name == "REMOVE-FIDO2-KEY-NFC" || name == "REISSUE-RECOVERY" || name == "SET-PIN" || name == "ROTATE" || name == "ENROLL-FIDO2" || name == "FIDO2-NFC-ENROLL-FINISH" || name == "SE-TIE" || name == "SE-UNTIE" || name == "RELAY-PAIR" || name == "RELAY-OFF" || name == "RELAY-STATUS" ||
+	if name == "BACKUP" || name == "DELETE" || name == "EXPECT-SHRINK" || name == "EXPECT-SHRINK-INFERRED" || name == "EXPECT-SHRINK-ANDROID" || name == "SET-BINDING" || name == "REPAIR-BINDINGS" || name == "SET-SIM-MINE" || name == "DELETE-BINDING" || name == "SET-SIM-RELAY" || name == "ROLLBACK" || name == "DELETE-SNAPSHOT" || name == "REMOVE-FIDO2-KEY" || name == "REMOVE-FIDO2-KEY-NFC" || name == "REISSUE-RECOVERY" || name == "SET-PIN" || name == "ROTATE" || name == "ENROLL-FIDO2" || name == "FIDO2-NFC-ENROLL-FINISH" || name == "SE-TIE" || name == "SE-UNTIE" || name == "RELAY-PAIR" || name == "RELAY-OFF" || name == "RELAY-STATUS" || name == "RELAY-ENDPOINT" || name == "RELAY-ENDPOINT-GET" ||
 		name == "END-UNSAVED" || name == "RESTART-UNSAVED" {
 		// SET-PIN, ROTATE, ENROLL-FIDO2, FIDO2-NFC-ENROLL-FINISH, SE-TIE and SE-UNTIE joined with NWP-20261124-10. Each
 		// is a user-tapped write: a session PIN, the passphrase, a security key, a tie to this phone. Queued behind a
@@ -11561,6 +11840,8 @@ func handleLogin(conn net.Conn, dest string) {
 		// REMOVE-FIDO2-KEY-NFC joined with NWP-20261208-16: the NFC tap of the same removal.
 		// RELAY-PAIR, RELAY-OFF and RELAY-STATUS joined with NWP-20261214-02: the call relay's Profile > Calls switch and
 		// its read, a store round-trip each (relay_pair.go). BUSY is safe: nothing changed, the caller tries again.
+		// RELAY-ENDPOINT and RELAY-ENDPOINT-GET joined with NWP-20261223-06 for the same reason: the profile's kept ring
+		// endpoint and its read, a vault round trip each.
 		// REISSUE-RECOVERY joined with NWP-20261216-09: it reseals the vault with a new recovery code after the same
 		// fresh tap, so the same rule holds -- an honest BUSY, never a new code the screen did not show landing unseen.
 		// SET-SIM-RELAY joined with NWP-20261214-03: it writes bindings.conf, the SET-SIM-MINE case below, so the same rule
@@ -11599,7 +11880,16 @@ func handleLogin(conn net.Conn, dest string) {
 		// the intent was recorded, so it re-taps. The DANGEROUS direction would be recording an intent the
 		// seal then never honours, and that cannot arise -- we never reach handleExpectShrink at all.
 		if !sessionMu.TryLock() {
-			fmt.Fprint(conn, "BUSY\n")
+			// NWP-20261225-19: a Back up now refused here left no login.log line, unlike handleBackup's own
+			// refusals. The reply stays a bare BUSY; the line names no profile and no uid.
+			if name == "BACKUP" {
+				fmt.Fprint(os.Stderr, "[logind] manual backup refused BUSY: session-lock\n")
+				fmt.Fprint(conn, "BUSY\n")
+			} else {
+				// NWP-20261226-07: every other verb here logs its own line. name is safe in it: only the verbs of the
+				// fixed `if` above reach this arm, so it is a protocol word, never request data.
+				answerBusy(conn, name, busySessionLock)
+			}
 			return
 		}
 		defer sessionMu.Unlock()
@@ -11609,7 +11899,7 @@ func handleLogin(conn net.Conn, dest string) {
 		// caller was not told the profile is gone. deleteInFlight keeps the periodic loop off until handleDelete ends.
 		if isDelete := name == "DELETE"; isDelete {
 			if !beginDelete(time.Now()) {
-				fmt.Fprint(conn, "BUSY\n")
+				answerBusy(conn, "DELETE", busyDeleteInFlight)
 				return
 			}
 			defer endDelete()
@@ -11635,6 +11925,12 @@ func handleLogin(conn net.Conn, dest string) {
 			sessionMu.Lock()
 		}
 		defer sessionMu.Unlock()
+		// NWP-20261225-01: the wait for sessionMu can outlast the caller's read; a caller that gave up meanwhile has
+		// been told the change was not made, so it must not land now.
+		if callerGoneVerb(name) && callerGone(conn) {
+			logCallerGoneDrop(name, true)
+			return
+		}
 	}
 	if name == "STATUS" {
 		// Session probe for the home-screen gate: active iff a roam session is recorded. Keyed off the
@@ -11777,6 +12073,8 @@ func handleLogin(conn net.Conn, dest string) {
 		// mine record (bindingsMarksReply); a rebuilt file with no good line answers OK and its marks, not NONE.
 		// NWP-20261214-03: after the marks and before DAMAGED, one "RELAY-OFF <iccid>" per good line whose call-relay gate
 		// switch is off (relayOffReply). The SIM lines stay five fields: the chooser's bindingSummaries splits them in five.
+		// NWP-20261220-21: after the RELAY-OFF lines and before DAMAGED, "RELAY-FLAG OFF" while NOWHERE_CALL_RELAY is off
+		// (relayFlagReply), so owner mode shows no gate switch.
 		// NWP-20261011-19: the label is base64 because it is free text that may hold a '|' (bindings.conf base64s it,
 		// so setBindingOwner stores one); a blank label is an empty field inside a non-empty line.
 		// NWP-20261011-43: ONE read answers the list and the DAMAGED marker -- this runs lock-free, so a second read
@@ -11791,7 +12089,7 @@ func handleLogin(conn net.Conn, dest string) {
 		for _, b := range st.lines {
 			sb.WriteString(fmt.Sprintf("%d|%s|%s|%s|%d\n", b.SubID, b.ICCID, base64.StdEncoding.EncodeToString([]byte(b.Label)), b.Visibility, len(b.Owners)))
 		}
-		fmt.Fprint(conn, sb.String()+bindingsMarksReply(st)+relayOffReply(st)+damagedMarker(st)) // NWP-20260930-04: "DAMAGED" when a line did not read back
+		fmt.Fprint(conn, sb.String()+bindingsMarksReply(st)+relayOffReply(st)+relayFlagReply()+damagedMarker(st)) // NWP-20260930-04: "DAMAGED" when a line did not read back
 		return
 	}
 	if name == "DELETE-BINDING" {
@@ -12047,6 +12345,14 @@ func handleLogin(conn net.Conn, dest string) {
 		handleGetSweepHold(conn, dest) // NWP-20261217-20: the session's kept Pause or Stop (sweep_hold_verb.go)
 		return
 	}
+	if name == "HOLD-WAIT" {
+		handleHoldWait(conn, r, dest) // NWP-20261218-04: does an app's hand-back wait for its files? (hold_open_verb.go)
+		return
+	}
+	if name == "HOLD-OPEN-NOW" {
+		handleHoldOpenNow(conn, r, dest) // NWP-20261218-04: the user opens that app anyway (hold_open_verb.go)
+		return
+	}
 	if name == "AUTO-SWEEP" {
 		// NWP-20261005-01: the #130 auto sweep's start and end -- see auto_sweep.go.
 		handleAutoSweep(conn, r, dest)
@@ -12104,6 +12410,13 @@ func handleLogin(conn net.Conn, dest string) {
 		conn.SetDeadline(time.Now().Add(odRestoreConnWindow))
 		pl, _ := r.ReadString('\n')
 		handleRestoreOdData(conn, dest, strings.TrimRight(pl, "\r\n"))
+		return
+	}
+	if name == "CONVERGE-SWAP" {
+		// NWP-20261211-03 (convergence slice 2): "CONVERGE-SWAP\n<pkg>\n" -- swap the stored copy of a package this phone
+		// lost (converge.go's pin) in for the live one. The session's own chooser only; OK | ERR. See converge_swap.go.
+		conn.SetDeadline(time.Now().Add(odRestoreConnWindow))
+		handleConvergeSwap(conn, r, dest)
 		return
 	}
 	if name == "OD-DATA-PENDING" {
@@ -12254,6 +12567,11 @@ func handleLogin(conn net.Conn, dest string) {
 		// issue report, learns whether the lock left the CE readable. The gate's EVICT-RECHECK acts on it later.
 		if cdUID != "" {
 			fmt.Fprintf(os.Stderr, "[logind] cold-lock dropcaches user %s: %s\n", cdUID, strings.TrimSpace(out))
+			// NWP-20261225-10 (Q183, "the cache drop re-runs once the lane frees"): busy behind an abandoned op, it
+			// re-runs once that op ends, after a pending btpark, while the lock still stands (coldlock_late_steps.go).
+			if out == workerBusy {
+				coldLockLateStep(dest, cdUID, "dropcaches")
+			}
 		}
 		fmt.Fprint(conn, "OK\n")
 		return
@@ -12342,6 +12660,10 @@ func handleLogin(conn net.Conn, dest string) {
 	}
 	if name == "FREE-MEDIA-FOLDER" {
 		handleFreeMediaFolder(conn, r, dest) // NWP-20261207-14 (h51 #4): free one top-level folder's streamed copies
+		return
+	}
+	if name == "DELETE-MEDIA-FOLDER" {
+		handleDeleteMediaFolder(conn, r, dest) // NWP-20261218-14 (h51 #4): Delete from store on a folder row
 		return
 	}
 	if name == "MEDIA-RESTART" {
@@ -12452,6 +12774,7 @@ func handleLogin(conn net.Conn, dest string) {
 			fmt.Fprint(conn, "ERR-ARGS\n")
 			return
 		}
+		signinMemGate(nm, pw) // NWP-20261218-11: the gate memory sample, before the user exists (signin_mem.go)
 		startSsaidPrep(nm, pw)
 		fmt.Fprint(conn, "OK\n")
 		return
@@ -12492,6 +12815,39 @@ func handleLogin(conn net.Conn, dest string) {
 	if name == "SKIP-NOTICE-SHOWN" {
 		// NWP-20261125-19: "SKIP-NOTICE-SHOWN\n<unix time>\n" -- record that notice time shown (skip_notice.go).
 		handleSkipNoticeShown(conn, r, dest, "s3")
+		return
+	}
+	if name == "GET-DISCARD-NOTICE" {
+		// NWP-20261211-02: the discards later than the profile's shown record (discard_notice.go). Session-scoped and
+		// blind, as GET-SKIP-NOTICE.
+		handleGetDiscardNotice(conn, dest, "s3")
+		return
+	}
+	if name == "DISCARD-NOTICE-SHOWN" {
+		// NWP-20261211-02: "DISCARD-NOTICE-SHOWN\n<unix minute>\n" -- record that minute shown (discard_notice.go).
+		handleDiscardNoticeShown(conn, r, dest, "s3")
+		return
+	}
+	if name == "FREE-FULL" {
+		// NWP-20261218-10: "the free 1 GB is full" for the chooser's notice and Profile's Data tab: FULL, OK or UNKNOWN,
+		// a local tmpfs read with no numbers (Q008) -- see free_full.go.
+		handleFreeFull(conn, dest)
+		return
+	}
+	if name == "GET-DISCARD-NOW" {
+		// NWP-20261211-02: "GET-DISCARD-NOW\n<cursor minute>\n" -- this session's own discards, no store read.
+		handleGetDiscardNow(conn, r, dest)
+		return
+	}
+	if name == "GET-REC-PLAN" {
+		// NWP-20261225-03: the session's call-log merge-in plan, read from the file the sign-in wrote (rec_wire.go).
+		// Session-scoped and blind, as GET-DISCARD-NOW; the file alone gates it (this daemon has no NOWHERE_CONVERGE).
+		handleGetRecPlan(conn, dest)
+		return
+	}
+	if name == "REC-PLAN-DONE" {
+		// NWP-20261225-03: "REC-PLAN-DONE\n<ins>\t<del>\t<flg>\t<failed>\n" -- the chooser applied the plan (rec_wire.go).
+		handleRecPlanDone(conn, r, dest)
 		return
 	}
 	if name == "GET-SESSION-TYPE" {
@@ -13394,6 +13750,30 @@ func handleLogin(conn net.Conn, dest string) {
 		handleRelayStatus(conn, dest, "s3")
 		return
 	}
+	if name == "RELAY-ENDPOINT" {
+		// NWP-20261223-06: the profile's current ring endpoint, kept in the vault's relay field (relay_pair.go).
+		handleRelayEndpoint(conn, r, dest, "s3")
+		return
+	}
+	if name == "RELAY-ENDPOINT-GET" {
+		handleRelayEndpointGet(conn, dest, "s3")
+		return
+	}
+	if name == "RELAY-OPEN" {
+		// NWP-20261218-13: call relay R4, phone B opening a sealed ring or cancel (relay_open.go). It runs free of
+		// sessionMu (concurrentSafeCmd).
+		handleRelayOpen(conn, r, dest, "s3")
+		return
+	}
+	if name == "RELAY-RING" {
+		// NWP-20261218-09: call relay R4, phone A rings every eligible owner's phones (relay_ring_verb.go).
+		handleRelayRing(conn, r, dest)
+		return
+	}
+	if name == "RELAY-RING-CANCEL" {
+		handleRelayRingCancel(conn, r)
+		return
+	}
 	if name == "PIN-STATUS" {
 		handlePinStatus(conn, dest, "s3")
 		return
@@ -13926,6 +14306,16 @@ func handleLogin(conn net.Conn, dest string) {
 			return
 		}
 		fmt.Fprint(conn, "OK\n")
+		return
+	}
+	// GET-WIFI-OWNER and PUT-WIFI-OWNER (NWP-20261220-15, docs/wifi-retention-spec.md §2.4): the owner network list,
+	// /data/nowhere/wifi-owner (wifi_owner.go). Gate-only (gateOnlyCmd); nothing calls them yet.
+	if name == "GET-WIFI-OWNER" {
+		handleGetWifiOwner(conn)
+		return
+	}
+	if name == "PUT-WIFI-OWNER" {
+		handlePutWifiOwner(conn, r)
 		return
 	}
 	if name == "SET-DEVICE-LABEL" {
@@ -14780,7 +15170,7 @@ func handleOtaApply(conn net.Conn, dest string) {
 	// OTA-STATUS reflects "in flight" in the gap before otad writes its first phase (a quick screen re-entry
 	// would otherwise re-offer "Update available"). otad overwrites this with its own STAGING/APPLYING.
 	if s := otaResState(dest); strings.HasPrefix(s, "DOWNLOADING") || strings.HasPrefix(s, "APPLYING") {
-		fmt.Fprint(conn, "BUSY\n")
+		answerBusy(conn, "OTA-APPLY", busyOtaInFlight)
 		return
 	}
 	os.WriteFile(filepath.Join(dest, "ota.res"), []byte("STAGING\n"), 0o600)
@@ -16063,6 +16453,13 @@ func triggerRoamWorker(dest, op, name, pass, uid, seSecret string, onProg func(s
 // passed to the worker on roam.req line 6 -> the worker exports it as NOWHERE_SEAL_KIND so the seal tags its
 // snapshot manual (pinned) vs automatic (time-spaced).
 func triggerRoamWorkerKind(dest, op, name, pass, uid, seSecret, kind, srcUnit, intent string, onProg func(string)) (res string) {
+	return triggerRoamWorkerGated(nil, dest, op, name, pass, uid, seSecret, kind, srcUnit, intent, onProg)
+}
+
+// triggerRoamWorkerGated is triggerRoamWorkerKind with a caller check (NWP-20261225-01): once the lane is held, a
+// non-nil gone that answers true releases the slot and returns errCallerGone without writing the request, so an op
+// whose caller gave up while it waited never runs. A nil gone is triggerRoamWorkerKind exactly.
+func triggerRoamWorkerGated(gone func() bool, dest, op, name, pass, uid, seSecret, kind, srcUnit, intent string, onProg func(string)) (res string) {
 	defer daySummaryRecordSave(op, intent, uid, dest, time.Now().Round(0), &res) // NWP-20261124-12: every return; periodic and manual saves only
 	defer daySummaryVpnAfterOp(op, uid)                                          // NWP-20261202-41: the deferred VPN apply's day-summary events (out, bootwake), after the reply
 	defer wifiRecoveryEnter(op, false)()                                         // NWP-20261217-18: the Wi-Fi recovery observer's admission, entry to return
@@ -16145,6 +16542,14 @@ func triggerRoamWorkerKind(dest, op, name, pass, uid, seSecret, kind, srcUnit, i
 	}
 	if behindReap {
 		signinWaitBehindReap.add(time.Since(tLock).Milliseconds()) // NWP-20261204-21: the wait the user felt, WALL (tLock)
+	}
+	// NWP-20261225-01: the caller hung up while this op waited for the lane. Both acquisition arms and any rwYield are
+	// behind us and the counters are settled; nothing is published or written yet, so releasing the slot here leaves
+	// the lane exactly as an op that never came.
+	if gone != nil && gone() {
+		<-lane.slot
+		fmt.Fprintf(os.Stderr, "[logind] worker op=%s uid=%s dropped: its caller gave up while it waited for the lane -- request NOT written (NWP-20261225-01)\n", op, uid)
+		return errCallerGone
 	}
 	// NWP-20260826-06: log the HOLDER, not just the waiter. Until now only the wait was recorded, so a
 	// "waited 284673ms" line named the victim and never the culprit -- you could see that something held the
@@ -16284,6 +16689,8 @@ func abandonedReplyToken(out string) string {
 // may call this directly; everything else goes through triggerRoamWorkerKind, which acquires first.
 func runWorkerHeld(lane workerLane, dest, op, name, pass, uid, seSecret, kind, srcUnit, intent string, onProg func(string)) string {
 	defer wifiRecoveryEnter(op, true)() // NWP-20261217-18: a direct slot holder's run defers the Wi-Fi recovery snapshot too
+	// NWP-20261219-01 (R2): an op's total deadline is wall time from here, so it counts the init calls too (worker_stop.go).
+	dl := workerDeadlineFor(op, workerNow())
 	if laneFor(op).svc != lane.svc {
 		// The held slot must be the one this op's request file belongs to, or two lanes would share roam.req.
 		return "ERR-LANE"
@@ -16367,6 +16774,7 @@ func runWorkerHeld(lane workerLane, dest, op, name, pass, uid, seSecret, kind, s
 		clearCreditReason()
 		clearRefusalReasons() // NWP-20261010-10: the guard reasons ride the same bridge, with the same lifetime
 		clearSealBlindPkgs()  // NWP-20261010-10: ...as does the blind-package list, ONCE per `out`, not per push
+		clearServerStatus()   // NWP-20261220-05: a lease's 5xx status rides the same bridge, with the same lifetime
 	}
 	req := filepath.Join(dest, lane.req)
 	res := filepath.Join(dest, lane.res)
@@ -16385,8 +16793,16 @@ func runWorkerHeld(lane workerLane, dest, op, name, pass, uid, seSecret, kind, s
 	// user the chooser has already removed. The record is not cleared on a busy answer. Once the instance has
 	// stopped (an empty reading or a failed getprop counts as stopped) whatever it left in $RES is discarded, and
 	// only the first word of it is logged.
+	// NWP-20261219-01 (RF-003): a ctl.start or ctl.stop that an op's total deadline left running can still land. A
+	// late stop would stop the instance this op starts; a late start would run roamd over this op's request. So the
+	// lane answers busy, before any read, write or start, until every such call has returned (laneCtlBy).
+	if n := laneCtlPending(lane.svc); n > 0 {
+		fmt.Fprintf(os.Stderr, "[logind] worker lane %s: %d ctl call(s) of a given-up op still running -- %s answered busy, its request NOT written (RF-003)\n",
+			lane.svc, n, op)
+		return workerBusy
+	}
 	if abandoned := laneAbandonedOp(lane); abandoned != "" {
-		switch workerState(lane.svc) {
+		switch workerStateBy(dl.giveUpAt, lane.svc) {
 		case "running", "stopping", "restarting":
 			fmt.Fprintf(os.Stderr, "[logind] worker lane %s: the %s op this daemon gave up on is still running -- %s answered busy, its request NOT written (NWP-20261022-02)\n",
 				lane.svc, abandoned, op)
@@ -16425,7 +16841,8 @@ func runWorkerHeld(lane workerLane, dest, op, name, pass, uid, seSecret, kind, s
 	if err := writeAtomic(req+".tmp", req, []byte(op+"\n"+name+"\n"+pass+"\n"+uid+"\n"+seSecret+"\n"+kind+"\n"+srcUnit+"\n")); err != nil {
 		return "ERR-REQ"
 	}
-	workerStart(lane.svc)
+	// NWP-20261219-01 (R2): a start that does not return by the give-up leaves the poll to give up at its first check.
+	laneCtlBy(dl.giveUpAt, lane.svc, "worker-start", func() { workerStart(lane.svc) })
 	last := ""
 	// Adaptive wait: a large first seal / restore (e.g. a 175 MB map set over Wi-Fi) runs for minutes, so don't
 	// cap on TOTAL time -- give up only after a STALL (no new progress for stallTicks) or a generous hard cap.
@@ -16449,15 +16866,28 @@ func runWorkerHeld(lane workerLane, dest, op, name, pass, uid, seSecret, kind, s
 		_, rerr := os.Stat(req) // still there: no worker read the request
 		noteWorkerTimeout(op, refired > 0, rerr == nil)
 		markLaneAbandoned(lane, op)
-		if stopOnGiveUp(op) {
-			stopAbandonedWorker(lane, op)
+		if stopOnGiveUp(op) && stopAbandonedWorker(lane, op, dl.endAt) {
+			clearHoldLandAfterStop(dest) // NWP-20261218-02: the killed hand-back wait cannot remove its own record
 		}
+		scrubGivenUpRequest(dest, lane, op) // NWP-20261219-01: drmparkpush's request and staged pass files (worker_stop.go)
 		return "ERR-TIMEOUT"
 	}
 	idle := 0
 	beat := 0
 	var slept time.Duration // the poll's slept time: the fast window below is counted in it
-	for i := 0; i < hardCap; i++ {
+	waited := 0             // NWP-20261218-02 (RF-004): the polls spent in a live hand-back wait
+	for i := 0; ; i++ {
+		// NWP-20261218-02 (RF-004): an odrestore whose hand-back waits for the lander has NO time bound (Chester
+		// 2026-11-25, option 2). Its waiter rewrites media.holdwait at every poll and changes the progress line every
+		// second, so the stall check below still catches a hung instance. A poll spent while that record is fresh
+		// (holdLandWaiting) is not counted against the absolute cap, so the copy after the wait keeps the whole budget
+		// the op had left when the wait began. A stale record from a killed waiter does not count.
+		if op == "odrestore" && holdLandWaiting(dest) {
+			waited++
+		}
+		if i-waited >= hardCap {
+			return timedOut()
+		}
 		// h49 #7 (NWP-20261119-20): a job roamd answered in 100 ms still cost a whole 500 ms tick, and seed-ssaid
 		// measured 1118 ms on lynx with up to half a second of it spent here. So inside the first workerFastWindow the
 		// tick is slept in workerFastTick pieces and the result is read after each piece but the last; at the end of
@@ -16498,6 +16928,10 @@ func runWorkerHeld(lane workerLane, dest, op, name, pass, uid, seSecret, kind, s
 		if out, ok := takeWorkerResult(res, prog); ok {
 			return out
 		}
+		// NWP-20261219-01 (R2): an op with a total deadline gives up at it, progress or not, by wall time (worker_stop.go).
+		if dl.passed() {
+			return timedOut()
+		}
 		idle++
 		if idle >= stallTicks {
 			return timedOut()
@@ -16512,7 +16946,9 @@ func runWorkerHeld(lane workerLane, dest, op, name, pass, uid, seSecret, kind, s
 		// fire the start again -- idempotent (a running instance makes the getprop read "running"; a consumed
 		// request has a res). Bounded by the stall timer above like everything else in this loop.
 		// Executed against a fake init by lost_start_recovery_test.go (NWP-20261021-14).
-		if idle%4 == 0 {
+		if idle%4 == 0 && dl.set() {
+			refired += lostStartBy(dl, lane, op, req, res) // the same check, its init calls bounded (NWP-20261219-01)
+		} else if idle%4 == 0 {
 			if _, err := os.Stat(res); os.IsNotExist(err) {
 				if _, err := os.Stat(req); err == nil {
 					if workerState(lane.svc) == "stopped" {
@@ -16524,7 +16960,6 @@ func runWorkerHeld(lane workerLane, dest, op, name, pass, uid, seSecret, kind, s
 			}
 		}
 	}
-	return timedOut()
 }
 
 // takeWorkerResult is runWorkerHeld's result read, shared by its fast and its per-tick checks (NWP-20261119-20): it
@@ -16712,6 +17147,9 @@ func handleRoamIn(conn net.Conn, dest, name, pass, uid, seSecret, srcUnit string
 		fmt.Fprint(conn, "NOSTORE\n") // no store + nothing discovered -> the gate points to Settings
 		return
 	}
+	// NWP-20261218-11: bind SSAID-PREP's memory samples to this uid before the worker runs; publish them after the marker.
+	memAttempt := signinMemBind(name, pass, uid, dest)
+	defer signinMemSettle(memAttempt)
 	// ROLLING deadline (DIA-20260630-43, #75): a large restore streams progress for MINUTES -- a 2.9 GB china
 	// map restore took ~6 min, but the OLD fixed 150 s TOTAL deadline fired at ~2.5 min and killed the login
 	// conn, so the gate showed "couldn't sign in" even though the restore SUCCEEDED (full map landed on disk).
@@ -16765,7 +17203,12 @@ func handleRoamIn(conn net.Conn, dest, name, pass, uid, seSecret, srcUnit string
 		// NWP-20261124-07 (#5, 2026-11-02): read strictly, BEFORE anything below records this sign-in. A failed read is
 		// BLANK NET with a retry, never a throwaway: nothing is recorded, and no wallet or parked marker is touched.
 		// A definite absence (and the srcUnit fallback, #91 slice 4b) is in roamInHead (locked_head.go).
+		// NWP-20261220-14: armed for this read only; a stall that moved no byte gets one retry, kept alive by
+		// re-sending the last PROGRESS frame. Disarmed right after the read, and by the defer on a panic.
+		disarmHeadRetry := armSignInStallRetry(signInKeepAlive(conn, &prev))
+		defer disarmHeadRetry()
 		head, headVault, readable := roamInHead("s3", name, pass, srcUnit)
+		disarmHeadRetry()
 		if !readable {
 			roamInHeadUnreadable(conn, dest, name)
 			return
@@ -16805,6 +17248,8 @@ func handleRoamIn(conn net.Conn, dest, name, pass, uid, seSecret, srcUnit string
 		// to its evict-recheck. Not inside markRoamSession: RESUME and the rotations call it and continue one session.
 		resetSealSignals()
 		recordAnrSeen(dest) // NWP-20261020-05: this session's anr floor, taken where it begins (not at resume/rotate/promote)
+		// NWP-20261218-11: the memory samples, after the `in` op replaced the summary file and the marker names uid.
+		signinMemPublish(memAttempt)
 		// NWP-20261204-01 (h58 #1): after the signals reset: the restore found that this profile's last seal round left a scope unsaved.
 		compareRoundTags(loginStateDir(), uid) // NWP-20261217-06: scopes restored from different rounds add <scope>=round
 		if parts := lastSaveLine(loginStateDir(), uid); parts != "" {
@@ -17442,7 +17887,8 @@ func promoteGuards(conn net.Conn, dest string, handOver bool) (name, pass, uid s
 		// NWP-20261010-10 (round 7): RESTART-UNSAVED marks a STORED session local until the phone reboots or the
 		// watchdog gives it back. That mark is not a throwaway's, and saving it "to your store" would fork the stored
 		// profile into a new one. The chooser renders BUSY as "Couldn't save -- try again", which is true.
-		fmt.Fprint(conn, "BUSY\n")
+		// NWP-20261226-07: PROMOTE and PROMOTE2 both reach here and pass no verb, so the line says PROMOTE.
+		answerBusy(conn, "PROMOTE", busyRestartPending)
 		return "", "", "", false
 	}
 	if !isLocalSession(dest) {
@@ -18184,7 +18630,7 @@ func handleLogout(conn net.Conn, dest string) {
 	// so this would take the throwaway branch below -- a reap without a seal the user never confirmed. BUSY instead:
 	// the chooser reads it as an unanswered LOGOUT and reboots itself, which is what the user did confirm.
 	if restartPending() {
-		fmt.Fprint(conn, "BUSY\n")
+		answerBusy(conn, "LOGOUT", busyRestartPending)
 		return
 	}
 	lgen := walletGeneration(walletPathFor(dest)) // NWP-20261013-20: BEFORE the session read -- see logoffWalletRetry
@@ -18576,10 +19022,16 @@ func handleLogout(conn net.Conn, dest string) {
 			logoffSealFailed(out) // SEAL-STATUS fields + the recorded sync verdict (NWP-20260904-09 review)
 			// Q070 (NWP-20261101-05): AFTER logoffSealFailed, whose recordSeal resets the run when this verdict saved
 			// a scope -- so a partly saved ERR-PUSH counts 1, never more. The store being unreachable twice licenses END-UNSAVED.
+			// NWP-20261220-05: a lease the gateway refused 5xx is not "no network", so it neither counts nor resets the run.
 			if sealVerb(out) == "ERR-PUSH" {
-				n := notePushFailed(name, uid)
-				fmt.Fprintf(os.Stderr, "[logind] logout user %s: store unreachable, sign-out %d in a row (END-UNSAVED licensed at %d)\n",
-					uid, n, endUnsavedPushAfter)
+				if cause, code := sealCauseGet(); !pushFailCounts(cause) {
+					fmt.Fprintf(os.Stderr, "[logind] logout user %s: the server refused the save (HTTP %d), not counted toward END-UNSAVED (Q070 licenses it for no network only) (NWP-20261220-05)\n",
+						uid, code)
+				} else {
+					n := notePushFailed(name, uid)
+					fmt.Fprintf(os.Stderr, "[logind] logout user %s: store unreachable, sign-out %d in a row (END-UNSAVED licensed at %d)\n",
+						uid, n, endUnsavedPushAfter)
+				}
 			}
 			rearmRoamSession(dest, name, pass, uid, seSecret, "logout seal failed, re-arm")
 			dropLogoffBTMarker(dest) // NWP-20261010-10 (round 3): the verified sweep marked a logoff that did not happen
@@ -18694,11 +19146,12 @@ func handleLogout(conn net.Conn, dest string) {
 		daySummaryForget(uid) // NWP-20261124-12: the session ends here, and its day summary and opt-in with it
 		// NWP-20261017-02: the landed sign-out's wallet leaves the state tmpfs once it is published. A goroutine, so a
 		// slow store never delays the reap's reboot backstop below. The publish can finish after the reap's own forget,
-		// so the keys are forgotten again once it has (dn-1106 #1).
+		// so the keys are forgotten again once it has (dn-1106 #1). NWP-20261220-10: a publish that fails on the store
+		// is retried (logoutWalletRetryDelays), the forget line names the outcome, and a retry stops with no forget
+		// once a new sign-in has taken the wallet.
 		goSafe("logout-wallet", func() {
 			logoutRenewStep(dest, name, pass, seFromHex(seSecret), lgen, uid)
-			logoutWalletStep(dest, name, pass, seFromHex(seSecret), lgen, uid)
-			forgetSessionKeys("sign-out wallet published")
+			logoutWalletThenForget(dest, name, pass, seFromHex(seSecret), lgen, uid)
 		})
 		reapOrReboot(uid) // #86 Fix B, shared with END-UNSAVED since NWP-20261010-10
 	})
@@ -19073,6 +19526,10 @@ var (
 	// coldLockWaitSince is the WALL time (unix ms) the teardown started queuing for the RW slot, 0 when it is not
 	// queued. Wall, not monotonic: the wait spans screen-off suspend (the NWP-20260913-18 trap).
 	coldLockWaitSince atomic.Int64
+	// coldLockWaitUntil is the WALL time (unix ms) at which the current wait ends at the latest, 0 when it has no
+	// bound (NWP-20261226-05). Only the wait for an abandoned op has one (coldLockAbandonedBound); the queue for the RW
+	// slot never sets it, because nobody can say when the holder will finish.
+	coldLockWaitUntil atomic.Int64
 	// coldLockWaitFor is the op token the teardown, already holding the RW slot, is waiting on because an
 	// instance this daemon abandoned still runs (NWP-20261109-04), "" when it is not waiting on one.
 	coldLockWaitFor atomic.Value // string
@@ -19087,10 +19544,16 @@ func setRWHolder(op string) { rwHolderOp.Store(op) }
 
 // coldLockStatusLine answers COLD-LOCK-STATUS:
 //
-//	WAITING <op> <secs>  -- the teardown is queued for the RW slot; <op> holds it ("-" between holders), and the
+//	WAITING <op> <secs> [<left>]
+//	                     -- the teardown is queued for the RW slot; <op> holds it ("-" between holders), and the
 //	                        wait has lasted <secs>. "out" is a backup (the periodic seal runs as `out`). Once it
 //	                        holds the slot and waits for an abandoned op still running (NWP-20261109-04), <op> is
-//	                        that op ("-" when it has no plain token, as "(daemon start)").
+//	                        that op ("-" when it has no plain token, as "(daemon start)"). <left> is present only
+//	                        during that bounded wait: the seconds until coldLockAbandonedBound ends it, rounded up,
+//	                        0 once it has passed (NWP-20261226-05, docs/product-decisions.md 2026-12-04). The queue
+//	                        wait has no bound and keeps three fields. A chooser older than NWP-20261226-05 rejects
+//	                        four fields and hides the line during the bounded wait; the decision accepts that for
+//	                        an older pairing.
 //	LOCKING              -- a teardown is running and is not queued
 //	NONE                 -- no lock in flight
 //
@@ -19108,6 +19571,13 @@ func coldLockStatusLine(now time.Time) string {
 		secs := (now.UnixMilli() - since) / 1000
 		if secs < 0 {
 			secs = 0
+		}
+		if until := coldLockWaitUntil.Load(); until > 0 {
+			left := (until - now.UnixMilli() + 999) / 1000
+			if left < 0 {
+				left = 0
+			}
+			return fmt.Sprintf("WAITING %s %d %d", op, secs, left)
 		}
 		return fmt.Sprintf("WAITING %s %d", op, secs)
 	}
@@ -19239,13 +19709,16 @@ func coldLockWaitAbandoned(bell <-chan struct{}, revoked func() bool, since time
 	if coldLockOpTokenRE.MatchString(op) {
 		tok = op
 	}
-	// Published token first and cleared last, so COLD-LOCK-STATUS never reads a wait without its token.
-	coldLockWaitFor.Store(tok)
-	coldLockWaitSince.Store(since.UnixMilli())
 	start := time.Now().Round(0) // WALL, not monotonic -- the NWP-20260913-18 trap, as tWait
+	// Published token first, then the bound, then the start; cleared in the reverse order. So COLD-LOCK-STATUS never
+	// reads a wait without its token, or with another wait's bound (NWP-20261226-05).
+	coldLockWaitFor.Store(tok)
+	coldLockWaitUntil.Store(start.Add(coldLockAbandonedBound).UnixMilli())
+	coldLockWaitSince.Store(since.UnixMilli())
 	outcome := ""
 	defer func() {
 		coldLockWaitSince.Store(0)
+		coldLockWaitUntil.Store(0)
 		coldLockWaitFor.Store("")
 		fmt.Fprintf(os.Stderr, "[logind] cold-lock waited %ds for the abandoned %s op on lane %s: %s (NWP-20261109-04)\n",
 			int(time.Since(start).Seconds()), tok, laneRW.svc, outcome)
@@ -20058,6 +20531,14 @@ func coldLockTeardown(dest, name, pass, uid string, bell <-chan struct{}) bool {
 		}
 		inPlaceCommits()
 	}
+	// NWP-20261225-09: every arm that reaches here COMMITTED the lock, so move the cold-lock publish fence: a save the
+	// daemon gave up on and that still runs publishes nothing after this (decided 2026-12-03). The RW slot is held, so
+	// the only op that can span this point is the abandoned one; an op started later samples the new value. A failed
+	// bump never stops the lock.
+	if err := bumpColdLockSeq(); err != nil {
+		fmt.Fprintf(os.Stderr, "[logind] cold-lock user %s: the publish fence could not be moved (%v) -- an abandoned save may still publish (NWP-20261225-09)\n", uid, err)
+	}
+	drmTie := coldLockDRMTie(dest) // NWP-20261219-01: read before the marker goes; drmparkpush below needs it (coldlock_drm.go)
 	// NWP-20261129-26: the gate reads the alarm stash once, at onResume, which can now come before the relay below lands, so GET-GATE-ALARM waits from here until endAtLockRelay.
 	beginAtLockRelay()
 	os.Remove(filepath.Join(dest, ".roamsession")) // stop the sync (a cold-locked CE is unreadable)
@@ -20106,6 +20587,11 @@ func coldLockTeardown(dest, name, pass, uid string, bell <-chan struct{}) bool {
 	// wait, below the point of no return, was the bug. Its result was discarded before; it is logged now.
 	if out := coldLockWorker(dest, "btpark", name, pass, uid, "", true); out != "OK" {
 		fmt.Fprintf(os.Stderr, "[logind] cold-lock btpark for user %s returned %q -- completing the lock anyway\n", uid, out)
+		// NWP-20261225-10 (Q183): busy behind an op this daemon abandoned -- btpark re-runs once that op ends, while
+		// the lock still stands (coldlock_late_steps.go). The waiter holds no passphrase: roamd's btpark reads the uid.
+		if out == workerBusy {
+			coldLockLateStep(dest, uid, "btpark")
+		}
 	}
 	// NWP-20261016-45: the session's network-location and geocoding choice goes back to the baseline before the gate
 	// is in front -- inside this hold, past the point of no return (a revoked lock keeps it), before the switch below.
@@ -20131,6 +20617,9 @@ func coldLockTeardown(dest, name, pass, uid string, bell <-chan struct{}) bool {
 	// slot wait (NWP-20261108-02), so an abandoned RW op cannot make it answer busy. See coldlock_evict.go.
 	coldLockRelayAlarm(dest, name, pass, uid)
 	endAtLockRelay()
+	// NWP-20261219-01: push the DRM park btpark made, after the switch and the relay, before the sweep and the LOCK,
+	// with this request's own credentials, inside the hold (coldlock_drm.go). Bounded by roamd; never fails the lock.
+	coldLockDRMPush(dest, name, pass, uid, drmTie)
 	coldLockSweepMedia(dest, name, pass, uid)
 	// Flags BEFORE release: the LOCK is published while this teardown still holds the slot, so the next op in the
 	// queue sees it. The chooser takes it only once it has acked the SWITCH above (nextReapAction).
@@ -20435,11 +20924,32 @@ func handleResume(conn net.Conn, dest, entry string) {
 		refuse("no randomness for the decoy credential -- refused")
 		return
 	}
-	out := triggerRoamWorker(dest, "verify", name, cred, uid, se, nil)
+	out := triggerRoamWorkerGated(callerGoneProbe(conn), dest, "verify", name, cred, uid, se, "", "", "", nil)
 	// Busy is decided from the lane's state before any request is written, so it says nothing about the entry: it is
 	// answered the same for a proven and an unproven one, which is why it sits before the proof test.
 	if out == workerBusy {
 		busy()
+		return
+	}
+	// NWP-20261225-01: the gate gave up while the verify waited for the lane, so the request was never written and the
+	// CE was not touched. Like busy(): the key material is dropped, the lock and .coldlock stay, no failure is counted
+	// and no WRONGPASS is sent; the gate still offers the resume. Decided before the proof test, as busy is.
+	if out == errCallerGone {
+		dropKeyMaterial()
+		fmt.Fprintf(os.Stderr, "[logind] resume %q user %s: the gate gave up while the verify waited for the lane (NWP-20261225-01); nothing attempted, the lock is unchanged\n", name, uid)
+		return
+	}
+	// NWP-20261226-01: the gate gave up while roamd's verify RAN. It has already shown "couldn't resume", so the
+	// resume must not commit: no deunpark, no markRoamSession, .coldlock and the pending queues kept, no resumeclear.
+	// The lock and the parked account file stay, so the gate still offers the resume, and a retry passes the verify
+	// again (a proven entry still matches the keyguard, as resumeclear has not run; rc decides once the CE is readable)
+	// and commits normally; the 12 h wipe still bounds the parked session. The CE this verify unlocked stays readable
+	// until then: re-evicting it is a decision of its own (docs/backlog.md §B). The probe costs no worker op and runs
+	// for proven and unproven entries alike, and the line is the same whatever the proof and the verify answered (the
+	// refusal-log rule below): uid only, no profile, no `out`. Nothing is sent: the caller has gone.
+	if callerGone(conn) {
+		dropKeyMaterial()
+		fmt.Fprintf(os.Stderr, "[logind] resume user %s: the gate gave up while the verify ran (NWP-20261226-01) -- not resumed; the lock is kept and the gate still offers the resume; the CE may stay readable until a retry resumes it or the session is wiped\n", uid)
 		return
 	}
 	if !proven || out != "OK" {
@@ -20996,7 +21506,8 @@ func handleGetPrefs(conn net.Conn, dest string) {
 // `cmd alarm set-timezone` (DIA-20260616-60). zone="" => Automatic (auto-detection on, baked default floor).
 // The override also rides the roamed prefs (the chooser wrote it), so it follows the identity on future logins.
 func handleSetTz(conn net.Conn, dest, zone string) {
-	out := triggerRoamWorker(dest, "settz", zone, "", "", "", nil) // zone in the name slot; pass/uid/se unused
+	// zone in the name slot; pass/uid/se unused. NWP-20261225-01: dropped at the lane if the picker gave up waiting.
+	out := triggerRoamWorkerGated(callerGoneProbe(conn), dest, "settz", zone, "", "", "", "", "", "", nil)
 	fmt.Fprintf(conn, "%s\n", out)
 }
 
@@ -21570,6 +22081,14 @@ var sealReason string // NWP-20260904-09: the gateway's refusal text behind a "n
 // refusalToken), never a profile name, path or package. Guarded by sealMu, beside sealParts.
 var sealScopes string
 
+// sealCause is why the last "fail" verdict failed, when the daemon knows: "server" when a seal process left a lease's
+// 5xx in serverStatusFile (the gateway answered and refused the save), "" otherwise. sealHTTP is that status, for the
+// sign-out's log line. NWP-20261220-05, backlog row "A gateway 5xx at sign-out is recorded as "store unreachable"":
+// a server refusal is not the no-network failure Q070 licenses END-UNSAVED for. sealStatus stays "fail", so every
+// reader of the verdict word is unchanged. Guarded by sealMu; reset on every verdict and in resetSealStatus.
+var sealCause string
+var sealHTTP int
+
 // creditReasonFile is where a seal process that exits exitNoCredit leaves the gateway's refusal text for the
 // daemon: a file under $NOWHERE_STATE (the tmpfs -- RAM only, gone at power-off like the rest of the session).
 // roamd's verdict for that exit stays the bare ERR-NOCREDIT, which is what it and the chooser parse; the
@@ -21651,6 +22170,77 @@ func clearCreditReason() {
 	}
 }
 
+// serverStatusFile is where a seal process whose lease the gateway answered 5xx (capLeaseRefused) leaves that HTTP
+// status for the daemon (NWP-20261220-05). The process still exits 1, so roamd's verdict stays ERR-PUSH; the status
+// rides beside it in the tmpfs state dir, the same bridge and the same lifetime as creditReasonFile: cleared at the
+// start of a seal attempt and at a new session (clearServerStatus), consumed once by recordSealLanded.
+const serverStatusFile = "seal.server-status"
+
+// stashServerStatus records code for the daemon when it is a 5xx, one line per DISTINCT status, appended because one
+// seal runs several agent processes (one per scope). Any other code adds nothing: a 402 is the credit stash's, and a
+// 403 or a transport failure is not a server refusal of the save. No-op with NOWHERE_STATE unset.
+func stashServerStatus(code int) {
+	st := os.Getenv("NOWHERE_STATE")
+	if st == "" || code < 500 || code > 599 {
+		return
+	}
+	line := strconv.Itoa(code)
+	p := filepath.Join(st, serverStatusFile)
+	if prev, err := os.ReadFile(p); err == nil {
+		for _, l := range strings.Split(string(prev), "\n") {
+			if l == line {
+				return
+			}
+		}
+	}
+	f, err := os.OpenFile(p, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o600)
+	if err == nil {
+		_, err = f.WriteString(line + "\n")
+		if cerr := f.Close(); err == nil {
+			err = cerr
+		}
+	}
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "[seal] server status not stashed: %v\n", err)
+	}
+}
+
+// takeServerStatus consumes the stash: it removes the file whatever it holds and returns the first line that is a
+// status in 500-599, 0 when there is none. A file that is not ours cannot make it return anything else.
+func takeServerStatus() int {
+	st := os.Getenv("NOWHERE_STATE")
+	if st == "" {
+		return 0
+	}
+	p := filepath.Join(st, serverStatusFile)
+	b, err := os.ReadFile(p)
+	os.Remove(p)
+	if err != nil {
+		return 0
+	}
+	for _, l := range strings.Split(string(b), "\n") {
+		if n, err := strconv.Atoi(strings.TrimSpace(l)); err == nil && n >= 500 && n <= 599 {
+			return n
+		}
+	}
+	return 0
+}
+
+// clearServerStatus discards a status stash nobody consumed, at the two boundaries clearCreditReason runs at.
+func clearServerStatus() {
+	if st := os.Getenv("NOWHERE_STATE"); st != "" {
+		os.Remove(filepath.Join(st, serverStatusFile))
+	}
+}
+
+// sealCauseGet returns the last verdict's cause ("server" or "") and its HTTP status, read together under sealMu.
+func sealCauseGet() (string, int) { sealMu.Lock(); defer sealMu.Unlock(); return sealCause, sealHTTP }
+
+// pushFailCounts reports whether an ERR-PUSH sign-out of this cause counts toward Q070's END-UNSAVED licence
+// (NWP-20261220-05). The decision gives the licence for a sign-out that fails with no network only. A gateway 5xx is
+// not that, so a "server" cause neither counts nor resets the run.
+func pushFailCounts(cause string) bool { return cause != "server" }
+
 // recordSeal records a seal's verdict (recordSealLanded) for the callers that do not need its sequence.
 func recordSeal(out string) { recordSealLanded(out) }
 
@@ -21676,8 +22266,10 @@ func recordSealLanded(out string) (seq int64) {
 	// stale) and kept only behind ERR-NOCREDIT, the one verdict it explains.
 	reason := takeCreditReason()
 	guards := takeRefusalReasons() // NWP-20261010-10: the guards THIS verdict's pushes named, consumed with it
+	srv := takeServerStatus()      // NWP-20261220-05: a lease's 5xx, consumed on every verdict, kept behind "fail" only
 	sealMu.Lock()
 	sealReason = ""
+	sealCause, sealHTTP = "", 0
 	// DIA-20260812-10 (#118): match on the VERB, because roamd now appends " PARTIAL:<scope>=<cause>" to any
 	// verdict. The two exact comparisons below would silently stop matching the moment a partial rode along --
 	// an ERR-NOCREDIT with a co-occurring #apps refusal would have fallen through to "fail" and told the user
@@ -21706,6 +22298,9 @@ func recordSealLanded(out string) (seq int64) {
 		sealStatus = "refused"
 	default:
 		sealStatus = "fail"
+		if srv != 0 { // NWP-20261220-05: a scope's lease was refused 5xx; a mix with a network failure is "server" too
+			sealCause, sealHTTP = "server", srv
+		}
 	}
 	sealMu.Unlock()
 	noteScopesSaved(out, time.Now().Unix()) // NWP-20261010-10: which scopes this verdict says were stored, and when
@@ -21721,7 +22316,8 @@ func recordSealLanded(out string) (seq int64) {
 func resetSealStatus() {
 	sealMu.Lock()
 	sealStatus, sealParts, sealReason = "", "", ""
-	sealScopes = "" // NWP-20261113-08: cleared wherever sealParts is
+	sealScopes = ""             // NWP-20261113-08: cleared wherever sealParts is
+	sealCause, sealHTTP = "", 0 // NWP-20261220-05
 	sealMu.Unlock()
 	// NWP-20261005-26: and the last LOGOFF's verdict. Only a logoff that starts a seal cleared it, so a session that
 	// never seals at logoff (a throwaway, an offline sign-in: handleLogout's LOCAL branch returns first) read an
@@ -21731,6 +22327,7 @@ func resetSealStatus() {
 	sealFail, sealFailWhy, sealFailReason, sealPartial = false, "", "", ""
 	pendingReapMu.Unlock()
 	clearCreditReason() // the previous session's refusal text does not outlive it in the shared tmpfs
+	clearServerStatus() // NWP-20261220-05: nor a lease's 5xx status
 	// NWP-20261010-10: nor its guard reasons, its per-scope save times, or a refused sign-out that would let
 	// END-UNSAVED discard THIS session on the strength of the last one's refusal.
 	clearRefusalReasons()
@@ -23099,6 +23696,9 @@ var sealRefused bool
 // exit code crosses the process boundary through roamd, the reason through the tmpfs state dir (creditReasonFile),
 // and recordSeal joins them again.
 func exitStatus(r any) int {
+	// NWP-20261220-05: a lease the gateway answered 5xx is stashed for the daemon (it no-ops for any other status); the
+	// exit code is unchanged, so roamd's verdict stays ERR-PUSH and the daemon reads the cause beside it.
+	stashServerStatus(capLeaseRefused)
 	if e, _ := r.(error); errors.Is(e, errInsufficientCredit) {
 		stashCreditReason(creditReason(e))
 		return exitNoCredit
@@ -23709,6 +24309,10 @@ func main() {
 	case "fetch-oddata": // fetch-oddata <store> <name> <pass> <pkg> <ceRoot> <deRoot>  (NWP-20261130-03: place ONE
 		// unfetched On-demand/Auto app's CE and DE data, by the spans this sign-in skipped, into its on-demand hold)
 		runFetchOdData(os.Args[2:8])
+
+	case "converge-park": // converge-park <store> <name> <pass> <pkg>  (NWP-20261211-03: re-park ONE lost package from the
+		// current stored heads, for roamd's convswap op; see converge_swap.go)
+		runConvergePark(os.Args[2:])
 
 	case "mediad": // mediad <store> <name> <pass> <userDir> <cacheDir>  (#84 P3: on-demand deferred-media FUSE daemon)
 		runMediad(os.Args[2:])
@@ -24378,8 +24982,11 @@ func main() {
 		}
 		fmt.Printf("round-record: profile %s -- %s unsaved, recorded (h58 #1)\n", logProfile(name), roundScopeWords(p))
 
-	case "rec-base": // rec-base <store> <profile> <pass> call  (NWP-20261217-05: roamd's sign-in, the call log's base table; off unless NOWHERE_CONVERGE)
+	case "rec-base": // rec-base <store> <profile> <pass> <call|sms|contact|event>  (NWP-20261217-05: roamd's sign-in, the call log's base table; NWP-20261224-02: sms, the sms and mms base tables; NWP-20261225-06: contact, the contacts base table; NWP-20261225-08: event, the calendar's base table; off unless NOWHERE_CONVERGE)
 		os.Exit(recBaseRun(os.Args[2:], os.Stdin, os.Stdout))
+
+	case "rec-save": // rec-save <store> <profile> <pass> <call|commit>  (NWP-20261225-03: roamd's save, the call log folded into #rec; commit after the #rec push; exit 3 unless NOWHERE_CONVERGE=1)
+		os.Exit(recSaveRun(os.Args[2:], os.Stdin, os.Stdout))
 
 	case "wallet-push": // wallet-push <store> <profile> <pass> <walletPath>   (seal the wallet to the store WITHOUT leasing -- seed/provision)
 		dk := resolveDK(os.Args[2], os.Args[3], os.Args[4], nil)

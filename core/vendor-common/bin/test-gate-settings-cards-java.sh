@@ -5,10 +5,12 @@
 #
 # Cases (core/chooser/tests/gate-settings-cards, under javac): GateWifiName.label, the thirteen B3 roles of GatePalette
 # in both looks, and 4.5:1 for secondary, subtle and glyph on the LIGHT bg and fieldBg.
-# Pins (buildSettingsScreen, comments stripped): the title and subtitle once; the order Wi-Fi row < apSw < the SOFTWARE
-# UPDATE label < swMsg < check < install < autoSw < timeRow < About; Wi-Fi and apSw in connCard, swMsg..timeRow in
-# swCard (by the addView chain, not by the text order); the SSID read inside the named Thread through
-# getConfiguredNetworks, never getSSID, posted only while the screen is attached; the top back opens gateView; the tick
+# Pins (buildSettingsScreen, comments stripped): the title and subtitle once; the order Wi-Fi row < the SOFTWARE
+# UPDATE label < swMsg < check < install < autoSw < timeRow < About; the Wi-Fi row alone in connCard (NWP-20261225-14:
+# Airplane mode is a tile in the gate's shade, docs/product-decisions.md 2026-12-03), swMsg..timeRow in swCard (by the
+# addView chain, not by the text order); the name read (readConnectedSsid, NWP-20261225-14) inside the named Thread,
+# through getConfiguredNetworks by the connected id, never getSSID, a RuntimeException leaving null and nothing logged,
+# posted only while the screen is attached; the top back opens gateView; the tick
 # starts GONE, is hidden before every busy/error line on swMsg, and shows only for NONE outside a held verdict.
 # Every divider is gsDividerLp, a fixed 1dp (an empty View at WRAP measures 0 inside the ScrollView).
 #
@@ -103,7 +105,7 @@ fail() { echo "--- FAIL $1" >&2; bad=1; }
 
 # pins <ChooserActivity.java> -> 0 when every pin holds, 1 otherwise, 2 the method is missing
 pins() {
-  local f="$1" b raw bad=0 lw lr ll ls lc li la lt lab k x prev n wt cf sv
+  local f="$1" b raw bad=0 lw lr ll ls lc li la lt lab k x prev n wt cf sv rs
   raw=$(body "$f" 'private View buildSettingsScreen() {')
   [ -n "$raw" ] || { echo "--- FAIL buildSettingsScreen not found" >&2; return 2; }
   b=$(nocomment "$raw")
@@ -114,9 +116,9 @@ pins() {
   [ "$(count "$b" 'Device configuration')" = 0 ] || fail "SubtitleOnce: \"Device configuration\" is still there"
   [ "$(count "$b" 'GateFonts.heading(this, 300)')" -ge 1 ] || fail "TitleOnce: the title is not in the light heading face"
 
-  # CardOrder: Wi-Fi row < apSw < SOFTWARE UPDATE label < swMsg < check < install < autoSw < timeRow < About
+  # CardOrder: Wi-Fi row < SOFTWARE UPDATE label < swMsg < check < install < autoSw < timeRow < About
   prev=0
-  for k in 'gsRow(R.drawable.ic_gate_wifi, ACCENT, "Wi-Fi", wifiSub,' 'addView(apSw,' 'gsLabel("Software update")' \
+  for k in 'gsRow(R.drawable.ic_gate_wifi, ACCENT, "Wi-Fi", wifiSub,' 'gsLabel("Software update")' \
            'addView(swMsg,' 'addView(check,' 'addView(install,' 'addView(autoSw,' 'addView(timeRow,' \
            'gsRow(0, 0, AboutFacts.TITLE, gsSub("Verified boot, bootloader lock, build and patch level"),'; do
     n=$(count "$b" "$k")
@@ -127,9 +129,10 @@ pins() {
   done
   [ "$(count "$b" 'gsLabel("Connection")')" = 1 ] || fail "CardOrder: the CONNECTION label is not there once"
 
-  # CardMembership: Wi-Fi and apSw in card 1, swMsg..timeRow in card 2, About in its own card
+  # CardMembership: the Wi-Fi row alone in card 1 (NWP-20261225-14), swMsg..timeRow in card 2, About in its own card
   [ "$(card "$b" 'gsRow\(R\.drawable\.ic_gate_wifi')" = connCard ] || fail "CardMembership: the Wi-Fi row is not in connCard"
-  [ "$(card "$b" 'apSw\b')" = connCard ] || fail "CardMembership: apSw is not in connCard"
+  [ "$(count "$b" 'connCard.addView(')" = 1 ] || fail "CardMembership: connCard holds $(count "$b" 'connCard.addView(') children, want the Wi-Fi row alone"
+  [ "$(count "$b" 'apSw')" = 0 ] && [ "$(count "$b" 'GateAirplane')" = 0 ] || fail "CardMembership: gate Settings still holds the Airplane mode row"
   for k in swMsg swCurrent check install autoSw timeRow otaBar otaBelow; do
     [ "$(card "$b" "$k\\b")" = swCard ] || fail "CardMembership: $k is not in swCard"
   done
@@ -140,17 +143,23 @@ pins() {
   [ "$(printf '%s\n' "$b" | sed -n "${la},$((la + 1))p" | grep -cF 'v -> setContentView(buildAboutScreen())')" = 1 ] \
     || fail "AboutKept: the About row does not open buildAboutScreen"
 
-  # WifiNameThread: the read in the named Thread, getConfiguredNetworks by the connected id, never getSSID
+  # WifiNameThread: the read (readConnectedSsid, NWP-20261225-14) in the named Thread, getConfiguredNetworks by the
+  # connected id, never getSSID
   wt=$(printf '%s\n' "$b" | awk '/new Thread\(\(\) -> \{/ { buf=""; on=1 } on { buf = buf $0 "\n" } on && /"nowhere-gate-wifiname"\)\.start\(\);/ { printf "%s", buf; exit }')
   [ -n "$wt" ] || fail "WifiNameThread: no new Thread named nowhere-gate-wifiname"
-  case "$wt" in *'getConnectionInfo()'*'getNetworkId()'*'getConfiguredNetworks()'*'c.networkId == netId'*'raw = c.SSID;'*) ;;
-    *) fail "WifiNameThread: the thread does not read the SSID of the connected id from getConfiguredNetworks" ;; esac
+  case "$wt" in *'GateWifiName.label(readConnectedSsid())'*) ;; *) fail "WifiNameThread: the thread does not read the name through readConnectedSsid" ;; esac
+  [ "$(count "$b" 'readConnectedSsid(')" = 1 ] || fail "WifiNameThread: buildSettingsScreen calls readConnectedSsid outside its thread"
+  rs=$(nocomment "$(body "$f" 'private String readConnectedSsid() {')")
+  [ -n "$rs" ] || fail "WifiNameThread: no readConnectedSsid"
+  case "$rs" in *'getConnectionInfo()'*'getNetworkId()'*'getConfiguredNetworks()'*'c.networkId == netId'*'raw = c.SSID;'*) ;;
+    *) fail "WifiNameThread: readConnectedSsid does not read the SSID of the connected id from getConfiguredNetworks" ;; esac
+  case "$rs" in *'} catch (RuntimeException e) {'*'raw = null;'*'return raw;'*) ;; *) fail "WifiNameThread: a RuntimeException does not leave null" ;; esac
+  case "$rs" in *'Log.'*|*getSSID*) fail "WifiNameThread: readConnectedSsid logs or calls getSSID" ;; esac
   case "$wt" in *'runOnUiThread(() -> { if (sv.isAttachedToWindow()) wifiSub.setText(name); });'*) ;;
     *) fail "WifiNameThread: the name is not posted only while the screen is attached" ;; esac
-  case "$wt" in *'GateWifiName.label(raw)'*) ;; *) fail "WifiNameThread: the name does not go through GateWifiName.label" ;; esac
   case "$wt" in *'Log.'*) fail "WifiNameThread: the thread logs" ;; esac
   [ "$(count "$b" 'getSSID')" = 0 ] || fail "WifiNameThread: buildSettingsScreen calls getSSID"
-  [ "$(count "$b" 'getConfiguredNetworks')" = 1 ] || fail "WifiNameThread: getConfiguredNetworks is not read once"
+  [ "$(count "$b" 'getConfiguredNetworks')" = 0 ] || fail "WifiNameThread: buildSettingsScreen reads getConfiguredNetworks itself"
   [ "$(count "$b" 'final TextView wifiSub = gsSub(GateWifiName.FALLBACK);')" = 1 ] || fail "WifiNameThread: the row does not start at FALLBACK"
   [ "$(count "$b" 'final android.widget.ScrollView sv = new android.widget.ScrollView(this);')" = 1 ] \
     && [ "$(first "$b" 'final android.widget.ScrollView sv')" -lt "$(first "$b" '"nowhere-gate-wifiname"')" ] \
@@ -158,7 +167,7 @@ pins() {
 
   # DividerOneDp: every divider is a fixed 1dp line (gsDividerLp), never WRAP: an empty View at WRAP measures 0
   n=$(count "$b" 'addView(gsDivider(),')
-  [ "$n" -ge 2 ] || fail "DividerOneDp: $n dividers, want the Connection one and the Software update one"
+  [ "$n" -ge 1 ] || fail "DividerOneDp: $n dividers, want the Software update one (Connection holds one row, NWP-20261225-14)"
   x=$(printf '%s\n' "$b" | grep -F 'addView(gsDivider(),' | grep -cvE 'addView\(gsDivider\(\), (gsDividerLp\(\)|adl)\);' || true)
   [ "$x" = 0 ] || fail "DividerOneDp: $x divider(s) not laid out by gsDividerLp"
   [ "$(count "$b" 'LinearLayout.LayoutParams adl = gsDividerLp();')" = 1 ] && [ "$(count "$b" 'adl.topMargin = dp(14);')" = 1 ] \
@@ -251,9 +260,11 @@ fails=0
 mut 'Y1 label keeps quotes' wn 's/s = s\.substring\(1, s\.length\(\) - 1\);//' 'FAIL label quoted' || fails=$((fails+1))
 mut 'Y2 "<unknown ssid>" shown' wn 's/ \|\| "<unknown ssid>"\.equals\(s\)//' 'FAIL label unknown ssid' || fails=$((fails+1))
 mut 'Y3 null gives ""' wn 's/if \(raw == null\) return FALLBACK;/if (raw == null) return "";/' 'FAIL label null' || fails=$((fails+1))
-mut 'Y4 the read on the UI thread' act 's/        new Thread\(\(\) -> \{\n            String raw = null;/        runOnUiThread(() -> {\n            String raw = null;/; s/\}, "nowhere-gate-wifiname"\)\.start\(\);/});/' 'FAIL WifiNameThread' || fails=$((fails+1))
+mut 'Y4 the read on the UI thread' act 's/        new Thread\(\(\) -> \{\n            final String name = GateWifiName\.label\(readConnectedSsid\(\)\);/        runOnUiThread(() -> {\n            final String name = GateWifiName.label(readConnectedSsid());/; s/        \}, "nowhere-gate-wifiname"\)\.start\(\);/        });/' 'FAIL WifiNameThread' || fails=$((fails+1))
 mut 'Y5 getSSID used' act 's/raw = c\.SSID;/raw = info.getSSID();/' 'FAIL WifiNameThread' || fails=$((fails+1))
-mut 'Y6 apSw after the SOFTWARE UPDATE label' act 's/\n        apCol\.addView\(apSw, new LinearLayout\.LayoutParams\(MATCH, WRAP\)\);//; s/(\n        cards\.addView\(gsLabel\("Software update"\), shp\);)/$1\n        cards.addView(apSw, new LinearLayout.LayoutParams(MATCH, WRAP));/' 'FAIL CardOrder' || fails=$((fails+1))
+# NWP-20261225-14: Y6 was "apSw after the SOFTWARE UPDATE label"; the row is gone, so Y6 restores it in connCard.
+mut 'Y6 the apSw row restored in connCard' act 's/(\n        \}, "nowhere-gate-wifiname"\)\.start\(\);\n)/$1        connCard.addView(gsDivider(), gsDividerLp());\n        final android.widget.Switch apSw = GateSwitch.style(new android.widget.Switch(this), GatePalette.active());\n        apSw.setText(GateAirplane.ROW);\n        connCard.addView(gsIconRow(R.drawable.ic_gate_airplane, gp.glyph, apSw), new LinearLayout.LayoutParams(MATCH, WRAP));\n/' 'FAIL CardMembership' || fails=$((fails+1))
+mut 'Y16 readConnectedSsid logs the name' act 's/(\n(\s*)if \(c\.networkId == netId\) \{ raw = c\.SSID; break; \})/$1\n$2android.util.Log.i("NowhereChooser", "gate wifi " + raw);/' 'FAIL WifiNameThread' || fails=$((fails+1))
 mut 'Y7 autoSw outside card 2' act 's/swCard\.addView\(autoSw, asp\);/cards.addView(autoSw, asp);/' 'FAIL CardMembership: autoSw' || fails=$((fails+1))
 mut 'Y8 About dropped' act 's/\n        aboutCard\.addView\(gsRow\(0, 0, AboutFacts\.TITLE[^\n]*\n[^\n]*//' 'FAIL CardOrder' || fails=$((fails+1))
 mut 'Y9 the top back opens buildOwnerMenu' act 's/gsTopBack\(v -> setContentView\(gateView\)\)/gsTopBack(v -> setContentView(buildOwnerMenu()))/' 'FAIL TopBackGate' || fails=$((fails+1))
@@ -266,10 +277,10 @@ mut 'Y15 the watcher restores the verdict and leaves the tick up' act 's/(Status
 
 echo "== control (a comment edit must survive)"
 d=$(mktemp -d -p "$W"); cp "$ACT" "$PAL" "$WN" "$d/"
-perl -0pi -e 's/\/\/ CONNECTION: Wi-Fi, then Airplane mode\./\/\/ CONNECTION: the Wi-Fi row first, then Airplane mode./' "$d/ChooserActivity.java"
+perl -0pi -e 's/\/\/ CONNECTION: Wi-Fi alone\./\/\/ CONNECTION: the Wi-Fi row alone./' "$d/ChooserActivity.java"
 if cmp -s "$ACT" "$d/ChooserActivity.java"; then echo "  INERT     control -- the comment edit changed nothing"; fails=$((fails+1))
 elif suite "$d" >/dev/null 2>&1; then echo "  survived  control (as it must)"
 else echo "  FAILED    control -- a comment edit broke the suite"; fails=$((fails+1)); fi
 
 [ "$fails" = 0 ] || { echo "FAILED: $fails mutant(s) or control not as required"; exit 1; }
-echo "== all mutations convicted"
+echo "== all 16 mutations convicted, the control survived"

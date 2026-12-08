@@ -152,10 +152,12 @@ sources() {
     /^ *default:/ { b = "DEFAULT" }
     index($0, "Log.") && index($0, "pkg") { lp++ }
     b == "OPEN" && index($0, "startActivity(") && index($0, "FLAG_ACTIVITY_NEW_TASK") { os++ }
-    b == "OPEN" && index($0, "Toast.makeText(") && index($0, "YourAppsFetch.CANT_OPEN") { ot++ }
+    b == "OPEN" && index($0, "noticeSheet(PopupSheet.Tone.WARNING, ") && index($0, "YourAppsFetch.CANT_OPEN") { ot++ }
     b == "OFFER_KEEP" && index($0, "offerKeep.run()") { ok++ }
-    b == "CANT_OPEN" && index($0, "Toast.makeText(") && index($0, "YourAppsFetch.CANT_OPEN") { co++ }
-    b == "CANT_FETCH" && index($0, "Toast.makeText(") && index($0, "YourAppsFetch.CANT_FETCH") { cf++ }
+    b == "CANT_OPEN" && index($0, "noticeSheet(PopupSheet.Tone.WARNING, ") && index($0, "YourAppsFetch.CANT_OPEN") { co++ }
+    b == "CANT_FETCH" && index($0, "noticeSheet(PopupSheet.Tone.WARNING, ") && index($0, "YourAppsFetch.CANT_FETCH") { cf++ }
+    b == "FETCH" && index($0, "noticeSheet(PopupSheet.Tone.WARNING, ") && index($0, "\"Couldn'"'"'t start the download.\"") { sd++ }
+    index($0, "Toast") { tt++ }
     index($0, "\"APP-FETCH-SIZE\\n\"") && !s { s = NR; sb = b }
     index($0, "PlayFetchAskActivity.ask(") { k++; kl = NR; kb = b; if (index($0, ", play, ")) kp = 1 }
     index($0, "== PlayFetchAsk.Reply.YES") && !y { y = NR; yb = b }
@@ -169,13 +171,13 @@ sources() {
           fetch = sb == "FETCH" && kb == "FETCH" && yb == "FETCH" && frb == "FETCH" && mkb == "FETCH" && fb2 == "FETCH" \
                   && k == 1 && kp && fr == 1 && mk == 1 && f == 1 && ex && !kw \
                   && s < kl && kl < y && y < frl && frl < mkl && mkl < fl
-          if (head && fetch && os == 1 && ot == 1 && ok == 1 && co == 1 && cf == 1 && !mm && !lp) print "ok"
+          if (head && fetch && os == 1 && ot == 1 && ok == 1 && co == 1 && cf == 1 && sd == 1 && !tt && !mm && !lp) print "ok"
           else print "bad: tapAction=" ta+0 "@" tal+0 " launch-read=" gl+0 " hasLaunch-arg=" tln+0 " first-case=" fb+0 \
                      " size=" s+0 " ask=" k+0 "@" kl+0 " play=" kp+0 " yes=" y+0 " recheck=" fr+0 "@" frl+0 \
                      " mark=" mk+0 "@" mkl+0 " start=" f+0 "@" fl+0 " extra-pkg=" ex+0 " fetch-branch=" (sb kb yb frb mkb fb2) \
-                     " keep-row-writes=" kw+0 " open-start=" os+0 " open-fail-toast=" ot+0 " offer-keep=" ok+0 \
-                     " cant-open-toast=" co+0 " cant-fetch-toast=" cf+0 " mayMaterializeOwn=" mm+0 " log-names-pkg=" lp+0 }')
-  [ "$r" = ok ] || { echo "  FAIL  S2 yourAppsTap: $r (want getLaunchIntentForPackage(pkg) < one tapAction(..., launch != null, ...) < the first case; TAP_OPEN startActivity(... FLAG_ACTIVITY_NEW_TASK) and a CANT_OPEN toast; TAP_FETCH APP-FETCH-SIZE < ask(..., play, ...) < == YES < fetchable( < CONFIRMED.mark( < the one startForegroundService(... EXTRA_PKG, no EXTRA_ID ...); TAP_OFFER_KEEP offerKeep.run(); TAP_CANT_OPEN / TAP_CANT_FETCH toast their constant; no mayMaterializeOwn(, no Log line naming pkg)" >&2; return 1; }
+                     " keep-row-writes=" kw+0 " open-start=" os+0 " open-fail-sheet=" ot+0 " offer-keep=" ok+0 \
+                     " cant-open-sheet=" co+0 " cant-fetch-sheet=" cf+0 " download-fail-sheet=" sd+0 " toasts=" tt+0 " mayMaterializeOwn=" mm+0 " log-names-pkg=" lp+0 }')
+  [ "$r" = ok ] || { echo "  FAIL  S2 yourAppsTap: $r (want getLaunchIntentForPackage(pkg) < one tapAction(..., launch != null, ...) < the first case; TAP_OPEN startActivity(... FLAG_ACTIVITY_NEW_TASK) and a CANT_OPEN WARNING sheet; TAP_FETCH APP-FETCH-SIZE < ask(..., play, ...) < == YES < fetchable( < CONFIRMED.mark( < the one startForegroundService(... EXTRA_PKG, no EXTRA_ID ...), a failed start a WARNING sheet; TAP_OFFER_KEEP offerKeep.run(); TAP_CANT_OPEN / TAP_CANT_FETCH a WARNING sheet of their constant; no Toast; no mayMaterializeOwn(, no Log line naming pkg)" >&2; return 1; }
   # S3: materializeLocked takes the mark once, only for a tap, before the ask; the ask's if begins `!asked &&`.
   r=$(printf '%s\n' "$ml" | awk '
     index($0, "PlayFetchAsk.CONFIRMED.take(") { t++; tl = NR; if (index($0, "!quiet && PlayFetchAsk.CONFIRMED.take(")) q = 1 }
@@ -281,9 +283,11 @@ mut "X15 the Off test before the code test"             yaf 's/(\n *if \(hasCode
 mut "X16 the list thread needs a placeholder again"     pa  's/if \(YourAppsFetch\.fetchable\(UnarchiveService\.hasInstalledCode\(this, p\), kept\.contains\(p\)\)\)/if (StoreService.mayMaterializeOwn(UnarchiveService.hasInstalledCode(this, p), archivedHere(this, p), kept.contains(p)))/' S1c || fails=$((fails+1))
 mut "X17 an Off app with no code says CANT_FETCH"       yaf 's/if \(!kept\) return TAP_OFFER_KEEP;/if (!kept) return TAP_CANT_FETCH;/' T || fails=$((fails+1))
 mut "X18 TAP_OPEN does not start the app"               pa  's/\n *app\.startActivity\(open\.addFlags\(Intent\.FLAG_ACTIVITY_NEW_TASK\)\);//' S2 || fails=$((fails+1))
-mut "X19 TAP_CANT_OPEN shows no toast"                  pa  's/(case YourAppsFetch\.TAP_CANT_OPEN:)\n *main\.post\([^;]*;/$1/' S2 || fails=$((fails+1))
+mut "X19 TAP_CANT_OPEN shows no sheet"                  pa  's/(case YourAppsFetch\.TAP_CANT_OPEN:)\n *main\.post\([^;]*;/$1/' S2 || fails=$((fails+1))
 mut "X20 TAP_OFFER_KEEP does not run offerKeep"         pa  's/\n *main\.post\(\(\) -> offerKeep\.run\(\)\);//' S2 || fails=$((fails+1))
 mut "X21 fetchable ignores hasCode"                     yaf 's/return !hasCode && deferredKept;/return deferredKept;/' F || fails=$((fails+1))
 mut "X22 the after-YES re-check removed"                pa  's/\n *if \(!YourAppsFetch\.fetchable\([^;]*;//' S2 || fails=$((fails+1))
 mut "X23 the icon listener inside the keepRowFetch guard" pa 's/(\n *if \(keepRowFetch\.contains\(pkg\)\) \{)(.*?)(\n *icon\.setOnClickListener\(v -> yourAppsTap\(pkg, chip::performClick\)\);[^\n]*)/$1$3$2/s' S1a || fails=$((fails+1))
+mut "X24 TAP_CANT_FETCH (a failure) at ROUTINE tone"      pa  's/noticeSheet\(PopupSheet\.Tone\.WARNING, YourAppsFetch\.CANT_FETCH\)/noticeSheet(PopupSheet.Tone.ROUTINE, YourAppsFetch.CANT_FETCH)/' S2 || fails=$((fails+1))
+mut "X25 a failed download start toasted again"         pa  's/main\.post\(\(\) -> noticeSheet\(PopupSheet\.Tone\.WARNING, ("Couldn.t start the download\.")\)\);/main.post(() -> android.widget.Toast.makeText(app, $1, android.widget.Toast.LENGTH_SHORT).show());/' S2 || fails=$((fails+1))
 [ "$fails" -eq 0 ] && echo "== all mutations convicted" || { echo "== $fails mutation(s) not convicted"; exit 1; }

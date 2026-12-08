@@ -24,10 +24,11 @@ func isSessionFileList(name string) bool {
 }
 
 // isSessionCache says a top-level name in the state tmpfs is one of a session's content and group caches, its seal
-// counter or its #media no-change record, their .tmp forms included (h60 #8), and FREE-MEDIA-FOLDER's key list a crash
-// left (NWP-20261207-14).
+// counter or its #media no-change record, their .tmp forms included (h60 #8), FREE-MEDIA-FOLDER's key list a crash
+// left (NWP-20261207-14), and Delete from store's request and result files an interrupted hand-off left
+// (media-delete.*, NWP-20261218-14, RF-008).
 func isSessionCache(name string) bool {
-	for _, prefix := range []string{"contentcache.", "groupcache.", "sealcount.", "mnochange.", "freemedia.keys"} {
+	for _, prefix := range []string{"contentcache.", "groupcache.", "sealcount.", "mnochange.", "freemedia.keys", "media-delete."} {
 		if strings.HasPrefix(name, prefix) {
 			return true
 		}

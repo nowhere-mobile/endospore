@@ -17,6 +17,15 @@ public class LandingLineCases {
         System.out.println("FAIL " + what + ": got " + (got == null ? "null" : "\"" + got + "\""));
     }
 
+    /** eq with a null allowed on either side. */
+    static void eqn(String what, String got, String want) {
+        boolean same = want == null ? got == null : want.equals(got);
+        if (same) { System.out.println("ok " + what); return; }
+        fails++;
+        System.out.println("FAIL " + what + ": got " + (got == null ? "null" : "\"" + got + "\"") + ", want "
+                + (want == null ? "null" : "\"" + want + "\""));
+    }
+
     static void eqi(String what, long got, long want) {
         if (got == want) { System.out.println("ok " + what); return; }
         fails++;
@@ -55,6 +64,106 @@ public class LandingLineCases {
         eqi(what + ": installing", in, wantInstalling);
         eqa(what + ": rows", LandingLine.rows(p, l, in, last), want);
         eqi(what + ": moreCount", LandingLine.moreCount(p, l, in, last), wantMore);
+    }
+
+    /** NWP-20261223-14 (backlog "Pause on the Auto sweep's card, notification and Your apps row says nothing until the
+     *  app in flight finishes ..."): PS1-PS9 mirror the stopping cases S1-S9 for a Pause; PS10 is inFlightLabel. */
+    static void pausing() {
+        String[] rows = {"p.one", "p.two", "p.three"};
+
+        // PS1 an app in flight: the line names it, as the card shows it.
+        long s1 = LandingLine.Sweep.begin(rows);
+        LandingLine.Sweep.started(s1, "p.two");
+        eqn("PS1 no pausing line before the request", LandingLine.Sweep.pausingLine(s1), null);
+        is("PS1 the request is recorded", LandingLine.Sweep.requestPause(s1, "Two Maps"), true);
+        eqn("PS1 the line names the app in flight", LandingLine.Sweep.pausingLine(s1), "Pausing after Two Maps…");
+        eqn("PS1 pausingLine words", LandingLine.pausingLine("Two Maps"), "Pausing after Two Maps…");
+        eqn("PS1 the request records no stopping line", LandingLine.Sweep.stoppingLine(s1), null);
+
+        // PS4 the line keeps the name after the app's outcome, until the sweep pauses.
+        LandingLine.Sweep.outcome(s1, "p.two", true);
+        eqn("PS4 the name outlives the app's outcome", LandingLine.Sweep.pausingLine(s1), "Pausing after Two Maps…");
+
+        // PS5 the request neither pauses nor ends the sweep: the card stays up and its Resume is not offered yet.
+        is("PS5 the request does not pause the sweep", LandingLine.Sweep.paused(s1), false);
+        is("PS5 the request does not end the sweep", LandingLine.Sweep.done(s1), false);
+
+        // PS3 the pause: PAUSED_LINE replaces the pausing line.
+        LandingLine.Sweep.pause(s1);
+        eqn("PS3 the pause clears the pausing line", LandingLine.Sweep.pausingLine(s1), null);
+        is("PS3 the sweep reads paused", LandingLine.Sweep.paused(s1), true);
+        eqn("PS3 the card's line at the pause is PAUSED_LINE", LandingLine.heldLine(true, false, 1, 3),
+                "Paused. The rest wait until you resume.");
+
+        // PS2 no app in flight.
+        long s2 = LandingLine.Sweep.begin(rows);
+        is("PS2 the request is recorded", LandingLine.Sweep.requestPause(s2, null), true);
+        eqn("PS2 no app in flight: Pausing…", LandingLine.Sweep.pausingLine(s2), "Pausing…");
+        eqn("PS2 an empty name: Pausing…", LandingLine.pausingLine(""), "Pausing…");
+        eqn("PS2 a null name: Pausing…", LandingLine.pausingLine(null), "Pausing…");
+        eqn("PS2 the PAUSING word", LandingLine.PAUSING, "Pausing…");
+
+        // PS6 the closes: a normal end, a stop and a drop clear it.
+        LandingLine.Sweep.end(s2);
+        eqn("PS6 a normal end clears the pausing line", LandingLine.Sweep.pausingLine(s2), null);
+        long s6s = LandingLine.Sweep.begin(rows);
+        LandingLine.Sweep.requestPause(s6s, "One");
+        LandingLine.Sweep.stop(s6s);
+        eqn("PS6 a stop clears the pausing line", LandingLine.Sweep.pausingLine(s6s), null);
+        long s6 = LandingLine.Sweep.beginWaiting(rows);
+        LandingLine.Sweep.go(s6);
+        LandingLine.Sweep.requestPause(s6, "One");
+        LandingLine.Sweep.drop(s6);
+        eqn("PS6 a drop clears the pausing line", LandingLine.Sweep.pausingLine(s6), null);
+
+        // PS7 the guards: nothing is recorded for id 0, another sweep, an ended, a waiting, a paused or a stopping sweep.
+        long s7 = LandingLine.Sweep.begin(rows);
+        is("PS7 id 0 records nothing", LandingLine.Sweep.requestPause(0, "One"), false);
+        is("PS7 another sweep records nothing", LandingLine.Sweep.requestPause(s7 + 1, "One"), false);
+        eqn("PS7 the recorded sweep has no line", LandingLine.Sweep.pausingLine(s7), null);
+        eqn("PS7 id 0 reads no line", LandingLine.Sweep.pausingLine(0), null);
+        LandingLine.Sweep.end(s7);
+        is("PS7 an ended sweep records nothing", LandingLine.Sweep.requestPause(s7, "One"), false);
+        eqn("PS7 an ended sweep has no line", LandingLine.Sweep.pausingLine(s7), null);
+        long s7w = LandingLine.Sweep.beginWaiting(rows);
+        is("PS7 a waiting sweep records nothing", LandingLine.Sweep.requestPause(s7w, "One"), false);
+        eqn("PS7 a waiting sweep has no line", LandingLine.Sweep.pausingLine(s7w), null);
+        long s7p = LandingLine.Sweep.begin(rows);
+        LandingLine.Sweep.pause(s7p);
+        is("PS7 a paused sweep records nothing", LandingLine.Sweep.requestPause(s7p, "One"), false);
+        eqn("PS7 a paused sweep has no line", LandingLine.Sweep.pausingLine(s7p), null);
+        long s7s = LandingLine.Sweep.begin(rows);
+        LandingLine.Sweep.requestStop(s7s, "One");
+        is("PS7 a stopping sweep records nothing", LandingLine.Sweep.requestPause(s7s, "One"), false);
+        eqn("PS7 a stopping sweep has no line", LandingLine.Sweep.pausingLine(s7s), null);
+
+        // PS8 nothing carries over: a new begin and a resume forget the request.
+        long s8 = LandingLine.Sweep.begin(rows);
+        LandingLine.Sweep.requestPause(s8, "One");
+        long s8n = LandingLine.Sweep.begin(rows);
+        eqn("PS8 a new sweep has no pausing line", LandingLine.Sweep.pausingLine(s8n), null);
+        long s8r = LandingLine.Sweep.begin(rows);
+        LandingLine.Sweep.requestPause(s8r, "One");
+        LandingLine.Sweep.resume(s8r);
+        eqn("PS8 a resume clears the pausing line", LandingLine.Sweep.pausingLine(s8r), null);
+
+        // PS9 another sweep's id reads no line while the recorded sweep is pausing.
+        long s9 = LandingLine.Sweep.begin(rows);
+        LandingLine.Sweep.requestPause(s9, "One");
+        eqn("PS9 another sweep reads no line", LandingLine.Sweep.pausingLine(s9 + 1), null);
+        eqn("PS9 the recorded sweep still reads its line", LandingLine.Sweep.pausingLine(s9), "Pausing after One…");
+
+        // PS10 inFlightLabel: the kept name of the installing row, never a fresh one.
+        long f = LandingLine.Sweep.begin(rows);
+        eqn("PS10 no installing row: null", LandingLine.Sweep.inFlightLabel(f), null);
+        LandingLine.Sweep.started(f, "p.two");
+        eqn("PS10 an installing row with no kept name: null", LandingLine.Sweep.inFlightLabel(f), null);
+        LandingLine.Sweep.keepLabel(f, 1, "Two Maps");
+        eqn("PS10 the installing row's kept name", LandingLine.Sweep.inFlightLabel(f), "Two Maps");
+        eqn("PS10 id 0: null", LandingLine.Sweep.inFlightLabel(0), null);
+        eqn("PS10 another sweep: null", LandingLine.Sweep.inFlightLabel(f + 1), null);
+        LandingLine.Sweep.outcome(f, "p.two", true);
+        eqn("PS10 the app landed, none installing: null", LandingLine.Sweep.inFlightLabel(f), null);
     }
 
     static final String GMS = "com.google.android.gms", GSF = "com.google.android.gsf", VENDING = "com.android.vending";
@@ -325,6 +434,7 @@ public class LandingLineCases {
         eq("W7 state: landed wins over installing", LandingLine.state(true, true), "✓ ready");
         eq("W7 state: installing, no glyph", LandingLine.state(false, true), "installing");
         eq("W7 state: coming back", LandingLine.state(false, false), "◷ coming back");
+        pausing();
         System.exit(fails == 0 ? 0 : 1);
     }
 }

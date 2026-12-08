@@ -36,7 +36,10 @@
 #                          (Superseded by NWP-20261122-22: "its menus open Settings" -- it has no menu; PIN
 #                          home-no-menu)
 #   PIN home-no-menu       showConfirm draws no sectionCard and opens none of Storage, Settings, Report an issue or
-#                          Help: the Session tab's old menu card stays gone (NWP-20261122-22)
+#                          Help: the Session tab's old menu card stays gone (NWP-20261122-22). NWP-20261220-12: the
+#                          "This session" card's shortcuts are deliberate: showConfirm, its session* helpers and
+#                          addPrivacyLevelCard open exactly showYourData, showAddCredits, showData, showGoogleAccounts,
+#                          showNetPrefs, showStandbyWipe and showPresetPicker
 #   PIN pages              each page is menuScreen(<its name>, null) ... finishMenuScreen(ll, this::showSettings), and
 #                          menuScreen skips a null subtitle
 #   PIN key-parent / pin-parent / pass-parent  the security key, Session PIN and Change passphrase return to
@@ -46,6 +49,47 @@
 #   PIN delete-parent      showDeleteConfirm's no-name exit and Cancel return to showSettings
 # Every case and pin fails against the tree before this slice (no SettingsRows, no showSettings).
 #
+# NWP-20261220-13 (docs/backlog.md §C, "Profile's Session tab gains a "This session" card of shortcuts, and every
+# Settings row gains an icon and a second line naming its current value", Task 2): each Settings row has an icon tile and
+# a second line naming its current value (SettingsValues). The CASES also compile SettingsValues.java with GatePalette,
+# StandbySheets, PopupSheet, WipeChoice, WipeOnSave and ZoneSearch ("values-*": every value function over every input its
+# source gives, a null or failed input giving no line; "tint-*": I2's palette half). The two cards are settingsCard now,
+# so settings-order and settings-foot find settingsCard(ll, "Security", ...) and settingsCard(ll, "Preferences", ...)
+# where they found sectionCard. New pins:
+#   PIN I1 icons           every row showSettings adds carries an icon kind and a value beside its label and action, in
+#                          the same guard, each row its own kind; both cards go through settingsCard, which checks the
+#                          four lists' sizes and draws each row through settingsRow; settingsIcon maps every kind to its
+#                          ic_settings_* drawable, and each drawable exists
+#   PIN I2 tints           the Security card is drawn with security = true, the Preferences card with false; settingsRow
+#                          takes the glyph and tile from SettingsValues.glyph / tile over GatePalette.active(), which are
+#                          the accent and help roles; no colour literal in settingsCard, settingsRow or SettingsValues
+#   PIN I3 sim-line        the ForeignSimLine text is read once under SettingsRows.simLine and is the second line of
+#                          "Mobile data, hotspot, location", under SettingsRows.net; no paragraph draws it
+#   PIN I4 off-thread      SE-STATUS, LIST-FIDO2 and PIN-STATUS are read only inside new Thread bodies (readTieLine,
+#                          readCredentialsLine), LIST-FIDO2 only when the securityKey rule holds and PIN-STATUS only when
+#                          the pin rule does; the line is set only in runOnUiThread, after a good answer, and only while
+#                          settingsLive; the Tie and credentials rows start with no line; the Calls line comes from the
+#                          RELAY-STATUS answer probeRelayCalls read; no "Checking" and no StatusLine.busy on the screen
+# --mutate adds M1-M5 (M5 is convicted by test-security-throwaway-rows.sh's s2, run through its --check-only).
+#
+# NWP-20261223-12 (docs/backlog.md §C, "Profile snapshot onto DIFFERENT hardware — does `#keys` survive, does the Google
+# account survive"; docs/portable-keys.md §7.7 slice 3): Passphrase, key and PIN gains "Portable app keys", the
+# per-profile switch, held off until both editions ship slice 4 (§6 question 7). The CASES also compile PortableKeys.java
+# and read docs/portable-keys.md: K1 SettingsRows.portableKeys is securityKey's rule over every session; K2 the switch
+# is held off (BOTH_EDITIONS_SHIP, canTurnOn) and off at draw (checkedAtDraw); K3 the five lines at the switch word for
+# word, and TITLE plus them are the six candidates of §6 question 9 as a set; K4 the security key is recommended, not
+# required; K5 More holds the five drafts, none of them a line at the switch. New pins:
+#   PIN portable-row       "Portable app keys" -> showPortableKeys() is added once in showPassKeyPin, only inside
+#                          if (SettingsRows.portableKeys(...)), after "Use a security key"
+#   PIN portable-switch    showPortableKeys draws one GateSwitch, setChecked(PortableKeys.checkedAtDraw()) and
+#                          setEnabled(PortableKeys.canTurnOn()), and sets no listener on it
+#   PIN portable-words     showPortableKeys is menuScreen(PortableKeys.TITLE, null), draws every atSwitch() line,
+#                          NOT_YET only under if (!PortableKeys.canTurnOn()), and MORE_LINK opening showPortableKeysMore;
+#                          that page draws every more() line; Back goes to showPassKeyPin and showPortableKeys; neither
+#                          method holds a string literal (the words are PortableKeys')
+#   PIN portable-nodaemon  neither method holds DaemonSocket, sendDaemon, roundTripLines or a new Thread
+# --mutate adds Q1-Q7. Each K check and pin fails against the tree before this slice (no PortableKeys, no row).
+#
 # What it does NOT prove: the screen on a handset (the chooser cannot be compiled off the build host). The merger opens
 # Settings on lynx in a stored, an offline and a throwaway session, dark and light.
 #
@@ -53,7 +97,8 @@
 #
 #   bash test-settings-tab-java.sh            # the cases and the pins
 #   bash test-settings-tab-java.sh --mutate   # ... plus broken copies that must each FAIL by their named check
-# SETTINGS_ROWS=<file> / PROFILE_ACTIVITY=<file> point the suite at other copies.
+# SETTINGS_ROWS=<file> / PROFILE_ACTIVITY=<file> / SETTINGS_VALUES=<file> / PORTABLE_KEYS=<file> point the suite at
+# other copies.
 set -uo pipefail
 
 MUTATE=no
@@ -67,6 +112,15 @@ root=$(cd "$here/../../.." && pwd)
 SRC="$root/core/chooser/src/com/nowhere/chooser"
 SR="${SETTINGS_ROWS:-$SRC/SettingsRows.java}"
 PA="${PROFILE_ACTIVITY:-$SRC/ProfileActivity.java}"
+SV="${SETTINGS_VALUES:-$SRC/SettingsValues.java}"
+PK="${PORTABLE_KEYS:-$SRC/PortableKeys.java}"
+# K3 reads the candidate words of §6 question 9 out of portable-keys.md.
+DOC="$root/docs/portable-keys.md"
+SECROWS="$root/core/chooser/test-security-throwaway-rows.sh"
+# PIN I1 reads these drawables (named here for ci/mutate-gate.sh): ic_settings_credentials.xml ic_settings_standby.xml
+# ic_settings_tie.xml ic_settings_vpn.xml ic_settings_configuration.xml ic_settings_time_zone.xml ic_settings_network.xml
+# ic_settings_calls.xml
+DRAW="$root/core/chooser/res/drawable"
 CASES="$root/core/chooser/tests/settings-tab/SettingsTabCases.java"
 HOST_JDK=/mnt/build/lineage/prebuilts/jdk/jdk21/linux-x86/bin
 
@@ -82,6 +136,7 @@ fi
 command -v python3 >/dev/null 2>&1 || { echo "FAIL: this suite needs python3" >&2; exit 2; }
 [ -f "$CASES" ] || { echo "FAIL: missing $CASES" >&2; exit 2; }
 [ -f "$PA" ] || { echo "FAIL: missing $PA" >&2; exit 2; }
+[ -f "$DOC" ] || { echo "FAIL: missing $DOC" >&2; exit 2; }
 
 cat > "$W/pins.py" <<'PYEOF'
 import re, sys
@@ -123,7 +178,7 @@ def norm(s): return re.sub(r'\s+', '', s)
 
 def method(code, name):
     """The body of the private method `name` (between its braces, normalised), or None."""
-    m = re.search(r'private\s+[\w.<>\[\]]+\s+' + name + r'\s*\(', code)
+    m = re.search(r'private\s+(?:static\s+)?[\w.<>\[\]]+\s+' + name + r'\s*\(', code)
     if not m: return None
     pc = match(code, m.end() - 1, '(', ')')
     if pc < 0: return None
@@ -207,10 +262,12 @@ pin('settings-rules', fl)
 fl = []
 if settings is not None:
     if not settings.startswith('tabRoot(ProfileTabs.Tab.SETTINGS);sweepGoogleMarks();'): fl.append('showSettings does not sweep first, after its tabRoot')
-    s = settings.find('sectionCard(ll,"Security",'); p = settings.find('sectionCard(ll,"Preferences",')
+    # NWP-20261220-13: the two cards are settingsCard (icon and second line); no sectionCard is left.
+    s = settings.find('settingsCard(ll,"Security",'); p = settings.find('settingsCard(ll,"Preferences",')
     # NWP-20261122-22: no headless card and no Google card after them.
     if not (0 <= s < p): fl.append('the order is not Security %d, then Preferences %d' % (s, p))
-    if settings.count('sectionCard(') != 2: fl.append('showSettings draws %d cards, want 2' % settings.count('sectionCard('))
+    if settings.count('settingsCard(') != 2: fl.append('showSettings draws %d cards, want 2' % settings.count('settingsCard('))
+    if 'sectionCard(' in settings: fl.append('showSettings still draws a sectionCard')
 else: fl.append('showSettings not found')
 pin('settings-order', fl)
 
@@ -255,7 +312,7 @@ if settings is not None:
         if guard(settings, d) != 'SettingsRows.delete(%s)' % ARGS: fl.append('Delete is under if (%s), want SettingsRows.delete(%s)' % (guard(settings, d), ARGS))
         if 'del.setTextColor(DANGER);' not in settings: fl.append('Delete is not in the danger colour')
         if 'del.setOnClickListener(v->showDeleteConfirm(name));' not in settings: fl.append('Delete does not open showDeleteConfirm(name)')
-        g = settings.find('sectionCard(ll,"Preferences",')  # NWP-20261122-22: the last card (no Google card after it)
+        g = settings.find('settingsCard(ll,"Preferences",')  # NWP-20261122-22: the last card (no Google card after it)
         if not 0 <= g < d: fl.append('Delete is not after the cards')
     if not settings.endswith('finishMenuScreen(ll);') or settings.count('finishMenuScreen(') != 1:
         fl.append('finishMenuScreen(ll) is not the last statement, or not the only one')
@@ -275,6 +332,19 @@ if not home: fl.append('showConfirm not found')
 for t in ('sectionCard(', 'showStorage()', 'showSettings()', 'showReportIssue()', 'showHelp()', '"Report an issue"',
           '"Help"', '"Storage"', '"Your data"'):
     if norm(t) in home: fl.append('showConfirm holds %s' % t)
+# NWP-20261220-12 (Chester, 2026-11-27): the "This session" card adds shortcuts deliberately. showConfirm and its
+# session* helpers open exactly showYourData (the save row), showAddCredits (the claim notice), showData,
+# showGoogleAccounts, showNetPrefs, showStandbyWipe and the Privacy level sheet (addPrivacyLevelCard's
+# showPresetPicker), and nothing else -- never Report an issue or Help.
+sess = [method(code, n) or '' for n in sorted(set(re.findall(r'private\s+[\w.<>\[\]]+\s+(session[A-Z]\w*)\s*\(', code)))]
+priv = method(code, 'addPrivacyLevelCard') or ''
+if len(sess) < 8: fl.append('control: %d session* helpers found' % len(sess))
+opens = set(re.findall(r'(show[A-Z]\w*)\(', home + ''.join(sess) + priv))
+want = {'showYourData', 'showAddCredits', 'showData', 'showGoogleAccounts', 'showNetPrefs', 'showStandbyWipe',
+        'showPresetPicker'}
+if opens != want: fl.append('the Session tab opens %s, want %s' % (sorted(opens), sorted(want)))
+for t in ('showReportIssue(', 'showHelp(', 'sectionCard('):
+    if any(norm(t) in b for b in sess): fl.append('a session* helper holds %s' % t)
 pin('home-no-menu', fl)
 
 # pages
@@ -328,6 +398,238 @@ pin('net-parent', fl)
 parent('delete-parent', 'showDeleteConfirm', ['if(name==null){showSettings();return;}', 'cancel.setOnClickListener(v->showSettings());'],
        ('showConfirm()', 'showSecurity()', 'showPreferences()'))
 
+# ---- NWP-20261220-13 ----
+svpath = sys.argv[2]; drawdir = sys.argv[3]
+try: sv = strip(open(svpath, encoding='utf-8').read())
+except OSError: sv = None
+card = method(code, 'settingsCard'); srow = method(code, 'settingsRow'); sline = method(code, 'settingsLine')
+sicon = method(code, 'settingsIcon'); live = method(code, 'settingsLive')
+tie = method(code, 'readTieLine'); cred = method(code, 'readCredentialsLine')
+ROWS = (('Passphrase, key and PIN', 'ICON_CREDENTIALS'), ('Standby and auto-wipe', 'ICON_STANDBY'),
+        ('Tie to this phone', 'ICON_TIE'), ('Always-on VPN', 'ICON_VPN'), ('Configuration', 'ICON_CONFIGURATION'),
+        ('Time zone', 'ICON_TIME_ZONE'), ('Mobile data, hotspot, location', 'ICON_NETWORK'), ('Calls', 'ICON_CALLS'))
+
+def span_of(nb, i):
+    g = [s for s in ifs(nb) if s[1] <= i <= s[2]]
+    return min(g, key=lambda s: s[2] - s[1]) if g else None
+
+# I1 icons
+fl = []
+if settings is None: fl.append('showSettings not found')
+else:
+    n = settings.count('labels.add(')
+    for t in ('actions.add(', 'icons.add(', 'values.add('):
+        if settings.count(t) != n: fl.append('showSettings adds %d labels but %d %s' % (n, settings.count(t), t))
+    if settings.count('icons.add(SettingsValues.ICON_') != n: fl.append('an icons.add in showSettings is not a SettingsValues.ICON_ kind')
+    for label, kind in ROWS:
+        i = settings.find(norm('labels.add("%s");' % label))
+        if i < 0: fl.append('no row %s' % label); continue
+        sp = span_of(settings, i)
+        blk = settings[sp[1]:sp[2] + 1] if sp else ''
+        if blk.count('icons.add(SettingsValues.%s);' % kind) != 1: fl.append('the row %s does not add its icon %s in its own guard' % (label, kind))
+        if blk.count('values.add(') != 1: fl.append('the row %s does not add one value in its own guard' % label)
+    for h, sec in (('Security', 'true'), ('Preferences', 'false')):
+        if settings.count('settingsCard(ll,"%s",labels,actions,icons,values,%s)' % (h, sec)) != 1 and \
+           not re.search(r'settingsCard\(ll,"%s",labels,actions,icons,values,(true|false)\)' % h, settings):
+            fl.append('the %s card is not settingsCard(ll, "%s", labels, actions, icons, values, ..)' % (h, h))
+    if 'cardRow(' in settings: fl.append('showSettings draws a cardRow')
+if card is None: fl.append('settingsCard not found')
+else:
+    if 'if(actions.size()!=n||icons.size()!=n||values.size()!=n){thrownewIllegalStateException(' not in card:
+        fl.append('settingsCard does not refuse lists of different sizes')
+    if card.count('settingsRow(labels.get(i),actions.get(i),icons.get(i),values.get(i),security,lines[i])') != 1:
+        fl.append('settingsCard does not draw each row through settingsRow(labels.get(i), actions.get(i), icons.get(i), values.get(i), security, lines[i])')
+    if 'cardRow(' in card: fl.append('settingsCard draws a cardRow')
+if srow is None: fl.append('settingsRow not found')
+else:
+    for t in ('iv.setImageResource(settingsIcon(icon));', 'row.addView(iv,ilp);', 'l.setText(label);', 'settingsLine(line,value);',
+              'row.setOnClickListener(v->onClick.run());', 'iv.setImportantForAccessibility(android.view.View.IMPORTANT_FOR_ACCESSIBILITY_NO);'):
+        if t not in srow: fl.append('settingsRow lacks %s' % t)
+if sline is None or 'line.setVisibility(value==null?android.view.View.GONE:android.view.View.VISIBLE);' not in sline:
+    fl.append('settingsLine does not hide a null line')
+if sicon is None: fl.append('settingsIcon not found')
+else:
+    import os
+    for label, kind in ROWS:
+        d = 'ic_settings_' + kind[5:].lower()
+        if 'caseSettingsValues.%s:returnR.drawable.%s;' % (kind, d) not in sicon: fl.append('settingsIcon does not map %s to %s' % (kind, d))
+        if not os.path.isfile(os.path.join(drawdir, d + '.xml')): fl.append('no drawable %s.xml' % d)
+if sv is None: fl.append('SettingsValues.java not found')
+else:
+    for label, kind in ROWS:
+        if not re.search(r'static final int %s = \d+;' % kind, sv): fl.append('SettingsValues has no %s' % kind)
+pin('I1 icons', fl)
+
+# I2 tints
+fl = []
+if settings is not None:
+    if 'settingsCard(ll,"Security",labels,actions,icons,values,true)' not in settings: fl.append('the Security card is not drawn with the Security tint (true)')
+    if 'settingsCard(ll,"Preferences",labels,actions,icons,values,false)' not in settings: fl.append('the Preferences card is not drawn with the Preferences tint (false)')
+if srow is not None:
+    for t in ('finalGatePalettep=GatePalette.active();', 'iv.setColorFilter(SettingsValues.glyph(p,security));',
+              'tbg.setColor(SettingsValues.tile(p,security));'):
+        if t not in srow: fl.append('settingsRow lacks %s' % t)
+for nm, b in (('settingsCard', card), ('settingsRow', srow)):
+    if b is not None and re.search(r'0x[0-9A-Fa-f]{6,8}|Color\.(rgb|argb|parseColor|[A-Z]{3,})|#[0-9A-Fa-f]{6}', b):
+        fl.append('%s holds a colour literal' % nm)
+if sv is not None:
+    if re.search(r'0x[0-9A-Fa-f]{6,8}|#[0-9A-Fa-f]{6}', sv): fl.append('SettingsValues holds a colour literal')
+    g = re.search(r'static int glyph\(GatePalette p, boolean security\) \{\s*return security \? p\.accent : p\.help;\s*\}', sv)
+    if not g: fl.append('SettingsValues.glyph is not security ? p.accent : p.help')
+    if not re.search(r'return GatePalette\.withAlpha\(glyph\(p, security\), TILE_ALPHA\);', sv): fl.append('SettingsValues.tile is not withAlpha(glyph, TILE_ALPHA)')
+pin('I2 tints', fl)
+
+# I3 sim-line
+fl = []
+if settings is not None:
+    decl = 'StringsimLine=SettingsRows.simLine(st,offline,hasName)?ForeignSimLine.line(SimCaseReceiver.stored()):null;'
+    if settings.count(decl) != 1: fl.append('showSettings does not read the SIM line once under SettingsRows.simLine')
+    if settings.count('ForeignSimLine.line(') != 1: fl.append('showSettings reads ForeignSimLine.line %d times, want 1' % settings.count('ForeignSimLine.line('))
+    i = settings.find('values.add(SettingsValues.network(simLine));')
+    if i < 0 or settings.count('values.add(SettingsValues.network(simLine));') != 1: fl.append('the SIM line is not the network row\'s value once')
+    else:
+        g = guard(settings, i)
+        if not (g or '').startswith('SettingsRows.net('): fl.append('the network row\'s value is under if (%s), want SettingsRows.net' % g)
+        if not 0 <= settings.find(decl) < i < settings.find('settingsCard(ll,"Preferences",'): fl.append('the SIM line is not read before the network row, in the Preferences card')
+    uses = [m.start() for m in re.finditer(r'(?<!\.)simLine(?![\w(])', settings)]
+    if len(uses) != 2: fl.append('simLine is used %d times in showSettings, want 2 (its read and the network value)' % len(uses))
+    if re.search(r'setText\(simLine\)', settings): fl.append('a paragraph still draws the SIM line')
+pin('I3 sim-line', fl)
+
+# I4 off-thread
+def thread_spans(nb):
+    out = []
+    for m in re.finditer(r'newThread\(', nb):
+        e = match(nb, m.end() - 1, '(', ')')
+        if e > 0: out.append((m.start(), e))
+    return out
+fl = []
+ncode = norm(code)
+tsp = thread_spans(ncode)
+for frame in ('"SE-STATUS\\n"', '"LIST-FIDO2\\n"', '"PIN-STATUS\\n"', '"RELAY-STATUS\\n"'):
+    for m in re.finditer(re.escape(frame), ncode):
+        if not any(o < m.start() < e for o, e in tsp): fl.append('a %s read at %d is not inside a new Thread body' % (frame, m.start()))
+for nm, b in (('showSettings', settings), ('settingsCard', card), ('settingsRow', srow), ('settingsLine', sline)):
+    if b is None: continue
+    for t in ('"SE-STATUS', '"LIST-FIDO2', '"PIN-STATUS', '"RELAY-STATUS', 'sendDaemon', 'roundTripLines', 'StatusLine.busy', 'Checking'):
+        if t in b: fl.append('%s holds %s' % (nm, t))
+if sv is not None and ('Checking' in sv or 'StatusLine' in sv or '\u2026' in sv or '…' in sv): fl.append('SettingsValues holds a busy word')
+if tie is None: fl.append('readTieLine not found')
+else:
+    want = 'newThread(()->{finalStringv=SettingsValues.tie(sendDaemon("SE-STATUS\\n"));if(v==null)return;runOnUiThread(()->{if(settingsLive(gen,line))settingsLine(line,v);});},"settings-tie").start();'
+    if tie != want: fl.append('readTieLine is not <%s>' % want)
+if cred is None: fl.append('readCredentialsLine not found')
+else:
+    for t in ('if(key){finaljava.util.List<String[]>keys=Fido2KeyList.parse(sendDaemonMulti("LIST-FIDO2\\n"));',
+              'if(pin)n=SettingsValues.pinFactor(sendDaemon("PIN-STATUS\\n").trim());',
+              'finalStringv=SettingsValues.credentials(k,n);if(v==null)return;runOnUiThread(()->{if(settingsLive(gen,line))settingsLine(line,v);});'):
+        if t not in cred: fl.append('readCredentialsLine lacks %s' % t)
+    if not cred.startswith('newThread(()->{intk=SettingsValues.FACTOR_EXCLUDED,n=SettingsValues.FACTOR_EXCLUDED;'): fl.append('readCredentialsLine does not start a thread with both factors excluded')
+    if cred.count('settingsLine(') != 1: fl.append('readCredentialsLine sets a line other than in its callback')
+if live is None or live != 'returngen==settingsGen&&line.isAttachedToWindow()&&shownTab==ProfileTabs.Tab.SETTINGS&&!loggingOff&&!isFinishing()&&!isDestroyed();':
+    fl.append('settingsLive does not drop a late answer for another draw, screen or session')
+if settings is not None:
+    for t in ('finalintgen=++settingsGen;',
+              'if(credAt>=0)readCredentialsLine(gen,lines[credAt],SettingsRows.securityKey(st,offline,hasName),SettingsRows.pin(st,offline,hasName));',
+              'if(tieAt>=0)readTieLine(gen,lines[tieAt]);'):
+        if settings.count(t) != 1: fl.append('showSettings does not hold %s once' % t)
+    for label, at in (('Passphrase, key and PIN', 'credAt'), ('Tie to this phone', 'tieAt')):
+        i = settings.find(norm('labels.add("%s");' % label)); sp = span_of(settings, i)
+        blk = settings[sp[1]:sp[2] + 1] if sp else ''
+        if '%s=icons.size();' % at not in blk or 'values.add(null);' not in blk: fl.append('the row %s does not start with no line' % label)
+    # NWP-20261205-19: since NWP-20261204-31 the row is drawn before the answer, so its one value (PIN I1) is the count
+    # only when RelayCalls.shows that answer, else none.
+    if settings.count('values.add(RelayCalls.shows(relayRows)?SettingsValues.calls(relayOn(relayRows)):null);') != 1:
+        fl.append('the Calls line is not counted from the RELAY-STATUS answer, when RelayCalls.shows(relayRows), else none')
+    if settings.count('settingsLine(') != 0: fl.append('showSettings sets a second line itself')
+pin('I4 off-thread', fl)
+
+# ---- NWP-20261223-12: Portable app keys ----
+pks = method(code, 'showPortableKeys'); pkm = method(code, 'showPortableKeysMore')
+
+# portable-row
+fl = []
+if pkp is None: fl.append('showPassKeyPin not found')
+else:
+    t = norm('labels.add("Portable app keys");actions.add(()->showPortableKeys());')
+    i = pkp.find(t)
+    if i < 0 or pkp.count(t) != 1: fl.append('the row Portable app keys -> showPortableKeys is not added once')
+    else:
+        g = guard(pkp, i)
+        if g != 'SettingsRows.portableKeys(%s)' % ARGS: fl.append('the row Portable app keys is under if (%s), want SettingsRows.portableKeys(%s)' % (g, ARGS))
+        k = pkp.find('labels.add("Useasecuritykey");')
+        if not 0 <= k < i: fl.append('the row Portable app keys is not after Use a security key')
+    if pkp.count('showPortableKeys(') != 1: fl.append('showPassKeyPin opens showPortableKeys %d times, want 1' % pkp.count('showPortableKeys('))
+pin('portable-row', fl)
+
+# portable-switch
+fl = []
+if pks is None: fl.append('showPortableKeys not found')
+else:
+    m = re.search(r'finalandroid\.widget\.Switch(\w+)=GateSwitch\.style\(newandroid\.widget\.Switch\(this\),GatePalette\.active\(\)\);', pks)
+    if not m or pks.count('Switch(this)') != 1: fl.append('showPortableKeys does not draw one GateSwitch-styled Switch')
+    else:
+        v = m.group(1)
+        for t in ('%s.setChecked(PortableKeys.checkedAtDraw());' % v, '%s.setEnabled(PortableKeys.canTurnOn());' % v):
+            if pks.count(t) != 1: fl.append('showPortableKeys does not hold %s once' % t)
+        for t in ('.setChecked(', '.setEnabled('):
+            if pks.count(t) != 1: fl.append('showPortableKeys calls %s %d times, want 1' % (t, pks.count(t)))
+        if ('%s.setOnClickListener(' % v) in pks or ('%s.setOnTouchListener(' % v) in pks: fl.append('the switch has a click or touch listener')
+    for nm, b in (('showPortableKeys', pks), ('showPortableKeysMore', pkm)):
+        if b is not None and 'setOnCheckedChangeListener(' in b: fl.append('%s sets an OnCheckedChangeListener' % nm)
+pin('portable-switch', fl)
+
+# portable-words
+def loop_over(b, call):
+    """The body of `for (String x : <call>) {...}` in b, and x; or (None, None)."""
+    m = re.search(r'for\(String(\w+):' + re.escape(call) + r'\)\{', b)
+    if not m: return None, None
+    e = match(b, m.end() - 1, '{', '}')
+    return (None, None) if e < 0 else (b[m.end():e], m.group(1))
+fl = []
+if pks is None: fl.append('showPortableKeys not found')
+else:
+    if not pks.startswith('LinearLayoutll=menuScreen(PortableKeys.TITLE,null);'): fl.append('showPortableKeys is not menuScreen(PortableKeys.TITLE, null)')
+    if not pks.endswith('finishMenuScreen(ll,this::showPassKeyPin);') or pks.count('finishMenuScreen(') != 1:
+        fl.append('showPortableKeys does not end with finishMenuScreen(ll, this::showPassKeyPin)')
+    if pks.count('lab.setText(PortableKeys.TITLE);') != 1: fl.append('the switch row is not labelled PortableKeys.TITLE')
+    body, v = loop_over(pks, 'PortableKeys.atSwitch()')
+    if body is None or pks.count('PortableKeys.atSwitch()') != 1: fl.append('showPortableKeys does not loop once over PortableKeys.atSwitch()')
+    elif not re.search(r'(\w+)\.setText\(%s\);' % v, body) or 'll.addView(' not in body: fl.append('the atSwitch() loop does not draw each line on the screen')
+    i = pks.find('.setText(PortableKeys.NOT_YET);')
+    if i < 0 or pks.count('PortableKeys.NOT_YET') != 1: fl.append('NOT_YET is not drawn once')
+    else:
+        sp = span_of(pks, i)
+        if not sp or sp[0] != '!PortableKeys.canTurnOn()': fl.append('NOT_YET is under if (%s), want !PortableKeys.canTurnOn()' % (sp[0] if sp else 'nothing'))
+        else:
+            blk = pks[sp[1]:sp[2] + 1]
+            if 'setTextColor(MUTED);' not in blk or 'setTextSize(TypedValue.COMPLEX_UNIT_SP,13);' not in blk or 'll.addView(' not in blk:
+                fl.append('NOT_YET is not a muted 13 sp line on the screen')
+    m = re.search(r'(\w+)\.setText\(PortableKeys\.MORE_LINK\);', pks)
+    if not m: fl.append('MORE_LINK is not drawn')
+    elif pks.count('%s.setOnClickListener(v->showPortableKeysMore());' % m.group(1)) != 1: fl.append('MORE_LINK does not open showPortableKeysMore')
+    elif span_of(pks, m.start()): fl.append('MORE_LINK is drawn under a condition')
+    if '"' in pks: fl.append('showPortableKeys holds a string literal (the words are PortableKeys\')')
+if pkm is None: fl.append('showPortableKeysMore not found')
+else:
+    if not pkm.startswith('LinearLayoutll=menuScreen(PortableKeys.TITLE,null);'): fl.append('showPortableKeysMore is not menuScreen(PortableKeys.TITLE, null)')
+    if not pkm.endswith('finishMenuScreen(ll,this::showPortableKeys);') or pkm.count('finishMenuScreen(') != 1:
+        fl.append('showPortableKeysMore does not end with finishMenuScreen(ll, this::showPortableKeys)')
+    body, v = loop_over(pkm, 'PortableKeys.more()')
+    if body is None: fl.append('showPortableKeysMore does not loop over PortableKeys.more()')
+    elif not re.search(r'(\w+)\.setText\(%s\);' % v, body) or 'll.addView(' not in body: fl.append('the more() loop does not draw each line on the screen')
+    if '"' in pkm: fl.append('showPortableKeysMore holds a string literal')
+if code.count('showPortableKeysMore(') != 2: fl.append('showPortableKeysMore( appears %d times in ProfileActivity, want 2 (its declaration and More)' % code.count('showPortableKeysMore('))
+pin('portable-words', fl)
+
+# portable-nodaemon
+fl = []
+for nm, b in (('showPortableKeys', pks), ('showPortableKeysMore', pkm)):
+    if b is None: fl.append('%s not found' % nm); continue
+    for t in ('DaemonSocket', 'sendDaemon', 'roundTripLines', 'newThread(', 'Executor', '.execute('):
+        if t in b: fl.append('%s holds %s' % (nm, t))
+pin('portable-nodaemon', fl)
+
 bad = 0
 for k in res:
     if res[k]:
@@ -337,17 +639,25 @@ for k in res:
 sys.exit(bad)
 PYEOF
 
-# suite <SettingsRows.java> <ProfileActivity.java> -> 0 pass, 1 a case or pin failed (only this may convict a mutant),
+# suite <SettingsRows.java> <ProfileActivity.java> [SettingsValues.java] [PortableKeys.java] -> 0 pass, 1 a case or pin failed (only this may convict a mutant),
 # 3 the cases did not compile or a check did not run. A cases compile failure does not stop the pins.
 suite() {
-  local sr="$1" pa="$2" d c p
+  local sr="$1" pa="$2" sv="${3:-$SV}" pk="${4:-$PK}" d c p f
   d=$(mktemp -d -p "$W") || return 3
   mkdir -p "$d/src/com/nowhere/chooser" "$d/out"
-  if [ -f "$sr" ]; then
+  if [ ! -f "$sv" ]; then
+    echo "--- FAIL: CASE SettingsValues.java does not exist: $sv"; c=1
+  elif [ -f "$sr" ]; then
     cp "$sr" "$d/src/com/nowhere/chooser/SettingsRows.java"
+    cp "$sv" "$d/src/com/nowhere/chooser/SettingsValues.java"
+    for f in GatePalette.java StandbySheets.java PopupSheet.java WipeChoice.java WipeOnSave.java ZoneSearch.java; do
+      cp "$SRC/$f" "$d/src/com/nowhere/chooser/$f" || { rm -rf "$d"; return 3; }
+    done
+    # NWP-20261223-12: a tree without PortableKeys still compiles the cases; each K check then fails by name.
+    if [ -f "$pk" ]; then cp "$pk" "$d/src/com/nowhere/chooser/PortableKeys.java"; else echo "--- FAIL: CASE PortableKeys.java does not exist: $pk"; fi
     cp "$CASES" "$d/src/com/nowhere/chooser/SettingsTabCases.java"
     if "$JAVAC" -J-Djava.io.tmpdir="$W" -encoding UTF-8 -nowarn -d "$d/out" "$d"/src/com/nowhere/chooser/*.java 2>&1; then
-      "$JAVA" -Djava.io.tmpdir="$W" -Dfile.encoding=UTF-8 -cp "$d/out" com.nowhere.chooser.SettingsTabCases; c=$?
+      "$JAVA" -Djava.io.tmpdir="$W" -Dfile.encoding=UTF-8 -cp "$d/out" com.nowhere.chooser.SettingsTabCases "$DOC"; c=$?
       [ "$c" -le 1 ] || c=3
     else
       echo "--- FAIL: COMPILE the cases did not compile"; c=3
@@ -355,9 +665,10 @@ suite() {
   else
     echo "--- FAIL: CASE SettingsRows.java does not exist: $sr"; c=1
   fi
-  python3 -I "$W/pins.py" "$pa"; p=$?
+  python3 -I "$W/pins.py" "$pa" "$sv" "$DRAW"; p=$?
   [ "$p" -le 1 ] || p=3
   rm -rf "$d"
+  [ -f "$pk" ] || [ "$c" -ne 0 ] || c=1
   if [ "$c" -eq 3 ] || [ "$p" -eq 3 ]; then return 3; fi
   [ "$c" -eq 0 ] && [ "$p" -eq 0 ] && return 0
   return 1
@@ -371,18 +682,19 @@ if [ "$rc" -ne 0 ]; then echo "FAILED (rc=$rc)"; exit 1; fi
 
 command -v perl >/dev/null 2>&1 || { echo "FAIL: --mutate needs perl, and there is none -- refusing to report" >&2; exit 1; }
 echo "== mutations (each must be CONVICTED by its named check; one that does not apply or compile is a failure)"
-# mut <label> <sr|pa> <convicting check, or - for the control that must survive> <perl-expr>
+# mut <label> <sr|pa|pk> <convicting check, or - for the control that must survive> <perl-expr>
 mut() {
-  local label="$1" which="$2" want="$3" expr="$4" d orig m o rc s="$SR" p="$PA"
+  local label="$1" which="$2" want="$3" expr="$4" d orig m o rc s="$SR" p="$PA" k="$PK"
   d=$(mktemp -d -p "$W") || return 1
   case "$which" in
     sr) orig="$SR"; m="$d/SettingsRows.java"; s="$m" ;;
     pa) orig="$PA"; m="$d/ProfileActivity.java"; p="$m" ;;
+    pk) orig="$PK"; m="$d/PortableKeys.java"; k="$m" ;;
     *) echo "  ERROR     $label -- unknown kind $which"; rm -rf "$d"; return 1 ;;
   esac
   if ! perl -0pe "$expr" "$orig" > "$m"; then echo "  ERROR     $label -- perl failed on the mutation"; rm -rf "$d"; return 1; fi
   if cmp -s "$orig" "$m"; then echo "  INERT     $label -- the mutation changed nothing"; rm -rf "$d"; return 1; fi
-  o=$(suite "$s" "$p" 2>&1); rc=$?
+  o=$(suite "$s" "$p" "$SV" "$k" 2>&1); rc=$?
   rm -rf "$d"
   if [ "$want" = - ]; then
     [ "$rc" -eq 0 ] && { echo "  survived  $label (control)"; return 0; }
@@ -410,8 +722,11 @@ mut "X6 delete true when offline" sr "CASE delete-offline" \
   's/return hasName && !local\(sessionType\);/return hasName && (!local(sessionType) || offline);/' || fails=$((fails+1))
 mut "X7 calls true offline (NWP-20261217-11)" sr "CASE calls-stored-offline" \
   's/return "STORED"\.equals\(sessionType\) && !offline && hasName;/return "STORED".equals(sessionType) \&\& hasName;/' || fails=$((fails+1))
+# P10: NWP-20261205-19 re-aimed it at the NWP-20261204-31 shape (the row under SettingsRows.calls alone).
 mut "P10 the Calls row outside SettingsRows.calls (NWP-20261217-11)" pa "PIN settings-rules" \
-  's/(final int relayGenNow = \+\+relayGen;\n\s*)if \(SettingsRows\.calls\(st, offline, hasName\)\) \{\n(\s*)(if \(RelayCalls\.shows\(relayRows\)\) \{[^\n]*\n)(\s*else probeRelayCalls\(relayGenNow\);\n)\s*\}\n/${1}${3}${2}if (SettingsRows.calls(st, offline, hasName)) probeRelayCalls(relayGenNow);\n/' || fails=$((fails+1))
+  's/if \(SettingsRows\.calls\(st, offline, hasName\)\) \{(\n\s*labels\.add\("Calls"\);)/{ boolean callsAsked = SettingsRows.calls(st, offline, hasName);$1/' || fails=$((fails+1))
+mut "P10b the Calls line counted before RELAY-STATUS answers (NWP-20261205-19)" pa "PIN I4 off-thread" \
+  's/values\.add\(RelayCalls\.shows\(relayRows\) \? /values.add(true ? /' || fails=$((fails+1))
 mut "P1 showPreferences draws its old screen again" pa "PIN preferences-delegate" \
   's/(private void showPreferences\(\) \{\n)        showSettings\(\);/$1        LinearLayout ll = menuScreen("Preferences", "how this profile behaves");\n        sectionCard(ll, null, new String[]{"Time zone"}, new Runnable[]{() -> showTimezonePicker()}, false);\n        finishMenuScreen(ll);/' \
   || fails=$((fails+1))
@@ -436,6 +751,49 @@ mut "P8 a third card on Settings" pa "PIN settings-order" \
 mut "P9 the menu card back on the Session tab" pa "PIN home-no-menu" \
   's/(\n        \/\/ NWP-20261213-02: no Done link\.)/\n        sectionCard(ll, null, new String[]{"Storage", "Settings", "Your data", "Report an issue", "Help"}, new Runnable[]{() -> showStorage(), () -> showSettings(), () -> showYourData(), () -> showReportIssue(), () -> showHelp()}, false, ProfileHomeFit.CARD_GAP);$1/' \
   || fails=$((fails+1))
+mut "P12 a This session shortcut opens Help" pa "PIN home-no-menu" \
+  's/(head\.setText\(SessionTab\.CARD_TITLE\);)/$1\n        head.setOnClickListener(v -> showHelp());/' \
+  || fails=$((fails+1))
+mut "P13 the Storage shortcut opens Settings" pa "PIN home-no-menu" \
+  's/SessionTab\.STORAGE_TITLE, "", \(\) -> showData\(\)\)/SessionTab.STORAGE_TITLE, "", () -> showSettings())/' \
+  || fails=$((fails+1))
+# NWP-20261220-13: the icons and second lines.
+mut "M1 a row without its icon" pa "PIN I1 icons" \
+  's/ icons\.add\(SettingsValues\.ICON_VPN\);//' || fails=$((fails+1))
+mut "M2 the Security tint on the Preferences card" pa "PIN I2 tints" \
+  's/settingsCard\(ll, "Preferences", labels, actions, icons, values, false\);/settingsCard(ll, "Preferences", labels, actions, icons, values, true);/' || fails=$((fails+1))
+mut "M3 the SIM paragraph kept as well" pa "PIN I3 sim-line" \
+  's/(settingsCard\(ll, "Preferences", labels, actions, icons, values, false\);\n)/$1        if (simLine != null) {\n            TextView note = new TextView(this);\n            note.setText(simLine);\n            ll.addView(note);\n        }\n/' || fails=$((fails+1))
+mut "M4 a Checking line before the SE-STATUS answer" pa "PIN I4 off-thread" \
+  's/(tieAt = icons\.size\(\); icons\.add\(SettingsValues\.ICON_TIE\); )values\.add\(null\);/${1}values.add("Checking…");/' || fails=$((fails+1))
+# M5 a guard changed: convicted by test-security-throwaway-rows.sh's s2, read through its --check-only.
+mut_s2() {
+  local d m o rc
+  d=$(mktemp -d -p "$W") || return 1; m="$d/ProfileActivity.java"
+  perl -0pe 's/if \(SettingsRows\.standby\(st, offline, hasName\)\) \{ labels\.add\("Standby and auto-wipe"\);/if (SettingsRows.vpn(st, offline, hasName)) { labels.add("Standby and auto-wipe");/' "$PA" > "$m" \
+    || { echo "  ERROR     M5 -- perl failed on the mutation"; rm -rf "$d"; return 1; }
+  if cmp -s "$PA" "$m"; then echo "  INERT     M5 a guard changed -- the mutation changed nothing"; rm -rf "$d"; return 1; fi
+  o=$(bash "$SECROWS" --check-only "$m" "$SR" 2>&1); rc=$?
+  rm -rf "$d"
+  if [ "$rc" -eq 1 ] && [[ "$o" == *"FAIL s2:"* ]]; then echo "  convicted M5 a guard changed (by s2)"; return 0; fi
+  echo "  SURVIVED  M5 a guard changed -- rc=$rc, not by s2:"; printf '%s\n' "$o"; return 1
+}
+mut_s2 || fails=$((fails+1))
+# NWP-20261223-12: Portable app keys.
+mut "Q1 the switch can be turned on before both editions ship" pk "CASE K2-held-off" \
+  's/static final boolean BOTH_EDITIONS_SHIP = false;/static final boolean BOTH_EDITIONS_SHIP = true;/' || fails=$((fails+1))
+mut "Q2 the switch drawn on" pk "CASE K2-off-at-draw" \
+  's/(static boolean checkedAtDraw\(\) \{\n\s*return )false;/${1}true;/' || fails=$((fails+1))
+mut "Q3 a risk line dropped from the switch" pk "CASE K3-at-switch" \
+  's/return new String\[\]\{WHAT, RISK_PASSPHRASE, RISK_SOFTWARE, HARDWARE_APPS, RECOMMEND\};/return new String[]{WHAT, RISK_PASSPHRASE, HARDWARE_APPS, RECOMMEND};/' || fails=$((fails+1))
+mut "Q4 the security key required" pk "CASE K4-recommend-not-required" \
+  's/"We recommend a security key\. You can turn this on without one\."/"We recommend a security key. You need one to turn this on."/' || fails=$((fails+1))
+mut "Q5 the switch enabled" pa "PIN portable-switch" \
+  's/sw\.setEnabled\(PortableKeys\.canTurnOn\(\)\);/sw.setEnabled(true);/' || fails=$((fails+1))
+mut "Q6 the row without its guard" pa "PIN portable-row" \
+  's/if \(SettingsRows\.portableKeys\(st, offline, hasName\)\) \{ labels\.add\("Portable app keys"\);/{ labels.add("Portable app keys");/' || fails=$((fails+1))
+mut "Q7 the page asks the daemon" pa "PIN portable-nodaemon" \
+  's/(private void showPortableKeys\(\) \{\n)/$1        DaemonSocket.roundTripLines("PORTABLE-KEYS\\n", DaemonReadCap.LONG_MS);\n/' || fails=$((fails+1))
 mut "C1 a comment-only edit (control)" pa - \
   's/(private void showSettings\(\) \{\n)/$1        \/\/ a comment that changes nothing; showSecurity(); "Delete this profile"\n/' || fails=$((fails+1))
 if [ "$fails" -ne 0 ]; then echo "FAILED: $fails mutant(s) not convicted"; exit 1; fi

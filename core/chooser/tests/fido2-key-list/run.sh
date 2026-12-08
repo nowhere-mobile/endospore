@@ -66,10 +66,19 @@ ui=$(awk 'index($0, "runOnUiThread(() -> {") {f=1} f{print} f{t=$0; gsub(/^[ \t]
 if [ "$nui" != 1 ] || [ -z "$ui" ]; then
   echo "--- FAIL: pin: confirmRemoveKey holds $nui runOnUiThread block(s), want 1 -- this pin is stale"; rc=1
 else
+  # NWP-20261225-17: the reply block hands every reply to removeKeyNotice(r), which shows Fido2KeyList.removeText(r) in
+  # a sheet by outcome (docs/product-decisions.md 2026-12-03; its kinds are pinned by test-notice-sheets-java.sh).
   case "$ui" in
-    *"Fido2KeyList.removeText(r)"*) echo "--- PASS: pin: confirmRemoveKey's reply block shows Fido2KeyList.removeText(r)" ;;
-    *) echo "--- FAIL: pin: confirmRemoveKey's reply block does not show Fido2KeyList.removeText(r)"; rc=1 ;;
+    *"removeKeyNotice(r);"*) echo "--- PASS: pin: confirmRemoveKey's reply block calls removeKeyNotice(r)" ;;
+    *) echo "--- FAIL: pin: confirmRemoveKey's reply block does not call removeKeyNotice(r)"; rc=1 ;;
   esac
+  nbody=$(awk 'index($0, "private void removeKeyNotice(String r) {") {f=1} f{print} f&&/^    }$/{exit}' "$D/pa.java")
+  nn=$(grep -o -F 'Fido2KeyList.removeText(r)' <<< "$nbody" | wc -l)
+  if [ "$nn" -eq 3 ]; then
+    echo "--- PASS: pin: removeKeyNotice shows Fido2KeyList.removeText(r) in each of its 3 sheets"
+  else
+    echo "--- FAIL: pin: removeKeyNotice shows Fido2KeyList.removeText(r) $nn time(s), want 3"; rc=1
+  fi
   case "$ui" in
     *"loadEnrolledKeys(keyList, enroll);"*) echo "--- PASS: pin: confirmRemoveKey's reply block calls loadEnrolledKeys(keyList, enroll)" ;;
     *) echo "--- FAIL: pin: confirmRemoveKey's reply block does not call loadEnrolledKeys(keyList, enroll)"; rc=1 ;;

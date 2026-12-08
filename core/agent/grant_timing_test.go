@@ -13,7 +13,11 @@ import (
 
 const goodGrantTiming = "v=1 bundles=2 keystore_ms=118000 perms_ms=3100 total_ms=122550\n"
 
-var grantTimingKeys = []string{"grant_bundles", "grant_keystore_ms", "grant_perms_ms", "grant_total_ms", "grant_timing"}
+var grantTimingKeys = []string{"grant_bundles", "grant_keystore_ms", "grant_perms_ms", "grant_total_ms", "grant_timing",
+	"grant_keystore_procs", "grant_perms_procs", "grant_total_procs"}
+
+// NWP-20261224-10: the line with the three procs fields.
+const goodGrantTimingProcs = "v=1 bundles=2 keystore_ms=118000 perms_ms=3100 total_ms=122550 keystore_procs=412 perms_procs=135 total_procs=901\n"
 
 func plantGrantTiming(t *testing.T, dir, body string) string {
 	t.Helper()
@@ -44,6 +48,41 @@ func TestGrantTimingWellFormed(t *testing.T) {
 	}
 }
 
+// NWP-20261224-10: the procs group gives its three keys; the line without it (TestGrantTimingWellFormed) gives none.
+func TestGrantTimingProcs(t *testing.T) {
+	for _, body := range []string{goodGrantTimingProcs, strings.TrimSuffix(goodGrantTimingProcs, "\n")} {
+		got := grantTimingStatus(plantGrantTiming(t, t.TempDir(), body))
+		want := map[string]string{
+			"grant_bundles": "2", "grant_keystore_ms": "118000", "grant_perms_ms": "3100", "grant_total_ms": "122550",
+			"grant_keystore_procs": "412", "grant_perms_procs": "135", "grant_total_procs": "901",
+		}
+		if len(got) != len(want) {
+			t.Errorf("%q: %d keys %v, want %v", body, len(got), got, want)
+		}
+		for k, v := range want {
+			if got[k] != v {
+				t.Errorf("%q: %s = %q, want %q", body, k, got[k], v)
+			}
+		}
+	}
+	got := grantTimingStatus(plantGrantTiming(t, t.TempDir(), goodGrantTiming))
+	for _, k := range []string{"grant_keystore_procs", "grant_perms_procs", "grant_total_procs"} {
+		if v, ok := got[k]; ok {
+			t.Errorf("the line without the group gives %s=%q, want no procs key", k, v)
+		}
+	}
+	// The widest line fits the reader's bound.
+	n := "999999999999"
+	wide := "v=1 bundles=999999999 keystore_ms=" + n + " perms_ms=" + n + " total_ms=" + n +
+		" keystore_procs=" + n + " perms_procs=" + n + " total_procs=" + n + "\n"
+	if len(wide) > grantTimingMaxBytes {
+		t.Fatalf("the widest line is %d bytes, over the reader's %d", len(wide), grantTimingMaxBytes)
+	}
+	if got := grantTimingStatus(plantGrantTiming(t, t.TempDir(), wide)); got["grant_total_procs"] != n {
+		t.Errorf("the widest line: %v", got)
+	}
+}
+
 func TestGrantTimingMissing(t *testing.T) {
 	if got := grantTimingStatus(filepath.Join(t.TempDir(), grantTimingFile)); len(got) != 0 {
 		t.Errorf("no file: %v, want no keys", got)
@@ -63,6 +102,13 @@ func TestGrantTimingMalformed(t *testing.T) {
 		{"two lines", goodGrantTiming + goodGrantTiming},
 		{"a negative value", "v=1 bundles=2 keystore_ms=-1 perms_ms=2 total_ms=3\n"},
 		{"an empty value", "v=1 bundles= keystore_ms=1 perms_ms=2 total_ms=3\n"},
+		// NWP-20261224-10: the procs group is all three fields or none.
+		{"a partial procs group (two)", "v=1 bundles=2 keystore_ms=1 perms_ms=2 total_ms=3 keystore_procs=4 perms_procs=5\n"},
+		{"a partial procs group (total only)", "v=1 bundles=2 keystore_ms=1 perms_ms=2 total_ms=3 total_procs=6\n"},
+		{"procs fields out of order", "v=1 bundles=2 keystore_ms=1 perms_ms=2 total_ms=3 perms_procs=5 keystore_procs=4 total_procs=6\n"},
+		{"letters in a procs value", "v=1 bundles=2 keystore_ms=1 perms_ms=2 total_ms=3 keystore_procs=4a perms_procs=5 total_procs=6\n"},
+		{"a negative procs value", "v=1 bundles=2 keystore_ms=1 perms_ms=2 total_ms=3 keystore_procs=-4 perms_procs=5 total_procs=6\n"},
+		{"13 digits in a procs value", "v=1 bundles=2 keystore_ms=1 perms_ms=2 total_ms=3 keystore_procs=1234567890123 perms_procs=5 total_procs=6\n"},
 	} {
 		got := grantTimingStatus(plantGrantTiming(t, t.TempDir(), c.body))
 		if len(got) != 1 || got["grant_timing"] != "unreadable" {

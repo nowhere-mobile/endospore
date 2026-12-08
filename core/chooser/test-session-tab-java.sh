@@ -9,6 +9,10 @@
 #
 #   cases (SessionTabCases): I1 initial  G1 glyph  T1 saveText  P1-P6 the parts per session  P7 PRIVACY = cardShown
 #                            R1 the 13 B3 roles in both looks
+#     NWP-20261220-12, the "This session" card: P-card its rows in order, each only on its destination's rule
+#     P-google no Google row below 1 account  P-throw a throwaway has none of the card's shortcuts
+#     V-storage V-google V-sim V-tie V-standby the value lines, and no line for a failed read
+#     V-term Storage's term: a pending purchase, a moving plan, no grant and a failed read are never "free tier"
 #   pins (showConfirm, addUpdateCard, addPrivacyLevelCard and every session* helper, comments stripped):
 #     N1 SessionTab.parts drives the card            N2 Lock and Log off share one horizontal row, weight 1 each
 #     N3 Back up runs showYourData() before doBackup() N4 no "Done"
@@ -17,12 +21,21 @@
 #     N8 the labels: Lock, Log off, Log off…, Save to your store, Back up, and their actions
 #     N9 what stays: the two card calls, confirmView, the busy line, the Your data tap, the failed read's error line
 #     N10 the save text wraps: its own height (WRAP), at least 48dp, never Back up's height (MATCH)
+#     P-card each shortcut is drawn only in its own case, in the card's order, and opens its screen
+#     P-save the SAVE_ROW block is byte for byte origin/main's (NWP-20261213-02), apart from its parent card
+#     P-sim the SIM line copies only labels out of RELAY-STATUS, never an ICCID, and reads it only for an owned SIM
+#     P-nolink showConfirm and the session* helpers open neither Report an issue nor Help
+#     P-busy a value that does not land (a failed read, a Session tab no longer shown) clears the busy line's
+#            spinner before it hides the second line; sessionPlanTerm is SessionTab.planTerm (V-term)
 #
 # ⚠ IT FAILS WHEN THERE IS NO JAVAC, IT NEVER SKIPS. javac comes from PATH, else from the build host's JDK.
 #
 #   bash test-session-tab-java.sh            # the cases and the pins
 #   bash test-session-tab-java.sh --mutate   # ... plus broken copies that must each FAIL through the named check
 # SESSION_TAB=<file> / GATE_PALETTE=<file> / PROFILE_ACTIVITY=<file> point the suite at other copies.
+# The files it reads, by name (ci/mutate-gate.sh matches them): SessionTab.java GatePalette.java ProfileActivity.java
+# SessionTabCases.java PresetPicker.java ProfilePresets.java WipeChoice.java WipeOnSave.java SettingsText.java
+# SaveStatusLine.java ProfileTabs.java GoogleSignOut.java SettingsRows.java StandbySheets.java PopupSheet.java
 set -uo pipefail
 
 MUTATE=no
@@ -105,6 +118,7 @@ helpers = {}
 for m in re.finditer(r'\n    private [\w.<>\[\]]+ (session[A-Z]\w*)\(', s):
     helpers[m.group(1)] = body_at(s, m.start())
 allsess = home + upd + priv + ''.join(helpers.values())
+raw = open(sys.argv[1], encoding='utf-8').read()
 fails = 0
 
 def ok(tag, cond, what):
@@ -116,10 +130,11 @@ def count(tag, text, want, n=1):
     ok(tag, text.count(want) == n, want + ' (%d, want %d)' % (text.count(want), n))
 
 ok('N1', home != '', 'control: showConfirm is found')
-count('N1', home, 'final SessionTab.Part[] parts = SessionTab.parts(sessionType, offline, us.avail);')
+count('N1', home, 'final SessionTab.Part[] parts = SessionTab.parts(sessionType, offline, us.avail, offers);')
 count('N1', home, 'for (SessionTab.Part part : parts) {')
 count('N1', home, 'switch (part) {')
-for c in ('OFFLINE_NOTE', 'SAVE_ROW', 'SAVE_TO_STORE', 'SAVE_NOTE', 'LOG_OFF_MORE', 'LOCK', 'LOG_OFF', 'LOG_OFF_ALONE'):
+for c in ('OFFLINE_NOTE', 'SAVE_ROW', 'SAVE_TO_STORE', 'SAVE_NOTE', 'LOG_OFF_MORE', 'LOCK', 'LOG_OFF', 'LOG_OFF_ALONE',
+          'STORAGE', 'GOOGLE', 'SIM', 'PRIVACY', 'STANDBY'):
     count('N1', home, 'case %s:' % c)
 
 count('N2', home, 'actions.setOrientation(LinearLayout.HORIZONTAL);')
@@ -128,10 +143,10 @@ count('N2', home, 'actions.addView(sessionButton("Log off", false, () -> doLogof
 count('N2', home, 'new LinearLayout.LayoutParams(0, dp(ProfileHomeFit.BUTTON), 1f)', 2)
 count('N2', home, 'olp.leftMargin = dp(10);')
 ok('N2', 0 <= home.find('case LOCK:') < home.find('case LOG_OFF: {')
-   and 'VERTICAL' not in home[home.find('case LOCK:'):home.find('default: // UPDATE')],
+   and 'VERTICAL' not in home[home.find('case LOCK:'):home.find('case STORAGE:')],
    'no vertical layout between case LOCK and the switch default')
 
-count('N3', home, 'sessionSaveRow(card, () -> { showYourData(); doBackup(); });')
+count('N3', home, 'sessionSaveRow(shortcuts, () -> { showYourData(); doBackup(); });')
 count('N3', allsess, 'doBackup()')
 
 ok('N4', '"Done"' not in home, 'no "Done" in showConfirm')
@@ -163,7 +178,8 @@ count('N8', helpers.get('sessionSaveRow', ''), 'backUpLink.setText("Back up");')
 ok('N8', 'Lock — keep' not in s and '"Log off " + name' not in s, 'no old label: "Lock — keep…" or "Log off " + name')
 
 count('N9', home, 'if (us.avail) addUpdateCard(ll, us, local);')
-count('N9', home, 'if (PresetPicker.cardShown(local, offline)) addPrivacyLevelCard(ll);')
+count('N9', home, 'addPrivacyLevelCard(ll)', 0)
+count('N9', home, 'addPrivacyLevelCard(shortcuts);')
 count('N9', home, 'confirmView = sc;')
 count('N9', home, 'StatusLine.busy(stv, "Checking what\'s saved…");')
 count('N9', home, 'stv.setOnClickListener(v -> showYourData());')
@@ -182,6 +198,103 @@ count('N11', helpers.get('sessionBody', ''), 'return GateFonts.body(this, w);')
 for name, text in [('showConfirm', home), ('addUpdateCard', upd), ('addPrivacyLevelCard', priv)] + sorted(helpers.items()):
     ok('N11', 'Typeface.SANS_SERIF' not in text and 'Typeface.create(' not in text,
        name + ' uses no system face (the faces come from GateFonts)')
+
+# --- NWP-20261220-12: the "This session" card ---
+def case_body(c):
+    i = home.find('case %s:' % c)
+    if i < 0: return ''
+    j = home.find('break;', i)
+    return home[i:j]
+order = ['SAVE_ROW', 'STORAGE', 'GOOGLE', 'SIM', 'PRIVACY', 'STANDBY']
+pos = [home.find('case %s:' % c) for c in order]
+ok('P-card', all(x >= 0 for x in pos) and pos == sorted(pos), 'the cases in the card order %s (%s)' % (order, pos))
+count('P-card', home, 'if (shortcuts == null && SessionTab.inCard(part)) shortcuts = sessionShortcutsCard(ll);')
+calls = {'STORAGE': 'sessionStorageRow(shortcuts);',
+         'GOOGLE': 'sessionShortcut(shortcuts, SessionTab.GOOGLE_TITLE, SessionTab.googleLine(offers.googleCount),',
+         'SIM': 'sessionSimRow(shortcuts, simCase);',
+         'PRIVACY': 'addPrivacyLevelCard(shortcuts);',
+         'STANDBY': 'sessionStandbyRow(shortcuts, SettingsRows.tie(sessionType, offline, name != null));'}
+for c, call in sorted(calls.items()):
+    count('P-card', home, call)
+    ok('P-card', call in case_body(c), '%s is drawn inside case %s only' % (call.split('(')[0], c))
+ok('P-card', '() -> showGoogleAccounts()' in case_body('GOOGLE'), 'Google account opens showGoogleAccounts')
+count('P-card', helpers.get('sessionStorageRow', ''), 'sessionShortcut(card, SessionTab.STORAGE_TITLE, "", () -> showData());')
+count('P-card', helpers.get('sessionSimRow', ''), '() -> showNetPrefs()')
+count('P-card', helpers.get('sessionStandbyRow', ''), '() -> showStandbyWipe()')
+count('P-card', helpers.get('sessionShortcutsCard', ''), 'head.setText(SessionTab.CARD_TITLE);')
+count('P-card', helpers.get('sessionShortcutsCard', ''), 'LinearLayout card = sessionCard(parent);')
+ok('P-card', 0 <= home.find('case STANDBY:') < home.find('if (us.avail) addUpdateCard(ll, us, local);'),
+   'the Update card follows the This session card')
+
+SAVE_MAIN = r'''                case SAVE_ROW: {
+                    // NWP-20260901-28 (#145 S4): the stored session's save status, read off-thread (SEAL-DELTA's RAM
+                    // half is instant), and the door to the screen that explains it. NWP-20261213-02: it is its own row
+                    // now, with Back up; a read that fails says so instead of leaving the busy line up.
+                    LinearLayout saveRow = sessionSaveRow(card, () -> { showYourData(); doBackup(); });
+                    final android.view.View dot = saveRow.getChildAt(0);
+                    final TextView stv = (TextView) saveRow.getChildAt(1);
+                    StatusLine.busy(stv, "Checking what's saved…");
+                    stv.setOnClickListener(v -> showYourData());
+                    new Thread(() -> {
+                        try {
+                            String[] lr = daemonLenReply("SEAL-DELTA\n", 8000);
+                            if (lr == null || lr[1] == null || lr[1].isEmpty()) {
+                                sessionSaveUnknown(dot, stv);
+                                return;
+                            }
+                            org.json.JSONObject o = new org.json.JSONObject(lr[1]);
+                            if (!"stored".equals(o.optString("session"))) { sessionSaveUnknown(dot, stv); return; }
+                            final long lastOK = o.optLong("lastOK", 0);
+                            final String run = o.optString("run", "");
+                            // NWP-20261104-09 (Q058): the last attempt's verdict is part of the line, and a failed save
+                            // is soft red. NWP-20261220-06: a failed save whose cause is "server" (a gateway 5xx)
+                            // says the server refused it; with no cause the line is what it was before.
+                            final String verdict = SaveStatusLine.verdictOf(o.optString("verdict", ""),
+                                    o.optString("cause", ""));
+                            final String line = SaveStatusLine.text(run, lastOK > 0 ? fmtAgo(lastOK) : null, verdict);
+                            final boolean err = run.isEmpty() && SaveStatusLine.isError(verdict);
+                            final String saved = SessionTab.saveText(line);
+                            runOnUiThread(() -> {
+                                sessionDot(dot, err);
+                                if (err) StatusLine.error(stv, saved); else stv.setText(saved);
+                            });
+                        } catch (Throwable t) {
+                            sessionSaveUnknown(dot, stv);
+                        }
+                    }).start();
+                    break;
+                }
+'''
+END = '                    break;\n                }\n'
+i = raw.find('                case SAVE_ROW: {')
+j = raw.find(END, i) if i >= 0 else -1
+got = raw[i:j + len(END)] if j >= 0 else ''
+want = SAVE_MAIN.replace('sessionSaveRow(card, ', 'sessionSaveRow(shortcuts, ', 1)
+ok('P-save', want != SAVE_MAIN and got in (SAVE_MAIN, want), "the SAVE_ROW block is origin/main's, its parent card apart")
+
+sim = helpers.get('sessionSimRow', '')
+ok('P-sim', sim != '', 'control: sessionSimRow is found')
+for name, text in [('showConfirm', home)] + sorted(helpers.items()):
+    ok('P-sim', '.iccid' not in text, name + ' reads no ICCID')
+count('P-sim', sim, 'for (int i = 0; i < labels.length; i++) labels[i] = rows.get(i).label;')
+count('P-sim', sim, 'RelayCalls.parse(DaemonSocket.roundTripLines("RELAY-STATUS\\n", DaemonReadCap.LONG_MS));')
+ok('P-sim', 0 <= sim.find('if (!c.ownsAny) return;') < sim.find('RELAY-STATUS'), 'RELAY-STATUS only for an owned SIM')
+count('P-sim', sim, 'if (sessionLive(val)) sessionValue(val, line);')
+
+ok('P-nolink', 'sessionShortcutsCard' in helpers, 'control: the This session card (sessionShortcutsCard) is found')
+for name, text in [('showConfirm', home)] + sorted(helpers.items()):
+    ok('P-nolink', 'showReportIssue' not in text and 'showHelp' not in text, name + ' opens neither Report an issue nor Help')
+val = helpers.get('sessionValue', '')
+ok('P-busy', val != '', 'control: sessionValue is found')
+vi = val.find('if (value == null) {')
+ok('P-busy', 0 <= vi < val.find('val.setText("");', vi) < val.find('val.setVisibility(android.view.View.GONE);', vi),
+   'a null value clears the text (and the spinner with it) before it hides the line')
+stor = helpers.get('sessionStorageRow', '')
+count('P-busy', stor, 'StatusLine.busy(val, "Checking your plan…");')
+count('P-busy', stor, 'runOnUiThread(() -> sessionValue(val, sessionLive(val) ? shown : null));')
+count('P-busy', stor, 'runOnUiThread(', 1)
+count('P-busy', body(s, 'private static String sessionPlanTerm('),
+      'return SessionTab.planTerm(billReply, entitled, System.currentTimeMillis() / 1000L);')
 sys.exit(1 if fails else 0)
 PY
 
@@ -189,11 +302,13 @@ PY
 cases() {
   local st="$1" gp="$2" d f rc
   if [ ! -f "$st" ]; then
-    echo "  FAIL  I1 G1 T1 P1 P2 P3 P4 P5 P6 P7 SessionTab.java does not exist: $st"
+    echo "  FAIL  I1 G1 T1 P1 P2 P3 P4 P5 P6 P7 P-card P-google P-throw V-storage V-google V-sim V-tie V-standby" \
+         "V-term SessionTab.java does not exist: $st"
     return 1
   fi
   d=$(mktemp -d -p "$W") || return 3
-  for f in PresetPicker ProfilePresets WipeChoice WipeOnSave SettingsText SaveStatusLine; do cp "$SRC/$f.java" "$d/"; done
+  for f in PresetPicker ProfilePresets WipeChoice WipeOnSave SettingsText SaveStatusLine ProfileTabs GoogleSignOut \
+           SettingsRows StandbySheets PopupSheet; do cp "$SRC/$f.java" "$d/"; done
   cp "$st" "$d/SessionTab.java"; cp "$gp" "$d/GatePalette.java"; cp "$CASES" "$d/"
   if ! "$JAVAC" -J-Djava.io.tmpdir="$W" -encoding UTF-8 -d "$d/out" "$d"/*.java; then rm -rf "$d"; return 3; fi
   "$JAVA" -Djava.io.tmpdir="$W" -Dfile.encoding=UTF-8 -cp "$d/out" com.nowhere.chooser.SessionTabCases; rc=$?
@@ -260,7 +375,7 @@ mutant "Z2 saveText keeps the prefix"      T1 st 's/String t = line\.substring\(
 mutant "Z3 SAVE_ROW for UNKNOWN"           P5 st 's/final boolean unknown = "CHECKING"\.equals\(sessionType\) \|\| "UNKNOWN"\.equals\(sessionType\);/final boolean unknown = "CHECKING".equals(sessionType);/'
 mutant "Z4 LOCK for LOCAL"                 P2 st 's/if \(!local\) \{\n(\s*)out\[n\+\+\] = Part\.LOCK;/if (true) {\n$1out[n++] = Part.LOCK;/'
 mutant "Z5 PRIVACY ignores cardShown"      P7 st 's/if \(PresetPicker\.cardShown\(local, offline\)\) out\[n\+\+\] = Part\.PRIVACY;/out[n++] = Part.PRIVACY;/'
-mutant "Z6 Back up calls doBackup() alone" N3 pa 's/sessionSaveRow\(card, \(\) -> \{ showYourData\(\); doBackup\(\); \}\);/sessionSaveRow(card, () -> doBackup());/'
+mutant "Z6 Back up calls doBackup() alone" N3 pa 's/sessionSaveRow\(shortcuts, \(\) -> \{ showYourData\(\); doBackup\(\); \}\);/sessionSaveRow(shortcuts, () -> doBackup());/'
 mutant "Z7 Done back"                      N4 pa 's/(\n        android\.widget\.ScrollView sc = new android\.widget\.ScrollView\(this\);)/\n        TextView done = new TextView(this);\n        done.setText("Done");\n        done.setOnClickListener(v -> finish());\n        ll.addView(done, new LinearLayout.LayoutParams(MATCH, WRAP));$1/'
 mutant "Z8 a colour literal in sessionSaveRow" N5 pa 's/rbg\.setColor\(p\.bg\);/rbg.setColor(0xFF0B0F14);/'
 mutant "Z9 Lock and Log off stacked"       N2 pa 's/actions\.setOrientation\(LinearLayout\.HORIZONTAL\);/actions.setOrientation(LinearLayout.VERTICAL);/'
@@ -268,6 +383,20 @@ mutant "Z10 LIGHT cardLn 0xFF1E2731"       R1 gp 's/cardLn     = light \? 0xFFD0
 mutant "Z11 save text clipped to Back up"   N10 pa 's/LinearLayout\.LayoutParams slp = new LinearLayout\.LayoutParams\(0, WRAP, 1f\);/LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(0, MATCH, 1f);/'
 mutant "Z12 Session headings in the system face" N11 pa 's/return GateFonts\.heading\(this, w\);/return android.graphics.Typeface.create(android.graphics.Typeface.SANS_SERIF, w, false);/'
 mutant "Z13 Session body in the system face"  N11 pa 's/return GateFonts\.body\(this, w\);/return android.graphics.Typeface.create(android.graphics.Typeface.SANS_SERIF, w, false);/'
+mutant "M1 SIM drawn without a SIM case"     P-card st 's/ && o\.simCase\) out\[n\+\+\] = Part\.SIM;/) out[n++] = Part.SIM;/'
+mutant "M2 Google and SIM swapped"          P-card st 's/(\n        if \(GoogleSignOut\.offered[^\n]*)(\n        if \(SettingsRows\.net[^\n]*)/$2$1/'
+mutant "M3 Google shown at 0 accounts"      P-google st 's/o\.googleCount >= 1/o.googleCount >= 0/'
+mutant "M4 the SIM line names an ICCID"     P-sim pa 's/labels\[i\] = rows\.get\(i\)\.label;/labels[i] = rows.get(i).iccid;/'
+mutant "M5 the throwaway rule dropped"      P-throw st 's/if \(SettingsRows\.standby\(sessionType, offline, o\.hasName\)\)/if (true)/'
+mutant "M6 a colour literal in a shortcut"  N5 pa 's/sbg\.setColor\(p\.bg\);/sbg.setColor(0xFF0B0F14);/'
+mutant "M7 a shortcut drawn outside its case" P-card pa 's/(\n                case SIM:\n                    sessionSimRow\(shortcuts, simCase\);)/\n                case PRIVACY: sessionSimRow(shortcuts, simCase);$1/'
+mutant "M8 the save row rewritten"          P-save pa 's/daemonLenReply\("SEAL-DELTA\\n", 8000\)/daemonLenReply("SEAL-DELTA\\n", 4000)/'
+mutant "M9 the Session tab opens Help"      P-nolink pa 's/(head\.setText\(SessionTab\.CARD_TITLE\);)/$1\n        head.setOnClickListener(v -> showHelp());/'
+mutant "M10 a failed value keeps the spinner" P-busy pa 's/(if \(value == null\) \{\n(?:\s*\/\/[^\n]*\n)*)\s*val\.setText\(""\);\n/$1/'
+mutant "M11 a stale Storage read left busy" P-busy pa 's/runOnUiThread\(\(\) -> sessionValue\(val, sessionLive\(val\) \? shown : null\)\);/runOnUiThread(() -> { if (sessionLive(val)) sessionValue(val, shown); });/'
+mutant "M12 free tier before the wallet"   V-term st 's/(static String planTerm\(String billReply, long entitled, long nowSec\) \{\n)/$1        if (entitled == 0) return "free tier";\n/'
+mutant "M13 a pending purchase unstated"   V-term st 's/return pending > 0 \? "starting shortly" : null;/return null;/'
+mutant "M14 an unconfirmed term stated"    V-term st 's/if \(through < nowEp \|\| entitled <= 0\) return null;/if (through < nowEp) return null;/'
 mutant "control: a comment edit"           "" st 's/One element of the Session tab, in screen order\./One part of the Session tab, in screen order./'
 
 if [ "$mutfails" -ne 0 ]; then echo "FAIL: $mutfails mutant(s) not convicted" >&2; exit 1; fi

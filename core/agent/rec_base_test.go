@@ -224,8 +224,8 @@ func TestRecBaseTable(t *testing.T) {
 	if rc := recBaseRun([]string{"s3", prof + "#de", pass, "call"}, strings.NewReader(recBaseThree), &o); rc != 2 {
 		t.Errorf("a scoped profile: rc %d, want 2", rc)
 	}
-	if rc := recBaseRun([]string{"s3", prof, pass, "sms"}, strings.NewReader(recBaseThree), &o); rc != 2 {
-		t.Errorf("kind sms: rc %d, want 2", rc)
+	if rc := recBaseRun([]string{"s3", prof, pass, "contacts"}, strings.NewReader(recBaseThree), &o); rc != 2 { // NWP-20261224-02: sms is a kind now
+		t.Errorf("kind contacts: rc %d, want 2", rc)
 	}
 	if strings.Contains(o.String(), prof) {
 		t.Errorf("a refusal echoed the profile")
@@ -279,7 +279,6 @@ func TestRecBaseStrict(t *testing.T) {
 		"a blank line":      good + "\nend 2\n",
 		"data after end":    good + "end 1\nx\t1\t2\t1\t0\t0\n",
 		"two ends":          good + "end 1\nend 1\n",
-		"empty input":       "",
 		"end without count": good + "end \n",
 	}
 	for name, in := range cases {
@@ -328,6 +327,43 @@ func TestRecBaseStrict(t *testing.T) {
 	}
 	if rc, out := recBaseDo(t, prof, pass, recBaseThree); rc != 1 || out != "rec base call: unread write\n" {
 		t.Errorf("a failed write: rc %d %q", rc, out)
+	}
+}
+
+// TestRecBaseEmpty pins NWP-20261218-05: roamd's no-db path runs the verb on /dev/null. Zero bytes read `unread
+// empty`, never `unread parse`; the earlier table goes and no key is resolved. A bare `end 0` is a table with no rows,
+// and a newline alone is not empty input: it is a parse failure.
+func TestRecBaseEmpty(t *testing.T) {
+	const prof, pass = "rbEmptyProf", "pw-empty"
+	for _, mode := range []string{"measure", "1"} {
+		calls := recBaseEnv(t, mode, prof, recBaseDK1)
+		f := recBaseFile(prof, pass, "call")
+		if rc, out := recBaseDo(t, prof, pass, recBaseThree); rc != 0 {
+			t.Fatalf("%s: the earlier table: rc %d %q", mode, rc, out)
+		}
+		before := *calls
+		rc, out := recBaseDo(t, prof, pass, "")
+		if rc != 1 || out != "rec base call: unread empty\n" {
+			t.Errorf("%s: empty input: rc %d %q, want 1 and unread empty", mode, rc, out)
+		}
+		if *calls != before {
+			t.Errorf("%s: empty input resolved a key %d time(s)", mode, *calls-before)
+		}
+		if _, err := os.Stat(f); err == nil {
+			t.Errorf("%s: empty input kept the earlier table", mode)
+		}
+	}
+	recBaseEnv(t, "1", prof, recBaseDK1)
+	if rc, out := recBaseDo(t, prof, pass, "\n"); rc != 1 || out != "rec base call: unread parse\n" {
+		t.Errorf("a newline alone: rc %d %q, want 1 and unread parse", rc, out)
+	}
+	recBaseEnv(t, "1", prof, recBaseDK1)
+	rc, out := recBaseDo(t, prof, pass, "end 0\n")
+	if rc != 0 || !strings.HasPrefix(out, "rec base call: rows=0 dup=0 field_bytes=0 table_bytes=") {
+		t.Errorf("end 0: rc %d %q, want 0 and rows=0", rc, out)
+	}
+	if tb := recBaseLoad(t, recBaseFile(prof, pass, "call")); len(tb.IDs) != 0 {
+		t.Errorf("end 0: the table holds %d ids, want none", len(tb.IDs))
 	}
 }
 
@@ -381,7 +417,7 @@ func TestRecBaseSummary(t *testing.T) {
 	}
 	// a malformed recbase line makes the file unreadable, as any other line does
 	for _, bad := range []string{
-		"v=1 recbase kind=sms rows=1 dup=0 field_bytes=2 table_bytes=3",
+		"v=1 recbase kind=contacts rows=1 dup=0 field_bytes=2 table_bytes=3", // NWP-20261224-02: kind=sms reads now
 		"v=1 recbase kind=call rows=1 dup=0 field_bytes=2",
 		"v=1 recbase kind=call rows=1 dup=0 field_bytes=2 table_bytes=3 extra=1",
 		"v=1 recbase kind=call rows=x dup=0 field_bytes=2 table_bytes=3",

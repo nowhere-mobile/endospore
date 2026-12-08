@@ -34,8 +34,9 @@ func skipNoticeShownWant(dk []byte) string {
 	return hex.EncodeToString(mac.Sum(nil))
 }
 
-// skipNoticeMinute is the notice minute the fixture's clock writes, in unix seconds.
-func skipNoticeMinute() int64 { return skipNoticeClock.Unix() / 60 * 60 }
+// skipNoticeMinute is the minute a skip's notice names: the last save that reached the store, the fixture's landed
+// seal (h48 #5; NWP-20261225-15), in unix seconds.
+func skipNoticeMinute(f *skipNoticeFix) int64 { return f.want.LastSeal / 60 * 60 }
 
 // skipNoticeReadFix is the fixture after the skip: a passphrase change on phone A, then a bare push on phone B that
 // takes the tombstone exit and writes the notice.
@@ -83,14 +84,14 @@ func TestSkipNoticeReadAfterRotation(t *testing.T) {
 	if !show {
 		t.Fatal("a notice with no shown record was not shown")
 	}
-	if rec.Phone != skipNoticeLabel || rec.Time != skipNoticeMinute() {
-		t.Fatalf("want {%q, %d}; got {%q, %d}", skipNoticeLabel, skipNoticeMinute(), rec.Phone, rec.Time)
+	if rec.Phone != skipNoticeLabel || rec.Time != skipNoticeMinute(f) {
+		t.Fatalf("want {%q, %d}; got {%q, %d}", skipNoticeLabel, skipNoticeMinute(f), rec.Phone, rec.Time)
 	}
 }
 
 func TestSkipNoticeReadShownOnce(t *testing.T) {
 	f := skipNoticeReadFix(t, "skn-r2")
-	T := skipNoticeMinute()
+	T := skipNoticeMinute(f)
 	if err := markSkipNoticeShown(f.base, f.name, f.newp, nil, T); err != nil {
 		t.Fatalf("markSkipNoticeShown(T): %v", err)
 	}
@@ -101,9 +102,10 @@ func TestSkipNoticeReadShownOnce(t *testing.T) {
 		t.Fatalf("after the mark: show=%v err=%v, want show false", show, err)
 	}
 
-	// A later skip writes a later notice: it shows again.
-	skipNoticeNow = func() time.Time { return skipNoticeClock.Add(60 * time.Second) }
-	f.push(t, f.name)
+	// A later notice shows again. A skip names the last landed save, so a second skip cannot make a later time:
+	// seal the later record directly.
+	js, _ := json.Marshal(skipNoticeRecord{Phone: skipNoticeLabel, Time: T + 60})
+	putRef(f.base, skipNoticeWant(f.dk0), base64.StdEncoding.EncodeToString(seal(f.dk0, js)))
 	rec, show, err := readSkipNotice(f.base, f.name, f.newp, nil)
 	if err != nil || !show || rec.Time != T+60 {
 		t.Fatalf("a later notice: show=%v time=%d err=%v, want show true at %d", show, rec.Time, err, T+60)
@@ -135,7 +137,7 @@ func TestSkipNoticeReadAbsentAndForeign(t *testing.T) {
 	}
 
 	other := sha256.Sum256([]byte("another profile's key"))
-	js, _ := json.Marshal(skipNoticeRecord{Phone: skipNoticeLabel, Time: skipNoticeMinute()})
+	js, _ := json.Marshal(skipNoticeRecord{Phone: skipNoticeLabel, Time: skipNoticeMinute(f)})
 	putRef(f.base, skipNoticeWant(f.dk0), base64.StdEncoding.EncodeToString(seal(other[:], js)))
 	if _, show, err := readSkipNotice(f.base, f.name, f.newp, nil); err == nil || show {
 		t.Fatalf("a notice sealed under another key: show=%v err=%v, want an error and show false", show, err)
@@ -258,7 +260,7 @@ func TestSkipNoticeVerbDriveEmptyRequestAfterThePeerClosed(t *testing.T) {
 
 func TestSkipNoticeReadVerbsScoped(t *testing.T) {
 	f := skipNoticeReadFix(t, "skn-r4")
-	T := skipNoticeMinute()
+	T := skipNoticeMinute(f)
 	dest := t.TempDir()
 	if err := writeRoamSession(dest, f.name, f.newp, "10", "", true); err != nil {
 		t.Fatal(err)
@@ -342,7 +344,7 @@ func TestSkipNoticeReadVerbsScoped(t *testing.T) {
 func TestSkipNoticeReadLabelOneLine(t *testing.T) {
 	f := newSkipNoticeFix(t, "skn-r4f")
 	f.rotate(t)
-	T := skipNoticeMinute()
+	T := skipNoticeMinute(f)
 	// deviceLabel() refuses a label with a tab or a newline, so a push cannot write one: plant the record.
 	js, _ := json.Marshal(map[string]any{"phone": "A\tB\nC\x7f", "time": T})
 	putRef(f.base, skipNoticeWant(f.dk0), base64.StdEncoding.EncodeToString(seal(f.dk0, js)))
@@ -366,7 +368,7 @@ func TestSkipNoticeReadShownLeavesNotice(t *testing.T) {
 	if !ok {
 		t.Fatal("setup: no notice")
 	}
-	if err := markSkipNoticeShown(f.base, f.name, f.newp, nil, skipNoticeMinute()); err != nil {
+	if err := markSkipNoticeShown(f.base, f.name, f.newp, nil, skipNoticeMinute(f)); err != nil {
 		t.Fatalf("markSkipNoticeShown: %v", err)
 	}
 	if after, ok := f.s.ref(want); !ok || after != before {
@@ -377,14 +379,14 @@ func TestSkipNoticeReadShownLeavesNotice(t *testing.T) {
 		t.Fatalf("no distinct shown record at hex(HMAC(dk, %q))", "nowhere-skip-notice-shown-v1")
 	}
 	rec, show, err := readSkipNotice(f.base, f.name, f.newp, nil)
-	if err != nil || show || rec.Phone != skipNoticeLabel || rec.Time != skipNoticeMinute() {
+	if err != nil || show || rec.Phone != skipNoticeLabel || rec.Time != skipNoticeMinute(f) {
 		t.Fatalf("after the mark: rec=%+v show=%v err=%v, want the notice back with show false", rec, show, err)
 	}
 }
 
 func TestSkipNoticeReadCapMode(t *testing.T) {
 	f := skipNoticeReadFix(t, "skn-r6")
-	T := skipNoticeMinute()
+	T := skipNoticeMinute(f)
 	g := newSkipNoticeGateway(t)
 	refs, _ := f.s.snapshot()
 	f.s.mu.Lock()

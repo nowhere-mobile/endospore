@@ -77,5 +77,23 @@ public final class RelaySwitchCases {
             check("K6 " + n + " keeps it off", !RelaySwitch.afterSet(r, true, false));
             check("K6 " + n + " keeps it on", RelaySwitch.afterSet(r, false, true));
         }
+
+        // K7 (NWP-20261220-21): flagOff is true only for an OK reply holding the exact line "RELAY-FLAG OFF".
+        check("K7 OK with RELAY-FLAG OFF is off", RelaySwitch.flagOff(Arrays.asList("OK", LINE_A, "RELAY-OFF " + A, "RELAY-FLAG OFF", "DAMAGED")));
+        check("K7 OK with only RELAY-FLAG OFF is off", RelaySwitch.flagOff(Arrays.asList("OK", LINE_A, "RELAY-FLAG OFF")));
+        check("K7 OK without the line is not off", !RelaySwitch.flagOff(Arrays.asList("OK", LINE_A, "RELAY-OFF " + A, "DAMAGED")));
+        check("K7 a lookalike line is not off", !RelaySwitch.flagOff(Arrays.asList("OK", LINE_A, "RELAY-FLAG OFF x")));
+        check("K7 other lookalikes are not off", !RelaySwitch.flagOff(Arrays.asList("OK", "RELAY-FLAG ON", "RELAY-FLAG", "RELAY-OFF FLAG", "relay-flag off")));
+        check("K7 the line as header is not off", !RelaySwitch.flagOff(Arrays.asList("RELAY-FLAG OFF")));
+        check("K7 NONE is not off", !RelaySwitch.flagOff(Arrays.asList("NONE")));
+        check("K7 NONE with the line is not off", !RelaySwitch.flagOff(Arrays.asList("NONE", "RELAY-FLAG OFF")));
+        check("K7 BUSY is not off", !RelaySwitch.flagOff(Arrays.asList("BUSY")));
+        check("K7 BUSY with the line is not off", !RelaySwitch.flagOff(Arrays.asList("BUSY", "RELAY-FLAG OFF")));
+        check("K7 ERR damaged is not off", !RelaySwitch.flagOff(Arrays.asList("ERR damaged")));
+        check("K7 ERR damaged with the line is not off", !RelaySwitch.flagOff(Arrays.asList("ERR damaged", "RELAY-FLAG OFF")));
+        check("K7 an OK-prefixed header is not off", !RelaySwitch.flagOff(Arrays.asList("OKAY", "RELAY-FLAG OFF")));
+        check("K7 null is not off", !RelaySwitch.flagOff(null));
+        check("K7 empty is not off", !RelaySwitch.flagOff(Collections.<String>emptyList()));
+        check("K7 a null header is not off", !RelaySwitch.flagOff(Arrays.asList((String) null, "RELAY-FLAG OFF")));
     }
 }

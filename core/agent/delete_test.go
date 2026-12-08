@@ -112,7 +112,7 @@ func TestDeleteProfilePurgesAllScopes(t *testing.T) {
 	createVault(base, name, pass)
 
 	// Seed scope heads as a lived-in profile would have them (v2 for all, plus one legacy leftover).
-	for _, s := range []string{"#de", "#media", "#sys", "#apps", "#keys", "#wallet"} {
+	for _, s := range []string{"#de", "#media", "#sys", "#apps", "#drm", "#rec", "#keys", "#wallet"} {
 		putRef(base, profileRefV2(name+s, pass), "head-"+s)
 	}
 	putRef(base, profileRefLegacy(name+"#de", pass), "legacy-de")

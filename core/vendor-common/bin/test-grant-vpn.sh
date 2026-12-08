@@ -45,6 +45,8 @@ extract() {
     [ -n "$piece" ] || return 1
     printf '%s\n' "$piece" >> "$out"
   done
+  # NWP-20261224-10: the arm reads _pc (/proc/stat); a stub keeps its counts empty, so the timing line is unchanged.
+  printf '%s\n' '_pc() { _PC=""; }' >> "$out"
   piece=$(sed -n '/^  grant)$/,/^    ;;$/p' "$f" | sed '1d;$d')
   [ -n "$piece" ] || return 1
   printf '%s\n' "$piece" >> "$out"
@@ -201,7 +203,7 @@ smut "R1 the step ignores the flag" D \
 smut "R2 the answer written after RES" B \
   '(    if \[ "\$\{srcunit:-\}" = vpn \].*?\n    fi\n)(    echo "OK" > "\$RES"\n)' '\2\1'
 smut "R3 vpn_apply moved before grant_perms_for" A \
-  '(    _tt=\$\(_ms\); grant_perms_for "\$uid"; _tlog grant-135 "\$_tt"\n)(.*?)(    if \[ "\$\{srcunit:-\}" = vpn \].*?\n    fi\n)(    echo "OK" > "\$RES"\n)' \
+  '(    _tt=\$\(_ms\); _pc; _gpp0=\$_PC; grant_perms_for "\$uid"; _pc; _gpp1=\$_PC; _tlog grant-135 "\$_tt"\n)(.*?)(    if \[ "\$\{srcunit:-\}" = vpn \].*?\n    fi\n)(    echo "OK" > "\$RES"\n)' \
   '\3\1\2\4'
 smut "R4 the stale-file removal dropped" E \
   '    if \[ -n "\$\{STATE:-\}" \]; then rm -f "\$STATE/\.grantvpn\.\$uid" 2>/dev/null; fi\n' ''

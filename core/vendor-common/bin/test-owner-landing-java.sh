@@ -92,8 +92,8 @@ if [ "$MUTATE" = yes ] && [ "$rc" = 0 ]; then
     's/(GateNoticeSheets\.repairBindings\(\), new Runnable\[\] \{ \(\) -> \{)\n[ ]*'"$G"'/$1/ or die'
   mutate "L11 Unbind's sheet guard removed" "P2 Unbind" $A \
     's/(LineReportPresetSheets\.unbindLine\(\), new Runnable\[\] \{ \(\) -> \{)\n[ ]*'"$G"'/$1/ or die'
-  mutate "L12 Save's landing guard moved after the toast" "P1 Save" $A \
-    's/\n([ ]*'"$G"')(\n[ ]*if \(r\.startsWith\("OK"\)\) \{\n[ ]*\/\/ #27.*?"Store saved",\s*android\.widget\.Toast\.LENGTH_SHORT\)\.show\(\);)/$2\n$1/s or die'
+  mutate "L12 Save's landing guard moved after the result clear" "P1 Save" $A \
+    's/\n([ ]*'"$G"')(\n[ ]*if \(r\.startsWith\("OK"\)\) \{\n[ ]*\/\/ #27.*?result\.setText\(""\);)/$2\n$1/s or die'
   mutate "L13 the relay switch's landing guard removed" "P1 Relay" $A \
     's/\n[ ]*'"$G"'(\n[ ]*relayNow\[0\] = RelaySwitch\.afterSet)/$1/ or die'
 fi

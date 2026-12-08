@@ -59,10 +59,11 @@ out_run(){
   cat > "$T/agent.sh" <<EOF
 #!/bin/sh
 echo "\$3 \${NOWHERE_SEAL_STOPPABLE:-unset}" >> "$T/agent"
+# NWP-20261218-06: roamd stages the profile argument through pw, so the agent sees pw's output (pw:<profile>).
 case "\$3" in
-  probe) exit $2 ;;
-  'probe#de') exit $3 ;;
-  'probe#media') [ -n "\${NOWHERE_MEDIA_SYNC_OUT:-}" ] && echo "/data/media/7/DCIM/a.jpg" > "\$NOWHERE_MEDIA_SYNC_OUT"; exit $4 ;;
+  pw:probe) exit $2 ;;
+  'pw:probe#de') exit $3 ;;
+  'pw:probe#media') [ -n "\${NOWHERE_MEDIA_SYNC_OUT:-}" ] && echo "/data/media/7/DCIM/a.jpg" > "\$NOWHERE_MEDIA_SYNC_OUT"; exit $4 ;;
 esac
 exit 0
 EOF
@@ -74,10 +75,10 @@ EOF
     printf 'unset NOWHERE_SEAL_STOPPABLE\n'
     for f in bt_seal_capture nav_seal_capture aod_seal_capture a11y_seal_capture autofill_seal_capture shortcut_seal_capture tz_seal_capture \
              vpn_deferred_retry vpn_seal_capture sync_apply_retry sync_seal_capture sroam_seal_capture ks_stage_drop restorecon chown \
-             seal_wl_release seal_susp seal_wl_end calllog_late; do   # calllog_late: NWP-20261206-22
+             seal_wl_release seal_susp seal_wl_end calllog_late rec_save_call; do   # calllog_late: NWP-20261206-22; rec_save_call: NWP-20261225-04
       printf '%s(){ :; }\n' "$f"
     done
-    printf 'pw(){ echo pw; }\n'
+    printf 'pw(){ printf "pw:%%s\\n" "$1"; }\n'   # NWP-20261218-06: names what it staged, so a push keys on its profile
     printf '%s\n' 'od_fetch_data() { return 0; }; od_listed() { return 1; }; od_block_app() { return 0; }; od_unblock_app() { :; }; od_pending_clear() { :; }; od_block_installed() { :; }; od_shipped_prep() { return 0; }; od_park_var() { :; }; od_unf_path() { echo "$STATE/odfetch.$1/unfetched.$2"; }   # NWP-20261130-03'
     printf '_ms(){ echo 0; }\n'   # NWP-20261123-06: the seal split times each scope; dash and mksh abort on $(( - ))
     printf 'am(){ echo "am $1" >> "$T/calls"; }\n'

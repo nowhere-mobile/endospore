@@ -41,7 +41,7 @@ mut "M1 the record not set on the stall exit" TestAbandonedOpOnTheLaneAnswersBus
   '(if idle >= stallTicks \{\n\t+)return timedOut\(\)' '\1return "ERR-TIMEOUT"'
 # M2 anchors on runWorkerHeld's own switch: coldLockWaitAbandoned (NWP-20261109-04) has the same case line on laneRW.
 mut "M2 the running check removed" TestAbandonedOpOnTheLaneAnswersBusyWhileItRuns \
-  '(switch workerState\(lane\.svc\) \{\n\t+)case "running", "stopping", "restarting":' '\1case "never":'
+  '(switch workerStateBy\(dl\.giveUpAt, lane\.svc\) \{\n\t+)case "running", "stopping", "restarting":' '\1case "never":'
 # M3 moves the whole guard to after the request is published.
 python3 - "$MAIN" <<'PY' || inert "M3"
 import sys

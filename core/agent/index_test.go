@@ -205,6 +205,58 @@ func TestFindAppEntry_curatedThenIndex(t *testing.T) {
 	}
 }
 
+// TestVendorSourceEntry: an entry from a vendor-run F-Droid repository (source "bitwarden", decided 2026-12-01,
+// docs/product-decisions.md "nApps lists apps from vendor-run F-Droid repositories ...") is searched, resolved and
+// pinned exactly as a main-repository entry is: no source filter, and the pin is the entry's OWN signingCert, never
+// a main-repository cert (NWP-20261223-13).
+func TestVendorSourceEntry(t *testing.T) {
+	priv, _, restore := withIndexKey(t)
+	defer restore()
+	mainCert, vendorCert := strings.Repeat("a", 64), strings.Repeat("c", 64)
+	const vendorPkg, vendorVC = "com.example.vendorvault", int64(21500)
+	vendorURL := "https://vendor.example.test/fdroid/repo/" + vendorPkg + "_21500.apk"
+	mainE := idxEntry("org.example.mainvault", "Mainvault", 4)
+	mainE.SigningCert = mainCert
+	vendorE := catalogEntry{Pkg: vendorPkg, Label: "Vendorvault", VersionCode: vendorVC, VersionName: "2026.11.0",
+		Category: "Security", Source: "bitwarden", SigningCert: vendorCert,
+		APKs: []catalogAPK{{Name: "base.apk", URL: vendorURL, Sha256: strings.Repeat("d", 64), Size: 100}}}
+	writeSignedIndex(t, indexSystemPath, priv, catalog{Schema: 1, Generated: 100, Entries: []catalogEntry{mainE, vendorE}})
+	resetIndexCaches()
+
+	rep := searchIndex("vendorvault")
+	if len(rep.Entries) != 1 {
+		t.Fatalf("search: want the vendor entry alone, got %d entries", len(rep.Entries))
+	}
+	if g := rep.Entries[0]; g.Pkg != vendorPkg || g.Source != "bitwarden" || g.SigningCert != vendorCert {
+		t.Fatalf("search: got pkg=%q source=%q cert=%q, want %q bitwarden %q", g.Pkg, g.Source, g.SigningCert, vendorPkg, vendorCert)
+	}
+
+	for _, vc := range []int64{0, vendorVC} {
+		e := findAppEntry(vendorPkg, vc)
+		if e == nil {
+			t.Fatalf("findAppEntry(vc=%d): the vendor entry did not resolve", vc)
+		}
+		if e.Source != "bitwarden" || e.VersionCode != vendorVC || len(e.APKs) != 1 || e.APKs[0].URL != vendorURL {
+			t.Fatalf("findAppEntry(vc=%d): got source=%q vc=%d apks=%v", vc, e.Source, e.VersionCode, e.APKs)
+		}
+		if pin, ok := entrySignerPin(e); !ok || pin != vendorCert {
+			t.Fatalf("entrySignerPin(vc=%d): got %q ok=%v, want the vendor's own cert", vc, pin, ok)
+		}
+		if s := fetchAppSigner(e); s != vendorCert {
+			t.Fatalf("fetchAppSigner(vc=%d): got %q, want the vendor's own cert %q", vc, s, vendorCert)
+		}
+		if l, want := catalogPinLine(e), fmt.Sprintf("OK %d %s", vendorVC, vendorCert); l != want {
+			t.Fatalf("catalogPinLine(vc=%d): got %q, want %q", vc, l, want)
+		}
+	}
+
+	// The main entry beside it still resolves to its own, different cert.
+	m := findAppEntry(mainE.Pkg, 0)
+	if m == nil || m.Source != "fdroid" || fetchAppSigner(m) != mainCert {
+		t.Fatalf("the main entry beside the vendor entry did not resolve to its own cert: %+v", m)
+	}
+}
+
 func TestServePackIcon(t *testing.T) {
 	_, _, restore := withIndexKey(t)
 	defer restore()

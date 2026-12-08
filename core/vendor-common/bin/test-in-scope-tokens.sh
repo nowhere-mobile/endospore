@@ -99,6 +99,7 @@ pwv() { [ -z "\$1" ] || pw "\$1"; }
 _se_v=""; _fh_v=""   # set at the top level in the script (NWP-20261205-18)
 agent_sim() { echo "agent \$1 \$3" >> "\$ROOT/calls"; return "\$SIM_RC"; }
 _ms() { echo 0; }
+_pc() { _PC=""; }   # NWP-20261224-10
 _tlog() { :; }
 _ssum() { :; }
 remap_per_pkg() { echo tail >> "\$ROOT/calls"; printf '%s' "\${2:-}" > "\$ROOT/remaparg"; }   # NWP-20261122-21: DIR [owned]
@@ -142,9 +143,10 @@ CASE
   chk "L1 the IN landing line prints in_scope_tokens of both statuses" [ "$n" = 1 ]
   n=$(printf '%s\n' "$CODE" | grep -F -- '[roamd] IN ' | grep -cF -- '(+de +media)')
   chk "L2 no IN line in the arm prints the literal (+de +media)" [ "$n" = 0 ]
-  n=$(printf '%s\n' "$CODE" | grep -F -- '"${name}#de"' | grep -cE -- '^ +\[ -d "\$DEDIR" \] && \{ .*restore s3 "\$\{name\}#de" .*; _derc=\$\?; \}$')
+  # NWP-20261218-06: the profile scope is staged through pw, so the pins read `"$(pw "${name}#de")"`
+  n=$(printf '%s\n' "$CODE" | grep -F -- '"${name}#de"' | grep -cE -- '^ +\[ -d "\$DEDIR" \] && \{ .*restore s3 "\$\(pw "\$\{name\}#de"\)" .*; _derc=\$\?; \}$')
   chk "L3 the #de restore sets _derc from \$?" [ "$n" = 1 ]
-  n=$(printf '%s\n' "$SMD" | grep -cE -- '^ +NOWHERE_DOWNLOAD_WORKERS=.*restore s3 "\$\{name\}#media" "\$\(pw "\$pass"\)" "\$MEDIADIR" >> "\$LOG" 2>&1 &$')
+  n=$(printf '%s\n' "$SMD" | grep -cE -- '^ +NOWHERE_DOWNLOAD_WORKERS=.*restore s3 "\$\(pw "\$\{name\}#media"\)" "\$\(pw "\$pass"\)" "\$MEDIADIR" >> "\$LOG" 2>&1 &$')
   n=$n/$(printf '%s\n' "$SMD" | grep -cxE -- ' +wait "\$_mag"; _mdrc=\$\?')
   chk "L4 the #media restore runs in the background and sets _mdrc from its wait (NWP-20261211-04; got $n)" [ "$n" = 1/1 ]
 

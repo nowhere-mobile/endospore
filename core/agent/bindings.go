@@ -313,6 +313,16 @@ func relayOffReply(st bindingsState) string {
 	return out
 }
 
+// relayFlagReply is GET-BINDINGS' "RELAY-FLAG OFF" line while NOWHERE_CALL_RELAY is off (NWP-20261220-21, call relay
+// R7): owner mode's SIM form then shows no call-relay gate switch (docs/call-relay.md 6.2a). It holds no '|' and does
+// not start with "RELAY-OFF ", so bindingSummaries, BindingMarks.parse and RelaySwitch.offIccids skip it.
+func relayFlagReply() string {
+	if relayFlagOn() {
+		return ""
+	}
+	return "RELAY-FLAG OFF\n"
+}
+
 // removeBindingOwner drops one owner from a SIM, or the whole SIM if profileRef == "", and returns how many SIM
 // records changed. NWP-20260924-07: the ICCID is compared normalised (normICCID) -- the chooser's form and the
 // stored one may differ by a filler 'f', and an exact compare made "Unbind all" a silent no-op -- and nothing is

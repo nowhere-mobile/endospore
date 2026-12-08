@@ -22,6 +22,9 @@
 #      and the whole card the dropdown's door (NWP-20261213-02); (Superseded by NWP-20261122-22: "before the menu" --
 #      the Session tab has no menu card; the card is the last part added before showConfirm's ScrollView, and
 #      test-profile-home-fit-java.sh / test-settings-tab-java.sh pin that the menu card is gone.)
+#      (Superseded by NWP-20261220-12: "after the Update card ... the last part added" -- the card is the "This
+#      session" card's PRIVACY row, added once in case PRIVACY, which SessionTab.parts gives exactly when
+#      PresetPicker.cardShown(local, offline) holds, before ll is shown.)
 #   P10 showPresetPicker shows PresetSheet.picker over dropdownNames and goes to pickPreset;
 #   P11 pickPreset shows PresetSheet.count before it opens showPresetPreview;
 #   P12 applyPreset returns to Profile home (showConfirm), never to Preferences;
@@ -212,12 +215,15 @@ pins() {
 
   # P9: the card on Profile home, guarded, once, between the Update card and the ScrollView that shows ll
   # (NWP-20261122-22: there is no menu card after it any more).
+  # NWP-20261220-12: the card is the "This session" card's PRIVACY row, drawn in case PRIVACY (the line after it),
+  # and SessionTab.parts gives PRIVACY exactly under PresetPicker.cardShown(local, offline).
   b=$(meth "$paf" showConfirm)
-  k='if (PresetPicker.cardShown(local, offline)) addPrivacyLevelCard(ll);'
-  g=$(first_line "$b" "$k"); w=$(first_line "$b" "addUpdateCard(ll"); v=$(first_line "$b" "sc.addView(ll);")
-  if [ -z "$g" ] || [ -z "$w" ] || [ -z "$v" ] || [ "$g" -lt "$w" ] || [ "$g" -gt "$v" ] || [ "$(count "$b" "$k")" -ne 1 ] \
-     || [ "$(count "$b" "addPrivacyLevelCard(")" -ne 1 ]; then
-    echo "  FAIL  P9 showConfirm does not add the card once, under PresetPicker.cardShown(local, offline), after the Update card and before ll is shown" >&2; bad=1
+  k='addPrivacyLevelCard(shortcuts);'
+  g=$(first_line "$b" "$k"); w=$(first_line "$b" "case PRIVACY:"); v=$(first_line "$b" "sc.addView(ll);")
+  if [ -z "$g" ] || [ -z "$w" ] || [ -z "$v" ] || [ "$g" -ne "$((w + 1))" ] || [ "$g" -gt "$v" ] \
+     || [ "$(count "$b" "$k")" -ne 1 ] || [ "$(count "$b" "addPrivacyLevelCard(")" -ne 1 ] \
+     || [ "$(count "$(cat "$SRC/SessionTab.java")" "if (PresetPicker.cardShown(local, offline)) out[n++] = Part.PRIVACY;")" -ne 1 ]; then
+    echo "  FAIL  P9 showConfirm does not add the card once, in case PRIVACY (SessionTab.parts: PresetPicker.cardShown(local, offline)), before ll is shown" >&2; bad=1
   fi
   [ "$(count "$pa" "addPrivacyLevelCard(")" -eq 2 ] \
     || { echo "  FAIL  P9 addPrivacyLevelCard is not declared once and called once (from showConfirm)" >&2; bad=1; }
@@ -328,10 +334,10 @@ mut "M18 the card hidden offline"                class 's/return !local \|\| off
 mut "M19 the count step skipped"                 pa    's/(\n *)SheetDialog\.confirm\(this, PresetSheet\.count\(.*?, null\);/${1}showPresetPreview(picked, cur, c);/s' || fails=$((fails+1))
 mut "M20 scalePos off by one"                    class 's/return SCALE\.indexOf\(shown\);/return SCALE.indexOf(shown) + 1;/' || fails=$((fails+1))
 mut "M21 Custom placed on the scale"             class 's/(static final List<String> SCALE = Collections\.unmodifiableList\(new ArrayList<>\()ProfilePresets\.PRESETS\)\);/${1}Arrays.asList("Unshielded", "Standard", "Hardened", "Isolated", "Zero", "Custom")));/' || fails=$((fails+1))
-mut "M22 the card unguarded on Profile home"     pa    's/if \(PresetPicker\.cardShown\(local, offline\)\) addPrivacyLevelCard\(ll\);/addPrivacyLevelCard(ll);/' || fails=$((fails+1))
+mut "M22 the card unguarded on Profile home"     pa    's/(\n *)(case PRIVACY:\n *addPrivacyLevelCard\(shortcuts\);\n *break;)/$1default: addPrivacyLevelCard(shortcuts); break;$1$2/' || fails=$((fails+1))
 mut "M23 Apply returns to Preferences"           pa    's/(private void applyPreset\(.*?)showConfirm\(\);/${1}showPreferences();/s' || fails=$((fails+1))
 mut "M24 the dropdown always lists Custom"       class 's/if \(savedCustom\) c\.add\(ProfilePresets\.CUSTOM\);/c.add(ProfilePresets.CUSTOM);/' || fails=$((fails+1))
 mut "M25 a preview link line changed"            pa    's/boolean offered = tie \? !"LOCAL"\.equals\(sessionType\)/boolean offered = tie ? true/' || fails=$((fails+1))
 mut "M26 Unshielded says every new app is Auto"  class 's/new store apps start on Auto, others On-demand/new apps start on Auto/' || fails=$((fails+1))
-mut "M27 the card added after ll is shown"       pa    's/\n *if \(PresetPicker\.cardShown\(local, offline\)\) addPrivacyLevelCard\(ll\);(.*?\n( *)sc\.addView\(ll\);)/$1\n$2if (PresetPicker.cardShown(local, offline)) addPrivacyLevelCard(ll);/s' || fails=$((fails+1))
+mut "M27 the card added after ll is shown"       pa    's/(case PRIVACY:\n *)addPrivacyLevelCard\(shortcuts\);(.*?\n( *)sc\.addView\(ll\);)/$1$2\n$3if (PresetPicker.cardShown(local, offline)) addPrivacyLevelCard(ll);/s' || fails=$((fails+1))
 [ "$fails" -eq 0 ] && echo "== all 27 mutations convicted" || { echo "== $fails mutation(s) not convicted"; exit 1; }

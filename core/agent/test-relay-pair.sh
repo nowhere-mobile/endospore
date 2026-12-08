@@ -2,6 +2,8 @@
 # test-relay-pair.sh [--mutate] -- runs relay_pair_test.go (NWP-20261214-02): call relay R2, the pairing half. The
 # profile's relay keypair and per-SIM switch sealed in the vault, phone A's record in relay-pairs (trusted only when it
 # reads back), the session verbs RELAY-PAIR, RELAY-OFF and RELAY-STATUS, and the record deleted with the binding.
+# NWP-20261223-06: the profile's kept ring endpoint in the vault (RELAY-ENDPOINT, RELAY-ENDPOINT-GET) and an unchanged
+# RELAY-PAIR that mints no device key and writes nothing (the TestRelayEndpoint and TestRelayPair_ tests).
 # --mutate re-runs it against a COPY of core/agent under a temp root, relay_pair.go, bindings.go and main.go broken in
 # turn; the checked-out tree is never touched. Each mutant must be CONVICTED by a `--- FAIL` that names its assertion;
 # one that fails to apply, or fails to compile, counts as a failure. The control mutant (a comment) must SURVIVE.
@@ -12,7 +14,7 @@ W=$(mktemp -d) || exit 2
 trap 'rm -rf "$W"' EXIT
 mkdir -p "$W/gotmp" "$W/tmp"
 export GOTMPDIR="$W/gotmp" TMPDIR="$W/tmp"
-RUN=(go test -count=1 -run '^TestRelayPair' .)
+RUN=(go test -count=1 -run '^TestRelay(Pair|Endpoint)' .)
 
 out=$("${RUN[@]}" 2>&1); rc=$?
 report_plain_run "$rc" "$out" || exit 1
@@ -81,5 +83,21 @@ mut "M18 RELAY-STATUS drops the label field (NWP-20261217-11)" relay_pair.go 'sb
   'P7: RELAY-STATUS label field'
 mut "M19 an empty label is not written as - (NWP-20261217-11)" relay_pair.go 'label := "-"' 'label := ""' \
   'P7: RELAY-STATUS label field'
+mut "M20 the unchanged pairing skips the device key check (NWP-20261223-06)" relay_pair.go 'i >= 0 && rs\.Sims\[i\]\.Dev == rec\.DevPub \{' 'i >= 0 {' \
+  'E6: RELAY-PAIR with the vault naming another device key'
+mut "M21 the unchanged pairing still writes the record (NWP-20261223-06)" relay_pair.go '(\t+)(return errRelayUnchanged // an unchanged pairing)' '\1_ = putRelayPair(rec)\n\1\2' \
+  'E6: an unchanged RELAY-PAIR rewrote relay-pairs'
+mut "M22 RELAY-ENDPOINT publishes an unchanged endpoint (NWP-20261223-06)" relay_pair.go 'if rs\.Ep == ep \{' 'if false {' \
+  'E2: RELAY-ENDPOINT of the kept endpoint'
+mut "M23 RELAY-ENDPOINT creates a relay field (NWP-20261223-06)" relay_pair.go 'if rs == nil \{ // the relay was never turned on: nothing is kept, no keypair is minted\n(\t+)return errRelayUnchanged' 'if rs == nil {\n\1if rs, err = newRelaySealed(); err != nil {\n\1\treturn err\n\1}' \
+  'E3: RELAY-ENDPOINT with no relay field'
+mut "M24 RELAY-ENDPOINT-GET not gated by the flag (NWP-20261223-06)" relay_pair.go '(func handleRelayEndpointGet.*?)if !relayFlagOn\(\) \{' '\1if false {' \
+  'E4: RELAY-ENDPOINT-GET with the flag off'
+mut "M25 RELAY-PAIR does not keep its endpoint (NWP-20261223-06)" relay_pair.go '\n\t+rs\.Ep = ep\n(\t+\}\n\t+return sealRelay\(cur, dk, rs\)\n\t+\}\)\n\t+\}\)\n\tif errors\.Is\(err, errRelayUnchanged\) \{ // nothing was written)' '\n\1' \
+  'E7: RELAY-PAIR did not keep its endpoint in the vault'
+mut "M26 an empty endpoint clears the kept one (NWP-20261223-06)" relay_pair.go 'if ep != "" \{ // an empty endpoint never clears the kept one' 'if true {' \
+  'E8: an empty endpoint cleared the kept endpoint'
+mut "M27 RELAY-ENDPOINT not dispatched (NWP-20261223-06)" main.go 'if name == "RELAY-ENDPOINT" \{' 'if name == "RELAY-ENDPOINT-X" {' \
+  'E9: RELAY-ENDPOINT through handleLogin'
 mut "C1 control: a comment changed" relay_pair.go '// newRelayDeviceKey mints' '// newRelayDeviceKey makes' ''
 [ "$fails" -eq 0 ] && echo "== all mutations convicted, the control survived" || { echo "== $fails mutation(s) not as required"; exit 1; }

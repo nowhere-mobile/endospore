@@ -104,7 +104,7 @@ pin_block "readPrefsText reads the whole of PREFS_FILE, the file setPref writes,
     }
 EOF
 
-pin_block "the switch: its state is the stored choice; a tap writes \"1\"/\"\" first and then always asks for APPLY-LOCATION; a failed write redraws the screen from the file and toasts what the file holds; a toast only for the choice still stored" <<'EOF'
+pin_block "the switch: its state is the stored choice; a tap writes \"1\"/\"\" first and then always asks for APPLY-LOCATION; a failed write redraws the screen from the file and says what the file holds; a notice only for the choice still stored: a failed or unconfirmed change in a WARNING sheet, a confirmed on in a ROUTINE sheet, a confirmed off (an echo of the switch) in none (NWP-20261225-18)" <<'EOF'
         sw.setChecked(locPrefOn(readPrefValue(key)));
         sw.setOnCheckedChangeListener((b, on) -> {
             final boolean saved = setPref(key, on ? "1" : "");
@@ -118,8 +118,10 @@ pin_block "the switch: its state is the stored choice; a tap writes \"1\"/\"\" f
                     boolean stillChosen = locPrefOn(readPrefValue(key)) == want;
                     String t = saved ? locApplyToast(title, key, on, reply, stillChosen)
                             : locNotSavedToast(title, key, want, reply, stillChosen);
-                    if (t != null) android.widget.Toast.makeText(ProfileActivity.this, t,
-                            android.widget.Toast.LENGTH_LONG).show();
+                    // NWP-20261225-18: a failed or unconfirmed change is a failure; a confirmed on carries the session
+                    // limit; a confirmed off is an echo of the switch, so it says nothing.
+                    if (!saved || !locApplied(reply, key, on)) noticeSheet(PopupSheet.Tone.WARNING, t);
+                    else if (on) noticeSheet(PopupSheet.Tone.ROUTINE, t);
                 });
             });
         });

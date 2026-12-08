@@ -16,6 +16,8 @@
 #      must match, LOGOFF the control that must not)
 #   C5 the five reader bodies use DaemonReadCap.forRequest(msg) and hold no literal 90000
 #   C6 the Your data poll verbs (GET-SEAL-LANDED, GET-SYNC-INTERVAL, SEAL-STATUS) are QUICK
+#   C7 NWP-20261225-20: the gate's tap probes GET-COLDLOCK and GET-COLDLOCK-PENDING are QUICK (10000 ms) and both
+#      are in concurrentSafeCmd's case list
 #
 # The driver loads DaemonReadCap by reflection, so it compiles against a tree without the class and every check
 # fails there one by one. It needs a JDK and FAILS when there is none: javac/java come from PATH, then the build
@@ -72,7 +74,9 @@ import java.util.regex.Pattern;
 
 public class DaemonReadCapCases {
     // Independent of DaemonReadCap.QUICK, so removing a verb there cannot remove its case here.
-    static final List<String> EXPECT_QUICK = Arrays.asList("SEAL-STATUS", "GET-SYNC-INTERVAL", "GET-SEAL-LANDED");
+    static final List<String> EXPECT_QUICK = Arrays.asList("SEAL-STATUS", "GET-SYNC-INTERVAL", "GET-SEAL-LANDED",
+            "GET-COLDLOCK", "GET-COLDLOCK-PENDING");
+    static final List<String> TAP_PROBES = Arrays.asList("GET-COLDLOCK", "GET-COLDLOCK-PENDING");
     static final List<String> YOUR_DATA_POLL = Arrays.asList("GET-SEAL-LANDED", "GET-SYNC-INTERVAL", "SEAL-STATUS");
     static int fails = 0, n = 0;
     static Method forRequest;
@@ -199,6 +203,16 @@ public class DaemonReadCapCases {
         check("C6 the Your data poll verbs are QUICK", forRequest != null && c6.isEmpty(),
                 forRequest == null ? "no DaemonReadCap" + loadErr : "not QUICK: " + c6);
 
+        List<String> c7 = new ArrayList<>();
+        for (String v : TAP_PROBES) {
+            Integer got = cap(v + "\n");
+            if (quick == null || !quick.contains(v) || got == null || got != 10000) c7.add(v + " not QUICK");
+            if (!cases.contains(v)) c7.add(v + " not in concurrentSafeCmd");
+        }
+        check("C7 the gate's cold-lock probes are QUICK and in concurrentSafeCmd",
+                forRequest != null && cases.contains("SEAL-STATUS") && !cases.contains("LOGOFF") && c7.isEmpty(),
+                forRequest == null ? "no DaemonReadCap" + loadErr : c7.toString());
+
         if (fails > 0) { System.out.println(fails + " of " + n + " FAILED"); System.exit(1); }
         System.out.println("ALL " + n + " PASS");
     }
@@ -220,10 +234,10 @@ run "$CAP" "$PA" "$CA" "$MAINGO" || { echo "FAILED"; exit 1; }
 
 command -v perl >/dev/null 2>&1 || { echo "FAIL: --mutate needs perl, and there is none -- refusing to report" >&2; exit 1; }
 echo "== mutations (each must be CONVICTED by its named check; a mutant that does not apply or compile proves nothing)"
-mut() { # mut <label> cap|pa|ca <perl-expr> <check the mutant must fail, or SURVIVE for the control>
+mut() { # mut <label> cap|pa|ca|go <perl-expr> <check the mutant must fail, or SURVIVE for the control>
   local d f out rc orig
   d=$(mktemp -d -p "$W")
-  case "$2" in cap) orig=$CAP ;; pa) orig=$PA ;; ca) orig=$CA ;; *) echo "  ERROR     $1 -- bad target $2"; return 1 ;; esac
+  case "$2" in cap) orig=$CAP ;; pa) orig=$PA ;; ca) orig=$CA ;; go) orig=$MAINGO ;; *) echo "  ERROR     $1 -- bad target $2"; return 1 ;; esac
   f="$d/$(basename "$orig")"
   cp "$orig" "$f"
   if ! perl -0pi -e "$3" "$f"; then echo "  ERROR     $1 -- perl failed"; return 1; fi
@@ -232,6 +246,7 @@ mut() { # mut <label> cap|pa|ca <perl-expr> <check the mutant must fail, or SURV
     cap) out=$(run "$f" "$PA" "$CA" "$MAINGO" 2>&1); rc=$? ;;
     pa) out=$(run "$CAP" "$f" "$CA" "$MAINGO" 2>&1); rc=$? ;;
     ca) out=$(run "$CAP" "$PA" "$f" "$MAINGO" 2>&1); rc=$? ;;
+    go) out=$(run "$CAP" "$PA" "$CA" "$f" 2>&1); rc=$? ;;
   esac
   if [ "$4" = SURVIVE ]; then
     if [ "$rc" -eq 0 ]; then echo "  survived  $1 (control)"; return 0; fi
@@ -273,6 +288,14 @@ mut "m10 ChooserActivity.sendDaemon back to 90000" ca \
 mut "m11 ChooserActivity.createStreaming back to 90000" ca \
   's/(private String createStreaming\(String msg\) \{.*?)s\.setSoTimeout\(DaemonReadCap\.forRequest\(msg\)\);/${1}s.setSoTimeout(90000);/s' \
   "C5 the five readers take their cap from DaemonReadCap" || fails=$((fails+1))
+mut "m12 GET-COLDLOCK dropped from QUICK" cap 's/\n\s*"GET-COLDLOCK",//' \
+  "C7 the gate's cold-lock probes are QUICK and in concurrentSafeCmd" || fails=$((fails+1))
+mut "m13 GET-COLDLOCK-PENDING dropped from QUICK" cap 's/\n\s*"GET-COLDLOCK-PENDING",//' \
+  "C7 the gate's cold-lock probes are QUICK and in concurrentSafeCmd" || fails=$((fails+1))
+mut "m14 GET-COLDLOCK-PENDING dropped from concurrentSafeCmd" go 's/\n\t\t"GET-COLDLOCK-PENDING",//' \
+  "C7 the gate's cold-lock probes are QUICK and in concurrentSafeCmd" || fails=$((fails+1))
+mut "m15 GET-COLDLOCK dropped from concurrentSafeCmd" go 's/"STATUS", "GET-COLDLOCK", "OTA-STATUS",/"STATUS", "OTA-STATUS",/' \
+  "C7 the gate's cold-lock probes are QUICK and in concurrentSafeCmd" || fails=$((fails+1))
 mut "control: a comment's wording" cap 's/the cap every daemon read had before/the read cap every daemon read had before/' \
   SURVIVE || fails=$((fails+1))
 [ "$fails" -eq 0 ] && echo "== all mutations convicted, the control survived" || { echo "== $fails mutation(s) not as required"; exit 1; }

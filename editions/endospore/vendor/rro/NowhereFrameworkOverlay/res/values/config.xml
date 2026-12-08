@@ -18,4 +18,17 @@
       LineageOS 22.2 has no such flag, so Diaspore needs nothing here.
     -->
     <bool name="config_allowAlarmsOnStoppedUsers">false</bool>
+    <!--
+      NWP-20261205-20 (docs/fleet-lock-design.md sections 2.1 and 7, check 7). PersistentDataBlockService lets exactly
+      one package (by uid, in the main user) read and write the reset-surviving persistent data block; root aside, no
+      other caller passes its enforceUid. GrapheneOS leaves the slot empty (measured on lynx and husky 2026-12-06:
+      `cmd overlay lookup android android:string/config_persistentDataPackageName` printed nothing), so naming the
+      chooser takes a free slot and displaces no one. The fleet enrolment record will live in that block.
+      What else the name changes, read from the GrapheneOS 2026110200 tree: DevicePolicyManagerService reports
+      isFactoryResetProtectionPolicySupported() true and notifies this package when the FRP policy changes (the
+      chooser has no receiver for it). FRP itself, the FRP secret and its automatic deactivation do not read it.
+      The service find needs no sepolicy rule: AOSP's app.te already allows every appdomain except the isolated,
+      ephemeral, pcc and sdk-sandbox ones to find persistent_data_block_service, and nowhere_chooser is an app_domain.
+    -->
+    <string name="config_persistentDataPackageName" translatable="false">com.nowhere.chooser</string>
 </resources>

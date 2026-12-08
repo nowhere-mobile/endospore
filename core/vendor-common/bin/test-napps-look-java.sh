@@ -429,6 +429,9 @@ mut "N8 the Your apps line's words changed" $AD_ 's/" comes back after you sign 
 mut 'N9 "Pinned" without a cert' napps/NappsBadges.java 's/if \(signingCert != null && !signingCert\.trim\(\)\.isEmpty\(\)\) out\.add/out.add/' 'F2'
 mut 'N10 a colour literal in AppDetailActivity' $AD_ 's/root\.setBackgroundColor\(p\.bg\);/root.setBackgroundColor(0xFF0B0F14);/' 'S1 a colour literal in AppDetailActivity'
 mut 'N11 AppDetailActivity reads the look after super.onCreate' $AD_ 's/(\n[ \t]*light = NappsLook\.light\([^\n]*)(.*?super\.onCreate\(b\);)/$2$1/s' 'D1'
+# NWP-20261223-13: the vendor source id "bitwarden" is labelled "Bitwarden repo".
+mut 'N12 the bitwarden arm removed (the raw id shows)' napps/NappsBadges.java 's/\n[ \t]*case "bitwarden": return "Bitwarden repo";//' 'B5 source bitwarden'
+mut 'N13 the Bitwarden repo label word changed' napps/NappsBadges.java 's/return "Bitwarden repo";/return "Bitwarden repository";/' 'B5 source bitwarden'
 echo "--mutate: $((total - fails))/$total convicted"
 [ "$fails" = 0 ] || { echo "FAILED: $fails mutant(s) not convicted"; exit 1; }
 echo "all mutants convicted"

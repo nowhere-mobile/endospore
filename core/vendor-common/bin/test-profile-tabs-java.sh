@@ -201,6 +201,7 @@ public class ProbeHarness {
     void subScreen() { shownTab = null; shownView = new Object(); contentDraws++; }
     void sweepGoogleMarks() {}
     void openUpdateIfAsked() {}
+    void openDataIfAsked() {} // NWP-20261218-10: the free-full notice's tap, a no-op here
 
     void apply(Result r) {
 //BODY

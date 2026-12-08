@@ -868,11 +868,27 @@ func runMediad(args []string) {
 	if len(args) >= 7 {
 		lander = startBgLander(base, name+"#media", pass, args[5], stateDir, allMounts)
 	}
-	if len(allMounts) == 0 && lander == nil {
+	// NWP-20261218-14: with the #media scope, mediad also does Delete from store's deletes (delete_media_folder.go), so
+	// it stays up for the session even with no mount and no background restore: a profile whose media all restored
+	// inline still has files the confirmed plan deletes.
+	deleter := deleteMediaWorkerWanted(args, stateDir)
+	if len(allMounts) == 0 && lander == nil && !deleter {
 		dlog("mediad: nothing mounted -> exiting")
 		return
 	}
 	dlog("mediad: serving %d overlay(s) total for %q", len(allMounts), name)
+	if deleter {
+		// RF-007: the #media key proves a restored file's content before mediad unlinks it; read only on a request.
+		// RF-008: the worker takes only this session's requests (the session user is the media root's last component).
+		startDeleteMediaWorker(stateDir, args[5], deleteMediaSessionTag(name, pass, filepath.Base(filepath.Clean(args[5]))), func() []byte {
+			var key []byte
+			var ok bool
+			if recovered(func() { key, _, ok = resolveKey(base, name+"#media", pass) }) != nil || !ok {
+				return nil
+			}
+			return key
+		})
+	}
 	announceMediaOverlays(stateDir, mediaMounts)
 	// NWP-20261205-08: publish the read-latency counts (numbers only) for the in-session issue report.
 	if stateDir != "" {
@@ -883,7 +899,7 @@ func runMediad(args []string) {
 
 	// Serve until told to stop; then unmount every overlay + drop its bind, so no stale FUSE mount is left
 	// behind. NEVER blanket-abort /sys/fs/fuse/connections -- that kills Android's own storage FUSE (spike).
-	if !mediadServe(ch, len(allMounts) > 0, lander.doneC()) {
+	if !mediadServe(ch, len(allMounts) > 0 || deleter, lander.doneC()) {
 		dlog("mediad: background restore finished, nothing mounted -> exiting")
 		return
 	}

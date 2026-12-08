@@ -44,26 +44,32 @@ final class GateHelpPages {
             "Emergency call, at the bottom right, opens the emergency dialer.",
         },
         { // page 1: Gate settings
-            // ChooserActivity: the sliders icon (content description "Settings"); buildSettingsScreen: settingsRow("Wi-Fi",
-            // "Join a network")
-            "The sliders at the top right open Settings. Wi-Fi: join a network.",
-            // GateAirplane.ROW "Airplane mode", GateAirplane.SUB
-            "Airplane mode: a sign-in with it on is an offline session.",
+            // NWP-20261224-07 (docs/product-decisions.md 2026-12-03): the gate's own shade (GateShade): its handle at the
+            // top edge, Brightness, the sun/moon, Owner settings, Help and Settings. NWP-20261225-14: its tiles
+            // GateShade.WIFI "Wi-Fi" and GateAirplane.ROW "Airplane mode" (buildGateShade)
+            "Swipe down from the top, or tap the handle, for Wi-Fi, Airplane mode and brightness. Find light and "
+                    + "dark, Owner settings, Help and Settings there too.",
+            // ChooserActivity: the shade's sliders button (label and description "Settings"); buildSettingsScreen:
+            // settingsRow("Wi-Fi", "Join a network")
+            "Tap Settings in the shade. Wi-Fi: join a network.",
+            // NWP-20261225-14: the shade's Airplane mode tile (GateAirplane.ROW) and its line GateAirplane.SUB; gate
+            // Settings has no Airplane mode row
+            "Airplane mode is a tile in the shade. A sign-in with it on is an offline session.",
             // buildSettingsScreen: "Software update", "Check for updates", "Install update"; the "Update available"
             // line's link "what's new" (showOtaNotes)
             "Software update: tap Check for updates, then Install update. Tap what's new to read what is in it.",
             // OtaUpdate.settingsDetail: "Required, install by <date>. <reason>" / ", overdue since <date>"
             "A required update shows Required, install by and a date. After that date it shows overdue.",
-            // ChooserActivity: lookGlyph (left of helpIcon "?"), toggleGateLook; GONE while the gate's prefs hold
+            // ChooserActivity: lookGlyph, the shade's first button, toggleGateLook; GONE while the gate's prefs hold
             // GateLookGlyph.OWNER_ONLY_KEY (buildGateLookScreen: GateLookCopy.OWNER_ONLY, NWP-20261124-15)
-            "The sun or moon left of ? switches between light and dark, unless the owner has locked the look in Owner "
-                    + "settings.",
+            "The sun or moon in the shade switches between light and dark, unless the owner has locked the look in "
+                    + "Owner settings.",
         },
         { // page 2: Owner settings
             // NWP-20261211-10 draft (the B3 gate), merge-gated: Chester approves the words before merge.
-            // ChooserActivity: ownerGlyph (content description "Owner settings") in the top bar, left of lookGlyph;
-            // buildOwnerVerifyScreen field("device passphrase")
-            "Owner settings: the shield at the top right. Your device passphrase opens it.",
+            // ChooserActivity: ownerGlyph (content description "Owner settings") in the gate's shade, after lookGlyph
+            // (NWP-20261224-07); buildOwnerVerifyScreen field("device passphrase")
+            "Owner settings: the shield in the shade. Your device passphrase opens it.",
             // buildOwnerGroup, This phone: osRow(p, key, "Device passphrase", "Change the passphrase that opens Owner settings")
             "This phone › Device passphrase: change the passphrase that opens Owner settings.",
             // buildOwnerGroup, Lines & calls: osRow(p, key, "SIM lines", "Bind a SIM to the profile(s) it belongs to")

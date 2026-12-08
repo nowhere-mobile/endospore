@@ -77,6 +77,9 @@ func headBlobGet(base, hash string) []byte {
 // prefetchHeadBlobs resolves the six login scopes' heads and stages their blobs. Safe to call from the
 // long-lived daemon: every panic path (getBlob's fail on a flaky store, offline retries exhausting) is
 // recovered, and the goroutines it spawns each recover independently.
+// prefetchScopeSuffixes are the scopes prefetchHeadBlobs warms, "" the bare vault (see the note in its body).
+var prefetchScopeSuffixes = []string{"", "#de", "#sys", "#media", "#apps", "#keys", "#drm"}
+
 func prefetchHeadBlobs(base, name, pass string) {
 	defer func() { recover() }()
 	if headBlobCacheDir() == "" || name == "" || pass == "" {
@@ -84,9 +87,13 @@ func prefetchHeadBlobs(base, name, pass string) {
 	}
 	t0 := time.Now()
 
-	// The six scopes of a login, matching nowhere_roamd.sh's in) chain: the bare vault, then #de, #sys,
-	// #media, #apps, #keys. (#wallet is daemon-side and small; the media tiers ride #media.)
-	scopes := []string{name, name + "#de", name + "#sys", name + "#media", name + "#apps", name + "#keys"}
+	// The seven scopes of a login, matching nowhere_roamd.sh's in) chain: the bare vault, then #de, #sys,
+	// #media, #apps, #keys, and #drm (NWP-20261219-01, lane K beside #keys). (#wallet is daemon-side and small; the
+	// media tiers ride #media.)
+	scopes := make([]string, 0, len(prefetchScopeSuffixes))
+	for _, s := range prefetchScopeSuffixes {
+		scopes = append(scopes, name+s)
+	}
 
 	// Phase 0 -- derive the refs SERIALLY. Each scoped name is its own Argon2 (64 MiB, 4 threads); serial
 	// keeps peak memory at one derivation, and the daemon's process-wide memo keeps every later use (the

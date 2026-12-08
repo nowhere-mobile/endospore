@@ -726,6 +726,16 @@ func TestConvergeDoubt(t *testing.T) {
 			t.Fatalf("unindexed remote: %q\n%s", cvLine(l, "de"), l)
 		}
 	})
+	t.Run("unindexed-base", func(t *testing.T) { // NWP-20261225-12: a head with no index at all, neither pidx nor punk
+		pkgSumOff = true
+		t.Cleanup(func() { pkgSumOff = false })
+		ps := cvWorld(t, "cvdoubt5", "1", 2, "com.a.x")
+		pkgSumOff = false
+		_, l := ps[1].sealIn("v1", "")
+		if !strings.Contains(cvLine(l, "vault"), "why=unindexed-base") {
+			t.Fatalf("unindexed base: %q\n%s", cvLine(l, "vault"), l)
+		}
+	})
 	t.Run("uncarryable", func(t *testing.T) {
 		ps := cvWorld(t, "cvdoubt3", "1", 2, "com.a.x")
 		a, b := ps[0], ps[1]
@@ -1071,5 +1081,275 @@ func TestConvergeRemovedLocalDiscard(t *testing.T) {
 		if c.mode == "1" {
 			cvWant(t, b, c.scope, "com.a.x", "A "+c.scope)
 		}
+	}
+}
+
+// ---------------------------------------------------------------------------------------------------
+// NWP-20261225-12: unknown units (a head that carried a unit unread with no known digest)
+// ---------------------------------------------------------------------------------------------------
+
+// cvUnfetched is this phone not having fetched pkg's data: pkg leaves its vault and #de trees, and the next seal of
+// those scopes carries it unread from the stored head (NOWHERE_UNFETCHED_LIST). cvFetched ends it.
+func (p *cvPhone) cvUnfetched(pkg string) {
+	p.t.Helper()
+	for _, sc := range []string{"", "#de"} {
+		os.RemoveAll(filepath.Join(p.dirs[sc], pkg))
+	}
+	p.t.Setenv("NOWHERE_UNFETCHED_LIST", unfList(p.t, pkg))
+}
+
+func cvFetched(t *testing.T) { t.Setenv("NOWHERE_UNFETCHED_LIST", "") }
+
+// cvPartial requires the stored vault and #de heads to be partial: no pidx, punk exactly [unk].
+func cvPartial(t *testing.T, p *cvPhone, unk string) {
+	t.Helper()
+	for _, sc := range []string{"", "#de"} {
+		var m chunkManifest
+		p.do(func() { _, m, _ = convergeRemoteHead(p.base, p.name+sc, p.pass) })
+		if _, u, ok := pkgSumPartOf(m); m.PkgIdx || !ok || len(u) != 1 || !u[unk] {
+			t.Fatalf("fixture: scope %q head is not partial (pidx %v, punk %q)", sc, m.PkgIdx, m.PkgUnk)
+		}
+	}
+}
+
+// cvUnkWorld is frankel 0.5.62's shape on two phones: the profile was seeded by a build that did not index, then
+// phone 0 sealed the vault and #de with unk carried unread, so those heads are partial (every other unit's digest,
+// punk naming unk). Both phones then sign in again: their vault and #de bases are partial.
+func cvUnkWorld(t *testing.T, name, unk string, pkgs ...string) []*cvPhone {
+	t.Helper()
+	pkgSumOff = true
+	t.Cleanup(func() { pkgSumOff = false })
+	ps := cvWorld(t, name, "1", 2, append(append([]string{}, pkgs...), unk)...)
+	pkgSumOff = false
+	ps[0].cvUnfetched(unk)
+	ps[0].save("p0")
+	cvFetched(t)
+	cvPartial(t, ps[0], unk)
+	for _, p := range ps {
+		p.login()
+	}
+	return ps
+}
+
+// cvGoneHead writes an #apps head whose Gone names pkg (another phone deleted it).
+func cvGoneHead(p *cvPhone, pkg string) {
+	p.do(func() {
+		dk := deriveKey(p.name+"#apps", p.pass)
+		mj, _ := json.Marshal(chunkManifest{Version: 1, Gone: map[string]int64{pkg: 1}})
+		putHead(p.base, p.name+"#apps", p.pass, postBlob(p.base, seal(dk, append(append([]byte{}, cdcMagic...), mj...))))
+	})
+}
+
+// C1: bases with an unknown unit (and a stored head that knows it again). The known units converge: A's change is
+// carried, B's own change is kept. The unknown unit takes today's path in every scope (one verdict per unit): B's
+// copy is published, nothing of it is carried, deleted, discarded or pinned, and the scope reads unknown=1 doubt=0.
+func TestConvergeUnknownUnits(t *testing.T) {
+	const unk = "com.u.k"
+	ps := cvUnkWorld(t, "cvunk1", unk, "com.a.x", "com.b.y")
+	a, b := ps[0], ps[1]
+	a.change("com.a.x", "A", cvAllScopes...)
+	a.change(unk, "A", cvAllScopes...)
+	if ln := cvLine(a.save("k1"), "vault"); !strings.Contains(ln, " unknown=1 doubt=0 ") {
+		t.Fatalf("A's vault line over a partial base and head: %q", ln)
+	}
+	b.change("com.b.y", "B", cvAllScopes...)
+	b.change(unk, "B", cvAllScopes...)
+	l := b.save("k2")
+	for _, sc := range cvAllScopes {
+		cvWant(t, b, sc, "com.a.x", "A "+sc)
+		cvWant(t, b, sc, "com.b.y", "B "+sc)
+		cvWant(t, b, sc, unk, "B "+sc)
+	}
+	for _, w := range []string{"vault", "de"} {
+		ln := cvLine(l, w)
+		for _, want := range []string{" remote=1 ", " discard=0 ", " deleted=0 ", " pinned=0 unknown=1 doubt=0 "} {
+			if !strings.Contains(ln, want) {
+				t.Errorf("B's %s line lacks %q: %q", w, want, ln)
+			}
+		}
+	}
+	// keys knows the unit, but the round lists it unknown, so keys gives it no verdict either (one verdict per unit).
+	if ln := cvLine(l, "keys"); !strings.Contains(ln, " remote=1 ") || !strings.Contains(ln, " unknown=1 doubt=0 ") {
+		t.Errorf("B's keys line: %q", ln)
+	}
+	if d := cvDiscards(b); strings.Contains(d, unk) {
+		t.Errorf("the unknown unit was listed as a discard: %q", d)
+	}
+	b.do(func() {
+		if convergeLoadPins(b.name, b.pass)[unk] {
+			t.Error("the unknown unit was pinned")
+		}
+	})
+}
+
+// C2: the #apps head's Gone names a unit the stored head lists unknown. Its absence from the stored digests is not a
+// deletion: B's copy stays.
+func TestConvergeUnknownGone(t *testing.T) {
+	const unk = "com.u.k"
+	ps := cvWorld(t, "cvunk2", "1", 2, "com.a.x", unk)
+	a, b := ps[0], ps[1]
+	pkgSumOff = true // an older build seals: its heads are unindexed
+	t.Cleanup(func() { pkgSumOff = false })
+	a.save("g0", "", "#de")
+	pkgSumOff = false
+	a.cvUnfetched(unk)
+	a.save("g1", "", "#de")
+	cvFetched(t)
+	cvPartial(t, a, unk)
+	cvGoneHead(a, unk)
+	b.change("com.a.x", "B", "", "#de")
+	l := b.save("g2", "", "#de")
+	for _, sc := range []string{"", "#de"} {
+		cvWant(t, b, sc, unk, "seed "+unk+" "+sc)
+		cvWant(t, b, sc, "com.a.x", "B "+sc)
+	}
+	if ln := cvLine(l, "vault"); !strings.Contains(ln, " deleted=0 ") || !strings.Contains(ln, " unknown=1 doubt=0 ") {
+		t.Fatalf("B's vault line: %q", ln)
+	}
+}
+
+// C4: B's own seal is partial (it has not fetched the unknown unit) and B changed a unit A also changed. The partial
+// local index still counts: the loss is a discard, listed and counted.
+func TestConvergeUnknownDiscard(t *testing.T) {
+	const unk = "com.u.k"
+	ps := cvUnkWorld(t, "cvunk4", unk, "com.a.x")
+	a, b := ps[0], ps[1]
+	a.change("com.a.x", "A", cvAllScopes...)
+	a.cvUnfetched(unk)
+	a.save("q1")
+	cvFetched(t)
+	b.change("com.a.x", "B", cvAllScopes...)
+	b.cvUnfetched(unk)
+	l := b.save("q2")
+	cvFetched(t)
+	for _, sc := range cvAllScopes {
+		cvWant(t, b, sc, "com.a.x", "A "+sc)
+	}
+	if !strings.Contains(l, "0 without a digest, 1 unknown (NWP-20261209-02)") {
+		t.Fatalf("fixture: B's seal is not partial:\n%s", l)
+	}
+	if ln := cvLine(l, "vault"); !strings.Contains(ln, " discard=1 ") || !strings.Contains(ln, " unknown=1 doubt=0 ") {
+		t.Fatalf("B's vault line: %q", ln)
+	}
+	if d := cvDiscards(b); !strings.Contains(d, "com.a.x\tvault\t") {
+		t.Fatalf("B's discard list does not name the lost unit: %q", d)
+	}
+}
+
+// C5: a retry never takes a verdict on a unit its round could not judge: retake refuses a plan with an unknown unit,
+// and takes the same plan without one.
+func TestConvergeUnknownRetake(t *testing.T) {
+	t.Setenv("NOWHERE_STATE", t.TempDir())
+	d := "0123456789abcdef0123456789abcdef"
+	m := chunkManifest{Version: 2, Chunks: []string{"c0", "footer"}, PkgIdx: true, PkgSum: map[string]string{"com.a.x": d}}
+	run := func(unk map[string]bool) bool {
+		c := &convergeRun{profile: "cvunk5", plan: &convergePlan{mode: cvOn, unk: unk, bsum: map[string]string{"com.a.x": d}, pinned: map[string]bool{}},
+			local: map[string]string{"com.a.x": d}, walked: m, old: m}
+		_, ok := c.retake(m)
+		return ok
+	}
+	if !run(nil) {
+		t.Fatal("fixture: retake refused a plan with no unknown unit")
+	}
+	if run(map[string]bool{"com.u.k": true}) {
+		t.Fatal("retake took a verdict over a plan with an unknown unit")
+	}
+}
+
+// C6: the round collects a unit's unknown state even when the other side of that scope has no index. An unindexed
+// vault base, a pin on the unit and a partial stored head that lists it unknown: the unit never enters Remote, and
+// the round records it unknown.
+func TestConvergeUnknownUnindexedCounterpart(t *testing.T) {
+	t.Setenv("NOWHERE_STATE", t.TempDir())
+	t.Setenv("NOWHERE_CONVERGE", "1")
+	t.Setenv("NOWHERE_ROUND", "r6")
+	const bare, pass, unk = "cvunk6", "pw6", "com.u.k"
+	d := "0123456789abcdef0123456789abcdef"
+	convergeWriteBaseOf(profileRefV2(bare, pass), "h0", chunkManifest{Version: 2, Chunks: []string{"c0", "footer"}}, true)
+	if b, ok := convergeReadBase(profileRefV2(bare, pass)); !ok || b.Idx {
+		t.Fatalf("fixture: the vault base is not an unindexed base: %+v %v", b, ok)
+	}
+	convergePin(bare, pass, map[string]bool{unk: true})
+	rm := chunkManifest{Version: 2, Chunks: []string{"c1", "footer"}, PkgSum: map[string]string{"com.a.x": d}, PkgUnk: []string{unk}}
+	convergePlanRound("bad://nowhere", bare, pass, "h1", rm) // the other scopes' heads do not read: they are skipped
+	var r convergeRound
+	if !convergeRead(convergeRoundFile(bare, pass, "r6"), &r) {
+		t.Fatal("no round was written")
+	}
+	for _, u := range r.Remote {
+		if u == unk {
+			t.Fatalf("an unknown unit entered Remote when its base was unindexed: %v", r.Remote)
+		}
+	}
+	if len(r.Unk) != 1 || r.Unk[0] != unk {
+		t.Fatalf("the round does not record the unknown unit: %v", r.Unk)
+	}
+}
+
+// C7: one verdict per unit across scopes. The vault lists a unit unknown; #de holds its digest in the base and the
+// indexed #de head lacks it, and Gone names it. The #de plan neither deletes it nor gives it the remote side, and a
+// retry of that plan is refused.
+func TestConvergeUnknownGoneAcrossScopes(t *testing.T) {
+	t.Setenv("NOWHERE_STATE", t.TempDir())
+	t.Setenv("NOWHERE_CONVERGE", "1")
+	t.Setenv("NOWHERE_ROUND", "r7")
+	const bare, pass, unk = "cvunk7", "pw7", "com.u.k"
+	d := "0123456789abcdef0123456789abcdef"
+	vm := chunkManifest{Version: 2, Chunks: []string{"c0", "footer"}, PkgSum: map[string]string{"com.a.x": d}, PkgUnk: []string{unk}}
+	convergeWriteBaseOf(profileRefV2(bare, pass), "hv", vm, true)
+	de := chunkManifest{Version: 2, Chunks: []string{"c0", "footer"}, PkgIdx: true, PkgSum: map[string]string{"com.a.x": d, unk: d}}
+	convergeWriteBaseOf(profileRefV2(bare+"#de", pass), "hd0", de, true)
+	convergePlanRound("bad://nowhere", bare, pass, "hv", vm)
+	f := convergeRoundFile(bare, pass, "r7")
+	var r convergeRound
+	if !convergeRead(f, &r) {
+		t.Fatal("no round was written")
+	}
+	r.Heads["#de"], r.Gone = "hd1", []string{unk} // the #de head moved past the base, and the #apps head's Gone names it
+	if err := convergeWrite(f, r); err != nil {
+		t.Fatal(err)
+	}
+	rde := chunkManifest{Version: 2, Chunks: []string{"c2", "footer"}, PkgIdx: true, PkgSum: map[string]string{"com.a.x": d}}
+	p := convergePlanFor(bare+"#de", pass, "hd1", rde)
+	if p == nil || p.why != "" {
+		t.Fatalf("fixture: the #de plan is not a converging plan: %+v", p)
+	}
+	if p.del[unk] || p.remote[unk] {
+		t.Fatalf("Gone deletes #de while the same round keeps the unknown vault unit: del=%v remote=%v", p.del, p.remote)
+	}
+	if !p.unk[unk] {
+		t.Fatalf("the #de plan does not hold the round's unknown unit: %v", p.unk)
+	}
+}
+
+// C8: the round collects a base's unknown units even when that scope's stored head does not read. An indexed vault
+// base, a partial #de base that lists the unit unknown, and a pin on the unit; the #de head is unreadable. The unit
+// never enters Remote, and the round records it unknown (RF-001).
+func TestConvergeUnknownBaseUnreadableRemote(t *testing.T) {
+	t.Setenv("NOWHERE_STATE", t.TempDir())
+	t.Setenv("NOWHERE_CONVERGE", "1")
+	t.Setenv("NOWHERE_ROUND", "r8")
+	const bare, pass, unk = "cvunk8", "pw8", "com.u.k"
+	d := "0123456789abcdef0123456789abcdef"
+	vm := chunkManifest{Version: 2, Chunks: []string{"c0", "footer"}, PkgIdx: true, PkgSum: map[string]string{"com.a.x": d}}
+	convergeWriteBaseOf(profileRefV2(bare, pass), "hv", vm, true)
+	de := chunkManifest{Version: 2, Chunks: []string{"c0", "footer"}, PkgSum: map[string]string{"com.a.x": d}, PkgUnk: []string{unk}}
+	convergeWriteBaseOf(profileRefV2(bare+"#de", pass), "hd0", de, true)
+	if b, ok := convergeReadBase(profileRefV2(bare+"#de", pass)); !ok || len(b.Unk) != 1 || b.Unk[0] != unk {
+		t.Fatalf("fixture: the #de base is not a partial base listing %s: %+v %v", unk, b, ok)
+	}
+	convergePin(bare, pass, map[string]bool{unk: true})
+	convergePlanRound("bad://nowhere", bare, pass, "hv", vm) // the #de, #keys and #apps heads do not read
+	var r convergeRound
+	if !convergeRead(convergeRoundFile(bare, pass, "r8"), &r) {
+		t.Fatal("no round was written")
+	}
+	for _, u := range r.Remote {
+		if u == unk {
+			t.Fatalf("a unit unknown in a base whose stored head did not read entered Remote: %v", r.Remote)
+		}
+	}
+	if len(r.Unk) != 1 || r.Unk[0] != unk {
+		t.Fatalf("the round does not record the unknown unit: %v", r.Unk)
 	}
 }

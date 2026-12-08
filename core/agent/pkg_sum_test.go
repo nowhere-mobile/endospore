@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -445,23 +446,193 @@ func TestPkgSumUnindexed(t *testing.T) {
 		ucLine(t, out, "1 package(s) carried by span, 0 left to the guard")
 		return pksRaw(t, base, scope), first, m, out
 	}
-	t.Run("carried without a digest", func(t *testing.T) {
-		raw, _, _, out := carry(t, "pkgsum6", true)
-		for _, k := range []string{"psum", "pidx"} {
-			if _, ok := raw[k]; ok {
-				t.Errorf("the head holds %q although com.b was carried unread with no digest", k)
-			}
-		}
-		if !strings.Contains(out, "pkg sum index: 0 unit(s), 1 without a digest") {
-			t.Errorf("the pkg sum line does not count the unit without a digest:\n%s", out)
-		}
-	})
+	// NWP-20261225-12: a unit carried unread with no digest is unknown, not missing (it gave no index before).
+	t.Run("carried without a digest", pksUnknownCarry)
+	t.Run("partial reader", pksPartReader)
+	t.Run("deferred", pksUnknownDeferred)
 	t.Run("carried with its digest", func(t *testing.T) {
 		_, first, m, _ := carry(t, "pkgsum7", false)
 		if got, want := pksIndexed(t, m)[ucB], first.PkgSum[ucB]; got != want {
 			t.Errorf("the carried com.b digest is %q, want the first head's %q", got, want)
 		}
 	})
+}
+
+// NWP-20261225-12: a unit carried unread with no known digest is UNKNOWN, not missing. pksUnkPkgs are the frankel
+// shape's 18 held packages; pksUnkFiles holds their small files.
+var pksUnkPkgs = func() []string {
+	var l []string
+	for i := 1; i <= 18; i++ {
+		l = append(l, "com.example.u"+fmt.Sprintf("%02d", i))
+	}
+	return l
+}()
+
+func pksUnkFiles(pkgs ...string) map[string][]byte {
+	out := map[string][]byte{}
+	for i, p := range pkgs {
+		out[psHold(p)+"/shared_prefs/u.xml"] = []byte(strings.Repeat("held-"+p+" ", 200+i))
+	}
+	return out
+}
+
+// pksUnkSeal seals the tree files with carry unfetched into base and requires the carry to take every listed package.
+func pksUnkSeal(t *testing.T, base, scope string, files map[string][]byte, carry []string) (map[string]json.RawMessage, string) {
+	t.Helper()
+	t.Setenv("NOWHERE_UNFETCHED_LIST", unfList(t, carry...))
+	_, out := pksSeal(t, base, scope, psWrite(t, files))
+	ucLine(t, out, strconv.Itoa(len(carry))+" package(s) carried by span, 0 left to the guard")
+	return pksRaw(t, base, scope), out
+}
+
+// pksUnkHead requires a partial head: no pidx, punk exactly want, and psum holding ucA and none of want.
+func pksUnkHead(t *testing.T, raw map[string]json.RawMessage, want []string) map[string]string {
+	t.Helper()
+	if _, ok := raw["pidx"]; ok {
+		t.Errorf("the head holds pidx although %d unit(s) are unknown", len(want))
+	}
+	var unk []string
+	if b, ok := raw["punk"]; !ok {
+		t.Errorf("the head holds no punk")
+	} else if err := json.Unmarshal(b, &unk); err != nil {
+		t.Errorf("punk does not parse: %v", err)
+	}
+	if !reflect.DeepEqual(unk, want) {
+		t.Errorf("punk = %q, want %q", unk, want)
+	}
+	var sum map[string]string
+	if b, ok := raw["psum"]; !ok {
+		t.Errorf("the head holds no psum, though every other unit has a digest")
+	} else if err := json.Unmarshal(b, &sum); err != nil {
+		t.Errorf("psum does not parse: %v", err)
+	}
+	if !isPsumHex(sum[ucA]) {
+		t.Errorf("psum has no digest for %s: %v", ucA, sum)
+	}
+	for _, u := range want {
+		if _, has := sum[u]; has {
+			t.Errorf("unknown unit %s also has a digest", u)
+		}
+	}
+	return sum
+}
+
+// pksUnkLine requires the pkg sum line's counts and no unit name in it.
+func pksUnkLine(t *testing.T, out, want string) {
+	t.Helper()
+	var line string
+	for _, l := range strings.Split(out, "\n") {
+		if strings.Contains(l, "pkg sum index:") {
+			line = l
+		}
+	}
+	if !strings.Contains(line, want) {
+		t.Errorf("the pkg sum line is %q, want it to hold %q", line, want)
+	}
+	if strings.Contains(line, "com.") {
+		t.Errorf("the pkg sum line names a unit: %q", line)
+	}
+}
+
+// pksUnknownCarry is P1-P3 (TestPkgSumUnindexed "carried without a digest").
+func pksUnknownCarry(t *testing.T) {
+	pksEnv(t)
+	const scope = "pkgsumunk1"
+	all := ucUnion(ucAFiles(), pksUnkFiles(pksUnkPkgs...))
+	base := pksFirst(t, scope, psWrite(t, all))
+	// frankel 0.5.62: the stored head was written by a build that did not index.
+	ucPlantHead(t, base, scope, func(m *chunkManifest) { m.PkgSum, m.PkgIdx = nil, false })
+
+	// P1: 18 packages carried unread from the unindexed head.
+	raw, out := pksUnkSeal(t, base, scope, ucAFiles(), pksUnkPkgs)
+	pksUnkHead(t, raw, pksUnkPkgs)
+	pksUnkLine(t, out, " 0 without a digest, 18 unknown (NWP-20261209-02)")
+	if t.Failed() {
+		t.FailNow()
+	}
+
+	// P2: a later seal that reads one of them drops it from punk and digests it.
+	read, rest := pksUnkPkgs[0], pksUnkPkgs[1:]
+	raw, out = pksUnkSeal(t, base, scope, ucUnion(ucAFiles(), pksUnkFiles(read)), rest)
+	sum := pksUnkHead(t, raw, rest)
+	if !isPsumHex(sum[read]) {
+		t.Errorf("the unit read this seal has no digest: %v", sum)
+	}
+	pksUnkLine(t, out, " 0 without a digest, 17 unknown (NWP-20261209-02)")
+
+	// P3: carried again from that partial head, the units it lists unknown stay unknown, and the unit it knows keeps
+	// the digest it holds there.
+	raw, out = pksUnkSeal(t, base, scope, ucAFiles(), pksUnkPkgs)
+	if got := pksUnkHead(t, raw, rest); got[read] != sum[read] {
+		t.Errorf("the carried unit's digest is %q, want the partial head's %q", got[read], sum[read])
+	}
+	pksUnkLine(t, out, " 0 without a digest, 17 unknown (NWP-20261209-02)")
+
+	// Every unit read again: the head is fully indexed, with no punk.
+	t.Setenv("NOWHERE_UNFETCHED_LIST", "")
+	_, out = pksSeal(t, base, scope, psWrite(t, all))
+	m := headManifestOf(t, base, scope, unfPass)
+	if len(m.PkgUnk) != 0 || !m.PkgIdx {
+		t.Errorf("a seal that read every unit wrote pidx %v, punk %q", m.PkgIdx, m.PkgUnk)
+	}
+	pksUnkLine(t, out, " 0 without a digest, 0 unknown (NWP-20261209-02)")
+}
+
+// pksPartReader is P4 (TestPkgSumUnindexed "partial reader"): a head with neither pidx nor punk is unindexed; a
+// malformed punk is not ok.
+func pksPartReader(t *testing.T) {
+	good := "0123456789abcdef0123456789abcdef"
+	ps := map[string]string{"com.example.a": good, "": good}
+	cases := []struct {
+		what string
+		m    chunkManifest
+		ok   bool
+		unk  int
+	}{
+		{"no pidx and no punk", chunkManifest{PkgSum: ps}, false, 0},
+		{"no pidx, no psum, no punk", chunkManifest{}, false, 0},
+		{"pidx", chunkManifest{PkgIdx: true, PkgSum: ps}, true, 0},
+		{"pidx and punk", chunkManifest{PkgIdx: true, PkgSum: ps, PkgUnk: []string{"com.example.u"}}, false, 0},
+		{"partial", chunkManifest{PkgSum: ps, PkgUnk: []string{"com.example.u", "com.example.v"}}, true, 2},
+		{"partial, no psum", chunkManifest{PkgUnk: []string{"com.example.u"}}, true, 1},
+		{"a punk unit with a digest", chunkManifest{PkgSum: ps, PkgUnk: []string{"com.example.a"}}, false, 0},
+		{"unsorted", chunkManifest{PkgSum: ps, PkgUnk: []string{"com.example.v", "com.example.u"}}, false, 0},
+		{"repeated", chunkManifest{PkgSum: ps, PkgUnk: []string{"com.example.u", "com.example.u"}}, false, 0},
+		{"empty name", chunkManifest{PkgSum: ps, PkgUnk: []string{""}}, false, 0},
+		{"malformed digest", chunkManifest{PkgSum: map[string]string{"com.example.a": good[:31]}, PkgUnk: []string{"com.example.u"}}, false, 0},
+	}
+	for _, c := range cases {
+		sum, unk, ok := pkgSumPartOf(c.m)
+		if ok != c.ok {
+			t.Errorf("%s: ok = %v, want %v", c.what, ok, c.ok)
+			continue
+		}
+		if ok && (sum == nil || len(unk) != c.unk) {
+			t.Errorf("%s: sum %v, unk %v (want %d unknown)", c.what, sum, unk, c.unk)
+		}
+		if _, full := pkgSumOf(c.m); full && !c.m.PkgIdx {
+			t.Errorf("%s: pkgSumOf reads a head with no pidx as fully indexed", c.what)
+		}
+	}
+}
+
+// pksUnknownDeferred is P5 (TestPkgSumUnindexed "deferred"): a deferred entry still gives no index at all, and no
+// unknown list, though a unit is carried with no digest.
+func pksUnknownDeferred(t *testing.T) {
+	b := newPkgSumBuilder(pkgSumData, []byte("pkgsumunk5 dk"))
+	b.add(entrySum{rel: ucA + "/f", typ: '0', mode: 0o600, size: 1, h: "0123456789abcdef0123456789abcdef", ok: true})
+	sum, idx, missing := b.finish(pkgSumFinishIn{
+		deferred: map[string]deferredFile{ucB + "/big": {}},
+		excluded: map[string]bool{ucC: true},
+		carried:  map[string][][2]int{ucC: {{0, 1}}},
+	})
+	if sum != nil || idx || missing != 1 || len(b.unknown()) != 0 {
+		t.Errorf("a deferred entry: sum %v, idx %v, missing %d, unknown %q; want no index, 1 missing, none unknown", sum, idx, missing, b.unknown())
+	}
+	sum, idx, missing = b.finish(pkgSumFinishIn{excluded: map[string]bool{ucC: true}, carried: map[string][][2]int{ucC: {{0, 1}}}})
+	if sum[ucA] == "" || idx || missing != 0 || !reflect.DeepEqual(b.unknown(), []string{ucC}) {
+		t.Errorf("no deferred entry: sum %v, idx %v, missing %d, unknown %q; want a partial index", sum, idx, missing, b.unknown())
+	}
 }
 
 func TestPkgSumKeys(t *testing.T) {

@@ -16,6 +16,13 @@
 #     A2 neither name appears anywhere but in the exact prefix pair, and a line holding the pair calls "$AGENT";
 #     A3 every line holding "$AGENT" and "$(pw " carries the pair immediately before "$AGENT" or before the
 #        `timeout` that wraps it. CONTROL: at least 16 such lines (the count is printed).
+#     A2 and A3 accept ONE other form, the STAGED PAIR (NWP-20261219-01, drm_push), checked function by function:
+#        NOWHERE_SE_SECRET="$_s" NOWHERE_FIDO2_HMAC="$_f" on the function's ONE "$AGENT" line, in place, where the
+#        function assigns _s=$(pwv "$_se_v") and _f=$(pwv "$_fh_v") once each, names _s and _f nowhere else but in
+#        one cleanup `for _x in ...` after the agent line whose body runs rm -f "${_x#@file:}", and holds no
+#        `return` or `exit` between the assignment and that loop (the staged files go on every return, even when a
+#        timeout kills the agent before it reads them). A function that assigns either variable from pwv and breaks
+#        any of these rules gets no exemption, so its agent line fails A2; A4 prints the broken rule.
 #   B (executed under every shell found among bash, sh, dash and mksh): pw and pwv extracted BY ANCHOR (exit 2 when
 #     an anchor moves), a stub agent that dumps its environment:
 #     B1 one prefixed call: each variable is @file:$STATE/.pw.roamd.*, each file holds its value byte for byte, the
@@ -24,7 +31,7 @@
 #     B3 _fh_v empty: NOWHERE_FIDO2_HMAC reaches the agent empty and no file is staged for it.
 #
 #   bash test-roamd-secret-env.sh            # A, then B under every shell found
-#   bash test-roamd-secret-env.sh --mutate   # ... plus R1-R6, each CONVICTED only when the suite fails under each shell
+#   bash test-roamd-secret-env.sh --mutate   # ... plus R1-R11, each CONVICTED only when the suite fails under each shell
 [ -n "${BASH_VERSION:-}" ] || exec bash "$0" "$@"
 set -uo pipefail
 
@@ -48,14 +55,61 @@ FH_HEX=fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210
 # codeonly <file>: comment lines and trailing ` # ...` comments blanked, line numbers kept
 codeonly(){ sed -E 's/^[[:space:]]*#.*$//; s/[[:space:]]#[[:space:]].*$//' "$1"; }
 
+# staged <code.sh> -> one line per function that assigns a variable from pwv "$_se_v" or pwv "$_fh_v":
+#   OK <agent line> <staged pair>   the function keeps every staged-pair rule (see A2/A3 above)
+#   BAD <function> <rule>           it breaks one
+STAGED_AWK='
+function refs(l, v) { return v != "" && l ~ ("\\$\\{?" v "([^A-Za-z0-9_]|$)") }
+function judge(   i, j, sv, fv, ns, nf, la, na, l0, lf, nl, lv, sp, t, a, w, rm) {
+  ns = nf = na = 0; la = l0 = lf = 0; nl = 0
+  for (i = 1; i <= n; i++) {
+    t = L[i]
+    while (match(t, /(^|[;[:space:]])_[A-Za-z0-9_]+=\$\(pwv "\$_se_v"\)/)) { a = substr(t, RSTART, RLENGTH); sub(/^[;[:space:]]/, "", a); sub(/=.*/, "", a); sv = a; ns++; l0 = i; t = substr(t, RSTART + RLENGTH) }
+    t = L[i]
+    while (match(t, /(^|[;[:space:]])_[A-Za-z0-9_]+=\$\(pwv "\$_fh_v"\)/)) { a = substr(t, RSTART, RLENGTH); sub(/^[;[:space:]]/, "", a); sub(/=.*/, "", a); fv = a; nf++; t = substr(t, RSTART + RLENGTH) }
+  }
+  if (ns == 0 && nf == 0) return
+  if (ns != 1 || nf != 1) { print "BAD " fn " the chip secret and the key hmac are not each staged by pwv exactly once"; return }
+  for (i = 1; i <= n; i++) if (index(L[i], "\"$AGENT\"")) { na++; la = i }
+  if (na != 1) { print "BAD " fn " " na " \"$AGENT\" line(s), want 1"; return }
+  sp = "NOWHERE_SE_SECRET=\"$" sv "\" NOWHERE_FIDO2_HMAC=\"$" fv "\""
+  a = index(L[la], "\"$AGENT\""); t = index(L[la], "timeout ")
+  w = (t > 0 && t < a) ? sp " timeout " : sp " \"$AGENT\""
+  if (!index(L[la], w)) { print "BAD " fn " the agent line does not carry " sp " in place"; return }
+  for (i = 1; i <= n; i++) {
+    if (i == la || !(refs(L[i], sv) || refs(L[i], fv))) continue
+    if (i > la && L[i] ~ /^[[:space:]]*for _[A-Za-z0-9_]+ in / && index(L[i], "\"$" sv "\"") && index(L[i], "\"$" fv "\"")) {
+      if (lf) { print "BAD " fn " two cleanup loops"; return }
+      lf = i; lv = L[i]; sub(/^[[:space:]]*for /, "", lv); sub(/ .*/, "", lv); continue
+    }
+    print "BAD " fn " line " NR - n + i " uses a staged variable off the agent line"; return
+  }
+  if (!lf) { print "BAD " fn " no cleanup loop names both staged variables after the agent line"; return }
+  rm = 0; for (i = lf + 1; i <= n; i++) if (index(L[i], "rm -f \"${" lv "#@file:}\"")) rm = 1
+  if (!rm) { print "BAD " fn " the cleanup loop removes nothing"; return }
+  for (i = l0; i < lf; i++) if (L[i] ~ /(^|[^A-Za-z0-9_])(return|exit)([^A-Za-z0-9_]|$)/) { print "BAD " fn " a return before the cleanup loop"; return }
+  print "OK " NR - n + la " " sp
+}
+/^[A-Za-z_][A-Za-z0-9_]*\(\) \{/ { infn = 1; n = 0; fn = $0; sub(/\(.*/, "", fn) }
+infn { L[++n] = $0 }
+infn && /^\}/ { judge(); infn = 0 }
+'
+
 # scan_a <roamd.sh> -> FAIL/ok lines on stdout; rc 0 all held, 1 a check failed, 2 the control did not match
 scan_a(){
-  local f="$1" c="$W/code.sh" n bad
+  local f="$1" c="$W/code.sh" n bad st
   codeonly "$f" > "$c"
+  st=$(awk "$STAGED_AWK" "$c")
+  printf '%s\n' "$st" | grep '^OK ' | cut -d' ' -f2- > "$W/staged.ok"
+  n=$(printf '%s\n' "$st" | grep -c '^BAD ')
+  [ "$n" = 0 ] && echo "  ok    A4 every staged-pair function keeps its rules ($(grep -c . "$W/staged.ok") function(s))" \
+    || { printf '%s\n' "$st" | grep '^BAD ' | sed 's/^BAD /  FAIL  A4 /'; bad=1; }
   n=$(grep -cE 'export[^#;&|]*(NOWHERE_SE_SECRET|NOWHERE_FIDO2_HMAC)([^A-Za-z0-9_]|$)' "$c")
   [ "$n" = 0 ] && echo "  ok    A1 no export names NOWHERE_SE_SECRET or NOWHERE_FIDO2_HMAC" \
     || { echo "  FAIL  A1 $n export(s) name NOWHERE_SE_SECRET or NOWHERE_FIDO2_HMAC"; bad=1; }
-  n=$(awk -v p="$PAIR" '{ l = $0; while ((i = index(l, p)) > 0) l = substr(l, 1, i - 1) substr(l, i + length(p))
+  n=$(awk -v p="$PAIR" -v okf="$W/staged.ok" 'BEGIN { while ((getline r < okf) > 0) { k = r; sub(/ .*/, "", k); sub(/^[^ ]* /, "", r); S[k] = r } }
+                        { l = $0; while ((i = index(l, p)) > 0) l = substr(l, 1, i - 1) substr(l, i + length(p))
+                          if (NR in S) { while ((i = index(l, S[NR])) > 0) l = substr(l, 1, i - 1) substr(l, i + length(S[NR])) }
                           if (l ~ /NOWHERE_SE_SECRET|NOWHERE_FIDO2_HMAC/) { print NR; next }
                           if (index($0, p) && !index($0, "\"$AGENT\"")) print NR }' "$c" | wc -l | tr -d ' ')
   [ "$n" = 0 ] && echo "  ok    A2 neither name appears outside the prefix pair, and every pair is on an \"\$AGENT\" line" \
@@ -187,8 +241,9 @@ mutate(){
   elif [ -n "$err" ]; then printf '  ERR   %-58s harness error (not a conviction) under:%s\n' "$label" "$err"; MFAIL=1
   else printf '  ok    %-58s convicted by %s under every shell (%s )\n' "$label" "$by" "$SHELLS"; fi
 }
+# NWP-20261218-06: the _push helper's profile argument is staged too: "$(pw "$2")"
 mutate "R1 one site's pwv removed (raw \"\$_se_v\", the _push helper)" A2 \
-  '/"\$AGENT" push s3 "\$2"/s/NOWHERE_SE_SECRET="\$(pwv "\$_se_v")"/NOWHERE_SE_SECRET="$_se_v"/'
+  '/"\$AGENT" push s3 "\$(pw "\$2")"/s/NOWHERE_SE_SECRET="\$(pwv "\$_se_v")"/NOWHERE_SE_SECRET="$_se_v"/'
 mutate "R2 export NOWHERE_SE_SECRET=\"\$sesec\" put back at line 5" A1 \
   's/^\(\[ -n "\$sesec" \] && _se_v="\$sesec".*\)$/\1\n[ -n "$sesec" ] \&\& export NOWHERE_SE_SECRET="$sesec"/'
 mutate "R3 the prefix dropped from the in CE restore" A3 \
@@ -199,4 +254,17 @@ mutate "R5 pwv prints the raw value" B1 \
   's/^pwv() { \[ -z "\$1" \] || pw "\$1"; }$/pwv() { [ -z "$1" ] || print -r -- "$1"; }/'
 mutate "R6 one process-wide export of a staged path, no prefixes" A1 \
   's/NOWHERE_SE_SECRET="\$(pwv "\$_se_v")" NOWHERE_FIDO2_HMAC="\$(pwv "\$_fh_v")" //; s/^\(\[ -n "\$sesec" \] && _se_v="\$sesec".*\)$/\1\nexport NOWHERE_SE_SECRET="$(pw "$_se_v")"/'
+# NWP-20261219-01: drm_push's staged pair keeps its exemption only while it keeps every rule
+mutate "R7 drm_push stages the raw \"\$_se_v\" (no pwv)" A2 \
+  '/^  _dpn=\$(pw /s/_dps=\$(pwv "\$_se_v")/_dps="$_se_v"/'
+mutate "R8 drm_push takes the hmac from a variable not set by pwv" A2 \
+  '/^  _dpn=\$(pw /s/_dpf=\$(pwv "\$_fh_v")/_dpf=$(printf "%s" "$_fh_v")/'
+mutate "R9 drm_push uses a staged variable off the agent line" A2 \
+  '/^  _dpn=\$(pw /a\
+  printf "%s\\n" "$_dps" >> "$LOG"'
+mutate "R10 drm_push's cleanup removed" A2 \
+  '/^    case "\$_dpx" in "@file:/d'
+mutate "R11 drm_push returns before its cleanup" A2 \
+  '/^  _dprc=\$?$/a\
+  [ "$_dprc" = 0 ] || return "$_dprc"'
 if [ "$MFAIL" = 0 ]; then echo "== all mutations convicted"; else echo "== a mutation was not convicted"; exit 1; fi

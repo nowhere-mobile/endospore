@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # test-mediaprovider-db-skip.sh [--mutate] -- NWP-20261202-02 (docs/product-decisions.md, 2026-11-10, option A):
-# MediaProvider's external.db and internal.db (with -wal, -shm, -journal, both module names) are skipped by every
-# seal walker and priced for the shrink guard, and untarFrom leaves an older head's copies unwritten without
-# withholding the restore receipt. Runs the focused Go tests (with the Play download ones: same walkers); --mutate
+# MediaProvider's external.db and internal.db, and since NWP-20261225-11 the photo picker's picker.db (each with -wal,
+# -shm, -journal, both module names), are skipped by every seal walker and priced for the shrink guard, and
+# untarFrom leaves an older head's copies unwritten without withholding the restore receipt. Runs the focused Go tests (with the Play download ones: same walkers); --mutate
 # applies each mutant to a pristine copy of the source (restored on exit) and requires a real `--- FAIL`: a mutant
 # that does not apply, or that does not compile, is a failure, never a conviction.
 set -uo pipefail
@@ -63,5 +63,9 @@ mutate "M7: untarFrom counts the entry in skipped" main.go TestMediaProviderDBNo
 t = t.replace('mpDBLeft++ // NWP-20261202-02', 'skipped++ // NWP-20261202-02', 1)"
 mutate "M8: sealDeltaWalk's skip is removed" seal_delta_walk.go TestMediaProviderDBNotCountedBySealDeltaWalk "
 t = t.replace('if isMediaProviderDBRel(rel) {', 'if false && isMediaProviderDBRel(rel) {', 1)"
+mutate "M9: the predicate drops picker.db-shm" media_server.go TestMediaProviderDBRelPredicate "
+t = t.replace('\"picker.db-shm\": true, ', '', 1)"
+mutate "M10: the predicate drops picker.db" media_server.go TestMediaProviderDBRelPredicate "
+t = t.replace('\"picker.db\": true, ', '', 1)"
 [ "$FAILS" = 0 ] || { echo "$FAILS mutant(s) not convicted"; exit 1; }
 echo "$N mutants convicted"

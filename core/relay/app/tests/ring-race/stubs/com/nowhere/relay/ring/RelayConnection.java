@@ -7,10 +7,11 @@ import android.telecom.Connection;
 final class RelayConnection extends Connection {
     final String callId, number, label;
     int endCode = -1;
+    boolean active;
     RelayConnection(Context ctx, String callId, String number, String label) {
         this.callId = callId; this.number = number; this.label = label;
     }
     void acceptSent() {}
-    void activate() {}
+    void activate() { active = true; }
     void end(int code) { endCode = code; }
 }

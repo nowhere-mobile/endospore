@@ -273,13 +273,14 @@ pin() {
       # NWP-20261122-24: the rule, not a count. There is more than one #de restore since lane D (NWP-20261122-21: the
       # lanes path and the serial one), so every vault restore names the ce list, every #de restore the de list, and
       # no other line names one. A fixed count of 2 failed main the day lane D merged.
+      # NWP-20261218-06: the profile argument is staged through pw, so the name never sits in argv.
       local nv nd
-      nv=$(grep -c 'restore s3 "$name" ' "$sut"); nd=$(grep -c 'restore s3 "${name}#de"' "$sut")
+      nv=$(grep -c 'restore s3 "$(pw "$name")" ' "$sut"); nd=$(grep -c 'restore s3 "$(pw "${name}#de")"' "$sut")
       [ "$nv" -ge 1 ] && [ "$nd" -ge 1 ] || ok=0
-      [ "$(grep 'restore s3 "$name" ' "$sut" | grep -c 'NOWHERE_UNFETCHED_LIST="$(od_park_var ce)"')" = "$nv" ] || ok=0
-      [ "$(grep 'restore s3 "${name}#de"' "$sut" | grep -c 'NOWHERE_UNFETCHED_LIST="$(od_park_var de)" NOWHERE_SE_SECRET="$(pwv "$_se_v")" NOWHERE_FIDO2_HMAC="$(pwv "$_fh_v")" "$AGENT" restore s3 "${name}#de"')" = "$nd" ] || ok=0
+      [ "$(grep 'restore s3 "$(pw "$name")" ' "$sut" | grep -c 'NOWHERE_UNFETCHED_LIST="$(od_park_var ce)"')" = "$nv" ] || ok=0
+      [ "$(grep 'restore s3 "$(pw "${name}#de")"' "$sut" | grep -c 'NOWHERE_UNFETCHED_LIST="$(od_park_var de)" NOWHERE_SE_SECRET="$(pwv "$_se_v")" NOWHERE_FIDO2_HMAC="$(pwv "$_fh_v")" "$AGENT" restore s3 "$(pw "${name}#de")"')" = "$nd" ] || ok=0
       [ "$(grep -c 'NOWHERE_UNFETCHED_LIST="$(od_park_var' "$sut")" = $((nv + nd)) ] || ok=0
-      grep -E 'restore s3 "\$\{name\}#(media|apps|sys|keys)"' "$sut" | grep -q UNFETCHED && ok=0 ;;
+      grep -E 'restore s3 "\$\(pw "\$\{name\}#(media|apps|sys|keys)"\)"' "$sut" | grep -q UNFETCHED && ok=0 ;;
     P2)
       grep -q 'vault) _unf=$(od_unf_path "$uid" ce)' "$sut" && grep -q 'de) _unf=$(od_unf_path "$uid" de)' "$sut" \
         && grep -q 'NOWHERE_UNFETCHED_LIST="$_unf"' "$sut" || ok=0 ;;

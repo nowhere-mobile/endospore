@@ -230,14 +230,16 @@ RSH=bash
 
 echo "== NWP-20261104-05: acct_restore voids an earlier session's account marks, in every shell =="
 MARKS='$T/user/10/com.nowhere.chooser/files/nowhere-acct-marks'
-SEEDMARKS='mkdir -p "$T/user/10/com.nowhere.chooser/files"; printf "h1\nh2\n" > '"$MARKS"
+# The two seeded hashes are long tokens: a temp path that holds "h1" or "h2" (mktemp's random part can) made the
+# no-hash check below fail by chance (NWP-20261220-01).
+SEEDMARKS='mkdir -p "$T/user/10/com.nowhere.chooser/files"; printf "seededmarkhash1\nseededmarkhash2\n" > '"$MARKS"
 VOID='#sys: voided 2 account mark(s) left from an earlier session (dn-1025 #2)'
 for RSH in "${SHELLS[@]}"; do
   t="[$(basename "$RSH")]"
   run fail "$CE" "$SEEDMARKS" 'acct_restore 10; echo "rc=$?"'
   [ ! -e "$TT/user/10/com.nowhere.chooser/files/nowhere-acct-marks" ] && ok "$t the agent fails: the marks file is gone" || no "$t the agent fails: the marks file survived"
   case "$(log)" in *"$VOID"*) ok "$t the void line counts the 2 marks" ;; *) no "$t the void line is missing -- $(log)" ;; esac
-  case "$(log)$(out)" in *h1*|*h2*) no "$t a mark hash reached the log or the output" ;; *) ok "$t no mark hash in the log" ;; esac; done_
+  case "$(log)$(out)" in *seededmarkhash1*|*seededmarkhash2*) no "$t a mark hash reached the log or the output" ;; *) ok "$t no mark hash in the log" ;; esac; done_
 
   run ok "$DE" "$SEEDMARKS" 'acct_restore 10; echo "rc=$?"'
   [ ! -e "$TT/user/10/com.nowhere.chooser/files/nowhere-acct-marks" ] && ok "$t a hold with no CE half: the marks file is gone" || no "$t a hold with no CE half: the marks file survived"; done_

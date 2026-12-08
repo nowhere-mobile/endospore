@@ -186,3 +186,166 @@ func TestFenceSeqLiftBumpsOnlyWhenSomethingIsArmed(t *testing.T) {
 		t.Fatalf("sequence after arm + lift = %d, want 2", got)
 	}
 }
+
+// NWP-20261225-09: the cold-lock counter `.coldlock-seq` is read and bumped as `.seq` is, fails closed the same way,
+// and blocks a sampled publish once it moved. A cold lock never touches `.seq` or a ref marker.
+
+func coldLockSeqTestPath() string { return filepath.Join(sealFenceDir(), coldLockSeqName) }
+
+func coldLockSeqWrite(t *testing.T, content string) {
+	t.Helper()
+	if err := os.MkdirAll(sealFenceDir(), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(coldLockSeqTestPath(), []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestColdLockPublishFenceCounterAbsentReadsZero(t *testing.T) {
+	fenceTestEnv(t)
+	if got := coldLockSeq(); got != 0 {
+		t.Fatalf("coldLockSeq() with no fence dir = %d, want 0", got)
+	}
+	if err := os.MkdirAll(sealFenceDir(), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if got := coldLockSeq(); got != 0 {
+		t.Fatalf("coldLockSeq() with no .coldlock-seq = %d, want 0", got)
+	}
+	coldLockSeqWrite(t, "7\n")
+	if got := coldLockSeq(); got != 7 {
+		t.Fatalf("coldLockSeq() of %q = %d, want 7", "7\n", got)
+	}
+}
+
+func TestColdLockPublishFenceCounterGarbledReadsMinusOneAndIsNotAdvanced(t *testing.T) {
+	for _, c := range []string{"x\n", "\n", "-3\n", "99999999999999999999\n"} {
+		t.Run("", func(t *testing.T) {
+			fenceTestEnv(t)
+			coldLockSeqWrite(t, c)
+			if got := coldLockSeq(); got != -1 {
+				t.Fatalf("coldLockSeq() of %q = %d, want -1", c, got)
+			}
+			if err := bumpColdLockSeq(); err == nil {
+				t.Fatalf("bumpColdLockSeq over %q reported success", c)
+			}
+			if b, _ := os.ReadFile(coldLockSeqTestPath()); string(b) != c {
+				t.Fatalf(".coldlock-seq after a refused bump = %q, want %q unchanged", b, c)
+			}
+		})
+	}
+}
+
+func TestColdLockPublishFenceCounterUnreadableReadsMinusOne(t *testing.T) {
+	fenceTestEnv(t)
+	if err := os.MkdirAll(coldLockSeqTestPath(), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if got := coldLockSeq(); got != -1 {
+		t.Fatalf("coldLockSeq() with .coldlock-seq a directory = %d, want -1", got)
+	}
+	if err := bumpColdLockSeq(); err == nil {
+		t.Fatal("bumpColdLockSeq over an unreadable counter reported success")
+	}
+	if fi, err := os.Stat(coldLockSeqTestPath()); err != nil || !fi.IsDir() {
+		t.Fatalf("a refused bump replaced the unreadable counter (err %v)", err)
+	}
+}
+
+func TestColdLockPublishFenceBumpIsAtomicRenameAndLeavesTheDeleteFence(t *testing.T) {
+	fenceTestEnv(t)
+	if err := bumpColdLockSeq(); err != nil { // the first bump makes the dir
+		t.Fatalf("bump: %v", err)
+	}
+	if got := coldLockSeq(); got != 1 {
+		t.Fatalf("coldLockSeq() after the first bump = %d, want 1", got)
+	}
+	coldLockSeqWrite(t, "3\n")
+	f, err := os.Open(coldLockSeqTestPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if err := bumpColdLockSeq(); err != nil {
+		t.Fatalf("bump: %v", err)
+	}
+	old, err := io.ReadAll(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(old) != "3\n" {
+		t.Fatalf("the old .coldlock-seq read %q after a bump, want %q: the bump rewrote the file in place", old, "3\n")
+	}
+	if _, err := os.Lstat(filepath.Join(sealFenceDir(), coldLockSeqTmpName)); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf(".coldlock-seq.tmp after a bump: %v, want it gone", err)
+	}
+	if got := coldLockSeq(); got != 4 {
+		t.Fatalf("coldLockSeq() after the bump = %d, want 4", got)
+	}
+	if got := sealFenceSeq(); got != 0 {
+		t.Fatalf("a cold-lock bump moved the delete fence's .seq to %d", got)
+	}
+	ents, err := os.ReadDir(sealFenceDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range ents {
+		if e.Name() != coldLockSeqName {
+			t.Errorf("a cold-lock bump left %q in the fence dir: only %q belongs there", e.Name(), coldLockSeqName)
+		}
+	}
+}
+
+func TestColdLockPublishFenceBlocksAfterABump(t *testing.T) {
+	fenceTestEnv(t)
+	ref := "ref/" + strings.Repeat("c1", 32)
+	coldLockSeqWrite(t, "5\n")
+	pushFenceSeq, pushFenceSampled, pushColdLockSeq = sealFenceSeq(), true, sampleColdLockSeq()
+	if pushColdLockSeq != 5 {
+		t.Fatalf("a push's sample with NOWHERE_COLDLOCK_SEQ unset = %d, want 5 (the counter)", pushColdLockSeq)
+	}
+	if sealFencePublishBlocked(ref) {
+		t.Fatal("an unmoved cold-lock sequence blocked the publish")
+	}
+	if err := bumpColdLockSeq(); err != nil {
+		t.Fatal(err)
+	}
+	if !sealFencePublishBlocked(ref) {
+		t.Fatal("a cold lock that moved the counter 5 -> 6 did not block a push that sampled 5")
+	}
+	pushFenceSampled = false // the daemon's one-shot writers are not governed
+	if sealFencePublishBlocked(ref) {
+		t.Fatal("an unsampled (in-daemon) writer was blocked by the cold-lock counter")
+	}
+}
+
+func TestColdLockPublishFenceUnreadableCounterBlocks(t *testing.T) {
+	fenceTestEnv(t)
+	ref := "ref/" + strings.Repeat("c2", 32)
+	pushFenceSeq, pushFenceSampled, pushColdLockSeq = sealFenceSeq(), true, sampleColdLockSeq()
+	if err := os.MkdirAll(coldLockSeqTestPath(), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if !sealFencePublishBlocked(ref) {
+		t.Fatal("an unreadable cold-lock counter did not block the publish (sampled 0, now unreadable)")
+	}
+}
+
+func TestColdLockPublishFenceEnvSample(t *testing.T) {
+	fenceTestEnv(t)
+	coldLockSeqWrite(t, "9\n")
+	for _, c := range []struct {
+		v    string
+		want int64
+	}{{"4", 4}, {"0", 0}, {"", -1}, {"unreadable", -1}, {"-1", -1}, {" 4", -1}, {"99999999999999999999", -1}} {
+		t.Setenv("NOWHERE_COLDLOCK_SEQ", c.v)
+		if got := sampleColdLockSeq(); got != c.want {
+			t.Errorf("sample with NOWHERE_COLDLOCK_SEQ=%q = %d, want %d", c.v, got, c.want)
+		}
+	}
+	os.Unsetenv("NOWHERE_COLDLOCK_SEQ")
+	if got := sampleColdLockSeq(); got != 9 {
+		t.Errorf("sample with NOWHERE_COLDLOCK_SEQ unset = %d, want 9 (the counter)", got)
+	}
+}

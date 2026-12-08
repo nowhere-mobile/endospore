@@ -102,10 +102,11 @@ check() {
     || { echo "FAIL s6: storageFolderRow does not send FREE-MEDIA-FOLDER, folder on the second line, inside a new Thread under StorageFolders.freeOffer"; return 1; }
   has "$fb" 'sendDaemon\(' && [ "$(perl -0e 'my $n = () = $ARGV[0] =~ /sendDaemon\(/g; print $n' -- "$fb")" = 1 ] \
     || { echo "FAIL s6: storageFolderRow calls sendDaemon other than once, inside its thread"; return 1; }
-  # (s8) the toast first, then measure again only on freed bytes while the list is still the screen showing; otherwise
-  # re-enable the link and repaint the device line. Never zero a row.
-  has "$fb" 'if \(isFinishing\(\) \|\| isDestroyed\(\)\) return;\s*long (\w+) = StorageFolders\.freedBytes\((\w+)\);\s*android\.widget\.Toast\.makeText\(this, StorageFolders\.freeMessage\(\2, humanBytes\(Math\.max\(\1, 0\)\)\),\s*android\.widget\.Toast\.LENGTH_LONG\)\.show\(\);\s*if \(\1 > 0 && list\.isAttachedToWindow\(\)\) \{\s*showStorageBreakdown\(\);\s*return;\s*\}\s*(\w+)\.setEnabled\(true\);\s*paintDeviceLine\(device\);' \
-    || { echo "FAIL s8: storageFolderRow does not toast, then measure again only on freed bytes under list.isAttachedToWindow()"; return 1; }
+  # (s8) the notice first, then measure again only on freed bytes while the list is still the screen showing; otherwise
+  # re-enable the link and repaint the device line. Never zero a row. NWP-20261225-17 (docs/product-decisions.md
+  # 2026-12-03): a free the screen shows (freed >= 0) has no notice; NONE is a ROUTINE sheet and a failure a WARNING one.
+  has "$fb" 'if \(isFinishing\(\) \|\| isDestroyed\(\)\) return;\s*long (\w+) = StorageFolders\.freedBytes\((\w+)\);\s*if \(\1 < 0\) noticeSheet\("NONE"\.equals\(\2\) \? PopupSheet\.Tone\.ROUTINE : PopupSheet\.Tone\.WARNING,\s*StorageFolders\.freeMessage\(\2, humanBytes\(Math\.max\(\1, 0\)\)\)\);\s*if \(\1 > 0 && list\.isAttachedToWindow\(\)\) \{\s*showStorageBreakdown\(\);\s*return;\s*\}\s*(\w+)\.setEnabled\(true\);\s*paintDeviceLine\(device\);' \
+    || { echo "FAIL s8: storageFolderRow does not show a sheet for a failure only, then measure again only on freed bytes under list.isAttachedToWindow()"; return 1; }
   [ "$(perl -0e 'my $n = () = $ARGV[0] =~ /showStorageBreakdown\(/g; print $n' -- "$fb")" = 1 ] \
     || { echo "FAIL s8: storageFolderRow measures again outside the isAttachedToWindow test"; return 1; }
   # (s9) control: the cache row still sends FREE-MEDIA-CACHE
@@ -151,4 +152,5 @@ mut "m13 the folder sent on the verb line" pa 's/sendDaemon\("FREE-MEDIA-FOLDER\
 mut "m14 the send moved out of the thread" pa 's/(\n\s*)new Thread\(\(\) -> \{\n(\s*)final String r = (sendDaemon\("FREE-MEDIA-FOLDER[^\n]*\n)/$1final String r = $3$1new Thread(() -> {\n/' "FAIL s6" || fails=$((fails+1))
 mut "m15 a Log.i of the folder" pa 's/(\n(\s*)link\.setEnabled\(false\);)/$1\n$2Log.i(TAG, "free-media-folder " + f.name);/' "FAIL s7" || fails=$((fails+1))
 mut "m16 measured again without the attached check" pa 's/if \(freed > 0 && list\.isAttachedToWindow\(\)\) \{/if (freed > 0) {/' "FAIL s8" || fails=$((fails+1))
+mut "m17 a free the screen shows gets a sheet again" pa 's/if \(freed < 0\) noticeSheet\(/if (freed < 1) noticeSheet(/' "FAIL s8" || fails=$((fails+1))
 [ "$fails" -eq 0 ] && echo "== all mutations convicted" || { echo "== $fails mutation(s) not convicted"; exit 1; }

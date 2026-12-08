@@ -1,0 +1,421 @@
+#!/usr/bin/env bash
+# test-discard-notice-java.sh [--mutate] -- the discard notice's chooser half 1, under javac (NWP-20261220-04).
+#
+# WHY THIS IS COMMITTED. Backlog rows "⚠⚠ TELL THE USER WHEN A DIVERGENT COPY WAS DISCARDED ..." (§C) and "TWO
+# SIGNED-IN HANDSETS DESTROY EACH OTHER'S APP DATA, ON THE SHIPPED DEFAULT ..." (§B). The agent (NWP-20261211-02)
+# records each discard and answers GET-DISCARD-NOW and GET-DISCARD-NOTICE, but no chooser source read them, so a
+# discard stayed silent: the shape the 2026-09-10 decision exists to avoid. Decisions (docs/product-decisions.md):
+# 2026-09-10, 2026-11-17 answer 2 (a notification on the losing device at once, and the sealed notice at the next
+# sign-in, shown once), 2026-09-12 (otherwise "your other device") and 2026-11-20 (the words are drafts).
+#
+# WHY A NEW SUITE. No chooser suite reads GET-DISCARD-* or compiles these classes: test-skip-notice-copy-java.sh
+# compiles SkipNoticeCopy alone and pins the h48 #5 words; test-free-full-java.sh is FreeFullNotice's;
+# test-loss-notice-stamp-java.sh and test-notice-tap-java.sh pin the gate banner in user 0; core/agent/
+# test-discard-notice.sh is the agent's Go.
+#
+# WHAT RUNS (core/chooser/tests/discard-notice/, the REAL sources under javac, android stubs beside the cases):
+#   PARSE WORDS WON LOST NAMES DEDUP  DiscardNoticeCases with DiscardNoticeCopy alone: the reply parser (0/1/n lines,
+#        END, NONE, ERR, a cut reply, a bad minute, a missing tab), the exact words and no "phone" in them, the device
+#        rule for an empty won and lost label, several winners, both labels empty, the app-label fallback, and the
+#        cursor and told keys (the same minute twice, two units in one minute, a restart, another user's file).
+#   RELAY     DiscardRelayCases with DiscardNowRelay, BackNowCycle and DaemonReadCap: GET-SEAL-LANDED at most every
+#        60 s; one explicit broadcast into the session user per moved stamp; a failed read or send loses nothing; a
+#        read that ends after its session sends nothing.
+#   RECEIVER  DiscardReceiverCases with DiscardNowReceiver: the stored cursor goes with GET-DISCARD-NOW; one
+#        notification per read; a refused post stores nothing; a restart tells nothing again; finish() always runs.
+# WHAT IS PINNED BY ANCHOR (comments stripped; the chooser cannot be compiled off the build host):
+#   RECV   readAndPost sends GET-DISCARD-NOW with the stored cursor (a literal verb) and calls post( once, in no loop,
+#          before it records and stores the progress.
+#   CARD   DiscardNoticeActivity sends DISCARD-NOTICE-SHOWN only from recordShown, and calls recordShown only from
+#          onResume behind the once-flag that onCreate restores and onSaveInstanceState saves; check() reads
+#          GET-DISCARD-NOTICE with a 70 s cap and never folds into LandingQueue.
+#   WIRE   ChooserActivity calls DiscardNowRelay.end(app) on the line after FreeFullNotice.end(app) and
+#          DiscardNowRelay.tick(app, uid) on the line after FreeFullNotice.tick(app, uid), once each.
+#   START  UnarchiveService starts DiscardNoticeActivity.check on its own daemon thread with the application context,
+#          inside if (!byHand) and after the netRekick block returns; the manifest declares the card and the receiver,
+#          not exported.
+#   PRIV   no Log call in the four new classes holds anything but string literals, counts, the user id and the reply
+#          word: never a unit, a label, a package or a Throwable.
+# The merger's full javac / `m NowhereChooser` covers DiscardNoticeActivity's Android calls themselves.
+#
+# What this does NOT prove: delivery on a handset. A periodic-save discard notifying the losing device at once, and
+# the next sign-in showing the record once, is the merger's device run on a beta image with NOWHERE_CONVERGE on.
+#
+# ⚠ IT FAILS WHEN THERE IS NO JAVAC, IT NEVER SKIPS. javac comes from PATH, else from the build host's JDK below.
+#
+#   bash test-discard-notice-java.sh            # the cases and the pins
+#   bash test-discard-notice-java.sh --mutate   # ... plus mutants M1-M13 that must each CONVICT their named check
+set -uo pipefail
+
+MUTATE=no
+for a in "$@"; do case "$a" in --mutate) MUTATE=yes ;; *) echo "usage: $0 [--mutate]" >&2; exit 2 ;; esac; done
+
+W=$(mktemp -d) || exit 2
+trap 'rm -rf "$W"' EXIT
+export TMPDIR="$W"
+
+here=$(cd "$(dirname "$0")" && pwd)
+root=$(cd "$here/../../.." && pwd)
+SRC="$root/core/chooser/src/com/nowhere/chooser"
+MANIFEST="$root/core/chooser/AndroidManifest.xml"
+TESTS="$root/core/chooser/tests/discard-notice"
+HOST_JDK=/mnt/build/lineage/prebuilts/jdk/jdk21/linux-x86/bin
+
+if command -v javac >/dev/null 2>&1 && command -v java >/dev/null 2>&1; then
+  JAVAC=$(command -v javac); JAVA=$(command -v java)
+elif [ -x "$HOST_JDK/javac" ] && [ -x "$HOST_JDK/java" ]; then
+  JAVAC="$HOST_JDK/javac"; JAVA="$HOST_JDK/java"
+else
+  echo "test-discard-notice-java: FAIL -- no javac/java on PATH or in $HOST_JDK; this suite did NOT run" >&2
+  exit 2
+fi
+command -v python3 >/dev/null 2>&1 || { echo "test-discard-notice-java: FAIL -- no python3 for the pins" >&2; exit 2; }
+"$JAVAC" -J-Djava.io.tmpdir="$W" -version 2>&1 | sed 's/^/using /'
+
+NEW="DiscardNoticeCopy.java DiscardNoticeActivity.java DiscardNowReceiver.java DiscardNowRelay.java"
+missing=0
+for f in $NEW ChooserActivity.java UnarchiveService.java BackNowCycle.java DaemonReadCap.java; do
+  [ -f "$SRC/$f" ] || { echo "test-discard-notice-java: FAIL -- $SRC/$f is missing"; missing=1; }
+done
+for f in DiscardNoticeCases.java DiscardRelayCases.java DiscardReceiverCases.java; do
+  [ -f "$TESTS/$f" ] || { echo "test-discard-notice-java: FAIL -- $TESTS/$f is missing"; missing=1; }
+done
+[ -f "$MANIFEST" ] || { echo "test-discard-notice-java: FAIL -- $MANIFEST is missing"; missing=1; }
+[ "$missing" -eq 0 ] || exit 1
+
+# cases <src dir> <ID> [quiet]: run the case class that holds check ID against the sources in <src dir>.
+# 0 pass, 1 the check ID failed, 3 did not compile or no line for ID.
+cases() {
+  local src=$1 id=$2 quiet=${3:-} d out cls f rc=0
+  d=$(mktemp -d -p "$W") || return 3
+  mkdir -p "$d/out" "$d/nb"
+  case "$id" in
+    RELAY) cls=DiscardRelayCases ;;
+    RECEIVER) cls=DiscardReceiverCases ;;
+    *) cls=DiscardNoticeCases ;;
+  esac
+  local files=()
+  if [ "$cls" = DiscardNoticeCases ]; then
+    files=("$src/DiscardNoticeCopy.java" "$TESTS/DiscardNoticeCases.java")
+  else
+    while IFS= read -r f; do files+=("$f"); done < <(find "$TESTS/stubs" -name '*.java' | sort)
+    for f in DiscardNowRelay.java DiscardNowReceiver.java DiscardNoticeCopy.java BackNowCycle.java DaemonReadCap.java; do
+      files+=("$src/$f")
+    done
+    files+=("$TESTS/$cls.java")
+  fi
+  if ! out=$("$JAVAC" -J-Djava.io.tmpdir="$W" -nowarn -encoding UTF-8 -d "$d/out" "${files[@]}" 2>&1); then
+    [ -z "$quiet" ] && printf '%s\n' "$out"
+    rm -rf "$d"; return 3
+  fi
+  out=$("$JAVA" -Djava.io.tmpdir="$W" -Dfile.encoding=UTF-8 -cp "$d/out" "com.nowhere.chooser.$cls" "$d/nb" 2>&1) || rc=$?
+  [ -z "$quiet" ] && printf '%s\n' "$out"
+  rm -rf "$d"
+  case "$out" in *"FAIL $id "*) return 1 ;; esac
+  case "$out" in *"ok $id "*) ;; *) return 3 ;; esac
+  [ "$rc" -eq 0 ] && return 0
+  return 3 # another check of the same class failed: not this check's verdict
+}
+
+# pin <RECV|CARD|WIRE|START|PRIV> <src dir>: 0 the pin holds, 1 it does not, 2 could not extract.
+pin() {
+  python3 -I - "$1" "$2" "$MANIFEST" <<'PY'
+import io, os, re, sys
+which, src_dir, manifest = sys.argv[1], sys.argv[2], sys.argv[3]
+
+def read(name):
+    p = os.path.join(src_dir, name)
+    if not os.path.isfile(p):
+        print("EXTRACTION FAILED: %s is missing" % name); sys.exit(2)
+    return io.open(p, encoding='utf-8').read()
+
+def strip(s):
+    """Drop // and /* */ comments; keep string and char literals."""
+    out, i, n = [], 0, len(s)
+    while i < n:
+        c = s[i]
+        if c in '"\'':
+            j = i + 1
+            while j < n and s[j] != c:
+                j += 2 if s[j] == '\\' else 1
+            out.append(s[i:j + 1]); i = j + 1
+        elif s.startswith('//', i):
+            j = s.find('\n', i); i = n if j < 0 else j
+        elif s.startswith('/*', i):
+            j = s.find('*/', i + 2); i = n if j < 0 else j + 2
+        else:
+            out.append(c); i += 1
+    return ''.join(out)
+
+def mask(s):
+    """Blank the inside of every string and char literal, so braces and parens in text never count. Same length."""
+    out, i, n = list(s), 0, len(s)
+    while i < n:
+        c = s[i]
+        if c in '"\'':
+            j = i + 1
+            while j < n and s[j] != c:
+                j += 2 if s[j] == '\\' else 1
+            for k in range(i + 1, min(j, n)): out[k] = ' '
+            i = j + 1
+        else:
+            i += 1
+    return ''.join(out)
+
+def close_of(m, o, op='{', cl='}'):
+    d = 0
+    for k in range(o, len(m)):
+        if m[k] == op: d += 1
+        elif m[k] == cl:
+            d -= 1
+            if d == 0: return k
+    print("EXTRACTION FAILED: unbalanced %s%s" % (op, cl)); sys.exit(2)
+
+def body(m, sig):
+    hits = list(re.finditer(sig, m, re.M))
+    if len(hits) != 1:
+        print("EXTRACTION FAILED: %r matches %d times" % (sig, len(hits))); sys.exit(2)
+    o = m.index('{', hits[0].end() - 1)
+    return o, close_of(m, o)
+
+def header(m, src, o):
+    k = o - 1
+    while k >= 0 and m[k] not in ';{}': k -= 1
+    return ' '.join(src[k + 1:o].split())
+
+def fail(why):
+    print("FAIL %s: %s" % (which, why)); sys.exit(1)
+
+if which == 'RECV':
+    src = strip(read('DiscardNowReceiver.java')); m = mask(src)
+    o, e = body(m, r'^    static void readAndPost\(')
+    b, bm = src[o:e], m[o:e]
+    if 'DaemonSocket.roundTripLinesRaw("GET-DISCARD-NOW\\n" + p.cursor + "\\n", READ_CAP_MS)' not in b:
+        fail("readAndPost does not send GET-DISCARD-NOW with the stored cursor p.cursor")
+    if not re.search(r'DiscardNoticeCopy\.Progress p = DiscardNoticeCopy\.Progress\.load\(readText\(f\), token\);', b):
+        fail("the cursor is not the stored progress")
+    posts = [x.start() for x in re.finditer(r'\bpost\(', bm)]
+    if len(posts) != 1: fail("readAndPost calls post( %d times, want 1" % len(posts))
+    if re.search(r'\b(for|while|do)\b', bm): fail("readAndPost has a loop: at most one notification per read")
+    i_post = b.find('if (!post(c, fresh)) return;')
+    i_told = b.find('p.told(es);')
+    i_write = b.find('writeText(f, p.serialize())')
+    if i_post < 0: fail("a refused post does not return before the progress is recorded")
+    if not (0 <= i_post < i_told < i_write): fail("the progress is not recorded and stored after the post")
+    ro, re_ = body(m, r'^    @Override public void onReceive\(')
+    r = src[ro:re_]
+    if 'goAsync()' not in r or 'new Thread(' not in r or not re.search(r'finally \{\s*pr\.finish\(\);\s*\}', r):
+        fail("onReceive does not run on its own thread under goAsync with finish() in a finally")
+    print("PASS RECV the receiver reads with the stored cursor and posts at most one notification per read")
+elif which == 'CARD':
+    src = strip(read('DiscardNoticeActivity.java')); m = mask(src)
+    meth = {
+        'check': body(m, r'^    static void check\('),
+        'onCreate': body(m, r'^    @Override protected void onCreate\('),
+        'onResume': body(m, r'^    @Override protected void onResume\('),
+        'onSaveInstanceState': body(m, r'^    @Override protected void onSaveInstanceState\('),
+        'recordShown': body(m, r'^    static void recordShown\('),
+    }
+    def inside(pos):
+        return [k for k, (o, e) in meth.items() if o < pos < e]
+    sr = [x.start() for x in re.finditer(r'DISCARD-NOTICE-SHOWN', src)]
+    if len(sr) != 1 or inside(sr[0]) != ['recordShown']: fail("DISCARD-NOTICE-SHOWN is not sent from recordShown alone")
+    if 'DaemonSocket.roundTrip("DISCARD-NOTICE-SHOWN\\n" + t + "\\n", READ_CAP_MS)' not in src:
+        fail("recordShown does not send DISCARD-NOTICE-SHOWN\\n<minute>\\n one-line")
+    decl = re.search(r'^    static void recordShown\(', m, re.M).start() + len('    static void ')
+    ms = [x.start() for x in re.finditer(r'\brecordShown\(', m) if x.start() != decl]
+    if not ms: fail("recordShown( is never called")
+    for p in ms:
+        if inside(p) != ['onResume']: fail("recordShown( is called outside onResume (%s)" % (inside(p) or 'no method'))
+    ro, re_ = meth['onResume']
+    rb = m[ro:re_]
+    g = re.search(r'if \(!shownSent\b', rb)
+    st = rb.find('shownSent = true;')
+    if not g or st < 0 or not (g.start() < st < rb.find('recordShown(')):
+        fail("onResume does not test !shownSent and set it before it starts recordShown")
+    co, ce = meth['onCreate']
+    if 'getBoolean(STATE_SHOWN_SENT' not in m[co:ce]: fail("onCreate does not restore shownSent")
+    oo, oe = meth['onSaveInstanceState']
+    if 'putBoolean(STATE_SHOWN_SENT' not in m[oo:oe]: fail("onSaveInstanceState does not save shownSent")
+    ko, ke = meth['check']
+    if 'DaemonSocket.roundTripLinesRaw("GET-DISCARD-NOTICE\\n", READ_CAP_MS)' not in src[ko:ke]:
+        fail("check() does not read GET-DISCARD-NOTICE multi-line")
+    if not re.search(r'static final int READ_CAP_MS = 70000;', src): fail("the read cap is not 70 s")
+    if 'LandingQueue' in src: fail("the card folds into LandingQueue: that is the next slice")
+    print("PASS CARD the card records the notice shown at its first onResume only, once")
+elif which == 'WIRE':
+    src = strip(read('ChooserActivity.java'))
+    lines = [l.strip() for l in src.split('\n') if l.strip()]
+    def after(a, b):
+        idx = [i for i, l in enumerate(lines) if l == a]
+        if len(idx) != 1: fail("%r occurs %d times, want 1" % (a, len(idx)))
+        return idx[0] + 1 < len(lines) and lines[idx[0] + 1] == b
+    if not after('FreeFullNotice.end(app);', 'DiscardNowRelay.end(app);'):
+        fail("DiscardNowRelay.end(app); is not the line after FreeFullNotice.end(app);")
+    if not after('FreeFullNotice.tick(app, uid);', 'DiscardNowRelay.tick(app, uid);'):
+        fail("DiscardNowRelay.tick(app, uid); is not the line after FreeFullNotice.tick(app, uid);")
+    if src.count('DiscardNowRelay.') != 2: fail("ChooserActivity calls DiscardNowRelay %d times, want 2" % src.count('DiscardNowRelay.'))
+    print("PASS WIRE the relay is ticked and ended beside FreeFullNotice")
+elif which == 'START':
+    src = strip(read('UnarchiveService.java')); m = mask(src)
+    calls = [x.start() for x in re.finditer(r'DiscardNoticeActivity\.check\(', m)]
+    if len(calls) != 1: fail("DiscardNoticeActivity.check( occurs %d times, want 1" % len(calls))
+    c = calls[0]
+    so, sc = body(m, r'^    public int onStartCommand\(')
+    if not (so < c < sc): fail("the check is not started inside onStartCommand")
+    nr = re.search(r'if \(netRekick\) \{', m[so:sc])
+    if not nr: fail("no if (netRekick) { block in onStartCommand")
+    no = so + nr.end() - 1
+    if c < close_of(m, no): fail("the check is started before the netRekick block returns")
+    opens, d = [], 0
+    for k in range(c, so, -1):
+        if m[k] == '}': d += 1
+        elif m[k] == '{':
+            if d == 0: opens.append(k)
+            else: d -= 1
+    guard = None
+    for o in opens:
+        h = header(m, src, o)
+        if h.startswith('if'):
+            guard = (o, h); break
+    if guard is None or guard[1] != 'if (!byHand)': fail("the first if around the check is not if (!byHand)")
+    blk = src[guard[0]:close_of(m, guard[0]) + 1]
+    if not re.search(r'Thread (\w+) = new Thread\(\(\) -> DiscardNoticeActivity\.check\((\w+)\), "nowhere-discard-notice"\);\s*\1\.setDaemon\(true\);\s*\1\.start\(\);', blk):
+        fail("the check does not run on its own daemon thread")
+    if not re.search(r'final android\.content\.Context dnCtx = getApplicationContext\(\);', blk):
+        fail("the check does not get the application context")
+    man = io.open(manifest, encoding='utf-8').read()
+    man = re.sub(r'<!--.*?-->', '', man, flags=re.S)
+    if not re.search(r'<activity android:name="\.DiscardNoticeActivity" android:exported="false"', man):
+        fail("the manifest does not declare DiscardNoticeActivity, not exported")
+    if not re.search(r'<receiver android:name="\.DiscardNowReceiver" android:exported="false"/>', man):
+        fail("the manifest does not declare DiscardNowReceiver, not exported")
+    print("PASS START the sign-in check starts on the switch landing only, on its own daemon thread")
+elif which == 'PRIV':
+    allowed = {'android', 'util', 'Log', 'i', 'w', 'e', 'd', 'v', 'none', 'n', 'fresh', 'size', 'uid', 'r', 'equals'}
+    found = 0
+    for f in ('DiscardNoticeCopy.java', 'DiscardNoticeActivity.java', 'DiscardNowReceiver.java', 'DiscardNowRelay.java'):
+        src = strip(read(f)); m = mask(src)
+        for x in re.finditer(r'\bLog\.[a-z]+\(', m):
+            o = x.end() - 1
+            e = close_of(m, o, '(', ')')
+            arg = re.sub(r'"(?:[^"\\]|\\.)*"', '""', src[o + 1:e])
+            ids = set(re.findall(r'[A-Za-z_][A-Za-z0-9_]*', arg))
+            bad = sorted(ids - allowed)
+            found += 1
+            if bad: fail("%s: a Log line holds %s: logs hold fixed words and counts only" % (f, ', '.join(bad)))
+    if found < 8: fail("only %d Log calls found: the scan is blind" % found)
+    print("PASS PRIV %d Log calls hold fixed words and counts only" % found)
+else:
+    print("EXTRACTION FAILED: no pin %s" % which); sys.exit(2)
+PY
+}
+
+fails=0
+# Quiet on a pass; a failed check runs once more with its output.
+for id in PARSE WORDS WON LOST NAMES DEDUP RELAY RECEIVER; do
+  if cases "$SRC" "$id" quiet; then echo "PASS cases $id"
+  else cases "$SRC" "$id" | grep -v '^ok '; echo "FAIL cases $id"; fails=$((fails + 1)); fi
+done
+for p in RECV CARD WIRE START PRIV; do
+  pin "$p" "$SRC" || fails=$((fails + 1))
+done
+if [ "$fails" -ne 0 ]; then echo "test-discard-notice-java: FAIL ($fails check(s))"; exit 1; fi
+echo "test-discard-notice-java: PASS"
+[ "$MUTATE" = yes ] || exit 0
+
+# --mutate: each mutant edits one file in a COPY of the sources and must make its named check fail. A mutant that
+# does not apply, or a copy that does not compile, is a failure, never a conviction.
+MFAILS=0
+# mutate <Mn> <file> <out>: apply mutant Mn to <file>, write <out>; non-zero when it did not apply.
+mutate() {
+  python3 -I - "$1" "$2" "$3" <<'PY'
+import io, sys
+mid, src, dst = sys.argv[1], sys.argv[2], sys.argv[3]
+s = io.open(src, encoding='utf-8').read()
+def rep(t, old, new):
+    if t.count(old) != 1:
+        print("MUTANT %s DID NOT APPLY: %r occurs %d times" % (mid, old, t.count(old))); sys.exit(1)
+    return t.replace(old, new)
+if mid == 'M1':
+    t = rep(s, 'OTHER_DEVICE = "your other device";', 'OTHER_DEVICE = "your other phone";')
+elif mid == 'M2':
+    t = rep(s, 'The copy from " + device(won)', 'The copy from " + won')
+elif mid == 'M3':
+    t = rep(s, 'if (e.minute <= cursor || told.contains(k) || !seen.add(k)) continue;',
+            'if (e.minute <= cursor || !seen.add(k)) continue;')
+elif mid == 'M4':
+    t = rep(s, '''            Thread th = new Thread(() -> recordShown(t), "nowhere-discard-notice-shown");
+            th.setDaemon(true);
+            th.start();
+''', '')
+    t = rep(t, '            android.util.Log.i("NowhereChooser", "discard notice: showing n=" + n);\n',
+            '            android.util.Log.i("NowhereChooser", "discard notice: showing n=" + n);\n'
+            '            recordShown(DiscardNoticeCopy.newest(es));\n')
+elif mid == 'M5':
+    t = rep(s, '"discard now: told n=" + fresh.size());', '"discard now: told n=" + fresh.size() + " " + fresh.get(0).unit);')
+elif mid == 'M6':
+    t = rep(s, 'the changes made on " + device(lost)', 'the changes made on " + (lost.isEmpty() ? "this device" : lost)')
+elif mid == 'M7':
+    t = rep(s, 'return lastMs < 0 || nowMs - lastMs >= POLL_MS;', 'return true;')
+elif mid == 'M8':
+    t = rep(s, 'if (gen != sGen) return; // the session ended while the read ran; its state is not ours', '')
+elif mid == 'M9':
+    t = rep(s, 'if (!END.equals(lines.get(lines.size() - 1))) return out; // NONE, ERR or a cut reply\n', '')
+    t = rep(t, 'for (int i = 0; i < lines.size() - 1; i++) {', 'for (int i = 0; i < lines.size(); i++) {')
+elif mid == 'M10':
+    t = rep(s, 'if (!post(c, fresh)) return; // not told: keep the progress, so the next read tells them',
+            'post(c, fresh);')
+elif mid == 'M11':
+    t = rep(s, 'if (!post(c, fresh)) return; // not told: keep the progress, so the next read tells them',
+            'for (DiscardNoticeCopy.Entry x : fresh) if (!post(c, java.util.Collections.singletonList(x))) return;')
+elif mid == 'M12':
+    t = rep(s, '                    DiscardNowRelay.end(app); // NWP-20261220-04: the discard relay\'s stamp and latch end with the session\n', '')
+elif mid == 'M13':
+    t = rep(s, '''                        Thread dn = new Thread(() -> DiscardNoticeActivity.check(dnCtx), "nowhere-discard-notice");
+                        dn.setDaemon(true);
+                        dn.start();
+''', '''                        DiscardNoticeActivity.check(dnCtx);
+''')
+else:
+    print("no mutant %s" % mid); sys.exit(2)
+if t == s:
+    print("MUTANT %s DID NOT APPLY: no change" % mid); sys.exit(1)
+io.open(dst, 'w', encoding='utf-8').write(t)
+PY
+}
+
+# convict <Mn> <check> <file> <what>: check is a case id (PARSE ... RECEIVER) or a pin (RECV CARD WIRE START PRIV).
+convict() {
+  local id=$1 check=$2 file=$3 what=$4 d rc
+  d=$(mktemp -d -p "$W") || { echo "FAIL $id: no temp"; MFAILS=$((MFAILS + 1)); return; }
+  cp -r "$SRC" "$d/src"
+  if ! mutate "$id" "$SRC/$file" "$d/src/$file"; then
+    echo "FAIL $id ($what): the mutant did not apply"; MFAILS=$((MFAILS + 1)); rm -rf "$d"; return
+  fi
+  case "$check" in
+    RECV|CARD|WIRE|START|PRIV) pin "$check" "$d/src" >/dev/null; rc=$? ;;
+    *) cases "$d/src" "$check" quiet; rc=$? ;;
+  esac
+  if [ "$rc" -eq 1 ]; then echo "CONVICTED $id by $check ($what)"
+  elif [ "$rc" -eq 0 ]; then echo "SURVIVED $id ($what)"; MFAILS=$((MFAILS + 1))
+  else echo "FAIL $id ($what): check $check could not run or did not fail by name (rc $rc)"; MFAILS=$((MFAILS + 1)); fi
+  rm -rf "$d"
+}
+
+convict M1 WORDS DiscardNoticeCopy.java "a word says phone"
+convict M2 WON DiscardNoticeCopy.java "an empty won label rendered as \"\""
+convict M6 LOST DiscardNoticeCopy.java "an empty lost label rendered as something other than your other device"
+convict M3 DEDUP DiscardNoticeCopy.java "the told keys dropped"
+convict M4 CARD DiscardNoticeActivity.java "the notice marked shown at check() instead of onResume"
+convict M5 PRIV DiscardNowReceiver.java "a Log line names the unit"
+convict M7 RELAY DiscardNowRelay.java "the 60 s limit dropped"
+convict M8 RELAY DiscardNowRelay.java "a read that ends after its session still sends"
+convict M9 PARSE DiscardNoticeCopy.java "a reply without END accepted"
+convict M10 RECEIVER DiscardNowReceiver.java "a refused post still stores the progress"
+convict M11 RECV DiscardNowReceiver.java "one notification per entry"
+convict M12 WIRE ChooserActivity.java "the relay not ended with the session"
+convict M13 START UnarchiveService.java "the sign-in check run on the service thread"
+
+if [ "$MFAILS" -ne 0 ]; then echo "FAIL: $MFAILS mutant check(s) failed"; exit 1; fi
+echo "OK: all 13 mutants convicted"

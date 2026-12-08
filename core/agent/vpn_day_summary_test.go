@@ -284,7 +284,7 @@ func TestDaySummaryVpnSourcePins(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !regexp.MustCompile(`func triggerRoamWorkerKind\([^\n]*\) \(res string\) \{\n\tdefer daySummaryRecordSave\([^\n]*\n\tdefer daySummaryVpnAfterOp\(op, uid\)`).Match(b) {
-		t.Error("triggerRoamWorkerKind's second statement is not the deferred VPN take after the save writer")
+	if !regexp.MustCompile(`func triggerRoamWorkerGated\([^\n]*\) \(res string\) \{\n\tdefer daySummaryRecordSave\([^\n]*\n\tdefer daySummaryVpnAfterOp\(op, uid\)`).Match(b) {
+		t.Error("triggerRoamWorkerGated's second statement is not the deferred VPN take after the save writer")
 	}
 }

@@ -592,8 +592,8 @@ func TestDeleteReleaseCaptureReadCount(t *testing.T) {
 	if len(heads) != 1 || heads[0].suf != "#de" || heads[0].head != deHead {
 		t.Errorf("captured %d head(s), want #de alone", len(heads))
 	}
-	if got := count(); got != 11 {
-		t.Errorf("the capture made %d ref read(s), want 11 (1 for the v2 head, 2 for each of five absent scopes)", got)
+	if got := count(); got != 15 {
+		t.Errorf("the capture made %d ref read(s), want 15 (1 for the v2 head, 2 for each of seven absent scopes)", got)
 	}
 }
 

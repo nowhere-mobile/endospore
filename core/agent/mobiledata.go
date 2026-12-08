@@ -36,6 +36,13 @@ var mobileDataWorker = func(dest, op, why, uid string) string {
 	return triggerRoamWorker(dest, op, why, "", uid, "", nil)
 }
 
+// mobileDataWorkerGone is mobileDataWorker with a caller check (NWP-20261225-01): the live switch's claim, dropped at
+// the lane when the Profile screen's request was closed while it waited (triggerRoamWorkerGated). A variable so a test
+// can stand in for roamd; the sign-in, resume and release paths keep mobileDataWorker.
+var mobileDataWorkerGone = func(dest, op, why, uid string, gone func() bool) string {
+	return triggerRoamWorkerGated(gone, dest, op, why, "", uid, "", "", "", "", nil)
+}
+
 // claimMobileData applies the session uid's own mobile-data choice and returns roamd's verdict, or "NONE" without a
 // worker run where it cannot be applied.
 func claimMobileData(dest, uid, why string) string {
@@ -43,6 +50,20 @@ func claimMobileData(dest, uid, why string) string {
 		return "NONE"
 	}
 	out := mobileDataWorker(dest, "mdapply", why, uid)
+	if !strings.HasPrefix(out, "OK") {
+		fmt.Fprintf(os.Stderr, "[logind] mobiledata: %s claim for user %s answered %s (NWP-20261026-06)\n",
+			why, uid, logVal(locReplyToken(out)))
+	}
+	return out
+}
+
+// claimMobileDataGone is claimMobileData through mobileDataWorkerGone: the live switch's claim, which a closed caller
+// cancels at the lane (NWP-20261225-01). Same support check, reply and log as claimMobileData.
+func claimMobileDataGone(dest, uid, why string, gone func() bool) string {
+	if !mobileDataSupported() {
+		return "NONE"
+	}
+	out := mobileDataWorkerGone(dest, "mdapply", why, uid, gone)
 	if !strings.HasPrefix(out, "OK") {
 		fmt.Fprintf(os.Stderr, "[logind] mobiledata: %s claim for user %s answered %s (NWP-20261026-06)\n",
 			why, uid, logVal(locReplyToken(out)))
@@ -85,5 +106,5 @@ func handleApplyMobileData(conn net.Conn, dest string) {
 		fmt.Fprint(conn, "NONE\n")
 		return
 	}
-	fmt.Fprintf(conn, "%s\n", locReplyToken(claimMobileData(dest, uid, "live")))
+	fmt.Fprintf(conn, "%s\n", locReplyToken(claimMobileDataGone(dest, uid, "live", callerGoneProbe(conn))))
 }

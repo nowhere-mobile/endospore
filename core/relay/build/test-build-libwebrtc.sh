@@ -11,7 +11,8 @@
 #   T2  the pin reader refuses an empty, short, uppercase, `main` or `HEAD` pin; accepts the committed pins.
 #   T3  after the env step, every scratch dir and cache a child process sees is in the work dir, and
 #       DEPOT_TOOLS_UPDATE=0; the script never runs a package installer.
-#   T4  --dry-run prints the pinned sync line and the android arm64 gn args, and no stub runs.
+#   T4  --dry-run prints the pinned sync line, the depot_tools bootstrap, the android arm64 gn args with static
+#       analysis off, the host loopback gn args with glib and pipewire off, and no stub runs.
 #   T5  a stage whose stamp holds the current pins is skipped; other pins re-run it; a failure leaves no stamp.
 #   T6  the sync stage fails when src is not at the pinned commit.
 #   T7  the run's rc is not 0 when the loopback says FAIL or the library is missing.
@@ -186,6 +187,16 @@ case_T4() {
   gnline=$(grep -E '^\+ \(cd [^)]*\) gn gen out/android-arm64 ' <<<"$out")
   if ! grep -qF 'target_os="android" target_cpu="arm64"' <<<"$gnline"; then
     bad 'T4: the dry run has no android-arm64 gn gen line with target_os="android" target_cpu="arm64"'
+  fi
+  if ! grep -qF 'android_static_analysis="off"' <<<"$gnline"; then
+    bad 'T4: the android-arm64 gn args leave android_static_analysis on (it needs autoninja, which this script does not run)'
+  fi
+  gnline=$(grep -E '^\+ \(cd [^)]*\) gn gen out/loopback-host ' <<<"$out")
+  if ! grep -qF 'use_glib=false' <<<"$gnline" || ! grep -qF 'rtc_use_pipewire=false' <<<"$gnline"; then
+    bad 'T4: the loopback-host gn args do not turn glib and pipewire off (both need pkg-config, which the box lacks)'
+  fi
+  if ! grep -qE '^\+ [^ ]*/depot_tools/ensure_bootstrap$' <<<"$out"; then
+    bad 'T4: the dry run does not bootstrap depot_tools (fetch fails without it while DEPOT_TOOLS_UPDATE=0)'
   fi
   if ! grep -qF 'fetch --nohooks webrtc_android' <<<"$out"; then bad "T4: the dry run does not print the fetch line"; fi
   if ! grep -qE -- '--role answer .*--seconds 10 ' <<<"$out" || ! grep -qE -- '--role offer ' <<<"$out"; then
@@ -386,6 +397,12 @@ mutant home-not-redirected T3 \
   "  export HOME=\"\$w/home\"${NL}" ''
 mutant sync-pin-dropped T4 \
   'gclient sync -r "src@$WEBRTC_REV" -D --no-history' 'gclient sync -D --no-history'
+mutant bootstrap-dropped T4 \
+  '  run "$DT/ensure_bootstrap"' '  :'
+mutant static-analysis-on T4 \
+  ' use_siso=false android_static_analysis="off"' ' use_siso=false'
+mutant host-glib-on T4 \
+  ' use_glib=false rtc_use_pipewire=false' ' rtc_use_pipewire=false'
 mutant stamp-without-pins T5 \
   'stamp_current() { [ -f "$1" ] && [ "$(cat -- "$1")" = "$(stamp_body)" ]; }' 'stamp_current() { [ -f "$1" ]; }'
 mutant rev-parse-check-removed T6 \
@@ -399,4 +416,4 @@ if [ "$MUT_FAILS" != 0 ]; then
   echo "FAIL: $MUT_FAILS mutant check(s) failed"
   exit 1
 fi
-echo "PASS: all cases; 10 mutants convicted, the control survived"
+echo "PASS: all cases; 13 mutants convicted, the control survived"

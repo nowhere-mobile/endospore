@@ -25,6 +25,9 @@ package main
 //
 // Gate-only (gateOnlyCmd: a roamed session shares the gate's appId) and concurrent-safe (no sessionMu: the GATE-TIMING
 // reason; it is a number the gate has already measured, one tmpfs append). Content-free: durations and the uid only.
+//
+// NWP-20261218-11: after the three lines, signinMemHome appends the home memory sample and the daemon's VmHWM
+// (signin_mem.go). Their failure writes nothing and never changes the reply.
 
 import (
 	"bufio"
@@ -80,6 +83,7 @@ func handleSigninHome(conn net.Conn, r *bufio.Reader, dest string) {
 		fmt.Fprint(conn, "ERR-STATE\n")
 		return
 	}
+	signinMemHome(filepath.Join(loginStateDir(), signinSummaryPrefix+uid)) // NWP-20261218-11: home memory and the daemon's VmHWM
 	fmt.Fprintf(os.Stderr, "[logind] signin-home user %s: home=%dms create=%dms switch=%dms\n", uid, home, create, sw)
 	fmt.Fprint(conn, "OK\n")
 }
