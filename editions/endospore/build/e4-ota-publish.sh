@@ -40,7 +40,7 @@
 #                     one the ring already offers (a deliberate rollback). Without it that is refused. It never
 #                     overrides an UNREADABLE ring marker: a marker that cannot be read cannot be compared.
 #   --without-canary  NWP-20261202-12: publish a fleet device with no canary pass for <version>. Without it a device
-#                     that is not the canary (frankel since 2026-11-24) is refused until editions/endospore/canary-pass/<version> records
+#                     that is not the canary (husky since 2026-12-07) is refused until editions/endospore/canary-pass/<version> records
 #                     the canary's passed smoke test (canary-guard.sh). Chester's call only; the guard logs it on stderr.
 #
 # After publishing, on the device (or via the gate "Check for updates"): nowhere_otad ota-checks ota/lynx/version,

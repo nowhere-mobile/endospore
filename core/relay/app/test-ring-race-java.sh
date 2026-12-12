@@ -28,7 +28,10 @@
 # NoLogLeak covers digit and key too.
 # THE PUSH SIDE (NWP-20261220-17, docs/call-relay.md 4.3, R4b): tests/ring-race/PushLinkCases.java compiles PushLink.java
 # and OpenReply.java (src/com/nowhere/relay/push, java.* only) UNCHANGED: the token, a MESSAGE only for the stored token
-# and exactly 572 bytes, a NEW_ENDPOINT only as relayEndpointOK takes it, only "on" registers, RetrySchedule (the wait
+# and exactly 572 bytes, a NEW_ENDPOINT only as relayEndpointOK takes it, StateParse (NWP-20261227-13: "on <base64 blob>"
+# registers on that blob, "on -" and a bare "on" register with none, "off" unregisters, a bad blob and anything else is
+# NOTHING), BlobOk (THE BLOB nr1|<gateway token>|<stream secret>|<endpoint>, as NowherePush's parser reads it),
+# GatewayToken (RELAY_PUSH's prior), RetrySchedule (the wait
 # before StartReceiver asks RELAY_STATE again: 20 s, then 60 s, then stop), and RELAY-OPEN's reply read as RING, CANCEL
 # or NONE. Its pins, with comments stripped:
 #   PushReceivers      the manifest's StartReceiver (BOOT_COMPLETED, MY_PACKAGE_REPLACED) and PushReceiver (the four
@@ -37,7 +40,14 @@
 #   MessageFirst       PushReceiver's MESSAGE case refuses through PushLink.messageOk before its one RELAY_OPEN intent
 #   ChooserPackage     every RELAY_* intent sets package com.nowhere.chooser; the hand-off names RelayHandoffReceiver,
 #                      is foreground and ordered
-#   StartOnlyOn        StartReceiver registers only in the REGISTER case of PushLink.stateAct
+#   StartOnlyOn        StartReceiver registers only in the REGISTER case of PushLink.stateParse, PushReceiver only in
+#                      RELAY_PUSH's kept-differs branch
+#   RegisterExtras     (NWP-20261227-13) REGISTER sends SHARED = the blob exactly when stateParse gave one (kept first)
+#                      and EXPORT = true otherwise; unregister forgets the kept blob
+#   SharedHandoff      a NEW_ENDPOINT with SHARED hands RELAY_PUSH (push = the blob, prior = the gateway token of the
+#                      blob kept before) and only then; one with no SHARED keeps the RELAY_ENDPOINT hand-off
+#   PushAnswer         RELAY_PUSH's answer: dropped when the app token changed, "own" unregisters, a kept blob that
+#                      differs REGISTERs again with SHARED = kept
 #   GateUser           both receivers return first in user 0 (inGateUser: no UserManager or the system user)
 #   StartRetry         (NWP-20261226-02) an unknown RELAY_STATE answer (BUSY, ERR, none) is asked again: only stated()'s
 #                      NOTHING branch stores the count + 1 and sets the one inexact ELAPSED_REALTIME alarm, through
@@ -47,7 +57,22 @@
 #                      MY_PACKAGE_REPLACED reset the count and cancel the alarm before they ask, and REGISTER and
 #                      UNREGISTER do the same before they act
 #   Module             Android.bp's NowhereRelay module, and its header naming the operator's two staging edits
-# NoLogLeak covers token, endpoint, ring, bytes and rvId too (string literals are stripped before the scan).
+# NoLogLeak covers token, endpoint, ring, bytes and rvId too (string literals are stripped before the scan), and blob,
+# prior, kept and sent (NWP-20261227-13).
+# THE ANSWER AND HANG-UP VERBS (NWP-20261227-17, R5b phone B, docs/call-relay.md 5.1, 5.4, 6.3; flag off, no media door):
+# tests/ring-race/ChooserSignalCases.java compiles ring/ChooserSignal.java and push/OutcomeWord.java UNCHANGED with the
+# round trip below. O1: OutcomeWord over every relaySigOutcome class (phone A's "accepted" and every unknown word WAIT).
+# O2: ChooserSignal with a fake hand-off, a fake main thread and clock, and fake doors: "sent" then "-", "-", "won"
+# calls won once and starts the 1 s ACTIVE poll; "taken" calls taken; "none", no answer and a throwing hand-off cancel;
+# the 30 s answer bound cancels once; ENDED while ACTIVE calls ended once; no poll after the end, a local hang-up, a
+# replacing call or a state change elsewhere. O3: sendEnd hands RELAY_HANGUP exactly once per call. O4: the real
+# RelayConnectionService with no media door: the win activates, Hang up ends LOCAL and hands RELAY_HANGUP once,
+# "none" ends CANCELED, "taken" ANSWERED_ELSEWHERE, phone A's "ended" REMOTE. Its pins, with comments stripped:
+#   SignalInstall      PushReceiver's RING case calls installSignal before RelayConnectionService.ring; installSignal
+#                      calls setSignal once, guarded, with one ChooserSignal; no source but the service names setMedia
+#   RelayWire          ACTION_ACCEPT/OUTCOME/HANGUP are THE WIRE's com.nowhere.chooser.action.RELAY_* strings, the
+#                      extra is "call", and the hand-off is one explicit chooser intent through PushReceiver.handoff
+# (ChooserSignal sits in the ring package, not push: it reads RelayConnectionService.RACE, which is package-private.)
 # THE ROUND TRIP compiles RelayConnectionService.java UNCHANGED against tests/ring-race/stubs (stubs/README) and runs
 # tests/ring-race/ExtrasRoundTripCases.java: the extras ring() hands addNewIncomingCall, passed through as
 # ConnectionRequest.getExtras() the way Telecom does, must yield the ringing RelayConnection; the failure callback must
@@ -76,6 +101,7 @@ CASES="$APP/tests/ring-race/RingRaceCases.java"
 RT_CASES="$APP/tests/ring-race/ExtrasRoundTripCases.java"
 IC_CASES="$APP/tests/ring-race/InCallRoundTripCases.java"
 PL_CASES="$APP/tests/ring-race/PushLinkCases.java"
+CS_CASES="$APP/tests/ring-race/ChooserSignalCases.java"
 STUBS="$APP/tests/ring-race/stubs"
 HOST_JDK=/mnt/build/lineage/prebuilts/jdk/jdk21/linux-x86/bin
 
@@ -91,7 +117,7 @@ fi
 "$JAVAC" -version || { echo "FAIL: $JAVAC does not run" >&2; exit 2; }
 command -v perl >/dev/null 2>&1 || { echo "FAIL: this suite needs perl for its pins and mutants" >&2; exit 2; }
 command -v python3 >/dev/null 2>&1 || { echo "FAIL: this suite needs python3 to read the manifest" >&2; exit 2; }
-for f in "$CASES" "$RT_CASES" "$IC_CASES" "$PL_CASES" "$STUBS/android/telecom/TelecomManager.java"; do
+for f in "$CASES" "$RT_CASES" "$IC_CASES" "$PL_CASES" "$CS_CASES" "$STUBS/android/telecom/TelecomManager.java"; do
   [ -f "$f" ] || { echo "FAIL: missing $f" >&2; exit 2; }
 done
 
@@ -136,14 +162,16 @@ pushcases() {
   return "$rc"
 }
 
-# roundtrip <app dir> -> compiles RelayConnectionService.java + RingRace.java and src/com/nowhere/relay/call from it,
-# UNCHANGED, against the stand-ins in tests/ring-race/stubs (the Android types it uses, and RelayConnection /
-# RelayPhoneAccount), runs ExtrasRoundTripCases and InCallRoundTripCases, each in its own JVM; 0 all passed
+# roundtrip <app dir> -> compiles RelayConnectionService.java + RingRace.java + ChooserSignal.java, push/OutcomeWord.java
+# and src/com/nowhere/relay/call from it, UNCHANGED, against the stand-ins in tests/ring-race/stubs (the Android types
+# they use, and RelayConnection / RelayPhoneAccount), runs ExtrasRoundTripCases, InCallRoundTripCases and
+# ChooserSignalCases, each in its own JVM; 0 all passed
 roundtrip() {
   local app="$1" out rc=0 args
   out=$(mktemp -d -p "$W") || return 2
   args=$(mktemp -p "$W") || return 2
-  { printf '%s\n' "$app/$PKG/RelayConnectionService.java" "$app/$PKG/RingRace.java" "$RT_CASES" "$IC_CASES"
+  { printf '%s\n' "$app/$PKG/RelayConnectionService.java" "$app/$PKG/RingRace.java" "$app/$PKG/ChooserSignal.java" \
+      "$app/$PUSH/OutcomeWord.java" "$RT_CASES" "$IC_CASES" "$CS_CASES"
     find "$app/$CALL" -name '*.java' -type f | LC_ALL=C sort
     find "$STUBS" -name '*.java' -type f | LC_ALL=C sort; } > "$args"
   if ! "$JAVAC" -J-Djava.io.tmpdir="$W" -nowarn -encoding UTF-8 -d "$out" @"$args" 2>&1; then
@@ -151,6 +179,7 @@ roundtrip() {
   fi
   "$JAVA" -Djava.io.tmpdir="$W" -cp "$out" com.nowhere.relay.ring.ExtrasRoundTripCases || rc=1
   "$JAVA" -Djava.io.tmpdir="$W" -cp "$out" com.nowhere.relay.ring.InCallRoundTripCases || rc=1
+  "$JAVA" -Djava.io.tmpdir="$W" -cp "$out" com.nowhere.relay.ring.ChooserSignalCases || rc=1
   rm -rf "$out" "$args"
   return "$rc"
 }
@@ -254,10 +283,14 @@ PY
     echo "PIN NoCallLog EXTRA_LOG_SELF_MANAGED_CALLS appears in core/relay/app/src: phone B would write a call-log row"; rc=1; }
   leaks=$(printf '%s' "$all" | perl -0ne 'while (/\bLog\s*\.\s*[a-z]+\s*\(((?:[^();]|\([^();]*\))*)\)\s*;/g) {
       my $a = $1; $a =~ s/\s+/ /g; (my $v = $a) =~ s/"(?:[^"\\]|\\.)*"//g;
-      print "$a\n" if $v =~ /\b(?:number|label|callId|num|lbl|token|stored|endpoint|ep|ring|bytes|rvId|digit|key)\b/ }')
-  [ -z "$leaks" ] || { echo "PIN NoLogLeak a Log call names a number, label, call id, token, endpoint, ring, rvId or digit: $leaks"; rc=1; }
+      print "$a\n" if $v =~ /\b(?:number|label|callId|num|lbl|token|stored|endpoint|ep|ring|bytes|rvId|digit|key|blob|prior|kept|sent)\b/ }')
+  [ -z "$leaks" ] || { echo "PIN NoLogLeak a Log call names a number, label, call id, token, endpoint, ring, rvId, digit or blob: $leaks"; rc=1; }
   [ "$(printf '%s' "$all" | grep -cE '\bLog\s*\.\s*[a-z]+\s*\(')" -gt 0 ] || {
     echo "PIN NoLogLeak control: no Log call found at all, the scan read nothing"; rc=1; }
+
+  # SignalInstall (NWP-20261227-17): no file but RelayConnectionService names setMedia: no media door is installed.
+  j=$(find "$src" -name '*.java' -type f ! -name RelayConnectionService.java -exec grep -l 'setMedia' {} + | LC_ALL=C sort)
+  [ -z "$j" ] || { echo "PIN SignalInstall setMedia is named outside RelayConnectionService: $j"; rc=1; }
 
   # CauseMap
   svc=$(strip "$app/$PKG/RelayConnectionService.java")
@@ -282,7 +315,8 @@ PY
   return "$rc"
 }
 
-# pushpins <app dir> -> MessageFirst, ChooserPackage, StartOnlyOn, StartRetry, GateUser and Module; 0 all hold
+# pushpins <app dir> -> MessageFirst, ChooserPackage, StartOnlyOn, RegisterExtras, SharedHandoff, PushAnswer, StartRetry,
+# GateUser and Module; 0 all hold
 pushpins() {
   local app="$1" f pr sr bp
   for f in "$app/$PUSH/PushReceiver.java" "$app/$PUSH/StartReceiver.java" "$app/Android.bp"; do
@@ -333,19 +367,68 @@ pin("ChooserPackage", pr1.count("sendOrderedBroadcast(") == 1 and sr1.count("sen
     "a hand-off does not go through PushReceiver.handoff")
 
 # StartOnlyOn
-pin("StartOnlyOn", re.search(r"switch \(PushLink\.stateAct\(data\)\) \{ case REGISTER: clearRetry\(app\); register\(app\); "
+pin("StartOnlyOn", re.search(r"PushLink\.State st = PushLink\.stateParse\(data\); switch \(st\.act\) \{ case REGISTER: "
+                             r"clearRetry\(app\); register\(app, st\.blob\); "
                              r"return; case UNREGISTER: clearRetry\(app\); unregister\(app\); return; default: \{", sr1)
     is not None,
-    "StartReceiver does not register only in PushLink.stateAct's REGISTER case")
-pin("StartOnlyOn", len(re.findall(r"\bregister\(app\)", sr1)) == 1 and sr1.count("tokenForRegister(") == 1
-    and sr1.count("UP_REGISTER") == 1, "StartReceiver registers from more than one place")
+    "StartReceiver does not register only in PushLink.stateParse's REGISTER case")
+pin("StartOnlyOn", len(re.findall(r"\bregister\(app,", sr1)) == 1 and sr1.count("tokenForRegister(") == 1
+    and sr1.count("UP_REGISTER") == 1 and len(re.findall(r"\bregister\(app,", pr1)) == 1,
+    "StartReceiver registers from more than stated(), or PushReceiver from more than RELAY_PUSH's kept-differs branch")
+
+# RegisterExtras (NWP-20261227-13): SHARED exactly when stateParse gave a blob (kept first), EXPORT otherwise.
+rg = re.search(r"static void register\(Context app, String blob\) \{(.*?)\} static void unregister", sr1)
+rg1 = rg.group(1) if rg else ""
+pin("RegisterExtras", rg is not None, "StartReceiver.register(Context, String blob) is not followed by unregister")
+pin("RegisterExtras", "if (blob != null) i.putExtra(PushReceiver.UP_SHARED, blob); "
+    "else i.putExtra(PushReceiver.UP_EXPORT, true); app.sendBroadcast(i);" in rg1,
+    "register does not send SHARED = blob exactly when it has one and EXPORT = true otherwise")
+pin("RegisterExtras", 0 <= rg1.find("if (blob != null && !PushReceiver.keepBlob(app, blob)) {")
+    < rg1.find("app.sendBroadcast(i);"), "register does not keep the blob before it sends SHARED")
+pin("RegisterExtras", sr1.count("UP_SHARED") == 1 and sr1.count("UP_EXPORT") == 1
+    and 'static final String UP_SHARED = "com.nowhere.push.extra.SHARED";' in pr1
+    and 'static final String UP_EXPORT = "com.nowhere.push.extra.EXPORT";' in pr1,
+    "SHARED or EXPORT is sent from somewhere else, or its name is not com.nowhere.push.extra.*")
+un = re.search(r"static void unregister\(Context app\) \{(.*?)\}", sr1)
+pin("RegisterExtras", un is not None and un.group(1).strip().startswith("PushReceiver.forgetBlob(app);"),
+    "unregister does not forget the kept blob first, token or none")
+
+# SharedHandoff: NEW_ENDPOINT with SHARED -> RELAY_PUSH (push = blob, prior from the blob kept before); none -> the old
+# RELAY_ENDPOINT hand-off.
+m = re.search(r"case UP_NEW_ENDPOINT: \{(.*?)\n            \}", pr, re.S)
+ne = ws(m.group(1)) if m else ""
+want_sh = ('if (intent.hasExtra(UP_SHARED)) { final String blob = intent.getStringExtra(UP_SHARED); '
+           'if (!PushLink.tokenMatches(stored, token) || !PushLink.blobOk(blob)) { Log.w(TAG, "shared endpoint refused"); '
+           'return; } String prior = PushLink.gatewayToken(keptBlob(app)); if (!keepBlob(app, blob)) { '
+           'Log.w(TAG, "shared endpoint not kept"); return; } handoff(app, new Intent(ACTION_PUSH).setPackage(CHOOSER)'
+           '.putExtra(EXTRA_PUSH, blob) .putExtra(EXTRA_PRIOR, prior), goAsync(), data -> pushed(app, stored, blob, data)); '
+           'return; }')
+pin("SharedHandoff", ne.strip().startswith(want_sh),
+    "NEW_ENDPOINT does not hand RELAY_PUSH (push = blob, prior = the kept blob's gateway token) only when SHARED is present")
+pin("SharedHandoff", ne.find("PushLink.endpointOk(stored, token, endpoint)") > ne.find(want_sh) >= 0
+    and pr1.count("new Intent(ACTION_PUSH)") == 1 and pr1.count("new Intent(ACTION_ENDPOINT)") == 2,
+    "the RELAY_ENDPOINT hand-off is not what is left for a NEW_ENDPOINT with no SHARED")
+for k, v in (("ACTION_PUSH", "com.nowhere.chooser.action.RELAY_PUSH"), ("EXTRA_PUSH", "push"), ("EXTRA_PRIOR", "prior")):
+    pin("SharedHandoff", ('static final String %s = "%s";' % (k, v)) in pr1, "PushReceiver.%s is not %s" % (k, v))
+
+# PushAnswer: RELAY_PUSH's result. A stale token drops it; own unregisters; a kept blob that differs re-registers on it.
+pa = re.search(r"static void pushed\(Context app, String sent, String blob, String data\) \{(.*?)\} private static", pr1)
+pa1 = pa.group(1) if pa else ""
+pin("PushAnswer", pa1.strip().startswith("if (!PushLink.tokenMatches(storedToken(app), sent)) {"),
+    "RELAY_PUSH's answer is not dropped first when the app token changed since the hand-in")
+pin("PushAnswer", 'if ("own".equals(data)) { StartReceiver.unregister(app);' in pa1,
+    "the own answer does not unregister")
+pin("PushAnswer", "String kept = PushLink.decodeBlob(data); if (kept == null) {" in pa1
+    and "if (kept.equals(blob)) {" in pa1 and "StartReceiver.register(app, kept);" in pa1
+    and pa1.find("if (kept.equals(blob)) {") < pa1.find("StartReceiver.register(app, kept);"),
+    "a kept blob that differs from the one handed in does not REGISTER again with SHARED = kept")
 
 # StartRetry: the default branch is the rest of stated()'s switch, up to the method's end.
-m = re.search(r"static void stated\(Context app, String data\) \{ switch \(PushLink\.stateAct\(data\)\) \{ (.*?) default: \{(.*?)\} \} \} ",
+m = re.search(r"static void stated\(Context app, String data\) \{ PushLink\.State st = PushLink\.stateParse\(data\); switch \(st\.act\) \{ (.*?) default: \{(.*?)\} \} \} ",
               sr1)
 cases_, dflt = (m.group(1), m.group(2)) if m else ("", "")
-pin("StartRetry", m is not None, "StartReceiver.stated() is not a switch on PushLink.stateAct with a default block")
-pin("StartRetry", cases_ == "case REGISTER: clearRetry(app); register(app); return; "
+pin("StartRetry", m is not None, "StartReceiver.stated() is not a switch on PushLink.stateParse with a default block")
+pin("StartRetry", cases_ == "case REGISTER: clearRetry(app); register(app, st.blob); return; "
                            "case UNREGISTER: clearRetry(app); unregister(app); return;",
     "REGISTER and UNREGISTER do not each clear the count and cancel the retry, then act, and nothing else: %r" % cases_)
 want_d = ("SharedPreferences p = prefs(app); int asked = p.getInt(KEY_ASKED, 0); if (asked < Integer.MAX_VALUE) asked++; "
@@ -382,6 +465,28 @@ pin("StartRetry", "String action = intent.getAction(); final Context app = ctx.g
     "BOOT_COMPLETED and MY_PACKAGE_REPLACED do not reset the count before they ask, or the retry action does not ask")
 pin("StartRetry", sr1.count("clearRetry(app)") == 3 and sr1.count("KEY_ASKED") == 4,
     "the asked count is reset or written somewhere else")
+
+# SignalInstall (NWP-20261227-17): one ChooserSignal, installed before the first ring is shown; no media door.
+pin("SignalInstall", pr1.count("RelayConnectionService.setSignal(") == 1
+    and "static void installSignal(Context app) { if (sSignal != null) return; sSignal = new ChooserSignal("
+        "chooserHandoff(app), ChooserSignal.mainScheduler(), ChooserSignal.service()); "
+        "RelayConnectionService.setSignal(sSignal); }" in pr1,
+    "PushReceiver does not install one ChooserSignal through a single guarded setSignal call")
+pin("SignalInstall", pr1.count("installSignal(app)") == 1
+    and "case RING: installSignal(app); RelayConnectionService.ring(app, r.callId, r.number, r.label); return;" in pr1,
+    "PushReceiver's RING case does not install the signal before it rings")
+pin("SignalInstall", "setMedia" not in pr1, "PushReceiver calls setMedia: the media door is the JNI binding's")
+
+# RelayWire (NWP-20261227-17): the three chooser actions of THE WIRE, explicit, with the call id in "call".
+for k, v in (("ACTION_ACCEPT", "com.nowhere.chooser.action.RELAY_ACCEPT"),
+             ("ACTION_OUTCOME", "com.nowhere.chooser.action.RELAY_OUTCOME"),
+             ("ACTION_HANGUP", "com.nowhere.chooser.action.RELAY_HANGUP"), ("EXTRA_CALL", "call")):
+    pin("RelayWire", ('static final String %s = "%s";' % (k, v)) in pr1, "PushReceiver.%s is not %s" % (k, v))
+pin("RelayWire", "switch (verb) { case ACCEPT: return ACTION_ACCEPT; case OUTCOME: return ACTION_OUTCOME; "
+    "default: return ACTION_HANGUP; }" in pr1, "actionOf does not map ACCEPT, OUTCOME and HANGUP to their actions")
+pin("RelayWire", "return (verb, callId, reply) -> handoff(app, new Intent(actionOf(verb)).setPackage(CHOOSER)"
+    ".putExtra(EXTRA_CALL, callId), null, reply::on);" in pr1 and pr1.count("new Intent(actionOf(") == 1,
+    "the chooser hand-off is not one explicit intent to the chooser with the call id in the call extra")
 
 # GateUser
 pin("GateUser", re.search(r"public void onReceive\(Context ctx, Intent intent\) \{ if \(PushReceiver\.inGateUser\(ctx\)\) return;",
@@ -510,8 +615,8 @@ mutant "M15 the MESSAGE size check 571" '^FAIL MessageSize\.571:' "$P" \
   's{public static final int RING_SIZE = 572;}{public static final int RING_SIZE = 571;}'
 mutant "M16 OpenReply accepts an uppercase id" '^FAIL (OpenId\.upper|OpenNone\.ring\.rv\.upper):' "$PUSH/OpenReply.java" \
   's{c >= \x27a\x27 && c <= \x27f\x27\)\)}{c >= \x27a\x27 && c <= \x27f\x27 || c >= \x27A\x27 && c <= \x27F\x27))}'
-mutant "M17 an unknown relay state registers" '^FAIL StateUnknown\.' "$P" \
-  's{if \("on"\.equals\(result\)\) return StateAct\.REGISTER;}{if (!"off".equals(result)) return StateAct.REGISTER;}'
+mutant "M17 an unknown relay state registers" '^FAIL StateParse\.nothing\.' "$P" \
+  's{if \(result == null\) return NOTHING;}{if (result == null \|\| !"off".equals(result) \&\& !result.startsWith("on ")) return new State(StateAct.REGISTER, null);}'
 mutant "M18 the user-0 return removed from StartReceiver" '^PIN GateUser StartReceiver' "$PUSH/StartReceiver.java" \
   's{\n\s*if \(PushReceiver\.inGateUser\(ctx\)\) return;}{}'
 mutant "M19 a log line prints the endpoint" '^PIN NoLogLeak ' "$PR" \
@@ -555,11 +660,43 @@ mutant "M35 retryDelayMs never stops" '^FAIL RetrySchedule\.' "$P" \
 mutant "M36 an unknown state schedules no retry" '^PIN StartRetry ' "$SR" \
   's{\n\s*am\.set\(AlarmManager\.ELAPSED_REALTIME, SystemClock\.elapsedRealtime\(\) \+ delay, retryIntent\(app\)\);}{}'
 mutant "M37 a retry scheduled after REGISTER" '^PIN StartRetry ' "$SR" \
-  's{(\n(\s*)register\(app\);)}{$1\n$2app.getSystemService(AlarmManager.class).set(AlarmManager.ELAPSED_REALTIME, SystemClock.elapsedRealtime() + 20000L, retryIntent(app));}'
+  's{(\n(\s*)register\(app, st\.blob\);)}{$1\n$2app.getSystemService(AlarmManager.class).set(AlarmManager.ELAPSED_REALTIME, SystemClock.elapsedRealtime() + 20000L, retryIntent(app));}'
 mutant "M38 the boot reset removed" '^PIN StartRetry ' "$SR" \
   's{(MY_PACKAGE_REPLACED\.equals\(action\)\) \{)\n\s*clearRetry\(app\);}{$1}'
 mutant "M39 the asked count read from an intent extra" '^PIN StartRetry ' "$SR" \
   's{(\n(\s*)PushReceiver\.handoff\(app,)}{\n$2prefs(app).edit().putInt(KEY_ASKED, intent.getIntExtra("asked", 0)).commit();$1}'
+
+SR_PR="$PR"
+mutant "M40 a bare on read as NOTHING" '^FAIL StateParse\.bare:' "$P" \
+  's{if \("on"\.equals\(result\) \|\| "on -"\.equals\(result\)\)}{if ("on -".equals(result))}'
+mutant "M41 a bad blob adopted" '^FAIL StateParse\.nothing\.on\.(pipe|notblob|utf8):' "$P" \
+  's{return blobOk\(blob\) \? blob : null;}{return blob;}'
+mutant "M42 prior always -" '^PIN SharedHandoff NEW_ENDPOINT' "$SR_PR" \
+  's{String prior = PushLink\.gatewayToken\(keptBlob\(app\)\);}{String prior = "-";}'
+mutant "M43 the re-register on a different kept blob removed" '^PIN (PushAnswer a kept blob|StartOnlyOn)' "$SR_PR" \
+  's{\n\s*StartReceiver\.register\(app, kept\);}{}'
+mutant "M44 EXPORT never sent" '^PIN RegisterExtras register does not send' "$SR" \
+  's{\n\s*else i\.putExtra\(PushReceiver\.UP_EXPORT, true\);}{}'
+mutant "M45 a log line prints the blob" '^PIN NoLogLeak ' "$SR_PR" \
+  's{Log\.w\(TAG, "shared endpoint refused"\);}{Log.w(TAG, "shared endpoint refused " + blob);}'
+
+CS="$PKG/ChooserSignal.java"; OW="$PUSH/OutcomeWord.java"
+mutant "M40 won and taken swapped" '^FAIL O[24]\.(won|taken)' "$CS" \
+  's{doors\.won\(c\.callId\);}{SWAPPED_TAKEN}; s{doors\.taken\(c\.callId\);}{doors.won(c.callId);}; s{SWAPPED_TAKEN}{doors.taken(c.callId);}'
+mutant "M41 the poll never stops when the call ends elsewhere" '^FAIL O2\.(stateChanged|activeStateChanged):' "$CS" \
+  's{return doors\.stateOf\(c\.callId\) == want;}{return true;}'
+mutant "M42 none not cancelled" '^FAIL O[24]\.none:' "$CS" \
+  's{(Log\.i\(RelayConnectionService\.TAG, "accept not taken"\);)\n\s*doors\.cancel\(c\.callId\);}{$1}'
+mutant "M43 sendEnd hands RELAY_HANGUP twice" '^FAIL O3\.hangup:' "$CS" \
+  's{(\n(\s*)try \{\n\s*handoff\.send\(Verb\.HANGUP)}{\n$2handoff.send(Verb.HANGUP, callId, data -> {});$1}'
+mutant "M44 an unknown word read as CANCEL" '^FAIL O1\.word\.' "$OW" \
+  's{default: return Step\.WAIT;}{default: return Step.CANCEL;}'
+mutant "M45 the signal installed after the ring" '^PIN SignalInstall ' "$PR" \
+  's{installSignal\(app\);\n(\s*)(RelayConnectionService\.ring\(app, r\.callId, r\.number, r\.label\);)}{$2\n$1installSignal(app);}'
+mutant "M46 RELAY_HANGUP misspelled" '^PIN RelayWire ' "$PR" \
+  's{"com\.nowhere\.chooser\.action\.RELAY_HANGUP"}{"com.nowhere.chooser.action.RELAY_HANG_UP"}'
+mutant "M47 a media door installed by the push receiver" '^PIN SignalInstall ' "$PR" \
+  's{(\n(\s*)RelayConnectionService\.setSignal\(sSignal\);)}{$1\n$2RelayConnectionService.setMedia(null);}'
 
 echo "mutants: $convicted convicted, $failed not"
 [ "$failed" -eq 0 ] || { echo "FAIL: $failed mutant(s) not convicted" >&2; exit 1; }

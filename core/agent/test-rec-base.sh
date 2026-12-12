@@ -2,7 +2,7 @@
 # test-rec-base.sh [--mutate] -- NWP-20261217-05 (slice 3 of docs/multi-device-convergence.md: the call log's K2
 # identity, its base table and the #rec size measurement, behind NOWHERE_CONVERGE).
 #
-# Go: `go test -run 'RecBase|SigninSummary|RecSet|RecPlan|RecDel|RecSms|RecWire|RecContact|RecEvent|RecTextPlan|RecVerdict'` (rec_base_test.go, signin_summary_test.go, and since
+# Go: `go test -run 'RecBase|SigninSummary|RecSet|RecPlan|RecDel|RecSms|RecWire|RecContact|RecEvent|RecTextPlan|RecVerdict|RecTextSet|RecEventSet|RecContactDigest|RecContactVerdict|RecMint'` (rec_base_test.go, signin_summary_test.go, and since
 # NWP-20261223-01 rec_call_test.go: rec_call.go's `#rec` call record set v1 and the call log's merge-in plan, pure
 # functions nothing calls yet, rec_del_test.go).
 # NWP-20261223-02: rec_del.go, the call log's deletion record (§7.3, §7.4; pure functions, nothing calls them):
@@ -14,12 +14,20 @@
 # old tables (TestRecSmsStrict, and again TestRecSmsEmpty); F6 a body in the stdout line (TestRecSmsNoNames); F7 the
 # kind sms refused (TestRecSmsRun).
 # NWP-20261225-06: rec_contact.go, the contacts C1 identity, its base table and the measurement (slice 5's agent half):
-# rec_contact_test.go's TestRecContact* run here (Q1 Identity, Q2 Version, Q3 LeftOut, Q4 Strict, Q5 Off, Q6 Run, Q7
+# rec_contact_test.go's TestRecContact* run here (Q1 Identity, Q2 Version: since NWP-20261227-03 a version change
+# moves neither the id nor the digest, Q3 LeftOut, Q4 Strict, Q5 Off, Q6 Run, Q7
 # Empty, Q8 NoNames; signin_summary_test.go's TestSigninSummaryRecContact reads the keys), and D1-D6 mutate
 # rec_contact.go through the same mut(): D1 the nid left out of the id (TestRecContactIdentity); D2 `+` rows put in
 # the table, D3 deleted rows kept (TestRecContactLeftOut); D4 the end count not checked (TestRecContactStrict); D5 a
 # failed parse keeps the old table (TestRecContactStrict, and again TestRecContactEmpty); D6 an id in the stdout line
 # (TestRecContactNoNames).
+# NWP-20261227-03: the contact value two phones can compare (§8.2): rec_contact.go reads contacts-rows' d lines and
+# keys a digest over them, the contact table is v 2 by digest, and rec_verdict.go's recContactVerdict is the contact
+# instance. TestRecContactDigestStable, TestRecContactParseD, TestRecContactBaseV2 and TestRecContactVerdict run here,
+# and M1-M5 mutate rec_contact.go and rec_verdict.go through the same mut(): M1 the version hashed into the digest, M2
+# the d lines left out of it (TestRecContactDigestStable); M3 a d line before any c line skipped, not refused
+# (TestRecContactParseD); M4 the table written as v 1 (TestRecContactBaseV2); M5 recContactVerdict accepts a v 1 table
+# (TestRecContactVerdict). D4's anchor is the count check after the tagged parse.
 # roamd: rec_base_call is extracted BY NAME from nowhere_roamd.sh and run under every shell found among bash, sh, dash
 # and mksh, with nowhere_db_fix, cp and $AGENT stubbed:
 #   R1 off (NOWHERE_CONVERGE unset, 0 or another word): nothing runs, no line, no stage
@@ -109,6 +117,35 @@
 # stage kept (L6); X5 the call site moved before `_push vault` (L7, static); X6 NOWHERE_REC_SET_RC not passed (K1).
 # NWP-20261225-06, rec_base_contact (csmut): U1 the flag case removed (H1); U2 the stage kept (H2); U3 the agent skipped
 # with no db (H3).
+# NWP-20261228-06 (slice 4's texts wired, roamd half; §10 row 4): rec_base_sms under NOWHERE_CONVERGE=1 restores
+# `<name>#rec` into $STATE/recset-sms first and hands rec-base NOWHERE_REC_SET and NOWHERE_REC_SET_RC on every path; S2
+# and S4 under mode 1 expect ` set=0`, and G2 does too:
+#   S8 mode 1 (restore 0 and 1): the restore runs before the SMS db is read, rec-base gets both variables and sees the
+#      restored set, on the rows pipe and on the empty stdin of no db, no tool and a failed copy; the line ends
+#      ` set=<rc>`; the #rec dir is gone
+#   S9 measure: no restore, no NOWHERE_REC_* variable, and the line is today's, byte for byte
+# rec_save_call is the save fold of every kind: run_lcase's LSET, LSMS, LSRC, LSOUT, LCRM and LSRM (lreset) set the
+# restored files, the text db and the sms writer; the push stub records every file of out/ with its bytes:
+#   L2 out/ holds the restored call.set when rec-save call starts; with no text db, `rec save sms: unread no-db db=none`
+#   L3 rc 0 with no call.set runs on a profile with no #rec yet (a restored call.set is copied through)
+#   L5 the unread call line names the shared push and commit: `set=0 unread <class> push=- commit=-`
+#   L8 call 3, sms 0: out/ holds every restored kind (and no other file or dir) when the writers start; one push
+#      carries the restored call.set and call.del and the new sms.set; one commit, after the push
+#   L9 both 3: no push, no commit
+#   L10 restore 1: nothing copied into out/, no push, no commit
+#   L11 no call db (a DE text db): rec-save sms runs and pushes once, the call line says `unread no-db push=0 commit=0`
+#   L12 a failed copy of the text db: `unread copy db=ce`, the call kind still pushes
+#   L13 a writer that fails removes its files: the push carries the restored bytes (call 1, sms 0 and sms 1, call 0);
+#      a failed copy, before or after the writers: no push, no commit, `rec save: unread copy-through`
+#   L14 two saves in one session (LBETWEEN runs between them), the first push failing with one kind's writer at 0; the
+#      second save skips that kind (no db) and pushes the other: the skipped writer runs on an empty stdin with no out/,
+#      so the one commit advances the pushed kind's base only, never the base of the set the failed push held. Both
+#      directions (call then sms, sms then call). L2 and L5 check that a skipped writer runs on an empty stdin too.
+# Mutants: X7 no copy-through (L8, L2); X8 the push only on the call kind's 0 (L8, L11); X9 the copy despite a restore
+# rc 1 (L10); X10 the sms kind skipped with no call db (L11); X11 rec_base_sms restores under measure (S9); X12
+# NOWHERE_REC_SET dropped from rec_base_sms's no-db path (S8); X13 no repair after a writer removed its files (L13);
+# X14 the skipped call writer not run, so a pending call base outlives a failed push (L14 call then sms, L5); X15 the
+# same for the sms writer (L14 sms then call, L2).
 # NWP-20261225-08 (slice 5, the calendar): rec_event.go's TestRecEvent* run here (Z1-Z8), and N1-N6 mutate rec_event.go
 # through the same mut(): N1 the uid left out of the id (TestRecEventIdentity, Z1); N2 the attendees left out of the
 # digest (TestRecEventEdits, Z2); N3 deleted events kept (TestRecEventLeftOut, Z3); N4 the end count not checked
@@ -129,22 +166,56 @@
 # (the deletion record's sms and mms kinds). T1-T9 mutate rec_text_plan.go and rec_del.go through the same mut(): T1 a
 # deleted remote inserted (Deleted); T2 seen not OR'd, T3 locked not OR'd (Flags); T4 a media MMS left out of Insert,
 # T5 the inserted MMS's media count zeroed (Mms); T6 two live rows of one id both kept in Out (Dup); T7 recDelDecode
-# refuses sms, T8 recDelDetect accepts contact (TextKinds); T9 the line prints a body (NoNames); T10 the call reader
-# (recWireReadSet) takes call.del through the three-kind recDelDecode, so an sms or mms set reads as the call log's
-# (CallKindBoundary, which also runs rec-save call on one). E5's text now holds the three kinds.
+# refuses sms, T8 recDelDetect accepts an unknown kind (TextKinds; since NWP-20261227-02 recDelBaseKindOK's last
+# `return false` made true); T9 the line prints a body (NoNames); T10 the call reader (recWireReadSet) takes call.del
+# through the many-kind recDelDecode, so an sms or mms set reads as the call log's (CallKindBoundary, which also runs
+# rec-save call on one). E5's text now keeps the recDelBaseKindOK(base) check and drops only liveOK and receiptOK.
 # NWP-20261226-04 (slice 5, the per-record verdict, §8.2; pure functions, nothing calls them): rec_verdict_test.go's
 # TestRecVerdict* run here, and Y1-Y8 mutate rec_verdict.go through the same mut(): Y1 both changed and different takes
 # the local side, Y2 both changed but equal counted as a discard, Y6 no base, both different, takes the local side
 # (TestRecVerdictTable); Y3 live absent read as a deletion, Y4 remote absent drops the live record
 # (TestRecVerdictAbsence); Y5 a deleted live id kept in Out (TestRecVerdictDeleted); Y7 recEventVerdict accepts a kind
 # other than event (TestRecVerdictEvent); Y8 an id in the line (TestRecVerdictNoNames).
+# NWP-20261227-01 (slice 4, the `#rec` text record sets v1; pure functions, nothing calls them): rec_text_set_test.go's
+# TestRecTextSet* run here (SmsRoundTrip, MmsRoundTrip, MediaHeld, Refusals, Order, BytesPinned), and A1-A7 mutate
+# rec_text_set.go through the same mut(): A1 the kind byte not checked, A2 the id not re-derived, A7 trailing bytes
+# accepted (Refusals); A3 the records not sorted (Order); A4 a media MMS encoded, A5 the media field not checked on
+# decode (MediaHeld); A6 one SMS field dropped from the encoder's frame (BytesPinned).
+# NWP-20261227-02 (slice 5, the `#rec` event record set v1 and the deletion record's contact and event kinds; pure
+# functions, nothing calls them): rec_event_set_test.go's TestRecEventSet* run here (RoundTrip, Digests, Refusals,
+# Order, BytesPinned), and rec_del_test.go's TestRecDelSlice5Kinds. J1-J7 mutate rec_event_set.go and rec_del.go
+# through the same mut(): J1 the id not re-derived, J2 a deleted event accepted (Refusals); J3 the reminders dropped
+# from the record (RoundTrip); J4 the records unsorted (Order); J5 the digests keyed by uid, not id (Digests); J6
+# recDelDecode refuses event, J7 recDelDetect refuses a contact base (Slice5Kinds).
+# NWP-20261228-04 (slice 4 wired for texts, the sign-in half): rec_text_wire.go, the sign-in's SMS and MMS plans (from
+# recSmsRun), GET-REC-TEXT-PLAN and REC-TEXT-PLAN-DONE: rec_text_wire_test.go's TestRecTextWire* run here (SigninPlan,
+# Verbs, NoNames), and W1-W4 and W9 mutate rec_text_wire.go through the same mut(): W1 the plan built under measure, W2
+# the remote deletions left in the base (SigninPlan); W3 GET-REC-TEXT-PLAN serves the other kind's file, W4
+# REC-TEXT-PLAN-DONE joins the ids with failed > 0 (Verbs); W9 a body in a sign-in line (NoNames).
+# NWP-20261228-05 (slice 4, the texts' save half): rec_text_save.go, `rec-save ... sms` (both text kinds from one
+# sms-rows stdin, each with its own deletion detection and record, into sms.set, sms.del, mms.set and mms.del), and
+# rec_wire.go's commit that advances every kind's pending base: rec_text_save_test.go's TestRecTextSave* run here
+# (Save, Commit, NoNames). W5-W8 mutate rec_text_save.go and rec_wire.go through the same mut(): W5 rec-save sms
+# removes another kind's file, W6 deletion detection skipped for mms (TestRecTextSave); W7 the commit advances only the
+# call (TestRecTextSaveCommit); W8 a body in a line (TestRecTextSaveNoNames). The old `rec save commit: ok` is now
+# `rec save commit: ok n=<k>` (rec_wire_test.go pins n=1 for the call kind alone).
+# NWP-20261228-08 (slice 5, the `#rec` contact record set v1; pure functions, nothing calls them):
+# rec_contact_set_test.go's TestRecContactSet* run here (RUN_RE's `RecContact`: RoundTrip, LeftOut, Refusals, Order,
+# Digests, BytesPinned), and Z1-Z7 mutate rec_contact_set.go through the same mut(): Z1 the kind byte not checked, Z2
+# the id not re-derived, Z5 the d-row order not checked, Z7 trailing bytes accepted (Refusals); Z3 the records not
+# sorted (Order); Z4 a deleted row encoded (LeftOut); Z6 one d field dropped from the frame (BytesPinned). These Z
+# labels are mutants; the Z1-Z8 named under NWP-20261225-08 above are rec_event_test.go's cases.
+# NWP-20261228-09 (slice 5, the mint gate): rec_mint_test.go's TestRecMintMarker and TestRecMintVerb run here, and
+# W11-W14 mutate rec_mint.go and rec_contact.go through the same mut(): W11 a marker written under measure, W12 the
+# contact marker kept after a failed read (TestRecMintMarker); W13 GET-REC-MINT answers without checking the caller,
+# W14 the two kinds' words swapped (TestRecMintVerb).
 set -uo pipefail
 cd "$(dirname "$0")"
 . ./suite-report.sh
 W=$(mktemp -d) || exit 2
 trap 'rm -rf "$W"' EXIT
 export TMPDIR="$W" GOTMPDIR="$W"
-RUN_RE='RecBase|SigninSummary|RecSet|RecPlan|RecDel|RecSms|RecWire|RecContact|RecEvent|RecTextPlan|RecVerdict'
+RUN_RE='RecBase|SigninSummary|RecSet|RecPlan|RecDel|RecSms|RecWire|RecContact|RecEvent|RecTextPlan|RecVerdict|RecTextSet|RecEventSet|RecContactDigest|RecContactVerdict|RecTextWire|RecTextSave|RecMint'
 ROAMD=../vendor-common/bin/nowhere_roamd.sh
 MUTATE=0
 [ "${1:-}" = --mutate ] && MUTATE=1
@@ -304,11 +375,14 @@ cases() {
 }
 
 # NWP-20261224-04: rec_base_sms. run_scase <shell> <fn file> <mode> <db ce|de|both|no> <tool yes|no> [agent rc]
-# [copy fails: no|db|wal]: sets T. The CE db holds `cedb` (its -wal `cewal`), the DE db `dedb` (`dewal`); the tool records
-# what the staged copy holds and whether it is under the stage. The helper runs with uid=7 set, as the sign-in has it.
+# [copy fails: no|db|wal] [restore rc]: sets T. The CE db holds `cedb` (its -wal `cewal`), the DE db `dedb` (`dewal`); the
+# tool records what the staged copy holds and whether it is under the stage. The helper runs with uid=7 set, as the
+# sign-in has it. NWP-20261228-06: the agent's `restore` (the `#rec` restore, mode 1) records its arguments, leaves an
+# sms.set in its destination and exits [restore rc]; `rec-base` records NOWHERE_REC_SET and NOWHERE_REC_SET_RC and
+# whether the restored sms.set is there when it runs.
 SMSREL='com.android.providers.telephony/databases/mmssms.db'
 run_scase() {
-  local sh=$1 fn=$2 mode=$3 db=$4 tool=$5 arc=${6:-0} cpf=${7:-no}
+  local sh=$1 fn=$2 mode=$3 db=$4 tool=$5 arc=${6:-0} cpf=${7:-no} rrc=${8:-0}
   T=$(mktemp -d -p "$W" scase.XXXX) || return 1
   mkdir -p "$T/bin" "$T/state" "$(dirname "$T/data/user/10/$SMSREL")" "$(dirname "$T/data/user_de/10/$SMSREL")"
   case "$db" in ce|both) printf 'cedb' > "$T/data/user/10/$SMSREL"; printf 'cewal' > "$T/data/user/10/$SMSREL-wal" ;; esac
@@ -327,6 +401,9 @@ EOF
   cat > "$T/agent" <<EOF
 #!/bin/sh
 echo "agent \$1 \$2 \$3 \$4 \$5" >> "$T/calls"
+if [ "\$1" = restore ]; then mkdir -p "\$5" && echo set > "\$5/sms.set"; exit $rrc; fi
+echo "agent env set=\${NOWHERE_REC_SET-unset} rc=\${NOWHERE_REC_SET_RC-unset}" >> "$T/calls"
+[ -f "\${NOWHERE_REC_SET:-/nonexistent}/sms.set" ] && echo "agent sees the restored sms.set" >> "$T/calls"
 in=\$(cat)
 if [ -z "\$in" ]; then echo "agent stdin empty" >> "$T/calls"; else echo "agent stdin \$in" | tr '\t\n' ' _' >> "$T/calls"; echo >> "$T/calls"; fi
 echo "rec base sms: stub"
@@ -344,14 +421,14 @@ EOF
     printf 'rec_base_sms 10; echo "$?" > "%s/rc"; echo "$name|$pass|$uid" > "%s/globals"\n' "$T" "$T"
   } > "$T/run.sh"
   : > "$T/log"
-  if [ "${sh##*/}" = bash ]; then "$sh" --posix "$T/run.sh" >/dev/null 2>&1
-  else "$sh" "$T/run.sh" >/dev/null 2>&1; fi
+  if [ "${sh##*/}" = bash ]; then "$sh" --posix "$T/run.sh" >/dev/null 2>&1 </dev/null
+  else "$sh" "$T/run.sh" >/dev/null 2>&1 </dev/null; fi
   return 0
 }
 
 # scases <shell> <fn file> <quiet>: S1-S5 and S7, as cases does for R1-R4.
 scases() {
-  local sh=$1 fn=$2 quiet=$3 n=0 m c
+  local sh=$1 fn=$2 quiet=$3 n=0 m c x r
   FAILED=
   chk() {
     if [ "$1" = 0 ]; then [ -n "$quiet" ] || echo "  ok    [$sh] $2"
@@ -374,7 +451,8 @@ scases() {
     chk "$(t calls "agent rec-base s3 $T/pw.rbprof $T/pw.rbpass sms")" "S2 on ($m): the agent runs rec-base sms with the name file and the pass file"
     chk "$(t calls "agent stdin sms-row-fixture_end 1")" "S2 on ($m): the agent reads the tool's rows"
     chk "$(t [ ! -e "$T/state/recbase-sms" ])" "S2 on ($m): the stage is gone after the call"
-    chk "$(t logged "[roamd] rec base sms: rc=0 db=ce (user 10)")" "S2 on ($m): roamd logs rc=0 db=ce"
+    if [ "$m" = 1 ]; then x=" set=0"; else x=""; fi
+    chk "$(t logged "[roamd] rec base sms: rc=0 db=ce$x (user 10)")" "S2 on ($m): roamd logs rc=0 db=ce$x"
     chk "$(t [ "$(cat "$T/rc")" = 0 ])" "S2 on ($m): returns 0"
     chk "$(t [ "$(cat "$T/globals")" = "rbprof|rbpass|7" ])" "S2 on ($m): name, pass and uid are unchanged"
   done
@@ -384,7 +462,7 @@ scases() {
   chk "$(t [ ! -e "$T/state/recbase-sms" ])" "S2 on, agent exit 3: the stage is gone after the call"
   run_scase "$sh" "$fn" 1 both yes || return 99
   chk "$(t calls "staged db cedb")" "S2 on, CE and DE: the CE db is read"
-  chk "$(t logged "[roamd] rec base sms: rc=0 db=ce (user 10)")" "S2 on, CE and DE: roamd logs db=ce"
+  chk "$(t logged "[roamd] rec base sms: rc=0 db=ce set=0 (user 10)")" "S2 on, CE and DE: roamd logs db=ce"
   run_scase "$sh" "$fn" measure de yes || return 99
   chk "$(t calls "staged db dedb")" "S3 DE only: the DE db is read"
   chk "$(t calls "staged wal dewal")" "S3 DE only: the DE -wal is staged beside it"
@@ -392,7 +470,7 @@ scases() {
   chk "$(t logged "[roamd] rec base sms: rc=0 db=de (user 10)")" "S3 DE only: roamd logs db=de"
   chk "$(t [ ! -e "$T/state/recbase-sms" ])" "S3 DE only: the stage is gone after the call"
   run_scase "$sh" "$fn" 1 no yes || return 99
-  chk "$(t logged "[roamd] rec base sms: unread no-db db=none (user 10)")" "S4 no db: unread no-db db=none"
+  chk "$(t logged "[roamd] rec base sms: unread no-db db=none set=0 (user 10)")" "S4 no db: unread no-db db=none"
   chk "$(t calls "agent rec-base s3 $T/pw.rbprof $T/pw.rbpass sms")" "S4 no db: the agent runs rec-base sms"
   chk "$(t calls "agent stdin empty")" "S4 no db: the agent runs on an empty stdin"
   chk "$(t [ ! -e "$T/state/recbase-sms" ])" "S4 no db: no stage"
@@ -408,6 +486,42 @@ scases() {
     chk "$(t [ "$(grep -c 'tool ' "$T/calls")" = 0 ])" "S7 copy of the $c fails: the tool does not run"
     chk "$(t calls "agent stdin empty")" "S7 copy of the $c fails: the agent runs on an empty stdin"
     chk "$(t [ ! -e "$T/state/recbase-sms" ])" "S7 copy of the $c fails: no stage"
+  done
+  # NWP-20261228-06: S8 mode 1 restores `#rec` into $STATE/recset-sms first and hands rec-base NOWHERE_REC_SET and
+  # NOWHERE_REC_SET_RC on every path; the dir is gone after. S9 measure: no restore, no variable, today's line.
+  for r in 0 1; do
+    run_scase "$sh" "$fn" 1 ce yes 0 no "$r" || return 99
+    chk "$(t calls "agent restore s3 $T/pw.rbprof#rec $T/pw.rbpass $T/state/recset-sms")" "S8 mode 1 (restore $r): the agent restores #rec into recset-sms, name and pass by file"
+    chk "$(t before "agent restore" "tool sms-rows")" "S8 mode 1 (restore $r): the #rec restore runs before the SMS db is read"
+    chk "$(t calls "agent env set=$T/state/recset-sms rc=$r")" "S8 mode 1 (restore $r): rec-base gets NOWHERE_REC_SET and NOWHERE_REC_SET_RC=$r"
+    chk "$(t calls "agent sees the restored sms.set")" "S8 mode 1 (restore $r): the restored set is there when rec-base runs"
+    chk "$(t calls "agent stdin sms-row-fixture_end 1")" "S8 mode 1 (restore $r): rec-base still reads the tool's rows"
+    chk "$(t grep -qx "\[roamd\] rec base sms: rc=0 db=ce set=$r (user 10)" "$T/log")" "S8 mode 1 (restore $r): the line ends set=$r"
+    chk "$(t [ ! -e "$T/state/recset-sms" ])" "S8 mode 1 (restore $r): the #rec dir is gone"
+    chk "$(t [ ! -e "$T/state/recbase-sms" ])" "S8 mode 1 (restore $r): the stage is gone"
+    run_scase "$sh" "$fn" 1 no yes 0 no "$r" || return 99
+    chk "$(t calls "agent env set=$T/state/recset-sms rc=$r")" "S8 mode 1, no db (restore $r): rec-base gets NOWHERE_REC_SET and NOWHERE_REC_SET_RC=$r"
+    chk "$(t calls "agent stdin empty")" "S8 mode 1, no db (restore $r): rec-base runs on an empty stdin"
+    chk "$(t grep -qx "\[roamd\] rec base sms: unread no-db db=none set=$r (user 10)" "$T/log")" "S8 mode 1, no db (restore $r): the line ends set=$r"
+    chk "$(t [ ! -e "$T/state/recset-sms" ])" "S8 mode 1, no db (restore $r): the #rec dir is gone"
+  done
+  run_scase "$sh" "$fn" 1 ce no 0 no 1 || return 99
+  chk "$(t calls "agent env set=$T/state/recset-sms rc=1")" "S8 mode 1, no tool: rec-base gets NOWHERE_REC_SET and NOWHERE_REC_SET_RC=1"
+  chk "$(t grep -qx '\[roamd\] rec base sms: unread no-tool db=ce set=1 (user 10)' "$T/log")" "S8 mode 1, no tool: the line ends set=1"
+  chk "$(t [ ! -e "$T/state/recset-sms" ])" "S8 mode 1, no tool: the #rec dir is gone"
+  run_scase "$sh" "$fn" 1 ce yes 0 db 0 || return 99
+  chk "$(t calls "agent env set=$T/state/recset-sms rc=0")" "S8 mode 1, copy fails: rec-base gets NOWHERE_REC_SET and NOWHERE_REC_SET_RC=0"
+  chk "$(t calls "agent stdin empty")" "S8 mode 1, copy fails: rec-base runs on an empty stdin"
+  chk "$(t grep -qx '\[roamd\] rec base sms: unread copy db=ce set=0 (user 10)' "$T/log")" "S8 mode 1, copy fails: the line ends set=0"
+  chk "$(t [ ! -e "$T/state/recset-sms" ])" "S8 mode 1, copy fails: the #rec dir is gone"
+  for x in "ce yes" "no yes" "ce no"; do
+    set -- $x
+    run_scase "$sh" "$fn" measure "$1" "$2" || return 99
+    chk "$(t [ "$(grep -c 'agent restore' "$T/calls" 2>/dev/null)" = 0 ])" "S9 measure (db $1, tool $2): no restore"
+    chk "$(t calls "agent env set=unset rc=unset")" "S9 measure (db $1, tool $2): no NOWHERE_REC_* env"
+    case "$1$2" in ceyes) r="rc=0 db=ce" ;; noyes) r="unread no-db db=none" ;; *) r="unread no-tool db=ce" ;; esac
+    chk "$(t [ "$(grep '^\[roamd\]' "$T/log")" = "[roamd] rec base sms: $r (user 10)" ])" "S9 measure (db $1, tool $2): the line is today's, byte for byte"
+    chk "$(t [ ! -e "$T/state/recset-sms" ])" "S9 measure (db $1, tool $2): no #rec dir"
   done
   return "$n"
 }
@@ -752,7 +866,12 @@ gcases() {
     chk "$(t before "tool calllog-rows" "tool sms-rows")" "$m: call runs before sms"
     chk "$(t before "reown $T/data/user_de/10" "tool sms-rows")" "$m: the DE reown runs before the SMS db is read"
     chk "$(t calls "agent rec-base sms rows 1")" "$m: the sms agent gets the restored row"
-    chk "$(t logged "[roamd] rec base sms: rc=0 db=ce (user 10)")" "$m: roamd logs sms rc=0 db=ce"
+    if [ "$3" = 1 ]; then   # NWP-20261228-06: rec_base_sms restores #rec too in mode 1
+      chk "$(t logged "[roamd] rec base sms: rc=0 db=ce set=0 (user 10)")" "$m: roamd logs sms rc=0 db=ce"
+    else
+      chk "$(t logged "[roamd] rec base sms: rc=0 db=ce (user 10)")" "$m: roamd logs sms rc=0 db=ce"
+    fi
+    chk "$(t [ ! -e "$T/state/recset-sms" ])" "$m: the SMS #rec dir is gone"
     chk "$(t [ ! -e "$T/state/recbase-sms" ])" "$m: the SMS stage is gone"
   done
   grun "$sh" "$fn" "$sfn" "$reg" measure yes no || return 99
@@ -775,15 +894,28 @@ gcases() {
 
 # ---------------------------------------------------------------------------------------------------- rec_save_call
 # NWP-20261225-04: rec_save_call, run as rec_base_call is. run_lcase <shell> <fn file> <mode> <db yes|no> <tool yes|no>
-# <save rc> <out yes|no> <push rc> [commit rc] [restore rc] [copy fails: no|db|wal]: sets T. The stub agent's
-# `restore` leaves a call.set in its destination; `rec-save ... call` records its env and stdin, writes out/call.set
-# when <out> is yes and exits <save rc>; `push` records its arguments and the two carry pins; `rec-save ... commit`
-# exits [commit rc]. The helper runs with uid=7 set, as the `out` op has it.
+# <save rc> <out yes|no> <push rc> [commit rc] [restore rc] [copy fails: no|db|wal|sdb|through|repair]: sets T. The stub
+# agent's `restore` leaves the files LSET names in its destination (`<file>` holds `r-<file>`; a name ending in `/` is a
+# directory); `rec-save ... call` records its env, what out/ holds and its stdin, writes out/call.set (`newset`) when
+# <out> is yes, removes the files LCRM names from out/ and exits <save rc>; `push` records its arguments, the two carry
+# pins and every file of out/ with its bytes; `rec-save ... commit` exits [commit rc]. The helper runs with uid=7 set, as
+# the `out` op has it. NWP-20261228-06 (the texts' save): LSMS (no|ce|de|both) places mmssms.db (`cedb`/`dedb`, -wal
+# `cewal`/`dewal`); `rec-save ... sms` records as the call kind does, writes out/sms.set (`newsms`) when LSOUT is yes,
+# removes the files LSRM names and exits LSRC. Copy fails: sdb the text db; through every copy out of in/; repair a copy
+# out of in/ after a writer ran. Each writer stub drops its kind's pending base ($T/pend-<kind>) on entry; on an empty
+# stdin it records `agent drop <kind> pending` and exits 1, else it makes the pending base on an exit 0; the commit
+# moves each pending base to $T/base-<kind>. $T/src.call and $T/prc, when present, override the call writer's and the
+# push's exit codes, and LBETWEEN (shell, $T set) runs between two saves. lreset sets the defaults (LSET call.set, no
+# text db, one save).
+lreset() { LSET="call.set"; LSMS=no; LSRC=0; LSOUT=yes; LCRM=""; LSRM=""; LBETWEEN=""; }
+lreset
 run_lcase() {
   local sh=$1 fn=$2 mode=$3 db=$4 tool=$5 src=$6 ow=$7 prc=$8 crc=${9:-0} rrc=${10:-0} cpf=${11:-no}
   T=$(mktemp -d -p "$W" lcase.XXXX) || return 1
-  mkdir -p "$T/bin" "$T/state" "$(dirname "$T/$DBREL")"
+  mkdir -p "$T/bin" "$T/state" "$(dirname "$T/$DBREL")" "$(dirname "$T/data/user/10/$SMSREL")" "$(dirname "$T/data/user_de/10/$SMSREL")"
   if [ "$db" = yes ]; then printf 'db' > "$T/$DBREL"; printf 'wal' > "$T/$DBREL-wal"; fi
+  case "$LSMS" in ce|both) printf 'cedb' > "$T/data/user/10/$SMSREL"; printf 'cewal' > "$T/data/user/10/$SMSREL-wal" ;; esac
+  case "$LSMS" in de|both) printf 'dedb' > "$T/data/user_de/10/$SMSREL"; printf 'dewal' > "$T/data/user_de/10/$SMSREL-wal" ;; esac
   if [ "$tool" = yes ]; then
     cat > "$T/bin/nowhere_db_fix" <<EOS
 #!/bin/sh
@@ -791,25 +923,53 @@ echo "tool \$1" >> "$T/calls"
 case "\$2" in "$T/state/recsave/"*) echo "staged in the stage" >> "$T/calls" ;; esac
 [ -f "\$2" ] && echo "staged db \$(cat "\$2")" >> "$T/calls"
 [ -f "\$2-wal" ] && echo "staged wal \$(cat "\$2-wal")" >> "$T/calls"
-printf '%s\n' 'call-row-fixture' 'end 1'
+case "\$1" in sms-rows) printf '%s\n' 'sms-row-fixture' 'end 1' ;; *) printf '%s\n' 'call-row-fixture' 'end 1' ;; esac
 EOS
     chmod +x "$T/bin/nowhere_db_fix"
   fi
   cat > "$T/agent" <<EOS
 #!/bin/sh
 case "\$1 \$5" in
-  "restore "*) echo "agent restore \$2 \$3 \$4 \$5" >> "$T/calls"; mkdir -p "\$5" && echo set > "\$5/call.set"; exit $rrc ;;
+  "restore "*)
+    echo "agent restore \$2 \$3 \$4 \$5" >> "$T/calls"; mkdir -p "\$5" || exit 9
+    for f in $LSET; do case "\$f" in */) mkdir -p "\$5/\$f" ;; *) echo "r-\$f" > "\$5/\$f" ;; esac; done
+    exit $rrc ;;
   "rec-save call")
+    rm -f "$T/pend-call"; _in=\$(cat)
+    if [ -z "\$_in" ]; then echo "agent drop call pending \$2 \$3 \$4 out=\${NOWHERE_REC_OUT-unset}" >> "$T/calls"; exit 1; fi
     echo "agent rec-save call \$2 \$3 \$4 env set=\${NOWHERE_REC_SET-unset} rc=\${NOWHERE_REC_SET_RC-unset} out=\${NOWHERE_REC_OUT-unset}" >> "$T/calls"
     [ -d "\${NOWHERE_REC_OUT:-/nonexistent}" ] && [ -z "\$(ls -A "\$NOWHERE_REC_OUT")" ] && echo "agent rec-save out empty" >> "$T/calls"
-    echo "agent rec-save stdin \$(cat | tr '\n' '_')" >> "$T/calls"
+    [ -d "\${NOWHERE_REC_OUT:-/nonexistent}" ] && echo "agent rec-save call out holds \$(ls -A "\$NOWHERE_REC_OUT" | sort | tr '\n' ' ')" >> "$T/calls"
+    echo "agent rec-save stdin \$(printf '%s\n' "\$_in" | tr '\n' '_')" >> "$T/calls"
     [ "$ow" = yes ] && echo newset > "\$NOWHERE_REC_OUT/call.set"
+    for f in $LCRM; do rm -f "\$NOWHERE_REC_OUT/\$f"; done
+    : > "$T/wdone"
     echo "rec save call: stub"
-    exit $src ;;
-  "rec-save commit") echo "agent rec-save commit \$2 \$3 \$4" >> "$T/calls"; exit $crc ;;
+    _rc=$src; [ ! -f "$T/src.call" ] || _rc=\$(cat "$T/src.call")
+    [ "\$_rc" != 0 ] || echo pend > "$T/pend-call"
+    exit "\$_rc" ;;
+  "rec-save sms")
+    rm -f "$T/pend-sms"; _in=\$(cat)
+    if [ -z "\$_in" ]; then echo "agent drop sms pending \$2 \$3 \$4 out=\${NOWHERE_REC_OUT-unset}" >> "$T/calls"; exit 1; fi
+    echo "agent rec-save sms \$2 \$3 \$4 env set=\${NOWHERE_REC_SET-unset} rc=\${NOWHERE_REC_SET_RC-unset} out=\${NOWHERE_REC_OUT-unset}" >> "$T/calls"
+    [ -d "\${NOWHERE_REC_OUT:-/nonexistent}" ] && echo "agent rec-save sms out holds \$(ls -A "\$NOWHERE_REC_OUT" | sort | tr '\n' ' ')" >> "$T/calls"
+    echo "agent rec-save sms stdin \$(printf '%s\n' "\$_in" | tr '\n' '_')" >> "$T/calls"
+    [ "$LSOUT" = yes ] && echo newsms > "\$NOWHERE_REC_OUT/sms.set"
+    for f in $LSRM; do rm -f "\$NOWHERE_REC_OUT/\$f"; done
+    : > "$T/wdone"
+    echo "rec save sms: stub"
+    [ "$LSRC" != 0 ] || echo pend > "$T/pend-sms"
+    exit $LSRC ;;
+  "rec-save commit")
+    echo "agent rec-save commit \$2 \$3 \$4" >> "$T/calls"
+    for k in call sms; do if [ -f "$T/pend-\$k" ]; then mv "$T/pend-\$k" "$T/base-\$k"; echo "agent commit advanced \$k" >> "$T/calls"; fi; done
+    exit $crc ;;
   "push "*)
     echo "agent push \$2 \$3 \$4 \$5 ce=\${NOWHERE_CARRY_ESSENTIAL-unset} cem=\${NOWHERE_CARRY_ESSENTIAL_MEDIA-unset}" >> "$T/calls"
     [ "\$(cat "\$5/call.set" 2>/dev/null)" = newset ] && echo "agent push sees the new set" >> "$T/calls"
+    echo "agent push files \$(ls -A "\$5" | sort | tr '\n' ' ')" >> "$T/calls"
+    for f in \$(ls -A "\$5" | sort); do [ -f "\$5/\$f" ] && echo "agent push file \$f=\$(cat "\$5/\$f")" >> "$T/calls"; done
+    [ ! -f "$T/prc" ] || exit "\$(cat "$T/prc")"
     exit $prc ;;
 esac
 echo "agent other \$1" >> "$T/calls"
@@ -822,8 +982,9 @@ EOS
     case "$mode" in unset) printf 'unset NOWHERE_CONVERGE\n' ;; *) printf 'NOWHERE_CONVERGE="%s"\n' "$mode" ;; esac
     printf 'pw() { printf "%%s\\n" "%s/pw.$1"; }\n' "$T"
     printf 'pwv() { [ -z "$1" ] || pw "$1"; }\n'
-    printf 'cp() { echo "cp" >> "%s/calls"; case "%s:$1" in db:*calllog.db|wal:*-wal) return 1 ;; esac; command cp "$@"; }\n' "$T" "$cpf"
+    printf 'cp() { echo "cp ${1##*/}" >> "%s/calls"; case "%s:$1" in db:*calllog.db|wal:*-wal|sdb:*mmssms.db|through:*/recsave/in/*) return 1 ;; repair:*/recsave/in/*) [ ! -e "%s/wdone" ] || return 1 ;; esac; command cp "$@"; }\n' "$T" "$cpf" "$T"
     cat "$T/fn"
+    if [ -n "$LBETWEEN" ]; then printf 'T="%s"\nrec_save_call 10\n%s\n' "$T" "$LBETWEEN"; fi
     printf 'rec_save_call 10; echo "$?" > "%s/rc"; echo "$name|$pass|$uid" > "%s/globals"\n' "$T" "$T"
   } > "$T/run.sh"
   : > "$T/log"
@@ -832,8 +993,8 @@ EOS
   return 0
 }
 
-# lcases <shell> <fn file> <quiet>: L1-L6, as cases does for R1-R4. L6 (the stage gone, the globals unchanged, the
-# helper returns 0) is checked after every case.
+# lcases <shell> <fn file> <quiet>: L1-L6 and L8-L13, as cases does for R1-R4. L6 (the stage gone, the globals
+# unchanged, the helper returns 0) is checked after every case.
 lcases() {
   local sh=$1 fn=$2 quiet=$3 n=0 m c
   FAILED=
@@ -847,7 +1008,11 @@ lcases() {
     chk "$(t [ "$(cat "$T/globals" 2>/dev/null)" = "rbprof|rbpass|7" ])" "L6 ($1): name, pass and uid are unchanged"
     chk "$(t [ "$(cat "$T/rc" 2>/dev/null)" = 0 ])" "L6 ($1): returns 0"
   }
-  line() { chk "$(t [ "$(grep '^\[roamd\]' "$T/log")" = "[roamd] rec save call: $1 (user 10)" ])" "$2: the line is \`$1\`"; }
+  line() { chk "$(t [ "$(grep '^\[roamd\] rec save call:' "$T/log")" = "[roamd] rec save call: $1 (user 10)" ])" "$2: the line is \`$1\`"; }
+  sline() { chk "$(t [ "$(grep '^\[roamd\] rec save sms:' "$T/log")" = "[roamd] rec save sms: $1 (user 10)" ])" "$2: the sms line is \`$1\`"; }
+  npush() { grep -c '^agent push s3' "$T/calls" 2>/dev/null; }
+  ncommit() { grep -c '^agent rec-save commit' "$T/calls" 2>/dev/null; }
+  lreset
   for m in unset 0 measure yes; do
     run_lcase "$sh" "$fn" "$m" yes yes 0 yes 0 || return 99
     chk "$(t [ ! -e "$T/calls" ])" "L1 off ($m): nothing runs"
@@ -861,7 +1026,7 @@ lcases() {
   chk "$(t calls "staged db db")" "L2 publish: the copy is the call log"
   chk "$(t calls "staged wal wal")" "L2 publish: the -wal is staged beside it"
   chk "$(t calls "agent rec-save call s3 $T/pw.rbprof $T/pw.rbpass env set=$T/state/recsave/in rc=0 out=$T/state/recsave/out")" "L2 publish: rec-save call gets the bare name, the restored set, its code and out/"
-  chk "$(t calls "agent rec-save out empty")" "L2 publish: out/ exists and is empty when rec-save starts"
+  chk "$(t calls "agent rec-save call out holds call.set ")" "L2 publish: out/ holds the restored call.set when rec-save starts"
   chk "$(t calls "agent rec-save stdin call-row-fixture_end 1_")" "L2 publish: rec-save reads the tool's rows"
   chk "$(t calls "agent push s3 $T/pw.rbprof#rec $T/pw.rbpass $T/state/recsave/out ce=0 cem=0")" "L2 publish: out/ is pushed as #rec, both carry flags pinned 0"
   chk "$(t calls "agent push sees the new set")" "L2 publish: the push carries rec-save's call.set"
@@ -869,7 +1034,10 @@ lcases() {
   chk "$(t before "agent restore" "tool calllog-rows")" "L2 publish: restore, then the rows"
   chk "$(t before "tool calllog-rows" "agent push")" "L2 publish: the rows, then the push"
   chk "$(t before "agent push" "agent rec-save commit")" "L2 publish: the push, then the commit"
+  chk "$(t [ "$(grep -c 'rec-save sms\|sms-rows' "$T/calls")" = 0 ])" "L2 publish, no text db: no sms rec-save, no sms read"
+  chk "$(t calls "agent drop sms pending s3 $T/pw.rbprof $T/pw.rbpass out=unset")" "L2 publish, no text db: the sms writer runs on an empty stdin, with no out/"
   line "set=0 rc=0 push=0 commit=0" "L2 publish"
+  sline "unread no-db db=none" "L2 publish, no text db"
   l6 "publish"
   run_lcase "$sh" "$fn" 1 yes yes 3 yes 0 || return 99
   chk "$(t [ "$(grep -c 'agent push\|rec-save commit' "$T/calls")" = 0 ])" "L3 rc 3: no push, no commit"
@@ -879,10 +1047,12 @@ lcases() {
   chk "$(t [ "$(grep -c 'agent push\|rec-save commit' "$T/calls")" = 0 ])" "L3 rc 1: no push, no commit"
   line "set=0 rc=1 push=- commit=-" "L3 rc 1"
   l6 "rc 1"
+  LSET=""   # no #rec yet: out/ gets no restored call.set, so only rec-save's own call.set could publish
   run_lcase "$sh" "$fn" 1 yes yes 0 no 0 || return 99
   chk "$(t [ "$(grep -c 'agent push\|rec-save commit' "$T/calls")" = 0 ])" "L3 rc 0, no call.set: no push, no commit"
   line "set=0 rc=0 push=- commit=-" "L3 rc 0, no call.set"
   l6 "rc 0, no call.set"
+  lreset
   run_lcase "$sh" "$fn" 1 yes yes 0 yes 4 || return 99
   chk "$(t calls "agent push s3")" "L4 push fails: the push ran"
   chk "$(t [ "$(grep -c 'rec-save commit' "$T/calls")" = 0 ])" "L4 push fails: no commit"
@@ -894,18 +1064,125 @@ lcases() {
   l6 "restore 5, commit 6"
   run_lcase "$sh" "$fn" 1 no yes 0 yes 0 || return 99
   chk "$(t [ "$(grep -c 'rec-save\|agent push\|tool ' "$T/calls")" = 0 ])" "L5 no db: no rec-save, no push, no tool"
-  line "set=0 unread no-db" "L5 no db"
+  chk "$(t calls "agent drop call pending s3 $T/pw.rbprof $T/pw.rbpass out=unset")" "L5 no db: the call writer runs on an empty stdin, with no out/"
+  line "set=0 unread no-db push=- commit=-" "L5 no db"
   l6 "no db"
   run_lcase "$sh" "$fn" 1 yes no 0 yes 0 || return 99
   chk "$(t [ "$(grep -c 'rec-save\|agent push' "$T/calls")" = 0 ])" "L5 no tool: no rec-save, no push"
-  line "set=0 unread no-tool" "L5 no tool"
+  line "set=0 unread no-tool push=- commit=-" "L5 no tool"
   l6 "no tool"
   for c in db wal; do
     run_lcase "$sh" "$fn" 1 yes yes 0 yes 0 0 0 "$c" || return 99
     chk "$(t [ "$(grep -c 'rec-save\|agent push\|tool ' "$T/calls")" = 0 ])" "L5 copy of the $c fails: no rec-save, no push, no tool"
-    line "set=0 unread copy" "L5 copy of the $c fails"
+    line "set=0 unread copy push=- commit=-" "L5 copy of the $c fails"
     l6 "copy of the $c fails"
   done
+  # NWP-20261228-06: the texts' save. L8 the call kind 3, the sms kind 0: one push of an out/ holding both kinds.
+  LSET="call.set call.del sms.set other.set notes mms.del/"; LSMS=ce
+  run_lcase "$sh" "$fn" 1 yes yes 3 no 0 || return 99
+  chk "$(t calls "agent rec-save call out holds call.del call.set sms.set ")" "L8 call 3, sms 0: out/ holds the restored call.set, call.del and sms.set when rec-save call starts"
+  chk "$(t calls "agent rec-save sms s3 $T/pw.rbprof $T/pw.rbpass env set=$T/state/recsave/in rc=0 out=$T/state/recsave/out")" "L8 call 3, sms 0: rec-save sms gets the bare name, the restored set, its code and out/"
+  chk "$(t calls "tool sms-rows")" "L8 call 3, sms 0: the tool reads the SMS rows"
+  chk "$(t calls "staged db cedb")" "L8 call 3, sms 0: the copy is the CE text db"
+  chk "$(t calls "staged wal cewal")" "L8 call 3, sms 0: the CE -wal is staged beside it"
+  chk "$(t calls "agent rec-save sms stdin sms-row-fixture_end 1_")" "L8 call 3, sms 0: rec-save sms reads the tool's rows"
+  chk "$(t [ "$(npush)" = 1 ])" "L8 call 3, sms 0: one push"
+  chk "$(t calls "agent push files call.del call.set sms.set ")" "L8 call 3, sms 0: the push carries every restored kind and nothing else"
+  chk "$(t calls "agent push file call.set=r-call.set")" "L8 call 3, sms 0: the push carries the restored call.set"
+  chk "$(t calls "agent push file call.del=r-call.del")" "L8 call 3, sms 0: the push carries the restored call.del"
+  chk "$(t calls "agent push file sms.set=newsms")" "L8 call 3, sms 0: the push carries rec-save sms's sms.set"
+  chk "$(t [ "$(ncommit)" = 1 ])" "L8 call 3, sms 0: one commit"
+  chk "$(t before "agent rec-save sms" "agent push s3")" "L8 call 3, sms 0: both writers, then the push"
+  chk "$(t before "agent push s3" "agent rec-save commit")" "L8 call 3, sms 0: the push, then the commit"
+  line "set=0 rc=3 push=0 commit=0" "L8 call 3, sms 0"
+  sline "rc=0 db=ce" "L8 call 3, sms 0"
+  l6 "call 3, sms 0"
+  LSRC=3; LSOUT=no
+  run_lcase "$sh" "$fn" 1 yes yes 3 no 0 || return 99
+  chk "$(t [ "$(npush)" = 0 ])" "L9 both 3: no push"
+  chk "$(t [ "$(ncommit)" = 0 ])" "L9 both 3: no commit"
+  line "set=0 rc=3 push=- commit=-" "L9 both 3"
+  sline "rc=3 db=ce" "L9 both 3"
+  l6 "both 3"
+  LSET="call.set sms.set"; LSRC=1
+  run_lcase "$sh" "$fn" 1 yes yes 1 no 0 0 1 || return 99
+  chk "$(t grep -qx "agent rec-save call out holds " "$T/calls")" "L10 restore 1: out/ holds nothing when rec-save call starts"
+  chk "$(t grep -qx "agent rec-save sms out holds " "$T/calls")" "L10 restore 1: out/ holds nothing when rec-save sms starts"
+  chk "$(t calls "env set=$T/state/recsave/in rc=1 ")" "L10 restore 1: the writers get NOWHERE_REC_SET_RC=1"
+  chk "$(t [ "$(npush)" = 0 ])" "L10 restore 1: no push"
+  chk "$(t [ "$(ncommit)" = 0 ])" "L10 restore 1: no commit"
+  line "set=1 rc=1 push=- commit=-" "L10 restore 1"
+  l6 "restore 1"
+  lreset; LSET="call.set sms.set"; LSMS=de
+  run_lcase "$sh" "$fn" 1 no yes 0 yes 0 || return 99
+  chk "$(t calls "agent rec-save sms s3")" "L11 no call db: rec-save sms runs"
+  chk "$(t calls "staged db dedb")" "L11 no call db, DE text db: the copy is the DE text db"
+  chk "$(t calls "staged wal dewal")" "L11 no call db, DE text db: the DE -wal is staged beside it"
+  chk "$(t [ "$(grep -c 'rec-save call\|calllog-rows' "$T/calls")" = 0 ])" "L11 no call db: no call rec-save, no call log read"
+  chk "$(t [ "$(npush)" = 1 ])" "L11 no call db: one push"
+  chk "$(t calls "agent push files call.set sms.set ")" "L11 no call db: the push carries the restored call.set and the new sms.set"
+  chk "$(t [ "$(ncommit)" = 1 ])" "L11 no call db: one commit"
+  line "set=0 unread no-db push=0 commit=0" "L11 no call db"
+  sline "rc=0 db=de" "L11 no call db"
+  l6 "no call db"
+  lreset; LSMS=both
+  run_lcase "$sh" "$fn" 1 yes yes 0 yes 0 0 0 sdb || return 99
+  chk "$(t [ "$(grep -c 'rec-save sms\|sms-rows' "$T/calls")" = 0 ])" "L12 copy of the text db fails: no sms rec-save, no sms read"
+  chk "$(t [ "$(npush)" = 1 ])" "L12 copy of the text db fails: the call kind still pushes"
+  line "set=0 rc=0 push=0 commit=0" "L12 copy of the text db fails"
+  sline "unread copy db=ce" "L12 copy of the text db fails"
+  l6 "copy of the text db fails"
+  # L13: the repair. A writer that fails removes its own files from out/; the restored bytes go back before the push.
+  LSET="call.set call.del sms.set sms.del mms.set mms.del"; LSMS=ce; LCRM="call.set call.del"
+  run_lcase "$sh" "$fn" 1 yes yes 1 no 0 || return 99
+  chk "$(t [ "$(npush)" = 1 ])" "L13 call 1 removes its files, sms 0: one push"
+  chk "$(t calls "agent push files call.del call.set mms.del mms.set sms.del sms.set ")" "L13 call 1 removes its files, sms 0: the push carries every kind"
+  chk "$(t calls "agent push file call.set=r-call.set")" "L13 call 1 removes its files, sms 0: the push carries the restored call.set"
+  chk "$(t calls "agent push file call.del=r-call.del")" "L13 call 1 removes its files, sms 0: the push carries the restored call.del"
+  chk "$(t calls "agent push file sms.set=newsms")" "L13 call 1 removes its files, sms 0: the push carries rec-save sms's sms.set"
+  chk "$(t [ "$(ncommit)" = 1 ])" "L13 call 1 removes its files, sms 0: one commit"
+  line "set=0 rc=1 push=0 commit=0" "L13 call 1 removes its files, sms 0"
+  l6 "call 1 removes its files"
+  LCRM=""; LSRC=1; LSOUT=no; LSRM="sms.set sms.del mms.set mms.del"
+  run_lcase "$sh" "$fn" 1 yes yes 0 yes 0 || return 99
+  chk "$(t calls "agent push files call.del call.set mms.del mms.set sms.del sms.set ")" "L13 sms 1 removes its files, call 0: the push carries every kind"
+  chk "$(t calls "agent push file sms.set=r-sms.set")" "L13 sms 1 removes its files, call 0: the push carries the restored sms.set"
+  chk "$(t calls "agent push file mms.del=r-mms.del")" "L13 sms 1 removes its files, call 0: the push carries the restored mms.del"
+  chk "$(t calls "agent push file call.set=newset")" "L13 sms 1 removes its files, call 0: the push carries rec-save call's call.set"
+  sline "rc=1 db=ce" "L13 sms 1 removes its files, call 0"
+  l6 "sms 1 removes its files"
+  LSRC=0; LSOUT=yes; LSRM=""; LCRM="call.set"
+  for c in repair through; do
+    run_lcase "$sh" "$fn" 1 yes yes 1 no 0 0 0 "$c" || return 99
+    chk "$(t [ "$(npush)" = 0 ])" "L13 the $c copy fails: no push"
+    chk "$(t [ "$(ncommit)" = 0 ])" "L13 the $c copy fails: no commit"
+    chk "$(t logged "[roamd] rec save: unread copy-through (user 10)")" "L13 the $c copy fails: roamd says unread copy-through"
+    line "set=0 rc=1 push=- commit=-" "L13 the $c copy fails"
+    l6 "the $c copy fails"
+  done
+  # L14: two saves in one session, the first push failing. The stub keeps each kind's pending base as the agent does
+  # (dropped when its writer starts, made by an exit 0, moved to the base by the commit).
+  lreset; LBETWEEN="rm -f \"\$T/$DBREL\" \"\$T/$DBREL-wal\"; printf cedb > \"\$T/data/user/10/$SMSREL\"; echo 0 > \"\$T/prc\""
+  run_lcase "$sh" "$fn" 1 yes yes 0 yes 1 || return 99
+  chk "$(t [ "$(npush)" = 2 ])" "L14 call 0 and the push fails, then no call db and sms 0: two pushes"
+  chk "$(t [ "$(ncommit)" = 1 ])" "L14 call 0 and the push fails, then no call db and sms 0: one commit"
+  chk "$(t calls "agent drop call pending s3 $T/pw.rbprof $T/pw.rbpass out=unset")" "L14 call 0 and the push fails, then no call db and sms 0: the skipped call writer runs on an empty stdin, with no out/"
+  chk "$(t before "agent drop call pending" "agent rec-save commit")" "L14 call 0 and the push fails, then no call db and sms 0: the call writer drops its pending base before the commit"
+  chk "$(t [ ! -e "$T/base-call" ])" "L14 call 0 and the push fails, then no call db and sms 0: the commit does not advance the unpublished call base"
+  chk "$(t [ -e "$T/base-sms" ])" "L14 call 0 and the push fails, then no call db and sms 0: the commit advances the sms base"
+  chk "$(t [ "$(grep '^\[roamd\] rec save call:' "$T/log" | tail -n 1)" = "[roamd] rec save call: set=0 unread no-db push=0 commit=0 (user 10)" ])" "L14 call 0 and the push fails, then no call db and sms 0: the second call line"
+  l6 "two saves, call then sms"
+  lreset; LSMS=ce
+  LBETWEEN="rm -f \"\$T/data/user/10/$SMSREL\" \"\$T/data/user/10/$SMSREL-wal\"; echo 0 > \"\$T/src.call\"; echo 0 > \"\$T/prc\""
+  run_lcase "$sh" "$fn" 1 yes yes 3 yes 1 || return 99
+  chk "$(t [ "$(npush)" = 2 ])" "L14 sms 0 and the push fails, then no text db and call 0: two pushes"
+  chk "$(t [ "$(ncommit)" = 1 ])" "L14 sms 0 and the push fails, then no text db and call 0: one commit"
+  chk "$(t calls "agent drop sms pending s3 $T/pw.rbprof $T/pw.rbpass out=unset")" "L14 sms 0 and the push fails, then no text db and call 0: the skipped sms writer runs on an empty stdin, with no out/"
+  chk "$(t [ ! -e "$T/base-sms" ])" "L14 sms 0 and the push fails, then no text db and call 0: the commit does not advance the unpublished sms base"
+  chk "$(t [ -e "$T/base-call" ])" "L14 sms 0 and the push fails, then no text db and call 0: the commit advances the call base"
+  chk "$(t [ "$(grep '^\[roamd\] rec save sms:' "$T/log" | tail -n 1)" = "[roamd] rec save sms: unread no-db db=none (user 10)" ])" "L14 sms 0 and the push fails, then no text db and call 0: the second sms line"
+  l6 "two saves, sms then call"
+  lreset
   return "$n"
 }
 
@@ -1055,8 +1332,8 @@ mut "E3 the count bound 201" TestRecDelBound rec_del.go \
 mut "E4 no quarter bound" TestRecDelBound rec_del.go \
   'if len(add) > recDelMaxCount || 4*len(add) > len(base.IDs) {' 'if len(add) > recDelMaxCount {'
 mut "E5 no doubt check" TestRecDelDetect rec_del.go \
-  'if !liveOK || !receiptOK || (base.Kind != "call" && base.Kind != "sms" && base.Kind != "mms") {' \
-  'if base.Kind != "call" && base.Kind != "sms" && base.Kind != "mms" {'
+  'if !liveOK || !receiptOK || !recDelBaseKindOK(base) {' \
+  'if !recDelBaseKindOK(base) {'
 mut "E6 version 2 accepted" TestRecDelDecode rec_del.go \
   'if w.V != 1 {' 'if w.V != 1 && w.V != 2 {'
 mut "E7 an identity in the line" TestRecDelLine rec_del.go \
@@ -1105,6 +1382,15 @@ mut "P8 the daemon verbs read through recBaseFile" TestRecWireDaemon rec_wire.go
   'plan := recWireFile(name, pass, "callplan")' 'plan := recBaseFile(name, pass, "callplan")'
 mut "P9 rec-save resolves the DK through the store" TestRecWireLocalOnly rec_wire.go \
   'mk, err := os.ReadFile(keyF)' 'mk, err := mergeKey(recBaseResolveDK("s3", bare, pass)), error(nil)'
+# NWP-20261228-05: the texts' save (rec_text_save.go) and the commit of every kind (rec_wire.go).
+mut "W5 rec-save sms removes another kind's file" TestRecTextSave rec_text_save.go \
+  'nts, _ := recSmsBuildBase(mk, sms)' $'os.Remove(filepath.Join(outDir, "call.set"))\n\tnts, _ := recSmsBuildBase(mk, sms)'
+mut "W6 deletion detection skipped for mms" TestRecTextSave rec_text_save.go \
+  'recTextDetect(out, "mms", tm, idsM, receipt, set.MmsDel, now)' 'recTextDetect(out, "mms", tm, idsM, false, set.MmsDel, now)'
+mut "W7 the commit advances only the call" TestRecTextSaveCommit rec_wire.go \
+  'return recSaveCommit(out, f, recBaseFile(bare, pass, "sms"), recBaseFile(bare, pass, "mms"))' 'return recSaveCommit(out, f)'
+mut "W8 a body in a line" TestRecTextSaveNoNames rec_text_save.go \
+  'fmt.Fprintf(out, "rec save sms: out=%d' $'fmt.Fprintf(out, "body=%s ", sms[0].body.b)\n\tfmt.Fprintf(out, "rec save sms: out=%d'
 # NWP-20261225-06: the contacts identity and base table (rec_contact.go).
 mut "D1 the nid left out of the contact id" TestRecContactIdentity rec_contact.go \
   "m.Write(recFrame([]byte(\"contact\"), recField{class: 'v', b: nid}))" 'm.Write([]byte("contact"))'
@@ -1114,7 +1400,7 @@ mut "D2 + rows put in the table" TestRecContactLeftOut rec_contact.go \
 mut "D3 deleted rows kept" TestRecContactLeftOut rec_contact.go \
   'case r.deleted != "0":' 'case false:'
 mut "D4 the end count not checked (rec_contact)" TestRecContactStrict rec_contact.go \
-  'if !ok || want != int64(len(lines)-1) {' 'if _ = want; !ok {'
+  'if !ok || want != int64(len(rows)) {' 'if _ = want; !ok {'
 D5=($'\tos.Remove(f) // no base until this read has passed: a failure below leaves none\n' '' \
   $'\t\tos.Remove(f)\n\t\tfmt.Fprintf(out, "rec base contact: unread %s\\n", why)' $'\t\tfmt.Fprintf(out, "rec base contact: unread %s\\n", why)')
 mut "D5 a failed parse keeps the old contact table" TestRecContactStrict rec_contact.go "${D5[@]}"
@@ -1122,6 +1408,18 @@ mut "D5 a failed parse keeps the old contact table (empty)" TestRecContactEmpty 
 mut "D6 an id in the contact line" TestRecContactNoNames rec_contact.go \
   'fmt.Fprintf(out, "rec base contact: %s\n", l)' \
   'fmt.Fprintf(out, "rec base contact: %s last=%s\n", l, func() string { for k := range t.IDs { return k }; return "" }())'
+# NWP-20261227-03: the contact digest, the v 2 table and the contact verdict (rec_contact.go, rec_verdict.go).
+mut "M1 the version hashed into the contact digest" TestRecContactDigestStable rec_contact.go \
+  'b := append([]byte("contactrec"), id...)' 'b := append([]byte("contactrec"+r.version), id...)'
+mut "M2 the d lines left out of the contact digest" TestRecContactDigestStable rec_contact.go \
+  'for _, d := range r.data {' 'for _, d := range r.data[:0] {'
+mut "M3 a stray d line accepted" TestRecContactParseD rec_contact.go \
+  $'\t\t\tif len(rows) == 0 { // a d line before any c line belongs to no contact\n\t\t\t\treturn nil, 0, false\n' \
+  $'\t\t\tif len(rows) == 0 { // a d line before any c line belongs to no contact\n\t\t\t\tcontinue\n'
+mut "M4 the contact table written as v 1" TestRecContactBaseV2 rec_contact.go \
+  't := recBaseTable{V: 2, Kind: "contact",' 't := recBaseTable{V: 1, Kind: "contact",'
+mut "M5 recContactVerdict accepts a v 1 table" TestRecContactVerdict rec_verdict.go \
+  'if t.V != 2 || t.Kind != "contact" {' 'if t.V < 1 || t.Kind != "contact" {'
 # NWP-20261225-08: the calendar's identity and base table (rec_event.go).
 mut "N1 the uid left out of the id" TestRecEventIdentity rec_event.go \
   'return recSmsMac(mk, recFrame([]byte("event"), r.uid))' 'return recSmsMac(mk, []byte("event"))'
@@ -1138,6 +1436,15 @@ mut "N5 a failed parse keeps the old table (empty)" TestRecEventEmpty rec_event.
 mut "N6 a title in the stdout line" TestRecEventNoNames rec_event.go \
   'fmt.Fprintf(out, "rec base event: %s\n", l)' \
   'fmt.Fprintf(out, "rec base event: %s title=%s\n", l, func() string { if len(kept) > 0 { return string(kept[0].fields[0].b) }; return "" }())'
+# NWP-20261228-09: the mint gate (rec_mint.go) and its contact marker (rec_contact.go).
+mut "W11 a mint marker under measure" TestRecMintMarker rec_mint.go \
+  'if convergeMode() != cvOn {' 'if convergeMode() == cvOff {'
+mut "W12 the contact mint marker kept after a failed read" TestRecMintMarker rec_contact.go \
+  $'\trecMintClear(bare, pass, "mintc")\n' ''
+mut "W13 GET-REC-MINT answers without checking the caller" TestRecMintVerb rec_mint.go \
+  'name, pass, ok := skipNoticeSession(conn, dest)' $'name, pass, _ := readRoamSession(dest)\n\tok := true'
+mut "W14 the mint kinds' words swapped" TestRecMintVerb rec_mint.go \
+  '{{"mintc", "contact"}, {"minte", "event"}}' '{{"mintc", "event"}, {"minte", "contact"}}'
 # NWP-20261226-03: the texts' merge-in plans (rec_text_plan.go) and the deletion record's text kinds (rec_del.go).
 mut "T1 a deleted remote text inserted" TestRecTextPlanDeleted rec_text_plan.go \
   'if _, held := byID[id]; held || deleted[id] {' 'if _, held := byID[id]; held {'
@@ -1155,10 +1462,9 @@ mut "T6 two live rows of one id both kept in Out" TestRecTextPlanDup rec_text_pl
   'p.Out = append(p.Out, recTextSet[R]{ID: id, Row: row})' \
   'for range ls { p.Out = append(p.Out, recTextSet[R]{ID: id, Row: row}) }'
 mut "T7 recDelDecode refuses sms" TestRecDelTextKinds rec_del.go \
-  'if w.Kind != "call" && w.Kind != "sms" && w.Kind != "mms" {' 'if w.Kind != "call" && w.Kind != "mms" {'
-mut "T8 recDelDetect accepts contact" TestRecDelTextKinds rec_del.go \
-  '(base.Kind != "call" && base.Kind != "sms" && base.Kind != "mms")' \
-  '(base.Kind != "call" && base.Kind != "sms" && base.Kind != "mms" && base.Kind != "contact")'
+  'if w.Kind != "call" && w.Kind != "sms" && w.Kind != "mms" && ' 'if w.Kind != "call" && w.Kind != "mms" && '
+mut "T8 recDelDetect accepts an unknown kind" TestRecDelTextKinds rec_del.go \
+  $'\t}\n\treturn false\n}\n\n// recDelDetect returns' $'\t}\n\treturn true\n}\n\n// recDelDetect returns'
 mut "T9 the plan line prints a body" TestRecTextPlanNoNames rec_text_plan.go \
   'var recTextSms = recTextKind[recSmsRow]{' $'var recTextLastBody string\n\nvar recTextSms = recTextKind[recSmsRow]{' \
   'r.read, r.seen, r.locked = f[0], f[1], f[2]' 'recTextLastBody = string(r.body.b); r.read, r.seen, r.locked = f[0], f[1], f[2]' \
@@ -1184,6 +1490,66 @@ mut "Y7 recEventVerdict accepts a kind other than event" TestRecVerdictEvent rec
 mut "Y8 an id in the verdict line" TestRecVerdictNoNames rec_verdict.go \
   'return fmt.Sprintf("rec verdict %s: same=%d' 'return fmt.Sprintf("rec verdict %s%s: same=%d' \
   'kind, len(v.Same),' 'kind, func() string { for k := range v.Out { return " " + k }; return "" }(), len(v.Same),'
+
+# NWP-20261227-01: the `#rec` text record sets v1 (rec_text_set.go).
+mut "A1 the kind byte not checked" TestRecTextSetRefusals rec_text_set.go \
+  'if len(b) == 0 || b[0] != kind {' 'if len(b) == 0 {'
+mut "A2 the id not re-derived" TestRecTextSetRefusals rec_text_set.go \
+  'if !bytes.Equal(id(mk, row), rid) {' 'if false && !bytes.Equal(id(mk, row), rid) {'
+mut "A3 the records not sorted" TestRecTextSetOrder rec_text_set.go \
+  'recTextSort(s)' 'recTextSort(s[:0])'
+mut "A4 a media MMS encoded" TestRecTextSetMediaHeld rec_text_set.go \
+  'if r.Row.media != 0 {' 'if false {'
+mut "A5 the media field not checked on decode" TestRecTextSetMediaHeld rec_text_set.go \
+  $'if m.class != \'v\' || string(m.b) != "0" {' 'if m.class == 0 {'
+mut "A6 one SMS field dropped from the frame" TestRecTextSetBytesPinned rec_text_set.go \
+  'for _, f := range recSmsSetFields(r) {' $'fs := recSmsSetFields(r)\n\tfor _, f := range fs[:7] {'
+mut "A7 trailing bytes accepted" TestRecTextSetRefusals rec_text_set.go \
+  $'\tif len(b) != 0 {\n\t\treturn nil, errRecTextTrailing' $'\tif false {\n\t\treturn nil, errRecTextTrailing'
+
+# NWP-20261227-02: the `#rec` event record set (rec_event_set.go) and the deletion record's contact and event kinds.
+mut "J1 the event id not re-derived" TestRecEventSetRefusals rec_event_set.go \
+  'if !bytes.Equal(recEventID(mk, row), id) {' 'if false {'
+mut "J2 a deleted event accepted" TestRecEventSetRefusals rec_event_set.go \
+  $'\t\tif recEventIsDeleted(row) {\n\t\t\treturn nil, errRecEventSetDeleted\n\t\t}\n' ''
+mut "J3 the reminders dropped from the record" TestRecEventSetRoundTrip rec_event_set.go \
+  ', b: r.reminders})' '})'
+mut "J4 the event records unsorted" TestRecEventSetOrder rec_event_set.go \
+  $'\tsort.Slice(s, func(i, j int) bool { return s[i].ID < s[j].ID })\n' $'\t_ = sort.Slice\n'
+mut "J5 the digests keyed by uid" TestRecEventSetDigests rec_event_set.go \
+  'out[r.ID] = hex.EncodeToString(recEventDigest(mk, id, r.Row))' 'out[hex.EncodeToString(r.Row.uid.b)] = hex.EncodeToString(recEventDigest(mk, id, r.Row))'
+mut "J6 recDelDecode refuses event" TestRecDelSlice5Kinds rec_del.go \
+  ' && w.Kind != "event" {' ' {'
+mut "J7 recDelDetect refuses a contact base" TestRecDelSlice5Kinds rec_del.go \
+  'return t.V == 1 || t.V == 2' 'return false'
+# NWP-20261228-08: the `#rec` contact record set (rec_contact_set.go).
+mut "Z1 the contact kind byte not checked" TestRecContactSetRefusals rec_contact_set.go \
+  'if len(b) == 0 || b[0] != recContactSetKind {' 'if len(b) == 0 {'
+mut "Z2 the contact id not re-derived" TestRecContactSetRefusals rec_contact_set.go \
+  'if !bytes.Equal(recContactID(mk, nf.b), id) {' 'if false {'
+mut "Z3 the contact records not sorted" TestRecContactSetOrder rec_contact_set.go \
+  $'\tsort.Slice(s, func(i, j int) bool { return s[i].ID < s[j].ID })\n' $'\t_ = sort.Slice\n'
+mut "Z4 a deleted contact encoded" TestRecContactSetLeftOut rec_contact_set.go \
+  'r.nid == "+" || r.deleted != "0" {' 'r.nid == "+" {'
+mut "Z5 the d-row order not checked" TestRecContactSetRefusals rec_contact_set.go \
+  $'\t\t\tif l < last {\n\t\t\t\treturn nil, errRecContactSetRowOrder' $'\t\t\tif false && l < last {\n\t\t\t\treturn nil, errRecContactSetRowOrder'
+mut "Z6 one d field dropped from the frame" TestRecContactSetBytesPinned rec_contact_set.go \
+  $'\t\tfor _, f := range d {\n\t\t\tb = recFrame(b, f)' $'\t\tfor _, f := range d[1:] {\n\t\t\tb = recFrame(b, f)'
+mut "Z7 trailing bytes after a contact set accepted" TestRecContactSetRefusals rec_contact_set.go \
+  $'\tif len(b) != 0 {\n\t\treturn nil, errRecContactSetTrailing' $'\tif false {\n\t\treturn nil, errRecContactSetTrailing'
+
+# NWP-20261228-04: the texts' sign-in plans and their two daemon verbs (rec_text_wire.go).
+mut "W1 the text plan built under measure" TestRecTextWireSigninPlan rec_text_wire.go \
+  $'if convergeMode() != cvOn {\n\t\treturn\n\t}\n\tboth :=' $'if convergeMode() == cvOff {\n\t\treturn\n\t}\n\tboth :='
+mut "W2 the remote text deletions left in the base" TestRecTextWireSigninPlan rec_text_wire.go \
+  'delete(t.IDs, id)' 'delete(t.IDs, "")'
+mut "W3 GET-REC-TEXT-PLAN serves the other kind's plan" TestRecTextWireVerbs rec_text_wire.go \
+  'plan := recWireFile(name, pass, kind+"plan")' 'plan := recWireFile(name, pass, map[string]string{"sms": "mms", "mms": "sms"}[kind]+"plan")'
+mut "W4 REC-TEXT-PLAN-DONE joins the ids with failed > 0" TestRecTextWireVerbs rec_text_wire.go \
+  'if c[3] == 0 {' 'if c[3] <= 1 {'
+mut "W9 a body in a sign-in line" TestRecTextWireNoNames rec_text_wire.go \
+  'fmt.Fprintf(out, "%s skip=%d\n", recTextPlanLine(k.name, c), skip)' \
+  'fmt.Fprintf(out, "%s skip=%d %s\n", recTextPlanLine(k.name, c), skip, func() string { if len(rows) > 0 { return k.row(rows[0])[4] }; return "" }())'
 
 # roamd mutants: each must fail EVERY named case (a `;` list of case prefixes) under EVERY shell. R1-R4 and G1-G4 run
 # on each mutant: smut mutates rec_base_call, rmut the sign-in region.
@@ -1272,8 +1638,8 @@ ssmut "V4 the agent skipped with no db" "S4 no db: the agent runs" \
   '  if [ ! -f "$_db" ]; then _v="unread no-db"; _c=none' \
   '  if [ ! -f "$_db" ]; then echo "[roamd] rec base sms: unread no-db db=none (user $1)" >> "$LOG"; return 0'
 ssmut "V6 db= dropped from the line" "S2 on (measure): roamd logs rc=0 db=ce" \
-  '  echo "[roamd] rec base sms: rc=$_r db=$_c (user $1)" >> "$LOG"' \
-  '  echo "[roamd] rec base sms: rc=$_r (user $1)" >> "$LOG"'
+  '  echo "[roamd] rec base sms: rc=$_r db=$_c$_sx (user $1)" >> "$LOG"' \
+  '  echo "[roamd] rec base sms: rc=$_r$_sx (user $1)" >> "$LOG"'
 rmut "V5 the SMS call before rec_base_call" "G1 lane-D: call runs before sms" '
   /^        rec_base_sms "\$uid"/ { next }
   /^        rec_base_call "\$uid"/ { print "        rec_base_sms \"$uid\"" }
@@ -1288,8 +1654,8 @@ lsmut "X1b the save widened to measure" "L1 off (measure): nothing runs;L1 off (
   '  [ "${NOWHERE_CONVERGE:-}" = 1 ] || return 0' \
   '  case "${NOWHERE_CONVERGE:-}" in measure|1) ;; *) return 0 ;; esac'
 lsmut "X2 the push run on rc 3" "L3 rc 3: no push, no commit" \
-  '  if [ "$_r" = 0 ] && [ -f "$_st/out/call.set" ]; then' \
-  '  if { [ "$_r" = 0 ] || [ "$_r" = 3 ]; } && [ -f "$_st/out/call.set" ]; then'
+  '  if [ "$_ok" = 1 ] && { { [ "$_r" = 0 ] && [ -f "$_st/out/call.set" ]; } || [ "$_q" = 0 ]; }; then' \
+  '  if [ "$_ok" = 1 ] && { { { [ "$_r" = 0 ] || [ "$_r" = 3 ]; } && [ -f "$_st/out/call.set" ]; } || [ "$_q" = 0 ]; }; then'
 lsmut "X3 the commit run after a failed push" "L4 push fails: no commit" \
   '    if [ "$_p" = 0 ]; then' \
   '    if :; then'
@@ -1306,6 +1672,34 @@ awk '/^    if \[ "\$stopped" = 0 \]; then rec_save_call "\$uid"; fi/ { next }
 if [ "$(diff "$ROAMD" "$X5" | grep -c '^[<>]')" != 2 ]; then echo "  INERT     X5 the call site before _push vault"; fails=$((fails+1))
 elif [ "$(l7 "$X5")" != ok ]; then echo "  convicted X5 the call site before _push vault [static: L7]"
 else echo "  SURVIVED  X5 the call site before _push vault"; fails=$((fails+1)); fi
+# NWP-20261228-06: the texts' save (lsmut on rec_save_call) and the SMS base's `#rec` (ssmut on rec_base_sms).
+lsmut "X7 no copy-through" "L8 call 3, sms 0: out/ holds the restored call.set, call.del and sms.set when rec-save call starts;L2 publish: out/ holds the restored call.set" \
+  '      if [ -f "$_st/in/$_f" ] && [ ! -L "$_st/in/$_f" ]; then cp "$_st/in/$_f" "$_st/out/$_f" 2>>"$LOG" || _ok=0; fi' \
+  '      :'
+lsmut "X8 the push only on the call kind's 0" "L8 call 3, sms 0: one push;L11 no call db: one push" \
+  '  if [ "$_ok" = 1 ] && { { [ "$_r" = 0 ] && [ -f "$_st/out/call.set" ]; } || [ "$_q" = 0 ]; }; then' \
+  '  if [ "$_ok" = 1 ] && [ "$_r" = 0 ] && [ -f "$_st/out/call.set" ]; then'
+lsmut "X9 the copy despite a restore rc 1" "L10 restore 1: out/ holds nothing when rec-save call starts" \
+  '  if [ "$_s" = 0 ]; then   # copy-through: every kind'"'"'s restored files ride the one push' \
+  '  if :; then   # copy-through'
+lsmut "X10 the sms kind skipped when the call db is missing" "L11 no call db: rec-save sms runs" \
+  '  if [ ! -f "$_db" ]; then _v="unread no-db"' \
+  '  if [ ! -f "$_db" ]; then rm -rf "$_st"; echo "[roamd] rec save call: set=$_s unread no-db (user $1)" >> "$LOG"; return 0'
+ssmut "X11 rec_base_sms restores under measure" "S9 measure (db ce, tool yes): no restore;S9 measure (db ce, tool yes): the line is today's" \
+  '  if [ "${NOWHERE_CONVERGE:-}" = 1 ]; then' \
+  '  if [ "${NOWHERE_CONVERGE:-}" = 1 ] || [ "${NOWHERE_CONVERGE:-}" = measure ]; then'
+X12=$(grep -F 'NOWHERE_REC_SET="$STATE/recset-sms" NOWHERE_REC_SET_RC="$_rs" ' "$FNS" | grep -F 'sms </dev/null')
+ssmut "X12 NOWHERE_REC_SET dropped from rec_base_sms's no-db path" "S8 mode 1, no db (restore 0): rec-base gets NOWHERE_REC_SET;S8 mode 1, no db (restore 1): rec-base gets NOWHERE_REC_SET" \
+  "$X12" "${X12/NOWHERE_REC_SET=\"\$STATE\/recset-sms\" /}"
+X14=$(grep -F 'rec-save s3 "$(pw "$name")" "$(pw "$pass")" call </dev/null' "$FNL")
+lsmut "X14 the skipped call writer not run" "L14 call 0 and the push fails, then no call db and sms 0: the commit does not advance the unpublished call base;L5 no db: the call writer runs on an empty stdin, with no out/" \
+  "$X14" '    :'
+X15=$(grep -F 'rec-save s3 "$(pw "$name")" "$(pw "$pass")" sms </dev/null' "$FNL")
+lsmut "X15 the skipped sms writer not run" "L14 sms 0 and the push fails, then no text db and call 0: the commit does not advance the unpublished sms base;L2 publish, no text db: the sms writer runs on an empty stdin, with no out/" \
+  "$X15" '    :'
+lsmut "X13 no repair after a writer removed its files" "L13 call 1 removes its files, sms 0: the push carries the restored call.set;L13 sms 1 removes its files, call 0: the push carries the restored sms.set" \
+  '      if [ -f "$_st/in/$_f" ] && [ ! -L "$_st/in/$_f" ] && [ ! -e "$_st/out/$_f" ]; then cp "$_st/in/$_f" "$_st/out/$_f" 2>>"$LOG" || _ok=0; fi' \
+  '      :'
 # NWP-20261225-06: rec_base_contact.
 csmut "U1 the contact helper runs with the flag off" "H1 off" \
   '  case "${NOWHERE_CONVERGE:-}" in measure|1) ;; *) return 0 ;; esac' \

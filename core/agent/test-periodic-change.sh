@@ -65,7 +65,7 @@ mut "M6 wallet stamp ignored" $PC '(func periodicNoteWallet\(dest string\) \{\n)
 mut "M7 skip arm without maybePayRent" main.go \
   '\t\t\tmaybePayRent\(dest, name, pass, wgen\)\n(\t\t\tcontinue\n)' '\1' "$S1" "$L1"
 mut "M8 skip arm without retrySessionWallet" main.go \
-  '(periodicNoChangeSkips\.Add\(1\)\n)\t\t\tretrySessionWallet\(dest, name, pass, seFromSession\(dest\), wgen, walletSignInWait\)\n' \
+  '(periodicNoChangeSkips\.Add\(1\)\n(?:\t\t\tsaveHealthSettled\(healthNow\(\)\)[^\n]*\n)?)\t\t\tretrySessionWallet\(dest, name, pass, seFromSession\(dest\), wgen, walletSignInWait\)\n' \
   '\1' "$S1" "$L1"
 mut "M9 gate after the announce" main.go \
   '(\t\tperiodicNoteWallet\(dest\)\n.*?\t\t\tcontinue\n\t\t\}\n)(.*?delete-or-rotate-in-flight\\n"\)\n\t\t\tcontinue\n\t\t\}\n)' \

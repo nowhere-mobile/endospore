@@ -22,12 +22,15 @@ package main
 // the notice names (§9.5: record kinds and counts, never a record).
 //
 // THE INSTANCES: recEventVerdict compares the calendar's base digests (rec_event.go recEventDigest: an HMAC under the
-// profile's merge key over the record's content, the same on every phone). The contact instance waits for the contact
-// `#rec` format: rec_contact.go's base holds raw_contacts.version, a counter of this phone's provider, which detects a
-// local change but does not compare with another phone's record.
+// profile's merge key over the record's content, the same on every phone). recContactVerdict compares the contacts'
+// base digests (NWP-20261227-03, rec_contact.go recContactDigest: an HMAC under the merge key over the contact's data
+// rows as contacts-rows prints them, with no value local to one phone's provider, so the same on every phone). It
+// takes only v 2 contact tables: a v 1 table holds raw_contacts.version, which does not compare across phones.
 //
-// NOT HERE: the contact and event `#rec` formats (sized on a beta sign-in's signin_recbase_contact_* and
-// signin_recbase_event_* measurement), the notice's record-kind entry, the wiring, minting and any provider write.
+// NOT HERE: the notice's record-kind entry, the wiring, minting (after §12's lynx check) and any provider write. The
+// event `#rec` format is built (rec_event_set.go, NWP-20261227-02): recEventSetDigests of a decoded set is
+// recEventVerdict's remote map. The contact `#rec` format is built (rec_contact_set.go, NWP-20261228-08):
+// recContactSetDigests of a decoded set is recContactVerdict's remote map.
 
 import (
 	"fmt"
@@ -98,6 +101,17 @@ func recVerdict(base, live, remote map[string]string, deleted map[string]bool) r
 func recEventVerdict(base, live recBaseTable, remote map[string]string, deleted map[string]bool) (recVerdictT, bool) {
 	for _, t := range []recBaseTable{base, live} {
 		if t.V != 1 || t.Kind != "event" {
+			return recVerdictT{}, false
+		}
+	}
+	return recVerdict(base.IDs, live.IDs, remote, deleted), true
+}
+
+// recContactVerdict is the contacts' instance: the verdict over the base and live contact tables' digests and the
+// remote digests. It returns false, and no verdict, unless both tables are v 2 of kind contact.
+func recContactVerdict(base, live recBaseTable, remote map[string]string, deleted map[string]bool) (recVerdictT, bool) {
+	for _, t := range []recBaseTable{base, live} {
+		if t.V != 2 || t.Kind != "contact" {
 			return recVerdictT{}, false
 		}
 	}

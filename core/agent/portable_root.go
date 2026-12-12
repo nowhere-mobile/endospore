@@ -33,8 +33,9 @@ import (
 // head's Sig covers them, the AEAD does not. So portRootOpen assumes a caller that verified the head, as every
 // vault reader does.
 //
-// Nothing here signs the head, writes the store or logs: the caller signs and publishes, as for Relay. No verb
-// calls these functions yet; the switch cannot turn on before both editions ship the keystore2 revision (answer 7).
+// Nothing here signs the head, writes the store or logs: the caller signs and publishes, as for Relay. The verbs in
+// portable_verbs.go (NWP-20261227-23) are the callers; nothing calls those yet, and the chooser's switch cannot turn on
+// before both editions ship the keystore2 revision (answer 7).
 
 const (
 	portRootVersion   = 1

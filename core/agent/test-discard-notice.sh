@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # test-discard-notice.sh [--mutate] -- runs the discard-notice tests (NWP-20261211-02, the agent half of slice 2 of
 # docs/multi-device-convergence.md: the winner per unit, the sealed discard record and its three verbs,
-# discard_notice.go); --mutate re-runs them against copies of discard_notice.go and converge.go with each piece broken
-# in turn, injected with `go test -overlay`, so the source tree is never edited. Each mutant must be CONVICTED by a
+# discard_notice.go; NWP-20261227-04: its record-kind entry); --mutate re-runs them against copies of
+# discard_notice.go and converge.go with each piece broken in turn, injected with `go test -overlay`, so the source
+# tree is never edited. Each mutant must be CONVICTED by a
 # `--- FAIL` of the test named for it; one that does not apply, does not compile, or fails another test only counts
 # as a failure.
 set -uo pipefail
@@ -68,4 +69,8 @@ mut "N10 the notice reply keeps one loser per unit and minute" TestDiscardNotice
   $'\t\tif perLoser {\n\t\t\tk.l = e.L\n\t\t}' $'\t\tif perLoser && false {\n\t\t\tk.l = e.L\n\t\t}'
 mut "N11 the local reply capped at the record's 64" TestDiscardNoticeNowAll discard_notice.go \
   $'\tes = discardNoticeMerge(nil, es)\n\tmine := deviceLabel()' $'\tes = discardNoticeUnion(nil, es)\n\tmine := deviceLabel()'
+mut "N12 the record kind check removed" TestDiscardNoticeRecordEntry discard_notice.go \
+  'if kind != "contact" && kind != "event" {' 'if false {'
+mut "N13 a record count of 0 accepted" TestDiscardNoticeRecordEntry discard_notice.go \
+  'if n < 1 || n > discardNoticeRecordMax {' 'if n < 0 || n > discardNoticeRecordMax {'
 [ "$fails" -eq 0 ] && echo "== all mutations convicted" || { echo "== $fails mutation(s) not convicted"; exit 1; }

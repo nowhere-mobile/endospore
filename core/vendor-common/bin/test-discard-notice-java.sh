@@ -18,6 +18,9 @@
 #        END, NONE, ERR, a cut reply, a bad minute, a missing tab), the exact words and no "phone" in them, the device
 #        rule for an empty won and lost label, several winners, both labels empty, the app-label fallback, and the
 #        cursor and told keys (the same minute twice, two units in one minute, a restart, another user's file).
+#   RECORD RCARD RNOTE  the record-kind unit (NWP-20261227-04, #contact:<n> / #event:<n>): the strict unit grammar, a
+#        mixed reply, the card's words by count and kind with the losing device named (never an app label, never
+#        "this device"), and the notification's own words alone and "items" beside other units.
 #   RELAY     DiscardRelayCases with DiscardNowRelay, BackNowCycle and DaemonReadCap: GET-SEAL-LANDED at most every
 #        60 s; one explicit broadcast into the session user per moved stamp; a failed read or send loses nothing; a
 #        read that ends after its session sends nothing.
@@ -28,7 +31,8 @@
 #          before it records and stores the progress.
 #   CARD   DiscardNoticeActivity sends DISCARD-NOTICE-SHOWN only from recordShown, and calls recordShown only from
 #          onResume behind the once-flag that onCreate restores and onSaveInstanceState saves; check() reads
-#          GET-DISCARD-NOTICE with a 70 s cap and never folds into LandingQueue.
+#          GET-DISCARD-NOTICE with a 70 s cap and never folds into LandingQueue. onCreate calls appLabel only when
+#          DiscardNoticeCopy.recordKind(e.unit) is null, and passes e.unit to the five-argument cardLine.
 #   WIRE   ChooserActivity calls DiscardNowRelay.end(app) on the line after FreeFullNotice.end(app) and
 #          DiscardNowRelay.tick(app, uid) on the line after FreeFullNotice.tick(app, uid), once each.
 #   START  UnarchiveService starts DiscardNoticeActivity.check on its own daemon thread with the application context,
@@ -44,7 +48,7 @@
 # ⚠ IT FAILS WHEN THERE IS NO JAVAC, IT NEVER SKIPS. javac comes from PATH, else from the build host's JDK below.
 #
 #   bash test-discard-notice-java.sh            # the cases and the pins
-#   bash test-discard-notice-java.sh --mutate   # ... plus mutants M1-M13 that must each CONVICT their named check
+#   bash test-discard-notice-java.sh --mutate   # ... plus mutants M1-M18 that must each CONVICT their named check
 set -uo pipefail
 
 MUTATE=no
@@ -242,6 +246,13 @@ elif which == 'CARD':
         fail("check() does not read GET-DISCARD-NOTICE multi-line")
     if not re.search(r'static final int READ_CAP_MS = 70000;', src): fail("the read cap is not 70 s")
     if 'LandingQueue' in src: fail("the card folds into LandingQueue: that is the next slice")
+    decl_l = re.search(r'^    private static String appLabel\(', m, re.M).start() + len('    private static String ')
+    al = [x.start() for x in re.finditer(r'\bappLabel\(', m) if x.start() != decl_l]
+    if len(al) != 1 or inside(al[0]) != ['onCreate']: fail("appLabel( is called %d times, want once, in onCreate" % len(al))
+    cb = src[co:ce]
+    if not re.search(r'String (\w+) = DiscardNoticeCopy\.recordKind\(e\.unit\) == null \? appLabel\(pm, e\.unit\) : null;\s*'
+                     r'words\.setText\(DiscardNoticeCopy\.cardLine\(e\.unit, \1, e\.won, e\.lost, when\(e\.minute\)\)\);', cb):
+        fail("the card does not call appLabel only when DiscardNoticeCopy.recordKind(e.unit) is null, or does not pass e.unit to cardLine")
     print("PASS CARD the card records the notice shown at its first onResume only, once")
 elif which == 'WIRE':
     src = strip(read('ChooserActivity.java'))
@@ -313,7 +324,7 @@ PY
 
 fails=0
 # Quiet on a pass; a failed check runs once more with its output.
-for id in PARSE WORDS WON LOST NAMES DEDUP RELAY RECEIVER; do
+for id in PARSE WORDS WON LOST NAMES DEDUP RECORD RCARD RNOTE RELAY RECEIVER; do
   if cases "$SRC" "$id" quiet; then echo "PASS cases $id"
   else cases "$SRC" "$id" | grep -v '^ok '; echo "FAIL cases $id"; fails=$((fails + 1)); fi
 done
@@ -377,6 +388,19 @@ elif mid == 'M13':
                         dn.start();
 ''', '''                        DiscardNoticeActivity.check(dnCtx);
 ''')
+elif mid == 'M14':
+    t = rep(s, 'return recordCount(unit) == 1;', 'return false;')
+elif mid == 'M15':
+    t = rep(s, "if (d.isEmpty() || d.length() > MAX_RECORD_DIGITS || d.charAt(0) == '0') return null;",
+            "if (d.isEmpty() || d.length() > MAX_RECORD_DIGITS || d.equals(\"0\")) return null;")
+elif mid == 'M16':
+    t = rep(s, 'String label = DiscardNoticeCopy.recordKind(e.unit) == null ? appLabel(pm, e.unit) : null;',
+            'String label = appLabel(pm, e.unit);')
+elif mid == 'M17':
+    t = rep(s, 'n + (records ? " items were" : " apps were")', 'n + " apps were"')
+elif mid == 'M18':
+    t = rep(s, 'return recordEdits(unit) + " made on " + device(lost) + recordWas(unit)',
+            'return recordEdits(unit) + " made on this device" + recordWas(unit)')
 else:
     print("no mutant %s" % mid); sys.exit(2)
 if t == s:
@@ -416,6 +440,11 @@ convict M10 RECEIVER DiscardNowReceiver.java "a refused post still stores the pr
 convict M11 RECV DiscardNowReceiver.java "one notification per entry"
 convict M12 WIRE ChooserActivity.java "the relay not ended with the session"
 convict M13 START UnarchiveService.java "the sign-in check run on the service thread"
+convict M14 RCARD DiscardNoticeCopy.java "a record unit of one edit worded in the plural"
+convict M15 RECORD DiscardNoticeCopy.java "a record count with a leading zero accepted"
+convict M16 CARD DiscardNoticeActivity.java "a record unit's card looked up through appLabel"
+convict M17 RNOTE DiscardNoticeCopy.java "a notification with a record entry among several units says apps"
+convict M18 RCARD DiscardNoticeCopy.java "a record card says this device instead of the device that lost the edits"
 
 if [ "$MFAILS" -ne 0 ]; then echo "FAIL: $MFAILS mutant check(s) failed"; exit 1; fi
-echo "OK: all 13 mutants convicted"
+echo "OK: all 18 mutants convicted"

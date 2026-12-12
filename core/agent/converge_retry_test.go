@@ -113,7 +113,7 @@ func crRunWriters(t *testing.T, n int) (*crStore, []crWriter) {
 				stop: func() bool { return false },
 				read: st.read,
 				build: func(h string, m chunkManifest) (string, bool) {
-					rt, ok := convergeRetake(base, local, nil, walked, m)
+					rt, ok := convergeRetake(base, local, nil, nil, walked, m)
 					if !ok {
 						return "", false
 					}
@@ -474,6 +474,7 @@ func TestConvergeRetryCapMode(t *testing.T) {
 	objs, mu := capLockEnv(t)
 	t.Setenv("NOWHERE_STATE", t.TempDir())
 	t.Setenv("NOWHERE_CONVERGE", "1")
+	cvWriteOwn(t, cvOwnDefault)
 	t.Setenv("NOWHERE_SEQ_GUARD", "0")
 	contentCache = nil
 	t.Cleanup(resetSealCaches)
@@ -901,6 +902,7 @@ func TestConvergeRetryUploadsOnlyIndexChunks(t *testing.T) {
 	objs, mu := capLockEnv(t)
 	t.Setenv("NOWHERE_STATE", t.TempDir())
 	t.Setenv("NOWHERE_CONVERGE", "1")
+	cvWriteOwn(t, cvOwnDefault)
 	t.Setenv("NOWHERE_SEQ_GUARD", "0")
 	contentCache = nil
 	t.Cleanup(resetSealCaches)
@@ -1016,6 +1018,7 @@ func TestConvergeRetrySkewed(t *testing.T) {
 	setup := func(t *testing.T) {
 		t.Setenv("NOWHERE_STATE", t.TempDir())
 		t.Setenv("NOWHERE_CONVERGE", "1")
+		cvWriteOwn(t, cvOwnDefault)
 		t.Setenv("NOWHERE_ROUND", round)
 		if err := convergeWrite(convergeRoundFile(bare, pass, round), convergeRound{V: 1, Round: round}); err != nil {
 			t.Fatalf("round record: %v", err)
@@ -1093,7 +1096,7 @@ func TestConvergeRetryWinner(t *testing.T) {
 	local := map[string]string{"com.a.x": crDigest("mine x"), "com.a.y": crDigest("mine y")}
 	walked := crManifest(local)
 	walked.PkgBy = map[string]string{"com.a.x": "this phone", "com.a.y": "this phone"}
-	rt, ok := convergeRetake(base, local, nil, walked, remote)
+	rt, ok := convergeRetake(base, local, nil, nil, walked, remote)
 	if !ok || !rt.flip["com.a.x"] || rt.flip["com.a.y"] {
 		t.Fatalf("retake: ok=%v flip=%v", ok, rt.flip)
 	}
@@ -1115,7 +1118,7 @@ func TestConvergeRetryWinnerNoWalkedLabels(t *testing.T) {
 	remote := crManifest(map[string]string{"com.a.x": crDigest("other x")})
 	remote.PkgBy = map[string]string{"com.a.x": "other phone"}
 	walked := crManifest(base)
-	rt, ok := convergeRetake(base, base, nil, walked, remote)
+	rt, ok := convergeRetake(base, base, nil, nil, walked, remote)
 	if !ok || !rt.flip["com.a.x"] {
 		t.Fatalf("retake: ok=%v flip=%v", ok, rt.flip)
 	}
@@ -1124,5 +1127,23 @@ func TestConvergeRetryWinnerNoWalkedLabels(t *testing.T) {
 	}
 	if walked.PkgBy != nil {
 		t.Fatal("the retake changed the walked manifest in place")
+	}
+}
+
+// KeepsOwnUnits (NWP-20261228-01): the re-read head moved a unit that is this phone's own. The retake (from the plan's
+// set, no second read of the list) keeps the walked span: no flip, no discard, no pin; another moved unit still flips.
+func TestConvergeRetryKeepsOwnUnits(t *testing.T) {
+	base := map[string]string{"com.o.wn": crDigest("base own"), "com.a.x": crDigest("base x")}
+	remote := crManifest(map[string]string{"com.o.wn": crDigest("other own"), "com.a.x": crDigest("other x")})
+	local := map[string]string{"com.o.wn": crDigest("mine own"), "com.a.x": base["com.a.x"]}
+	walked := crManifest(local)
+	c := &convergeRun{plan: &convergePlan{scope: "#de", bsum: base, own: map[string]bool{"": true, "com.o.wn": true}},
+		local: local, walked: walked, old: walked}
+	rt, ok := c.retake(remote)
+	if !ok || rt.flip["com.o.wn"] || rt.discard["com.o.wn"] || rt.pin["com.o.wn"] || !rt.flip["com.a.x"] {
+		t.Fatalf("retake: ok=%v flip=%v discard=%v pin=%v", ok, rt.flip, rt.discard, rt.pin)
+	}
+	if got, want := rt.m.PkgSum["com.o.wn"], local["com.o.wn"]; got != want {
+		t.Fatalf("the own unit's digest is %q, want the walked one %q", got, want)
 	}
 }

@@ -47,6 +47,14 @@
 # no `data` table or no `version` column: exit 6, empty stdout, one stderr line; P6 exit 3 on a missing file, exit 2
 # on no path or an extra argument; P7 a -wal row read, with a db-alone control, and the db's bytes unchanged. Each
 # mutant Kn names the case Pm that must convict it.
+# NWP-20261227-03 adds contacts-rows' d lines (docs/multi-device-convergence.md section 8.2), the data rows two phones
+# can compare: P8 a contact's phone, email and mimetype-less rows as d lines sorted by bytes, no d line for the private
+# id row, an id-only contact or a synced one; P9 one contact in two dbs whose provider-local values all differ (the
+# raw contact and data _id, version, data_version, is_primary, mimetype_id, the group and photo file ids) and whose
+# data rows are inserted in reverse order prints identical d lines; P10 a group-membership row prints no d line (rows
+# still counts it); P11 a photo row prints data14 as `-` and data15 as stored. The tool sorts the d lines in C.
+# Mutants: K6 the id-row exclusion removed (P8); K7 the sort removed, K8 data._id printed for data1 (P9); K9 the
+# group-membership exclusion removed (P10); K10 the photo's data14 printed (P11).
 # NWP-20261224-06 adds calendar-rows, convergence slice 5's calendar read tool (docs/multi-device-convergence.md
 # section 8): E1 a LOCAL calendar's two events (one with a NULL uid2445) and a synced calendar's event, only counted:
 # `end 2 1`; E2 reminders and attendees inserted out of order print sorted by bytes (two attendees of one name, so
@@ -395,6 +403,61 @@ elif kind in ("cr1", "cr2", "cr3", "cr4", "crnodata", "crnover", "crwal"):
         shutil.copy(path, posixpath.join(sys.argv[3], "contacts2.db"))
         shutil.copy(path + "-wal", posixpath.join(sys.argv[3], "contacts2.db-wal"))
         shutil.copy(path, posixpath.join(sys.argv[4], "contacts2.db"))
+elif kind in ("cr8", "cr9a", "cr9b"):
+    # contacts-rows' d lines (NWP-20261227-03). cr8: two local raw contacts and a synced one. cr9a and cr9b: ONE contact
+    # held by two phones, every provider-local value different (raw_contacts._id and version, data._id, data_version,
+    # is_primary, mimetype_id, the groups row id, the photo file id) and the data rows inserted in reverse order.
+    c.execute("CREATE TABLE accounts (_id INTEGER PRIMARY KEY AUTOINCREMENT, account_name TEXT, account_type TEXT, "
+              "data_set TEXT)")
+    c.execute("CREATE TABLE raw_contacts (_id INTEGER PRIMARY KEY AUTOINCREMENT, account_id INTEGER, sourceid TEXT, "
+              "version INTEGER NOT NULL DEFAULT 1, dirty INTEGER NOT NULL DEFAULT 0, deleted INTEGER NOT NULL DEFAULT 0, "
+              "contact_id INTEGER, display_name TEXT)")
+    c.execute("CREATE TABLE mimetypes (_id INTEGER PRIMARY KEY AUTOINCREMENT, mimetype TEXT NOT NULL)")
+    c.execute("CREATE TABLE data (_id INTEGER PRIMARY KEY AUTOINCREMENT, package_id INTEGER, mimetype_id INTEGER "
+              "NOT NULL, raw_contact_id INTEGER NOT NULL, hash_id TEXT, is_read_only INTEGER NOT NULL DEFAULT 0, "
+              "is_primary INTEGER NOT NULL DEFAULT 0, is_super_primary INTEGER NOT NULL DEFAULT 0, data_version "
+              "INTEGER NOT NULL DEFAULT 0, " + ", ".join("data%d TEXT" % i for i in range(1, 16)) +
+              ", data_sync1 TEXT, data_sync2 TEXT, data_sync3 TEXT, data_sync4 TEXT, carrier_presence INTEGER)")
+    MIMES = ["vnd.android.cursor.item/name", "vnd.android.cursor.item/phone_v2", "vnd.android.cursor.item/vnd.nowhere.id",
+             "vnd.android.cursor.item/email_v2", "vnd.android.cursor.item/group_membership",
+             "vnd.android.cursor.item/photo"]
+    if kind == "cr9b":
+        c.execute("INSERT INTO mimetypes(mimetype) VALUES ('vnd.example.filler')")
+        MIMES = MIMES[::-1]
+    mt = {m: c.execute("INSERT INTO mimetypes(mimetype) VALUES (?)", (m,)).lastrowid for m in MIMES}
+    c.execute("INSERT INTO accounts(_id, account_name, account_type) VALUES (1, NULL, NULL)")
+    c.execute("INSERT INTO accounts(_id, account_name, account_type) VALUES (2, 'u@example.com', 'com.google')")
+    def raw(i, a, version):
+        c.execute("INSERT INTO raw_contacts(_id, account_id, version, deleted, display_name) VALUES (?,?,?,0,'Planted')",
+                  (i, a, version))
+    def data(i, r, m, dv, prim, **f):
+        cols = ["_id", "mimetype_id", "raw_contact_id", "data_version", "is_primary", "data_sync1"] + list(f)
+        vals = [i, mt.get(m, 999), r, dv, prim, "sync-planted"] + list(f.values())
+        c.execute("INSERT INTO data(%s) VALUES (%s)" % (", ".join(cols), ",".join("?" * len(cols))), vals)
+    if kind == "cr8":
+        raw(2, 1, 3)
+        data(1, 2, "vnd.android.cursor.item/vnd.nowhere.id", 0, 0, data1="n2")
+        data(2, 2, "vnd.android.cursor.item/phone_v2", 0, 0, data1="555", data2=2, data3="")
+        data(3, 2, "vnd.android.cursor.item/email_v2", 0, 0, data1="a@b", data2=1)  # after phone; sorts before it
+        data(4, 2, "no-such-mimetype", 0, 0, data1="o")                             # no mimetypes row: `-`
+        raw(3, 1, 1)
+        data(5, 3, "vnd.android.cursor.item/vnd.nowhere.id", 0, 0, data1="n3")      # the id row alone: no d line
+        raw(4, 2, 1)
+        data(6, 4, "vnd.android.cursor.item/vnd.nowhere.id", 0, 0, data1="synced-id")
+        data(7, 4, "vnd.android.cursor.item/phone_v2", 0, 0, data1="999")          # synced: never printed
+    else:
+        b = kind == "cr9b"
+        rid = 12 if b else 7
+        raw(rid, 1, 9 if b else 2)
+        rows = [("vnd.android.cursor.item/vnd.nowhere.id", dict(data1="n9")),
+                ("vnd.android.cursor.item/name", dict(data1="Ann", data2="Ann")),
+                ("vnd.android.cursor.item/phone_v2", dict(data1="555", data2=2)),
+                ("vnd.android.cursor.item/group_membership", dict(data1=33 if b else 11)),
+                ("vnd.android.cursor.item/photo", dict(data14=44 if b else 21, data15=b"\x89PNG"))]
+        if b:
+            rows = rows[::-1]
+        for k, (m, f) in enumerate(rows):
+            data((100 if b else 1) + k, rid, m, 5 if b else 0, 1 if b else 0, **f)
 elif kind in ("cal1", "cal2", "cal3", "cal4", "calnorem", "calnouid", "calwal", "calview"):
     # calendar-rows (NWP-20261224-06): AOSP-shaped Calendars, Events, Reminders and Attendees, the read columns among
     # unrelated ones. calwal <path> <dir: the db and its -wal> <dir: the db alone>, as rowswal.
@@ -845,14 +908,20 @@ r7_run() {
      "$rc $([ "$before" = "$after" ] && echo unchanged || echo changed)" "$want unchanged"
 }
 
-# contacts_case <tool> <dir>: contacts-rows (NWP-20261224-05), P1-P7. Output is compared byte for byte with cmp.
+# wl <field>...: one expected output line, the fields joined by TAB, then LF.
+wl() { local IFS=$'\t'; printf '%s\n' "$*"; }
+# hx <text>: the text's bytes as lower-case hex, as the tool prints a field.
+hx() { printf '%s' "$1" | od -An -v -tx1 | tr -d ' \n'; }
+
+# contacts_case <tool> <dir>: contacts-rows (NWP-20261224-05), P1-P11 (P8-P11: the d lines, NWP-20261227-03). Output is compared byte for byte with cmp.
 contacts_case() {
   local T="$1" d="$2" rc g b f before after
   echo "== contacts-rows =="
   fx cr1 "$d/p1.db"; fx cr2 "$d/p2.db"; fx cr3 "$d/p3.db"; fx cr4 "$d/p4.db"
   fx crnodata "$d/p5a.db"; fx crnover "$d/p5b.db"
 
-  printf 'c\t6e33\t2\t0\t1\t29\nc\t-\t1\t1\t0\t0\nend 2 1\n' > "$d/p1.want"
+  printf 'c\t6e33\t2\t0\t1\t29\nd\t%s\t42\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\nc\t-\t1\t1\t0\t0\nend 2 1\n' \
+    "$(hx vnd.android.cursor.item/name)" > "$d/p1.want"
   "$T" contacts-rows "$d/p1.db" > "$d/p1.out" 2>/dev/null; rc=$?
   cmp -s "$d/p1.out" "$d/p1.want" && ok "P1 two local raw contacts in _id order (- for no id row), the synced one only counted: end 2 1" ||
     no "P1 two local raw contacts in _id order (- for no id row), the synced one only counted: end 2 1 (exit $rc, got '$(head -c 400 "$d/p1.out" | tr '\t\n' '>/')')"
@@ -863,7 +932,10 @@ contacts_case() {
   cmp -s "$d/p2.out" "$d/p2.want" && ok "P2 two id rows print +, a NULL id -, an empty id x, a text version ?" ||
     no "P2 two id rows print +, a NULL id -, an empty id x, a text version ? (exit $rc, got '$(tr '\t\n' '>/' < "$d/p2.out")')"
 
-  printf 'c\t6e69642d33\t4\t0\t2\t68\nend 1 0\n' > "$d/p3.want"
+  { printf 'c\t6e69642d33\t4\t0\t2\t68\n'
+    wl d "$(hx vnd.android.cursor.item/name)" 41 - c3a9 - - - - - - - - - - - -
+    wl d "$(hx vnd.android.cursor.item/phone_v2)" 3132 32 - - - - - - - - - - - - 00ff
+    printf 'end 1 0\n'; } > "$d/p3.want"
   "$T" contacts-rows "$d/p3.db" > "$d/p3.out" 2>/dev/null; rc=$?
   cmp -s "$d/p3.out" "$d/p3.want" && ok "P3 a name and a phone row: rows 2, bytes 68 (mimetypes, UTF-8, an integer, a blob data15; the id row not counted)" ||
     no "P3 a name and a phone row: rows 2, bytes 68 (exit $rc, got '$(tr '\t\n' '>/' < "$d/p3.out")')"
@@ -897,8 +969,44 @@ contacts_case() {
   "$T" contacts-rows "$d/pwa/contacts2.db" > "$d/p7a.out" 2>/dev/null; rc=$?
   eq "P7 control: the db copied alone prints end 0 0 alone" "$rc $(tr '\n' '/' < "$d/p7a.out")" "0 end 0 0/"
 
+  # P8-P11 (NWP-20261227-03): the d lines.
+  fx cr8 "$d/p8.db"
+  { wl c 6e32 3 0 3 73
+    wl d - 6f - - - - - - - - - - - - - -
+    wl d "$(hx vnd.android.cursor.item/email_v2)" 614062 31 - - - - - - - - - - - - -
+    wl d "$(hx vnd.android.cursor.item/phone_v2)" 353535 32 x - - - - - - - - - - - -
+    wl c 6e33 1 0 0 0
+    printf 'end 2 1\n'; } > "$d/p8.want"
+  "$T" contacts-rows "$d/p8.db" > "$d/p8.out" 2>/dev/null; rc=$?
+  cmp -s "$d/p8.out" "$d/p8.want" && ok "P8 a contact's data rows as d lines sorted by bytes (a missing mimetype -, an empty field x), an id-only contact and a synced one print none" ||
+    no "P8 a contact's data rows as d lines sorted by bytes (exit $rc, got '$(tr '\t\n' '>/' < "$d/p8.out")')"
+  case "$(cat "$d/p8.out")" in
+    *"$(hx vnd.android.cursor.item/vnd.nowhere.id)"*) no "P8 the private id row printed as a d line" ;;
+    *) ok "P8 the private id row prints no d line" ;;
+  esac
+
+  fx cr9a "$d/p9a.db"; fx cr9b "$d/p9b.db"
+  "$T" contacts-rows "$d/p9a.db" > "$d/p9a.out" 2>/dev/null
+  "$T" contacts-rows "$d/p9b.db" > "$d/p9b.out" 2>/dev/null
+  grep '^d' "$d/p9a.out" > "$d/p9a.d"; grep '^d' "$d/p9b.out" > "$d/p9b.d"
+  { wl d "$(hx vnd.android.cursor.item/name)" 416e6e 416e6e - - - - - - - - - - - - -
+    wl d "$(hx vnd.android.cursor.item/phone_v2)" 353535 32 - - - - - - - - - - - - -
+    wl d "$(hx vnd.android.cursor.item/photo)" - - - - - - - - - - - - - - 89504e47; } > "$d/p9.want"
+  cmp -s "$d/p9a.d" "$d/p9.want" && cmp -s "$d/p9b.d" "$d/p9.want" &&
+    ok "P9 one contact on two phones (other _id, raw_contact_id, version, data_version, mimetype_id, group and photo ids, insertion order): identical d lines, sorted" ||
+    no "P9 one contact on two phones: identical sorted d lines (got '$(tr '\t\n' '>/' < "$d/p9a.d")' and '$(tr '\t\n' '>/' < "$d/p9b.d")')"
+  eq "P9 the two phones' c lines: one nid, versions 2 and 9" "$(sed -n 1p "$d/p9a.out" | cut -f2,3) $(sed -n 1p "$d/p9b.out" | cut -f2,3)" \
+    "$(printf '6e39\t2 6e39\t9')"
+  case "$(cat "$d/p9a.out" "$d/p9b.out")" in
+    *"$(hx vnd.android.cursor.item/group_membership)"*) no "P10 a group-membership row printed as a d line" ;;
+    *) ok "P10 a group-membership row prints no d line (rows still counts it: 4)" ;;
+  esac
+  eq "P10 rows counts the group row" "$(sed -n 1p "$d/p9a.out" | cut -f5)" 4
+  eq "P11 a photo row prints data14 as - and keeps data15" \
+    "$(grep "^d	$(hx vnd.android.cursor.item/photo)	" "$d/p9a.out" | cut -f16,17)" "$(printf -- '-\t89504e47')"
+
   # P7: fresh rollback-journal fixtures, so the first run of any build is the one measured.
-  for f in cr1 cr2 cr3 cr4 crnodata; do
+  for f in cr1 cr2 cr3 cr4 crnodata cr8 cr9a; do
     fx "$f" "$d/p7-$f.db"
     before="$(sha256sum < "$d/p7-$f.db")"
     "$T" contacts-rows "$d/p7-$f.db" >/dev/null 2>&1; rc=$?
@@ -908,8 +1016,6 @@ contacts_case() {
   done
 }
 
-# wl <field>...: one expected output line, the fields joined by TAB, then LF.
-wl() { local IFS=$'\t'; printf '%s\n' "$*"; }
 
 # cal_case <tool> <dir>: calendar-rows (NWP-20261224-06), E1-E8. Output is captured in files and compared byte for
 # byte with cmp, as rows_case does.
@@ -1073,6 +1179,11 @@ PY
     "K3 P2 contacts-rows reads two id rows as the first|if (ids == 1)|if (ids >= 1)"
     "K4 P4 contacts-rows decides local by account_name NULL|a.account_type IS NULL)\"|a.account_name IS NULL)\""
     "K5 P1 contacts-rows end without the synced count|printf(\"end %llu %lld\\n\", rows, synced);|printf(\"end %llu\\n\", rows); (void)synced;"
+    "K6 P8 contacts-rows prints the private id row as a d line|\"WHERE d.raw_contact_id = ?1 AND NOT \" NW_IS_ID \" \"|\"WHERE d.raw_contact_id = ?1 \""
+    "K7 P9 contacts-rows d lines not sorted|if (dl.n > 1) qsort(dl.v, dl.n, sizeof(*dl.v), cmp_bytes);|(void)dl.n;"
+    "K8 P9 contacts-rows prints data._id|\"SELECT m.mimetype, d.data1, d.data2,|\"SELECT m.mimetype, d._id, d.data2,"
+    "K9 P10 contacts-rows prints group-membership rows|\"AND m.mimetype IS NOT 'vnd.android.cursor.item/group_membership';\"|\";\""
+    "K10 P11 contacts-rows prints a photo's data14|\"CASE WHEN m.mimetype = 'vnd.android.cursor.item/photo' THEN NULL ELSE d.data14 END, d.data15 \"|\"d.data14, d.data15 \""
     "L1 E1 calendar-rows prints synced events|WHERE \" CAL_LOCAL \" ORDER BY e._id;\"|ORDER BY e._id;\""
     "L2 E2 calendar-rows reminders not sorted|if (rl.n > 1) qsort(rl.v, rl.n, sizeof(*rl.v), cmp_bytes);|(void)cmp_bytes;"
     "L3 E2 calendar-rows attendees sorted by name only|static int cmp_bytes(const void *a, const void *b) {|static int cmp_name(const void *a, const void *b) { const char *x = strchr(*(char *const *)a, ':') + 1, *y = strchr(*(char *const *)b, ':') + 1; size_t lx = strcspn(x, \":\"), ly = strcspn(y, \":\"); int r = strncmp(x, y, lx < ly ? lx : ly); return r ? r : (lx > ly) - (lx < ly); } static int cmp_bytes(const void *a, const void *b) {|qsort(al.v, al.n, sizeof(*al.v), cmp_bytes);|qsort(al.v, al.n, sizeof(*al.v), cmp_name);"

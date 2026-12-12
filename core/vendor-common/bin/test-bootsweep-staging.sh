@@ -94,7 +94,8 @@ POS=$(awk -v h="$HDR" '
 
 # --- harness --------------------------------------------------------------------------------------------
 # /data/nowhere -> $R/nw, $STATE -> $R/state, /data/system/users -> $R/users, $KS_CREDS -> $R/state/ks-logoff-creds,
-# $KS_IMPORT -> $R/ks/nowhere-import, $KS_EXPORT -> $R/ks/nowhere-export.
+# $KS_IMPORT -> $R/ks/nowhere-import, $KS_EXPORT -> $R/ks/nowhere-export, $KS_DUMPREQ -> $R/ks/nowhere-dumpreq
+# (NWP-20261227-06: never made here, so staging_boot's request-dir loop skips it; test-kspark.sh K9 covers that loop).
 # ls and rm are stubs, so a denied listing or a failed remove can be simulated (root ignores mode bits, so chmod proves
 # nothing on a CI runner). The stubs are POSIX: dash and mksh run them.
 {
@@ -104,7 +105,7 @@ ls(){ for last; do :; done
   command ls "$@"; }
 rm(){ [ "${RMFAIL:-}" = 1 ] && return 1; command rm "$@"; }
 LOG="$R/log"; _swept=""; KS_CREDS="$R/state/ks-logoff-creds"
-KS_IMPORT="$R/ks/nowhere-import"; KS_EXPORT="$R/ks/nowhere-export"
+KS_IMPORT="$R/ks/nowhere-import"; KS_EXPORT="$R/ks/nowhere-export"; KS_DUMPREQ="$R/ks/nowhere-dumpreq"
 STUBS
   { printf '%s\n' "$UDHR"; printf '%s\n' "$FN"; printf '%s\n' "$BLOCK"; } |
     sed -e 's@/data/nowhere@$R/nw@g' -e 's@/data/system/users@$R/users@g' -e 's@\$STATE@$R/state@g'

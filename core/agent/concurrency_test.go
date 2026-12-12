@@ -33,6 +33,8 @@ func TestConcurrentSafeCmd(t *testing.T) {
 		"SET-SWEEP-HOLD", "GET-SWEEP-HOLD", // NWP-20261217-20: the sweep's Pause or Stop, in RAM under pendingReapMu
 		"PLACEHOLDER-OUTCOMES", // NWP-20261127-08: a sign-in sends it while it holds sessionMu
 		"TELINGEST-SEEN",       // NWP-20261129-02: a session whose seals hold sessionMu for minutes sends it
+		"HEAT-TRACE",           // NWP-20261227-21: the gate sends it beside materialises that hold sessionMu
+		"LANDING-CARD",         // NWP-20261227-30: the chooser sends it during a sweep's materialise
 		// NWP-20261117-27: one atomic read; a materialise or a sign-in holds sessionMu for minutes.
 		"GET-SEAL-LANDED",
 		"COLD-LOCK-STATUS",     // NWP-20261005-09: explains a lock queued behind a seal, which holds sessionMu

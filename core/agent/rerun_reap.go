@@ -97,5 +97,10 @@ func handleRerunReap(conn net.Conn, r *bufio.Reader, dest string) {
 		u = strconv.Quote(line)
 	}
 	fmt.Fprintf(os.Stderr, "[logind] rerun-reap uid=%s: %s (h45 #2, h53 #4)\n", u, reply)
+	if reply == "BUSY" {
+		// NWP-20261228-10: the fixed answered-BUSY line too. The uid stays in the line above only.
+		answerBusy(conn, "RERUN-REAP", busyTeardownQueued)
+		return
+	}
 	fmt.Fprintf(conn, "%s\n", reply)
 }

@@ -4,6 +4,9 @@
 # reads back), the session verbs RELAY-PAIR, RELAY-OFF and RELAY-STATUS, and the record deleted with the binding.
 # NWP-20261223-06: the profile's kept ring endpoint in the vault (RELAY-ENDPOINT, RELAY-ENDPOINT-GET) and an unchanged
 # RELAY-PAIR that mints no device key and writes nothing (the TestRelayEndpoint and TestRelayPair_ tests).
+# NWP-20261227-11: the profile's one ring address (RELAY-PUSH, first-wins with a compare-and-swap on a re-mint), the
+# SIM's own phone never writing it (OK OWN; RELAY-PAIR pairs with the kept Ep and never writes it), and a per-phone
+# "Don't ring here" (RELAY-HERE, RELAY-HERE-SET) (the TestRelayVault_ tests, V1..V9; M25, M26 re-aimed, M28..M34).
 # --mutate re-runs it against a COPY of core/agent under a temp root, relay_pair.go, bindings.go and main.go broken in
 # turn; the checked-out tree is never touched. Each mutant must be CONVICTED by a `--- FAIL` that names its assertion;
 # one that fails to apply, or fails to compile, counts as a failure. The control mutant (a comment) must SURVIVE.
@@ -14,7 +17,7 @@ W=$(mktemp -d) || exit 2
 trap 'rm -rf "$W"' EXIT
 mkdir -p "$W/gotmp" "$W/tmp"
 export GOTMPDIR="$W/gotmp" TMPDIR="$W/tmp"
-RUN=(go test -count=1 -run '^TestRelay(Pair|Endpoint)' .)
+RUN=(go test -count=1 -run '^TestRelay(Pair|Endpoint|Vault)' .)
 
 out=$("${RUN[@]}" 2>&1); rc=$?
 report_plain_run "$rc" "$out" || exit 1
@@ -93,11 +96,28 @@ mut "M23 RELAY-ENDPOINT creates a relay field (NWP-20261223-06)" relay_pair.go '
   'E3: RELAY-ENDPOINT with no relay field'
 mut "M24 RELAY-ENDPOINT-GET not gated by the flag (NWP-20261223-06)" relay_pair.go '(func handleRelayEndpointGet.*?)if !relayFlagOn\(\) \{' '\1if false {' \
   'E4: RELAY-ENDPOINT-GET with the flag off'
-mut "M25 RELAY-PAIR does not keep its endpoint (NWP-20261223-06)" relay_pair.go '\n\t+rs\.Ep = ep\n(\t+\}\n\t+return sealRelay\(cur, dk, rs\)\n\t+\}\)\n\t+\}\)\n\tif errors\.Is\(err, errRelayUnchanged\) \{ // nothing was written)' '\n\1' \
-  'E7: RELAY-PAIR did not keep its endpoint in the vault'
-mut "M26 an empty endpoint clears the kept one (NWP-20261223-06)" relay_pair.go 'if ep != "" \{ // an empty endpoint never clears the kept one' 'if true {' \
-  'E8: an empty endpoint cleared the kept endpoint'
+# M25, M26: NWP-20261227-11 re-aimed both. Before it RELAY-PAIR wrote its endpoint into Ep; now it never writes Ep and
+# pairs with the kept one.
+mut "M25 RELAY-PAIR pairs with its argument over the kept Ep (NWP-20261227-11)" relay_pair.go 'if rs\.Ep != "" \{\n(\t+)pairEp = rs\.Ep' 'if false {\n\1pairEp = rs.Ep' \
+  'E7: RELAY-PAIR after the kept endpoint rotated'
+mut "M26 the pairing record takes the argument, not the pairing endpoint (NWP-20261227-11)" relay_pair.go 'Endpoint: pairEp,' 'Endpoint: ep,' \
+  'E8: an empty-endpoint pairing did not take the kept endpoint'
 mut "M27 RELAY-ENDPOINT not dispatched (NWP-20261223-06)" main.go 'if name == "RELAY-ENDPOINT" \{' 'if name == "RELAY-ENDPOINT-X" {' \
   'E9: RELAY-ENDPOINT through handleLogin'
+# NWP-20261227-11: one ring address per profile, and a per-phone "Don't ring here".
+mut "M28 the compare-and-swap ignores prior (NWP-20261227-11)" relay_pair.go 'if !keptOK \|\| \(prior != "-" && keptTok == prior\) \{' 'if !keptOK || keptTok == "" {' \
+  'V3: RELAY-PUSH with prior the kept token'
+mut "M29 RELAY-PUSH overwrites a kept registration (NWP-20261227-11)" relay_pair.go 'if !keptOK \|\| \(prior != "-" && keptTok == prior\) \{' 'if true || !keptOK || keptTok == prior {' \
+  'V2: a second registration with prior'
+mut "M30 the own-phone check removed from RELAY-ENDPOINT (NWP-20261227-11)" relay_pair.go '(func handleRelayEndpoint\(.*?)if relayOwnPhone\(profileRefV2\(nm, ps\)\) \{' '\1if false {' \
+  'V4: RELAY-ENDPOINT on the own phone'
+mut "M31 RELAY-PAIR still writes Ep (NWP-20261227-11)" relay_pair.go '(\t+)return sealRelay\(cur, dk, rs\) // Ep untouched[^\n]*' '\1if ep != "" {\n\1\trs.Ep = ep\n\1}\n\1return sealRelay(cur, dk, rs)' \
+  'E7: RELAY-PAIR with no kept endpoint wrote'
+mut "M32 the Here tag ignores deviceUnitID (NWP-20261227-11)" relay_pair.go 'm\.Write\(\[\]byte\("nowhere-relay-here-v1\|" \+ unit\)\)' 'm.Write([]byte("nowhere-relay-here-v1|")); _ = unit' \
+  'V7: RELAY-HERE on another phone'
+mut "M33 RELAY-HERE not gated by the flag (NWP-20261227-11)" relay_pair.go '(func handleRelayHere\(.*?)if !relayFlagOn\(\) \{' '\1if false {' \
+  'V8: RELAY-HERE with the flag off'
+mut "M34 the kept registration logged (NWP-20261227-11)" relay_pair.go 'relayReply\(conn, verb, class, "OK "' 'relayReply(conn, verb, class+" "+kept, "OK "' \
+  'V9: a log line holds'
 mut "C1 control: a comment changed" relay_pair.go '// newRelayDeviceKey mints' '// newRelayDeviceKey makes' ''
 [ "$fails" -eq 0 ] && echo "== all mutations convicted, the control survived" || { echo "== $fails mutation(s) not as required"; exit 1; }

@@ -88,11 +88,15 @@ source_check() {
   # NWP-20261211-15: About is its own card, the last card of Gate settings, below Connection and Software update and
   # above the edition mark at the foot. (Superseded by NWP-20261122-22: "above the edition mark at the foot" -- there
   # is no edition mark; About is the last thing on the screen: nothing is added to ll after it, and the screen holds
-  # no SporeView and no brand() wordmark.)
+  # no SporeView and no brand() wordmark.) About stays the last card; since docs/product-decisions.md 2026-12-08 the
+  # bottom Back to the gate is the one view below it, and only that exact line is exempt from the count.
   about_t=$(printf '%s\n' "$settings" | awk '/gsRow\(0, 0, AboutFacts\.TITLE,/ { print NR; exit }')
   back_t=$(printf '%s\n' "$settings" | awk '/sv\.addView\(ll\);/ { print NR; exit }')
   if [ -n "$about_t" ]; then
-    n=$(printf '%s\n' "$settings" | sed -e 's#//.*$##' | awk -v a="$about_t" 'NR > a && /(^|[^.A-Za-z])ll\.addView\(/ { c++ } END { print c + 0 }')
+    n=$(printf '%s\n' "$settings" | sed -e 's#//.*$##' | awk -v a="$about_t" '
+      NR > a && /(^|[^.A-Za-z])ll\.addView\(/ \
+        && $0 !~ /^[ \t]*ll\.addView\(ownerBack\("Back", v -> setContentView\(gateView\)\), new LinearLayout\.LayoutParams\(MATCH, WRAP\)\);[ \t]*$/ { c++ }
+      END { print c + 0 }')
     [ "$n" -eq 0 ] || { echo "  FAIL  Settings adds $n view(s) to the screen below About" >&2; bad=1; }
   fi
   n=$(printf '%s\n' "$settings" | sed -e 's#//.*$##' | grep -cE 'SporeView|brand\(\)')

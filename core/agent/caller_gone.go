@@ -78,7 +78,7 @@ func callerGoneVerb(name string) bool {
 	case "SET-PIN", "ROTATE", "ROLLBACK", "DELETE", "DELETE-SNAPSHOT", "REMOVE-FIDO2-KEY", "REMOVE-FIDO2-KEY-NFC",
 		"REISSUE-RECOVERY", "ENROLL-FIDO2", "FIDO2-NFC-ENROLL-FINISH", "SE-TIE", "SE-UNTIE",
 		"SET-BINDING", "DELETE-BINDING", "SET-SIM-MINE", "SET-SIM-RELAY", "REPAIR-BINDINGS",
-		"RELAY-PAIR", "RELAY-OFF", "RELAY-ENDPOINT":
+		"RELAY-PAIR", "RELAY-OFF", "RELAY-ENDPOINT", "RELAY-PUSH", "RELAY-HERE-SET", "PORTABLE-KEYS-SET":
 		return true
 	// Other user-tapped writes whose sender renders an empty reply as "not done": the Store screen's Save and the
 	// first-run managed-store choice (ChooserActivity), a folder row's Free on phone and Delete from store, and the

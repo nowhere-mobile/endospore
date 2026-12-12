@@ -15,11 +15,17 @@ import android.util.Log;
  * broadcast); it takes no extra from either. A session user that started before the chooser installed this app
  * gets BOOT_COMPLETED from roamd's bootwake, sent explicitly to each session package with a boot receiver.
  *
- * In user 0 (phone A at the gate) it does nothing. Else it asks the session chooser RELAY_STATE:
- *   on      -> REGISTER to com.nowhere.push with the stored token (minted once, kept in this app's preferences)
- *   off     -> UNREGISTER the stored token, and forget it
- *   unknown -> ask again later (NWP-20261226-02)
- * So with NOWHERE_CALL_RELAY off no token and no endpoint are ever made. Log lines hold fixed classes only.
+ * In user 0 (phone A at the gate) it does nothing. Else it asks the session chooser RELAY_STATE (PushLink.stateParse):
+ *   on <blob> -> REGISTER to com.nowhere.push with the stored token and SHARED = the profile's registration from the
+ *                vault (docs/call-relay.md 6.2, NWP-20261207-23), kept first in this app's preferences
+ *   on -, on  -> REGISTER with EXPORT = true: NowherePush mints a registration and hands it back in NEW_ENDPOINT,
+ *                and PushReceiver hands it in to the vault (RELAY_PUSH)
+ *   off       -> UNREGISTER the stored token, and forget it and the kept registration. NowherePush drops a shared
+ *                registration locally only, so "Don't ring here", the SIM's own phone and a profile with the relay
+ *                off never drop the profile's address at the gateway
+ *   unknown   -> ask again later (NWP-20261226-02)
+ * The app token (minted once, kept in this app's preferences) is not the gateway token. So with NOWHERE_CALL_RELAY off
+ * no token and no endpoint are ever made. Log lines hold fixed classes only: never a token or a registration.
  *
  * Unknown is a BUSY (RELAY-STATUS while a sweep, a materialise or a seal holds the agent's sessionMu), an ERR (the
  * store unreachable) or no answer: never an answer. So each one counts an ask in this app's own preferences and sets
@@ -51,10 +57,11 @@ public final class StartReceiver extends BroadcastReceiver {
 
     /** RELAY_STATE's result. */
     static void stated(Context app, String data) {
-        switch (PushLink.stateAct(data)) {
+        PushLink.State st = PushLink.stateParse(data);
+        switch (st.act) {
             case REGISTER:
                 clearRetry(app);
-                register(app);
+                register(app, st.blob);
                 return;
             case UNREGISTER:
                 clearRetry(app);
@@ -101,10 +108,19 @@ public final class StartReceiver extends BroadcastReceiver {
         return app.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
     }
 
-    private static void register(Context app) {
+    /**
+     * REGISTER with the stored token: with {@code blob} (the profile's registration, blobOk already checked) it is kept
+     * first and sent as SHARED; with none, EXPORT asks NowherePush to mint one and hand it back. Also PushReceiver's
+     * adoption of the vault's kept registration after RELAY_PUSH.
+     */
+    static void register(Context app, String blob) {
         String token = PushReceiver.tokenForRegister(app);
         if (token == null) {
             Log.w(TAG, "register: the token was not kept");
+            return;
+        }
+        if (blob != null && !PushReceiver.keepBlob(app, blob)) {
+            Log.w(TAG, "register: the shared registration was not kept");
             return;
         }
         PendingIntent pi = PendingIntent.getBroadcast(app, 0, new Intent().setPackage(app.getPackageName()),
@@ -113,11 +129,16 @@ public final class StartReceiver extends BroadcastReceiver {
                 .putExtra(PushReceiver.UP_TOKEN, token)
                 .putExtra(PushReceiver.UP_APPLICATION, app.getPackageName())
                 .putExtra(PushReceiver.UP_PI, pi);
+        final boolean shared = blob != null;
+        if (blob != null) i.putExtra(PushReceiver.UP_SHARED, blob);
+        else i.putExtra(PushReceiver.UP_EXPORT, true);
         app.sendBroadcast(i);
-        Log.i(TAG, "register sent");
+        Log.i(TAG, shared ? "register sent: shared" : "register sent: export");
     }
 
-    private static void unregister(Context app) {
+    /** UNREGISTER the stored token, if any; the token and the kept registration are forgotten either way. */
+    static void unregister(Context app) {
+        PushReceiver.forgetBlob(app);
         String token = PushReceiver.storedToken(app);
         if (token == null || token.isEmpty()) return;
         app.sendBroadcast(new Intent(PushReceiver.UP_UNREGISTER).setPackage(PushReceiver.DISTRIBUTOR)

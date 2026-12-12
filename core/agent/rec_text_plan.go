@@ -22,13 +22,21 @@ package main
 //
 // MMS PARTS: an MMS is a record like any other under "The rule". A remote MMS no live row holds and not deleted is
 // INSERTED, media or not, and Insert carries its whole decoded row (addrs, text parts and the media count unchanged), so
-// the later format and the chooser's apply can move its part files. HOW part files ride `#rec` is the text record
-// format's, and that waits for a beta measurement (rec_sms.go): nothing here holds, skips or rewrites a media MMS.
+// the later format and the chooser's apply can move its part files. Superseded by §6.3's `#rec text record v1
+// (engineering, NWP-20261227-01)`: v1 excludes part files (rec_text_set.go holds a media MMS out of the set and counts
+// it). A later v2 requires a part-bytes measurement; nothing here holds, skips or rewrites a media MMS.
 //
 // THE LINE, recTextPlanLine: `rec plan <sms|mms>: insert=<n> delete=<n> flags=<n> dup=<n>`. Counts and fixed words
 // only, never a body, an address or an id.
 //
-// NOT HERE: the `#rec` text record format, the sign-in plan and save wiring, and the chooser applying the plan.
+// BUILT SINCE (NWP-20261227-01, pure functions nothing calls yet): the `#rec` text record sets v1 (rec_text_set.go).
+//
+// BUILT SINCE (NWP-20261228-04, behind NOWHERE_CONVERGE=1): the sign-in calls recPlanSms and recPlanMms
+// (rec_text_wire.go's recPlanSigninText), and the login daemon serves the plans through GET-REC-TEXT-PLAN and
+// REC-TEXT-PLAN-DONE. GET-REC-PLAN stays the call log's only.
+//
+// NOT HERE: the save wiring for texts, the chooser applying the plan, and MMS part files (a v2 of the text record,
+// after a part-bytes measurement).
 
 import (
 	"bytes"

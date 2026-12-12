@@ -21,8 +21,26 @@
 #   S8  a shipped row with an existing hold: its canonical is neither merged nor removed
 #   S9  no keep-set: no pm call, no log line
 #
+# NWP-20261228-02 (CONVFIX, roamd half): it also EXECUTES the extracted converge_own_prep and cutoff_pkgok, and the out
+# op's convergence round block, under every shell found, with pm and timeout stubbed. converge_own_prep writes
+# restore-receipts/converge.own, the convergence plan's own list: -s minus -3 minus every package with a launcher
+# activity in this user (docs/multi-device-convergence.md §9.1):
+#   C1  -s names com.example.sysui, com.example.cal, com.example.calendar, org.example.user and org.example.keyboard
+#       (a third-party app with no launcher activity, as when pm ignores -s), -3 names org.example.user and
+#       org.example.keyboard, the launcher answer names com.example.calendar/.Main and " org.example.user/.Main": the
+#       file holds exactly com.example.cal and com.example.sysui, one count line, no name in the log, no scratch left
+#   C1e an empty -3 listing is usable: the file holds com.example.cal, com.example.sysui and org.example.keyboard
+#   C2a/C2b/C2c the -s, -3 and launcher calls each exit 1 after printing a usable answer: no file, one fixed line
+#   C2s the -s call exits 0 with no output: no file, one fixed line
+#   C3a the launcher answer is "No activities found"   C3b it is empty: no file, one fixed line
+#   C4  an earlier file (and its temp) is removed before a failed read
+#   C5  no restore-receipts dir: no pm call, no file, no log line
+#   C6  the out op's round block: converge_own_prep runs in the measure|1) arm only, and only when the file is absent
+#       or empty; it is the op's one call
+#
 #   bash test-hold-shipped.sh                # the cases, under every shell found
 #   bash test-hold-shipped.sh --mutate       # ... plus mutants that must each CONVICT their case under EACH shell
+#                                            #     (M1-M8 hold_ondemand, N1-N5 converge_own_prep, N6 the out op)
 #
 # Pure logic -- no device. Every temp is made inside W, so a pass, a failed check or --mutate leaves nothing.
 set -uo pipefail
@@ -55,6 +73,13 @@ case "$FN" in *'nowhere-appkeep'*'$ODHOLD'*) ;; *) echo "EXTRACTION FAILED: hold
 case "$PKGOK" in *'return 1'*'return 0'*) ;; *) echo "EXTRACTION FAILED: pkgname_ok in $SUT" >&2; exit 2 ;; esac
 [ -n "$ODH" ] || { echo "EXTRACTION FAILED: ODHOLD= in $SUT" >&2; exit 2; }
 HOLD=${ODH#ODHOLD=}; HOLD=${HOLD//\"/}
+OWN=$(anchor_of "$SUT" 'converge_own_prep() {')
+CPK=$(anchor_of "$SUT" 'cutoff_pkgok() {')
+# the out op: from its label to the next op label of the dispatch case.
+OUTOP=$(awk '/^  out\)$/ {f=1; print; next} f && /^  [a-z][a-z0-9_|-]*\)$/ {exit} f {print}' "$SUT")
+case "$OWN" in *'converge.own'*'query-activities'*) ;; *) echo "EXTRACTION FAILED: converge_own_prep in $SUT" >&2; exit 2 ;; esac
+case "$CPK" in *'return 1'*'return 0'*) ;; *) echo "EXTRACTION FAILED: cutoff_pkgok in $SUT" >&2; exit 2 ;; esac
+case "$OUTOP" in *'out start user'*'NOWHERE_CONVERGE'*) ;; *) echo "EXTRACTION FAILED: the out op in $SUT" >&2; exit 2 ;; esac
 
 # reroot <text> -> the text with each quoted /data path under $ROOT; refuses an absolute /data path left in live code.
 reroot() {
@@ -65,9 +90,10 @@ reroot() {
   printf '%s\n' "$t"
 }
 
-# suite <hold_ondemand text> [quiet] -> 0 all ok, 1 a case failed, 2 the harness could not run
+# suite <hold_ondemand text> <converge_own_prep text> <out op text> [quiet] -> 0 all ok, 1 a case failed, 2 the harness
+# could not run
 suite() {
-  local fn="$1" quiet="${2:-}" p=0 x=0 FNR sh HARN="" R C L v t h
+  local fn="$1" own="$2" outop="$3" quiet="${4:-}" p=0 x=0 FNR sh HARN="" R C L v t h RB
   FNR=$(reroot "$fn") || return 2
   say() { [ -n "$quiet" ] || printf '%s\n' "$1"; }
   chk() {
@@ -290,24 +316,188 @@ package:android
     chk "$L S9 no log line" eqv "$(wc -c < "$R/roam.log" | tr -d ' ')" 0
   done
 
+  # ---- NWP-20261228-02: converge_own_prep and the out op's round block ----
+  # The round block: from the out op's `case "$NOWHERE_CONVERGE" in` to its `esac`.
+  RB=$(printf '%s\n' "$outop" | awk '/^    case "\$NOWHERE_CONVERGE" in$/ {f=1} f {print} f && /^    esac$/ {exit}')
+  [ -n "$RB" ] || { echo "HARNESS ERROR: no round block in the out op" >&2; return 2; }
+  OWNLIST="restore-receipts/converge.own"
+  OWNFAIL='[roamd] converge: the own list could not be read -- every scope doubts no-own (NWP-20261228-02) DATE'
+  owncount() { printf '[roamd] converge: own list %s package(s) (NWP-20261228-02) DATE' "$1"; }
+  # owncase: a fresh tree with a restore-receipts dir. llisting <rc> <text>: the scripted launcher answer.
+  owncase() {
+    R=$(mktemp -d -p "$W") || exit 2
+    C="$R/sim"
+    mkdir -p "$C" "$R/state/restore-receipts"
+    : > "$C/pm.calls"; : > "$C/timeout.calls"; : > "$R/roam.log"
+  }
+  llisting() { printf '%s' "$2" > "$C/l.out"; printf '%s' "$1" > "$C/l.rc"; }
+  runown() {
+    local d="$R/owndriver.sh" e
+    {
+      printf "STATE='%s'\nLOG='%s'\nC='%s'\nuid=%s\n" "$R/state" "$R/roam.log" "$C" "$U"
+      cat <<'EOF'
+set -u
+date() { echo DATE; }
+timeout() { echo "$*" >> "$C/timeout.calls"; while [ "${1:-}" = -k ]; do shift 2; done; shift; "$@"; }
+pm() {
+  echo "$*" >> "$C/pm.calls"
+  case "$*" in
+    "list packages -s -u") cat "$C/s.out"; return "$(cat "$C/s.rc")" ;;
+    "list packages -3 -u") cat "$C/t.out"; return "$(cat "$C/t.rc")" ;;
+    "query-activities --user $uid --components -a android.intent.action.MAIN -c android.intent.category.LAUNCHER")
+      cat "$C/l.out"; return "$(cat "$C/l.rc")" ;;
+  esac
+  return 99
+}
+EOF
+      printf '%s\n%s\n' "$CPK" "$own"
+      printf 'converge_own_prep\necho "$?" > "$C/rc"\n'
+    } > "$d"
+    "$sh" -n "$d" 2>"$C/stderr" || { HARN="$HARN [$sh: the own driver does not parse]"; return; }
+    "$sh" "$d" >/dev/null 2>"$C/stderr"
+    e=$(grep -m1 -E 'command not found|unbound variable|syntax error|bad substitution|not found|parameter not set' "$C/stderr")
+    [ -z "$e" ] || HARN="$HARN [$sh: $e]"
+  }
+  # runround <mode> <list: none|empty|full>: the extracted round block with converge_own_prep stubbed to count calls.
+  runround() {
+    local d e
+    R=$(mktemp -d -p "$W") || exit 2
+    C="$R/sim"; d="$R/rounddriver.sh"
+    mkdir -p "$C" "$R/state/restore-receipts"; : > "$C/own.calls"; : > "$R/roam.log"
+    case "$2" in empty) : > "$R/state/$OWNLIST" ;; full) printf 'com.example.sysui\n' > "$R/state/$OWNLIST" ;; esac
+    {
+      printf "STATE='%s'\nLOG='%s'\nC='%s'\nuid=%s\nNOWHERE_ROUND=r1\nNOWHERE_CONVERGE='%s'\n" \
+        "$R/state" "$R/roam.log" "$C" "$U" "$1"
+      printf '%s\n' 'set -u' 'converge_own_prep() { echo call >> "$C/own.calls"; }'
+      printf '%s\n' "$RB"
+    } > "$d"
+    "$sh" -n "$d" 2>"$C/stderr" || { HARN="$HARN [$sh: the round driver does not parse]"; return; }
+    "$sh" "$d" >/dev/null 2>"$C/stderr"
+    e=$(grep -m1 -E 'command not found|unbound variable|syntax error|bad substitution|not found|parameter not set' "$C/stderr")
+    [ -z "$e" ] || HARN="$HARN [$sh: $e]"
+  }
+  owncalls() { wc -l < "$C/own.calls" | tr -d ' '; }
+  # ownfailed <tag>: no list, no scratch, the log is the fixed line alone.
+  ownfailed() {
+    chk "$L $1 no list" absent "$R/state/$OWNLIST"
+    chk "$L $1 no scratch" eqv "$(ls -A "$R/state/restore-receipts" | wc -l | tr -d ' ')" 0
+    chk "$L $1 the log is the fixed line alone" eqv "$(cat "$R/roam.log")" "$OWNFAIL"
+  }
+  C1S="package:com.example.sysui
+package:com.example.cal
+package:com.example.calendar
+package:org.example.user
+package:org.example.keyboard
+"
+  C1L="com.example.calendar/.Main
+ org.example.user/.Main
+"
+  for sh in "${SHELLS[@]}"; do
+    L="[$sh]"
+    say "== $sh C1: own = -s minus -3 minus the launcher packages, exact lines =="
+    owncase
+    listing s 0 "$C1S"; listing t 0 "package:org.example.user
+package:org.example.keyboard
+"; llisting 0 "$C1L"
+    runown; rc0
+    chk "$L C1 the list is exactly com.example.cal and com.example.sysui" eqv "$(val "$R/state/$OWNLIST")" "com.example.cal
+com.example.sysui"
+    chk "$L C1 the log is the count line alone (no name)" eqv "$(cat "$R/roam.log")" "$(owncount 2)"
+    chk "$L C1 no scratch beside the list" eqv "$(ls -A "$R/state/restore-receipts")" "converge.own"
+    chk "$L C1 pm read the three listings, once each" eqv "$(cat "$C/pm.calls")" "list packages -s -u
+list packages -3 -u
+query-activities --user $U --components -a android.intent.action.MAIN -c android.intent.category.LAUNCHER"
+    chk "$L C1 every read is bounded" eqv "$(cat "$C/timeout.calls")" "-k 2 20 pm list packages -s -u
+-k 2 20 pm list packages -3 -u
+-k 2 20 pm query-activities --user $U --components -a android.intent.action.MAIN -c android.intent.category.LAUNCHER"
+
+    say "== $sh C1e: an empty -3 listing is usable =="
+    owncase
+    listing s 0 "$C1S"; listing t 0 ""; llisting 0 "$C1L"
+    runown; rc0
+    chk "$L C1e the list is com.example.cal, com.example.sysui and org.example.keyboard" eqv \
+      "$(val "$R/state/$OWNLIST")" "com.example.cal
+com.example.sysui
+org.example.keyboard"
+    chk "$L C1e the count line says 3" eqv "$(cat "$R/roam.log")" "$(owncount 3)"
+
+    say "== $sh C2: a listing that exits non-zero writes nothing =="
+    owncase
+    listing s 1 "$C1S"; listing t 0 ""; llisting 0 "$C1L"
+    runown; rc0; ownfailed C2a
+    owncase
+    listing s 0 "$C1S"; listing t 1 ""; llisting 0 "$C1L"
+    runown; rc0; ownfailed C2b
+    owncase
+    listing s 0 "$C1S"; listing t 0 ""; llisting 1 "$C1L"
+    runown; rc0; ownfailed C2c
+    owncase
+    listing s 0 ""; listing t 0 ""; llisting 0 "$C1L"
+    runown; rc0; ownfailed C2s
+
+    say "== $sh C3: a launcher answer with no component line writes nothing =="
+    owncase
+    listing s 0 "$C1S"; listing t 0 ""; llisting 0 "No activities found
+"
+    runown; rc0; ownfailed C3a
+    owncase
+    listing s 0 "$C1S"; listing t 0 ""; llisting 0 ""
+    runown; rc0; ownfailed C3b
+
+    say "== $sh C4: an earlier list is removed before a failed read =="
+    owncase
+    printf 'com.example.stale\n' > "$R/state/$OWNLIST"; printf 'x\n' > "$R/state/$OWNLIST.tmp"
+    listing s 0 "$C1S"; listing t 0 ""; llisting 1 "$C1L"
+    runown; rc0; ownfailed C4
+
+    say "== $sh C5: no restore-receipts dir: nothing runs =="
+    owncase
+    rmdir "$R/state/restore-receipts"
+    listing s 0 "$C1S"; listing t 0 ""; llisting 0 "$C1L"
+    runown; rc0
+    chk "$L C5 no pm call" eqv "$(wc -l < "$C/pm.calls" | tr -d ' ')" 0
+    chk "$L C5 no list" absent "$R/state/$OWNLIST"
+    chk "$L C5 no log line" eqv "$(wc -c < "$R/roam.log" | tr -d ' ')" 0
+
+    say "== $sh C6: the out op runs converge_own_prep in the measure|1) arm only, when the list is absent or empty =="
+    runround measure none
+    chk "$L C6 measure, no list: called once" eqv "$(owncalls)" 1
+    chk "$L C6 measure: the round id written" eqv "$(val "$R/state/converge.round")" r1
+    runround 1 none;      chk "$L C6 1, no list: called once" eqv "$(owncalls)" 1
+    runround 1 empty;     chk "$L C6 1, an empty list: called once" eqv "$(owncalls)" 1
+    runround measure full; chk "$L C6 measure, a list: not called" eqv "$(owncalls)" 0
+    runround 1 full;      chk "$L C6 1, a list: not called" eqv "$(owncalls)" 0
+    runround 0 none;      chk "$L C6 0: not called" eqv "$(owncalls)" 0
+    chk "$L C6 0: no round id" absent "$R/state/converge.round"
+    runround other empty; chk "$L C6 another word: not called" eqv "$(owncalls)" 0
+    chk "$L C6 the out op names converge_own_prep once" eqv \
+      "$(printf '%s\n' "$outop" | sed -E 's/(^|[[:space:]])#.*$//' | grep -c 'converge_own_prep')" 1
+  done
+
   [ -z "$HARN" ] || { echo "HARNESS ERROR:$HARN" >&2; return 2; }
   say "$p passed, $x failed"
   [ "$x" = 0 ]
 }
 
-suite "$FN"; rc=$?
+suite "$FN" "$OWN" "$OUTOP"; rc=$?
 [ "$rc" = 2 ] && exit 2
 [ "$MUTATE" = yes ] || exit "$rc"
 
 echo
 echo "== mutations (each MUST convict its named case under EACH shell) =="
 MF=0
-# mutant <id> <label> <named case> <mutated text>: fails the run when the text did not change, the harness could not
-# run, or the named case did not fail under some shell.
+# mutant <id> <label> <named case> <mutated text> [fn|own|out]: fails the run when the text did not change, the harness
+# could not run, or the named case did not fail under some shell. The fifth argument names the text mutated (fn, the
+# default, is hold_ondemand; own is converge_own_prep; out is the out op).
 mutant() {
-  local id="$1" label="$2" named="$3" text="$4" out mrc s miss=""
-  if [ "$text" = "$FN" ]; then echo "  FAIL  MUTATION INERT (anchor never matched): $id $label"; MF=$((MF+1)); return; fi
-  out=$(suite "$text" 2>&1); mrc=$?
+  local id="$1" label="$2" named="$3" text="$4" which="${5:-fn}" out mrc s miss="" orig
+  case "$which" in fn) orig="$FN" ;; own) orig="$OWN" ;; out) orig="$OUTOP" ;; *) echo "bad mutant target: $which" >&2; exit 2 ;; esac
+  if [ "$text" = "$orig" ]; then echo "  FAIL  MUTATION INERT (anchor never matched): $id $label"; MF=$((MF+1)); return; fi
+  case "$which" in
+    fn) out=$(suite "$text" "$OWN" "$OUTOP" 2>&1); mrc=$? ;;
+    own) out=$(suite "$FN" "$text" "$OUTOP" 2>&1); mrc=$? ;;
+    out) out=$(suite "$FN" "$OWN" "$text" 2>&1); mrc=$? ;;
+  esac
   if [ "$mrc" = 2 ]; then echo "  FAIL  INCONCLUSIVE (the harness could not run): $id $label: $out"; MF=$((MF+1)); return; fi
   for s in "${SHELLS[@]}"; do
     case "$out" in *"FAIL  [$s] $named "*) echo "  ok    convicted under $s: $id $label" ;; *) miss="$miss $s" ;; esac
@@ -339,6 +529,23 @@ mutant M5 "the skip moves below the CE/DE loop" S1 "$M5"
 mutant M6 "the -3 status is ignored" S7 "${FN/' && [ "$_trc" = 0 ]'/}"
 mutant M7 "an empty -s listing is usable" S3b "${FN/' && [ -n "$_sl" ]'/}"
 mutant M8 "the -3 match is a substring" S5b "${FN/"$T_PAT"/case \"\$_tl\" in *\"package:\$pkg\"*)}"
+
+# NWP-20261228-02: converge_own_prep and the out op's call.
+SUB='LC_ALL=C comm -23 "$_f.s" "$_f.t" 2>/dev/null | LC_ALL=C comm -23 - "$_f.l" > "$_f.tmp" 2>/dev/null'
+N5SUB='LC_ALL=C comm -23 "$_f.s" "$_f.t" 2>/dev/null | while read -r _p; do grep -qF -- "$_p" "$_f.l" || echo "$_p"; done > "$_f.tmp" 2>/dev/null'
+CALL='
+        [ -s "$STATE/restore-receipts/converge.own" ] || converge_own_prep'
+CASE='    case "$NOWHERE_CONVERGE" in'
+N6=${OUTOP/"$CALL"/}
+[ "$N6" = "$OUTOP" ] || N6=${N6/"$CASE"/"    [ -s \"\$STATE/restore-receipts/converge.own\" ] || converge_own_prep
+$CASE"}
+mutant N1 "the launcher subtraction is dropped" C1 \
+  "${OWN/' | LC_ALL=C comm -23 - "$_f.l" > "$_f.tmp"'/ > \"\$_f.tmp\"}" own
+mutant N2 "the -3 subtraction is dropped" C1 "${OWN/'LC_ALL=C comm -23 "$_f.s" "$_f.t"'/cat \"\$_f.s\"}" own
+mutant N3 "a failed launcher call leaves a list" C2c "${OWN/' || [ "$_lrc" != 0 ]'/}" own
+mutant N4 "an answer with no component line is usable" C3a "${OWN/' || [ "$_k" != yes ]'/}" own
+mutant N5 "a launcher package matches as a substring" C1 "${OWN/"$SUB"/$N5SUB}" own
+mutant N6 "the call moves out of the measure|1) arm" C6 "$N6" out
 
 echo
 echo "mutants failed: $MF"

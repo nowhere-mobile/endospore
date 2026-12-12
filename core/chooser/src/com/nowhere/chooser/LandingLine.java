@@ -617,6 +617,50 @@ final class LandingLine {
         return landing && toFetch > 0 && thisSignIn != null && !thisSignIn.equals(shownFor);
     }
 
+    /** NWP-20261227-30: why show() is false, as the LANDING-CARD code login.log carries; null exactly when show() is
+     *  true. Checked in show()'s order: not the switch-landing sweep, no apps to fetch, no sign-in serial, the stamp
+     *  already names this sign-in. PURE. */
+    static String why(boolean landing, int toFetch, String shownFor, String thisSignIn) {
+        if (!landing) return "not-landing";
+        if (toFetch <= 0) return "no-apps";
+        if (thisSignIn == null) return "no-serial";
+        if (thisSignIn.equals(shownFor)) return "stamp-equal";
+        return null;
+    }
+
+    /** NWP-20261227-30: the closed set of LANDING-CARD codes, in order. It mirrors landingCardCodes in
+     *  core/agent/landing_card.go, which refuses any other code; test-landing-line-java.sh compares the two. */
+    static final String[] CARD_CODES = {
+        "started", "adopted", "failed", "not-landing", "resumed", "held", "no-apps", "wifi-wait",
+        "no-serial", "stamp-equal", "drawn", "not-drawn", "waiting-started", "waiting-refused", "waiting-gone",
+    };
+
+    /** NWP-20261227-30: a started card not created this long after its start is reported "not-drawn". */
+    static final long DRAWN_CHECK_MS = 10_000L;
+
+    /** NWP-20261227-30 (RF-001): the longest one landing-card note holds its caller, connect and reply together, in ms. */
+    static final long NOTE_CAP_MS = 2_000L;
+
+    /** NWP-20261227-30 (RF-001): runs send on a "nowhere-landing-note" daemon thread and waits for it at most capMs in
+     *  all. A send still running at the cap goes on alone, and its outcome is lost. True when send ended inside the cap;
+     *  false at the cap, on an interrupt (the flag is restored) or when no thread starts. It never throws. */
+    static boolean within(long capMs, Runnable send) {
+        try {
+            java.util.concurrent.CountDownLatch done = new java.util.concurrent.CountDownLatch(1);
+            Thread t = new Thread(() -> {
+                try { send.run(); } catch (Throwable ignored) { } finally { done.countDown(); }
+            }, "nowhere-landing-note");
+            t.setDaemon(true);
+            t.start();
+            return done.await(Math.max(0L, capMs), java.util.concurrent.TimeUnit.MILLISECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return false;
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
     /** NWP-20261208-23: the waiting card's rows equal the running card's, in order. A null or empty side is never equal. */
     static boolean sameRows(String[] a, String[] b) {
         return a != null && b != null && a.length > 0 && b.length > 0 && java.util.Arrays.equals(a, b);

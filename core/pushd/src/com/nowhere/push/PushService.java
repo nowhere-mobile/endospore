@@ -67,6 +67,14 @@ public class PushService extends Service {
     private static final String OP_UNREGISTER = "unregister";
     private static final String X_APP = "app";
     private static final String X_APPTOKEN = "appToken";
+    private static final String X_SHARED = "shared"; // the blob to adopt (relay only, NWP-20261227-12)
+    private static final String X_EXPORT = "export"; // mint a registration other phones may adopt
+    // THE BLOB (NWP-20261227-12): nr1|<gateway token>|<stream secret>|<endpoint>. A stream credential: only in
+    // registrations.json, explicit intents, the relay app's vault and the daemon socket; never logged, never in a URL.
+    static final String BLOB_PREFIX = "nr1";
+    static final int BLOB_MAX = 1200; // bytes, UTF-8
+    static final int BLOB_TOKEN_MAX = 64;
+    static final int BLOB_ENDPOINT_MAX = 1024; // PushLink.ENDPOINT_MAX
 
     private final ExecutorService exec = Executors.newSingleThreadExecutor();
     private final Map<String, Reg> regs = new LinkedHashMap<>(); // appToken -> Reg (touched only on exec)
@@ -79,16 +87,64 @@ public class PushService extends Service {
     static final class Reg {
         final String appPackage, appToken, gatewayToken, endpoint;
         final String secret; // the stream secret /push/register returned (dn-1102 #5); null for one minted before it
+        // Every phone of a profile streams on this one registration (NWP-20261227-12): dropped locally, never at the gateway
+        final boolean shared;
         Reg(String p, String t, String g, String e) {
             this(p, t, g, e, null);
         }
         Reg(String p, String t, String g, String e, String s) {
+            this(p, t, g, e, s, false);
+        }
+        Reg(String p, String t, String g, String e, String s, boolean sh) {
             appPackage = p;
             appToken = t;
             gatewayToken = g;
             endpoint = e;
             secret = s;
+            shared = sh;
         }
+    }
+
+    /** True for a gateway token or stream secret the blob may carry: 1-64 chars of [A-Za-z0-9_-]. */
+    static boolean blobTokenOk(String t) {
+        if (t == null || t.isEmpty() || t.length() > BLOB_TOKEN_MAX) return false;
+        for (int i = 0; i < t.length(); i++) {
+            char c = t.charAt(i);
+            if (!(c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '_' || c == '-')) return false;
+        }
+        return true;
+    }
+
+    /** The relay endpoint rule (PushLink.endpointShapeOk, relayEndpointOK): https://, no '|', no control or space. */
+    static boolean blobEndpointOk(String ep) {
+        final String https = "https://";
+        if (ep == null || !ep.startsWith(https) || ep.length() == https.length()) return false;
+        int bytes = 0;
+        for (int i = 0; i < ep.length(); ) {
+            int c = ep.codePointAt(i);
+            i += Character.charCount(c);
+            if (c == '|' || c == 0xFFFD || c >= 0xD800 && c <= 0xDFFF) return false;
+            if (Character.isISOControl(c) || Character.isWhitespace(c) || Character.isSpaceChar(c)) return false;
+            bytes += c < 0x80 ? 1 : c < 0x800 ? 2 : c < 0x10000 ? 3 : 4;
+            if (bytes > BLOB_ENDPOINT_MAX) return false;
+        }
+        return true;
+    }
+
+    /** THE BLOB of r (nr1|gateway token|stream secret|endpoint), or null when r has no valid one (no secret, a bad shape). */
+    static String sharedBlob(Reg r) {
+        if (r == null || !blobTokenOk(r.gatewayToken) || !blobTokenOk(r.secret) || !blobEndpointOk(r.endpoint)) return null;
+        String b = BLOB_PREFIX + "|" + r.gatewayToken + "|" + r.secret + "|" + r.endpoint;
+        return b.getBytes(StandardCharsets.UTF_8).length > BLOB_MAX ? null : b;
+    }
+
+    /** THE BLOB -> {gatewayToken, secret, endpoint}, or null on any shape fault. */
+    static String[] parseSharedBlob(String b) {
+        if (b == null || b.getBytes(StandardCharsets.UTF_8).length > BLOB_MAX) return null;
+        String[] f = b.split("\\|", -1);
+        if (f.length != 4 || !BLOB_PREFIX.equals(f[0])) return null;
+        if (!blobTokenOk(f[1]) || !blobTokenOk(f[2]) || !blobEndpointOk(f[3])) return null;
+        return new String[]{f[1], f[2], f[3]};
     }
 
     // ---- entry points from the receiver ----
@@ -97,6 +153,18 @@ public class PushService extends Service {
                 .putExtra(EXTRA_OP, OP_REGISTER).putExtra(X_APP, appPackage).putExtra(X_APPTOKEN, appToken);
         // Refused (NWP-20261203-25): answer the app with the "error" handleRegister's catch sends, so its connector
         // knows the registration failed and may retry, instead of waiting for an answer that never comes.
+        if (!startFg(ctx, i, OP_REGISTER)) ctx.sendBroadcast(registrationFailedIntent(appPackage, appToken, "error"));
+    }
+
+    /**
+     * REGISTER from the relay app with its SHARED blob to adopt or EXPORT (NWP-20261227-12). DistributorReceiver calls
+     * this only when the PendingIntent's own creator is com.nowhere.relay. A refused start answers as enqueueRegister.
+     */
+    static void enqueueRegisterRelay(Context ctx, String appPackage, String appToken, String shared, boolean export) {
+        Intent i = new Intent(ctx, PushService.class)
+                .putExtra(EXTRA_OP, OP_REGISTER).putExtra(X_APP, appPackage).putExtra(X_APPTOKEN, appToken)
+                .putExtra(X_EXPORT, export);
+        if (shared != null) i.putExtra(X_SHARED, shared);
         if (!startFg(ctx, i, OP_REGISTER)) ctx.sendBroadcast(registrationFailedIntent(appPackage, appToken, "error"));
     }
 
@@ -148,8 +216,10 @@ public class PushService extends Service {
             final String op = intent.getStringExtra(EXTRA_OP);
             final String app = intent.getStringExtra(X_APP);
             final String appToken = intent.getStringExtra(X_APPTOKEN);
+            final String shared = intent.getStringExtra(X_SHARED);
+            final boolean export = intent.getBooleanExtra(X_EXPORT, false);
             if (OP_REGISTER.equals(op) && app != null && appToken != null) {
-                exec.execute(() -> handleRegister(app, appToken));
+                exec.execute(() -> handleRegister(app, appToken, shared, export));
             } else if (OP_UNREGISTER.equals(op) && appToken != null) {
                 exec.execute(() -> handleUnregister(appToken));
             }
@@ -166,26 +236,80 @@ public class PushService extends Service {
     }
 
     // ---- control ops (serialized on exec) ----
-    private void handleRegister(String appPackage, String appToken) {
+    /**
+     * shared: a blob to adopt (another phone's registration of this profile); export: mint one other phones may adopt.
+     * Both come only from the relay app (DistributorReceiver checks the PendingIntent's creator) and never together.
+     */
+    private void handleRegister(String appPackage, String appToken, String shared, boolean export) {
         try {
+            if (shared != null && export) {
+                broadcastRegistrationFailed(appPackage, appToken, "error");
+                return;
+            }
             Reg existing = regs.get(appToken);
-            if (existing != null && existing.appPackage.equals(appPackage)) {
+            boolean owned = existing != null && existing.appPackage.equals(appPackage);
+            if (shared != null) {
+                String[] sb = parseSharedBlob(shared); // [gatewayToken, secret, endpoint]
+                if (sb == null) {
+                    Log.w(TAG, "register: refused a malformed shared registration");
+                    broadcastRegistrationFailed(appPackage, appToken, "error");
+                    return;
+                }
+                boolean same = owned && existing.gatewayToken.equals(sb[0]) && sb[1].equals(existing.secret)
+                        && existing.endpoint.equals(sb[2]);
+                if (same && existing.shared) {
+                    broadcastNewEndpoint(existing); // idempotent: already on this registration
+                    return;
+                }
+                if (owned && !existing.shared && !same) gatewayUnregister(existing.gatewayToken, existing.secret); // this phone's own
+                Reg r = new Reg(appPackage, appToken, sb[0], sb[2], sb[1], true);
+                regs.put(appToken, r);
+                saveRegs();
+                broadcastNewEndpoint(r);
+                reconnectStream();
+                Log.i(TAG, "registered " + appPackage + " -> shared endpoint adopted");
+                return;
+            }
+            if (owned && (!export || existing.shared && sharedBlob(existing) != null)) {
                 broadcastNewEndpoint(existing); // idempotent re-register -> same endpoint, no new gw token
                 return;
+            }
+            if (owned && export) {
+                Reg r = new Reg(appPackage, appToken, existing.gatewayToken, existing.endpoint, existing.secret, true);
+                if (sharedBlob(r) != null) { // this phone's own registration becomes the shared one: no new gw token
+                    regs.put(appToken, r);
+                    saveRegs();
+                    broadcastNewEndpoint(r);
+                    Log.i(TAG, "registered " + appPackage + " -> endpoint exported");
+                    return;
+                }
             }
             String[] ep = gatewayRegister(); // [endpoint, gatewayToken, secret]
             if (ep == null) {
                 broadcastRegistrationFailed(appPackage, appToken, "gateway unreachable");
                 return;
             }
-            Reg r = new Reg(appPackage, appToken, ep[1], ep[0], ep[2]);
+            Reg r;
+            if (export) {
+                r = new Reg(appPackage, appToken, ep[1], ep[0], ep[2], true);
+                if (sharedBlob(r) == null) { // an older gateway's answer (no secret) or a shape the blob cannot carry
+                    gatewayUnregister(ep[1], ep[2]);
+                    Log.w(TAG, "register: the minted endpoint cannot be shared");
+                    broadcastRegistrationFailed(appPackage, appToken, "error");
+                    return;
+                }
+                if (owned && !existing.shared) gatewayUnregister(existing.gatewayToken, existing.secret); // this phone's own
+            } else {
+                r = new Reg(appPackage, appToken, ep[1], ep[0], ep[2]);
+            }
             regs.put(appToken, r);
             saveRegs();
             broadcastNewEndpoint(r);
             reconnectStream();
             Log.i(TAG, "registered " + appPackage + " -> endpoint minted");
         } catch (Throwable t) {
-            Log.w(TAG, "handleRegister", t);
+            // the class only: a message could hold the blob, a token or a secret
+            Log.w(TAG, "handleRegister: " + t.getClass().getSimpleName());
             broadcastRegistrationFailed(appPackage, appToken, "error");
         }
     }
@@ -194,10 +318,11 @@ public class PushService extends Service {
         Reg r = regs.remove(appToken);
         if (r == null) return;
         saveRegs();
-        gatewayUnregister(r.gatewayToken, r.secret);
+        // A shared registration is dropped here only: another phone of the profile may still stream on it
+        if (!r.shared) gatewayUnregister(r.gatewayToken, r.secret);
         broadcastUnregistered(r);
         reconnectStream();
-        Log.i(TAG, "unregistered " + r.appPackage);
+        Log.i(TAG, "unregistered " + r.appPackage + (r.shared ? " (shared: dropped on this phone only)" : ""));
         if (regs.isEmpty()) stopSelf(); // nothing left to hold a connection for
     }
 
@@ -406,7 +531,9 @@ public class PushService extends Service {
     /**
      * On exec: mint a new gateway endpoint for a registration the gateway forgot and hand it to the app, as a first
      * register does. The old endpoint is not unregistered: the gateway already forgot it. On failure the registration
-     * keeps its token, and the next connection reports it gone again (the stream backoff bounds the retries).
+     * keeps its token, and the next connection reports it gone again (the stream backoff bounds the retries). A shared
+     * registration counts a mint its blob cannot carry (no secret, a bad token or endpoint) as a failure: that mint is
+     * dropped at the gateway and the old registration stays, so NEW_ENDPOINT never goes to the relay app without SHARED.
      * Logs the package only, never a token or an endpoint (Q110).
      */
     private void remint(Reg old) {
@@ -417,7 +544,16 @@ public class PushService extends Service {
                 Log.w(TAG, "re-mint failed for " + old.appPackage + "; retried when the gateway reports it gone again");
                 return;
             }
-            Reg nr = new Reg(old.appPackage, old.appToken, ep[1], ep[0], ep[2]);
+            // A shared one stays shared: NEW_ENDPOINT hands the relay app the new blob for its vault compare-and-swap
+            Reg nr = new Reg(old.appPackage, old.appToken, ep[1], ep[0], ep[2], old.shared);
+            if (nr.shared && sharedBlob(nr) == null) {
+                // An older gateway's answer (no secret) or a shape the blob cannot carry: the relay app could not put
+                // it in the vault, so the other phones would keep the old address. Drop the new mint, keep the old
+                // registration, and retry when the gateway reports it gone again.
+                gatewayUnregister(ep[1], ep[2]);
+                Log.w(TAG, "re-mint for " + old.appPackage + ": the minted endpoint cannot be shared; retried when it is gone again");
+                return;
+            }
             regs.put(nr.appToken, nr);
             saveRegs();
             broadcastNewEndpoint(nr);
@@ -516,6 +652,11 @@ public class PushService extends Service {
                 .addFlags(Intent.FLAG_INCLUDE_STOPPED_PACKAGES);
         i.putExtra(DistributorReceiver.EXTRA_TOKEN, r.appToken);
         i.putExtra(DistributorReceiver.EXTRA_ENDPOINT, r.endpoint);
+        // Only the relay app ever gets a blob, and only of a shared registration (NWP-20261227-12)
+        if (r.shared && DistributorReceiver.RELAY_PACKAGE.equals(r.appPackage)) {
+            String blob = sharedBlob(r);
+            if (blob != null) i.putExtra(DistributorReceiver.EXTRA_SHARED, blob);
+        }
         sendBroadcast(i);
     }
 
@@ -553,7 +694,7 @@ public class PushService extends Service {
     static Reg regFromJson(JSONObject o) throws JSONException {
         String s = o.has("secret") ? o.getString("secret") : "";
         return new Reg(o.getString("app"), o.getString("appToken"), o.getString("gw"), o.getString("endpoint"),
-                s.isEmpty() ? null : s);
+                s.isEmpty() ? null : s, o.optBoolean("shared", false));
     }
 
     /** Reg -> one registrations.json object; "secret" only when the registration has one. */
@@ -561,6 +702,7 @@ public class PushService extends Service {
         JSONObject o = new JSONObject().put("app", r.appPackage).put("appToken", r.appToken)
                 .put("gw", r.gatewayToken).put("endpoint", r.endpoint);
         if (r.secret != null) o.put("secret", r.secret);
+        if (r.shared) o.put("shared", true); // absent reads false: every older file loads unchanged
         return o;
     }
 

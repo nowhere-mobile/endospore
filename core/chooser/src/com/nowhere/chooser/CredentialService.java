@@ -316,6 +316,10 @@ public class CredentialService extends Service {
                     TelIngest.run(this, live);
                     // NWP-20261225-05: at sign-in only, apply the agent's merged call plan (RecCallApply); a live delivery does not.
                     if (!live) RecCallApply.run(this);
+                    // NWP-20261228-07: then the merged SMS plan (RecSmsApply), at sign-in only too.
+                    if (!live) RecSmsApply.run(this);
+                    // NWP-20261228-09: at sign-in only, mint the missing contact ids and event UIDs (RecMintApply).
+                    if (!live) RecMintApply.run(this);
                 } finally { finishUnit(); }
             }, "nowhere-telingest").start();
             return START_NOT_STICKY;

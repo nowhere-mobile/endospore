@@ -132,7 +132,9 @@ public class DiscardNoticeActivity extends Activity {
         for (int i = 0; i < es.size(); i++) {
             DiscardNoticeCopy.Entry e = es.get(i);
             TextView words = new TextView(this);
-            words.setText(DiscardNoticeCopy.cardLine(appLabel(pm, e.unit), e.won, e.lost, when(e.minute)));
+            // A record unit (#contact:<n>, #event:<n>) is no package: its words never take an app label.
+            String label = DiscardNoticeCopy.recordKind(e.unit) == null ? appLabel(pm, e.unit) : null;
+            words.setText(DiscardNoticeCopy.cardLine(e.unit, label, e.won, e.lost, when(e.minute)));
             words.setTextSize(17);
             words.setTextColor(look.ink);
             LinearLayout.LayoutParams wl = new LinearLayout.LayoutParams(

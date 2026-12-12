@@ -50,6 +50,9 @@
 # {"tokens":["gwtok-a","gwtok-b"],"secrets":{"gwtok-a":"sec-a-7q"}}; (x) a `gone:` re-mint answered with a new secret leaves
 # regs holding it. On origin/main the lift of jsonString fails (exit 2, EXTRACTION FAILED). The S4 mutant (remint passes null
 # for the new secret) fails (x); the "streamLoop sends no secrets" mutant fails (w). test-push-secret.sh covers the other helpers.
+# NWP-20261227-12: the harness Reg carries `shared` and the six-argument constructor remint now uses (a shared registration
+# stays shared across a re-mint), so S4's anchor ends in `old.shared)`. test-push-secret.sh covers the shared re-mint itself,
+# so the harness stubs sharedBlob and gatewayUnregister (remint's check of a shared mint) to throw: every Reg here is unshared.
 #
 # Needs a JDK and FAILS (exit 2) without one: javac/java from PATH, then the build VM's prebuilt JDK 21.
 #   bash test-push-stream.sh            # the cases
@@ -160,8 +163,10 @@ final class Pump {
     static final class Reg {
         final String appPackage, appToken, gatewayToken, endpoint;
         final String secret;
+        final boolean shared;
         Reg(String p, String t, String g, String e) { this(p, t, g, e, null); }
-        Reg(String p, String t, String g, String e, String s) { appPackage = p; appToken = t; gatewayToken = g; endpoint = e; secret = s; }
+        Reg(String p, String t, String g, String e, String s) { this(p, t, g, e, s, false); }
+        Reg(String p, String t, String g, String e, String s, boolean sh) { appPackage = p; appToken = t; gatewayToken = g; endpoint = e; secret = s; shared = sh; }
     }
     volatile HttpURLConnection streamConn;
     volatile Thread streamThread;
@@ -223,6 +228,9 @@ final class Pump {
     private void saveRegs() { saves.incrementAndGet(); }
     private void broadcastNewEndpoint(Reg r) { newEps.add(r.appToken + "=" + r.endpoint); }
     private void reconnectStream() { reconnects.incrementAndGet(); }
+    // remint's shared-blob check (test-push-secret.sh covers it): every Reg here is unshared, so neither is reached
+    private static String sharedBlob(Reg r) { throw new AssertionError("sharedBlob reached for an unshared Reg"); }
+    private void gatewayUnregister(String g, String s) { throw new AssertionError("gatewayUnregister reached in a re-mint"); }
 J
     cat "$d/field.txt" "$d/const.txt" "$d/json.txt" "$d/body.txt" "$d/fb.txt" "$d/data.txt" "$d/gone.txt" "$d/remint.txt" "$d/close.txt" "$d/loop.txt"
     echo '    void runLoop(List<String> tokens, Map<String, Reg> byGw) { streamLoop(tokens, byGw); }'
@@ -719,7 +727,7 @@ if [ "$MUTATE" = yes ] && [ "$rc" = 0 ]; then
   mutant "the changed-meanwhile guard dropped"               '/if (regs.get(old.appToken) != old) return;/d'
   mutant "the gateway token logged"                          's/Log.i(TAG, "re-minted " + old.appPackage/Log.i(TAG, "re-minted " + nr.gatewayToken + " " + old.appPackage/'
   mutant "the gone: dispatch line dropped"                   '/line.startsWith("gone: ")/d'
-  mutant "S4: remint passes null for the new secret"         's/old.appToken, ep\[1\], ep\[0\], ep\[2\])/old.appToken, ep[1], ep[0], null)/'
+  mutant "S4: remint passes null for the new secret"         's/old.appToken, ep\[1\], ep\[0\], ep\[2\], old.shared)/old.appToken, ep[1], ep[0], null, old.shared)/'
   mutant "streamLoop sends no secrets"                       's/streamBody(tokens, byGw)/streamBody(tokens, new LinkedHashMap<String, Reg>())/'
 fi
 

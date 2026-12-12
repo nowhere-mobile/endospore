@@ -92,18 +92,28 @@ type healthRuleResult struct {
 	adj       int
 	state     string
 	bound     bool
+	detail    string // a rule's own numeric fields, printed as they are (save-failing: health_save.go)
+}
+
+// healthInputs is one check's input to every rule: the probe's reply and the daemon's save state (health_save.go).
+type healthInputs struct {
+	probe healthProbe
+	save  saveHealthIn
 }
 
 // healthRule is one fixed rule. apply is the condition: pure, with the time passed in.
 type healthRule struct {
 	id        string
 	statusKey string
-	apply     func(r *healthRuleResult, p healthProbe, now time.Time)
+	apply     func(r *healthRuleResult, in healthInputs, now time.Time)
 }
 
 // healthRules is the whole set. It is fixed at build time so that every rule can be reviewed line by line.
 var healthRules = []healthRule{
 	{id: "play-push-frozen", statusKey: "health_play_push_frozen", apply: applyPlayPushFrozen},
+	{id: healthSaveRuleID, statusKey: "health_save_failing", apply: func(r *healthRuleResult, in healthInputs, now time.Time) {
+		applySaveFailing(r, in.save, now)
+	}},
 }
 
 // healthResults holds the last results of the session with this uid. The results slice is parallel to healthRules.
@@ -235,7 +245,8 @@ func parseHealthProbeReply(reply string) healthProbe {
 // nothing. A good or ABSENT check clears badSince, so a set badSince means that every measured check since it was bad.
 // FIRING holds until a measured check is good or ABSENT, a wall clock stepped back included. A bad check before the
 // 15 minutes end is CLEAR with badSince kept: the fault is not established yet.
-func applyPlayPushFrozen(r *healthRuleResult, p healthProbe, now time.Time) {
+func applyPlayPushFrozen(r *healthRuleResult, in healthInputs, now time.Time) {
+	p := in.probe
 	if !p.measured {
 		return
 	}
@@ -285,6 +296,9 @@ func healthLogFields(r *healthRuleResult) string {
 	if !r.badSince.IsZero() {
 		f = append(f, fmt.Sprintf("bad_for=%dm", healthClampS(r.checkedAt.Sub(r.badSince))/60))
 	}
+	if r.detail != "" {
+		f = append(f, r.detail)
+	}
 	if len(f) == 0 {
 		return ""
 	}
@@ -312,13 +326,14 @@ func healthTick(dest string) bool {
 
 	p := parseHealthProbeReply(healthProbeWorker(dest, name, uid))
 	now := healthNow()
+	in := healthInputs{probe: p, save: saveHealthInputs(dest, now)} // NWP-20261227-09: before healthMu, never under it
 	var changes []string
 	healthMu.Lock()
 	if healthState != nil && healthState.uid == uid {
 		for i, rule := range healthRules {
 			r := &healthState.results[i]
 			was := r.verdict
-			rule.apply(r, p, now)
+			rule.apply(r, in, now)
 			if r.verdict != was {
 				changes = append(changes, fmt.Sprintf("[logind] health %s: %s -> %s%s", rule.id, was, r.verdict, healthLogFields(r)))
 			}
@@ -387,6 +402,9 @@ func healthStatusValue(r *healthRuleResult, now time.Time) string {
 	if !r.badSince.IsZero() {
 		f = append(f, fmt.Sprintf("bad_for=%d", healthClampS(r.checkedAt.Sub(r.badSince))))
 	}
+	if r.detail != "" {
+		f = append(f, r.detail)
+	}
 	return strings.Join(f, " ")
 }
 
@@ -394,7 +412,7 @@ func healthStatusValue(r *healthRuleResult, now time.Time) string {
 // mergeDaySummary does. It deletes every caller-sent health_ key first, at every scope, so only this file can set one.
 // A gate report carries none, and neither does a report for a uid the stored results are not for.
 //
-// NWP-20261205-03: the value of a rule with a Fix (a healthFixes key) ends with ` fix_age=<s>`, the seconds since this
+// NWP-20261205-03: the value of a rule with a Fix (healthRuleHasFix) ends with ` fix_age=<s>`, the seconds since this
 // session's last successful Fix of that rule, or ` fix=none` when there was none; a rule with no Fix gets neither. How
 // to read one value: age is the seconds since the rule's last check, bad_for the length of the bad run up to that
 // check, fix_age the seconds since the Fix. CLEAR with fix_age > age means a check after the Fix found Play push
@@ -412,7 +430,7 @@ func mergeHealth(status map[string]string, uid string, deviceScope bool) {
 	now := healthNow()
 	fixes := map[string]string{} // rule id -> its Fix field, read before healthMu is taken
 	for _, rule := range healthRules {
-		if _, hasFix := healthFixes[rule.id]; !hasFix {
+		if !healthRuleHasFix(rule.id) {
 			continue
 		}
 		if age, ok := healthFixAge(uid, rule.id, now); ok {

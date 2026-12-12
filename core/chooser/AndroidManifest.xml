@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.nowhere.chooser"
-    android:versionCode="779"
-    android:versionName="10.14">
+    android:versionCode="797"
+    android:versionName="10.32">
   <uses-sdk android:minSdkVersion="24" android:targetSdkVersion="34"/>
   <!-- #747 (DIA-20260818-08): the storefront UI now lives in its OWN package (nApps) so it appears in
        Settings > Apps as its own app. It cannot talk to the login daemon: the daemon pins the first peer's
@@ -591,6 +591,7 @@
     <!-- NWP-20261201-10: a health notice's Fix button fires this IN the roamed user; it asks the daemon to run the rule's
          Fix (HEALTH-FIX). Not exported; only our own notification PendingIntent. -->
     <receiver android:name=".HealthFixReceiver" android:exported="false"/>
+    <receiver android:name=".SweepHealthReceiver" android:exported="false"/>
     <receiver android:name=".BackupNowReceiver" android:exported="false"/>
     <!-- NWP-20260908-21: fired by nowhere_roamd.sh IN THE ROAMED USER after a #media push materialised
          another handset new media, so MediaStore learns about files it did not mediate. Nothing else in

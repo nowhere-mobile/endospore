@@ -49,6 +49,7 @@ public final class PdbProbeReceiver extends BroadcastReceiver {
     }
 
     private static void probe(Context app, boolean write) {
+        log(PdbProbe.ed25519Line(PdbProbe.ed25519Once()[0], PdbProbe.ed25519Once()[1])); // NWP-20261227-28: check 10, cached
         final PersistentDataBlockManager pdb;
         try {
             pdb = app.getSystemService(PersistentDataBlockManager.class);

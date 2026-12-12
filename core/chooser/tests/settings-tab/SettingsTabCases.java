@@ -19,9 +19,12 @@ package com.nowhere.chooser;
  * NWP-20261223-12: "Portable app keys" (docs/portable-keys.md §7.7 slice 3), compiled with PortableKeys when it exists.
  * The "K*" checks read it and SettingsRows.portableKeys by reflection, so a tree without them reports each missing
  * member as a failed check instead of a compile error. K1 the row's rule is securityKey's over every session above;
- * K2 the switch is held off and off at draw; K3 the five lines at the switch, word for word and in order, and TITLE
+ * K2 the switch is held off (BOTH_EDITIONS_SHIP, canTurnOn) and, since NWP-20261228-18, its state comes from the store:
+ * stored() over every STATUS reply, checkedAt, enabledAt (unknown is disabled; a stored ON can be turned off while the
+ * gate holds), both setFrame requests, afterSet over the SET replies, and the log lines carry the class word only; K3 the five lines at the switch, word for word and in order, and TITLE
  * plus those lines are the six candidates of §6 question 9 as a set (the doc is args[0]); K4 the security key is
- * recommended, not required; K5 More holds five lines, none of them a line at the switch.
+ * recommended, not required; K5 More holds five lines, none of them a line at the switch; K6 (NWP-20261228-18) the four
+ * status lines word for word, none of them naming the product.
  */
 public class SettingsTabCases {
     static int fails = 0;
@@ -247,6 +250,20 @@ public class SettingsTabCases {
         } catch (ReflectiveOperationException e) { return null; }
     }
 
+    /** A static one-argument method of PortableKeys called with arg; a Throwable (named in the check) when there is none. */
+    static Object pkCall(Class<?> c, String name, Class<?> type, Object arg) {
+        if (c == null) return new NoSuchMethodException("no PortableKeys");
+        try {
+            java.lang.reflect.Method m = c.getDeclaredMethod(name, type);
+            m.setAccessible(true);
+            return m.invoke(null, arg);
+        } catch (ReflectiveOperationException e) { return e; }
+    }
+
+    static String show(Object o) {
+        return o instanceof String ? "\"" + ((String) o).replace("\n", "\\n") + "\"" : String.valueOf(o);
+    }
+
     /** The candidate words of docs/portable-keys.md §6 question 9: each *"..."* after "Candidate words", before
      *  question 10, with the doc's line wrapping joined. */
     static java.util.List<String> docCandidates(String path) throws java.io.IOException {
@@ -288,8 +305,62 @@ public class SettingsTabCases {
         Object ship = pkGet(c, "BOTH_EDITIONS_SHIP"), can = pkGet(c, "canTurnOn");
         check("K2-held-off", Boolean.FALSE.equals(ship) && Boolean.FALSE.equals(can),
                 "BOTH_EDITIONS_SHIP " + ship + ", canTurnOn() " + can + " (want false, false)");
-        Object drawn = pkGet(c, "checkedAtDraw");
-        check("K2-off-at-draw", Boolean.FALSE.equals(drawn), "checkedAtDraw() " + drawn + " (want false)");
+        // NWP-20261228-18: the stored choice, from PORTABLE-KEYS-STATUS (core/agent/portable_verbs.go).
+        String[] replies = {"ON", "OFF", "NONE", "BUSY", "ERR", "ERR-NOSESSION", "ERR-NOTSTORED", "", "on", "ON ", null};
+        Boolean[] storedWant = {Boolean.TRUE, Boolean.FALSE, Boolean.FALSE, null, null, null, null, null, null, null, null};
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < replies.length; i++) {
+            Object g = pkCall(c, "stored", String.class, replies[i]);
+            boolean ok = storedWant[i] == null ? g == null : storedWant[i].equals(g);
+            if (!ok) sb.append("stored(").append(show(replies[i])).append(")=").append(g).append(" want ").append(storedWant[i]).append("; ");
+        }
+        check("K2-stored", sb.length() == 0, sb.toString());
+        Boolean[] states = {null, Boolean.FALSE, Boolean.TRUE};
+        boolean[] checkedWant = {false, false, true};
+        boolean[] enabledWant = {false, false, true}; // the gate holds: a stored OFF cannot be turned on, a stored ON can be turned off
+        StringBuilder cb = new StringBuilder(), eb = new StringBuilder();
+        for (int i = 0; i < states.length; i++) {
+            Object g = pkCall(c, "checkedAt", Boolean.class, states[i]);
+            if (!Boolean.valueOf(checkedWant[i]).equals(g)) cb.append("checkedAt(").append(states[i]).append(")=").append(g).append("; ");
+            g = pkCall(c, "enabledAt", Boolean.class, states[i]);
+            if (!Boolean.valueOf(enabledWant[i]).equals(g)) eb.append("enabledAt(").append(states[i]).append(")=").append(g).append("; ");
+        }
+        check("K2-checked-at", cb.length() == 0, cb.toString());
+        check("K2-enabled-at", eb.length() == 0, eb.toString());
+        Object fOn = pkCall(c, "setFrame", boolean.class, true), fOff = pkCall(c, "setFrame", boolean.class, false);
+        check("K2-set-frame", "PORTABLE-KEYS-SET\non\n".equals(fOn) && "PORTABLE-KEYS-SET\noff\n".equals(fOff),
+                "setFrame(true) " + show(fOn) + ", setFrame(false) " + show(fOff));
+        Object needKey = pkGet(c, "NEED_KEY"), busyLine = pkGet(c, "BUSY_LINE"), setFailed = pkGet(c, "SET_FAILED");
+        String[] setReplies = {"OK", "ERR-NEEDKEY", "BUSY", "ERR-ARG", "ERR-NOSESSION", "ERR", "", "ok", null};
+        Object[] afterWant = {null, needKey, busyLine, setFailed, setFailed, setFailed, setFailed, setFailed, setFailed};
+        sb = new StringBuilder();
+        if (needKey == null || busyLine == null || setFailed == null) sb.append("NEED_KEY, BUSY_LINE or SET_FAILED missing; ");
+        for (int i = 0; i < setReplies.length; i++) {
+            Object g = pkCall(c, "afterSet", String.class, setReplies[i]);
+            boolean ok = afterWant[i] == null ? g == null : afterWant[i].equals(g);
+            if (!ok) sb.append("afterSet(").append(show(setReplies[i])).append(")=").append(show(g)).append("; ");
+        }
+        check("K2-after-set", sb.length() == 0, sb.toString());
+        // The log lines: the verb and the reply's class word only, an unknown or long reply reads ERR.
+        sb = new StringBuilder();
+        String[][] readLog = {{"ON", "ON"}, {"OFF", "OFF"}, {"NONE", "NONE"}, {"BUSY", "BUSY"}, {"ERR-NOSESSION", "ERR"},
+                {"alice secret", "ERR"}, {"", "ERR"}, {null, "ERR"}};
+        for (String[] lr : readLog) {
+            Object g = pkCall(c, "readLog", String.class, lr[0]);
+            if (!("portable keys: PORTABLE-KEYS-STATUS " + lr[1]).equals(g)) sb.append("readLog(").append(show(lr[0])).append(")=").append(show(g)).append("; ");
+        }
+        String[][] setLog = {{"OK", "OK"}, {"ERR-NEEDKEY", "ERR-NEEDKEY"}, {"BUSY", "BUSY"}, {"ERR-ARG", "ERR"},
+                {"alice secret", "ERR"}, {null, "ERR"}};
+        java.lang.reflect.Method sl = null;
+        try { if (c != null) { sl = c.getDeclaredMethod("setLog", boolean.class, String.class); sl.setAccessible(true); } }
+        catch (NoSuchMethodException e) { /* reported below */ }
+        if (sl == null) sb.append("setLog(boolean, String) does not exist; ");
+        else for (String[] lr : setLog) for (boolean on : new boolean[]{true, false}) {
+            Object g;
+            try { g = sl.invoke(null, on, lr[0]); } catch (ReflectiveOperationException e) { g = e; }
+            if (!("portable keys: PORTABLE-KEYS-SET " + (on ? "on " : "off ") + lr[1]).equals(g)) sb.append("setLog(").append(on).append(", ").append(show(lr[0])).append(")=").append(show(g)).append("; ");
+        }
+        check("K2-log-class", sb.length() == 0, sb.toString());
         // K3: the lines at the switch, word for word and in order; TITLE and them are question 9's candidates.
         Object at = pkGet(c, "atSwitch"), title = pkGet(c, "TITLE");
         String[] got = at instanceof String[] ? (String[]) at : null;
@@ -330,6 +401,18 @@ public class SettingsTabCases {
         Object ny = pkGet(c, "NOT_YET"), ml = pkGet(c, "MORE_LINK");
         check("K5-drafts", "Not available yet. You can turn this on after a nowhere update.".equals(ny) && "More".equals(ml),
                 "NOT_YET <" + ny + ">, MORE_LINK <" + ml + ">");
+        // K6 (NWP-20261228-18): the four status lines, drafts for Chester, word for word; none names the product.
+        String[][] words = {{"READ_FAILED", "Couldn't read this setting. Go back and open it again."},
+                {"NEED_KEY", "Sign in with your security key to turn this on."},
+                {"BUSY_LINE", "Busy right now. Try again in a minute."},
+                {"SET_FAILED", "Couldn't change this setting. Try again."}};
+        bad = new StringBuilder();
+        for (String[] w : words) {
+            Object v = pkGet(c, w[0]);
+            if (!w[1].equals(v)) bad.append(w[0]).append("=<").append(v).append("> ");
+            if (v instanceof String && ((String) v).toLowerCase(java.util.Locale.ROOT).contains("nowhere")) bad.append(w[0]).append(" names the product ");
+        }
+        check("K6-status-words", bad.length() == 0, bad.toString());
     }
 
     public static void main(String[] a) {

@@ -229,7 +229,7 @@ $svc" || bad=1
       my $loop = $1;
       my $ts = index($loop, "tellSweepState();"); my $sa = index($loop, "sweepAuto(");
       exit 1 unless $ts >= 0 && $ts < $sa;
-      exit 1 unless $loop =~ /finally \{ (\w+) = SweepJoin\.exit\(\); \}\s*if \(\1 < 0\) \{ tellSweepState\(\); return; \}/;
+      exit 1 unless $loop =~ /finally \{ (\w+) = SweepJoin\.exit\(\); \}\s*(?:\/\/[^\n]*\n\s*)?if \(\1 < 0\) \{ (?:SweepHealth\.passEnded\([^;{}]*\); )?tellSweepState\(\); return; \}/;
       exit 1 unless $t =~ /try \{ sendBroadcast\(new Intent\(ACTION_SWEEP_STATE\)\.setPackage\(getPackageName\(\)\)\); \}\s*catch \(Throwable \w+\)/;
       exit 1 unless $f =~ /static final String ACTION_SWEEP_STATE = "com\.nowhere\.chooser\.action\.AUTO_SWEEP_STATE";/;
       exit 0;' <<<"$joined
@@ -284,7 +284,7 @@ mut "M6 no replace on a mode change" "$P" 's/^[ \t]*if \(act == PendingRow\.NONE
 mut "M7 the sweep-state receiver is never unregistered" "$P" 's/try \{ unregisterReceiver\(sweepState\); \} catch \(Throwable ignore\) \{\}//' R5 || fails=$((fails+1))
 mut "M8 PASS_CARD is never reset" "$U" 's/^[ \t]*PASS_CARD = 0;[^\n]*\n//m' R6 || fails=$((fails+1))
 mut "M9 running() returns rerun" "$J" 's/(static boolean running\(\) \{\s*synchronized \(LOCK\) \{ return )running;/$1rerun;/' K11 || fails=$((fails+1))
-mut "M10 no tellSweepState after the last exit" "$U" 's/if \(next < 0\) \{ tellSweepState\(\); return; \}/if (next < 0) return;/' R7 || fails=$((fails+1))
+mut "M10 no tellSweepState after the last exit" "$U" 's/(if \(next < 0\) \{ [^{}\n]*?)tellSweepState\(\); return; \}/$1return; }/' R7 || fails=$((fails+1))
 # NWP-20261223-14
 mut "M11 mode(true, PAUSED) returns PAUSED" "$R" 's/return sweepRunning \? PAUSING : PAUSED;/return PAUSED;/' K3 || fails=$((fails+1))
 mut "M12 label ignores the recorded pausing line" "$R" 's/return line != null \? line : LandingLine\.PAUSING;/return LandingLine.PAUSING;/' K15 || fails=$((fails+1))

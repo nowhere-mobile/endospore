@@ -5,6 +5,7 @@ import android.accounts.IAccountManager;
 import android.content.IContentService;
 import android.content.SyncAdapterType;
 import android.net.IVpnManager;
+import android.permission.IPermissionManager;
 import android.os.FakeBinder;
 import android.os.ServiceManager;
 import android.system.Os;
@@ -20,6 +21,7 @@ import java.util.Map;
 import java.util.Set;
 
 // NWP-20261010-15: the cases for np.SyncRoam, np.VpnAlwaysOn and the chooser's VPN picker statics (Lifted, run.sh).
+// NWP-20261227-14: and np.GrantPerms against the Android 15 IPermissionManager fake (its other forms: GrantVariantCases).
 // The helpers are compiled UNCHANGED from the tree against the fakes in fakes/, so their reflection runs for real.
 //
 // THE FAKE FRAMEWORK REFUSES WHAT THE REAL ONE REFUSES, SILENTLY, the way ContentService does on GrapheneOS: a
@@ -548,6 +550,112 @@ public final class RoamHelperCases {
         check("vpn defer without a package is refused", VpnAlwaysOn.run(new String[] {"10", "", "defer"}).startsWith("ERR"), "");
         ServiceManager.SERVICES.remove("vpn_management");
         check("vpn: a null service is named", VpnAlwaysOn.run(new String[] {"10", "com.x", "0"}).equals("ERR: no vpn_management service"), "");
+
+        // ---- np.GrantPerms (NWP-20261227-14) ----
+        final List<String> gcalls = new ArrayList<>();
+        final List<String> dcalls = new ArrayList<>(); // NWP-20261228-14: the declines mode's calls, in order
+        ServiceManager.SERVICES.put("permissionmgr", new FakeBinder(new IPermissionManager() {
+            public void grantRuntimePermission(String pkg, String perm, String dev, int u) {
+                gcalls.add(pkg + " " + perm + " " + dev + " " + u);
+                if (perm.endsWith(".BAD")) {
+                    throw new SecurityException("no grant of " + perm + " to " + pkg + " for user " + u);
+                }
+            }
+
+            public void updatePermissionFlags(String pkg, String perm, int mask, int value, boolean check, String dev,
+                    int u) {
+                dcalls.add("flags7 " + pkg + " " + perm + " " + mask + " " + value + " " + check + " " + dev + " " + u);
+                if (perm.endsWith(".BAD")) {
+                    throw new SecurityException("no flags on " + perm + " of " + pkg + " for user " + u);
+                }
+            }
+
+            public void updatePermissionFlags(String pkg, String perm, int mask, int value, boolean check, int u) {
+                dcalls.add("flags6 " + pkg + " " + perm + " " + mask + " " + value + " " + check + " " + u);
+            }
+
+            public void revokeRuntimePermission(String pkg, String perm, String dev, int u, String reason) {
+                dcalls.add("revoke5 " + pkg + " " + perm + " " + dev + " " + u + " " + reason);
+                if (perm.endsWith(".REVBAD")) {
+                    throw new SecurityException("no revoke of " + perm + " from " + pkg);
+                }
+            }
+
+            public void revokeRuntimePermission(String pkg, String perm, int u, String reason) {
+                dcalls.add("revoke4 " + pkg + " " + perm + " " + u + " " + reason);
+            }
+        }));
+        ByteArrayOutputStream gbo = new ByteArrayOutputStream();
+        int grc = GrantPerms.run(new String[] {"12"}, new ByteArrayInputStream(
+                "com.a android.permission.CAMERA\ncom.b android.permission.BAD\ncom.c android.permission.READ_SMS\n"
+                        .getBytes(StandardCharsets.UTF_8)), new PrintStream(gbo, true, "UTF-8"));
+        String gout = gbo.toString("UTF-8");
+        check("grant: the 4-argument form receives the package, the permission, \"default:0\" and the userId",
+                !gcalls.isEmpty() && gcalls.get(0).equals("com.a android.permission.CAMERA default:0 12"), gcalls);
+        check("grant: every line is granted as the userId given",
+                gcalls.size() == 3 && gcalls.stream().allMatch(gc -> gc.endsWith(" default:0 12")), gcalls);
+        check("grant: a throwing line answers `no <i> SecurityException` and the next line still runs",
+                grc == 0 && gout.equals("ok 1\nno 2 SecurityException\nok 3\n") && gcalls.size() == 3, grc + " " + gout);
+        check("grant: the answer names no package, permission or message",
+                !gout.contains("com.") && !gout.contains("permission") && !gout.contains("user"), gout);
+        gbo.reset();
+        grc = GrantPerms.run(new String[] {"12"}, new ByteArrayInputStream("com.a\n".getBytes(StandardCharsets.UTF_8)),
+                new PrintStream(gbo, true, "UTF-8"));
+        check("grant: a malformed line is a `no`, not a call", grc == 0 && gbo.toString("UTF-8").equals("no 1 IllegalArgumentException\n")
+                && gcalls.size() == 3, grc + " " + gbo.toString("UTF-8"));
+        // ---- np.GrantPerms <userId> declines (NWP-20261228-14) ----
+        gbo.reset();
+        grc = GrantPerms.run(new String[] {"12", "declines"}, new ByteArrayInputStream((
+                "com.a android.permission.CAMERA user-set,user-fixed\n"
+                        + "com.b android.permission.BAD user-set\n"
+                        + "com.c android.permission.READ_SMS user-fixed\n"
+                        + "com.e android.permission.CAMERA bogus\n"
+                        + "com.f android.permission.REVBAD user-set\n").getBytes(StandardCharsets.UTF_8)),
+                new PrintStream(gbo, true, "UTF-8"));
+        String dout = gbo.toString("UTF-8");
+        check("declines: user-set,user-fixed is updatePermissionFlags(pkg, perm, 3, 3, true, \"default:0\", userId)",
+                !dcalls.isEmpty() && dcalls.get(0).equals("flags7 com.a android.permission.CAMERA 3 3 true default:0 12"), dcalls);
+        check("declines: user-set is mask 1 and user-fixed is mask 2, each as its own value",
+                dcalls.contains("flags7 com.b android.permission.BAD 1 1 true default:0 12")
+                        && dcalls.contains("flags7 com.c android.permission.READ_SMS 2 2 true default:0 12"), dcalls);
+        check("declines: each flags call is followed by revokeRuntimePermission(pkg, perm, \"default:0\", userId, null)",
+                dcalls.size() > 1 && dcalls.get(1).equals("revoke5 com.a android.permission.CAMERA default:0 12 null"), dcalls);
+        check("declines: the revoke runs after a throwing flags call and the line reads `no <i> SecurityException`",
+                dcalls.size() > 3 && dcalls.get(2).startsWith("flags7 com.b ")
+                        && dcalls.get(3).equals("revoke5 com.b android.permission.BAD default:0 12 null")
+                        && dout.startsWith("ok 1\nno 2 SecurityException\n"), dcalls + " " + dout);
+        check("declines: an unknown flags word is `no <i> IllegalArgumentException` and makes no call",
+                dout.contains("\nno 4 IllegalArgumentException\n") && dcalls.stream().noneMatch(dc -> dc.contains(" com.e ")),
+                dcalls + " " + dout);
+        check("declines: a throwing revoke is swallowed and the line is ok",
+                dcalls.contains("revoke5 com.f android.permission.REVBAD default:0 12 null") && dout.endsWith("\nok 5\n"),
+                dcalls + " " + dout);
+        check("declines: the whole answer, exit 0, flags then revoke for every valid line, the Android 15 forms only",
+                grc == 0 && dout.equals("ok 1\nno 2 SecurityException\nok 3\nno 4 IllegalArgumentException\nok 5\n")
+                        && dcalls.equals(List.of(
+                                "flags7 com.a android.permission.CAMERA 3 3 true default:0 12",
+                                "revoke5 com.a android.permission.CAMERA default:0 12 null",
+                                "flags7 com.b android.permission.BAD 1 1 true default:0 12",
+                                "revoke5 com.b android.permission.BAD default:0 12 null",
+                                "flags7 com.c android.permission.READ_SMS 2 2 true default:0 12",
+                                "revoke5 com.c android.permission.READ_SMS default:0 12 null",
+                                "flags7 com.f android.permission.REVBAD 1 1 true default:0 12",
+                                "revoke5 com.f android.permission.REVBAD default:0 12 null"))
+                        && gcalls.size() == 3, grc + " " + dout + " " + dcalls);
+        check("declines: the answer names no package, permission or message",
+                !dout.contains("com.") && !dout.contains("permission") && !dout.contains("user"), dout);
+        gbo.reset();
+        grc = GrantPerms.run(new String[] {"12", "grant"}, new ByteArrayInputStream("com.a android.permission.CAMERA\n"
+                .getBytes(StandardCharsets.UTF_8)), new PrintStream(gbo, true, "UTF-8"));
+        check("grant: a mode other than declines is ERR usage, exit 2, no call",
+                grc == 2 && gbo.toString("UTF-8").equals("ERR usage\n") && gcalls.size() == 3 && dcalls.size() == 8,
+                grc + " " + gbo.toString("UTF-8"));
+        ServiceManager.SERVICES.remove("permissionmgr");
+        gbo.reset();
+        grc = GrantPerms.run(new String[] {"12"}, new ByteArrayInputStream("com.a android.permission.CAMERA\n"
+                .getBytes(StandardCharsets.UTF_8)), new PrintStream(gbo, true, "UTF-8"));
+        check("grant: no permissionmgr service (the SELinux find denial) is ERR noservice, exit 3",
+                grc == 3 && gbo.toString("UTF-8").equals("ERR noservice\n") && gcalls.size() == 3, grc + " " + gbo.toString("UTF-8"));
 
         // ---- the chooser's picker statics (Lifted from ProfileActivity) ----
         String[] cur = Lifted.vpnCurrentFrom("app=com.p\nlockdown=0\n", true, "com.x", "1", null, "com.r", "1");

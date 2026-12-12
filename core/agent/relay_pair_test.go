@@ -44,11 +44,12 @@ func rpSetup(t *testing.T, name string) *rpFix {
 	f.ref = profileRefV2(f.name, f.pass)
 	useTempBindings(t)
 	oldPairs, oldPeer, oldEdit, oldPub := relayPairsPath, sessionPeerUID, relayEditVault, relayPairsPublish
-	oldDirSync := relayPairsDirSync
+	oldDirSync, oldUnit := relayPairsDirSync, unitIDPath
 	relayPairsPath = filepath.Join(t.TempDir(), "relay-pairs")
+	unitIDPath = filepath.Join(t.TempDir(), "unit-id") // this phone's unit id (relayHereTag), minted on first use
 	t.Cleanup(func() {
 		relayPairsPath, sessionPeerUID, relayEditVault, relayPairsPublish = oldPairs, oldPeer, oldEdit, oldPub
-		relayPairsDirSync = oldDirSync
+		relayPairsDirSync, unitIDPath = oldDirSync, oldUnit
 	})
 	sessionPeerUID = func(net.Conn) int { return 10*100000 + 10123 }
 	if err := markRoamSession(f.dest, f.name, f.pass, "10", ""); err != nil {
@@ -95,6 +96,12 @@ func rpCall(t *testing.T, f *rpFix, req string) string {
 		handleRelayEndpoint(srv, r, f.dest, f.base)
 	case "RELAY-ENDPOINT-GET":
 		handleRelayEndpointGet(srv, f.dest, f.base)
+	case "RELAY-PUSH":
+		handleRelayPush(srv, r, f.dest, f.base)
+	case "RELAY-HERE":
+		handleRelayHere(srv, f.dest, f.base)
+	case "RELAY-HERE-SET":
+		handleRelayHereSet(srv, r, f.dest, f.base)
 	default:
 		t.Fatalf("unknown verb %q", lines[0])
 	}
@@ -800,13 +807,37 @@ func rpEndpointGet(t *testing.T, f *rpFix) string {
 	return strings.TrimSpace(rpCall(t, f, "RELAY-ENDPOINT-GET\n"))
 }
 
-// E1: RELAY-ENDPOINT keeps the endpoint in the vault's relay field, one publish; RELAY-ENDPOINT-GET reads it back
-// without a publish; no log line names the endpoint.
-func TestRelayEndpoint_StoresAndReads(t *testing.T) {
-	f := rpSetup(t, "re-stores")
+// rpPhoneB makes f's phone a phone B for f's profile (NWP-20261227-11): no bindings line here names the profile any
+// more, so relayOwnPhone is false. The profile's vault, and its relay field, stay as they are in the store.
+func rpPhoneB(t *testing.T, f *rpFix) {
+	t.Helper()
+	telMu.Lock()
+	_, err := removeBindingOwnerEverywhere(f.ref)
+	telMu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if relayOwnPhone(f.ref) {
+		t.Fatal("test bug: the phone is still the SIM's own phone")
+	}
+}
+
+// rpPhoneBWithRelay is a phone B for a profile whose relay field exists: phone A paired SIM 1 first (same store).
+func rpPhoneBWithRelay(t *testing.T, name string) *rpFix {
+	t.Helper()
+	f := rpSetup(t, name)
 	if got := rpPair(t, f, rpICCID1); got != "OK" {
 		t.Fatalf("RELAY-PAIR = %q", got)
 	}
+	rpPhoneB(t, f)
+	return f
+}
+
+// E1: on a phone B, RELAY-ENDPOINT keeps the endpoint in the vault's relay field, one publish; RELAY-ENDPOINT-GET reads
+// it back without a publish; no log line names the endpoint. (NWP-20261227-11: a phone B, as the SIM's own phone
+// answers OK OWN: TestRelayVault_OwnPhone.)
+func TestRelayEndpoint_StoresAndReads(t *testing.T) {
+	f := rpPhoneBWithRelay(t, "re-stores")
 	h0, v0 := rpHead(t, f)
 	var got string
 	out := captureStderr(t, func() {
@@ -842,12 +873,10 @@ func TestRelayEndpoint_StoresAndReads(t *testing.T) {
 	}
 }
 
-// E2: the endpoint the vault already keeps answers OK UNCHANGED and publishes nothing.
+// E2: on a phone B, the endpoint the vault already keeps answers OK UNCHANGED and publishes nothing.
 func TestRelayEndpoint_Unchanged(t *testing.T) {
-	f := rpSetup(t, "re-unchanged")
-	if got := rpPair(t, f, rpICCID1); got != "OK" { // pairing keeps rpEndpoint as Ep
-		t.Fatalf("RELAY-PAIR = %q", got)
-	}
+	f := rpPhoneBWithRelay(t, "re-unchanged")
+	rpEditRelay(t, f, func(rs *relaySealed) { rs.Ep = rpEndpoint }) // NWP-20261227-11: RELAY-PAIR keeps no Ep
 	h0, v0 := rpHead(t, f)
 	if got := strings.TrimSpace(rpCall(t, f, "RELAY-ENDPOINT\n"+rpEndpoint+"\n")); got != "OK UNCHANGED" {
 		t.Fatalf("E2: RELAY-ENDPOINT of the kept endpoint = %q, want OK UNCHANGED", got)
@@ -857,9 +886,11 @@ func TestRelayEndpoint_Unchanged(t *testing.T) {
 	}
 }
 
-// E3: a profile with no relay field (it never paired): OK UNCHANGED, no publish, no relay field, no keypair minted.
+// E3: on a phone B, a profile with no relay field (it never paired): OK UNCHANGED, no publish, no relay field, no
+// keypair minted.
 func TestRelayEndpoint_NoRelayField(t *testing.T) {
 	f := rpSetup(t, "re-norelay")
+	rpPhoneB(t, f)
 	h0, v0 := rpHead(t, f)
 	if v0.Relay != "" {
 		t.Fatal("test bug: a fresh profile holds a relay field")
@@ -883,10 +914,8 @@ func TestRelayEndpoint_NoRelayField(t *testing.T) {
 // the session refusals are relaySession's; a vault that does not open is ERR on the read.
 func TestRelayEndpoint_Refusals(t *testing.T) {
 	t.Run("flag off", func(t *testing.T) {
-		f := rpSetup(t, "re-off")
-		if got := rpPair(t, f, rpICCID1); got != "OK" {
-			t.Fatalf("RELAY-PAIR = %q", got)
-		}
+		f := rpPhoneBWithRelay(t, "re-off")
+		rpEditRelay(t, f, func(rs *relaySealed) { rs.Ep = rpEndpoint }) // NWP-20261227-11: RELAY-PAIR keeps no Ep
 		h0, _ := rpHead(t, f)
 		t.Setenv("NOWHERE_CALL_RELAY", "0")
 		if got := strings.TrimSpace(rpCall(t, f, "RELAY-ENDPOINT\n"+rpEndpoint2+"\n")); got != "ERR-OFF" {
@@ -969,8 +998,8 @@ func TestRelayEndpoint_OldVault(t *testing.T) {
 	if err != nil || rs == nil {
 		t.Fatalf("E5: a relay field sealed without ep does not open: %v", err)
 	}
-	if rs.Ep != "" || rs.entry(simTag(rpICCID1)) < 0 {
-		t.Fatalf("E5: a relay field sealed without ep opens as %+v", rs)
+	if rs.Ep != "" || rs.Push != "" || len(rs.Here) != 0 || rs.entry(simTag(rpICCID1)) < 0 {
+		t.Fatalf("E5: a relay field sealed without ep, push and here opens as %+v", rs)
 	}
 	// Re-sealed without an endpoint, it stays byte-identical in its plaintext: no "ep" key appears.
 	var v vault
@@ -1055,20 +1084,25 @@ func TestRelayPair_UnchangedNoMint(t *testing.T) {
 	if _, rs := rpVault(t, f); rs.entry(tag) < 0 {
 		t.Fatal("E6: RELAY-PAIR with no vault entry for the SIM did not re-pair")
 	}
-	// The vault keeps another endpoint: a real re-pair that keeps this one.
+	// The vault keeps another endpoint: a real re-pair WITH the kept one (NWP-20261227-11), which stays as it was.
 	rpEditRelay(t, f, func(rs *relaySealed) { rs.Ep = rpEndpoint2 })
 	if got := rpPair(t, f, rpICCID1); got != "OK" {
 		t.Fatalf("E6: RELAY-PAIR with the vault keeping another endpoint = %q, want OK", got)
 	}
-	if _, rs := rpVault(t, f); rs.Ep != rpEndpoint {
-		t.Fatal("E6: RELAY-PAIR with the vault keeping another endpoint did not keep this one")
+	if rec, _ := rpFileRecord(t, tag, f.ref); rec.Endpoint != rpEndpoint2 {
+		t.Fatal("E6: RELAY-PAIR with the vault keeping another endpoint did not re-pair with the kept one")
+	}
+	if _, rs := rpVault(t, f); rs.Ep != rpEndpoint2 {
+		t.Fatal("E6: RELAY-PAIR with the vault keeping another endpoint changed the kept one")
 	}
 	if got := rpPair(t, f, rpICCID1); got != "OK UNCHANGED" {
 		t.Fatalf("E6: RELAY-PAIR after the re-pairs = %q, want OK UNCHANGED", got)
 	}
 }
 
-// E7: a different endpoint re-pairs: a new device key, and the record and the vault's Ep hold the new endpoint.
+// E7 (NWP-20261227-11 rewrote it: the SIM's own phone never hands its endpoint in): RELAY-PAIR keeps no endpoint in
+// the vault, and with one kept it pairs with the kept one, whatever its argument says. A rotated kept endpoint (a phone
+// B's relay app wrote it) re-pairs with a new device key at the next RELAY-PAIR; the vault's Ep never changes.
 func TestRelayPair_ChangedEndpointRepairs(t *testing.T) {
 	f := rpSetup(t, "re-pair-changed")
 	tag := simTag(rpICCID1)
@@ -1076,18 +1110,23 @@ func TestRelayPair_ChangedEndpointRepairs(t *testing.T) {
 		t.Fatalf("RELAY-PAIR = %q", got)
 	}
 	rec0, _ := rpFileRecord(t, tag, f.ref)
-	if _, rs := rpVault(t, f); rs.Ep != rpEndpoint {
-		t.Fatalf("E7: RELAY-PAIR did not keep its endpoint in the vault: %q", rs.Ep)
+	if _, rs := rpVault(t, f); rs.Ep != "" || rec0.Endpoint != rpEndpoint {
+		t.Fatalf("E7: RELAY-PAIR with no kept endpoint wrote %q to the vault, or did not pair with its argument", rs.Ep)
 	}
-	if got := strings.TrimSpace(rpCall(t, f, "RELAY-PAIR\n"+rpICCID1+"\n"+rpEndpoint2+"\n")); got != "OK" {
-		t.Fatalf("E7: RELAY-PAIR with a rotated endpoint = %q, want OK", got)
+	rpEditRelay(t, f, func(rs *relaySealed) { rs.Ep = rpEndpoint2 }) // a phone B's relay app kept its address
+	if got := strings.TrimSpace(rpCall(t, f, "RELAY-PAIR\n"+rpICCID1+"\n"+rpEndpoint+"\n")); got != "OK" {
+		t.Fatalf("E7: RELAY-PAIR after the kept endpoint rotated = %q, want OK", got)
 	}
 	rec1, _ := rpFileRecord(t, tag, f.ref)
 	if rec1.DevPub == rec0.DevPub || rec1.Endpoint != rpEndpoint2 {
-		t.Fatal("E7: RELAY-PAIR with a rotated endpoint did not re-pair with it")
+		t.Fatal("E7: RELAY-PAIR after the kept endpoint rotated did not re-pair with the kept endpoint")
 	}
 	if _, rs := rpVault(t, f); rs.Ep != rpEndpoint2 || rs.Sims[rs.entry(tag)].Dev != rec1.DevPub {
-		t.Fatalf("E7: RELAY-PAIR with a rotated endpoint left the vault's Ep %q", rs.Ep)
+		t.Fatalf("E7: RELAY-PAIR changed the vault's Ep to %q", rs.Ep)
+	}
+	// Another argument again: the kept endpoint still wins, so the pairing is unchanged.
+	if got := strings.TrimSpace(rpCall(t, f, "RELAY-PAIR\n"+rpICCID1+"\n"+rpEndpoint+"\n")); got != "OK UNCHANGED" {
+		t.Fatalf("E7: RELAY-PAIR with another argument and the same kept endpoint = %q, want OK UNCHANGED", got)
 	}
 	want := "OK " + base64.StdEncoding.EncodeToString([]byte(rpEndpoint2))
 	if got := rpEndpointGet(t, f); got != want {
@@ -1095,17 +1134,21 @@ func TestRelayPair_ChangedEndpointRepairs(t *testing.T) {
 	}
 }
 
-// E8: an empty endpoint never clears the kept one, through RELAY-PAIR.
+// E8: an empty endpoint never clears the kept one, through RELAY-PAIR, and the record takes the kept one.
 func TestRelayPair_EmptyKeepsEp(t *testing.T) {
 	f := rpSetup(t, "re-pair-emptyep")
 	if got := rpPair(t, f, rpICCID1); got != "OK" {
 		t.Fatalf("RELAY-PAIR = %q", got)
 	}
+	rpEditRelay(t, f, func(rs *relaySealed) { rs.Ep = rpEndpoint2 })
 	if got := strings.TrimSpace(rpCall(t, f, "RELAY-PAIR\n"+rpICCID2+"\n\n")); got != "OK" {
 		t.Fatalf("RELAY-PAIR with an empty endpoint = %q, want OK", got)
 	}
-	if _, rs := rpVault(t, f); rs.Ep != rpEndpoint {
+	if _, rs := rpVault(t, f); rs.Ep != rpEndpoint2 {
 		t.Fatalf("E8: an empty endpoint cleared the kept endpoint: %q", rs.Ep)
+	}
+	if rec, _ := rpFileRecord(t, simTag(rpICCID2), f.ref); rec.Endpoint != rpEndpoint2 {
+		t.Fatalf("E8: an empty-endpoint pairing did not take the kept endpoint: %q", rec.Endpoint)
 	}
 	if got := strings.TrimSpace(rpCall(t, f, "RELAY-PAIR\n"+rpICCID2+"\n\n")); got != "OK UNCHANGED" {
 		t.Fatalf("E8: the same empty-endpoint pairing again = %q, want OK UNCHANGED", got)
@@ -1115,7 +1158,7 @@ func TestRelayPair_EmptyKeepsEp(t *testing.T) {
 // E9: handleLogin dispatches both verbs (the flag off answers ERR-OFF there, never the legacy login), and neither
 // runs free of sessionMu.
 func TestRelayEndpoint_Dispatch(t *testing.T) {
-	for _, v := range []string{"RELAY-ENDPOINT", "RELAY-ENDPOINT-GET"} {
+	for _, v := range []string{"RELAY-ENDPOINT", "RELAY-ENDPOINT-GET", "RELAY-PUSH", "RELAY-HERE", "RELAY-HERE-SET"} {
 		if concurrentSafeCmd(v) {
 			t.Errorf("E9: %s is concurrent-safe: a vault round trip would run beside a seal", v)
 		}
@@ -1127,5 +1170,379 @@ func TestRelayEndpoint_Dispatch(t *testing.T) {
 	}
 	if got := dsVerb(t, dest, "RELAY-ENDPOINT-GET", ""); got != "ERR-OFF\n" {
 		t.Errorf("E9: RELAY-ENDPOINT-GET through handleLogin = %q, want ERR-OFF", got)
+	}
+	// NWP-20261227-11: the three new verbs, dispatched (never the legacy login) and on the caller-gone list when they write.
+	for _, c := range [][2]string{{"RELAY-PUSH", rpBlob1 + "\n-"}, {"RELAY-HERE", ""}, {"RELAY-HERE-SET", "off"}} {
+		if got := dsVerb(t, dest, c[0], c[1]); got != "ERR-OFF\n" {
+			t.Errorf("E9: %s through handleLogin = %q, want ERR-OFF", c[0], got)
+		}
+	}
+	if !callerGoneVerb("RELAY-PUSH") || !callerGoneVerb("RELAY-HERE-SET") || callerGoneVerb("RELAY-HERE") {
+		t.Error("E9: RELAY-PUSH and RELAY-HERE-SET are not both on the caller-gone list, or the read RELAY-HERE is")
+	}
+}
+
+// ---- NWP-20261227-11: the profile's one ring address (RELAY-PUSH), this phone's "Don't ring here" (RELAY-HERE,
+// RELAY-HERE-SET), and the SIM's own phone never writing the address (docs/product-decisions.md 2026-12-07,
+// docs/call-relay.md 6.2). P1..P9 of the task, as TestRelayVault_* (V1..V9 in the messages). ----
+
+const (
+	rpTok1   = "gwtokA_rpsentinel1"
+	rpTok2   = "gwtokB_rpsentinel2"
+	rpSec1   = "streamsecretA-rpsentinel"
+	rpSec2   = "streamsecretB-rpsentinel"
+	rpPushE1 = "https://relay.example.test/push/rp-push-one"
+	rpPushE2 = "https://relay.example.test/push/rp-push-two"
+	rpBlob1  = "nr1|" + rpTok1 + "|" + rpSec1 + "|" + rpPushE1
+	rpBlob2  = "nr1|" + rpTok2 + "|" + rpSec2 + "|" + rpPushE2
+)
+
+func rpB64(s string) string { return base64.StdEncoding.EncodeToString([]byte(s)) }
+
+func rpPush(t *testing.T, f *rpFix, blob, prior string) string {
+	t.Helper()
+	return strings.TrimSpace(rpCall(t, f, "RELAY-PUSH\n"+blob+"\n"+prior+"\n"))
+}
+
+func rpHere(t *testing.T, f *rpFix) string {
+	t.Helper()
+	return strings.TrimSpace(rpCall(t, f, "RELAY-HERE\n"))
+}
+
+func rpHereSet(t *testing.T, f *rpFix, word string) string {
+	t.Helper()
+	return strings.TrimSpace(rpCall(t, f, "RELAY-HERE-SET\n"+word+"\n"))
+}
+
+// rpUnit sets this phone's unit id (deviceUnitID reads unitIDPath on every call).
+func rpUnit(t *testing.T, id string) {
+	t.Helper()
+	if err := os.WriteFile(unitIDPath, []byte(id), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// V1: a phone B's first RELAY-PUSH keeps the blob and its endpoint as Ep in ONE publish, and answers it back. With no
+// relay field it answers the given blob and writes nothing, minting no keypair.
+func TestRelayVault_PushFirstKept(t *testing.T) {
+	f0 := rpSetup(t, "rv-push-norelay")
+	rpPhoneB(t, f0)
+	h0, v0 := rpHead(t, f0)
+	if got := rpPush(t, f0, rpBlob1, "-"); got != "OK "+rpB64(rpBlob1) {
+		t.Fatalf("V1: RELAY-PUSH with no relay field = %q, want the given blob back", got)
+	}
+	if h1, v1 := rpHead(t, f0); h1 != h0 || v1.Relay != "" || string(serializeVault(v1)) != string(serializeVault(v0)) {
+		t.Fatal("V1: RELAY-PUSH with no relay field published a head or minted a relay field")
+	}
+
+	f := rpPhoneBWithRelay(t, "rv-push-first")
+	h0, v0 = rpHead(t, f)
+	if got := rpPush(t, f, rpBlob1, "-"); got != "OK "+rpB64(rpBlob1) {
+		t.Fatalf("V1: the first RELAY-PUSH = %q, want OK <base64 of the blob>", got)
+	}
+	h1, v1 := rpHead(t, f)
+	if h1 == h0 || v1.Version != v0.Version+1 {
+		t.Fatalf("V1: the first RELAY-PUSH did not publish once (version %d -> %d)", v0.Version, v1.Version)
+	}
+	if _, rs := rpVault(t, f); rs.Push != rpBlob1 || rs.Ep != rpPushE1 {
+		t.Fatalf("V1: the vault keeps push %v and ep %q, want the blob and its endpoint", rs.Push != "", rs.Ep)
+	}
+	if got := rpEndpointGet(t, f); got != "OK "+rpB64(rpPushE1) {
+		t.Fatalf("V1: RELAY-ENDPOINT-GET after RELAY-PUSH = %q, want the blob's endpoint", got)
+	}
+}
+
+// V2: another phone B's registration, with prior "-" or a prior that is not the kept token, gets the FIRST one back
+// and publishes nothing.
+func TestRelayVault_PushSecondGetsFirst(t *testing.T) {
+	f := rpPhoneBWithRelay(t, "rv-push-second")
+	if got := rpPush(t, f, rpBlob1, "-"); got != "OK "+rpB64(rpBlob1) {
+		t.Fatalf("RELAY-PUSH = %q", got)
+	}
+	h0, v0 := rpHead(t, f)
+	for _, prior := range []string{"-", "gwtokZ_notkept"} {
+		if got := rpPush(t, f, rpBlob2, prior); got != "OK "+rpB64(rpBlob1) {
+			t.Errorf("V2: a second registration with prior %q = %q, want the first one back", prior, got)
+		}
+	}
+	if h1, v1 := rpHead(t, f); h1 != h0 || string(serializeVault(v1)) != string(serializeVault(v0)) {
+		t.Fatal("V2: a second registration published a head")
+	}
+	if _, rs := rpVault(t, f); rs.Push != rpBlob1 || rs.Ep != rpPushE1 {
+		t.Fatal("V2: a second registration replaced the kept one")
+	}
+}
+
+// V3: a prior that is the kept gateway token replaces it (a re-mint): one publish, Push and Ep both the new one. The
+// same again is unchanged.
+func TestRelayVault_PushCASReplaces(t *testing.T) {
+	f := rpPhoneBWithRelay(t, "rv-push-cas")
+	if got := rpPush(t, f, rpBlob1, "-"); got != "OK "+rpB64(rpBlob1) {
+		t.Fatalf("RELAY-PUSH = %q", got)
+	}
+	_, v0 := rpHead(t, f)
+	if got := rpPush(t, f, rpBlob2, rpTok1); got != "OK "+rpB64(rpBlob2) {
+		t.Fatalf("V3: RELAY-PUSH with prior the kept token = %q, want the new blob", got)
+	}
+	h1, v1 := rpHead(t, f)
+	if v1.Version != v0.Version+1 {
+		t.Fatalf("V3: the compare-and-swap did not publish once (version %d -> %d)", v0.Version, v1.Version)
+	}
+	if _, rs := rpVault(t, f); rs.Push != rpBlob2 || rs.Ep != rpPushE2 {
+		t.Fatal("V3: the compare-and-swap did not keep the new blob and its endpoint")
+	}
+	if got := rpPush(t, f, rpBlob2, rpTok1); got != "OK "+rpB64(rpBlob2) {
+		t.Fatalf("V3: the same compare-and-swap again = %q", got)
+	}
+	if h2, _ := rpHead(t, f); h2 != h1 {
+		t.Fatal("V3: an unchanged kept blob published a head")
+	}
+}
+
+// V4: the SIM's own phone (phone A) never writes the ring address: RELAY-PUSH and RELAY-ENDPOINT answer OK OWN and
+// publish nothing; RELAY-PAIR with a kept Ep pairs with Ep, whatever its argument, and leaves Ep as it was.
+func TestRelayVault_OwnPhone(t *testing.T) {
+	f := rpSetup(t, "rv-own")
+	if got := rpPair(t, f, rpICCID1); got != "OK" {
+		t.Fatalf("RELAY-PAIR = %q", got)
+	}
+	rpEditRelay(t, f, func(rs *relaySealed) { rs.Push, rs.Ep = rpBlob2, rpPushE2 })
+	h0, v0 := rpHead(t, f)
+	if got := rpPush(t, f, rpBlob1, "-"); got != "OK OWN" {
+		t.Errorf("V4: RELAY-PUSH on the own phone = %q, want OK OWN", got)
+	}
+	if got := rpPush(t, f, rpBlob1, rpTok2); got != "OK OWN" {
+		t.Errorf("V4: RELAY-PUSH with the kept token on the own phone = %q, want OK OWN", got)
+	}
+	if got := strings.TrimSpace(rpCall(t, f, "RELAY-ENDPOINT\n"+rpEndpoint+"\n")); got != "OK OWN" {
+		t.Errorf("V4: RELAY-ENDPOINT on the own phone = %q, want OK OWN", got)
+	}
+	if h1, v1 := rpHead(t, f); h1 != h0 || string(serializeVault(v1)) != string(serializeVault(v0)) {
+		t.Fatal("V4: the own phone's RELAY-PUSH or RELAY-ENDPOINT published a head")
+	}
+	if got := strings.TrimSpace(rpCall(t, f, "RELAY-PAIR\n"+rpICCID2+"\n"+rpEndpoint+"\n")); got != "OK" {
+		t.Fatalf("V4: RELAY-PAIR with a kept Ep = %q, want OK", got)
+	}
+	if rec, _ := rpFileRecord(t, simTag(rpICCID2), f.ref); rec.Endpoint != rpPushE2 {
+		t.Fatalf("V4: RELAY-PAIR with a kept Ep paired with %q, want the kept Ep", rec.Endpoint)
+	}
+	if _, rs := rpVault(t, f); rs.Ep != rpPushE2 || rs.Push != rpBlob2 {
+		t.Fatal("V4: RELAY-PAIR changed the kept Ep or registration")
+	}
+}
+
+// V5: a blob that is not one registration, or a prior that is neither "-" nor a token, is ERR and writes nothing.
+func TestRelayVault_PushRefusals(t *testing.T) {
+	f := rpPhoneBWithRelay(t, "rv-push-refusals")
+	h0, _ := rpHead(t, f)
+	long := "nr1|" + rpTok1 + "|" + rpSec1 + "|https://relay.example.test/" + strings.Repeat("a", relayPushMax)
+	for i, req := range []string{
+		"RELAY-PUSH\nnr1|" + rpTok1 + "|" + rpSec1 + "|https://relay.example.test/a|b\n-\n",    // '|' in the endpoint
+		"RELAY-PUSH\nnr1|" + strings.Repeat("a", 65) + "|" + rpSec1 + "|" + rpPushE1 + "\n-\n", // a 65-char token
+		"RELAY-PUSH\nnr1|" + rpTok1 + "|" + strings.Repeat("s", 65) + "|" + rpPushE1 + "\n-\n", // a 65-char secret
+		"RELAY-PUSH\nnr1|" + rpTok1 + "|" + rpPushE1 + "\n-\n",                                 // a missing field
+		"RELAY-PUSH\nnr1|" + rpTok1 + "|" + rpSec1 + "|\n-\n",                                  // no endpoint
+		"RELAY-PUSH\nnr1||" + rpSec1 + "|" + rpPushE1 + "\n-\n",                                // an empty token
+		"RELAY-PUSH\nnr2|" + rpTok1 + "|" + rpSec1 + "|" + rpPushE1 + "\n-\n",                  // another version
+		"RELAY-PUSH\nnr1|" + rpTok1 + "|" + rpSec1 + "|http://relay.example.test/p\n-\n",       // not https
+		"RELAY-PUSH\nnr1|tok.1|" + rpSec1 + "|" + rpPushE1 + "\n-\n",                           // a '.' in a token
+		"RELAY-PUSH\n" + long + "\n-\n",                                                        // past relayPushMax
+		"RELAY-PUSH\n" + rpBlob1 + "\nbad prior\n",                                             // a prior that is no token
+		"RELAY-PUSH\n" + rpBlob1 + "\n\n",                                                      // an empty prior
+		"RELAY-PUSH\n" + rpBlob1 + "\n",                                                        // a cut request
+	} {
+		if got := strings.TrimSpace(rpCall(t, f, req)); got != "ERR" {
+			t.Errorf("V5: refusal %d = %q, want ERR", i, got)
+		}
+	}
+	if h1, _ := rpHead(t, f); h1 != h0 {
+		t.Fatal("V5: a refused RELAY-PUSH published a head")
+	}
+	if _, rs := rpVault(t, f); rs.Push != "" {
+		t.Fatal("V5: a refused RELAY-PUSH kept a registration")
+	}
+}
+
+// V6: RELAY-HERE across own / none / on - / on <blob> / off, never publishing.
+func TestRelayVault_Here(t *testing.T) {
+	fa := rpSetup(t, "rv-here-own")
+	if got := rpHere(t, fa); got != "OK own" {
+		t.Errorf("V6: RELAY-HERE on the own phone = %q, want OK own", got)
+	}
+	fn := rpSetup(t, "rv-here-none")
+	rpPhoneB(t, fn)
+	if got := rpHere(t, fn); got != "OK none" {
+		t.Errorf("V6: RELAY-HERE with no relay field = %q, want OK none", got)
+	}
+	f := rpPhoneBWithRelay(t, "rv-here")
+	h0, _ := rpHead(t, f)
+	if got := rpHere(t, f); got != "OK on -" {
+		t.Errorf("V6: RELAY-HERE with no registration kept = %q, want OK on -", got)
+	}
+	if h1, _ := rpHead(t, f); h1 != h0 {
+		t.Fatal("V6: RELAY-HERE published a head")
+	}
+	if got := rpPush(t, f, rpBlob1, "-"); got != "OK "+rpB64(rpBlob1) {
+		t.Fatalf("RELAY-PUSH = %q", got)
+	}
+	if got := rpHere(t, f); got != "OK on "+rpB64(rpBlob1) {
+		t.Errorf("V6: RELAY-HERE with a registration kept = %q, want OK on <base64 of it>", got)
+	}
+	if got := rpHereSet(t, f, "off"); got != "OK" {
+		t.Fatalf("RELAY-HERE-SET off = %q", got)
+	}
+	if got := rpHere(t, f); got != "OK off" {
+		t.Errorf("V6: RELAY-HERE on a phone set not to ring = %q, want OK off", got)
+	}
+}
+
+// V7: RELAY-HERE-SET off / on round-trips one publish each; a repeat is OK UNCHANGED and publishes nothing; two unit
+// ids give two tags; the own phone answers OK OWN, no relay field and a bad word ERR.
+func TestRelayVault_HereSet(t *testing.T) {
+	f := rpPhoneBWithRelay(t, "rv-hereset")
+	rpUnit(t, "rv-unit-one")
+	_, v0 := rpHead(t, f)
+	if got := rpHereSet(t, f, "off"); got != "OK" {
+		t.Fatalf("V7: RELAY-HERE-SET off = %q, want OK", got)
+	}
+	h1, v1 := rpHead(t, f)
+	if v1.Version != v0.Version+1 {
+		t.Fatalf("V7: RELAY-HERE-SET off did not publish once (version %d -> %d)", v0.Version, v1.Version)
+	}
+	_, rs := rpVault(t, f)
+	if len(rs.Here) != 1 || len(rs.Here[0]) != 32 || rs.Here[0] != relayHereTag(rs, "rv-unit-one") {
+		t.Fatalf("V7: RELAY-HERE-SET off kept %d tag(s), want this phone's one", len(rs.Here))
+	}
+	if got := rpHereSet(t, f, "off"); got != "OK UNCHANGED" {
+		t.Errorf("V7: RELAY-HERE-SET off again = %q, want OK UNCHANGED", got)
+	}
+	if h2, _ := rpHead(t, f); h2 != h1 {
+		t.Fatal("V7: an unchanged RELAY-HERE-SET published a head")
+	}
+	// Another phone (another unit id): it is still on, and its own off adds a second tag.
+	rpUnit(t, "rv-unit-two")
+	if got := rpHere(t, f); got != "OK on -" {
+		t.Errorf("V7: RELAY-HERE on another phone = %q, want OK on -: the tag ignores the unit id", got)
+	}
+	if got := rpHereSet(t, f, "off"); got != "OK" {
+		t.Fatalf("V7: RELAY-HERE-SET off on another phone = %q, want OK", got)
+	}
+	if _, rs = rpVault(t, f); len(rs.Here) != 2 || rs.Here[0] >= rs.Here[1] {
+		t.Fatalf("V7: two phones set not to ring keep %d tag(s), want 2, sorted", len(rs.Here))
+	}
+	if got := rpHereSet(t, f, "on"); got != "OK" {
+		t.Fatalf("V7: RELAY-HERE-SET on = %q, want OK", got)
+	}
+	if _, rs = rpVault(t, f); len(rs.Here) != 1 || rs.Here[0] != relayHereTag(rs, "rv-unit-one") {
+		t.Fatal("V7: RELAY-HERE-SET on did not remove only this phone's tag")
+	}
+	if got := rpHereSet(t, f, "on"); got != "OK UNCHANGED" {
+		t.Errorf("V7: RELAY-HERE-SET on again = %q, want OK UNCHANGED", got)
+	}
+	rpUnit(t, "rv-unit-one")
+	if got := rpHereSet(t, f, "on"); got != "OK" {
+		t.Fatalf("V7: RELAY-HERE-SET on for the first phone = %q, want OK", got)
+	}
+	if _, rs = rpVault(t, f); len(rs.Here) != 0 {
+		t.Fatal("V7: the last tag was not removed")
+	}
+	for _, w := range []string{"", "ON", "maybe"} {
+		if got := rpHereSet(t, f, w); got != "ERR" {
+			t.Errorf("V7: RELAY-HERE-SET %q = %q, want ERR", w, got)
+		}
+	}
+	if got := strings.TrimSpace(rpCall(t, f, "RELAY-HERE-SET\noff")); got != "ERR" {
+		t.Errorf("V7: a cut RELAY-HERE-SET = %q, want ERR", got)
+	}
+	fa := rpSetup(t, "rv-hereset-own")
+	if got := rpPair(t, fa, rpICCID1); got != "OK" {
+		t.Fatalf("RELAY-PAIR = %q", got)
+	}
+	h0, _ := rpHead(t, fa)
+	if got := rpHereSet(t, fa, "off"); got != "OK OWN" {
+		t.Errorf("V7: RELAY-HERE-SET on the own phone = %q, want OK OWN", got)
+	}
+	if h, _ := rpHead(t, fa); h != h0 {
+		t.Error("V7: RELAY-HERE-SET on the own phone published a head")
+	}
+	fn := rpSetup(t, "rv-hereset-none")
+	rpPhoneB(t, fn)
+	if got := rpHereSet(t, fn, "off"); got != "ERR" {
+		t.Errorf("V7: RELAY-HERE-SET with no relay field = %q, want ERR", got)
+	}
+	if _, v := rpHead(t, fn); v.Relay != "" {
+		t.Error("V7: RELAY-HERE-SET with no relay field minted one")
+	}
+}
+
+// V8: with the flag off all three answer ERR-OFF, before the session check, and write nothing.
+func TestRelayVault_FlagOff(t *testing.T) {
+	f := rpPhoneBWithRelay(t, "rv-flagoff")
+	h0, _ := rpHead(t, f)
+	t.Setenv("NOWHERE_CALL_RELAY", "0")
+	for pass := 0; pass < 2; pass++ {
+		if got := rpPush(t, f, rpBlob1, "-"); got != "ERR-OFF" {
+			t.Errorf("V8: RELAY-PUSH with the flag off (pass %d) = %q, want ERR-OFF", pass, got)
+		}
+		if got := rpHere(t, f); got != "ERR-OFF" {
+			t.Errorf("V8: RELAY-HERE with the flag off (pass %d) = %q, want ERR-OFF", pass, got)
+		}
+		if got := rpHereSet(t, f, "off"); got != "ERR-OFF" {
+			t.Errorf("V8: RELAY-HERE-SET with the flag off (pass %d) = %q, want ERR-OFF", pass, got)
+		}
+		os.Remove(filepath.Join(f.dest, roamSessionFile)) // pass 1: no session, still ERR-OFF
+	}
+	if h1, _ := rpHead(t, f); h1 != h0 {
+		t.Fatal("V8: a verb with the flag off published a head")
+	}
+	// The session refusals with the flag on.
+	t.Setenv("NOWHERE_CALL_RELAY", "1")
+	for _, req := range []string{"RELAY-PUSH\n" + rpBlob1 + "\n-\n", "RELAY-HERE\n", "RELAY-HERE-SET\noff\n"} {
+		if got := strings.TrimSpace(rpCall(t, f, req)); got != "ERR-NOSESSION" {
+			t.Errorf("V8: %q with no session = %q, want ERR-NOSESSION", req, got)
+		}
+	}
+	if err := markRoamSession(f.dest, f.name, f.pass, "10", ""); err != nil {
+		t.Fatal(err)
+	}
+	sessionPeerUID = func(net.Conn) int { return 11*100000 + 10123 }
+	for _, req := range []string{"RELAY-PUSH\n" + rpBlob1 + "\n-\n", "RELAY-HERE\n", "RELAY-HERE-SET\noff\n"} {
+		if got := strings.TrimSpace(rpCall(t, f, req)); got != "DENIED" {
+			t.Errorf("V8: %q from another user = %q, want DENIED", req, got)
+		}
+	}
+	sessionPeerUID = func(net.Conn) int { return 10*100000 + 10123 }
+	markLocalSession(f.dest)
+	for _, req := range []string{"RELAY-PUSH\n" + rpBlob1 + "\n-\n", "RELAY-HERE\n", "RELAY-HERE-SET\noff\n"} {
+		if got := strings.TrimSpace(rpCall(t, f, req)); got != "ERR-NOTSTORED" {
+			t.Errorf("V8: %q in a local session = %q, want ERR-NOTSTORED", req, got)
+		}
+	}
+}
+
+// V9: no log line holds a blob, a token, a stream secret, an endpoint, the base64 of any of them, or a Here tag.
+func TestRelayVault_Logs(t *testing.T) {
+	f := rpPhoneBWithRelay(t, "rv-logs")
+	rpUnit(t, "rv-unit-logs")
+	out := captureStderr(t, func() {
+		rpPush(t, f, rpBlob1, "-")
+		rpPush(t, f, rpBlob2, "-")
+		rpPush(t, f, rpBlob2, rpTok1)
+		rpPush(t, f, "nr1|"+rpTok1+"|"+rpSec1+"|https://relay.example.test/a|b", "-")
+		rpHere(t, f)
+		rpHereSet(t, f, "off")
+		rpHere(t, f)
+		rpHereSet(t, f, "on")
+	})
+	if !strings.Contains(out, "relay-push") || !strings.Contains(out, "relay-here") {
+		t.Fatalf("test bug: no log captured: %q", out)
+	}
+	_, rs := rpVault(t, f)
+	tag := relayHereTag(rs, "rv-unit-logs")
+	for _, s := range []string{f.name, f.ref, rpBlob1, rpBlob2, rpTok1, rpTok2, rpSec1, rpSec2, rpPushE1, rpPushE2,
+		"relay.example.test", rpB64(rpBlob1), rpB64(rpBlob2), tag, "rv-unit-logs"} {
+		if strings.Contains(out, s) {
+			t.Errorf("V9: a log line holds %q:\n%s", s, out)
+		}
 	}
 }

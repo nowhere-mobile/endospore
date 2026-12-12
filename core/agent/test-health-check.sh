@@ -4,6 +4,8 @@
 # `dumpsys activity oom`, the agent reduces it to one line, and rule play-push-frozen fires when Play services' persistent
 # process has been cached 15 minutes or more with no GmsCompat binding. GET-HEALTH serves the last results to the gate and
 # a session's issue report carries them as health_* keys.
+# NWP-20261227-09 adds rule save-failing (health_save.go, health_save_test.go; it reads main.go and health_fix.go): FIRING
+# when the last 3 periodic saves failed or were refused, or no save completed for more than twice the save interval.
 #
 # Runs health_check_test.go, then the `healthprobe)` arm of nowhere_roamd.sh, extracted by anchor, under every shell found
 # (bash sh dash mksh). --mutate breaks each guard in turn; each mutant must be CONVICTED. A Go mutant needs a real
@@ -137,6 +139,27 @@ mut "G8 GET-HEALTH's caller check is removed" health_check.go \
 mut "G9 the report does not merge the results" report_issue.go '\n\tmergeHealth\(rep\.Status, uid, deviceScope\)[^\n]*' ''
 mut "G10 the clock keeps its monotonic reading" health_check.go \
   'var healthNow = func\(\) time\.Time \{ return time\.Now\(\)\.Round\(0\) \}' 'var healthNow = func() time.Time { return time.Now() }'
+# NWP-20261227-09: rule save-failing (health_save.go, health_save_test.go). G14 and G18 delete a call in main.go and
+# are convicted by TestHealthSaveWiredInMain; G19 adds save-failing to health_fix.go's healthFixes.
+mut "G11 the streak needs 4" health_save.go 'const healthSaveFailStreak = 3' 'const healthSaveFailStreak = 4'
+mut "G12 the quiet time needs 3*interval" health_save.go 'case quiet > 2\*in\.interval && ' 'case quiet > 3*in.interval && '
+mut "G13 a landed save keeps the streak" health_save.go \
+  '(func saveHealthLanded\(now time\.Time\) \{\n\tsaveHealth\.Lock\(\)\n\tdefer saveHealth\.Unlock\(\)\n)\tsaveHealth\.failStreak = 0\n' '\1'
+mut "G14 the no-change skip does not settle" main.go \
+  '\n\t\t\tsaveHealthSettled\(healthNow\(\)\) // NWP-20261227-09: an unchanged session is not a failed save' ''
+mut "G15 the save mode is ignored" health_save.go 'case in\.local \|\| in\.modeDefers:' 'case in.local:'
+mut "G16 a Back up now in flight updates checkedAt" health_save.go \
+  'if in\.manualInFlight \{\n\t\treturn\n\t\}' 'if in.manualInFlight {\n\t\tr.checkedAt = now\n\t\treturn\n\t}'
+mut "G17 SKIP-SUPERSEDED counts in the streak" health_save.go ', v == "SKIP-SUPERSEDED":' ':'
+mut "G18 handleBackup's accept arm records no Fix" main.go \
+  '\tsaveHealthFixIfFiring\(uid\) // NWP-20261227-09: an accepted Back up now is save-failing.s Fix\n' ''
+mut "G19 healthFixes gains save-failing" health_fix.go \
+  'map\[string\]string\{"play-push-frozen": "playrestart"\}' 'map[string]string{"play-push-frozen": "playrestart", "save-failing": "playrestart"}'
+mut "G20 seal-in-flight settles" health_save.go '\t"login":       true,\n' '\t"login":       true,\n\t"seal-in-flight": true,\n'
+mut "G21 the two-cycle guard is dropped" health_save.go 'case quiet > 2\*in\.interval && in\.cycles >= 2:' 'case quiet > 2*in.interval:'
+mut "G22 the Fix is recorded whatever the verdict" health_save.go '\tif !firing \{\n\t\treturn false\n' '\tif false && !firing {\n\t\treturn false\n'
+mut "G23 a zero settledAt is not seeded" health_save.go \
+  '\tif saveHealth\.settledAt\.IsZero\(\) \{\n\t\tsaveHealth\.settledAt = now\.Round\(0\)\n\t\}\n' ''
 
 echo; echo "== shell mutants (each MUST be convicted under each shell) =="
 # smut <label> <sed script>: a mutant of a copy of roamd must fail an assertion under every shell.

@@ -140,7 +140,9 @@ S3_SECRET_KEY=__PROVISION_ME__
 # Unset, empty or 0 = off: nothing runs and nothing is written. measure = the bases and per-app verdicts are written on
 # the state tmpfs and COUNTS are logged (the changed-on-both rate, and the sign-in summary's recbase size line), and
 # nothing a seal publishes changes. 1 = the first-wins carry (slice 8's decision, with NOWHERE_SEQ_GUARD). Any other
-# value is off. The beta ring sets measure (NWP-20261125-29).
+# value is off. The beta ring sets measure (NWP-20261125-29). NOWHERE_CONVERGE=1 arms the stale-base guard for the
+# vault, #de, #keys and #apps whatever NOWHERE_SEQ_GUARD says (NWP-20261228-03): a push the round cannot fold is
+# refused, never published over another phone's head. measure and off arm nothing.
 #NOWHERE_CONVERGE=0
 
 # NOTE: there is intentionally no NOWHERE_PROFILE / NOWHERE_PASS here. Identity is the blind-login
@@ -168,4 +170,8 @@ S3_SECRET_KEY=__PROVISION_ME__
 #
 # Turn it on to MEASURE on a real pair of handsets: watch for STALE BASE in roam.log and see how often
 # it fires in ordinary use before deciding.
+#
+# NOWHERE_CONVERGE=1 arms the guard for the vault, #de, #keys and #apps whatever NOWHERE_SEQ_GUARD says
+# (NWP-20261228-03); this flag alone still decides it for #media, #sys and every other scope, and
+# under NOWHERE_CONVERGE=measure or off.
 #NOWHERE_SEQ_GUARD=0

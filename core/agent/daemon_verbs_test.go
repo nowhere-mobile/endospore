@@ -510,6 +510,13 @@ var opaqueAllowed = map[string][]string{
 	// The hand-off's thread keeps the relay app's endpoint in the vault first: RelayCalls.endpointFrame builds
 	// "RELAY-ENDPOINT\n<endpoint>\n" (NWP-20261224-11).
 	"RelayHandoffReceiver.java#repairLater": {"RELAY-ENDPOINT"},
+	// Phone B's answer, outcome and hang-up for the relay app: RelayCalls.acceptFrame, outcomeFrame and hangupFrame
+	// build "RELAY-ACCEPT\n<call>\n", "RELAY-OUTCOME\nb\n<call>\n" and "RELAY-HANGUP\n<call>\n" (NWP-20261227-15).
+	"RelayHandoffReceiver.java#accept":  {"RELAY-ACCEPT"},
+	"RelayHandoffReceiver.java#outcome": {"RELAY-OUTCOME"},
+	"RelayHandoffReceiver.java#hangup":  {"RELAY-HANGUP"},
+	// The hand-off's RELAY_PUSH: RelayCalls.pushFrame builds "RELAY-PUSH\n<blob>\n<prior>\n" (NWP-20261227-11).
+	"RelayHandoffReceiver.java#push": {"RELAY-PUSH"},
 	// The user-switch watcher's receiver: SigninHomeClock.onSwitched builds "SIGNIN-HOME\n<uid>\n..." (NWP-20261211-16).
 	"ChooserActivity.java#onReceive": {"SIGNIN-HOME"},
 	// The gate's NFC tap: buildGateNfcVerb() returns FIDO2-NFC-RESUME when resuming a session, else FIDO2-NFC-ASSERT.
@@ -527,6 +534,12 @@ var opaqueAllowed = map[string][]string{
 	// Settings > Calls: each SIM's switch sends RelayCalls.pairFrame, "RELAY-PAIR\n<iccid>\n<endpoint>\n", when turned
 	// on (NWP-20261220-18) and "RELAY-OFF\n<iccid>\n" when turned off (NWP-20261217-11).
 	"ProfileActivity.java#relayCallsRow": {"RELAY-PAIR", "RELAY-OFF"},
+	// Settings > Calls' "Don't ring here" switch sends RelayCalls.hereSetFrame, "RELAY-HERE-SET\n<on|off>\n"
+	// (NWP-20261228-11).
+	"ProfileActivity.java#relayHereRow": {"RELAY-HERE-SET"},
+	// Settings > Passphrase, key and PIN > Portable app keys: the switch sends PortableKeys.setFrame(on),
+	// "PORTABLE-KEYS-SET\n<on|off>\n" (NWP-20261228-18); PORTABLE-KEYS-STATUS is a literal there.
+	"ProfileActivity.java#showPortableKeys": {"PORTABLE-KEYS-SET"},
 	// The Add credit screen's Redeem: PlanChoice.claimRequest builds "CLAIM\n<code>\n" when convert-or-keep was not
 	// asked, else "CLAIM2\n<code>\n<keep|convert>\n" (NWP-20261031-11).
 	"ProfileActivity.java#addCreditsScreen": {"CLAIM", "CLAIM2"},
@@ -697,7 +710,9 @@ func verbIn(l []string, s string) bool {
 // SHa of harvest 76 (NOWHERE-2098) adds both arms.
 // GET-REC-PLAN, REC-PLAN-DONE: sent by NWP-20261225-05's RecCallApply (the call-log merge plan at sign-in);
 // CV3Wb of harvest 83 (NOWHERE-2235) adds both arms.
-var chooserVerbsAwaitingArm = map[string]bool{"CLAIM-NOTICE-SHOWN": true, "GET-CLAIM-NOTICE": true, "GET-HEALTH": true, "GET-LASTSAVE": true, "GET-REC-PLAN": true, "GET-SWEEP-HOLD": true, "MEDIA-RESTART": true, "REC-PLAN-DONE": true, "SET-SWEEP-HOLD": true}
+// GET-REC-TEXT-PLAN, REC-TEXT-PLAN-DONE: sent by NWP-20261228-07's RecSmsApply (the SMS merge plan at sign-in);
+// CVTa of harvest 86 (NOWHERE-2304) adds both arms.
+var chooserVerbsAwaitingArm = map[string]bool{"CLAIM-NOTICE-SHOWN": true, "GET-CLAIM-NOTICE": true, "GET-HEALTH": true, "GET-LASTSAVE": true, "GET-REC-PLAN": true, "GET-REC-TEXT-PLAN": true, "GET-SWEEP-HOLD": true, "MEDIA-RESTART": true, "REC-PLAN-DONE": true, "REC-TEXT-PLAN-DONE": true, "SET-SWEEP-HOLD": true}
 
 // senderFiles are the chooser files that touch the daemon socket. A file that starts to and is not here fails.
 var senderFiles = map[string]bool{
@@ -712,6 +727,8 @@ var senderFiles = map[string]bool{
 	"UnarchiveService.java": true, "WifiMirror.java": true,
 	"DiscardNoticeActivity.java": true, "DiscardNowReceiver.java": true, "DiscardNowRelay.java": true,
 	"RecCallApply.java": true, "RecCallPlan.java": true, // NWP-20261225-05: the call-log merge plan (RecCallPlan only names DaemonSocket in a comment)
+	"RecSmsApply.java": true, "RecSmsPlan.java": true, // NWP-20261228-07: the SMS merge plan (RecSmsPlan only names DaemonSocket in a comment)
+	"RecMintApply.java": true, // NWP-20261228-09: GET-REC-MINT, the contact and event mint gate
 }
 
 func TestDaemonVerbs(t *testing.T) {

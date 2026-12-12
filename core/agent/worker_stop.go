@@ -33,8 +33,14 @@ var workerStopSamples = 20
 // to its stop (workerDeadlineFor): the poll gives up at drmParkPushGiveUp whatever the progress, and the stop ends by
 // drmParkPushDeadline. A stop is safe there: the push publishes its head last, so a killed push keeps
 // the previous head, and the park is never removed by this op, so it still serves the resume.
+//
+// NWP-20261227-07 (docs/keystore-dump-at-lock.md §3-§4): and "kspark", the cold lock's push of the app keys, sent at
+// the same place under the same rules, with its own pair (ksParkGiveUp, ksParkDeadline). A stop is safe there too: the
+// push publishes its head last, so a killed push keeps the previous #keys head, and roamd's cleanup is the only owner
+// of the keystore dump. A stopped instance can leave the uid's dump on /data (/data/misc/keystore) until roamd's boot
+// sweep or the next reap removes it.
 func stopOnGiveUp(op string) bool {
-	return op == "odrestore" || op == "drmparkpush"
+	return op == "odrestore" || op == "drmparkpush" || op == "kspark"
 }
 
 // drmparkpush's total deadline (R2: 10 s in all, from the request to the stop of its instance). It is WALL time, read
@@ -51,6 +57,17 @@ func stopOnGiveUp(op string) bool {
 var drmParkPushGiveUp = 8500 * time.Millisecond
 var drmParkPushDeadline = 9500 * time.Millisecond
 
+// kspark's total deadline (NWP-20261227-07, docs/keystore-dump-at-lock.md §3 "Bound"), read and enforced exactly as
+// drmparkpush's above. roamd's kspark waits up to 3 s for keystore2's dump, then runs one push under `timeout -k 1 7`,
+// so a running op normally answers inside 11 s.
+//   - ksParkGiveUp: the poll gives up this long after the entry, whatever the progress.
+//   - ksParkDeadline: the stop and its samples end by this time after the entry.
+//
+// The gate is already in front when the teardown sends kspark, so this pair lengthens only the time before the lock's
+// last steps, not anything the user waits on. Variables only so coldlock_keys_test.go can run it at a small scale.
+var ksParkGiveUp = 12500 * time.Millisecond
+var ksParkDeadline = 13500 * time.Millisecond
+
 // workerNow is the wall clock of a total deadline. A variable so a test can run the deadline on a virtual clock.
 var workerNow = time.Now
 
@@ -63,10 +80,14 @@ func (d workerDeadline) set() bool { return !d.endAt.IsZero() }
 // passed reports whether the poll's give-up time has come.
 func (d workerDeadline) passed() bool { return d.set() && !workerNow().Before(d.giveUpAt) }
 
-// workerDeadlineFor is op's deadline for a run that starts at start; only drmparkpush has one.
+// workerDeadlineFor is op's deadline for a run that starts at start; only the cold lock's two pushes have one:
+// drmparkpush (drmParkPushGiveUp, drmParkPushDeadline) and kspark (ksParkGiveUp, ksParkDeadline, NWP-20261227-07).
 func workerDeadlineFor(op string, start time.Time) workerDeadline {
-	if op == "drmparkpush" {
+	switch op {
+	case "drmparkpush":
 		return workerDeadline{giveUpAt: start.Add(drmParkPushGiveUp), endAt: start.Add(drmParkPushDeadline)}
+	case "kspark":
+		return workerDeadline{giveUpAt: start.Add(ksParkGiveUp), endAt: start.Add(ksParkDeadline)}
 	}
 	return workerDeadline{}
 }
@@ -179,14 +200,14 @@ func lostStartBy(dl workerDeadline, lane workerLane, op, req, res string) int {
 	return 1
 }
 
-// scrubGivenUpRequest removes what a given-up drmparkpush may have left in dest with a credential in it (R1: no
-// plaintext credential outlives the call): its request, when no instance read it, and the RW lane's staged pass
-// files (roamd's pw, prefix ".pw.roamd."; drm_push removes them itself on every return, but a stopped instance never
-// returns). The caller holds the RW slot, so no other RW request or staged file can be in flight; the RO and Cred
-// lanes stage under their own prefixes (".pw.roamdro.", ".pw.roamdcred."), which this pattern does not match.
-// Every other op: nothing.
+// scrubGivenUpRequest removes what a given-up drmparkpush or kspark (NWP-20261227-07) may have left in dest with a
+// credential in it (R1: no plaintext credential outlives the call): its request, when no instance read it, and the RW
+// lane's staged pass files (roamd's pw, prefix ".pw.roamd."; roamd's push removes them itself on every return, but a
+// stopped instance never returns). The caller holds the RW slot, so no other RW request or staged file can be in
+// flight; the RO and Cred lanes stage under their own prefixes (".pw.roamdro.", ".pw.roamdcred."), which this pattern
+// does not match. Every other op: nothing.
 func scrubGivenUpRequest(dest string, lane workerLane, op string) {
-	if op != "drmparkpush" || lane.svc != laneRW.svc {
+	if (op != "drmparkpush" && op != "kspark") || lane.svc != laneRW.svc {
 		return
 	}
 	os.Remove(filepath.Join(dest, lane.req))

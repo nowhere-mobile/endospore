@@ -2185,9 +2185,14 @@ def source_argv(push):
     return ["bash", os.path.join(repo(), "ci/publish-source.sh"), "endospore"] + (["--push"] if push else [])
 
 
-def images_argv(version, bn, push):
-    return ["bash", os.path.join(repo(), "ci/publish-images.sh"), "endospore", version,
-            releases_dir(bn)] + (["--push"] if push else [])
+def images_argv(version, bn, push, r2=False, root=None):
+    """ci/publish-images.sh's argv: the dry run (neither flag), --push (step 10) or --r2 (the R2 half only, before the
+    installers, NWP-20261227-20). Never both. root is the tree the script is read from: the checkout by default (step
+    10 runs the checkout's scripts), the release commit's worktree for the R2 upload."""
+    if push and r2:
+        raise ValueError("push and r2 are two modes")
+    return ["bash", os.path.join(root or repo(), "ci/publish-images.sh"), "endospore", version,
+            releases_dir(bn)] + (["--push"] if push else ["--r2"] if r2 else [])
 
 
 PUB_DOCS_RE = re.compile(r"\[publish\] docs: published [0-9]+, held back [0-9]+, unclassified ([0-9]+); links OK")
@@ -2515,6 +2520,222 @@ def pub_section(rec, private):
     if private and dry_ok(rec, dry, version, rec["commit"], dry.get("snapshot") or None) is None:
         b.append("<p><label>%s <input type=password autocomplete=off id=gt></label> "
                  "<button onclick=\"pubpush()\">%s</button></p>" % (e(PUB_WORDS["field"]), e(PUB_WORDS["push"])))
+    return "".join(b)
+
+
+# ---- the images to R2, before the installers (§9.2 step 7b, NWP-20261227-20) -----------------------------------------
+#
+# A dl manifest's installer points at dl.nowhere.mobile, and publish-installer.sh refuses it until the webfactory is on
+# R2 ("... answered 404, not 200 -- upload it first"). Step 10's push uploads to R2 too, but it comes after the
+# installers and the public checks. So this step runs the release commit's ci/publish-images.sh --r2 (the R2 half only,
+# no GitHub token, never an overwrite), after the same images dry run step 10 parses, and records results/<BN>/r2.json;
+# installer_check opens a dl installer only once that record holds the device's webfactory key.
+
+ACTIVE_R2 = None                # the release an R2 upload session runs for; written only under CHILD_LOCK
+
+R2_WORDS = {
+    "heading": "Upload the images to R2",
+    "button": "Upload the images to R2",
+    "retry": "Retry the upload",
+    "running": "The Desk is uploading the images to R2. This page reloads every 10 seconds.",
+    "not yet": "The images are not on R2 yet. Upload the images to R2 first.",
+    "sig": "Place every device's .sig before you upload the images to R2.",
+    "dry not clean": "The images dry run did not pass:",
+    "result uploaded": "The images are on R2.",
+    "result refused": "The Desk refused the upload. Nothing was uploaded.",
+    "result failed": "The upload failed. Read Details.",
+    "result error": "The run ended without a result. Ask the maintainer.",
+}
+
+# ci/publish-images.sh's documented output lines (its header). A `[images] ` line that is none of these is a refusal.
+R2_DONE_RE = re.compile(r"\[images\] r2 (verified|already in R2) (\S+) (\S+)")
+IMG_PROGRESS_RES = (
+    IMG_ASSET_RE, IMG_ROUTE_RE, IMG_SHA_RE, IMG_MANIFEST_RE, R2_DONE_RE,
+    re.compile(r"\[images\] curl \S+ signer python"),
+    re.compile(r"\[images\] readiness \S+ (ready|blocked|unverified)(: .*)?"),
+    re.compile(r"\[images\] dry run: [0-9]+ assets for endospore \S+ build [0-9]{10}; nothing sent"),
+    re.compile(r"\[images\] r2 uploading \S+ \S+"),
+    re.compile(r"\[images\] r2 published endospore \S+ build [0-9]{10}: [0-9]+ objects"),
+    re.compile(r"\[images\] created the draft release v\S+"),
+    re.compile(r"\[images\] wrote the R2 links into the text of the draft v\S+"),
+    re.compile(r"\[images\] uploading \S+ \([0-9]+ bytes\)"),
+    re.compile(r"\[images\] \S+ is already there"),
+    re.compile(r"\[images\] (published|already published) endospore \S+ build [0-9]{10}: [0-9]+ assets (to|at) \S+"),
+)
+
+
+def r2_path(bn):
+    return sub("results", bn, "r2.json")
+
+
+def r2_out_path(bn):
+    return sub("results", bn, "r2.out")
+
+
+def load_r2(bn):
+    """results/<BN>/r2.json, or {}. A "running" record with no live session for it reads as "error"."""
+    r = read_json(os.path.join(state_dir(), "results", bn, "r2.json"))
+    if not isinstance(r, dict):
+        return {}
+    if r.get("result") == "running" and ACTIVE_R2 != bn:
+        r["result"] = "error"
+    return r
+
+
+def save_r2(bn, st):
+    write_atomic(r2_path(bn), (json.dumps(st, indent=1) + "\n").encode("utf-8"))
+
+
+def r2_sigs_placed(rec):
+    devs = release_devices(rec)
+    return bool(devs) and all(sig_placed(rec["bn"], d) for d in devs)
+
+
+def r2_keys(rec, version):
+    """-> {zip name: R2 key} of every device's factory and webfactory zip: the objects ci/publish-images.sh --r2 owns."""
+    bn = rec["bn"]
+    return {"%s-%s-%s.zip" % (d, k, bn): "endospore/%s/%s/%s-%s-%s.zip" % (d, version, d, k, bn)
+            for d in release_devices(rec) for k in ("factory", "webfactory")}
+
+
+def r2_uploaded(bn, version, dev):
+    """installer_check's R2 gate for a dl manifest: an "uploaded" record of this build and version that holds the
+    device's webfactory key."""
+    r = load_r2(bn)
+    key = "endospore/%s/%s/%s-webfactory-%s.zip" % (dev, version, dev, bn)
+    return (r.get("result") == "uploaded" and r.get("bn") == bn and r.get("version") == version
+            and isinstance(r.get("objects"), list) and key in r["objects"])
+
+
+def parse_r2(rc, text, rec, version):
+    """ci/publish-images.sh --r2's report. "uploaded" only on rc 0, exactly one `r2 verified` or `r2 already in R2` line
+    for every expected zip at its own key, nothing else, and the `r2 published` line for this version and build.
+    -> {result, objects, line, refusal, rc}."""
+    bn = rec["bn"]
+    want = r2_keys(rec, version)
+    lines = text.splitlines()
+    got, problems = {}, []
+    for l in lines:
+        m = R2_DONE_RE.fullmatch(l)
+        if not m:
+            continue
+        name, key = m.group(2), m.group(3)
+        if want.get(name) != key:
+            problems.append("%s at %s is not one of this release's objects" % (name, key))
+        elif name in got:
+            problems.append("%s is reported twice" % name)
+        got[name] = key
+    missing = [n for n in sorted(want) if n not in got]
+    problems += ["no r2 verified line for " + n for n in missing]
+    summary = "[images] r2 published endospore %s build %s: %d objects" % (version, bn, len(want))
+    if summary not in lines:
+        problems.append("no line: " + summary)
+    res = {"rc": rc, "line": summary if summary in lines else ""}
+    if rc == 0 and not problems:
+        res.update(result="uploaded", objects=[want[n] for n in sorted(want)])
+        return res
+    refusals = [l for l in lines if l.startswith("[images] ") and not any(r.fullmatch(l) for r in IMG_PROGRESS_RES)]
+    res.update(result="failed", objects=[],
+               refusal=(refusals + [""])[0] or ("exit code %d" % rc if rc else problems[0]))
+    return res
+
+
+def r2_session(login, rec, st):
+    """The thread of one R2 upload. It holds CHILD_LOCK, taken by begin_r2, and releases it LAST, after the worktree is
+    removed and the record written. The upload runs only after a clean images dry run of the same worktree."""
+    global ACTIVE_R2
+    bn = rec["bn"]
+    wt, out = None, []
+    try:
+        if not SOURCE_COMMIT_RE.fullmatch(rec.get("commit") or ""):
+            raise Refused(PUB_WORDS["commit"])
+        if not r2_sigs_placed(rec):
+            raise Refused(R2_WORDS["sig"])
+        version, commit, _ = pub_identity(rec)
+        st.update({"version": version, "commit": commit, "devices": release_devices(rec)})
+        wt = worktree_path(bn)
+        make_worktree(wt, commit)
+        check_marker(wt, version)
+        rc, text = run_pub(images_argv(version, bn, False, root=wt), wt, pub_env())
+        out.append(text)
+        dry = parse_images_dry(rc, text, rec, version)
+        st["dry"] = {"clean": dry["clean"], "rc": rc}
+        if not dry["clean"]:
+            raise Refused("%s %s" % (R2_WORDS["dry not clean"], dry["refusal"]))
+        rc, text = run_pub(images_argv(version, bn, False, r2=True, root=wt), wt, pub_env())
+        out.append(text)
+        st.update(parse_r2(rc, text, rec, version))
+    except Refused as r:
+        st["result"], st["refusal"] = "refused", r.reason
+        if r.detail and r.detail not in out:
+            out.append(r.detail)
+    except Exception:  # noqa: BLE001 -- recorded as one fixed result; no exception text is kept
+        st["result"] = "error"
+    finally:
+        try:
+            dropped = drop_worktree(wt)
+            if not dropped:
+                st["result"], st["refusal"] = "refused", PUB_WORDS["cleanup"]
+                st["objects"] = []
+            write_atomic(r2_out_path(bn), "\n".join(out).encode("utf-8"))
+            st["ended_utc"] = utc_now()
+            save_r2(bn, st)
+            log_action(login, "r2-upload", bn, "-", st["result"])
+        finally:
+            ACTIVE_R2 = None
+            CHILD_LOCK.release()
+
+
+def begin_r2(login, rec):
+    """POST /api/release/<BN>/r2, no body. -> (status, reply). Every .sig placed, then CHILD_LOCK without waiting,
+    then the session thread, which checks everything again under the lock."""
+    global ACTIVE_R2
+    bn = rec["bn"]
+    if not r2_sigs_placed(rec):
+        log_action(login, "r2-upload", bn, "-", "refused")
+        return 409, {"error": R2_WORDS["sig"]}
+    if not CHILD_LOCK.acquire(blocking=False):
+        log_action(login, "r2-upload", bn, "-", "busy")
+        return 409, {"error": "busy"}
+    try:
+        ACTIVE_R2 = bn
+        st = {"result": "running", "login": login, "bn": bn, "started_utc": utc_now(), "ended_utc": None}
+        save_r2(bn, st)
+        threading.Thread(target=r2_session, args=(login, rec, st), daemon=True).start()
+    except BaseException:
+        ACTIVE_R2 = None
+        CHILD_LOCK.release()
+        raise
+    return 202, {"result": "started"}
+
+
+def r2_section(rec):
+    """§9.2 step 7b, before the installers: the last upload's result, its objects, and its button. It starts no
+    child."""
+    bn = rec["bn"]
+    e = html.escape
+    b = ["<h2>%s</h2>" % e(R2_WORDS["heading"])]
+    st = load_r2(bn)
+    res = st.get("result")
+    if ACTIVE_R2 == bn:
+        b.append("<p>%s</p>" % e(R2_WORDS["running"]))
+    elif st:
+        times = "started %s, ended %s, took %s" % (st.get("started_utc") or "-", st.get("ended_utc") or "-",
+                                                   took(st.get("started_utc"), st.get("ended_utc")) or "-")
+        b.append("<p><b class=%s>%s</b> <span class=small>%s</span></p>" % (
+            "ok" if res == "uploaded" else "fail", e(R2_WORDS.get("result " + str(res), str(res))), e(times)))
+        if st.get("refusal"):
+            b.append("<p class=fail>%s</p>" % e(str(st["refusal"])))
+        if res == "uploaded":
+            b.append("<ul>%s</ul>" % "".join("<li class=small>%s</li>" % e(str(k)) for k in st.get("objects") or []))
+    if os.path.exists(os.path.join(state_dir(), "results", bn, "r2.out")):
+        b.append("<p><a href=\"/release/%s/details/r2\">Details</a></p>" % bn)
+    if res not in ("uploaded", "running"):
+        if not r2_sigs_placed(rec):
+            b.append("<p class=small>%s</p>" % e(R2_WORDS["sig"]))
+        else:
+            label = R2_WORDS["retry"] if res in ("refused", "failed", "error") else R2_WORDS["button"]
+            b.append("<p><button onclick=\"run('/api/release/%s/r2')\">%s</button></p>" % (bn, e(label)))
     return "".join(b)
 
 
@@ -3332,7 +3553,8 @@ def save_installer(bn, dev, st):
 
 def installer_check(rec, dev, locked=False, quick=False):
     """The checks of §9.4 checks 4 and 5 before an installer leaves the Desk. -> (version, manifest bytes, .sig bytes,
-    zip path or None for a dl release). Raises Refused. `locked`: the caller holds CHILD_LOCK (canary_pass then runs
+    zip path or None for a dl release). Raises Refused. A dl release also waits for its webfactory on R2 (r2_uploaded,
+    NWP-20261227-20); a storefront release does not. `locked`: the caller holds CHILD_LOCK (canary_pass then runs
     its git lookup without taking it). `quick`: the page's view, which compares the zip's size and skips its sha256;
     every POST runs the full check."""
     bn = rec["bn"]
@@ -3378,6 +3600,8 @@ def installer_check(rec, dev, locked=False, quick=False):
             check_webfactory(bn, dev, size, sha)
     except (Refused, OSError):
         raise Refused(INSTALLER_WORDS["pin"])
+    if zp is None and not r2_uploaded(bn, version, dev):
+        raise Refused(R2_WORDS["not yet"])   # publish-installer.sh refuses a dl manifest until its zip is on R2
     if load_installer(bn, dev).get("result") == "published":
         raise Refused(INSTALLER_WORDS["published"])
     return version, data, sig, zp
@@ -3506,6 +3730,8 @@ def parse_installer(rc, text, dev, bn, send_err=None):
         res["result"], res["refusal"] = "failed", INSTALLER_WORDS["timeout"]
     elif send_err is not None:
         res["result"], res["refusal"] = "failed", send_err
+    elif rc != 0 and "upload it first" in text:
+        res["result"], res["refusal"] = "refused", R2_WORDS["not yet"]
     elif rc != 0 and first:
         res["result"], res["refusal"] = "refused", INSTALLER_WORDS["refuse other"]
     elif rc == 0:
@@ -4219,12 +4445,13 @@ def release_page(rec, private, login):
     b.append("</table><div id=drop>Drop the Manifest Signer's .sig files here.</div><ul id=dropout></ul>")
     b.append(ota_section(rec))
     b.append(pass_section(rec, login))
+    b.append(r2_section(rec))
     b.append(installer_section(rec))
     b.append(public_section(rec))
     b.append(pub_section(rec, private))
     b.append(bump_section(rec, login))
     return page("Release " + bn, "".join(b), refresh=state == "signing" or ACTIVE_PUB == bn or build_pending_in(bn)
-                or (ACTIVE_OTA or ("",))[0] == bn or (ACTIVE_INSTALLER or ("",))[0] == bn)
+                or (ACTIVE_OTA or ("",))[0] == bn or (ACTIVE_INSTALLER or ("",))[0] == bn or ACTIVE_R2 == bn)
 
 
 # ---- the server ------------------------------------------------------------------------------------------------------
@@ -4448,7 +4675,7 @@ class Handler(BaseHTTPRequestHandler):
             if sg is None:
                 return self.json(404, {"error": "no signing session"})
             return self.json(200, sg)
-        m = re.fullmatch(r"/release/([0-9]{10})/details/(preflight|verify|sbom|sign|publish-dry|publish-push|"
+        m = re.fullmatch(r"/release/([0-9]{10})/details/(preflight|verify|sbom|sign|publish-dry|publish-push|r2|"
                          r"sig-[a-z0-9]+|ota-[a-z0-9]+|build-[a-z0-9]+|installer-[a-z0-9]+)", path)
         if m and load_release(m.group(1)) is not None:
             bn, kind = m.groups()
@@ -4465,7 +4692,7 @@ class Handler(BaseHTTPRequestHandler):
                 if kind[6:] not in release_devices(load_release(bn)):
                     return self.json(404, {"error": "not found"})
                 text = read_tail(os.path.join(d, kind + ".out"))
-            elif kind.startswith("publish-") or kind.startswith("ota-") or kind.startswith("installer-"):
+            elif kind == "r2" or kind.startswith(("publish-", "ota-", "installer-")):
                 text = read_text(os.path.join(d, kind + ".out"))
             else:
                 text = read_text(os.path.join(state_dir(), "sigs", bn, kind[4:] + ".out"))
@@ -4492,6 +4719,9 @@ class Handler(BaseHTTPRequestHandler):
         m = re.fullmatch(r"/api/release/([0-9]{10})/installer/([a-z0-9]+)/publish", path)
         if m:
             return self.installer(*m.groups())
+        m = re.fullmatch(r"/api/release/([0-9]{10})/r2", path)
+        if m:
+            return self.r2_upload(m.group(1))
         m = re.fullmatch(r"/api/release/([0-9]{10})/bump", path)
         if m:
             return self.bump_pr(m.group(1))
@@ -4697,6 +4927,16 @@ class Handler(BaseHTTPRequestHandler):
         if dev not in release_devices(rec):
             return self.json(404, {"error": "unknown device"})
         status, reply = begin_installer(self.login(), rec, dev)
+        self.json(status, reply)
+
+    def r2_upload(self, bn):
+        """POST /api/release/<BN>/r2, no body: the operator's upload of the images to R2. Any body is drained and never
+        read; nothing on the page reaches the argv."""
+        self.drain()
+        rec = load_release(bn)
+        if rec is None:
+            return self.json(404, {"error": "unknown release"})
+        status, reply = begin_r2(self.login(), rec)
         self.json(status, reply)
 
     def bump_pr(self, bn):

@@ -36,6 +36,12 @@ package main
 // One line per entry: "<unit>\t<won>\t<lost>\t<minute>". won and lost are the raw labels passed through the
 // 2026-09-12 rule against THIS phone's label: the label when it differs, "" when it is the same or unknown.
 //
+// RECORD KINDS (NWP-20261227-04, §9.5 "Record kinds in the notice"): a unit is a package name, or "#<kind>:<n>" for
+// n per-record edits of one kind that this phone lost (recVerdictT.Discard's length), kind contact or event, n 1-99999
+// decimal. A '#' never starts a package name, so an older chooser drops that line and shows the rest. The entry rides
+// discardNoticeEntry.U like any unit: the record, the merge and the wire are unchanged. It names a kind and a count,
+// never a record. discardNoticeRecordEntry builds one; nothing calls it yet (the per-record wiring will).
+//
 // NOT HERE: the chooser's notification and sign-in notice (words by mockup), and the swap of the live copy.
 //
 // PRIVACY: log lines hold counts and fixed words only, never a unit, a label or a profile.
@@ -76,6 +82,21 @@ type discardNoticeEntry struct {
 	W string `json:"w"`
 	L string `json:"l"`
 	T int64  `json:"t"`
+}
+
+// discardNoticeRecordMax is the largest count a record-kind entry carries (five digits, the chooser's bound).
+const discardNoticeRecordMax = 99999
+
+// discardNoticeRecordEntry is the entry for n lost edits of one record kind: U is "#<kind>:<n>". false for a kind
+// other than contact or event, for n < 1 (nothing to tell) and for n over discardNoticeRecordMax.
+func discardNoticeRecordEntry(kind string, n int, won, lost string, minute int64) (discardNoticeEntry, bool) {
+	if kind != "contact" && kind != "event" {
+		return discardNoticeEntry{}, false
+	}
+	if n < 1 || n > discardNoticeRecordMax {
+		return discardNoticeEntry{}, false
+	}
+	return discardNoticeEntry{U: "#" + kind + ":" + strconv.Itoa(n), W: won, L: lost, T: minute}, true
 }
 
 // discardNoticeRecord is the sealed body.

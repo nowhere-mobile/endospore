@@ -19,11 +19,12 @@
 # Writes nothing. POSIX sh: it runs under bash, dash and mksh.
 set -u
 # The canary devices, a word list (2026-10-30: husky publishes alone, first; long term the canary is named devices, not
-# a model). 2026-11-24 (NWP-20261124-42): frankel is the canary while husky's Wi-Fi fault is being replaced; husky is a
-# fleet device until then and needs a pass like any other.
-CANARY_DEVICES="frankel"
+# a model). 2026-11-24 (NWP-20261124-42) made frankel the canary while husky's Wi-Fi fault was replaced; 2026-12-07
+# (NWP-20261208-35, Chester: "lets change back canary to husky") reverses that: husky is the canary again and frankel is
+# a fleet device that needs a pass like any other.
+CANARY_DEVICES="husky"
 # The devices a pass file may name: the canary, plus an earlier canary whose committed passes must stay valid, so a
-# promote of a version husky smoke-tested (0.5.56 .. 0.5.61) is not refused for naming it.
+# promote of a version frankel smoke-tested (0.5.62) is not refused for naming it.
 PASS_CANARIES="frankel husky"
 USAGE="usage: canary-guard.sh <device> <version> [--without-canary]"
 case "$#" in

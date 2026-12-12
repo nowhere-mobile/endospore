@@ -1135,3 +1135,213 @@ func TestRelaySig_FlagOffNoRekey(t *testing.T) {
 		t.Fatal("K8: phone B did not zero its fresh-handshake keys when it returned")
 	}
 }
+
+// NWP-20261227-16 -- the hang-up leg between the phones (docs/call-relay.md 5.4): relaySigEnd sends HANGUP (5) to the
+// other phone, phone B only after WON and phone A to its winner only; the phone that gets it records "ended" (class
+// "hangup"). A real phone B runs under its own session key (callB): its Noise keys still come from the pairing of
+// callID, so it talks to the real phone A, but relaySigEnd on one call id ends only one of the two phones, as on two
+// real phones. H1..H5 below; test-relay-rv.sh runs them and mutants U1..U5 pin them.
+
+// relaySigTestRawARecv is the next verb a raw phone A gets on channel ch within d: 0 with none, 0xff when that channel
+// leaves or the socket closes.
+func relaySigTestRawARecv(t *testing.T, a *relayRvClient, ch byte, tr *relayNoiseTransport, d time.Duration) byte {
+	t.Helper()
+	for {
+		ev, ok := a.Recv(d)
+		if !ok {
+			return 0
+		}
+		switch ev.Kind {
+		case relayRvFrame:
+			if ev.Channel != ch {
+				continue
+			}
+			pt, err := tr.Decrypt(ev.Payload)
+			if err != nil || len(pt) != 1 {
+				t.Fatalf("a raw phone A got a frame that does not open to one byte (%v)", err)
+			}
+			return pt[0]
+		case relayRvLeft:
+			if ev.Channel == ch {
+				return 0xff
+			}
+		case relayRvClosed:
+			return 0xff
+		}
+	}
+}
+
+// relaySigTestWinB starts the real phone B for p under the session key callB, waits for its handshake, accepts and
+// waits for WON on both phones (phone A is the real one, for callID).
+func relaySigTestWinB(t *testing.T, what string, callID, callB, rvID [16]byte, p *relaySigTestPairing) {
+	t.Helper()
+	relaySigTestStartB(t, callB, rvID, p)
+	relaySigTestWaitReady(t, what, callID, 1)
+	if !relaySigTestPoll(func() bool { return relaySigTestBJoined(callB) }) {
+		t.Fatalf("%s: phone B did not send its handshake frame", what)
+	}
+	if got := relaySigAccept(callB); got != "sent" {
+		t.Fatalf("%s: relaySigAccept = %q, want sent", what, got)
+	}
+	relaySigTestWaitOutcome(t, what+": phone A", "a", callID, "accepted")
+	relaySigTestWaitOutcome(t, what+": phone B", "b", callB, "won")
+}
+
+// relaySigTestRawWinner starts the real phone A for callID with p1 and p2, joins a raw winner for p1 and a raw loser
+// for p2, and lets the winner win: the loser has had its TAKEN.
+func relaySigTestRawWinner(t *testing.T, what string, h *relayRvHub, callID, rvID [16]byte) (w *relayRvClient, tw *relayNoiseTransport, l *relayRvClient, tl *relayNoiseTransport) {
+	t.Helper()
+	p1 := relaySigTestPairingNew(t, callID, rvID)
+	p2 := relaySigTestPairingNew(t, callID, rvID)
+	relaySigTestStartA(t, h, callID, rvID, p1.snap, p2.snap)
+	w, tw, _ = relaySigTestRaw(t, h, rvID, p1, nil, false)
+	l, tl, _ = relaySigTestRaw(t, h, rvID, p2, nil, false)
+	relaySigTestWaitReady(t, what, callID, 2)
+	relaySigTestRawSend(t, w, tw, relaySigVerbAccept)
+	if got := relaySigTestRawRecv(t, w, tw, 3*time.Second); got != relaySigVerbWon {
+		t.Fatalf("%s: the winner got %d, want WON", what, got)
+	}
+	if got := relaySigTestRawRecv(t, l, tl, 3*time.Second); got != relaySigVerbTaken {
+		t.Fatalf("%s: the loser got %d, want TAKEN", what, got)
+	}
+	relaySigTestWaitOutcome(t, what+": phone A", "a", callID, "accepted")
+	return w, tw, l, tl
+}
+
+// H1: phone B hangs up after WON. relaySigEnd on phone B sends phone A HANGUP: a raw phone A reads it before the
+// channel leaves, the real phone A records "ended" (class "hangup", not "left") and ends, and phone B records "ended".
+func TestRelaySigHangupFromB(t *testing.T) {
+	h, callID, rvID := relaySigTestSetup(t)
+	p := relaySigTestPairingNew(t, callID, rvID)
+	a, ch, ta := relaySigTestRawA(t, h, callID, rvID, p)
+	relaySigTestRawASend(t, a, ch, ta, relaySigVerbWon)
+	relaySigTestWaitOutcome(t, "H1: phone B after a raw WON", "b", callID, "won")
+	relaySigEnd(callID)
+	if got := relaySigTestRawARecv(t, a, ch, ta, 3*time.Second); got != 5 {
+		t.Fatalf("H1: the raw phone A got %d at phone B's relaySigEnd, want HANGUP (5) before the channel leaves", got)
+	}
+	relaySigTestWaitOutcome(t, "H1: phone B after its relaySigEnd", "b", callID, "ended")
+
+	var call2, callB, rv2 [16]byte
+	rand.Read(call2[:])
+	rand.Read(callB[:])
+	rand.Read(rv2[:])
+	if !relaySigTestPoll(func() bool { h.mu.Lock(); defer h.mu.Unlock(); return len(h.bs) == 0 }) {
+		t.Fatal("H1: the hub still holds the first call's phone B")
+	}
+	a.Close()
+	if !relaySigTestPoll(func() bool { h.mu.Lock(); defer h.mu.Unlock(); return h.a == nil }) {
+		t.Fatal("H1: the hub still holds the raw phone A")
+	}
+	q := relaySigTestPairingNew(t, call2, rv2)
+	relaySigTestStartA(t, h, call2, rv2, q.snap)
+	relaySigTestWinB(t, "H1: real phones", call2, callB, rv2, q)
+	relaySigEnd(callB) // phone B only: phone A's session has another id
+	relaySigTestWaitOutcome(t, "H1: phone B after its relaySigEnd", "b", callB, "ended")
+	relaySigTestWaitSeen(t, "H1: phone A got phone B's HANGUP", "hangup", 1)
+	relaySigTestWaitOutcome(t, "H1: phone A after phone B's HANGUP", "a", call2, "ended")
+	if !relaySigTestPoll(func() bool { return relaySigTestGone('a', call2) }) {
+		t.Fatal("H1: phone A's session outlived the winner's HANGUP")
+	}
+}
+
+// H2: phone A hangs up. relaySigEnd on phone A sends HANGUP to its winner only: the raw winner reads it, the raw loser
+// reads nothing but the end of the rendezvous; phone A records "ended". A real winner records "ended" (class
+// "hangup").
+func TestRelaySigHangupFromA(t *testing.T) {
+	h, callID, rvID := relaySigTestSetup(t)
+	w, tw, l, tl := relaySigTestRawWinner(t, "H2", h, callID, rvID)
+	relaySigEnd(callID)
+	if got := relaySigTestRawRecv(t, w, tw, 3*time.Second); got != 5 {
+		t.Fatalf("H2: the winner got %d at phone A's relaySigEnd, want HANGUP (5) before the rendezvous ends", got)
+	}
+	if got := relaySigTestRawRecv(t, l, tl, 3*time.Second); got != 0xff {
+		t.Fatalf("H2: the loser got %d at phone A's relaySigEnd, want only the end of the rendezvous (no HANGUP)", got)
+	}
+	relaySigTestWaitOutcome(t, "H2: phone A after its relaySigEnd", "a", callID, "ended")
+	if !relaySigTestPoll(func() bool { return relaySigTestGone('a', callID) }) {
+		t.Fatal("H2: phone A's session outlived its relaySigEnd")
+	}
+
+	var call2, callB, rv2 [16]byte
+	rand.Read(call2[:])
+	rand.Read(callB[:])
+	rand.Read(rv2[:])
+	if !relaySigTestPoll(func() bool { h.mu.Lock(); defer h.mu.Unlock(); return h.a == nil }) {
+		t.Fatal("H2: the hub still holds the first call's phone A")
+	}
+	q := relaySigTestPairingNew(t, call2, rv2)
+	relaySigTestStartA(t, h, call2, rv2, q.snap)
+	relaySigTestWinB(t, "H2: real phones", call2, callB, rv2, q)
+	relaySigEnd(call2) // phone A only
+	relaySigTestWaitOutcome(t, "H2: phone A after its relaySigEnd", "a", call2, "ended")
+	relaySigTestWaitSeen(t, "H2: the winner got phone A's HANGUP", "hangup", 1)
+	relaySigTestWaitOutcome(t, "H2: the winner after phone A's HANGUP", "b", callB, "ended")
+}
+
+// H3: a HANGUP from a channel that did not win is that channel's "bad-frame": phone A keeps the call, and the winner's
+// HANGUP still ends it. A HANGUP that reaches phone B before WON is "bad-frame".
+func TestRelaySigHangupRefused(t *testing.T) {
+	h, callID, rvID := relaySigTestSetup(t)
+	w, tw, l, tl := relaySigTestRawWinner(t, "H3", h, callID, rvID)
+	relaySigTestRawSend(t, l, tl, 5)
+	relaySigTestWaitSeen(t, "H3: a HANGUP from a non-winner", "bad-frame", 1)
+	time.Sleep(100 * time.Millisecond)
+	if relaySigTestGone('a', callID) || relaySigOutcome("a", callID) != "accepted" {
+		t.Fatalf("H3: a HANGUP from a non-winner ended phone A's call (outcome %q), want it dropped as bad-frame", relaySigOutcome("a", callID))
+	}
+	relaySigTestRawSend(t, w, tw, 5)
+	relaySigTestWaitOutcome(t, "H3: phone A after the winner's HANGUP", "a", callID, "ended")
+	if n := relaySigTestSeen("hangup"); n != 1 {
+		t.Fatalf("H3: the class hangup was logged %d time(s), want 1 (the winner's)", n)
+	}
+
+	var call2, rv2 [16]byte
+	rand.Read(call2[:])
+	rand.Read(rv2[:])
+	if !relaySigTestPoll(func() bool { h.mu.Lock(); defer h.mu.Unlock(); return h.a == nil }) {
+		t.Fatal("H3: the hub still holds the first call's phone A")
+	}
+	w.Close()
+	l.Close()
+	if !relaySigTestPoll(func() bool { h.mu.Lock(); defer h.mu.Unlock(); return len(h.bs) == 0 }) {
+		t.Fatal("H3: the hub still holds the first call's phone Bs")
+	}
+	q := relaySigTestPairingNew(t, call2, rv2)
+	a, ch, ta := relaySigTestRawA(t, h, call2, rv2, q)
+	if !relaySigTestPoll(func() bool { return relaySigTestBJoined(call2) }) {
+		t.Fatal("H3: phone B did not send its handshake frame")
+	}
+	relaySigTestRawASend(t, a, ch, ta, 5)
+	relaySigTestWaitOutcome(t, "H3: phone B after a HANGUP before WON", "b", call2, "bad-frame", "ended")
+	if got := relaySigOutcome("b", call2); got != "bad-frame" {
+		t.Fatalf("H3: a HANGUP before WON gave phone B %q, want bad-frame", got)
+	}
+}
+
+// H4: the winner's channel leaves: phone A records "ended" (class "left") and ends.
+func TestRelaySigWinnerLeft(t *testing.T) {
+	h, callID, rvID := relaySigTestSetup(t)
+	w, _, _, _ := relaySigTestRawWinner(t, "H4", h, callID, rvID)
+	w.Close()
+	relaySigTestWaitSeen(t, "H4: the winner left", "left", 1)
+	relaySigTestWaitOutcome(t, "H4: the winner left", "a", callID, "ended")
+	if !relaySigTestPoll(func() bool { return relaySigTestGone('a', callID) }) {
+		t.Fatal("H4: phone A's session outlived its winner")
+	}
+}
+
+// H5: relaySigEnd with no session for the call id is a no-op: no outcome, no log line.
+func TestRelaySigEndNoSession(t *testing.T) {
+	_, callID, _ := relaySigTestSetup(t)
+	relaySigEnd(callID)
+	if a, b := relaySigOutcome("a", callID), relaySigOutcome("b", callID); a != "" || b != "" {
+		t.Fatalf("H5: relaySigEnd with no session left outcomes %q and %q, want none", a, b)
+	}
+	relaySigMu.Lock()
+	n := len(relaySigSeen)
+	relaySigMu.Unlock()
+	if n != 0 {
+		t.Fatalf("H5: relaySigEnd with no session logged %d class(es), want none", n)
+	}
+}

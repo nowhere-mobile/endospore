@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # test-pdb-probe-java.sh [--mutate] -- NWP-20261205-20: the debug-only persistent-data-block probe
 # (docs/fleet-lock-design.md section 7, checks 7 and 4; backlog section G "The persistent data block has never been
-# proven readable + writable from the chooser").
+# proven readable + writable from the chooser"), and NWP-20261227-28: its Ed25519 check (section 7 check 10; backlog
+# section G "Check 10 of docs/fleet-lock-design.md section 7 is unmeasured: whether Ed25519 verifies on the built
+# image").
 #
 # WHY. write() replaces the whole persistent data block, where the fleet enrolment record will live, so the probe must
 # do nothing on a user build and must never overwrite data it did not write. PdbProbeReceiver refuses unless
@@ -12,18 +14,25 @@
 # WHAT RUNS. PdbProbe (pure Java) is compiled with tests/pdb-probe/PdbProbeCases.java ALONE and RUN: (A1/A2) only "1"
 # is debuggable; (O1/O2) only "write" writes; (K1) the marker's bytes; (R1/R2) marker() only for exactly the marker;
 # (W1/W2) mayWrite only over empty or the marker, never null or other data; (N1) readLen's three cases; (L1) every line
-# is fixed tokens and digits in three default locales; (E1) an error line keeps letters and digits of the class name.
+# is fixed tokens and digits in three default locales, the Ed25519 line for each of its six codes too; (E1) an error
+# line keeps letters and digits of the class name; (D1) RFC 8032 section 7.1 TEST 1 verifies (ok) and the arguments
+# stay unchanged; (D2) an unknown algorithm is noalg; (D3) a 31-byte key is nokey and a changed signature byte is
+# reject; (D4) ed25519Once() gives the same code and all-digit ms twice, and a caller cannot change the cache; (D5) a
+# provider that throws SignatureException on the flipped copy, or in update, is err, never ok or reject.
 # Pins on comment-stripped sources: (P1) the allowed( guard is onReceive's first statement and precedes every
 # getSystemService, getStringExtra, new Thread, read( and write( in the file, and nothing calls goAsync or holds a
 # PendingResult; (P2) the manifest receiver is exported="false" with no intent-filter; (P3) READ_OEM_UNLOCK_STATE is
 # declared; (P4) the file has exactly one write( call, its argument is PdbProbe.MARKER, and a
 # `if (!PdbProbe.mayWrite(data))` that returns comes before it; (P5) the overlay names com.nowhere.chooser in
 # config_persistentDataPackageName; (P6) the receiver never turns bytes into text (new String(, Arrays.toString,
-# HexFormat, Base64).
+# HexFormat, Base64); (P7) ChooserActivity.gateReportJson calls PdbProbe.ed25519Once() and puts fleet_ed25519 and
+# fleet_ed25519_ms, in that order, after GateBarsEvidence.put(this, st); (P8) probe() logs PdbProbe.ed25519Line before
+# its getSystemService call.
 #
 # What this does NOT prove: that the overlay reaches system_server, that the service find is allowed, or that read and
-# write round-trip on a phone. That is the device run in PdbProbe's header, on lynx and husky userdebug. The full
-# `m NowhereChooser` build covers PdbProbeReceiver itself.
+# write round-trip on a phone. That is the device run in PdbProbe's header, on lynx and husky userdebug. Nor that
+# Ed25519 verifies on the built image: D1 runs on this JDK, and the answer for the phone is a gate issue report from a
+# user build (fleet_ed25519). The full `m NowhereChooser` build covers PdbProbeReceiver and ChooserActivity themselves.
 #
 # ⚠ IT FAILS WHEN THERE IS NO JAVAC, IT NEVER SKIPS (exit 2), like the other javac suites.
 #
@@ -54,12 +63,13 @@ export TMPDIR="$W"
 
 SP="$SRC/PdbProbe.java"; RC="$SRC/PdbProbeReceiver.java"; MAN="$HERE/AndroidManifest.xml"
 OVL="$HERE/../../editions/endospore/vendor/rro/NowhereFrameworkOverlay/res/values/config.xml"
+CA="$SRC/ChooserActivity.java"
 CASES="$HERE/tests/pdb-probe/PdbProbeCases.java"
 
 cases() { # cases <PdbProbe.java> [quiet]: 0 pass, 1 a case failed (or a file is missing), 2 did not compile
   local sp=$1 quiet=${2:-} cls out rc=0
   if [ ! -f "$sp" ] || [ ! -f "$CASES" ]; then
-    [ -z "$quiet" ] && echo "FAIL A1-E1 $sp or $CASES is missing"
+    [ -z "$quiet" ] && echo "FAIL A1-D5 $sp or $CASES is missing"
     return 1
   fi
   cls=$(mktemp -d -p "$W") || return 2
@@ -75,10 +85,10 @@ cases() { # cases <PdbProbe.java> [quiet]: 0 pass, 1 a case failed (or a file is
   return 1
 }
 
-pins() { # pins <PdbProbeReceiver.java> <AndroidManifest.xml> <overlay config.xml>: 0 hold, 1 failed, 2 extract
-  python3 - "$1" "$2" "$3" <<'PY'
+pins() { # pins <PdbProbeReceiver.java> <AndroidManifest.xml> <overlay config.xml> <ChooserActivity.java>: 0 hold, 1 failed, 2 extract
+  python3 - "$1" "$2" "$3" "$4" <<'PY'
 import io, os, re, sys
-rc_path, man_path, ovl_path = sys.argv[1:4]
+rc_path, man_path, ovl_path, ca_path = sys.argv[1:5]
 
 def strip(s):
     """Drop // and /* */ comments; string and char literals are kept."""
@@ -172,6 +182,40 @@ else:
     for tok in ('new String(', 'Arrays.toString', 'HexFormat', 'Base64'):
         if tok in src:
             bad.append('P6 the receiver names %s: the block\'s bytes must never become text' % tok)
+    PSIG = 'private static void probe(Context app, boolean write)'
+    pat = src.find(PSIG)
+    pb = block(src, pat + len(PSIG)) if pat >= 0 else None
+    if pb is None:
+        print("EXTRACTION FAILED: no '%s' body" % PSIG); sys.exit(2)
+    pbody = src[pb[0] + 1:pb[1]]
+    el = pbody.find('log(PdbProbe.ed25519Line(')
+    gs = pbody.find('getSystemService')
+    if el < 0:
+        bad.append('P8 probe() does not log PdbProbe.ed25519Line')
+    elif gs < 0 or el > gs:
+        bad.append('P8 probe() logs PdbProbe.ed25519Line after getSystemService')
+
+# P7: the gate issue report carries the Ed25519 code and time
+if not os.path.isfile(ca_path):
+    bad.append('P7 %s is missing' % ca_path)
+else:
+    ca = strip(io.open(ca_path, encoding='utf-8').read())
+    GSIG = 'private String gateReportJson('
+    gat = ca.find(GSIG)
+    gb = block(ca, gat + len(GSIG)) if gat >= 0 else None
+    if gb is None:
+        print("EXTRACTION FAILED: no '%s' body" % GSIG); sys.exit(2)
+    gbody = ca[gb[0] + 1:gb[1]]
+    seq = ['GateBarsEvidence.put(this, st);', 'String[] ed = PdbProbe.ed25519Once();',
+           'st.put("fleet_ed25519", ed[0]);', 'st.put("fleet_ed25519_ms", ed[1]);']
+    pos = -1
+    for t in seq:
+        if gbody.count(t) != 1:
+            bad.append('P7 gateReportJson holds `%s` %d times, want 1' % (t, gbody.count(t))); break
+        at = gbody.find(t)
+        if at < pos:
+            bad.append('P7 `%s` is out of order in gateReportJson' % t); break
+        pos = at
 
 # P2, P3: the manifest
 man = re.sub(r'<!--.*?-->', '', io.open(man_path, encoding='utf-8').read(), flags=re.S)
@@ -202,38 +246,41 @@ else:
 for x in bad: print('PIN FAILED: ' + x)
 if not bad: print('ok P1-P6 the guard comes first, the receiver is unexported with no intent-filter, '
                   'READ_OEM_UNLOCK_STATE is declared, the one write is the marker behind mayWrite, the overlay '
-                  'names the chooser, and no bytes become text')
+                  'names the chooser, and no bytes become text; P7-P8 the gate report carries fleet_ed25519 and '
+                  'fleet_ed25519_ms after GateBarsEvidence, and probe() logs the Ed25519 line before getSystemService')
 sys.exit(1 if bad else 0)
 PY
 }
 
-suite() { # suite <PdbProbe.java> <PdbProbeReceiver.java> <AndroidManifest.xml> <config.xml> [quiet]
-  local sp=$1 rc=$2 man=$3 ovl=$4 quiet=${5:-} crc=0 prc=0 pout
+suite() { # suite <PdbProbe.java> <PdbProbeReceiver.java> <AndroidManifest.xml> <config.xml> <ChooserActivity.java> [quiet]
+  local sp=$1 rc=$2 man=$3 ovl=$4 ca=$5 quiet=${6:-} crc=0 prc=0 pout
   cases "$sp" "$quiet" || crc=$?
   [ "$crc" -eq 2 ] && return 2
-  pout=$(pins "$rc" "$man" "$ovl" 2>&1) || prc=$?
+  pout=$(pins "$rc" "$man" "$ovl" "$ca" 2>&1) || prc=$?
   [ -z "$quiet" ] && [ -n "$pout" ] && printf '%s\n' "$pout"
   [ "$prc" -eq 2 ] && return 2
   if [ "$crc" -ne 0 ] || [ "$prc" -ne 0 ]; then return 1; fi
   return 0
 }
 
-suite "$SP" "$RC" "$MAN" "$OVL"; rc=$?
+suite "$SP" "$RC" "$MAN" "$OVL" "$CA"; rc=$?
 if [ "$rc" -ne 0 ]; then echo "test-pdb-probe-java: FAIL (rc $rc)"; exit 1; fi
 echo "test-pdb-probe-java: cases and pins pass"
 [ "$MUTATE" -eq 1 ] || exit 0
 
 fails=0
-mutant() { # mutant <name> <which: sp|rc|man|ovl> <python-regex> <replacement> [want: convicted|survives]
-  local name=$1 which=$2 pat=$3 rep=$4 want=${5:-convicted} d src orig msp mrc mman movl rc=0
+mutant() { # mutant <name> <which: sp|rc|man|ovl|ca> <python-regex> <replacement> [want: convicted|survives]
+  local name=$1 which=$2 pat=$3 rep=$4 want=${5:-convicted} d src orig msp mrc mman movl mca rc=0
   d=$(mktemp -d -p "$W") || { fails=$((fails + 1)); return; }
   msp="$d/PdbProbe.java"; mrc="$d/PdbProbeReceiver.java"; mman="$d/AndroidManifest.xml"; movl="$d/config.xml"
-  cp "$SP" "$msp"; cp "$RC" "$mrc"; cp "$MAN" "$mman"; cp "$OVL" "$movl"
+  mca="$d/ChooserActivity.java"
+  cp "$SP" "$msp"; cp "$RC" "$mrc"; cp "$MAN" "$mman"; cp "$OVL" "$movl"; cp "$CA" "$mca"
   case "$which" in
     sp) src=$msp; orig=$SP ;;
     rc) src=$mrc; orig=$RC ;;
     man) src=$mman; orig=$MAN ;;
     ovl) src=$movl; orig=$OVL ;;
+    ca) src=$mca; orig=$CA ;;
     *) echo "  $name: ⚠ unknown file '$which'"; fails=$((fails + 1)); rm -rf "$d"; return ;;
   esac
   python3 - "$src" "$pat" "$rep" <<'PY'
@@ -245,7 +292,7 @@ PY
   if cmp -s "$src" "$orig"; then
     echo "  $name: ⚠ NOT APPLIED"; fails=$((fails + 1)); rm -rf "$d"; return
   fi
-  suite "$msp" "$mrc" "$mman" "$movl" quiet; rc=$?
+  suite "$msp" "$mrc" "$mman" "$movl" "$mca" quiet; rc=$?
   if [ "$want" = survives ]; then
     if [ "$rc" -eq 0 ]; then echo "  $name: survives (control)"
     else echo "  $name: ⚠ the control FAILED the suite (rc $rc)"; fails=$((fails + 1)); fi
@@ -271,6 +318,15 @@ mutant "X10 the overlay names another package (P5)" ovl '>com\.nowhere\.chooser<
 mutant "X11 the read's bytes are logged (P6)" rc '(log\(PdbProbe\.readLine\()' 'if (data != null) log(new String(data)); \1'
 mutant "X12 marker() is true for a prefix (R2)" sp 'return data != null && Arrays\.equals\(data, MARKER\) \? 1 : 0;' 'return data != null && data.length > 0 && MARKER[0] == data[0] ? 1 : 0;'
 mutant "X13 wantsWrite ignores case (O2)" sp 'return "write"\.equals\(op\);' 'return "write".equalsIgnoreCase(op);'
+mutant "X14 ed25519Check returns ok without verifying (D2)" sp '(KeyFactory kf = KeyFactory\.getInstance\(alg\);)' 'if (alg != null) return "ok"; \1'
+mutant "X15 the flipped-signature test inverted (D1)" sp 'if \(ed25519Verify\(alg, key, flipped\)\) return "forged";' 'if (!ed25519Verify(alg, key, flipped)) return "forged";'
+mutant "X16 NoSuchAlgorithmException mapped to err (D2)" sp 'catch \(NoSuchAlgorithmException e\) \{\s*return "noalg";' 'catch (NoSuchAlgorithmException e) { return "err";'
+mutant "X17 a short key mapped to err (D3)" sp 'catch \(InvalidKeySpecException \| InvalidKeyException e\) \{\s*return "nokey";' 'catch (InvalidKeySpecException | InvalidKeyException e) { return "err";'
+mutant "X18 the fleet_ed25519 put dropped (P7)" ca '\s*st\.put\("fleet_ed25519", ed\[0\]\);' ''
+mutant "X19 the fleet_ed25519_ms put dropped (P7)" ca '\s*st\.put\("fleet_ed25519_ms", ed\[1\]\);' ''
+mutant "X20 the receiver's Ed25519 line removed (P8)" rc '\s*log\(PdbProbe\.ed25519Line\(PdbProbe\.ed25519Once\(\)\[0\], PdbProbe\.ed25519Once\(\)\[1\]\)\);' ''
+mutant "X21 the line carries the provider's name (L1)" sp '"pdb: ed25519=%s ms=%s", code, ms\)' '"pdb: ed25519=%s ms=%s provider=%s", code, ms, java.security.Security.getProviders()[0].getName())'
+mutant "X22 a SignatureException read as a failed verify (D5)" sp '(\s*)s\.update\(new byte\[0\]\);\s*return s\.verify\(sig\);' '\1try { s.update(new byte[0]); return s.verify(sig); } catch (SignatureException e) { return false; }'
 mutant "C0 a comment edit (control)" rc '(\* NWP-20261205-20: the debug-only persistent-data-block probe verb)' '\1 (control edit)' survives
 
 if [ "$fails" -ne 0 ]; then echo "test-pdb-probe-java: FAIL -- $fails mutant(s) not convicted"; exit 1; fi

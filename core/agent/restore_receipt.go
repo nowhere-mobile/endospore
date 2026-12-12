@@ -334,6 +334,20 @@ func restoreReceiptHead(ref string) string {
 // been decided. So: measure first, on a real pair of handsets, with the log line below.
 func seqGuardEnabled() bool { return os.Getenv("NOWHERE_SEQ_GUARD") == "1" }
 
+// seqGuardArmed reports whether the pre-walk STALE BASE refusal is armed for this push (NWP-20261228-03, slice 8's
+// guard timing in docs/multi-device-convergence.md section 10): NOWHERE_SEQ_GUARD=1, or NOWHERE_CONVERGE=1 for a push
+// that takes part in a convergence round (convergeScopeOn: an incremental seal of the vault, #de, #keys or #apps).
+// The carry folds what it can (convergePlan.exempt, checked first by the caller), so a push the round cannot fold is
+// refused, never published over another phone's head. Armed without the carry the guard wedges the losing phone's
+// sign-out, so the flag arms it only where the carry runs.
+//
+// UNCHANGED ON PURPOSE: measure and off arm nothing here; the #media site after the walk and every scope outside
+// convergeScopeOn (#sys, #wallet, #rec, #media, a full seal) keep NOWHERE_SEQ_GUARD alone until slice 8's flip. The
+// login daemon runs no push and exports no NOWHERE_CONVERGE; every push is roamd's, which exports both flags.
+func seqGuardArmed(profile string) bool {
+	return seqGuardEnabled() || (convergeMode() == cvOn && convergeScopeOn(profile))
+}
+
 // haveRestoreReceipt reports whether THIS session has a completion receipt for ref.
 func haveRestoreReceipt(ref string) bool {
 	f := receiptFile(ref)

@@ -76,19 +76,31 @@
 # account survive"; docs/portable-keys.md §7.7 slice 3): Passphrase, key and PIN gains "Portable app keys", the
 # per-profile switch, held off until both editions ship slice 4 (§6 question 7). The CASES also compile PortableKeys.java
 # and read docs/portable-keys.md: K1 SettingsRows.portableKeys is securityKey's rule over every session; K2 the switch
-# is held off (BOTH_EDITIONS_SHIP, canTurnOn) and off at draw (checkedAtDraw); K3 the five lines at the switch word for
-# word, and TITLE plus them are the six candidates of §6 question 9 as a set; K4 the security key is recommended, not
-# required; K5 More holds the five drafts, none of them a line at the switch. New pins:
+# is held off (BOTH_EDITIONS_SHIP, canTurnOn); K3 the five lines at the switch word for word, and TITLE plus them are
+# the six candidates of §6 question 9 as a set; K4 the security key is recommended, not required; K5 More holds the five
+# drafts, none of them a line at the switch.
+# NWP-20261228-18 (same row): the page reads the stored switch with PORTABLE-KEYS-STATUS and sets it with
+# PORTABLE-KEYS-SET. K2 also holds stored() over ON, OFF, NONE, BUSY, ERR, ERR-NOSESSION and null, checkedAt, enabledAt
+# (unknown disabled; held, a stored OFF disabled; a stored ON enabled, so it can be turned off), both setFrame requests,
+# afterSet over OK, ERR-NEEDKEY, BUSY, ERR-ARG and null, and the class-word-only log lines; K6 the four status lines
+# word for word, none naming the product. New pins:
 #   PIN portable-row       "Portable app keys" -> showPortableKeys() is added once in showPassKeyPin, only inside
 #                          if (SettingsRows.portableKeys(...)), after "Use a security key"
-#   PIN portable-switch    showPortableKeys draws one GateSwitch, setChecked(PortableKeys.checkedAtDraw()) and
-#                          setEnabled(PortableKeys.canTurnOn()), and sets no listener on it
+#   PIN portable-switch    showPortableKeys draws one GateSwitch, setChecked(false) and setEnabled(false) first; it is
+#                          set from PortableKeys.checkedAt / enabledAt only inside a runOnUiThread after the STATUS read,
+#                          and its OnCheckedChangeListener is attached only there; the listener disables the switch
+#                          first; a redraw detaches it while it sets the switch; READ_FAILED and afterSet's line show
 #   PIN portable-words     showPortableKeys is menuScreen(PortableKeys.TITLE, null), draws every atSwitch() line,
 #                          NOT_YET only under if (!PortableKeys.canTurnOn()), and MORE_LINK opening showPortableKeysMore;
 #                          that page draws every more() line; Back goes to showPassKeyPin and showPortableKeys; neither
-#                          method holds a string literal (the words are PortableKeys')
-#   PIN portable-nodaemon  neither method holds DaemonSocket, sendDaemon, roundTripLines or a new Thread
-# --mutate adds Q1-Q7. Each K check and pin fails against the tree before this slice (no PortableKeys, no row).
+#                          method holds a string literal but the STATUS frame, the log tag and the two thread names
+#                          (the words are PortableKeys')
+#   PIN portable-daemon    (replaces portable-nodaemon, NWP-20261228-18) showPortableKeys asks PORTABLE-KEYS-STATUS
+#                          (twice: the read, the re-read after a set) and sends PortableKeys.setFrame(...) (once) only
+#                          through RelayCalls.untilNotBusy(() -> DaemonSocket.roundTrip(..), 4, sleep, 2000) inside a
+#                          new Thread and outside runOnUiThread, each followed by its one PortableKeys.readLog/setLog
+#                          line; showPortableKeysMore holds no daemon call and no thread
+# --mutate adds Q1-Q13. Each K check and pin fails against the tree before its slice.
 #
 # What it does NOT prove: the screen on a handset (the chooser cannot be compiled off the build host). The merger opens
 # Settings on lynx in a stored, an offline and a throwaway session, dark and light.
@@ -562,21 +574,70 @@ else:
     if pkp.count('showPortableKeys(') != 1: fl.append('showPassKeyPin opens showPortableKeys %d times, want 1' % pkp.count('showPortableKeys('))
 pin('portable-row', fl)
 
-# portable-switch
+# portable-switch (NWP-20261228-18: the switch is set from the store, and listens only after the read)
+def bodies(b, head):
+    """(start, end) of the brace body of every `<head>(()->{...}` in b (start is past the {, end is the })."""
+    out = []; k = 0
+    while True:
+        i = b.find(head + '(()->{', k)
+        if i < 0: return out
+        o = i + len(head) + len('(()->'); e = match(b, o, '{', '}')
+        if e < 0: return out
+        out.append((o + 1, e)); k = o + 1
+def inside(spans, i): return [s for s in spans if s[0] <= i < s[1]]
+STATUS_LIT = '"PORTABLE-KEYS-STATUS\\n"'
 fl = []
 if pks is None: fl.append('showPortableKeys not found')
 else:
+    thr = bodies(pks, 'newThread'); ui = bodies(pks, 'runOnUiThread')
     m = re.search(r'finalandroid\.widget\.Switch(\w+)=GateSwitch\.style\(newandroid\.widget\.Switch\(this\),GatePalette\.active\(\)\);', pks)
     if not m or pks.count('Switch(this)') != 1: fl.append('showPortableKeys does not draw one GateSwitch-styled Switch')
     else:
         v = m.group(1)
-        for t in ('%s.setChecked(PortableKeys.checkedAtDraw());' % v, '%s.setEnabled(PortableKeys.canTurnOn());' % v):
-            if pks.count(t) != 1: fl.append('showPortableKeys does not hold %s once' % t)
-        for t in ('.setChecked(', '.setEnabled('):
-            if pks.count(t) != 1: fl.append('showPortableKeys calls %s %d times, want 1' % (t, pks.count(t)))
+        first = '%s.setChecked(false);%s.setEnabled(false);' % (v, v)
+        i0 = pks.find(first)
+        if i0 != m.end() or pks.count(first) != 1: fl.append('the switch is not drawn %s.setChecked(false) and %s.setEnabled(false) right after it is made' % (v, v))
+        dd = [x for x in (pks.find('newThread('), pks.find('DaemonSocket')) if x >= 0]
+        if dd and i0 > min(dd): fl.append('the switch is drawn after a daemon call or a thread')
+        def after_read(i):
+            """i is in a runOnUiThread body inside a new Thread body that asks STATUS before that runOnUiThread."""
+            for u in inside(ui, i):
+                for t in inside(thr, u[0]):
+                    if STATUS_LIT in pks[t[0]:u[0]]: return True
+            return False
+        for call, want in (('setChecked', 'PortableKeys.checkedAt('), ('setEnabled', 'PortableKeys.enabledAt(')):
+            n = 0
+            for mm in re.finditer(re.escape('%s.%s(' % (v, call)), pks):
+                if mm.start() == i0 or (call == 'setEnabled' and mm.start() == i0 + len('%s.setChecked(false);' % v)): continue
+                arg = pks[mm.end():]
+                if arg.startswith(want):
+                    n += 1
+                    if not after_read(mm.start()): fl.append('%s.%s(%s...) is outside a runOnUiThread after the STATUS read' % (v, call, want))
+                elif not (call == 'setEnabled' and arg.startswith('false);')):
+                    fl.append('%s.%s is set from <%s>, want only %s...) after the read' % (v, call, arg[:40], want))
+            if n < 2: fl.append('%s.%s(%s...) appears %d times, want the read and the re-read after a set' % (v, call, want, n))
+        if pks.count('PortableKeys.checkedAt(') != pks.count('PortableKeys.enabledAt('): fl.append('checkedAt and enabledAt are not set together')
+        n = 0
+        for mm in re.finditer(re.escape('%s.setOnCheckedChangeListener(' % v), pks):
+            n += 1
+            if not after_read(mm.start()): fl.append('the listener is attached outside a runOnUiThread after the STATUS read')
+        if n == 0: fl.append('the switch has no OnCheckedChangeListener')
+        ml = re.search(r'(\w+)\[0\]=\(\w+,(\w+)\)->\{', pks)
+        if not ml: fl.append('no listener (<arr>[0] = (b, on) -> {...}) found')
+        else:
+            if not pks[ml.end():].startswith('%s.setEnabled(false);newThread(' % v): fl.append('the listener does not disable the switch first, then start one thread')
+            for u in ui:
+                ub = pks[u[0]:u[1]]
+                if '%s.setChecked(' % v in ub and v + '.setOnCheckedChangeListener(%s[0]);' % ml.group(1) not in ub:
+                    fl.append('a redraw does not re-attach the listener')
+                if ub.count('%s.setChecked(' % v) and ub.find('%s.setOnCheckedChangeListener(%s[0]);' % (v, ml.group(1))) < ub.find('%s.setChecked(' % v) \
+                        and ub.find('%s.setOnCheckedChangeListener(null);' % v) < 0:
+                    fl.append('a redraw sets the switch with the listener attached')
+        if pks.count('PortableKeys.afterSet(') != 1: fl.append('the set reply is not shown through PortableKeys.afterSet once')
+        if 'PortableKeys.READ_FAILED' not in pks or not all(after_read(x.start()) for x in re.finditer(re.escape('PortableKeys.READ_FAILED'), pks)):
+            fl.append('READ_FAILED is not shown after the STATUS read')
         if ('%s.setOnClickListener(' % v) in pks or ('%s.setOnTouchListener(' % v) in pks: fl.append('the switch has a click or touch listener')
-    for nm, b in (('showPortableKeys', pks), ('showPortableKeysMore', pkm)):
-        if b is not None and 'setOnCheckedChangeListener(' in b: fl.append('%s sets an OnCheckedChangeListener' % nm)
+    if pkm is not None and 'setOnCheckedChangeListener(' in pkm: fl.append('showPortableKeysMore sets an OnCheckedChangeListener')
 pin('portable-switch', fl)
 
 # portable-words
@@ -609,7 +670,11 @@ else:
     if not m: fl.append('MORE_LINK is not drawn')
     elif pks.count('%s.setOnClickListener(v->showPortableKeysMore());' % m.group(1)) != 1: fl.append('MORE_LINK does not open showPortableKeysMore')
     elif span_of(pks, m.start()): fl.append('MORE_LINK is drawn under a condition')
-    if '"' in pks: fl.append('showPortableKeys holds a string literal (the words are PortableKeys\')')
+    # NWP-20261228-18: the STATUS frame, the log tag and the two thread names are the only literals; the words shown
+    # on the screen, the SET frame and the log lines are PortableKeys'.
+    for t in re.findall(r'"(?:[^"\\]|\\.)*"', pks):
+        if t not in (STATUS_LIT, '"NowhereChooser"', '"portable-keys-read"', '"portable-keys-set"'):
+            fl.append('showPortableKeys holds the string literal %s (the words are PortableKeys\')' % t)
 if pkm is None: fl.append('showPortableKeysMore not found')
 else:
     if not pkm.startswith('LinearLayoutll=menuScreen(PortableKeys.TITLE,null);'): fl.append('showPortableKeysMore is not menuScreen(PortableKeys.TITLE, null)')
@@ -622,13 +687,36 @@ else:
 if code.count('showPortableKeysMore(') != 2: fl.append('showPortableKeysMore( appears %d times in ProfileActivity, want 2 (its declaration and More)' % code.count('showPortableKeysMore('))
 pin('portable-words', fl)
 
-# portable-nodaemon
+# portable-daemon (NWP-20261228-18): STATUS and SET only through RelayCalls.untilNotBusy, 4 asks 2000 ms apart, off the
+# UI thread, each followed by its one log line; More asks nothing.
 fl = []
-for nm, b in (('showPortableKeys', pks), ('showPortableKeysMore', pkm)):
-    if b is None: fl.append('%s not found' % nm); continue
-    for t in ('DaemonSocket', 'sendDaemon', 'roundTripLines', 'newThread(', 'Executor', '.execute('):
-        if t in b: fl.append('%s holds %s' % (nm, t))
-pin('portable-nodaemon', fl)
+if pkm is None: fl.append('showPortableKeysMore not found')
+else:
+    for t in ('DaemonSocket', 'sendDaemon', 'roundTrip', 'newThread(', 'Executor', '.execute('):
+        if t in pkm: fl.append('showPortableKeysMore holds %s' % t)
+if pks is None: fl.append('showPortableKeys not found')
+else:
+    thr = bodies(pks, 'newThread'); ui = bodies(pks, 'runOnUiThread')
+    for t in ('sendDaemon', 'roundTripLines', 'Executor', '.execute('):
+        if t in pks: fl.append('showPortableKeys holds %s' % t)
+    ask = re.compile(r'finalString(\w+)=RelayCalls\.untilNotBusy\(\(\)->DaemonSocket\.roundTrip\((' + re.escape(STATUS_LIT)
+                     + r'|PortableKeys\.setFrame\((\w+)\)),DaemonReadCap\.LONG_MS\),4,(\w+)->\{try\{Thread\.sleep\(\4\);\}'
+                     r'catch\(InterruptedException(\w+)\)\{Thread\.currentThread\(\)\.interrupt\(\);\}\},2000\);'
+                     r'Log\.i\("NowhereChooser",PortableKeys\.(readLog|setLog)\(')
+    asks = list(ask.finditer(pks)); st = se = 0
+    for a in asks:
+        if not inside(thr, a.start()) or inside(ui, a.start()): fl.append('a %s ask is not inside a new Thread, off the UI thread' % a.group(2)[:24])
+        if a.group(2) == STATUS_LIT:
+            st += 1
+            if a.group(6) != 'readLog' or not pks[a.end():].startswith(a.group(1) + '));'): fl.append('a STATUS read is not logged by PortableKeys.readLog(<reply>)')
+        else:
+            se += 1
+            if a.group(6) != 'setLog' or not pks[a.end():].startswith('%s,%s));' % (a.group(3), a.group(1))): fl.append('the SET is not logged by PortableKeys.setLog(<on>, <reply>)')
+    if st != 2: fl.append('PORTABLE-KEYS-STATUS is asked through untilNotBusy %d times, want 2 (the read, the re-read after a set)' % st)
+    if se != 1: fl.append('PortableKeys.setFrame is sent through untilNotBusy %d times, want 1' % se)
+    for t, want in (('DaemonSocket.', st + se), ('roundTrip(', st + se), (STATUS_LIT, st), ('PortableKeys.setFrame(', se), ('untilNotBusy(', st + se)):
+        if pks.count(t) != want: fl.append('showPortableKeys holds %s %d times, want %d (each inside one untilNotBusy ask)' % (t, pks.count(t), want))
+pin('portable-daemon', fl)
 
 bad = 0
 for k in res:
@@ -782,18 +870,31 @@ mut_s2 || fails=$((fails+1))
 # NWP-20261223-12: Portable app keys.
 mut "Q1 the switch can be turned on before both editions ship" pk "CASE K2-held-off" \
   's/static final boolean BOTH_EDITIONS_SHIP = false;/static final boolean BOTH_EDITIONS_SHIP = true;/' || fails=$((fails+1))
-mut "Q2 the switch drawn on" pk "CASE K2-off-at-draw" \
-  's/(static boolean checkedAtDraw\(\) \{\n\s*return )false;/${1}true;/' || fails=$((fails+1))
+# NWP-20261228-18: Q2, Q5 and Q7 re-pointed at the members that replaced checkedAtDraw and the no-daemon page.
+mut "Q2 the switch drawn on for a stored OFF" pk "CASE K2-checked-at" \
+  's/return Boolean\.TRUE\.equals\(stored\);/return stored != null;/' || fails=$((fails+1))
 mut "Q3 a risk line dropped from the switch" pk "CASE K3-at-switch" \
   's/return new String\[\]\{WHAT, RISK_PASSPHRASE, RISK_SOFTWARE, HARDWARE_APPS, RECOMMEND\};/return new String[]{WHAT, RISK_PASSPHRASE, HARDWARE_APPS, RECOMMEND};/' || fails=$((fails+1))
 mut "Q4 the security key required" pk "CASE K4-recommend-not-required" \
   's/"We recommend a security key\. You can turn this on without one\."/"We recommend a security key. You need one to turn this on."/' || fails=$((fails+1))
-mut "Q5 the switch enabled" pa "PIN portable-switch" \
-  's/sw\.setEnabled\(PortableKeys\.canTurnOn\(\)\);/sw.setEnabled(true);/' || fails=$((fails+1))
+mut "Q5 the switch drawn enabled before the read" pa "PIN portable-switch" \
+  's/sw\.setChecked\(false\);\n(\s*)sw\.setEnabled\(false\);/sw.setChecked(false);\n${1}sw.setEnabled(true);/' || fails=$((fails+1))
 mut "Q6 the row without its guard" pa "PIN portable-row" \
   's/if \(SettingsRows\.portableKeys\(st, offline, hasName\)\) \{ labels\.add\("Portable app keys"\);/{ labels.add("Portable app keys");/' || fails=$((fails+1))
-mut "Q7 the page asks the daemon" pa "PIN portable-nodaemon" \
-  's/(private void showPortableKeys\(\) \{\n)/$1        DaemonSocket.roundTripLines("PORTABLE-KEYS\\n", DaemonReadCap.LONG_MS);\n/' || fails=$((fails+1))
+mut "Q7 the STATUS read on the UI thread" pa "PIN portable-daemon" \
+  's/\n        new Thread\(\(\) -> \{(\n            final String reply = RelayCalls\.untilNotBusy\(.*?\n        \}), "portable-keys-read"\)\.start\(\);/\n        {$1/s' || fails=$((fails+1))
+mut "Q8 enabledAt ignores the gate" pk "CASE K2-enabled-at" \
+  's/return stored != null && \(canTurnOn\(\) \|\| stored\);/return stored != null;/' || fails=$((fails+1))
+mut "Q9 a BUSY status read as OFF" pk "CASE K2-stored" \
+  's/if \("OFF"\.equals\(statusReply\) \|\| "NONE"\.equals\(statusReply\)\)/if ("OFF".equals(statusReply) || "NONE".equals(statusReply) || "BUSY".equals(statusReply))/' || fails=$((fails+1))
+mut "Q10 the listener attached before the read" pa "PIN portable-switch" \
+  's/(\n(\s*)new Thread\(\(\) -> \{\n\s*final String reply = RelayCalls\.untilNotBusy\()/\n${2}sw.setOnCheckedChangeListener(onChange[0]);$1/' || fails=$((fails+1))
+mut "Q11 the SET sent without untilNotBusy" pa "PIN portable-daemon" \
+  's/RelayCalls\.untilNotBusy\(\n\s*\(\) -> (DaemonSocket\.roundTrip\(PortableKeys\.setFrame\(on\), DaemonReadCap\.LONG_MS\)), 4, ms -> \{\n.*?\n\s*\}, 2000\);/$1;/s' || fails=$((fails+1))
+mut "Q12 afterSet treats ERR-NEEDKEY as OK" pk "CASE K2-after-set" \
+  's/if \("OK"\.equals\(reply\)\) return null;/if ("OK".equals(reply) || "ERR-NEEDKEY".equals(reply)) return null;/' || fails=$((fails+1))
+mut "Q13 BOTH_EDITIONS_SHIP true, so canTurnOn opens" pk "CASE K2-held-off" \
+  's/(static boolean canTurnOn\(\) \{\n\s*return )BOTH_EDITIONS_SHIP;/${1}true;/' || fails=$((fails+1))
 mut "C1 a comment-only edit (control)" pa - \
   's/(private void showSettings\(\) \{\n)/$1        \/\/ a comment that changes nothing; showSecurity(); "Delete this profile"\n/' || fails=$((fails+1))
 if [ "$fails" -ne 0 ]; then echo "FAILED: $fails mutant(s) not convicted"; exit 1; fi

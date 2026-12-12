@@ -34,6 +34,14 @@ final class HealthNotice {
      * GET-HEALTH answers BLANK, which is not a usable line and reads as KEEP.
      */
     static int offer(List<String> healthLines, String fixReply) {
+        return offerFor(RULE_ID, healthLines, fixReply);
+    }
+
+    /**
+     * NWP-20261227-10: {@link #offer} for the rule {@code ruleId}, so another rule's notice (SaveHealthNotice) reads
+     * its own line with the same verdicts, the same KEEP and the same 60 s second stage.
+     */
+    static int offerFor(String ruleId, List<String> healthLines, String fixReply) {
         if (healthLines == null) return KEEP;
         String verdict = null;
         long checkAge = -1;
@@ -46,7 +54,7 @@ final class HealthNotice {
             if (f.length != 3 || !knownVerdict(f[1])) continue;
             long age;
             try { age = Long.parseLong(f[2]); } catch (NumberFormatException e) { continue; }
-            if (f[0].equals(RULE_ID)) {
+            if (f[0].equals(ruleId)) {
                 if (verdict == null) { verdict = f[1]; checkAge = age; }
             } else if (f[1].equals("CLEAR") || f[1].equals("NOT-APPLICABLE")) {
                 cancelSeen = true;

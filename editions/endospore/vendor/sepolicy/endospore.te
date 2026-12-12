@@ -78,6 +78,26 @@ allow endospore_priv {
     input_service
     wifi_service
 }:service_manager find;
+# permissionmgr_service (NWP-20261227-14): roamd's np.GrantPerms (editions/endospore/vendor/helpers) grants the
+# sign-in's runtime permissions in one app_process through IPermissionManager, which it looks up by the name
+# "permissionmgr". `pm grant` never needed this: it reaches the permission manager inside system_server through
+# package_service. Without the find the helper prints `ERR noservice` and roamd falls back to one `pm grant` per line.
+allow endospore_priv permissionmgr_service:service_manager find;
+# shortcut_service (NWP-20261210-35): roamd's shortcut_apply (grant) and shortcut_late (odrestore) run `cmd shortcut
+# unload-user` before they place a profile's pinned home-screen shortcuts, and cmd looks the service up by the name
+# "shortcut". Without the find, cmd prints `Can't find service shortcut`, both steps log `unload-failed` and place
+# nothing, and Launcher3 drops the shortcut's home-screen row at landing: every pinned shortcut is lost at every
+# sign-in on Endospore (SEEN denied on lynx 2026120802, enforcing, 2026-12-10). Diaspore's roamd runs as su:s0.
+# The call itself is covered by binder_call(endospore_priv, system_server) below.
+allow endospore_priv shortcut_service:service_manager find;
+# shortcut_manager_icons (NWP-20261210-36): after the place, shortcut_apply and shortcut_late run `restorecon -R` on
+# /data/system_ce/<n>/shortcut_service, whose bitmaps/ subtree file_contexts labels shortcut_manager_icons. roamd made
+# those nodes (system_data_file; relabelfrom on its dirs and files is granted below), so the relabel needs relabelto on
+# the target. Without it restorecon fails, the placement is a placefail, the session is never marked applied, and its
+# seal keeps the OLD record: a pin added or removed in that session is lost (SEEN denied on lynx 2026121001, enforcing,
+# 2026-12-10, right after the find above let the unload through). system_server holds the same pair on this type.
+allow endospore_priv shortcut_manager_icons:dir { create_dir_perms relabelto };
+allow endospore_priv shortcut_manager_icons:file { create_file_perms relabelto };
 # wifi_service (NWP-20261217-17): roamd's read-only wifirecovery runs `dumpsys wifi` after a user switch; dumpsys first
 # checkService("wifi")s the WifiService, so it needs wifi_service:find, the same trap as input_service and `dumpsys
 # user` here. `dumpsys connectivity` is covered by connectivity_service above, and `ip` and `ping` by

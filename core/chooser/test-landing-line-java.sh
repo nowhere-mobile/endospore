@@ -91,6 +91,17 @@
 # notification stay inert; Stop is enabled on !ended && !waiting; tapStop's paused arm calls SweepHold.stop() and
 # LandingLine.Sweep.stop(sweep), with no requestStop, and tells Your apps. P25 reads the running Stop after that arm.
 # M111-M125 name the case or pin that convicts them.
+# NWP-20261227-30 (backlog "A sign-in's Auto sweep ran but its landing card never appeared"): every landing-card
+# decision sends one LANDING-CARD note, which core/agent/landing_card.go writes to login.log. C1-C8 run why() (null
+# exactly where show() is true, else not-landing, no-apps, no-serial, stamp-equal, in that order); C9 compares
+# LandingLine.CARD_CODES with landing_card.go's landingCardCodes, in order. P27 pins each note in its branch: "held"
+# in the held return on LANDING read and not removed, "resumed" after the Resume arm on any pass, "adopted",
+# "started" after the startActivity then the 10 s not-drawn check against LandingNoticeActivity.createdFor, why() or
+# "wifi-wait" (the Q042 gate's flag) on the landing pass, "failed" in the catch, the waiting card's three, and the
+# card's first start setting createdFor and sending "drawn" on its own thread, never on a reopen. L1-L7 convict them.
+# N0-N5 (RF-001) RUN landingCardNote, lifted as written, against the real DaemonSocket.java over a stub LocalSocket: a
+# connect that never returns, and a slow connect then a slow reply, each hold the caller at most NOTE_CAP_MS (2 s).
+# L8 (the send on the caller's thread, the old shape: 8 s) and L9 (within with no cap) convict them.
 # The merger's full javac / `m NowhereChooser` covers UnarchiveService, LandingNoticeActivity and ProfileActivity.
 #
 # What this does NOT prove: the card on a handset in both looks (sign-ins with 2 and with 12 Auto apps pending: the
@@ -133,6 +144,21 @@ PA="$SRC/ProfileActivity.java"; MF="$HERE/AndroidManifest.xml"; CASES="$HERE/tes
 for f in "$CASES" "$US" "$MF" "$PA" "$AD"; do
   if [ ! -f "$f" ]; then echo "test-landing-line-java: FAIL -- $f is missing"; exit 2; fi
 done
+
+# NWP-20261227-30: core/agent/landing_card.go's landingCardCodes, in order, space-joined. LandingLineCases C9 compares
+# LandingLine.CARD_CODES with it; an array that is not read passes nothing, and C9 fails.
+GOCARD="$HERE/../agent/landing_card.go"
+GOCODES=$(python3 - "$GOCARD" <<'PY'
+import re, sys
+try:
+    s = open(sys.argv[1], encoding='utf-8').read()
+except OSError:
+    sys.exit(0)
+m = re.search(r'var landingCardCodes = \[\.\.\.\]string\{(.*?)\n\}', s, re.S)
+if m:
+    print(' '.join(re.findall(r'"([^"]*)"', m.group(1))))
+PY
+)
 
 # NWP-20261218-16: the stopping cases, generated inside $W and compiled with LandingLine.java next to LandingLineCases.
 STOPDIR=$(mktemp -d -p "$W") || exit 2
@@ -242,6 +268,217 @@ public class LandingStoppingCases {
 }
 JAVA
 
+# NWP-20261227-30 (RF-001): landingCardNote RUN against the real DaemonSocket.java over a stub LocalSocket, generated
+# inside $W. The method and procSecs are lifted from UnarchiveService.java as written. N1 a prompt reply: the request
+# bytes; N2 a connect that never returns: back by NOTE_CAP_MS (DaemonSocket.connect alone waits 8 s); N3 a slow
+# connect then a slow reply, 1.5 s each: back by NOTE_CAP_MS; N4 a refused connect: no throw; N5 procSecs clamps.
+NOTEDIR=$(mktemp -d -p "$W") || exit 2
+mkdir -p "$NOTEDIR/android/net" "$NOTEDIR/android/util" "$NOTEDIR/android/os" || exit 2
+cat >"$NOTEDIR/android/net/LocalSocketAddress.java" <<'JAVA'
+package android.net;
+
+public class LocalSocketAddress {
+    public enum Namespace { ABSTRACT, RESERVED, FILESYSTEM }
+    public LocalSocketAddress(String name, Namespace namespace) {}
+}
+JAVA
+cat >"$NOTEDIR/android/net/LocalSocket.java" <<'JAVA'
+package android.net;
+
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.SocketTimeoutException;
+import java.util.concurrent.CountDownLatch;
+
+/** Test stub: connect() as {@link #mode} says; the reply "OK\n" comes {@link #replyMs} after the first read, or
+ *  SocketTimeoutException at the read timeout, as a real socket does. {@link #sent} holds the last request. */
+public class LocalSocket {
+    public enum Mode { INSTANT, BLOCK, LATE, THROW }
+    public static volatile Mode mode = Mode.INSTANT;
+    public static volatile long connectMs;
+    public static volatile long replyMs;
+    public static volatile String sent = "";
+    public static final CountDownLatch NEVER = new CountDownLatch(1);
+
+    private volatile int soMs;
+    private final ByteArrayOutputStream out = new ByteArrayOutputStream();
+
+    static void sleep(long ms) {
+        long end = System.nanoTime() + ms * 1_000_000L;
+        for (long left; (left = end - System.nanoTime()) > 0; ) {
+            try { Thread.sleep(Math.max(1L, left / 1_000_000L)); } catch (InterruptedException ignore) {}
+        }
+    }
+
+    public void connect(LocalSocketAddress a) throws IOException {
+        switch (mode) {
+            case BLOCK:
+                for (;;) { try { NEVER.await(); return; } catch (InterruptedException ignore) {} }
+            case LATE: sleep(connectMs); return;
+            case THROW: throw new IOException("connect refused");
+            default: return;
+        }
+    }
+
+    public void setSoTimeout(int ms) { soMs = ms; }
+
+    public OutputStream getOutputStream() {
+        return new OutputStream() {
+            @Override public void write(int b) { out.write(b); }
+            @Override public void flush() { sent = out.toString(java.nio.charset.StandardCharsets.UTF_8); }
+        };
+    }
+
+    public InputStream getInputStream() {
+        final byte[] reply = "OK\n".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        return new InputStream() {
+            int at = 0;
+            @Override public int read() throws IOException {
+                if (at == 0) {
+                    if (soMs > 0 && replyMs > soMs) { sleep(soMs); throw new SocketTimeoutException("read timed out"); }
+                    sleep(replyMs);
+                }
+                return at < reply.length ? reply[at++] : -1;
+            }
+            @Override public int available() { return at == 0 ? 0 : reply.length - at; }
+        };
+    }
+
+    public void close() {}
+}
+JAVA
+cat >"$NOTEDIR/android/util/Log.java" <<'JAVA'
+package android.util;
+
+public final class Log {
+    public static int w(String t, String m) { return 0; }
+    public static int e(String t, String m) { return 0; }
+}
+JAVA
+cat >"$NOTEDIR/android/os/SystemClock.java" <<'JAVA'
+package android.os;
+
+public final class SystemClock {
+    public static volatile long now = 100_000L;
+    public static long elapsedRealtime() { return now; }
+}
+JAVA
+cat >"$NOTEDIR/android/os/Process.java" <<'JAVA'
+package android.os;
+
+public final class Process {
+    public static volatile long start = 40_000L;
+    public static long getStartElapsedRealtime() { return start; }
+}
+JAVA
+cat >"$NOTEDIR/LandingNoteCases.java" <<'JAVA'
+package com.nowhere.chooser;
+
+import android.net.LocalSocket;
+
+/** NWP-20261227-30 (RF-001): landingCardNote's wait, run (test-landing-line-java.sh). Each call runs on a watched
+ *  daemon thread, so a note that never returns fails its case instead of hanging the suite. */
+public class LandingNoteCases {
+    static int fails = 0;
+    static final long SLACK_MS = 600L;
+
+    static void ok(String what, boolean good, String detail) {
+        if (good) { System.out.println("ok " + what); return; }
+        fails++;
+        System.out.println("FAIL " + what + ": " + detail);
+    }
+
+    /** Runs one note; returns the ms the caller was held, or -1 when it was still held at the watch's end. */
+    static long held(String code, int rows) {
+        final Throwable[] thrown = {null};
+        Thread t = new Thread(() -> {
+            try { LandingNoteHost.landingCardNote(code, rows); } catch (Throwable e) { thrown[0] = e; }
+        }, "landing-note-case");
+        t.setDaemon(true);
+        long t0 = System.nanoTime();
+        t.start();
+        try { t.join(LandingLine.NOTE_CAP_MS + 3_000L); } catch (InterruptedException e) { return -1; }
+        if (t.isAlive()) return -1;
+        if (thrown[0] != null) { fails++; System.out.println("FAIL " + code + " threw " + thrown[0]); }
+        return (System.nanoTime() - t0) / 1_000_000L;
+    }
+
+    static void bounded(String what, long ms) {
+        long cap = LandingLine.NOTE_CAP_MS + SLACK_MS;
+        ok(what, ms >= 0 && ms <= cap, ms < 0 ? "still held after " + (LandingLine.NOTE_CAP_MS + 3_000L) + " ms"
+                : "held " + ms + " ms; the cap is " + LandingLine.NOTE_CAP_MS + " ms (+" + SLACK_MS + " ms slack)");
+    }
+
+    public static void main(String[] a) {
+        ok("N0 NOTE_CAP_MS is 2000", LandingLine.NOTE_CAP_MS == 2_000L, "it is " + LandingLine.NOTE_CAP_MS);
+
+        LocalSocket.mode = LocalSocket.Mode.INSTANT; LocalSocket.replyMs = 0;
+        long n1 = held("held", 3);
+        ok("N1 a prompt reply returns at once", n1 >= 0 && n1 < 1_000L, "held " + n1 + " ms");
+        ok("N1 the request is LANDING-CARD, the code, the rows and the seconds",
+                "LANDING-CARD\nheld 3 60\n".equals(LocalSocket.sent), "sent \"" + LocalSocket.sent + "\"");
+
+        LocalSocket.mode = LocalSocket.Mode.BLOCK;
+        bounded("N2 a connect that never returns holds the caller at most NOTE_CAP_MS", held("started", 4));
+
+        LocalSocket.mode = LocalSocket.Mode.LATE; LocalSocket.connectMs = 1_500L; LocalSocket.replyMs = 1_500L;
+        bounded("N3 a slow connect then a slow reply hold the caller at most NOTE_CAP_MS", held("drawn", 4));
+
+        LocalSocket.mode = LocalSocket.Mode.THROW; LocalSocket.replyMs = 0;
+        long n4 = held("failed", 1);
+        ok("N4 a refused connect returns, and does not throw", n4 >= 0 && n4 < 1_000L, "held " + n4 + " ms");
+
+        LocalSocket.mode = LocalSocket.Mode.INSTANT; LocalSocket.sent = "";
+        android.os.SystemClock.now = 1_000_000_000L; android.os.Process.start = 0L;
+        held("resumed", 0);
+        ok("N5 procSecs clamps to 86400", "LANDING-CARD\nresumed 0 86400\n".equals(LocalSocket.sent),
+                "sent \"" + LocalSocket.sent + "\"");
+        android.os.SystemClock.now = 1_000L; android.os.Process.start = 5_000L; LocalSocket.sent = "";
+        held("resumed", 0);
+        ok("N5 procSecs clamps to 0", "LANDING-CARD\nresumed 0 0\n".equals(LocalSocket.sent),
+                "sent \"" + LocalSocket.sent + "\"");
+
+        System.out.println(fails == 0 ? "ok N0-N5 the landing-card note's wait" : "FAIL " + fails + " note case(s)");
+        System.exit(fails == 0 ? 0 : 1);
+    }
+}
+JAVA
+
+notes() { # notes <UnarchiveService.java> <LandingLine.java> [quiet]: 0 pass, 1 a case failed, 2 extract or compile
+  local us=$1 ll=$2 quiet=${3:-} d out rc=0
+  d=$(mktemp -d -p "$W") || return 2
+  if ! python3 - "$us" "$d/LandingNoteHost.java" <<'PY'
+import io, sys
+s = io.open(sys.argv[1], encoding='utf-8').read()
+def method(sig):
+    i = s.find(sig)
+    if i < 0 or s.count(sig) != 1:
+        sys.exit('no one %s in UnarchiveService.java' % sig)
+    j = s.index('{', i); depth = 0
+    for k in range(j, len(s)):
+        depth += {'{': 1, '}': -1}.get(s[k], 0)
+        if depth == 0:
+            return s[i:k + 1]
+    sys.exit('%s has no end' % sig)
+body = method('static void landingCardNote(String code, int rows) {') + '\n\n    ' + method('private static long procSecs() {')
+io.open(sys.argv[2], 'w', encoding='utf-8').write(
+    'package com.nowhere.chooser;\n\nfinal class LandingNoteHost {\n    ' + body + '\n}\n')
+PY
+  then rm -rf "$d"; return 2; fi
+  if ! out=$("$JAVAC" -J-Djava.io.tmpdir="$W" -encoding UTF-8 -d "$d" "$ll" "$AD" "$SRC/DaemonSocket.java" \
+      "$d/LandingNoteHost.java" "$NOTEDIR/LandingNoteCases.java" "$NOTEDIR"/android/*/*.java 2>&1); then
+    [ -z "$quiet" ] && printf '%s\n' "$out"
+    rm -rf "$d"; return 2
+  fi
+  out=$("$JAVA" -Djava.io.tmpdir="$W" -Dfile.encoding=UTF-8 -Dstdout.encoding=UTF-8 -cp "$d" \
+    com.nowhere.chooser.LandingNoteCases 2>&1) || rc=1
+  [ -z "$quiet" ] && printf '%s\n' "$out"
+  rm -rf "$d"
+  return "$rc"
+}
+
 cases() { # cases <LandingLine.java> [quiet]: 0 pass, 1 a case failed, 2 did not compile
   local ll=$1 quiet=${2:-} cls out rc=0
   cls=$(mktemp -d -p "$W") || return 2
@@ -253,8 +490,8 @@ cases() { # cases <LandingLine.java> [quiet]: 0 pass, 1 a case failed, 2 did not
     [ -z "$quiet" ] && printf '%s\n' "$out"
     rm -rf "$cls"; return 2
   fi
-  out=$("$JAVA" -Djava.io.tmpdir="$W" -Dfile.encoding=UTF-8 -Dstdout.encoding=UTF-8 -cp "$cls" \
-    com.nowhere.chooser.LandingLineCases 2>&1) || rc=$?
+  out=$("$JAVA" -Djava.io.tmpdir="$W" -Dfile.encoding=UTF-8 -Dstdout.encoding=UTF-8 -Dnowhere.landingCodes="$GOCODES" \
+    -cp "$cls" com.nowhere.chooser.LandingLineCases 2>&1) || rc=$?
   [ -z "$quiet" ] && printf '%s\n' "$out"
   # NWP-20261218-16: the stopping cases; a failure here fails the run as a LandingLineCases failure does.
   out=$("$JAVA" -Djava.io.tmpdir="$W" -Dfile.encoding=UTF-8 -Dstdout.encoding=UTF-8 -cp "$cls" \
@@ -937,10 +1174,146 @@ if os.path.isfile(la_path):
             if 'requestStop(' in arm or arm.count('sendBroadcast(') != 1:
                 bad.append('(P26) tapStop\'s paused arm records a stop request or sends more than one broadcast')
 
+# P27 (NWP-20261227-30, backlog "A sign-in's Auto sweep ran but its landing card never appeared"): each landing-card
+# decision sends one LANDING-CARD note in its own branch, and the card's first start records createdFor and "drawn".
+def note(c):
+    return 'landingCardNote("%s"' % c
+ll27 = strip(io.open(ll_path, encoding='utf-8').read()) if os.path.isfile(ll_path) else ''
+m27 = re.search(r'static final String\[\] CARD_CODES = \{(.*?)\};', ll27, re.S)
+codes27 = re.findall(r'"([^"]*)"', m27.group(1)) if m27 else []
+if not codes27:
+    bad.append('(P27) LandingLine has no CARD_CODES array')
+for c in ('held', 'resumed', 'adopted', 'started', 'failed'):
+    if sweep.count(note(c)) != 1:
+        bad.append('(P27) sweepAuto sends %s %d times, not once' % (note(c), sweep.count(note(c))))
+# held: inside the held return, before its return, on LANDING read but not removed
+hi = sweep.find('if (!byHand && SweepHold.held()) {')
+if hi < 0:
+    bad.append('(P27) sweepAuto has no held return')
+else:
+    h0, h1 = block(sweep, hi)
+    hb = sweep[h0:h1]
+    if not (0 <= hb.find('LANDING.get()') < hb.find(note('held')) < hb.find('return;')) or 'LANDING.remove' in hb \
+            or not re.search(r'if \(\w+ != null && \w+\) landingCardNote\("held", 0\);', hb):
+        bad.append('(P27) the held return does not send "held" before its return, only when LANDING is true, without removing it')
+# the landing value is kept before the Resume arm; "resumed" is sent inside it
+lp = sweep.find('final boolean landingPass = landing;')
+ri = sweep.find('if (resumed != 0L) {')
+if not (0 <= sweep.find('LANDING.remove();') < lp < sweep.find('long resumed = SweepHold.takeResumed();') < ri):
+    bad.append('(P27) final boolean landingPass = landing; is not kept after LANDING.remove() and before the Resume arm')
+else:
+    r0, r1 = block(sweep, ri)
+    rn = sweep[r1:].lstrip()
+    if not rn.startswith('if (resumed != 0L) {'):
+        bad.append('(P27) the Resume arm is not followed by its "resumed" note')
+    else:
+        n0, n1 = block(sweep, r1)
+        if note('resumed') not in sweep[n0:n1] or 'landingPass' in sweep[n0:n1]:
+            bad.append('(P27) the Resume arm does not send "resumed" whatever the pass')
+sh27 = sweep.find('if (LandingLine.show(landing, work.size(), shownFor, serial)) {')
+if sh27 < 0 or 'String shownFor = readLandingStamp(stamp);' not in sweep:
+    bad.append('(P27) show() and why() do not read one shownFor = readLandingStamp(stamp)')
+else:
+    b0, b1 = block(sweep, sh27)
+    shb = sweep[b0:b1]
+    go = shb.find('LandingLine.Sweep.go(waitCard);')
+    el = shb.find('else {', go)
+    if not (0 <= go < shb.find(note('adopted')) < el):
+        bad.append('(P27) the adopt path does not send "adopted"')
+    st = shb.find('startActivity(')
+    se = shb.find(';', st)
+    sn = shb.find(note('started'))
+    dc = shb.find('landingCardDrawnCheck(card, cardRows.length);')
+    if not (0 <= el < st < se < sn < dc) or 'landingCardNote("started", cardRows.length);' not in shb:
+        bad.append('(P27) "started" is not sent after the startActivity statement, then landingCardDrawnCheck(card, cardRows.length)')
+    tail = sweep[b1:].lstrip()
+    if tail.startswith('else if (waitCard != 0L) {'):
+        e0, e1 = block(sweep, b1)
+        after = sweep[e1:]
+        why = 'String why = LandingLine.why(landing, work.size(), shownFor, serial);'
+        wn = 'if (landingPass && why != null) landingCardNote(wifiWait ? "wifi-wait" : why, work.size());'
+        cat = after.find('catch (Throwable')
+        if not (0 <= after.find(why) < after.find(wn) < cat):
+            bad.append('(P27) the try does not send why() (or "wifi-wait") on the landing pass after the show chain')
+        else:
+            c0, c1 = block(after, cat)
+            if 'if (landingPass) landingCardNote("failed", noteRows);' not in after[c0:c1]:
+                bad.append('(P27) the card block\'s catch does not send "failed" on the landing pass')
+# wifi-wait: the flag is set only inside the Q042 gate block
+g27 = sweep.find('if (!work.isEmpty() && !AutoSweepNet.mayFetch(')
+if g27 >= 0:
+    gb0, gb1 = block(sweep, g27)
+    if 'boolean wifiWait = false;' not in sweep[:g27] or sweep.count('wifiWait = true;') != 1 \
+            or 'wifiWait = true;' not in sweep[gb0:gb1]:
+        bad.append('(P27) the "wifi-wait" flag is not set once, inside the Q042 gate block')
+# showWaitingCard: refused, gone, started after its start
+wi = src.find('private void showWaitingCard(long ticket) {')
+if wi >= 0:
+    w0, w1 = block(src, wi)
+    wc27 = src[w0:w1]
+    for c, at in (('waiting-refused', 'if (w == 0L) {'), ('waiting-gone', 'if (LandingLine.Sweep.gone(w)) {')):
+        a = wc27.find(at)
+        if a < 0:
+            bad.append('(P27) showWaitingCard has no %s' % at)
+            continue
+        a0, a1 = block(wc27, a)
+        ab = wc27[a0:a1]
+        if not (0 <= ab.find(note(c)) < ab.find('return;')):
+            bad.append('(P27) showWaitingCard does not send "%s" in %s before its return' % (c, at))
+    st = wc27.find('startActivity(')
+    if not (0 <= st < wc27.find(';', st) < wc27.find(note('waiting-started'))):
+        bad.append('(P27) showWaitingCard does not send "waiting-started" after its startActivity')
+# the helpers
+for sig, wants in (
+        ('static void landingCardNote(String code, int rows) {',
+         ('final long secs = procSecs();',
+          'LandingLine.within(LandingLine.NOTE_CAP_MS, () -> DaemonSocket.roundTrip(',
+          '"LANDING-CARD\\n" + code + " " + rows + " " + secs + "\\n", (int) LandingLine.NOTE_CAP_MS));',
+          'catch (Throwable')),
+        ('private static long procSecs() {',
+         ('android.os.SystemClock.elapsedRealtime() - android.os.Process.getStartElapsedRealtime()', '86400L')),
+        ('private static void landingCardDrawnCheck(long card, int rows) {',
+         ('Thread.sleep(LandingLine.DRAWN_CHECK_MS);',
+          'if (LandingNoticeActivity.createdFor != card) landingCardNote("not-drawn", rows);'))):
+    i = src.find(sig)
+    if i < 0 or src.count(sig) != 1:
+        bad.append('(P27) UnarchiveService has no one %s' % sig)
+        continue
+    f0, f1 = block(src, i)
+    for t in wants:
+        if t not in src[f0:f1]:
+            bad.append('(P27) %s does not hold %s' % (sig, t))
+# every code is in CARD_CODES, and every code is sent somewhere (why() returns four of them)
+la27 = strip(io.open(la_path, encoding='utf-8').read()) if os.path.isfile(la_path) else ''
+sent = set(re.findall(r'landingCardNote\("([^"]+)"', src + la27)) | {'wifi-wait'}
+wi27 = ll27.find('static String why(')
+whys = set(re.findall(r'return "([^"]+)";', ll27[wi27:block(ll27, wi27)[1]])) if wi27 >= 0 else set()
+if codes27 and (sent | whys) != set(codes27):
+    bad.append('(P27) the codes sent %s are not CARD_CODES %s' % (sorted(sent | whys), sorted(codes27)))
+# LandingNoticeActivity: createdFor and "drawn" on a first start only
+if 'static volatile long createdFor;' not in la27 or len(re.findall(r'\bcreatedFor = ', la27)) != 1:
+    bad.append('(P27) LandingNoticeActivity does not declare static volatile long createdFor and set it once')
+ri27 = la27.find('if (getIntent() != null && getIntent().getBooleanExtra(EXTRA_REOPEN, false)) {')
+if ri27 < 0:
+    bad.append('(P27) LandingNoticeActivity.onCreate has no EXTRA_REOPEN arm')
+else:
+    q0, q1 = block(la27, ri27)
+    rest = la27[q1:].lstrip()
+    if 'createdFor' in la27[q0:q1] or 'landingCardNote' in la27[q0:q1] or not rest.startswith('else {'):
+        bad.append('(P27) the reopen arm sets createdFor or sends a note, or has no else')
+    else:
+        e0, e1 = block(la27, q1)
+        eb = la27[e0:e1]
+        sw = eb.find('sweep = getIntent().getLongExtra(EXTRA_SWEEP, 0L);')
+        cf = eb.find('createdFor = sweep;')
+        dn = eb.find('UnarchiveService.landingCardNote("drawn", ')
+        if not (0 <= sw < cf < dn) or 'new Thread(' not in eb[cf:dn]:
+            bad.append('(P27) the first start does not set createdFor = sweep, then send "drawn" on a new Thread')
+
 for b in bad: print('PIN FAILED: ' + b)
-if not bad: print('ok P1-P26 the LANDING flag, the sweepAuto block, the stamp, the manifest entry, the per-app broadcast, '
+if not bad: print('ok P1-P27 the LANDING flag, the sweepAuto block, the stamp, the manifest entry, the per-app broadcast, '
                   'the card, the Your apps hook, the Play services row, the kept row names, the outside tap, the installing state, the Got it at every size and a title that does not greet, a more row with no focus band, '
-                  'the stopping line, and the pausing line with Stop on a paused card')
+                  'the stopping line, the pausing line with Stop on a paused card, and the landing-card notes')
 sys.exit(1 if bad else 0)
 PY
 }
@@ -950,6 +1323,10 @@ suite() { # suite <LandingLine.java> <UnarchiveService.java> <AndroidManifest.xm
   local ll=$1 us=$2 mf=$3 la=$4 pa=$5 quiet=${6:-} rc=0 prc=0 pout
   cases "$ll" "$quiet" || rc=$?
   [ "$rc" -eq 2 ] && return 2
+  if [ -z "$quiet" ]; then # NWP-20261227-30 (RF-001): the note's wait; a mutant runs it only through notemutant
+    notes "$us" "$ll" || rc=$?
+    [ "$rc" -eq 2 ] && return 2
+  fi
   pout=$(pins "$us" "$mf" "$la" "$pa" "$ll" 2>&1) || prc=$?
   [ -z "$quiet" ] && [ -n "$pout" ] && printf '%s\n' "$pout"
   [ "$prc" -eq 2 ] && return 2
@@ -1134,5 +1511,41 @@ mutant "M122 tapStop returns on paused (P26)" la 'if \(LandingLine\.Sweep\.done\
 mutant "M123 the paused arm skips LandingLine.Sweep.stop (P26)" la '\n[^\n]*LandingLine\.Sweep\.stop\(sweep\);' '' P26
 mutant "M124 the paused arm records a stop request (P26)" la '(\n([ \t]*)LandingLine\.Sweep\.stop\(sweep\);)' '\1\n\2LandingLine.Sweep.requestStop(sweep, null);' P26
 mutant "M125 the paused arm does not tell Your apps (P26)" la '\n[^\n]*sendBroadcast\(new Intent\(UnarchiveService\.ACTION_SWEEP_STATE\)[^\n]*' '' P26
+# NWP-20261227-30: the landing-card notes. Each names the case or pin that convicts it.
+mutant "L1 \"started\" sent before the startActivity (P27)" us '(\n[^\n]*card = LandingLine\.Sweep\.begin\(cardRows\);)(.*?\.putExtra\(LandingNoticeActivity\.EXTRA_SWEEP, card\)\);)(\n[^\n]*landingCardNote\("started", cardRows\.length\);)' '\1\3\2' P27
+mutant "L2 why() checks no-serial before no-apps (C8)" ll '(\n[^\n]*if \(toFetch <= 0\) return "no-apps";)(\n[^\n]*if \(thisSignIn == null\) return "no-serial";)' '\2\1'
+mutant "L3 the not-drawn check compares up, not createdFor (P27)" us 'if \(LandingNoticeActivity\.createdFor != card\)' 'if (LandingNoticeActivity.up != card)' P27
+mutant "L4 createdFor set on the reopen path (P27)" la '(\n([ \t]*)sweep = open;)' '\1\n\2createdFor = open;' P27
+mutant "L5 the Java codes drift from landing_card.go's (C9)" ll '"no-serial", "stamp-equal", "drawn"' '"no-serial", "drawn", "stamp-equal"'
+mutant "L6 the held note sent whether or not the pass is the landing one (P27)" us 'if \((\w+) != null && \1\) landingCardNote\("held", 0\);' 'landingCardNote("held", 0);' P27
+mutant "L7 the wifi-wait flag never set (P27)" us '\n[ \t]*wifiWait = true;' '' P27
+# NWP-20261227-30 (RF-001): the note's wait. notes() alone convicts these (N2, N3), so they skip the rest of the suite.
+notemutant() { # notemutant <name> <which: ll|us> <python-regex> <replacement>
+  local name=$1 which=$2 pat=$3 rep=$4 d src orig mll mus rc=0
+  d=$(mktemp -d -p "$W") || return 1
+  mll="$d/LandingLine.java"; mus="$d/UnarchiveService.java"
+  cp "$LL" "$mll"; cp "$US" "$mus"
+  case "$which" in
+    ll) src=$mll; orig=$LL ;;
+    us) src=$mus; orig=$US ;;
+    *) echo "  $name: ⚠ unknown file '$which'"; fails=$((fails + 1)); rm -rf "$d"; return ;;
+  esac
+  python3 - "$src" "$pat" "$rep" <<'PY'
+import io, re, sys
+p, pat, rep = sys.argv[1:4]
+s = io.open(p, encoding='utf-8').read()
+io.open(p, 'w', encoding='utf-8').write(re.sub(pat, rep, s, count=1, flags=re.S))
+PY
+  if cmp -s "$src" "$orig"; then
+    echo "  $name: ⚠ NOT APPLIED"; fails=$((fails + 1)); rm -rf "$d"; return
+  fi
+  notes "$mus" "$mll" quiet; rc=$?
+  if [ "$rc" -eq 1 ]; then echo "  $name: convicted"
+  elif [ "$rc" -eq 0 ]; then echo "  $name: ⚠ SURVIVED"; fails=$((fails + 1))
+  else echo "  $name: ⚠ DID NOT COMPILE/EXTRACT"; fails=$((fails + 1)); fi
+  rm -rf "$d"
+}
+notemutant "L8 the note sends on the caller's thread, bounded by the socket alone (N2, N3)" us 'LandingLine\.within\(LandingLine\.NOTE_CAP_MS, \(\) -> (DaemonSocket\.roundTrip\([^;]*\))\);' '\1;'
+notemutant "L9 within waits for the send with no cap (N2, N3)" ll 'return done\.await\(Math\.max\(0L, capMs\), java\.util\.concurrent\.TimeUnit\.MILLISECONDS\);' 'done.await(); return true;'
 if [ "$fails" -ne 0 ]; then echo "test-landing-line-java: FAIL -- $fails mutant(s) not convicted"; exit 1; fi
 echo "test-landing-line-java: all mutants convicted"

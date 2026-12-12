@@ -1,0 +1,7 @@
+version 0.5.64
+previous 0.5.63
+- Shortcuts you pin to the home screen from a browser come back after you sign in again.
+- Your apps shows your apps in four groups: Installed, Auto, On-demand and Off.
+- A notice tells you when your latest changes aren't saved, with Back up now, and when apps stop installing, with Fix.
+- Installing your apps after sign-in keeps the phone cooler.
+- Gate Settings has a Back button at the bottom, like Help.

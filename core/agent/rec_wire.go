@@ -30,8 +30,10 @@ package main
 // (recDelDetect; only an "ok" verdict records), the merge with the remote deletion set, the prune at 90 days and the
 // union plan give the new call.set and call.del in NOWHERE_REC_OUT, and the live rows' table goes to the base path +
 // ".next". roamd pushes NOWHERE_REC_OUT as `<name>#rec` and only then runs `rec-save ... commit`, which renames ".next"
-// over the base. So the base advances only after the push. Exit codes: 0 out written, 3 nothing changed or the flag
-// off, 1 unread or doubt (nothing written), 2 usage.
+// over the base. So the base advances only after the push. Since NWP-20261228-05 the out dir carries every kind of one
+// push (`rec-save ... sms` writes the texts' files beside call.set, rec_text_save.go) and the commit advances every
+// kind's ".next" that exists. Exit codes: 0 out written, 3 nothing changed or the flag off, 1 unread or doubt (nothing
+// written), 2 usage.
 //
 // THE SESSION KEY (RF-001): rec-save makes no store read, so it cannot resolve the DK. At sign-in, with the flag on,
 // recPlanSigninCall writes the merge key (mergeKey(dk), not the DK) to recBaseFile(bare, pass, "callkey"), 0600, beside
@@ -336,7 +338,7 @@ func handleRecPlanDone(conn net.Conn, r *bufio.Reader, dest string) {
 	}
 	failed := c[3]
 	if failed == 0 {
-		if recWireAddIns(recWireFile(name, pass, "call"), plan+".ins") != nil {
+		if recWireAddIns(recWireFile(name, pass, "call"), plan+".ins", "call") != nil {
 			fmt.Fprint(os.Stderr, "[logind] rec-plan-done: err\n")
 			fmt.Fprint(conn, "ERR\n")
 			return
@@ -347,9 +349,10 @@ func handleRecPlanDone(conn net.Conn, r *bufio.Reader, dest string) {
 	fmt.Fprint(conn, "OK\n")
 }
 
-// recWireAddIns adds ins's `<id> TAB <digest>` pairs to the call base table f. No pairs, no .ins file or no base:
-// nothing to add (no base, no merge). A pair that is not two 32-hex values is skipped.
-func recWireAddIns(f, ins string) error {
+// recWireAddIns adds ins's `<id> TAB <digest>` pairs to the base table f of kind (call; since NWP-20261228-04 also sms
+// and mms, rec_text_wire.go). No pairs, no .ins file or no base of that kind: nothing to add (no base, no merge). A
+// pair that is not two 32-hex values is skipped.
+func recWireAddIns(f, ins, kind string) error {
 	b, err := os.ReadFile(ins)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
@@ -358,7 +361,7 @@ func recWireAddIns(f, ins string) error {
 		return err
 	}
 	var t recBaseTable
-	if !convergeRead(f, &t) || t.V != 1 || t.Kind != "call" {
+	if !convergeRead(f, &t) || t.V != 1 || t.Kind != kind {
 		return nil
 	}
 	if t.IDs == nil {
@@ -385,40 +388,52 @@ func recWireAddIns(f, ins string) error {
 // rec-save: the fold at each save, and the commit after the push
 // ---------------------------------------------------------------------------------------------------
 
-// recSaveRun is the rec-save verb: args are <store> <profile> <pass> <call|commit>. It returns the exit code (the
-// header's list).
+// recSaveRun is the rec-save verb: args are <store> <profile> <pass> <call|sms|commit>. It returns the exit code (the
+// header's list). The sms kind is recSaveText (rec_text_save.go), both text kinds from one sms-rows stdin.
 func recSaveRun(args []string, in io.Reader, out io.Writer) int {
 	if convergeMode() != cvOn {
 		return 3
 	}
-	if len(args) != 4 || strings.Contains(args[1], "#") || (args[3] != "call" && args[3] != "commit") {
-		fmt.Fprintln(out, "rec save: refused (usage: rec-save <store> <profile> <pass> <call|commit>)")
+	if len(args) != 4 || strings.Contains(args[1], "#") || (args[3] != "call" && args[3] != "sms" && args[3] != "commit") {
+		fmt.Fprintln(out, "rec save: refused (usage: rec-save <store> <profile> <pass> <call|sms|commit>)")
 		return 2
 	}
 	base, bare, pass := args[0], args[1], args[2]
 	f := recBaseFile(bare, pass, "call")
-	if args[3] == "commit" {
-		return recSaveCommit(out, f)
-	}
 	_ = base // store I/O is roamd's: rec-save reads local files only
+	switch args[3] {
+	case "commit":
+		return recSaveCommit(out, f, recBaseFile(bare, pass, "sms"), recBaseFile(bare, pass, "mms"))
+	case "sms":
+		return recSaveText(out, bare, pass, recBaseFile(bare, pass, "textkey"), recBaseFile(bare, pass, "sms"),
+			recBaseFile(bare, pass, "mms"), in)
+	}
 	return recSaveCall(out, bare, pass, recBaseFile(bare, pass, "callkey"), f, in)
 }
 
-// recSaveCommit renames the pending base over the base: the push of `#rec` has landed.
-func recSaveCommit(out io.Writer, f string) int {
-	if f == "" {
+// recSaveCommit renames every pending base over its base (fs: the call, sms and mms base tables, in that order): the
+// one push of `#rec` has landed. A base with no ".next" is skipped. `ok n=<k>` names how many advanced, `none` that
+// none was pending; a rename or a stat that fails stops at that base, prints `failed` and leaves the rest pending for a
+// later commit.
+func recSaveCommit(out io.Writer, fs ...string) int {
+	n := 0
+	for _, f := range fs {
+		if f == "" {
+			continue
+		}
+		if _, err := os.Stat(f + ".next"); errors.Is(err, os.ErrNotExist) {
+			continue
+		} else if err != nil || os.Rename(f+".next", f) != nil {
+			fmt.Fprintln(out, "rec save commit: failed")
+			return 1
+		}
+		n++
+	}
+	if n == 0 {
 		fmt.Fprintln(out, "rec save commit: none")
 		return 0
 	}
-	if _, err := os.Stat(f + ".next"); err != nil {
-		fmt.Fprintln(out, "rec save commit: none")
-		return 0
-	}
-	if os.Rename(f+".next", f) != nil {
-		fmt.Fprintln(out, "rec save commit: failed")
-		return 1
-	}
-	fmt.Fprintln(out, "rec save commit: ok")
+	fmt.Fprintf(out, "rec save commit: ok n=%d\n", n)
 	return 0
 }
 

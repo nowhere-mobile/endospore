@@ -86,8 +86,10 @@
 //       address, date, date_sent and body; for an MMS m_id, msg_box, date, date_sent, its addr rows and its text
 //       parts; read, seen and locked are mutable state, not identity).
 //   nowhere_db_fix contacts-rows <contacts2.db>
-//       Reads `raw_contacts` in _id order and prints one line per LOCAL raw contact, six TAB-separated fields:
+//       Reads `raw_contacts` in _id order and prints one line per LOCAL raw contact, six TAB-separated fields, each
+//       followed by that raw contact's d lines (NWP-20261227-03), seventeen TAB-separated fields:
 //         c TAB <nid> TAB <version> TAB <deleted> TAB <rows> TAB <bytes> LF
+//         d TAB <mimetype> TAB <data1> TAB ... TAB <data15> LF
 //       A raw contact is LOCAL when its account (raw_contacts.account_id -> accounts._id) has account_type NULL, the
 //       AOSP device account. Every other raw contact, an unknown account included, is a synced-account row
 //       (docs/multi-device-convergence.md section 8.3): it is counted and never printed.
@@ -96,12 +98,23 @@
 //       such row, `+` when there is more than one. version, deleted: as calllog-rows' integer fields.
 //       rows: the raw contact's data rows other than the private one. bytes: over those rows, the byte length of the
 //       mimetype string plus data1..data15, each as length(CAST(x AS BLOB)), NULL as 0: the size a `#rec` contact
-//       record would carry. Then one line `end <n> <synced>`, n the number of c lines printed and synced the number
-//       of non-local raw contacts; a reader that does not see it, or sees another count, treats the output as unread.
+//       record would carry.
+//       d: one line per data row of the raw contact that two phones holding the contact print alike: the mimetype
+//       STRING (mimetypes.mimetype by the row's mimetype_id, which is local to the provider) and data1..data15, each
+//       by the number rule (lower-case hex, `x` when empty, `-` when NULL), never _id, raw_contact_id, data_version,
+//       is_primary or another column local to the provider. Left out: the private id row, and every
+//       `vnd.android.cursor.item/group_membership` row (its data1 is a `groups` row id). A
+//       `vnd.android.cursor.item/photo` row prints data14 (its photo file id) as `-`; its data15 (the thumbnail) prints
+//       like any field. A raw contact's d lines are sorted by their printed bytes (strcmp, in C), duplicates kept.
+//       rows and bytes are not changed by these two rules: they still measure every stored row but the private one.
+//       Then one line `end <n> <synced>`, n the number of c lines printed (d lines are not counted) and synced the
+//       number of non-local raw contacts; a reader that does not see it, or sees another count, treats the output as
+//       unread.
 //       Read-only, and it prints contact data only to its caller's pipe, never to a log. Its caller runs it on a COPY
 //       of contacts2.db and its -wal, as for calllog-rows. Convergence slice 5, the contacts base table: identity C1
-//       and edit signal raw_contacts.version (NWP-20261224-05; docs/multi-device-convergence.md section 8). Nothing
-//       calls it yet, and nothing in this tool mints the id or writes the provider.
+//       (NWP-20261224-05; docs/multi-device-convergence.md section 8), and since NWP-20261227-03 the d lines, the
+//       value the agent digests to compare one contact across phones (section 8.2). Nothing in this tool mints the
+//       id or writes the provider.
 //   nowhere_db_fix calendar-rows <calendar.db>
 //       Reads the events of every LOCAL calendar (Calendars.account_type exactly `LOCAL`, byte for byte: the type
 //       CalendarContract.ACCOUNT_TYPE_LOCAL names and the chooser's own "Imported" calendar uses) in Events._id
@@ -796,16 +809,19 @@ int main(int argc, char **argv) {
     }
 
     /* contacts-rows <contacts2.db> (NWP-20261224-05; docs/multi-device-convergence.md section 8): each LOCAL raw
-     * contact's Nowhere id (section 8.1, C1: data1 of a data row of the private MIME type), its version (section 8.2,
-     * the edit signal), its deleted flag and its size, for convergence slice 5's base table. The format is the
+     * contact's Nowhere id (section 8.1, C1: data1 of a data row of the private MIME type), its version, its deleted
+     * flag and its size, for convergence slice 5's base table. Since NWP-20261227-03 each c line is followed by the
+     * raw contact's d lines: the data rows two phones can compare (section 8.2), the private id row and every
+     * group-membership row left out, a photo row's data14 (its photo file id) printed as NULL. The format is the
      * header's. Synced-account raw contacts (section 8.3) are counted and never printed. Read-only: fixed SELECTs,
      * nothing from the caller but the path. It prints contact data only to its caller's pipe; the caller must never
      * log it. Run on a COPY of contacts2.db and its -wal, never on the live file.
      *
-     * Both statements are prepared before anything is printed, so a missing table or column prints nothing on
-     * stdout, and the synced count is read before the first c line. Both run in one read transaction, so they see
-     * one snapshot. `end` follows only SQLITE_DONE: a step error after some rows leaves no `end`. Either error is one
-     * stderr line naming the op, ending in a newline. */
+     * All three statements are prepared before anything is printed, so a missing table or column prints nothing on
+     * stdout, and the synced count is read before the first c line. They run in one read transaction, so they see
+     * one snapshot. A raw contact's d lines are read to SQLITE_DONE and sorted by their bytes in C (cmp_bytes)
+     * before its c line prints. `end` follows only SQLITE_DONE: a step error after some rows leaves no `end`. Each
+     * error is one stderr line naming the op, ending in a newline. */
     if (strcmp(op, "contacts-rows") == 0) {
         if (argc != 3) goto usage;
         if (open_db(argv[2], &db) != 0) return 3;
@@ -827,37 +843,68 @@ int main(int argc, char **argv) {
             " + COALESCE(length(CAST(d.data13 AS BLOB)), 0) + COALESCE(length(CAST(d.data14 AS BLOB)), 0)"
             " + COALESCE(length(CAST(d.data15 AS BLOB)), 0)), 0)"
             " FROM data d LEFT JOIN mimetypes m ON m._id = d.mimetype_id"
-            " WHERE d.raw_contact_id = r._id AND NOT " NW_IS_ID ") "
+            " WHERE d.raw_contact_id = r._id AND NOT " NW_IS_ID "), r._id "
             "FROM raw_contacts r WHERE " NW_LOCAL " ORDER BY r._id;";
         static const char *const synced_sql = "SELECT COUNT(*) FROM raw_contacts r WHERE NOT " NW_LOCAL ";";
+        /* One raw contact's comparable data rows (NWP-20261227-03): the mimetype STRING (mimetype_id is local to the
+         * provider) and data1..data15, never _id, raw_contact_id, data_version, is_primary or another local column. A
+         * group-membership row is left out (its data1 is a groups row id); a photo row's data14 (its photo file id)
+         * reads NULL. */
+        static const char *const data_sql =
+            "SELECT m.mimetype, d.data1, d.data2, d.data3, d.data4, d.data5, d.data6, d.data7, d.data8, d.data9, "
+            "d.data10, d.data11, d.data12, d.data13, "
+            "CASE WHEN m.mimetype = 'vnd.android.cursor.item/photo' THEN NULL ELSE d.data14 END, d.data15 "
+            "FROM data d LEFT JOIN mimetypes m ON m._id = d.mimetype_id "
+            "WHERE d.raw_contact_id = ?1 AND NOT " NW_IS_ID " "
+            "AND m.mimetype IS NOT 'vnd.android.cursor.item/group_membership';";
 #undef NW_ID_MIME
 #undef NW_LOCAL
 #undef NW_IS_ID
-        sqlite3_stmt *st = NULL, *sy = NULL;
+        sqlite3_stmt *st = NULL, *sy = NULL, *dt = NULL;
+        struct slist dl = {0};
+        unsigned long long rows = 0;
+        long long synced = 0;
+        int ret = 6, rc;
         if (sqlite3_exec(db, "BEGIN;", NULL, NULL, NULL) != SQLITE_OK ||
             sqlite3_prepare_v2(db, local_sql, -1, &st, NULL) != SQLITE_OK ||
-            sqlite3_prepare_v2(db, synced_sql, -1, &sy, NULL) != SQLITE_OK) {
+            sqlite3_prepare_v2(db, synced_sql, -1, &sy, NULL) != SQLITE_OK ||
+            sqlite3_prepare_v2(db, data_sql, -1, &dt, NULL) != SQLITE_OK) {
             fprintf(stderr, "contacts-rows: %s\n", sqlite3_errmsg(db)); /* contacts-rows prepare */
-            sqlite3_finalize(st);
-            sqlite3_finalize(sy);
-            sqlite3_close(db);
-            return 6;
+            goto ct_done;
         }
-        long long synced = 0;
-        int rc = sqlite3_step(sy);
+        rc = sqlite3_step(sy);
         if (rc == SQLITE_ROW) {
             synced = sqlite3_column_int64(sy, 0);
             rc = sqlite3_step(sy);
         }
         if (rc != SQLITE_DONE) {
             fprintf(stderr, "contacts-rows: %s\n", sqlite3_errmsg(db));
-            sqlite3_finalize(st);
-            sqlite3_finalize(sy);
-            sqlite3_close(db);
-            return 6;
+            goto ct_done;
         }
-        unsigned long long rows = 0;
         while ((rc = sqlite3_step(st)) == SQLITE_ROW) {
+            slist_clear(&dl);
+            if (sqlite3_reset(dt) != SQLITE_OK || sqlite3_bind_int64(dt, 1, sqlite3_column_int64(st, 6)) != SQLITE_OK) {
+                fprintf(stderr, "contacts-rows: %s\n", sqlite3_errmsg(db));
+                goto ct_done;
+            }
+            while ((rc = sqlite3_step(dt)) == SQLITE_ROW) {
+                struct sbuf e = {0};
+                sb_put(&e, "d", 1);
+                for (int c = 0; c < 16; c++) {
+                    sb_put(&e, "\t", 1);
+                    sb_hex(&e, dt, c);
+                }
+                if (e.bad || !e.p || slist_push(&dl, e.p) != 0) {
+                    free(e.p);
+                    fprintf(stderr, "contacts-rows: out of memory\n");
+                    goto ct_done;
+                }
+            }
+            if (rc != SQLITE_DONE) {
+                fprintf(stderr, "contacts-rows: %s\n", sqlite3_errmsg(db));
+                goto ct_done;
+            }
+            if (dl.n > 1) qsort(dl.v, dl.n, sizeof(*dl.v), cmp_bytes); /* contacts-rows d lines by bytes */
             fputs("c\t", stdout);
             long long ids = sqlite3_column_int64(st, 0);
             if (ids == 1)
@@ -869,21 +916,24 @@ int main(int argc, char **argv) {
                 put_int_field(st, c);
             }
             fputc('\n', stdout);
+            for (size_t i = 0; i < dl.n; i++) printf("%s\n", dl.v[i]);
             rows++;
         }
         if (rc != SQLITE_DONE) {
             fprintf(stderr, "contacts-rows: %s\n", sqlite3_errmsg(db));
-            sqlite3_finalize(st);
-            sqlite3_finalize(sy);
-            sqlite3_close(db);
-            return 6;
+            goto ct_done;
         }
         printf("end %llu %lld\n", rows, synced);
+        ret = 0;
+    ct_done:
+        slist_clear(&dl);
+        free(dl.v);
         sqlite3_finalize(st);
         sqlite3_finalize(sy);
-        sqlite3_exec(db, "COMMIT;", NULL, NULL, NULL);
+        sqlite3_finalize(dt);
+        if (ret == 0) sqlite3_exec(db, "COMMIT;", NULL, NULL, NULL);
         sqlite3_close(db);
-        return 0;
+        return ret;
     }
 
     /* calendar-rows <calendar.db> (NWP-20261224-06; docs/multi-device-convergence.md section 8): every event of a

@@ -96,6 +96,9 @@ public class LandingNoticeActivity extends Activity {
 
     /** NWP-20261211-20: the sweep whose card is on screen, 0 for none. Set at onCreate, cleared at onDestroy. */
     private static volatile long up;
+    /** NWP-20261227-30: the sweep of the last card created from a first start (never a reopen), never cleared.
+     *  UnarchiveService's "not-drawn" check reads it: unlike {@code up}, it still says a card was created after it closed. */
+    static volatile long createdFor;
 
     private final Handler handler = new Handler(Looper.getMainLooper());
     private GatePalette look = GatePalette.DARK;
@@ -145,6 +148,11 @@ public class LandingNoticeActivity extends Activity {
             pkgs = getIntent() != null ? getIntent().getStringArrayExtra(EXTRA_PKGS) : null;
             if (pkgs == null || pkgs.length == 0) { finish(); return; } // the service never sends it; nothing to say
             sweep = getIntent().getLongExtra(EXTRA_SWEEP, 0L);
+            createdFor = sweep; // NWP-20261227-30: a first start, not a reopen
+            final int drawnRows = pkgs.length;
+            try {
+                new Thread(() -> UnarchiveService.landingCardNote("drawn", drawnRows), "nowhere-landing-drawn").start();
+            } catch (Throwable ignored) { }
         }
         up = sweep;
         int n = pkgs.length;

@@ -50,11 +50,102 @@ import zipfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 DESK_PATH = os.environ.get("RELEASE_DESK_PATH") or os.path.join(HERE, "release_desk.py")
-REPO_ROOT = os.path.abspath(os.path.join(HERE, "..", "..", ".."))   # the real ci/ scripts, read as data
+# The real ci/ scripts, read as data. A self-mutant copy of this file runs from under ROOT, so it is told the repo.
+REPO_ROOT = os.environ.get("RELEASE_DESK_REPO_ROOT") or os.path.abspath(os.path.join(HERE, "..", "..", ".."))
 FRESH_SCRIPT = os.path.join(REPO_ROOT, "editions/endospore/build/check-agent-fresh.sh")   # run as is, never a stub
 ROOT = tempfile.mkdtemp(prefix="rdt.")  # short: a --mutate child's AF_UNIX socket path must fit in 107 bytes
 tempfile.tempdir = ROOT
 os.environ["TMPDIR"] = ROOT
+
+
+# ---- termination cleanup (NWP-20261227-18) ----
+# `timeout` and the runner stop a run with SIGTERM, and Python then exits without running main()'s finally, so ROOT
+# stayed behind. SIGTERM, SIGHUP and SIGINT now kill every live copy's process group (a copy's own temp root is under
+# this ROOT) and raise Terminated in the main thread. Terminated is a KeyboardInterrupt, so unittest lets it through
+# and main() removes ROOT. SIGKILL cannot be caught.
+class Terminated(KeyboardInterrupt):
+    def __init__(self, signum):
+        super().__init__(signum)
+        self.signum = signum
+
+
+LIVE = set()                 # the Popen of every live copy
+LIVE_LOCK = threading.RLock()   # re-entrant: the handler can interrupt the main thread while it holds the lock
+STOPPING = []                # set once by the handler: run_copy then starts nothing
+
+
+def kill_copies():
+    with LIVE_LOCK:
+        STOPPING.append(True)
+        for p in list(LIVE):
+            with contextlib.suppress(OSError):
+                os.killpg(p.pid, signal.SIGKILL)
+
+
+def on_terminate(signum, frame):
+    kill_copies()
+    raise Terminated(signum)
+
+
+for _sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+    signal.signal(_sig, on_terminate)
+
+# ---- isolation sentinels (NWP-20261227-18) ----
+# Desk state falls back to ~/.local/state/nowhere-release-desk when NOWHERE_DESK_STATE is unset, so a worker that
+# wrote after a test restored its environment once wrote the build host's real audit log and results/. The invoking
+# state dir is only READ here (never created, never written): its fixture-login log lines and its results/ and sigs/
+# entries for a fixture BN are counted, and the guard in main() fails the run when they grow. Then HOME becomes an
+# empty dir and NOWHERE_DESK_STATE a path that is never created, so any write that escapes a test lands where the
+# guard sees it. Every tearDown restores BASE_ENV (these sentinels); children inherit them, so a --mutate copy
+# guards its parent's sentinels and the parent guards the real dir.
+FIXTURE_BNS = ("2026112001", "2026112002")   # BN and BN2 below
+FIXTURE_LOGIN_RE = re.compile(r"@example\.(com|org|net|invalid)$")   # the reserved names every fixture login uses
+INVOKING_HOME = os.environ.get("HOME") or os.path.expanduser("~")
+INVOKING_STATE = os.environ.get("NOWHERE_DESK_STATE") or os.path.join(
+    INVOKING_HOME, ".local", "state", "nowhere-release-desk")
+SENTINEL_HOME = os.path.join(ROOT, "home")
+SENTINEL_STATE = os.path.join(ROOT, "no-state")
+
+
+def state_snapshot(d):
+    """READ-ONLY. -> (fixture-login log lines, set of results/ and sigs/ paths for a fixture BN), or a string naming
+    what could not be read. A missing dir or file is an empty snapshot; any other read error is never one."""
+    lines, paths = 0, set()
+    try:
+        try:
+            with open(os.path.join(d, "log.jsonl"), "rb") as f:
+                for raw in f:
+                    try:
+                        login = json.loads(raw).get("login", "")
+                    except (ValueError, AttributeError):
+                        continue
+                    if isinstance(login, str) and FIXTURE_LOGIN_RE.search(login):
+                        lines += 1
+        except FileNotFoundError:
+            pass
+        for top in ("results", "sigs"):
+            for bn in FIXTURE_BNS:
+                base = os.path.join(d, top, bn)
+                if not os.path.lexists(base):
+                    continue
+                paths.add(top + "/" + bn)
+                for dirpath, dirs, files in os.walk(base, onerror=_raise):
+                    for e in dirs + files:
+                        paths.add(os.path.relpath(os.path.join(dirpath, e), d))
+    except OSError as ex:
+        return "cannot be read (%s)" % type(ex).__name__
+    return lines, paths
+
+
+def _raise(ex):
+    raise ex
+
+
+INVOKING_SNAPSHOT = state_snapshot(INVOKING_STATE)
+os.mkdir(SENTINEL_HOME, 0o700)
+os.environ["HOME"] = SENTINEL_HOME
+os.environ["NOWHERE_DESK_STATE"] = SENTINEL_STATE
+BASE_ENV = dict(os.environ)
 
 try:
     _spec = importlib.util.spec_from_file_location("release_desk", DESK_PATH)
@@ -291,6 +382,7 @@ with open(sys.argv[sys.argv.index("-o") + 1], "w") as f:
     f.write('{"spdxVersion": "SPDX-2.3"}\n')
 """
 BN2 = "2026112002"
+assert {BN, BN2} <= set(FIXTURE_BNS)   # the guard counts the invoking dir's entries for every fixture BN
 SBOM_VERSION = "0.5.61"   # the signed artifacts' version; the fixture's manifests say VERSION
 GIT_ENV = {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
 GIT_ID = ["-c", "user.name=t", "-c", "user.email=t@example.invalid"]
@@ -320,6 +412,11 @@ def sock_path(d):
     p = os.path.join(d, "d.sock")
     assert len(p.encode()) <= 107, "TMPDIR is too long for an AF_UNIX socket path: " + p
     return p
+
+
+def restore_base_env():
+    os.environ.clear()
+    os.environ.update(BASE_ENV)
 
 
 class UnixConnection(http.client.HTTPConnection):
@@ -364,7 +461,6 @@ class DeskTest(unittest.TestCase):
         write(f + "/vf.stdout", "")
         write(f + "/vf.rc", "0")
         write(f + "/sign.mode", "happy")
-        self.old_env = dict(os.environ)
         os.environ.pop("NOWHERE_DESK_MAINTAINER", None)   # each maintainer test names its own
         os.environ.pop("NOWHERE_AGENT_SRC", None)   # it would override the script's own core/agent
         os.environ.update({"NOWHERE_DESK_STATE": self.state, "ENDOSPORE_TREE": self.tree,
@@ -378,12 +474,13 @@ class DeskTest(unittest.TestCase):
         self.replies = []
 
     def tearDown(self):
-        write(self.fix + "/release", "")
-        self.wait_session()
-        self.srv.shutdown()
-        self.srv.server_close()
-        os.environ.clear()
-        os.environ.update(self.old_env)
+        try:
+            write(self.fix + "/release", "")
+            self.wait_session()
+            self.srv.shutdown()
+            self.srv.server_close()
+        finally:
+            restore_base_env()   # the sentinels, even when wait_session fails: never the invoking environment
 
     # ---- fixture helpers ----
     def rel(self, d):
@@ -741,7 +838,7 @@ class DeskTest(unittest.TestCase):
         self.assertNotIn("SBOM", page)
 
     def test_real_gen_sbom_declares_the_flags_the_desk_passes(self):
-        real = os.path.join(HERE, "..", "..", "..", "ci", "gen-sbom.py")
+        real = os.path.join(REPO_ROOT, "ci", "gen-sbom.py")
         p = subprocess.run([sys.executable, "-I", real, "--help"], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         self.assertEqual(p.returncode, 0, p.stderr)
         usage = p.stdout.decode()
@@ -1186,6 +1283,22 @@ class DeskTest(unittest.TestCase):
                         "the signing session did not end within %d s" % START_WAIT)
         desk.CHILD_LOCK.release()
 
+    def wait_lock_free(self, what):
+        """Wait until no handler holds CHILD_LOCK, bounded by START_WAIT (only a failure reaches it). A preflight,
+        verify or checkout handler sends its pending-build 409 BEFORE its `finally` releases CHILD_LOCK, so the
+        test's next act could meet the lock still held. Under a HeldLock (test_build_pending_refuses_the_other_acts)
+        this also opens its gate, so the handler's held release goes on, and closes the gate again after."""
+        gate = getattr(desk.CHILD_LOCK, "gate", None)
+        if gate is not None:
+            gate.set()
+        try:
+            self.assertTrue(desk.CHILD_LOCK.acquire(timeout=START_WAIT),
+                            "%s: CHILD_LOCK still held after %d s" % (what, START_WAIT))
+            desk.CHILD_LOCK.release()
+        finally:
+            if gate is not None:
+                gate.clear()
+
     def sign_rec(self):
         st, _, d = self.req("GET", "/api/release/%s/sign" % BN)
         self.replies.append(d)
@@ -1597,7 +1710,7 @@ class DeskTest(unittest.TestCase):
             self.assertNotEqual(desk.took(t["start"], t["end"]), "", d)
 
     def test_parsed_strings_are_in_sign_release(self):
-        text = read(os.path.join(HERE, "..", "build", "sign-release.sh"))
+        text = read(os.path.join(REPO_ROOT, "editions", "endospore", "build", "sign-release.sh"))
         for lit in (desk.SIGN_PROMPT, desk.SIGN_WRONG, desk.SIGN_FINALIZE, desk.SIGN_DONE, desk.SIGN_FAILED,
                     desk.SIGN_SIGNED, "IFS= read -rs PW", 'echo "== $DEV: finalize', 'echo "== $DEV RELEASE DONE',
                     'echo "sign-release: $DEV FAILED', 'echo "  $DEV signed"', 'echo "  $DEV FAILED"',
@@ -2435,12 +2548,12 @@ confirmHidden:E['o-confirm'].hidden,op:OP}));});});
     # target_files, a webfactory its manifest pins, and a public-check pass. The checkout's two publication scripts and
     # sitting-guard.sh are stubs: each records one tab-separated line in $FIX/pub.calls (its kind, dry or push, the
     # sha256 of PUBLISH_TOKEN or -, the cwd, PUBLISH_VERSION, PUB_REMOTE, argv), prints $FIX/<kind>.<mode>.out and
-    # exits $FIX/<kind>.<mode>.rc. GitHub main's history is self.history, newest first, kept in $FIX/history.tsv
+    # exits $FIX/<kind>.<mode>.rc (mode dry, push, or r2 for --r2). GitHub main's history is self.history, newest first, kept in $FIX/history.tsv
     # (desk.gh_history is replaced). Like the real scripts, a source push that prints its "pushed" line puts the
     # snapshot at main's head, and an images push refuses a version with no snapshot anywhere in main's history, with
     # the real script's words (test_publish_image_script_history_contract pins that rule in ci/publish-images.sh).
     PUB_STUB = r"""#!/bin/bash
-k=%s; m=dry; for a in "$@"; do [ "$a" = --push ] && m=push; done
+k=%s; m=dry; for a in "$@"; do [ "$a" = --push ] && m=push; [ "$a" = --r2 ] && m=r2; done
 t=-; [ -n "${PUBLISH_TOKEN+x}" ] && t=$(printf %%s "$PUBLISH_TOKEN" | sha256sum | cut -c1-64)
 printf '%%s\t%%s\t%%s\t%%s\t%%s\t%%s\t%%s\n' "$k" "$m" "$t" "$(pwd)" "${PUBLISH_VERSION-}" "${PUB_REMOTE-}" "$*" >> "$FIX/pub.calls"
 if [ "$k$m" = imgpush ]; then
@@ -2497,7 +2610,7 @@ exit "$rc"
                 write(self.state + "/results/%s/public-%s.json" % (bn, d), json.dumps(
                     {"utc": "x", "login": LOGIN, "checks": [{"id": c, "ok": True} for c in "abcd"]}))
         for kind in ("src", "img", "guard"):
-            for m in ("dry", "push"):
+            for m in ("dry", "push", "r2"):
                 write("%s/%s.%s.out" % (self.fix, kind, m), "")
                 write("%s/%s.%s.rc" % (self.fix, kind, m), "0")
         self.history = []
@@ -3509,25 +3622,72 @@ else:
         self.pf(self.ALL_OK + "PREFLIGHT\tPASS\n")
         os.unlink(self.fix + "/sign.argv")
         self.assertEqual(self.bd_post(bn=BN2)[0], 202)   # pending in ANOTHER release
-        word = {"error": desk.BUILD_WORDS["pending"]}
-        for act in ("preflight", "verify", "checkout"):
-            st, _, d = self.req("POST", "/api/release/%s/%s" % (BN, act))
-            self.assertEqual((st, json.loads(d)), (409, word), act)
-        self.assertFalse(os.path.exists(self.fix + "/sign.argv"))
-        self.assertFalse(os.path.exists(self.fix + "/verify.argv"))
-        self.assertFalse(os.path.exists(self.state + "/results/%s/checkout.json" % BN))
-        self.assertEqual(desk.begin_sign(LOGIN, desk.load_release(BN), PASS, None), (409, word))
-        self.assertFalse(desk.CHILD_LOCK.locked())
-        self.assertIsNone(self.fixfile("sign.got"))
-        self.assertIsNone(desk.load_sign(BN))
-        desk.build_tick()   # building is pending too
-        self.assertEqual(self.bd(BN2)["lynx"]["state"], "building")
-        st, _, d = self.req("POST", "/api/release/%s/checkout" % BN)
-        self.assertEqual((st, json.loads(d)), (409, word))
-        self.bd_end("lynx", "", BN2)
-        desk.build_tick()
-        st, _, d = self.req("POST", "/api/release/%s/checkout" % BN)
-        self.assertEqual((st, json.loads(d)["result"]), (200, "ok"))
+
+        class HeldLock:
+            """CHILD_LOCK for this test: while `holding`, a release on any thread but the test's waits for `gate`
+            (wait_lock_free opens it). So a refusing handler keeps the lock after its 409 until the test says so:
+            the worst ordering of a loaded box, every run. Holding stays on only across requests refused with the
+            pending word: a handler that releases BEFORE it replies would hold its reply past req's socket timeout."""
+
+            def __init__(self, real):
+                self.real, self.owner = real, threading.get_ident()
+                self.holding, self.gate = True, threading.Event()
+
+            def acquire(self, blocking=True, timeout=-1):
+                return self.real.acquire(blocking, timeout)
+
+            def locked(self):
+                return self.real.locked()
+
+            def release(self):
+                if self.holding and threading.get_ident() != self.owner:
+                    self.gate.wait(START_WAIT)
+                self.real.release()
+
+            def __enter__(self):
+                return self.real.__enter__()
+
+            def __exit__(self, *exc):
+                self.release()
+
+        real = desk.CHILD_LOCK
+        held = desk.CHILD_LOCK = HeldLock(real)
+
+        def unhold():   # idempotent: never strands a handler held at its release (the gate stays open)
+            held.holding = False
+            held.gate.set()
+            desk.CHILD_LOCK = real   # the same lock a handler still holding it releases through `held`
+
+        self.addCleanup(unhold)
+        try:
+            word = {"error": desk.BUILD_WORDS["pending"]}
+            for act in ("preflight", "verify", "checkout"):
+                st, _, d = self.req("POST", "/api/release/%s/%s" % (BN, act))
+                self.assertEqual((st, json.loads(d)), (409, word), act)
+                self.wait_lock_free(act)
+            self.assertFalse(os.path.exists(self.fix + "/sign.argv"))
+            self.assertFalse(os.path.exists(self.fix + "/verify.argv"))
+            self.assertFalse(os.path.exists(self.state + "/results/%s/checkout.json" % BN))
+            self.wait_lock_free("before begin_sign")
+            self.assertEqual(desk.begin_sign(LOGIN, desk.load_release(BN), PASS, None), (409, word))
+            self.wait_lock_free("before CHILD_LOCK.locked")
+            self.assertFalse(desk.CHILD_LOCK.locked())
+            self.assertIsNone(self.fixfile("sign.got"))
+            self.assertIsNone(desk.load_sign(BN))
+            self.wait_lock_free("before the first build_tick")
+            desk.build_tick()   # building is pending too
+            self.assertEqual(self.bd(BN2)["lynx"]["state"], "building")
+            st, _, d = self.req("POST", "/api/release/%s/checkout" % BN)
+            self.assertEqual((st, json.loads(d)), (409, word))
+            self.wait_lock_free("checkout while building")
+            self.bd_end("lynx", "", BN2)
+            self.wait_lock_free("before the second build_tick")
+            desk.build_tick()
+            held.holding = False   # this checkout answers 200: its handler releases before it replies
+            st, _, d = self.req("POST", "/api/release/%s/checkout" % BN)
+            self.assertEqual((st, json.loads(d)["result"]), (200, "ok"))
+        finally:
+            unhold()   # before tearDown's wait_session, which a held handler would stall for START_WAIT
 
     def test_build_keeps_the_desk_up(self):
         self.bd_fixture()
@@ -4424,7 +4584,7 @@ else:
     # PATH stands in for the storefront's forced command (INSTALLER_SSH_STUB).
     INST_SSH = "root@store.example"
 
-    def inst_fixture(self, lynx_url=None, ota=True, canary_pass=False):
+    def inst_fixture(self, lynx_url=None, ota=True, canary_pass=False, r2=True):
         b = self.repo + "/editions/endospore/build"
         write(b + "/canary-guard.sh", '#!/bin/sh\n# the fixture guard\nCANARY_DEVICES="lynx"\nexit 9\n', 0o755)
         bindir = self.fix + "/bin"
@@ -4448,7 +4608,16 @@ else:
             write(self.state + "/results/%s/ota-lynx.json" % BN, json.dumps({"result": "published"}))
         if canary_pass:
             write(self.repo + "/editions/endospore/canary-pass/" + VERSION, "canary\n")
+        if r2:
+            self.inst_r2()   # a dl installer waits for the R2 upload (NWP-20261227-20); a storefront path ignores it
         write(self.fix + "/ssh.mode", "ok")
+
+    def inst_r2(self, **over):
+        """An "uploaded" results/<BN>/r2.json for both devices at VERSION; `over` replaces its fields."""
+        objs = ["endospore/%s/%s/%s-%s-%s.zip" % (d, VERSION, d, k, BN) for d in self.devs
+                for k in ("factory", "webfactory")]
+        r = dict({"result": "uploaded", "bn": BN, "version": VERSION, "objects": objs}, **over)
+        write(self.state + "/results/%s/r2.json" % BN, json.dumps(r))
 
     def inst_post(self, dev="lynx"):
         st, _, d = self.req("POST", "/api/release/%s/installer/%s/publish" % (BN, dev))
@@ -4667,6 +4836,201 @@ else:
             self.assertNotIn("/installer/lynx/publish", page)
             self.assert_inst_refused(words)
             os.environ[name] = saved
+
+    # ---- the images to R2, before the installers (§9.2 step 7b, NWP-20261227-20) ----
+    # pub_fixture's NEW release with every .sig placed, a clean images dry run in $FIX/img.dry.out and the --r2 report
+    # of r2_report in $FIX/img.r2.out. The stub publish-images.sh records each call in $FIX/pub.calls (mode r2 for --r2).
+    def r2_keys(self, bn, v):
+        return [("%s-%s-%s.zip" % (d, k, bn), "endospore/%s/%s/%s-%s-%s.zip" % (d, v, d, k, bn))
+                for d in self.devs for k in ("factory", "webfactory")]
+
+    def r2_report(self, bn, v, drop=(), extra=""):
+        out = ["[images] curl 8.5.0 signer python"]
+        out += ["[images] readiness %s ready: ok" % r for r in ("env-file", "endpoint", "bucket", "dl", "cors")]
+        for name, key in self.r2_keys(bn, v):
+            out += ["[images] r2 uploading %s %s" % (name, key), "[images] r2 verified %s %s" % (name, key)]
+        out.append("[images] r2 published endospore %s build %s: 4 objects" % (v, bn))
+        return "\n".join(l for l in out if not any(x in l for x in drop)) + "\n" + extra
+
+    def r2_ready(self, bn, v, sigs=("lynx", "tokay")):
+        for d in sigs:
+            write("%s/releases/%s/release-%s-%s/%s-manifest-%s.json.sig" % (self.tree, bn, d, bn, d, bn), GOOD_SIG)
+        write(self.fix + "/img.dry.out", self.img_report(bn, v))
+        write(self.fix + "/img.r2.out", self.r2_report(bn, v))
+
+    def r2_post(self, bn):
+        st, _, d = self.req("POST", "/api/release/%s/r2" % bn)
+        self.replies.append(d)
+        if st == 202:
+            self.wait_session()
+        return st, json.loads(d)
+
+    def r2_rec(self, bn):
+        return desk.read_json(self.state + "/results/%s/r2.json" % bn)
+
+    def r2_log(self, bn):
+        p = self.state + "/log.jsonl"
+        rows = [json.loads(l) for l in read(p).splitlines()] if os.path.exists(p) else []
+        return [r["result"] for r in rows if r["action"] == "r2-upload" and r["bn"] == bn]
+
+    def test_r2_upload_happy(self):
+        self.pub_fixture()
+        bn, v = self.NEW
+        self.r2_ready(bn, v)
+        os.environ["PUBLISH_TOKEN"] = "inherited-" + self.TOKEN
+        pg = self.page_of(bn)
+        self.assertIn(html_escape(desk.R2_WORDS["heading"]), pg)
+        self.assertIn("run('/api/release/%s/r2')" % bn, pg)
+        self.assertLess(pg.index(html_escape(desk.R2_WORDS["heading"])),
+                        pg.index(html_escape(desk.INSTALLER_WORDS["heading"])))
+        self.assertEqual(self.r2_post(bn), (202, {"result": "started"}))
+        rec = self.r2_rec(bn)
+        self.assertEqual(rec["result"], "uploaded", rec)
+        self.assertEqual(rec["objects"], sorted(k for _, k in self.r2_keys(bn, v)))
+        self.assertEqual((rec["bn"], rec["version"], rec["commit"]), (bn, v, self.commits[bn]))
+        self.assertTrue(rec["started_utc"] and rec["ended_utc"])
+        calls = self.pub_calls()
+        self.assertEqual([(c[0], c[1]) for c in calls], [("img", "dry"), ("img", "r2")])
+        self.assertEqual(calls[0][6], "endospore %s %s/releases/%s" % (v, self.tree, bn))
+        self.assertEqual(calls[1][6], "endospore %s %s/releases/%s --r2" % (v, self.tree, bn))
+        for c in calls:
+            self.assertEqual(c[2], "-", "PUBLISH_TOKEN reached the upload")
+            self.assertTrue(c[3].startswith(self.state + "/worktrees/"), c[3])
+        self.assertEqual(calls[0][3], calls[1][3], "the dry run and the upload ran in one worktree")
+        self.assert_no_worktree()
+        self.assertEqual(self.r2_log(bn), ["uploaded"])
+        self.assertTrue(desk.r2_uploaded(bn, v, "tokay"))
+        pg = self.page_of(bn)
+        self.assertIn(html_escape(desk.R2_WORDS["result uploaded"]), pg)
+        self.assertIn("endospore/lynx/%s/lynx-webfactory-%s.zip" % (v, bn), pg)
+        self.assertNotIn("run('/api/release/%s/r2')" % bn, pg)
+        st, _, d = self.req("GET", "/release/%s/details/r2" % bn)
+        self.assertEqual(st, 200)
+        self.assertIn("r2 published endospore %s build %s" % (v, bn), d.decode())
+
+    def test_r2_runs_the_release_commits_script(self):
+        """The dry run and the upload run ci/publish-images.sh from the release commit's worktree, never the checkout's
+        (RF-001): here the checkout's copy differs from the commit's and only records that it ran."""
+        self.pub_fixture()
+        bn, v = self.NEW
+        self.r2_ready(bn, v)
+        ran = self.fix + "/checkout-script.ran"
+        write(self.repo + "/ci/publish-images.sh",
+              '#!/bin/bash\necho "$*" >> "$FIX/checkout-script.ran"\necho "[images] CHECKOUT SCRIPT"\nexit 0\n', 0o755)
+        self.assertEqual(self.r2_post(bn), (202, {"result": "started"}))
+        self.assertFalse(os.path.exists(ran), "the checkout's script ran: " + (read(ran) if os.path.exists(ran) else ""))
+        self.assertEqual([(c[0], c[1]) for c in self.pub_calls()], [("img", "dry"), ("img", "r2")])
+        self.assertEqual(self.r2_rec(bn)["result"], "uploaded")
+        self.assert_no_worktree()
+
+    def test_r2_dry_not_clean_uploads_nothing(self):
+        self.pub_fixture()
+        bn, v = self.NEW
+        self.r2_ready(bn, v)
+        blocked = "[images] readiness cors blocked: the preflight answered 403"
+        write(self.fix + "/img.dry.out", self.img_report(bn, v, revised=True, extra=blocked + "\n"))
+        self.assertEqual(self.r2_post(bn)[0], 202)
+        rec = self.r2_rec(bn)
+        self.assertEqual((rec["result"], rec.get("refusal")),
+                         ("refused", desk.R2_WORDS["dry not clean"] + " " + blocked))
+        self.assertEqual([(c[0], c[1]) for c in self.pub_calls()], [("img", "dry")], "--r2 ran after an unclean dry run")
+        self.assertFalse(desk.r2_uploaded(bn, v, "lynx"))
+        self.assert_no_worktree()
+        pg = self.page_of(bn)
+        self.assertIn(html_escape(desk.R2_WORDS["result refused"]), pg)
+        self.assertIn(html_escape(blocked), pg)
+        self.assertIn(html_escape(desk.R2_WORDS["retry"]), pg)
+
+    def test_r2_missing_object_line_is_failed(self):
+        self.pub_fixture()
+        bn, v = self.NEW
+        self.r2_ready(bn, v)
+        write(self.fix + "/img.r2.out", self.r2_report(bn, v, drop=("verified tokay-webfactory",)))
+        self.assertEqual(self.r2_post(bn)[0], 202)
+        rec = self.r2_rec(bn)
+        self.assertEqual((rec["result"], rec["objects"]), ("failed", []), rec)
+        self.assertIn("tokay-webfactory-%s.zip" % bn, rec["refusal"])
+        self.assertFalse(desk.r2_uploaded(bn, v, "lynx"))
+        self.assertEqual(self.r2_log(bn), ["failed"])
+        p = lambda rc, text: desk.parse_r2(rc, text, desk.load_release(bn), v)   # noqa: E731
+        good = self.r2_report(bn, v)
+        self.assertEqual(p(0, good)["result"], "uploaded")
+        self.assertEqual(p(1, good)["result"], "failed")
+        self.assertEqual(p(0, good.replace(" r2 verified ", " r2 uploading "))["result"], "failed")
+        first = "[images] r2 verified lynx-factory-%s.zip" % bn
+        self.assertEqual(p(0, good + [l for l in good.splitlines() if l.startswith(first)][0] + "\n")["result"],
+                         "failed", "a twice-reported object")
+        self.assertEqual(p(0, good.replace("endospore/lynx/%s/lynx-factory" % v, "endospore/lynx/0.5.1/lynx-factory"))
+                         ["result"], "failed", "an object at another key")
+        self.assertEqual(p(0, good.replace("build %s: 4 objects" % bn, "build %s: 4 objects" % self.OLD[0]))["result"],
+                         "failed", "the summary of another build")
+        refusal = "[images] R2 is not ready (cors); nothing sent"
+        res = p(1, self.r2_report(bn, v, drop=("r2 ",), extra=refusal + "\n"))
+        self.assertEqual((res["result"], res["refusal"]), ("failed", refusal))
+        self.assertEqual(p(3, "")["refusal"], "exit code 3")
+
+    def test_r2_waits_for_every_sig(self):
+        self.pub_fixture()
+        bn, v = self.NEW
+        self.r2_ready(bn, v, sigs=("lynx",))
+        pg = self.page_of(bn)
+        self.assertIn(html_escape(desk.R2_WORDS["sig"]), pg)
+        self.assertNotIn("run('/api/release/%s/r2')" % bn, pg)
+        self.assertEqual(self.r2_post(bn), (409, {"error": desk.R2_WORDS["sig"]}))
+        self.assertEqual(self.pub_calls(), [])
+        self.assertIsNone(self.r2_rec(bn))
+        self.r2_ready(bn, v)
+        self.assertIn("run('/api/release/%s/r2')" % bn, self.page_of(bn))
+
+    def test_r2_busy(self):
+        self.pub_fixture()
+        bn, v = self.NEW
+        self.r2_ready(bn, v)
+        self.assertTrue(desk.CHILD_LOCK.acquire(blocking=False))
+        try:
+            self.assertEqual(self.r2_post(bn), (409, {"error": "busy"}))
+        finally:
+            desk.CHILD_LOCK.release()
+        self.assertEqual(self.pub_calls(), [])
+        self.assertIsNone(self.r2_rec(bn))
+        self.assertEqual(self.r2_log(bn), ["busy"])
+        st, _, _ = self.req("POST", "/api/release/%s/r2" % bn, dict(GOOD, Origin="https://evil.example"))
+        self.assertEqual(st, 403)
+        st, _, _ = self.req("POST", "/api/release/2026112099/r2")
+        self.assertEqual(st, 404)
+        self.assertEqual(self.pub_calls(), [])
+
+    def test_installer_dl_waits_for_r2(self):
+        url = "https://dl.nowhere.mobile/endospore/lynx/%s/lynx-webfactory-%s.zip" % (VERSION, BN)
+        self.inst_fixture(lynx_url=url, r2=False)
+        words = desk.R2_WORDS["not yet"]
+        page = self.page()
+        self.assertIn(html_escape(words), page)
+        self.assertNotIn("/api/release/%s/installer/lynx/publish" % BN, page)
+        self.assert_inst_refused(words)
+        key = "endospore/lynx/%s/lynx-webfactory-%s.zip" % (VERSION, BN)
+        for over in ({"bn": BN2}, {"version": "0.5.59"}, {"result": "failed"}, {"result": "running"},
+                     {"objects": []}, {"objects": key},
+                     {"objects": [key.replace("lynx", "tokay")]}):
+            self.inst_r2(**over)
+            self.assertNotIn("/api/release/%s/installer/lynx/publish" % BN, self.page(), over)
+            self.assert_inst_refused(words)
+        self.inst_r2()
+        self.assertIn("/api/release/%s/installer/lynx/publish" % BN, self.page())
+        self.assertEqual(self.inst_run()["result"], "published")
+
+    def test_installer_storefront_path_not_gated(self):
+        self.inst_fixture(r2=False)
+        self.assertIsNone(desk.read_json(self.state + "/results/%s/r2.json" % BN))
+        self.assertIn("/api/release/%s/installer/lynx/publish" % BN, self.page())
+        rec = self.inst_run()
+        self.assertEqual((rec["result"], rec["hosted"]), ("published", "storefront"))
+
+    def test_installer_upload_it_first_words(self):
+        line = ("publish: HEAD https://dl.nowhere.mobile/endospore/lynx/x/lynx-webfactory-%s.zip answered 404, not "
+                "200 -- upload it first (nowhere-phone ci/publish-images.sh --r2); nothing was changed") % BN
+        res = desk.parse_installer(1, line + "\n", "lynx", BN)
+        self.assertEqual((res["result"], res["refusal"], res["raw"]), ("refused", desk.R2_WORDS["not yet"], line))
 
     # ---- the marker bump PR (§9.2 step 11, §9.5 slice 13, NWP-20261224-16) ----
     # pub_fixture's NEW release (0.5.62) with origin/main at its commit (marker 0.5.62) and a valid three-line pass file
@@ -5024,6 +5388,168 @@ else:
             srv.shutdown()
             srv.server_close()
             t.join(10)
+
+
+    def test_state_stays_in_the_temp_root(self):
+        """NWP-20261227-18: a signing session's last writes (sign.json, its log line) land before the worker lets go
+        of CHILD_LOCK, so nothing it writes outlives the test's environment. Restore the sentinels as tearDown does,
+        join the session's threads, and nothing may appear at the sentinel state path or in the sentinel HOME."""
+        self.srv.private = True
+        self.ready()
+        before = set(threading.enumerate())
+        st, j = self.sign()
+        self.assertEqual((st, j), (202, {"result": "started"}))
+        self.wait_session()
+        workers = [t for t in threading.enumerate() if t not in before]
+        restore_base_env()
+        self.assertEqual(join_threads(workers), [], "a Desk worker still runs %d s after its session" % START_WAIT)
+        self.assertFalse(os.path.lexists(SENTINEL_STATE), "Desk state written after the test restored its env")
+        self.assertEqual(os.listdir(SENTINEL_HOME), [])
+
+
+class JudgeOrderTest(unittest.TestCase):
+    """NWP-20261227-18: judge_in_order and the MUTJOBS reader. No Desk, no server, no copy."""
+
+    def run_judges(self, items, judge, jobs):
+        out = []
+        bad = judge_in_order(items, judge, jobs, out.append)
+        return bad, out
+
+    def test_verdicts_print_in_declaration_order(self):
+        names = ["m%d" % i for i in range(6)]
+        done = []
+        lock = threading.Lock()
+        gates = {n: threading.Event() for n in names}
+        gates[names[-1]].set()
+
+        def judge(name):
+            # each judge waits for the one declared after it, so they finish in reverse, whatever the load
+            self.assertTrue(gates[name].wait(START_WAIT))
+            time.sleep(0.01 * (6 - names.index(name)))
+            with lock:
+                done.append(name)
+            i = names.index(name)
+            if i:
+                gates[names[i - 1]].set()
+            return "convicted: %s" % name, True
+
+        bad, out = self.run_judges(names, judge, 6)
+        self.assertEqual(done, names[::-1])
+        self.assertEqual((bad, out), (0, ["convicted: %s" % n for n in names]))
+
+    def test_at_most_jobs_at_once(self):
+        lock = threading.Lock()
+        live, peak = [0], [0]
+
+        def judge(name):
+            with lock:
+                live[0] += 1
+                peak[0] = max(peak[0], live[0])
+            time.sleep(0.05)
+            with lock:
+                live[0] -= 1
+            return "convicted: %s" % name, True
+
+        bad, out = self.run_judges(["m%d" % i for i in range(9)], judge, 3)
+        self.assertEqual((bad, len(out)), (0, 9))
+        self.assertEqual(peak[0], 3)
+
+    def test_jobs_one_runs_one_after_another(self):
+        events = []
+
+        def judge(name):
+            events.append(("start", name))
+            time.sleep(0.02)
+            events.append(("end", name))
+            return "convicted: %s" % name, True
+
+        names = ["m%d" % i for i in range(4)]
+        bad, out = self.run_judges(names, judge, 1)
+        self.assertEqual(events, [(e, n) for n in names for e in ("start", "end")])
+        self.assertEqual((bad, out), (0, ["convicted: %s" % n for n in names]))
+
+    def test_a_judge_that_leaves_no_verdict_is_a_failure(self):
+        def judge(name):
+            if name == "raises":
+                raise RuntimeError("the judge broke")
+            if name == "nothing":
+                return None
+            if name == "empty":
+                return "", True
+            if name == "blank":
+                return " \n", True
+            return "convicted: %s" % name, True
+
+        bad, out = self.run_judges(["a", "raises", "nothing", "empty", "blank", "b"], judge, 2)
+        self.assertEqual(out, ["convicted: a", "FAILED: mutant raises: the judge left no verdict",
+                               "FAILED: mutant nothing: the judge left no verdict",
+                               "FAILED: mutant empty: the judge left no verdict",
+                               "FAILED: mutant blank: the judge left no verdict", "convicted: b"])
+        self.assertEqual(bad, 4)
+
+    def test_a_terminated_run_leaves_no_temp_root(self):
+        # The run is stopped as `timeout` stops it: SIGTERM while a copy runs. Its temp root and the copy must go.
+        d = tempfile.mkdtemp()
+        tmp = os.path.join(d, "tmp")
+        os.mkdir(tmp)
+        pidfile = os.path.join(d, "copy.pid")
+        sleeper = os.path.join(d, "sleeper.py")
+        write(sleeper, "import os, time\nopen(%r, 'w').write(str(os.getpid()))\ntime.sleep(%d)\n"
+              % (pidfile, START_WAIT))
+        driver = os.path.join(d, "driver.py")
+        write(driver, "import importlib.util, sys\n"
+              "spec = importlib.util.spec_from_file_location('suite', %r)\n"
+              "m = importlib.util.module_from_spec(spec)\nspec.loader.exec_module(m)\n"
+              "m.mutate = lambda: m.run_copy(m.DESK_PATH, %r)[0] or 0\n"
+              "sys.argv = ['suite', '--mutate']\nsys.exit(m.main())\n" % (os.path.abspath(__file__), sleeper))
+        env = dict(os.environ, TMPDIR=tmp, RELEASE_DESK_PATH=DESK_PATH, RELEASE_DESK_REPO_ROOT=REPO_ROOT)
+        p = subprocess.Popen([sys.executable, driver], env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                             start_new_session=True)
+        try:
+            deadline = time.monotonic() + START_WAIT
+            while not os.path.exists(pidfile) or not read(pidfile):
+                self.assertIsNone(p.poll(), "the driver ended before its copy started")
+                self.assertLess(time.monotonic(), deadline, "the copy never started")
+                time.sleep(0.05)
+            copy = int(read(pidfile))
+            p.send_signal(signal.SIGTERM)
+            out, _ = p.communicate(timeout=START_WAIT)
+        finally:
+            if p.poll() is None:
+                os.killpg(p.pid, signal.SIGKILL)
+                p.communicate()
+        self.assertEqual(p.returncode, 128 + signal.SIGTERM, out.decode("utf-8", "replace"))
+        self.assertEqual(os.listdir(tmp), [])
+        deadline = time.monotonic() + START_WAIT
+        while True:
+            try:
+                os.kill(copy, 0)
+            except ProcessLookupError:
+                break
+            self.assertLess(time.monotonic(), deadline, "the copy outlived the terminated run")
+            time.sleep(0.05)
+
+    def test_a_survivor_is_a_failure(self):
+        bad, out = self.run_judges(["a"], lambda n: ("FAILED: mutant %r survived" % n, False), 1)
+        self.assertEqual((bad, out), (1, ["FAILED: mutant 'a' survived"]))
+
+    def test_mutjobs(self):
+        for v in ("", "0", "01", "x", "-1", "+2", " 2", "2 ", "1.0", "\u0663"):
+            self.assertEqual(mutjobs({"MUTJOBS": v}), (None, "MUTJOBS must be a positive integer, not '%s'" % v), v)
+        self.assertEqual(mutjobs({}), (1, None))
+        self.assertEqual(mutjobs({"MUTJOBS": "1"}), (1, None))
+        self.assertEqual(mutjobs({"MUTJOBS": "8"}), (8, None))
+        self.assertEqual(mutjobs({"MUTJOBS": "16"}), (16, None))
+
+
+# NWP-20261227-18: the leak's shape. The sign worker lets go of CHILD_LOCK, so the test's wait_session returns and the
+# test restores its environment, and only then writes its record and its log line. S1 runs against this copy too.
+SIGN_LATE_WRITE = "the sign worker writes after releasing CHILD_LOCK"
+SIGN_LATE_OLD = ('            save_sign(bn, st)\n            log_action(login, "sign", bn, ",".join(devs), logged or st["result"])\n'
+                 '        finally:\n            ACTIVE_BN = None\n            CHILD_LOCK.release()\n')
+SIGN_LATE_NEW = ('            ACTIVE_BN = None\n            CHILD_LOCK.release()\n            time.sleep(1)\n'
+                 '            save_sign(bn, st)\n            log_action(login, "sign", bn, ",".join(devs), logged or st["result"])\n'
+                 '        finally:\n            pass\n')
 
 
 MUTANTS = [
@@ -5420,6 +5946,17 @@ MUTANTS = [
      '            bumped = read_json(os.path.join(state_dir(), "results", bn, "bump.json"))\n',
      '            bumped = read_json(os.path.join(state_dir(), "results", "%s", "bump.json"))\n' % BN2,
      "test_bump_record_of_another_release_does_not_count"),
+    (SIGN_LATE_WRITE, SIGN_LATE_OLD, SIGN_LATE_NEW, "test_state_stays_in_the_temp_root"),
+    ("R2 gate removed", "    if zp is None and not r2_uploaded(bn, version, dev):", "    if False:",
+     "test_installer_dl_waits_for_r2"),
+    ("--r2 without the dry run", '        if not dry["clean"]:\n', "        if False:\n",
+     "test_r2_dry_not_clean_uploads_nothing"),
+    ("one object line is enough", "missing = [n for n in sorted(want) if n not in got]",
+     "missing = [] if got else sorted(want)", "test_r2_missing_object_line_is_failed"),
+    ("an r2 record of another BN counts", 'r.get("result") == "uploaded" and r.get("bn") == bn and ',
+     'r.get("result") == "uploaded" and ', "test_installer_dl_waits_for_r2"),
+    ("the checkout's script runs the R2 upload", "images_argv(version, bn, False, r2=True, root=wt)",
+     "images_argv(version, bn, False, r2=True)", "test_r2_runs_the_release_commits_script"),
 
 ]
 # A copy runs the WHOLE suite (no failfast). A mutant that stops a stub child from starting makes every wait for it that
@@ -5428,11 +5965,21 @@ MUTANTS = [
 CHILD_TIMEOUT = 300
 
 
-def run_copy(path):
-    """Run this suite against path in its own session. -> (rc, output); rc None when it hung and was killed."""
-    env = dict(os.environ, RELEASE_DESK_PATH=path)
-    p = subprocess.Popen([sys.executable, os.path.abspath(__file__)], env=env, stdout=subprocess.PIPE,
-                         stderr=subprocess.STDOUT, start_new_session=True)
+def run_copy(path, suite=None, env=None):
+    """Run a suite (this file, or a self-mutant copy of it) against the Desk at path in its own session.
+    env: extra variables, a None value unsets one. -> (rc, output); rc None when it hung and was killed."""
+    e = dict(os.environ, RELEASE_DESK_PATH=path, RELEASE_DESK_REPO_ROOT=REPO_ROOT)
+    for k, v in (env or {}).items():
+        if v is None:
+            e.pop(k, None)
+        else:
+            e[k] = v
+    with LIVE_LOCK:
+        if STOPPING:
+            return None, "the run was terminated before this copy started"
+        p = subprocess.Popen([sys.executable, suite or os.path.abspath(__file__)], env=e, stdout=subprocess.PIPE,
+                             stderr=subprocess.STDOUT, start_new_session=True)
+        LIVE.add(p)
     try:
         out, _ = p.communicate(timeout=CHILD_TIMEOUT)
         return p.returncode, out.decode("utf-8", "replace")
@@ -5440,46 +5987,196 @@ def run_copy(path):
         os.killpg(p.pid, signal.SIGKILL)
         out, _ = p.communicate()
         return None, out.decode("utf-8", "replace")
+    finally:
+        with LIVE_LOCK:
+            LIVE.discard(p)
+
+
+def mutjobs(environ):
+    """MUTJOBS, read as ci/mutjobs.sh reads it, except that an empty value is refused. -> (jobs, None) or
+    (None, the refusal line)."""
+    v = environ.get("MUTJOBS")
+    if v is None:
+        return 1, None
+    if not re.fullmatch(r"[1-9][0-9]*", v, re.ASCII):
+        return None, "MUTJOBS must be a positive integer, not '%s'" % v
+    return int(v), None
+
+
+def judge_in_order(items, judge, jobs, emit):
+    """Judge every item, at most jobs at once, and emit each verdict line in the items' order as soon as every
+    earlier one is out. judge(item) -> (line, convicted). A judge that raised, returned an empty line or returned
+    anything else left no verdict, which is a failure. -> the number of items not convicted."""
+    import concurrent.futures
+    bad = 0
+    with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as ex:
+        futs = [ex.submit(judge, it) for it in items]
+        names = dict(zip(futs, items))
+        order = futs
+        try:
+            for f in order:
+                try:
+                    v = f.result()
+                except Exception:
+                    v = None
+                if not (isinstance(v, tuple) and len(v) == 2 and isinstance(v[0], str) and v[0].strip()
+                        and isinstance(v[1], bool)):
+                    emit("FAILED: mutant %s: the judge left no verdict" % (names[f],))
+                    bad += 1
+                    continue
+                emit(v[0])
+                if not v[1]:
+                    bad += 1
+        except BaseException:
+            ex.shutdown(wait=True, cancel_futures=True)   # a terminated run starts no queued judge
+            raise
+    return bad
+
+
+def join_threads(threads, wait=START_WAIT):
+    """Join threads under one deadline. -> the ones still alive at it."""
+    deadline = time.monotonic() + wait
+    for t in threads:
+        t.join(max(0.0, deadline - time.monotonic()))
+    return [t for t in threads if t.is_alive()]
+
+
+GUARD_FAIL = "FAIL: test_state_stays_in_the_temp_root (isolation guard): "
+
+
+def isolation_guard():
+    """After every test: no Desk state outside ROOT. Joins every live worker thread first (bounded START_WAIT), then
+    fails when the sentinel HOME holds anything, the sentinel state path exists, or the invoking state dir gained a
+    fixture-login log line or a fixture-BN entry. A live Desk's own writes there are not a failure. Names paths
+    relative to their dir, never a file's content. -> 0 or 1."""
+    me = threading.current_thread()
+    alive = join_threads([t for t in threading.enumerate() if t is not me and t is not threading.main_thread()])
+    found = []
+    if alive:
+        found.append("%d worker thread(s) still running after %d s" % (len(alive), START_WAIT))
+    home = sorted(os.path.relpath(os.path.join(dp, e), SENTINEL_HOME)
+                  for dp, ds, fs in os.walk(SENTINEL_HOME) for e in ds + fs)
+    if home:
+        found.append("the sentinel HOME holds " + ", ".join(home[:8]))
+    if os.path.lexists(SENTINEL_STATE):
+        st = sorted(os.path.relpath(os.path.join(dp, e), SENTINEL_STATE)
+                    for dp, ds, fs in os.walk(SENTINEL_STATE) for e in ds + fs)
+        found.append("the sentinel state dir exists (%s)" % (", ".join(st[:8]) or "empty"))
+    now = state_snapshot(INVOKING_STATE)
+    if isinstance(now, str) or isinstance(INVOKING_SNAPSHOT, str):
+        found.append("the invoking state dir " + (now if isinstance(now, str) else INVOKING_SNAPSHOT))
+    else:
+        if now[0] > INVOKING_SNAPSHOT[0]:
+            found.append("the invoking state dir gained %d fixture-login line(s) in log.jsonl"
+                         % (now[0] - INVOKING_SNAPSHOT[0]))
+        new = sorted(now[1] - INVOKING_SNAPSHOT[1])
+        if new:
+            found.append("the invoking state dir gained " + ", ".join(new[:8]))
+    if found:
+        print(GUARD_FAIL + "; ".join(found), flush=True)
+        return 1
+    print("isolation guard: ok", flush=True)
+    return 0
+
+
+def copy_judge(name, path, test, suite=None, env=None, by=None):
+    """A judge for one broken copy: convicted when the copy fails and its output holds the convicting line (by,
+    else test's FAIL or ERROR line). The verdict lines are the ones mutate() has always printed."""
+    def judge():
+        t = time.monotonic()
+        rc, out = run_copy(path, suite, env)
+        secs = time.monotonic() - t
+        if rc is None:
+            return "FAILED: %s hung past %d s" % (name, CHILD_TIMEOUT), False
+        if rc != 0 and (by in out if by else ("FAIL: %s " % test in out or "ERROR: %s " % test in out)):
+            return "convicted: %s (by %s, %.0f s)" % (name, test, secs), True
+        return ("FAILED: mutant %r survived (%s did not fail, %.0f s)\n%s" % (name, test, secs, out[-2000:]),
+                False)
+    return judge
+
+
+# Self-mutants: copies of THIS file, judged by the same collector. S1 removes the sentinels and runs against the
+# SIGN_LATE_WRITE Desk with HOME a probe dir under ROOT holding a fixture record and NOWHERE_DESK_STATE unset, so
+# only the guard's invoking-dir arm can convict it, without touching the real dir. J1, J2 and J3 break the collector;
+# T1 stops catching SIGTERM, so a terminated run leaves its temp root.
+SELF_MUTANTS = [
+    ("S1 the sentinels removed",
+     '\nos.environ["HOME"] = SENTINEL_HOME\nos.environ["NOWHERE_DESK_STATE"] = SENTINEL_STATE\n', "\n",
+     "isolation guard"),
+    ("J1 verdicts in completion order", "        order = futs\n",
+     "        order = concurrent.futures.as_completed(futs)\n", "test_verdicts_print_in_declaration_order"),
+    ("J2 a judge that raised counts as convicted", "                except Exception:\n                    v = None\n",
+     "                except Exception:\n                    v = (\"convicted: %s\" % (names[f],), True)\n",
+     "test_a_judge_that_leaves_no_verdict_is_a_failure"),
+    ("J3 an empty verdict counts", " and v[0].strip()\n", "\n",
+     "test_a_judge_that_leaves_no_verdict_is_a_failure"),
+    ("T1 SIGTERM not caught", "    signal.signal(_sig, on_terminate)\n", "    pass\n",
+     "test_a_terminated_run_leaves_no_temp_root"),
+]
 
 
 def mutate():
+    jobs, refused = mutjobs(os.environ)
+    if refused:
+        print(refused)
+        return 2
     src = read(DESK_PATH)
-    bad = 0
+    me = read(os.path.abspath(__file__))
     t = time.monotonic()
     rc, out = run_copy(DESK_PATH)
     if rc != 0:
         print("FAILED: the unmutated suite does not pass (%.0f s):\n%s" % (time.monotonic() - t, out))
         return 1
-    print("baseline: passes (%.0f s)" % (time.monotonic() - t))
+    print("baseline: passes (%.0f s)" % (time.monotonic() - t), flush=True)
+    items, judges, copies = [], {}, {}
     for name, old, new, test in MUTANTS:
+        items.append(name)
         n = src.count(old)
         if n != 1:
-            print("FAILED: mutant %r: its text is found %d times, not once" % (name, n))
-            bad += 1
+            judges[name] = (lambda line: lambda: (line, False))(
+                "FAILED: mutant %r: its text is found %d times, not once" % (name, n))
             continue
         path = os.path.join(tempfile.mkdtemp(dir=ROOT), "release_desk.py")
         write(path, src.replace(old, new))
-        t = time.monotonic()
-        rc, out = run_copy(path)
-        secs = time.monotonic() - t
-        if rc is None:
-            print("FAILED: %s hung past %d s" % (name, CHILD_TIMEOUT))
-            bad += 1
-        elif rc != 0 and ("FAIL: %s " % test in out or "ERROR: %s " % test in out):
-            print("convicted: %s (by %s, %.0f s)" % (name, test, secs))
+        copies[name] = path
+        judges[name] = copy_judge(name, path, test)
+    for name, old, new, test in SELF_MUTANTS:
+        items.append(name)
+        n = me.count(old)
+        late = copies.get(SIGN_LATE_WRITE)
+        if n != 1 or (name.startswith("S1 ") and late is None):
+            judges[name] = (lambda line: lambda: (line, False))(
+                "FAILED: mutant %r: its text is found %d times, not once" % (name, n) if n != 1 else
+                "FAILED: mutant %r: needs the %r copy" % (name, SIGN_LATE_WRITE))
+            continue
+        d = tempfile.mkdtemp(dir=ROOT)
+        suite = os.path.join(d, "test_release_desk.py")
+        write(suite, me.replace(old, new))
+        if name.startswith("S1 "):
+            probe = os.path.join(d, "home")
+            write(os.path.join(probe, ".local/state/nowhere-release-desk/results", BN, "seed.json"), "{}\n")
+            judges[name] = copy_judge(name, late, test, suite, {"HOME": probe, "NOWHERE_DESK_STATE": None},
+                                      by=GUARD_FAIL)
         else:
-            print("FAILED: mutant %r survived (%s did not fail, %.0f s)\n%s" % (name, test, secs, out[-2000:]))
-            bad += 1
-    print("all %d mutants convicted" % len(MUTANTS) if not bad else "%d mutant(s) not convicted" % bad)
+            judges[name] = copy_judge(name, DESK_PATH, test, suite)
+    bad = judge_in_order(items, lambda name: judges[name](), jobs, lambda line: print(line, flush=True))
+    print("all %d mutants convicted" % len(items) if not bad else "%d mutant(s) not convicted" % bad)
     return 1 if bad else 0
 
 
 def main():
     try:
         if "--mutate" in sys.argv[1:]:
-            return mutate()
-        r = unittest.main(argv=[sys.argv[0]], exit=False, verbosity=1).result
-        return 0 if r.wasSuccessful() else 1
+            rc = mutate()
+            if rc == 2:
+                return rc
+        else:
+            r = unittest.main(argv=[sys.argv[0]], exit=False, verbosity=1).result
+            rc = 0 if r.wasSuccessful() else 1
+        return max(rc, isolation_guard())
+    except Terminated as t:
+        print("terminated by signal %d: the copies are killed and the temp root is removed" % t.signum, flush=True)
+        return 128 + t.signum
     finally:
         shutil.rmtree(ROOT, ignore_errors=True)
 

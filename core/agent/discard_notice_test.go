@@ -537,3 +537,41 @@ func TestDiscardNoticeNoNames(t *testing.T) {
 		}
 	}
 }
+
+// TestDiscardNoticeRecordEntry (NWP-20261227-04): a record-kind entry is "#<kind>:<n>" for contact and event, n
+// 1-99999, and travels through the merge and the reply as one line holding the count and no other text.
+func TestDiscardNoticeRecordEntry(t *testing.T) {
+	setLabel, _ := dnSetup(t)
+	setLabel("Device C")
+	e, ok := discardNoticeRecordEntry("contact", 3, "Device A", "Device B", 42)
+	if !ok || e != (discardNoticeEntry{U: "#contact:3", W: "Device A", L: "Device B", T: 42}) {
+		t.Fatalf("contact 3: %+v %v, want U #contact:3 with the labels and minute", e, ok)
+	}
+	for _, c := range []struct {
+		kind string
+		n    int
+		u    string
+	}{{"contact", 1, "#contact:1"}, {"event", 1, "#event:1"}, {"event", 99999, "#event:99999"}} {
+		if e, ok := discardNoticeRecordEntry(c.kind, c.n, "", "", 7); !ok || e.U != c.u {
+			t.Fatalf("%s %d: %+v %v, want %s", c.kind, c.n, e, ok, c.u)
+		}
+	}
+	for _, c := range []struct {
+		kind string
+		n    int
+	}{{"sms", 2}, {"", 2}, {"Contact", 2}, {"contact", 0}, {"event", 0}, {"contact", -1}, {"contact", 100000}} {
+		if e, ok := discardNoticeRecordEntry(c.kind, c.n, "Device A", "Device B", 42); ok || e != (discardNoticeEntry{}) {
+			t.Fatalf("%q %d: %+v %v, want the zero entry and false", c.kind, c.n, e, ok)
+		}
+	}
+	merged := discardNoticeUnion(nil, []discardNoticeEntry{e})
+	if len(merged) != 1 || merged[0] != e {
+		t.Fatalf("merged: %+v, want the one entry", merged)
+	}
+	if got, want := discardNoticeLines(merged, 0, true), "#contact:3\tDevice A\tDevice B\t42\n"; got != want {
+		t.Fatalf("notice line %q, want %q", got, want)
+	}
+	if got, want := discardNoticeLines(merged, 0, false), "#contact:3\tDevice A\tDevice B\t42\n"; got != want {
+		t.Fatalf("now line %q, want %q", got, want)
+	}
+}

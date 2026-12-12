@@ -57,6 +57,11 @@ type clwRecorder struct {
 	drms     []clwCall
 	drmTies  []drmTieState
 	drmBlock chan struct{}
+	// NWP-20261227-07: the coldLockKeysPush calls and the tie state each was handed, and the order of every pre-stop
+	// step (alarmrelay, drmparkpush, kspark, coldsweep) as the teardown ran them.
+	keys     []clwCall
+	keysTies []drmTieState
+	order    []string
 }
 
 // preStop records a coldLockRelayAlarm or coldLockSweepMedia call. The worker op is named for the snapshot only.
@@ -70,6 +75,7 @@ func (r *clwRecorder) preStop(into *[]clwCall, op string) func(dest, name, pass,
 			mediadReq: clwExists(dest, "mediad.req"), switchUID: sw, lockUID: lk}
 		r.mu.Lock()
 		*into = append(*into, c)
+		r.order = append(r.order, op)
 		r.mu.Unlock()
 	}
 }
@@ -215,6 +221,15 @@ func clwSetup(t *testing.T) (string, *clwRecorder, *clwHold) {
 			<-rec.drmBlock
 		}
 	}
+	// NWP-20261227-07: the keys push is recorded on its own seam, so it adds no op to the sequences the tests pin.
+	prevKeys := coldLockKeysPush
+	keysRec := rec.preStop(&rec.keys, "kspark")
+	coldLockKeysPush = func(dest, name, pass, uid string, tie drmTieState) {
+		rec.mu.Lock()
+		rec.keysTies = append(rec.keysTies, tie)
+		rec.mu.Unlock()
+		keysRec(dest, name, pass, uid)
+	}
 	hold := &clwHold{}
 	t.Cleanup(func() {
 		hold.give()
@@ -236,6 +251,7 @@ func clwSetup(t *testing.T) (string, *clwRecorder, *clwHold) {
 		coldLockStopMediad = prevStop
 		coldLockRelayAlarm, coldLockSweepMedia = prevRelay, prevSweep
 		coldLockDRMPush = prevDRM
+		coldLockKeysPush = prevKeys
 		lastPresentAt.Store(0)
 		pendingReapMu.Lock()
 		pendingSwitchUID, pendingLockUID, pendingRearmUID = "", "", ""

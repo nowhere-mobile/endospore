@@ -78,7 +78,7 @@ func TestRecDelDecode(t *testing.T) {
 		}
 	}
 	cases := []struct{ name, in string }{
-		{"kind contact", set(1, "contact", ent(a, 5))},
+		{"kind x", set(1, "x", ent(a, 5))},
 		{"kind empty", set(1, "", ent(a, 5))},
 		{"id short", set(1, "call", ent(a[:31], 5))},
 		{"id long", set(1, "call", ent(a+"0", 5))},
@@ -191,7 +191,7 @@ func TestRecDelDetect(t *testing.T) {
 		t.Errorf("no restore receipt: got %q %+v, want doubt and nothing", v, add)
 	}
 	other := recDelBase(20)
-	other.Kind = "contact"
+	other.Kind = "x"
 	if add, v := recDelDetect(other, live, true, true, now); v != "doubt" || len(add) != 0 {
 		t.Errorf("a base of another kind: got %q %+v, want doubt and nothing", v, add)
 	}
@@ -243,7 +243,8 @@ func TestRecDelLine(t *testing.T) {
 	}
 }
 
-// NWP-20261226-03: the text kinds. sms and mms round-trip and detect like call; contact, event and "" stay refused.
+// NWP-20261226-03: the text kinds. sms and mms round-trip and detect like call; "" and an unknown kind stay refused
+// (contact and event are accepted since NWP-20261227-02: TestRecDelSlice5Kinds).
 func TestRecDelTextKinds(t *testing.T) {
 	const now = int64(29500000)
 	for _, kind := range []string{"sms", "mms"} {
@@ -259,7 +260,7 @@ func TestRecDelTextKinds(t *testing.T) {
 			t.Errorf("kind %s: detect on its base: got %q %+v, want ok and one entry", kind, v, add)
 		}
 	}
-	for _, kind := range []string{"contact", "event", ""} {
+	for _, kind := range []string{"", "x"} {
 		in := fmt.Sprintf(`{"v":1,"kind":%q,"del":[{"id":%q,"t":5}]}`, kind, recDelID(1))
 		if _, err := recDelDecode([]byte(in)); err == nil || errors.Is(err, errRecDelVersion) {
 			t.Errorf("kind %q: decode got %v, want an unknown-kind refusal", kind, err)
@@ -268,6 +269,53 @@ func TestRecDelTextKinds(t *testing.T) {
 		base.Kind = kind
 		if add, v := recDelDetect(base, recDelLive(8, 1), true, true, now); v != "doubt" || len(add) != 0 {
 			t.Errorf("kind %q: detect got %q %+v, want doubt and nothing", kind, v, add)
+		}
+	}
+}
+
+// NWP-20261227-02: slice 5's kinds. contact and event round-trip; detect reads an event base of v 1 and a contact
+// base of v 1 or v 2 (the ids are what it reads), and gives "doubt" on any other version, "" or an unknown kind.
+func TestRecDelSlice5Kinds(t *testing.T) {
+	const now = int64(29500000)
+	for _, kind := range []string{"contact", "event"} {
+		s := recDelSet{Kind: kind, Del: []recDelEntry{{recDelID(1), 100}, {recDelID(2), 200}}}
+		back, err := recDelDecode(recDelEncode(s))
+		if err != nil || !reflect.DeepEqual(back, s) {
+			t.Errorf("kind %s: round trip got %+v %v, want %+v", kind, back, err, s)
+		}
+		if back, err := recDelDecodeKind(recDelEncode(s), kind); err != nil || back.Kind != kind {
+			t.Errorf("kind %s: recDelDecodeKind got %+v %v", kind, back, err)
+		}
+		if _, err := recDelDecodeKind(recDelEncode(s), "call"); err == nil {
+			t.Errorf("kind %s: recDelDecodeKind(call) accepted it", kind)
+		}
+	}
+	detect := func(kind string, v int) ([]recDelEntry, string) {
+		base := recDelBase(8)
+		base.Kind, base.V = kind, v
+		return recDelDetect(base, recDelLive(8, 1), true, true, now)
+	}
+	for _, c := range []struct {
+		kind string
+		v    int
+	}{{"event", 1}, {"contact", 1}, {"contact", 2}} {
+		add, v := detect(c.kind, c.v)
+		if v != "ok" || !reflect.DeepEqual(add, []recDelEntry{{recDelID(0), now}}) {
+			t.Errorf("kind %s v %d: detect got %q %+v, want ok and one entry", c.kind, c.v, v, add)
+		}
+	}
+	for _, c := range []struct {
+		kind string
+		v    int
+	}{{"event", 2}, {"event", 0}, {"contact", 3}, {"contact", 0}, {"", 1}, {"x", 1}} {
+		if add, v := detect(c.kind, c.v); v != "doubt" || len(add) != 0 {
+			t.Errorf("kind %q v %d: detect got %q %+v, want doubt and nothing", c.kind, c.v, v, add)
+		}
+	}
+	for _, kind := range []string{"", "x"} {
+		in := fmt.Sprintf(`{"v":1,"kind":%q,"del":[{"id":%q,"t":5}]}`, kind, recDelID(1))
+		if _, err := recDelDecode([]byte(in)); err == nil || errors.Is(err, errRecDelVersion) {
+			t.Errorf("kind %q: decode got %v, want an unknown-kind refusal", kind, err)
 		}
 	}
 }

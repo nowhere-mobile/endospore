@@ -374,7 +374,8 @@ mutant "M17 beginWaiting ignores an open landing start" ll '\|\| landingsOpen > 
 mutant "M18 beginWaiting replaces an open card" ll ' \|\| \(id != 0 && !done\)\) return 0;' ') return 0;' 'FAIL C17'
 mutant "M19 gone() misses a replaced card" ll 'return sweep == 0 \|\| sweep != id \|\| sweep == dropped;' 'return sweep == 0 || sweep == dropped;' 'FAIL C19'
 mutant "M20 showWaitingCard records without the ticket" us 'LandingLine\.Sweep\.beginWaiting\(ticket, rows, WAITING_CARD::set\)' 'LandingLine.Sweep.beginWaiting(rows)' '(K8)'
-mutant "M21 showWaitingCard starts a dropped card" us '\n[^\n]*if \(LandingLine\.Sweep\.gone\(w\)\) \{[^\n]*\n[^\n]*\n[^\n]*return;\n[^\n]*\}' '' '(K8)'
+# NWP-20261227-30: the gone(w) block also sends its "waiting-gone" note, so it holds one or two lines before the return
+mutant "M21 showWaitingCard starts a dropped card" us '\n[^\n]*if \(LandingLine\.Sweep\.gone\(w\)\) \{[^\n]*(?:\n[^\n]*?){1,2}\n[^\n]*return;\n[^\n]*\}' '' '(K8)'
 mutant "M22 the landing start is not counted" us '\n[^\n]*LandingLine\.Sweep\.landingStarts\(\);[^\n]*' '' '(K8)'
 mutant "M23 landingEnds before the take" us '(\n[^\n]*long left = WAITING_CARD\.getAndSet\(0\);)' '\n                    LandingLine.Sweep.landingEnds();\1' '(K8)'
 mutant "M24 the ticket taken in the thread" us '\n[^\n]*final long waitTicket = [^\n]*' '' '(K8)'

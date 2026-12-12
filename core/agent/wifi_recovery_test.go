@@ -87,6 +87,11 @@ type wrH struct {
 	reply   func(since, until int64) string
 	block   chan struct{} // non-nil: the runner waits on it
 	blocked bool          // the harness believes the current snapshot's runner blocks
+
+	// NWP-20261228-23: every observation this test started and every guarded start's return. Touched only on the
+	// test's own goroutine (the test body and its cleanup), so no lock. The cleanup ends and awaits each one.
+	obs  []*wifiRecObs
+	rets []chan struct{}
 }
 
 // wifiRecQuiesce ends the observation a sign-in in an earlier test may have left running and waits for its
@@ -124,19 +129,55 @@ func (wrStuckClock) After(time.Duration) <-chan time.Time { return nil }
 func TestWifiRecoveryLeftoverStaysOutOfTheNextGateLog(t *testing.T) {
 	wifiRecQuiesce(t)
 	prevClock, prevRun, prevLog, prevIdle := wifiRecClock, wifiRecRun, wifiRecLogf, wifiRecIdle
+	restored := false
+	restore := func() {
+		if !restored {
+			restored = true
+			wifiRecClock, wifiRecRun, wifiRecLogf, wifiRecIdle = prevClock, prevRun, prevLog, prevIdle
+		}
+	}
 	wifiRecClock = wrStuckClock{}
 	wifiRecRun = func(string, int64, int64) string { return "ERR-LANE" }
 	wifiRecLogf = func(string, ...any) {}
 	wifiRecIdle = func(string, time.Duration) {}
 	// The earlier test's sign-in. Started on its own goroutine and awaited by its registration, not by its return,
-	// so this test cannot hang where a mutant runs the observation synchronously (test-wifi-recovery.sh M13).
+	// so this test cannot hang where a mutant runs the observation synchronously (test-wifi-recovery.sh M13). The
+	// cleanup ends the observation, then waits for both its end and the start's return (NWP-20261228-23): nothing
+	// this test started outlives it.
 	dest := t.TempDir()
-	goSafe("wifi-recovery-leftover-test", func() { wifiRecoveryStart(dest, "signin") })
+	var o *wifiRecObs
+	ret := make(chan struct{})
+	t.Cleanup(func() {
+		restore()
+		wifiRecMu.Lock()
+		if o == nil {
+			o = wifiRecCur
+		}
+		if o != nil && !o.ended && !o.superseded {
+			o.superseded = true
+			close(o.stop)
+		}
+		wifiRecMu.Unlock()
+		deadline := time.Now().Add(5 * time.Second) // one bound for every wait below
+		if o != nil {
+			select {
+			case <-o.done:
+			case <-time.After(time.Until(deadline)):
+				t.Error("cleanup: the leftover observation did not end")
+			}
+		}
+		select {
+		case <-ret:
+		case <-time.After(time.Until(deadline)):
+			t.Error("cleanup: wifiRecoveryStart did not return")
+		}
+	})
+	go func() { wifiRecoveryStart(dest, "signin"); close(ret) }()
 	for i := 0; ; i++ {
 		wifiRecMu.Lock()
-		cur := wifiRecCur
+		o = wifiRecCur
 		wifiRecMu.Unlock()
-		if cur != nil {
+		if o != nil {
 			break
 		}
 		if i == 500 {
@@ -145,7 +186,7 @@ func TestWifiRecoveryLeftoverStaysOutOfTheNextGateLog(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	// The observation bound its hooks before it registered, so restoring the globals now cannot reach it.
-	wifiRecClock, wifiRecRun, wifiRecLogf, wifiRecIdle = prevClock, prevRun, prevLog, prevIdle
+	restore()
 	p := gateLogTestFile(t) // the next test takes over gate.log
 	wifiRecQuiesce(t)       // a later sign-in ends whatever is still running
 	b, _ := os.ReadFile(p)
@@ -188,12 +229,16 @@ func wrSetup(t *testing.T) *wrH {
 		h.mu.Unlock()
 	}
 	wifiRecIdle = func(state string, d time.Duration) { h.events <- wrEvent{state, d} }
+	// The cleanup runs before gateLogTestFile's (LIFO): gateLogPath still names this test's gate.log while it waits,
+	// and the TempDir holding it is removed only after every observation this test started has ended.
 	t.Cleanup(func() {
+		h.cur() // whatever is current, a start that timed out included
 		wifiRecMu.Lock()
-		o := wifiRecCur
-		if o != nil && !o.ended && !o.superseded {
-			o.superseded = true
-			close(o.stop)
+		for _, o := range h.obs {
+			if !o.ended && !o.superseded {
+				o.superseded = true
+				close(o.stop)
+			}
 		}
 		wifiRecMu.Unlock()
 		h.mu.Lock()
@@ -202,21 +247,45 @@ func wrSetup(t *testing.T) *wrH {
 			h.block = nil
 		}
 		h.mu.Unlock()
-		if o != nil {
+		deadline := time.Now().Add(5 * time.Second) // one bound for every wait below
+		ended := true
+		for i, o := range h.obs {
 			select {
 			case <-o.done:
-			case <-time.After(5 * time.Second):
-				t.Error("cleanup: the observation did not end")
+			case <-time.After(time.Until(deadline)):
+				t.Errorf("cleanup: observation %d (%s) did not end", i+1, o.label)
+				ended = false
 			}
 		}
+		for i, ret := range h.rets {
+			select {
+			case <-ret:
+			case <-time.After(time.Until(deadline)):
+				t.Errorf("cleanup: start %d did not return", i+1)
+			}
+		}
+		busy := true
 		for i := 0; i < 500; i++ {
 			wifiRecMu.Lock()
-			busy := wifiRecInFlight
+			busy = wifiRecInFlight
 			wifiRecMu.Unlock()
 			if !busy {
 				break
 			}
 			time.Sleep(10 * time.Millisecond)
+		}
+		if busy {
+			t.Error("cleanup: a snapshot runner was still in flight after 5s")
+		}
+		// One gate.log status line per observation: every summary landed in this test's file before it goes.
+		if ended {
+			b, err := os.ReadFile(h.gate)
+			if err != nil && !os.IsNotExist(err) {
+				t.Errorf("cleanup: read gate.log: %v", err)
+			}
+			if n := strings.Count(string(b), " wifi-recovery-status "); n != len(h.obs) {
+				t.Errorf("cleanup: gate.log holds %d wifi-recovery-status line(s) for %d observation(s):\n%s", n, len(h.obs), b)
+			}
 		}
 		wifiRecClock, wifiRecRun, wifiRecLogf, wifiRecIdle = prevClock, prevRun, prevLog, prevIdle
 		wifiRecMu.Lock()
@@ -226,20 +295,54 @@ func wrSetup(t *testing.T) *wrH {
 	return h
 }
 
+// cur reads wifiRecCur and tracks it: the cleanup ends and awaits every observation a test has seen.
+func (h *wrH) cur() *wifiRecObs {
+	wifiRecMu.Lock()
+	o := wifiRecCur
+	wifiRecMu.Unlock()
+	if o == nil {
+		return nil
+	}
+	for _, x := range h.obs {
+		if x == o {
+			return o
+		}
+	}
+	h.obs = append(h.obs, o)
+	return o
+}
+
+// guard runs a call that may start an observation on its own goroutine and fails the test when it does not return
+// within 2 s: a mutant that runs the observer on the caller's path fails here instead of hanging the binary to go
+// test's timeout, which runs no cleanup. Either way the observation it started is tracked; the cleanup awaits both.
+func (h *wrH) guard(what string, call func()) {
+	h.t.Helper()
+	ret := make(chan struct{})
+	h.rets = append(h.rets, ret)
+	go func() { call(); close(ret) }()
+	select {
+	case <-ret:
+		h.cur()
+	case <-time.After(2 * time.Second):
+		h.cur()
+		h.t.Fatalf("%s did not return: the observer runs on the caller's path", what)
+	}
+}
+
 // start begins an observation and waits until it blocks.
 func (h *wrH) start(label string) {
 	h.t.Helper()
-	ret := make(chan struct{})
-	go func() { wifiRecoveryStart("/nonexistent-dest", label); close(ret) }()
-	select {
-	case <-ret:
-	case <-time.After(2 * time.Second):
-		h.t.Fatal("wifiRecoveryStart did not return: the observer runs on the caller's path")
-	}
-	wifiRecMu.Lock()
-	h.o = wifiRecCur
-	wifiRecMu.Unlock()
+	h.guard("wifiRecoveryStart", func() { wifiRecoveryStart("/nonexistent-dest", label) })
+	h.o = h.cur()
 	h.await()
+}
+
+// poll is wrPoll behind the guard; it tracks the observation a first SWITCH starts.
+func (h *wrH) poll() string {
+	h.t.Helper()
+	act := make(chan string, 1) // the guard may give up before the call returns: no shared variable
+	h.guard("POLL-REAP's bookkeeping", func() { act <- wrPoll() })
+	return <-act
 }
 
 func (h *wrH) origin() time.Time { return h.o.origin }
@@ -365,6 +468,19 @@ func TestWifiRecoveryWorkerDeferral(t *testing.T) {
 	relIn, relHeld := make(chan struct{}), make(chan struct{})
 	f := abFakeInit(t, []abPlan{{lane: laneRW, text: "OK 10", release: relIn}, {lane: laneRW, text: "OK 10", release: relHeld}})
 	h := wrSetup(t)
+	// NWP-20261228-23: the cleanup waits for both worker ops this test starts, after the cleanups below release
+	// their slot and their replies (cleanups run last-registered first) and before the fake worker stops. An op
+	// still writing into f.dest while its TempDir is removed leaves the directory behind (M2 under the suite).
+	var jobs sync.WaitGroup
+	t.Cleanup(func() {
+		ended := make(chan struct{})
+		go func() { jobs.Wait(); close(ended) }()
+		select {
+		case <-ended:
+		case <-time.After(10 * time.Second):
+			t.Error("cleanup: a worker op this test started did not return")
+		}
+	})
 	var once1, once2 sync.Once
 	t.Cleanup(func() { once1.Do(func() { close(relIn) }); once2.Do(func() { close(relHeld) }) })
 
@@ -377,7 +493,11 @@ func TestWifiRecoveryWorkerDeferral(t *testing.T) {
 		}
 	})
 	inDone := make(chan string, 1)
-	go func() { inDone <- triggerRoamWorkerKind(f.dest, "in", "p", "", "10", "", "", "", "", nil) }()
+	jobs.Add(1)
+	go func() {
+		defer jobs.Done()
+		inDone <- triggerRoamWorkerKind(f.dest, "in", "p", "", "10", "", "", "", "", nil)
+	}()
 	wrUntil(t, "the sign-in registered", func() bool { wifiRecMu.Lock(); defer wifiRecMu.Unlock(); return wifiRecOps == 1 })
 	h.start("signin")
 	h.to(25 * time.Second)
@@ -410,7 +530,11 @@ func TestWifiRecoveryWorkerDeferral(t *testing.T) {
 	h.logs = nil
 	h.mu.Unlock()
 	heldDone := make(chan string, 1)
-	go func() { heldDone <- runWorkerHeld(laneRW, f.dest, "in", "p", "", "10", "", "", "", "", nil) }()
+	jobs.Add(1)
+	go func() {
+		defer jobs.Done()
+		heldDone <- runWorkerHeld(laneRW, f.dest, "in", "p", "", "10", "", "", "", "", nil)
+	}()
 	wrUntil(t, "the held run's worker started", func() bool { f.mu.Lock(); defer f.mu.Unlock(); return len(f.starts) >= 2 })
 	h.start("togate")
 	h.to(45 * time.Second)
@@ -705,13 +829,7 @@ func TestWifiRecoveryReplyIndependent(t *testing.T) {
 	h.block = make(chan struct{})
 	h.start("signin")
 	h.to(21 * time.Second) // a blocked snapshot: the runner never answers
-	ret := make(chan struct{})
-	go func() { wifiRecoveryStart("/nonexistent-dest", "resume"); close(ret) }()
-	select {
-	case <-ret:
-	case <-time.After(2 * time.Second):
-		t.Fatal("a start behind a blocked runner did not return")
-	}
+	h.guard("a start behind a blocked runner", func() { wifiRecoveryStart("/nonexistent-dest", "resume") })
 	src := wrSrc(t)
 	for _, c := range []struct{ fn, before, reply string }{
 		{"func handleRoamIn(", `wifiRecoveryStart(dest, "signin")`, "\t\tif recovery != \"\" {\n\t\t\tfmt.Fprintf(conn, \"%s RECOVERY %s\\n\", out, recovery)"},
@@ -774,19 +892,21 @@ func TestWifiRecoveryReapOrigin(t *testing.T) {
 		b, _ := io.ReadAll(cli)
 		got <- string(b)
 	}()
+	t.Cleanup(func() { cli.Close(); srv.Close() })
+	dest := t.TempDir()
 	ret := make(chan struct{})
-	go func() { handleLogin(conn, t.TempDir()); cli.Close(); close(ret) }()
+	h.rets = append(h.rets, ret)
+	go func() { handleLogin(conn, dest); cli.Close(); close(ret) }()
 	select {
 	case <-ret:
 	case <-time.After(5 * time.Second):
+		h.cur()
 		t.Fatal("POLL-REAP did not return")
 	}
 	if r := strings.TrimSpace(wrRecv(t, got)); r != "SWITCH 13" {
 		t.Fatalf("POLL-REAP answered %q, want SWITCH 13", r)
 	}
-	wifiRecMu.Lock()
-	h.o = wifiRecCur
-	wifiRecMu.Unlock()
+	h.o = h.cur()
 	if h.o == nil || h.o.label != "togate" {
 		t.Fatal("the first SWITCH started no togate observation")
 	}
@@ -836,7 +956,7 @@ func TestWifiRecoverySupersede(t *testing.T) {
 	h.logs = nil
 	h.mu.Unlock()
 	wrQueueSwitch(t, "10")
-	wrPoll()
+	h.poll()
 	select {
 	case <-first.done:
 	case <-time.After(5 * time.Second):
@@ -848,17 +968,12 @@ func TestWifiRecoverySupersede(t *testing.T) {
 	if !strings.Contains(logs, "op=signin status=3 ") {
 		t.Fatalf("the superseded observation's line: %q", logs)
 	}
-	wifiRecMu.Lock()
-	h.o = wifiRecCur
-	wifiRecMu.Unlock()
+	h.o = h.cur()
 	if h.o == nil || h.o == first || h.o.label != "togate" {
 		t.Fatal("the first SWITCH did not start a togate observation")
 	}
-	wrPoll() // a redelivery: the same queued SWITCH, the same generation
-	wifiRecMu.Lock()
-	same := wifiRecCur == h.o
-	wifiRecMu.Unlock()
-	if !same {
+	h.poll() // a redelivery: the same queued SWITCH, the same generation
+	if h.cur() != h.o {
 		t.Fatal("a SWITCH redelivery started a new observation")
 	}
 	h.await()
@@ -882,13 +997,10 @@ func TestWifiRecoverySupersede(t *testing.T) {
 	}
 	// The ACK retires it and a poll hands out the REAP; the next queued SWITCH starts one.
 	ackReapAction("SWITCH", "10")
-	wrPoll()
+	h.poll()
 	wrQueueSwitch(t, "11")
-	wrPoll()
-	wifiRecMu.Lock()
-	again := wifiRecCur != nil && wifiRecCur != h.o
-	wifiRecMu.Unlock()
-	if !again {
+	h.poll()
+	if again := h.cur(); again == nil || again == h.o {
 		t.Fatal("the next SWITCH after a retired one started nothing")
 	}
 }
@@ -1018,7 +1130,7 @@ func wrQueueSwitch(t *testing.T, uid string) {
 	})
 }
 
-// wrPoll is POLL-REAP's bookkeeping, without the connection.
+// wrPoll is POLL-REAP's bookkeeping, without the connection. Tests call it through h.poll, behind the guard.
 func wrPoll() string {
 	act, gen := nextReapActionGen()
 	wifiRecoveryReapOffered("/nonexistent-dest", act, gen)
@@ -1031,12 +1143,10 @@ func wrPoll() string {
 func TestWifiRecoveryNextQueuedSwitch(t *testing.T) {
 	h := wrSetup(t)
 	wrQueueSwitch(t, "10")
-	if act := wrPoll(); act != "SWITCH 10" {
+	if act := h.poll(); act != "SWITCH 10" {
 		t.Fatalf("the first poll handed out %q", act)
 	}
-	wifiRecMu.Lock()
-	first := wifiRecCur
-	wifiRecMu.Unlock()
+	first := h.cur()
 	if first == nil || first.label != "togate" {
 		t.Fatal("the first SWITCH started no togate observation")
 	}
@@ -1046,12 +1156,10 @@ func TestWifiRecoveryNextQueuedSwitch(t *testing.T) {
 	pendingSwitchUID = "10"
 	pendingReapUID = ""
 	pendingReapMu.Unlock()
-	if act := wrPoll(); act != "SWITCH 10" {
+	if act := h.poll(); act != "SWITCH 10" {
 		t.Fatalf("the second poll handed out %q", act)
 	}
-	wifiRecMu.Lock()
-	second := wifiRecCur
-	wifiRecMu.Unlock()
+	second := h.cur()
 	if second == nil || second == first {
 		t.Fatal("new queued SWITCH after ACK started no observation without an intervening non-SWITCH poll")
 	}
@@ -1060,14 +1168,11 @@ func TestWifiRecoveryNextQueuedSwitch(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("the new SWITCH did not supersede the running observation")
 	}
-	wrPoll() // a redelivery
-	wifiRecMu.Lock()
-	same := wifiRecCur == second
-	wifiRecMu.Unlock()
-	if !same {
+	h.poll() // a redelivery
+	if h.cur() != second {
 		t.Fatal("a redelivery of the new SWITCH started another observation")
 	}
-	h.o = second // the cleanup ends it
+	// The cleanup ends second, awaits both and requires both gate.log status lines.
 }
 
 // Every write of the SWITCH queue in the daemon bumps its generation on the line before, so no new queue, retire or

@@ -34,6 +34,16 @@ import java.util.function.Supplier;
  * the relay app's endpoint in the profile's vault, and phone A's session chooser re-pairs from it at every sign-in
  * (docs/product-decisions.md, 2026-12-01, answer 1).
  *
+ * NWP-20261227-15 adds acceptFrame, outcomeFrame, hangupFrame and their reply words (see after untilNotBusy): the
+ * session chooser's RELAY_ACCEPT, RELAY_OUTCOME and RELAY_HANGUP hand-off for the relay app (call relay R5b).
+ *
+ * NWP-20261227-11 adds hereWord, pushFrame and pushReply (see the end): the relay app's RELAY_STATE answers from
+ * RELAY-HERE, and RELAY_PUSH hands its NowherePush registration to the profile's vault, which keeps one ring address
+ * per profile (docs/product-decisions.md, 2026-12-07). stateWord is gone with RELAY_STATE's RELAY-STATUS read.
+ *
+ * NWP-20261228-11 adds hereSwitch and hereSetFrame (see after hereWord): Profile > Calls' "Don't ring here" switch,
+ * shown from RELAY-HERE's reply on a phone that is not the SIM's own, and the RELAY-HERE-SET request it sends.
+ *
  * Pure java.lang / java.util so a javac suite compiles it off the build host
  * (core/vendor-common/bin/test-relay-calls-java.sh).
  */
@@ -245,7 +255,7 @@ final class RelayCalls {
     // The daemon socket admits only the chooser's appId, so the relay app (com.nowhere.relay) reaches the agent through
     // RelayHandoffReceiver in its own session user. The receiver sends only what these rules build:
     //
-    //   RELAY-STATUS\n               -> stateWord(first line): "on" / "off" / "unknown"
+    //   RELAY-HERE\n                 -> hereWord(first line), since NWP-20261227-11 (it was RELAY-STATUS's stateWord)
     //   RELAY-OPEN\n<base64 ring>\n  -> openFrame: only base64 of one sealed ring (core/agent/relay_open.go)
     //   RELAY-PAIR\n<iccid>\n<endpoint>\n -> pairFrame: the relay app's push endpoint, empty unless endpointOk
 
@@ -303,14 +313,6 @@ final class RelayCalls {
         }
         if (raw.length != RING_SEALED_SIZE || !Base64.getEncoder().encodeToString(raw).equals(b64)) return null;
         return "RELAY-OPEN\n" + b64 + "\n";
-    }
-
-    /** The relay app's RELAY_STATE answer from RELAY-STATUS's first reply line: "on" for exactly "OK", "off" for exactly
-     *  "OFF" (NOWHERE_CALL_RELAY off, core/agent/relay_flag.go), "unknown" for every other reply, "" and null. */
-    static String stateWord(String first) {
-        if ("OK".equals(first)) return "on";
-        if ("OFF".equals(first)) return "off";
-        return "unknown";
     }
 
     /** The RELAY-PAIR request of Profile > Calls' switch for one SIM: the endpoint line carries the relay app's stored
@@ -385,6 +387,116 @@ final class RelayCalls {
         return ep.isEmpty() || !endpointOk(ep) ? null : ep;
     }
 
+    // ---- NWP-20261227-11: one ring address per profile, and a per-phone "Don't ring here" -----------------------------
+    //
+    // core/agent/relay_pair.go (docs/product-decisions.md, 2026-12-07; docs/call-relay.md 6.2):
+    //
+    //   RELAY-HERE\n                      -> OK own | OK off | OK none | OK on - | OK on <base64 blob> | ERR-OFF | ERR-...
+    //   RELAY-PUSH\n<blob>\n<prior>\n      -> OK <base64 kept blob> | OK OWN | ERR-OFF | ERR-...
+    //   RELAY-HERE-SET\n<on|off>\n        -> OK | OK UNCHANGED | OK OWN | ERR-OFF | ERR-...   (NWP-20261228-11)
+    //
+    // The blob is the relay app's NowherePush registration, "nr1|<gateway token>|<stream secret>|<endpoint>": a stream
+    // credential. It reaches only the daemon socket and the broadcast result, never a log line.
+
+    /** The longest registration blob, in UTF-8 bytes (relayPushMax in core/agent/relay_pair.go). */
+    static final int PUSH_MAX = 1200;
+
+    /** A registration token (relayPushTokenOK): 1-64 characters of [A-Za-z0-9_-]. null is false. */
+    static boolean pushTokenOk(String s) {
+        if (s == null || s.isEmpty() || s.length() > 64) return false;
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-'))
+                return false;
+        }
+        return true;
+    }
+
+    /** relayPushOK (core/agent/relay_pair.go): at most PUSH_MAX UTF-8 bytes, exactly "nr1", two tokens and a non-empty
+     *  endpoint endpointOk takes, '|' between them. endpointOk refuses '|' and white space, so no field hides another
+     *  and no newline reaches a frame. null is false. */
+    static boolean pushOk(String blob) {
+        if (blob == null || blob.getBytes(java.nio.charset.StandardCharsets.UTF_8).length > PUSH_MAX) return false;
+        String[] f = blob.split("\\|", -1);
+        return f.length == 4 && "nr1".equals(f[0]) && pushTokenOk(f[1]) && pushTokenOk(f[2]) && !f[3].isEmpty()
+                && endpointOk(f[3]);
+    }
+
+    /** The blob canonical, padded standard base64 b64 carries, or null unless it decodes cleanly to UTF-8 that pushOk
+     *  takes. */
+    static String blobOf(String b64) {
+        if (b64 == null || b64.isEmpty()) return null;
+        byte[] raw;
+        try {
+            raw = Base64.getDecoder().decode(b64);
+        } catch (IllegalArgumentException e) {
+            return null;
+        }
+        if (!Base64.getEncoder().encodeToString(raw).equals(b64)) return null;
+        String blob;
+        try {
+            blob = java.nio.charset.StandardCharsets.UTF_8.newDecoder()
+                    .onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
+                    .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPORT)
+                    .decode(java.nio.ByteBuffer.wrap(raw)).toString();
+        } catch (java.nio.charset.CharacterCodingException e) {
+            return null;
+        }
+        return pushOk(blob) ? blob : null;
+    }
+
+    /** The relay app's RELAY_STATE answer from RELAY-HERE's first reply line: "on <b64>" for "OK on <b64>" when b64 is
+     *  one registration (blobOf); "on -" for exactly "OK on -" (no registration kept yet); "off" for exactly "OK own"
+     *  (the SIM's own phone), "OK off" (this phone set not to ring), "OK none" (the relay was never turned on) and
+     *  "ERR-OFF" (NOWHERE_CALL_RELAY off). Every other reply (ERR, BUSY, DENIED, a bad blob, "", null) is "unknown",
+     *  never "off": an answer the chooser did not get must not unregister the relay app. */
+    static String hereWord(String first) {
+        if (first == null) return "unknown";
+        if ("OK on -".equals(first)) return "on -";
+        if (first.startsWith("OK on ")) {
+            String b64 = first.substring("OK on ".length());
+            return blobOf(b64) != null ? "on " + b64 : "unknown";
+        }
+        if ("OK own".equals(first) || "OK off".equals(first) || "OK none".equals(first) || "ERR-OFF".equals(first))
+            return "off";
+        return "unknown";
+    }
+
+    /** NWP-20261228-11: Profile > Calls' "Don't ring here" switch from RELAY-HERE's first reply line: TRUE (shown, on:
+     *  this phone does not ring) for exactly "OK off"; FALSE (shown, off) for "OK on -" and every "OK on <b64>" hereWord
+     *  takes; null (no switch) for every other reply: "OK own" (the SIM's own phone), "OK none" (the relay is not set
+     *  up), ERR-OFF (NOWHERE_CALL_RELAY off), ERR, BUSY, a bad blob, "" and null. */
+    static Boolean hereSwitch(String first) {
+        if ("OK off".equals(first)) return Boolean.TRUE;
+        if (first != null && first.startsWith("OK on ") && hereWord(first).startsWith("on ")) return Boolean.FALSE;
+        return null;
+    }
+
+    /** NWP-20261228-11: the RELAY-HERE-SET request of the "Don't ring here" switch. The agent's word is the ringing
+     *  state, so the switch on (dontRing) sends "off" and the switch off sends "on". Its reply goes through toggled:
+     *  "OK OWN" (the SIM's own phone, nothing written) is REVERT. */
+    static String hereSetFrame(boolean dontRing) {
+        return "RELAY-HERE-SET\n" + (dontRing ? "off" : "on") + "\n";
+    }
+
+    /** The RELAY-PUSH request for the relay app's registration, or null unless blob is one pushOk takes and prior is "-"
+     *  or a token (the gateway token of the registration the relay app was handed and has re-minted). Nothing else
+     *  reaches the frame, so no newline in either can add a line to it. */
+    static String pushFrame(String blob, String prior) {
+        if (!pushOk(blob) || prior == null || !("-".equals(prior) || pushTokenOk(prior))) return null;
+        return "RELAY-PUSH\n" + blob + "\n" + prior + "\n";
+    }
+
+    /** RELAY_PUSH's result from RELAY-PUSH's first reply line: the base64 of the registration the vault KEPT for
+     *  "OK <b64>" (blobOf takes it; it can be another phone's, which the relay app then adopts), "own" for exactly
+     *  "OK OWN" (the SIM's own phone writes no ring address), "bad" for every other reply, "" and null. */
+    static String pushReply(String first) {
+        if ("OK OWN".equals(first)) return "own";
+        if (first == null || !first.startsWith("OK ")) return "bad";
+        String b64 = first.substring(3);
+        return blobOf(b64) != null ? b64 : "bad";
+    }
+
     /** Calls call until its reply is not exactly "BUSY" or attempts calls are spent, with sleep(gapMs) between two
      *  calls and never after the last. Returns the last reply (null when attempts is below 1: nothing is called). */
     static String untilNotBusy(Supplier<String> call, int attempts, LongConsumer sleep, long gapMs) {
@@ -395,6 +507,57 @@ final class RelayCalls {
             if (!"BUSY".equals(reply)) return reply;
         }
         return reply;
+    }
+
+    // ---- NWP-20261227-15: phone B's answer, outcome and hang-up (call relay R5b, docs/call-relay.md 5.1, 5.4) ---------
+    //
+    // core/agent/relay_verbs.go:
+    //
+    //   RELAY-ACCEPT\n<call id>\n       -> OK sent | ERR-NOSESSION | ERR-OFF | DENIED | ERR
+    //   RELAY-OUTCOME\nb\n<call id>\n   -> OK <class> | OK - | ERR-OFF | DENIED | ERR
+    //   RELAY-HANGUP\n<call id>\n       -> OK | OK UNCHANGED | ERR-OFF | DENIED | ERR
+    //
+    // The session chooser asks for role b only: role a is the gate's, in user 0, where the hand-off answers nothing.
+
+    /** Phone B's outcome classes (relaySigOutcome in core/agent/relay_signal.go). */
+    private static final String[] B_CLASSES = { "off", "no-join", "bad-handshake", "won", "taken", "cancelled",
+            "unanswered", "ended", "bad-frame" };
+
+    /** The RELAY-ACCEPT request for call, or null unless isId takes it. */
+    static String acceptFrame(String call) {
+        return isId(call) ? "RELAY-ACCEPT\n" + call + "\n" : null;
+    }
+
+    /** The RELAY-OUTCOME request of role b for call, or null unless isId takes it. */
+    static String outcomeFrame(String call) {
+        return isId(call) ? "RELAY-OUTCOME\nb\n" + call + "\n" : null;
+    }
+
+    /** The RELAY-HANGUP request for call, or null unless isId takes it. */
+    static String hangupFrame(String call) {
+        return isId(call) ? "RELAY-HANGUP\n" + call + "\n" : null;
+    }
+
+    /** RELAY_ACCEPT's answer: "sent" for exactly "OK sent", "none" for every other reply, "" and null. */
+    static String acceptWord(String reply) {
+        return "OK sent".equals(reply) ? "sent" : "none";
+    }
+
+    /** RELAY_OUTCOME's answer: the class for "OK <one of phone B's classes>", "-" for exactly "OK -", "unknown" for
+     *  every other reply, "" and null. */
+    static String outcomeWord(String reply) {
+        if (reply == null || !reply.startsWith("OK ")) return "unknown";
+        String c = reply.substring(3);
+        if ("-".equals(c)) return "-";
+        for (String k : B_CLASSES) {
+            if (k.equals(c)) return k;
+        }
+        return "unknown";
+    }
+
+    /** RELAY_HANGUP's answer: "ok" for exactly "OK" or "OK UNCHANGED", "none" for every other reply, "" and null. */
+    static String hangupWord(String reply) {
+        return "OK".equals(reply) || "OK UNCHANGED".equals(reply) ? "ok" : "none";
     }
 
     /** Runs work on a new thread and gives deliver exactly ONE answer: the work's (fallback when it throws or returns

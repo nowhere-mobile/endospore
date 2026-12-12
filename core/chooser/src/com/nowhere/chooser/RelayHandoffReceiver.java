@@ -13,18 +13,35 @@ import java.util.concurrent.atomic.AtomicReference;
 /**
  * NWP-20261220-18: the call relay's hand-off from the relay app to the agent on phone B (R4b, docs/call-relay.md 4.3,
  * 6.2). The daemon socket admits only the chooser's appId (core/agent/relay_open.go), so com.nowhere.relay reaches
- * RELAY-STATUS and RELAY-OPEN through this receiver, in the session user's chooser, and keeps its push endpoint here
+ * RELAY-HERE (RELAY-STATUS before NWP-20261227-11), RELAY-OPEN and RELAY-PUSH through this receiver, in the session user's chooser, and keeps its push endpoint here
  * for Profile > Calls' RELAY-PAIR.
  *
  * The contract (the relay app's side is R4Ba's): exported only behind com.nowhere.chooser.permission.RELAY, a
  * SIGNATURE permission, with no intent filter; the relay app sends an ordered broadcast of an explicit intent in its
  * own user and reads the result data:
- *   RELAY_STATE    (no extras)      -> "on" / "off" / "unknown" (RelayCalls.stateWord of RELAY-STATUS's first line)
+ *   RELAY_STATE    (no extras)      -> "on <base64 blob>" / "on -" / "off" / "unknown" (RelayCalls.hereWord of
+ *                                      RELAY-HERE's first line, asked again while BUSY; NWP-20261227-11)
  *   RELAY_OPEN     "ring" = base64  -> RELAY-OPEN's first reply line; "" when the ring is not one sealed ring
  *                                      (RelayCalls.openFrame) or the daemon did not answer
  *   RELAY_ENDPOINT "endpoint"       -> "ok" when stored ("" clears it), "bad" when RelayCalls.endpointOk refuses it
+ *   RELAY_PUSH     "push", "prior"  -> the base64 of the registration the vault kept / "own" / "bad" (RelayCalls
+ *                                      .pushFrame and .pushReply of RELAY-PUSH, asked again while BUSY; NWP-20261227-11)
+ *   RELAY_ACCEPT   "call" = id hex  -> "sent" / "none" (RELAY-ACCEPT through RelayCalls.acceptFrame and acceptWord)
+ *   RELAY_OUTCOME  "call" = id hex  -> phone B's class, "-" or "unknown" (RELAY-OUTCOME of role b, RelayCalls
+ *                                      .outcomeFrame and outcomeWord)
+ *   RELAY_HANGUP   "call" = id hex  -> "ok" / "none" (RELAY-HANGUP through RelayCalls.hangupFrame and hangupWord)
+ * The last three are NWP-20261227-15's (call relay R5b, docs/call-relay.md 5.1, 5.4): the agent answers them only for
+ * the session that opened the ring (core/agent/relay_verbs.go). A call id that RelayCalls.isId refuses sends nothing.
  *
- * In user 0 (the gate) it answers "unknown" / "" / "bad" and sends nothing: only a session has a profile to ask for.
+ * NWP-20261227-11 (docs/product-decisions.md, 2026-12-07): the profile's vault keeps ONE ring address, the relay app's
+ * NowherePush registration, first-wins: RELAY_PUSH hands this phone's in and answers the one kept, which the relay app
+ * adopts; RELAY_STATE answers from RELAY-HERE, so a phone set not to ring, and the SIM's own phone, read "off". The
+ * registration is a stream credential: no log line names it. RELAY_ENDPOINT stays for an older relay app; the agent
+ * answers it OK OWN on the SIM's own phone, which writes nothing and still answers "ok" here (the vault write is
+ * repairLater's, after the answer).
+ *
+ * In user 0 (the gate) it answers "unknown" / "" / "bad" / "bad" / "none" / "unknown" / "none" and sends nothing: only
+ * a session has a profile to ask for.
  * Every daemon round trip and the preference write run on a new thread under goAsync(), never the main thread.
  * RelayCalls.within gives the result exactly once: the worker's answer, or the refusal at DEADLINE_MS, so a slow
  * connect followed by a slow read cannot hold the broadcast past its time limit. A late endpoint write can still land
@@ -52,8 +69,15 @@ public final class RelayHandoffReceiver extends BroadcastReceiver {
     static final String ACTION_STATE = "com.nowhere.chooser.action.RELAY_STATE";
     static final String ACTION_OPEN = "com.nowhere.chooser.action.RELAY_OPEN";
     static final String ACTION_ENDPOINT = "com.nowhere.chooser.action.RELAY_ENDPOINT";
+    static final String ACTION_RELAY_PUSH = "com.nowhere.chooser.action.RELAY_PUSH";
+    static final String ACTION_ACCEPT = "com.nowhere.chooser.action.RELAY_ACCEPT";
+    static final String ACTION_OUTCOME = "com.nowhere.chooser.action.RELAY_OUTCOME";
+    static final String ACTION_HANGUP = "com.nowhere.chooser.action.RELAY_HANGUP";
     static final String EXTRA_RING = "ring";
     static final String EXTRA_ENDPOINT = "endpoint";
+    static final String EXTRA_PUSH = "push";
+    static final String EXTRA_PRIOR = "prior";
+    static final String EXTRA_CALL = "call";
 
     /** The chooser's own preferences in this user: the relay app's ring endpoint (ProfileActivity reads it). */
     static final String PREFS = "relay_handoff";
@@ -67,7 +91,8 @@ public final class RelayHandoffReceiver extends BroadcastReceiver {
      *  passes, the action's refusal is the answer and the worker's late answer is dropped (RelayCalls.within). */
     static final int DEADLINE_MS = 8000;
 
-    /** RELAY-ENDPOINT, RELAY-STATUS and RELAY-PAIR on a hand-off's thread: 3 asks, 2 s apart, while they answer BUSY. */
+    /** RELAY-ENDPOINT, RELAY-STATUS and RELAY-PAIR on a hand-off's thread, and RELAY-HERE and RELAY-PUSH on the
+     *  receiver's worker (NWP-20261227-11, inside DEADLINE_MS): 3 asks, 2 s apart, while they answer BUSY. */
     static final int BUSY_ATTEMPTS = 3;
     static final long BUSY_GAP_MS = 2000;
 
@@ -94,10 +119,13 @@ public final class RelayHandoffReceiver extends BroadcastReceiver {
         final Context app = ctx.getApplicationContext();
         final String ring = intent.getStringExtra(EXTRA_RING);
         final String endpoint = intent.getStringExtra(EXTRA_ENDPOINT);
+        final String blob = intent.getStringExtra(EXTRA_PUSH);
+        final String prior = intent.getStringExtra(EXTRA_PRIOR);
+        final String call = intent.getStringExtra(EXTRA_CALL);
         final PendingResult pr = goAsync();
         boolean started = RelayCalls.within(() -> {
             try {
-                return answer(app, action, ring, endpoint);
+                return answer(app, action, ring, endpoint, blob, prior, call);
             } catch (Throwable t) {
                 Log.w(TAG, "relay hand-off: failed " + t.getClass().getName());
                 return refused;
@@ -109,16 +137,23 @@ public final class RelayHandoffReceiver extends BroadcastReceiver {
         if (!started) Log.w(TAG, "relay hand-off: no thread (NWP-20261220-18)");
     }
 
-    /** The answer when nothing was asked: "unknown" / "" / "bad" for the three actions, null for any other action. */
+    /** The answer when nothing was asked: "unknown" / "" / "bad" / "bad" / "none" / "unknown" / "none" for the seven
+     *  actions, null for any other action. */
     static String refusal(String action) {
         if (ACTION_STATE.equals(action)) return "unknown";
         if (ACTION_OPEN.equals(action)) return "";
         if (ACTION_ENDPOINT.equals(action)) return "bad";
+        if (ACTION_RELAY_PUSH.equals(action)) return "bad";
+        if (ACTION_ACCEPT.equals(action)) return "none";
+        if (ACTION_OUTCOME.equals(action)) return "unknown";
+        if (ACTION_HANGUP.equals(action)) return "none";
         return null;
     }
 
-    /** One hand-off, on the worker thread. */
-    private static String answer(Context app, String action, String ring, String endpoint) {
+    /** One hand-off, on the worker thread. Every action is named; an action refusal() does not know never gets here
+     *  (onReceive answers "" first), and would get "" here too, with nothing sent or written. */
+    private static String answer(Context app, String action, String ring, String endpoint, String blob, String prior,
+                                 String call) {
         if (ACTION_STATE.equals(action)) {
             Log.i(TAG, "relay hand-off: state (NWP-20261220-18)");
             return state();
@@ -127,15 +162,47 @@ public final class RelayHandoffReceiver extends BroadcastReceiver {
             Log.i(TAG, "relay hand-off: open (NWP-20261220-18)");
             return open(ring);
         }
-        Log.i(TAG, "relay hand-off: endpoint (NWP-20261220-18)");
-        return store(app, endpoint);
+        if (ACTION_RELAY_PUSH.equals(action)) {
+            Log.i(TAG, "relay hand-off: push (NWP-20261227-11)");
+            return push(blob, prior);
+        }
+        if (ACTION_ENDPOINT.equals(action)) {
+            Log.i(TAG, "relay hand-off: endpoint (NWP-20261220-18)");
+            return store(app, endpoint);
+        }
+        if (ACTION_ACCEPT.equals(action)) {
+            Log.i(TAG, "relay hand-off: accept (NWP-20261227-15)");
+            return accept(call);
+        }
+        if (ACTION_OUTCOME.equals(action)) {
+            Log.i(TAG, "relay hand-off: outcome (NWP-20261227-15)");
+            return outcome(call);
+        }
+        if (ACTION_HANGUP.equals(action)) {
+            Log.i(TAG, "relay hand-off: hangup (NWP-20261227-15)");
+            return hangup(call);
+        }
+        return "";
     }
 
-    /** RELAY-STATUS is a multi-line verb (one line per SIM after OK); only its first line is the relay app's answer. */
+    /** NWP-20261227-11: RELAY-HERE (one line), asked again while BUSY, read through RelayCalls.hereWord. Before it this
+     *  read RELAY-STATUS, whose OK listed the SIMs of phone A, not whether this phone rings. RelayCalls.within's
+     *  DEADLINE_MS bounds the whole wait: past it the answer is "unknown", never "off". */
     private static String state() {
-        List<String> reply = DaemonSocket.roundTripLines("RELAY-STATUS\n",
-                Math.min(READ_CAP_MS, DaemonReadCap.forRequest("RELAY-STATUS\n")));
-        return RelayCalls.stateWord(reply.isEmpty() ? "" : reply.get(0));
+        return RelayCalls.hereWord(RelayCalls.untilNotBusy(
+                () -> DaemonSocket.roundTrip("RELAY-HERE\n", Math.min(READ_CAP_MS, DaemonReadCap.forRequest("RELAY-HERE\n"))),
+                BUSY_ATTEMPTS, RelayHandoffReceiver::pause, BUSY_GAP_MS));
+    }
+
+    /** NWP-20261227-11: RELAY-PUSH for the relay app's registration, asked again while BUSY (nothing was written then);
+     *  "bad" with no socket when RelayCalls.pushFrame refuses it. The answer is RelayCalls.pushReply's: the registration
+     *  the vault kept, never the one asked with by assumption. */
+    private static String push(String blob, String prior) {
+        final String frame = RelayCalls.pushFrame(blob, prior);
+        if (frame == null) return "bad";
+        return RelayCalls.pushReply(RelayCalls.untilNotBusy(
+                () -> DaemonSocket.roundTrip(frame, Math.min(READ_CAP_MS, DaemonReadCap.forRequest(frame))),
+                BUSY_ATTEMPTS, RelayHandoffReceiver::pause, BUSY_GAP_MS));
     }
 
     /** RELAY-OPEN for one sealed ring; "" when it is not one, or when the daemon did not answer. */
@@ -143,6 +210,27 @@ public final class RelayHandoffReceiver extends BroadcastReceiver {
         String frame = RelayCalls.openFrame(ring);
         if (frame == null) return "";
         return DaemonSocket.roundTrip(frame, Math.min(READ_CAP_MS, DaemonReadCap.forRequest(frame)));
+    }
+
+    /** NWP-20261227-15: RELAY-ACCEPT for one call; "none" when the id is not one, or the daemon did not send it. */
+    private static String accept(String call) {
+        String frame = RelayCalls.acceptFrame(call);
+        if (frame == null) return "none";
+        return RelayCalls.acceptWord(DaemonSocket.roundTrip(frame, Math.min(READ_CAP_MS, DaemonReadCap.forRequest(frame))));
+    }
+
+    /** NWP-20261227-15: RELAY-OUTCOME of role b for one call; "unknown" when the id is not one or the reply is not. */
+    private static String outcome(String call) {
+        String frame = RelayCalls.outcomeFrame(call);
+        if (frame == null) return "unknown";
+        return RelayCalls.outcomeWord(DaemonSocket.roundTrip(frame, Math.min(READ_CAP_MS, DaemonReadCap.forRequest(frame))));
+    }
+
+    /** NWP-20261227-15: RELAY-HANGUP for one call; "none" when the id is not one, or the daemon did not answer OK. */
+    private static String hangup(String call) {
+        String frame = RelayCalls.hangupFrame(call);
+        if (frame == null) return "none";
+        return RelayCalls.hangupWord(DaemonSocket.roundTrip(frame, Math.min(READ_CAP_MS, DaemonReadCap.forRequest(frame))));
     }
 
     /** Keeps the relay app's endpoint for the next RELAY-PAIR: "" clears it; "ok" only when the write landed. A
@@ -175,6 +263,8 @@ public final class RelayHandoffReceiver extends BroadcastReceiver {
                         if ("OK".equals(kept)) Log.i(TAG, "relay hand-off: vault endpoint written (NWP-20261224-11)");
                         else if ("OK UNCHANGED".equals(kept))
                             Log.i(TAG, "relay hand-off: vault endpoint unchanged (NWP-20261224-11)");
+                        else if ("OK OWN".equals(kept)) // done: the SIM's own phone never writes the ring address
+                            Log.i(TAG, "relay hand-off: vault endpoint not written on the SIM's own phone (NWP-20261227-11)");
                         else Log.i(TAG, "relay hand-off: vault endpoint not kept (NWP-20261224-11)");
                     }
                 } catch (Throwable t) {

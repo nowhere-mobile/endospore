@@ -1035,7 +1035,7 @@ final class TelIngest {
      *  at "ignore". We hold MANAGE_APP_OPS_MODES (platform-signed) so we can set our own app-op. Idempotent
      *  and cheap. (READ_SMS is not granted here: a runtime permission needs the profile-owner path, which
      *  ensureSmsRead takes since NWP-20261006-07.) */
-    private static void ensureSmsWrite(Context ctx) {
+    static void ensureSmsWrite(Context ctx) {
         try {
             android.app.AppOpsManager ao = ctx.getSystemService(android.app.AppOpsManager.class);
             if (ao != null) {
@@ -1056,7 +1056,7 @@ final class TelIngest {
      *  cede moved to Messaging with the write op. It adds no knowledge: the chooser decrypted and wrote every row it
      *  will look for, and the lookups ask only whether one exists. A failure leaves the read-back blind: since
      *  NWP-20261130-01 a blind run inserts and acknowledges no SMS or MMS (TelSub.lookup), and the sealed copy stays. */
-    private static void ensureSmsRead(Context ctx) {
+    static void ensureSmsRead(Context ctx) {
         try {
             android.app.admin.DevicePolicyManager dpm = ctx.getSystemService(android.app.admin.DevicePolicyManager.class);
             if (dpm != null) {

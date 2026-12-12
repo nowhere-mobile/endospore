@@ -20,6 +20,8 @@ The Desk does these things:
 - It publishes the OTA to the canary and then to the fleet
   ([Publish the OTA: the canary](#publish-the-ota-the-canary-nwp-20261224-15), [The fleet](#the-fleet-nwp-20261225-23)).
 - It records the canary's pass for the maintainer ([The canary passed](#the-canary-passed-the-maintainer)).
+- It uploads the factory and webfactory zips to R2 before the installers
+  ([Upload the images to R2](#upload-the-images-to-r2-nwp-20261227-20)).
 - It publishes each device's installer ([Publish the installer](#publish-the-installer-nwp-20261225-24)).
 - It publishes the source and the images ([Source and images](#source-and-images-nwp-20261219-03)).
 - It opens the marker bump PR ([The marker bump PR](#the-marker-bump-pr-nwp-20261224-16)).
@@ -355,7 +357,7 @@ Design: `docs/release-desk.md` §9.2 step 5, §9.3 "The store conf, for steps 5 
 section "Publish the OTA: the canary" follows Manifests.
 
 The canary is the one release device that the `CANARY_DEVICES="..."` line of
-`editions/endospore/build/canary-guard.sh` names (frankel since 2026-11-24). The Desk reads that line as text. It
+`editions/endospore/build/canary-guard.sh` names (husky since 2026-12-07, `NWP-20261208-35`; ~~frankel since 2026-11-24~~). The Desk reads that line as text. It
 never runs or sources the guard. If the line is missing, or the release holds no canary or two, the section says why
 and offers nothing. The section shows "Publish the canary's OTA" only when all of these hold:
 
@@ -473,6 +475,40 @@ the canary, the build, the date, the time and the login. `log.jsonl` gets one `c
 
 A refusal writes no record. The page runs no child and takes no lock.
 
+## Upload the images to R2 (`NWP-20261227-20`)
+
+Design: `docs/release-desk.md` §9.2 step 7b and §9.5 slice 15. The terminal path of `docs/release-runbook.md` §6 stays
+valid. A dl manifest's installer points at `https://dl.nowhere.mobile/endospore/<dev>/<version>/...`, and
+`publish-installer.sh` refuses it until that zip is on R2. Step 10's push uploads to R2 too, but it comes after the
+installers. So this section comes before "Publish the installer".
+
+The button shows only when every release device has a placed `.sig`. Until then the section says "Place every
+device's .sig before you upload the images to R2." The button sends `POST /api/release/<BN>/r2`, with no body. It
+takes the Desk's one child slot without waiting (409 "busy" when another task runs). Then the Desk:
+
+1. Reads the version and the commit from the signed target-files zips, as step 10 does.
+2. Makes a detached worktree at the commit, and checks the commit's OTA marker against the version.
+3. Runs `bash <worktree>/ci/publish-images.sh endospore <version> <tree>/releases/<BN>`, the dry run, and parses
+   it as step 10 does. The script comes from the release commit's worktree, not from the checkout. When it is not clean, the Desk refuses with "The images dry run did not pass:" and the dry
+   run's own line. Nothing is uploaded.
+4. Runs the same command with `--r2`. The page gives no field to the argv, and the child gets no `PUBLISH_TOKEN`.
+
+The upload is "uploaded" only when the script exits 0, prints exactly one `[images] r2 verified <name> <key>` or
+`[images] r2 already in R2 <name> <key>` line for each device's factory and webfactory zip at
+`endospore/<dev>/<version>/<name>`, and prints `[images] r2 published endospore <version> build <BN>: <2xN> objects`.
+Any other end is "failed". Its cause is the first `[images] ` line that is not one of the script's documented lines,
+or the exit code. The worktree is removed in every case. The record is `results/<BN>/r2.json` (the objects, the
+times, the result), the output is `r2.out` (Details, `/release/<BN>/details/r2`), and `log.jsonl` gets one
+`r2-upload` line. After a refused, failed or ended run, "Retry the upload" runs it again. The script never overwrites
+an object, so a rerun only verifies what is there.
+
+| Words | When |
+| --- | --- |
+| The images are on R2. | The upload holds every object |
+| The Desk refused the upload. Nothing was uploaded. | A check before the upload refused it, with the reason |
+| The upload failed. Read Details. | The script ran, and its report is not complete |
+| The run ended without a result. Ask the maintainer. | The Desk stopped during the run |
+
 ## Publish the installer (`NWP-20261225-24`)
 
 Design: `docs/release-desk.md` §9.2 step 8, §9.3 "A path to the storefront box", §9.4 row "Installer" and checks 4
@@ -495,7 +531,10 @@ order:
    `/install/endospore/<dev>/` (a storefront release). Anything else is refused.
 7. The webfactory zip matches the manifest's size and sha256 (§9.4 check 5). This holds for both kinds of release.
    The page compares the size only. Every POST compares the size and the sha256.
-8. The device has no "published" installer record.
+8. A dl release only: `results/<BN>/r2.json` reads "uploaded" for this build and version and holds the device's
+   webfactory key ([Upload the images to R2](#upload-the-images-to-r2-nwp-20261227-20)). Until then the row says "The
+   images are not on R2 yet. Upload the images to R2 first." A storefront release is not gated.
+9. The device has no "published" installer record.
 
 The button sends `POST /api/release/<BN>/installer/<dev>/publish`, with no body. The Desk runs every check, takes its
 one child slot without waiting (409 "busy" when another task runs), and runs every check again. Then it opens the zip
@@ -524,6 +563,7 @@ Any other end shows its cause in plain words:
 | exit 102 | Another publish runs on the storefront. Retry later |
 | exit 255 | ssh could not connect, or the storefront's host key is unknown |
 | "is already published with a different zip" | Rebuild under a new build number. `FORCE=1` is not on the Desk |
+| "upload it first", exit not 0 | The images are not on R2 yet. Upload the images to R2 first |
 | another `publish: ` line, exit not 0 | publish-installer.sh refused. Read Details |
 | exit 0 without the OK line | Nothing is taken as published. Read Details |
 
@@ -742,3 +782,12 @@ time and requires the named test to fail. No test reaches a real Gitea: the bump
 fake that holds branches, files and PRs, and one test runs the real `gitea_call()` against a local `http.server`.
 No test reaches a storefront: the installer tests put a stub `ssh` first on `PATH`. It records its argv, its
 environment's names and its stdin, and answers as each test asks.
+
+`MUTJOBS=<n>` makes `--mutate` judge `n` broken copies at once (unset means one at a time; CI passes `$(nproc)`).
+The verdicts print in the order of `MUTANTS`. Each copy runs the whole suite. At import, the suite sets `HOME` to an
+empty directory and `NOWHERE_DESK_STATE` to a path that is never created, both inside its temp root. Every test then
+restores those values, never the real ones. After the run, a guard waits for the Desk's worker threads and fails the
+run when either sentinel holds a write. It also fails when the invoking Desk state dir gains a fixture-login log line
+or a fixture-BN entry (`NWP-20261227-18`). The guard only reads that dir.
+A run stopped by SIGTERM, SIGHUP or SIGINT (for example by `timeout`) kills its live copies and removes its temp
+root before it exits.

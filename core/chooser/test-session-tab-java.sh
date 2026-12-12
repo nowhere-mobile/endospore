@@ -277,7 +277,10 @@ ok('P-sim', sim != '', 'control: sessionSimRow is found')
 for name, text in [('showConfirm', home)] + sorted(helpers.items()):
     ok('P-sim', '.iccid' not in text, name + ' reads no ICCID')
 count('P-sim', sim, 'for (int i = 0; i < labels.length; i++) labels[i] = rows.get(i).label;')
-count('P-sim', sim, 'RelayCalls.parse(DaemonSocket.roundTripLines("RELAY-STATUS\\n", DaemonReadCap.LONG_MS));')
+# NWP-20261227-05: the read is asked again while it answers BUSY (RelayCalls.untilNotBusy) and the whole last reply is
+# parsed after it, so the read and the parse are counted apart.
+count('P-sim', sim, 'java.util.List<String> got = DaemonSocket.roundTripLines("RELAY-STATUS\\n", DaemonReadCap.LONG_MS);')
+count('P-sim', sim, 'final java.util.List<RelayCalls.Row> rows = RelayCalls.parse(last.get());')
 ok('P-sim', 0 <= sim.find('if (!c.ownsAny) return;') < sim.find('RELAY-STATUS'), 'RELAY-STATUS only for an owned SIM')
 count('P-sim', sim, 'if (sessionLive(val)) sessionValue(val, line);')
 

@@ -233,12 +233,7 @@ public class RelayCallsCases {
         for (int i = 0; i < badRing.length; i++)
             check("R15-no-frame-" + i, RelayCalls.openFrame(badRing[i]) == null, "a frame for bad ring " + i);
 
-        // R16: stateWord -- exactly OK is on, exactly OFF is off, anything else is unknown.
-        check("R16-OK", "on".equals(RelayCalls.stateWord("OK")), RelayCalls.stateWord("OK"));
-        check("R16-OFF", "off".equals(RelayCalls.stateWord("OFF")), RelayCalls.stateWord("OFF"));
-        for (String r : new String[]{"BUSY", "", null, "OK extra", "ok", "ERR-OFF", "OK UNCHANGED", "DENIED", "ERR-NOSESSION", "OFF 1"})
-            check("R16-" + (r == null ? "null" : r.isEmpty() ? "empty" : r.replace(' ', '_')), "unknown".equals(RelayCalls.stateWord(r)),
-                    RelayCalls.stateWord(r));
+        // R16: stateWord is gone (NWP-20261227-11): RELAY_STATE answers from RELAY-HERE through hereWord (H1).
 
         // R17: pairFrame -- the endpoint line carries a valid endpoint, else it is empty.
         String ep = "https://push.example/up?token=AbC";
@@ -386,6 +381,148 @@ public class RelayCallsCases {
                 busyRun(new String[]{ "busy", "OK" }, 3));
         check("R26-null-once", busyRun(new String[]{ null, "OK" }, 3).equals("null 1 calls 0 sleeps of 0"),
                 busyRun(new String[]{ null, "OK" }, 3));
+
+        // F1 (NWP-20261227-15): the three frames of phone B's answer, outcome and hang-up, only for an id isId takes.
+        String callId = "0123456789abcdef0123456789abcdef";
+        check("F1-accept", ("RELAY-ACCEPT\n" + callId + "\n").equals(RelayCalls.acceptFrame(callId)),
+                String.valueOf(RelayCalls.acceptFrame(callId)));
+        check("F1-outcome", ("RELAY-OUTCOME\nb\n" + callId + "\n").equals(RelayCalls.outcomeFrame(callId)),
+                String.valueOf(RelayCalls.outcomeFrame(callId)));
+        check("F1-hangup", ("RELAY-HANGUP\n" + callId + "\n").equals(RelayCalls.hangupFrame(callId)),
+                String.valueOf(RelayCalls.hangupFrame(callId)));
+        String[] badIds = { callId.substring(1), callId.toUpperCase(), "", null, callId + "0", callId.substring(1) + "g",
+                callId.substring(1) + "\n", "0123456789ABCDEF0123456789abcdef" };
+        for (int i = 0; i < badIds.length; i++) {
+            String bad = badIds[i];
+            check("F1-no-frame-" + i, RelayCalls.acceptFrame(bad) == null && RelayCalls.outcomeFrame(bad) == null
+                    && RelayCalls.hangupFrame(bad) == null, "a frame for " + bad + ": " + RelayCalls.acceptFrame(bad) + " / "
+                    + RelayCalls.outcomeFrame(bad) + " / " + RelayCalls.hangupFrame(bad));
+        }
+
+        // F2 (NWP-20261227-15): the word maps over every reply of the wire, and BUSY, ERR, "", null and invented ones.
+        String[][] acceptWords = { { "OK sent", "sent" }, { "ERR-NOSESSION", "none" }, { "ERR-OFF", "none" },
+                { "DENIED", "none" }, { "ERR", "none" }, { "BUSY", "none" }, { "", "none" }, { null, "none" },
+                { "OK", "none" }, { "OK sent ", "none" }, { "ok sent", "none" }, { "OK UNCHANGED", "none" } };
+        for (int i = 0; i < acceptWords.length; i++)
+            check("F2-accept-" + i, acceptWords[i][1].equals(RelayCalls.acceptWord(acceptWords[i][0])),
+                    "acceptWord(" + acceptWords[i][0] + ") = " + RelayCalls.acceptWord(acceptWords[i][0]));
+        String[] bClasses = { "off", "no-join", "bad-handshake", "won", "taken", "cancelled", "unanswered", "ended", "bad-frame" };
+        for (String c : bClasses)
+            check("F2-outcome-" + c, c.equals(RelayCalls.outcomeWord("OK " + c)), "outcomeWord(OK " + c + ") = "
+                    + RelayCalls.outcomeWord("OK " + c));
+        check("F2-outcome-none", "-".equals(RelayCalls.outcomeWord("OK -")), RelayCalls.outcomeWord("OK -"));
+        String[] unknownOutcomes = { "ERR-OFF", "DENIED", "ERR", "BUSY", "", null, "OK", "OK ", "OK accepted", "OK won ",
+                "OK WON", "ok won", "OK won extra", "OK --", "OK ringing", "won" };
+        for (int i = 0; i < unknownOutcomes.length; i++)
+            check("F2-outcome-unknown-" + i, "unknown".equals(RelayCalls.outcomeWord(unknownOutcomes[i])),
+                    "outcomeWord(" + unknownOutcomes[i] + ") = " + RelayCalls.outcomeWord(unknownOutcomes[i]));
+        String[][] hangupWords = { { "OK", "ok" }, { "OK UNCHANGED", "ok" }, { "ERR-OFF", "none" }, { "DENIED", "none" },
+                { "ERR", "none" }, { "BUSY", "none" }, { "", "none" }, { null, "none" }, { "OK sent", "none" },
+                { "ok", "none" }, { "OK UNCHANGED ", "none" }, { "ERR-NOSESSION", "none" } };
+        for (int i = 0; i < hangupWords.length; i++)
+            check("F2-hangup-" + i, hangupWords[i][1].equals(RelayCalls.hangupWord(hangupWords[i][0])),
+                    "hangupWord(" + hangupWords[i][0] + ") = " + RelayCalls.hangupWord(hangupWords[i][0]));
+
+        // ---- NWP-20261227-11: RELAY-HERE's word, RELAY-PUSH's frame and its reply ----
+        String blobA = "nr1|gwtokA_1|secretA-1|https://push.example/up/a~~~?x=1"; // its base64 holds a +
+        String blobB = "nr1|gwtokB_2|secretB-2|https://push.example/up/b";
+        // H1: hereWord -- on <b64> / on - / off for own, off, none and ERR-OFF; everything else unknown, never off.
+        check("H1-on-blob", ("on " + b64(blobA)).equals(RelayCalls.hereWord("OK on " + b64(blobA))),
+                RelayCalls.hereWord("OK on " + b64(blobA)));
+        check("H1-on-none", "on -".equals(RelayCalls.hereWord("OK on -")), RelayCalls.hereWord("OK on -"));
+        for (String r : new String[]{ "OK own", "OK off", "OK none", "ERR-OFF" })
+            check("H1-off-" + r.replace(' ', '_'), "off".equals(RelayCalls.hereWord(r)), RelayCalls.hereWord(r));
+        String[] hereUnknown = { "BUSY", "ERR", "", null, "DENIED", "ERR-NOSESSION", "ERR-NOTSTORED", "OK", "OK on",
+                "OK on ", "OK ON -", "ok on -", "OK OWN", "OFF", "OK on - ", "OK own ", "OK on " + b64(blobA) + " ",
+                "OK on " + b64(blobA).replace('+', '-').replace('/', '_'),       // the URL alphabet
+                "OK on " + b64("nr1|gwtokA_1|secretA-1|http://push.example/up"),  // a decoded blob pushOk refuses
+                "OK on " + b64("nr1|gwtokA_1|secretA-1|https://push.example/a|b"),
+                "OK on " + b64("https://push.example/up/a"),                     // an endpoint, not a blob
+                "OK on " + Base64.getEncoder().encodeToString(new byte[]{ 'n', 'r', '1', '|', (byte) 0xFF }) };
+        for (int i = 0; i < hereUnknown.length; i++)
+            check("H1-unknown-" + i, "unknown".equals(RelayCalls.hereWord(hereUnknown[i])),
+                    "hereWord(" + hereUnknown[i] + ") = " + RelayCalls.hereWord(hereUnknown[i]));
+        check("H1-url-alphabet-meaningful", b64(blobA).indexOf('+') >= 0 || b64(blobA).indexOf('/') >= 0, b64(blobA));
+
+        // H2: pushFrame -- exactly "RELAY-PUSH\n<blob>\n<prior>\n" for a blob pushOk takes and a prior "-" or a token;
+        // null (no socket) for everything else.
+        check("H2-frame-first", ("RELAY-PUSH\n" + blobA + "\n-\n").equals(RelayCalls.pushFrame(blobA, "-")),
+                String.valueOf(RelayCalls.pushFrame(blobA, "-")));
+        check("H2-frame-prior", ("RELAY-PUSH\n" + blobB + "\ngwtokA_1\n").equals(RelayCalls.pushFrame(blobB, "gwtokA_1")),
+                String.valueOf(RelayCalls.pushFrame(blobB, "gwtokA_1")));
+        String tok64 = "a234567890123456789012345678901234567890123456789012345678901234";
+        check("H2-token-64", RelayCalls.pushFrame("nr1|" + tok64 + "|" + tok64 + "|https://p.example/a", tok64) != null,
+                "a 64-char token refused");
+        String[][] noPush = {
+                { "nr1|gwtokA_1|secretA-1|https://push.example/a|b", "-" },          // '|' in the endpoint
+                { "nr1|" + tok64 + "5|secretA-1|https://p.example/a", "-" },          // a 65-char token
+                { "nr1|gwtokA_1|" + tok64 + "5|https://p.example/a", "-" },           // a 65-char secret
+                { "nr1|gwtokA_1|https://p.example/a", "-" },                          // a missing field
+                { "nr1|gwtokA_1|secretA-1|", "-" },                                   // no endpoint
+                { "nr1||secretA-1|https://p.example/a", "-" },                        // an empty token
+                { "nr2|gwtokA_1|secretA-1|https://p.example/a", "-" },                // another version
+                { "nr1|gwtok.1|secretA-1|https://p.example/a", "-" },                 // a '.' in a token
+                { "nr1|gwtokA_1|secretA-1|https://p.example/a\nRELAY-OFF", "-" },    // a newline
+                { "nr1|gwtokA_1|secretA-1|http://p.example/a", "-" },                 // not https
+                { "nr1|gwtokA_1|secretA-1|https://p.example/" + "a".repeat(1200), "-" }, // past PUSH_MAX
+                { null, "-" },
+                { blobA, null }, { blobA, "" }, { blobA, "bad prior" }, { blobA, "-\nRELAY-OFF" }, { blobA, tok64 + "5" },
+        };
+        for (int i = 0; i < noPush.length; i++)
+            check("H2-no-frame-" + i, RelayCalls.pushFrame(noPush[i][0], noPush[i][1]) == null,
+                    "a frame for case " + i + ": " + RelayCalls.pushFrame(noPush[i][0], noPush[i][1]));
+
+        // H3: pushReply -- the KEPT registration's base64 (another phone's included), own, else bad.
+        check("H3-kept-other", b64(blobB).equals(RelayCalls.pushReply("OK " + b64(blobB))),
+                RelayCalls.pushReply("OK " + b64(blobB)));
+        check("H3-kept-own-blob", b64(blobA).equals(RelayCalls.pushReply("OK " + b64(blobA))),
+                RelayCalls.pushReply("OK " + b64(blobA)));
+        check("H3-own", "own".equals(RelayCalls.pushReply("OK OWN")), RelayCalls.pushReply("OK OWN"));
+        String[] pushBad = { "ERR", "ERR-OFF", "BUSY", "DENIED", "ERR-NOSESSION", "ERR-NOTSTORED", "", null, "OK", "OK ",
+                "OK own", "ok " + b64(blobA), "OK " + b64(blobA) + " ", "OK  " + b64(blobA),
+                "OK " + b64("nr1|gwtokA_1|secretA-1|http://p.example/a"), "OK " + b64("https://push.example/up/a"),
+                "OK " + b64(blobA).replace('+', '-').replace('/', '_'), "OK UNCHANGED", "OK -" };
+        for (int i = 0; i < pushBad.length; i++)
+            check("H3-bad-" + i, "bad".equals(RelayCalls.pushReply(pushBad[i])),
+                    "pushReply(" + pushBad[i] + ") = " + RelayCalls.pushReply(pushBad[i]));
+
+        // ---- NWP-20261228-11: Profile > Calls' "Don't ring here" switch ----
+        // H4: hereSwitch -- TRUE (shown, on) for exactly OK off; FALSE (shown, off) for OK on - and an OK on <b64> that
+        // hereWord takes; null (no switch) for the SIM's own phone, no relay, the flag off and every other reply.
+        check("H4-off", Boolean.TRUE.equals(RelayCalls.hereSwitch("OK off")), String.valueOf(RelayCalls.hereSwitch("OK off")));
+        check("H4-on-none", Boolean.FALSE.equals(RelayCalls.hereSwitch("OK on -")),
+                String.valueOf(RelayCalls.hereSwitch("OK on -")));
+        check("H4-on-blob", Boolean.FALSE.equals(RelayCalls.hereSwitch("OK on " + b64(blobA))),
+                String.valueOf(RelayCalls.hereSwitch("OK on " + b64(blobA))));
+        check("H4-on-blob-other", Boolean.FALSE.equals(RelayCalls.hereSwitch("OK on " + b64(blobB))),
+                String.valueOf(RelayCalls.hereSwitch("OK on " + b64(blobB))));
+        String[] noSwitch = { "OK own", "OK none", "ERR-OFF", "ERR", "ERR-NOSESSION", "DENIED", "BUSY", "", null,
+                "ERR-NOTSTORED", "OK", "OK on", "OK on ", "OK on junk", "OK on - ", "OK off ", "ok off", "OK OFF",
+                "OK on " + b64(blobA) + " ", "OK on " + b64(blobA).replace('+', '-').replace('/', '_'),
+                "OK on " + b64("nr1|gwtokA_1|secretA-1|http://push.example/up"), "OK on " + b64("https://push.example/up/a") };
+        for (int i = 0; i < noSwitch.length; i++)
+            check("H4-none-" + i, RelayCalls.hereSwitch(noSwitch[i]) == null,
+                    "hereSwitch(" + noSwitch[i] + ") = " + RelayCalls.hereSwitch(noSwitch[i]));
+        // H4-agree: every "OK on ..." line above and in H1 shows the switch exactly when hereWord reads it as on.
+        String[] onLines = { "OK on -", "OK on " + b64(blobA), "OK on " + b64(blobB), "OK on", "OK on ", "OK on junk",
+                "OK on - ", "OK on " + b64(blobA) + " ", "OK on " + b64(blobA).replace('+', '-').replace('/', '_'),
+                "OK on " + b64("https://push.example/up/a") };
+        for (int i = 0; i < onLines.length; i++) {
+            boolean isOn = RelayCalls.hereWord(onLines[i]).startsWith("on ");
+            Boolean sw = RelayCalls.hereSwitch(onLines[i]);
+            check("H4-agree-" + i, isOn ? Boolean.FALSE.equals(sw) : sw == null,
+                    "hereWord(" + onLines[i] + ") = " + RelayCalls.hereWord(onLines[i]) + ", hereSwitch = " + sw);
+        }
+
+        // H5: hereSetFrame -- the switch on (do not ring) sends the agent's "off", off sends "on"; OK OWN is REVERT.
+        check("H5-frame-dont-ring", "RELAY-HERE-SET\noff\n".equals(RelayCalls.hereSetFrame(true)),
+                RelayCalls.hereSetFrame(true));
+        check("H5-frame-ring", "RELAY-HERE-SET\non\n".equals(RelayCalls.hereSetFrame(false)),
+                RelayCalls.hereSetFrame(false));
+        check("H5-own-revert", RelayCalls.toggled("OK OWN") == RelayCalls.Toggle.REVERT,
+                String.valueOf(RelayCalls.toggled("OK OWN")));
+        check("H5-ok-done", RelayCalls.toggled("OK") == RelayCalls.Toggle.DONE
+                && RelayCalls.toggled("OK UNCHANGED") == RelayCalls.Toggle.DONE, "OK or OK UNCHANGED is not DONE");
 
         System.out.println(fails == 0 ? "all cases passed" : fails + " case(s) failed");
         System.exit(fails == 0 ? 0 : 1);

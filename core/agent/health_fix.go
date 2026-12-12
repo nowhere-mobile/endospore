@@ -23,6 +23,15 @@ import (
 // sign out, stop a user or touch data; TestHealthFixNeverSignsOut holds that for each row.
 var healthFixes = map[string]string{"play-push-frozen": "playrestart"}
 
+// healthRuleHasFix reports whether a rule has a Fix, for the issue report's fix_age / fix=none (mergeHealth). A
+// healthFixes key, or save-failing (NWP-20261227-09): its Fix is the chooser's Back up now, which handleBackup records
+// (saveHealthFixIfFiring). It is deliberately NOT a healthFixes key: no roamd op runs a save, so HEALTH-FIX answers it
+// ERR-UNKNOWN-RULE.
+func healthRuleHasFix(id string) bool {
+	_, ok := healthFixes[id]
+	return ok || id == healthSaveRuleID
+}
+
 // healthFixNow is a WALL instant: Round(0) drops the monotonic reading, which stops during suspend and would make a
 // Fix look younger than the check that followed it (the NWP-20260913-18 trap).
 var healthFixNow = func() time.Time { return time.Now().Round(0) }

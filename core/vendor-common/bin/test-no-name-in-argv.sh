@@ -86,8 +86,14 @@ restore-rec-save|restore|"$_st/in" >/dev/null|timeout -k 5 60|plain|#rec|RECIN
 rec-save-call|rec-save|NOWHERE_REC_OUT="$_st/out"|call >>|plain||call
 push-rec|push|NOWHERE_CARRY_ESSENTIAL=0|"$_st/out" >/dev/null|plain|#rec|RECOUT
 rec-save-commit|rec-save|timeout -k 5 60|commit >>|plain||commit
-rec-base-sms-empty|rec-base|sms </dev/null|timeout -k 5 30|plain||sms
-rec-base-sms-db|rec-base|nowhere_db_fix sms-rows|timeout -k 5 30|plain||sms
+rec-base-sms-empty|rec-base|sms </dev/null|2>&1   # measure|plain||sms
+rec-base-sms-db|rec-base|nowhere_db_fix sms-rows|2>&1   # measure|plain||sms
+rec-base-sms-empty-set|rec-base|sms </dev/null|NOWHERE_REC_SET_RC="$_rs"|plain||sms
+rec-base-sms-db-set|rec-base|nowhere_db_fix sms-rows|NOWHERE_REC_SET_RC="$_rs"|plain||sms
+restore-rec-set-sms|restore|"$STATE/recset-sms" >/dev/null|timeout -k 5 60|plain|#rec|RECSETSMS
+rec-save-sms|rec-save|NOWHERE_REC_OUT="$_st/out"|sms >>|plain||sms
+rec-save-call-drop|rec-save|call </dev/null|timeout -k 5 60|plain||call
+rec-save-sms-drop|rec-save|sms </dev/null|timeout -k 5 60|plain||sms
 rec-base-contact-empty|rec-base|contact </dev/null|timeout -k 5 30|plain||contact
 rec-base-contact-db|rec-base|nowhere_db_fix contacts-rows|timeout -k 5 30|plain||contact
 rec-base-event-empty|rec-base|event </dev/null|timeout -k 5 30|plain||event
@@ -122,6 +128,7 @@ fixture() {
     PARTS) printf '%s' 'sys=failed' ;;
     STATE) printf '%s' "$D/state" ;;
     RECSET) printf '%s' "$D/state/recset" ;;     # NWP-20261225-04: rec_base_call's #rec restore
+    RECSETSMS) printf '%s' "$D/state/recset-sms" ;;   # NWP-20261228-06: rec_base_sms's #rec restore
     RECIN) printf '%s' "$D/state/recsave/in" ;;  # NWP-20261225-04: rec_save_call's stage ($_st)
     RECOUT) printf '%s' "$D/state/recsave/out" ;;
     MEDIA_SRC) printf '%s' /data/media/11 ;;

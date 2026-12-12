@@ -117,7 +117,7 @@ $joined" || bad=1
       exit 1 unless $-[0] > $en;
       $c =~ /if \(!SweepJoin\.enter\(\w+\)\) \{[^{}]*\breturn;\s*\}\s*SweepWake\.Lock (\w+) = sweepWakeLock\(\);\s*SweepWake\.begin\(\1\);\s*try \{\s*(?:while \(true\)|for \(;;\)) \{(.*)\z/s or exit 1;
       my $loop = $2;
-      $loop =~ /\btry \{ sweepAuto\([^;]*\); \}\s*catch \(Throwable \w+\) \{[^}]*\}\s*finally \{ (\w+) = SweepJoin\.exit\(\); \}\s*if \(\1 < 0\) \{ tellSweepState\(\); return; \}/s
+      $loop =~ /\btry \{ sweepAuto\([^;]*\); \}\s*catch \(Throwable \w+\) \{[^}]*\}\s*finally \{ (\w+) = SweepJoin\.exit\(\); \}\s*(?:\/\/[^\n]*\n\s*)?if \(\1 < 0\) \{ (?:SweepHealth\.passEnded\([^;{}]*\); )?tellSweepState\(\); return; \}/s
         or exit 1;
       exit 0;' <<<"$joined" || bad=1
   return "$bad"

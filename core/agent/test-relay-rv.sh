@@ -9,8 +9,13 @@
 # wins; each outcome leaves RAM at its TTL. The hub's relaySigBNeedsA field refuses B until A joins.
 # Since NWP-20261223-07 a second phone B of one profile that answers a pairing another phone B already finished gets
 # a fresh Noise KK first message ('K', once per channel) and finishes its own handshake (K1..K8, mutants R1..R8).
-# --mutate re-runs it against a COPY of core/agent under a temp root, one of relay_rv.go, relay_signal.go or
-# relay_ring_verb.go broken in turn; the checked-out tree is never touched. Each mutant must be CONVICTED by a
+# Since NWP-20261227-15 it also runs relay_verbs_test.go: call relay R5b's RELAY-ACCEPT, RELAY-OUTCOME and RELAY-HANGUP
+# (relay_verbs.go), which the session chooser and the gate send (V1..V10, mutants V1..V9). V10 reads phone B's
+# outcome after its signalling session is released: the outcome keeps that session's ref.
+# Since NWP-20261227-16 relaySigEnd sends HANGUP (5) between phone A and its winner before it ends a session; the
+# phone that gets it records "ended", and phone A records "ended" when its winner leaves (H1..H5, mutants U1..U5).
+# --mutate re-runs it against a COPY of core/agent under a temp root, one of relay_rv.go, relay_signal.go,
+# relay_ring_verb.go, relay_verbs.go or main.go broken in turn; the checked-out tree is never touched. Each mutant must be CONVICTED by a
 # `--- FAIL` that names its assertion; one that fails to apply, or fails to compile, counts as a failure. The control
 # mutant (a comment) must SURVIVE.
 set -uo pipefail
@@ -20,7 +25,7 @@ W=$(mktemp -d) || exit 2
 trap 'rm -rf "$W"' EXIT
 mkdir -p "$W/gotmp" "$W/tmp"
 export GOTMPDIR="$W/gotmp" TMPDIR="$W/tmp"
-RUN=(go test -count=1 -run '^TestRelay(Rv|Sig)' .)
+RUN=(go test -count=1 -run '^TestRelay(Rv|Sig|Verb)' .)
 
 out=$("${RUN[@]}" 2>&1); rc=$?
 report_plain_run "$rc" "$out" || exit 1
@@ -31,7 +36,7 @@ fails=0
 # mut <label> <file> <python-regex pattern> <replacement> <the assertion text that must convict it>
 # Every mutant edits <file> in the copy, after every file a mutant edits is restored from the tree. An empty assertion
 # text marks the control: it must compile and pass.
-MUT_FILES=(relay_rv.go relay_signal.go relay_ring_verb.go)
+MUT_FILES=(relay_rv.go relay_signal.go relay_ring_verb.go relay_verbs.go main.go)
 mut() {
   local res f
   for f in "${MUT_FILES[@]}"; do cp -f "$f" "$W/agent/$f"; done
@@ -140,5 +145,63 @@ mut "R8 phone A drops a non-H frame on a channel waiting for its fresh 'H'" rela
   'continue // a channel.s frame before its handshake is ignored' \
   'if ca.rekeyed {\n\t\t\t\t\t\tdrop(ch, "bad-frame")\n\t\t\t\t\t}\n\t\t\t\t\t\tcontinue' \
   "K3: the phone B that accepted before its 'K'"
+# NWP-20261227-15: the answer and hang-up verbs (relay_verbs.go).
+mut "V1 the ref check removed" relay_verbs.go \
+  'return ref != "" && subtle\.ConstantTimeCompare\(\[\]byte\(ref\), \[\]byte\(mine\)\) == 1' \
+  'return ref != "" && subtle.ConstantTimeCompare([]byte(ref), []byte(ref)) == 1' \
+  "V2: RELAY-ACCEPT from another session's caller"
+mut "V2 RELAY-OUTCOME role a not owner-checked" relay_verbs.go \
+  'if role == "a" \{\n\t\tif !relayRingVerbCaller\(conn, verb\) \{' \
+  'if role == "a" {\n\t\tif false {' \
+  "V3: role a from a session's chooser"
+mut "V3 RELAY-ACCEPT's flag check after the session check" relay_verbs.go \
+  '(func handleRelayAccept[^\n]*\n\tconst verb = "relay-accept"\n\targ, ok := relayArg\(r\)\n)(\tif !relayFlagOn\(\) \{\n\t\trelayReply\(conn, verb, "off", "ERR-OFF\\n"\)\n\t\treturn\n\t\}\n)(.*?\n\t\}\n\tswitch relayVerbSessionB.*?\n\t\}\n)' \
+  '\1\3\2' \
+  'V1: "RELAY-ACCEPT'
+mut "V4 RELAY-HANGUP answers OK with no session" relay_verbs.go \
+  'case relayVerbNoSession:\n\t\t\trelayReply\(conn, verb, "unchanged", "OK UNCHANGED\\n"\)' \
+  'case relayVerbNoSession:\n\t\t\trelayReply(conn, verb, "ended", "OK\\n")' \
+  'V7: RELAY-HANGUP with no session'
+mut "V5 RELAY-HANGUP dropped from concurrentSafeCmd" main.go \
+  'case "RELAY-ACCEPT", "RELAY-OUTCOME", "RELAY-HANGUP":' \
+  'case "RELAY-ACCEPT", "RELAY-OUTCOME":' \
+  'V6: RELAY-HANGUP is not in concurrentSafeCmd'
+mut "V6 the call id logged" relay_verbs.go \
+  'if relaySigAccept\(callID\) != "sent" \{\n\t\trelayReply\(conn, verb, "no session", ' \
+  'if relaySigAccept(callID) != "sent" {\n\t\trelayReply(conn, verb, "no session "+arg, ' \
+  'V5: a log line holds a sensitive value'
+mut "V7 the outcome keeps no ref" relay_signal.go \
+  '\t\tref = s\.ref\n' \
+  '\t\t_ = s\n' \
+  'V10: the opening session reads taken after the release'
+mut "V8 role b's outcome read only while phone B's session lives" relay_verbs.go \
+  '(\tclass, ref := relaySigOutcomeRef\("b", callID\)\n)' \
+  '\1\tif relaySigLookup(relaySigKey{role: 98, callID: callID}) == nil {\n\t\tclass = ""\n\t}\n' \
+  'V10: the opening session reads taken after the release'
+mut "V9 role b's kept outcome not checked against the caller's ref" relay_verbs.go \
+  'if class == "" \|\| !relayVerbRefMatch\(ref, mine\) \{' \
+  'if class == "" || ref+mine == "-" {' \
+  "V10: another profile's session reads phone B's outcome after the release"
+# NWP-20261227-16: the hang-up leg between the phones, HANGUP (5) (docs/call-relay.md 5.4).
+mut "U1 phone B takes HANGUP before WON" relay_signal.go \
+  'if !won \{ // HANGUP before WON' \
+  'if false { // HANGUP before WON' \
+  'H3: a HANGUP before WON gave phone B'
+mut "U2 phone A takes HANGUP from a channel that did not win" relay_signal.go \
+  '&& ch == winner \{ // the winner hung up' \
+  '&& winner != 0 { // the winner hung up' \
+  'H3: a HANGUP from a non-winner'
+mut "U3 phone A records no outcome when the winner leaves" relay_signal.go \
+  '\t+relaySigSetOutcome\(key, "ended", ttl\) // the winner left\n' \
+  '' \
+  'H4: the winner left: role a'"'"'s outcome'
+mut "U4 relaySigEnd sends no frame" relay_signal.go \
+  's\.c\.Send\(ch, ct\)' \
+  '_, _ = ch, ct' \
+  'H1: the raw phone A got'
+mut "U5 phone A sends HANGUP to every channel, not the winner only" relay_signal.go \
+  'relaySigSetOutcome\(key, "ended", ttl\)\n(\t+)relaySigLog\("end"\)' \
+  'for o := range chans {\n\1\tsend(o, relaySigVerbHangup)\n\1}\n\1relaySigSetOutcome(key, "ended", ttl)\n\1relaySigLog("end")' \
+  'H2: the loser got'
 mut "C1 control: a comment changed" relay_rv.go '// Channel is the channel the gateway gave' '// Channel is the channel the gateway assigned' ''
 [ "$fails" -eq 0 ] && echo "== all mutations convicted, the control survived" || { echo "== $fails mutation(s) not as required"; exit 1; }

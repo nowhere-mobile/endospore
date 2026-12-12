@@ -127,8 +127,9 @@ suite() {
   # W1/W2 every Switch the two activities build goes through GateSwitch.style(..., GatePalette.active()).
   wrapped "$act" W1 8 || fails=1 # the binding form's call-relay switch (NWP-20261216-07), the gate shade's Auto
   # (NWP-20261224-07); NWP-20261225-14 took gate Settings' Airplane mode switch (apSw) out: the shade has a tile
-  wrapped "$prof" W2 10 || fails=1 # the 9th: Settings > Calls, the call relay's profile switch (NWP-20261217-11);
-  # the 10th: Settings > Passphrase, key and PIN > Portable app keys (NWP-20261223-12)
+  wrapped "$prof" W2 11 || fails=1 # the 9th: Settings > Calls, the call relay's profile switch (NWP-20261217-11);
+  # the 10th: Settings > Passphrase, key and PIN > Portable app keys (NWP-20261223-12); the 11th: Settings > Calls >
+  # "Don't ring here" (NWP-20261228-11)
 
   # S0 GateSwitch.java exists and declares style once.
   if [ ! -f "$gs" ]; then

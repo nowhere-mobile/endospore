@@ -420,7 +420,7 @@ func TestRecWireUnchanged(t *testing.T) {
 	if rc, out := rwSave(p, "call", rwRows(rwA, rwB)); rc != 0 {
 		t.Fatalf("first save: rc %d %q", rc, out)
 	}
-	if rc, out := rwSave(p, "commit", ""); rc != 0 || out != "rec save commit: ok\n" {
+	if rc, out := rwSave(p, "commit", ""); rc != 0 || out != "rec save commit: ok n=1\n" {
 		t.Fatalf("commit: rc %d %q", rc, out)
 	}
 	t.Setenv("NOWHERE_REC_SET", o)
@@ -448,7 +448,7 @@ func TestRecWireCommit(t *testing.T) {
 	if rwRead(base) != before || next == "<none>" || next == before {
 		t.Fatal("the save moved the base, or wrote no pending base")
 	}
-	if rc, out := rwSave(p, "commit", ""); rc != 0 || out != "rec save commit: ok\n" {
+	if rc, out := rwSave(p, "commit", ""); rc != 0 || out != "rec save commit: ok n=1\n" {
 		t.Fatalf("commit: rc %d %q", rc, out)
 	}
 	if rwRead(base) != next || rwExists(base+".next") {

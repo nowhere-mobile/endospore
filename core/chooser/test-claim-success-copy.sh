@@ -6,6 +6,14 @@
 # purchase and an extension, while Storage said "Purchased -- starting shortly". ProfileActivity.claimDoneText is
 # the pure member that now picks the line from the GET-BILLING reply. It is EXTRACTED verbatim (brace-matched)
 # from the shipped source and RUN under a real JVM; the two retired literals are grep-asserted absent.
+#
+# NWP-20261227-05 (backlog row "P1: every user-facing daemon read/write that times out fails SILENTLY, and the
+# silence is indistinguishable from a real answer", §B): after the claim the screen sends BACKUP to roam the new
+# credit at once. That send dropped its reply, so a BUSY (a save in flight, or the session lock held) lost the save
+# unseen. ProfileActivity.backupUntilTaken asks again while the reply is null, empty or starts with BUSY (a BUSY
+# save-in-flight joined a save that may predate the credit), up to 3 asks 10 s apart. It is EXTRACTED and RUN too,
+# and the pins hold addCreditsScreen to it: 3 asks, 10_000 ms, no bare BACKUP send, doneText shown first, and a log
+# line that classes the reply's first word and never prints the reply.
 # Needs a JDK and FAILS (exit 2) without one: javac/java from PATH, then the build VM's prebuilt JDK 21.
 #
 #   bash test-claim-success-copy.sh            # the truth table, byte-pinned
@@ -56,9 +64,12 @@ suite() { # suite <ProfileActivity.java> [quiet] -> 0 pass, 1 fail, 3 extraction
   rm -f "$WORK/ClaimCopy.java" "$WORK"/*.class
   local body
   body=$(extract "$1" 'static String claimDoneText(String billingReply)') || { [ "${2:-}" = quiet ] || echo "EXTRACTION FAILED"; return 3; }
+  local bu
+  bu=$(extract "$1" 'static String backupUntilTaken(') || { [ "${2:-}" = quiet ] || echo "EXTRACTION FAILED: backupUntilTaken"; return 3; }
   {
     echo 'final class Lifted {'
     echo "$body"
+    echo "$bu"
     echo '}'
     cat <<'JAVA'
 public class ClaimCopy {
@@ -66,6 +77,23 @@ public class ClaimCopy {
   static void eq(String what, String got, String want) {
     if (want.equals(got)) System.out.println("  PASS  " + what);
     else { System.out.println("  FAIL  " + what + ": got \"" + got + "\", want \"" + want + "\""); fails++; }
+  }
+  // NWP-20261227-05: backupUntilTaken with a scripted daemon (replies in order) and a recorded sleep.
+  static void bu(String what, String[] replies, int attempts, String want, int wantAsks, String wantSleeps) {
+    final int[] asks = { 0 };
+    final StringBuilder sleeps = new StringBuilder();
+    String got = Lifted.backupUntilTaken(() -> {
+      String r = asks[0] < replies.length ? replies[asks[0]] : "OK";
+      asks[0]++;
+      return r;
+    }, attempts, ms -> sleeps.append(sleeps.length() == 0 ? "" : ",").append(ms), 10000);
+    boolean ok = (want == null ? got == null : want.equals(got)) && asks[0] == wantAsks && wantSleeps.equals(sleeps.toString());
+    if (ok) System.out.println("  PASS  backupUntilTaken " + what);
+    else {
+      System.out.println("  FAIL  backupUntilTaken " + what + ": got " + got + " after " + asks[0] + " ask(s), sleeps ["
+          + sleeps + "]; want " + want + ", " + wantAsks + ", [" + wantSleeps + "]");
+      fails++;
+    }
   }
   public static void main(String[] a) {
     final String PENDING = "Code redeemed — your plan starts shortly. Its term is measured from when it starts.";
@@ -90,6 +118,13 @@ public class ClaimCopy {
         System.out.println("  FAIL  forbidden word in: " + s); fails++;
       }
     }
+    bu("OK at once", new String[] { "OK" }, 3, "OK", 1, "");
+    bu("BUSY, BUSY seal-in-flight, OK", new String[] { "BUSY", "BUSY seal-in-flight", "OK" }, 3, "OK", 3, "10000,10000");
+    bu("null, empty, BUSY", new String[] { null, "", "BUSY" }, 3, "BUSY", 3, "10000,10000");
+    bu("ERR-x taken at once", new String[] { "ERR-x" }, 3, "ERR-x", 1, "");
+    bu("whitespace is no answer", new String[] { "  ", "OK" }, 3, "OK", 2, "10000");
+    bu("never more than attempts", new String[] { "BUSY", "BUSY", "BUSY", "OK" }, 3, "BUSY", 3, "10000,10000");
+    bu("attempts 0 asks nothing", new String[] { "OK" }, 0, null, 0, "");
     System.out.println(fails == 0 ? "suite passed" : "suite FAILED (" + fails + ")");
     System.exit(fails == 0 ? 0 : 1);
   }
@@ -97,7 +132,62 @@ public class ClaimCopy {
 JAVA
   } > "$WORK/ClaimCopy.java"
   "$JAVAC" -nowarn -d "$WORK" "$WORK/ClaimCopy.java" 2>"$WORK/javac.err" || { [ "${2:-}" = quiet ] || head -5 "$WORK/javac.err"; return 4; }
-  if [ "${2:-}" = quiet ]; then "$JAVA" -cp "$WORK" ClaimCopy >/dev/null 2>&1; else "$JAVA" -cp "$WORK" ClaimCopy; fi
+  if [ "${2:-}" = quiet ]; then "$JAVA" -Djava.io.tmpdir="$WORK" -cp "$WORK" ClaimCopy >/dev/null 2>&1
+  else "$JAVA" -Djava.io.tmpdir="$WORK" -cp "$WORK" ClaimCopy; fi
+}
+
+# NWP-20261227-05: addCreditsScreen saves the credit through backupUntilTaken. Comments are dropped and whitespace
+# runs folded first. pins <file> [quiet] -> 0 pass, 1 fail.
+pins() {
+  python3 - "$1" "${2:-}" <<'PINS'
+import io, re, sys
+src = io.open(sys.argv[1], encoding='utf-8').read()
+quiet = sys.argv[2] == 'quiet'
+def strip(s):
+    out = []; i = 0; n = len(s)
+    while i < n:
+        if s.startswith('//', i):
+            while i < n and s[i] != '\n': i += 1
+        elif s.startswith('/*', i):
+            j = s.find('*/', i + 2); i = n if j < 0 else j + 2
+        elif s[i] in '"\'':
+            q = s[i]; j = i + 1
+            while j < n and s[j] != q: j += 2 if s[j] == '\\' else 1
+            out.append(s[i:j + 1]); i = j + 1
+        else:
+            out.append(s[i]); i += 1
+    return ''.join(out)
+code = strip(src)
+body = ''
+i = code.find('private void addCreditsScreen(')
+if i >= 0:
+    j = code.index('{', i); d = 0
+    for k in range(j, len(code)):
+        if code[k] == '{': d += 1
+        elif code[k] == '}':
+            d -= 1
+            if d == 0: body = code[j:k + 1]; break
+nb = re.sub(r'\s+', ' ', body)
+fails = 0
+def ok(what, cond):
+    global fails
+    if not quiet: print(('  PASS  ' if cond else '  FAIL  ') + what)
+    if not cond: fails += 1
+ok('control: addCreditsScreen is found', body != '')
+call = 'backupUntilTaken(() -> sendDaemon("BACKUP\\n"), 3, '
+pause = 'ms -> { try { Thread.sleep(ms); } catch (InterruptedException e) { Thread.currentThread().interrupt(); } }, 10_000);'
+ok('addCreditsScreen saves the credit through backupUntilTaken: 3 asks, 10_000 ms apart, the interrupt kept',
+   nb.count(call + pause) == 1)
+ok('addCreditsScreen holds no bare sendDaemon("BACKUP\\n");', 'sendDaemon("BACKUP\\n");' not in nb)
+ok('BACKUP is sent only through backupUntilTaken', nb.count('"BACKUP\\n"') == 1)
+d = nb.find('msg.setText(doneText);'); b = nb.find(call)
+ok('doneText is shown before the save is asked', 0 <= d < b)
+log = ('Log.i("NowhereChooser", "claim backup: " + (first.isEmpty() ? "none" : "OK".equals(first) || "BUSY".equals(first)'
+       ' ? first : "other") + " after the last ask (NWP-20261227-05)");')
+ok('the log line classes the last reply as OK, BUSY, none or other, after the asks', nb.count(log) == 1 and b < nb.find(log))
+ok('first is the first word of the last reply', 'final String first = saved == null || saved.trim().isEmpty() ? "" : saved.trim().split("\\\\s+")[0];' in nb)
+sys.exit(1 if fails else 0)
+PINS
 }
 
 # The handler must not carry the retired literals.
@@ -109,6 +199,7 @@ gone() { # gone <file> -> 0 when neither retired literal is present
 
 suite "$PROFILE"; RC=$?
 [ "$RC" -ge 3 ] && exit 2
+pins "$PROFILE" || RC=1
 if gone "$PROFILE"; then echo "  PASS  no retired 'is active' literal in ProfileActivity"
 else echo "  FAIL  retired literal present"; RC=1; fi
 [ "$MUTATE" = 0 ] && exit $RC
@@ -117,12 +208,14 @@ else echo "  FAIL  retired literal present"; RC=1; fi
 echo
 echo "== mutations (each MUST be convicted) =="
 MRC=0
-mutant() { # mutant <label> <sed script> [literal: restore a retired literal]
+mutant() { # mutant <label> <sed script> [literal: restore a retired literal | pin: the addCreditsScreen pins]
   local m="$WORK/mut.java" rc=0
   sed "$2" "$PROFILE" > "$m"
   if cmp -s "$PROFILE" "$m"; then printf '  ⚠ NOT APPLIED %s\n' "$1"; MRC=1; return; fi
   if [ "${3:-}" = literal ]; then
     gone "$m" >/dev/null && rc=0 || rc=1
+  elif [ "${3:-}" = pin ]; then
+    pins "$m" quiet && rc=0 || rc=1
   else
     suite "$m" quiet; rc=$?
   fi
@@ -139,6 +232,12 @@ mutant "M3 pending claim says extended"    "$CD s/pending > 0 \&\& through <= 0/
 mutant "M4 extension branch dropped"       "$CD s/through >= System.currentTimeMillis/through < System.currentTimeMillis/"
 mutant "M5 pending ignored"                "$CD s/long through = -1, epochsec = 604800, pending = 0;/long through = -1, epochsec = 604800, pending = 0; if (true) return \"Code redeemed.\";/"
 mutant "M6 pending wording explains jitter" "$CD s/Its term is measured from when it starts\\./Its term is measured from when it starts (jitter window)./"
+# NWP-20261227-05: the claim's credit save.
+BU='/static String backupUntilTaken(/,/^    }/'
+mutant "C1 a sleep after the last ask"    "$BU { s/if (i > 0) sleep\.accept(gapMs);//; s/reply = ask\.get();/reply = ask.get(); sleep.accept(gapMs);/; }"
+mutant "C2 BUSY seal-in-flight taken"     "$BU s/!reply\.trim()\.startsWith(\"BUSY\")/!reply.trim().equals(\"BUSY\")/"
+mutant "C3 an empty reply taken"          "$BU s/reply != null \&\& !reply\.trim()\.isEmpty() \&\& /reply != null \&\& /"
+mutant "C4 the bare BACKUP send restored" 's/^\( *\)final String saved = backupUntilTaken(/\1sendDaemon("BACKUP\\n");\n\1final String saved = backupUntilTaken(/' pin
 echo
 [ "$MRC" = 0 ] && echo "all mutations convicted" || echo "⚠ at least one mutation was not convicted"
 exit $MRC

@@ -339,6 +339,9 @@ func handleMaterializeApp(conn net.Conn, dest, pkg string, stream bool) {
 		unlockPkg := lockAppPkg(pkg)
 		defer unlockPkg()
 		defer removeAppPrefetchStage(uid, pkg)
+		// NWP-20261227-22: the stage cost line (matapp_cost.go). t0..t1 is the daemon's fetch and decrypt, t1..t2 the
+		// worker's placing, its slot wait included. A return before the worker logs nothing.
+		t0, w0 := walkCostNow(), time.Now()
 		staged, reply := materializeAppSet(dest, name, pass, uid, pkg, prog)
 		if reply != "" {
 			return reply
@@ -350,6 +353,7 @@ func handleMaterializeApp(conn net.Conn, dest, pkg string, stream bool) {
 		if odReply != "" {
 			return odReply
 		}
+		t1, w1 := walkCostNow(), time.Now()
 		kind := "" // the stage could not be made: the worker fetches the set, as before this slice
 		if staged || odStaged > 0 {
 			// The fetch can take minutes. A sign-out and a new sign-in in that time must not hand this stage to the
@@ -363,7 +367,10 @@ func handleMaterializeApp(conn net.Conn, dest, pkg string, stream bool) {
 			kind = "staged" // roam.req line 6
 		}
 		// pkg rides the srcUnit slot (roam.req line 7).
-		return materializeWorker(dest, "materializeapp", name, pass, uid, seSecret, kind, pkg, "", prog)
+		res := materializeWorker(dest, "materializeapp", name, pass, uid, seSecret, kind, pkg, "", prog)
+		t2, w2 := walkCostNow(), time.Now()
+		fmt.Fprintln(os.Stderr, matappStageLine(t0, t1, t2, w1.Sub(w0), w2.Sub(w1)))
+		return res
 	}()
 	// B4/DIA-20260727-01 re-armed the window here, for 90s from completion, because the 90s armed above could be
 	// eaten by the wait and the fetch. NWP-20261011-01: the renewal above kept it live through both, so what is left
@@ -378,6 +385,7 @@ func handleMaterializeApp(conn net.Conn, dest, pkg string, stream bool) {
 		outcome = odAbandoned
 	case strings.HasPrefix(reply, "OK"):
 		outcome = odInstalling
+		matappInstallMark(pkg, walkCostNow(), time.Now()) // NWP-20261227-22: RESTORE-ODDATA ends the install stage
 	default:
 		outcome = odFailed
 	}
@@ -515,6 +523,9 @@ const odRestoreMaxList = 16
 // h53 #1's rule: in a list, package i's grants land before package i+1's data moves, because one op runs at a time
 // and this reply is written before the caller starts the next package's op.
 func restoreOdOne(conn net.Conn, dest, name, pass, uid, seSecret, pkg, kind, lead string) string {
+	if l, ok := matappInstallTake(pkg, walkCostNow(), time.Now()); ok { // NWP-20261227-22: the install stage line
+		fmt.Fprintln(os.Stderr, l)
+	}
 	conn.SetDeadline(time.Now().Add(odRestoreConnWindow))
 	// NWP-20260903-11: this verb now has a second caller -- the install-heal (AppInstallReceiver), which
 	// fires it WITHOUT a preceding MATERIALIZE-APP -- so the #204 seal-suppression window may be unarmed

@@ -1131,6 +1131,56 @@ od_shipped_prep() {
   return 0
 }
 
+# NWP-20261228-02 (CONVFIX, roamd half; docs/multi-device-convergence.md §9.1): converge_own_prep writes
+# $STATE/restore-receipts/converge.own, the convergence plan's own list (the agent half, CONVFIXa, reads it): one
+# package a line, sorted, written through a temp file in the same dir and mv. A package is on it when the image ships
+# it (od_shipped_prep's rule: in `pm list packages -s -u`, not in `-3 -u`) and it has no launcher activity in this
+# user. Its bytes are this phone's device state (overlays, providers, the launcher, the chooser), which differ between
+# two models whatever the user does, so the plan never carries, discards or counts them. The launcher subtraction keeps
+# the image's user apps (calendar, notes, 2FA, mail, chat) converging: their data is the user's. The launcher answer is
+# parsed as bootwake_vpnapp parses: leading blanks stripped, a "<pkg>/<class>" line whose <pkg> passes cutoff_pkgok is
+# a component line. Fail closed: any listing that exits non-zero, an empty -s listing or a launcher answer with no
+# component line writes NO file (an earlier one is removed first), so every scope doubts no-own. The log lines carry a
+# count, never a name. Always returns 0: the save goes on.
+converge_own_prep() {
+  local _d="$STATE/restore-receipts" _f _sl _tl _ll _src _trc _lrc _l _p _k=no _lp="" _n
+  [ -d "$_d" ] || return 0
+  _f="$_d/converge.own"
+  rm -f "$_f" "$_f.tmp" "$_f.s" "$_f.t" "$_f.l" 2>/dev/null
+  _sl=$(timeout -k 2 20 pm list packages -s -u </dev/null 2>/dev/null); _src=$?
+  _tl=$(timeout -k 2 20 pm list packages -3 -u </dev/null 2>/dev/null); _trc=$?
+  _ll=$(timeout -k 2 20 pm query-activities --user "$uid" --components -a android.intent.action.MAIN -c android.intent.category.LAUNCHER </dev/null 2>/dev/null); _lrc=$?
+  # Not a pipe into the loop: a pipe runs the loop in a subshell, and _k and _lp would be lost.
+  while read -r _l; do
+    [ -n "$_l" ] || continue
+    case "$_l" in *" "*|*"	"*) continue ;; ?*/?*) ;; *) continue ;; esac
+    _p=${_l%%/*}
+    cutoff_pkgok "$_p" || continue
+    _k=yes
+    _lp="$_lp$_p
+"
+  done <<EOT
+$_ll
+EOT
+  if [ "$_src" != 0 ] || [ -z "$_sl" ] || [ "$_trc" != 0 ] || [ "$_lrc" != 0 ] || [ "$_k" != yes ]; then
+    echo "[roamd] converge: the own list could not be read -- every scope doubts no-own (NWP-20261228-02) $(date)" >> "$LOG"
+    return 0
+  fi
+  if printf '%s\n' "$_sl" | sed -n 's/^package://p' | LC_ALL=C sort -u > "$_f.s" 2>/dev/null &&
+     printf '%s\n' "$_tl" | sed -n 's/^package://p' | LC_ALL=C sort -u > "$_f.t" 2>/dev/null &&
+     printf '%s' "$_lp" | LC_ALL=C sort -u > "$_f.l" 2>/dev/null &&
+     LC_ALL=C comm -23 "$_f.s" "$_f.t" 2>/dev/null | LC_ALL=C comm -23 - "$_f.l" > "$_f.tmp" 2>/dev/null &&
+     mv -f "$_f.tmp" "$_f" 2>/dev/null; then
+    _n=$(wc -l < "$_f" 2>/dev/null | tr -d ' ')
+    echo "[roamd] converge: own list ${_n:-0} package(s) (NWP-20261228-02) $(date)" >> "$LOG"
+  else
+    rm -f "$_f" 2>/dev/null
+    echo "[roamd] converge: the own list could not be read -- every scope doubts no-own (NWP-20261228-02) $(date)" >> "$LOG"
+  fi
+  rm -f "$_f.tmp" "$_f.s" "$_f.t" "$_f.l" 2>/dev/null
+  return 0
+}
+
 # NWP-20261130-03: od_park_var keep|shipped|ce|de -- a restore's park variable, or nothing when the skip is off
 # (_odoff=1), which turns the agent's skip off. Given to the vault and #de restores only.
 od_park_var() {
@@ -1975,6 +2025,12 @@ grant_perms_for() {
   # --all-permissions, which grants every runtime permission the package requests and so is not the same set;
   # `cmd appops set` takes one op and `pm set-permission-flags` one permission. The cost per call is `cmd`
   # itself, so the window is the lever.
+  # (Superseded in part by NWP-20261227-14: "One call per ... batch is NOT possible" holds for `pm`, not for the
+  # binder. The sign-in call's plain grants go to ONE app_process helper, np.GrantPerms, which calls
+  # IPermissionManager.grantRuntimePermission once per line inside one process; see the batch below the loop. The
+  # appops, revokes, INTERNET default and declines still fork one call each through the window.) (Superseded in part
+  # by NWP-20261228-14: the sign-in call's INTERNET default and its declines pass go to the same helper too, one run
+  # each; see grant_helper_run. The appops and revokes of the per-line loop still fork.)
   #
   # The COUNT moves to a file because each grant now runs in a subshell and `n=$((n+1))` there would be lost.
   # Appends are 2 bytes under O_APPEND, so concurrent writers cannot interleave a line. The count is
@@ -2009,6 +2065,43 @@ grant_perms_for() {
     echo "[roamd] GRANT ($pkgfilter) -> skipped: granted this session, not a first install $(date)" >> "$LOG"
   fi
   [ "$_gtm" != 1 ] || _gtw=$(_ms)
+  # NWP-20261227-14 (backlog §B "A sign-in starts a process for nearly every step, ...", step 2 (b)): the sign-in call
+  # (_gtm=1) no longer forks one `pm grant` per plain grant line. The loop writes each line that would reach that
+  # subshell to a batch file (_ghb, `<pkg> <perm>`) and its foreground op, or `-`, to a parallel file (_gho). After the
+  # loop ONE app_process helper, np.GrantPerms (Endospore, nowhere-grantperms.jar), grants the whole batch through
+  # IPermissionManager and answers `ok <i>` or `no <i> <ExceptionClass>` per line (_ghr). appop:, deny: and flags:
+  # lines, the declined skip and a PKGFILTER call are unchanged. The three files are made before the loop; if one
+  # cannot be made, no line is batched and every line forks as before. Husky 0.5.63 read 8.9 s and 909 processes for
+  # this loop alone.
+  local _ghb="" _gho="" _ghr="" _ghn=0 _ghw=0 _ghi _ghx _ghc="" _ghs _ght
+  local _ghj="${NOWHERE_GRANT_JAR:-/system_ext/framework/nowhere-grantperms.jar}"
+  # NWP-20261228-14 (the same row, step 2 (c)): the helper run and its answer check, shared by the three sign-in batches
+  # (the plain grants, the INTERNET default and the declines pass). grant_helper_run <jar> <uid> <batch> <result> <n>
+  # [mode] sets _ghc: empty when the answer is accepted (rc 0 and exactly one `ok <i>` or `no <i> <Class>` line per
+  # batch line, in order, read with builtins), else nohelper (no jar), rc<N> or short. It sets _ght to the helper's
+  # start only when app_process ran, so each caller logs its own TIMING line. Mode `declines` is the helper's second
+  # mode; no mode is the grant mode.
+  grant_helper_run() {
+    local _hs _hi _hx
+    _ghc=""; _ght=""
+    [ -f "$1" ] || { _ghc=nohelper; return 0; }
+    _ght=$(_ms)
+    CLASSPATH="$1" timeout "${NOWHERE_GRANT_TIMEOUT:-30}" app_process /system/bin np.GrantPerms "$2" ${6:+"$6"} < "$3" > "$4" 2>/dev/null
+    _hs=$?
+    [ "$_hs" = 0 ] || { _ghc="rc$_hs"; return 0; }
+    _hi=0
+    while IFS= read -r _hx; do
+      _hi=$((_hi + 1))
+      case "$_hx" in
+        "ok $_hi") ;;
+        "no $_hi "*) case "${_hx#"no $_hi "}" in ''|*[!A-Za-z0-9_]*) _ghc=short; break ;; esac ;;
+        *) _ghc=short; break ;;
+      esac
+    done < "$4"
+    [ "$_hi" = "$5" ] || _ghc=short
+  }
+  [ "$_gtm" != 1 ] || { _ghb=$(mktemp -p "$STATE" 2>/dev/null) && _gho=$(mktemp -p "$STATE" 2>/dev/null) \
+    && _ghr=$(mktemp -p "$STATE" 2>/dev/null) || { rm -f $_ghb $_gho $_ghr 2>/dev/null; _ghb=""; }; }
   [ "$_gskip" = 1 ] || [ "$_gnofile" = 1 ] || while read -r gpkg gperm; do
     [ -n "$gpkg" ] && [ -n "$gperm" ] || continue
     [ -n "$pkgfilter" ] && [ "$gpkg" != "$pkgfilter" ] && continue
@@ -2064,6 +2157,14 @@ grant_perms_for() {
       android.permission.CAMERA)                 op=CAMERA;;
       android.permission.RECORD_AUDIO)           op=RECORD_AUDIO;;
     esac
+    # NWP-20261227-14: a sign-in line goes to the batch. A failed write (a full tmpfs) stops the batching: this line
+    # and every later one fork below, and the lines already batched fork after the loop, so no line is lost.
+    if [ -n "$_ghb" ] && [ "$_ghw" = 0 ]; then
+      if printf '%s %s\n' "$gpkg" "$gperm" >> "$_ghb" 2>/dev/null && printf '%s\n' "${op:--}" >> "$_gho" 2>/dev/null; then
+        _ghn=$((_ghn + 1)); continue
+      fi
+      _ghw=1
+    fi
     # ONE subshell per LINE keeps grant-then-foreground ORDERED for that permission -- the appops foreground
     # mode is a modifier on a grant that must already exist. Ordering ACROSS lines has never mattered: each is
     # an independent (package, permission) pair.
@@ -2072,7 +2173,43 @@ grant_perms_for() {
     } &
     gwin_add $!
   done < "$PF"
+  # NWP-20261227-14: the batch. The helper runs only with a jar and a non-empty batch; Diaspore ships no jar. Its
+  # answer is taken only on rc 0 and exactly one `ok <i>` or `no <i> <Class>` line per batch line, in order (read with
+  # builtins, so no process per line). Then each `ok` is counted as a forked grant was, and its foreground op joins the
+  # window: the grant exists, so grant-then-foreground still holds. Any other outcome logs ONE fallback line, takes
+  # nothing from the answer, and forks today's grant subshell for every batched line, so the counts come from those
+  # alone. A failed batch write (_ghw) forks the batched lines the same way, with no fallback line: no helper ran.
+  if [ -n "$_ghb" ] && [ "$_ghn" -gt 0 ]; then
+    if [ "$_ghw" = 1 ]; then _ghc=-
+    else
+      grant_helper_run "$_ghj" "$uid" "$_ghb" "$_ghr" "$_ghn"
+      [ -z "$_ght" ] || _tlog grant-helper "$_ght"
+    fi
+    if [ -z "$_ghc" ]; then
+      while read -r gpkg gperm <&3 && read -r op <&4 && read -r _ghx; do
+        case "$_ghx" in
+          ok\ *) echo x >> "$_gn"; echo "$gpkg" >> "$_gok" ;;
+          *) continue ;;
+        esac
+        [ "$op" != - ] || continue
+        cmd appops set --user "$uid" "$gpkg" "$op" foreground </dev/null >/dev/null 2>&1 3<&- 4<&- &
+        gwin_add $!
+      done 3< "$_ghb" 4< "$_gho" < "$_ghr"
+    else
+      [ "$_ghc" = - ] || echo "[roamd] GRANT helper fallback: $_ghc (lines=$_ghn) $(date)" >> "$LOG"
+      _ghi=0
+      while [ "$_ghi" -lt "$_ghn" ] && read -r gpkg gperm <&3 && read -r op <&4; do
+        _ghi=$((_ghi + 1)); [ "$op" != - ] || op=""
+        { pm grant --user "$uid" "$gpkg" "$gperm" </dev/null >/dev/null 2>&1 && { echo x >> "$_gn"; echo "$gpkg" >> "$_gok"; }
+          [ -n "$op" ] && cmd appops set --user "$uid" "$gpkg" "$op" foreground </dev/null >/dev/null 2>&1
+        } 3<&- 4<&- &
+        gwin_add $!
+      done 3< "$_ghb" 4< "$_gho"
+    fi
+  fi
+  [ -z "$_ghb" ] || rm -f "$_ghb" "$_gho" "$_ghr" 2>/dev/null
   # NWP-20261211-08: each drain names its own queued pids; a bare `wait` would also wait out the grant arm's lane.
+  # NWP-20261227-14: it runs after the helper's answer and the fallback, so their jobs end before the count is read.
   [ -z "$_gwq" ] || wait $_gwq 2>/dev/null; _gwq=""             # drain the window before the count is read
   n=$(wc -l < "$_gn" 2>/dev/null); n=${n:-0}
   rm -f "$_gn" 2>/dev/null
@@ -2142,13 +2279,44 @@ grant_perms_for() {
   # NWP-20261210-09: each default grant is a job in the same window; the count moves to a file as _gn's did, and
   # the drain below waits for every grant (the per-line ones too) before the count and the record read them.
   _gdf="$STATE/.grantdf"; ( : > "$_gdf" ) 2>/dev/null
+  # NWP-20261228-14 (step 2 (c)): the sign-in call (_gtm=1) writes each default to a batch (_gib, `<pkg>
+  # android.permission.INTERNET`) instead of forking, and np.GrantPerms grants the batch in one process after the
+  # loop. An accepted answer counts each `ok` into _gdf and _gok as the forked grant did; any other outcome logs ONE
+  # `GRANT helper fallback (internet)` line and forks today's grant per batched line through the window. If a batch
+  # file cannot be made, nothing is batched. A failed write (a full tmpfs) stops the batching: that line and every later
+  # one fork in the loop, and the lines already batched fork after it, with no fallback line (no helper ran). A
+  # PKGFILTER call is unchanged.
+  local _gib="" _gir="" _gin=0 _giw=0
+  [ "$_gtm" != 1 ] || { _gib=$(mktemp -p "$STATE" 2>/dev/null) && _gir=$(mktemp -p "$STATE" 2>/dev/null) \
+    || { rm -f $_gib $_gir 2>/dev/null; _gib=""; }; }
   [ "$_gskip" = 1 ] || for dpkg in $_g3; do
     [ -n "$pkgfilter" ] && [ "$dpkg" != "$pkgfilter" ] && continue
     case "$_pfx" in *"${NL}${dpkg} android.permission.INTERNET${NL}"*) continue;; esac
     case "$_pfx" in *"${NL}${dpkg} deny:android.permission.INTERNET${NL}"*) continue;; esac
+    if [ -n "$_gib" ] && [ "$_giw" = 0 ]; then
+      if printf '%s android.permission.INTERNET\n' "$dpkg" >> "$_gib" 2>/dev/null; then _gin=$((_gin + 1)); continue; fi
+      _giw=1
+    fi
     { pm grant --user "$uid" "$dpkg" android.permission.INTERNET </dev/null >/dev/null 2>&1 && { echo x >> "$_gdf"; echo "$dpkg" >> "$_gok"; }; } &
     gwin_add $!
   done
+  _ghc=-
+  [ -z "$_gib" ] || [ "$_gin" = 0 ] || [ "$_giw" = 1 ] || {
+    grant_helper_run "$_ghj" "$uid" "$_gib" "$_gir" "$_gin"; [ -z "$_ght" ] || _tlog grant-helper-internet "$_ght"; }
+  if [ -n "$_gib" ] && [ "$_gin" -gt 0 ] && [ -z "$_ghc" ]; then
+    while read -r dpkg _ghs <&3 && read -r _ghx; do
+      case "$_ghx" in ok\ *) echo x >> "$_gdf"; echo "$dpkg" >> "$_gok" ;; esac
+    done 3< "$_gib" < "$_gir"
+  elif [ -n "$_gib" ] && [ "$_gin" -gt 0 ]; then
+    [ "$_ghc" = - ] || echo "[roamd] GRANT helper fallback (internet): $_ghc (lines=$_gin) $(date)" >> "$LOG"
+    _ghi=0
+    while [ "$_ghi" -lt "$_gin" ] && read -r dpkg _ghs; do
+      _ghi=$((_ghi + 1))
+      { pm grant --user "$uid" "$dpkg" android.permission.INTERNET </dev/null >/dev/null 2>&1 && { echo x >> "$_gdf"; echo "$dpkg" >> "$_gok"; }; } &
+      gwin_add $!
+    done < "$_gib"
+  fi
+  [ -z "$_gib" ] || rm -f "$_gib" "$_gir" 2>/dev/null
   # NWP-20261220-01: a package-filtered call also gives PKGFILTER the default when _g3 does not list it: a package still
   # mid-install, an archived placeholder, or a failed or empty -3 read. Without it the install's own call granted it
   # nothing, and the sign-out captured the never-granted Network as the user's `deny:` (docs/backlog.md, §B "A roamed
@@ -2302,6 +2470,16 @@ grant_perms_for() {
   case "$_smsapp" in .*|*.|*..*|*[!A-Za-z0-9._]*) _smsapp="";; esac
   [ "${#_smsapp}" -le 255 ] || _smsapp=""
   _gd="$STATE/.grantd"; ( : > "$_gd" ) 2>/dev/null
+  # NWP-20261228-14 (step 2 (c)): the sign-in call (_gtm=1) writes each line that reaches the subshell below, after
+  # every skip and allowlist, to a batch (_gdb, `<pkg> <perm> <flags>`), and np.GrantPerms in its `declines` mode makes
+  # the same two calls per line in one process after the loop: the flags first, then the revoke, whatever the flags
+  # call did. It starts after both drains above, so after every grant and default ended. An accepted answer adds one
+  # `x` to _gd per `ok` (the flags call returned), as the forked subshell did; any other outcome logs ONE `GRANT helper
+  # fallback (declines)` line and forks the same subshell per batched line. A failed write is handled as the
+  # INTERNET batch's is. A PKGFILTER call is unchanged.
+  local _gdb="" _gdr="" _gdn=0 _gdw=0
+  [ "$_gtm" != 1 ] || [ "$_dok" != 1 ] || { _gdb=$(mktemp -p "$STATE" 2>/dev/null) \
+    && _gdr=$(mktemp -p "$STATE" 2>/dev/null) || { rm -f $_gdb $_gdr 2>/dev/null; _gdb=""; }; }
   [ "$_dok" = 1 ] && while read -r gpkg gperm; do
     case "$gperm" in flags:*) ;; *) continue;; esac
     [ -n "$pkgfilter" ] && [ "$gpkg" != "$pkgfilter" ] && continue
@@ -2315,6 +2493,10 @@ grant_perms_for() {
           _dsms=$((_dsms + 1)); continue;;
       esac
     fi
+    if [ -n "$_gdb" ] && [ "$_gdw" = 0 ]; then
+      if printf '%s %s %s\n' "$gpkg" "$_dperm" "$_dfl" >> "$_gdb" 2>/dev/null; then _gdn=$((_gdn + 1)); continue; fi
+      _gdw=1
+    fi
     { if [ "$_dfl" = user-set,user-fixed ]; then
         pm set-permission-flags --user "$uid" "$gpkg" "$_dperm" user-set user-fixed </dev/null >/dev/null 2>&1
       else
@@ -2324,6 +2506,30 @@ grant_perms_for() {
     } &
     gwin_add $!
   done < "$PF"
+  _ghc=-
+  [ -z "$_gdb" ] || [ "$_gdn" = 0 ] || [ "$_gdw" = 1 ] || {
+    grant_helper_run "$_ghj" "$uid" "$_gdb" "$_gdr" "$_gdn" declines; [ -z "$_ght" ] || _tlog grant-helper-declines "$_ght"; }
+  if [ -n "$_gdb" ] && [ "$_gdn" -gt 0 ] && [ -z "$_ghc" ]; then
+    while read -r _ghx; do
+      case "$_ghx" in ok\ *) echo x >> "$_gd" ;; esac
+    done < "$_gdr"
+  fi
+  [ -z "$_gdb" ] || [ "$_gdn" = 0 ] || [ -z "$_ghc" ] || [ "$_ghc" = - ] \
+    || echo "[roamd] GRANT helper fallback (declines): $_ghc (lines=$_gdn) $(date)" >> "$LOG"
+  # The fallback: the same subshell as the loop above, byte for byte, one per batched line.
+  _ghi=0
+  [ -z "$_gdb" ] || [ "$_gdn" = 0 ] || [ -z "$_ghc" ] || while [ "$_ghi" -lt "$_gdn" ] && read -r gpkg _dperm _dfl; do
+    _ghi=$((_ghi + 1))
+    { if [ "$_dfl" = user-set,user-fixed ]; then
+        pm set-permission-flags --user "$uid" "$gpkg" "$_dperm" user-set user-fixed </dev/null >/dev/null 2>&1
+      else
+        pm set-permission-flags --user "$uid" "$gpkg" "$_dperm" "$_dfl" </dev/null >/dev/null 2>&1
+      fi && echo x >> "$_gd"
+      pm revoke --user "$uid" "$gpkg" "$_dperm" </dev/null >/dev/null 2>&1
+    } &
+    gwin_add $!
+  done < "$_gdb"
+  [ -z "$_gdb" ] || rm -f "$_gdb" "$_gdr" 2>/dev/null
   [ -z "$_gwq" ] || wait $_gwq 2>/dev/null; _gwq=""
   _dcl=$(wc -l < "$_gd" 2>/dev/null); _dcl=${_dcl:-0}
   rm -f "$_gd" 2>/dev/null
@@ -3032,6 +3238,18 @@ KS_KEEP=/data/misc/keystore/nowhere-keep-uids   # RETIRED (NWP-20260830-03): nev
                                                 # from a pre-NWP-20260830-03 boot of this device.
 KS_MAP=/data/nowhere/keystore-map               # our sidecar: "<ns> <pkg>", so a dump can be named by package
 KS_EXPORT=/data/misc/keystore/nowhere-export    # keystore2 writes <ns>.keys here at reap
+# NWP-20261227-06 (docs/keystore-dump-at-lock.md §2-§3, KEYS12 F1): the cold lock's `kspark` op asks keystore2 for a
+# dump of one user's keys by a request file in KS_DUMPREQ and seals it as <name>#keys before the user is stopped.
+# keystore2 owns KS_DUMPREQ, as it owns nowhere-export: roamd never creates, removes or chmods the directory, only
+# the files in it. KS_LOCKSEALED/<uid> says that the lock sealed #keys, for the reap's log line (tmpfs, no secret).
+KS_DUMPREQ=/data/misc/keystore/nowhere-dumpreq
+KS_LOCKSEALED="$STATE/ks-locksealed"
+KS_DUMP_WAIT=3      # s: kspark's wait for keystore2's <req>.done or <req>.fail
+KS_ONCE_LIMIT=7     # s: `keystore_push once`'s one agent push, under timeout -k 1 (so 8 s at most)
+# The id of the keystore-roam.sh section that answers KS_DUMPREQ, printed in kspark's no-answer line. That section
+# stamps this id into database.rs as its PATCH_VERSION (docs/keystore-dump-at-lock.md §5); if it ships under another
+# id, change this one line to that id.
+KS_DUMPNOW_VERSION=NWP-20261227-06
 KS_CENSUS=/data/misc/keystore/nowhere-ns-keys  # NWP-20260826-11: ns that hold keys (keystore2 writes)
                                                 # NWP-20261015-32: nothing serves it now, but keystore2 still
                                                 # writes it until its half is retired, so the reap prune stays.
@@ -3368,6 +3586,12 @@ KSDROP_EOF
   # could not name the dump. Only this arm (credentials present) retries: the no-credentials arm above defers before
   # any push, so it has nothing to retry. The stage is removed once, after the last attempt.
   _ka=0
+  # NWP-20261227-06 (docs/keystore-dump-at-lock.md §3): `keystore_push once` is the cold lock's kspark. It makes ONE
+  # attempt under timeout -k 1 $KS_ONCE_LIMIT and breaks before the ladder's first sleep: the agent gives the whole op
+  # 12.5 s, and a lock never waits on a retry. kret, the refusal class and the verdict below are the ladder's. Every
+  # other caller keeps the ladder and timeout -k 5 3600. One push site, so conf_flags_scoped_test still sees the scope once.
+  _kone=""; _kkl=5; _klim=3600
+  if [ "$1" = once ]; then _kone=1; _kkl=1; _klim="$KS_ONCE_LIMIT"; fi
   for _kw in 0 5 30 120; do
     while [ "$_kw" -gt 0 ]; do
       _ksl=5; [ "$_kw" -lt 5 ] && _ksl=$_kw
@@ -3378,9 +3602,10 @@ KSDROP_EOF
     _ka=$((_ka + 1))
     _kwl=0; if [ -f "$STATE/seal.refusal-why" ]; then _kwl=$(wc -l < "$STATE/seal.refusal-why" 2>/dev/null | tr -cd '0-9'); [ -n "$_kwl" ] || _kwl=0; fi   # NWP-20261203-22: this attempt's mark
     NOWHERE_ROUND="$(cat "$STATE/converge.round" 2>/dev/null)" NOWHERE_CARRY_ESSENTIAL=0 NOWHERE_CARRY_ESSENTIAL_MEDIA=0 \
-      NOWHERE_SE_SECRET="$(pwv "$_se_v")" NOWHERE_FIDO2_HMAC="$(pwv "$_fh_v")" timeout -k 5 3600 "$AGENT" push s3 "$(pw "${name}#keys")" "$(pw "$pass")" "$KSTAGE" >> "$LOG" 2>&1; kret=$?
+      NOWHERE_SE_SECRET="$(pwv "$_se_v")" NOWHERE_FIDO2_HMAC="$(pwv "$_fh_v")" timeout -k "$_kkl" "$_klim" "$AGENT" push s3 "$(pw "${name}#keys")" "$(pw "$pass")" "$KSTAGE" >> "$LOG" 2>&1; kret=$?
     [ "$kret" = 0 ] && break
     print -r -- "[roamd] OUT $(qn "$name") #keys push attempt $_ka rc=$kret $(date)" >> "$LOG"
+    [ -z "$_kone" ] || break   # NWP-20261227-06: once -- no retry
   done
   # NWP-20261203-22: name the refusal class of the LAST attempt. A refused seal (rc 4) appended "keys <reason>" lines
   # to $STATE/seal.refusal-why after this attempt's mark: the entry guard's FIRST, then fence, then stale
@@ -9112,8 +9337,15 @@ if [ "$op" = "cleanstorage" ]; then
       rm -f "$_kx" 2>>"$LOG"
     done
     unset _kx
-    echo "[roamd] reap: destroyed the unsealable #keys dump for user $uid (it could never be named again) $(date)" >> "$LOG"
+    # NWP-20261227-06: the cold lock's kspark sealed this user's #keys (KS_LOCKSEALED), so this later dump is not a loss.
+    if [ -n "${KS_LOCKSEALED:-}" ] && [ -e "$KS_LOCKSEALED/$uid" ]; then
+      echo "[roamd] reap: #keys sealed at its cold lock for user $uid -- removed the later dump $(date)" >> "$LOG"
+    else
+      echo "[roamd] reap: destroyed the unsealable #keys dump for user $uid (it could never be named again) $(date)" >> "$LOG"
+    fi
   fi
+  # NWP-20261227-06: the marker never outlives this user's reap, whatever the verdict: a later session can get this uid.
+  [ -z "${KS_LOCKSEALED:-}" ] || rm -f "$KS_LOCKSEALED/$uid" 2>/dev/null
   # NWP-20261223-11 (docs/portable-keys.md §7.2): the session's portable key-root goes HERE, after keystore_push wait.
   # keystore2's dump at remove_user is its last export of this user's keys and needs the key-root to wrap them, so the
   # key-root outlives both export hooks and goes straight after. A count-only line of its own: the summary line below
@@ -9564,6 +9796,18 @@ staging_boot() {
       if [ -e "$_k" ]; then _left=$((_left + 1)); else _rm=$((_rm + 1)); fi
     done
   done
+  # NWP-20261227-06 (docs/keystore-dump-at-lock.md §2, §4): every file in kspark's request dir goes -- requests, their
+  # dot-named temps and keystore2's answers -- counted with the *.keys above, so a request a crash left can never ask
+  # for a dump at boot. keystore2 owns the dir: it stays. An unset path, or a dir that is a link, is never read.
+  if [ -n "${KS_DUMPREQ:-}" ] && [ -d "$KS_DUMPREQ" ] && [ ! -L "$KS_DUMPREQ" ]; then
+    for _k in "$KS_DUMPREQ"/* "$KS_DUMPREQ"/.[!.]* "$KS_DUMPREQ"/..?*; do
+      [ -f "$_k" ] || [ -L "$_k" ] || continue
+      _n=$((_n + 1))
+      if [ -L "$_k" ]; then _lk=$((_lk + 1)); continue; fi
+      rm -f "$_k" 2>/dev/null
+      if [ -e "$_k" ]; then _left=$((_left + 1)); else _rm=$((_rm + 1)); fi
+    done
+  fi
   if [ "$_lk" -gt 0 ]; then
     echo "[roamd] bootsweep: $_lk staging entr(y/ies) a symbolic link -- not followed, not removed $(date)" >> "$LOG"
   fi
@@ -10362,6 +10606,8 @@ if [ "$op" = "btpark" ] || [ "$op" = "btresume" ]; then
       drm_lay "$DRM_PARK_ROOT/$uid" resume "$uid"
       rm -rf "$DRM_PARK_ROOT/$uid" 2>/dev/null
     fi
+    # NWP-20261227-06: the resumed session seals #keys again at its sign-out, so the lock's marker goes.
+    [ -z "${KS_LOCKSEALED:-}" ] || rm -f "$KS_LOCKSEALED/$uid" 2>/dev/null
   fi
   if [ "$_btrc" = 0 ]; then echo "OK" > "$RES"
   else echo "[roamd] bt ERR: $op FAILED (user $uid) $(date)" >> "$LOG"; echo "ERR-BT" > "$RES"; fi
@@ -11697,35 +11943,72 @@ rec_base_call() { # <uid>
 }
 
 # NWP-20261225-04 (docs/multi-device-convergence.md §6.3 "The rule", §7.3, §10 row 3, §10.1; slice 3 wired, roamd
-# half): at each `out` seal, after the vault (CE) push and only when it was not stopped, fold a copy of the call log into
-# the profile's `#rec` record set. With NOWHERE_CONVERGE=1 only (anything else returns at once, no line). Stage
-# $STATE/recsave (removed before and after): restore `<name>#rec` into in/ (its exit code goes to the agent unread, as at
-# sign-in); copy calllog.db and its -wal as rec_base_call does; pipe nowhere_db_fix calllog-rows to the agent's
-# `rec-save ... call`, which writes the new set to out/ and exits 0 (publish), 3 (nothing changed), 1 (unread or doubt,
-# nothing written) or 2 (usage). Only rc 0 with out/call.set pushes out/ as `<name>#rec`, and only a pushed set lets
-# `rec-save ... commit` advance the base: a base never runs ahead of the record it describes. No db, no tool or a failed
-# copy logs `unread <class>` and runs no rec-save. Best-effort: it returns 0 always and never fails the seal. The line
-# holds exit codes, `-` for a step not run, a fixed word and the uid; no path, name or call data. Reads the global name
-# and pass; never assigns them, nor uid.
+# half), widened by NWP-20261228-06 (§10 row 4, slice 4's texts): THE SAVE FOLD OF EVERY KIND ROAMD WIRES (the name is
+# the call log's, from slice 3; suites extract and stub it by that name). At each `out` seal, after the vault (CE) push
+# and only when it was not stopped, fold a copy of the call log and of the texts into the profile's `#rec` record set.
+# With NOWHERE_CONVERGE=1 only (anything else returns at once, no line). Stage $STATE/recsave (removed before and
+# after): restore `<name>#rec` into in/ (each writer gets its exit code unread, as at sign-in). Only when that restore
+# exited 0, copy each regular file of in/ named `<kind>.set` or `<kind>.del` (kind call, sms, mms, contact or event)
+# into out/, so one push of out/ carries every kind, the ones this save does not write included. Then each kind's
+# writer: copy calllog.db and its -wal, as rec_base_call does, and pipe nowhere_db_fix calllog-rows to `rec-save ...
+# call`; copy mmssms.db and its -wal (CE, else DE, as rec_base_sms does) and pipe nowhere_db_fix sms-rows to `rec-save
+# ... sms`. Each writer writes only its own files into out/ and exits 0 (publish), 3 (nothing changed), 1 (unread or
+# doubt) or 2 (usage: an agent without the kind; never read as written). A missing db, tool or copy skips only that
+# kind's fold and logs `unread <class>`: its writer still runs, on an empty stdin and with no NOWHERE_REC_OUT, and its
+# exit code is not read. A writer drops its kind's pending base on entry, whatever it is given (the call kind does,
+# `a pending base is this save's or none`), so after both writers every pending base is this save's: a push that
+# failed leaves one, and without that run a later save that skips the kind and pushes the other kind would commit it
+# over a set this push does not carry. A writer that fails after it wrote removes its own files from out/, so after
+# both writers every copied file that out/ no longer holds is copied from in/ again: a failed writer never takes its
+# kind out of the pushed set. A failed copy blocks the push (a set missing a kind would lose its records). out/ is
+# pushed once as `<name>#rec` when the call kind exited 0 with out/call.set or the sms kind exited 0, and only a
+# push that exited 0 lets `rec-save ... commit` advance the pending bases: a base never runs ahead of the record it
+# describes. Best-effort: it returns 0 always and never fails the seal. The lines hold exit codes, `-` for a step not
+# run, fixed words, the storage class and the uid (the call line's push= and commit= are the shared ones); no path,
+# name, number or body. Reads the global name and pass; never assigns them, nor uid.
 rec_save_call() { # <uid>
   local _db="/data/user/$1/com.android.providers.contacts/databases/calllog.db" _st="$STATE/recsave" _s _r=- _p=- _c=- _v=""
+  local _sdb="/data/user/$1/com.android.providers.telephony/databases/mmssms.db" _sc=ce _q=- _w="" _ok=1 _f
+  local _ks="call.set call.del sms.set sms.del mms.set mms.del contact.set contact.del event.set event.del"
   [ "${NOWHERE_CONVERGE:-}" = 1 ] || return 0
   rm -rf "$_st"
   NOWHERE_SE_SECRET="$(pwv "$_se_v")" NOWHERE_FIDO2_HMAC="$(pwv "$_fh_v")" timeout -k 5 60 "$AGENT" restore s3 "$(pw "${name}#rec")" "$(pw "$pass")" "$_st/in" >/dev/null 2>>"$LOG"
   _s=$?
+  mkdir -p "$_st/out" 2>>"$LOG" || _ok=0
+  if [ "$_s" = 0 ]; then   # copy-through: every kind's restored files ride the one push
+    for _f in $_ks; do
+      if [ -f "$_st/in/$_f" ] && [ ! -L "$_st/in/$_f" ]; then cp "$_st/in/$_f" "$_st/out/$_f" 2>>"$LOG" || _ok=0; fi
+    done
+  fi
   if [ ! -f "$_db" ]; then _v="unread no-db"
   elif [ ! -x /system/bin/nowhere_db_fix ]; then _v="unread no-tool"
   elif ! { mkdir -p "$_st/out" 2>>"$LOG" && cp "$_db" "$_st/" 2>>"$LOG" && { [ ! -e "$_db-wal" ] || cp "$_db-wal" "$_st/" 2>>"$LOG"; }; }; then
     _v="unread copy"
   fi
-  if [ -n "$_v" ]; then
-    rm -rf "$_st"
-    echo "[roamd] rec save call: set=$_s $_v (user $1)" >> "$LOG"
-    return 0
+  if [ -z "$_v" ]; then
+    /system/bin/nowhere_db_fix calllog-rows "$_st/calllog.db" 2>>"$LOG" | NOWHERE_REC_SET="$_st/in" NOWHERE_REC_SET_RC="$_s" NOWHERE_REC_OUT="$_st/out" NOWHERE_SE_SECRET="$(pwv "$_se_v")" NOWHERE_FIDO2_HMAC="$(pwv "$_fh_v")" timeout -k 5 60 "$AGENT" rec-save s3 "$(pw "$name")" "$(pw "$pass")" call >> "$LOG" 2>&1
+    _r=$?
+  else   # skipped: the writer drops a pending base an earlier save left; it reads nothing and writes nothing
+    NOWHERE_SE_SECRET="$(pwv "$_se_v")" NOWHERE_FIDO2_HMAC="$(pwv "$_fh_v")" timeout -k 5 60 "$AGENT" rec-save s3 "$(pw "$name")" "$(pw "$pass")" call </dev/null >> "$LOG" 2>&1
   fi
-  /system/bin/nowhere_db_fix calllog-rows "$_st/calllog.db" 2>>"$LOG" | NOWHERE_REC_SET="$_st/in" NOWHERE_REC_SET_RC="$_s" NOWHERE_REC_OUT="$_st/out" NOWHERE_SE_SECRET="$(pwv "$_se_v")" NOWHERE_FIDO2_HMAC="$(pwv "$_fh_v")" timeout -k 5 60 "$AGENT" rec-save s3 "$(pw "$name")" "$(pw "$pass")" call >> "$LOG" 2>&1
-  _r=$?
-  if [ "$_r" = 0 ] && [ -f "$_st/out/call.set" ]; then
+  if [ ! -f "$_sdb" ]; then _sdb="/data/user_de/$1/com.android.providers.telephony/databases/mmssms.db"; _sc=de; fi
+  if [ ! -f "$_sdb" ]; then _w="unread no-db"; _sc=none
+  elif [ ! -x /system/bin/nowhere_db_fix ]; then _w="unread no-tool"
+  elif ! { mkdir -p "$_st/out" 2>>"$LOG" && cp "$_sdb" "$_st/" 2>>"$LOG" && { [ ! -e "$_sdb-wal" ] || cp "$_sdb-wal" "$_st/" 2>>"$LOG"; }; }; then
+    _w="unread copy"
+  fi
+  if [ -z "$_w" ]; then
+    /system/bin/nowhere_db_fix sms-rows "$_st/mmssms.db" 2>>"$LOG" | NOWHERE_REC_SET="$_st/in" NOWHERE_REC_SET_RC="$_s" NOWHERE_REC_OUT="$_st/out" NOWHERE_SE_SECRET="$(pwv "$_se_v")" NOWHERE_FIDO2_HMAC="$(pwv "$_fh_v")" timeout -k 5 60 "$AGENT" rec-save s3 "$(pw "$name")" "$(pw "$pass")" sms >> "$LOG" 2>&1
+    _q=$?
+  else   # skipped: as the call kind's
+    NOWHERE_SE_SECRET="$(pwv "$_se_v")" NOWHERE_FIDO2_HMAC="$(pwv "$_fh_v")" timeout -k 5 60 "$AGENT" rec-save s3 "$(pw "$name")" "$(pw "$pass")" sms </dev/null >> "$LOG" 2>&1
+  fi
+  if [ "$_s" = 0 ]; then   # repair: a writer that failed removed its own files; the restored bytes go back
+    for _f in $_ks; do
+      if [ -f "$_st/in/$_f" ] && [ ! -L "$_st/in/$_f" ] && [ ! -e "$_st/out/$_f" ]; then cp "$_st/in/$_f" "$_st/out/$_f" 2>>"$LOG" || _ok=0; fi
+    done
+  fi
+  if [ "$_ok" = 1 ] && { { [ "$_r" = 0 ] && [ -f "$_st/out/call.set" ]; } || [ "$_q" = 0 ]; }; then
     NOWHERE_CARRY_ESSENTIAL=0 NOWHERE_CARRY_ESSENTIAL_MEDIA=0 NOWHERE_SE_SECRET="$(pwv "$_se_v")" NOWHERE_FIDO2_HMAC="$(pwv "$_fh_v")" timeout -k 5 60 "$AGENT" push s3 "$(pw "${name}#rec")" "$(pw "$pass")" "$_st/out" >/dev/null 2>>"$LOG"
     _p=$?
     if [ "$_p" = 0 ]; then
@@ -11734,7 +12017,11 @@ rec_save_call() { # <uid>
     fi
   fi
   rm -rf "$_st"   # the stage never outlives the save
-  echo "[roamd] rec save call: set=$_s rc=$_r push=$_p commit=$_c (user $1)" >> "$LOG"
+  [ "$_ok" = 1 ] || echo "[roamd] rec save: unread copy-through (user $1)" >> "$LOG"
+  if [ -n "$_v" ]; then echo "[roamd] rec save call: set=$_s $_v push=$_p commit=$_c (user $1)" >> "$LOG"
+  else echo "[roamd] rec save call: set=$_s rc=$_r push=$_p commit=$_c (user $1)" >> "$LOG"; fi
+  if [ -n "$_w" ]; then echo "[roamd] rec save sms: $_w db=$_sc (user $1)" >> "$LOG"
+  else echo "[roamd] rec save sms: rc=$_q db=$_sc (user $1)" >> "$LOG"; fi
   return 0
 }
 
@@ -11742,18 +12029,26 @@ rec_save_call() { # <uid>
 # rec_base_call's shape and behind the same NOWHERE_CONVERGE (measure or 1; anything else returns at once, one `case`).
 # At sign-in, before the switch, a copy of the restored mmssms.db goes through nowhere_db_fix sms-rows and a pipe to the
 # agent's `rec-base ... sms`, which keys each row and writes the base table as it does for the call log. WHICH STORAGE
-# CLASS holds mmssms.db on GrapheneOS is open (§12): the mms remap above reads the CE copy, so this reads
-# /data/user/<uid> first and /data/user_de/<uid> only when the CE file is not there, and the line names the class it
-# read (db=ce, db=de, or db=none). The design does not depend on the answer (§6.1); the line records it. The live db is
-# never opened: the db and its -wal are copied into $STATE first, and the stage never outlives the call. With no db,
-# no tool or a failed copy the agent still runs, on an empty stdin: it removes this profile's earlier table (no base,
-# no merge), and roamd's line names the reason. Best-effort: it never fails the sign-in. The line holds a fixed word,
-# the agent's exit code, the storage class and the uid; no path, name or message data. Reads the global name and pass;
-# never assigns them.
+# CLASS holds mmssms.db: CE (§12, measured by NWP-20261210-31), so the texts ride the vault; this reads /data/user/<uid>
+# first and /data/user_de/<uid> only when the CE file is not there, and the line names the class it read (db=ce, db=de,
+# or db=none). The live db is never opened: the db and its -wal are copied into $STATE first, and the stage never
+# outlives the call. With no db, no tool or a failed copy the agent still runs, on an empty stdin: it removes this
+# profile's earlier table (no base, no merge), and roamd's line names the reason. NWP-20261228-06 (§10 row 4, slice 4's
+# texts wired): with NOWHERE_CONVERGE=1 only, restore `<name>#rec` into $STATE/recset-sms first, as rec_base_call does
+# into recset, and hand the agent NOWHERE_REC_SET and NOWHERE_REC_SET_RC on every path (the empty stdin too), so it plans
+# against the profile's merged text record sets; the dir is removed after and the line gains ` set=<rc>`. measure keeps
+# the commands below unchanged. Best-effort: it never fails the sign-in. The line holds a fixed word, the agent's exit
+# code, the storage class, the restore's exit code and the uid; no path, name or message data. Reads the global name and
+# pass; never assigns them.
 rec_base_sms() { # <uid>
-  local _db="/data/user/$1/com.android.providers.telephony/databases/mmssms.db" _c=ce _st="$STATE/recbase-sms" _v="" _r
+  local _db="/data/user/$1/com.android.providers.telephony/databases/mmssms.db" _c=ce _st="$STATE/recbase-sms" _v="" _r _rs="" _sx=""
   case "${NOWHERE_CONVERGE:-}" in measure|1) ;; *) return 0 ;; esac
   rm -rf "$_st"
+  if [ "${NOWHERE_CONVERGE:-}" = 1 ]; then
+    rm -rf "$STATE/recset-sms"
+    NOWHERE_SE_SECRET="$(pwv "$_se_v")" NOWHERE_FIDO2_HMAC="$(pwv "$_fh_v")" timeout -k 5 60 "$AGENT" restore s3 "$(pw "${name}#rec")" "$(pw "$pass")" "$STATE/recset-sms" >/dev/null 2>>"$LOG"
+    _rs=$?; _sx=" set=$_rs"
+  fi
   if [ ! -f "$_db" ]; then _db="/data/user_de/$1/com.android.providers.telephony/databases/mmssms.db"; _c=de; fi
   if [ ! -f "$_db" ]; then _v="unread no-db"; _c=none
   elif [ ! -x /system/bin/nowhere_db_fix ]; then _v="unread no-tool"
@@ -11761,15 +12056,25 @@ rec_base_sms() { # <uid>
     _v="unread copy"
   fi
   if [ -n "$_v" ]; then
-    NOWHERE_SE_SECRET="$(pwv "$_se_v")" NOWHERE_FIDO2_HMAC="$(pwv "$_fh_v")" timeout -k 5 30 "$AGENT" rec-base s3 "$(pw "$name")" "$(pw "$pass")" sms </dev/null >> "$LOG" 2>&1
+    if [ -n "$_rs" ]; then
+      NOWHERE_REC_SET="$STATE/recset-sms" NOWHERE_REC_SET_RC="$_rs" NOWHERE_SE_SECRET="$(pwv "$_se_v")" NOWHERE_FIDO2_HMAC="$(pwv "$_fh_v")" timeout -k 5 30 "$AGENT" rec-base s3 "$(pw "$name")" "$(pw "$pass")" sms </dev/null >> "$LOG" 2>&1
+    else
+      NOWHERE_SE_SECRET="$(pwv "$_se_v")" NOWHERE_FIDO2_HMAC="$(pwv "$_fh_v")" timeout -k 5 30 "$AGENT" rec-base s3 "$(pw "$name")" "$(pw "$pass")" sms </dev/null >> "$LOG" 2>&1   # measure
+    fi
     rm -rf "$_st"
-    echo "[roamd] rec base sms: $_v db=$_c (user $1)" >> "$LOG"
+    [ -z "$_rs" ] || rm -rf "$STATE/recset-sms"
+    echo "[roamd] rec base sms: $_v db=$_c$_sx (user $1)" >> "$LOG"
     return 0
   fi
-  /system/bin/nowhere_db_fix sms-rows "$_st/mmssms.db" 2>>"$LOG" | NOWHERE_SE_SECRET="$(pwv "$_se_v")" NOWHERE_FIDO2_HMAC="$(pwv "$_fh_v")" timeout -k 5 30 "$AGENT" rec-base s3 "$(pw "$name")" "$(pw "$pass")" sms >> "$LOG" 2>&1
+  if [ -n "$_rs" ]; then
+    /system/bin/nowhere_db_fix sms-rows "$_st/mmssms.db" 2>>"$LOG" | NOWHERE_REC_SET="$STATE/recset-sms" NOWHERE_REC_SET_RC="$_rs" NOWHERE_SE_SECRET="$(pwv "$_se_v")" NOWHERE_FIDO2_HMAC="$(pwv "$_fh_v")" timeout -k 5 30 "$AGENT" rec-base s3 "$(pw "$name")" "$(pw "$pass")" sms >> "$LOG" 2>&1
+  else
+    /system/bin/nowhere_db_fix sms-rows "$_st/mmssms.db" 2>>"$LOG" | NOWHERE_SE_SECRET="$(pwv "$_se_v")" NOWHERE_FIDO2_HMAC="$(pwv "$_fh_v")" timeout -k 5 30 "$AGENT" rec-base s3 "$(pw "$name")" "$(pw "$pass")" sms >> "$LOG" 2>&1   # measure
+  fi
   _r=$?
   rm -rf "$_st"   # the stage never outlives the call
-  echo "[roamd] rec base sms: rc=$_r db=$_c (user $1)" >> "$LOG"
+  [ -z "$_rs" ] || rm -rf "$STATE/recset-sms"
+  echo "[roamd] rec base sms: rc=$_r db=$_c$_sx (user $1)" >> "$LOG"
   return 0
 }
 
@@ -13954,17 +14259,23 @@ case "$op" in
       # step of this branch reads or writes those. BT_RESTORED is a global, lost in the job's subshell, so the job writes
       # `<rc> <BT_RESTORED>` to a file in a private dir (mktemp -d in $STATE); the join reads it, and a missing or
       # unreadable result reads as failed. Nothing in this tail moves after the switch. Each step logs TIMING in-tail-*.
+      # NWP-20261228-13: each tail step also writes `v=1 phase=tail_<step> ms=<n> procs=<n>` to the sign-in summary
+      # (_ssum, right after its TIMING line), so an in-session issue report carries signin_tail_<step>_ms and _procs.
+      # tail_bt is written INSIDE the job (its own _pc at _tbt; _ssum appends one line, beside the foreground's lines);
+      # tail_ks is the Keystore part of surface. Evidence only: no step moves, and no step's work changes.
       _ttail=$(_ms); _pc; _ttp=$_PC; _btrd=$(mktemp -d -p "$STATE" 2>> "$LOG") || _btrd=""
-      ( _tbt=$(_ms); bt_reset "$USERDIR"; _btjrc=$?; [ -z "$_btrd" ] || echo "$_btjrc ${BT_RESTORED:-}" > "$_btrd/bt" 2>> "$LOG"; _tlog in-tail-bt "$_tbt" ) &
+      ( _tbt=$(_ms); _pc; _tbtp=$_PC; bt_reset "$USERDIR"; _btjrc=$?; [ -z "$_btrd" ] || echo "$_btjrc ${BT_RESTORED:-}" > "$_btrd/bt" 2>> "$LOG"; _tlog in-tail-bt "$_tbt"; _ssum tail_bt "$_tbt" "${_tbtp:-}" ) &
       _btpid=$!
       # NWP-20261117-16: a refused or failed sign-in is a no-op on the live or cold-locked session (the arm's rule),
       # so the stop waits for the landed CE restore. It stays before the OK reply: GRANT-PERMS starts this session's
       # mediad after it, and the sweep detaches every user's mounts. The reap, dropcaches and both media sweeps stop
       # mediad themselves.
       # Serial (NWP-20261211-05): the first FOREGROUND step; bt_reset touches no media path, so the job beside it changes nothing it relies on.
-      _tit=$(_ms)
+      _tit=$(_ms); _pc; _titp=$_PC
       stop_mediad   # NWP-20261117-16: a predecessor's media daemon goes only once this sign-in has landed
-      _tlog in-tail-mediad "$_tit"; _tit=$(_ms)
+      _tlog in-tail-mediad "$_tit"
+      _ssum tail_mediad "$_tit" "${_titp:-}"
+      _tit=$(_ms); _pc; _titp=$_PC
       # App provisioning: surface the roamed launchable-app list (the chooser sealed it into its own files
       # dir with the data) into the RAM tmpfs, so the daemon can hand it back to the chooser to reinstall
       # the apps for the fresh user (the worker can't do pm under the device owner).
@@ -13982,6 +14293,7 @@ case "$op" in
         && { cp "$USERDIR/com.nowhere.chooser/files/nowhere-doze-apps" "$STATE/doze-apps.out" 2>> "$LOG" \
              || rm -f "$STATE/doze-apps.out"; }
       # Serial (NWP-20261211-05): keystore_restore follows ks_signin_reset, which drops the other sessions' staging first.
+      _tks=$(_ms); _pc; _tksp=$_PC
       ks_signin_reset "$uid"   # NWP-20261108-01: this landed sign-in drops every other session's Keystore staging, before keystore_restore
       # NWP-20261108-06, NWP-20261207-06: keystore_fetch ran before the verdict, on every sign-in that reaches here; this promotes what it staged
       keystore_restore   # #210 p2: promote the name#keys bundles keystore_fetch staged; keystore_register promotes each bundle at the tap
@@ -13989,6 +14301,8 @@ case "$op" in
       # the gate switches to the user, so before any app of the session runs. No stage (no head, a failed fetch): nothing.
       if [ -n "${DRM_IN_ROOT:-}" ] && [ -d "$DRM_IN_ROOT/$uid" ] && [ ! -L "$DRM_IN_ROOT/$uid" ]; then drm_lay "$DRM_IN_ROOT/$uid" signin "$uid"; fi
       [ -z "${DRM_IN_ROOT:-}" ] || rm -rf "$DRM_IN_ROOT/$uid" 2>/dev/null
+      _tlog in-tail-ks "$_tks"
+      _ssum tail_ks "$_tks" "${_tksp:-}"
       # Roamed prefs (timezone + locale): same surface-from-the-sealed-CE-data trick as the app list, so the
       # user-0 gate can re-apply them on login (the worker can't set tz/locale; the device-owner gate does).
       # NWP-20261016-45: the file also carries netloc=/geocoder= now. The gate ignores them; they are applied by the
@@ -14025,20 +14339,23 @@ case "$op" in
       tz_surface "$USERDIR" "$STATE/prefs.out"
       sroam_surface "$USERDIR" "$STATE/prefs.out"   # NWP-20261130-12 (Q012): the curated settings, for the gate's apply
       _tlog in-tail-surface "$_tit"
+      _ssum tail_surface "$_tit" "${_titp:-}"
       # #154: clear the device of whatever Bluetooth state is on it, then lay THIS profile's back down. Running
       # the clear at login as well as logoff is what covers the session ends that never reach a logoff seal --
       # a cold-lock, a battery death, a crash mid-seal. It also makes the next capture self-attributing.
       # (NWP-20261211-05: the clear runs as the job started at the top of this branch, and its two lines are logged
       # at its join, before the IN line.)
       # Serial (NWP-20261211-05): hold_ondemand follows every restore and precedes the chooser's placeholders.
-      _tit=$(_ms)
+      _tit=$(_ms); _pc; _titp=$_PC
       # #204: LAST restore step -- park each on-demand app's restored CE+DE data into .nowhere-odhold BEFORE the
       # chooser installs its archived placeholder (which would else find the root-owned dir and WIPE it). The tap's
       # odrestore op moves it back + reowns + re-grants perms. Runs after ALL restores/remaps so nothing it moves is
       # still being reowned, and before the OK that lets the chooser run provisionRoamedApps.
       hold_ondemand "$uid"
       od_parked_report "$uid"   # NWP-20261119-17: how much On-demand/Auto data the restores fetched only to park
-      _tlog in-tail-hold "$_tit"; _tit=$(_ms)
+      _tlog in-tail-hold "$_tit"
+      _ssum tail_hold "$_tit" "${_titp:-}"
+      _tit=$(_ms); _pc; _titp=$_PC
       # Serial (NWP-20261211-05): the marker rm's below precede the claims install and the chooser's first read.
       # #204 perms carry-forward fix (DIA-20260726-08): reset the on-demand "materialised THIS session" marker at
       # login. capturePerms uses it to decide whether an on-demand app's grants are LIVE-authoritative (materialised
@@ -14171,6 +14488,7 @@ case "$op" in
       # THIS unit id at the first seal -- claiming, in our name, apps the other phone is actually using.
       rm -f "$USERDIR/com.nowhere.chooser/files/nowhere-appheld.list" 2>>"$LOG"
       _tlog in-tail-claims "$_tit"
+      _ssum tail_claims "$_tit" "${_titp:-}"
       # #204 (DIA-20260726-08): clear any leftover archived placeholder record from a prior session BEFORE the chooser
       # raises this login's placeholders, so the raise can't collide into a label-less ghost. Reads the ondemand set
       # from the restored .appcode manifest (the exact set about to be raised). Idempotent + self-healing; replaces the
@@ -14186,8 +14504,10 @@ case "$op" in
       reap_orphan_provisioned "$CHOOSER0/.appcode/manifest.tsv" "$uid"
       _ssum reap "$_sumt" "${_sump:-}"
       _tlog in-tail-reap "$_sumt"   # the reap's own start: _sumt is read at the same instant
+      _ssum tail_reap "$_sumt" "${_sump:-}"   # the same bracket as the reap line above, the landing reap alone
       # Serial (NWP-20261211-05): bt_reset clears the last profile's bonds, and removing data is never deferred, so its job is joined before the OK.
-      _tit=$(_ms); wait "$_btpid" 2>/dev/null; _tlog in-tail-bt-wait "$_tit"
+      _tit=$(_ms); _pc; _titp=$_PC; wait "$_btpid" 2>/dev/null; _tlog in-tail-bt-wait "$_tit"
+      _ssum tail_btwait "$_tit" "${_titp:-}"
       _btjrc=1; _btjn=""
       if [ -n "$_btrd" ] && [ -r "$_btrd/bt" ]; then read -r _btjrc _btjn < "$_btrd/bt" 2>/dev/null || _btjrc=1; fi
       case "$_btjn" in ''|*[!0-9]*) _btjrc=1 ;; esac   # a result without a count is not a result
@@ -14200,7 +14520,7 @@ case "$op" in
       fi
       _tlog in-tail "$_ttail"
       _ssum in_tail "$_ttail" "${_ttp:-}"   # NWP-20261226-10
-      unset _btrd _btpid _btjrc _btjn _tit _ttail _ttp
+      unset _btrd _btpid _btjrc _btjn _tit _ttail _ttp _titp _tks _tksp
       # NWP-20261113-15: the scopes are the restores' real outcomes, no longer the fixed literal `(+de +media)`. On
       # lynx 2026102201 (NWP-20261024-18) Wi-Fi was cut during the #media chunk download: roam.log read
       # `ERR: fetch chunk 80 ...` and then `IN "<profile>" -> user 18 (+de +media)`, a sign-in called restored although
@@ -14293,7 +14613,12 @@ case "$op" in
     export NOWHERE_ROUND
     # With NOWHERE_CONVERGE off nothing is written: off leaves no convergence state on the tmpfs.
     case "$NOWHERE_CONVERGE" in
-      measure|1) echo "$NOWHERE_ROUND" > "$STATE/converge.round" 2>> "$LOG" ;;
+      measure|1)
+        echo "$NOWHERE_ROUND" > "$STATE/converge.round" 2>> "$LOG"
+        # NWP-20261228-02: the plan's own list, once a session: restore-receipts is parked at every sign-in, so a
+        # non-empty list is this session's. A list that could not be read (none) or came out empty is tried again.
+        [ -s "$STATE/restore-receipts/converge.own" ] || converge_own_prep
+        ;;
       *) rm -f "$STATE/converge.round" 2>> "$LOG" ;;
     esac
     # NWP-20261117-02: hold nowhere_seal from here to the end of the op. The battery cost is accepted (decision
@@ -15675,6 +16000,86 @@ EOF_MT
     portroot_key=""; portroot_gen=""; unset portroot_key portroot_gen portroot_tmp portroot_dst portroot_f
     echo "[roamd] stageroot user $portroot_user: $portroot_reply $(date)" >> "$LOG"
     echo "$portroot_reply" > "$RES"; chmod 600 "$RES"; exit 0
+    ;;
+  kspark)
+    # NWP-20261227-06 (docs/keystore-dump-at-lock.md §2-§4, KEYS12 F1): the cold lock's #keys seal. The agent's
+    # coldLockKeysPush sends it after the DRM push, inside the RW slot its teardown holds, with the cold-lock request's
+    # own name, passphrase and uid and an empty chip input: a tied session is never sent here (the DRM push's R5).
+    # This arm is in the MAIN dispatch, not beside drmparkpush: it calls keystore_register_all, which is defined below
+    # the early op dispatch -- the forward-reference trap the "#210 p2 (Bug A fix)" note above the KS_* paths records
+    # (an undefined command there is a silent no-op). The shared guard and the RW lane's reap_retry_run,
+    # base_retry_run and userdir_recheck run before this arm, inside the agent's 12.5 s give-up; it adds no other wait
+    # than KS_DUMP_WAIT and keystore_push once's bound.
+    # In order: the uid and argument checks (nothing written on a refusal); keystore_register_all, so an app installed
+    # since the last save has its KS_MAP row (the push drops an unmapped namespace); the request <uid>.<16 hex> in
+    # KS_DUMPREQ, written as the dot-named temp and renamed (keystore2's watcher ignores a dot name); a wait of
+    # KS_DUMP_WAIT s for <req>.done or <req>.fail; one `keystore_push once`; KS_LOCKSEALED/<uid> on a sealed push.
+    # ksp_clean runs on EVERY return once the request is being written: a dump on /data never outlives this op.
+    # Replies: ERR-UID, ERR-ARGS, ERR-NOANSWER (no request dir, or no answer in time), ERR-KS (keystore2 answered
+    # .fail, or the request could not be written), ERR-PUSH, OK NODUMP (nothing of this user to seal), OK. The agent
+    # locks on every one of them. The log carries the uid, the reply and keystore2's counts: never a name or a ref.
+    ksp_reply=""; ksp_user="$uid"; ksp_n="?"; ksp_r="?"; ksp_req=""; ksp_nonce=""
+    ksp_clean() {
+      local _kf
+      for _kf in "$KS_EXPORT/$uid"[0-9][0-9][0-9][0-9][0-9].keys; do   # this uid's dumps only, the reap's glob
+        [ -e "$_kf" ] || [ -L "$_kf" ] || continue
+        rm -f "$_kf" 2>/dev/null
+      done
+      [ -n "$ksp_req" ] || return 0
+      rm -f "$KS_DUMPREQ/$ksp_req" "$KS_DUMPREQ/.$ksp_req.tmp" "$KS_DUMPREQ/$ksp_req.done" "$KS_DUMPREQ/$ksp_req.fail" 2>/dev/null
+      return 0
+    }
+    # The uid checks come in this order: mksh reads a non-number in [ -ge ] as 0, silently.
+    case "$uid" in ''|*[!0-9]*|0?*) ksp_reply=ERR-UID ;; esac
+    [ -n "$ksp_reply" ] || [ "$uid" -ge 10 ] || ksp_reply=ERR-UID
+    if [ -n "$ksp_reply" ]; then ksp_user="-"
+    elif [ -z "$name" ] || [ -z "$pass" ]; then ksp_reply=ERR-ARGS
+    fi
+    _se_v=""   # the request's chip input is empty by contract, as drmparkpush's
+    if [ -z "$ksp_reply" ]; then
+      keystore_register_all
+      if [ ! -d "$KS_DUMPREQ" ] || [ -L "$KS_DUMPREQ" ]; then
+        ksp_reply=ERR-NOANSWER   # no watcher made its dir: the image does not carry the dump-now section
+      else
+        ksp_nonce=$(od -An -tx1 -N8 /dev/urandom 2>/dev/null | tr -d ' \n')
+        case "$ksp_nonce" in *[!0-9a-f]*) ksp_nonce="" ;; esac
+        [ "${#ksp_nonce}" -eq 16 ] || ksp_nonce=""
+        [ -z "$ksp_nonce" ] || ksp_req="$uid.$ksp_nonce"
+        if [ -n "$ksp_req" ] && ( umask 077 && ( : > "$KS_DUMPREQ/.$ksp_req.tmp" ) ) 2>/dev/null \
+           && mv -f "$KS_DUMPREQ/.$ksp_req.tmp" "$KS_DUMPREQ/$ksp_req" 2>/dev/null; then
+          ksp_w=0; ksp_wn=$((KS_DUMP_WAIT * 5))
+          while [ ! -e "$KS_DUMPREQ/$ksp_req.fail" ] && [ ! -e "$KS_DUMPREQ/$ksp_req.done" ] && [ "$ksp_w" -lt "$ksp_wn" ]; do
+            sleep 0.2; ksp_w=$((ksp_w + 1))
+          done
+          if [ -e "$KS_DUMPREQ/$ksp_req.fail" ]; then
+            ksp_reply=ERR-KS
+          elif [ -e "$KS_DUMPREQ/$ksp_req.done" ]; then
+            ksp_n=$(sed -n '1s/^ns=\([0-9][0-9]*\) rows=\([0-9][0-9]*\)$/\1/p' "$KS_DUMPREQ/$ksp_req.done" 2>/dev/null)
+            ksp_r=$(sed -n '1s/^ns=\([0-9][0-9]*\) rows=\([0-9][0-9]*\)$/\2/p' "$KS_DUMPREQ/$ksp_req.done" 2>/dev/null)
+            [ -n "$ksp_n" ] || ksp_n="?"; [ -n "$ksp_r" ] || ksp_r="?"
+            keystore_push once
+            case "$KS_VERDICT" in
+              sealed)
+                { mkdir -p "$KS_LOCKSEALED" && ( : > "$KS_LOCKSEALED/$uid" ); } 2>/dev/null \
+                  || echo "[roamd] kspark user $uid: the ks-locksealed marker could not be written $(date)" >> "$LOG"
+                ksp_reply=OK ;;
+              nothing) ksp_reply="OK NODUMP" ;;
+              *) ksp_reply=ERR-PUSH ;;
+            esac
+          else
+            ksp_reply=ERR-NOANSWER
+          fi
+        else
+          ksp_reply=ERR-KS
+          echo "[roamd] kspark user $uid: the dump request could not be written $(date)" >> "$LOG"
+        fi
+        ksp_clean
+      fi
+    fi
+    [ "$ksp_reply" != ERR-NOANSWER ] || echo "[roamd] kspark: keystore2 did not answer (is keystore-roam.sh $KS_DUMPNOW_VERSION applied?) user $uid $(date)" >> "$LOG"
+    ksp_why=""; [ "$ksp_reply" != ERR-PUSH ] || ksp_why=" kwhy=${KS_WHY:-none}"
+    echo "[roamd] kspark user $ksp_user: $ksp_reply ns=$ksp_n rows=$ksp_r$ksp_why $(date)" >> "$LOG"
+    echo "$ksp_reply" > "$RES"; chmod 600 "$RES"; exit 0
     ;;
   droproot)
     # NWP-20261223-11 (docs/portable-keys.md §7.2): the gate's clean-up of a sign-in that did not land, dropssaid's

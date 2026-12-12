@@ -72,9 +72,9 @@ func TestHealthFixAgeNoFixRule(t *testing.T) {
 	prevRules := healthRules
 	t.Cleanup(func() { healthRules = prevRules })
 	healthRules = append(healthRules[:len(healthRules):len(healthRules)],
-		healthRule{id: "no-fix-rule", statusKey: "health_no_fix_rule", apply: func(*healthRuleResult, healthProbe, time.Time) {}})
+		healthRule{id: "no-fix-rule", statusKey: "health_no_fix_rule", apply: func(*healthRuleResult, healthInputs, time.Time) {}})
 	hfaFiring(*clock, "66")
-	healthState.results[1] = healthBadResult(*clock)
+	healthState.results[2] = healthBadResult(*clock)
 	healthFixRecord("66", "play-push-frozen", clock.Add(-60*time.Second))
 	st := map[string]string{}
 	mergeHealth(st, "66", false)

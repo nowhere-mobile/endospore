@@ -8,12 +8,18 @@ package com.nowhere.chooser;
  *
  * The switch is HELD OFF (§6 question 7, answer (a)): it cannot be turned on until both editions ship the keystore2
  * revision of slice 4. BOTH_EDITIONS_SHIP is that gate. Its own one-line PR sets it true once a published release of
- * BOTH editions carries slice 4's keystore2 revision, and that PR names the release. The verbs that set the profile's
- * choice (slice 1's envelope) land first, in a later slice; this class reads no stored state and sends nothing.
+ * BOTH editions carries slice 4's keystore2 revision, and that PR names the release.
+ *
+ * NWP-20261228-18: the verbs exist (core/agent/portable_verbs.go, NWP-20261227-23). The page reads the profile's stored
+ * choice with PORTABLE-KEYS-STATUS and sets it with PORTABLE-KEYS-SET; this class parses those replies and builds the
+ * SET frame, and the page sends them. The gate still holds turn-on: a stored OFF or NONE draws the switch off and
+ * disabled, a stored ON draws it on and enabled, so it can be turned off (answer 6 (a): off keeps the envelope). An
+ * unknown state (BUSY after every ask, an ERR, no reply) draws it off and disabled with READ_FAILED.
  *
  * The words (§6 question 9, answer (b)): the three decided risks at the switch, the other consequences behind "More".
- * TITLE and the five atSwitch() lines are question 9's candidate words as written; NOT_YET and the more() items are
- * drafts for Chester (the PR lists them under "New words"). They write the product "nowhere", lower-case
+ * TITLE and the five atSwitch() lines are question 9's candidate words as written; NOT_YET, the more() items and the
+ * four status lines (READ_FAILED, NEED_KEY, BUSY_LINE, SET_FAILED) are drafts for Chester (each PR lists them under
+ * "New words"). They write the product "nowhere", lower-case
  * (docs/product-decisions.md 2026-11-15; core/chooser/test-product-name-case.sh).
  *
  * Pure java.lang so a javac suite can compile it off the build host (core/vendor-common/bin/test-settings-tab-java.sh).
@@ -43,9 +49,58 @@ final class PortableKeys {
         return BOTH_EDITIONS_SHIP;
     }
 
-    /** The switch's state when the page is drawn: off by default. No stored choice is read until the verbs exist. */
-    static boolean checkedAtDraw() {
-        return false;
+    /** Draft: the status line when the stored choice could not be read (the switch stays off and disabled). */
+    static final String READ_FAILED = "Couldn't read this setting. Go back and open it again.";
+    /** Draft: the status line when SET answers ERR-NEEDKEY (an enrolled security key has no assertion this session). */
+    static final String NEED_KEY = "Sign in with your security key to turn this on.";
+    /** Draft: the status line when SET still answers BUSY after every ask. */
+    static final String BUSY_LINE = "Busy right now. Try again in a minute.";
+    /** Draft: the status line for every other SET reply that is not OK. */
+    static final String SET_FAILED = "Couldn't change this setting. Try again.";
+
+    /** The stored choice in a PORTABLE-KEYS-STATUS reply: TRUE for exactly "ON", FALSE for exactly "OFF" or "NONE"
+     *  (no field: off by default), null for every other reply (null, "", BUSY, ERR-*): the state is unknown. */
+    static Boolean stored(String statusReply) {
+        if ("ON".equals(statusReply)) return Boolean.TRUE;
+        if ("OFF".equals(statusReply) || "NONE".equals(statusReply)) return Boolean.FALSE;
+        return null;
+    }
+
+    /** Whether the switch is drawn on: only for a stored ON. */
+    static boolean checkedAt(Boolean stored) {
+        return Boolean.TRUE.equals(stored);
+    }
+
+    /** Whether the switch can be tapped. An unknown state never; a stored ON always, so it can be turned off while the
+     *  gate holds; a stored OFF only once canTurnOn(). */
+    static boolean enabledAt(Boolean stored) {
+        return stored != null && (canTurnOn() || stored);
+    }
+
+    /** The PORTABLE-KEYS-SET request for the switch's new state. */
+    static String setFrame(boolean on) {
+        return "PORTABLE-KEYS-SET\n" + (on ? "on" : "off") + "\n";
+    }
+
+    /** The status line after a PORTABLE-KEYS-SET reply: null (no line) for OK, NEED_KEY for ERR-NEEDKEY, BUSY_LINE for
+     *  BUSY, SET_FAILED for every other reply, null and "" included. */
+    static String afterSet(String reply) {
+        if ("OK".equals(reply)) return null;
+        if ("ERR-NEEDKEY".equals(reply)) return NEED_KEY;
+        if ("BUSY".equals(reply)) return BUSY_LINE;
+        return SET_FAILED;
+    }
+
+    /** The log line of one STATUS read: the reply's class word only (ON, OFF, NONE, BUSY or ERR), never a profile. */
+    static String readLog(String reply) {
+        String c = "ON".equals(reply) || "OFF".equals(reply) || "NONE".equals(reply) || "BUSY".equals(reply) ? reply : "ERR";
+        return "portable keys: PORTABLE-KEYS-STATUS " + c;
+    }
+
+    /** The log line of one SET: the reply's class word only (OK, ERR-NEEDKEY, BUSY or ERR), never a profile. */
+    static String setLog(boolean on, String reply) {
+        String c = "OK".equals(reply) || "ERR-NEEDKEY".equals(reply) || "BUSY".equals(reply) ? reply : "ERR";
+        return "portable keys: PORTABLE-KEYS-SET " + (on ? "on " : "off ") + c;
     }
 
     /** The lines under the switch, in screen order: what it does, the three decided risks, the recommendation. */

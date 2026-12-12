@@ -32,8 +32,8 @@ package main
 // an integer's decimal ASCII, `n` NULL, `q` non-integer); R and A are one `v` field each, holding the reminders and the
 // attendees fields' bytes AS PRINTED. An edit, a reminder or an attendee moves the digest, never the id.
 //
-// NOT IN THE TABLE, each counted once, in this order: an event with no UID (`-` or `x`: nouid; no UID is minted before
-// M2), an event whose deleted is not exactly 0 (deleted), and an event whose id an earlier event already has (dup; the
+// NOT IN THE TABLE, each counted once, in this order: an event with no UID (`-` or `x`: nouid; the chooser mints it
+// after this read, below), an event whose deleted is not exactly 0 (deleted), and an event whose id an earlier event already has (dup; the
 // first is kept).
 //
 // THE BASE (B2, §5.3): recBaseFile(bare, pass, "event"), JSON {"v":1,"kind":"event","ids":{<id>: <digest>}}, as the
@@ -52,9 +52,15 @@ package main
 // PRIVACY: no line holds a title, a UID, an address, an identity, a digest, a profile or a path. Counts and fixed words
 // only.
 //
-// NOT HERE (M2): minting a UID for an event that has none, any write to the calendar provider, the `#rec` event record
-// format and the merge-in plan. The per-record verdict over this table's digests is built (rec_verdict.go
-// recEventVerdict, NWP-20261226-04); the format, the wiring and the notice's entry wait.
+// MINTING (NWP-20261228-09, rec_mint.go): with NOWHERE_CONVERGE=1 a table written here also writes the marker
+// recBaseFile(bare, pass, "minte"), removed before the read like the table; the session chooser (RecMintApply) then
+// gives each event of a LOCAL calendar without a UID one derived from its content (§8.1, "Minting as built"). A
+// recurring event's exception (ORIGINAL_ID set) is not minted and stays nouid.
+//
+// NOT HERE (M2): the event record wiring, the merge-in plan and its calendar provider writes. The per-record verdict
+// over this table's digests is built (rec_verdict.go recEventVerdict, NWP-20261226-04), and so is the `#rec` event
+// record set v1 (rec_event_set.go, NWP-20261227-02: a decoded set's recEventSetDigests is recEventVerdict's remote
+// map); the wiring and the notice's entry wait.
 
 import (
 	"encoding/hex"
@@ -263,6 +269,8 @@ func recEventSummaryAppend(line string) {
 func recEventRun(base, bare, pass string, in io.Reader, out io.Writer) int {
 	fe := recBaseFile(bare, pass, "event")
 	os.Remove(fe) // no base until this read has passed: a failure below leaves none
+	// NWP-20261228-09: no mint marker until this read has passed (rec_mint.go)
+	recMintClear(bare, pass, "minte")
 	unread := func(why string) int {
 		os.Remove(fe)
 		fmt.Fprintf(out, "rec base event: unread %s\n", why)
@@ -299,5 +307,6 @@ func recEventRun(base, bare, pass string, in io.Reader, out io.Writer) int {
 		len(kept), c.nouid, c.deleted, c.dup, synced, fb, st.Size())
 	fmt.Fprintf(out, "rec base event: %s\n", l)
 	recEventSummaryAppend(l)
+	recMintMark(bare, pass, "minte") // NWP-20261228-09: NOWHERE_CONVERGE=1 only (rec_mint.go)
 	return 0
 }

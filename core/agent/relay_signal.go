@@ -12,8 +12,16 @@ package main
 //     initiator to finish. relayNoiseFinish spends its state whatever the outcome, so phone A never tries a msg2 on
 //     a state that the digest does not name;
 //   - every later frame, both ways, is one relayNoiseTransport frame whose plaintext is exactly one byte: 1 ACCEPT
-//     (B to A), 2 WON (A to the winner), 3 TAKEN (A to every other B), 4 CANCEL (A to every B but a winner).
-//     Anything else ends that channel (class "bad-frame").
+//     (B to A), 2 WON (A to the winner), 3 TAKEN (A to every other B), 4 CANCEL (A to every B but a winner), 5
+//     HANGUP (A to the winner, or the winner to A; NWP-20261227-16). Anything else ends that channel (class
+//     "bad-frame"): a HANGUP from a channel that did not win, or one that reaches phone B before WON, too.
+//
+// THE HANG-UP LEG BETWEEN THE PHONES (NWP-20261227-16, docs/call-relay.md 5.4): relaySigEnd sends HANGUP before it
+// ends a session, phone B only after it WON and phone A to its winner only, sealed and written under the session's mu
+// as relaySigAccept writes ACCEPT. Phone A publishes its winner and sends WON in one step under that mu, so HANGUP
+// never comes before WON. The phone that gets HANGUP records "ended" and ends its session (class "hangup"); phone A
+// records "ended" when its winner's channel leaves, too (class "left"), and each side records "ended" at its own
+// relaySigEnd (class "end").
 //
 // A SECOND PHONE B OF THE SAME PROFILE answers a pairing whose initiator another channel already finished. DECIDED
 // 2026-12-01 (docs/product-decisions.md, "two call relay answers and the forum's recovery code", answer 2), built by
@@ -30,8 +38,10 @@ package main
 // goroutine starts through goSafe. Each log line is one fixed class (relaySigLog): never an id, a digest, a channel
 // number, a phone number, a key or a URL. The outcomes stay in RAM and go at the role's TTL.
 //
-// Nothing calls relaySigAccept or relaySigEnd yet: the chooser verb that accepts and the hang-up leg are later
-// slices. The TURN grant the rendezvous returns is not used here: the media leg uses it.
+// relaySigAccept, relaySigOutcome and relaySigEnd are called by RELAY-ACCEPT, RELAY-OUTCOME and RELAY-HANGUP
+// (relay_verbs.go, NWP-20261227-15), which the session chooser and the gate send. Left: phone A's call-control hand-off
+// in the reserved chooser services, the libwebrtc JNI binding and the media leg. The TURN grant the rendezvous returns
+// is not used here: the media leg uses it.
 
 import (
 	"crypto/sha256"
@@ -51,6 +61,7 @@ const (
 	relaySigVerbWon    = 2           // A to the winner
 	relaySigVerbTaken  = 3           // A to every other B
 	relaySigVerbCancel = 4           // A to every B but a winner
+	relaySigVerbHangup = 5           // A to the winner, or the winner to A (relaySigEnd)
 )
 
 // Vars so tests can shorten them; production never changes them.
@@ -150,8 +161,9 @@ type relaySigSession struct {
 	endOnce    sync.Once
 
 	mu       sync.Mutex
-	c        *relayRvClient       // phone B: the joined client, nil before the handshake frame and after the end
-	t        *relayNoiseTransport // phone B: the transport, set with c
+	c        *relayRvClient       // the joined client from phone B's handshake frame or phone A's win; nil after the end
+	t        *relayNoiseTransport // phone B: the transport, set with c; phone A: the winner's transport
+	ch       byte                 // phone A: the winner's channel, set with c
 	won      bool                 // phone B: WON arrived
 	accepted bool                 // phone B: ACCEPT was sent
 	ready    int                  // phone A: the channels with a transport
@@ -174,6 +186,7 @@ type relaySigOutcomeEntry struct {
 	class   string
 	expires time.Time
 	seq     uint64 // which relaySigSetOutcome wrote it: an older expiry job leaves a newer outcome alone
+	ref     string // phone B: the ref of the session for key when the outcome was kept (RELAY-OUTCOME's check), RAM only
 }
 
 var (
@@ -195,9 +208,15 @@ func relaySigLog(class string) {
 // relaySigSetOutcome keeps class as the outcome of key for ttl and drops every outcome past its time. An expiry job
 // removes the outcome at ttl even when nothing reads or writes an outcome again, so a call's id and outcome never stay
 // in RAM past its TTL. The job removes only the outcome this call wrote: a newer outcome for key keeps its own time.
+// The outcome keeps the ref of the live session for key (phone B: the session that opened the ring), so RELAY-OUTCOME
+// can check its reader after relaySigRelease has removed that session (NWP-20261227-15).
 func relaySigSetOutcome(key relaySigKey, class string, ttl time.Duration) {
 	now := time.Now()
 	relaySigMu.Lock()
+	ref := ""
+	if s := relaySigSessions[key]; s != nil {
+		ref = s.ref
+	}
 	for k, e := range relaySigOutcomes {
 		if !now.Before(e.expires) {
 			delete(relaySigOutcomes, k)
@@ -205,7 +224,7 @@ func relaySigSetOutcome(key relaySigKey, class string, ttl time.Duration) {
 	}
 	relaySigSeq++
 	seq := relaySigSeq
-	relaySigOutcomes[key] = relaySigOutcomeEntry{class: class, expires: now.Add(ttl), seq: seq}
+	relaySigOutcomes[key] = relaySigOutcomeEntry{class: class, expires: now.Add(ttl), seq: seq, ref: ref}
 	relaySigMu.Unlock()
 	goSafe("relay-sig-expire", func() {
 		time.Sleep(ttl)
@@ -232,21 +251,27 @@ func relaySigFinish(key relaySigKey, class string, ttl time.Duration) {
 // has gone. Phone A: off, no-join, accepted, cancelled, unanswered, ended. Phone B: off, no-join, bad-handshake, won,
 // taken, cancelled, unanswered, ended, bad-frame.
 func relaySigOutcome(role string, callID [relayRingIDLen]byte) string {
+	class, _ := relaySigOutcomeRef(role, callID)
+	return class
+}
+
+// relaySigOutcomeRef is relaySigOutcome with the ref the outcome kept ("" for phone A, or when no session had key).
+func relaySigOutcomeRef(role string, callID [relayRingIDLen]byte) (class, ref string) {
 	if role != "a" && role != "b" {
-		return ""
+		return "", ""
 	}
 	key := relaySigKey{role: role[0], callID: callID}
 	relaySigMu.Lock()
 	defer relaySigMu.Unlock()
 	e, ok := relaySigOutcomes[key]
 	if !ok {
-		return ""
+		return "", ""
 	}
 	if !time.Now().Before(e.expires) {
 		delete(relaySigOutcomes, key)
-		return ""
+		return "", ""
 	}
-	return e.class
+	return e.class, e.ref
 }
 
 func relaySigNewSession(key relaySigKey) *relaySigSession {
@@ -386,6 +411,11 @@ func relaySigRunA(callID, rvID [relayRingIDLen]byte, snaps []relaySigSnap) {
 		return
 	}
 	defer c.Close()
+	defer func() { // before c.Close: relaySigEnd never sends on a closed client
+		s.mu.Lock()
+		s.c, s.t, s.ch = nil, nil, 0
+		s.mu.Unlock()
+	}()
 	quit := make(chan struct{})
 	defer close(quit)
 	evs := relaySigPump(c, quit)
@@ -404,7 +434,9 @@ func relaySigRunA(callID, rvID [relayRingIDLen]byte, snaps []relaySigSnap) {
 		s.ready = n
 		s.mu.Unlock()
 	}
-	send := func(ch, verb byte) {
+	// sendLocked needs s.mu: every transport frame phone A sends is sealed and written under it, so relaySigEnd's
+	// HANGUP never comes before the winner's WON.
+	sendLocked := func(ch, verb byte) {
 		ca := chans[ch]
 		if ca == nil || ca.t == nil || ca.ignored {
 			return
@@ -412,6 +444,11 @@ func relaySigRunA(callID, rvID [relayRingIDLen]byte, snaps []relaySigSnap) {
 		if ct, err := ca.t.Encrypt([]byte{verb}); err == nil {
 			c.Send(ch, ct)
 		}
+	}
+	send := func(ch, verb byte) {
+		s.mu.Lock()
+		sendLocked(ch, verb)
+		s.mu.Unlock()
 	}
 	drop := func(ch byte, class string) {
 		chans[ch] = &relaySigChanA{ignored: true}
@@ -423,6 +460,7 @@ func relaySigRunA(callID, rvID [relayRingIDLen]byte, snaps []relaySigSnap) {
 	for {
 		select {
 		case <-s.end:
+			relaySigSetOutcome(key, "ended", ttl)
 			relaySigLog("end")
 			return
 		case <-cancelCh:
@@ -454,6 +492,7 @@ func relaySigRunA(callID, rvID [relayRingIDLen]byte, snaps []relaySigSnap) {
 				delete(chans, ev.Channel)
 				ready()
 				if winner != 0 && ev.Channel == winner {
+					relaySigSetOutcome(key, "ended", ttl) // the winner left
 					relaySigLog("left")
 					return
 				}
@@ -521,7 +560,12 @@ func relaySigRunA(callID, rvID [relayRingIDLen]byte, snaps []relaySigSnap) {
 					continue
 				}
 				pt, err := ca.t.Decrypt(p)
-				if err != nil || len(pt) != 1 || pt[0] != relaySigVerbAccept {
+				if err == nil && len(pt) == 1 && pt[0] == relaySigVerbHangup && ch == winner { // the winner hung up
+					relaySigSetOutcome(key, "ended", ttl)
+					relaySigLog("hangup")
+					return
+				}
+				if err != nil || len(pt) != 1 || pt[0] != relaySigVerbAccept { // a HANGUP from any other channel too
 					drop(ch, "bad-frame")
 					continue
 				}
@@ -534,7 +578,10 @@ func relaySigRunA(callID, rvID [relayRingIDLen]byte, snaps []relaySigSnap) {
 					continue
 				}
 				winner = ch
-				send(ch, relaySigVerbWon)
+				s.mu.Lock() // WON and the winner's publication in one step: relaySigEnd's HANGUP comes after WON
+				sendLocked(ch, relaySigVerbWon)
+				s.c, s.t, s.ch = c, ca.t, ch
+				s.mu.Unlock()
 				for o := range chans {
 					if o != ch {
 						send(o, relaySigVerbTaken)
@@ -554,12 +601,37 @@ func relaySigCancelA(callID [relayRingIDLen]byte) {
 	}
 }
 
-// relaySigEnd ends both roles' sessions for callID, a winner's too. Nothing calls it yet: the hang-up leg does.
+// relaySigEnd ends both roles' sessions for callID, a winner's too. Each session first sends the other phone HANGUP
+// when it can (relaySigSession.hangup); then it ends and records "ended". No session is a no-op.
 func relaySigEnd(callID [relayRingIDLen]byte) {
 	for _, role := range []byte{'a', 'b'} {
 		if s := relaySigLookup(relaySigKey{role: role, callID: callID}); s != nil {
+			s.hangup()
 			s.signalEnd()
 		}
+	}
+}
+
+// hangup sends HANGUP, sealed and written under s.mu as relaySigAccept sends ACCEPT: phone A to its winner only, phone
+// B to phone A only after WON. It sends nothing with no live transport (phone A before a win, phone B before its
+// handshake frame or WON, either after its worker ended). A failed seal or write is not retried: the session ends.
+func (s *relaySigSession) hangup() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.c == nil || s.t == nil {
+		return
+	}
+	ch := byte(0) // phone B sends on channel 0
+	if s.key.role == 'a' {
+		if s.ch == 0 {
+			return
+		}
+		ch = s.ch
+	} else if !s.won {
+		return
+	}
+	if ct, err := s.t.Encrypt([]byte{relaySigVerbHangup}); err == nil {
+		s.c.Send(ch, ct)
 	}
 }
 
@@ -683,6 +755,7 @@ func relaySigRunB(callID, rvID [relayRingIDLen]byte, hs *relayNoiseHandshake, hs
 	for {
 		select {
 		case <-s.end:
+			relaySigSetOutcome(key, "ended", ttl)
 			relaySigLog("end")
 			return
 		case <-cancelCh:
@@ -759,6 +832,14 @@ func relaySigRunB(callID, rvID [relayRingIDLen]byte, hs *relayNoiseHandshake, hs
 						continue // phone A never sends CANCEL to the winner
 					}
 					relaySigFinish(key, "cancelled", ttl)
+					return
+				case relaySigVerbHangup:
+					if !won { // HANGUP before WON: phone A sends it to its winner only
+						relaySigFinish(key, "bad-frame", ttl)
+						return
+					}
+					relaySigSetOutcome(key, "ended", ttl)
+					relaySigLog("hangup")
 					return
 				default:
 					relaySigFinish(key, "bad-frame", ttl)

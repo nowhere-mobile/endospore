@@ -142,8 +142,9 @@ type convergeRetaken struct {
 // convergeRetake is the verdict of slice 1b (convergeMoved against the kept base, plus the pins) re-taken over a
 // re-read head, and the manifest re-assembled from the walked one: each flipped unit's walked span is dropped and the
 // re-read head's span is carried by hash before the footer. bsum and local are the base and the local digests the
-// walk took. ok is false when a unit cannot be separated or carried; the refusal then stands.
-func convergeRetake(bsum, local map[string]string, pinned map[string]bool, walked, remote chunkManifest) (convergeRetaken, bool) {
+// walk took; own is the plan's own units (NWP-20261228-01), which never take the remote side. ok is false when a unit
+// cannot be separated or carried; the refusal then stands.
+func convergeRetake(bsum, local map[string]string, pinned, own map[string]bool, walked, remote chunkManifest) (convergeRetaken, bool) {
 	out := convergeRetaken{m: walked, flip: map[string]bool{}, discard: map[string]bool{}, pin: map[string]bool{}}
 	rs, ok := pkgSumOf(remote)
 	if !ok {
@@ -161,6 +162,9 @@ func convergeRetake(bsum, local map[string]string, pinned map[string]bool, walke
 		if _, has := rs[u]; has {
 			side[u] = true
 		}
+	}
+	for u := range own {
+		delete(side, u) // NWP-20261228-01: this phone's own unit keeps its walked span (the plan's set, read once)
 	}
 	for u := range side {
 		if wd, has := ws[u]; !has || wd != rs[u] {
@@ -436,7 +440,7 @@ func (c *convergeRun) retake(rm chunkManifest) (convergeRetaken, bool) {
 	if c.plan.scope == "#apps" {
 		rt, ok = convergeRetakeApps(c.old, c.walked, rm, c.sealIndex)
 	} else {
-		rt, ok = convergeRetake(c.plan.bsum, c.local, c.plan.pinned, c.walked, rm)
+		rt, ok = convergeRetake(c.plan.bsum, c.local, c.plan.pinned, c.plan.own, c.walked, rm)
 	}
 	if !ok {
 		return rt, false

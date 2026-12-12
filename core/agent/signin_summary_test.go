@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -400,7 +401,8 @@ func TestSigninSummaryPrefetchCountsCapCalls(t *testing.T) {
 	}
 }
 
-// The 26 lines a sign-in writes, every field at its widest, fit the reader's bound and read back.
+// The 38 lines a sign-in writes, every field at its widest, fit the reader's bound and read back. NWP-20261228-13: with
+// the eight tail_<step> lines the widest file is over the old bound of 4096, so this test fails under it.
 func TestSigninSummaryWidestFits(t *testing.T) {
 	n := "999999999999"
 	b15 := "999999999999999"
@@ -414,7 +416,9 @@ func TestSigninSummaryWidestFits(t *testing.T) {
 		" split=1 bg_files=" + n + " bg_bytes=" + b15 + " pre_other_files=" + n + " pre_other_bytes=" + b15 + "\n") // NWP-20261217-03
 	b.WriteString("v=1 parked apps=999999999 ce_kib=" + n + " de_kib=" + n + "\n")
 	// NWP-20261211-16: the gate's three. NWP-20261226-10: the restore's three sub-steps, in_vault, in_lanes and in_tail.
-	for _, w := range []string{"in", "reap", "reap", "reown", "reown", "reown", "acct", "home", "create", "switch", "in_vault", "in_lanes", "in_tail"} {
+	// NWP-20261228-13: the landing tail's eight steps.
+	for _, w := range append([]string{"in", "reap", "reap", "reown", "reown", "reown", "acct", "home", "create", "switch", "in_vault", "in_lanes", "in_tail"},
+		signinSummaryTailWords...) {
 		b.WriteString("v=1 phase=" + w + " ms=" + n + " procs=" + n + "\n") // NWP-20261224-10: procs on every phase line
 	}
 	n9 := "999999999" // NWP-20261208-01: the #apps index count and the last #apps seal's record
@@ -437,6 +441,9 @@ func TestSigninSummaryWidestFits(t *testing.T) {
 	b.WriteString("v=1 mem daemon_hwm_kib=" + n + "\n")
 	if b.Len() > signinSummaryMaxBytes {
 		t.Fatalf("the widest file is %d bytes, over the reader's %d", b.Len(), signinSummaryMaxBytes)
+	}
+	if b.Len() <= 4096 || strings.Count(b.String(), "\n") != 38 { // NWP-20261228-13: the old bound no longer holds it
+		t.Fatalf("the widest file is %d bytes in %d lines, want over 4096 in 38", b.Len(), strings.Count(b.String(), "\n"))
 	}
 	got := signinSummaryStatus(signinSummaryPlant(t, t.TempDir(), "s", b.String()))
 	if got["signin_summary"] != "" || got["signin_reown_ms"] != "2999999999997" || got["signin_heal_ms"] != "4999999999995" {
@@ -482,9 +489,59 @@ func TestSigninSummaryWidestFits(t *testing.T) {
 		t.Errorf("the widest file: reown procs %q in procs %q switch procs %q", got["signin_reown_procs"], got["signin_in_procs"],
 			got["signin_switch_procs"])
 	}
-	for _, w := range []string{"in_vault", "in_lanes", "in_tail"} { // NWP-20261226-10
+	for _, w := range append([]string{"in_vault", "in_lanes", "in_tail"}, signinSummaryTailWords...) { // NWP-20261226-10, NWP-20261228-13
 		if got["signin_"+w+"_ms"] != n || got["signin_"+w+"_procs"] != n {
 			t.Errorf("the widest file: %s ms %q procs %q", w, got["signin_"+w+"_ms"], got["signin_"+w+"_procs"])
+		}
+	}
+	kv := 0 // mergeSigninSummary's comment states this: the key and value text the report carries
+	for k, v := range got {
+		kv += len(k) + len(v)
+	}
+	t.Logf("the widest file: %d bytes of key and value text", kv)
+}
+
+// signinSummaryTailWords are roamd's eight landing-tail steps (NWP-20261228-13).
+var signinSummaryTailWords = []string{"tail_mediad", "tail_surface", "tail_ks", "tail_hold", "tail_claims", "tail_reap", "tail_bt", "tail_btwait"}
+
+// NWP-20261228-13 (backlog §B "A nearly empty profile takes about 85 s from submit to home; target under 60 s", cause
+// 15): each step of roamd's landing tail writes `v=1 phase=tail_<step> ms=<n> procs=<n>`. Each word gives
+// signin_tail_<step>_ms and signin_tail_<step>_procs; two lines of one word ADD (none is a once-phase); a tail word roamd
+// does not write keeps the file unreadable, as any unknown phase word does.
+func TestSigninSummaryTailSteps(t *testing.T) {
+	var body strings.Builder
+	want := map[string]string{}
+	for i, w := range signinSummaryTailWords {
+		ms, pr := 1000*(i+1), 10*(i+1)
+		fmt.Fprintf(&body, "v=1 phase=%s ms=%d procs=%d\n", w, ms, pr)
+		fmt.Fprintf(&body, "v=1 phase=%s ms=7 procs=2\n", w)
+		want["signin_"+w+"_ms"] = strconv.Itoa(ms + 7)
+		want["signin_"+w+"_procs"] = strconv.Itoa(pr + 2)
+	}
+	body.WriteString("v=1 phase=in_tail ms=25000 procs=600\n")
+	want["signin_in_tail_ms"], want["signin_in_tail_procs"] = "25000", "600"
+	got := signinSummaryStatus(signinSummaryPlant(t, t.TempDir(), "s", body.String()))
+	if len(got) != len(want) {
+		t.Errorf("%d keys %v, want %d: %v", len(got), got, len(want), want)
+	}
+	for k, v := range want {
+		if got[k] != v {
+			t.Errorf("%s = %q, want %q", k, got[k], v)
+		}
+	}
+	for _, w := range signinSummaryTailWords {
+		if signinSummaryOnce[w] {
+			t.Errorf("%s is a once-phase; its lines must add", w)
+		}
+		got := signinSummaryStatus(signinSummaryPlant(t, t.TempDir(), "s", "v=1 phase="+w+" ms=12\n"))
+		if len(got) != 1 || got["signin_"+w+"_ms"] != "12" {
+			t.Errorf("a %s line without procs: %v, want only signin_%s_ms=12", w, got, w)
+		}
+	}
+	for _, bad := range []string{"tail_x", "tail_", "tail", "tail_btwait2", "tail_bt_wait"} {
+		got := signinSummaryStatus(signinSummaryPlant(t, t.TempDir(), "s", "v=1 phase=tail_ks ms=1 procs=1\nv=1 phase="+bad+" ms=1 procs=1\n"))
+		if len(got) != 1 || got["signin_summary"] != "unreadable" {
+			t.Errorf("a %s line: %v, want exactly signin_summary=unreadable", bad, got)
 		}
 	}
 }

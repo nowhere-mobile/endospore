@@ -1,8 +1,10 @@
 Canary pass -- which release versions the canary has smoke-tested, so the fleet may publish them (NWP-20261202-12).
 
-The canary is frankel since 2026-11-24 (NWP-20261124-42, docs/product-decisions.md "frankel is the release canary
-..."): husky's Wi-Fi hardware failed and husky is being replaced. husky was the canary from 2026-10-30; its passes
-for 0.5.56 to 0.5.61 stay valid (the guard's PASS_CANARIES), and husky publishes as a fleet device until it returns.
+The canary is husky again since 2026-12-07 (NWP-20261208-35, docs/product-decisions.md "the release canary goes back
+to husky ..."). husky was the canary from 2026-10-30; frankel was the canary from 2026-11-24 (NWP-20261124-42) while
+husky's Wi-Fi fault was replaced, and is a fleet device again. Both devices' committed passes stay valid (the guard's
+PASS_CANARIES): husky's for 0.5.56 to 0.5.61, frankel's for 0.5.62. 0.5.63 was built and signed while the guard still
+named frankel, so its pass names husky, the canary by hand for that release.
 
 Decisions of record: docs/product-decisions.md, 2026-10-30 ("every release is proved on a canary first -- husky joins
 the release devices on a user build, publishes alone, and the rest of the fleet publishes only after its smoke test
@@ -10,25 +12,25 @@ passes"), and 2026-11-04 ("nine answers to harvest 57 -- every recommendation ac
 its form: a committed canary-pass/<version>, read from the publishing checkout, or --without-canary, logged.
 
 What reads it: `editions/endospore/build/canary-guard.sh <device> <version> [--without-canary]`.
-`e4-ota-publish.sh` and `e4-ota-promote.sh` call it before any store write. The canary device (frankel) publishes with
+`e4-ota-publish.sh` and `e4-ota-promote.sh` call it before any store write. The canary device (husky) publishes with
 no file here. Any other device is refused for a version with no file here.
 
 When the canary's smoke test passes for a release, the operator writes a file named for the version (e.g. `0.5.55`) in the
 publishing checkout, exactly three lines:
 
-    canary frankel
+    canary husky
     build 2026120501
     smoke pass 2026-12-05
 
 - `canary` names the canary device that ran the smoke test. It must be a device in the guard's PASS_CANARIES (the
-  canary, plus husky for its earlier passes).
+  canary, plus frankel for its earlier passes).
 - `build` is that device's build number, exactly 10 digits.
 - `smoke pass` is the day the smoke test passed, as YYYY-MM-DD. No other word than `pass` is accepted.
 - No fourth line, no blank line, no CR. A file that is not exactly this refuses, even with --without-canary (fail
   closed).
 
 Then the operator publishes the fleet from the same checkout. The guard prints one line per device:
-`canary-guard: <device> <version> follows canary frankel build <BN>, smoke passed <date>`. The file is committed
+`canary-guard: <device> <version> follows canary husky build <BN>, smoke passed <date>`. The file is committed
 afterwards, in the marker-bump PR that every release already gets (docs/release-runbook.md section 8).
 
 `--without-canary` is the only bypass. Only Chester decides to use it. The guard then prints

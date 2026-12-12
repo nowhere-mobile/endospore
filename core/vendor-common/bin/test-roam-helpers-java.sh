@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
-# test-roam-helpers-java.sh [--mutate] -- NWP-20261010-15: roamd's two app_process helpers (np.SyncRoam, np.VpnAlwaysOn)
+# test-roam-helpers-java.sh [--mutate] -- NWP-20261010-15: roamd's app_process helpers (np.SyncRoam, np.VpnAlwaysOn and,
+# since NWP-20261227-14, np.GrantPerms with the endospore.te pin on its service lookup; since NWP-20261228-14 its
+# declines mode too)
 # and the chooser's VPN-picker decisions, compiled and EXECUTED (editions/endospore/tests/roam-helpers). The fakes refuse
 # what GrapheneOS refuses -- a root caller's per-account sync switch, an authority with no adapter package -- silently,
 # as the framework does, so a helper that makes its calls as root or re-reads a switch it cannot see fails here and not
@@ -8,12 +10,15 @@
 # It needs a JDK, and it FAILS when there is none: a Java suite that skips without one would read green on a runner
 # that never ran it. javac/java come from PATH, then the build VM's prebuilt JDK 21.
 #
+# NWP-20261228-14: the files it compiles beside the helpers, named here so ci/mutate-gate.sh runs --mutate when one
+# changes: run.sh, RoamHelperCases.java, GrantVariantCases.java, IPermissionManager.java (the fake and its variants).
+#
 #   bash test-roam-helpers-java.sh            # the cases
 #   bash test-roam-helpers-java.sh --mutate   # ... plus mutants of the real sources, each of which must FAIL the cases
 #
-# mutant <label> <sync|vpn|pa|roamd> <sed> [<anchor> <conviction>]: the kind names the source mutated (roamd = roamd's
-# own vpn_choice, run.sh's pin). With an anchor the line must occur exactly once in that source, and with a conviction
-# the run must fail ON THAT CASE (pa/sync/vpn: its "FAIL <case>" line; roamd: its "[<shell>] vpn_choice read <pin>" line
+# mutant <label> <sync|vpn|pa|roamd|grant|te> <sed> [<anchor> <conviction>]: the kind names the source mutated (roamd =
+# roamd's own vpn_choice, run.sh's pin; grant = GrantPerms.java; te = endospore.te, run.sh's policy pin). With an anchor the line must occur exactly once in that source, and with a conviction
+# the run must fail ON THAT CASE (pa/sync/vpn/grant/te: its "FAIL <case>" line; roamd: its "[<shell>] vpn_choice read <pin>" line
 # under every shell run.sh found), so a mutant that merely fails to compile or extract is a failure, not a conviction.
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/../../.." && pwd)
@@ -31,31 +36,32 @@ W=$(mktemp -d) || exit 2; trap 'rm -rf "$W"' EXIT
 export JAVAC JAVA TMPDIR="$W"
 RUN="$ROOT/editions/endospore/tests/roam-helpers/run.sh"
 H="$ROOT/editions/endospore/vendor/helpers/np"
-SYNC="$H/SyncRoam.java"; VPN="$H/VpnAlwaysOn.java"
+SYNC="$H/SyncRoam.java"; VPN="$H/VpnAlwaysOn.java"; GRANT="$H/GrantPerms.java"
+TE="$ROOT/editions/endospore/vendor/sepolicy/endospore.te"
 PA="$ROOT/core/chooser/src/com/nowhere/chooser/ProfileActivity.java"; ROAMD="$ROOT/core/vendor-common/bin/nowhere_roamd.sh"
 
 echo "== as committed =="
-bash "$RUN" "$SYNC" "$VPN" "$PA" "$ROAMD"
+bash "$RUN" "$SYNC" "$VPN" "$PA" "$ROAMD" "$GRANT" "$TE"
 [ "${1:-}" = --mutate ] || exit 0
 
 echo; echo "== mutants (each MUST fail the cases) =="
 M=$(mktemp -d -p "$W")
 rc=0
-# mutant <label> <sync|vpn|pa|roamd> <sed program> [<anchor> <conviction>]. A sed that changes nothing is NOT a
+# mutant <label> <sync|vpn|pa|roamd|grant|te> <sed program> [<anchor> <conviction>]. A sed that changes nothing is NOT a
 # conviction. Given an anchor (a fixed string), it must occur exactly once in the source; given a conviction, the run
 # must exit non-zero AND name it (see the header).
 mutant() {
-  local l="$1" w="$2" prog="$3" anchor="${4:-}" conv="${5:-}" src s v p r n sh ok=1
-  case "$w" in sync) src=$SYNC ;; vpn) src=$VPN ;; pa) src=$PA ;; roamd) src=$ROAMD ;; esac
+  local l="$1" w="$2" prog="$3" anchor="${4:-}" conv="${5:-}" src s v p r g t n sh ok=1
+  case "$w" in sync) src=$SYNC ;; vpn) src=$VPN ;; pa) src=$PA ;; roamd) src=$ROAMD ;; grant) src=$GRANT ;; te) src=$TE ;; esac
   if [ -n "$anchor" ]; then
     n=$(grep -cF -- "$anchor" "$src" || true)
     if [ "$n" != 1 ]; then echo "  ⚠ ANCHOR x$n  $l"; rc=1; return; fi
   fi
   sed "$prog" "$src" > "$M/mut" 2>/dev/null || true
   if [ ! -s "$M/mut" ] || cmp -s "$M/mut" "$src"; then echo "  ⚠ NOT APPLIED  $l"; rc=1; return; fi
-  s=$SYNC; v=$VPN; p=$PA; r=$ROAMD
-  case "$w" in sync) s=$M/mut ;; vpn) v=$M/mut ;; pa) p=$M/mut ;; roamd) r=$M/mut ;; esac
-  if bash "$RUN" "$s" "$v" "$p" "$r" > "$M/out" 2>&1; then echo "  ⚠ SURVIVED  $l"; rc=1; return; fi
+  s=$SYNC; v=$VPN; p=$PA; r=$ROAMD; g=$GRANT; t=$TE
+  case "$w" in sync) s=$M/mut ;; vpn) v=$M/mut ;; pa) p=$M/mut ;; roamd) r=$M/mut ;; grant) g=$M/mut ;; te) t=$M/mut ;; esac
+  if bash "$RUN" "$s" "$v" "$p" "$r" "$g" "$t" > "$M/out" 2>&1; then echo "  ⚠ SURVIVED  $l"; rc=1; return; fi
   [ -n "$conv" ] || { echo "  convicted   $l"; return; }
   if [ "$w" = roamd ]; then
     for sh in bash dash mksh; do
@@ -185,5 +191,28 @@ mutant "picker: the pending pick is ignored" pa 's/^        if (pickText != null
   '        if (pickText != null) {' "picker: a pending pick is what is shown"
 mutant "lockdown: an Off pick carries a block" pa 's/if (picked == null || picked.isEmpty()) return "0";/if (picked == null || picked.isEmpty()) return "1";/' \
   'if (picked == null || picked.isEmpty()) return "0";' "lockdown: Off carries no block"
+# NWP-20261227-14: np.GrantPerms and its policy line. "grant" in the label: J1-J5 above are SyncRoam's.
+mutant "grant J1: the userId argument is ignored" grant \
+  's/m4.invoke(mgr, f\[0\], f\[1\], DEVICE_DEFAULT, userId);/m4.invoke(mgr, f[0], f[1], DEVICE_DEFAULT, 0);/' \
+  'm4.invoke(mgr, f[0], f[1], DEVICE_DEFAULT, userId);' 'grant: the 4-argument form receives the package, the permission, "default:0" and the userId'
+mutant "grant J2: a throw ends the loop" grant \
+  's/^                    out.println("no " + i + " " + name(t));$/&\n                    break;/' \
+  '                    out.println("no " + i + " " + name(t));' 'grant: a throwing line answers `no <i> SecurityException` and the next line still runs'
+mutant "grant J3: exit 0 with no service" grant \
+  '/out.println("ERR noservice");/{n;s/return 3;/return 0;/}' \
+  'out.println("ERR noservice");' 'grant: no permissionmgr service (the SELinux find denial) is ERR noservice, exit 3'
+mutant "grant J4: endospore.te loses the permissionmgr_service find" te \
+  '/^allow endospore_priv permissionmgr_service:service_manager find;$/d' \
+  'allow endospore_priv permissionmgr_service:service_manager find;' 'grant: endospore.te lets endospore_priv find permissionmgr_service'
+# NWP-20261228-14: the declines mode.
+mutant "grant J5: the user-set,user-fixed mask ignores user-fixed" grant \
+  's/^                return FLAG_USER_SET | FLAG_USER_FIXED;$/                return FLAG_USER_SET;/' \
+  'return FLAG_USER_SET | FLAG_USER_FIXED;' 'declines: user-set,user-fixed is updatePermissionFlags(pkg, perm, 3, 3, true, "default:0", userId)'
+mutant "grant J6: the revoke is skipped when the flags call throws" grant \
+  's/^                if (r5 != null) {$/                if (failed != null) {\n                } else if (r5 != null) {/' \
+  '                if (r5 != null) {' 'declines: the revoke runs after a throwing flags call and the line reads `no <i> SecurityException`'
+mutant "grant J7: the grant mode is broken by the declines mode" grant \
+  's/^            boolean declines = a.length == 2;$/            boolean declines = a.length >= 1;/' \
+  'boolean declines = a.length == 2;' 'grant: the 4-argument form receives the package, the permission, "default:0" and the userId'
 echo; [ "$rc" = 0 ] && echo "all mutants convicted" || echo "⚠ a mutant survived or did not apply"
 exit $rc

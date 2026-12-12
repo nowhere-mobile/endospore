@@ -53,7 +53,7 @@ mut "A3 a Fix in the future prints a negative age" health_fix.go \
 mut "A4 fix=none is never written" health_check.go \
   'fixes\[rule\.id\] = " fix=none"' 'fixes[rule.id] = ""' TestHealthFixAgeNone
 mut "A5 every rule gets the Fix field, not only a healthFixes key" health_check.go \
-  'if _, hasFix := healthFixes\[rule\.id\]; !hasFix \{\n\t\t\tcontinue\n\t\t\}\n\t\t' '' TestHealthFixAgeNoFixRule
+  'if !healthRuleHasFix\(rule\.id\) \{\n\t\t\tcontinue\n\t\t\}\n\t\t' '' TestHealthFixAgeNoFixRule
 mut "A6 the age is read for the recorded uid, not the report's" health_check.go \
   'healthFixAge\(uid, rule\.id, now\)' 'healthFixAge(healthFixState.uid, rule.id, now)' TestHealthFixAgeOtherUID
 mut "A7 mergeHealth ignores deviceScope" health_check.go \

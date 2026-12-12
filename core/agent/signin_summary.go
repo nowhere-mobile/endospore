@@ -19,6 +19,8 @@ package main
 //	    pre_other_bytes=<n>
 //	v=1 parked apps=<n> ce_kib=<n> de_kib=<n>, or v=1 parked apps=<n> size=unknown   od_parked_report (roamd)
 //	v=1 phase=<in|reap|reown|acct|in_vault|in_lanes|in_tail> ms=<n> [procs=<n>]      _ssum (roamd)
+//	v=1 phase=<tail_mediad|tail_surface|tail_ks|tail_hold|tail_claims|tail_reap|tail_bt|tail_btwait> ms=<n> [procs=<n>]
+//	                                                                                 _ssum (roamd, the landing tail)
 //	v=1 phase=<home|create|switch> ms=<n>                                            handleSigninHome (SIGNIN-HOME, the gate)
 //	v=1 appsindex pkgs=<n>                                                           signinSummaryAppendApps
 //	v=1 appsseal stored=<n> dormant=<n> adopted=<n> carried=<n> dropped=<n> published=<n> lost=<n> vanished=<n>
@@ -77,10 +79,18 @@ package main
 //	signin_in_lanes_ms       "<n>" the restore lanes, from their start in in_lanes_early to TIMING in-lanes (the join):
 //	                         they run beside the vault and beside the foreground's CE and DE work
 //	signin_in_tail_ms        "<n>" the tail after the verdict, from its start to TIMING in-tail
+//	signin_tail_<step>_ms    "<n>" one step of that tail, from its start to its TIMING in-tail-<step> line
+//	                         (NWP-20261228-13): mediad (stop_mediad), surface (the .out files, the Keystore part and
+//	                         the prefs), ks (ks_signin_reset, keystore_restore and the #drm lay-down: INSIDE surface,
+//	                         so never add the two), hold (hold_ondemand and od_parked_report), claims (the marker
+//	                         resets and the claims install), reap (the landing reap alone; signin_reap_ms holds it and
+//	                         the pre-arm reap), bt (the Bluetooth job, which runs BESIDE the others, so the steps do
+//	                         not add up to in_tail) and btwait (the join's wait for that job)
 //	signin_<phase>_procs     "<n>" the processes the phone started during that phase (in, reap, reown, acct, in_vault,
-//	                         in_lanes or in_tail; added as its ms are; NWP-20261224-10), absent when no line of the
-//	                         phase carried a count. The count is system-wide during the step: in_lanes holds the
-//	                         concurrent CE and DE work, and in holds all three sub-steps (NWP-20261226-10)
+//	                         in_lanes, in_tail or a tail_<step>; added as its ms are; NWP-20261224-10), absent when no
+//	                         line of the phase carried a count. The count is system-wide during the step: in_lanes
+//	                         holds the concurrent CE and DE work, in holds all three sub-steps (NWP-20261226-10), and
+//	                         each tail step holds the Bluetooth job's processes while that job runs (NWP-20261228-13)
 //	signin_apps_index_pkgs   "<n>" the restored #apps head's app-index lines (the placeholders the sign-in can raise)
 //	signin_home_ms           "<n>" the gate's Unlock or Create tap to ACTION_USER_SWITCHED for this user (NWP-20261211-16)
 //	signin_create_ms         "<n>" the gate's createroamuser-total: user creation and the SSAID seed
@@ -142,8 +152,9 @@ package main
 //
 //	signin_in_ms = vault_ms + heal_ms + de_ms + media_ms + apps_ms + reown_ms + acct_ms + reap_ms + the rest
 //
-// signin_sys_ms is NOT in that sum, because it is inside signin_acct_ms. The rest is not timed: each restore's head and
-// key resolution, keystore_restore, hold_ondemand and the small steps of the arm.
+// signin_sys_ms is NOT in that sum, because it is inside signin_acct_ms. The rest has no key in that sum: each restore's
+// head and key resolution, keystore_restore, hold_ondemand and the small steps of the arm. (NWP-20261228-13: the last
+// three are inside signin_in_tail_ms, and its tail_<step> keys split it; they are not terms of the sum above.)
 //
 // NWP-20261203-09 (backlog: A sign-in fetches every CE vault chunk fresh: nothing is cached across sessions, so a large
 // profile spends 5-7 minutes on the vault alone): the six fields after cap_calls split each restore into the network
@@ -170,13 +181,14 @@ import (
 // signinSummaryPrefix names a sign-in's file in the state tmpfs: signin-summary.<uid>.
 const signinSummaryPrefix = "signin-summary."
 
-// signinSummaryMaxBytes bounds what a report reads of the file. The 29 lines a sign-in writes (five scopes, parked,
-// three reown, two reap, the other two roamd phases, the three `in` sub-steps, the three gate phases, appsindex,
-// appsseal, the five recbase kinds, the three mem phases and the mem hwm) fit at their widest
+// signinSummaryMaxBytes bounds what a report reads of the file. The 38 lines a sign-in writes (five scopes, parked,
+// three reown, two reap, the other two roamd phases, the three `in` sub-steps, the eight tail steps, the three gate
+// phases, appsindex, appsseal, the five recbase kinds, the three mem phases and the mem hwm) fit at their widest
 // (TestSigninSummaryWidestFits). NWP-20261224-10: a 12-digit procs field adds 19 bytes to a phase line.
 // NWP-20261225-06: the contact recbase line adds 174 bytes. NWP-20261226-10: the in_vault, in_lanes and in_tail lines
-// add 161 bytes, so thirteen phase lines; the test logs the widest file at 3661 of 4096.
-const signinSummaryMaxBytes = 4096
+// add 161 bytes. NWP-20261228-13: the eight tail_<step> lines add 445 bytes, so twenty-one phase lines; the test
+// logs the widest file at 4106 of 6144, over the old bound of 4096.
+const signinSummaryMaxBytes = 6144
 
 // signinSummaryScope is the CLOSED map from the roam worker's NOWHERE_PHASE to a scope word. Any other phase writes
 // nothing.
@@ -194,7 +206,7 @@ var signinSummaryScope = map[string]string{
 // accepted line shapes.
 var signinSummaryScopeRe = regexp.MustCompile(`^v=1 scope=(vault|de|media|apps|sys) ms=([0-9]{1,12}) chunks=([0-9]{1,12}) cached=([0-9]{1,12}) fetched=([0-9]{1,12}) heal_ms=([0-9]{1,12}) store_reads=([0-9]{1,12}) cap_calls=([0-9]{1,12}) fetched_bytes=([0-9]{1,15}) wait_ms=([0-9]{1,12}) write_ms=([0-9]{1,12}) unfetched_pkgs=([0-9]{1,12}) unfetched_bytes=([0-9]{1,15}) unfetched_chunks=([0-9]{1,12})(?: user_files=([0-9]{1,12}) user_bytes=([0-9]{1,15}) other_files=([0-9]{1,12}) other_bytes=([0-9]{1,15})| (indexed=0))?(?: split=([01]) bg_files=([0-9]{1,12}) bg_bytes=([0-9]{1,15}) pre_other_files=([0-9]{1,12}) pre_other_bytes=([0-9]{1,15}))?$`)
 var signinSummaryParkedRe = regexp.MustCompile(`^v=1 parked apps=([0-9]{1,9})(?: ce_kib=([0-9]{1,12}) de_kib=([0-9]{1,12})| (size=unknown))$`)
-var signinSummaryPhaseRe = regexp.MustCompile(`^v=1 phase=(in|reap|reown|in_vault|in_lanes|in_tail|acct|home|create|switch) ms=([0-9]{1,12})(?: procs=([0-9]{1,12}))?$`)
+var signinSummaryPhaseRe = regexp.MustCompile(`^v=1 phase=(in|reap|reown|in_vault|in_lanes|in_tail|tail_mediad|tail_surface|tail_ks|tail_hold|tail_claims|tail_reap|tail_bt|tail_btwait|acct|home|create|switch) ms=([0-9]{1,12})(?: procs=([0-9]{1,12}))?$`)
 
 // signinSummaryOnce are the phases of which a later line REPLACES the earlier: the gate's one-per-sign-in record.
 var signinSummaryOnce = map[string]bool{"home": true, "create": true, "switch": true}
@@ -421,8 +433,9 @@ func signinSummaryStatus(path string) map[string]string {
 }
 
 // mergeSigninSummary adds the summary of the session's own sign-in (uid) to an in-session report's status, after
-// buildIssueReportWith (so outside its size trim: about 4.6 KiB of key and value text at most, the widest file's 139
-// keys, ten of them procs keys; NWP-20261224-10, and NWP-20261226-10 adds the six in_vault, in_lanes and in_tail keys).
+// buildIssueReportWith (so outside its size trim: about 5.1 KiB of key and value text at most, 5228 bytes as
+// TestSigninSummaryWidestFits measures, the widest file's 155 keys, eighteen of them procs keys; NWP-20261224-10,
+// NWP-20261226-10 adds the six in_vault, in_lanes and in_tail keys, and NWP-20261228-13 the sixteen tail_<step> keys).
 // It deletes every caller-sent signin_* and lastseal_apps_* key first, so only this file can set one. Never at device
 // scope: a gate report carries no sign-in's numbers.
 func mergeSigninSummary(status map[string]string, uid string, deviceScope bool) {

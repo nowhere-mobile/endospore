@@ -650,7 +650,7 @@ L_FN='    fido2_needed=0; _probe=""'
 # NWP-20261124-05 the stop heads the landing branch; since NWP-20261211-05 L_AP is the stop's TIMING line after it.
 L_HU='    export NOWHERE_HEAL_UNTIL=$(( $(date +%s) + 2400 ))'
 L_SM='      stop_mediad   # NWP-20261117-16: a predecessor'"'"'s media daemon goes only once this sign-in has landed'
-L_AP='      _tlog in-tail-mediad "$_tit"; _tit=$(_ms)'
+L_AP='      _tlog in-tail-mediad "$_tit"'   # NWP-20261228-13: the next start and _ssum tail_mediad are on their own lines
 L_OR='      echo "OK $uid" > "$RES"; _inres=OK'
 # NWP-20261122-21: the failed vault's arm waits for lanes D and S by pid, then removes what lane S staged
 L_LW='      for _lp in "$_mpid" "$_apid" "$_kpid" "$_dpid" "$_spid"; do   # NWP-20261122-21: lanes D and S too (D'"'"'s writes go with the user); NWP-20261216-02: lane A'

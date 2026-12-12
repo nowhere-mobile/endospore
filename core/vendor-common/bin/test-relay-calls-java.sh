@@ -34,6 +34,11 @@
 #                     switch set before its listener, and no log line naming a SIM, a label or a row; openRelayCalls
 #                     draws that screen until RELAY-STATUS answers, reads it at most four times while it is BUSY or
 #                     empty, and drops a late answer (NWP-20261205-19)
+#   PIN busy-reads    probeRelayCalls, rereadRelayCalls and sessionSimRow read RELAY-STATUS only inside one
+#                     RelayCalls.untilNotBusy call, 4 asks 2000 ms apart, the interrupt flag kept, the whole last reply
+#                     parsed after it; the probe logs the last reply's class and the asks; the re-read redraws once,
+#                     after its asks (NWP-20261227-05: before it, one BUSY hid the Calls row, emptied the SIM line's
+#                     labels and put the failure line on the Calls screen)
 # Every case and pin fails against the tree before this slice (no RelayCalls, no calls rule, no Calls screen).
 #
 # NWP-20261128-67 (call relay R4a, the chooser hand-off on phone A) adds RELAY-RING / RELAY-RING-CANCEL
@@ -65,7 +70,7 @@
 #               bytes and null refused; a supplementary character (U+1D800, a surrogate PAIR) taken, as Go takes it
 #   CASE R15-*  openFrame: only canonical NO_WRAP base64 of exactly 572 bytes; 571, 573, wrapped, a newline, the URL
 #               alphabet, bad padding and a non-canonical last character give no frame
-#   CASE R16-*  stateWord: exactly OK is on, exactly OFF is off; BUSY, "", null, "OK extra" ... are unknown
+#   CASE R16-*  (gone with stateWord, NWP-20261227-11: RELAY_STATE answers from RELAY-HERE, CASE H1-*)
 #   CASE R17-*  pairFrame: a valid endpoint on its line (U+1D800 included), else the line is empty
 #   CASE R18-*  within: the caller does not wait; ONE answer, the refusal at the deadline when a slow connect then a
 #               slow read outlast it (scaled down: 150 + 600 ms against 300 ms), never a second (late) answer; a fast
@@ -80,7 +85,7 @@
 #                         finished only in within's one answer; the receiver starts no thread of its own but the
 #                         re-pair's (NWP-20261221-05); the round trips and the preference write are reached only through
 #                         answer() and repair()
-#   PIN handoff-rules     RELAY-STATUS through roundTripLines and stateWord; RELAY-OPEN only through openFrame; the read
+#   PIN handoff-rules     RELAY-HERE through hereWord (NWP-20261227-11; it was RELAY-STATUS's stateWord); RELAY-OPEN only through openFrame; the read
 #                         cap at most 8 s; the endpoint stored only when endpointOk, with commit(); the contract's names
 #   PIN handoff-log       every log line is a literal, or a literal and an exception's class name
 #   PIN provision         provisionRoamedApps names com.nowhere.relay once, looks it up and install-existings it
@@ -149,6 +154,55 @@
 # takes the rotated flag, and repair() has two callers, repairLater's thread and repairAtSignIn.) What a two-phone run
 # does -- a ring reaching phone B after its endpoint rotated, and an unchanged sign-in minting no device key -- is not
 # proven here; the merger's two-phone run covers it.
+#
+# NWP-20261227-11 (docs/product-decisions.md, 2026-12-07: the call relay rings one address per profile, and a phone can
+# be set not to ring; core/agent/relay_pair.go's RELAY-HERE and RELAY-PUSH) adds:
+#   CASE H1-*  hereWord: "OK on <b64>" of one registration -> "on <b64>", "OK on -" -> "on -"; OK own, OK off, OK none
+#              and ERR-OFF -> "off"; BUSY, ERR, "", null, a bad or non-canonical blob and every other line -> "unknown",
+#              never "off"
+#   CASE H2-*  pushFrame: exactly "RELAY-PUSH\n<blob>\n<prior>\n" for a blob pushOk takes ('|' in the endpoint, a 65-char
+#              token, a missing field, a newline ... refused) and a prior "-" or a token; else no frame
+#   CASE H3-*  pushReply: the KEPT registration's base64 (another phone's too), "own" for OK OWN, "bad" for the rest
+#   PIN handoff-push  state() and push() alone send RELAY-HERE and RELAY-PUSH, on the receiver's worker only; push() is
+#                     pushReply of pushFrame, "bad" with no socket; RELAY-STATUS is left only in repair()
+# (PIN handoff-gate, handoff-thread and handoff-rules changed with it: a fourth action RELAY_PUSH whose refusal is "bad",
+# answer() takes its two extras, push() is the seventh round trip, state() reads RELAY-HERE. M26 re-aimed at hereWord.)
+# What a phone does with the answers -- the relay app adopting the kept registration -- is RELAYVb/c's and the merger's
+# two-phone run's.
+#
+# NWP-20261227-15 (call relay R5b, phone B's answer and hang-up: the relay app asks the session chooser, which sends
+# core/agent/relay_verbs.go's RELAY-ACCEPT, RELAY-OUTCOME (role b) and RELAY-HANGUP) adds:
+#   CASE F1-*  acceptFrame, outcomeFrame and hangupFrame for a 32-lowercase-hex id; no frame for 31 characters, an
+#              uppercase id, "", null, 33 characters, a non-hex character, a newline and a mixed-case id
+#   CASE F2-*  acceptWord: exactly OK sent is "sent"; outcomeWord: "OK <phone B class>" is the class, exactly OK - is
+#              "-"; hangupWord: exactly OK or OK UNCHANGED is "ok"; every other reply, BUSY, ERR, "", null, a phone
+#              A class and an invented one are "none" / "unknown" / "none"
+#   PIN handoff-r5b   the three action names, the "call" extra read before goAsync, and each helper exactly: its
+#                     RelayCalls frame, its refusal word for a refused id, the capped read, its RelayCalls word map
+# (PIN handoff-gate, handoff-thread changed with it: refusal covers seven actions with RELAY_PUSH, answer() takes the
+# call and names each action, an unknown one answers "" and sends nothing, and the round trips are ten with push().)
+# Mutants M78..M83.
+#
+# NWP-20261228-11 (docs/call-relay.md 6.2: Profile > Calls' "Don't ring here" switch, on a phone that is not the SIM's
+# own while the relay is set up; core/agent/relay_pair.go's RELAY-HERE and RELAY-HERE-SET) adds:
+#   CASE H4-*  hereSwitch: OK off -> TRUE (shown, on); OK on - and an OK on <b64> hereWord takes -> FALSE (shown, off);
+#              OK own, OK none, ERR-OFF, ERR, ERR-NOSESSION, DENIED, BUSY, "", null and an OK on with junk -> null (no
+#              switch); H4-agree-* holds it to hereWord's own reading of every "OK on" line
+#   CASE H5-*  hereSetFrame(true) is exactly "RELAY-HERE-SET\noff\n" (the agent's word is the ringing state),
+#              hereSetFrame(false) "RELAY-HERE-SET\non\n"; toggled("OK OWN") is REVERT
+#   PIN here-background  every "RELAY-HERE\n" read and the one RelayCalls.hereSetFrame send sit inside a new Thread body
+#                        and outside any runOnUiThread body; the read is hereSwitch(untilNotBusy(() ->
+#                        DaemonSocket.roundTrip(.., LONG_MS), 4, .., 2000)), once each in openRelayCalls and
+#                        rereadRelayHere, after RELAY-STATUS; never roundTripLines (RELAY-HERE is one line)
+#   PIN here-screen      the two new strings, the switch set from dontRing before its listener, RELAY_FAILED reused,
+#                        the REVERT; the screen's RELAY_FAILED and openRelayCalls' "no SIM" line only when here == null;
+#                        the row after the SIM rows; rereadRelayCalls hands its re-read to rereadRelayHere
+#   PIN here-nudge       the STATE_RETRY broadcast is explicit (setClassName to com.nowhere.relay's StartReceiver), under
+#                        if ("OK".equals(reply)) only, inside a try / catch, on the row's worker thread
+#   PIN here-log         relayHereRow's log line names only off, t and nudged outside its literals
+# (PIN revert, screen and busy-reads changed with it: showRelayCalls takes here, and the SIM rows' re-read is
+# rereadRelayHere's, which asks untilNotBusy twice.) Mutants M84..M90 and the control C6. What a handset does -- a phone B
+# with the switch on not ringing for phone A's SIM, and ringing again with it off -- is the merger's two-phone run.
 #
 # What it does NOT prove: the screen on a handset (the chooser cannot be compiled off the build host). The merger turns
 # the switch on in Settings > Calls on lynx and reads RELAY-STATUS back. Nor that Telecom delivers the states relayEnds
@@ -289,8 +343,10 @@ settings = method(code, 'showSettings')
 calls = method(code, 'showRelayCalls')
 row = method(code, 'relayCallsRow')
 probe = method(code, 'probeRelayCalls')
-reread = method(code, 'rereadRelayCalls')
+reread = method(code, 'rereadRelayHere')  # NWP-20261228-11: rereadRelayCalls hands its read to rereadRelayHere
 opener = method(code, 'openRelayCalls')  # NWP-20261205-19: the Calls row's tap (NWP-20261204-31)
+hrow = method(code, 'relayHereRow')  # NWP-20261228-11: the "Don't ring here" row
+sims_reread = method(code, 'rereadRelayCalls')
 
 # calls-row
 fl = []
@@ -362,8 +418,10 @@ else:
     if 'for(android.widget.Switchs:all)s.setEnabled(false);' not in row: fl.append('a change does not disable the switches')
     if 'fail.setText(RELAY_FAILED);' not in row or 'fail.setVisibility(failed?android.view.View.VISIBLE:android.view.View.GONE);' not in row:
         fl.append('the failure line is not RELAY_FAILED, shown when failed')
-if reread is None or 'runOnUiThread(()->{if(relayCallsLive(gen))showRelayCalls(rows,failedIccid);});' not in reread:
-    fl.append('rereadRelayCalls does not redraw the live Calls screen from the new rows')
+if reread is None or 'runOnUiThread(()->{if(relayCallsLive(gen))showRelayCalls(rows,failedIccid,here,failedHere);});' not in reread:
+    fl.append('rereadRelayHere does not redraw the live Calls screen from the new rows')
+if sims_reread != 'rereadRelayHere(gen,failedIccid,false);':
+    fl.append('rereadRelayCalls does not hand its re-read to rereadRelayHere(gen, failedIccid, false)')
 pin('revert', fl)
 
 # screen
@@ -385,12 +443,148 @@ if opener is None: fl.append('openRelayCalls not found')
 else:
     for t in ('finalintgen=++relayGen;', 'LinearLayoutll=menuScreen("Calls",null);',
               'finishMenuScreen(ll,this::showSettings);relayCallsView=shownView;', 'for(inti=0;i<4;i++){',
-              'if(!"BUSY".equals(c)&&!"none".equals(c))break;', 'if(!relayCallsLive(gen))return;', 'showRelayCalls(rows,null);'):
+              'if(!"BUSY".equals(c)&&!"none".equals(c))break;', 'if(!relayCallsLive(gen))return;', 'showRelayCalls(rows,null,here);'):
         if t not in opener: fl.append('openRelayCalls lacks %s' % t)
-for name, b in (('showSettings', settings), ('probeRelayCalls', probe), ('showRelayCalls', calls), ('relayCallsRow', row), ('rereadRelayCalls', reread), ('openRelayCalls', opener)):
+for name, b in (('showSettings', settings), ('probeRelayCalls', probe), ('showRelayCalls', calls), ('relayCallsRow', row), ('rereadRelayHere', reread), ('openRelayCalls', opener)):
     for m in re.finditer(r'Log\.\w\((.*?)\);', b or ''):
         if re.search(r'iccid|label|rows|relayRows|\br\b|r\.', m.group(1)): fl.append('%s logs %s' % (name, m.group(1)))
 pin('screen', fl)
+
+# busy-reads (NWP-20261227-05): the Settings probe, the Calls screen's re-read and the session SIM line read
+# RELAY-STATUS only inside one RelayCalls.untilNotBusy call, 4 asks 2000 ms apart, with a pause that keeps the interrupt
+# flag; the whole last reply is kept and parsed after it. The re-read redraws once, after its asks.
+PAUSE = ',4,ms->{try{Thread.sleep(ms);}catch(InterruptedExceptione){Thread.currentThread().interrupt();}},2000)'
+KEEP = ('java.util.List<String>got=DaemonSocket.roundTripLines("RELAY-STATUS\\n",DaemonReadCap.LONG_MS);'
+        'last.set(got==null?java.util.Collections.<String>emptyList():got);returngot==null||got.isEmpty()?"":got.get(0);}')
+fl = []
+for name, b, after in (('probeRelayCalls', probe, 'finaljava.util.List<String>reply=last.get();finaljava.util.List<RelayCalls.Row>rows=RelayCalls.parse(reply);'),
+                       ('rereadRelayHere', reread, 'finaljava.util.List<RelayCalls.Row>rows=RelayCalls.parse(last.get());'),
+                       ('sessionSimRow', method(code, 'sessionSimRow'), 'finaljava.util.List<RelayCalls.Row>rows=RelayCalls.parse(last.get());')):
+    if b is None: fl.append('%s not found' % name); continue
+    # NWP-20261228-11: rereadRelayHere asks untilNotBusy twice, RELAY-STATUS first and then RELAY-HERE (PIN
+    # here-background); the span checked here is the RELAY-STATUS one, the first.
+    u = b.find('RelayCalls.untilNotBusy(')
+    e = match(b, u + len('RelayCalls.untilNotBusy'), '(', ')') if u >= 0 else -1
+    span = b[u:e + 1] if e > 0 else ''
+    st = b.find('"RELAY-STATUS\\n"')
+    if b.count('"RELAY-STATUS\\n"') != 1 or not (u < st < e): fl.append('%s reads RELAY-STATUS outside RelayCalls.untilNotBusy' % name)
+    want = 2 if name == 'rereadRelayHere' else 1
+    if b.count('RelayCalls.untilNotBusy(') != want: fl.append('%s calls untilNotBusy %d time(s), want %d' % (name, b.count('RelayCalls.untilNotBusy('), want))
+    if not span.endswith(PAUSE): fl.append('%s does not ask 4 times 2000 ms apart with a pause that keeps the interrupt flag' % name)
+    if KEEP not in span: fl.append('%s does not keep the whole last reply and give untilNotBusy its first line' % name)
+    if b.find(after) <= e: fl.append('%s does not parse the last reply after its asks' % name)
+    if 'roundTripLines' in b.replace(span, ''): fl.append('%s reads the daemon outside untilNotBusy' % name)
+if probe is not None:
+    if 'RelayCalls.untilNotBusy(()->{asks[0]++;' not in probe: fl.append('probeRelayCalls does not count its asks')
+    if 'Log.i("NowhereChooser","relay calls probe: "+relayReplyClass(reply)+" after "+asks[0]+" ask(s)"+" (NWP-20261204-31)");' not in probe:
+        fl.append('the probe log line is not the last reply\'s class and the asks')
+if reread is not None:
+    u = reread.find('RelayCalls.untilNotBusy(')
+    if reread.count('showRelayCalls(') != 1 or not 0 <= u < reread.find('showRelayCalls('):
+        fl.append('rereadRelayHere does not call showRelayCalls once, after its asks')
+pin('busy-reads', fl)
+
+# ---- NWP-20261228-11: Profile > Calls' "Don't ring here" switch (docs/call-relay.md 6.2) ----
+HERE_READ = ('RelayCalls.hereSwitch(RelayCalls.untilNotBusy(()->DaemonSocket.roundTrip("RELAY-HERE\\n",DaemonReadCap.LONG_MS)'
+             + PAUSE + ')')
+# here-background: every RELAY-HERE read and every RELAY-HERE-SET send runs on a new Thread; the read is the one-line
+# roundTrip (RELAY-HERE is not multi-line) with LONG_MS inside untilNotBusy, 4 asks 2000 ms apart, through hereSwitch.
+fl = []
+spans = threads(nb)
+ui = []  # a runOnUiThread(() -> {..}) body inside a Thread body is the UI thread again
+for m in re.finditer(r'runOnUiThread\(\(\)->\{', nb):
+    o = m.end() - 1; e = match(nb, o, '{', '}')
+    if e > 0: ui.append((o, e))
+for frame in ('"RELAY-HERE\\n"', 'RelayCalls.hereSetFrame('):
+    idx = [m.start() for m in re.finditer(re.escape(frame), nb)]
+    if not idx: fl.append('no %s in ProfileActivity' % frame)
+    for i in idx:
+        if not any(o < i < e for o, e in spans): fl.append('a %s at %d is not inside a new Thread body' % (frame, i))
+        if any(o < i < e for o, e in ui): fl.append('a %s at %d is inside a runOnUiThread body' % (frame, i))
+if nb.count('"RELAY-HERE\\n"') != nb.count(HERE_READ):
+    fl.append('a RELAY-HERE read is not RelayCalls.hereSwitch(RelayCalls.untilNotBusy(() -> DaemonSocket.roundTrip(.., LONG_MS), 4, .., 2000))')
+for nm, b in (('openRelayCalls', opener), ('rereadRelayHere', reread)):
+    if b is None or b.count(HERE_READ) != 1: fl.append('%s does not read RELAY-HERE once through hereSwitch and untilNotBusy' % nm)
+    elif b.find(HERE_READ) < b.find('"RELAY-STATUS\\n"'): fl.append('%s reads RELAY-HERE before RELAY-STATUS' % nm)
+if 'roundTripLines("RELAY-HERE' in nb: fl.append('RELAY-HERE is read with roundTripLines: it is one line')
+if nb.count('RelayCalls.hereSetFrame(') != 1 or hrow is None or 'finalStringreply=sendDaemon(RelayCalls.hereSetFrame(off));' not in hrow:
+    fl.append('relayHereRow does not send sendDaemon(RelayCalls.hereSetFrame(off)) once')
+if '"RELAY-HERE-SET' in nb: fl.append('a "RELAY-HERE-SET" literal in ProfileActivity: the frame is hereSetFrame\'s')
+pin('here-background', fl)
+
+# here-screen: the row's words, the switch set before its listener, RELAY_FAILED reused, the REVERT, the "no SIM" line
+# only when hereSwitch gave null, and the screen drawn as before with no switch.
+fl = []
+if hrow is None: fl.append('relayHereRow not found')
+else:
+    for t in ('lab.setText("Don\'t ring here");', 'sub.setText("Calls to your other phone\'s SIM won\'t ring this phone");',
+              'fail.setText(RELAY_FAILED);', 'fail.setVisibility(failed?android.view.View.VISIBLE:android.view.View.GONE);',
+              'for(android.widget.Switchs:all)s.setEnabled(false);', 'if(!relayCallsLive(gen))return;',
+              'finalRelayCalls.Toggle t=RelayCalls.toggled(reply);'.replace(' ', ''),
+              'if(t==RelayCalls.Toggle.REVERT){hsSetChecked(sw,l[0],!off);fail.setVisibility(android.view.View.VISIBLE);}'
+              'rereadRelayHere(gen,null,t==RelayCalls.Toggle.REVERT);'):
+        if t not in hrow: fl.append('relayHereRow lacks %s' % t)
+    c = hrow.find('sw.setChecked(dontRing);'); l = hrow.find('sw.setOnCheckedChangeListener(l[0]);')
+    if not 0 <= c < l: fl.append('the switch is not set from dontRing before its listener')
+    if hrow.count('setOnCheckedChangeListener(') != 1: fl.append('relayHereRow sets a listener %d times, want 1' % hrow.count('setOnCheckedChangeListener('))
+if calls is not None:
+    i = calls.find('none.setText(RELAY_FAILED);')
+    g = guards(calls, i) if i >= 0 else []
+    if not g or g[0] != '!RelayCalls.shows(rows)&&here==null': fl.append('the Calls screen\'s RELAY_FAILED line is not under if (!RelayCalls.shows(rows) && here == null)')
+    t = 'if(here!=null)ll.addView(relayHereRow(here,gen,failedHere,all),newLinearLayout.LayoutParams(MATCH,WRAP));'
+    j = calls.find(t); k = calls.find('for(RelayCalls.Rowr:rows){')
+    if j < 0 or not 0 <= k < j or calls.find('finishMenuScreen(') < j: fl.append('showRelayCalls does not draw relayHereRow after the SIM rows, only when here != null')
+if 'privatevoidshowRelayCalls(finaljava.util.List<RelayCalls.Row>rows,finalStringfailedIccid,finalBooleanhere){showRelayCalls(rows,failedIccid,here,false);}' not in nb:
+    fl.append('showRelayCalls(rows, failedIccid, here) does not draw with no "Don\'t ring here" failure line')
+if opener is not None:
+    t = 'if(ok&&rows.isEmpty()&&here==null){wait.setText("This profile has no SIM on this phone.");return;}showRelayCalls(rows,null,here);'
+    if t not in opener: fl.append('openRelayCalls does not say "no SIM" only when hereSwitch gave null, else draw the screen with here')
+if nb.count('"Don\'t ring here"') != 1 or nb.count('"Calls to your other phone\'s SIM won\'t ring this phone"') != 1:
+    fl.append('the two new strings are not in ProfileActivity once each')
+pin('here-screen', fl)
+
+# here-nudge: the relay app's STATE_RETRY is explicit (its StartReceiver), sent only for a reply of exactly "OK" (a write
+# landed: not OK UNCHANGED, not a refusal), on the worker, inside a try / catch.
+fl = []
+NUDGE = ('sendBroadcast(newIntent("com.nowhere.relay.action.STATE_RETRY")'
+         '.setClassName("com.nowhere.relay","com.nowhere.relay.push.StartReceiver"));')
+if nb.count('com.nowhere.relay.action.STATE_RETRY') != 1: fl.append('STATE_RETRY is named %d times, want 1' % nb.count('com.nowhere.relay.action.STATE_RETRY'))
+if hrow is None or NUDGE not in hrow: fl.append('relayHereRow does not send the explicit STATE_RETRY to com.nowhere.relay\'s StartReceiver')
+else:
+    i = hrow.find(NUDGE)
+    g = guards(hrow, i)
+    if not g or g[0] != '"OK".equals(reply)': fl.append('the nudge is under if (%s), want "OK".equals(reply)' % (g[0] if g else None))
+    tr = [m.start() for m in re.finditer(r'try\{', hrow)]
+    inside = False
+    for k in tr:
+        e = match(hrow, k + 3, '{', '}')
+        if k < i < e and hrow[e + 1:e + 7] == 'catch(': inside = True
+    if not inside: fl.append('the nudge is not inside a try / catch')
+    hs = threads(hrow)
+    if not any(o < i < e for o, e in hs): fl.append('the nudge is not on relayHereRow\'s worker thread')
+    if hrow.count('sendBroadcast(') != 1: fl.append('relayHereRow broadcasts %d times, want 1' % hrow.count('sendBroadcast('))
+pin('here-nudge', fl)
+
+# here-log: no log line of the new code concatenates a reply, a frame, a registration, a label or the profile: outside
+# its string literals, a log line of relayHereRow names only off, t and nudged.
+fl = []
+def lits_out(s):
+    out = []; i = 0
+    while i < len(s):
+        if s[i] in '"\'':
+            i = lit_end(s, i); out.append(' ')
+        else: out.append(s[i]); i += 1
+    return ''.join(out)
+for name, b, ok_ids in (('relayHereRow', hrow, {'off', 't', 'nudged'}), ('rereadRelayHere', reread, set())):
+    for m in re.finditer(r'Log\.\w\((.*?)\);', b or ''):
+        ids = set(re.findall(r'[A-Za-z_]\w*', lits_out(m.group(1))))
+        if not ids <= ok_ids: fl.append('%s logs %s' % (name, ', '.join(sorted(ids - ok_ids))))
+if hrow is None: fl.append('relayHereRow not found')
+elif not re.search(r'Log\.\w\(', hrow): fl.append('relayHereRow logs nothing: its one line says what the switch sent')
+if opener is not None:
+    for m in re.finditer(r'Log\.\w\((.*?)\);', opener):
+        if re.search(r'\bhere\b|reply|first', lits_out(m.group(1))): fl.append('openRelayCalls logs %s' % m.group(1))
+pin('here-log', fl)
 
 # ---- NWP-20261128-67: the hand-off (call relay R4a) in NowhereInCallService and RelayRing ----
 def body_at(nb, sig):
@@ -492,14 +686,20 @@ hr = norm(strip(open(sys.argv[4], encoding='utf-8').read()))
 ca = strip(open(sys.argv[5], encoding='utf-8').read())
 onrecv = body_at(hr, 'publicvoidonReceive(Contextctx,Intentintent){')
 refusal = body_at(hr, 'staticStringrefusal(Stringaction){')
-answer = body_at(hr, 'privatestaticStringanswer(Contextapp,Stringaction,Stringring,Stringendpoint){')
+# NWP-20261227-15 changed this check: before it answer had no call argument (NWP-20261227-11 added blob and prior).
+answer = body_at(hr, 'privatestaticStringanswer(Contextapp,Stringaction,Stringring,Stringendpoint,Stringblob,Stringprior,Stringcall){')
 hstate = body_at(hr, 'privatestaticStringstate(){')
 hopen = body_at(hr, 'privatestaticStringopen(Stringring){')
+hpush = body_at(hr, 'privatestaticStringpush(Stringblob,Stringprior){')  # NWP-20261227-11
 hstore = body_at(hr, 'privatestaticStringstore(Contextapp,Stringendpoint){')
 hrepl = body_at(hr, 'privatestaticvoidrepairLater(finalStringendpoint,finalbooleanrotated){')
 hrep = body_at(hr, 'privatestaticvoidrepair(Stringendpoint){')
 # NWP-20261224-11: phone A's re-pair at sign-in, package-visible for CredentialService.
 hsign = body_at(hr, 'staticvoidrepairAtSignIn(Contextctx){')
+# NWP-20261227-15: phone B's answer, outcome and hang-up for the relay app (call relay R5b).
+haccept = body_at(hr, 'privatestaticStringaccept(Stringcall){')
+houtcome = body_at(hr, 'privatestaticStringoutcome(Stringcall){')
+hhangup = body_at(hr, 'privatestaticStringhangup(Stringcall){')
 
 def calls(text, name):
     """Calls of name( in normalised text ("return" may run into it), its declaration (a type word before it) not counted."""
@@ -543,15 +743,21 @@ else:
     if a < 0: fl.append('onReceive does not goAsync()')
     if not 0 <= u < g < a: fl.append('the unknown-action and user-0 returns are not both before goAsync (%d, %d, %d)' % (u, g, a))
     head = onrecv[:a] if a >= 0 else onrecv
-    for t in ('DaemonSocket.', 'getSharedPreferences(', 'answer(', 'state(', 'open(', 'store('):
+    # NWP-20261227-15 changed this check: before it the forbidden calls had no accept, outcome or hangup.
+    for t in ('DaemonSocket.', 'getSharedPreferences(', 'answer(', 'state(', 'open(', 'store(', 'push(', 'accept(', 'outcome(', 'hangup('):
         if t in head: fl.append('%s is reachable before goAsync, in the user-0 arm\'s reach' % t)
-if refusal != 'if(ACTION_STATE.equals(action))return"unknown";if(ACTION_OPEN.equals(action))return"";if(ACTION_ENDPOINT.equals(action))return"bad";returnnull;':
-    fl.append('refusal is not unknown / "" / bad, else null: %s' % refusal)
+# NWP-20261227-15 changed this check: before it refusal covered four actions.
+if refusal != ('if(ACTION_STATE.equals(action))return"unknown";if(ACTION_OPEN.equals(action))return"";'
+               'if(ACTION_ENDPOINT.equals(action))return"bad";if(ACTION_RELAY_PUSH.equals(action))return"bad";'
+               'if(ACTION_ACCEPT.equals(action))return"none";if(ACTION_OUTCOME.equals(action))return"unknown";'
+               'if(ACTION_HANGUP.equals(action))return"none";returnnull;'):
+    fl.append('refusal is not unknown / "" / bad / bad / none / unknown / none, else null: %s' % refusal)
 pin('handoff-gate', fl)
 
 # handoff-thread
 fl = []
-WITHIN = ('finalPendingResultpr=goAsync();booleanstarted=RelayCalls.within(()->{try{returnanswer(app,action,ring,endpoint);}'
+# NWP-20261227-15 changed this check: before it WITHIN passed no call to answer.
+WITHIN = ('finalPendingResultpr=goAsync();booleanstarted=RelayCalls.within(()->{try{returnanswer(app,action,ring,endpoint,blob,prior,call);}'
           'catch(Throwablet){Log.w(TAG,"relay hand-off: failed "+t.getClass().getName());returnrefused;}},refused,DEADLINE_MS,'
           'out->{pr.setResultData(out);pr.finish();});')
 if onrecv is not None:
@@ -569,13 +775,28 @@ m = re.search(r'staticfinalintDEADLINE_MS=(\d+);', hr)
 if not m or not 0 < int(m.group(1)) <= 8000: fl.append('DEADLINE_MS is not between 1 and 8000: the whole hand-off must end inside the 10 s foreground broadcast')
 if answer is None: fl.append('answer() not found')
 else:
-    for n in ('state', 'open', 'store'):
+    # NWP-20261227-15 changed this check: before it answer called state, open, store and push only.
+    for n in ('state', 'open', 'store', 'push', 'accept', 'outcome', 'hangup'):  # push: NWP-20261227-11
         if calls(hr, n) != 1 or calls(answer, n) != 1: fl.append('%s() is not called once, from answer() only' % n)
+    # Every action is named in answer(), the endpoint's included; an unknown action sends and writes nothing.
+    ARMS = ('if(ACTION_STATE.equals(action)){Log.i(TAG,"relay hand-off: state (NWP-20261220-18)");returnstate();}'
+            'if(ACTION_OPEN.equals(action)){Log.i(TAG,"relay hand-off: open (NWP-20261220-18)");returnopen(ring);}'
+            'if(ACTION_RELAY_PUSH.equals(action)){Log.i(TAG,"relay hand-off: push (NWP-20261227-11)");returnpush(blob,prior);}'
+            'if(ACTION_ENDPOINT.equals(action)){Log.i(TAG,"relay hand-off: endpoint (NWP-20261220-18)");returnstore(app,endpoint);}'
+            'if(ACTION_ACCEPT.equals(action)){Log.i(TAG,"relay hand-off: accept (NWP-20261227-15)");returnaccept(call);}'
+            'if(ACTION_OUTCOME.equals(action)){Log.i(TAG,"relay hand-off: outcome (NWP-20261227-15)");returnoutcome(call);}'
+            'if(ACTION_HANGUP.equals(action)){Log.i(TAG,"relay hand-off: hangup (NWP-20261227-15)");returnhangup(call);}'
+            'return"";')
+    if answer != ARMS:
+        fl.append('answer() does not name each of the seven actions and answer "" for any other: %s' % answer)
 # NWP-20261224-11 changed this check: before it the round trips were four (state, open, two in repair).
-if hr.count('DaemonSocket.') != 6 or (hstate or '').count('DaemonSocket.') != 1 or (hopen or '').count('DaemonSocket.') != 1 \
+# NWP-20261227-11 changed it again: push() is the seventh. NWP-20261227-15: accept(), outcome() and hangup() make ten.
+if hr.count('DaemonSocket.') != 10 or (hstate or '').count('DaemonSocket.') != 1 or (hopen or '').count('DaemonSocket.') != 1 \
         or (hrep or '').count('DaemonSocket.') != 2 or (hrepl or '').count('DaemonSocket.') != 1 \
-        or (hsign or '').count('DaemonSocket.') != 1:
-    fl.append('the daemon round trips are not exactly one in state(), one in open(), two in repair(), one in repairLater() and one in repairAtSignIn() (NWP-20261224-11)')
+        or (hsign or '').count('DaemonSocket.') != 1 or (hpush or '').count('DaemonSocket.') != 1 \
+        or (haccept or '').count('DaemonSocket.') != 1 or (houtcome or '').count('DaemonSocket.') != 1 \
+        or (hhangup or '').count('DaemonSocket.') != 1:
+    fl.append('the daemon round trips are not exactly one in state(), one in open(), one in push(), two in repair(), one in repairLater(), one in repairAtSignIn() and one each in accept(), outcome() and hangup() (NWP-20261227-11, NWP-20261227-15)')
 if hr.count('getSharedPreferences(') != 2 or (hstore or '').count('getSharedPreferences(') != 1:
     fl.append('the preference write is not in store() alone (and the read in storedEndpoint)')
 pin('handoff-thread', fl)
@@ -586,12 +807,19 @@ for t in ('staticfinalStringACTION_STATE="com.nowhere.chooser.action.RELAY_STATE
           'staticfinalStringACTION_OPEN="com.nowhere.chooser.action.RELAY_OPEN";',
           'staticfinalStringACTION_ENDPOINT="com.nowhere.chooser.action.RELAY_ENDPOINT";',
           'staticfinalStringEXTRA_RING="ring";', 'staticfinalStringEXTRA_ENDPOINT="endpoint";',
-          'finalStringring=intent.getStringExtra(EXTRA_RING);', 'finalStringendpoint=intent.getStringExtra(EXTRA_ENDPOINT);'):
+          'finalStringring=intent.getStringExtra(EXTRA_RING);', 'finalStringendpoint=intent.getStringExtra(EXTRA_ENDPOINT);',
+          # NWP-20261227-11: RELAY_PUSH and its two extras
+          'staticfinalStringACTION_RELAY_PUSH="com.nowhere.chooser.action.RELAY_PUSH";',
+          'staticfinalStringEXTRA_PUSH="push";', 'staticfinalStringEXTRA_PRIOR="prior";',
+          'finalStringblob=intent.getStringExtra(EXTRA_PUSH);', 'finalStringprior=intent.getStringExtra(EXTRA_PRIOR);'):
     if t not in hr: fl.append('RelayHandoffReceiver lacks %s' % t)
 m = re.search(r'staticfinalintREAD_CAP_MS=(\d+);', hr)
 if not m or int(m.group(1)) > 8000: fl.append('READ_CAP_MS is not at most 8000')
-if hstate != 'List<String>reply=DaemonSocket.roundTripLines("RELAY-STATUS\\n",Math.min(READ_CAP_MS,DaemonReadCap.forRequest("RELAY-STATUS\\n")));returnRelayCalls.stateWord(reply.isEmpty()?"":reply.get(0));':
-    fl.append('state() is not RelayCalls.stateWord of roundTripLines("RELAY-STATUS\\n", <the cap>)\'s first line: %s' % hstate)
+# NWP-20261227-11 changed this check: before it state() was RelayCalls.stateWord of RELAY-STATUS's first line.
+HERE = ('returnRelayCalls.hereWord(RelayCalls.untilNotBusy(()->DaemonSocket.roundTrip("RELAY-HERE\\n",'
+        'Math.min(READ_CAP_MS,DaemonReadCap.forRequest("RELAY-HERE\\n"))),BUSY_ATTEMPTS,RelayHandoffReceiver::pause,BUSY_GAP_MS));')
+if hstate != HERE:
+    fl.append('state() is not RelayCalls.hereWord of the one-line RELAY-HERE, asked again while BUSY: %s' % hstate)
 if hopen != 'Stringframe=RelayCalls.openFrame(ring);if(frame==null)return"";returnDaemonSocket.roundTrip(frame,Math.min(READ_CAP_MS,DaemonReadCap.forRequest(frame)));':
     fl.append('open() does not send RelayCalls.openFrame(ring) only, and nothing for null: %s' % hopen)
 if hr.count('"RELAY-OPEN') != 0: fl.append('a RELAY-OPEN literal in RelayHandoffReceiver: the frame is openFrame\'s')
@@ -600,6 +828,48 @@ if hstore is None or not hstore.startswith('if(!RelayCalls.endpointOk(endpoint))
         or 'if(endpoint.isEmpty())e.remove(KEY_ENDPOINT);elsee.putString(KEY_ENDPOINT,endpoint);' not in hstore:
     fl.append('store() does not refuse a bad endpoint first, clear on "", and answer ok only on commit(): %s' % hstore)
 pin('handoff-rules', fl)
+
+# handoff-push (NWP-20261227-11): RELAY-HERE and RELAY-PUSH are sent only on the receiver's worker (state() and push(),
+# each called once, from answer() only, which runs only inside RelayCalls.within: PIN handoff-thread). RELAY-PUSH's frame
+# is RelayCalls.pushFrame's, refused with "bad" before any socket, and its answer RelayCalls.pushReply's of the reply.
+PUSH = ('finalStringframe=RelayCalls.pushFrame(blob,prior);if(frame==null)return"bad";'
+        'returnRelayCalls.pushReply(RelayCalls.untilNotBusy(()->DaemonSocket.roundTrip(frame,'
+        'Math.min(READ_CAP_MS,DaemonReadCap.forRequest(frame))),BUSY_ATTEMPTS,RelayHandoffReceiver::pause,BUSY_GAP_MS));')
+fl = []
+if hpush != PUSH: fl.append('push() is not RelayCalls.pushReply of RelayCalls.pushFrame(blob, prior), "bad" with no socket: %s' % hpush)
+if hr.count('"RELAY-HERE\\n"') != 2 or (hstate or '').count('"RELAY-HERE\\n"') != 2:
+    fl.append('RELAY-HERE is sent outside state()')
+if '"RELAY-PUSH' in hr or hr.count('RelayCalls.pushFrame(') != 1 or hr.count('RelayCalls.pushReply(') != 1:
+    fl.append('a RELAY-PUSH frame or read in RelayHandoffReceiver that is not push()\'s')
+if (answer or '').count('if(ACTION_RELAY_PUSH.equals(action)){Log.i(TAG,"relay hand-off: push (NWP-20261227-11)");returnpush(blob,prior);}') != 1:
+    fl.append('answer() does not hand RELAY_PUSH to push(blob, prior)')
+if hr.count('"RELAY-STATUS\\n"') != 1: fl.append('RELAY-STATUS is sent outside repair(): RELAY_STATE answers from RELAY-HERE')
+pin('handoff-push', fl)
+
+# handoff-r5b (NWP-20261227-15): RELAY_ACCEPT, RELAY_OUTCOME and RELAY_HANGUP read the "call" extra; each helper sends
+# only its RelayCalls frame, answers its refusal word for an id isId refuses, caps the read at READ_CAP_MS and reads
+# the reply only through its RelayCalls word map. They are reached only through answer() (PIN handoff-thread), so they
+# run on RelayCalls.within's worker, never the main thread.
+# NWP-20261227-15 changed this check: before it the receiver read only ring and endpoint extras.
+fl = []
+for t in ('staticfinalStringACTION_ACCEPT="com.nowhere.chooser.action.RELAY_ACCEPT";',
+          'staticfinalStringACTION_OUTCOME="com.nowhere.chooser.action.RELAY_OUTCOME";',
+          'staticfinalStringACTION_HANGUP="com.nowhere.chooser.action.RELAY_HANGUP";',
+          'staticfinalStringEXTRA_CALL="call";', 'finalStringcall=intent.getStringExtra(EXTRA_CALL);'):
+    if t not in hr: fl.append('RelayHandoffReceiver lacks %s' % t)
+CAP = 'DaemonSocket.roundTrip(frame,Math.min(READ_CAP_MS,DaemonReadCap.forRequest(frame)))'
+for nm, b, fr, no, word in (('accept', haccept, 'acceptFrame', 'none', 'acceptWord'),
+                            ('outcome', houtcome, 'outcomeFrame', 'unknown', 'outcomeWord'),
+                            ('hangup', hhangup, 'hangupFrame', 'none', 'hangupWord')):
+    want = 'Stringframe=RelayCalls.%s(call);if(frame==null)return"%s";returnRelayCalls.%s(%s);' % (fr, no, word, CAP)
+    if b != want: fl.append('%s() is not %s: %s' % (nm, want, b))
+    if hr.count('RelayCalls.%s(' % fr) != 1: fl.append('RelayCalls.%s is called %d time(s), want 1' % (fr, hr.count('RelayCalls.%s(' % fr)))
+for lit in ('"RELAY-ACCEPT', '"RELAY-OUTCOME', '"RELAY-HANGUP'):
+    if lit in hr: fl.append('a %s literal in RelayHandoffReceiver: the frame is RelayCalls\' ' % lit)
+i = onrecv.find('finalStringcall=intent.getStringExtra(EXTRA_CALL);') if onrecv else -1
+a = onrecv.find('finalPendingResultpr=goAsync();') if onrecv else -1
+if not 0 <= i < a: fl.append('the call extra is not read before goAsync (%d, %d)' % (i, a))
+pin('handoff-r5b', fl)
 
 # handoff-rotate (NWP-20261221-05): the stored endpoint is read before the write, and rotated(old, endpoint) is asked
 # only after e.commit() returned true; it reaches repairLater, started from store() only. NWP-20261224-11 changed the
@@ -968,6 +1238,13 @@ mut "M7c no probe when the answer is not cached" pa "PIN calls-row" \
   's/if \(!RelayCalls\.shows\(relayRows\)\) probeRelayCalls\(relayGenNow\);//' || fails=$((fails+1))
 mut "M7b the Calls screen reads RELAY-STATUS once, BUSY or not" pa "PIN screen" \
   's/for \(int i = 0; i < 4; i\+\+\) \{/for (int i = 0; i < 1; i++) {/' || fails=$((fails+1))
+# NWP-20261227-05: a BUSY RELAY-STATUS read as an answer again.
+mut "R1 probeRelayCalls back to one roundTripLines" pa "PIN busy-reads" \
+  's/(private void probeRelayCalls\(.*?)RelayCalls\.untilNotBusy\(\(\) -> \{.*?\}, 2000\);/${1}last.set(DaemonSocket.roundTripLines("RELAY-STATUS\\n", DaemonReadCap.LONG_MS));/s' || fails=$((fails+1))
+mut "R2 rereadRelayHere back to one roundTripLines" pa "PIN busy-reads" \
+  's/(private void rereadRelayHere\(.*?)RelayCalls\.untilNotBusy\(\(\) -> \{.*?\}, 2000\);/${1}last.set(DaemonSocket.roundTripLines("RELAY-STATUS\\n", DaemonReadCap.LONG_MS));/s' || fails=$((fails+1))
+mut "R3 sessionSimRow asks once" pa "PIN busy-reads" \
+  's/(private void sessionSimRow\(.*?\}, )4(, ms -> \{)/${1}1$2/s' || fails=$((fails+1))
 mut "M8 RELAY-PAIR sent on the UI thread" pa "PIN background" \
   's/new Thread\(\(\) -> \{(\n\s*final RelayCalls\.Toggle t = )(.*?)\}, "relay-toggle"\)\.start\(\);/((Runnable) () -> {$1$2}).run();/s' || fails=$((fails+1))
 # M9 (NWP-20261220-18 changed it: it was "a non-empty endpoint" against the empty-endpoint pin)
@@ -1007,8 +1284,9 @@ mut "M24 the ring sent on Telecom's thread" rr "PIN thread" \
 # NWP-20261220-18: the relay app's hand-off through the session chooser (call relay R4b).
 mut "M25 the sealed ring size check 571" rc "CASE R15-572" \
   's/RING_SEALED_SIZE = 32 \+ 12 \+ 512 \+ 16;/RING_SEALED_SIZE = 32 + 12 + 512 + 15;/' || fails=$((fails+1))
-mut "M26 stateWord treats BUSY as on" rc "CASE R16-BUSY" \
-  's/if \("OK"\.equals\(first\)\) return "on";/if ("OK".equals(first) || "BUSY".equals(first)) return "on";/' || fails=$((fails+1))
+# M26: NWP-20261227-11 re-aimed it from stateWord (gone) to hereWord: an answer the chooser did not get read as "off".
+mut "M26 hereWord reads an unknown answer as off" rc "CASE H1-unknown-0" \
+  's/("ERR-OFF"\.equals\(first\)\))\n(\s*)return "off";\n(\s*)return "unknown";/$1\n$2return "off";\n$3return "off";/' || fails=$((fails+1))
 mut "M27 the RELAY permission at protectionLevel normal" mf "PIN handoff-manifest" \
   's/(android:name="com\.nowhere\.chooser\.permission\.RELAY"\n\s*android:protectionLevel=)"signature"/$1"normal"/' || fails=$((fails+1))
 mut "M28 the round trip on the main thread" rc "CASE R18-caller-returns" \
@@ -1073,6 +1351,49 @@ mut "M70 a second thread for RELAY-ENDPOINT" hr "PIN handoff-keep" \
   's/String kept = (RelayCalls\.untilNotBusy\(.*?BUSY_GAP_MS\));/final String[] k = new String[1];\n                        new Thread(() -> { k[0] = $1; }).start();\n                        String kept = k[0];/s' || fails=$((fails+1))
 mut "M71 RELAY-STATUS sent bare" hr "PIN repair-busy" \
   's/RelayCalls\.untilNotBusy\(\(\) -> \{\n\s*List<String> got = (DaemonSocket\.roundTripLines\("RELAY-STATUS\\n", DaemonReadCap\.LONG_MS\));.*?BUSY_GAP_MS\);/status.set($1);/s' || fails=$((fails+1))
+# NWP-20261227-11: RELAY_STATE from RELAY-HERE, and RELAY_PUSH.
+mut "M72 hereWord reads the SIM's own phone as on" rc "CASE H1-off-OK_own" \
+  's/if \("OK own"\.equals\(first\) \|\| /if ("OK own".equals(first)) return "on -";\n        if (/' || fails=$((fails+1))
+mut "M73 pushReply's answer is the request's blob" hr "PIN handoff-push" \
+  's/return (RelayCalls\.pushReply\(RelayCalls\.untilNotBusy\(.*?BUSY_GAP_MS\)\));/String kept = $1;\n        return "bad".equals(kept) || "own".equals(kept) ? kept : java.util.Base64.getEncoder().encodeToString(blob.getBytes());/s' || fails=$((fails+1))
+mut "M74 pushReply takes a reply that is not one registration" rc "CASE H3-bad-14" \
+  's/return blobOf\(b64\) != null \? b64 : "bad";\n(\s*\}\n\n\s*\/\*\* Calls call)/return b64.isEmpty() ? "bad" : b64;\n$1/' || fails=$((fails+1))
+mut "M75 RELAY_STATE still reads RELAY-STATUS" hr "PIN handoff-rules" \
+  's/DaemonSocket\.roundTrip\("RELAY-HERE\\n", Math\.min\(READ_CAP_MS, DaemonReadCap\.forRequest\("RELAY-HERE\\n"\)\)\)/DaemonSocket.roundTrip("RELAY-STATUS\\n", Math.min(READ_CAP_MS, DaemonReadCap.forRequest("RELAY-STATUS\\n")))/' || fails=$((fails+1))
+mut "M76 RELAY-PUSH sent on the main thread, before goAsync" hr "PIN handoff-thread" \
+  's/(\n(\s*)final PendingResult pr = goAsync\(\);)/\n$2if (ACTION_RELAY_PUSH.equals(action)) { setResultData(push(blob, prior)); return; }$1/' || fails=$((fails+1))
+mut "M77 pushFrame takes any prior" rc "CASE H2-no-frame-15" \
+  's/prior == null \|\| !\("-"\.equals\(prior\) \|\| pushTokenOk\(prior\)\)/prior == null/' || fails=$((fails+1))
+# NWP-20261227-15: phone B's answer, outcome and hang-up (call relay R5b).
+mut "M78 acceptFrame takes an uppercase id" rc "CASE F1-no-frame-1" \
+  's/return isId\(call\) \? "RELAY-ACCEPT\\n"/return isId(call == null ? null : call.toLowerCase()) ? "RELAY-ACCEPT\\n"/' || fails=$((fails+1))
+mut "M79 outcomeWord reads an unknown reply as a class" rc "CASE F2-outcome-unknown-8" \
+  's/for \(String k : B_CLASSES\) \{/if (!c.isEmpty()) return c;\n        for (String k : B_CLASSES) {/' || fails=$((fails+1))
+mut "M80 RELAY_ACCEPT refused as an unknown action" hr "PIN handoff-gate" \
+  's/\n\s*if \(ACTION_ACCEPT\.equals\(action\)\) return "none";//' || fails=$((fails+1))
+mut "M81 RELAY-ACCEPT sent on the main thread, before goAsync" hr "PIN handoff-gate" \
+  's/(final PendingResult pr = goAsync\(\);)/if (ACTION_ACCEPT.equals(action)) { setResultData(accept(call)); return; }\n        $1/' || fails=$((fails+1))
+mut "M82 the endpoint store reached by an unknown action" hr "PIN handoff-thread" \
+  's/\n\s*return "";\n(\s*\}\n\n\s*\/\*\* NWP-20261227-11: RELAY-HERE \(one line\))/\n        return store(app, endpoint);\n$1/' || fails=$((fails+1))
+mut "M83 hangupWord takes ERR-NOSESSION as hung up" rc "CASE F2-hangup-11" \
+  's/"OK UNCHANGED"\.equals\(reply\) \? "ok" : "none"/"OK UNCHANGED".equals(reply) || "ERR-NOSESSION".equals(reply) ? "ok" : "none"/' || fails=$((fails+1))
+# NWP-20261228-11: Profile > Calls' "Don't ring here" switch.
+mut "M84 hereSetFrame's on and off swapped" rc "CASE H5-frame-dont-ring" \
+  's/\(dontRing \? "off" : "on"\)/(dontRing ? "on" : "off")/' || fails=$((fails+1))
+mut "M85 OK own shows the switch" rc "CASE H4-none-0" \
+  's/(if \("OK off"\.equals\(first\)\) return Boolean\.TRUE;)/$1\n        if ("OK own".equals(first)) return Boolean.FALSE;/' || fails=$((fails+1))
+mut "M86 OK on - read as do not ring" rc "CASE H4-on-none" \
+  's/if \("OK off"\.equals\(first\)\) return Boolean\.TRUE;/if ("OK off".equals(first) || "OK on -".equals(first)) return Boolean.TRUE;/' || fails=$((fails+1))
+mut "M87 the switch set after its listener" pa "PIN here-screen" \
+  's/(private LinearLayout relayHereRow\(.*?)\n\s*sw\.setChecked\(dontRing\);[^\n]*(.*?\n\s*sw\.setOnCheckedChangeListener\(l\[0\]\);)/$1$2\n        sw.setChecked(dontRing);/s' || fails=$((fails+1))
+mut "M88 RELAY-HERE read on the UI thread" pa "PIN here-background" \
+  's/(\n\s*final Boolean here = RelayCalls\.hereSwitch\(RelayCalls\.untilNotBusy\(.*?\}, 2000\)\);)(\n\s*runOnUiThread\(\(\) -> \{)/$2$1/s' || fails=$((fails+1))
+mut "M89 the nudge sent on OK UNCHANGED" pa "PIN here-nudge" \
+  's/if \("OK"\.equals\(reply\)\) \{/if (t == RelayCalls.Toggle.DONE) {/' || fails=$((fails+1))
+mut "M90 the nudge made implicit" pa "PIN here-nudge" \
+  's/\n\s*\.setClassName\("com\.nowhere\.relay", "com\.nowhere\.relay\.push\.StartReceiver"\)\);/.setPackage("com.nowhere.relay"));/' || fails=$((fails+1))
+mut "C6 a comment-only edit in relayHereRow (control)" pa - \
+  's/(l\[0\] = \(b, off\) -> \{\n)/$1            \/\/ a comment that changes nothing; sendBroadcast(new Intent("x")); Log.i("x", reply); "RELAY-HERE\\n";\n/' || fails=$((fails+1))
 mut "C5 a comment-only edit in CredentialService (control)" cs - \
   's/(\n(\s*)RelayHandoffReceiver\.repairAtSignIn\(this\);)/\n$2\/\/ a comment that changes nothing; RelayHandoffReceiver.repairAtSignIn(this);$1/' || fails=$((fails+1))
 # NWP-20261223-04: phone A's carrier leg (call relay R5a).

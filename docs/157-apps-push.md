@@ -109,6 +109,23 @@ service holding the `/push/stream` SSE while the session is live; on a streamed 
 app's own roamed data). Bundle the FOSS **UnifiedPush connector** into our default apps so a
 bundled Fediverse/Matrix client can exercise it.
 
+**One registration for every phone of a profile (the call relay only, `NWP-20261227-12`).** The
+2026-12-07 decision in `docs/product-decisions.md` (*"the call relay rings one address per profile ..."*,
+`NWP-20261207-23`) gives the profile one ring address. App data is per phone, so each phone's
+`registrations.json` is its own. The relay app therefore carries the gateway registration itself as
+one blob, `nr1|<gateway token>|<stream secret>|<endpoint>` (each token 1-64 characters of
+`[A-Za-z0-9_-]`, the endpoint as `PushLink.endpointShapeOk`, at most 1200 bytes). A `REGISTER` with
+`com.nowhere.push.extra.EXPORT` mints a registration and returns its blob in `NEW_ENDPOINT` as
+`com.nowhere.push.extra.SHARED`. A `REGISTER` with `com.nowhere.push.extra.SHARED` adopts that blob
+and makes no `/push/register` call. `DistributorReceiver` honours the two extras only when the
+`PendingIntent`'s own creator is `com.nowhere.relay`, never through the `application` string any app
+can set. Both extras together, or a malformed blob, are refused with `REGISTRATION_FAILED`. The
+registration is kept with `"shared":true`. Its `UNREGISTER` drops it on this phone only and never calls
+`/push/unregister`, because another phone may still stream on it. A `gone:` re-mint keeps it shared and
+hands the relay app the new blob, so the app can compare-and-swap it in the vault. The blob is a stream
+credential: it is never logged and never put in a URL. The gateway fans one endpoint out to at most
+four live streams (nowhere-cloud `pushMaxStreamsPerEP`). The two-phone run on hardware is still to come.
+
 ### Phasing (B)
 - **P0** — this doc (protocol locked). ✅
 - **P1-B** — gateway relay (`/push/register|{token}|stream|unregister`) with an in-memory queue

@@ -24,6 +24,11 @@ import java.util.TreeSet;
  * {@link #OTHER_DEVICE}. A reply without its END line is incomplete and reads as no entries. One bad line is dropped;
  * the others stay.
  *
+ * RECORD KINDS (NWP-20261227-04, §9.5 "Record kinds in the notice"): a unit is a package name, or "#contact:<n>" or
+ * "#event:<n>" for n per-record edits of that kind that were not kept (n 1-99999, no sign, no leading zero). Its words
+ * name the kind and the count, never a record and never an app label. A '#' never starts a package name, so a chooser
+ * older than this drops such a line and shows the others.
+ *
  * Every word a user sees is here. They are drafts for the release check (decision 2026-11-20). "device", never
  * "phone": the other device can be any Nowhere device.
  */
@@ -40,10 +45,15 @@ final class DiscardNoticeCopy {
     static final String OTHER_DEVICES = "your other devices";
     /** An app whose label this user cannot read. */
     static final String AN_APP = "An app";
+    /** One edit of each record kind, and its plural with "s". */
+    static final String CONTACT_EDIT = "contact edit";
+    static final String EVENT_EDIT = "calendar event edit";
 
     static final String END = "END";
     /** The longest unit and label this class accepts; the agent's are far shorter. */
     static final int MAX_FIELD = 256;
+    /** The most digits a record unit's count has: 1-99999, the agent's discardNoticeRecordMax. */
+    static final int MAX_RECORD_DIGITS = 5;
     /** The largest minute accepted: 12 digits, about 1.9 million years. */
     static final long MAX_MINUTE = 999_999_999_999L;
 
@@ -91,8 +101,9 @@ final class DiscardNoticeCopy {
         return new Entry(f[0], f[1], f[2], t);
     }
 
-    /** A package name: letters, digits, '_' and '.', not empty. */
+    /** A package name: letters, digits, '_' and '.', not empty; or a record unit ({@link #recordKind}). */
     static boolean unitOk(String u) {
+        if (recordKind(u) != null) return true;
         if (u == null || u.isEmpty() || u.length() > MAX_FIELD) return false;
         for (int i = 0; i < u.length(); i++) {
             char c = u.charAt(i);
@@ -100,6 +111,45 @@ final class DiscardNoticeCopy {
             if (!ok) return false;
         }
         return true;
+    }
+
+    /** The kind of a record unit, "contact" or "event", or null when u is not one: "#<kind>:<n>", n 1-99999 in
+     *  decimal, no sign, no leading zero, nothing after it. */
+    static String recordKind(String u) {
+        if (u == null || !u.startsWith("#")) return null;
+        int c = u.indexOf(':');
+        if (c < 0) return null;
+        String k = u.substring(1, c);
+        if (!"contact".equals(k) && !"event".equals(k)) return null;
+        String d = u.substring(c + 1);
+        if (d.isEmpty() || d.length() > MAX_RECORD_DIGITS || d.charAt(0) == '0') return null;
+        for (int i = 0; i < d.length(); i++) {
+            char ch = d.charAt(i);
+            if (ch < '0' || ch > '9') return null;
+        }
+        return k;
+    }
+
+    /** The count of a record unit, or 0 when u is not one. */
+    static int recordCount(String u) {
+        if (recordKind(u) == null) return 0;
+        return Integer.parseInt(u.substring(u.indexOf(':') + 1)); // at most five digits: no overflow
+    }
+
+    /** Whether a record unit counts one edit: the words then take the singular. */
+    private static boolean oneEdit(String unit) {
+        return recordCount(unit) == 1;
+    }
+
+    /** A record unit's edits as the words say them: "1 contact edit", "4 contact edits". */
+    private static String recordEdits(String unit) {
+        String noun = "contact".equals(recordKind(unit)) ? CONTACT_EDIT : EVENT_EDIT;
+        return oneEdit(unit) ? "1 " + noun : recordCount(unit) + " " + noun + "s";
+    }
+
+    /** The verb that agrees with recordEdits(unit). */
+    private static String recordWas(String unit) {
+        return oneEdit(unit) ? " was" : " were";
     }
 
     /** A label as the agent sends it: any text without a control character; "" is a label (not named). */
@@ -163,16 +213,39 @@ final class DiscardNoticeCopy {
     }
 
     /** The notification's text for the entries es of one read. appLabel is the one app's label (used when es names
-     *  one unit). */
+     *  one unit that is a package). One record unit says its count and kind; several units with a record unit among
+     *  them say "items", and a record unit counts as one item. The notification tells this session's own discards,
+     *  so only it says "made on this device". */
     static String notificationText(List<Entry> es, String appLabel) {
         String d = winner(es);
-        int n = units(es).size();
-        String who = n == 1 ? app(appLabel) + " was" : n + " apps were";
+        List<String> us = units(es);
+        int n = us.size();
+        boolean records = false;
+        for (String u : us) records |= recordKind(u) != null;
+        if (n == 1 && records) {
+            String u = us.get(0);
+            return recordEdits(u) + " made on this device" + recordWas(u) + " not kept. The copy from " + d + " is kept.";
+        }
+        String who = n == 1 ? app(appLabel) + " was" : n + (records ? " items were" : " apps were");
         return who + " also changed on " + d + ", so the changes made on this device were discarded. The copy from "
                 + d + " is kept.";
     }
 
-    /** The sign-in card's sentence for one entry. time is the formatted minute. */
+    /** The sign-in card's sentence for one entry of the stored notice. A record unit says its count and kind and the
+     *  device that lost the edits (the notice can hold a third device's loss), never an app label; a package goes to
+     *  the app sentence below. */
+    static String cardLine(String unit, String appLabel, String won, String lost, String time) {
+        if (recordKind(unit) == null) return cardLine(appLabel, won, lost, time);
+        boolean noWon = won == null || won.isEmpty(), noLost = lost == null || lost.isEmpty();
+        if (noWon && noLost) {
+            return recordEdits(unit) + recordWas(unit) + " changed on two of your devices at once. One copy was kept and"
+                    + " the other's changes were discarded (" + time + ").";
+        }
+        return recordEdits(unit) + " made on " + device(lost) + recordWas(unit) + " not kept. The copy from "
+                + device(won) + " is kept (" + time + ").";
+    }
+
+    /** The sign-in card's sentence for one app entry. time is the formatted minute. */
     static String cardLine(String appLabel, String won, String lost, String time) {
         boolean noWon = won == null || won.isEmpty(), noLost = lost == null || lost.isEmpty();
         if (noWon && noLost) {

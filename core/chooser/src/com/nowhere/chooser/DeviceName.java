@@ -8,7 +8,14 @@ package com.nowhere.chooser;
  *
  * <p>{@link #valid} mirrors validDeviceLabel in core/agent/device_label.go: 1 to 40 runes after a trim, every rune
  * printable as Go's unicode.IsPrint defines it. The agent stays the authority: a name it refuses answers ERR-ARGS and
- * its label falls back to the model. Managed units never see first run; their name arrives in signed configuration.
+ * its label falls back to the model. Managed units never see first run; their name comes from their enrolment record
+ * (docs/fleet-signed-objects.md 3.2; DeviceName.fromEnrolmentBody).
+ *
+ * <p>NWP-20261228-21: a fleet device's name is shown in owner mode, Settings > About and the profile's device list, and
+ * not on the lock screen (docs/product-decisions.md 2026-12-10, answer 11). None of the three is wired yet. The device
+ * list would take {@link #fleetLabel} through {@link #request} (SET-DEVICE-LABEL). Settings > About is device_name,
+ * which roamd's bt_default_name resets to the model each session. Owner mode has no name line. All three wait on
+ * FleetStore reading the enrolment record on a phone.
  *
  * <p>Pure java, no android imports, so a javac suite compiles it alone (core/vendor-common/bin/test-device-name-java.sh).
  */
@@ -99,6 +106,40 @@ final class DeviceName {
         if (room <= 0) return "";
         if (Character.codePointCount(source, start, end) <= room) return null;
         return source.subSequence(start, Character.offsetByCodePoints(source, start, room));
+    }
+
+    /** docs/fleet-signed-objects.md 3.2, the enrolment record's BODY: NAME_LEN at 199, NAME at 296..327. */
+    static final int ER_NAME_LEN_AT = 199;
+    static final int ER_NAME_AT = 296;
+    static final int ER_NAME_MAX = 32;
+
+    /**
+     * NWP-20261228-21: the device name in an enrolment record's BODY (docs/fleet-signed-objects.md 3.2; answer 11 of
+     * docs/product-decisions.md 2026-12-10: at most 32 bytes of printable ASCII). Returns null when the body is null or
+     * shorter than 328 bytes, when NAME_LEN is 0 (no name: the model stands in) or above 32, or when a NAME byte is
+     * outside 0x20..0x7E. A longer body (appended fields) is read the same way.
+     *
+     * <p>It does NOT verify the record: no signature, framing or padding check. Its caller passes a body FleetStore has
+     * verified. It parses the NAME field itself because FleetEnrolment, the verified reader, was not on main.
+     */
+    static String fromEnrolmentBody(byte[] body) {
+        if (body == null || body.length < ER_NAME_AT + ER_NAME_MAX) return null;
+        int n = body[ER_NAME_LEN_AT] & 0xFF;
+        if (n == 0 || n > ER_NAME_MAX) return null;
+        for (int i = ER_NAME_AT; i < ER_NAME_AT + n; i++) {
+            int b = body[i] & 0xFF;
+            if (b < 0x20 || b > 0x7E) return null;
+        }
+        return new String(body, ER_NAME_AT, n, java.nio.charset.StandardCharsets.US_ASCII);
+    }
+
+    /**
+     * NWP-20261228-21: the label of a fleet device: the enrolment record's name, else the model (docs/product-decisions.md
+     * 2026-12-07: "the name holds until re-enrolment, and the model name stands in when none is given"). On an enrolled
+     * phone this is the whole rule; the owner's device-label file plays no part.
+     */
+    static String fleetLabel(String erName, String model) {
+        return valid(erName) ? trim(erName) : seed(model);
     }
 
     /** The gate-only verb's request. The trailing newline ends the label: the agent reads it with ReadString('\n'). */

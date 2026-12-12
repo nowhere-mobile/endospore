@@ -14,6 +14,10 @@ import java.util.List;
  *   LOST    an empty lost label renders as "your other device"
  *   NAMES   several winners, both labels empty, the app-label fallback
  *   DEDUP   the cursor and the told keys: a repeat read, two units in one minute, a restart
+ *   RECORD  a record unit (NWP-20261227-04): #contact:<n> / #event:<n>, n 1-99999, no sign, no leading zero; a mixed
+ *           reply keeps both lines, a line of an unknown kind drops alone
+ *   RCARD   a record unit's sign-in card: count and kind, the losing and the winning device, never an app label
+ *   RNOTE   a record unit's notification: its own count and kind alone, "items" beside other units
  */
 public final class DiscardNoticeCases {
     private static int fails;
@@ -100,7 +104,11 @@ public final class DiscardNoticeCases {
                 DiscardNoticeCopy.notificationText(r2(e("a.one", "", "", 10), e("a.two", "X", "", 10)), null),
                 DiscardNoticeCopy.cardLine(null, "", "", "T"),
                 DiscardNoticeCopy.cardLine(null, "", "X", "T"),
-                DiscardNoticeCopy.cardLine(null, "X", "", "T")));
+                DiscardNoticeCopy.cardLine(null, "X", "", "T"),
+                DiscardNoticeCopy.cardLine("#contact:1", null, "", "", "T"),
+                DiscardNoticeCopy.cardLine("#event:4", null, "X", "", "T"),
+                DiscardNoticeCopy.notificationText(r2(e("#contact:2", "", "", 10)), null),
+                DiscardNoticeCopy.notificationText(r2(e("#event:1", "", "", 10), e("a.one", "", "", 10)), null)));
         boolean phone = false;
         for (String s : all) phone |= s.toLowerCase(java.util.Locale.ROOT).contains("phone");
         check("WORDS", !phone, "no word says \"phone\": the words say \"device\"");
@@ -164,6 +172,95 @@ public final class DiscardNoticeCases {
         check("DEDUP", !q.serialize().contains("lynx"), "the file holds no label");
         List<DiscardNoticeCopy.Entry> twice = r2(e("a.one", "", "", 200), e("a.one", "", "", 200));
         check("DEDUP", new DiscardNoticeCopy.Progress("t").fresh(twice).size() == 1, "one key twice in one reply is told once");
+
+        // ---- RECORD (NWP-20261227-04)
+        for (String u : new String[] {"#contact:1", "#contact:4", "#event:1", "#event:99999", "#contact:10000"}) {
+            check("RECORD", DiscardNoticeCopy.unitOk(u), "unitOk accepts " + u);
+        }
+        for (String u : new String[] {"#contact:0", "#contact:01", "#event:007", "#sms:2", "#contact:", "#contact:3x",
+                "#contact:+3", "#contact:-3", "#contact: 3", "#event:100000", "#contact", "#Contact:2", "#contact:1:2",
+                "contact:2", "#", ""}) {
+            check("RECORD", !DiscardNoticeCopy.unitOk(u) && DiscardNoticeCopy.recordKind(u) == null
+                    && DiscardNoticeCopy.recordCount(u) == 0, "unitOk, recordKind and recordCount refuse \"" + u + "\"");
+        }
+        check("RECORD", DiscardNoticeCopy.recordKind(null) == null && DiscardNoticeCopy.recordCount(null) == 0
+                && !DiscardNoticeCopy.unitOk(null), "a null unit is no record unit");
+        check("RECORD", "contact".equals(DiscardNoticeCopy.recordKind("#contact:4")) && DiscardNoticeCopy.recordCount("#contact:4") == 4,
+                "#contact:4 reads as kind contact, count 4");
+        check("RECORD", "event".equals(DiscardNoticeCopy.recordKind("#event:99999")) && DiscardNoticeCopy.recordCount("#event:99999") == 99999,
+                "#event:99999 reads as kind event, count 99999");
+        check("RECORD", DiscardNoticeCopy.recordKind("org.example.app") == null && DiscardNoticeCopy.recordCount("org.example.app") == 0
+                && DiscardNoticeCopy.unitOk("org.example.app"), "a package is no record unit and stays a unit");
+        List<DiscardNoticeCopy.Entry> mixed = DiscardNoticeCopy.parse(r("org.example.app\tDevice A\tDevice B\t10",
+                "#contact:3\tDevice A\tDevice B\t10", "END"));
+        check("RECORD", mixed.size() == 2 && mixed.get(0).unit.equals("org.example.app") && mixed.get(1).unit.equals("#contact:3"),
+                "a reply with one app and one record entry parses into two entries, two cards (kept " + mixed.size() + ")");
+        List<DiscardNoticeCopy.Entry> unknown = DiscardNoticeCopy.parse(r("#sms:2\tDevice A\t\t10",
+                "org.example.app\tDevice A\t\t10", "#contact:01\tDevice A\t\t10", "END"));
+        check("RECORD", unknown.size() == 1 && unknown.get(0).unit.equals("org.example.app"),
+                "a record line this chooser does not read drops alone; the app line stays");
+        DiscardNoticeCopy.Progress rp = new DiscardNoticeCopy.Progress("12-1700");
+        rp.told(r2(e("#contact:3", "", "", 300)));
+        rp.told(r2(e("#contact:3", "", "", 301)));
+        check("RECORD", DiscardNoticeCopy.Progress.load(rp.serialize(), "12-1700").told.contains("301\t#contact:3"),
+                "a told record key survives a restart");
+
+        // ---- RCARD (the stored notice: it can name a third device's loss, so it never says "this device")
+        String sentinel = "SENTINEL-LABEL";
+        eq("RCARD", "1 contact edit made on Device B was not kept. The copy from Device A is kept (T).",
+                DiscardNoticeCopy.cardLine("#contact:1", sentinel, "Device A", "Device B", "T"), "one contact edit, both named");
+        eq("RCARD", "4 contact edits made on Device B were not kept. The copy from Device A is kept (T).",
+                DiscardNoticeCopy.cardLine("#contact:4", sentinel, "Device A", "Device B", "T"), "four contact edits, both named");
+        eq("RCARD", "1 calendar event edit made on Device B was not kept. The copy from Device A is kept (T).",
+                DiscardNoticeCopy.cardLine("#event:1", sentinel, "Device A", "Device B", "T"), "one event edit, both named");
+        eq("RCARD", "12 calendar event edits made on Device B were not kept. The copy from Device A is kept (T).",
+                DiscardNoticeCopy.cardLine("#event:12", sentinel, "Device A", "Device B", "T"), "twelve event edits, both named");
+        eq("RCARD", "4 contact edits made on your other device were not kept. The copy from Device A is kept (T).",
+                DiscardNoticeCopy.cardLine("#contact:4", sentinel, "Device A", "", "T"), "a named winner, an unnamed loser");
+        eq("RCARD", "1 contact edit made on Device B was not kept. The copy from your other device is kept (T).",
+                DiscardNoticeCopy.cardLine("#contact:1", sentinel, "", "Device B", "T"), "an unnamed winner, a named loser");
+        eq("RCARD", "1 contact edit was changed on two of your devices at once. One copy was kept and the other's changes were discarded (T).",
+                DiscardNoticeCopy.cardLine("#contact:1", sentinel, "", "", "T"), "one contact edit, both unnamed");
+        eq("RCARD", "4 contact edits were changed on two of your devices at once. One copy was kept and the other's changes were discarded (T).",
+                DiscardNoticeCopy.cardLine("#contact:4", sentinel, "", "", "T"), "four contact edits, both unnamed");
+        eq("RCARD", "1 calendar event edit was changed on two of your devices at once. One copy was kept and the other's changes were discarded (T).",
+                DiscardNoticeCopy.cardLine("#event:1", sentinel, "", "", "T"), "one event edit, both unnamed");
+        eq("RCARD", "3 calendar event edits were changed on two of your devices at once. One copy was kept and the other's changes were discarded (T).",
+                DiscardNoticeCopy.cardLine("#event:3", sentinel, "", "", "T"), "three event edits, both unnamed");
+        eq("RCARD", "4 contact edits made on Device $1 \\ B were not kept. The copy from Device A is kept (T).",
+                DiscardNoticeCopy.cardLine("#contact:4", null, "Device A", "Device $1 \\ B", "T"), "a label is text, never a pattern");
+        boolean leak = false, thisDevice = false;
+        for (String u : new String[] {"#contact:1", "#contact:4", "#event:1", "#event:7"}) {
+            for (String[] wl : new String[][] {{"Device A", "Device B"}, {"Device A", ""}, {"", "Device B"}, {"", ""}}) {
+                String c = DiscardNoticeCopy.cardLine(u, sentinel, wl[0], wl[1], "T");
+                leak |= c.contains(sentinel) || c.contains(DiscardNoticeCopy.AN_APP);
+                thisDevice |= c.contains("this device");
+            }
+        }
+        check("RCARD", !leak, "no record card holds the app label or \"An app\"");
+        check("RCARD", !thisDevice, "no record card says \"this device\": the card names the device that lost the edits");
+        eq("RCARD", DiscardNoticeCopy.cardLine(sentinel, "Device A", "Device B", "T"),
+                DiscardNoticeCopy.cardLine("org.example.app", sentinel, "Device A", "Device B", "T"), "a package keeps the app sentence");
+
+        // ---- RNOTE (this session's own discards: "made on this device")
+        eq("RNOTE", "1 contact edit made on this device was not kept. The copy from Device A is kept.",
+                DiscardNoticeCopy.notificationText(r2(e("#contact:1", "Device A", "", 10)), sentinel), "one contact edit");
+        eq("RNOTE", "4 contact edits made on this device were not kept. The copy from your other device is kept.",
+                DiscardNoticeCopy.notificationText(r2(e("#contact:4", "", "", 10)), sentinel), "four contact edits, an unnamed winner");
+        eq("RNOTE", "1 calendar event edit made on this device was not kept. The copy from Device A is kept.",
+                DiscardNoticeCopy.notificationText(r2(e("#event:1", "Device A", "", 10)), null), "one event edit");
+        eq("RNOTE", "5 calendar event edits made on this device were not kept. The copy from Device A is kept.",
+                DiscardNoticeCopy.notificationText(r2(e("#event:5", "Device A", "", 10), e("#event:5", "Device A", "", 11)), null),
+                "five event edits, the unit read twice");
+        eq("RNOTE", "2 items were also changed on Device A, so the changes made on this device were discarded. The copy from Device A is kept.",
+                DiscardNoticeCopy.notificationText(r2(e("org.example.app", "Device A", "", 10), e("#contact:4", "Device A", "", 10)), sentinel),
+                "an app and a record entry: 2 items, the record counts as one");
+        eq("RNOTE", "2 items were also changed on your other devices, so the changes made on this device were discarded. The copy from your other devices is kept.",
+                DiscardNoticeCopy.notificationText(r2(e("#contact:1", "Device A", "", 10), e("#event:3", "", "", 10)), null),
+                "two record entries, two winners");
+        eq("RNOTE", "2 apps were also changed on Device A, so the changes made on this device were discarded. The copy from Device A is kept.",
+                DiscardNoticeCopy.notificationText(r2(e("a.one", "Device A", "", 10), e("a.two", "Device A", "", 10)), null),
+                "apps only: still apps");
 
         System.out.println(fails == 0 ? "PASS DiscardNoticeCases" : "FAIL DiscardNoticeCases: " + fails);
         System.exit(Math.min(fails, 100));

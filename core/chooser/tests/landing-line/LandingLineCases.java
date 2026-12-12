@@ -197,6 +197,31 @@ public class LandingLineCases {
         is("C6 the stamp is another serial: shown", LandingLine.show(true, 5, "11", "12"), true);
         is("C7 no serial, no stamp: not shown", LandingLine.show(true, 5, null, null), false);
         is("C7 no serial, a stamp: not shown", LandingLine.show(true, 5, "12", null), false);
+        // NWP-20261227-30: why() is null exactly where show() is true, else the code login.log carries.
+        eqn("C1 why: null", LandingLine.why(true, 1, null, "12"), null);
+        eqn("C2 why: null", LandingLine.why(true, 12, null, "12"), null);
+        eqn("C3 why: no-apps", LandingLine.why(true, 0, null, "12"), "no-apps");
+        eqn("C4 why: not-landing", LandingLine.why(false, 5, null, "12"), "not-landing");
+        eqn("C5 why: stamp-equal", LandingLine.why(true, 5, "12", "12"), "stamp-equal");
+        eqn("C6 why: null", LandingLine.why(true, 5, "11", "12"), null);
+        eqn("C7 why: no-serial", LandingLine.why(true, 5, null, null), "no-serial");
+        eqn("C7 why, a stamp: no-serial", LandingLine.why(true, 5, "12", null), "no-serial");
+        eqn("C8 why order: not landing and no apps is not-landing", LandingLine.why(false, 0, null, "12"), "not-landing");
+        eqn("C8 why order: no apps and no serial is no-apps", LandingLine.why(true, 0, null, null), "no-apps");
+        eqn("C8 why order: a negative count is no-apps", LandingLine.why(true, -1, null, "12"), "no-apps");
+        int[] fetch = {-1, 0, 1, 12};
+        String[] stamps = {null, "11", "12"};
+        boolean agree = true;
+        for (boolean l : new boolean[] {false, true})
+            for (int f : fetch)
+                for (String st : stamps)
+                    for (String sn : stamps)
+                        if ((LandingLine.why(l, f, st, sn) == null) != LandingLine.show(l, f, st, sn)) agree = false;
+        is("C8 why() is null exactly when show() is true, over every combination", agree, true);
+        // NWP-20261227-30: the Java codes equal core/agent/landing_card.go's, in order (the suite passes the Go array).
+        String goCodes = System.getProperty("nowhere.landingCodes", "");
+        eq("C9 CARD_CODES equal landing_card.go's landingCardCodes, in order", String.join(" ", LandingLine.CARD_CODES),
+                goCodes.isEmpty() ? "(the Go array was not read)" : goCodes);
 
         eq("C8 headline(3, 4) verbatim", LandingLine.headline(3, 4), "3 of 4 apps back");
         eq("C9 headline(12, 50) verbatim", LandingLine.headline(12, 50), "12 of 50 apps back");

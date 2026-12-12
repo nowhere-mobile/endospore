@@ -31,6 +31,9 @@ package main
 // skew reads the sign-in's last-save note (rtRestore, compareRoundTags) -- NWP-20261220-07.
 
 import (
+	"bytes"
+	"encoding/json"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -292,6 +295,117 @@ func TestTwoWriters_ALaterSealFromAStaleHandsetMustNotReplaceNewerWork(t *testin
 	}
 }
 
+// TestTwoWriters_ConvergeKeepsEachPhonesOwnUnits (NWP-20261228-01): the 2026-12-09 two-phone run, off the device. Each
+// phone's own list names a headless system package (com.example.sysui) and the contacts provider, which is never own.
+// B changes its own units (the chooser, sysui, the unit "") and the user's (the contacts provider, the notes app) and
+// seals; A, signed in before B's seal, changes its own units and the photos app and seals. A's plans apply: the stored
+// head keeps B's notes and contacts, A's photos and A's own units; A counts own=3 and discards nothing, and no own unit
+// enters the round's Remote, a pin or the discard list.
+func TestTwoWriters_ConvergeKeepsEachPhonesOwnUnits(t *testing.T) {
+	t.Setenv("NOWHERE_STATE", t.TempDir())
+	t.Setenv("NOWHERE_CONVERGE", "1")
+	t.Setenv("NOWHERE_SEQ_GUARD", "0")
+	const pass = "own units horse battery staple"
+	a0, b0 := twoWriters(t, "convown", pass)
+	a, b := twCv(a0), twCv(b0)
+	const list = "com.android.providers.contacts\ncom.example.sysui\n"
+	own := []string{"", chooserPkg, "com.example.sysui"}
+	rels := map[string]string{
+		"":                               "loose.txt",
+		chooserPkg:                       chooserPkg + "/files/state",
+		"com.example.sysui":              "com.example.sysui/files/state",
+		"com.android.providers.contacts": "com.android.providers.contacts/databases/contacts2.db",
+		"com.example.notes":              "com.example.notes/files/notes",
+		"com.example.photos":             "com.example.photos/files/photos",
+	}
+	for u, rel := range rels {
+		a.write("", rel, "seed "+u)
+		a.write("#de", cvRel("#de", u), "seed de "+u)
+	}
+	for _, sc := range []string{"", "#de"} {
+		if msg, l := a.sealIn("s1", sc); msg != "" {
+			t.Fatalf("setup seal %q: %s\n%s", sc, msg, l)
+		}
+	}
+	for _, p := range []*cvPhone{a, b} {
+		p.login("", "#de") // both sign in to the one head
+		p.do(func() { cvWriteOwn(t, list) })
+	}
+
+	for _, u := range []string{"", chooserPkg, "com.example.sysui", "com.android.providers.contacts", "com.example.notes"} {
+		b.write("", rels[u], "B "+u)
+		b.write("#de", cvRel("#de", u), "B de "+u)
+	}
+	for _, sc := range []string{"", "#de"} {
+		if msg, l := b.sealIn("b1", sc); msg != "" {
+			t.Fatalf("B's seal %q: %s\n%s", sc, msg, l)
+		}
+	}
+
+	for _, u := range []string{"", chooserPkg, "com.example.sysui", "com.example.photos"} {
+		a.write("", rels[u], "A "+u)
+		a.write("#de", cvRel("#de", u), "A de "+u)
+	}
+	var log strings.Builder
+	for _, sc := range []string{"", "#de"} {
+		msg, l := a.sealIn("a1", sc)
+		log.WriteString(l)
+		if msg != "" {
+			t.Fatalf("A's seal %q: %s\n%s", sc, msg, l)
+		}
+	}
+	l := log.String()
+	if strings.Contains(l, "doubt=1") {
+		t.Fatalf("A's plans doubted:\n%s", l)
+	}
+	for u, want := range map[string]string{
+		"": "A ", chooserPkg: "A " + chooserPkg, "com.example.sysui": "A com.example.sysui",
+		"com.android.providers.contacts": "B com.android.providers.contacts",
+		"com.example.notes":              "B com.example.notes", "com.example.photos": "A com.example.photos",
+	} {
+		if got := a.stored("", rels[u]); got != want {
+			t.Errorf("unit %q: the stored head holds %q, want %q", u, got, want)
+		}
+	}
+	for u, who := range map[string]string{"": "A", chooserPkg: "A", "com.example.sysui": "A",
+		"com.android.providers.contacts": "B", "com.example.notes": "B", "com.example.photos": "A"} {
+		if got, want := a.stored("#de", cvRel("#de", u)), who+" de "+u; got != want {
+			t.Errorf("#de unit %q: the stored head holds %q, want %q", u, got, want)
+		}
+	}
+	// #de names all three own units. In the vault the chooser's small group is sealed in a mixed group and folds
+	// into the unit "" (pkgSumBuilder.foldMixed), so the vault counts two.
+	for sc, n := range map[string]string{"vault": " own=2 ", "de": " own=3 "} {
+		if ln := cvLine(l, sc); !strings.Contains(ln, n) || !strings.Contains(ln, " discard=0 ") {
+			t.Errorf("A's %s line: %q, want%sdiscard=0", sc, ln, n)
+		}
+	}
+	var r convergeRound
+	var pins map[string]bool
+	a.do(func() {
+		if !convergeRead(convergeRoundFile(a.name, a.pass, "a1"), &r) {
+			t.Fatal("A's round record was not written")
+		}
+		pins = convergeLoadPins(a.name, a.pass)
+	})
+	d := cvDiscards(a)
+	for _, u := range own {
+		for _, x := range r.Remote {
+			if x == u {
+				t.Errorf("the own unit %q is in the round's Remote %v", u, r.Remote)
+			}
+		}
+		if pins[u] {
+			t.Errorf("the own unit %q is pinned", u)
+		}
+		for _, ln := range strings.Split(d, "\n") {
+			if ln != "" && strings.SplitN(ln, "\t", 2)[0] == u {
+				t.Errorf("the own unit %q is on the discard list: %q", u, ln)
+			}
+		}
+	}
+}
+
 // twCv gives a handset the convergence tests' per-scope view, its bare scope being its live tree, so the
 // tests below seal in a round, sign in and read the stored head as converge_test.go's phones do.
 func twCv(h *handset) *cvPhone {
@@ -543,5 +657,307 @@ func TestTwoWriters_WithTheGuardArmedTheStaleWriterIsRefused(t *testing.T) {
 	}
 	if got := a.head(""); got != afterA {
 		t.Fatalf("A's head moved %s -> %s despite the refusal", short(afterA), short(got))
+	}
+}
+
+// ---------------------------------------------------------------------------------------------------
+// slice 8's guard timing: the carry arms the stale-base guard (NWP-20261228-03)
+// ---------------------------------------------------------------------------------------------------
+
+// With NOWHERE_CONVERGE=1 and the ring's NOWHERE_SEQ_GUARD=0, a push whose round cannot fold the stored head (its plan
+// doubts) published over the other phone's head: the 2026-12-09 two-phone run, every scope "STALE BASE ...
+// refusal=false". The carry now arms the guard for the scopes it covers. A's vault base is removed, so its plan says
+// no-base: A's push is refused (stale-base) and B's head stands. With A's base back the plan applies, the exempt arm
+// comes first, and A's push publishes with B's change carried.
+func TestTwoWriters_ConvergeOnArmsTheGuard(t *testing.T) {
+	t.Setenv("NOWHERE_STATE", t.TempDir())
+	t.Setenv("NOWHERE_CONVERGE", "1")
+	t.Setenv("NOWHERE_SEQ_GUARD", "0")
+	a0, b0 := twoWriters(t, "cvarms", "correct horse battery staple")
+	a, b := twCv(a0), twCv(b0)
+	const relA, relB = "com.nowhere.a/files/a.txt", "com.nowhere.b/files/b.txt"
+
+	a.write("", relA, "original a")
+	a.write("", relB, "original b")
+	if msg, l := a.sealIn("g1", ""); msg != "" {
+		t.Fatalf("setup seal: %s\n%s", msg, l)
+	}
+	a.login("") // both phones sign in to one head: it is the base of each
+	b.login("")
+
+	b.write("", relB, "B's change")
+	if msg, l := b.sealIn("g2", ""); msg != "" {
+		t.Fatalf("B's seal: %s\n%s", msg, l)
+	}
+	headB := b.headOf("")
+
+	// A, signed in before B's seal, seals with its plan in doubt: its vault base is gone.
+	a.write("", relA, "A's change")
+	var baseFile string
+	var baseBytes []byte
+	a.do(func() { baseFile = convergeBaseFile(profileRefV2(a.name, a.pass)) })
+	baseBytes, err := os.ReadFile(baseFile)
+	if err != nil {
+		t.Fatalf("setup: A holds no vault base after its sign-in: %v", err)
+	}
+	if err := os.Remove(baseFile); err != nil {
+		t.Fatal(err)
+	}
+	sealRefusedWhy = ""
+	refused, log := a.sealIn("g3", "")
+	if !strings.Contains(cvLine(log, "vault"), "why=no-base") {
+		t.Fatalf("setup: A's plan is not in doubt (no-base): %q\n%s", cvLine(log, "vault"), log)
+	}
+	if refused == "" || sealRefusedWhy != "stale-base" {
+		t.Fatalf("with NOWHERE_CONVERGE=1 and NOWHERE_SEQ_GUARD=0 a stale push the round cannot fold was %s (why %q): "+
+			"the carry must arm the guard (NWP-20261228-03)\n%s", outcome(refused), sealRefusedWhy, log)
+	}
+	if got := a.headOf(""); got != headB {
+		t.Fatalf("B's head moved %s -> %s despite the refusal", short(headB), short(got))
+	}
+	if !strings.Contains(log, "refusal=true") || !strings.Contains(log, "STALE BASE refused -- NOWHERE_CONVERGE=1 arms the guard with the carry (NWP-20261228-03)") {
+		t.Fatalf("the STALE BASE lines do not say what happened:\n%s", log)
+	}
+
+	// A's base back: the plan applies, the exempt arm comes first, and A publishes over B's head with B's change kept.
+	if err := os.WriteFile(baseFile, baseBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sealRefusedWhy = ""
+	refused, log = a.sealIn("g4", "")
+	if refused != "" {
+		t.Fatalf("a push whose round folds the stored head was %s (why %q): the exempt arm must come first\n%s",
+			outcome(refused), sealRefusedWhy, log)
+	}
+	if !strings.Contains(log, "STALE BASE allowed -- the convergence round folds") {
+		t.Fatalf("A's push did not take the exempt arm:\n%s", log)
+	}
+	if a.headOf("") == headB {
+		t.Fatal("A's push published nothing: the stored head is still B's")
+	}
+	if got := a.stored("", relB); got != "B's change" {
+		t.Fatalf("A's publish lost B's change: the stored head holds %q\n%s", got, log)
+	}
+	if got := a.stored("", relA); got != "A's change" {
+		t.Fatalf("A's publish lost its own change: the stored head holds %q\n%s", got, log)
+	}
+}
+
+// ---------------------------------------------------------------------------------------------------
+// roam anywhere B1 U4 (NWP-20261228-12): a browser append that lands inside a #media seal
+// ---------------------------------------------------------------------------------------------------
+
+// browserManifest builds, from the scope head fromHead, the manifest a browser upload publishes: the same
+// manifest with ONE deferred entry added at rel, whose chunks it seals and uploads itself. Every other top-level
+// key stays byte-identical (the raw JSON is edited, never re-encoded through chunkManifest), which is the shape
+// nowhere-cloud's U1 writes. It returns the new manifest's hash and the entry as stored.
+func browserManifest(t *testing.T, h *handset, scope, fromHead, rel, body string) (string, json.RawMessage) {
+	t.Helper()
+	var (
+		key []byte
+		ok  bool
+	)
+	h.as(func() { key, _, ok = resolveKey(h.base, h.name+scope, h.pass) })
+	if !ok {
+		t.Fatalf("browser: no %s head to open", scope)
+	}
+	pt := unseal(key, getBlob(h.base, fromHead))
+	if !bytes.HasPrefix(pt, cdcMagic) {
+		t.Fatalf("browser: the %s head is not a CDC manifest", scope)
+	}
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal(pt[len(cdcMagic):], &top); err != nil {
+		t.Fatal(err)
+	}
+	var ver int
+	if err := json.Unmarshal(top["v"], &ver); err != nil {
+		t.Fatal(err)
+	}
+	d := deferredFile{Size: int64(len(body)), Mode: 0o600, MTime: restoredMtime.Unix()}
+	cdcSplit(strings.NewReader(body), func(c []byte) {
+		sealed := seal(key, packChunk(c, ver >= 2))
+		d.Chunks = append(d.Chunks, postBlob(h.base, sealed))
+		d.Sz = append(d.Sz, int64(len(sealed)))
+		d.Pz = append(d.Pz, int64(len(c)))
+	})
+	def := map[string]json.RawMessage{}
+	if raw, has := top["deferred"]; has {
+		if err := json.Unmarshal(raw, &def); err != nil {
+			t.Fatal(err)
+		}
+	}
+	entry, err := json.Marshal(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	def[rel] = entry
+	if top["deferred"], err = json.Marshal(def); err != nil {
+		t.Fatal(err)
+	}
+	mj, err := json.Marshal(top)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return postBlob(h.base, seal(key, append(append([]byte{}, cdcMagic...), mj...))), entry
+}
+
+// browserPutHead PUTs val at the scope's head DIRECTLY to the HTTP store, as another writer's PUT lands
+// (converge_retry_test.go's crRace.set). NOT putRef: this process's armed stale-publish guard would refuse the
+// browser's own write.
+func browserPutHead(t *testing.T, h *handset, scope, val string) {
+	t.Helper()
+	var ref string
+	h.as(func() { ref = headKey(h.base, h.name+scope, h.pass) })
+	req, err := http.NewRequest(http.MethodPut, h.base+"/ref/"+ref, strings.NewReader(val))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("browser: PUT of the %s head -> %d", scope, resp.StatusCode)
+	}
+}
+
+// browserAppend is a browser upload of body at rel into the account's #media: one deferred entry added to the
+// stored head, published straight to the store. It returns the new head and the entry as stored.
+func browserAppend(t *testing.T, h *handset, rel, body string) (string, json.RawMessage) {
+	t.Helper()
+	return browserAppendTo(t, h, "#media", rel, body)
+}
+
+// browserAppendTo is browserAppend against any scope -- the #de case pins that the late carry is #media only.
+func browserAppendTo(t *testing.T, h *handset, scope, rel, body string) (string, json.RawMessage) {
+	t.Helper()
+	nh, entry := browserManifest(t, h, scope, h.head(scope), rel, body)
+	browserPutHead(t, h, scope, nh)
+	return nh, entry
+}
+
+// lateCarrySetup is one account with B signed into its scope: A sealed Documents/shared.txt, B restored it and
+// holds the receipt that sign-in mints. B then takes a photo of its own, so B's next seal has a new local file.
+func lateCarrySetup(t *testing.T, name, scope string) (a, b *handset) {
+	t.Helper()
+	essentialMediaEnv(t)                   // the shipped default: the #media carry on, so the seal indexes every file
+	t.Setenv("NOWHERE_STATE", t.TempDir()) // arm the receipt machinery, as a real session has it
+	a, b = twoWriters(t, name, "correct horse battery staple")
+	ref := profileRefV2(name+scope, "correct horse battery staple")
+	a.put("Documents/shared.txt", "both handsets hold this")
+	if msg := a.seal(scope); msg != "" {
+		t.Fatalf("setup seal: %s", msg)
+	}
+	atLogin := a.head(scope)
+	b.put("Documents/shared.txt", "both handsets hold this") // what B restored
+	b.as(func() { loginArrived(ref, atLogin) })              // ... and the receipt that login mints
+	b.put("DCIM/from-b.jpg", "a photo taken on B")
+	return a, b
+}
+
+// duringSeal runs fn once, inside the next seal, after that seal read its head and before it publishes.
+func duringSeal(t *testing.T, fn func()) {
+	t.Helper()
+	once := false
+	convergeAfterPlanHook = func() {
+		if !once {
+			once = true
+			fn()
+		}
+	}
+	t.Cleanup(func() { convergeAfterPlanHook = nil })
+}
+
+// L1. A browser upload publishes a new #media head while B's #media seal is running. Before U4 the stale-publish
+// guard refused B's save: the browser's file survived and B's work was not stored. Now B's save is accepted and
+// the head holds both B's new file and the browser's entry, exactly as the browser stored it.
+func TestTwoWriters_ABrowserAppendInsideAMediaSealIsKept(t *testing.T) {
+	_, b := lateCarrySetup(t, "latecarry1", "#media")
+	const rel, body = "Download/from-browser.bin", "bytes the browser uploaded while the phone sealed"
+	var stored json.RawMessage
+	duringSeal(t, func() { _, stored = browserAppend(t, b, rel, body) })
+
+	if refused := b.seal("#media"); refused != "" {
+		t.Fatalf("B's #media seal was %s -- the head moved ONLY by a browser's added deferred entry, which the "+
+			"late carry keeps (NWP-20261228-12)", outcome(refused))
+	}
+	m, restored := restoreManifest(t, b.base, b.name+"#media", b.pass)
+	if got, err := os.ReadFile(filepath.Join(restored, "DCIM", "from-b.jpg")); err != nil || string(got) != "a photo taken on B" {
+		t.Fatalf("B's own new file did not restore from the head B published: %q, %v", got, err)
+	}
+	d, ok := m.Deferred[rel]
+	if !ok {
+		t.Fatalf("the head B published dropped the browser's %s", rel)
+	}
+	var want, have struct {
+		C []string `json:"c"`
+		P []int64  `json:"p"`
+		S int64    `json:"s"`
+	}
+	dj, _ := json.Marshal(d)
+	if json.Unmarshal(stored, &want) != nil || json.Unmarshal(dj, &have) != nil {
+		t.Fatal("decode the browser entry")
+	}
+	wj, _ := json.Marshal(want)
+	hj, _ := json.Marshal(have)
+	if !bytes.Equal(wj, hj) || len(want.C) == 0 {
+		t.Fatalf("the browser entry changed on its way through B's seal: stored %s, published %s", wj, hj)
+	}
+	var key []byte
+	b.as(func() { key, _, _ = resolveKey(b.base, b.name+"#media", b.pass) })
+	if got, err := fetchDeferredBytes(b.base, key, m.Version, d, nil); err != nil || string(got) != body {
+		t.Fatalf("the browser's file does not restore from the published head: %q, %v", got, err)
+	}
+}
+
+// L2. Another phone's #media seal lands inside B's: it changes the essential region (a non-deferred key) and
+// adds a deferred entry. That is not the browser shape, so B is refused as before and the other head stands.
+func TestTwoWriters_AnotherPhonesMediaSaveInsideAMediaSealIsStillRefused(t *testing.T) {
+	a, b := lateCarrySetup(t, "latecarry2", "#media")
+	atLogin := a.head("#media")
+	a.put("Documents/from-a.txt", "an essential change on A")
+	if msg := a.seal("#media"); msg != "" {
+		t.Fatalf("A's seal: %s", msg)
+	}
+	other, _ := browserManifest(t, a, "#media", a.head("#media"), "Download/also.bin", "and an added entry")
+	browserPutHead(t, a, "#media", atLogin) // B's seal reads the head it signed in on ...
+	duringSeal(t, func() { browserPutHead(t, a, "#media", other) })
+
+	if refused := b.seal("#media"); refused == "" {
+		t.Fatal("B's #media seal was ACCEPTED over another phone's save that changed more than the deferred " +
+			"index -- the late carry must merge only a deferred-only append")
+	}
+	if got := b.head("#media"); got != other {
+		t.Fatalf("the head is %s, want the other phone's %s", short(got), short(other))
+	}
+}
+
+// L3. The browser appends the very rel B's seal writes. Merging would put one rel in two places, so B is refused
+// and the browser's head stands.
+func TestTwoWriters_ALateAppendAtARelThisSaveWritesIsRefused(t *testing.T) {
+	_, b := lateCarrySetup(t, "latecarry3", "#media")
+	var browser string
+	duringSeal(t, func() { browser, _ = browserAppend(t, b, "DCIM/from-b.jpg", "the browser's copy of that name") })
+
+	if refused := b.seal("#media"); refused == "" {
+		t.Fatal("B's #media seal was ACCEPTED although the browser added the rel B's seal writes")
+	}
+	if got := b.head("#media"); got != browser {
+		t.Fatalf("the head is %s, want the browser's %s", short(got), short(browser))
+	}
+}
+
+// L4. The same append shape against #de during a #de seal is refused: the late carry is #media only.
+func TestTwoWriters_TheLateCarryIsMediaOnly(t *testing.T) {
+	_, b := lateCarrySetup(t, "latecarry4", "#de")
+	var other string
+	duringSeal(t, func() { other, _ = browserAppendTo(t, b, "#de", "Download/from-browser.bin", "not a #media write") })
+
+	if refused := b.seal("#de"); refused == "" {
+		t.Fatal("B's #de seal was ACCEPTED over a moved head -- the late carry must run on #media only")
+	}
+	if got := b.head("#de"); got != other {
+		t.Fatalf("the head is %s, want the other writer's %s", short(got), short(other))
 	}
 }

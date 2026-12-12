@@ -24,6 +24,34 @@ public final class DeviceNameCases {
         return b.toString();
     }
 
+    /** NWP-20261228-21: null-safe eq. */
+    private static void eqn(String name, String got, String want) {
+        if (want == null ? got == null : want.equals(got)) System.out.println("  ok   " + name);
+        else { System.out.println("  FAIL " + name + ": got " + show(got) + ", want " + show(want)); fails++; }
+    }
+
+    /** fromEnrolmentBody; an exception is a case failure, never an end to the run (M23 reads past a short body). */
+    private static void er(String name, byte[] body, String want) {
+        String got;
+        try { got = DeviceName.fromEnrolmentBody(body); }
+        catch (RuntimeException e) { System.out.println("  FAIL " + name + ": threw " + e); fails++; return; }
+        eqn(name, got, want);
+    }
+
+    /** A BODY of len bytes: SRC_LEN 20 and a 20-byte SRC of 'h', NAME_LEN nameLen, name's bytes at 296. */
+    private static byte[] body(int len, int nameLen, byte[] name) {
+        byte[] b = new byte[len];
+        b[198] = 20;
+        for (int i = 200; i < 220; i++) b[i] = 'h';
+        b[199] = (byte) nameLen;
+        System.arraycopy(name, 0, b, 296, name.length);
+        return b;
+    }
+
+    private static byte[] ascii(String s) {
+        return s.getBytes(java.nio.charset.StandardCharsets.US_ASCII);
+    }
+
     /** cap as an append at the end of dest; the result as a String, or null for "take it whole". */
     private static String capped(String dest, String source) {
         CharSequence c = DeviceName.cap(source, 0, source.length(), dest, dest.length(), dest.length());
@@ -92,6 +120,33 @@ public final class DeviceNameCases {
         String l = DeviceName.INVALID_LINE;
         is("INVALID_LINE is one non-empty line", !l.isEmpty() && l.indexOf('\n') < 0, true);
         is("INVALID_LINE offers no way past", !l.contains("Skip") && !l.contains("Not now") && !l.contains("no recovery"), true);
+
+        // NWP-20261228-21: a fleet device's name from its enrolment record (docs/fleet-signed-objects.md 3.2, answer 11)
+        final byte[] unit7 = ascii("Unit 7");
+        er("F1 a 328-byte body names \"Unit 7\"", body(328, 6, unit7), "Unit 7");
+        byte[] padded = new byte[28];
+        System.arraycopy(unit7, 0, padded, 0, 6); // 22 trailing zero bytes
+        er("F1 \"Unit 7\" and 22 zero bytes", body(328, 6, padded), "Unit 7");
+        er("F1 a 332-byte body (appended fields)", body(332, 6, unit7), "Unit 7");
+        er("F2 NAME_LEN 0 is null", body(328, 0, unit7), null);
+        er("F2 NAME_LEN 33 is null", body(328, 33, ascii(rep("a", 32))), null);
+        er("F2 a 0x7F in NAME is null", body(328, 6, new byte[] { 'U', 'n', 0x7F, 't', ' ', '7' }), null);
+        er("F2 a 0x1F in NAME is null", body(328, 6, new byte[] { 'U', 'n', 'i', 0x1F, ' ', '7' }), null);
+        er("F2 a 0x80 in NAME is null", body(328, 6, new byte[] { 'U', 'n', 'i', 't', (byte) 0x80, '7' }), null);
+        er("F2 a 0x20 and a 0x7E in NAME", body(328, 3, new byte[] { 'a', 0x20, 0x7E }), "a ~");
+        er("F2 a null body is null", null, null);
+        er("F2 a 327-byte body is null", body(327, 6, unit7), null);
+        er("F2 a 100-byte body is null", new byte[100], null);
+        String n32 = "0123456789abcdefghijklmnopqrstuV";
+        er("F3 NAME_LEN 32 of printable ASCII", body(328, 32, ascii(n32)), n32);
+
+        eqn("F4 fleetLabel prefers the ER name", DeviceName.fleetLabel("Unit 7", "Pixel 7a"), "Unit 7");
+        eqn("F4 fleetLabel with no ER name is the model", DeviceName.fleetLabel(null, "Pixel 7a"), "Pixel 7a");
+        eqn("F4 fleetLabel with a blank ER name is the model", DeviceName.fleetLabel("   ", "Pixel 7a"), "Pixel 7a");
+        eqn("F4 fleetLabel trims the ER name", DeviceName.fleetLabel("  Unit 7 ", "Pixel 7a"), "Unit 7");
+        eqn("F4 fleetLabel with no name and a blank model is empty", DeviceName.fleetLabel(null, "\t"), "");
+        eqn("F5 request(fleetLabel)", DeviceName.request(DeviceName.fleetLabel("Unit 7", "Pixel 7a")),
+                "SET-DEVICE-LABEL\nUnit 7\n");
 
         if (fails > 0) { System.out.println("FAIL " + fails + " case(s)"); System.exit(1); }
         System.out.println("  cases ok");

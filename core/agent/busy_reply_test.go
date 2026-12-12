@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -282,8 +283,8 @@ func busyReplyScan(fset *token.FileSet, files map[string]*ast.File) (int, []stri
 
 // TestBusyReplyEverySiteLogs: every statement that writes a reply starting with BUSY straight to a conn is inside
 // answerBusy, or has an os.Stderr write on its own path within the 8 lines before it or the 2 lines after it
-// (busyReplyScan). The scan does not see a BUSY returned as a string and written by a caller (exportSealState,
-// rerunReap's queue check, startQueuedBackup).
+// (busyReplyScan). The scan does not see a BUSY returned as a string and written by a caller; those functions are
+// classified by TestBusyReplyDecidersClassified (NWP-20261228-10).
 func TestBusyReplyEverySiteLogs(t *testing.T) {
 	fset, files := busyReplyFiles(t)
 	total, silent := busyReplyScan(fset, files)
@@ -389,7 +390,7 @@ func TestBusyReplyScanNeedsTheLogOnThePath(t *testing.T) {
 }
 
 // TestBusyReplyClassesClosed: answerBusy's class is closed by this test, not by the type system (the parameter is a
-// plain string). The five constants hold their exact values, every answerBusy call passes one of them by name, and
+// plain string). The seven constants hold their exact values, every answerBusy call passes one of them by name, and
 // every verb is a string literal or the dispatcher's fixed-list name.
 func TestBusyReplyClassesClosed(t *testing.T) {
 	want := map[string]string{
@@ -398,6 +399,8 @@ func TestBusyReplyClassesClosed(t *testing.T) {
 		"busyOtaInFlight":    "ota-in-flight",
 		"busyRestartPending": "restart-pending",
 		"busyWalletBusy":     "wallet-busy",
+		"busySealInFlight":   "seal-in-flight",
+		"busyTeardownQueued": "teardown-queued",
 	}
 	fset, files := busyReplyFiles(t)
 	got := map[string]string{}
@@ -446,7 +449,7 @@ func TestBusyReplyClassesClosed(t *testing.T) {
 				return true
 			}
 			if id, ok := call.Args[2].(*ast.Ident); !ok || want[id.Name] == "" {
-				t.Errorf("%s: answerBusy's class is not one of the five busy* constants", at)
+				t.Errorf("%s: answerBusy's class is not one of the seven busy* constants", at)
 			}
 			switch v := call.Args[1].(type) {
 			case *ast.BasicLit:
@@ -470,10 +473,260 @@ func TestBusyReplyClassesClosed(t *testing.T) {
 	}
 	for k := range got {
 		if _, ok := want[k]; !ok {
-			t.Errorf("busy_reply.go declares a sixth class constant %s", k)
+			t.Errorf("busy_reply.go declares an unlisted class constant %s", k)
 		}
 	}
 	if calls < 6 {
 		t.Errorf("found %d answerBusy calls, want at least 6 (the TryLock arm, DELETE, OTA-APPLY, PROMOTE, LOGOUT, the wallet)", calls)
+	}
+}
+
+// NWP-20261228-10: a BUSY decided as a returned string and written by a caller.
+
+// busyDeciders is every non-test function that returns a BUSY literal, and how its BUSY is logged. It is closed:
+// TestBusyReplyDecidersClassified fails a function that is not listed, and a listed one that no longer returns BUSY.
+var busyDeciders = map[string]string{
+	"exportSealState":   "handleGetExportManifest answers through answerBusy (seal-in-flight)",
+	"rerunReap":         "handleRerunReap answers through answerBusy (teardown-queued)",
+	"startQueuedBackup": "never written to a caller: runQueuedSave asks again",
+}
+
+// busyDeciderHandlers is the handler that writes a decider's BUSY to the caller, with its answerBusy verb and class.
+var busyDeciderHandlers = map[string]struct{ handler, verb, class string }{
+	"exportSealState": {"handleGetExportManifest", "GET-EXPORT-MANIFEST", "busySealInFlight"},
+	"rerunReap":       {"handleRerunReap", "RERUN-REAP", "busyTeardownQueued"},
+}
+
+// busyReplyBusyLit reports whether e is a string literal that starts with BUSY, or a + chain whose leftmost operand is
+// one ("BUSY " + why).
+func busyReplyBusyLit(e ast.Expr) bool {
+	for {
+		switch v := e.(type) {
+		case *ast.BinaryExpr:
+			if v.Op != token.ADD {
+				return false
+			}
+			e = v.X
+		case *ast.ParenExpr:
+			e = v.X
+		case *ast.BasicLit:
+			s, err := strconv.Unquote(v.Value)
+			return v.Kind == token.STRING && err == nil && strings.HasPrefix(s, "BUSY")
+		default:
+			return false
+		}
+	}
+}
+
+// busyReplyFuncs maps every non-test FuncDecl with a body by name. Methods are keyed Recv.Name.
+func busyReplyFuncs(files map[string]*ast.File) map[string]*ast.FuncDecl {
+	out := map[string]*ast.FuncDecl{}
+	for _, f := range files {
+		for _, decl := range f.Decls {
+			fd, ok := decl.(*ast.FuncDecl)
+			if !ok || fd.Body == nil {
+				continue
+			}
+			key := fd.Name.Name
+			if fd.Recv != nil && len(fd.Recv.List) == 1 {
+				t := fd.Recv.List[0].Type
+				if st, ok := t.(*ast.StarExpr); ok {
+					t = st.X
+				}
+				if id, ok := t.(*ast.Ident); ok {
+					key = id.Name + "." + key
+				}
+			}
+			out[key] = fd
+		}
+	}
+	return out
+}
+
+// TestBusyReplyDecidersClassified: every non-test function whose body returns a BUSY literal is in busyDeciders. For
+// a decider a handler writes, that handler calls it, answers through answerBusy with its fixed verb and class, and
+// writes no literal BUSY to conn itself. startQueuedBackup's only reference is the queuedSaveStart hook, so no handler
+// writes its result.
+func TestBusyReplyDecidersClassified(t *testing.T) {
+	fset, files := busyReplyFiles(t)
+	funcs := busyReplyFuncs(files)
+	found := map[string]bool{}
+	for name, fd := range funcs {
+		ast.Inspect(fd.Body, func(n ast.Node) bool {
+			if r, ok := n.(*ast.ReturnStmt); ok {
+				for _, e := range r.Results {
+					if busyReplyBusyLit(e) {
+						found[name] = true
+						if _, listed := busyDeciders[name]; !listed {
+							t.Errorf("%s: %s returns a BUSY literal and is not in busyDeciders; say how its BUSY is logged (answerBusy in the handler that writes it)", fset.Position(r.Pos()), name)
+						}
+					}
+				}
+			}
+			return true
+		})
+	}
+	if len(found) < 3 {
+		t.Errorf("the scan found %d functions that return a BUSY literal, want at least 3: the scan is not matching them", len(found))
+	}
+	for name := range busyDeciders {
+		if !found[name] {
+			t.Errorf("busyDeciders lists %s, which returns no BUSY literal: a stale row", name)
+		}
+	}
+	for decider := range busyDeciders {
+		if decider == "startQueuedBackup" {
+			continue
+		}
+		h, ok := busyDeciderHandlers[decider]
+		if !ok {
+			t.Errorf("busyDeciders lists %s with no handler pin", decider)
+			continue
+		}
+		fd := funcs[h.handler]
+		if fd == nil {
+			t.Errorf("%s's handler %s is not declared", decider, h.handler)
+			continue
+		}
+		calls, answered := false, false
+		ast.Inspect(fd.Body, func(n ast.Node) bool {
+			call, ok := n.(*ast.CallExpr)
+			if !ok {
+				return true
+			}
+			if id, ok := call.Fun.(*ast.Ident); ok {
+				switch {
+				case id.Name == decider:
+					calls = true
+				case id.Name == "answerBusy" && len(call.Args) == 3:
+					lit, lok := call.Args[1].(*ast.BasicLit)
+					cls, cok := call.Args[2].(*ast.Ident)
+					if lok && cok && lit.Value == strconv.Quote(h.verb) && cls.Name == h.class {
+						answered = true
+					}
+				}
+			}
+			if busyReplyFmtTo(call, busyReplyIsConn) {
+				for _, a := range call.Args[1:] {
+					if busyReplyBusyLit(a) {
+						t.Errorf("%s: %s writes a literal BUSY to conn; answer through answerBusy", fset.Position(call.Pos()), h.handler)
+					}
+				}
+			}
+			return true
+		})
+		if !calls {
+			t.Errorf("%s does not call %s", h.handler, decider)
+		}
+		if !answered {
+			t.Errorf("%s holds no answerBusy(conn, %q, %s): %s's BUSY is written with no answered-BUSY line", h.handler, h.verb, h.class, decider)
+		}
+	}
+	// startQueuedBackup: the queuedSaveStart assignment is its one reference, outside its own declaration.
+	refs, hook := 0, false
+	for _, f := range files {
+		ast.Inspect(f, func(n ast.Node) bool {
+			if fd, ok := n.(*ast.FuncDecl); ok && fd.Recv == nil && fd.Name.Name == "startQueuedBackup" {
+				return false // its own declaration, body included
+			}
+			if as, ok := n.(*ast.AssignStmt); ok && len(as.Lhs) == 1 && len(as.Rhs) == 1 {
+				l, lok := as.Lhs[0].(*ast.Ident)
+				r, rok := as.Rhs[0].(*ast.Ident)
+				if lok && rok && l.Name == "queuedSaveStart" && r.Name == "startQueuedBackup" {
+					hook = true
+				}
+			}
+			if id, ok := n.(*ast.Ident); ok && id.Name == "startQueuedBackup" {
+				refs++
+			}
+			return true
+		})
+	}
+	if !hook || refs != 1 {
+		t.Errorf("startQueuedBackup has %d non-test reference(s) (the queuedSaveStart hook found: %v), want only the hook: a handler that writes its BUSY needs answerBusy", refs, hook)
+	}
+}
+
+// busyReplyWire runs h on one end of a pipe and returns the bytes it wrote and what it logged.
+func busyReplyWire(t *testing.T, h func(net.Conn)) (wire, logged string) {
+	t.Helper()
+	cli, srv := net.Pipe()
+	defer cli.Close()
+	got := make(chan []byte, 1)
+	go func() {
+		b, _ := io.ReadAll(cli)
+		got <- b
+	}()
+	logged = captureStderr(t, func() {
+		h(srv)
+		srv.Close()
+	})
+	return string(<-got), logged
+}
+
+// TestBusyReplyExportManifestSealInFlight: GET-EXPORT-MANIFEST while a seal is in flight answers a bare BUSY and logs
+// the seal-in-flight line, nothing else. A failed seal's refusal is written as before, with no answered-BUSY line.
+func TestBusyReplyExportManifestSealInFlight(t *testing.T) {
+	dest := t.TempDir()
+	if err := markRoamSession(dest, "busyreplyexportzq", "busyreply-export-pass", "4273", ""); err != nil {
+		t.Fatal(err)
+	}
+	pendingReapMu.Lock()
+	oldI, oldK, oldF, oldW := sealInFlight, sealRunKind, sealFail, sealFailWhy
+	sealInFlight, sealRunKind, sealFail, sealFailWhy = true, "", false, ""
+	pendingReapMu.Unlock()
+	t.Cleanup(func() {
+		pendingReapMu.Lock()
+		sealInFlight, sealRunKind, sealFail, sealFailWhy = oldI, oldK, oldF, oldW
+		pendingReapMu.Unlock()
+	})
+	wire, logged := busyReplyWire(t, func(c net.Conn) { handleGetExportManifest(c, dest) })
+	if wire != "BUSY\n" {
+		t.Errorf("GET-EXPORT-MANIFEST with a seal in flight wrote %q, want exactly %q", wire, "BUSY\n")
+	}
+	if want := busyReplyLine("GET-EXPORT-MANIFEST", busySealInFlight); logged != want {
+		t.Errorf("GET-EXPORT-MANIFEST with a seal in flight logged %q, want exactly %q", logged, want)
+	}
+
+	pendingReapMu.Lock()
+	sealInFlight, sealFail = false, true
+	pendingReapMu.Unlock()
+	wire, logged = busyReplyWire(t, func(c net.Conn) { handleGetExportManifest(c, dest) })
+	if wire != "ERR-SEAL-FAILED\n" {
+		t.Errorf("GET-EXPORT-MANIFEST after a failed seal wrote %q, want exactly %q", wire, "ERR-SEAL-FAILED\n")
+	}
+	if strings.Contains(logged, "answered BUSY") {
+		t.Errorf("GET-EXPORT-MANIFEST after a failed seal logged an answered-BUSY line; stderr was %q", logged)
+	}
+}
+
+// TestBusyReplyRerunReapTeardownQueued: RERUN-REAP while another uid's REAP is queued answers a bare BUSY, keeps its
+// rerun-reap line, and logs the teardown-queued line, which names no uid.
+func TestBusyReplyRerunReapTeardownQueued(t *testing.T) {
+	const uid, other = "4274", "4279"
+	rrReset(t)
+	rrUsers(t, uid)
+	rrQueue(t, "", other, "")
+	dest := t.TempDir()
+	wire, logged := busyReplyWire(t, func(c net.Conn) {
+		handleRerunReap(c, bufio.NewReader(strings.NewReader(uid+"\n")), dest)
+	})
+	if wire != "BUSY\n" {
+		t.Errorf("RERUN-REAP %s with REAP %s queued wrote %q, want exactly %q", uid, other, wire, "BUSY\n")
+	}
+	if want := "[logind] rerun-reap uid=" + uid + ": BUSY (h45 #2, h53 #4)\n"; strings.Count(logged, want) != 1 {
+		t.Errorf("RERUN-REAP did not log its rerun-reap line %q once; stderr was %q", want, logged)
+	}
+	want := busyReplyLine("RERUN-REAP", busyTeardownQueued)
+	if strings.Count(logged, want) != 1 {
+		t.Errorf("RERUN-REAP did not log %q once; stderr was %q", want, logged)
+	}
+	for _, l := range strings.SplitAfter(logged, "\n") {
+		if strings.Contains(l, "answered BUSY") && (strings.Contains(l, uid) || strings.Contains(l, other)) {
+			t.Errorf("the answered-BUSY line names a uid: %q", l)
+		}
+	}
+	if n := strings.Count(logged, "answered BUSY"); n != 1 {
+		t.Errorf("RERUN-REAP logged %d answered-BUSY lines, want one; stderr was %q", n, logged)
 	}
 }

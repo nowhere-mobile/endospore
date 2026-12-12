@@ -8215,8 +8215,14 @@ func pushProfile(base, profile, pass, src string) {
 					"%s, so this seal was built on a copy that is no longer current and publishing it would "+
 					"DISCARD whatever advanced it. What moved it is not knowable from here: another signed-in "+
 					"device, or a keyslot change on this one. refusal=%v (NOWHERE_SEQ_GUARD)\n",
-					logProfile(profile), short(rh), short(head), seqGuardEnabled())
-				if seqGuardEnabled() {
+					logProfile(profile), short(rh), short(head), seqGuardArmed(profile))
+				// NWP-20261228-03: NOWHERE_CONVERGE=1 arms this refusal for the vault, #de, #keys and #apps whatever
+				// NOWHERE_SEQ_GUARD says (seqGuardArmed). The exempt arm above stays first, so a plan that applies
+				// still publishes; a doubt (no-base, no-round, ...) or a plan that does not fold this head is refused.
+				if seqGuardArmed(profile) {
+					if !seqGuardEnabled() {
+						fmt.Printf("push: profile %s STALE BASE refused -- NOWHERE_CONVERGE=1 arms the guard with the carry (NWP-20261228-03)\n", logProfile(profile))
+					}
 					sealRefusedWhy = "stale-base"
 					sealRefused = true // the same verdict shape as every other seal guard (#111)
 					return
@@ -9634,6 +9640,15 @@ func pushProfile(base, profile, pass, src string) {
 				logProfile(profile), len(chunks), atomic.LoadInt64(&blobCacheHits), atomic.LoadInt64(&contentCacheHits), short(vh), v.Version, pushClock(time.Since(t0), time.Now().Round(0).Sub(t0w)), pushSplit(t0))
 		}
 	} else {
+		// NWP-20261228-12 (B1 U4, media_late_carry.go): a #media seal re-reads its head here. When another writer
+		// (a browser upload) only ADDED deferred entries since the read above, they join this manifest and the
+		// merged hash is published, rather than the stale-publish guard refusing the save. Any other move is refused
+		// as before. committedHead keeps the walked manifest, so the no-change record never names the merged head.
+		if h, why := mediaLateCarry(base, profile, ref, head, dk, oldManifest, &newM, seen); h != "" {
+			manifestHash = h
+		} else if why != "" {
+			dlog("push: profile %s late carry: not merged (%s) -- the publish below is judged as before (B1 U4)", logProfile(profile), why)
+		}
 		convergeNoteHead(manifestHash, newM) // NWP-20261209-03: the receipt write below also writes the base from this manifest
 		putHead(base, profile, pass, manifestHash)
 		// #72: we now hold a byte-complete copy of this head (keyed by stable v2 ref) -- once its PUT has landed
@@ -11576,6 +11591,13 @@ func concurrentSafeCmd(name string) bool {
 		// TELINGEST-SEEN (NWP-20261129-02): one validated line of counts to stderr (login.log), no store, no session
 		// files. It is sent from a session whose seals hold sessionMu for minutes.
 		"TELINGEST-SEEN",
+		// HEAT-TRACE (NWP-20261227-21): one validated line of thermal status to stderr (login.log), no store, no session
+		// files. The gate sends it when an Auto sweep or an after-gate restore ends, beside materialises that hold
+		// sessionMu for minutes.
+		"HEAT-TRACE",
+		// LANDING-CARD (NWP-20261227-30): one validated line of a landing-card decision to stderr (login.log), no
+		// store, no session files. The chooser sends it during a sweep whose materialise holds sessionMu for minutes.
+		"LANDING-CARD",
 		// ALARM-CARRY (NWP-20261129-39): one validated line to stderr (login.log), no store, no session files. A relay
 		// sends it during a seal or a sign-in, so serialised it would wait behind the work it reports on.
 		"ALARM-CARRY",
@@ -11756,6 +11778,11 @@ func concurrentSafeCmd(name string) bool {
 	// relayRingTargets and relayRingPush, plus relayCallMu, the call table's own mutex; no session state.
 	case "RELAY-RING", "RELAY-RING-CANCEL":
 		return true
+	// RELAY-ACCEPT, RELAY-OUTCOME and RELAY-HANGUP (NWP-20261227-15, relay_verbs.go): an answer or a hang-up must never
+	// wait behind a seal or a sign-in, as RELAY-OPEN. They read the session marker and take only relaySigMu and the
+	// session's own mu; no store, no worker op.
+	case "RELAY-ACCEPT", "RELAY-OUTCOME", "RELAY-HANGUP":
+		return true
 	}
 	return false
 }
@@ -11822,7 +11849,7 @@ func handleLogin(conn net.Conn, dest string) {
 	// concurrentSafeCmd lists run free -- pure reads such as STATUS/GET-COLDLOCK/OTA-*/the Profile and Storage probes,
 	// and the bindings.conf reads (GET-BINDINGS, TEL-OWNER, TEL-OWNED-*) -- plus a few writers with their own lock, so a
 	// wedged writer can't stall the gate's probes. The verbs in the TryLock set below answer BUSY instead of waiting.
-	if name == "BACKUP" || name == "DELETE" || name == "EXPECT-SHRINK" || name == "EXPECT-SHRINK-INFERRED" || name == "EXPECT-SHRINK-ANDROID" || name == "SET-BINDING" || name == "REPAIR-BINDINGS" || name == "SET-SIM-MINE" || name == "DELETE-BINDING" || name == "SET-SIM-RELAY" || name == "ROLLBACK" || name == "DELETE-SNAPSHOT" || name == "REMOVE-FIDO2-KEY" || name == "REMOVE-FIDO2-KEY-NFC" || name == "REISSUE-RECOVERY" || name == "SET-PIN" || name == "ROTATE" || name == "ENROLL-FIDO2" || name == "FIDO2-NFC-ENROLL-FINISH" || name == "SE-TIE" || name == "SE-UNTIE" || name == "RELAY-PAIR" || name == "RELAY-OFF" || name == "RELAY-STATUS" || name == "RELAY-ENDPOINT" || name == "RELAY-ENDPOINT-GET" ||
+	if name == "BACKUP" || name == "DELETE" || name == "EXPECT-SHRINK" || name == "EXPECT-SHRINK-INFERRED" || name == "EXPECT-SHRINK-ANDROID" || name == "SET-BINDING" || name == "REPAIR-BINDINGS" || name == "SET-SIM-MINE" || name == "DELETE-BINDING" || name == "SET-SIM-RELAY" || name == "ROLLBACK" || name == "DELETE-SNAPSHOT" || name == "REMOVE-FIDO2-KEY" || name == "REMOVE-FIDO2-KEY-NFC" || name == "REISSUE-RECOVERY" || name == "SET-PIN" || name == "ROTATE" || name == "ENROLL-FIDO2" || name == "FIDO2-NFC-ENROLL-FINISH" || name == "SE-TIE" || name == "SE-UNTIE" || name == "RELAY-PAIR" || name == "RELAY-OFF" || name == "RELAY-STATUS" || name == "RELAY-ENDPOINT" || name == "RELAY-ENDPOINT-GET" || name == "RELAY-PUSH" || name == "RELAY-HERE" || name == "RELAY-HERE-SET" || name == "PORTABLE-KEYS-STATUS" || name == "PORTABLE-KEYS-SET" ||
 		name == "END-UNSAVED" || name == "RESTART-UNSAVED" {
 		// SET-PIN, ROTATE, ENROLL-FIDO2, FIDO2-NFC-ENROLL-FINISH, SE-TIE and SE-UNTIE joined with NWP-20261124-10. Each
 		// is a user-tapped write: a session PIN, the passphrase, a security key, a tie to this phone. Queued behind a
@@ -11842,6 +11869,10 @@ func handleLogin(conn net.Conn, dest string) {
 		// its read, a store round-trip each (relay_pair.go). BUSY is safe: nothing changed, the caller tries again.
 		// RELAY-ENDPOINT and RELAY-ENDPOINT-GET joined with NWP-20261223-06 for the same reason: the profile's kept ring
 		// endpoint and its read, a vault round trip each.
+		// RELAY-PUSH, RELAY-HERE and RELAY-HERE-SET joined with NWP-20261227-11 for the same reason: the profile's one ring
+		// address, this phone's "Don't ring here" and their read, a vault round trip each.
+		// PORTABLE-KEYS-STATUS and PORTABLE-KEYS-SET joined with NWP-20261227-23 for the same reason: the profile's
+		// portable-keys switch and its read, a vault round trip each (portable_verbs.go).
 		// REISSUE-RECOVERY joined with NWP-20261216-09: it reseals the vault with a new recovery code after the same
 		// fresh tap, so the same rule holds -- an honest BUSY, never a new code the screen did not show landing unseen.
 		// SET-SIM-RELAY joined with NWP-20261214-03: it writes bindings.conf, the SET-SIM-MINE case below, so the same rule
@@ -12374,6 +12405,14 @@ func handleLogin(conn net.Conn, dest string) {
 		handleTelIngestSeen(conn, r) // NWP-20261129-02: a delivery run's read-back counts (telingest_seen.go)
 		return
 	}
+	if name == "HEAT-TRACE" {
+		handleHeatTrace(conn, r) // NWP-20261227-21: the thermal status over a sweep or a restore (heat_trace.go)
+		return
+	}
+	if name == "LANDING-CARD" {
+		handleLandingCard(conn, r) // NWP-20261227-30: one landing-card decision of a sign-in's sweep (landing_card.go)
+		return
+	}
 	if name == "ALARM-CARRY" {
 		handleAlarmCarry(conn, r) // NWP-20261129-39: the alarm a sign-out carried, against this session's (alarm_carry.go)
 		return
@@ -12845,9 +12884,27 @@ func handleLogin(conn net.Conn, dest string) {
 		handleGetRecPlan(conn, dest)
 		return
 	}
+	if name == "GET-REC-MINT" {
+		// NWP-20261228-09: which kinds the session chooser may mint ids for, from the markers the sign-in wrote under
+		// NOWHERE_CONVERGE=1 (rec_mint.go). Session-scoped and blind, as GET-REC-PLAN; the files alone gate it.
+		handleGetRecMint(conn, dest)
+		return
+	}
 	if name == "REC-PLAN-DONE" {
 		// NWP-20261225-03: "REC-PLAN-DONE\n<ins>\t<del>\t<flg>\t<failed>\n" -- the chooser applied the plan (rec_wire.go).
 		handleRecPlanDone(conn, r, dest)
+		return
+	}
+	if name == "GET-REC-TEXT-PLAN" {
+		// NWP-20261228-04: "GET-REC-TEXT-PLAN\n<sms|mms>\n" -- the session's SMS or MMS merge-in plan, read from the file
+		// the sign-in wrote (rec_text_wire.go). Session-scoped and blind, as GET-REC-PLAN; the files alone gate it.
+		handleGetRecTextPlan(conn, r, dest)
+		return
+	}
+	if name == "REC-TEXT-PLAN-DONE" {
+		// NWP-20261228-04: "REC-TEXT-PLAN-DONE\n<sms|mms>\t<ins>\t<del>\t<flg>\t<failed>\n" -- the chooser applied
+		// that kind's plan (rec_text_wire.go).
+		handleRecTextPlanDone(conn, r, dest)
 		return
 	}
 	if name == "GET-SESSION-TYPE" {
@@ -13750,6 +13807,15 @@ func handleLogin(conn net.Conn, dest string) {
 		handleRelayStatus(conn, dest, "s3")
 		return
 	}
+	if name == "PORTABLE-KEYS-STATUS" {
+		// NWP-20261227-23: the profile's portable-keys switch, read from the vault's port_root field (portable_verbs.go).
+		handlePortableKeysStatus(conn, dest, "s3")
+		return
+	}
+	if name == "PORTABLE-KEYS-SET" {
+		handlePortableKeysSet(conn, r, dest, "s3")
+		return
+	}
 	if name == "RELAY-ENDPOINT" {
 		// NWP-20261223-06: the profile's current ring endpoint, kept in the vault's relay field (relay_pair.go).
 		handleRelayEndpoint(conn, r, dest, "s3")
@@ -13757,6 +13823,19 @@ func handleLogin(conn net.Conn, dest string) {
 	}
 	if name == "RELAY-ENDPOINT-GET" {
 		handleRelayEndpointGet(conn, dest, "s3")
+		return
+	}
+	if name == "RELAY-PUSH" {
+		// NWP-20261227-11: the relay app's NowherePush registration, the profile's one ring address (relay_pair.go).
+		handleRelayPush(conn, r, dest, "s3")
+		return
+	}
+	if name == "RELAY-HERE" {
+		handleRelayHere(conn, dest, "s3")
+		return
+	}
+	if name == "RELAY-HERE-SET" {
+		handleRelayHereSet(conn, r, dest, "s3")
 		return
 	}
 	if name == "RELAY-OPEN" {
@@ -13772,6 +13851,20 @@ func handleLogin(conn net.Conn, dest string) {
 	}
 	if name == "RELAY-RING-CANCEL" {
 		handleRelayRingCancel(conn, r)
+		return
+	}
+	if name == "RELAY-ACCEPT" {
+		// NWP-20261227-15: call relay R5b, phone B's answer, hang-up and outcome (relay_verbs.go). They run free of
+		// sessionMu (concurrentSafeCmd).
+		handleRelayAccept(conn, r, dest)
+		return
+	}
+	if name == "RELAY-OUTCOME" {
+		handleRelayOutcome(conn, r, dest)
+		return
+	}
+	if name == "RELAY-HANGUP" {
+		handleRelayHangup(conn, r, dest)
 		return
 	}
 	if name == "PIN-STATUS" {
@@ -16367,6 +16460,8 @@ func resetSealSignals() {
 	sealScopes = "" // NWP-20261113-08: the last session's scope lines are not this one's
 	sealMu.Unlock()
 	resetStorageCount() // NWP-20261118-06: a new sign-in never reads the last session's storage count
+	// NWP-20261227-09: save-failing's streak and clock start with the session.
+	saveHealthReset(healthNow())
 }
 
 // resetSessionSignals clears what one identity's session must not hand to the next. NWP-20261005-16: split out
@@ -16869,7 +16964,7 @@ func runWorkerHeld(lane workerLane, dest, op, name, pass, uid, seSecret, kind, s
 		if stopOnGiveUp(op) && stopAbandonedWorker(lane, op, dl.endAt) {
 			clearHoldLandAfterStop(dest) // NWP-20261218-02: the killed hand-back wait cannot remove its own record
 		}
-		scrubGivenUpRequest(dest, lane, op) // NWP-20261219-01: drmparkpush's request and staged pass files (worker_stop.go)
+		scrubGivenUpRequest(dest, lane, op) // NWP-20261219-01, NWP-20261227-07: a drmparkpush or kspark request and staged pass files (worker_stop.go)
 		return "ERR-TIMEOUT"
 	}
 	idle := 0
@@ -17332,6 +17427,12 @@ func handleRoamIn(conn net.Conn, dest, name, pass, uid, seSecret, srcUnit string
 		// #81 item 3 (DIA-20260704-40): decrypt + stash the remembered session PIN. A failed read clears the stash
 		// and logs it; it no longer passes for "no PIN" in silence (NWP-20261011-25, stashRoamInPIN).
 		stashRoamInPIN(dest, "s3", name, pass, seKey)
+		// NWP-20261227-24 (docs/portable-keys.md §7.2): a profile whose port_root is On gets its key-root staged for
+		// this uid through roamd's stageroot, synchronously, so it is on the tmpfs before the reply lets the gate
+		// switch in. It never fails or holds the sign-in beyond its one worker call (answers 12 (b) and 14 (a)), and
+		// it never asserts over USB. No droproot here: the session is recorded by now, so its reap (cleanstorage's
+		// portroot_drop_uid) and the boot sweep remove the file on every later end, a failed stage included.
+		stagePortRootAtSignIn(dest, name, pass, uid, headVault, seKey)
 		// Auto-upgrade a legacy profile to the keyslot vault on first login (no re-encryption).
 		recovery := ""
 		func() {
@@ -20620,6 +20721,9 @@ func coldLockTeardown(dest, name, pass, uid string, bell <-chan struct{}) bool {
 	// NWP-20261219-01: push the DRM park btpark made, after the switch and the relay, before the sweep and the LOCK,
 	// with this request's own credentials, inside the hold (coldlock_drm.go). Bounded by roamd; never fails the lock.
 	coldLockDRMPush(dest, name, pass, uid, drmTie)
+	// NWP-20261227-07: then push the app keys (kspark) under the same rules and the same tie state, before the user is
+	// stopped (coldlock_keys.go). Bounded by its own deadline pair (worker_stop.go); never fails the lock.
+	coldLockKeysPush(dest, name, pass, uid, drmTie)
 	coldLockSweepMedia(dest, name, pass, uid)
 	// Flags BEFORE release: the LOCK is published while this teardown still holds the slot, so the next op in the
 	// queue sees it. The chooser takes it only once it has acked the SWITCH above (nextReapAction).
@@ -22286,6 +22390,7 @@ func recordSealLanded(out string) (seq int64) {
 	case strings.HasPrefix(v, "OK"):
 		sealStatus = "ok"
 		lastSealOKAt.Store(time.Now().Unix()) // #145 Signal 1: promoted on an OK verdict ONLY (NWP-20260901-27)
+		saveHealthLanded(healthNow())         // NWP-20261227-09: any landed save ends save-failing's streak and clock
 		seq = sealLandedSeq.Add(1)            // #55 (NWP-20261117-18): only a landed verdict moves the sequence
 	case v == "ERR-NOCREDIT":
 		sealStatus = "nocredit"
@@ -22794,11 +22899,14 @@ func syncLoop(dest string) {
 		wgen := walletGeneration(walletPathFor(dest)) // NWP-20261010-04: BEFORE the session read -- see maybePayRent
 		name, pass, uid := readRoamSession(dest)
 		if name == "" || uid == "" {
+			// NWP-20261227-09: no session, so no save-failing clock.
+			saveHealthIdle()
 			continue // nobody logged in -> nothing to seal
 		}
 		if localOnlySession(dest) {
 			continue // #4: throwaway -> LOCAL-ONLY, never sealed to the store (until PROMOTE)
 		}
+		saveHealthCycle() // NWP-20261227-09: one more periodic cycle of a session that is sealed to the store
 		// Don't pile a periodic seal on top of a logoff/manual seal already in flight. All roamd runs serialize
 		// on workerMu, so a periodic sync that fires mid-logoff would just queue BEHIND the logoff's own seal --
 		// and if it started first, the LOGOFF queues behind IT, stretching "Signing off…" by the whole sync
@@ -22864,6 +22972,7 @@ func syncLoop(dest string) {
 		saveHold, saveHoldLine = saveModeHoldStep(saveHold, reason)
 		logSaveHold(saveHoldLine)
 		if reason == saveHoldOff || reason == saveHoldWifi {
+			saveHealthDeferred(reason, healthNow()) // NWP-20261227-09: the user's save mode holds the save, not a fault
 			if saveHoldUpkeepAllowed() {
 				kickMediad(dest)
 				maybePayRent(dest, name, pass, wgen)
@@ -22877,6 +22986,7 @@ func syncLoop(dest string) {
 			// healthy idle one.
 			sealDeferCount.Add(1) // NWP-20260901-26: surfaced by SEAL-DELTA (S3); a skipped cycle was invisible
 			fmt.Fprintf(os.Stderr, "[logind] periodic seal deferred: %s\n", reason)
+			saveHealthDeferred(reason, healthNow()) // NWP-20261227-09: a hold by design settles; seal-in-flight does not
 			continue
 		}
 		// NWP-20261202-10 (docs/product-decisions.md, 2026-11-09 item 4): the change test. A cycle saves only when no
@@ -22901,6 +23011,7 @@ func syncLoop(dest string) {
 			fmt.Fprintf(os.Stderr, "[logind] periodic seal skipped: no change since the last landed save %d min ago (floor 60 min) (NWP-20261202-10)\n",
 				(time.Now().Unix()-lastLandedSealStartedAt.Load())/60)
 			periodicNoChangeSkips.Add(1)
+			saveHealthSettled(healthNow()) // NWP-20261227-09: an unchanged session is not a failed save
 			retrySessionWallet(dest, name, pass, seFromSession(dest), wgen, walletSignInWait)
 			kickMediad(dest)
 			maybePayRent(dest, name, pass, wgen)
@@ -22959,6 +23070,8 @@ func syncLoop(dest string) {
 		clearSealRunIf("periodic") // NWP-20260901-25/-26: only OUR announce -- never erase a logoff's that overwrote it
 		recordSeal(out)            // drives the chooser's "not backed up" notification, WITH the reason
 		noteSealLanded(periodicSealStartedAt.Load(), out)
+		// NWP-20261227-09: a failed or refused periodic save adds one to save-failing's streak.
+		saveHealthPeriodicVerdict(out)
 		periodicSealVerdict(dest, out) // NWP-20261202-10: the wallet stamp on a landed seal, the mark back on any other
 		fmt.Fprintf(os.Stderr, "[logind] periodic seal %q user %s -> %s%s\n", name, uid, sealVerdictLog(out),
 			sealSplitSuffixFor(out, split))
@@ -23313,6 +23426,7 @@ func handleBackup(conn net.Conn, dest string, stamp ...int64) {
 		// NWP-20261201-07: a tap during a running save JOINS it (backup_join.go), with the same reply.
 		if joinsRunningSave(why) {
 			fmt.Fprintf(os.Stderr, "[logind] manual backup joined the running save: %s, follow-up %s\n", why, followUp)
+			saveHealthFixIfFiring(uid) // NWP-20261227-09: the tap joined a save: save-failing's Fix
 			if queueSave {
 				goSafe("queued-backup", func() { runQueuedSave(dest, uid, after) })
 			}
@@ -23329,6 +23443,7 @@ func handleBackup(conn net.Conn, dest string, stamp ...int64) {
 	if waitBatch {
 		fmt.Fprint(os.Stderr, "[logind] manual backup waits for the re-key batch already running (NWP-20261206-13)\n")
 	}
+	saveHealthFixIfFiring(uid) // NWP-20261227-09: an accepted Back up now is save-failing's Fix
 	fmt.Fprint(conn, "OK\n"+backupWaitLine(waitBatch))
 	goSafe("manual-backup", func() {
 		// NWP-20260901-26: the clear lives in a defer WITH a recover, because this goroutine had neither --
@@ -24985,7 +25100,7 @@ func main() {
 	case "rec-base": // rec-base <store> <profile> <pass> <call|sms|contact|event>  (NWP-20261217-05: roamd's sign-in, the call log's base table; NWP-20261224-02: sms, the sms and mms base tables; NWP-20261225-06: contact, the contacts base table; NWP-20261225-08: event, the calendar's base table; off unless NOWHERE_CONVERGE)
 		os.Exit(recBaseRun(os.Args[2:], os.Stdin, os.Stdout))
 
-	case "rec-save": // rec-save <store> <profile> <pass> <call|commit>  (NWP-20261225-03: roamd's save, the call log folded into #rec; commit after the #rec push; exit 3 unless NOWHERE_CONVERGE=1)
+	case "rec-save": // rec-save <store> <profile> <pass> <call|sms|commit>  (NWP-20261225-03: roamd's save, the call log folded into #rec; NWP-20261228-05: sms, both text kinds; commit after the #rec push advances every kind; exit 3 unless NOWHERE_CONVERGE=1)
 		os.Exit(recSaveRun(os.Args[2:], os.Stdin, os.Stdout))
 
 	case "wallet-push": // wallet-push <store> <profile> <pass> <walletPath>   (seal the wallet to the store WITHOUT leasing -- seed/provision)

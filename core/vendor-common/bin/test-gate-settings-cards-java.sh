@@ -10,7 +10,8 @@
 # Airplane mode is a tile in the gate's shade, docs/product-decisions.md 2026-12-03), swMsg..timeRow in swCard (by the
 # addView chain, not by the text order); the name read (readConnectedSsid, NWP-20261225-14) inside the named Thread,
 # through getConfiguredNetworks by the connected id, never getSSID, a RuntimeException leaving null and nothing logged,
-# posted only while the screen is attached; the top back opens gateView; the tick
+# posted only while the screen is attached; the bottom Back opens gateView, after About, and there is no gsTopBack
+# (docs/product-decisions.md 2026-12-08); the tick
 # starts GONE, is hidden before every busy/error line on swMsg, and shows only for NONE outside a held verdict.
 # Every divider is gsDividerLp, a fixed 1dp (an empty View at WRAP measures 0 inside the ScrollView).
 #
@@ -105,7 +106,7 @@ fail() { echo "--- FAIL $1" >&2; bad=1; }
 
 # pins <ChooserActivity.java> -> 0 when every pin holds, 1 otherwise, 2 the method is missing
 pins() {
-  local f="$1" b raw bad=0 lw lr ll ls lc li la lt lab k x prev n wt cf sv rs
+  local f="$1" b raw bad=0 lw lr ll ls lc li la lt lab k x prev n wt cf sv rs bk
   raw=$(body "$f" 'private View buildSettingsScreen() {')
   [ -n "$raw" ] || { echo "--- FAIL buildSettingsScreen not found" >&2; return 2; }
   b=$(nocomment "$raw")
@@ -175,9 +176,21 @@ pins() {
   lr=$(body "$f" 'private LinearLayout.LayoutParams gsDividerLp() {')
   [ "$(count "$lr" 'return new LinearLayout.LayoutParams(MATCH, dp(1));')" = 1 ] || fail "DividerOneDp: gsDividerLp is not MATCH by dp(1)"
 
-  # TopBackGate: the top back returns to the gate
-  [ "$(count "$b" 'll.addView(gsTopBack(v -> setContentView(gateView)),')" = 1 ] || fail "TopBackGate: the top back does not open gateView"
-  [ "$(count "$b" 'buildOwnerMenu')" = 0 ] || fail "TopBackGate: Gate settings names buildOwnerMenu"
+  # BottomBackGate: the bottom Back returns to the gate, below About (docs/product-decisions.md 2026-12-08)
+  bk='        ll.addView(ownerBack("Back", v -> setContentView(gateView)), new LinearLayout.LayoutParams(MATCH, WRAP));'
+  n=$(printf '%s\n' "$b" | grep -cxF -e "$bk" || true)
+  if [ "${n:-0}" != 1 ]; then
+    fail "BottomBackGate: $n lines hold the bottom Back to gateView, want 1"
+  else
+    x=$(printf '%s\n' "$b" | grep -nxF -e "$bk" | head -1 | cut -d: -f1)
+    la=$(first "$b" 'gsRow(0, 0, AboutFacts.TITLE')
+    [ "$la" -gt 0 ] && [ "$x" -gt "$la" ] || fail "BottomBackGate: the bottom Back (line $x) is not after the About row (line $la)"
+  fi
+  [ "$(count "$b" 'buildOwnerMenu')" = 0 ] || fail "BottomBackGate: Gate settings names buildOwnerMenu"
+
+  # NoTopBack: gsTopBack is deleted with its one caller, and Settings draws no back arrow
+  [ "$(count "$(nocomment "$(cat "$f")")" 'gsTopBack')" = 0 ] || fail "NoTopBack: ChooserActivity.java still names gsTopBack"
+  [ "$(count "$b" 'ic_gate_back')" = 0 ] || fail "NoTopBack: buildSettingsScreen draws ic_gate_back"
 
   # IconStartsGone, IconGoneBeforeEveryStatus, IconOnlyForNone
   [ "$(count "$b" 'final android.widget.ImageView swCheckIcon = gsIcon(R.drawable.ic_gate_check, ACCENT);')" = 1 ] \
@@ -267,12 +280,15 @@ mut 'Y6 the apSw row restored in connCard' act 's/(\n        \}, "nowhere-gate-w
 mut 'Y16 readConnectedSsid logs the name' act 's/(\n(\s*)if \(c\.networkId == netId\) \{ raw = c\.SSID; break; \})/$1\n$2android.util.Log.i("NowhereChooser", "gate wifi " + raw);/' 'FAIL WifiNameThread' || fails=$((fails+1))
 mut 'Y7 autoSw outside card 2' act 's/swCard\.addView\(autoSw, asp\);/cards.addView(autoSw, asp);/' 'FAIL CardMembership: autoSw' || fails=$((fails+1))
 mut 'Y8 About dropped' act 's/\n        aboutCard\.addView\(gsRow\(0, 0, AboutFacts\.TITLE[^\n]*\n[^\n]*//' 'FAIL CardOrder' || fails=$((fails+1))
-mut 'Y9 the top back opens buildOwnerMenu' act 's/gsTopBack\(v -> setContentView\(gateView\)\)/gsTopBack(v -> setContentView(buildOwnerMenu()))/' 'FAIL TopBackGate' || fails=$((fails+1))
+mut 'Y9 the bottom Back opens buildOwnerMenu' act 's/(ll\.addView\(ownerBack\("Back", v -> setContentView\()gateView(\)\), new LinearLayout\.LayoutParams\(MATCH, WRAP\)\);)/$1buildOwnerMenu()$2/' 'FAIL BottomBackGate' || fails=$((fails+1))
 mut 'Y10 LIGHT subtle 0xFF9AA0A6' pal 's/(subtle\s*= light \? )0xFF5A6878/${1}0xFF9AA0A6/' 'FAIL contrast subtle on bg' || fails=$((fails+1))
 mut 'Y11 the failed tap check shows the tick over its error' act 's/\n(\s*)else swTick\.accept\(head\);/\n$1swTick.accept(head);/' 'FAIL CheckFailedNoneIconHidden' || fails=$((fails+1))
 mut 'Y12 settingVerdict leaves the tick up' act 's/(heldUntil\[0\] = android\.os\.SystemClock\.uptimeMillis\(\) \+ 10000;\n)\s*swCheckIcon\.setVisibility\(View\.GONE\);\n/$1/' 'FAIL SettingVerdictIconHidden' || fails=$((fails+1))
 mut 'Y13 the Software update divider at WRAP height' act 's/swCard\.addView\(gsDivider\(\), adl\);/swCard.addView(gsDivider(), gsGap(14));/' 'FAIL DividerOneDp' || fails=$((fails+1))
 mut 'Y14 gsDividerLp at WRAP height' act 's/return new LinearLayout\.LayoutParams\(MATCH, dp\(1\)\);/return new LinearLayout.LayoutParams(MATCH, WRAP);/' 'FAIL DividerOneDp' || fails=$((fails+1))
+mut 'Y17 the bottom Back placed above the title' act 's/\n        ll\.addView\(ownerBack\("Back", v -> setContentView\(gateView\)\), new LinearLayout\.LayoutParams\(MATCH, WRAP\)\);(?=\n)//; s/(\n        ll\.setPadding\(0, 0, 0, dp\(24\)\);\n)/$1        ll.addView(ownerBack("Back", v -> setContentView(gateView)), new LinearLayout.LayoutParams(MATCH, WRAP));\n/' 'FAIL BottomBackGate' || fails=$((fails+1))
+mut 'Y18 gsTopBack re-added' act 's/(\n    \/\*\* NWP-20261211-15: a B3 card)/\n    private View gsTopBack(View.OnClickListener onClick) { return null; }\n$1/' 'FAIL NoTopBack' || fails=$((fails+1))
+mut 'Y19 the Back removed' act 's/\n        ll\.addView\(ownerBack\("Back", v -> setContentView\(gateView\)\), new LinearLayout\.LayoutParams\(MATCH, WRAP\)\);\n/\n/' 'FAIL BottomBackGate' || fails=$((fails+1))
 mut 'Y15 the watcher restores the verdict and leaves the tick up' act 's/(StatusLine\.error\(swMsg, heldMsg\[0\]\);\n)\s*swCheckIcon\.setVisibility\(View\.GONE\);\n/$1/' 'FAIL SettingVerdictIconHidden' || fails=$((fails+1))
 
 echo "== control (a comment edit must survive)"
@@ -283,4 +299,4 @@ elif suite "$d" >/dev/null 2>&1; then echo "  survived  control (as it must)"
 else echo "  FAILED    control -- a comment edit broke the suite"; fails=$((fails+1)); fi
 
 [ "$fails" = 0 ] || { echo "FAILED: $fails mutant(s) or control not as required"; exit 1; }
-echo "== all 16 mutations convicted, the control survived"
+echo "== all 19 mutations convicted, the control survived"

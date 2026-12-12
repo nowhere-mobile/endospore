@@ -31,13 +31,28 @@
 #        on) is exempt.
 #   iv   a method that calls DaemonSocket.connect() is in none of ONE_LINE, MULTI or INLINE. A method that only
 #        calls the DaemonSocket helpers is a CALLER, checked call by call under i-iii, not a reader to classify.
-#   v    an ARG_DEPENDENT, INLINE, NONLITERAL or helper pin no longer matches anything in the sources, so a stale
-#        pin cannot pile up
+#   v    an ARG_DEPENDENT, INLINE, NONLITERAL, BUSY_READERS or helper pin no longer matches anything in the
+#        sources, so a stale pin cannot pile up
+#   vi   a call (literal, NONLITERAL or INLINE) names a verb of the daemon's TryLock set and its File:method is not
+#        in BUSY_READERS (NWP-20261227-05). Those verbs answer BUSY instead of waiting on sessionMu; backlog row
+#        "P1: every user-facing daemon read/write that times out fails SILENTLY, and the silence is
+#        indistinguishable from a real answer" (§B). A new sender says how it reads BUSY before CI passes:
+#          copy          a copy class renders BUSY as "nothing changed, try again"
+#          retry         the sender asks again while the reply is BUSY
+#          ignored-safe  the sender drops the reply, and a BUSY there loses nothing (the reason says why)
+#        The TryLock set is PARSED from core/agent/main.go (DAEMON_MAIN overrides the path): the name == "X"
+#        literals of the if that guards `if !sessionMu.TryLock()`. A BUSY_READERS entry whose class word is not one
+#        of the three, or a File:method listed twice, is a rule-vi finding too.
 # ARG_DEPENDENT carries the COUNT of one-line calls of the verb in that method. The exemption holds only while
 # the count equals the pin: REPORT-ISSUE is read one-line by the SEND and multi-line by the PREVIEW in the same
 # method, so a preview turned into sendDaemon (count 2) is a rule-i finding, not an exempt site.
 # CONTROLS: at least one ONE_LINE call, one MULTI call, and roundTripLines("GET-BINDINGS must be found, so
-# "no findings" can never mean "no input".
+# "no findings" can never mean "no input". The TryLock parse must find at least 25 verbs, BACKUP among them
+# (rule vi-control).
+#
+# NfcFido2.run(<activity>, "<VERB>\n", ...) sends its SECOND argument over the APDU shuttle, so rule vi reads that
+# argument as the verb (a non-literal one is rule iii unless NONLITERAL resolves it). At least one NfcFido2.run call
+# must be found (rule vi-control), so the scan never goes blind to that sender.
 #
 # LIMITS. Line-wise: a helper name split from its ( by a newline is missed (none exists). The scan cannot see the
 # daemon side: a verb whose daemon reply is multi-line but which NO chooser site reads multi-line is not in
@@ -55,6 +70,27 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 SRC="$HERE/src/com/nowhere/chooser"; MUTATE=0
 for a in "$@"; do case $a in --mutate) MUTATE=1 ;; *) SRC=$a ;; esac; done
 [ -d "$SRC" ] || { echo "no such directory: $SRC" >&2; exit 2; }
+MAIN_GO=${DAEMON_MAIN:-$HERE/../agent/main.go}
+[ -f "$MAIN_GO" ] || { echo "no such file: $MAIN_GO" >&2; exit 2; }
+
+# trylock_verbs <main.go>: the name == "X" literals of the if that guards the first `if !sessionMu.TryLock()`,
+# one per line (comment lines skipped). Prints nothing when that shape is not found; the scan's control fails then.
+trylock_verbs() {
+  awk '
+/^[ \t]*\/\// { next }
+{ L[++n] = $0 }
+/if !sessionMu\.TryLock\(\)/ && !t { t = n }
+END {
+  if (!t) exit 0
+  for (s = t - 1; s > 0; s--) if (L[s] ~ /^[ \t]*if name == "/) break
+  if (s == 0) exit 0
+  for (i = s; i < t; i++) {
+    x = L[i]
+    while (match(x, /name == "[A-Z0-9-]+"/)) { print substr(x, RSTART + 9, RLENGTH - 10); x = substr(x, RSTART + RLENGTH) }
+    if (L[i] ~ /\{[ \t]*$/) break
+  }
+}' "$1"
+}
 
 # name File. DaemonSocket helpers match the qualified form DaemonSocket.<name>( in every file; every other
 # helper is private and matches unqualified, in its own file only.
@@ -93,6 +129,10 @@ RelayRing:cancel -> RELAY-RING-CANCEL # RelayCalls.cancelFrame, a one-line ERR-O
 RelayHandoffReceiver:open -> RELAY-OPEN # RelayCalls.openFrame, a one-line reply (OK ring ... / OK cancel ... / ERR-...) (NWP-20261220-18)
 RelayHandoffReceiver:repair -> RELAY-PAIR # RelayCalls.pairFrame per SIM RELAY-STATUS lists on, a one-line OK / OK UNCHANGED / ERR-... reply (NWP-20261221-05)
 RelayHandoffReceiver:repairLater -> RELAY-ENDPOINT # RelayCalls.endpointFrame, a one-line OK / OK UNCHANGED / ERR-... / BUSY reply (NWP-20261224-11)
+RelayHandoffReceiver:accept -> RELAY-ACCEPT # RelayCalls.acceptFrame, a one-line OK sent / ERR-NOSESSION / ERR-OFF / DENIED / ERR reply (NWP-20261227-15)
+RelayHandoffReceiver:outcome -> RELAY-OUTCOME # RelayCalls.outcomeFrame, a one-line OK <class> / OK - / ERR-OFF / DENIED / ERR reply (NWP-20261227-15)
+RelayHandoffReceiver:hangup -> RELAY-HANGUP # RelayCalls.hangupFrame, a one-line OK / OK UNCHANGED / ERR-OFF / DENIED / ERR reply (NWP-20261227-15)
+RelayHandoffReceiver:push -> RELAY-PUSH # RelayCalls.pushFrame; one-line OK <b64> / OK OWN / ERR-... reply (NWP-20261227-11)
 ChooserActivity:buildOwnerInboxScreen -> GET-OWNER-INBOX # ownerInboxReq, read with roundTripLinesOrNull
 ChooserActivity:buildOwnerInboxItemScreen -> READ-OWNER-ITEM # ownerInboxReq, read with roundTripLines
 ChooserActivity:doGateRollback -> ROLLBACK-GATE # gateRollbackRequest
@@ -107,8 +147,10 @@ ProfileActivity:runTieVerb -> SE-TIE,SE-UNTIE # verb parameter
 ProfileActivity:addCreditsScreen -> CLAIM,CLAIM2 # PlanChoice.claimRequest
 ProfileActivity:buildStorageCard -> REPAIR-WALLET # WalletRepairCopy.CHECK_REQUEST / CONFIRM_REQUEST, one-line replies
 ProfileActivity:showConfirm -> GET-CLAIM-NOTICE,CLAIM-NOTICE-SHOWN # ClaimNoticeCopy.GET_REQUEST / ackRequest(n), one-line replies
+ProfileActivity:relayHereRow -> RELAY-HERE-SET # RelayCalls.hereSetFrame(off), a one-line OK / OK UNCHANGED / OK OWN / ERR-... reply (NWP-20261228-11)
 ProfileActivity:relayCallsRow -> RELAY-PAIR,RELAY-OFF # a ternary on the switch state: RelayCalls.pairFrame (NWP-20261220-18) or the RELAY-OFF literal, a one-line OK / OK UNCHANGED / ERR-... reply (NWP-20261217-11)
 ProfileActivity:addDeleteFolderLink -> DELETE-MEDIA-FOLDER # DeleteFolderPlan.queryRequest read with sendDaemonMulti (OK <token> <n>, then one line per file); applyRequest read with sendDaemon, a one-line OK <deleted> <skipped> <failed> / refusal reply (NWP-20261218-14)
+ProfileActivity:showPortableKeys -> PORTABLE-KEYS-SET # PortableKeys.setFrame(on), a one-line OK / ERR-NEEDKEY / ERR-ARG / ERR-NOSESSION / ERR-NOTSTORED / ERR / BUSY reply (NWP-20261228-18)
 ProfileActivity:probeSession -> GET-SESSION-TYPE,GET-OFFLINE,GET-SESSION-NAME,OTA-AFTER-LOGOFF # the Sender ProfileProbe.run asks (the verb comes from ProfileProbe), one-line replies; OTA-STATUS stays a literal roundTripLines
 TelArrival:untilAnswered -> SEAL-TEL,SEAL-MMS # telRequest / mmsRequest from SmsDeliverReceiver
 UnarchiveService:sweepAuto -> AUTO-SWEEP-APP # SweepOutcome.request, a one-line OK / ERR-ARG reply
@@ -133,8 +175,39 @@ RESTORE-ODDATA UnarchiveService:restoreOnlyLocked 1 # same: one name, one line; 
 RESTORE-ODDATA UnarchiveService:materializeLocked 1 # same: one name, one line
 RESTORE-ODDATA UnarchiveService:materializeMember 1 # same: one name, one line'
 # Every verb read through a MULTI helper.
+# File:method class # why. Every chooser sender of a TryLock verb (rule vi) and how it reads a BUSY reply.
+export BUSY_READERS='ChooserActivity:buildBindSimScreen copy # SET-SIM-RELAY RelaySwitch.afterSet, SET-BINDING result BUSY, DELETE-BINDING and SET-SIM-MINE BindingMarks: "busy, try again"
+ChooserActivity:confirmRepairBindings copy # BindingsRepair.outcome: "the phone is busy — try again"
+HealthFixReceiver:backupUntilNotBusy retry # BACKUP, the Back up now of the save-failing notice: asked again while BUSY, 3 asks 2000 ms apart (NWP-20261227-10)
+ProfileActivity:addCreditsScreen retry # backupUntilTaken asks BACKUP again on BUSY or no answer (NWP-20261227-05)
+ProfileActivity:applyStorageDrop copy # EXPECT-SHRINK: StorageDropCopy.line, a WARNING that nothing was turned off
+ProfileActivity:confirmRemoveKey copy # REMOVE-FIDO2-KEY: Fido2KeyList, a BUSY is "nothing changed"
+ProfileActivity:doBackup copy # BACKUP: BackupNowReply, a BUSY save-in-flight joins it, any other BUSY is "busy, try again"
+ProfileActivity:doDeleteSnapshot copy # DELETE-SNAPSHOT: SnapshotCopy, "busy right now, nothing was deleted"
+ProfileActivity:doLogoffImpl ignored-safe # EXPECT-SHRINK and EXPECT-SHRINK-INFERRED: the seal is refused and the old head survives; the next logoff retries
+ProfileActivity:doRollback copy # ROLLBACK: SnapshotCopy, "busy right now, nothing was restored"
+ProfileActivity:endUnsaved copy # END-UNSAVED: endUnsavedReplyMessage
+ProfileActivity:openRelayCalls retry # RELAY-STATUS: four asks two seconds apart while BUSY or empty; RELAY-HERE: RelayCalls.untilNotBusy, 4 asks 2000 ms apart (NWP-20261228-11)
+ProfileActivity:probeRelayCalls retry # RELAY-STATUS: RelayCalls.untilNotBusy, 4 asks 2000 ms apart (NWP-20261227-05)
+ProfileActivity:relayCallsRow copy # RELAY-PAIR / RELAY-OFF: RelayCalls.toggled gives REVERT, the switch flips back with RELAY_FAILED
+ProfileActivity:relayHereRow copy # RELAY-HERE-SET: RelayCalls.toggled gives REVERT, the switch flips back with RELAY_FAILED (NWP-20261228-11)
+ProfileActivity:rereadRelayHere retry # RELAY-STATUS and RELAY-HERE: RelayCalls.untilNotBusy, 4 asks 2000 ms apart each (NWP-20261227-05, NWP-20261228-11; rereadRelayCalls hands its re-read here)
+ProfileActivity:restartUnsaved copy # RESTART-UNSAVED: endUnsavedReplyMessage
+ProfileActivity:runTieVerb copy # SE-TIE / SE-UNTIE: TieCopy, "busy saving, nothing changed"
+ProfileActivity:sessionSimRow retry # RELAY-STATUS: RelayCalls.untilNotBusy, 4 asks 2000 ms apart (NWP-20261227-05)
+ProfileActivity:showAddSecurityKey copy # ENROLL-FIDO2: Fido2KeyList.enrollText; FIDO2-NFC-ENROLL-FINISH (NfcFido2.run): Fido2KeyList.nfcFinishText; both "busy saving, nothing changed"
+ProfileActivity:showChangePass copy # ROTATE: RotateCopy, "a save is running right now"
+ProfileActivity:showDeleteConfirm copy # DELETE: deleteSucceeded is false, the failure copy names BUSY
+ProfileActivity:showPortableKeys retry # PORTABLE-KEYS-STATUS and -SET through RelayCalls.untilNotBusy, 4 asks 2000 ms apart; a last BUSY shows BUSY_LINE (NWP-20261228-18)
+ProfileActivity:showSessionPin copy # SET-PIN: PinCopy, "a save is running, nothing changed"
+RelayHandoffReceiver:repair retry # RELAY-STATUS and each RELAY-PAIR through RelayCalls.untilNotBusy (NWP-20261224-11)
+RelayHandoffReceiver:repairAtSignIn retry # RELAY-ENDPOINT-GET through RelayCalls.untilNotBusy
+RelayHandoffReceiver:push retry # RELAY-PUSH through RelayCalls.untilNotBusy; a BUSY wrote nothing (NWP-20261227-11)
+RelayHandoffReceiver:repairLater retry # RELAY-ENDPOINT through RelayCalls.untilNotBusy
+RelayHandoffReceiver:state copy # RELAY-STATUS: RelayCalls.stateWord gives the relay app "unknown", never "off"
+ShrinkAndroidSender:send retry # EXPECT-SHRINK-ANDROID: a BUSY keeps the state and the sender asks again (NWP-20261210-01)'
 export KNOWN_MULTI='FETCH-APP FETCH-ICON GET-APPS GET-BINDINGS GET-CATALOG GET-DISCARD-NOTICE GET-DISCARD-NOW GET-DOZE-APPS GET-HEALTH GET-INGEST GET-LOGOFF-REFUSAL
-GET-MEDIA-APP-PROGRESS GET-MEDIA-STATUS GET-OTA-TIME GET-OWNER-INBOX GET-PREFS GET-REC-PLAN GET-RELOGIN GET-SEAL-BLIND
+GET-MEDIA-APP-PROGRESS GET-MEDIA-STATUS GET-OTA-TIME GET-OWNER-INBOX GET-PREFS GET-REC-PLAN GET-REC-TEXT-PLAN GET-RELOGIN GET-SEAL-BLIND
 GET-SNAPSHOTS GET-STORAGE-BREAKDOWN GET-STORAGE-BREAKDOWN-CACHED GET-STORE GET-TELINGEST GET-WIFI-MIRROR GRANT-PERMS LIST-FIDO2
 LIST-MEDIA-APPS LIST-UNITS OTA-NOTES OTA-STATUS READ-OWNER-ITEM RELAY-STATUS REPORT-ISSUE RESTORE-ODDATA
 SEAL-DELTA SEAL-DELTA-WALK SEARCH-APPS SE-PROGRESS TEL-LIVE-OWNED TEL-OWNED-ICCIDS TEL-OWNED-LABELS'
@@ -197,9 +270,19 @@ function addfind(file, ln, verb, helper, rule) {
   printf "%s:%s %s %s rule %s\n", file, ln, verb, helper, rule
   nfind++
 }
+# busy(): rule vi for one TryLock verb sent from member mem.
+function busy(file, ln, verb, helper, mem) {
+  if (mem in BR) BRUSED[mem] = 1
+  else addfind(file ".java", ln, verb, helper, "vi in " mem)
+}
 BEGIN {
   loadlist("ONE_LINE", L1); loadlist("MULTI", LM); loadlist("INLINE", LI)
-  loadlist("NONLITERAL", LN); loadlist("ARG_DEPENDENT", LA)
+  loadlist("NONLITERAL", LN); loadlist("ARG_DEPENDENT", LA); loadlist("TRYLOCK", LT); loadlist("BUSY_READERS", LB)
+  for (i = 1; i <= LT[0]; i++) TL[LT[i]] = 1
+  for (i = 1; i <= LB[0]; i++) { split(LB[i], ar, " ")
+    if (ar[1] in BR) addfind(ar[1], "-", "-", "BUSY_READERS listed twice", "vi")
+    if (ar[2] != "copy" && ar[2] != "retry" && ar[2] != "ignored-safe") addfind(ar[1], "-", ar[2], "BUSY_READERS class word", "vi")
+    BR[ar[1]] = ar[2] }
   for (i = 1; i <= L1[0]; i++) { split(L1[i], ar, " "); H[ar[1], ar[2]] = "O"; HF[ar[1] SUBSEP ar[2]] = 1 }
   for (i = 1; i <= LM[0]; i++) { split(LM[i], ar, " "); H[ar[1], ar[2]] = "M" }
   for (i = 1; i <= LI[0]; i++) { split(LI[i], ar, " "); INL[ar[1]] = ar[2] }
@@ -212,7 +295,8 @@ BEGIN {
 FNR == 1 { nf++; fname[nf] = FILENAME; sub(/^.*\//, "", fname[nf]); sub(/\.java$/, "", fname[nf]); cnt[nf] = 0 }
 { cnt[nf]++; src[nf, cnt[nf]] = code($0) }
 END {
-  nfind = 0; nOne = 0; nMulti = 0; ctlBind = 0
+  # nfind is NOT reset here: BEGIN's BUSY_READERS checks (class word, listed twice) have already counted.
+  nOne = 0; nMulti = 0; ctlBind = 0; nnfc = 0
   # pass 1: members, calls, connect() lines, string verbs per member
   for (fi = 1; fi <= nf; fi++) {
     F = fname[fi]; cur = ""
@@ -241,13 +325,25 @@ END {
         rest = substr(t, RSTART + RLENGTH)
         t = rest
         helperfile = ""; name = tok
+        if (tok == "NfcFido2.run") {
+          # the verb is the SECOND argument: the text after the first comma (the first argument is the activity)
+          a = rest
+          if (match(a, /^[^,()]*,/)) a = trim(substr(a, RLENGTH + 1)); else a = ""
+          if (a == "") {
+            for (k = n + 1; k <= cnt[fi]; k++) { a = trim(src[fi, k]); if (a != "") break }
+          }
+          nnfc++; zF[nnfc] = F; zL[nnfc] = n; zM[nnfc] = cur
+          if (substr(a, 1, 1) == "\"") { zLit[nnfc] = 1; zV[nnfc] = verbOf(a) } else { zLit[nnfc] = 0; zV[nnfc] = "?" }
+          continue
+        }
         if (tok ~ /^DaemonSocket\./) { name = substr(tok, 14); helperfile = "DaemonSocket" }
         else if (tok ~ /\./) continue
         else helperfile = F
         if (!((name, helperfile) in H)) continue
-        # declaration: a type word before the name and the line opens a body / throws
+        # declaration: a type word before the name and the line opens a body / throws. A lambda arrow before the
+        # name is a call, not a type (NWP-20261227-05: backupUntilTaken(() -> sendDaemon("BACKUP\n"), .., ms -> {).
         p2 = pre; sub(/[ \t]+$/, "", p2)
-        if (p2 != "" && p2 ~ /[A-Za-z0-9_>\]]$/ && p2 !~ /(^|[^A-Za-z0-9_])(return|new|else|throw|case)$/ && (s ~ /\{[ \t]*$/ || s ~ /throws/)) continue
+        if (p2 != "" && p2 ~ /[A-Za-z0-9_>\]]$/ && p2 !~ /->$/ && p2 !~ /(^|[^A-Za-z0-9_])(return|new|else|throw|case)$/ && (s ~ /\{[ \t]*$/ || s ~ /throws/)) continue
         # first argument
         a = trim(rest)
         if (a == "") {
@@ -266,6 +362,11 @@ END {
   # pass 2: rules over the calls
   for (c = 1; c <= nc; c++) {
     F = cF[c]; mem = F ":" cM[c]; v = cV[c]
+    # rule vi: the verbs this call sends (a helper's own body passes its parameter on and sends nothing itself)
+    if (cLit[c]) { nsv = 1; sv[1] = v }
+    else if (!((cM[c], F) in H) && (mem in NL)) nsv = split(NL[mem], sv, ",")
+    else nsv = 0
+    for (j = 1; j <= nsv; j++) if (sv[j] in TL) busy(F, cL[c], sv[j], cH[c], mem)
     if (!cLit[c]) {
       # a helper's own body passes its parameter on
       if ((cM[c], F) in H) continue
@@ -280,6 +381,14 @@ END {
       addfind(F ".java", cL[c], v, cH[c], "i in " mem)
     }
   }
+  # rule vi (and iii) for NfcFido2.run senders: the second argument is the verb sent over the APDU shuttle
+  for (z = 1; z <= nnfc; z++) {
+    mem = zF[z] ":" zM[z]
+    if (zLit[z]) { if (zV[z] in TL) busy(zF[z], zL[z], zV[z], "NfcFido2.run", mem); continue }
+    if (mem in NL) { NLUSED[mem] = 1; nv = split(NL[mem], vs, ","); for (j = 1; j <= nv; j++) if (vs[j] in TL) busy(zF[z], zL[z], vs[j], "NfcFido2.run", mem); continue }
+    addfind(zF[z] ".java", zL[z], "?", "NfcFido2.run", "iii in " mem)
+  }
+  for (key in INL) if (INL[key] in TL && (key in CONN)) { split(key, kp, ":"); busy(kp[1], CONNLINE[key], INL[key], "INLINE", key) }
   # rule iv: readers
   for (key in CONN) {
     split(key, kp, ":"); F = kp[1]; mname = kp[2]
@@ -295,23 +404,28 @@ END {
   }
   for (key in NL) if (!(key in NLUSED)) { split(key, kp, ":"); addfind(kp[1] ".java", "-", NL[key], "NONLITERAL " key, "v") }
   for (hk in H) { split(hk, kp, SUBSEP); if (!((kp[2] ":" kp[1]) in MEM)) addfind(kp[2] ".java", "-", kp[1], "helper", "v") }
+  for (key in BR) if (!(key in BRUSED)) { split(key, kp, ":"); addfind(kp[1] ".java", "-", BR[key], "BUSY_READERS " key, "v") }
   # controls
   if (nOne == 0) { print "CONTROL FAIL: no ONE_LINE call found"; nfind++ }
   if (nMulti == 0) { print "CONTROL FAIL: no MULTI call found"; nfind++ }
   if (!ctlBind) { print "CONTROL FAIL: roundTripLines(\"GET-BINDINGS not seen as a MULTI call"; nfind++ }
+  nt = 0; for (v in TL) nt++
+  if (nt < 25 || !("BACKUP" in TL)) { printf "CONTROL FAIL: the TryLock parse of main.go found %d verb(s)%s rule vi-control\n", nt, ("BACKUP" in TL) ? "" : ", BACKUP not among them"; nfind++ }
+  if (nnfc == 0) { print "CONTROL FAIL: no NfcFido2.run call found rule vi-control"; nfind++ }
   nv = 0; for (v in SEENVERB) nv++
   if (nfind > 0) { printf "FAIL: %d finding(s)\n", nfind; exit 1 }
-  printf "PASS: %d one-line calls, %d multi calls, %d multi verbs\n", nOne, nMulti, nv
+  nbr = 0; for (key in BR) nbr++
+  printf "PASS: %d one-line calls, %d multi calls, %d multi verbs, %d TryLock verbs, %d BUSY readers, %d NfcFido2.run calls\n", nOne, nMulti, nv, nt, nbr, nnfc
 }
 AWK_END
 )
 
-# scan <dir>: print findings, return non-zero on any finding or failed control.
+# scan <dir> [<main.go>]: print findings, return non-zero on any finding or failed control.
 scan() {
-  local dir=$1 f
+  local dir=$1 main=${2:-$MAIN_GO} f
   local files=()
   for f in "$dir"/*.java; do files+=("$f"); done
-  awk "$AWK_PROG" "${files[@]}"
+  TRYLOCK=$(trylock_verbs "$main") awk "$AWK_PROG" "${files[@]}"
 }
 
 out=$(scan "$SRC"); rc=$?
@@ -322,11 +436,12 @@ printf '%s\n' "$out"
 # --mutate: each mutant is applied to a COPY of the sources and must make the scan fail with its own rule.
 FAILS=0
 bad() { echo "FAIL $1"; FAILS=$((FAILS + 1)); }
-# convict <Mn> <rule> <dir>: the scan of <dir> must exit non-zero and print a finding for <rule>.
+# convict <Mn> <rule> <dir> [<main.go>]: the scan must exit non-zero and print a finding (or, for vi-control, the
+# control line) for <rule>.
 convict() {
-  local id=$1 rule=$2 dir=$3 res rc2 o
+  local id=$1 rule=$2 dir=$3 main=${4:-$MAIN_GO} res rc2 o
   o=$(mktemp -p "$W") || { bad "$id: no temp"; return; }
-  scan "$dir" > "$o"; rc2=$?
+  scan "$dir" "$main" > "$o"; rc2=$?
   res=$(grep -E " rule $rule( |\$)" "$o")
   if [ "$rc2" -ne 0 ] && [ -n "$res" ]; then echo "CONVICTED $id (rule $rule)"
   else bad "$id: the scan did not fail with rule $rule (exit $rc2)"; fi
@@ -363,6 +478,21 @@ plant M5 GateAlarmActivity.java '    private static String m5Probe() throws Exce
 mutant M6 ProfileActivity.java 's/sendDaemonMulti("REPORT-ISSUE\\n"/sendDaemon("REPORT-ISSUE\\n"/' && convict M6 i "$MDIR"
 mutant M7 ProfileActivity.java '/sendDaemon("REPORT-ISSUE\\n" + reportRequestJson(noteText, false)/d' && convict M7 v "$MDIR"
 mutant M8 ChooserActivity.java 's/DaemonSocket\.roundTripLines("GET-MEDIA-STATUS\\n"/DaemonSocket.roundTrip("GET-MEDIA-STATUS\\n"/' && convict M8 i "$MDIR"
+# NWP-20261227-05, rule vi: a new TryLock sender nobody classified; a BUSY_READERS pin that sends nothing; a main.go
+# whose TryLock if the parse cannot find (a copy of main.go, never the real one).
+plant V1 GateAlarmActivity.java '    void v1Pin() { DaemonSocket.roundTrip("SET-PIN\n1234\n", 5000); }' && convict V1 vi "$MDIR"
+V2D=$(mktemp -d -p "$W") && cp "$SRC"/*.java "$V2D"/ && \
+  BUSY_READERS="$BUSY_READERS
+GateAlarmActivity:onCreate copy # sends nothing" convict V2 v "$V2D"
+# RF-001/RF-002 (review of NWP-20261227-05): an unlisted NFC sender of a TryLock verb; a BUSY_READERS class word
+# that is not copy / retry / ignored-safe; a File:method listed twice.
+plant V4 GateAlarmActivity.java '    void v4Nfc(android.app.Activity a) { NfcFido2.run(a, "FIDO2-NFC-ENROLL-FINISH\n", (ok, d) -> {}); }' && convict V4 vi "$MDIR"
+V5B=${BUSY_READERS/ProfileActivity:addCreditsScreen retry/ProfileActivity:addCreditsScreen invalid}
+if [ "$V5B" = "$BUSY_READERS" ]; then bad "V5: mutant changed nothing"; else BUSY_READERS=$V5B convict V5 vi "$SRC"; fi
+BUSY_READERS="$BUSY_READERS
+ProfileActivity:doBackup copy # listed twice" convict V6 vi "$SRC"
+V3M=$(mktemp -p "$W") && sed 's/if !sessionMu\.TryLock() {/if !sessionMu.tryLockNamed() {/' "$MAIN_GO" > "$V3M"
+if cmp -s "$MAIN_GO" "$V3M"; then bad "V3: mutant changed nothing"; else convict V3 vi-control "$SRC" "$V3M"; fi
 
 if [ "$FAILS" -ne 0 ]; then echo "FAIL: $FAILS mutant check(s) failed"; exit 1; fi
 echo "OK: all mutants convicted"

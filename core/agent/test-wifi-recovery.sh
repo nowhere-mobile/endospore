@@ -5,16 +5,39 @@
 # wifirecovery lane. --mutate re-runs it with each rule broken in turn. Each mutant must be CONVICTED by the `--- FAIL`
 # of the test named in its label; a mutant that fails to apply or to compile is a failure, never a pass.
 # The pristine sources live under one temp root; the EXIT trap restores them and removes the root.
+# NWP-20261228-23: the plain run and every mutant run get their own TMPDIR inside that root ($T). An entry left there
+# after a run is a failure (`LEFT <label>: <names>`), so a test that leaves its t.TempDir() behind fails here and not
+# only in the box's per-step leak check. A planted entry is the check's control, once per invocation.
 set -uo pipefail
 cd "$(dirname "$0")"
 . ./suite-report.sh
 W=$(mktemp -d) || exit 2
 FILES=(wifi_recovery.go main.go)
 trap 'for f in "${FILES[@]}"; do [ -f "$W/$f" ] && cp -f "$W/$f" "$f"; done; rm -rf "$W"' EXIT
-RUN=(go test -count=1 -run 'WifiRecovery|GateLog|LaneMembership' .)
+T="$W/tmp"
+mkdir "$T" || exit 2
+RUN=(go test -count=1 -timeout 300s -run 'WifiRecovery|GateLog|LaneMembership' .)
 
-out=$("${RUN[@]}" 2>&1); rc=$?
+left() { # left <label>: fails, naming every entry, when the run left anything in $T; then empties $T for the next run
+  local label="$1" names
+  names=$(ls -A "$T")
+  [ -z "$names" ] && return 0
+  echo "  LEFT $label: $(tr '\n' ' ' <<<"$names")"
+  rm -rf "$T" && mkdir "$T"
+  return 1
+}
+
+# The control: the check must report an entry planted where a run would leave one, and empty $T after.
+mkdir "$T/wifi-recovery-control"
+ctl=$(left control); crc=$?
+if [ "$crc" -eq 0 ] || [[ "$ctl" != *'LEFT control: wifi-recovery-control'* ]] || [ -n "$(ls -A "$T")" ]; then
+  echo "FAILED: the leftover check did not report a planted entry (rc=$crc): $ctl"; exit 1
+fi
+
+out=$(TMPDIR="$T" "${RUN[@]}" 2>&1); rc=$?
+lrc=0; left "plain run" || lrc=1
 report_plain_run "$rc" "$out" || exit 1
+[ "$lrc" -eq 0 ] || { echo FAILED; exit 1; }
 [ "${1:-}" = --mutate ] || exit 0
 
 for f in "${FILES[@]}"; do cp "$f" "$W/$f"; done
@@ -32,7 +55,8 @@ PY
   then
     echo "  INERT     $label -- the mutation did not apply"; fails=$((fails+1))
   else
-    res=$("${RUN[@]}" 2>&1); rrc=$?
+    res=$(TMPDIR="$T" "${RUN[@]}" 2>&1); rrc=$?
+    left "$label" || fails=$((fails+1))
     if [[ "$res" == *'build failed'* || "$res" == *'[setup failed]'* ]]; then
       echo "  BROKEN    $label -- the mutant did not compile"; tail -n 15 <<<"$res"; fails=$((fails+1))
     elif [ "$rrc" -ne 0 ] && [[ "$nl$res" == *"$nl--- FAIL: $want "* ]]; then
@@ -81,4 +105,6 @@ mut "M17 the old bool: a SWITCH after an ACKed SWITCH reads as a redelivery -> T
   'first = wifiRecSwitchOfferedGen == 0\n\t\twifiRecSwitchOfferedGen = 1\n\t} else {\n\t\twifiRecSwitchOfferedGen = 0\n\t}'
 mut "M18 the ACK retires the SWITCH without a new generation -> TestWifiRecoverySwitchGenAtEveryWrite" TestWifiRecoverySwitchGenAtEveryWrite main.go \
   '(\t\tif pendingSwitchUID == uid \{\n)\t\t\tpendingSwitchGen\+\+[^\n]*\n(\t\t\tpendingSwitchUID = ""\n\t\t\tremovalSwitched)' '\1\2'
+mut "M19 a superseded observation's gate.log status line dropped -> TestWifiRecoveryNextQueuedSwitch" TestWifiRecoveryNextQueuedSwitch wifi_recovery.go \
+  '\tgateLog\("wifi-recovery-status", "n", int\(status\)\)' '\tif !o.superseded {\n\t\tgateLog("wifi-recovery-status", "n", int(status))\n\t}'
 [ "$fails" -eq 0 ] && echo "== all mutations convicted" || { echo "== $fails mutation(s) not convicted"; exit 1; }

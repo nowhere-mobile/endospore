@@ -4,8 +4,11 @@ import (
 	"bufio"
 	"bytes"
 	"crypto/ecdh"
+	"crypto/hmac"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,6 +16,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 	"unicode"
@@ -55,12 +59,19 @@ type relayPair struct {
 // relaySealed is the plaintext of vault.Relay. Ep (NWP-20261223-06, docs/product-decisions.md 2026-12-01, answer 1)
 // is the profile's current ring endpoint, kept so phone A's chooser can re-pair at sign-in after phone B's endpoint
 // rotated. A field sealed before it existed opens with Ep "": omitempty keeps such a field byte-identical until a write.
+//
+// Push and Here (NWP-20261227-11, docs/product-decisions.md 2026-12-07, docs/call-relay.md 6.2): Push is the relay
+// app's NowherePush registration, the profile's ONE ring address (relayPushOK: "nr1|<gateway token>|<stream
+// secret>|<endpoint>"), kept first-wins by RELAY-PUSH; Ep is its endpoint. It is a stream credential: never logged.
+// Here lists the phones set not to ring (relayHereTag), sorted, no repeats. An older field opens with both empty.
 type relaySealed struct {
 	V    int             `json:"v"`
 	Priv string          `json:"priv"` // base64 raw X25519 private key
 	Pub  string          `json:"pub"`  // base64 raw X25519 public key
 	Sims []relaySimEntry `json:"sims"`
-	Ep   string          `json:"ep,omitempty"` // the profile's current ring endpoint, "" when none is kept
+	Ep   string          `json:"ep,omitempty"`   // the profile's current ring endpoint, "" when none is kept
+	Push string          `json:"push,omitempty"` // the relay's NowherePush registration, "" when none is kept
+	Here []string        `json:"here,omitempty"` // the relayHereTag of every phone set not to ring
 }
 
 // relaySimEntry is one SIM the profile relays: the profile switch for that SIM is on.
@@ -95,6 +106,87 @@ func relayEndpointOK(ep string) bool {
 		}
 	}
 	return true
+}
+
+// relayPushMax bounds a NowherePush registration blob (RELAY-PUSH), in bytes.
+const relayPushMax = 1200
+
+// relayPushTokenOK reports whether s is a registration token: 1-64 characters of [A-Za-z0-9_-].
+func relayPushTokenOK(s string) bool {
+	if len(s) < 1 || len(s) > 64 {
+		return false
+	}
+	for _, c := range s {
+		if !(c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '_' || c == '-') {
+			return false
+		}
+	}
+	return true
+}
+
+// relayPushParse splits a registration blob, "nr1|<gateway token>|<stream secret>|<endpoint>": ok only for at most
+// relayPushMax bytes, exactly four fields, two tokens relayPushTokenOK takes and a non-empty endpoint relayEndpointOK
+// takes (it refuses '|', white space and control characters, so the blob is one line of four fields).
+func relayPushParse(b string) (token, endpoint string, ok bool) {
+	if len(b) > relayPushMax {
+		return "", "", false
+	}
+	f := strings.Split(b, "|")
+	if len(f) != 4 || f[0] != "nr1" || !relayPushTokenOK(f[1]) || !relayPushTokenOK(f[2]) || f[3] == "" || !relayEndpointOK(f[3]) {
+		return "", "", false
+	}
+	return f[1], f[3], true
+}
+
+// relayPushOK reports whether b is a registration blob RELAY-PUSH keeps.
+func relayPushOK(b string) bool {
+	_, _, ok := relayPushParse(b)
+	return ok
+}
+
+// relayHereTag is this phone's entry in relaySealed.Here: hex(HMAC-SHA256(the profile's relay private key,
+// "nowhere-relay-here-v1|" + unit))[:32], unit being deviceUnitID(). The vault names no phone in the clear, and two
+// profiles' tags for one phone do not match. "" when the key does not decode.
+func relayHereTag(rs *relaySealed, unit string) string {
+	key := key32(rs.Priv)
+	if key == nil {
+		return ""
+	}
+	m := hmac.New(sha256.New, key)
+	m.Write([]byte("nowhere-relay-here-v1|" + unit))
+	return hex.EncodeToString(m.Sum(nil))[:32]
+}
+
+// relayHereHas reports whether the Here list holds tag.
+func relayHereHas(here []string, tag string) bool {
+	for _, h := range here {
+		if h == tag {
+			return true
+		}
+	}
+	return false
+}
+
+// relayHereWith is the Here list with tag added (on=false: do not ring here) or removed (on=true), sorted, no repeats.
+func relayHereWith(here []string, tag string, on bool) []string {
+	set := map[string]bool{}
+	for _, h := range here {
+		set[h] = true
+	}
+	if on {
+		delete(set, tag)
+	} else {
+		set[tag] = true
+	}
+	out := make([]string, 0, len(set))
+	for h := range set {
+		out = append(out, h)
+	}
+	sort.Strings(out)
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 // isRef64 reports whether s has the shape of a profileRefV2: exactly 64 lower-case hex characters.
@@ -610,6 +702,21 @@ func ownedBinding(iccid, ref string) (simBinding, bool) {
 	return simBinding{}, false
 }
 
+// relayOwnPhone reports whether this phone is phone A for the profile ref: a good bindings.conf line here has ref
+// among its owners, whatever the SIM (NWP-20261227-11). The SIM's own phone rings the others and never streams on the
+// profile's ring address, so it never writes that address (RELAY-PUSH, RELAY-ENDPOINT answer OK OWN) and is never
+// set not to ring (RELAY-HERE answers OK own).
+func relayOwnPhone(ref string) bool {
+	for _, b := range readBindingsState().lines {
+		for _, o := range b.Owners {
+			if o.ProfileRef == ref {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // ---- the session verbs ----
 
 // relaySession is the shared gate of the session verbs (RELAY-PAIR, RELAY-OFF, RELAY-STATUS, RELAY-ENDPOINT,
@@ -653,10 +760,13 @@ func relayReply(conn net.Conn, verb, class, reply string) {
 // record of the pairing. Replies OK | OK UNCHANGED | ERR-OFF | ERR-NOTOWNER | ERR-NOSESSION | DENIED | ERR-NOTSTORED | ERR.
 // ERR-OFF is the flag off (relay_flag.go): it comes after the two argument lines are read and before the session check.
 // OK UNCHANGED (NWP-20261223-06) is an unchanged pairing: this phone's record for (SIM, profile) already holds the
-// endpoint and the profile's public key, the vault's entry for the SIM names that record's device key, and a non-empty
-// endpoint is the one the vault already keeps. Then no device key is minted and nothing is written, so the chooser's sign-in
-// re-pair costs nothing when phone B's endpoint did not rotate. A non-empty endpoint it pairs becomes the vault's kept
-// endpoint (Ep); an empty one never clears it.
+// pairing endpoint (below) and the profile's public key, and the vault's entry for the SIM names that record's device
+// key. Then no device key is minted and nothing is written, so the chooser's sign-in re-pair
+// costs nothing when the profile's ring address did not rotate.
+// NWP-20261227-11 (docs/product-decisions.md 2026-12-07): RELAY-PAIR is always phone A (it needs ownedBinding), and the
+// SIM's own phone never hands its endpoint in. The pairing endpoint is the vault's kept one (Ep) when it keeps one, the
+// argument only when it keeps none; RELAY-PAIR never writes Ep. Only the other phones' relay apps write it
+// (RELAY-PUSH, and RELAY-ENDPOINT for an older relay app).
 func handleRelayPair(conn net.Conn, r *bufio.Reader, dest, base string) {
 	const verb = "relay-pair"
 	iccid, ok1 := relayArg(r)
@@ -703,7 +813,11 @@ func handleRelayPair(conn net.Conn, r *bufio.Reader, dest, base string) {
 			if !owned {
 				return errRelayNotOwner
 			}
-			if rec, ok := relayPairFor(tag, ref); ok && rec.Endpoint == ep && rec.RelayPub == rs.Pub && (ep == "" || rs.Ep == ep) {
+			pairEp := ep // the argument only when the vault keeps no endpoint
+			if rs.Ep != "" {
+				pairEp = rs.Ep
+			}
+			if rec, ok := relayPairFor(tag, ref); ok && rec.Endpoint == pairEp && rec.RelayPub == rs.Pub {
 				if i := rs.entry(tag); i >= 0 && rs.Sims[i].Dev == rec.DevPub {
 					return errRelayUnchanged // an unchanged pairing: no device key is minted and nothing is written
 				}
@@ -713,7 +827,7 @@ func handleRelayPair(conn net.Conn, r *bufio.Reader, dest, base string) {
 				return err
 			}
 			wrote = true
-			if err := putRelayPair(relayPair{Tag: tag, Ref: ref, RelayPub: rs.Pub, Endpoint: ep, DevPub: dpub, DevPriv: dpriv}); err != nil {
+			if err := putRelayPair(relayPair{Tag: tag, Ref: ref, RelayPub: rs.Pub, Endpoint: pairEp, DevPub: dpub, DevPriv: dpriv}); err != nil {
 				return err
 			}
 			e := relaySimEntry{Tag: tag, Label: b.Label, Dev: dpub}
@@ -722,10 +836,7 @@ func handleRelayPair(conn net.Conn, r *bufio.Reader, dest, base string) {
 			} else {
 				rs.Sims = append(rs.Sims, e)
 			}
-			if ep != "" { // an empty endpoint never clears the kept one
-				rs.Ep = ep
-			}
-			return sealRelay(cur, dk, rs)
+			return sealRelay(cur, dk, rs) // Ep untouched: the SIM's own phone never writes the ring address
 		})
 	})
 	if errors.Is(err, errRelayUnchanged) { // nothing was written: no record to clean up
@@ -882,7 +993,8 @@ func handleRelayStatus(conn net.Conn, dest, base string) {
 // field: the relay was never turned on, so nothing is kept and no keypair is minted. Neither publishes a head. ERR-OFF
 // is the flag off, after the argument is read and before the session check. ERR is a cut request, an empty or
 // non-storable endpoint (relayEndpointOK), or a vault that does not open or publish. No ownership check: the field is
-// the profile's own, and phone B owns no binding.
+// the profile's own, and phone B owns no binding. NWP-20261227-11: on the SIM's own phone (relayOwnPhone) it answers
+// OK OWN and writes nothing: phone A never hands its endpoint in (docs/product-decisions.md 2026-12-07).
 func handleRelayEndpoint(conn net.Conn, r *bufio.Reader, dest, base string) {
 	const verb = "relay-endpoint"
 	ep, ok := relayArg(r)
@@ -900,6 +1012,10 @@ func handleRelayEndpoint(conn net.Conn, r *bufio.Reader, dest, base string) {
 	}
 	if ep == "" || !relayEndpointOK(ep) {
 		relayReply(conn, verb, "refused: endpoint", "ERR\n")
+		return
+	}
+	if relayOwnPhone(profileRefV2(nm, ps)) {
+		relayReply(conn, verb, "own phone", "OK OWN\n")
 		return
 	}
 	loadFido2HmacEnv(dest)
@@ -962,4 +1078,186 @@ func handleRelayEndpointGet(conn net.Conn, dest, base string) {
 		return
 	}
 	relayReply(conn, verb, "ok", "OK "+base64.StdEncoding.EncodeToString([]byte(rs.Ep))+"\n")
+}
+
+// ---- NWP-20261227-11: one ring address per profile, and a per-phone "Don't ring here" (docs/call-relay.md 6.2) ----
+
+// handleRelayPush answers "RELAY-PUSH\n<blob>\n<prior gateway token or ->\n": the relay app's NowherePush registration,
+// kept in the vault first-wins, so every phone's relay app streams on the profile's one ring address. Replies
+// "OK <base64 of the kept blob>" | OK OWN | ERR-OFF | ERR-NOSESSION | DENIED | ERR-NOTSTORED | ERR.
+//   - ERR-OFF is the flag off, after the two lines are read and before the session check; ERR a cut request, a blob
+//     relayPushOK refuses, a prior that is neither "-" nor a token, or a vault that does not open or publish.
+//   - OK OWN: the SIM's own phone (relayOwnPhone) never writes the ring address; nothing is written.
+//   - No relay field (the relay was never turned on): "OK <base64 of the given blob>", nothing written, no keypair.
+//   - Else the given blob is kept when none is, or when the kept blob's gateway token is <prior> (a compare-and-swap:
+//     the relay app re-minted the registration it was handed); otherwise the kept blob stays and is answered back, so
+//     the caller adopts it. Ep becomes the kept blob's endpoint in the same publish. An unchanged field publishes nothing.
+//
+// The log names a fixed class only, never the blob, a token or the endpoint.
+func handleRelayPush(conn net.Conn, r *bufio.Reader, dest, base string) {
+	const verb = "relay-push"
+	blob, ok1 := relayArg(r)
+	prior, ok2 := relayArg(r)
+	if !relayFlagOn() {
+		relayReply(conn, verb, "off", "ERR-OFF\n")
+		return
+	}
+	if !ok1 || !ok2 {
+		relayReply(conn, verb, "refused: an argument did not arrive", "ERR\n")
+		return
+	}
+	nm, ps, ok := relaySession(conn, dest, verb)
+	if !ok {
+		return
+	}
+	if !relayPushOK(blob) || (prior != "-" && !relayPushTokenOK(prior)) {
+		relayReply(conn, verb, "refused: registration", "ERR\n")
+		return
+	}
+	if relayOwnPhone(profileRefV2(nm, ps)) {
+		relayReply(conn, verb, "own phone", "OK OWN\n")
+		return
+	}
+	loadFido2HmacEnv(dest)
+	conn.SetDeadline(time.Now().Add(60 * time.Second))
+	kept := ""
+	err := daemonVaultErr(func() error {
+		return relayEditVault(base, nm, ps, seFromSession(dest), func(cur *vault, dk []byte) error {
+			rs, err := openRelay(cur, dk)
+			if err != nil {
+				return err
+			}
+			if rs == nil { // the relay was never turned on: nothing is kept, no keypair is minted
+				kept = blob
+				return errRelayUnchanged
+			}
+			kept = rs.Push
+			keptTok, _, keptOK := relayPushParse(rs.Push)
+			if !keptOK || (prior != "-" && keptTok == prior) { // none kept, or the caller re-minted the kept one
+				kept = blob
+			}
+			_, ep, _ := relayPushParse(kept)
+			if kept == rs.Push && ep == rs.Ep {
+				return errRelayUnchanged
+			}
+			rs.Push, rs.Ep = kept, ep
+			return sealRelay(cur, dk, rs)
+		})
+	})
+	if err != nil && !errors.Is(err, errRelayUnchanged) {
+		relayReply(conn, verb, "failed", "ERR\n")
+		return
+	}
+	class := "ok"
+	switch {
+	case err != nil && kept == blob:
+		class = "ok: unchanged"
+	case err != nil:
+		class = "ok: another registration kept"
+	}
+	relayReply(conn, verb, class, "OK "+base64.StdEncoding.EncodeToString([]byte(kept))+"\n")
+}
+
+// handleRelayHere answers "RELAY-HERE\n": whether this phone's relay app streams on the profile's ring address. It
+// writes nothing. Replies "OK own" (the SIM's own phone) | "OK none" (no relay field) | "OK off" (this phone is set not
+// to ring) | "OK on -" (no registration kept yet) | "OK on <base64 of the kept blob>" | ERR-OFF (the flag off, before
+// the session check) | ERR-NOSESSION | DENIED | ERR-NOTSTORED | ERR (the vault does not open).
+func handleRelayHere(conn net.Conn, dest, base string) {
+	const verb = "relay-here"
+	if !relayFlagOn() {
+		relayReply(conn, verb, "off", "ERR-OFF\n")
+		return
+	}
+	nm, ps, ok := relaySession(conn, dest, verb)
+	if !ok {
+		return
+	}
+	if relayOwnPhone(profileRefV2(nm, ps)) {
+		relayReply(conn, verb, "own phone", "OK own\n")
+		return
+	}
+	loadFido2HmacEnv(dest)
+	conn.SetDeadline(time.Now().Add(60 * time.Second))
+	var rs *relaySealed
+	err := daemonVaultErr(func() error {
+		var err error
+		rs, err = relayReadVault(base, nm, ps, seFromSession(dest))
+		return err
+	})
+	if err != nil {
+		relayReply(conn, verb, "failed", "ERR\n")
+		return
+	}
+	if rs == nil {
+		relayReply(conn, verb, "none", "OK none\n")
+		return
+	}
+	if relayHereHas(rs.Here, relayHereTag(rs, deviceUnitID())) {
+		relayReply(conn, verb, "not here", "OK off\n")
+		return
+	}
+	if !relayPushOK(rs.Push) {
+		relayReply(conn, verb, "on: none kept", "OK on -\n")
+		return
+	}
+	relayReply(conn, verb, "on", "OK on "+base64.StdEncoding.EncodeToString([]byte(rs.Push))+"\n")
+}
+
+// handleRelayHereSet answers "RELAY-HERE-SET\n<on|off>\n": this phone's "Don't ring here" for the profile, kept in the
+// vault's Here list (off adds this phone's relayHereTag, on removes it). Replies OK | OK UNCHANGED (no publish) |
+// OK OWN (the SIM's own phone: nothing written) | ERR-OFF (the flag off, after the argument is read and before the
+// session check) | ERR-NOSESSION | DENIED | ERR-NOTSTORED | ERR (a cut request, a word other than on or off, no relay
+// field, or a vault that does not open or publish).
+func handleRelayHereSet(conn net.Conn, r *bufio.Reader, dest, base string) {
+	const verb = "relay-here-set"
+	word, ok := relayArg(r)
+	if !relayFlagOn() {
+		relayReply(conn, verb, "off", "ERR-OFF\n")
+		return
+	}
+	if !ok || (word != "on" && word != "off") {
+		relayReply(conn, verb, "refused: an argument did not arrive", "ERR\n")
+		return
+	}
+	nm, ps, ok := relaySession(conn, dest, verb)
+	if !ok {
+		return
+	}
+	if relayOwnPhone(profileRefV2(nm, ps)) {
+		relayReply(conn, verb, "own phone", "OK OWN\n")
+		return
+	}
+	unit := deviceUnitID()
+	loadFido2HmacEnv(dest)
+	conn.SetDeadline(time.Now().Add(60 * time.Second))
+	err := daemonVaultErr(func() error {
+		return relayEditVault(base, nm, ps, seFromSession(dest), func(cur *vault, dk []byte) error {
+			rs, err := openRelay(cur, dk)
+			if err != nil {
+				return err
+			}
+			if rs == nil {
+				return errRelayNoEntry
+			}
+			tag := relayHereTag(rs, unit)
+			if tag == "" {
+				return errRelayVault
+			}
+			here := relayHereWith(rs.Here, tag, word == "on")
+			if strings.Join(here, ",") == strings.Join(rs.Here, ",") {
+				return errRelayUnchanged
+			}
+			rs.Here = here
+			return sealRelay(cur, dk, rs)
+		})
+	})
+	if errors.Is(err, errRelayUnchanged) {
+		relayReply(conn, verb, "unchanged", "OK UNCHANGED\n")
+		return
+	}
+	if err != nil {
+		relayReply(conn, verb, "failed", "ERR\n")
+		return
+	}
+	relayReply(conn, verb, "ok", "OK\n")
 }

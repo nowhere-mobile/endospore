@@ -147,6 +147,28 @@ PRODUCT_PRODUCT_PROPERTIES += \
 PRODUCT_PRODUCT_PROPERTIES += \
     ro.nowhere.brand=endospore
 
+# NWP-20261228-17: cap install-time dex2oat at two threads. Backlog row "The Auto sweep and the after-gate restore run
+# at full priority and make the phone hot and slow": measured on lynx 2026-12-09, the CPU went to dex2oat64, not to the
+# agent. During the sign-in it used about five times system_server's CPU, and during the after-gate media restore about
+# three cores. Moderator ruling, 2026-12-10: keep GrapheneOS's `speed` filter and its JIT-off posture (GrapheneOS
+# platform_build, target/product/runtime_libart.mk, sets every pm.dexopt reason to speed and dalvik.vm.usejit=false;
+# with the JIT off, a `verify` app runs only in the interpreter until background dexopt). Cap install-time dex2oat
+# instead. AOSP "Configure ART" (source.android.com/docs/core/runtime/configure): dalvik.vm.dex2oat-threads applies to
+# every compile that the boot-, background- and restore- properties do not cover, so it caps the compiles of an install
+# (the Auto sweep, the sign-in's Installed-apps pass, an On-demand tap).
+# - Edition tier: the thread count does not depend on the device. The little-core dalvik.vm.dex2oat-cpu-set is device
+#   tier and is NOT set yet: we had no citable source for each SoC's CPU numbering.
+# - The boot-, background- and restore-dex2oat properties are deliberately NOT set here.
+# - Diaspore is not changed: LineageOS keeps AOSP's install filters and its JIT, and it was not measured.
+# - A product property loads after the vendor partition's, so this value overrides a device default (inferred).
+# THE BUILD HOST MUST VERIFY, on a lynx image built with this block:
+#   (a) `getprop dalvik.vm.dex2oat-threads` reads 2.
+#   (b) `getprop | grep -E 'dalvik.vm.(boot|background|restore)-dex2oat'` lists what the device sets itself. If the
+#       background-threads property is unset, ART can use this value for background dexopt too; record that in the row.
+#   (c) During an Auto sweep install, `ps -T -p <dex2oat64 pid>` shows at most 2 compiler threads.
+PRODUCT_PRODUCT_PROPERTIES += \
+    dalvik.vm.dex2oat-threads=2
+
 # ---------------------------------------------------------------------------------------------------
 # Curated default apps (DIA-20260622-01). Rule: use the GrapheneOS-native app where one exists -- so the
 # browser is VANADIUM (hardened Chromium, already in the GrapheneOS image) and Fennec is DROPPED -- and
@@ -238,6 +260,7 @@ endif
 # a roamed user (IVpnManager.setAlwaysOnVpnPackage -- the secure setting alone is not honored for a fresh user).
 # NWP-20261010-15: the helpers are built from source (vendor/endospore/helpers/Android.bp) and installed to
 # /system_ext/framework/<module>.jar, no longer a committed prebuilt; nowhere-syncroam carries account sync across
-# a sign-out the same way.
+# a sign-out the same way. NWP-20261227-14: nowhere-grantperms grants the sign-in's runtime permissions in one
+# process instead of one `pm grant` per permission.
 PRODUCT_PACKAGES += WireGuard
-PRODUCT_PACKAGES += nowhere-vpnao nowhere-syncroam
+PRODUCT_PACKAGES += nowhere-vpnao nowhere-syncroam nowhere-grantperms

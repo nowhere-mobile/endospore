@@ -10,10 +10,12 @@ package main
 //
 //	{"v":1,"kind":"call","del":[{"id":"<32 lowercase hex>","t":<unix minute>}, ...]}
 //
-// THE KINDS: "call", and since NWP-20261226-03 (slice 4) "sms" and "mms", the text kinds §7.3 lists, with recSmsID
-// and recMmsID as their ids. "contact" and "event" are slice 5's and stay refused, as does any other kind.
+// THE KINDS: "call", since NWP-20261226-03 (slice 4) "sms" and "mms", the text kinds §7.3 lists, with recSmsID
+// and recMmsID as their ids, and since NWP-20261227-02 (slice 5) "contact" and "event", with rec_contact.go's C1 id
+// and recEventID. Any other kind, the empty one included, stays refused. Nothing records or reads a contact or event
+// set yet: the wiring waits for slice 5's formats and minting (§10 row 5).
 //
-// recDelDecode refuses a version other than 1 (errRecDelVersion), a kind other than these three, an id that is not 32
+// recDelDecode refuses a version other than 1 (errRecDelVersion), a kind other than these five, an id that is not 32
 // lowercase hex, unsorted or repeated ids and a t of 0 or below. It never sorts or repairs what it reads.
 // recDelDecodeKind is recDelDecode for ONE kind's file: it refuses a set of any other kind, so a reader of call.del
 // (recWireReadSet) never takes an sms or mms set as the call log's, and recSaveCall never merges into one.
@@ -24,8 +26,8 @@ package main
 //   - recDelPrune: drops every entry more than recDelKeepMin (90 days, answer 5) older than now.
 //   - recDelBaseTooOld: a base more than 90 days old; that round does not record-merge (§7.4).
 //   - recDelDetect: a deletion is an id in the BASE that the live database no longer holds (§7.3, "from the base").
-//     It records nothing on doubt (Q013): the live database unread, this scope's restore receipt missing, or a base of
-//     another kind. It records nothing at all past recDelMaxCount (200) candidates or a quarter of the base (answer 6).
+//     It records nothing on doubt (Q013): the live database unread, this scope's restore receipt missing, or a base it
+//     does not read (recDelBaseKindOK). It records nothing at all past recDelMaxCount (200) candidates or a quarter of the base (answer 6).
 //   - recDelLine: `rec del <kind>: <verdict> would=<n> base=<n>`, the line the wiring prints per kind and per save.
 //     Counts and fixed words only, never an id.
 //
@@ -111,7 +113,7 @@ func recDelDecode(b []byte) (recDelSet, error) {
 	if w.V != 1 {
 		return recDelSet{}, errRecDelVersion
 	}
-	if w.Kind != "call" && w.Kind != "sms" && w.Kind != "mms" {
+	if w.Kind != "call" && w.Kind != "sms" && w.Kind != "mms" && w.Kind != "contact" && w.Kind != "event" {
 		return recDelSet{}, errors.New("rec del: unknown kind")
 	}
 	s := recDelSet{Kind: w.Kind, Del: make([]recDelEntry, 0, len(w.Del))}
@@ -183,13 +185,28 @@ func recDelBaseTooOld(baseMin, nowMin int64) bool {
 	return nowMin-baseMin > recDelKeepMin
 }
 
-// recDelDetect returns the deletions this save records for one kind (call, sms or mms), and a verdict:
+// recDelBaseKindOK is whether recDelDetect reads a base: of kind call, sms or mms (as before, any v), of kind event at
+// v 1, or of kind contact at v 1 or v 2 (NWP-20261227-02; v 2 is the contact table slice 5's contact format writes).
+// Detection reads only the ids, so each contact version this build writes is one it reads.
+func recDelBaseKindOK(t recBaseTable) bool {
+	switch t.Kind {
+	case "call", "sms", "mms":
+		return true
+	case "event":
+		return t.V == 1
+	case "contact":
+		return t.V == 1 || t.V == 2
+	}
+	return false
+}
+
+// recDelDetect returns the deletions this save records for one kind (call, sms, mms, contact or event), and a verdict:
 //   - "doubt", nothing: the live database was not read (liveOK), this scope's restore receipt is missing (receiptOK),
-//     or the base is of another kind (Q013, record nothing on doubt);
+//     or recDelBaseKindOK refuses the base (Q013, record nothing on doubt);
 //   - "bound", nothing: more than recDelMaxCount candidates, or more than a quarter of the base (answer 6);
 //   - "ok": every base ID absent from live, at T = nowMin, sorted. An empty base is "ok" with none.
 func recDelDetect(base recBaseTable, live map[string]bool, liveOK, receiptOK bool, nowMin int64) ([]recDelEntry, string) {
-	if !liveOK || !receiptOK || (base.Kind != "call" && base.Kind != "sms" && base.Kind != "mms") {
+	if !liveOK || !receiptOK || !recDelBaseKindOK(base) {
 		return nil, "doubt"
 	}
 	var add []recDelEntry

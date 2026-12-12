@@ -18,7 +18,7 @@
 #   --force        write even when target >= source (re-point / roll the general ring BACK to an older
 #                  staged build); normally refused as a no-op/downgrade
 #   --without-canary  NWP-20261202-12: promote a fleet device's version with no canary pass for it. Without it a
-#                  device that is not the canary (frankel since 2026-11-24) is refused until editions/endospore/canary-pass/<version>
+#                  device that is not the canary (husky since 2026-12-07) is refused until editions/endospore/canary-pass/<version>
 #                  records the canary's passed smoke test (canary-guard.sh). Chester's call only; the guard logs it.
 #
 # Ring -> marker ref: "stable" is the bare ota/<dev>/version (what every device reads by default); any other

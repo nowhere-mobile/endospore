@@ -3768,7 +3768,8 @@ public class ChooserActivity extends Activity {
      *  NWP-20261225-14). An in-app setContentView swap (like the
      *  Store/Wi-Fi/Recover screens), so it stays inside Lock-Task — no new activity, no kiosk escape.
      *  NWP-20261211-15: drawn as the B3 frame S1 (docs/product-decisions.md 2026-11-20): a large title and two cards,
-     *  Connection and Software update, with About as a third card below them. The controls are today's. */
+     *  Connection and Software update, with About as a third card below them. The controls are today's.
+     *  The bottom Back returns to the gate, as Help and Owner settings do (docs/product-decisions.md 2026-12-08). */
     private View buildSettingsScreen() {
         wifiBackTo = wifiNextTo = storeBackTo = storeOnSaved = null; // Settings is never part of first-run
         final GatePalette gp = GatePalette.active();
@@ -3777,8 +3778,6 @@ public class ChooserActivity extends Activity {
         ll.setOrientation(LinearLayout.VERTICAL);
         ll.setBackgroundColor(BG);
         ll.setPadding(0, 0, 0, dp(24));
-
-        ll.addView(gsTopBack(v -> setContentView(gateView)), new LinearLayout.LayoutParams(MATCH, WRAP));
 
         TextView t = new TextView(this);
         t.setText("Settings");
@@ -4195,6 +4194,9 @@ public class ChooserActivity extends Activity {
         aboutCard.addView(gsRow(0, 0, AboutFacts.TITLE, gsSub("Verified boot, bootloader lock, build and patch level"),
                 v -> setContentView(buildAboutScreen())), new LinearLayout.LayoutParams(MATCH, WRAP));
 
+        // Back to the gate at the foot, as Help and Owner settings do (docs/product-decisions.md 2026-12-08).
+        ll.addView(ownerBack("Back", v -> setContentView(gateView)), new LinearLayout.LayoutParams(MATCH, WRAP));
+
         // NWP-20261122-22: no edition mark below About. It was the only gate screen with one, the sign-in screen's top bar
         // already shows the same spore and wordmark a tap away, and it sat 24 dp under About, not at the foot. Chester,
         // 2026-11-22: "not sure if we should just remove it?"
@@ -4205,31 +4207,6 @@ public class ChooserActivity extends Activity {
         sv.setFillViewport(true);
         sv.addView(ll);
         return sv;
-    }
-
-    /** NWP-20261211-15: the top bar of a B3 screen: a 44dp back arrow and "Gate", both in the secondary role. */
-    private View gsTopBack(View.OnClickListener onClick) {
-        GatePalette p = GatePalette.active();
-        LinearLayout bar = new LinearLayout(this);
-        bar.setOrientation(LinearLayout.HORIZONTAL);
-        bar.setGravity(Gravity.CENTER_VERTICAL);
-        bar.setPadding(dp(8), dp(14), dp(16), 0);
-        LinearLayout back = new LinearLayout(this);
-        back.setOrientation(LinearLayout.HORIZONTAL);
-        back.setGravity(Gravity.CENTER_VERTICAL);
-        android.widget.ImageView arrow = gsIcon(R.drawable.ic_gate_back, p.secondary);
-        arrow.setScaleType(android.widget.ImageView.ScaleType.CENTER);
-        back.addView(arrow, new LinearLayout.LayoutParams(dp(44), dp(44)));
-        TextView gate = new TextView(this);
-        gate.setText("Gate");
-        gate.setTextColor(p.secondary);
-        gate.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
-        gate.setTypeface(GateFonts.body(this, 400));
-        gate.setPadding(0, 0, dp(12), 0);
-        back.addView(gate);
-        back.setOnClickListener(onClick);
-        bar.addView(back, new LinearLayout.LayoutParams(WRAP, WRAP));
-        return bar;
     }
 
     /** NWP-20261211-15: a B3 card: fieldBg, a 1dp cardLn edge, radius 18. */
@@ -7347,7 +7324,7 @@ public class ChooserActivity extends Activity {
         final EditText p2 = field("confirm passphrase", true); ll.addView(PassReveal.wrap(p2, MUTED, enrolRevGrp), fieldLp(dp(20)));  // #81 owner enrol
         // NWP-20261114-28: first run names the phone here (decided 2026-09-12, NWP-20260912-01: "The name field goes
         // there and nothing moves"), seeded from Build.MODEL (#37, 2026-10-22). The heal form (firstRun=false) has no
-        // field. Managed units never see first run; their name arrives in signed configuration.
+        // field. Managed units never see first run; their name comes from their enrolment record (docs/fleet-signed-objects.md 3.2; DeviceName.fromEnrolmentBody).
         final EditText devName = firstRun ? field("Shown on your other phones", false) : null;
         if (firstRun) {
             TextView nl = new TextView(this); nl.setText("Name this phone");
@@ -7947,6 +7924,9 @@ public class ChooserActivity extends Activity {
             GateLossLog.put(this, st); // NWP-20261211-19, row "An issue report counts the gate's "may not have been saved" notices but not why or when each was posted, so the cause is lost once logcat rotates": each loss notice's reason class, kind and UTC post time, no line, number or profile
             GateStrayCrashes.put(this, st); // NWP-20261210-24, row "Stray broadcasts wake providers ...": counts and fixed codes only (Q121)
             GateBarsEvidence.put(this, st); // NWP-20261217-22, row "The gate's status bar can lose every icon but the battery ...": integers and fixed tokens only (Q121)
+            String[] ed = PdbProbe.ed25519Once();
+            st.put("fleet_ed25519", ed[0]);
+            st.put("fleet_ed25519_ms", ed[1]); // NWP-20261227-28, docs/fleet-lock-design.md section 7 check 10: Ed25519 on the built image, a fixed code and whole ms
             try { st.put("chooser_version", getPackageManager().getPackageInfo(getPackageName(), 0).versionName); } catch (Exception ignore) {}
             o.put("status", st);
             return o.toString();
@@ -13150,6 +13130,8 @@ public class ChooserActivity extends Activity {
             int smsAssertedUid = -1;     // NWP-20261010-13: roamed uid we've re-asserted Messaging as SMS default for
             int healthShownForUid = -1;  // NWP-20261201-10: health notice, the user we last posted to (-1 = nothing shown)
             int healthShownOffer = HealthNotice.NONE; // NWP-20261201-10: what that notice offers (re-posted only on a change)
+            int saveHealthShownForUid = -1; // NWP-20261227-10: save-failing notice, the user we last posted to (-1 = nothing shown)
+            int saveHealthShownOffer = HealthNotice.NONE; // NWP-20261227-10: what that notice offers (re-posted only on a change)
             final BackNowCycle backNow = new BackNowCycle(); // NWP-20261117-27: the drop -> reconnect -> landed cycle
             int damagedShownForUid = -1; // damaged-media notice (#110): post once per session (damage is sticky)
             int incompleteShownForUid = -1; // short-restore notice (DIA-20260730): post once per session (sticky)
@@ -13161,6 +13143,21 @@ public class ChooserActivity extends Activity {
             String rekeySent = null;            // NWP-20261008-03/-04: the last REKEY-* verb sent (only send on a change)
             int sweepNetUid = -1;               // NWP-20261112-11 (Q042): the session the last net below belongs to (-1 = none)
             boolean sweepNetPrev = false;       // NWP-20261112-11: that tick's net, for the Auto sweep's re-kick
+            // NWP-20261227-21: the thermal status over each Auto sweep and each after-gate #media restore (HeatTrace),
+            // one HEAT-TRACE line to login.log per closed window. Evidence only: nothing here changes a priority or a pace.
+            final android.os.PowerManager heatPm = (android.os.PowerManager) app.getSystemService(Context.POWER_SERVICE);
+            HeatTrace heat = new HeatTrace();   // NWP-20261227-21: the windows of session heatUid
+            int heatUid = -1;                   // NWP-20261227-21: the session heat belongs to (-1 = none)
+            // NWP-20261227-21: the one HEAT-TRACE send. A failed send drops its line: evidence, never a retry.
+            final java.util.function.Consumer<java.util.List<String>> heatSend = lines -> {
+                for (String line : lines) {
+                    try {
+                        DaemonSocket.roundTrip("HEAT-TRACE\n" + line + "\n", 2000);
+                    } catch (Throwable th) {
+                        android.util.Log.w("NowhereChooser", "heat trace not sent (NWP-20261227-21)", th);
+                    }
+                }
+            };
             long tick = 0;
             while (true) {
                 try { Thread.sleep(WATCH_TICK_MS); } catch (InterruptedException ie) { return; }
@@ -13172,6 +13169,16 @@ public class ChooserActivity extends Activity {
                 // getCurrentUser() is the foreground user; 0 = the gate -> no roamed notices. (DIA-20260707-90b)
                 int cur = android.app.ActivityManager.getCurrentUser();
                 int uid = (sessionLive && cur > 0) ? cur : -1;
+                // NWP-20261227-21: one thermal read per tick (a failed read is -1). A changed or ended session closes the
+                // old session's open windows with this reading and starts a new trace, so no window spans two sessions.
+                int thermal;
+                try { thermal = heatPm.getCurrentThermalStatus(); } catch (Throwable th) { thermal = HeatTrace.FAILED; }
+                long heatNow = android.os.SystemClock.elapsedRealtime();
+                if (uid != heatUid) {
+                    heatSend.accept(heat.endAll(thermal, heatNow));
+                    heat = new HeatTrace();
+                    heatUid = uid;
+                }
                 if (uid < 0) { // no live roamed session (or at the gate) -> clear any leftover notices
                     if (shownForUid >= 0) { cancelBackupNotice(app, shownForUid); shownForUid = -1; }
                     if (storShownForUid >= 0) { cancelStorageNotice(app, storShownForUid); storShownForUid = -1; }
@@ -13188,6 +13195,7 @@ public class ChooserActivity extends Activity {
                     if (updShownForUid >= 0) { cancelUpdateNotice(app, updShownForUid); updShownForUid = -1; }
                     if (planShownUid.get() >= 0) cancelPlanNotice(app, planShownUid.get()); planShownUid.set(-1); planShownStage.set(PlanExpiry.NONE); planSchedUid.set(-1); // NWP-20261118-08
                     if (mediaHealthShownUid.get() >= 0) cancelMediaHealthNotice(app, mediaHealthShownUid.get()); mediaHealthShownUid.set(-1); mediaHealthSchedUid.set(-1); mediaHealthMisses.set(0); mediaHealthFiring.set(false); // NWP-20261202-26
+                    if (saveHealthShownForUid >= 0) { cancelSaveHealthNotice(app, saveHealthShownForUid); saveHealthShownForUid = -1; saveHealthShownOffer = HealthNotice.NONE; } // NWP-20261227-10
                     backNow.reset();
                     offTicks = 0; // NWP-20260822-24: no session -> the debounce starts over with the next one
                     // #129 P4b: no live session -> disarm Tier-2 prefetch so a stale arm flag can't make the NEXT
@@ -13197,11 +13205,13 @@ public class ChooserActivity extends Activity {
                     sweepNetUid = -1; // NWP-20261112-11: a resume's own kick runs the sweep; never re-kick across the gate
                     FreeFullNotice.end(app); // NWP-20261218-10: the free-full notice and its latch end with the session
                     DiscardNowRelay.end(app); // NWP-20261220-04: the discard relay's stamp and latch end with the session
+                    SweepHealthRelay.end(app); // NWP-20261227-08: the sweep-health check's schedule ends with the session
                     ConvergeSwapRelay.end(app); // NWP-20261220-08: the swap trigger ends with the session
                     continue;
                 }
                 FreeFullNotice.tick(app, uid); // NWP-20261218-10: FREE-FULL at most every 10 min, off this thread
                 DiscardNowRelay.tick(app, uid); // NWP-20261220-04: GET-SEAL-LANDED at most every 60 s, off this thread
+                SweepHealthRelay.tick(app, uid); // NWP-20261227-08: the sweep-health check every 5 min, in the session user
                 ConvergeSwapRelay.tick(app, uid); // NWP-20261220-08: a landed save triggers the swap of lost apps
                 // #131: re-assert launcher3 as HOME now that the roamed user is actually RUNNING (foreground). The
                 // pre-switch ensureRoamedHomeRole races on a fresh user's role service (addRoleHolderAsUser returns
@@ -13290,9 +13300,14 @@ public class ChooserActivity extends Activity {
                     rescanHeld = MediaStatus.landed(landedReply);
                     if (rescanHeldSince < 0) { rescanHeldSince = android.os.SystemClock.elapsedRealtime(); rescanHoldBegan = true; }
                 }
+                // NWP-20261227-21: GET-SWEEP is read every tick, once: the heat trace's sweep window and the rescan hold
+                // below share this one reply. landerLive is the after-gate #media restore running, whatever the notice shows.
+                String sw = pollDaemon("GET-SWEEP\n");
+                boolean sweepLive = sw != null && sw.startsWith("LIVE ");
+                boolean landerLive = MediaStatus.restoring(restLine) != null;
+                heatSend.accept(heat.tick(sweepLive, landerLive, thermal, heatNow));
                 if (rescanHeld != null) {
                     long heldMs = android.os.SystemClock.elapsedRealtime() - rescanHeldSince;
-                    String sw = pollDaemon("GET-SWEEP\n");
                     if (MediaStatus.holdRescanForSweep(sw, heldMs, MediaStatus.RESCAN_SWEEP_CAP_MS)) {
                         if (rescanHoldBegan) android.util.Log.i("NowhereChooser", "media rescan held behind the Auto sweep"
                                 + " (landed " + rescanHeld + ") (NWP-20261208-09)");
@@ -13416,6 +13431,18 @@ public class ChooserActivity extends Activity {
                         postHealthNotice(app, uid, offer);
                         healthShownForUid = uid;
                         healthShownOffer = offer;
+                    }
+                }
+                { // NWP-20261227-10: save-failing only ever posts its notice; Back up now is the user's tap, never this watcher's.
+                    if (saveHealthShownForUid >= 0 && saveHealthShownForUid != uid) { cancelSaveHealthNotice(app, saveHealthShownForUid); saveHealthShownForUid = -1; saveHealthShownOffer = HealthNotice.NONE; }
+                    int saveOffer = SaveHealthNotice.offer(DaemonSocket.roundTripLines("GET-HEALTH\n", 5000),
+                            pollDaemon("GET-HEALTH-FIX\nsave-failing\n"));
+                    if (saveOffer == HealthNotice.NONE) {
+                        if (saveHealthShownForUid >= 0) { cancelSaveHealthNotice(app, saveHealthShownForUid); saveHealthShownForUid = -1; saveHealthShownOffer = HealthNotice.NONE; }
+                    } else if (saveOffer != HealthNotice.KEEP && (saveHealthShownForUid != uid || saveOffer != saveHealthShownOffer)) {
+                        postSaveHealthNotice(app, uid, saveOffer);
+                        saveHealthShownForUid = uid;
+                        saveHealthShownOffer = saveOffer;
                     }
                 }
                 String sync = pollDaemon("GET-SYNC-STATUS\n").trim();
@@ -14031,6 +14058,59 @@ public class ChooserActivity extends Activity {
             if (nm != null) nm.cancel(NOTIF_HEALTH_ID);
         } catch (Throwable t) {
             android.util.Log.w("NowhereChooser", "cancelHealthNotice", t);
+        }
+    }
+
+    /** NWP-20261227-10: post the save-failing notice in roamed user <uid>'s shade, on the health channel. Dismissible,
+     *  and the watcher re-posts only when the offer changes. Both PendingIntents come from the ROAMED user's context.
+     *  Back up now broadcasts ACTION_BACKUP to HealthFixReceiver with request code 1, so it never replaces the
+     *  play-push-frozen Fix (request code 0, no action). The second stage (a check 60 s after the backup still fires)
+     *  changes the body and adds Details, which opens Profile's Data tab. There is NO Sign out: a sign-out while saves
+     *  fail can lose data. */
+    private static void postSaveHealthNotice(Context app, int uid, int stage) {
+        try {
+            Context userCtx = app.createContextAsUser(android.os.UserHandle.of(uid), 0);
+            android.app.NotificationManager mgr = userCtx.getSystemService(android.app.NotificationManager.class);
+            if (mgr == null) return;
+            android.app.NotificationChannel chan = new android.app.NotificationChannel(
+                    NOTIF_HEALTH_CHANNEL, "Phone health", android.app.NotificationManager.IMPORTANCE_DEFAULT);
+            chan.setDescription("Tells you about a known fault on this phone and offers a fix");
+            mgr.createNotificationChannel(chan);
+            boolean still = stage == HealthNotice.FIX_AND_SIGN_OUT; // here: the second stage, never a sign-out
+            String text = still ? SaveHealthNotice.BODY_STILL : SaveHealthNotice.BODY;
+            android.app.PendingIntent backupNow = android.app.PendingIntent.getBroadcast(userCtx, 1,
+                    new Intent(userCtx, HealthFixReceiver.class).setAction(SaveHealthNotice.ACTION_BACKUP),
+                    android.app.PendingIntent.FLAG_UPDATE_CURRENT | android.app.PendingIntent.FLAG_IMMUTABLE);
+            android.app.Notification.Builder nb = new android.app.Notification.Builder(userCtx, NOTIF_HEALTH_CHANNEL)
+                    .setSmallIcon(R.drawable.ic_backup_warn)
+                    .setContentTitle(SaveHealthNotice.TITLE)
+                    .setContentText(text)
+                    .setStyle(new android.app.Notification.BigTextStyle().bigText(text))
+                    .addAction(new android.app.Notification.Action.Builder(
+                            (android.graphics.drawable.Icon) null, SaveHealthNotice.BACKUP, backupNow).build())
+                    .setOnlyAlertOnce(true)
+                    .setShowWhen(false);
+            if (still) {
+                android.app.PendingIntent details = android.app.PendingIntent.getActivity(userCtx, 1,
+                        FreeFullNotice.intent(userCtx).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                        android.app.PendingIntent.FLAG_UPDATE_CURRENT | android.app.PendingIntent.FLAG_IMMUTABLE);
+                nb.addAction(new android.app.Notification.Action.Builder(
+                        (android.graphics.drawable.Icon) null, SaveHealthNotice.DETAILS, details).build());
+            }
+            mgr.notify(SaveHealthNotice.NOTIF_ID, nb.build());
+        } catch (Throwable t) {
+            android.util.Log.w("NowhereChooser", "postSaveHealthNotice", t);
+        }
+    }
+
+    /** NWP-20261227-10: clear the save-failing notice from roamed user <uid>'s shade. */
+    private static void cancelSaveHealthNotice(Context app, int uid) {
+        try {
+            Context userCtx = app.createContextAsUser(android.os.UserHandle.of(uid), 0);
+            android.app.NotificationManager mgr = userCtx.getSystemService(android.app.NotificationManager.class);
+            if (mgr != null) mgr.cancel(SaveHealthNotice.NOTIF_ID);
+        } catch (Throwable t) {
+            android.util.Log.w("NowhereChooser", "cancelSaveHealthNotice", t);
         }
     }
 

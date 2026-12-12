@@ -7,7 +7,8 @@
 # Build.MODEL (#37, 2026-10-22). The agent keeps it (G-07, NWP-20261114-24: the gate-only SET-DEVICE-LABEL verb and
 # validDeviceLabel in core/agent/device_label.go). DeviceName is pure java, compiled as-is with DeviceNameCases: seed,
 # valid (validDeviceLabel's rule: 1 to 40 code points after Go's TrimSpace, no control or format char), the field's
-# code-point cap and the request shape.
+# code-point cap and the request shape; since NWP-20261228-21 also fromEnrolmentBody (a fleet device's name from its
+# enrolment record, docs/fleet-signed-objects.md 3.2, answer 11 of 2026-12-10) and fleetLabel (that name, else the model).
 # The PINS below check the wiring the cases cannot see, in ChooserActivity.buildOwnerEnrollScreen: the field is built
 # only when firstRun, prefilled from DeviceName.seed(Build.MODEL); an invalid name shows one inline line and stops; the
 # send goes through DeviceName.request on the worker thread after a good enrol and before finishFirstRun; its log line
@@ -192,5 +193,13 @@ mut 'M15 cap counts UTF-16 units' cls 's/if \(Character\.codePointCount\(source,
 mut 'M16 cap cuts by UTF-16 units' cls 's/Character\.offsetByCodePoints\(source, start, room\)/start + room/'
 mut 'M17 trim by Java whitespace (takes U+001C, leaves U+0085)' cls 's/(static boolean space\(int cp\) \{)/$1 if (true) return Character.isWhitespace(cp) || Character.isSpaceChar(cp);/'
 mut 'M18 trim leaves U+0085' cls 's/ case 0x85://'
+# NWP-20261228-21: the enrolment record's NAME reader and the fleet label
+mut 'M19 NAME_LEN read at 198 (SRC_LEN)' cls 's/ER_NAME_LEN_AT = 199;/ER_NAME_LEN_AT = 198;/'
+mut 'M20 NAME read at 200 (SRC)' cls 's/ER_NAME_AT = 296;/ER_NAME_AT = 200;/'
+mut 'M21 NAME_LEN 33 accepted' cls 's/n > ER_NAME_MAX\) return null;/n > ER_NAME_MAX + 1) return null;/'
+mut 'M22 0x7F accepted in NAME' cls 's/b > 0x7E\) return null;/b > 0x7F) return null;/'
+mut 'M23 the 328-byte floor dropped' cls 's/ \|\| body\.length < ER_NAME_AT \+ ER_NAME_MAX\) return null;/) return null;/'
+mut 'M24 fleetLabel prefers the model' cls 's/return valid\(erName\) \? trim\(erName\) : seed\(model\);/return valid(model) ? seed(model) : trim(erName);/'
+mut 'M25 fleetLabel returns the untrimmed name' cls 's/valid\(erName\) \? trim\(erName\)/valid(erName) ? erName/'
 echo "== $fails mutation(s) not convicted"
 [ "$fails" = 0 ]

@@ -438,6 +438,11 @@ public class UnarchiveService extends Service {
         // NWP-20261207-04: the failed-apps notice's "Try again"; the start is the by-hand sweep below, nothing else.
         if (intent != null && SweepFailNotice.ACTION_RETRY.equals(intent.getAction()))
             android.util.Log.i("NowhereChooser", "#130 sweep started by hand from the failed-apps notice (NWP-20261207-04)");
+        // NWP-20261227-08: the sweep-health notice's Fix; the start is the by-hand sweep below, nothing else.
+        if (intent != null && SweepHealth.ACTION_FIX.equals(intent.getAction())) {
+            SweepHealth.noteFix(android.os.SystemClock.elapsedRealtime());
+            android.util.Log.i("NowhereChooser", "#130 sweep started by hand from the sweep-health notice (NWP-20261227-08)");
+        }
         if (sweep) {
             // #130: the auto background-materialise sweep -- no tap, no unarchiveId, no card, no launch.
             ACTIVE.incrementAndGet();
@@ -1272,6 +1277,25 @@ public class UnarchiveService extends Service {
         return pendingAutoApps(ctx, log, null);
     }
 
+    /** NWP-20261227-08: the sweep-health rule's two gates, {held, mayFetch}, read as sweepAuto reads them. A process
+     *  that has not armed SweepHold seeds it from the login daemon's copy first (GET-SWEEP-HOLD, as sweepAuto does);
+     *  held is SweepHold.held(). mayFetch is the Auto sweep's network rule (not by hand): the profile's "Download over
+     *  mobile data" switch (GET-PREFETCH-METERED) and the current network. Bounded reads (2 s and 5 s behind the
+     *  connect cap), so SweepHealthReceiver stays inside its broadcast budget. Off the UI thread. */
+    static boolean[] sweepHealthGates(android.content.Context ctx) {
+        if (!SweepHold.armed()) {
+            String holdReply = "";
+            try { holdReply = DaemonSocket.roundTrip("GET-SWEEP-HOLD\n", 2000); } catch (Throwable ignored) { }
+            if (SweepHold.seed(holdReply))
+                android.util.Log.i("NowhereChooser", "#130 sweep health: hold seeded (" + SweepHold.word() + ")");
+        }
+        String metered = "";
+        try { metered = DaemonSocket.roundTrip("GET-PREFETCH-METERED\n", 5000); } catch (Throwable ignored) { }
+        boolean mayFetch = AutoSweepNet.mayFetch(false, AutoSweepNet.meteredAllowed(metered),
+                ChooserActivity.onWifiCtx(ctx), ChooserActivity.hasInternetCtx(ctx));
+        return new boolean[] { SweepHold.held(), mayFetch };
+    }
+
     /** NWP-20261012-04: as above, and when `restoreOnly` is non-null it collects the AUTO_RESTORE_ONLY apps -- the
      *  ones the sweep retries RESTORE-ODDATA for without fetching or installing anything. They are never in the
      *  returned list, so they never count toward the "Install pending apps now" row. */
@@ -1448,13 +1472,15 @@ public class UnarchiveService extends Service {
                 sweepPassBegin(); // NWP-20261203-03: this pass is watched
                 startSweepWatch();
                 PASS_CARD = 0; // NWP-20261203-18, -23: no pass inherits the card of the pass before it
+                SweepHealth.passBegan(android.os.SystemClock.elapsedRealtime()); // NWP-20261227-08: not finished
                 tellSweepState(); // NWP-20261203-23: a pass starts: Your apps offers Pause and Stop
                 LANDING.set((flags & SweepJoin.LANDING) != 0);
                 int next;
                 try { sweepAuto((flags & SweepJoin.BY_HAND) != 0); }
                 catch (Throwable t) { android.util.Log.w("NowhereChooser", "#130 auto sweep", t); }
                 finally { next = SweepJoin.exit(); }
-                if (next < 0) { tellSweepState(); return; } // NWP-20261203-23: ACTION_SWEEP_DONE went out before exit()
+                // NWP-20261227-08: the last pass ended; it finished its list unless SweepStall abandoned it.
+                if (next < 0) { SweepHealth.passEnded(SweepStall.abandoned(), android.os.SystemClock.elapsedRealtime()); tellSweepState(); return; } // NWP-20261203-23: ACTION_SWEEP_DONE went out before exit()
                 android.util.Log.i("NowhereChooser", "#130 sweep: a start joined this sweep -- one more pass over a fresh list (NWP-20261126-04)");
                 flags = next;
             }
@@ -1514,12 +1540,14 @@ public class UnarchiveService extends Service {
     private static void step(String token, int i, int n) {
         if (Thread.currentThread() != SWEEP_THREAD) return;
         SweepStall.enter(token, i, n, android.os.SystemClock.elapsedRealtime());
+        SweepHealth.advance(android.os.SystemClock.elapsedRealtime()); // NWP-20261227-08: the sweep advanced
     }
 
     /** NWP-20261203-03: {@link #step(String, int, int)} keeping the app index (the materialise sites do not know it). */
     private static void step(String token) {
         if (Thread.currentThread() != SWEEP_THREAD) return;
         SweepStall.enter(token, android.os.SystemClock.elapsedRealtime());
+        SweepHealth.advance(android.os.SystemClock.elapsedRealtime()); // NWP-20261227-08: the sweep advanced
     }
 
     /** NWP-20261203-03: the step moved (a PROG frame, an InstallWait tick). On the sweep thread, or on any thread while
@@ -1528,6 +1556,7 @@ public class UnarchiveService extends Service {
     private static void stepProgress() {
         if (Thread.currentThread() != SWEEP_THREAD && !SweepStall.LOCK.equals(SweepStall.step())) return;
         SweepStall.progress(android.os.SystemClock.elapsedRealtime());
+        SweepHealth.advance(android.os.SystemClock.elapsedRealtime()); // NWP-20261227-08: the sweep advanced
     }
 
     /** NWP-20261203-03: start the `nowhere-sweep-watch` daemon thread, unless one is alive. Every 30 s it sends what
@@ -1743,6 +1772,9 @@ public class UnarchiveService extends Service {
         // re-kick, a joined rerun, a landing kick). After the remembered taps: a remembered tap is the user's request.
         if (!byHand && SweepHold.held()) {
             android.util.Log.i("NowhereChooser", "#130 sweep: held (" + SweepHold.word() + ") -- no Auto app started");
+            // NWP-20261227-30: the landing pass reports its held return. LANDING is read here, not removed.
+            Boolean heldLanding = LANDING.get();
+            if (heldLanding != null && heldLanding) landingCardNote("held", 0);
             return;
         }
         StoreInstaller.foldAppFirst(this); // NWP-20261012-06: before the order is read; a no-op once folded
@@ -1755,11 +1787,13 @@ public class UnarchiveService extends Service {
         // prefetch's rule: off, it downloads on Wi-Fi only; "Install pending apps now" (byHand) runs on any network.
         // Only the downloads wait; the restore-only retries download nothing and still run. The gate re-kicks this
         // sweep when the network turns (ChooserActivity's backup watcher, AutoSweepNet.rekick).
+        boolean wifiWait = false; // NWP-20261227-30: the card's "wifi-wait" note
         if (!work.isEmpty() && !AutoSweepNet.mayFetch(byHand,
                 AutoSweepNet.meteredAllowed(daemon("GET-PREFETCH-METERED\n")),
                 ChooserActivity.onWifiCtx(this), ChooserActivity.hasInternetCtx(this))) {
             android.util.Log.i("NowhereChooser", "#130 sweep: " + work.size() + " app(s) wait for Wi-Fi (Q042)");
             work.clear();
+            wifiWait = true;
         }
         // NWP-20261122-15 (h50 #5): the switch-landing sweep with apps to fetch shows ONE dismissible line, once per
         // sign-in, keyed on the user serial. After the network gate, so a sign-in with no network or one waiting for
@@ -1772,6 +1806,9 @@ public class UnarchiveService extends Service {
         // sweep fetches for minutes before its first tick. The card still starts before the first MATERIALIZE-APP.
         boolean landing = Boolean.TRUE.equals(LANDING.get());
         LANDING.remove();
+        // NWP-20261227-30: the landing value before the Resume arm. Only the landing pass sends a card note, except
+        // "resumed", which any pass sends when its Resume arm runs.
+        final boolean landingPass = landing;
         // NWP-20261201-13: a Resume continues its card, so it shows no new one.
         long resumed = SweepHold.takeResumed();
         long card = 0;
@@ -1780,21 +1817,29 @@ public class UnarchiveService extends Service {
             cardResumed(card);
             landing = false;
         }
+        if (resumed != 0L) { // NWP-20261227-30: any pass whose Resume arm ran
+            String[] resumedRows = LandingLine.Sweep.pkgs(card);
+            landingCardNote("resumed", resumedRows == null ? 0 : resumedRows.length);
+        }
         // NWP-20261208-23: the waiting card the switch-landing showed, taken by the landing pass only. Adopted below when
         // its rows are the same, else dropped.
         long waitCard = landing ? WAITING_CARD.getAndSet(0) : 0L;
+        int noteRows = 0; // NWP-20261227-30: the card's rows once they are built, for a "failed" note
         try {
             File stamp = new File(getNoBackupFilesDir(), "landing-line-shown");
             String serial = landingSerial();
-            if (LandingLine.show(landing, work.size(), readLandingStamp(stamp), serial)) {
+            String shownFor = readLandingStamp(stamp);
+            if (LandingLine.show(landing, work.size(), shownFor, serial)) {
                 step(SweepStall.CARD, 0, work.size()); // NWP-20261203-03: the card writes its stamp, reads each app's deps
                 StoreInstaller.writeAtomic(stamp, serial);
                 String[] cardRows = LandingLine.cardPkgs(work, p -> ProfileActivity.appDeps(this, p), p -> hasInstalledCode(p));
+                noteRows = cardRows.length;
                 if (waitCard != 0L && LandingLine.Sweep.waiting(waitCard)
                         && LandingLine.sameRows(LandingLine.Sweep.pkgs(waitCard), cardRows)) {
                     card = waitCard; // the waiting card becomes the running card: no second card
                     LandingLine.Sweep.go(waitCard);
                     tellCard();
+                    landingCardNote("adopted", cardRows.length);
                 } else {
                     if (waitCard != 0L) { LandingLine.Sweep.drop(waitCard); tellCard(); }
                     card = LandingLine.Sweep.begin(cardRows);
@@ -1802,14 +1847,20 @@ public class UnarchiveService extends Service {
                             .putExtra(LandingNoticeActivity.EXTRA_COUNT, cardRows.length)
                             .putExtra(LandingNoticeActivity.EXTRA_PKGS, cardRows)
                             .putExtra(LandingNoticeActivity.EXTRA_SWEEP, card));
+                    landingCardNote("started", cardRows.length);
+                    landingCardDrawnCheck(card, cardRows.length);
                 }
             } else if (waitCard != 0L) {
                 LandingLine.Sweep.drop(waitCard);
                 tellCard();
             }
+            // NWP-20261227-30: a landing pass that shows no card says why. "wifi-wait": the Q042 gate above emptied the list.
+            String why = LandingLine.why(landing, work.size(), shownFor, serial);
+            if (landingPass && why != null) landingCardNote(wifiWait ? "wifi-wait" : why, work.size());
         } catch (Throwable t) {
             android.util.Log.w("NowhereChooser", "landing line", t);
             if (waitCard != 0L && waitCard != card) { LandingLine.Sweep.drop(waitCard); tellCard(); }
+            if (landingPass) landingCardNote("failed", noteRows);
         }
         LandingQueue.decided(card); // NWP-20261208-24: the notices fold into this card, or wait for it to close; 0: none
         PASS_CARD = card; // NWP-20261203-18, -23: the card a Pause, from the notification or Your apps, keeps
@@ -1952,6 +2003,7 @@ public class UnarchiveService extends Service {
                 step(SweepStall.REPORT, i + 1, work.size());
                 String req = SweepOutcome.request(i + 1, work.size(), end, android.os.SystemClock.elapsedRealtime() - appT0);
                 if (req != null) DaemonSocket.roundTrip(req, 5000);
+                SweepHealth.advance(android.os.SystemClock.elapsedRealtime()); // NWP-20261227-08: an app's outcome
                 // NWP-20261126-05: the landing card ticks this app off (a failed app stays "coming back"). The package
                 // rides this package-local broadcast only, never the daemon's request above. Recorded first (RF-002).
                 LandingLine.Sweep.outcome(card, pkg, ok);
@@ -2115,16 +2167,56 @@ public class UnarchiveService extends Service {
         String[] rows = LandingLine.cardPkgs(work, p -> ProfileActivity.appDeps(this, p), p -> hasInstalledCode(p));
         // RF-002: the record and WAITING_CARD are set under one lock, so a landing start's take cannot miss the card.
         long w = LandingLine.Sweep.beginWaiting(ticket, rows, WAITING_CARD::set);
-        if (w == 0L) { android.util.Log.i("NowhereChooser", "#130 landing card (waiting): a landing start or an open card came first"); return; }
+        if (w == 0L) {
+            android.util.Log.i("NowhereChooser", "#130 landing card (waiting): a landing start or an open card came first");
+            landingCardNote("waiting-refused", rows.length); // NWP-20261227-30
+            return;
+        }
         if (LandingLine.Sweep.gone(w)) { // a card block dropped it, or its begin replaced it: no card from here
             WAITING_CARD.compareAndSet(w, 0);
+            landingCardNote("waiting-gone", rows.length); // NWP-20261227-30
             return;
         }
         startActivity(new Intent(this, LandingNoticeActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 .putExtra(LandingNoticeActivity.EXTRA_COUNT, rows.length)
                 .putExtra(LandingNoticeActivity.EXTRA_PKGS, rows)
                 .putExtra(LandingNoticeActivity.EXTRA_SWEEP, w));
+        landingCardNote("waiting-started", rows.length); // NWP-20261227-30
         android.util.Log.i("NowhereChooser", "#130 landing card (waiting): " + rows.length + " row(s)");
+    }
+
+    /** NWP-20261227-30 (backlog "A sign-in's Auto sweep ran but its landing card never appeared"): one landing-card
+     *  decision to login.log, as "LANDING-CARD\n<code> <rows> <proc_s>\n" (core/agent/landing_card.go). code is one of
+     *  LandingLine.CARD_CODES; rows a count; no package name. A failed send is lost and changes nothing: it never
+     *  throws, and it holds the caller at most LandingLine.NOTE_CAP_MS (2 s) in all. The bound comes from
+     *  LandingLine.within, not from the socket: DaemonSocket.connect alone may wait CONNECT_CAP_MS (8 s) on a wedged
+     *  daemon (RF-001). Package-local: LandingNoticeActivity sends its "drawn" through it. */
+    static void landingCardNote(String code, int rows) {
+        try {
+            final long secs = procSecs();
+            LandingLine.within(LandingLine.NOTE_CAP_MS, () -> DaemonSocket.roundTrip(
+                    "LANDING-CARD\n" + code + " " + rows + " " + secs + "\n", (int) LandingLine.NOTE_CAP_MS));
+        } catch (Throwable ignored) { }
+    }
+
+    /** NWP-20261227-30: how long this chooser process has been up, in seconds, 0..86400. A fresh process after a kill
+     *  reads small. */
+    private static long procSecs() {
+        long s = (android.os.SystemClock.elapsedRealtime() - android.os.Process.getStartElapsedRealtime()) / 1000;
+        return Math.max(0L, Math.min(86400L, s));
+    }
+
+    /** NWP-20261227-30: a started card whose activity was not created DRAWN_CHECK_MS later is reported "not-drawn"
+     *  (Android refused or dropped the start). It runs on its own short-lived thread and changes nothing else. */
+    private static void landingCardDrawnCheck(long card, int rows) {
+        try {
+            Thread th = new Thread(() -> {
+                try { Thread.sleep(LandingLine.DRAWN_CHECK_MS); } catch (InterruptedException e) { return; }
+                if (LandingNoticeActivity.createdFor != card) landingCardNote("not-drawn", rows);
+            }, "nowhere-landing-drawn");
+            th.setDaemon(true);
+            th.start();
+        } catch (Throwable ignored) { }
     }
 
     /** NWP-20261122-15: this sign-in's key for the landing line, the Android user's serial (new at every sign-in,

@@ -34,7 +34,7 @@
 #   T4b a #sys exit 5 (BLANK NET, lane S's status, which acct_restore reads; NWP-20261122-21): no bt_reset call, no
 #       private dir.
 #   T5  a landing sign-in logs each TIMING line once: lane-M, lane-A, lane-K, in-fg, in-join, in-tail-mediad,
-#       in-tail-surface, in-tail-bt, in-tail-bt-wait, in-tail-hold, in-tail-claims, in-tail-reap, in-tail; and
+#       in-tail-ks (NWP-20261228-13), in-tail-surface, in-tail-bt, in-tail-bt-wait, in-tail-hold, in-tail-claims, in-tail-reap, in-tail; and
 #       (NWP-20261122-21) lane-D, lane-S, de-wait and sys-wait; no keep wait ran out.
 #
 #   bash test-in-tail-lanes.sh              # the cases
@@ -85,7 +85,7 @@ BT_OK_STMT='        echo "[roamd] bt: device cleared, $BT_RESTORED profile file(
 BT_ERR_STMT='        echo "[roamd] bt ERR: device NOT cleared at login (user $uid) -- see the bt ERR above $(date)" >> "$LOG"'
 BT_OK_LINE='[roamd] bt: device cleared, 3 profile file(s) restored (user 11, login) DATE'
 BT_ERR_LINE='[roamd] bt ERR: device NOT cleared at login (user 11) -- see the bt ERR above DATE'
-TIMINGS='lane-M lane-A lane-K lane-D lane-S de-wait sys-wait in-fg in-join in-tail-mediad in-tail-surface in-tail-bt in-tail-bt-wait in-tail-hold in-tail-claims in-tail-reap in-tail'
+TIMINGS='lane-M lane-A lane-K lane-D lane-S de-wait sys-wait in-fg in-join in-tail-mediad in-tail-ks in-tail-surface in-tail-bt in-tail-bt-wait in-tail-hold in-tail-claims in-tail-reap in-tail'
 
 # The agent: one process per call; sim/case sets RC_<scope> and SL_<scope> (seconds).
 AGENT_SRC='#!/bin/sh
@@ -367,11 +367,11 @@ import sys
 m, src, dst = sys.argv[1:]
 s = open(src).read()
 START = '      _ttail=$(_ms); _pc; _ttp=$_PC; _btrd=$(mktemp -d -p "$STATE" 2>> "$LOG") || _btrd=""\n'
-JOB = '      ( _tbt=$(_ms); bt_reset "$USERDIR"; _btjrc=$?; [ -z "$_btrd" ] || echo "$_btjrc ${BT_RESTORED:-}" > "$_btrd/bt" 2>> "$LOG"; _tlog in-tail-bt "$_tbt" ) &\n'
+JOB = '      ( _tbt=$(_ms); _pc; _tbtp=$_PC; bt_reset "$USERDIR"; _btjrc=$?; [ -z "$_btrd" ] || echo "$_btjrc ${BT_RESTORED:-}" > "$_btrd/bt" 2>> "$LOG"; _tlog in-tail-bt "$_tbt"; _ssum tail_bt "$_tbt" "${_tbtp:-}" ) &\n'
 PID = '      _btpid=$!\n'
 VERDICT = '    if [ -n "$_innet" ]; then\n'
-JOIN_HEAD = '      _tit=$(_ms); wait "$_btpid" 2>/dev/null; _tlog in-tail-bt-wait "$_tit"\n'
-JOIN_TAIL = '      unset _btrd _btpid _btjrc _btjn _tit _ttail _ttp\n'
+JOIN_HEAD = '      _tit=$(_ms); _pc; _titp=$_PC; wait "$_btpid" 2>/dev/null; _tlog in-tail-bt-wait "$_tit"\n'
+JOIN_TAIL = '      unset _btrd _btpid _btjrc _btjn _tit _ttail _ttp _titp _tks _tksp\n'
 IN_LINE = '      print -r -- "[roamd] IN $(qn "$name") -> user $uid ($(in_scope_tokens "$_derc" "$_mdrc")) $(date)" >> "$LOG"\n'
 def one(a):
     if s.count(a) != 1:

@@ -94,15 +94,15 @@ func ppfFresh() *healthRuleResult { return &healthRuleResult{verdict: healthUnme
 
 func TestPlayPushFrozenTimeBoundary(t *testing.T) {
 	r := ppfFresh()
-	applyPlayPushFrozen(r, ppfBad, ppfT0)
+	applyPlayPushFrozen(r, healthInputs{probe: ppfBad}, ppfT0)
 	if r.verdict != healthClear || !r.badSince.Equal(ppfT0) {
 		t.Fatalf("first bad check: verdict %s badSince %v", r.verdict, r.badSince)
 	}
-	applyPlayPushFrozen(r, ppfBad, ppfT0.Add(14*time.Minute+59*time.Second))
+	applyPlayPushFrozen(r, healthInputs{probe: ppfBad}, ppfT0.Add(14*time.Minute+59*time.Second))
 	if r.verdict == healthFiring {
 		t.Fatal("FIRING at 14m59s of bad checks, want not yet")
 	}
-	applyPlayPushFrozen(r, ppfBad, ppfT0.Add(15*time.Minute))
+	applyPlayPushFrozen(r, healthInputs{probe: ppfBad}, ppfT0.Add(15*time.Minute))
 	if r.verdict != healthFiring {
 		t.Fatalf("at 15m of bad checks: verdict %s, want FIRING", r.verdict)
 	}
@@ -110,12 +110,12 @@ func TestPlayPushFrozenTimeBoundary(t *testing.T) {
 
 func TestPlayPushFrozenGoodCheckResets(t *testing.T) {
 	r := ppfFresh()
-	applyPlayPushFrozen(r, ppfBad, ppfT0)
-	applyPlayPushFrozen(r, ppfGood, ppfT0.Add(10*time.Minute))
+	applyPlayPushFrozen(r, healthInputs{probe: ppfBad}, ppfT0)
+	applyPlayPushFrozen(r, healthInputs{probe: ppfGood}, ppfT0.Add(10*time.Minute))
 	if r.verdict != healthClear || !r.badSince.IsZero() {
 		t.Fatalf("a good check: verdict %s badSince %v", r.verdict, r.badSince)
 	}
-	applyPlayPushFrozen(r, ppfBad, ppfT0.Add(16*time.Minute))
+	applyPlayPushFrozen(r, healthInputs{probe: ppfBad}, ppfT0.Add(16*time.Minute))
 	if r.verdict == healthFiring {
 		t.Fatal("FIRING 6 minutes after a good check: the good check did not reset the run")
 	}
@@ -137,8 +137,8 @@ func TestPlayPushFrozenCondition(t *testing.T) {
 		{"adj 999, not bound", healthProbe{measured: true, adj: 999}, true},
 	} {
 		r := ppfFresh()
-		applyPlayPushFrozen(r, c.p, ppfT0)
-		applyPlayPushFrozen(r, c.p, ppfT0.Add(healthPlayFrozenAfter))
+		applyPlayPushFrozen(r, healthInputs{probe: c.p}, ppfT0)
+		applyPlayPushFrozen(r, healthInputs{probe: c.p}, ppfT0.Add(healthPlayFrozenAfter))
 		if got := r.verdict == healthFiring; got != c.bad {
 			t.Errorf("%s: verdict %s, want bad=%v", c.name, r.verdict, c.bad)
 		}
@@ -150,26 +150,26 @@ func TestPlayPushFrozenCondition(t *testing.T) {
 
 func TestPlayPushFrozenUnmeasuredChangesNothing(t *testing.T) {
 	r := ppfFresh()
-	applyPlayPushFrozen(r, healthProbe{}, ppfT0)
+	applyPlayPushFrozen(r, healthInputs{probe: healthProbe{}}, ppfT0)
 	if r.verdict != healthUnmeasured || !r.checkedAt.IsZero() || !r.badSince.IsZero() {
 		t.Fatalf("an unmeasured first check: %+v", r)
 	}
-	applyPlayPushFrozen(r, ppfBad, ppfT0)
+	applyPlayPushFrozen(r, healthInputs{probe: ppfBad}, ppfT0)
 	before := *r
-	applyPlayPushFrozen(r, healthProbe{}, ppfT0.Add(14*time.Minute))
+	applyPlayPushFrozen(r, healthInputs{probe: healthProbe{}}, ppfT0.Add(14*time.Minute))
 	if *r != before {
 		t.Fatalf("an unmeasured check moved the result:\n got %+v\nwant %+v", *r, before)
 	}
-	applyPlayPushFrozen(r, healthProbe{}, ppfT0.Add(15*time.Minute))
+	applyPlayPushFrozen(r, healthInputs{probe: healthProbe{}}, ppfT0.Add(15*time.Minute))
 	if r.verdict == healthFiring {
 		t.Fatal("an unmeasured check fired the rule")
 	}
-	applyPlayPushFrozen(r, ppfBad, ppfT0.Add(16*time.Minute))
+	applyPlayPushFrozen(r, healthInputs{probe: ppfBad}, ppfT0.Add(16*time.Minute))
 	if r.verdict != healthFiring {
 		t.Fatalf("an unmeasured gap reset the run: verdict %s", r.verdict)
 	}
 	before = *r
-	applyPlayPushFrozen(r, healthProbe{}, ppfT0.Add(20*time.Minute))
+	applyPlayPushFrozen(r, healthInputs{probe: healthProbe{}}, ppfT0.Add(20*time.Minute))
 	if *r != before {
 		t.Fatalf("FIRING did not hold across an unmeasured check: %+v", r)
 	}
@@ -177,8 +177,8 @@ func TestPlayPushFrozenUnmeasuredChangesNothing(t *testing.T) {
 
 func TestPlayPushFrozenAbsentIsNotApplicable(t *testing.T) {
 	r := ppfFresh()
-	applyPlayPushFrozen(r, ppfBad, ppfT0)
-	applyPlayPushFrozen(r, ppfNone, ppfT0.Add(time.Minute))
+	applyPlayPushFrozen(r, healthInputs{probe: ppfBad}, ppfT0)
+	applyPlayPushFrozen(r, healthInputs{probe: ppfNone}, ppfT0.Add(time.Minute))
 	if r.verdict != healthNotApplicable || !r.badSince.IsZero() || r.fields || !r.checkedAt.Equal(ppfT0.Add(time.Minute)) {
 		t.Fatalf("ABSENT: %+v", r)
 	}
@@ -190,9 +190,9 @@ func TestPlayPushFrozenFiringEnds(t *testing.T) {
 		want string
 	}{"good": {ppfGood, healthClear}, "absent": {ppfNone, healthNotApplicable}} {
 		r := ppfFresh()
-		applyPlayPushFrozen(r, ppfBad, ppfT0)
-		applyPlayPushFrozen(r, ppfBad, ppfT0.Add(15*time.Minute))
-		applyPlayPushFrozen(r, end.p, ppfT0.Add(20*time.Minute))
+		applyPlayPushFrozen(r, healthInputs{probe: ppfBad}, ppfT0)
+		applyPlayPushFrozen(r, healthInputs{probe: ppfBad}, ppfT0.Add(15*time.Minute))
+		applyPlayPushFrozen(r, healthInputs{probe: end.p}, ppfT0.Add(20*time.Minute))
 		if r.verdict != end.want || !r.badSince.IsZero() {
 			t.Errorf("%s: %+v, want verdict %s and badSince cleared", name, r, end.want)
 		}
@@ -201,9 +201,9 @@ func TestPlayPushFrozenFiringEnds(t *testing.T) {
 
 func TestPlayPushFrozenClockStepBackHoldsFiring(t *testing.T) {
 	r := ppfFresh()
-	applyPlayPushFrozen(r, ppfBad, ppfT0)
-	applyPlayPushFrozen(r, ppfBad, ppfT0.Add(15*time.Minute))
-	applyPlayPushFrozen(r, ppfBad, ppfT0.Add(-time.Hour))
+	applyPlayPushFrozen(r, healthInputs{probe: ppfBad}, ppfT0)
+	applyPlayPushFrozen(r, healthInputs{probe: ppfBad}, ppfT0.Add(15*time.Minute))
+	applyPlayPushFrozen(r, healthInputs{probe: ppfBad}, ppfT0.Add(-time.Hour))
 	if r.verdict != healthFiring {
 		t.Fatalf("a clock step back ended FIRING: %+v", r)
 	}
@@ -224,6 +224,7 @@ func healthFixture(t *testing.T, replies ...string) (clock *time.Time, sent *[][
 		healthFixState.uid, healthFixState.at = prevFixUID, prevFixAt
 		healthFixState.Unlock()
 	})
+	saveHealthFixture(t)
 	c, s, l := ppfT0, [][3]string{}, []string{}
 	healthEnabled, healthState = true, nil
 	healthNow = func() time.Time { return c }
@@ -321,6 +322,7 @@ func TestHealthTickFeedsTheRuleAndLogsVerdictChanges(t *testing.T) {
 	}
 	want := []string{
 		"[logind] health play-push-frozen: UNMEASURED -> CLEAR (adj=200 bound=1)",
+		"[logind] health save-failing: UNMEASURED -> CLEAR (streak=0 quiet_s=0 interval_s=900)",
 		"[logind] health play-push-frozen: CLEAR -> FIRING (adj=920 bound=0 bad_for=17m)",
 		"[logind] health play-push-frozen: FIRING -> NOT-APPLICABLE",
 	}
@@ -374,7 +376,8 @@ func TestHealthEveryAndTheRuleSet(t *testing.T) {
 	if healthEvery != 5*time.Minute || healthPlayFrozenAfter != 15*time.Minute {
 		t.Fatalf("healthEvery %v, healthPlayFrozenAfter %v", healthEvery, healthPlayFrozenAfter)
 	}
-	if len(healthRules) != 1 || healthRules[0].id != "play-push-frozen" || healthRules[0].statusKey != "health_play_push_frozen" {
+	if len(healthRules) != 2 || healthRules[0].id != "play-push-frozen" || healthRules[0].statusKey != "health_play_push_frozen" ||
+		healthRules[1].id != "save-failing" || healthRules[1].statusKey != "health_save_failing" {
 		t.Fatalf("healthRules: %+v", healthRules)
 	}
 }
@@ -399,15 +402,15 @@ func TestHealthGetHealthContract(t *testing.T) {
 	clock, _, _ := healthFixture(t)
 	dest := dsSetup(t, "hctest08", "36", 10123)
 	healthState = newHealthResults("36")
-	if got := healthVerb(t, dest); got != "play-push-frozen UNMEASURED -1\n" {
+	if got := healthVerb(t, dest); got != "play-push-frozen UNMEASURED -1\nsave-failing UNMEASURED -1\n" {
 		t.Fatalf("before any measured check: %q", got)
 	}
 	healthState.results[0].verdict, healthState.results[0].checkedAt = healthFiring, clock.Add(-42*time.Second)
-	if got := healthVerb(t, dest); got != "play-push-frozen FIRING 42\n" {
+	if got := healthVerb(t, dest); got != "play-push-frozen FIRING 42\nsave-failing UNMEASURED -1\n" {
 		t.Fatalf("a measured check 42 s ago: %q", got)
 	}
 	healthState.results[0].checkedAt = clock.Add(time.Hour)
-	if got := healthVerb(t, dest); got != "play-push-frozen FIRING 0\n" {
+	if got := healthVerb(t, dest); got != "play-push-frozen FIRING 0\nsave-failing UNMEASURED -1\n" {
 		t.Fatalf("a clock step back: %q, want age 0", got)
 	}
 }

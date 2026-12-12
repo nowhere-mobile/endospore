@@ -923,14 +923,23 @@ public class ProfileActivity extends Activity {
      *  and RELAY-STATUS say: no SIM owned, or the labels of the SIMs this profile owns, and how many the owner keeps.
      *  RELAY-STATUS is read only when the case says the profile owns a SIM, off the UI thread with probeRelayCalls'
      *  cap, once per draw; until it lands, and when it answers OFF, ERR or nothing, the SIM is "Assigned to this
-     *  profile". Only each row's label is copied out of the reply. */
+     *  profile". A BUSY is asked again, up to four asks two seconds apart (NWP-20261227-05): before, a BUSY read as no
+     *  labels. Only each row's label is copied out of the reply. */
     private void sessionSimRow(LinearLayout card, final ForeignSimLine.Case c) {
         final TextView val = sessionShortcut(card, SessionTab.SIM_TITLE,
                 SessionTab.simLine(c.ownsAny, null, c.notOwned), () -> showNetPrefs());
         if (!c.ownsAny) return;
         new Thread(() -> {
-            final java.util.List<RelayCalls.Row> rows =
-                    RelayCalls.parse(DaemonSocket.roundTripLines("RELAY-STATUS\n", DaemonReadCap.LONG_MS));
+            final java.util.concurrent.atomic.AtomicReference<java.util.List<String>> last =
+                    new java.util.concurrent.atomic.AtomicReference<>(java.util.Collections.<String>emptyList());
+            RelayCalls.untilNotBusy(() -> {
+                java.util.List<String> got = DaemonSocket.roundTripLines("RELAY-STATUS\n", DaemonReadCap.LONG_MS);
+                last.set(got == null ? java.util.Collections.<String>emptyList() : got);
+                return got == null || got.isEmpty() ? "" : got.get(0);
+            }, 4, ms -> {
+                try { Thread.sleep(ms); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+            }, 2000);
+            final java.util.List<RelayCalls.Row> rows = RelayCalls.parse(last.get());
             if (!RelayCalls.shows(rows)) return;
             final String[] labels = new String[rows.size()];
             for (int i = 0; i < labels.length; i++) labels[i] = rows.get(i).label;
@@ -1744,12 +1753,24 @@ public class ProfileActivity extends Activity {
 
     /** NWP-20261217-11: reads RELAY-STATUS off the UI thread for the Settings draw numbered gen. An answer that lists a
      *  SIM redraws Settings once, and only while that draw is still the screen shown; any other answer changes
-     *  nothing. */
+     *  nothing. A BUSY is asked again, up to four asks two seconds apart (NWP-20261227-05): before, one BUSY hid the
+     *  Calls row as if the profile owned no SIM. The log line gives the last reply's class and the asks. */
     private void probeRelayCalls(final int gen) {
         new Thread(() -> {
-            final java.util.List<String> reply = DaemonSocket.roundTripLines("RELAY-STATUS\n", DaemonReadCap.LONG_MS);
+            final java.util.concurrent.atomic.AtomicReference<java.util.List<String>> last =
+                    new java.util.concurrent.atomic.AtomicReference<>(java.util.Collections.<String>emptyList());
+            final int[] asks = {0};
+            RelayCalls.untilNotBusy(() -> {
+                asks[0]++;
+                java.util.List<String> got = DaemonSocket.roundTripLines("RELAY-STATUS\n", DaemonReadCap.LONG_MS);
+                last.set(got == null ? java.util.Collections.<String>emptyList() : got);
+                return got == null || got.isEmpty() ? "" : got.get(0);
+            }, 4, ms -> {
+                try { Thread.sleep(ms); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+            }, 2000);
+            final java.util.List<String> reply = last.get();
             final java.util.List<RelayCalls.Row> rows = RelayCalls.parse(reply);
-            Log.i("NowhereChooser", "relay calls probe: " + relayReplyClass(reply)
+            Log.i("NowhereChooser", "relay calls probe: " + relayReplyClass(reply) + " after " + asks[0] + " ask(s)"
                     + " (NWP-20261204-31)");
             if (!RelayCalls.shows(rows)) return;
             runOnUiThread(() -> {
@@ -1774,7 +1795,9 @@ public class ProfileActivity extends Activity {
 
     /** NWP-20261204-31: the Calls row's tap. Draws the Calls screen with "Checking…", reads RELAY-STATUS off the UI
      *  thread -- up to four tries two seconds apart while the answer is BUSY or empty -- and redraws the screen from
-     *  the rows while it is still the one shown. An OK with no SIM says the profile owns none on this phone. */
+     *  the rows while it is still the one shown. An OK with no SIM says the profile owns none on this phone.
+     *  NWP-20261228-11: the same thread then reads RELAY-HERE (RelayCalls.untilNotBusy, four asks two seconds apart)
+     *  for the "Don't ring here" switch (RelayCalls.hereSwitch); with no switch the screen is the one above. */
     private void openRelayCalls() {
         final int gen = ++relayGen;
         LinearLayout ll = menuScreen("Calls", null);
@@ -1798,10 +1821,14 @@ public class ProfileActivity extends Activity {
             }
             final boolean ok = "OK".equals(relayReplyClass(reply));
             final java.util.List<RelayCalls.Row> rows = RelayCalls.parse(reply);
+            final Boolean here = RelayCalls.hereSwitch(RelayCalls.untilNotBusy(
+                    () -> DaemonSocket.roundTrip("RELAY-HERE\n", DaemonReadCap.LONG_MS), 4, ms -> {
+                        try { Thread.sleep(ms); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+                    }, 2000));
             runOnUiThread(() -> {
                 if (!relayCallsLive(gen)) return;
-                if (ok && rows.isEmpty()) { wait.setText("This profile has no SIM on this phone."); return; }
-                showRelayCalls(rows, null);
+                if (ok && rows.isEmpty() && here == null) { wait.setText("This profile has no SIM on this phone."); return; }
+                showRelayCalls(rows, null, here);
             });
         }, "relay-calls").start();
     }
@@ -1814,11 +1841,14 @@ public class ProfileActivity extends Activity {
      *  this profile owns on this phone, in the vault, roaming with the profile, default off. On sends RELAY-PAIR with
      *  the relay app's ring endpoint (RelayCalls.pairFrame; empty until the relay app stored one through
      *  RelayHandoffReceiver, NWP-20261220-18); off sends RELAY-OFF. failedIccid is the SIM whose last change did not land: its row keeps the muted failure line. Back
-     *  returns to Settings. No log line names a SIM, a label or the profile. */
-    private void showRelayCalls(final java.util.List<RelayCalls.Row> rows, final String failedIccid) {
+     *  returns to Settings. No log line names a SIM, a label or the profile.
+     *  NWP-20261228-11: here is RelayCalls.hereSwitch of RELAY-HERE: non-null draws the "Don't ring here" row after the
+     *  SIM rows (relayHereRow), and failedHere keeps that row's failure line; null draws the screen as before. */
+    private void showRelayCalls(final java.util.List<RelayCalls.Row> rows, final String failedIccid, final Boolean here,
+                                final boolean failedHere) {
         final int gen = ++relayGen;
         LinearLayout ll = menuScreen("Calls", null);
-        if (!RelayCalls.shows(rows)) {
+        if (!RelayCalls.shows(rows) && here == null) {
             TextView none = new TextView(this);
             none.setText(RELAY_FAILED);
             none.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
@@ -1831,8 +1861,14 @@ public class ProfileActivity extends Activity {
         for (RelayCalls.Row r : rows) {
             ll.addView(relayCallsRow(r, gen, r.iccid.equals(failedIccid), all), new LinearLayout.LayoutParams(MATCH, WRAP));
         }
+        if (here != null) ll.addView(relayHereRow(here, gen, failedHere, all), new LinearLayout.LayoutParams(MATCH, WRAP));
         finishMenuScreen(ll, this::showSettings);
         relayCallsView = shownView;
+    }
+
+    /** The Calls screen with no "Don't ring here" failure line (NWP-20261228-11). */
+    private void showRelayCalls(final java.util.List<RelayCalls.Row> rows, final String failedIccid, final Boolean here) {
+        showRelayCalls(rows, failedIccid, here, false);
     }
 
     /** True while the Calls screen drawn as gen is the one shown. */
@@ -1903,12 +1939,109 @@ public class ProfileActivity extends Activity {
         return box;
     }
 
-    /** Reads RELAY-STATUS again off the UI thread and redraws the Calls screen from it, while it is still shown. */
+    /** Reads the Calls screen again (rereadRelayHere) after a SIM's change, with no "Don't ring here" failure line. */
     private void rereadRelayCalls(final int gen, final String failedIccid) {
+        rereadRelayHere(gen, failedIccid, false);
+    }
+
+    /** NWP-20261228-11: the "Don't ring here" row (docs/call-relay.md 6.2), drawn as relayCallsRow draws a SIM's: shown
+     *  only on a phone that is not the SIM's own while the relay is set up (RelayCalls.hereSwitch). dontRing is the
+     *  switch's state: on, this phone does not ring for the profile. A change disables every switch on the screen and
+     *  sends RelayCalls.hereSetFrame off the UI thread. A REVERT puts the switch back and shows the failure line; a
+     *  reply of exactly "OK" (a write landed) asks the relay app to read its state again now (STATE_RETRY to its
+     *  StartReceiver), so the change does not wait for the next sign-in. The screen is then read again. No log line
+     *  names a reply, a frame, a registration or the profile. */
+    private LinearLayout relayHereRow(final boolean dontRing, final int gen, boolean failed,
+                                      final java.util.ArrayList<android.widget.Switch> all) {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(dp(4), dp(14), dp(4), dp(2));
+        LinearLayout col = new LinearLayout(this);
+        col.setOrientation(LinearLayout.VERTICAL);
+        TextView lab = new TextView(this);
+        lab.setText("Don't ring here");
+        lab.setTextColor(INK);
+        lab.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        col.addView(lab);
+        TextView sub = new TextView(this);
+        sub.setText("Calls to your other phone's SIM won't ring this phone");
+        sub.setTextColor(MUTED);
+        sub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        col.addView(sub);
+        LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(0, WRAP, 1f);
+        clp.rightMargin = dp(10);
+        row.addView(col, clp);
+        final android.widget.Switch sw = GateSwitch.style(new android.widget.Switch(this), GatePalette.active());
+        sw.setChecked(dontRing); // before the listener, so the first draw sends nothing
+        all.add(sw);
+        row.addView(sw, new LinearLayout.LayoutParams(WRAP, WRAP));
+        box.addView(row, new LinearLayout.LayoutParams(MATCH, WRAP));
+        final TextView fail = new TextView(this);
+        fail.setText(RELAY_FAILED);
+        fail.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        fail.setTextColor(MUTED);
+        fail.setPadding(dp(4), dp(2), dp(4), dp(4));
+        fail.setVisibility(failed ? android.view.View.VISIBLE : android.view.View.GONE);
+        box.addView(fail, new LinearLayout.LayoutParams(MATCH, WRAP));
+        final android.widget.CompoundButton.OnCheckedChangeListener[] l = new android.widget.CompoundButton.OnCheckedChangeListener[1];
+        // off is the switch's new state: true turns this phone's ringing off (the agent's word "off").
+        l[0] = (b, off) -> {
+            for (android.widget.Switch s : all) s.setEnabled(false);
+            fail.setVisibility(android.view.View.GONE);
+            new Thread(() -> {
+                final String reply = sendDaemon(RelayCalls.hereSetFrame(off));
+                final RelayCalls.Toggle t = RelayCalls.toggled(reply);
+                boolean nudged = false;
+                if ("OK".equals(reply)) {
+                    try {
+                        sendBroadcast(new Intent("com.nowhere.relay.action.STATE_RETRY")
+                                .setClassName("com.nowhere.relay", "com.nowhere.relay.push.StartReceiver"));
+                        nudged = true;
+                    } catch (Exception e) {
+                        // no relay app in this user: nothing to tell, the next sign-in reads the state
+                    }
+                }
+                Log.i("NowhereChooser", "relay calls: here " + (off ? "off " : "on ") + t
+                        + (nudged ? " nudged" : "") + " (NWP-20261228-11)");
+                runOnUiThread(() -> {
+                    if (!relayCallsLive(gen)) return;
+                    if (t == RelayCalls.Toggle.REVERT) {
+                        hsSetChecked(sw, l[0], !off);
+                        fail.setVisibility(android.view.View.VISIBLE);
+                    }
+                    rereadRelayHere(gen, null, t == RelayCalls.Toggle.REVERT);
+                });
+            }, "relay-here-set").start();
+        };
+        sw.setOnCheckedChangeListener(l[0]);
+        return box;
+    }
+
+    /** Reads RELAY-STATUS and then RELAY-HERE again off the UI thread and redraws the Calls screen from them, while it
+     *  is still shown. A BUSY is asked again, up to four asks two seconds apart, for each (NWP-20261227-05,
+     *  NWP-20261228-11); the screen is redrawn once, from the last replies: the rows, or RELAY_FAILED when RELAY-STATUS
+     *  is still BUSY and there is no "Don't ring here" row. relayCallsRow and relayHereRow disabled every switch until
+     *  then. failedIccid and failedHere keep the failure line of the change that did not land. */
+    private void rereadRelayHere(final int gen, final String failedIccid, final boolean failedHere) {
         new Thread(() -> {
-            final java.util.List<RelayCalls.Row> rows =
-                    RelayCalls.parse(DaemonSocket.roundTripLines("RELAY-STATUS\n", DaemonReadCap.LONG_MS));
-            runOnUiThread(() -> { if (relayCallsLive(gen)) showRelayCalls(rows, failedIccid); });
+            final java.util.concurrent.atomic.AtomicReference<java.util.List<String>> last =
+                    new java.util.concurrent.atomic.AtomicReference<>(java.util.Collections.<String>emptyList());
+            RelayCalls.untilNotBusy(() -> {
+                java.util.List<String> got = DaemonSocket.roundTripLines("RELAY-STATUS\n", DaemonReadCap.LONG_MS);
+                last.set(got == null ? java.util.Collections.<String>emptyList() : got);
+                return got == null || got.isEmpty() ? "" : got.get(0);
+            }, 4, ms -> {
+                try { Thread.sleep(ms); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+            }, 2000);
+            final java.util.List<RelayCalls.Row> rows = RelayCalls.parse(last.get());
+            final Boolean here = RelayCalls.hereSwitch(RelayCalls.untilNotBusy(
+                    () -> DaemonSocket.roundTrip("RELAY-HERE\n", DaemonReadCap.LONG_MS), 4, ms -> {
+                        try { Thread.sleep(ms); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+                    }, 2000));
+            runOnUiThread(() -> { if (relayCallsLive(gen)) showRelayCalls(rows, failedIccid, here, failedHere); });
         }, "relay-status").start();
     }
 
@@ -1937,10 +2070,15 @@ public class ProfileActivity extends Activity {
      *  2026-11-24 and 2026-12-02). The per-profile switch, off by default, with the three decided risks and the
      *  security-key recommendation at it, and the other consequences behind "More" (§6 question 9 (b)).
      *
-     *  HELD OFF (question 7 (a)): while PortableKeys.canTurnOn() is false the switch is drawn unchecked and disabled, it
-     *  has no listener, so a tap changes nothing, and the not-yet line says why. Nothing here talks to the daemon: the
-     *  verbs that set the choice are a later slice, and the gate is not opened before they land. Back returns to
-     *  Passphrase, key and PIN. */
+     *  NWP-20261228-18: the switch is drawn unchecked and disabled, with no listener. Off the UI thread the page asks
+     *  PORTABLE-KEYS-STATUS (a TryLock verb: asked again while BUSY, 4 asks 2000 ms apart, as sessionSimRow); on the UI
+     *  thread it sets the switch from PortableKeys.stored / checkedAt / enabledAt, shows READ_FAILED when the state is
+     *  unknown, and only then attaches the listener. A change disables the switch first (one change in flight), sends
+     *  PortableKeys.setFrame the same way, asks STATUS again and redraws from it (the store is the truth), with the
+     *  listener detached so the redraw sends nothing, and shows PortableKeys.afterSet's line (none for OK).
+     *  HELD (question 7 (a)): while PortableKeys.canTurnOn() is false a stored OFF or NONE stays disabled, so the switch
+     *  can never be turned ON from this build; a stored ON can be turned off. The not-yet line says why. One log line per
+     *  read and per set, the reply's class word only. Back returns to Passphrase, key and PIN. */
     private void showPortableKeys() {
         LinearLayout ll = menuScreen(PortableKeys.TITLE, null);
         LinearLayout row = new LinearLayout(this);
@@ -1955,10 +2093,60 @@ public class ProfileActivity extends Activity {
         llp.rightMargin = dp(10);
         row.addView(lab, llp);
         final android.widget.Switch sw = GateSwitch.style(new android.widget.Switch(this), GatePalette.active());
-        sw.setChecked(PortableKeys.checkedAtDraw());
-        sw.setEnabled(PortableKeys.canTurnOn());
+        sw.setChecked(false);
+        sw.setEnabled(false);
         row.addView(sw, new LinearLayout.LayoutParams(WRAP, WRAP));
         ll.addView(row, new LinearLayout.LayoutParams(MATCH, WRAP));
+        final TextView status = new TextView(this);
+        status.setTextColor(MUTED);
+        status.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        status.setVisibility(View.GONE);
+        ll.addView(status, new LinearLayout.LayoutParams(MATCH, WRAP));
+        final android.widget.CompoundButton.OnCheckedChangeListener[] onChange =
+                new android.widget.CompoundButton.OnCheckedChangeListener[1];
+        onChange[0] = (b, on) -> {
+            sw.setEnabled(false);
+            new Thread(() -> {
+                final String setReply = RelayCalls.untilNotBusy(
+                        () -> DaemonSocket.roundTrip(PortableKeys.setFrame(on), DaemonReadCap.LONG_MS), 4, ms -> {
+                            try { Thread.sleep(ms); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+                        }, 2000);
+                Log.i("NowhereChooser", PortableKeys.setLog(on, setReply));
+                final String reply = RelayCalls.untilNotBusy(
+                        () -> DaemonSocket.roundTrip("PORTABLE-KEYS-STATUS\n", DaemonReadCap.LONG_MS), 4, ms -> {
+                            try { Thread.sleep(ms); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+                        }, 2000);
+                Log.i("NowhereChooser", PortableKeys.readLog(reply));
+                final Boolean stored = PortableKeys.stored(reply);
+                final String line = PortableKeys.afterSet(setReply);
+                runOnUiThread(() -> {
+                    sw.setOnCheckedChangeListener(null);
+                    sw.setChecked(PortableKeys.checkedAt(stored));
+                    sw.setEnabled(PortableKeys.enabledAt(stored));
+                    final String shown = line != null ? line : stored == null ? PortableKeys.READ_FAILED : null;
+                    status.setText(shown);
+                    status.setVisibility(shown == null ? View.GONE : View.VISIBLE);
+                    sw.setOnCheckedChangeListener(onChange[0]);
+                });
+            }, "portable-keys-set").start();
+        };
+        new Thread(() -> {
+            final String reply = RelayCalls.untilNotBusy(
+                    () -> DaemonSocket.roundTrip("PORTABLE-KEYS-STATUS\n", DaemonReadCap.LONG_MS), 4, ms -> {
+                        try { Thread.sleep(ms); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+                    }, 2000);
+            Log.i("NowhereChooser", PortableKeys.readLog(reply));
+            final Boolean stored = PortableKeys.stored(reply);
+            runOnUiThread(() -> {
+                sw.setChecked(PortableKeys.checkedAt(stored));
+                sw.setEnabled(PortableKeys.enabledAt(stored));
+                if (stored == null) {
+                    status.setText(PortableKeys.READ_FAILED);
+                    status.setVisibility(View.VISIBLE);
+                }
+                sw.setOnCheckedChangeListener(onChange[0]);
+            });
+        }, "portable-keys-read").start();
         for (String line : PortableKeys.atSwitch()) {
             TextView t = new TextView(this);
             t.setText(line);
@@ -2830,6 +3018,11 @@ public class ProfileActivity extends Activity {
             if (sweepStack != null) st.put("sweep_stack", sweepStack);
             if (laneStack != null) st.put("lane_stack", laneStack);
             st.put("chooser_up_s", up);
+        } catch (Throwable ignore) {}
+        // NWP-20261227-08: the sweep-health rule's last verdict (SweepHealth). Not health_*: the daemon's mergeHealth
+        // drops every health_ key a caller sends. Fixed words and numbers only.
+        try {
+            st.put("sweep_health", SweepHealth.reportValue(android.os.SystemClock.elapsedRealtime()));
         } catch (Throwable ignore) {}
         // NWP-20261204-14: Q056 (docs/product-decisions.md, 2026-10-20) measures half-materialised apps before any Repair.
         // od_half counts the profile's Auto and on-demand apps with code and no confirmed restore (on-demand split by our
@@ -8665,6 +8858,20 @@ public class ProfileActivity extends Activity {
     }
 
 
+    /** NWP-20261227-05: the claim's credit save. Calls ask, and asks again (sleep(gapMs) between two asks, never after
+     *  the last) while the reply is null, empty after trim, or starts with "BUSY": a BUSY save-in-flight joined a save
+     *  that may predate the credit, so it is not taken. Returns the last reply (null when attempts is below 1). */
+    static String backupUntilTaken(java.util.function.Supplier<String> ask, int attempts,
+                                   java.util.function.LongConsumer sleep, long gapMs) {
+        String reply = null;
+        for (int i = 0; i < attempts; i++) {
+            if (i > 0) sleep.accept(gapMs);
+            reply = ask.get();
+            if (reply != null && !reply.trim().isEmpty() && !reply.trim().startsWith("BUSY")) return reply;
+        }
+        return reply;
+    }
+
     /** NWP-20261014-33: what the claim screen says once CLAIM is OK, from the GET-BILLING reply read right after it.
      *  A claim only FUNDS the wallet; the plan starts after the activation-jitter window (up to two days), so this
      *  never says "active". Pending with no term yet -> it starts shortly; pending on a live term -> it extends;
@@ -10893,7 +11100,6 @@ public class ProfileActivity extends Activity {
                         // window, so what to say depends on what the wallet reports now (read off the UI thread).
                         new Thread(() -> {
                             final String doneText = claimDoneText(sendDaemon("GET-BILLING\n"));
-                            sendDaemon("BACKUP\n"); // roam the new credit at once
                             runOnUiThread(() -> {
                                 msg.setTextColor(ACCENT);
                                 msg.setText(doneText);
@@ -10901,6 +11107,15 @@ public class ProfileActivity extends Activity {
                                 add.setEnabled(true);
                                 add.setOnClickListener(w -> showStorage()); // back to the refreshed Storage view
                             });
+                            // Roam the new credit at once. NWP-20261227-05: a BUSY or no answer is asked again, up to
+                            // three asks ten seconds apart; the log gives the last reply's first word classed, never it.
+                            final String saved = backupUntilTaken(() -> sendDaemon("BACKUP\n"), 3, ms -> {
+                                try { Thread.sleep(ms); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+                            }, 10_000);
+                            final String first = saved == null || saved.trim().isEmpty() ? "" : saved.trim().split("\\s+")[0];
+                            Log.i("NowhereChooser", "claim backup: " + (first.isEmpty() ? "none"
+                                    : "OK".equals(first) || "BUSY".equals(first) ? first : "other")
+                                    + " after the last ask (NWP-20261227-05)");
                         }).start();
                     }
                 });

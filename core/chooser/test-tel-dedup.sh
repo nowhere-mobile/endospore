@@ -90,8 +90,8 @@ inorder(){
 }
 
 echo "== the pinned blocks (byte for byte, comments included) =="
-pin "ensureSmsRead" "$(body "$TI" 'private static void ensureSmsRead(Context ctx)')" "$(cat <<'PIN'
-    private static void ensureSmsRead(Context ctx) {
+pin "ensureSmsRead" "$(body "$TI" 'static void ensureSmsRead(Context ctx)')" "$(cat <<'PIN'
+    static void ensureSmsRead(Context ctx) {
         try {
             android.app.admin.DevicePolicyManager dpm = ctx.getSystemService(android.app.admin.DevicePolicyManager.class);
             if (dpm != null) {

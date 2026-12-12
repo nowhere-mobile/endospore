@@ -5,6 +5,7 @@ package main
 // a file.
 
 import (
+	"fmt"
 	"reflect"
 	"strings"
 	"testing"
@@ -275,6 +276,73 @@ func TestRecVerdictNoNames(t *testing.T) {
 	for _, s := range []string{"idmarker", "valmarker"} {
 		if strings.Contains(got, s) {
 			t.Errorf("the line holds %q: %q", s, got)
+		}
+	}
+}
+
+// recVerdictContactTable builds a contact base table from contacts-rows output, through recContactBuildBase.
+func recVerdictContactTable(t *testing.T, in string) recBaseTable {
+	t.Helper()
+	rows, _, ok := recContactParse([]byte(in))
+	if !ok {
+		t.Fatalf("%q does not parse", in)
+	}
+	tb, _ := recContactBuildBase(mergeKey(recBaseDK1), rows)
+	return tb
+}
+
+// TestRecContactVerdict (NWP-20261227-03): the contacts' instance over two v 2 tables from recContactBuildBase. An
+// edit of a data row on this phone gives Local; on another phone, Remote; on both, to different values, Remote and a
+// discard. A version change alone is no edit. A v 1 table, or a table of another kind or version, gives false and no
+// verdict.
+func TestRecContactVerdict(t *testing.T) {
+	cA := "c\t" + recSmsHx(recContactNidA) + "\t%s\t0\t1\t10\n"
+	cB := "c\t" + recSmsHx(recContactNidB) + "\t1\t0\t1\t10\n"
+	tbl := func(verA, nameA, nameB string) recBaseTable {
+		return recVerdictContactTable(t, fmt.Sprintf(cA, verA)+recContactD(recContactName, nameA)+cB+
+			recContactD(recContactName, nameB)+"end 2 0\n")
+	}
+	base := tbl("4", "Alpha", "Bravo")
+	if base.V != 2 || base.Kind != "contact" || len(base.IDs) != 2 {
+		t.Fatalf("the fixture table: v %d kind %q, %d ids", base.V, base.Kind, len(base.IDs))
+	}
+	idA := recContactHexID(recBaseDK1, recContactNidA)
+	idB := recContactHexID(recBaseDK1, recContactNidB)
+
+	v, ok := recContactVerdict(base, tbl("9", "Alpha", "Bravo"), recVerdictCopy(base.IDs), nil)
+	if !ok {
+		t.Fatalf("two v2 contact tables gave false")
+	}
+	recVerdictCheck(t, "a version change alone", v, idA, recVerdictWant{"same", 'l', false})
+
+	live := tbl("5", "Alpha Edited", "Bravo")
+	v, ok = recContactVerdict(base, live, recVerdictCopy(base.IDs), nil)
+	if !ok {
+		t.Fatalf("two v2 contact tables gave false")
+	}
+	recVerdictCheck(t, "edited here", v, idA, recVerdictWant{"local", 'l', false})
+	recVerdictCheck(t, "unchanged", v, idB, recVerdictWant{"same", 'l', false})
+
+	v, _ = recContactVerdict(base, base, tbl("4", "Alpha", "Bravo Edited").IDs, nil)
+	recVerdictCheck(t, "edited there", v, idB, recVerdictWant{"remote", 'r', false})
+
+	v, _ = recContactVerdict(base, live, tbl("4", "Alpha Other", "Bravo").IDs, nil)
+	recVerdictCheck(t, "edited on both", v, idA, recVerdictWant{"remote", 'r', true})
+
+	bad := []recBaseTable{
+		{V: 1, Kind: "contact", IDs: base.IDs},
+		{V: 2, Kind: "event", IDs: base.IDs},
+		{V: 2, Kind: "call", IDs: base.IDs},
+		{V: 2, Kind: "", IDs: base.IDs},
+		{V: 3, Kind: "contact", IDs: base.IDs},
+		{V: 0, Kind: "contact", IDs: base.IDs},
+	}
+	for _, b := range bad {
+		for _, pair := range [][2]recBaseTable{{b, base}, {base, b}} {
+			v, ok := recContactVerdict(pair[0], pair[1], base.IDs, nil)
+			if ok || !reflect.DeepEqual(v, recVerdictT{}) {
+				t.Errorf("v %d kind %q: ok %v verdict %+v, want false and none", b.V, b.Kind, ok, v)
+			}
 		}
 	}
 }

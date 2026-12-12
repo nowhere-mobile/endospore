@@ -47,16 +47,71 @@ const (
 	recContactNidC = "nowhere-contact-id-charlie"
 )
 
+// recContactD is one d line (NWP-20261227-03): the mimetype, then data1.. as given (text, hex-encoded; "" prints `x`,
+// "-" prints `-`), every later data field `-`.
+func recContactD(mime string, data ...string) string {
+	f := []string{"d", recSmsHx(mime)}
+	for i := 0; i < 15; i++ {
+		switch {
+		case i >= len(data) || data[i] == "-":
+			f = append(f, "-")
+		case data[i] == "":
+			f = append(f, "x")
+		default:
+			f = append(f, recSmsHx(data[i]))
+		}
+	}
+	return strings.Join(f, "\t") + "\n"
+}
+
+// The fixture's mimetypes: name sorts before phone_v2, as the tool prints them.
+const (
+	recContactName  = "vnd.android.cursor.item/name"
+	recContactPhone = "vnd.android.cursor.item/phone_v2"
+)
+
 // recContactFixture: two kept, two unminted (`-`, `x`), one multi, one deleted, and a dup of the first (another
-// version, other bytes) with the first kept. field_bytes = 120 + 40 = 160.
+// version, other bytes, other data rows) with the first kept. field_bytes = 120 + 40 = 160.
 var recContactFixture = "c\t" + recSmsHx(recContactNidA) + "\t5\t0\t3\t120\n" +
+	recContactD(recContactName, "Alpha") + recContactD(recContactPhone, "555", "2") +
 	"c\t" + recSmsHx(recContactNidB) + "\t2\t0\t1\t40\n" +
+	recContactD(recContactName, "Bravo", "") +
 	"c\t-\t1\t0\t2\t50\n" +
+	recContactD(recContactName, "Nobody") +
 	"c\tx\t1\t0\t2\t51\n" +
 	"c\t+\t3\t0\t4\t60\n" +
 	"c\t" + recSmsHx(recContactNidC) + "\t7\t1\t2\t70\n" +
+	recContactD(recContactName, "Charlie") +
 	"c\t" + recSmsHx(recContactNidA) + "\t9\t0\t3\t999\n" +
+	recContactD(recContactName, "Alpha Other") +
 	"end 7 4\n"
+
+// recContactLoad reads a written contact table and checks it is v 2 of kind contact.
+func recContactLoad(t *testing.T, f string) recBaseTable {
+	t.Helper()
+	var tb recBaseTable
+	if !convergeRead(f, &tb) {
+		t.Fatalf("the contact table does not read")
+	}
+	if tb.V != 2 || tb.Kind != "contact" {
+		t.Errorf("the contact table: v %d kind %q, want v 2 kind contact", tb.V, tb.Kind)
+	}
+	return tb
+}
+
+// recContactWantDigests is the hex digest of each kept fixture row, A (the first of the two) and B, by
+// recContactDigest over the parsed rows.
+func recContactWantDigests(t *testing.T, dk []byte) (string, string) {
+	t.Helper()
+	rows, _, ok := recContactParse([]byte(recContactFixture))
+	if !ok {
+		t.Fatalf("the fixture does not parse")
+	}
+	mk := mergeKey(dk)
+	a := recContactID(mk, []byte(recContactNidA))
+	b := recContactID(mk, []byte(recContactNidB))
+	return hex.EncodeToString(recContactDigest(mk, a, rows[0])), hex.EncodeToString(recContactDigest(mk, b, rows[1]))
+}
 
 // TestRecContactIdentity is Q1: an independent vector for one identity, built here byte by byte (the domain, the class
 // byte, the length, the bytes), so a nid dropped, re-framed or re-encoded fails.
@@ -84,7 +139,8 @@ func TestRecContactIdentity(t *testing.T) {
 	}
 }
 
-// TestRecContactVersion is Q2: a version change moves the value, never the id.
+// TestRecContactVersion is Q2: a version change moves neither the id nor the value (NWP-20261227-03: the value is the
+// digest of the data rows, and the version is not in it).
 func TestRecContactVersion(t *testing.T) {
 	mk := mergeKey(recBaseDK1)
 	build := func(in string) recBaseTable {
@@ -95,14 +151,15 @@ func TestRecContactVersion(t *testing.T) {
 		tb, _ := recContactBuildBase(mk, rows)
 		return tb
 	}
-	a := build("c\tabcdef\t4\t0\t1\t10\nend 1 0\n")
-	b := build("c\tabcdef\t5\t0\t1\t10\nend 1 0\n")
+	d := recContactD(recContactName, "Ann")
+	a := build("c\tabcdef\t4\t0\t1\t10\n" + d + "end 1 0\n")
+	b := build("c\tabcdef\t5\t0\t1\t10\n" + d + "end 1 0\n")
+	c := build("c\tabcdef\t-\t0\t1\t10\n" + d + "end 1 0\n")
 	id := recContactHexID(recBaseDK1, "\xab\xcd\xef")
-	if len(a.IDs) != 1 || len(b.IDs) != 1 || a.IDs[id] != "4" || b.IDs[id] != "5" {
-		t.Errorf("a version change: %v then %v, want one id, its value 4 then 5", a.IDs, b.IDs)
-	}
-	if c := build("c\tabcdef\t-\t0\t1\t10\nend 1 0\n"); c.IDs[id] != "-" {
-		t.Errorf("a NULL version: value %q, want - as printed", c.IDs[id])
+	rows, _, _ := recContactParse([]byte("c\tabcdef\t4\t0\t1\t10\n" + d + "end 1 0\n"))
+	want := hex.EncodeToString(recContactDigest(mk, recContactID(mk, []byte("\xab\xcd\xef")), rows[0]))
+	if len(a.IDs) != 1 || len(b.IDs) != 1 || len(c.IDs) != 1 || a.IDs[id] != want || b.IDs[id] != want || c.IDs[id] != want {
+		t.Errorf("versions 4, 5 and NULL: %v, %v, %v, want one id, its value the one digest %s", a.IDs, b.IDs, c.IDs, want)
 	}
 }
 
@@ -120,8 +177,12 @@ func TestRecContactLeftOut(t *testing.T) {
 	}
 	idA, idB, idC := recContactHexID(recBaseDK1, recContactNidA), recContactHexID(recBaseDK1, recContactNidB),
 		recContactHexID(recBaseDK1, recContactNidC)
-	if len(tb.IDs) != 2 || tb.IDs[idA] != "5" || tb.IDs[idB] != "2" {
-		t.Errorf("the table %v, want the first A (version 5) and B (version 2) alone", tb.IDs)
+	wantA, wantB := recContactWantDigests(t, recBaseDK1)
+	if len(tb.IDs) != 2 || tb.IDs[idA] != wantA || tb.IDs[idB] != wantB {
+		t.Errorf("the table %v, want the first A and B alone, each its digest", tb.IDs)
+	}
+	if dupA := hex.EncodeToString(recContactDigest(mk, recContactID(mk, []byte(recContactNidA)), rows[6])); dupA == wantA {
+		t.Fatalf("the fixture's dup of A has the first A's data rows")
 	}
 	if _, held := tb.IDs[idC]; held {
 		t.Errorf("the deleted row is in the table")
@@ -305,13 +366,14 @@ func TestRecContactRun(t *testing.T) {
 		t.Errorf("the line %q, want %q", out, want)
 	}
 	raw, _ := os.ReadFile(f)
-	want := `{"v":1,"kind":"contact","ids":{`
+	want := `{"v":2,"kind":"contact","ids":{`
 	if !bytes.HasPrefix(raw, []byte(want)) {
 		t.Errorf("the table starts %q, want %q", raw, want)
 	}
-	tb := recSmsLoad(t, f, "contact")
-	if len(tb.IDs) != 2 || tb.IDs[recContactHexID(recBaseDK1, recContactNidA)] != "5" || tb.IDs[recContactHexID(recBaseDK1, recContactNidB)] != "2" {
-		t.Errorf("the table %v, want A at 5 and B at 2", tb.IDs)
+	tb := recContactLoad(t, f)
+	wantA, wantB := recContactWantDigests(t, recBaseDK1)
+	if len(tb.IDs) != 2 || tb.IDs[recContactHexID(recBaseDK1, recContactNidA)] != wantA || tb.IDs[recContactHexID(recBaseDK1, recContactNidB)] != wantB {
+		t.Errorf("the table %v, want A and B at their digests", tb.IDs)
 	}
 	b, err := os.ReadFile(sum)
 	if err != nil {
@@ -348,7 +410,7 @@ func TestRecContactRun(t *testing.T) {
 		!strings.HasPrefix(out, "rec base contact: rows=0 unminted=0 multi=0 deleted=0 dup=0 synced=12 field_bytes=0 table_bytes=") {
 		t.Errorf("end 0 12: rc %d %q", rc, out)
 	}
-	if tb := recSmsLoad(t, recBaseFile(prof, pass, "contact"), "contact"); len(tb.IDs) != 0 {
+	if tb := recContactLoad(t, recBaseFile(prof, pass, "contact")); len(tb.IDs) != 0 {
 		t.Errorf("end 0 12: the table holds %d ids", len(tb.IDs))
 	}
 	// the other kinds are unchanged beside it; another kind is still refused
@@ -394,13 +456,16 @@ func TestRecContactNoNames(t *testing.T) {
 	sum := filepath.Join(t.TempDir(), "signin-summary.23")
 	t.Setenv("NOWHERE_SIGNIN_SUMMARY", sum)
 	_, okOut := recContactDo(t, prof, pass, recContactFixture)
-	tb := recSmsLoad(t, recBaseFile(prof, pass, "contact"), "contact")
+	tb := recContactLoad(t, recBaseFile(prof, pass, "contact"))
 	forbidden := []string{prof, pass, recBaseFile(prof, pass, "contact"), filepath.Dir(recBaseFile(prof, pass, "contact"))}
 	for _, s := range []string{recContactNidA, recContactNidB, recContactNidC} {
 		forbidden = append(forbidden, s, recSmsHx(s), strings.ToUpper(recSmsHx(s)))
 	}
-	for id := range tb.IDs {
-		forbidden = append(forbidden, id, id[:16])
+	for _, s := range []string{"Alpha", "Bravo", "Charlie", "555"} {
+		forbidden = append(forbidden, recSmsHx(s))
+	}
+	for id, dg := range tb.IDs {
+		forbidden = append(forbidden, id, id[:16], dg, dg[:16])
 	}
 	sb, _ := os.ReadFile(sum)
 	_, parseOut := recContactDo(t, prof, pass, strings.TrimSuffix(recContactFixture, "end 7 4\n")) // no end: unread parse
@@ -415,6 +480,141 @@ func TestRecContactNoNames(t *testing.T) {
 			if strings.Contains(text, f) {
 				t.Errorf("%s holds a nid, an id, a profile or a path: %q", what, text)
 			}
+		}
+	}
+}
+
+// TestRecContactDigestStable (NWP-20261227-03): the digest is over the data rows alone. Two versions of the same data
+// rows give one digest; one data byte changed, a NULL made empty, or a row dropped gives another. An independent vector
+// built byte by byte pins the framing.
+func TestRecContactDigestStable(t *testing.T) {
+	mk := mergeKey(recBaseDK1)
+	val := func(in string) string {
+		t.Helper()
+		rows, _, ok := recContactParse([]byte(in))
+		if !ok {
+			t.Fatalf("%q does not parse", in)
+		}
+		tb, _ := recContactBuildBase(mk, rows)
+		if len(tb.IDs) != 1 {
+			t.Fatalf("%q: %d ids, want 1", in, len(tb.IDs))
+		}
+		for _, v := range tb.IDs {
+			return v
+		}
+		return ""
+	}
+	d := recContactD(recContactName, "Ann") + recContactD(recContactPhone, "555", "2")
+	a := val("c\tabcdef\t4\t0\t2\t70\n" + d + "end 1 0\n")
+	if b := val("c\tabcdef\t9\t0\t2\t70\n" + d + "end 1 0\n"); a != b {
+		t.Errorf("versions 4 and 9 of the same data rows: %s and %s, want one digest", a, b)
+	}
+	for what, other := range map[string]string{
+		"one data byte changed": recContactD(recContactName, "Ann") + recContactD(recContactPhone, "556", "2"),
+		"a NULL made empty":     recContactD(recContactName, "Ann") + recContactD(recContactPhone, "555", "2", ""),
+		"a row dropped":         recContactD(recContactName, "Ann"),
+		"no data rows":          "",
+	} {
+		if b := val("c\tabcdef\t4\t0\t2\t70\n" + other + "end 1 0\n"); a == b {
+			t.Errorf("%s: the digest did not change", what)
+		}
+	}
+	// the independent vector: "contactrec" | id | each field as class, length, bytes
+	id := recContactID(mk, []byte("\xab\xcd\xef"))
+	b := append([]byte("contactrec"), id...)
+	for _, row := range [][]string{{recContactName, "Ann"}, {recContactPhone, "555", "2"}} {
+		for i := 0; i < 16; i++ {
+			if i < len(row) {
+				b = append(append(b, 'v', byte(len(row[i]))), row[i]...)
+			} else {
+				b = append(b, 'n', 0)
+			}
+		}
+	}
+	m := hmac.New(sha256.New, mk)
+	m.Write(b)
+	if want := hex.EncodeToString(m.Sum(nil)[:16]); a != want {
+		t.Errorf("the digest %s does not match the independent vector %s", a, want)
+	}
+}
+
+// TestRecContactParseD (NWP-20261227-03): the d lines' contract. A d line before any c line, a d line of fifteen or
+// seventeen fields, a bad field, or d lines out of byte order each refuse the whole input (unread parse, no table); d
+// lines are not counted in end's n.
+func TestRecContactParseD(t *testing.T) {
+	const prof, pass = "rcParseDProf", "pw-contact-parsed"
+	c := "c\tabcdef\t1\t0\t1\t5\n"
+	d := recContactD(recContactName, "Ann")
+	fields := strings.Split(strings.TrimSuffix(d, "\n"), "\t")
+	with := func(i int, v string) string {
+		g := append([]string(nil), fields...)
+		g[i] = v
+		return strings.Join(g, "\t") + "\n"
+	}
+	cases := map[string]string{
+		"a d line before any c line":  d + c + "end 1 0\n",
+		"a fifteen-field d line":      c + strings.Join(fields[:16], "\t") + "\nend 1 0\n",
+		"a seventeen-field d line":    c + strings.TrimSuffix(d, "\n") + "\t-\nend 1 0\n",
+		"a bad hex field":             c + with(2, "zz") + "end 1 0\n",
+		"an odd hex field":            c + with(2, "616") + "end 1 0\n",
+		"an upper-case hex field":     c + with(2, "4E") + "end 1 0\n",
+		"an empty field":              c + with(3, "") + "end 1 0\n",
+		"a mimetype +":                c + with(1, "+") + "end 1 0\n",
+		"an upper-case tag":           c + with(0, "D") + "end 1 0\n",
+		"d lines out of byte order":   c + recContactD(recContactPhone, "555") + d + "end 1 0\n",
+		"d lines counted in end":      c + d + "end 2 0\n",
+		"a bad d after a good c line": c + d + c + with(5, "?") + "end 2 0\n",
+	}
+	for name, in := range cases {
+		if _, _, ok := recContactParse([]byte(in)); ok {
+			t.Errorf("%s: recContactParse accepted it", name)
+		}
+		recBaseEnv(t, "1", prof, recBaseDK1)
+		f := recContactSeed(t, prof, pass)
+		if rc, out := recContactDo(t, prof, pass, in); rc != 1 || out != "rec base contact: unread parse\n" {
+			t.Errorf("%s: rc %d %q, want 1 and unread parse", name, rc, out)
+		}
+		if _, err := os.Stat(f); err == nil {
+			t.Errorf("%s: the earlier table was kept", name)
+		}
+	}
+	// accepted: two contacts, the first with two d lines (one duplicated) and the second with none
+	in := c + d + d + recContactD(recContactPhone, "555") + "c\tabcdee\t1\t0\t0\t0\nend 2 0\n"
+	rows, _, ok := recContactParse([]byte(in))
+	if !ok || len(rows) != 2 || len(rows[0].data) != 3 || len(rows[1].data) != 0 {
+		t.Fatalf("two contacts with 3 and 0 d lines: ok %v, %d rows", ok, len(rows))
+	}
+	if got := rows[0].data[2]; got[0].class != 'v' || string(got[0].b) != recContactPhone || string(got[1].b) != "555" ||
+		got[2].class != 'n' || got[15].class != 'n' {
+		t.Errorf("the third d line decoded as %+v", got)
+	}
+}
+
+// TestRecContactBaseV2 (NWP-20261227-03): the written contact table is v 2 of kind contact, each id's value the hex
+// digest of its data rows, and the measurement line is unchanged.
+func TestRecContactBaseV2(t *testing.T) {
+	const prof, pass = "rcBaseV2Prof", "pw-contact-basev2"
+	recBaseEnv(t, "1", prof, recBaseDK1)
+	rc, out := recContactDo(t, prof, pass, recContactFixture)
+	if rc != 0 || !strings.HasPrefix(out, "rec base contact: rows=7 unminted=2 multi=1 deleted=1 dup=1 synced=4 field_bytes=160 table_bytes=") {
+		t.Fatalf("rc %d %q", rc, out)
+	}
+	raw, err := os.ReadFile(recBaseFile(prof, pass, "contact"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := `{"v":2,"kind":"contact","ids":{`; !bytes.HasPrefix(raw, []byte(want)) {
+		t.Errorf("the table starts %q, want %q", raw, want)
+	}
+	tb := recContactLoad(t, recBaseFile(prof, pass, "contact"))
+	wantA, wantB := recContactWantDigests(t, recBaseDK1)
+	if len(tb.IDs) != 2 || tb.IDs[recContactHexID(recBaseDK1, recContactNidA)] != wantA ||
+		tb.IDs[recContactHexID(recBaseDK1, recContactNidB)] != wantB {
+		t.Errorf("the table %v, want A and B at their digests", tb.IDs)
+	}
+	for _, v := range tb.IDs {
+		if b, err := hex.DecodeString(v); err != nil || len(b) != 16 {
+			t.Errorf("a value %q is not a 16-byte hex digest", v)
 		}
 	}
 }

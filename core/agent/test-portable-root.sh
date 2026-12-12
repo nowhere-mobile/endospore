@@ -2,11 +2,13 @@
 # test-portable-root.sh [--mutate] -- NWP-20261223-09: portable Keystore keys, slice 1 (docs/portable-keys.md §7.1 and
 # §7.7 row 1): the key-root envelope in the vault (portable_root.go, the port_root field, its carryForward line).
 #
-# Go: `go test -run '^Test(PortRoot|VaultFieldsAreClassified)'` (portable_root_test.go, vault_fields_test.go), with
-# fido2KeyAssertFn stubbed and counted. T2-T4 and T9 drive the real rotateVault and recoverVault over a test store.
-# --mutate: each mutant must be CONVICTED by the test named for it (`--- FAIL: <test>`); one that does not apply, does
-# not compile, or fails only another test counts as a failure. Mutants go in through `go test -overlay`, so the source
-# tree is never edited.
+# Go: `go test -run '^Test(PortRoot|VaultFieldsAreClassified)'` (portable_root_test.go, portable_stage_test.go,
+# portable_verbs_test.go,
+# vault_fields_test.go), with fido2KeyAssertFn stubbed and counted. T2-T4 and T9 drive the real rotateVault and
+# recoverVault over a test store.
+# --mutate: each mutant must be CONVICTED by every test named for it (`--- FAIL: <test>`; a list is space-separated);
+# one that does not apply, does not compile, or fails only another test counts as a failure. Mutants go in through
+# `go test -overlay`, so the source tree is never edited.
 #   P1 the DK-only envelope kept after the first key        TestPortRootNoDKEnvelopeWhileAKeyIsEnrolled (T7)
 #   P2 the record's UV ignored                              TestPortRootEachRecordAssertsWithItsOwnUV (T5)
 #   P3 the sign-in assertion's reuse skipped                TestPortRootLoginAssertionIsReused (T6)
@@ -14,6 +16,23 @@
 #   P5 Gen out of the associated data                       TestPortRootTamperRefused (T8)
 #   P6 a passphrase KEK in place of the DK                  TestPortRootSurvivesRotateAndRecover (T2)
 #   P7 kekFido2's label reused for a record                 TestPortRootKeyDerivationLabels
+# NWP-20261227-23: the verbs over that envelope (portable_verbs.go, its two dispatch arms and TryLock entries in main.go,
+# caller_gone.go), driven through handleLogin by portable_verbs_test.go's TestPortRootVerb* (RUN_RE matches them):
+#   V1 off discards the field                               TestPortRootVerbOffKeepsEnvelope (T2)
+#   V2 a DK-only envelope written beside a key record       TestPortRootVerbOnWithKey (T3)
+#   V3 an enrolled slot without an hmac skipped             TestPortRootVerbNeedKey/onekey and /twokey (T4)
+#   V4 on with a field remakes the key-root                 TestPortRootVerbOffKeepsEnvelope (T2)
+#   V5 the edit made on the read before the bracket         TestPortRootVerbOnMakesDKOnlyRoot (T1)
+#   V6 PORTABLE-KEYS-SET dropped from the #197 TryLock set  TestPortRootVerbBusy (T6)
+# NWP-20261227-24 adds the sign-in stage (portable_stage.go, §7.2), its tests in portable_stage_test.go, portRootStage
+# replaced by a recorder and fido2KeyAssertFn failing the test if called. A main.go mutant also sets
+# PORTROOT_WIRED_SRC to its copy, so TestPortRootSignInWired reads the source the overlay compiles.
+#   S1 the On check dropped                                 TestPortRootSignInOffOrAbsent (T2)
+#   S2 records opened with a nil login, so they assert      TestPortRootSignInKeyRecord (T3)
+#   S3 the key-root written to the log                      TestPortRootSignInNoSecretInLog (T6)
+#   S4 verifyVault skipped                                  TestPortRootSignInUnverified (T5)
+#   S5 the call removed from handleRoamIn                   TestPortRootSignInWired (T7)
+#   S6 ERR-NOTMPFS treated as staged                        TestPortRootSignInReplies (T4)
 set -uo pipefail
 cd "$(dirname "$0")"
 . ./suite-report.sh
@@ -29,8 +48,8 @@ report_plain_run "$rc" "$out" || exit 1
 [ "$MUTATE" = 1 ] || exit 0
 
 fails=0
-mut() { # mut <label> <want test> <file> <old> <new> ...: replaces the FIRST exact match of each old in file
-  local label="$1" want="$2" src="$3" m ov out rc
+mut() { # mut <label> <want tests> <file> <old> <new> ...: replaces the FIRST exact match of each old in file
+  local label="$1" want="$2" src="$3" m ov out rc w wired=""
   shift 3
   m=$(mktemp -p "$W" mut.XXXX.go) && ov=$(mktemp -p "$W" ov.XXXX.json) || { echo "  INERT     $label -- no temp file"; fails=$((fails+1)); return; }
   python3 -I - "$src" "$m" "$@" <<'PY' || { echo "  INERT     $label -- the mutation did not apply"; fails=$((fails+1)); return; }
@@ -48,11 +67,14 @@ PY
   if ! out=$(go vet -overlay "$ov" . 2>&1); then
     echo "  NOCOMPILE $label"; head -5 <<<"$out"; fails=$((fails+1)); return
   fi
-  out=$(go test -count=1 -overlay "$ov" -run "$RUN_RE" . 2>&1); rc=$?
+  [ "$src" = main.go ] && wired="$m"
+  out=$(PORTROOT_WIRED_SRC="$wired" go test -count=1 -overlay "$ov" -run "$RUN_RE" . 2>&1); rc=$?
   if ! score_mutant "$label" "$rc" "$out"; then fails=$((fails+1)); return; fi
-  if [[ "$out" != *"--- FAIL: $want "* ]]; then
-    echo "  WRONG-TEST $label -- $want did not fail"; fails=$((fails+1))
-  fi
+  for w in $want; do
+    if [[ "$out" != *"--- FAIL: $w "* ]]; then
+      echo "  WRONG-TEST $label -- $w did not fail"; fails=$((fails+1)); return
+    fi
+  done
 }
 mut "P1 the DK-only envelope kept after the first key" TestPortRootNoDKEnvelopeWhileAKeyIsEnrolled portable_root.go \
   $'\tnp.DK = "" // while a security key is enrolled, the vault holds no DK-only envelope\n' ''
@@ -68,4 +90,30 @@ mut "P6 a passphrase KEK in place of the DK" TestPortRootSurvivesRotateAndRecove
   'return portRootKDF(dk, portRootInfoDK)' 'return portRootKDF(deriveKey("portroott2", "portroot t2 first passphrase"), portRootInfoDK)'
 mut "P7 kekFido2's label reused for a record" TestPortRootKeyDerivationLabels portable_root.go \
   'portRootInfoFido2 = "nowhere-portroot-fido2-v1"' 'portRootInfoFido2 = "nowhere-fido2-kek-v1"'
+mut "V1 off discards the field" TestPortRootVerbOffKeepsEnvelope portable_verbs.go \
+  'if err := portRootSetOn(cur, on); err != nil {' 'if !on { portRootDiscard(cur) } else if err := portRootSetOn(cur, on); err != nil {'
+mut "V2 a DK-only envelope written beside a key record" TestPortRootVerbOnWithKey portable_verbs.go \
+  'if err := portRootSeal(cur, dk, root, gen, keys); err != nil {' \
+  'if err := portRootSeal(cur, dk, root, gen, keys); err != nil || func() bool { cur.PortRoot.DK, _ = portRootWrap(portRootKeyDK(dk), root, portRootAD(cur.PortRoot.V, cur.RecoveryRef, gen)); return false }() {'
+mut "V3 an enrolled slot without an hmac skipped" "TestPortRootVerbNeedKey/onekey TestPortRootVerbNeedKey/twokey" portable_verbs.go \
+  $'\t\t\treturn nil, errPortKeysNeedKey\n' $'\t\t\tcontinue\n'
+mut "V4 on with a field remakes the key-root" TestPortRootVerbOffKeepsEnvelope portable_verbs.go \
+  'if cur.PortRoot == nil {' 'if cur.PortRoot == nil || on {'
+mut "V5 the edit made on the read before the bracket" TestPortRootVerbOnMakesDKOnlyRoot portable_verbs.go \
+  'changed, err = portKeysApply(cur, dk, passKEK, h, on)' 'changed, err = portKeysApply(v, dk, passKEK, h, on); cur = v'
+mut "V6 PORTABLE-KEYS-SET dropped from the #197 TryLock set" TestPortRootVerbBusy main.go \
+  ' || name == "PORTABLE-KEYS-SET"' ''
+mut "S1 the On check dropped" TestPortRootSignInOffOrAbsent portable_stage.go \
+  'if v == nil || v.PortRoot == nil || !v.PortRoot.On {' 'if v == nil || v.PortRoot == nil {'
+mut "S2 records opened with a nil login, so they assert" TestPortRootSignInKeyRecord portable_stage.go \
+  'portRootOpen(v, dk, &portRootLogin{CredID: k.CredID, Salt: k.Salt, HMAC: h})' \
+  'portRootOpen(v, dk, func() *portRootLogin { _ = k; return nil }())'
+mut "S3 the key-root written to the log" TestPortRootSignInNoSecretInLog portable_stage.go \
+  $'\tcase "OK":\n\t\treturn "staged"\n' $'\tcase "OK":\n\t\treturn "staged " + hex.EncodeToString(root)\n'
+mut "S4 verifyVault skipped" TestPortRootSignInUnverified portable_stage.go \
+  'if dk == nil || !verifyVault(v, dk) {' 'if dk == nil {'
+mut "S5 the call removed from handleRoamIn" TestPortRootSignInWired main.go \
+  $'\t\tstagePortRootAtSignIn(dest, name, pass, uid, headVault, seKey)\n' ''
+mut "S6 ERR-NOTMPFS treated as staged" TestPortRootSignInReplies portable_stage.go \
+  $'\tcase "ERR-NOTMPFS":\n\t\treturn "notmpfs"\n' $'\tcase "ERR-NOTMPFS":\n\t\treturn "staged"\n'
 [ "$fails" -eq 0 ] && echo "== all mutations convicted" || { echo "== $fails mutation(s) not convicted"; exit 1; }

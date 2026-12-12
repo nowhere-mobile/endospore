@@ -96,7 +96,10 @@ func handleGetExportManifest(conn net.Conn, dest string) {
 	// sealParts, not sealPartial: recordSeal maintains it on EVERY path -- manual, logoff AND periodic --
 	// whereas sealPartial is the SEAL-STATUS surface and is written only by the logoff and manual paths. A
 	// periodic seal that finished partial must refuse this verb too, and only sealParts sees it.
-	if why := exportSealState(inFlight, runKind, failed, failWhy, sealPartsGet(), lastSealOKAt.Load()); why != "" {
+	if why := exportSealState(inFlight, runKind, failed, failWhy, sealPartsGet(), lastSealOKAt.Load()); why == "BUSY" {
+		answerBusy(conn, "GET-EXPORT-MANIFEST", busySealInFlight) // NWP-20261228-10: the wire stays a bare BUSY
+		return
+	} else if why != "" {
 		fmt.Fprint(conn, why+"\n")
 		return
 	}

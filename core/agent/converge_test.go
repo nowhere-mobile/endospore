@@ -161,7 +161,29 @@ func (p *cvPhone) login(scopes ...string) {
 			convergeNoteHead(head, m)
 			writeRestoreReceipt(profileRefV2(p.name+sc, p.pass), head)
 		}
+		if _, err := os.Stat(convergeOwnFile()); convergeDir() != "" && os.IsNotExist(err) {
+			cvWriteOwn(p.t, cvOwnDefault) // roamd writes the session's own list at sign-in (NWP-20261228-01)
+		}
 	})
+}
+
+// cvOwnDefault is the own list a converge test phone gets at sign-in (NWP-20261228-01): one headless package that no
+// test uses as a user app, so every plan applies as it did before the list existed.
+const cvOwnDefault = "com.example.headless\n"
+
+// cvWriteOwn writes the session's own list (convergeOwnFile) under the current NOWHERE_STATE.
+func cvWriteOwn(t *testing.T, list string) {
+	t.Helper()
+	f := convergeOwnFile()
+	if f == "" {
+		t.Fatal("no state directory for the own list")
+	}
+	if err := os.MkdirAll(filepath.Dir(f), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(f, []byte(list), 0o600); err != nil {
+		t.Fatal(err)
+	}
 }
 
 // signIn models roamd's sign-in commit arm over this phone's session (nowhere_roamd.sh `in)`): restore-receipts moves
@@ -700,6 +722,9 @@ func TestConvergeNewFromRemote(t *testing.T) {
 	}
 }
 
+// TestConvergeDoubt: each doubt word takes today's path. NWP-20261228-01 removed the uncarryable case (another phone
+// changed the unit ""): "" is this phone's own unit now and takes no verdict
+// (TestTwoWriters_ConvergeKeepsEachPhonesOwnUnits); the uncarryable guard stays for a span that cannot be carried.
 func TestConvergeDoubt(t *testing.T) {
 	t.Run("no-base", func(t *testing.T) {
 		ps := cvWorld(t, "cvdoubt1", "1", 2, "com.a.x")
@@ -707,11 +732,15 @@ func TestConvergeDoubt(t *testing.T) {
 		a.change("com.a.x", "A", cvAllScopes...)
 		a.save("d1")
 		b.do(func() { os.RemoveAll(filepath.Dir(convergeBaseFile(profileRefV2(b.name, b.pass)))) })
-		_, l := b.sealIn("d2", "")
+		r, l := b.sealIn("d2", "")
 		if !strings.Contains(cvLine(l, "vault"), "why=no-base") {
 			t.Fatalf("no base: %q", cvLine(l, "vault"))
 		}
-		cvWant(t, b, "", "com.a.x", "seed com.a.x ") // today's path: B's whole scope replaced A's
+		// NWP-20261228-03: the flag arms the stale-base guard, so B's stale push in doubt is refused and A's work stays.
+		if r == "" {
+			t.Fatalf("no base: B's stale push in doubt was published\n%s", l)
+		}
+		cvWant(t, b, "", "com.a.x", "A ")
 	})
 	t.Run("unindexed-remote", func(t *testing.T) {
 		ps := cvWorld(t, "cvdoubt2", "1", 2, "com.a.x")
@@ -734,16 +763,6 @@ func TestConvergeDoubt(t *testing.T) {
 		_, l := ps[1].sealIn("v1", "")
 		if !strings.Contains(cvLine(l, "vault"), "why=unindexed-base") {
 			t.Fatalf("unindexed base: %q\n%s", cvLine(l, "vault"), l)
-		}
-	})
-	t.Run("uncarryable", func(t *testing.T) {
-		ps := cvWorld(t, "cvdoubt3", "1", 2, "com.a.x")
-		a, b := ps[0], ps[1]
-		a.write("", "loose.txt", "a loose root file") // unit ""
-		a.save("c1")
-		_, l := b.sealIn("c2", "")
-		if !strings.Contains(cvLine(l, "vault"), "why=uncarryable") {
-			t.Fatalf("unit \"\": %q", cvLine(l, "vault"))
 		}
 	})
 	t.Run("no-round", func(t *testing.T) {
@@ -1149,7 +1168,7 @@ func TestConvergeUnknownUnits(t *testing.T) {
 	a, b := ps[0], ps[1]
 	a.change("com.a.x", "A", cvAllScopes...)
 	a.change(unk, "A", cvAllScopes...)
-	if ln := cvLine(a.save("k1"), "vault"); !strings.Contains(ln, " unknown=1 doubt=0 ") {
+	if ln := cvLine(a.save("k1"), "vault"); !strings.Contains(ln, " unknown=1 own=0 doubt=0 ") {
 		t.Fatalf("A's vault line over a partial base and head: %q", ln)
 	}
 	b.change("com.b.y", "B", cvAllScopes...)
@@ -1162,14 +1181,14 @@ func TestConvergeUnknownUnits(t *testing.T) {
 	}
 	for _, w := range []string{"vault", "de"} {
 		ln := cvLine(l, w)
-		for _, want := range []string{" remote=1 ", " discard=0 ", " deleted=0 ", " pinned=0 unknown=1 doubt=0 "} {
+		for _, want := range []string{" remote=1 ", " discard=0 ", " deleted=0 ", " pinned=0 unknown=1 own=0 doubt=0 "} {
 			if !strings.Contains(ln, want) {
 				t.Errorf("B's %s line lacks %q: %q", w, want, ln)
 			}
 		}
 	}
 	// keys knows the unit, but the round lists it unknown, so keys gives it no verdict either (one verdict per unit).
-	if ln := cvLine(l, "keys"); !strings.Contains(ln, " remote=1 ") || !strings.Contains(ln, " unknown=1 doubt=0 ") {
+	if ln := cvLine(l, "keys"); !strings.Contains(ln, " remote=1 ") || !strings.Contains(ln, " unknown=1 own=0 doubt=0 ") {
 		t.Errorf("B's keys line: %q", ln)
 	}
 	if d := cvDiscards(b); strings.Contains(d, unk) {
@@ -1203,7 +1222,7 @@ func TestConvergeUnknownGone(t *testing.T) {
 		cvWant(t, b, sc, unk, "seed "+unk+" "+sc)
 		cvWant(t, b, sc, "com.a.x", "B "+sc)
 	}
-	if ln := cvLine(l, "vault"); !strings.Contains(ln, " deleted=0 ") || !strings.Contains(ln, " unknown=1 doubt=0 ") {
+	if ln := cvLine(l, "vault"); !strings.Contains(ln, " deleted=0 ") || !strings.Contains(ln, " unknown=1 own=0 doubt=0 ") {
 		t.Fatalf("B's vault line: %q", ln)
 	}
 }
@@ -1228,7 +1247,7 @@ func TestConvergeUnknownDiscard(t *testing.T) {
 	if !strings.Contains(l, "0 without a digest, 1 unknown (NWP-20261209-02)") {
 		t.Fatalf("fixture: B's seal is not partial:\n%s", l)
 	}
-	if ln := cvLine(l, "vault"); !strings.Contains(ln, " discard=1 ") || !strings.Contains(ln, " unknown=1 doubt=0 ") {
+	if ln := cvLine(l, "vault"); !strings.Contains(ln, " discard=1 ") || !strings.Contains(ln, " unknown=1 own=0 doubt=0 ") {
 		t.Fatalf("B's vault line: %q", ln)
 	}
 	if d := cvDiscards(b); !strings.Contains(d, "com.a.x\tvault\t") {
@@ -1292,6 +1311,7 @@ func TestConvergeUnknownUnindexedCounterpart(t *testing.T) {
 func TestConvergeUnknownGoneAcrossScopes(t *testing.T) {
 	t.Setenv("NOWHERE_STATE", t.TempDir())
 	t.Setenv("NOWHERE_CONVERGE", "1")
+	cvWriteOwn(t, cvOwnDefault)
 	t.Setenv("NOWHERE_ROUND", "r7")
 	const bare, pass, unk = "cvunk7", "pw7", "com.u.k"
 	d := "0123456789abcdef0123456789abcdef"
@@ -1351,5 +1371,217 @@ func TestConvergeUnknownBaseUnreadableRemote(t *testing.T) {
 	}
 	if len(r.Unk) != 1 || r.Unk[0] != unk {
 		t.Fatalf("the round does not record the unknown unit: %v", r.Unk)
+	}
+}
+
+// ---------------------------------------------------------------------------------------------------
+// NWP-20261228-01: this phone's own units (the header's THIS PHONE'S OWN UNITS, docs/multi-device-convergence.md §9.1)
+// ---------------------------------------------------------------------------------------------------
+
+// TestConvergeOwnListMissing: with no own list, an empty one or one with a line that is not a package name, every
+// scope's plan doubts no-own (#apps included) and takes today's path; a moved head is still refused as head-moved.
+func TestConvergeOwnListMissing(t *testing.T) {
+	cases := []struct {
+		name string
+		set  func(t *testing.T)
+	}{
+		{"missing", func(t *testing.T) { os.Remove(convergeOwnFile()) }},
+		{"empty", func(t *testing.T) { cvWriteOwn(t, "") }},
+		{"bad-line", func(t *testing.T) { cvWriteOwn(t, "com.example.headless\ncom.example/bad\n") }},
+	}
+	for i, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			ps := cvAppsWorld(t, fmt.Sprintf("cvownmiss%d", i), "com.a.x", "com.b.y")
+			b := ps[1]
+			b.do(func() { c.set(t) })
+			b.change("com.b.y", "B", "", "#de", "#keys", "#apps")
+			for _, sc := range []string{"", "#de", "#keys", "#apps"} {
+				_, l := b.sealIn("om1", sc)
+				if ln := cvLine(l, convergeScopeWord(sc)); !strings.Contains(ln, " doubt=1 why=no-own ") {
+					t.Fatalf("scope %q with the own list %s: %q\n%s", sc, c.name, ln, l)
+				}
+			}
+		})
+	}
+	t.Run("head-moved", func(t *testing.T) {
+		ps := cvWorld(t, "cvownmoved", "1", 2, "com.a.x", "com.b.y")
+		a, b := ps[0], ps[1]
+		b.do(func() { os.Remove(convergeOwnFile()) })
+		b.change("com.b.y", "B", cvAllScopes...)
+		if r, l := b.sealIn("mm1", ""); r != "" {
+			t.Fatalf("B's vault: %s\n%s", r, l)
+		}
+		a.change("com.a.x", "A", "#de")
+		if r, l := a.sealIn("mm2", "#de"); r != "" {
+			t.Fatalf("A's #de: %s\n%s", r, l)
+		}
+		r, l := b.sealIn("mm1", "#de")
+		if ln := cvLine(l, "de"); r == "" || !strings.Contains(ln, "why=head-moved -- refused") {
+			t.Fatalf("a moved head with no own list: refused=%q line=%q\n%s", r, ln, l)
+		}
+	})
+	t.Run("reader", func(t *testing.T) {
+		t.Setenv("NOWHERE_STATE", "")
+		if own, ok := convergeOwn(); ok || own != nil {
+			t.Fatalf("no state directory: own=%v ok=%v", own, ok)
+		}
+		t.Setenv("NOWHERE_STATE", t.TempDir())
+		if err := os.MkdirAll(convergeOwnFile(), 0o700); err != nil { // a directory where the list is: unreadable
+			t.Fatal(err)
+		}
+		if own, ok := convergeOwn(); ok || own != nil {
+			t.Fatalf("an unreadable list: own=%v ok=%v", own, ok)
+		}
+		os.Remove(convergeOwnFile())
+		for _, bad := range []string{"\n", "com.a\n\ncom.b\n", "com.a-b\n", "com a\n", "com.a\r\n", "com/a\n", "com.ä\n"} {
+			cvWriteOwn(t, bad)
+			if own, ok := convergeOwn(); ok || own != nil {
+				t.Fatalf("the list %q: own=%v ok=%v", bad, own, ok)
+			}
+		}
+		cvWriteOwn(t, "Com.A_9.z\ncom.b")
+		own, ok := convergeOwn()
+		if !ok || len(own) != 4 || !own["Com.A_9.z"] || !own["com.b"] || !own[""] || !own[chooserPkg] {
+			t.Fatalf("a valid list: own=%v ok=%v", own, ok)
+		}
+	})
+}
+
+// TestConvergeOwnNotDeleted: Gone names a unit that is this phone's own, absent from the stored head and present in
+// its base. The plan does not delete it: the walk publishes this phone's copy, counted as own.
+func TestConvergeOwnNotDeleted(t *testing.T) {
+	ps := cvWorld(t, "cvowndel", "1", 2, "com.a.x", "com.b.y")
+	a, b := ps[0], ps[1]
+	for _, sc := range cvAllScopes {
+		os.RemoveAll(filepath.Join(a.dirs[sc], "com.a.x"))
+		os.Remove(filepath.Join(a.dirs[sc], "com.a.x.keys"))
+	}
+	a.save("od1")
+	a.do(func() {
+		dk := deriveKey(a.name+"#apps", a.pass)
+		mj, _ := json.Marshal(chunkManifest{Version: 1, Gone: map[string]int64{"com.a.x": 1}})
+		putHead(a.base, a.name+"#apps", a.pass, postBlob(a.base, seal(dk, append(append([]byte{}, cdcMagic...), mj...))))
+	})
+	b.do(func() { cvWriteOwn(t, "com.a.x\n") })
+	b.change("com.b.y", "B", cvAllScopes...)
+	l := b.save("od2")
+	for _, sc := range cvAllScopes {
+		cvWant(t, b, sc, "com.a.x", "seed com.a.x "+sc)
+		cvWant(t, b, sc, "com.b.y", "B "+sc)
+	}
+	if ln := cvLine(l, "vault"); !strings.Contains(ln, " deleted=0 ") || !strings.Contains(ln, " own=1 ") {
+		t.Fatalf("vault line: %q\n%s", ln, l)
+	}
+}
+
+// TestConvergeOwnAppsNotMoved: an app this phone counts as its own moved only in #apps on another phone. It is not
+// "an app moved outside the verdicts": the #apps plan applies (no apps-moved doubt) and publishes this phone's line.
+func TestConvergeOwnAppsNotMoved(t *testing.T) {
+	ps := cvAppsWorld(t, "cvownapps", "com.a.x", "com.b.y")
+	a, b := ps[0], ps[1]
+	a.change("com.a.x", "A", "#apps")
+	a.write("#apps", appManifestRel, cvAppsLines(map[string]int{"com.a.x": 2, "com.b.y": 1}))
+	a.save("oa1", "#apps")
+	b.do(func() { cvWriteOwn(t, "com.a.x\n") })
+	b.change("com.b.y", "B", "", "#apps")
+	b.write("#apps", appManifestRel, cvAppsLines(map[string]int{"com.a.x": 1, "com.b.y": 3}))
+	b.save("oa2", "", "#de", "#keys")
+	_, l := b.sealIn("oa2", "#apps")
+	if ln := cvLine(l, "apps"); strings.Contains(ln, "apps-moved") || !strings.Contains(ln, " remote=0 ") {
+		t.Fatalf("an own app that moved in #apps: %q\n%s", ln, l)
+	}
+}
+
+// TestConvergeOwnNeverProviders: the record providers are never this phone's own, whatever the list names.
+func TestConvergeOwnNeverProviders(t *testing.T) {
+	t.Setenv("NOWHERE_STATE", t.TempDir())
+	cvWriteOwn(t, strings.Join(convergeNotOwn, "\n")+"\ncom.example.headless\n")
+	own, ok := convergeOwn()
+	if !ok {
+		t.Fatal("a valid list read as no list")
+	}
+	for _, u := range []string{"com.android.providers.telephony", "com.android.providers.contacts",
+		"com.android.providers.calendar", "com.android.providers.blockednumber", "com.android.providers.userdictionary"} {
+		if own[u] {
+			t.Errorf("the record provider %s is this phone's own", u)
+		}
+	}
+	if !own["com.example.headless"] || !own[""] || !own[chooserPkg] || len(own) != 3 {
+		t.Fatalf("own=%v", own)
+	}
+	cvWriteOwn(t, "com.android.providers.contacts\n") // a list of providers only is still a list
+	if own, ok := convergeOwn(); !ok || len(own) != 2 || !own[""] || !own[chooserPkg] {
+		t.Fatalf("a providers-only list: own=%v ok=%v", own, ok)
+	}
+}
+
+// NWP-20261228-03: the carry arms the stale-base guard only where it runs. Under measure and off the same doubt
+// publishes, logged refusal=false; with NOWHERE_CONVERGE=1 a scope outside convergeScopeOn (#sys) is not refused by the
+// flag alone; NOWHERE_SEQ_GUARD=1 still refuses as before.
+func TestConvergeGuardArmedOnlyWhenOn(t *testing.T) {
+	full := false // B's seal is a full seal: it takes part in no round
+	// staleSeal: A publishes a change, B (signed in before it, its base gone) seals scope over A's head.
+	staleSeal := func(t *testing.T, name, mode, guard, scope string) (refused, log string) {
+		t.Helper()
+		ps := cvWorld(t, name, mode, 2, "com.a.x")
+		t.Setenv("NOWHERE_SEQ_GUARD", guard)
+		a, b := ps[0], ps[1]
+		if scope == "#sys" {
+			for _, p := range ps {
+				p.dirs[scope] = t.TempDir()
+			}
+			a.write(scope, "sys.xml", "seed sys")
+			if r, l := a.sealIn("q0", scope); r != "" {
+				t.Fatalf("setup #sys seal: %s\n%s", r, l)
+			}
+			b.login(scope)
+			a.write(scope, "sys.xml", "A sys")
+		} else {
+			a.change("com.a.x", "A", scope)
+		}
+		if r, l := a.sealIn("q1", scope); r != "" {
+			t.Fatalf("A's seal: %s\n%s", r, l)
+		}
+		b.do(func() { os.RemoveAll(filepath.Dir(convergeBaseFile(profileRefV2(b.name, b.pass)))) })
+		sealRefusedWhy = ""
+		if full {
+			t.Setenv("NOWHERE_SEAL_FULL", "1")
+		}
+		return b.sealIn("q2", scope)
+	}
+	for _, mode := range []string{"measure", "0"} {
+		for _, sc := range []string{"", "#de", "#keys"} {
+			r, l := staleSeal(t, "cvarm"+mode+strings.TrimPrefix(sc, "#"), mode, "0", sc)
+			if r != "" || !strings.Contains(l, "refusal=false") || strings.Contains(l, "arms the guard") {
+				t.Fatalf("%s, scope %q: a stale seal was %s; it must publish with refusal=false\n%s", mode, sc, outcome(r), l)
+			}
+		}
+	}
+	r, l := staleSeal(t, "cvarmsys", "1", "0", "#sys")
+	if !strings.Contains(l, "STALE BASE --") {
+		t.Fatalf("setup: the #sys seal saw no stale base\n%s", l)
+	}
+	if r != "" || !strings.Contains(l, "refusal=false") || strings.Contains(l, "arms the guard") {
+		t.Fatalf("on: a #sys seal outside the convergence scopes was %s by the flag alone\n%s", outcome(r), l)
+	}
+	r, l = staleSeal(t, "cvarmsysg", "1", "1", "#sys")
+	if r == "" || sealRefusedWhy != "stale-base" || strings.Contains(l, "arms the guard") {
+		t.Fatalf("NOWHERE_SEQ_GUARD=1: a stale #sys seal was %s (why %q)\n%s", outcome(r), sealRefusedWhy, l)
+	}
+	r, l = staleSeal(t, "cvarmmeasg", "measure", "1", "")
+	if r == "" || sealRefusedWhy != "stale-base" || strings.Contains(l, "arms the guard") {
+		t.Fatalf("measure, NOWHERE_SEQ_GUARD=1: a stale vault seal was %s (why %q)\n%s", outcome(r), sealRefusedWhy, l)
+	}
+	// With the flag on, every convergence scope's doubt is refused, and a full seal (no round) keeps the flag out.
+	for _, sc := range []string{"", "#de", "#keys"} {
+		r, l = staleSeal(t, "cvarmon"+strings.TrimPrefix(sc, "#"), "1", "0", sc)
+		if r == "" || sealRefusedWhy != "stale-base" || !strings.Contains(l, "arms the guard") {
+			t.Fatalf("on, scope %q: a stale seal in doubt was %s (why %q)\n%s", sc, outcome(r), sealRefusedWhy, l)
+		}
+	}
+	full = true
+	r, l = staleSeal(t, "cvarmfull", "1", "0", "")
+	if r != "" || !strings.Contains(l, "refusal=false") || strings.Contains(l, "arms the guard") {
+		t.Fatalf("on: a full seal takes part in no round, yet it was %s by the flag alone\n%s", outcome(r), l)
 	}
 }

@@ -52,8 +52,15 @@ package main
 // BUILT SINCE (NWP-20261226-03, pure functions nothing calls yet): the merge-in plans over decoded records
 // (rec_text_plan.go) and the deletion record's sms and mms kinds (rec_del.go).
 //
-// NOT HERE: the `#rec` text record format (it waits for a beta measurement of these counts), the sign-in plan and save
-// wiring, the chooser applying a plan, and TelIngest's lookup by this identity (CV4c).
+// BUILT SINCE (NWP-20261227-01, pure functions nothing calls yet): the `#rec` text record sets v1 (rec_text_set.go),
+// sized on husky 0.5.63's measurement of these counts (sms rows=6 table_bytes=448, mms rows=1).
+//
+// BUILT SINCE (NWP-20261228-04, behind NOWHERE_CONVERGE=1): the texts' sign-in plans. After both tables are written,
+// recSmsRun calls rec_text_wire.go's recPlanSigninText, which plans SMS and MMS from the restored `#rec` sets, trims the
+// remote deletion ids from these two tables and writes the plans GET-REC-TEXT-PLAN serves.
+//
+// NOT HERE: the text save (rec-save sms and mms), the chooser applying a plan, MMS part files (a v2 of the text
+// record, after a part-bytes measurement), and TelIngest's lookup by this identity (CV4c).
 
 import (
 	"crypto/hmac"
@@ -370,5 +377,6 @@ func recSmsRun(base, bare, pass string, in io.Reader, out io.Writer) int {
 	ml := fmt.Sprintf("rows=%d dup=%d field_bytes=%d media=%d table_bytes=%d", len(mms), mdup, mfb, media, sm.Size())
 	fmt.Fprintf(out, "rec base sms: %s\nrec base mms: %s\n", sl, ml)
 	recSmsSummaryAppend(sl, ml)
+	recPlanSigninText(out, bare, pass, mk, sms, mms, ts, fs, tm, fm) // NWP-20261228-04: the texts' merge-in plans (rec_text_wire.go)
 	return 0
 }

@@ -10,6 +10,15 @@
 # today's path for that unit only (converge.go, main.go), and a retry refuses a plan with one (converge_retry.go). U11
 # and U12 break the round-wide unknown set: collected before the index guard, and read by every scope's plan. U13
 # reads a scope's base only after its stored head read, so an unreadable head drops that base's unknown units.
+# NWP-20261228-01 adds O1-O7: this phone's own units (the unit "", the chooser and the session's converge.own list,
+# minus the record providers) take no verdict. O1 leaves them in the round's Remote, O2 reads a missing list as an
+# empty one, O3 compares them in #apps, O4 lets Gone delete one, O5 counts them as discards, O6 lets the retry flip
+# one, O7 makes a record provider own.
+# NWP-20261228-03 (slice 8's guard timing) adds R1-R4: NOWHERE_CONVERGE=1 arms the stale-base guard for the
+# vault, #de, #keys and #apps (seqGuardArmed, restore_receipt.go; the pre-walk STALE BASE arm, main.go). R1 drops the
+# flag, R2 arms it under measure, R3 arms it for every scope, R4 checks the refusal before the exempt arm.
+# M18 is judged by ConvergeOnArmsTheGuard since then: with the guard armed a plan that never applies is refused, which
+# the sequential-overwrite test accepts, so only a test that needs the applying plan to publish convicts it.
 set -uo pipefail
 cd "$(dirname "$0")"
 . ./suite-report.sh
@@ -94,7 +103,7 @@ mut "M16 measure changes the published metadata, not the files" TestConvergeMeas
   $'\tpkgBytes = mergeCarried(pkgBytes, cvPkg)' $'\tif cvPlan != nil {\n\t\tpkgBytes = mergeCarried(pkgBytes, map[string]int64{"cv.measure": 1})\n\t}\n\tpkgBytes = mergeCarried(pkgBytes, cvPkg)'
 mut "M17 a local removal is not a discard (RF-007)" TestConvergeRemovedLocalDiscard converge.go \
   $'\t\tcase localMoved && local != nil:' $'\t\tcase localMoved && inL:'
-mut "M18 the data scopes never apply the verdicts" TestTwoWriters_ALaterSealFromAStaleHandsetMustNotReplaceNewerWork converge.go \
+mut "M18 the data scopes never apply the verdicts" TestTwoWriters_ConvergeOnArmsTheGuard converge.go \
   $'\tp.rby = oldM.PkgBy // NWP-20261211-02: the winner of each unit, for the discard list\n\tp.apply = p.mode == cvOn' \
   $'\tp.rby = oldM.PkgBy // NWP-20261211-02: the winner of each unit, for the discard list\n\tp.apply = false'
 mut "M19 no push carries a round tag" TestTwoWriters_LegsFromDifferentRoundsMustBeDetectable round_tag.go \
@@ -122,5 +131,30 @@ mut "U12 a scope's plan ignores the round's unknown units (RF-002)" TestConverge
 mut "U13 the round reads a base only after its stored head read (RF-001)" TestConvergeUnknownBaseUnreadableRemote converge.go \
   $'\t\tif hasB {\n\t\t\tfor _, u := range b.Unk {\n\t\t\t\tunk[u] = true\n\t\t\t}\n\t\t}\n\t\th, m := head, oldM\n' $'\t\th, m := head, oldM\n' \
   $'\t\tr.Heads[sc] = h\n' $'\t\tr.Heads[sc] = h\n\t\tif hasB {\n\t\t\tfor _, u := range b.Unk {\n\t\t\t\tunk[u] = true\n\t\t\t}\n\t\t}\n'
+mut "O1 the round leaves own units in Remote" TestTwoWriters_ConvergeKeepsEachPhonesOwnUnits converge.go \
+  'delete(remote, u) // NWP-20261228-01' '_ = u // NWP-20261228-01'
+mut "O2 a missing own list read as an empty one" TestConvergeOwnListMissing converge.go \
+  $'\tif err != nil || len(b) == 0 {\n\t\treturn nil, false' \
+  $'\tif os.IsNotExist(err) {\n\t\treturn map[string]bool{"": true, chooserPkg: true}, true\n\t}\n\tif err != nil || len(b) == 0 {\n\t\treturn nil, false'
+mut "O3 own units compared in #apps" TestConvergeOwnAppsNotMoved converge.go \
+  '(!inR && gone[u]) || p.own[u] {' '(!inR && gone[u]) {'
+mut "O4 Gone deletes an own unit" TestConvergeOwnNotDeleted converge.go \
+  '!p.own[u] && !has && gone[u]' '!has && gone[u]'
+mut "O5 own units counted as discards" TestTwoWriters_ConvergeKeepsEachPhonesOwnUnits converge.go \
+  'c.own++ // NWP-20261228-01' 'c.discard++ // NWP-20261228-01'
+mut "O6 the retake ignores own units" TestConvergeRetryKeepsOwnUnits converge_retry.go \
+  'delete(side, u) // NWP-20261228-01' '_ = u // NWP-20261228-01'
+mut "O7 convergeNotOwn not applied" TestConvergeOwnNeverProviders converge.go \
+  $'range convergeNotOwn {\n\t\tdelete(own, u)' $'range convergeNotOwn {\n\t\t_ = u'
+mut "R1 the carry does not arm the guard" TestTwoWriters_ConvergeOnArmsTheGuard restore_receipt.go \
+  'return seqGuardEnabled() || (convergeMode() == cvOn && convergeScopeOn(profile))' 'return seqGuardEnabled()'
+mut "R2 measure arms the guard" TestConvergeGuardArmedOnlyWhenOn restore_receipt.go \
+  'return seqGuardEnabled() || (convergeMode() == cvOn && convergeScopeOn(profile))' \
+  'return seqGuardEnabled() || (convergeMode() != cvOff && convergeScopeOn(profile))'
+mut "R3 the carry arms the guard for every scope" TestConvergeGuardArmedOnlyWhenOn restore_receipt.go \
+  'return seqGuardEnabled() || (convergeMode() == cvOn && convergeScopeOn(profile))' \
+  'return seqGuardEnabled() || convergeMode() == cvOn'
+mut "R4 the refusal checked before the exempt arm" TestTwoWriters_ConvergeOnArmsTheGuard main.go \
+  'rh != head && cvPlan.exempt() {' 'rh != head && cvPlan.exempt() && !seqGuardArmed(profile) {'
 mj_drain; fails=$((fails + MJ_FAILS))
 [ "$fails" -eq 0 ] && echo "== all mutations convicted" || { echo "== $fails mutation(s) not convicted"; exit 1; }

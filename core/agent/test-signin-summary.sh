@@ -33,6 +33,14 @@
 # split (restore_split.go): fetched_bytes, wait_ms, write_ms and the parked skip's three counts; m29-m36 break it.
 # NWP-20261217-03 (backlog: All of shared storage restores after the gate, ...): the #media line also carries the split
 # mediaRestorePlan made (split, bg_files/bytes, pre_other_files/bytes); m38-m42 break it.
+# NWP-20261228-13 (backlog §B 'A nearly empty profile takes about 85 s from submit to home; target under 60 s', cause
+# 15): each step of the landing tail writes its own line, tail_mediad, tail_surface, tail_ks (the Keystore part, INSIDE
+# surface), tail_hold, tail_claims, tail_reap, tail_bt (INSIDE the Bluetooth job) and tail_btwait. D also pins each
+# bracket: its start reads _pc beside its clock, its `_ssum tail_*` follows its TIMING in-tail-* line, tail_bt is in the
+# job's parentheses, tail_ks starts before ks_signin_reset and ends after the #drm stage's rm, and tail_reap reuses the
+# reap's _sumt/_sump. E runs the real tail edges (the job included) behind the stub clock and the real _pc, and checks
+# each tail_* line's ms and procs; the job and the foreground take turns on the clock (the job waits for stop_mediad's
+# go, stop_mediad waits for the job), so no value depends on scheduling. m56-m61.
 # test-od-parked-report.sh pins od_parked_report's own append.
 # --mutate breaks each guard in turn on a COPY (the roamd script or the Go package); each mutant must be CONVICTED
 # (the shell one under every shell; the Go ones by a real `--- FAIL`). One that fails to apply or compile is a failure.
@@ -64,7 +72,7 @@ extract() {
 
 # shellsuite <roamd> <shell> [quiet] [endospore.te] -> 0 when every case behaved
 shellsuite() {
-  local f="$1" sh_="$2" quiet="${3:-}" te="${4:-$TE}" p=0 x=0 body T u got fn arm c ACR pcf
+  local f="$1" sh_="$2" quiet="${3:-}" te="${4:-$TE}" p=0 x=0 body T u got fn arm c ACR pcf TS mode want FRAG
   ok() { p=$((p+1)); [ -n "$quiet" ] || printf '  ok    [%s] %s\n' "$sh_" "$1"; }
   no() { x=$((x+1)); [ -n "$quiet" ] || printf '  FAIL  [%s] %s\n' "$sh_" "$1"; }
   body=$(mktemp -p "$W") || return 2
@@ -272,7 +280,38 @@ shellsuite() {
   adj "the failed path writes in_vault after its TIMING line" '^      \[ -z "\$_tv" \] \|\| _tlog in-vault "\$_tv"' '^      _ssum in_vault "\$_tv" "\$\{_tvp:-\}"'
   adj "in_lanes follows TIMING in-lanes" '^      _tlog in-lanes "\$_tlanes"$' '^      _ssum in_lanes "\$_tlanes" "\$\{_tlp:-\}"'
   adj "in_tail follows TIMING in-tail, before its unset" '^      _tlog in-tail "\$_ttail"$' '^      _ssum in_tail "\$_ttail" "\$\{_ttp:-\}"'
-  adj "the tail's unset is next and drops _ttp" '^      _ssum in_tail ' '^      unset _btrd _btpid _btjrc _btjn _tit _ttail _ttp$'
+  adj "the tail's unset is next and drops _ttp and the step starts" '^      _ssum in_tail ' '^      unset _btrd _btpid _btjrc _btjn _tit _ttail _ttp _titp _tks _tksp$'
+  # NWP-20261228-13: the eight tail steps. Each line follows its step's TIMING line; each start reads _pc beside its clock.
+  TS='"\$_tit" "\$\{_titp:-\}"$'
+  adj "tail_mediad starts right before stop_mediad" '^      _tit=\$\(_ms\); _pc; _titp=\$_PC$' '^      stop_mediad '
+  adj "tail_mediad follows TIMING in-tail-mediad" '^      _tlog in-tail-mediad "\$_tit"$' "^      _ssum tail_mediad $TS"
+  adj "tail_surface starts right after the tail_mediad line" '^      _ssum tail_mediad ' '^      _tit=\$\(_ms\); _pc; _titp=\$_PC$'
+  adj "tail_ks starts right before ks_signin_reset" '^      _tks=\$\(_ms\); _pc; _tksp=\$_PC$' '^      ks_signin_reset "\$uid"'
+  adj "TIMING in-tail-ks follows the #drm stage's rm" '^      \[ -z "\$\{DRM_IN_ROOT:-\}" \] \|\| rm -rf "\$DRM_IN_ROOT/\$uid" 2>/dev/null$' '^      _tlog in-tail-ks "\$_tks"$'
+  adj "tail_ks follows TIMING in-tail-ks" '^      _tlog in-tail-ks "\$_tks"$' '^      _ssum tail_ks "\$_tks" "\$\{_tksp:-\}"$'
+  got=$(awk '/^      _tks=\$\(_ms\)/{a=NR} /^      ks_signin_reset /{b=NR} /^      keystore_restore /{c=NR} /drm_lay "\$DRM_IN_ROOT\/\$uid" signin/{d=NR} /^      _ssum tail_ks /{e=NR} /^      _tlog in-tail-surface /{g=NR} END{print (a && a<b && b<c && c<d && d<e && e<g)}' "$arm")
+  [ "$got" = 1 ] && ok "D tail_ks holds ks_signin_reset, keystore_restore and drm_lay, inside surface" \
+    || no "D tail_ks does not hold ks_signin_reset, keystore_restore and drm_lay inside surface"
+  adj "tail_surface follows TIMING in-tail-surface" '^      _tlog in-tail-surface "\$_tit"$' "^      _ssum tail_surface $TS"
+  adj "tail_hold starts at the hold's Serial note" '^      # Serial \(NWP-20261211-05\): hold_ondemand follows' '^      _tit=\$\(_ms\); _pc; _titp=\$_PC$'
+  adj "tail_hold follows TIMING in-tail-hold" '^      _tlog in-tail-hold "\$_tit"$' "^      _ssum tail_hold $TS"
+  adj "tail_claims starts right after the tail_hold line" '^      _ssum tail_hold ' '^      _tit=\$\(_ms\); _pc; _titp=\$_PC$'
+  adj "tail_claims follows TIMING in-tail-claims" '^      _tlog in-tail-claims "\$_tit"$' "^      _ssum tail_claims $TS"
+  adj "tail_reap follows TIMING in-tail-reap and reuses the reap's start" '^      _tlog in-tail-reap "\$_sumt"' '^      _ssum tail_reap "\$_sumt" "\$\{_sump:-\}"($| )'
+  c=$(grep -cxF '      _tit=$(_ms); _pc; _titp=$_PC; wait "$_btpid" 2>/dev/null; _tlog in-tail-bt-wait "$_tit"' "$arm")
+  [ "$c" = 1 ] && ok "D the bt-wait start reads _pc beside its clock" || no "D the bt-wait line with its _pc: $c, want 1"
+  adj "tail_btwait follows TIMING in-tail-bt-wait" '_tlog in-tail-bt-wait "\$_tit"$' "^      _ssum tail_btwait $TS"
+  c=$(grep -cxF '      ( _tbt=$(_ms); _pc; _tbtp=$_PC; bt_reset "$USERDIR"; _btjrc=$?; [ -z "$_btrd" ] || echo "$_btjrc ${BT_RESTORED:-}" > "$_btrd/bt" 2>> "$LOG"; _tlog in-tail-bt "$_tbt"; _ssum tail_bt "$_tbt" "${_tbtp:-}" ) &' "$arm")
+  [ "$c" = 1 ] && ok "D tail_bt is written inside the Bluetooth job, after its TIMING line" || no "D the Bluetooth job line with tail_bt inside: $c, want 1"
+  c=$(grep -cE '_tit=\$\(_ms\)' "$arm"); u=$(grep -cE '_tit=\$\(_ms\); _pc; _titp=\$_PC($|;)' "$arm")
+  [ "$c" = 5 ] && [ "$u" = 5 ] && ok "D each of the five _tit starts reads _pc beside it" || no "D $u of $c _tit starts read _pc, want 5 of 5"
+  c=$(grep -cE '^[^#]*_ssum tail_' "$f")
+  u=$(grep -cE '_ssum tail_(mediad|surface|hold|claims|btwait) "\$_tit" "\$\{_titp:-\}"$|_ssum tail_ks "\$_tks" "\$\{_tksp:-\}"$|_ssum tail_reap "\$_sumt" "\$\{_sump:-\}"($| )|_ssum tail_bt "\$_tbt" "\$\{_tbtp:-\}" \) &$' "$f")
+  [ "$c" = 8 ] && [ "$u" = 8 ] && ok "D the eight _ssum tail_* calls each pass the start count" \
+    || no "D $c _ssum tail_* calls, $u of them with the start count, want 8 and 8"
+  # each tail line comes before TIMING in-tail, so before the unset of its start
+  got=$(awk '/^[^#]*_ssum tail_/{n++; if (NR>a) a=NR} /^      _tlog in-tail "\$_ttail"$/{b=NR} END{print (n==8 && a && a<b)}' "$arm")
+  [ "$got" = 1 ] && ok "D every tail_* line comes before TIMING in-tail" || no "D a tail_* line is after TIMING in-tail"
   # in_lanes is written before the unset of its start, and both of the lanes' unsets drop _tlp
   got=$(awk '/^      _ssum in_lanes /{a=NR} /^      unset .* _tlanes _tlp /{n++; if (!b) b=NR} END{print (n==2 && a && a<b)}' "$arm")
   [ "$got" = 1 ] && ok "D in_lanes comes before the lanes' unset, and both unsets drop _tlp" \
@@ -284,7 +323,10 @@ shellsuite() {
   # NWP-20261226-10: the real _pc on a fake stat file; advance <ms> <processes> moves the clock and the counter. The
   # sub-steps' edges run in the order a sign-in runs them: the lanes' start (in_lanes_early, the elif's first term), the
   # vault's start (the elif's own link, cut out of its line), then the arm's lines in file order. Three runs:
-  #   s  the vault landed:  reap 35000/500, in_vault 40000/300, in_lanes 52100/1210, in_tail 3000/80, in 91100/1810
+  #   s  the vault landed:  reap 35000/500, in_vault 40000/300, in_lanes 52100/1210, the tail steps (NWP-20261228-13),
+  #      in_tail 23600/579, in 111700/2309. The tail: bt 1700/60 (the job; stop_mediad's wait for it puts it in mediad
+  #      too), mediad 4200/150, ks 800/35 (ks_signin_reset, keystore_restore, drm_lay), surface 7800/235, hold
+  #      3000/70, claims 3300/80, reap (and the second reap line) 5300/44, btwait 0/0.
   #   f  the vault failed:  reap, then in_vault 2000/30 from the failed path
   #   n  the vault never started (an empty _tv): reap alone
   if [ -s "$fn" ] && [ -s "$pcf" ]; then
@@ -305,6 +347,27 @@ advance() {
 }
 reap_retry_run() { advance 30000 400; }
 userdir_recheck() { advance 5000 100; }
+# NWP-20261228-13: the tail's steps. The job's bt_reset waits for stop_mediad's go, and stop_mediad waits for the job,
+# so the job's clock reads fall between the foreground's, in one order. Bounded: a timeout is on stderr, never a pass.
+bt_reset() {
+  _bw=0
+  while [ ! -e "$STATE/go" ]; do
+    _bw=$((_bw+1)); [ "$_bw" -lt 200 ] || { echo "E: bt_reset never got its go" >&2; break; }
+    sleep 0.05
+  done
+  advance 1700 60; BT_RESTORED=0; return 0
+}
+stop_mediad() { : > "$STATE/go"; wait "$_btpid" 2>/dev/null; advance 2500 90; }
+ks_signin_reset() { advance 300 10; }
+keystore_restore() { advance 400 20; }
+drm_lay() { advance 100 5; }
+tz_surface() { advance 7000 200; }
+hold_ondemand() { advance 3000 70; }
+reap_stale_ondemand() { advance 5000 40; }
+reap_orphan_provisioned() { advance 300 4; }
+uid=11
+DRM_IN_ROOT=$STATE/drm
+mkdir -p "$DRM_IN_ROOT/11"
 EOS
         # The real lines, in the script's own order, so a start moved past the two steps gives a short total.
         awk '/^ *_sum0=\$\(_ms\)/ || /^_sumt=\$\(_ms\)/ || /^\[ "\$LANE" = rw \] && (reap_retry_run|userdir_recheck)$/ || /^    _ssum reap "\$_sumt"/ {print}' "$f"
@@ -319,8 +382,12 @@ EOS
             if ($0 ~ /_tlog in-vault|_ssum in_vault|_tlog in-lanes|_ssum in_lanes|^      unset .*_tlanes/) print
           }
           ENVIRON["MODE"] == "s" && r {
-            if ($0 ~ /_ttail=\$\(_ms\)/) { print; print "advance 3000 80" }
-            if ($0 ~ /_tlog in-tail "|_ssum in_tail|^      unset .*_ttail/) print
+            # NWP-20261228-13: from the tail start on, its edges and the steps the stubs above time; claims has no stub
+            if ($0 ~ /_ttail=\$\(_ms\)/) t = 1
+            if (t && $0 ~ /_ttail=\$\(_ms\)|^      \( _tbt=|^      _btpid=\$!$|^      (_tit|_tks|_sumt)=\$\(_ms\)|^      (stop_mediad|ks_signin_reset|keystore_restore|tz_surface|hold_ondemand|reap_stale_ondemand|reap_orphan_provisioned) |^      if \[ -n "\$\{DRM_IN_ROOT:-\}" \]|^      \[ -z "\$\{DRM_IN_ROOT:-\}" \] \|\| rm -rf "\$DRM_IN_ROOT\/\$uid" 2>\/dev\/null$|_tlog in-tail|^ *_ssum (tail_|reap |in_tail)|^      unset .*_ttail/) {
+              if ($0 ~ /^      _tlog in-tail-claims /) print "advance 3300 80"
+              print
+            }
             if ($0 ~ /^      _ssum in "/) { print "advance 1000 20"; print; exit }
           }
           ENVIRON["MODE"] != "s" && r {
@@ -331,7 +398,11 @@ EOS
       "$sh_" "$T/run.sh" >/dev/null 2>"$T/err"
       got=$(tr '\n' ';' < "$T/s" 2>/dev/null)
       case $mode in
-        s) want='v=1 phase=reap ms=35000 procs=500;v=1 phase=in_vault ms=40000 procs=300;v=1 phase=in_lanes ms=52100 procs=1210;v=1 phase=in_tail ms=3000 procs=80;v=1 phase=in ms=91100 procs=1810;' ;;
+        s) want='v=1 phase=reap ms=35000 procs=500;v=1 phase=in_vault ms=40000 procs=300;v=1 phase=in_lanes ms=52100 procs=1210;'
+           want="${want}v=1 phase=tail_bt ms=1700 procs=60;v=1 phase=tail_mediad ms=4200 procs=150;v=1 phase=tail_ks ms=800 procs=35;"
+           want="${want}v=1 phase=tail_surface ms=7800 procs=235;v=1 phase=tail_hold ms=3000 procs=70;v=1 phase=tail_claims ms=3300 procs=80;"
+           want="${want}v=1 phase=reap ms=5300 procs=44;v=1 phase=tail_reap ms=5300 procs=44;v=1 phase=tail_btwait ms=0 procs=0;"
+           want="${want}v=1 phase=in_tail ms=23600 procs=579;v=1 phase=in ms=111700 procs=2309;" ;;
         f) want='v=1 phase=reap ms=35000 procs=500;v=1 phase=in_vault ms=2000 procs=30;' ;;
         n) want='v=1 phase=reap ms=35000 procs=500;' ;;
       esac
@@ -492,7 +563,23 @@ smut "m53 the failed in-vault path's _ssum removed" -e '/^      \[ -z "\$_tv" \]
 # m54: TestSigninSummaryInSubsteps and TestSigninSummaryWidestFits, the in_lanes keys. m55: TestSigninSummaryInSubsteps,
 # the two in_vault lines' sum (a once-phase's second line replaces).
 mut "m54 in_lanes dropped from signinSummaryPhaseRe" signin_summary.go \
-  'reown\|in_vault\|in_lanes\|in_tail\|acct\|' 'reown|in_vault|in_tail|acct|'
+  'reown\|in_vault\|in_lanes\|in_tail\|tail_mediad\|' 'reown|in_vault|in_tail|tail_mediad|'
 mut "m55 in_vault put in signinSummaryOnce" signin_summary.go \
   'signinSummaryOnce = map\[string\]bool\{"home": true' 'signinSummaryOnce = map[string]bool{"in_vault": true, "home": true'
-[ "$fails" -eq 0 ] && echo "== all 55 mutations convicted" || { echo "== $fails mutation(s) not convicted"; exit 1; }
+# NWP-20261228-13: the tail steps. Each names the case that convicts it.
+# m56: D's tail_surface adjacency and count, E run s's tail_surface line. m57: D's job line and count, E run s's tail_bt
+# line (the parent has no _tbt). m58: D's tail_ks start and order, E run s's tail_ks ms. m59: D's tail_reap adjacency
+# and count, E run s's tail_reap line.
+smut "m56 _ssum tail_surface removed" -e '/^      _ssum tail_surface /d'
+smut "m57 tail_bt moved after the join (outside the job)" -e 's/; _ssum tail_bt "\$_tbt" "\${_tbtp:-}" ) &$/ ) \&/' \
+  -e '/^      _ssum tail_btwait /a\      _ssum tail_bt "$_tbt" "${_tbtp:-}"'
+smut "m58 tail_ks starts after keystore_restore" -e '/^      _tks=\$(_ms); _pc; _tksp=\$_PC$/d' \
+  -e '/^      keystore_restore   # #210 p2/a\      _tks=$(_ms); _pc; _tksp=$_PC'
+smut "m59 tail_reap reads a fresh start, not _sumt" \
+  -e 's/^      _ssum tail_reap "\$_sumt" "\${_sump:-}"/      _trs=$(_ms); _pc; _trsp=$_PC; _ssum tail_reap "$_trs" "${_trsp:-}"/'
+# m60: TestSigninSummaryTailSteps and TestSigninSummaryWidestFits, the tail_hold keys. m61: TestSigninSummaryWidestFits,
+# the widest file over the old bound.
+mut "m60 tail_hold dropped from signinSummaryPhaseRe" signin_summary.go \
+  'tail_ks\|tail_hold\|tail_claims\|tail_reap\|tail_bt\|tail_btwait\|acct\|' 'tail_ks|tail_claims|tail_reap|tail_bt|tail_btwait|acct|'
+mut "m61 signinSummaryMaxBytes back to 4096" signin_summary.go 'const signinSummaryMaxBytes = 6144' 'const signinSummaryMaxBytes = 4096'
+[ "$fails" -eq 0 ] && echo "== all 61 mutations convicted" || { echo "== $fails mutation(s) not convicted"; exit 1; }

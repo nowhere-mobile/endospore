@@ -29,6 +29,27 @@ package main
 // when it does (in_park.go). A fresh session therefore starts with no base, no pin, no deletion and no discard; a
 // failed sign-in over a live or cold-locked session leaves that session's state as it was.
 //
+// THIS PHONE'S OWN UNITS (NWP-20261228-01, docs/multi-device-convergence.md §9.1). A unit that holds this phone's
+// device state is not the user's data and takes no verdict: it is this phone's own. A unit is own when it is the unit
+// "", the chooser (chooserPkg), or a package named in the session's own list, minus convergeNotOwn. THE LIST (roamd
+// writes it, CONVFIXb; the path and format are pinned in both): $NOWHERE_STATE/restore-receipts/converge.own, one
+// package a line, sorted: the packages the image ships (od_shipped_prep's rule: in `pm list packages -s -u`, not in
+// `-3 -u`) that have NO launcher activity in this user. It lives in restore-receipts, so it has the round file's
+// session lifecycle. An own unit leaves the round's Remote and every plan's remote side: it is never carried, never
+// deleted by Gone, never compared in #apps, never discarded or pinned, and the walk publishes this phone's copy. The
+// counts line counts it as own=<n> only. convergeNotOwn (the telephony, contacts, calendar, blocked-number and
+// user-dictionary providers) is NEVER own: those packages hold the user's texts, calls, contacts, calendar, blocks and
+// words, and keep 1b's opaque verdict until their records merge (NOT HERE). No list (NOWHERE_STATE unset, the file
+// missing, unreadable or empty, or a line that is not a package name) is the doubt no-own in every scope, #apps
+// included: fail closed, today's path. WHY NOT "every shipped package": the image ships user apps
+// (default-apps.manifest: the calendar, notes, 2FA, mail and chat apps; GrapheneOS's own apps; an updated system app
+// stays in the -s listing), and their data is the user's. On 2026-12-09 the first two-phone run with the plan on read
+// 42 units as changed by the other phone, the chooser and about 25 system and model-specific packages among them: the
+// plan doubted (uncarryable, apps-moved), and the other phone's task and calendar changes were lost. A user-installed
+// app (the sandboxed Play stack included: it is in the -3 listing on GrapheneOS) is not own and converges as before.
+// RESIDUAL: a shipped headless package's state (the launcher's home layout, overlays, settings providers, a keyboard's
+// learned words) is this phone's; the other phone's change to it is not kept and is counted as own=, never noticed.
+//
 // MODES: unset, "" or "0" = off (nothing here runs and no file is written); "measure" = the bases, the round and the
 // verdicts are written and logged, and nothing published changes; "1" = on. Any other value is off.
 //
@@ -94,6 +115,64 @@ func convergeDir() string {
 		return ""
 	}
 	return filepath.Join(d, "converge")
+}
+
+// convergeOwnName is the line rule of the own list: a package name of letters, digits, '_' and '.'.
+func convergeOwnName(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, c := range s {
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c == '.') {
+			return false
+		}
+	}
+	return true
+}
+
+// convergeNotOwn are the record providers: they hold the user's texts, calls, contacts, calendar, blocks and words,
+// so they are never this phone's own, whatever the list names (the header's THIS PHONE'S OWN UNITS).
+var convergeNotOwn = []string{
+	"com.android.providers.telephony",
+	"com.android.providers.contacts",
+	"com.android.providers.calendar",
+	"com.android.providers.blockednumber",
+	"com.android.providers.userdictionary",
+}
+
+// convergeOwnFile is the session's own list (roamd writes it), or "" off-device.
+func convergeOwnFile() string {
+	d := restoreReceiptDir()
+	if d == "" {
+		return ""
+	}
+	return filepath.Join(d, "converge.own")
+}
+
+// convergeOwn is this phone's own units (NWP-20261228-01): the list, the unit "" and the chooser, minus
+// convergeNotOwn. ok is false when there is no state directory, or the list is missing, unreadable, empty or holds a
+// line that is not a package name; the plan then doubts no-own.
+func convergeOwn() (map[string]bool, bool) {
+	f := convergeOwnFile()
+	if f == "" {
+		return nil, false
+	}
+	b, err := os.ReadFile(f)
+	if err != nil || len(b) == 0 {
+		return nil, false
+	}
+	own := map[string]bool{}
+	for _, ln := range strings.Split(strings.TrimSuffix(string(b), "\n"), "\n") {
+		if !convergeOwnName(ln) {
+			return nil, false
+		}
+		own[ln] = true
+	}
+	own[""], own[chooserPkg] = true, true
+	for _, u := range convergeNotOwn {
+		delete(own, u)
+	}
+	return own, true
 }
 
 // convergeScopes are the data scopes a verdict spans (§9.1). #apps follows the verdict but holds no digest.
@@ -530,6 +609,11 @@ func convergePlanRound(base, profile, pass, head string, oldM chunkManifest) {
 	for u := range unk {
 		delete(remote, u) // a unit no digest says moved takes today's path, in every scope (one verdict per unit)
 	}
+	if own, ok := convergeOwn(); ok {
+		for u := range own {
+			delete(remote, u) // NWP-20261228-01: this phone's own unit takes no verdict; with no list each plan doubts
+		}
+	}
 	for u := range remote {
 		r.Remote = append(r.Remote, u)
 	}
@@ -561,6 +645,7 @@ type convergePlan struct {
 	del     map[string]bool // remote-side units absent in the stored head, named in Gone: deleted
 	pinned  map[string]bool
 	unk     map[string]bool // NWP-20261225-12: units unknown in this scope's base or stored head: no verdict, counted
+	own     map[string]bool // NWP-20261228-01: this phone's own units: no verdict, the local copy, counted as own
 	bsum    map[string]string
 	rsum    map[string]string
 	carried bool // the carry ran and carried every unit in carry
@@ -606,9 +691,17 @@ func convergePlanFor(profile, pass, head string, oldM chunkManifest) *convergePl
 		p.refuse = p.mode == cvOn
 		return doubt("head-moved")
 	}
+	own, ok := convergeOwn()
+	if !ok {
+		return doubt("no-own") // NWP-20261228-01: which units are this phone's is not known: fail closed
+	}
+	p.own = own
 	p.remote, p.pinned = map[string]bool{}, convergeLoadPins(bare, pass)
 	for _, u := range r.Remote {
 		p.remote[u] = true
+	}
+	for u := range p.own {
+		delete(p.remote, u) // this phone's own unit is never carried, deleted, discarded or pinned
 	}
 	gone := map[string]bool{}
 	for _, u := range r.Gone {
@@ -634,8 +727,9 @@ func convergePlanFor(profile, pass, head string, oldM chunkManifest) *convergePl
 			for u := range m {
 				bd, inB := b.Apps[u]
 				rd, inR := rs[u]
-				if inB == inR && bd == rd || p.remote[u] || (!inR && gone[u]) {
-					continue // unchanged; or the round takes its stored side; or deleted by Gone, which the carry drops
+				if inB == inR && bd == rd || p.remote[u] || (!inR && gone[u]) || p.own[u] {
+					continue // unchanged; or the round takes its stored side; or deleted by Gone, which the carry drops;
+					// or this phone's own unit (NWP-20261228-01): its local line is published
 				}
 				return doubt("apps-moved")
 			}
@@ -711,7 +805,7 @@ func convergePlanFor(profile, pass, head string, oldM chunkManifest) *convergePl
 	}
 	for _, from := range []map[string]bool{convergeKeySet(b.Sum), dels} {
 		for u := range from {
-			if _, has := rs[u]; !has && gone[u] && !p.remote[u] && !p.unk[u] {
+			if _, has := rs[u]; !p.own[u] && !has && gone[u] && !p.remote[u] && !p.unk[u] {
 				p.remote[u], p.del[u] = true, true // deleted on another phone (Gone names it), or by this session earlier
 			}
 		}
@@ -904,7 +998,7 @@ func convergeLocalDigests(profile string, dk []byte, src string, want map[string
 
 // convergeCounts are one round's per-verdict counts for one scope.
 type convergeCounts struct {
-	unchanged, local, remote, same, discard, newRemote, deleted, pinned, unknown int
+	unchanged, local, remote, same, discard, newRemote, deleted, pinned, unknown, own int
 }
 
 // finish counts the verdicts, records this scope's discards and pins them, and logs the round's line. local is the
@@ -943,6 +1037,10 @@ func (p *convergePlan) finish(local map[string]string) {
 		units[u] = true
 	}
 	for u := range units {
+		if p.own[u] {
+			c.own++ // NWP-20261228-01: this phone's own unit: no verdict, no discard, no pin
+			continue
+		}
 		if p.unk[u] {
 			c.unknown++ // NWP-20261225-12: no digest says what moved: no verdict, no discard, no pin
 			continue
@@ -985,8 +1083,8 @@ func (p *convergePlan) finish(local map[string]string) {
 	convergeAppendDiscards(p.bare, p.pass, p.scope, lost, p.rby)
 	convergePin(p.bare, p.pass, pin)
 	convergeRecordDels(p.bare, p.pass, p.del)
-	fmt.Printf("converge %s: scope %s unchanged=%d local=%d remote=%d same=%d discard=%d new=%d deleted=%d pinned=%d unknown=%d doubt=0 (NWP-20261209-03)\n",
-		p.mode, convergeScopeWord(p.scope), c.unchanged, c.local, c.remote, c.same, c.discard, c.newRemote, c.deleted, c.pinned, c.unknown)
+	fmt.Printf("converge %s: scope %s unchanged=%d local=%d remote=%d same=%d discard=%d new=%d deleted=%d pinned=%d unknown=%d own=%d doubt=0 (NWP-20261209-03)\n",
+		p.mode, convergeScopeWord(p.scope), c.unchanged, c.local, c.remote, c.same, c.discard, c.newRemote, c.deleted, c.pinned, c.unknown, c.own)
 }
 
 // ---------------------------------------------------------------------------------------------------

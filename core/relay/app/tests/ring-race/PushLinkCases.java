@@ -61,12 +61,76 @@ public final class PushLinkCases {
         check("Endpoint.unicode", PushLink.endpointOk(t, t, "https://push.example/é😀"),
                 "a non-ASCII endpoint was refused");
 
-        // StateAct: only "on" registers.
-        check("StateOn", PushLink.stateAct("on") == PushLink.StateAct.REGISTER, "on does not register");
-        check("StateOff", PushLink.stateAct("off") == PushLink.StateAct.UNREGISTER, "off does not unregister");
-        for (String s : new String[] {"unknown", null, "", "ON", "on ", "OK"}) {
-            check("StateUnknown." + s, PushLink.stateAct(s) == PushLink.StateAct.NOTHING, "it does something");
+        // StateParse (L1, NWP-20261227-13): "on <b64 blob>" registers on that blob, "on -" and a bare "on" (an older
+        // chooser) register with none, "off" unregisters, everything else (a bad blob included) is NOTHING.
+        String gw = "Gw_token-1", sec = "Stream_secret-2", blob = "nr1|" + gw + "|" + sec + "|" + ok;
+        PushLink.State st = PushLink.stateParse("on " + b64(blob));
+        check("StateParse.blob", st.act == PushLink.StateAct.REGISTER && blob.equals(st.blob),
+                "on <b64 blob> is not REGISTER with that blob: " + st.act);
+        st = PushLink.stateParse("on -");
+        check("StateParse.dash", st.act == PushLink.StateAct.REGISTER && st.blob == null, "on - is " + st.act);
+        st = PushLink.stateParse("on");
+        check("StateParse.bare", st.act == PushLink.StateAct.REGISTER && st.blob == null, "on is " + st.act);
+        st = PushLink.stateParse("off");
+        check("StateParse.off", st.act == PushLink.StateAct.UNREGISTER && st.blob == null, "off is " + st.act);
+        String[][] nothing = {
+            {"unknown", "unknown"}, {"empty", ""}, {"null", null}, {"ON", "ON"}, {"on.space", "on "},
+            {"OK", "OK"}, {"on.dash.extra", "on - x"}, {"on.twospace", "on  " + b64(blob)},
+            {"on.badb64", "on !!notbase64!!"}, {"on.b64.unpadded", "on " + b64(blob).replace("=", "") + "x"},
+            {"on.pipe", "on " + b64(blob + "|x")}, {"on.notblob", "on " + b64("hello")},
+            {"on.trailing", "on " + b64(blob) + " "}, {"on.newline", "on " + b64(blob) + "\n"},
+            {"on.utf8", "on " + Base64.getEncoder().encodeToString(new byte[] {'n', 'r', '1', '|', (byte) 0xff})},
+            {"off.blob", "off " + b64(blob)},
+        };
+        for (String[] n : nothing) {
+            st = PushLink.stateParse(n[1]);
+            check("StateParse.nothing." + n[0], st.act == PushLink.StateAct.NOTHING && st.blob == null,
+                    "it does something: " + st.act);
         }
+
+        // BlobOk (L2): THE BLOB, nr1|<gateway token>|<stream secret>|<endpoint>, as RELAYVb's parser reads it.
+        String t64 = rep('a', 64);
+        check("BlobOk.ok", PushLink.blobOk(blob), "a plain blob was refused");
+        check("BlobOk.one", PushLink.blobOk("nr1|a|b|" + ok), "1-character tokens were refused");
+        check("BlobOk.64", PushLink.blobOk("nr1|" + t64 + "|" + t64 + "|" + ok), "64-character tokens were refused");
+        check("BlobOk.unicode", PushLink.blobOk("nr1|a|b|https://push.example/é😀"), "a non-ASCII endpoint was refused");
+        // The longest legal blob: 64-character tokens and a 1024-byte endpoint, 1158 bytes, inside the 1200-byte bound.
+        String head = "nr1|" + t64 + "|" + t64 + "|https://";
+        String longest = head + rep('a', 1024 - 8);
+        check("BlobOk.longest", longest.length() == 1158 && PushLink.blobOk(longest), "the longest legal blob was refused");
+        String at1200 = head + rep('a', 1200 - head.length());
+        String[][] badBlobs = {
+            {"null", null}, {"empty", ""}, {"version", "nr2|" + gw + "|" + sec + "|" + ok},
+            {"VERSION", "NR1|" + gw + "|" + sec + "|" + ok}, {"three", "nr1|" + gw + "|" + ok},
+            {"five", "nr1|" + gw + "|" + sec + "|" + ok + "|x"}, {"pipe.trailing", blob + "|"},
+            {"gw.empty", "nr1||" + sec + "|" + ok}, {"sec.empty", "nr1|" + gw + "||" + ok},
+            {"ep.empty", "nr1|" + gw + "|" + sec + "|"}, {"gw.65", "nr1|" + t64 + "a|" + sec + "|" + ok},
+            {"sec.65", "nr1|" + gw + "|" + t64 + "a|" + ok}, {"gw.dot", "nr1|a.b|" + sec + "|" + ok},
+            {"gw.space", "nr1|a b|" + sec + "|" + ok}, {"sec.plus", "nr1|" + gw + "|a+b|" + ok},
+            {"sec.unicode", "nr1|" + gw + "|aé|" + ok}, {"gw.nl", "nr1|a\n|" + sec + "|" + ok},
+            {"ep.http", "nr1|" + gw + "|" + sec + "|http://push.example/up"},
+            {"ep.space", "nr1|" + gw + "|" + sec + "|https://push.example/a b"},
+            {"ep.control", "nr1|" + gw + "|" + sec + "|https://push.example/a\u0001"},
+            {"ep.surrogate", "nr1|" + gw + "|" + sec + "|https://push.example/a\ud800"},
+            {"leading.space", " " + blob}, {"trailing.nl", blob + "\n"},
+            {"1201", at1200 + "a"}, {"1201utf8", head + rep('a', 1200 - head.length() - 1) + "é"},
+        };
+        for (String[] b : badBlobs) {
+            check("BlobOk.refused." + b[0], !PushLink.blobOk(b[1]), "accepted");
+        }
+
+        // GatewayToken (L3): the second field of a valid blob, else "-".
+        check("GatewayToken.ok", gw.equals(PushLink.gatewayToken(blob)), "not the gateway token");
+        check("GatewayToken.one", "a".equals(PushLink.gatewayToken("nr1|a|b|" + ok)), "not the 1-character token");
+        for (String[] b : badBlobs) {
+            check("GatewayToken.none." + b[0], "-".equals(PushLink.gatewayToken(b[1])), "not -");
+        }
+        // The base64 round trip RELAY_PUSH's answer takes.
+        check("BlobB64.roundtrip", blob.equals(PushLink.decodeBlob(PushLink.encodeBlob(blob))),
+                "a blob does not survive encodeBlob then decodeBlob");
+        check("BlobB64.refused", PushLink.decodeBlob(null) == null && PushLink.decodeBlob("") == null
+                && PushLink.decodeBlob("own") == null && PushLink.decodeBlob("bad") == null
+                && PushLink.decodeBlob(b64(blob + "|x")) == null, "a non-blob answer decoded");
 
         // RetrySchedule (NWP-20261226-02): after `asked` asks answered neither on nor off, 20 s while asked < 6, 60 s
         // while asked < 34, then -1 (stop); a negative count is -1.
