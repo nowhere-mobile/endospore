@@ -1454,6 +1454,13 @@ func migrateRestoreReceipts(name, oldpass, newpass, newHead string) {
 	}
 	move := func(scoped, head string) {
 		oldRef := profileRefV2(scoped, oldpass)
+		newRef := profileRefV2(scoped, newpass)
+		// The walked roster first, then the login roster, and both BEFORE the receipt check: a roster can stand
+		// without a receipt (the no-head sentinel, a failed receipt write). A rename keeps the bytes and leaves no
+		// old file; a missing source makes no destination, so a scope with no roster still gets none. A failed
+		// move is silent here, as a failed receipt move is: the carry then skips and says so.
+		_ = os.Rename(walkedRosterFile(oldRef), walkedRosterFile(newRef))
+		_ = os.Rename(loginRosterFile(oldRef), loginRosterFile(newRef))
 		if !haveRestoreReceipt(oldRef) {
 			return
 		}
@@ -1465,13 +1472,26 @@ func migrateRestoreReceipts(name, oldpass, newpass, newHead string) {
 			os.Remove(f) // the old credential is tombstoned; a receipt naming it can only mislead
 		}
 	}
-	// ⚠ THE LOGIN ROSTER IS DELIBERATELY NOT MOVED, though loginRosterFile keys it the same way.
+	// ~~⚠ THE LOGIN ROSTER IS DELIBERATELY NOT MOVED, though loginRosterFile keys it the same way.
 	// It answers a different question -- "which rels was I GIVEN at login", not "do I hold the current
 	// head" -- and the #media carry treats an absent roster as "carry nothing", which its own comment
 	// names as the conservative direction. Confusing those two questions is what made a carried file
 	// read as user-deleted and vanish on the second cycle. So a rotation makes the carry conservative
 	// for the rest of that session, which is a degradation and not a loss; moving it is a change with
-	// real blast radius on the carry and belongs in a slice that is about the carry (NWP-20260915-14).
+	// real blast radius on the carry and belongs in a slice that is about the carry (NWP-20260915-14).~~
+	// *(superseded by NWP-20261229-11: the "degradation" was a loss. pushProfile's carry reads the roster under
+	// the NEW ref, found none, and skipped at every #media seal of the session, so each seal published only what
+	// this handset walked and another handset's file left the head -- the carry the 2026-09-08 decision relies
+	// on. The rosters now move with the receipt, in `move` above.)*
+	//
+	// WHY MOVING THE ROSTERS IS SAFE. The login roster answers "which head was I given at login". A rotation
+	// changes the ref's NAME, not the head this session restored, and that head stays readable: repointScopes
+	// publishes a scope vault whose Manifest names the same manifest, and rosterManifest follows that field. So
+	// the moved roster names exactly what it named before, the loginRosterNone sentinel included. The walked
+	// roster's FILE NAME is keyed by the ref, so it must move too, or this session's own deletions read as
+	// another handset's files and are carried back; its CONTENTS are walkedDigest(dk, rel), and a rotation
+	// keeps the DK, so the moved digests keep their meaning. MOVING IS NOT MINTING here either: a ref with no
+	// roster gets none, so a session that never had one keeps the carry's conservative direction.
 	move(name, newHead) // the bare profile, whose new head we just published
 	for _, suf := range scopeIndexSuffixes {
 		move(name+suf, "") // the scope heads repointScopes just moved
@@ -3511,11 +3531,17 @@ func signInKeepAlive(conn net.Conn, prev *string) func() bool {
 // retryStoreWithinGuarded is retryStoreWithin with a late step's guard (h46 #1, late_work.go; nil = always) asked
 // before EVERY attempt, the first and each retry: once it says no, no new request begins and errLateWriteDenied is
 // returned. An attempt already running is left alone. A denial is not a store answer, so it is never noted.
+// NWP-20261229-10: armed (store_giveup.go, FAST FAILURES), a failure that is not errStorePermanent is retried past
+// storeRetryAttempts until storeGivenUp, the window, or storeGiveUpWindow since the call's first attempt (asked after a
+// failure and again before each extended attempt, after its backoff); past the fifth attempt no per-attempt line is
+// printed, and the call's end prints one.
 func retryStoreWithinGuarded(what string, window time.Duration, mayWrite func() bool, op func() error) error {
 	const attempts = storeRetryAttempts
 	start := time.Now()
 	var err error
 	stallRetries := 0 // NWP-20261210-02: attempts started past the window, at most storeStallRetries
+	// NWP-20261229-10: the first attempt's start on the give-up clock, for the per-call bound.
+	var first time.Time
 	// NWP-20261220-14: set for the one no-byte stall retry (useFreshStoreConn); ended when that attempt returns.
 	var endFresh func()
 	defer func() {
@@ -3523,6 +3549,18 @@ func retryStoreWithinGuarded(what string, window time.Duration, mayWrite func() 
 			endFresh()
 		}
 	}()
+	// NWP-20261229-10: the per-call bound. Another read's answer restarts the shared clock, so storeGivenUp alone
+	// could retry this one key forever; past the fifth attempt the call stops storeGiveUpWindow after its own first
+	// attempt. It is asked after a failed attempt AND before each extended attempt, after its backoff: other reads
+	// can keep the store answered while this call sleeps across its bound.
+	perCallSpent := func(n int) bool {
+		if storeGiveUpNow().Sub(first) < storeGiveUpWindow {
+			return false
+		}
+		fmt.Fprintf(os.Stderr, "  retry %s stopped at %d attempts: the store was silent %v (NWP-20261229-10): %s\n",
+			logSafeWhat(what), n, storeGiveUpWindow, logSafeStoreErr(what, err))
+		return true
+	}
 	for i := 0; ; i++ {
 		// NWP-20261028-02: armed (a sign-in's restore, a DELETE), a store silent for storeGiveUpWindow is not
 		// retried again in this process; unarmed, storeGivenUp is always false and nothing below changes.
@@ -3530,10 +3568,16 @@ func retryStoreWithinGuarded(what string, window time.Duration, mayWrite func() 
 			logStoreGiveUpOnce(what)
 			return errStoreGaveUp
 		}
+		if i >= attempts && perCallSpent(i) {
+			return err // no extended attempt begins past the bound; i attempts have run
+		}
 		if !lateMayWrite(mayWrite) {
 			return errLateWriteDenied
 		}
 		t0 := storeGiveUpNow()
+		if i == 0 {
+			first = t0
+		}
 		err = op()
 		if endFresh != nil {
 			endFresh()
@@ -3543,21 +3587,33 @@ func retryStoreWithinGuarded(what string, window time.Duration, mayWrite func() 
 			return err // the op's own guard (lateWriteHook) refused a request inside it
 		}
 		noteStoreAttemptFrom(t0, err)
-		if err == nil || i == attempts-1 || errors.Is(err, errStorePermanent) {
+		if err == nil || errors.Is(err, errStorePermanent) {
+			if err == nil && i >= attempts {
+				fmt.Fprintf(os.Stderr, "  retry %s recovered after %d attempts in the armed window (NWP-20261229-10)\n",
+					logSafeWhat(what), i+1)
+			}
+			return err
+		}
+		// NWP-20261229-10: unarmed, the attempt count ends the call as it always did; armed, the 15 s of silence
+		// does (store_giveup.go, FAST FAILURES), so a fast failure is retried past the fifth attempt.
+		if i >= attempts-1 && !storeGiveUpArmed() {
 			return err
 		}
 		if storeGivenUp() {
 			logStoreGiveUpOnce(what)
 			return err
 		}
-		if time.Since(start)+(s3RetryBase<<i) > window {
+		if i >= attempts-1 && perCallSpent(i+1) {
+			return err // the per-call bound (perCallSpent), asked before a backoff that could not be used
+		}
+		if time.Since(start)+retryBackoff(i) > window {
 			// NWP-20261210-02: a stall while the link carried bytes since this attempt began (its own early bytes
 			// included) is not a dead store; it is retried past the window, a bounded number of times.
 			if errors.Is(err, errStoreXferStall) && storeXferByteAt.Load() >= t0.UnixNano() && stallRetries < storeStallRetries {
 				stallRetries++
-				fmt.Fprintf(os.Stderr, "  retry %s (%d/%d): stalled while the link carried bytes -- retried past the %v window (NWP-20261210-02)\n",
-					logSafeWhat(what), i+2, attempts, window)
-				time.Sleep(s3RetryBase << i)
+				fmt.Fprintf(os.Stderr, "  retry %s (%s): stalled while the link carried bytes -- retried past the %v window (NWP-20261210-02)\n",
+					logSafeWhat(what), retryAttemptTag(i+2), window)
+				time.Sleep(retryBackoff(i))
 				continue
 			}
 			// NWP-20261220-14: armed (the sign-in's head read), a stall that moved no byte gets ONE retry on a fresh
@@ -3565,25 +3621,47 @@ func retryStoreWithinGuarded(what string, window time.Duration, mayWrite func() 
 			// runs after the backoff, immediately before it, and a false answer keeps the stop.
 			if errors.Is(err, errStoreXferStall) && storeXferByteAt.Load() < t0.UnixNano() {
 				if keep := takeSignInStallRetry(); keep != nil {
-					time.Sleep(s3RetryBase << i)
+					time.Sleep(retryBackoff(i))
 					if keep() {
 						endFresh = useFreshStoreConn()
-						fmt.Fprintf(os.Stderr, "  retry %s (%d/%d): stalled with no byte -- one retry on a fresh connection past the %v window (NWP-20261220-14)\n",
-							logSafeWhat(what), i+2, attempts, window)
+						fmt.Fprintf(os.Stderr, "  retry %s (%s): stalled with no byte -- one retry on a fresh connection past the %v window (NWP-20261220-14)\n",
+							logSafeWhat(what), retryAttemptTag(i+2), window)
 						continue
 					}
 				}
 			}
-			fmt.Fprintf(os.Stderr, "  retry %s stopped at %d/%d: the %v retry window is spent: %s\n",
-				logSafeWhat(what), i+1, attempts, window, logSafeStoreErr(what, err))
+			fmt.Fprintf(os.Stderr, "  retry %s stopped at %s: the %v retry window is spent: %s\n",
+				logSafeWhat(what), retryAttemptTag(i+1), window, logSafeStoreErr(what, err))
 			return err
 		}
 		// NWP-20261008-09: an export key carries the profile name (log_redact.go), so it is redacted here, where
 		// it is printed -- on a self-hosted store this line fired on every retry of an export, even one that
 		// recovered, and log_scrub could not take a multi-word name back out of it.
-		fmt.Fprintf(os.Stderr, "  retry %s (%d/%d): %s\n", logSafeWhat(what), i+2, attempts, logSafeStoreErr(what, err))
-		time.Sleep(s3RetryBase << i)
+		// NWP-20261229-10: past the fifth attempt no per-attempt line; the call's end prints one.
+		if i+2 <= attempts {
+			fmt.Fprintf(os.Stderr, "  retry %s (%d/%d): %s\n", logSafeWhat(what), i+2, attempts, logSafeStoreErr(what, err))
+		}
+		time.Sleep(retryBackoff(i))
 	}
+}
+
+// retryBackoff is the sleep before attempt i+2 (NWP-20261229-10): s3RetryBase << i for the first four retries, then
+// capped at the largest of them, s3RetryBase << (storeRetryAttempts-2) (1.6 s), so an armed read retried past the
+// fifth attempt waits no longer than that and a large i never overflows the shift.
+func retryBackoff(i int) time.Duration {
+	if i > storeRetryAttempts-2 {
+		i = storeRetryAttempts - 2
+	}
+	return s3RetryBase << i
+}
+
+// retryAttemptTag is attempt n as a retry line prints it: "n/5" up to storeRetryAttempts, then "n" alone, since an
+// armed read retried past the fifth attempt has no fixed count (NWP-20261229-10).
+func retryAttemptTag(n int) string {
+	if n <= storeRetryAttempts {
+		return fmt.Sprintf("%d/%d", n, storeRetryAttempts)
+	}
+	return strconv.Itoa(n)
 }
 
 // s3InitMu guards the store-client cache (s3client, s3bucket), s3Init's build of it from the S3_* environment, and the
@@ -3970,8 +4048,11 @@ func capGet(key string) ([]byte, bool) { return capGetMax(key, 0) }
 // roamInHead, armed by armSignInStallRetry) also gets ONE retry past the window for a stall that moved no byte, after
 // a keep-alive that restarts both 120 s reply clocks; that one armed read is at most 15 + 90 + 1.6 + 90 = 196.6 s, a
 // sign-in at most 91.6 s longer than before, once, and the retried attempt's 90 s fits under the 120 s clocks with
-// 30 s to spare. Every unarmed read keeps the 106.6 s dead-store worst case above. Fast failures (a reset, #70; the stale-cap 403, #139) still
-// get all five attempts: their backoffs total 3.0 s. TestCapGetFitsTheStallBudget holds these together.
+// 30 s to spare. Every unarmed read keeps the 106.6 s dead-store worst case above. Fast failures (a reset, #70; the stale-cap 403,
+// #139): unarmed, they get five attempts whose backoffs total 3.0 s. Armed (a sign-in's restore, a DELETE), since
+// NWP-20261229-10 they continue past the fifth attempt until the store has been silent 15 s or this window is spent,
+// each backoff capped at 1.6 s (retryBackoff), so capGet's worst case is unchanged: window + one attempt + 1.6 s.
+// TestCapGetFitsTheStallBudget holds these together.
 const capGetRetryWindow = 15 * time.Second
 
 func capGetMax(key string, max int64) ([]byte, bool) { return capGetMaxOpt(key, max, true) }
@@ -8176,6 +8257,7 @@ func pushProfile(base, profile, pass, src string) {
 		convergePlanRound(base, profile, pass, head, oldM)
 	}
 	cvPlan := convergePlanFor(profile, pass, head, oldM)
+	cvPlan.applySettled(src) // NWP-20261230-01: an app whose only local write is the sign-in boot wake's is not a change here
 	// NWP-20261217-06: the round tag this push publishes, after the bare vault push planned the round (round_tag.go).
 	pushRnd := pushRoundTag(profile, pass)
 	if convergeAfterPlanHook != nil {
@@ -8217,10 +8299,13 @@ func pushProfile(base, profile, pass, src string) {
 					"device, or a keyslot change on this one. refusal=%v (NOWHERE_SEQ_GUARD)\n",
 					logProfile(profile), short(rh), short(head), seqGuardArmed(profile))
 				// NWP-20261228-03: NOWHERE_CONVERGE=1 arms this refusal for the vault, #de, #keys and #apps whatever
-				// NOWHERE_SEQ_GUARD says (seqGuardArmed). The exempt arm above stays first, so a plan that applies
+				// NOWHERE_SEQ_GUARD says (seqGuardArmed), and for #sys since NWP-20261230-10. The exempt arm above stays first, so a plan that applies
 				// still publishes; a doubt (no-base, no-round, ...) or a plan that does not fold this head is refused.
 				if seqGuardArmed(profile) {
-					if !seqGuardEnabled() {
+					if _, sc := convergeSplit(profile); !seqGuardEnabled() && sc == "#sys" {
+						// NWP-20261230-10: #sys is one first-wins unit (docs/multi-device-convergence.md section 9.1).
+						fmt.Printf("push: profile %s STALE BASE refused -- NOWHERE_CONVERGE=1: #sys is first-wins, the stored copy stays (NWP-20261230-10)\n", logProfile(profile))
+					} else if !seqGuardEnabled() {
 						fmt.Printf("push: profile %s STALE BASE refused -- NOWHERE_CONVERGE=1 arms the guard with the carry (NWP-20261228-03)\n", logProfile(profile))
 					}
 					sealRefusedWhy = "stale-base"
@@ -9094,7 +9179,7 @@ func pushProfile(base, profile, pass, src string) {
 	// write a head byte-shaped like one sealed before the flag existed. This marker tells the two apart; only the
 	// seal that actually built the #media per-file index sets it (never NOWHERE_SEAL_FULL, never another scope).
 	essIdxBuilt := mediaEssentialCarryOn(profile) && incrementalSeal()
-	newM := chunkManifest{Version: ver, Chunks: chunks, Sizes: sizes, Deferred: deferredMap, Pkg: pkgBytes, Ess: essMap, EssIdx: essIdxBuilt, Apps: appsIdx, Gone: goneIdx, Claims: claimsIdx, Labels: labelsIdx, PkgSpan: pkgSpans, PkgSum: pkgSum, PkgIdx: pkgIdx, PkgUnk: pkgUnk, Rnd: pushRnd, PkgBy: convergePkgBy(cvPlan, profile, pass, pkgSum, pkgIdx, oldM)}
+	newM := chunkManifest{Version: ver, Chunks: chunks, Sizes: sizes, Deferred: deferredMap, Pkg: pkgBytes, Ess: essMap, EssIdx: essIdxBuilt, Apps: appsIdx, Gone: goneIdx, Claims: claimsIdx, Labels: labelsIdx, PkgSpan: pkgSpans, PkgSum: pkgSum, PkgIdx: pkgIdx, PkgUnk: pkgUnk, Rnd: pushRnd, PkgBy: convergePkgBy(cvPlan, profile, pass, pkgSum, pkgIdx, oldM), PkgOwn: convergePkgOwn(cvPlan, pkgSum)}
 	// NWP-20261223-08: the #media Live list (media_live.go): a session that sees another handset publishing lists the
 	// head it restored, every writer carries the list, and both #media releases keep every listed head.
 	if isSharedMediaScope(profile) {
@@ -9209,7 +9294,7 @@ func pushProfile(base, profile, pass, src string) {
 					"%s, so this seal was built on a copy that is no longer current and publishing it would "+
 					"DISCARD whatever advanced it. What moved it is not knowable from here: another signed-in "+
 					"device, or a keyslot change on this one. refusal=%v (NOWHERE_SEQ_GUARD)\n",
-					logProfile(profile), short(rh), short(head), seqGuardEnabled())
+					logProfile(profile), short(rh), short(head), seqGuardArmed(profile))
 				// NWP-20260908-04: A CARRY THAT FOLDED THE STORED HEAD IN IS NOT AN OVERWRITE, so the reason to
 				// refuse is gone. This guard exists because publishing over a head that moved DISCARDS whatever
 				// advanced it; when the #media carry ran, this seal read that same head and re-emitted, by hash,
@@ -9222,10 +9307,13 @@ func pushProfile(base, profile, pass, src string) {
 				// chunk, so another handset's directory mtimes do not survive this seal. untarFrom recreates the
 				// directories a carried file needs, and roamd re-owns the tree afterwards, so no file is lost --
 				// but do not read this exemption as "nothing diverges".
-				if seqGuardEnabled() && mediaCarryRan {
+				//
+				// NWP-20261230-10: NOWHERE_CONVERGE=1 arms both arms below too (seqGuardArmed), as M3's
+				// NOWHERE_SEQ_GUARD=1 will: a fold publishes, a carry that did not fold the head is refused.
+				if seqGuardArmed(profile) && mediaCarryRan {
 					fmt.Printf("push: profile %s STALE BASE allowed -- the media carry folded the current head in, "+
 						"so this seal ADDS to it rather than replacing it\n", logProfile(profile))
-				} else if seqGuardEnabled() {
+				} else if seqGuardArmed(profile) {
 					sealRefusedWhy = "stale-base"
 					sealRefused = true // the same verdict shape as every other seal guard (#111)
 					return
@@ -10369,6 +10457,12 @@ type chunkManifest struct {
 	// PkgSum digest (NWP-20261211-02, discard_notice.go convergePkgBy). Written only with NOWHERE_CONVERGE=1; a discard
 	// names the winner from it.
 	PkgBy map[string]string `json:"pby,omitempty"`
+	// PkgOwn is device label -> the sorted units of this head that hold that phone's device state, its own units
+	// (NWP-20261230-21, converge.go convergePkgOwn): this phone's own units under its deviceLabel(), and each unit the
+	// seal carried as another phone's own under the stored head's label for it. Written only with NOWHERE_CONVERGE=1
+	// by a data-scope seal; omitempty keeps off and measure heads byte-identical. A reader whose label differs takes no
+	// verdict on such a unit (convergeOtherOwn).
+	PkgOwn map[string][]string `json:"pown,omitempty"`
 	// PkgIdx is true when the seal that wrote this head indexed EVERY entry of the scope into PkgSum (the EssIdx
 	// pattern): an empty or absent PkgSum then means "indexed, no unit", never "not measured". A head without it
 	// (every head before this build, a scope or seal that does not index, a seal that carried a unit unread with no
@@ -11750,10 +11844,14 @@ func concurrentSafeCmd(name string) bool {
 		// and landed unseen later. The NOTICE-NUMBER pair are owner-mode verbs: refusedOwnerModeCaller refuses a
 		// non-gate caller before this list is consulted.
 		//
+		// GET-RELAY-OWNER, SET-RELAY-OWNER (NWP-20261230-08): owner mode's call-relay switch (relay_flag.go), the
+		// NOTICE-NUMBER case: one device-level file, published by rename under deviceFlagMu; owner-mode verbs too.
+		//
 		// TEL-PENDING (NWP-20261026-20): the gate's reap asks it before a reboot, while CLEAN-STORAGE or a seal may
 		// hold sessionMu; a pure count of the tel store's entry names and mailbox rows (telPendingCount), no lock.
 		"TEL-PENDING",
-		"GET-OTA-TIME", "SET-OTA-AUTO", "SET-OTA-TIME", "GET-NOTICE-NUMBER", "SET-NOTICE-NUMBER":
+		"GET-OTA-TIME", "SET-OTA-AUTO", "SET-OTA-TIME", "GET-NOTICE-NUMBER", "SET-NOTICE-NUMBER",
+		"GET-RELAY-OWNER", "SET-RELAY-OWNER":
 		return true
 	// GET-WIFI-OWNER (NWP-20261220-15, docs/wifi-retention-spec.md §2.4 and §9): its read points are teardown and boot,
 	// when a logoff may hold sessionMu for a multi-minute seal; it reads one file that PUT-WIFI-OWNER publishes by rename.
@@ -11912,10 +12010,19 @@ func handleLogin(conn net.Conn, dest string) {
 		// seal then never honours, and that cannot arise -- we never reach handleExpectShrink at all.
 		if !sessionMu.TryLock() {
 			// NWP-20261225-19: a Back up now refused here left no login.log line, unlike handleBackup's own
-			// refusals. The reply stays a bare BUSY; the line names no profile and no uid.
+			// refusals. The line names no profile and no uid.
+			// NWP-20261230-25: during a live roaming session the tap queues one Back up now that starts once the
+			// lock is free (backupQueueAtSessionLock), and the reply says so. It stays a BUSY, not an OK: doBackup's OK
+			// arm polls SEAL-STATUS and could read the last save's DONE before the queued save starts. With no live
+			// session, or a local-only one, the reply stays a bare BUSY.
 			if name == "BACKUP" {
-				fmt.Fprint(os.Stderr, "[logind] manual backup refused BUSY: session-lock\n")
-				fmt.Fprint(conn, "BUSY\n")
+				if queued, word := backupQueueAtSessionLock(dest, time.Now()); queued {
+					fmt.Fprintf(os.Stderr, "[logind] manual backup queued behind the session lock: %s\n", word)
+					fmt.Fprint(conn, "BUSY session-lock-queued\n")
+				} else {
+					fmt.Fprint(os.Stderr, "[logind] manual backup refused BUSY: session-lock\n")
+					fmt.Fprint(conn, "BUSY\n")
+				}
 			} else {
 				// NWP-20261226-07: every other verb here logs its own line. name is safe in it: only the verbs of the
 				// fixed `if` above reach this arm, so it is a protocol word, never request data.
@@ -12905,6 +13012,19 @@ func handleLogin(conn net.Conn, dest string) {
 		// NWP-20261228-04: "REC-TEXT-PLAN-DONE\n<sms|mms>\t<ins>\t<del>\t<flg>\t<failed>\n" -- the chooser applied
 		// that kind's plan (rec_text_wire.go).
 		handleRecTextPlanDone(conn, r, dest)
+		return
+	}
+	if name == "GET-REC-RECORD-PLAN" {
+		// NWP-20261229-02: "GET-REC-RECORD-PLAN\n<contact|event>\n" -- the session's contact or event merge-in plan,
+		// read from the file the sign-in wrote (rec_record_wire.go). Session-scoped and blind, as GET-REC-TEXT-PLAN; the
+		// files alone gate it.
+		handleGetRecRecordPlan(conn, r, dest)
+		return
+	}
+	if name == "REC-RECORD-PLAN-DONE" {
+		// NWP-20261229-02: "REC-RECORD-PLAN-DONE\n<contact|event>\t<ins>\t<rep>\t<del>\t<failed>\n" -- the chooser
+		// applied that kind's plan (rec_record_wire.go).
+		handleRecRecordPlanDone(conn, r, dest)
 		return
 	}
 	if name == "GET-SESSION-TYPE" {
@@ -14444,6 +14564,14 @@ func handleLogin(conn net.Conn, dest string) {
 		fmt.Fprint(conn, "OK\n")
 		return
 	}
+	if name == "GET-RELAY-OWNER" {
+		handleGetRelayOwner(conn) // "NA" where the ring does not allow the owner's call-relay switch, else "1" or "0"
+		return
+	}
+	if name == "SET-RELAY-OWNER" {
+		handleSetRelayOwner(conn, r) // "SET-RELAY-OWNER\n<0|1>\n" -> OK | ERR-NA | ERR (relay_flag.go)
+		return
+	}
 	if name == "GET-OTA-TIME" {
 		fmt.Fprintf(conn, "%s\n", otaTimeGet()) // "HH:MM" preferred install time, or "" = any time (next screen-off)
 		return
@@ -14856,8 +14984,15 @@ func handleLogin(conn net.Conn, dest string) {
 		handleRotate(conn, dest, rname, roldp, rnewp)
 		return
 	}
-	pass, _ := r.ReadString('\n')
+	pass, perr := r.ReadString('\n')
 	pass = strings.TrimRight(pass, "\r\n")
+	// NWP-20261230-12: a request that sent one line and then stopped is a verb this daemon has no arm for (a chooser
+	// newer than its agent waits for a reply, reads none and hangs up), never a legacy login, which sends a
+	// passphrase line. Read as a login it would wipe the gate's state below, so it is a no-op like the empty read.
+	if perr != nil && pass == "" {
+		fmt.Fprint(conn, "BLANK\n") // blind: indistinguishable from a failed login
+		return
+	}
 	// DIA-20260704-33: this legacy Arc-1 fallthrough used to RemoveAll(dest) on ANY failure -- but dest is
 	// now the SHARED roam state tmpfs (.roamsession, restore receipts, the fido2 hmac stash, the wallet,
 	// the seal caches). An EMPTY/ABORTED connection reads name=="" (EOF) and landed in the failure branch,
@@ -23428,14 +23563,14 @@ func handleBackup(conn net.Conn, dest string, stamp ...int64) {
 			fmt.Fprintf(os.Stderr, "[logind] manual backup joined the running save: %s, follow-up %s\n", why, followUp)
 			saveHealthFixIfFiring(uid) // NWP-20261227-09: the tap joined a save: save-failing's Fix
 			if queueSave {
-				goSafe("queued-backup", func() { runQueuedSave(dest, uid, after) })
+				goSafe("queued-backup", func() { runQueuedSave(dest, uid, after, "follow-up") })
 			}
 		} else {
 			fmt.Fprintf(os.Stderr, "[logind] manual backup refused BUSY: %s\n", why)
 		}
 		// The reason rides on the reply (a closed vocabulary: no spaces, no profile name) because the chooser renders
-		// it (ReplyCopy.backupBusy). The dispatcher's TryLock refusal (another writer holds sessionMu) still answers
-		// a bare BUSY, which the chooser reads as the generic text.
+		// it (ReplyCopy.backupBusy). The dispatcher's TryLock refusal (another writer holds sessionMu) answers
+		// BUSY session-lock-queued when it queued a save (NWP-20261230-25), else a bare BUSY, the generic text.
 		fmt.Fprintf(conn, "BUSY %s\n", why)
 		return
 	}
@@ -24428,6 +24563,10 @@ func main() {
 	case "converge-park": // converge-park <store> <name> <pass> <pkg>  (NWP-20261211-03: re-park ONE lost package from the
 		// current stored heads, for roamd's convswap op; see converge_swap.go)
 		runConvergePark(os.Args[2:])
+
+	case "converge-settle": // converge-settle <name> <pass> <ce-dir> <de-dir>  (NWP-20261230-01: record each woken app's data
+		// after the sign-in boot wake, so a round does not read the wake's writes as a change; see converge_settle.go)
+		runConvergeSettle(os.Args[2:])
 
 	case "mediad": // mediad <store> <name> <pass> <userDir> <cacheDir>  (#84 P3: on-demand deferred-media FUSE daemon)
 		runMediad(os.Args[2:])

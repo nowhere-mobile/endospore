@@ -21,6 +21,11 @@
 # gate's help (GateHelpPages, GateHelpHome) names each moved row with its group, "This phone › Device passphrase",
 # because the home shows only the four tiles (H1).
 #
+# NWP-20261230-12 (docs/product-decisions.md 2026-12-13): This phone gains a fourth row, relay (Call relay (beta)), the
+# owner's call-relay switch. OwnerGroups.ADDED lists it, and COVER places TODAY plus ADDED exactly once each. The row
+# is hidden unless the daemon answers GET-RELAY-OWNER with "0" or "1", so the tile's line does not name it; its show
+# rule and screen are pinned by test-relay-switch-java.sh (U7-U11).
+#
 # ⚠ IT FAILS WHEN THERE IS NO JAVAC, IT NEVER SKIPS. javac comes from PATH, else from the build host's JDK below.
 #
 #   bash test-owner-groups-java.sh            # the cases and the pins
@@ -94,7 +99,7 @@ cases() {
   "$JAVA" -Djava.io.tmpdir="$W" -Dfile.encoding=UTF-8 -cp "$d" com.nowhere.chooser.OwnerGroupsCases >&2 || return 1
 }
 
-# The thirteen row actions, each drawn once by buildOwnerHome and buildOwnerGroup together.
+# The fourteen row actions, each drawn once by buildOwnerHome and buildOwnerGroup together.
 ACTIONS=(
   'row = osRow(p, key, "SIM lines", "Bind a SIM to the profile(s) it belongs to", v -> setContentView(buildBindingScreen()));'
   'v -> setContentView(buildOwnerInboxScreen()));'
@@ -108,6 +113,7 @@ ACTIONS=(
   'v -> setContentView(buildOwnerChangePassScreen()));'
   'v -> standDownForOwner());'
   'v -> setContentView(buildReportScreen()));'
+  'row = osRow(p, key, RelayOwnerSwitch.ROW, RelayOwnerSwitch.ROW_SUB, v -> setContentView(buildRelayOwnerScreen()));'
   'View leave = osRow(p, null, "Leave nowhere", "Go back to the stock Android this phone shipped with", v -> setContentView(buildLeaveScreen()));'
 )
 LINES_BACK='ll.addView(ownerBack("Back", v -> { ownerGroup = OwnerGroups.LINES; setContentView(buildOwnerMenu()); }), new LinearLayout.LayoutParams(MATCH, WRAP));'
@@ -192,7 +198,7 @@ suite() {
 
   # P6 each row action is drawn once, by the home or a group page; the rows follow OwnerGroups.rows(id).
   for x in "${ACTIONS[@]}"; do exactly "$home$group" "$x" 1 P6 'a row action' || fails=1; done
-  for x in sim inbox compose notices mobiledata appearance clock store backup passphrase system report; do
+  for x in sim inbox compose notices mobiledata appearance clock store backup passphrase system report relay; do
     exactly "$group" "case \"$x\":" 1 P6 "the $x row" || fails=1
   done
   exactly "$group" 'for (String key : OwnerGroups.rows(id)) {' 1 P6 'the rows in OwnerGroups order' || fails=1
@@ -281,14 +287,15 @@ mut() {
   fi
 }
 mut 'Z1 backup dropped from DATA' grp 's/case DATA: return new String\[\] \{"store", "backup"\};/case DATA: return new String[] {"store"};/' 'COVER backup'
-mut 'Z2 store in two groups' grp 's/\{"passphrase", "system", "report"\}/{"passphrase", "system", "report", "store"}/' 'COVER store'
+mut 'Z2 store in two groups' grp 's/\{"passphrase", "system", "report", "relay"\}/{"passphrase", "system", "report", "relay", "store"}/' 'COVER store'
 mut 'Z3 inbox after compose' grp 's/\{"sim", "inbox", "compose", "notices", "mobiledata"\}/{"sim", "compose", "inbox", "notices", "mobiledata"}/' 'ORDER lines'
-mut 'Z4 leave inside PHONE' grp 's/\{"passphrase", "system", "report"\}/{"passphrase", "system", "report", "leave"}/' 'COVER leave'
+mut 'Z4 leave inside PHONE' grp 's/\{"passphrase", "system", "report", "relay"\}/{"passphrase", "system", "report", "relay", "leave"}/' 'COVER leave'
 mut 'Z5 Back to gate keeps ownerGroup' act 's/ownerSessionPass = null; ownerGroup = null; setContentView\(gateView\);/ownerSessionPass = null; setContentView(gateView);/' 'P2'
 mut 'Z6 the verify success keeps ownerGroup' act 's/else \{ ownerGroup = null; setContentView\(buildOwnerMenu\(\)\); \}/else setContentView(buildOwnerMenu());/' 'P3'
 mut 'Z7 buildOwnerMenu always the home' act 's/return ownerGroup == null \? buildOwnerHome\(\) : buildOwnerGroup\(ownerGroup\);/return buildOwnerHome();/' 'P1'
 mut "Z8 Inbox's Back to the home" act 's/(private View buildOwnerInboxScreen\(\) \{.*?)ownerBack\("Back", v -> \{ ownerGroup = OwnerGroups\.LINES; setContentView\(buildOwnerMenu\(\)\); \}\)/${1}ownerBack("Back", v -> setContentView(buildOwnerMenu()))/s' 'P5'
 mut 'Z9 LIGHT dangerText 0xFFE08A70' pal 's/(dangerText = light \? )0xFFB3401B/${1}0xFFE08A70/' 'CONTRAST dangerText'
+mut 'Z10 relay dropped from PHONE' grp 's/\{"passphrase", "system", "report", "relay"\}/{"passphrase", "system", "report"}/' 'COVER relay'
 mut 'I1 the lines and gate tile icons swapped' grp 's/case LINES: return "ic_owner_lines";\n(\s*)case GATE: return "ic_owner_gate";/case LINES: return "ic_owner_gate";\n${1}case GATE: return "ic_owner_lines";/' 'ICON_MAP tile'
 mut 'I2 the sim row icon removed' grp 's/\n\s*case "sim": return "ic_owner_lines";//' 'ICON_MAP row sim'
 mut 'H1 Device passphrase named without This phone' help 's/"This phone › Device passphrase: /"Device passphrase: /' 'H1'

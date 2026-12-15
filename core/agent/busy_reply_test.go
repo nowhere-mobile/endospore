@@ -41,7 +41,9 @@ func busyReplyHeldAt(t *testing.T, d time.Duration, dest, req string) string {
 }
 
 // TestBusyReplyTryLockLogged: a verb refused at the dispatcher's #197 TryLock replies exactly BUSY and logs its
-// session-lock line once. BACKUP keeps its own pinned line (NWP-20261225-19) and gets no second one.
+// session-lock line once. BACKUP keeps its own pinned line (NWP-20261225-19) and gets no second one. The requests go
+// to a dest with no session, so BACKUP takes its bare-BUSY arm; a live roaming session queues the tap instead
+// (NWP-20261230-25, TestBackupQueueAtSessionLock*).
 func TestBusyReplyTryLockLogged(t *testing.T) {
 	const backupLine = "[logind] manual backup refused BUSY: session-lock\n"
 	send := func(verb string) (string, string) {

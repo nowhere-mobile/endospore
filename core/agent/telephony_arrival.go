@@ -572,16 +572,23 @@ func telClassSummary() string {
 	return strings.Join(out, "; ")
 }
 
-// withTelClasses adds telClassSummary to a gate report's status, as "telephony_classes", and to nothing else: an
-// in-session report already carries login.log, which logged the first of each.
+// withTelClasses adds two telephony keys to a gate report's status, and to nothing else. "telephony_classes" is
+// telClassSummary, set only when a class was seen: an in-session report already carries login.log, which logged the
+// first of each. "telephony_mailboxes" is goneMailboxState, set on every gate report (NWP-20261229-14): one fixed
+// value that says whether a mailbox of an ended session is still on the state tmpfs. It holds no count, no uid and no
+// SIM tag, for the same reason telClassSummary holds no count: the gate report is shown to whoever opens it, and how
+// many sessions left rows behind is message metadata docs/privacy-claims.md says the operator does not learn. An
+// in-session report gets neither key: a session must not learn whether another session's mailbox exists.
 func withTelClasses(m map[string]string, deviceScope bool) map[string]string {
-	s := telClassSummary()
-	if !deviceScope || s == "" {
+	if !deviceScope {
 		return m
 	}
 	if m == nil {
 		m = map[string]string{}
 	}
-	m["telephony_classes"] = s
+	m["telephony_mailboxes"] = goneMailboxState()
+	if s := telClassSummary(); s != "" {
+		m["telephony_classes"] = s
+	}
 	return m
 }

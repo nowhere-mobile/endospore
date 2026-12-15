@@ -12,6 +12,16 @@
 #   S2 confirmSignOutAndInstall shows SignOutSheets.install(local), the OTA-AFTER-LOGOFF thread in slot 0, slot 1 null;
 #   S3 confirmRelease shows SignOutSheets.release(what, all), AppHeld.release(this, pkg) in slot 0, slot 1 null.
 #
+# NWP-20261229-23 (docs/product-decisions.md 2026-11-18, "logging off cuts the phone line", rule 2): a Log off tapped
+# during a call asks first. The cases hold SignOutSheets.endCall() (a warning: "Stay on the call" green, "End call and
+# log off" red-outlined, no violations) and askBeforeLogoff (only TRUE asks; FALSE and a failed check, null, proceed).
+# The pins hold the tap:
+#   S4 both Log off buttons call logoffTapped(), and no Log off button calls doLogoff() directly;
+#   S5 logoffTapped reads isInCall in a try whose catch leaves the value null, decides by askBeforeLogoff, signs out at
+#      once when it does not ask, else shows SignOutSheets.endCall() with slot 0 null ("Stay on the call" changes
+#      nothing) and, in slot 1, the endCall() try/catch and only then doLogoff();
+#   S6 every log line in logoffTapped is one literal: never a number, a profile or an exception.
+#
 # ⚠ IT FAILS WHEN THERE IS NO JAVAC, IT NEVER SKIPS. javac comes from PATH, else from the build host's JDK below;
 # the version is printed first so the log proves which compiler ran.
 #
@@ -112,6 +122,52 @@ pins() {
     || { echo "  FAIL  S3 confirmRelease's slot 0 does not call AppHeld.release(this, pkg)" >&2; bad=1; }
   after "$b" 'AppHeld.release(this, pkg);' '}, null }, null);' \
     || { echo "  FAIL  S3 confirmRelease's slot 1 (Keep holding) is not null" >&2; bad=1; }
+
+  # S4: the code with its lines joined, so a call split over two lines reads as one.
+  local flat
+  flat=$(tr '\n' ' ' < "$paf" | tr -s ' ')
+  has "$flat" 'sessionButton(part == SessionTab.Part.LOG_OFF_MORE ? "Log off…" : "Log off", false, () -> logoffTapped())' \
+    || { echo "  FAIL  S4 the full-width Log off button does not call logoffTapped()" >&2; bad=1; }
+  has "$flat" 'actions.addView(sessionButton("Log off", false, () -> logoffTapped()), olp);' \
+    || { echo "  FAIL  S4 the Log off button beside Lock does not call logoffTapped()" >&2; bad=1; }
+  if printf '%s\n' "$flat" | grep -qE 'sessionButton\([^;]*"Log off[^;]*doLogoff'; then
+    echo "  FAIL  S4 a Log off button calls doLogoff directly" >&2; bad=1
+  fi
+
+  # S5: logoffTapped.
+  local slot pre post
+  b=$(meth "$paf" logoffTapped)
+  [ -n "$b" ] || { echo "  FAIL  S5 logoffTapped( not found" >&2; bad=1; }
+  has "$b" 'Boolean inCall = null;' || { echo "  FAIL  S5 logoffTapped does not start from inCall = null" >&2; bad=1; }
+  has "$b" $'try {\n            android.telecom.TelecomManager tm = getSystemService(android.telecom.TelecomManager.class);\n            if (tm != null) inCall = tm.isInCall();\n        } catch (Throwable t) {\n            inCall = null;\n        }' \
+    || { echo "  FAIL  S5 logoffTapped does not read isInCall in a try whose catch leaves inCall null" >&2; bad=1; }
+  if has "$b" 'inCall = true' || has "$b" 'inCall = Boolean.TRUE'; then
+    echo "  FAIL  S5 logoffTapped sets inCall TRUE itself" >&2; bad=1
+  fi
+  has "$b" $'if (!SignOutSheets.askBeforeLogoff(inCall)) {\n            doLogoff();\n            return;\n        }' \
+    || { echo "  FAIL  S5 logoffTapped does not decide by SignOutSheets.askBeforeLogoff and sign out at once" >&2; bad=1; }
+  open='SheetDialog.confirm(this, SignOutSheets.endCall(), new Runnable[] { null, () -> {'
+  if ! has "$b" "$open"; then
+    echo "  FAIL  S5 logoffTapped does not show SignOutSheets.endCall() with slot 0 null and an action in slot 1" >&2; bad=1
+  else
+    slot=${b#*"$open"}
+    pre=${slot%%"} catch (Throwable t) {"*}
+    post=${slot#*"} catch (Throwable t) {"}
+    if [ "$pre" = "$slot" ] || ! has "$pre" $'try {\n' || ! has "$pre" 'tm.endCall();'; then
+      echo "  FAIL  S5 logoffTapped's slot 1 does not end the call in its own try/catch" >&2; bad=1
+    fi
+    has "$pre" 'doLogoff' && { echo "  FAIL  S5 logoffTapped's slot 1 signs out before the endCall try/catch" >&2; bad=1; }
+    after "$post" 'doLogoff();' '} }, null);' \
+      || { echo "  FAIL  S5 logoffTapped's slot 1 does not call doLogoff() after the endCall try/catch" >&2; bad=1; }
+  fi
+
+  # S6: every log line in logoffTapped is Log.x("NowhereChooser", "<one literal>");
+  local logs
+  logs=$(printf '%s\n' "$b" | grep -E 'Log\.[a-z]\(')
+  [ -n "$logs" ] || { echo "  FAIL  S6 logoffTapped has no log line" >&2; bad=1; }
+  if printf '%s\n' "$logs" | grep -vqE '^ *Log\.[diwe]\("NowhereChooser", "[^"]*"\);$'; then
+    echo "  FAIL  S6 a log line in logoffTapped is not one literal" >&2; bad=1
+  fi
   [ "$bad" -eq 0 ]
 }
 
@@ -128,7 +184,7 @@ check_all() {
 echo "== SignOutSheets, OtaUpdate, PopupSheet"
 check_all "$OTA" "$SHEETS" "$PA"; rc=$?
 [ "$rc" -eq 0 ] || { echo "FAILED"; exit 1; }
-echo "ok: cases + pins S1-S3"
+echo "ok: cases + pins S1-S6"
 [ "$MUTATE" = yes ] || exit 0
 
 command -v perl >/dev/null 2>&1 || { echo "FAIL: --mutate needs perl, and there is none -- refusing to report" >&2; exit 1; }
@@ -168,4 +224,27 @@ mut "M6 Release outlined"                     sheets "release one buttons"      
 mut "M7 the install thread in slot 1"         pa     "S2 confirmSignOutAndInstall does not show" 's/new Runnable\[\] \{ \(\) -> new Thread\(/new Runnable[] { null, () -> new Thread(/; s/"nowhere-signout-install"\)\.start\(\), null \}, null\);/"nowhere-signout-install").start() }, null);/' || fails=$((fails+1))
 mut "M8 AppHeld.release in slot 1"            pa     "S3 confirmRelease does not show" 's/(release\(what, all\), new Runnable\[\] \{ )(\(\) -> \{.*?\n        \}), null \}, null\);/$1null, $2 }, null);/s' || fails=$((fails+1))
 mut "M9 a builder back in confirmRelease"     pa     "S1 confirmRelease holds"    's/(private void confirmRelease\([^\n]*\{\n)/$1        new android.app.AlertDialog.Builder(this).show();\n/' || fails=$((fails+1))
-[ "$fails" -eq 0 ] && echo "== all 9 mutations convicted" || { echo "== $fails mutation(s) not convicted"; exit 1; }
+mut "M10 endCall's two button styles swapped" sheets "endCall buttons"   's/STAY_ON_CALL, PopupSheet\.Style\.GREEN_FILLED/STAY_ON_CALL, PopupSheet.Style.RED_OUTLINED/; s/END_AND_LOG_OFF, PopupSheet\.Style\.RED_OUTLINED/END_AND_LOG_OFF, PopupSheet.Style.GREEN_FILLED/' || fails=$((fails+1))
+mut "M11 \"&\" in End call and log off"     sheets "endCall no violations" 's/END_AND_LOG_OFF = "End call and log off";/END_AND_LOG_OFF = "End call & log off";/' || fails=$((fails+1))
+mut "M12 a failed check asks"               sheets "askBeforeLogoff null" 's/return Boolean\.TRUE\.equals\(inCall\);/return inCall == null || inCall;/' || fails=$((fails+1))
+mut "M13 Log off beside Lock back to doLogoff" pa   "S4 the Log off button beside Lock" 's/sessionButton\("Log off", false, \(\) -> logoffTapped\(\)\)/sessionButton("Log off", false, () -> doLogoff())/' || fails=$((fails+1))
+mut "M14 the end-and-log-off action in slot 0" pa   "S5 logoffTapped does not show" 's/endCall\(\), new Runnable\[\] \{ null, \(\) -> \{/endCall(), new Runnable[] { () -> {/; s/            doLogoff\(\);\n        \} \}, null\);/            doLogoff();\n        }, null }, null);/' || fails=$((fails+1))
+mut "M15 doLogoff() before the endCall try"  pa     "S5 logoffTapped's slot 1 signs out before" 's/(\n            try \{\n                android\.telecom\.TelecomManager tm = getSystemService\(android\.telecom\.TelecomManager\.class\);\n                if \(tm != null\) tm\.endCall\(\);.*?\n            \}\n)            doLogoff\(\);\n/\n            doLogoff();$1/s' || fails=$((fails+1))
+mut "M16 the call check's catch says in a call" pa  "S5 logoffTapped does not read isInCall" 's/(if \(tm != null\) inCall = tm\.isInCall\(\);\n        \} catch \(Throwable t\) \{\n            )inCall = null;/${1}inCall = Boolean.TRUE;/' || fails=$((fails+1))
+mut "M17 a log line names the exception"    pa     "S6 a log line in logoffTapped" 's/"logoff: ending the call failed -- signing out \(NWP-20261229-23\)"\)/"logoff: ending the call failed -- signing out (NWP-20261229-23) " + t)/' || fails=$((fails+1))
+# The control: a comment-only change (text that would break S4-S6 if it were code) must PASS.
+ctl() {
+  local d c out rc
+  d=$(mktemp -d -p "$W") || return 1
+  c="$d/ProfileActivity.java"
+  cp "$PA" "$c"
+  perl -0pi -e 's/(    private void logoffTapped\(\) \{\n)/$1        \/\/ doLogoff(); inCall = Boolean.TRUE; Log.i("NowhereChooser", "x" + t);\n/' "$c"
+  if cmp -s "$PA" "$c"; then echo "  INERT     C1 the comment-only control changed nothing"; rm -rf "$d"; return 1; fi
+  out=$(pins "$c" 2>&1); rc=$?
+  rm -rf "$d"
+  [ "$rc" -eq 0 ] && { echo "  passed    C1 a comment-only change in logoffTapped (control)"; return 0; }
+  echo "  FAILED    C1 the comment-only control failed:"; printf '%s\n' "$out" | grep -F FAIL | head -3
+  return 1
+}
+ctl || fails=$((fails+1))
+[ "$fails" -eq 0 ] && echo "== all 17 mutations convicted, the control passed" || { echo "== $fails mutation(s) not convicted or control failed"; exit 1; }

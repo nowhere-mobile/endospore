@@ -50,6 +50,17 @@ package main
 // RESIDUAL: a shipped headless package's state (the launcher's home layout, overlays, settings providers, a keyboard's
 // learned words) is this phone's; the other phone's change to it is not kept and is counted as own=, never noticed.
 //
+// ANOTHER PHONE'S OWN UNITS (NWP-20261230-21, §9.1). One phone cannot list another's packages, so each seal with the
+// flag on names its own units in the head it publishes: PkgOwn (`pown`), device label -> sorted units
+// (convergePkgOwn). A unit is ANOTHER PHONE'S OWN in a scope when that scope's stored head names it under a label
+// that is not this phone's (deviceLabel()) and it is not own here (convergeOwn) (convergeOtherOwn). It takes no
+// verdict either: it leaves the round's Remote and the plan's remote, carry-by-verdict, del and pin sets, and Gone
+// never deletes it. The plan carries its stored span by hash when it can (the walk skips it, so this phone's restored
+// copy never replaces the other phone's device state) and keeps its pown entry; when it cannot, the local copy stays
+// with no entry and no doubt. A digest missing from this phone's base does not make it unknown, and a retry takes the
+// re-read head's copy whatever the base says (convergeRun.retake). The counts line counts it as other=<n> only. Two phones with one label read each
+// other's units as this phone's label, so nothing is left out (today's path); a head with no pown changes nothing.
+//
 // MODES: unset, "" or "0" = off (nothing here runs and no file is written); "measure" = the bases, the round and the
 // verdicts are written and logged, and nothing published changes; "1" = on. Any other value is off.
 //
@@ -173,6 +184,62 @@ func convergeOwn() (map[string]bool, bool) {
 		delete(own, u)
 	}
 	return own, true
+}
+
+// convergeOtherOwn is another phone's own units in a stored head (NWP-20261230-21, the header's ANOTHER PHONE'S OWN
+// UNITS): unit -> the label m's PkgOwn names it under, for each label that is not this phone's deviceLabel(), minus
+// this phone's own units. A unit under two such labels takes the first label in sort order. A head with no PkgOwn
+// gives none.
+func convergeOtherOwn(m chunkManifest, own map[string]bool) map[string]string {
+	out := map[string]string{}
+	if len(m.PkgOwn) == 0 {
+		return out
+	}
+	me := deviceLabel()
+	labels := make([]string, 0, len(m.PkgOwn))
+	for l := range m.PkgOwn {
+		labels = append(labels, l)
+	}
+	sort.Strings(labels)
+	for _, l := range labels {
+		if l == me {
+			continue // one label on both phones: the unit reads as this phone's, today's path
+		}
+		for _, u := range m.PkgOwn[l] {
+			if _, has := out[u]; !has && !own[u] {
+				out[u] = l
+			}
+		}
+	}
+	return out
+}
+
+// convergePkgOwn is the head's PkgOwn for a data-scope seal with the flag on (NWP-20261230-21); nil otherwise (no
+// pown key, so off and measure heads stay byte-identical). sum is the digests this seal publishes: each unit of it
+// that is own here is named under this phone's label, and each the plan carried as another phone's own keeps the
+// stored head's label. A local copy of another phone's unit (its span could not be carried) is named by no one.
+func convergePkgOwn(p *convergePlan, sum map[string]string) map[string][]string {
+	if p == nil || p.mode != cvOn || p.scope == "#apps" || p.own == nil || len(sum) == 0 {
+		return nil
+	}
+	carried := p.apply && p.why == ""
+	me := deviceLabel()
+	out := map[string][]string{}
+	for u := range sum {
+		switch {
+		case p.own[u]:
+			out[me] = append(out[me], u)
+		case carried && p.othc[u]:
+			out[p.other[u]] = append(out[p.other[u]], u)
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	for l := range out {
+		sort.Strings(out[l])
+	}
+	return out
 }
 
 // convergeScopes are the data scopes a verdict spans (§9.1). #apps follows the verdict but holds no digest.
@@ -566,6 +633,8 @@ func convergePlanRound(base, profile, pass, head string, oldM chunkManifest) {
 	remote := map[string]bool{}
 	unk := map[string]bool{} // NWP-20261225-12: units unknown in a scope's base or stored head: no verdict for them
 	var maxQ uint64          // NWP-20261217-06: the largest round sequence among the heads read here
+	own, _ := convergeOwn()
+	other := map[string]bool{} // NWP-20261230-21: another phone's own units in any scope's stored head
 	for _, sc := range convergeScopes {
 		// The base is read first: its unknown set counts even when the stored head is unreadable or the other side
 		// has no index, so a pin or another scope's movement never puts such a unit in Remote.
@@ -586,6 +655,9 @@ func convergePlanRound(base, profile, pass, head string, oldM chunkManifest) {
 			maxQ = m.Rnd.Q
 		}
 		r.Heads[sc] = h
+		for u := range convergeOtherOwn(m, own) {
+			other[u] = true
+		}
 		rs, rUnk, rIdx := pkgSumPartOf(m)
 		for u := range rUnk {
 			unk[u] = true
@@ -609,10 +681,11 @@ func convergePlanRound(base, profile, pass, head string, oldM chunkManifest) {
 	for u := range unk {
 		delete(remote, u) // a unit no digest says moved takes today's path, in every scope (one verdict per unit)
 	}
-	if own, ok := convergeOwn(); ok {
-		for u := range own {
-			delete(remote, u) // NWP-20261228-01: this phone's own unit takes no verdict; with no list each plan doubts
-		}
+	for u := range own {
+		delete(remote, u) // NWP-20261228-01: this phone's own unit takes no verdict; with no list each plan doubts
+	}
+	for u := range other {
+		delete(remote, u) // NWP-20261230-21: another phone's own unit takes no verdict in any scope
 	}
 	for u := range remote {
 		r.Remote = append(r.Remote, u)
@@ -653,6 +726,14 @@ type convergePlan struct {
 	// rby is the stored head's PkgBy (NWP-20261211-02): unit -> the label of the phone that won it. A discard's entry
 	// names it as the winner.
 	rby map[string]string
+	// woke is the units whose only local write is the sign-in boot wake's (NWP-20261230-01, applySettled): finish
+	// reads them as not moved here.
+	woke map[string]bool
+	oldM chunkManifest // the stored manifest the plan was taken against, for applySettled's span check
+	// other is another phone's own units in this scope's stored head (NWP-20261230-21, convergeOtherOwn): unit -> that
+	// phone's label. No verdict, counted as other. othc is those the plan carries by hash (the walk skips them).
+	other map[string]string
+	othc  map[string]bool
 }
 
 // convergeTesting is test-only: a hook run after a plan is made, before the walk (to move a head under it).
@@ -788,6 +869,13 @@ func convergePlanFor(profile, pass, head string, oldM chunkManifest) *convergePl
 	for u := range p.unk {
 		delete(p.remote, u)
 	}
+	// NWP-20261230-21: another phone's own unit takes no verdict. Its owner's stored head names it, so a digest missing
+	// from this phone's base (or the round's) does not make it unknown here: the owner's span is carried below.
+	p.other, p.othc = convergeOtherOwn(oldM, p.own), map[string]bool{}
+	for u := range p.other {
+		delete(p.remote, u)
+		delete(p.unk, u)
+	}
 	p.carry, p.del = map[string]bool{}, map[string]bool{}
 	dels := convergeLoadDels(bare, pass) // deleted by an earlier round of this session: the base no longer holds them
 	for u := range p.remote {
@@ -805,10 +893,22 @@ func convergePlanFor(profile, pass, head string, oldM chunkManifest) *convergePl
 	}
 	for _, from := range []map[string]bool{convergeKeySet(b.Sum), dels} {
 		for u := range from {
-			if _, has := rs[u]; !p.own[u] && !has && gone[u] && !p.remote[u] && !p.unk[u] {
+			if _, has := rs[u]; !p.own[u] && p.other[u] == "" && !has && gone[u] && !p.remote[u] && !p.unk[u] {
 				p.remote[u], p.del[u] = true, true // deleted on another phone (Gone names it), or by this session earlier
 			}
 		}
+	}
+	p.oldM = oldM // NWP-20261230-01: applySettled carries a woke unit by this head's span
+	for u := range p.other {
+		// NWP-20261230-21: the stored span is carried by hash, so this phone's restored copy never replaces the other
+		// phone's device state. A span that cannot be carried leaves the local copy in the walk: no doubt.
+		if _, has := rs[u]; !has {
+			continue
+		}
+		if _, _, ok := pkgSpanChunks(oldM, u); !ok {
+			continue
+		}
+		p.carry[u], p.othc[u] = true, true
 	}
 	p.rby = oldM.PkgBy // NWP-20261211-02: the winner of each unit, for the discard list
 	p.apply = p.mode == cvOn
@@ -931,11 +1031,17 @@ func (p *convergePlan) runCarry(oldM chunkManifest, chunks []string, already map
 // (writeTarEntryChecked: the tar header's type and mode, and for a regular file its size and a keyed hash of its
 // bytes). Used for the units the walk skipped because they take the remote side, so a discard is told from same bytes.
 func convergeLocalDigests(profile string, dk []byte, src string, want map[string]bool) map[string]string {
+	return convergeUnitDigests(profile, dk, src, want)
+}
+
+// convergeUnitDigests is convergeLocalDigests' walk, keyed with key in place of the data key (NWP-20261230-01: the
+// settle record digests with its own key, by the same entry rule and the same od-hold walk).
+func convergeUnitDigests(profile string, key []byte, src string, want map[string]bool) map[string]string {
 	if len(want) == 0 {
 		return nil
 	}
 	kind := pkgSumKindOf(profile)
-	b := newPkgSumBuilder(kind, dk)
+	b := newPkgSumBuilder(kind, key)
 	visit := func(p, rel string, info os.FileInfo) {
 		if info.Mode()&os.ModeSymlink != 0 || !(info.IsDir() || info.Mode().IsRegular()) {
 			return
@@ -998,7 +1104,7 @@ func convergeLocalDigests(profile string, dk []byte, src string, want map[string
 
 // convergeCounts are one round's per-verdict counts for one scope.
 type convergeCounts struct {
-	unchanged, local, remote, same, discard, newRemote, deleted, pinned, unknown, own int
+	unchanged, local, remote, same, discard, newRemote, deleted, pinned, unknown, own, woke, other int
 }
 
 // finish counts the verdicts, records this scope's discards and pins them, and logs the round's line. local is the
@@ -1041,6 +1147,10 @@ func (p *convergePlan) finish(local map[string]string) {
 			c.own++ // NWP-20261228-01: this phone's own unit: no verdict, no discard, no pin
 			continue
 		}
+		if p.other[u] != "" {
+			c.other++ // NWP-20261230-21: another phone's own unit: no verdict, no discard, no pin
+			continue
+		}
 		if p.unk[u] {
 			c.unknown++ // NWP-20261225-12: no digest says what moved: no verdict, no discard, no pin
 			continue
@@ -1049,6 +1159,12 @@ func (p *convergePlan) finish(local map[string]string) {
 		rd, inR := p.rsum[u]
 		ld, inL := local[u]
 		localMoved := inL != inB || ld != bd
+		if p.woke[u] {
+			// NWP-20261230-01: the local copy still holds what the settle recorded after the sign-in boot wake: the
+			// wake's write is not a change here. A local-side woke unit is carried, never pinned.
+			localMoved = false
+			c.woke++
+		}
 		if !p.remote[u] {
 			if localMoved {
 				c.local++
@@ -1083,8 +1199,8 @@ func (p *convergePlan) finish(local map[string]string) {
 	convergeAppendDiscards(p.bare, p.pass, p.scope, lost, p.rby)
 	convergePin(p.bare, p.pass, pin)
 	convergeRecordDels(p.bare, p.pass, p.del)
-	fmt.Printf("converge %s: scope %s unchanged=%d local=%d remote=%d same=%d discard=%d new=%d deleted=%d pinned=%d unknown=%d own=%d doubt=0 (NWP-20261209-03)\n",
-		p.mode, convergeScopeWord(p.scope), c.unchanged, c.local, c.remote, c.same, c.discard, c.newRemote, c.deleted, c.pinned, c.unknown, c.own)
+	fmt.Printf("converge %s: scope %s unchanged=%d local=%d remote=%d same=%d discard=%d new=%d deleted=%d pinned=%d unknown=%d own=%d other=%d woke=%d doubt=0 (NWP-20261209-03)\n",
+		p.mode, convergeScopeWord(p.scope), c.unchanged, c.local, c.remote, c.same, c.discard, c.newRemote, c.deleted, c.pinned, c.unknown, c.own, c.other, c.woke)
 }
 
 // ---------------------------------------------------------------------------------------------------

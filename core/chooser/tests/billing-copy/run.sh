@@ -50,7 +50,7 @@ grep -q " FREE_ALLOWANCE_BYTES = " "$D/Lifted.java" || { echo "EXTRACTION FAILED
 blk=$(awk '!on && index($0, "loadUsage[0] = () -> new Thread(") {on=1} on {print} on && index($0, "}).start();") {exit}' "$SRC")
 [ -n "$blk" ] || { echo "EXTRACTION FAILED: the GET-USAGE thread is missing" >&2; exit 2; }
 case "$blk" in *"occupiedBytes = "*) ;; *) echo "  FAIL  pin: the GET-USAGE thread does not set occupiedBytes"; exit 1 ;; esac
-case "$blk" in *"body.setText(formatBilling("*) ;; *) echo "  FAIL  pin: the GET-USAGE thread does not repaint through formatBilling"; exit 1 ;; esac
+case "$blk" in *"body.setText(billingShown(formatBilling("*) ;; *) echo "  FAIL  pin: the GET-USAGE thread does not repaint through billingShown(formatBilling)"; exit 1 ;; esac
 # a method that ran off the end of the file would not compile; one cut short would leave an unbalanced class
 cp "$here/BillingCases.java" "$D/"
 "$JAVAC" -encoding UTF-8 -d "$D" "$D/Lifted.java" "$D/PlanRunOrder.java" "$D/BillingCases.java" || exit 3

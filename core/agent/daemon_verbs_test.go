@@ -521,6 +521,9 @@ var opaqueAllowed = map[string][]string{
 	"ChooserActivity.java#onReceive": {"SIGNIN-HOME"},
 	// The gate's NFC tap: buildGateNfcVerb() returns FIDO2-NFC-RESUME when resuming a session, else FIDO2-NFC-ASSERT.
 	"ChooserActivity.java#tryArmGateNfc": {"FIDO2-NFC-RESUME", "FIDO2-NFC-ASSERT"},
+	// The owner's call-relay switch: RelayOwnerSwitch.request(c) builds "SET-RELAY-OWNER\n<0|1>" inside the switch's
+	// anonymous listener in buildRelayOwnerScreen (NWP-20261230-12).
+	"ChooserActivity.java#onCheckedChanged": {"SET-RELAY-OWNER"},
 	// ownerInboxReq(verb, tail) builds "<verb>\nv1\n..." and returns null without a session; the verb is its literal argument,
 	// and these two roundTripLines calls send what it built for GET-OWNER-INBOX / READ-OWNER-ITEM.
 	"ChooserActivity.java#buildOwnerInboxScreen":     {"GET-OWNER-INBOX"},
@@ -712,7 +715,13 @@ func verbIn(l []string, s string) bool {
 // CV3Wb of harvest 83 (NOWHERE-2235) adds both arms.
 // GET-REC-TEXT-PLAN, REC-TEXT-PLAN-DONE: sent by NWP-20261228-07's RecSmsApply (the SMS merge plan at sign-in);
 // CVTa of harvest 86 (NOWHERE-2304) adds both arms.
-var chooserVerbsAwaitingArm = map[string]bool{"CLAIM-NOTICE-SHOWN": true, "GET-CLAIM-NOTICE": true, "GET-HEALTH": true, "GET-LASTSAVE": true, "GET-REC-PLAN": true, "GET-REC-TEXT-PLAN": true, "GET-SWEEP-HOLD": true, "MEDIA-RESTART": true, "REC-PLAN-DONE": true, "REC-TEXT-PLAN-DONE": true, "SET-SWEEP-HOLD": true}
+// GET-REC-RECORD-PLAN, REC-RECORD-PLAN-DONE: sent by NWP-20261229-05's RecContactApply (the contact merge plan at
+// sign-in); B161a of harvest 87 (NOWHERE-2330) adds both arms.
+// GET-RELAY-OWNER, SET-RELAY-OWNER: sent by NWP-20261230-12's owner call-relay switch (ChooserActivity
+// buildOwnerGroup and buildRelayOwnerScreen); phone-RSa of harvest 88 (NOWHERE-2375) adds both arms. Until then the
+// one-line GET reaches the legacy fallthrough with no passphrase line, which answers BLANK and wipes nothing
+// (TestLegacyLoginIgnoresAOneLineUnknownVerb); the chooser hides the row, so the two-line SET is never sent.
+var chooserVerbsAwaitingArm = map[string]bool{"CLAIM-NOTICE-SHOWN": true, "GET-CLAIM-NOTICE": true, "GET-HEALTH": true, "GET-LASTSAVE": true, "GET-REC-PLAN": true, "GET-REC-RECORD-PLAN": true, "GET-REC-TEXT-PLAN": true, "GET-RELAY-OWNER": true, "GET-SWEEP-HOLD": true, "MEDIA-RESTART": true, "REC-PLAN-DONE": true, "REC-RECORD-PLAN-DONE": true, "REC-TEXT-PLAN-DONE": true, "SET-RELAY-OWNER": true, "SET-SWEEP-HOLD": true}
 
 // senderFiles are the chooser files that touch the daemon socket. A file that starts to and is not here fails.
 var senderFiles = map[string]bool{
@@ -728,7 +737,11 @@ var senderFiles = map[string]bool{
 	"DiscardNoticeActivity.java": true, "DiscardNowReceiver.java": true, "DiscardNowRelay.java": true,
 	"RecCallApply.java": true, "RecCallPlan.java": true, // NWP-20261225-05: the call-log merge plan (RecCallPlan only names DaemonSocket in a comment)
 	"RecSmsApply.java": true, "RecSmsPlan.java": true, // NWP-20261228-07: the SMS merge plan (RecSmsPlan only names DaemonSocket in a comment)
-	"RecMintApply.java": true, // NWP-20261228-09: GET-REC-MINT, the contact and event mint gate
+	"RecMintApply.java":    true, // NWP-20261228-09: GET-REC-MINT, the contact and event mint gate
+	"RecContactApply.java": true, // NWP-20261229-05: the contact merge plan
+	// NWP-20261229-06: the event merge plan (RecEventPlan only names DaemonSocket in a comment).
+	"RecEventApply.java": true, "RecEventPlan.java": true,
+	"RecMmsApply.java": true, // NWP-20261229-07: the MMS merge plan (GET-REC-TEXT-PLAN mms)
 }
 
 func TestDaemonVerbs(t *testing.T) {

@@ -19,11 +19,13 @@
 #   - a bundle named for a prefix of a listed package (com.ex.bundle vs com.ex.bundled) is not given that
 #     package's namespace: the capture is matched by the whole `package:<pkg> uid:<n>` line;
 #   - NWP-20261119-08, the staging cost is bounded: with 1, 3 and 12 planted bundles the sweep runs restorecon, chown
-#     and chmod each exactly twice (once on the import dir, once over every staged file), the one restorecon over the
+#     and chmod each exactly twice (once on the import dir, once over every staged file; NWP-20261215-05: chmod a third time,
+#     once, on keystore-in/<uid>/.carried), the one restorecon over the
 #     files names every staged path, each bundle lands as <ns>.keys, an unlisted package keeps its bundle, `date`
 #     runs the same number of times whatever the bundle count, and `basename` never runs;
 #   - the single-package keystore_register call (odrestore, the tap: no batch argument) still runs its own
-#     restorecon, chown and chmod of the import dir and of the staged file, twice each, as before.
+#     restorecon, chown and chmod of the import dir and of the staged file, twice each, as before (and one chmod of
+#     the carried copy's dir, NWP-20261215-05).
 #   - NWP-20261211-09, the grant maps only the bundles it stages (a planted 3-row KS_MAP, pm listing 40 packages):
 #     K1 the real arm with no bundle runs pm -U 0 times, leaves KS_MAP byte-identical, logs the `no restored bundle`
 #     line once and one TIMING grant-keystore, and completes (OK); K2 with 2 bundles KS_MAP is the 3 planted rows plus
@@ -68,7 +70,7 @@ extract() {
   done
   # NWP-20261224-10: the arm reads _pc (/proc/stat); a stub keeps its counts empty, so the timing line is unchanged.
   printf '%s\n' '_pc() { _PC=""; }' >> "$out"
-  for fn in ks_in_dir keystore_register keystore_register_all; do
+  for fn in ks_in_dir keystore_register keystore_register_all ks_carry_copy; do   # ks_carry_copy: NWP-20261215-05
     piece=$(sed -n "/^$fn() {\$/,/^}\$/p" "$f")
     [ -n "$piece" ] || return 1
     printf '%s\n' "$piece" >> "$out"
@@ -104,7 +106,7 @@ suite() {
         "$d/data/nowhere/keystore-in" "$d/data/misc/keystore/nowhere-import" "$d/data/nowhere/keystore-map" \
         "$d/data/misc/keystore/nowhere-export"
       printf '%s\n' "ACCT_AUTH_PKG=com.google.android.gms; PLAY_STORE_PKG=com.android.vending"
-      printf '%s\n' 'home_pin() { :; }; nav_apply() { :; }; aod_apply() { :; }; a11y_apply() { :; }; autofill_apply() { :; }; shortcut_apply() { :; }'
+      printf '%s\n' 'home_pin() { :; }; nav_apply() { :; }; aod_apply() { :; }; a11y_apply() { :; }; compstate_apply() { :; }; autofill_apply() { :; }; shortcut_apply() { :; }'
       printf '%s\n' 'grant_perms_for() { :; }; acct_reload() { :; }; sync_apply() { :; }; keystore_unit() { :; }; am() { :; }'
       printf '%s\n' 'chmod() { echo "$*" >> "$CMLOG"; }; chown() { echo "$*" >> "$COLOG"; }; restorecon() { echo "$*" >> "$RCLOG"; }'
       printf '%s\n' 'mv() { echo "$*" >> "$MVLOG"; command mv "$@"; }; basename() { echo "$*" >> "$BNLOG"; command basename "$@"; }'
@@ -165,9 +167,10 @@ suite() {
     done
     printf 'unlisted-keys\n' > "$T/data/nowhere/keystore-in/10/com.ex.unlisted.keys"
     "$sh_" "$T/run.sh" >/dev/null 2>&1
-    [ "$(cnt "$T/rc")" = 2 ] && [ "$(cnt "$T/co")" = 2 ] && [ "$(cnt "$T/cm")" = 2 ] \
-      && ok "$nb bundle(s): restorecon, chown and chmod ran twice each" \
-      || no "$nb bundle(s): restorecon ran $(cnt "$T/rc"), chown $(cnt "$T/co"), chmod $(cnt "$T/cm") time(s), want 2 each"
+    # NWP-20261215-05: chmod's third run is keystore-in/<uid>/.carried, once, whatever the bundle count.
+    [ "$(cnt "$T/rc")" = 2 ] && [ "$(cnt "$T/co")" = 2 ] && [ "$(cnt "$T/cm")" = 3 ] \
+      && ok "$nb bundle(s): restorecon and chown ran twice each, chmod three times (once the carried dir)" \
+      || no "$nb bundle(s): restorecon ran $(cnt "$T/rc"), chown $(cnt "$T/co"), chmod $(cnt "$T/cm") time(s), want 2, 2 and 3"
     [ "$(sed -n 1p "$T/rc")" = "$run" ] && ok "$nb bundle(s): the first restorecon is the import dir alone" \
       || no "$nb bundle(s): the first restorecon is '$(sed -n 1p "$T/rc")', want the import dir"
     paths=" $(sed -n 2p "$T/rc") "; miss=""; k=1
@@ -198,8 +201,8 @@ suite() {
     || no "single-package call: the bundle did not land"
   [ "$(tr '\n' ';' < "$T/rc")" = "$run;$run/1010072.keys;" ] \
     && ok "single-package call: restorecon of the dir, then of the file" || no "single-package call: restorecon calls '$(tr '\n' ';' < "$T/rc")'"
-  [ "$(cnt "$T/co")" = 2 ] && [ "$(cnt "$T/cm")" = 2 ] && ok "single-package call: chown and chmod ran twice each" \
-    || no "single-package call: chown ran $(cnt "$T/co"), chmod $(cnt "$T/cm") time(s), want 2 each"
+  [ "$(cnt "$T/co")" = 2 ] && [ "$(cnt "$T/cm")" = 3 ] && ok "single-package call: chown ran twice, chmod three times (once the carried dir, NWP-20261215-05)" \
+    || no "single-package call: chown ran $(cnt "$T/co"), chmod $(cnt "$T/cm") time(s), want 2 and 3"
 
   # ---- NWP-20261211-09: the grant maps only the bundles it stages; every other caller sweeps whole ----
   # kprep <dir> [<body> <last line>] -> prep, plus a planted 3-row KS_MAP (namespaces pm does not list) and a 40-package

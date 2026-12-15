@@ -104,8 +104,8 @@ type storageBreakdown struct {
 	// access and no passphrase; the daemon holds both, exactly as it does for GET-USAGE. ---
 	StoreTotal int64 `json:"store_total,omitempty"` // the billed footprint -- the same number GET-USAGE reports
 	// StoreOther is what the plan holds that belongs to NO app row: chunks shared between packages (billed
-	// once, so handing them to one app would over-claim), retained snapshots (#58 rollback history), and the
-	// profile's own non-app data. It exists so the rows PLUS this line reconcile with StoreTotal instead of
+	// once, so handing them to one app would over-claim), retained snapshots (#58 rollback history; SnapAuto and
+	// SnapManual say how much, NWP-20261214-08), and the profile's own non-app data. It exists so the rows PLUS this line reconcile with StoreTotal instead of
 	// silently under-summing it -- a per-app column performs that arithmetic implicitly on every row, and
 	// hiding the difference is what would make each row read as "free this much".
 	StoreOther int64 `json:"store_other,omitempty"`
@@ -121,6 +121,13 @@ type storageBreakdown struct {
 	// FoldersMeasured is true when the #media head carried its per-file index (EssIdx), so each Folders[].Store is
 	// that folder's plan cost. False: the folders' store figures are not measured, and their bytes stay in StoreOther.
 	FoldersMeasured bool `json:"folders_measured,omitempty"`
+	// SnapAuto and SnapManual split the rollback history out of StoreOther (NWP-20261214-08): the bytes only the
+	// automatic saves keep, and the bytes only the pinned Back up now saves keep (snapshotBytes). Both are parts of
+	// StoreTotal. They can exceed StoreOther, which is clamped at 0 when the app rows over-sum. Read them only with
+	// SnapMeasured; absent, the history stays inside StoreOther as before.
+	SnapAuto     int64 `json:"snap_auto,omitempty"`
+	SnapManual   int64 `json:"snap_manual,omitempty"`
+	SnapMeasured bool  `json:"snap_measured,omitempty"`
 }
 
 // walkState carries the cross-cutting concerns of one breakdown: which device the walk started on (so it
@@ -723,6 +730,13 @@ func withStoreBytes(workerJSON, name, pass string, se []byte) (string, error) {
 		// between two packages is billed once but shows in both rows. Clamp rather than render a negative
 		// "other" -- the rows are then known to over-sum, which the UI says in words instead of arithmetic.
 		b.StoreOther = 0
+	}
+	// NWP-20261214-08: how much of the plan is the rollback history. A profile's usage can grow while nothing new is
+	// kept, because an app that rewrites a large file leaves each earlier copy in a retained snapshot, and a pinned
+	// Back up now save holds its copies until newer saves replace it. Without this split that growth sat in StoreOther
+	// with the shared chunks, and nothing on the phone could say which it was.
+	if sa, sm, ok := snapshotBytesOf("s3", name, pass, se); ok {
+		b.SnapAuto, b.SnapManual, b.SnapMeasured = sa, sm, true
 	}
 	out, err := json.Marshal(b)
 	if err != nil {

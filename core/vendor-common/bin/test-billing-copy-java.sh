@@ -98,7 +98,7 @@ mut "F1 exactly 1 GiB counts as over"                           's/if \(occupied
 mut "F2 the first paint (entitled -1) accuses"                  's/if \(entitled != 0\) \{/if (false) {/' || fails=$((fails+1))
 mut "F3 the allowance is decimal 1 GB"                          's/FREE_ALLOWANCE_BYTES = 1L << 30;/FREE_ALLOWANCE_BYTES = 1000000000L;/' || fails=$((fails+1))
 mut "F4 the old line is returned when over"                     's/if \(occupied <= FREE_ALLOWANCE_BYTES\) \{/if (true) {/' || fails=$((fails+1))
-mut "F5 the GET-USAGE thread no longer repaints"                's/if \(lastBill\[0\] != null\) body\.setText\(formatBilling\(lastBill\[0\], lastEnt\[0\]\)\);/if (lastBill[0] != null) { }/' || fails=$((fails+1))
+mut "F5 the GET-USAGE thread no longer repaints"                's/if \(lastBill\[0\] != null\) body\.setText\(billingShown\(formatBilling\(lastBill\[0\], lastEnt\[0\]\)\)\);/if (lastBill[0] != null) { }/' || fails=$((fails+1))
 mut "Q1 the add-allowance threshold inverted" 's/if \(occupied > FREE_ALLOWANCE_BYTES\) return/if (occupied <= FREE_ALLOWANCE_BYTES) return/' || fails=$((fails+1))
 mut "Q2 an unmeasured total is treated as over" 's/if \(occupied < 0\) return "";/if (occupied < 0) occupied = FREE_ALLOWANCE_BYTES + 1;/' || fails=$((fails+1))
 mut "Q3 the expired arm still says Read-only, whatever the size" 's/final String lapsedAdd = addAllowanceLine\(occupiedBytes\);/final String lapsedAdd = "Read-only - you can view and delete, but not add.";/' || fails=$((fails+1))
@@ -109,4 +109,5 @@ mut "G3 the moving sentence also on a plan the gateway shows (entitled > 0)" 's/
 mut "P1 the first-paint past-tense arm is never taken" 's/else if \(through >= nowEp && entitled < 0\)/else if (through >= nowEp \&\& entitled < -1)/' || fails=$((fails+1))
 mut "P2 the wallet sentence is back on the first paint" 's/if \(!\(through >= nowEp && entitled <= 0\)\)/if (!(through >= nowEp \&\& entitled == 0))/' || fails=$((fails+1))
 mut "P3 the past-tense arm also for a plan the gateway shows (entitled > 0)" 's/else if \(through >= nowEp && entitled < 0\)/else if (through >= nowEp \&\& entitled != 0)/' || fails=$((fails+1))
+mut "W1 the waiting note says only that it is added on after (NWP-20261214-09)" 's/A bigger plan starts within a few minutes, /It is added on after your current plan. /' || fails=$((fails+1))
 [ "$fails" -eq 0 ] && echo "== all mutations convicted" || { echo "== $fails mutation(s) not convicted"; exit 1; }

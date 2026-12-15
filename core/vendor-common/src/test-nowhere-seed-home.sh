@@ -10,12 +10,15 @@
 # with zero malformed lines.
 #
 # The two shortcut modes (NWP-20261217-08, option (a) of docs/product-decisions.md 2026-11-22): save-shortcuts writes
-# only the listed owners' itemType=6 desktop/hotseat rows (S1; a look-alike package and an app row are controls),
-# counts a folder row (S2), hex-encodes a hard title so it round-trips into put-shortcuts byte for byte (S3), writes
+# only the listed owners' itemType=6 desktop/hotseat rows as v1 lines (S1; a look-alike package and an app row are
+# controls), a folder's row as ONE v2 line with its folder's id and cell, and counts a row whose folder is missing, not
+# a folder or not on the home screen as nofolder (S2, NWP-20261230-23), hex-encodes a hard title so it round-trips into put-shortcuts byte for byte (S3), writes
 # nothing to the db (S4) and leaves a WAL db with no -wal or -shm (S5); put-shortcuts inserts with the hotseat serial
 # (P1), only P's lines (P2), counts dup (P3), occupied (P4, a hotseat row never occupies a desktop cell) and malformed
 # (P5, a NUL byte in a field included) lines, commits nothing when a row fails (P6) and exits 5 with no hotseat row
-# (P7); neither prints a package, title or intent (N1). A tagged mutant ([S1] ...) is convicted only by a FAIL of its own case.
+# (P7); a v2 line goes into its folder (F1), onto the folder's old cell when the folder is gone (F2) unless that cell
+# is taken (F3), after the folder's last rank when its rank is taken (F4), a v2 line of the wrong shape is malformed
+# (F5) and a v1 line still round-trips byte for byte (F6); neither prints a package, title, intent or folder id (N1). A tagged mutant ([S1] ...) is convicted only by a FAIL of its own case.
 #
 # Same toolchain checks as test-nowhere-db-fix.sh (NWP-20261015-23): no skip arm -- a host without cc, python3 or the
 # SQLite headers FAILS (exit 2). Fixtures are built with python3's sqlite3 module.
@@ -76,8 +79,13 @@ fixture() { python3 "$W/fixture.py" "$@" || { echo "fixture failed: $*" >&2; exi
 q() { python3 -c 'import sqlite3,sys; print(sqlite3.connect(sys.argv[1]).execute(sys.argv[2]).fetchall())' "$1" "$2"; }
 
 # sfixture.py <db> <kind> (NWP-20261217-08): Launcher3's favorites columns plus rank. kind = full (two listed owners'
-# deep-shortcut rows on the desktop and the hotseat, an unlisted owner's, a look-alike package's, one in a folder, and
-# itemType=0 app rows of the same package) | wal (full, in WAL mode, closed cleanly) | empty (the hotseat app rows only)
+# deep-shortcut rows on the desktop and the hotseat, an unlisted owner's, a look-alike package's, one in a desktop folder
+# (_id 3, screen 0, cell 3,0), one whose container is an app row, and itemType=0 app rows of the same package) | wal
+# (full, in WAL mode, closed cleanly) | folders (the hotseat app rows, a desktop folder, a hotseat folder, a folder
+# inside a folder, and one listed shortcut in each plus one in a missing container) | folder (empty plus the desktop
+# folder, _id 3) | folderrank (folder plus two rows in it, ranks 1 and 3) | folderrankmax (folder plus rows in it at
+# ranks 0, 1 and 2147483647) | notfolder (empty plus an app row as _id 3)
+# | empty (the hotseat app rows only)
 # | occupied (empty plus rows filling three of the cells the full rows use) | check (empty, with CHECK (cellX < 2)) |
 # nohotseat (no -101 row at all) | notable (no favorites table).
 cat > "$W/sfixture.py" <<'PY'
@@ -106,15 +114,40 @@ def deep(pkg, sid):
 def sc(container, screen, x, y, sx, sy, rank, title, intent):
     c.execute("INSERT INTO favorites(title,intent,container,screen,cellX,cellY,spanX,spanY,rank,itemType,profileId) "
               "VALUES (?,?,?,?,?,?,?,?,?,6,7)", (title, intent, container, screen, x, y, sx, sy, rank))
+def folder(container, screen, x, y):
+    cur = c.execute("INSERT INTO favorites(title,intent,container,screen,cellX,cellY,spanX,spanY,itemType,profileId) "
+                    "VALUES ('Box',NULL,?,?,?,?,1,1,2,7)", (container, screen, x, y))
+    return cur.lastrowid
 if kind != "nohotseat":
     app(-101, 0, 0, 0, "org.example.browser", 7)         # the serial: the FIRST hotseat row, an itemType=0 app row
     app(-101, 1, 1, 0, "com.example.mail", 107)
+if kind in ("full", "wal", "folder", "folderrank"):
+    assert folder(-100, 0, 3, 0) == 3                    # a desktop folder: _id 3 in every kind that has one
+if kind == "notfolder":
+    app(-100, 1, 0, 0, "com.example.mail", 7)            # _id 3 is an app row, not a folder
+if kind == "folderrankmax":
+    assert folder(-100, 0, 3, 0) == 3
+    sc(3, 0, 0, 0, 1, 1, 0, "Zero", deep("com.example.mail", "zero-0"))
+    sc(3, 0, 1, 0, 1, 1, 1, "Same", deep("com.example.mail", "same-1"))
+    sc(3, 0, 2, 0, 1, 1, 2147483647, "Top", deep("com.example.mail", "top-max"))
+if kind == "folderrank":
+    sc(3, 0, 0, 0, 1, 1, 1, "Same", deep("com.example.mail", "same-1"))
+    sc(3, 0, 1, 0, 1, 1, 3, "Last", deep("com.example.mail", "last-3"))
+if kind == "folders":
+    fd = folder(-100, 0, 3, 0)
+    fh = folder(-101, 4, 4, 0)                           # a folder on the dock
+    fn = folder(fd, 0, 0, 0)                             # a folder inside a folder: not on the home screen
+    sc(fd, 0, 0, 0, 1, 1, 0, "InDesk", deep("org.example.browser", "desk-f"))
+    sc(fh, 0, 1, 0, 1, 1, 2, "InDock", deep("org.example.browser", "dock-f"))
+    sc(fn, 0, 0, 0, 1, 1, 0, "InNest", deep("org.example.browser", "nest-f"))
+    sc(999, 0, 0, 0, 1, 1, 0, "InGone", deep("org.example.browser", "gone-f"))
 if kind in ("full", "wal"):
     sc(-100, 0, 1, 1, 1, 1, 0, "Bank", deep("org.example.browser", "bank-1"))
     sc(-101, 2, 2, 0, 1, 1, 2, "News", deep("com.example.reader", "news-2"))
     sc(-100, 0, 2, 2, 1, 1, 0, "Elsewhere", deep("net.example.other", "other-3"))
     sc(-100, 1, 0, 0, 1, 1, 0, "Lookalike", deep("org.example.browser.beta", "beta-4"))
-    sc(12, 0, 0, 0, 1, 1, 1, "Foldered", deep("org.example.browser", "folder-5"))
+    sc(3, 0, 0, 0, 1, 1, 1, "Foldered", deep("org.example.browser", "folder-5"))
+    sc(1, 0, 0, 0, 1, 1, 0, "Apped", deep("org.example.browser", "apped-8"))   # container = an app row's _id
     app(-100, 3, 0, 0, "org.example.browser", 7)          # the browser's own app icon on the desktop
     sc(-100, 1, 2, 3, 2, 1, 0, "Tab\there\nné ☃", deep("org.example.browser", "odd-6"))
     sc(-100, 2, 0, 0, 1, 1, 0, "", deep("org.example.browser", "empty-7"))
@@ -130,7 +163,8 @@ PY
 sfixture() { python3 "$W/sfixture.py" "$@" || { echo "sfixture failed: $*" >&2; exit 2; }; }
 # n1 <log> <cmd...>: runs one new-mode invocation, appends its stdout and stderr to <log> for the N1 scan; rc in $RC,
 # stdout in $OUT.
-n1() { local log="$1"; shift; OUT="$("$@" 2>"$log.err")"; RC=$?; { printf '%s\n' "$OUT"; cat "$log.err"; } >> "$log"; }
+# stderr alone is also appended to <log>.se, for the N1 folder-id scan (stdout's counts are numbers too).
+n1() { local log="$1"; shift; OUT="$("$@" 2>"$log.err")"; RC=$?; { printf '%s\n' "$OUT"; cat "$log.err"; } >> "$log"; cat "$log.err" >> "$log.se"; }
 
 run_suite() { # $1=binary
   local T="$1" db out err rc d
@@ -237,7 +271,7 @@ run_suite() { # $1=binary
 shortcut_cases() { # $1=binary (NWP-20261217-08: save-shortcuts / put-shortcuts)
   local T="$1" d log src out rows s c i
   d="$W/sc"; rm -rf "$d"; mkdir -p "$d"
-  log="$d/n1.log"; : > "$log"
+  log="$d/n1.log"; : > "$log"; : > "$log.se"
   printf 'org.example.browser\ncom.example.reader\nnot a package\n..bad\n' > "$d/owners"
   src="$d/launcher.db"; sfixture "$src" full
 
@@ -246,23 +280,34 @@ shortcut_cases() { # $1=binary (NWP-20261217-08: save-shortcuts / put-shortcuts)
      "$(q "$src" "SELECT count(*) FROM favorites WHERE itemType=6 AND (intent LIKE '%package=net.example.other;%' OR intent LIKE '%package=org.example.browser.beta;%')")" "[(2,)]"
   n1 "$log" "$T" save-shortcuts "$src" "$d/owners" "$d/out"
   eq "S1 save: exit 0" "$RC" 0
-  eq "S1 save: stdout counts (4 saved, 1 in a folder, 2 bad owner lines)" "$OUT" "saved 4 infolder 1 badowner 2"
-  eq "S1 save: the lines' owners and containers, in _id order" "$(cut -f1-3 "$d/out" | tr '\t\n' ' |')" \
-     "org.example.browser v1 -100|com.example.reader v1 -101|org.example.browser v1 -100|org.example.browser v1 -100|"
+  eq "S1 save: stdout counts (5 saved, 1 of them in a folder, 2 bad owner lines, 1 not in a folder)" "$OUT" "saved 5 infolder 1 badowner 2 nofolder 1"
+  eq "S1 save: the lines' owners, versions and containers, in _id order" "$(cut -f1-3 "$d/out" | tr '\t\n' ' |')" \
+     "org.example.browser v1 -100|com.example.reader v1 -101|org.example.browser v2 3|org.example.browser v1 -100|org.example.browser v1 -100|"
   eq "S1 save: <out> is mode 0600" "$(stat -c %a "$d/out")" "600"
   eq "S1 save: the first line, byte for byte" "$(head -1 "$d/out")" \
      "$(python3 -c 'import sys; t=b"Bank"; i=b"#Intent;action=android.intent.action.MAIN;category=com.android.launcher3.DEEP_SHORTCUT;package=org.example.browser;component=org.example.browser/.Main;S.shortcut_id=bank-1;end"; sys.stdout.write("org.example.browser\tv1\t-100\t0\t1\t1\t1\t1\t0\t%s\t%s" % (t.hex(), i.hex()))')"
   eq "S1 save: the hotseat line keeps its screen, cell and rank" "$(sed -n 2p "$d/out" | cut -f3-9 | tr '\t' ' ')" "-101 2 2 0 1 1 2"
-  eq "S1 save: an empty title is an empty field" "$(sed -n 4p "$d/out" | cut -f10)" ""
+  eq "S1 save: an empty title is an empty field" "$(sed -n 5p "$d/out" | cut -f10)" ""
   eq "S1 save: no .tmp is left beside <out>" "$(ls "$d" | grep -c 'out\.tmp')" "0"
-  eq "S2 save: no line carries a folder container" "$(cut -f3 "$d/out" | grep -cv '^-10[01]$')" "0"
-  eq "S2 save: the folder row is not written (4 lines)" "$(wc -l < "$d/out")" "4"
+  eq "S2 save: the folder row is ONE v2 line, byte for byte (its folder's id, then the folder's own cell)" \
+     "$(awk -F'\t' '$2 == "v2"' "$d/out")" \
+     "$(python3 -c 'import sys; t=b"Foldered"; i=b"#Intent;action=android.intent.action.MAIN;category=com.android.launcher3.DEEP_SHORTCUT;package=org.example.browser;component=org.example.browser/.Main;S.shortcut_id=folder-5;end"; sys.stdout.write("org.example.browser\tv2\t3\t0\t0\t0\t1\t1\t1\t%s\t%s\t-100\t0\t3\t0" % (t.hex(), i.hex()))')"
+  eq "S2 save: every v1 line has 11 fields and a home-screen container" \
+     "$(awk -F'\t' '$2 == "v1" && (NF != 11 || ($3 != -100 && $3 != -101))' "$d/out" | wc -l)" "0"
+  eq "S2 save: the row in an app row's container is not written" "$(grep -c "$(printf '%s' Apped | od -An -tx1 | tr -d ' \n')" "$d/out")" "0"
+  # the v1 lines alone, for the cases written before v2 (S3, P1-P6)
+  awk -F'\t' '$2 == "v1"' "$d/out" > "$d/v1"
+  sfixture "$d/fs.db" folders
+  n1 "$log" "$T" save-shortcuts "$d/fs.db" "$d/owners" "$d/fout"
+  eq "S2 save: a desktop and a dock folder saved; a missing and a nested folder counted nofolder" \
+     "$RC/$OUT" "0/saved 2 infolder 2 badowner 2 nofolder 2"
+  eq "S2 save: the dock folder's line carries -101 and its slot" "$(grep "$(printf InDock | od -An -tx1 | tr -d ' \n')" "$d/fout" | cut -f2,12-15 | tr '\t' ' ')" "v2 -101 4 4 0"
 
   # ---- S3: a hard title round-trips save -> put byte for byte ------------------------------------------------------
-  eq "S3 save: the hard title's field is lower-case hex" "$(sed -n 3p "$d/out" | cut -f10)" \
+  eq "S3 save: the hard title's field is lower-case hex" "$(sed -n 4p "$d/out" | cut -f10)" \
      "$(python3 -c 'import sys; sys.stdout.write("Tab\there\nné ☃".encode().hex())')"
   sfixture "$d/to.db" empty
-  n1 "$log" "$T" put-shortcuts "$d/to.db" org.example.browser "$d/out"
+  n1 "$log" "$T" put-shortcuts "$d/to.db" org.example.browser "$d/v1"
   eq "S3 put: exit 0, 3 put" "$RC/$OUT" "0/put 3 dup 0 occupied 0 malformed 0"
   s="SELECT hex(title),hex(intent),container,screen,cellX,cellY,spanX,spanY,rank FROM favorites WHERE itemType=6 AND container IN (-100,-101) AND intent LIKE '%package=org.example.browser;%' ORDER BY _id"
   eq "S3 round trip: title, intent and geometry identical" "$(q "$d/to.db" "$s")" "$(q "$src" "$s")"
@@ -270,7 +315,7 @@ shortcut_cases() { # $1=binary (NWP-20261217-08: save-shortcuts / put-shortcuts)
   # ---- S4: save writes nothing (rollback journal) ------------------------------------------------------------------
   c="$(sha256sum < "$src")"
   n1 "$log" "$T" save-shortcuts "$src" "$d/owners" "$d/out2"
-  eq "S4 save twice: same stdout" "$OUT" "saved 4 infolder 1 badowner 2"
+  eq "S4 save twice: same stdout" "$OUT" "saved 5 infolder 1 badowner 2 nofolder 1"
   eq "S4 save: the db file's bytes are unchanged" "$(sha256sum < "$src")" "$c"
   eq "S4 save: no journal left beside the db" "$(ls "$d" | grep -c 'launcher\.db-')" "0"
 
@@ -280,7 +325,7 @@ shortcut_cases() { # $1=binary (NWP-20261217-08: save-shortcuts / put-shortcuts)
   rm -f "$d/wal/launcher.db-wal" "$d/wal/launcher.db-shm"   # the PRAGMA's own read just made them; the fixture closed clean
   c="$(q "$d/wal/launcher.db" 'SELECT * FROM favorites ORDER BY _id')"
   n1 "$log" "$T" save-shortcuts "$d/wal/launcher.db" "$d/owners" "$d/out3"
-  eq "S5 save on WAL: exit 0 and the same counts" "$RC/$OUT" "0/saved 4 infolder 1 badowner 2"
+  eq "S5 save on WAL: exit 0 and the same counts" "$RC/$OUT" "0/saved 5 infolder 1 badowner 2 nofolder 1"
   eq "S5 save on WAL: no launcher.db-wal or -shm left" "$(ls "$d/wal" | tr '\n' ' ')" "launcher.db "
   eq "S5 save on WAL: the rows are unchanged" "$(q "$d/wal/launcher.db" 'SELECT * FROM favorites ORDER BY _id')" "$c"
   rm -f "$d/wal/launcher.db-wal" "$d/wal/launcher.db-shm"
@@ -300,7 +345,7 @@ shortcut_cases() { # $1=binary (NWP-20261217-08: save-shortcuts / put-shortcuts)
   eq "save: no favorites table -> exit 6, <out> kept, no .tmp" "$RC/$OUT/$(cmp -s "$d/out" "$d/keep" && echo same)/$(ls "$d" | grep -c 'keep\.tmp')" "6//same/0"
   python3 -c 'import sys; sys.stdout.write("".join("a.p%d\n" % i for i in range(4096)))' > "$d/o4096"
   n1 "$log" "$T" save-shortcuts "$src" "$d/o4096" "$d/o1"
-  eq "save: 4096 owners is the cap, accepted" "$RC/$OUT" "0/saved 0 infolder 0 badowner 0"
+  eq "save: 4096 owners is the cap, accepted" "$RC/$OUT" "0/saved 0 infolder 0 badowner 0 nofolder 0"
   eq "save: ... an empty capture is an empty 0600 file" "$(wc -c < "$d/o1")/$(stat -c %a "$d/o1")" "0/600"
   printf 'org.example.browser\n' >> "$d/o4096"
   n1 "$log" "$T" save-shortcuts "$src" "$d/o4096" "$d/keep"
@@ -308,26 +353,26 @@ shortcut_cases() { # $1=binary (NWP-20261217-08: save-shortcuts / put-shortcuts)
 
   # ---- P1, P2, P3: put -------------------------------------------------------------------------------------------------
   sfixture "$d/p.db" empty
-  n1 "$log" "$T" put-shortcuts "$d/p.db" org.example.browser "$d/out"
+  n1 "$log" "$T" put-shortcuts "$d/p.db" org.example.browser "$d/v1"
   eq "P1 put: exit 0, 3 put" "$RC/$OUT" "0/put 3 dup 0 occupied 0 malformed 0"
   eq "P1 put: itemType 6, the FIRST hotseat row's serial, restored 0" \
      "$(q "$d/p.db" 'SELECT DISTINCT itemType,profileId,restored FROM favorites WHERE itemType=6')" "[(6, 7, 0)]"
   eq "P2 put: only P's lines (3 rows, all of P)" \
      "$(q "$d/p.db" "SELECT count(*), sum(intent LIKE '%;package=org.example.browser;%') FROM favorites WHERE itemType=6")" "[(3, 3)]"
-  n1 "$log" "$T" put-shortcuts "$d/p.db" com.example.reader "$d/out"
+  n1 "$log" "$T" put-shortcuts "$d/p.db" com.example.reader "$d/v1"
   eq "P2 put: the other owner's hotseat line, on its own" "$RC/$OUT" "0/put 1 dup 0 occupied 0 malformed 0"
   eq "P2 put: ... at its hotseat slot and rank" "$(q "$d/p.db" "SELECT container,screen,cellX,rank FROM favorites WHERE intent LIKE '%news-2%'")" "[(-101, 2, 2, 2)]"
-  n1 "$log" "$T" put-shortcuts "$d/p.db" org.example.browser "$d/out"
+  n1 "$log" "$T" put-shortcuts "$d/p.db" org.example.browser "$d/v1"
   eq "P3 put again: put 0 dup 3" "$RC/$OUT" "0/put 0 dup 3 occupied 0 malformed 0"
   eq "P3 put again: still 4 shortcut rows" "$(q "$d/p.db" 'SELECT count(*) FROM favorites WHERE itemType=6')" "[(4,)]"
 
   # ---- P4: occupied cells --------------------------------------------------------------------------------------------
   sfixture "$d/oc.db" occupied
-  n1 "$log" "$T" put-shortcuts "$d/oc.db" org.example.browser "$d/out"
+  n1 "$log" "$T" put-shortcuts "$d/oc.db" org.example.browser "$d/v1"
   eq "P4 put: two desktop cells taken (one by a 2x1 overlap), empty-7 inserted beside a hotseat row at its coordinates" \
      "$RC/$OUT" "0/put 1 dup 0 occupied 2 malformed 0"
   eq "P4 put: the inserted row is empty-7" "$(q "$d/oc.db" "SELECT screen,cellX,cellY FROM favorites WHERE itemType=6")" "[(2, 0, 0)]"
-  n1 "$log" "$T" put-shortcuts "$d/oc.db" com.example.reader "$d/out"
+  n1 "$log" "$T" put-shortcuts "$d/oc.db" com.example.reader "$d/v1"
   eq "P4 put: a hotseat slot taken on the same screen" "$RC/$OUT" "0/put 0 dup 0 occupied 1 malformed 0"
 
   # ---- P5: malformed lines -------------------------------------------------------------------------------------------
@@ -371,7 +416,7 @@ PY
 
   # ---- P6, P7 and put's exit codes -----------------------------------------------------------------------------------
   sfixture "$d/ck.db" check
-  n1 "$log" "$T" put-shortcuts "$d/ck.db" org.example.browser "$d/out"
+  n1 "$log" "$T" put-shortcuts "$d/ck.db" org.example.browser "$d/v1"
   eq "P6 put: a CHECK failing the second row -> exit 6, no stdout" "$RC/$OUT" "6/"
   eq "P6 put: ... nothing committed" "$(q "$d/ck.db" 'SELECT count(*) FROM favorites WHERE itemType=6')" "[(0,)]"
   sfixture "$d/nh.db" nohotseat
@@ -393,13 +438,90 @@ PY
   n1 "$log" "$T" shortcuts "$src" "$d/owners" "$d/out"
   eq "an unknown mode word -> exit 2" "$RC" 2
 
-  # ---- N1: no package, title or intent on stdout or stderr -----------------------------------------------------------
+  # ---- F1-F6: a folder row put back (NWP-20261230-23) -----------------------------------------------------------------
+  awk -F'\t' '$2 == "v2"' "$d/out" > "$d/v2"
+  s="SELECT container,screen,cellX,cellY,spanX,spanY,rank,itemType,profileId,restored FROM favorites WHERE intent LIKE '%folder-5%'"
+  sfixture "$d/f1.db" folder
+  n1 "$log" "$T" put-shortcuts "$d/f1.db" org.example.browser "$d/v2"
+  eq "F1 put: a v2 line into its existing folder" "$RC/$OUT" "0/put 1 dup 0 occupied 0 malformed 0"
+  eq "F1 put: container = the folder's id, the saved cell, span and rank" "$(q "$d/f1.db" "$s")" "[(3, 0, 0, 0, 1, 1, 1, 6, 7, 0)]"
+  sfixture "$d/f1n.db" notfolder
+  n1 "$log" "$T" put-shortcuts "$d/f1n.db" org.example.browser "$d/v2"
+  eq "F1 put: an _id that is not a folder (itemType=0) is no folder: nothing lands in it" \
+     "$RC/$OUT/$(q "$d/f1n.db" "SELECT count(*) FROM favorites WHERE container=3")" "0/put 1 dup 0 occupied 0 malformed 0/[(0,)]"
+
+  sfixture "$d/f2.db" folder
+  python3 -c 'import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); c.execute("DELETE FROM favorites WHERE _id=3"); c.commit()' "$d/f2.db"
+  n1 "$log" "$T" put-shortcuts "$d/f2.db" org.example.browser "$d/v2"
+  eq "F2 put: the folder gone -> put 1" "$RC/$OUT" "0/put 1 dup 0 occupied 0 malformed 0"
+  eq "F2 put: on the folder's old desktop cell, 1x1, rank 0" "$(q "$d/f2.db" "$s")" "[(-100, 0, 3, 0, 1, 1, 0, 6, 7, 0)]"
+  sfixture "$d/f2h.db" empty
+  n1 "$log" "$T" put-shortcuts "$d/f2h.db" org.example.browser "$d/fout"
+  eq "F2 put: the save's two folder lines, both folders gone" "$RC/$OUT" "0/put 2 dup 0 occupied 0 malformed 0"
+  eq "F2 put: a dock folder gone -> its dock slot; a desktop folder gone -> its desktop cell" \
+     "$(q "$d/f2h.db" "SELECT container,screen,cellX,cellY,spanX,spanY,rank FROM favorites WHERE itemType=6 ORDER BY _id")" \
+     "[(-100, 0, 3, 0, 1, 1, 0), (-101, 4, 4, 0, 1, 1, 0)]"
+
+  sfixture "$d/f3.db" folder
+  python3 -c 'import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); c.execute("UPDATE favorites SET itemType=0 WHERE _id=3"); c.commit()' "$d/f3.db"
+  n1 "$log" "$T" put-shortcuts "$d/f3.db" org.example.browser "$d/v2"
+  eq "F3 put: the folder gone and its cell taken -> occupied 1" "$RC/$OUT" "0/put 0 dup 0 occupied 1 malformed 0"
+  eq "F3 put: nothing inserted" "$(q "$d/f3.db" 'SELECT count(*) FROM favorites WHERE itemType=6')" "[(0,)]"
+
+  sfixture "$d/f4.db" folderrank
+  n1 "$log" "$T" put-shortcuts "$d/f4.db" org.example.browser "$d/v2"
+  eq "F4 put: rank 1 taken in the folder -> still put, never occupied" "$RC/$OUT" "0/put 1 dup 0 occupied 0 malformed 0"
+  eq "F4 put: ... at max(rank in the folder)+1" "$(q "$d/f4.db" "SELECT container,rank FROM favorites WHERE intent LIKE '%folder-5%'")" "[(3, 4)]"
+  sfixture "$d/f4m.db" folderrankmax
+  n1 "$log" "$T" put-shortcuts "$d/f4m.db" org.example.browser "$d/v2"
+  eq "F4 put: max rank 2147483647 in the folder -> still put, never occupied" "$RC/$OUT" "0/put 1 dup 0 occupied 0 malformed 0"
+  eq "F4 put: ... at the lowest free rank, no rank shared" \
+     "$(q "$d/f4m.db" "SELECT rank FROM favorites WHERE intent LIKE '%folder-5%'")/$(q "$d/f4m.db" "SELECT count(*) FROM (SELECT rank FROM favorites WHERE container=3 GROUP BY rank HAVING count(*) > 1)")" \
+     "[(2,)]/[(0,)]"
+
+  python3 - "$d/v2" "$d/f5" <<'PY'
+import sys
+good = open(sys.argv[1]).read().split("\n")[0].split("\t")
+def L(f): return "\t".join(f)
+def w(i, v): f = list(good); f[i] = v; return L(f)
+lines = [
+    L(good[:14]),                 # 14 fields
+    L(good + ["0"]),              # 16 fields
+    w(11, "-102"),                # folder container not desktop/hotseat
+    w(11, "-99"),                 # ... nor this
+    w(2, "0"),                    # folder id 0
+    w(2, "-100"),                 # a home-screen container as the folder id
+    w(1, "v1"),                   # a v1 tag on 15 fields
+    w(14, "-1"),                  # negative folder cell
+]
+open(sys.argv[2], "w").write("\n".join(lines) + "\n")
+PY
+  sfixture "$d/f5.db" folder
+  n1 "$log" "$T" put-shortcuts "$d/f5.db" org.example.browser "$d/f5"
+  eq "F5 put: 14 or 16 fields, a folder container -102 or -99, a folder id 0 or -100, v1 on 15 fields, a negative folder cell: all malformed" \
+     "$RC/$OUT" "0/put 0 dup 0 occupied 0 malformed 8"
+  eq "F5 put: nothing inserted" "$(q "$d/f5.db" 'SELECT count(*) FROM favorites WHERE itemType=6')" "[(0,)]"
+
+  # F6: a v1 line as the tool before NWP-20261230-23 wrote it goes in and comes out byte for byte.
+  python3 -c 'import sys; t=b"Bank"; i=b"#Intent;action=android.intent.action.MAIN;category=com.android.launcher3.DEEP_SHORTCUT;package=org.example.browser;component=org.example.browser/.Main;S.shortcut_id=bank-1;end"; sys.stdout.write("org.example.browser\tv1\t-100\t0\t1\t1\t1\t1\t0\t%s\t%s\n" % (t.hex(), i.hex()))' > "$d/f6"
+  sfixture "$d/f6.db" empty
+  n1 "$log" "$T" put-shortcuts "$d/f6.db" org.example.browser "$d/f6"
+  eq "F6 put: the old v1 line is put" "$RC/$OUT" "0/put 1 dup 0 occupied 0 malformed 0"
+  printf 'org.example.browser\n' > "$d/f6.own"
+  n1 "$log" "$T" save-shortcuts "$d/f6.db" "$d/f6.own" "$d/f6.out"
+  eq "F6 save: one v1 line, no folder" "$RC/$OUT" "0/saved 1 infolder 0 badowner 0 nofolder 0"
+  eq "F6 round trip: the v1 line byte for byte" "$(cmp -s "$d/f6" "$d/f6.out" && echo same)" "same"
+
+  # ---- N1: no package, title, intent or folder id on stdout or stderr ------------------------------------------------
   eq "N1 control: the scanned output is not empty" "$( [ -s "$log" ] && echo yes)" "yes"
-  for s in org.example.browser com.example.reader net.example.other Bank News Lookalike Foldered "Tab" "S.shortcut_id" \
-           "#Intent" "DEEP_SHORTCUT" "$d" "no such" "table"; do
+  for s in org.example.browser com.example.reader net.example.other Bank News Lookalike Foldered Apped InDock "Tab" \
+           "S.shortcut_id" "#Intent" "DEEP_SHORTCUT" "$d" "no such" "table"; do
     i="$(grep -cF -- "$s" "$log")"
     eq "N1 no '$s' on stdout or stderr" "$i" "0"
   done
+  eq "N1 control: stderr was captured" "$( [ -s "$log.se" ] && echo yes)" "yes"
+  # the folder ids of the fixtures (3, and the folders kind's 3, 4 and 5) never appear on stderr as a number
+  eq "N1 no folder id on stderr" "$(grep -cwE -e '3' -e '4' -e '5' -e '999' "$log.se")" "0"
 }
 
 echo "== the real tool =="
@@ -435,7 +557,22 @@ PY
     # NWP-20261217-08: each is convicted only by a FAIL of the case in its [tag].
     "save without the owners filter [S1]@@        if (!listed) continue;
 @@"
-    "save writes folder rows [S2]@@if (container > 0) { infolder++; continue; }@@if (container > 0) { infolder++; } else"
+    # NWP-20261230-23: the folder rows.
+    "save drops folder rows again [S2]@@        if (container > 0) {
+            sqlite3_bind_int64(fst@@        if (container > 0) { infolder++; continue; }
+        if (0) {
+            sqlite3_bind_int64(fst"
+    "put skips the folder existence check [F1]@@int exists = has_row(sts[S_FOLDER], &dberr);@@int exists = 1; has_row(sts[S_FOLDER], &dberr);"
+    "the folder fallback inserts with the folder id [F2]@@v[0] = fv[0]; v[1] = fv[1];@@v[1] = fv[1];"
+    "the folder fallback skips the occupied check [F3]@@v[4] = 1; v[5] = 1; v[6] = 0;@@v[4] = 1; v[5] = 1; v[6] = 0; infold = 1;"
+    "no rank bump in the folder [F4]@@if (samerank) {@@if (0 && samerank) {"
+    "a rank past the int limit clamps to it [F4]@@                        v[6] = fr;
+@@                        v[6] = MAX_COORD;
+"
+    "v2 accepts more than 15 fields [F5]@@else if (nf == 15 && strcmp@@else if (nf >= 15 && strcmp"
+    "save prints the folder id on stderr [N1]@@        if (v2) infolder++;
+@@        if (v2) { infolder++; fprintf(stderr, \"%lld\\n\", container); }
+"
     "title not hex-encoded [S3]@@if (hex_put(o, title, tlen) != 0) werr = 1;@@if (fwrite(title, 1, tlen, o) != tlen) werr = 1;"
     "put uses profileId 0 [P1]@@sqlite3_bind_int64(ins, 10, serial);@@sqlite3_bind_int64(ins, 10, 0 * serial);"
     "put without the occupancy check [P4]@@if (taken) { occ++; continue; }@@if (taken && 0) { occ++; continue; }"

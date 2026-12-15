@@ -157,7 +157,7 @@ menus_check() {
   [ "$n" = "Lock|Log off|" ] || { echo "  FAIL  C6 MENUS \"Profile\" does not start with Lock, Log off: <$n>" >&2; bad=1; }
   n=$(printf '%s\n' "$src" | grep -cF 'sessionButton("Lock", true, () -> doColdLock())')
   [ "$n" -eq 1 ] || { echo "  FAIL  C6 Lock is not the Session tab's filled button ($n)" >&2; bad=1; }
-  n=$(printf '%s\n' "$src" | grep -cF 'sessionButton("Log off", false, () -> doLogoff())')
+  n=$(printf '%s\n' "$src" | grep -cF 'sessionButton("Log off", false, () -> logoffTapped())')
   [ "$n" -ge 1 ] || { echo "  FAIL  C6 Log off is not the Session tab's outlined button ($n)" >&2; bad=1; }
   [ "$bad" -eq 0 ]
 }

@@ -1,0 +1,22 @@
+    private void handSmsRoleOffChooser(int uid) {
+        try {
+            final android.os.UserHandle uh = android.os.UserHandle.of(uid);
+            java.util.List<String> holders = null;
+            try {
+                holders = getSystemService(android.app.role.RoleManager.class)
+                        .getRoleHoldersAsUser(android.app.role.RoleManager.ROLE_SMS, uh);
+            } catch (Throwable ignore) { /* unreadable: null, and gateHandOff leaves the role alone */ }
+            String r = "skip";
+            android.content.Context uc = null;
+            if (SmsRoleRoam.gateHandOff(holders, getPackageName())) {
+                uc = createContextAsUser(uh, 0);
+                r = SmsRoleRoam.ensureHolder(uc, uh, SmsRoleRoam.MESSAGING, true, getPackageName(), getMainExecutor(), getPackageName());
+            }
+            android.util.Log.i("NowhereChooser", "NWP-20261230-07 gate sms hand-off: " + r + " holder="
+                    + SignInTrace.holderClass(holders, getPackageName(), SmsRoleRoam.MESSAGING));
+            if ("held".equals(r)) {
+                grantMessagingRestrictedRead(uc); // #150: as the cede does (idempotent)
+                if (SmsRoleRoam.roleHeldBy(holders, getPackageName())) Thread.sleep(SmsRoleRoam.GATE_HANDOFF_SETTLE_MS);
+            }
+        } catch (Throwable t) { android.util.Log.w("NowhereChooser", "NWP-20261230-07 handSmsRoleOffChooser", t); }
+    }

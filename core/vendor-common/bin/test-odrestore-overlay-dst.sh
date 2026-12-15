@@ -67,7 +67,8 @@ suite() {  # suite <roamd.sh> [quiet] -> 0 all ok, 1 a case failed, 2 the harnes
   has() { grep -qxF -- "$2" "$1"; }                       # has <file> <whole line>
   hasnt() { ! grep -qF -- "$2" "$1" 2>/dev/null; }        # hasnt <file> <substring>
   # no file name inside the app, and no path inside it, in <file>
-  nonames() { ! grep -qE 'served\.bin|real\.bin|pass\.bin|bundle|catalog|other\.dat|p\.xml|secret|/files/' "$1"; }
+  # NWP-20261230-11: the odrestore evidence line says "carried Keystore bundle", a fixed text and no file name: skip it
+  nonames() { local t; t=$(grep -vF '(NWP-20261230-11)' "$1"); ! grep -qE 'served\.bin|real\.bin|pass\.bin|bundle|catalog|other\.dat|p\.xml|secret|/files/' <<<"$t"; }
   absent() { [ ! -e "$1" ]; }
 
   ODH=$(grep -m1 -E '^ODHOLD=' "$f")
@@ -150,6 +151,7 @@ cutoff_prog() { :; }
 od_watched() { shift; "$@" 2>&1; }
 grant_perms_for() { :; }
 keystore_register() { :; }
+ks_restage() { :; }   # NWP-20261215-05
 reown_ext_appdata() { :; }
 od_extdata_watched() { reown_ext_appdata "$1"; restorecon -R -D "$ROOT/data/media/$uid/Android/data/$1" 2>>"$LOG"; }   # NWP-20261208-13: the no-count-file pair
 wait_acct_authenticator() { :; }
@@ -158,8 +160,10 @@ sync_apply() { :; }
 vpn_preconsent_off() { :; }
 a11y_apply() { :; }
 autofill_apply() { :; }
+compstate_apply() { :; }   # NWP-20261230-06
 shortcut_late() { :; }   # NWP-20261217-10
 od_hold_land_first() { return 0; }   # NWP-20261218-02
+od_gap_note() { echo 'live=no keys=none'; }   # NWP-20261230-11: the odrestore evidence line's helper
 # _ref <path>: 0 when the kernel would refuse a write at <path> -- a listed overlay target or under one (the trailing
 # slash: files/ContentDownload2 is not under files/Content), or a path the case lists as refused.
 _ref() {

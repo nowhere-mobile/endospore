@@ -13,9 +13,15 @@
 # status, in order; (S3) no entries reads every absent meaning; (S4) push 0x04 changes nothing; (S5) unknown IDs are
 # ignored and counted, a wrong LEN or value reads absent; (S6) duplicates, descending IDs and overruns reject; (S7) SEQ
 # against the stored SEQ; (S8) another unit, another key; (S9) fromPdb and mayReplace; (S10) ENTLEN 264 and 265;
-# (D1) verify never throws on 2000 random inputs.
+# (D1) verify never throws on 2000 random inputs. NWP-20261230-19 adds the store writer pdbWith (section 3.3, answers 2
+# and 13): (S11) a SEQ 5 object is written into section 0x0006 byte for byte, 0x0001 and 0x0004 kept byte for byte;
+# (S12) SEQ 5 and SEQ 4 over the stored SEQ 5 are refused, SEQ 6 replaces it whole (no merge); (S13) no 0x0001, no
+# room, an EMPTY or random container, a duplicate type, another key, another unit and a null object each give null,
+# never a throw; (S14) a stored object that no longer verifies is replaced, and ENTLEN 264 fits beside a 512-byte
+# 0x0001. S-M1..S-M4 must each be convicted by the FAIL lines they name.
 #
-# What this does NOT prove: that anything fetches, stores or applies a setting. Nothing calls FleetSettings yet.
+# What this does NOT prove: that anything fetches, stores on the device or applies a setting. Nothing calls
+# FleetSettings yet.
 #
 # ⚠ IT FAILS WHEN THERE IS NO JAVAC OR NO PYTHON3, IT NEVER SKIPS (exit 2), like the other javac suites.
 #
@@ -98,8 +104,9 @@ echo "test-fleet-settings-java: cases and oracle pass"
 [ "$MUTATE" -eq 1 ] || exit 0
 
 fails=0
-mutant() { # mutant <name> <exact anchor> <replacement> [want: convicted|survives]
-  local name=$1 anchor=$2 rep=$3 want=${4:-convicted} d mfs rc=0
+mutant() { # mutant <name> <exact anchor> <replacement> [want: convicted|survives] [FAIL line the mutant must print]...
+  local name=$1 anchor=$2 rep=$3 want=${4:-convicted} d mfs rc=0 out must missing=""
+  shift 3; [ "$#" -gt 0 ] && shift
   d=$(mktemp -d -p "$W") || { fails=$((fails + 1)); return; }
   mfs="$d/FleetSettings.java"
   cp "$FS" "$mfs"
@@ -117,7 +124,13 @@ PY
   if cmp -s "$mfs" "$FS"; then
     echo "  $name: ⚠ NOT APPLIED"; fails=$((fails + 1)); rm -rf "$d"; return
   fi
-  cases "$mfs" quiet; rc=$?
+  out=$(cases "$mfs"); rc=$?
+  for must in "$@"; do
+    case "$out" in *"FAIL $must"*) ;; *) missing="$missing [$must]" ;; esac
+  done
+  if [ -n "$missing" ] && [ "$rc" -eq 1 ]; then
+    echo "  $name: ⚠ convicted, but not by:$missing"; fails=$((fails + 1)); rm -rf "$d"; return
+  fi
   if [ "$want" = survives ]; then
     if [ "$rc" -eq 0 ]; then echo "  $name: survives (control)"
     else echo "  $name: ⚠ the control FAILED the suite (rc $rc)"; fails=$((fails + 1)); fi
@@ -142,6 +155,18 @@ mutant "M11 the gate look absent read as FALSE (S3)" 'Boolean gateLook = tri(val
 mutant "M12 the call relay absent read as allowed (S3)" 'boolean callRelay = vals[CALL_RELAY] == 1;' 'boolean callRelay = vals[CALL_RELAY] != 0;'
 mutant "M13 MAX_ENTLEN 265 (S10)" 'static final int MAX_ENTLEN = 264;' 'static final int MAX_ENTLEN = 265;'
 mutant "M14 a CFLAGS bit accepted (S2)" 'if (obj[5] != 0) return fail(Status.BAD_FLAGS);' 'if ((obj[5] & 0xFE) != 0) return fail(Status.BAD_FLAGS);'
+mutant "S-M1 the 0x0001 presence check removed (S13)" \
+  'if (decoded.section(PdbContainer.STYPE_FLEET_ER) == null) return null;' '' convicted \
+  'S13 a container with 0x0004 and no 0x0001 -> no write' 'S13 an EMPTY (all-zero) container -> no write'
+mutant "S-M2 the stored SEQ passed as 0 always (S12)" \
+  'stored.ok() ? stored.seq() : 0L' '0L' convicted 'S12 SEQ 5 over the stored SEQ 5 -> no write'
+mutant "S-M3 replace's IllegalArgumentException rethrown (S13)" \
+  'catch (IllegalArgumentException | IllegalStateException e) {' 'catch (IllegalStateException e) {' convicted \
+  'S13 threw IllegalArgumentException'
+mutant "S-M4 the enrolment-record check looks for 0x0004 (S13, S14)" \
+  'decoded.section(PdbContainer.STYPE_FLEET_ER)' 'decoded.section(PdbContainer.STYPE_OWNER_SLOT)' convicted \
+  'S13 a container with 0x0004 and no 0x0001 -> no write' \
+  'S14 an ENTLEN 264 object fits beside a 512-byte 0x0001 with no 0x0004'
 mutant "C0 a comment edit (control)" '// bytes 28..31, RSVD, are signed but not read.' '// bytes 28..31, RSVD, are signed but not read (control edit).' survives
 
 if [ "$fails" -ne 0 ]; then echo "test-fleet-settings-java: FAIL -- $fails mutant(s) not convicted"; exit 1; fi

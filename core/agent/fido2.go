@@ -353,6 +353,9 @@ func readFido2SlotsStash(dest string) string {
 // built for, in every one of its three entry points: USB enrol, NFC enrol and remove.
 // stashDir (NWP-20261017-03): the live session's state dir. When given, the cold-resume slot spec there is
 // rewritten from the vault this call committed (syncFido2SlotsStash), so it cannot lag the enrolled set.
+// Portable keys (NWP-20261229-12, docs/portable-keys.md §7.1, answer 16 (a)(i)): when the head holds a key-root this
+// session can open with no assertion -- the DK-only envelope, or a record the session's cached hmac opens -- the
+// edit also adds the new key's envelope record (portEnrolRecordAdd). No key-root: the slot lands with no record.
 func enrollFido2(base, name, pass, credIDb64, saltb64, hmacHex string, uv bool, transport string, se []byte, stashDir ...string) error {
 	h, err := hex.DecodeString(strings.TrimSpace(hmacHex))
 	if err != nil || len(h) != fido2HMACLen {
@@ -410,6 +413,9 @@ func enrollFido2(base, name, pass, credIDb64, saltb64, hmacHex string, uv bool, 
 			}
 			cur.Slots = kept
 		}
+		// The new key's record, on this same head. The key-root opens from the DK or the session's cached hmac,
+		// never by asserting: the single USB-C port holds the NEW key now.
+		portEnrolRecordAdd(cur, dk, [][]byte{fido2HMAC()}, slot, h)
 		return true, nil
 	})
 }
@@ -524,7 +530,8 @@ func removeFido2KeyTapped(base, name, pass, credIDb64 string, tap []byte, se []b
 	if fido2DKWith(&only, passKEK, tap) == nil {
 		return false, errKeyTapWrong
 	}
-	return removeFido2KeyOpen(base, name, pass, credIDb64, func(v *vault) []byte { return fido2DKWith(v, passKEK, tap) }, stashDir...)
+	// The tap alone may open the key-root for the removed key's record: never the cached hmac (NWP-20261229-12).
+	return removeFido2KeyOpen(base, name, pass, credIDb64, func(v *vault) []byte { return fido2DKWith(v, passKEK, tap) }, [][]byte{tap}, stashDir...)
 }
 
 // removeFido2Key (DIA-20260704-35) removes ONE enrolled key by its credential id -- so losing a key means
@@ -544,12 +551,15 @@ func removeFido2KeyTapped(base, name, pass, credIDb64 string, tap []byte, se []b
 // to provide and the exact claim docs/threat-model.md makes for the edition.
 // stashDir: as enrollFido2 -- the cold-resume slot spec follows the committed set, and the last removal deletes it.
 func removeFido2Key(base, name, pass, credIDb64 string, se []byte, stashDir ...string) (stillEnrolled bool, err error) {
-	return removeFido2KeyOpen(base, name, pass, credIDb64, func(v *vault) []byte { return openVaultDKSE(v, name, pass, se) }, stashDir...)
+	return removeFido2KeyOpen(base, name, pass, credIDb64, func(v *vault) []byte { return openVaultDKSE(v, name, pass, se) }, [][]byte{fido2HMAC()}, stashDir...)
 }
 
 // removeFido2KeyOpen is removeFido2Key's body with the DK open passed in (NWP-20261127-02): removeFido2Key opens
 // through the full ladder, removeFido2KeyTapped through the tap alone.
-func removeFido2KeyOpen(base, name, pass, credIDb64 string, open func(v *vault) []byte, stashDir ...string) (stillEnrolled bool, err error) {
+// hs (NWP-20261229-12) are the hmacs that may open the key-root, with no assertion, to remove each removed key's
+// envelope record (portEnrolRecordsRemove): the tap for removeFido2KeyTapped, the cached hmac for removeFido2Key.
+// No key-root: the record stays, listed for removal (docs/portable-keys.md §7.1, answer 16 (i)).
+func removeFido2KeyOpen(base, name, pass, credIDb64 string, open func(v *vault) []byte, hs [][]byte, stashDir ...string) (stillEnrolled bool, err error) {
 	hd, v, isV := readVaultHead(base, name, pass) // to open the DK: the edit itself re-reads inside the bracket
 	if hd.val == "" {
 		return false, errors.New("wrong passphrase / no profile")
@@ -582,9 +592,11 @@ func removeFido2KeyOpen(base, name, pass, credIDb64 string, open func(v *vault) 
 	err = publishKeyslotVault(base, "security-key removal", name, pass, dk, v.Sig != "", firstDir(stashDir), func(cur *vault) (bool, error) {
 		kept := make([]keyslot, 0, len(cur.Slots)+1)
 		removed := 0
+		var gone []string
 		for _, s := range cur.Slots {
 			if s.Kind == "fido2" && (credIDb64 == "" || s.CredID == credIDb64) {
 				removed++
+				gone = append(gone, s.CredID)
 				continue // drop this key
 			}
 			kept = append(kept, s)
@@ -610,6 +622,7 @@ func removeFido2KeyOpen(base, name, pass, credIDb64 string, open func(v *vault) 
 			kept = append(kept, keyslot{Kind: "pass", Wrapped: wrap(deriveKey(name, pass), dk)})
 		}
 		cur.Slots = kept
+		portEnrolRecordsRemove(cur, dk, hs, gone) // the removed keys' envelope records, on this same head
 		return true, nil
 	})
 	if err != nil {

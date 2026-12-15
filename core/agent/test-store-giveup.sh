@@ -4,6 +4,10 @@
 # --mutate re-runs the focused tests against pristine copies of main.go, store_giveup.go and nowhere_roamd.sh with each
 # rule broken in turn, restoring them on exit. Each mutant must be CONVICTED by a real `--- FAIL`; one that fails to
 # apply, or fails to compile, counts as a failure.
+# NWP-20261229-10: armed, a fast failure is retried past the fifth attempt until the store is silent 15 s or 15 s have
+# passed since the call's first attempt, its backoff capped at 1.6 s (retryBackoff); unarmed it keeps five attempts.
+# The per-call bound is asked after a failed attempt and again before each extended attempt, after its backoff.
+# Mutants F1-F6 break each of those rules.
 set -uo pipefail
 cd "$(dirname "$0")"
 . ./suite-report.sh
@@ -52,4 +56,10 @@ mut "B5 the pre-attempt check removed" main.go '\t\tif storeGivenUp\(\) \{\n\t\t
 mut "B6 errStorePermanent counted as a failure" store_giveup.go 'if err == nil \|\| errors\.Is\(err, errStorePermanent\) \{\n\t\tstoreGiveUp' 'if err == nil || errors.Is(err, nil) {\n\t\tstoreGiveUp'
 mut "B8 a late failure backdates the outage past a response" store_giveup.go 'laterOf\(started, storeGiveUp\.answeredAt\)' 'started'
 mut "B7 the roamd export unguarded" "$ROAMD" '\[ "\$op" = "in" \] && export NOWHERE_STORE_GIVEUP=1' 'export NOWHERE_STORE_GIVEUP=1'
+mut "F1 the armed extension removed" main.go 'if i >= attempts-1 && !storeGiveUpArmed\(\) \{' 'if i >= attempts-1 {'
+mut "F2 the extension ignores armed" main.go 'if i >= attempts-1 && !storeGiveUpArmed\(\) \{' 'if false {'
+mut "F3 the per-call bound removed" main.go 'if storeGiveUpNow\(\)\.Sub\(first\) < storeGiveUpWindow \{' 'if !first.IsZero() || first.IsZero() {'
+mut "F4 the backoff cap removed" main.go '\tif i > storeRetryAttempts-2 \{\n\t\ti = storeRetryAttempts - 2\n\t\}\n' ''
+mut "F5 errStorePermanent extended" main.go 'if err == nil \|\| errors\.Is\(err, errStorePermanent\) \{\n\t\t\tif err == nil && i >= attempts \{' 'if err == nil {\n\t\t\tif err == nil && i >= attempts {'
+mut "F6 the per-call bound not asked after the backoff" main.go '\t\tif i >= attempts && perCallSpent\(i\) \{\n\t\t\treturn err[^\n]*\n\t\t\}\n' ''
 [ "$fails" -eq 0 ] && echo "== all mutations convicted" || { echo "== $fails mutation(s) not convicted"; exit 1; }

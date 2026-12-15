@@ -17,6 +17,10 @@
 #      once, so a tap's start, progress and refusal are drawn under the button, not below the tab bar;
 #   S8 (NWP-20261225-19) doBackup brings that line into view once, from a layout callback, after its "Backing up…"
 #      line and before its Thread starts, so progress and the verdict never scroll the screen again.
+#   C2 (NWP-20261214-08) DataTab.remainder splits the plan's remainder into earlier versions (automatic and Back up
+#      now) and other data, and versionsLine says what the Back up now saves hold;
+#   S9 (NWP-20261214-08) renderStorageList (What's using space) draws the earlier versions row before the other
+#      row through DataTab.remainder, and parseStorageBreakdown reads snap_auto, snap_manual and snap_measured.
 #
 # ⚠ IT FAILS WHEN THERE IS NO JAVAC, IT NEVER SKIPS. javac comes from PATH, else from the build host's JDK below.
 #
@@ -115,4 +119,16 @@ mut "M11 the tap's scroll is removed" screen 's/\n *st\.requestRectangleOnScreen
 mut "M12 the scroll runs inside the poll loop" screen \
   'my $b; s/(\n +final View bar = dataBar;.*?\n +st\.requestLayout\(\);[^\n]*)//s and $b = $1; s/(\n +misses = 0;)/$1$b/' S8 \
   || fails=$((fails+1))
-[ "$fails" -eq 0 ] && echo "== all 12 mutations convicted" || { echo "== $fails mutation(s) not convicted"; exit 1; }
+mut "M13 other keeps the whole remainder" tab \
+  's/return new long\[\] \{ versions, manual, Math\.max\(0, storeOther - versions\) \};/return new long[] { versions, manual, storeOther };/' C2 \
+  || fails=$((fails+1))
+mut "M14 versions leaves out the Back up now saves" tab \
+  's/long versions = Math\.max\(0, snapAuto\) \+ manual;/long versions = Math.max(0, snapAuto);/' C2 || fails=$((fails+1))
+mut "M15 not measured reads as zero versions" tab \
+  's/if \(!snapMeasured\) return new long\[\] \{ -1, -1, storeOther \};/if (!snapMeasured) return new long[] { 0, 0, storeOther };/' C2 \
+  || fails=$((fails+1))
+mut "M16 the other row drawn before the versions row" screen \
+  's/(\n +final long\[\] rem = DataTab\.remainder\([^\n]*)(\n +if \(rem\[0\] > 0\) \{.*?\n        \})(\n +if \(si\.storeMeasured && rem\[2\] > 0\) \{.*?\n        \})/$1$3$2/s' S9 \
+  || fails=$((fails+1))
+mut "M17 snap_measured is not read" screen 's/\n *si\.snapMeasured  = o\.optBoolean\("snap_measured", false\);//' S9 || fails=$((fails+1))
+[ "$fails" -eq 0 ] && echo "== all 17 mutations convicted" || { echo "== $fails mutation(s) not convicted"; exit 1; }

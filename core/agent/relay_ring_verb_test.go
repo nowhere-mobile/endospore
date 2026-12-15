@@ -394,7 +394,10 @@ func TestRelayRingVerbTwoOwners(t *testing.T) {
 		if len(bodies) != 1 {
 			t.Fatalf("TwoOwners: %d bodies pushed to %s, want 1", len(bodies), path)
 		}
-		if len(bodies[0]) != relayRingSealedSize || len(bodies[0]) != 572 {
+		if relayRingSealedSize != 572 {
+			t.Errorf("TwoOwners: relayRingSealedSize is %d, want 572", relayRingSealedSize)
+		}
+		if len(bodies[0]) != 572 {
 			t.Errorf("TwoOwners: the body to %s is %d bytes, want 572", path, len(bodies[0]))
 		}
 		for p2, o2 := range owners {

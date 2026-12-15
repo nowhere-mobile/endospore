@@ -5,8 +5,9 @@ import java.nio.file.Files;
 import java.nio.file.Paths;
 import java.util.regex.Pattern;
 
-// NWP-20261213-05: the cases for Profile's Data screen -- DataTab's bar arithmetic and reply reader (C1), and, read as
-// data with comments stripped, the wiring in ProfileActivity (S1-S8). args: ProfileActivity.java, DataTab.java.
+// NWP-20261213-05: the cases for Profile's Data screen -- DataTab's bar arithmetic and reply reader (C1), the remainder split
+// (C2, NWP-20261214-08), and, read as data with comments stripped, the wiring in ProfileActivity (S1-S9).
+// args: ProfileActivity.java, DataTab.java.
 // A failed check prints "FAIL <case> <what>", so test-data-tab-java.sh --mutate can name the case that convicts.
 public final class DataTabCases {
     static int fails = 0, runs = 0;
@@ -94,6 +95,33 @@ public final class DataTabCases {
         check("C1 coveredFrom of a non-number is -1", DataTab.coveredFrom("OK covered=x") == -1,
                 DataTab.coveredFrom("OK covered=x"));
 
+        // C2 (NWP-20261214-08): the remainder split by the rollback history. Not measured -> {-1, -1, storeOther}; measured
+        // -> versions = auto + manual, other = storeOther - versions, neither below 0, negatives read as 0.
+        long[][] rem = {
+            // storeOther, auto, manual, measured(1/0), versions, manual, other
+            { 900, 0, 0, 0, -1, -1, 900 },
+            { 900, 300, 200, 1, 500, 200, 400 },
+            { 900, 600, 0, 1, 600, 0, 300 },
+            { 100, 600, 200, 1, 800, 200, 0 },
+            { 900, -5, -7, 1, 0, 0, 900 },
+            { 0, 0, 0, 1, 0, 0, 0 },
+        };
+        for (long[] c : rem) {
+            long[] got = DataTab.remainder(c[0], c[1], c[2], c[3] == 1);
+            String want = c[4] + "," + c[5] + "," + c[6];
+            String g = got[0] + "," + got[1] + "," + got[2];
+            check("C2 remainder(" + c[0] + ", " + c[1] + ", " + c[2] + ", " + (c[3] == 1) + ") is " + want, g.equals(want), g);
+        }
+        String vl = DataTab.versionsLine("2.1 GB", null);
+        check("C2 versionsLine without Back up now saves", vl.equals("2.1 GB of your plan · kept so you can go back to them with "
+                + "Restore a snapshot"), vl);
+        vl = DataTab.versionsLine("2.1 GB", "800 MB");
+        check("C2 versionsLine names what Back up now saves hold", vl.equals("2.1 GB of your plan · kept so you can go back to "
+                + "them with Restore a snapshot; 800 MB of it is held by your Back up now saves until newer ones replace them"), vl);
+        check("C2 the remainder's titles", DataTab.REMAINDER_TITLE.equals("Recent backups and shared data")
+                && DataTab.VERSIONS_TITLE.equals("Earlier versions") && DataTab.OTHER_TITLE.equals("Shared and other data"),
+                DataTab.REMAINDER_TITLE + " / " + DataTab.VERSIONS_TITLE + " / " + DataTab.OTHER_TITLE);
+
         String pa = strip(read(a[0])), dt = strip(read(a[1]));
         String data = body(pa, "private void showData() {");
         String storage = body(pa, "private void buildStorageCard(final LinearLayout ll) {");
@@ -173,6 +201,26 @@ public final class DataTabCases {
             check("S6 " + p[0] + " exists and holds no 0x colour literal or parseColor", !p[1].isEmpty()
                     && !HEX.matcher(p[1]).find() && !p[1].contains("parseColor"), p[1].isEmpty() ? "absent" : "a colour literal");
         }
+
+        // S9 (NWP-20261214-08): renderStorageList (the What's using space list) splits the remainder through DataTab.remainder once, draws the
+        // earlier versions row (rem[0] > 0) before the other row, gates the other row on storeMeasured as before, and
+        // parseStorageBreakdown reads the three snap_ fields.
+        String sb = body(pa, "private void renderStorageList(final LinearLayout list, final StorageInfo si,");
+        String parse = body(pa, "private StorageInfo parseStorageBreakdown(String json) {");
+        int rcall = sb.indexOf("DataTab.remainder(si.storeOther, si.snapAuto, si.snapManual, si.snapMeasured)");
+        int vrow = sb.indexOf("if (rem[0] > 0) {");
+        int vtitle = sb.indexOf("DataTab.VERSIONS_TITLE");
+        int orow = sb.indexOf("if (si.storeMeasured && rem[2] > 0) {");
+        int otitle = sb.indexOf("rem[0] < 0 ? DataTab.REMAINDER_TITLE : DataTab.OTHER_TITLE");
+        check("S9 renderStorageList: remainder once, the versions row, then the other row",
+                count(sb, "DataTab.remainder(") == 1 && rcall >= 0 && rcall < vrow && vrow < vtitle && vtitle < orow && orow < otitle,
+                "remainder@" + rcall + " versions@" + vrow + "/" + vtitle + " other@" + orow + "/" + otitle);
+        check("S9 the old remainder row is gone", !sb.contains("\"Recent backups and shared data\""), "the literal title is back");
+        check("S9 parseStorageBreakdown reads snap_auto, snap_manual and snap_measured",
+                parse.contains("si.snapAuto      = o.optLong(\"snap_auto\", 0);")
+                && parse.contains("si.snapManual    = o.optLong(\"snap_manual\", 0);")
+                && parse.contains("si.snapMeasured  = o.optBoolean(\"snap_measured\", false);"),
+                parse.isEmpty() ? "no parseStorageBreakdown" : "a snap_ field is not read");
 
         System.out.println(runs + " cases, " + fails + " failed");
         if (fails != 0) System.exit(1);

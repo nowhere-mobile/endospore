@@ -9,8 +9,11 @@
 # up the provider observers must stop for a notice whose read never reaches the provider. A tap must open the thread in
 # the profile's SMS app, never the chooser, never an "Open with" chooser. The SMS app the profile chose is used at every
 # sign-in (Chester, 2026-10-11), is captured only after this session applied it, and the gate's repair must never
-# replace it. The chooser's default-SMS-app components are disabled in a roamed user, all of them. Each of these is one
-# line a later edit can change without breaking a build.
+# replace it. The chooser's default-SMS-app components are disabled in a roamed user, all of them. Before the switch the
+# gate hands an empty or chooser-held SMS role to Messaging (NWP-20261230-07: a takeover, never from an app, then a 1 s
+# settle only when the chooser held it), once, before any start into the session user, so the session's apply no longer
+# revokes the chooser's SMS permissions while its CredentialService starts are pending (the GH_* cases). Each of these
+# is one line a later edit can change without breaking a build.
 #
 # It needs a JDK, and it FAILS when there is none: a Java suite that skips without one would read green on a runner that
 # never ran it. javac/java come from PATH, then the build VM's prebuilt JDK 21. --mutate re-runs it against
@@ -35,6 +38,10 @@ else
 fi
 "$JAVAC" -version 2>&1 | sed 's/^/using /' # proves which compiler ran
 export JAVAC JAVA
+# One temp root for everything this suite and its runs make; run.sh's own dirs land in it through TMPDIR.
+W=$(mktemp -d) || exit 2
+trap 'rm -rf "$W"' EXIT
+export TMPDIR="$W"
 
 PASS=0; FAIL=0
 ok(){ PASS=$((PASS+1)); printf '  ok    %s\n' "$1"; }
@@ -48,9 +55,8 @@ if [ "$rc" = 0 ]; then ok "every case and pin passes"; else no "the suite did no
 if [ "$MUTATE" = yes ] && [ "$rc" = 0 ]; then
   echo
   echo "== mutations (each MUST be convicted by a case or a pin) =="
-  M=$(mktemp -d)
-  trap 'rm -rf "$M"' EXIT
-  mutate(){ # mutate <label> <file under the chooser dir> <sed script>
+  M=$(mktemp -d -p "$W")
+  mutate(){ # mutate <label> <file under the chooser dir> <sed script> [<text a FAIL line must hold>]
     rm -rf "$M/c"; mkdir -p "$M/c/src/com/nowhere/chooser"
     cp "$CH"/src/com/nowhere/chooser/*.java "$M/c/src/com/nowhere/chooser/"
     cp "$CH/AndroidManifest.xml" "$M/c/"
@@ -58,7 +64,14 @@ if [ "$MUTATE" = yes ] && [ "$rc" = 0 ]; then
     local f="$M/c/$2"
     if ! sed -i "$3" "$f" 2>"$M/err"; then no "MUTATION BROKEN (sed): $1"; return; fi
     if cmp -s "$f" "$CH/$2"; then no "MUTATION INERT: $1"; return; fi
-    bash "$RUN" "$M/c" >/dev/null 2>&1; local r=$?
+    local out r
+    out=$(bash "$RUN" "$M/c" 2>&1); r=$?
+    if [ "$r" = 1 ] && [ -n "${4:-}" ]; then
+      case "$out" in
+        *"FAIL $4"*) ;;
+        *) no "NOT CONVICTED BY ITS CASE: $1 -- no FAIL line starts with '$4'"; return ;;
+      esac
+    fi
     case "$r" in
       1) ok "convicted: $1" ;;
       0) no "NOT CONVICTED: $1 -- suite passes on broken code" ;;
@@ -188,6 +201,14 @@ if [ "$MUTATE" = yes ] && [ "$rc" = 0 ]; then
   mutate "M10 the grant's user-0 guard removed (pin: TelIngest.ensureContactsRead)" $T '/private static void ensureContactsRead(/,/^    }$/{/android.os.UserHandle.myUserId() == 0/d}'
   mutate "M11 the envelope not white (case: drawable: ic_notif_message path 0)" res/drawable/ic_notif_message.xml 's/#FFFFFFFF/#FF000000/'
   mutate "M11b the envelope's second path not white (case: drawable: ic_notif_message path 1)" res/drawable/ic_notif_message.xml '/fillColor="#FFFFFFFF"/{N;/M4,6 L12/s/#FFFFFFFF/#FF000000/}'
+  # the gate's SMS-role hand-off (NWP-20261230-07)
+  mutate "GH1 the gate hands off an unreadable role (case: GH_NULL)" $RR '/^    static boolean gateHandOff(/,/^    }$/s/^        if (holders == null) return false;$/        if (holders == null) return true;/' GH_NULL
+  mutate "GH2 the gate takes the role from another app (case: GH_APP)" $RR '/^    static boolean gateHandOff(/,/^    }$/s/^        return holders.isEmpty() || roleHeldBy(holders, self);$/        return true;/' GH_APP
+  mutate "GH3 the hand-off is not a takeover, standIn null (case: GH_METHOD; pin: handSmsRoleOffChooser)" $C 's/SmsRoleRoam.MESSAGING, true, getPackageName(), getMainExecutor(), getPackageName());/SmsRoleRoam.MESSAGING, true, getPackageName(), getMainExecutor(), null);/' GH_METHOD
+  mutate "GH4 the hand-off called after the cede (case: GH_ORDER)" $C '/^                handSmsRoleOffChooser(uid); \/\/ NWP-20261230-07/d; s/^                cedeSmsToMessagingInRoamedUser(fuid);$/&\n                handSmsRoleOffChooser(uid);/' GH_ORDER
+  mutate "GH5 the settle removed (case: GH_METHOD; pin: handSmsRoleOffChooser)" $C 's/^                if (SmsRoleRoam.roleHeldBy(holders, getPackageName())) Thread.sleep(SmsRoleRoam.GATE_HANDOFF_SETTLE_MS);$//' GH_METHOD
+  mutate "GH6 the settle on every hand-off, roleHeldBy dropped (case: GH_METHOD; pin: handSmsRoleOffChooser)" $C 's/^                if (SmsRoleRoam.roleHeldBy(holders, getPackageName())) Thread.sleep(SmsRoleRoam.GATE_HANDOFF_SETTLE_MS);$/                Thread.sleep(SmsRoleRoam.GATE_HANDOFF_SETTLE_MS);/' GH_METHOD
+  mutate "GH7 the hand-off call deleted (case: GH_ORDER)" $C '/^                handSmsRoleOffChooser(uid); \/\/ NWP-20261230-07/d' GH_ORDER
 fi
 
 echo

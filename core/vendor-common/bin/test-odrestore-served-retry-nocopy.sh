@@ -182,6 +182,7 @@ pidof() { :; }
 pkg_live_pids() { :; }
 grant_perms_for() { :; }
 keystore_register() { :; }
+ks_restage() { :; }   # NWP-20261215-05
 reown_ext_appdata() { :; }
 wait_acct_authenticator() { :; }
 acct_reload() { :; }
@@ -189,8 +190,10 @@ sync_apply() { :; }
 vpn_preconsent_off() { :; }
 a11y_apply() { :; }
 autofill_apply() { :; }
+compstate_apply() { :; }   # NWP-20261230-06
 shortcut_late() { :; }   # NWP-20261217-10
 od_hold_land_first() { return 0; }   # NWP-20261218-02
+od_gap_note() { echo 'live=no keys=none'; }   # NWP-20261230-11: the odrestore evidence line's helper
 reown_restored() { echo "reown $1" >> "$T"; }
 od_relabel() { echo "relabel $2" >> "$T"; }
 od_label_watched() { echo "label $2" >> "$T"; }

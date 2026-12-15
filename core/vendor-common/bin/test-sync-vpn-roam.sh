@@ -801,7 +801,7 @@ echo REACHED" > "$T/out" 2>/dev/null
   # G1: the grant arm's acct-deferred mark (the authenticator held on-demand), then the tap's odrestore
   tgrant() {
     trun "ACCT_AUTH_PKG=com.google.android.gms; PLAY_STORE_PKG=com.android.vending
-nav_apply(){ :; }; aod_apply(){ :; }; home_pin(){ :; }; a11y_apply(){ :; }; autofill_apply(){ :; }; shortcut_apply(){ :; }; keystore_register_all(){ :; }; ks_in_dir(){ return 1; }
+nav_apply(){ :; }; aod_apply(){ :; }; home_pin(){ :; }; a11y_apply(){ :; }; compstate_apply(){ :; }; autofill_apply(){ :; }; shortcut_apply(){ :; }; keystore_register_all(){ :; }; ks_in_dir(){ return 1; }
 grant_perms_for(){ :; }; _ms(){ echo 0; }; _tlog(){ :; }; _pc(){ _PC=\"\"; }
 acct_reload(){ echo acct_reload >> \"\$T/trace\"; }; sync_apply(){ echo sync_apply >> \"\$T/trace\"; }
 $(printf '%s\n' "$GRANT" | sed "s#/data/#$T/data/#g")"
@@ -934,7 +934,7 @@ echo REACHED" > "$T/out" 2>/dev/null
   }
   # The grant's stubs. pm lists the Play Store for the user, so the grant's force-stop runs; am (STUBS) traces.
   GSTUB='ACCT_AUTH_PKG=com.google.android.gms; PLAY_STORE_PKG=com.android.vending
-nav_apply(){ :; }; aod_apply(){ :; }; home_pin(){ :; }; a11y_apply(){ :; }; autofill_apply(){ :; }; shortcut_apply(){ :; }; keystore_register_all(){ :; }; ks_in_dir(){ return 1; }
+nav_apply(){ :; }; aod_apply(){ :; }; home_pin(){ :; }; a11y_apply(){ :; }; compstate_apply(){ :; }; autofill_apply(){ :; }; shortcut_apply(){ :; }; keystore_register_all(){ :; }; ks_in_dir(){ return 1; }
 grant_perms_for(){ :; }; _ms(){ echo 0; }; _tlog(){ :; }; _pc(){ _PC=""; }
 pm(){ case "$*" in "list packages --user "*) echo package:com.android.vending ;; esac; return 0; }
 acct_reload(){ echo acct_reload >> "$T/trace"; }'

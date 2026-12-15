@@ -33,6 +33,10 @@ final class PrivateDnsDowngrade {
         boolean mark();
         /** Delete the marker; true when it is gone afterwards. */
         boolean unmark();
+        /** The current private_dns_specifier (the strict-mode host); null when unset. */
+        String specifier();
+        /** Write private_dns_specifier; true when the write landed. */
+        boolean setSpecifier(String host);
     }
 
     /** Where the prompt shows; PrivateDnsWatch puts it on the resumed gate or in the roamed user in front. */
@@ -54,6 +58,12 @@ final class PrivateDnsDowngrade {
 
     static final String MODE_STRICT = "hostname";
     static final String MODE_OFF = "off";
+
+    // NWP-20261214-06 (docs/product-decisions.md 2026-12-14, "private DNS moves from Mullvad to Quad9, with DNS4EU as
+    // the backup"): the strict-mode host Nowhere sets, and the hosts it once set that are gone. Mullvad retired its
+    // public encrypted DNS, and provisioning wrote its host once per fresh /data, so every fielded phone still held it.
+    static final String HOST_PRIMARY = "dns.quad9.net";
+    static final java.util.List<String> HOSTS_RETIRED = java.util.Collections.singletonList("dns.mullvad.net");
 
     // The decided words, verbatim from h49 #2 (the suite compares them with the doc).
     static final String TITLE = "This network blocks encrypted DNS";
@@ -104,6 +114,17 @@ final class PrivateDnsDowngrade {
         if (!MODE_STRICT.equals(io.mode())) return false;
         if (!io.mark()) return false;
         return io.setMode(MODE_OFF);
+    }
+
+    /**
+     * At every start: a phone still holding a host Nowhere once set and that is gone is moved to the primary. Any other
+     * host is an owner's own choice and is left alone; the mode is never touched (a downgraded phone stays downgraded,
+     * and its restore later brings strict mode back on the new host). True when it moved.
+     */
+    static boolean moveRetiredHost(Io io) {
+        String h = io.specifier();
+        if (h == null || !HOSTS_RETIRED.contains(h)) return false;
+        return io.setSpecifier(HOST_PRIMARY);
     }
 
     /** At every start and network change: only with the marker, strict mode back on, THEN the marker removed. */

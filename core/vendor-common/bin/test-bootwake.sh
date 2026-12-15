@@ -23,10 +23,19 @@
 # NWP-20261210-16 (the R cases, R mutants): the log line also reads the stopped flags back after the pass, as counts.
 # NWP-20261220-03 (the P cases, P mutants): a package the query leaves out (a receiver declared exported=false) is
 # found in its own `dumpsys package` (stubbed: $ROOT/dump.<pkg>), from the -3 listing ($ROOT/third) or the srcunit.
+# NWP-20261230-16 (the L cases, L-M mutants): after the pass the log line also counts the candidates with a process
+# running for the user (a receiver that ran starts its app). The REAL pkg_live_pids is extracted, its /proc paths
+# re-rooted under the case root; `pidof` answers from $ROOT/pids.<pkg>, which the `am broadcast` stub fills from
+# $ROOT/spawn.<pkg> when that package is sent BOOT_COMPLETED (so a process exists only after its send).
 # NWP-20261211-11 (the V12 NOSRC and V13 NOSRC cases, NOSRC mutants): kind `vpnonly` (an app that RESTORE-ODDATA answered
 # `OK NOSRC` for) runs only the deferred always-on VPN apply and sends nothing. V12 NOSRC runs the REAL vpn_deferred_retry
 # chain (vpn_apply_choice, vpn_pick_consume, vpn_diag_note, extracted too) with the helper, `cmd` and `settings` stubbed
 # as test-vpn-apply-on-install.sh stubs them.
+# NWP-20261230-02 (the K cases, K-M mutants): with NOWHERE_CONVERGE measure or 1 the pass appends the packages it sent the
+# boot broadcasts to, one a line, to $STATE/restore-receipts/converge.woke (K1 all packages, K2 one package; K3 off
+# writes nothing). K4 runs the convsettle arm, extracted by anchor too, with the agent a recording script: off answers
+# OK OFF and runs nothing; on runs `converge-settle <name> <pass> <ce-dir> <de-dir>` bounded at 60 s and answers OK or
+# ERR-SETTLE by its exit code, in one log line that names no package and no profile.
 set -uo pipefail
 
 MUTATE=no; SUT=""
@@ -65,7 +74,11 @@ F=$(awk '/^CUTOFF_BUDGET=/{on=1} on{print} on&&/^cutoff_run\(\) \{/{last=1} last
 L=$(awk '/^bootwake_list\(\) \{/{on=1} on{print} on&&/^}$/{exit}' "$SUT")
 V=$(awk '/^bootwake_vpnapp\(\) \{/{on=1} on{print} on&&/^}$/{exit}' "$SUT")
 A=$(awk -v l="  bootwake)" '$0==l{on=1} on{print} on&&/^    ;;$/{exit}' "$SUT")
+CS=$(awk -v l="  convsettle)" '$0==l{on=1} on{print} on&&/^    ;;$/{exit}' "$SUT")   # NWP-20261230-02 (K4)
+case "$CS" in *'converge-settle'*) ;; *) echo "EXTRACTION FAILED: the convsettle arm in $SUT" >&2; exit 2 ;; esac
 ODH=$(grep -m1 -E '^ODHOLD=' "$SUT")
+# NWP-20261230-16: the real pkg_live_pids, its two /proc paths re-rooted under the case root.
+PLP=$(awk '/^pkg_live_pids\(\) \{/{on=1} on{print} on&&/^}$/{exit}' "$SUT" | sed 's#"/proc/#"$ROOT/proc/#g')
 # NWP-20261211-11: the real deferred-apply chain, for the V12 NOSRC case only.
 fn() { awk -v l="$1() {" '$0==l{on=1} on{print} on&&/^}$/{exit}' "$SUT"; }
 VC=$(fn vpn_apply_choice); VK=$(fn vpn_pick_consume); VR=$(fn vpn_deferred_retry); VDN=$(fn vpn_diag_note)
@@ -78,6 +91,9 @@ case "$A" in *'cutoff_run boot'*) ;; *) echo "EXTRACTION FAILED: the bootwake ar
 case "$L" in *'query-receivers'*) ;; *) echo "EXTRACTION FAILED: bootwake_list in $SUT" >&2; exit 2 ;; esac
 case "$V" in *'android.net.VpnService'*) ;; *) echo "EXTRACTION FAILED: bootwake_vpnapp in $SUT" >&2; exit 2 ;; esac
 [ -n "$ODH" ] || { echo "EXTRACTION FAILED: ODHOLD= not found in $SUT" >&2; exit 2; }
+case "$PLP" in *'pidof "$1"'*'"$ROOT/proc/$_p/status"'*) ;; *) echo "EXTRACTION FAILED: pkg_live_pids in $SUT" >&2; exit 2 ;; esac
+n=$(printf '%s\n' "$PLP" | sed 's#\$ROOT/proc/##g' | grep -c '/proc')
+[ "$n" = 0 ] || { echo "RE-ROOT INCOMPLETE: pkg_live_pids keeps $n /proc path(s)" >&2; exit 2; }
 # roamd's reap scrub (as test-stop-mediad-verify.sh reads it): B8 passes the bootwake line through it.
 SCRUB=$(grep -m1 '^LOG_SCRUB_SED=' "$SUT")
 [ -n "$SCRUB" ] || { echo "EXTRACTION FAILED: LOG_SCRUB_SED in $SUT" >&2; exit 2; }
@@ -111,6 +127,11 @@ n=$(nleft "$RA")
 #                                                         `dump <pkg>`. With $ROOT/dumpsleep it marks itself in
 #                                                         $ROOT/inflight for 0.3 s and records the count it saw in
 #                                                         $ROOT/maxin
+#   pidof <pkg>                                        -> the pids in $ROOT/pids.<pkg> on one line (nothing when
+#                                                         absent); records `<pkg> res=yes|no` in $ROOT/pidofs
+#   am broadcast ... -a BOOT_COMPLETED -p <pkg>        -> also starts each `<pid> <full uid>` line of $ROOT/spawn.<pkg>:
+#                                                         $ROOT/proc/<pid>/status (none when the uid is -), the pid
+#                                                         appended to $ROOT/pids.<pkg> (NWP-20261230-16)
 STUBS=$(cat <<'EOF'
 # NWP-20261130-04: test-vpn-apply-on-install.sh runs the real one in this arm. Here it records its place (V11).
 # NWP-20261211-06: it sets VPN_DR_WHY as the real one does; the VPN lines end with it (vp below).
@@ -140,6 +161,11 @@ dumpsys(){
   return 0
 }
 timeout(){ shift 3; echo "via-timeout $1 $2" >> "$ROOT/tcalls"; "$@"; }
+pidof(){
+  if [ -e "$RES" ]; then echo "$1 res=yes" >> "$ROOT/pidofs"; else echo "$1 res=no" >> "$ROOT/pidofs"; fi
+  [ -s "$ROOT/pids.$1" ] && tr '\n' ' ' < "$ROOT/pids.$1" && echo
+  return 0
+}
 pm(){
   case "$1" in
     list)
@@ -185,6 +211,8 @@ am(){
         shift
       done
       echo "broadcast $_st_p $_st_r $_st_a user=$_st_u stopped=$_st_i" >> "$ROOT/calls"
+      # NWP-20261230-02: the woke list must not exist yet at any send of a fresh session (K1).
+      [ -e "$STATE/restore-receipts/converge.woke" ] && echo "$_st_p" >> "$ROOT/wokeat"
       for _st_f in "$STATE"/.cutoff.10.bootwake*; do [ -e "$_st_f" ] && stat -c %a "$_st_f" >> "$ROOT/modes"; done
       # NWP-20261202-35: the token file's own mode at each send (none: it does not exist yet).
       if [ -e "$STATE/.cutoff.10.bootwake.out" ]; then stat -c %a "$STATE/.cutoff.10.bootwake.out" >> "$ROOT/omodes"
@@ -194,6 +222,13 @@ am(){
       if [ -e "$ROOT/silent" ]; then
         while IFS= read -r _st_l; do [ "$_st_l" = "$_st_p $_st_k" ] && _st_s=yes; done < "$ROOT/silent"
       fi
+      if [ "$_st_k" = BOOT ] && [ -e "$ROOT/spawn.$_st_p" ]; then
+        while read -r _st_pid _st_uid; do
+          mkdir -p "$ROOT/proc/$_st_pid"
+          [ "$_st_uid" = - ] || printf 'Name:\t%s\nUid:\t%s\t%s\t%s\t%s\n' "$_st_p" "$_st_uid" "$_st_uid" "$_st_uid" "$_st_uid" > "$ROOT/proc/$_st_pid/status"
+          echo "$_st_pid" >> "$ROOT/pids.$_st_p"
+        done < "$ROOT/spawn.$_st_p"
+      fi
       if [ "$_st_s" = no ]; then echo "Broadcasting: Intent { act=$_st_a }"; echo "Broadcast completed: result=0"; fi ;;
     *) echo "unexpected am $*" >> "$ROOT/calls" ;;
   esac
@@ -201,7 +236,7 @@ am(){
 }
 EOF
 )
-BODY=$(printf '%s\n' "$ODH" "$F" "$L" "$V" 'umask 022' 'case "$op" in' "$RA" 'esac')
+BODY=$(printf '%s\n' "$ODH" "$F" "$L" "$V" "$PLP" 'umask 022' 'case "$op" in' "$RA" 'esac')
 # NWP-20261211-11: the V12 NOSRC body. The real chain comes after STUBS, so its vpn_deferred_retry replaces the recorder.
 # Its stubs: `timeout` takes vpn_apply_choice's `timeout <s>` form too; `settings` answers $ROOT/live/<key> (null when empty) and records each read in calls; the helper records
 # `helper U P M`, writes the live settings as the framework does, and records in $ROOT/atreply whether $RES exists yet.
@@ -258,6 +293,8 @@ run() {
     printf "ROOT='%s'; uid=10; STATE=\"\$ROOT/state\"; RES=\"\$ROOT/res\"; LOG=\"\$ROOT/log\"; srcunit='%s'; skind='%s'; op=bootwake\n" "$d" "$s" "$k"
     printf "NOWHERE_CUTOFF_BUDGET='%s'; NOWHERE_CUTOFF_PAR=8; ACCT_AUTH_PKG=com.google.android.gms\n" "$b"
     printf "VPN_USER_ROOT=\"\$ROOT/data/user\"; NOWHERE_VPN_JAR=\"\$ROOT/vpn.jar\"\n"
+    # NWP-20261230-02: CV set (even empty) puts NOWHERE_CONVERGE in the run; unset leaves it out.
+    [ -z "${CV+x}" ] || printf "NOWHERE_CONVERGE='%s'\n" "$CV"
     printf '%s\n' "$STUBS" "$y"
     # NWP-20261202-35: the arm clears CUTOFF_BOOTOUT, so the next op of the worker sends as cutoffwake does.
     printf '%s\n' 'printf '"'"'probe CUTOFF_BOOTOUT=[%s]\n'"'"' "${CUTOFF_BOOTOUT:-}" > "$ROOT/probe"'
@@ -295,6 +332,15 @@ oneline() { grep -c '^\[roamd\] bootwake user 10: one package: boot broadcasts s
 rb() { printf 'after the pass %s of %s read stopped=false, %s still stopped, %s of %s declaring none still stopped (NWP-20261210-16)' "$@"; }
 rb1() { printf 'after the pass %s of %s read stopped=false, %s still stopped (NWP-20261210-16)' "$@"; }
 RBU='after the pass the stopped read-back was unreadable (NWP-20261210-16)'
+# NWP-20261230-16: the process clause, and a process planted now (plant) or at the package's BOOT_COMPLETED send (spawn).
+# A full uid is the Android user * 100000 + the app id; - plants a pid with no readable status.
+pf() { printf 'after the pass %s of %s had a process running, %s not read (NWP-20261230-16)' "$@"; }
+spawn() { printf '%s %s\n' "$3" "$4" >> "$1/spawn.$2"; }
+plant() {
+  mkdir -p "$1/proc/$3"
+  [ "$4" = - ] || printf 'Name:\t%s\nUid:\t%s\t%s\t%s\t%s\n' "$2" "$4" "$4" "$4" "$4" > "$1/proc/$3/status"
+  echo "$3" >> "$1/pids.$2"
+}
 herr() { local e; e=$(grep -m1 -E 'not found|unbound variable|syntax error|bad substitution' "$1/stderr" 2>/dev/null); printf '%s' "$e"; }
 
 cases() {
@@ -596,10 +642,10 @@ cases() {
   for r in R1 R2 R3 R4; do
     d=$(session)
     case "$r" in
-      R1) run "$d"; want="(NWP-20261202-35); $(rb 4 4 0 1 1) "; s="BOOTWAKE $CAND $DECL" ;;
-      R2) ( : > "$d/nounstop.com.clock" ); run "$d"; want="(NWP-20261202-35); $(rb 3 4 1 1 1) "; s="BOOTWAKE $CAND $DECL" ;;
-      R3) run "$d" com.car.key; want="(NWP-20261202-35); $(rb1 1 1 0) "; s="BOOTWAKE 1 $DECL" ;;
-      R4) ( : > "$d/listfail2" ); run "$d"; want="(NWP-20261202-35); $RBU "; s="BOOTWAKE $CAND $DECL" ;;
+      R1) run "$d"; want="(NWP-20261202-35); $(rb 4 4 0 1 1); $(pf 0 4 0) "; s="BOOTWAKE $CAND $DECL" ;;
+      R2) ( : > "$d/nounstop.com.clock" ); run "$d"; want="(NWP-20261202-35); $(rb 3 4 1 1 1); $(pf 0 4 0) "; s="BOOTWAKE $CAND $DECL" ;;
+      R3) run "$d" com.car.key; want="(NWP-20261202-35); $(rb1 1 1 0); $(pf 0 1 0) "; s="BOOTWAKE 1 $DECL" ;;
+      R4) ( : > "$d/listfail2" ); run "$d"; want="(NWP-20261202-35); $RBU; $(pf 0 4 0) "; s="BOOTWAKE $CAND $DECL" ;;
     esac
     BL=$(bwline "$d")
     case "$BL" in *"$want"*) e=yes ;; *) e=no ;; esac
@@ -625,6 +671,61 @@ cases() {
         || no "(R7) read-back at call [$ll], last broadcast at [$lb], lists [$(tr '\n' ' ' < "$d/lists")]"
     fi
   done
+
+  # NWP-20261230-16: after the pass the line counts the candidates with a process running for this user, the
+  # receiver-reached evidence beside `sends finished`. The processes start only at their package's BOOT_COMPLETED send.
+  echo "== [$SH] the candidates with a process after the pass (NWP-20261230-16) =="
+  local lw lr lp
+  for r in L1 L2 L3 L4 L6; do
+    d=$(session)
+    case "$r" in
+      L1) # com.dup's data is parked, so 3 candidates: com.car.key and com.vpn.tail start a user-10 process, com.clock none.
+        mkdir -p "$d/data/user/10/com.nowhere.chooser/.nowhere-odhold/com.dup"
+        spawn "$d" com.car.key 4242 1010123; spawn "$d" com.car.key 4243 1010123; spawn "$d" com.vpn.tail 4343 1010124
+        run "$d"; want="$(pf 2 3 0) "; s="BOOTWAKE 3 $DECL" ;;
+      L2) # the only process of the one candidate belongs to Android user 11.
+        spawn "$d" com.car.key 4242 1110123; run "$d" com.car.key; want="$(pf 0 1 0) "; s="BOOTWAKE 1 $DECL" ;;
+      L3) spawn "$d" com.car.key 4242 1010123; run "$d" com.car.key; want="$(pf 1 1 0) "; s="BOOTWAKE 1 $DECL" ;;
+      L4) # the budget is spent: nothing is sent and no read starts, though two candidates already run.
+        plant "$d" com.car.key 4242 1010123; plant "$d" com.clock 4545 1010125
+        run "$d" "" 0; want="$(pf 0 4 4) "; s="BOOTWAKE 0 $DECL" ;;
+      L6) # a pid whose owner cannot be read counts: unknown is not "stopped" (pkg_live_pids).
+        spawn "$d" com.car.key 4242 -; run "$d" com.car.key; want="$(pf 1 1 0) "; s="BOOTWAKE 1 $DECL" ;;
+    esac
+    [ -z "$(herr "$d")" ] || no "($r) harness: $(herr "$d")"
+    BL=$(bwline "$d")
+    case "$BL" in *"(NWP-20261210-16); $want"*) e=yes ;; *) e=no ;; esac
+    [ "$e" = yes ] && ok "($r) the line reads [$want]" || no "($r) want [$want] after the read-back in line [$BL]"
+    [ "$(res "$d")" = "$s" ] && ok "($r) the reply is $s" || no "($r) answer [$(res "$d")], want [$s]"
+  done
+
+  # L5: the L1 session again: the fragment holds counts only, the reply is byte-for-byte BOOTWAKE <sent> <declaring>,
+  # and every process read comes after the last send and before the reply.
+  d=$(session); mkdir -p "$d/data/user/10/com.nowhere.chooser/.nowhere-odhold/com.dup"
+  spawn "$d" com.car.key 4242 1010123; spawn "$d" com.vpn.tail 4343 1010124
+  run "$d"; BL=$(bwline "$d")
+  lw=$(grep -o '; after the pass [^;]*(NWP-20261230-16)' "$d/log")
+  bad=""; for k in $NAMES -evil 4242 4343 1010123 1010124 /proc "$d"; do case "$(cat "$d/log")" in *"$k"*) bad="$bad $k" ;; esac; done
+  { [ "$lw" = "; $(pf 2 3 0)" ] && [ "$(grep -c 'NWP-20261230-16' "$d/log")" = 1 ] && [ -z "$bad" ]; } \
+    && ok "(L5) one fragment, counts only: no package, pid, uid or path in the log" \
+    || no "(L5) fragment [$lw], log names:$bad"
+  printf 'BOOTWAKE 3 %s\n' "$DECL" > "$d/want.res"
+  cmp -s "$d/res" "$d/want.res" && ok "(L5) the reply is byte-for-byte BOOTWAKE 3 $DECL" \
+    || no "(L5) the reply [$(od -c "$d/res" | head -2 | tr '\n' ' ')]"
+  lr=$(sort -u "$d/pidofs" 2>/dev/null | tr '\n' ' ')
+  lp=$(grep -c . "$d/pidofs" 2>/dev/null)
+  { [ "$lp" = 3 ] && [ "$lr" = "com.car.key res=no com.clock res=no com.vpn.tail res=no " ] \
+    && [ -e "$d/pids.com.car.key" ] && [ -e "$d/pids.com.vpn.tail" ]; } \
+    && ok "(L5) one process read per candidate, every one before the reply" \
+    || no "(L5) $lp process read(s): [$lr]"
+  S=$(printf '%s\n' "$BL" | sed -E "$LOG_SCRUB_SED")
+  [ "$S" = "$BL" ] && ok "(L5) the reap scrub leaves the line byte-identical" || no "(L5) line [$BL] scrubbed to [$S]"
+  # Zero candidates (no app declares a boot receiver): 0 of 0, no process read.
+  d=$(session); printf '%s\n' 'No receivers found' > "$d/rcv.LOCKED"; cp "$d/rcv.LOCKED" "$d/rcv.BOOT"; run "$d"; BL=$(bwline "$d")
+  case "$BL" in *"; $(pf 0 0 0) "*) e=yes ;; *) e=no ;; esac
+  { [ "$e" = yes ] && [ ! -s "$d/pidofs" ] && [ "$(res "$d")" = "BOOTWAKE 0 0" ]; } \
+    && ok "(L5) no candidate: $(pf 0 0 0), no process read, BOOTWAKE 0 0" \
+    || no "(L5) no candidate: line [$BL], reads [$(tr '\n' ' ' < "$d/pidofs" 2>/dev/null)], answer [$(res "$d")]"
 
   # NWP-20261211-11: kind `vpnonly`, the daemon's op after RESTORE-ODDATA answered `OK NOSRC` (installed, no stored
   # data). The deferred always-on VPN that names the package applies; nothing is listed and nothing is sent.
@@ -773,6 +874,79 @@ cases() {
     || no "(P12) $dl dump(s), max in flight [$tn], com.q8 $(names "$d" com.q8) call(s), line [$BL]"
   s=$(ls -A "$d/state" | grep '^\.cutoff\.10\.bootwake' | tr '\n' ' ')
   [ -z "$s" ] && ok "(P8) P12 leaves no scratch file" || no "(P8) P12 left [$s]"
+
+  # NWP-20261230-02: the woke list (K1-K3) and the convsettle arm (K4).
+  echo "== [$SH] the woke list and the convsettle arm (NWP-20261230-02) =="
+  local want cv rc ag
+  wl() { tr '\n' ' ' < "$1/state/restore-receipts/converge.woke" 2>/dev/null; }
+  d=$(session); mkdir "$d/state/restore-receipts"; CV=1 run "$d"
+  want="com.car.key com.clock com.dup com.vpn.tail "
+  { [ "$(wl "$d" | tr ' ' '\n' | grep . | sort | tr '\n' ' ')" = "$want" ] && [ "$(grep -c . "$d/state/restore-receipts/converge.woke")" = "$CAND" ] \
+    && [ "$(stat -c %a "$d/state/restore-receipts/converge.woke")" = 600 ] && [ "$(res "$d")" = "BOOTWAKE $CAND $DECL" ]; } \
+    && ok "(K1) NOWHERE_CONVERGE=1, all packages: the woke list holds the $CAND sent candidates, 0600; held and fixed keeps are not in it" \
+    || no "(K1) woke list [$(wl "$d")], answer [$(res "$d")]"
+  [ ! -e "$d/wokeat" ] && ok "(K1) the woke list is written after the boot pass: no send saw it" \
+    || no "(K1) the woke list existed at the send(s) to [$(tr '\n' ' ' < "$d/wokeat")]"
+  bad=""; for k in $NAMES; do case "$(cat "$d/log")" in *"$k"*) bad="$bad $k" ;; esac; done
+  [ -z "$bad" ] && ok "(K1) the log names no package" || no "(K1) the log names:$bad"
+  d=$(session); mkdir "$d/state/restore-receipts"; CV=measure run "$d" com.car.key; CV=measure run "$d" com.clock
+  { [ "$(wl "$d")" = "com.car.key com.clock " ] && [ "$(stat -c %a "$d/state/restore-receipts/converge.woke")" = 600 ]; } \
+    && ok "(K2) NOWHERE_CONVERGE=measure, one package twice: each pass appends its package" \
+    || no "(K2) woke list [$(wl "$d")]"
+  d=$(session); CV=1 run "$d" com.car.key
+  { [ "$(res "$d")" = "BOOTWAKE 1 $DECL" ] && [ ! -e "$d/state/restore-receipts" ] \
+    && [ "$(grep -c '^\[roamd\] bootwake user 10: the woke list was not written (NWP-20261230-02) ' "$d/log")" = 1 ] \
+    && [ ! -s "$d/stderr" ]; } \
+    && ok "(K2) no receipts dir: one fixed line, nothing created, the answer as before" \
+    || no "(K2) no receipts dir: answer [$(res "$d")], log [$(cat "$d/log")], stderr [$(cat "$d/stderr" 2>/dev/null)]"
+  for cv in unset 0 off; do
+    d=$(session); mkdir "$d/state/restore-receipts"
+    if [ "$cv" = unset ]; then run "$d"; run "$d" com.car.key; else CV=$cv run "$d"; CV=$cv run "$d" com.car.key; fi
+    { [ -z "$(ls -A "$d/state/restore-receipts")" ] && [ "$(res "$d")" = "BOOTWAKE 1 $DECL" ]; } \
+      && ok "(K3) NOWHERE_CONVERGE $cv: no woke list is written" || no "(K3) NOWHERE_CONVERGE $cv: receipts [$(ls -A "$d/state/restore-receipts")]"
+  done
+
+  # K4: the convsettle arm. The agent is a script that records its arguments and its SE and FIDO2 inputs, prints a
+  # counts line, and exits with $ROOT/agentrc. pw stages nothing here: it prints PW[<value>].
+  ksettle() {   # ksettle <root> <NOWHERE_CONVERGE or unset> <agent rc>
+    local d="$1"
+    mkdir -p "$d/state"; echo "$3" > "$d/agentrc"; printf '%s\n' fh-k4 > "$d/state/.fido2hmac"
+    printf '%s\n' '#!/bin/sh' 'd=$(dirname "$0")' 'printf "%s\n" "$@" > "$d/args"' \
+      'printf "se=%s fh=%s\n" "$NOWHERE_SE_SECRET" "$NOWHERE_FIDO2_HMAC" > "$d/env"' \
+      'echo "converge-settle: settled 2 woke=2"' 'exit "$(cat "$d/agentrc")"' > "$d/agent"
+    chmod 755 "$d/agent"
+    {
+      printf "ROOT='%s'; uid=10; STATE=\"\$ROOT/state\"; RES=\"\$ROOT/res\"; LOG=\"\$ROOT/log\"; AGENT=\"\$ROOT/agent\"\n" "$d"
+      printf '%s\n' "name='cvk4-profile-zz'; pass='pw-k4'; _se_v='se-k4'; _fh_v=''; srcunit=''; op=convsettle"
+      [ "$2" = unset ] || printf "NOWHERE_CONVERGE='%s'\n" "$2"
+      printf '%s\n' 'pw(){ printf "PW[%s]\n" "$1"; }' 'pwv(){ [ -z "$1" ] || pw "$1"; }' \
+        'timeout(){ echo "timeout $1 $2 $3" >> "$ROOT/tcalls"; shift 3; "$@"; }'
+      printf '%s\n' 'case "$op" in' "$CS" 'esac' 'echo fell-through >> "$ROOT/tcalls"'
+    } > "$d/run.sh"
+    "$SHP" "$d/run.sh" >/dev/null 2>>"$d/stderr"
+  }
+  for cv in unset 0 off; do
+    d=$(mktemp -d -p "$W"); ksettle "$d" "$cv" 0
+    { [ "$(res "$d")" = "OK OFF" ] && [ ! -e "$d/args" ] && [ ! -e "$d/tcalls" ] && [ "$(stat -c %a "$d/res")" = 600 ]; } \
+      && ok "(K4) NOWHERE_CONVERGE $cv: OK OFF, the agent is not run" \
+      || no "(K4) NOWHERE_CONVERGE $cv: answer [$(res "$d")], agent args [$(tr '\n' ' ' < "$d/args" 2>/dev/null)]"
+  done
+  for k in 1:0:OK measure:0:OK 1:1:ERR-SETTLE 1:124:ERR-SETTLE; do
+    cv=${k%%:*}; rc=${k#*:}; rc=${rc%%:*}; want=${k##*:}
+    d=$(mktemp -d -p "$W"); ksettle "$d" "$cv" "$rc"
+    ag=$(tr '\n' ' ' < "$d/args" 2>/dev/null)
+    { [ "$(res "$d")" = "$want" ] && [ "$(stat -c %a "$d/res")" = 600 ] \
+      && [ "$ag" = "converge-settle PW[cvk4-profile-zz] PW[pw-k4] /data/user/10 /data/user_de/10 " ] \
+      && [ "$(cat "$d/env")" = "se=PW[se-k4] fh=PW[fh-k4]" ] && [ "$(cat "$d/tcalls")" = "timeout -k 5 60" ]; } \
+      && ok "(K4) NOWHERE_CONVERGE $cv, agent exit $rc: converge-settle <name> <pass> <ce> <de> under timeout -k 5 60 with the SE and FIDO2 inputs, answer $want" \
+      || no "(K4) NOWHERE_CONVERGE $cv, agent exit $rc: answer [$(res "$d")], args [$ag], env [$(cat "$d/env" 2>/dev/null)], timeout [$(cat "$d/tcalls" 2>/dev/null)]"
+    line=$(grep '^\[roamd\] convsettle' "$d/log")
+    case "$line" in "[roamd] convsettle user 10: rc=$rc (NWP-20261230-02) "*) e=yes ;; *) e=no ;; esac
+    bad=""; for s in cvk4-profile-zz pw-k4 se-k4 fh-k4 $NAMES; do case "$(cat "$d/log")" in *"$s"*) bad="$bad $s" ;; esac; done
+    { [ "$e" = yes ] && [ "$(grep -c '^\[roamd\] convsettle' "$d/log")" = 1 ] && [ -z "$bad" ]; } \
+      && ok "(K4) one log line, the uid and the exit code only: rc=$rc" \
+      || no "(K4) log line [$line], names:$bad"
+  done
 }
 
 # Parse first, then every case, under each shell.
@@ -925,6 +1099,15 @@ if [ "$MUTATE" = yes ]; then
   mutate_by R5 "the reply carries the new counts" 'echo "BOOTWAKE $_bsent $_bdecl" > "$RES"' \
     'echo "BOOTWAKE $_bsent $_bdecl $_bra $_brc" > "$RES"'
   mutate_by R7 "the read-back moves after the reply" "$RBL" '' "$REPLY" "$REPLY$RBL"
+  # NWP-20261230-16: the process count. LB is the new block, read from the script under test.
+  LBK=$(awk '/^          # NWP-20261230-16: count the candidates/{on=1} on{print} on&&/^          _bpfrag=/{exit}' "$SUT")"
+"
+  mutate_by L2 "L-M1 the count reads pidof without the user scope" \
+    '_bplive=$(pkg_live_pids "$_p" "$uid")' '_bplive=$(pidof "$_p" 2>/dev/null)'
+  mutate_by L1 "L-M2 the fragment prints the sends" 'after the pass $_bprs of $_bcs had' 'after the pass $_bsent of $_bcs had'
+  mutate_by L4 "L-M3 the deadline check is removed" \
+    'if [ "$_bpu" -gt 0 ] || [ "$_bpnow" -ge "$_bpdl" ]; then _bpu=$((_bpu + 1)); continue; fi' ':'
+  mutate_by L1 "L-M4 the read moves before the boot pass" "$LBK" '' "$BO" "$LBK$BO"
   # NWP-20261211-11: the VPN-only branch.
   VAPPLY='      vpn_deferred_retry "$uid" "$srcunit"
 '
@@ -956,6 +1139,21 @@ if [ "$MUTATE" = yes ]; then
     ', $_bfq private receiver(s) found by the package dump (NWP-20261220-03)' ''
   mutate_by P8 "the private read's scratch is not removed" '    rm -f "$_bpf.p$_bpk"
 ' ''
+  # NWP-20261230-02: the woke list and the convsettle arm. WB is the arm's woke-list block, read from the script.
+  WB=$(awk '/^          # NWP-20261230-02 \(CV1b/{on=1} on{print} on&&/^          esac$/{exit}' "$SUT")"
+"
+  case "$WB" in *converge.woke*) ;; *) no "MUTATION BROKEN: the woke-list block was not found"; WB="(none)" ;; esac
+  mutate_by K3 "K-M1 the append is outside the flag case" '            measure|1)
+              { cat "$_bf" >>' '            *)
+              { cat "$_bf" >>'
+  mutate_by K1 "K-M2 the append comes before the boot pass" "$WB" '' "$BO" "$WB$BO"
+  mutate_by K4 "K-M3 the arm answers OK on exit 1" 'if [ "$_cvrc" = 0 ]; then echo "OK" > "$RES"' \
+    'if [ "$_cvrc" -le 1 ]; then echo "OK" > "$RES"'
+  mutate_by K4 "K-M4 the CE and DE dirs are swapped" 'converge-settle "$(pw "$name")" "$(pw "$pass")" "/data/user/$uid" "/data/user_de/$uid"' \
+    'converge-settle "$(pw "$name")" "$(pw "$pass")" "/data/user_de/$uid" "/data/user/$uid"'
+  mutate_by K4 "K-M5 the off arm runs the agent" '      *) echo "OK OFF" > "$RES"; chmod 600 "$RES"; exit 0 ;;' \
+    '      *) "$AGENT" converge-settle "$(pw "$name")" "$(pw "$pass")" "/data/user/$uid" "/data/user_de/$uid" >> "$LOG" 2>&1; echo "OK OFF" > "$RES"; chmod 600 "$RES"; exit 0 ;;'
+  mutate_by K4 "K-M6 the log line names the profile" 'rc=$_cvrc (NWP-20261230-02)' 'rc=$_cvrc session=$name (NWP-20261230-02)'
   rm -rf "$M"
 fi
 

@@ -575,3 +575,130 @@ func TestDiscardNoticeRecordEntry(t *testing.T) {
 		t.Fatalf("now line %q, want %q", got, want)
 	}
 }
+
+// dnRecWorld (NWP-20261230-03) is one phone signed in to a seeded profile, with a `#rec` tree to push, its label
+// "Phone B", and one earlier discard-list line (a vault loss from before this push). It returns the phone and the
+// earlier line.
+func dnRecWorld(t *testing.T, name string) (p *cvPhone, earlier string) {
+	t.Helper()
+	setLabel, _ := dnSetup(t)
+	setLabel("Seed Phone")
+	p = cvWorld(t, name, "1", 1, "com.a.x")[0]
+	setLabel("Phone B")
+	p.dirs["#rec"] = t.TempDir()
+	p.write("#rec", "contact.set", "rec set one")
+	earlier = fmt.Sprintf("com.a.x\tvault\t%d\t\"Phone A\"\t\"Phone B\"\n", dnMinute(0))
+	p.do(func() {
+		f := discardListFile(p.name, p.pass)
+		if err := os.MkdirAll(filepath.Dir(f), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(f, []byte(earlier), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	})
+	return p, earlier
+}
+
+// dnRecPend writes kind's pending count as rec-save writes it (TestRecRecordSaveDiscardPending pins that line), and
+// returns the pending file and its bytes.
+func dnRecPend(t *testing.T, p *cvPhone, kind string, n int) (f, b string) {
+	t.Helper()
+	b = fmt.Sprintf("#%s:%d\trec\t%d\t\"\"\t\"Phone B\"\n", kind, n, dnMinute(0))
+	p.do(func() {
+		f = discardListFile(p.name, p.pass) + ".rec-" + kind
+		if err := os.WriteFile(f, []byte(b), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	})
+	return f, b
+}
+
+// dnList is p's session discard list.
+func dnList(t *testing.T, p *cvPhone) (s string) {
+	t.Helper()
+	p.do(func() { s = rwRead(discardListFile(p.name, p.pass)) })
+	return s
+}
+
+// TestDiscardNoticeRecPendingSealed (NWP-20261230-03): a `#rec` push that lands moves rec-save's pending counts into
+// the session's discard list before it reads the list, so GET-DISCARD-NOW tells them and this push seals them into
+// the record. The earlier line stays in the list and is not this push's to seal.
+func TestDiscardNoticeRecPendingSealed(t *testing.T) {
+	p, earlier := dnRecWorld(t, "dnrecseal")
+	cf, cb := dnRecPend(t, p, "contact", 2)
+	ef, eb := dnRecPend(t, p, "event", 1)
+	m := dnMinute(0)
+	if refused, log := p.sealIn("w1", "#rec"); refused != "" {
+		t.Fatalf("the #rec push did not publish: %s\n%s", refused, log)
+	}
+	if rwExists(cf) || rwExists(ef) {
+		t.Fatalf("a landed #rec push left a pending file")
+	}
+	if got, want := dnList(t, p), earlier+cb+eb; got != want {
+		t.Fatalf("discard list %q, want %q", got, want)
+	}
+	rec, _, ok := dnRecord(t, p)
+	want := []discardNoticeEntry{{U: "#contact:2", L: "Phone B", T: m}, {U: "#event:1", L: "Phone B", T: m}}
+	if !ok || !discardNoticeSame(rec.E, want) {
+		t.Fatalf("stored record %+v (present %v), want %+v", rec.E, ok, want)
+	}
+	dest := dnSession(t, p)
+	got := dnNow(t, p, dest, "0\n")
+	for _, l := range []string{fmt.Sprintf("#contact:2\t\t\t%d\n", m), fmt.Sprintf("#event:1\t\t\t%d\n", m)} {
+		if !strings.Contains(got, l) {
+			t.Errorf("GET-DISCARD-NOW %q lacks %q", got, l)
+		}
+	}
+}
+
+// TestDiscardNoticeRecPendingKeptOnRefusal (NWP-20261230-03): a refused `#rec` push, and one whose head did not land,
+// leave the pending counts where they are and seal nothing: a discard is told only once the remote copy that beat
+// this phone is the published one.
+func TestDiscardNoticeRecPendingKeptOnRefusal(t *testing.T) {
+	p, earlier := dnRecWorld(t, "dnrecrefused")
+	cf, cb := dnRecPend(t, p, "contact", 3)
+	for _, c := range []struct {
+		what            string
+		landed, refused bool
+	}{{"refused", true, true}, {"unlanded", false, false}} {
+		p.do(func() {
+			dn := discardNoticeBegin(p.base, p.name+"#rec", p.pass)
+			if dn == nil {
+				t.Fatal("no discard notice state with the flag on")
+			}
+			if c.landed {
+				dn.headLanded()
+			}
+			dn.recordAfterPush(c.refused)
+		})
+		if got := rwRead(cf); got != cb {
+			t.Fatalf("%s: pending %q, want %q kept", c.what, got, cb)
+		}
+		if got := dnList(t, p); got != earlier {
+			t.Fatalf("%s: discard list %q, want the earlier line only", c.what, got)
+		}
+		if _, _, ok := dnRecord(t, p); ok {
+			t.Fatalf("%s: a record was written", c.what)
+		}
+	}
+}
+
+// TestDiscardNoticeRecPendingOtherScopes (NWP-20261230-03): a landed push of any other scope leaves the pending counts
+// alone: only the `#rec` push publishes the records they count.
+func TestDiscardNoticeRecPendingOtherScopes(t *testing.T) {
+	p, earlier := dnRecWorld(t, "dnrecscopes")
+	cf, cb := dnRecPend(t, p, "contact", 1)
+	ef, eb := dnRecPend(t, p, "event", 4)
+	p.change("com.a.x", "B", cvAllScopes...)
+	p.save("w1")
+	if rwRead(cf) != cb || rwRead(ef) != eb {
+		t.Fatalf("a landed push of another scope moved a pending file")
+	}
+	if got := dnList(t, p); got != earlier {
+		t.Fatalf("discard list %q, want the earlier line only", got)
+	}
+	if _, _, ok := dnRecord(t, p); ok {
+		t.Fatalf("a record was written")
+	}
+}

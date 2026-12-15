@@ -440,7 +440,23 @@ func (c *convergeRun) retake(rm chunkManifest) (convergeRetaken, bool) {
 	if c.plan.scope == "#apps" {
 		rt, ok = convergeRetakeApps(c.old, c.walked, rm, c.sealIndex)
 	} else {
-		rt, ok = convergeRetake(c.plan.bsum, c.local, c.plan.pinned, c.plan.own, c.walked, rm)
+		// NWP-20261230-21: another phone's own unit in the re-read head takes that head's copy whatever the base says
+		// (a copy returned to the base digest included), so it joins the pinned set convergeRetake always flips from.
+		oth := convergeOtherOwn(rm, c.plan.own)
+		side := c.plan.pinned
+		if len(oth) > 0 {
+			side = make(map[string]bool, len(c.plan.pinned)+len(oth))
+			for u := range c.plan.pinned {
+				side[u] = true
+			}
+			for u := range oth {
+				side[u] = true
+			}
+		}
+		rt, ok = convergeRetake(c.plan.bsum, c.local, side, c.plan.own, c.walked, rm)
+		if ok {
+			convergeRetakeOther(&rt, c.plan.own, rm)
+		}
 	}
 	if !ok {
 		return rt, false
@@ -448,6 +464,54 @@ func (c *convergeRun) retake(rm chunkManifest) (convergeRetaken, bool) {
 	rt.won = rm.PkgBy
 	rt.m = convergeRetakeShared(c.plan.scope, c.old, rt.m, rm, deviceUnitID(), deviceLabel(), time.Now().Unix())
 	return rt, true
+}
+
+// convergeRetakeOther applies the header's ANOTHER PHONE'S OWN UNITS of converge.go (NWP-20261230-21) to a retake: a
+// flipped unit the re-read head names as another phone's own is carried from that head as any flip, but it is never a
+// discard or a pin. The re-assembled head names each unit it publishes that the re-read head names as another phone's
+// own under that phone's label, flipped or not (review RF-003: equal bytes can carry an ownership entry the walked
+// head did not have). Any other flipped unit loses the walked head's entry (its copy is now the re-read head's).
+// rt.m's PkgOwn is a new map when it changes.
+func convergeRetakeOther(rt *convergeRetaken, own map[string]bool, rm chunkManifest) {
+	oth := convergeOtherOwn(rm, own)
+	pub, _ := pkgSumOf(rt.m)
+	var hit []string // another phone's own units this head publishes
+	for u := range oth {
+		if _, has := pub[u]; has || rt.flip[u] {
+			hit = append(hit, u)
+		}
+	}
+	named := false
+	for _, us := range rt.m.PkgOwn {
+		for _, u := range us {
+			named = named || rt.flip[u]
+		}
+	}
+	if len(hit) == 0 && !named {
+		return
+	}
+	for _, u := range hit {
+		delete(rt.discard, u)
+		delete(rt.pin, u)
+	}
+	po := map[string][]string{}
+	for l, us := range rt.m.PkgOwn {
+		for _, u := range us {
+			if !rt.flip[u] && oth[u] == "" {
+				po[l] = append(po[l], u)
+			}
+		}
+	}
+	for _, u := range hit {
+		po[oth[u]] = append(po[oth[u]], u)
+	}
+	for l := range po {
+		sort.Strings(po[l])
+	}
+	if len(po) == 0 {
+		po = nil
+	}
+	rt.m.PkgOwn = po
 }
 
 // convergeRetakeShared rebuilds the records the walked manifest took from the head the walk read, over the re-read

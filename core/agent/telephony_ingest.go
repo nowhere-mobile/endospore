@@ -3,7 +3,9 @@ package main
 import (
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -113,6 +115,45 @@ func sweepGoneMailboxes() int {
 		}
 	}
 	return len(gone)
+}
+
+// The three values of goneMailboxState (NWP-20261229-14). None holds a count, a uid or a SIM tag.
+const (
+	mailboxStateNone    = "none"
+	mailboxStateLeft    = "an ended session's mailbox is still here"
+	mailboxStateUnknown = "unknown"
+)
+
+// goneMailboxState reports, as one fixed value, whether a mailbox of an ENDED session (its Android user gone) is still
+// on the state tmpfs: the files sweepGoneMailboxes would delete (NWP-20261229-14). The gate issue report carries it
+// (withTelClasses), so the hardware close of the plaintext half of the backlog row "Rows left in a session's mailbox
+// when the session ends are never returned to the sealed inbox -- and the mailbox carries no profile tag" is read from
+// a report, not from a root shell a user build does not have.
+//
+//   - mailboxStateNone: telIngestBase is absent, or holds no mailbox file (bare, per-SIM or .tmp) of a gone user;
+//   - mailboxStateLeft: at least one such file is there;
+//   - mailboxStateUnknown: androidUsersDir cannot be read as a directory (androidUserGone would then call every user
+//     live, so "none" would be a false negative), or telIngestBase cannot be read for any reason but ENOENT.
+//
+// Read-only: it removes and writes nothing, and it does not take telMu -- a directory read that races a write only
+// moves the answer by one report. It logs nothing.
+func goneMailboxState() string {
+	if fi, err := os.Stat(androidUsersDir); err != nil || !fi.IsDir() {
+		return mailboxStateUnknown
+	}
+	ents, err := os.ReadDir(telIngestBase)
+	if errors.Is(err, fs.ErrNotExist) {
+		return mailboxStateNone
+	}
+	if err != nil {
+		return mailboxStateUnknown
+	}
+	for _, e := range ents {
+		if m := anyMailboxName.FindStringSubmatch(e.Name()); m != nil && androidUserGone(m[1]) {
+			return mailboxStateLeft
+		}
+	}
+	return mailboxStateNone
 }
 
 // simMailboxName matches any uid's mailbox for one SIM, and the ".tmp" an older daemon's atomic roam-in write could

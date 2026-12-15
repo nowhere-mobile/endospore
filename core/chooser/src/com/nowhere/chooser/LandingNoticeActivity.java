@@ -74,6 +74,12 @@ import android.widget.TextView;
  * other extra. The card then reads the sweep and its rows from LandingLine.Sweep at that moment, not from the
  * notification, so a notification posted earlier never reopens a stale card. No current sweep, or its card already up
  * ({@link #up}), finishes at once. Otherwise the card is built as at its first start and sync() draws the live state.
+ *
+ * NWP-20261230-26 (docs/product-decisions.md 2026-12-12, "show an estimated time left ..."): one estimate line under
+ * the title (up to 4 apps) or the headline (from 5): a range from {@link SweepEstimate}, which sweepAuto publishes for
+ * this card's sweep from this phone's measured time per app. sync() paints it and posts ONE check for when the range
+ * runs out, which then says {@link SweepEstimate#OVERRUN} unless a newer estimate came. No ticking count. The line is
+ * INVISIBLE, never GONE, with no estimate, while the sweep waits, pauses, is pausing or stopping, and once it ends.
  */
 public class LandingNoticeActivity extends Activity {
     static final String EXTRA_COUNT = "nowhere.landing.count";
@@ -124,6 +130,10 @@ public class LandingNoticeActivity extends Activity {
     private LinearLayout noticeBox;
     private int noticeDrawn;
     private BroadcastReceiver receiver;
+    /** NWP-20261230-26: the estimate line, the estimate it shows and its one pending overrun check. */
+    private TextView estimate;
+    private SweepEstimate.Est shownEst;
+    private final Runnable overrunCheck = this::paintEstimate;
 
     @Override protected void onCreate(Bundle b) {
         // The gate's one device-wide look, read as MaterializingActivity reads it. A failed read is dark.
@@ -179,6 +189,7 @@ public class LandingNoticeActivity extends Activity {
         card.addView(title);
 
         if (!LandingLine.big(n)) {
+            addEstimate(card);
             addNoticeBox(card);
             addRows(card, n);
             addMediaLine(card);
@@ -198,6 +209,7 @@ public class LandingNoticeActivity extends Activity {
             headline.setTextColor(look.ink);
             headline.setPadding(0, dp(12), 0, dp(8));
             card.addView(headline);
+            addEstimate(card);
             addNoticeBox(card);
 
             bar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
@@ -262,6 +274,7 @@ public class LandingNoticeActivity extends Activity {
         render();
         if (LandingLine.Sweep.done(sweep)) closeSoon();
         showMedia();
+        paintEstimate(); // NWP-20261230-26
         // NWP-20261208-24: the folded notices, in the order they came. The skip times are taken BEFORE the lines are
         // read, so a time is only recorded shown with its line drawn here.
         long[] skipShown = LandingQueue.takeSkipTimes();
@@ -279,6 +292,44 @@ public class LandingNoticeActivity extends Activity {
             Thread th = new Thread(() -> SkipNoticeActivity.markShown(time), "nowhere-skip-notice-shown");
             th.setDaemon(true);
             th.start();
+        }
+    }
+
+    /** NWP-20261230-26: the estimate line's slot. INVISIBLE, never GONE: the card keeps one size. */
+    private void addEstimate(LinearLayout card) {
+        estimate = new TextView(this);
+        estimate.setTextSize(15);
+        estimate.setTextColor(look.muted);
+        estimate.setPadding(0, dp(4), 0, 0);
+        estimate.setVisibility(View.INVISIBLE);
+        card.addView(estimate);
+    }
+
+    /**
+     * NWP-20261230-26: the estimate for this card's sweep, or the line hidden. A new estimate replaces the pending
+     * check with one at estAt + high + 1 (overrun is strictly past high); the check repaints, so it says OVERRUN unless
+     * a newer estimate came. postDelayed counts uptime, which never runs ahead of elapsedRealtime: never early.
+     */
+    private void paintEstimate() {
+        if (estimate == null) return;
+        SweepEstimate.Est e = SweepEstimate.current(sweep);
+        boolean show = e != null && !LandingLine.Sweep.done(sweep) && !LandingLine.Sweep.waiting(sweep)
+                && !LandingLine.Sweep.paused(sweep) && LandingLine.Sweep.stoppingLine(sweep) == null
+                && LandingLine.Sweep.pausingLine(sweep) == null;
+        if (!show) {
+            handler.removeCallbacks(overrunCheck);
+            shownEst = null;
+            estimate.setVisibility(View.INVISIBLE);
+            return;
+        }
+        long now = android.os.SystemClock.elapsedRealtime();
+        estimate.setText(SweepEstimate.overrun(e.estAt, e.high, now) ? SweepEstimate.OVERRUN
+                : SweepEstimate.line(e.low, e.high));
+        estimate.setVisibility(View.VISIBLE);
+        if (e != shownEst) {
+            shownEst = e;
+            handler.removeCallbacks(overrunCheck);
+            handler.postDelayed(overrunCheck, Math.max(0L, e.estAt + e.high + 1 - now));
         }
     }
 

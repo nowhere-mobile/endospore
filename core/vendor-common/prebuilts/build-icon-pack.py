@@ -10,46 +10,85 @@
 # Pack format (read by the Phase B daemon): a ZIP, each entry NAMED EXACTLY `<pkg>`, value = 96x96 PNG bytes.
 # Signing (icons.pack.sig, the SEPARATE index key) is a later step, like the index.
 #
-#   build-icon-pack.py TRIMMED-INDEX.json OUT.pack [--size 96] [--workers 16] [--limit N]
+#   build-icon-pack.py TRIMMED-INDEX.json OUT.pack [--size 96] [--workers 16] [--limit N] [--vendors FILE]
+#
+# VENDOR ICONS (NWP-20261214-04). An entry's icon is fetched only from under ITS OWN repository's base: an entry
+# with `source: fdroid` (or none) from https://f-droid.org/repo, an entry with `source: <id>` from the base that
+# id names in --vendors FILE (default: fdroid-vendor-repos.txt beside this script, the same list the trim merged
+# from, parsed by the trim's own parse_vendors). A source the list does not name, and any redirect off that one
+# base, is refused. So a vendor's icon URL can never reach f-droid.org, another vendor, or anywhere else.
 #
 # Requires ImageMagick `convert` on PATH (no webp delegate needed -- PNG out). The job runs on the signing host beside
 # the online index key, so ImageMagick is fed nothing but a SNIFFED PNG/JPEG/WebP, under an EXPLICIT coder (`png:-`),
 # fetched from a structurally allow-listed URL with no redirect off the list -- never its format auto-detection, which
 # reaches the MVG/MSL/SVG/text script coders (the ImageTragick shape).
-import sys, os, json, zipfile, subprocess, urllib.request, urllib.parse, urllib.error, posixpath
+import sys, os, json, zipfile, subprocess, urllib.request, urllib.parse, urllib.error, posixpath, importlib.util
 from concurrent.futures import ThreadPoolExecutor
 
 ICON_FETCH_CAP = 4 << 20                      # a hostile "icon" over 4 MiB is dropped (defends memory + the pack)
 REASONS = ("off-repo", "redirect", "not-image", "oversized", "fetch", "convert")
+FDROID = "https://f-droid.org/repo"
+HERE = os.path.dirname(os.path.abspath(__file__))
+VENDORS_DEFAULT = os.path.join(HERE, "fdroid-vendor-repos.txt")
 
 
-def allowed(url):
+def _trim():
+    """trim-fdroid-index.py, beside this script: the one parser of the vendor list (no second copy to drift)."""
+    spec = importlib.util.spec_from_file_location("trim_fdroid_index", os.path.join(HERE, "trim-fdroid-index.py"))
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
+    return m
+
+
+def source_bases(vendors_path):
+    """{source id: repository base}: F-Droid main as `fdroid`, then every line of the vendor list. A malformed list
+    is FATAL here exactly as it is in the trim, before any fetch."""
+    bases = {"fdroid": FDROID}
+    for vid, base, _pin in _trim().parse_vendors(vendors_path):
+        bases[vid] = base
+    return bases
+
+
+def allowed(url, base=FDROID):
     """Host allow-list for every fetch, the first URL AND each redirect target (copy of trim-fdroid-index.py's
-    under_repo): exact https scheme + host f-droid.org, no params/query/fragment/backslash, and a path under /repo/
-    that survives normpath unchanged (no `..` or `.` segment). A plain startswith is true by construction."""
-    if "\\" in url:
+    under_base): exact https scheme + the base's exact host, no params/query/fragment/backslash, and a path under
+    the base's that survives normpath unchanged (no `..` or `.` segment, no sibling such as /repo2 for /repo). A
+    plain startswith is true by construction."""
+    if "\\" in url or "\\" in base:
         return False
-    u = urllib.parse.urlparse(url)
-    if u.scheme != "https" or u.netloc != "f-droid.org" or u.params or u.query or u.fragment:
+    u, b = urllib.parse.urlparse(url), urllib.parse.urlparse(base)
+    if u.scheme != "https" or b.scheme != "https" or not b.netloc or u.netloc != b.netloc \
+            or u.params or u.query or u.fragment:
         return False
-    return u.path.startswith("/repo/") and posixpath.normpath(u.path).startswith("/repo/") \
+    prefix = b.path.rstrip("/") + "/"
+    return u.path.startswith(prefix) and posixpath.normpath(u.path).startswith(prefix) \
         and posixpath.normpath(u.path) == u.path
 
 
 class _RepoRedirects(urllib.request.HTTPRedirectHandler):
+    """Follows a redirect only to a target under the one base the fetch started from."""
+
+    def __init__(self, base=FDROID):
+        super().__init__()
+        self.base = base
+
     def redirect_request(self, req, fp, code, msg, headers, newurl):
-        if not allowed(newurl):
+        if not allowed(newurl, self.base):
             return None          # not followed: the fetch fails with the 3xx HTTPError
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
-_OPENER = urllib.request.build_opener(_RepoRedirects)
+def _opener(base):
+    return urllib.request.build_opener(_RepoRedirects(base))
 
 
-def _open(url):
-    """GET url through the redirect-checking opener; return at most ICON_FETCH_CAP + 1 body bytes. Raises on any
-    non-200 status, network error or refused redirect."""
-    with _OPENER.open(url, timeout=25) as r:
+_OPENER = _opener(FDROID)
+
+
+def _open(url, base=FDROID):
+    """GET url through an opener whose redirects must stay under base; return at most ICON_FETCH_CAP + 1 body
+    bytes. Raises on any non-200 status, network error or refused redirect."""
+    with (_OPENER if base == FDROID else _opener(base)).open(url, timeout=25) as r:
         if r.status != 200:
             raise urllib.error.URLError("status %s" % r.status)
         return r.read(ICON_FETCH_CAP + 1)
@@ -66,13 +105,14 @@ def sniff(raw):
     return None
 
 
-def fetch_icon(pkg, url, size):
-    """Fetch one icon and downscale it to a `size`x`size` PNG via ImageMagick. Return ((pkg, png_bytes), None) or
-    (None, reason) with reason one of REASONS -> that app just gets the on-device placeholder."""
-    if not allowed(url):
+def fetch_icon(pkg, url, size, base=FDROID):
+    """Fetch one icon from under base and downscale it to a `size`x`size` PNG via ImageMagick. Return
+    ((pkg, png_bytes), None) or (None, reason) with reason one of REASONS -> that app just gets the on-device
+    placeholder. base None (an entry whose source the vendor list does not name) is refused before any fetch."""
+    if base is None or not allowed(url, base):
         return None, "off-repo"
     try:
-        raw = _open(url)
+        raw = _open(url, base)
     except urllib.error.HTTPError as e:
         return None, ("redirect" if 300 <= e.code < 400 else "fetch")
     except Exception:
@@ -97,16 +137,18 @@ def fetch_icon(pkg, url, size):
     return (pkg, p.stdout), None
 
 
-def fetch_and_scale(pkg, url, size):
-    return fetch_icon(pkg, url, size)[0]
+def fetch_and_scale(pkg, url, size, base=FDROID):
+    return fetch_icon(pkg, url, size, base)[0]
 
 
 def main():
     args = sys.argv[1:]
     if len(args) < 2:
-        sys.exit("usage: build-icon-pack.py TRIMMED-INDEX.json OUT.pack [--size 96] [--workers 16] [--limit N]")
+        sys.exit("usage: build-icon-pack.py TRIMMED-INDEX.json OUT.pack [--size 96] [--workers 16] [--limit N] "
+                 "[--vendors FILE]")
     index_path, out = args[0], args[1]
     size, workers, limit = 96, 16, 0
+    vendors_path = VENDORS_DEFAULT
     rest = args[2:]
     while rest:
         a = rest.pop(0)
@@ -116,11 +158,14 @@ def main():
             workers = int(rest.pop(0))
         elif a == "--limit":
             limit = int(rest.pop(0))
+        elif a == "--vendors":
+            vendors_path = rest.pop(0)
         else:
             sys.exit("unknown arg " + a)
 
+    bases = source_bases(vendors_path)
     d = json.load(open(index_path, encoding="utf-8"))
-    jobs = [(e["pkg"], e["iconRef"]) for e in d["entries"] if e.get("iconRef")]
+    jobs = [(e["pkg"], e["iconRef"], bases.get(e.get("source") or "fdroid")) for e in d["entries"] if e.get("iconRef")]
     if limit:
         jobs = jobs[:limit]
     sys.stderr.write("icons to fetch: %d (of %d entries), %dx%d, %d workers\n"
@@ -131,7 +176,7 @@ def main():
     refused = dict.fromkeys(REASONS, 0)
     with zipfile.ZipFile(out, "w", zipfile.ZIP_STORED) as z:   # PNGs are already compressed -> STORED
         with ThreadPoolExecutor(max_workers=workers) as ex:
-            for res in ex.map(lambda j: fetch_icon(j[0], j[1], size), jobs):
+            for res in ex.map(lambda j: fetch_icon(j[0], j[1], size, j[2]), jobs):
                 done += 1
                 res, why = res
                 if not res:

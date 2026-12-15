@@ -2,6 +2,10 @@
 the first URL and every redirect, the PNG/JPEG/WebP sniff, the explicit `<coder>:-` input, the 4 MiB cap and the
 refusal counts main() prints.
 
+Vendor icons (NWP-20261214-04): an entry's icon is fetched only under its own source's base (`fdroid` -> F-Droid
+main, a vendor id -> its line in --vendors), the first URL and every redirect; a source the list does not name is
+refused before any fetch.
+
 No network and no ImageMagick: the script's `_open` and `subprocess.run` are replaced. Run from anywhere:
     python3 -I core/vendor-common/prebuilts/test_build_icon_pack.py            (what CI runs)
     python3 -I core/vendor-common/prebuilts/test_build_icon_pack.py --mutate   (every broken copy must be convicted)
@@ -11,6 +15,7 @@ import importlib.util
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -35,18 +40,22 @@ PNG = b"\x89PNG\r\n\x1a\n" + b"\0" * 8
 JPEG = b"\xff\xd8\xff\xe0" + b"\0" * 8
 WEBP = b"RIFF\x10\0\0\0WEBPVP8 "
 GOOD = "https://f-droid.org/repo/a/icon.png"
+VBASE = "https://vendor-v.example/fdroid/repo"
+VGOOD = VBASE + "/v.app/en-US/icon.png"
+VLINE = "vv %s %s\n" % (VBASE, "d4" * 32)
 
 
 class Fakes(unittest.TestCase):
     """Replaces B._open and subprocess.run for one test; records what each was called with."""
 
     def setUp(self):
-        self.opened, self.converted = [], []
+        self.opened, self.bases, self.converted = [], [], []
         self.body = PNG
         self.convert_rc = 0
 
-        def fake_open(url):
+        def fake_open(url, base=B.FDROID):
             self.opened.append(url)
+            self.bases.append(base)
             return self.body
 
         def fake_run(argv, **kw):
@@ -87,7 +96,7 @@ class Sniffed(Fakes):
         self.assertEqual(B.fetch_icon("a.b", GOOD, 96), (None, "convert"))
 
     def test_fetch_failure(self):
-        def boom(url):
+        def boom(url, base=None):
             raise OSError("down")
         B._open = boom
         self.assertEqual(B.fetch_icon("a.b", GOOD, 96), (None, "fetch"))
@@ -103,9 +112,37 @@ class InitialUrl(Fakes):
         self.assertEqual(self.converted, [])
 
 
+class VendorUrl(Fakes):
+    def test_vendor_icon_is_fetched_under_its_own_base(self):
+        self.assertEqual(B.fetch_icon("v.app", VGOOD, 96, VBASE), (("v.app", b"SCALED"), None))
+        self.assertEqual((self.opened, self.bases), ([VGOOD], [VBASE]))
+
+    def test_an_icon_off_its_own_base_is_refused(self):
+        for url, base in ((GOOD, VBASE), (VGOOD, B.FDROID), (VGOOD, None), (VBASE + "2/x.png", VBASE),
+                          ("https://vendor-v.example/fdroid/x.png", VBASE), (VBASE + "/../x.png", VBASE),
+                          ("https://vendor-v.example.evil/fdroid/repo/x.png", VBASE), (VBASE + "/x.png?a", VBASE)):
+            self.assertEqual(B.fetch_icon("v.app", url, 96, base), (None, "off-repo"), (url, base))
+        self.assertEqual(self.opened, [])
+
+    def test_source_bases_reads_the_list_through_the_trim(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = os.path.join(tmp, "v.txt")
+            with open(p, "w") as f:
+                f.write("# comment\n" + VLINE)
+            self.assertEqual(B.source_bases(p), {"fdroid": B.FDROID, "vv": VBASE})
+            with open(p, "w") as f:
+                f.write("vv http://vendor-v.example/repo " + "d4" * 32 + "\n")
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                B.source_bases(p)
+
+    def test_the_shipped_list_names_bitwarden(self):
+        self.assertEqual(B.source_bases(B.VENDORS_DEFAULT).get("bitwarden"),
+                         "https://mobileapp.bitwarden.com/fdroid/repo")
+
+
 class RedirectHandler(unittest.TestCase):
-    def target(self, url):
-        h = B._RepoRedirects()
+    def target(self, url, base=None):
+        h = B._RepoRedirects() if base is None else B._RepoRedirects(base)
         req = urllib.request.Request(GOOD)
         return h.redirect_request(req, None, 302, "Found", {}, url)
 
@@ -117,8 +154,31 @@ class RedirectHandler(unittest.TestCase):
     def test_on_list_target_is_followed(self):
         self.assertIsInstance(self.target("https://f-droid.org/repo/a/icon.png"), urllib.request.Request)
 
+    def test_a_vendor_fetch_follows_only_its_own_base(self):
+        self.assertIsInstance(self.target(VBASE + "/a/icon.png", VBASE), urllib.request.Request)
+        for url in (GOOD, "https://evil.example/x.png", VBASE + "/../x.png"):
+            self.assertIsNone(self.target(url, VBASE), url)
+
+    def test_a_vendor_fetch_opens_through_a_handler_for_its_base(self):
+        seen = []
+
+        class Op:
+            def __init__(self, base):
+                seen.append(base)
+
+            def open(self, url, timeout):
+                raise OSError("no network")
+        old = B._opener
+        B._opener = Op
+        try:
+            with self.assertRaises(OSError):
+                B._open(VGOOD, VBASE)
+        finally:
+            B._opener = old
+        self.assertEqual(seen, [VBASE])
+
     def test_refused_redirect_counts_as_redirect(self):
-        def redirected(url):
+        def redirected(url, base=None):
             raise B.urllib.error.HTTPError(url, 302, "Found", {}, None)
         old, B._open = B._open, redirected
         try:
@@ -132,12 +192,18 @@ class RedirectHandler(unittest.TestCase):
 
 class Main(Fakes):
     def run_main(self, entries, tmp):
-        idx, out = os.path.join(tmp, "idx.json"), os.path.join(tmp, "out.pack")
+        idx, out, vend = os.path.join(tmp, "idx.json"), os.path.join(tmp, "out.pack"), os.path.join(tmp, "v.txt")
         with open(idx, "w") as f:
             json.dump({"entries": entries}, f)
-        bodies = {"https://f-droid.org/repo/good.png": PNG, "https://f-droid.org/repo/bad.png": b"<svg/>"}
-        B._open = lambda url: bodies[url]
-        old_argv, sys.argv = sys.argv, ["build-icon-pack.py", idx, out]
+        with open(vend, "w") as f:
+            f.write(VLINE)
+        bodies = {"https://f-droid.org/repo/good.png": PNG, "https://f-droid.org/repo/bad.png": b"<svg/>", VGOOD: PNG}
+
+        def opened(url, base=B.FDROID):
+            self.bases.append(base)
+            return bodies[url]
+        B._open = opened
+        old_argv, sys.argv = sys.argv, ["build-icon-pack.py", idx, out, "--vendors", vend]
         err = io.StringIO()
         try:
             with contextlib.redirect_stderr(err):
@@ -159,6 +225,19 @@ class Main(Fakes):
                 self.assertEqual(z.namelist(), ["good.app"])
                 self.assertEqual(z.read("good.app"), b"SCALED")
 
+    def test_each_source_is_fetched_under_its_own_base(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            code, err, out = self.run_main([
+                {"pkg": "v.app", "iconRef": VGOOD, "source": "vv"},
+                {"pkg": "u.app", "iconRef": GOOD, "source": "unlisted"},
+                {"pkg": "w.app", "iconRef": GOOD, "source": "vv"},
+                {"pkg": "m.app", "iconRef": VGOOD, "source": "fdroid"}], tmp)
+            self.assertEqual(code, 0)
+            self.assertIn("refused: 3 off-repo, 0 redirect", err)
+            self.assertEqual(self.bases, [VBASE])
+            with zipfile.ZipFile(out) as z:
+                self.assertEqual(z.namelist(), ["v.app"])
+
     def test_no_good_icon_exits_1(self):
         with tempfile.TemporaryDirectory() as tmp:
             code, err, _ = self.run_main([{"pkg": "svg.app", "iconRef": "https://f-droid.org/repo/bad.png"}], tmp)
@@ -169,9 +248,18 @@ class Main(Fakes):
 MUTANTS = [
     ("B1 sniff removed", "    coder = sniff(raw)\n", '    coder = "png"\n'),
     ("B2 coder back to bare -", '["convert", "%s:-" % coder,', '["convert", "-",'),
-    ("B3 redirect check removed", "        if not allowed(newurl):\n            return None", "        if False:\n            return None"),
+    ("B3 redirect check removed", "        if not allowed(newurl, self.base):\n            return None",
+     "        if False:\n            return None"),
     ("B4 4 MiB cap removed", "    if len(raw) > ICON_FETCH_CAP:", "    if False:"),
     ("B5 allow-list is startswith", None, None),
+    # NWP-20261214-04: vendor icons.
+    ("B6 every entry fetched under main's base", 'bases.get(e.get("source") or "fdroid"))', "FDROID)"),
+    ("B7 an unlisted source falls back to main", 'bases.get(e.get("source") or "fdroid"))',
+     'bases.get(e.get("source") or "fdroid", FDROID))'),
+    ("B8 a redirect checked against main, not the fetch's base", "        if not allowed(newurl, self.base):",
+     "        if not allowed(newurl):"),
+    ("B9 a vendor fetch opens through main's handler", "(_OPENER if base == FDROID else _opener(base))", "_OPENER"),
+    ("B10 the host compare removed", " or u.netloc != b.netloc", ""),
 ]
 
 
@@ -181,11 +269,13 @@ def mutate():
     bad = 0
     with tempfile.TemporaryDirectory() as d:
         env = dict(os.environ, TMPDIR=d)
+        for f in ("trim-fdroid-index.py", "fdroid-vendor-repos.txt"):   # source_bases loads these beside the script
+            shutil.copy(os.path.join(os.path.dirname(os.path.abspath(SCRIPT)), f), d)
         for name, old, new in MUTANTS:
             if old is None:
-                a = src.index("def allowed(url):")
+                a = src.index("def allowed(url, base=FDROID):")
                 b = src.index("class _RepoRedirects")
-                m = src[:a] + 'def allowed(url):\n    return url.startswith("https://f-droid.org/repo/")\n\n\n' + src[b:]
+                m = src[:a] + 'def allowed(url, base=FDROID):\n    return url.startswith(base + "/")\n\n\n' + src[b:]
             elif src.count(old) != 1:
                 print("MUTANT DID NOT APPLY: %s" % name)
                 bad += 1

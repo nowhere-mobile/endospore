@@ -71,7 +71,7 @@ n=$(printf '%s\n' "$body" | blk "$pos")
 # it would repeat that. Over the CONFIRM thread's non-comment lines, from its CONFIRM line to its start(): the body
 # is written once, by the pinned repaint; lastBill[0] and lastEnt[0] are never assigned; and CONFIRM is its only
 # daemon call. Across buildStorageCard, a GET-BILLING request is built exactly once, in any send form.
-repaint='                                    if (lastBill[0] != null) body.setText(formatBilling(lastBill[0], lastEnt[0]));'
+repaint='                                    if (lastBill[0] != null) body.setText(billingShown(formatBilling(lastBill[0], lastEnt[0])));'
 creg=$(printf '%s\n' "$body" | awk '
   !on && $0 == "                            final String r = sendDaemon(WalletRepairCopy.CONFIRM_REQUEST);" { on = 1 }
   on && $0 == "                        }, \"nowhere-wallet-repair\").start();" { print "-- the CONFIRM thread ends --"; exit }

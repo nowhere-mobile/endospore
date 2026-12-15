@@ -356,7 +356,7 @@ func TestBackupJoinSixTapsOneFollowUp(t *testing.T) {
 	if n := f.hook.count(); n != 1 {
 		t.Errorf("queuedSaveStart called %d time(s), want exactly 1", n)
 	}
-	if n := strings.Count(logged, "queued save started"); n != 1 {
+	if n := strings.Count(logged, "[logind] queued save started (follow-up)\n"); n != 1 {
 		t.Errorf("%d started lines, want 1; stderr was %q", n, logged)
 	}
 	if bjArmed() {
@@ -500,5 +500,154 @@ func TestQueuedSaveExpires(t *testing.T) {
 	}
 	if bjArmed() {
 		t.Error("queuedSaveArmed stayed set after the waiter ended")
+	}
+}
+
+// NWP-20261230-25: a Back up now refused at the dispatcher's TryLock during a live roaming session queues one Back up
+// now that starts once the lock is free, and replies BUSY session-lock-queued.
+
+// bjLockHook stands in for queuedSaveStart and keeps the real start's lock rule: BUSY while sessionMu is held, else
+// one accepted start. It counts both.
+type bjLockHook struct {
+	mu            sync.Mutex
+	asks, started int
+}
+
+func (h *bjLockHook) start(string) string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.asks++
+	if !sessionMu.TryLock() {
+		return "BUSY"
+	}
+	sessionMu.Unlock()
+	h.started++
+	return "OK"
+}
+
+func (h *bjLockHook) count() (asks, started int) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.asks, h.started
+}
+
+// bjHeldTaps sends each request through handleLogin while sessionMu is held, and returns the replies. The lock is
+// released on every path, a failed reply included.
+func bjHeldTaps(t *testing.T, dest string, reqs ...string) []string {
+	t.Helper()
+	var got []string
+	sessionMu.Lock()
+	defer sessionMu.Unlock()
+	for _, req := range reqs {
+		got = append(got, busyReplyHeldAt(t, 5*time.Second, dest, req))
+	}
+	return got
+}
+
+func TestBackupQueueAtSessionLockQueuesOne(t *testing.T) {
+	const profile = "bj-lockqueue"
+	f := bjFixture(t, profile)
+	h := &bjLockHook{}
+	queuedSaveStart = h.start
+	// A save that landed a minute before the tap: it is not the save the tap asks for, so the waiter must not drop.
+	lastLandedSealStartedAt.Store(f.after - 60)
+	bjSessionFree(t)
+	var replies []string
+	var heldAsks, heldStarts, heldWaiters int
+	logged := captureStderr(t, func() {
+		func() {
+			sessionMu.Lock()
+			defer sessionMu.Unlock()
+			for i := 0; i < 2; i++ {
+				replies = append(replies, busyReplyHeldAt(t, 5*time.Second, f.dest, "BACKUP\n"))
+			}
+			time.Sleep(20 * queuedSavePoll) // the waiter ticks while the lock is held and must not start a save
+			heldAsks, heldStarts = h.count()
+			heldWaiters = f.tr.count("queued-backup")
+		}()
+		f.bjWaiterEnds(t)
+	})
+	for i, got := range replies {
+		if got != "BUSY session-lock-queued" {
+			t.Errorf("tap %d while sessionMu is held replied %q, want exactly BUSY session-lock-queued", i, got)
+		}
+	}
+	if heldWaiters != 1 {
+		t.Errorf("two taps left %d queued-backup waiter(s) running, want exactly 1", heldWaiters)
+	}
+	if heldStarts != 0 {
+		t.Errorf("the queued save started %d time(s) while sessionMu was held", heldStarts)
+	}
+	if heldAsks == 0 {
+		t.Errorf("the waiter never asked to start while sessionMu was held: it did not wait at the lock")
+	}
+	if _, started := h.count(); started != 1 {
+		t.Errorf("the queued save started %d time(s) after sessionMu was free, want exactly 1; stderr was %q", started, logged)
+	}
+	for _, line := range []string{
+		"[logind] manual backup queued behind the session lock: queued\n",
+		"[logind] manual backup queued behind the session lock: already queued\n",
+		"[logind] queued save started (session-lock)\n",
+	} {
+		if n := strings.Count(logged, line); n != 1 {
+			t.Errorf("%q logged %d time(s), want once; stderr was %q", line, n, logged)
+		}
+	}
+	if strings.Contains(logged, "refused BUSY") || strings.Contains(logged, "queued save dropped") {
+		t.Errorf("a queued tap was refused or dropped; stderr was %q", logged)
+	}
+	if strings.Contains(logged, profile) {
+		t.Errorf("a line named the session's profile; stderr was %q", logged)
+	}
+	if bjArmed() {
+		t.Error("queuedSaveArmed stayed set after the waiter ended")
+	}
+}
+
+// TestBackupQueueAtSessionLockNeedsARoamingSession: with no session, a throwaway or an offline session there is
+// nothing to queue, and the reply stays the bare BUSY with its NWP-20261225-19 line.
+func TestBackupQueueAtSessionLockNeedsARoamingSession(t *testing.T) {
+	cases := []struct {
+		name  string
+		stage func(dest string)
+	}{
+		{"no session", func(dest string) { os.Remove(filepath.Join(dest, ".roamsession")) }},
+		{"a local session", markLocalSession},
+		{"an offline session", markOfflineSession},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			f := bjFixture(t, "bj-lockbare")
+			c.stage(f.dest)
+			bjSessionFree(t)
+			var got []string
+			logged := captureStderr(t, func() { got = bjHeldTaps(t, f.dest, "BACKUP\n") })
+			if got[0] != "BUSY" {
+				t.Errorf("BACKUP while sessionMu is held replied %q, want exactly BUSY", got[0])
+			}
+			if n := strings.Count(logged, "[logind] manual backup refused BUSY: session-lock\n"); n != 1 {
+				t.Errorf("the refusal logged %d time(s), want once; stderr was %q", n, logged)
+			}
+			if strings.Contains(logged, "queued behind the session lock") {
+				t.Errorf("a tap with nothing to save was queued; stderr was %q", logged)
+			}
+			if n := f.tr.count("queued-backup"); n != 0 || bjArmed() {
+				t.Errorf("a waiter was armed: %d live, armed %v", n, bjArmed())
+			}
+		})
+	}
+}
+
+// TestBackupQueueAtSessionLockDeleteControl: DELETE at the same lock with the same live session is not queued.
+func TestBackupQueueAtSessionLockDeleteControl(t *testing.T) {
+	f := bjFixture(t, "bj-lockdelete")
+	bjSessionFree(t)
+	var got []string
+	logged := captureStderr(t, func() { got = bjHeldTaps(t, f.dest, "DELETE\n") })
+	if got[0] != "BUSY" {
+		t.Errorf("DELETE while sessionMu is held replied %q, want exactly BUSY", got[0])
+	}
+	if strings.Contains(logged, "manual backup") || f.tr.count("queued-backup") != 0 || bjArmed() {
+		t.Errorf("a DELETE at the session lock touched the backup queue; stderr was %q", logged)
 	}
 }

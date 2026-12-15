@@ -138,6 +138,7 @@ settings(){
   return 0
 }
 cmd(){ echo "cmd $*" >> "$ROOT/cmdcalls"; return 0; }
+pkg_live_pids(){ :; }   # NWP-20261230-16: the bootwake process count; test-bootwake.sh runs the real one
 app_process(){
   echo "helper $3 $4 $5" >> "$ROOT/calls"
   [ -e "$ROOT/helperfail" ] && return 0

@@ -388,14 +388,16 @@ func recWireAddIns(f, ins, kind string) error {
 // rec-save: the fold at each save, and the commit after the push
 // ---------------------------------------------------------------------------------------------------
 
-// recSaveRun is the rec-save verb: args are <store> <profile> <pass> <call|sms|commit>. It returns the exit code (the
-// header's list). The sms kind is recSaveText (rec_text_save.go), both text kinds from one sms-rows stdin.
+// recSaveRun is the rec-save verb: args are <store> <profile> <pass> <call|sms|contact|event|commit>. It returns the
+// exit code (the header's list). The sms kind is recSaveText (rec_text_save.go), both text kinds from one sms-rows
+// stdin; the contact and event kinds are recSaveRecord (rec_record_save.go, NWP-20261229-03).
 func recSaveRun(args []string, in io.Reader, out io.Writer) int {
 	if convergeMode() != cvOn {
 		return 3
 	}
-	if len(args) != 4 || strings.Contains(args[1], "#") || (args[3] != "call" && args[3] != "sms" && args[3] != "commit") {
-		fmt.Fprintln(out, "rec save: refused (usage: rec-save <store> <profile> <pass> <call|sms|commit>)")
+	if len(args) != 4 || strings.Contains(args[1], "#") || (args[3] != "call" && args[3] != "sms" && args[3] != "contact" &&
+		args[3] != "event" && args[3] != "commit") {
+		fmt.Fprintln(out, "rec save: refused (usage: rec-save <store> <profile> <pass> <call|sms|contact|event|commit>)")
 		return 2
 	}
 	base, bare, pass := args[0], args[1], args[2]
@@ -403,7 +405,12 @@ func recSaveRun(args []string, in io.Reader, out io.Writer) int {
 	_ = base // store I/O is roamd's: rec-save reads local files only
 	switch args[3] {
 	case "commit":
-		return recSaveCommit(out, f, recBaseFile(bare, pass, "sms"), recBaseFile(bare, pass, "mms"))
+		return recSaveCommit(out, f, recBaseFile(bare, pass, "sms"), recBaseFile(bare, pass, "mms"),
+			recBaseFile(bare, pass, "contact"), recBaseFile(bare, pass, "event"))
+	case "contact":
+		return recSaveRecord(out, recRecordContact, bare, pass, recBaseFile(bare, pass, "contact"), in)
+	case "event":
+		return recSaveRecord(out, recRecordEvent, bare, pass, recBaseFile(bare, pass, "event"), in)
 	case "sms":
 		return recSaveText(out, bare, pass, recBaseFile(bare, pass, "textkey"), recBaseFile(bare, pass, "sms"),
 			recBaseFile(bare, pass, "mms"), in)
@@ -411,10 +418,10 @@ func recSaveRun(args []string, in io.Reader, out io.Writer) int {
 	return recSaveCall(out, bare, pass, recBaseFile(bare, pass, "callkey"), f, in)
 }
 
-// recSaveCommit renames every pending base over its base (fs: the call, sms and mms base tables, in that order): the
-// one push of `#rec` has landed. A base with no ".next" is skipped. `ok n=<k>` names how many advanced, `none` that
-// none was pending; a rename or a stat that fails stops at that base, prints `failed` and leaves the rest pending for a
-// later commit.
+// recSaveCommit renames every pending base over its base (fs: the call, sms, mms, contact and event base tables, in
+// that order): the one push of `#rec` has landed. A base with no ".next" is skipped. `ok n=<k>` names how many
+// advanced, `none` that none was pending; a rename or a stat that fails stops at that base, prints `failed` and leaves
+// the rest pending for a later commit.
 func recSaveCommit(out io.Writer, fs ...string) int {
 	n := 0
 	for _, f := range fs {

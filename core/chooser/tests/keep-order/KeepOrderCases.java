@@ -25,6 +25,13 @@ public final class KeepOrderCases {
 
     static List<String> l(String... s) { return Arrays.asList(s); }
 
+    /** The packages stored as Auto, in file order: the order the Auto sweep installs them in. */
+    static List<String> autoOrder(String t) {
+        List<String> x = new ArrayList<>();
+        for (String ln : KeepOrder.lines(t)) if ("auto".equals(KeepOrder.modeOf(ln))) x.add(KeepOrder.keyOf(ln));
+        return x;
+    }
+
     static List<String> sortedLines(String t) {
         List<String> x = new ArrayList<>(KeepOrder.lines(t));
         Collections.sort(x);
@@ -88,6 +95,86 @@ public final class KeepOrderCases {
             for (String ln : KeepOrder.lines(r1)) head.add(KeepOrder.keyOf(ln));
             eq("reorder property " + k + ": the named lead, in order", o, head.subList(0, o.size()));
         }
+
+        // ---- reorderWithin (NWP-20261229-01): one group's lines refilled in their own slots, every other line in place ----
+        String mixed = "i.one\tinstalled\n"
+                + "a.one\tauto\n"
+                + "o.one\tondemand\tgroup:play\n"
+                + "a.two\tauto\n"
+                + "i.two\tinstalled\n";
+        String swapped = KeepOrder.reorderWithin(mixed, l("a.two", "a.one"));
+        eq("reorderWithin: two Auto lines swap in their own slots; Installed and On-demand lines stay exactly where they were",
+                "i.one\tinstalled\na.two\tauto\no.one\tondemand\tgroup:play\na.one\tauto\ni.two\tinstalled\n", swapped);
+        List<String> before = KeepOrder.lines(mixed), after = KeepOrder.lines(swapped);
+        for (int i : new int[] { 0, 2, 4 })
+            eq("reorderWithin: the line at " + i + " (not Auto) keeps its exact position", before.get(i), after.get(i));
+        eq("reorderWithin: a name with no line is ignored (an Off row)",
+                "i.one\tinstalled\na.two\tauto\no.one\tondemand\tgroup:play\na.one\tauto\ni.two\tinstalled\n",
+                KeepOrder.reorderWithin(mixed, l("zz.off", "a.two", "yy.off", "a.one")));
+        eq("reorderWithin: a name given twice counts once",
+                "i.one\tinstalled\na.two\tauto\no.one\tondemand\tgroup:play\na.one\tauto\ni.two\tinstalled\n",
+                KeepOrder.reorderWithin(mixed, l("a.two", "a.two", "a.one")));
+        eq("reorderWithin: a package with two lines keeps both, together, in the group's slots",
+                "x\nb.two\tauto\ny\na.one\tauto\na.one\tinstalled\n",
+                KeepOrder.reorderWithin("x\na.one\tauto\ny\na.one\tinstalled\nb.two\tauto\n", l("b.two", "a.one")));
+        eq("reorderWithin: the group already in order changes nothing", mixed,
+                KeepOrder.reorderWithin(mixed, l("a.one", "a.two")));
+        eq("reorderWithin: no names keep the file order", mixed, KeepOrder.reorderWithin(mixed, null));
+        eq("reorderWithin: an empty file stays empty", "", KeepOrder.reorderWithin("", l("a.one")));
+        eq("reorderWithin: blank lines dropped, CRLF read as line ends, a name with stray spaces matches",
+                "i.one\nb.two\na.one \tauto\n", KeepOrder.reorderWithin("i.one\r\n\r\na.one \tauto\n  \nb.two\n", l(" b.two ", "a.one")));
+        eq("reorderWithin: reorder itself is unchanged (named lines to the top)",
+                "a.two\tauto\na.one\tauto\ni.one\tinstalled\no.one\tondemand\tgroup:play\ni.two\tinstalled\n",
+                KeepOrder.reorder(mixed, l("a.two", "a.one")));
+        for (int k = 0; k < 40; k++) {
+            List<String> o = new ArrayList<>(names);
+            Collections.shuffle(o, rnd);
+            o = o.subList(0, rnd.nextInt(o.size() + 1));
+            String r2 = KeepOrder.reorderWithin(big, o);
+            eq("reorderWithin property " + k + ": the output holds exactly the input's lines", sortedLines(big), sortedLines(r2));
+            List<String> in = KeepOrder.lines(big), out = KeepOrder.lines(r2), named = new ArrayList<>();
+            for (int i = 0; i < in.size(); i++) {
+                if (o.contains(KeepOrder.keyOf(in.get(i)))) named.add(KeepOrder.keyOf(out.get(i)));
+                else eq("reorderWithin property " + k + ": an unnamed line keeps its slot " + i, in.get(i), out.get(i));
+            }
+            eq("reorderWithin property " + k + ": the named lines fill their slots in order", o, named);
+        }
+
+        // ---- RF-001 (NWP-20261229-01): an order write is checked against the file as it is when it LANDS ----
+        eq("modeOf: a bare package is installed", "installed", KeepOrder.modeOf("p.one"));
+        eq("modeOf: installed", "installed", KeepOrder.modeOf("p.one\tinstalled"));
+        eq("modeOf: auto", "auto", KeepOrder.modeOf("p.one\tauto"));
+        eq("modeOf: ondemand with a group token", "ondemand", KeepOrder.modeOf("p.one\tondemand\tgroup:play"));
+        eq("modeOf: a mode with stray spaces", "auto", KeepOrder.modeOf("  p.one\t auto \n"));
+        eq("modeOf: a word readAppModes does not know is installed", "installed", KeepOrder.modeOf("p.one\tkeep"));
+        // The delayed write: Installed is dragged to [i, a]; before that write runs on KEEP_ROW_WRITES, a's keep mode
+        // turns Auto (MODE_QUEUE), and the drained re-lay shows Auto as the file holds it, [a, x, y].
+        String file0 = "a.pkg\nx.pkg\tauto\ni.pkg\ny.pkg\tauto\n";
+        String file1 = "a.pkg\tauto\nx.pkg\tauto\ni.pkg\ny.pkg\tauto\n";
+        String late = KeepOrder.reorderWithin(file1, l("i.pkg", "a.pkg"), "installed");
+        eq("RF-001: a write that lands after a's mode turned Auto leaves the file as it is", file1, late);
+        eq("RF-001: ... so the Auto lines keep the order the re-lay showed (the sweep's order)",
+                autoOrder(file1), autoOrder(late));
+        eq("RF-001: ... which is [a, x, y]", l("a.pkg", "x.pkg", "y.pkg"), autoOrder(late));
+        eq("RF-001: the same write landing BEFORE the mode change moves the two Installed lines in their slots",
+                "i.pkg\nx.pkg\tauto\na.pkg\ny.pkg\tauto\n", KeepOrder.reorderWithin(file0, l("i.pkg", "a.pkg"), "installed"));
+        eq("RF-001: a named package stored with another mode keeps its slot; the rest of the group is reordered",
+                "i.two\tinstalled\na.one\tauto\no.one\tondemand\tgroup:play\na.two\tauto\ni.one\tinstalled\n",
+                KeepOrder.reorderWithin(mixed, l("i.two", "a.one", "i.one"), "installed"));
+        eq("RF-001: a package that joined the group since the drag is not named, so it keeps its slot",
+                "i.two\tinstalled\nb.new\na.one\tauto\ni.one\tinstalled\n",
+                KeepOrder.reorderWithin("i.one\tinstalled\nb.new\na.one\tauto\ni.two\tinstalled\n",
+                        l("i.two", "i.one"), "installed"));
+        eq("RF-001: a package with two lines is read by its last line, as readAppModes reads it (here installed: not Auto)",
+                "p.pkg\tauto\np.pkg\nx.pkg\tauto\n",
+                KeepOrder.reorderWithin("p.pkg\tauto\np.pkg\nx.pkg\tauto\n", l("x.pkg", "p.pkg"), "auto"));
+        eq("RF-001: ... and its last line Auto, both its lines move with it",
+                "x.pkg\tauto\np.pkg\np.pkg\tauto\n",
+                KeepOrder.reorderWithin("p.pkg\np.pkg\tauto\nx.pkg\tauto\n", l("x.pkg", "p.pkg"), "auto"));
+        eq("RF-001: the Off group (no mode) names nothing and changes nothing", mixed,
+                KeepOrder.reorderWithin(mixed, l("a.two", "a.one"), null));
+        eq("RF-001: a group still stored as dragged is written as the two-argument reorderWithin writes it", swapped,
+                KeepOrder.reorderWithin(mixed, l("a.two", "a.one"), "auto"));
 
         // ---- readText: the file I/O every keep-set and wake write reads through ----
         java.io.File tf = java.io.File.createTempFile("keeporder", ".txt");

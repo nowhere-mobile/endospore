@@ -151,6 +151,52 @@ public final class FleetSettingsCases {
                 && r.wifiLock() == null && !r.esimNote();
     }
 
+    /** An encoded NWPB container holding these sections. */
+    private static byte[] pdbOf(PdbContainer.Section... s) {
+        return PdbContainer.encode(Arrays.asList(s));
+    }
+
+    /** True when r is OK and its section of this type holds exactly want. */
+    private static boolean payloadIs(PdbContainer.Result r, int type, byte[] want) {
+        PdbContainer.Section s = r == null ? null : r.section(type);
+        return s != null && Arrays.equals(s.payload(), want);
+    }
+
+    private static boolean allZeroBytes(byte[] b) {
+        for (byte x : b) {
+            if (x != 0) return false;
+        }
+        return true;
+    }
+
+    /**
+     * A 1024-byte container with section 0x0001 twice and a valid checksum, built here from docs/owner-claim-spec.md
+     * section 2.1 (encode refuses a duplicate type), so decode reaches its duplicate check.
+     */
+    private static byte[] duplicateType() throws Exception {
+        byte[] c = new byte[1024];
+        c[0] = 0x4E;
+        c[1] = 0x57;
+        c[2] = 0x50;
+        c[3] = 0x42;
+        c[4] = 1;
+        c[5] = 2;
+        int totlen = 12 + 2 * (4 + 8) + 32;
+        c[6] = (byte) (totlen >>> 8);
+        c[7] = (byte) totlen;
+        for (int k = 0; k < 2; k++) {
+            int off = 12 + k * 12;
+            c[off + 1] = 0x01;
+            c[off + 3] = 8;
+            System.arraycopy(seq(8, 0x20 + 8 * k), 0, c, off + 4, 8);
+        }
+        java.security.MessageDigest md = java.security.MessageDigest.getInstance("SHA-256");
+        md.update("nowhere-pdb-v1|".getBytes(StandardCharsets.US_ASCII));
+        md.update(c, 0, totlen - 32);
+        System.arraycopy(md.digest(), 0, c, totlen - 32, 32);
+        return c;
+    }
+
     public static void main(String[] args) {
         run("S1", () -> {
             byte[] o = obj(UNIT, 0x01020304L, SIX);
@@ -404,6 +450,120 @@ public final class FleetSettingsCases {
             byte[] o265 = obj(UNIT, 1, e265);
             check("S10", o265.length == 361, "ENTLEN 265 makes a 361-byte object");
             status("S10", v(o265), FleetSettings.Status.TOO_LARGE, "ENTLEN 265, validly signed");
+        });
+
+        run("S11", () -> {
+            byte[] er = seq(64, 0x50);
+            byte[] slot = seq(82, 0x90);
+            byte[] pdb = pdbOf(new PdbContainer.Section(0x0001, er), new PdbContainer.Section(0x0004, slot));
+            byte[] pdbCopy = pdb.clone();
+            byte[] in = obj(UNIT, 5, SIX);
+            byte[] inCopy = in.clone();
+            byte[] out = FleetSettings.pdbWith(pdb, in, RFC8032_TEST3_PUB, UNIT);
+            check("S11", out != null, "the six-entry SEQ 5 object is written beside 0x0001 and 0x0004");
+            check("S11", Arrays.equals(pdb, pdbCopy) && Arrays.equals(in, inCopy), "the input arrays are not changed");
+            PdbContainer.Result r = PdbContainer.decode(out);
+            check("S11", r.ok() && r.sections().size() == 3, "the result decodes OK with three sections");
+            check("S11", payloadIs(r, 0x0006, inCopy), "0x0006 is the incoming object byte for byte");
+            check("S11", payloadIs(r, 0x0001, er), "0x0001 is kept byte for byte");
+            check("S11", payloadIs(r, 0x0004, slot), "0x0004 is kept byte for byte");
+            FleetSettings.Result stored = FleetSettings.fromPdb(r, RFC8032_TEST3_PUB, UNIT);
+            check("S11", stored.ok() && stored.seq() == 5 && stored.callRelayAllowed(), "fromPdb reads SEQ 5");
+        });
+
+        run("S12", () -> {
+            byte[] er = seq(64, 0x50);
+            byte[] slot = seq(82, 0x90);
+            byte[] five = FleetSettings.pdbWith(
+                    pdbOf(new PdbContainer.Section(0x0001, er), new PdbContainer.Section(0x0004, slot)),
+                    obj(UNIT, 5, SIX), RFC8032_TEST3_PUB, UNIT);
+            check("S12", five != null, "the SEQ 5 container is written");
+            byte[] fiveCopy = five.clone();
+            check("S12", FleetSettings.pdbWith(five, obj(UNIT, 5, new byte[0]), RFC8032_TEST3_PUB, UNIT) == null,
+                    "SEQ 5 over the stored SEQ 5 -> no write");
+            check("S12", FleetSettings.pdbWith(five, obj(UNIT, 4, SIX), RFC8032_TEST3_PUB, UNIT) == null,
+                    "SEQ 4 over the stored SEQ 5 -> no write");
+            byte[] six = obj(UNIT, 6, hex("020100"));
+            byte[] out = FleetSettings.pdbWith(five, six, RFC8032_TEST3_PUB, UNIT);
+            check("S12", out != null, "SEQ 6 over the stored SEQ 5 -> written");
+            check("S12", Arrays.equals(five, fiveCopy), "the stored container is not changed");
+            PdbContainer.Result r = PdbContainer.decode(out);
+            check("S12", payloadIs(r, 0x0006, six), "0x0006 is the SEQ 6 object byte for byte");
+            check("S12", payloadIs(r, 0x0001, er) && payloadIs(r, 0x0004, slot), "0x0001 and 0x0004 are kept");
+            FleetSettings.Result stored = FleetSettings.fromPdb(r, RFC8032_TEST3_PUB, UNIT);
+            check("S12", stored.ok() && stored.seq() == 6, "fromPdb reads SEQ 6");
+            check("S12", !stored.callRelayAllowed() && stored.wifiLock() == null && !stored.esimNote(),
+                    "a setting SEQ 6 leaves out reads its absent meaning (replace whole, no merge)");
+            check("S12", Boolean.FALSE.equals(stored.gateLookOwnerOnly()), "the setting SEQ 6 carries is read");
+        });
+
+        run("S13", () -> {
+            byte[] in = obj(UNIT, 1, SIX);
+            byte[] noEr = pdbOf(new PdbContainer.Section(0x0004, seq(82, 0x90)));
+            check("S13", PdbContainer.decode(noEr).ok(), "the 0x0004-only container decodes OK");
+            check("S13", FleetSettings.pdbWith(noEr, in, RFC8032_TEST3_PUB, UNIT) == null,
+                    "a container with 0x0004 and no 0x0001 -> no write");
+
+            byte[] e264 = cat(new byte[] {0x07, (byte) 255}, new byte[255], new byte[] {0x08, 5}, new byte[5]);
+            byte[] o264 = obj(UNIT, 1, e264);
+            byte[] full = pdbOf(new PdbContainer.Section(0x0001, seq(512, 0)),
+                    new PdbContainer.Section(0x0004, seq(64, 0x30)), new PdbContainer.Section(0x0005, seq(64, 0x70)),
+                    new PdbContainer.Section(0x0007, seq(8, 0xA0)));
+            check("S13", o264.length == 360 && PdbContainer.decode(full).ok(),
+                    "the full container (0x0001 512, 0x0004 64, 0x0005 64, 0x0007 8) decodes OK");
+            check("S13", FleetSettings.verify(o264, RFC8032_TEST3_PUB, UNIT, 0).ok(), "the ENTLEN 264 object verifies");
+            check("S13", FleetSettings.pdbWith(full, o264, RFC8032_TEST3_PUB, UNIT) == null,
+                    "no room for an ENTLEN 264 object -> no write");
+
+            byte[] empty = new byte[1024];
+            check("S13", FleetSettings.pdbWith(empty, in, RFC8032_TEST3_PUB, UNIT) == null,
+                    "an EMPTY (all-zero) container -> no write");
+            check("S13", allZeroBytes(empty), "the EMPTY container is not changed");
+            byte[] rnd = new byte[1024];
+            new Random(13).nextBytes(rnd);
+            check("S13", FleetSettings.pdbWith(rnd, in, RFC8032_TEST3_PUB, UNIT) == null,
+                    "a random 1024-byte container -> no write");
+            check("S13", FleetSettings.pdbWith(null, in, RFC8032_TEST3_PUB, UNIT) == null, "a null container -> no write");
+
+            byte[] dup = duplicateType();
+            check("S13", PdbContainer.decode(dup).status() == PdbContainer.Status.DUPLICATE_TYPE,
+                    "the duplicate-type container decodes DUPLICATE_TYPE");
+            check("S13", FleetSettings.pdbWith(dup, in, RFC8032_TEST3_PUB, UNIT) == null,
+                    "a container with a duplicate type -> no write");
+
+            byte[] good = pdbOf(new PdbContainer.Section(0x0001, seq(64, 0x50)));
+            check("S13", FleetSettings.pdbWith(good, signed(body(0, UNIT, 1, SIX), RFC8032_TEST2_SEED),
+                    RFC8032_TEST3_PUB, UNIT) == null, "another key's object -> no write");
+            check("S13", FleetSettings.pdbWith(good, obj(OTHER, 1, SIX), RFC8032_TEST3_PUB, UNIT) == null,
+                    "another unit's object -> no write");
+            check("S13", FleetSettings.pdbWith(good, null, RFC8032_TEST3_PUB, UNIT) == null,
+                    "a null incoming -> no write");
+            check("S13", FleetSettings.pdbWith(good, in, RFC8032_TEST3_PUB, UNIT) != null,
+                    "the same container and a good object -> written (the refusals above are the input's)");
+        });
+
+        run("S14", () -> {
+            byte[] er = seq(64, 0x50);
+            byte[] t2 = signed(body(0, UNIT, 9, SIX), RFC8032_TEST2_SEED);
+            byte[] pdb = pdbOf(new PdbContainer.Section(0x0001, er), new PdbContainer.Section(0x0004, seq(82, 0x90)),
+                    new PdbContainer.Section(0x0006, t2));
+            status("S14", FleetSettings.fromPdb(PdbContainer.decode(pdb), RFC8032_TEST3_PUB, UNIT),
+                    FleetSettings.Status.BAD_SIG, "the stored TEST 2 object fails verify under the TEST 3 key");
+            byte[] one = obj(UNIT, 1, SIX);
+            byte[] out = FleetSettings.pdbWith(pdb, one, RFC8032_TEST3_PUB, UNIT);
+            check("S14", out != null, "a verified SEQ 1 object replaces a stored object that no longer verifies");
+            PdbContainer.Result r = PdbContainer.decode(out);
+            check("S14", payloadIs(r, 0x0006, one) && payloadIs(r, 0x0001, er), "0x0006 replaced, 0x0001 kept");
+
+            byte[] e264 = cat(new byte[] {0x07, (byte) 255}, new byte[255], new byte[] {0x08, 5}, new byte[5]);
+            byte[] o264 = obj(UNIT, 1, e264);
+            byte[] er512 = seq(512, 0);
+            byte[] big = FleetSettings.pdbWith(pdbOf(new PdbContainer.Section(0x0001, er512)), o264,
+                    RFC8032_TEST3_PUB, UNIT);
+            check("S14", big != null, "an ENTLEN 264 object fits beside a 512-byte 0x0001 with no 0x0004");
+            PdbContainer.Result rb = PdbContainer.decode(big);
+            check("S14", payloadIs(rb, 0x0006, o264) && payloadIs(rb, 0x0001, er512),
+                    "the 360-byte object and the 512-byte 0x0001 are both held byte for byte");
         });
 
         run("D1", () -> {

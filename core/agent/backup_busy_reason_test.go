@@ -130,9 +130,10 @@ func TestHandleBackupLogsItsRefusal(t *testing.T) {
 }
 
 // NWP-20261225-19: the dispatcher's own BUSY for BACKUP (another writer holds sessionMu) leaves one login.log line,
-// so a Back up now tap refused there is not silent. The reply stays a bare BUSY (ReplyCopy.backupBusy's generic
-// text). The DELETE control proves the line is BACKUP's alone: every other TryLock verb logs answerBusy's line instead
-// (NWP-20261226-07, TestBusyReplyTryLockLogged).
+// so a Back up now tap refused there is not silent. With no live roaming session the reply stays a bare BUSY
+// (ReplyCopy.backupBusy's generic text); with one, the tap is queued and the reply is BUSY session-lock-queued
+// (NWP-20261230-25, TestBackupQueueAtSessionLock*). The DELETE control proves the line is BACKUP's alone: every other
+// TryLock verb logs answerBusy's line instead (NWP-20261226-07, TestBusyReplyTryLockLogged).
 func TestBackupBusyAtSessionLockIsLogged(t *testing.T) {
 	const line = "[logind] manual backup refused BUSY: session-lock\n"
 	send := func(req string) (string, string) {
@@ -153,6 +154,25 @@ func TestBackupBusyAtSessionLockIsLogged(t *testing.T) {
 	if n := strings.Count(logged, line); n != 1 {
 		t.Errorf("BACKUP refused at the session lock logged %q %d time(s), want once; stderr was %q", line, n, logged)
 	}
+
+	t.Run("a live roaming session queues the tap", func(t *testing.T) {
+		f := bjFixture(t, "bbr-lockqueue")
+		bjSessionFree(t)
+		var got []string
+		logged := captureStderr(t, func() {
+			got = bjHeldTaps(t, f.dest, "BACKUP\n")
+			f.bjWaiterEnds(t)
+		})
+		if got[0] != "BUSY session-lock-queued" {
+			t.Fatalf("BACKUP while sessionMu is held replied %q, want exactly BUSY session-lock-queued", got[0])
+		}
+		if n := strings.Count(logged, "[logind] manual backup queued behind the session lock: queued\n"); n != 1 {
+			t.Errorf("the queued tap logged its line %d time(s), want once; stderr was %q", n, logged)
+		}
+		if strings.Contains(logged, line) {
+			t.Errorf("a queued tap was also logged as refused; stderr was %q", logged)
+		}
+	})
 
 	t.Run("DELETE control", func(t *testing.T) {
 		got, logged := send("DELETE\n")

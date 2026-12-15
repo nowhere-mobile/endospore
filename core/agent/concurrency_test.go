@@ -60,6 +60,8 @@ func TestConcurrentSafeCmd(t *testing.T) {
 		// NWP-20261021-07: the automatic-install and caller's-number switches and the install time -- one device-level
 		// file each, published by rename under deviceFlagMu.
 		"GET-OTA-TIME", "SET-OTA-AUTO", "SET-OTA-TIME", "GET-NOTICE-NUMBER", "SET-NOTICE-NUMBER",
+		// NWP-20261230-08: owner mode's call-relay switch, the NOTICE-NUMBER case (relay_flag.go).
+		"GET-RELAY-OWNER", "SET-RELAY-OWNER",
 		// NWP-20261016-45: the Location services switch -- the SET-SEAL-HOLD case; its one write is roamd's, ordered by
 		// the RW slot and re-checked under it (locClaimRefusal).
 		"APPLY-LOCATION",

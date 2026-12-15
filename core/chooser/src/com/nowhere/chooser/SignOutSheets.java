@@ -10,10 +10,15 @@ import java.util.List;
  * update card's "Sign out and install?" and the held apps' "Release ...?". Both are routine sheets. ProfileActivity
  * draws them with SheetDialog.confirm.
  *
+ * NWP-20261229-23: a Log off tapped during a call asks first (docs/product-decisions.md 2026-11-18, "logging off cuts
+ * the phone line", rule 2): endCall() is the warning sheet "End the call and log off?". Its green way out keeps the
+ * call and the session; its red-outlined risk ends the call and signs out. askBeforeLogoff decides when to show it.
+ *
  * The install texts come from OtaUpdate (installContext, installLines), so the sheet and OtaUpdate.installConfirm
  * cannot drift apart. The release texts are the old dialog's three paragraphs, word for word.
  *
- * ⚠ The tones and the install button's word are DRAFTS for Chester; the PR and the commit carry the mockup.
+ * ⚠ The tones, the install button's word and every endCall() text are DRAFTS for Chester; the PR and the commit carry
+ * the mockup.
  *
  * Pure java.util so a javac suite can compile it off the build host (core/vendor-common/bin/test-signout-sheets-java.sh).
  */
@@ -50,6 +55,30 @@ final class SignOutSheets {
     static final String RELEASE_UNTIL = " here until that device lets go.";
     // DRAFT (NWP-20261206-10): mockup for Chester
     static final String RELEASE_REACH = "Either way it takes a few minutes to reach your other device.";
+
+    // DRAFT (NWP-20261229-23): the decision's own question; its exact wording is for Chester
+    static final String END_CALL_TITLE = "End the call and log off?";
+    // DRAFT (NWP-20261229-23): mockup for Chester
+    static final String END_CALL_CONTEXT = "Logging off ends the call you're on.";
+    // DRAFT (NWP-20261229-23): mockup for Chester
+    static final String STAY_ON_CALL = "Stay on the call";
+    // DRAFT (NWP-20261229-23): mockup for Chester
+    static final String END_AND_LOG_OFF = "End call and log off";
+
+    /** NWP-20261229-23: does a Log off tap ask first? {@code inCall} is TelecomManager.isInCall(): TRUE asks; FALSE
+     *  and null (the check failed) sign out at once, as IdleLogoffReceiver proceeds on a failed check. */
+    static boolean askBeforeLogoff(Boolean inCall) {
+        return Boolean.TRUE.equals(inCall);
+    }
+
+    /** NWP-20261229-23: the Log off tap's question during a call. Warning: "Stay on the call" is the green way out and
+     *  changes nothing; "End call and log off" is the red-outlined risk. */
+    static PopupSheet.Confirm endCall() {
+        return new PopupSheet.Confirm(PopupSheet.Tone.WARNING, END_CALL_TITLE, END_CALL_CONTEXT,
+                new ArrayList<PopupSheet.Line>(),
+                Arrays.asList(new PopupSheet.Button(STAY_ON_CALL, PopupSheet.Style.GREEN_FILLED),
+                        new PopupSheet.Button(END_AND_LOG_OFF, PopupSheet.Style.RED_OUTLINED)));
+    }
 
     /** The update card's confirmation. {@code local} = a session that is not saved to the store, which a sign-out
      *  erases. Routine: "Sign out and install" is the green button, "Not now" is outlined. */

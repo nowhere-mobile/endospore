@@ -39,6 +39,24 @@ final class PlanChoice {
         return nowSec < (through + 1) * epochsec;
     }
 
+    /** NWP-20261214-09: where the Storage card's "a purchase is waiting" paragraph is in t, as {start, end}, or null when
+     *  it is not there. The card draws it in the body's ink colour rather than its grey, so a customer who has just paid
+     *  sees it (ticket NW-0e3f356b4351: it read as one more line of the grey text around it). From either opening to the
+     *  next blank line or the end. */
+    static int[] waitingSpan(CharSequence t) {
+        if (t == null) return null;
+        String s = t.toString();
+        int i = s.indexOf(WAITING_LIVE);
+        if (i < 0) i = s.indexOf(WAITING_NONE);
+        if (i < 0) return null;
+        int e = s.indexOf("\n\n", i);
+        return new int[] {i, e < 0 ? s.length() : e};
+    }
+
+    /** The two openings of that paragraph, as ProfileActivity.formatBilling writes them. */
+    static final String WAITING_LIVE = "Another purchase is waiting to start";
+    static final String WAITING_NONE = "A purchase is waiting to start";
+
     /** The daemon request for a redeem: plain CLAIM when the question was not put, CLAIM2 with the answer when it was. */
     static String claimRequest(String code, boolean ask, boolean keep) {
         if (!ask) return "CLAIM\n" + code + "\n";

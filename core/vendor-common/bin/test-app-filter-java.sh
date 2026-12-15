@@ -265,15 +265,16 @@ IFS= read -r -d '' P_PINNED <<'EOF'
     }
 EOF
 IFS= read -r -d '' P_AZ <<'EOF'
-                java.util.List<String> sorted = KeepOrder.keptFirst(pkgs, keptNow);
-                pkgs.clear();
-                pkgs.addAll(sorted);
-                // NWP-20261016-48: the rows after the kept block, A to Z by the label each row shows (the kept block keeps
-                // its dragged order, the install order). keptLabel is PackageManager work, so it runs here, on the list
-                // thread, as the Storage screen's label prefetch does.
-                final java.util.Map<String, String> otherLabels = new java.util.HashMap<>();
-                for (String p : pkgs) if (!keptNow.contains(p)) otherLabels.put(p, String.valueOf(keptLabel(p)));
-                java.util.List<String> listed = AppFilter.otherRowsAtoZ(pkgs, keptNow, otherLabels);
+                    } catch (Throwable ignore) {}
+                }
+                // NWP-20261012-06: the kept apps first, in keep-set order -- the order the automatic install works
+                // through, and the order the user drags. NWP-20261229-01 (docs/product-decisions.md, 2026-12-10): in four
+                // groups by keep mode, Installed, Auto, On-demand, each in the KEEP ORDER (Auto's is the sweep's order),
+                // then Off A to Z by the label each row shows (NWP-20261016-48), all in AppsTab.ordered. keptLabel is
+                // PackageManager work, so it runs here, on the list thread, as the Storage screen's label prefetch does.
+                for (String p : pkgs) rowLabels.put(p, String.valueOf(keptLabel(p)));
+                java.util.List<String> listed =
+                        AppsTab.ordered(pkgs, new java.util.ArrayList<>(rowModes.keySet()), rowModes, rowLabels);
                 pkgs.clear();
                 pkgs.addAll(listed);
                 // NWP-20261012-06: each kept row's "Wake for notifications" state, here and not per row on the UI
@@ -320,6 +321,7 @@ IFS= read -r -d '' P_FILL <<'EOF'
                     updateSummary.run();
                     // Only when drained: the enqueue call runs before setAppMode has written the keep-set.
                     if (MODE_PENDING.get() == 0) refreshPendingRow(ll, more, summary, pendingRowView, pendingShown, pendingTicket);
+                    if (MODE_PENDING.get() == 0) relayYourApps(list);
                     recount.run();
                     applyYourAppsFilter(list, search.getText(), count, filter[0]);
                 };
@@ -329,7 +331,7 @@ IFS= read -r -d '' P_FILL <<'EOF'
                 for (String p : pkgs)
                     list.addView(appKeepRow(p, sizes.get(p), Boolean.TRUE.equals(side.get(p)), onRowChange),
                             new LinearLayout.LayoutParams(MATCH, WRAP));
-                addYourAppsSections(list); // NWP-20261213-03: "Kept" above the kept rows, "Off" above the first row not kept
+                addYourAppsSections(list, pkgs, rowModes); // NWP-20261229-01: a header above each group's first row
                 applyYourAppsFilter(list, search.getText(), count, filter[0]); // NWP-20261016-48: a query typed while the list loaded
                 // NWP-20261117-40: the end of a sweep re-measures the sizes, redraws the summary line and recounts the
                 // install row. Before, only a drained mode change did, so after "Install pending apps now" the open
@@ -535,7 +537,7 @@ suite() {
   pinned "$p" "Your apps is presented with its head pinned"                            "$P_PRESENT"   || bad=1
   pinned "$p" "finishMenuScreen adds Back and presents a head outside the scroll"      "$P_FINISH"    || bad=1
   pinned "$p" "the head is above the ScrollView, not in it"                            "$P_PINNED"    || bad=1
-  pinned "$p" "the other rows go A to Z after keptFirst, on the list thread"           "$P_AZ"        || bad=1
+  pinned "$p" "the Off rows go A to Z after the kept groups (AppsTab.ordered), on the list thread" "$P_AZ" || bad=1
   pinned "$p" "with no apps the search is hidden"                                      "$P_EMPTY"     || bad=1
   pinned "$p" "a mode change re-applies the search, the rows take it, and a query typed while loading applies" "$P_FILL" || bad=1
   pinned "$p" "each row is searched by the label it shows and its package"             "$P_KEY"       || bad=1
@@ -661,7 +663,7 @@ mut "C24 hidden rows are counted as matches"          P 's/if \(hit\) \{ shown\+
 mut "C25 the search filters the whole screen"         P 's/if \(!applyYourAppsFilter\(list, s, count, filter\[0\]\)\) return;/if (!applyYourAppsFilter(ll, s, count, filter[0])) return;/' || fails=$((fails+1))
 mut "C26 the search scrolls away with the list"       P 's/        head\.addView\(searchRow, srlp\);/        ll.addView(searchRow, srlp);/' || fails=$((fails+1))
 mut "C27 hideKeyboard never drops the field's focus" P 's/            if \(clear && f != null\) f\.clearFocus\(\);\n//' || fails=$((fails+1))
-mut "C28 the labels sorted by package, not as shown"  P 's/otherLabels\.put\(p, String\.valueOf\(keptLabel\(p\)\)\);/otherLabels.put(p, p);/' || fails=$((fails+1))
+mut "C28 the labels sorted by package, not as shown"  P 's/rowLabels\.put\(p, String\.valueOf\(keptLabel\(p\)\)\);/rowLabels.put(p, p);/' || fails=$((fails+1))
 # the absence checks, each proven alone: C14 and C15 above, these three and C40 below sit on showYourApps lines no pin
 # covers (C14, C29, C30 and C40 in the seam between the head row's block and the count's)
 mut "C29 a bare EditText joins the head"              P 's/(        head\.addView\(searchRow, srlp\);\n)/$1        head.addView(new EditText(this));\n/' \
@@ -707,8 +709,8 @@ mut "C46 Your apps is never presented"                P 's/\n(        finishMenu
     "PIN   Your apps is presented with its head pinned" || fails=$((fails+1))
 mut "C47 Back does nothing"                           P 's/\n(            backLink\(back, onBack\);\n        \}\n        if \(head == null\))/\n            if (false)\n$1/' \
     "PIN   finishMenuScreen adds Back and presents a head outside the scroll" || fails=$((fails+1))
-mut "C48 the order block is commented out"            P 's/\n(                java\.util\.List<String> sorted = KeepOrder\.keptFirst\(pkgs, keptNow\);\n(?:.*\n){10}                \/\/ NWP-20261012-06: each kept row\x27s "Wake for notifications"[^\n]*\n)/\n                \/*\n$1                *\/\n/' \
-    "PIN   the other rows go A to Z after keptFirst, on the list thread" || fails=$((fails+1))
+mut "C48 the order block is commented out"            P 's/\n(                for \(String p : pkgs\) rowLabels\.put\(p, String\.valueOf\(keptLabel\(p\)\)\);\n(?:.*\n){4}                \/\/ NWP-20261012-06: each kept row\x27s "Wake for notifications"[^\n]*\n)/\n                \/*\n$1                *\/\n/' \
+    "PIN   the Off rows go A to Z after the kept groups (AppsTab.ordered), on the list thread" || fails=$((fails+1))
 mut "C49 with no apps the branch falls through"       P 's/\n(                    list\.addView\(empty\);\n(?:.*\n){3}                    return;\n)/\n                    if (false) {\n$1                    }\n/' \
     "PIN   with no apps the search is hidden" || fails=$((fails+1))
 mut "C50 no row is ever listed"                       P 's/\n(                for \(String p : pkgs\)\n                    list\.addView\(appKeepRow\()/\n                if (false)\n$1/' \

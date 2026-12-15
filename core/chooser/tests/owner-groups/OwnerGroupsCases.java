@@ -51,20 +51,24 @@ final class OwnerGroupsCases {
     }
 
     public static void main(String[] args) {
-        // COVER: every destination Owner settings had before the regroup, exactly once across the groups and the home.
+        // COVER: every destination Owner settings had before the regroup, and every one added since (NWP-20261230-12:
+        // relay), exactly once across the groups and the home.
         String[] today = {"sim", "inbox", "compose", "notices", "mobiledata", "appearance", "clock",
             "store", "backup", "passphrase", "system", "report", "leave"};
         eqa("COVER TODAY", OwnerGroups.TODAY, today);
+        eqa("ADDED", OwnerGroups.ADDED, "relay");
+        List<String> all = new ArrayList<>(Arrays.asList(today));
+        all.add("relay");
         List<String> seen = new ArrayList<>();
         for (String g : OwnerGroups.GROUPS) seen.addAll(Arrays.asList(OwnerGroups.rows(g)));
         seen.add(OwnerGroups.HOME_ROW);
-        for (String k : today) {
+        for (String k : all) {
             int n = 0;
             for (String s : seen) if (s.equals(k)) n++;
             check("COVER " + k, n == 1, k + " is placed " + n + " times, want once");
         }
-        for (String s : seen) check("COVER only", Arrays.asList(today).contains(s), s + " is not a destination of today's menu");
-        check("COVER count", seen.size() == today.length, seen.size() + " places, want " + today.length);
+        for (String s : seen) check("COVER only", all.contains(s), s + " is not a destination of today's menu or added since");
+        check("COVER count", seen.size() == all.size(), seen.size() + " places, want " + all.size());
 
         // ORDER: the groups and each group's rows.
         eqa("ORDER groups", OwnerGroups.GROUPS, "lines", "gate", "data", "phone");
@@ -76,7 +80,7 @@ final class OwnerGroupsCases {
         eqa("ORDER lines", OwnerGroups.rows("lines"), "sim", "inbox", "compose", "notices", "mobiledata");
         eqa("ORDER gate", OwnerGroups.rows("gate"), "appearance", "clock");
         eqa("ORDER data", OwnerGroups.rows("data"), "store", "backup");
-        eqa("ORDER phone", OwnerGroups.rows("phone"), "passphrase", "system", "report");
+        eqa("ORDER phone", OwnerGroups.rows("phone"), "passphrase", "system", "report", "relay");
         eqa("ORDER unknown", OwnerGroups.rows("leave"));
 
         // WORDS: the decided titles and subtitles, byte for byte.
@@ -106,7 +110,7 @@ final class OwnerGroupsCases {
         for (String[] t : tiles) eqs("ICON_MAP tile " + t[0], OwnerGroups.tileIcon(t[0]), t[1]);
         String[][] rows = {{"sim", "ic_owner_lines"}, {"inbox", "ic_gate_message"}, {"compose", "ic_owner_compose"},
             {"notices", "ic_owner_bell"}, {"mobiledata", "ic_owner_bars"}, {"appearance", ""}, {"clock", ""},
-            {"store", ""}, {"backup", ""}, {"passphrase", ""}, {"system", ""}, {"report", ""}, {"leave", ""}};
+            {"store", ""}, {"backup", ""}, {"passphrase", ""}, {"system", ""}, {"report", ""}, {"relay", ""}, {"leave", ""}};
         for (String[] r : rows) eqs("ICON_MAP row " + r[0], OwnerGroups.rowIcon(r[0]), r[1]);
 
         // PALETTE: the thirteen B3 roles, LIGHT then DARK.

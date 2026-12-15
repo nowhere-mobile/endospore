@@ -107,6 +107,12 @@ public class ReplyCopyCases {
         check(userop.equals(ReplyCopy.backupBusy("BUSY user-op-waiting")), "backupBusy(user-op-waiting)");
         check(signin.equals(ReplyCopy.backupBusy("BUSY  login ")), "backupBusy(blanks trimmed)");
         check(generic.equals(ReplyCopy.backupBusy("BUSY")), "backupBusy(bare BUSY)");
+        // NWP-20261230-25: a save queued behind the session lock starts by itself, so its words hold no retry.
+        final String queued = "Your save will start by itself as soon as the phone finishes what it's doing now.";
+        check(queued.equals(ReplyCopy.backupBusy("BUSY session-lock-queued")), "backupBusy(session-lock-queued) exact words");
+        check(queued.equals(ReplyCopy.backupBusy("BUSY session-lock-queued\n")), "backupBusy(session-lock-queued, newline)");
+        check(!ReplyCopy.backupBusy("BUSY session-lock-queued").contains("Try again"), "backupBusy(session-lock-queued) has no Try again");
+        check(generic.equals(ReplyCopy.backupBusy("BUSY session-lock-queuedx")), "backupBusy(session-lock-queuedx) is not the token");
         check(generic.equals(ReplyCopy.backupBusy("BUSYlogin")), "backupBusy(BUSYlogin) is not a token");
         check(generic.equals(ReplyCopy.backupBusy("BUSY something-new")), "backupBusy(unknown token)");
         check(signin.equals(ReplyCopy.backupBusy("BUSY login\nBUSY seal-in-flight")), "backupBusy(multi-line: first line only)");

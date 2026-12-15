@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # test-discard-notice.sh [--mutate] -- runs the discard-notice tests (NWP-20261211-02, the agent half of slice 2 of
 # docs/multi-device-convergence.md: the winner per unit, the sealed discard record and its three verbs,
-# discard_notice.go; NWP-20261227-04: its record-kind entry); --mutate re-runs them against copies of
-# discard_notice.go and converge.go with each piece broken in turn, injected with `go test -overlay`, so the source
-# tree is never edited. Each mutant must be CONVICTED by a
+# discard_notice.go; NWP-20261227-04: its record-kind entry; NWP-20261230-03: its caller, rec-save's pending count
+# (rec_record_save.go) moved into the list and sealed by the landed `#rec` push); --mutate re-runs them against
+# copies of discard_notice.go, converge.go and rec_record_save.go with each piece broken in turn, injected with
+# `go test -overlay`, so the source tree is never edited. Each mutant must be CONVICTED by a
 # `--- FAIL` of the test named for it; one that does not apply, does not compile, or fails another test only counts
 # as a failure.
 set -uo pipefail
@@ -12,7 +13,7 @@ cd "$(dirname "$0")"
 W=$(mktemp -d) || exit 2
 trap 'rm -rf "$W"' EXIT
 export TMPDIR="$W" GOTMPDIR="$W"
-RUN_RE='DiscardNotice'
+RUN_RE='DiscardNotice|RecRecordSaveDiscardPending'
 
 out=$(go test -count=1 -run "$RUN_RE" -v . 2>&1); rc=$?
 report_plain_run "$rc" "$out" || exit 1
@@ -73,4 +74,18 @@ mut "N12 the record kind check removed" TestDiscardNoticeRecordEntry discard_not
   'if kind != "contact" && kind != "event" {' 'if false {'
 mut "N13 a record count of 0 accepted" TestDiscardNoticeRecordEntry discard_notice.go \
   'if n < 1 || n > discardNoticeRecordMax {' 'if n < 0 || n > discardNoticeRecordMax {'
+mut "K1 no pending count written" TestRecRecordSaveDiscardPending rec_record_save.go \
+  'if len(v.Discard) > 0 && recDiscardPendingWrite(' 'if false && recDiscardPendingWrite('
+mut "K2 the pending count not removed on entry (a stale count re-told)" TestRecRecordSaveDiscardPending rec_record_save.go \
+  $'\t\tos.Remove(pf) // a pending discard count' $'\t\t_ = pf // a pending discard count'
+mut "K3 the pending count moved on a refused push" TestDiscardNoticeRecPendingKeptOnRefusal discard_notice.go \
+  $'\tif dn == nil || !dn.landed || refused {\n\t\treturn\n\t}\n\tbare, scope := convergeSplit(dn.profile)\n\tif scope == "#rec" {\n\t\tdiscardNoticeMoveRecPending(bare, dn.pass)\n\t}' \
+  $'\tif dn == nil {\n\t\treturn\n\t}\n\tbare, scope := convergeSplit(dn.profile)\n\tif scope == "#rec" {\n\t\tdiscardNoticeMoveRecPending(bare, dn.pass)\n\t}\n\tif !dn.landed || refused {\n\t\treturn\n\t}'
+mut "K4 the pending count moved after the list is read (sealed by no push)" TestDiscardNoticeRecPendingSealed discard_notice.go \
+  $'\tif scope == "#rec" {\n\t\tdiscardNoticeMoveRecPending(bare, dn.pass)\n\t}\n\tb, err := os.ReadFile(discardListFile(bare, dn.pass))' \
+  $'\tb, err := os.ReadFile(discardListFile(bare, dn.pass))\n\tif scope == "#rec" {\n\t\tdiscardNoticeMoveRecPending(bare, dn.pass)\n\t}'
+mut "K5 the pending count moved for every scope" TestDiscardNoticeRecPendingOtherScopes discard_notice.go \
+  $'\tif scope == "#rec" {\n\t\tdiscardNoticeMoveRecPending' $'\tif scope == "#rec" || scope != "#rec" {\n\t\tdiscardNoticeMoveRecPending'
+mut "K6 a record id in the pending line" TestRecRecordSaveDiscardPending rec_record_save.go \
+  $'\tw, _ := json.Marshal(e.W)' $'\tw, _ := json.Marshal(fmt.Sprint(discard))'
 [ "$fails" -eq 0 ] && echo "== all mutations convicted" || { echo "== $fails mutation(s) not convicted"; exit 1; }

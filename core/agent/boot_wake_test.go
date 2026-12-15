@@ -42,6 +42,7 @@ func bootWakeFakes(t *testing.T) func() []bootWakeCall {
 		return "OK\n"
 	}
 	grantTailDelay = 0
+	convergeSettleFakes(t) // NWP-20261230-02: no wake here reaches a real convsettle op
 	return func() []bootWakeCall {
 		mu.Lock()
 		defer mu.Unlock()
@@ -315,5 +316,143 @@ func TestBootWakeVpnOnly_SourcePin(t *testing.T) {
 		"} else if bootWakeVpnOnlyAfterRestore(reply, pkg, uid) {",
 		`goSafe("bootwake-vpn", func() { bootWakeVpnOnly(dest, uid, pkg) })`) {
 		t.Error("restoreOdOne does not start the VPN-only bootwake as the else branch of the broadcast one")
+	}
+}
+
+// NWP-20261230-02: the settle op the daemon runs after a wake that sent something (convergeSettleSoon).
+
+type settleCall struct{ dest, name, pass, uid, se string }
+
+// convergeSettleIdle waits up to 5 s for the settle goroutine to end, and fails the test if it does not.
+func convergeSettleIdle(t *testing.T) {
+	t.Helper()
+	for end := time.Now().Add(5 * time.Second); ; {
+		convergeSettlePending.mu.Lock()
+		run := convergeSettlePending.running
+		convergeSettlePending.mu.Unlock()
+		if !run {
+			return
+		}
+		if time.Now().After(end) {
+			t.Fatal("the settle goroutine still runs after 5 s")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// convergeSettleFakes waits out any settle goroutine, sets convergeSettleDelay to 0 and replaces convergeSettleOp
+// with a recorder that answers OK. Its cleanup waits the goroutine out again before it restores both.
+func convergeSettleFakes(t *testing.T) func() []settleCall {
+	t.Helper()
+	convergeSettleIdle(t)
+	var mu sync.Mutex
+	var calls []settleCall
+	oldOp, oldDelay := convergeSettleOp, convergeSettleDelay
+	t.Cleanup(func() {
+		convergeSettleIdle(t)
+		convergeSettleOp, convergeSettleDelay = oldOp, oldDelay
+	})
+	convergeSettleOp = func(dest, name, pass, uid, se string) string {
+		mu.Lock()
+		defer mu.Unlock()
+		calls = append(calls, settleCall{dest, name, pass, uid, se})
+		return "OK\n"
+	}
+	convergeSettleDelay = 0
+	return func() []settleCall {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]settleCall(nil), calls...)
+	}
+}
+
+// settleSession writes a session marker for name as user uid in a fresh dest.
+func settleSession(t *testing.T, name, uid string) string {
+	t.Helper()
+	dest := t.TempDir()
+	if err := markRoamSession(dest, name, "pw-"+name, uid, "se-"+name); err != nil {
+		t.Fatal(err)
+	}
+	return dest
+}
+
+func TestConvergeSettleCall_AfterGrantTail(t *testing.T) {
+	bootWakeFakes(t)
+	got := convergeSettleFakes(t)
+	dest := settleSession(t, "cvsettle-grant", "10")
+	out := captureStderr(t, func() {
+		grantTail(dest, "10")
+		convergeSettleIdle(t)
+	})
+	want := []settleCall{{dest, "cvsettle-grant", "pw-cvsettle-grant", "10", "se-cvsettle-grant"}}
+	if c := got(); !reflect.DeepEqual(c, want) {
+		t.Fatalf("grantTail's wake (BOOTWAKE 2 3) ran the settle op %v, want once with the session's name and pass: %v", c, want)
+	}
+	if !strings.Contains(out, "[logind] convsettle user 10 -> OK (NWP-20261230-02)") || strings.Contains(out, "cvsettle-grant") {
+		t.Errorf("the settle log %q lacks the uid and the reply word, or names the profile", out)
+	}
+	// An app's own one-package wake after its restore runs one more settle.
+	bootWakePackage(dest, "10", "org.example.settleone")
+	convergeSettleIdle(t)
+	if c := got(); len(c) != 2 || c[1] != want[0] {
+		t.Errorf("a one-package wake that sent something did not run one more settle: %v", c)
+	}
+}
+
+func TestConvergeSettleCall_CoalescesWakes(t *testing.T) {
+	bootWakeFakes(t)
+	got := convergeSettleFakes(t)
+	convergeSettleDelay = 300 * time.Millisecond
+	dest := settleSession(t, "cvsettle-coalesce", "10")
+	start := time.Now()
+	grantTail(dest, "10")
+	time.Sleep(100 * time.Millisecond)
+	bootWakePackage(dest, "10", "org.example.settlecoal")
+	second := time.Now()
+	convergeSettleIdle(t)
+	took := time.Since(second)
+	if c := got(); len(c) != 1 {
+		t.Fatalf("two wakes inside the delay ran the settle op %d time(s), want once: %v", len(c), c)
+	}
+	if took < 250*time.Millisecond {
+		t.Errorf("the settle ran %v after the last wake (%v after the first), want the delay after the LAST wake",
+			took, time.Since(start))
+	}
+}
+
+func TestConvergeSettleCall_NothingSentNoOp(t *testing.T) {
+	bootWakeFakes(t)
+	got := convergeSettleFakes(t)
+	dest := settleSession(t, "cvsettle-none", "10")
+	for _, reply := range []string{"BOOTWAKE 0 0\n", "BOOTWAKE 0 3", "ERR-LIST", "ERR-PKG", "BOOTWAKE x 3", "BOOTWAKE 2"} {
+		bootWakeOp = func(dest, uid, pkg string) string { return reply }
+		grantTail(dest, "10")
+		bootWakePackage(dest, "10", "org.example.settlenone")
+		convergeSettleIdle(t)
+		if c := got(); len(c) != 0 {
+			t.Fatalf("the bootwake reply %q ran the settle op: %v", reply, c)
+		}
+	}
+}
+
+func TestConvergeSettleCall_OtherUidNoOp(t *testing.T) {
+	bootWakeFakes(t)
+	got := convergeSettleFakes(t)
+	other := settleSession(t, "cvsettle-other", "11")
+	none := t.TempDir()
+	out := captureStderr(t, func() {
+		grantTail(other, "10")
+		convergeSettleIdle(t)
+		grantTail(none, "10")
+		convergeSettleIdle(t)
+	})
+	if c := got(); len(c) != 0 {
+		t.Fatalf("a wake of user 10 ran the settle op while user 11 (or nobody) is signed in: %v", c)
+	}
+	if n := strings.Count(out, "[logind] convsettle: the woken session is not the signed-in one -- not run (NWP-20261230-02)"); n != 2 {
+		t.Errorf("want the fixed not-run line twice, got %d in %q", n, out)
+	}
+	if strings.Contains(out, "cvsettle-other") {
+		t.Errorf("the log %q names the profile", out)
 	}
 }

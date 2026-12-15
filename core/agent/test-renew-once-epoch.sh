@@ -47,7 +47,7 @@ one() { echo "(lambda r: r[0] if r[1] == 1 else None)(re.subn($1, $2, s, count=1
 mut "Q1 dueBy's periodic arm is renewalDue again" TestRenewOnce_E1_LapsedShortWallet \
   "$(one "r'(\t\treturn signOutRenewalDue\(w, nowEpoch\)\n\t\}\n\treturn )periodicRenewalDue\(w, nowEpoch\)'" "lambda m: m.group(1) + 'renewalDue(w, nowEpoch)'")"
 mut "Q2 the gate is <= instead of <" TestRenewOnce_E1_LapsedShortWallet \
-  "$(one "r'(func periodicRenewalDue\(w \*Wallet, nowEpoch int64\) bool \{\n\treturn w\.RenewedEpoch )< nowEpoch'" "lambda m: m.group(1) + '<= nowEpoch'")"
+  "$(one "r'(func periodicRenewalDue\(w \*Wallet, nowEpoch int64\) bool \{\n(?:\t[^\n]*\n|\n)*?\treturn w\.RenewedEpoch )< nowEpoch'" "lambda m: m.group(1) + '<= nowEpoch'")"
 mut "Q3 the sign-out rule is given the same gate" TestSignOutRenewal_ThePeriodicRuleIsUnchanged \
   "$(one "r'(func signOutRenewalDue\(w \*Wallet, nowEpoch int64\) bool \{\n\treturn w\.RenewedEpoch < nowEpoch )\|\| renewalDue'" "lambda m: m.group(1) + '&& renewalDue'")"
 mut "Q4 renewalDue itself is gated" "TestRenewalStillRunsWhenRentIsDue TestSignOutRenewal_ThePeriodicRuleIsUnchanged" \

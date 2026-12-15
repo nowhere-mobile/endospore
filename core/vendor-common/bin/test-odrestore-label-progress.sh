@@ -210,6 +210,7 @@ pidof() { :; }
 pkg_live_pids() { :; }
 grant_perms_for() { :; }
 keystore_register() { :; }
+ks_restage() { :; }   # NWP-20261215-05
 pm() { case "$*" in "list packages -U "*) echo "package:$srcunit uid:1110234" ;; esac; return 0; }
 reown_ext_appdata() { :; }
 od_extdata_watched() { reown_ext_appdata "$1"; restorecon -R -D "$ROOT/data/media/$uid/Android/data/$1" 2>>"$LOG"; }   # NWP-20261208-13: the no-count-file pair
@@ -218,8 +219,10 @@ acct_reload() { :; }
 sync_apply() { :; }
 a11y_apply() { :; }
 autofill_apply() { :; }
+compstate_apply() { :; }   # NWP-20261230-06
 shortcut_late() { :; }   # NWP-20261217-10
 od_hold_land_first() { return 0; }   # NWP-20261218-02
+od_gap_note() { echo 'live=no keys=none'; }   # NWP-20261230-11: the odrestore evidence line's helper
 cp() { command cp -R "$2" "$3"; }
 od_fetch_data() { return 0; }; od_listed() { return 1; }; od_block_app() { return 0; }; od_unblock_app() { :; }; od_pending_clear() { :; }; od_block_installed() { :; }; od_shipped_prep() { return 0; }; od_park_var() { :; }; od_unf_path() { echo "$STATE/odfetch.$1/unfetched.$2"; }   # NWP-20261130-03
 od_watched() { shift; "$@" 2>&1; }

@@ -94,10 +94,20 @@ restore-rec-set-sms|restore|"$STATE/recset-sms" >/dev/null|timeout -k 5 60|plain
 rec-save-sms|rec-save|NOWHERE_REC_OUT="$_st/out"|sms >>|plain||sms
 rec-save-call-drop|rec-save|call </dev/null|timeout -k 5 60|plain||call
 rec-save-sms-drop|rec-save|sms </dev/null|timeout -k 5 60|plain||sms
-rec-base-contact-empty|rec-base|contact </dev/null|timeout -k 5 30|plain||contact
-rec-base-contact-db|rec-base|nowhere_db_fix contacts-rows|timeout -k 5 30|plain||contact
-rec-base-event-empty|rec-base|event </dev/null|timeout -k 5 30|plain||event
-rec-base-event-db|rec-base|nowhere_db_fix calendar-rows|timeout -k 5 30|plain||event
+rec-base-contact-empty|rec-base|contact </dev/null|2>&1   # measure|plain||contact
+rec-base-contact-db|rec-base|nowhere_db_fix contacts-rows|2>&1   # measure|plain||contact
+rec-base-event-empty|rec-base|event </dev/null|2>&1   # measure|plain||event
+rec-base-event-db|rec-base|nowhere_db_fix calendar-rows|2>&1   # measure|plain||event
+rec-base-contact-empty-set|rec-base|contact </dev/null|NOWHERE_REC_SET_RC="$_rs"|plain||contact
+rec-base-contact-db-set|rec-base|nowhere_db_fix contacts-rows|NOWHERE_REC_SET_RC="$_rs"|plain||contact
+restore-rec-set-contact|restore|"$STATE/recset-contact" >/dev/null|timeout -k 5 60|plain|#rec|RECSETCONTACT
+rec-base-event-empty-set|rec-base|event </dev/null|NOWHERE_REC_SET_RC="$_rs"|plain||event
+rec-base-event-db-set|rec-base|nowhere_db_fix calendar-rows|NOWHERE_REC_SET_RC="$_rs"|plain||event
+restore-rec-set-event|restore|"$STATE/recset-event" >/dev/null|timeout -k 5 60|plain|#rec|RECSETEVENT
+rec-save-contact|rec-save|NOWHERE_REC_OUT="$_st/out"|contact >>|plain||contact
+rec-save-contact-drop|rec-save|contact </dev/null|timeout -k 5 60|plain||contact
+rec-save-event|rec-save|NOWHERE_REC_OUT="$_st/out"|event >>|plain||event
+rec-save-event-drop|rec-save|event </dev/null|timeout -k 5 60|plain||event
 push-sys|push|"$stage"|r=$?|plain|#sys|SYSSTAGE
 restore-sys|restore|NOWHERE_PHASE=accounts|"$hold"|plain|#sys|HOLD
 restore-keys|restore|NOWHERE_PHASE=keys|"$_krd"|bg|#keys|KRD
@@ -129,6 +139,8 @@ fixture() {
     STATE) printf '%s' "$D/state" ;;
     RECSET) printf '%s' "$D/state/recset" ;;     # NWP-20261225-04: rec_base_call's #rec restore
     RECSETSMS) printf '%s' "$D/state/recset-sms" ;;   # NWP-20261228-06: rec_base_sms's #rec restore
+    RECSETCONTACT) printf '%s' "$D/state/recset-contact" ;;   # NWP-20261229-04: rec_base_contact's #rec restore
+    RECSETEVENT) printf '%s' "$D/state/recset-event" ;;       # NWP-20261229-04: rec_base_event's #rec restore
     RECIN) printf '%s' "$D/state/recsave/in" ;;  # NWP-20261225-04: rec_save_call's stage ($_st)
     RECOUT) printf '%s' "$D/state/recsave/out" ;;
     MEDIA_SRC) printf '%s' /data/media/11 ;;

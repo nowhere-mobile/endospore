@@ -334,18 +334,25 @@ func restoreReceiptHead(ref string) string {
 // been decided. So: measure first, on a real pair of handsets, with the log line below.
 func seqGuardEnabled() bool { return os.Getenv("NOWHERE_SEQ_GUARD") == "1" }
 
-// seqGuardArmed reports whether the pre-walk STALE BASE refusal is armed for this push (NWP-20261228-03, slice 8's
-// guard timing in docs/multi-device-convergence.md section 10): NOWHERE_SEQ_GUARD=1, or NOWHERE_CONVERGE=1 for a push
-// that takes part in a convergence round (convergeScopeOn: an incremental seal of the vault, #de, #keys or #apps).
-// The carry folds what it can (convergePlan.exempt, checked first by the caller), so a push the round cannot fold is
-// refused, never published over another phone's head. Armed without the carry the guard wedges the losing phone's
-// sign-out, so the flag arms it only where the carry runs.
+// seqGuardArmed reports whether the STALE BASE refusal is armed for this push: NOWHERE_SEQ_GUARD=1 for every scope, or
+// NOWHERE_CONVERGE=1 for the incremental seals below. Measure and off arm nothing here. A full seal, #wallet and #rec
+// keep NOWHERE_SEQ_GUARD alone. The login daemon runs no push and exports no NOWHERE_CONVERGE; every push is roamd's,
+// which exports both flags.
 //
-// UNCHANGED ON PURPOSE: measure and off arm nothing here; the #media site after the walk and every scope outside
-// convergeScopeOn (#sys, #wallet, #rec, #media, a full seal) keep NOWHERE_SEQ_GUARD alone until slice 8's flip. The
-// login daemon runs no push and exports no NOWHERE_CONVERGE; every push is roamd's, which exports both flags.
+//   - The vault, #de, #keys and #apps (convergeScopeOn, NWP-20261228-03, slice 8's guard timing in
+//     docs/multi-device-convergence.md section 10): the round's carry folds what it can (convergePlan.exempt, checked
+//     first by the caller), so a push the round cannot fold is refused, never published over another phone's head.
+//   - #sys (NWP-20261230-10): section 9.1 makes #sys one first-wins unit and section 3.1 takes the stored copy when
+//     the remote moved, so a stale #sys base is refused before the walk and the stored copy stays.
+//   - #media with the essential carry on (NWP-20261230-10): section 9.1 keeps the media carry, and the 2026-12-03
+//     decision's M3 sets NOWHERE_SEQ_GUARD=1 everywhere. The site after the walk publishes when the carry folded the
+//     stored head in (mediaCarryRan) and refuses when it did not, as M3 will. With the carry off a #media push meets
+//     the pre-walk guard instead, where nothing folds the head, and the flag alone would wedge its sign-out: so the
+//     flag arms #media only where the carry runs, as it arms the four scopes above only where their carry runs.
 func seqGuardArmed(profile string) bool {
-	return seqGuardEnabled() || (convergeMode() == cvOn && convergeScopeOn(profile))
+	_, sc := convergeSplit(profile)
+	return seqGuardEnabled() || (convergeMode() == cvOn && (convergeScopeOn(profile) ||
+		(incrementalSeal() && (sc == "#sys" || (sc == "#media" && mediaEssentialCarryOn(profile))))))
 }
 
 // haveRestoreReceipt reports whether THIS session has a completion receipt for ref.

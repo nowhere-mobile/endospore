@@ -139,7 +139,7 @@ for c in ('OFFLINE_NOTE', 'SAVE_ROW', 'SAVE_TO_STORE', 'SAVE_NOTE', 'LOG_OFF_MOR
 
 count('N2', home, 'actions.setOrientation(LinearLayout.HORIZONTAL);')
 count('N2', home, 'actions.addView(sessionButton("Lock", true, () -> doColdLock()),')
-count('N2', home, 'actions.addView(sessionButton("Log off", false, () -> doLogoff()), olp);')
+count('N2', home, 'actions.addView(sessionButton("Log off", false, () -> logoffTapped()), olp);')
 count('N2', home, 'new LinearLayout.LayoutParams(0, dp(ProfileHomeFit.BUTTON), 1f)', 2)
 count('N2', home, 'olp.leftMargin = dp(10);')
 ok('N2', 0 <= home.find('case LOCK:') < home.find('case LOG_OFF: {')
@@ -170,8 +170,9 @@ ok('N7', 0 <= a < b < c, 'Save to your store (%d) < the note (%d) < "Log off…"
 
 count('N8', home, 'sessionButton("Save to your store", true, () -> doPromote())')
 count('N8', home, 'sessionButton(part == SessionTab.Part.LOG_OFF_MORE ? "Log off…" : "Log off", false,')
-count('N8', home, 'sessionButton("Log off", false, () -> doLogoff())')
-count('N8', home, '() -> doLogoff()', 2)
+count('N8', home, 'sessionButton("Log off", false, () -> logoffTapped())')
+count('N8', home, '() -> logoffTapped()', 2)
+count('N8', home, '() -> doLogoff()', 0)
 ok('N8', home.find('case LOG_OFF_MORE:') < home.find('case LOG_OFF_ALONE:') < home.find('"Log off…" : "Log off"'),
    'case LOG_OFF_MORE and case LOG_OFF_ALONE share the full-width button')
 count('N8', helpers.get('sessionSaveRow', ''), 'backUpLink.setText("Back up");')

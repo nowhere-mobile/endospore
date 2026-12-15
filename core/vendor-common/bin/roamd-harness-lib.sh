@@ -20,6 +20,9 @@
 #              error-cmd (the mutation command failed), error-empty (the copy is empty) or inert (the copy is unchanged)
 #   MUTJOBS    how many judges run at once (default 1, a positive integer)
 # RH_TIME=1 makes rh_time print its stamps on stderr.
+#
+# Two shell lists: rh_shells for the plain cases (every shell found) and rh_mut_shells for the judges (mksh, the
+# device's shell, alone when it is there; AGENTS.md "Mutate under the device shell", NWP-20261229-20).
 
 # rh_shells -> the shells found among bash, sh, dash and mksh, in that order, on one line with a leading space. A
 # shell whose resolved path is one already listed is left out, so a runner whose sh IS bash runs each case once.
@@ -34,6 +37,19 @@ rh_shells() {
   done
   [ -n "$out" ] || return 1
   printf '%s\n' "$out"
+}
+
+# rh_mut_shells -> the shells a mutant is judged under, on one line with a leading space like rh_shells: " mksh"
+# when rh_shells finds mksh, as AGENTS.md "Mutate under the device shell" asks (NWP-20261229-20). The plain cases
+# still run under every shell rh_shells finds. With no mksh it prints rh_shells' whole list and one line on stderr:
+# more work, never less coverage. Status 1 when rh_shells finds no shell.
+rh_mut_shells() {
+  local all
+  all=$(rh_shells 2>/dev/null) || return 1   # the suite's own rh_shells call prints the skip lines
+  case "$all " in
+    *" mksh "*) printf '%s\n' " mksh" ;;
+    *) echo "  note  mksh is not installed: mutants are judged under every shell found" >&2; printf '%s\n' "$all" ;;
+  esac
 }
 
 # rh_fn <script> <name> -> the block from the line `<name>() {` to the first line `}` after it. A name with no such

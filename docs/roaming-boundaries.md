@@ -35,7 +35,7 @@ sync, restored on login, wiped on power-off.
   keypair, its list of paired phones and its per-SIM profile switch are sealed in the vault's `Relay` field
   (`core/agent/relay_pair.go` `sealRelay`), so they roam with the profile. A switch turned off on any phone is off
   everywhere from that phone's next save. The relay itself is designed, not built (R4), and its flag
-  `NOWHERE_CALL_RELAY` is off on every ring (`NWP-20261217-16`).
+  `NOWHERE_CALL_RELAY` is off on every ring (`NWP-20261217-16`); a beta image's device owner can turn it on from Owner settings (docs/product-decisions.md 2026-12-13).
 
 The clean mechanism for full fidelity is the **per-user model** (see the session-lifecycle item in
 backlog.md): make each identity an Android user and roam its entire `/data/user/N`, which already

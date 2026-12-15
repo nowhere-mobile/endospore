@@ -143,13 +143,14 @@ suite() {  # suite <roamd.sh> <sh> [quiet] -> 0 all ok, 1 a case failed, 2 the h
       printf "%s='%s'\n" ROOT "$1" uid "$UID_" PKG "$PKG" op odrestore srcunit "$2" LOG "$1/roam.log" RES "$1/res" \
         ACCT_AUTH_PKG com.example.authenticator STATE "$1/state" C "$1/sim/calls"
       printf '%s\n' 'USERDIR="$ROOT/data/user/$uid"' "$ODH" "$PKGOK"
-      for t in am pidof pkg_live_pids reown_restored od_relabel grant_perms_for keystore_register reown_ext_appdata restorecon \
-               wait_acct_authenticator acct_reload sync_apply a11y_apply autofill_apply; do
+      for t in am pidof pkg_live_pids reown_restored od_relabel grant_perms_for keystore_register ks_restage reown_ext_appdata restorecon \
+               wait_acct_authenticator acct_reload sync_apply a11y_apply autofill_apply compstate_apply; do
         printf '%s() { echo "%s $*" >> "$C"; }\n' "$t" "$t"
       done
       printf '%s\n' 'vpn_preconsent_off() { :; }'
       printf '%s\n' 'shortcut_late() { :; }   # NWP-20261217-10'
       printf '%s\n' 'od_hold_land_first() { return 0; }   # NWP-20261218-02'
+      printf '%s\n' "od_gap_note() { echo 'live=no keys=none'; }   # NWP-20261230-11"
       cat <<'STUBS'
 # the hold's state at the instant of the external re-own: the order assertion for case 4
 reown_ext_appdata() {

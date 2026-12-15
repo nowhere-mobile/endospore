@@ -33,7 +33,8 @@ import java.util.Arrays;
  * NEVER THROWS, NEVER LOGS. verify() returns a Result for every input, null included. No toString prints more than the
  * status.
  *
- * Nothing calls this yet: nothing fetches, stores or applies a setting. Pure: java.* only, so
+ * Nothing calls this yet: nothing fetches or applies a setting, and pdbWith's caller, FleetStore, does not exist yet.
+ * Pure: java.* only, so
  * tests/fleet-settings/FleetSettingsCases.java compiles it with PdbContainer alone under javac.
  */
 final class FleetSettings {
@@ -249,6 +250,40 @@ final class FleetSettings {
         if (incoming == null || !incoming.ok()) return false;
         if (stored == null || !stored.ok()) return true;
         return incoming.seq() > stored.seq();
+    }
+
+    /**
+     * NWP-20261230-19: the container to write when incoming may replace the stored settings object, else null ("no
+     * write"). Never throws. docs/fleet-signed-objects.md section 3.3 ("Where it lives"): the object is stored in NWPB
+     * section 0x0006 byte for byte (answer 2, so it holds through a factory reset), and a verified object replaces the
+     * stored one whole. Answer 13: the floor is the SEQ of the stored object, so incoming is verified against it here and
+     * mayReplace is not called as well. A stored object that no longer verifies (another SET_PUB after re-enrolment)
+     * gives floor 0, so any verified object replaces it, as mayReplace says.
+     *
+     * Every step must pass: pdb decodes OK and holds section 0x0001 (no settings without an enrolment record; decode's
+     * not-OK statuses have no sections, so EMPTY and an unreadable container refuse here and never reach replace(),
+     * which would start fresh and drop the record); incoming verifies above the stored SEQ; replace() keeps every other
+     * section byte for byte. An object that does not fit (section 5's budget) or a duplicate type is null.
+     *
+     * The PersistentDataBlockManager write and its read-back are FleetStore's. The caller's arrays are never changed.
+     *
+     * @param pdb the 1024-byte container as read from the persistent data block
+     * @param incoming the fetched settings object
+     * @param setPub the raw 32-byte SET_PUB of the verified enrolment record
+     * @param erUnit the 16-byte UNIT of the verified enrolment record
+     * @return the new 1024-byte container, or null for "no write"
+     */
+    static byte[] pdbWith(byte[] pdb, byte[] incoming, byte[] setPub, byte[] erUnit) {
+        try {
+            PdbContainer.Result decoded = PdbContainer.decode(pdb);
+            if (decoded.section(PdbContainer.STYPE_FLEET_ER) == null) return null;
+            Result stored = fromPdb(decoded, setPub, erUnit);
+            Result in = verify(incoming, setPub, erUnit, stored.ok() ? stored.seq() : 0L);
+            if (!in.ok()) return null;
+            return PdbContainer.replace(pdb, new PdbContainer.Section(STYPE_FLEET_SETTINGS, incoming.clone()));
+        } catch (IllegalArgumentException | IllegalStateException e) {
+            return null;
+        }
     }
 
     private static Boolean tri(int v) {

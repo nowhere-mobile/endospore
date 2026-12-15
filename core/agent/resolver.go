@@ -10,7 +10,8 @@ package main
 // set, which sent every lookup to Cloudflare.
 //
 // NWP-20260904-12: the resolver also honours the device's PRIVATE DNS posture. nowhere_provision.sh sets
-// private_dns_mode=hostname + private_dns_specifier=dns.mullvad.net (strict DNS-over-TLS) so the network never
+// private_dns_mode=hostname + private_dns_specifier=dns.quad9.net (strict DNS-over-TLS; dns.mullvad.net until
+// NWP-20261214-06, and the gate moves a phone still on it at every start) so the network never
 // sees a query in plaintext -- but that setting lives in netd's resolver, which this cgo-less binary cannot
 // reach, so until this slice every agent lookup (store, gateway, OTA) went as plain UDP:53 to the network's own
 // resolvers, in every mode. The connectivity dump carries the posture per network (LinkProperties.toString(),

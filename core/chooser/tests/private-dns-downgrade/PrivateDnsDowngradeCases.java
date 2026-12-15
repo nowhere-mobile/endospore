@@ -11,6 +11,8 @@ import java.util.List;
  * NWP-20261122-07: the cases of test-private-dns-downgrade-java.sh, compiled with PrivateDnsDowngrade.java alone.
  * NWP-20261127-07: the surface (gate, session uid, none) and the session sequences S1-S8; R1, a retained dialog after a
  * restart of user 0's process (RF-001).
+ * NWP-20261214-06: H1-H7, a phone still on a retired host (dns.mullvad.net) is moved to the primary at start; an owner's
+ * host, the primary itself and an unset host are left alone, and the mode is never touched.
  */
 public class PrivateDnsDowngradeCases {
     static int fails = 0;
@@ -38,7 +40,8 @@ public class PrivateDnsDowngradeCases {
         final String[] mode;
         final boolean[] marker;
         final List<String> ops = new ArrayList<>();
-        boolean markFails, setFails;
+        boolean markFails, setFails, hostFails;
+        String host;
 
         FakeIo(String[] mode, boolean[] marker) { this.mode = mode; this.marker = marker; }
         FakeIo(String m, boolean marked) { this(new String[] { m }, new boolean[] { marked }); }
@@ -48,6 +51,13 @@ public class PrivateDnsDowngradeCases {
             ops.add("mode=" + m);
             if (setFails) return false;
             mode[0] = m;
+            return true;
+        }
+        @Override public String specifier() { return host; }
+        @Override public boolean setSpecifier(String h) {
+            ops.add("host=" + h);
+            if (hostFails) return false;
+            host = h;
             return true;
         }
         @Override public boolean marked() { return marker[0]; }
@@ -378,6 +388,40 @@ public class PrivateDnsDowngradeCases {
         rg.onStay(retained);
         eq("R1 the new prompt's Continue still downgrades", rg.onContinue(rUi2.lastShown), true);
         eq("R1 ... marker, then off", rIo.ops, Arrays.asList("mark", "mode=off"));
+
+        // 11. NWP-20261214-06: the retired host
+        FakeIo h1 = new FakeIo("hostname", false);
+        h1.host = "dns.mullvad.net";
+        eq("H1 a phone on dns.mullvad.net is moved", PrivateDnsDowngrade.moveRetiredHost(h1), true);
+        eq("H1 ... to dns.quad9.net", h1.host, "dns.quad9.net");
+        eq("H1 ... one write, the host only", h1.ops, Arrays.asList("host=dns.quad9.net"));
+        eq("H1 ... strict mode stays", h1.mode[0], "hostname");
+        FakeIo h2 = new FakeIo("hostname", false);
+        h2.host = "dns.quad9.net";
+        eq("H2 already on the primary: not moved", PrivateDnsDowngrade.moveRetiredHost(h2), false);
+        eq("H2 ... nothing written", h2.ops, new ArrayList<String>());
+        FakeIo h3 = new FakeIo("hostname", false);
+        h3.host = "dns.example.org";
+        eq("H3 an owner's own host: left alone", PrivateDnsDowngrade.moveRetiredHost(h3), false);
+        eq("H3 ... nothing written", h3.ops, new ArrayList<String>());
+        eq("H3 ... the host kept", h3.host, "dns.example.org");
+        FakeIo h4 = new FakeIo(null, false);
+        eq("H4 an unset host: left alone", PrivateDnsDowngrade.moveRetiredHost(h4), false);
+        eq("H4 ... nothing written", h4.ops, new ArrayList<String>());
+        FakeIo h5 = new FakeIo("hostname", false);
+        h5.host = "dns.mullvad.net";
+        h5.hostFails = true;
+        eq("H5 a write that does not land: false", PrivateDnsDowngrade.moveRetiredHost(h5), false);
+        FakeIo h6 = new FakeIo("off", true);
+        h6.host = "dns.mullvad.net";
+        eq("H6 a downgraded phone is moved too", PrivateDnsDowngrade.moveRetiredHost(h6), true);
+        eq("H6 ... and stays downgraded", h6.mode[0], "off");
+        eq("H6 ... the marker untouched", h6.marker[0], true);
+        eq("H6 ... the restore later brings strict mode back on the new host",
+                PrivateDnsDowngrade.restoreIfMarked(h6) && "hostname".equals(h6.mode[0]) && "dns.quad9.net".equals(h6.host),
+                true);
+        eq("H7 HOST_PRIMARY", PrivateDnsDowngrade.HOST_PRIMARY, "dns.quad9.net");
+        eq("H7 HOSTS_RETIRED", PrivateDnsDowngrade.HOSTS_RETIRED, Arrays.asList("dns.mullvad.net"));
 
         // 10. the words, verbatim from h49 #2 (the suite extracted them from the doc)
         List<String> e = Files.readAllLines(Paths.get(a[0]), StandardCharsets.UTF_8);

@@ -118,6 +118,7 @@ cutoff_prog() { :; }
 od_watched() { shift; "$@" 2>&1; }
 grant_perms_for() { :; }
 keystore_register() { :; }
+ks_restage() { :; }   # NWP-20261215-05
 # pm: an app with code -- `list packages -U ... <pkg>` lists the package's own line (the arm's NWP-20261122-03 read)
 # ... and hold_ondemand's two listings name none of this suite's packages (NWP-20261129-27).
 pm() { case "$*" in "list packages -U "*) echo "package:$srcunit uid:1110234" ;; "list packages -s -u") echo package:android ;; esac; return 0; }
@@ -130,8 +131,10 @@ sync_apply() { :; }
 vpn_preconsent_off() { :; }
 a11y_apply() { :; }
 autofill_apply() { :; }
+compstate_apply() { :; }   # NWP-20261230-06
 shortcut_late() { :; }   # NWP-20261217-10
 od_hold_land_first() { return 0; }   # NWP-20261218-02
+od_gap_note() { echo 'live=no keys=none'; }   # NWP-20261230-11: the odrestore evidence line's helper
 stat() { awk -v p="$3" '$1 == p {print $2; f=1} END{exit !f}' "$ROOT/sim/owners"; }
 cp() {
   _m=$(cat "$ROOT/sim/cp" 2>/dev/null)
@@ -185,6 +188,8 @@ EOF
   M_CE="[roamd] on-demand $PKG (ROOT/data/user/$UID_) merged canonical into existing hold, newest wins (NWP-20260922-09) DATE"
   M_XT="[roamd] on-demand $PKG (ROOT/data/media/$UID_/Android/data) merged canonical into existing ext hold, newest wins (NWP-20260922-09) DATE"
   M_OD="[roamd] odrestore $OD_PKG (ROOT/data/user/$OD_UID) restored+reowned DATE"
+  # NWP-20261230-11: the evidence line the arm writes first; od_gap_note is the fixed-token stub here
+  G_OD="[roamd] odrestore user $UID_: before its data: process running no, carried Keystore bundle none (NWP-20261230-11) DATE"
   F_OD="[roamd] odrestore $OD_PKG -> force-stopped pre-restore, rc=0 (gap process; hold exists) DATE"
   # NWP-20261202-16: the op's steps line, with no _ms here every ms field 0, and grant_perms_for a stub (shared3 none)
   S_OD="[roamd] odrestore steps user $UID_ one: stop=0 copy=0 pmread=0 grant=0 shared3=0:none a11y=0 autofill=0 keystore=0 shortcut=0 ext=0 total=0 code=yes reply=OK (NWP-20261202-16) DATE"
@@ -269,7 +274,8 @@ $(exp "$M_XT")"
     plant "$H/f.txt" payload; mkdir -p "$R/data/user/$OD_UID/$OD_PKG"
     echo "$R/data/user/$OD_UID/$OD_PKG $OD_OWNED" > "$R/sim/owners"
     run "$sh" "$R" od
-    chk "$L C6 odrestore: exactly today's three lines" eqv "$(cat "$R/roam.log")" "$(exp "$F_OD")
+    chk "$L C6 odrestore: exactly today's four lines" eqv "$(cat "$R/roam.log")" "$G_OD
+$(exp "$F_OD")
 $(exp "$M_OD")
 $S_OD"
     chk "$L C6 odrestore: the reply is OK $OD_PKG" eqv "$(cat "$R/res" 2>/dev/null)" "OK $OD_PKG"

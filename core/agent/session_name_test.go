@@ -22,7 +22,13 @@ import (
 // make the positive case untestable and the whole suite vacuous.
 func sessionNameConn(t *testing.T) (server net.Conn, client net.Conn) {
 	t.Helper()
-	dir := t.TempDir()
+	// A short dir of its own, not t.TempDir(): that path carries the (sub)test's name, and under a CI step's
+	// TMPDIR it passed the 108-byte sun_path limit, so bind failed EINVAL and all four cases skipped (pci-rc0565).
+	dir, err := os.MkdirTemp("", "sn")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
 	sock := filepath.Join(dir, "s")
 	ln, err := net.Listen("unix", sock)
 	if err != nil {

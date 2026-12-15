@@ -3,21 +3,27 @@ package com.nowhere.chooser;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Locale;
+import java.util.TimeZone;
+import java.util.function.LongFunction;
 
 /**
  * NWP-20261220-04: the cases of core/vendor-common/bin/test-discard-notice-java.sh, compiled with DiscardNoticeCopy
  * alone. Each check prints "ok <id> ..." or "FAIL <id> ..."; the exit status is the number of failures (capped).
  * The ids are the names the suite's mutants are convicted by:
  *   PARSE   the reply parser (0/1/n lines, END, NONE, ERR, bad lines, a cut reply)
- *   WORDS   the exact sentences, and no word says "phone"
+ *   WORDS   the exact sentences, and no word says "phone"; the notification (NWP-20261230-22): one card sentence per
+ *           entry with its app label, its winner and its formatted minute, at most 8 lines then "and <k> more.", the
+ *           same Entry through cardLine and notificationLine, and the time format (MEDIUM date, SHORT time, the zone)
  *   WON     an empty won label renders as "your other device"
  *   LOST    an empty lost label renders as "your other device"
- *   NAMES   several winners, both labels empty, the app-label fallback
+ *   NAMES   several winners (one line each), both labels empty, the app-label fallback
  *   DEDUP   the cursor and the told keys: a repeat read, two units in one minute, a restart
  *   RECORD  a record unit (NWP-20261227-04): #contact:<n> / #event:<n>, n 1-99999, no sign, no leading zero; a mixed
  *           reply keeps both lines, a line of an unknown kind drops alone
  *   RCARD   a record unit's sign-in card: count and kind, the losing and the winning device, never an app label
- *   RNOTE   a record unit's notification: its own count and kind alone, "items" beside other units
+ *   RNOTE   a record unit's notification line: its count and kind, "made on this device", its winner and minute,
+ *           never an app label; beside an app entry each keeps its own sentence
  */
 public final class DiscardNoticeCases {
     private static int fails;
@@ -88,36 +94,23 @@ public final class DiscardNoticeCases {
                 "the minute bounds");
 
         // ---- WORDS (exact sentences; the device rule's own words)
-        List<DiscardNoticeCopy.Entry> fromLynx = r2(e("a.one", "lynx", "", 10));
-        eq("WORDS", "Signal was also changed on lynx, so the changes made on this device were discarded. The copy from lynx is kept.",
-                DiscardNoticeCopy.notificationText(fromLynx, "Signal"), "the one-app notification");
-        eq("WORDS", "2 apps were also changed on lynx, so the changes made on this device were discarded. The copy from lynx is kept.",
-                DiscardNoticeCopy.notificationText(r2(e("a.one", "lynx", "", 10), e("a.two", "lynx", "", 10), e("a.one", "lynx", "", 11)), null),
-                "the n-app notification counts distinct apps");
-        eq("WORDS", "Signal was changed on two devices at once. The copy from lynx was kept and the changes made on FP3 were discarded (T).",
-                DiscardNoticeCopy.cardLine("Signal", "lynx", "FP3", "T"), "the sign-in card, both named");
-        eq("WORDS", "Changes not kept", DiscardNoticeCopy.TITLE, "the title");
-        eq("WORDS", "OK", DiscardNoticeCopy.OK_BUTTON, "the button");
-        List<String> all = new ArrayList<>(Arrays.asList(DiscardNoticeCopy.TITLE, DiscardNoticeCopy.CHANNEL_NAME,
-                DiscardNoticeCopy.OK_BUTTON, DiscardNoticeCopy.OTHER_DEVICE, DiscardNoticeCopy.OTHER_DEVICES, DiscardNoticeCopy.AN_APP,
-                DiscardNoticeCopy.notificationText(r2(e("a.one", "", "", 10)), null),
-                DiscardNoticeCopy.notificationText(r2(e("a.one", "", "", 10), e("a.two", "X", "", 10)), null),
-                DiscardNoticeCopy.cardLine(null, "", "", "T"),
-                DiscardNoticeCopy.cardLine(null, "", "X", "T"),
-                DiscardNoticeCopy.cardLine(null, "X", "", "T"),
-                DiscardNoticeCopy.cardLine("#contact:1", null, "", "", "T"),
-                DiscardNoticeCopy.cardLine("#event:4", null, "X", "", "T"),
-                DiscardNoticeCopy.notificationText(r2(e("#contact:2", "", "", 10)), null),
-                DiscardNoticeCopy.notificationText(r2(e("#event:1", "", "", 10), e("a.one", "", "", 10)), null)));
-        boolean phone = false;
-        for (String s : all) phone |= s.toLowerCase(java.util.Locale.ROOT).contains("phone");
-        check("WORDS", !phone, "no word says \"phone\": the words say \"device\"");
+        Locale locale0 = Locale.getDefault();
+        TimeZone zone0 = TimeZone.getDefault();
+        Locale.setDefault(Locale.US);
+        TimeZone.setDefault(TimeZone.getTimeZone("UTC"));
+        try {
+            words();
+        } finally {
+            Locale.setDefault(locale0);
+            TimeZone.setDefault(zone0);
+        }
 
         // ---- WON
         eq("WON", "An app was changed on two devices at once. The copy from your other device was kept and the changes made on FP3 were discarded (T).",
                 DiscardNoticeCopy.cardLine(null, "", "FP3", "T"), "the card: an empty won is \"your other device\"");
-        eq("WON", "Signal was also changed on your other device, so the changes made on this device were discarded. The copy from your other device is kept.",
-                DiscardNoticeCopy.notificationText(r2(e("a.one", "", "", 10)), "Signal"), "the notification: an empty won is \"your other device\"");
+        eq("WON", "Signal was changed on two devices at once. The copy from your other device was kept and the changes made on this device were discarded (T10).",
+                DiscardNoticeCopy.notificationText(r2(e("a.one", "", "", 10)), labels("a.one", "Signal"), T),
+                "the notification: an empty won is \"your other device\"");
 
         // ---- LOST
         eq("LOST", "Signal was changed on two devices at once. The copy from lynx was kept and the changes made on your other device were discarded (T).",
@@ -126,14 +119,16 @@ public final class DiscardNoticeCases {
         // ---- NAMES
         eq("NAMES", "Signal was changed on two of your devices at once. One copy was kept and the other's changes were discarded (T).",
                 DiscardNoticeCopy.cardLine("Signal", "", "", "T"), "both labels empty: the card names no device");
-        eq("NAMES", "2 apps were also changed on your other devices, so the changes made on this device were discarded. The copy from your other devices is kept.",
-                DiscardNoticeCopy.notificationText(r2(e("a.one", "lynx", "", 10), e("a.two", "husky", "", 10)), null),
-                "several winners: \"your other devices\"");
-        eq("NAMES", "2 apps were also changed on your other devices, so the changes made on this device were discarded. The copy from your other devices is kept.",
-                DiscardNoticeCopy.notificationText(r2(e("a.one", "lynx", "", 10), e("a.two", "", "", 10)), null),
-                "a named and an unnamed winner: \"your other devices\"");
-        eq("NAMES", "An app was also changed on lynx, so the changes made on this device were discarded. The copy from lynx is kept.",
-                DiscardNoticeCopy.notificationText(fromLynx, null), "no app label: \"An app\"");
+        eq("NAMES", "An app was changed on two devices at once. The copy from lynx was kept and the changes made on this device were discarded (T10).\n"
+                        + "An app was changed on two devices at once. The copy from husky was kept and the changes made on this device were discarded (T10).",
+                DiscardNoticeCopy.notificationText(r2(e("a.one", "lynx", "", 10), e("a.two", "husky", "", 10)), null, T),
+                "several winners: each line names its own");
+        eq("NAMES", "An app was changed on two devices at once. The copy from lynx was kept and the changes made on this device were discarded (T10).\n"
+                        + "An app was changed on two devices at once. The copy from your other device was kept and the changes made on this device were discarded (T10).",
+                DiscardNoticeCopy.notificationText(r2(e("a.one", "lynx", "", 10), e("a.two", "", "", 10)), null, T),
+                "a named and an unnamed winner: lynx, then \"your other device\"");
+        eq("NAMES", "An app was changed on two devices at once. The copy from lynx was kept and the changes made on this device were discarded (T10).",
+                DiscardNoticeCopy.notificationText(r2(e("a.one", "lynx", "", 10)), labels("a.one", null), T), "no app label: \"An app\"");
         eq("NAMES", "An app", DiscardNoticeCopy.app("  "), "a blank app label: \"An app\"");
         eq("NAMES", "Signal", DiscardNoticeCopy.app("Signal"), "an app label is kept");
 
@@ -242,28 +237,139 @@ public final class DiscardNoticeCases {
         eq("RCARD", DiscardNoticeCopy.cardLine(sentinel, "Device A", "Device B", "T"),
                 DiscardNoticeCopy.cardLine("org.example.app", sentinel, "Device A", "Device B", "T"), "a package keeps the app sentence");
 
-        // ---- RNOTE (this session's own discards: "made on this device")
-        eq("RNOTE", "1 contact edit made on this device was not kept. The copy from Device A is kept.",
-                DiscardNoticeCopy.notificationText(r2(e("#contact:1", "Device A", "", 10)), sentinel), "one contact edit");
-        eq("RNOTE", "4 contact edits made on this device were not kept. The copy from your other device is kept.",
-                DiscardNoticeCopy.notificationText(r2(e("#contact:4", "", "", 10)), sentinel), "four contact edits, an unnamed winner");
-        eq("RNOTE", "1 calendar event edit made on this device was not kept. The copy from Device A is kept.",
-                DiscardNoticeCopy.notificationText(r2(e("#event:1", "Device A", "", 10)), null), "one event edit");
-        eq("RNOTE", "5 calendar event edits made on this device were not kept. The copy from Device A is kept.",
-                DiscardNoticeCopy.notificationText(r2(e("#event:5", "Device A", "", 10), e("#event:5", "Device A", "", 11)), null),
-                "five event edits, the unit read twice");
-        eq("RNOTE", "2 items were also changed on Device A, so the changes made on this device were discarded. The copy from Device A is kept.",
-                DiscardNoticeCopy.notificationText(r2(e("org.example.app", "Device A", "", 10), e("#contact:4", "Device A", "", 10)), sentinel),
-                "an app and a record entry: 2 items, the record counts as one");
-        eq("RNOTE", "2 items were also changed on your other devices, so the changes made on this device were discarded. The copy from your other devices is kept.",
-                DiscardNoticeCopy.notificationText(r2(e("#contact:1", "Device A", "", 10), e("#event:3", "", "", 10)), null),
-                "two record entries, two winners");
-        eq("RNOTE", "2 apps were also changed on Device A, so the changes made on this device were discarded. The copy from Device A is kept.",
-                DiscardNoticeCopy.notificationText(r2(e("a.one", "Device A", "", 10), e("a.two", "Device A", "", 10)), null),
-                "apps only: still apps");
+        // ---- RNOTE (this session's own discards: "made on this device", one sentence per entry)
+        java.util.Map<String, String> rl = labels("#contact:1", sentinel, "#contact:4", sentinel, "#event:5", sentinel,
+                "org.example.app", "Chat");
+        eq("RNOTE", "1 contact edit made on this device was not kept. The copy from Device A is kept (T10).",
+                DiscardNoticeCopy.notificationText(r2(e("#contact:1", "Device A", "", 10)), rl, T), "one contact edit");
+        eq("RNOTE", "4 contact edits made on this device were not kept. The copy from your other device is kept (T10).",
+                DiscardNoticeCopy.notificationText(r2(e("#contact:4", "", "", 10)), rl, T), "four contact edits, an unnamed winner");
+        eq("RNOTE", "1 calendar event edit made on this device was not kept. The copy from Device A is kept (T10).",
+                DiscardNoticeCopy.notificationText(r2(e("#event:1", "Device A", "", 10)), null, T), "one event edit");
+        eq("RNOTE", "5 calendar event edits made on this device were not kept. The copy from Device A is kept (T10).\n"
+                        + "5 calendar event edits made on this device were not kept. The copy from Device B is kept (T11).",
+                DiscardNoticeCopy.notificationText(r2(e("#event:5", "Device A", "", 10), e("#event:5", "Device B", "", 11)), rl, T),
+                "five event edits at two minutes: two lines, each with its own winner and minute");
+        eq("RNOTE", "4 contact edits made on this device were not kept. The copy from Device A is kept (T10).\n"
+                        + "Chat was changed on two devices at once. The copy from Device B was kept and the changes made on this device were discarded (T12).",
+                DiscardNoticeCopy.notificationText(r2(e("#contact:4", "Device A", "", 10), e("org.example.app", "Device B", "", 12)), rl, T),
+                "mixed record and app keep separate sentences");
+        eq("RNOTE", "1 contact edit made on this device was not kept. The copy from Device A is kept (T10).",
+                DiscardNoticeCopy.notificationLine("#contact:1", sentinel, "Device A", "T10"), "a record line never takes the app label");
+        boolean rLeak = false, rOther = false;
+        for (String u : new String[] {"#contact:1", "#contact:4", "#event:1", "#event:7"}) {
+            for (String w : new String[] {"Device A", ""}) {
+                String l = DiscardNoticeCopy.notificationLine(u, sentinel, w, "T");
+                rLeak |= l.contains(sentinel) || l.contains(DiscardNoticeCopy.AN_APP);
+                rOther |= !l.contains(" made on this device ") || l.contains("made on your other device");
+            }
+        }
+        check("RNOTE", !rLeak, "no record line holds the app label or \"An app\"");
+        check("RNOTE", !rOther, "every record line says \"made on this device\": GET-DISCARD-NOW is this device's own loss");
 
         System.out.println(fails == 0 ? "PASS DiscardNoticeCases" : "FAIL DiscardNoticeCases: " + fails);
         System.exit(Math.min(fails, 100));
+    }
+
+    /** The words: the WORDS cases, run under Locale.US and UTC (main restores both). */
+    private static void words() {
+        TimeZone utc = TimeZone.getTimeZone("UTC"), tokyo = TimeZone.getTimeZone("Asia/Tokyo");
+        LongFunction<String> when = m -> DiscardNoticeCopy.when(m, utc);
+        String t10 = when.apply(29000000L), t11 = when.apply(29000001L);
+
+        // The time format: the card's (DiscardNoticeActivity.when: MEDIUM date, SHORT time, the zone; minutes to ms).
+        java.text.DateFormat df = java.text.DateFormat.getDateTimeInstance(java.text.DateFormat.MEDIUM, java.text.DateFormat.SHORT);
+        df.setTimeZone(utc);
+        eq("WORDS", df.format(new java.util.Date(29000000L * 60_000L)), t10, "the minute in MEDIUM date, SHORT time, UTC");
+        check("WORDS", t10.startsWith("Feb 19, 2025, 9:20"), "minute 29000000 is Feb 19, 2025, 9:20 PM UTC (" + t10 + ")");
+        String tk = DiscardNoticeCopy.when(29000000L, tokyo);
+        check("WORDS", tk.startsWith("Feb 20, 2025, 6:20"), "the zone is the one passed: Asia/Tokyo is Feb 20, 6:20 AM (" + tk + ")");
+
+        // One app entry: its label, its winner and its minute.
+        List<DiscardNoticeCopy.Entry> fromLynx = r2(e("a.one", "lynx", "", 29000000L));
+        String one = DiscardNoticeCopy.notificationText(fromLynx, labels("a.one", "Signal"), when);
+        eq("WORDS", "Signal was changed on two devices at once. The copy from lynx was kept and the changes made on this device were discarded ("
+                + t10 + ").", one, "the one-app notification names the app, the kept device and the minute");
+        eq("WORDS", "Signal was changed on two devices at once. The copy from your other device was kept and the changes made on this device were discarded ("
+                + t10 + ").", DiscardNoticeCopy.notificationText(r2(e("a.one", "", "", 29000000L)), labels("a.one", "Signal"), when),
+                "an empty won: \"your other device\"");
+        eq("WORDS", "Signal was changed on two devices at once. The copy from lynx was kept and the changes made on this device were discarded ("
+                + t10 + ").\nChat was changed on two devices at once. The copy from husky was kept and the changes made on this device were discarded ("
+                + t11 + ").", DiscardNoticeCopy.notificationText(r2(e("a.one", "lynx", "", 29000000L), e("a.two", "husky", "", 29000001L)),
+                labels("a.one", "Signal", "a.two", "Chat"), when), "two apps from two winners: two lines, in order, each its own winner");
+        eq("WORDS", "An app was changed on two devices at once. The copy from lynx was kept and the changes made on this device were discarded ("
+                + t10 + ").", DiscardNoticeCopy.notificationText(fromLynx, labels(), when), "an unreadable label: \"An app\"");
+        eq("WORDS", "Signal was changed on two devices at once. The copy from lynx was kept and the changes made on this device were discarded ("
+                + t10 + ").\nSignal was changed on two devices at once. The copy from lynx was kept and the changes made on this device were discarded ("
+                + t11 + ").", DiscardNoticeCopy.notificationText(r2(e("a.one", "lynx", "", 29000000L), e("a.one", "lynx", "", 29000001L)),
+                labels("a.one", "Signal"), when), "one app at two minutes: two lines");
+
+        // The cap: 8 lines, then "and <k> more.".
+        List<DiscardNoticeCopy.Entry> nine = new ArrayList<>(), eight = new ArrayList<>();
+        for (int i = 0; i < 9; i++) nine.add(e("a.n" + i, "lynx", "", 29000000L + i));
+        eight.addAll(nine.subList(0, 8));
+        String[] nl = DiscardNoticeCopy.notificationText(nine, null, when).split("\n", -1);
+        check("WORDS", nl.length == 9 && "and 1 more.".equals(nl[8]) && nl[7].endsWith("(" + when.apply(29000007L) + ")."),
+                "9 entries: the first 8 lines, then \"and 1 more.\" (" + nl.length + " lines, last: " + nl[nl.length - 1] + ")");
+        String[] el = DiscardNoticeCopy.notificationText(eight, null, when).split("\n", -1);
+        check("WORDS", el.length == 8 && el[7].startsWith("An app was changed"), "8 entries: 8 lines, no \"more\"");
+        List<DiscardNoticeCopy.Entry> twenty = new ArrayList<>();
+        for (int i = 0; i < 20; i++) twenty.add(e("a.n" + i, "lynx", "", 29000000L + i));
+        String[] tl = DiscardNoticeCopy.notificationText(twenty, null, when).split("\n", -1);
+        check("WORDS", tl.length == 9 && "and 12 more.".equals(tl[8]), "20 entries: 8 lines, then \"and 12 more.\"");
+        eq("WORDS", "", DiscardNoticeCopy.notificationText(new ArrayList<>(), null, when), "no entries: no text");
+
+        // The row's check: the same Entry through the card and the notification names the same app, the same kept
+        // device and the same time. The card's sentence with "this device" as the loser IS the notification's line.
+        DiscardNoticeCopy.Entry[] same = {e("a.one", "lynx", "", 29000000L), e("a.two", "", "", 29000001L),
+                e("#contact:3", "husky", "", 29000000L), e("#event:1", "", "", 29000001L)};
+        boolean match = true;
+        StringBuilder why = new StringBuilder();
+        for (DiscardNoticeCopy.Entry x : same) {
+            String label = DiscardNoticeCopy.recordKind(x.unit) == null ? "Signal" : null;
+            String card = DiscardNoticeCopy.cardLine(x.unit, label, x.won, DiscardNoticeCopy.THIS_DEVICE, when.apply(x.minute));
+            String note = DiscardNoticeCopy.notificationText(r2(x), labels(x.unit, label), when);
+            if (!card.equals(note)) { match = false; why.append("\n    card: ").append(card).append("\n    note: ").append(note); }
+            String full = DiscardNoticeCopy.cardLine(x.unit, label, x.won, "FP3", when.apply(x.minute));
+            if (!full.contains(DiscardNoticeCopy.device(x.won)) || !note.contains(DiscardNoticeCopy.device(x.won))
+                    || !full.contains("(" + when.apply(x.minute) + ")") || !note.contains("(" + when.apply(x.minute) + ")")
+                    || (label != null && !(full.startsWith(label) && note.startsWith(label)))) {
+                match = false; why.append("\n    differs: ").append(full).append(" / ").append(note);
+            }
+        }
+        check("WORDS", match, "the card and the notification, from the same Entry, name the same app, kept device and time" + why);
+
+        eq("WORDS", "Signal was changed on two devices at once. The copy from lynx was kept and the changes made on FP3 were discarded (T).",
+                DiscardNoticeCopy.cardLine("Signal", "lynx", "FP3", "T"), "the sign-in card, both named");
+        eq("WORDS", "Changes not kept", DiscardNoticeCopy.TITLE, "the title");
+        eq("WORDS", "OK", DiscardNoticeCopy.OK_BUTTON, "the button");
+        eq("WORDS", "this device", DiscardNoticeCopy.THIS_DEVICE, "the notification's losing device");
+        List<String> all = new ArrayList<>(Arrays.asList(DiscardNoticeCopy.TITLE, DiscardNoticeCopy.CHANNEL_NAME,
+                DiscardNoticeCopy.OK_BUTTON, DiscardNoticeCopy.OTHER_DEVICE, DiscardNoticeCopy.THIS_DEVICE, DiscardNoticeCopy.MORE,
+                DiscardNoticeCopy.AN_APP,
+                DiscardNoticeCopy.notificationText(r2(e("a.one", "", "", 10)), null, when),
+                DiscardNoticeCopy.notificationText(r2(e("a.one", "", "", 10), e("a.two", "X", "", 10)), null, when),
+                DiscardNoticeCopy.notificationText(nine, null, when),
+                DiscardNoticeCopy.cardLine(null, "", "", "T"),
+                DiscardNoticeCopy.cardLine(null, "", "X", "T"),
+                DiscardNoticeCopy.cardLine(null, "X", "", "T"),
+                DiscardNoticeCopy.cardLine("#contact:1", null, "", "", "T"),
+                DiscardNoticeCopy.cardLine("#event:4", null, "X", "", "T"),
+                DiscardNoticeCopy.notificationText(r2(e("#contact:2", "", "", 10)), null, when),
+                DiscardNoticeCopy.notificationText(r2(e("#event:1", "", "", 10), e("a.one", "", "", 10)), null, when)));
+        boolean phone = false;
+        for (String s : all) phone |= s.toLowerCase(Locale.ROOT).contains("phone");
+        check("WORDS", !phone, "no word says \"phone\": the words say \"device\"");
+    }
+
+    /** A fixed time format for the cases that are not about the format: "T<minute>". */
+    private static final LongFunction<String> T = m -> "T" + m;
+
+    /** A label map from unit, label pairs. */
+    private static java.util.Map<String, String> labels(String... kv) {
+        java.util.Map<String, String> m = new java.util.HashMap<>();
+        for (int i = 0; i + 1 < kv.length; i += 2) m.put(kv[i], kv[i + 1]);
+        return m;
     }
 
     private static List<DiscardNoticeCopy.Entry> r2(DiscardNoticeCopy.Entry... es) {

@@ -414,7 +414,7 @@ pins() {
   need SHADE-OPEN "$all" 'gateShade.setVisibility(View.VISIBLE)' 1 || bad=1
   need SHADE-OPEN "$b" 'gateShade.setVisibility(View.VISIBLE);' 1 || bad=1
   need SHADE-OPEN "$all" 'openGateShade()' 3 || bad=1   # the declaration, the handle, onGateShadePull (NWP-20261206-30)
-  need SHADE-OPEN "$all" 'prepareGateShade()' 3 || bad=1
+  need SHADE-OPEN "$all" 'prepareGateShade()' 4 || bad=1   # the declaration, openGateShade, the band swipe, the status-bar pull's start (NWP-20261215-04)
   x=$(meth "$caf" buildGateHandle)
   need SHADE-OPEN "$x" 'hit.setOnClickListener(v -> openGateShade());' 1 || bad=1
   need SHADE-OPEN "$x" 'hit.setContentDescription(GateShade.HANDLE_DESC);' 1 || bad=1
@@ -527,13 +527,29 @@ pins() {
   # the manifest exports it only behind STATUS_BAR_SERVICE.
   x=$( [ -f "$src/GateShadePullReceiver.java" ] && code "$src/GateShadePullReceiver.java")
   need SHADE-PULL "$x" 'if (android.os.Process.myUserHandle().getIdentifier() != 0) return;' 1 || bad=1
-  need SHADE-PULL "$x" 'ChooserActivity.onGateShadePull();' 1 || bad=1
-  before SHADE-PULL "$x" 'getIdentifier() != 0) return;' 'ChooserActivity.onGateShadePull();' || bad=1
+  need SHADE-PULL "$x" 'ChooserActivity.onGateShadePull(phase, intent.getFloatExtra("dy", 0f), intent.getFloatExtra("vy", 0f),' 1 || bad=1
+  need SHADE-PULL "$x" 'intent.getLongExtra("pull", -1L), intent.getIntExtra("seq", 0));' 1 || bad=1
+  before SHADE-PULL "$x" 'getIdentifier() != 0) return;' 'ChooserActivity.onGateShadePull(' || bad=1
   b=$(meth "$caf" onGateShadePull)
   need SHADE-PULL "$b" 'final ChooserActivity g = sLiveGate;' 1 || bad=1
-  need SHADE-PULL "$b" 'if (GateShade.pullOpens(sLiveGate == g, g.gateView != null && g.gateView.isAttachedToWindow(),' 1 || bad=1
-  need SHADE-PULL "$b" 'g.gateShade != null && g.gateShade.getVisibility() == View.VISIBLE)) g.openGateShade();' 1 || bad=1
+  need SHADE-PULL "$b" 'final String phase = GateShade.pullPhase(rawPhase);' 1 || bad=1
+  need SHADE-PULL "$b" 'if (phase == null) return;' 1 || bad=1
+  need SHADE-PULL "$b" 'g.runOnUiThread(() -> g.gateShadePull(phase, dy, vy, pull, seq, sLiveGate == g));' 1 || bad=1
   need SHADE-PULL "$b" 'setVisibility' 0 || bad=1
+  # NWP-20261215-04: the streamed pull follows the finger by the band drag's own rules; a phase-less broadcast (the
+  # older SystemUI) opens it at once through openGateShade; a start takes the shade only through prepareGateShade.
+  b=$(meth "$caf" gateShadePull)
+  need SHADE-PULL "$b" 'if (GateShade.pullOpens(foreground, gateShown, shadeOpen)) openGateShade();' 1 || bad=1
+  need SHADE-PULL "$b" 'if (!GateShade.pullTakes(phase, pull, seq, shadePullId, shadePullSeq)) return;' 1 || bad=1
+  need SHADE-PULL "$b" 'if (GateShade.pullOpens(foreground, gateShown, shadeOpen) && prepareGateShade()) {' 1 || bad=1
+  need SHADE-PULL "$b" 'shadePullStartTy = gateShadePanel.getTranslationY();' 1 || bad=1
+  need SHADE-PULL "$b" 'boolean live = shadePullGen == gateShadeGen && gateShadePanel != null && gateShadeScrim != null;' 1 || bad=1
+  need SHADE-PULL "$b" 'float ty = GateShade.dragTranslation(shadePullStartTy, dy, h);' 1 || bad=1
+  need SHADE-PULL "$b" 'settleGateShade(GateShade.releaseOpens(gateFormLocked,' 1 || bad=1
+  need SHADE-PULL "$b" 'GateShade.dragFraction(h + gateShadePanel.getTranslationY(), h), vy, fling));' 1 || bad=1
+  need SHADE-PULL "$b" 'settleGateShade(false);' 1 || bad=1
+  need SHADE-PULL "$b" 'setVisibility' 0 || bad=1
+  before SHADE-PULL "$b" 'pullTakes(' 'prepareGateShade()' || bad=1
   x="$root/core/chooser/AndroidManifest.xml"
   if [ -f "$x" ]; then
     n=$(python3 - "$x" <<'PY'
@@ -806,7 +822,7 @@ mut "D1 dragFraction without the clamp"         GateShade.java        "C-SHADE-D
 mut "D2 settlesOpen ignores the velocity"       GateShade.java        "C-SHADE-SETTLE fling" 's/\n\s*if \(velocityPxPerS >= flingPxPerS\) return true;\n\s*if \(velocityPxPerS <= -flingPxPerS\) return false;//' || fails=$((fails+1))
 mut "D3 the half-way threshold 0.9"             GateShade.java        "C-SHADE-SETTLE slow" 's/return fraction >= 0\.5f;/return fraction >= 0.9f;/' || fails=$((fails+1))
 mut "D4 the swipe opens the shade at once"      ChooserActivity.java  "SHADE-DRAG"        's/if \(GateShade\.opensOnSwipe\(downY, dy, dx, dp\(GateShade\.EDGE_DP\), slop\) && prepareGateShade\(\)\) \{/if (GateShade.opensOnSwipe(downY, dy, dx, dp(GateShade.EDGE_DP), slop)) { openGateShade();/' || fails=$((fails+1))
-mut "D5 a release always settles open"          ChooserActivity.java  "SHADE-SETTLE"      's/settleGateShade\(GateShade\.releaseOpens\([^;]*\)\);/settleGateShade(true);/' || fails=$((fails+1))
+mut "D5 a release always settles open"          ChooserActivity.java  "SHADE-SETTLE"      's/settleGateShade\(GateShade\.releaseOpens\(gateFormLocked, GateShade[^;]*\)\);/settleGateShade(true);/' || fails=$((fails+1))
 mut "D6 closeGateShade hides with no animation" ChooserActivity.java  "SHADE-ANIM"        's/(private void closeGateShade\(\) \{\n\s*)settleGateShade\(false\);/${1}if (gateShade != null) gateShade.setVisibility(View.GONE);/' || fails=$((fails+1))
 # RF-001 and RF-002 (review of NWP-20261225-13): a lock between DOWN and the drag; a drag that interrupts an animation.
 mut "D7 closesOnSwipe ignores the lock"         GateShade.java        "C-SHADE-LOCKDRAG"  's/\n\s*if \(!mayOpen\(formLocked\)\) return false;\n(\s*if \(-dy <= slopPx\))/\n$1/' || fails=$((fails+1))
@@ -821,7 +837,15 @@ mut "D14 the swipe's band a literal 32 dp"      ChooserActivity.java  "SHADE-DRA
 # NWP-20261206-30: SystemUI's pull at the gate.
 mut "PULL-M1 pullOpens ignores the foreground"   GateShade.java        "C-SHADE-PULL"      's/return foreground && gateShown && !shadeOpen;/return gateShown \&\& !shadeOpen;/' || fails=$((fails+1))
 mut "PULL-M2 the receiver acts in any user"      GateShadePullReceiver.java "SHADE-PULL"   's/\n\s*if \(android\.os\.Process\.myUserHandle\(\)\.getIdentifier\(\) != 0\) return;//' || fails=$((fails+1))
-mut "PULL-M3 the pull shows the shade by hand"   ChooserActivity.java  "SHADE-PULL"        's/g\.gateShade\.getVisibility\(\) == View\.VISIBLE\)\) g\.openGateShade\(\);/g.gateShade.getVisibility() == View.VISIBLE)) g.gateShade.setVisibility(View.VISIBLE);/' || fails=$((fails+1))
+mut "PULL-M3 the old pull shows the shade by hand" ChooserActivity.java "SHADE-PULL"       's/if \(GateShade\.pullOpens\(foreground, gateShown, shadeOpen\)\) openGateShade\(\);/if (GateShade.pullOpens(foreground, gateShown, shadeOpen)) gateShade.setVisibility(View.VISIBLE);/' || fails=$((fails+1))
+# NWP-20261215-04: the status-bar pull follows the finger.
+mut "PULL-M4 a stale broadcast moves the shade"   GateShade.java        "C-SHADE-PULLTAKES" 's/return pull == curPull && seq > lastSeq;/return pull == curPull;/' || fails=$((fails+1))
+mut "PULL-M5 another pull's broadcast taken"      GateShade.java        "C-SHADE-PULLTAKES" 's/return pull == curPull && seq > lastSeq;/return seq > lastSeq;/' || fails=$((fails+1))
+mut "PULL-M6 no phase ignored"                    GateShade.java        "C-SHADE-PULLPHASE" 's/if \(raw == null\) return PULL_OPEN;/if (raw == null) return null;/' || fails=$((fails+1))
+mut "PULL-M7 an unknown phase read as cancel"     GateShade.java        "C-SHADE-PULLPHASE" 's/default: return null;/default: return PULL_CANCEL;/' || fails=$((fails+1))
+mut "PULL-M8 the pull ignores the stream order"   ChooserActivity.java  "SHADE-PULL"        's/\n\s*if \(!GateShade\.pullTakes\(phase, pull, seq, shadePullId, shadePullSeq\)\) return;//' || fails=$((fails+1))
+mut "PULL-M9 the release always opens"            ChooserActivity.java  "SHADE-PULL"        's/settleGateShade\(GateShade\.releaseOpens\(gateFormLocked,\n(\s*)GateShade\.dragFraction\(h \+ gateShadePanel\.getTranslationY\(\), h\), vy, fling\)\);/settleGateShade(true);/' || fails=$((fails+1))
+mut "PULL-M10 the pull starts from zero"          ChooserActivity.java  "SHADE-PULL"        's/shadePullStartTy = gateShadePanel\.getTranslationY\(\);/shadePullStartTy = 0f;/' || fails=$((fails+1))
 # NWP-20261225-14: the shade's Wi-Fi and Airplane mode tiles (docs/product-decisions.md 2026-12-03).
 mut "TILES-M1 the tile row after the Brightness label" ChooserActivity.java "SHADE-TILES"     's/\n\s*panel\.addView\(tiles, tilesLp\);//; s/(\n(\s*)panel\.addView\(bLabel, bLabelLp\);)/$1\n$2panel.addView(tiles, tilesLp);/' || fails=$((fails+1))
 mut "TILES-M2 a tile set from the tapped value"   ChooserActivity.java  "SHADE-TILES"       's/showShadeWifi\(seen, raw\);/showShadeWifi(want, raw);/' || fails=$((fails+1))

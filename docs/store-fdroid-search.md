@@ -66,7 +66,11 @@ fixes*). Every fix below is folded in.
   8 MiB `catalogHTTPGet` cap at `catalog.go:379` would silently truncate → sig fail → silent fallback). Verify sig
   **after** download (a hostile huge blob still fail-closes). Write-guard: install only if `fetched.generated >
   served.generated`, clamp `generated` (reject ≤0, > now+skew, or missing). Atomic write of **both** file+sig or
-  neither. Lazy: SEARCH never blocks on refresh; the client fires REFRESH-INDEX in the background.
+  neither. ⚠ Because the guard is strict, the publisher must move `generated` whenever the content changes: it was
+  F-Droid main's own timestamp, so a vendor-only change (a repository added, a vendor app updated) never reached a
+  phone until F-Droid next published. Since `NWP-20261214-07` the trim takes its last index as `--prev` and stamps
+  a changed entry list with the publish time when main's stamp is not newer, never moving backwards
+  (`trim-fdroid-index.py`, THE STAMP). Lazy: SEARCH never blocks on refresh; the client fires REFRESH-INDEX in the background.
 - **`FETCH-APP` fallback** — `findIndexEntry` resolves an arbitrary pkg from the index (latest version). Treat a
   requested `vc` as **advisory**: pin it if still present, else fall back to latest before `ERR-NOENTRY`. Don't have
   the client hard-pin the *search-time* signer (a mid-session refresh can change it) — `handleFetchApp` returns the

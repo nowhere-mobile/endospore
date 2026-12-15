@@ -48,6 +48,8 @@ var sealChangeSelfWritten = []string{
 	sealChangeSelfDir + "/nowhere-aod.tmp",
 	sealChangeSelfDir + "/nowhere-a11y", // a11y_seal_capture
 	sealChangeSelfDir + "/nowhere-a11y.tmp",
+	sealChangeSelfDir + "/nowhere-compstate", // compstate_seal_capture
+	sealChangeSelfDir + "/nowhere-compstate.tmp",
 	sealChangeSelfDir + "/nowhere-autofill", // autofill_seal_capture
 	sealChangeSelfDir + "/nowhere-autofill.tmp",
 	sealChangeSelfDir + "/nowhere-lasttz", // tz_seal_capture

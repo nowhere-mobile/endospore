@@ -108,6 +108,7 @@ pidof() { :; }
 pkg_live_pids() { :; }
 grant_perms_for() { :; }
 keystore_register() { :; }
+ks_restage() { :; }   # NWP-20261215-05
 # pm: an app with code -- `list packages -U ... <pkg>` lists the package's own line (the arm's NWP-20261122-03 read)
 pm() { case "$*" in "list packages -U "*) echo "package:$srcunit uid:1110234" ;; esac; return 0; }
 reown_ext_appdata() { :; }
@@ -118,8 +119,10 @@ sync_apply() { :; }
 vpn_preconsent_off() { :; }
 a11y_apply() { :; }
 autofill_apply() { :; }
+compstate_apply() { :; }   # NWP-20261230-06
 shortcut_late() { :; }   # NWP-20261217-10
 od_hold_land_first() { return 0; }   # NWP-20261218-02
+od_gap_note() { echo 'live=no keys=none'; }   # NWP-20261230-11: the odrestore evidence line's helper
 stat() { awk -v p="$3" '$1 == p {print $2; f=1} END{exit !f}' "$ROOT/sim/owners"; }
 # cp: record the call and the progress file's line at that instant ("-" when there is none), then copy or fail
 cp() {

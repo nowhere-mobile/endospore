@@ -9,7 +9,8 @@ import com.nowhere.chooser.PopupSheet.Confirm;
 import com.nowhere.chooser.PopupSheet.Line;
 import com.nowhere.chooser.PopupSheet.Tone;
 
-/** NWP-20261206-10: the sign-out group's sheets (SignOutSheets) and OtaUpdate's split text. Each failure names its case. */
+/** NWP-20261206-10: the sign-out group's sheets (SignOutSheets) and OtaUpdate's split text; NWP-20261229-23: endCall
+ *  and askBeforeLogoff. Each failure names its case. */
 final class SignOutSheetsCases {
     private static int failed;
 
@@ -95,6 +96,18 @@ final class SignOutSheetsCases {
             check(v + " buttons", "[Release GREEN_FILLED][Keep holding OUTLINED]".equals(buttons(m)));
             check(v + " no violations", PopupSheet.violations(m).isEmpty());
         }
+
+        // NWP-20261229-23: a Log off tapped during a call asks first (docs/product-decisions.md 2026-11-18, rule 2).
+        Confirm end = SignOutSheets.endCall();
+        check("endCall tone", end.tone == Tone.WARNING);
+        check("endCall title", "End the call and log off?".equals(end.title));
+        check("endCall context", "Logging off ends the call you're on.".equals(end.context));
+        check("endCall lines", end.lines.isEmpty());
+        check("endCall buttons", "[Stay on the call GREEN_FILLED][End call and log off RED_OUTLINED]".equals(buttons(end)));
+        check("endCall no violations", PopupSheet.violations(end).isEmpty());
+        check("askBeforeLogoff TRUE", SignOutSheets.askBeforeLogoff(Boolean.TRUE));
+        check("askBeforeLogoff FALSE", !SignOutSheets.askBeforeLogoff(Boolean.FALSE));
+        check("askBeforeLogoff null", !SignOutSheets.askBeforeLogoff(null));
 
         if (failed > 0) {
             System.out.println(failed + " case(s) failed");

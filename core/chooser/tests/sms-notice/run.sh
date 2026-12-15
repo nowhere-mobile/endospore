@@ -27,8 +27,8 @@ command -v "$JAVAC" >/dev/null 2>&1 && command -v "$JAVA" >/dev/null 2>&1   || {
 methods="noticeTag noticeRow rowQuery rowState noticeAction noticeActions mmsKey messageTapPackage messageTapAction
   sweepDelay nextIdleResweeps resweepDelay roamedSmsComponents substituteAppName
   isPackageName parseSmsRecord recordUnknown markerText parseMarker smsSignInPlan smsCaptureValue takeOverFromStandIn roleHeldBy smsRoleStep
-  standInState repairStillValid materialiseTarget retryRefusedTarget takeoverStep senderTitle lookUpSender"
-consts="ROW_BLIND ROW_GONE NOTICE_CLEAR NOTICE_POLL NOTICE_KEEP GONE_GRACE_MS SMS_REPAIR_DELAY_MS"
+  standInState repairStillValid materialiseTarget retryRefusedTarget takeoverStep gateHandOff senderTitle lookUpSender"
+consts="ROW_BLIND ROW_GONE NOTICE_CLEAR NOTICE_POLL NOTICE_KEEP GONE_GRACE_MS SMS_REPAIR_DELAY_MS GATE_HANDOFF_SETTLE_MS"
 D=$(mktemp -d)
 trap 'rm -rf "$D"' EXIT
 {
@@ -59,4 +59,4 @@ for m in $methods; do
 done
 cp "$here/SmsNoticeCases.java" "$D/"
 "$JAVAC" -encoding UTF-8 -d "$D" "$D/Lifted.java" "$D/SmsNoticeCases.java" || { echo "run.sh: the lifted helpers do not compile" >&2; exit 3; }
-"$JAVA" -cp "$D" SmsNoticeCases "$manifest" "$J" "$here/pins"
+"$JAVA" -Djava.io.tmpdir="$D" -cp "$D" SmsNoticeCases "$manifest" "$J" "$here/pins"

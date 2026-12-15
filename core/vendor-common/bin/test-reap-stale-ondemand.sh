@@ -41,8 +41,12 @@
 #     failed, apart from it (D2). A listing that fails or is empty is UNREAD: every row goes to pm as before, with one
 #     WARN and no absent line (D3). It is read once for 17 rows and never when no row reaches removal (D4). The check
 #     runs before h60 #6's K/A classification (D5), and the new lines name no package and no other user (D6).
+#   - NWP-20261229-09: the reap reads a row's package and mode with tsv_field, which starts no process. F1 holds tsv_field
+#     to the host's `cut -fN` over a corpus of lines (adjacent, leading and trailing tabs, no tab, glob characters, a
+#     CR) for N 1..5; F2 runs a row whose fields 2 and 3 are empty, and one with no field 4, through the reap; F3 puts a
+#     recording cut first on PATH and counts zero pipeline cuts for a reap of 20 rows, against a control that counts one.
 #
-# reap_stale_ondemand, od_reap_batch, od_reap_batch_run, od_other_users, userdir_has_record, hold_ondemand, pkgname_ok and the ODHOLD= line are extracted from nowhere_roamd.sh BY ANCHOR,
+# reap_stale_ondemand, tsv_field, od_reap_batch, od_reap_batch_run, od_other_users, userdir_has_record, hold_ondemand, pkgname_ok and the ODHOLD= line are extracted from nowhere_roamd.sh BY ANCHOR,
 # never copied, so a stale copy cannot keep passing after the real code moves. Every `"/data/` path in the extracted
 # text is re-rooted to the case dir with sed. pm, timeout, restorecon, chown, _ms and `stat -c %u` are stubbed (a non-root
 # runner cannot chown, and its own file already carries its uid, so "owned by the dir's owner" is the recorded chown);
@@ -54,7 +58,8 @@
 # NWP-20261220-09: the shell list (each binary once, by its resolved path), extraction by name and the mutant runner come
 # from the shared roamd harness, roamd-harness-lib.sh. MUTJOBS=<n> judges n mutants at once (default 1), each in its
 # own directory with its own bin/pm; the verdicts print in list order. The control C0 passes through that same path
-# first.
+# first. Since NWP-20261229-20 the judges run the cases under mksh alone (rh_mut_shells; every shell found when mksh is
+# not installed), as AGENTS.md "Mutate under the device shell" asks; the plain cases still run under every shell found.
 #
 #   bash test-reap-stale-ondemand.sh            # the cases
 #   bash test-reap-stale-ondemand.sh --mutate   # ... plus mutations that must each CONVICT the suite
@@ -76,6 +81,8 @@ RH_LIB="${RH_LIB:-$(dirname "$0")/roamd-harness-lib.sh}"
 
 # Each shell once, by its resolved path; a shell not installed, or one that is an earlier one's binary, gets a skip line.
 { SHELLS=$(rh_shells); } 2>&1 || { echo "no shell to run under" >&2; exit 2; }
+# The mutants are judged under the device shell alone (mksh; every shell found when there is none), NWP-20261229-20.
+{ MSHELLS=$(rh_mut_shells); } 2>&1 || { echo "no shell to run under" >&2; exit 2; }
 
 # pm records its argv, one call per line; it fails (rc 1) for a package listed in $T/pmfail.
 # timeout records its own argv, strips `-k <grace>` and the duration, then runs the rest. For a batch (`... sh -c <script>
@@ -153,6 +160,8 @@ mkpm() {
   chmod 755 "$W/bin/pm"
 }
 mkpm
+# F3's recording cut runs this one (NWP-20261229-09).
+REALCUT=$(command -v cut) || { echo "no cut on this host" >&2; exit 2; }
 
 # extract_fn <script> -> the ODHOLD= line and each function of the list below, each found by its anchor,
 # with every path that opens `"/data/` re-rooted to a literal `"$ROOT/data/` (anchored on the quote, so the
@@ -161,7 +170,7 @@ extract_fn() {
   local out fn piece
   out=$(sed -n '/^ODHOLD=/p' "$1")
   case "$out" in ODHOLD=*) ;; *) echo ODHOLD >&2; return 1 ;; esac
-  for fn in pkgname_ok hold_ondemand userdir_has_record od_other_users od_reap_batch od_reap_batch_run reap_stale_ondemand; do
+  for fn in pkgname_ok hold_ondemand userdir_has_record od_other_users od_reap_batch od_reap_batch_run tsv_field reap_stale_ondemand; do
     piece=$(rh_fn "$1" "$fn" 2>/dev/null)
     case "$piece" in *"$fn() {"*) ;; *) echo "$fn" >&2; return 1 ;; esac
     out="$out
@@ -189,12 +198,12 @@ suite() {
   # runs first, as the `in` op runs it. The reap gets ${MANARG:-$T/man} and the uid ${UIDARG-10} (UIDARG= passes an empty uid).
   # STATEDIR overrides $STATE. Leaves rc in $RC, the pm argv lines in $T/pm, the timeout argv lines in $T/timeout and
   # the log in $T/log. $T/mainpid holds the pid of the reap's own shell. T is exported and $W/bin leads PATH, for the
-  # pm executable a batch runs.
+  # pm executable a batch runs. XPATH, when set, goes in front of $W/bin (F3's recording cut).
   reap_in() {
     local h=":"
     [ "${2:-}" = hold ] && h="hold_ondemand 10"
     [ -n "${PMFAIL:-}" ] && printf '%s\n' "$PMFAIL" > "$T/pmfail"
-    "$1" -c "T='$T'; export T; PATH='$W/bin':\$PATH; ROOT='$T'; LOG='$T/log'; STATE='${STATEDIR:-$T/state}'; $FN
+    "$1" -c "T='$T'; export T; PATH='${XPATH:+$XPATH:}$W/bin':\$PATH; ROOT='$T'; LOG='$T/log'; STATE='${STATEDIR:-$T/state}'; $FN
 $STUBS
 sh -c 'echo \$PPID' > '$T/mainpid'
 $h
@@ -259,6 +268,15 @@ reap_stale_ondemand '${MANARG:-$T/man}' '${UIDARG-10}'; echo \$? > '$T/rc'" >"$T
   absents() { grep -cF ' absent -- no package record' "$T/log"; }
   kwarns() { grep -cxE '\[roamd\] WARN reap-stale-ondemand: could not read the package list -- every package tried \(NWP-20261210-07\) .*' "$T/log"; }
   kreads() { grep -c . "$T/pmknown"; }
+  # NWP-20261229-09. cutshim -- $T/bin/cut, a recording cut: it runs the host's real cut and appends its argv to
+  # $T/cutlog only for a call with no file operand (a pipeline's cut, as the reap's per-row reads were); the pm stub's
+  # `cut -f1 <file>` is not logged. cuts -- the logged calls.
+  cutshim() {
+    mkdir -p "$T/bin"
+    printf '#!/bin/sh\nf=0; s=0\nfor a; do\n  if [ "$s" = 1 ]; then s=0; continue; fi\n  case "$a" in -b|-c|-d|-f) s=1 ;; -*) ;; *) f=1 ;; esac\ndone\n[ "$f" = 1 ] || printf "%%s\\n" "$*" >> "$T/cutlog"\nexec %s "$@"\n' "$REALCUT" > "$T/bin/cut"
+    chmod 755 "$T/bin/cut"
+  }
+  cuts() { if [ -f "$T/cutlog" ]; then grep -c . "$T/cutlog"; else echo 0; fi; }
 
   for sh in $SHELLS; do
     local tg="[$sh]" m n u
@@ -758,6 +776,49 @@ reap_stale_ondemand '${MANARG:-$T/man}' '${UIDARG-10}'; echo \$? > '$T/rc'" >"$T
       else ok "$tg D6 $m: the new lines name no package and no other user"; fi
       rm -rf "$T"
     done
+
+    # --- NWP-20261229-09: tsv_field reads a manifest row with no process. ---
+    # F1. the oracle: for every line of a corpus and N in 1..5, tsv_field's _TSVF is exactly what the host's
+    #     `printf '%s' "$l" | cut -f"$N"` prints. The corpus: no tab; one tab; three tabs with fields 2 and 3 empty; four
+    #     fields; six fields; a trailing tab; a leading tab; fields holding spaces and *?[ ; a CR before the newline; an
+    #     empty line.
+    newcase
+    printf '%b' 'com.notab\na\tb\na\t\t\td\np\tv\th\tondemand\n1\t2\t3\t4\t5\t6\na\tb\t\n\ta\tb\nsp ace\t*?[x\t[a-z]*\tq\nc\td\r\n\n' > "$T/corpus"
+    "$sh" -c "$FN
+c=0
+while IFS= read -r l; do
+  for N in 1 2 3 4 5; do
+    tsv_field \"\$N\" \"\$l\"; w=\$(printf '%s' \"\$l\" | cut -f\"\$N\")
+    [ \"\$_TSVF\" = \"\$w\" ] || printf 'MISMATCH N=%s line=[%s] got=[%s] want=[%s]\\n' \"\$N\" \"\$l\" \"\$_TSVF\" \"\$w\"
+    c=\$((c + 1))
+  done
+done < '$T/corpus'
+echo \"checked \$c\"" > "$T/f1" 2>&1
+    if [ "$(cat "$T/f1")" = "checked 50" ]; then ok "$tg F1 tsv_field gives what cut -fN gives, for 10 lines and N 1..5"
+    else no "$tg F1 tsv_field differs from cut: $(show f1)"; fi
+    rm -rf "$T"
+
+    # F2. empty fields count: a row with fields 2 and 3 empty and mode ondemand reaches the batch; a row with only three
+    #     fields has no mode and does not
+    run "$sh" 'com.a.b\t\t\tondemand\ncom.c.d\tx\ty\n'
+    if [ "$RC" = 0 ] && pm_is 'uninstall com.a.b\n' && [ "$(counted 1 0)" = 1 ] && [ "$(timed 1)" = 1 ]; then
+      ok "$tg F2 a row with empty fields 2-3 reaches the batch; a row with no field 4 does not"
+    else no "$tg F2 rc=$RC, pm: $(show pm) log: $(show log)"; fi
+    rm -rf "$T"
+
+    # F3. the count: a reap of a 20-row manifest (no hold) runs no pipeline cut; the control, `printf 'a\tb' | cut -f2`
+    #     through the same PATH, logs exactly one
+    newcase; : > "$T/want"
+    for n in 01 02 03 04 05 06 07 08 09 10 11 12 13 14 15 16 17 18 19 20; do row "com.f$n" ondemand >> "$T/man"; printf 'uninstall com.f%s\n' "$n" >> "$T/want"; done
+    cutshim
+    XPATH="$T/bin" reap_in "$sh"
+    if [ "$RC" = 0 ] && cmp -s "$T/want" "$T/pm" && [ "$(cuts)" = 0 ]; then ok "$tg F3 a reap of 20 rows runs no pipeline cut"
+    else no "$tg F3 rc=$RC, $(cuts) pipeline cut(s): $(show cutlog 2>/dev/null) pm: $(show pm)"; fi
+    rm -f "$T/cutlog"
+    m=$("$sh" -c "T='$T'; export T; PATH='$T/bin:$W/bin':\$PATH; printf 'a\\tb' | cut -f2" 2>&1)
+    if [ "$m" = b ] && [ "$(cuts)" = 1 ]; then ok "$tg F3 control: one pipeline cut through the same PATH is logged once"
+    else no "$tg F3 control: out [$m], $(cuts) logged cut(s)"; fi
+    rm -rf "$T"
   done
 
   rh_time cases "$f" all "$t0"
@@ -771,7 +832,7 @@ suite "$SUT"; RC=$?
 [ "$RC" -eq 0 ] || { echo "RESULT: FAIL"; exit 1; }
 
 if [ "$MUTATE" = yes ]; then
-  echo "== mutations: each must be CONVICTED =="
+  echo "== mutations: each must be CONVICTED (shells:$MSHELLS) =="
   # The verdict lines are the ones this suite always printed; the shared runner judges MUTJOBS mutants at once (default
   # 1), each in its own directory under $W (with its own bin/pm), and prints the verdicts in the order below.
   reap_say() { # reap_say <what> <kind> <label> -- a mutation that cannot be judged
@@ -781,21 +842,22 @@ if [ "$MUTATE" = yes ]; then
       *)           echo "  MUTANT DID NOT APPLY  $3 -- the mutation command failed" ;;
     esac
   }
-  # reap_judge <mut|ctl> <label> <copy>. A mutant: a conviction needs rc 1 and a FAIL line under every shell's own
-  # tag, mksh's included. A control must pass the suite under every shell.
+  # reap_judge <mut|ctl> <label> <copy>. The cases run under the mutation shells only ($MSHELLS: mksh, or every shell
+  # found when there is no mksh; NWP-20261229-20). A mutant: a conviction needs rc 1 and a FAIL line under each of
+  # their own tags. A control must pass the suite under each of them.
   reap_judge() {
-    local name="$2" m="$3" res rc bad="" t want=""
+    local name="$2" m="$3" res rc bad="" t want="" SHELLS="$MSHELLS"
     mkpm
     if [ "$1" = ctl ]; then
       suite "$m" quiet; rc=$?
-      if [ "$rc" = 0 ]; then echo "  survived  $name (the control, as it must, under:$SHELLS)"; return 0; fi
+      if [ "$rc" = 0 ]; then echo "  survived  $name (the control, as it must, under:$MSHELLS)"; return 0; fi
       echo "  KILLED    $name -- the control failed the suite (rc=$rc)"; return 1
     fi
     # a name that ends with "(C<n>)" names the case that must convict it
     case "$name" in *" (C"[0-9]")"|*" (B"[0-9]")"|*" (D"[0-9]")") want=${name##*\(}; want="${want%\)} " ;; esac
-    # not quiet: a conviction needs rc 1 and a FAIL line under every shell's own tag, mksh's included
+    # not quiet: a conviction needs rc 1 and a FAIL line under each mutation shell's own tag
     res=$(suite "$m" 2>&1); rc=$?
-    for t in $SHELLS; do
+    for t in $MSHELLS; do
       case "$res" in *"  FAIL  [$t] $want"*) ;; *) bad="$bad $t" ;; esac
     done
     if [ "$rc" = 0 ]; then echo "  SURVIVED  $name"; return 1
@@ -870,6 +932,17 @@ if [ "$MUTATE" = yes ]; then
   mutant "known set read before any row reaches removal (D4)" '/^        if _kn=\$(timeout -k 2 20 pm list packages -a /d; s/^  _ol="\$_nl"$/&\n'"$KR"'/'
   mutant "absent line dropped (D1)"                     '/absent -- no package record on the phone, no pm call/d'
   mutant "absent check moved after the K classification (D5)" '/# NWP-20261210-07: no record, no pm call$/{h;d;}; /^      set -- "\$@" "A:\$rpkg"$/{x;G;}'
+  # NWP-20261229-09: tsv_field. S1 swaps its body for an `IFS=<tab> read`, which collapses adjacent tabs (written by
+  # tsv_read_body, an awk over the copy: the body is a heredoc and does not fit one sed expression).
+  tsv_read_body() {
+    awk '$0 == "tsv_field() {" { print; print "  local _a _b _c _d _e"; print "  IFS=\"\t\" read -r _a _b _c _d _e <<TSVF_EOF"; print "$2"; print "TSVF_EOF"
+      print "  case \"$1\" in 1) _TSVF=$_a ;; 2) _TSVF=$_b ;; 3) _TSVF=$_c ;; 4) _TSVF=$_d ;; *) _TSVF=$_e ;; esac"; skip = 1; next }
+      skip && $0 == "}" { skip = 0 } !skip' "$1"
+  }
+  rh_mut "S1 tsv_field reads with IFS=<tab> read (F1, F2)" tsv_read_body
+  mutant "S2 tsv_field 4 gives field 3 (F1, the mode cases)" '/^  local _tn="\$1" _tr="\$2" _tt=/a\  [ "$_tn" = 4 ] \&\& _tn=3'
+  mutant "S3 a line with no tab gives empty (F1)"            's/^  case "\$_tr" in \*"\$_tt"\*) ;; \*) _TSVF=\$_tr; return 0 ;; esac$/  case "$_tr" in *"$_tt"*) ;; *) _TSVF=; return 0 ;; esac/'
+  mutant "S4 the package read is a cut pipeline again (F3)"  's/^      tsv_field 1 "\$rline"; rpkg=\$_TSVF; /      rpkg=$(printf '"'"'%s'"'"' "$rline" | cut -f1); /'
   rh_flush; MISSED=$?
   [ "$MISSED" -eq 0 ] || { echo "RESULT: FAIL ($MISSED mutant(s) not convicted)"; exit 1; }
 fi

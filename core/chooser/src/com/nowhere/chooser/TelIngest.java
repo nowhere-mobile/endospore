@@ -986,7 +986,7 @@ final class TelIngest {
      *  application/smil go in the "text" column; binary media (image/...) is written via openOutputStream on
      *  the returned part Uri (the provider stores it at _data). NWP-20261129-02: returns whether the part row's insert
      *  returned a Uri; a byte write that fails after it still returns true, since the row is there. */
-    private static boolean insertMmsPart(Context ctx, long mid, int seq, String ct, String name, byte[] data) {
+    static boolean insertMmsPart(Context ctx, long mid, int seq, String ct, String name, byte[] data) {
         boolean inserted = false;
         try {
             ContentValues v = new ContentValues();

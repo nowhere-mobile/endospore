@@ -308,11 +308,12 @@ d/z"
       local t body
       body="$(printf "%s='%s'\n" op odrestore srcunit "$PKG" RES "$C/res" ACCT_AUTH_PKG com.example.authenticator)"$'\n'
       body="$body$(printf '%s\n' 'USERDIR="$ROOT/data/user/$uid"' "$ODH" "$PKGOK")"$'\n'
-      for t in am pidof pkg_live_pids grant_perms_for keystore_register wait_acct_authenticator acct_reload sync_apply \
-               a11y_apply autofill_apply shortcut_late vpn_preconsent_off od_unblock_app od_pending_clear od_block_installed od_park_var; do
+      for t in am pidof pkg_live_pids grant_perms_for keystore_register ks_restage wait_acct_authenticator acct_reload sync_apply \
+               a11y_apply autofill_apply compstate_apply shortcut_late vpn_preconsent_off od_unblock_app od_pending_clear od_block_installed od_park_var; do
         body="$body$t() { :; }"$'\n'
       done
       body="$body"'od_hold_land_first() { return 0; }   # NWP-20261218-02'$'\n'
+      body="$body""od_gap_note() { echo 'live=no keys=none'; }   # NWP-20261230-11"$'\n'
       body="$body"'od_fetch_data() { return 0; }; od_listed() { return 1; }; od_block_app() { return 0; }; od_shipped_prep() { return 0; }
 od_unf_path() { echo "$STATE/odfetch.$1/unfetched.$2"; }
 od_watched() { shift; "$@" 2>&1; }

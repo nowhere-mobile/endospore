@@ -47,7 +47,7 @@ no(){ FAIL=$((FAIL+1)); printf '  FAIL  [%s] %s\n' "$SH" "$1"; }
 
 # --- extraction: the four functions, by name -------------------------------------------------------------
 FUNCS=""
-for fn in keystore_unit keystore_register_all keystore_register ks_in_dir; do
+for fn in keystore_unit keystore_register_all keystore_register ks_in_dir ks_carry_copy; do   # ks_carry_copy: NWP-20261215-05
   body=$(sed -n "/^$fn() {\$/,/^}\$/p" "$SUT")
   case "$body" in
     "$fn() {"*) FUNCS="$FUNCS$body"$'\n' ;;

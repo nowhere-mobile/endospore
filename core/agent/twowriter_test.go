@@ -56,6 +56,16 @@ type handset struct {
 	unit  string // this handset's unit-id file: its lineage identity
 	work  string // what a seal pushes: this handset's live tree
 	state string // its own NOWHERE_STATE: restore receipts are PER-DEVICE RAM state, not shared
+	label string // its device-label file while it acts ("" = the process's, unchanged); setLabel writes it
+}
+
+// setLabel gives this handset its own device label (deviceLabel()), installed by as (NWP-20261230-21).
+func (h *handset) setLabel(l string) {
+	h.t.Helper()
+	h.label = filepath.Join(filepath.Dir(h.unit), "device-label")
+	if err := os.WriteFile(h.label, []byte(l+"\n"), 0o600); err != nil {
+		h.t.Fatal(err)
+	}
 }
 
 func newHandset(t *testing.T, base, name, pass string) *handset {
@@ -81,13 +91,16 @@ func newHandset(t *testing.T, base, name, pass string) *handset {
 // test rather than by any unit test, which is the argument for having written it.
 func (h *handset) as(fn func()) {
 	h.t.Helper()
-	origUnit, origState := unitIDPath, os.Getenv("NOWHERE_STATE")
+	origUnit, origState, origLabel := unitIDPath, os.Getenv("NOWHERE_STATE"), deviceLabelPath
 	unitIDPath = h.unit
+	if h.label != "" {
+		deviceLabelPath = h.label
+	}
 	if origState != "" { // only when the caller armed receipts; otherwise stay inert as before
 		os.Setenv("NOWHERE_STATE", h.state)
 	}
 	defer func() {
-		unitIDPath = origUnit
+		unitIDPath, deviceLabelPath = origUnit, origLabel
 		if origState != "" {
 			os.Setenv("NOWHERE_STATE", origState)
 		}
@@ -301,6 +314,11 @@ func TestTwoWriters_ALaterSealFromAStaleHandsetMustNotReplaceNewerWork(t *testin
 // seals; A, signed in before B's seal, changes its own units and the photos app and seals. A's plans apply: the stored
 // head keeps B's notes and contacts, A's photos and A's own units; A counts own=3 and discards nothing, and no own unit
 // enters the round's Remote, a pin or the discard list.
+//
+// NWP-20261230-21: B's own list also names com.example.hw (B's hardware), which A's list does not. Each phone has its
+// own label. A counts it other=1 in a1 and carries B's copy. A signs in again (it restores B's copy), B changes it
+// again and seals, and A seals with nothing changed: A counts other=1 remote=0 new=0 discard=0, the head holds B's
+// latest copy and names it under B's label, and a second seal of A keeps both. B's next round still reads it as own.
 func TestTwoWriters_ConvergeKeepsEachPhonesOwnUnits(t *testing.T) {
 	t.Setenv("NOWHERE_STATE", t.TempDir())
 	t.Setenv("NOWHERE_CONVERGE", "1")
@@ -308,7 +326,10 @@ func TestTwoWriters_ConvergeKeepsEachPhonesOwnUnits(t *testing.T) {
 	const pass = "own units horse battery staple"
 	a0, b0 := twoWriters(t, "convown", pass)
 	a, b := twCv(a0), twCv(b0)
+	a.setLabel("Phone A")
+	b.setLabel("Phone B")
 	const list = "com.android.providers.contacts\ncom.example.sysui\n"
+	const hw = "com.example.hw"
 	own := []string{"", chooserPkg, "com.example.sysui"}
 	rels := map[string]string{
 		"":                               "loose.txt",
@@ -317,6 +338,7 @@ func TestTwoWriters_ConvergeKeepsEachPhonesOwnUnits(t *testing.T) {
 		"com.android.providers.contacts": "com.android.providers.contacts/databases/contacts2.db",
 		"com.example.notes":              "com.example.notes/files/notes",
 		"com.example.photos":             "com.example.photos/files/photos",
+		hw:                               hw + "/files/state",
 	}
 	for u, rel := range rels {
 		a.write("", rel, "seed "+u)
@@ -329,10 +351,11 @@ func TestTwoWriters_ConvergeKeepsEachPhonesOwnUnits(t *testing.T) {
 	}
 	for _, p := range []*cvPhone{a, b} {
 		p.login("", "#de") // both sign in to the one head
-		p.do(func() { cvWriteOwn(t, list) })
 	}
+	a.do(func() { cvWriteOwn(t, list) })
+	b.do(func() { cvWriteOwn(t, list+hw+"\n") })
 
-	for _, u := range []string{"", chooserPkg, "com.example.sysui", "com.android.providers.contacts", "com.example.notes"} {
+	for _, u := range []string{"", chooserPkg, "com.example.sysui", "com.android.providers.contacts", "com.example.notes", hw} {
 		b.write("", rels[u], "B "+u)
 		b.write("#de", cvRel("#de", u), "B de "+u)
 	}
@@ -362,13 +385,14 @@ func TestTwoWriters_ConvergeKeepsEachPhonesOwnUnits(t *testing.T) {
 		"": "A ", chooserPkg: "A " + chooserPkg, "com.example.sysui": "A com.example.sysui",
 		"com.android.providers.contacts": "B com.android.providers.contacts",
 		"com.example.notes":              "B com.example.notes", "com.example.photos": "A com.example.photos",
+		hw: "B " + hw,
 	} {
 		if got := a.stored("", rels[u]); got != want {
 			t.Errorf("unit %q: the stored head holds %q, want %q", u, got, want)
 		}
 	}
 	for u, who := range map[string]string{"": "A", chooserPkg: "A", "com.example.sysui": "A",
-		"com.android.providers.contacts": "B", "com.example.notes": "B", "com.example.photos": "A"} {
+		"com.android.providers.contacts": "B", "com.example.notes": "B", "com.example.photos": "A", hw: "B"} {
 		if got, want := a.stored("#de", cvRel("#de", u)), who+" de "+u; got != want {
 			t.Errorf("#de unit %q: the stored head holds %q, want %q", u, got, want)
 		}
@@ -376,8 +400,8 @@ func TestTwoWriters_ConvergeKeepsEachPhonesOwnUnits(t *testing.T) {
 	// #de names all three own units. In the vault the chooser's small group is sealed in a mixed group and folds
 	// into the unit "" (pkgSumBuilder.foldMixed), so the vault counts two.
 	for sc, n := range map[string]string{"vault": " own=2 ", "de": " own=3 "} {
-		if ln := cvLine(l, sc); !strings.Contains(ln, n) || !strings.Contains(ln, " discard=0 ") {
-			t.Errorf("A's %s line: %q, want%sdiscard=0", sc, ln, n)
+		if ln := cvLine(l, sc); !strings.Contains(ln, n) || !strings.Contains(ln, " discard=0 ") || !strings.Contains(ln, " other=1 ") {
+			t.Errorf("A's %s line: %q, want%sdiscard=0 and other=1", sc, ln, n)
 		}
 	}
 	var r convergeRound
@@ -404,6 +428,120 @@ func TestTwoWriters_ConvergeKeepsEachPhonesOwnUnits(t *testing.T) {
 			}
 		}
 	}
+
+	// Phase 2 (NWP-20261230-21): A restores B's copy of B's hardware unit, B changes it again, A seals unchanged.
+	a.login("", "#de")
+	if got, err := os.ReadFile(filepath.Join(a.dirs[""], rels[hw])); err != nil || string(got) != "B "+hw {
+		t.Fatalf("A's sign-in restored %q (%v), want B's copy", got, err)
+	}
+	b.write("", rels[hw], "B2 "+hw)
+	b.write("#de", cvRel("#de", hw), "B2 de "+hw)
+	for _, sc := range []string{"", "#de"} {
+		if msg, l := b.sealIn("b2", sc); msg != "" {
+			t.Fatalf("B's second seal %q: %s\n%s", sc, msg, l)
+		}
+	}
+	log.Reset()
+	for _, sc := range []string{"", "#de"} {
+		msg, l := a.sealIn("a2", sc)
+		log.WriteString(l)
+		if msg != "" {
+			t.Fatalf("A's second seal %q: %s\n%s", sc, msg, l)
+		}
+	}
+	l = log.String()
+	for _, sc := range []string{"vault", "de"} {
+		ln := cvLine(l, sc)
+		for _, w := range []string{" other=1 ", " remote=0 ", " new=0 ", " discard=0 ", " pinned=0 ", " deleted=0 ", " doubt=0 "} {
+			if !strings.Contains(ln, w) {
+				t.Errorf("A's second %s line: %q, want%s", sc, ln, w)
+			}
+		}
+	}
+	twOwnWant := func(when string) {
+		t.Helper()
+		if got, want := a.stored("", rels[hw]), "B2 "+hw; got != want {
+			t.Errorf("%s: the vault holds %q of B's own unit, want %q", when, got, want)
+		}
+		if got, want := a.stored("#de", cvRel("#de", hw)), "B2 de "+hw; got != want {
+			t.Errorf("%s: #de holds %q of B's own unit, want %q", when, got, want)
+		}
+		for _, sc := range []string{"", "#de"} {
+			po := twPown(a, sc)
+			has := false
+			for _, u := range po["Phone B"] {
+				has = has || u == hw
+			}
+			if !has {
+				t.Errorf("%s: scope %q's head pown %v does not name B's own unit under B's label", when, sc, po)
+			}
+			for _, u := range po["Phone A"] {
+				if u == hw {
+					t.Errorf("%s: scope %q's head names B's own unit under A's label: %v", when, sc, po)
+				}
+			}
+		}
+	}
+	twOwnWant("after A's second seal")
+	a.do(func() {
+		if !convergeRead(convergeRoundFile(a.name, a.pass, "a2"), &r) {
+			t.Fatal("A's second round record was not written")
+		}
+		pins = convergeLoadPins(a.name, a.pass)
+	})
+	for _, x := range r.Remote {
+		if x == hw {
+			t.Errorf("B's own unit is in A's round Remote %v", r.Remote)
+		}
+	}
+	if pins[hw] {
+		t.Error("B's own unit is pinned on A")
+	}
+	if d := cvDiscards(a); strings.Contains(d, hw) {
+		t.Errorf("B's own unit is on A's discard list: %q", d)
+	}
+	// A seals again, still holding B's first copy: B's latest copy and its pown entry stay.
+	for _, sc := range []string{"", "#de"} {
+		if msg, l := a.sealIn("a3", sc); msg != "" {
+			t.Fatalf("A's third seal %q: %s\n%s", sc, msg, l)
+		}
+	}
+	twOwnWant("after A's third seal")
+	// B's next round still reads the unit as its own: it publishes B's copy and counts no other phone's unit for it.
+	b.write("", rels[hw], "B3 "+hw)
+	log.Reset()
+	for _, sc := range []string{"", "#de"} {
+		msg, l := b.sealIn("b3", sc)
+		log.WriteString(l)
+		if msg != "" {
+			t.Fatalf("B's third seal %q: %s\n%s", sc, msg, l)
+		}
+	}
+	if ln := cvLine(log.String(), "vault"); !strings.Contains(ln, " other=0 ") || !strings.Contains(ln, " discard=0 ") {
+		t.Errorf("B's third vault line: %q, want other=0 discard=0", ln)
+	}
+	if got, want := a.stored("", rels[hw]), "B3 "+hw; got != want {
+		t.Errorf("after B's third seal the vault holds %q, want %q", got, want)
+	}
+}
+
+// twPown is the pown key of a scope's stored head, decoded from the sealed manifest's JSON (NWP-20261230-21).
+func twPown(p *cvPhone, scope string) map[string][]string {
+	p.t.Helper()
+	var m struct {
+		Own map[string][]string `json:"pown"`
+	}
+	p.do(func() {
+		key, mb, _, ok := resolveKeyHead(p.base, p.name+scope, p.pass)
+		if !ok {
+			p.t.Fatalf("scope %q has no head", scope)
+		}
+		pt := unseal(key, mb)
+		if !bytes.HasPrefix(pt, cdcMagic) || json.Unmarshal(pt[len(cdcMagic):], &m) != nil {
+			p.t.Fatalf("scope %q: head is not a CDC manifest", scope)
+		}
+	})
+	return m.Own
 }
 
 // twCv gives a handset the convergence tests' per-scope view, its bare scope being its live tree, so the

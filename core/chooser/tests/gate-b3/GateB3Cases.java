@@ -82,6 +82,19 @@ public final class GateB3Cases {
                 && !GateShade.pullOpens(true, false, false) && !GateShade.pullOpens(true, true, true),
                 "pullOpens: " + GateShade.pullOpens(true, true, false) + " " + GateShade.pullOpens(false, true, false)
                 + " " + GateShade.pullOpens(true, false, false) + " " + GateShade.pullOpens(true, true, true));
+        // NWP-20261215-04: the streamed pull. No phase is the older SystemUI's one broadcast; an unknown one is ignored.
+        check("C-SHADE-PULLPHASE", GateShade.PULL_OPEN.equals(GateShade.pullPhase(null))
+                && GateShade.PULL_START.equals(GateShade.pullPhase("start")) && GateShade.PULL_MOVE.equals(GateShade.pullPhase("move"))
+                && GateShade.PULL_END.equals(GateShade.pullPhase("end")) && GateShade.PULL_CANCEL.equals(GateShade.pullPhase("cancel"))
+                && GateShade.pullPhase("open") == null && GateShade.pullPhase("") == null && GateShade.pullPhase("START") == null,
+                "pullPhase: null->" + GateShade.pullPhase(null) + " open->" + GateShade.pullPhase("open") + " ''->" + GateShade.pullPhase(""));
+        // a start always; any other phase only for the pull in hand and in order
+        check("C-SHADE-PULLTAKES", GateShade.pullTakes("start", 9L, 1, 5L, 40)
+                && GateShade.pullTakes("move", 9L, 2, 9L, 1) && GateShade.pullTakes("end", 9L, 7, 9L, 6)
+                && !GateShade.pullTakes("move", 9L, 2, 9L, 2) && !GateShade.pullTakes("move", 9L, 1, 9L, 3)
+                && !GateShade.pullTakes("end", 8L, 9, 9L, 3) && !GateShade.pullTakes("move", 9L, 1, -1L, 0),
+                "pullTakes: in-order " + GateShade.pullTakes("move", 9L, 2, 9L, 1) + ", repeat " + GateShade.pullTakes("move", 9L, 2, 9L, 2)
+                + ", other pull " + GateShade.pullTakes("end", 8L, 9, 9L, 3));
         check("C-SHADE-MAYOPEN", GateShade.mayOpen(false) && !GateShade.mayOpen(true),
                 "mayOpen(false) " + GateShade.mayOpen(false) + ", mayOpen(true) " + GateShade.mayOpen(true));
         // the brightness: 0..100 to 1..255, clamped both ways, monotone, round trip within 1

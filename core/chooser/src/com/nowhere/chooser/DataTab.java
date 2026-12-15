@@ -39,6 +39,37 @@ final class DataTab {
      * ProfileActivity.entitledFrom reads entitled=: -1 when the reply is not OK, has no covered= token, or the token
      * is not a number.
      */
+    /** NWP-20261214-08: the What's using space rows for what no app owns. Without the history split it is one row with
+     *  the old title; with it, the earlier versions get a row of their own and the rest keeps the other title. */
+    static final String REMAINDER_TITLE = "Recent backups and shared data";
+    static final String VERSIONS_TITLE = "Earlier versions";
+    static final String OTHER_TITLE = "Shared and other data";
+    /** The tail of the other row's line, after its size: the row's old words. */
+    static final String OTHER_TAIL = " of your plan · not any one app's, so turning apps off won't free it";
+
+    /**
+     * NWP-20261214-08: the remainder of the plan split by the breakdown's snap_auto and snap_manual. Returns {versions,
+     * manual, other}: versions is what only earlier versions keep (automatic and pinned together, never below 0),
+     * manual the part of it only Back up now saves keep, other what is left of storeOther, never below 0. Not measured:
+     * {-1, -1, storeOther}, and the screen draws the one old row.
+     */
+    static long[] remainder(long storeOther, long snapAuto, long snapManual, boolean snapMeasured) {
+        if (!snapMeasured) return new long[] { -1, -1, storeOther };
+        long manual = Math.max(0, snapManual);
+        long versions = Math.max(0, snapAuto) + manual;
+        return new long[] { versions, manual, Math.max(0, storeOther - versions) };
+    }
+
+    /**
+     * NWP-20261214-08: the earlier versions row's line. versions and manual are already formatted sizes; manual null
+     * (none held by Back up now saves) leaves its clause out.
+     */
+    static String versionsLine(String versions, String manual) {
+        String s = versions + " of your plan · kept so you can go back to them with Restore a snapshot";
+        if (manual != null) s += "; " + manual + " of it is held by your Back up now saves until newer ones replace them";
+        return s;
+    }
+
     static long coveredFrom(String reply) {
         if (reply == null || !reply.startsWith("OK")) return -1;
         for (String tok : reply.split("\\s+")) {

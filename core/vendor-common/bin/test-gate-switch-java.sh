@@ -9,8 +9,8 @@
 # core/chooser/tests/gate-switch/GateSwitchCases.java. The cases check each LIGHT knob meets 3:1 on bg and on fieldBg,
 # on and off differ, and the existing DARK roles are unchanged. GateSwitch.java uses android.*, so the PINS check it
 # by source: its first statement returns for a dark palette, it sets both tint lists from the switch roles, and it
-# holds no colour literal. They also check that every Switch ChooserActivity (8; the shade's Auto, NWP-20261224-07, is
-# one; gate Settings' Airplane mode switch left with NWP-20261225-14) and ProfileActivity (10; the 7th is the
+# holds no colour literal. They also check that every Switch ChooserActivity (9; the shade's Auto, NWP-20261224-07, is
+# one; gate Settings' Airplane mode switch left with NWP-20261225-14; the 9th the owner's call relay, NWP-20261230-12) and ProfileActivity (10; the 7th is the
 # carried-access row, NWP-20261207-17, the 8th the Offline media scan-network row, NWP-20261208-19, the 9th Calls,
 # NWP-20261217-11, the 10th Portable app keys, NWP-20261223-12) builds goes through GateSwitch.style(..., GatePalette.active()), and that
 # ChooserActivity holds no colour literal.
@@ -125,8 +125,9 @@ suite() {
   case "$rc" in 0) ;; 1) fails=1 ;; 3) echo "  the class or the cases did not compile" >&2; nocompile=1 ;; *) return 2 ;; esac
 
   # W1/W2 every Switch the two activities build goes through GateSwitch.style(..., GatePalette.active()).
-  wrapped "$act" W1 8 || fails=1 # the binding form's call-relay switch (NWP-20261216-07), the gate shade's Auto
-  # (NWP-20261224-07); NWP-20261225-14 took gate Settings' Airplane mode switch (apSw) out: the shade has a tile
+  wrapped "$act" W1 9 || fails=1 # the binding form's call-relay switch (NWP-20261216-07), the gate shade's Auto
+  # (NWP-20261224-07); NWP-20261225-14 took gate Settings' Airplane mode switch (apSw) out: the shade has a tile;
+  # NWP-20261230-12 added Owner settings › This phone › Call relay (beta) (buildRelayOwnerScreen)
   wrapped "$prof" W2 11 || fails=1 # the 9th: Settings > Calls, the call relay's profile switch (NWP-20261217-11);
   # the 10th: Settings > Passphrase, key and PIN > Portable app keys (NWP-20261223-12); the 11th: Settings > Calls >
   # "Don't ring here" (NWP-20261228-11)

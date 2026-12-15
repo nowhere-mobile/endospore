@@ -64,6 +64,13 @@ public final class BillingCases {
         r = st.formatBilling("OK through=0", -1);
         has("through=0", r, "Not leased yet"); lacks("through=0", r, "Purchased — starting shortly");
 
+        // --- NWP-20261214-09: a purchase waiting behind a live term names both cases, and the bigger one starts at once
+        r = st.formatBilling("OK through=" + (now + 76) + " epochsec=86400 plangb=50 pending=1", 50 * GIB);
+        has("live + pending", r, "50 GB plan · 76 days left", "Another purchase is waiting to start",
+                "A bigger plan starts within a few minutes", "added to it at its value",
+                "A smaller or equal one is added on after your current plan");
+        lacks("live + pending", r, "it starts shortly and is added on after");
+
         // --- live plan
         String ep = " epochsec=86400";
         r = st.formatBilling("OK through=" + (now + 5) + ep + " plangb=10", 10 * GIB);

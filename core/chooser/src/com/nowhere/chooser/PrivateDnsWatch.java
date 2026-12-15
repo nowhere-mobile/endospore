@@ -48,6 +48,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 final class PrivateDnsWatch {
     private static final String TAG = "NowhereChooser";
     private static final String SETTING = "private_dns_mode";
+    private static final String SETTING_HOST = "private_dns_specifier";
     private static final AtomicBoolean STARTED = new AtomicBoolean(false);
     private static final String CHANNEL = "nowhere.privatedns";
     private static final int NOTIF_ID = 0x0D25; // the chooser's other ids are 0x0D1A-0x0D24 (ChooserActivity)
@@ -71,6 +72,7 @@ final class PrivateDnsWatch {
         io = new SettingsIo(app);
         ui = new PromptUi(app);
         gate = new PrivateDnsDowngrade.Gate(io, ui);
+        PrivateDnsDowngrade.moveRetiredHost(io); // NWP-20261214-06: off a retired host, before anything reads it
         PrivateDnsDowngrade.restoreIfMarked(io); // rule (ii): at every start
         currentUser = currentUser(); // a process born mid-session gets no switch broadcast
         feed();
@@ -343,6 +345,27 @@ final class PrivateDnsWatch {
                 return ok;
             } catch (Throwable t) {
                 Log.w(TAG, "private dns mode -> " + m + " failed: " + t.getClass().getName());
+                return false;
+            }
+        }
+
+        @Override
+        public String specifier() {
+            try {
+                return Settings.Global.getString(cr, SETTING_HOST);
+            } catch (Throwable t) {
+                return null;
+            }
+        }
+
+        @Override
+        public boolean setSpecifier(String h) {
+            try {
+                boolean ok = Settings.Global.putString(cr, SETTING_HOST, h);
+                Log.i(TAG, "private dns host -> " + h + (ok ? "" : " (NOT written)"));
+                return ok;
+            } catch (Throwable t) {
+                Log.w(TAG, "private dns host -> " + h + " failed: " + t.getClass().getName());
                 return false;
             }
         }

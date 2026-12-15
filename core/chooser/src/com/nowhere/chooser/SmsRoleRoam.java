@@ -26,6 +26,15 @@ import android.content.Context;
  * CE dir and provisionRoamedApps ran): the recorded app if it is installed; otherwise Messaging stands in and the record
  * is KEPT -- the app takes the role back when it materialises, is installed again, or the install heal sees it
  * (onMaterialised, from markOdRestored and AppInstallReceiver).
+ * Before that, the GATE has already moved the role off the chooser (NWP-20261230-07, ChooserActivity
+ * handSmsRoleOffChooser, gateHandOff): a fresh Android user gives the role to the chooser, a system app with
+ * default-SMS components in every user, so the apply used to revoke the chooser's SMS permissions while
+ * CredentialService had the sign-in's starts in flight, and ActivityManager killed that process ("permissions
+ * revoked"; backlog row "At every sign-in the session's chooser process is killed ..."). Now the gate hands an empty or
+ * chooser-held role to Messaging (a takeover, never from an app) before the switch and before the sign-in's
+ * CredentialService starts into the session user, then waits GATE_HANDOFF_SETTLE_MS if it took it from the chooser.
+ * The apply then finds Messaging and keeps it, or moves it from Messaging to the profile's app. Which app ends up
+ * holding the role does not change.
  *
  * ⚠ THE RECORD CHANGES ONLY ON THE USER'S OWN, OBSERVED ACTION: a capture that sees a different holder while this
  * session's marker says "applied" -- a switch to Messaging included, while the recorded app is installed. NOTHING
@@ -230,6 +239,21 @@ final class SmsRoleRoam {
         if (holders == null) return "leave";
         return holders.isEmpty() || holders.contains(standIn) || roleHeldBy(holders, self) ? "assign" : "leave";
     }
+
+    /** NWP-20261230-07: whether the GATE hands the session user's SMS role to Messaging before the switch
+     *  (ChooserActivity.handSmsRoleOffChooser): only when nobody, or the chooser, holds it. A null list (unreadable)
+     *  means do nothing: the session's apply and the gate's repair still run. Any other holder, Messaging included, is
+     *  left alone: the gate never takes the role from an app. */
+    static boolean gateHandOff(java.util.List<String> holders, String self) {
+        if (holders == null) return false;
+        return holders.isEmpty() || roleHeldBy(holders, self);
+    }
+
+    // NWP-20261230-07: the gate waits this long after it took the SMS role from the chooser, before the sign-in's next
+    // start into the session user. In every logged sign-in ActivityManager killed the chooser 52-118 ms after the
+    // revoke (backlog row "At every sign-in the session's chooser process is killed ..."), so the kill lands on a
+    // chooser process with nothing pending. Measured timing, not an Android guarantee.
+    static final long GATE_HANDOFF_SETTLE_MS = 1000L;
 
     /** #148, NWP-20261010-13: make want the SMS role holder in user uh, and know that it is. One ROLE_SMS
      *  addRoleHolderAsUser used to be fired and only logged -- in the fresh-user window where the same call for HOME

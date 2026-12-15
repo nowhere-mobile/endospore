@@ -134,6 +134,12 @@ S3_SECRET_KEY=__PROVISION_ME__
 # waits for convergence slice 8 (call-relay.md 11). No ring turns it on before the relay's own acceptance passes
 # (call-relay.md 13). A rental phone is off unless the operator's signed configuration turns it on (call-relay.md 9).
 #NOWHERE_CALL_RELAY=0
+# NOWHERE_CALL_RELAY_OWNER -- whether this phone's device owner may turn the call relay on from Owner settings
+# (docs/product-decisions.md 2026-12-13, NWP-20261230-08). OFF by default; only the exact value 1 allows it, and the
+# login daemon exports it. Where it is 1, the owner's switch (/data/nowhere/relay-owner, written by SET-RELAY-OWNER)
+# turns the relay on as NOWHERE_CALL_RELAY=1 would; elsewhere the switch is ignored and owner mode does not show it.
+# The beta rings set 1; prod bakes no ring, so it never allows the switch.
+#NOWHERE_CALL_RELAY_OWNER=0
 
 # NOWHERE_CONVERGE -- the convergence of two or more phones on one profile (docs/multi-device-convergence.md;
 # core/agent/converge.go, NWP-20261209-03; the call log's base table, rec_base.go, NWP-20261217-05). roamd exports it.

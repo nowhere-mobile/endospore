@@ -127,6 +127,7 @@ EOF
     # pw stages under $STATE as the real one does, so O7 sees the factor arrive as a file (NWP-20261205-18)
     echo 'pw() { _f=$(mktemp -p "$STATE" .pw.roamd.XXXXXX) && printf "%s\n" "$1" > "$_f" && echo "@file:$_f"; }; pwv() { [ -z "$1" ] || pw "$1"; }'
     echo 'restorecon() { :; }; pkgname_ok() { return 0; }; chown() { :; }; stat() { echo 0; }'
+    echo "od_gap_note() { echo 'live=no keys=none'; }   # NWP-20261230-11: the odrestore evidence line's helper"
     anchor_of "$sut" '_ms() {' | head -1
     grep -m1 -E '^ODHOLD=' "$sut"
     anchor_of "$sut" 'od_unf_path() {'

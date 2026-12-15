@@ -138,6 +138,7 @@ od_fetch_data() { return 0; }; od_listed() { return 1; }; od_block_app() { retur
 am() { return 0; }
 pidof() { :; }
 pkg_live_pids() { :; }
+od_gap_note() { echo 'live=no keys=none'; }   # NWP-20261230-11
 reown_restored() { :; }
 od_relabel() { :; }
 od_label_watched() { return 0; }
@@ -145,6 +146,7 @@ od_watched() { shift; "$@" 2>&1; }
 od_served_copy() { echo "$TICK" >> "$ROOT/sim/served"; echo "served=0"; return 2; }
 grant_perms_for() { :; }
 keystore_register() { :; }
+ks_restage() { :; }   # NWP-20261215-05
 reown_ext_appdata() { :; }
 od_extdata_watched() { :; }
 wait_acct_authenticator() { :; }
@@ -153,6 +155,7 @@ sync_apply() { :; }
 vpn_preconsent_off() { :; }
 a11y_apply() { :; }
 autofill_apply() { :; }
+compstate_apply() { :; }   # NWP-20261230-06
 shortcut_late() { :; }
 EOF
       printf '%s\n%s\n%s\n%s\n' "$ODH" "$PKGOK" "$CP" "$HLR"

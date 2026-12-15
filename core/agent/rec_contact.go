@@ -314,6 +314,8 @@ func recContactRun(base, bare, pass string, in io.Reader, out io.Writer) int {
 		len(rows), c.unminted, c.multi, c.deleted, c.dup, synced, c.fieldBytes, st.Size())
 	fmt.Fprintf(out, "rec base contact: %s\n", l)
 	recContactSummaryAppend(l)
+	// NWP-20261229-02: the merge-in plan from `#rec`, NOWHERE_CONVERGE=1 only (rec_record_wire.go)
+	recPlanSigninRecord(out, "contact", bare, pass, mergeKey(dk), rows, t, f)
 	recMintMark(bare, pass, "mintc") // NWP-20261228-09: NOWHERE_CONVERGE=1 only (rec_mint.go)
 	return 0
 }

@@ -15,7 +15,8 @@
 # extracted from nowhere_roamd.sh BY ANCHOR, each exactly once, never copied. pm, cmd, abx2xml/xml2abx, chown, chcon,
 # stat, restorecon and _ms are stubbed; SEEDHOME_TOOL is a stub script that logs its mode and plays the tool's
 # contract (the given lines, the counts, the exit codes), and prints a package on stderr. Every case runs under every
-# shell found (bash, sh, dash, mksh).
+# shell found (bash, sh, dash, mksh). H10 (NWP-20261230-23): the save's infolder and nofolder counts reach the home-rows
+# line, and an answer of any other shape logs both as 0.
 #
 #   bash test-shortcut-homerows.sh            # the truth table
 #   bash test-shortcut-homerows.sh --mutate   # ... plus mutants that must each CONVICT, under every shell
@@ -43,7 +44,9 @@ IFS=$IFS_OLD
 # The stub tool: save-shortcuts writes the lines of $FX/db.rows whose owner is a line of <owners>; put-shortcuts
 # appends the lines of <rows> whose first field is P to $FX/db.put. TOOLRC (every call) or PUTRC + PUTFAIL (a put of
 # that owner) set the exit code; MKSIDE=1 leaves a -wal, -shm and -journal beside the db. Each call logs its mode,
-# its owner and whether the applied marker already exists, and prints a package and a title on stderr.
+# its owner and whether the applied marker already exists, and prints a package and a title on stderr. A save counts
+# the v2 (folder) lines it wrote as infolder and answers nofolder 0, unless $FX/saveout exists: then its stdout is that
+# file, as it is (NWP-20261230-23).
 TOOL="$W/nowhere_seed_home"
 cat > "$TOOL" <<'TOOLEOF'
 #!/bin/sh
@@ -57,7 +60,8 @@ case "$1" in
     [ $# = 4 ] || exit 2
     awk -F'\t' 'FILENAME == ARGV[1] { k[$0] = 1; next } ($1 in k)' "$3" "$FX/db.rows" > "$4" || exit 4
     chmod 600 "$4"
-    echo "saved $(grep -c '' "$4") infolder 0 badowner 0" ;;
+    if [ -f "$FX/saveout" ]; then cat "$FX/saveout"; exit 0; fi
+    echo "saved $(grep -c '' "$4") infolder $(awk -F'\t' '$2 == "v2"' "$4" | grep -c '') badowner 0 nofolder 0" ;;
   put-shortcuts)
     [ $# = 4 ] || exit 2
     [ "${PUTFAIL:-}" != "$3" ] || exit "${PUTRC:-6}"
@@ -127,7 +131,7 @@ suite() {
   local have=yes f
   if ! extract "$sut" "$lib"; then
     have=no
-    for f in H1 H2 H3 H4 H5 H6 H7 H8 H9; do no "$f not run: the helpers are not in the script"; done
+    for f in H1 H2 H3 H4 H5 H6 H7 H8 H9 H10; do no "$f not run: the helpers are not in the script"; done
   fi
 
   run() {
@@ -173,7 +177,7 @@ suite() {
     if [ "$(cat "$hr" 2>/dev/null)" = "$G1" ]; then ok "H1 homerows holds only the absent owner's saved line"; else no "H1 homerows: $(cat "$hr" 2>/dev/null)"; fi
     if [ "$(tcalls)" = "save-shortcuts $rec/.waiting;" ]; then ok "H1 one save of .waiting, no put"; else no "H1 tool calls: $(tcalls)"; fi
     if nmode "$hr" && [ -z "$(ls -A "$rec" | grep -v -x -e packages -e launchers -e bitmaps -e user.xml -e .waiting -e homerows)" ]; then ok "H1 homerows 0600, no work file left"; else no "H1 mode $(stat -c %a "$hr" 2>/dev/null), files: $(ls -A "$rec")"; fi
-    if logs 'shortcuts: home rows for user 10: put=0 saved=1 kept=0 dropped=0 (ok) (NWP-20261217-09)'; then ok "H1 counts logged"; else no "H1 log: $(cat "$clog")"; fi
+    if logs 'shortcuts: home rows for user 10: put=0 saved=1 kept=0 dropped=0 infolder=0 nofolder=0 (ok) (NWP-20261217-09)'; then ok "H1 counts logged"; else no "H1 log: $(cat "$clog")"; fi
     # H8 control: the fixture's record holds the package and the hex title and intent the log must never show
     if grep -qF -e com.x.gone "$hr" && grep -qF "$(hex "$TTL")" "$hr"; then ok "H8 control: homerows holds a package, a title and an intent"; else no "H8 control: fixture lost"; fi
 
@@ -182,7 +186,7 @@ suite() {
     printf '%s\n' "$G0" "$L0" > "$hr"; printf '%s\n' "$B1" "$G1" > "$fx/db.rows"
     app
     if [ "$(cat "$hr" 2>/dev/null)" = "$(printf '%s\n' "$G1" "$L0")" ]; then ok "H2 the saved line replaces the old one; the unsaved owner's old line is kept"; else no "H2 homerows: $(cat "$hr" 2>/dev/null)"; fi
-    if logs 'put=0 saved=1 kept=1 dropped=1 (ok)'; then ok "H2 counts logged"; else no "H2 log: $(cat "$clog")"; fi
+    if logs 'put=0 saved=1 kept=1 dropped=1 infolder=0 nofolder=0 (ok)'; then ok "H2 counts logged"; else no "H2 log: $(cat "$clog")"; fi
 
     # H3 an owner installed at this grant is put back and its lines dropped; a waiting owner is never put
     reset; mkrec com.x.browser com.x.gone com.x.later; pkgs com.x.browser com.x.gone
@@ -190,18 +194,18 @@ suite() {
     app
     if [ "$(tcalls)" = "put-shortcuts com.x.gone;save-shortcuts $rec/.waiting;" ]; then ok "H3 put for the installed owner only, then one save"; else no "H3 tool calls: $(tcalls)"; fi
     if [ "$(cat "$fx/db.put")" = "$G0" ]; then ok "H3 the installed owner's line was put"; else no "H3 put: $(cat "$fx/db.put")"; fi
-    if [ "$(cat "$hr" 2>/dev/null)" = "$L1" ] && logs 'put=1 saved=1 kept=0 dropped=2 (ok)'; then ok "H3 its lines dropped, the waiting owner's saved"; else no "H3 homerows: $(cat "$hr" 2>/dev/null) log: $(cat "$clog")"; fi
+    if [ "$(cat "$hr" 2>/dev/null)" = "$L1" ] && logs 'put=1 saved=1 kept=0 dropped=2 infolder=0 nofolder=0 (ok)'; then ok "H3 its lines dropped, the waiting owner's saved"; else no "H3 homerows: $(cat "$hr" 2>/dev/null) log: $(cat "$clog")"; fi
     # ... and a put that exits 6 keeps them
     reset; mkrec com.x.browser com.x.gone com.x.later; pkgs com.x.browser com.x.gone
     printf '%s\n' "$G0" "$L0" > "$hr"; printf '%s\n' "$B1" "$L1" > "$fx/db.rows"
     app "PUTFAIL=com.x.gone PUTRC=6"
-    if [ "$(cat "$hr" 2>/dev/null)" = "$(printf '%s\n' "$L1" "$G0")" ] && logs 'put=0 saved=1 kept=1 dropped=1 (dbfail)'; then ok "H3 a put exit 6 keeps the owner's lines (dbfail)"; else no "H3 exit 6: homerows $(cat "$hr" 2>/dev/null) log: $(cat "$clog")"; fi
+    if [ "$(cat "$hr" 2>/dev/null)" = "$(printf '%s\n' "$L1" "$G0")" ] && logs 'put=0 saved=1 kept=1 dropped=1 infolder=0 nofolder=0 (dbfail)'; then ok "H3 a put exit 6 keeps the owner's lines (dbfail)"; else no "H3 exit 6: homerows $(cat "$hr" 2>/dev/null) log: $(cat "$clog")"; fi
 
     # H4 a tool without the modes (exit 2): nomode, the old homerows and the marker intact
     reset; mkrec com.x.browser com.x.gone com.x.later; pkgs com.x.browser com.x.gone
     printf '%s\n' "$G0" "$L0" > "$hr"; cp "$hr" "$ref"
     app TOOLRC=2
-    if cmp -s "$hr" "$ref" && [ -f "$st/.shortcutsapplied.10" ] && logs 'put=0 saved=0 kept=2 dropped=0 (nomode)'; then ok "H4 exit 2 -> nomode, homerows and marker intact"; else no "H4 homerows $(cat "$hr" 2>/dev/null) log: $(cat "$clog")"; fi
+    if cmp -s "$hr" "$ref" && [ -f "$st/.shortcutsapplied.10" ] && logs 'put=0 saved=0 kept=2 dropped=0 infolder=0 nofolder=0 (nomode)'; then ok "H4 exit 2 -> nomode, homerows and marker intact"; else no "H4 homerows $(cat "$hr" 2>/dev/null) log: $(cat "$clog")"; fi
     if [ "$(grep -c '^tool ' "$calls")" = 1 ]; then ok "H4 nothing more after nomode"; else no "H4 tool calls: $(tcalls)"; fi
     rm -f "$ref"
 
@@ -220,12 +224,12 @@ suite() {
     for f in -wal -shm -journal; do
       if [ -n "$(grep -xF "chown 10057:10057 $db$f" "$calls")" ] && [ -n "$(grep -xF "chcon -h u:object_r:app_data_file:s0:c57,c258,c512,c768 $db$f" "$calls")" ]; then ok "H5 put: launcher.db$f chown + chcon -h"; else no "H5 put $f: $(grep -e chown -e chcon "$calls")"; fi
     done
-    if [ ! -e "$hr" ] && logs 'put=1 saved=0 kept=0 dropped=1 (ok)'; then ok "H5 a put with nothing left removes homerows"; else no "H5 put: homerows $(cat "$hr" 2>/dev/null) log: $(cat "$clog")"; fi
+    if [ ! -e "$hr" ] && logs 'put=1 saved=0 kept=0 dropped=1 infolder=0 nofolder=0 (ok)'; then ok "H5 a put with nothing left removes homerows"; else no "H5 put: homerows $(cat "$hr" 2>/dev/null) log: $(cat "$clog")"; fi
     # ... a failed fix-up is writefail and keeps the old homerows
     reset; mkrec com.x.browser com.x.gone com.x.later; pkgs com.x.browser; printf '%s\n' "$G0" "$L0" > "$hr"; cp "$hr" "$ref"
     printf '%s\n' "$G1" > "$fx/db.rows"
     app "MKSIDE=1 CHCONRC=1"
-    if cmp -s "$hr" "$ref" && logs 'saved=0 kept=2 dropped=0 (writefail)'; then ok "H5 a failed chcon -> writefail, old homerows kept"; else no "H5 chcon failure: homerows $(cat "$hr" 2>/dev/null) log: $(cat "$clog")"; fi
+    if cmp -s "$hr" "$ref" && logs 'saved=0 kept=2 dropped=0 infolder=0 nofolder=0 (writefail)'; then ok "H5 a failed chcon -> writefail, old homerows kept"; else no "H5 chcon failure: homerows $(cat "$hr" 2>/dev/null) log: $(cat "$clog")"; fi
     rm -f "$ref"
 
     # H6 the seal keeps the new waiting owners' lines and drops the rest
@@ -267,13 +271,34 @@ suite() {
         notool) app SEEDHOME_TOOL="$W/no-such-tool" ;;
         *) app "${c%%:*}" ;;
       esac
-      if cmp -s "$hr" "$ref" && logs "put=0 saved=0 kept=2 dropped=0 (${c##*:})"; then ok "H9 ${c##*:}: old homerows kept"; else no "H9 ${c##*:}: homerows $(cat "$hr" 2>/dev/null) log: $(cat "$clog")"; fi
+      if cmp -s "$hr" "$ref" && logs "put=0 saved=0 kept=2 dropped=0 infolder=0 nofolder=0 (${c##*:})"; then ok "H9 ${c##*:}: old homerows kept"; else no "H9 ${c##*:}: homerows $(cat "$hr" 2>/dev/null) log: $(cat "$clog")"; fi
       rm -f "$ref"
     done
     # H9 nothing waiting and no homerows: no tool call, one ok line
     reset; mkrec com.x.browser; pkgs com.x.browser
     app
-    if [ "$(grep -c '^tool ' "$calls")" = 0 ] && logs 'put=0 saved=0 kept=0 dropped=0 (ok)'; then ok "H9 nothing to do -> no tool call"; else no "H9 idle: $(tcalls) log: $(cat "$clog")"; fi
+    if [ "$(grep -c '^tool ' "$calls")" = 0 ] && logs 'put=0 saved=0 kept=0 dropped=0 infolder=0 nofolder=0 (ok)'; then ok "H9 nothing to do -> no tool call"; else no "H9 idle: $(tcalls) log: $(cat "$clog")"; fi
+
+    # H10 the save's folder counts reach the log (NWP-20261230-23): from the fixture's v2 line, from an answer as it is,
+    # and 0 from any answer not exactly `saved N infolder F badowner B nofolder K`
+    reset; mkrec com.x.browser com.x.gone; pkgs com.x.browser
+    printf '%s\n' "$G1" | awk -F'\t' -v OFS='\t' '{ $2 = "v2"; $3 = 3; print $0, -100, 0, 3, 0 }' > "$fx/db.rows"
+    app
+    if [ "$(cut -f2 "$hr" 2>/dev/null)" = v2 ] && logs 'put=0 saved=1 kept=0 dropped=0 infolder=1 nofolder=0 (ok)'; then ok "H10 a saved folder line: infolder=1, and the v2 line kept"; else no "H10 v2: homerows $(cat "$hr" 2>/dev/null) log: $(cat "$clog")"; fi
+    reset; mkrec com.x.browser com.x.gone; pkgs com.x.browser; printf '%s\n' "$G1" > "$fx/db.rows"
+    printf 'saved 2 infolder 1 badowner 0 nofolder 1\n' > "$fx/saveout"
+    app
+    if logs 'dropped=0 infolder=1 nofolder=1 (ok)'; then ok "H10 'saved 2 infolder 1 badowner 0 nofolder 1' -> infolder=1 nofolder=1"; else no "H10 answer: $(cat "$clog")"; fi
+    for c in 'saved 2 infolder x badowner 0 nofolder 1' 'saved 2 infolder 1 badowner 0' 'saved 2 infolder 1 badowner 0 nofolder 1 x' \
+             'saved 2 infolder 1 badowner 0 nofolder 1\nsaved 2' 'saved 2 infolder  badowner 0 nofolder 1' \
+             'saved 2 infolder 1 badowner 0 nofolder -1' 'saved 2 inside 1 badowner 0 nofolder 1' ' saved 2 infolder 1 badowner 0 nofolder 1' '' \
+             'saved 2:1 infolder 1 badowner 0 nofolder 1' 'saved 2 infolder 1:2 badowner 0 nofolder 1' \
+             'saved 2 infolder 1 badowner 0:0 nofolder 1' 'saved 2 infolder 1 badowner 0 nofolder 1:1' 'saved 2 infolder : badowner 0 nofolder 1'; do
+      reset; mkrec com.x.browser com.x.gone; pkgs com.x.browser; printf '%s\n' "$G1" > "$fx/db.rows"
+      printf "$c" > "$fx/saveout"
+      app
+      if logs 'infolder=0 nofolder=0 (ok)'; then ok "H10 malformed '$c' -> infolder=0 nofolder=0"; else no "H10 malformed '$c': $(cat "$clog")"; fi
+    done
 
     # H8 no log line, in any case above, names a package, a title or an intent (plain or hex)
     if [ -s "$all" ] && ! grep -qF -e 'com.x.' -e 'Bank' -e 'bank.example' -e "$(hex "$TTL")" -e "$(hex '#Intent')" "$all"; then ok "H8 no log line names a package, title or intent"; else no "H8 log: $(grep -F -e 'com.x.' -e 'Bank' -e "$(hex "$TTL")" "$all")"; fi
@@ -333,5 +358,9 @@ mutant "M9 the call removed" H1 \
   '/^shortcut_apply() {$/,/^}$/{/^  shortcut_rows_grant "\$_uid"$/d;}'
 mutant "M10 the tool's stderr in the log" H8 \
   "$R"'s#"\$_tool" save-shortcuts "\$_db" "\$_wt" "\$_w/saved" </dev/null 2>/dev/null#"$_tool" save-shortcuts "$_db" "$_wt" "$_w/saved" </dev/null 2>>"$LOG"#'
+mutant "M11 the log without infolder=" H10 \
+  "$R"'s# infolder=\$_nf##'
+mutant "M12 the save answer's digits-only check dropped" H10 \
+  "$R"'s#^          case "\$_x" in \x27\x27|\*\[!0-9\]\*) _ok=0 ;; esac$#          case "$_x" in \x27\x27) _ok=0 ;; esac#'
 echo; [ "$MRC" = 0 ] && echo "all mutations convicted" || echo "⚠ a mutation survived, did not apply, or was not convicted by its named assertion"
 exit $MRC

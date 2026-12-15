@@ -307,6 +307,8 @@ func recEventRun(base, bare, pass string, in io.Reader, out io.Writer) int {
 		len(kept), c.nouid, c.deleted, c.dup, synced, fb, st.Size())
 	fmt.Fprintf(out, "rec base event: %s\n", l)
 	recEventSummaryAppend(l)
+	// NWP-20261229-02: the merge-in plan from `#rec`, NOWHERE_CONVERGE=1 only (rec_record_wire.go)
+	recPlanSigninRecord(out, "event", bare, pass, mergeKey(dk), rows, t, fe)
 	recMintMark(bare, pass, "minte") // NWP-20261228-09: NOWHERE_CONVERGE=1 only (rec_mint.go)
 	return 0
 }

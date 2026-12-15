@@ -941,7 +941,8 @@ pkgname_ok() {
 # the same user, so it counts. A pid whose /proc dir is gone has exited and is not printed. A pid whose status cannot
 # be read or has no numeric Uid line (sepolicy may deny it) IS printed: unknown is not "stopped", so that fails closed
 # to the unscoped answer. The status is read only through `cat ... 2>/dev/null`, so a failed open stays quiet.
-# Callers: silence-alarm and odrestore's hold path. test-pkg-live-pids.sh and test-gate-alarm-arms.sh cover it.
+# Callers: silence-alarm, odrestore's hold path, and od_gap_note (the odrestore evidence line, NWP-20261230-11).
+# test-pkg-live-pids.sh and test-gate-alarm-arms.sh cover it.
 pkg_live_pids() {
   local _p _st _k _r _e _rest _out=""
   for _p in $(pidof "$1" 2>/dev/null); do
@@ -1275,6 +1276,39 @@ od_listed() {
 # dialog, so a second suspension by root could replace the chooser's "restoring" text and its Try again button.
 od_chooser_holds() {
   [ -s "/data/user/$uid/com.nowhere.chooser/files/nowhere-odbarrier/$1" ]
+}
+
+# od_gap_note PKG (NWP-20261230-11): ONE line `live=<yes|no> keys=<pending|unpromoted|none|unresolved>`, the evidence
+# odrestore logs before it blocks, fetches or stops anything. No store access and no pm, am or dumpsys call.
+# live: pkg_live_pids PKG "$uid" printed a pid (this user's process only; an unreadable status counts, as it does there).
+# keys: the app's carried Keystore bundle. The appId is field 2 of /data/system/packages.list, matched EXACTLY on field
+# 1 (the copy loop's awk: a look-alike's line is never this app's), and ns = uid*100000 + appId. `pending` when
+# $KS_IMPORT/<ns>.keys is a regular file (keystore2 has not read it yet), else `unpromoted` when keystore-in/<uid>/PKG.keys
+# is (keystore_register has not promoted it yet), else `none`. A $uid or an appId that is not all digits: `unresolved`.
+# It prints no package name, ns, appId or path, and it gates nothing.
+od_gap_note() {
+  local _gl=no _gk=unresolved _ga _gn _gd
+  [ -n "$(pkg_live_pids "$1" "$uid")" ] && _gl=yes
+  case "$uid" in
+    ''|*[!0-9]*) ;;
+    *)
+      _ga=$(NW_PKG="$1" awk '$1 == ENVIRON["NW_PKG"] { print $2; exit }' /data/system/packages.list 2>/dev/null)
+      case "$_ga" in
+        ''|*[!0-9]*) ;;
+        *)
+          _gn=$((uid * 100000 + _ga))
+          if [ -f "$KS_IMPORT/$_gn.keys" ]; then
+            _gk=pending
+          elif _gd=$(ks_in_dir) && [ -f "$_gd/$1.keys" ]; then
+            _gk=unpromoted
+          else
+            _gk=none
+          fi
+          ;;
+      esac
+      ;;
+  esac
+  printf 'live=%s keys=%s\n' "$_gl" "$_gk"
 }
 
 # NWP-20261130-03: od_block_app PKG -- an INSTALLED app whose data is still unfetched is not launchable. An install that
@@ -1670,6 +1704,24 @@ ODRE_EOF
   return 0
 }
 
+# tsv_field N LINE (NWP-20261229-09): sets the global _TSVF to exactly what `printf '%s' "$LINE" | cut -fN` prints, for N
+# >= 1, and starts no process (builtins and parameter expansion only). A line with no tab gives the whole line for any N
+# (cut without -s); a line with a tab but fewer than N fields gives empty; an empty field counts, so two adjacent tabs
+# are an empty field. ⚠ Never `IFS=<tab> read`: a tab is IFS whitespace, so every shell collapses adjacent tabs and
+# drops a leading one. The tab is a literal in _tt. reap_stale_ondemand reads each manifest row with it: on lynx the
+# landing reap (`in-tail-reap`, 3.5-4 s) was the largest step of the sign-in tail, and its two cut pipelines per row
+# were two process starts before the mode filter even looked at the row. test-reap-stale-ondemand.sh pins it (F1-F3).
+tsv_field() {
+  local _tn="$1" _tr="$2" _tt='	' _ti=1
+  case "$_tr" in *"$_tt"*) ;; *) _TSVF=$_tr; return 0 ;; esac
+  while [ "$_ti" -lt "$_tn" ]; do
+    case "$_tr" in *"$_tt"*) _tr=${_tr#*"$_tt"} ;; *) _TSVF=; return 0 ;; esac
+    _ti=$((_ti + 1))
+  done
+  _TSVF=${_tr%%"$_tt"*}
+  return 0
+}
+
 # reap_stale_ondemand MANIFEST UID (#204, DIA-20260726-08): clear any RETAINED archived package record left by a prior
 # session BEFORE the chooser raises this login's archived placeholders. PackageManager keeps an archived package's
 # record across removeUser, so a 2nd (or interrupted-logoff) roam-in finds the leftover and installArchivedPlaceholder
@@ -1747,8 +1799,7 @@ reap_stale_ondemand() {
   if [ -f "$man" ]; then
     while IFS= read -r rline; do
       [ -n "$rline" ] || continue
-      rpkg=$(printf '%s' "$rline" | cut -f1)
-      rmode=$(printf '%s' "$rline" | cut -f4)
+      tsv_field 1 "$rline"; rpkg=$_TSVF; tsv_field 4 "$rline"; rmode=$_TSVF   # NWP-20261229-09: no process per row
       case "$rmode" in ondemand|auto) ;; *) continue;; esac   # #130: auto rows raise placeholders too -> same stale-record reap
       case "$rpkg" in ""|*/*|*" "*) continue;; esac
       _vol=
@@ -1860,7 +1911,7 @@ ODRB_EOF
 # skipped_tried = records installed for no user whose USER_ALL call ran earlier this boot. The keep-set,
 # malformed-name, codePath and installer skips count nowhere. test-reap-orphan-provisioned.sh pins it.
 reap_orphan_provisioned() {
-  local man="$1" ruid="$2" keep p cp inst u reap _others _in0 _inr _rc _fl _tried
+  local man="$1" ruid="$2" keep p cp inst u reap _others _in0 _inr _rc _fl _tried _nl _kw _dp
   # keep-set = this profile's FULL provisioned set (nowhere-apps.list, restored with the CE) UNION the keep-installed
   # raise manifest -- NOT the manifest alone. The manifest lists ONLY keep-installed/on-demand apps; a package the
   # profile provisions another way -- e.g. the #159 WireGuard always-on VPN, in nowhere-apps.list but never in the
@@ -1877,17 +1928,30 @@ reap_orphan_provisioned() {
   # sweep: leaving the app installed is what lets the next seal re-seal its code and heal the profile.
   keep=$( { [ -f "$man" ] && cut -f1 "$man"; [ -f "$USERDIR/com.nowhere.chooser/files/nowhere-apps.list" ] && cat "$USERDIR/com.nowhere.chooser/files/nowhere-apps.list"; [ -f "$USERDIR/com.nowhere.chooser/files/nowhere-appkeep" ] && cut -f1 "$USERDIR/com.nowhere.chooser/files/nowhere-appkeep"; } 2>/dev/null )
   _tried="$STATE/reap-orphan-provisioned.tried"
+  # NWP-20261229-09: the keep-set wrapped in newlines, matched by `case` below -- whole line, fixed string (the meaning
+  # of `grep -qxF`; the name is quoted in the pattern, so a name holding glob characters matches only itself).
+  _nl="
+"
+  _kw="$_nl$keep$_nl"
   # One consumer runs the loop AND the summary, so the counters live in one shell (a pipeline's last part may run in
   # a subshell, under bash and dash it does).
   pm list packages -a -i 2>/dev/null | grep 'installer=com.nowhere.chooser' | sed 's/^package://; s/ .*//' | {
   _nr=0; _ns=0; _nm=0; _nf=0; _nt=0
   while IFS= read -r p; do
     case "$p" in ""|*/*|*" "*) continue;; esac
-    printf '%s\n' "$keep" | grep -qxF "$p" && continue   # this profile's own provisioned app -> leave it
+    case "$_kw" in *"$_nl$p$_nl"*) continue ;; esac   # this profile's own provisioned app -> leave it
     # Only a real DOWNLOADED app (codePath under /data/app) is reap-eligible: a bundled /product|/system app can't be
     # pm-uninstalled anyway (DELETE_FAILED_INTERNAL_ERROR) and must never be targeted -- belt-and-suspenders over the
     # keep-set above, so a bundled provisioned app is skipped even if it somehow escaped nowhere-apps.list.
-    cp=$(dumpsys package "$p" 2>/dev/null | sed -n 's/.*codePath=//p' | head -1)
+    # NWP-20261229-09: ONE dumpsys and ONE awk per package give both answers, the codePath as
+    # `sed -n 's/.*codePath=//p' | head -1` gave it (the first line holding codePath=, the text after its last codePath=)
+    # and the users as the sed below gave them (every `User <n>: ... installed=true` line, in order). The awk prints
+    # <codePath> NL <users, one per line> NL `.`; the dot keeps an empty answer through the command substitution.
+    _dp=$(dumpsys package "$p" 2>/dev/null | awk '!c && index($0, "codePath=") { s = $0; sub(/.*codePath=/, "", s); c = 1 }
+      /^ *User [0-9][0-9]*: .*installed=true/ { v = $0; sub(/^ *User /, "", v); sub(/:.*/, "", v); u = u (n++ ? "\n" : "") v }
+      END { printf "%s\n%s\n.", s, u }')
+    _dp=${_dp%"$_nl."}
+    cp=${_dp%%"$_nl"*}
     case "$cp" in /data/app/*) ;; *) continue;; esac
     # DIA-20260811-07: do NOT uninstall a package that is live for a DIFFERENT profile. The enumeration above is
     # `pm list packages -a -i`, and -a includes packages that merely have a RECORD in user 0's view -- so an app
@@ -1910,7 +1974,9 @@ reap_orphan_provisioned() {
     # h59 #12, docs/product-decisions.md, "seventeen answers to harvest 59 ..."): USER_ALL would delete a cold-locked
     # session's copy and its data, so only the copies of user 0 and the roaming user go. USER_ALL stays for every
     # other reap: a record installed for nobody, or only for user 0 and/or the roaming user.
-    inst=$(dumpsys package "$p" 2>/dev/null | sed -n 's/^ *User \([0-9][0-9]*\): .*installed=true.*/\1/p')
+    # The users, read from the same dump: was `sed -n 's/^ *User \([0-9][0-9]*\): .*installed=true.*/\1/p'` on a second
+    # `dumpsys package` (NWP-20261229-09).
+    inst=${_dp#*"$_nl"}
     reap=1
     if [ -n "$inst" ]; then
       reap=0
@@ -6080,8 +6146,13 @@ EOT
 # `cmd shortcut unload-user` and only moves the staged files in, so ShortcutService's lazy reload at its next call has
 # a short window to race. Absent owners are not placed: the launcher drops their row, so the icon is absent, not broken.
 #
-# RESIDUAL (the handset proof settles it): the design assumes the unload saves synchronously and the next call reloads
-# from disk. If it does not, the fallback is a framework patch with a docs/framework-patches.md row, a later slice.
+# RESIDUAL, OPEN (backlog row "A pinned home-screen shortcut (Chrome or Vanadium "Add shortcut") is lost at every
+# sign-out"): the design assumed that the unload saves synchronously and the next call reloads from disk. On lynx
+# 2026121101 `cmd shortcut unload-user` on a LIVE user was destructive: its save runs asynchronously, the pin file is
+# absent for 40-90 ms, and a reload in that window makes Launcher3 remove every pinned row. shortcut_late keeps its
+# three unloads and shortcut_apply its one (NWP-20261230-24 adds none and removes none): unload 2's checksum compare
+# and unload 3's verify are the race guards, and nothing shows that dropping one is safe. The late-return line counts
+# `verifyabsent` (launcher files absent after unload 3) as the evidence for the fix, a later slice.
 # BUILT (NWP-20261217-10, docs/product-decisions.md 2026-11-22, "a pinned shortcut whose app comes back later in the
 # session returns by saving its home-screen row at sign-in (option (a)), not by a framework patch"): an owner installed
 # later in the session gets its shortcut back from the odrestore op's shortcut_late, which puts the owner's saved
@@ -6114,7 +6185,9 @@ shortcut_xml() {
 
 # shortcut_pins list IN: one "<package-name> <package-user>" line per <package> block of a launcher file.
 # shortcut_pins keep KEYS IN: IN with only the blocks whose "<name> <user>" is a line of KEYS (each once).
-# shortcut_pins blocks KEYS IN: those blocks alone. shortcut_pins insert BLOCKS IN: IN with BLOCKS before its end tag.
+# shortcut_pins blocks KEYS IN: those blocks alone. shortcut_pins insert BLOCKS IN: IN with BLOCKS before its end tag
+# (or in place of a self-closing <launcher-pins .../>); it exits 3 when BLOCKS has lines and IN has neither anchor, so
+# nothing was inserted (NWP-20261230-24: an empty document printed unchanged with exit 0 was taken as a placement).
 shortcut_pins() {
   awk -v mode="$1" '
     function av(s, n,   t) {
@@ -6123,12 +6196,13 @@ shortcut_pins() {
     }
     mode != "list" && FILENAME == ARGV[1] { if (mode == "insert") b[++nb] = $0; else k[$0] = 1; next }
     mode == "insert" {
-      if ($0 ~ /^<\/launcher-pins>/) { for (i = 1; i <= nb; i++) print b[i]; print; next }
+      if ($0 ~ /^<\/launcher-pins>/) { for (i = 1; i <= nb; i++) print b[i]; print; ins = 1; next }
       if ($0 ~ /^<launcher-pins[ \t>\/]/ && $0 ~ /\/>[ \t\r]*$/) {
-        sub(/[ \t]*\/>[ \t\r]*$/, ">"); print; for (i = 1; i <= nb; i++) print b[i]; print "</launcher-pins>"; next
+        sub(/[ \t]*\/>[ \t\r]*$/, ">"); print; for (i = 1; i <= nb; i++) print b[i]; print "</launcher-pins>"; ins = 1; next
       }
       print; next
     }
+    END { if (mode == "insert" && nb > 0 && !ins) exit 3 }
     /^<package[ \t\/>]/ {
       key = av($0, "package-name") " " av($0, "package-user")
       if (mode == "list") { print key; next }
@@ -6434,13 +6508,16 @@ shortcut_apply() {
 # this root process creates takes bare s0 (seed_aurora_installer's note), and Launcher3 could not open its db.
 # It never blocks the sign-in: each failure keeps the old homerows. Tool stderr goes to /dev/null and its stdout is
 # read for counts only. An image whose tool predates the modes answers exit 2 (nomode): nothing more is done. The log
-# line carries counts and a class word: ok, nodb, notool, nomode, dbfail, nodock or writefail.
+# line carries counts and a class word: ok, nodb, notool, nomode, dbfail, nodock or writefail. Its infolder= and
+# nofolder= are the save's own folder counts (NWP-20261230-23), 0 unless its stdout is exactly
+# `saved N infolder F badowner B nofolder K`.
 shortcut_rows_grant() {
   local _uid="$1"; local _rec="${SHORTCUT_USER_ROOT:-/data/user}/$1/com.nowhere.chooser/files/nowhere-shortcuts"
   local _db="${SHORTCUT_USER_ROOT:-/data/user}/$1/com.android.launcher3/databases/launcher.db"
   local _tool="${SEEDHOME_TOOL:-/system/bin/nowhere_seed_home}"
   local _hr; local _wt; local _w; local _m; local _p; local _s; local _out; local _rc; local _n; local _own; local _ctx; local _fix; local _old
   local _cls=ok; local _np=0; local _ns=0; local _nk=0; local _nd=0; local _nt=0; local _abort=0
+  local _nf=0; local _nn=0; local _x; local _sv; local _sf; local _sb; local _sk; local _ok
   _hr="$_rec/homerows"; _wt="$_rec/.waiting"; _w="$_rec/.homerows.w"
   if [ -f "$_hr" ]; then
     _nt=$(grep -c '' "$_hr" 2>/dev/null)
@@ -6474,6 +6551,14 @@ shortcut_rows_grant() {
         _out=$("$_tool" put-shortcuts "$_db" "$_p" "$_hr" </dev/null 2>/dev/null); _rc=$?
       else
         _out=$("$_tool" save-shortcuts "$_db" "$_wt" "$_w/saved" </dev/null 2>/dev/null); _rc=$?
+        # NWP-20261230-23: the folder counts, only from exactly `saved N infolder F badowner B nofolder K`, all digits.
+        _x=${_out#saved }; _sv=${_x%% *}; _x=${_out#* infolder }; _sf=${_x%% *}
+        _x=${_out#* badowner }; _sb=${_x%% *}; _sk=${_out##* nofolder }
+        _ok=1
+        for _x in "$_sv" "$_sf" "$_sb" "$_sk"; do
+          case "$_x" in ''|*[!0-9]*) _ok=0 ;; esac
+        done
+        [ "$_ok" = 1 ] && [ "$_out" = "saved $_sv infolder $_sf badowner $_sb nofolder $_sk" ] && { _nf=$_sf; _nn=$_sk; }
       fi
       # The fix-up: launcher.db's owner and context onto each side file the tool's connection left, stdio /dev/null.
       _fix=0
@@ -6530,7 +6615,7 @@ shortcut_rows_grant() {
     rm -rf "$_w" "$_hr.new" 2>/dev/null
   fi
   _nd=$((_nt-_nk)); [ "$_nd" -ge 0 ] || _nd=0
-  echo "[roamd] shortcuts: home rows for user $_uid: put=$_np saved=$_ns kept=$_nk dropped=$_nd ($_cls) (NWP-20261217-09) $(date)" >> "$LOG"
+  echo "[roamd] shortcuts: home rows for user $_uid: put=$_np saved=$_ns kept=$_nk dropped=$_nd infolder=$_nf nofolder=$_nn ($_cls) (NWP-20261217-09) $(date)" >> "$LOG"
   return 0
 }
 
@@ -6542,8 +6627,11 @@ shortcut_rows_grant() {
 #           and each record launcher file's `<pkg> @U@` block, converted to <uid>.
 #   UNLOAD 1, then each launcher file is built in the stage: the live one (abx2xml) with the staged block inserted,
 #           unless it already lists `<pkg> <uid>`; with no live file, the block alone as shortcut_apply builds one.
-#           shortcuts.xml from the record only when the live one is absent. Each live launcher file's cksum (or its
-#           absence) is recorded.
+#           A live file with no `<launcher-pins` line (an EMPTY DOCUMENT: the launcher holds no other pin) has nothing
+#           to insert into, so it is built from the record as an absent one is, and counted `emptypin`; its cksum is
+#           still recorded, not `absent`, so unload 2's compare sees a write. An insert that inserts nothing fails:
+#           stagefail. shortcuts.xml from the record only when the live one is absent. Each live launcher file's
+#           cksum (or its absence) is recorded.
 #   ROWS FIRST: the owner's homerows lines go back into launcher.db (nowhere_seed_home put-shortcuts) before any
 #           ShortcutService file is placed. Once a pin is live the seal drops the owner from .waiting and its lines
 #           with it, so a pin placed before a failed put would lose the row. Any tool exit but 0 places nothing.
@@ -6554,7 +6642,9 @@ shortcut_rows_grant() {
 # Launcher3 caches its next item id at load, so a put that inserted a row restarts it, whatever the placement did.
 # Only full success takes <pkg> off .waiting and drops its homerows lines (an `occupied` line with them: the cell was
 # taken this session). Every error stream goes to /dev/null (paths name packages); the one log line carries counts,
-# a class word and the uid. The stage is removed on every return.
+# a class word and the uid: put, dup, occupied and malformed from the tool, lines (the owner's saved homerows lines),
+# emptypin (empty live documents built from the record) and verifyabsent (launcher files absent after unload 3: the
+# open unload hazard, see the RESIDUAL above). The stage is removed on every return.
 shortcut_late() {
   local _uid="$1"; local _pkg="$2"; local _rec="${SHORTCUT_USER_ROOT:-/data/user}/$1/com.nowhere.chooser/files/nowhere-shortcuts"
   local _live="${SHORTCUT_CE_ROOT:-/data/system_ce}/$1/shortcut_service"; local _stg="${SHORTCUT_CE_ROOT:-/data/system_ce}/$1/.nowhere-shortcuts-late-stage"
@@ -6563,7 +6653,7 @@ shortcut_late() {
   local _nl='
 '
   local _t0; local _f; local _n; local _c; local _o; local _x; local _rc; local _out; local _cnt; local _cls=""; local _bad=0
-  local _rows=0; local _put=0; local _dup=0; local _occ=0; local _stop=no
+  local _rows=0; local _put=0; local _dup=0; local _occ=0; local _mal=0; local _emp=0; local _vab=0; local _stop=no
   rm -rf "$_stg" 2>/dev/null
   [ -e "$STATE/.shortcutsapplied.$_uid" ] || return 0
   [ -n "$(printf '%s\n' "$_pkg" | grep -Ex '[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+' 2>/dev/null)" ] || return 0
@@ -6598,6 +6688,14 @@ shortcut_late() {
         # where shortcut_pins matches it.
         { abx2xml "$_f" "$_stg/.w/r" </dev/null >/dev/null 2>&1 \
           && shortcut_xml "$_uid" "$_uid" "$_stg/.w/r" "$_stg/.w/l"; } 2>/dev/null || { _bad=1; continue; }
+        if ! grep -q '^<launcher-pins' "$_stg/.w/l" 2>/dev/null; then
+          # An empty document: built from the record as an absent file is; the cksum above stays recorded.
+          _emp=$((_emp+1))
+          { shortcut_pins keep "$_stg/.w/keys" "$_rec/launchers/$_n.xml" > "$_stg/.w/k" \
+            && shortcut_xml @U@ "$_uid" "$_stg/.w/k" "$_stg/.w/x" \
+            && xml2abx "$_stg/.w/x" "$_stg/launchers/$_n$_uid.xml" </dev/null >/dev/null 2>&1; } 2>/dev/null || _bad=1
+          continue
+        fi
         _o=$(shortcut_pins list "$_stg/.w/l" 2>/dev/null)
         case "$_nl$_o$_nl" in *"$_nl$_pkg $_uid$_nl"*) continue ;; esac
         { shortcut_pins insert "$_stg/.w/blk.$_n" "$_stg/.w/l" > "$_stg/.w/m" \
@@ -6629,10 +6727,10 @@ shortcut_late() {
         *) _cls=dbfail; break ;;
       esac
       _cnt=$(printf '%s\n' "$_out" | awk 'NF == 8 && $1 == "put" && $3 == "dup" && $5 == "occupied" && $7 == "malformed" \
-        && $2 ~ /^[0-9]+$/ && $4 ~ /^[0-9]+$/ && $6 ~ /^[0-9]+$/ && $8 ~ /^[0-9]+$/ { print $2 " " $4 " " $6; exit }')
+        && $2 ~ /^[0-9]+$/ && $4 ~ /^[0-9]+$/ && $6 ~ /^[0-9]+$/ && $8 ~ /^[0-9]+$/ { print $2 " " $4 " " $6 " " $8; exit }')
       # An exit 0 whose line does not parse may have inserted rows: restart the launcher, place nothing.
       [ -n "$_cnt" ] || { _stop=yes; _cls=dbfail; break; }
-      _put=${_cnt%% *}; _x=${_cnt#* }; _dup=${_x%% *}; _occ=${_x#* }
+      _put=${_cnt%% *}; _x=${_cnt#* }; _dup=${_x%% *}; _x=${_x#* }; _occ=${_x%% *}; _mal=${_x#* }
       [ "$_put" = 0 ] || _stop=yes
       # The put may have made launcher.db's -wal, -shm or -journal as root: each takes the db's owner and label.
       _o=$(stat -c %u:%g "$_ldb" 2>/dev/null); _c=$(stat -c %C "$_ldb" 2>/dev/null)
@@ -6671,6 +6769,7 @@ shortcut_late() {
     _cls=raced
     while IFS= read -r _n; do
       _f="$_live/launchers/$_n$_uid.xml"
+      [ -e "$_f" ] || _vab=$((_vab+1))
       [ -f "$_f" ] && abx2xml "$_f" "$_stg/.w/r" </dev/null >/dev/null 2>&1 || continue
       shortcut_xml "$_uid" "$_uid" "$_stg/.w/r" "$_stg/.w/v" 2>/dev/null || continue
       _o=$(shortcut_pins list "$_stg/.w/v" 2>/dev/null)
@@ -6693,7 +6792,7 @@ shortcut_late() {
   # A row inserted under a running Launcher3 needs its restart (its cached next item id would collide); after a failed
   # placement the restart drops the unpinned row, and the kept lines put it back at the retry.
   [ "$_stop" = yes ] && am force-stop --user "$_uid" com.android.launcher3 </dev/null >/dev/null 2>&1
-  echo "[roamd] shortcuts: late return for user $_uid: $_cls rows put=$_put dup=$_dup occupied=$_occ $(( $(_ms 2>/dev/null) - ${_t0:-0} )) ms (NWP-20261217-10)" >> "$LOG"
+  echo "[roamd] shortcuts: late return for user $_uid: $_cls rows put=$_put dup=$_dup occupied=$_occ malformed=$_mal lines=$_rows emptypin=$_emp verifyabsent=$_vab $(( $(_ms 2>/dev/null) - ${_t0:-0} )) ms (NWP-20261217-10)" >> "$LOG"
   return 0
 }
 
@@ -6887,6 +6986,218 @@ autofill_apply() {
   else
     echo "[roamd] autofill: settings put FAILED for user $_uid -> not marked, record kept $(date)" >> "$LOG"
   fi
+  return 0
+}
+
+# NWP-20261230-06 (backlog §B, "The boot wake reaches no receiver of an app that enables its boot receivers at run
+# time ..."): an app's PER-USER COMPONENT STATE ROAMS WITH ITS DATA. A car-key app declares its two boot receivers
+# disabled and enables them while it runs; that enabled state belongs to the user (PackageManager's per-user
+# enabledComponents / disabledComponents), and every login mints a new user, so after the Auto sweep reinstalls the app
+# its receivers are disabled again and the bootwake's BOOT_COMPLETED resolves to no receiver. The decision this serves is
+# docs/product-decisions.md, 2026-10-24 ("at sign-in, every app that asked to start at boot gets the boot broadcasts
+# once the restore has landed"): the app asked by enabling its own receivers, and the carry makes the broadcast reach them.
+#
+# THE SHAPE IS THE ACCESSIBILITY CARRY'S (Q024, a11y_seal_capture / a11y_apply above). The record is nowhere-compstate in
+# the sealed chooser CE dir, owned by roamd alone: one line per component, `<pkg> TAB <e|d> TAB <class>`, sorted, unique,
+# mode 600, written by temp + rename. `e` is a component the user's app enabled, `d` one it disabled. Only third-party
+# apps (codePath under /data/app/) are captured. A line whose package fails pkgname_ok, whose flag is not e or d, or
+# whose class is not [A-Za-z0-9_.$]+ is dropped and counted malformed.
+#
+# ⚠ NOT BEFORE THIS SESSION'S APPLY, for a11y_seal_capture's reason: until compstate_apply has run at the grant, every
+# app's live state is the fresh user's, and a periodic seal between the sign-in and the grant would read it and delete
+# the record. The marker is $STATE/.compapplied.<uid>, written by the grant's compstate_apply only when every call
+# landed or none was needed, and cleared by the `in` op.
+#
+# ⚠ AND NOT BEFORE THIS APP'S APPLY. An app installed after the grant (an On-demand tap, the Auto sweep) is applied at
+# its RESTORE-ODDATA, and until then its live state is the fresh install's. So a package with lines in the old record
+# is read live only when it is in $STATE/.compdone.<uid> (its apply ran this session); otherwise its old lines are kept
+# while it is installed for the user or named in nowhere-appkeep, and dropped once it is neither. A package with NO old
+# lines is read live whenever it is installed: it has nothing to overwrite, and without this no first record is written.
+# Once its first lines are written the capture appends it to .compdone.<uid> (only after the record's rename landed):
+# its lines are now this session's own, so the next seal reads it live again instead of freezing that first capture.
+#
+# ⚠ THE DUMP FORM IS READ FROM AOSP SOURCE (Settings.dumpPackageLPr), NOT FROM A DEVICE: inside a `Package [<pkg>]
+# (<hex>):` block, a `codePath=` line, then one `User <n>: ... installed=<bool> ...` line per user, then, deeper,
+# `disabledComponents:` and `enabledComponents:`, each followed by one class name per deeper line. Only the indent and
+# trailing blanks are cut from a class line: a blank INSIDE a name is kept, so the class check counts it malformed and
+# never joins it into a different, valid class. The parse is lenient and fails to "keep the record": a non-zero dumpsys
+# status (the rc trailer appcode_pm_snapshot uses, since dash has no pipefail), an empty capture, no `Package [` line,
+# or no `User <uid>:` line with an installed= field all keep it as it is. The first block of a name decides, as in
+# appcode_pm_snapshot (an updated system app's hidden block has a /system path). The dump is streamed into awk, never
+# held as a shell value.
+#
+# Logs carry COUNTS and the uid only, never a package or a class: roam.log outlives sessions until log_scrub.
+compstate_seal_capture() {
+  local _bd="$1/com.nowhere.chooser/files"; local _uid="$2"; local _out="$_bd/nowhere-compstate"
+  local _lines; local _good; local _rc; local _l; local _t; local _r; local _p; local _d; local _newp=" "; local _body=""; local _tab; local _nl='
+'
+  local _nc=0; local _np=0; local _nw=0; local _nm=0
+  [ -d "$_bd" ] || return 0
+  if [ ! -e "$STATE/.compapplied.$_uid" ]; then
+    echo "[roamd] compstate: not applied yet this session for user $_uid -> the profile's record is kept $(date)" >> "$LOG"
+    return 0
+  fi
+  _tab=$(printf '\t')
+  _lines=$( { timeout -k 2 60 dumpsys package packages </dev/null 2>/dev/null; printf '\nnowhere-dump-rc=%s\n' "$?"; } | awk \
+    -v uid="$_uid" -v oldf="$_out" -v donef="$STATE/.compdone.$_uid" -v keepf="$_bd/nowhere-appkeep" '
+    BEGIN {
+      while ((getline l < oldf) > 0) { k = l; sub(/\t.*/, "", k); if (k == "") continue; old[k] = 1; no++; ol[no] = l; op[no] = k }
+      close(oldf)
+      while ((getline l < donef) > 0) if (l != "") done[l] = 1
+      close(donef)
+      while ((getline l < keepf) > 0) { sub(/\t.*/, "", l); if (l != "") keep[l] = 1 }
+      close(keepf)
+      cur = ""; hdr = 0; saw = 0; inu = 0; lst = ""; np = 0
+    }
+    { last = $0 }
+    /^[ \t]*Package \[/ {
+      hdr = 1; inu = 0; lst = ""
+      m = $0; sub(/^[ \t]*Package \[/, "", m); sub(/\].*/, "", m)
+      if (m in seen) { cur = ""; next }
+      seen[m] = 1; np++; pk[np] = m; cur = m
+      next
+    }
+    cur == "" { next }
+    { match($0, /^[ \t]*/); ind = RLENGTH }
+    /^[ \t]*User [0-9]+:/ {
+      n = $0; sub(/^[ \t]*User /, "", n); sub(/:.*/, "", n)
+      lst = ""; uind = ind
+      inu = (n == uid)
+      if (inu && /[ \t]installed=/) { saw = 1; if (/[ \t]installed=true/) inst[cur] = 1 }
+      next
+    }
+    !(cur in cp) && /^[ \t]*codePath=/ { c = $0; sub(/^[ \t]*codePath=/, "", c); sub(/[ \t\r]+$/, "", c); cp[cur] = c }
+    !inu { next }
+    lst != "" && ind > lind { s = $0; sub(/^[ \t]+/, "", s); sub(/[ \t\r]+$/, "", s); if (s != "") { nc[cur]++; comp[cur, nc[cur]] = lst "\t" s }; next }
+    { lst = "" }
+    ind <= uind { inu = 0; next }
+    /^[ \t]*enabledComponents:[ \t\r]*$/ { lst = "e"; lind = ind; next }
+    /^[ \t]*disabledComponents:[ \t\r]*$/ { lst = "d"; lind = ind; next }
+    END {
+      if (last != "nowhere-dump-rc=0") exit 3
+      if (!hdr) exit 4
+      if (!saw) exit 5
+      for (i = 1; i <= np; i++) {
+        p = pk[i]
+        if (index(cp[p], "/data/app/") != 1 || !(p in inst)) continue
+        if ((p in old) && !(p in done)) continue
+        live[p] = 1
+        for (j = 1; j <= nc[p]; j++) print ((p in old) ? "L" : "N") "\t" p "\t" comp[p, j]
+      }
+      for (i = 1; i <= no; i++) {
+        p = op[i]
+        if (p in live) continue
+        if ((p in inst) || (p in keep)) print "W\t" ol[i]
+      }
+    }'); _rc=$?
+  if [ "$_rc" != 0 ]; then
+    echo "[roamd] compstate: package dump failed, empty or unreadable for user $_uid (awk $_rc) -> the profile's record is kept $(date)" >> "$LOG"
+    return 0
+  fi
+  # The line shape, the flag and the class in ONE grep (a11y's class pattern); the package by pkgname_ok, a builtin.
+  _good=$(printf '%s\n' "$_lines" | grep -E "^[LNW]$_tab[^$_tab]+$_tab[ed]$_tab[A-Za-z0-9_.\$]+\$")
+  _nm=$(( $(printf '%s\n' "$_lines" | grep -c .) - $(printf '%s\n' "$_good" | grep -c .) ))
+  while IFS= read -r _l; do
+    [ -n "$_l" ] || continue
+    _t=${_l%%"$_tab"*}; _r=${_l#*"$_tab"}
+    _p=${_r%%"$_tab"*}
+    pkgname_ok "$_p" || { _nm=$((_nm+1)); continue; }
+    _body="$_body$_r$_nl"
+    [ "$_t" = W ] && _nw=$((_nw+1))
+    if [ "$_t" = N ]; then case "$_newp" in *" $_p "*) ;; *) _newp="$_newp$_p " ;; esac; fi
+  done <<EOT
+$_good
+EOT
+  if [ -z "$_body" ]; then
+    rm -f "$_out" "$_out.tmp" 2>/dev/null
+    echo "[roamd] compstate: nothing to carry for user $_uid ($_nm malformed) -> record removed (NWP-20261230-06) $(date)" >> "$LOG"
+    return 0
+  fi
+  if ( umask 077; printf '%s' "$_body" | LC_ALL=C sort -u > "$_out.tmp" ) 2>>"$LOG"; then
+    mv -f "$_out.tmp" "$_out" 2>>"$LOG" && for _d in $_newp; do
+      grep -qxF -- "$_d" "$STATE/.compdone.$_uid" 2>/dev/null || ( umask 077; printf '%s\n' "$_d" >> "$STATE/.compdone.$_uid" ) 2>>"$LOG"
+    done
+    chmod 600 "$_out" 2>/dev/null
+    _nc=$(grep -c . "$_out" 2>/dev/null); _np=$(cut -f1 "$_out" 2>/dev/null | LC_ALL=C sort -u | grep -c .)
+    echo "[roamd] compstate: captured for user $_uid: ${_nc:-0} component(s) of ${_np:-0} app(s), $_nw kept waiting for their apply, $_nm malformed (NWP-20261230-06) $(date)" >> "$LOG"
+  else
+    rm -f "$_out.tmp" 2>/dev/null
+    echo "[roamd] compstate: could not write the record for user $_uid -> the old one is kept (NWP-20261230-06) $(date)" >> "$LOG"
+  fi
+  return 0
+}
+
+# Re-apply the record to the freshly minted user (NWP-20261230-06). `compstate_apply <uid>` runs in the grant, after
+# a11y_apply, so before seed-home and the sign-in bootwake; `compstate_apply <uid> <pkg>` runs in the odrestore op's
+# has-code branch, after autofill_apply, so before the reply and that package's bootwake. For each record line whose
+# package is installed for the user (the grant: ONE `pm list packages --user` listing WITHOUT -a, as a11y_apply, so an
+# archived On-demand placeholder is not installed yet; a pkg call: <pkg> only, which the op has just installed) and not
+# yet in $STATE/.compdone.<uid>, it runs `pm enable --user` for `e` and `pm disable --user` for `d`. A call counts only
+# when pm's output says `new state: enabled` / `new state: disabled`: a zero exit is not proof (od_block_app's rule).
+#
+# ONCE PER PACKAGE PER SESSION, for a11y_apply's reason: AppInstallReceiver.heal sends RESTORE-ODDATA on every
+# PACKAGE_ADDED, EXTRA_REPLACING included, and a re-apply at an update would undo a change the app made this session.
+# A package whose every call landed is appended to .compdone.<uid> (one package per line, mode 600; the `in` op and the
+# reap clear it); after a failed call it is not, and a later heal retries. The grant writes .compapplied.<uid> only
+# when every call landed or none was needed; a pkg call never writes it. Logs carry counts and the uid only.
+compstate_apply() {
+  local _uid="$1"; local _only="${2:-}"; local _f="/data/user/$1/com.nowhere.chooser/files/nowhere-compstate"
+  local _rec="$STATE/.compdone.$_uid"; local _tab; local _nl='
+'
+  local _pl=""; local _good; local _done; local _l; local _r; local _p; local _fl; local _c; local _v; local _w; local _o; local _ok; local _d
+  local _na=0; local _nf=0; local _ns=0; local _hit=" "; local _bad=" "
+  if [ -n "$_only" ] && grep -qxF -- "$_only" "$_rec" 2>/dev/null; then
+    echo "[roamd] compstate: user $_uid: this app's components already applied this session -> nothing set $(date)" >> "$LOG"
+    return 0
+  fi
+  if [ ! -f "$_f" ]; then
+    echo "[roamd] compstate: no record for user $_uid -> nothing to apply $(date)" >> "$LOG"
+    if [ -n "$_only" ]; then
+      ( umask 077; printf '%s\n' "$_only" >> "$_rec" ) 2>>"$LOG"
+    else
+      ( : > "$STATE/.compapplied.$_uid" ) 2>>"$LOG"
+    fi
+    return 0
+  fi
+  if [ -z "$_only" ]; then
+    _pl=$(pm list packages --user "$_uid" </dev/null 2>/dev/null)
+    if [ -z "$_pl" ]; then
+      echo "[roamd] compstate: package listing empty for user $_uid -> nothing applied, record kept for the next sign-in $(date)" >> "$LOG"
+      return 0
+    fi
+    _pl="$_nl$_pl$_nl"
+  fi
+  _tab=$(printf '\t')
+  _done="$_nl$(cat "$_rec" 2>/dev/null)$_nl"
+  # A line of another shape, flag or class is skipped (the capture never writes one); see the capture's grep.
+  _good=$(grep -E "^[^$_tab]+$_tab[ed]$_tab[A-Za-z0-9_.\$]+\$" "$_f" 2>/dev/null)
+  while IFS= read -r _l; do
+    [ -n "$_l" ] || continue
+    _p=${_l%%"$_tab"*}; _r=${_l#*"$_tab"}
+    _fl=${_r%%"$_tab"*}; _c=${_r#*"$_tab"}
+    case "$_fl" in e) _v=enable; _w=enabled ;; *) _v=disable; _w=disabled ;; esac
+    pkgname_ok "$_p" || continue
+    if [ -n "$_only" ] && [ "$_p" != "$_only" ]; then continue; fi
+    case "$_done" in *"$_nl$_p$_nl"*) continue ;; esac
+    if [ -z "$_only" ]; then
+      case "$_pl" in *"${_nl}package:$_p$_nl"*) ;; *) _ns=$((_ns+1)); continue ;; esac
+    fi
+    case "$_hit" in *" $_p "*) ;; *) _hit="$_hit$_p " ;; esac
+    _ok=0
+    _o=$(timeout -k 2 10 pm "$_v" --user "$_uid" "$_p/$_c" </dev/null 2>&1) && case "$_o" in *"new state: $_w"*) _ok=1 ;; esac
+    if [ "$_ok" = 1 ]; then _na=$((_na+1)); else _nf=$((_nf+1)); _bad="$_bad$_p "; fi
+  done <<EOT
+$_good
+EOT
+  [ -n "$_only" ] && [ "$_nf" = 0 ] && _hit=" $_only "
+  for _d in $_hit; do
+    case "$_bad" in *" $_d "*) continue ;; esac
+    grep -qxF -- "$_d" "$_rec" 2>/dev/null || ( umask 077; printf '%s\n' "$_d" >> "$_rec" ) 2>>"$LOG"
+  done
+  if [ -z "$_only" ] && [ "$_nf" = 0 ]; then
+    ( : > "$STATE/.compapplied.$_uid" ) 2>>"$LOG"
+  fi
+  echo "[roamd] compstate: applied for user $_uid: $_na set, $_nf failed, $_ns skipped not installed (NWP-20261230-06) $(date)" >> "$LOG"
   return 0
 }
 
@@ -9246,7 +9557,8 @@ if [ "$op" = "cleanstorage" ]; then
   # NWP-20261128-36: the departed session's other per-uid package records go with it, for the same reason as its
   # cutoff record; its next sign-in clears them too. The odbatch3 glob keeps the dot, so uid 10 never takes uid 100's.
   # NWP-20261204-04: and odrestore's finished-copy record (.odcopied). NWP-20261208-10: and the last refused VPN apply.
-  [ -n "${STATE:-}" ] && rm -f "$STATE/.declined.$uid" "$STATE/.granted.$uid" "$STATE/.a11ydone.$uid" "$STATE/.autofilldone.$uid" "$STATE/od-unparked.$uid" "$STATE/od-unparked.$uid.tmp" "$STATE/.odcopied.$uid" "$STATE/.vpnwhy.$uid" "$STATE/.odbatch3.$uid".* "$STATE/.vpndiag.$uid" 2>/dev/null   # NWP-20261128-36
+  # NWP-20261230-06: and compstate_apply's record (.compdone).
+  [ -n "${STATE:-}" ] && rm -f "$STATE/.declined.$uid" "$STATE/.granted.$uid" "$STATE/.a11ydone.$uid" "$STATE/.compdone.$uid" "$STATE/.autofilldone.$uid" "$STATE/od-unparked.$uid" "$STATE/od-unparked.$uid.tmp" "$STATE/.odcopied.$uid" "$STATE/.vpnwhy.$uid" "$STATE/.odbatch3.$uid".* "$STATE/.vpndiag.$uid" 2>/dev/null   # NWP-20261128-36
   # NWP-20261130-03: the session's unfetched lists and plans. After the loop above removed the user's data trees, so
   # no vault or #de seal of this uid can follow.
   [ -n "${STATE:-}" ] && rm -rf "$STATE/odfetch.$uid" 2>/dev/null
@@ -11942,33 +12254,40 @@ rec_base_call() { # <uid>
   return 0
 }
 
-# NWP-20261225-04 (docs/multi-device-convergence.md §6.3 "The rule", §7.3, §10 row 3, §10.1; slice 3 wired, roamd
-# half), widened by NWP-20261228-06 (§10 row 4, slice 4's texts): THE SAVE FOLD OF EVERY KIND ROAMD WIRES (the name is
-# the call log's, from slice 3; suites extract and stub it by that name). At each `out` seal, after the vault (CE) push
-# and only when it was not stopped, fold a copy of the call log and of the texts into the profile's `#rec` record set.
-# With NOWHERE_CONVERGE=1 only (anything else returns at once, no line). Stage $STATE/recsave (removed before and
-# after): restore `<name>#rec` into in/ (each writer gets its exit code unread, as at sign-in). Only when that restore
-# exited 0, copy each regular file of in/ named `<kind>.set` or `<kind>.del` (kind call, sms, mms, contact or event)
-# into out/, so one push of out/ carries every kind, the ones this save does not write included. Then each kind's
-# writer: copy calllog.db and its -wal, as rec_base_call does, and pipe nowhere_db_fix calllog-rows to `rec-save ...
-# call`; copy mmssms.db and its -wal (CE, else DE, as rec_base_sms does) and pipe nowhere_db_fix sms-rows to `rec-save
-# ... sms`. Each writer writes only its own files into out/ and exits 0 (publish), 3 (nothing changed), 1 (unread or
-# doubt) or 2 (usage: an agent without the kind; never read as written). A missing db, tool or copy skips only that
-# kind's fold and logs `unread <class>`: its writer still runs, on an empty stdin and with no NOWHERE_REC_OUT, and its
-# exit code is not read. A writer drops its kind's pending base on entry, whatever it is given (the call kind does,
-# `a pending base is this save's or none`), so after both writers every pending base is this save's: a push that
-# failed leaves one, and without that run a later save that skips the kind and pushes the other kind would commit it
-# over a set this push does not carry. A writer that fails after it wrote removes its own files from out/, so after
-# both writers every copied file that out/ no longer holds is copied from in/ again: a failed writer never takes its
-# kind out of the pushed set. A failed copy blocks the push (a set missing a kind would lose its records). out/ is
-# pushed once as `<name>#rec` when the call kind exited 0 with out/call.set or the sms kind exited 0, and only a
-# push that exited 0 lets `rec-save ... commit` advance the pending bases: a base never runs ahead of the record it
-# describes. Best-effort: it returns 0 always and never fails the seal. The lines hold exit codes, `-` for a step not
-# run, fixed words, the storage class and the uid (the call line's push= and commit= are the shared ones); no path,
-# name, number or body. Reads the global name and pass; never assigns them, nor uid.
+# NWP-20261225-04 (docs/multi-device-convergence.md §6.3 "The rule", §7.3, §10 row 3, §10.1; slice 3 wired, roamd half),
+# widened by NWP-20261228-06 (§10 row 4, slice 4's texts) and NWP-20261229-04 (§10 row 5, slice 5's contacts and
+# events): THE SAVE FOLD OF EVERY KIND ROAMD WIRES (the name is the call log's, from slice 3; suites extract and stub it
+# by that name). At each `out` seal, after the vault (CE) push and only when it was not stopped, fold a copy of the call
+# log, the texts, the contacts and the calendar into the profile's `#rec` record set. With NOWHERE_CONVERGE=1 only
+# (anything else returns at once, no line). Stage $STATE/recsave (removed before and after): restore `<name>#rec` into
+# in/ (each writer gets its exit code unread, as at sign-in). Only when that restore exited 0, copy each regular file of
+# in/ named `<kind>.set` or `<kind>.del` (kind call, sms, mms, contact or event) into out/, so one push of out/ carries
+# every kind, the ones this save does not write included. Then each kind's writer: copy calllog.db and its -wal, as
+# rec_base_call does, and pipe nowhere_db_fix calllog-rows to `rec-save ... call`; copy mmssms.db and its -wal (CE, else
+# DE, as rec_base_sms does) and pipe nowhere_db_fix sms-rows to `rec-save ... sms`; copy contacts2.db and its -wal (CE,
+# as rec_base_contact does) and pipe nowhere_db_fix contacts-rows to `rec-save ... contact`; copy calendar.db and its
+# -wal (CE, as rec_base_event does) and pipe nowhere_db_fix calendar-rows to `rec-save ... event`. A missing db of one
+# kind never skips another kind's writer. Each writer writes only its own files into out/ and exits 0 (publish), 3
+# (nothing changed), 1 (unread or doubt) or 2 (usage: an agent without the kind; never read as written). A missing db,
+# tool or copy skips only that kind's fold and logs `unread <class>`: its writer still runs, on an empty stdin and with
+# no NOWHERE_REC_OUT, and its exit code is not read. A writer drops its kind's pending base on entry, whatever it is
+# given (the call kind does, `a pending base is this save's or none`), so after the four writers every pending base is
+# this save's: a push that failed leaves one, and without that run a later save that skips the kind and pushes the other
+# kind would commit it over a set this push does not carry. A writer that fails after it wrote removes its own files
+# from out/, so after all four writers (never before one of them) every copied file that out/ no longer holds is copied
+# from in/ again: a failed writer never takes its kind out of the pushed set. A failed copy blocks the push (a set
+# missing a kind would lose its records). out/ is pushed once as `<name>#rec` when the call kind exited 0 with
+# out/call.set or the sms, contact or event kind exited 0 (an exit 2 never counts), and only a push that exited 0 lets
+# `rec-save ... commit` advance the pending bases: a base never runs ahead of the record it describes. Best-effort: it
+# returns 0 always and never fails the seal. The lines hold exit codes, `-` for a step not run, fixed words, the storage
+# class and the uid (the call line's push= and commit= are the shared ones; the contact and event lines read `rc=<n>` or
+# `unread <no-db|no-tool|copy>`); no path, name, number, body or record data. Reads the global name and pass; never
+# assigns them, nor uid.
 rec_save_call() { # <uid>
   local _db="/data/user/$1/com.android.providers.contacts/databases/calllog.db" _st="$STATE/recsave" _s _r=- _p=- _c=- _v=""
   local _sdb="/data/user/$1/com.android.providers.telephony/databases/mmssms.db" _sc=ce _q=- _w="" _ok=1 _f
+  local _cdb="/data/user/$1/com.android.providers.contacts/databases/contacts2.db" _cq=- _cw=""
+  local _edb="/data/user/$1/com.android.providers.calendar/databases/calendar.db" _eq=- _ew=""
   local _ks="call.set call.del sms.set sms.del mms.set mms.del contact.set contact.del event.set event.del"
   [ "${NOWHERE_CONVERGE:-}" = 1 ] || return 0
   rm -rf "$_st"
@@ -12003,12 +12322,34 @@ rec_save_call() { # <uid>
   else   # skipped: as the call kind's
     NOWHERE_SE_SECRET="$(pwv "$_se_v")" NOWHERE_FIDO2_HMAC="$(pwv "$_fh_v")" timeout -k 5 60 "$AGENT" rec-save s3 "$(pw "$name")" "$(pw "$pass")" sms </dev/null >> "$LOG" 2>&1
   fi
+  if [ ! -f "$_cdb" ]; then _cw="unread no-db"   # NWP-20261229-04: the contacts (CE only, as rec_base_contact reads)
+  elif [ ! -x /system/bin/nowhere_db_fix ]; then _cw="unread no-tool"
+  elif ! { mkdir -p "$_st/out" 2>>"$LOG" && cp "$_cdb" "$_st/" 2>>"$LOG" && { [ ! -e "$_cdb-wal" ] || cp "$_cdb-wal" "$_st/" 2>>"$LOG"; }; }; then
+    _cw="unread copy"
+  fi
+  if [ -z "$_cw" ]; then
+    /system/bin/nowhere_db_fix contacts-rows "$_st/contacts2.db" 2>>"$LOG" | NOWHERE_REC_SET="$_st/in" NOWHERE_REC_SET_RC="$_s" NOWHERE_REC_OUT="$_st/out" NOWHERE_SE_SECRET="$(pwv "$_se_v")" NOWHERE_FIDO2_HMAC="$(pwv "$_fh_v")" timeout -k 5 60 "$AGENT" rec-save s3 "$(pw "$name")" "$(pw "$pass")" contact >> "$LOG" 2>&1
+    _cq=$?
+  else   # skipped: as the call kind's
+    NOWHERE_SE_SECRET="$(pwv "$_se_v")" NOWHERE_FIDO2_HMAC="$(pwv "$_fh_v")" timeout -k 5 60 "$AGENT" rec-save s3 "$(pw "$name")" "$(pw "$pass")" contact </dev/null >> "$LOG" 2>&1
+  fi
+  if [ ! -f "$_edb" ]; then _ew="unread no-db"   # NWP-20261229-04: the calendar (CE only, as rec_base_event reads)
+  elif [ ! -x /system/bin/nowhere_db_fix ]; then _ew="unread no-tool"
+  elif ! { mkdir -p "$_st/out" 2>>"$LOG" && cp "$_edb" "$_st/" 2>>"$LOG" && { [ ! -e "$_edb-wal" ] || cp "$_edb-wal" "$_st/" 2>>"$LOG"; }; }; then
+    _ew="unread copy"
+  fi
+  if [ -z "$_ew" ]; then
+    /system/bin/nowhere_db_fix calendar-rows "$_st/calendar.db" 2>>"$LOG" | NOWHERE_REC_SET="$_st/in" NOWHERE_REC_SET_RC="$_s" NOWHERE_REC_OUT="$_st/out" NOWHERE_SE_SECRET="$(pwv "$_se_v")" NOWHERE_FIDO2_HMAC="$(pwv "$_fh_v")" timeout -k 5 60 "$AGENT" rec-save s3 "$(pw "$name")" "$(pw "$pass")" event >> "$LOG" 2>&1
+    _eq=$?
+  else   # skipped: as the call kind's
+    NOWHERE_SE_SECRET="$(pwv "$_se_v")" NOWHERE_FIDO2_HMAC="$(pwv "$_fh_v")" timeout -k 5 60 "$AGENT" rec-save s3 "$(pw "$name")" "$(pw "$pass")" event </dev/null >> "$LOG" 2>&1
+  fi
   if [ "$_s" = 0 ]; then   # repair: a writer that failed removed its own files; the restored bytes go back
     for _f in $_ks; do
       if [ -f "$_st/in/$_f" ] && [ ! -L "$_st/in/$_f" ] && [ ! -e "$_st/out/$_f" ]; then cp "$_st/in/$_f" "$_st/out/$_f" 2>>"$LOG" || _ok=0; fi
     done
   fi
-  if [ "$_ok" = 1 ] && { { [ "$_r" = 0 ] && [ -f "$_st/out/call.set" ]; } || [ "$_q" = 0 ]; }; then
+  if [ "$_ok" = 1 ] && { { [ "$_r" = 0 ] && [ -f "$_st/out/call.set" ]; } || [ "$_q" = 0 ] || [ "$_cq" = 0 ] || [ "$_eq" = 0 ]; }; then
     NOWHERE_CARRY_ESSENTIAL=0 NOWHERE_CARRY_ESSENTIAL_MEDIA=0 NOWHERE_SE_SECRET="$(pwv "$_se_v")" NOWHERE_FIDO2_HMAC="$(pwv "$_fh_v")" timeout -k 5 60 "$AGENT" push s3 "$(pw "${name}#rec")" "$(pw "$pass")" "$_st/out" >/dev/null 2>>"$LOG"
     _p=$?
     if [ "$_p" = 0 ]; then
@@ -12022,6 +12363,10 @@ rec_save_call() { # <uid>
   else echo "[roamd] rec save call: set=$_s rc=$_r push=$_p commit=$_c (user $1)" >> "$LOG"; fi
   if [ -n "$_w" ]; then echo "[roamd] rec save sms: $_w db=$_sc (user $1)" >> "$LOG"
   else echo "[roamd] rec save sms: rc=$_q db=$_sc (user $1)" >> "$LOG"; fi
+  if [ -n "$_cw" ]; then echo "[roamd] rec save contact: $_cw (user $1)" >> "$LOG"
+  else echo "[roamd] rec save contact: rc=$_cq (user $1)" >> "$LOG"; fi
+  if [ -n "$_ew" ]; then echo "[roamd] rec save event: $_ew (user $1)" >> "$LOG"
+  else echo "[roamd] rec save event: rc=$_eq (user $1)" >> "$LOG"; fi
   return 0
 }
 
@@ -12086,27 +12431,45 @@ rec_base_sms() { # <uid>
 # live db is never opened: the db and its -wal are copied into $STATE first, and the stage never outlives the call.
 # With no db, no tool or a failed copy the agent still runs, on an empty stdin: it removes this profile's earlier table
 # (no base, no merge), and roamd's line names the reason. Best-effort: it never fails the sign-in. The line holds a
-# fixed word, the agent's exit code and the uid; no path, name or contact data. Reads the global name and pass; never
-# assigns them.
+# fixed word, the agent's exit code and the uid; no path, name or contact data. NWP-20261229-04 (§10 row 5, slice 5's
+# records wired): with NOWHERE_CONVERGE=1 only, restore `<name>#rec` into $STATE/recset-contact first, as rec_base_sms
+# does into recset-sms, and hand the agent NOWHERE_REC_SET and NOWHERE_REC_SET_RC on every path (the empty stdin too),
+# so it plans against the profile's merged contact record set; the dir is removed after and the line gains
+# ` set=<rc>`. measure keeps the commands below unchanged. Reads the global name and pass; never assigns them.
 rec_base_contact() { # <uid>
-  local _db="/data/user/$1/com.android.providers.contacts/databases/contacts2.db" _st="$STATE/recbase-contact" _v="" _r
+  local _db="/data/user/$1/com.android.providers.contacts/databases/contacts2.db" _st="$STATE/recbase-contact" _v="" _r _rs="" _sx=""
   case "${NOWHERE_CONVERGE:-}" in measure|1) ;; *) return 0 ;; esac
   rm -rf "$_st"
+  if [ "${NOWHERE_CONVERGE:-}" = 1 ]; then
+    rm -rf "$STATE/recset-contact"
+    NOWHERE_SE_SECRET="$(pwv "$_se_v")" NOWHERE_FIDO2_HMAC="$(pwv "$_fh_v")" timeout -k 5 60 "$AGENT" restore s3 "$(pw "${name}#rec")" "$(pw "$pass")" "$STATE/recset-contact" >/dev/null 2>>"$LOG"
+    _rs=$?; _sx=" set=$_rs"
+  fi
   if [ ! -f "$_db" ]; then _v="unread no-db"
   elif [ ! -x /system/bin/nowhere_db_fix ]; then _v="unread no-tool"
   elif ! { mkdir -p "$_st" 2>>"$LOG" && cp "$_db" "$_st/" 2>>"$LOG" && { [ ! -e "$_db-wal" ] || cp "$_db-wal" "$_st/" 2>>"$LOG"; }; }; then
     _v="unread copy"
   fi
   if [ -n "$_v" ]; then
-    NOWHERE_SE_SECRET="$(pwv "$_se_v")" NOWHERE_FIDO2_HMAC="$(pwv "$_fh_v")" timeout -k 5 30 "$AGENT" rec-base s3 "$(pw "$name")" "$(pw "$pass")" contact </dev/null >> "$LOG" 2>&1
+    if [ -n "$_rs" ]; then
+      NOWHERE_REC_SET="$STATE/recset-contact" NOWHERE_REC_SET_RC="$_rs" NOWHERE_SE_SECRET="$(pwv "$_se_v")" NOWHERE_FIDO2_HMAC="$(pwv "$_fh_v")" timeout -k 5 30 "$AGENT" rec-base s3 "$(pw "$name")" "$(pw "$pass")" contact </dev/null >> "$LOG" 2>&1
+    else
+      NOWHERE_SE_SECRET="$(pwv "$_se_v")" NOWHERE_FIDO2_HMAC="$(pwv "$_fh_v")" timeout -k 5 30 "$AGENT" rec-base s3 "$(pw "$name")" "$(pw "$pass")" contact </dev/null >> "$LOG" 2>&1   # measure
+    fi
     rm -rf "$_st"
-    echo "[roamd] rec base contact: $_v (user $1)" >> "$LOG"
+    [ -z "$_rs" ] || rm -rf "$STATE/recset-contact"
+    echo "[roamd] rec base contact: $_v$_sx (user $1)" >> "$LOG"
     return 0
   fi
-  /system/bin/nowhere_db_fix contacts-rows "$_st/contacts2.db" 2>>"$LOG" | NOWHERE_SE_SECRET="$(pwv "$_se_v")" NOWHERE_FIDO2_HMAC="$(pwv "$_fh_v")" timeout -k 5 30 "$AGENT" rec-base s3 "$(pw "$name")" "$(pw "$pass")" contact >> "$LOG" 2>&1
+  if [ -n "$_rs" ]; then
+    /system/bin/nowhere_db_fix contacts-rows "$_st/contacts2.db" 2>>"$LOG" | NOWHERE_REC_SET="$STATE/recset-contact" NOWHERE_REC_SET_RC="$_rs" NOWHERE_SE_SECRET="$(pwv "$_se_v")" NOWHERE_FIDO2_HMAC="$(pwv "$_fh_v")" timeout -k 5 30 "$AGENT" rec-base s3 "$(pw "$name")" "$(pw "$pass")" contact >> "$LOG" 2>&1
+  else
+    /system/bin/nowhere_db_fix contacts-rows "$_st/contacts2.db" 2>>"$LOG" | NOWHERE_SE_SECRET="$(pwv "$_se_v")" NOWHERE_FIDO2_HMAC="$(pwv "$_fh_v")" timeout -k 5 30 "$AGENT" rec-base s3 "$(pw "$name")" "$(pw "$pass")" contact >> "$LOG" 2>&1   # measure
+  fi
   _r=$?
   rm -rf "$_st"   # the stage never outlives the call
-  echo "[roamd] rec base contact: rc=$_r (user $1)" >> "$LOG"
+  [ -z "$_rs" ] || rm -rf "$STATE/recset-contact"
+  echo "[roamd] rec base contact: rc=$_r$_sx (user $1)" >> "$LOG"
   return 0
 }
 
@@ -12119,26 +12482,45 @@ rec_base_contact() { # <uid>
 # no tool or a failed copy the agent still runs, on an empty stdin: it removes this profile's earlier table (no base,
 # no merge), and roamd's line names the reason. No UID is minted and the provider is not written (M2). Best-effort: it
 # never fails the sign-in. The line holds a fixed word, the agent's exit code and the uid; no path, name or event
-# data. Reads the global name and pass; never assigns them.
+# data. NWP-20261229-04 (§10 row 5, slice 5's records wired): with NOWHERE_CONVERGE=1 only, restore `<name>#rec` into
+# $STATE/recset-event first, as rec_base_sms does into recset-sms, and hand the agent NOWHERE_REC_SET and
+# NOWHERE_REC_SET_RC on every path (the empty stdin too), so it plans against the profile's merged event record set;
+# the dir is removed after and the line gains ` set=<rc>`. measure keeps the commands below unchanged. Reads the global
+# name and pass; never assigns them.
 rec_base_event() { # <uid>
-  local _db="/data/user/$1/com.android.providers.calendar/databases/calendar.db" _st="$STATE/recbase-event" _v="" _r
+  local _db="/data/user/$1/com.android.providers.calendar/databases/calendar.db" _st="$STATE/recbase-event" _v="" _r _rs="" _sx=""
   case "${NOWHERE_CONVERGE:-}" in measure|1) ;; *) return 0 ;; esac
   rm -rf "$_st"
+  if [ "${NOWHERE_CONVERGE:-}" = 1 ]; then
+    rm -rf "$STATE/recset-event"
+    NOWHERE_SE_SECRET="$(pwv "$_se_v")" NOWHERE_FIDO2_HMAC="$(pwv "$_fh_v")" timeout -k 5 60 "$AGENT" restore s3 "$(pw "${name}#rec")" "$(pw "$pass")" "$STATE/recset-event" >/dev/null 2>>"$LOG"
+    _rs=$?; _sx=" set=$_rs"
+  fi
   if [ ! -f "$_db" ]; then _v="unread no-db"
   elif [ ! -x /system/bin/nowhere_db_fix ]; then _v="unread no-tool"
   elif ! { mkdir -p "$_st" 2>>"$LOG" && cp "$_db" "$_st/" 2>>"$LOG" && { [ ! -e "$_db-wal" ] || cp "$_db-wal" "$_st/" 2>>"$LOG"; }; }; then
     _v="unread copy"
   fi
   if [ -n "$_v" ]; then
-    NOWHERE_SE_SECRET="$(pwv "$_se_v")" NOWHERE_FIDO2_HMAC="$(pwv "$_fh_v")" timeout -k 5 30 "$AGENT" rec-base s3 "$(pw "$name")" "$(pw "$pass")" event </dev/null >> "$LOG" 2>&1
+    if [ -n "$_rs" ]; then
+      NOWHERE_REC_SET="$STATE/recset-event" NOWHERE_REC_SET_RC="$_rs" NOWHERE_SE_SECRET="$(pwv "$_se_v")" NOWHERE_FIDO2_HMAC="$(pwv "$_fh_v")" timeout -k 5 30 "$AGENT" rec-base s3 "$(pw "$name")" "$(pw "$pass")" event </dev/null >> "$LOG" 2>&1
+    else
+      NOWHERE_SE_SECRET="$(pwv "$_se_v")" NOWHERE_FIDO2_HMAC="$(pwv "$_fh_v")" timeout -k 5 30 "$AGENT" rec-base s3 "$(pw "$name")" "$(pw "$pass")" event </dev/null >> "$LOG" 2>&1   # measure
+    fi
     rm -rf "$_st"
-    echo "[roamd] rec base event: $_v (user $1)" >> "$LOG"
+    [ -z "$_rs" ] || rm -rf "$STATE/recset-event"
+    echo "[roamd] rec base event: $_v$_sx (user $1)" >> "$LOG"
     return 0
   fi
-  /system/bin/nowhere_db_fix calendar-rows "$_st/calendar.db" 2>>"$LOG" | NOWHERE_SE_SECRET="$(pwv "$_se_v")" NOWHERE_FIDO2_HMAC="$(pwv "$_fh_v")" timeout -k 5 30 "$AGENT" rec-base s3 "$(pw "$name")" "$(pw "$pass")" event >> "$LOG" 2>&1
+  if [ -n "$_rs" ]; then
+    /system/bin/nowhere_db_fix calendar-rows "$_st/calendar.db" 2>>"$LOG" | NOWHERE_REC_SET="$STATE/recset-event" NOWHERE_REC_SET_RC="$_rs" NOWHERE_SE_SECRET="$(pwv "$_se_v")" NOWHERE_FIDO2_HMAC="$(pwv "$_fh_v")" timeout -k 5 30 "$AGENT" rec-base s3 "$(pw "$name")" "$(pw "$pass")" event >> "$LOG" 2>&1
+  else
+    /system/bin/nowhere_db_fix calendar-rows "$_st/calendar.db" 2>>"$LOG" | NOWHERE_SE_SECRET="$(pwv "$_se_v")" NOWHERE_FIDO2_HMAC="$(pwv "$_fh_v")" timeout -k 5 30 "$AGENT" rec-base s3 "$(pw "$name")" "$(pw "$pass")" event >> "$LOG" 2>&1   # measure
+  fi
   _r=$?
   rm -rf "$_st"   # the stage never outlives the call
-  echo "[roamd] rec base event: rc=$_r (user $1)" >> "$LOG"
+  [ -z "$_rs" ] || rm -rf "$STATE/recset-event"
+  echo "[roamd] rec base event: rc=$_r$_sx (user $1)" >> "$LOG"
   return 0
 }
 
@@ -12858,6 +13240,8 @@ keystore_register_all() {
       mkdir -p "$KS_IMPORT" 2>>"$LOG" || echo "[roamd] keystore stage FAILED: cannot create $KS_IMPORT -- carried sign-in will NOT land (#210/#132) $(date)" >> "$LOG"   # NWP-20261119-08: import dir, once
       chmod 0755 "$KS_IMPORT" 2>>"$LOG"; chown keystore:keystore "$KS_IMPORT" 2>>"$LOG"; restorecon "$KS_IMPORT" 2>>"$LOG"   # NWP-20261119-08: import dir, once
     fi   # NWP-20261119-08: import dir, once
+    # NWP-20261215-05: the carried copies, one mkdir and one cp for the whole sweep (ks_restage reads them).
+    [ -e "$_kaf" ] && ks_carry_copy "$_kad" "$_kad"/*.keys
     for _inf in "$_kad"/*.keys; do
       [ -e "$_inf" ] || continue
       _kpk=${_inf##*/}; _kpk=${_kpk%.keys}; _kns=""
@@ -12887,6 +13271,60 @@ keystore_register_all() {
     return 0
   fi
   echo "[roamd] keystore sweep registered $_n package(s) before teardown ($_nskip unresolvable), $_nst bundle(s) staged (#737, NWP-20260827-06, NWP-20261119-08) $(date)" >> "$LOG"
+  return 0
+}
+
+# ks_carry_copy DIR BUNDLE... (NWP-20261215-05): keep a copy of each restored bundle in DIR/.carried before it is
+# staged. keystore2 reads a staged bundle ONCE and removes it (try_import's one-shot remove_file), and an on-demand app
+# can make that read before its data arrives: gmscompat binds a Play-Services client of the app at install, past the
+# on-demand barrier, so the app starts on empty data, imports its carried keys, finds nothing they open, and mints fresh
+# ones under the same aliases. The data odrestore copies in afterwards is sealed under the carried keys, so every
+# Keystore operation then fails (VERIFICATION_FAILED, frankel 0.5.64, 2026-12-12) and the app shows signed out; at the
+# next seal keystore_push dumps the fresh keys, which makes the loss permanent. ks_restage stages this copy again once
+# the data has landed. DIR is keystore-in/<uid> (ks_in_dir), so every clear of that dir clears the copies too:
+# ks_signin_reset and ks_reap_clear rm -rf it, and staging_boot removes keystore-in whole. `.carried` starts with a dot
+# and is a directory, so no `*.keys` glob over DIR (the sweep, keystore_push's carry-forward, the reap's count) sees it.
+# Root-only, as the bundles are: 0700 dir. A failure is logged with a count, never a package, and stages nothing less:
+# the copy is a recovery, not a condition of the carry.
+ks_carry_copy() {
+  local _cd="$1"; shift
+  [ -n "$_cd" ] && [ "$#" -gt 0 ] || return 0
+  if mkdir -p "$_cd/.carried" 2>>"$LOG" && chmod 0700 "$_cd/.carried" 2>>"$LOG" && cp -f "$@" "$_cd/.carried/" 2>>"$LOG"; then
+    return 0
+  fi
+  echo "[roamd] keystore carried copy FAILED for $# bundle(s) -- a key lookup before the data lands cannot be undone (NWP-20261215-05) $(date)" >> "$LOG"
+  return 0
+}
+
+# ks_restage PKG NS (NWP-20261215-05): odrestore calls this right after keystore_register, only when this run copied the
+# app's held data in (odn > 0), while the app is still stopped and blocked (od_block_app before the fetch, the force-stop
+# before the copy; od_unblock_app runs after). It copies keystore-in/<uid>/.carried/PKG.keys over nowhere-import/NS.keys
+# and removes the carried copy, so keystore2's eager import (before every APP key lookup, keystore-roam.sh section 6)
+# imports the carried keys at the app's next lookup and unreferences any key the app minted under the same alias
+# (nowhere_import_keys). The CARRIED key is the user's real one: anything minted before this point sealed only the
+# empty data the app started on. The staged file is replaced whether keystore2 consumed it (`consumed`: the early start
+# happened) or not (`pending`: identical bytes, or a bundle the create path had partly consumed, now whole again).
+# ONCE PER PACKAGE PER SESSION: the copy is removed here, so the install-heal's later RESTORE-ODDATA at every update of
+# the app (EXTRA_REPLACING) finds none and never displaces a key the app rotated with its real data. NS must be all
+# digits; otherwise the copy is left for the reap and the line says so. Logs the state only: no package, ns or path.
+ks_restage() {
+  local _rp="$1" _rn="$2" _rd _rc _rs=pending
+  _rd=$(ks_in_dir) || return 0
+  _rc="$_rd/.carried/$_rp.keys"
+  [ -f "$_rc" ] && [ ! -L "$_rc" ] || return 0
+  case "$_rn" in
+    ''|*[!0-9]*)
+      echo "[roamd] keystore re-stage skipped: no namespace for the app -- carried copy kept for the reap (NWP-20261215-05) $(date)" >> "$LOG"
+      return 0 ;;
+  esac
+  [ -f "$KS_IMPORT/$_rn.keys" ] || _rs=consumed
+  if cp -f "$_rc" "$KS_IMPORT/$_rn.keys" 2>>"$LOG"; then
+    chmod 644 "$KS_IMPORT/$_rn.keys" 2>>"$LOG"; chown keystore:keystore "$KS_IMPORT/$_rn.keys" 2>>"$LOG"; restorecon "$KS_IMPORT/$_rn.keys" 2>>"$LOG"
+    rm -f "$_rc" 2>>"$LOG"
+    echo "[roamd] keystore re-staged the carried bundle after the app's data landed (it was $_rs) (NWP-20261215-05) $(date)" >> "$LOG"
+  else
+    echo "[roamd] keystore re-stage FAILED (it was $_rs) -- carried copy kept for the reap (NWP-20261215-05) $(date)" >> "$LOG"
+  fi
   return 0
 }
 
@@ -12945,6 +13383,7 @@ keystore_register() {
         echo "[roamd] keystore stage FAILED for $_p: cannot create $KS_IMPORT -- carried sign-in will NOT land (#210/#132) $(date)" >> "$LOG"
       chmod 0755 "$KS_IMPORT" 2>>"$LOG"; chown keystore:keystore "$KS_IMPORT" 2>>"$LOG"; restorecon "$KS_IMPORT" 2>>"$LOG"   # keystore2 (keystore user) must OWN+traverse the dir: reads bundles here AND rewrites/removes them as the create-path hook consumes each alias (DIA-20260729); root:root 0700 blocked try_import silently
     fi
+    [ "$_kb" = batch ] || ks_carry_copy "$_krd" "$_krd/$_p.keys"   # NWP-20261215-05: ks_restage's copy (batch: the sweep copied)
     # keystore2 rewrites the ns line to match its own view; we only have to name the file by uid.
     if mv -f "$_krd/$_p.keys" "$KS_IMPORT/$_ns.keys" 2>>"$LOG"; then
       if [ "$_kb" = batch ]; then
@@ -13676,6 +14115,7 @@ case "$op" in
       "$STATE/.syncretry.$uid" "$STATE/.vpndeferred.$uid" "$STATE/.vpnretry.$uid" 2>/dev/null
     rm -f "$STATE/.navapplied.$uid" "$STATE/.aodapplied.$uid" 2>/dev/null   # NWP-20261108-17: nav/AOD likewise
     rm -f "$STATE/.a11yapplied.$uid" 2>/dev/null   # NWP-20261108-15: same reason, for a11y_seal_capture
+    rm -f "$STATE/.compapplied.$uid" 2>/dev/null   # NWP-20261230-06: same reason, for compstate_seal_capture
     rm -f "$STATE/.autofillapplied.$uid" 2>/dev/null   # NWP-20261109-15: same reason, for autofill_seal_capture
     rm -f "$STATE/.shortcutsapplied.$uid" 2>/dev/null   # NWP-20261202-13: same reason, for shortcut_seal_capture
     # NWP-20260923-02: ONE deadline for every heal in this sign-in. The vault and #de restores each fetch what
@@ -14380,6 +14820,7 @@ case "$op" in
       rm -f "$STATE/.declined.$uid" 2>>"$LOG"
       rm -f "$STATE/.granted.$uid" 2>>"$LOG"   # per session: a new session can reuse a uid (NWP-20261025-10)
       rm -f "$STATE/.a11ydone.$uid" 2>>"$LOG"   # and a11y_apply's record, for the same reason (NWP-20261108-18)
+      rm -f "$STATE/.compdone.$uid" 2>>"$LOG"   # and compstate_apply's record, for the same reason (NWP-20261230-06)
       rm -f "$STATE/.autofilldone.$uid" 2>>"$LOG"   # and autofill_apply's record, for the same reason (NWP-20261112-12)
       rm -f "$STATE/.odbatch3.$uid".* 2>>"$LOG"   # and a RESTORE-ODDATA list's -3 read, per session (NWP-20261125-08)
       rm -f "$STATE/.odcopied.$uid" 2>>"$LOG"   # and odrestore's finished-copy record, per session (NWP-20261204-04)
@@ -14644,6 +15085,7 @@ case "$op" in
     aod_seal_capture "$USERDIR" "$uid"   # NWP-20260922-02: always-on display, same dir, same seal
     a11y_seal_capture "$USERDIR" "$uid"  # NWP-20261108-15: accessibility services + shortcut targets (Q024)
     autofill_seal_capture "$USERDIR" "$uid"  # NWP-20261109-15: the chosen autofill service (Q078), same dir, same seal
+    compstate_seal_capture "$USERDIR" "$uid"  # NWP-20261230-06: apps' per-user enabled/disabled components, same dir, same seal
     shortcut_seal_capture "$USERDIR" "$uid"  # NWP-20261202-13: pinned home-screen shortcuts, same dir, same seal
     tz_seal_capture "$USERDIR"           # NWP-20261102-06: last time zone (Q148), same dir, same seal
     vpn_deferred_retry "$uid"            # NWP-20261010-15: a VPN deferred for its on-demand app, once it exists
@@ -15701,6 +16143,7 @@ EOF_MT
       nav_apply "$uid"   # NWP-20260914-04: after install-existing (overlays exist), before switch-in
       aod_apply "$uid"   # NWP-20260922-02: same point -- a Secure write, before switch-in
       a11y_apply "$uid"  # NWP-20261108-15: Q024 -- a Secure write, before switch-in; marks .a11yapplied
+      compstate_apply "$uid"  # NWP-20261230-06: installed apps' carried component state, before the bootwake; marks .compapplied
       immersive_confirm_apply "$uid"  # NWP-20261202-47: no "Viewing full screen" card on the sign-out cover
       immersive_confirm_apply 0  # NWP-20261224-09: SystemUI runs as user 0 and judges the sign-out cover by user 0's record
       autofill_apply "$uid"  # NWP-20261109-15: Q078 -- a Secure write, before switch-in; marks .autofillapplied
@@ -16182,6 +16625,25 @@ $pkg
     echo "[roamd] convswap $pkg live data emptied, the stored copy in the hold (NWP-20261211-03) $(date)" >> "$LOG"
     echo "OK" > "$RES"; chmod 600 "$RES"; exit 0
     ;;
+  convsettle)
+    # NWP-20261230-02 (CV1b, docs/multi-device-convergence.md §9.1): the daemon sends this convergeSettleDelay (30 s)
+    # after the last boot wake that sent something (the sign-in's, or an app's own after its restore). The agent's
+    # converge-settle (CV1a) reads restore-receipts/converge.woke, which the bootwake op appends, and settles those
+    # apps' own writes, so they do not count as a change. No store read. NOWHERE_CONVERGE not measure or 1: OK OFF,
+    # and the agent is not run. Else the agent runs bounded at 60 s with the session's name and pass and the SE and
+    # FIDO2 inputs as convswap passes them: OK on exit 0, ERR-SETTLE on any other. One log line, the uid and the exit
+    # code only, never a package or the profile.
+    case "${NOWHERE_CONVERGE:-}" in
+      measure|1) ;;
+      *) echo "OK OFF" > "$RES"; chmod 600 "$RES"; exit 0 ;;
+    esac
+    [ -f "$STATE/.fido2hmac" ] && _fh_v="$(cat "$STATE/.fido2hmac")"
+    NOWHERE_SE_SECRET="$(pwv "$_se_v")" NOWHERE_FIDO2_HMAC="$(pwv "$_fh_v")" timeout -k 5 60 "$AGENT" converge-settle "$(pw "$name")" "$(pw "$pass")" "/data/user/$uid" "/data/user_de/$uid" >> "$LOG" 2>&1
+    _cvrc=$?
+    echo "[roamd] convsettle user $uid: rc=$_cvrc (NWP-20261230-02) $(date)" >> "$LOG"
+    if [ "$_cvrc" = 0 ]; then echo "OK" > "$RES"; else echo "ERR-SETTLE" > "$RES"; fi
+    chmod 600 "$RES"; exit 0
+    ;;
   odrestore)
     # #204 on-demand data + perms restore-on-tap. UnarchiveService sends RESTORE-ODDATA <pkg> AFTER installApks
     # installs the REAL APK (so pkg is now in packages.list with a stable appId) and BEFORE launchApp. Move the
@@ -16201,6 +16663,17 @@ $pkg
     odlast=0; [ -n "$odbatch" ] && [ "$_odbi" = "$_odbn" ] && odlast=1
     # NWP-20261128-42: the Android package grammar (pkgname_ok, the same check as validPkgName in pkgname.go).
     pkgname_ok "$pkg" || { echo "[roamd] odrestore bad pkg $(date)" >> "$LOG"; echo "ERR-PKG" > "$RES"; chmod 600 "$RES"; exit 0; }
+    # NWP-20261230-11: EVIDENCE ONLY, it gates nothing. docs/backlog.md's row "Carried Keystore keys fail every operation
+    # after a roam on the same phone" traces this: a gmscompat bound-service start runs an on-demand app before its data
+    # lands; keystore2 imports its carried keys once, at that start's first key lookup; the app finds empty data, mints
+    # fresh keys, and keystore_push later seals the fresh dump. This line records, before anything below acts, whether a
+    # process of the app is already running and where its carried bundle is. `bundle none` while the sign-in's
+    # `keystore staged ... for import` line named this app means keystore2 consumed the bundle before the data landed;
+    # `bundle pending` means the app had made no key lookup yet. Keep it ABOVE od_block_app: that helper force-stops the
+    # app first, so a read after it would always say `running no`. Counts and fixed tokens only: no package, ns, appId
+    # or path.
+    _odgap=$(od_gap_note "$pkg"); _odgl=${_odgap%% *}; _odgl=${_odgl#live=}; _odgk=${_odgap##*keys=}
+    echo "[roamd] odrestore user $uid: before its data: process running ${_odgl:-no}, carried Keystore bundle ${_odgk:-unresolved} (NWP-20261230-11) $(date)" >> "$LOG"
     GPF3_MS=0; GPF3_SRC=none; _odt0=$(_ms 2>/dev/null)   # NWP-20261202-16: per-step stamps for the steps line below
     # DIA-20260803: the app is very likely ALREADY RUNNING by the time we get here, against the EMPTY data dir
     # installApks just created -- gmscompat binds a Play-Services client's GmsCompatClientService the moment the
@@ -16475,6 +16948,7 @@ $pkg
       a11y_apply "$uid" "$pkg"  # NWP-20261108-18: Q024 -- this app's carried a11y entries, once per session (.a11ydone)
       _odt6=$(_ms 2>/dev/null)
       autofill_apply "$uid" "$pkg"  # NWP-20261112-12: Q078 -- this app's carried autofill service, once per session (.autofilldone)
+      compstate_apply "$uid" "$pkg"  # NWP-20261230-06: this app's carried component state, before its bootwake, once per session (.compdone)
       _odt7=$(_ms 2>/dev/null)
       # Once per package per session because this op runs again at every update of the app (the heal sends it on every
       # PACKAGE_ADDED), and a re-apply there would undo an autofill switch-off made this session.
@@ -16483,6 +16957,7 @@ $pkg
       # uid-keyed filename the import hook looks for. NWP-20261122-03: with the namespace read above, or with ""
       # when that read gave none, so keystore_register lists the packages itself as before.
       keystore_register "$pkg" "$_odns"
+      [ "$odn" -gt 0 ] && ks_restage "$pkg" "$_odns"   # NWP-20261215-05: the carried keys again, now that the data is in
       _odt8=$(_ms 2>/dev/null)
       shortcut_late "$uid" "$pkg"  # NWP-20261217-10: a waiting owner's pinned shortcut and its saved home-screen row
       _odt11=$(_ms 2>/dev/null)
@@ -16925,6 +17400,17 @@ $pkg
           # The sends that finished delivery, per action (cutoff_run waited for every job). No file or an unreadable count: ?.
           _bkl=$([ -f "$_bf.out" ] && grep -cxF 'L+' "$_bf.out" 2>/dev/null); case "$_bkl" in ""|*[!0-9]*) _bkl="?" ;; esac
           _bkb=$([ -f "$_bf.out" ] && grep -cxF 'B+' "$_bf.out" 2>/dev/null); case "$_bkb" in ""|*[!0-9]*) _bkb="?" ;; esac
+          # NWP-20261230-02 (CV1b, docs/multi-device-convergence.md §9.1): the woke list. The packages this pass sent the
+          # boot broadcasts to ($_bf, one a line) are appended to the session's restore-receipts/converge.woke, which
+          # the agent's converge-settle reads (CV1a): the writes an app makes because it was woken are not the user's
+          # change. After the boot pass, before the scratch goes. NOWHERE_CONVERGE measure or 1 only; off writes
+          # nothing. The file is 0600 (umask 077 above, and the chmod for an older file). The names go to the file
+          # only: a failed append logs one fixed line, its diagnostics go to /dev/null, and the pass goes on as before.
+          case "${NOWHERE_CONVERGE:-}" in
+            measure|1)
+              { cat "$_bf" >> "$STATE/restore-receipts/converge.woke" && chmod 600 "$STATE/restore-receipts/converge.woke"; } 2>/dev/null \
+                || echo "[roamd] bootwake user $uid: the woke list was not written (NWP-20261230-02) $(date)" >> "$LOG" ;;
+          esac
           rm -f "$_bf" "$_bf.u" "$_bf.form" "$_bf.out"   # the scratch goes at the end too
           # NWP-20261210-16: read the stopped flags back once both passes are done (cutoff_run ends in `wait`). This is
           # evidence for the backlog row's handset proof, not a gate: nothing but the log line reads these counts. It
@@ -16964,6 +17450,29 @@ $pkg
               fi
               ;;
           esac
+          # NWP-20261230-16: count the candidates that have a process running for this user once the pass is done. A
+          # receiver that runs starts its app's process, so this is the receiver-reached evidence the backlog row asks
+          # for, beside `sends finished`, which also counts a completed send that no receiver took (BOOT_COMPLETED that
+          # resolves to no receiver still prints "Broadcast completed"). It is evidence, never a gate: a process can also
+          # come from the user opening the app or from the Wake-for-notifications path, and a receiver's process can
+          # exit before this read. Nothing but the log line reads these counts. It reads after the pass (cutoff_run
+          # ends in `wait`, so every send is done) and before the reply: a running roamd makes init ignore the daemon's
+          # next ctl.start (#83). pkg_live_pids is scoped to this user, and it prints a pid whose owner it cannot read
+          # (unknown is not "stopped"). No read starts past now + CUTOFF_BUDGET; <u> counts the candidates not read.
+          # Counts only, never a name, pid or path (#39). The split is unquoted: every name passed cutoff_pkgok.
+          _bpr=0; _bpu=0; _bpdl=$(( $(date +%s) + CUTOFF_BUDGET ))
+          for _p in $_bcn; do
+            _bpnow=$(date +%s)
+            case "$_bpnow" in ""|*[!0-9]*) _bpnow=$_bpdl ;; esac   # an unreadable clock reads as past the deadline
+            if [ "$_bpu" -gt 0 ] || [ "$_bpnow" -ge "$_bpdl" ]; then _bpu=$((_bpu + 1)); continue; fi
+            _bplive=$(pkg_live_pids "$_p" "$uid")
+            [ -n "$_bplive" ] && _bpr=$((_bpr + 1))
+          done
+          _bprs=$_bpr; _bcs=$_bcand; _bpus=$_bpu   # each on its own: mksh reads a non-number as 0
+          case "$_bprs" in ""|*[!0-9]*) _bprs="?" ;; esac
+          case "$_bcs" in ""|*[!0-9]*) _bcs="?" ;; esac
+          case "$_bpus" in ""|*[!0-9]*) _bpus="?" ;; esac
+          _bpfrag="; after the pass $_bprs of $_bcs had a process running, $_bpus not read (NWP-20261230-16)"
           # NWP-20261130-04: this package's restore has landed, so a deferred always-on VPN that names it is applied now,
           # not at the next seal. Outside the receiver loop: a VPN app with no boot receiver needs it too. Before the
           # reply: the daemon's next op can start at the reply's first byte. The sign-in's all-package pass applies nothing.
@@ -16997,7 +17506,7 @@ $pkg
           echo "BOOTWAKE $_bsent $_bdecl" > "$RES"
           if [ -n "$srcunit" ]; then _bwho="one package: boot broadcasts sent to $_bsent of $_bcand"
           else _bwho="boot broadcasts sent to $_bsent of $_bcand package(s)"; fi
-          echo "[roamd] bootwake user $uid: $_bwho ($_bun unstopped first, $_bheld skipped with parked data, $_bdecl declare a boot receiver) (NWP-20261114-01); pm listed $_bfp component line(s), $_bfn no-receivers line(s), $_bfo other line(s) (NWP-20261128-37), $_bfq private receiver(s) found by the package dump (NWP-20261220-03); sends finished: LOCKED_BOOT_COMPLETED $_bkl of $_bsent, BOOT_COMPLETED $_bkb of $_bsent (NWP-20261202-35)$_bwrb $(date)" >> "$LOG"
+          echo "[roamd] bootwake user $uid: $_bwho ($_bun unstopped first, $_bheld skipped with parked data, $_bdecl declare a boot receiver) (NWP-20261114-01); pm listed $_bfp component line(s), $_bfn no-receivers line(s), $_bfo other line(s) (NWP-20261128-37), $_bfq private receiver(s) found by the package dump (NWP-20261220-03); sends finished: LOCKED_BOOT_COMPLETED $_bkl of $_bsent, BOOT_COMPLETED $_bkb of $_bsent (NWP-20261202-35)$_bwrb$_bpfrag $(date)" >> "$LOG"
           ;;
         *)
           # NWP-20261211-06: a failed listing sends no broadcast, but the deferred always-on VPN of this package is
@@ -17008,7 +17517,7 @@ $pkg
           ;;
       esac
     fi
-    unset _bf _call _bfixed _bst _blist _bdecl _bheld _bh _bv _p _bcand _bun _bsent _bwho _bfp _bfn _bfo _bfq _bfx _bkl _bkb _bvpn _bvr _bvp _baov _bva _bcn _brb _bwrb _brf _brt _bra _brc _brn _brtn _bdl _brok _bx _bdr VPN_DR_WHY _bvo
+    unset _bf _call _bfixed _bst _blist _bdecl _bheld _bh _bv _p _bcand _bun _bsent _bwho _bfp _bfn _bfo _bfq _bfx _bkl _bkb _bvpn _bvr _bvp _baov _bva _bcn _brb _bwrb _brf _brt _bra _brc _brn _brtn _bdl _brok _bx _bdr VPN_DR_WHY _bvo _bpr _bpu _bpdl _bpnow _bplive _bprs _bcs _bpus _bpfrag
     ;;
   *) echo "ERR-OP" > "$RES" ;;
 esac

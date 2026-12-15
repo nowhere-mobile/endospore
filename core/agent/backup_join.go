@@ -137,9 +137,33 @@ func queuedSaveStep(now time.Time, armedUID, liveUID, kind string, runAt time.Ti
 	return queuedStepStart
 }
 
+// backupQueueAtSessionLock is NWP-20261230-25: a Back up now refused at the dispatcher's TryLock (the sign-in's own
+// work holds sessionMu for minutes) queues one Back up now instead of a "try again". It reads the marker without
+// sessionMu, as the waiter does. No live session, or a local-only one, queues nothing: the caller keeps its bare BUSY.
+// after is the tap's own second, so a save announced at or after the tap that lands or runs is the save the user
+// asked for, and the waiter drops (queuedSaveStep). startQueuedBackup's own TryLock keeps it waiting while the lock is
+// held. The flag is the join's, so a join and a session-lock tap together arm one waiter.
+func backupQueueAtSessionLock(dest string, now time.Time) (queued bool, word string) {
+	name, _, uid := readRoamSession(dest)
+	if name == "" || uid == "" || localOnlySession(dest) {
+		return false, ""
+	}
+	pendingReapMu.Lock()
+	armed := queuedSaveArmed
+	queuedSaveArmed = true
+	pendingReapMu.Unlock()
+	if armed {
+		return true, "already queued"
+	}
+	after := now.Unix()
+	goSafe("queued-backup", func() { runQueuedSave(dest, uid, after, "session-lock") })
+	return true, "queued"
+}
+
 // runQueuedSave is the waiter: it holds no lock while it sleeps and no worker lane at all. The defer clears the flag
-// on a panic too, or no follow-up could ever be queued again in this daemon's life.
-func runQueuedSave(dest, armedUID string, after int64) {
+// on a panic too, or no follow-up could ever be queued again in this daemon's life. why names what queued it in the
+// start line: "follow-up" (a join, from before the reconnect) or "session-lock" (backupQueueAtSessionLock).
+func runQueuedSave(dest, armedUID string, after int64, why string) {
 	defer func() {
 		pendingReapMu.Lock()
 		queuedSaveArmed = false
@@ -163,7 +187,7 @@ func runQueuedSave(dest, armedUID string, after int64) {
 		case queuedStepStart:
 			switch reply := queuedSaveStart(dest); {
 			case reply == "OK":
-				fmt.Fprint(os.Stderr, "[logind] queued save started (follow-up to a save from before the reconnect)\n")
+				fmt.Fprintf(os.Stderr, "[logind] queued save started (%s)\n", why)
 				return
 			case strings.HasPrefix(reply, "BUSY"):
 				continue

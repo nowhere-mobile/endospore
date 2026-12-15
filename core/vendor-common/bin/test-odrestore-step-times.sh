@@ -19,6 +19,18 @@
 #   S3 an archived placeholder, in the same shell process as S1  S4 the grant skip path (granted this session)
 #   S5 no steps line names a package, the token or /data         S6 the arm with NO _ms: every ms field 0, no error
 #
+# NWP-20261230-11 adds the REAL od_gap_note (and the real ks_in_dir it calls): before the arm blocks, fetches or stops
+# anything it logs one `before its data` line, whether a process of the app is running (pkg_live_pids, stubbed from
+# $ROOT/live `<pkg> <user> <pid>` lines, uid-scoped) and where its carried Keystore bundle is. od_listed, od_block_app,
+# od_fetch_data and am append their calls to $C, which is roam.log itself, so one stream shows the order.
+#   G1 a live process + <ns>.keys in KS_IMPORT -> running yes, pending     G2 another user's process only, the bundle
+#   G3 no bundle anywhere -> none                                             in keystore-in/<uid> -> running no, unpromoted
+#   G4 packages.list holds only the look-alike, whose bundle is in KS_IMPORT -> unresolved
+#   G5 the line comes before od_listed, od_block_app's am force-stop and the fetch
+#   G6 no gap line names a package, ns, appId or path; the replies and steps lines are byte for byte those of a copy
+#      with the gap line removed; one gap line per op
+#   H  the helper alone: a non-numeric uid -> unresolved; a bundle in both places -> pending
+#
 #   bash test-odrestore-step-times.sh              # the cases, under each shell found
 #   bash test-odrestore-step-times.sh --mutate     # ... plus mutants of roamd that must each CONVICT under each shell
 #
@@ -91,6 +103,7 @@ EOF
 cat > "$BIN/am" <<'EOF'
 #!/bin/sh
 echo "am $*" >> "$CENSUS"
+[ -n "${C:-}" ] && echo "am $*" >> "$C"   # NWP-20261230-11: the shared event stream
 [ "$1" = force-stop ] && echo 200 >> "$SIM/cost"
 exit 0
 EOF
@@ -112,6 +125,9 @@ while [ $# -gt 0 ]; do case "$1" in -k|-s) shift 2 ;; -*) shift ;; *) break ;; e
 shift
 exec "$@"
 EOF
+# NWP-20261230-11: `date` with no argument prints a fixed text, so two runs' lines compare byte for byte (G6).
+REALDATE=$(command -v date) || { echo "no date" >&2; exit 2; }
+printf '#!/bin/sh\n[ $# = 0 ] && { echo DATE; exit 0; }\nexec %s "$@"\n' "$REALDATE" > "$BIN/date"
 for c in settings restorecon chown chmod du; do
   printf '#!/bin/sh\necho "%s $*" >> "$CENSUS"\nexit 0\n' "$c" > "$BIN/$c"
 done
@@ -123,7 +139,7 @@ reroot() { printf '%s\n' "$1" | sed -E 's#([" |])/data/#\1$ROOT/data/#g'; }
 nleft() { printf '%s\n' "$1" | sed -E 's/(^|[[:space:]])#.*$//' | sed 's#\$ROOT/data/##g' | grep -cE '(^|[^[:alnum:]_])/data/'; }
 
 suite() {  # suite <roamd.sh> <sh> [quiet] -> 0 all ok, 1 a case failed, 2 the harness could not run
-  local f="$1" sh="$2" quiet="${3:-}" p=0 x=0 ARM GPF GWA RA RG ODH PKGOK n R k L1 L2 sum ng na e
+  local f="$1" sh="$2" quiet="${3:-}" p=0 x=0 ARM GPF GWA RA RG ODH PKGOK n R k L1 L2 sum ng na e GAP RGAP KSD ALLG REF G1R G1S
   say() { [ -n "$quiet" ] || printf '%s\n' "$1"; }
   chk() {
     local l="$1"; shift
@@ -134,6 +150,15 @@ suite() {  # suite <roamd.sh> <sh> [quiet] -> 0 all ok, 1 a case failed, 2 the h
   # steps <root> <n>: the n-th steps line of roam.log, or empty
   steps() { grep -F '[roamd] odrestore steps ' "$1/roam.log" 2>/dev/null | sed -n "${2}p"; }
   nsteps() { local c; c=$(grep -cF '[roamd] odrestore steps ' "$1/roam.log" 2>/dev/null); echo "${c:-0}"; }
+  # NWP-20261230-11: gap <root> <n>: the n-th `before its data` line; ngap <root>: how many; gapis <line> <live> <keys>
+  gap() { grep -F '[roamd] odrestore user ' "$1/roam.log" 2>/dev/null | grep -F ': before its data: ' | sed -n "${2}p"; }
+  ngap() { local c; c=$(grep -F '[roamd] odrestore user ' "$1/roam.log" 2>/dev/null | grep -cF ': before its data: '); echo "${c:-0}"; }
+  gapis() { case "$1" in "[roamd] odrestore user $UID_: before its data: process running $2, carried Keystore bundle $3 (NWP-20261230-11) DATE") return 0 ;; esac; return 1; }
+  # first <root> <fixed text>: the roam.log line number of the first line holding it, or 0
+  first() { local n; n=$(grep -nF -- "$2" "$1/roam.log" 2>/dev/null | sed -n '1s/:.*//p'); echo "${n:-0}"; }
+  before() { [ "$1" -gt 0 ] && [ "$2" -gt 0 ] && [ "$1" -lt "$2" ]; }
+  ksimp() { mkdir -p "$1/data/misc/keystore/nowhere-import"; echo k > "$1/data/misc/keystore/nowhere-import/$2.keys"; }
+  ksin() { mkdir -p "$1/data/nowhere/keystore-in/$UID_"; echo k > "$1/data/nowhere/keystore-in/$UID_/$2.keys"; }
   # fld <line> <key>: the value of key=value in a steps line, or empty
   fld() { printf '%s\n' "$1" | tr ' ' '\n' | sed -n "s/^$2=//p" | sed -n 1p; }
   # pos <line>: the token between `user <uid> ` and `:`
@@ -146,13 +171,16 @@ suite() {  # suite <roamd.sh> <sh> [quiet] -> 0 all ok, 1 a case failed, 2 the h
   GPF=$(fn_of "$f" grant_perms_for)
   GWA=$(fn_of "$f" gwin_add)   # NWP-20261210-09: the window helper grant_perms_for calls (absent before it)
   PKGOK=$(fn_of "$f" pkgname_ok)
+  GAP=$(fn_of "$f" od_gap_note)   # NWP-20261230-11: absent on a roamd without it; the G cases then FAIL, not the harness
+  KSD=$(fn_of "$f" ks_in_dir)
   ODH=$(grep -m1 -E '^ODHOLD=' "$f")
   case "$ARM" in *'echo "OK NOSRC" > "$RES"'*'echo "ERR-NOTREADY" > "$RES"'*) ;; *) echo "EXTRACTION FAILED: the odrestore arm in $f" >&2; return 2 ;; esac
   [ -n "$GPF" ] && [ "$(printf '%s\n' "$GPF" | sed -n '$p')" = "}" ] || { echo "EXTRACTION FAILED: grant_perms_for in $f" >&2; return 2; }
   [ -n "$ODH" ] || { echo "EXTRACTION FAILED: ODHOLD= not found in $f" >&2; return 2; }
   case "$PKGOK" in *'return 1'*'return 0'*) ;; *) echo "EXTRACTION FAILED: pkgname_ok in $f" >&2; return 2 ;; esac
-  RA=$(reroot "$ARM"); RG=$(reroot "$GPF")
-  for k in "$RA" "$RG"; do
+  case "$KSD" in *'$KS_IN/'*) ;; *) echo "EXTRACTION FAILED: ks_in_dir in $f" >&2; return 2 ;; esac
+  RA=$(reroot "$ARM"); RG=$(reroot "$GPF"); RGAP=$(reroot "$GAP")
+  for k in "$RA" "$RG" "$RGAP"; do
     n=$(nleft "$k")
     [ "$n" = 0 ] || { echo "RE-ROOT INCOMPLETE: $n absolute /data path(s) left in live code" >&2; return 2; }
   done
@@ -162,22 +190,27 @@ suite() {  # suite <roamd.sh> <sh> [quiet] -> 0 all ok, 1 a case failed, 2 the h
     local t
     { printf '%s\n' "$PRINT_SHIM"
       printf "%s='%s'\n" ROOT "$1" uid "$UID_" op odrestore LOG "$1/roam.log" RES "$1/res" \
-        ACCT_AUTH_PKG com.example.authenticator STATE "$1/state" C "$1/sim/calls" CENSUS "$1/sim/census" \
-        SIM "$1/sim" PATH "$BIN:$PATH" ODLIST "$3"
-      printf '%s\n' 'export CENSUS SIM PATH' 'USERDIR="$ROOT/data/user/$uid"' "$ODH" "$PKGOK"
+        ACCT_AUTH_PKG com.example.authenticator STATE "$1/state" C "$1/roam.log" CENSUS "$1/sim/census" \
+        SIM "$1/sim" PATH "$BIN:$PATH" ODLIST "$3" KS_IMPORT "$1/data/misc/keystore/nowhere-import" \
+        KS_IN "$1/data/nowhere/keystore-in"
+      printf '%s\n' 'export CENSUS SIM PATH C' 'USERDIR="$ROOT/data/user/$uid"' "$ODH" "$PKGOK" "$KSD" "$RGAP"
       [ "$2" = yes ] && printf '%s\n' '_ms() { awk '"'"'{s+=$1} END{print s+0}'"'"' "$SIM/cost"; }'
       printf '%s() { echo "%s $*" >> "$C"; echo %s >> "$SIM/cost"; }\n' a11y_apply a11y_apply 50 \
         autofill_apply autofill_apply 60 keystore_register keystore_register 80 shortcut_late shortcut_late 70 \
         reown_ext_appdata reown_ext_appdata 90
-      for t in pkg_live_pids reown_restored od_relabel cutoff_prog wait_acct_authenticator acct_reload sync_apply; do
+      # NWP-20261230-11: pkg_live_pids answers from $ROOT/live `<pkg> <user> <pid>` lines, only user $2's; an EMPTY $2
+      # matches every user, as an unscoped pidof would (K2).
+      printf '%s\n' 'pkg_live_pids() { echo "pkg_live_pids $*" >> "$C"; [ -f "$ROOT/live" ] || return 0; awk -v p="$1" -v u="${2:-}" '"'"'$1 == p && (u == "" || $2 == u) {printf "%s%s", s, $3; s=" "} END {if (s != "") print ""}'"'"' "$ROOT/live"; }'
+      for t in reown_restored od_relabel cutoff_prog wait_acct_authenticator acct_reload sync_apply ks_restage; do   # ks_restage: NWP-20261215-05
         printf '%s() { echo "%s $*" >> "$C"; }\n' "$t" "$t"
       done
+      printf '%s\n' 'compstate_apply() { :; }   # NWP-20261230-06'
       printf '%s\n' 'vpn_preconsent_off() { :; }   # NWP-20261202-03'
       printf '%s\n' 'od_hold_land_first() { return 0; }   # NWP-20261218-02'
       printf '%s\n' 'od_watched() { shift; "$@" 2>&1; }'
       printf '%s\n' 'od_label_watched() { reown_restored "$2"; od_relabel "$1" "$2"; }   # NWP-20261202-32'
       printf '%s\n' 'od_extdata_watched() { reown_ext_appdata "$1"; restorecon -R -D "$ROOT/data/media/$uid/Android/data/$1" 2>>"$LOG"; }   # NWP-20261208-13'
-      printf '%s\n' 'od_fetch_data() { return 0; }; od_listed() { return 1; }; od_block_app() { return 0; }; od_unblock_app() { :; }; od_pending_clear() { :; }; od_block_installed() { :; }; od_shipped_prep() { return 0; }; od_park_var() { :; }; od_unf_path() { echo "$STATE/odfetch.$1/unfetched.$2"; }   # NWP-20261130-03'
+      printf '%s\n' 'od_fetch_data() { echo "od_fetch_data $*" >> "$C"; return 0; }; od_listed() { echo "od_listed $*" >> "$C"; [ -f "$ROOT/listed" ]; }; od_block_app() { echo "od_block_app $*" >> "$C"; am force-stop --user "$uid" "$1" </dev/null >/dev/null 2>&1; return 0; }; od_unblock_app() { :; }; od_pending_clear() { :; }; od_block_installed() { :; }; od_shipped_prep() { return 0; }; od_park_var() { :; }; od_unf_path() { echo "$STATE/odfetch.$1/unfetched.$2"; }   # NWP-20261130-03'
       printf '%s\n%s\n' "$GWA" "$RG"
       printf 'for _stl in $ODLIST; do\nsrcunit=${_stl%%%%:*}; skind=${_stl#*:}\ncase "$op" in\n%s\nesac\ndone\n' "$RA"
     } > "$1/run.sh"
@@ -215,12 +248,21 @@ suite() {  # suite <roamd.sh> <sh> [quiet] -> 0 all ok, 1 a case failed, 2 the h
     echo "package:$PKG2" >> "$1/sim/pm-3"
     echo "$1/data/user/$UID_/$PKG2 $NS2" >> "$1/sim/owners"
   }
-  ALL=""
+  ALL=""; ALLG=""
+  # gapdirect <root> <uid>: the REAL od_gap_note alone, for $PKG, in one shell process
+  gapdirect() {
+    { printf "%s='%s'\n" ROOT "$1" uid "$2" C "$1/sim/calls" KS_IMPORT "$1/data/misc/keystore/nowhere-import" \
+        KS_IN "$1/data/nowhere/keystore-in"
+      printf '%s\n' 'pkg_live_pids() { :; }' "$KSD" "$RGAP" "od_gap_note $PKG"
+    } > "$1/gap.sh"
+    "$sh" "$1/gap.sh" 2>>"$1/sim/stderr"
+  }
 
   say "== [$sh] S1 + S3: a tapped install of $PKG, then $PKG3 as an archived placeholder, in ONE shell process =="
   mkroot; plant_hold "$R"
   run_od "$R" yes "$PKG: $PKG3:"
-  L1=$(steps "$R" 1); L2=$(steps "$R" 2); ALL="$ALL$L1$L2"
+  L1=$(steps "$R" 1); L2=$(steps "$R" 2); ALL="$ALL$L1$L2"; ALLG="$(gap "$R" 1)$(gap "$R" 2)"
+  G1S=$(grep -F '[roamd] odrestore steps ' "$R/roam.log"); G1R=$(cat "$R/res" 2>/dev/null)
   ng=$(grep -c '^pm grant ' "$R/sim/census"); na=$(grep -c '^cmd appops ' "$R/sim/census")
   sum=0
   for k in stop copy pmread grant a11y autofill keystore shortcut ext; do
@@ -238,6 +280,7 @@ suite() {  # suite <roamd.sh> <sh> [quiet] -> 0 all ok, 1 a case failed, 2 the h
   chk "S3 grant=0 a11y=0 autofill=0 keystore=0 shortcut=0" eqv "$(fld "$L2" grant) $(fld "$L2" a11y) $(fld "$L2" autofill) $(fld "$L2" keystore) $(fld "$L2" shortcut)" "0 0 0 0 0"
   chk "S3 shared3=0:none (the arm-top reset)" eqv "$(fld "$L2" shared3)" 0:none
   chk "S3 code=no reply=NOSRC" eqv "$(fld "$L2" code) $(fld "$L2" reply)" "no NOSRC"
+  chk "G6 one gap line per op (S1 + S3, one process)" eqv "$(ngap "$R")" 2
 
   say "== [$sh] S2: a two-op list, $PKG ($TOKB.1.2) then $PKG2 ($TOKB.2.2) =="
   mkroot; pkg2 "$R"
@@ -246,6 +289,8 @@ suite() {  # suite <roamd.sh> <sh> [quiet] -> 0 all ok, 1 a case failed, 2 the h
   L1=$(steps "$R" 1); L2=$(steps "$R" 2); ALL="$ALL$L1$L2"
   chk "S2 op 1 is 1/2 with shared3=3000:pm" eqv "$(pos "$L1") $(fld "$L1" shared3)" "1/2 3000:pm"
   chk "S2 op 2 is 2/2 with shared3=0:cache" eqv "$(pos "$L2") $(fld "$L2" shared3)" "2/2 0:cache"
+  chk "G6 one gap line per batch op" eqv "$(ngap "$R")" 2
+  ALLG="$ALLG$(gap "$R" 1)$(gap "$R" 2)"
 
   say "== [$sh] S4: the skip path, $PKG granted this session, no hold, not materialised =="
   mkroot; echo "$PKG" > "$R/state/.granted.$UID_"
@@ -256,6 +301,65 @@ suite() {  # suite <roamd.sh> <sh> [quiet] -> 0 all ok, 1 a case failed, 2 the h
   say "== [$sh] S5: no steps line names a package, the token's b-part or /data =="
   chk "S5 lines were read" eqv "${ALL:+yes}" yes
   for k in "$PKG" "$PKG2" "$PKG3" "$TOKB" /data; do chk "S5 no '$k' in a steps line" lacks "$ALL" "$k"; done
+
+  say "== [$sh] G1: a live process, the bundle pending in KS_IMPORT under $PKG's ns =="
+  mkroot; plant_hold "$R"; echo "$PKG $UID_ 4242" > "$R/live"; ksimp "$R" "$NS"
+  run_od "$R" yes "$PKG:"
+  L1=$(gap "$R" 1); ALLG="$ALLG$L1"
+  chk "G1 process running yes, carried Keystore bundle pending" gapis "$L1" yes pending
+
+  say "== [$sh] G2: another user's process only; the bundle only in keystore-in/$UID_ =="
+  mkroot; echo "$PKG $((UID_ + 1)) 4243" > "$R/live"; ksin "$R" "$PKG"
+  run_od "$R" yes "$PKG:"
+  L1=$(gap "$R" 1); ALLG="$ALLG$L1"
+  chk "G2 process running no, carried Keystore bundle unpromoted" gapis "$L1" no unpromoted
+
+  say "== [$sh] G3: no bundle anywhere =="
+  mkroot
+  run_od "$R" yes "$PKG:"
+  L1=$(gap "$R" 1); ALLG="$ALLG$L1"
+  chk "G3 process running no, carried Keystore bundle none" gapis "$L1" no none
+
+  say "== [$sh] G4: packages.list holds only the look-alike $LA, its bundle in KS_IMPORT =="
+  mkroot; echo "$LA 10999 0 /data/user/0/$LA default:targetSdkVersion=34 none 0 1 1236" > "$R/data/system/packages.list"
+  ksimp "$R" "$LA_NS"; ksin "$R" "$LA"
+  run_od "$R" yes "$PKG:"
+  L1=$(gap "$R" 1); ALLG="$ALLG$L1"
+  chk "G4 carried Keystore bundle unresolved (the look-alike's is never this app's)" gapis "$L1" no unresolved
+
+  say "== [$sh] G5: the line comes first: before od_listed, od_block_app's am force-stop and the fetch =="
+  mkroot; plant_hold "$R"; : > "$R/listed"; echo "$PKG $UID_ 4244" > "$R/live"
+  run_od "$R" yes "$PKG:"
+  L1=$(gap "$R" 1); ALLG="$ALLG$L1"
+  k=$(first "$R" ': before its data: ')
+  chk "G5 the gap line says running yes" gapis "$L1" yes none
+  chk "G5 od_block_app ran (od_listed true)" ge "$(first "$R" "od_block_app $PKG")" 1
+  chk "G5 the gap line before od_listed" before "$k" "$(first "$R" "od_listed $PKG")"
+  chk "G5 the gap line before the first am force-stop" before "$k" "$(first "$R" 'am force-stop ')"
+  chk "G5 the gap line before od_fetch_data" before "$k" "$(first "$R" "od_fetch_data $PKG")"
+
+  say "== [$sh] G6: no gap line names a package, ns, appId or path; replies and steps lines unchanged =="
+  chk "G6 gap lines were read" eqv "${ALLG:+yes}" yes
+  for k in "$PKG" "$PKG2" "$PKG3" "$LA" "$NS" "$APPID" "$LA_NS" 10999 /data keystore-in nowhere-import .keys "/$UID_/"; do
+    chk "G6 no '$k' in a gap line" lacks "$ALLG" "$k"
+  done
+  REF=$(mktemp -p "$W") || exit 2
+  awk 'index($0, "_odgap=$(od_gap_note \"$pkg\")") || index($0, ": before its data: ") {next} {print}' "$f" > "$REF"
+  k="$RA"; RA=$(reroot "$(arm_of "$REF" odrestore)")
+  mkroot; plant_hold "$R"
+  run_od "$R" yes "$PKG: $PKG3:"
+  RA="$k"
+  chk "G6 the steps lines are byte for byte those of a copy with no gap line" eqv "$G1S" "$(grep -F '[roamd] odrestore steps ' "$R/roam.log")"
+  chk "G6 the reply is byte for byte that copy's" eqv "$G1R" "$(cat "$R/res" 2>/dev/null)"
+  chk "G6 that copy writes no gap line" eqv "$(ngap "$R")" 0
+
+  say "== [$sh] H: od_gap_note alone =="
+  mkroot; ksimp "$R" "$NS"; ksin "$R" "$PKG"
+  chk "H a bundle in both places is pending" eqv "$(gapdirect "$R" "$UID_")" "live=no keys=pending"
+  chk "H a non-numeric uid is unresolved" eqv "$(gapdirect "$R" "1x")" "live=no keys=unresolved"
+  chk "H an empty uid is unresolved" eqv "$(gapdirect "$R" "")" "live=no keys=unresolved"
+  echo "$PKG abc 0 /data/user/0/$PKG default:targetSdkVersion=34 none 0 1 1234" > "$R/data/system/packages.list"
+  chk "H a non-numeric appId is unresolved" eqv "$(gapdirect "$R" "$UID_")" "live=no keys=unresolved"
 
   say "== [$sh] S6: the arm with NO _ms defined =="
   mkroot; plant_hold "$R"
@@ -341,5 +445,30 @@ mut "m8 the position printed as the batch token (S5)" "S5 no 'b0123abcd' in a st
 # NWP-20261217-10: the shortcut stamp taken before shortcut_late books its cost to ext.
 mut "m9 _odt11 taken before shortcut_late" "S1 a11y=50 autofill=60 keystore=80 shortcut=70 ext=90" \
   '$0 == ENVIRON["M_T11"] {next} $0 == ENVIRON["M_SL"] {print ENVIRON["M_T11"]} {print}'
+# NWP-20261230-11: the gap line (G1-G6). Each anchor is an exact line of roamd; the K mutants swap it for the text
+# beside it. K1 takes both gap lines out and puts them back after the fetch line.
+export K_CALL='    _odgap=$(od_gap_note "$pkg"); _odgl=${_odgap%% *}; _odgl=${_odgl#live=}; _odgk=${_odgap##*keys=}'
+export K_LOG='    echo "[roamd] odrestore user $uid: before its data: process running ${_odgl:-no}, carried Keystore bundle ${_odgk:-unresolved} (NWP-20261230-11) $(date)" >> "$LOG"'
+export K_FETCH='    od_fetch_data "$pkg" || { echo "ERR-NOTREADY" > "$RES"; chmod 600 "$RES"; exit 0; }'
+export K_LIVE='  [ -n "$(pkg_live_pids "$1" "$uid")" ] && _gl=yes'
+export K_LIVE2='  [ -n "$(pkg_live_pids "$1")" ] && _gl=yes'
+export K_IMP='          if [ -f "$KS_IMPORT/$_gn.keys" ]; then'
+export K_IMP2='          if [ -f "$KS_IMPORT/$_ga.keys" ]; then'
+export K_AWK='      _ga=$(NW_PKG="$1" awk '"'"'$1 == ENVIRON["NW_PKG"] { print $2; exit }'"'"' /data/system/packages.list 2>/dev/null)'
+export K_AWK2='      _ga=$(NW_PKG="$1" awk '"'"'index($1, ENVIRON["NW_PKG"]) > 0 { print $2; exit }'"'"' /data/system/packages.list 2>/dev/null)'
+export K_LOG2='    echo "[roamd] odrestore user $uid: before its data: process running ${_odgl:-no}, carried Keystore bundle ${_odgk:-unresolved} $pkg (NWP-20261230-11) $(date)" >> "$LOG"'
+for l in "$K_CALL" "$K_LOG" "$K_FETCH" "$K_LIVE" "$K_IMP" "$K_AWK"; do
+  [ "$(grep -cxF -- "$l" "$SUT")" = 1 ] || { echo "EXTRACTION FAILED: anchor line not unique in $SUT: $l" >&2; exit 2; }
+done
+mut "K1 the gap line moved after od_fetch_data" "G5 the gap line before od_fetch_data" \
+  '$0 == ENVIRON["K_CALL"] || $0 == ENVIRON["K_LOG"] {next} {print} $0 == ENVIRON["K_FETCH"] {print ENVIRON["K_CALL"]; print ENVIRON["K_LOG"]}'
+mut "K2 the live read without the uid" "G2 process running no, carried Keystore bundle unpromoted" \
+  '$0 == ENVIRON["K_LIVE"] {print ENVIRON["K_LIVE2"]; next} {print}'
+mut "K3 pending tested on the appId, not the ns" "G1 process running yes, carried Keystore bundle pending" \
+  '$0 == ENVIRON["K_IMP"] {print ENVIRON["K_IMP2"]; next} {print}'
+mut "K4 the look-alike matched by substring" "G4 carried Keystore bundle unresolved" \
+  '$0 == ENVIRON["K_AWK"] {print ENVIRON["K_AWK2"]; next} {print}'
+mut "K5 the gap line prints \$pkg" "G6 no 'com.foo' in a gap line" \
+  '$0 == ENVIRON["K_LOG"] {print ENVIRON["K_LOG2"]; next} {print}'
 [ "$MFAIL" = 0 ] || exit 1
 echo "all mutants convicted"

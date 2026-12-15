@@ -22,10 +22,13 @@
 # rc 0 and re-created by a later session (an archived placeholder PackageManager keeps across removeUser), at its old
 # codePath or a new one; a reboot tries it once more; a record of that name installed for user 0 is still reaped -- and
 # the log: one count line per run, no package name in it for any outcome.
+# Since NWP-20261229-09 it pins the process count: one `dumpsys package` per package that passes the name guard and the
+# keep-set (v), read by one awk that gives the codePath and the users exactly as the two seds did (w), and the keep-set
+# matched by `case`, still whole-line and fixed-string, also for a name holding glob characters (u).
 #
 # The function is extracted from nowhere_roamd.sh BY ANCHOR, never copied, and the extraction is asserted (exit 2 if
 # it is empty or truncated), so a stale copy cannot keep passing after the real code moves. pm, dumpsys and timeout
-# are stubbed as shell functions that RECORD to a temp dir; everything else it calls (cut, grep, sed, head, date)
+# are stubbed as shell functions that RECORD to a temp dir; everything else it calls (cut, grep, sed, awk, date)
 # runs for real. roamd's shebang is /system/bin/sh, so every case runs in its own process under bash, sh, and
 # dash/mksh when the host has them.
 #
@@ -72,8 +75,8 @@ SHELLS="${SHELLS# }"
 # pm: `list packages -a -i` answers $D/pmlist; `uninstall <pkg>` and `uninstall --user <n> <pkg>` append exactly that
 # line to $D/calls (roamd sends pm's stdout to /dev/null, so the record goes to a file) and read their stdin to the
 # end, as a call with no </dev/null would eat the rest of the function's package list. An uninstall of a package
-# named on a line of $D/fail returns 1 (pm refused it), any other returns 0. dumpsys: `package <pkg>` answers $D/dumpsys/<pkg> with
-# `/` mapped to `_`; absent -> nothing. timeout: drops `-k 5 30`. Any other argv is recorded in $D/unexpected.
+# named on a line of $D/fail returns 1 (pm refused it), any other returns 0. dumpsys: `package <pkg>` appends <pkg> to
+# $D/dumpsys.calls (NWP-20261229-09) and answers $D/dumpsys/<pkg> with `/` mapped to `_`; absent -> nothing. timeout: drops `-k 5 30`. Any other argv is recorded in $D/unexpected.
 STUBS=$(cat <<'EOS'
 pm() {
   if [ "$*" = "list packages -a -i" ]; then cat "$D/pmlist"
@@ -85,7 +88,7 @@ pm() {
   fi
 }
 dumpsys() {
-  if [ "$1" = package ] && [ $# = 2 ]; then cat "$D/dumpsys/$(printf '%s' "$2" | tr / _)" 2>/dev/null; return 0; fi
+  if [ "$1" = package ] && [ $# = 2 ]; then printf '%s\n' "$2" >> "$D/dumpsys.calls"; cat "$D/dumpsys/$(printf '%s' "$2" | tr / _)" 2>/dev/null; return 0; fi
   echo "dumpsys $*" >> "$D/unexpected"; return 1
 }
 timeout() {
@@ -105,6 +108,7 @@ fx_dump() {  # <pkg> <codePath> [N:true|N:false ...]
       printf '    User %s: ceDataInode=1 installed=%s hidden=false suspended=false distractionFlags=0 stopped=false\n' "${u%%:*}" "${u#*:}"
     done; } > "$f"
 }
+fx_raw() { printf '%b' "$2" > "$D/dumpsys/${1//\//_}"; }   # <pkg> <dump text, printf %b> (NWP-20261229-09)
 fx_manifest() { printf '%s\tv1\tabc123\n' "$1" >> "$D/manifest.tsv"; }
 fx_apps_list() { printf '%s\n' "$1" >> "$D/$KEEPDIR/nowhere-apps.list"; }
 fx_appkeep() { printf '%s\t1\t2026-10-11\n' "$1" >> "$D/$KEEPDIR/nowhere-appkeep"; }
@@ -116,13 +120,14 @@ reapable() { local p="$1"; shift; fx_pm "$p" com.nowhere.chooser; fx_dump "$p" "
 RUID=11
 CTRL=com.example.leak   # a user-0 leftover every case carries, so "nothing uninstalled" can never pass vacuously
 
-# run <shell> <fn-file>: run the function once in a fresh process. Sets OUTRC, CALLS, LOGTXT, UNEXP. Each run starts
+# run <shell> <fn-file>: run the function once in a fresh process. Sets OUTRC, CALLS, LOGTXT, UNEXP, DCALLS (the
+# dumpsys package calls, one name per line). Each run starts
 # with no calls, no log and nothing unexpected; $D/state ($STATE, the per-boot tmpfs) is kept, so a second run is a
 # second sign-in of the same boot. `reboot` empties it.
 reboot() { command rm -rf "$D/state"; mkdir "$D/state"; }
 run() {
   local sh="$1" fn="$2"
-  command rm -f "$D/calls" "$D/log" "$D/unexpected"
+  command rm -f "$D/calls" "$D/log" "$D/unexpected" "$D/dumpsys.calls"
   { printf 'D=%s\nLOG=$D/log\nUSERDIR=$D/user\nSTATE=$D/state\n' "'$D'"
     printf '%s\n' "$STUBS"
     cat "$fn"
@@ -130,12 +135,13 @@ run() {
   } > "$D/run.sh"
   "$sh" "$D/run.sh" > "$D/out" 2>&1; OUTRC=$?
   CALLS=$(cat "$D/calls" 2>/dev/null); LOGTXT=$(cat "$D/log" 2>/dev/null); UNEXP=$(cat "$D/unexpected" 2>/dev/null)
+  DCALLS=$(cat "$D/dumpsys.calls" 2>/dev/null)
   return 0
 }
 
 # suite <fn-file> [quiet] -> 0 iff every case behaved under every shell. Own counters, never touches globals.
 suite() {
-  local fn="$1" quiet="${2:-}" p=0 x=0 pre sh c lbl ctrl D OUTRC CALLS LOGTXT UNEXP gl
+  local fn="$1" quiet="${2:-}" p=0 x=0 pre sh c lbl ctrl D OUTRC CALLS LOGTXT UNEXP DCALLS gl
   ok(){ p=$((p+1)); [ -n "$quiet" ] || printf '  ok    %s\n' "$1"; }
   no(){ x=$((x+1)); [ -n "$quiet" ] || printf '  FAIL  %s\n' "$1"; }
 
@@ -165,7 +171,7 @@ suite() {
   ctrl="uninstall $CTRL"
 
   for sh in $SHELLS; do
-    for c in a b c d e f g h i j k l m n o p q r s t; do
+    for c in a b c d e f g h i j k l m n o p q r s t u v w; do
       D=$(mktemp -d -p "$TMP"); mkdir -p "$D/dumpsys" "$D/$KEEPDIR" "$D/state"
       case "$c" in
         a) lbl="a [$sh] a package in the keep-installed manifest is kept"
@@ -214,6 +220,36 @@ suite() {
            reapable com.example.mixfail 0:true 11:true 12:true; fx_fail com.example.mixfail ;;
         t) lbl="t [$sh] NWP-20261218-07: an empty enumeration still logs the count line, all zero"
            fx_pm com.example.store2 null; fx_dump com.example.store2 "$(dapp com.example.store2)" 0:true ;;
+        # NWP-20261229-09: the keep-set is matched by `case`, still whole line and fixed string. com.a.bX is not kept by
+        # com.a.b, com.c.d not by com.c.dX, and com.a.* (glob characters; the name guard admits them) not by com.a.b.
+        u) lbl="u [$sh] NWP-20261229-09: the keep-set match is whole-line and fixed-string, also for a name holding glob characters"
+           fx_apps_list com.a.b; fx_apps_list com.c.dX
+           reapable com.a.b; reapable com.a.bX; reapable com.c.d; reapable 'com.a.*' ;;
+        # NWP-20261229-09: one dumpsys per package that passes the name guard and the keep-set: four eligible ones (a
+        # user-0 install, a record for nobody, another profile's app, a mixed one) and one outside /data/app; none for
+        # the kept and the malformed one.
+        v) lbl="v [$sh] NWP-20261229-09: one dumpsys per eligible package, none for a kept or malformed one"
+           fx_apps_list com.example.kept
+           reapable com.example.kept; reapable com.example/evil
+           reapable com.example.u0 0:true
+           fx_pm com.example.none com.nowhere.chooser; fx_dump com.example.none "$(dapp com.example.none)"
+           reapable com.example.theirs 12:true
+           reapable com.example.mix 0:true 12:true
+           fx_pm com.example.bundled com.nowhere.chooser; fx_dump com.example.bundled /product/app/Bundled 0:true ;;
+        # NWP-20261229-09: the dumps the one awk reads as the two seds did. The codePath is the text after the LAST
+        # codePath= of the FIRST line holding one; a later codePath line does not count; a User line counts only with
+        # installed=true.
+        w) lbl="w [$sh] NWP-20261229-09: two codePath= on a line, a later codePath line and installed=false read as before"
+           fx_pm com.w.last com.nowhere.chooser
+           fx_raw com.w.last '  Package [com.w.last]:\n    codePath=/product/app/W legacy codePath=/data/app/~~a/com.w.last-1\n    User 0: ceDataInode=1 installed=true hidden=false\n'
+           fx_pm com.w.first com.nowhere.chooser
+           fx_raw com.w.first '  Package [com.w.first]:\n    codePath=/data/app/~~b/com.w.first-1 legacy codePath=/product/app/W2\n    User 0: ceDataInode=1 installed=true hidden=false\n'
+           fx_pm com.w.line com.nowhere.chooser
+           fx_raw com.w.line '  Package [com.w.line]:\n    codePath=/data/app/~~c/com.w.line-1\n    User 10: ceDataInode=1 installed=false hidden=false\n    User 0: ceDataInode=1 installed=true hidden=false\n  Hidden system packages:\n    codePath=/product/app/W3\n'
+           fx_pm com.w.later com.nowhere.chooser
+           fx_raw com.w.later '  Package [com.w.later]:\n    codePath=/product/app/W4\n    User 0: ceDataInode=1 installed=true hidden=false\n    codePath=/data/app/~~d/com.w.later-1\n'
+           fx_pm com.w.theirs com.nowhere.chooser
+           fx_raw com.w.theirs '  Package [com.w.theirs]:\n    codePath=/data/app/~~e/com.w.theirs-1\n    User 0: ceDataInode=1 installed=false hidden=false\n    User 12: ceDataInode=1 installed=true hidden=false\n' ;;
       esac
       [ "$c" = t ] || reapable "$CTRL"
       run "$sh" "$fn"; pre=$((p + x))
@@ -262,6 +298,16 @@ suite() {
              && expect "uninstall --user 0 com.example.mixfail"$'\n'"uninstall --user $RUID com.example.mixfail"$'\n'"$ctrl" \
              && summary 1 1 1 1 1 && ok "$lbl" ;;
         t) expect "" && summary 0 0 0 0 0 && ok "$lbl" ;;
+        u) expect "uninstall com.a.bX"$'\n'"uninstall com.c.d"$'\n'"uninstall com.a.*"$'\n'"$ctrl" && summary 4 0 0 0 0 && ok "$lbl" ;;
+        v) expect "uninstall com.example.u0"$'\n'"uninstall com.example.none"$'\n'"uninstall --user 0 com.example.mix"$'\n'"$ctrl" \
+             && summary 3 1 1 0 0 \
+             && { [ "$DCALLS" = "com.example.u0"$'\n'"com.example.none"$'\n'"com.example.theirs"$'\n'"com.example.mix"$'\n'"com.example.bundled"$'\n'"$CTRL" ] \
+                  || { no "$lbl: dumpsys calls [${DCALLS//$'\n'/; }], want one per eligible package and the bundled one"; false; }; } \
+             && ok "$lbl" ;;
+        # w: com.w.last (its line's last codePath= is /data/app) and com.w.line (the later /product line does not count)
+        #    are reaped; com.w.first (last codePath= on its line is /product) and com.w.later (first codePath line is
+        #    /product) are not; com.w.theirs (user 0 installed=false, user 12 true) is another profile's.
+        w) expect "uninstall com.w.last"$'\n'"uninstall com.w.line"$'\n'"$ctrl" && summary 3 1 0 0 0 && ok "$lbl" ;;
       esac
       [ $((p + x)) != "$pre" ] || no "$lbl: the case reached no verdict (a step of its chain failed)"
       command rm -rf "$D"
@@ -297,9 +343,9 @@ if [ "$MUTATE" = yes ]; then
   # m1 deletes the four-line #647 guard (if / the SKIP count / continue / fi): the first `    fi` after its `if` is its own.
   mutate 'm1 the #647 guard is gone (DIA-20260811-07 again)'      '/^    if \[ "\$reap" != 1 \]; then$/,/^    fi$/d'
   mutate 'm2 a user-0 install no longer counts as a leak'          's/\[ "\$u" = 0 \]/[ "$u" = 99 ]/'
-  mutate 'm3 the keep-set is ignored'                              '/grep -qxF "\$p" && continue/d'
+  mutate 'm3 the keep-set is ignored'                              '/^    case "\$_kw" in \*"\$_nl\$p\$_nl"\*) continue ;; esac/d'
   mutate 'm4 every codePath is reap-eligible'                      's@case "\$cp" in /data/app/\*) ;;@case "$cp" in *) ;;@'
-  mutate 'm5 the keep-set match is a substring match'              's/grep -qxF/grep -qF/'
+  mutate 'm5 the keep-set match is a substring match'              's/case "\$_kw" in \*"\$_nl\$p\$_nl"\*)/case "$_kw" in *"$p"*)/'
   mutate 'm6 malformed package names reach pm'                     's@case "\$p" in ""|\*/\*|\*" "\*) continue;; esac@case "$p" in "") continue;; esac@'
   mutate 'm7 the mixed case is back to USER_ALL'                   's/^    if \[ -n "\$_others" \]; then$/    if false; then/'
   mutate 'm8 the --user 0 call is dropped'                         's/^\( *\)timeout -k 5 30 pm uninstall --user 0 .*/\1:/'
@@ -317,6 +363,12 @@ if [ "$MUTATE" = yes ]; then
   mutate 'm19 the summary line is gone (every case)'               '/reap-orphan-provisioned reaped=/d'
   mutate 'm20 only a failed call is remembered (q)'                '/^      ( umask 077; printf .*_tried/d; s/else _nf=\$((_nf + 1)); fi$/else _nf=$((_nf + 1)); [ -z "$inst" ] \&\& printf "%s\\n" "$p" >> "$_tried"; fi/'
   mutate 'm21 a user-0 record is remembered and skipped too (r)'   '/^    # NWP-20261218-07: a record installed for no user whose USER_ALL/,/^    if \[ -z "\$inst" \]; then$/s/^    if \[ -z "\$inst" \]; then$/    if true; then/'
+  # NWP-20261229-09: one dumpsys per package, the keep-set match by `case`.
+  mutate 'O1 the second dumpsys is back (v)'                       's/^    inst=\${_dp#\*"\$_nl"}$/&; inst=$(dumpsys package "$p" 2>\/dev\/null | sed -n '"'"'s\/^ *User \\([0-9][0-9]*\\): .*installed=true.*\/\\1\/p'"'"')/'
+  mutate 'O2 the codePath is after the FIRST codePath= (w)'         's/sub(\/\.\*codePath=\/, "", s)/s = substr(s, index(s, "codePath=") + 9)/'
+  mutate 'O3 the keep-set pattern leaves $p unquoted (u)'           's/case "\$_kw" in \*"\$_nl\$p\$_nl"\*)/case "$_kw" in *"$_nl"$p"$_nl"*)/'
+  mutate 'O4 the users answer is dropped (e, i, m, n, o, w)'        's/^    inst=\${_dp#\*"\$_nl"}$/    inst=/'
+  mutate 'O5 the keep-set match is a prefix match (u)'              's/case "\$_kw" in \*"\$_nl\$p\$_nl"\*)/case "$_kw" in *"$_nl$p"*)/'
   echo
   [ "${MFAIL:-0}" = 0 ] && echo "ALL MUTATIONS BEHAVED" || { echo "PROBLEM: a mutation did not behave"; FAILED=1; }
 fi

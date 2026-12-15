@@ -8,13 +8,14 @@ import (
 	"time"
 )
 
-// footprintOf, storePkgBytesOf and storeFolderBytesOf are the store-reading seams of the display verbs (GET-USAGE,
+// footprintOf, storePkgBytesOf, storeFolderBytesOf and snapshotBytesOf are the store-reading seams of the display verbs (GET-USAGE,
 // GET-FOOTPRINT, the breakdown merge). The handlers hardcode the "s3" store, so only a test can substitute what they
 // read; display_verbs_exec_test.go does, to run every refusal and success arm instead of searching for it.
 var (
 	footprintOf        = profileFootprint
 	storePkgBytesOf    = storePkgBytes
 	storeFolderBytesOf = storeFolderBytes
+	snapshotBytesOf    = snapshotBytes // NWP-20261214-08: what only the rollback history keeps, for the breakdown merge
 )
 
 // handleGetFootprint backs the GET-FOOTPRINT verb (NWP-20260905-06): every store object key the signed-in

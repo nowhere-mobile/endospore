@@ -88,6 +88,15 @@ source_checks() {
   note=$(awk '/private TextView planChoiceNote\(/ { on = 1 } on { print } on && /^    }$/ { exit }' "$f")
   n=$(printf '%s\n' "$note" | awk '/setTextColor\(MUTED\)/ { a++ } /setTextSize\(TypedValue\.COMPLEX_UNIT_SP, 12\)/ { b++ } END { print (a == 1 && b == 1) ? 1 : 0 }')
   [ "$n" -eq 1 ] || { echo "  FAIL  planChoiceNote is not a MUTED 12sp line" >&2; bad=1; }
+  # NWP-20261214-09: every paint of the plan summary goes through billingShown, which draws the waiting paragraph in INK.
+  n=$(awk '/body\.setText\(formatBilling\(/ { n++ } END { print n + 0 }' "$f")
+  [ "$n" -eq 0 ] || { echo "  FAIL  $n paint(s) of the plan summary skip billingShown" >&2; bad=1; }
+  n=$(awk '/body\.setText\(billingShown\(formatBilling\(/ { n++ } END { print n + 0 }' "$f")
+  [ "$n" -eq 4 ] || { echo "  FAIL  $n paint(s) of the plan summary go through billingShown, want 4" >&2; bad=1; }
+  note=$(awk '/private static CharSequence billingShown\(/ { on = 1 } on { print } on && /^    }$/ { exit }' "$f")
+  n=$(printf '%s
+' "$note" | awk '/PlanChoice\.waitingSpan\(t\)/ { a++ } /ForegroundColorSpan\(INK\)/ { b++ } END { print (a == 1 && b == 1) ? 1 : 0 }')
+  [ "$n" -eq 1 ] || { echo "  FAIL  billingShown does not colour PlanChoice.waitingSpan in INK" >&2; bad=1; }
   [ "$bad" -eq 0 ]
 }
 
@@ -133,4 +142,9 @@ muts "T9 the convert note dropped from the group" 's/\n[ \t]*planGroup\.addView\
 muts "T10 the note is not grey" 's/tv\.setTextColor\(MUTED\);/tv.setTextColor(FIELD_TX);/' || fails=$((fails+1))
 muts "T3 KEEP preselected" 's/convertRb\.setChecked\(true\)/keepRb.setChecked(true)/' || fails=$((fails+1))
 muts "T4 the handler sends CLAIM even when asked" 's/PlanChoice\.claimRequest\(code, planAsked\[0\],/PlanChoice.claimRequest(code, false,/' || fails=$((fails+1))
+mut "H1 waitingSpan finds nothing (NWP-20261214-09)" 's/if \(i < 0\) return null;/if (true) return null;/' || fails=$((fails+1))
+mut "H2 the span runs to the end, past the next paragraph" 's/return new int\[\] \{i, e < 0 \? s\.length\(\) : e\};/return new int[] {i, s.length()};/' || fails=$((fails+1))
+mut "H3 the no-term opening is not found" 's/if \(i < 0\) i = s\.indexOf\(WAITING_NONE\);//' || fails=$((fails+1))
+muts "H4 a paint skips billingShown" 's/body\.setText\(billingShown\(formatBilling\(billReply, ent\)\)\);/body.setText(formatBilling(billReply, ent));/' || fails=$((fails+1))
+muts "H5 the waiting paragraph stays grey" 's/ForegroundColorSpan\(INK\), w\[0\]/ForegroundColorSpan(MUTED), w[0]/' || fails=$((fails+1))
 [ "$fails" -eq 0 ] && echo "== all mutations convicted" || { echo "== $fails mutation(s) not convicted"; exit 1; }

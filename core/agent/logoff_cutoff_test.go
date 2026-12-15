@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -45,6 +46,14 @@ func cutoffWorker(t *testing.T, dest string, answers map[string]string, hold map
 // non-empty line, so a beat never reaches the logoff bar.
 func cutoffWorkerGated(t *testing.T, dest string, answers map[string]string, hold map[string]time.Duration, gate map[string]chan struct{}, beatUntil string) (ops func() []string) {
 	t.Helper()
+	return cutoffWorkerTimed(t, dest, answers, hold, gate, beatUntil, nil)
+}
+
+// cutoffWorkerTimed is cutoffWorkerGated that also marks on tl (nil: nothing) each request taken (`handed <op>#<n>`),
+// each answer written (`answered <op>#<n>`), the beat stopping (`beat stops at <op>`) and, when beating ends, the
+// largest gap between two beats (`max beat gap <ms>`). NWP-20261229-18: evidence only; no wait, period or order changed.
+func cutoffWorkerTimed(t *testing.T, dest string, answers map[string]string, hold map[string]time.Duration, gate map[string]chan struct{}, beatUntil string, tl *cutoffTimeline) (ops func() []string) {
+	t.Helper()
 	tr := sharedGoSafeTracker(t)        // NWP-20261128-35: joined in the cleanup below
 	var answerGoroutines sync.WaitGroup // every answer goroutine this stand-in started
 	openGates := func() {
@@ -63,9 +72,16 @@ func cutoffWorkerGated(t *testing.T, dest string, answers map[string]string, hol
 	done := make(chan struct{})
 	finished := make(chan struct{})
 	var lastBeat time.Time
+	var maxBeatGap time.Duration // NWP-20261229-18: the largest gap between two beats, marked when beating ends
 	beating := beatUntil != ""
 	go func() {
 		defer close(finished)
+		defer func() {
+			if beating { // the test ended before beatUntil was handed over
+				tl.mark("beat ends unstopped, %s never handed over", beatUntil)
+				tl.mark("max beat gap %dms", maxBeatGap.Milliseconds())
+			}
+		}()
 		for {
 			// runWorkerHeld writes roam.req with a plain os.WriteFile (roamd only reads it after ctl.start), so a poll can
 			// catch it mid-write: take it only once all seven lines are there, or a torn read becomes a phantom op.
@@ -104,22 +120,33 @@ func cutoffWorkerGated(t *testing.T, dest string, answers map[string]string, hol
 				}
 				g := gate[fmt.Sprintf("%s#%d", op, calls[op]+1)]
 				calls[op]++
+				n := calls[op]
+				tl.mark("handed %s#%d", op, n)
 				answerGoroutines.Add(1)
-				go func(d time.Duration, a string, g chan struct{}) {
+				go func(d time.Duration, a string, g chan struct{}, op string, n int) {
 					defer answerGoroutines.Done()
 					if g != nil {
 						<-g
 					} else {
 						time.Sleep(d)
 					}
-					os.WriteFile(filepath.Join(dest, laneRW.res), []byte(a+"\n"), 0o600)
-				}(d, ans, g)
+					if err := os.WriteFile(filepath.Join(dest, laneRW.res), []byte(a+"\n"), 0o600); err != nil {
+						tl.mark("answer of %s#%d not written: %v", op, n, err)
+						return
+					}
+					tl.mark("answered %s#%d", op, n)
+				}(d, ans, g, op, n)
 			}
 			// The request was read and dispatched above, so a beat never lands after the stalled op was handed over.
 			if beating {
 				if calls[beatUntil] > 0 {
 					beating = false
+					tl.mark("beat stops at %s", beatUntil)
+					tl.mark("max beat gap %dms", maxBeatGap.Milliseconds())
 				} else if time.Since(lastBeat) >= 50*time.Millisecond {
+					if gap := time.Since(lastBeat); !lastBeat.IsZero() && gap > maxBeatGap {
+						maxBeatGap = gap
+					}
 					lastBeat = time.Now()
 					os.WriteFile(filepath.Join(dest, "roam.progress"), nil, 0o600)
 				}
@@ -687,6 +714,12 @@ func TestLogoffCutoff_AVerdictAfterARetryClaimedIsNotActedOn(t *testing.T) {
 		{"retry during the late verdict's wake", "97", map[string]string{"out": "OK"}, "out", "cutoffwake", 1, false},
 	} {
 		t.Run(c.name, func(t *testing.T) {
+			// NWP-20261229-18, backlog row "`TestLogoffCutoff_AVerdictAfterARetryClaimedIsNotActedOn` fails the agent
+			// suite beside other lanes again, after its 2026-10 fix": evidence only. The subcase marks its waits, gate
+			// releases and B's steps on tl, the stand-in marks its hand-overs, answers and beats, and a failing run prints
+			// the timeline (registered first, so it runs last). No wait, limit or order below is changed.
+			tl := newCutoffTimeline()
+			t.Cleanup(func() { dumpTimelineIfFailed(t, tl) })
 			uid := c.uid
 			dest := cutoffSession(t, uid)
 			t.Cleanup(func() { endCutoffHold(uid) })
@@ -706,22 +739,16 @@ func TestLogoffCutoff_AVerdictAfterARetryClaimedIsNotActedOn(t *testing.T) {
 			t.Cleanup(func() {
 				logoffStallLimit, logoffStallHardCap, logoffStallTick, logoffFlushWait, logoffSync = lim, hc, tick, fw, sy
 			})
-			answers := map[string]string{"cutoff": "OK 3", "sweepmedia": "OK", "out": "OK", "cutoffwake": "WAKE OK 3"}
-			for k, v := range c.answers {
-				answers[k] = v
-			}
-			gate := map[string]chan struct{}{c.stall + "#1": make(chan struct{}), "cutoffwake#1": make(chan struct{})}
-			if c.stuck {
-				gate["sweepmedia#2"] = make(chan struct{}) // the retry's sweep: the count is read after A's verdict, before the retry's
-			}
+			tl.mark("stall limit %s, %d goroutines", logoffStallLimit, runtime.NumGoroutine())
+			ops, gate := cutoffSubcaseWorker(t, dest, c.answers, c.stall, c.stuck, tl)
 			release := func(key string) {
+				tl.mark("release %s", key)
 				select {
 				case <-gate[key]:
 				default:
 					close(gate[key])
 				}
 			}
-			ops := cutoffWorkerGated(t, dest, answers, nil, gate, c.stall)
 			count := func(op string) (n int) {
 				for _, o := range ops() {
 					if o == op {
@@ -732,6 +759,9 @@ func TestLogoffCutoff_AVerdictAfterARetryClaimedIsNotActedOn(t *testing.T) {
 			}
 			waitFor := func(what string, cond func() bool) {
 				t.Helper()
+				t0 := time.Now()
+				tl.mark("wait %q starts", what)
+				defer func() { tl.mark("wait %q ends after %dms", what, time.Since(t0).Milliseconds()) }()
 				deadline := time.Now().Add(15 * time.Second)
 				for !cond() {
 					if time.Now().After(deadline) {
@@ -746,6 +776,7 @@ func TestLogoffCutoff_AVerdictAfterARetryClaimedIsNotActedOn(t *testing.T) {
 				defer pendingReapMu.Unlock()
 				return sealUnstuck
 			})
+			tl.mark("unstick seen; %s handed %d time(s)", c.stall, count(c.stall))
 			if count(c.stall) != 1 {
 				t.Fatalf("A was un-stuck outside its %s (handed %v) -- this case reaches nothing", c.stall, ops())
 			}
@@ -755,10 +786,14 @@ func TestLogoffCutoff_AVerdictAfterARetryClaimedIsNotActedOn(t *testing.T) {
 			}
 			logoffStallLimit = time.Hour // B: its own watchdog stays quiet, as in production
 			// Retry B: the user, told they are still signed in, taps Log off again.
-			if got := ropReply(t, func(c net.Conn) { handleLogout(c, dest) }); got != "OK" {
+			got := ropReply(t, func(c net.Conn) { handleLogout(c, dest) })
+			tl.mark("B's LOGOUT replied %q", got)
+			if got != "OK" {
 				t.Fatalf("the retry's LOGOUT replied %q", got)
 			}
-			if !logoffInFlight(uid) {
+			claimed := logoffInFlight(uid)
+			tl.mark("B claimed: %v", claimed)
+			if !claimed {
 				t.Fatal("the retry did not claim")
 			}
 			if c.bAt == "" {
@@ -767,11 +802,13 @@ func TestLogoffCutoff_AVerdictAfterARetryClaimedIsNotActedOn(t *testing.T) {
 				release(c.bAt + "#1")
 			}
 			// Watch B's state until B's own seal is handed over (B's verdict cannot land before its `out` is answered).
+			bStart := time.Now()
 			deadline := time.Now().Add(25 * time.Second)
 			var bad []string
 			note := func(s string) {
 				if len(bad) == 0 || bad[len(bad)-1] != s {
 					bad = append(bad, s)
+					tl.mark("note: %s", s)
 				}
 			}
 			stuckRead := false
@@ -802,6 +839,7 @@ func TestLogoffCutoff_AVerdictAfterARetryClaimedIsNotActedOn(t *testing.T) {
 				}
 				time.Sleep(20 * time.Millisecond)
 			}
+			tl.mark("B loop exits after %dms: %d `out`(s), want %d", time.Since(bStart).Milliseconds(), count("out"), c.aOuts+1)
 			for _, b := range bad {
 				t.Errorf("A's late %s verdict: %s", c.stall, b)
 			}

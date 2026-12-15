@@ -23,6 +23,14 @@ public final class PlanChoiceCases {
         return (Boolean) guard(() -> PlanChoice.shouldAsk(line, NOW));
     }
 
+    private static String span(String t) {
+        Object r = guard(() -> {
+            int[] w = PlanChoice.waitingSpan(t);
+            return w == null ? "null" : w[0] + "-" + w[1];
+        });
+        return String.valueOf(r);
+    }
+
     public static void main(String[] args) {
         eq("live plan", true, ask("OK credit=30 through=" + (EP + 20) + " epochsec=86400 sub=0 plangb=10"));
         eq("missing epochsec, otherwise live", false, ask("OK credit=30 through=" + (EP + 20) + " plangb=10"));
@@ -51,6 +59,15 @@ public final class PlanChoiceCases {
         eq("plain CLAIM ignores keep", "CLAIM\nabc\n", guard(() -> PlanChoice.claimRequest("abc", false, true)));
         eq("CLAIM2 convert", "CLAIM2\nabc\nconvert\n", guard(() -> PlanChoice.claimRequest("abc", true, false)));
         eq("CLAIM2 keep", "CLAIM2\nabc\nkeep\n", guard(() -> PlanChoice.claimRequest("abc", true, true)));
+
+        // NWP-20261214-09: the waiting paragraph's span, from its opening to the next blank line or the end.
+        final String live = "50 GB plan · 76 days left\n\nAnother purchase is waiting to start. A bigger plan starts.\n\nYour plan lives on this phone.";
+        final int ls = live.indexOf("Another"), le = live.indexOf("\n\nYour");
+        eq("waiting, live", ls + "-" + le, span(live));
+        final String none = "Plan expired\n\nA purchase is waiting to start — it starts shortly.";
+        eq("waiting, no term, at the end", none.indexOf("A purchase") + "-" + none.length(), span(none));
+        eq("no waiting paragraph", "null", span("50 GB plan · 76 days left\n\nYour plan lives on this phone."));
+        eq("null text", "null", span(null));
 
         // h51 #5 (2026-11-01, docs/product-decisions.md): the two lines and their grey lines, verbatim.
         eq("CONVERT label", "Put all my time on the bigger plan (recommended)", PlanChoice.CONVERT);

@@ -3,6 +3,8 @@ package main
 // NWP-20261217-16 -- call relay R7, NOWHERE_CALL_RELAY (relay_flag.go). F1..F5 below; test-relay-flag.sh mutates the
 // code these pin and requires each mutant to be convicted here. Each test has its own profile name. The fixtures come
 // from relay_pair_test.go: rpSetup turns the flag on, so a test that wants it off sets it after rpSetup.
+// NWP-20261230-08 adds F6..F9: the owner switch (/data/nowhere/relay-owner) where the ring key
+// NOWHERE_CALL_RELAY_OWNER allows it, and its two owner-mode verbs GET-RELAY-OWNER and SET-RELAY-OWNER.
 
 import (
 	"bufio"
@@ -162,6 +164,256 @@ func TestRelayFlagOffLogs(t *testing.T) {
 	for _, s := range []string{f.name, f.ref, rpICCID1, simTag(rpICCID1), rpEndpoint, "relay.example.test"} {
 		if strings.Contains(out, s) {
 			t.Errorf("F5: an off log line holds %q:\n%s", s, out)
+		}
+	}
+}
+
+// rfOwnerPath points relayOwnerPath at a temp file, absent at first, and returns it. It sets no ring key.
+func rfOwnerPath(t *testing.T) string {
+	t.Helper()
+	old := relayOwnerPath
+	relayOwnerPath = filepath.Join(t.TempDir(), "relay-owner")
+	t.Cleanup(func() { relayOwnerPath = old })
+	return relayOwnerPath
+}
+
+func rfWrite(t *testing.T, p, content string) {
+	t.Helper()
+	if err := os.WriteFile(p, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// rfOwnerRaw drives GET-RELAY-OWNER or SET-RELAY-OWNER's handler over a reader that holds req's argument lines plus one
+// more line, and returns the reply and what the handler left unread.
+func rfOwnerRaw(t *testing.T, req string) (reply, rest string) {
+	t.Helper()
+	lines := strings.SplitN(req, "\n", 2)
+	cli, srv := net.Pipe()
+	got := make(chan string, 1)
+	go func() {
+		b, _ := io.ReadAll(cli)
+		got <- string(b)
+	}()
+	r := bufio.NewReader(strings.NewReader(lines[1] + "rf-next-line\n"))
+	switch lines[0] {
+	case "GET-RELAY-OWNER":
+		handleGetRelayOwner(srv)
+	case "SET-RELAY-OWNER":
+		handleSetRelayOwner(srv, r)
+	default:
+		t.Fatalf("unknown verb %q", lines[0])
+	}
+	srv.Close()
+	select {
+	case reply = <-got:
+	case <-time.After(10 * time.Second):
+		t.Fatal("no reply")
+	}
+	cli.Close()
+	b, _ := io.ReadAll(r)
+	return reply, string(b)
+}
+
+func rfOwner(t *testing.T, req string) string {
+	t.Helper()
+	reply, _ := rfOwnerRaw(t, req)
+	return strings.TrimSpace(reply)
+}
+
+// F6: with NOWHERE_CALL_RELAY off, the owner switch turns the relay on only where the ring allows it and only when its
+// file holds exactly 1; it is read at each call; NOWHERE_CALL_RELAY=1 stays on whatever the switch says.
+func TestRelayFlagOwnerSwitch(t *testing.T) {
+	useTempBindings(t)
+	p := rfOwnerPath(t)
+	t.Setenv("NOWHERE_CALL_RELAY", "0")
+	t.Setenv("NOWHERE_CALL_RELAY_OWNER", "1")
+	rfWrite(t, p, "1\n")
+	if !relayFlagOn() {
+		t.Error("F6: the ring allows the owner switch and its file holds 1, but the relay reads as off")
+	}
+	asGate(t)
+	if err := setBindingOwner(-1, rpICCID1, rpLabel, "open", rpOtherRef, rpPub(t)); err != nil {
+		t.Fatal(err)
+	}
+	if got := driveLogin(t, t.TempDir(), "GET-BINDINGS\n"); !strings.HasPrefix(got, "OK") || strings.Contains(got, "RELAY-FLAG OFF") {
+		t.Errorf("F6: GET-BINDINGS with the owner switch on = %q, want OK without RELAY-FLAG OFF", got)
+	}
+	t.Setenv("NOWHERE_CALL_RELAY_OWNER", "0")
+	if got := driveLogin(t, t.TempDir(), "GET-BINDINGS\n"); !strings.HasSuffix(got, "RELAY-FLAG OFF") {
+		t.Errorf("F6: GET-BINDINGS where the ring does not allow the switch = %q, want it to end RELAY-FLAG OFF", got)
+	}
+	t.Setenv("NOWHERE_CALL_RELAY_OWNER", "1")
+	for _, c := range []string{"", "0", "0\n", "true", " 1x", "11", "yes"} {
+		rfWrite(t, p, c)
+		if relayFlagOn() {
+			t.Errorf("F6: relay-owner file %q reads as on: only the exact value 1 turns it on", c)
+		}
+	}
+	os.Remove(p)
+	if relayFlagOn() {
+		t.Error("F6: an absent relay-owner file reads as on")
+	}
+	rfWrite(t, p, "1\n")
+	for _, v := range []string{"", "0", "true", " 1", "yes"} {
+		t.Setenv("NOWHERE_CALL_RELAY_OWNER", v)
+		if relayFlagOn() {
+			t.Errorf("F6: NOWHERE_CALL_RELAY_OWNER=%q: the owner switch turned the relay on where the ring does not allow it", v)
+		}
+	}
+	os.Unsetenv("NOWHERE_CALL_RELAY_OWNER")
+	if relayFlagOn() {
+		t.Error("F6: NOWHERE_CALL_RELAY_OWNER unset: the owner switch turned the relay on where the ring does not allow it")
+	}
+	// Read at each call, both ways: nothing is cached.
+	t.Setenv("NOWHERE_CALL_RELAY_OWNER", "1")
+	os.Remove(p)
+	first := relayFlagOn()
+	rfWrite(t, p, "1\n")
+	second := relayFlagOn()
+	os.Remove(p)
+	third := relayFlagOn()
+	if first || !second || third {
+		t.Errorf("F6: the owner switch is cached: absent, 1, absent read as %v, %v, %v, want false, true, false", first, second, third)
+	}
+	// The baked flag stays on regardless.
+	t.Setenv("NOWHERE_CALL_RELAY", "1")
+	for _, allow := range []string{"0", "1"} {
+		t.Setenv("NOWHERE_CALL_RELAY_OWNER", allow)
+		for _, c := range []string{"", "0\n"} {
+			rfWrite(t, p, c)
+			if !relayFlagOn() {
+				t.Errorf("F6: NOWHERE_CALL_RELAY=1 reads as off with ring key %q and relay-owner %q", allow, c)
+			}
+		}
+	}
+}
+
+// F7: GET-RELAY-OWNER and SET-RELAY-OWNER as the gate sees them.
+func TestRelayFlagOwnerVerbs(t *testing.T) {
+	f := rpSetup(t, "rf-owner-verbs")
+	t.Setenv("NOWHERE_CALL_RELAY", "0")
+	p := rfOwnerPath(t)
+	// The ring does not allow it: GET answers NA, SET answers ERR-NA and writes and removes nothing.
+	t.Setenv("NOWHERE_CALL_RELAY_OWNER", "0")
+	if got := rfOwner(t, "GET-RELAY-OWNER\n"); got != "NA" {
+		t.Errorf("F7: GET-RELAY-OWNER where the ring does not allow it = %q, want NA", got)
+	}
+	for _, arg := range []string{"1", "0"} {
+		if got := rfOwner(t, "SET-RELAY-OWNER\n"+arg+"\n"); got != "ERR-NA" {
+			t.Errorf("F7: SET-RELAY-OWNER %s where the ring does not allow it = %q, want ERR-NA", arg, got)
+		}
+		if _, err := os.Stat(p); !os.IsNotExist(err) {
+			t.Errorf("F7: SET-RELAY-OWNER %s where the ring does not allow it created the file", arg)
+		}
+	}
+	rfWrite(t, p, "1\n")
+	for _, arg := range []string{"0", "1"} {
+		if got := rfOwner(t, "SET-RELAY-OWNER\n"+arg+"\n"); got != "ERR-NA" {
+			t.Errorf("F7: SET-RELAY-OWNER %s where the ring does not allow it = %q, want ERR-NA", arg, got)
+		}
+		if b, err := os.ReadFile(p); err != nil || string(b) != "1\n" {
+			t.Errorf("F7: SET-RELAY-OWNER %s where the ring does not allow it changed the existing file (%q, %v)", arg, b, err)
+		}
+	}
+	os.Remove(p)
+	// The ring allows it.
+	t.Setenv("NOWHERE_CALL_RELAY_OWNER", "1")
+	if got := rfOwner(t, "GET-RELAY-OWNER\n"); got != "0" {
+		t.Errorf("F7: GET-RELAY-OWNER with no file = %q, want 0", got)
+	}
+	if got := rpCall(t, f, "RELAY-STATUS\n"); got != "OFF\n" {
+		t.Errorf("F7: RELAY-STATUS before SET-RELAY-OWNER 1 = %q, want OFF", got)
+	}
+	reply, rest := rfOwnerRaw(t, "SET-RELAY-OWNER\n1\n")
+	if strings.TrimSpace(reply) != "OK" {
+		t.Errorf("F7: SET-RELAY-OWNER 1 = %q, want OK", reply)
+	}
+	if rest != "rf-next-line\n" {
+		t.Errorf("F7: SET-RELAY-OWNER left %q unread, want only the next line", rest)
+	}
+	if b, err := os.ReadFile(p); err != nil || string(b) != "1\n" {
+		t.Errorf("F7: SET-RELAY-OWNER 1 wrote %q (%v), want 1", b, err)
+	}
+	if fi, err := os.Stat(p); err == nil && fi.Mode().Perm() != 0o600 {
+		t.Errorf("F7: SET-RELAY-OWNER 1 wrote mode %v, want 0600", fi.Mode().Perm())
+	}
+	if got := rfOwner(t, "GET-RELAY-OWNER\n"); got != "1" {
+		t.Errorf("F7: GET-RELAY-OWNER after SET 1 = %q, want 1", got)
+	}
+	if got := rpCall(t, f, "RELAY-STATUS\n"); got == "OFF\n" {
+		t.Error("F7: RELAY-STATUS after SET-RELAY-OWNER 1 is still OFF")
+	}
+	// A bad argument changes nothing.
+	for _, arg := range []string{"", "true", "2", "on"} {
+		if got := rfOwner(t, "SET-RELAY-OWNER\n"+arg+"\n"); got != "ERR" {
+			t.Errorf("F7: SET-RELAY-OWNER %q = %q, want ERR", arg, got)
+		}
+		if b, err := os.ReadFile(p); err != nil || string(b) != "1\n" {
+			t.Errorf("F7: SET-RELAY-OWNER %q changed the file (%q, %v)", arg, b, err)
+		}
+	}
+	reply, rest = rfOwnerRaw(t, "SET-RELAY-OWNER\n0\n")
+	if strings.TrimSpace(reply) != "OK" || rest != "rf-next-line\n" {
+		t.Errorf("F7: SET-RELAY-OWNER 0 = %q leaving %q unread, want OK and only the next line", reply, rest)
+	}
+	if _, err := os.Stat(p); !os.IsNotExist(err) {
+		t.Error("F7: SET-RELAY-OWNER 0 did not remove the file")
+	}
+	if got := rfOwner(t, "GET-RELAY-OWNER\n"); got != "0" {
+		t.Errorf("F7: GET-RELAY-OWNER after SET 0 = %q, want 0", got)
+	}
+	if got := rfOwner(t, "SET-RELAY-OWNER\n0\n"); got != "OK" {
+		t.Errorf("F7: SET-RELAY-OWNER 0 with no file = %q, want OK", got)
+	}
+	// A blocked publish answers ERR: the parent is a regular file, which no uid can create a directory under.
+	blocker := filepath.Join(t.TempDir(), "not-a-dir")
+	rfWrite(t, blocker, "x")
+	relayOwnerPath = filepath.Join(blocker, "relay-owner")
+	if got := rfOwner(t, "SET-RELAY-OWNER\n1\n"); got != "ERR" {
+		t.Errorf("F7: SET-RELAY-OWNER 1 with a blocked publish = %q, want ERR", got)
+	}
+}
+
+// F8: a roamed session's chooser gets DENIED for both verbs, and the file is not written.
+func TestRelayFlagOwnerVerbsRefuseARoamedCaller(t *testing.T) {
+	p := rfOwnerPath(t)
+	t.Setenv("NOWHERE_CALL_RELAY", "0")
+	t.Setenv("NOWHERE_CALL_RELAY_OWNER", "1")
+	asCaller(t, 1010123, 10123)
+	for _, req := range []string{"GET-RELAY-OWNER\n", "SET-RELAY-OWNER\n1\n"} {
+		if got := driveLogin(t, t.TempDir(), req); got != "DENIED" {
+			t.Errorf("F8: a roamed caller's %q answered %q, want DENIED", strings.SplitN(req, "\n", 2)[0], got)
+		}
+	}
+	if _, err := os.Stat(p); !os.IsNotExist(err) {
+		t.Error("F8: a roamed caller's SET-RELAY-OWNER wrote the relay-owner file")
+	}
+}
+
+// F9: each SET logs exactly one fixed line, with no path and no error text.
+func TestRelayFlagOwnerLogs(t *testing.T) {
+	p := rfOwnerPath(t)
+	blockDir := t.TempDir()
+	blocker := filepath.Join(blockDir, "not-a-dir")
+	rfWrite(t, blocker, "x")
+	for _, c := range []struct{ allow, path, arg, want string }{
+		{"1", p, "1", "on"},
+		{"1", p, "0", "off"},
+		{"0", p, "1", "not-allowed"},
+		{"1", filepath.Join(blocker, "relay-owner"), "1", "not-saved"},
+		{"1", p, "true", "not-saved"},
+	} {
+		t.Setenv("NOWHERE_CALL_RELAY_OWNER", c.allow)
+		relayOwnerPath = c.path
+		out := captureStderr(t, func() { rfOwner(t, "SET-RELAY-OWNER\n"+c.arg+"\n") })
+		if want := "[logind] relay-owner: " + c.want + "\n"; out != want {
+			t.Errorf("F9: SET-RELAY-OWNER %s (ring key %s) logged %q, want exactly %q", c.arg, c.allow, out, want)
+		}
+		for _, s := range []string{p, blockDir, "relay-owner/", "not a directory", "/data/nowhere"} {
+			if strings.Contains(out, s) {
+				t.Errorf("F9: the relay-owner log line holds %q: %q", s, out)
+			}
 		}
 	}
 }

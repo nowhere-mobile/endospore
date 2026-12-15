@@ -42,6 +42,10 @@
 # new network writes nothing, and the new prompt still works. (P20) the token is a long end to end and each Gate seeds
 # it at random, in RAM.
 #
+# NWP-20261214-06 (docs/product-decisions.md 2026-12-14): the cases run H1-H7, PrivateDnsDowngrade.moveRetiredHost; and
+# (P21) start calls it before the restore and before the network callback is registered, and SettingsIo writes the host
+# to private_dns_specifier through its own constant. Not proved here: the move on a handset after an OTA.
+#
 # What this does NOT prove: the broken signal on a DoT-blocking network, the dialog on the gate, validation after
 # "Continue", the notification in a real session's shade, the tap opening the dialog there, the broadcast reaching
 # user 0, and both handset runs (at the gate, and joining a DoT-blocking network while signed in). Those stay on the
@@ -186,6 +190,14 @@ if not re.match(r'\{\s*if \(android\.os\.UserHandle\.myUserId\(\) != 0\) return;
 r, g = start.find('PrivateDnsDowngrade.restoreIfMarked(io);'), start.find('registerDefaultNetworkCallback(')
 if r < 0 or g < 0 or r > g:
     bad.append('(P2) start does not call PrivateDnsDowngrade.restoreIfMarked before registerDefaultNetworkCallback')
+# P21 NWP-20261214-06: start moves a retired host before the restore and the callback; the host goes to its own setting
+mv = start.find('PrivateDnsDowngrade.moveRetiredHost(io);')
+if mv < 0 or r < 0 or g < 0 or mv > r or start.count('PrivateDnsDowngrade.moveRetiredHost(io);') != 1:
+    bad.append('(P21) start does not call PrivateDnsDowngrade.moveRetiredHost once, before restoreIfMarked and the callback')
+if ('private static final String SETTING_HOST = "private_dns_specifier";' not in pw
+        or 'Settings.Global.putString(cr, SETTING_HOST, h)' not in pw
+        or 'Settings.Global.getString(cr, SETTING_HOST)' not in pw):
+    bad.append('(P21) SettingsIo does not read and write the host through SETTING_HOST = "private_dns_specifier"')
 # P3 / P4 every network change restores
 if 'PrivateDnsDowngrade.restoreIfMarked(io);' not in body(pw, r'public void onAvailable\(Network n\) \{', 'onAvailable'):
     bad.append('(P3) onAvailable does not call PrivateDnsDowngrade.restoreIfMarked')
@@ -350,7 +362,7 @@ for name, src in (('PrivateDnsWatch', pw), ('PrivateDnsPromptActivity', pa), ('P
     if 'getIntExtra(PrivateDnsPromptActivity.EXTRA_TOKEN' in src or 'getIntExtra(EXTRA_TOKEN' in src:
         bad.append('(P20) %s reads the token as an int' % name)
 for b in bad: print('PIN FAILED: ' + b)
-if not bad: print('ok P1-P20 PrivateDnsWatch, the session dialog, its receiver, the manifest, ChooserActivity and NowhereApp wiring')
+if not bad: print('ok P1-P21 PrivateDnsWatch, the session dialog, its receiver, the manifest, ChooserActivity and NowhereApp wiring')
 sys.exit(1 if bad else 0)
 PY
 }
@@ -492,5 +504,15 @@ mutant "M36 RF-001: the receiver reads the token as an int" pr \
 mutant "M34 the session dialog keeps the token in a file" pa \
   '        token = tokenOf(getIntent());' \
   '        token = tokenOf(getIntent()); getSharedPreferences("privatedns", 0).edit().putLong("t", token).apply();'
+mutant "M37 NWP-20261214-06: any host is moved, an owner's too" dg \
+  '        if (h == null || !HOSTS_RETIRED.contains(h)) return false;' '        if (h == null) return false;'
+mutant "M38 NWP-20261214-06: the move turns strict mode back on" dg \
+  '        return io.setSpecifier(HOST_PRIMARY);' $'        io.setMode(MODE_STRICT);\n        return io.setSpecifier(HOST_PRIMARY);'
+mutant "M39 NWP-20261214-06: start does not move a retired host" pw \
+  $'        PrivateDnsDowngrade.moveRetiredHost(io); // NWP-20261214-06: off a retired host, before anything reads it\n' ''
+mutant "M40 NWP-20261214-06: the primary is Quad9's unblocked twin" dg \
+  'HOST_PRIMARY = "dns.quad9.net";' 'HOST_PRIMARY = "dns10.quad9.net";'
+mutant "M41 NWP-20261214-06: the host written to the mode setting" pw \
+  'Settings.Global.putString(cr, SETTING_HOST, h)' 'Settings.Global.putString(cr, SETTING, h)'
 if [ "$fails" -ne 0 ]; then echo "test-private-dns-downgrade-java: FAIL -- $fails mutant(s) not convicted"; exit 1; fi
 echo "test-private-dns-downgrade-java: all mutants convicted"

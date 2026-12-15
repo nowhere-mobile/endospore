@@ -6,7 +6,10 @@
 #      then each vendor-run F-Droid repository in fdroid-vendor-repos.txt (FDROID_VENDOR_REPOS), verified against
 #      its own pinned cert; a vendor that fails is refused alone, its apps merge with `source: <id>`, main wins a
 #      duplicate (NWP-20261223-10; docs/product-decisions.md 2026-12-01). A missing list fails before any trim.
-#   2. build-icon-pack.py    -> fetch+downscale every icon -> icons.pack (ZIP keyed by pkg, served locally)
+#      It gets OUTDIR/index.json, this job's last index, as --prev BEFORE overwriting it: a change in the merged entries
+#      moves `generated` even when F-Droid main has not published, so phones take it (NWP-20261214-07).
+#   2. build-icon-pack.py    -> fetch+downscale every icon -> icons.pack (ZIP keyed by pkg, served locally); it gets
+#      the same vendor list, and fetches each vendor app's icon only under that vendor's base (NWP-20261214-04)
 #   3. sign-catalog.sh sign  -> ed25519-sign BOTH with the SEPARATE index key -> index.json.sig / icons.pack.sig
 #   4. write fdroid-index.lock -> the sha256 of all four files plus the index key's public half. The Endospore
 #      stage (stage-vendor.sh) refuses a set that does not match the lock written beside it, or whose index-pubkey
@@ -46,10 +49,10 @@ fi
 mkdir -p "$OUT"
 
 echo "=== [1/5] trim F-Droid index + vendor repositories (verifies each pinned repo cert) ==="
-python3 "$HERE/trim-fdroid-index.py" "$OUT/index.json" --abi "$ABI" --vendors "$VENDORS"
+python3 "$HERE/trim-fdroid-index.py" "$OUT/index.json" --abi "$ABI" --vendors "$VENDORS" --prev "$OUT/index.json"
 
 echo "=== [2/5] build icon pack ==="
-python3 "$HERE/build-icon-pack.py" "$OUT/index.json" "$OUT/icons.pack" --workers 24
+python3 "$HERE/build-icon-pack.py" "$OUT/index.json" "$OUT/icons.pack" --workers 24 --vendors "$VENDORS"
 
 echo "=== [3/5] sign both with the index key ==="
 bash "$HERE/sign-catalog.sh" sign "$OUT/index.json" "$KEY" | sed 's/^/  /'
@@ -82,4 +85,4 @@ else
   echo "  The BAKED /system snapshot is produced from these files at build time regardless."
 fi
 
-echo "DONE: $(ls -la "$OUT"/index.json "$OUT"/icons.pack | awk '{s+=$5} END{printf \"%.1f MB signed index+icons\", s/1e6}')"
+echo "DONE: $(ls -la "$OUT"/index.json "$OUT"/icons.pack | awk '{s+=$5} END{printf "%.1f MB signed index+icons", s/1e6}')"

@@ -1,0 +1,8 @@
+version 0.5.65
+previous 0.5.64
+- Wi-Fi works again on phones that showed a DNS warning on every network: DNS lookups now go to Quad9.
+- Apps restored after you sign in keep you signed in, instead of asking you to sign in again.
+- Redeeming a bigger plan starts it at once, and What's using space shows how much earlier versions take.
+- Shortcuts kept in a home-screen folder come back in their folder after you sign in again.
+- Back up now tapped just after sign-in starts by itself when the phone is ready, instead of asking you to try again.
+- Logging off during a call asks first, and the sign-in screen's pull-down follows your finger.

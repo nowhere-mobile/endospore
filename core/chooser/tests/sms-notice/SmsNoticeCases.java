@@ -315,6 +315,15 @@ public final class SmsNoticeCases {
         check("takeover: the user picked another app between attempts -> leave",
                 "leave".equals(Lifted.takeoverStep(Arrays.asList("org.other.sms"), SELF, WA, MSG)), "");
         check("takeover: holders unreadable -> leave", "leave".equals(Lifted.takeoverStep(null, SELF, WA, MSG)), "");
+
+        // ---- gateHandOff: the gate moves the session's SMS role off the chooser before the switch (NWP-20261230-07) ----
+        check("GH_CHOOSER gate hand-off: the chooser holds it -> true", Lifted.gateHandOff(Arrays.asList(SELF), SELF), "");
+        check("GH_EMPTY gate hand-off: nobody holds it -> true", Lifted.gateHandOff(Collections.emptyList(), SELF), "");
+        check("GH_NULL gate hand-off: holders unreadable -> false", !Lifted.gateHandOff(null, SELF), "");
+        check("GH_MESSAGING gate hand-off: Messaging holds it -> false", !Lifted.gateHandOff(Arrays.asList(MSG), SELF), "");
+        check("GH_APP gate hand-off: another app holds it -> false (never take it from an app)",
+                !Lifted.gateHandOff(Arrays.asList("org.other.sms"), SELF), "");
+        check("GH_SETTLE gate hand-off settle is 1000 ms", Lifted.GATE_HANDOFF_SETTLE_MS == 1000L, Lifted.GATE_HANDOFF_SETTLE_MS);
         check("takeover: unlike the sign-in mode, which would assign over that pick",
                 "assign".equals(Lifted.smsRoleStep(Arrays.asList("org.other.sms"), true, SELF, WA)), "");
         // round-6 review F3: a refused sign-in apply is retried by the gate's delayed repair
@@ -387,6 +396,7 @@ public final class SmsNoticeCases {
         messageDrawableChecks(args[0]);
         pinChecks(args[1], args[2]);
         unknownRecordChecks(args[1]);
+        gateHandOffChecks(args[1]);
 
         System.out.println(runs + " checks, " + fails + " failed");
         if (fails > 0) System.exit(1);
@@ -554,6 +564,109 @@ public final class SmsNoticeCases {
                 && rest.substring(eo, ec + 1).contains("write(ctx, MARKER")
                 && rest.substring(ec + 1, rest.length() - 1).trim().isEmpty();
         check(U + "the unreadable-record branch leaves the lock before the marker write (if/else)", ifElse, rest);
+    }
+
+    // NWP-20261230-07: the gate's SMS-role hand-off, read with comments removed and whitespace collapsed (literals kept).
+    // GH_METHOD: handSmsRoleOffChooser asks ensureHolder for a TAKEOVER to Messaging (signIn true, standIn the chooser)
+    // only under gateHandOff, sleeps GATE_HANDOFF_SETTLE_MS only in the "held" branch and only when the chooser held
+    // the role, and catches Throwable. GH_ORDER: roamLogin calls it exactly once, after ensureRoamedHomeRole(uid) and
+    // before the create broadcast, the switch, the cede and every CredentialService start.
+    static void gateHandOffChecks(String srcDir) throws Exception {
+        String raw = new String(java.nio.file.Files.readAllBytes(new java.io.File(srcDir, "ChooserActivity.java").toPath()),
+                java.nio.charset.StandardCharsets.UTF_8);
+        String src = flat(noComments(raw));
+        handOffMethodChecks(src);
+        handOffOrderChecks(src);
+    }
+
+    static void handOffMethodChecks(String src) {
+        final String M = "GH_METHOD handSmsRoleOffChooser: ";
+        final String DECL = "private void handSmsRoleOffChooser(int uid) {";
+        int d = src.indexOf(DECL);
+        boolean once = d >= 0 && src.indexOf(DECL, d + 1) < 0;
+        check(M + "declared once", once, d < 0 ? "missing" : "declared more than once");
+        if (d < 0) return;
+        String body = block(src, src.indexOf('{', d));
+        if (body == null) { check(M + "has a body", false, "unbalanced"); return; }
+        final String EH = "SmsRoleRoam.ensureHolder(uc, uh, SmsRoleRoam.MESSAGING, true, getPackageName(), getMainExecutor(), getPackageName());";
+        final String GUARD = "if (SmsRoleRoam.gateHandOff(holders, getPackageName())) {";
+        int g = body.indexOf(GUARD);
+        String guarded = g < 0 ? null : block(body, g + GUARD.length() - 1);
+        check(M + "one takeover ensureHolder (Messaging, signIn true, standIn the chooser), under gateHandOff",
+                count(body, "ensureHolder(") == 1 && guarded != null && guarded.contains(EH), guarded == null ? body : guarded);
+        final String HELD = "if (\"held\".equals(r)) {";
+        int h = body.indexOf(HELD);
+        String held = h < 0 ? null : block(body, h + HELD.length() - 1);
+        final String SLEEP = "if (SmsRoleRoam.roleHeldBy(holders, getPackageName())) Thread.sleep(SmsRoleRoam.GATE_HANDOFF_SETTLE_MS);";
+        check(M + "the one sleep is GATE_HANDOFF_SETTLE_MS, in the held branch, under roleHeldBy(holders, the chooser)",
+                count(body, "Thread.sleep(") == 1 && held != null && held.contains(SLEEP), held == null ? body : held);
+        check(M + "the held branch grants Messaging's restricted read",
+                held != null && held.contains("grantMessagingRestrictedRead(uc);"), held == null ? body : held);
+        check(M + "one try, closed by catch (Throwable", body.startsWith("{ try {") && count(body, "catch (Throwable t)") == 1
+                && body.matches("(?s).*\\} catch \\(Throwable t\\) \\{[^{}]*\\} \\}$"), body);
+        check(M + "one Log.i", count(body, "Log.i(") == 1, body);
+    }
+
+    static void handOffOrderChecks(String src) {
+        final String O = "GH_ORDER roamLogin: ";
+        final String RL = "private void roamLogin(final String name, final String pw, final boolean isCreate, final String keyMode) {";
+        int r = src.indexOf(RL);
+        String rl = r < 0 ? null : block(src, r + RL.length() - 1);
+        if (rl == null) { check(O + "found roamLogin and its body", false, "missing"); return; }
+        final String CALL = "handSmsRoleOffChooser(uid);";
+        int c = rl.indexOf(CALL);
+        check(O + "exactly one call, and none outside roamLogin",
+                count(rl, CALL) == 1 && count(src, "handSmsRoleOffChooser(") == 2, "in roamLogin " + count(rl, CALL)
+                + ", in the file " + count(src, "handSmsRoleOffChooser("));
+        int home = rl.indexOf("ensureRoamedHomeRole(uid);"), play = rl.indexOf("sendPlayAtCreate("),
+            sw = rl.indexOf("switchToUser("), cede = rl.indexOf("cedeSmsToMessagingInRoamedUser(fuid);"),
+            cs = rl.indexOf("CredentialService.class");
+        check(O + "the call follows ensureRoamedHomeRole(uid); directly",
+                home >= 0 && c >= 0 && rl.substring(home, c).equals("ensureRoamedHomeRole(uid); "), "home " + home + ", call " + c);
+        check(O + "the call precedes sendPlayAtCreate(, switchToUser(, the cede and every CredentialService start",
+                c >= 0 && c < play && c < sw && c < cede && c < cs, "call " + c + ", play " + play + ", switch " + sw
+                + ", cede " + cede + ", first CredentialService " + cs);
+    }
+
+    // s with every comment removed (string and char literals kept as they are).
+    static String noComments(String s) {
+        StringBuilder b = new StringBuilder();
+        int i = 0, n = s.length();
+        while (i < n) {
+            char c = s.charAt(i);
+            if (c == '/' && i + 1 < n && s.charAt(i + 1) == '/') {
+                while (i < n && s.charAt(i) != '\n') i++;
+            } else if (c == '/' && i + 1 < n && s.charAt(i + 1) == '*') {
+                int e = s.indexOf("*/", i + 2);
+                i = e < 0 ? n : e + 2;
+                b.append(' ');
+            } else if (c == '"' || c == '\'') {
+                int j = i + 1;
+                while (j < n && s.charAt(j) != c && s.charAt(j) != '\n') j += s.charAt(j) == '\\' ? 2 : 1;
+                j = Math.min(j + 1, n);
+                b.append(s, i, j);
+                i = j;
+            } else {
+                b.append(c);
+                i++;
+            }
+        }
+        return b.toString();
+    }
+
+    // s with every run of whitespace made one space.
+    static String flat(String s) { return s.replaceAll("\\s+", " "); }
+
+    // The braced block opening at open (braces in literals skipped), or null.
+    static String block(String s, int open) {
+        int e = close(blank(s), open);
+        return e < 0 ? null : s.substring(open, e + 1);
+    }
+
+    static int count(String s, String sub) {
+        int n = 0;
+        for (int i = s.indexOf(sub); i >= 0; i = s.indexOf(sub, i + 1)) n++;
+        return n;
     }
 
     // src with every comment and the contents of every string and char literal replaced by spaces (newlines and quotes

@@ -350,6 +350,29 @@ final class StoreInstaller {
         }
     }
 
+    /** NWP-20261229-01: reorderKeepLines' twin for a drag or a Move inside one Your apps group. The lines of the packages
+     *  `order` names keep the slots they hold and are refilled in `order`; every other line stays where it is
+     *  (KeepOrder.reorderWithin), so a drag in one group never moves another group's lines, and the Auto lines' order is
+     *  still the order the automatic install works through. Re-read under the lock, written only on a change. True when
+     *  the file is in that order (or absent: nothing to order); false when the read or the write failed.
+     *  RF-001: `mode` is the group's stored mode word. A named package stored with another mode NOW, under the lock (a
+     *  keep-mode change landed while this write waited in its queue), is left where it is, never moved as this group's. */
+    static boolean reorderKeepLinesWithin(Context ctx, java.util.List<String> order, String mode) {
+        synchronized (APPKEEP_LOCK) {
+            try {
+                File f = new File(ctx.getFilesDir(), "nowhere-appkeep");
+                if (!f.exists()) return true;
+                String was = KeepOrder.readText(f);
+                String now = KeepOrder.reorderWithin(was, order, mode);
+                if (!now.equals(was)) writeAtomic(f, now);
+                return true;
+            } catch (Throwable t) {
+                Log.w("NowhereChooser", "reorderKeepLinesWithin", t);
+                return false;
+            }
+        }
+    }
+
     /** NWP-20261012-06: "Download first" is retired (DECIDED 2026-10-12). The apps it marked move to the top of the
      *  keep order once, in the order they were marked, and then nowhere-appfirst is deleted. Idempotent: absent file,
      *  nothing to do; a crash between the reorder and the delete re-runs the same reorder, which changes nothing. The

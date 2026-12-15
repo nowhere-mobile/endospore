@@ -40,7 +40,11 @@ package main
 // n per-record edits of one kind that this phone lost (recVerdictT.Discard's length), kind contact or event, n 1-99999
 // decimal. A '#' never starts a package name, so an older chooser drops that line and shows the rest. The entry rides
 // discardNoticeEntry.U like any unit: the record, the merge and the wire are unchanged. It names a kind and a count,
-// never a record. discardNoticeRecordEntry builds one; nothing calls it yet (the per-record wiring will).
+// never a record. discardNoticeRecordEntry builds one; its caller is the records' save (NWP-20261230-03, §9.5 "Record
+// kinds, wired"): rec-save contact and event write their count to a pending file beside the discard list
+// (recDiscardPendingFile), and the `#rec` push that publishes that save moves it into the list once its head landed
+// and before recordAfterPush reads the list (discardNoticeMoveRecPending), so the same push seals it and
+// GET-DISCARD-NOW tells it. A refused or unlanded push leaves it; the next save's rec-save replaces it.
 //
 // NOT HERE: the chooser's notification and sign-in notice (words by mockup), and the swap of the live copy.
 //
@@ -143,8 +147,8 @@ func convergePkgBy(p *convergePlan, profile, pass string, sum map[string]string,
 	for u, d := range sum {
 		carry := false
 		switch {
-		case p.apply && p.why == "" && p.remote[u]:
-			carry = true // taken remote: the stored head's author
+		case p.apply && p.why == "" && (p.remote[u] || p.othc[u]):
+			carry = true // taken remote, or carried as another phone's own (NWP-20261230-21): the stored head's author
 		case hasB:
 			bd, inB := bsum[u]
 			carry = inB && bd == d // unchanged from the base
@@ -296,7 +300,10 @@ func (dn *discardNoticePending) recordAfterPush(refused bool) {
 	if dn == nil || !dn.landed || refused {
 		return
 	}
-	bare, _ := convergeSplit(dn.profile)
+	bare, scope := convergeSplit(dn.profile)
+	if scope == "#rec" {
+		discardNoticeMoveRecPending(bare, dn.pass)
+	}
 	b, err := os.ReadFile(discardListFile(bare, dn.pass))
 	if err != nil || int64(len(b)) <= dn.from {
 		return
@@ -309,6 +316,34 @@ func (dn *discardNoticePending) recordAfterPush(refused bool) {
 	// owner may name the verdict globals, TestBracketVerdictGlobalsAreReadOnlyInsideABracket).
 	if err := recovered(func() { writeDiscardNotice(dn.base, dn.profile, dn.pass, add) }); err != nil {
 		fmt.Println("push: discard notice not written (could not store)")
+	}
+}
+
+// discardNoticeMoveRecPending appends each record kind's pending file (rec-save's, recDiscardPendingFile) to the
+// session's discard list and removes it, contact then event. A file is removed only when its bytes were appended;
+// a failure leaves it and prints one fixed line.
+func discardNoticeMoveRecPending(bare, pass string) {
+	lf := discardListFile(bare, pass)
+	if lf == "" {
+		return
+	}
+	for _, kind := range []string{"contact", "event"} {
+		pf := recDiscardPendingFile(bare, pass, kind)
+		b, err := os.ReadFile(pf)
+		if err != nil || len(b) == 0 {
+			continue
+		}
+		fh, err := os.OpenFile(lf, os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0o600)
+		if err != nil {
+			fmt.Println("push: discard notice not listed (could not write)")
+			continue
+		}
+		_, werr := fh.Write(b)
+		if cerr := fh.Close(); werr != nil || cerr != nil {
+			fmt.Println("push: discard notice not listed (could not write)")
+			continue
+		}
+		os.Remove(pf)
 	}
 }
 

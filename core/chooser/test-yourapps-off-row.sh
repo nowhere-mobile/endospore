@@ -138,7 +138,8 @@ echo "== \"Your apps\" lists an app switched Off this session (the bug) =="
 if [ "$OFFLOOP" = no ]; then
   no "showYourApps has no Off-record row source (no offFlags / for (String p : offNow) pass) -- an archived app switched Off vanishes at the next visit"
 else
-  SNAP='synchronized(StoreInstaller.APPKEEP_LOCK){keptNow=readAppKeep();offNow=explicitlyTurnedOff();}'
+  # NWP-20261229-01: the keep-set is read once, as the modes in KEEP ORDER, and keptNow is their keys.
+  SNAP='synchronized(StoreInstaller.APPKEEP_LOCK){rowModes.putAll(readAppModes());keptNow=newjava.util.LinkedHashSet<>(rowModes.keySet());offNow=explicitlyTurnedOff();}'
   if before "$T/sya" 'newThread(()->{' "$SNAP" &&
      before "$T/sya" "$SNAP" 'for(Stringp:keptNow){' &&
      before "$T/sya" 'for(Stringp:keptNow){' 'for(Stringp:offNow){' &&
@@ -147,7 +148,7 @@ else
   else
     no "the Off pass is out of order: it must follow the keep-set pass on the background thread and precede runOnUiThread"
   fi
-  if [ "$(count "$T/sya" "$SNAP")" = 1 ] && [ "$(count "$T/sya" 'readAppKeep()')" = 1 ] &&
+  if [ "$(count "$T/sya" "$SNAP")" = 1 ] && [ "$(count "$T/sya" 'readAppKeep()')" = 0 ] &&
      [ "$(count "$T/sya" 'explicitlyTurnedOff()')" = 1 ]; then
     ok "the keep-set and the Off record are read together, in ONE hold of APPKEEP_LOCK, and nowhere else in the list build"
   else
@@ -344,7 +345,7 @@ io.open(out,'w',encoding='utf-8',newline='').write(s)
   mutate "the Off pass's flags collapse to 0 (& for |), so no archived placeholder resolves" \
     "r('final long offFlags = android.content.pm.PackageManager.MATCH_ARCHIVED_PACKAGES\n                        | android.content.pm.PackageManager.MATCH_UNINSTALLED_PACKAGES;','final long offFlags = android.content.pm.PackageManager.MATCH_ARCHIVED_PACKAGES\n                        & android.content.pm.PackageManager.MATCH_UNINSTALLED_PACKAGES;')"
   mutate "the Off record read outside the lock, apart from the keep-set (an edit can land between the reads)" \
-    "r('                    keptNow = readAppKeep();\n                    offNow = explicitlyTurnedOff();\n                }','                    keptNow = readAppKeep();\n                }\n                offNow = explicitlyTurnedOff();')"
+    "r('                    keptNow = new java.util.LinkedHashSet<>(rowModes.keySet());\n                    offNow = explicitlyTurnedOff();\n                }','                    keptNow = new java.util.LinkedHashSet<>(rowModes.keySet());\n                }\n                offNow = explicitlyTurnedOff();')"
   mutate "the keep-set pass re-reads the keep-set instead of the locked snapshot" \
     "r('                for (String p : keptNow) {','                for (String p : readAppKeep()) {')"
   mutate "the Off pass lists a system package this user never got (the FLAG_SYSTEM skip removed)" \

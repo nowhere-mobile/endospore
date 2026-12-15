@@ -27,6 +27,11 @@ final class OwnerGroups {
         "store", "backup", "passphrase", "system", "report", "leave",
     };
 
+    /** The destinations added since the regroup. NWP-20261230-12: relay, This phone's owner call-relay switch, a row
+     *  ChooserActivity shows only when the daemon answers GET-RELAY-OWNER with "0" or "1" (a beta ring; prod answers
+     *  "NA"), so the This phone tile's line does not name it. */
+    static final String[] ADDED = {"relay"};
+
     static final String HOME_TITLE = "Owner settings";
     static final String HOME_SUB = "Only you, with the device passphrase";
 
@@ -62,7 +67,7 @@ final class OwnerGroups {
             case LINES: return new String[] {"sim", "inbox", "compose", "notices", "mobiledata"};
             case GATE: return new String[] {"appearance", "clock"};
             case DATA: return new String[] {"store", "backup"};
-            case PHONE: return new String[] {"passphrase", "system", "report"};
+            case PHONE: return new String[] {"passphrase", "system", "report", "relay"};
             default: return new String[0];
         }
     }

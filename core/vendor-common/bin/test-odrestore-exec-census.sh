@@ -169,13 +169,14 @@ suite() {  # suite <roamd.sh> <sh> [quiet] -> 0 all ok, 1 a case failed, 2 the h
         ACCT_AUTH_PKG com.example.authenticator STATE "$1/state" C "$1/sim/calls" CENSUS "$1/sim/census" \
         SIM "$1/sim" KS_MAP "$1/ks/map" KS_IMPORT "$1/ks/import" KS_IN "$1/ks/in" PATH "$BIN:$PATH"
       printf '%s\n' 'export CENSUS SIM PATH' "$EXP" 'USERDIR="$ROOT/data/user/$uid"' "$ODH" "$PKGOK"
-      for t in a11y_apply autofill_apply pkg_live_pids reown_restored od_relabel cutoff_prog reown_ext_appdata \
-               wait_acct_authenticator acct_reload sync_apply keystore_unit od_walk; do
+      for t in a11y_apply autofill_apply compstate_apply pkg_live_pids reown_restored od_relabel cutoff_prog reown_ext_appdata \
+               wait_acct_authenticator acct_reload sync_apply keystore_unit od_walk ks_carry_copy ks_restage; do   # ks_*: NWP-20261215-05
         printf '%s() { echo "%s $*" >> "$C"; }\n' "$t" "$t"
       done
       printf '%s\n' 'vpn_preconsent_off() { :; }'
       printf '%s\n' 'shortcut_late() { :; }   # NWP-20261217-10'
       printf '%s\n' 'od_hold_land_first() { return 0; }   # NWP-20261218-02'
+      printf '%s\n' "od_gap_note() { echo 'live=no keys=none'; }   # NWP-20261230-11"
       printf '%s\n' 'od_watched() { shift; "$@" 2>&1; }'
       printf '%s\n' 'od_label_watched() { reown_restored "$2"; od_relabel "$1" "$2"; }'
       printf '%s\n' 'od_extdata_watched() { ( STATE=; od_extdata_watched_real "$@" ); }   # NWP-20261208-13' "$EXW"

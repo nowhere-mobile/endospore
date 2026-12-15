@@ -552,10 +552,12 @@ func ownerKeyIOErr(err error) string {
 // takes sessionMu or reads a byte of the request, so a refusal never waits behind a login and never depends on the
 // request.
 
-// ownerModeCmd reports whether a verb is an owner-mode verb.
+// ownerModeCmd reports whether a verb is an owner-mode verb. Since NWP-20261230-08 that includes the call-relay owner
+// switch, GET-RELAY-OWNER and SET-RELAY-OWNER (relay_flag.go).
 func ownerModeCmd(name string) bool {
 	switch name {
 	case "GET-TELPUB", "SET-BINDING", "GET-BINDINGS", "DELETE-BINDING", "GET-NOTICE-NUMBER", "SET-NOTICE-NUMBER",
+		"GET-RELAY-OWNER", "SET-RELAY-OWNER",
 		"REPAIR-BINDINGS", "SET-SIM-MINE", "SET-SIM-RELAY":
 		return true
 	}

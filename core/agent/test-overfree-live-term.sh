@@ -36,11 +36,11 @@ open('billing.go','w').write(t)"; then
   else echo "  SURVIVED  $lbl -- $test did not fail"; FAILS=$((FAILS+1)); fi
 }
 BYPASS='atRisk := overFree && w.PaidThrough <= nowEp'
-HOLD='if w.ActivateAfter > nowEp && !atRisk {'
+HOLD='if w.ActivateAfter > nowEp && !atRisk && !w.isUpgrade(gbWant, nowEp) {'
 mutate "V1 term check dropped" "$BYPASS" 'atRisk := overFree' TestOverFreeLiveTerm_ALiveTermWaitsOutTheHold
 mutate "V2 a term ending now counts as live" "$BYPASS" 'atRisk := overFree && w.PaidThrough < nowEp' TestOverFreeLiveTerm_TermEndingNowCountsAsNone
 mutate "V3 bypass removed" "$BYPASS" 'atRisk := false' TestOverFreeLiveTerm_NoTermStartsAtOnce
-mutate "V4 a live term blocks after the hold" "$HOLD" 'if (w.ActivateAfter > nowEp || w.PaidThrough > nowEp) && !atRisk {' TestOverFreeLiveTerm_ALiveTermStartsOnceTheHoldEnds
+mutate "V4 a live term blocks after the hold" "$HOLD" 'if (w.ActivateAfter > nowEp || w.PaidThrough > nowEp) && !atRisk && !w.isUpgrade(gbWant, nowEp) {' TestOverFreeLiveTerm_ALiveTermStartsOnceTheHoldEnds
 mutate "V5 hold ignored under the free tier" "$BYPASS" 'atRisk := true' TestOverFreeLiveTerm_UnderFreeHoldsEitherWay
 cp "$W/billing.go.orig" billing.go
 [ "$FAILS" -eq 0 ] || { echo "== $FAILS mutant(s) not convicted"; exit 1; }

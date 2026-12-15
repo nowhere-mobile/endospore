@@ -77,7 +77,9 @@ public final class DiscardNowReceiver extends BroadcastReceiver {
         if (!writeText(f, p.serialize())) android.util.Log.w("NowhereChooser", "discard now: progress not stored");
     }
 
-    /** The notification for entries es, in this session user's shade. False when it was not posted. */
+    /** The notification for entries es, in this session user's shade: the card's sentence per entry
+     *  ({@link DiscardNoticeCopy#notificationText}), the first line collapsed and all of them expanded. False when it
+     *  was not posted. */
     static boolean post(Context c, List<DiscardNoticeCopy.Entry> es) {
         try {
             android.app.NotificationManager nm = c.getSystemService(android.app.NotificationManager.class);
@@ -85,15 +87,22 @@ public final class DiscardNowReceiver extends BroadcastReceiver {
             android.app.NotificationChannel ch = new android.app.NotificationChannel(
                     CHANNEL, DiscardNoticeCopy.CHANNEL_NAME, android.app.NotificationManager.IMPORTANCE_DEFAULT);
             nm.createNotificationChannel(ch);
-            List<String> units = DiscardNoticeCopy.units(es);
-            String label = units.size() == 1 ? appLabel(c, units.get(0)) : null;
-            String text = DiscardNoticeCopy.notificationText(es, label);
+            // One label per distinct package unit; a record unit (#contact:<n>, #event:<n>) is no package and gets none.
+            java.util.Map<String, String> labels = new java.util.HashMap<>();
+            for (String u : DiscardNoticeCopy.units(es)) {
+                if (DiscardNoticeCopy.recordKind(u) == null) labels.put(u, appLabel(c, u));
+            }
+            // The card's time format, in the session's zone (this receiver runs in the session user).
+            final java.util.TimeZone zone = java.util.TimeZone.getDefault();
+            String text = DiscardNoticeCopy.notificationText(es, labels, m -> DiscardNoticeCopy.when(m, zone));
+            int nl = text.indexOf('\n');
+            String first = nl < 0 ? text : text.substring(0, nl);
             Intent open = new Intent().setClassName(c, "com.nowhere.chooser.ProfileActivity")
                     .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
             android.app.Notification n = new android.app.Notification.Builder(c, CHANNEL)
                     .setSmallIcon(R.drawable.ic_backup_warn)
                     .setContentTitle(DiscardNoticeCopy.TITLE)
-                    .setContentText(text)
+                    .setContentText(first)
                     .setStyle(new android.app.Notification.BigTextStyle().bigText(text))
                     .setContentIntent(PendingIntent.getActivity(c, NOTIF_ID, open,
                             PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE))

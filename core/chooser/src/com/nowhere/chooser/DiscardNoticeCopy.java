@@ -3,8 +3,10 @@ package com.nowhere.chooser;
 import java.util.ArrayList;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.TreeSet;
+import java.util.function.LongFunction;
 
 /**
  * NWP-20261220-04 (slice 2's chooser half 1, docs/multi-device-convergence.md §9.5): the discard notice's parser, its
@@ -24,6 +26,12 @@ import java.util.TreeSet;
  * {@link #OTHER_DEVICE}. A reply without its END line is incomplete and reads as no entries. One bad line is dropped;
  * the others stay.
  *
+ * THE NOTIFICATION (NWP-20261230-22, backlog row "The "Changes not kept" notification names no apps and no phone,
+ * though the sign-in card does"): one sentence per entry, in reply order, each on its own line, built by the card's own
+ * sentence code ({@link #appKept}, {@link #recordKept}). GET-DISCARD-NOW is this device's own discard list, so the
+ * device that lost the changes is {@link #THIS_DEVICE}, never device(lost). At most {@link #NOTIFICATION_LINES}
+ * entries, then {@link #MORE}.
+ *
  * RECORD KINDS (NWP-20261227-04, §9.5 "Record kinds in the notice"): a unit is a package name, or "#contact:<n>" or
  * "#event:<n>" for n per-record edits of that kind that were not kept (n 1-99999, no sign, no leading zero). Its words
  * name the kind and the count, never a record and never an app label. A '#' never starts a package name, so a chooser
@@ -41,13 +49,18 @@ final class DiscardNoticeCopy {
     static final String OK_BUTTON = "OK";
     /** A won or lost label that is "": the 2026-09-12 rule's own words. */
     static final String OTHER_DEVICE = "your other device";
-    /** Several different winners in one notification. */
-    static final String OTHER_DEVICES = "your other devices";
+    /** The notification's losing device: GET-DISCARD-NOW answers this device's own discards. */
+    static final String THIS_DEVICE = "this device";
+    /** The notification's last line when it holds more entries than {@link #NOTIFICATION_LINES}. */
+    static final String MORE = "and %d more.";
     /** An app whose label this user cannot read. */
     static final String AN_APP = "An app";
     /** One edit of each record kind, and its plural with "s". */
     static final String CONTACT_EDIT = "contact edit";
     static final String EVENT_EDIT = "calendar event edit";
+
+    /** The most entries the notification says one by one. */
+    static final int NOTIFICATION_LINES = 8;
 
     static final String END = "END";
     /** The longest unit and label this class accepts; the agent's are far shorter. */
@@ -196,15 +209,6 @@ final class DiscardNoticeCopy {
         return (label == null || label.trim().isEmpty()) ? AN_APP : label;
     }
 
-    /** The winner the notification names: the one label all entries share, "your other device" when they all
-     *  share "", and "your other devices" when they name more than one. */
-    static String winner(List<Entry> es) {
-        Set<String> w = new LinkedHashSet<>();
-        for (Entry e : es) w.add(e.won == null ? "" : e.won);
-        if (w.size() > 1) return OTHER_DEVICES;
-        return device(w.isEmpty() ? "" : w.iterator().next());
-    }
-
     /** The distinct units of es, in order. */
     static List<String> units(List<Entry> es) {
         Set<String> u = new LinkedHashSet<>();
@@ -212,23 +216,37 @@ final class DiscardNoticeCopy {
         return new ArrayList<>(u);
     }
 
-    /** The notification's text for the entries es of one read. appLabel is the one app's label (used when es names
-     *  one unit that is a package). One record unit says its count and kind; several units with a record unit among
-     *  them say "items", and a record unit counts as one item. The notification tells this session's own discards,
-     *  so only it says "made on this device". */
-    static String notificationText(List<Entry> es, String appLabel) {
-        String d = winner(es);
-        List<String> us = units(es);
-        int n = us.size();
-        boolean records = false;
-        for (String u : us) records |= recordKind(u) != null;
-        if (n == 1 && records) {
-            String u = us.get(0);
-            return recordEdits(u) + " made on this device" + recordWas(u) + " not kept. The copy from " + d + " is kept.";
+    /** A minute as the words show it: DateFormat MEDIUM date, SHORT time, in zone (DiscardNoticeActivity.when's
+     *  format; the receiver passes the session's default zone). */
+    static String when(long minute, java.util.TimeZone zone) {
+        java.text.DateFormat df = java.text.DateFormat.getDateTimeInstance(
+                java.text.DateFormat.MEDIUM, java.text.DateFormat.SHORT);
+        df.setTimeZone(zone);
+        return df.format(new java.util.Date(minuteMs(minute)));
+    }
+
+    /** The notification's text for the entries es of one read: one {@link #notificationLine} per entry, in order, one
+     *  per line; past {@link #NOTIFICATION_LINES} entries, "and <k> more.". labels holds the app label of a package
+     *  unit (absent or null: "An app"); time formats an entry's minute. */
+    static String notificationText(List<Entry> es, Map<String, String> labels, LongFunction<String> time) {
+        StringBuilder b = new StringBuilder();
+        int shown = Math.min(es.size(), NOTIFICATION_LINES);
+        for (int i = 0; i < shown; i++) {
+            Entry e = es.get(i);
+            if (i > 0) b.append('\n');
+            b.append(notificationLine(e.unit, labels == null ? null : labels.get(e.unit), e.won, time.apply(e.minute)));
         }
-        String who = n == 1 ? app(appLabel) + " was" : n + (records ? " items were" : " apps were");
-        return who + " also changed on " + d + ", so the changes made on this device were discarded. The copy from "
-                + d + " is kept.";
+        if (es.size() > shown) b.append('\n').append(String.format(java.util.Locale.ROOT, MORE, es.size() - shown));
+        return b.toString();
+    }
+
+    /** The notification's sentence for one entry of this device's own discards: the card's sentence with
+     *  {@link #THIS_DEVICE} as the device that lost the changes. A record unit never takes appLabel. */
+    static String notificationLine(String unit, String appLabel, String won, String time) {
+        if (recordKind(unit) == null) {
+            return appKept(appLabel, won, THIS_DEVICE, time);
+        }
+        return recordKept(unit, won, THIS_DEVICE, time);
     }
 
     /** The sign-in card's sentence for one entry of the stored notice. A record unit says its count and kind and the
@@ -241,8 +259,7 @@ final class DiscardNoticeCopy {
             return recordEdits(unit) + recordWas(unit) + " changed on two of your devices at once. One copy was kept and"
                     + " the other's changes were discarded (" + time + ").";
         }
-        return recordEdits(unit) + " made on " + device(lost) + recordWas(unit) + " not kept. The copy from "
-                + device(won) + " is kept (" + time + ").";
+        return recordKept(unit, won, device(lost), time);
     }
 
     /** The sign-in card's sentence for one app entry. time is the formatted minute. */
@@ -252,8 +269,19 @@ final class DiscardNoticeCopy {
             return app(appLabel) + " was changed on two of your devices at once. One copy was kept and the other's"
                     + " changes were discarded (" + time + ").";
         }
+        return appKept(appLabel, won, device(lost), time);
+    }
+
+    /** The app sentence the card and the notification share. lostWords is the losing device as the words say it. */
+    private static String appKept(String appLabel, String won, String lostWords, String time) {
         return app(appLabel) + " was changed on two devices at once. The copy from " + device(won)
-                + " was kept and the changes made on " + device(lost) + " were discarded (" + time + ").";
+                + " was kept and the changes made on " + lostWords + " were discarded (" + time + ").";
+    }
+
+    /** The record sentence the card and the notification share. lostWords is the losing device as the words say it. */
+    private static String recordKept(String unit, String won, String lostWords, String time) {
+        return recordEdits(unit) + " made on " + lostWords + recordWas(unit) + " not kept. The copy from "
+                + device(won) + " is kept (" + time + ").";
     }
 
     // ---- The immediate notification's progress, kept in the session user's no-backup dir.

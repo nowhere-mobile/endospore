@@ -68,10 +68,14 @@ final class ReplyCopy {
     }
 
     /** The words for a BACKUP reply that starts with BUSY: the daemon appends the reason it refused ("BUSY login"), a bare
-     *  "BUSY" is the dispatcher's lock refusal. Every line says only what the code did -- it did NOT start a save. */
+     *  "BUSY" is the dispatcher's lock refusal. Every line says only what the code did -- it did NOT start a save.
+     *  "BUSY session-lock-queued" (NWP-20261230-25) is the dispatcher's lock with the save queued behind it: the save
+     *  starts by itself, so it has no "Try again". */
     static String backupBusy(String reply) {
         String first = reply == null ? "" : reply.split("\n", 2)[0].trim();
         String why = first.startsWith("BUSY ") ? first.substring(5).trim() : "";
+        if (why.equals("session-lock-queued"))
+            return "Your save will start by itself as soon as the phone finishes what it's doing now.";
         if (why.equals("seal-in-flight") || why.startsWith("seal-run:"))
             return "A save is already running, and this tap joined it.";
         if (why.equals("login"))

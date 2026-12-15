@@ -480,7 +480,9 @@ func cvConvergeState(ps []*cvPhone) []string {
 // both save every scope. It returns the store, B's save log and the converge state files.
 func cvDivergedRun(t *testing.T, name, mode string, seed *cvStore) (*cvStore, string, []string, *cvPhone) {
 	t.Helper()
-	ps, st := cvWorldFrom(t, name, mode, 2, seed, "com.a.x", "com.b.y")
+	// NWP-20261230-21: com.example.headless is own on every phone (cvOwnDefault), so a measure seal that wrote pown
+	// would publish different bytes.
+	ps, st := cvWorldFrom(t, name, mode, 2, seed, "com.a.x", "com.b.y", "com.example.headless")
 	a, b := ps[0], ps[1]
 	a.change("com.a.x", "A1", cvAllScopes...)
 	a.save("r1")
@@ -1168,7 +1170,7 @@ func TestConvergeUnknownUnits(t *testing.T) {
 	a, b := ps[0], ps[1]
 	a.change("com.a.x", "A", cvAllScopes...)
 	a.change(unk, "A", cvAllScopes...)
-	if ln := cvLine(a.save("k1"), "vault"); !strings.Contains(ln, " unknown=1 own=0 doubt=0 ") {
+	if ln := cvLine(a.save("k1"), "vault"); !strings.Contains(ln, " unknown=1 own=0 other=0 woke=0 doubt=0 ") {
 		t.Fatalf("A's vault line over a partial base and head: %q", ln)
 	}
 	b.change("com.b.y", "B", cvAllScopes...)
@@ -1181,14 +1183,14 @@ func TestConvergeUnknownUnits(t *testing.T) {
 	}
 	for _, w := range []string{"vault", "de"} {
 		ln := cvLine(l, w)
-		for _, want := range []string{" remote=1 ", " discard=0 ", " deleted=0 ", " pinned=0 unknown=1 own=0 doubt=0 "} {
+		for _, want := range []string{" remote=1 ", " discard=0 ", " deleted=0 ", " pinned=0 unknown=1 own=0 other=0 woke=0 doubt=0 "} {
 			if !strings.Contains(ln, want) {
 				t.Errorf("B's %s line lacks %q: %q", w, want, ln)
 			}
 		}
 	}
 	// keys knows the unit, but the round lists it unknown, so keys gives it no verdict either (one verdict per unit).
-	if ln := cvLine(l, "keys"); !strings.Contains(ln, " remote=1 ") || !strings.Contains(ln, " unknown=1 own=0 doubt=0 ") {
+	if ln := cvLine(l, "keys"); !strings.Contains(ln, " remote=1 ") || !strings.Contains(ln, " unknown=1 own=0 other=0 woke=0 doubt=0 ") {
 		t.Errorf("B's keys line: %q", ln)
 	}
 	if d := cvDiscards(b); strings.Contains(d, unk) {
@@ -1222,7 +1224,7 @@ func TestConvergeUnknownGone(t *testing.T) {
 		cvWant(t, b, sc, unk, "seed "+unk+" "+sc)
 		cvWant(t, b, sc, "com.a.x", "B "+sc)
 	}
-	if ln := cvLine(l, "vault"); !strings.Contains(ln, " deleted=0 ") || !strings.Contains(ln, " unknown=1 own=0 doubt=0 ") {
+	if ln := cvLine(l, "vault"); !strings.Contains(ln, " deleted=0 ") || !strings.Contains(ln, " unknown=1 own=0 other=0 woke=0 doubt=0 ") {
 		t.Fatalf("B's vault line: %q", ln)
 	}
 }
@@ -1247,7 +1249,7 @@ func TestConvergeUnknownDiscard(t *testing.T) {
 	if !strings.Contains(l, "0 without a digest, 1 unknown (NWP-20261209-02)") {
 		t.Fatalf("fixture: B's seal is not partial:\n%s", l)
 	}
-	if ln := cvLine(l, "vault"); !strings.Contains(ln, " discard=1 ") || !strings.Contains(ln, " unknown=1 own=0 doubt=0 ") {
+	if ln := cvLine(l, "vault"); !strings.Contains(ln, " discard=1 ") || !strings.Contains(ln, " unknown=1 own=0 other=0 woke=0 doubt=0 ") {
 		t.Fatalf("B's vault line: %q", ln)
 	}
 	if d := cvDiscards(b); !strings.Contains(d, "com.a.x\tvault\t") {
@@ -1516,26 +1518,29 @@ func TestConvergeOwnNeverProviders(t *testing.T) {
 }
 
 // NWP-20261228-03: the carry arms the stale-base guard only where it runs. Under measure and off the same doubt
-// publishes, logged refusal=false; with NOWHERE_CONVERGE=1 a scope outside convergeScopeOn (#sys) is not refused by the
-// flag alone; NOWHERE_SEQ_GUARD=1 still refuses as before.
+// publishes, logged refusal=false; NOWHERE_SEQ_GUARD=1 still refuses as before. NWP-20261230-10: with NOWHERE_CONVERGE=1
+// a stale #sys base is refused too (#sys is one first-wins unit, docs/multi-device-convergence.md section 9.1) and A's
+// stored #sys stays; a full seal and a scope outside both (#wallet) are not refused by the flag alone.
 func TestConvergeGuardArmedOnlyWhenOn(t *testing.T) {
 	full := false // B's seal is a full seal: it takes part in no round
+	stored := ""  // the stored sys.xml after B's seal, for #sys and #wallet
 	// staleSeal: A publishes a change, B (signed in before it, its base gone) seals scope over A's head.
 	staleSeal := func(t *testing.T, name, mode, guard, scope string) (refused, log string) {
 		t.Helper()
 		ps := cvWorld(t, name, mode, 2, "com.a.x")
 		t.Setenv("NOWHERE_SEQ_GUARD", guard)
 		a, b := ps[0], ps[1]
-		if scope == "#sys" {
+		if scope == "#sys" || scope == "#wallet" {
 			for _, p := range ps {
 				p.dirs[scope] = t.TempDir()
 			}
 			a.write(scope, "sys.xml", "seed sys")
 			if r, l := a.sealIn("q0", scope); r != "" {
-				t.Fatalf("setup #sys seal: %s\n%s", r, l)
+				t.Fatalf("setup %s seal: %s\n%s", scope, r, l)
 			}
 			b.login(scope)
 			a.write(scope, "sys.xml", "A sys")
+			b.write(scope, "sys.xml", "B sys")
 		} else {
 			a.change("com.a.x", "A", scope)
 		}
@@ -1547,7 +1552,11 @@ func TestConvergeGuardArmedOnlyWhenOn(t *testing.T) {
 		if full {
 			t.Setenv("NOWHERE_SEAL_FULL", "1")
 		}
-		return b.sealIn("q2", scope)
+		r, l := b.sealIn("q2", scope)
+		if scope == "#sys" || scope == "#wallet" {
+			stored = a.stored(scope, "sys.xml")
+		}
+		return r, l
 	}
 	for _, mode := range []string{"measure", "0"} {
 		for _, sc := range []string{"", "#de", "#keys"} {
@@ -1557,12 +1566,32 @@ func TestConvergeGuardArmedOnlyWhenOn(t *testing.T) {
 			}
 		}
 	}
+	for _, mode := range []string{"measure", "0"} {
+		r, l := staleSeal(t, "cvarmsys"+mode, mode, "0", "#sys")
+		if !strings.Contains(l, "STALE BASE --") {
+			t.Fatalf("setup: the %s #sys seal saw no stale base\n%s", mode, l)
+		}
+		if r != "" || !strings.Contains(l, "refusal=false") || strings.Contains(l, "STALE BASE refused") || stored != "B sys" {
+			t.Fatalf("%s: a stale #sys seal was %s (stored %q); it must publish with refusal=false\n%s", mode, outcome(r), stored, l)
+		}
+	}
 	r, l := staleSeal(t, "cvarmsys", "1", "0", "#sys")
 	if !strings.Contains(l, "STALE BASE --") {
 		t.Fatalf("setup: the #sys seal saw no stale base\n%s", l)
 	}
-	if r != "" || !strings.Contains(l, "refusal=false") || strings.Contains(l, "arms the guard") {
-		t.Fatalf("on: a #sys seal outside the convergence scopes was %s by the flag alone\n%s", outcome(r), l)
+	if r == "" || sealRefusedWhy != "stale-base" || strings.Contains(l, "arms the guard") ||
+		!strings.Contains(l, "STALE BASE refused -- NOWHERE_CONVERGE=1: #sys is first-wins, the stored copy stays (NWP-20261230-10)") {
+		t.Fatalf("on: a stale #sys seal was %s (why %q); #sys is first-wins, so it must be refused\n%s", outcome(r), sealRefusedWhy, l)
+	}
+	if stored != "A sys" {
+		t.Fatalf("on: the refused #sys seal left the stored sys.xml %q; A's copy must stay\n%s", stored, l)
+	}
+	r, l = staleSeal(t, "cvarmwallet", "1", "0", "#wallet")
+	if !strings.Contains(l, "STALE BASE --") {
+		t.Fatalf("setup: the #wallet seal saw no stale base\n%s", l)
+	}
+	if r != "" || !strings.Contains(l, "refusal=false") || strings.Contains(l, "STALE BASE refused") || stored != "B sys" {
+		t.Fatalf("on: a #wallet seal was %s (stored %q) by the flag alone\n%s", outcome(r), stored, l)
 	}
 	r, l = staleSeal(t, "cvarmsysg", "1", "1", "#sys")
 	if r == "" || sealRefusedWhy != "stale-base" || strings.Contains(l, "arms the guard") {
@@ -1583,5 +1612,334 @@ func TestConvergeGuardArmedOnlyWhenOn(t *testing.T) {
 	r, l = staleSeal(t, "cvarmfull", "1", "0", "")
 	if r != "" || !strings.Contains(l, "refusal=false") || strings.Contains(l, "arms the guard") {
 		t.Fatalf("on: a full seal takes part in no round, yet it was %s by the flag alone\n%s", outcome(r), l)
+	}
+	r, l = staleSeal(t, "cvarmfullsys", "1", "0", "#sys")
+	if r != "" || !strings.Contains(l, "refusal=false") || strings.Contains(l, "STALE BASE refused") || stored != "B sys" {
+		t.Fatalf("on: a full #sys seal was %s (stored %q) by the flag alone\n%s", outcome(r), stored, l)
+	}
+}
+
+// NWP-20261230-10: with NOWHERE_CONVERGE=1 and NOWHERE_SEQ_GUARD=0 the #media site after the walk is armed as M3's
+// NOWHERE_SEQ_GUARD=1 arms it (docs/multi-device-convergence.md section 9.1, "#media keeps its own carry"): a stale base
+// publishes when the essential carry folded the stored head in, and is refused when the carry declined. Measure arms
+// nothing, and with the carry off the flag alone does not arm the pre-walk guard for #media.
+func TestConvergeGuardMediaUnderConverge(t *testing.T) {
+	const pass = "correct horse battery staple"
+	// bSeal is B's stale #media seal: its refusal, the reason and the log.
+	bSeal := func(t *testing.T, b *handset) (refused, why, log string) {
+		t.Helper()
+		sealRefusedWhy = ""
+		log = captureStdout(t, func() { refused = b.seal("#media") })
+		if !strings.Contains(log, "STALE BASE --") {
+			t.Fatalf("setup: B's #media seal saw no stale base\n%s", log)
+		}
+		return refused, sealRefusedWhy, log
+	}
+	// folding: B restored the head, A then adds a photo and seals; B's carry folds A's head in.
+	folding := func(t *testing.T, name, mode string) (a, b *handset) {
+		t.Helper()
+		essentialMediaEnv(t)
+		t.Setenv("NOWHERE_STATE", t.TempDir())
+		t.Setenv("NOWHERE_CONVERGE", mode)
+		t.Setenv("NOWHERE_SEQ_GUARD", "0")
+		a, b = twoWriters(t, name, pass)
+		a.put("Documents/shared.txt", "both handsets hold this")
+		if msg := a.seal("#media"); msg != "" {
+			t.Fatalf("setup seal: %s", msg)
+		}
+		atLogin := a.head("#media")
+		b.put("Documents/shared.txt", "both handsets hold this")
+		b.as(func() { loginArrived(profileRefV2(name+"#media", pass), atLogin) })
+		a.put("DCIM/from-a.jpg", "a small photo")
+		if msg := a.seal("#media"); msg != "" {
+			t.Fatalf("A's photo seal: %s", msg)
+		}
+		return a, b
+	}
+	// declining: B restored a head sealed before the carry's index (TestMediaCarry_APreFlagRestoredHeadStillSkipsTheCarry),
+	// so with the carry on B's carry skips and does not fold A's newer head in.
+	declining := func(t *testing.T, name, mode string) (a, b *handset) {
+		t.Helper()
+		essentialMediaEnv(t)
+		t.Setenv("NOWHERE_STATE", t.TempDir())
+		t.Setenv("NOWHERE_CONVERGE", mode)
+		t.Setenv("NOWHERE_SEQ_GUARD", "0")
+		a, b = twoWriters(t, name, pass)
+		t.Setenv("NOWHERE_CARRY_ESSENTIAL_MEDIA", "0")
+		a.put("DCIM/old.jpg", "sealed before the flag existed")
+		if msg := a.seal("#media"); msg != "" {
+			t.Fatalf("pre-flag seal: %s", msg)
+		}
+		atLogin := a.head("#media")
+		b.as(func() { loginArrived(profileRefV2(name+"#media", pass), atLogin) })
+		t.Setenv("NOWHERE_CARRY_ESSENTIAL_MEDIA", "1")
+		if msg := a.seal("#media"); msg != "" {
+			t.Fatalf("indexed seal: %s", msg)
+		}
+		return a, b
+	}
+
+	t.Run("on folding", func(t *testing.T) {
+		_, b := folding(t, "cvmedfold", "1")
+		r, _, l := bSeal(t, b)
+		if r != "" || !strings.Contains(l, "refusal=true") ||
+			!strings.Contains(l, "STALE BASE allowed -- the media carry folded the current head in") {
+			t.Fatalf("on: a #media seal whose carry folded the head in was %s; it must publish with the allowed line\n%s", outcome(r), l)
+		}
+		m := headManifestOf(t, b.base, b.name+"#media", b.pass)
+		if _, ok := m.Ess["DCIM/from-a.jpg"]; !ok {
+			t.Fatalf("on: B's published head dropped A's essential file (head indexes %v)\n%s", keysOfEss(m.Ess), l)
+		}
+	})
+	t.Run("on declining", func(t *testing.T) {
+		a, b := declining(t, "cvmeddecl", "1")
+		want := a.head("#media")
+		r, why, l := bSeal(t, b)
+		if !strings.Contains(l, "carry SKIPPED") {
+			t.Fatalf("setup: B's carry did not decline\n%s", l)
+		}
+		if r == "" || why != "stale-base" || strings.Contains(l, "STALE BASE allowed") {
+			t.Fatalf("on: a #media seal whose carry did not fold the head in was %s (why %q); it must be refused\n%s", outcome(r), why, l)
+		}
+		if got := a.head("#media"); got != want {
+			t.Fatalf("on: the refused #media seal moved the head from %s to %s", short(want), short(got))
+		}
+	})
+	t.Run("measure declining", func(t *testing.T) {
+		_, b := declining(t, "cvmedmeas", "measure")
+		r, _, l := bSeal(t, b)
+		if r != "" || !strings.Contains(l, "refusal=false") || strings.Contains(l, "STALE BASE allowed") {
+			t.Fatalf("measure: a stale #media seal was %s; it must publish with refusal=false\n%s", outcome(r), l)
+		}
+	})
+	t.Run("on with the carry off", func(t *testing.T) {
+		_, b := folding(t, "cvmedoff", "1")
+		t.Setenv("NOWHERE_CARRY_ESSENTIAL_MEDIA", "0")
+		r, _, l := bSeal(t, b)
+		if r != "" || !strings.Contains(l, "refusal=false") || strings.Contains(l, "arms the guard") ||
+			strings.Contains(l, "STALE BASE refused") {
+			t.Fatalf("on, carry off: a stale #media seal was %s by the flag alone; it must publish with refusal=false\n%s", outcome(r), l)
+		}
+	})
+}
+
+// TestConvergeOtherOwnFallbacks (NWP-20261230-21): the cases where another phone's own index changes nothing. A head
+// with no pown (B's own list is missing, so B's seal takes today's path and writes none) leaves B's unit a remote one;
+// one label on both phones reads B's entry as this phone's, so the unit stays remote too; and a unit own on both phones
+// publishes this phone's copy and is named under this phone's label only.
+func TestConvergeOtherOwnFallbacks(t *testing.T) {
+	const hw = "com.b.hw"
+	run := func(name, la, lb, listB string) (*cvPhone, *cvPhone, string) {
+		t.Helper()
+		ps := cvWorld(t, name, "1", 2, "com.a.x", hw)
+		a, b := ps[0], ps[1]
+		a.setLabel(la)
+		b.setLabel(lb)
+		b.do(func() {
+			if listB == "" {
+				os.Remove(convergeOwnFile())
+			} else {
+				cvWriteOwn(t, listB)
+			}
+		})
+		b.change(hw, "B", cvAllScopes...)
+		for _, sc := range cvAllScopes {
+			b.sealIn("f1", sc)
+		}
+		return a, b, a.save("f2")
+	}
+	t.Run("no-pown", func(t *testing.T) {
+		a, _, l := run("cvothnopown", "Phone A", "Phone B", "")
+		if ln := cvLine(l, "vault"); !strings.Contains(ln, " remote=1 ") || !strings.Contains(ln, " other=0 ") {
+			t.Fatalf("A's vault line: %q\n%s", ln, l)
+		}
+		cvWant(t, a, "", hw, "B ")
+	})
+	t.Run("one-label", func(t *testing.T) {
+		a, _, l := run("cvothlabel", "Same", "Same", hw+"\n")
+		for _, sc := range []string{"vault", "de", "keys"} {
+			if ln := cvLine(l, sc); !strings.Contains(ln, " remote=1 ") || !strings.Contains(ln, " other=0 ") {
+				t.Fatalf("A's %s line: %q\n%s", sc, ln, l)
+			}
+		}
+		cvWant(t, a, "#de", hw, "B #de")
+	})
+	t.Run("own-on-both", func(t *testing.T) {
+		ps := cvWorld(t, "cvothboth", "1", 2, "com.a.x", hw)
+		a, b := ps[0], ps[1]
+		a.setLabel("Phone A")
+		b.setLabel("Phone B")
+		for _, p := range ps {
+			p.do(func() { cvWriteOwn(t, hw+"\n") })
+		}
+		b.change(hw, "B", cvAllScopes...)
+		b.save("f1")
+		a.change(hw, "A", cvAllScopes...)
+		l := a.save("f2")
+		for _, sc := range []string{"vault", "de", "keys"} {
+			if ln := cvLine(l, sc); !strings.Contains(ln, " other=0 ") || !strings.Contains(ln, " discard=0 ") || !strings.Contains(ln, " remote=0 ") {
+				t.Fatalf("A's %s line: %q\n%s", sc, ln, l)
+			}
+		}
+		for _, sc := range cvAllScopes {
+			cvWant(t, a, sc, hw, "A "+sc)
+			po := twPown(a, sc)
+			for _, u := range po["Phone B"] {
+				if u == hw {
+					t.Fatalf("scope %q: the unit own on both phones is still named under B's label: %v", sc, po)
+				}
+			}
+			has := false
+			for _, u := range po["Phone A"] {
+				has = has || u == hw
+			}
+			if !has {
+				t.Fatalf("scope %q: the unit own on both phones is not named under A's label: %v", sc, po)
+			}
+		}
+	})
+}
+
+// TestConvergeRetakeOtherOwn (NWP-20261230-21): a retry that flips a unit the re-read head names as another phone's
+// own carries it as any flip, but it is no discard and no pin, and the re-assembled head names it under that label.
+func TestConvergeRetakeOtherOwn(t *testing.T) {
+	old := deviceLabelPath
+	deviceLabelPath = filepath.Join(t.TempDir(), "device-label")
+	t.Cleanup(func() { deviceLabelPath = old })
+	if err := os.WriteFile(deviceLabelPath, []byte("Phone A\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	const hw, app = "com.b.hw", "com.a.x"
+	rt := convergeRetaken{
+		m:       chunkManifest{PkgOwn: map[string][]string{"Phone A": {"", hw}}},
+		flip:    map[string]bool{hw: true, app: true},
+		discard: map[string]bool{hw: true, app: true},
+		pin:     map[string]bool{hw: true, app: true},
+	}
+	walked := rt.m.PkgOwn
+	convergeRetakeOther(&rt, map[string]bool{"": true}, chunkManifest{PkgOwn: map[string][]string{"Phone B": {hw}, "Phone A": {app}}})
+	if rt.discard[hw] || rt.pin[hw] || !rt.discard[app] || !rt.pin[app] {
+		t.Fatalf("discard %v pin %v: want only %s in each", rt.discard, rt.pin, app)
+	}
+	if got := fmt.Sprint(rt.m.PkgOwn); got != fmt.Sprint(map[string][]string{"Phone A": {""}, "Phone B": {hw}}) {
+		t.Fatalf("pown %s", got)
+	}
+	if fmt.Sprint(walked) != fmt.Sprint(map[string][]string{"Phone A": {"", hw}}) {
+		t.Fatalf("the walked manifest's pown changed in place: %v", walked)
+	}
+}
+
+// TestConvergeOtherOwnPartialBase (NWP-20261230-21, review RF-001): A's base lists B's hardware unit unknown (an older
+// build sealed it unread), then B seals an indexed head that names the unit under B's label. The pown entry wins over
+// the missing base digest: A carries B's span, keeps the entry, and counts the unit other=1, never unknown.
+func TestConvergeOtherOwnPartialBase(t *testing.T) {
+	const hw = "com.b.hw"
+	ps := cvUnkWorld(t, "cvothpart", hw, "com.a.x")
+	a, b := ps[0], ps[1]
+	a.setLabel("Phone A")
+	b.setLabel("Phone B")
+	b.do(func() { cvWriteOwn(t, hw+"\n") })
+	b.change(hw, "B", "", "#de")
+	b.save("op1", "", "#de")
+	for _, sc := range []string{"", "#de"} {
+		if po := twPown(b, sc); len(po["Phone B"]) == 0 || po["Phone B"][len(po["Phone B"])-1] != hw {
+			t.Fatalf("fixture: B's %q head does not name its unit under B's label: %v", sc, po)
+		}
+	}
+	a.change("com.a.x", "A", "", "#de")
+	l := a.save("op2", "", "#de")
+	for _, sc := range []string{"vault", "de"} {
+		ln := cvLine(l, sc)
+		for _, w := range []string{" other=1 ", " unknown=0 ", " remote=0 ", " discard=0 ", " doubt=0 "} {
+			if !strings.Contains(ln, w) {
+				t.Errorf("A's %s line: %q, want%s", sc, ln, w)
+			}
+		}
+	}
+	for _, sc := range []string{"", "#de"} {
+		cvWant(t, a, sc, hw, "B "+sc)
+		cvWant(t, a, sc, "com.a.x", "A "+sc)
+		po := twPown(a, sc)
+		has := false
+		for _, u := range po["Phone B"] {
+			has = has || u == hw
+		}
+		if !has {
+			t.Errorf("scope %q: A's head lost B's pown entry: %v", sc, po)
+		}
+	}
+}
+
+// TestConvergeOtherOwnRetryReturnToBase (NWP-20261230-21, review RF-002): A's base holds B's hardware unit at S0, A's
+// walk carried B's S1 under B's label, and before A's publish lands B returns the unit to S0. The retry takes the
+// re-read head's copy of another phone's own unit whatever the base says, so it publishes S0, not S1.
+func TestConvergeOtherOwnRetryReturnToBase(t *testing.T) {
+	old := deviceLabelPath
+	deviceLabelPath = filepath.Join(t.TempDir(), "device-label")
+	t.Cleanup(func() { deviceLabelPath = old })
+	if err := os.WriteFile(deviceLabelPath, []byte("Phone A\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	const hw, app = "com.b.hw", "com.a.x"
+	s0, s1, d := strings.Repeat("0", 32), strings.Repeat("1", 32), strings.Repeat("a", 32)
+	pown := map[string][]string{"Phone B": {hw}}
+	walked := chunkManifest{Version: 2, Chunks: []string{"ca", "c-s1", "footer"}, PkgIdx: true,
+		PkgSum: map[string]string{app: d, hw: s1}, PkgSpan: map[string][][2]int{app: {{0, 1}}, hw: {{1, 2}}}, PkgOwn: pown}
+	rm := chunkManifest{Version: 2, Chunks: []string{"ca", "c-s0", "footer"}, PkgIdx: true,
+		PkgSum: map[string]string{app: d, hw: s0}, PkgSpan: map[string][][2]int{app: {{0, 1}}, hw: {{1, 2}}}, PkgOwn: pown}
+	c := &convergeRun{profile: "cvothretry", plan: &convergePlan{mode: cvOn, bsum: map[string]string{app: d, hw: s0},
+		pinned: map[string]bool{}, own: map[string]bool{"": true}},
+		local: map[string]string{app: d, hw: s0}, walked: walked, old: walked}
+	rt, ok := c.retake(rm)
+	if !ok {
+		t.Fatal("the retry refused")
+	}
+	if got := rt.m.PkgSum[hw]; got != s0 {
+		t.Fatalf("the retry publishes %s of B's own unit, want B's latest %s", got, s0)
+	}
+	if ch, _, ok := pkgSpanChunks(rt.m, hw); !ok || fmt.Sprint(ch) != "[c-s0]" {
+		t.Fatalf("the retry's span of B's own unit holds %v (%v), want [c-s0]", ch, ok)
+	}
+	if rt.discard[hw] || rt.pin[hw] {
+		t.Fatalf("B's own unit is a discard (%v) or a pin (%v)", rt.discard[hw], rt.pin[hw])
+	}
+	if fmt.Sprint(rt.m.PkgOwn) != fmt.Sprint(pown) {
+		t.Fatalf("pown %v, want %v", rt.m.PkgOwn, pown)
+	}
+}
+
+// TestConvergeOtherOwnRetrySameDigestOwnership (NWP-20261230-21, review RF-003): A's walk read a head with no pown,
+// and before A's publish lands B names its hardware unit under B's label with the unit's bytes unchanged. The retry
+// flips nothing for the unit (the digests match), yet the published head names it under B's label, so A's next round
+// still leaves it out of its verdicts.
+func TestConvergeOtherOwnRetrySameDigestOwnership(t *testing.T) {
+	old := deviceLabelPath
+	deviceLabelPath = filepath.Join(t.TempDir(), "device-label")
+	t.Cleanup(func() { deviceLabelPath = old })
+	if err := os.WriteFile(deviceLabelPath, []byte("Phone A\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	const hw, app = "com.b.hw", "com.a.x"
+	s0, d := strings.Repeat("0", 32), strings.Repeat("a", 32)
+	pown := map[string][]string{"Phone B": {hw}}
+	walked := chunkManifest{Version: 2, Chunks: []string{"ca", "c-s0", "footer"}, PkgIdx: true,
+		PkgSum: map[string]string{app: d, hw: s0}, PkgSpan: map[string][][2]int{app: {{0, 1}}, hw: {{1, 2}}}}
+	rm := chunkManifest{Version: 2, Chunks: []string{"ca", "c-s0", "footer"}, PkgIdx: true,
+		PkgSum: map[string]string{app: d, hw: s0}, PkgSpan: map[string][][2]int{app: {{0, 1}}, hw: {{1, 2}}}, PkgOwn: pown}
+	c := &convergeRun{profile: "cvothsame", plan: &convergePlan{mode: cvOn, bsum: map[string]string{app: d, hw: s0},
+		pinned: map[string]bool{}, own: map[string]bool{"": true}},
+		local: map[string]string{app: d, hw: s0}, walked: walked, old: walked}
+	rt, ok := c.retake(rm)
+	if !ok {
+		t.Fatal("the retry refused")
+	}
+	if rt.flip[hw] {
+		t.Fatalf("fixture: the equal digests flipped %s", hw)
+	}
+	if fmt.Sprint(rt.m.PkgOwn) != fmt.Sprint(pown) {
+		t.Fatalf("pown %v, want %v", rt.m.PkgOwn, pown)
+	}
+	if walked.PkgOwn != nil {
+		t.Fatalf("the walked manifest's pown changed in place: %v", walked.PkgOwn)
 	}
 }

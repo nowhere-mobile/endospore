@@ -111,6 +111,7 @@ settings(){
 }
 cmd(){ echo "cmd $*" >> "$ROOT/cmdcalls"; return 0; }
 bootwake_vpnapp(){ echo no; }   # NWP-20261205-16: test-bootwake.sh runs the real one
+pkg_live_pids(){ :; }   # NWP-20261230-16: the bootwake process count; test-bootwake.sh runs the real one
 vpn_app_waiting(){ return 1; }   # NWP-20261211-06: installed and fetched; test-vpn-defer-uninstalled.sh runs the real one
 app_process(){
   echo "helper $3 $4 $5" >> "$ROOT/calls"

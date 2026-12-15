@@ -14,6 +14,11 @@
 # save-in-flight joined a save that may predate the credit), up to 3 asks 10 s apart. It is EXTRACTED and RUN too,
 # and the pins hold addCreditsScreen to it: 3 asks, 10_000 ms, no bare BACKUP send, doneText shown first, and a log
 # line that classes the reply's first word and never prints the reply.
+#
+# NWP-20261214-09 (docs/product-decisions.md, 2026-12-14, "a bigger plan starts at once"): when the GET-BILLING read
+# after the claim says upgrade=1, that save starts the bigger plan. The screen shows "starting your bigger plan" with
+# the spinner, and once the save answers it reads GET-BILLING again and says the plan is on, or, still waiting, that it
+# starts at the next save. claimUpgradeWaiting and claimUpgradeText are EXTRACTED and RUN; the pins hold the order.
 # Needs a JDK and FAILS (exit 2) without one: javac/java from PATH, then the build VM's prebuilt JDK 21.
 #
 #   bash test-claim-success-copy.sh            # the truth table, byte-pinned
@@ -64,12 +69,18 @@ suite() { # suite <ProfileActivity.java> [quiet] -> 0 pass, 1 fail, 3 extraction
   rm -f "$WORK/ClaimCopy.java" "$WORK"/*.class
   local body
   body=$(extract "$1" 'static String claimDoneText(String billingReply)') || { [ "${2:-}" = quiet ] || echo "EXTRACTION FAILED"; return 3; }
-  local bu
+  local bu uw ut us
   bu=$(extract "$1" 'static String backupUntilTaken(') || { [ "${2:-}" = quiet ] || echo "EXTRACTION FAILED: backupUntilTaken"; return 3; }
+  uw=$(extract "$1" 'static boolean claimUpgradeWaiting(String billingReply)') || { [ "${2:-}" = quiet ] || echo "EXTRACTION FAILED: claimUpgradeWaiting"; return 3; }
+  ut=$(extract "$1" 'static String claimUpgradeText(String billingReply)') || { [ "${2:-}" = quiet ] || echo "EXTRACTION FAILED: claimUpgradeText"; return 3; }
+  us=$(grep -m1 'static final String CLAIM_UPGRADE_STARTING = ' "$1") || { [ "${2:-}" = quiet ] || echo "EXTRACTION FAILED: CLAIM_UPGRADE_STARTING"; return 3; }
   {
     echo 'final class Lifted {'
     echo "$body"
     echo "$bu"
+    echo "$uw"
+    echo "$ut"
+    echo "$us"
     echo '}'
     cat <<'JAVA'
 public class ClaimCopy {
@@ -118,6 +129,21 @@ public class ClaimCopy {
         System.out.println("  FAIL  forbidden word in: " + s); fails++;
       }
     }
+    // NWP-20261214-09: the bigger plan's lines.
+    final String STARTING = "Code redeemed — starting your bigger plan…";
+    final String ON = "Code redeemed — your bigger plan is on. Storage shows its size and end date.";
+    final String NEXT = "Code redeemed — your bigger plan starts at the next save, within a few minutes.";
+    eq("the starting line", Lifted.CLAIM_UPGRADE_STARTING, STARTING);
+    eq("upgrade=1 is waiting", String.valueOf(Lifted.claimUpgradeWaiting("OK credit=300 through=" + far + " pending=1 upgrade=1")), "true");
+    eq("pending=1 alone is not an upgrade", String.valueOf(Lifted.claimUpgradeWaiting("OK credit=30 through=" + far + " pending=1")), "false");
+    eq("upgrade=0 is not an upgrade", String.valueOf(Lifted.claimUpgradeWaiting("OK pending=1 upgrade=0")), "false");
+    eq("upgrade=1x is not an upgrade", String.valueOf(Lifted.claimUpgradeWaiting("OK pending=1 upgrade=1x")), "false");
+    eq("a non-OK reply is not an upgrade", String.valueOf(Lifted.claimUpgradeWaiting("ERR upgrade=1")), "false");
+    eq("null is not an upgrade", String.valueOf(Lifted.claimUpgradeWaiting(null)), "false");
+    eq("after the save, started", Lifted.claimUpgradeText("OK credit=0 through=" + far + " plangb=100"), ON);
+    eq("after the save, still waiting", Lifted.claimUpgradeText("OK credit=300 through=" + far + " pending=1 upgrade=1"), NEXT);
+    eq("after the save, no answer", Lifted.claimUpgradeText(null), PLAIN);
+    eq("after the save, ERR", Lifted.claimUpgradeText("ERR timeout"), PLAIN);
     bu("OK at once", new String[] { "OK" }, 3, "OK", 1, "");
     bu("BUSY, BUSY seal-in-flight, OK", new String[] { "BUSY", "BUSY seal-in-flight", "OK" }, 3, "OK", 3, "10000,10000");
     bu("null, empty, BUSY", new String[] { null, "", "BUSY" }, 3, "BUSY", 3, "10000,10000");
@@ -185,6 +211,14 @@ ok('doneText is shown before the save is asked', 0 <= d < b)
 log = ('Log.i("NowhereChooser", "claim backup: " + (first.isEmpty() ? "none" : "OK".equals(first) || "BUSY".equals(first)'
        ' ? first : "other") + " after the last ask (NWP-20261227-05)");')
 ok('the log line classes the last reply as OK, BUSY, none or other, after the asks', nb.count(log) == 1 and b < nb.find(log))
+# NWP-20261214-09: the bigger plan's screen.
+ok('the upgrade is read from the first GET-BILLING, and that read feeds claimDoneText otherwise',
+   'final String billing = sendDaemon("GET-BILLING\\n"); final boolean upgrade = claimUpgradeWaiting(billing); '
+   'final String doneText = upgrade ? CLAIM_UPGRADE_STARTING : claimDoneText(billing);' in nb)
+ok('an upgrade shows the starting line with the spinner', 'if (upgrade) StatusLine.busy(msg, doneText); else msg.setText(doneText);' in nb)
+after = 'if (upgrade) { final String after = claimUpgradeText(sendDaemon("GET-BILLING\\n"));'
+ok('after the save answers, an upgrade reads GET-BILLING again and shows claimUpgradeText', nb.count(after) == 1
+   and nb.find(log) < nb.find(after) and 'runOnUiThread(() -> { msg.setTextColor(ACCENT); msg.setText(after); });' in nb)
 ok('first is the first word of the last reply', 'final String first = saved == null || saved.trim().isEmpty() ? "" : saved.trim().split("\\\\s+")[0];' in nb)
 sys.exit(1 if fails else 0)
 PINS
@@ -238,6 +272,15 @@ mutant "C1 a sleep after the last ask"    "$BU { s/if (i > 0) sleep\.accept(gapM
 mutant "C2 BUSY seal-in-flight taken"     "$BU s/!reply\.trim()\.startsWith(\"BUSY\")/!reply.trim().equals(\"BUSY\")/"
 mutant "C3 an empty reply taken"          "$BU s/reply != null \&\& !reply\.trim()\.isEmpty() \&\& /reply != null \&\& /"
 mutant "C4 the bare BACKUP send restored" 's/^\( *\)final String saved = backupUntilTaken(/\1sendDaemon("BACKUP\\n");\n\1final String saved = backupUntilTaken(/' pin
+# NWP-20261214-09: the bigger plan's screen.
+UW='/static boolean claimUpgradeWaiting(/,/^    }/'
+UT='/static String claimUpgradeText(/,/^    }/'
+mutant "U1 pending=1 read as an upgrade"      "$UW s/tok.equals(\"upgrade=1\")/tok.startsWith(\"upgrade=\") || tok.equals(\"pending=1\")/"
+mutant "U2 a non-OK reply read as an upgrade" "$UW s/!billingReply.trim().startsWith(\"OK\")/false/"
+mutant "U3 still waiting said to be on"       "$UT s/if (claimUpgradeWaiting(billingReply))/if (false)/"
+mutant "U4 the starting line says it is on"   's/2014 starting your bigger plan.u2026"/2014 your bigger plan is on"/'
+mutant "U5 the read after the save dropped"   's/final String after = claimUpgradeText(sendDaemon("GET-BILLING\\n"));/final String after = CLAIM_UPGRADE_STARTING;/' pin
+mutant "U6 no spinner while it starts"        's/if (upgrade) StatusLine.busy(msg, doneText); else msg.setText(doneText);/msg.setText(doneText);/' pin
 echo
 [ "$MRC" = 0 ] && echo "all mutations convicted" || echo "⚠ at least one mutation was not convicted"
 exit $MRC

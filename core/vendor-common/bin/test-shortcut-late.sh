@@ -14,8 +14,8 @@
 #
 # shortcut_xml, shortcut_pins and shortcut_late are extracted from nowhere_roamd.sh BY ANCHOR, each exactly once,
 # never copied. pm, cmd (it counts the unloads, can rewrite the live launcher file at unload 2 and can drop the
-# owner's block at unload 3), abx2xml/xml2abx (a text copy), chown, chcon, restorecon, am, cksum, stat and the
-# nowhere_seed_home tool are stubbed. Every case runs under every shell found (bash, sh, dash, mksh).
+# owner's block or delete the live launcher file at unload 3), abx2xml/xml2abx (a text copy), chown, chcon,
+# restorecon, am, cksum, stat and the nowhere_seed_home tool are stubbed. Every case runs under every shell found (bash, sh, dash, mksh).
 #
 #   L1  a waiting owner with lines: put first, then placed, three unloads, launcher restarted, record updated
 #   L1b no lines recorded: placed, no tool call, no restart        L2  a package not waiting: nothing at all
@@ -23,7 +23,12 @@
 #   L5  the first unload fails: nothing placed                     L6  tool exit 2 and exit 6: nothing placed
 #   L7  the live file already lists the owner: no second block     L8  no log line names a package, label or id
 #   L9  the owner's block gone after unload 3: raced               L10 the stage dir is gone after every case
+#   L11 the live launcher file is an empty document: built from the record, its cksum recorded (L11b: RACE2 races)
+#   L12 shortcut_pins insert with no anchor fails, with </launcher-pins> succeeds
+#   L13 the tool's malformed count and the saved line count are logged
+#   L14 the live launcher file absent after unload 3: raced, verifyabsent=1
 #   P1  the odrestore op calls shortcut_late in the has-code branch only, after keystore_register
+#   P2  shortcut_late runs exactly three unloads and shortcut_apply one (the open unload hazard: none added)
 #
 #   bash test-shortcut-late.sh            # the cases + the source pin
 #   bash test-shortcut-late.sh --mutate   # ... plus mutants that must each CONVICT, under every shell
@@ -69,7 +74,8 @@ extract() {  # $1 = script, $2 = dest lib -> 0 iff each function is found exactl
 pm() { echo "pm $*" >> "$CALLS"; return 0; }
 # cmd: counts the unloads in $FX/unloads; UNLOADFAIL=<n> fails the n-th; RACE2 rewrites the live launcher file at
 # unload 2 (a launcher write between unload 1 and the placement); DROP3 drops the owner's block at unload 3 (a stale
-# reload saved over the placement).
+# reload saved over the placement); DEL3 deletes the live launcher file at unload 3 (the asynchronous save of lynx
+# 2026121101: the pin file absent while the verify reads it).
 cmd() {
   local n
   echo "cmd $*" >> "$CALLS"
@@ -81,6 +87,7 @@ cmd() {
     awk '/package-name="com.x.browser"/ {d=1} !d {print} d && /^<\/package>/ {d=0}' "$LIVE/launchers/com.android.launcher310.xml" > "$FX/drop" \
       && command mv -f "$FX/drop" "$LIVE/launchers/com.android.launcher310.xml"
   fi
+  if [ "$n" = 3 ] && [ -n "${DEL3:-}" ]; then command rm -f "$LIVE/launchers/com.android.launcher310.xml"; fi
   return 0
 }
 # abx2xml indents as Android's Abx does (setFeature indent-output): two spaces per nesting level, so a parser that
@@ -129,7 +136,7 @@ suite() {
   local have=yes f
   if ! extract "$sut" "$lib"; then
     have=no
-    for f in L1 L1b L2 L3 L4 L5 L6 L7 L8 L9 L10; do no "$f not run: shortcut_late is not in the script"; done
+    for f in L1 L1b L2 L3 L4 L5 L6 L7 L8 L9 L10 L11 L12 L13 L14; do no "$f not run: shortcut_late is not in the script"; done
   fi
 
   # run "<VAR=val ...>" [<pkg>]: one shortcut_late call for user 10 under $sh, with the logs fresh
@@ -191,7 +198,7 @@ suite() {
     chk L1i "the owner's homerows line dropped, the other owner's kept" nolines
     chk L1j "the -wal took launcher.db's owner and label" \
       eqv "$(n "^chown 10057:10057 $ldb-wal\$")$(n "^chcon -h u:object_r:app_data_file:s0:c512,c768 $ldb-wal\$")" 11
-    chk L1k "placed: one log line with the counts" logs ': placed rows put=1 dup=0 occupied=0 0 ms (NWP-20261217-10)'
+    chk L1k "placed: one log line with the counts" logs ': placed rows put=1 dup=0 occupied=0 malformed=0 lines=1 emptypin=0 verifyabsent=0 0 ms (NWP-20261217-10)'
     chk L1l "the record files stay 0600" eqv "$(find "$rec/.waiting" "$rec/homerows" -perm 600 | wc -l | tr -d ' ')" 2
     chk L10 "L1: the stage dir is gone" nostage
 
@@ -199,7 +206,7 @@ suite() {
     reset; printf '%s\n' 'com.x.later 1 6 0 0 3 1 1 6c61746572' > "$rec/homerows"; run ""
     chk L1b "no lines: placed, no tool call, no force-stop" eqv "$(placed && echo y)$(n '^tool ')$(nostop && echo y)" y0y
     chk L1b2 "no lines: the owner is off .waiting" notwaiting
-    chk L1b3 "no lines: placed, with zero counts" logs ': placed rows put=0 dup=0 occupied=0 '
+    chk L1b3 "no lines: placed, with zero counts" logs ': placed rows put=0 dup=0 occupied=0 malformed=0 lines=0 emptypin=0 verifyabsent=0 '
     chk L10 "L1b: the stage dir is gone" nostage
 
     # L2 a package not waiting (its package file is in the record)
@@ -219,14 +226,14 @@ suite() {
     chk L4 "the live file changed at unload 2: nothing placed" nothing
     chk L4b "raced: the owner stays waiting with its lines" eqv "$(waiting && echo y)$(lines && echo y)" yy
     chk L4c "raced: the launcher force-stopped (the put inserted)" stopped
-    chk L4d "raced: logged, two unloads" eqv "$(logs ': raced rows put=1 ' && echo y)$(n '^cmd shortcut unload-user')" y2
+    chk L4d "raced: logged, two unloads" eqv "$(logs ': raced rows put=1 dup=0 occupied=0 malformed=0 lines=1 emptypin=0 verifyabsent=0 ' && echo y)$(n '^cmd shortcut unload-user')" y2
     chk L10 "L4: the stage dir is gone" nostage
 
     # L5 the first unload fails
     reset; run "UNLOADFAIL=1"
     chk L5 "unload 1 fails: nothing placed, no tool call, the owner waiting with its lines" \
       eqv "$(nothing && echo y)$(n '^tool ')$(waiting && echo y)$(lines && echo y)" y0yy
-    chk L5b "unload-failed is logged" logs ': unload-failed rows put=0 '
+    chk L5b "unload-failed is logged" logs ': unload-failed rows put=0 dup=0 occupied=0 malformed=0 lines=0 emptypin=0 verifyabsent=0 '
     chk L10 "L5: the stage dir is gone" nostage
     # L5c the second unload fails after a put
     reset; run "UNLOADFAIL=2"
@@ -241,7 +248,7 @@ suite() {
       chk "L6b" "tool exit ${f%%:*}: no unload 2" eqv "$(n '^cmd shortcut unload-user')" 1
       chk "L6c" "tool exit ${f%%:*}: the owner waiting, its lines kept" eqv "$(waiting && echo y)$(lines && echo y)" yy
       chk "L6d" "tool exit ${f%%:*}: no force-stop" nostop
-      chk "L6e" "tool exit ${f%%:*}: logged ${f#*:}" logs ": ${f#*:} rows put=0 "
+      chk "L6e" "tool exit ${f%%:*}: logged ${f#*:}" logs ": ${f#*:} rows put=0 dup=0 occupied=0 malformed=0 lines=1 emptypin=0 verifyabsent=0 "
       chk L10 "L6 exit ${f%%:*}: the stage dir is gone" nostage
     done
 
@@ -256,10 +263,47 @@ suite() {
 
     # L9 a stale reload drops the owner's block between unload 2 and unload 3
     reset; run "DROP3=1"
-    chk L9 "the block gone after unload 3: raced" logs ': raced rows put=1 '
+    chk L9 "the block gone after unload 3: raced" logs ': raced rows put=1 dup=0 occupied=0 malformed=0 lines=1 emptypin=0 verifyabsent=0 '
     chk L9b "raced after placement: the owner waiting with its lines" eqv "$(waiting && echo y)$(lines && echo y)" yy
     chk L9c "raced after placement: the launcher force-stopped" stopped
     chk L10 "L9: the stage dir is gone" nostage
+
+    # L11 the live launcher file is an empty document (the HDR line only: the launcher has no other pin)
+    reset; printf '%s\n' "$HDR" > "$LL"; run ""
+    chk L11 "an empty live document: placed, three unloads, emptypin=1" \
+      eqv "$(placed && echo y)$(n '^cmd shortcut unload-user --user 10$')$(logs ': placed rows put=1 dup=0 occupied=0 malformed=0 lines=1 emptypin=1 verifyabsent=0 ' && echo y)" y3y
+    chk L11a "an empty live document: the placed file lists the owner for user 10" \
+      eqv "$(env "$sh" -c '. "$1"; shortcut_pins list "$2"' x "$lib" "$LL" 2>/dev/null)" "com.x.browser 10"
+    chk L11c "an empty live document: off .waiting, its lines dropped" eqv "$(notwaiting && echo y)$(nolines && echo y)" yy
+    chk L10 "L11: the stage dir is gone" nostage
+    # L11b the same, with a launcher write at unload 2: the recorded cksum (not "absent") catches it
+    reset; printf '%s\n' "$HDR" > "$LL"; run "RACE2=1"
+    chk L11b "an empty live document written at unload 2: raced, nothing placed, waiting with its lines" \
+      eqv "$(logs ': raced rows put=1 ' && echo y)$(nothing && echo y)$(waiting && echo y)$(lines && echo y)" yyyy
+    chk L10 "L11b: the stage dir is gone" nostage
+
+    # L12 shortcut_pins insert: no anchor inserts nothing and fails; the end tag succeeds
+    local ins="$d/ins" blk="$d/blk" rc1 rc2
+    block com.x.browser 10 s10bank > "$blk"
+    printf '%s\n' "$HDR" > "$ins"
+    env "$sh" -c '. "$1"; shortcut_pins insert "$2" "$3"' x "$lib" "$blk" "$ins" >/dev/null 2>&1; rc1=$?
+    printf '%s\n' "$HDR" '<launcher-pins package-name="com.android.launcher3" launcher-user="10">' '</launcher-pins>' > "$ins"
+    env "$sh" -c '. "$1"; shortcut_pins insert "$2" "$3"' x "$lib" "$blk" "$ins" >/dev/null 2>&1; rc2=$?
+    chk L12 "insert with no anchor exits non-zero, with </launcher-pins> exits 0" eqv "$([ "$rc1" != 0 ] && echo y)$rc2" y0
+
+    # L13 the tool reports two malformed lines: logged with the owner's saved line count
+    # (exported: run's `env $e` splits a value at its spaces)
+    reset; export TOOLOUT='put 1 dup 3 occupied 0 malformed 2'; run ""; unset TOOLOUT
+    chk L13 "malformed=2 lines=1 logged (the tool's 8th field, the saved line count)" \
+      logs ': placed rows put=1 dup=3 occupied=0 malformed=2 lines=1 emptypin=0 verifyabsent=0 '
+    chk L10 "L13: the stage dir is gone" nostage
+
+    # L14 the live launcher file deleted at unload 3 (an asynchronous save): raced, counted
+    reset; run "DEL3=1"
+    chk L14 "the launcher file absent after unload 3: raced, verifyabsent=1" \
+      logs ': raced rows put=1 dup=0 occupied=0 malformed=0 lines=1 emptypin=0 verifyabsent=1 '
+    chk L14b "absent after unload 3: the owner waiting with its lines" eqv "$(waiting && echo y)$(lines && echo y)" yy
+    chk L10 "L14: the stage dir is gone" nostage
 
     # L8 no log line, in any case above, names a package, a label, an id or a URL
     chk L8 "no log line names a package, label, id or URL" \
@@ -279,6 +323,13 @@ suite() {
   else
     no "P1 odrestore's shortcut_late call missing, repeated, misplaced or in the no-code branch"
   fi
+
+  # P2 the unloads: three in shortcut_late, one in shortcut_apply. The live unload can drop pins (lynx 2026121101); this
+  # slice adds none and removes none.
+  local u1 u2
+  u1=$(sed -n '/^shortcut_late() {$/,/^}$/p' "$sut" | grep -c '^[^#]*cmd shortcut unload-user')
+  u2=$(sed -n '/^shortcut_apply() {$/,/^}$/p' "$sut" | grep -c '^[^#]*cmd shortcut unload-user')
+  chk P2 "shortcut_late runs exactly three unloads and shortcut_apply one" eqv "$u1 $u2" "3 1"
 
   rm -rf "$d"
   [ -n "$quiet" ] || printf '  [%s] (%d ok, %d failed)\n' "$sh" "$p" "$x"
@@ -322,12 +373,17 @@ export A_U2='    # UNLOAD 2, then the checksums: a launcher file written since u
 export A_WNEW='    { awk -v p="$_pkg" '"'"'$0 != p'"'"' "$_rec/.waiting" > "$_rec/.waiting.new" && chmod 600 "$_rec/.waiting.new" \'
 export A_NOMODE='        2) _cls=nomode; break ;;'
 export A_STOP='  [ "$_stop" = yes ] && am force-stop --user "$_uid" com.android.launcher3 </dev/null >/dev/null 2>&1'
-export A_DECL='  local _rows=0; local _put=0; local _dup=0; local _occ=0; local _stop=no'
-export A_LOG='  echo "[roamd] shortcuts: late return for user $_uid: $_cls rows put=$_put dup=$_dup occupied=$_occ $(( $(_ms 2>/dev/null) - ${_t0:-0} )) ms (NWP-20261217-10)" >> "$LOG"'
+export A_DECL='  local _rows=0; local _put=0; local _dup=0; local _occ=0; local _mal=0; local _emp=0; local _vab=0; local _stop=no'
+export A_LOG='  echo "[roamd] shortcuts: late return for user $_uid: $_cls rows put=$_put dup=$_dup occupied=$_occ malformed=$_mal lines=$_rows emptypin=$_emp verifyabsent=$_vab $(( $(_ms 2>/dev/null) - ${_t0:-0} )) ms (NWP-20261217-10)" >> "$LOG"'
+export A_INSEND='    END { if (mode == "insert" && nb > 0 && !ins) exit 3 }'
+export A_EMPTY="        if ! grep -q '^<launcher-pins' \"\$_stg/.w/l\" 2>/dev/null; then"
+export A_CK='        printf '"'"'%s %s\n'"'"' "$_n" "$_c" >> "$_stg/.w/ck" 2>/dev/null || _bad=1'
+export A_VAB='      [ -e "$_f" ] || _vab=$((_vab+1))'
 export A_NORM1='          && shortcut_xml "$_uid" "$_uid" "$_stg/.w/r" "$_stg/.w/l"; } 2>/dev/null || { _bad=1; continue; }'
 export A_NORM3='      shortcut_xml "$_uid" "$_uid" "$_stg/.w/r" "$_stg/.w/v" 2>/dev/null || continue'
 export A_NOCODE='      _odt5=$_odt4; _odt6=$_odt4; _odt7=$_odt4; _odt8=$_odt4; _odt11=$_odt4'
-for l in "$A_WAIT" "$A_RACED" "$A_V3" "$A_VSTART" "$A_ROWS" "$A_U2" "$A_WNEW" "$A_NOMODE" "$A_STOP" "$A_DECL" "$A_LOG" "$A_NORM1" "$A_NORM3" "$A_NOCODE"; do
+for l in "$A_WAIT" "$A_RACED" "$A_V3" "$A_VSTART" "$A_ROWS" "$A_U2" "$A_WNEW" "$A_NOMODE" "$A_STOP" "$A_DECL" "$A_LOG" "$A_NORM1" \
+  "$A_NORM3" "$A_NOCODE" "$A_INSEND" "$A_EMPTY" "$A_CK" "$A_VAB"; do
   [ "$(grep -cxF -- "$l" "$SUT")" = 1 ] || { echo "EXTRACTION FAILED: anchor line not unique in $SUT: $l" >&2; exit 2; }
 done
 mutant "M1 a package not waiting is placed (the .waiting guard removed)" L2 \
@@ -358,5 +414,17 @@ mutant "M13 the live launcher file read raw, not normalized, before the duplicat
   '$0 == ENVIRON["A_NORM1"] {print "          && cp \"$_stg/.w/r\" \"$_stg/.w/l\"; } 2>/dev/null || { _bad=1; continue; }"; next} {print}'
 mutant "M14 the placed launcher file read raw, not normalized, at the verify (RF-001)" L1k \
   '$0 == ENVIRON["A_NORM3"] {print "      cp \"$_stg/.w/r\" \"$_stg/.w/v\" 2>/dev/null || continue"; next} {print}'
+mutant "M15 insert exits 0 when it inserted nothing" L12 \
+  '$0 == ENVIRON["A_INSEND"] {next} {print}'
+mutant "M16 no empty-document fallback (the insert path runs on it)" L11 \
+  '$0 == ENVIRON["A_EMPTY"] {print "        if false; then"; next} {print}'
+mutant "M17 the empty document recorded as absent, not by its cksum" L11 \
+  '$0 == ENVIRON["A_CK"] {print "        if grep -q \"^<launcher-pins\" \"$_f\" 2>/dev/null; then printf \"%s %s\\n\" \"$_n\" \"$_c\" >> \"$_stg/.w/ck\"; else printf \"%s absent\\n\" \"$_n\" >> \"$_stg/.w/ck\"; fi 2>/dev/null || _bad=1"; next} {print}'
+mutant "M18 malformed= logs the dup count" L13 \
+  '$0 == ENVIRON["A_LOG"] {sub(/malformed=\$_mal/, "malformed=$_dup")} {print}'
+mutant "M19 a fourth unload before the verify" P2 \
+  '$0 == ENVIRON["A_V3"] {print "    cmd shortcut unload-user --user \"$_uid\" </dev/null >/dev/null 2>&1"} {print}'
+mutant "M20 verifyabsent never counted" L14 \
+  '$0 == ENVIRON["A_VAB"] {next} {print}'
 echo; [ "$MRC" = 0 ] && echo "all mutations convicted" || echo "⚠ a mutation survived, did not apply, or was not convicted by its named assertion"
 exit $MRC

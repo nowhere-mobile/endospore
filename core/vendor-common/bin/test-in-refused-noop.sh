@@ -39,7 +39,13 @@
 # device alone. The `print` shim is defined only where the shell has no `print` of its own. Each runner records the
 # identity of the shell that ran it: a runner that recorded none is a HARNESS error (exit 2), and so is one that
 # launched and then hit an undefined name or a parse error; one that recorded the wrong shell fails that shell's line.
-# A mutant is convicted only when it fails under EVERY shell found.
+# A mutant is convicted only when it fails under EVERY shell it is judged under (below).
+#
+# NWP-20261229-20: the shell list (each binary once, by its resolved path) and the mutant runner come from the shared
+# roamd harness, roamd-harness-lib.sh. MUTJOBS=<n> judges n mutants at once (default 1), each in its own directory, and
+# the verdicts print in list order; the control C0 passes through that same path first. A mutant is judged under mksh
+# alone (rh_mut_shells; every shell found when mksh is not installed), as AGENTS.md "Mutate under the device shell"
+# asks; the plain cases still run under every shell found.
 #
 #   bash test-in-refused-noop.sh              # the cases
 #   bash test-in-refused-noop.sh --mutate     # ... plus mutants of roamd that must each CONVICT
@@ -56,8 +62,19 @@ W=$(mktemp -d); trap 'rm -rf "$W"' EXIT   # every case root and mutant copy is m
 
 HEX=aabbccddeeff00112233445566778899
 
-SHELLS=""; for s in bash sh dash mksh; do command -v "$s" >/dev/null 2>&1 && SHELLS="$SHELLS $s"; done
-[ -n "$SHELLS" ] || { echo "no shell to run under" >&2; exit 2; }
+# The shared roamd harness (NWP-20261229-20). RH_LIB names another copy of it. It is made absolute and exported, so the
+# copies of this suite the probes below run from $W source the same harness.
+RH_LIB="${RH_LIB:-$(dirname "$0")/roamd-harness-lib.sh}"
+[ -f "$RH_LIB" ] || { echo "no such harness: $RH_LIB" >&2; exit 2; }
+# shellcheck source=/dev/null
+. "$RH_LIB"
+RH_LIB=$(cd "$(dirname "$RH_LIB")" && pwd)/${RH_LIB##*/} || exit 2
+export RH_LIB
+
+# Each shell once, by its resolved path; a shell not installed, or one that is an earlier one's binary, gets a skip line.
+{ SHELLS=$(rh_shells); } 2>&1 || { echo "no shell to run under" >&2; exit 2; }
+# The mutants are judged under the device shell alone (mksh; every shell found when there is none).
+{ MSHELLS=$(rh_mut_shells); } 2>&1 || { echo "no shell to run under" >&2; exit 2; }
 IDPROBE='_id="${KSH_VERSION:+ksh:$KSH_VERSION}${BASH_VERSION:+bash:$BASH_VERSION}"; [ -n "$_id" ] || _id=posix; _pr=none; command -v print >/dev/null 2>&1 && _pr=builtin'
 REF_SH=""; command -v sh >/dev/null 2>&1 && REF_SH=$(sh -c "$IDPROBE; printf '%s|%s\n' \"\$_id\" \"\$_pr\"")
 PRINT_SHIM='command -v print >/dev/null 2>&1 || print() { _pn=1; while [ $# -gt 0 ]; do case "$1" in -rn|-nr) _pn=0; shift ;; -r) shift ;; --) shift; break ;; *) break ;; esac; done; if [ "$_pn" = 1 ]; then printf "%s\n" "$*"; else printf "%s" "$*"; fi; }'
@@ -663,24 +680,48 @@ done
   { echo "EXTRACTION FAILED: the line before the park's mkdir is not, exactly once, the rm: $L_RP" >&2; exit 2; }
 [ "$(awk -v SM="$L_SM" -v AP="$L_AP" 'p == SM && $0 == AP {c++} {p = $0} END {print c + 0}' "$SUT")" = 1 ] ||
   { echo "EXTRACTION FAILED: the media daemon stop is not, exactly once, the line before: $L_AP" >&2; exit 2; }
-# mut <name> <awk-program>: awk gets the anchors as variables. Convicted only by a failing line under EACH shell
-# found; a harness error (rc 2) under any shell is a failure, never a conviction.
-mut() {
-  local name="$1" prog="$2" t s r
-  t=$(mktemp -p "$W")
-  awk -v PK="$L_PK" -v RR="$L_RR" -v RF="$L_RF" -v SL="$L_SL" -v IF="$L_IF" -v CE="$L_CE" -v PC="$L_PC" -v HM="$L_HM" \
-      -v OK="$L_OK" -v PF="$L_PF" -v PB="$L_PB" -v PM="$L_PM" -v MK="$L_MK" -v P1="$L_P1" -v DL="$L_DL" -v RP="$L_RP" \
-      -v FN="$L_FN" -v HU="$L_HU" -v SM="$L_SM" -v AP="$L_AP" -v OR="$L_OR" -v LW="$L_LW" -v HF="$L_HF" "$prog" "$SUT" > "$t"
-  if cmp -s "$t" "$SUT"; then echo "  FAIL  mutant did not apply: $name"; MFAIL=1; command rm -f "$t"; return; fi
-  for s in $SHELLS; do
-    suite "$t" "$s" quiet >/dev/null 2>&1; r=$?
-    if [ "$r" = 1 ]; then echo "  ok    CONVICTED [$s]: $name"
-    else echo "  FAIL  NOT CONVICTED [$s] (rc=$r): $name"; MFAIL=1; fi
-  done
-  command rm -f "$t"
+# The verdict lines for a mutation that cannot be judged: in_say <what> <kind> <label>.
+in_say() {
+  case "$1" in
+    inert)       echo "  FAIL  mutant did not apply: $3" ;;
+    error-empty) echo "  FAIL  mutant did not apply: $3 -- the copy is empty" ;;
+    *)           echo "  FAIL  mutant did not apply: $3 -- awk failed" ;;
+  esac
 }
+# in_judge <mut|ctl> <label> <copy>: the cases under each mutation shell ($MSHELLS), quiet. A mutant is convicted only
+# by rc 1 under EACH of them; a harness error (rc 2) under any is BROKEN, never a conviction. A control must pass (rc 0)
+# under each. Every temp file a case makes is under the judge's own $W.
+in_judge() {
+  local s r bad=0
+  for s in $MSHELLS; do
+    suite "$3" "$s" quiet >/dev/null 2>&1; r=$?
+    if [ "$1" = ctl ]; then
+      if [ "$r" = 0 ]; then echo "  ok    SURVIVED [$s] (the control, as it must): $2"
+      else echo "  FAIL  the control failed the suite [$s] (rc=$r): $2"; bad=1; fi
+      continue
+    fi
+    case "$r" in
+      1) echo "  ok    CONVICTED [$s]: $2" ;;
+      2) echo "  FAIL  BROKEN [$s] (rc=2, a harness error, never a conviction): $2"; bad=1 ;;
+      *) echo "  FAIL  NOT CONVICTED [$s] (rc=$r): $2"; bad=1 ;;
+    esac
+  done
+  return "$bad"
+}
+# mut <name> <awk-program>: awk gets the anchors as variables; the harness appends the script to mutate (RH_SRC).
+mut() {
+  rh_mut "$1" awk -v PK="$L_PK" -v RR="$L_RR" -v RF="$L_RF" -v SL="$L_SL" -v IF="$L_IF" -v CE="$L_CE" -v PC="$L_PC" \
+    -v HM="$L_HM" -v OK="$L_OK" -v PF="$L_PF" -v PB="$L_PB" -v PM="$L_PM" -v MK="$L_MK" -v P1="$L_P1" -v DL="$L_DL" \
+    -v RP="$L_RP" -v FN="$L_FN" -v HU="$L_HU" -v SM="$L_SM" -v AP="$L_AP" -v OR="$L_OR" -v LW="$L_LW" -v HF="$L_HF" "$2"
+}
+RH_SRC=$SUT; RH_JUDGE=in_judge; RH_SAY=in_say
 MFAIL=0
-echo "== mutants (each must CONVICT under every shell found) =="
+echo "== the control (it must SURVIVE under:$MSHELLS) =="
+# The control first: the script with one comment line more, through the path every mutant takes. It must pass, or a
+# broken judge would read as a conviction of every mutant.
+rh_ctl "C0 one comment line added, judged in its own directory" awk 'NR == 1 {print "# the control: one comment line more"} {print}'
+rh_flush || { echo "  FAIL  the control C0 did not pass"; exit 1; }
+echo "== mutants (each must CONVICT under:$MSHELLS) =="
 mut "both resets moved to the top of in) (before the park exists)" \
   '$0==RR||$0==RF{next} {print} $0==PK{print RR; print RF}'
 mut ".btlogoff dropped from the park" \
@@ -736,8 +777,11 @@ mut "L-D the failed vault's arm does not wait for lane D (L5 convicts)" \
   '$0==LW{sub(/ "\$_dpid"/,"")} {print}'
 mut "L-S the failed vault's arm does not wait for lane S (L6 convicts: the hold is written again after its removal)" \
   '$0==LW{sub(/ "\$_spid"/,"")} {print}'
+rh_flush || MFAIL=1
 
 # --- harness probes: transforms of THIS suite ------------------------------------------------------------------
+# These two probes and mutate_runner test this suite's own case runner (runsh, idok, IDPROBE), so they run under every
+# shell found ($SHELLS), not the mutation shells: they are shell-specific by design.
 mtmp=$(mktemp -d -p "$W") || exit 2
 # probe <label> <sed program> <message>: a runner that never launches, or launches and then hits an undefined
 # helper, must end the suite with exit 2 and that HARNESS ERROR -- not exit 1 with FAIL lines, which a mutation run

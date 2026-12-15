@@ -29,6 +29,14 @@ public class BackupNowReplyCases {
             eq("joined body " + j, null, BackupNowReply.body(j));
             eq("joins " + j, true, BackupNowReply.joins(j));
         }
+        // NWP-20261230-25: a save queued behind the session lock keeps the notice Backing up, and is not a join.
+        act("BUSY session-lock-queued", BackupNowReply.SAVING);
+        act("BUSY session-lock-queued\n", BackupNowReply.SAVING);
+        eq("queued body", null, BackupNowReply.body("BUSY session-lock-queued"));
+        eq("queued joins", false, BackupNowReply.joins("BUSY session-lock-queued"));
+        act("BUSY session-lock-queuedx", BackupNowReply.PROMPT);
+        act("BUSY session-lock", BackupNowReply.PROMPT);
+
         String[] refused = {"BUSY login", "BUSY user-op-waiting", "BUSY", "BUSY seal-runx", "BUSY seal-in-flightx", "ERR x", "", null};
         for (String r : refused) {
             act(r, BackupNowReply.PROMPT);

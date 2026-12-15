@@ -4,7 +4,8 @@ import java.nio.charset.StandardCharsets;
 import java.util.Locale;
 import java.util.regex.Pattern;
 
-/** NWP-20261205-20 (D1-D5: NWP-20261227-28): PdbProbe under javac, alone. Exit 0 all pass, 1 a case failed. */
+/** NWP-20261205-20 (D1-D5: NWP-20261227-28; K1-K4: NWP-20261230-09): PdbProbe under javac, with OwnerSlot and
+ *  PdbContainer for the owner KDF check. args[0] is the python3 oracle's TAG_U hex. Exit 0 all pass, 1 a case failed. */
 public final class PdbProbeCases {
     private static int failed = 0;
 
@@ -19,6 +20,12 @@ public final class PdbProbeCases {
 
     private static byte[] b(String s) {
         return s.getBytes(StandardCharsets.US_ASCII);
+    }
+
+    private static String hexOf(byte[] v) {
+        StringBuilder sb = new StringBuilder();
+        for (byte x : v) sb.append(String.format(Locale.ROOT, "%02x", x & 0xff));
+        return sb.toString();
     }
 
     private static void line(String id, String got, String regex) {
@@ -141,8 +148,8 @@ public final class PdbProbeCases {
             check("O2", !PdbProbe.wantsWrite(s), "wantsWrite(" + (s == null ? "null" : "\"" + s + "\"") + ") is false");
         }
 
-        // K1: the marker is fixed, ASCII, and short enough for any partition the design accepts (well under 12 KB).
-        check("K1", new String(PdbProbe.MARKER, StandardCharsets.US_ASCII).equals("nowhere-pdb-probe-v1"),
+        // M1: the marker is fixed, ASCII, and short enough for any partition the design accepts (well under 12 KB).
+        check("M1", new String(PdbProbe.MARKER, StandardCharsets.US_ASCII).equals("nowhere-pdb-probe-v1"),
                 "MARKER is \"nowhere-pdb-probe-v1\"");
 
         // R1/R2: marker() is 1 only for exactly the marker.
@@ -229,6 +236,39 @@ public final class PdbProbeCases {
         check("D4", "ok".equals(e1[0]), "ed25519Once()'s code is ok on this JDK, got " + e1[0]);
         e1[0] = "forged";
         check("D4", "ok".equals(PdbProbe.ed25519Once()[0]), "a caller cannot change the cached code");
+
+        // K1: the python3 oracle (built by the suite from docs/owner-identity-spec.md section 2.2) is KDF_EXPECTED, and
+        // kdfCheck at the candidate count is ok.
+        String oracle = args.length > 0 ? args[0] : "";
+        check("K1", oracle.matches("[0-9a-f]{64}") && oracle.equals(hexOf(PdbProbe.KDF_EXPECTED)),
+                "the python3 oracle \"" + oracle + "\" equals KDF_EXPECTED " + hexOf(PdbProbe.KDF_EXPECTED));
+        check("K1", "ok".equals(PdbProbe.kdfCheck(PdbProbe.KDF_ITERS_CANDIDATE, PdbProbe.KDF_EXPECTED)),
+                "kdfCheck(KDF_ITERS_CANDIDATE, KDF_EXPECTED) is ok");
+
+        // K2: one iteration fewer, one changed expected byte and a count of 0.
+        check("K2", "mismatch".equals(PdbProbe.kdfCheck(599999, PdbProbe.KDF_EXPECTED)),
+                "kdfCheck(599999) is mismatch, got " + PdbProbe.kdfCheck(599999, PdbProbe.KDF_EXPECTED));
+        byte[] other = PdbProbe.KDF_EXPECTED.clone();
+        other[31] ^= 1;
+        check("K2", "mismatch".equals(PdbProbe.kdfCheck(600000, other)), "kdfCheck(600000, a changed byte) is mismatch");
+        check("K2", "err".equals(PdbProbe.kdfCheck(0, PdbProbe.KDF_EXPECTED)), "kdfCheck(0) is err");
+
+        // K3: computed once per process; the caller gets a copy.
+        String[] k1 = PdbProbe.kdfOnce();
+        String[] k2 = PdbProbe.kdfOnce();
+        check("K3", k1.length == 2 && k2.length == 2 && k1[0].equals(k2[0]) && k1[1].equals(k2[1]),
+                "kdfOnce() twice gives the same code and ms: " + String.join(",", k1) + " / " + String.join(",", k2));
+        check("K3", k1[1].matches("[0-9]+"), "kdfOnce()'s ms is all digits: \"" + k1[1] + "\"");
+        check("K3", "ok".equals(k1[0]), "kdfOnce()'s code is ok on this JDK, got " + k1[0]);
+        System.out.println("info K3 owner_kdf=" + k1[0] + " owner_kdf_ms=" + k1[1] + " on this JDK (not a device)");
+        k1[0] = "mismatch";
+        k1[1] = "x";
+        String[] k3 = PdbProbe.kdfOnce();
+        check("K3", "ok".equals(k3[0]) && k3[1].equals(k2[1]), "a caller cannot change the cached code or ms");
+
+        // K4: the candidate is the spec's 600,000 and inside the record's ceiling.
+        check("K4", PdbProbe.KDF_ITERS_CANDIDATE == 600000, "KDF_ITERS_CANDIDATE is 600000, got " + PdbProbe.KDF_ITERS_CANDIDATE);
+        check("K4", PdbProbe.KDF_ITERS_CANDIDATE <= OwnerSlot.MAX_KDF_ITERS, "KDF_ITERS_CANDIDATE <= OwnerSlot.MAX_KDF_ITERS");
 
         if (failed > 0) {
             System.out.println("PdbProbeCases: " + failed + " FAILED");

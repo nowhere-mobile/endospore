@@ -71,7 +71,7 @@ shellsuite() {
       printf "uid=10; srcunit='%s'; LOG='%s'; STATE='%s'; RES='%s'; CALLS='%s'; TOKEN='%s'\n" "$2" "$d/log" "$d/state" \
         "$d/res" "$d/calls" "$3"
       printf '%s\n' "ACCT_AUTH_PKG=com.google.android.gms; PLAY_STORE_PKG=com.android.vending"
-      for fn in home_pin nav_apply aod_apply a11y_apply autofill_apply shortcut_apply ks_in_dir keystore_register_all \
+      for fn in home_pin nav_apply aod_apply a11y_apply compstate_apply autofill_apply shortcut_apply ks_in_dir keystore_register_all \
         grant_perms_for acct_reload sync_apply am pm; do
         printf '%s() { echo %s >> "$CALLS"; return 0; }\n' "$fn" "$fn"
       done

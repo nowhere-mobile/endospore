@@ -137,7 +137,9 @@ func sfStubSeams(t *testing.T, per map[string]int64, folders map[string]int64, f
 	footprintOf = func(base, profile, pass string, se []byte) (map[string]int64, bool) {
 		return map[string]int64{"all": total}, true
 	}
-	t.Cleanup(func() { storePkgBytesOf, storeFolderBytesOf, footprintOf = oldP, oldF, oldT })
+	oldS := snapshotBytesOf // NWP-20261214-08: the merge also reads the history split; unmeasured leaves it out
+	snapshotBytesOf = func(base, profile, pass string, se []byte) (int64, int64, bool) { return 0, 0, false }
+	t.Cleanup(func() { storePkgBytesOf, storeFolderBytesOf, footprintOf, snapshotBytesOf = oldP, oldF, oldT, oldS })
 }
 
 const sfWorkerJSON = `{"apps":[{"pkg":"com.a","bytes":100,"mode":"installed"}],"media_bytes":370,` +

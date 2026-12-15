@@ -104,7 +104,7 @@ mut "S5 the retry taken for any error" main.go \
   'if errors\.Is\(err, errStoreXferStall\) && storeXferByteAt\.Load\(\) < t0' 'if storeXferByteAt.Load() < t0' \
   TestStallRetrySignInOnlyForStall
 mut "S6 the give-up check moved after the retry" main.go \
-  '(\t\tif err == nil \|\| i == attempts-1 \|\| errors\.Is\(err, errStorePermanent\) \{\n\t\t\treturn err\n\t\t\}\n)\t\tif storeGivenUp\(\) \{\n\t\t\tlogStoreGiveUpOnce\(what\)\n\t\t\treturn err\n\t\t\}\n' \
+  '(\t\tif i >= attempts-1 && !storeGiveUpArmed\(\) \{\n\t\t\treturn err\n\t\t\}\n)\t\tif storeGivenUp\(\) \{\n\t\t\tlogStoreGiveUpOnce\(what\)\n\t\t\treturn err\n\t\t\}\n' \
   '\1' \
   TestStallRetrySignInGiveUpFirst
 mut "S7 keepAlive not called" main.go \

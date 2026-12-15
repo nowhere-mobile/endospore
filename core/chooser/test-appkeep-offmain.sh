@@ -13,7 +13,8 @@
 #      uninstall-then-reinstall in arrival order). Outside the submitted lambda onReceive contains no decide( and
 #      no noteAppGone(; inside it a finally block calls .finish().
 #   P2 ProfileActivity.showYourApps calls applyDefaultsToUndecided( exactly once, inside a new Thread( (or
-#      .execute() lambda) and BEFORE that same body's readAppKeep( -- the reconcile still precedes the rows.
+#      .execute() lambda) and BEFORE that same body's keep-set read, readAppKeep( or readAppModes( (NWP-20261229-01
+#      reads the modes and the KEEP ORDER in one readAppModes() call) -- the reconcile still precedes the rows.
 #   P3 ProfileActivity.confirmDropAndSignOut calls recordTurnedOff( only inside a new Thread( lambda, and
 #      doLogoff only as runOnUiThread(this::doLogoff) / runOnUiThread(() -> doLogoff()) inside that lambda and
 #      AFTER the last record.
@@ -122,7 +123,7 @@ def check(air, pa):
         if not ins: p2.append('the reconcile is not inside a worker body')
         else:
             r = min(ins, key=lambda x: x[1] - x[0])
-            rk = [m.start() + r[0] for m in re.finditer(r'\breadAppKeep\s*\(', pc[r[0]:r[1]])]
+            rk = [m.start() + r[0] for m in re.finditer(r'\breadApp(?:Keep|Modes)\s*\(', pc[r[0]:r[1]])]
             if not rk: p2.append('control: the worker body never reads the keep-set')
             elif calls[0] > min(rk): p2.append('the reconcile follows the keep-set read')
     # ---- P3

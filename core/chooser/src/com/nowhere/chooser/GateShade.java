@@ -76,6 +76,33 @@ final class GateShade {
         return foreground && gateShown && !shadeOpen;
     }
 
+    /** NWP-20261215-04: the status-bar pull follows the finger. SystemUI streams each pull as one start, moves and one
+     *  end or cancel, each carrying the pull's id (its down time) and a sequence number. A broadcast with no phase is
+     *  a SystemUI still on NWP-20261206-30's one broadcast per pull, which opens the shade at once. */
+    static final String PULL_OPEN = "open";
+    static final String PULL_START = "start";
+    static final String PULL_MOVE = "move";
+    static final String PULL_END = "end";
+    static final String PULL_CANCEL = "cancel";
+
+    /** The broadcast's phase: none is PULL_OPEN (the older SystemUI), one of the four names is itself, anything else
+     *  is null and is ignored. */
+    static String pullPhase(String raw) {
+        if (raw == null) return PULL_OPEN;
+        switch (raw) {
+            case PULL_START: case PULL_MOVE: case PULL_END: case PULL_CANCEL: return raw;
+            default: return null;
+        }
+    }
+
+    /** Whether the gate takes a streamed pull broadcast: a start always (it begins a new pull); any other phase only
+     *  for the pull in hand and only in order, so a late or reordered broadcast, or one from a pull the gate never
+     *  started, moves nothing. */
+    static boolean pullTakes(String phase, long pull, int seq, long curPull, int lastSeq) {
+        if (PULL_START.equals(phase)) return true;
+        return pull == curPull && seq > lastSeq;
+    }
+
     /** The shade opens only while the gate's form is not locked (a sign-in, resume or sign-out runs). */
     static boolean mayOpen(boolean formLocked) {
         return !formLocked;

@@ -318,8 +318,13 @@ public class CredentialService extends Service {
                     if (!live) RecCallApply.run(this);
                     // NWP-20261228-07: then the merged SMS plan (RecSmsApply), at sign-in only too.
                     if (!live) RecSmsApply.run(this);
+                    if (!live) RecMmsApply.run(this); // NWP-20261229-07: then the merged MMS plan (text-only MMS in v1)
                     // NWP-20261228-09: at sign-in only, mint the missing contact ids and event UIDs (RecMintApply).
                     if (!live) RecMintApply.run(this);
+                    // NWP-20261229-05: then the merged contact plan (RecContactApply), at sign-in only too.
+                    if (!live) RecContactApply.run(this);
+                    // NWP-20261229-06: then the merged event plan on LOCAL calendars (RecEventApply), at sign-in only.
+                    if (!live) RecEventApply.run(this);
                 } finally { finishUnit(); }
             }, "nowhere-telingest").start();
             return START_NOT_STICKY;

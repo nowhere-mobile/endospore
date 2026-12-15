@@ -12,6 +12,7 @@
 # icon pack are SEPARATE later steps in Phase A. This tool only produces + verifies the trimmed JSON.
 #
 #   trim-fdroid-index.py OUT.json [--abi arm64-v8a] [--index index-v2.json --entry entry.jar] [--vendors FILE]
+#                        [--prev FILE]
 #
 # Without --index/--entry it fetches entry.jar + index-v2.json from f-droid.org/repo and verifies both.
 #
@@ -20,7 +21,17 @@
 # lines. The whole file is parsed before any fetch; a malformed one is FATAL. Each vendor is then fetched and
 # verified the way main is, against ITS OWN pin. Unlike main, a vendor failure (fetch, signature, pin, sha256,
 # malformed index) REFUSES only that repository and the run goes on; an index more than 90 days old is skipped.
-# Its apps are merged with `source: <id>` and no icon; a package main also serves keeps main's entry.
+# Its apps are merged with `source: <id>` and an iconRef under its own base (build-icon-pack.py fetches it from
+# there, NWP-20261214-04); a package main also serves keeps main's entry.
+#
+# THE STAMP (NWP-20261214-07). A phone installs a refreshed index only when its `generated` is STRICTLY newer than the
+# one it holds (core/agent/index.go), and `generated` was F-Droid main's own timestamp -- so a change that came only
+# from a vendor repository (a repository added, a vendor app updated) carried the old stamp and no phone took it until
+# F-Droid next published. --prev FILE names the index this job last wrote (publish-fdroid-index.sh passes its own
+# OUT.json, read before it is overwritten); stamp() then keeps the stamp moving with the content and never backwards:
+# the same entries keep max(main's stamp, the previous stamp); different entries take main's stamp when it is newer
+# than the previous one, else the publish time (at least the previous stamp + 1). Without --prev, or with a previous
+# index that is missing, unreadable or stamped more than a day ahead of now, the stamp is main's, as before.
 # REQUIRES jarsigner + keytool (JDK) on PATH for the entry.jar signature + cert-fingerprint check.
 import sys, os, json, time, tempfile, shutil, subprocess, hashlib, zipfile, re, posixpath, urllib.request, urllib.parse
 import http.client
@@ -39,7 +50,7 @@ VENDOR_MAX_AGE_DAYS = 90
 
 
 def under_base(url, base):
-    """Host allow-list: every apk url (+ main's iconRef) MUST live under its repository's base. A plain startswith
+    """Host allow-list: every apk url (+ its iconRef) MUST live under its repository's base. A plain startswith
     on base + "/" + name is true by construction, so it is checked structurally: https, the base's exact host, no
     params/query/fragment/backslash, and a path under the base's that survives normpath unchanged (no `..` or `.`
     segment, no sibling such as /repo2 for /repo)."""
@@ -245,13 +256,13 @@ def trim_entry(pkg, pkgobj, abi, *, base=FDROID, source="fdroid"):
     meta = pkgobj.get("metadata", {})
     cats = meta.get("categories") or []
     iconRef = ""
-    ic = meta.get("icon") if base == FDROID else None     # vendor icons: not in the icon pack yet, so none
+    ic = meta.get("icon")                                    # a vendor's icon too: the pack fetches it under its base
     if isinstance(ic, dict):
         one = loc(ic)
         nm = one.get("name", "") if isinstance(one, dict) else ""
         if nm:
-            iconRef = FDROID + nm                            # icon `name` carries a leading slash, no /repo
-            if not under_repo(iconRef):                     # host allow-list (icon)
+            iconRef = base + nm                              # icon `name` carries a leading slash, no /repo
+            if not under_base(iconRef, base):               # host allow-list (icon), under its own repository
                 iconRef = ""
     af = v.get("antiFeatures") or {}                         # per-version in index-v2 (feature -> localized reason)
     e = {
@@ -331,14 +342,36 @@ def vendor_entries(vendor, cachedir, abi, now):
     return staged, skip
 
 
+def stamp(source_s, entries, prev_path, now):
+    """Return (generated, why): see THE STAMP in the header. source_s is main's stamp in seconds."""
+    if not prev_path:
+        return source_s, "main's stamp"
+    try:
+        with open(prev_path) as f:
+            prev = json.load(f)
+    except FileNotFoundError:
+        return source_s, "main's stamp; no previous index"
+    except (OSError, ValueError):
+        return source_s, "main's stamp; previous index unreadable"
+    pg = prev.get("generated") if isinstance(prev, dict) else None
+    if isinstance(pg, bool) or not isinstance(pg, int) or pg <= 0 or pg > now + 86400:
+        return source_s, "main's stamp; previous stamp %r ignored" % (pg,)
+    if prev.get("entries") == entries:
+        return max(source_s, pg), "entries unchanged"
+    if source_s > pg:
+        return source_s, "entries changed; main's stamp is newer"
+    return max(int(now), pg + 1), "entries changed; main's stamp is not newer: the publish time"
+
+
 def main():
     args = sys.argv[1:]
     if not args:
-        sys.exit("usage: trim-fdroid-index.py OUT.json [--abi ABI] [--index F --entry F] [--vendors FILE]")
+        sys.exit("usage: trim-fdroid-index.py OUT.json [--abi ABI] [--index F --entry F] [--vendors FILE] [--prev FILE]")
     out = args.pop(0)
     abi = "arm64-v8a"
     index_arg = entry_arg = None
     vendors_path = VENDORS_DEFAULT
+    prev_path = None
     while args:
         a = args.pop(0)
         if a == "--abi":
@@ -349,6 +382,8 @@ def main():
             entry_arg = args.pop(0)
         elif a == "--vendors":
             vendors_path = args.pop(0)
+        elif a == "--prev":
+            prev_path = args.pop(0)
         else:
             sys.exit("unknown arg " + a)
     vendors = parse_vendors(vendors_path)                  # the whole list is checked before anything is fetched
@@ -392,16 +427,14 @@ def main():
         vsum.append("%s apps=%d dupmain=%d dupvendor=%d skipped=%d"
                     % (vid, n["apps"], n["dupmain"], n["dupvendor"], n["skipped"]))
     entries.sort(key=lambda e: e["pkg"])                    # stable order; the daemon search re-ranks anyway
-    catalog = {
-        "schema": 1, "ring": "stable",
-        "generated": int(ts_ms / 1000) if ts_ms else int(time.time()),   # F-Droid timestamp is ms; daemon wants s
-        "entries": entries,
-    }
+    source_s = int(ts_ms / 1000) if ts_ms else int(now)     # F-Droid timestamp is ms; daemon wants s
+    generated, why = stamp(source_s, entries, prev_path, now)   # read BEFORE out is written: --prev may be out
+    catalog = {"schema": 1, "ring": "stable", "generated": generated, "entries": entries}
     with open(out, "w", newline="\n") as f:
         json.dump(catalog, f, separators=(",", ":"))        # COMPACT -- ~4000 apps would balloon at indent=2
         f.write("\n")
-    sys.stderr.write("wrote %s: %d apps (from %d packages; skipped %s; vendors [%s]) -> %d bytes\n"
-                     % (out, len(entries), len(pkgs), skip, "; ".join(vsum), os.path.getsize(out)))
+    sys.stderr.write("wrote %s: %d apps (from %d packages; skipped %s; vendors [%s]; generated %d, %s) -> %d bytes\n"
+                     % (out, len(entries), len(pkgs), skip, "; ".join(vsum), generated, why, os.path.getsize(out)))
 
 
 if __name__ == "__main__":

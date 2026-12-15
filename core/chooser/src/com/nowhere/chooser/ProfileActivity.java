@@ -692,12 +692,12 @@ public class ProfileActivity extends Activity {
                     break;
                 }
                 // --- the full-width, outlined Log off: a throwaway's "Log off…" (LOCAL, not offline) and an offline
-                // session's "Log off" alone (LOCAL and offline, no Lock). One button for both, so the Profile screen
-                // keeps its two doLogoff() sites (test-ota-request-withdraw.sh pins the count).
+                // session's "Log off" alone (LOCAL and offline, no Lock). One button for both. Both Log off buttons
+                // call logoffTapped() (NWP-20261229-23), whose two doLogoff() calls test-ota-request-withdraw.sh counts.
                 case LOG_OFF_MORE:
                 case LOG_OFF_ALONE:
                     card.addView(sessionButton(part == SessionTab.Part.LOG_OFF_MORE ? "Log off…" : "Log off", false,
-                            () -> doLogoff()), sessionPartLp());
+                            () -> logoffTapped()), sessionPartLp());
                     break;
                 // --- Lock (the everyday "stepping away") and Log off, side by side.
                 // NWP-20260922-05: gated on `local`, NOT on `name`. COLD-LOCK and LOGOUT are NAMELESS frames -- the
@@ -714,7 +714,7 @@ public class ProfileActivity extends Activity {
                 case LOG_OFF: {
                     LinearLayout.LayoutParams olp = new LinearLayout.LayoutParams(0, dp(ProfileHomeFit.BUTTON), 1f);
                     olp.leftMargin = dp(10);
-                    actions.addView(sessionButton("Log off", false, () -> doLogoff()), olp);
+                    actions.addView(sessionButton("Log off", false, () -> logoffTapped()), olp);
                     break;
                 }
                 // --- NWP-20261220-12: the "This session" card's shortcuts, each a part only where its screen is offered.
@@ -7322,6 +7322,40 @@ public class ProfileActivity extends Activity {
         doLogoffImpl(false);
     }
 
+    /** NWP-20261229-23: a Log off button's tap (docs/product-decisions.md 2026-11-18, rule 2). In a call it asks first
+     *  on the warning sheet (SignOutSheets.endCall): "Stay on the call" changes nothing, so no sign-out starts and the
+     *  call carries on; "End call and log off" ends the call best-effort, then signs out. Not in a call, or a failed
+     *  check (null, as IdleLogoffReceiver proceeds), signs out at once. The logs name a class, never a number or a
+     *  profile. Only the two Log off buttons call it: the auto-logoff, the install's and the key-adoption sign-outs do
+     *  not ask. */
+    private void logoffTapped() {
+        Boolean inCall = null;
+        try {
+            android.telecom.TelecomManager tm = getSystemService(android.telecom.TelecomManager.class);
+            if (tm != null) inCall = tm.isInCall();
+        } catch (Throwable t) {
+            inCall = null;
+        }
+        if (inCall == null) {
+            Log.w("NowhereChooser", "logoff: in-call check failed -- proceeding (NWP-20261229-23)");
+        }
+        if (!SignOutSheets.askBeforeLogoff(inCall)) {
+            doLogoff();
+            return;
+        }
+        Log.i("NowhereChooser", "logoff: in a call, asked (NWP-20261229-23)");
+        SheetDialog.confirm(this, SignOutSheets.endCall(), new Runnable[] { null, () -> {
+            Log.i("NowhereChooser", "logoff: in a call, ended by the user (NWP-20261229-23)");
+            try {
+                android.telecom.TelecomManager tm = getSystemService(android.telecom.TelecomManager.class);
+                if (tm != null) tm.endCall();
+            } catch (Throwable t) {
+                Log.w("NowhereChooser", "logoff: ending the call failed -- signing out (NWP-20261229-23)");
+            }
+            doLogoff();
+        } }, null);
+    }
+
     /** The "Sign out &amp; install" button's own sign-out: its request was just recorded, so it must NOT withdraw. */
     private void doLogoffForInstall() {
         doLogoffImpl(true);
@@ -8901,6 +8935,29 @@ public class ProfileActivity extends Activity {
         return "Code redeemed.";
     }
 
+    /** NWP-20261214-09: the claim screen's line while the save that starts a bigger plan runs. */
+    static final String CLAIM_UPGRADE_STARTING = "Code redeemed \u2014 starting your bigger plan\u2026";
+
+    /** NWP-20261214-09: does this GET-BILLING reply say a bigger purchase is waiting (upgrade=1)? The agent answers,
+     *  as it does for pending=: the chooser cannot tell a bigger purchase from a stacked one. */
+    static boolean claimUpgradeWaiting(String billingReply) {
+        if (billingReply == null || !billingReply.trim().startsWith("OK")) return false;
+        for (String tok : billingReply.trim().split("\\s+")) {
+            if (tok.equals("upgrade=1")) return true;
+        }
+        return false;
+    }
+
+    /** NWP-20261214-09: the claim screen's line once the save after a bigger code answered, from the GET-BILLING read
+     *  after it. Still waiting (offline, or the save did not land) -> it starts at the next save; otherwise it is on. */
+    static String claimUpgradeText(String billingReply) {
+        if (billingReply == null || !billingReply.trim().startsWith("OK")) return "Code redeemed.";
+        if (claimUpgradeWaiting(billingReply)) {
+            return "Code redeemed \u2014 your bigger plan starts at the next save, within a few minutes.";
+        }
+        return "Code redeemed \u2014 your bigger plan is on. Storage shows its size and end date.";
+    }
+
     /** The Add-credits screen's line for a CLAIM reply that is not OK. Lifted out of the screen so the javac suite can
      *  pin it (round 9). ERR-RESTARTING (NWP-20261010-10): a restart without saving is pending, so this session is
      *  about to end; the daemon refused before redeeming, and the code belongs in the NEXT session, not "in a minute". */
@@ -9778,7 +9835,7 @@ public class ProfileActivity extends Activity {
                 }
                 occupiedBytes = occ;
                 paintCap.run();
-                if (lastBill[0] != null) body.setText(formatBilling(lastBill[0], lastEnt[0]));
+                if (lastBill[0] != null) body.setText(billingShown(formatBilling(lastBill[0], lastEnt[0])));
             });
         }).start();
         occupiedBytes = -1;
@@ -9800,7 +9857,7 @@ public class ProfileActivity extends Activity {
         // whichever lands last paints last, and neither waits for the other.
         new Thread(() -> {
             final String billReply = sendDaemon("GET-BILLING\n").trim();
-            runOnUiThread(() -> { lastBill[0] = billReply; lastEnt[0] = -1; body.setText(formatBilling(billReply, -1)); });
+            runOnUiThread(() -> { lastBill[0] = billReply; lastEnt[0] = -1; body.setText(billingShown(formatBilling(billReply, -1))); });
             final String entReply = sendDaemon("GET-ENTITLEMENT\n").trim();
             final CharSequence cov = formatCoverage(entReply);
             final long ent = entitledFrom(entReply);
@@ -9809,7 +9866,7 @@ public class ProfileActivity extends Activity {
                 lastBill[0] = billReply;
                 lastEnt[0] = ent;
                 covered[0] = DataTab.coveredFrom(entReply); paintCap.run();
-                body.setText(formatBilling(billReply, ent));
+                body.setText(billingShown(formatBilling(billReply, ent)));
                 // The affordance is a REPORT, not a retry: nothing the user taps on this device moves a grant that
                 // lives on the server under a key this profile no longer presents. ProfileActivity's own rule is
                 // that a message may ask the reader to retry the thing they were doing ON THIS DEVICE and nothing
@@ -9843,7 +9900,7 @@ public class ProfileActivity extends Activity {
                                     // so the summary repaints from its last reply. A second GET-BILLING
                                     // that failed ("") would paint a live plan as the free tier, and
                                     // every GET-USAGE repaint after it would repeat that.
-                                    if (lastBill[0] != null) body.setText(formatBilling(lastBill[0], lastEnt[0]));
+                                    if (lastBill[0] != null) body.setText(billingShown(formatBilling(lastBill[0], lastEnt[0])));
                                 } else {
                                     repairNote[0] = new TextView(this);
                                     repairNote[0].setTextColor(MUTED);
@@ -10191,9 +10248,17 @@ public class ProfileActivity extends Activity {
         // total and the difference reads as slack the user could reclaim by turning things off -- when in fact
         // it is recent backups plus data shared between apps, which no single row can free. Showing it is what
         // lets the arithmetic on this screen be checked rather than taken on trust.
-        if (si.storeMeasured && si.storeOther > 0) {
-            list.addView(storageInfoRow("Recent backups and shared data", humanBytes(si.storeOther)
-                    + " of your plan · not any one app's, so turning apps off won't free it", null),
+        // NWP-20261214-08: when the daemon measured the rollback history, the earlier versions get their own row, so a
+        // plan that grows while nothing new is kept says why; the rest keeps the remainder's words.
+        final long[] rem = DataTab.remainder(si.storeOther, si.snapAuto, si.snapManual, si.snapMeasured);
+        if (rem[0] > 0) {
+            list.addView(storageInfoRow(DataTab.VERSIONS_TITLE, DataTab.versionsLine(humanBytes(rem[0]),
+                    rem[1] > 0 ? humanBytes(rem[1]) : null), null),
+                    new LinearLayout.LayoutParams(MATCH, WRAP));
+        }
+        if (si.storeMeasured && rem[2] > 0) {
+            list.addView(storageInfoRow(rem[0] < 0 ? DataTab.REMAINDER_TITLE : DataTab.OTHER_TITLE,
+                    humanBytes(rem[2]) + DataTab.OTHER_TAIL, null),
                     new LinearLayout.LayoutParams(MATCH, WRAP));
         }
         if (si.cacheBytes > 0) {
@@ -11098,11 +11163,15 @@ public class ProfileActivity extends Activity {
                     } else {
                         // NWP-20261014-33: a claim only FUNDS the wallet; the plan starts after the activation-jitter
                         // window, so what to say depends on what the wallet reports now (read off the UI thread).
+                        // NWP-20261214-09: a BIGGER plan starts at the save below (upgrade=1), so the screen says it is
+                        // starting and, once that save answers, that it is on -- never that a purchase is waiting.
                         new Thread(() -> {
-                            final String doneText = claimDoneText(sendDaemon("GET-BILLING\n"));
+                            final String billing = sendDaemon("GET-BILLING\n");
+                            final boolean upgrade = claimUpgradeWaiting(billing);
+                            final String doneText = upgrade ? CLAIM_UPGRADE_STARTING : claimDoneText(billing);
                             runOnUiThread(() -> {
                                 msg.setTextColor(ACCENT);
-                                msg.setText(doneText);
+                                if (upgrade) StatusLine.busy(msg, doneText); else msg.setText(doneText);
                                 add.setText("Done");
                                 add.setEnabled(true);
                                 add.setOnClickListener(w -> showStorage()); // back to the refreshed Storage view
@@ -11116,6 +11185,13 @@ public class ProfileActivity extends Activity {
                             Log.i("NowhereChooser", "claim backup: " + (first.isEmpty() ? "none"
                                     : "OK".equals(first) || "BUSY".equals(first) ? first : "other")
                                     + " after the last ask (NWP-20261227-05)");
+                            if (upgrade) {
+                                final String after = claimUpgradeText(sendDaemon("GET-BILLING\n"));
+                                runOnUiThread(() -> {
+                                    msg.setTextColor(ACCENT);
+                                    msg.setText(after);
+                                });
+                            }
                         }).start();
                     }
                 });
@@ -11345,6 +11421,17 @@ public class ProfileActivity extends Activity {
      *  "bought through" line -- no days left, no "Expires", no wallet sentence -- until the gateway answers, so
      *  the first paint states nothing the second may have to withdraw (NWP-20260918-08/-09's rule: a pending
      *  state never renders as a settled answer). An unreachable gateway keeps -1, and so keeps that line. */
+    /** NWP-20261214-09: the plan summary as painted. Its "a purchase is waiting" paragraph (PlanChoice.waitingSpan) is
+     *  drawn in INK on the MUTED body: noticeable, the same size and weight. */
+    private static CharSequence billingShown(CharSequence t) {
+        final int[] w = PlanChoice.waitingSpan(t);
+        if (w == null) return t;
+        final android.text.SpannableString ss = new android.text.SpannableString(t);
+        ss.setSpan(new android.text.style.ForegroundColorSpan(INK), w[0], w[1],
+                android.text.Spannable.SPAN_EXCLUSIVE_EXCLUSIVE);
+        return ss;
+    }
+
     private CharSequence formatBilling(String r, long entitled) {
         if (r == null || !r.startsWith("OK")) {
             // ⚠ `r` IS THE LOCAL WALLET READ (GET-BILLING), NOT THE GATEWAY. See :4236 -- "GET-BILLING
@@ -11572,11 +11659,14 @@ public class ProfileActivity extends Activity {
         boolean waiting = pending > 0 || (credit > 0 && through < nowEp);
         if (waiting && !(through <= 0 && pending > 0)) { // that branch has already said it, as its headline
             if (through >= nowEp) {
-                // The renewal STACKS: the gateway adds the bought term after the live one's end (nowhere-cloud
-                // handleEntitledLease, "RENEWAL STACKS from the current expiry"; the decided model the #90 row
-                // names), so the wait costs nothing.
-                sb.append("\n\nAnother purchase is waiting to start — it starts shortly and is added on after "
-                        + "your current plan, so nothing is lost by the wait.");
+                // NWP-20261214-09: the phone cannot tell which purchase waits, so the line names both cases. A bigger
+                // plan skips the hold (docs/product-decisions.md, 2026-12-14) and the gateway converts the live plan's
+                // remaining time into it (2026-10-20); a smaller or equal one stacks after the live term. This line
+                // said only the second, and a customer who upsized read that the bigger plan would wait it out
+                // (ticket NW-0e3f356b4351).
+                sb.append("\n\nAnother purchase is waiting to start. A bigger plan starts within a few minutes, "
+                        + "and the time left on your current plan is added to it at its value. A smaller or equal "
+                        + "one is added on after your current plan. Nothing is lost by the wait.");
             } else {
                 sb.append("\n\nA purchase is waiting to start — it starts shortly. Your term is measured from "
                         + "when it starts, so nothing is lost by the wait.");
@@ -16179,6 +16269,10 @@ public class ProfileActivity extends Activity {
             final java.util.Map<String, Long> sizes = new java.util.HashMap<>();
             final java.util.Map<String, Boolean> side = new java.util.HashMap<>();
             final java.util.Set<String> noIcon = new java.util.HashSet<>(); // NWP-20261111-13: the rows with no launcher icon
+            // NWP-20261229-01: the keep modes in KEEP ORDER (readAppModes' file order) and every row's label, both read on
+            // this thread, so a keep-mode change re-lays the groups on the UI thread with no PackageManager work.
+            final java.util.LinkedHashMap<String, String> rowModes = new java.util.LinkedHashMap<>();
+            final java.util.Map<String, String> rowLabels = new java.util.HashMap<>();
             StoreInstaller.foldAppFirst(this); // NWP-20261012-06: old "Download first" marks lead the order, once
             // NWP-20261005-02: what an "Install pending apps now" tap would install -- the sweep's OWN list.
             final java.util.List<String> pendingAuto = UnarchiveService.pendingAutoApps(this, false);
@@ -16230,7 +16324,8 @@ public class ProfileActivity extends Activity {
                 final java.util.LinkedHashSet<String> keptNow;
                 final java.util.LinkedHashSet<String> offNow;
                 synchronized (StoreInstaller.APPKEEP_LOCK) {
-                    keptNow = readAppKeep();
+                    rowModes.putAll(readAppModes()); // NWP-20261229-01: one read gives the modes and the KEEP ORDER
+                    keptNow = new java.util.LinkedHashSet<>(rowModes.keySet());
                     offNow = explicitlyTurnedOff();
                 }
                 // #204/#206: a KEPT app is often NOT returned by queryIntentActivities(...,0) -- an on-demand app is
@@ -16300,17 +16395,13 @@ public class ProfileActivity extends Activity {
                     } catch (Throwable ignore) {}
                 }
                 // NWP-20261012-06: the kept apps first, in keep-set order -- the order the automatic install works
-                // through, and the order the user drags. keptFirst leaves every other row in the order the passes found
-                // it; the block below re-sorts those A to Z (NWP-20261016-48).
-                java.util.List<String> sorted = KeepOrder.keptFirst(pkgs, keptNow);
-                pkgs.clear();
-                pkgs.addAll(sorted);
-                // NWP-20261016-48: the rows after the kept block, A to Z by the label each row shows (the kept block keeps
-                // its dragged order, the install order). keptLabel is PackageManager work, so it runs here, on the list
-                // thread, as the Storage screen's label prefetch does.
-                final java.util.Map<String, String> otherLabels = new java.util.HashMap<>();
-                for (String p : pkgs) if (!keptNow.contains(p)) otherLabels.put(p, String.valueOf(keptLabel(p)));
-                java.util.List<String> listed = AppFilter.otherRowsAtoZ(pkgs, keptNow, otherLabels);
+                // through, and the order the user drags. NWP-20261229-01 (docs/product-decisions.md, 2026-12-10): in four
+                // groups by keep mode, Installed, Auto, On-demand, each in the KEEP ORDER (Auto's is the sweep's order),
+                // then Off A to Z by the label each row shows (NWP-20261016-48), all in AppsTab.ordered. keptLabel is
+                // PackageManager work, so it runs here, on the list thread, as the Storage screen's label prefetch does.
+                for (String p : pkgs) rowLabels.put(p, String.valueOf(keptLabel(p)));
+                java.util.List<String> listed =
+                        AppsTab.ordered(pkgs, new java.util.ArrayList<>(rowModes.keySet()), rowModes, rowLabels);
                 pkgs.clear();
                 pkgs.addAll(listed);
                 // NWP-20261012-06: each kept row's "Wake for notifications" state, here and not per row on the UI
@@ -16420,13 +16511,25 @@ public class ProfileActivity extends Activity {
                 };
                 recount.run();
                 chipScroll.setVisibility(View.VISIBLE);
+                // NWP-20261229-01 (RF-001): how this list re-lays its rows from the stored modes (relayYourApps), and
+                // no re-lay owed yet: the rows were just laid from one read of the file.
+                yourAppsRelayList = list;
+                yourAppsRelayOwed = false;
+                yourAppsRelay = modes -> {
+                    java.util.List<String> keepOrder = new java.util.ArrayList<>(modes.keySet());
+                    addYourAppsSections(list, AppsTab.ordered(pkgs, keepOrder, modes, rowLabels), modes);
+                    recount.run();
+                    applyYourAppsFilter(list, search.getText(), count, filter[0]);
+                };
                 // NWP-20261016-48: a mode change refreshes the summary and re-applies the search, so the count line and
                 // the reorder pause follow a row switched On or Off under a search. NWP-20261027-12: and, once the
                 // batch has drained, re-counts the pending Auto apps and redraws the install row. NWP-20261213-03: and recounts the chips.
+                // NWP-20261229-01: and, once drained, moves a row whose keep mode changed into its new group.
                 final Runnable onRowChange = () -> {
                     updateSummary.run();
                     // Only when drained: the enqueue call runs before setAppMode has written the keep-set.
                     if (MODE_PENDING.get() == 0) refreshPendingRow(ll, more, summary, pendingRowView, pendingShown, pendingTicket);
+                    if (MODE_PENDING.get() == 0) relayYourApps(list);
                     recount.run();
                     applyYourAppsFilter(list, search.getText(), count, filter[0]);
                 };
@@ -16436,7 +16539,7 @@ public class ProfileActivity extends Activity {
                 for (String p : pkgs)
                     list.addView(appKeepRow(p, sizes.get(p), Boolean.TRUE.equals(side.get(p)), onRowChange),
                             new LinearLayout.LayoutParams(MATCH, WRAP));
-                addYourAppsSections(list); // NWP-20261213-03: "Kept" above the kept rows, "Off" above the first row not kept
+                addYourAppsSections(list, pkgs, rowModes); // NWP-20261229-01: a header above each group's first row
                 applyYourAppsFilter(list, search.getText(), count, filter[0]); // NWP-20261016-48: a query typed while the list loaded
                 // NWP-20261117-40: the end of a sweep re-measures the sizes, redraws the summary line and recounts the
                 // install row. Before, only a drained mode change did, so after "Install pending apps now" the open
@@ -17178,38 +17281,100 @@ public class ProfileActivity extends Activity {
         // NWP-20261213-03, UI thread only: the row's keep mode as last painted (null: Off), what AppsTab.passes tests.
         // searching above is also set while a filter other than All is chosen, so a repaint keeps the handle hidden.
         String mode;
+        // NWP-20261229-01, UI thread only: the group the row sits in, from the stored mode when the list was last laid
+        // out (addYourAppsSections). A drag, a Move and the order write stay inside it.
+        AppsTab.Group group;
         KeepRowTag(String pkg) { this.pkg = pkg; }
     }
 
-    /** NWP-20261213-03: a Your apps section header ("Kept · 93", "Off · 7"). Never a KeepRowTag, so writeKeepOrder and
-     *  keepRowPosition skip it as they skip every child that is not a row; Move up / Move down step over it to the next
-     *  row (keepRowMoveTarget). */
+    /** NWP-20261213-03: a Your apps section header ("Auto · 12", "Off · 7"). Never a KeepRowTag, so writeKeepOrder and
+     *  keepRowPosition skip it as they skip every child that is not a row. NWP-20261229-01: it carries its group, and
+     *  it is a group boundary: Move up / Move down never step over it (keepRowMoveTarget), and a drag stays below it. */
     private static final class SectionTag {
-        final String word;
-        final boolean kept;
-        SectionTag(String word, boolean kept) { this.word = word; this.kept = kept; }
+        final AppsTab.Group group;
+        SectionTag(AppsTab.Group group) { this.group = group; }
     }
 
-    /** NWP-20261213-03: puts the section headers in the landed list: "Kept" as its first child, "Off" before the first
-     *  row not kept. A section with no row shows no header: recountYourAppsSections hides it. The Kept header is there
-     *  even with no kept row, so a row switched to Auto this visit and dragged up lands under it (keepOrderDrag's
-     *  clamp) and the header shows with its count. A row switched On or Off this visit stays where it is until the
-     *  next visit, as before; the headers count what shows under them. */
-    private void addYourAppsSections(LinearLayout list) {
-        int off = -1;
-        for (int i = 0; i < list.getChildCount(); i++) {
-            Object t = list.getChildAt(i).getTag();
-            if (t instanceof KeepRowTag && !((KeepRowTag) t).kept) { off = i; break; }
+    /** NWP-20261229-01 (docs/product-decisions.md, 2026-12-10): lays the Your apps rows out in order (AppsTab.ordered's)
+     *  with one header before each group's first row, Installed, Auto, On-demand, Off; a group with no row has no
+     *  header. Each row's group comes from modes, the stored keep modes. The rows are MOVED, never rebuilt, so each keeps
+     *  its listeners and its paint; the old headers go and new ones are put in. Runs when the rows land and after a
+     *  drained keep-mode change (relayYourApps); recountYourAppsSections then counts what shows under each header. */
+    private void addYourAppsSections(LinearLayout list, java.util.List<String> order, java.util.Map<String, String> modes) {
+        java.util.Map<String, View> rows = new java.util.HashMap<>();
+        for (int i = list.getChildCount() - 1; i >= 0; i--) {
+            View c = list.getChildAt(i);
+            Object t = c.getTag();
+            if (t instanceof SectionTag) list.removeViewAt(i);
+            else if (t instanceof KeepRowTag) rows.put(((KeepRowTag) t).pkg, c);
         }
-        if (off >= 0) list.addView(yourAppsSection(AppsTab.OFF_HEADER, false), off);
-        if (list.getChildCount() > 0) list.addView(yourAppsSection(AppsTab.KEPT, true), 0);
+        int at = 0;
+        AppsTab.Group last = null;
+        for (String p : order) {
+            View row = rows.remove(p);
+            if (row == null) continue;
+            AppsTab.Group g = AppsTab.groupOf(modes.get(p));
+            ((KeepRowTag) row.getTag()).group = g;
+            if (g != last) {
+                list.addView(yourAppsSection(g), at++);
+                last = g;
+            }
+            if (list.getChildAt(at) != row) {
+                list.removeView(row);
+                list.addView(row, at);
+            }
+            at++;
+        }
+    }
+
+    /** NWP-20261229-01 (RF-001), UI thread only: the Your apps list on screen, how it re-lays its rows from a read of
+     *  the stored modes (set by showYourApps), and whether a drained keep-mode change still owes it a re-lay. */
+    private LinearLayout yourAppsRelayList;
+    private java.util.function.Consumer<java.util.Map<String, String>> yourAppsRelay;
+    private boolean yourAppsRelayOwed;
+    /** NWP-20261229-01 (RF-002), UI thread only: bumped by each relayYourApps, so only the newest re-lay is applied. Two
+     *  drained keep-mode changes can ask before either read lands; the older read, applied last or first, must not
+     *  clear the debt the newer one owes, or a row stays in the group its mode left. */
+    private int yourAppsRelays;
+
+    /** NWP-20261229-01: after a drained keep-mode change, the rows re-laid from the stored modes, read anew, and the
+     *  labels the list thread read: a row whose mode changed moves to its group, every other row keeps its relative
+     *  place, and the headers and chips are recounted. No PackageManager work.
+     *  RF-001: the modes are read on KEEP_ROW_WRITES, so behind every order write queued before this call, and the
+     *  re-lay is applied only when no later order write was made since (applyYourAppsRelay). Else the re-lay stays
+     *  owed and the last order write, once it lands, asks for it again (writeKeepOrder). So the rows always show the
+     *  order the file holds once the queue is idle, and the Auto group shows the sweep's order.
+     *  RF-002: each request takes its own number (yourAppsRelays), and only the newest is applied: KEEP_ROW_WRITES is one
+     *  thread, so the newest request reads the file last, and an older read never clears the debt it owes. */
+    private void relayYourApps(LinearLayout list) {
+        yourAppsRelayOwed = true;
+        final int relay = ++yourAppsRelays;
+        final int write = keepOrderWrites;
+        final android.content.Context app = getApplicationContext();
+        KEEP_ROW_WRITES.execute(() -> {
+            final java.util.LinkedHashMap<String, String> modes;
+            synchronized (StoreInstaller.APPKEEP_LOCK) {
+                modes = readAppModesIn(app.getFilesDir());
+            }
+            runOnUiThread(() -> applyYourAppsRelay(list, relay, write, modes));
+        });
+    }
+
+    /** NWP-20261229-01 (RF-001), UI thread: a re-lay read by relayYourApps, applied only while it is still owed, the list
+     *  is the one on screen, and no order write was made after the read was queued. RF-002: and only when it is the
+     *  newest request, so an older read can neither show older modes nor clear a newer request's debt. */
+    private void applyYourAppsRelay(LinearLayout list, int relay, int write, java.util.Map<String, String> modes) {
+        if (isFinishing() || isDestroyed() || !list.isAttachedToWindow()) return;
+        if (!yourAppsRelayOwed || relay != yourAppsRelays || list != yourAppsRelayList || write != keepOrderWrites) return;
+        yourAppsRelayOwed = false;
+        yourAppsRelay.accept(modes);
     }
 
     /** NWP-20261213-03: one section header, 11sp in capitals and the subtle role, its text set by applyYourAppsFilter. */
-    private TextView yourAppsSection(String word, boolean kept) {
+    private TextView yourAppsSection(AppsTab.Group group) {
         TextView h = new TextView(this);
-        h.setTag(new SectionTag(word, kept));
-        h.setText(word);
+        h.setTag(new SectionTag(group));
+        h.setText(group.word);
         h.setAllCaps(true);
         h.setTextColor(GatePalette.active().subtle);
         h.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
@@ -17222,13 +17387,13 @@ public class ProfileActivity extends Activity {
     /** NWP-20261213-03: a header's text from the rows shown under it, and GONE with none. */
     private static void showYourAppsSection(View header, int shown) {
         if (header == null) return;
-        ((TextView) header).setText(AppsTab.header(((SectionTag) header.getTag()).word, shown));
+        ((TextView) header).setText(AppsTab.header(((SectionTag) header.getTag()).group.word, shown));
         header.setVisibility(shown > 0 ? View.VISIBLE : View.GONE);
     }
 
     /** NWP-20261213-03: every section header's text and visibility from the rows that show under it now
-     *  (AppsTab.sectionCounts). Runs after each filter pass and each move of a drag, so a newly kept row dragged up
-     *  across the Off header leaves "Kept" one more and "Off" one fewer, and an Off header with no row left goes. */
+     *  (AppsTab.sectionCounts). Runs after each filter pass and each move of a drag, so a header whose rows a search or
+     *  a filter hides goes, and comes back with them. */
     private static void recountYourAppsSections(LinearLayout list) {
         int n = list.getChildCount();
         int[] kinds = new int[n];
@@ -17356,18 +17521,29 @@ public class ProfileActivity extends Activity {
 
     /** NWP-20261012-06: the list's rows, top to bottom, written as the keep order (on KEEP_ROW_WRITES). Rows that are
      *  not kept are passed too and simply match no line. The snapshot is taken here, on the UI thread.
+     *  NWP-20261229-01: only the rows of the moved row's group, written into that group's slots of the keep order
+     *  (StoreInstaller.reorderKeepLinesWithin), so every other group's lines keep their places. RF-001: with the group's
+     *  mode word, so a row whose keep mode changed before the write lands is left in its place, not moved as this group's.
      *  NWP-20261125-26: a failed write says so and redraws Your apps from nowhere-appkeep, so the rows never keep an
      *  order the file does not hold. */
-    private void writeKeepOrder(android.view.ViewGroup list) {
+    private void writeKeepOrder(android.view.ViewGroup list, AppsTab.Group group) {
         final java.util.List<String> order = new java.util.ArrayList<>();
         for (int i = 0; i < list.getChildCount(); i++) {
             Object t = list.getChildAt(i).getTag();
-            if (t instanceof KeepRowTag) order.add(((KeepRowTag) t).pkg);
+            if (t instanceof KeepRowTag && ((KeepRowTag) t).group == group) order.add(((KeepRowTag) t).pkg);
         }
         final int write = ++keepOrderWrites;
         final android.content.Context app = getApplicationContext();
+        final String mode = group.mode;
         KEEP_ROW_WRITES.execute(() -> {
-            if (StoreInstaller.reorderKeepLines(app, order)) return;
+            if (StoreInstaller.reorderKeepLinesWithin(app, order, mode)) {
+                // RF-001: a keep-mode change drained while this write waited; the last write asks for its re-lay again
+                runOnUiThread(() -> {
+                    if (!yourAppsRelayOwed || write != keepOrderWrites || list != yourAppsRelayList) return;
+                    relayYourApps(yourAppsRelayList);
+                });
+                return;
+            }
             runOnUiThread(() -> {
                 if (isFinishing() || isDestroyed()) return;
                 noticeSheet(PopupSheet.Tone.WARNING, KeepOrder.ORDER_NOT_SAVED);
@@ -17389,31 +17565,40 @@ public class ProfileActivity extends Activity {
     }
 
     /** NWP-20261213-03: the index of the kept row that this kept row trades places with on a move (d = -1 up, 1 down),
-     *  or -1. A section header between the two is stepped over (AppsTab.moveTarget), so a row switched to Auto this
-     *  visit, still below the Off header, can Move up, and the kept row above it can Move down (RF-003). */
+     *  or -1. NWP-20261229-01: only a kept row of the same group next to it (AppsTab.moveTarget): a header is a group
+     *  boundary, so a Move never leaves the group. */
     private static int keepRowMoveTarget(View row, int d) {
         if (!(row.getParent() instanceof android.view.ViewGroup)) return -1;
         if (!(row.getTag() instanceof KeepRowTag) || !((KeepRowTag) row.getTag()).kept) return -1;
         android.view.ViewGroup list = (android.view.ViewGroup) row.getParent();
         int[] kinds = new int[list.getChildCount()];
+        int[] groups = new int[kinds.length];
         for (int i = 0; i < kinds.length; i++) {
             Object t = list.getChildAt(i).getTag();
             kinds[i] = t instanceof SectionTag ? AppsTab.HEADER
                     : t instanceof KeepRowTag && ((KeepRowTag) t).kept ? AppsTab.KEPT_ROW : AppsTab.OTHER;
+            groups[i] = yourAppsGroupOf(t);
         }
-        return AppsTab.moveTarget(kinds, list.indexOfChild(row), d);
+        return AppsTab.moveTarget(kinds, groups, list.indexOfChild(row), d);
+    }
+
+    /** NWP-20261229-01: a list child's group as AppsTab counts it: a row's Group ordinal, -1 for any other child. */
+    private static int yourAppsGroupOf(Object tag) {
+        return tag instanceof KeepRowTag && ((KeepRowTag) tag).group != null ? ((KeepRowTag) tag).group.ordinal() : -1;
     }
 
     /** "Position n of m" among the kept rows, or null for a row that is not kept. The handle's state description,
-     *  computed each time TalkBack reads the node, so a move is heard as the new position when focus returns. */
+     *  computed each time TalkBack reads the node, so a move is heard as the new position when focus returns.
+     *  NWP-20261229-01: counted within the row's group, the rows it can move among. */
     private static String keepRowPosition(View row) {
         if (!(row.getParent() instanceof android.view.ViewGroup)) return null;
         if (!(row.getTag() instanceof KeepRowTag) || !((KeepRowTag) row.getTag()).kept) return null;
         android.view.ViewGroup list = (android.view.ViewGroup) row.getParent();
+        final AppsTab.Group g = ((KeepRowTag) row.getTag()).group;
         int n = 0, m = 0;
         for (int i = 0; i < list.getChildCount(); i++) {
             Object t = list.getChildAt(i).getTag();
-            if (!(t instanceof KeepRowTag) || !((KeepRowTag) t).kept) continue;
+            if (!(t instanceof KeepRowTag) || !((KeepRowTag) t).kept || ((KeepRowTag) t).group != g) continue;
             m++;
             if (list.getChildAt(i) == row) n = m;
         }
@@ -17427,8 +17612,8 @@ public class ProfileActivity extends Activity {
         int to = keepRowMoveTarget(row, d);
         if (to < 0) return false;
         android.view.ViewGroup list = (android.view.ViewGroup) row.getParent();
-        // NWP-20261213-03: the two rows trade places and every section header stays where it is, so a move across the
-        // Off header is one place in the keep order, as a move between two neighbours is (RF-003).
+        // NWP-20261213-03: the two rows trade places and every section header stays where it is. NWP-20261229-01: the
+        // two are neighbours in one group, and only that group's order is written.
         int lo = Math.min(list.indexOfChild(row), to), hi = Math.max(list.indexOfChild(row), to);
         View top = list.getChildAt(lo), bottom = list.getChildAt(hi);
         list.removeView(bottom);
@@ -17436,7 +17621,7 @@ public class ProfileActivity extends Activity {
         list.removeView(top);
         list.addView(top, hi);
         if (list instanceof LinearLayout) recountYourAppsSections((LinearLayout) list);
-        writeKeepOrder(list);
+        writeKeepOrder(list, ((KeepRowTag) row.getTag()).group);
         handle.post(() -> handle.performAccessibilityAction(
                 android.view.accessibility.AccessibilityNodeInfo.ACTION_ACCESSIBILITY_FOCUS, null));
         return true;
@@ -17534,11 +17719,11 @@ public class ProfileActivity extends Activity {
     private java.util.Set<String> yourAppsNoIcon = java.util.Collections.emptySet();
 
     /** NWP-20261012-06: drag-to-reorder for the Your apps list (framework drag and drop; the chooser has no
-     *  androidx). The dragged row moves live under the finger; a kept row never sinks below the last other kept row,
-     *  so the kept apps stay one block above the Off ones. Near the top or bottom of the screen the page scrolls.
-     *  When the drag ends, the kept rows' order is written to the keep-set off the UI thread
-     *  (StoreInstaller.reorderKeepLines): that is the order the automatic install works through, kept with the
-     *  profile. Rows that are not kept are passed too and simply match no line. */
+     *  androidx). The dragged row moves live under the finger. NWP-20261229-01: inside its own group only (Chester,
+     *  2026-12-10: "Yes, within group"): the drop is clamped to the group's rows (AppsTab.groupSpan, clampDrop), so it
+     *  never crosses a header. Near the top or bottom of the screen the page scrolls. When the drag ends, the group's
+     *  order is written into its slots of the keep-set off the UI thread (StoreInstaller.reorderKeepLinesWithin); the
+     *  Auto group's order is the order the automatic install works through, kept with the profile. */
     private View.OnDragListener keepOrderDrag(final LinearLayout list) {
         return (v, e) -> {
             Object ls = e.getLocalState();
@@ -17550,19 +17735,19 @@ public class ProfileActivity extends Activity {
                     return true;
                 case android.view.DragEvent.ACTION_DRAG_LOCATION: {
                     float y = e.getY();
-                    int to = 0, others = 0, lastKept = -1;
+                    int to = 0, others = 0;
+                    int[] groupOfOthers = new int[Math.max(0, list.getChildCount() - 1)];
                     for (int i = 0; i < list.getChildCount(); i++) {
                         View c = list.getChildAt(i);
                         if (c == dragged) continue;
                         if (y > (c.getTop() + c.getBottom()) / 2f) to++;
-                        if (c.getTag() instanceof KeepRowTag && ((KeepRowTag) c.getTag()).kept) lastKept = others;
+                        groupOfOthers[others] = yourAppsGroupOf(c.getTag());
                         others++;
                     }
-                    // indices among the other rows: never below the kept block, and never above a Kept header that
-                    // leads the list (NWP-20261213-03)
-                    int firstRow = list.getChildCount() > 0 && list.getChildAt(0).getTag() instanceof SectionTag
-                            && ((SectionTag) list.getChildAt(0).getTag()).kept ? 1 : 0;
-                    to = AppsTab.clampDrop(to, firstRow, lastKept);
+                    // indices among the other rows: inside the dragged row's group, never across a header
+                    // (NWP-20261229-01); a group of one stays where it is
+                    int[] span = AppsTab.groupSpan(groupOfOthers, yourAppsGroupOf(dragged.getTag()));
+                    to = span[0] < 0 ? list.indexOfChild(dragged) : AppsTab.clampDrop(to, span[0], span[1] + 1);
                     if (to != list.indexOfChild(dragged)) {
                         list.removeView(dragged);
                         list.addView(dragged, to);
@@ -17583,7 +17768,7 @@ public class ProfileActivity extends Activity {
                 }
                 case android.view.DragEvent.ACTION_DRAG_ENDED:
                     dragged.setAlpha(1f);
-                    writeKeepOrder(list);
+                    writeKeepOrder(list, ((KeepRowTag) dragged.getTag()).group);
                     return true;
                 default:
                     return true;
@@ -18018,6 +18203,10 @@ public class ProfileActivity extends Activity {
          *  whose first code seal had simply not happened yet. Absent from an older daemon -> false -> the
          *  screen makes no claim at all, which is the safe direction. */
         boolean appsMeasured;
+        /** NWP-20261214-08: what only the automatic saves and only the Back up now saves keep (the breakdown's
+         *  snap_auto and snap_manual), parts of storeTotal; read only with snapMeasured. */
+        long snapAuto, snapManual;
+        boolean snapMeasured;
         /** NWP-20261125-09: the top-level folders in the daemon's order; their bytes sum to mediaBytes. Absent from
          *  an older daemon -> empty -> the screen draws the one "Your photos, videos and files" row as before.
          *  foldersMeasured says the store figures are real; false -> each folder row says what it said before. */
@@ -18046,6 +18235,10 @@ public class ProfileActivity extends Activity {
         si.storeOther    = o.optLong("store_other", 0);
         si.storeMeasured = o.optBoolean("store_measured", false);
         si.appsMeasured  = o.optBoolean("apps_measured", false);
+        // NWP-20261214-08: the rollback history's share of the plan. An older daemon omits them: not measured.
+        si.snapAuto      = o.optLong("snap_auto", 0);
+        si.snapManual    = o.optLong("snap_manual", 0);
+        si.snapMeasured  = o.optBoolean("snap_measured", false);
         org.json.JSONArray as = o.optJSONArray("apps");
         if (as == null) as = new org.json.JSONArray(); // a missing array renders an empty list, never a crash
         for (int i = 0; i < as.length(); i++) {

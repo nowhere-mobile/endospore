@@ -2,8 +2,8 @@
 # test-portable-root.sh [--mutate] -- NWP-20261223-09: portable Keystore keys, slice 1 (docs/portable-keys.md §7.1 and
 # §7.7 row 1): the key-root envelope in the vault (portable_root.go, the port_root field, its carryForward line).
 #
-# Go: `go test -run '^Test(PortRoot|VaultFieldsAreClassified)'` (portable_root_test.go, portable_stage_test.go,
-# portable_verbs_test.go,
+# Go: `go test -run '^Test(PortRoot|VaultFieldsAreClassified|PortRootEnrol)'` (portable_root_test.go,
+# portable_stage_test.go, portable_verbs_test.go, portable_enrol_test.go,
 # vault_fields_test.go), with fido2KeyAssertFn stubbed and counted. T2-T4 and T9 drive the real rotateVault and
 # recoverVault over a test store.
 # --mutate: each mutant must be CONVICTED by every test named for it (`--- FAIL: <test>`; a list is space-separated);
@@ -33,13 +33,21 @@
 #   S4 verifyVault skipped                                  TestPortRootSignInUnverified (T5)
 #   S5 the call removed from handleRoamIn                   TestPortRootSignInWired (T7)
 #   S6 ERR-NOTMPFS treated as staged                        TestPortRootSignInReplies (T4)
+# NWP-20261229-12 adds the envelope record of a key enrolled or removed later (portable_enrol.go, the two
+# publishKeyslotVault edits in fido2.go, §7.1 answer 16 (a)(i)). portable_enrol_test.go's TestPortRootEnrol* drive the
+# real enrollFido2 and removeFido2KeyTapped, with fido2KeyAssertFn failing the test if called:
+#   E1 the enrolment's record add removed                   TestPortRootEnrolAddsRecordFromDK
+#   E2 portEnrolRoot opens a record with a nil login        TestPortRootEnrolNeverAsserts
+#   E3 the removal's record drop removed                    TestPortRootEnrolRemoval
+#   E4 a record dropped when no key-root opens              TestPortRootEnrolRemoval
+#   E5 the DK-only envelope kept after the first record     TestPortRootEnrolAddsRecordFromDK
 set -uo pipefail
 cd "$(dirname "$0")"
 . ./suite-report.sh
 W=$(mktemp -d) || exit 2
 trap 'rm -rf "$W"' EXIT
 export TMPDIR="$W" GOTMPDIR="$W"
-RUN_RE='^Test(PortRoot|VaultFieldsAreClassified)'
+RUN_RE='^Test(PortRoot|VaultFieldsAreClassified|PortRootEnrol)'
 MUTATE=0
 [ "${1:-}" = --mutate ] && MUTATE=1
 
@@ -116,4 +124,15 @@ mut "S5 the call removed from handleRoamIn" TestPortRootSignInWired main.go \
   $'\t\tstagePortRootAtSignIn(dest, name, pass, uid, headVault, seKey)\n' ''
 mut "S6 ERR-NOTMPFS treated as staged" TestPortRootSignInReplies portable_stage.go \
   $'\tcase "ERR-NOTMPFS":\n\t\treturn "notmpfs"\n' $'\tcase "ERR-NOTMPFS":\n\t\treturn "staged"\n'
+mut "E1 the enrolment's record add removed" TestPortRootEnrolAddsRecordFromDK fido2.go \
+  $'\t\tportEnrolRecordAdd(cur, dk, [][]byte{fido2HMAC()}, slot, h)\n' ''
+mut "E2 portEnrolRoot opens a record with a nil login" TestPortRootEnrolNeverAsserts portable_enrol.go \
+  'portRootOpen(cur, dk, &portRootLogin{CredID: k.CredID, Salt: k.Salt, HMAC: h})' \
+  'portRootOpen(cur, dk, func() *portRootLogin { _ = k; return nil }())'
+mut "E3 the removal's record drop removed" TestPortRootEnrolRemoval fido2.go \
+  $'\t\tportEnrolRecordsRemove(cur, dk, hs, gone) ' $'\t\t_ = gone // '
+mut "E4 a record dropped when no key-root opens" TestPortRootEnrolRemoval portable_enrol.go \
+  $'\t\t\tclear(root)\n\t\t}\n' $'\t\t\tclear(root)\n\t\t} else {\n\t\t\tnp := portRootCopy(cur.PortRoot)\n\t\t\tnp.Keys = nil\n\t\t\tcur.PortRoot = &np\n\t\t}\n'
+mut "E5 the DK-only envelope kept after the first record" TestPortRootEnrolAddsRecordFromDK portable_root.go \
+  $'\tnp.DK = "" // while a security key is enrolled, the vault holds no DK-only envelope\n' ''
 [ "$fails" -eq 0 ] && echo "== all mutations convicted" || { echo "== $fails mutation(s) not convicted"; exit 1; }

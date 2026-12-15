@@ -2,9 +2,10 @@
 # test-publish-fdroid-index.sh [--mutate] -- publish-fdroid-index.sh refuses an index key that is not the agent's
 # indexPubKey BEFORE it trims, signs or uploads anything, and refuses an R2_DEST without rclone (NWP-20261103-08).
 # Step 1 hands the trim the vendor repository list (--vendors, default fdroid-vendor-repos.txt beside the script,
-# or $FDROID_VENDOR_REPOS), and a missing list fails before trim, sign or upload (NWP-20261223-10, P-V1/P-V2). What the
-# trim does with that list -- the parse, the certificate refusal, main winning a duplicate, the 90-day skip -- is
-# pinned by test_trim_fdroid_index.py (V1-V5), which runs the real trim; this suite stubs it.
+# or $FDROID_VENDOR_REPOS), step 2 hands the icon pack the same list (NWP-20261214-04, P-V3), and a missing list
+# fails before trim, sign or upload (NWP-20261223-10, P-V1/P-V2). What the trim does with that list -- the parse,
+# the certificate refusal, main winning a duplicate, the 90-day skip -- is pinned by test_trim_fdroid_index.py
+# (V1-V5), which runs the real trim; this suite stubs it.
 #
 # WHY. Step 3 verified the signatures against the key's OWN public half and step 5 uploaded with nothing comparing
 # it to index.go's indexPubKey (only the Endospore stage checked the baked set), so a cron run with the wrong key
@@ -70,6 +71,7 @@ S
 import sys, os
 open(sys.argv[2], "w").write("icons\n")
 open(os.environ["CALLS"], "a").write("icons\n")
+open(os.environ["CALLS"] + ".iargs", "w").write("\n".join(sys.argv[3:]) + "\n")
 S
   cat > "$d/sign-catalog.sh" <<'S'
 #!/bin/bash
@@ -86,7 +88,8 @@ S
 # run <tree> <pubkey> <path-dir> [VAR=val ...] -> RC, OUTP (stdout+stderr), CALLS_F, RCLONE_F, OUT
 run(){
   local t="$1" pub="$2" pd="$3"; shift 3
-  OUT="$t/out"; CALLS_F="$t/calls"; RCLONE_F="$t/rclone.log"; : > "$CALLS_F"; : > "$RCLONE_F"; rm -f "$CALLS_F.args"
+  OUT="$t/out"; CALLS_F="$t/calls"; RCLONE_F="$t/rclone.log"; : > "$CALLS_F"; : > "$RCLONE_F"
+  rm -f "$CALLS_F.args" "$CALLS_F.iargs"
   echo k > "$t/key"
   OUTP=$(env -i PATH="$pd" HOME="$t" CALLS="$CALLS_F" RCLONE_LOG="$RCLONE_F" STUB_PUB="$pub" \
       INDEX_SIGNING_KEY="$t/key" "$@" \
@@ -101,6 +104,10 @@ cases(){
   has "p1 lock pubkey" "$(cat "$OUT/fdroid-index.lock" 2>/dev/null)" "# index-pubkey: $AGENT_PUB"
   has "p1 SKIPPED" "$OUTP" "SKIPPED"
   is "p1 no rclone call" "$(cat "$RCLONE_F")" ""
+  # the DONE line sums the two artifacts' sizes; until 2026-12-14 its awk program was a syntax error and the line
+  # printed blank on every publish since 2026-08-01
+  hasnt "p1 DONE no awk error" "$OUTP" "awk:"
+  has "p1 DONE size" "$OUTP" "MB signed index+icons"
 
   # p2: a key that is not indexPubKey
   t=$(newtree "$script"); run "$t" "$OTHER_PUB" "$RBIN" R2_DEST=r:b/f
@@ -144,11 +151,16 @@ cases(){
   is "pv1 default --vendors" "$(cat "$CALLS_F.args" 2>/dev/null)" "--abi
 arm64-v8a
 --vendors
-$t/core/vendor-common/prebuilts/fdroid-vendor-repos.txt"
+$t/core/vendor-common/prebuilts/fdroid-vendor-repos.txt
+--prev
+$t/out/index.json"
   printf '# elsewhere\n' > "$t/other-vendors.txt"
   run "$t" "$AGENT_PUB" "$BIN" FDROID_VENDOR_REPOS="$t/other-vendors.txt"
   is "pv1 override exit 0" "$RC" 0
   is "pv1 override --vendors" "$(sed -n '/^--vendors$/{n;p;}' "$CALLS_F.args" 2>/dev/null)" "$t/other-vendors.txt"
+
+  # pv3: step 2 passes the icon pack the same list, so a vendor app's icon is fetched under that vendor's base
+  is "pv3 icons --vendors" "$(sed -n '/^--vendors$/{n;p;}' "$CALLS_F.iargs" 2>/dev/null)" "$t/other-vendors.txt"
 
   # pv2: a missing list fails before trim, sign or upload (the stub trim would accept any path)
   t=$(newtree "$script"); rm "$t/core/vendor-common/prebuilts/fdroid-vendor-repos.txt"
@@ -188,8 +200,11 @@ open(os.environ["DST"], "w").write(s)' || { no "$name mutant did not apply"; ret
   mutant F2 'a = s.index("PUB=$(bash \"$HERE/sign-catalog.sh\" pubkey"); b = s.index("mkdir -p \"$OUT\"\n"); blk = s[a:b]; s = s[:a] + s[b:]; i = s.index("echo \"=== [5/5]"); s = s[:i] + blk + s[i:]' "p2 nothing ran"
   mutant F3 's = s.replace("\"\"|*$\x27\\n\x27*) echo \"FATAL cannot read indexPubKey from $INDEX_GO\" >&2; exit 1 ;;", "\"\"|*$\x27\\n\x27*) ;;")' "p3 missing FATAL"
   mutant F4 's = s.replace("if [ -n \"${R2_DEST:-}\" ]; then\n  command -v rclone >/dev/null || { echo \"FATAL R2_DEST is set but rclone is not installed -- nothing uploaded\" >&2; exit 1; }\n", "if [ -n \"${R2_DEST:-}\" ] && command -v rclone >/dev/null; then\n")' "p4 exit 1"
-  mutant F6 's = s.replace(" --vendors \"$VENDORS\"\n", "\n")' "pv1 default --vendors"
+  mutant F6 's = s.replace(" --vendors \"$VENDORS\" --prev", " --prev")' "pv1 default --vendors"
+  mutant F8 's = s.replace(" --workers 24 --vendors \"$VENDORS\"\n", " --workers 24\n")' "pv3 icons --vendors"
+  mutant F10 'B = chr(92); s = s.replace("printf \"%.1f MB signed index+icons\", s", "printf " + B + "\"%.1f MB signed index+icons" + B + "\", s")' "p1 DONE"
   mutant F7 'a = s.index("[ -f \"$VENDORS\" ] ||"); b = s.index("\n", a) + 1; s = s[:a] + s[b:]' "pv2 missing exit 1"
+  mutant F9 's = s.replace(" --prev \"$OUT/index.json\"\n", "\n")' "pv1 default --vendors"
   mutant F5 's = s.replace("for f in index.json index.json.sig icons.pack icons.pack.sig; do\n    rclone", "for f in index.json index.json.sig icons.pack; do\n    rclone")' "p5 four copyto calls"
 fi
 

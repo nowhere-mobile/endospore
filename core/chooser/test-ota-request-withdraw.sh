@@ -80,8 +80,9 @@ suite() {
   if [ "$n_impl_f" = 1 ] && [ "$n_impl_t" = 1 ] && grep -q 'doLogoffImpl(false)' "$tmp/plain.java" && grep -q 'doLogoffImpl(true)' "$tmp/forinstall.java"; then
     ok "doLogoffImpl(false) only in doLogoff(), doLogoffImpl(true) only in doLogoffForInstall()"
   else no "doLogoffImpl is reached from somewhere else ($n_impl_f false / $n_impl_t true)"; fi
-  # doLogoff() call sites (plus its definition): onCreate auto, onNewIntent auto (NWP-20261113-02), the Profile button x2,
-  # the drop-and-sign-out dialog, the KEY-END retry (NWP-20261111-07).
+  # doLogoff() call sites (plus its definition): onCreate auto, onNewIntent auto (NWP-20261113-02), logoffTapped's two
+  # (the Log off buttons: at once, or after the in-call sheet's "End call and log off", NWP-20261229-23), the
+  # drop-and-sign-out dialog, the KEY-END retry (NWP-20261111-07).
   # a method reference (runOnUiThread(this::doLogoff), NWP-20261029-19) is a call site too
   n_plain=$(( $(grep -c 'doLogoff()' "$tmp/code.java") + $(grep -cE 'this::doLogoff([^A-Za-z0-9_]|$)' "$tmp/code.java") ))
   if [ "$n_plain" = 7 ]; then ok "doLogoff(): its definition and 6 call sites (the KEY-END retry, NWP-20261111-07; onNewIntent auto, NWP-20261113-02) -- all withdrawing"

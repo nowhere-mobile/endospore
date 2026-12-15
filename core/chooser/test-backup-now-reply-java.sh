@@ -150,6 +150,7 @@ mut "Q12 the extra is dropped from postBackNowRefused (pin A4)" ch 's/(static vo
 mut "Q13 the refused prompt drops the stamp (the PROMPT-arm pin)" rx 's/BackupNowReply\.body\(reply\), reconnectAt\)/BackupNowReply.body(reply), 0L)/' || fails=$((fails+1))
 mut "Q14 doBackup refuses a joined reply (pin A5)" pa 's/if \(r\.startsWith\("OK"\) \|\| joined\) \{/if (r.startsWith("OK")) {/' || fails=$((fails+1))
 mut "Q15 a joined reply prints the verdict (pin A6)" pa 's/if \(joined\) \{\n.*?loadSealDelta\(\);\n\s*return;\n\s*\}\n\s*//s' || fails=$((fails+1))
+mut "Q16 the queued reply read as PROMPT (case action [BUSY session-lock-queued])" br 's/ \|\| queued\(reply\)\) return SAVING;/) return SAVING;/' || fails=$((fails+1))
 mut "D1 the BACKUP arm falls through (pin A7)"    mg 's/(if name == "BACKUP" \{\n(?:(?!\n\t\}\n).)*?)\n\t\treturn\n\t\}/$1\n\t}/s' || fails=$((fails+1))
 mut "D2 a second verb read (pin A7)"              mg 's/(func handleLogin\(conn net\.Conn, dest string\) \{.*?name = strings\.TrimRight\(name, "\\r\\n"\)\n)/$1\tname, _ = r.ReadString(\x27\\n\x27)\n/s' || fails=$((fails+1))
 [ "$fails" -eq 0 ] && echo "== all mutations convicted" || { echo "== $fails mutation(s) not convicted"; exit 1; }

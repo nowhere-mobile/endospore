@@ -106,30 +106,30 @@ suite() {
   for sh in $shs; do
     local t="[$sh]"
     # P1 all calls succeed and read back
-    cs P1 0 0 0 0 0 hostname dns.mullvad.net
+    cs P1 0 0 0 0 0 hostname dns.quad9.net
     chk "$t P1 script ran to its end, no unexpected getprop" "$([ "$RC" = 0 ] && [ ! -e "$d/unexpected" ] && [ -f "$log" ] && echo 0 || echo 1)"
-    chk "$t P1 five rc=0 / DNS lines, no WARN" "$(has 'keyguard disable rc=0' && has 'private DNS = DoT dns.mullvad.net' && has 'setupwizard disable rc=0' && has 'geolocation tz detection default rc=0' && has 'launched gate to clear stopped-state rc=0' && ! has WARN && echo 0 || echo 1)"
+    chk "$t P1 five rc=0 / DNS lines, no WARN" "$(has 'keyguard disable rc=0' && has 'private DNS = DoT dns.quad9.net' && has 'setupwizard disable rc=0' && has 'geolocation tz detection default rc=0' && has 'launched gate to clear stopped-state rc=0' && ! has WARN && echo 0 || echo 1)"
     chk "$t P1 the old unchecked wording is gone" "$(! has 'keyguard disabled (' && ! has 'setupwizard disabled on user 0' && ! has 'defaulted ON' && echo 0 || echo 1)"
     # P2 locksettings fails
-    cs P2 1 0 0 0 0 hostname dns.mullvad.net
+    cs P2 1 0 0 0 0 hostname dns.quad9.net
     chk "$t P2 locksettings rc 1 -> keyguard disable rc=1" "$(has 'keyguard disable rc=1' && ! has 'keyguard disable rc=0' && echo 0 || echo 1)"
     # P3 DNS read-back empty
     cs P3 0 0 0 0 0 "" ""
-    chk "$t P3 empty read-back -> WARN naming both values, no DoT line" "$(has 'WARN private DNS NOT applied -- mode= want=hostname, specifier= want=dns.mullvad.net' && ! has 'private DNS = DoT' && echo 0 || echo 1)"
+    chk "$t P3 empty read-back -> WARN naming both values, no DoT line" "$(has 'WARN private DNS NOT applied -- mode= want=hostname, specifier= want=dns.quad9.net' && ! has 'private DNS = DoT' && echo 0 || echo 1)"
     cs P3b 0 0 0 0 0 hostname ""
-    chk "$t P3b mode right, specifier empty -> WARN, no DoT line" "$(has 'WARN private DNS NOT applied -- mode=hostname want=hostname, specifier= want=dns.mullvad.net' && ! has 'private DNS = DoT' && echo 0 || echo 1)"
+    chk "$t P3b mode right, specifier empty -> WARN, no DoT line" "$(has 'WARN private DNS NOT applied -- mode=hostname want=hostname, specifier= want=dns.quad9.net' && ! has 'private DNS = DoT' && echo 0 || echo 1)"
     # P4 wizard absent
-    cs P4 0 0 0 1 0 hostname dns.mullvad.net
+    cs P4 0 0 0 1 0 hostname dns.quad9.net
     chk "$t P4 wizard absent -> the 'no LineageOS setup wizard' line" "$(has 'no LineageOS setup wizard on this build -- nothing to disable' && ! has 'setupwizard disable rc=' && echo 0 || echo 1)"
     chk "$t P4 ... and NO pm disable-user call" "$([ "$(n_calls 'pm disable-user')" = 0 ] && echo 0 || echo 1)"
     # P5 wizard present
-    cs P5 0 0 0 0 3 hostname dns.mullvad.net
+    cs P5 0 0 0 0 3 hostname dns.quad9.net
     chk "$t P5 present -> exactly one pm disable-user --user 0 org.lineageos.setupwizard, rc logged" "$([ "$(n_calls 'pm disable-user --user 0 org.lineageos.setupwizard')" = 1 ] && has 'setupwizard disable rc=3' && ! has 'no LineageOS setup wizard' && echo 0 || echo 1)"
     # P6 device_config 2, am 1
-    cs P6 0 2 1 0 0 hostname dns.mullvad.net
+    cs P6 0 2 1 0 0 hostname dns.quad9.net
     chk "$t P6 device_config rc 2 and am rc 1 both logged" "$(has 'geolocation tz detection default rc=2' && has 'launched gate to clear stopped-state rc=1' && echo 0 || echo 1)"
     # P7 stdio
-    cs P7 0 0 0 0 0 hostname dns.mullvad.net
+    cs P7 0 0 0 0 0 hostname dns.quad9.net
     chk "$t P7 every wrapped command was called" "$([ "$(n_calls 'locksettings set-disabled true')" = 1 ] && [ "$(n_calls 'pm path org.lineageos.setupwizard')" = 1 ] && [ "$(n_calls 'device_config put system_time')" = 1 ] && [ "$(n_calls 'settings get global private_dns_mode')" = 1 ] && [ "$(n_calls 'settings get global private_dns_specifier')" = 1 ] && echo 0 || echo 1)"
     if [ "$FDCHECK" = yes ]; then
       local bad=0 line f1 f2 f3 rest cmd
@@ -191,8 +191,8 @@ if [ "$MUTATE" = yes ]; then
     done
     rm -f "$mf"
   }
-  mutate 'M1 the DNS line is unconditional' 's@^if \[ "\$_dnsmode" = hostname \].*?\nelse\n.*?\nfi\n@echo "[provision] private DNS = DoT dns.mullvad.net (no-log) \$(date)" >> "\$LOG"\n@ms'
-  mutate 'M2 the read-back compares only the mode' 's@ && \[ "\$_dnsspec" = dns\.mullvad\.net \]@@'
+  mutate 'M1 the DNS line is unconditional' 's@^if \[ "\$_dnsmode" = hostname \].*?\nelse\n.*?\nfi\n@echo "[provision] private DNS = DoT dns.quad9.net \$(date)" >> "\$LOG"\n@ms'
+  mutate 'M2 the read-back compares only the mode' 's@ && \[ "\$_dnsspec" = dns\.quad9\.net \]@@'
   mutate 'M3 the wizard is disabled without the probe' 's@^if pm path org\.lineageos\.setupwizard [^\n]*; then$@if true; then@m'
   mutate 'M4 the keyguard rc is a literal 0' 's@(locksettings set-disabled true </dev/null >/dev/null 2>&1\n_rc=)\$\?@${1}0@'
   mutate 'M5 a cmd drops its </dev/null' 's@locksettings set-disabled true </dev/null @locksettings set-disabled true @'

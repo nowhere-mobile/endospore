@@ -331,6 +331,13 @@ func billingLine(walletPath string) string {
 	if w.planPending() {
 		line += " pending=1"
 	}
+	// NWP-20261214-09: the waiting purchase is BIGGER than the live plan, so the next save starts it (upgradeWaiting:
+	// periodicRenewalDue, and planPurchase skips the activation hold). The redeem screen reads this to wait for the save
+	// it runs anyway and say the plan is on, instead of telling the customer one is waiting. The agent answers, for
+	// the reason pending= above gives; emitted only when true, and an older chooser ignores the key.
+	if w.upgradeWaiting(nowEpoch()) {
+		line += " upgrade=1"
+	}
 	// NWP-20261103-05 (Q147): SAY THAT THE PLAN IS STILL MOVING, from the phone's own record of the change
 	// alone. The gateway's 0 for a cooled-down rebind stays indistinguishable from "nothing to move" (no wire
 	// change), so the only thing the phone can know is that IT left a carry unsettled, and when. Emitted only
@@ -437,7 +444,7 @@ const epochsPerPeriod = 30
 // LEARNED the plan (AccountPlanGB set, PlanGB never written here, because recordPlan runs only where the
 // claim was redeemed) failed `w.PlanGB <= 0` and reported its raw balance -- zero -- for a live paid term.
 func displayCredit(w *Wallet, nowEp int64) int {
-	gb := planSizeForDisplay(w)
+	gb := planSizeAt(w, nowEp)
 	if gb <= 0 || w.PaidThrough <= nowEp {
 		return w.balance()
 	}
@@ -1333,10 +1340,14 @@ func (w *Wallet) planPurchase(nowEp int64, overFree bool) (gb int, periods int64
 	}
 	// Hold inside the jitter window -- UNLESS data is actually at risk: a profile over the free allowance AND with no
 	// live bought term (PaidThrough <= now) is one sweep away from losing bytes. A live term covers the data, so an
-	// early renewal or top-up waits out its hold like any other purchase (h60 #13). PaidThrough moves only on a bought
+	// early renewal or a smaller or equal top-up waits out its hold like any other purchase (h60 #13); a bigger one does
+	// not (isUpgrade). PaidThrough moves only on a bought
 	// term (recordCoverage behind leaseBoughtCoverage), so a free window never counts.
 	atRisk := overFree && w.PaidThrough <= nowEp
-	if w.ActivateAfter > nowEp && !atRisk {
+	// NWP-20261214-09 (docs/product-decisions.md, 2026-12-14, "a bigger plan starts at once ..."): an upgrade skips the
+	// hold too. The 2026-10-20 decision says a bigger plan starts immediately, and the hold made it wait up to about four
+	// days at the smaller size, the days a customer who upsized for room needs it most (ticket NW-0e3f356b4351).
+	if w.ActivateAfter > nowEp && !atRisk && !w.isUpgrade(gbWant, nowEp) {
 		return 0, 0, nil, nil
 	}
 	p, b, ok := w.choosePayment(gbWant * int(perWant))
@@ -1349,6 +1360,19 @@ func (w *Wallet) planPurchase(nowEp int64, overFree bool) (gb int, periods int64
 		return 0, 0, nil, nil
 	}
 	return gbWant, perWant, p, b
+}
+
+// isUpgrade is true when the purchase waiting to start is bigger than the plan the account is running: a live bought
+// term (PaidThrough after now) whose size the gateway has told this phone (AccountPlanGB). An unknown size is not an
+// upgrade, so that purchase waits out its hold as before. The cost is the one the 2026-12-14 decision accepts: an
+// upgrade's start lines up in time with its sale, which the hold existed to blur.
+func (w *Wallet) isUpgrade(gb int, nowEp int64) bool {
+	return w.PaidThrough > nowEp && w.AccountPlanGB > 0 && gb > w.AccountPlanGB
+}
+
+// upgradeWaiting is true while a funded purchase bigger than the running plan has not started.
+func (w *Wallet) upgradeWaiting(nowEp int64) bool {
+	return w.planPending() && w.isUpgrade(w.PlanGB, nowEp)
 }
 
 // learnPlanSize adopts the gateway's view of the account's plan size. It answers, from the account, a
@@ -1428,8 +1452,17 @@ func planStepsWire(steps []leasePlanStep) string {
 // gateway does not have, and showing the account's older size would tell someone who bought 50 GB minutes
 // ago that they have 10 -- for up to two days, since activation waits out the privacy jitter. planPending
 // is exactly "funded and not yet activated", and it is self-limiting: activation spends the signatures.
-func planSizeForDisplay(w *Wallet) int {
+func planSizeForDisplay(w *Wallet) int { return planSizeAt(w, nowEpoch()) }
+
+// planSizeAt is planSizeForDisplay at nowEp, so displayCredit reads the size on the same clock as the term it prices.
+func planSizeAt(w *Wallet, nowEp int64) int {
 	if w.AccountPlanGB > 0 && !w.planPending() {
+		return w.AccountPlanGB
+	}
+	// NWP-20261214-09: a purchase waiting behind a live term is not the plan yet. The line beside the size is that live
+	// term's end (through=), so naming the waiting size there read "100 GB plan · 76 days left" on a 50 GB plan with 76
+	// days left (ticket NW-0e3f356b4351). The live plan's size is shown; pending=1 says another is waiting.
+	if w.AccountPlanGB > 0 && w.PaidThrough > nowEp {
 		return w.AccountPlanGB
 	}
 	return w.PlanGB
@@ -2687,6 +2720,15 @@ func scopeFootprint(base, scope, pass string, se []byte, refs map[string]int64) 
 // AND keyed by the passphrase (deriveKey(name#scope, pass)). A caller holding only the code would enumerate
 // the vault and silently miss every scope -- the same short-list failure in a new costume.
 func scopeFootprintRec(base, scope, pass string, se, recEntropy []byte, refs map[string]int64) (blind bool) {
+	return scopeFootprintSink(base, scope, pass, se, recEntropy, refs, nil)
+}
+
+// scopeFootprintSink is scopeFootprintRec with somewhere else to put each retained snapshot's refs (NWP-20261214-08).
+// hist nil is scopeFootprintRec exactly: every snapshot's manifest and chunks go into refs. A non-nil hist names, per
+// snapshot, the map its refs go to instead, so snapshotBytes can tell what only the rollback history holds apart from
+// what the live head holds. One body, so the usage split and the lease set cannot open a vault two different ways.
+func scopeFootprintSink(base, scope, pass string, se, recEntropy []byte, refs map[string]int64,
+	hist func(sn headSnap) map[string]int64) (blind bool) {
 	hk, head := footprintHeadStrict(base, scope, pass) // #80: the live head key (v2 if migrated, else legacy), read strictly
 	if head == "" {
 		return // scope not sealed yet
@@ -2736,7 +2778,11 @@ func scopeFootprintRec(base, scope, pass string, se, recEntropy []byte, refs map
 		// #58: also lease the last-K retained snapshots' chunks (+ each snapshot manifest blob), so a rollback
 		// target's data survives the store GC. Content-addressed, so chunks shared with the live head collapse.
 		for _, sn := range v.History {
-			addManifestChunks(base, dk, sn.Manifest, refs)
+			dst := refs
+			if hist != nil {
+				dst = hist(sn)
+			}
+			addManifestChunks(base, dk, sn.Manifest, dst)
 		}
 		// NWP-20261008-03: a background re-key in flight names chunks no head names yet. Without this the GC reaps
 		// work done across sessions before the switch, and the switched head would name chunks that are gone.
@@ -2818,6 +2864,46 @@ func profileFootprintRec(base, profile, pass string, se, recEntropy []byte) (map
 		blind = scopeFootprint(base, profile+"#rec", pass, se, refs) || blind
 	}
 	return refs, !blind
+}
+
+// snapshotBytes is what the profile's rollback history alone keeps in the store (NWP-20261214-08): the bytes of every
+// object a retained snapshot names and the live head does not, split by who keeps them. auto is the automatic saves'
+// (pruneSnapshots keeps up to 7, the oldest at most snapAutoDays old); manual is what only the pinned Back up now saves
+// keep (the newest snapManualMax, which do not age out), after the automatic ones. Both are parts of the GET-USAGE
+// total, never additions to it: the footprint leases the same history (#58).
+//
+// Only the bare vault is walked. It is the only head with a History (the five scopes keep none: docs/backlog.md, "Scope
+// heads ... keep NO rollback history"), and a chunk cannot be shared across scopes, because each scope seals under its
+// own key and the seal is convergent per key (main.go, seal). So "not in the vault's live head" is "only in history".
+//
+// measured is false when the vault has no head, or has one no keyslot opens: a number would then claim the history is
+// empty. A store read that fails in transport raises errStoreUnreachable, as the footprint's reads do.
+func snapshotBytes(base, profile, pass string, se []byte) (auto, manual int64, measured bool) {
+	live, ha, hm := map[string]int64{}, map[string]int64{}, map[string]int64{}
+	blind := scopeFootprintSink(base, profile, pass, se, nil, live, func(sn headSnap) map[string]int64 {
+		if sn.Kind == "manual" {
+			return hm
+		}
+		return ha
+	})
+	if blind || len(live) == 0 {
+		return 0, 0, false
+	}
+	for k, sz := range ha {
+		if _, ok := live[k]; !ok {
+			auto += sz
+		}
+	}
+	for k, sz := range hm {
+		if _, ok := live[k]; ok {
+			continue
+		}
+		if _, ok := ha[k]; ok {
+			continue
+		}
+		manual += sz
+	}
+	return auto, manual, true
 }
 
 // footprintSkip is the footprint's manifest-read recover. Use it only as `defer footprintSkip()`: recover() works
@@ -3544,7 +3630,14 @@ func noWalletRenewalDue(meterKey string, nowEpoch int64) bool {
 // extends no deadline (they are epoch-granular) and buys nothing. A purchase claimed after it activates at the next
 // epoch, which is the decided cost. A renewal that fell short (Q090 batches) stamps no RenewedEpoch, so it is still
 // retried this epoch. noWalletRenewalDue is the same rule for a profile with no wallet file.
+//
+// NWP-20261214-09: a waiting upgrade is due at once, even in an epoch already renewed. Otherwise a bigger plan claimed
+// after the day's first renewal would wait for the next epoch at the smaller size, which the 2026-12-14 decision
+// rules out. Self-limiting: activation spends the tokens, so planPending turns false.
 func periodicRenewalDue(w *Wallet, nowEpoch int64) bool {
+	if w.upgradeWaiting(nowEpoch) {
+		return true
+	}
 	return w.RenewedEpoch < nowEpoch && renewalDue(w, nowEpoch)
 }
 

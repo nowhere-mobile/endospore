@@ -5,8 +5,9 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Set;
 
-/** Cases for RelaySwitch (NWP-20261216-07). An exception in a case is a FAIL, not a crash. The ICCIDs are test values,
- *  not a real SIM's. Each failed check prints "--- FAIL <case> ...", so a mutant is convicted by a named case. */
+/** Cases for RelaySwitch (NWP-20261216-07) and RelayOwnerSwitch (NWP-20261230-12, K8-K11). An exception in a case is
+ *  a FAIL, not a crash. The ICCIDs are test values, not a real SIM's. Each failed check prints "--- FAIL <case> ...",
+ *  so a mutant is convicted by a named case. */
 public final class RelaySwitchCases {
     private static int failed = 0, ran = 0;
 
@@ -30,6 +31,15 @@ public final class RelaySwitchCases {
     private static final String B = "89010000000000000012";
     private static final String LINE_A = "3|" + A + "|bGFiZWw=|open|1";
     private static final String LINE_B = "4|" + B + "||notify|2";
+
+    private static void st(String reply, RelayOwnerSwitch.State want) {
+        String n = reply == null ? "null" : "\"" + reply.replace("\n", "\\n") + "\"";
+        check("K8 " + n + " is " + want, RelayOwnerSwitch.state(reply) == want);
+    }
+
+    private static void word(String name, String got, String want) {
+        check("K11 " + name + " byte for byte", want.equals(got));
+    }
 
     private static Set<String> off(String... lines) { return RelaySwitch.offIccids(Arrays.asList(lines)); }
 
@@ -95,5 +105,43 @@ public final class RelaySwitchCases {
         check("K7 null is not off", !RelaySwitch.flagOff(null));
         check("K7 empty is not off", !RelaySwitch.flagOff(Collections.<String>emptyList()));
         check("K7 a null header is not off", !RelaySwitch.flagOff(Arrays.asList((String) null, "RELAY-FLAG OFF")));
+
+        // K8 (NWP-20261230-12): RelayOwnerSwitch.state reads a GET-RELAY-OWNER reply: trimmed "1" ON, "0" OFF, "NA"
+        // NOT_HERE, and everything else -- no reply, ERR, DENIED, an older daemon's answer -- UNKNOWN.
+        st("1", RelayOwnerSwitch.State.ON);
+        st("0", RelayOwnerSwitch.State.OFF);
+        st(" 1\n", RelayOwnerSwitch.State.ON);
+        st("0\n", RelayOwnerSwitch.State.OFF);
+        st("NA", RelayOwnerSwitch.State.NOT_HERE);
+        st(" NA\n", RelayOwnerSwitch.State.NOT_HERE);
+        st("", RelayOwnerSwitch.State.UNKNOWN);
+        st(null, RelayOwnerSwitch.State.UNKNOWN);
+        st("ERR", RelayOwnerSwitch.State.UNKNOWN);
+        st("DENIED", RelayOwnerSwitch.State.UNKNOWN);
+        st("OK", RelayOwnerSwitch.State.UNKNOWN);
+        st("na", RelayOwnerSwitch.State.UNKNOWN);
+        st("10", RelayOwnerSwitch.State.UNKNOWN);
+
+        // K9: the row is shown only for ON and OFF.
+        check("K9 ON is shown", RelayOwnerSwitch.shown(RelayOwnerSwitch.State.ON));
+        check("K9 OFF is shown", RelayOwnerSwitch.shown(RelayOwnerSwitch.State.OFF));
+        check("K9 NOT_HERE is not shown", !RelayOwnerSwitch.shown(RelayOwnerSwitch.State.NOT_HERE));
+        check("K9 UNKNOWN is not shown", !RelayOwnerSwitch.shown(RelayOwnerSwitch.State.UNKNOWN));
+        check("K9 null is not shown", !RelayOwnerSwitch.shown(null));
+        check("K9 the four states", RelayOwnerSwitch.State.values().length == 4);
+
+        // K10: the SET request byte for byte (daemonCmd adds the final newline).
+        check("K10 request(true)", "SET-RELAY-OWNER\n1".equals(RelayOwnerSwitch.request(true)));
+        check("K10 request(false)", "SET-RELAY-OWNER\n0".equals(RelayOwnerSwitch.request(false)));
+
+        // K11: the eight words byte for byte, as the decision's New words list them.
+        word("ROW", RelayOwnerSwitch.ROW, "Call relay (beta)");
+        word("ROW_SUB", RelayOwnerSwitch.ROW_SUB, "Let your other phones answer calls to this phone's SIMs");
+        word("TITLE", RelayOwnerSwitch.TITLE, "Call relay");
+        word("INTRO", RelayOwnerSwitch.INTRO, "A beta setting. While it is on, each SIM in Lines & calls \u203a SIM lines gets its own \"Answer on my other phones\" switch.");
+        word("SWITCH", RelayOwnerSwitch.SWITCH, "Turn on the call relay");
+        word("NOTE", RelayOwnerSwitch.NOTE, "Off by default. Turning it off stops the relay on this phone.");
+        word("NOT_HERE_LINE", RelayOwnerSwitch.NOT_HERE_LINE, "This build does not offer the call relay.");
+        word("READ_FAILED", RelayOwnerSwitch.READ_FAILED, "The call relay setting couldn't be read right now \u2014 open this screen again to retry.");
     }
 }

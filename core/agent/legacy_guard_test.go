@@ -1,9 +1,12 @@
 package main
 
 import (
+	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 )
 
 // NWP-20261019-16: legacy LOGOFF and the legacy-login fallthrough wipe the shared roam state (wipeSessionState), so
@@ -83,5 +86,42 @@ func TestLegacyLoginFallthroughRefusedWhileColdLockParked(t *testing.T) {
 	check("a refused legacy login")
 	if _, err := os.Stat(filepath.Join(dest, ".session")); err == nil {
 		t.Fatal("the refused legacy login restored a session")
+	}
+}
+
+// NWP-20261230-12: a chooser newer than its agent sends a one-line verb this daemon has no arm for (GET-RELAY-OWNER
+// before phone-RSa's arm), waits for a reply, reads none and hangs up. The legacy-login fallthrough must not read that
+// as a login: the gate's state (no session, no cold lock) survives, and no restore runs.
+func TestLegacyLoginIgnoresAOneLineUnknownVerb(t *testing.T) {
+	for _, req := range []string{"GET-RELAY-OWNER\n", "NO-SUCH-VERB\n"} {
+		dest := t.TempDir()
+		state := plantFile(t, dest, "somestate")
+		cli, srv := net.Pipe()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			handleLogin(srv, dest) // closes srv itself
+		}()
+		if _, err := cli.Write([]byte(req)); err != nil {
+			t.Fatal(err)
+		}
+		cli.Close() // the chooser's read cap ran out: it hangs up without a second line
+		select {
+		case <-done:
+		case <-time.After(30 * time.Second):
+			t.Fatalf("%q: handleLogin did not return after the caller hung up", req)
+		}
+		mustExist(t, "the gate's state file after "+strings.TrimSpace(req), state)
+	}
+}
+
+// The guard is narrow: a legacy login that sends its passphrase line still reaches the login (and its wipe), so the
+// fallthrough's behaviour for a real two-line request is unchanged.
+func TestLegacyLoginWithAPassphraseLineStillWipes(t *testing.T) {
+	dest := t.TempDir()
+	state := plantFile(t, dest, "somestate")
+	driveLogin(t, dest, "nobody-nwp2026123012\nwrong\n")
+	if _, err := os.Stat(state); err == nil {
+		t.Fatal("a two-line legacy login left the state file: the one-line guard caught a real login")
 	}
 }

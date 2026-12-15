@@ -322,6 +322,28 @@ checks(){
     chk "pull: $v leaves the file byte-identical" cmp -s "$W/pull_$v/$PULL_REL" "$W/pull_$v.orig"
     chk "pull: $v writes no .diaspore-orig (the copy follows the asserts)" test ! -e "$W/pull_$v/$PULL_REL.diaspore-orig"
   done
+  # NWP-20261215-04: over the older NWP-20261206-30 version (a tree a build already patched), the pristine copy is
+  # restored first; without that copy it refuses and changes nothing. A stand-in for the older helper is enough: the
+  # script reads only its marker and the copy.
+  tree_pull "$W/pull_old" pristine; g="$W/pull_old/$PULL_REL"; cp "$g" "$g.diaspore-orig"
+  printf '%s\n' '        // Nowhere (NWP-20261206-30): the older one-broadcast helper' '        private var nowhereSent = false' >> "$g"
+  run "$PULL" pull_old
+  chk "pull: over NWP-20261206-30 -> exit 0" rc_is 0
+  chk "pull: over NWP-20261206-30 the older helper is gone" lacks "$g" 'private var nowhereSent = false'
+  chk "pull: over NWP-20261206-30 the result equals a fresh apply" cmp -s "$g" "$f"
+  chk "pull: over NWP-20261206-30 the pristine copy is kept" cmp -s "$g.diaspore-orig" "$W/pull.pristine"
+  chk "pull: the patched file still names NWP-20261206-30 (the older script stays off it)" has "$f" 'NWP-20261206-30'
+  tree_pull "$W/pull_old2" pristine; g="$W/pull_old2/$PULL_REL"
+  printf '%s\n' '        // Nowhere (NWP-20261206-30): the older one-broadcast helper' >> "$g"; cp "$g" "$W/pull_old2.orig"
+  run "$PULL" pull_old2
+  chk "pull: over NWP-20261206-30 with no pristine copy -> non-zero" rc_nonzero
+  chk "pull: over NWP-20261206-30 with no pristine copy leaves the file byte-identical" cmp -s "$g" "$W/pull_old2.orig"
+  chk "pull: over NWP-20261206-30 with no pristine copy says how to revert" has "$W/pull_old2.out" 'diaspore-orig is missing -- revert the file by hand'
+  # the stream: four phases, the throttle, the id and sequence, the velocity on the release
+  for p in '"start"' '"move"' '"end"' '"cancel"'; do chk "pull: sends phase $p" has "$f" "nowhereSend($p"; done
+  chk "pull: a move at most every 16 ms" has "$f" 'event.eventTime - nowhereLastMove >= 16L'
+  chk "pull: the pull id is the down time" has "$f" 'nowherePull = event.downTime'
+  chk "pull: the end carries the velocity" has "$f" 'nowhereSend("end", event.rawY - nowhereDownY, nowhereVt?.yVelocity ?: 0f)'
   mkdir -p "$W/pull_missing"; run "$PULL" pull_missing
   chk "pull: missing target file -> non-zero" rc_nonzero
   chk "pull: missing target file writes nothing" test -z "$(find "$W/pull_missing" -type f)"
@@ -371,8 +393,12 @@ PY
   mutant "systemui: the logged literal edited" SUI 'Nowhere: NOT restarting sleep state' 'Nowhere: not restarting sleep state'
   mutant "systemui: the idempotence marker check removed" SUI 'if grep -q "NWP-20260825-03" "$F"; then' 'if false; then'
   mutant "systemui: the anchor count relaxed to >= 1" SUI 'assert s.count(anchor) == 1' 'assert s.count(anchor) >= 1'
-  mutant "pull: the logged literal edited" PULL 'Log.i(TAG, "Nowhere: gate shade pull sent' 'Log.i(TAG, "Nowhere: gate shade pull was sent'
-  mutant "pull: the idempotence marker check removed" PULL 'if grep -q "NWP-20261206-30" "$F"; then' 'if false; then'
+  mutant "pull: the logged literal edited" PULL '" sent (NWP-20261215-04)")' '" sent (NWP-2026121504)")'
+  mutant "pull: the idempotence marker check removed" PULL 'if grep -q "NWP-20261215-04" "$F"; then' 'if false; then'
+  mutant "pull: the older version not restored first" PULL '  cp "$F.diaspore-orig" "$F"' '  :'
+  mutant "pull: the missing pristine copy not refused" PULL '[ -f "$F.diaspore-orig" ] || {' '[ -n x ] || {'
+  mutant "pull: the end sends no velocity" PULL 'nowhereVt?.yVelocity ?: 0f' '0f'
+  mutant "pull: the moves not sent" PULL 'nowhereSend("move", dy, 0f)' 'Unit'
   mutant "pull: the anchor count relaxed to >= 1" PULL 'if s.count(a) != 1:' 'if s.count(a) < 1:'
   mutant "pull: the user-0 test dropped" PULL 'getCurrentUser() != 0) return false' 'getCurrentUser() < 0) return false'
   mutant "pull: the pristine copy dropped" PULL 'shutil.copyfile(f, f + ".diaspore-orig")' 'pass'

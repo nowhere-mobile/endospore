@@ -285,3 +285,170 @@ func TestStoreGiveUpIsArmedWhereDecided(t *testing.T) {
 		t.Errorf("nowhere_roamd.sh has %d exports of NOWHERE_STORE_GIVEUP, want exactly 1", n)
 	}
 }
+
+// NWP-20261229-10: armed, a FAST failure (about 0 s per attempt) is retried past storeRetryAttempts until the store
+// has been silent storeGiveUpWindow or the call's own first attempt is that old; unarmed it keeps five attempts.
+
+// fastFailOp counts its calls, spends 0.5 s of fake time, optionally records another read's answer, and fails as an
+// unreachable network does, or succeeds from call okFrom on (0 = never).
+func fastFailOp(clock *time.Time, calls *int, otherAnswers bool, okFrom int) func() error {
+	return func() error {
+		*calls++
+		*clock = clock.Add(500 * time.Millisecond)
+		if otherAnswers {
+			noteStoreAttempt(nil) // another read of the same process was answered meanwhile
+		}
+		if okFrom > 0 && *calls >= okFrom {
+			return nil
+		}
+		return errors.New("dial udp: connect: network is unreachable")
+	}
+}
+
+func TestStoreGiveUpArmedFastFailureRecovers(t *testing.T) {
+	clock := setupStoreGiveUp(t)
+	defer armStoreGiveUp("test")()
+	calls := 0
+	var err error
+	out := captureStderr(t, func() {
+		err = retryStoreWithin("GET chunk/x", retryStoreUnbounded, fastFailOp(clock, &calls, false, 13))
+	})
+	if err != nil || calls != 13 {
+		t.Errorf("armed fast failure: err = %v after %d call(s), want nil after 13 (12 failures in 6 s, then the store answers)", err, calls)
+	}
+	if n := strings.Count(out, "recovered after 13 attempts in the armed window (NWP-20261229-10)"); n != 1 {
+		t.Errorf("the recovery line printed %d time(s), want 1:\n%s", n, out)
+	}
+	if regexp.MustCompile(`(?:[6-9]|1\d)/5\b`).MatchString(out) {
+		t.Errorf("a retry line printed an attempt past the fifth with a /5 count:\n%s", out)
+	}
+	if n := strings.Count(out, "/5): "); n != storeRetryAttempts-1 {
+		t.Errorf("%d per-attempt retry line(s), want %d (attempts 2-5 only):\n%s", n, storeRetryAttempts-1, out)
+	}
+}
+
+func TestStoreGiveUpArmedFastFailureStopsAt15s(t *testing.T) {
+	clock := setupStoreGiveUp(t)
+	defer armStoreGiveUp("test")()
+	calls := 0
+	err := retryStoreWithin("GET chunk/x", retryStoreUnbounded, fastFailOp(clock, &calls, false, 0))
+	if calls != 30 {
+		t.Errorf("armed fast failure made %d attempt(s), want 30 (starts 0, 0.5 ... 14.5 s; the 30th ends at 15 s)", calls)
+	}
+	if err == nil || !strings.Contains(err.Error(), "network is unreachable") || errors.Is(err, errStoreGaveUp) {
+		t.Errorf("first call error = %v, want the op's own", err)
+	}
+	calls = 0
+	err = retryStoreWithin("GET chunk/y", retryStoreUnbounded, fastFailOp(clock, &calls, false, 0))
+	if calls != 0 || !errors.Is(err, errStoreGaveUp) {
+		t.Errorf("after the give-up: %d call(s), err = %v; want 0 and errStoreGaveUp", calls, err)
+	}
+}
+
+func TestStoreGiveUpArmedPerCallBound(t *testing.T) {
+	clock := setupStoreGiveUp(t)
+	defer armStoreGiveUp("test")()
+	calls := 0
+	var err error
+	out := captureStderr(t, func() {
+		// okFrom 100: a missing bound fails on the count, never hangs.
+		err = retryStoreWithin("GET chunk/x", retryStoreUnbounded, fastFailOp(clock, &calls, true, 100))
+	})
+	if calls != 30 {
+		t.Errorf("the call made %d attempt(s) while other reads were answered, want 30 (15 s since its first)", calls)
+	}
+	if err == nil || !strings.Contains(err.Error(), "network is unreachable") || errors.Is(err, errStoreGaveUp) {
+		t.Errorf("error = %v, want the op's own", err)
+	}
+	if !strings.Contains(out, "retry GET chunk/x stopped at 30 attempts: the store was silent 15s (NWP-20261229-10): ") {
+		t.Errorf("no per-call stop line:\n%s", out)
+	}
+}
+
+// TestStoreGiveUpArmedPerCallBoundAcrossBackoff: other reads keep the store answered while this call's backoff
+// carries it past its own bound; no extended attempt may begin there. The give-up clock is the fake clock plus real
+// time, so the real backoff sleep moves it.
+func TestStoreGiveUpArmedPerCallBoundAcrossBackoff(t *testing.T) {
+	clock := setupStoreGiveUp(t)
+	realStart := time.Now()
+	storeGiveUpNow = func() time.Time { return clock.Add(time.Since(realStart)) }
+	s3RetryBase = 10 * time.Millisecond // the sleep before attempt 6 is 80 ms
+	defer armStoreGiveUp("test")()
+	var first time.Time
+	calls := 0
+	var late []time.Duration
+	var err error
+	out := captureStderr(t, func() {
+		err = retryStoreWithin("GET chunk/x", retryStoreUnbounded, func() error {
+			calls++
+			now := storeGiveUpNow()
+			if calls == 1 {
+				first = now
+			} else if since := now.Sub(first); since >= storeGiveUpWindow {
+				late = append(late, since)
+			}
+			if calls == 5 {
+				// end the fifth attempt 40 ms before the bound: the post-attempt check passes, the 80 ms sleep crosses it
+				*clock = clock.Add(first.Add(storeGiveUpWindow - 40*time.Millisecond).Sub(storeGiveUpNow()))
+			}
+			noteStoreAttempt(nil) // another read of the same process was answered meanwhile
+			if calls >= 100 {
+				return nil // a missing bound fails on the count, never hangs
+			}
+			return errors.New("dial udp: connect: network is unreachable")
+		})
+	})
+	if len(late) > 0 {
+		t.Errorf("%d attempt(s) began past the per-call bound, the first %v after the call's first", len(late), late[0])
+	}
+	if calls != storeRetryAttempts {
+		t.Errorf("the call made %d attempt(s), want %d (the sixth would begin past the bound)", calls, storeRetryAttempts)
+	}
+	if err == nil || !strings.Contains(err.Error(), "network is unreachable") || errors.Is(err, errStoreGaveUp) {
+		t.Errorf("error = %v, want the op's own", err)
+	}
+	if !strings.Contains(out, "retry GET chunk/x stopped at 5 attempts: the store was silent 15s (NWP-20261229-10): ") {
+		t.Errorf("no per-call stop line:\n%s", out)
+	}
+}
+
+func TestStoreGiveUpUnarmedFastFailureKeepsFive(t *testing.T) {
+	clock := setupStoreGiveUp(t)
+	calls := 0
+	err := retryStoreWithin("GET chunk/x", retryStoreUnbounded, fastFailOp(clock, &calls, false, 0))
+	if calls != storeRetryAttempts {
+		t.Errorf("unarmed fast failure made %d attempt(s), want %d", calls, storeRetryAttempts)
+	}
+	if err == nil || !strings.Contains(err.Error(), "network is unreachable") {
+		t.Errorf("unarmed error = %v, want the op's own", err)
+	}
+}
+
+func TestStoreGiveUpArmedPermanentStopsAtOnce(t *testing.T) {
+	clock := setupStoreGiveUp(t)
+	defer armStoreGiveUp("test")()
+	calls := 0
+	err := retryStoreWithin("GET chunk/x", retryStoreUnbounded, func() error {
+		calls++
+		*clock = clock.Add(500 * time.Millisecond)
+		return fmt.Errorf("refused: %w", errStorePermanent)
+	})
+	if calls != 1 || !errors.Is(err, errStorePermanent) {
+		t.Errorf("armed permanent error: %d call(s), err = %v; want 1 and errStorePermanent", calls, err)
+	}
+}
+
+func TestStoreGiveUpRetryBackoffCapped(t *testing.T) {
+	setupStoreGiveUp(t)
+	s3RetryBase = 200 * time.Millisecond // a zero base could not tell a capped backoff from an uncapped one
+	for i := 0; i <= 3; i++ {
+		if got, want := retryBackoff(i), s3RetryBase<<i; got != want {
+			t.Errorf("retryBackoff(%d) = %v, want %v (attempts 1-5 keep today's backoffs)", i, got, want)
+		}
+	}
+	for _, i := range []int{4, 10, 63} {
+		if got, want := retryBackoff(i), s3RetryBase<<3; got != want {
+			t.Errorf("retryBackoff(%d) = %v, want %v (capped at the fifth attempt's, no overflow)", i, got, want)
+		}
+	}
+}

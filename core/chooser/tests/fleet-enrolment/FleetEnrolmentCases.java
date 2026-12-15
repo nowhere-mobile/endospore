@@ -277,6 +277,27 @@ public final class FleetEnrolmentCases {
         e7();
         e8();
         d1();
+        r1();
+        r2();
+        r3();
+        r4();
+        r5();
+        l1();
+        l2();
+        l3();
+        l4();
+        l5();
+        l6();
+        l7();
+        l8();
+        l9();
+        l10();
+        u1();
+        u2();
+        u3();
+        u4();
+        u5();
+        u6();
         if (fails > 0) {
             System.out.println("FleetEnrolmentCases: " + fails + " FAILED");
             System.exit(1);
@@ -740,5 +761,700 @@ public final class FleetEnrolmentCases {
             }
         }
         check("D1 500 framed payloads with random bytes changed: never throws", threw == 0);
+    }
+
+    // R1-R5 (NWP-20261229-15): FleetRoots, the baked root A, root B and transparency-log key slots.
+
+    /** RFC 8032 TEST 1's public key with byte i flipped: a 32-byte key that is no test vector. */
+    static byte[] flipped(int i) {
+        byte[] k = RFC8032_TEST1_PUB.clone();
+        k[i] ^= (byte) 0xFF;
+        return k;
+    }
+
+    static void inv(String what, byte[] a, byte[] b, byte[] log, String want) {
+        String got = FleetRoots.invariant(a, b, log);
+        check(what + " -> " + want + " (got " + got + ")", want == null ? got == null : want.equals(got));
+    }
+
+    static void r1() {
+        String got = FleetRoots.invariant();
+        check("R1 the committed root A, root B and log key hold the invariant (got " + got + ")", got == null);
+    }
+
+    static void r2() {
+        byte[] z = new byte[32];
+        byte[] k1 = flipped(0);
+        byte[] k2 = flipped(17);
+        byte[] k3 = flipped(31);
+        byte[][] bad = {null, new byte[31], new byte[33]};
+        String[] badName = {"null", "31 bytes", "33 bytes"};
+        for (int i = 0; i < bad.length; i++) {
+            inv("R2 root A " + badName[i], bad[i], k2, k3, "BAD_LENGTH");
+            inv("R2 root B " + badName[i], k1, bad[i], k3, "BAD_LENGTH");
+            inv("R2 log key " + badName[i], k1, k2, bad[i], "BAD_LENGTH");
+        }
+        inv("R2 BAD_LENGTH before ONE_ROOT", k1, z, new byte[31], "BAD_LENGTH");
+        inv("R2 root A alone", k1, z, k3, "ONE_ROOT");
+        inv("R2 root B alone", z, k2, k3, "ONE_ROOT");
+        inv("R2 root A alone, no log key", k1, z, z, "ONE_ROOT");
+        inv("R2 one root, also a test key", RFC8032_TEST1_PUB, z, k3, "ONE_ROOT");
+        inv("R2 the same root twice", k1, k1.clone(), k3, "SAME_ROOT");
+        inv("R2 the same root twice, no log key", k1, k1.clone(), z, "SAME_ROOT");
+        inv("R2 two roots, no log key", k1, k2, z, "NO_LOG");
+        inv("R2 two test-key roots, no log key", RFC8032_TEST1_PUB, RFC8032_TEST2_PUB, z, "NO_LOG");
+        inv("R2 the log key is root A", k1, k2, k1.clone(), "LOG_IS_ROOT");
+        inv("R2 the log key is root B", k1, k2, k2.clone(), "LOG_IS_ROOT");
+        byte[][] tests = {RFC8032_TEST1_PUB, RFC8032_TEST2_PUB, RFC8032_TEST3_PUB};
+        for (int t = 0; t < tests.length; t++) {
+            String n = "TEST " + (t + 1);
+            inv("R2 root A is " + n, tests[t], k2, k3, "TEST_KEY");
+            inv("R2 root B is " + n, k1, tests[t], k3, "TEST_KEY");
+            inv("R2 the log key is " + n, k1, k2, tests[t], "TEST_KEY");
+            inv("R2 a log key alone is " + n, z, z, tests[t], "TEST_KEY");
+        }
+        inv("R2 three empty slots", z, z.clone(), z.clone(), null);
+        inv("R2 a log key alone, both roots empty", z, z.clone(), k3, null);
+        inv("R2 two distinct roots and a third distinct log key", k1, k2, k3, null);
+        inv("R2 the roots swapped", k2, k1, k3, null);
+    }
+
+    static void r3() {
+        byte[][] roots = FleetRoots.roots();
+        check("R3 roots() has two 32-byte slots",
+                roots.length == 2 && roots[0].length == 32 && roots[1].length == 32);
+        cert("R3 a ROOT_ID 0 FOC against the committed roots", goodFoc(), roots, FleetEnrolment.CertStatus.NO_ROOT);
+        cert("R3 a ROOT_ID 1 FOC against the committed roots", foc(1, 83, RFC8032_TEST1_SEED, CERT_LABEL), roots,
+                FleetEnrolment.CertStatus.NO_ROOT);
+        check("R3 the committed roots are not baked", !FleetRoots.baked());
+        check("R3 the committed log key is 32 zero bytes", Arrays.equals(FleetRoots.logKey(), new byte[32]));
+    }
+
+    static void r4() {
+        byte[][] r = FleetRoots.roots();
+        byte[] a0 = r[0].clone();
+        byte[] b0 = r[1].clone();
+        r[0][0] ^= 0x5A;
+        r[1][31] ^= 0x5A;
+        r[0] = RFC8032_TEST2_PUB.clone();
+        byte[][] again = FleetRoots.roots();
+        check("R4 writing into roots() does not change the next call",
+                Arrays.equals(again[0], a0) && Arrays.equals(again[1], b0));
+        check("R4 roots() returns fresh arrays", again != r && again[0] != r[0] && again[1] != r[1]);
+        byte[] l = FleetRoots.logKey();
+        byte[] l0 = l.clone();
+        l[5] ^= 0x5A;
+        byte[] lagain = FleetRoots.logKey();
+        check("R4 writing into logKey() does not change the next call", Arrays.equals(lagain, l0) && lagain != l);
+    }
+
+    static void r5() {
+        String x = toHex(flipped(0));
+        String y = toHex(flipped(31));
+        byte[][] p = FleetRoots.pair(x, y);
+        check("R5 pair(x, y) is {x, y}", p.length == 2 && Arrays.equals(p[0], hex(x)) && Arrays.equals(p[1], hex(y)));
+        byte[][] q = FleetRoots.pair(y, x);
+        check("R5 pair(y, x) is {y, x}", Arrays.equals(q[0], hex(y)) && Arrays.equals(q[1], hex(x)));
+        String nonHex = "g" + x.substring(1);
+        String short63 = x.substring(1);
+        String upper = x.toUpperCase();
+        String[] bad = {null, nonHex, short63, x + "00", upper};
+        String[] badName = {"null", "a non-hex character", "63 characters", "66 characters", "uppercase"};
+        for (int i = 0; i < bad.length; i++) {
+            byte[][] ba = FleetRoots.pair(bad[i], y);
+            check("R5 " + badName[i] + " at [0] is a 32-byte zero slot, [1] unchanged",
+                    Arrays.equals(ba[0], new byte[32]) && Arrays.equals(ba[1], hex(y)));
+            byte[][] bb = FleetRoots.pair(x, bad[i]);
+            check("R5 " + badName[i] + " at [1] is a 32-byte zero slot, [0] unchanged",
+                    Arrays.equals(bb[0], hex(x)) && Arrays.equals(bb[1], new byte[32]));
+        }
+        byte[][] z1 = FleetRoots.pair(nonHex, nonHex);
+        z1[0][0] = 1;
+        byte[][] z2 = FleetRoots.pair(nonHex, nonHex);
+        check("R5 a zero slot is fresh", z1[0] != z1[1] && Arrays.equals(z2[0], new byte[32])
+                && Arrays.equals(z2[1], new byte[32]));
+    }
+
+    // L1-L7 (NWP-20261229-17): FleetTail, the tail writer and the blocked latch's rules. The offsets below are written
+    // here from docs/fleet-signed-objects.md section 3.2, never read from FleetTail.
+    static final int T396 = 4 + 328 + 64;
+
+    /** A fixture whose tail carries FLAGS flags, SEQ_FLOOR floor and WRITES writes; the rest as defaultTail(). */
+    static Fx tailFx(int flags, long floor, long writes) {
+        Fx f = new Fx();
+        f.tail = defaultTail();
+        f.tail[0] = (byte) flags;
+        putU32(f.tail, 4, floor);
+        putU32(f.tail, 32, writes);
+        return f;
+    }
+
+    /** True when a and b have one length and differ at no index outside the given [from, to) ranges. */
+    static boolean sameExcept(byte[] a, byte[] b, int... ranges) {
+        if (a == null || b == null || a.length != b.length) {
+            return false;
+        }
+        for (int i = 0; i < a.length; i++) {
+            boolean skip = false;
+            for (int k = 0; k < ranges.length; k += 2) {
+                if (i >= ranges[k] && i < ranges[k + 1]) {
+                    skip = true;
+                }
+            }
+            if (!skip && a[i] != b[i]) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    static boolean throwsIae(Runnable r) {
+        try {
+            r.run();
+            return false;
+        } catch (IllegalArgumentException e) {
+            return true;
+        }
+    }
+
+    static FleetEnrolment.Er readOrNull(byte[] p) {
+        return p == null ? null : FleetEnrolment.readSection(p, ROOTS);
+    }
+
+    static boolean enrolled(FleetEnrolment.Er e) {
+        return e != null && e.status() == FleetEnrolment.Status.ENROLLED;
+    }
+
+    static void l1() {
+        byte[] p = tailFx(0x00, SEQ_FLOOR, WRITES).build();
+        byte[] keep = p.clone();
+        FleetEnrolment.Er e = FleetEnrolment.readSection(p, ROOTS);
+        byte[] q = FleetTail.setLatch(p, e);
+        FleetEnrolment.Er r = readOrNull(q);
+        check("L1 setLatch -> ENROLLED, blocked, WRITES + 1",
+                enrolled(r) && r.blocked() && r.writes() == WRITES + 1);
+        check("L1 setLatch writes FLAGS 0x01 exactly", q != null && q[T396] == 0x01);
+        check("L1 setLatch changes no byte but FLAGS and WRITES",
+                sameExcept(p, q, T396, T396 + 1, T396 + 32, T396 + 36));
+        check("L1 setLatch leaves its input as it was", Arrays.equals(p, keep));
+        check("L1 setLatch on a set latch -> null (no write)", enrolled(r) && FleetTail.setLatch(q, r) == null);
+        // The other FLAGS bits are kept as read.
+        p = tailFx(0xFE, SEQ_FLOOR, WRITES).build();
+        q = FleetTail.setLatch(p, FleetEnrolment.readSection(p, ROOTS));
+        check("L1 setLatch over FLAGS 0xFE -> 0xFF", q != null && (q[T396] & 0xFF) == 0xFF);
+        // A 332-byte body: the tail is at 400, and the appended signed bytes survive.
+        Fx f = tailFx(0x00, SEQ_FLOOR, WRITES);
+        f.bodyLen = 332;
+        f.appended = new byte[] {0x01, 0x02, 0x03, 0x04};
+        p = f.build();
+        q = FleetTail.setLatch(p, FleetEnrolment.readSection(p, ROOTS));
+        r = readOrNull(q);
+        check("L1 setLatch on a 332-byte body -> ENROLLED, blocked, tail at 400",
+                enrolled(r) && r.blocked() && r.writes() == WRITES + 1 && q[400] == 0x01
+                        && sameExcept(p, q, 400, 401, 432, 436));
+    }
+
+    static void l2() {
+        byte[] p = tailFx(0x00, SEQ_FLOOR, WRITES).build();
+        byte[] q = FleetTail.setLatch(p, FleetEnrolment.readSection(p, ROOTS));
+        FleetEnrolment.Er r = readOrNull(q);
+        byte[] c = enrolled(r) ? FleetTail.clearLatch(q, r) : null;
+        FleetEnrolment.Er s = readOrNull(c);
+        check("L2 clearLatch -> ENROLLED, not blocked, WRITES + 1 again",
+                enrolled(s) && !s.blocked() && s.writes() == WRITES + 2);
+        check("L2 clearLatch reverses setLatch: only WRITES differs from the start",
+                sameExcept(p, c, T396 + 32, T396 + 36) && c[T396] == 0x00);
+        FleetEnrolment.Er e = FleetEnrolment.readSection(p, ROOTS);
+        check("L2 clearLatch on a clear latch -> null (no write)", FleetTail.clearLatch(p, e) == null);
+        p = tailFx(0xFF, SEQ_FLOOR, WRITES).build();
+        c = FleetTail.clearLatch(p, FleetEnrolment.readSection(p, ROOTS));
+        check("L2 clearLatch over FLAGS 0xFF -> 0xFE", c != null && (c[T396] & 0xFF) == 0xFE
+                && sameExcept(p, c, T396, T396 + 1, T396 + 32, T396 + 36));
+    }
+
+    static void l3() {
+        byte[] p = tailFx(0x00, 0, WRITES).build();
+        FleetEnrolment.Er e = FleetEnrolment.readSection(p, ROOTS);
+        byte[] q = FleetTail.advanceFloor(p, e, 7, 500);
+        FleetEnrolment.Er r = readOrNull(q);
+        check("L3 advanceFloor(7, 500) from 0 -> SEQ_FLOOR 7, TC_RUNTIME_BASE 500, WRITES + 1",
+                enrolled(r) && r.seqFloor() == 7 && r.tcRuntimeBase() == 500 && r.writes() == WRITES + 1);
+        check("L3 advanceFloor changes no byte but SEQ_FLOOR, WRITES and TC_RUNTIME_BASE",
+                sameExcept(p, q, T396 + 4, T396 + 8, T396 + 32, T396 + 36, T396 + 48, T396 + 52));
+        check("L3 advanceFloor(7) again -> null", enrolled(r) && FleetTail.advanceFloor(q, r, 7, 999) == null);
+        check("L3 advanceFloor(6) -> null", enrolled(r) && FleetTail.advanceFloor(q, r, 6, 999) == null);
+        final byte[] fq = q;
+        final FleetEnrolment.Er fr = r;
+        check("L3 advanceFloor refuses a seq of -1", throwsIae(() -> FleetTail.advanceFloor(fq, fr, -1, 0)));
+        check("L3 advanceFloor refuses a seq above u32",
+                throwsIae(() -> FleetTail.advanceFloor(fq, fr, 0x100000000L, 0)));
+        check("L3 advanceFloor refuses a runtimeBase above u32",
+                throwsIae(() -> FleetTail.advanceFloor(fq, fr, 8, 0x100000000L)));
+        check("L3 advanceFloor refuses a runtimeBase of -1, even with a seq that writes nothing",
+                throwsIae(() -> FleetTail.advanceFloor(fq, fr, 6, -1)));
+        byte[] m = enrolled(r) ? FleetTail.advanceFloor(q, r, 0xFFFFFFFFL, 0xFFFFFFFFL) : null;
+        FleetEnrolment.Er x = readOrNull(m);
+        check("L3 advanceFloor(0xFFFFFFFF, 0xFFFFFFFF) is a u32 at both fields",
+                enrolled(x) && x.seqFloor() == 0xFFFFFFFFL && x.tcRuntimeBase() == 0xFFFFFFFFL);
+    }
+
+    static void l4() {
+        byte[] p = tailFx(0x00, SEQ_FLOOR, 0xFFFFFFFFL).build();
+        FleetEnrolment.Er r = readOrNull(FleetTail.setLatch(p, FleetEnrolment.readSection(p, ROOTS)));
+        check("L4 WRITES 0xFFFFFFFF stays 0xFFFFFFFF", enrolled(r) && r.blocked() && r.writes() == 0xFFFFFFFFL);
+        p = tailFx(0x00, SEQ_FLOOR, 0xFFFFFFFEL).build();
+        r = readOrNull(FleetTail.setLatch(p, FleetEnrolment.readSection(p, ROOTS)));
+        check("L4 WRITES 0xFFFFFFFE -> 0xFFFFFFFF", enrolled(r) && r.writes() == 0xFFFFFFFFL);
+    }
+
+    static void l5() {
+        byte[] p = tailFx(0x00, 0, WRITES).build();
+        FleetEnrolment.Er e = FleetEnrolment.readSection(p, ROOTS);
+        byte[] other = p.clone();
+        other[4 + 300] ^= 0x01;                       // a NAME byte: the body differs from e.body()
+        check("L5 setLatch refuses a payload whose body is not er.body()",
+                throwsIae(() -> FleetTail.setLatch(other, e)));
+        byte[] latched = tailFx(0x01, 0, WRITES).build();
+        latched[4 + 300] ^= 0x01;
+        check("L5 clearLatch refuses a payload whose body is not er.body()",
+                throwsIae(() -> FleetTail.clearLatch(latched, e)));
+        check("L5 advanceFloor refuses a payload whose body is not er.body()",
+                throwsIae(() -> FleetTail.advanceFloor(other, e, 7, 500)));
+        Fx f = tailFx(0x00, 0, WRITES);
+        f.name = "Unit 8".getBytes(StandardCharsets.US_ASCII);
+        FleetEnrolment.Er unit8 = f.read();
+        check("L5 setLatch refuses the Er of another ER", throwsIae(() -> FleetTail.setLatch(p, unit8)));
+        FleetEnrolment.Er rel = FleetEnrolment.readSection(FleetEnrolment.releasedPayload(), ROOTS);
+        check("L5 setLatch refuses a RELEASED Er", throwsIae(() -> FleetTail.setLatch(p, rel)));
+        FleetEnrolment.Er bad = FleetEnrolment.readSection(new byte[] {9}, ROOTS);
+        check("L5 clearLatch refuses a BAD_STATE Er", throwsIae(() -> FleetTail.clearLatch(p, bad)));
+        check("L5 advanceFloor refuses a null Er", throwsIae(() -> FleetTail.advanceFloor(p, null, 7, 500)));
+        byte[] cut = Arrays.copyOf(p, p.length - 1);
+        check("L5 setLatch refuses a payload one byte short", throwsIae(() -> FleetTail.setLatch(cut, e)));
+        check("L5 setLatch refuses the released form", throwsIae(() -> FleetTail.setLatch(
+                FleetEnrolment.releasedPayload(), e)));
+    }
+
+    static void l6() {
+        byte[] owner = new byte[82];
+        owner[0] = 1;
+        owner[81] = 0x33;
+        byte[] unknown = {0x07, 0x08, 0x09};
+        byte[] p = tailFx(0x00, SEQ_FLOOR, WRITES).build();
+        List<PdbContainer.Section> s = new ArrayList<PdbContainer.Section>();
+        s.add(new PdbContainer.Section(PdbContainer.STYPE_FLEET_ER, p));
+        s.add(new PdbContainer.Section(PdbContainer.STYPE_OWNER_SLOT, owner));
+        s.add(new PdbContainer.Section(0x0009, unknown));
+        byte[] pdb = PdbContainer.encode(s);
+        FleetEnrolment.Er e = FleetEnrolment.read(pdb, ROOTS);
+        check("L6 the container's ER is ENROLLED, not blocked", enrolled(e) && !e.blocked());
+        byte[] q = enrolled(e) ? FleetTail.setLatch(p, e) : null;
+        byte[] pdb2 = q == null ? null : FleetTail.pdbWith(pdb, q);
+        // A factory reset wipes /data, so the TC is gone; the persistent data block is read as it was written.
+        PdbContainer.Result d = PdbContainer.decode(pdb2);
+        check("L6 pdbWith -> an OK container", d.ok());
+        PdbContainer.Section o = d.section(PdbContainer.STYPE_OWNER_SLOT);
+        check("L6 the 0x0004 section is byte-identical", o != null && Arrays.equals(o.payload(), owner));
+        PdbContainer.Section u = d.section(0x0009);
+        check("L6 an unknown section is byte-identical", u != null && Arrays.equals(u.payload(), unknown));
+        PdbContainer.Section er = d.section(PdbContainer.STYPE_FLEET_ER);
+        check("L6 the 0x0001 section is the written payload", er != null && Arrays.equals(er.payload(), q));
+        FleetEnrolment.Er after = FleetEnrolment.read(pdb2, ROOTS);
+        check("L6 after the reset the ER is ENROLLED and the latch survives", enrolled(after) && after.blocked());
+        boolean latched = enrolled(after) && after.blocked();
+        check("L6 latchedVerdict(latched, ABSENT) -> BLOCKED: the reset does not launder BLOCKED into LAPSED",
+                FleetTail.latchedVerdict(latched, FleetTail.TcOutcome.ABSENT) == FleetTail.Verdict.BLOCKED);
+        check("L6 latchedVerdict(false, ABSENT) -> NOT_BY_LATCH",
+                FleetTail.latchedVerdict(false, FleetTail.TcOutcome.ABSENT) == FleetTail.Verdict.NOT_BY_LATCH);
+        check("L6 latchedVerdict(true, UNREADABLE) -> NOT_BY_LATCH (a read error never locks)",
+                FleetTail.latchedVerdict(true, FleetTail.TcOutcome.UNREADABLE) == FleetTail.Verdict.NOT_BY_LATCH);
+        check("L6 latchedVerdict(true, IGNORED) -> BLOCKED",
+                FleetTail.latchedVerdict(true, FleetTail.TcOutcome.IGNORED) == FleetTail.Verdict.BLOCKED);
+        check("L6 latchedVerdict(true, ROLLBACK) -> BLOCKED",
+                FleetTail.latchedVerdict(true, FleetTail.TcOutcome.ROLLBACK) == FleetTail.Verdict.BLOCKED);
+        for (FleetTail.TcOutcome t : FleetTail.TcOutcome.values()) {
+            check("L6 latchedVerdict(false, " + t + ") -> NOT_BY_LATCH",
+                    FleetTail.latchedVerdict(false, t) == FleetTail.Verdict.NOT_BY_LATCH);
+        }
+        for (FleetTail.TcOutcome t : new FleetTail.TcOutcome[] {FleetTail.TcOutcome.VERIFIED_OPEN,
+                FleetTail.TcOutcome.VERIFIED_BLOCKED, FleetTail.TcOutcome.VERIFIED_RELEASED}) {
+            check("L6 latchedVerdict(true, " + t + ") -> NOT_BY_LATCH (step 10 decides)",
+                    FleetTail.latchedVerdict(true, t) == FleetTail.Verdict.NOT_BY_LATCH);
+        }
+        check("L6 latchedVerdict(true, null) is refused", throwsIae(() -> FleetTail.latchedVerdict(true, null)));
+    }
+
+    static void l7() {
+        FleetTail.TcOutcome[] all = FleetTail.TcOutcome.values();
+        check("L7 TcOutcome has 7 values", all.length == 7);
+        for (boolean latched : new boolean[] {false, true}) {
+            for (FleetTail.TcOutcome o : all) {
+                FleetTail.Action want = FleetTail.Action.NONE;
+                if (o == FleetTail.TcOutcome.VERIFIED_BLOCKED && !latched) {
+                    want = FleetTail.Action.SET;
+                } else if (o == FleetTail.TcOutcome.VERIFIED_OPEN && latched) {
+                    want = FleetTail.Action.CLEAR;
+                }
+                FleetTail.Action have = FleetTail.step10(latched, o);
+                check("L7 step10(" + latched + ", " + o + ") -> " + want + " (got " + have + ")", have == want);
+            }
+        }
+        check("L7 unblockClears(true, true) -> true", FleetTail.unblockClears(true, true));
+        check("L7 unblockClears(true, false) -> false (no recoverable TC, as after a reset)",
+                !FleetTail.unblockClears(true, false));
+        check("L7 unblockClears(false, true) -> false", !FleetTail.unblockClears(false, true));
+        check("L7 unblockClears(false, false) -> false", !FleetTail.unblockClears(false, false));
+        // A release (T9 (2)) and a re-enrolment (T13) need no rule: neither carries a set latch.
+        FleetEnrolment.Er rel = FleetEnrolment.readSection(FleetEnrolment.releasedPayload(), ROOTS);
+        check("L7 the released form reads RELEASED, with no tail and so no latch",
+                rel.status() == FleetEnrolment.Status.RELEASED && FleetEnrolment.releasedPayload().length == 4
+                        && throwsIse(() -> rel.blocked()));
+        Fx f = new Fx();
+        f.tail = new byte[116];
+        FleetEnrolment.Er fresh = f.read();
+        check("L7 a fresh ER reads ENROLLED, blocked() false", enrolled(fresh) && !fresh.blocked());
+    }
+
+    // L8-L10 (NWP-20261230-15): FleetTail.extend, lowestTrueTime, termEnd and the budget arithmetic of
+    // docs/fleet-signed-objects.md section 3.5 (answer 12). Offsets and expected values are written here from the
+    // spec, never read from FleetTail. The tail ranges an extend may change: RUNTIME_SECS 12..16, UNLOCK_COUNTER
+    // 28..32, WRITES 32..36, EXT_UNTIL 36..44, EXT_RUNTIME_UNTIL 44..48.
+    static final long A72 = 72 * 3600L;                // 259 200, the table's A x 3600
+
+    /** A fixture whose tail carries the given extend inputs; the rest as defaultTail(). */
+    static Fx extFx(long runtime, long counter, long extUntil, long extRt, long tcBase) {
+        Fx f = new Fx();
+        f.tail = defaultTail();
+        putU32(f.tail, 12, runtime);
+        putU32(f.tail, 28, counter);
+        putU64(f.tail, 36, extUntil);
+        putU32(f.tail, 44, extRt);
+        putU32(f.tail, 48, tcBase);
+        return f;
+    }
+
+    static boolean onlyExtendFields(byte[] p, byte[] q) {
+        return sameExcept(p, q, T396 + 12, T396 + 16, T396 + 28, T396 + 48);
+    }
+
+    /** One row of section 3.5's example table: a 72-hour extend at runtime r, counter 6 over a stored 5. */
+    static void l8Row(String row, long r, long tcBase, long budget, long oldExtRt, long wantExtRt, long wantBefore,
+            long wantAfter) {
+        long t = 1_800_000_000L;
+        byte[] p = extFx(r - 1000, 5, 0, oldExtRt, tcBase).build();
+        byte[] keep = p.clone();
+        FleetEnrolment.Er e = FleetEnrolment.readSection(p, ROOTS);
+        check("L8 " + row + ": before the code, remaining budget " + wantBefore,
+                FleetTail.remainingBudget(budget, tcBase, oldExtRt, r) == wantBefore);
+        byte[] q = enrolled(e) ? FleetTail.extend(p, e, 72, r, t, 6) : null;
+        FleetEnrolment.Er x = readOrNull(q);
+        check("L8 " + row + ": EXT_RUNTIME_UNTIL " + wantExtRt + " (got " + (enrolled(x) ? x.extRuntimeUntil() : -2)
+                + ")", enrolled(x) && x.extRuntimeUntil() == wantExtRt);
+        check("L8 " + row + ": EXT_UNTIL t + 259 200, UNLOCK_COUNTER 6, RUNTIME_SECS r, WRITES + 1",
+                enrolled(x) && x.extUntil() == t + 259_200L && x.unlockCounter() == 6 && x.runtimeSecs() == r
+                        && x.writes() == WRITES + 1);
+        check("L8 " + row + ": every other tail field as read", enrolled(x) && x.blocked()
+                && x.seqFloor() == SEQ_FLOOR && x.wallHwm() == WALL_HWM && x.hwmRuntime() == HWM_RUNTIME
+                && x.tcRuntimeBase() == tcBase);
+        check("L8 " + row + ": no byte changes but the five extend fields", onlyExtendFields(p, q));
+        check("L8 " + row + ": the input is unchanged", Arrays.equals(p, keep));
+        long have = enrolled(x) ? FleetTail.remainingBudget(budget, tcBase, x.extRuntimeUntil(), r) : -2;
+        check("L8 " + row + ": after the code, remaining budget " + wantAfter + " (got " + have + ")",
+                have == wantAfter);
+    }
+
+    static void l8() {
+        check("L8 A x 3600 is 259 200", A72 == 259_200L);
+        // Row one, the table's numbers exactly: tc_left 0 (LAPSED) -> open for 72 hours of runtime.
+        l8Row("finite, exhausted", 2_700_000L, 100_000L, 2_592_000L, 0, 2_959_200L, 0, 259_200L);
+        // Row two: tc_left = 500 000 + 1 000 000 - 1 000 000 = 500 000; no change, the TC's own budget is larger.
+        l8Row("finite, budget left", 1_000_000L, 500_000L, 1_000_000L, 0, 1_259_200L, 500_000L, 500_000L);
+        // Row three: BUDGET_SECS 0; EXT_RUNTIME_UNTIL = R + 259 200, and the budget stays unlimited (-1).
+        l8Row("unlimited", 1_000_000L, 0, 0, 0, 1_259_200L, -1, -1);
+        // Row four: an earlier 168-hour code left EXT_RUNTIME_UNTIL = R + 600 000; R + 259 200 is smaller.
+        l8Row("two extends", 1_000_000L, 0, 1, 1_600_000L, 1_600_000L, 600_000L, 600_000L);
+    }
+
+    static void l9() {
+        long t = 1_800_000_000L;
+        long r = 1_000_000L;
+        // EXT_UNTIL: an older larger value is kept; an older smaller one moves to t + A x 3600.
+        byte[] p = extFx(r, 5, t + 10_000_000L, 0, 0).build();
+        FleetEnrolment.Er x = readOrNull(FleetTail.extend(p, FleetEnrolment.readSection(p, ROOTS), 72, r, t, 6));
+        check("L9 an older, larger EXT_UNTIL is kept", enrolled(x) && x.extUntil() == t + 10_000_000L);
+        p = extFx(r, 5, t, 0, 0).build();
+        x = readOrNull(FleetTail.extend(p, FleetEnrolment.readSection(p, ROOTS), 72, r, t + 100, 6));
+        check("L9 an older, smaller EXT_UNTIL -> t + 259 200", enrolled(x) && x.extUntil() == t + 100 + 259_200L);
+        // Each accepted duration.
+        long[][] hs = {{24, 86_400L}, {72, 259_200L}, {168, 604_800L}, {720, 2_592_000L}};
+        for (long[] h : hs) {
+            p = extFx(r, 5, 0, 0, 0).build();
+            x = readOrNull(FleetTail.extend(p, FleetEnrolment.readSection(p, ROOTS), (int) h[0], r, t, 6));
+            check("L9 a " + h[0] + "-hour extend -> EXT_RUNTIME_UNTIL r + " + h[1] + ", EXT_UNTIL t + " + h[1],
+                    enrolled(x) && x.extRuntimeUntil() == r + h[1] && x.extUntil() == t + h[1]);
+        }
+        // The u32 cap: r + 259 200 above 0xFFFFFFFF is stored as 0xFFFFFFFF, never wrapped.
+        long rHigh = 0xFFFFFFFFL - 1000;
+        p = extFx(rHigh, 5, 0, 0x10L, 0).build();
+        byte[] q = FleetTail.extend(p, FleetEnrolment.readSection(p, ROOTS), 72, rHigh, t, 6);
+        x = readOrNull(q);
+        check("L9 EXT_RUNTIME_UNTIL above u32 is stored as 0xFFFFFFFF",
+                enrolled(x) && x.extRuntimeUntil() == 0xFFFFFFFFL && x.runtimeSecs() == rHigh);
+        // UNLOCK_COUNTER and WRITES move in the same payload.
+        p = extFx(r, 5, 0, 0, 0).build();
+        q = FleetTail.extend(p, FleetEnrolment.readSection(p, ROOTS), 72, r, t, 0xFFFFFFFFL);
+        x = readOrNull(q);
+        check("L9 UNLOCK_COUNTER = counter and WRITES + 1 in the same payload",
+                enrolled(x) && x.unlockCounter() == 0xFFFFFFFFL && x.writes() == WRITES + 1 && x.runtimeSecs() == r);
+        check("L9 extend changes no byte but the five extend fields", onlyExtendFields(p, q));
+        // Refusals: each leaves the input as it was.
+        final byte[] fp = extFx(r, 5, 0, 0, 0).build();
+        final byte[] keep = fp.clone();
+        final FleetEnrolment.Er fe = FleetEnrolment.readSection(fp, ROOTS);
+        check("L9 a counter equal to UNLOCK_COUNTER is refused",
+                throwsIae(() -> FleetTail.extend(fp, fe, 72, r, t, 5)));
+        check("L9 a counter below UNLOCK_COUNTER is refused",
+                throwsIae(() -> FleetTail.extend(fp, fe, 72, r, t, 4)));
+        check("L9 a counter above u32 is refused",
+                throwsIae(() -> FleetTail.extend(fp, fe, 72, r, t, 0x100000000L)));
+        check("L9 a counter of -1 is refused", throwsIae(() -> FleetTail.extend(fp, fe, 72, r, t, -1)));
+        for (int h : new int[] {0, 23, 48, 25, 721, -72}) {
+            check("L9 hours " + h + " is refused", throwsIae(() -> FleetTail.extend(fp, fe, h, r, t, 6)));
+        }
+        check("L9 t of -1 is refused", throwsIae(() -> FleetTail.extend(fp, fe, 72, r, -1, 6)));
+        check("L9 r below RUNTIME_SECS is refused", throwsIae(() -> FleetTail.extend(fp, fe, 72, r - 1, t, 6)));
+        check("L9 r above u32 is refused", throwsIae(() -> FleetTail.extend(fp, fe, 72, 0x100000000L, t, 6)));
+        byte[] other = fp.clone();
+        other[4 + 300] ^= 0x01;                       // a NAME byte: the body differs from er.body()
+        check("L9 a payload whose body is not er.body() is refused",
+                throwsIae(() -> FleetTail.extend(other, fe, 72, r, t, 6)));
+        FleetEnrolment.Er rel = FleetEnrolment.readSection(FleetEnrolment.releasedPayload(), ROOTS);
+        check("L9 a RELEASED Er is refused", throwsIae(() -> FleetTail.extend(fp, rel, 72, r, t, 6)));
+        check("L9 a null Er is refused", throwsIae(() -> FleetTail.extend(fp, null, 72, r, t, 6)));
+        check("L9 a refusal leaves the input as it was", Arrays.equals(fp, keep));
+        // r equal to RUNTIME_SECS is accepted (witness B only accrues; it may not have moved).
+        x = readOrNull(FleetTail.extend(fp, fe, 72, r, t, 6));
+        check("L9 r equal to RUNTIME_SECS is accepted", enrolled(x) && x.runtimeSecs() == r);
+    }
+
+    static void l10() {
+        check("L10 termEnd(5, 9) -> 9", FleetTail.termEnd(5, 9) == 9);
+        check("L10 termEnd(9, 5) -> 9", FleetTail.termEnd(9, 5) == 9);
+        check("L10 termEnd(7, 7) -> 7", FleetTail.termEnd(7, 7) == 7);
+        check("L10 termEnd(1 800 000 000, 0) -> 1 800 000 000 (no extend)",
+                FleetTail.termEnd(1_800_000_000L, 0) == 1_800_000_000L);
+        Fx f = new Fx();
+        f.tail = defaultTail();
+        putU64(f.tail, 16, 10_000L);
+        putU32(f.tail, 24, 300L);
+        FleetEnrolment.Er e = f.read();
+        check("L10 lowestTrueTime(WALL_HWM 10000, HWM_RUNTIME 300, r 500) -> 10200",
+                enrolled(e) && FleetTail.lowestTrueTime(e, 500) == 10_200L);
+        check("L10 lowestTrueTime at r = HWM_RUNTIME -> WALL_HWM",
+                enrolled(e) && FleetTail.lowestTrueTime(e, 300) == 10_000L);
+        check("L10 lowestTrueTime refuses r below HWM_RUNTIME", throwsIae(() -> FleetTail.lowestTrueTime(e, 299)));
+        check("L10 lowestTrueTime refuses a null Er", throwsIae(() -> FleetTail.lowestTrueTime(null, 500)));
+        // The budget: tc_left = max(0, base + budget - r), ext_left = max(0, extRt - r), unlimited -> -1.
+        check("L10 remainingBudget(100, 0, 0, 1000) -> 0", FleetTail.remainingBudget(100, 0, 0, 1000) == 0);
+        check("L10 remainingBudget(100, 950, 0, 1000) -> 50", FleetTail.remainingBudget(100, 950, 0, 1000) == 50);
+        check("L10 remainingBudget(100, 0, 1300, 1000) -> 300", FleetTail.remainingBudget(100, 0, 1300, 1000) == 300);
+        check("L10 remainingBudget(100, 0, 900, 1000) -> 0 (a consumed extend)",
+                FleetTail.remainingBudget(100, 0, 900, 1000) == 0);
+        check("L10 remainingBudget(0, 0, 0, 1000) -> -1 (unlimited)", FleetTail.remainingBudget(0, 0, 0, 1000) == -1);
+        check("L10 remainingBudget in 64 bits: base and budget 0xFFFFFFFF, r 1 -> 0x1FFFFFFFD",
+                FleetTail.remainingBudget(0xFFFFFFFFL, 0xFFFFFFFFL, 0, 1) == 0x1FFFFFFFDL);
+        check("L10 budgetExhausted: finite, tc_left 0, no extend -> true", FleetTail.budgetExhausted(100, 0, 0, 1000));
+        check("L10 budgetExhausted: exactly at base + budget -> true", FleetTail.budgetExhausted(100, 900, 0, 1000));
+        check("L10 budgetExhausted: tc_left 50 -> false", !FleetTail.budgetExhausted(100, 950, 0, 1000));
+        check("L10 budgetExhausted: ext_left 300 -> false", !FleetTail.budgetExhausted(100, 0, 1300, 1000));
+        check("L10 budgetExhausted: unlimited -> false", !FleetTail.budgetExhausted(0, 0, 0, 1000));
+    }
+
+    // U1-U6 (NWP-20261230-18): FleetRuntime, witness B's accrual rules (docs/fleet-lock-design.md section 5.3), and
+    // FleetTail.checkpoint, the RUNTIME_SECS write. The tick is 120 s, the daemon's syncLoop period that section names.
+    static final long TICK_MS = 120_000L;
+    static final int T_RUNTIME = T396 + 12;     // RUNTIME_SECS, from docs/fleet-signed-objects.md section 3.2
+    static final int T_WRITES = T396 + 32;
+
+    static boolean refusesIae(java.util.function.LongSupplier r) {
+        try {
+            r.getAsLong();
+            return false;
+        } catch (IllegalArgumentException e) {
+            return true;
+        }
+    }
+
+    /** A FleetRuntime from base at reading 0, ticked at most one tick apart until it has accrued secs seconds. */
+    static FleetRuntime accrued(long base, long secs) {
+        FleetRuntime rt = new FleetRuntime(base, 0, TICK_MS);
+        long now = 0;
+        long left = secs * 1000;
+        while (left > 0) {
+            long step = Math.min(left, TICK_MS);
+            now += step;
+            left -= step;
+            rt.tick(now);
+        }
+        return rt;
+    }
+
+    static void u1() {
+        check("U1 deltaMs 60 s -> 60000", FleetRuntime.deltaMs(1_000_000, 1_060_000, TICK_MS) == 60_000);
+        check("U1 deltaMs 240 s (2 x tick) -> 240000", FleetRuntime.deltaMs(0, 240_000, TICK_MS) == 240_000);
+        check("U1 deltaMs 600 s with a 120 s tick -> 240000 (min(delta, 2 x tick))",
+                FleetRuntime.deltaMs(1_000_000, 1_600_000, TICK_MS) == 240_000);
+        check("U1 deltaMs 121 s -> 121000 (above one tick, under two)",
+                FleetRuntime.deltaMs(0, 121_000, TICK_MS) == 121_000);
+        check("U1 deltaMs of a backwards reading -> 0", FleetRuntime.deltaMs(10_000, 5_000, TICK_MS) == 0);
+        check("U1 deltaMs of an equal reading -> 0", FleetRuntime.deltaMs(10_000, 10_000, TICK_MS) == 0);
+        check("U1 deltaMs across the whole long range -> 2 x tick",
+                FleetRuntime.deltaMs(Long.MIN_VALUE, Long.MAX_VALUE, TICK_MS) == 240_000);
+        check("U1 deltaMs from Long.MAX_VALUE back to Long.MIN_VALUE -> 0",
+                FleetRuntime.deltaMs(Long.MAX_VALUE, Long.MIN_VALUE, TICK_MS) == 0);
+        check("U1 deltaMs with a tick of Long.MAX_VALUE does not overflow the cap",
+                FleetRuntime.deltaMs(0, 1_000, Long.MAX_VALUE) == 1_000);
+        check("U1 deltaMs refuses a tickMs of 0", refusesIae(() -> FleetRuntime.deltaMs(0, 60_000, 0)));
+        check("U1 deltaMs refuses a tickMs of -1", refusesIae(() -> FleetRuntime.deltaMs(0, 60_000, -1)));
+        check("U1 deltaMs refuses a tickMs of 0 on a backwards reading",
+                refusesIae(() -> FleetRuntime.deltaMs(60_000, 0, 0)));
+        check("U1 the constructor refuses a tickMs of 0", refusesIae(() -> {
+            new FleetRuntime(0, 0, 0);
+            return 0;
+        }));
+        check("U1 the constructor refuses a base above u32", refusesIae(() -> {
+            new FleetRuntime(0x100000000L, 0, TICK_MS);
+            return 0;
+        }));
+        check("U1 the constructor refuses a base of -1", refusesIae(() -> {
+            new FleetRuntime(-1, 0, TICK_MS);
+            return 0;
+        }));
+        check("U1 toString prints the class name only",
+                "FleetRuntime".equals(new FleetRuntime(1234, 5678, TICK_MS).toString()));
+    }
+
+    static void u2() {
+        FleetRuntime rt = new FleetRuntime(1000, 50_000, TICK_MS);
+        check("U2 r() before a tick is the base", rt.r() == 1000);
+        for (int i = 1; i <= 10; i++) {
+            rt.tick(50_000 + i * TICK_MS);
+        }
+        check("U2 base 1000 s, ten ticks 120 s apart -> r() 2200", rt.r() == 2200);
+        long last = 50_000 + 10 * TICK_MS;
+        rt.tick(last + 600_000);
+        check("U2 a 10-minute gap between two ticks adds 240 s, not 600", rt.r() == 2440);
+        rt.tick(last + 600_000 + 60_000);
+        check("U2 the next tick runs from the gap's reading, not the one before it", rt.r() == 2500);
+        rt.tick(last + 300_000);
+        check("U2 a backwards reading adds nothing", rt.r() == 2500);
+        rt.tick(last + 300_000 + 30_000);
+        check("U2 the tick after a backwards reading runs from that reading", rt.r() == 2530);
+        FleetRuntime half = new FleetRuntime(0, 0, TICK_MS);
+        half.tick(500);
+        check("U2 500 ms accrued -> r() 0", half.r() == 0);
+        half.tick(1000);
+        check("U2 two 500 ms ticks -> r() 1 (milliseconds carry)", half.r() == 1);
+    }
+
+    static void u3() {
+        FleetRuntime rt = new FleetRuntime(0xFFFFFF00L, 0, TICK_MS);
+        rt.tick(200_000);
+        check("U3 0xFFFFFF00 + 200 s -> 0xFFFFFFC8", rt.r() == 0xFFFFFFC8L);
+        rt.tick(400_000);
+        check("U3 r() saturates at 0xFFFFFFFF from a base of 0xFFFFFF00", rt.r() == 0xFFFFFFFFL);
+        rt.tick(600_000);
+        check("U3 r() stays at 0xFFFFFFFF", rt.r() == 0xFFFFFFFFL);
+        check("U3 a saturated R is still a u32", rt.r() >= 0 && rt.r() <= 0xFFFFFFFFL);
+    }
+
+    static void u4() {
+        check("U4 CHECKPOINT_SECS is 6 h", FleetRuntime.CHECKPOINT_SECS == 6 * 3600);
+        FleetRuntime rt = accrued(1000, 21599);
+        check("U4 21599 s accrued since the base -> r() 22599", rt.r() == 22599);
+        check("U4 checkpointDue false at 21599 s accrued", !rt.checkpointDue());
+        rt = accrued(1000, 21600);
+        check("U4 checkpointDue true at 21600 s accrued", rt.r() == 22600 && rt.checkpointDue());
+        rt.checkpointed(rt.r());
+        check("U4 checkpointDue false again after checkpointed(r())", !rt.checkpointDue());
+        FleetRuntime fresh = new FleetRuntime(1000, 0, TICK_MS);
+        check("U4 checkpointDue false at the base", !fresh.checkpointDue());
+        final FleetRuntime f = fresh;
+        check("U4 checkpointed refuses an r above u32", refusesIae(() -> {
+            f.checkpointed(0x100000000L);
+            return 0;
+        }));
+    }
+
+    /** A fixture whose tail carries RUNTIME_SECS runtime; the rest as defaultTail(). */
+    static Fx runtimeFx(long runtime) {
+        Fx f = new Fx();
+        f.tail = defaultTail();
+        putU32(f.tail, 12, runtime);
+        return f;
+    }
+
+    static void u5() {
+        byte[] p = runtimeFx(1000).build();
+        byte[] keep = p.clone();
+        FleetEnrolment.Er e = FleetEnrolment.readSection(p, ROOTS);
+        check("U5 the fixture reads ENROLLED with runtimeSecs 1000", enrolled(e) && e.runtimeSecs() == 1000);
+        byte[] q = enrolled(e) ? FleetTail.checkpoint(p, e, 22600) : null;
+        FleetEnrolment.Er r = readOrNull(q);
+        check("U5 checkpoint(22600) -> ENROLLED, runtimeSecs 22600, WRITES + 1",
+                enrolled(r) && r.runtimeSecs() == 22600 && r.writes() == WRITES + 1);
+        check("U5 checkpoint changes no byte but RUNTIME_SECS and WRITES",
+                sameExcept(p, q, T_RUNTIME, T_RUNTIME + 4, T_WRITES, T_WRITES + 4));
+        check("U5 checkpoint leaves its input as it was", Arrays.equals(p, keep));
+        check("U5 checkpoint keeps the latch, SEQ_FLOOR and TC_RUNTIME_BASE",
+                enrolled(r) && r.blocked() && r.seqFloor() == SEQ_FLOOR && r.tcRuntimeBase() == TC_RUNTIME_BASE);
+        check("U5 checkpoint at an equal r -> null (no write)",
+                enrolled(r) && FleetTail.checkpoint(q, r, 22600) == null);
+        check("U5 checkpoint at a lower r -> null (R is never lowered)",
+                enrolled(r) && FleetTail.checkpoint(q, r, 22599) == null);
+        check("U5 checkpoint at r 0 -> null", enrolled(r) && FleetTail.checkpoint(q, r, 0) == null);
+        byte[] m = enrolled(r) ? FleetTail.checkpoint(q, r, 0xFFFFFFFFL) : null;
+        FleetEnrolment.Er x = readOrNull(m);
+        check("U5 checkpoint(0xFFFFFFFF) is a u32", enrolled(x) && x.runtimeSecs() == 0xFFFFFFFFL
+                && x.writes() == WRITES + 2);
+        final byte[] fq = q;
+        final FleetEnrolment.Er fr = r;
+        check("U5 checkpoint refuses an r above u32",
+                throwsIae(() -> FleetTail.checkpoint(fq, fr, 0x100000000L)));
+        check("U5 checkpoint refuses an r of -1", throwsIae(() -> FleetTail.checkpoint(fq, fr, -1)));
+        byte[] other = p.clone();
+        other[4 + 300] ^= 0x01;                       // a NAME byte: the body differs from e.body()
+        check("U5 checkpoint refuses a body that is not er.body()",
+                throwsIae(() -> FleetTail.checkpoint(other, e, 22600)));
+        FleetEnrolment.Er rel = FleetEnrolment.readSection(FleetEnrolment.releasedPayload(), ROOTS);
+        check("U5 checkpoint refuses a RELEASED Er", throwsIae(() -> FleetTail.checkpoint(p, rel, 22600)));
+        Fx sat = runtimeFx(1000);
+        putU32(sat.tail, 32, 0xFFFFFFFFL);
+        byte[] ps = sat.build();
+        FleetEnrolment.Er s = readOrNull(FleetTail.checkpoint(ps, FleetEnrolment.readSection(ps, ROOTS), 2000));
+        check("U5 checkpoint keeps WRITES 0xFFFFFFFF saturated",
+                enrolled(s) && s.runtimeSecs() == 2000 && s.writes() == 0xFFFFFFFFL);
+    }
+
+    static void u6() {
+        byte[] owner = new byte[82];
+        owner[0] = 1;
+        byte[] p = runtimeFx(1000).build();
+        List<PdbContainer.Section> s = new ArrayList<PdbContainer.Section>();
+        s.add(new PdbContainer.Section(PdbContainer.STYPE_FLEET_ER, p));
+        s.add(new PdbContainer.Section(PdbContainer.STYPE_OWNER_SLOT, owner));
+        byte[] pdb = PdbContainer.encode(s);
+        FleetEnrolment.Er e = FleetEnrolment.read(pdb, ROOTS);
+        byte[] q = enrolled(e) ? FleetTail.checkpoint(p, e, 50000) : null;
+        byte[] pdb2 = q == null ? null : FleetTail.pdbWith(pdb, q);
+        // A factory reset wipes /data; the persistent data block is read as it was written.
+        FleetEnrolment.Er after = pdb2 == null ? null : FleetEnrolment.read(pdb2, ROOTS);
+        check("U6 a payload checkpointed at 50000 reads runtimeSecs 50000 after the reset",
+                enrolled(after) && after.runtimeSecs() == 50000);
+        FleetRuntime rt = new FleetRuntime(enrolled(after) ? after.runtimeSecs() : 0, 7_000, TICK_MS);
+        check("U6 a FleetRuntime built from it starts r() at 50000", rt.r() == 50000);
+        check("U6 and no checkpoint is due at its start", !rt.checkpointDue());
+        rt.tick(7_000 + TICK_MS);
+        check("U6 its first tick accrues from 50000", rt.r() == 50120);
     }
 }

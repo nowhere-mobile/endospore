@@ -36,8 +36,70 @@
 #      REC-TEXT-PLAN-DONE once after the three loops and logs its four counts only; CredentialService runs it right
 #      after RecCallApply.run in the non-live branch.
 #
+# THE CONTACT HALF (NWP-20261229-05; convergence slice 5, the chooser's contact half; 8, 10 row 5). At sign-in the
+# daemon also serves GET-REC-RECORD-PLAN for the kind contact: delete a contact by its Nowhere id, replace its rows, or
+# insert it with its id, each r and i op followed by its k `+` data rows. The chooser applies them through
+# ContactsContract (RecContactApply.java) and answers REC-RECORD-PLAN-DONE. A plan read wrongly deletes or rewrites the
+# user's contacts; a photo rewritten every round moves its digest for ever. RecContactPlan.java is pure and runs under
+# javac:
+#   C1 a reply with one op of each kind parses, in order, with every row and field kept; `OK 0` + `END` is empty
+#   C2 a reply that is not a plan is null: a wrong count, a missing END, an op out of order, a k with missing or extra
+#      `+` lines, a `+` line of 16 or 18 fields, a `+` outside an op, an empty, non-hex, odd, upper-case or `?` nid,
+#      a `?` or empty field, a row of the private id or group-membership mimetype, `NONE`, `ERR`, an empty list, null
+#   C3 text() and blob(): hex -> UTF-8 or bytes, `x` -> empty, `-` -> null; diff() keeps equal rows (a photo row
+#      with a local data14 too), turns a changed row into one delete and one insert, matches a repeated row once per
+#      copy, tells NULL from empty, and changes neither list
+#   C4 RecContactApply.run asks GET-REC-RECORD-PLAN for contact only, grants, runs the delete, replace and insert loops
+#      in that order and sends REC-RECORD-PLAN-DONE once after them; a look-up that does not complete is a failure; a
+#      replace never reads the id or group-membership rows, so it never deletes them; an insert looks up its nid
+#      first and writes ACCOUNT_NAME and ACCOUNT_TYPE NULL and the id row; it logs its four counts only
+#   C5 CredentialService runs RecContactApply.run right after RecMintApply.run in the non-live branch.
+#
+# THE EVENT HALF (NWP-20261229-06; convergence slice 5, the chooser's event half; 8, 10 row 5). At sign-in the daemon
+# also serves GET-REC-RECORD-PLAN for the kind event: delete, replace and insert ops over the events of LOCAL calendars,
+# by UID_2445, each r or i with the nineteen fields calendar-rows prints (reminders and attendees included). The chooser
+# applies them through the calendar provider (RecEventApply.java) and answers REC-RECORD-PLAN-DONE. A wrong plan is lost
+# or doubled events, or a write into a synced account's calendar. RecEventPlan.java is pure and runs under javac:
+#   E1 a reply with one op of each kind parses, in order, with every field kept; `OK 0` + `END` is an empty plan
+#   E2 a reply that is not a plan is null: a wrong count, a missing END, an op out of order, a d of other than one
+#      field, an r or i of other than nineteen, deleted not `0`, a uid that is not hex, a malformed or unsorted
+#      reminders or attendees list, upper-case or odd hex, `?` or an empty field in any field, `NONE`, `ERR`, null
+#   E3 text(); reminders() -> (minutes, method) rows; attendees() -> (email, name, relationship, type, status) rows,
+#      NULL, empty and repeated rows kept; COLS is the fifteen content columns in calendar-rows' order
+#   E4 RecEventApply.run asks GET-REC-RECORD-PLAN for event only, returns on null, grants, runs the delete, replace and
+#      insert loops in that order, finds an event only among LOCAL calendars (a pinned look-up that answers null when
+#      it does not complete), inserts only into the lowest LOCAL calendar and only after its look-up, updates by the
+#      event's URI with no selection, sends REC-RECORD-PLAN-DONE once after the three loops and logs its four counts
+#      only
+#   E5 CredentialService runs it in the non-live branch, after RecMintApply.run, inside the try.
+# RecEventApply.java also runs under javac against stand-ins of the Android classes it uses, whose ContentResolver
+# models the calendar provider (LOCAL and synced calendars; an applyBatch that rolls back when an op throws):
+#   EA1-EA3 an i whose reminder or attendee insert fails leaves no event and no child, and is counted failed; the same
+#      plan then inserts it whole, into the lowest LOCAL calendar; a held UID is skipped
+#   EA4-EA6 an r whose reminder or attendee insert fails keeps the event's old content, reminders and attendees; the
+#      same plan then replaces all three, through the event's URI with no selection
+#   EA7-EA9 a d deletes the local event; a synced event is never found; the plan ask, NONE, the counts-only log line
+#
+# THE MMS HALF (NWP-20261229-07). The daemon also serves GET-REC-TEXT-PLAN for the kind mms: the same three kinds of op
+# over the `pdu` rows (m_id msg_box date date_sent read seen locked addrs texts media). The chooser applies them through
+# the Telephony provider (RecMmsApply.java), text-only MMS only in v1. A plan read wrongly loses or doubles a message
+# the user can see. RecMmsPlan.java is pure and runs under javac:
+#   M7 a reply with one op of each kind parses, in order, with all ten fields kept; `OK 0` + `END` is an empty plan
+#   M8 a reply that is not a plan is null: a wrong count, a missing END, an op out of order, a wrong field count, an
+#      unknown op, upper-case or odd hex, `?` or an empty value in any field, a 20-digit integer, a malformed addrs or
+#      texts list, a malformed media count, `NONE`, `ERR`, an empty list, null
+#   M9 where()/args() over m_id and msg_box, and with m_id NULL also date and date_sent (a NULL field is `<col> IS
+#      NULL` with no argument); addrs() and texts() decode the lists in order and keep NULL as null
+#   M10 RecMmsApply.run asks GET-REC-TEXT-PLAN for mms only, grants, runs the delete, flag and insert loops in that
+#      order, counts before a NULL-m_id delete and skips more than one match, skips an insert whose media is not 0,
+#      looks up before each insert, writes the addr rows and one text/plain part a text through
+#      TelIngest.insertMmsPart (empty name, non-null bytes, a NULL text set back with a one-row update), deletes the
+#      pdu row on a failed child write, sends REC-TEXT-PLAN-DONE once after the loops and logs its four counts only;
+#      TelIngest.insertMmsPart is package-private
+#   M11 CredentialService runs RecMmsApply.run right after RecSmsApply.run, in the non-live branch.
+#
 #   bash test-rec-call-plan-java.sh            # the cases
-#   bash test-rec-call-plan-java.sh --mutate   # ... plus twelve mutants that must each be CONVICTED
+#   bash test-rec-call-plan-java.sh --mutate   # ... plus thirty-three mutants that must each be CONVICTED
 #
 # javac/java come from PATH, then the build VM's prebuilt JDK 21. Without a JDK the suite FAILS (exit 2): a suite that
 # skips reads green on a runner that never ran it.
@@ -53,7 +115,14 @@ APPLY="$SRC/RecCallApply.java"
 CRED="$SRC/CredentialService.java"
 SPLAN="$SRC/RecSmsPlan.java"
 SAPPLY="$SRC/RecSmsApply.java"
-for f in "$PLAN" "$APPLY" "$CRED" "$SPLAN" "$SAPPLY"; do [ -f "$f" ] || { echo "no such file: $f" >&2; exit 2; }; done
+CPLAN="$SRC/RecContactPlan.java"
+CAPPLY="$SRC/RecContactApply.java"
+EPLAN="$SRC/RecEventPlan.java"
+EAPPLY="$SRC/RecEventApply.java"
+MPLAN="$SRC/RecMmsPlan.java"
+MAPPLY="$SRC/RecMmsApply.java"
+TELI="$SRC/TelIngest.java"
+for f in "$PLAN" "$APPLY" "$CRED" "$SPLAN" "$SAPPLY" "$CPLAN" "$CAPPLY" "$EPLAN" "$EAPPLY" "$MPLAN" "$MAPPLY" "$TELI"; do [ -f "$f" ] || { echo "no such file: $f" >&2; exit 2; }; done
 W=$(mktemp -d) || exit 2
 trap 'rm -rf "$W"' EXIT
 
@@ -347,6 +416,1029 @@ else
   if [ "$RC" != 0 ] && [ "$FAIL" = "$SF" ]; then no "S0 the case run exited $RC with no failed case"; fi
 fi
 
+# --- C1-C3: RecContactPlan under javac ---------------------------------------------------------------------------
+echo "== RecContactPlan.java under javac =="
+J=$(mktemp -d -p "$W")
+mkdir -p "$J/src"
+cp "$CPLAN" "$J/src/RecContactPlan.java"
+cat > "$J/src/ContactCases.java" <<'EOF'
+package com.nowhere.chooser;
+
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+
+public class ContactCases {
+    static int fails = 0;
+
+    static void check(String label, boolean cond) {
+        if (cond) System.out.println("ok " + label);
+        else { System.out.println("FAIL " + label); fails++; }
+    }
+
+    static List<String> L(String... s) { return Arrays.asList(s); }
+
+    /** parse() that reports a throw as a failure of the case, not of the run. */
+    static Object parse(List<String> r) {
+        try { return RecContactPlan.parse(r); } catch (Throwable t) { return t; }
+    }
+
+    static boolean isNull(List<String> r) { return parse(r) == null; }
+
+    static String hx(String s) {
+        StringBuilder b = new StringBuilder();
+        for (byte x : s.getBytes(StandardCharsets.UTF_8)) b.append(String.format("%02x", x & 0xff));
+        return b.toString();
+    }
+
+    static final String NAME = hx("vnd.android.cursor.item/name");
+    static final String PHONE = hx("vnd.android.cursor.item/phone_v2");
+    static final String PHOTO = hx("vnd.android.cursor.item/photo");
+
+    /** A `+` line: the mimetype, then data1.. as given, the rest `-`. */
+    static String row(String mime, String... data) {
+        String[] f = new String[17];
+        f[0] = "+";
+        f[1] = mime;
+        for (int k = 2; k < 17; k++) f[k] = k - 2 < data.length ? data[k - 2] : "-";
+        return String.join("\t", f);
+    }
+
+    static final String D = "d\t6e31";
+    static final String R = "r\t6e32\t2";
+    static final String RA = row(NAME, hx("Ada"), "x");
+    static final String RB = row(PHONE, hx("+44"), "32");
+    static final String I = "i\t6e33\t1";
+    static final String IA = row(PHOTO, "-", "-", "-", "-", "-", "-", "-", "-", "-", "-", "-", "-", "-", "-", "ff00");
+
+    /** The one-op reply `i 6e33 1` whose row is RB with field k (0 mimetype .. 15 data15) replaced by v. */
+    static List<String> withField(int k, String v) {
+        String[] f = RB.split("\t", -1);
+        f[k + 1] = v;
+        return L("OK 2", I, String.join("\t", f), "END");
+    }
+
+    static byte[][] cells(String line) {
+        return RecContactPlan.cells(Arrays.copyOfRange(line.split("\t", -1), 1, 17));
+    }
+
+    static boolean diffIs(List<byte[][]> local, List<byte[][]> record, int[] drop, int[] add) {
+        try {
+            RecContactPlan.Diff d = RecContactPlan.diff(local, record);
+            return Arrays.equals(drop, d.dropLocal) && Arrays.equals(add, d.addRecord);
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    static List<byte[][]> rows(byte[][]... r) { return new ArrayList<>(Arrays.asList(r)); }
+
+    public static void main(String[] a) {
+        // C1
+        Object p = parse(L("OK 6", D, R, RA, RB, I, IA, "END"));
+        boolean c1 = p instanceof RecContactPlan.Plan;
+        if (c1) {
+            RecContactPlan.Plan pl = (RecContactPlan.Plan) p;
+            c1 = pl.deletes.equals(L("6e31")) && pl.replaces.size() == 1 && pl.inserts.size() == 1
+                    && "6e32".equals(pl.replaces.get(0).nid) && pl.replaces.get(0).rows.size() == 2
+                    && Arrays.equals(RA.split("\t", -1), prefix(pl.replaces.get(0).rows.get(0)))
+                    && Arrays.equals(RB.split("\t", -1), prefix(pl.replaces.get(0).rows.get(1)))
+                    && "6e33".equals(pl.inserts.get(0).nid) && pl.inserts.get(0).rows.size() == 1
+                    && Arrays.equals(IA.split("\t", -1), prefix(pl.inserts.get(0).rows.get(0)));
+        }
+        check("C1 one op of each kind parses in order with every row and field", c1);
+        Object p0 = parse(L("OK 0", "END"));
+        check("C1 OK 0 + END is an empty plan", p0 instanceof RecContactPlan.Plan
+                && ((RecContactPlan.Plan) p0).deletes.isEmpty() && ((RecContactPlan.Plan) p0).replaces.isEmpty()
+                && ((RecContactPlan.Plan) p0).inserts.isEmpty());
+        Object pk = parse(L("OK 4", D, D, "r\t6e32\t0", "i\t6e33\t0", "END"));
+        check("C1 repeated ops and a k of 0 parse", pk instanceof RecContactPlan.Plan
+                && ((RecContactPlan.Plan) pk).deletes.size() == 2
+                && ((RecContactPlan.Plan) pk).replaces.get(0).rows.isEmpty()
+                && ((RecContactPlan.Plan) pk).inserts.get(0).rows.isEmpty());
+
+        // C2
+        check("C2 a count one too high is null", isNull(L("OK 7", D, R, RA, RB, I, IA, "END")));
+        check("C2 a count one too low is null", isNull(L("OK 5", D, R, RA, RB, I, IA, "END")));
+        check("C2 a count of the ops only is null", isNull(L("OK 3", D, R, RA, RB, I, IA, "END")));
+        check("C2 a missing END is null", isNull(L("OK 6", D, R, RA, RB, I, IA)));
+        check("C2 a line after END is null", isNull(L("OK 6", D, R, RA, RB, I, IA, "END", D)));
+        check("C2 an r before a d is null", isNull(L("OK 4", R, RA, RB, D, "END")));
+        check("C2 an i before an r is null", isNull(L("OK 5", I, IA, R, RA, RB, "END")));
+        check("C2 an i before a d is null", isNull(L("OK 3", I, IA, D, "END")));
+        check("C2 an r with a missing + line is null", isNull(L("OK 2", R, RA, "END"))
+                && isNull(L("OK 4", R, RA, I, IA, "END")));
+        check("C2 an r with an extra + line is null", isNull(L("OK 4", "r\t6e32\t1", RA, RB, "END"))
+                && isNull(L("OK 4", R, RA, RB, RA, "END")));
+        check("C2 an i with an extra + line is null", isNull(L("OK 3", "i\t6e33\t0", IA, IA, "END")));
+        check("C2 a + outside an op is null", isNull(L("OK 2", D, RA, "END")) && isNull(L("OK 1", RA, "END")));
+        check("C2 a 16-field + line is null", isNull(L("OK 2", I, RB.substring(0, RB.lastIndexOf('\t')), "END")));
+        check("C2 an 18-field + line is null", isNull(L("OK 2", I, RB + "\t-", "END")));
+        check("C2 an empty nid is null", isNull(L("OK 1", "d\t", "END")) && isNull(L("OK 1", "i\t\t0", "END")));
+        check("C2 a non-hex nid is null", isNull(L("OK 1", "d\tx", "END")) && isNull(L("OK 1", "d\t-", "END"))
+                && isNull(L("OK 1", "d\tzz", "END")) && isNull(L("OK 1", "r\t?\t0", "END")));
+        check("C2 an odd or upper-case nid is null", isNull(L("OK 1", "d\t6e3", "END"))
+                && isNull(L("OK 1", "d\t6E31", "END")));
+        check("C2 a bad k is null", isNull(L("OK 1", "r\t6e32\t01", "END")) && isNull(L("OK 1", "r\t6e32\t-1", "END"))
+                && isNull(L("OK 1", "r\t6e32\t?", "END")) && isNull(L("OK 1", "r\t6e32\t", "END")));
+        check("C2 an op of the wrong field count is null", isNull(L("OK 1", "d\t6e31\t0", "END"))
+                && isNull(L("OK 1", "r\t6e32", "END")) && isNull(L("OK 1", "i\t6e33\t0\t0", "END")));
+        check("C2 an unknown op is null", isNull(L("OK 1", "f\t6e31", "END")) && isNull(L("OK 1", "D\t6e31", "END"))
+                && isNull(L("OK 1", "", "END")));
+        for (int k = 0; k < 16; k++) {
+            check("C2 a ? in row field " + k + " is null", isNull(withField(k, "?")));
+            check("C2 an empty row field " + k + " is null", isNull(withField(k, "")));
+        }
+        check("C2 upper-case or odd hex in a row is null", isNull(withField(1, "2B")) && isNull(withField(15, "ff0")));
+        check("C2 a private id row is null", isNull(withField(0, hx("vnd.android.cursor.item/vnd.nowhere.id"))));
+        check("C2 a group-membership row is null", isNull(withField(0, hx("vnd.android.cursor.item/group_membership"))));
+        check("C2 a malformed header is null", isNull(L("OK  1", D, "END")) && isNull(L("OK 01", D, "END"))
+                && isNull(L("OK -1", "END")) && isNull(L("ok 1", D, "END")));
+        check("C2 NONE is null", isNull(L("NONE")));
+        check("C2 ERR is null", isNull(L("ERR")));
+        check("C2 an empty list is null", isNull(L()));
+        check("C2 null is null", isNull(null));
+
+        // C3
+        check("C3 text() decodes hex to its UTF-8 text", "+44".equals(RecContactPlan.text("2b3434"))
+                && "é".equals(RecContactPlan.text("c3a9")));
+        check("C3 text(): x is empty, - is NULL", "".equals(RecContactPlan.text("x")) && RecContactPlan.text("-") == null);
+        check("C3 blob() decodes hex to its bytes", Arrays.equals(new byte[]{(byte) 0xff, 0}, RecContactPlan.blob("ff00")));
+        check("C3 blob(): x is empty, - is NULL", RecContactPlan.blob("x").length == 0 && RecContactPlan.blob("-") == null);
+        byte[][] ra = cells(RA), rb = cells(RB), photo = cells(IA);
+        check("C3 cells(): x is empty, - is NULL", ra[2] != null && ra[2].length == 0 && ra[3] == null);
+        check("C3 equal rows are kept, in any order", diffIs(rows(ra, rb), rows(cells(RB), cells(RA)),
+                new int[0], new int[0]));
+        byte[][] localPhoto = photo.clone();
+        localPhoto[14] = "7".getBytes(StandardCharsets.UTF_8);
+        check("C3 equal rows are kept: a photo row with a local data14 too", diffIs(rows(ra, localPhoto),
+                rows(cells(IA), cells(RA)), new int[0], new int[0]));
+        check("C3 diff changes neither list", localPhoto[14] != null && localPhoto[14].length == 1);
+        byte[][] rb2 = cells(row(PHONE, hx("+45"), "32"));
+        check("C3 a changed row is one delete and one insert", diffIs(rows(ra, rb), rows(cells(RA), rb2),
+                new int[]{1}, new int[]{1}));
+        byte[][] otherPhoto = cells(row(PHOTO, "-", "-", "-", "-", "-", "-", "-", "-", "-", "-", "-", "-", "-", "-", "ff01"));
+        check("C3 a changed photo is one delete and one insert", diffIs(rows(photo), rows(otherPhoto),
+                new int[]{0}, new int[]{0}));
+        check("C3 a repeated local row is matched once per copy", diffIs(rows(ra, cells(RA)), rows(cells(RA)),
+                new int[]{1}, new int[0]));
+        check("C3 a repeated record row is matched once per copy", diffIs(rows(ra), rows(cells(RA), cells(RA)),
+                new int[0], new int[]{1}));
+        byte[][] emptyNull = cells(row(NAME, hx("Ada"), "-"));
+        check("C3 NULL and empty are different cells", diffIs(rows(ra), rows(emptyNull), new int[]{0}, new int[]{0}));
+        check("C3 no local rows inserts every record row", diffIs(rows(), rows(ra, rb), new int[0], new int[]{0, 1}));
+        check("C3 no record rows deletes every local row", diffIs(rows(ra, rb), rows(), new int[]{0, 1}, new int[0]));
+
+        System.exit(fails == 0 ? 0 : 1);
+    }
+
+    /** A parsed row with the `+` back in front, to compare with its wire line. */
+    static String[] prefix(String[] row) {
+        String[] f = new String[row.length + 1];
+        f[0] = "+";
+        System.arraycopy(row, 0, f, 1, row.length);
+        return f;
+    }
+}
+EOF
+mkdir -p "$J/out"
+if ! "$JAVAC" -J-Djava.io.tmpdir="$W" -nowarn -encoding UTF-8 -d "$J/out" "$J/src/RecContactPlan.java" "$J/src/ContactCases.java" 2>"$J/javac.err"; then
+  no "C0 RecContactPlan.java and its cases did not compile: $(head -3 "$J/javac.err" | tr '\n' ' ')"
+else
+  CF=$FAIL
+  OUT=$("$JAVA" -Djava.io.tmpdir="$W" -cp "$J/out" com.nowhere.chooser.ContactCases 2>&1); RC=$?
+  while IFS= read -r l; do
+    case "$l" in
+      "ok "*) ok "${l#ok }" ;;
+      "FAIL "*) no "${l#FAIL }" ;;
+      "") ;;
+      *) no "C0 unexpected output: $l" ;;
+    esac
+  done <<< "$OUT"
+  if [ "$RC" != 0 ] && [ "$FAIL" = "$CF" ]; then no "C0 the case run exited $RC with no failed case"; fi
+fi
+
+# --- E1-E3: RecEventPlan under javac -----------------------------------------------------------------------------
+echo "== RecEventPlan.java under javac =="
+J=$(mktemp -d -p "$W")
+mkdir -p "$J/src"
+cp "$EPLAN" "$J/src/RecEventPlan.java"
+cat > "$J/src/EventCases.java" <<'EOF'
+package com.nowhere.chooser;
+
+import java.util.Arrays;
+import java.util.List;
+
+public class EventCases {
+    static int fails = 0;
+
+    static void check(String label, boolean cond) {
+        if (cond) System.out.println("ok " + label);
+        else { System.out.println("FAIL " + label); fails++; }
+    }
+
+    static List<String> L(String... s) { return Arrays.asList(s); }
+
+    /** parse() that reports a throw as a failure of the case, not of the run. */
+    static Object parse(List<String> r) {
+        try { return RecEventPlan.parse(r); } catch (Throwable t) { return t; }
+    }
+
+    static boolean isNull(List<String> r) { return parse(r) == null; }
+
+    static final String D = "d\t616263";
+    // uid deleted title eventLocation description dtstart dtend duration eventTimezone eventEndTimezone allDay rrule
+    // rdate exrule exdate availability accessLevel reminders attendees
+    static final String[] RF = { "616263", "0", "4d656574", "x", "-", "1700000000000", "1700003600000", "-", "555443",
+            "-", "0", "465245513d4441494c59", "-", "-", "x", "0", "-", "10:1,5:1", "614062:4269:2:1:1,6340:x:-:-:-" };
+    static final String R = "r\t" + String.join("\t", RF);
+    static final String I = "i\t646566\t0\tx\t-\t-\t-\t-\t50543148\t-\t-\t1\t-\t-\t-\t-\t-\t1\t.\t.";
+
+    /** The one-op reply whose op is R with field k (1..19) replaced by v. */
+    static List<String> withField(int k, String v) {
+        String[] f = R.split("\t", -1);
+        f[k] = v;
+        return L("OK 1", String.join("\t", f), "END");
+    }
+
+    public static void main(String[] a) {
+        // E1
+        Object p = parse(L("OK 3", D, R, I, "END"));
+        boolean e1 = p instanceof RecEventPlan.Plan;
+        if (e1) {
+            RecEventPlan.Plan pl = (RecEventPlan.Plan) p;
+            e1 = pl.deletes.size() == 1 && pl.replaces.size() == 1 && pl.inserts.size() == 1
+                    && pl.deletes.get(0).kind == 'd' && "616263".equals(pl.deletes.get(0).uid)
+                    && pl.deletes.get(0).fields == null
+                    && pl.replaces.get(0).kind == 'r' && "616263".equals(pl.replaces.get(0).uid)
+                    && Arrays.equals(RF, pl.replaces.get(0).fields)
+                    && pl.inserts.get(0).kind == 'i' && "646566".equals(pl.inserts.get(0).uid)
+                    && Arrays.equals(I.substring(2).split("\t", -1), pl.inserts.get(0).fields);
+        }
+        check("E1 one op of each kind parses in order with every field", e1);
+        Object p0 = parse(L("OK 0", "END"));
+        check("E1 OK 0 + END is an empty plan", p0 instanceof RecEventPlan.Plan
+                && ((RecEventPlan.Plan) p0).deletes.isEmpty() && ((RecEventPlan.Plan) p0).replaces.isEmpty()
+                && ((RecEventPlan.Plan) p0).inserts.isEmpty());
+        Object p2 = parse(L("OK 4", D, D, I, I, "END"));
+        check("E1 repeated ops of one kind parse", p2 instanceof RecEventPlan.Plan
+                && ((RecEventPlan.Plan) p2).deletes.size() == 2 && ((RecEventPlan.Plan) p2).inserts.size() == 2);
+        check("E1 a 19-digit and a negative integer parse",
+                parse(withField(6, "-9223372036854775808")) instanceof RecEventPlan.Plan
+                && parse(withField(7, "9999999999999999999")) instanceof RecEventPlan.Plan);
+        check("E1 equal neighbours in a list parse", parse(withField(18, "5:1,5:1")) instanceof RecEventPlan.Plan
+                && parse(withField(19, "6340:x:-:-:-,6340:x:-:-:-")) instanceof RecEventPlan.Plan);
+
+        // E2
+        check("E2 a count one too high is null", isNull(L("OK 4", D, R, I, "END")));
+        check("E2 a count one too low is null", isNull(L("OK 2", D, R, I, "END")));
+        check("E2 a missing END is null", isNull(L("OK 3", D, R, I)));
+        check("E2 a line after END is null", isNull(L("OK 3", D, R, I, "END", D)));
+        check("E2 an r before a d is null", isNull(L("OK 2", R, D, "END")));
+        check("E2 an i before an r is null", isNull(L("OK 2", I, R, "END")));
+        check("E2 an i before a d is null", isNull(L("OK 2", I, D, "END")));
+        check("E2 a d of other than one field is null", isNull(L("OK 1", "d", "END"))
+                && isNull(L("OK 1", "d\t616263\t0", "END")) && isNull(L("OK 1", "d\t", "END")));
+        check("E2 an r or i of 18 or 20 fields is null", isNull(L("OK 1", R.substring(0, R.lastIndexOf('\t')), "END"))
+                && isNull(L("OK 1", R + "\t.", "END")) && isNull(L("OK 1", I + "\t.", "END")));
+        check("E2 an unknown op is null", isNull(L("OK 1", "u" + R.substring(1), "END"))
+                && isNull(L("OK 1", "R" + R.substring(1), "END")) && isNull(L("OK 1", "dd\t616263", "END")));
+        check("E2 deleted 1 is null", isNull(withField(2, "1")));
+        check("E2 deleted - or 00 is null", isNull(withField(2, "-")) && isNull(withField(2, "00")));
+        check("E2 a uid that is x or - is null", isNull(withField(1, "x")) && isNull(withField(1, "-"))
+                && isNull(L("OK 1", "d\tx", "END")) && isNull(L("OK 1", "d\t-", "END")));
+        check("E2 upper-case hex is null", isNull(withField(1, "6A")) && isNull(withField(3, "4D")) && isNull(L("OK 1", "d\t6A", "END")));
+        check("E2 odd hex is null", isNull(withField(3, "4d6")) && isNull(L("OK 1", "d\t616", "END")));
+        for (int k = 1; k <= 19; k++) {
+            check("E2 a ? in field " + k + " is null", isNull(withField(k, "?")));
+            check("E2 an empty field " + k + " is null", isNull(withField(k, "")));
+        }
+        check("E2 a d of ? is null", isNull(L("OK 1", "d\t?", "END")));
+        check("E2 a 20-digit integer is null", isNull(withField(6, "12345678901234567890")));
+        check("E2 hex in an integer field is null", isNull(withField(11, "x")));
+        check("E2 unsorted reminders are null", isNull(withField(18, "5:1,10:1")));
+        check("E2 a malformed reminder is null", isNull(withField(18, "10")) && isNull(withField(18, "10:1:1"))
+                && isNull(withField(18, "x:1")) && isNull(withField(18, "10:?")) && isNull(withField(18, "10:1,"))
+                && isNull(withField(18, ":1")) && isNull(withField(18, "10;1")) && isNull(withField(18, "10:1,,5:1")));
+        check("E2 unsorted attendees are null", isNull(withField(19, "6340:x:-:-:-,614062:4269:2:1:1")));
+        check("E2 a malformed attendee is null", isNull(withField(19, "6340:x:-:-")) && isNull(withField(19, "6340:x:-:-:-:-"))
+                && isNull(withField(19, "6A:x:-:-:-")) && isNull(withField(19, "634:x:-:-:-"))
+                && isNull(withField(19, "6340:x:1:x:1")) && isNull(withField(19, "1:x:1:1:1"))
+                && isNull(withField(19, "6340::1:1:1")) && isNull(withField(19, "6340:x:?:1:1")));
+        check("E2 a malformed header is null", isNull(L("OK  1", D, "END")) && isNull(L("OK 01", D, "END"))
+                && isNull(L("OK -1", "END")) && isNull(L("ok 1", D, "END")));
+        check("E2 NONE is null", isNull(L("NONE")));
+        check("E2 ERR is null", isNull(L("ERR")));
+        check("E2 an empty list is null", isNull(L()));
+        check("E2 null is null", isNull(null));
+
+        // E3
+        check("E3 hex decodes to its UTF-8 text", "Meet".equals(RecEventPlan.text("4d656574"))
+                && "é".equals(RecEventPlan.text("c3a9")));
+        check("E3 x is the empty text", "".equals(RecEventPlan.text("x")));
+        check("E3 - is the NULL text", RecEventPlan.text("-") == null);
+        List<String[]> rem = RecEventPlan.reminders("10:1,5:-,5:-");
+        check("E3 reminders() is (minutes, method) rows in wire order, NULL and repeats kept", rem.size() == 3
+                && Arrays.equals(new String[]{"10", "1"}, rem.get(0)) && Arrays.equals(new String[]{"5", null}, rem.get(1))
+                && Arrays.equals(new String[]{"5", null}, rem.get(2)));
+        check("E3 reminders(.) is no rows", RecEventPlan.reminders(".").isEmpty());
+        List<String[]> att = RecEventPlan.attendees("614062:4269:2:1:1,6340:x:-:-:-");
+        check("E3 attendees() is (email, name, relationship, type, status) rows, decoded", att.size() == 2
+                && Arrays.equals(new String[]{"a@b", "Bi", "2", "1", "1"}, att.get(0))
+                && Arrays.equals(new String[]{"c@", "", null, null, null}, att.get(1)));
+        check("E3 attendees(.) is no rows", RecEventPlan.attendees(".").isEmpty());
+        check("E3 a NULL attendee email and name are null", Arrays.equals(new String[]{null, null, "0", "0", "0"},
+                RecEventPlan.attendees("-:-:0:0:0").get(0)));
+        check("E3 COLS is the fifteen content columns in calendar-rows' order", Arrays.equals(new String[]{"title",
+                "eventLocation", "description", "dtstart", "dtend", "duration", "eventTimezone", "eventEndTimezone",
+                "allDay", "rrule", "rdate", "exrule", "exdate", "availability", "accessLevel"}, RecEventPlan.COLS));
+        StringBuilder ints = new StringBuilder();
+        for (int k = 0; k < RecEventPlan.COLS.length; k++) if (RecEventPlan.intCol(k)) ints.append(RecEventPlan.COLS[k]).append(' ');
+        check("E3 the integer columns are dtstart, dtend, allDay, availability, accessLevel",
+                "dtstart dtend allDay availability accessLevel ".equals(ints.toString()));
+        RecEventPlan.Plan pr = (RecEventPlan.Plan) parse(L("OK 1", R, "END"));
+        check("E3 col(k) is the content field COLS[k]", pr != null && "4d656574".equals(pr.replaces.get(0).col(0))
+                && "-".equals(pr.replaces.get(0).col(14)) && "0".equals(pr.replaces.get(0).col(13))
+                && "10:1,5:1".equals(pr.replaces.get(0).fields[RecEventPlan.REMINDERS])
+                && RF[18].equals(pr.replaces.get(0).fields[RecEventPlan.ATTENDEES]));
+
+        System.exit(fails == 0 ? 0 : 1);
+    }
+}
+EOF
+mkdir -p "$J/out"
+if ! "$JAVAC" -J-Djava.io.tmpdir="$W" -nowarn -encoding UTF-8 -d "$J/out" "$J/src/RecEventPlan.java" "$J/src/EventCases.java" 2>"$J/javac.err"; then
+  no "E0 RecEventPlan.java and its cases did not compile: $(head -3 "$J/javac.err" | tr '\n' ' ')"
+else
+  EF=$FAIL
+  OUT=$("$JAVA" -Djava.io.tmpdir="$W" -cp "$J/out" com.nowhere.chooser.EventCases 2>&1); RC=$?
+  while IFS= read -r l; do
+    case "$l" in
+      "ok "*) ok "${l#ok }" ;;
+      "FAIL "*) no "${l#FAIL }" ;;
+      "") ;;
+      *) no "E0 unexpected output: $l" ;;
+    esac
+  done <<< "$OUT"
+  if [ "$RC" != 0 ] && [ "$FAIL" = "$EF" ]; then no "E0 the case run exited $RC with no failed case"; fi
+fi
+
+# --- EA1-EA9: RecEventApply under javac, against a model calendar provider ---------------------------------------
+# RecEventApply needs the Android SDK, so it is compiled here against stand-ins of the classes it uses. The stand-in
+# ContentResolver is a model of the calendar provider: three tables, LOCAL and synced calendars, and an applyBatch
+# that runs in one transaction and rolls back when an op throws (an insert that returns no row, an update whose count
+# is not the expected one) -- as SQLiteContentProvider.applyBatch, which the calendar provider uses, does. A test
+# switch makes every reminder or attendee insert return no row, to prove a failed child write leaves no part-written
+# event (RF-001: the event committed first, and the held-UID skip then hid the lost reminder for good).
+echo "== RecEventApply.java under javac, against a model provider =="
+J=$(mktemp -d -p "$W")
+mkdir -p "$J/src/android/content" "$J/src/android/database" "$J/src/android/net" "$J/src/android/provider" \
+         "$J/src/android/os" "$J/src/android/app/admin" "$J/src/android/util" "$J/src/com/nowhere/chooser"
+cp "$EPLAN" "$EAPPLY" "$J/src/com/nowhere/chooser/"
+cat > "$J/src/android/Manifest.java" <<'EOF'
+package android;
+public final class Manifest {
+    public static final class permission {
+        public static final String READ_CALENDAR = "android.permission.READ_CALENDAR";
+        public static final String WRITE_CALENDAR = "android.permission.WRITE_CALENDAR";
+    }
+}
+EOF
+cat > "$J/src/android/net/Uri.java" <<'EOF'
+package android.net;
+public final class Uri {
+    final String s;
+    public Uri(String s) { this.s = s; }
+    @Override public String toString() { return s; }
+    @Override public boolean equals(Object o) { return o instanceof Uri && ((Uri) o).s.equals(s); }
+    @Override public int hashCode() { return s.hashCode(); }
+}
+EOF
+cat > "$J/src/android/content/ContentUris.java" <<'EOF'
+package android.content;
+import android.net.Uri;
+public final class ContentUris {
+    public static Uri withAppendedId(Uri u, long id) { return new Uri(u + "/" + id); }
+    public static long parseId(Uri u) { String s = u.toString(); return Long.parseLong(s.substring(s.lastIndexOf('/') + 1)); }
+}
+EOF
+cat > "$J/src/android/content/ContentValues.java" <<'EOF'
+package android.content;
+import java.util.LinkedHashMap;
+import java.util.Map;
+public final class ContentValues {
+    public final Map<String, Object> m = new LinkedHashMap<>();
+    public void put(String k, String v) { m.put(k, v); }
+    public void put(String k, Long v) { m.put(k, v); }
+    public void put(String k, Integer v) { m.put(k, v == null ? null : Long.valueOf(v)); }
+    public void putNull(String k) { m.put(k, null); }
+    public Object get(String k) { return m.get(k); }
+}
+EOF
+cat > "$J/src/android/content/OperationApplicationException.java" <<'EOF'
+package android.content;
+public class OperationApplicationException extends Exception {
+    public OperationApplicationException(String s) { super(s); }
+}
+EOF
+cat > "$J/src/android/os/RemoteException.java" <<'EOF'
+package android.os;
+public class RemoteException extends Exception {}
+EOF
+cat > "$J/src/android/os/UserHandle.java" <<'EOF'
+package android.os;
+public final class UserHandle { public static int myUserId() { return 10; } }
+EOF
+cat > "$J/src/android/util/Log.java" <<'EOF'
+package android.util;
+public final class Log {
+    public static final java.util.List<String> lines = new java.util.ArrayList<>();
+    public static int i(String t, String m) { lines.add(m); return 0; }
+}
+EOF
+cat > "$J/src/android/database/Cursor.java" <<'EOF'
+package android.database;
+public interface Cursor extends java.io.Closeable {
+    boolean moveToNext();
+    String getString(int i);
+    long getLong(int i);
+    @Override void close();
+}
+EOF
+cat > "$J/src/android/content/ContentProviderResult.java" <<'EOF'
+package android.content;
+import android.net.Uri;
+public final class ContentProviderResult {
+    public final Uri uri; public final Integer count;
+    public ContentProviderResult(Uri uri) { this.uri = uri; this.count = null; }
+    public ContentProviderResult(int count) { this.uri = null; this.count = count; }
+}
+EOF
+cat > "$J/src/android/content/ContentProviderOperation.java" <<'EOF'
+package android.content;
+import android.net.Uri;
+import java.util.LinkedHashMap;
+import java.util.Map;
+public final class ContentProviderOperation {
+    public final char type; public final Uri uri;
+    public final ContentValues values = new ContentValues();
+    public final Map<String, Integer> backRefs = new LinkedHashMap<>();
+    public String selection; public String[] selectionArgs; public Integer expectedCount;
+    private ContentProviderOperation(char type, Uri uri) { this.type = type; this.uri = uri; }
+    public static Builder newInsert(Uri u) { return new Builder(new ContentProviderOperation('i', u)); }
+    public static Builder newUpdate(Uri u) { return new Builder(new ContentProviderOperation('u', u)); }
+    public static Builder newDelete(Uri u) { return new Builder(new ContentProviderOperation('d', u)); }
+    public static final class Builder {
+        private final ContentProviderOperation op;
+        Builder(ContentProviderOperation op) { this.op = op; }
+        public Builder withValues(ContentValues v) { op.values.m.putAll(v.m); return this; }
+        public Builder withValue(String k, Object v) { op.values.m.put(k, v); return this; }
+        public Builder withValueBackReference(String k, int i) { op.backRefs.put(k, i); return this; }
+        public Builder withSelection(String s, String[] a) { op.selection = s; op.selectionArgs = a; return this; }
+        public Builder withExpectedCount(int n) { op.expectedCount = n; return this; }
+        public ContentProviderOperation build() { return op; }
+    }
+}
+EOF
+cat > "$J/src/android/provider/CalendarContract.java" <<'EOF'
+package android.provider;
+import android.net.Uri;
+public final class CalendarContract {
+    public static final String AUTHORITY = "com.android.calendar";
+    public static final String ACCOUNT_TYPE_LOCAL = "LOCAL";
+    public static final class Calendars {
+        public static final Uri CONTENT_URI = new Uri("content://com.android.calendar/calendars");
+        public static final String _ID = "_id", ACCOUNT_TYPE = "account_type";
+    }
+    public static final class Events {
+        public static final Uri CONTENT_URI = new Uri("content://com.android.calendar/events");
+        public static final String _ID = "_id", ACCOUNT_TYPE = "account_type", UID_2445 = "uid2445",
+                DELETED = "deleted", CALENDAR_ID = "calendar_id";
+    }
+    public static final class Reminders {
+        public static final Uri CONTENT_URI = new Uri("content://com.android.calendar/reminders");
+        public static final String EVENT_ID = "event_id", MINUTES = "minutes", METHOD = "method";
+    }
+    public static final class Attendees {
+        public static final Uri CONTENT_URI = new Uri("content://com.android.calendar/attendees");
+        public static final String EVENT_ID = "event_id", ATTENDEE_EMAIL = "attendeeEmail", ATTENDEE_NAME = "attendeeName",
+                ATTENDEE_RELATIONSHIP = "attendeeRelationship", ATTENDEE_TYPE = "attendeeType",
+                ATTENDEE_STATUS = "attendeeStatus";
+    }
+}
+EOF
+cat > "$J/src/android/content/ContentResolver.java" <<'EOF'
+package android.content;
+import android.database.Cursor;
+import android.net.Uri;
+import android.provider.CalendarContract;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.TreeMap;
+/** A model of the calendar provider: calendars, events, reminders and attendees, and a transactional applyBatch. */
+public class ContentResolver {
+    public final Map<Long, String> calendars = new TreeMap<>();
+    public TreeMap<Long, Map<String, Object>> events = new TreeMap<>();
+    public List<Map<String, Object>> reminders = new ArrayList<>(), attendees = new ArrayList<>();
+    public long next = 100;
+    /** "reminders" or "attendees": every insert into that table returns no row. */
+    public String failInto;
+    /** Set when an event is updated through a selection, which the real provider refuses from an app. */
+    public boolean selectionUpdate;
+
+    static String table(Uri u) { String s = u.toString().substring("content://com.android.calendar/".length());
+        int k = s.indexOf('/'); return k < 0 ? s : s.substring(0, k); }
+    static Long id(Uri u) { String s = u.toString().substring("content://com.android.calendar/".length());
+        int k = s.indexOf('/'); return k < 0 ? null : Long.valueOf(s.substring(k + 1)); }
+
+    public Cursor query(Uri u, String[] proj, String sel, String[] args, String sort) {
+        List<Object[]> rows = new ArrayList<>();
+        if (table(u).equals("events")) {
+            for (Map.Entry<Long, Map<String, Object>> e : events.entrySet()) {
+                Map<String, Object> r = e.getValue();
+                String type = calendars.get((Long) r.get("calendar_id"));
+                if (args[0].equals(r.get("uid2445")) && Long.valueOf(0).equals(r.get("deleted")) && args[1].equals(type))
+                    rows.add(new Object[]{e.getKey(), type});
+            }
+        } else if (table(u).equals("calendars")) {
+            for (Map.Entry<Long, String> e : calendars.entrySet())
+                if (e.getValue().equals(args[0])) rows.add(new Object[]{e.getKey(), e.getValue()});
+        } else return null;
+        return new Cursor() {
+            int at = -1;
+            public boolean moveToNext() { return ++at < rows.size(); }
+            public String getString(int i) { return (String) rows.get(at)[i]; }
+            public long getLong(int i) { return (Long) rows.get(at)[i]; }
+            public void close() {}
+        };
+    }
+
+    public Uri insert(Uri u, ContentValues v) {
+        Map<String, Object> r = new LinkedHashMap<>(v.m);
+        switch (table(u)) {
+            case "events":
+                if (!calendars.containsKey((Long) r.get("calendar_id"))) return null;
+                r.putIfAbsent("deleted", 0L);
+                events.put(++next, r);
+                return ContentUris.withAppendedId(u, next);
+            case "reminders": case "attendees":
+                if (table(u).equals(failInto) || !events.containsKey((Long) r.get("event_id"))) return null;
+                (table(u).equals("reminders") ? reminders : attendees).add(r);
+                return ContentUris.withAppendedId(u, ++next);
+            default: return null;
+        }
+    }
+
+    public int update(Uri u, ContentValues v, String sel, String[] args) {
+        if (!table(u).equals("events") || id(u) == null) return 0;
+        if (sel != null) { selectionUpdate = true; return 0; }
+        Map<String, Object> r = events.get(id(u));
+        if (r == null) return 0;
+        r.putAll(v.m);
+        return 1;
+    }
+
+    public int delete(Uri u, String sel, String[] args) {
+        String t = table(u);
+        if (t.equals("events") && id(u) != null && sel == null) {
+            if (events.remove(id(u)) == null) return 0;
+            reminders.removeIf(r -> id(u).equals(r.get("event_id")));
+            attendees.removeIf(r -> id(u).equals(r.get("event_id")));
+            return 1;
+        }
+        if ((t.equals("reminders") || t.equals("attendees")) && "event_id=?".equals(sel)) {
+            List<Map<String, Object>> l = t.equals("reminders") ? reminders : attendees;
+            int n = l.size();
+            l.removeIf(r -> args[0].equals(String.valueOf(r.get("event_id"))));
+            return n - l.size();
+        }
+        return 0;
+    }
+
+    public ContentProviderResult[] applyBatch(String authority, ArrayList<ContentProviderOperation> ops)
+            throws android.os.RemoteException, OperationApplicationException {
+        if (!CalendarContract.AUTHORITY.equals(authority)) throw new IllegalArgumentException("authority");
+        TreeMap<Long, Map<String, Object>> e0 = new TreeMap<>();
+        for (Map.Entry<Long, Map<String, Object>> e : events.entrySet()) e0.put(e.getKey(), new LinkedHashMap<>(e.getValue()));
+        List<Map<String, Object>> r0 = copy(reminders), a0 = copy(attendees);
+        long n0 = next;
+        ContentProviderResult[] res = new ContentProviderResult[ops.size()];
+        try {
+            for (int i = 0; i < ops.size(); i++) {
+                ContentProviderOperation o = ops.get(i);
+                ContentValues v = new ContentValues();
+                v.m.putAll(o.values.m);
+                for (Map.Entry<String, Integer> b : o.backRefs.entrySet())
+                    v.m.put(b.getKey(), ContentUris.parseId(res[b.getValue()].uri));
+                if (o.type == 'i') {
+                    Uri u = insert(o.uri, v);
+                    if (u == null) throw new OperationApplicationException("insert failed");
+                    res[i] = new ContentProviderResult(u);
+                } else {
+                    int n = o.type == 'u' ? update(o.uri, v, o.selection, o.selectionArgs)
+                            : delete(o.uri, o.selection, o.selectionArgs);
+                    if (o.expectedCount != null && o.expectedCount != n) throw new OperationApplicationException("count");
+                    res[i] = new ContentProviderResult(n);
+                }
+            }
+            return res;
+        } catch (OperationApplicationException | RuntimeException t) {
+            events = e0; reminders = r0; attendees = a0; next = n0;
+            throw t;
+        }
+    }
+
+    static List<Map<String, Object>> copy(List<Map<String, Object>> l) {
+        List<Map<String, Object>> c = new ArrayList<>();
+        for (Map<String, Object> m : l) c.add(new LinkedHashMap<>(m));
+        return c;
+    }
+}
+EOF
+cat > "$J/src/android/content/ComponentName.java" <<'EOF'
+package android.content;
+public final class ComponentName { public ComponentName(Context c, Class<?> k) {} }
+EOF
+cat > "$J/src/android/app/admin/DevicePolicyManager.java" <<'EOF'
+package android.app.admin;
+public class DevicePolicyManager {
+    public static final int PERMISSION_GRANT_STATE_GRANTED = 1;
+    public boolean setPermissionGrantState(android.content.ComponentName a, String p, String perm, int s) { return true; }
+}
+EOF
+cat > "$J/src/android/content/Context.java" <<'EOF'
+package android.content;
+public class Context {
+    public final ContentResolver cr = new ContentResolver();
+    public ContentResolver getContentResolver() { return cr; }
+    @SuppressWarnings("unchecked")
+    public <T> T getSystemService(Class<T> k) { return (T) new android.app.admin.DevicePolicyManager(); }
+    public String getPackageName() { return "com.nowhere.chooser"; }
+}
+EOF
+cat > "$J/src/com/nowhere/chooser/AdminReceiver.java" <<'EOF'
+package com.nowhere.chooser;
+class AdminReceiver {}
+EOF
+cat > "$J/src/com/nowhere/chooser/DaemonSocket.java" <<'EOF'
+package com.nowhere.chooser;
+import java.util.ArrayList;
+import java.util.List;
+final class DaemonSocket {
+    static List<String> reply;
+    static final List<String> asked = new ArrayList<>(), sent = new ArrayList<>();
+    static List<String> roundTripLinesOrNull(String msg, int cap) { asked.add(msg); return reply; }
+    static String roundTrip(String msg, int cap) { sent.add(msg); return "OK\n"; }
+}
+EOF
+cat > "$J/src/com/nowhere/chooser/ApplyCases.java" <<'EOF'
+package com.nowhere.chooser;
+
+import android.content.ContentResolver;
+import android.content.Context;
+import java.util.Arrays;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+
+public class ApplyCases {
+    static int fails = 0;
+
+    static void check(String label, boolean cond) {
+        if (cond) System.out.println("ok " + label);
+        else { System.out.println("FAIL " + label); fails++; }
+    }
+
+    // uid deleted title eventLocation description dtstart dtend duration eventTimezone eventEndTimezone allDay rrule
+    // rdate exrule exdate availability accessLevel reminders attendees
+    static String op(char k, String uid, String title) {
+        return k + "\t" + uid + "\t0\t" + title + "\tx\t-\t1700000000000\t1700003600000\t-\t555443\t-\t0\t-\t-\t-\t-\t0\t-"
+                + "\t10:1,5:1\t614062:4269:2:1:1,6340:x:-:-:-";
+    }
+
+    static final String ABC = "616263", DEF = "646566";
+
+    /** A session: calendar 3 synced, 5 and 7 LOCAL; event 40 (uid abc, title Old, one reminder, one attendee) in 5. */
+    static Context session() {
+        Context c = new Context();
+        ContentResolver cr = c.cr;
+        cr.calendars.put(3L, "com.google");
+        cr.calendars.put(5L, "LOCAL");
+        cr.calendars.put(7L, "LOCAL");
+        Map<String, Object> e = new LinkedHashMap<>();
+        e.put("calendar_id", 5L); e.put("uid2445", "abc"); e.put("deleted", 0L); e.put("title", "Old");
+        cr.events.put(40L, e);
+        cr.reminders.add(row("event_id", 40L, "minutes", 15L, "method", 1L));
+        cr.attendees.add(row("event_id", 40L, "attendeeEmail", "old@x"));
+        return c;
+    }
+
+    static Map<String, Object> row(Object... kv) {
+        Map<String, Object> m = new LinkedHashMap<>();
+        for (int i = 0; i < kv.length; i += 2) m.put((String) kv[i], kv[i + 1]);
+        return m;
+    }
+
+    static String run(Context c, String... ops) {
+        String[] r = new String[ops.length + 2];
+        r[0] = "OK " + ops.length;
+        System.arraycopy(ops, 0, r, 1, ops.length);
+        r[r.length - 1] = "END";
+        DaemonSocket.reply = Arrays.asList(r);
+        DaemonSocket.sent.clear();
+        try { RecEventApply.run(c); } catch (Throwable t) { return "THREW " + t; }
+        return String.join("|", DaemonSocket.sent);
+    }
+
+    static String done(int i, int r, int d, int f) {
+        return "REC-RECORD-PLAN-DONE\nevent\t" + i + "\t" + r + "\t" + d + "\t" + f + "\n";
+    }
+
+    static Long held(ContentResolver cr, String uid) {
+        for (Map.Entry<Long, Map<String, Object>> e : cr.events.entrySet())
+            if (uid.equals(e.getValue().get("uid2445"))) return e.getKey();
+        return null;
+    }
+
+    static long kids(List<Map<String, Object>> l, Long ev) {
+        return l.stream().filter(m -> ev != null && ev.equals(m.get("event_id"))).count();
+    }
+
+    /** Event 40 is exactly as session() made it: title Old, its one reminder (15 minutes), its one attendee. */
+    static boolean old(ContentResolver cr) {
+        Map<String, Object> e = cr.events.get(40L);
+        return e != null && "Old".equals(e.get("title")) && kids(cr.reminders, 40L) == 1 && kids(cr.attendees, 40L) == 1
+                && Long.valueOf(15).equals(cr.reminders.get(0).get("minutes")) && "old@x".equals(cr.attendees.get(0).get("attendeeEmail"));
+    }
+
+    public static void main(String[] a) {
+        String I = op('i', DEF, "4e6577"), R = op('r', ABC, "4d656574");
+
+        // EA1-EA3: an insert whose child write fails leaves no event; the same plan then inserts it whole.
+        Context c = session();
+        c.cr.failInto = "reminders";
+        String s = run(c, I);
+        check("EA1 an i whose reminder insert fails is counted failed", done(0, 0, 0, 1).equals(s));
+        check("EA1 an i whose reminder insert fails leaves no event and no child", held(c.cr, "def") == null
+                && c.cr.reminders.size() == 1 && c.cr.attendees.size() == 1);
+        c.cr.failInto = null;
+        s = run(c, I);
+        Long ev = held(c.cr, "def");
+        check("EA2 the same i applied again inserts the event whole", done(1, 0, 0, 0).equals(s) && ev != null
+                && kids(c.cr.reminders, ev) == 2 && kids(c.cr.attendees, ev) == 2 && "New".equals(c.cr.events.get(ev).get("title")));
+        check("EA2 the insert goes into the LOCAL calendar with the lowest _ID", ev != null
+                && Long.valueOf(5).equals(c.cr.events.get(ev).get("calendar_id")));
+        s = run(c, I);
+        check("EA2 an i whose UID is held is skipped", done(0, 0, 0, 0).equals(s) && c.cr.events.size() == 2);
+        c = session();
+        c.cr.failInto = "attendees";
+        s = run(c, I);
+        check("EA3 an i whose attendee insert fails leaves no event and no child", done(0, 0, 0, 1).equals(s)
+                && held(c.cr, "def") == null && c.cr.reminders.size() == 1 && c.cr.attendees.size() == 1);
+
+        // EA4-EA6: a replace whose child write fails keeps the event as it was; the same plan then replaces it whole.
+        c = session();
+        c.cr.failInto = "attendees";
+        s = run(c, R);
+        check("EA4 an r whose attendee insert fails is counted failed", done(0, 0, 0, 1).equals(s));
+        check("EA4 an r whose attendee insert fails keeps the old content, reminders and attendees", old(c.cr));
+        c.cr.failInto = "reminders";
+        s = run(c, R);
+        check("EA5 an r whose reminder insert fails keeps the old content, reminders and attendees",
+                done(0, 0, 0, 1).equals(s) && old(c.cr));
+        c.cr.failInto = null;
+        s = run(c, R);
+        Map<String, Object> e = c.cr.events.get(40L);
+        check("EA6 the same r applied again replaces content, reminders and attendees", done(0, 1, 0, 0).equals(s)
+                && e != null && "Meet".equals(e.get("title")) && Long.valueOf(1700000000000L).equals(e.get("dtstart"))
+                && kids(c.cr.reminders, 40L) == 2 && kids(c.cr.attendees, 40L) == 2
+                && c.cr.reminders.stream().noneMatch(m -> Long.valueOf(15).equals(m.get("minutes"))));
+        check("EA6 the r updates the event by its URI with no selection", !c.cr.selectionUpdate);
+
+        // EA7-EA9: delete, the LOCAL-only look-up, the plan ask and the one log line.
+        c = session();
+        s = run(c, "d\t" + ABC);
+        check("EA7 a d deletes the local event with its children", done(0, 0, 1, 0).equals(s) && c.cr.events.isEmpty()
+                && c.cr.reminders.isEmpty() && c.cr.attendees.isEmpty());
+        c = session();
+        c.cr.events.get(40L).put("calendar_id", 3L);
+        s = run(c, "d\t" + ABC, R, op('i', ABC, "4e6577"));
+        Long loc = null;
+        for (Map.Entry<Long, Map<String, Object>> x : c.cr.events.entrySet())
+            if (Long.valueOf(5).equals(x.getValue().get("calendar_id"))) loc = x.getKey();
+        check("EA8 a synced event is never found: d skips it, r fails, i inserts a LOCAL copy", done(1, 0, 0, 1).equals(s)
+                && "Old".equals(c.cr.events.get(40L).get("title")) && kids(c.cr.reminders, 40L) == 1 && loc != null);
+        check("EA9 run asks GET-REC-RECORD-PLAN for event only",
+                DaemonSocket.asked.stream().allMatch("GET-REC-RECORD-PLAN\nevent\n"::equals) && !DaemonSocket.asked.isEmpty());
+        DaemonSocket.reply = Arrays.asList("NONE");
+        DaemonSocket.sent.clear();
+        RecEventApply.run(session());
+        check("EA9 no plan: nothing is sent", DaemonSocket.sent.isEmpty());
+        check("EA9 every log line holds the four counts only",
+                android.util.Log.lines.stream().allMatch(l -> l.matches("rec event plan: inserted [0-9]+, replaced [0-9]+, deleted [0-9]+, failed [0-9]+")));
+
+        System.exit(fails == 0 ? 0 : 1);
+    }
+}
+EOF
+mkdir -p "$J/out"
+if ! "$JAVAC" -J-Djava.io.tmpdir="$W" -nowarn -encoding UTF-8 -d "$J/out" $(find "$J/src" -name '*.java') 2>"$J/javac.err"; then
+  no "EA0 RecEventApply.java and its model provider did not compile: $(head -3 "$J/javac.err" | tr '\n' ' ')"
+else
+  EF=$FAIL
+  OUT=$("$JAVA" -Djava.io.tmpdir="$W" -cp "$J/out" com.nowhere.chooser.ApplyCases 2>&1); RC=$?
+  while IFS= read -r l; do
+    case "$l" in
+      "ok "*) ok "${l#ok }" ;;
+      "FAIL "*) no "${l#FAIL }" ;;
+      "") ;;
+      *) no "EA0 unexpected output: $l" ;;
+    esac
+  done <<< "$OUT"
+  if [ "$RC" != 0 ] && [ "$FAIL" = "$EF" ]; then no "EA0 the case run exited $RC with no failed case"; fi
+fi
+
+# --- M7-M9: RecMmsPlan under javac -------------------------------------------------------------------------------
+echo "== RecMmsPlan.java under javac =="
+J=$(mktemp -d -p "$W")
+mkdir -p "$J/src"
+cp "$MPLAN" "$J/src/RecMmsPlan.java"
+cat > "$J/src/MmsCases.java" <<'EOF'
+package com.nowhere.chooser;
+
+import java.util.Arrays;
+import java.util.List;
+
+public class MmsCases {
+    static int fails = 0;
+
+    static void check(String label, boolean cond) {
+        if (cond) System.out.println("ok " + label);
+        else { System.out.println("FAIL " + label); fails++; }
+    }
+
+    static List<String> L(String... s) { return Arrays.asList(s); }
+
+    /** parse() that reports a throw as a failure of the case, not of the run. */
+    static Object parse(List<String> r) {
+        try { return RecMmsPlan.parse(r); } catch (Throwable t) { return t; }
+    }
+
+    static boolean isNull(List<String> r) { return parse(r) == null; }
+
+    static final String D = "d\t3c61403e\t1\t1700000000\t0\t1\t1\t0\t137:2b3434,151:x\t6869\t0";
+    static final String F = "f\t-\t2\t1700000001\t1700000000\t0\t1\t-\t.\t.\t0";
+    static final String I = "i\tx\t1\t1700000002\t-\t0\t0\t1\t137:2b3434\t6869,-,x\t0";
+
+    static boolean same(RecMmsPlan.Op o, char k, String... f) {
+        return o.kind == k && f[0].equals(o.mId) && f[1].equals(o.msgBox) && f[2].equals(o.date)
+                && f[3].equals(o.dateSent) && f[4].equals(o.read) && f[5].equals(o.seen) && f[6].equals(o.locked)
+                && f[7].equals(o.addrs) && f[8].equals(o.texts) && f[9].equals(o.media);
+    }
+
+    /** The one-op reply whose op is D with field k (1..10) replaced by v. */
+    static List<String> withField(int k, String v) {
+        String[] f = D.split("\t", -1);
+        f[k] = v;
+        return L("OK 1", String.join("\t", f), "END");
+    }
+
+    static RecMmsPlan.Op op(String mId, String msgBox, String date, String dateSent) {
+        return new RecMmsPlan.Op('d', mId, msgBox, date, dateSent, "0", "0", "0", ".", ".", "0");
+    }
+
+    static boolean addr(RecMmsPlan.Addr a, String type, String address) {
+        return java.util.Objects.equals(type, a.type) && java.util.Objects.equals(address, a.address);
+    }
+
+    public static void main(String[] a) {
+        // M7
+        Object p = parse(L("OK 3", D, F, I, "END"));
+        boolean m7 = p instanceof RecMmsPlan.Plan;
+        if (m7) {
+            RecMmsPlan.Plan pl = (RecMmsPlan.Plan) p;
+            m7 = pl.deletes.size() == 1 && pl.flags.size() == 1 && pl.inserts.size() == 1
+                    && same(pl.deletes.get(0), 'd', "3c61403e", "1", "1700000000", "0", "1", "1", "0",
+                            "137:2b3434,151:x", "6869", "0")
+                    && same(pl.flags.get(0), 'f', "-", "2", "1700000001", "1700000000", "0", "1", "-", ".", ".", "0")
+                    && same(pl.inserts.get(0), 'i', "x", "1", "1700000002", "-", "0", "0", "1", "137:2b3434",
+                            "6869,-,x", "0");
+        }
+        check("M7 one op of each kind parses in order with all ten fields", m7);
+        Object p0 = parse(L("OK 0", "END"));
+        check("M7 OK 0 + END is an empty plan", p0 instanceof RecMmsPlan.Plan
+                && ((RecMmsPlan.Plan) p0).deletes.isEmpty() && ((RecMmsPlan.Plan) p0).flags.isEmpty()
+                && ((RecMmsPlan.Plan) p0).inserts.isEmpty());
+        Object p2 = parse(L("OK 4", D, D, I, I, "END"));
+        check("M7 repeated ops of one kind parse", p2 instanceof RecMmsPlan.Plan
+                && ((RecMmsPlan.Plan) p2).deletes.size() == 2 && ((RecMmsPlan.Plan) p2).inserts.size() == 2);
+        check("M7 a 19-digit and a negative integer parse",
+                parse(withField(3, "-9223372036854775808")) instanceof RecMmsPlan.Plan
+                && parse(withField(4, "9999999999999999999")) instanceof RecMmsPlan.Plan);
+        check("M7 a media count other than 0 parses (the apply refuses it)",
+                parse(withField(10, "2")) instanceof RecMmsPlan.Plan
+                && parse(withField(10, "123456789")) instanceof RecMmsPlan.Plan);
+        check("M7 a NULL addr type and a NULL or empty addr parse",
+                parse(withField(8, "-:-,137:x")) instanceof RecMmsPlan.Plan);
+
+        // M8
+        check("M8 a count one too high is null", isNull(L("OK 4", D, F, I, "END")));
+        check("M8 a count one too low is null", isNull(L("OK 2", D, F, I, "END")));
+        check("M8 a missing END is null", isNull(L("OK 3", D, F, I)));
+        check("M8 a line after END is null", isNull(L("OK 3", D, F, I, "END", D)));
+        check("M8 an f before a d is null", isNull(L("OK 3", F, D, I, "END")));
+        check("M8 an i before an f is null", isNull(L("OK 2", I, F, "END")));
+        check("M8 an i before a d is null", isNull(L("OK 2", I, D, "END")));
+        check("M8 an op with nine fields is null", isNull(L("OK 1", D.substring(0, D.lastIndexOf('\t')), "END")));
+        check("M8 an op with eleven fields is null", isNull(L("OK 1", D + "\t0", "END")));
+        check("M8 an SMS op is null", isNull(L("OK 1", "d\t1\t2b3434\t1700000000000\t0\t6869\t1\t1\t0", "END")));
+        check("M8 an unknown op is null", isNull(L("OK 1", "u" + D.substring(1), "END"))
+                && isNull(L("OK 1", "D" + D.substring(1), "END")));
+        check("M8 upper-case hex is null", isNull(withField(1, "3C61")) && isNull(withField(8, "137:2B"))
+                && isNull(withField(9, "6A")));
+        check("M8 odd hex is null", isNull(withField(1, "3c6")) && isNull(withField(8, "137:2b3"))
+                && isNull(withField(9, "686")));
+        for (int k = 1; k <= 10; k++) {
+            check("M8 a ? in field " + k + " is null", isNull(withField(k, "?")));
+            check("M8 an empty field " + k + " is null", isNull(withField(k, "")));
+        }
+        check("M8 a 20-digit integer is null", isNull(withField(3, "12345678901234567890")));
+        check("M8 a signed + integer is null", isNull(withField(2, "+1")));
+        check("M8 hex in an integer field is null", isNull(withField(5, "x")));
+        check("M8 a malformed addrs list is null", isNull(withField(8, "137")) && isNull(withField(8, "137:"))
+                && isNull(withField(8, ":2b")) && isNull(withField(8, "137:2b,")) && isNull(withField(8, ",137:2b"))
+                && isNull(withField(8, "137:2b,,151:x")) && isNull(withField(8, "a:2b"))
+                && isNull(withField(8, "137:2b:3c")) && isNull(withField(8, "?:2b")) && isNull(withField(8, "137:?"))
+                && isNull(withField(8, ".,137:2b")) && isNull(withField(8, "..")));
+        check("M8 a malformed texts list is null", isNull(withField(9, "68,")) && isNull(withField(9, ",68"))
+                && isNull(withField(9, "68,,69")) && isNull(withField(9, "68,?")) && isNull(withField(9, ".,68"))
+                && isNull(withField(9, "..")) && isNull(withField(9, "68 69")));
+        check("M8 a malformed media count is null", isNull(withField(10, "-")) && isNull(withField(10, "x"))
+                && isNull(withField(10, "-1")) && isNull(withField(10, "1234567890")) && isNull(withField(10, "+1")));
+        check("M8 a malformed header is null", isNull(L("OK  1", D, "END")) && isNull(L("OK 01", D, "END"))
+                && isNull(L("OK -1", "END")) && isNull(L("ok 1", D, "END")));
+        check("M8 NONE is null", isNull(L("NONE")));
+        check("M8 ERR is null", isNull(L("ERR")));
+        check("M8 an empty list is null", isNull(L()));
+        check("M8 null is null", isNull(null));
+
+        // M9
+        RecMmsPlan.Op withId = op("6869", "1", "5", "0");
+        check("M9 a set m_id selects m_id and msg_box only",
+                "m_id=? AND msg_box=?".equals(RecMmsPlan.where(withId))
+                && Arrays.equals(new String[]{"hi", "1"}, RecMmsPlan.args(withId)));
+        RecMmsPlan.Op emptyId = op("x", "2", "5", "-");
+        check("M9 an empty m_id is m_id=? with an empty arg",
+                "m_id=? AND msg_box=?".equals(RecMmsPlan.where(emptyId))
+                && Arrays.equals(new String[]{"", "2"}, RecMmsPlan.args(emptyId)));
+        RecMmsPlan.Op nullId = op("-", "1", "1700000000", "0");
+        check("M9 a NULL m_id is m_id IS NULL, plus date and date_sent",
+                "m_id IS NULL AND msg_box=? AND date=? AND date_sent=?".equals(RecMmsPlan.where(nullId))
+                && Arrays.equals(new String[]{"1", "1700000000", "0"}, RecMmsPlan.args(nullId)));
+        RecMmsPlan.Op allNull = op("-", "-", "5", "-");
+        check("M9 a NULL msg_box and date_sent are IS NULL with no argument",
+                "m_id IS NULL AND msg_box IS NULL AND date=? AND date_sent IS NULL".equals(RecMmsPlan.where(allNull))
+                && Arrays.equals(new String[]{"5"}, RecMmsPlan.args(allNull)));
+        RecMmsPlan.Op nullBox = op("6869", "-", "5", "0");
+        check("M9 a NULL msg_box with a set m_id is msg_box IS NULL",
+                "m_id=? AND msg_box IS NULL".equals(RecMmsPlan.where(nullBox))
+                && Arrays.equals(new String[]{"hi"}, RecMmsPlan.args(nullBox)));
+        List<RecMmsPlan.Addr> ad = RecMmsPlan.addrs("137:2b3434,151:x,-:-,151:2b3434");
+        check("M9 addrs() decodes each token in order, NULL kept as null, repeats kept", ad.size() == 4
+                && addr(ad.get(0), "137", "+44") && addr(ad.get(1), "151", "") && addr(ad.get(2), null, null)
+                && addr(ad.get(3), "151", "+44"));
+        check("M9 addrs() of . is no addr row", RecMmsPlan.addrs(".").isEmpty());
+        List<String> tx = RecMmsPlan.texts("6869,-,x,c3a9,6869");
+        check("M9 texts() decodes each part in order, NULL kept as null, repeats kept",
+                Arrays.asList("hi", null, "", "é", "hi").equals(tx));
+        check("M9 texts() of . is no text part", RecMmsPlan.texts(".").isEmpty());
+        check("M9 text(): hex -> UTF-8, x -> empty, - -> null", "+44".equals(RecMmsPlan.text("2b3434"))
+                && "".equals(RecMmsPlan.text("x")) && RecMmsPlan.text("-") == null);
+
+        System.exit(fails == 0 ? 0 : 1);
+    }
+}
+EOF
+mkdir -p "$J/out"
+if ! "$JAVAC" -J-Djava.io.tmpdir="$W" -nowarn -encoding UTF-8 -d "$J/out" "$J/src/RecMmsPlan.java" "$J/src/MmsCases.java" 2>"$J/javac.err"; then
+  no "M0 RecMmsPlan.java and its cases did not compile: $(head -3 "$J/javac.err" | tr '\n' ' ')"
+else
+  MF=$FAIL
+  OUT=$("$JAVA" -Djava.io.tmpdir="$W" -cp "$J/out" com.nowhere.chooser.MmsCases 2>&1); RC=$?
+  while IFS= read -r l; do
+    case "$l" in
+      "ok "*) ok "${l#ok }" ;;
+      "FAIL "*) no "${l#FAIL }" ;;
+      "") ;;
+      *) no "M0 unexpected output: $l" ;;
+    esac
+  done <<< "$OUT"
+  if [ "$RC" != 0 ] && [ "$FAIL" = "$MF" ]; then no "M0 the case run exited $RC with no failed case"; fi
+fi
+
 # --- J5: the wiring, in the source -------------------------------------------------------------------------------
 echo "== J5 RecCallApply.java and CredentialService.java wiring =="
 # body <file> <signature fragment>: the method's lines, from its one signature line to its closing "    }".
@@ -463,6 +1555,377 @@ else no "S5 CredentialService runs $s_between statement line(s) between RecCallA
 n_sms=$(grep -c 'RecSmsApply\.run(' "$CRED")
 if [ "$n_sms" = 1 ]; then ok "S5 CredentialService calls RecSmsApply.run once"; else no "S5 CredentialService calls RecSmsApply.run on $n_sms lines, not 1"; fi
 
+# --- C4, C5: the contact wiring, in the source -------------------------------------------------------------------
+echo "== C4 RecContactApply.java and C5 CredentialService.java wiring =="
+CRUN=$(body "$CAPPLY" "    static void run(Context ctx) {")
+k_get=$(bline "$CRUN" '        RecContactPlan.Plan plan = RecContactPlan.parse(DaemonSocket.roundTripLinesOrNull("GET-REC-RECORD-PLAN\ncontact\n", 10_000));')
+k_null=$(bline "$CRUN" '        if (plan == null) return;')
+k_grant=$(bline "$CRUN" '        if (!grant(ctx, android.Manifest.permission.READ_CONTACTS, android.Manifest.permission.WRITE_CONTACTS)) return;')
+k_del=$(bline "$CRUN" '        for (String nid : plan.deletes) {')
+k_rep=$(bline "$CRUN" '        for (RecContactPlan.Rec r : plan.replaces) {')
+k_ins=$(bline "$CRUN" '        for (RecContactPlan.Rec r : plan.inserts) {')
+k_done=$(bline "$CRUN" '        DaemonSocket.roundTrip("REC-RECORD-PLAN-DONE\ncontact\t" + ins + "\t" + rep + "\t" + del + "\t" + failed + "\n", 10_000);')
+k_close=$(printf '%s\n' "$CRUN" | awk -v d="$k_done" 'NR < d && /^        }$/ { n = NR } END { print n + 0 }')
+inorder "C4 RecContactApply.run asks the contact plan, returns on null, grants, then deletes, replaces, inserts, then REC-RECORD-PLAN-DONE" \
+        "$k_get" "$k_null" "$k_grant" "$k_del" "$k_rep" "$k_ins" "$k_close" "$k_done"
+n_kdone=$(grep -c 'roundTrip("REC-RECORD-PLAN-DONE' "$CAPPLY")
+n_kget=$(grep -c '("GET-REC-RECORD-PLAN' "$CAPPLY")
+n_kev=$(grep -c 'nevent' "$CAPPLY")
+if [ "$n_kdone" = 1 ] && [ "$n_kget" = 1 ] && [ "$n_kev" = 0 ]; then
+  ok "C4 RecContactApply asks GET-REC-RECORD-PLAN once, for contact only, and sends REC-RECORD-PLAN-DONE from exactly one line"
+else no "C4 RecContactApply: GET-REC-RECORD-PLAN on $n_kget lines, REC-RECORD-PLAN-DONE on $n_kdone, event on $n_kev (want 1, 1, 0)"; fi
+# loopof <run text> <for line number>: the loop, from its for line to the method-indent close that ends it.
+loopof(){ printf '%s\n' "$1" | awk -v s="$2" 'NR >= s { print } NR > s && /^        }$/ { exit }'; }
+KDEL=$(loopof "$CRUN" "$k_del")
+d_find=$(bline "$KDEL" '                Long id = find(cr, nid);')
+d_unk=$(bline "$KDEL" '                if (id == null) { failed++; continue; }')
+d_abs=$(bline "$KDEL" '                if (id < 0) continue;')
+d_rm=$(bline "$KDEL" '                int n = cr.delete(ContentUris.withAppendedId(ContactsContract.RawContacts.CONTENT_URI, id), null, null);')
+inorder "C4 the delete loop finds the contact, fails an unknown look-up, skips an absent one, then deletes it" \
+        "$d_find" "$d_unk" "$d_abs" "$d_rm"
+KREP=$(loopof "$CRUN" "$k_rep")
+r_find=$(bline "$KREP" '                Long id = find(cr, r.nid);')
+r_abs=$(bline "$KREP" '                if (id == null || id < 0) { failed++; continue; }')
+r_read=$(bline "$KREP" '                List<Row> local = readRows(cr, id);')
+r_unk=$(bline "$KREP" '                if (local == null) { failed++; continue; }')
+r_diff=$(bline "$KREP" '                RecContactPlan.Diff d = RecContactPlan.diff(have, want);')
+r_drop=$(bline "$KREP" '                for (int k : d.dropLocal) {')
+r_add=$(bline "$KREP" '                for (int k : d.addRecord) {')
+r_batch=$(bline "$KREP" '                if (!ops.isEmpty()) cr.applyBatch(ContactsContract.AUTHORITY, ops);')
+inorder "C4 the replace loop fails an absent contact, reads its rows, diffs, and writes only the difference in one batch" \
+        "$r_find" "$r_abs" "$r_read" "$r_unk" "$r_diff" "$r_drop" "$r_add" "$r_batch"
+READ=$(body "$CAPPLY" "    private static List<Row> readRows(ContentResolver cr, long rawId) {")
+rd_cells=$(bline "$READ" '                for (int i = 0; i < DATA_COLS.length; i++) r[i] = cell(c, i);')
+rd_skip=$(bline "$READ" '                if (RecContactPlan.isPrivate(r[0])) continue;')
+rd_add=$(bline "$READ" '                rows.add(new Row(c.getLong(DATA_COLS.length), r));')
+inorder "C4 the replace read skips the id and group-membership rows, so a replace keeps them" "$rd_cells" "$rd_skip" "$rd_add"
+KINS=$(loopof "$CRUN" "$k_ins")
+i_find=$(bline "$KINS" '                Long held = find(cr, r.nid);')
+i_unk=$(bline "$KINS" '                if (held == null) { failed++; continue; }')
+i_held=$(bline "$KINS" '                if (held >= 0) continue;')
+i_an=$(bline "$KINS" '                acct.putNull(ContactsContract.RawContacts.ACCOUNT_NAME);')
+i_at=$(bline "$KINS" '                acct.putNull(ContactsContract.RawContacts.ACCOUNT_TYPE);')
+i_mime=$(bline "$KINS" '                        .withValue(ContactsContract.Data.MIMETYPE, RecContactPlan.ID_MIME)')
+i_nid=$(bline "$KINS" '                        .withValue(ContactsContract.Data.DATA1, RecContactPlan.text(r.nid)).build());')
+i_rows=$(bline "$KINS" '                for (String[] w : r.rows) {')
+i_batch=$(bline "$KINS" '                cr.applyBatch(ContactsContract.AUTHORITY, ops);')
+inorder "C4 the insert loop looks up the nid before it inserts, then writes ACCOUNT_NAME and ACCOUNT_TYPE NULL, the id row and the rows in one batch" \
+        "$i_find" "$i_unk" "$i_held" "$i_an" "$i_at" "$i_mime" "$i_nid" "$i_rows" "$i_batch"
+FIND=$(body "$CAPPLY" "    private static Long find(ContentResolver cr, String nid) {")
+WANT_FIND=$(cat <<'PIN'
+    private static Long find(ContentResolver cr, String nid) {
+        try {
+            List<Long> raws = new ArrayList<>();
+            try (Cursor c = cr.query(ContactsContract.Data.CONTENT_URI,
+                    new String[]{ContactsContract.Data.RAW_CONTACT_ID},
+                    ContactsContract.Data.MIMETYPE + "=? AND " + ContactsContract.Data.DATA1 + "=?",
+                    new String[]{RecContactPlan.ID_MIME, RecContactPlan.text(nid)}, null)) {
+                if (c == null) return null;
+                while (c.moveToNext()) if (!c.isNull(0) && !raws.contains(c.getLong(0))) raws.add(c.getLong(0));
+            }
+            long hit = -1;
+            for (long raw : raws) {
+                try (Cursor c = cr.query(ContentUris.withAppendedId(ContactsContract.RawContacts.CONTENT_URI, raw),
+                        new String[]{ContactsContract.RawContacts._ID},
+                        ContactsContract.RawContacts.ACCOUNT_TYPE + " IS NULL AND " + ContactsContract.RawContacts.DELETED
+                                + "=0", null, null)) {
+                    if (c == null) return null;
+                    if (!c.moveToFirst()) continue;
+                    if (hit >= 0) return null;
+                    hit = raw;
+                }
+            }
+            return hit;
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+PIN
+)
+if [ "$FIND" = "$WANT_FIND" ]; then ok "C4 find() looks up the id row on a local, live raw contact; an incomplete or ambiguous look-up is null"
+else no "C4 find() is not the pinned three-state look-up"; fi
+VALS=$(body "$CAPPLY" "    private static ContentValues values(String[] w) {")
+WANT_VALS=$(cat <<'PIN'
+    private static ContentValues values(String[] w) {
+        ContentValues v = new ContentValues();
+        v.put(ContactsContract.Data.MIMETYPE, RecContactPlan.text(w[0]));
+        for (int k = 1; k <= 14; k++) v.put("data" + k, RecContactPlan.text(w[k]));
+        v.put(ContactsContract.Data.DATA15, RecContactPlan.blob(w[15]));
+        return v;
+    }
+PIN
+)
+if [ "$VALS" = "$WANT_VALS" ]; then ok "C4 an inserted row is MIMETYPE and DATA1-DATA14 as text, DATA15 as a blob"
+else no "C4 values() is not the pinned row writer"; fi
+KLOGS=$(grep -F 'android.util.Log' "$CAPPLY")
+if [ "$KLOGS" = '        android.util.Log.i("NowhereChooser", "rec contact plan: inserted " + ins + ", replaced " + rep + ", deleted " + del' ]; then
+  ok "C4 RecContactApply logs one line, its four counts only"
+else no "C4 RecContactApply logs something other than its one counts line"; fi
+
+c_mint=$(bline "$TEL" '                    if (!live) RecMintApply.run(this);')
+c_con=$(bline "$TEL" '                    if (!live) RecContactApply.run(this);')
+c_between=$(printf '%s\n' "$TEL" | awk -v a="$c_mint" -v b="$c_con" 'NR > a && NR < b && !/^ *\/\// { n++ } END { print n + 0 }')
+if [ "$c_between" = 0 ]; then
+  inorder "C5 CredentialService runs RecContactApply.run only when not live, right after RecMintApply.run, inside the try" \
+          "$c_try" "$c_run" "$c_mint" "$c_con" "$c_fin"
+else no "C5 CredentialService runs $c_between statement line(s) between RecMintApply.run and RecContactApply.run"; fi
+n_con=$(grep -c 'RecContactApply\.run(' "$CRED")
+if [ "$n_con" = 1 ]; then ok "C5 CredentialService calls RecContactApply.run once"; else no "C5 CredentialService calls RecContactApply.run on $n_con lines, not 1"; fi
+
+# --- E4-E5: the event wiring, in the source ----------------------------------------------------------------------
+echo "== E4 RecEventApply.java and E5 CredentialService.java wiring =="
+ERUN=$(body "$EAPPLY" "    static void run(Context ctx) {")
+e_get=$(bline "$ERUN" '        RecEventPlan.Plan plan = RecEventPlan.parse(DaemonSocket.roundTripLinesOrNull("GET-REC-RECORD-PLAN\nevent\n", 10_000));')
+e_null=$(bline "$ERUN" '        if (plan == null) return;')
+e_user=$(bline "$ERUN" '        if (android.os.UserHandle.myUserId() == 0) return;')
+e_grant=$(bline "$ERUN" '        if (!grant(ctx, android.Manifest.permission.READ_CALENDAR, android.Manifest.permission.WRITE_CALENDAR)) {')
+e_del=$(bline "$ERUN" '        for (RecEventPlan.Op o : plan.deletes) {')
+e_rep=$(bline "$ERUN" '        for (RecEventPlan.Op o : plan.replaces) {')
+e_ins=$(bline "$ERUN" '        for (RecEventPlan.Op o : plan.inserts) {')
+e_done=$(bline "$ERUN" '        DaemonSocket.roundTrip("REC-RECORD-PLAN-DONE\nevent\t" + ins + "\t" + rep + "\t" + del + "\t" + failed + "\n", 10_000);')
+e_close=$(printf '%s\n' "$ERUN" | awk -v d="$e_done" 'NR < d && /^        }$/ { n = NR } END { print n + 0 }')
+inorder "E4 RecEventApply.run reads the event plan, returns on null, grants, then deletes, replaces, inserts, then REC-RECORD-PLAN-DONE" \
+        "$e_get" "$e_null" "$e_user" "$e_grant" "$e_del" "$e_rep" "$e_ins" "$e_close" "$e_done"
+n_edone=$(grep -c 'roundTrip("REC-RECORD-PLAN-DONE' "$EAPPLY")
+n_eget=$(grep -c '("GET-REC-RECORD-PLAN' "$EAPPLY")
+n_econ=$(grep -c 'ncontact' "$EAPPLY")
+if [ "$n_edone" = 1 ] && [ "$n_eget" = 1 ] && [ "$n_econ" = 0 ]; then
+  ok "E4 RecEventApply asks GET-REC-RECORD-PLAN once, for event only, and sends REC-RECORD-PLAN-DONE from exactly one line"
+else no "E4 RecEventApply: GET-REC-RECORD-PLAN on $n_eget lines, REC-RECORD-PLAN-DONE on $n_edone, the contact kind on $n_econ (want 1, 1, 0)"; fi
+# Each loop: from its for line to the method-indent close that ends it.
+loop(){ printf '%s\n' "$ERUN" | awk -v s="$1" 'NR >= s { print } NR > s && /^        }$/ { exit }'; }
+EDEL=$(loop "$e_del"); EREP=$(loop "$e_rep"); EINS=$(loop "$e_ins")
+d_find=$(bline "$EDEL" '                Long id = find(cr, o.uid);')
+d_unk=$(bline "$EDEL" '                if (id == null) { failed++; continue; }')
+d_abs=$(bline "$EDEL" '                if (id < 0) continue;')
+d_del=$(bline "$EDEL" '                if (cr.delete(eventUri(id), null, null) > 0) del++; else failed++;')
+inorder "E4 the delete loop finds the local event (an unknown look-up is a failure) and deletes it by its URI" \
+        "$d_find" "$d_unk" "$d_abs" "$d_del"
+p_find=$(bline "$EREP" '                Long id = find(cr, o.uid);')
+p_miss=$(bline "$EREP" '                if (id == null || id < 0) { failed++; continue; }')
+p_b=$(bline "$EREP" '                ArrayList<ContentProviderOperation> b = new ArrayList<>();')
+p_upd=$(bline "$EREP" '                b.add(ContentProviderOperation.newUpdate(eventUri(id)).withValues(content(o)).withExpectedCount(1).build());')
+p_drem=$(bline "$EREP" '                b.add(ContentProviderOperation.newDelete(CalendarContract.Reminders.CONTENT_URI)')
+p_datt=$(bline "$EREP" '                b.add(ContentProviderOperation.newDelete(CalendarContract.Attendees.CONTENT_URI)')
+p_kids=$(bline "$EREP" '                children(b, id, o);')
+p_apply=$(bline "$EREP" '                cr.applyBatch(CalendarContract.AUTHORITY, b);')
+p_count=$(bline "$EREP" '                rep++;')
+inorder "E4 the replace loop needs the local event, then updates it by its URI with no selection and replaces its children in one batch" \
+        "$p_find" "$p_miss" "$p_b" "$p_upd" "$p_drem" "$p_datt" "$p_kids" "$p_apply" "$p_count"
+i_find=$(bline "$EINS" '                Long id = find(cr, o.uid);')
+i_unk=$(bline "$EINS" '                if (id == null) { failed++; continue; }')
+i_held=$(bline "$EINS" '                if (id >= 0) continue;')
+i_cal=$(bline "$EINS" '                Long cal = localCalendar(cr);')
+i_nocal=$(bline "$EINS" '                if (cal == null) { failed++; continue; }')
+i_calid=$(bline "$EINS" '                v.put(CalendarContract.Events.CALENDAR_ID, cal);')
+i_uid=$(bline "$EINS" '                v.put(CalendarContract.Events.UID_2445, RecEventPlan.text(o.uid));')
+i_put=$(bline "$EINS" '                b.add(ContentProviderOperation.newInsert(CalendarContract.Events.CONTENT_URI).withValues(v).build());')
+i_kids=$(bline "$EINS" '                children(b, -1, o);')
+i_apply=$(bline "$EINS" '                cr.applyBatch(CalendarContract.AUTHORITY, b);')
+i_count=$(bline "$EINS" '                ins++;')
+inorder "E4 the insert loop looks up before it inserts, skips a held UID, and inserts only into the LOCAL calendar, in one batch with its children" \
+        "$i_find" "$i_unk" "$i_held" "$i_cal" "$i_nocal" "$i_calid" "$i_uid" "$i_put" "$i_kids" "$i_apply" "$i_count"
+n_ewrite=$(grep -cE 'cr\.(insert|update|delete)\(' "$EAPPLY")
+n_ebatch=$(grep -cE 'cr\.applyBatch\(' "$EAPPLY")
+if [ "$n_ewrite" = 1 ] && [ "$n_ebatch" = 2 ]; then ok "E4 RecEventApply writes the provider from its three pinned sites only (one delete, two batches)"
+else no "E4 RecEventApply writes the provider from $n_ewrite direct and $n_ebatch batch sites, not 1 and 2"; fi
+FIND=$(body "$EAPPLY" "    private static Long find(ContentResolver cr, String uid) {")
+WANT_FIND=$(cat <<'PIN'
+    private static Long find(ContentResolver cr, String uid) {
+        try (Cursor c = cr.query(CalendarContract.Events.CONTENT_URI,
+                new String[]{CalendarContract.Events._ID, CalendarContract.Events.ACCOUNT_TYPE},
+                CalendarContract.Events.UID_2445 + "=? AND " + CalendarContract.Events.DELETED + "=0 AND "
+                        + CalendarContract.Events.ACCOUNT_TYPE + "=?",
+                new String[]{RecEventPlan.text(uid), CalendarContract.ACCOUNT_TYPE_LOCAL},
+                CalendarContract.Events._ID + " ASC")) {
+            if (c == null) return null;
+            while (c.moveToNext()) {
+                if (CalendarContract.ACCOUNT_TYPE_LOCAL.equals(c.getString(1))) return c.getLong(0);
+            }
+            return -1L;
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+PIN
+)
+if [ "$FIND" = "$WANT_FIND" ]; then ok "E4 find() looks up a UID among LOCAL calendars only, deleted 0, and answers null when it does not complete"
+else no "E4 find() is not the pinned LOCAL-only three-state look-up"; fi
+LCAL=$(body "$EAPPLY" "    private static Long localCalendar(ContentResolver cr) {")
+WANT_LCAL=$(cat <<'PIN'
+    private static Long localCalendar(ContentResolver cr) {
+        try (Cursor c = cr.query(CalendarContract.Calendars.CONTENT_URI,
+                new String[]{CalendarContract.Calendars._ID, CalendarContract.Calendars.ACCOUNT_TYPE},
+                CalendarContract.Calendars.ACCOUNT_TYPE + "=?", new String[]{CalendarContract.ACCOUNT_TYPE_LOCAL},
+                CalendarContract.Calendars._ID + " ASC")) {
+            if (c == null) return null;
+            while (c.moveToNext()) {
+                if (CalendarContract.ACCOUNT_TYPE_LOCAL.equals(c.getString(1))) return c.getLong(0);
+            }
+            return null;
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+PIN
+)
+if [ "$LCAL" = "$WANT_LCAL" ]; then ok "E4 localCalendar() is the LOCAL calendar with the lowest _ID, null when there is none"
+else no "E4 localCalendar() is not the pinned lowest-LOCAL-calendar look-up"; fi
+ELOGS=$(grep -F 'android.util.Log' "$EAPPLY")
+if [ "$ELOGS" = '        android.util.Log.i("NowhereChooser", "rec event plan: inserted " + ins + ", replaced " + rep + ", deleted " + del' ]; then
+  ok "E4 RecEventApply logs one line, its four counts only"
+else no "E4 RecEventApply logs something other than its one counts line"; fi
+
+e_mint=$(bline "$TEL" '                    if (!live) RecMintApply.run(this);')
+e_ev=$(bline "$TEL" '                    if (!live) RecEventApply.run(this);')
+inorder "E5 CredentialService runs RecEventApply.run only when not live, after RecMintApply.run, inside the try" \
+        "$c_try" "$c_run" "$e_mint" "$e_ev" "$c_fin"
+n_ev=$(grep -c 'RecEventApply\.run(' "$CRED")
+if [ "$n_ev" = 1 ]; then ok "E5 CredentialService calls RecEventApply.run once"; else no "E5 CredentialService calls RecEventApply.run on $n_ev lines, not 1"; fi
+
+# --- M10: the MMS wiring, in the source -------------------------------------------------------------------------
+echo "== M10 RecMmsApply.java wiring =="
+MRUN=$(body "$MAPPLY" "    static void run(Context ctx) {")
+m_get=$(bline "$MRUN" '        RecMmsPlan.Plan plan = RecMmsPlan.parse(DaemonSocket.roundTripLinesOrNull("GET-REC-TEXT-PLAN\nmms\n", 10_000));')
+m_null=$(bline "$MRUN" '        if (plan == null) return;')
+m_gw=$(bline "$MRUN" '        TelIngest.ensureSmsWrite(ctx);')
+m_gr=$(bline "$MRUN" '        TelIngest.ensureSmsRead(ctx);')
+m_uri=$(bline "$MRUN" '        Uri uri = Telephony.Mms.CONTENT_URI;')
+m_del=$(bline "$MRUN" '        for (RecMmsPlan.Op o : plan.deletes) {')
+m_flg=$(bline "$MRUN" '        for (RecMmsPlan.Op o : plan.flags) {')
+m_ins=$(bline "$MRUN" '        for (RecMmsPlan.Op o : plan.inserts) {')
+m_done=$(bline "$MRUN" '        DaemonSocket.roundTrip("REC-TEXT-PLAN-DONE\nmms\t" + ins + "\t" + del + "\t" + flg + "\t" + failed + "\n", 10_000);')
+m_close=$(printf '%s\n' "$MRUN" | awk -v d="$m_done" 'NR < d && /^        }$/ { n = NR } END { print n + 0 }')
+inorder "M10 RecMmsApply.run reads the mms plan, returns on null, grants, then deletes, flags, inserts, then REC-TEXT-PLAN-DONE" \
+        "$m_get" "$m_null" "$m_gw" "$m_gr" "$m_uri" "$m_del" "$m_flg" "$m_ins" "$m_close" "$m_done"
+n_mdone=$(grep -c 'roundTrip("REC-TEXT-PLAN-DONE' "$MAPPLY")
+n_mget=$(grep -c '("GET-REC-TEXT-PLAN' "$MAPPLY")
+n_msms=$(grep -c 'nsms' "$MAPPLY")
+if [ "$n_mdone" = 1 ] && [ "$n_mget" = 1 ] && [ "$n_msms" = 0 ]; then
+  ok "M10 RecMmsApply asks GET-REC-TEXT-PLAN once, for mms only, and sends REC-TEXT-PLAN-DONE from exactly one line"
+else no "M10 RecMmsApply: GET-REC-TEXT-PLAN on $n_mget lines, REC-TEXT-PLAN-DONE on $n_mdone, sms on $n_msms (want 1, 1, 0)"; fi
+# The delete loop: from its for line to the method-indent close that ends it.
+MDEL=$(printf '%s\n' "$MRUN" | awk -v s="$m_del" 'NR >= s { print } NR > s && /^        }$/ { exit }')
+d_nul=$(bline "$MDEL" '                if (RecMmsPlan.text(o.mId) == null) {')
+d_cnt=$(bline "$MDEL" '                    int n = count(cr, uri, o);')
+d_many=$(bline "$MDEL" '                    if (n < 0 || n > 1) { failed++; continue; }')
+d_none=$(bline "$MDEL" '                    if (n == 0) continue;')
+d_del=$(bline "$MDEL" '                del += cr.delete(uri, RecMmsPlan.where(o), RecMmsPlan.args(o));')
+inorder "M10 a NULL-m_id delete is counted first, and more than one match (or no count) is a failure, not a delete" \
+        "$d_nul" "$d_cnt" "$d_many" "$d_none" "$d_del"
+COUNT=$(body "$MAPPLY" "    private static int count(ContentResolver cr, Uri uri, RecMmsPlan.Op o) {")
+WANT_COUNT=$(cat <<'PIN'
+    private static int count(ContentResolver cr, Uri uri, RecMmsPlan.Op o) {
+        try (Cursor c = cr.query(uri, new String[]{ Telephony.Mms._ID }, RecMmsPlan.where(o), RecMmsPlan.args(o),
+                null)) {
+            return c == null ? -1 : c.getCount();
+        } catch (Throwable t) {
+            return -1;
+        }
+    }
+PIN
+)
+if [ "$COUNT" = "$WANT_COUNT" ]; then ok "M10 count() counts by where()/args() and answers -1 when the query does not complete"
+else no "M10 count() is not the pinned look-up"; fi
+# The flag loop writes read, seen and locked only.
+MFLG=$(printf '%s\n' "$MRUN" | awk -v s="$m_flg" 'NR >= s { print } NR > s && /^        }$/ { exit }')
+n_fcols=$(printf '%s\n' "$MFLG" | grep -c 'putInt(v, ')
+f_r=$(bline "$MFLG" '                putInt(v, "read", o.read);')
+f_s=$(bline "$MFLG" '                putInt(v, "seen", o.seen);')
+f_l=$(bline "$MFLG" '                putInt(v, "locked", o.locked);')
+f_u=$(bline "$MFLG" '                flg += cr.update(uri, v, RecMmsPlan.where(o), RecMmsPlan.args(o));')
+if [ "$n_fcols" = 3 ]; then inorder "M10 the flag loop writes read, seen and locked only, then updates by where()/args()" "$f_r" "$f_s" "$f_l" "$f_u"
+else no "M10 the flag loop writes $n_fcols columns, not 3"; fi
+# The insert loop.
+MINS=$(printf '%s\n' "$MRUN" | awk -v s="$m_ins" 'NR >= s { print } NR > s && /^        }$/ { exit }')
+i_made=$(bline "$MINS" '            Uri made = null;')
+i_media=$(bline "$MINS" '                if (!"0".equals(o.media)) { failed++; continue; }')
+i_look=$(bline "$MINS" '                Boolean present = present(cr, uri, o);')
+i_unk=$(bline "$MINS" '                if (present == null) { failed++; continue; }')
+i_found=$(bline "$MINS" '                if (present) continue;')
+i_pdu=$(bline "$MINS" '                made = cr.insert(uri, pdu(ctx, o));')
+i_nopdu=$(bline "$MINS" '                if (made == null) { failed++; continue; }')
+i_kids=$(bline "$MINS" '                if (children(ctx, cr, ContentUris.parseId(made), o)) { ins++; made = null; continue; }')
+# the line right after the children call counts their failure (the catch holds a second `failed++;`)
+i_fail=0
+[ "$i_kids" -gt 0 ] && [ "$(printf '%s\n' "$MINS" | sed -n "$((i_kids+1))p")" = '                failed++;' ] && i_fail=$((i_kids+1))
+i_fin=$(bline "$MINS" '            } finally {')
+i_drop=$(bline "$MINS" '                if (made != null) drop(cr, made);')
+inorder "M10 the insert loop skips a media MMS, looks up before it inserts (an unknown look-up is a failure), then writes the pdu and its children" \
+        "$i_made" "$i_media" "$i_look" "$i_unk" "$i_found" "$i_pdu" "$i_nopdu" "$i_kids" "$i_fail" "$i_fin" "$i_drop"
+PRESENTM=$(body "$MAPPLY" "    private static Boolean present(ContentResolver cr, Uri uri, RecMmsPlan.Op o) {")
+WANT_PRESENTM=$(cat <<'PIN'
+    private static Boolean present(ContentResolver cr, Uri uri, RecMmsPlan.Op o) {
+        try (Cursor c = cr.query(uri, new String[]{ Telephony.Mms._ID }, RecMmsPlan.where(o), RecMmsPlan.args(o),
+                null)) {
+            if (c == null) return null;
+            return c.moveToFirst();
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+PIN
+)
+if [ "$PRESENTM" = "$WANT_PRESENTM" ]; then ok "M10 present() looks up by where()/args() and answers null when the query does not complete"
+else no "M10 present() is not the pinned three-state look-up"; fi
+DROP=$(body "$MAPPLY" "    private static void drop(ContentResolver cr, Uri made) {")
+if [ "$(printf '%s\n' "$DROP" | sed -n 2p)" = '        try { cr.delete(made, null, null); } catch (Throwable ignore) {}' ]; then
+  ok "M10 drop() deletes the inserted pdu row"
+else no "M10 drop() does not delete the inserted pdu row"; fi
+# The children: the addr rows, then one text/plain part a text; a failed write answers false (the loop drops the pdu).
+KIDS=$(body "$MAPPLY" "    private static boolean children(Context ctx, ContentResolver cr, long id, RecMmsPlan.Op o) {")
+k_addr=$(bline "$KIDS" '            if (cr.insert(addrUri, v) == null) return false;')
+k_cs=$(bline "$KIDS" '            v.put("charset", 106);')
+k_bytes=$(bline "$KIDS" '            byte[] bytes = t == null ? new byte[0] : t.getBytes(java.nio.charset.StandardCharsets.UTF_8);')
+k_part=$(bline "$KIDS" '            if (!TelIngest.insertMmsPart(ctx, id, k, "text/plain", "", bytes)) return false;')
+k_null=$(bline "$KIDS" '            if (t == null && !nullText(cr, id, k)) return false;')
+k_ok=$(bline "$KIDS" '        return true;')
+inorder "M10 a failed addr or part write answers false, so the pdu row is deleted; each text is one text/plain part with an empty name and non-null bytes" \
+        "$k_cs" "$k_addr" "$k_bytes" "$k_part" "$k_null" "$k_ok"
+n_parts=$(grep -c 'insertMmsPart(' "$MAPPLY")
+if [ "$n_parts" = 1 ]; then ok "M10 RecMmsApply writes its parts through one insertMmsPart call"; else no "M10 RecMmsApply calls insertMmsPart on $n_parts lines, not 1"; fi
+NULLT=$(body "$MAPPLY" "    private static boolean nullText(ContentResolver cr, long id, int k) {")
+WANT_NULLT=$(cat <<'PIN'
+    private static boolean nullText(ContentResolver cr, long id, int k) {
+        ContentValues v = new ContentValues();
+        v.putNull("text");
+        return cr.update(Uri.parse("content://mms/" + id + "/part"), v, "seq=?", new String[]{ String.valueOf(k) }) == 1;
+    }
+PIN
+)
+if [ "$NULLT" = "$WANT_NULLT" ]; then ok "M10 a NULL text is set back to NULL on exactly one part row"
+else no "M10 nullText() is not the pinned one-row update"; fi
+# The pdu row: the seven scalar wire columns and the text-only MMS values deliverMms sets.
+PDU=$(body "$MAPPLY" "    private static ContentValues pdu(Context ctx, RecMmsPlan.Op o) {")
+n_pcols=0
+for c in 'v.put("m_id", RecMmsPlan.text(o.mId));' 'putInt(v, "msg_box", o.msgBox);' 'putInt(v, "date", o.date);' \
+         'putInt(v, "date_sent", o.dateSent);' 'putInt(v, "read", o.read);' 'putInt(v, "seen", o.seen);' \
+         'putInt(v, "locked", o.locked);' 'v.put("ct_t", "application/vnd.wap.multipart.related");' \
+         'v.put("text_only", 1);'; do
+  [ "$(bline "$PDU" "        $c")" -gt 0 ] && n_pcols=$((n_pcols+1))
+done
+case "$PDU" in *'        v.put("m_type", 132);'*) n_pcols=$((n_pcols+1)) ;; esac
+if [ "$n_pcols" = 10 ]; then ok "M10 the pdu row holds the seven wire columns, m_type 132, multipart/related and text_only 1"
+else no "M10 the pdu row holds $n_pcols of its ten columns"; fi
+MLOGS=$(grep -F 'android.util.Log' "$MAPPLY")
+if [ "$MLOGS" = '        android.util.Log.i("NowhereChooser", "rec mms plan: inserted " + ins + ", deleted " + del + ", flagged " + flg' ]; then
+  ok "M10 RecMmsApply logs one line, its four counts only"
+else no "M10 RecMmsApply logs something other than its one counts line"; fi
+n_tsig=$(grep -cxF '    static boolean insertMmsPart(Context ctx, long mid, int seq, String ct, String name, byte[] data) {' "$TELI")
+if [ "$n_tsig" = 1 ]; then ok "M10 TelIngest.insertMmsPart is package-private, with its signature unchanged"
+else no "M10 TelIngest.insertMmsPart is not the package-private method RecMmsApply calls"; fi
+
+# --- M11: CredentialService runs the MMS apply right after the SMS apply -----------------------------------------
+echo "== M11 CredentialService.java wiring =="
+m_mms=$(bline "$TEL" '                    if (!live) RecMmsApply.run(this); // NWP-20261229-07: then the merged MMS plan (text-only MMS in v1)')
+m_between=$(printf '%s\n' "$TEL" | awk -v a="$s_sms" -v b="$m_mms" 'NR > a && NR < b && !/^ *\/\// { n++ } END { print n + 0 }')
+if [ "$m_between" = 0 ]; then
+  inorder "M11 CredentialService runs RecMmsApply.run only when not live, right after RecSmsApply.run, inside the try" \
+          "$c_try" "$c_run" "$s_sms" "$m_mms" "$c_fin"
+else no "M11 CredentialService runs $m_between statement line(s) between RecSmsApply.run and RecMmsApply.run"; fi
+n_mmsrun=$(grep -c 'RecMmsApply\.run(' "$CRED")
+if [ "$n_mmsrun" = 1 ]; then ok "M11 CredentialService calls RecMmsApply.run once"; else no "M11 CredentialService calls RecMmsApply.run on $n_mmsrun lines, not 1"; fi
+
 # --- mutations ------------------------------------------------------------------------------------------
 if [ "$MUTATE" = yes ]; then
   echo
@@ -472,7 +1935,11 @@ if [ "$MUTATE" = yes ]; then
   mutate(){
     local rc out f
     rm -rf "$M/src"; mkdir -p "$M/src"
-    for f in RecCallPlan.java RecCallApply.java CredentialService.java RecSmsPlan.java RecSmsApply.java; do cp "$SRC/$f" "$M/src/$f"; done
+    for f in RecCallPlan.java RecCallApply.java CredentialService.java RecSmsPlan.java RecSmsApply.java \
+             RecContactPlan.java RecContactApply.java RecEventPlan.java RecEventApply.java RecMmsPlan.java \
+             RecMmsApply.java TelIngest.java; do
+      cp "$SRC/$f" "$M/src/$f" || { no "MUTATION BROKEN (no $f to copy): $1"; return; }
+    done
     if ! perl -0pe "$3" "$SRC/$2" > "$M/src/$2" 2>"$M/err"; then no "MUTATION BROKEN (perl): $1"; return; fi
     if cmp -s "$SRC/$2" "$M/src/$2"; then no "MUTATION INERT: $1"; return; fi
     out=$(bash "$0" "$M/src" 2>&1); rc=$?
@@ -512,6 +1979,60 @@ if [ "$MUTATE" = yes ]; then
          'S5 RecSmsApply.run reads the sms plan'
   mutate "SM6 the SMS plan applied in the live branch" CredentialService.java \
          's/if \(!live\) RecSmsApply\.run\(this\);/if (live) RecSmsApply.run(this);/' 'S5 CredentialService runs RecSmsApply.run only when not live'
+
+  mutate "C6 the contact op's k not checked" RecContactPlan.java \
+         's/\n            if \(rows\.size\(\) != k\) return null;//' 'C2 an r with an extra + line is null'
+  mutate "C7 a 16-field + line accepted" RecContactPlan.java \
+         's/if \(f\.length != 17 \|\|/if (f.length < 16 ||/' 'C2 a 16-field + line is null'
+  mutate "C8 the replace reads, so deletes, the id row" RecContactApply.java \
+         's/\n                if \(RecContactPlan\.isPrivate\(r\[0\]\)\) continue;//' 'C4 the replace read skips the id and group-membership rows'
+  mutate "C9 the contact insert without its held-nid check" RecContactApply.java \
+         's/\n                if \(held == null\) \{ failed\+\+; continue; \}\n                if \(held >= 0\) continue;//' \
+         'C4 the insert loop looks up the nid before it inserts'
+  mutate "C10 REC-RECORD-PLAN-DONE sent inside the insert loop" RecContactApply.java \
+         's/(\n                ins\+\+;)(.*?)\n        (DaemonSocket\.roundTrip\("REC-RECORD-PLAN-DONE[^\n]*)/$1\n                $3$2/s' \
+         'C4 RecContactApply.run asks the contact plan'
+  mutate "C11 the contact plan applied in the live branch" CredentialService.java \
+         's/if \(!live\) RecContactApply\.run\(this\);/if (live) RecContactApply.run(this);/' 'C5 CredentialService runs RecContactApply.run only when not live'
+  mutate "C12 diff matches nothing, so a replace rewrites every row" RecContactPlan.java \
+         's/!used\[b\] && Arrays\.deepEquals\(l\.get\(a\), r\.get\(b\)\)/!used[b] \&\& false/' 'C3 equal rows are kept'
+
+  mutate "E6 an unsorted reminders list accepted" RecEventPlan.java \
+         's/\n            if \(t > 0 && toks\[t - 1\]\.compareTo\(toks\[t\]\) > 0\) return false;//' 'E2 unsorted reminders are null'
+  mutate "E7 deleted 1 accepted" RecEventPlan.java \
+         's/case .z.: return "0"\.equals\(s\);/case '"'"'z'"'"': return intField(s);/' 'E2 deleted 1 is null'
+  mutate "E8 the LOCAL filter removed from the look-up" RecEventApply.java \
+         's/ AND "\n\s+\+ CalendarContract\.Events\.ACCOUNT_TYPE \+ "=\?",\n(\s+)new String\[\]\{RecEventPlan\.text\(uid\), CalendarContract\.ACCOUNT_TYPE_LOCAL\}/",\n$1new String[]{RecEventPlan.text(uid)}/; s/\n {16}if \(CalendarContract\.ACCOUNT_TYPE_LOCAL\.equals\(c\.getString\(1\)\)\) return c\.getLong\(0\);\n(\s+\}\n\s+return -1L;)/\n                return c.getLong(0);\n$1/' \
+         'E4 find() is not the pinned LOCAL-only'
+  mutate "E9 the event insert without its look-up" RecEventApply.java \
+         's/\n {16}Long id = find\(cr, o\.uid\);\n {16}if \(id == null\) \{ failed\+\+; continue; \}\n {16}if \(id >= 0\) continue;//' \
+         'E4 the insert loop looks up before it inserts'
+  mutate "E10 REC-RECORD-PLAN-DONE sent inside the insert loop" RecEventApply.java \
+         's/(\n                ins\+\+;)(.*?)\n        (DaemonSocket\.roundTrip\("REC-RECORD-PLAN-DONE[^\n]*)/$1\n                $3$2/s' \
+         'E4 RecEventApply.run reads the event plan'
+  mutate "E11 the event plan applied in the live branch" CredentialService.java \
+         's/if \(!live\) RecEventApply\.run\(this\);/if (live) RecEventApply.run(this);/' 'E5 CredentialService runs RecEventApply.run only when not live'
+  mutate "E12 the event insert committed before its children (RF-001)" RecEventApply.java \
+         's/\n {16}b\.add\(ContentProviderOperation\.newInsert\(CalendarContract\.Events\.CONTENT_URI\)\.withValues\(v\)\.build\(\)\);\n {16}children\(b, -1, o\);/\n                children(b, ContentUris.parseId(cr.insert(CalendarContract.Events.CONTENT_URI, v)), o);/' \
+         'EA1 an i whose reminder insert fails leaves no event'
+  mutate "E13 the event update committed before its children are replaced (RF-001)" RecEventApply.java \
+         's/\n {16}b\.add\(ContentProviderOperation\.newUpdate\(eventUri\(id\)\)\.withValues\(content\(o\)\)\.withExpectedCount\(1\)\.build\(\)\);/\n                cr.update(eventUri(id), content(o), null, null);/' \
+         'EA4 an r whose attendee insert fails keeps the old content'
+
+  mutate "M12 the MMS op order not enforced" RecMmsPlan.java \
+         's/\n            if \(r < rank\) return null;//' 'M8 an f before a d'
+  mutate "M13 a ? accepted in an MMS integer field" RecMmsPlan.java \
+         's/return "-"\.equals\(s\) \|\| INT/return "-".equals(s) || "?".equals(s) || INT/' 'M8 a ? in field 2 is null'
+  mutate "M14 a NULL m_id as =?" RecMmsPlan.java \
+         's/v\[k\] == null \? " IS NULL" : "=\?"/"=?"/' 'M9 a NULL m_id is m_id IS NULL'
+  mutate "M15 the MMS insert without its look-up" RecMmsApply.java \
+         's/\n                Boolean present = present\(cr, uri, o\);\n                if \(present == null\) \{ failed\+\+; continue; \}\n                if \(present\) continue;//' \
+         'M10 the insert loop skips a media MMS, looks up before it inserts'
+  mutate "M16 the pdu row kept after a failed part" RecMmsApply.java \
+         's/if \(!TelIngest\.insertMmsPart\(ctx, id, k, "text\/plain", "", bytes\)\) return false;/TelIngest.insertMmsPart(ctx, id, k, "text\/plain", "", bytes);/' \
+         'M10 a failed addr or part write answers false'
+  mutate "M17 the MMS plan applied in the live branch" CredentialService.java \
+         's/if \(!live\) RecMmsApply\.run\(this\);/if (live) RecMmsApply.run(this);/' 'M11 CredentialService runs RecMmsApply.run only when not live'
 fi
 
 echo

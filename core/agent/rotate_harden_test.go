@@ -186,9 +186,57 @@ func TestRotationMigratesTheRestoreReceipts(t *testing.T) {
 	// The shape a live session is in: a receipt for the bare profile and for a scope it restored.
 	writeRestoreReceipt(profileRefV2(name, oldp), "old-bare-head")
 	writeRestoreReceipt(profileRefV2(name+"#media", oldp), "old-media-head")
+	// NWP-20261229-11: and the LOGIN ROSTERS the #media carry reads, with the walked roster beside the #media
+	// one. The bare profile holds the no-head sentinel, so the test sees that it moves as it is. #keys has a
+	// roster and no receipt: the roster move must not depend on the receipt.
+	rosters := map[string]string{
+		name:            loginRosterNone,
+		name + "#media": "old-media-roster-head",
+		name + "#keys":  "old-keys-roster-head",
+	}
+	for scoped, head := range rosters {
+		writeLoginRoster(profileRefV2(scoped, oldp), head)
+	}
+	const walked = "1111111111111111111111111111111111111111111111111111111111111111\n" +
+		"2222222222222222222222222222222222222222222222222222222222222222\n"
+	if err := os.WriteFile(walkedRosterFile(profileRefV2(name+"#media", oldp)), []byte(walked), 0o600); err != nil {
+		t.Fatal(err)
+	}
 
 	if _, err := rotateVault(base, name, oldp, newp, nil, true); err != nil {
 		t.Fatalf("rotate: %v", err)
+	}
+	// The roster moves byte for byte: a rotation changes the ref's NAME, not the head this session was given.
+	for scoped, head := range rosters {
+		got, err := os.ReadFile(loginRosterFile(profileRefV2(scoped, newp)))
+		if err != nil || string(got) != head {
+			t.Errorf("the login roster for %q under the new passphrase is %q (err %v), want %q unchanged -- "+
+				"without it every #media seal of this session skips the carry and drops another handset's files",
+				scoped, got, err, head)
+		}
+		if _, err := os.Stat(loginRosterFile(profileRefV2(scoped, oldp))); err == nil {
+			t.Errorf("the login roster for %q is still filed under the tombstoned old credential", scoped)
+		}
+	}
+	// The walked roster moves with it, its digests unchanged: they are keyed by the DK, which a rotation keeps.
+	if got, err := os.ReadFile(walkedRosterFile(profileRefV2(name+"#media", newp))); err != nil || string(got) != walked {
+		t.Errorf("the walked roster under the new passphrase is %q (err %v), want the old bytes -- without it "+
+			"a file this session deleted reads as another handset's and is carried back", got, err)
+	}
+	if _, err := os.Stat(walkedRosterFile(profileRefV2(name+"#media", oldp))); err == nil {
+		t.Error("the walked roster is still filed under the tombstoned old credential")
+	}
+	// MOVING IS NOT MINTING, for the rosters too: a scope with no roster still has none, so its carry stays in
+	// the conservative direction.
+	for _, p := range []string{oldp, newp} {
+		if _, err := os.Stat(loginRosterFile(profileRefV2(name+"#apps", p))); err == nil {
+			t.Error("a login roster exists for #apps, which never had one -- the move MINTED it")
+		}
+	}
+	for _, scoped := range []string{name, name + "#apps", name + "#keys"} {
+		if _, err := os.Stat(walkedRosterFile(profileRefV2(scoped, newp))); err == nil {
+			t.Errorf("a walked roster exists for %q, which never had one -- the move MINTED it", scoped)
+		}
 	}
 	for _, scoped := range []string{name, name + "#media"} {
 		if !haveRestoreReceipt(profileRefV2(scoped, newp)) {

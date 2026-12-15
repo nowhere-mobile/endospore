@@ -31,6 +31,17 @@ import (
 // were moving bytes the whole time. storeXferBody.Read now calls noteStoreBytes for every Read that returned bytes,
 // which records an answer as a finished attempt does (at most once per storeBytesNoteEvery). The 2026-10-19 rule is
 // unchanged for a dead store: no byte arrives on any connection, so nothing is noted and it still stops at 15 s.
+//
+// FAST FAILURES (NWP-20261229-10, backlog §E "Multi-network false-offline: resolver picks an unreachable DNS → failed
+// seals → sessions not reaped (#64)", item (b)): while armed, the attempt count no longer ends a call; the 15 s of
+// silence does, as decided. A fast failure (ENETUNREACH, a refused dial, a failed lookup in a Wi-Fi switch) costs
+// about 0 s, so five attempts used to end a read about 3.0 s after its first, shorter than a Wi-Fi re-association,
+// and one chunk read lost that way failed the whole #media restore. Armed, retryStoreWithinGuarded now keeps retrying
+// such a read, its backoff capped at the fifth attempt's (retryBackoff), until storeGivenUp, the call's own window,
+// or 15 s since the call's first attempt (the per-call bound: another read's answer restarts the shared clock, so the
+// shared clock alone could retry one key forever). A store that ANSWERS with an error that is not errStorePermanent
+// already counts as silence (noteStoreAttemptFrom), so such a read is now retried for up to 15 s too. Unarmed (seals,
+// logoffs, background reads) nothing changes: five attempts.
 
 // storeGiveUpWindow is the decided number: how long the store may stay silent before the verb stops retrying.
 const storeGiveUpWindow = 15 * time.Second
@@ -123,6 +134,14 @@ func noteStoreBytes() {
 	storeGiveUp.failingSince = time.Time{} // a body byte is the store answering
 	storeGiveUp.answeredAt = now
 	storeGiveUp.mu.Unlock()
+}
+
+// storeGiveUpArmed reports whether a give-up arm is held (NWP-20261229-10): only then does an armed read retry a
+// failure past storeRetryAttempts.
+func storeGiveUpArmed() bool {
+	storeGiveUp.mu.Lock()
+	defer storeGiveUp.mu.Unlock()
+	return storeGiveUp.armed > 0
 }
 
 // storeGivenUp reports whether the armed verb should stop retrying the store.

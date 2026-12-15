@@ -119,7 +119,7 @@ wiring() {
     my $run = method("static void run(Context ctx, boolean live)");
     my $del = method("private static boolean deliver(Context ctx, String line,");
     my $mms = method("private static boolean deliverMms(Context ctx, String[] f,");
-    my $prt = method("private static boolean insertMmsPart(Context ctx, long mid,");
+    my $prt = method("static boolean insertMmsPart(Context ctx, long mid,");
     my @e;
 
     $del ne "" or push @e, "deliver not found";

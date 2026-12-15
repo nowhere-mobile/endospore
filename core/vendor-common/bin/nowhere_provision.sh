@@ -187,11 +187,14 @@ if [ "$(getprop ro.debuggable)" = "1" ]; then
   echo "[provision] (dev/debuggable) adb_enabled set so it survives the wipe $(date)" >> "$LOG"
 fi
 
-# Privacy DNS (DIA-20260709): force encrypted DNS-over-TLS to a no-logging privacy resolver (Mullvad) instead of
-# the network's cleartext DHCP resolvers -- so DNS isn't handed in plaintext to whatever Wi-Fi the phone joins.
-# private_dns_mode/specifier are GLOBAL (device-wide -> the gate + every roamed user), set here as the durable
-# out-of-box default; the user can still change it in Settings. Proven on FP3: DoT validates to Mullvad
-# (194.242.2.2 / 2a07:e340::2) + resolves. (Relayed/anonymized DNS -- ODoH -- is the later, stronger step.)
+# Privacy DNS (DIA-20260709): force encrypted DNS-over-TLS to a privacy resolver instead of the network's cleartext
+# DHCP resolvers -- so DNS isn't handed in plaintext to whatever Wi-Fi the phone joins. private_dns_mode/specifier are
+# GLOBAL (device-wide -> the gate + every roamed user), set here as the durable out-of-box default; the user can still
+# change it in Settings. (Relayed/anonymized DNS -- ODoH -- is the later, stronger step.)
+# NWP-20261214-06: the host is Quad9's dns.quad9.net (docs/product-decisions.md 2026-12-14, "private DNS moves from
+# Mullvad to Quad9, with DNS4EU as the backup"). It was dns.mullvad.net until Mullvad retired its public encrypted DNS;
+# this block runs once per fresh /data, so a phone provisioned before is moved by the gate at every start
+# (PrivateDnsDowngrade.moveRetiredHost), not here.
 # NWP-20260922-04: HIDE THE USER SWITCHER. Chester asked how Android's switch-user should behave here;
 # this is the surface half of the answer, and deliberately NOT the policy half.
 #
@@ -214,14 +217,14 @@ fi
 # it. Writing 0 makes the row non-null, and the framework then leaves it alone.
 settings put global user_switcher_enabled 0 </dev/null >/dev/null 2>&1
 settings put global private_dns_mode hostname </dev/null >/dev/null 2>&1
-settings put global private_dns_specifier dns.mullvad.net </dev/null >/dev/null 2>&1
+settings put global private_dns_specifier dns.quad9.net </dev/null >/dev/null 2>&1
 # Read them BACK, as the dropbox block below does: assert the value, never the call (NWP-20261110-18).
 _dnsmode=$(settings get global private_dns_mode </dev/null 2>/dev/null)
 _dnsspec=$(settings get global private_dns_specifier </dev/null 2>/dev/null)
-if [ "$_dnsmode" = hostname ] && [ "$_dnsspec" = dns.mullvad.net ]; then
-  echo "[provision] private DNS = DoT dns.mullvad.net (no-log) $(date)" >> "$LOG"
+if [ "$_dnsmode" = hostname ] && [ "$_dnsspec" = dns.quad9.net ]; then
+  echo "[provision] private DNS = DoT dns.quad9.net $(date)" >> "$LOG"
 else
-  echo "[provision] WARN private DNS NOT applied -- mode=$_dnsmode want=hostname, specifier=$_dnsspec want=dns.mullvad.net $(date)" >> "$LOG"
+  echo "[provision] WARN private DNS NOT applied -- mode=$_dnsmode want=hostname, specifier=$_dnsspec want=dns.quad9.net $(date)" >> "$LOG"
 fi
 
 # DIA-20260816-07 (amnesia audit fix 7, take 2): bound how long /data/system/dropbox keeps entries that name

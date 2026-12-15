@@ -794,3 +794,77 @@ func TestMediaCarry_TheIndexMarkerIsWrittenOnlyByAnIndexingMediaSeal(t *testing.
 		t.Error("a vault seal wrote the marker")
 	}
 }
+
+// A PASSPHRASE CHANGE KEEPS THE CARRY (NWP-20260916-03, the receipt half, NWP-20261229-11). The login roster and
+// the walked roster are filed under profileRefV2(profile, pass), so a rotation that moved only the restore receipt
+// left the session's carry looking for a roster under the new ref, finding none, and logging "carry SKIPPED -- no
+// restore receipt" at every #media seal for the rest of the session: each seal then published only what this
+// handset walked, and another handset's photo left the account head.
+//
+// Two halves, both asserted. B's new photo must survive A's seal (the login roster moved). A's own photo, which A
+// sealed after sign-in and then deleted after the rotation, must stay deleted (the walked roster moved): it is in
+// neither A's login roster nor, without the walked move, any roster A can read, so it would be carried back.
+func TestMediaCarry_SurvivesAPassphraseChange(t *testing.T) {
+	essentialMediaEnv(t)
+	t.Setenv("NOWHERE_STATE", t.TempDir())
+	const name, oldp, newp = "essrotate", "correct horse battery staple", "a completely different passphrase"
+	a, b := twoWriters(t, name, oldp)
+	ref := profileRefV2(name+"#media", oldp)
+
+	// The account as both handsets found it at sign-in.
+	a.put("Documents/shared.txt", "both handsets hold this")
+	if msg := a.seal("#media"); msg != "" {
+		t.Fatalf("setup seal: %s", msg)
+	}
+	atLogin := a.head("#media")
+	b.put("Documents/shared.txt", "both handsets hold this")
+	for _, h := range []*handset{a, b} {
+		h.as(func() { loginArrived(ref, atLogin) })
+	}
+
+	// A takes a photo and seals it: this session walked it, so the walked roster records it.
+	a.put("DCIM/from-a.jpg", "a photo A takes and later deletes")
+	if msg := a.seal("#media"); msg != "" {
+		t.Fatalf("A's photo seal: %s", msg)
+	}
+	// B takes a photo and seals. B carries A's photo, which it never held.
+	b.put("DCIM/from-b.jpg", "a photo B takes")
+	if msg := b.seal("#media"); msg != "" {
+		t.Fatalf("B's photo seal: %s", msg)
+	}
+	before := headManifestOf(t, b.base, name+"#media", oldp)
+	for _, rel := range []string{"DCIM/from-a.jpg", "DCIM/from-b.jpg"} {
+		if _, ok := before.Ess[rel]; !ok {
+			t.Fatalf("before the rotation the head indexes %v, want both photos -- everything below would be vacuous",
+				keysOfEss(before.Ess))
+		}
+	}
+
+	// A changes its passphrase in the session, then deletes its own photo and seals.
+	var rerr error
+	a.as(func() { _, rerr = rotateVault(a.base, name, oldp, newp, nil, true) })
+	if rerr != nil {
+		t.Fatalf("rotate: %v", rerr)
+	}
+	a.pass = newp
+	a.rm("DCIM/from-a.jpg")
+	var msg string
+	out := captureStdout(t, func() { msg = a.seal("#media") })
+	if msg != "" {
+		t.Fatalf("A's first seal after the passphrase change: %s\n%s", msg, out)
+	}
+	if strings.Contains(out, "carry SKIPPED -- no restore receipt") {
+		t.Errorf("A's seal after the passphrase change skipped the carry for want of a roster -- the rotation left "+
+			"the login roster under the old credential:\n%s", out)
+	}
+
+	m := headManifestOf(t, a.base, name+"#media", newp)
+	if _, ok := m.Ess["DCIM/from-b.jpg"]; !ok {
+		t.Errorf("A's seal after the passphrase change DROPPED B's photo -- the head now indexes %v. The carry "+
+			"did not run, so the photo leaves the ACCOUNT, not just A.", keysOfEss(m.Ess))
+	}
+	if _, ok := m.Ess["DCIM/from-a.jpg"]; ok {
+		t.Errorf("the photo A deleted after the passphrase change is back in the head (%v) -- the walked roster "+
+			"stayed under the old credential, so A's own deletion read as another handset's file", keysOfEss(m.Ess))
+	}
+}

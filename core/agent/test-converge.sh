@@ -17,15 +17,30 @@
 # NWP-20261228-03 (slice 8's guard timing) adds R1-R4: NOWHERE_CONVERGE=1 arms the stale-base guard for the
 # vault, #de, #keys and #apps (seqGuardArmed, restore_receipt.go; the pre-walk STALE BASE arm, main.go). R1 drops the
 # flag, R2 arms it under measure, R3 arms it for every scope, R4 checks the refusal before the exempt arm.
+# NWP-20261230-10 arms the guard for a stale #sys base and the #media site after the walk under NOWHERE_CONVERGE=1, and
+# re-anchors R1-R3 on seqGuardArmed's new return line (R3 is judged by the full-seal and #wallet cases). R5 leaves #sys
+# unarmed, R6 leaves #media unarmed (the declining carry publishes), R7 keeps NOWHERE_SEQ_GUARD alone on the #media
+# allowed arm (the folding carry is refused), R8 arms #sys under measure.
+# NWP-20261230-21 adds X1-X6: another phone's own units (the head's `pown` names them under a label that is not this
+# phone's, and they are not own here) take no verdict and are carried with their entry. X1 writes no pown, X2 leaves
+# them in the round's Remote, X3 counts them as discards, X4 drops the label check (one label on both phones then
+# reads the other's units as another phone's), X5 writes pown under measure, X6 drops a carried unit's pown entry.
+# X7 lets a base's missing digest make another phone's own unit unknown again (A's stale copy then replaces B's), X8
+# lets a retry take the ordinary verdict on one (B's copy returned to the base digest is then overwritten), X9 lets
+# a retry name only flipped units under the re-read head's label (B's entry over equal bytes is then dropped).
 # M18 is judged by ConvergeOnArmsTheGuard since then: with the guard armed a plan that never applies is refused, which
 # the sequential-overwrite test accepts, so only a test that needs the applying plan to publish convicts it.
+# NWP-20261230-01 adds the ConvergeSettle tests (converge_settle_test.go) and W1-W6: the settle record of the sign-in
+# boot wake (converge_settle.go) makes an app whose only local write is the wake's read as unchanged here. W1 finish
+# ignores the woke units, W2 applySettled carries nothing, W3 a dead entry still reads as live, W4 a settle overwrites
+# a live entry, W5 own units are settled, W6 the local-side woke carry is pinned.
 set -uo pipefail
 cd "$(dirname "$0")"
 . ./suite-report.sh
 W=$(mktemp -d) || exit 2
 trap 'rm -rf "$W"' EXIT
 export TMPDIR="$W" GOTMPDIR="$W"
-RUN_RE='Converge|TestTwoWriters_ALaterSealFromAStaleHandset|TestTwoWriters_LegsFromDifferentRounds'
+RUN_RE='Converge|ConvergeSettle|TestTwoWriters_ALaterSealFromAStaleHandset|TestTwoWriters_LegsFromDifferentRounds'
 
 out=$(go test -count=1 -run "$RUN_RE" -v . 2>&1); rc=$?
 report_plain_run "$rc" "$out" || exit 1
@@ -139,7 +154,7 @@ mut "O2 a missing own list read as an empty one" TestConvergeOwnListMissing conv
 mut "O3 own units compared in #apps" TestConvergeOwnAppsNotMoved converge.go \
   '(!inR && gone[u]) || p.own[u] {' '(!inR && gone[u]) {'
 mut "O4 Gone deletes an own unit" TestConvergeOwnNotDeleted converge.go \
-  '!p.own[u] && !has && gone[u]' '!has && gone[u]'
+  '!p.own[u] && p.other[u] == "" && !has && gone[u]' 'p.other[u] == "" && !has && gone[u]'
 mut "O5 own units counted as discards" TestTwoWriters_ConvergeKeepsEachPhonesOwnUnits converge.go \
   'c.own++ // NWP-20261228-01' 'c.discard++ // NWP-20261228-01'
 mut "O6 the retake ignores own units" TestConvergeRetryKeepsOwnUnits converge_retry.go \
@@ -147,14 +162,54 @@ mut "O6 the retake ignores own units" TestConvergeRetryKeepsOwnUnits converge_re
 mut "O7 convergeNotOwn not applied" TestConvergeOwnNeverProviders converge.go \
   $'range convergeNotOwn {\n\t\tdelete(own, u)' $'range convergeNotOwn {\n\t\t_ = u'
 mut "R1 the carry does not arm the guard" TestTwoWriters_ConvergeOnArmsTheGuard restore_receipt.go \
-  'return seqGuardEnabled() || (convergeMode() == cvOn && convergeScopeOn(profile))' 'return seqGuardEnabled()'
+  'return seqGuardEnabled() || (convergeMode() == cvOn && (convergeScopeOn(profile) ||' \
+  'return seqGuardEnabled() || (false && (convergeScopeOn(profile) ||'
 mut "R2 measure arms the guard" TestConvergeGuardArmedOnlyWhenOn restore_receipt.go \
-  'return seqGuardEnabled() || (convergeMode() == cvOn && convergeScopeOn(profile))' \
-  'return seqGuardEnabled() || (convergeMode() != cvOff && convergeScopeOn(profile))'
+  'return seqGuardEnabled() || (convergeMode() == cvOn && (convergeScopeOn(profile) ||' \
+  'return seqGuardEnabled() || (convergeMode() != cvOff && (convergeScopeOn(profile) ||'
 mut "R3 the carry arms the guard for every scope" TestConvergeGuardArmedOnlyWhenOn restore_receipt.go \
-  'return seqGuardEnabled() || (convergeMode() == cvOn && convergeScopeOn(profile))' \
-  'return seqGuardEnabled() || convergeMode() == cvOn'
+  'return seqGuardEnabled() || (convergeMode() == cvOn && (convergeScopeOn(profile) ||' \
+  'return seqGuardEnabled() || (convergeMode() == cvOn || (convergeScopeOn(profile) ||'
 mut "R4 the refusal checked before the exempt arm" TestTwoWriters_ConvergeOnArmsTheGuard main.go \
   'rh != head && cvPlan.exempt() {' 'rh != head && cvPlan.exempt() && !seqGuardArmed(profile) {'
+mut "W1 finish ignores the woke units" TestConvergeSettleWakeIsNotAChange converge.go \
+  $'\t\tif p.woke[u] {\n' $'\t\tif p.woke[u] && false {\n'
+mut "W2 applySettled sets no carry" TestConvergeSettleWakeWithNoRemoteEditPublishesNothing converge_settle.go \
+  $'\t\tp.carry[u] = true\n' $'\t\t_ = u\n'
+mut "W3 the settle entry's liveness dropped" TestConvergeSettleLaterEditPublishes converge_settle.go \
+  'if convergeLive(e, p.bsum, u) && !p.own[u]' 'if !p.own[u]'
+mut "W4 a live settle entry overwritten" TestConvergeSettleNotTwice converge_settle.go \
+  'case had && e.B == bd:' 'case false && had && e.B == bd:'
+mut "W5 own units settled" TestConvergeSettleOwnAndMissingList converge_settle.go \
+  $'\t\t\tif own[u] {\n\t\t\t\tcontinue' $'\t\t\tif false && own[u] {\n\t\t\t\tcontinue'
+mut "W6 the local-side woke carry pinned" TestConvergeSettleLaterEditPublishes converge.go \
+  $'\t\t\tlocalMoved = false\n\t\t\tc.woke++\n' $'\t\t\tlocalMoved = false\n\t\t\tc.woke++\n\t\t\tif p.carry[u] && !p.remote[u] {\n\t\t\t\tpin[u] = true\n\t\t\t}\n'
+mut "R5 the flag does not arm #sys" TestConvergeGuardArmedOnlyWhenOn restore_receipt.go \
+  '(incrementalSeal() && (sc == "#sys" ||' '(incrementalSeal() && (sc == "#sys-" ||'
+mut "R6 the flag does not arm #media" TestConvergeGuardMediaUnderConverge restore_receipt.go \
+  '(sc == "#media" && mediaEssentialCarryOn(profile))' '(sc == "#media-" && mediaEssentialCarryOn(profile))'
+mut "R7 the #media allowed arm keeps NOWHERE_SEQ_GUARD alone" TestConvergeGuardMediaUnderConverge main.go \
+  'if seqGuardArmed(profile) && mediaCarryRan {' 'if seqGuardEnabled() && mediaCarryRan {'
+mut "R8 measure arms #sys" TestConvergeGuardArmedOnlyWhenOn restore_receipt.go \
+  'return seqGuardEnabled() || (convergeMode() == cvOn &&' \
+  'return seqGuardEnabled() || (convergeMode() == cvMeasure && sc == "#sys") || (convergeMode() == cvOn &&'
+mut "X1 the seal writes no pown" TestTwoWriters_ConvergeKeepsEachPhonesOwnUnits main.go \
+  'PkgOwn: convergePkgOwn(cvPlan, pkgSum)}' 'PkgOwn: nil}'
+mut "X2 the round leaves another phone's own units in Remote" TestTwoWriters_ConvergeKeepsEachPhonesOwnUnits converge.go \
+  'delete(remote, u) // NWP-20261230-21' '_ = u // NWP-20261230-21'
+mut "X3 another phone's own units counted as discards" TestTwoWriters_ConvergeKeepsEachPhonesOwnUnits converge.go \
+  'c.other++ // NWP-20261230-21' 'c.discard++ // NWP-20261230-21'
+mut "X4 the label check dropped" TestConvergeOtherOwnFallbacks converge.go \
+  $'\t\tif l == me {\n\t\t\tcontinue // one label on both phones' $'\t\tif l == me && false {\n\t\t\tcontinue // one label on both phones'
+mut "X5 pown written under measure" TestConvergeMeasure converge.go \
+  'p == nil || p.mode != cvOn || p.scope == "#apps" || p.own == nil' 'p == nil || p.scope == "#apps" || p.own == nil'
+mut "X6 a carried unit of another phone loses its pown entry" TestTwoWriters_ConvergeKeepsEachPhonesOwnUnits converge.go \
+  'case carried && p.othc[u]:' 'case false && carried && p.othc[u]:'
+mut "X7 a unit unknown in the base is not another phone's own" TestConvergeOtherOwnPartialBase converge.go \
+  $'\t\tdelete(p.remote, u)\n\t\tdelete(p.unk, u)\n' $'\t\tdelete(p.remote, u)\n\t}\n\tfor u := range p.unk {\n\t\tdelete(p.other, u)\n'
+mut "X8 the retry takes the ordinary verdict on another phone's own unit" TestConvergeOtherOwnRetryReturnToBase converge_retry.go \
+  $'\tif len(oth) > 0 {\n\t\t\tside = make' $'\tif false {\n\t\t\tside = make'
+mut "X9 a retry keeps another phone's ownership only on a flipped unit" TestConvergeOtherOwnRetrySameDigestOwnership converge_retry.go \
+  'if _, has := pub[u]; has || rt.flip[u] {' 'if _, has := pub[u]; (has && false) || rt.flip[u] {'
 mj_drain; fails=$((fails + MJ_FAILS))
 [ "$fails" -eq 0 ] && echo "== all mutations convicted" || { echo "== $fails mutation(s) not convicted"; exit 1; }

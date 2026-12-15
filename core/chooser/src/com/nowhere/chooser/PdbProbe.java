@@ -49,7 +49,18 @@ import java.util.Locale;
  * initialise), reject (the vector fails), forged (the flipped copy verifies), err (anything else). Never a provider
  * name, a message or a byte.
  *
- * Pure: java.* only, so tests/pdb-probe/PdbProbeCases.java compiles it alone under javac.
+ * THE OWNER KDF CHECK (NWP-20261230-09, docs/owner-claim-spec.md section 8 check L4: PBKDF2-HMAC-SHA256 at the
+ * candidate iteration count must take at most 1.5 s on lynx and stallion before arming freezes KDF_ITERS into every
+ * record forever). kdfCheck runs OwnerSlot.tagU (docs/owner-identity-spec.md section 2.2) over fixed PUBLIC inputs at
+ * KDF_ITERS_CANDIDATE and compares the tag with KDF_EXPECTED, a known answer pinned from a python3 computation of
+ * the spec. Like the Ed25519 check it reads no block and writes nothing, so it runs on every build, user builds
+ * included. Every gate issue report carries its fixed code and its time (ChooserActivity.gateReportJson, owner_kdf and
+ * owner_kdf_ms), computed once per process. The codes: ok (the tag equals the known answer), mismatch (it does not),
+ * noalg (no HmacSHA256), err (anything else). Never a byte and never a secret: the code, salt and DPUB are public
+ * constants, not any unit's reset code or slot.
+ *
+ * Pure: java.* and javax.crypto only, so tests/pdb-probe/PdbProbeCases.java compiles it under javac with only
+ * OwnerSlot.java and PdbContainer.java beside it.
  */
 final class PdbProbe {
 
@@ -171,6 +182,45 @@ final class PdbProbe {
 
     static String ed25519Line(String code, String ms) {
         return String.format(Locale.ROOT, "pdb: ed25519=%s ms=%s", code, ms);
+    }
+
+    /** The iteration count L4 measures: docs/owner-claim-spec.md section 3.1, "Target 600 000 iterations". */
+    static final int KDF_ITERS_CANDIDATE = 600000;
+
+    /** Fixed public inputs. They are no unit's reset code, salt or key. */
+    static final byte[] KDF_CODE = "0123456789ABCDEF".getBytes(StandardCharsets.US_ASCII);
+    static final byte[] KDF_SALT = hex("000102030405060708090a0b0c0d0e0f");
+    static final byte[] KDF_DPUB = hex("101112131415161718191a1b1c1d1e1f");
+
+    /** TAG_U of KDF_CODE, KDF_SALT and KDF_DPUB at 600,000 iterations, computed with python3 hashlib.pbkdf2_hmac and
+     *  hmac from docs/owner-identity-spec.md section 2.2, never from this Java. */
+    static final byte[] KDF_EXPECTED = hex("aeca2305d6fb0dbdf572183b28ae9ae4081e7f9ab7c2d290e275ff4705fab648");
+
+    /** ok when OwnerSlot.tagU over the fixed inputs at iters equals expected, mismatch when it does not, noalg when the
+     *  platform has no HmacSHA256, err for anything else. */
+    static String kdfCheck(int iters, byte[] expected) {
+        try {
+            byte[] tag = OwnerSlot.tagU(KDF_CODE.clone(), KDF_SALT.clone(), iters, KDF_DPUB.clone());
+            return Arrays.equals(tag, expected) ? "ok" : "mismatch";
+        } catch (IllegalStateException e) {
+            return "noalg";
+        } catch (Throwable e) {
+            return "err";
+        }
+    }
+
+    private static String[] kdf;
+
+    /** {code, ms}: kdfCheck(KDF_ITERS_CANDIDATE, KDF_EXPECTED) computed once per process; ms is its time in whole
+     *  milliseconds. Callers run it off the UI thread. */
+    static synchronized String[] kdfOnce() {
+        if (kdf == null) {
+            long t0 = System.nanoTime();
+            String code = kdfCheck(KDF_ITERS_CANDIDATE, KDF_EXPECTED);
+            long ms = Math.max(0L, (System.nanoTime() - t0) / 1_000_000L);
+            kdf = new String[] {code, Long.toString(ms)};
+        }
+        return kdf.clone();
     }
 
     private static byte[] hex(String h) {

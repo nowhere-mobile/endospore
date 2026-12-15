@@ -23,6 +23,11 @@ public final class DiscardReceiverCases {
         return DaemonSocket.requests.get(DaemonSocket.requests.size() - 1);
     }
 
+    /** The card's time for a minute, in this session's zone (the receiver's own format). */
+    private static String when(long minute) {
+        return DiscardNoticeCopy.when(minute, java.util.TimeZone.getDefault());
+    }
+
     public static void main(String[] a) throws Exception {
         Context c = new Context();
         c.noBackup = new File(a[0]);
@@ -36,8 +41,9 @@ public final class DiscardReceiverCases {
         check(c.nm.posted.size() == 1, "one discard: one notification");
         android.app.Notification n = c.nm.posted.get(0);
         check(DiscardNoticeCopy.TITLE.equals(n.title) && DiscardNowReceiver.CHANNEL.equals(n.channel)
-                && n.text.equals("Chat was also changed on lynx, so the changes made on this device were discarded. The copy from lynx is kept."),
-                "its title, channel and words name the installed app's label and the winner");
+                && n.text.equals("Chat was changed on two devices at once. The copy from lynx was kept and the changes made on this"
+                        + " device were discarded (" + when(29000000) + ")."),
+                "its title, channel and words name the installed app's label, the winner and the minute (" + n.text + ")");
         check(n.onlyAlertOnce && n.intent != null && "com.nowhere.chooser.ProfileActivity".equals(n.intent.intent.className)
                 && (n.intent.flags & android.app.PendingIntent.FLAG_IMMUTABLE) != 0, "a tap opens the Profile app; immutable; alerts once");
         check(DiscardNoticeCopy.CHANNEL_NAME.equals(c.nm.channels.get(0).name), "its own channel, named by the copy");
@@ -51,8 +57,9 @@ public final class DiscardReceiverCases {
         DaemonSocket.session.add("org.example.third\thusky\t\t29000002");
         DiscardNowReceiver.readAndPost(c);
         check(c.nm.posted.size() == 2, "two new discards in one read: ONE notification");
-        check(c.nm.posted.get(1).text.startsWith("2 apps were also changed on your other devices,"),
-                "it counts the two new apps only and names several winners as \"your other devices\" (" + c.nm.posted.get(1).text + ")");
+        check(c.nm.posted.get(1).text.equals("An app was changed on two devices at once. The copy from lynx was kept and the"
+                        + " changes made on this device were discarded (" + when(29000000) + ")."),
+                "its collapsed text is exactly the first new entry's line, with its own winner (" + c.nm.posted.get(1).text + ")");
         check(!c.nm.tags.get(0).equals(c.nm.tags.get(1)), "a later read's notification does not replace the earlier one");
         check(!c.nm.tags.get(1).contains("org.example"), "the tag names no app");
 
@@ -70,7 +77,8 @@ public final class DiscardReceiverCases {
         check(c.nm.posted.size() == 2, "a refused post posts nothing");
         DiscardNowReceiver.readAndPost(c);
         check("GET-DISCARD-NOW\n29000001\n".equals(last()) && c.nm.posted.size() == 3
-                && c.nm.posted.get(2).text.startsWith("An app was also changed on your other device,"),
+                && c.nm.posted.get(2).text.equals("An app was changed on two devices at once. The copy from your other device was"
+                        + " kept and the changes made on this device were discarded (" + when(29000005) + ")."),
                 "a refused post stored nothing: the next read tells it (no label: \"An app\")");
 
         // ERR and a cut reply change nothing.

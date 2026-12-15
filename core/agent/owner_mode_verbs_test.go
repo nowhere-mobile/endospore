@@ -14,7 +14,7 @@ import (
 // so the accept-time pin alone cannot tell the two apart; ownerCallerOK can, and the owner-key verbs already use it.
 
 var ownerModeVerbs = []string{"GET-TELPUB", "SET-BINDING", "GET-BINDINGS", "DELETE-BINDING", "GET-NOTICE-NUMBER", "SET-NOTICE-NUMBER",
-	"REPAIR-BINDINGS", "SET-SIM-MINE", "SET-SIM-RELAY"}
+	"REPAIR-BINDINGS", "SET-SIM-MINE", "SET-SIM-RELAY", "GET-RELAY-OWNER", "SET-RELAY-OWNER"}
 
 // ownerModeRequest is one well-formed request per owner-mode verb.
 func ownerModeRequest(verb, pub string) string {
@@ -31,6 +31,8 @@ func ownerModeRequest(verb, pub string) string {
 		return "SET-SIM-MINE\n" + iccidY + "\n1\n"
 	case "SET-SIM-RELAY":
 		return "SET-SIM-RELAY\n" + iccidX + "\n0\n"
+	case "SET-RELAY-OWNER":
+		return "SET-RELAY-OWNER\n1\n"
 	}
 	return verb + "\n"
 }
@@ -41,6 +43,17 @@ func useTempNoticeNumber(t *testing.T) string {
 	noticeNumberPath = filepath.Join(t.TempDir(), "notice-number")
 	t.Cleanup(func() { noticeNumberPath = old })
 	return noticeNumberPath
+}
+
+// useTempRelayOwner points the call-relay owner switch (relay_flag.go) at a temp file and lets the ring allow it, so a
+// refused SET-RELAY-OWNER that slipped through would write that file.
+func useTempRelayOwner(t *testing.T) string {
+	t.Helper()
+	old := relayOwnerPath
+	relayOwnerPath = filepath.Join(t.TempDir(), "relay-owner")
+	t.Cleanup(func() { relayOwnerPath = old })
+	t.Setenv("NOWHERE_CALL_RELAY_OWNER", "1")
+	return relayOwnerPath
 }
 
 // replyWithin runs a request in the background and fails the test if no reply comes within d.
@@ -55,15 +68,16 @@ func replyWithin(t *testing.T, d time.Duration, req, what string) string {
 	return ""
 }
 
-// TestOwnerModeCmdIsTheNineVerbs: exactly the nine owner-mode verbs, and none of the verbs around them.
-func TestOwnerModeCmdIsTheNineVerbs(t *testing.T) {
+// TestOwnerModeCmdIsTheOwnerModeVerbs: exactly the owner-mode verbs of ownerModeVerbs, and none of the verbs around them.
+func TestOwnerModeCmdIsTheOwnerModeVerbs(t *testing.T) {
 	for _, v := range ownerModeVerbs {
 		if !ownerModeCmd(v) {
 			t.Errorf("%s is an owner-mode verb", v)
 		}
 	}
 	for _, v := range []string{"OWNER-KEY-NEW", "OWNER-KEY-ENSURE", "SEAL-TEL", "SEAL-MMS", "GET-TELINGEST", "TEL-OWNER",
-		"TEL-OWNED-ICCIDS", "TEL-OWNED-LABELS", "STATUS", "LOGIN", "DELETE", "", "get-bindings", "GET-BINDINGS ", "SET-SIM-RELAY "} {
+		"TEL-OWNED-ICCIDS", "TEL-OWNED-LABELS", "STATUS", "LOGIN", "DELETE", "", "get-bindings", "GET-BINDINGS ", "SET-SIM-RELAY ",
+		"RELAY-STATUS", "RELAY-PAIR", "GET-RELAY-OWNER ", "set-relay-owner"} {
 		if ownerModeCmd(v) {
 			t.Errorf("%q is not an owner-mode verb", v)
 		}
@@ -75,6 +89,7 @@ func TestOwnerModeCmdIsTheNineVerbs(t *testing.T) {
 func TestOwnerModeVerbsRefuseAnyoneButTheGate(t *testing.T) {
 	unassignFixture(t) // bindings for X and Y, sealed records and mailboxes for both
 	notice := useTempNoticeNumber(t)
+	relayOwner := useTempRelayOwner(t)
 	v, _ := vaultWithTelKey(t)
 	bindingsBefore, err := os.ReadFile(bindingsPath)
 	if err != nil {
@@ -109,6 +124,9 @@ func TestOwnerModeVerbsRefuseAnyoneButTheGate(t *testing.T) {
 	if _, err := os.Stat(notice); !os.IsNotExist(err) {
 		t.Error("a refused caller wrote the notice-number setting")
 	}
+	if _, err := os.Stat(relayOwner); !os.IsNotExist(err) {
+		t.Error("a refused caller wrote the relay-owner setting")
+	}
 }
 
 // TestOwnerModeRefusalReadsNothingAndSkipsSessionMu: the refusal comes before the request is read and before
@@ -117,6 +135,7 @@ func TestOwnerModeVerbsRefuseAnyoneButTheGate(t *testing.T) {
 func TestOwnerModeRefusalReadsNothingAndSkipsSessionMu(t *testing.T) {
 	telFixture(t)
 	useTempNoticeNumber(t)
+	relayOwner := useTempRelayOwner(t)
 	asCaller(t, 1010123, 10123)
 	sessionMu.Lock()
 	defer sessionMu.Unlock()
@@ -125,15 +144,19 @@ func TestOwnerModeRefusalReadsNothingAndSkipsSessionMu(t *testing.T) {
 			t.Errorf("%s answered %q with no body while sessionMu was held, want DENIED", verb, got)
 		}
 	}
+	if _, err := os.Stat(relayOwner); !os.IsNotExist(err) {
+		t.Error("a refused caller wrote the relay-owner setting")
+	}
 }
 
-// TestOwnerModeVerbsServeTheGate is the control: all nine verbs still work for the user-0 gate. GET-TELPUB's full
+// TestOwnerModeVerbsServeTheGate is the control: every owner-mode verb still works for the user-0 gate. GET-TELPUB's full
 // answer needs a profile store, so it is asked with a name and passphrase and no store configured, which only its own
 // handler answers NOSTORE: the legacy login it would otherwise fall through to answers BLANK, and a refused caller
 // gets DENIED.
 func TestOwnerModeVerbsServeTheGate(t *testing.T) {
 	unassignFixture(t)
 	notice := useTempNoticeNumber(t)
+	relayOwner := useTempRelayOwner(t)
 	v, _ := vaultWithTelKey(t)
 	asGate(t)
 	t.Setenv("GATEWAY_URL", "")
@@ -171,6 +194,15 @@ func TestOwnerModeVerbsServeTheGate(t *testing.T) {
 	if got := driveLogin(t, t.TempDir(), "SET-SIM-RELAY\n89449999999999999999\n0\n"); got != "NOTFOUND" {
 		t.Fatalf("SET-SIM-RELAY for the gate answered %q, want NOTFOUND for an unbound ICCID", got)
 	}
+	if got := driveLogin(t, t.TempDir(), ownerModeRequest("SET-RELAY-OWNER", "")); got != "OK" {
+		t.Fatalf("SET-RELAY-OWNER for the gate answered %q", got)
+	}
+	if _, err := os.Stat(relayOwner); err != nil {
+		t.Fatal("SET-RELAY-OWNER for the gate wrote nothing")
+	}
+	if got := driveLogin(t, t.TempDir(), "GET-RELAY-OWNER\n"); got != "1" {
+		t.Fatalf("GET-RELAY-OWNER for the gate answered %q, want 1", got)
+	}
 }
 
 // TestOwnerModeRefusalSourcePins: handleLogin refuses a non-gate caller of an owner-mode verb before it takes
@@ -195,7 +227,8 @@ func TestOwnerModeRefusalSourcePins(t *testing.T) {
 	}
 	for _, later := range []string{"sessionMu.TryLock()", "sessionMu.Lock()", `name == "GET-TELPUB"`, `name == "SET-BINDING"`,
 		`name == "GET-BINDINGS"`, `name == "DELETE-BINDING" {`, `name == "GET-NOTICE-NUMBER"`, `name == "SET-NOTICE-NUMBER"`,
-		`name == "REPAIR-BINDINGS" {`, `name == "SET-SIM-MINE" {`, `name == "SET-SIM-RELAY" {`} {
+		`name == "REPAIR-BINDINGS" {`, `name == "SET-SIM-MINE" {`, `name == "SET-SIM-RELAY" {`, `name == "GET-RELAY-OWNER" {`,
+		`name == "SET-RELAY-OWNER" {`} {
 		if i := idx(later); i < 0 || i < guard {
 			t.Errorf("handleLogin reaches %s (line %d of its body) before the owner-mode refusal (line %d)", later, i, guard)
 		}

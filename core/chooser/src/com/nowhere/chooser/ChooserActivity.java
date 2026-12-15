@@ -6298,6 +6298,7 @@ public class ChooserActivity extends Activity {
                 applyRoamedDozeApps(uid); // NWP-20261002-02: re-apply this profile's own battery-Unrestricted apps
                 ensureRoamedHomeRole(uid); // #131: pin launcher3 as the HOME role holder BEFORE switch-in so the
                                            // roamed user lands on it, not the "Use Launcher as Home" resolver
+                handSmsRoleOffChooser(uid); // NWP-20261230-07: the SMS role leaves the chooser before the starts
                 if (isCreate && playAtCreate != null) sendPlayAtCreate(uid, playAtCreate); // NWP-20261124-09: before switch-in
                 runOnUiThread(() -> progressBar.setProgress(100)); // D7: NOW the login work is actually done
                 runOnUiThread(() -> { result.setText(FinishingProgress.status(100)); if (installLine != null) installLine.setVisibility(View.GONE); }); // NWP-20261208-25
@@ -7531,6 +7532,9 @@ public class ChooserActivity extends Activity {
         card.setOrientation(LinearLayout.VERTICAL);
         card.setBackground(osCard(dp(18), p.fieldBg, p.cardLn));
         card.setPadding(dp(1), dp(1), dp(1), dp(1));
+        // NWP-20261230-12: the relay row and the divider before it; both start GONE and only a GET-RELAY-OWNER read
+        // that answers "0" or "1" shows them (below), so a prod image, an older daemon or a failed read draws today's page.
+        final View[] relay = new View[2];
         boolean first = true;
         for (String key : OwnerGroups.rows(id)) {
             final View row;
@@ -7599,15 +7603,33 @@ public class ChooserActivity extends Activity {
                     row = osRow(p, key, "Report a device issue", "Update, setup or sign-in problems — sent anonymously to support",
                             v -> setContentView(buildReportScreen()));
                     break;
+                case "relay":
+                    // NWP-20261230-12 (docs/product-decisions.md 2026-12-13): the owner's call-relay switch, on beta
+                    // images only. Behind the device-passphrase verify all of Owner settings sits behind.
+                    row = osRow(p, key, RelayOwnerSwitch.ROW, RelayOwnerSwitch.ROW_SUB, v -> setContentView(buildRelayOwnerScreen()));
+                    row.setVisibility(View.GONE);
+                    relay[0] = row;
+                    break;
                 default:
                     continue;
             }
             if (!first) {
                 View div = new View(this); div.setBackgroundColor(p.divider);
+                if (row == relay[0]) { div.setVisibility(View.GONE); relay[1] = div; }
                 card.addView(div, new LinearLayout.LayoutParams(MATCH, dp(1)));
             }
             first = false;
             card.addView(row, new LinearLayout.LayoutParams(MATCH, WRAP));
+        }
+        if (relay[0] != null) {
+            new Thread(() -> {
+                final RelayOwnerSwitch.State st = RelayOwnerSwitch.state(daemonCmd("GET-RELAY-OWNER"));
+                runOnUiThread(() -> {
+                    if (!card.isAttachedToWindow() || !RelayOwnerSwitch.shown(st)) return; // the page is gone, or no switch here
+                    relay[0].setVisibility(View.VISIBLE);
+                    if (relay[1] != null) relay[1].setVisibility(View.VISIBLE);
+                });
+            }, "nowhere-relay-owner-row").start();
         }
         LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(MATCH, WRAP);
         clp.setMargins(dp(16), dp(28), dp(16), dp(24));
@@ -7927,6 +7949,9 @@ public class ChooserActivity extends Activity {
             String[] ed = PdbProbe.ed25519Once();
             st.put("fleet_ed25519", ed[0]);
             st.put("fleet_ed25519_ms", ed[1]); // NWP-20261227-28, docs/fleet-lock-design.md section 7 check 10: Ed25519 on the built image, a fixed code and whole ms
+            String[] kdf = PdbProbe.kdfOnce();
+            st.put("owner_kdf", kdf[0]);
+            st.put("owner_kdf_ms", kdf[1]); // NWP-20261230-09, docs/owner-claim-spec.md section 8 check L4: OwnerSlot.tagU at 600,000 iterations over public inputs, a fixed code and whole ms
             try { st.put("chooser_version", getPackageManager().getPackageInfo(getPackageName(), 0).versionName); } catch (Exception ignore) {}
             o.put("status", st);
             return o.toString();
@@ -8120,6 +8145,84 @@ public class ChooserActivity extends Activity {
         ll.addView(note, np);
 
         ll.addView(ownerBack("Back", v -> setContentView(buildOwnerMenu())), new LinearLayout.LayoutParams(MATCH, WRAP));
+        return ownerScroll(ll);
+    }
+
+    /** NWP-20261230-12 (docs/product-decisions.md 2026-12-13): the owner's call-relay switch, Owner settings › This
+     *  phone › Call relay (beta). Reached only past the device passphrase (buildOwnerGroup's relay row), so the switch
+     *  needs no inline gate of its own. The daemon keeps the setting and decides whether the ring allows it
+     *  (GET/SET-RELAY-OWNER); the chooser stores nothing. Off by default. */
+    private View buildRelayOwnerScreen() {
+        LinearLayout ll = ownerColumn(RelayOwnerSwitch.TITLE);
+        TextView intro = new TextView(this);
+        intro.setText(RelayOwnerSwitch.INTRO);
+        intro.setTextColor(MUTED);
+        intro.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        LinearLayout.LayoutParams ip = new LinearLayout.LayoutParams(MATCH, WRAP);
+        ip.topMargin = dp(24);
+        ll.addView(intro, ip);
+
+        final android.widget.Switch relaySw = GateSwitch.style(new android.widget.Switch(this), GatePalette.active());
+        relaySw.setText(RelayOwnerSwitch.SWITCH);
+        relaySw.setTextColor(MUTED);
+        relaySw.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        relaySw.setEnabled(false); // until the read answers a state
+        LinearLayout.LayoutParams sp = new LinearLayout.LayoutParams(MATCH, WRAP);
+        sp.topMargin = dp(16);
+        ll.addView(relaySw, sp);
+
+        final TextView note = new TextView(this);
+        note.setText(RelayOwnerSwitch.NOTE);
+        note.setTextColor(MUTED);
+        note.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        LinearLayout.LayoutParams np = new LinearLayout.LayoutParams(MATCH, WRAP);
+        np.topMargin = dp(6);
+        ll.addView(note, np);
+
+        // A build without the switch, a read that did not answer, or a save that did not happen says so under the switch.
+        final TextView relayMsg = new TextView(this);
+        relayMsg.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        relayMsg.setVisibility(View.GONE);
+        ll.addView(relayMsg, ll.indexOfChild(relaySw) + 1, new LinearLayout.LayoutParams(MATCH, WRAP));
+        new Thread(() -> {
+            final RelayOwnerSwitch.State st = RelayOwnerSwitch.state(daemonCmd("GET-RELAY-OWNER"));
+            runOnUiThread(() -> {
+                if (st == RelayOwnerSwitch.State.NOT_HERE) { // the ring does not allow the switch
+                    relayMsg.setTextColor(MUTED);
+                    relayMsg.setText(RelayOwnerSwitch.NOT_HERE_LINE);
+                    relayMsg.setVisibility(View.VISIBLE);
+                    return;
+                }
+                if (!RelayOwnerSwitch.shown(st)) { // no answer: show no state rather than OFF
+                    relayMsg.setVisibility(View.VISIBLE);
+                    StatusLine.error(relayMsg, RelayOwnerSwitch.READ_FAILED);
+                    return;
+                }
+                relaySw.setChecked(st == RelayOwnerSwitch.State.ON); // state first, THEN the listener, so loading doesn't write back
+                relaySw.setOnCheckedChangeListener(new android.widget.CompoundButton.OnCheckedChangeListener() {
+                    @Override
+                    public void onCheckedChanged(android.widget.CompoundButton chk, boolean c) {
+                        final android.widget.CompoundButton.OnCheckedChangeListener self = this;
+                        relaySw.setEnabled(false); // one save at a time, so a revert cannot cross a second tap
+                        new Thread(() -> {
+                            final boolean saved = ReplyCopy.settingSaved(daemonCmd(RelayOwnerSwitch.request(c)));
+                            runOnUiThread(() -> {
+                                relaySw.setEnabled(true);
+                                if (saved) { relayMsg.setVisibility(View.GONE); return; }
+                                relaySw.setOnCheckedChangeListener(null); // revert without re-firing the save
+                                relaySw.setChecked(!c);
+                                relaySw.setOnCheckedChangeListener(self);
+                                relayMsg.setVisibility(View.VISIBLE);
+                                StatusLine.error(relayMsg, "Couldn't save that change — try again.");
+                            });
+                        }, "nowhere-relay-owner-set").start();
+                    }
+                });
+                relaySw.setEnabled(true);
+            });
+        }, "nowhere-relay-owner-read").start();
+
+        ll.addView(ownerBack("Back", v -> { ownerGroup = OwnerGroups.PHONE; setContentView(buildOwnerMenu()); }), new LinearLayout.LayoutParams(MATCH, WRAP));
         return ownerScroll(ll);
     }
 
@@ -11513,14 +11616,61 @@ public class ChooserActivity extends Activity {
 
     /** NWP-20261206-30: a pull-down on the status bar at the gate (SystemUI's systemui-gate-shade-pull.sh, through
      *  GateShadePullReceiver). It opens the shade on the foreground gate only, and only on the gate's own screen, by
-     *  the same openGateShade as the handle's tap; any thread. */
-    static void onGateShadePull() {
+     *  the same openGateShade as the handle's tap; any thread.
+     *  NWP-20261215-04 (Chester, 2026-12-15: *"option 1, make it follow the finger"*): SystemUI now streams the pull
+     *  (GateShade.PULL_START, _MOVE, _END, _CANCEL with the finger's travel dy and the release velocity vy, in px and
+     *  px/s), and the shade follows it by the band drag's own rules (GateFrame): dragTranslation, then releaseOpens. So
+     *  a short brush on the status bar settles closed, as a short drag in the band does. A broadcast with no phase is
+     *  the older SystemUI (PULL_OPEN) and opens the shade at once, as before. */
+    static void onGateShadePull(final String rawPhase, final float dy, final float vy, final long pull, final int seq) {
         final ChooserActivity g = sLiveGate;
         if (g == null) return;
-        g.runOnUiThread(() -> {
-            if (GateShade.pullOpens(sLiveGate == g, g.gateView != null && g.gateView.isAttachedToWindow(),
-                    g.gateShade != null && g.gateShade.getVisibility() == View.VISIBLE)) g.openGateShade();
-        });
+        final String phase = GateShade.pullPhase(rawPhase);
+        if (phase == null) return;
+        g.runOnUiThread(() -> g.gateShadePull(phase, dy, vy, pull, seq, sLiveGate == g));
+    }
+
+    private long shadePullId = -1L;   // NWP-20261215-04: the status-bar pull in hand (its down time), -1 for none
+    private int shadePullSeq;          // the last sequence number taken for it
+    private int shadePullGen = -1;     // gateShadeGen when the pull took the shade; a settle or another drag ends it
+    private float shadePullStartTy;    // the panel's translationY when the pull took it
+
+    /** NWP-20261215-04: one status-bar pull broadcast, on the UI thread. */
+    private void gateShadePull(String phase, float dy, float vy, long pull, int seq, boolean foreground) {
+        boolean gateShown = gateView != null && gateView.isAttachedToWindow();
+        boolean shadeOpen = gateShade != null && gateShade.getVisibility() == View.VISIBLE;
+        if (GateShade.PULL_OPEN.equals(phase)) {
+            if (GateShade.pullOpens(foreground, gateShown, shadeOpen)) openGateShade();
+            return;
+        }
+        if (!GateShade.pullTakes(phase, pull, seq, shadePullId, shadePullSeq)) return;
+        shadePullId = pull;
+        shadePullSeq = seq;
+        if (GateShade.PULL_START.equals(phase)) {
+            shadePullGen = -1;
+            if (GateShade.pullOpens(foreground, gateShown, shadeOpen) && prepareGateShade()) {
+                shadePullGen = gateShadeGen;
+                shadePullStartTy = gateShadePanel.getTranslationY();
+            }
+            return;
+        }
+        boolean live = shadePullGen == gateShadeGen && gateShadePanel != null && gateShadeScrim != null;
+        if (!live) return;
+        float h = gateShadeHeight();
+        if (GateShade.PULL_MOVE.equals(phase) || GateShade.PULL_END.equals(phase)) {
+            float ty = GateShade.dragTranslation(shadePullStartTy, dy, h);
+            gateShadePanel.setTranslationY(ty);
+            gateShadeScrim.setAlpha(GateShade.SCRIM_ALPHA * GateShade.dragFraction(h + ty, h));
+        }
+        if (GateShade.PULL_END.equals(phase)) {
+            shadePullGen = -1;
+            float fling = android.view.ViewConfiguration.get(this).getScaledMinimumFlingVelocity();
+            settleGateShade(GateShade.releaseOpens(gateFormLocked,
+                    GateShade.dragFraction(h + gateShadePanel.getTranslationY(), h), vy, fling));
+        } else if (GateShade.PULL_CANCEL.equals(phase)) {
+            shadePullGen = -1;
+            settleGateShade(false);
+        }
     }
 
     /** NWP-20261224-07: the handle's tap opens the gate's shade; NWP-20261225-13: it slides down over SETTLE_MS. */
@@ -12303,6 +12453,39 @@ public class ChooserActivity extends Activity {
                 try { Thread.sleep(300); } catch (InterruptedException ie) { return; } // let the roamed pkg/role service settle, then retry
             }
         } catch (Throwable t) { android.util.Log.w("NowhereChooser", "#131 ensureRoamedHomeRole", t); }
+    }
+
+    /** NWP-20261230-07: hand the session user's SMS role from the chooser to Messaging, from the GATE, before the
+     *  create broadcast (sendPlayAtCreate), the switch and every CredentialService start into that user. A fresh
+     *  Android user gives the role to the chooser (a system app with default-SMS components in every user), and the
+     *  session's smsrole apply used to move it while CredentialService had the sign-in's starts in flight: the revoke
+     *  made ActivityManager kill that chooser process (backlog row "At every sign-in the session's chooser process is
+     *  killed ..."). Here the revoke lands on a chooser with nothing pending. Only an empty or chooser-held role moves
+     *  (SmsRoleRoam.gateHandOff); a TAKEOVER (standIn = the chooser) re-checks on every attempt and never replaces an
+     *  app. signIn=true skips the repair's 2 s re-read. The settle runs only when the chooser held the role: only then
+     *  were its SMS permissions revoked. The session's apply still chooses the final holder (Chester, 2026-10-11).
+     *  Never throws. Logs the result and the holder class. */
+    private void handSmsRoleOffChooser(int uid) {
+        try {
+            final android.os.UserHandle uh = android.os.UserHandle.of(uid);
+            java.util.List<String> holders = null;
+            try {
+                holders = getSystemService(android.app.role.RoleManager.class)
+                        .getRoleHoldersAsUser(android.app.role.RoleManager.ROLE_SMS, uh);
+            } catch (Throwable ignore) { /* unreadable: null, and gateHandOff leaves the role alone */ }
+            String r = "skip";
+            android.content.Context uc = null;
+            if (SmsRoleRoam.gateHandOff(holders, getPackageName())) {
+                uc = createContextAsUser(uh, 0);
+                r = SmsRoleRoam.ensureHolder(uc, uh, SmsRoleRoam.MESSAGING, true, getPackageName(), getMainExecutor(), getPackageName());
+            }
+            android.util.Log.i("NowhereChooser", "NWP-20261230-07 gate sms hand-off: " + r + " holder="
+                    + SignInTrace.holderClass(holders, getPackageName(), SmsRoleRoam.MESSAGING));
+            if ("held".equals(r)) {
+                grantMessagingRestrictedRead(uc); // #150: as the cede does (idempotent)
+                if (SmsRoleRoam.roleHeldBy(holders, getPackageName())) Thread.sleep(SmsRoleRoam.GATE_HANDOFF_SETTLE_MS);
+            }
+        } catch (Throwable t) { android.util.Log.w("NowhereChooser", "NWP-20261230-07 handSmsRoleOffChooser", t); }
     }
 
     /** #149: give the roamed user its SMS app, which OWNS + reads + DISPLAYS this user's own per-user provider (that

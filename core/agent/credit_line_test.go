@@ -78,15 +78,22 @@ func TestNoLiveTermStillReportsTheRealBalance(t *testing.T) {
 	}
 }
 
-// A funded, unactivated purchase prices from the LOCAL plan, because that is what the customer just bought
-// and what the headline shows. credit and plangb stay consistent through that window too.
-func TestAPendingPurchasePricesFromWhatWasJustBought(t *testing.T) {
+// A funded, unactivated purchase behind a live term prices from the LIVE plan: the plan line names it while the
+// purchase waits (NWP-20261214-09, ticket NW-0e3f356b4351), and credit must agree with that line. Before, both named the
+// waiting purchase beside the live term's days. With no live term the waiting purchase is still what is named.
+func TestAPendingPurchasePricesFromTheLivePlan(t *testing.T) {
 	w := &Wallet{PlanGB: 50, PlanPeriods: 3, AccountPlanGB: 10, PaidThrough: 20876, Tokens: make([]Token, 150)}
 	if !w.planPending() {
 		t.Fatal("setup is wrong: the purchase must be funded and unactivated")
 	}
-	if got, want := displayCredit(w, 20703), 50*6; got != want {
-		t.Fatalf("displayCredit=%d, want %d -- during the activation window the screen shows what was just "+
-			"bought, and credit must agree with it", got, want)
+	if got, want := displayCredit(w, 20703), 10*6; got != want {
+		t.Fatalf("displayCredit=%d, want %d -- while a purchase waits behind a live term, credit prices the live plan "+
+			"the plan line names", got, want)
+	}
+	if got := planSizeAt(w, 20703); got != 10 {
+		t.Fatalf("planSizeAt=%d, want the live 10 GB plan", got)
+	}
+	if got := planSizeAt(w, 20877); got != 50 {
+		t.Fatalf("planSizeAt=%d after the live term ended, want the waiting 50 GB purchase", got)
 	}
 }

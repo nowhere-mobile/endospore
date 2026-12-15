@@ -102,6 +102,25 @@
 # N0-N5 (RF-001) RUN landingCardNote, lifted as written, against the real DaemonSocket.java over a stub LocalSocket: a
 # connect that never returns, and a slow connect then a slow reply, each hold the caller at most NOTE_CAP_MS (2 s).
 # L8 (the send on the caller's thread, the old shape: 8 s) and L9 (within with no cap) convict them.
+# NWP-20261230-26 (docs/product-decisions.md 2026-12-12 "show an estimated time left for the Auto sweep, sign-out and
+# sign-in, from the profile's own past timings"; backlog "Show an estimated time left for the Auto sweep, sign-out and
+# sign-in, from this profile's own past timings", the sweep slice): SweepEstimate (pure Java) is compiled with
+# tests/landing-line/SweepEstimateCases.java and RUN: E1 history() parses `sweep <device> <ms>` lines for one device,
+# newest last, and skips another device's and every malformed line; E2 record() keeps 20 per device and 60 lines in
+# all, oldest dropped; E3 range() is apps left x the nearest-rank 25th and 75th percentile, high at least low x 5 / 4,
+# null for no samples or no app left; E4 line() at 59 s, 60 s, equal bounds, 1, 119 and 120 minutes and in hours;
+# E5 overrun() at high (no) and high + 1 (yes); E6 the published record is read only for its own sweep. (P28) pins the
+# service and the card: the history is new File(getFilesDir(), "nowhere-timings") in sweepAuto (not
+# getNoBackupFilesDir, not nowhere-prefs, and no other source names it, so no gate screen reads it), read once before
+# the Resume arm; the per-app ms is one appMs that SweepOutcome.request takes; `if (ok)` records it after the request's
+# round trip and before LandingLine.Sweep.outcome, then the estimate is published for the apps left, and the RETRY arm
+# does neither; the estimate is published in the adopted-card branch (after card = waitCard, before Sweep.go
+# and tellCard, so test-landing-waiting-java.sh M10 still finds go(waitCard) then tellCard) and in the begin
+# branch (after Sweep.begin, before startActivity); the file is rewritten through a temp file and a rename, no log line
+# names an app or a time, and the sweep's end logs the sample count only. The card adds one estimate line in each
+# size, under the title or the headline, INVISIBLE and never GONE, hidden while waiting, paused, pausing, stopping or
+# ended; sync() paints it after render(), the close check and the media row, and the card holds one postDelayed
+# for the overrun. E1-E15 convict them.
 # The merger's full javac / `m NowhereChooser` covers UnarchiveService, LandingNoticeActivity and ProfileActivity.
 #
 # What this does NOT prove: the card on a handset in both looks (sign-ins with 2 and with 12 Auto apps pending: the
@@ -112,7 +131,9 @@
 # pending where Got it is tapped mid-sweep and the progress notification keeps counting, and (NWP-20261218-16) a lynx
 # sign-in where Stop is tapped mid-sweep: the card says "Stopping after <app>…", then "Stopped. ..." and closes, and
 # (NWP-20261223-14) a long install paused from the card, then the card reopened from the notification, both buttons
-# inert with "Pausing after <app>…", and a paused card stopped with its Stop.
+# inert with "Pausing after <app>…", and a paused card stopped with its Stop, and (NWP-20261230-26) a user-build
+# sign-in with 5 or more Auto apps that shows the range on the card after the first app and "Taking longer than usual"
+# on an overrun.
 #
 #   bash test-landing-line-java.sh              # the cases and the pins
 #   bash test-landing-line-java.sh --mutate     # ... plus mutants that must each CONVICT the suite
@@ -141,7 +162,10 @@ export TMPDIR="$W"
 
 LL="$SRC/LandingLine.java"; US="$SRC/UnarchiveService.java"; LA="$SRC/LandingNoticeActivity.java"; AD="$SRC/AppDeps.java"
 PA="$SRC/ProfileActivity.java"; MF="$HERE/AndroidManifest.xml"; CASES="$HERE/tests/landing-line/LandingLineCases.java"
-for f in "$CASES" "$US" "$MF" "$PA" "$AD"; do
+# NWP-20261230-26: SweepEstimate.java and its cases. SEF is the copy cases() compiles; a mutant sets its own.
+SE="$SRC/SweepEstimate.java"; SECASES="$HERE/tests/landing-line/SweepEstimateCases.java"; SEF="$SE"
+export LL_SRCDIR="$SRC"
+for f in "$CASES" "$SECASES" "$US" "$MF" "$PA" "$AD"; do
   if [ ! -f "$f" ]; then echo "test-landing-line-java: FAIL -- $f is missing"; exit 2; fi
 done
 
@@ -486,7 +510,12 @@ cases() { # cases <LandingLine.java> [quiet]: 0 pass, 1 a case failed, 2 did not
     [ -z "$quiet" ] && echo "FAIL $ll is missing"
     rm -rf "$cls"; return 1
   fi
-  if ! out=$("$JAVAC" -J-Djava.io.tmpdir="$W" -encoding UTF-8 -d "$cls" "$ll" "$AD" "$CASES" "$STOPCASES" 2>&1); then
+  if [ ! -f "$SEF" ]; then
+    [ -z "$quiet" ] && echo "FAIL $SEF is missing"
+    rm -rf "$cls"; return 1
+  fi
+  if ! out=$("$JAVAC" -J-Djava.io.tmpdir="$W" -encoding UTF-8 -d "$cls" "$ll" "$AD" "$CASES" "$STOPCASES" "$SEF" \
+      "$SECASES" 2>&1); then
     [ -z "$quiet" ] && printf '%s\n' "$out"
     rm -rf "$cls"; return 2
   fi
@@ -496,6 +525,10 @@ cases() { # cases <LandingLine.java> [quiet]: 0 pass, 1 a case failed, 2 did not
   # NWP-20261218-16: the stopping cases; a failure here fails the run as a LandingLineCases failure does.
   out=$("$JAVA" -Djava.io.tmpdir="$W" -Dfile.encoding=UTF-8 -Dstdout.encoding=UTF-8 -cp "$cls" \
     com.nowhere.chooser.LandingStoppingCases 2>&1) || rc=1
+  [ -z "$quiet" ] && printf '%s\n' "$out"
+  # NWP-20261230-26: the estimate cases.
+  out=$("$JAVA" -Djava.io.tmpdir="$W" -Dfile.encoding=UTF-8 -Dstdout.encoding=UTF-8 -cp "$cls" \
+    com.nowhere.chooser.SweepEstimateCases 2>&1) || rc=1
   [ -z "$quiet" ] && printf '%s\n' "$out"
   rm -rf "$cls"
   [ "$rc" -eq 0 ] && return 0
@@ -1310,10 +1343,111 @@ else:
         if not (0 <= sw < cf < dn) or 'new Thread(' not in eb[cf:dn]:
             bad.append('(P27) the first start does not set createdFor = sweep, then send "drawn" on a new Thread')
 
+# P28 (NWP-20261230-26) the Auto sweep's estimate: the history file, the ok-only record, the publications and the card.
+fl28 = 'new File(getFilesDir(), "nowhere-timings")'
+if src.count('"nowhere-timings"') != 1 or sweep.count(fl28) != 1:
+    bad.append('(P28) the history is not %s, once, in sweepAuto (never getNoBackupFilesDir or nowhere-prefs)' % fl28)
+sd28 = os.environ.get('LL_SRCDIR', '')
+for fn in (sorted(os.listdir(sd28)) if os.path.isdir(sd28) else []):
+    if not fn.endswith('.java') or fn == 'UnarchiveService.java':
+        continue
+    o28 = strip(io.open(os.path.join(sd28, fn), encoding='utf-8').read())
+    if 'nowhere-timings' in o28:
+        bad.append('(P28) %s names nowhere-timings: only the sweep reads the history' % fn)
+    if fn not in ('LandingNoticeActivity.java', 'SweepEstimate.java') and 'SweepEstimate.' in o28:
+        bad.append('(P28) %s reads SweepEstimate: only the sweep and its card do' % fn)
+rd28 = 'String timings = readSweepTimings(timingFile);'
+if src.count('readSweepTimings(') != 2 or sweep.count(rd28) != 1 \
+        or not (0 <= sweep.find(rd28) < sweep.find('long resumed = SweepHold.takeResumed();')):
+    bad.append('(P28) sweepAuto does not read the history once (%s) before the Resume arm' % rd28)
+am28 = 'long appMs = android.os.SystemClock.elapsedRealtime() - appT0;'
+rq28 = 'String req = SweepOutcome.request(i + 1, work.size(), end, appMs);'
+rt28 = 'if (req != null) DaemonSocket.roundTrip(req, 5000);'
+rec28 = 'if (ok) timings = recordSweepTiming(timingFile, timings, timingDevice, appMs);'
+pub28 = 'publishEstimate(card, SweepEstimate.history(timings, timingDevice), work.size() - i - 1);'
+oc28 = 'LandingLine.Sweep.outcome(card, pkg, ok);'
+if src.count('recordSweepTiming(') != 2 or loop.count(rec28) != 1 or loop.count(pub28) != 1:
+    bad.append('(P28) the work loop does not record once (%s) and publish once (%s)' % (rec28, pub28))
+else:
+    a, q, r, k, p, o = (loop.find(x) for x in (am28, rq28, rt28, rec28, pub28, oc28))
+    if not (0 <= a < q < r < k < p < o):
+        bad.append('(P28) the loop does not measure appMs, send it in SweepOutcome.request, round-trip it, record the ok '
+                   'app, publish, then LandingLine.Sweep.outcome, in that order')
+rr0, rr1 = block(loop, one(loop, 'if (step == SweepBusy.Step.RETRY) {', 'the work loop'))
+if 'recordSweepTiming(' in loop[rr0:rr1] or 'publishEstimate(' in loop[rr0:rr1] or 'SweepEstimate.' in loop[rr0:rr1]:
+    bad.append('(P28) the RETRY arm records a timing or publishes an estimate')
+pubh28 = 'publishEstimate(card, SweepEstimate.history(timings, timingDevice), work.size());'
+sh28 = sweep.find('if (LandingLine.show(landing, work.size(), shownFor, serial)) {')
+if sh28 < 0:
+    bad.append('(P28) no LandingLine.show block in sweepAuto')
+else:
+    h0, h1 = block(sweep, sh28)
+    sb = sweep[h0:h1]
+    cw = sb.find('card = waitCard;')
+    go = sb.find('LandingLine.Sweep.go(waitCard);')
+    tc = sb.find('tellCard();', max(go, 0))
+    el = sb.find('else {', max(go, 0))
+    pa_ = sb.find(pubh28, max(cw, 0))
+    if not (0 <= cw < pa_ < go < tc < el):
+        bad.append('(P28) the adopted-card branch does not publish the estimate after card = waitCard and before Sweep.go')
+    bg = sb.find('card = LandingLine.Sweep.begin(cardRows);')
+    pb = sb.find(pubh28, max(bg, 0))
+    st_ = sb.find('startActivity(', max(bg, 0))
+    if not (0 <= el < bg < pb < st_):
+        bad.append('(P28) the begin branch does not publish the estimate after Sweep.begin and before startActivity')
+for sig, wants in (('private static String recordSweepTiming(File f, String text, String device, long ms) {',
+                    ('SweepEstimate.record(text, device, ms)', '".tmp"', 'java.nio.file.Files.move(', 'ATOMIC_MOVE',
+                     'tmp.delete();', 'return next;')),
+                   ('private static void publishEstimate(long card, java.util.List<Long> samples, int appsLeft) {',
+                    ('if (card == 0L) return;', 'SweepEstimate.publish(card, SweepEstimate.range(samples, appsLeft), '
+                     'android.os.SystemClock.elapsedRealtime());'))):
+    name28 = sig.split('(')[0].split()[-1]
+    if src.count(sig) != 1:
+        bad.append('(P28) no one %s' % name28)
+        continue
+    f0, f1 = block(src, src.index(sig))
+    fb = src[f0:f1]
+    for w in wants:
+        if w not in fb:
+            bad.append('(P28) %s does not hold %s' % (name28, w))
+    for lg in re.findall(r'Log\.\w\([^;]*;', fb):
+        if not re.fullmatch(r'Log\.\w\("NowhereChooser", "[^"]*"\);', lg):
+            bad.append('(P28) %s logs more than a fixed line: %s' % (name28, lg))
+end28 = 'android.util.Log.i("NowhereChooser", "#130 sweep: " + SweepEstimate.history(timings, timingDevice).size()'
+if sweep.count(end28) != 1 or sweep.count('timing sample') != 1:
+    bad.append('(P28) the sweep does not log its sample count once, and only that')
+if os.path.isfile(la_path):
+    la28 = strip(io.open(la_path, encoding='utf-8').read())
+    if re.search(r'estimate\.setVisibility\(View\.GONE\)', la28) or la28.count('estimate.setVisibility(View.INVISIBLE);') != 2:
+        bad.append('(P28) the estimate line is not INVISIBLE (never GONE) at its slot and when hidden')
+    sm = la28.find('if (!LandingLine.big(n)) {')
+    if la28.count('addEstimate(card);') != 2 or sm < 0 \
+            or not re.match(r'\s*addEstimate\(card\);', la28[sm + len('if (!LandingLine.big(n)) {'):]) \
+            or not re.search(r'card\.addView\(headline\);\s*addEstimate\(card\);', la28):
+        bad.append('(P28) the card does not add one estimate line under the title (to 4) and one under the headline (from 5)')
+    if la28.count('private void paintEstimate() {') != 1:
+        bad.append('(P28) the card has no one paintEstimate()')
+    else:
+        e0, e1 = block(la28, la28.index('private void paintEstimate() {'))
+        eb = la28[e0:e1]
+        for w in ('SweepEstimate.current(sweep)', 'SweepEstimate.line(e.low, e.high)', 'SweepEstimate.OVERRUN',
+                  'SweepEstimate.overrun(e.estAt, e.high, now)', '!LandingLine.Sweep.done(sweep)',
+                  '!LandingLine.Sweep.waiting(sweep)', '!LandingLine.Sweep.paused(sweep)',
+                  'LandingLine.Sweep.stoppingLine(sweep) == null', 'LandingLine.Sweep.pausingLine(sweep) == null',
+                  'handler.removeCallbacks(overrunCheck);', 'if (e != shownEst) {'):
+            if w not in eb:
+                bad.append('(P28) paintEstimate does not hold %s' % w)
+    if la28.count('handler.postDelayed(overrunCheck, ') != 1 or len(re.findall(r'postDelayed\(', la28)) != 2 \
+            or re.search(r'\b(postAtTime|scheduleAtFixedRate|Timer|CountDownTimer)\b', la28):
+        bad.append("(P28) the card does not hold exactly one postDelayed for the overrun beside closeSoon's")
+    sy0, sy1 = block(la28, one(la28, 'private void sync() {', 'LandingNoticeActivity.java'))
+    if not re.search(r'render\(\);\s*if \(LandingLine\.Sweep\.done\(sweep\)\) closeSoon\(\);\s*showMedia\(\);\s*paintEstimate\(\);', la28[sy0:sy1]):
+        bad.append('(P28) sync() does not paint the estimate after render(), the close check and the media row')
+
 for b in bad: print('PIN FAILED: ' + b)
-if not bad: print('ok P1-P27 the LANDING flag, the sweepAuto block, the stamp, the manifest entry, the per-app broadcast, '
+if not bad: print('ok P1-P28 the LANDING flag, the sweepAuto block, the stamp, the manifest entry, the per-app broadcast, '
                   'the card, the Your apps hook, the Play services row, the kept row names, the outside tap, the installing state, the Got it at every size and a title that does not greet, a more row with no focus band, '
-                  'the stopping line, the pausing line with Stop on a paused card, and the landing-card notes')
+                  'the stopping line, the pausing line with Stop on a paused card, the landing-card notes, and the sweep estimate')
 sys.exit(1 if bad else 0)
 PY
 }
@@ -1342,17 +1476,19 @@ echo "test-landing-line-java: cases and pins pass"
 fails=0
 mutant() { # mutant <name> <which: ll|us|mf|la|pa> <python-regex> <replacement> [<pin tag, e.g. P23>]
   # With a tag, the mutant counts as convicted only when that pin is the one that fails.
-  local name=$1 which=$2 pat=$3 rep=$4 tag=${5:-} d src orig mll mus mmf mla mpa rc=0 pout
+  local name=$1 which=$2 pat=$3 rep=$4 tag=${5:-} d src orig mll mus mmf mla mpa mse rc=0 pout
   d=$(mktemp -d -p "$W") || return 1
   mll="$d/LandingLine.java"; mus="$d/UnarchiveService.java"; mmf="$d/AndroidManifest.xml"
-  mla="$d/LandingNoticeActivity.java"; mpa="$d/ProfileActivity.java"
-  cp "$LL" "$mll"; cp "$US" "$mus"; cp "$MF" "$mmf"; cp "$LA" "$mla"; cp "$PA" "$mpa"
+  mla="$d/LandingNoticeActivity.java"; mpa="$d/ProfileActivity.java"; mse="$d/SweepEstimate.java"
+  cp "$LL" "$mll"; cp "$US" "$mus"; cp "$MF" "$mmf"; cp "$LA" "$mla"; cp "$PA" "$mpa"; cp "$SE" "$mse"
+  local SEF="$mse" # NWP-20261230-26: cases() compiles this copy
   case "$which" in
     ll) src=$mll; orig=$LL ;;
     us) src=$mus; orig=$US ;;
     mf) src=$mmf; orig=$MF ;;
     la) src=$mla; orig=$LA ;;
     pa) src=$mpa; orig=$PA ;;
+    se) src=$mse; orig=$SE ;;
     *) echo "  $name: ⚠ unknown file '$which'"; fails=$((fails + 1)); rm -rf "$d"; return ;;
   esac
   python3 - "$src" "$pat" "$rep" <<'PY'
@@ -1384,7 +1520,7 @@ mutant "M2 show ignores the stamp" ll ' && !thisSignIn\.equals\(shownFor\);' ';'
 mutant "M3 toFetch >= 0" ll 'toFetch > 0' 'toFetch >= 0'
 mutant "M4 the netRekick block sets LANDING" us '(\n(\s*)try \{ sweepAutoJoined\(false\); \})' '\n\2LANDING.set(true);\1'
 mutant "M5 the switch-landing set is LANDING.set(true)" us 'LANDING\.set\(!byHand\);' 'LANDING.set(true);'
-mutant "M6 the stamp written after the start" us '(\n[^\n]*StoreInstaller\.writeAtomic\(stamp, serial\);[^\n]*)(\n[^\n]*String\[\] cardRows = .*?\n[^\n]*card = LandingLine\.Sweep\.begin\([^\n]*\n[^\n]*startActivity\(.*?\)\);)' '\2\1'
+mutant "M6 the stamp written after the start" us '(\n[^\n]*StoreInstaller\.writeAtomic\(stamp, serial\);[^\n]*)(\n[^\n]*String\[\] cardRows = .*?\n[^\n]*card = LandingLine\.Sweep\.begin\([^\n]*\n.*?startActivity\(.*?\)\);)' '\2\1'
 mutant "M7 the manifest entry removed" mf '\n[^\n]*<activity android:name="\.LandingNoticeActivity".*?/>' ''
 mutant "M8 rows shows 4 rows at total 5" ll 'ROWS_BIG = 3;' 'ROWS_BIG = 4;'
 mutant "M9 rows ignores landed" ll 'if \(!landed\[i\] && i != installing\) pick\[k\+\+\] = i;' 'if (i != installing) pick[k++] = i;'
@@ -1519,6 +1655,22 @@ mutant "L4 createdFor set on the reopen path (P27)" la '(\n([ \t]*)sweep = open;
 mutant "L5 the Java codes drift from landing_card.go's (C9)" ll '"no-serial", "stamp-equal", "drawn"' '"no-serial", "drawn", "stamp-equal"'
 mutant "L6 the held note sent whether or not the pass is the landing one (P27)" us 'if \((\w+) != null && \1\) landingCardNote\("held", 0\);' 'landingCardNote("held", 0);' P27
 mutant "L7 the wifi-wait flag never set (P27)" us '\n[ \t]*wifiWait = true;' '' P27
+# NWP-20261230-26: the Auto sweep's estimate. Each names the case or pin that convicts it.
+mutant "E1 p25 and p75 swapped (E3)" se 'long low = appsLeft \* percentile\(sorted, 25\);\n(\s*)long high = appsLeft \* percentile\(sorted, 75\);' 'long low = appsLeft * percentile(sorted, 75);\n\1long high = appsLeft * percentile(sorted, 25);'
+mutant "E2 the low x 5 / 4 floor removed (E3)" se '\n[^\n]*high = Math\.max\(high, low \* 5 / 4\);' ''
+mutant "E3 overrun at high, not past it (E5)" se 'return now - estAt > high;' 'return now - estAt >= high;'
+mutant "E4 another device's samples counted (E1)" se 'if \(s\.device\.equals\(device\)\) out\.add\(s\.ms\);' 'out.add(s.ms);'
+mutant "E5 the per-device cap not applied (E2)" se '\n[^\n]*if \(n >= PER_DEVICE\) continue;' ''
+mutant "E6 a failed app recorded (P28)" us 'if \(ok\) timings = recordSweepTiming\(' 'timings = recordSweepTiming(' P28
+mutant "E7 the estimate line GONE, not INVISIBLE (P28)" la 'estimate\.setVisibility\(View\.INVISIBLE\);' 'estimate.setVisibility(View.GONE);' P28
+mutant "E8 the record call removed (P28)" us '\n[^\n]*if \(ok\) timings = recordSweepTiming\([^\n]*' '' P28
+mutant "E9 the adopted-card branch publishes nothing (P28)" us '(card = waitCard;[^\n]*)\n[^\n]*publishEstimate\([^\n]*' '\1' P28
+mutant "E10 the begin branch publishes nothing (P28)" us '(card = LandingLine\.Sweep\.begin\(cardRows\);)\n[^\n]*publishEstimate\([^\n]*' '\1' P28
+mutant "E11 the RETRY arm records a timing (P28)" us '(\n([ \t]*)i--;\n[ \t]*continue;)' '\n\2timings = recordSweepTiming(timingFile, timings, timingDevice, 1L);\1' P28
+mutant "E12 the estimate published after the outcome (P28)" us '(\n[^\n]*publishEstimate\(card, SweepEstimate\.history\(timings, timingDevice\), work\.size\(\) - i - 1\);)(.*?\n[^\n]*LandingLine\.Sweep\.outcome\(card, pkg, ok\);)' '\2\1' P28
+mutant "E13 the history under getNoBackupFilesDir (P28)" us 'new File\(getFilesDir\(\), "nowhere-timings"\)' 'new File(getNoBackupFilesDir(), "nowhere-timings")' P28
+mutant "E14 a second overrun postDelayed (P28)" la '(handler\.postDelayed\(overrunCheck, [^\n]*)' '\1\n            handler.postDelayed(overrunCheck, 1000L);' P28
+mutant "E15 the range words with a hyphen (E4)" se '" \+ lo \+ "–" \+ hiMin' '" + lo + "-" + hiMin'
 # NWP-20261227-30 (RF-001): the note's wait. notes() alone convicts these (N2, N3), so they skip the rest of the suite.
 notemutant() { # notemutant <name> <which: ll|us> <python-regex> <replacement>
   local name=$1 which=$2 pat=$3 rep=$4 d src orig mll mus rc=0

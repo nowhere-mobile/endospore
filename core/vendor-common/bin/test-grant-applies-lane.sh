@@ -93,6 +93,7 @@ shellsuite() {
         vpn_apply; do
         printf '%s() { ev "%s start"; ev "%s end"; return 0; }\n' "$fn" "$fn" "$fn"
       done
+      printf '%s\n' 'compstate_apply() { :; }   # NWP-20261230-06'
       printf '%s\n' 'ks_in_dir() { return 1; }' 'pm() { return 0; }' \
         'am() { case "$*" in *CHECKIN*) ev "am checkin" ;; *) ev "am other" ;; esac; return 0; }' \
         'grant_perms_for() { ev "grant_perms_for start"; : > "$D/gp-started"; ev "grant_perms_for end"; return 0; }'

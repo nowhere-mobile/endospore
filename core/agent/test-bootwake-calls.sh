@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # test-bootwake-calls.sh [--mutate] -- runs boot_wake_test.go (NWP-20261114-05): the daemon's calls of roamd's bootwake
 # op after GRANT-PERMS' seed-home and after each later RESTORE-ODDATA that restored a package, and (NWP-20261211-11) its
-# VPN-only op after each later RESTORE-ODDATA that answered `OK NOSRC`. --mutate re-runs it with
+# VPN-only op after each later RESTORE-ODDATA that answered `OK NOSRC`, and (NWP-20261230-02) the one convsettle op
+# convergeSettleDelay after the last wake that sent something. --mutate re-runs it with
 # each call or gate broken in turn, restoring the files on exit. Each mutant must be CONVICTED by a `--- FAIL`; one
 # that fails to apply or to compile counts as a failure.
 set -uo pipefail
@@ -10,7 +11,7 @@ cd "$(dirname "$0")"
 W=$(mktemp -d) || exit 2
 FILES=(boot_wake.go main.go app_code.go)
 trap 'for f in "${FILES[@]}"; do [ -f "$W/$f.orig" ] && cp -f "$W/$f.orig" "$f"; done; rm -rf "$W"' EXIT
-RUN=(go test -count=1 -run 'TestGrantTail_|TestBootWakeGate_|TestRestoreOdData|TestBootWakeVpnOnly_' .)
+RUN=(go test -count=1 -run 'TestGrantTail_|TestBootWakeGate_|TestRestoreOdData|TestBootWakeVpnOnly_|TestConvergeSettleCall_' .)
 
 out=$("${RUN[@]}" 2>&1); rc=$?
 report_plain_run "$rc" "$out" || exit 1
@@ -52,4 +53,13 @@ mut "N3 the VPN-only tail ignores the gate (TestBootWakeVpnOnly_NosrcWithTheGate
   'reply == "OK NOSRC" && bootWakeGate\.armed\(uid\)' 'reply == "OK NOSRC"'
 mut "N4 the VPN-only op loses its kind (TestBootWakeVpnOnly_NosrcAfterGrantRunsTheVpnOnlyOp)" boot_wake.go \
   '"vpnonly", pkg' '"", pkg'
+# NWP-20261230-02: the settle op after a wake that sent something. Each names the test that convicts it.
+mut "S1 grantTail starts no settle (TestConvergeSettleCall_AfterGrantTail)" boot_wake.go \
+  '(fmt\.Fprintf\(os\.Stderr, "\[logind\] bootwake user %s -> %s\\n", uid, r\)\n)\tif bootWakeSentSome\(r\) \{\n\t\tconvergeSettleSoon\(dest, uid\)\n\t\}\n' '\1'
+mut "S2 every wake runs its own settle, no generation check (TestConvergeSettleCall_CoalescesWakes)" boot_wake.go \
+  '\t\tif s\.gen != g \{\n\t\t\ts\.mu\.Unlock\(\)\n\t\t\tcontinue\n\t\t\}\n' ''
+mut "S3 a wake that sent nothing starts a settle (TestConvergeSettleCall_NothingSentNoOp)" boot_wake.go \
+  'return err == nil && n > 0' 'return err == nil && n >= 0'
+mut "S4 the settle ignores the signed-in uid (TestConvergeSettleCall_OtherUidNoOp)" boot_wake.go \
+  'sUID != uid \{' 'false && sUID != uid {'
 [ "$fails" -eq 0 ] && echo "== all mutations convicted" || { echo "== $fails mutation(s) not convicted"; exit 1; }

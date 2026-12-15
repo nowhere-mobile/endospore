@@ -73,7 +73,7 @@ check() {
   echo "  ok   source checks s0 s1 s2"
   rb=$(body "$st" "private void renderStorageList(")
   # (s3) control: the extractor found the render and reached its remainder row
-  case "$rb" in *'"Recent backups and shared data"'*) ;; *) echo "FAIL s3: renderStorageList was not found, or the body ends before the remainder row"; return 1 ;; esac
+  case "$rb" in *'DataTab.REMAINDER_TITLE'*) ;; *) echo "FAIL s3: renderStorageList was not found, or the body ends before the remainder row"; return 1 ;; esac
   # (s3) one row per folder through StorageFolders, with the folder's own figures
   # (NWP-20261210-22: each row comes from storageFolderRow, which keeps today's title and line through storageInfoRow)
   has "$rb" 'if \(StorageFolders\.useFolderRows\(si\.folders\.size\(\)\)\) \{\s*for \(StorageFolder (\w+) : si\.folders\) \{\s*list\.addView\(storageFolderRow\(\1, si, list, device\),\s*new LinearLayout\.LayoutParams\(MATCH, WRAP\)\);' \

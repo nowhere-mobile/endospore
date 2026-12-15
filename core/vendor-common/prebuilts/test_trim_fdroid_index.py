@@ -4,8 +4,9 @@ the index sha256 against the signed entry.json, and trim_entry's signer / file /
 Vendor repositories (NWP-20261223-10): V1 the --vendors allowlist parse (and the shipped file's provenance comments),
 V2 a vendor that fails its pin, signature, sha256, fetch or shape is REFUSED alone and the run goes on, V3 the 90-day
 skip, V4 main wins a duplicate package and the earlier vendor wins between vendors, V5 a vendor entry's source,
-signer, empty iconRef and base check, V6 curate-catalog.py still verifies through the default (main) pin. The trim,
-not publish-fdroid-index.sh, owns these behaviours; test-publish-fdroid-index.sh pins that step 1 passes the list.
+signer, base check and an iconRef under its own base (NWP-20261214-04), V6 curate-catalog.py still verifies through
+the default (main) pin. The trim, not publish-fdroid-index.sh, owns these behaviours; test-publish-fdroid-index.sh
+pins that step 1 passes the list.
 
 No network and no JDK: the script's `_sh` and `_fetch` are stubbed. Run from anywhere:
     python3 -I core/vendor-common/prebuilts/test_trim_fdroid_index.py            (what CI runs)
@@ -427,12 +428,12 @@ class Repos(unittest.TestCase):
             out = "Certificate fingerprints:\n\t SHA256: %s\n" % _colon(r["fp"])
         return types.SimpleNamespace(stdout=out, stderr="")
 
-    def run_main(self, lines):
+    def run_main(self, lines, extra=()):
         vendors = os.path.join(self.root, "vendors.txt")
         with open(vendors, "w") as f:
             f.write("# vendors\n" + "".join(l + "\n" for l in lines))
         self.out = os.path.join(self.root, "out.json")
-        sys.argv = ["trim-fdroid-index.py", self.out, "--vendors", vendors]
+        sys.argv = ["trim-fdroid-index.py", self.out, "--vendors", vendors] + list(extra)
         self.err = io.StringIO()
         with contextlib.redirect_stderr(self.err):
             code = _exits(T.main)
@@ -719,15 +720,15 @@ class V4Merge(Repos):
 
 
 class V5VendorEntry(Repos):
-    def test_vendor_entry_carries_its_source_signer_and_no_icon(self):
+    def test_vendor_entry_carries_its_source_signer_and_its_own_icon(self):
         self.repo(BASE_C, VPIN_C, {"c.app": _pkg(name="/c.app_1.apk", signer="CC" * 32, icon="/c.app/icon.png"),
                                    "c.out": _pkg(name="../../evil.apk"),
                                    "c.up": _pkg(name="../c.up_1.apk")})
         es = self.ok_run(["vc %s %s" % (BASE_C, VPIN_C)])
         self.assertEqual(es["c.app"], {
             "pkg": "c.app", "versionCode": 1, "versionName": "1.0", "label": "Ab", "category": "Tools",
-            "description": "sum", "sizeBytes": 9, "source": "vc", "signingCert": "cc" * 32, "iconRef": "",
-            "minSdk": 21, "nativecode": [], "antiFeatures": [],
+            "description": "sum", "sizeBytes": 9, "source": "vc", "signingCert": "cc" * 32,
+            "iconRef": BASE_C + "/c.app/icon.png", "minSdk": 21, "nativecode": [], "antiFeatures": [],
             "apks": [{"name": "base.apk", "url": BASE_C + "/c.app_1.apk", "sha256": SHA, "size": 9}]})
         self.assertNotIn("c.out", es)
         self.assertNotIn("c.up", es)
@@ -741,6 +742,14 @@ class V5VendorEntry(Repos):
         self.assertIsNone(why)
         self.assertEqual((e["source"], e["apks"][0]["url"]), ("vc", BASE_C + "/a.b_1.apk"))
 
+    def test_vendor_icon_stays_under_its_own_base(self):
+        e, _ = T.trim_entry("a.b", _pkg(icon="/a.b/en-US/icon.png"), "arm64-v8a", base=BASE_C, source="vc")
+        self.assertEqual(e["iconRef"], BASE_C + "/a.b/en-US/icon.png")
+        for icon in ("/../x.png", "/../../evil/x.png", "/a/../../x.png", "/x.png?a", "/x.png#a", "/a\\b.png"):
+            e, why = T.trim_entry("a.b", _pkg(icon=icon), "arm64-v8a", base=BASE_C, source="vc")
+            self.assertIsNone(why, icon)
+            self.assertEqual(e["iconRef"], "", icon)
+
     def test_under_base(self):
         self.assertTrue(T.under_base(BASE_C + "/x.apk", BASE_C))
         self.assertTrue(T.under_base(BASE_C + "/x.apk", BASE_C + "/"))
@@ -750,6 +759,78 @@ class V5VendorEntry(Repos):
             self.assertFalse(T.under_base(u, BASE_C), u)
         self.assertTrue(T.under_repo(T.FDROID + "/a.apk"))
         self.assertFalse(T.under_repo(BASE_C + "/a.apk"))
+
+
+class V7Stamp(Repos):
+    """NWP-20261214-07: the stamp moves with the content and never backwards (THE STAMP in the trim's header)."""
+    MAIN_S = (NOW * 1000 - DAY_MS) // 1000                  # main's fixture stamp: one day old
+    VA = "va %s %s" % (BASE_A, VPIN_A)
+
+    def setUp(self):
+        super().setUp()
+        self.repo(BASE_A, VPIN_A, {"a.app": _pkg(name="a.app_1.apk")})
+        self.prevf = os.path.join(self.root, "prev.json")
+
+    def stamp(self, lines, extra):
+        code = self.run_main(lines, extra)
+        self.assertIsNone(code, self.err.getvalue())
+        with open(self.out) as f:
+            return json.load(f)["generated"]
+
+    def write_prev(self, lines, gen):
+        """The index a run over these vendor lines writes, re-stamped gen, as the previous index."""
+        self.stamp(lines, ())
+        with open(self.out) as f:
+            cat = json.load(f)
+        cat["generated"] = gen
+        with open(self.prevf, "w") as f:
+            json.dump(cat, f)
+
+    def test_no_prev_is_mains_stamp(self):
+        self.assertEqual(self.stamp([self.VA], ()), self.MAIN_S)
+
+    def test_unchanged_older_prev_takes_mains(self):
+        self.write_prev([self.VA], self.MAIN_S - 500)
+        self.assertEqual(self.stamp([self.VA], ["--prev", self.prevf]), self.MAIN_S)
+        self.assertIn("entries unchanged", self.err.getvalue())
+
+    def test_unchanged_never_goes_back(self):
+        self.write_prev([self.VA], self.MAIN_S + 500)       # an earlier run moved it past main's
+        self.assertEqual(self.stamp([self.VA], ["--prev", self.prevf]), self.MAIN_S + 500)
+
+    def test_vendor_added_with_mains_stamp_unmoved_is_the_publish_time(self):
+        self.write_prev([], self.MAIN_S)                    # the bug: main has not published since
+        self.assertEqual(self.stamp([self.VA], ["--prev", self.prevf]), NOW)
+        self.assertIn("the publish time", self.err.getvalue())
+
+    def test_vendor_removed_moves_too(self):
+        self.write_prev([self.VA], self.MAIN_S)
+        self.assertEqual(self.stamp([], ["--prev", self.prevf]), NOW)
+
+    def test_changed_with_newer_main_takes_mains(self):
+        self.write_prev([], self.MAIN_S - 500)
+        self.assertEqual(self.stamp([self.VA], ["--prev", self.prevf]), self.MAIN_S)
+
+    def test_changed_after_a_clock_ahead_prev_is_prev_plus_one(self):
+        self.write_prev([], NOW + 100)
+        self.assertEqual(self.stamp([self.VA], ["--prev", self.prevf]), NOW + 101)
+
+    def test_prev_is_the_output_itself(self):
+        self.stamp([], ())                                  # last publish, written where this run writes
+        self.assertEqual(self.stamp([self.VA], ["--prev", self.out]), NOW)
+
+    def test_bad_prev_falls_back_to_mains(self):
+        missing = os.path.join(self.root, "absent.json")
+        self.assertEqual(self.stamp([self.VA], ["--prev", missing]), self.MAIN_S)
+        self.assertIn("no previous index", self.err.getvalue())
+        with open(self.prevf, "w") as f:
+            f.write("{not json")
+        self.assertEqual(self.stamp([self.VA], ["--prev", self.prevf]), self.MAIN_S)
+        self.assertIn("previous index unreadable", self.err.getvalue())
+        for gen in (NOW + 86401, True, "1", 0, None):
+            self.write_prev([], gen)
+            self.assertEqual(self.stamp([self.VA], ["--prev", self.prevf]), self.MAIN_S, repr(gen))
+            self.assertIn("ignored", self.err.getvalue())
 
 
 class V6CurateCatalog(unittest.TestCase):
@@ -819,6 +900,24 @@ MUTANTS = [
     ("VM7 (V1): the reserved-id check removed", "        if vid in VENDOR_RESERVED_IDS:", "        if False:"),
     ("VM8 (V2): a truncated vendor download escapes the refusal",
      "    except (OSError, http.client.HTTPException) as e:", "    except OSError as e:"),
+    # NWP-20261214-04: vendor icons.
+    ("VM9 (V5): a vendor entry's icon dropped again",
+     '    ic = meta.get("icon")  ', '    ic = meta.get("icon") if base == FDROID else None  '),
+    ("VM10 (V5): a vendor icon put under F-Droid main's base", "            iconRef = base + nm ",
+     "            iconRef = FDROID + nm "),
+    ("VM11 (V5): the icon base check skipped", "            if not under_base(iconRef, base):",
+     "            if False:"),
+    # NWP-20261214-07: the stamp.
+    ("SV1 (V7): unchanged entries drop back to main's stamp",
+     'return max(source_s, pg), "entries unchanged"', 'return source_s, "entries unchanged"'),
+    ("SV2 (V7): changed entries keep main's stamp", "    return max(int(now), pg + 1), ", "    return source_s, "),
+    ("SV3 (V7): the far-future guard removed", " or pg > now + 86400:", ":"),
+    ("SV4 (V7): the entries never compared", 'if prev.get("entries") == entries:', "if True:"),
+    ("SV5 (V7): --prev parsed and dropped", "            prev_path = args.pop(0)", "            args.pop(0)"),
+    ("SV6 (V7): no +1 past a clock-ahead stamp", "max(int(now), pg + 1)", "max(int(now), pg)"),
+    ("SV7 (V7): the previous index read after the output is written",
+     "    generated, why = stamp(source_s, entries, prev_path, now)",
+     "    open(out, 'w').write('{}')\n    generated, why = stamp(source_s, entries, prev_path, now)"),
 ]
 
 

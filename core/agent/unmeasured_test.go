@@ -248,6 +248,7 @@ func TestTheDisplayVerbsAreWiredAndRefuseRatherThanUnderstate(t *testing.T) {
 		{"GET-STORAGE-BREAKDOWN", count, "storageCountRunDefault", "seFromSession(dest)"}, // NWP-20261118-06: the count's default hook holds the call
 		{"the breakdown merge", breakdown, "withStoreBytes", "footprintOf(\"s3\", name, pass, se)"},
 		{"the breakdown merge", breakdown, "withStoreBytes", "storePkgBytesOf(\"s3\", name, pass, se)"},
+		{"the breakdown merge", breakdown, "withStoreBytes", "snapshotBytesOf(\"s3\", name, pass, se)"}, // NWP-20261214-08
 	} {
 		body := strings.Join(stripComments(funcBody(t, tc.src, tc.fn)), "\n")
 		if !strings.Contains(body, tc.want) {

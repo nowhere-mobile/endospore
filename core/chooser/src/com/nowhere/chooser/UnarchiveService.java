@@ -1809,6 +1809,12 @@ public class UnarchiveService extends Service {
         // NWP-20261227-30: the landing value before the Resume arm. Only the landing pass sends a card note, except
         // "resumed", which any pass sends when its Resume arm runs.
         final boolean landingPass = landing;
+        // NWP-20261230-26 (docs/product-decisions.md 2026-12-12): this profile's measured time per app, read once per
+        // sweep from the sealed CE file (never nowhere-prefs, never a server). Each ok app adds its ms; the card's
+        // estimate is apps left times this phone's samples (SweepEstimate).
+        final String timingDevice = SweepEstimate.device(android.os.Build.DEVICE);
+        final File timingFile = new File(getFilesDir(), "nowhere-timings");
+        String timings = readSweepTimings(timingFile);
         // NWP-20261201-13: a Resume continues its card, so it shows no new one.
         long resumed = SweepHold.takeResumed();
         long card = 0;
@@ -1820,6 +1826,8 @@ public class UnarchiveService extends Service {
         if (resumed != 0L) { // NWP-20261227-30: any pass whose Resume arm ran
             String[] resumedRows = LandingLine.Sweep.pkgs(card);
             landingCardNote("resumed", resumedRows == null ? 0 : resumedRows.length);
+            // NWP-20261230-26: the resumed card's estimate starts again from now.
+            publishEstimate(card, SweepEstimate.history(timings, timingDevice), work.size());
         }
         // NWP-20261208-23: the waiting card the switch-landing showed, taken by the landing pass only. Adopted below when
         // its rows are the same, else dropped.
@@ -1837,12 +1845,14 @@ public class UnarchiveService extends Service {
                 if (waitCard != 0L && LandingLine.Sweep.waiting(waitCard)
                         && LandingLine.sameRows(LandingLine.Sweep.pkgs(waitCard), cardRows)) {
                     card = waitCard; // the waiting card becomes the running card: no second card
+                    publishEstimate(card, SweepEstimate.history(timings, timingDevice), work.size()); // NWP-20261230-26
                     LandingLine.Sweep.go(waitCard);
                     tellCard();
                     landingCardNote("adopted", cardRows.length);
                 } else {
                     if (waitCard != 0L) { LandingLine.Sweep.drop(waitCard); tellCard(); }
                     card = LandingLine.Sweep.begin(cardRows);
+                    publishEstimate(card, SweepEstimate.history(timings, timingDevice), work.size()); // NWP-20261230-26
                     startActivity(new Intent(this, LandingNoticeActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                             .putExtra(LandingNoticeActivity.EXTRA_COUNT, cardRows.length)
                             .putExtra(LandingNoticeActivity.EXTRA_PKGS, cardRows)
@@ -2001,9 +2011,15 @@ public class UnarchiveService extends Service {
                 // NWP-20261113-17: the outcome to login.log (AUTO-SWEEP-APP), by index and token only -- never the
                 // package. Sent after the unlock, so a slow reply never holds a tap back.
                 step(SweepStall.REPORT, i + 1, work.size());
-                String req = SweepOutcome.request(i + 1, work.size(), end, android.os.SystemClock.elapsedRealtime() - appT0);
+                long appMs = android.os.SystemClock.elapsedRealtime() - appT0;
+                String req = SweepOutcome.request(i + 1, work.size(), end, appMs);
                 if (req != null) DaemonSocket.roundTrip(req, 5000);
                 SweepHealth.advance(android.os.SystemClock.elapsedRealtime()); // NWP-20261227-08: an app's outcome
+                // NWP-20261230-26: an ok app adds its ms to this phone's history (a failed or busy-retried app adds
+                // nothing), then the card's estimate for the apps left is published BEFORE the outcome is recorded, so
+                // the card's ACTION_APP sync reads it.
+                if (ok) timings = recordSweepTiming(timingFile, timings, timingDevice, appMs);
+                publishEstimate(card, SweepEstimate.history(timings, timingDevice), work.size() - i - 1);
                 // NWP-20261126-05: the landing card ticks this app off (a failed app stays "coming back"). The package
                 // rides this package-local broadcast only, never the daemon's request above. Recorded first (RF-002).
                 LandingLine.Sweep.outcome(card, pkg, ok);
@@ -2030,6 +2046,9 @@ public class UnarchiveService extends Service {
         }
         android.util.Log.i("NowhereChooser", "#130 sweep done: " + done + "/" + work.size() + " materialised"
                 + (failed > 0 ? " (" + failed + " failed -- tap still works)" : ""));
+        // NWP-20261230-26: the sample count only, never an app or a time.
+        android.util.Log.i("NowhereChooser", "#130 sweep: " + SweepEstimate.history(timings, timingDevice).size()
+                + " timing sample(s) for this phone");
         // NWP-20261201-13: only a pass that left apps not started is paused or stopped: one that finished every app ends.
         // CONTINUE: a by-hand start ended the pause before this point, and the next pass takes the card, so it stays open.
         SweepHold.Close close = SweepHold.close(card, cut);
@@ -2691,6 +2710,39 @@ public class UnarchiveService extends Service {
      *  with no extras: the card reads the record. */
     private void cardEnded(long card) { LandingLine.Sweep.end(card); tellCard(); }
     private void cardResumed(long card) { LandingLine.Sweep.resume(card); tellCard(); }
+
+    /** NWP-20261230-26: the sweep timings file's text, "" when it is missing or unreadable. */
+    private static String readSweepTimings(File f) {
+        try {
+            return new String(java.nio.file.Files.readAllBytes(f.toPath()), java.nio.charset.StandardCharsets.UTF_8);
+        } catch (Throwable t) {
+            return "";
+        }
+    }
+
+    /** NWP-20261230-26: add one ok app's ms to the history and rewrite the file (a temp file, then a rename). Returns
+     *  the new text, which the sweep keeps even when the write fails; a failure never changes the app's outcome. */
+    private static String recordSweepTiming(File f, String text, String device, long ms) {
+        String next = SweepEstimate.record(text, device, ms);
+        File tmp = new File(f.getPath() + ".tmp");
+        try {
+            java.nio.file.Files.write(tmp.toPath(), next.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            java.nio.file.Files.move(tmp.toPath(), f.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+                    java.nio.file.StandardCopyOption.ATOMIC_MOVE);
+        } catch (Throwable t) {
+            tmp.delete();
+            android.util.Log.w("NowhereChooser", "#130 sweep: timings not saved");
+        }
+        return next;
+    }
+
+    /** NWP-20261230-26: publish the card's estimate for {@code appsLeft} apps from {@code samples}; none without a
+     *  card, without samples or with no app left. */
+    private static void publishEstimate(long card, java.util.List<Long> samples, int appsLeft) {
+        if (card == 0L) return;
+        SweepEstimate.publish(card, SweepEstimate.range(samples, appsLeft), android.os.SystemClock.elapsedRealtime());
+    }
+
     /** NWP-20261201-13: a sweep that stops on a busy remembered tap puts a waiting Resume back to paused, so its card
      *  offers Resume again. */
     private void repauseResumed() {

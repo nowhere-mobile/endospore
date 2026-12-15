@@ -159,7 +159,9 @@ func dvStubPkgBytes(t *testing.T) {
 	}
 	oldF := storeFolderBytesOf
 	storeFolderBytesOf = func(base, profile, pass string, se []byte) (map[string]int64, bool) { return nil, false }
-	t.Cleanup(func() { storePkgBytesOf, storeFolderBytesOf = old, oldF })
+	oldS := snapshotBytesOf // NWP-20261214-08: the merge also reads the history split; unmeasured leaves it out
+	snapshotBytesOf = func(base, profile, pass string, se []byte) (int64, int64, bool) { return 0, 0, false }
+	t.Cleanup(func() { storePkgBytesOf, storeFolderBytesOf, snapshotBytesOf = old, oldF, oldS })
 }
 
 const dvWorkerJSON = `{"apps":[{"pkg":"com.a","bytes":100,"mode":"installed"}],"media_bytes":1,"cache_bytes":0,"total_bytes":101,"blind":0}`

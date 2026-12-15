@@ -60,7 +60,9 @@
 #
 # NWP-20261220-09: the shell list, extraction by name, the print shim and the mutant runner come from the shared roamd
 # harness, roamd-harness-lib.sh. MUTJOBS=<n> judges n mutants at once (default 1); the verdicts print in list order.
-# --mutate also convicts three mutants of the harness itself (HM1-HM3), each by a check the real harness passes.
+# --mutate also convicts four mutants of the harness itself (HM1-HM4), each by a check the real harness passes.
+# NWP-20261229-20: a mutant is judged under mksh alone (rh_mut_shells; every shell found when mksh is not installed),
+# as AGENTS.md "Mutate under the device shell" asks; the plain cases still run under every shell found.
 #
 #   bash test-stop-mediad-verify.sh            # the cases
 #   bash test-stop-mediad-verify.sh --mutate   # ... plus mutations that must each CONVICT the suite, per shell
@@ -84,6 +86,8 @@ RH_LIB="${RH_LIB:-$(dirname "$0")/roamd-harness-lib.sh}"
 
 # Each shell once, by its resolved path: on a runner whose sh is bash, the cases run once under that binary.
 SHELLS=$(rh_shells) || { echo "no shell found" >&2; exit 2; }
+# The mutants are judged under the device shell alone (mksh; every shell found when there is none), NWP-20261229-20.
+MSHELLS=$(rh_mut_shells) || { echo "no shell found" >&2; exit 2; }
 
 # The same shim as test-log-name-scrub.sh's PRINT_SHIM: bash and dash have no `print`; mksh (the device's sh) does.
 PRINT_SHIM=$(rh_print_shim)
@@ -385,7 +389,7 @@ for sh in $SHELLS; do suite "$SUT" "" "$sh" || rc=1; done
 [ "$MUTATE" = yes ] || exit 0
 
 command -v perl >/dev/null 2>&1 || { echo "FAIL: --mutate needs perl, and there is none -- refusing to report" >&2; exit 1; }
-echo "== mutations (each must be CONVICTED under each shell's own line)"
+echo "== mutations (each must be CONVICTED under each mutation shell's own line, shells:$MSHELLS)"
 # The verdict lines are the ones this suite always printed; the shared runner judges MUTJOBS mutants at once (default
 # 1), each in its own directory under $W, and prints the verdicts in the order below.
 stop_say() { # stop_say <what> <kind> <label> -- a mutation that cannot be judged
@@ -398,9 +402,9 @@ stop_say() { # stop_say <what> <kind> <label> -- a mutation that cannot be judge
     *)               echo "  INERT     $3 -- the control changed nothing" ;;
   esac
 }
-stop_judge() { # stop_judge <mut|ctl> <label> <copy> -- the cases under each shell in turn, quiet
+stop_judge() { # stop_judge <mut|ctl> <label> <copy> -- the cases under each mutation shell in turn, quiet
   local rc sh bad=0
-  for sh in $SHELLS; do
+  for sh in $MSHELLS; do
     suite "$3" quiet "$sh"; rc=$?
     if [ "$1" = ctl ]; then
       if [ "$rc" = 0 ]; then echo "  survived  $2 [$sh] (the control, as it must)"; else echo "  KILLED    $2 [$sh] -- the control failed the suite (rc=$rc)"; bad=1; fi
@@ -444,7 +448,7 @@ ctl "C1 a comment's wording" 's/a tick count is not a time/a tick count was neve
 rh_flush; fails=$?
 
 # NWP-20261220-09: the harness's own mutants. Each HM mutant of the harness must FAIL a check that the real harness
-# passes. HM1 and HM3 run no case; HM2 runs the plain cases once each way; none runs a mutation pass.
+# passes. HM1, HM3 and HM4 run no case; HM2 runs the plain cases once each way; none runs a mutation pass.
 echo "== the harness's mutants (each must be CONVICTED by its check)"
 HM_DIR=$(mktemp -d -p "$W")
 # The probe: the real runner over three probe judges, two at once; with RH_PROBE_NOVERDICT=1 the second judge exits
@@ -468,6 +472,15 @@ hm_shells() { # hm_shells <harness>
   t=$(printf '%s\n' "$out" | grep -cE '^  (ok|FAIL)  +\[bash\] ')
   [ "$n" -gt 0 ] && [ "$n" = "$t" ]
 }
+# The mutation shells with bash, dash and mksh three wrapper scripts of the real bash (scripts, not links, so the dedup
+# by resolved path keeps them apart): the judges' list must be mksh alone.
+hm_mshells() { # hm_mshells <harness>
+  local out d b t
+  d=$(mktemp -d -p "$HM_DIR"); b=$(command -v bash)
+  for t in bash dash mksh; do printf '#!%s\nexec %s "$@"\n' "$b" "$b" > "$d/$t" && chmod +x "$d/$t" || return 1; done
+  out=$(PATH="$d:$PATH"; . "$1"; rh_mut_shells 2>/dev/null) || return 1
+  [ "$out" = " mksh" ]
+}
 # Extraction of a function that is not there must fail, not print an empty block.
 hm_fn() { (. "$1"; ! rh_fn "$SUT" no_such_function_here >/dev/null 2>&1); } # hm_fn <harness>
 hm() { # hm <label> <perl-expr> <check>
@@ -482,4 +495,5 @@ hm() { # hm <label> <perl-expr> <check>
 hm "HM1 the collector reads a missing verdict as convicted" 's/echo "  BROKEN    \$l -- the judge left no verdict"; echo 1 > "\$q\/printed"/echo "  convicted \$l"; echo 0 > "\$q\/printed"/' hm_probe || fails=$((fails+1))
 hm "HM2 rh_shells without the dedup by resolved path"      's/\n *case "\$seen" in \*" \$r "\*\) [^\n]*//' hm_shells || fails=$((fails+1))
 hm "HM3 rh_fn prints an empty block for a missing name"     's/\|\| \{ echo "rh_fn: no complete [^\n]*return 1; \}/|| return 0/' hm_fn || fails=$((fails+1))
+hm "HM4 rh_mut_shells returns every shell"                  's/\*" mksh "\*\) printf \x27%s\\n\x27 " mksh" ;;/*" mksh "*) printf \x27%s\\n\x27 "\$all" ;;/' hm_mshells || fails=$((fails+1))
 [ "$fails" -eq 0 ] && echo "== all mutations convicted" || { echo "== $fails mutation(s) not convicted"; exit 1; }

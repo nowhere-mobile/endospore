@@ -88,6 +88,63 @@ final class KeepOrder {
         return sb.toString();
     }
 
+    /**
+     * NWP-20261229-01: the keep-set text with one group's lines re-ordered and every other line in its place. The lines
+     * whose package {@code groupOrder} names keep the SLOTS they hold in the file and are refilled in groupOrder's order;
+     * every other line stays exactly where it is. Each line is re-emitted VERBATIM, as {@link #reorder} does. A name with
+     * no line is ignored, a name given twice counts once, and a package with two lines puts both, together, into the
+     * group's slots. Blank lines are dropped. Nothing is ever added or lost: the output holds exactly the input's
+     * non-blank lines. So a drag inside the Auto group changes only the Auto lines' relative order, which is the order
+     * the Auto sweep installs in, and the Installed and On-demand lines keep their places.
+     */
+    static String reorderWithin(String text, List<String> groupOrder) {
+        List<String> all = lines(text);
+        LinkedHashSet<String> names = new LinkedHashSet<>();
+        if (groupOrder != null) for (String p : groupOrder) if (p != null) names.add(p.trim());
+        LinkedHashMap<String, List<String>> byPkg = new LinkedHashMap<>();
+        List<Integer> slots = new ArrayList<>();
+        for (int i = 0; i < all.size(); i++) {
+            String k = keyOf(all.get(i));
+            if (!names.contains(k)) continue;
+            slots.add(i);
+            byPkg.computeIfAbsent(k, x -> new ArrayList<>()).add(all.get(i));
+        }
+        List<String> fill = new ArrayList<>(slots.size());
+        for (String k : names) {
+            List<String> ls = byPkg.get(k);
+            if (ls != null) fill.addAll(ls);
+        }
+        for (int j = 0; j < slots.size(); j++) all.set(slots.get(j), fill.get(j));
+        StringBuilder sb = new StringBuilder();
+        for (String ln : all) sb.append(ln).append('\n');
+        return sb.toString();
+    }
+
+    /**
+     * NWP-20261229-01 (RF-001): reorderWithin for one group, checked against the file as it is when the write lands.
+     * Only a name whose package is stored with {@code mode} now (its last line, by readAppModes' rule: {@link #modeOf})
+     * takes part; a package whose keep mode changed after the drag was snapshotted, or that is not kept, keeps its line
+     * where it is. So an order write queued behind a keep-mode change never moves a line of another group, and the Auto
+     * lines' order changes only by a drag inside Auto. A null mode (the Off group) names nothing and changes nothing.
+     */
+    static String reorderWithin(String text, List<String> groupOrder, String mode) {
+        Map<String, String> stored = new java.util.HashMap<>();
+        for (String ln : lines(text)) stored.put(keyOf(ln), modeOf(ln));
+        List<String> still = new ArrayList<>();
+        if (groupOrder != null && mode != null) {
+            for (String p : groupOrder) if (p != null && mode.equals(stored.get(p.trim()))) still.add(p);
+        }
+        return reorderWithin(text, still);
+    }
+
+    /** NWP-20261229-01 (RF-001): the mode word a keep line stores, by ProfileActivity.parseAppModes' rule: a bare
+     *  {@code pkg} is "installed", "auto" and "ondemand" are themselves, and any other word is "installed". */
+    static String modeOf(String line) {
+        String[] f = line.trim().split("\t", -1);
+        String m = f.length < 2 ? "installed" : f[1].trim();
+        return "auto".equals(m) || "ondemand".equals(m) ? m : "installed";
+    }
+
     /** The "Download first" marks in nowhere-appfirst, in the order they were marked, each once. */
     static List<String> marks(String text) {
         LinkedHashSet<String> s = new LinkedHashSet<>();

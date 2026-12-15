@@ -16,6 +16,7 @@ package main
 import (
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -44,6 +45,9 @@ func grantTail(dest, uid string) {
 	fmt.Fprintf(os.Stderr, "[logind] seed-home user %s -> %s\n", uid, verdict)
 	r := strings.TrimSpace(bootWakeOp(dest, uid, ""))
 	fmt.Fprintf(os.Stderr, "[logind] bootwake user %s -> %s\n", uid, r)
+	if bootWakeSentSome(r) {
+		convergeSettleSoon(dest, uid)
+	}
 }
 
 // bootWakeArm holds the uid whose sign-in has passed GRANT-PERMS. handleGrantPerms arms it; handleRoamIn (the start of
@@ -85,6 +89,9 @@ func bootWakeAfterRestore(reply, pkg, uid string) bool {
 func bootWakePackage(dest, uid, pkg string) {
 	r := strings.TrimSpace(bootWakeOp(dest, uid, pkg))
 	fmt.Fprintf(os.Stderr, "[logind] bootwake user %s one package -> %s\n", uid, r)
+	if bootWakeSentSome(r) {
+		convergeSettleSoon(dest, uid)
+	}
 }
 
 // bootWakeVpnOnlyAfterRestore (NWP-20261211-11): RESTORE-ODDATA's trimmed reply is `OK NOSRC` (the app is installed but
@@ -105,4 +112,105 @@ var bootWakeVpnOnlyWorker = triggerRoamWorkerKind
 func bootWakeVpnOnly(dest, uid, pkg string) {
 	r := strings.TrimSpace(bootWakeVpnOnlyWorker(dest, "bootwake", uid, "", uid, "", "vpnonly", pkg, "", nil))
 	fmt.Fprintf(os.Stderr, "[logind] bootwake user %s one package, VPN only -> %s\n", uid, r)
+}
+
+// NWP-20261230-02 (CV1b, docs/multi-device-convergence.md §9.1): the boot broadcasts make the woken apps write their
+// own files, and a save would count those writes as the user's change on both phones. roamd's bootwake op lists the
+// packages it woke (restore-receipts/converge.woke, NOWHERE_CONVERGE measure or 1 only); the agent's converge-settle
+// (CV1a) reads that list. The daemon runs roamd's convsettle op once, convergeSettleDelay after the LAST wake that sent
+// something: the sign-in's all-package wake and each app's own one-package wake after its restore. A later wake inside
+// the delay moves the deadline. With NOWHERE_CONVERGE off roamd answers `OK OFF` and runs nothing. The log lines carry
+// the uid and the reply word only, never a package or a profile.
+
+// convergeSettleDelay is the wait after the last wake before the settle op runs. A var so tests set it.
+var convergeSettleDelay = 30 * time.Second
+
+// convergeSettleOp runs roamd's convsettle op for the session. A var so tests replace it.
+var convergeSettleOp = func(dest, name, pass, uid, se string) string {
+	return triggerRoamWorkerKind(dest, "convsettle", name, pass, uid, se, "", "", "", nil)
+}
+
+// bootWakeSentSome reports whether a trimmed bootwake reply is `BOOTWAKE <sent> <declaring>` with sent > 0.
+func bootWakeSentSome(r string) bool {
+	f := strings.Fields(r)
+	if len(f) != 3 || f[0] != "BOOTWAKE" {
+		return false
+	}
+	n, err := strconv.Atoi(f[1])
+	return err == nil && n > 0
+}
+
+// convergeSettleSched holds the one pending settle. gen counts the wakes; due is the last wake plus the delay;
+// running is true while the one goroutine (convergeSettleWait) lives. The credentials are not held here: the
+// goroutine reads the session marker when the deadline comes.
+type convergeSettleSched struct {
+	mu        sync.Mutex
+	gen       uint64
+	dest, uid string
+	due       time.Time
+	running   bool
+}
+
+// convergeSettlePending is the one pending settle (NWP-20261215-06: named apart from converge_settle.go's convergeSettle,
+// the function the settle op runs; both landed in harvest 88 and main stopped compiling).
+var convergeSettlePending convergeSettleSched
+
+// convergeSettleSoon records a wake that sent something for user uid and starts the one settle goroutine if none
+// runs. A wake while it waits moves the deadline; a wake while its op runs makes it wait and run once more.
+func convergeSettleSoon(dest, uid string) {
+	s := &convergeSettlePending
+	s.mu.Lock()
+	s.gen++
+	s.dest, s.uid = dest, uid
+	s.due = time.Now().Add(convergeSettleDelay)
+	start := !s.running
+	s.running = true
+	s.mu.Unlock()
+	if start {
+		goSafe("convsettle", convergeSettleWait)
+	}
+}
+
+// convergeSettleWait sleeps until the deadline of the last wake, and runs the op only when no wake came during the
+// sleep (the generation did not move). After the op it ends, unless a wake came during the op.
+func convergeSettleWait() {
+	s := &convergeSettlePending
+	for {
+		s.mu.Lock()
+		g, wait := s.gen, time.Until(s.due)
+		s.mu.Unlock()
+		if wait > 0 {
+			time.Sleep(wait)
+		}
+		s.mu.Lock()
+		if s.gen != g {
+			s.mu.Unlock()
+			continue
+		}
+		dest, uid := s.dest, s.uid
+		s.mu.Unlock()
+		convergeSettleRun(dest, uid)
+		s.mu.Lock()
+		if s.gen == g {
+			s.running = false
+			s.mu.Unlock()
+			return
+		}
+		s.mu.Unlock()
+	}
+}
+
+// convergeSettleRun runs the op with the session's credentials, only while the signed-in session is still user uid.
+func convergeSettleRun(dest, uid string) {
+	name, pass, sUID := readRoamSession(dest)
+	if name == "" || sUID != uid {
+		fmt.Fprint(os.Stderr, "[logind] convsettle: the woken session is not the signed-in one -- not run (NWP-20261230-02)\n")
+		return
+	}
+	r := strings.Fields(convergeSettleOp(dest, name, pass, uid, readRoamSessionSE(dest)))
+	word := "(none)"
+	if len(r) > 0 {
+		word = r[0]
+	}
+	fmt.Fprintf(os.Stderr, "[logind] convsettle user %s -> %s (NWP-20261230-02)\n", uid, word)
 }
