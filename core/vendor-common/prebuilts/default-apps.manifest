@@ -22,8 +22,8 @@ NewPipe       org.schabi.newpipe       1017      576228432fd261ab3d34b30ea9d5a23
 AntennaPod    de.danoeh.antennapod     3130095   61ebc5e7fba80c671e227363dd43b62ee0a1b572a5dcb66593877a9131765b95
 Catima        me.hackerchick.catima    1009      6014217d8328daa34df3abb04f9200420bc1f874809941fa7e55a951214e33fc
 Notally       com.omgodse.notally      57        545050cd6da0d5ab2b6a3c7c73e8ca26b4de8225db948fa6eb630512ffb0eb56
-Etar          ws.xsoh.etar             58        b5f3bb907fd8d6a1aa2689e34f2cf16bce0be8ae681cf78d02d10a3f82aeb77a
-Thunderbird   net.thunderbird.android  35        149a0c796d9c7eacb0d12d6536c1661be4f81d191fac51767aabb7f503b6ac44
+Etar          ws.xsoh.etar             59        afb086407eca4d9a093763b6563fae2e40323605c87c15b31b9cdf473a052a3f
+Thunderbird   net.thunderbird.android  36        d1c5e82481cfb1b3506c64da61c8788a94d2549ab6af5e007b8409322743d866
 AuroraStore   com.aurora.store         76        fd9c75d90d0f4a7c132b9b4a5a2cf1992a45e03b8d8ff988b7dcfbc0db2c4d11
 # AuroraServices (AuroraOSS v1.1.1) -- NOT on F-Droid (unlike AuroraStore): place the APK manually as
 # AuroraServices.apk (fetch-default-apps.sh then skips it, sha matched). Privileged silent installer.

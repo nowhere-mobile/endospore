@@ -104,6 +104,9 @@ func releaseLocAtLock(dest, uid string) {
 	if out := coldLockWorker(dest, "locrelease", "coldlock", "", uid, "", true); !strings.HasPrefix(out, "OK") {
 		fmt.Fprintf(os.Stderr, "[logind] cold-lock locglobals release for user %s answered %s -- completing the lock; "+
 			"the reap and the boot sweep put the baseline back (NWP-20261016-45)\n", uid, logVal(locReplyToken(out)))
+		if out == workerBusy {
+			coldLockLateStep(dest, uid, "locrelease") // Q183: re-run once the abandoned op ends (NWP-20270101-02)
+		}
 	}
 }
 

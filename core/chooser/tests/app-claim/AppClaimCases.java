@@ -85,6 +85,36 @@ public class AppClaimCases {
         return "";
     }
 
+    /**
+     * Every android.util.Log call in comment-free {@code code} whose arguments, string literals removed, name anything
+     * but the log class, the tag and the two counts. A Throwable argument is refused too: its message can name a
+     * package.
+     */
+    static List<String> logLeaks(String code) {
+        Set<String> ok = new HashSet<>(l("android", "util", "Log", "i", "w", "e", "d", "v", "nAnnounced", "nNoticed"));
+        List<String> out = new ArrayList<>();
+        int at = 0;
+        while ((at = code.indexOf("Log.", at)) >= 0) {
+            int open = code.indexOf('(', at);
+            int depth = 0, end = -1;
+            for (int i = open; i < code.length() && end < 0; i++) {
+                char c = code.charAt(i);
+                if (c == '"' || c == '\'') {
+                    int j = i + 1;
+                    while (j < code.length() && code.charAt(j) != c) j += code.charAt(j) == '\\' ? 2 : 1;
+                    i = j;
+                } else if (c == '(') depth++;
+                else if (c == ')' && --depth == 0) end = i;
+            }
+            String call = code.substring(at, end < 0 ? code.length() : end + 1);
+            String bare = call.replaceAll("\"(\\\\.|[^\"\\\\])*\"", "\"\"");
+            java.util.regex.Matcher m = java.util.regex.Pattern.compile("[A-Za-z_][A-Za-z0-9_]*").matcher(bare);
+            while (m.find()) if (!ok.contains(m.group())) { out.add(call); break; }
+            at = end < 0 ? code.length() : end + 1;
+        }
+        return out;
+    }
+
     public static void main(String[] a) throws Exception {
         System.out.println("== parseClaims: the line rules ==");
         check("a comment, a blank line and a no-tab line are skipped",
@@ -263,6 +293,102 @@ public class AppClaimCases {
                         && !ap2.contains("\"your other device\""));
         check("N9 the held dialog's title names where it is held",
                 body(code, "static Result hold(").contains(".setTitle(\"Held by \" + where)"));
+
+        System.out.println("== the hold notice (NWP-20270102-18) ==");
+        Set<String> used = new LinkedHashSet<>(l("com.a", "com.b"));
+        check("H1 a held app used here is announced",
+                AppHoldNotice.toAnnounce(l("com.a"), used, new LinkedHashSet<String>()).equals(l("com.a")));
+        check("H2 a held app never used here is not announced",
+                AppHoldNotice.toAnnounce(l("com.z", "com.b"), used, new LinkedHashSet<String>()).equals(l("com.b")));
+        check("H3 an app already noticed is not announced again",
+                AppHoldNotice.toAnnounce(l("com.a", "com.b"), used, new LinkedHashSet<>(l("com.a"))).equals(l("com.b")));
+        check("H3b a package listed twice is announced once, in heldNow's order",
+                AppHoldNotice.toAnnounce(l("com.b", "com.a", "com.b"), used, null).equals(l("com.b", "com.a")));
+        Set<String> noticed = new LinkedHashSet<>(l("com.a", "com.b"));
+        Set<String> pruned = AppHoldNotice.prune(noticed, new LinkedHashSet<>(l("com.b", "com.c")));
+        check("H4 prune drops a released package, so its next hold is announced",
+                pruned.equals(new LinkedHashSet<>(l("com.b")))
+                        && AppHoldNotice.toAnnounce(l("com.a"), used, pruned).equals(l("com.a")));
+        check("H4b prune keeps a package still held elsewhere",
+                AppHoldNotice.toAnnounce(l("com.b"), used, pruned).isEmpty());
+        Set<String> parsed = AppHoldNotice.parse("# header\n\ncom.a\n  com.b  \ncom/evil\nbad\\name\ntwo words\ncom.a\n");
+        check("H5 parse skips comments, blank and path-like lines, trims, and keeps one of each",
+                new ArrayList<>(parsed).equals(l("com.a", "com.b")));
+        check("H5b render then parse gives the same set, and null text is empty",
+                AppHoldNotice.parse(AppHoldNotice.render(parsed)).equals(parsed) && AppHoldNotice.parse(null).isEmpty()
+                        && AppHoldNotice.render(parsed).startsWith("#"));
+        String withPending = "# header\ncom.a\n-com.p\n- com.q\n-com/evil\n--com.r\n-\n";
+        check("H5c a pending ('-') line is not noticed, and parsePending reads it without the prefix",
+                new ArrayList<>(AppHoldNotice.parse(withPending)).equals(l("com.a"))
+                        && new ArrayList<>(AppHoldNotice.parsePending(withPending)).equals(l("com.p")));
+        String both = AppHoldNotice.render(new LinkedHashSet<>(l("com.a")), new LinkedHashSet<>(l("com.p", "com.a")));
+        check("H5d render writes the pending packages that are not noticed, and parse/parsePending read them back",
+                both.endsWith("\ncom.a\n-com.p\n") && AppHoldNotice.parse(both).equals(new LinkedHashSet<>(l("com.a")))
+                        && AppHoldNotice.parsePending(both).equals(new LinkedHashSet<>(l("com.p"))));
+        check("H6 the title names the holder",
+                AppHoldNotice.title("Notally", "Pixel 8").equals("Notally is in use on Pixel 8"));
+        check("H6b with no holder name the title says \"your other device\"",
+                AppHoldNotice.title("Notally", null).equals("Notally is in use on your other device")
+                        && AppHoldNotice.title("Notally", "").equals("Notally is in use on your other device"));
+        check("H7 the body, byte for byte",
+                AppHoldNotice.body().equals("It opens here once that device releases it, signs out or uninstalls it, "
+                        + "or about an hour after that device is switched off."));
+        check("H7b the channel and file names",
+                AppHoldNotice.CHANNEL.equals("nowhere_hold") && AppHoldNotice.CHANNEL_NAME.equals("Apps in use elsewhere")
+                        && AppHoldNotice.FILE.equals("nowhere-appnotice"));
+
+        System.out.println("== the hold notice's callers (NWP-20270102-18) ==");
+        String ap3 = body(code, "Result applyFromFile(");
+        check("H8 applyFromFile reports held from the hold() results only, on every return after the holds",
+                ap3.contains("for (Result h : holds) if (h.state == APPLIED) held.addAll(h.changed);")
+                        && ap3.contains("return new Result(APPLIED, changed, refused, held, released);")
+                        && !ap3.contains("held.addAll(rel"));
+        // applyFromFile itself, lifted, over scripted hold/release/readReceipt (run.sh).
+        Lifted.Context rctx = new Lifted.Context();
+        rctx.dir = tmpDir();
+        java.nio.file.Files.write(new File(rctx.dir, "nowhere-claims").toPath(),
+                "com.b\tunit-2\n".getBytes("UTF-8"));
+        Lifted.receipt = l("com.a");
+        Lifted.releaseFn = pk -> new Lifted.Result(Lifted.APPLIED, new ArrayList<>(pk), l());
+        Lifted.holdFn = pk -> new Lifted.Result(Lifted.ALL_REFUSED, l(), new ArrayList<>(pk));
+        Lifted.Result r1 = Lifted.applyFromFile(rctx, 10);
+        check("R1 a release that landed is reported beside a refused hold; the refused group's state and changed stay",
+                r1.state == Lifted.ALL_REFUSED && r1.changed.isEmpty() && r1.refused.equals(l("com.b"))
+                        && r1.held.isEmpty() && r1.released.equals(l("com.a")));
+        Lifted.holdFn = pk -> new Lifted.Result(Lifted.APPLIED, new ArrayList<>(pk), l());
+        Lifted.Result r2 = Lifted.applyFromFile(rctx, 10);
+        check("R2 a clean cycle reports held and released apart, and changed as both",
+                r2.state == Lifted.APPLIED && r2.held.equals(l("com.b")) && r2.released.equals(l("com.a"))
+                        && r2.changed.equals(l("com.b", "com.a")));
+        Lifted.releaseFn = pk -> new Lifted.Result(Lifted.ERROR, l(), l());
+        Lifted.Result r3 = Lifted.applyFromFile(rctx, 10);
+        check("R3 a failed release reports no release, and its own state",
+                r3.state == Lifted.ERROR && r3.released.isEmpty() && r3.held.equals(l("com.b")));
+
+        String cs = stripComments(src(a[1]));
+        String claims = body(cs, "getBooleanExtra(\"claims\", false)) {");
+        String cycle = body(cs, "static void claimsCycle(");
+        int pa = cycle.indexOf("AppClaim.applyFromFile(");
+        int pn = cycle.indexOf("announceHolds(ctx, userId, applied);");
+        int pr = cycle.indexOf("AppHeld.refresh(ctx);");
+        check("P1 the claims branch runs claimsCycle, which announces after applyFromFile and before AppHeld.refresh, "
+                + "all three under one lock",
+                claims.contains("claimsCycle(this, android.os.UserHandle.myUserId());")
+                        && !claims.contains("applyFromFile(") && !claims.contains("AppHeld.refresh(")
+                        && !claims.contains("announceHolds(")
+                        && cycle.startsWith("{\n        synchronized (CLAIMS_CYCLE_LOCK) {")
+                        && pa >= 0 && pn > pa && pr > pn && cycle.substring(0, pa).endsWith("AppClaim.Result applied = ")
+                        && cycle.indexOf("announceHolds(", pn + 1) < 0);
+        String an = body(cs, "static void announceHolds(");
+        check("P2 announceHolds reads the held list before posting, and posts with the package as the tag",
+                an.indexOf("AppHeld.heldNow(ctx)") > 0 && an.indexOf("nm.notify(e.getKey(), AppHoldNotice.NOTIF_ID,") > an.indexOf("AppHeld.heldNow(ctx)")
+                        && an.contains("new java.util.ArrayList<>(applied.held)")
+                        && an.contains("AppHoldNotice.toAnnounce(heldAgain, usedHere, noticed)")
+                        && an.contains("AppClaim.holdsOnRecord(ctx, userId)")
+                        && an.contains("nm.cancel(pkg, AppHoldNotice.NOTIF_ID)") && an.contains(".setAutoCancel(true)"));
+        List<String> leaks = logLeaks(claims + cycle + an);
+        check("P3 no Log call in the claims branch, claimsCycle or announceHolds prints a package, label or device "
+                + "(only literals and the counts)" + (leaks.isEmpty() ? "" : ": " + leaks), !an.isEmpty() && leaks.isEmpty());
 
         System.out.println();
         System.out.println("passed " + pass + ", failed " + fail);

@@ -31,6 +31,10 @@
 #   E3 the footnote keeps its full text and weight 1, and nothing makes it single-line, line-capped or ellipsized;
 #   B3-EMERGENCY-RESUME footerView is the footnote TextView, Emergency call is its sibling, enterResumeMode hides only
 #      footerView of the two;
+#   FIT (NWP-20270101-18; GateFit.java is compiled with the cases, C-FIT*): linkRow and bottomRow are FitRows; FitRow's
+#      onMeasure asks GateFit.stacks once and sets VERTICAL or HORIZONTAL in place (no setLayoutParams, no
+#      requestLayout); the gate frame holds a column of gateScroll (height 0, weight 1) then bottomRow, so Emergency
+#      call is on screen without a scroll, and gateRoot no longer holds bottomRow;
 #   B3-SCREENOFF-TROUBLE / B3-SCREENOFF-RESTORE closeScreenOffSurfaces dismisses and clears troubleSheet / restorePicker,
 #      and pickRestoreDevice keeps its list in restorePicker;
 #   B3-RESTORE-GENERATION closeScreenOffSurfaces counts gateSurfaceGen first, unconditionally, and nothing else does;
@@ -61,17 +65,31 @@
 #      that interrupts an animation never jumps, RF-002) and the scrim's alpha from dragFraction; a stale drag moves
 #      nothing; its top edge band is dp(GateShade.EDGE_DP), never a literal (NWP-20261206-28: C-SHADE-EDGE holds 96 dp,
 #      after a 32 dp band did not open the shade from the top on lynx 2026120603 and 96 dp did on 2026120604);
-#   SHADE-SETTLE the UP branch settles by GateShade.releaseOpens(gateFormLocked, ...) with the VelocityTracker's velocity
-#      and the fling threshold, CANCEL settles closed, and the tracker is obtained once and recycled on every end;
+#   SHADE-SETTLE the UP branch settles by GateShade.releaseOpens(gateFormLocked, ...) with the VelocityTracker's velocity,
+#      the panel's open extent (h + translationY), the fling threshold GateShade.FLING_DP_PER_S times the display's
+#      density and the minimum travel dp(GateShade.FLING_MIN_TRAVEL_DP); it never names getScaledMinimumFlingVelocity
+#      (NWP-20270101-06: that ~131 px/s threshold opened the shade on a short brush on lynx 2026121502; C-SHADE-FLING*
+#      hold the rule: a downward fling at SystemUI's 250 dp/s opens only past 48 dp of travel, else the half-way rule);
+#      CANCEL settles closed, and the tracker is obtained once and recycled on every end;
 #   SHADE-ANIM openGateShade and closeGateShade settle through settleGateShade, which animates the panel's translationY
 #      and the scrim's alpha over GateShade.SETTLE_MS and sets GONE only at the end of a current close;
 #   SHADE-BACK onBackPressed closes an open shade and does nothing else;
 #   SHADE-NO-SYSTEM ChooserActivity and GateShade name no expandNotificationsPanel, expandSettingsPanel or
 #      EXPAND_STATUS_BAR; GateShade, the shade builder and GateFrame name no StatusBarManager or DISABLE_NONE; both
 #      status-bar masks still hold DISABLE_EXPAND (2 lines);
-#   SHADE-BRIGHTNESS the slider writes SCREEN_BRIGHTNESS through toSetting on a user's move only, Auto (a GateSwitch)
-#      writes SCREEN_BRIGHTNESS_MODE 1/0, each write caught and logged without a value; the read sets both, writing
-#      nothing;
+#   SHADE-BRIGHTNESS (NWP-20270101-05; C-SHADE-GAMMA* hold GateShade.toBar and toLinear, SystemUI's gamma curve) the
+#      manifest holds CONTROL_DISPLAY_BRIGHTNESS once; readShadeBrightness reads getBrightnessInfo() and sets the bar
+#      through toBar, and names SCREEN_BRIGHTNESS_MODE (Auto) and no other SCREEN_BRIGHTNESS; a user's move only, past
+#      the fromUser/shadeReading guard, writes setTemporaryBrightness, and onStopTrackingTouch writes setBrightness, each
+#      through toLinear in its own try; no putInt of SCREEN_BRIGHTNESS is left in ChooserActivity; Auto (a GateSwitch)
+#      writes SCREEN_BRIGHTNESS_MODE 1/0; prepareGateShade starts listenShadeBrightness (route a, then b, then the
+#      timer c, by reflected field names), whose listener re-reads only this display, a VISIBLE shade and no finger on
+#      the bar; stopShadeBrightness unregisters it and stops the timer, at the current close's GONE and in onDestroy; no
+#      log there adds a value;
+#   SHADE-PULL (NWP-20261206-30, NWP-20261215-04) the receiver acts only in user 0 through onGateShadePull; the
+#      streamed status-bar pull follows the finger by the band drag's rules, and its PULL_END settles by releaseOpens
+#      with the same extent, GateShade.FLING_DP_PER_S times the density and dp(GateShade.FLING_MIN_TRAVEL_DP), never
+#      getScaledMinimumFlingVelocity (NWP-20270101-06);
 #   NWP-20261225-14 (docs/product-decisions.md 2026-12-03, the shade's Wi-Fi and Airplane mode tiles; GateShade's
 #   wifiSub, wifiSettled and airplaneSub are compiled with GateWifiName.java and GateAirplane.java,
 #   C-SHADE-TILE-WORDS, C-SHADE-WIFISUB, C-SHADE-WIFISETTLED, C-SHADE-AIRSUB):
@@ -132,10 +150,10 @@ cases() {
   local src="$1" d out rc f
   d=$(mktemp -d -p "$W") || return 3
   mkdir -p "$d/src/com/nowhere/chooser"
-  for f in GateClock GateFonts GateTroubleSheet GateShade; do
+  for f in GateClock GateFonts GateTroubleSheet GateShade GateFit; do
     [ -f "$src/$f.java" ] || { echo "--- FAIL C-MISSING: $f.java does not exist"; rm -rf "$d"; return 1; }
   done
-  for f in GateClock GateFonts GateTroubleSheet GateShade GatePalette PopupSheet GateWifiName GateAirplane; do cp "$src/$f.java" "$d/src/com/nowhere/chooser/"; done
+  for f in GateClock GateFonts GateTroubleSheet GateShade GateFit GatePalette PopupSheet GateWifiName GateAirplane; do cp "$src/$f.java" "$d/src/com/nowhere/chooser/"; done
   cp "$CASES_DIR/GateB3Cases.java" "$d/src/com/nowhere/chooser/"
   if ! "$JAVAC" -encoding UTF-8 -J-Djava.io.tmpdir="$W" -d "$d/out" \
       $(find "$CASES_DIR/stubs" -name '*.java') "$d"/src/com/nowhere/chooser/*.java >&2; then
@@ -317,12 +335,47 @@ pins() {
   need B3-EMERGENCY-RESUME "$all" 'footerView = ' 1 || bad=1
   need B3-EMERGENCY-RESUME "$oc" 'footerView = footer;' 1 || bad=1
   need B3-EMERGENCY-RESUME "$oc" 'bottomRow.addView(footer, ' 1 || bad=1
-  need B3-EMERGENCY-RESUME "$oc" 'gateRoot.addView(bottomRow, ' 1 || bad=1
+  need B3-EMERGENCY-RESUME "$oc" 'gateColumn.addView(bottomRow, ' 1 || bad=1
   b=$(meth "$caf" enterResumeMode)
   for x in 'bottomRow' 'emerg' 'gateRoot'; do
     n=$(printf '%s\n' "$b" | grep -cE "\\b$x\\b"); n=${n:-0}
     [ "$n" = 0 ] || { echo "--- FAIL B3-EMERGENCY-RESUME: enterResumeMode names $x"; bad=1; }
   done
+
+  # FIT (NWP-20270101-18) the two two-item rows stack when side by side they do not fit; the bottom line is under the scroll
+  need FIT "$oc" 'LinearLayout linkRow = new FitRow(this);' 1 || bad=1
+  need FIT "$oc" 'LinearLayout bottomRow = new FitRow(this);' 1 || bad=1
+  need FIT "$all" 'new FitRow(' 2 || bad=1
+  b=$(awk '/^    private static final class FitRow extends LinearLayout \{$/ { f = 1 } f { print } f && /^    }$/ { exit }' "$caf")
+  [ -n "$b" ] || { echo "--- FAIL FIT: no FitRow class in ChooserActivity"; bad=1; }
+  x=$(printf '%s\n' "$b" | awk '/ onMeasure\(int widthSpec, int heightSpec\) \{$/ { f = 1 } f { print } f && /^        }$/ { exit }')
+  need FIT "$x" 'protected void onMeasure(int widthSpec, int heightSpec) {' 1 || bad=1
+  need FIT "$x" 'GateFit.stacks(' 1 || bad=1
+  need FIT "$x" 'boolean stack = GateFit.stacks(startW, endW, MeasureSpec.getSize(widthSpec) - getPaddingLeft() - getPaddingRight());' 1 || bad=1
+  need FIT "$x" 'int want = stack ? LinearLayout.VERTICAL : LinearLayout.HORIZONTAL;' 1 || bad=1
+  need FIT "$x" 'VERTICAL' 1 || bad=1
+  need FIT "$x" 'HORIZONTAL' 1 || bad=1
+  need FIT "$x" 'setOrientation(want);' 1 || bad=1
+  need FIT "$x" 'start.measure(free, free);' 1 || bad=1
+  need FIT "$x" 'end.measure(free, free);' 1 || bad=1
+  need FIT "$x" 's.weight = stack ? 0f : 1f;' 1 || bad=1
+  need FIT "$x" 'e.gravity = stack ? Gravity.END : -1;' 1 || bad=1
+  need FIT "$x" 'setLayoutParams(' 0 || bad=1
+  need FIT "$x" 'requestLayout(' 0 || bad=1
+  before FIT "$x" 'setOrientation(want);' 'super.onMeasure(widthSpec, heightSpec);' || bad=1
+  need FIT "$oc" 'LinearLayout gateColumn = new LinearLayout(this);' 1 || bad=1
+  need FIT "$oc" 'gateColumn.setOrientation(LinearLayout.VERTICAL);' 1 || bad=1
+  need FIT "$oc" 'gateColumn.addView(' 2 || bad=1
+  need FIT "$oc" 'gateColumn.addView(gateScroll, new LinearLayout.LayoutParams(MATCH, 0, 1f));' 1 || bad=1
+  need FIT "$oc" 'gateColumn.addView(bottomRow, new LinearLayout.LayoutParams(MATCH, WRAP));' 1 || bad=1
+  before FIT "$oc" 'gateColumn.addView(gateScroll, ' 'gateColumn.addView(bottomRow, ' || bad=1
+  need FIT "$all" 'addView(bottomRow' 1 || bad=1
+  need FIT "$all" 'gateRoot.addView(bottomRow' 0 || bad=1
+  need FIT "$oc" 'gateFrame.addView(gateColumn);' 1 || bad=1
+  need FIT "$all" 'addView(gateScroll' 1 || bad=1
+  before FIT "$oc" 'gateFrame.addView(gateColumn);' 'gateFrame.addView(buildGateHandle(pal), ' || bad=1
+  before FIT "$oc" 'gateFrame.addView(gateColumn);' 'gateFrame.addView(gateShade, ' || bad=1
+  before FIT "$oc" 'bottomRow.addView(emerg, ' 'gateColumn.addView(bottomRow, ' || bad=1
 
   # B3-SCREENOFF-TROUBLE / -RESTORE
   b=$(meth "$caf" closeScreenOffSurfaces)
@@ -466,8 +519,12 @@ pins() {
 
   # SHADE-SETTLE a release settles by its fraction and velocity; a cancel closes; the tracker never leaks
   need SHADE-SETTLE "$gs" 'if (vt != null) { vt.computeCurrentVelocity(1000); vy = vt.getYVelocity(pointer); }' 1 || bad=1
-  need SHADE-SETTLE "$gs" 'float fling = android.view.ViewConfiguration.get(getContext()).getScaledMinimumFlingVelocity();' 1 || bad=1
-  need SHADE-SETTLE "$gs" 'settleGateShade(GateShade.releaseOpens(gateFormLocked, GateShade.dragFraction(h + gateShadePanel.getTranslationY(), h), vy, fling));' 1 || bad=1
+  # NWP-20270101-06: the fling threshold is SystemUI's shade threshold at the display's density, and a fling opens only
+  # past the minimum travel; the platform's minimum fling (about 131 px/s on lynx) opened the shade on a brush
+  need SHADE-SETTLE "$gs" 'float fling = GateShade.FLING_DP_PER_S * getContext().getResources().getDisplayMetrics().density;' 1 || bad=1
+  need SHADE-SETTLE "$gs" 'settleGateShade(GateShade.releaseOpens(gateFormLocked, GateShade.dragFraction(h + gateShadePanel.getTranslationY(), h), h + gateShadePanel.getTranslationY(), vy, fling, dp(GateShade.FLING_MIN_TRAVEL_DP)));' 1 || bad=1
+  need SHADE-SETTLE "$gs" 'getScaledMinimumFlingVelocity' 0 || bad=1
+  need SHADE-SETTLE "$gs" 'float fling = ' 1 || bad=1
   need SHADE-SETTLE "$gs" 'settleGateShade(' 2 || bad=1
   need SHADE-SETTLE "$gs" 'if (live) settleGateShade(false);' 1 || bad=1
   before SHADE-SETTLE "$gs" '} else if (a == android.view.MotionEvent.ACTION_UP) {' 'settleGateShade(GateShade.releaseOpens(' || bad=1
@@ -489,7 +546,7 @@ pins() {
   g1=$(printf '%s\n' "$b" | sed -n '2p' | sed -E 's/^[[:space:]]+//')
   [ "$g1" = 'final int gen = holdGateShade();' ] || { echo "--- FAIL SHADE-ANIM: settleGateShade's first statement is '$g1', want 'final int gen = holdGateShade();'"; bad=1; }
   need SHADE-ANIM "$b" 'gateShadePanel.animate().translationY(open ? 0f : -gateShadeHeight()).setDuration(GateShade.SETTLE_MS)' 1 || bad=1
-  need SHADE-ANIM "$b" '.withEndAction(() -> { if (!open && gen == gateShadeGen) gateShade.setVisibility(View.GONE); });' 1 || bad=1
+  need SHADE-ANIM "$b" '.withEndAction(() -> { if (!open && gen == gateShadeGen) { gateShade.setVisibility(View.GONE); stopShadeBrightness(); } });' 1 || bad=1
   need SHADE-ANIM "$b" 'gateShadeScrim.animate().alpha(open ? GateShade.SCRIM_ALPHA : 0f).setDuration(GateShade.SETTLE_MS);' 1 || bad=1
   need SHADE-ANIM "$all" 'gateShade.setVisibility(View.GONE)' 1 || bad=1
   b=$(meth "$caf" holdGateShade)
@@ -546,7 +603,12 @@ pins() {
   need SHADE-PULL "$b" 'boolean live = shadePullGen == gateShadeGen && gateShadePanel != null && gateShadeScrim != null;' 1 || bad=1
   need SHADE-PULL "$b" 'float ty = GateShade.dragTranslation(shadePullStartTy, dy, h);' 1 || bad=1
   need SHADE-PULL "$b" 'settleGateShade(GateShade.releaseOpens(gateFormLocked,' 1 || bad=1
-  need SHADE-PULL "$b" 'GateShade.dragFraction(h + gateShadePanel.getTranslationY(), h), vy, fling));' 1 || bad=1
+  need SHADE-PULL "$b" 'GateShade.dragFraction(h + gateShadePanel.getTranslationY(), h),' 1 || bad=1
+  need SHADE-PULL "$b" 'h + gateShadePanel.getTranslationY(), vy, fling, dp(GateShade.FLING_MIN_TRAVEL_DP)));' 1 || bad=1
+  need SHADE-PULL "$b" 'float fling = GateShade.FLING_DP_PER_S * getResources().getDisplayMetrics().density;' 1 || bad=1
+  need SHADE-PULL "$b" 'float fling = ' 1 || bad=1
+  need SHADE-PULL "$b" 'getScaledMinimumFlingVelocity' 0 || bad=1
+  before SHADE-PULL "$b" 'float fling = GateShade.FLING_DP_PER_S' 'settleGateShade(GateShade.releaseOpens(gateFormLocked,' || bad=1
   need SHADE-PULL "$b" 'settleGateShade(false);' 1 || bad=1
   need SHADE-PULL "$b" 'setVisibility' 0 || bad=1
   before SHADE-PULL "$b" 'pullTakes(' 'prepareGateShade()' || bad=1
@@ -563,23 +625,97 @@ PY
     [ "$n" = ok ] || { echo "--- FAIL SHADE-PULL: the manifest's GateShadePullReceiver is not one exported receiver behind STATUS_BAR_SERVICE ($n)"; bad=1; }
   fi
 
-  # SHADE-BRIGHTNESS user 0's brightness and mode, caught, no value logged
-  need SHADE-BRIGHTNESS "$bs" 'android.provider.Settings.System.putInt(getContentResolver(), android.provider.Settings.System.SCREEN_BRIGHTNESS, GateShade.toSetting(p));' 1 || bad=1
+  # SHADE-BRIGHTNESS (NWP-20270101-05) the display's brightness, SystemUI's curve and writes, caught, no value logged
+  x="$src/AndroidManifest.xml"; [ -f "$x" ] || x="$root/core/chooser/AndroidManifest.xml"
+  f=$(sed -e 's/<!--.*-->//' -e '/<!--/,/-->/d' "$x")
+  need SHADE-BRIGHTNESS "$f" '<uses-permission android:name="android.permission.CONTROL_DISPLAY_BRIGHTNESS"/>' 1 || bad=1
+  need SHADE-BRIGHTNESS "$f" 'CONTROL_DISPLAY_BRIGHTNESS' 1 || bad=1
   need SHADE-BRIGHTNESS "$bs" 'android.provider.Settings.System.putInt(getContentResolver(), android.provider.Settings.System.SCREEN_BRIGHTNESS_MODE, on ? 1 : 0);' 1 || bad=1
-  need SHADE-BRIGHTNESS "$bs" 'putInt(' 2 || bad=1
-  need SHADE-BRIGHTNESS "$bs" 'try {' 2 || bad=1
-  need SHADE-BRIGHTNESS "$bs" '} catch (Throwable t) {' 2 || bad=1
-  need SHADE-BRIGHTNESS "$bs" 'if (!fromUser || shadeReading) return;' 1 || bad=1
+  need SHADE-BRIGHTNESS "$bs" 'putInt(' 1 || bad=1
   need SHADE-BRIGHTNESS "$bs" 'if (shadeReading) return;' 1 || bad=1
   need SHADE-BRIGHTNESS "$bs" 'shadeAuto = GateSwitch.style(new android.widget.Switch(this), GatePalette.active());' 1 || bad=1
   need SHADE-BRIGHTNESS "$bs" 'bLabel.setText(GateShade.BRIGHTNESS);' 1 || bad=1
   need SHADE-BRIGHTNESS "$bs" 'aLabel.setText(GateShade.AUTO);' 1 || bad=1
+  need SHADE-BRIGHTNESS "$bs" 'shadeBrightness.setMax(GateShade.SLIDER_MAX);' 1 || bad=1
+  n=$(printf '%s\n' "$all" | grep -cE 'putInt\([^;]*SCREEN_BRIGHTNESS([^_]|$)'); n=${n:-0}
+  [ "$n" = 0 ] || { echo "--- FAIL SHADE-BRIGHTNESS: $n putInt(s) of SCREEN_BRIGHTNESS in ChooserActivity"; bad=1; }
+  # the slider's listener: a user's move past the guard writes the temporary level; the release stores it
+  printf '%s\n' "$bs" | perl -0ne 'exit(/public void onProgressChanged\(android\.widget\.SeekBar sb, int p, boolean fromUser\) \{\n\s*if \(!fromUser \|\| shadeReading\) return;\n\s*writeShadeBrightnessTemporary\(p\);\n\s*if \(!shadeTracking\) writeShadeBrightness\(p\);\n\s*\}/ ? 0 : 1)' \
+    || { echo "--- FAIL SHADE-BRIGHTNESS: onProgressChanged does not write the temporary level past the fromUser guard only"; bad=1; }
+  printf '%s\n' "$bs" | perl -0ne 'exit(/public void onStartTrackingTouch\(android\.widget\.SeekBar sb\) \{\n\s*shadeTracking = true;\n\s*\}/ ? 0 : 1)' \
+    || { echo "--- FAIL SHADE-BRIGHTNESS: onStartTrackingTouch does not mark the finger"; bad=1; }
+  printf '%s\n' "$bs" | perl -0ne 'exit(/public void onStopTrackingTouch\(android\.widget\.SeekBar sb\) \{\n\s*shadeTracking = false;\n\s*writeShadeBrightness\(sb\.getProgress\(\)\);\n\s*\}/ ? 0 : 1)' \
+    || { echo "--- FAIL SHADE-BRIGHTNESS: onStopTrackingTouch does not store the level (setBrightness)"; bad=1; }
+  need SHADE-BRIGHTNESS "$all" 'writeShadeBrightnessTemporary(' 2 || bad=1
+  need SHADE-BRIGHTNESS "$all" 'writeShadeBrightness(' 3 || bad=1
+  b=$(meth "$caf" writeShadeBrightnessTemporary)
+  need SHADE-BRIGHTNESS "$b" '.setTemporaryBrightness(' 1 || bad=1
+  need SHADE-BRIGHTNESS "$b" 'getDisplay().getDisplayId(), GateShade.toLinear(bar, shadeBrightMin, shadeBrightMax));' 1 || bad=1
+  need SHADE-BRIGHTNESS "$b" 'try {' 1 || bad=1
+  need SHADE-BRIGHTNESS "$b" 'android.util.Log.w("NowhereChooser", "gate shade: brightness not written");' 1 || bad=1
+  b=$(meth "$caf" writeShadeBrightness)
+  need SHADE-BRIGHTNESS "$b" '.setBrightness(' 1 || bad=1
+  need SHADE-BRIGHTNESS "$b" 'getDisplay().getDisplayId(), GateShade.toLinear(bar, shadeBrightMin, shadeBrightMax));' 1 || bad=1
+  need SHADE-BRIGHTNESS "$b" 'try {' 1 || bad=1
+  need SHADE-BRIGHTNESS "$b" 'android.util.Log.w("NowhereChooser", "gate shade: brightness not written");' 1 || bad=1
+  need SHADE-BRIGHTNESS "$all" '.setTemporaryBrightness(' 1 || bad=1
+  need SHADE-BRIGHTNESS "$all" '.setBrightness(' 1 || bad=1
+  # the read: BrightnessInfo through toBar; Auto from the mode; nothing written
   b=$(meth "$caf" readShadeBrightness)
-  need SHADE-BRIGHTNESS "$b" 'shadeBrightness.setProgress(GateShade.fromSetting(v));' 1 || bad=1
+  need SHADE-BRIGHTNESS "$b" 'info = getDisplay().getBrightnessInfo();' 1 || bad=1
+  need SHADE-BRIGHTNESS "$b" 'shadeBrightness.setProgress(GateShade.toBar(info.brightness, shadeBrightMin, shadeBrightMax));' 1 || bad=1
+  need SHADE-BRIGHTNESS "$b" 'shadeBrightMin = info.brightnessMinimum;' 1 || bad=1
+  need SHADE-BRIGHTNESS "$b" 'shadeBrightMax = info.brightnessMaximum;' 1 || bad=1
+  need SHADE-BRIGHTNESS "$b" 'SCREEN_BRIGHTNESS' 1 || bad=1
+  need SHADE-BRIGHTNESS "$b" 'android.provider.Settings.System.SCREEN_BRIGHTNESS_MODE, 0);' 1 || bad=1
   need SHADE-BRIGHTNESS "$b" 'shadeAuto.setChecked(mode == 1);' 1 || bad=1
   need SHADE-BRIGHTNESS "$b" 'putInt(' 0 || bad=1
-  n=$(printf '%s\n%s\n' "$bs" "$b" | grep -E 'Log\.[a-z]\(' | grep -c '+'); n=${n:-0}
-  [ "$n" = 0 ] || { echo "--- FAIL SHADE-BRIGHTNESS: $n log line(s) in the shade add a value"; bad=1; }
+  need SHADE-BRIGHTNESS "$b" 'setBrightness(' 0 || bad=1
+  need SHADE-BRIGHTNESS "$b" 'setTemporaryBrightness(' 0 || bad=1
+  need SHADE-BRIGHTNESS "$b" 'android.util.Log.w("NowhereChooser", "gate shade: brightness not read");' 1 || bad=1
+  before SHADE-BRIGHTNESS "$b" 'if (info == null) {' 'shadeReading = true;' || bad=1
+  # the display listener: started by every open, by reflected field names in route order, then the timer
+  b=$(meth "$caf" prepareGateShade)
+  need SHADE-BRIGHTNESS "$b" 'listenShadeBrightness();' 1 || bad=1
+  need SHADE-BRIGHTNESS "$all" 'listenShadeBrightness()' 2 || bad=1
+  b=$(meth "$caf" listenShadeBrightness)
+  need SHADE-BRIGHTNESS "$b" 'if (shadeBrightRx != null || shadeBrightPolling) return;' 1 || bad=1
+  need SHADE-BRIGHTNESS "$b" '.getField("EVENT_TYPE_DISPLAY_BRIGHTNESS").get(null)).longValue();' 1 || bad=1
+  need SHADE-BRIGHTNESS "$b" '.getField("PRIVATE_EVENT_FLAG_DISPLAY_BRIGHTNESS").get(null)).longValue();' 1 || bad=1
+  need SHADE-BRIGHTNESS "$b" '.getField("EVENT_FLAG_DISPLAY_CHANGED").get(null)).longValue();' 1 || bad=1
+  need SHADE-BRIGHTNESS "$b" 'android.hardware.display.DisplayManager.DisplayListener.class, android.os.Handler.class, long.class);' 1 || bad=1
+  need SHADE-BRIGHTNESS "$b" 'android.hardware.display.DisplayManager.DisplayListener.class, android.os.Handler.class, long.class, long.class);' 1 || bad=1
+  need SHADE-BRIGHTNESS "$b" 'reg.invoke(dm, rx, shadeBrightHandler, brightness);' 1 || bad=1
+  need SHADE-BRIGHTNESS "$b" 'reg.invoke(dm, rx, shadeBrightHandler, changed, brightness);' 1 || bad=1
+  need SHADE-BRIGHTNESS "$b" 'shadeBrightRx = rx;' 2 || bad=1
+  need SHADE-BRIGHTNESS "$b" 'shadeBrightPolling = true;' 1 || bad=1
+  need SHADE-BRIGHTNESS "$b" 'shadeBrightHandler.postDelayed(shadeBrightTick, SHADE_BRIGHT_POLL_MS);' 1 || bad=1
+  before SHADE-BRIGHTNESS "$b" '"EVENT_TYPE_DISPLAY_BRIGHTNESS"' '"PRIVATE_EVENT_FLAG_DISPLAY_BRIGHTNESS"' || bad=1
+  before SHADE-BRIGHTNESS "$b" '"gate shade: brightness-route-a"' '"PRIVATE_EVENT_FLAG_DISPLAY_BRIGHTNESS"' || bad=1
+  before SHADE-BRIGHTNESS "$b" '"gate shade: brightness-route-b"' 'shadeBrightPolling = true;' || bad=1
+  before SHADE-BRIGHTNESS "$b" 'shadeBrightPolling = true;' '"gate shade: brightness-route-c"' || bad=1
+  need SHADE-BRIGHTNESS "$b" 'if (d == null || id != d.getDisplayId()) return;' 1 || bad=1
+  need SHADE-BRIGHTNESS "$b" 'if (gateShade == null || gateShade.getVisibility() != View.VISIBLE || shadeTracking) return;' 1 || bad=1
+  n=$(printf '%s\n' "$all" | grep -cE 'DisplayManager\.(PRIVATE_)?EVENT_(TYPE|FLAG)_DISPLAY_BRIGHTNESS'); n=${n:-0}
+  [ "$n" = 0 ] || { echo "--- FAIL SHADE-BRIGHTNESS: $n line(s) name a DisplayManager brightness constant directly, not by reflection"; bad=1; }
+  # the timer re-reads only on a VISIBLE shade with no finger on the bar, and ends with it
+  printf '%s\n' "$all" | perl -0ne 'exit(/public void run\(\) \{\n\s*if \(!shadeBrightPolling\) return;\n\s*if \(gateShade == null \|\| gateShade\.getVisibility\(\) != View\.VISIBLE\) \{ stopShadeBrightness\(\); return; \}\n\s*if \(!shadeTracking\) readShadeBrightness\(\);\n\s*shadeBrightHandler\.postDelayed\(this, SHADE_BRIGHT_POLL_MS\);\n\s*\}/ ? 0 : 1)' \
+    || { echo "--- FAIL SHADE-BRIGHTNESS: the brightness timer does not re-read only while the shade is VISIBLE and no finger holds the bar"; bad=1; }
+  # the stop: the listener unregistered, the timer's state cleared before its callbacks are removed
+  b=$(meth "$caf" stopShadeBrightness)
+  need SHADE-BRIGHTNESS "$b" '.unregisterDisplayListener(shadeBrightRx);' 1 || bad=1
+  need SHADE-BRIGHTNESS "$b" 'shadeBrightRx = null;' 1 || bad=1
+  need SHADE-BRIGHTNESS "$b" 'shadeBrightHandler.removeCallbacks(shadeBrightTick);' 1 || bad=1
+  before SHADE-BRIGHTNESS "$b" 'shadeBrightPolling = false;' 'shadeBrightHandler.removeCallbacks(shadeBrightTick);' || bad=1
+  b=$(meth "$caf" onDestroy)
+  need SHADE-BRIGHTNESS "$b" 'stopShadeBrightness();' 1 || bad=1
+  b=$(meth "$caf" settleGateShade)
+  need SHADE-BRIGHTNESS "$b" 'gateShade.setVisibility(View.GONE); stopShadeBrightness();' 1 || bad=1
+  need SHADE-BRIGHTNESS "$all" 'stopShadeBrightness();' 3 || bad=1
+  n=$(for x in readShadeBrightness writeShadeBrightnessTemporary writeShadeBrightness listenShadeBrightness stopShadeBrightness; do
+        meth "$caf" "$x"; done | grep -E 'Log\.[a-z]\(' | grep -c '+'); n=${n:-0}
+  n2=$(printf '%s\n' "$bs" | grep -E 'Log\.[a-z]\(' | grep -c '+'); n=$((n + ${n2:-0}))
+  [ "$n" = 0 ] || { echo "--- FAIL SHADE-BRIGHTNESS: $n log line(s) in the shade's brightness add a value"; bad=1; }
 
   # SHADE-TILES (NWP-20261225-14): the Wi-Fi and Airplane mode tiles, under the date and above Brightness
   need SHADE-TILES "$bs" 'panel.addView(tiles, tilesLp);' 1 || bad=1
@@ -727,18 +863,22 @@ echo "== the B3 gate: GateClock, GateFonts, GateTroubleSheet, the B3 roles, Choo
 out=$(check_all "$SRC"); rc=$?
 printf '%s\n' "$out"
 [ "$rc" -eq 0 ] || { echo "FAILED"; exit 1; }
-echo "ok: cases + pins K1-K2 C1-C3 T1-T4 O1 E1-E3 F1 P1 B3-EMERGENCY-RESUME B3-SCREENOFF-TROUBLE B3-SCREENOFF-RESTORE B3-RESTORE-GENERATION B3-TOUCH SHADE-TOPBAR SHADE-ROUND SHADE-ORDER SHADE-ROUTE SHADE-OPEN SHADE-CLOSE SHADE-DRAG SHADE-SETTLE SHADE-ANIM SHADE-BACK SHADE-NO-SYSTEM SHADE-BRIGHTNESS SHADE-TILES SHADE-WIFI-FOLLOW SHADE-PULL"
+echo "ok: cases + pins K1-K2 C1-C3 T1-T4 O1 E1-E3 F1 P1 B3-EMERGENCY-RESUME FIT B3-SCREENOFF-TROUBLE B3-SCREENOFF-RESTORE B3-RESTORE-GENERATION B3-TOUCH SHADE-TOPBAR SHADE-ROUND SHADE-ORDER SHADE-ROUTE SHADE-OPEN SHADE-CLOSE SHADE-DRAG SHADE-SETTLE SHADE-ANIM SHADE-BACK SHADE-NO-SYSTEM SHADE-BRIGHTNESS SHADE-TILES SHADE-WIFI-FOLLOW SHADE-PULL"
 [ "$MUTATE" = yes ] || exit 0
 
 command -v perl >/dev/null 2>&1 || { echo "FAIL: --mutate needs perl, and there is none -- refusing to report" >&2; exit 1; }
 echo "== mutations (each must be CONVICTED by its own assertion; a mutant that does not apply or compile is a failure)"
 # mut <label> <file basename> <the assertion(s) that must convict it, ';'-separated: each must fail> <perl-expr>
 mut() {
-  local d rc out want miss=""
+  local d rc out want miss="" orig="$SRC/$2"
+  total=$((total+1))
   d=$(mktemp -d -p "$W") || return 1
   cp "$SRC"/*.java "$d/"
+  # NWP-20270101-05: the manifest too, so a mutant can take a line out of it (pins read $d's copy before the tree's)
+  cp "$root/core/chooser/AndroidManifest.xml" "$d/"
+  [ "$2" = AndroidManifest.xml ] && orig="$root/core/chooser/AndroidManifest.xml"
   if ! perl -0pi -e "$4" "$d/$2"; then echo "  ERROR     $1 -- perl failed"; rm -rf "$d"; return 1; fi
-  if cmp -s "$SRC/$2" "$d/$2"; then echo "  INERT     $1 -- the mutation changed nothing"; rm -rf "$d"; return 1; fi
+  if cmp -s "$orig" "$d/$2"; then echo "  INERT     $1 -- the mutation changed nothing"; rm -rf "$d"; return 1; fi
   out=$(check_all "$d" 2>&1); rc=$?
   rm -rf "$d"
   case "$rc" in
@@ -754,7 +894,7 @@ mut() {
   echo "  WRONG     $1 -- it failed, but not on$miss:"; printf '%s\n' "$out" | grep -F -- '--- FAIL' | head -3
   return 1
 }
-fails=0
+fails=0 total=0
 mut "X1 minutes' setFormat24Hour dropped"        GateClock.java        "C-CLOCK-MINUTES"   's/(t\.setFormat12Hour\(MINUTE\);\n)\s*t\.setFormat24Hour\(MINUTE\);\n/$1/' || fails=$((fails+1))
 mut "X2 the date skeleton without the weekday"  GateClock.java        "C-CLOCK-SKELETON"  's/DATE_SKELETON = "EEEEMMMMd";/DATE_SKELETON = "MMMMd";/' || fails=$((fails+1))
 mut "X3 Restore offered with multi-device off"   GateTroubleSheet.java "C-TROUBLE-OFF"     's/if \(multiDevice\) options\.add/options.add/' || fails=$((fails+1))
@@ -800,6 +940,12 @@ mut "M19 DATE_INK_TOP_SP plus 2"               GateClock.java        "C-CLOCK-FO
 mut "M20 DATE_TOP_SP back to 6"                GateClock.java        "C-CLOCK-EVEN"      's/static final float DATE_TOP_SP = [^;]*;/static final float DATE_TOP_SP = 6f;/' || fails=$((fails+1))
 mut "M21 the block's top padding back to 0"    ChooserActivity.java  "C1"                's/block\.setPadding\(dp\(28\), spPx\(GateClock\.CLOCK_TOP_SP\), dp\(28\), 0\);/block.setPadding(dp(28), 0, dp(28), 0);/' || fails=$((fails+1))
 mut "M22 the date's margin back to dp(6)"      ChooserActivity.java  "C1"                's/dateLp\.topMargin = spPx\(GateClock\.DATE_TOP_SP\);/dateLp.topMargin = dp(6);/' || fails=$((fails+1))
+# NWP-20270101-18: the two-item rows stack when they do not fit; the bottom line sits under the scroll.
+mut "FIT-M1 stacks always false"                 GateFit.java          "C-FIT over"        's/return startW \+ endW > availW;/return false;/' || fails=$((fails+1))
+mut "FIT-M2 a row that just fits stacks"         GateFit.java          "C-FIT fits"        's/startW \+ endW > availW/startW + endW >= availW/' || fails=$((fails+1))
+mut "FIT-M3 bottomRow back into gateRoot"        ChooserActivity.java  "FIT"               's/\n\s*gateColumn\.addView\(bottomRow, [^\n]*//; s/(\n(\s*)bottomRow\.addView\(emerg, [^\n]*)/$1\n$2gateRoot.addView(bottomRow, new LinearLayout.LayoutParams(MATCH, WRAP));/' || fails=$((fails+1))
+mut "FIT-M4 linkRow a plain LinearLayout"        ChooserActivity.java  "FIT"               's/LinearLayout linkRow = new FitRow\(this\);/LinearLayout linkRow = new LinearLayout(this);/' || fails=$((fails+1))
+mut "FIT-M5 onMeasure never sets VERTICAL"       ChooserActivity.java  "FIT"               's/int want = stack \? LinearLayout\.VERTICAL : LinearLayout\.HORIZONTAL;/int want = LinearLayout.HORIZONTAL;/' || fails=$((fails+1))
 mut "M10 Emergency call wraps to two lines"      ChooserActivity.java  "E2"                's/\n\s*emerg\.setSingleLine\(true\);//' || fails=$((fails+1))
 # NWP-20261224-07: the gate shade (docs/product-decisions.md 2026-12-03).
 mut "SHADE-M1 a control left in the top bar"     ChooserActivity.java  "SHADE-TOPBAR"      's/(\n(\s*)topBar\.addView\(title, titleLp\);)/$1\n$2topBar.addView(new View(this), new LinearLayout.LayoutParams(dp(44), dp(44)));/' || fails=$((fails+1))
@@ -810,8 +956,21 @@ mut "SHADE-M5 lockGateForm leaves the shade open" ChooserActivity.java "SHADE-CL
 mut "SHADE-M6 a screen-off leaves the shade open" ChooserActivity.java "SHADE-CLOSE"       's/\n\s*closeGateShade\(\); \/\/ NWP-20261224-07: a screen-off[^\n]*//' || fails=$((fails+1))
 mut "SHADE-M7 the shade expands the system shade" ChooserActivity.java "SHADE-NO-SYSTEM"   's/(\n(\s*)gateShade\.bringToFront\(\);)/$1\n$2((android.app.StatusBarManager) getSystemService("statusbar")).expandNotificationsPanel();/' || fails=$((fails+1))
 mut "SHADE-M8 DISABLE_EXPAND out of the boot mask" ChooserActivity.java "SHADE-NO-SYSTEM"   's/(final int sbMask = )android\.app\.StatusBarManager\.DISABLE_EXPAND\n\s*\| /$1/' || fails=$((fails+1))
-mut "SHADE-M9 toSetting unclamped (0 written)"   GateShade.java        "C-SHADE-BRIGHTNESS" 's/int p = Math\.max\(0, Math\.min\(100, pct\)\);/int p = pct; if (p <= 0) return 0;/' || fails=$((fails+1))
+mut "SHADE-M9 toLinear unclamped (below min)"    GateShade.java        "C-SHADE-GAMMA clamp" 's/int b = Math\.max\(0, Math\.min\(SLIDER_MAX, bar\)\);/int b = bar;/' || fails=$((fails+1))
 mut "SHADE-M10 Auto writes SCREEN_BRIGHTNESS"    ChooserActivity.java  "SHADE-BRIGHTNESS"  's/Settings\.System\.SCREEN_BRIGHTNESS_MODE, on \? 1 : 0\)/Settings.System.SCREEN_BRIGHTNESS, on ? 1 : 0)/' || fails=$((fails+1))
+# NWP-20270101-05: the bar on the display's brightness, SystemUI's curve and writes.
+mut "BRIGHT-M1 toBar linear"                      GateShade.java        "C-SHADE-GAMMA knee" 's/double g = x <= 1f \? Math\.sqrt\(x\) \* GAMMA_R : GAMMA_A \* Math\.log\(x - GAMMA_B\) \+ GAMMA_C;/double g = norm;/' || fails=$((fails+1))
+mut "BRIGHT-M2 toLinear without the exp branch"   GateShade.java        "C-SHADE-GAMMA trip" 's/double y = x <= GAMMA_R \? \(x \/ GAMMA_R\) \* \(x \/ GAMMA_R\) : Math\.exp\(\(x - GAMMA_C\) \/ GAMMA_A\) \+ GAMMA_B;/double y = (x \/ GAMMA_R) * (x \/ GAMMA_R);/' || fails=$((fails+1))
+mut "BRIGHT-M3 the read back on SCREEN_BRIGHTNESS" ChooserActivity.java "SHADE-BRIGHTNESS"  's/GateShade\.toBar\(info\.brightness, shadeBrightMin, shadeBrightMax\)/GateShade.toBar(android.provider.Settings.System.getInt(getContentResolver(), android.provider.Settings.System.SCREEN_BRIGHTNESS, 128) \/ 255f, 0f, 1f)/' || fails=$((fails+1))
+mut "BRIGHT-M4 the release stores nothing"        ChooserActivity.java  "SHADE-BRIGHTNESS"  's/(shadeTracking = false;)\n\s*writeShadeBrightness\(sb\.getProgress\(\)\);/$1/' || fails=$((fails+1))
+mut "BRIGHT-M5 the manifest line removed"         AndroidManifest.xml   "SHADE-BRIGHTNESS"  's/\n\s*<uses-permission android:name="android\.permission\.CONTROL_DISPLAY_BRIGHTNESS"\/>//' || fails=$((fails+1))
+mut "BRIGHT-M6 a non-user change writes"          ChooserActivity.java  "SHADE-BRIGHTNESS"  's/if \(!fromUser \|\| shadeReading\) return;\n(\s*)writeShadeBrightnessTemporary\(p\);/if (shadeReading) return;\n${1}writeShadeBrightnessTemporary(p);/' || fails=$((fails+1))
+mut "BRIGHT-M7 the display listener never unregistered" ChooserActivity.java "SHADE-BRIGHTNESS" 's/\n\s*getSystemService\(android\.hardware\.display\.DisplayManager\.class\)\.unregisterDisplayListener\(shadeBrightRx\);//' || fails=$((fails+1))
+mut "BRIGHT-M8 route a's field name dropped"      ChooserActivity.java  "SHADE-BRIGHTNESS"  's/\.getField\("EVENT_TYPE_DISPLAY_BRIGHTNESS"\)/.getField("EVENT_FLAG_DISPLAY_CHANGED")/' || fails=$((fails+1))
+mut "BRIGHT-M9 route b's method a three-argument one" ChooserActivity.java "SHADE-BRIGHTNESS" 's/android\.os\.Handler\.class, long\.class, long\.class\);/android.os.Handler.class, long.class);/; s/reg\.invoke\(dm, rx, shadeBrightHandler, changed, brightness\);/reg.invoke(dm, rx, shadeBrightHandler, changed | brightness);/' || fails=$((fails+1))
+mut "BRIGHT-M10 the timer never stopped"          ChooserActivity.java  "SHADE-BRIGHTNESS"  's/(shadeBrightPolling = false;)\n\s*shadeBrightHandler\.removeCallbacks\(shadeBrightTick\);/$1/' || fails=$((fails+1))
+mut "BRIGHT-M11 the close's GONE keeps listening" ChooserActivity.java  "SHADE-BRIGHTNESS"  's/gateShade\.setVisibility\(View\.GONE\); stopShadeBrightness\(\);/gateShade.setVisibility(View.GONE);/' || fails=$((fails+1))
+mut "BRIGHT-M12 the listener re-reads under a finger" ChooserActivity.java "SHADE-BRIGHTNESS" 's/ \|\| gateShade\.getVisibility\(\) != View\.VISIBLE \|\| shadeTracking\) return;/) return;/' || fails=$((fails+1))
 mut "SHADE-M11 Back escapes the gate"            ChooserActivity.java  "SHADE-BACK"        's/(if \(gateShade != null && gateShade\.getVisibility\(\) == View\.VISIBLE\) closeGateShade\(\);)/$1\n        else super.onBackPressed();/' || fails=$((fails+1))
 mut "SHADE-M12 the handle opens without the guard" ChooserActivity.java "SHADE-OPEN"        's/hit\.setOnClickListener\(v -> openGateShade\(\)\);/hit.setOnClickListener(v -> gateShade.setVisibility(View.VISIBLE));/' || fails=$((fails+1))
 mut "SHADE-M13 the buttons lose their round surface" ChooserActivity.java "SHADE-ROUND"    's/\n\s*disc\.setBackground\(round\);//' || fails=$((fails+1))
@@ -819,7 +978,7 @@ mut "SHADE-M14 the bare control back in the cell"  ChooserActivity.java "SHADE-R
 mut "SHADE-M15 the disc a square"                ChooserActivity.java  "SHADE-ROUND"       's/\n\s*round\.setShape\(GradientDrawable\.OVAL\);//' || fails=$((fails+1))
 # NWP-20261225-13: the shade follows the finger.
 mut "D1 dragFraction without the clamp"         GateShade.java        "C-SHADE-DRAG"      's/return Math\.max\(0f, Math\.min\(1f, travelPx \/ shadeHeightPx\)\);/return travelPx \/ shadeHeightPx;/' || fails=$((fails+1))
-mut "D2 settlesOpen ignores the velocity"       GateShade.java        "C-SHADE-SETTLE fling" 's/\n\s*if \(velocityPxPerS >= flingPxPerS\) return true;\n\s*if \(velocityPxPerS <= -flingPxPerS\) return false;//' || fails=$((fails+1))
+mut "D2 settlesOpen ignores the velocity"       GateShade.java        "C-SHADE-SETTLE fling" 's/\n\s*if \(velocityPxPerS >= flingPxPerS && openPx >= minTravelPx\) return true;\n\s*if \(velocityPxPerS <= -flingPxPerS\) return false;//' || fails=$((fails+1))
 mut "D3 the half-way threshold 0.9"             GateShade.java        "C-SHADE-SETTLE slow" 's/return fraction >= 0\.5f;/return fraction >= 0.9f;/' || fails=$((fails+1))
 mut "D4 the swipe opens the shade at once"      ChooserActivity.java  "SHADE-DRAG"        's/if \(GateShade\.opensOnSwipe\(downY, dy, dx, dp\(GateShade\.EDGE_DP\), slop\) && prepareGateShade\(\)\) \{/if (GateShade.opensOnSwipe(downY, dy, dx, dp(GateShade.EDGE_DP), slop)) { openGateShade();/' || fails=$((fails+1))
 mut "D5 a release always settles open"          ChooserActivity.java  "SHADE-SETTLE"      's/settleGateShade\(GateShade\.releaseOpens\(gateFormLocked, GateShade[^;]*\)\);/settleGateShade(true);/' || fails=$((fails+1))
@@ -844,8 +1003,15 @@ mut "PULL-M5 another pull's broadcast taken"      GateShade.java        "C-SHADE
 mut "PULL-M6 no phase ignored"                    GateShade.java        "C-SHADE-PULLPHASE" 's/if \(raw == null\) return PULL_OPEN;/if (raw == null) return null;/' || fails=$((fails+1))
 mut "PULL-M7 an unknown phase read as cancel"     GateShade.java        "C-SHADE-PULLPHASE" 's/default: return null;/default: return PULL_CANCEL;/' || fails=$((fails+1))
 mut "PULL-M8 the pull ignores the stream order"   ChooserActivity.java  "SHADE-PULL"        's/\n\s*if \(!GateShade\.pullTakes\(phase, pull, seq, shadePullId, shadePullSeq\)\) return;//' || fails=$((fails+1))
-mut "PULL-M9 the release always opens"            ChooserActivity.java  "SHADE-PULL"        's/settleGateShade\(GateShade\.releaseOpens\(gateFormLocked,\n(\s*)GateShade\.dragFraction\(h \+ gateShadePanel\.getTranslationY\(\), h\), vy, fling\)\);/settleGateShade(true);/' || fails=$((fails+1))
+mut "PULL-M9 the release always opens"            ChooserActivity.java  "SHADE-PULL"        's/settleGateShade\(GateShade\.releaseOpens\(gateFormLocked,\n(\s*)GateShade\.dragFraction\(h \+ gateShadePanel\.getTranslationY\(\), h\),\n\s*h \+ gateShadePanel\.getTranslationY\(\), vy, fling, dp\(GateShade\.FLING_MIN_TRAVEL_DP\)\)\);/settleGateShade(true);/' || fails=$((fails+1))
 mut "PULL-M10 the pull starts from zero"          ChooserActivity.java  "SHADE-PULL"        's/shadePullStartTy = gateShadePanel\.getTranslationY\(\);/shadePullStartTy = 0f;/' || fails=$((fails+1))
+# NWP-20270101-06: a release opens the shade by fling only at SystemUI's threshold and past the minimum travel.
+mut "FLING-M1 settlesOpen ignores the travel"     GateShade.java        "C-SHADE-FLING brush" 's/if \(velocityPxPerS >= flingPxPerS && openPx >= minTravelPx\) return true;/if (velocityPxPerS >= flingPxPerS) return true;/' || fails=$((fails+1))
+mut "FLING-M2 FLING_DP_PER_S back to 50"          GateShade.java        "C-SHADE-FLING const" 's/static final float FLING_DP_PER_S = 250f;/static final float FLING_DP_PER_S = 50f;/' || fails=$((fails+1))
+mut "FLING-M3 the band on the platform's fling"   ChooserActivity.java  "SHADE-SETTLE"      's/float fling = GateShade\.FLING_DP_PER_S \* getContext\(\)\.getResources\(\)\.getDisplayMetrics\(\)\.density;/float fling = android.view.ViewConfiguration.get(getContext()).getScaledMinimumFlingVelocity();/' || fails=$((fails+1))
+mut "FLING-M4 the pull on the platform's fling"   ChooserActivity.java  "SHADE-PULL"        's/float fling = GateShade\.FLING_DP_PER_S \* getResources\(\)\.getDisplayMetrics\(\)\.density;/float fling = android.view.ViewConfiguration.get(this).getScaledMinimumFlingVelocity();/' || fails=$((fails+1))
+mut "FLING-M5 the pull passes no minimum travel"  ChooserActivity.java  "SHADE-PULL"        's/(\n\s*h \+ gateShadePanel\.getTranslationY\(\), vy, fling, )dp\(GateShade\.FLING_MIN_TRAVEL_DP\)\)\);/${1}0f));/' || fails=$((fails+1))
+mut "FLING-M6 the travel test strict"             GateShade.java        "C-SHADE-FLING edge" 's/openPx >= minTravelPx\) return true;/openPx > minTravelPx) return true;/' || fails=$((fails+1))
 # NWP-20261225-14: the shade's Wi-Fi and Airplane mode tiles (docs/product-decisions.md 2026-12-03).
 mut "TILES-M1 the tile row after the Brightness label" ChooserActivity.java "SHADE-TILES"     's/\n\s*panel\.addView\(tiles, tilesLp\);//; s/(\n(\s*)panel\.addView\(bLabel, bLabelLp\);)/$1\n$2panel.addView(tiles, tilesLp);/' || fails=$((fails+1))
 mut "TILES-M2 a tile set from the tapped value"   ChooserActivity.java  "SHADE-TILES"       's/showShadeWifi\(seen, raw\);/showShadeWifi(want, raw);/' || fails=$((fails+1))
@@ -880,4 +1046,4 @@ elif check_all "$d" >/dev/null 2>&1; then echo "  survived  control (a comment e
 else echo "  FAILED    control -- a comment edit broke the suite"; fails=$((fails+1))
 fi
 rm -rf "$d"
-[ "$fails" -eq 0 ] && echo "== all 97 mutations convicted, the control survived" || { echo "== $fails mutation(s) or the control not right"; exit 1; }
+[ "$fails" -eq 0 ] && echo "== all $total mutations convicted, the control survived" || { echo "== $fails mutation(s) or the control not right"; exit 1; }

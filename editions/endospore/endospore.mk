@@ -157,7 +157,7 @@ PRODUCT_PRODUCT_PROPERTIES += \
 # every compile that the boot-, background- and restore- properties do not cover, so it caps the compiles of an install
 # (the Auto sweep, the sign-in's Installed-apps pass, an On-demand tap).
 # - Edition tier: the thread count does not depend on the device. The little-core dalvik.vm.dex2oat-cpu-set is device
-#   tier and is NOT set yet: we had no citable source for each SoC's CPU numbering.
+#   tier: see the inherit below this block (NWP-20270104-01).
 # - The boot-, background- and restore-dex2oat properties are deliberately NOT set here.
 # - Diaspore is not changed: LineageOS keeps AOSP's install filters and its JIT, and it was not measured.
 # - A product property loads after the vendor partition's, so this value overrides a device default (inferred).
@@ -168,6 +168,19 @@ PRODUCT_PRODUCT_PROPERTIES += \
 #   (c) During an Auto sweep install, `ps -T -p <dex2oat64 pid>` shows at most 2 compiler threads.
 PRODUCT_PRODUCT_PROPERTIES += \
     dalvik.vm.dex2oat-threads=2
+# NWP-20270104-01: pin install-time dex2oat to the little cores, same backlog row. The cpu-set is device tier:
+# editions/endospore/devices/<dev>/vendor/dex2oat-<dev>.mk, staged as vendor/endospore/dex2oat-<dev>.mk. It is
+# picked by TARGET_PRODUCT for the reason given at the os-ref copy above (TARGET_DEVICE and PRODUCT_DEVICE are empty
+# here). Each file sets only dalvik.vm.dex2oat-cpu-set, from the CPU topology that issue reports showed on 2026-12-20
+# (NWP-20270102-23). lynx and husky have a file. A device with no file (frankel, stallion, tegu: no topology read
+# yet) bakes no cpu-set, as before.
+# ⚠ stage-vendor.sh overlays ONLY the staged device's devices/<dev>/vendor/. It has no every-device loop like the
+# os-ref one. So a tree staged for another device bakes no cpu-set, with no error. Stage each device before its own
+# build (AGENTS.md: devices are built sequentially), and use the check below.
+# THE BUILD HOST MUST VERIFY, on a lynx or husky image:
+#   `grep dalvik.vm.dex2oat-cpu-set out/target/product/<dev>/product/etc/build.prop` reads 0,1,2,3, and an issue
+#   report's dex2oat_props shows dalvik.vm.dex2oat-cpu-set=0,1,2,3.
+$(call inherit-product-if-exists, vendor/endospore/dex2oat-$(TARGET_PRODUCT).mk)
 
 # ---------------------------------------------------------------------------------------------------
 # Curated default apps (DIA-20260622-01). Rule: use the GrapheneOS-native app where one exists -- so the

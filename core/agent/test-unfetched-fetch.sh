@@ -19,8 +19,11 @@ out=$(go test -count=1 -run "$PAT" . 2>&1); rc=$?
 report_plain_run "$rc" "$out" || exit 1
 [ "${1:-}" = --mutate ] || exit 0
 
-mkdir "$W/pkg" "$W/tmp" || exit 2
+# TestOdPendingNameMatchesRoamd reads ../vendor-common/bin/nowhere_roamd.sh, so the copy keeps that sibling (as
+# test-gms-state.sh and test-in-park.sh do); without it that test fails under every mutant (NWP-20261222-04).
+mkdir "$W/pkg" "$W/tmp" && mkdir -p "$W/vendor-common/bin" || exit 2
 cp -a . "$W/pkg/" || exit 2
+cp ../vendor-common/bin/nowhere_roamd.sh "$W/vendor-common/bin/" || exit 2
 export TMPDIR="$W/tmp" GOTMPDIR="$W/tmp"
 SRC=$PWD
 cd "$W/pkg" || exit 2

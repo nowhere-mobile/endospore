@@ -27,7 +27,8 @@ func sealRestoreRoundtrip(t *testing.T, src, dst string) int {
 // the links are simply not emitted) and RESTORE with the real files intact and NO links present.
 func TestSymlinksAreSkippedNotBlindAndNotCarried(t *testing.T) {
 	src, dst := t.TempDir(), t.TempDir()
-	sub := filepath.Join(src, "com.alibaba.aliexpresshd", "cache", "v8")
+	// files/, not cache/: since NWP-20270104-05 no file below an app's cache/ is sealed at all.
+	sub := filepath.Join(src, "com.alibaba.aliexpresshd", "files", "v8")
 	if err := os.MkdirAll(sub, 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -51,12 +52,12 @@ func TestSymlinksAreSkippedNotBlindAndNotCarried(t *testing.T) {
 		t.Fatalf("restore skipped %d entries, want 0 (no link entries should reach the restore at all)", skipped)
 	}
 	// the real file roamed
-	if b, err := os.ReadFile(filepath.Join(dst, "com.alibaba.aliexpresshd", "cache", "v8", "real")); err != nil || string(b) != "payload" {
+	if b, err := os.ReadFile(filepath.Join(dst, "com.alibaba.aliexpresshd", "files", "v8", "real")); err != nil || string(b) != "payload" {
 		t.Fatalf("real file did not roam: %v %q", err, b)
 	}
 	// no link of any kind reached the restore tree
 	for _, name := range []string{"rel", "abs_internal", "abs_external"} {
-		if _, err := os.Lstat(filepath.Join(dst, "com.alibaba.aliexpresshd", "cache", "v8", name)); !os.IsNotExist(err) {
+		if _, err := os.Lstat(filepath.Join(dst, "com.alibaba.aliexpresshd", "files", "v8", name)); !os.IsNotExist(err) {
 			t.Fatalf("%s reached the restore tree -- symlinks must not be carried", name)
 		}
 	}

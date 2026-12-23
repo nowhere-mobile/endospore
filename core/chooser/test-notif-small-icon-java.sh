@@ -169,7 +169,7 @@ public final class NotifIconCases {
                 "static void postLossNotice(Context ctx, String kind, int callType, String aid, String reason)",
                 "nm.notify(TEL_LOSS_TAG, java.util.Objects.hashCode(aid), ", "gate, TEL_CHANNEL");
         site("S2", "SmsDeliverReceiver.postMessageNotice: the gate arrival notice goes through the helper", sd,
-                "private static void postMessageNotice(Context ctx, String label, String kind, int callType, String number)",
+                "private static void postMessageNotice(Context ctx, String label, String kind, int callType, String number, String simTag)",
                 "android.app.Notification.Builder b = ", "ctx, TEL_CHANNEL");
         site("S3", "TelIngest.postRoamedMessageNotice: the public version (locked) goes through the helper", ti,
                 "private static void postRoamedMessageNotice(", "android.app.Notification locked = ", "ctx, TEL_CHANNEL");

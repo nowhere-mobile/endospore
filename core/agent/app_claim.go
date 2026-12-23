@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -143,6 +144,91 @@ func claimsHeldByOthers(m map[string]appClaim, unit string, now int64) map[strin
 	return out
 }
 
+// releaseReq is one package's REMOTE RELEASE request: the unit that ASKED the holder to let go, and the unix second
+// the asker's chooser wrote the ask (decided 2026-09-12 in `docs/product-decisions.md`, slice 2). Short JSON keys, as
+// appClaim. At is the ASK time and no seal refreshes it, so a request lapses one claimTTL after it was made, however
+// often the asker seals: a request made while the holder is busy must not fire hours later.
+type releaseReq struct {
+	Unit string `json:"u"` // the unit id that asked -- deviceUnitID() of the requesting handset
+	At   int64  `json:"t"` // unix seconds of the ask, as the chooser wrote it; never the seal time
+}
+
+// live reports whether this request still counts at time now: the claim clock, from the ask.
+func (r releaseReq) live(now int64) bool {
+	return now-r.At < claimTTL
+}
+
+// releaseClock is the release request index's clock, in unix seconds. A SEAM: the regression test for RF-003 moves
+// it past a request's expiry while the seal publishes, which a real clock could do only with a 3600 s wait.
+var releaseClock = func() int64 { return time.Now().Unix() }
+
+// releaseReqsToPublish merges THIS unit's release asks into the stored head's request map. A handset cannot take an
+// app another handset holds; it can only ASK the holder to let go, and the holder decides, so a request never
+// changes a claim and there is no override. The map is the claims index's shape: keyed by package, each entry names
+// the requesting unit, a seal rewrites only its own unit's entries, and a request lapses one claimTTL after the ask.
+// This is the record only: the chooser's asking screen and the holder's idle-and-sealed release rule are the next
+// slice (`docs/backlog.md`, section C, "REMOTE RELEASE").
+//
+// The claims rules, in the same order:
+//
+//  1. A LAPSED request is dropped, whoever made it.
+//  2. Another unit's LIVE request is carried forward verbatim. It also keeps its package: when this unit asks for
+//     the same package, the ask is not written (first asker wins, as first holder wins).
+//  3. This unit's entries are rebuilt from `asks`, never merged. An ask enters only while it is live AND `claims`
+//     (the map this seal publishes) holds a live claim on that package by ANOTHER unit: an ask for an app nobody
+//     else holds, or that this phone holds, publishes nothing.
+//
+// Returns nil when there is nothing to record, so `omitempty` leaves a manifest byte-identical to one from before.
+func releaseReqsToPublish(old map[string]releaseReq, unit string, asks map[string]int64, claims map[string]appClaim, now int64) map[string]releaseReq {
+	out := map[string]releaseReq{}
+	for pkg, r := range old {
+		if !r.live(now) {
+			continue // rule 1: lapsed, whoever made it
+		}
+		if r.Unit == unit {
+			continue // rule 3: ours, and rebuilt below only if still asked
+		}
+		out[pkg] = r // rule 2: someone else's, and not ours to touch
+	}
+	for pkg, at := range asks {
+		if pkg == "" {
+			continue
+		}
+		if _, taken := out[pkg]; taken {
+			continue // another unit asked first and its request is live
+		}
+		r := releaseReq{Unit: unit, At: at}
+		if !r.live(now) {
+			continue // the ask itself is older than claimTTL: it lapsed before this seal
+		}
+		if c, held := claims[pkg]; !held || c.Unit == unit || !c.live(now) {
+			continue // nobody else holds it: there is nobody to ask
+		}
+		out[pkg] = r
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// releaseAsksFor is what the HOLDER side needs: every package a live request from ANOTHER unit asks THIS unit to let
+// go of, mapped to the asking unit. Only packages that `claims` (the map this seal publishes) gives to this unit,
+// with a live claim: a request for an app this phone no longer holds asks nothing of it.
+func releaseAsksFor(m map[string]releaseReq, claims map[string]appClaim, unit string, now int64) map[string]string {
+	out := map[string]string{}
+	for pkg, r := range m {
+		if r.Unit == unit || !r.live(now) {
+			continue
+		}
+		if c, held := claims[pkg]; !held || c.Unit != unit || !c.live(now) {
+			continue
+		}
+		out[pkg] = r.Unit
+	}
+	return out
+}
+
 // labelsToPublish is the unit-to-label map this seal publishes beside `claims` (h54 #1, decided 2026-11-02 in
 // `docs/product-decisions.md`). `claims` is the map this seal publishes, so a lapsed claim is already gone from it.
 //
@@ -229,6 +315,52 @@ func fileHeldList() []string {
 			seen[ln] = true
 			out = append(out, ln)
 		}
+	}
+	return out
+}
+
+// fileReleaseAsks is the packages THIS handset asks their holders to let go of, each with the unix second of the
+// ask, as written by the chooser (`nowhere-relreq.list`, lines `pkg<TAB>unix-seconds`) and pointed at by roamd
+// (NOWHERE_RELREQ_LIST). Absent, unset or unreadable means no asks. The same defensive parse as fileHeldList, plus
+// the time: a line is skipped when its name is empty or holds a path separator or a space, when its time is not 1-12
+// decimal digits, or when its time is more than 300 s ahead of this clock (a future time would stretch the request's
+// life). A package listed twice keeps its EARLIEST time, so a rewrite of the list cannot extend an ask.
+func fileReleaseAsks() map[string]int64 {
+	p := os.Getenv("NOWHERE_RELREQ_LIST")
+	if p == "" {
+		return nil
+	}
+	b, err := os.ReadFile(p)
+	if err != nil {
+		return nil
+	}
+	now := time.Now().Unix()
+	out := map[string]int64{}
+	for _, ln := range strings.Split(string(b), "\n") {
+		// The fields are checked as written; only a CRLF line end is forgiven. Trimming the whole line would turn
+		// "pkg<TAB>old<TAB>" or " pkg<TAB>t" into a valid entry, and an expired one could then win the
+		// earliest-time rule over the valid ask for the same package.
+		ln = strings.TrimSuffix(ln, "\r")
+		if strings.TrimSpace(ln) == "" || strings.HasPrefix(ln, "#") {
+			continue
+		}
+		pkg, ts, ok := strings.Cut(ln, "\t")
+		if !ok || pkg == "" || strings.ContainsAny(pkg, "/\\ \t\r\v\f") {
+			continue
+		}
+		if len(ts) < 1 || len(ts) > 12 || strings.Trim(ts, "0123456789") != "" {
+			continue
+		}
+		at, err := strconv.ParseInt(ts, 10, 64)
+		if err != nil || at > now+300 {
+			continue
+		}
+		if old, seen := out[pkg]; !seen || at < old {
+			out[pkg] = at
+		}
+	}
+	if len(out) == 0 {
+		return nil
 	}
 	return out
 }
@@ -325,6 +457,44 @@ func writeClaimsToNamed(p string, m map[string]appClaim, unit string, now int64,
 		}
 	}
 	return len(held), nil
+}
+
+// writeReleaseAsksOut publishes, to a file the chooser reads (NOWHERE_RELREQ_OUT, `nowhere-relreq-in`), every live
+// request from ANOTHER unit for a package `claims` gives to THIS unit: a header line, then `pkg<TAB>asking-unit` lines,
+// sorted. The holder's release rule reads it (the next slice). Written EVEN WHEN EMPTY, as writeClaimsToNamed is: a
+// header-only file says that no request stands, and skipping the write would leave a lapsed request in place. Given
+// to the chooser's uid before the rename (adoptOwnerOf), because the reader is the app. Best-effort: a failure never
+// fails a seal, and the log names no package.
+func writeReleaseAsksOut(m map[string]releaseReq, claims map[string]appClaim, unit string, now int64) {
+	p := os.Getenv("NOWHERE_RELREQ_OUT")
+	if p == "" {
+		return
+	}
+	asks := releaseAsksFor(m, claims, unit, now)
+	var sb strings.Builder
+	sb.WriteString("# pkg\tasking-unit -- written by the seal; empty means no other device asks this one to let go\n")
+	pkgs := make([]string, 0, len(asks))
+	for pkg := range asks {
+		pkgs = append(pkgs, pkg)
+	}
+	sort.Strings(pkgs)
+	for _, pkg := range pkgs {
+		sb.WriteString(pkg + "\t" + asks[pkg] + "\n")
+	}
+	tmp := p + ".tmp"
+	if err := os.WriteFile(tmp, []byte(sb.String()), 0o600); err != nil {
+		fmt.Fprintf(os.Stderr, "asks: the request file was NOT written this seal: %v\n", err)
+		return
+	}
+	adoptOwnerOf(filepath.Dir(p), tmp) // BEFORE the rename, so the reader never sees it under the wrong owner
+	if os.Rename(tmp, p) != nil {
+		err := os.WriteFile(p, []byte(sb.String()), 0o600)
+		adoptOwnerOf(filepath.Dir(p), p)
+		os.Remove(tmp)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "asks: the request file was NOT written this seal: %v\n", err)
+		}
+	}
 }
 
 // seedClaimsAtRestore stages, for roamd to install, the claim file a sign-in starts with: the same bytes the

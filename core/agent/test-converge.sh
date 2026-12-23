@@ -34,6 +34,8 @@
 # boot wake (converge_settle.go) makes an app whose only local write is the wake's read as unchanged here. W1 finish
 # ignores the woke units, W2 applySettled carries nothing, W3 a dead entry still reads as live, W4 a settle overwrites
 # a live entry, W5 own units are settled, W6 the local-side woke carry is pinned.
+# NWP-20270104-11 adds M22: an app absent from the stored #apps head is never doubt (§9.1, keep local unless Gone names
+# it); M22 restores the doubt when Gone does not name it. O3's anchor follows the new condition.
 set -uo pipefail
 cd "$(dirname "$0")"
 . ./suite-report.sh
@@ -129,6 +131,8 @@ mut "M20 the compare adds no round part" TestTwoWriters_LegsFromDifferentRoundsM
 mut "M21 every scope copies the stored vault head's q" TestTwoWriters_LegsFromDifferentRoundsMustBeDetectable main.go \
   $'\tpushRnd := pushRoundTag(profile, pass)\n' \
   $'\tpushRnd := pushRoundTag(profile, pass)\n\tif bare, sc := convergeSplit(profile); pushRnd != nil && sc != "" {\n\t\tif _, vm, ok := convergeRemoteHead(base, bare, pass); ok && vm.Rnd != nil {\n\t\t\tpushRnd.Q = vm.Rnd.Q\n\t\t}\n\t}\n'
+mut "M22 an app the stored head lacks is doubt unless Gone names it" TestConvergeAppsAbsentRemoteKeepsLocal converge.go \
+  '!inR || p.own[u] {' '(!inR && gone[u]) || p.own[u] {'
 mut "U6 the round puts an unknown unit in Remote" TestConvergeUnknownUnindexedCounterpart converge.go \
   $'\tfor u := range unk {\n\t\tdelete(remote, u)' $'\tfor u := range unk {\n\t\t_ = u'
 mut "U7 a partial base read as unindexed-base" TestConvergeUnknownUnits converge.go \
@@ -152,7 +156,7 @@ mut "O2 a missing own list read as an empty one" TestConvergeOwnListMissing conv
   $'\tif err != nil || len(b) == 0 {\n\t\treturn nil, false' \
   $'\tif os.IsNotExist(err) {\n\t\treturn map[string]bool{"": true, chooserPkg: true}, true\n\t}\n\tif err != nil || len(b) == 0 {\n\t\treturn nil, false'
 mut "O3 own units compared in #apps" TestConvergeOwnAppsNotMoved converge.go \
-  '(!inR && gone[u]) || p.own[u] {' '(!inR && gone[u]) {'
+  '!inR || p.own[u] {' '!inR {'
 mut "O4 Gone deletes an own unit" TestConvergeOwnNotDeleted converge.go \
   '!p.own[u] && p.other[u] == "" && !has && gone[u]' 'p.other[u] == "" && !has && gone[u]'
 mut "O5 own units counted as discards" TestTwoWriters_ConvergeKeepsEachPhonesOwnUnits converge.go \

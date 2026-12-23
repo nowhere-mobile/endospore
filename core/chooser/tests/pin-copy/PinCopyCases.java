@@ -49,6 +49,23 @@ public class PinCopyCases {
         eq("clear: no answer (null) says to look again", none, PinCopy.clearText(null));
         eq("clear: ERR gets the default line", clearDflt, PinCopy.clearText("ERR"));
         eq("clear: OKAY is not OK", clearDflt, PinCopy.clearText("OKAY"));
+
+        // NWP-20270101-20: the checking line, and which lines the PIN-STATUS answer may replace.
+        final String checking = "Checking whether a PIN is set\u2026";
+        eq("checking: CHECKING's words", checking, PinCopy.CHECKING);
+        is("owns: null", true, PinCopy.statusOwnsLine(null));
+        is("owns: an empty line", true, PinCopy.statusOwnsLine(""));
+        is("owns: CHECKING", true, PinCopy.statusOwnsLine(checking));
+        is("owns: \" \" + CHECKING (trimmed)", true, PinCopy.statusOwnsLine(" " + checking));
+        is("owns: the busy line (no-break space + CHECKING)", true, PinCopy.statusOwnsLine("\u00A0" + checking));
+        is("owns: a StringBuilder holding the busy line", true,
+                PinCopy.statusOwnsLine(new StringBuilder("\u00A0").append(checking)));
+        is("does not own: saving", false, PinCopy.statusOwnsLine("\u00A0saving\u2026"));
+        is("does not own: an error line", false, PinCopy.statusOwnsLine(setDflt));
+        is("does not own: the check failed line", false, PinCopy.statusOwnsLine(
+                "Couldn't check whether a PIN is set. Go back and open this screen again in a moment."));
+        is("does not own: an answer", false, PinCopy.statusOwnsLine("A PIN is set for this profile."));
+        is("does not own: CHECKING inside a longer line", false, PinCopy.statusOwnsLine(checking + " again"));
         if (fails > 0) System.exit(1);
     }
 }

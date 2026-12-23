@@ -11,9 +11,11 @@
 # /dev/null (DIA-56); with the Endospore overlay turning alarms off on stopped users that copy is the only ring there
 # is (#151). A user-0 target, or a dropped `--ez alarm true`, is silent. Nothing executed either arm before this.
 #
-# Each arm is extracted BY ANCHOR (label to the first line that is exactly "    ;;") and run, with `am` and `pidof`
-# stubbed, under bash, sh, dash and mksh where present. pkg_live_pids is extracted BY NAME and run for real, its
-# `/proc/` rewritten to a fake root holding a status file (Uid line) for each stubbed pid. The stub records its argv and what its stdin/stdout/stderr point
+# Each arm is extracted BY ANCHOR (label to the first line that is exactly "    ;;") and run, with `am` stubbed, under
+# bash, sh, dash and mksh where present. pkg_live_pids is extracted BY NAME and run for real (NWP-20270101-07: it reads
+# no pidof), its `/proc/` and /data/system/packages.list rewritten to a fake root: a packages.list naming the clock app
+# (app id 10050) and the gate, the gate's own process (the readable app uid every running phone has), and a status file
+# (Uid line) for each pid a case plants. The `am` stub records its argv and what its stdin/stdout/stderr point
 # at (readlink /proc/$$/fd/N); where /proc is not readable the redirect text is pinned in the extracted arm instead,
 # and the output says which check ran. The cases run under mksh too, the shell production runs.
 #
@@ -45,25 +47,30 @@ suite() {
   S=$(arm "$f" silence-alarm); A=$(arm "$f" alarmrelay); H=$(sed -n '/^pkg_live_pids() {$/,/^}$/p' "$f")
   case "$S" in *'am force-stop'*) ;; *) no "EXTRACTION FAILED -- the silence-alarm arm moved in $f"; return 2 ;; esac
   case "$A" in *'am startservice'*) ;; *) no "EXTRACTION FAILED -- the alarmrelay arm moved in $f"; return 2 ;; esac
-  case "$H" in *'/proc/'*) ;; *) no "EXTRACTION FAILED -- pkg_live_pids() missing in $f"; return 2 ;; esac
+  case "$H" in *'/data/system/packages.list'*'/proc/[0-9]*'*) ;; *) no "EXTRACTION FAILED -- pkg_live_pids() missing, or without its packages.list or /proc/[0-9]* path, in $f"; return 2 ;; esac
   bash -n <<<"case x in
 $S
 esac" 2>/dev/null && bash -n <<<"case x in
 $A
 esac" 2>/dev/null && bash -n <<<"$H" 2>/dev/null || { no "THE ARMS DO NOT PARSE in $f"; return 2; }
 
-  # go <shell> <arm> <label> <pkg> <pidof output> [<app uid>]: run the arm in a fresh shell over a fresh fake device,
-  # every stubbed pid's /proc/<pid>/status naming <app uid> (default 1010050, user 10); prints its directory.
+  # go <shell> <arm> <label> <pkg> <pids> [<app uid>]: run the arm in a fresh shell over a fresh fake device, every
+  # planted pid's /proc/<pid>/status naming <app uid> (default 1010050: the clock app, id 10050, in user 10), beside the
+  # gate's process (pid 9, uid 10099); prints its directory.
   go() {
     local sh="$1" blk="$2" au="${6:-1010050}" d pid; d=$(mktemp -d -p "$W")
     : > "$d/calls"
+    printf '%s\n' 'com.example.clock 10050 0 /data/user/0/com.example.clock default:targetSdkVersion=34 3003' \
+      'com.nowhere.chooser 10099 0 /data/user/0/com.nowhere.chooser platform:privapp:targetSdkVersion=34 3003' > "$d/packages.list"
+    mkdir -p "$d/proc/9"
+    printf 'Name:\tcom.nowhere.chooser\nState:\tS (sleeping)\nUid:\t10099\t10099\t10099\t10099\n' > "$d/proc/9/status"
     for pid in $5; do
       mkdir -p "$d/proc/$pid"
       printf 'Name:\tclock\nState:\tS (sleeping)\nUid:\t%s\t%s\t%s\t%s\n' "$au" "$au" "$au" "$au" > "$d/proc/$pid/status"
     done
     cat > "$d/run.sh" <<RUN
 umask 022
-uid=10; RES="$d/res"; LOG="$d/log"; srcunit="\$1"; PIDOF_OUT="\$2"
+uid=10; RES="$d/res"; LOG="$d/log"; srcunit="\$1"
 am(){
   echo "\$*" >> "$d/calls"
   if [ -r /proc/\$\$/fd/0 ]; then
@@ -71,30 +78,29 @@ am(){
   fi
   return 0
 }
-pidof(){ [ -n "\$PIDOF_OUT" ] && echo "\$PIDOF_OUT"; return 0; }
-$(sed "s#/proc/#$d/proc/#g" <<<"$H")
+$(sed -e "s#/proc/#$d/proc/#g" -e "s#/data/system/packages.list#$d/packages.list#g" <<<"$H")
 case $3 in
 $blk
 esac
 RUN
-    TMPDIR="$W" "$sh" "$d/run.sh" "$4" "$5" > "$d/out" 2>&1 </dev/null
+    TMPDIR="$W" "$sh" "$d/run.sh" "$4" > "$d/out" 2>&1 </dev/null
     printf '%s\n' "$d"
   }
   for sh in $SHELLS; do
     w="[$sh]"
     # (a) nothing left running -> OK
     d=$(go "$sh" "$S" silence-alarm com.example.clock "")
-    [ "$(cat "$d/res" 2>/dev/null)" = OK ] && ok "$w silence-alarm: pidof empty -> OK" || no "$w silence-alarm: pidof empty did not answer OK (got: $(cat "$d/res" 2>/dev/null))"
+    [ "$(cat "$d/res" 2>/dev/null)" = OK ] && ok "$w silence-alarm: no process of the app -> OK" || no "$w silence-alarm: no process of the app did not answer OK (got: $(cat "$d/res" 2>/dev/null))"
     [ "$(cat "$d/calls")" = "force-stop --user 10 com.example.clock" ] && ok "$w silence-alarm: am called exactly force-stop --user <uid> <pkg>" || no "$w silence-alarm: am argv was: $(cat "$d/calls")"
     case "$(cat "$d/log" 2>/dev/null)" in *'stopped'*) ok "$w silence-alarm: log says stopped" ;; *) no "$w silence-alarm: log lacks 'stopped'" ;; esac
     rm -rf "$d"
     # (b) still running -> ERR-LIVE naming the pids
     d=$(go "$sh" "$S" silence-alarm com.example.clock "123 456")
-    [ "$(cat "$d/res" 2>/dev/null)" = ERR-LIVE ] && ok "$w silence-alarm: pidof '123 456' -> ERR-LIVE" || no "$w silence-alarm: live app did not answer ERR-LIVE (got: $(cat "$d/res" 2>/dev/null))"
+    [ "$(cat "$d/res" 2>/dev/null)" = ERR-LIVE ] && ok "$w silence-alarm: pids 123 456 of the app in user 10 -> ERR-LIVE" || no "$w silence-alarm: live app did not answer ERR-LIVE (got: $(cat "$d/res" 2>/dev/null))"
     case "$(cat "$d/log" 2>/dev/null)" in *'123 456'*'NOT silenced'*) ok "$w silence-alarm: log names the pids and NOT silenced" ;; *) no "$w silence-alarm: log lacks the pids / 'NOT silenced'" ;; esac
     rm -rf "$d"
-    # (b2) the only live process is user 0's copy of the app (uid 10045) -> the session user's app is gone: OK
-    d=$(go "$sh" "$S" silence-alarm com.example.clock "777" 10045)
+    # (b2) the only live process is user 0's copy of the app (uid 10050) -> the session user's app is gone: OK
+    d=$(go "$sh" "$S" silence-alarm com.example.clock "777" 10050)
     [ "$(cat "$d/res" 2>/dev/null)" = OK ] && ok "$w silence-alarm: pid 777 in user 0 only -> OK (the session user's app is gone)" || no "$w silence-alarm: pid 777 in user 0 only did not answer OK (got: $(cat "$d/res" 2>/dev/null))"
     case "$(cat "$d/log" 2>/dev/null)" in *'stopped'*) ok "$w silence-alarm: pid 777 in user 0 only -> log says stopped" ;; *) no "$w silence-alarm: pid 777 in user 0 only -> log lacks 'stopped'" ;; esac
     rm -rf "$d"

@@ -64,6 +64,7 @@ NOWHERE_CARRY_ESSENTIAL|roamd|worker-only: pushProfile is reached only by the `p
 NOWHERE_CARRY_ESSENTIAL_MEDIA|roamd|worker-only: same trace as NOWHERE_CARRY_ESSENTIAL|media_carry.go:carryEssentialMedia, essIndexOn (pushProfile)
 NOWHERE_MEDIA_AFTER_GATE|roamd mediad|login and otad never restore #media or run the lander|media_after_gate.go:mediaAfterGateOn (mediaRestorePlan in the restore roamd runs; startBgLander in mediad)
 NOWHERE_MEDIA_AFTER_GATE_ALL|roamd|mediad reads the marker; login and otad never restore #media|media_after_gate.go:mediaAfterGateAllOn (mediaRestorePlan)
+NOWHERE_MEDIA_DELWATCH|mediad|mediad-only: the delete watch runs only inside runMediad; login, roamd and otad never serve the #media tree|media_delwatch.go:startMediaDelWatch (runMediad)
 NOWHERE_CALL_RELAY|login|login-daemon-only: the RELAY-PAIR and RELAY-STATUS handlers run only in the login daemon|relay_flag.go:relayFlagOn (relay_pair.go:handleRelayPair, handleRelayStatus)
 NOWHERE_CALL_RELAY_OWNER|login|login-daemon-only: relayFlagOn and the GET-/SET-RELAY-OWNER handlers run only in the login daemon|relay_flag.go:relayOwnerAllowed
 NOWHERE_CONVERGE|roamd|worker-only: login-daemon has none by design (round_tag.go, THE SIGN-IN: compareRoundTags is gated by the tag files); mediad and otad publish no vault, #de or #keys head and run no rec-base|converge.go:convergeMode (the pushProfile and restore plans roamd runs), rec_base.go:recBaseRun (the rec_base_call of roamd), round_tag.go

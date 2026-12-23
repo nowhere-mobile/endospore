@@ -33,6 +33,13 @@
 #   S7 reportRequestJson adds DiagReports.jobStatus( once, inside the opt-in `if`.
 #   S8 sendScheduled adds the jobStatus keys before its roundTrip.
 #   S9 onStartJob records start before t.start(); onStopJob records stop; noteJob checks optedIn first.
+#   NWP-20270102-07, the failure report (report_kind failure, at most once an hour, one per failed save):
+#   D10 failureDue: SEND only online, with no seal running, on the verdict fail, a lastStart FAIL_FILE has not reported
+#       and 1 h since the last failure report; nocredit / refused / ok never; failureStatus's cause is server or fail.
+#   D11 runJob over the fake Port: a due scheduled report goes first and reads no SEAL-DELTA; a failure report writes
+#       FAIL_FILE, never SENT_FILE; NOT offered, the opt-in off and offline read no SEAL-DELTA and send nothing.
+#   S10 AndroidPort.sealDelta asks GET-SYNC-STATUS first and returns before SEAL-DELTA unless the reply is exactly
+#       STALE; then one bounded DaemonSocket.lenReply("SEAL-DELTA\n", ...), a stored session only, "" on any error.
 #
 # It needs a JDK, and it FAILS when there is none: a Java suite that skips without one would read green on a runner
 # that never ran it. javac/java come from PATH, then the build VM's prebuilt JDK 21.
@@ -41,7 +48,7 @@
 # (INERT) or does not compile (BROKEN) counts as a failure, never a pass.
 #
 #   bash test-diag-reports-java.sh            # the cases and the source checks
-#   bash test-diag-reports-java.sh --mutate   # ... plus the mutants M1-M26
+#   bash test-diag-reports-java.sh --mutate   # ... plus the mutants M1-M34
 set -uo pipefail
 MUTATE=no
 for a in "$@"; do case "$a" in --mutate) MUTATE=yes ;; *) echo "usage: $0 [--mutate]" >&2; exit 2 ;; esac; done
@@ -65,10 +72,10 @@ MF=core/chooser/AndroidManifest.xml
 CASES=$ROOT/core/chooser/tests/diag-reports/DiagReportsCases.java
 FILES="$CH/DiagReports.java $CH/DiagReportJob.java $CH/ProfileActivity.java $CH/UnarchiveService.java $MF"
 
-# cases <root>: compile <root>'s DiagReports with the cases into a fresh dir and run them (D1-D9).
+# cases <root>: compile <root>'s DiagReports with the cases into a fresh dir and run them (D1-D11).
 cases() {
   local d
-  [ -f "$1/$CH/DiagReports.java" ] || { echo "FAIL D1-D9 $CH/DiagReports.java does not exist"; return 1; }
+  [ -f "$1/$CH/DiagReports.java" ] || { echo "FAIL D1-D11 $CH/DiagReports.java does not exist"; return 1; }
   d=$(mktemp -d -p "$W")
   "$JAVAC" -J-Djava.io.tmpdir="$W" -encoding UTF-8 -d "$d" "$1/$CH/DiagReports.java" "$CASES" || return 3
   "$JAVA" -Djava.io.tmpdir="$W" -cp "$d" com.nowhere.chooser.DiagReportsCases
@@ -97,9 +104,9 @@ verdict() {
   return 0
 }
 
-# sources <root>: S1-S9 over <root>'s files.
+# sources <root>: S1-S10 over <root>'s files.
 sources() {
-  local r=$1 rep req run start stopj send sched sweep note bad=0 out
+  local r=$1 rep req run start stopj send sched sweep note sdr bad=0 out
   rep=$(code "$r/$CH/ProfileActivity.java" "    private void showReportIssue() {")
   req=$(code "$r/$CH/ProfileActivity.java" "    private String reportRequestJson(String note, boolean preview) {")
   run=$(code "$r/$CH/DiagReports.java" "    static String runJob(Port p, AtomicBoolean stopped) {")
@@ -109,6 +116,7 @@ sources() {
   sched=$(code "$r/$CH/DiagReportJob.java" "    static String schedule(Context ctx) {")
   note=$(code "$r/$CH/DiagReportJob.java" "    static void noteJob(Context ctx, String ev) {")
   sweep=$(code "$r/$CH/UnarchiveService.java" "    private void sweepAuto(boolean byHand) {")
+  sdr=$(code "$r/$CH/DiagReportJob.java" "    private static String[] sealDeltaRequest() {")
 
   out=$(perl -0777 -ne '
     my $s = $_; my @f;
@@ -260,6 +268,32 @@ $stopj
 =====PART=====
 $note")
   verdict S9 "$out" || bad=1
+
+  out=$(perl -0777 -ne '
+    my ($s, $all) = split /\n=====PART=====\n/, $_, 2; my @f;
+    push @f, "S10 sealDeltaRequest not found" unless length $s;
+    my $n = () = $all =~ /\@Override public String\[\] sealDelta\(\) \{ return sealDeltaRequest\(\); \}/g;
+    push @f, "S10 AndroidPort.sealDelta does not return sealDeltaRequest() (found $n)" if $n != 1;
+    my $gs = index($s, q{DaemonSocket.roundTrip("GET-SYNC-STATUS\n", 8000)});
+    my $stale = index($s, q{if (!"STALE".equals(DaemonSocket.roundTrip("GET-SYNC-STATUS\n", 8000))) return none;});
+    my $sd = index($s, q{DaemonSocket.lenReply("SEAL-DELTA\n", });
+    push @f, "S10 sealDeltaRequest does not ask GET-SYNC-STATUS" if $gs < 0;
+    push @f, "S10 no exact STALE check returning before SEAL-DELTA" unless $stale >= 0 && $sd > $stale;
+    push @f, "S10 GET-SYNC-STATUS is not asked before SEAL-DELTA" unless $gs >= 0 && $sd > $gs;
+    my $k = () = $s =~ /SEAL-DELTA/g;
+    push @f, "S10 sealDeltaRequest names SEAL-DELTA $k times, want 1" if $k != 1;
+    if ($s =~ /DaemonSocket\.lenReply\("SEAL-DELTA\\n", (\d+)\)/) {
+      push @f, "S10 the SEAL-DELTA read is not bounded (read cap $1 ms)" if $1 < 1 || $1 > 15000;
+    } else { push @f, "S10 SEAL-DELTA is not read through DaemonSocket.lenReply"; }
+    push @f, "S10 sealDeltaRequest does not check a stored session"
+      if index($s, q{if (!"stored".equals(o.optString("session", ""))) return none;}) < 0;
+    push @f, "S10 sealDeltaRequest does not return none on an error" unless $s =~ /catch \(Throwable \w+\) \{\s*return none;/;
+    push @f, "S10 sealDeltaRequest loops" if $s =~ /\b(while|do|for)\b/;
+    print "FAIL $_\n" for @f; print "ok S10 the job reads SEAL-DELTA only after GET-SYNC-STATUS says STALE\n" unless @f;
+  ' <<<"$sdr
+=====PART=====
+$(cat "$r/$CH/DiagReportJob.java")")
+  verdict S10 "$out" || bad=1
   return "$bad"
 }
 
@@ -318,4 +352,12 @@ mut "M23 jobStatus prints ms, not minutes" "$CH/DiagReports.java" 's/\(now - ms\
 mut "M24 reportRequestJson's jobStatus moved outside the opt-in if" "$CH/ProfileActivity.java" 's/(\n                for \(java\.util\.Map\.Entry<String, String> e : DiagReports\.jobStatus\([^;]*;)(\n            \})/$2$1/' "S7 DiagReports.jobStatus( is not inside the opt-in if" || fails=$((fails+1))
 mut "M25 replyClass keeps the ticket" "$CH/DiagReports.java" 's/return "ok-ticket";/return "ok-" + t.substring(3).trim();/' "D8 replyClass(\"OK 4711\") is ok-ticket" || fails=$((fails+1))
 mut "M26 noteJob records without the optedIn check" "$CH/DiagReportJob.java" 's/if \(DiagReports\.optedIn\(readFile\(ctx, DiagReports\.OPT_FILE\)\)\) DiagReports\.record/DiagReports.record/' "S9 noteJob records without the optedIn check" || fails=$((fails+1))
+mut "M27 failureDue ignores lastStart" "$CH/DiagReports.java" 's/        if \(lastStart == sentStart\) return WAIT;\n//' "D10 the same lastStart as FAIL_FILE -> WAIT" || fails=$((fails+1))
+mut "M28 the 1 h spacing made 0" "$CH/DiagReports.java" 's/ONE_H = 3600_000L;/ONE_H = 0L;/' "D10 a failure report sent 1 h - 1 ms ago -> WAIT" || fails=$((fails+1))
+mut "M29 nocredit triggers a failure report" "$CH/DiagReports.java" 's/if \(!"fail"\.equals\(verdict\)\) return WAIT;/if (!"fail".equals(verdict) && !"nocredit".equals(verdict)) return WAIT;/' "D10 nocredit -> WAIT" || fails=$((fails+1))
+mut "M30 failure_cause passes the raw cause" "$CH/DiagReports.java" 's/m\.put\("failure_cause", "server"\.equals\(cause\) \? "server" : "fail"\);/m.put("failure_cause", cause);/' "D10 failureStatus cause junk is fail" || fails=$((fails+1))
+mut "M31 a failure report writes SENT_FILE" "$CH/DiagReports.java" 's/(                p\.write\(FAIL_FILE, now \+ " " \+ failStart \+ "\\n"\);\n)                return ran\(p, R_SENT_FAILURE\);\n/$1/' "D11 a failure report leaves SENT_FILE untouched" || fails=$((fails+1))
+mut "M32 failureDue ignores online" "$CH/DiagReports.java" 's/        if \(!online\) return WAIT;\n(        if \(run != null)/$1/' "D10 offline -> WAIT" || fails=$((fails+1))
+mut "M33 the failure branch runs before the OFFERED check" "$CH/DiagReports.java" 's/(        String st = p\.status\(\);\n)/        { String[] sd0 = p.sealDelta(); if (sd0 != null \&\& SEND.equals(failureDue(p.now(), p.read(FAIL_FILE), sd0[0], sd0[1], parseMs(sd0[2]), sd0[3], true))) p.report(failureStatus(ensureTag(p), sd0[1])); }\n$1/' "D11 NOT offered reads no seal and sends nothing" || fails=$((fails+1))
+mut "M34 AndroidPort.sealDelta's STALE check removed" "$CH/DiagReportJob.java" 's/if \(!"STALE"\.equals\((DaemonSocket\.roundTrip\("GET-SYNC-STATUS\\n", 8000\))\)\) return none;/$1;/' "S10 no exact STALE check returning before SEAL-DELTA" || fails=$((fails+1))
 [ "$fails" -eq 0 ] && echo "== all mutations convicted" || { echo "== $fails mutation(s) not convicted"; exit 1; }

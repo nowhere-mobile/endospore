@@ -321,7 +321,7 @@ suite() {  # suite <roamd.sh> [quiet] -> 0 all ok, 1 a case failed, 2 the harnes
       grep -q "^flags com.bar $q " "$D/calls" && grep -qx "revoke com.bar $q" "$D/calls" || why="$why com.bar's $q not declined;"
     done
     has "flags $MSG $NOTIF user-set"; has "revoke $MSG $NOTIF"; has "flags $MSG $RC user-fixed"; has "revoke $MSG $RC"
-    logsays "+ 8 declined kept (0 refused, 0 grant(s) withheld, declines on) + 6 left to the SMS role (user $UIDV)"; clean
+    logsays "+ 8 declined kept (0 refused, 0 grant(s) withheld, declines on) + 6 left to the SMS role + 0 old Network-off line(s) not honoured (user $UIDV)"; clean
     verdict "D18 no SMS record: Messaging keeps the six SMS permissions, not its other declines; another app keeps none"
 
     why=""; SMSREC="app=com.foo$NL" run "$fn" "$sh" "" - "com.foo ${sms6//PKG/com.foo}com.foo flags:user-set:$CAM${NL}$MSG flags:user-set:$RS${NL}com.bar flags:user-set:$RS${NL}com.dialer flags:user-set:$RS$NL" com.foo $MSG com.bar com.dialer

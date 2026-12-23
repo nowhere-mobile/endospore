@@ -1,10 +1,14 @@
 #!/usr/bin/env bash
-# test-dex2oat-cap.sh [--mutate] -- the Endospore install-time dex2oat cap (NWP-20261228-17).
+# test-dex2oat-cap.sh [--mutate] -- the Endospore install-time dex2oat cap (NWP-20261228-17) and its per-device
+# little-core cpu-set (NWP-20270104-01).
 #
 # Backlog row "The Auto sweep and the after-gate restore run at full priority and make the phone hot and slow":
 # Endospore images bake dalvik.vm.dex2oat-threads=2 as a product property in editions/endospore/endospore.mk. The
 # boot-, background- and restore-dex2oat properties and every pm.dexopt property stay unset, and Diaspore is not
-# changed. Every check reads the make text with `#` comments stripped first, so a comment cannot satisfy a pin.
+# changed. endospore.mk inherits vendor/endospore/dex2oat-$(TARGET_PRODUCT).mk, staged from the device tier
+# (editions/endospore/devices/<dev>/vendor/dex2oat-<dev>.mk); lynx and husky set dalvik.vm.dex2oat-cpu-set=0,1,2,3
+# (their little cores). Every check reads the make text with `#` comments stripped first, so a comment cannot satisfy
+# a pin.
 #
 #   D1  endospore.mk holds exactly one non-comment dalvik.vm.dex2oat-threads, value 2, in a
 #       PRODUCT_PRODUCT_PROPERTIES += block (continuation lines followed).
@@ -14,12 +18,24 @@
 #       edition make files (endospore.mk, diaspore.mk) must be among the files read (coverage control).
 #   D3  editions/diaspore/diaspore.mk sets no dalvik.vm.dex2oat- property.
 #   D4  control: the same block parser finds ro.nowhere.brand=endospore in a PRODUCT_PRODUCT_PROPERTIES += block.
+#   D5  endospore.mk holds exactly one $(call inherit-product-if-exists, vendor/endospore/dex2oat-$(TARGET_PRODUCT).mk)
+#       and no dalvik.vm.dex2oat-cpu-set: the edition tier holds no CPU numbers.
+#   D6  devices/lynx/vendor/dex2oat-lynx.mk and devices/husky/vendor/dex2oat-husky.mk exist, and the
+#       PRODUCT_PRODUCT_PROPERTIES += blocks of each are exactly ['dalvik.vm.dex2oat-cpu-set=0,1,2,3'].
+#   D7  every editions/endospore/devices/*/vendor/dex2oat-*.mk is named dex2oat-<its own device dir>.mk, makes no
+#       assignment but PRODUCT_PRODUCT_PROPERTIES +=, and sets no property but dalvik.vm.dex2oat-cpu-set, as a list of
+#       CPU numbers (N or N,N,...).
 #
-# --mutate: each mutant edits a copy of one file (endospore.mk, diaspore.mk or core/vendor-common/etc/nowhere.rc),
+# --mutate: each mutant edits a copy of one file (endospore.mk, diaspore.mk, core/vendor-common/etc/nowhere.rc,
+# dex2oat-lynx.mk or dex2oat-husky.mk),
 # is refused if the edit changed nothing, and must be CONVICTED by the check named beside it:
 #   X1 value 4 (D1)  X2 line removed (D1)  X3 block is PRODUCT_VENDOR_PROPERTIES (D1)  X4 line commented out (D1)
 #   X5 background-dex2oat-threads=2 added beside it (D2)  X6 pm.dexopt.install=verify added (D2)
 #   X7 the threads line added to diaspore.mk (D3)  X8 a restore-dex2oat setprop under a nowhere.rc trigger (D2)
+#   X9 lynx's value 0-7 (D6)  X10 husky's value 4,5,6,7 (D6)  X11 the inherit line removed (D5)
+#   X12 $(TARGET_PRODUCT) replaced by $(TARGET_DEVICE) in the inherit (D5)  X13 the cpu-set added to endospore.mk's
+#   threads block (D5)  X14 background-dex2oat-cpu-set added to dex2oat-lynx.mk (D2)
+#   X15 a second property added to dex2oat-husky.mk (D6)
 set -u
 
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -175,6 +191,70 @@ if re.search(r"dalvik\.vm\.dex2oat-", strip_comments(dias)):
 else:
     print("PASS D3: diaspore.mk sets no dalvik.vm.dex2oat- property")
 
+# D5
+INHERIT = "$(call inherit-product-if-exists, vendor/endospore/dex2oat-$(TARGET_PRODUCT).mk)"
+CPUSET = "dalvik.vm.dex2oat-cpu-set"
+endo_nc = strip_comments(endo)
+n_inh = sum(1 for line in endo_nc.split("\n") if line.strip() == INHERIT)
+if n_inh != 1:
+    fails.append("D5: endospore.mk holds %d lines '%s', want exactly 1" % (n_inh, INHERIT))
+elif CPUSET in endo_nc:
+    fails.append("D5: endospore.mk names %s outside comments: the edition tier holds no CPU numbers" % CPUSET)
+else:
+    print("PASS D5: endospore.mk inherits dex2oat-$(TARGET_PRODUCT).mk once and sets no %s" % CPUSET)
+
+# D6
+WANT = [CPUSET + "=0,1,2,3"]
+d6_ok = True
+for dev in ("lynx", "husky"):
+    rel = "editions/endospore/devices/%s/vendor/dex2oat-%s.mk" % (dev, dev)
+    try:
+        got = product_props(read_text(rel))
+    except OSError as e:
+        fails.append("D6: cannot open %s: %s" % (rel, e))
+        d6_ok = False
+        continue
+    if got != WANT:
+        fails.append("D6: %s's PRODUCT_PRODUCT_PROPERTIES += blocks hold %r, want %r" % (rel, got, WANT))
+        d6_ok = False
+if d6_ok:
+    print("PASS D6: dex2oat-lynx.mk and dex2oat-husky.mk each set exactly %s" % WANT[0])
+
+# D7
+DEVS = "editions/endospore/devices"
+CPULIST = re.compile(r"^[0-9]+(?:,[0-9]+)*$")
+d7 = []
+for dev in sorted(os.listdir(os.path.join(root, DEVS))):
+    vdir = os.path.join(root, DEVS, dev, "vendor")
+    if not os.path.isdir(vdir):
+        continue
+    for fn in sorted(os.listdir(vdir)):
+        if not (fn.startswith("dex2oat") and fn.endswith(".mk")):
+            continue
+        rel = "%s/%s/vendor/%s" % (DEVS, dev, fn)
+        if fn != "dex2oat-%s.mk" % dev:
+            fails.append("D7: %s is not named dex2oat-%s.mk" % (rel, dev))
+            continue
+        try:
+            text = read_text(rel)
+        except OSError as e:
+            fails.append("D7: cannot open %s: %s" % (rel, e))
+            continue
+        for var, op, toks in blocks(text):
+            if (var, op) != ("PRODUCT_PRODUCT_PROPERTIES", "+="):
+                fails.append("D7: %s assigns %s %s" % (rel, var, op))
+                continue
+            for t in toks:
+                name, _, val = t.partition("=")
+                if name != CPUSET or not CPULIST.match(val):
+                    fails.append("D7: %s sets %r, want only %s=<CPU list>" % (rel, t, CPUSET))
+        d7.append(dev)
+if not [d for d in fails if d.startswith("D7:")]:
+    if "lynx" in d7 and "husky" in d7:
+        print("PASS D7: every device dex2oat file is named for its device and sets only a cpu-set list (%s)" % ", ".join(d7))
+    else:
+        fails.append("D7: the scan did not read lynx's and husky's files (read: %r)" % d7)
+
 for f in fails:
     print("FAIL " + f)
 sys.exit(1 if fails else 0)
@@ -189,13 +269,14 @@ if [ "$rc" -ne 0 ]; then
   echo "FAIL: test-dex2oat-cap.sh plain run"
   exit 1
 fi
-echo "OK: test-dex2oat-cap.sh plain run (D1-D4)"
+echo "OK: test-dex2oat-cap.sh plain run (D1-D7)"
 [ "$MODE" = mutate ] || exit 0
 
-# The payloads of X5, X6 and X8 are built from pieces, so this file never holds a banned setting as one string.
+# The payloads of X5, X6, X8 and X14 are built from pieces, so this file never holds a banned setting as one string.
 P_BG="dalvik.vm.background-""dex2oat-threads=2"
 P_PM="pm.dexopt"".install=verify"
 P_RC="    setprop ""dalvik.vm.restore-""dex2oat-threads 2"
+P_BGCS="dalvik.vm.background-""dex2oat-cpu-set=0,1,2,3"
 
 # mutate <id> <rel> <want-check> <python edit, reading src from s and writing the result to s>
 mutate() {
@@ -204,11 +285,11 @@ mutate() {
   d=$(mktemp -d -p "$W") || return 1
   copy="$d/$(basename "$rel")"
   cp "$ROOT/$rel" "$copy" || { echo "FAIL $id: cannot copy $rel"; return 1; }
-  if ! P_BG="$P_BG" P_PM="$P_PM" P_RC="$P_RC" python3 - "$copy" "$edit" <<'PY'
+  if ! P_BG="$P_BG" P_PM="$P_PM" P_RC="$P_RC" P_BGCS="$P_BGCS" python3 - "$copy" "$edit" <<'PY'
 import os, sys
 path, edit = sys.argv[1], sys.argv[2]
 s = open(path, encoding="utf-8").read()
-P_BG, P_PM, P_RC = os.environ["P_BG"], os.environ["P_PM"], os.environ["P_RC"]
+P_BG, P_PM, P_RC, P_BGCS = os.environ["P_BG"], os.environ["P_PM"], os.environ["P_RC"], os.environ["P_BGCS"]
 exec(edit)
 open(path, "w", encoding="utf-8").write(s)
 PY
@@ -236,6 +317,10 @@ ENDO=editions/endospore/endospore.mk
 DIAS=editions/diaspore/diaspore.mk
 RC=core/vendor-common/etc/nowhere.rc
 L='    dalvik.vm.dex2oat-threads=2'
+LYNX=editions/endospore/devices/lynx/vendor/dex2oat-lynx.mk
+HUSKY=editions/endospore/devices/husky/vendor/dex2oat-husky.mk
+CS='    dalvik.vm.dex2oat-cpu-set=0,1,2,3'
+INH='$(call inherit-product-if-exists, vendor/endospore/dex2oat-$(TARGET_PRODUCT).mk)'
 
 bad=0
 mutate X1 "$ENDO" D1 "s = s.replace('$L\n', '    dalvik.vm.dex2oat-threads=4\n', 1)" || bad=1
@@ -250,9 +335,16 @@ import re
 m = re.search(r'^on [^\n]*\n', s, re.M)
 if not m: raise SystemExit('no on-trigger in nowhere.rc')
 s = s[:m.end()] + P_RC + '\n' + s[m.end():]" || bad=1
+mutate X9 "$LYNX" D6 "s = s.replace('$CS\n', '    dalvik.vm.dex2oat-cpu-set=0-7\n', 1)" || bad=1
+mutate X10 "$HUSKY" D6 "s = s.replace('$CS\n', '    dalvik.vm.dex2oat-cpu-set=4,5,6,7\n', 1)" || bad=1
+mutate X11 "$ENDO" D5 "s = s.replace('$INH\n', '', 1)" || bad=1
+mutate X12 "$ENDO" D5 "s = s.replace('$INH\n', '$INH\n'.replace('TARGET_PRODUCT', 'TARGET_DEVICE'), 1)" || bad=1
+mutate X13 "$ENDO" D5 "s = s.replace('$L\n', '$L \\\\\n$CS\n', 1)" || bad=1
+mutate X14 "$LYNX" D2 "s = s.replace('$CS\n', '$CS \\\\\n    ' + P_BGCS + '\n', 1)" || bad=1
+mutate X15 "$HUSKY" D6 "s = s.replace('$CS\n', '$CS \\\\\n    dalvik.vm.dex2oat-threads=1\n', 1)" || bad=1
 
 if [ "$bad" -ne 0 ]; then
   echo "FAIL: test-dex2oat-cap.sh --mutate (a mutant survived or did not apply)"
   exit 1
 fi
-echo "OK: test-dex2oat-cap.sh --mutate (X1-X8 CONVICTED)"
+echo "OK: test-dex2oat-cap.sh --mutate (X1-X15 CONVICTED)"

@@ -24,6 +24,10 @@ import java.util.function.LongFunction;
  *   RCARD   a record unit's sign-in card: count and kind, the losing and the winning device, never an app label
  *   RNOTE   a record unit's notification line: its count and kind, "made on this device", its winner and minute,
  *           never an app label; beside an app entry each keeps its own sentence
+ *   SYS     the #sys unit (NWP-20261231-02, the profile's accounts): exactly "#sys" is a unit and "#sys:1", "#sys2",
+ *           "#system", "#sys " drop alone; a told #sys key survives a restart; the notification's and the card's own
+ *           sentences, with every empty-label fallback ("one of your devices", "another device", never "your other
+ *           device" for the card's lost); never an app label, "An app", "phone" or "until you sign in"
  */
 public final class DiscardNoticeCases {
     private static int fails;
@@ -267,6 +271,8 @@ public final class DiscardNoticeCases {
         check("RNOTE", !rLeak, "no record line holds the app label or \"An app\"");
         check("RNOTE", !rOther, "every record line says \"made on this device\": GET-DISCARD-NOW is this device's own loss");
 
+        sys();
+
         System.out.println(fails == 0 ? "PASS DiscardNoticeCases" : "FAIL DiscardNoticeCases: " + fails);
         System.exit(Math.min(fails, 100));
     }
@@ -360,6 +366,92 @@ public final class DiscardNoticeCases {
         boolean phone = false;
         for (String s : all) phone |= s.toLowerCase(Locale.ROOT).contains("phone");
         check("WORDS", !phone, "no word says \"phone\": the words say \"device\"");
+    }
+
+    /** The SYS cases (NWP-20261231-02): the #sys unit, the profile's accounts. */
+    private static void sys() {
+        // The unit grammar: exactly "#sys"; anything longer or shorter drops its own line alone.
+        check("SYS", DiscardNoticeCopy.unitOk("#sys") && DiscardNoticeCopy.sysUnit("#sys"), "unitOk and sysUnit accept #sys");
+        check("SYS", !DiscardNoticeCopy.packageUnit("#sys") && DiscardNoticeCopy.recordKind("#sys") == null,
+                "#sys is no package and no record unit");
+        check("SYS", DiscardNoticeCopy.packageUnit("org.example.app") && !DiscardNoticeCopy.packageUnit("#contact:3")
+                && !DiscardNoticeCopy.sysUnit("org.example.app") && !DiscardNoticeCopy.sysUnit("#contact:3")
+                && !DiscardNoticeCopy.sysUnit(null), "a package is a package unit; a record unit and null are not #sys");
+        for (String u : new String[] {"#sys:1", "#sys2", "#system", "#sys ", " #sys", "#SYS", "#sy"}) {
+            check("SYS", !DiscardNoticeCopy.unitOk(u) && !DiscardNoticeCopy.sysUnit(u), "unitOk and sysUnit refuse \"" + u + "\"");
+        }
+        check("SYS", !DiscardNoticeCopy.sysUnit("sys") && DiscardNoticeCopy.packageUnit("sys"),
+                "\"sys\" without the '#' is a package name, not #sys");
+        List<DiscardNoticeCopy.Entry> mixed = DiscardNoticeCopy.parse(r("org.example.app\tDevice A\t\t10",
+                "#sys\tDevice A\t\t10", "#contact:3\tDevice A\t\t10", "END"));
+        check("SYS", mixed.size() == 3 && mixed.get(0).unit.equals("org.example.app") && mixed.get(1).unit.equals("#sys")
+                && mixed.get(2).unit.equals("#contact:3"), "an app, a #sys and a record line parse into three entries, in order (kept "
+                + mixed.size() + ")");
+        List<DiscardNoticeCopy.Entry> bad = DiscardNoticeCopy.parse(r("#sys:1\tDevice A\t\t10", "#sys2\tDevice A\t\t10",
+                "org.example.app\tDevice A\t\t10", "#system\tDevice A\t\t10", "#sys \tDevice A\t\t10",
+                "#sys\tDevice A\t\t11", "END"));
+        check("SYS", bad.size() == 2 && bad.get(0).unit.equals("org.example.app") && bad.get(1).unit.equals("#sys"),
+                "#sys:1, #sys2, #system and \"#sys \" drop alone; the app and the #sys line stay (kept " + bad.size() + ")");
+        DiscardNoticeCopy.Progress sp = new DiscardNoticeCopy.Progress("12-1700");
+        sp.told(r2(e("#sys", "", "", 400)));
+        sp.told(r2(e("#sys", "", "", 401)));
+        DiscardNoticeCopy.Progress sq = DiscardNoticeCopy.Progress.load(sp.serialize(), "12-1700");
+        check("SYS", sq.cursor == 400 && sq.told.contains("401\t#sys") && sq.fresh(r2(e("#sys", "", "", 401))).isEmpty(),
+                "a told #sys key survives a restart and is not told again");
+
+        // The notification: this device lost; the winner through device().
+        String sentinel = "SENTINEL-LABEL";
+        eq("SYS", "Your accounts were saved by Device A first, so account changes made on this device in this session will not be kept (T10).",
+                DiscardNoticeCopy.notificationLine("#sys", sentinel, "Device A", "T10"), "the notification, a named winner");
+        eq("SYS", "Your accounts were saved by your other device first, so account changes made on this device in this session will not be kept (T10).",
+                DiscardNoticeCopy.notificationLine("#sys", sentinel, "", "T10"), "the notification, an unnamed winner: device(\"\")");
+        eq("SYS", "Your accounts were saved by your other device first, so account changes made on this device in this session will not be kept (T10).",
+                DiscardNoticeCopy.notificationLine("#sys", null, null, "T10"), "the notification, a null winner");
+
+        // The card: W or "one of your devices", L or "another device".
+        eq("SYS", "Your accounts were saved by Device A first, so account changes made on Device B in that session were not kept (T).",
+                DiscardNoticeCopy.cardLine("#sys", sentinel, "Device A", "Device B", "T"), "the card, both named");
+        eq("SYS", "Your accounts were saved by Device A first, so account changes made on another device in that session were not kept (T).",
+                DiscardNoticeCopy.cardLine("#sys", sentinel, "Device A", "", "T"), "the card, an unnamed loser: \"another device\"");
+        eq("SYS", "Your accounts were saved by one of your devices first, so account changes made on Device B in that session were not kept (T).",
+                DiscardNoticeCopy.cardLine("#sys", sentinel, "", "Device B", "T"), "the card, an unnamed winner: \"one of your devices\"");
+        eq("SYS", "Your accounts were saved by one of your devices first, so account changes made on another device in that session were not kept (T).",
+                DiscardNoticeCopy.cardLine("#sys", sentinel, "", "", "T"), "the card, both unnamed");
+        eq("SYS", "Your accounts were saved by one of your devices first, so account changes made on another device in that session were not kept (T).",
+                DiscardNoticeCopy.cardLine("#sys", null, null, null, "T"), "the card, null labels read as unnamed");
+        eq("SYS", "Your accounts", DiscardNoticeCopy.YOUR_ACCOUNTS, "the #sys subject");
+        eq("SYS", "one of your devices", DiscardNoticeCopy.ONE_OF_YOUR_DEVICES, "the #sys card's unnamed winner");
+        eq("SYS", "another device", DiscardNoticeCopy.ANOTHER_DEVICE, "the #sys card's unnamed loser");
+
+        // The notification text: an app, #sys and a record, three lines in order, each its own sentence; the map's
+        // label for #sys is never read.
+        java.util.Map<String, String> sl = labels("org.example.app", "Chat", "#sys", sentinel, "#contact:2", sentinel);
+        eq("SYS", "Chat was changed on two devices at once. The copy from Device A was kept and the changes made on this device were discarded (T10).\n"
+                        + "Your accounts were saved by Device A first, so account changes made on this device in this session will not be kept (T11).\n"
+                        + "2 contact edits made on this device were not kept. The copy from your other device is kept (T12).",
+                DiscardNoticeCopy.notificationText(r2(e("org.example.app", "Device A", "", 10), e("#sys", "Device A", "", 11),
+                        e("#contact:2", "", "", 12)), sl, T), "an app, #sys and a record: three lines, in order, each its own sentence");
+
+        boolean leak = false, phone = false, later = false, other = false;
+        List<String> all = new ArrayList<>();
+        for (String w : new String[] {"Device A", "", null}) {
+            all.add(DiscardNoticeCopy.notificationLine("#sys", sentinel, w, "T"));
+            all.add(DiscardNoticeCopy.notificationText(r2(e("#sys", w == null ? "" : w, "", 10)), sl, T));
+            for (String l : new String[] {"Device B", "", null}) {
+                String c = DiscardNoticeCopy.cardLine("#sys", sentinel, w, l, "T");
+                all.add(c);
+                other |= c.contains(DiscardNoticeCopy.OTHER_DEVICE) || c.contains("this device");
+            }
+        }
+        for (String x : all) {
+            leak |= x.contains(sentinel) || x.contains(DiscardNoticeCopy.AN_APP) || x.contains(" was changed on two");
+            phone |= x.toLowerCase(Locale.ROOT).contains("phone");
+            later |= x.toLowerCase(Locale.ROOT).contains("until you sign in") || x.toLowerCase(Locale.ROOT).contains("sign in again");
+        }
+        check("SYS", !leak, "no #sys line holds the app label, \"An app\" or the app sentence");
+        check("SYS", !phone, "no #sys line says \"phone\"");
+        check("SYS", !later, "no #sys line says \"until you sign in\": a refused #sys session loses its account changes");
+        check("SYS", !other, "no #sys card says \"your other device\" or \"this device\": an empty lost can be the reading device");
     }
 
     /** A fixed time format for the cases that are not about the format: "T<minute>". */

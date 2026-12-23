@@ -4,6 +4,7 @@ import android.accounts.Account;
 import android.accounts.IAccountManager;
 import android.content.IContentService;
 import android.content.SyncAdapterType;
+import android.content.pm.IPackageManager;
 import android.net.IVpnManager;
 import android.permission.IPermissionManager;
 import android.os.FakeBinder;
@@ -19,9 +20,11 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import com.android.internal.app.IAppOpsService;
 
 // NWP-20261010-15: the cases for np.SyncRoam, np.VpnAlwaysOn and the chooser's VPN picker statics (Lifted, run.sh).
 // NWP-20261227-14: and np.GrantPerms against the Android 15 IPermissionManager fake (its other forms: GrantVariantCases).
+// NWP-20270104-06: and its ops mode, against fakes of IAppOpsService, IPackageManager and AppOpsManager.
 // The helpers are compiled UNCHANGED from the tree against the fakes in fakes/, so their reflection runs for real.
 //
 // THE FAKE FRAMEWORK REFUSES WHAT THE REAL ONE REFUSES, SILENTLY, the way ContentService does on GrapheneOS: a
@@ -650,6 +653,144 @@ public final class RoamHelperCases {
         check("grant: a mode other than declines is ERR usage, exit 2, no call",
                 grc == 2 && gbo.toString("UTF-8").equals("ERR usage\n") && gcalls.size() == 3 && dcalls.size() == 8,
                 grc + " " + gbo.toString("UTF-8"));
+        // ---- np.GrantPerms <userId> ops (NWP-20270104-06) ----
+        // One list for the three services, so the order of the calls is checked too. The package table is per user:
+        // com.a has another uid in user 0, so a helper that ignores the userId gets the wrong one; com.z has none.
+        final List<String> ocalls = new ArrayList<>();
+        final Map<String, Integer> uids = new HashMap<>();
+        uids.put("12 com.a", 1210101);
+        uids.put("12 com.b", 1210102);
+        uids.put("12 com.c", 1210103);
+        uids.put("12 com.bad", 1210199);
+        uids.put("0 com.a", 10101);
+        ServiceManager.SERVICES.put("appops", new FakeBinder(new IAppOpsService() {
+            public void setMode(int code, int uid, String pkg, int mode) {
+                ocalls.add("setMode " + code + " " + uid + " " + pkg + " " + mode);
+                if (pkg.equals("com.bad")) {
+                    throw new SecurityException("no mode for " + pkg + " uid " + uid);
+                }
+            }
+        }));
+        ServiceManager.SERVICES.put("package", new FakeBinder(new IPackageManager() {
+            public int getPackageUid(String pkg, long flags, int u) {
+                ocalls.add("uidL " + pkg + " " + flags + " " + u);
+                return uids.getOrDefault(u + " " + pkg, -1);
+            }
+
+            public int getPackageUid(String pkg, int flags, int u) {
+                ocalls.add("uidI " + pkg + " " + flags + " " + u);
+                return uids.getOrDefault(u + " " + pkg, -1);
+            }
+        }));
+        ServiceManager.SERVICES.put("permissionmgr", new FakeBinder(new IPermissionManager() {
+            public void grantRuntimePermission(String pkg, String perm, String dev, int u) {
+                ocalls.add("grant4 " + pkg + " " + perm + " " + dev + " " + u);
+            }
+
+            public void updatePermissionFlags(String pkg, String perm, int mask, int value, boolean check, String dev,
+                    int u) {
+                ocalls.add("flags7 " + pkg);
+            }
+
+            public void updatePermissionFlags(String pkg, String perm, int mask, int value, boolean check, int u) {
+                ocalls.add("flags6 " + pkg);
+            }
+
+            public void revokeRuntimePermission(String pkg, String perm, String dev, int u, String reason) {
+                ocalls.add("revoke5 " + pkg + " " + perm + " " + dev + " " + u + " " + reason);
+            }
+
+            public void revokeRuntimePermission(String pkg, String perm, int u, String reason) {
+                ocalls.add("revoke4 " + pkg + " " + perm + " " + u + " " + reason);
+            }
+        }));
+        gbo.reset();
+        grc = GrantPerms.run(new String[] {"12", "ops"}, new ByteArrayInputStream((
+                "allow com.a android:system_alert_window\n"
+                        + "fg com.b FINE_LOCATION\n"
+                        + "allow com.a NOT_AN_OP\n"
+                        + "allow com.z android:write_settings\n"
+                        + "revoke com.c android.permission.INTERNET\n"
+                        + "fg com.bad CAMERA\n"
+                        + "allow com.c android:get_usage_stats\n"
+                        + "deny com.a android:write_settings\n"
+                        + "allow com.a\n"
+                        + "fg com.a CAMERA extra\n").getBytes(StandardCharsets.UTF_8)),
+                new PrintStream(gbo, true, "UTF-8"));
+        String oout = gbo.toString("UTF-8");
+        check("ops: allow reaches setMode with the op's code, the package's uid in THAT user and MODE_ALLOWED (0)",
+                ocalls.size() > 1 && ocalls.get(0).equals("uidL com.a 8192 12")
+                        && ocalls.get(1).equals("setMode 24 1210101 com.a 0") && oout.startsWith("ok 1\n"),
+                ocalls + " " + oout);
+        check("ops: fg reaches setMode with MODE_FOREGROUND (4)",
+                ocalls.contains("setMode 1 1210102 com.b 4") && oout.contains("\nok 2\n"), ocalls + " " + oout);
+        check("ops: a debug name (FINE_LOCATION) resolves through strDebugOpToOp",
+                ocalls.contains("setMode 1 1210102 com.b 4"), ocalls);
+        check("ops: an unknown op is `no <i> IllegalArgumentException` and makes no setMode call",
+                oout.contains("\nno 3 IllegalArgumentException\n")
+                        && ocalls.stream().filter(oc -> oc.startsWith("setMode ") && oc.endsWith(" com.a 0")).count() == 1,
+                ocalls + " " + oout);
+        check("ops: an absent package is `no <i> NoUid` and makes no setMode call",
+                oout.contains("\nno 4 NoUid\n") && ocalls.contains("uidL com.z 8192 12")
+                        && ocalls.stream().noneMatch(oc -> oc.startsWith("setMode ") && oc.contains(" com.z ")),
+                ocalls + " " + oout);
+        check("ops: revoke uses the Android 15 form with \"default:0\"",
+                ocalls.contains("revoke5 com.c android.permission.INTERNET default:0 12 null")
+                        && oout.contains("\nok 5\n") && ocalls.stream().noneMatch(oc -> oc.startsWith("grant4 ")),
+                ocalls + " " + oout);
+        check("ops: a throwing call answers `no <i> SecurityException` and the next line runs",
+                oout.contains("\nno 6 SecurityException\nok 7\n") && ocalls.contains("setMode 43 1210103 com.c 0"),
+                ocalls + " " + oout);
+        check("ops: a bad tag or field count is `no <i> IllegalArgumentException` and makes no call",
+                oout.endsWith("\nno 8 IllegalArgumentException\nno 9 IllegalArgumentException\nno 10 IllegalArgumentException\n")
+                        && ocalls.size() == 10, ocalls + " " + oout);
+        check("ops: the whole answer for a mixed batch, exit 0, the calls in order",
+                grc == 0 && oout.equals("ok 1\nok 2\nno 3 IllegalArgumentException\nno 4 NoUid\nok 5\n"
+                        + "no 6 SecurityException\nok 7\nno 8 IllegalArgumentException\nno 9 IllegalArgumentException\n"
+                        + "no 10 IllegalArgumentException\n")
+                        && ocalls.equals(List.of(
+                                "uidL com.a 8192 12", "setMode 24 1210101 com.a 0",
+                                "uidL com.b 8192 12", "setMode 1 1210102 com.b 4",
+                                "uidL com.z 8192 12",
+                                "revoke5 com.c android.permission.INTERNET default:0 12 null",
+                                "uidL com.bad 8192 12", "setMode 26 1210199 com.bad 4",
+                                "uidL com.c 8192 12", "setMode 43 1210103 com.c 0")),
+                grc + " " + oout + " " + ocalls);
+        check("ops: the answer names no package, op or permission",
+                !oout.contains("com.") && !oout.contains("android") && !oout.contains("permission")
+                        && !oout.contains("LOCATION") && !oout.contains("CAMERA") && !oout.contains("uid "), oout);
+        // Every op name roamd sends: the five `android:` names of its appop: allowlist and the four foreground ops.
+        ocalls.clear();
+        gbo.reset();
+        grc = GrantPerms.run(new String[] {"12", "ops"}, new ByteArrayInputStream((
+                "allow com.a android:manage_external_storage\nallow com.a android:system_alert_window\n"
+                        + "allow com.a android:write_settings\nallow com.a android:request_install_packages\n"
+                        + "allow com.a android:get_usage_stats\nfg com.a FINE_LOCATION\nfg com.a COARSE_LOCATION\n"
+                        + "fg com.a CAMERA\nfg com.a RECORD_AUDIO\n").getBytes(StandardCharsets.UTF_8)),
+                new PrintStream(gbo, true, "UTF-8"));
+        List<String> modes = new ArrayList<>();
+        for (String oc : ocalls) {
+            if (oc.startsWith("setMode ")) {
+                modes.add(oc);
+            }
+        }
+        check("ops: every `android:` name and debug name roamd sends resolves to its code",
+                grc == 0 && gbo.toString("UTF-8").equals("ok 1\nok 2\nok 3\nok 4\nok 5\nok 6\nok 7\nok 8\nok 9\n")
+                        && modes.equals(List.of("setMode 92 1210101 com.a 0", "setMode 24 1210101 com.a 0",
+                                "setMode 23 1210101 com.a 0", "setMode 66 1210101 com.a 0", "setMode 43 1210101 com.a 0",
+                                "setMode 1 1210101 com.a 4", "setMode 0 1210101 com.a 4", "setMode 26 1210101 com.a 4",
+                                "setMode 27 1210101 com.a 4")), gbo.toString("UTF-8") + " " + modes);
+        ocalls.clear();
+        ServiceManager.SERVICES.remove("appops");
+        gbo.reset();
+        ByteArrayInputStream oin = new ByteArrayInputStream("allow com.a android:write_settings\n"
+                .getBytes(StandardCharsets.UTF_8));
+        int ounread = oin.available();
+        grc = GrantPerms.run(new String[] {"12", "ops"}, oin, new PrintStream(gbo, true, "UTF-8"));
+        check("ops: no appops service is ERR noservice, exit 3, no call, stdin not read",
+                grc == 3 && gbo.toString("UTF-8").equals("ERR noservice\n") && ocalls.isEmpty()
+                        && oin.available() == ounread, grc + " " + gbo.toString("UTF-8") + " " + ocalls);
+        ServiceManager.SERVICES.remove("package");
         ServiceManager.SERVICES.remove("permissionmgr");
         gbo.reset();
         grc = GrantPerms.run(new String[] {"12"}, new ByteArrayInputStream("com.a android.permission.CAMERA\n"

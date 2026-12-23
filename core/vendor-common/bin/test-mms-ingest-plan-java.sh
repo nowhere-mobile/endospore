@@ -3,12 +3,15 @@
 # balloon in the Messaging app". TelIngest.deliverMms writes a text-only MMS as AOSP's PduPersister.persist writes one:
 # the parts first, under a placeholder message id, then the pdu, then one update that moves the parts to the pdu's id,
 # and text_only=1. A media MMS keeps the earlier order (pdu, addr, parts). Compiles the chooser's pure MmsIngestPlan
-# (java.* only) with the cases ALONE and EXECUTES them (C1-C3), then checks the REAL deliverMms, found by brace count,
-# on the source with comments dropped, so a comment can neither satisfy nor trip a check (S1-S6):
+# (java.* only) with the cases ALONE and EXECUTES them (C1-C4), then checks the REAL deliverMms, insertMmsPart and
+# insertChild, found by brace count, on the source with comments dropped, so a comment can neither satisfy nor trip a
+# check (S1-S7):
 #   C1  textOnly: 1 or 2 parts, each application/smil or text/plain, at least one text/plain; a vCard, any media,
 #       3+ parts or no parts is not.
 #   C2  hint: a note with no non-empty text and no media; a non-empty text, media or an empty note is not.
 #   C3  placeholderMid(when) is when, above 0 for a real arrival.
+#   C4  NWP-20270102-06: tagChildren(sub) is true for a real subscription (0, 1, 2), false for TelSub.NO_SUB (-1)
+#       and any other negative (-5).
 #   S1  pdu.put("text_only", textOnly ? 1 : 0) once, before the pdu insert.
 #   S2  in the if (textOnly) block, the first insertMmsPart call (under the placeholder) precedes the pdu insert.
 #   S3  after the pdu insert, one update of content://mms/<placeholder>/part sets mid to the pdu's id.
@@ -18,12 +21,20 @@
 #       is under if (!early), after the pdu insert; the addr insert follows the pdu insert and precedes the parts.
 #   S6  the placeholder pre-clean delete precedes the first placeholder insert, and a false placeholder insert sets
 #       early false and deletes the placeholders, so the message takes the earlier order.
+#   S7  NWP-20270102-06, row "On GrapheneOS 2026110200 an MMS delivered into a session can arrive without its sender
+#       or its parts on a two-SIM phone": the addr insert is exactly
+#       addrUri = insertChild(ctx, Uri.parse("content://mms/" + id + "/addr"), addr, sub); both insertMmsPart calls
+#       in deliverMms end in ", sub)"; insertMmsPart's part insert goes through insertChild with its own sub;
+#       insertChild tries a copy of v tagged with sub_id only under MmsIngestPlan.tagChildren(sub), never puts on v,
+#       makes the copy, puts sub_id on it, inserts it and returns its Uri in that order, returns the tagged Uri only
+#       when it is non-null, catches the tagged insert's Throwable, and ends in the untagged insert(uri, v), outside
+#       that catch.
 #
 # It needs a JDK and perl, and it FAILS when there is none: a Java suite that skips without one would read green on a
 # runner that never ran it. javac/java come from PATH, then the build VM's prebuilt JDK 21.
 #
 # --mutate re-runs it against broken copies of MmsIngestPlan.java and TelIngest.java, each of which must FAIL a named
-# check (X1-X11). A mutant that does not apply (INERT) or does not compile (BROKEN) counts as a failure, never a pass.
+# check (X1-X17). A mutant that does not apply (INERT) or does not compile (BROKEN) counts as a failure, never a pass.
 #
 #   bash test-mms-ingest-plan-java.sh            # the cases and the source checks
 #   bash test-mms-ingest-plan-java.sh --mutate   # ... plus the mutants
@@ -58,7 +69,7 @@ cases() {
   "$JAVA" -Djava.io.tmpdir="$W" -cp "$d" com.nowhere.chooser.MmsIngestPlanCases
 }
 
-# wiring <root>: S1-S6 over <root>'s TelIngest.java with comments dropped. Prints one ok or FAIL line per check; 1 when
+# wiring <root>: S1-S7 over <root>'s TelIngest.java with comments dropped. Prints one ok or FAIL line per check; 1 when
 # any failed.
 wiring() {
   perl -e '
@@ -189,7 +200,7 @@ wiring() {
     count($m, "insertMmsPart(") == 2 or push @e, "insertMmsPart is called other than twice";
     inside($first, $T0, $T1) or push @e, "the first insertMmsPart call is not guarded by if (textOnly) {";
     inside($second, $L0, $L1) && $second > $P or push @e, "the second insertMmsPart call is not under if (!early), after the pdu insert";
-    my $ad = index($m, q{insert(Uri.parse("content://mms/" + id + "/addr"), addr)});
+    my $ad = index($m, q{Uri.parse("content://mms/" + id + "/addr"), addr});
     $ad > $P && ($L0 < 0 || $ad < $L0) or push @e, "the addr insert does not follow the pdu insert and precede the parts";
     verdict("S5", "a media MMS keeps the earlier order: pdu, addr, then the parts under id", @e);
 
@@ -207,6 +218,59 @@ wiring() {
     }
     $L0 >= 0 or push @e, "the parts under id are not guarded by if (!early) {";
     verdict("S6", "a stale placeholder is cleared first; a refused placeholder insert takes the earlier order", @e);
+
+    # S7, NWP-20270102-06: the sender and part inserts carry the pdu sub_id first; the untagged insert stays the fallback.
+    @e = ();
+    my $ip = method("static boolean insertMmsPart(Context ctx, long mid, int seq, String ct, String name, byte[] data, int sub)");
+    my $ic = method("private static Uri insertChild(Context ctx, Uri uri, ContentValues v, int sub)");
+    count($m, q{addrUri = insertChild(ctx, Uri.parse("content://mms/" + id + "/addr"), addr, sub);}) == 1
+      or push @e, "the addr insert is not addrUri = insertChild(ctx, Uri.parse(\"content://mms/\" + id + \"/addr\"), addr, sub);";
+    count($m, "/addr\")") == 1 or push @e, "deliverMms names the addr table other than once";
+    count($m, "insertMmsPart(ctx, ph, k, cts[k], names[k], datas[k], sub)") == 1
+      or push @e, "the placeholder insertMmsPart call does not end in , sub)";
+    count($m, "insertMmsPart(ctx, id, k, cts[k], names[k], datas[k], sub)") == 1
+      or push @e, "the insertMmsPart call under id does not end in , sub)";
+    if ($ip eq "") { push @e, "insertMmsPart(..., byte[] data, int sub) not found" }
+    else {
+      count($ip, q{Uri partUri = insertChild(ctx, Uri.parse("content://mms/" + mid + "/part"), v, sub);}) == 1
+        or push @e, "the part insert does not go through insertChild with its own sub";
+      count($ip, ".insert(") == 0 or push @e, "insertMmsPart calls the resolver insert itself";
+    }
+    if ($ic eq "") { push @e, "insertChild(Context ctx, Uri uri, ContentValues v, int sub) not found" }
+    else {
+      my ($G0, $G1) = block($ic, "if (MmsIngestPlan.tagChildren(sub)) {", 0);
+      my $tg = index($ic, "insert(uri, tagged)");
+      my $fb = index($ic, "return ctx.getContentResolver().insert(uri, v);");
+      if ($G0 < 0) { push @e, "insertChild has no if (MmsIngestPlan.tagChildren(sub)) { block" }
+      else {
+        my $gb = substr($ic, $G0, $G1 - $G0);
+        my ($Y0, $Y1) = block($gb, "try {", 0);
+        if ($Y0 < 0) { push @e, "the tagged insert is not in a try block" }
+        else {
+          my $yb = substr($gb, $Y0, $Y1 - $Y0);
+          my $cp = index($yb, "ContentValues tagged = new ContentValues(v);");
+          my $pt = index($yb, q{tagged.put("sub_id", sub);});
+          my $in = index($yb, "Uri u = ctx.getContentResolver().insert(uri, tagged);");
+          my $rt = index($yb, "if (u != null) return u;");
+          $cp >= 0 or push @e, "the tagged insert is not on a copy of v";
+          $pt >= 0 or push @e, "sub_id is not put on the copy";
+          $in >= 0 or push @e, "the copy is not inserted";
+          $rt >= 0 or push @e, "the tagged Uri is not returned under a null check";
+          # RF-001: the order is load-bearing. sub_id put after the insert reaches the provider on neither attempt.
+          $cp >= 0 && $pt > $cp or push @e, "sub_id is not put on the copy after the copy is made";
+          $pt >= 0 && $in > $pt or push @e, "the copy is inserted before sub_id is put on it";
+          $in >= 0 && $rt > $in or push @e, "the tagged Uri is returned before the copy is inserted";
+          substr($gb, $Y1) =~ /\A\s*catch \(Throwable \w+\) \{\s*\}\s*\}\z/ or push @e, "the tagged insert is not followed by catch (Throwable) {} that closes the block";
+        }
+        inside($tg, $G0, $G1) or push @e, "the tagged insert is not under MmsIngestPlan.tagChildren(sub)";
+        $fb > $G1 or push @e, "the untagged insert(uri, v) does not follow, outside, the tagged block";
+      }
+      count($ic, "insert(") == 2 or push @e, "insertChild inserts other than twice (tagged, then untagged)";
+      count($ic, "return ") == 2 or push @e, "insertChild returns other than twice";
+      $ic =~ /\breturn ctx\.getContentResolver\(\)\.insert\(uri, v\);\s*\}\z/ or push @e, "insertChild does not end in the untagged insert(uri, v)";
+      $ic !~ /\bv\.put\(/ or push @e, "insertChild puts on v itself";
+    }
+    verdict("S7", "the sender and part inserts carry the pdu sub_id first; the untagged insert stays the fallback", @e);
 
     exit $bad;' "$1/$CH/TelIngest.java"
 }
@@ -254,4 +318,10 @@ mut "X8 the fallback removed" "$TI" 's/if \(moved != total\) \{/if (false) {/' S
 mut "X9 a media MMS through the parts-first branch" "$TI" 's/if \(textOnly\) \{/if (true) {/' S5 || fails=$((fails+1))
 mut "X10 the pre-clean delete removed" "$TI" 's/(if \(textOnly\) \{\n)[ \t]*deleteMmsParts\(ctx, ph\);[^\n]*\n/$1/' S6 || fails=$((fails+1))
 mut "X11 a refused placeholder insert ignored" "$TI" 's/early = ok\[k\];/early = true;/' S6 || fails=$((fails+1))
+mut "X12 tagChildren true for -1" "$MP" 's/return sub >= 0;/return sub >= -1;/' C4 || fails=$((fails+1))
+mut "X13 the addr insert back to the bare resolver insert" "$TI" 's/addrUri = insertChild\(ctx, (Uri\.parse\("content:\/\/mms\/" \+ id \+ "\/addr"\)), addr, sub\);/addrUri = ctx.getContentResolver().insert($1, addr);/' S7 || fails=$((fails+1))
+mut "X14 the part call under id passes TelSub.NO_SUB" "$TI" 's/(insertMmsPart\(ctx, id, k, cts\[k\], names\[k\], datas\[k\]), sub\)/$1, TelSub.NO_SUB)/' S7 || fails=$((fails+1))
+mut "X15 insertChild returns the tagged result even when null" "$TI" 's/if \(u != null\) return u;/return u;/' S7 || fails=$((fails+1))
+mut "X16 sub_id put on v itself" "$TI" 's/tagged\.put\("sub_id", sub\);/v.put("sub_id", sub);/' S7 || fails=$((fails+1))
+mut "X17 sub_id put on the copy after its insert" "$TI" 's/(tagged\.put\("sub_id", sub\);)(\s*)(Uri u = ctx\.getContentResolver\(\)\.insert\(uri, tagged\);)/$3$2$1/' S7 || fails=$((fails+1))
 [ "$fails" -eq 0 ] && echo "== all mutations convicted" || { echo "== $fails mutation(s) not convicted"; exit 1; }

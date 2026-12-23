@@ -13,7 +13,8 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /** NWP-20261126-02: executes DiagReports, the rules of a beta profile's scheduled diagnostic reports.
- *  NWP-20261202-08: D8 the run record and jobStatus, D9 what each run and transition records. */
+ *  NWP-20261202-08: D8 the run record and jobStatus, D9 what each run and transition records.
+ *  NWP-20270102-07: D10 failureDue and failureStatus, D11 the failure report in runJob. */
 public class DiagReportsCases {
     static int runs = 0, fails = 0;
     static final long H = 3600_000L;
@@ -44,6 +45,8 @@ public class DiagReportsCases {
         volatile boolean failRunsWrite;
         volatile long now = 1_800_000_000_000L;
         volatile Runnable duringStatus, duringReport, duringOff;
+        /** SEAL-DELTA's {verdict, cause, lastStart, run}; the default is a save that never failed. */
+        volatile String[] seal = {"ok", "", "1800000000", ""};
         Fake optIn() { files.put(DiagReports.OPT_FILE, DiagReports.optLine(now - 24 * H)); return this; }
         @Override public String read(String f) { String v = files.get(f); return v == null ? "" : v; }
         @Override public boolean write(String f, String t) {
@@ -61,6 +64,7 @@ public class DiagReportsCases {
         @Override public String pending() { ev.add("pending"); return pendingReply; }
         @Override public void cancel() { ev.add("cancel"); }
         @Override public boolean[] net() { return new boolean[] {online, wifi}; }
+        @Override public String[] sealDelta() { ev.add("sealDelta"); return seal; }
         @Override public long now() { return now; }
         @Override public String newTag() { return "t-abcdefghij"; }
         int count(String prefix) { int n = 0; synchronized (ev) { for (String e : ev) if (e.startsWith(prefix)) n++; } return n; }
@@ -276,7 +280,7 @@ public class DiagReportsCases {
                 + " " + DiagReports.netCode(true, false) + " " + DiagReports.netCode(true, true));
         codes.addAll(L("o0w0", "o0w1", "o1w0", "o1w1", "scheduled", "pending", "nojs", "err-result", "ok", "1", "0", "err"));
         for (String rr : new String[] {DiagReports.R_NOT_OFFERED, DiagReports.R_UNAVAILABLE, DiagReports.R_STOPPED,
-                DiagReports.R_WAIT, DiagReports.R_SENT, DiagReports.R_NOT_SENT}) {
+                DiagReports.R_WAIT, DiagReports.R_SENT, DiagReports.R_NOT_SENT, DiagReports.R_SENT_FAILURE}) {
             Fake g = new Fake();
             DiagReports.ran(g, rr);
             codes.add(g.runs().get(0).substring(4));
@@ -350,6 +354,126 @@ public class DiagReportsCases {
         eq("D9 an Off during the status request records no run line", L("off ok"), g.runs());
         f = new Fake().optIn(); f.failRunsWrite = true;
         eq("D9 a failed record write does not change the run", DiagReports.R_SENT, DiagReports.runJob(f, new AtomicBoolean()));
+    }
+
+    /** D10: failureDue(now, failText, verdict, cause, lastStart, run, online) and failureStatus. */
+    static void failureRules() {
+        long now = 1_800_000_000_000L;
+        long ls = 1_799_990_000L; // the failed save's lastStart, unix s
+        String prev = (now - 2 * H) + " " + (ls - 600) + "\n"; // an older save reported 2 h ago
+        String S = DiagReports.SEND, Wt = DiagReports.WAIT;
+        eq("D10 fail, a new lastStart, online -> SEND", S, DiagReports.failureDue(now, prev, "fail", "server", ls, "", true));
+        eq("D10 fail, never reported -> SEND", S, DiagReports.failureDue(now, "", "fail", "", ls, "", true));
+        eq("D10 fail, null failText -> SEND", S, DiagReports.failureDue(now, null, "fail", "", ls, null, true));
+        eq("D10 the same lastStart as FAIL_FILE -> WAIT", Wt,
+                DiagReports.failureDue(now, (now - 5 * H) + " " + ls + "\n", "fail", "server", ls, "", true));
+        eq("D10 a failure report sent 1 h - 1 ms ago -> WAIT", Wt,
+                DiagReports.failureDue(now, (now - H + 1) + " " + (ls - 600), "fail", "", ls, "", true));
+        eq("D10 a failure report sent exactly 1 h ago -> SEND", S,
+                DiagReports.failureDue(now, (now - H) + " " + (ls - 600), "fail", "", ls, "", true));
+        eq("D10 a failure report sent in the future -> WAIT", Wt,
+                DiagReports.failureDue(now, (now + H) + " " + (ls - 600), "fail", "", ls, "", true));
+        eq("D10 offline -> WAIT", Wt, DiagReports.failureDue(now, prev, "fail", "server", ls, "", false));
+        eq("D10 a seal running now (periodic) -> WAIT", Wt, DiagReports.failureDue(now, prev, "fail", "", ls, "periodic", true));
+        eq("D10 nocredit -> WAIT", Wt, DiagReports.failureDue(now, prev, "nocredit", "", ls, "", true));
+        eq("D10 refused -> WAIT", Wt, DiagReports.failureDue(now, prev, "refused", "", ls, "", true));
+        eq("D10 ok -> WAIT", Wt, DiagReports.failureDue(now, prev, "ok", "", ls, "", true));
+        eq("D10 an empty verdict -> WAIT", Wt, DiagReports.failureDue(now, prev, "", "", ls, "", true));
+        eq("D10 a null verdict -> WAIT", Wt, DiagReports.failureDue(now, prev, null, "", ls, "", true));
+        eq("D10 Fail (case) -> WAIT", Wt, DiagReports.failureDue(now, prev, "Fail", "", ls, "", true));
+        eq("D10 lastStart 0 -> WAIT", Wt, DiagReports.failureDue(now, "", "fail", "", 0L, "", true));
+        eq("D10 garbage FAIL_FILE reads as never sent -> SEND", S,
+                DiagReports.failureDue(now, "junk " + ls + "\n", "fail", "", ls, "", true));
+        eq("D10 a one-field FAIL_FILE reads as never sent -> SEND", S,
+                DiagReports.failureDue(now, Long.toString(now - 60_000L), "fail", "", ls, "", true));
+
+        eq("D10 failureStatus(tag, server)", "{tester_tag=t-k3m7qa2zpx, report_kind=failure, failure_cause=server}",
+                DiagReports.failureStatus("t-k3m7qa2zpx", "server").toString());
+        eq("D10 failureStatus cause \"\" is fail", "fail", DiagReports.failureStatus("t-k3m7qa2zpx", "").get("failure_cause"));
+        eq("D10 failureStatus cause junk is fail", "fail", DiagReports.failureStatus("t-k3m7qa2zpx", "junk").get("failure_cause"));
+        eq("D10 failureStatus cause null is fail", "fail", DiagReports.failureStatus("t-k3m7qa2zpx", null).get("failure_cause"));
+        eq("D10 failureStatus cause Server is fail", "fail", DiagReports.failureStatus("t-k3m7qa2zpx", "Server").get("failure_cause"));
+    }
+
+    /** D11: the failure report in runJob, over the Fake. */
+    static void failureRun() {
+        String[] failed = {"fail", "server", "1799990000", ""};
+        // The scheduled report is due: it is sent, and SEAL-DELTA is not read.
+        Fake f = new Fake().optIn(); f.seal = failed;
+        eq("D11 scheduled due -> SENT", DiagReports.R_SENT, DiagReports.runJob(f, new AtomicBoolean()));
+        eq("D11 scheduled due sends the scheduled report", 1, f.count("report {tester_tag=t-abcdefghij, report_kind=scheduled}"));
+        eq("D11 scheduled due does not read sealDelta", 0, f.count("sealDelta"));
+        eq("D11 scheduled due writes no FAIL_FILE", false, f.files.containsKey(DiagReports.FAIL_FILE));
+
+        // The scheduled report waits, the last save failed and was not reported: one failure report.
+        f = new Fake().optIn(); f.seal = failed;
+        String sent = (f.now - H) + "\n";
+        f.files.put(DiagReports.SENT_FILE, sent);
+        eq("D11 scheduled WAIT + a fresh failure -> SENT-FAILURE", DiagReports.R_SENT_FAILURE, DiagReports.runJob(f, new AtomicBoolean()));
+        eq("D11 one failure report with report_kind failure, failure_cause server", 1,
+                f.count("report {tester_tag=t-abcdefghij, report_kind=failure, failure_cause=server}"));
+        eq("D11 one report in all", 1, f.count("report {"));
+        eq("D11 FAIL_FILE holds <now> <lastStart>", f.now + " 1799990000\n", f.files.get(DiagReports.FAIL_FILE));
+        eq("D11 a failure report leaves SENT_FILE untouched", sent, f.files.get(DiagReports.SENT_FILE));
+        eq("D11 a failure report records send ok-ticket, run sent-failure", L("run o1w1", "send ok-ticket", "run sent-failure"), f.runs());
+
+        // The next run, the same failed save: nothing.
+        f.now += 2 * H;
+        eq("D11 the same lastStart on the next run -> WAIT", DiagReports.R_WAIT, DiagReports.runJob(f, new AtomicBoolean()));
+        eq("D11 the same lastStart sends nothing more", 1, f.count("report {"));
+        // A newer failed save inside the hour waits; after it, it sends.
+        f = new Fake().optIn(); f.files.put(DiagReports.SENT_FILE, (f.now - H) + "\n");
+        f.files.put(DiagReports.FAIL_FILE, (f.now - H + 1) + " 1799980000\n"); f.seal = failed;
+        eq("D11 a newer failure within 1 h of the last failure report -> WAIT", DiagReports.R_WAIT, DiagReports.runJob(f, new AtomicBoolean()));
+        eq("D11 ... sends nothing", 0, f.count("report"));
+
+        // The cause is a closed class.
+        f = new Fake().optIn(); f.files.put(DiagReports.SENT_FILE, (f.now - H) + "\n");
+        f.seal = new String[] {"fail", "", "1799990000", ""};
+        DiagReports.runJob(f, new AtomicBoolean());
+        eq("D11 a failure with no cause is failure_cause fail", 1,
+                f.count("report {tester_tag=t-abcdefghij, report_kind=failure, failure_cause=fail}"));
+
+        // A save refused by a guard or for credit is not a fault.
+        for (String v : new String[] {"nocredit", "refused", "ok", ""}) {
+            f = new Fake().optIn(); f.files.put(DiagReports.SENT_FILE, (f.now - H) + "\n");
+            f.seal = new String[] {v, "", "1799990000", ""};
+            eq("D11 verdict " + v + " -> WAIT", DiagReports.R_WAIT, DiagReports.runJob(f, new AtomicBoolean()));
+            eq("D11 verdict " + v + " sends nothing", 0, f.count("report"));
+        }
+        // Offline: no SEAL-DELTA read, nothing sent.
+        f = new Fake().optIn(); f.files.put(DiagReports.SENT_FILE, (f.now - H) + "\n"); f.seal = failed;
+        f.online = false; f.wifi = false;
+        eq("D11 offline -> WAIT", DiagReports.R_WAIT, DiagReports.runJob(f, new AtomicBoolean()));
+        eq("D11 offline reads no sealDelta and sends nothing", 0, f.count("sealDelta") + f.count("report"));
+        // A daemon that did not answer.
+        f = new Fake().optIn(); f.files.put(DiagReports.SENT_FILE, (f.now - H) + "\n");
+        f.seal = new String[] {"", "", "", ""};
+        eq("D11 no SEAL-DELTA answer -> WAIT", DiagReports.R_WAIT, DiagReports.runJob(f, new AtomicBoolean()));
+        f = new Fake().optIn(); f.files.put(DiagReports.SENT_FILE, (f.now - H) + "\n");
+        f.seal = null;
+        eq("D11 a null sealDelta -> WAIT", DiagReports.R_WAIT, DiagReports.runJob(f, new AtomicBoolean()));
+
+        // NOT offered, or the opt-in off: SEAL-DELTA is never read and nothing is sent.
+        f = new Fake().optIn(); f.files.put(DiagReports.SENT_FILE, (f.now - H) + "\n"); f.seal = failed;
+        f.statusReply = "OFFERED 0 ON 0";
+        eq("D11 NOT offered -> NOT-OFFERED", DiagReports.R_NOT_OFFERED, DiagReports.runJob(f, new AtomicBoolean()));
+        eq("D11 NOT offered reads no seal and sends nothing", 0, f.count("sealDelta") + f.count("report"));
+        f = new Fake(); f.files.put(DiagReports.SENT_FILE, (f.now - H) + "\n"); f.seal = failed;
+        eq("D11 the opt-in off -> OFF", DiagReports.R_OFF, DiagReports.runJob(f, new AtomicBoolean()));
+        eq("D11 the opt-in off reads no seal and sends nothing", 0, f.count("sealDelta") + f.count("report"));
+        final AtomicBoolean stop = new AtomicBoolean();
+        final Fake g = new Fake().optIn(); g.files.put(DiagReports.SENT_FILE, (g.now - H) + "\n"); g.seal = failed;
+        g.duringStatus = () -> stop.set(true);
+        eq("D11 a stop -> STOPPED, nothing sent", DiagReports.R_STOPPED + " 0", DiagReports.runJob(g, stop) + " " + g.count("report"));
+
+        // A non-OK reply: FAIL_FILE unwritten, so the next run tries again.
+        f = new Fake().optIn(); f.files.put(DiagReports.SENT_FILE, (f.now - H) + "\n"); f.seal = failed;
+        f.reportReply = "ERR-NET";
+        eq("D11 a non-OK reply -> NOT-SENT", DiagReports.R_NOT_SENT, DiagReports.runJob(f, new AtomicBoolean()));
+        eq("D11 a non-OK reply leaves FAIL_FILE unwritten", false, f.files.containsKey(DiagReports.FAIL_FILE));
+        eq("D11 a non-OK reply leaves SENT_FILE untouched", (f.now - H) + "\n", f.files.get(DiagReports.SENT_FILE));
+        eq("D11 a non-OK reply records send err-net, run not-sent", L("run o1w1", "send err-net", "run not-sent"), f.runs());
     }
 
     public static void main(String[] args) throws Exception {
@@ -427,6 +551,8 @@ public class DiagReportsCases {
         runRecord();
         jobAndSwitch();
         runsRecorded();
+        failureRules();
+        failureRun();
 
         System.out.println(runs + " cases, " + fails + " failed");
         if (fails > 0) System.exit(1);

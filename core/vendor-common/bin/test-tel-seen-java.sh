@@ -135,7 +135,7 @@ wiring() {
     $mms =~ /if \(mmsUri == null\) return false;${nl}seen\.inserted\("mms", when\);/
       or push @e, "seen.inserted(\"mms\", when) is not the line after the null check";
     count($mms, qr/\bseen\.inserted\(/) == 1 or push @e, "deliverMms records a row other than once";
-    $mms =~ /Uri addrUri = null;${nl}try \{ addrUri = ctx\.getContentResolver\(\)\.insert\(Uri\.parse\("content:\/\/mms\/" \+ id \+ "\/addr"\), addr\); \} catch \(Throwable ignore\) \{\}${nl}seen\.addr\(addrUri != null\);/
+    $mms =~ /Uri addrUri = null;${nl}try \{ addrUri = insertChild\(ctx, Uri\.parse\("content:\/\/mms\/" \+ id \+ "\/addr"\), addr, sub\); \} catch \(Throwable ignore\) \{\}${nl}seen\.addr\(addrUri != null\);/
       or push @e, "the addr insert is not non-fatal with its Uri fed to seen.addr(addrUri != null)";
     my $calls = count($mms, qr/\binsertMmsPart\(/);
     my $kept = count($mms, qr/\bok\[k\] = insertMmsPart\(/);
@@ -144,7 +144,7 @@ wiring() {
     $mms =~ /for \(boolean b : ok\) seen\.part\(b\);/ or push @e, "the final outcome of each part is not fed by for (boolean b : ok) seen.part(b);";
     if ($prt eq "") { push @e, "insertMmsPart does not return boolean" }
     else {
-      $prt =~ /Uri partUri = ctx\.getContentResolver\(\)\.insert\(Uri\.parse\("content:\/\/mms\/" \+ mid \+ "\/part"\), v\);${nl}inserted = partUri != null;/
+      $prt =~ /Uri partUri = insertChild\(ctx, Uri\.parse\("content:\/\/mms\/" \+ mid \+ "\/part"\), v, sub\);${nl}inserted = partUri != null;/
         or push @e, "inserted is not set from the part Uri on the line after its insert";
       $prt =~ /boolean inserted = false;/ or push @e, "inserted does not start false";
       count($prt, qr/\binserted = /) == 2 or push @e, "inserted is assigned somewhere else";

@@ -20,7 +20,7 @@
 # from LandingLine.cardPkgs with the card's inputs, then qBatch(card); qEnqueue(queued);, and holds no qEnqueue(work);
 # (Q3) the finally that sends "AUTO-SWEEP\n0\n" calls qDrop(queued); just before it; (Q4) both pendingDeps branches that
 # find code call cardDepLanded(dep); then qFinish(dep);; (Q5) materializeAndInstall sets matRan = true; after the lock,
-# the declined ask sets matRan = false; before its matEnd = ERROR and return false;, and the entry point is released on !matRan or BUSY,
+# the declined ask sets matRan = false; before its matEnd = ERROR and return false;, and the entry point is released on !matRan, BUSY or STOPPED (NWP-20270101-10),
 # else finished; (Q6) stopSelfSafely calls FQ.clear();; (Q7) `queued` is the sweep's own claim: a mutable list, the
 # catch releases the app, the RETRY arm claims it again (qBatch(card); then qEnqueue of the app), the app leaves `queued`
 # after the RETRY arm, and `queued.removeAll(work);` ends the try, so the end release never takes a tap's holder (RF-001);
@@ -185,9 +185,9 @@ ma = body('private boolean materializeAndInstall(String pkg, boolean quiet) {')
 if not re.search(r'MAT_LOCK\.lock\(\);\s*try \{\s*matEnd = SweepOutcome\.ERROR;\s*matRan = true;', ma):
     bad.append('(Q5) materializeAndInstall does not set matRan = true; after the lock')
 if not re.search(r'boolean ok = materializeLocked\(pkg, quiet\);\s*if \(ok\) noteSeen\(pkg\);\s*'
-                 r'if \(!matRan \|\| SweepOutcome\.BUSY\.equals\(matEnd\)\) qDrop\(java\.util\.Collections\.singletonList\(pkg\)\);'
-                 r'\s*else qFinish\(pkg\);\s*return ok;', ma):
-    bad.append('(Q5) materializeAndInstall does not release the entry point on !matRan or BUSY, else finish it')
+                 r'if \(!matRan \|\| SweepOutcome\.BUSY\.equals\(matEnd\) \|\| SweepOutcome\.STOPPED\.equals\(matEnd\)\)\s*'
+                 r'qDrop\(java\.util\.Collections\.singletonList\(pkg\)\);\s*else qFinish\(pkg\);\s*return ok;', ma):
+    bad.append('(Q5) materializeAndInstall does not release the entry point on !matRan, BUSY or STOPPED, else finish it')
 ml = body('private boolean materializeLocked(String pkg, boolean quiet) {')
 i = ml.find('if (a != PlayFetchAsk.Reply.YES) {')
 if i < 0:

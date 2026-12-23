@@ -91,6 +91,10 @@ public class UnarchiveService extends Service {
     /** NWP-20261210-20: false when the last materializeAndInstall ran nothing (the Play-stack ask was declined before
      *  qEnqueue(group)), so the entry point is released, not counted done. Written and read under MAT_LOCK. */
     private static boolean matRan;
+    /** NWP-20270101-10: true only while sweepAuto's Auto loop runs its materializeAndInstall, so a Pause or Stop holds
+     *  that item's group between members (materializeLocked). A tap and a remembered tap never set it: their group is
+     *  never held. Written and read under MAT_LOCK, like matEnd. */
+    private static boolean matHoldable;
     /** NWP-20261203-03: the thread running the current Auto sweep pass, or null when no sweep runs. Set at the top of
      *  each pass of sweepAutoJoined's loop (sweepPassBegin) and cleared in its outer finally (sweepPassEnd), both under
      *  the SweepStall class monitor, with the pass's SweepStall.reset. A step mark (step) counts only on it, so a tap on
@@ -1513,6 +1517,22 @@ public class UnarchiveService extends Service {
         }
     }
 
+    /** NWP-20270104-03: the Auto sweep pass is stuck: SweepStall abandoned it and its thread has not left its loop.
+     *  A thread that unwinds clears SWEEP_THREAD in sweepPassEnd, and a rerun's sweepPassBegin resets SweepStall, both
+     *  under the SweepStall class monitor this read holds, so the two reads are one observation. A start now only
+     *  joins that pass (SweepJoin), so SweepHealth offers Sign out alone (backlog section B row "P1: An Auto sweep
+     *  stalls after its first fetch and no app installs for the rest of the session ..."; freeing the lane is
+     *  NOWHERE-2430's plan, deferred). Never throws: false on any error. */
+    static boolean sweepStuck() {
+        try {
+            synchronized (SweepStall.class) {
+                return SweepStall.abandoned() && SWEEP_THREAD != null;
+            }
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
     /** NWP-20261203-03: on the sweep thread, `s` becomes SWEEP_SOCK, so the abandon can close it. False (and `s` is
      *  closed) when the pass was already abandoned: the abandon ran before this socket existed, and the call must not
      *  then read for READ_CAP_MS. Another thread's socket is not the sweep's: true, nothing recorded. */
@@ -1656,6 +1676,35 @@ public class UnarchiveService extends Service {
                 else android.util.Log.w("NowhereChooser", line, t);
             }
         };
+    }
+
+    /** NWP-20270104-02: before app i of n (i >= 2), wait while the thermal status is MODERATE or above, in ThermalPace's
+     *  polls and at most ThermalPace.MAX_WAIT_MS. A failed read (no manager, a throw) is -1 and never holds the sweep. A
+     *  sign-out, a Pause or Stop, or the abandon ends the wait at once; an interrupt (the abandon's) is re-asserted and
+     *  ends it too. Each poll marks progress: the bounded wait is the sweep's own choice, not a stall. One log line,
+     *  numbers only, when it waited. */
+    private void heatPace(int i, int n) {
+        int first = 0, last = 0;
+        long waited = 0;
+        for (boolean read = false; ; read = true) {
+            int status;
+            try {
+                android.os.PowerManager pm = getSystemService(android.os.PowerManager.class);
+                status = pm == null ? -1 : pm.getCurrentThermalStatus();
+            } catch (Throwable t) {
+                status = -1;
+            }
+            if (!read) first = status;
+            last = status;
+            long d = ThermalPace.next(status, waited);
+            if (d == 0 || SignOutGate.begun() || SweepHold.held() || SweepStall.abandoned()) break;
+            stepProgress();
+            try { Thread.sleep(d); }
+            catch (InterruptedException ie) { Thread.currentThread().interrupt(); break; }
+            waited += d;
+        }
+        if (waited > 0) android.util.Log.i("NowhereChooser", "#130 sweep: thermal pacing waited " + (waited / 1000)
+                + "s before app " + i + "/" + n + " (status " + first + ".." + last + ")");
     }
 
     private void sweepAuto(boolean byHand) {
@@ -1935,6 +1984,9 @@ public class UnarchiveService extends Service {
             int busyTries = 0;
             long busyWaited = 0, appT0 = 0;
             for (int i = 0; i < work.size(); i++) {
+                // NWP-20270104-02: between two apps (never before the first, never inside a busy retry), wait while the
+                // phone is hot; the sign-out, abandon and Pause/Stop checks below run after the wait.
+                if (i > 0 && busyTries == 0) heatPace(i + 1, work.size());
                 if (SignOutGate.begun()) {
                     // NWP-20261109-06 (Q116): a sign-out stops the sweep before its next MATERIALIZE-APP, which would
                     // hold the daemon's session lock for the whole download with LOGOUT waiting behind it. The apps
@@ -1979,9 +2031,9 @@ public class UnarchiveService extends Service {
                 step(SweepStall.LOCK, i + 1, work.size());
                 MAT_LOCK.lock();
                 cardStarted(card, pkg); // NWP-20261210-25: the lock is the sweep's now: its own app
-                try { ok = materializeAndInstall(pkg, true); end = matEnd; }
+                try { matHoldable = true; ok = materializeAndInstall(pkg, true); end = matEnd; }
                 catch (Throwable t) { end = SweepOutcome.ERROR; qDrop(java.util.Collections.singletonList(pkg)); android.util.Log.w("NowhereChooser", "#130 sweep " + pkg, t); }
-                finally { MAT_LOCK.unlock(); }
+                finally { matHoldable = false; MAT_LOCK.unlock(); }
                 // NWP-20261118-05: a busy worker lane ran nothing, so the app has not failed. RETRY waits with MAT_LOCK
                 // released (a tap can run), ends the wait at once for a sign-out, and takes the SAME app again; the top
                 // of the loop re-checks the sign-out first. STOP (the wait bound passed) reports it busy, below.
@@ -2005,7 +2057,8 @@ public class UnarchiveService extends Service {
                     continue;
                 }
                 queued.remove(pkg); // NWP-20261210-20: materializeAndInstall or the catch took back or finished this claim
-                if (ok) done++; else if (step == SweepBusy.Step.NEXT) failed++;
+                // NWP-20270101-10: a Pause or Stop held this app's group between members (STOPPED): not failed.
+                if (ok) done++; else if (step == SweepBusy.Step.NEXT && !SweepOutcome.STOPPED.equals(end)) failed++;
                 if (!ok && step == SweepBusy.Step.NEXT && SweepFailNotice.hard(end)) hardFailedPkgs.add(pkg);
                 android.util.Log.i("NowhereChooser", "#130 sweep " + pkg + " -> " + ok);
                 // NWP-20261113-17: the outcome to login.log (AUTO-SWEEP-APP), by index and token only -- never the
@@ -2030,6 +2083,16 @@ public class UnarchiveService extends Service {
                 long busyFor = busyWaited;
                 busyTries = 0;
                 busyWaited = 0;
+                if (SweepOutcome.STOPPED.equals(end)) {
+                    // NWP-20270101-10: a Pause or Stop held this app's group between members. The pass ends here, as
+                    // the held branch above ends it, even on the last app: the card then pauses or stops, and a Resume
+                    // takes this app again (its entry point keeps its placeholder and Auto mode).
+                    qDrop(SignOutGate.rest(work, i + 1));
+                    android.util.Log.i("NowhereChooser", "#130 sweep: " + SweepHold.word() + " inside an app -- "
+                            + (work.size() - i - 1) + " app(s) not started");
+                    cut = true;
+                    break;
+                }
                 if (step == SweepBusy.Step.STOP) {
                     // NWP-20261118-05: the lane stayed busy past SweepBusy.BOUND_MS. This app and the rest keep their
                     // placeholders for the next sweep (sign-in, resume, the network re-kick, "Install pending apps now").
@@ -2298,7 +2361,9 @@ public class UnarchiveService extends Service {
             // tap also queued is still pending here, and qFinish counts it done, as a failed app always was.)
             // NWP-20261210-20: an exit that ran nothing (the declined ask, a busy worker lane) takes back only the
             // caller's claim, so the app stays counted while another producer still carries it, and is never done.
-            if (!matRan || SweepOutcome.BUSY.equals(matEnd)) qDrop(java.util.Collections.singletonList(pkg));
+            // NWP-20270101-10: a group held by a Pause or Stop (STOPPED) did not finish either: it is taken back too.
+            if (!matRan || SweepOutcome.BUSY.equals(matEnd) || SweepOutcome.STOPPED.equals(matEnd))
+                qDrop(java.util.Collections.singletonList(pkg));
             else qFinish(pkg);
             return ok;
         } finally {
@@ -2386,7 +2451,19 @@ public class UnarchiveService extends Service {
         java.util.List<String> group = new ArrayList<>(deps);
         group.add(pkg);
         qEnqueue(group);
+        int landed = 0; // NWP-20270101-10: the members installed so far, for the held line's count
         for (String dep : deps) {
+            // NWP-20270101-10: an Auto sweep item reads the hold between members, not only between items, so a Pause
+            // or Stop during a dep installs nothing more of the group. The first check also holds a Pause made while
+            // the item waited for MAT_LOCK. The members landed stay (pendingDeps skips them next time); the entry
+            // point keeps its placeholder and Auto mode for a Resume. Counts only: never a package.
+            if (matHoldable && SweepHold.held()) {
+                qDrop(group);
+                android.util.Log.i("NowhereChooser", "#130 sweep: held inside a group -- " + (group.size() - landed)
+                        + " of " + group.size() + " member(s) left for a Resume");
+                matEnd = SweepOutcome.STOPPED;
+                return false;
+            }
             qStart(dep);
             cardDepStarted(dep);
             boolean dok = materializeMember(dep);
@@ -2424,6 +2501,14 @@ public class UnarchiveService extends Service {
             }
             cardDepLanded(dep);
             qFinish(dep);
+            landed++;
+        }
+        if (matHoldable && SweepHold.held()) { // NWP-20270101-10: the same hold, before the entry point
+            qDrop(group);
+            android.util.Log.i("NowhereChooser", "#130 sweep: held inside a group -- " + (group.size() - landed)
+                    + " of " + group.size() + " member(s) left for a Resume");
+            matEnd = SweepOutcome.STOPPED;
+            return false;
         }
         qStart(pkg); // #84: the entry point is the last member -- its position now comes from the queue
         File dir = new File(new File(getFilesDir(), ".appcode"), pkg);

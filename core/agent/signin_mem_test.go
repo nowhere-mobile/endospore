@@ -252,7 +252,7 @@ func TestSigninMemSlowSignin(t *testing.T) {
 	signinMemPublish(a)
 	signinMemSettle(a)
 	smSetMeminfo(t, smAvail("1600000"))
-	if got := signinHomeVerb(t, dest, "31\n90000\n4000\n2000\n"); got != "OK" {
+	if got := signinHomeVerb(t, dest, "31\n90000\n4000\n2000\n0\n"); got != "OK" {
 		t.Fatalf("SIGNIN-HOME: %q", got)
 	}
 	wait()
@@ -299,7 +299,7 @@ func TestSigninMemFastHome(t *testing.T) {
 	signinMemPublish(a)
 	signinMemSettle(a)
 	smSetMeminfo(t, smAvail("1600000"))
-	if got := signinHomeVerb(t, dest, "33\n9000\n4000\n2000\n"); got != "OK" {
+	if got := signinHomeVerb(t, dest, "33\n9000\n4000\n2000\n0\n"); got != "OK" {
 		t.Fatalf("SIGNIN-HOME: %q", got)
 	}
 	smSetMeminfo(t, smAvail("1400000"))
@@ -408,7 +408,7 @@ func TestSigninMemParseFailureProceeds(t *testing.T) {
 	if a := signinMemBind("smtest06", "pw-smtest06", "39", dest); a != nil {
 		t.Fatal("an attempt without a gate sample")
 	}
-	if got := signinHomeVerb(t, dest, "39\n9000\n4000\n2000\n"); got != "OK" {
+	if got := signinHomeVerb(t, dest, "39\n9000\n4000\n2000\n0\n"); got != "OK" {
 		t.Fatalf("SIGNIN-HOME with a truncated meminfo: %q, want OK", got)
 	}
 	if got := smMemLines(t, sum); len(got) != 1 || got[0] != "v=1 mem daemon_hwm_kib=354112" {
@@ -422,7 +422,7 @@ func TestSigninMemParseFailureProceeds(t *testing.T) {
 	if err := os.Remove(sum); err != nil {
 		t.Fatal(err)
 	}
-	if got := signinHomeVerb(t, dest, "39\n9000\n4000\n2000\n"); got != "OK" {
+	if got := signinHomeVerb(t, dest, "39\n9000\n4000\n2000\n0\n"); got != "OK" {
 		t.Fatalf("SIGNIN-HOME with no sample at all: %q, want OK", got)
 	}
 	if got := smMemLines(t, sum); len(got) != 0 {

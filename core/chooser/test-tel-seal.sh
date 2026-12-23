@@ -87,6 +87,26 @@ pin "TelArrival.untilAnswered" "$(body "$TA" 'static Reply untilAnswered(String 
     }
 PIN
 )"
+pin "TelArrival.untilCap" "$(body "$TA" 'static Reply untilCap(String req, int timeoutMs, long cap, String iccid)' '    ')" "$(cat <<'PIN'
+    static Reply untilCap(String req, int timeoutMs, long cap, String iccid) {
+        final Reply r = untilAnswered(req, timeoutMs, cap, iccid);
+        if (r != null && !"ERR".equals(r.kind) && !"UNRESOLVED".equals(r.kind) && !"FULL".equals(r.kind)) return r;
+        if (!sleepUntil(cap)) return r;
+        if (r != null && !"ERR".equals(r.kind)) return r; // UNRESOLVED or FULL: final, held to the cap
+        final Reply at = untilAnswered(req, timeoutMs, stamp(), iccid); // one attempt: the deadline is now
+        return at != null ? at : r;
+    }
+PIN
+)"
+pin "TelArrival.sleepUntil" "$(body "$TA" 'static boolean sleepUntil(long deadline)' '    ')" "$(cat <<'PIN'
+    static boolean sleepUntil(long deadline) {
+        for (long left; (left = deadline - stamp()) > 0; ) {
+            try { Thread.sleep(Math.min(left, WAIT_STEP_MS)); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); return false; }
+        }
+        return true;
+    }
+PIN
+)"
 pin "TelArrival.parse" "$(body "$TA" 'static Reply parse(String line)' '    ')" "$(cat <<'PIN'
     static Reply parse(String line) {
         Reply r = new Reply();
@@ -225,6 +245,20 @@ pin "TelArrival.knownPrivate" "$(body "$TA" 'static boolean knownPrivate(String 
     }
 PIN
 )"
+pin "TelArrival.sealDeadlineMs" "$(body "$TA" 'static long sealDeadlineMs(String kind)' '    ')" "$(cat <<'PIN'
+    static long sealDeadlineMs(String kind) {
+        return "sms".equals(kind) ? SMS_NOTICE_CAP_MS : SEAL_DEADLINE_MS;
+    }
+PIN
+)"
+pin "TelArrival.confirmsArrival" "$(body "$TA" 'static boolean confirmsArrival(Reply r)' '    ')" "$(cat <<'PIN'
+    static boolean confirmsArrival(Reply r) {
+        if (r == null) return false;
+        if ("OK".equals(r.kind)) return !r.partial;
+        return "OWNER".equals(r.kind) || "NONE".equals(r.kind) || "REMOVED".equals(r.kind);
+    }
+PIN
+)"
 pin "SmsDeliverReceiver.onReceive" "$(body "$SD" '@Override public void onReceive(Context ctx, Intent intent)' '    ')" "$(cat <<'PIN'
     @Override public void onReceive(Context ctx, Intent intent) {
         if (!Telephony.Sms.Intents.SMS_DELIVER_ACTION.equals(intent.getAction())) return;
@@ -242,13 +276,17 @@ pin "SmsDeliverReceiver.onReceive" "$(body "$SD" '@Override public void onReceiv
         final Context app = ctx.getApplicationContext();
         final String iccid = iccidForSub(app, subId); // stable binding key; best-effort ("" if unavailable)
         final String text = body.toString();
+        final String aid = TelArrival.smsId(subId, when, from, text); // the arrival id, taken once, as the stamp is
         new Thread(() -> {
-            sealAndNotify(app, "sms", subId, iccid, from, when, text, 0, 0, true, TelArrival.smsId(subId, when, from, text), mono);
+            final int st = sealAndNotify(app, "sms", subId, iccid, from, when, text, 0, 0, true, aid, mono);
             // #135 B5: we own+skip the inbox write, but the framework stores every segment in the SMS `raw` table
             // before SMS_DELIVER reaches us. This removes stray sms rows, and the raw rows of dispatched texts once
             // their SMSC timestamp is an hour old (TelScrub.sms): the framework keeps them that hour to discard a
             // network re-send. The per-boot su:s0 janitor leaves raw alone and secure-erases the freed pages.
             TelScrub.sms(app);
+            // NWP-20270102-09: a text the daemon never answered by the cap is still tried, once a minute (sealLate).
+            // SEAL_UNKEPT (UNRESOLVED, FULL) is final: a repeat of this arrival id is answered the same.
+            if (st == SEAL_FAILED) sealLate(app, subId, iccid, from, when, text, aid, mono);
         }).start();
     }
 PIN
@@ -257,8 +295,9 @@ pin "SmsDeliverReceiver.sealAndNotify" "$(body "$SD" 'static int sealAndNotify(C
     static int sealAndNotify(Context ctx, String kind, int subId, String iccid, String from, long when, String body,
                              int callType, int durSec, boolean gateNotice, String aid, long mono) {
         final String req = TelArrival.telRequest(aid, mono, kind, subId, safe(iccid), from, when, body, callType, durSec);
-        final long deadline = TelArrival.stamp() + TelArrival.SEAL_DEADLINE_MS;
-        final TelArrival.Reply r = TelArrival.untilAnswered(req, 5000, deadline, safe(iccid));
+        final long deadline = TelArrival.stamp() + TelArrival.sealDeadlineMs(kind);
+        final TelArrival.Reply r = "sms".equals(kind) ? TelArrival.untilCap(req, 5000, deadline, safe(iccid)) // held to the cap
+                : TelArrival.untilAnswered(req, 5000, deadline, safe(iccid));
         if (r != null) r.deadline = deadline;
         return settle(ctx, r, kind, callType, safe(iccid), from, gateNotice, aid);
     }
@@ -275,12 +314,14 @@ pin "SmsDeliverReceiver.settle" "$(body "$SD" 'static int settle(Context ctx, Te
         if (!"OK".equals(r.kind)) { // OWNER (sealed to the device-owner inbox, Slice D) or NONE (no owner key yet):
             // the SAME unassigned-SIM notice in user 0 -- the gate never reveals whether it was kept. The number follows
             // the owner's opt-in (the reply's "number", h59 #13) and, as on a bound line, gateNotice; the notice does not.
-            postMessageNotice(asGate(ctx), UNBOUND_LINE, kind, callType, gateNotice && "number".equals(r.vis) ? from : null); // #196
+            // NWP-20270102-25: the notice names its SIM by tag (none when the SIM is not known), so a bind re-titles it.
+            postMessageNotice(asGate(ctx), UNBOUND_LINE, kind, callType, gateNotice && "number".equals(r.vis) ? from : null, iccid.isEmpty() ? null : TelSub.simTag(iccid)); // #196
             return SEAL_NONE; // no bound owner to count, no live session to kick -- the owner reads it in the inbox
         }
         if (r.partial) { // Q029: kept for some owners, not every one -- the loss notice at the deadline, never the line's own
             if (r.liveUid >= 0) kickLiveTelingest(ctx, r.liveUid); // the owner in session has it
-            try { Thread.sleep(holdMs(r.deadline, TelArrival.stamp())); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); }
+            if ("sms".equals(kind)) TelArrival.sleepUntil(r.deadline); // a text: elapsed time, so suspension does not stretch its cap (RF-002)
+            else try { Thread.sleep(holdMs(r.deadline, TelArrival.stamp())); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); } // a call or an MMS: unchanged (RF-003)
             if (partialLoss(r, TelArrival.knownPrivate(iccid))) postLossNotice(ctx, kind, callType, aid, GateLossLog.PARTIAL);
             return SEAL_SEALED;
         }
@@ -289,8 +330,33 @@ pin "SmsDeliverReceiver.settle" "$(body "$SD" 'static int settle(Context ctx, Te
             return SEAL_SEALED;
         }
         // Private (owner opted out) OR gateNotice=false (stranger foreground, cross-user seal-for-owner): show nothing.
-        if (gateNotice && !"private".equals(r.vis)) postMessageNotice(ctx, r.label, kind, callType, "number".equals(r.vis) ? from : null);
+        if (gateNotice && !"private".equals(r.vis)) postMessageNotice(ctx, r.label, kind, callType, "number".equals(r.vis) ? from : null, null);
         return SEAL_SEALED;
+    }
+PIN
+)"
+pin "SmsDeliverReceiver.sealLate" "$(body "$SD" 'static int sealLate(Context ctx, int subId, String iccid, String from, long when, String body, String aid, long mono)' '    ')" "$(cat <<'PIN'
+    static int sealLate(Context ctx, int subId, String iccid, String from, long when, String body, String aid, long mono) {
+        final String req = TelArrival.telRequest(aid, mono, "sms", subId, safe(iccid), from, when, body, 0, 0);
+        TelArrival.Reply r;
+        do {
+            if (!TelArrival.sleepUntil(TelArrival.stamp() + TelArrival.SMS_LATE_RETRY_MS)) return SEAL_FAILED; // a minute of elapsed time
+            r = TelArrival.untilAnswered(req, 5000, TelArrival.stamp(), safe(iccid)); // one attempt: the deadline is now
+        } while (r == null || "ERR".equals(r.kind));
+        android.util.Log.i("NowhereChooser", "late text seal answered " + r.kind + " after " + ((TelArrival.stamp() - mono) / 60_000L) + " min");
+        if (TelArrival.confirmsArrival(r)) clearLossNotice(ctx, aid);
+        return settle(ctx, r, "sms", 0, safe(iccid), from, true, aid);
+    }
+PIN
+)"
+pin "SmsDeliverReceiver.clearLossNotice" "$(body "$SD" 'static void clearLossNotice(Context ctx, String aid)' '    ')" "$(cat <<'PIN'
+    static void clearLossNotice(Context ctx, String aid) {
+        try {
+            final Context gate = asGate(ctx);
+            android.app.NotificationManager nm = gate.getSystemService(android.app.NotificationManager.class);
+            if (nm != null) nm.cancel(TEL_LOSS_TAG, java.util.Objects.hashCode(aid));
+            try { gate.sendBroadcast(new Intent(ACTION_TEL_NOTICE).setPackage(gate.getPackageName())); } catch (Throwable ignore) {}
+        } catch (Throwable ignore) {}
     }
 PIN
 )"
@@ -336,8 +402,8 @@ pin "SmsDeliverReceiver.postDownloadLoss" "$(body "$SD" 'static void postDownloa
     }
 PIN
 )"
-pin "SmsDeliverReceiver.postMessageNotice" "$(body "$SD" 'private static void postMessageNotice(Context ctx, String label, String kind, int callType, String number)' '    ')" "$(cat <<'PIN'
-    private static void postMessageNotice(Context ctx, String label, String kind, int callType, String number) {
+pin "SmsDeliverReceiver.postMessageNotice" "$(body "$SD" 'private static void postMessageNotice(Context ctx, String label, String kind, int callType, String number, String simTag)' '    ')" "$(cat <<'PIN'
+    private static void postMessageNotice(Context ctx, String label, String kind, int callType, String number, String simTag) {
         try {
             android.app.NotificationManager nm = ctx.getSystemService(android.app.NotificationManager.class);
             if (nm == null) return;
@@ -352,7 +418,9 @@ pin "SmsDeliverReceiver.postMessageNotice" "$(body "$SD" 'private static void po
             // NWP-20261128-18: an answered call ("ci") and a missed call ("c") are apart too: on one id the last call
             // re-titled the whole running count, so an answered call then a missed one read "2 missed calls". A missed
             // call keeps "c", so a missed-call notice posted before this build is still found and counted.
-            final int nid = Math.abs(("t" + line + "|" + (isCall ? (callType == 1 ? "ci" : "c") : "m")).hashCode());
+            final String k = (isCall ? (callType == 1 ? "ci" : "c") : "m"); // the KIND, as before
+            final boolean perSim = UNBOUND_LINE.equals(line) && simTag != null && !simTag.isEmpty(); // NWP-20270102-25
+            final int nid = perSim ? Math.abs(("u" + simTag + "|" + k).hashCode()) : Math.abs(("t" + line + "|" + k).hashCode());
             // NWP-20261013-41: a second arrival replaces the first in place, so the running count rides on the notice
             // (nowhere_count) -- 1 for a notice posted before this build, 0 when there is none -- and the title says so.
             int count = 1;
@@ -377,6 +445,7 @@ pin "SmsDeliverReceiver.postMessageNotice" "$(body "$SD" 'private static void po
             nx.putInt("nowhere_count", count);
             // NWP-20261006-04: mark the unassigned line's notice, so the gate banner knows a tap may lead to the owner inbox.
             if (UNBOUND_LINE.equals(line)) nx.putString("nowhere_line", "unbound");
+            if (perSim) nx.putString("nowhere_sim", simTag); // NWP-20270102-25: which SIM, for relabelUnbound
             // NWP-20261010-13: a message notice is named "Messages", not the chooser's label (substituteAppName).
             if (substituteAppName(kind) != null) nx.putString(EXTRA_SUBST_APP_NAME, substituteAppName(kind));
             b.addExtras(nx);
@@ -993,7 +1062,8 @@ pin "ChooserActivity.cancelTelNotices" "$(body "$CA" 'private void cancelTelNoti
                 if (act != null) for (android.service.notification.StatusBarNotification sbn : act) {
                     if (sbn == null || sbn.getNotification() == null) continue;
                     if (!SmsDeliverReceiver.TEL_CHANNEL.equals(sbn.getNotification().getChannelId())) continue;
-                    if (labels != null && !labels.contains(noticeLabel(sbn))) continue; // a stranger's throwaway owns nothing
+                    // NWP-20270102-25: an unassigned-SIM notice a bind re-titled is still cleared as the unassigned line's.
+                    if (labels != null && !labels.contains(TelNoticeClear.clearLabel(noticeLabel(sbn), "unbound".equals(sbn.getNotification().extras.getString("nowhere_line", "")), SmsDeliverReceiver.UNBOUND_LINE))) continue; // a stranger's throwaway owns nothing
                     if (!sbn.getNotification().extras.getString("nowhere_class", "").isEmpty()) continue; // a loss notice: the arrival's only trace
                     nm.cancel(sbn.getTag(), sbn.getId());
                     gone.add(sbn.getKey());
@@ -1007,6 +1077,9 @@ pin "ChooserActivity.cancelTelNotices" "$(body "$CA" 'private void cancelTelNoti
 PIN
 )"
 lpin "SEAL_DEADLINE_MS" "$TA" '    static final long SEAL_DEADLINE_MS = 60_000L;'
+lpin "SMS_NOTICE_CAP_MS" "$TA" '    static final long SMS_NOTICE_CAP_MS = 10 * 60_000L;'
+lpin "SMS_LATE_RETRY_MS" "$TA" '    static final long SMS_LATE_RETRY_MS = 60_000L;'
+lpin "WAIT_STEP_MS" "$TA" '    static final long WAIT_STEP_MS = 5_000L;'
 lpin "backoffMs" "$TA" '    static long backoffMs(int attempt) { return attempt >= 3 ? 8_000L : 1_000L << attempt; }'
 lpin "stamp" "$TA" '    static long stamp() { return SystemClock.elapsedRealtime(); }'
 lpin "CALL_STAMPS" "$TA" '    private static final Map<Call, Long> CALL_STAMPS = new WeakHashMap<>();'
@@ -1030,6 +1103,7 @@ ST=$(body "$SD" 'static int settle(Context ctx, TelArrival.Reply r, String kind,
 L=$(body "$SD" 'static void postLossNotice(Context ctx, String kind, int callType, String aid, String reason)' '    ')
 M=$(body "$SD" 'static int sealMmsAndNotify(Context ctx, int subId, String from, long when, String subject,' '    ')
 U=$(body "$TA" 'static Reply untilAnswered(String req, int timeoutMs, long deadline, String iccid)' '    ')
+UC=$(body "$TA" 'static Reply untilCap(String req, int timeoutMs, long cap, String iccid)' '    ')
 SI=$(body "$TA" 'static int subIdOr(Context ctx, Intent intent, int named)' '    ')
 F=$(body "$IC" 'void finish(Call call)' '        ')
 IA=$(body "$IC" '@Override public void onCallAdded(Call call)' '    ')
@@ -1050,7 +1124,7 @@ CAC=$(code "$(cat "$CA")")
 
 echo
 echo "== one arrival, one id and one stamp, on every attempt =="
-if has "$R" 'final long when = System.currentTimeMillis(), mono = TelArrival.stamp();' && has "$R" 'TelArrival.smsId(subId, when, from, text), mono);'; then ok "a text's id and stamp are taken once, in onReceive"; else no "a text's id or stamp is not taken once at its arrival"; fi
+if has "$R" 'final long when = System.currentTimeMillis(), mono = TelArrival.stamp();' && has "$R" 'final String aid = TelArrival.smsId(subId, when, from, text);' && [ "$(count "$R" 'TelArrival.smsId(')" = 1 ] && [ "$(count "$R" 'TelArrival.stamp()')" = 1 ] && [ "$(count "$R" 'aid, mono);')" = 2 ] && has "$R" 'true, aid, mono);' && has "$R" 'sealLate(app, subId, iccid, from, when, text, aid, mono);'; then ok "a text's id and stamp are taken once, in onReceive, and both its seal and its late retries get them"; else no "a text's id or stamp is not taken once at its arrival"; fi
 if [ "$(count "$U" 'DaemonSocket.roundTrip(req, timeoutMs)')" = 1 ] && ! has "$U" 'req ='; then ok "every attempt sends the same request bytes"; else no "an attempt builds a new request -- a retry would be a new arrival"; fi
 if has "$F" 'final long mono = TelArrival.callStamp(call);' && has "$F" 'true, TelArrival.callId(subId, when), mono);' && has "$IA" 'super.onCallAdded(call); TelArrival.stampCall(call);'; then ok "a call's stamp is taken at its first onCallAdded, before the #145 re-check"; else no "a call's stamp is not its arrival's"; fi
 if has "$(body "$TA" 'static String callId(int subId, long createdMs)' '    ')" 'return sha256Hex("call\0" + subId + "\0" + createdMs);'; then ok "the call id is its subId and creation time, as both call services compute it"; else no "the call id is not its subId and creation time"; fi
@@ -1060,7 +1134,12 @@ if has "$(body "$TA" 'static String mmsId(int subId, String txn, String loc, lon
 echo
 echo "== retried to the deadline, and only an ERR or no answer is retried =="
 if has "$U" 'if (!"ERR".equals(last.kind)) return last;' && has "$U" 'if (stamp() + wait > deadline) return last;'; then ok "an answer other than ERR ends the retries, and the deadline ends them too"; else no "the retries do not stop at an answer, or never stop"; fi
-if [ "$(count "$S" 'final long deadline = TelArrival.stamp() + TelArrival.SEAL_DEADLINE_MS;')" = 1 ] && has "$S" 'TelArrival.untilAnswered(req, 5000, deadline, safe(iccid));'; then ok "a text's and a call's deadline runs from when the seal starts"; else no "the deadline runs from the arrival -- a call's own length uses up its retries"; fi
+if [ "$(count "$S" 'final long deadline = TelArrival.stamp() + TelArrival.sealDeadlineMs(kind);')" = 1 ] && [ "$(count "$S" 'final long deadline = ')" = 1 ] && has "$S" 'TelArrival.untilAnswered(req, 5000, deadline, safe(iccid));'; then ok "a text's and a call's deadline runs from when the seal starts, and is the kind's (a text's 10-minute cap)"; else no "the deadline runs from the arrival -- a call's own length uses up its retries -- or is not the kind's: a text's loss notice posts at 60 s"; fi
+# RF-001: a text's loss notice never posts before its cap -- not at once on UNRESOLVED or FULL, and not in untilAnswered's
+# last back-off, which ends up to 8 s before the cap. tests/tel-wire executes untilCap on a stub clock.
+if has "$S" 'final TelArrival.Reply r = "sms".equals(kind) ? TelArrival.untilCap(req, 5000, deadline, safe(iccid))' && [ "$(count "$(cat "$SD")" 'TelArrival.untilCap(')" = 1 ] && [ "$(count "$S" 'untilCap(')" = 1 ]; then ok "a text, and only a text, goes through untilCap to its cap"; else no "a text's attempts end in untilAnswered, so FULL or UNRESOLVED posts its notice at once and no answer posts before the cap"; fi
+uh=$(line "$UC" 'if (!sleepUntil(cap)) return r;'); uf=$(line "$UC" 'if (r != null && !"ERR".equals(r.kind)) return r;'); ua=$(line "$UC" 'final Reply at = untilAnswered(req, timeoutMs, stamp(), iccid);')
+if has "$UC" 'final Reply r = untilAnswered(req, timeoutMs, cap, iccid);' && has "$UC" 'if (r != null && !"ERR".equals(r.kind) && !"UNRESOLVED".equals(r.kind) && !"FULL".equals(r.kind)) return r;' && [ "$uh" -gt 0 ] && [ "$uh" -lt "$uf" ] && [ "$uf" -lt "$ua" ] && has "$UC" 'return at != null ? at : r;'; then ok "untilCap holds UNRESOLVED, FULL, ERR and no answer to the cap, then tries no answer and ERR once more at it"; else no "untilCap returns a final failure before the cap, sends UNRESOLVED or FULL again, or makes no attempt at the cap"; fi
 if [ "$(count "$M" 'final long deadline = TelArrival.stamp() + TelArrival.SEAL_DEADLINE_MS;')" = 1 ] && has "$M" 'TelArrival.untilAnswered(req, 10_000, deadline, iccid);'; then ok "an MMS's deadline runs from its download callback"; else no "an MMS's deadline runs from its push, which a 90 s download can use up"; fi
 
 echo
@@ -1068,10 +1147,10 @@ echo "== each reply has its meaning =="
 if [ "$(count "$ST" 'return SEAL_SEALED;')" = 3 ] && ! has "$ST" 'count'; then ok "OK is kept, whatever its count"; else no "an OK is read by its count again -- OK ... 0 also means queued"; fi
 if ! has "$(body "$TA" 'static Reply parse(String line)' '    ')" 'f[3]'; then ok "the OK count field (f[3]) is never parsed, so no code can read an OK by its count"; else no "the OK count field is parsed -- an OK ... 0 could then be read as nothing kept"; fi
 if has "$ST" 'return r == null || "ERR".equals(r.kind) ? SEAL_FAILED : SEAL_UNKEPT;'; then ok "UNRESOLVED and FULL are answered, not failed; only ERR or no answer is"; else no "an UNRESOLVED or FULL reads as a failure -- an MMS would be downloaded again for the same answer"; fi
-if has "$ST" 'postMessageNotice(asGate(ctx), UNBOUND_LINE, kind, callType, gateNotice && "number".equals(r.vis) ? from : null);'; then ok "the unassigned-SIM notice goes to user 0, with the number only when the reply says number"; else no "the unassigned-SIM notice is not posted in user 0, or its number does not follow the reply and gateNotice"; fi
+if has "$ST" 'postMessageNotice(asGate(ctx), UNBOUND_LINE, kind, callType, gateNotice && "number".equals(r.vis) ? from : null, iccid.isEmpty() ? null : TelSub.simTag(iccid));'; then ok "the unassigned-SIM notice goes to user 0, with the number only when the reply says number"; else no "the unassigned-SIM notice is not posted in user 0, or its number does not follow the reply and gateNotice"; fi
 if has "$ST" 'if (!TelArrival.knownPrivate(iccid) && (r == null || !"private".equals(r.vis))) postLossNotice(ctx, kind, callType, aid, GateLossLog.forReply(r == null ? null : r.kind));'; then ok "an arrival not kept leaves the loss notice unless its line is known to be Private"; else no "an arrival not kept leaves no trace, or ignores a Private line"; fi
 if has "$ST" 'if ("REMOVED".equals(r.kind)) return SEAL_NONE;'; then ok "REMOVED leaves nothing: the unassign deleted its records and notices"; else no "REMOVED is announced"; fi
-if has "$ST" 'if (gateNotice && !"private".equals(r.vis)) postMessageNotice(ctx, r.label, kind, callType, "number".equals(r.vis) ? from : null);' && [ "$(code "$ST" | grep -F 'gateNotice' | grep -cvF 'boolean gateNotice, String aid) {')" = 2 ] && [ "$(code "$ST" | grep -cE '^[[:space:]]*postMessageNotice\(asGate\(ctx\), UNBOUND_LINE, ')" = 1 ]; then ok "gateNotice governs the labelled notice and the unassigned notice's number, never the unassigned notice itself"; else no "gateNotice governs a notice with no label -- a stranger-session call would leave no trace"; fi
+if has "$ST" 'if (gateNotice && !"private".equals(r.vis)) postMessageNotice(ctx, r.label, kind, callType, "number".equals(r.vis) ? from : null, null);' && [ "$(code "$ST" | grep -F 'gateNotice' | grep -cvF 'boolean gateNotice, String aid) {')" = 2 ] && [ "$(code "$ST" | grep -cE '^[[:space:]]*postMessageNotice\(asGate\(ctx\), UNBOUND_LINE, ')" = 1 ]; then ok "gateNotice governs the labelled notice and the unassigned notice's number, never the unassigned notice itself"; else no "gateNotice governs a notice with no label -- a stranger-session call would leave no trace"; fi
 
 echo
 echo "== the loss notice: user 0's, one per arrival, and the arrival's only trace =="
@@ -1128,6 +1207,33 @@ if [ "$(count "$SDn" 'sealStarted.set(')" = 1 ] && [ "$fs" -gt 0 ] && [ "$sm" = 
 if [ "$(count "$SDn" 'postDownloadLoss(')" = 0 ]; then ok "the delivered path posts no loss notice"; else no "an MMS the daemon answered also posts the loss notice"; fi
 
 echo
+echo "== a text unanswered by its cap is tried again, and a kept answer withdraws its loss notice (NWP-20270102-09) =="
+SL=$(body "$SD" 'static int sealLate(Context ctx, int subId, String iccid, String from, long when, String body, String aid, long mono)' '    ')
+CL=$(body "$SD" 'static void clearLossNotice(Context ctx, String aid)' '    ')
+lc=$(line "$R" 'if (st == SEAL_FAILED) sealLate(app, subId, iccid, from, when, text, aid, mono);'); ls=$(line "$R" 'TelScrub.sms(app);')
+if [ "$(count "$R" 'sealLate(')" = 1 ] && [ "$lc" -gt 0 ] && [ "$ls" -gt 0 ] && [ "$ls" -lt "$lc" ] && has "$R" 'final int st = sealAndNotify(app, "sms", subId, iccid, from, when, text, 0, 0, true, aid, mono);'; then ok "the late retries start only on SEAL_FAILED, after TelScrub.sms, with the id and stamp the seal got"; else no "the late retries start on another outcome (SEAL_UNKEPT is final), before the scrub, with another id or stamp, or never"; fi
+if [ "$(count "$SL" 'telRequest(')" = 1 ] && has "$SL" 'final String req = TelArrival.telRequest(aid, mono, "sms", subId, safe(iccid), from, when, body, 0, 0);' && has "$S" 'final String req = TelArrival.telRequest(aid, mono, kind, subId, safe(iccid), from, when, body, callType, durSec);'; then ok "a late attempt sends the first attempt's request: kind sms, the same fields in the same order"; else no "a late attempt sends another request -- the daemon would read it as a new arrival"; fi
+ld=$(line "$SL" 'do {'); lz=$(line "$SL" 'if (!TelArrival.sleepUntil(TelArrival.stamp() + TelArrival.SMS_LATE_RETRY_MS)) return SEAL_FAILED;')
+lu=$(line "$SL" 'r = TelArrival.untilAnswered(req, 5000, TelArrival.stamp(), safe(iccid));'); lw=$(line "$SL" '} while (r == null || "ERR".equals(r.kind));')
+if [ "$(count "$SL" 'untilAnswered(')" = 1 ] && [ "$ld" -gt 0 ] && [ "$ld" -lt "$lz" ] && [ "$lz" -lt "$lu" ] && [ "$lu" -lt "$lw" ]; then ok "each late attempt waits SMS_LATE_RETRY_MS of elapsed time (sleepUntil), then makes one attempt (its deadline is now), until an answer that is not ERR"; else no "the late attempts do not wait a minute, make more than one attempt each, or stop on no answer or ERR"; fi
+if [ "$(count "$SL" 'clearLossNotice(')" = 1 ] && has "$SL" 'if (TelArrival.confirmsArrival(r)) clearLossNotice(ctx, aid);' && [ "$(count "$(cat "$SD")" 'clearLossNotice(')" = 2 ]; then ok "the loss notice is withdrawn only for a kept answer (confirmsArrival)"; else no "the loss notice is withdrawn for an answer that did not keep the text, or elsewhere"; fi
+if [ "$(code "$SL" | tail -2 | head -1)" = '        return settle(ctx, r, "sms", 0, safe(iccid), from, true, aid);' ] && ! has "$SL" 'r.deadline' && [ "$(line "$SL" 'clearLossNotice(ctx, aid);')" -lt "$(line "$SL" 'return settle(')" ]; then ok "the late answer settles as an on-time one, after the withdrawal, with no hold (r.deadline stays 0)"; else no "the late answer is not settled, settles before the withdrawal, or waits out a hold again"; fi
+if [ "$(count "$SL" 'android.util.Log.')" = 1 ] && has "$SL" 'android.util.Log.i("NowhereChooser", "late text seal answered " + r.kind + " after " + ((TelArrival.stamp() - mono) / 60_000L) + " min");'; then ok "its one log line carries fixed words, the reply kind and whole minutes: no number, body, label, ICCID or id"; else no "the late seal's log line is missing or carries a value"; fi
+if has "$CL" 'final Context gate = asGate(ctx);' && has "$CL" 'if (nm != null) nm.cancel(TEL_LOSS_TAG, java.util.Objects.hashCode(aid));' && has "$CL" 'try { gate.sendBroadcast(new Intent(ACTION_TEL_NOTICE).setPackage(gate.getPackageName())); } catch (Throwable ignore) {}' && has "$L" 'nm.notify(TEL_LOSS_TAG, java.util.Objects.hashCode(aid),'; then ok "the withdrawal cancels the arrival's own loss notice in user 0 and the gate banner recounts"; else no "the withdrawal cancels another notice, in another user, or the banner keeps counting it"; fi
+callers=""
+for f in "$SRC"/*.java; do [ "$(count "$(cat "$f")" 'sealLate(')" = 0 ] || callers="$callers $(basename "$f")"; done
+if [ "$callers" = " SmsDeliverReceiver.java" ]; then ok "only SmsDeliverReceiver.java calls sealLate: calls and MMS keep their 60 s"; else no "sealLate is called from$callers -- only the text path retries late"; fi
+# RF-002: Thread.sleep counts only awake time, stamp() counts suspension too. Every wait on a text's failure path is to an
+# elapsed-time deadline in short steps (TelArrival.sleepUntil, executed under suspension by tests/tel-wire), so a
+# suspended phone ends a FULL, UNRESOLVED or partial hold at the cap, as it ends an ERR one.
+SU=$(code "$(body "$TA" 'static boolean sleepUntil(long deadline)' '    ')")
+if has "$SU" 'for (long left; (left = deadline - stamp()) > 0; ) {' && has "$SU" 'Thread.sleep(Math.min(left, WAIT_STEP_MS));' && [ "$(count "$SU" 'Thread.sleep(')" = 1 ]; then ok "sleepUntil sleeps at most WAIT_STEP_MS at a time and rechecks the elapsed-time deadline after each step"; else no "sleepUntil sleeps once to the deadline: a suspension stretches the wait"; fi
+if [ "$(count "$(code "$ST")" 'TelArrival.sleepUntil(')" = 1 ] && has "$(code "$ST")" 'if ("sms".equals(kind)) TelArrival.sleepUntil(r.deadline);' && [ "$(count "$(code "$UC")" 'Thread.sleep(')" = 0 ] && [ "$(count "$(code "$SL")" 'Thread.sleep(')" = 0 ] && has "$(code "$UC")" 'if (!sleepUntil(cap)) return r;'; then ok "a text's partial hold, untilCap's hold and sealLate's minute all wait in elapsed time (sleepUntil), with no Thread.sleep of their own"; else no "a text's hold or late wait is a Thread.sleep: a suspended phone posts a FULL or partial notice after the cap, later than an ERR one"; fi
+# RF-003: the elapsed wait is a text's only. A call's and an MMS's partial hold stay the awake-time holdMs sleep they had,
+# so their notice timing does not change (the task: calls and MMS unchanged).
+if [ "$(count "$(code "$ST")" 'Thread.sleep(')" = 1 ] && has "$(code "$ST")" 'else try { Thread.sleep(holdMs(r.deadline, TelArrival.stamp())); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); }' && has "$(code "$(body "$SD" 'static long holdMs(long deadline, long now)' '    ')")" 'return deadline <= 0 ? 0 : Math.max(0, deadline - now);'; then ok "a call's and an MMS's partial hold is the holdMs sleep it was before this slice"; else no "a call's or an MMS's partial hold changed: its loss notice moves in time"; fi
+
+echo
 echo "== the v2 wire =="
 if has "$(body "$TA" 'static String telRequest(String aid, long mono, String kind, int subId, String iccid, String from, long when,' '    ')" 'return "SEAL-TEL\nv2\n" + aid + "\n" + kind + "\n" + subId + "\n" + iccid + "\n" + b64(from) + "\n" + when + "\n"'; then ok "SEAL-TEL is v2, with the sender in base64"; else no "SEAL-TEL is not v2, or sends the sender raw"; fi
 if has "$(body "$TA" 'static String mmsRequest(String aid, long mono, int subId, String iccid, String from, long when, String subject,' '    ')" 'req.append("SEAL-MMS\nv2\n").append(aid)'; then ok "SEAL-MMS is v2"; else no "SEAL-MMS is not v2"; fi
@@ -1158,7 +1264,7 @@ if has "$(body "$SD" 'static boolean gateInFront()' '    ')" 'return false;'; th
 
 echo
 echo "== the gate's notices are named and drawn by kind: a message as a message, a call as a call (NWP-20261010-13, NWP-20261123-24) =="
-PM=$(body "$SD" 'private static void postMessageNotice(Context ctx, String label, String kind, int callType, String number)' '    ')
+PM=$(body "$SD" 'private static void postMessageNotice(Context ctx, String label, String kind, int callType, String number, String simTag)' '    ')
 SUBST='if (substituteAppName(kind) != null) nx.putString(EXTRA_SUBST_APP_NAME, substituteAppName(kind));'
 if has "$L" "$SUBST" && [ "$(line "$L" "$SUBST")" -lt "$(line "$L" '.addExtras(nx)')" ]; then ok "the loss notice carries the substitute name, set before its extras are added"; else no "the loss notice is not named Messages (it shows the chooser's label, Profile)"; fi
 if has "$PM" "$SUBST" && [ "$(line "$PM" "$SUBST")" -lt "$(line "$PM" 'b.addExtras(nx);')" ]; then ok "the gate notice carries the substitute name, set before its extras are added"; else no "the gate notice is not named Messages (it shows the chooser's label, Profile)"; fi
@@ -1191,7 +1297,7 @@ if [ "$MUTATE" = yes ]; then
     else ok "convicted: $1"; fi
   }
   # one arrival, one id and one stamp
-  mutate "a text's stamp taken later, not at its arrival"   SmsDeliverReceiver.java 's/TelArrival.smsId(subId, when, from, text), mono);/TelArrival.smsId(subId, when, from, text), TelArrival.stamp());/'
+  mutate "a text's stamp taken later, not at its arrival"   SmsDeliverReceiver.java 's/0, 0, true, aid, mono);/0, 0, true, aid, TelArrival.stamp());/'
   mutate "the request reassigned in the retry loop"         TelArrival.java '/String line = DaemonSocket.roundTrip(req, timeoutMs);/i\            req = req + "\\n";'
   mutate "a call stamped at its end"                        NowhereInCallService.java 's/final long mono = TelArrival.callStamp(call);/final long mono = TelArrival.stamp();/'
   mutate "a call stamped only once adopted"                 NowhereInCallService.java 's/super.onCallAdded(call); TelArrival.stampCall(call);/super.onCallAdded(call);/'
@@ -1201,7 +1307,7 @@ if [ "$MUTATE" = yes ]; then
   # retries
   mutate "an OK retried"                                    TelArrival.java 's/if (!"ERR".equals(last.kind)) return last;/if ("NONE".equals(last.kind)) return last;/'
   mutate "retries never stop"                               TelArrival.java 's/if (stamp() + wait > deadline) return last;/if (false) return last;/'
-  mutate "a text's and a call's deadline from the arrival"  SmsDeliverReceiver.java '/static int sealAndNotify(/,/^    }$/s/final long deadline = TelArrival.stamp() + TelArrival.SEAL_DEADLINE_MS;/final long deadline = mono + TelArrival.SEAL_DEADLINE_MS;/'
+  mutate "a text's and a call's deadline from the arrival"  SmsDeliverReceiver.java '/static int sealAndNotify(/,/^    }$/s/final long deadline = TelArrival.stamp() + TelArrival.sealDeadlineMs(kind);/final long deadline = mono + TelArrival.sealDeadlineMs(kind);/'
   mutate "an MMS's deadline from its push"                  SmsDeliverReceiver.java '/static int sealMmsAndNotify(/,/^    }$/s/final long deadline = TelArrival.stamp() + TelArrival.SEAL_DEADLINE_MS;/final long deadline = mono + TelArrival.SEAL_DEADLINE_MS;/'
   # each reply's meaning
   mutate "OK read by its count"                             SmsDeliverReceiver.java '/^        \/\/ Private (owner opted out) OR gateNotice=false/{n;n;s/return SEAL_SEALED;/return r.label.isEmpty() ? SEAL_NONE : SEAL_SEALED;/}'
@@ -1214,7 +1320,7 @@ if [ "$MUTATE" = yes ]; then
   mutate "a Private line announced"                         SmsDeliverReceiver.java 's/if (!TelArrival.knownPrivate(iccid) \&\& (r == null || !"private".equals(r.vis))) postLossNotice/if (true) postLossNotice/'
   mutate "REMOVED announced"                                SmsDeliverReceiver.java 's/if ("REMOVED".equals(r.kind)) return SEAL_NONE;/if ("REMOVED".equals(r.kind)) { postLossNotice(ctx, kind, callType, aid); return SEAL_NONE; }/'
   mutate "gateNotice silences the unassigned-SIM notice"    SmsDeliverReceiver.java 's/            postMessageNotice(asGate(ctx), UNBOUND_LINE, kind, callType, gateNotice/            if (gateNotice) postMessageNotice(asGate(ctx), UNBOUND_LINE, kind, callType, gateNotice/'
-  mutate "W1 settle passes null again"                      SmsDeliverReceiver.java 's/UNBOUND_LINE, kind, callType, gateNotice \&\& "number".equals(r.vis) ? from : null);/UNBOUND_LINE, kind, callType, null);/'
+  mutate "W1 settle passes null again"                      SmsDeliverReceiver.java 's/UNBOUND_LINE, kind, callType, gateNotice \&\& "number".equals(r.vis) ? from : null, iccid/UNBOUND_LINE, kind, callType, null, iccid/'
   mutate "W7 the number shown when gateNotice is false"     SmsDeliverReceiver.java 's/UNBOUND_LINE, kind, callType, gateNotice \&\& "number"/UNBOUND_LINE, kind, callType, "number"/'
   # the loss notice
   mutate "the loss notice in the caller's user"             SmsDeliverReceiver.java 's/final Context gate = asGate(ctx);/final Context gate = ctx;/'
@@ -1261,6 +1367,27 @@ if [ "$MUTATE" = yes ]; then
   mutate "X7 the flag set at the top of the method"         MmsDownloadedReceiver.java '/^        sealStarted.set(true);$/d; /AtomicBoolean sealStarted) throws Exception {$/a\        sealStarted.set(true);'
   mutate "X8 a delivered MMS posts the loss notice"         MmsDownloadedReceiver.java 's/^        return outcome != SmsDeliverReceiver.SEAL_FAILED;$/        SmsDeliverReceiver.postDownloadLoss(app, subId, aid);\n&/'
   mutate "X9 the log line carries the arrival id"           SmsDeliverReceiver.java 's/known Private");$/known Private " + aid);/'
+  # a text unanswered by its cap (NWP-20270102-09)
+  mutate "S1 the late retries never start"                  SmsDeliverReceiver.java '/if (st == SEAL_FAILED) sealLate(app, subId, iccid, from, when, text, aid, mono);/d'
+  mutate "S2 the late retries start on every outcome"       SmsDeliverReceiver.java 's/if (st == SEAL_FAILED) sealLate(/sealLate(/'
+  mutate "S3 a text's deadline back to 60 s"                SmsDeliverReceiver.java '/static int sealAndNotify(/,/^    }$/s/TelArrival.sealDeadlineMs(kind)/TelArrival.SEAL_DEADLINE_MS/'
+  mutate "S4 the loss notice withdrawn on any answer"       SmsDeliverReceiver.java 's/if (TelArrival.confirmsArrival(r)) clearLossNotice(ctx, aid);/clearLossNotice(ctx, aid);/'
+  mutate "S5 the withdrawal cancels id 1"                   SmsDeliverReceiver.java 's/nm.cancel(TEL_LOSS_TAG, java.util.Objects.hashCode(aid));/nm.cancel(TEL_LOSS_TAG, 1);/'
+  mutate "S6 the late answer not settled"                   SmsDeliverReceiver.java 's/return settle(ctx, r, "sms", 0, safe(iccid), from, true, aid);/return SEAL_SEALED;/'
+  mutate "S7 the late answer holds to a new deadline"       SmsDeliverReceiver.java '/if (TelArrival.confirmsArrival(r)) clearLossNotice(ctx, aid);/i\        r.deadline = mono + TelArrival.SMS_NOTICE_CAP_MS;'
+  mutate "S8 the late request sent as a call"               SmsDeliverReceiver.java 's/TelArrival.telRequest(aid, mono, "sms", subId,/TelArrival.telRequest(aid, mono, "call", subId,/'
+  mutate "S9 the late log line carries the sender"          SmsDeliverReceiver.java 's/+ " min");$/+ " min " + from);/'
+  mutate "S10 the late attempt without the minute's wait"   SmsDeliverReceiver.java '/if (!TelArrival.sleepUntil(TelArrival.stamp() + TelArrival.SMS_LATE_RETRY_MS)) return SEAL_FAILED;/d'
+  mutate "S12 a text's attempts end in untilAnswered"       SmsDeliverReceiver.java 's/"sms".equals(kind) ? TelArrival.untilCap(req,/"sms".equals(kind) ? TelArrival.untilAnswered(req,/'
+  mutate "S13 untilCap posts FULL and UNRESOLVED at once"   TelArrival.java 's/if (r != null \&\& !"ERR".equals(r.kind) \&\& !"UNRESOLVED".equals(r.kind) \&\& !"FULL".equals(r.kind)) return r;/if (r != null \&\& !"ERR".equals(r.kind)) return r;/'
+  mutate "S14 untilCap does not wait for the cap"           TelArrival.java '/if (!sleepUntil(cap)) return r;/d'
+  mutate "S15 untilCap makes no attempt at the cap"         TelArrival.java 's/final Reply at = untilAnswered(req, timeoutMs, stamp(), iccid);/final Reply at = null;/'
+  mutate "S16 the partial hold one awake-time sleep again"  SmsDeliverReceiver.java 's/if ("sms".equals(kind)) TelArrival.sleepUntil(r.deadline);/if ("sms".equals(kind)) try { Thread.sleep(Math.max(0, r.deadline - TelArrival.stamp())); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); }/'
+  mutate "S20 every kind's partial hold in elapsed time"    SmsDeliverReceiver.java 's/if ("sms".equals(kind)) TelArrival.sleepUntil(r.deadline);/TelArrival.sleepUntil(r.deadline);/; /else try { Thread.sleep(holdMs(r.deadline, TelArrival.stamp()));/d'
+  mutate "S17 untilCap's hold one awake-time sleep again"   TelArrival.java 's/if (!sleepUntil(cap)) return r;/try { Thread.sleep(Math.max(0, cap - stamp())); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); return r; }/'
+  mutate "S18 sleepUntil one awake-time sleep"              TelArrival.java 's/Thread.sleep(Math.min(left, WAIT_STEP_MS));/Thread.sleep(left);/'
+  mutate "S19 sealLate's minute an awake-time sleep"        SmsDeliverReceiver.java 's/if (!TelArrival.sleepUntil(TelArrival.stamp() + TelArrival.SMS_LATE_RETRY_MS)) return SEAL_FAILED;/try { Thread.sleep(TelArrival.SMS_LATE_RETRY_MS); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); return SEAL_FAILED; }/'
+  mutate "S11 a call retried late too"                      NowhereInCallService.java 's/^\( *\)SmsDeliverReceiver.sealAndNotify(app, "call",/\1SmsDeliverReceiver.sealLate(app, 0, "", "", 0, "", "", 0); SmsDeliverReceiver.sealAndNotify(app, "call",/'
   # the wire
   mutate "SEAL-TEL v1 again"                                TelArrival.java 's/return "SEAL-TEL\\nv2\\n" + aid + "\\n" + kind/return "SEAL-TEL\\n" + kind/'
   mutate "the sender raw again"                             TelArrival.java 's/+ iccid + "\\n" + b64(from) + "\\n" + when + "\\n"/+ iccid + "\\n" + from + "\\n" + when + "\\n"/'

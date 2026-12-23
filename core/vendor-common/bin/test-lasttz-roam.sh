@@ -101,6 +101,82 @@ cap Europe/Berlin; cap "Europe/Ber lin"
   src=$(grep -c 'lasttz' "$files/nowhere-prefs")
   if [ "$src" = 0 ]; then ok "nowhere-prefs holds no lasttz"; else no "nowhere-prefs holds lasttz"; fi
 
+  # T1 (NWP-20270103-07): the surface's outcome table. Each first line, crossed with prefs.out ending with and without a
+  # newline: the bytes of prefs.out and the log line, date fixed. The 81- and 65-byte lines are refused whole now; head
+  # cut the 81-byte one to 80 before, and tz_zone_ok's 64-character limit refused both then too. The NUL cases are
+  # written straight to disk (a shell variable drops NUL bytes). head counted a NUL toward its 80 bytes and $(...) then
+  # dropped it, so 80 NULs and "UTC" were refused and 78 NULs and "UTC" surfaced "UT": dd's 80 bytes keep that boundary.
+  # When origin/main's roamd is readable, each case also equals what origin/main's tz_surface writes and logs.
+  local a64 l81 l65 tf tp twant tlog tl bf="$W/t1.body.$$"
+  a64=$(printf '%64s' '' | tr ' ' A); l81="Europe/$(printf '%74s' '' | tr ' ' B)"; l65="${a64}A"
+  surfd() { LOG="$logf" "$sh" -c '. "$1"; date() { echo D; }; tz_surface "$2" "$3"' x "${2:-$lib}" "$ud" "$files/prefs.out" 2>/dev/null; }
+  nuls() { printf "%0${1}d" 0 | tr 0 '\000'; }
+  t1f() {  # t1f <label> <appended line or -> : the lasttz bytes are already in $bf
+    local lab="$1" add="$2" pre
+    for pre in 'tz=\nlocale=en-US\n' 'tz=\nlocale=en-US'; do
+      printf "$pre" > "$files/prefs.out"; cp "$bf" "$files/nowhere-lasttz"; : > "$logf"
+      surfd
+      if [ "$add" = - ]; then printf "$pre" > "$W/t1.want.$$"; tl='[roamd] lasttz: capture is malformed -- not surfaced D'
+      else printf 'tz=\nlocale=en-US\n%s\n' "$add" > "$W/t1.want.$$"; tl=""; fi
+      if cmp -s "$files/prefs.out" "$W/t1.want.$$"; then ok "T1 $lab, prefs.out '$pre': bytes"; else no "T1 $lab, prefs.out '$pre': got $(od -c "$files/prefs.out" | head -3)"; fi
+      if [ "$(cat "$logf")" = "$tl" ]; then ok "T1 $lab, prefs.out '$pre': log"; else no "T1 $lab, prefs.out '$pre': log '$(cat "$logf")'"; fi
+      [ -n "$REFLIB" ] || continue
+      cp "$files/prefs.out" "$W/t1.got.$$"; cp "$logf" "$W/t1.gotlog.$$"
+      printf "$pre" > "$files/prefs.out"; cp "$bf" "$files/nowhere-lasttz"; : > "$logf"
+      surfd x "$REFLIB"
+      if cmp -s "$files/prefs.out" "$W/t1.got.$$" && cmp -s "$logf" "$W/t1.gotlog.$$"; then ok "T1 $lab, prefs.out '$pre': equals origin/main"
+      else no "T1 $lab, prefs.out '$pre': differs from origin/main's tz_surface"; fi
+    done
+  }
+  t1() { printf '%s' "$2" > "$bf"; t1f "$1" "$3"; }
+  t1 "a valid zone" $'Europe/Berlin\n' lasttz=Europe/Berlin
+  t1 "a 64-byte zone" "$a64"$'\n' "lasttz=$a64"
+  t1 "an 81-byte first line" "$l81"$'\n' -
+  t1 "a 65-byte first line" "$l65"$'\n' -
+  t1 "an empty file" '' -
+  t1 "a file with no newline" 'Europe/Berlin' lasttz=Europe/Berlin
+  t1 "a two-line file" $'Europe/Berlin\nAsia/Tokyo\n' lasttz=Europe/Berlin
+  t1 "a two-line file, a bad first line" $'../x\nAsia/Tokyo\n' -
+  { nuls 80; printf 'UTC\n'; } > "$bf"; t1f "80 NULs, then UTC" -
+  { nuls 78; printf 'UTC\n'; } > "$bf"; t1f "78 NULs, then UTC" lasttz=UT
+  { nuls 20; printf 'Europe/Paris%s\n' "$(printf '%60s' '' | tr ' ' A)"; } > "$bf"
+  t1f "20 NULs, then a 72-byte zone" "lasttz=Europe/Paris$(printf '%48s' '' | tr ' ' A)"
+  { printf 'U'; nuls 1; printf 'TC\n'; } > "$bf"; t1f "a NUL inside UTC" lasttz=UTC
+  { printf 'UTC'; nuls 1; } > "$bf"; t1f "UTC, a NUL, no newline" lasttz=UTC
+  { printf 'Europe/Berlin\n'; nuls 90; printf 'Asia/Tokyo\n'; } > "$bf"; t1f "NULs after the first line" lasttz=Europe/Berlin
+  # A large second line (reviewer finding RF-003): the read stops at 80 bytes. 32 MiB after "UTC" and a newline, read
+  # with the shell's memory held to 24 MiB: head wrote lasttz=UTC there, and a read that holds more than the first 80
+  # bytes cannot.
+  { printf 'UTC\n'; head -c 33554432 /dev/zero | tr '\0' A; } > "$bf"
+  printf 'tz=\n' > "$files/prefs.out"; cp "$bf" "$files/nowhere-lasttz"; : > "$logf"
+  ( ulimit -v 24576; surfd )
+  printf 'tz=\nlasttz=UTC\n' > "$W/t1.want.$$"
+  if cmp -s "$files/prefs.out" "$W/t1.want.$$"; then ok "T1 32 MiB after the first line, memory held to 24 MiB: lasttz=UTC"
+  else no "T1 32 MiB after the first line, memory held to 24 MiB: got $(head -c 200 "$files/prefs.out" | od -c | head -3)"; fi
+  rm -f "$files/nowhere-lasttz"
+  rm -f "$W/t1.want.$$" "$W/t1.got.$$" "$W/t1.gotlog.$$"
+
+  # T2 (NWP-20270103-07): tz_surface starts no head, at most one tail and one dd. head, tail, cat, printf and dd count
+  # each call. Under mksh (the device's shell) a zone and a newline, and an over-long first line, start no reader at
+  # all: no head and no dd (reviewer finding RF-004).
+  local cl="$W/count-lib.$$.sh" cnt="$W/count.$$" w c body
+  { cat "$lib"
+    for w in head tail cat printf dd; do printf '%s() { echo %s >> "$CNT"; command %s "$@"; }\n' "$w" "$w" "$w"; done
+  } > "$cl"
+  for body in $'Europe/Berlin\n' "$l81"$'\n' 'Europe/Berlin' NUL; do
+    printf 'tz=\n' > "$files/prefs.out"; : > "$cnt"
+    if [ "$body" = NUL ]; then { nuls 78; printf 'UTC\n'; } > "$files/nowhere-lasttz"; else printf '%s' "$body" > "$files/nowhere-lasttz"; fi
+    CNT="$cnt" LOG="$logf" "$sh" -c '. "$1"; tz_surface "$2" "$3"' x "$cl" "$ud" "$files/prefs.out" 2>/dev/null
+    c=$(grep -c '^head$' "$cnt"); if [ "$c" = 0 ]; then ok "T2 ${#body}-byte file: no head"; else no "T2 ${#body}-byte file: $c head"; fi
+    c=$(grep -c '^tail$' "$cnt"); if [ "$c" -le 1 ]; then ok "T2 ${#body}-byte file: at most one tail"; else no "T2 ${#body}-byte file: $c tail"; fi
+    c=$(grep -c '^dd$' "$cnt"); if [ "$c" -le 1 ]; then ok "T2 ${#body}-byte file: at most one dd"; else no "T2 ${#body}-byte file: $c dd"; fi
+    case "$sh:$body" in
+      *mksh:*$'\n')
+        if [ "$c" = 0 ]; then ok "T2 ${#body}-byte file, mksh: no dd"; else no "T2 ${#body}-byte file, mksh: $c dd"; fi ;;
+    esac
+  done
+  rm -f "$cl" "$cnt" "$bf"
+
   # source checks
   local outarm tzl al sf cpl btl
   outarm=$(awk '/^  out\)$/{f=1} f{print} f&&/^    ;;$/{exit}' "$sut")
@@ -120,6 +196,15 @@ cap Europe/Berlin; cap "Europe/Ber lin"
   [ -n "$quiet" ] || printf '  [%s] (%d ok, %d failed)\n' "$sh" "$p" "$x"
   [ "$x" = 0 ]
 }
+
+# T1's reference: origin/main's tz_surface, when its roamd is readable. Without it T1 checks the frozen bytes only.
+REFLIB=""
+if git -C "$(dirname "$0")" show origin/main:core/vendor-common/bin/nowhere_roamd.sh > "$W/ref-roamd.sh" 2>/dev/null \
+   && [ -s "$W/ref-roamd.sh" ] && extract "$W/ref-roamd.sh" "$W/ref-lib.sh" 2>/dev/null; then
+  REFLIB="$W/ref-lib.sh"; echo "T1 reference: origin/main's tz_surface"
+else
+  echo "T1 reference: origin/main is not readable -- T1 checks the frozen bytes only"
+fi
 
 RC=0
 for s in $SHELLS; do
@@ -157,5 +242,34 @@ mutant "Z4 the call in out removed" \
   '/^    tz_seal_capture "\$USERDIR"/d'
 mutant "Z5 tz_surface skips the check" \
   's#tz_zone_ok "\$_z" || {#true || {#'
+# NWP-20270103-07
+mutant "P5 tz_surface accepts an over-long first line" \
+  's|^  _z=${_z%%"\$_nl"\*}$|&; _z=${_z%"${_z#????????????????????????????????????????????????????????????????}"}|'
+mutant "P6 head back in tz_surface" \
+  's#^    \*) _z=$(dd if="\$_f" bs=80 count=1 2>/dev/null) ;;$#    *) _z=$(head -n 1 "$_f" 2>/dev/null | head -c 80) ;;#'
+mutant "P7 the read is not bounded" \
+  's#^    \*) _z=$(dd if="\$_f" bs=80 count=1 2>/dev/null) ;;$#    *) _z=$(cat "$_f" 2>/dev/null) ;;#'
+mutant "P8 the 80-byte bound widened" \
+  's#dd if="\$_f" bs=80 count=1#dd if="$_f" bs=81 count=1#'
+# RF-004: the builtin read runs on mksh only, so these new passes run under mksh only (AGENTS.md: mutate under the
+# device shell). Under another shell the mutant is the same program.
+mutant_mksh() {  # $1 label, $2 sed expr
+  local m sh; m=$(mktemp -p "$W")
+  if ! apply_mut "$m" "$2"; then
+    printf '  ⚠ NOT APPLIED  %s -- sed failed or changed nothing; NOT a conviction\n' "$1"; MRC=1; rm -f "$m"; return
+  fi
+  for sh in $SHELLS; do
+    case "$sh" in *mksh) ;; *) continue ;; esac
+    if suite "$m" "$sh" quiet >/dev/null; then printf '  ⚠ SURVIVED  %s [%s]\n' "$1" "$sh"; MRC=1; else printf '  convicted   %s [%s]\n' "$1" "$sh"; fi
+  done
+  rm -f "$m"
+}
+case " $SHELLS " in *mksh*) ;; *) echo "  ⚠ no mksh -- P9 to P11 cannot run"; MRC=1 ;; esac
+mutant_mksh "P9 mksh reads with dd again" \
+  's#^  case "\${KSH_VERSION-}" in \*MIRBSD\*) IFS= read -r -N 80 _z < "\$_f" 2>/dev/null ;; esac$#  :#'
+mutant_mksh "P10 an 80-byte builtin text goes to dd" \
+  '/^    ?\{80\}) ;;$/d'
+mutant_mksh "P11 the builtin text is used with no newline" \
+  's#^    \*) _z=$(dd if="\$_f" bs=80 count=1 2>/dev/null) ;;$#    *) [ -n "$_z" ] || _z=$(dd if="$_f" bs=80 count=1 2>/dev/null) ;;#'
 echo; [ "$MRC" = 0 ] && echo "all mutations convicted" || echo "⚠ a mutation survived or did not apply"
 exit $MRC

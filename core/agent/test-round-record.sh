@@ -7,10 +7,11 @@
 # Plain: round_record_test.go; roamd's round_record helper under every shell found (bash, sh, dash, mksh) with a stub
 # agent; source pins on roamd's out op (one call, after appcode_seal, guarded by stopped=0 and non-empty parts) and
 # its in arm (the rm and the NOWHERE_LASTSAVE_OUT export). --mutate breaks COPIES of scope_index.go, main.go,
-# scope_repoint.go and nowhere_roamd.sh twelve ways (R1-R12) under a temp root; the checked-out tree is never touched.
+# scope_repoint.go, converge.go and nowhere_roamd.sh fifteen ways (R1-R15) under a temp root; the checked-out tree is
+# never touched. R13-R15 (NWP-20270102-02) break roundRecord's own-head/other-head choice and the base it keeps.
 # Each mutant must be
-# CONVICTED: a Go mutant by a `--- FAIL` (one that fails to apply or to compile counts as a failure), a roamd mutant
-# by the pin that names it.
+# CONVICTED: a Go mutant by a `--- FAIL` (one that fails to apply or to compile counts as a failure; R5 and R13-R15 by
+# a `--- FAIL` of the test they name), a roamd mutant by the pin that names it.
 set -uo pipefail
 cd "$(dirname "$0")"
 . ./suite-report.sh
@@ -97,9 +98,9 @@ echo "== round_record under$SHELLS and the roamd pins: all passed"
 
 cp -a . "$W/agent"
 mfails=0
-mut() { # mut <label> <file in the copy> <python-regex pattern> <replacement>
+mut() { # mut <label> <file in the copy> <python-regex pattern> <replacement> [<test that must fail>]
   local res rc f
-  for f in main.go scope_index.go scope_repoint.go; do cp -f "$f" "$W/agent/$f"; done
+  for f in main.go scope_index.go scope_repoint.go converge.go; do cp -f "$f" "$W/agent/$f"; done
   python3 - "$W/agent/$2" "$3" "$4" <<'PY' || { echo "  INERT     $1 -- the mutation did not apply"; mfails=$((mfails+1)); return; }
 import re,sys
 p,pat,rep=sys.argv[1:4]
@@ -109,7 +110,10 @@ if c!=1: sys.exit(1)
 open(p,'w').write(n)
 PY
   res=$(cd "$W/agent" && "${RUN[@]}" 2>&1); rc=$?
-  score_mutant "$1" "$rc" "$res" || mfails=$((mfails+1))
+  score_mutant "$1" "$rc" "$res" || { mfails=$((mfails+1)); return; }
+  if [ -n "${5:-}" ] && [[ "$res" != *"--- FAIL: $5 "* ]]; then
+    echo "  WRONG     $1 -- convicted, but not by $5"; mfails=$((mfails+1))
+  fi
 }
 # rmut <label> <pin that must convict> <python-regex pattern> <replacement>: on a copy of roamd.
 rmut() {
@@ -136,7 +140,8 @@ mut "R3 roundRecord records the benign part too (TestRoundRecordWritesTheRealPar
 mut "R4 roundRecord does not stop when nothing is left (TestRoundRecordBenignOnlyWritesNothing: the call must return nil)" main.go \
   '(p := sealPartsOf\(" PARTIAL:" \+ parts\)\n)\tif p == "" \{\n\t\treturn nil\n\t\}\n(\tif !roundPartsOK)' '\1\2'
 mut "R5 roundRecord writes the head ref without putHead's receipt re-anchor (TestRoundRecordKeepsTheReceiptAnchored)" main.go \
-  '(idx\[scopeRoundKey\] = roundRec\(time\.Now\(\)\.Unix\(\), p\)\n.*?)putHead\(base, name, pass, vh\)' '\1putRef(base, headKey(base, name, pass), vh)'
+  '(idx\[scopeRoundKey\] = roundRec\(time\.Now\(\)\.Unix\(\), p\)\n.*?if own \{\n.*?)putHead\(base, name, pass, vh\)' '\1putRef(base, headKey(base, name, pass), vh)' \
+  TestRoundRecordKeepsTheReceiptAnchored
 mut "R6 roundOf accepts any scope word (TestRoundRecordRecShapeRoundTrips: an unknown scope)" scope_index.go \
   '!found \|\| !roundScopes\[sc\] \|\|' '!found ||'
 mut "R7 the restore never writes the last-save note (TestRoundRecordRestoreSaysSo)" main.go \
@@ -148,4 +153,14 @@ rmut "R10 the stopped guard removed" R10 '^    if \[ "\$stopped" = 0 \] && \[ -n
 rmut "R11 the in arm's NOWHERE_LASTSAVE_OUT export removed" R11 '^      export NOWHERE_LASTSAVE_OUT="\$STATE/lastsave\.\$uid" ;; esac$' '      ;; esac'
 mut "R12 repointScopes drops !round (TestRoundRecordSurvivesARotation)" scope_repoint.go \
   '\n\t\tnext\[scopeRoundKey\] = r\n' '\n'
+mut "R13 roundRecord takes every head for its own (TestRoundRecordOverAnotherPhonesHeadKeepsTheReceipt)" main.go \
+  'own := rh != "" && rh == hd\.val\n' 'own := true\n\t\t_ = rh\n' \
+  TestRoundRecordOverAnotherPhonesHeadKeepsTheReceipt
+mut "R14 convergeSameManifest records nothing (TestRoundRecordOwnHeadKeepsAnIndexedBase)" converge.go \
+  '(func convergeSameManifest\(newHead, oldHead string\) \{\n)' '\1\treturn\n' \
+  TestRoundRecordOwnHeadKeepsAnIndexedBase
+mut "R15 the other-head arm re-anchors the receipt anyway (TestRoundRecordOverAnotherPhonesHeadKeepsTheReceipt)" main.go \
+  '\} else if ref, perUnit := headWriteRef\(name, pass\); perUnit \{\n.*?\n\t\t\} else \{\n\t\t\tother = true\n\t\t\tputHeadSingleGuarded\(base, name, pass, vh, nil\)\n\t\t\}' \
+  '} else {\n\t\t\tother = true\n\t\t\tputHead(base, name, pass, vh)\n\t\t}' \
+  TestRoundRecordOverAnotherPhonesHeadKeepsTheReceipt
 [ "$mfails" -eq 0 ] && echo "== all mutations convicted" || { echo "== $mfails mutation(s) not convicted"; exit 1; }

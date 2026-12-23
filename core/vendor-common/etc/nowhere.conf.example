@@ -125,6 +125,12 @@ S3_SECRET_KEY=__PROVISION_ME__
 # database, native-code and .nomedia files still restore first. roamd exports it, OFF by default until the device run.
 # The beta ring sets 1 (NWP-20261125-33).
 #NOWHERE_MEDIA_AFTER_GATE_ALL=0
+#
+# NOWHERE_MEDIA_DELWATCH -- MEASUREMENT ONLY (Q013 in docs/product-decisions.md, NWP-20270101-01). With the exact value
+# measure, mediad keeps an inotify watch on the #media tree and writes COUNTS ONLY to mediad.log: directories
+# watched, add failures, file deletions, moves, Nowhere's own deletions, overflows. It records nothing: no path, no
+# file name, no tombstone, nothing on disk or in a seal. OFF by default; mediad exports it, and no ring sets it.
+#NOWHERE_MEDIA_DELWATCH=measure
 
 # NOWHERE_CALL_RELAY -- the call relay (docs/call-relay.md, NWP-20261217-16). OFF by default; only the exact value 1
 # turns it on, and the login daemon exports it. Today it gates the pairing: while it is off, RELAY-PAIR refuses and

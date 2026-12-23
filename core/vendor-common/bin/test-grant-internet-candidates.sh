@@ -5,7 +5,8 @@
 #
 # WHY THIS IS COMMITTED. On frankel 0.5.51 one roamed app had no Network permission on a working network, and the
 # logs did not show which path dropped it. The row names three candidates:
-#   (1) a captured `deny:android.permission.INTERNET` line for the app, honoured at every sign-in;
+#   (1) a captured `deny:android.permission.INTERNET` line for the app, honoured at every sign-in (since NWP-20270102-03
+#       only the flagged `deny:<user flag>:` form is honoured; a bare pre-fix line gets the INTERNET default, C1c);
 #   (2) a sign-in grant that pm accepts on the archived placeholder is recorded in $STATE/.granted.<uid>, and the
 #       app's real install by another installer (no hold, no materialised record: DECLINES 0) then skips its grant
 #       phase, the INTERNET default included;
@@ -160,7 +161,7 @@ suite() {  # suite <roamd.sh> <shells> [quiet] -> 0 all ok, 1 a case failed, 2 t
   [ "$rc" = 0 ] || return 2
   NL=$'\n'
   local signin="step signin${NL}grant_perms_for $UIDV" X=com.x R=com.r Y=com.y
-  local DENY="$X deny:$INET${NL}$X $CAM${NL}$R $CAM$NL" GRANTLINE="$X $CAM${NL}$R $CAM$NL" NOLINE="$R $CAM$NL"
+  local DENY="$X deny:user-set:$INET${NL}$X $CAM${NL}$R $CAM$NL" LEGACY="$X deny:$INET${NL}$X $CAM${NL}$R $CAM$NL" GRANTLINE="$X $CAM${NL}$R $CAM$NL" NOLINE="$R $CAM$NL"
   local INSTALL="install_app $X${NL}step install${NL}grant_perms_for $UIDV $X 0"
 
   for sh in $shells; do
@@ -205,6 +206,12 @@ suite() {  # suite <roamd.sh> <shells> [quiet] -> 0 all ok, 1 a case failed, 2 t
         verdict "C3 A=$va B=$vb no grant call after the install"
       done
     done
+
+    # C1c (NWP-20270102-03): a bare pre-fix deny line is not honoured: the app gets the INTERNET default at sign-in.
+    why=""; CALLS="$signin" run "$fn" "$sh" ok unlisted "$LEGACY" "$X$NL$R$NL" ""
+    got=$(inet $X); [ "$got" = granted ] || why="$why INTERNET is $got;"
+    logged "+ 1 old Network-off line(s) not honoured (user $UIDV)"; clean
+    verdict "C1c a bare pre-fix deny line heals: Network on at the sign-in"
 
     # R1: the list fails. Nothing is recorded, so the next call runs the grant phase again.
     why=""; CALLS="touch \"\$D/listfail\"${NL}$signin${NL}step update${NL}grant_perms_for $UIDV $R 0" run "$fn" "$sh" ok unlisted "$NOLINE" "$R$NL" ""
@@ -403,7 +410,7 @@ if [ "$MUTATE" = yes ]; then
   mutate 'M-U2 the arm records the package (U2)' \
     "$G"'{'"$A"'s/echo "\$_gpf" >> "\$_gok"; }/echo "$_gpf" >> "$_gok"; echo "$_gpf" >> "$_grec"; }/;}' 'U2 '
   mutate 'M-U3 the deny skip bypassed in the arm (U3)' \
-    "$G"'{'"$A"'{/deny:android.permission.INTERNET/d;};}' 'U3 '
+    "$G"'{'"$A"'{/deny:user-set:android.permission.INTERNET/d;};}' 'U3 '
   mutate 'M-U6 the arm runs on a sign-in call over the -a list (U6)' \
     "$G"'s/^  \[ "\$_gskip" = 1 \] || \[ -z "\$pkgfilter" \] || for _gpf in \$pkgfilter; do$/  [ "$_gskip" = 1 ] || for _gpf in ${pkgfilter:-$(pm list packages --user "$uid" -a 2>\/dev\/null | sed "s\/^package:\/\/")}; do/' 'U6 '
   mutate 'M-U7 the arm grants every unlisted package (U7)' \

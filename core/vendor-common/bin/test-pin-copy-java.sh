@@ -7,7 +7,12 @@
 #   s1  ProfileActivity.showSessionPin's Set PIN reply block renders PinCopy.setText(r), and matches no reply itself;
 #   s2  its Remove PIN reply block renders PinCopy.clearText(r), and matches no reply itself;
 #   s3  the SET-PIN arm of core/agent/main.go sends only codes PinCopy names (OK, ERR-FLOOR, ERR-NOTSTORED,
-#       ERR-NOSESSION; ERR is the default line), and PinCopy names each of them. BUSY is the dispatcher's.
+#       ERR-NOSESSION; ERR is the default line), and PinCopy names each of them. BUSY is the dispatcher's;
+#   s4  (NWP-20270101-20) showSessionPin, comments stripped, calls StatusLine.busy(msg, PinCopy.CHECKING) before its
+#       "nowhere-pin-status" thread starts, so the screen is never blank while PIN-STATUS runs;
+#   s5  that thread's two answer conditions (no answer -> the check-failed error; SET or NONE -> the answer) test
+#       PinCopy.statusOwnsLine(msg.getText()), so an answer replaces only the checking line, never a saving or
+#       error line, and the old empty-line test is gone.
 #
 # It needs a JDK, and it FAILS when there is none. javac/java come from PATH, then the build VM's prebuilt JDK 21.
 #
@@ -32,7 +37,7 @@ else
   echo "test-pin-copy-java: FAIL -- no javac/java on PATH or in $VMJDK; this suite did NOT run" >&2
   exit 2
 fi
-"$JAVAC" -version 2>&1 | sed 's/^/using /' # proves which compiler ran
+"$JAVAC" -J-XX:-UsePerfData -version 2>&1 | sed 's/^/using /' # proves which compiler ran
 PC="$ROOT/core/chooser/src/com/nowhere/chooser/PinCopy.java"
 PA="$ROOT/core/chooser/src/com/nowhere/chooser/ProfileActivity.java"
 MG="$ROOT/core/agent/main.go"
@@ -45,7 +50,7 @@ between() {
 
 # check <PinCopy.java> <ProfileActivity.java> <main.go>: the cases, then the three source checks.
 check() {
-  local pc=$1 pa=$2 mg=$3 body blk arm codes c n=0
+  local pc=$1 pa=$2 mg=$3 body blk arm codes c n=0 code pst
   JAVAC=$JAVAC JAVA=$JAVA bash "$ROOT/core/chooser/tests/pin-copy/run.sh" "$pc" || return 1
   # showSessionPin, up to the next method.
   body=$(awk '/^    private void showSessionPin\(\) \{/{on=1; print; next} on && /^    private /{exit} on' "$pa")
@@ -75,7 +80,26 @@ check() {
     [ "$c" = ERR ] && continue
     case "$(cat "$pc")" in *"\"$c\".equals("*) ;; *) echo "FAIL s3: PinCopy does not name \"$c\", which the SET-PIN arm sends"; return 1 ;; esac
   done <<<"$codes"
-  echo "  ok   source checks s1 s2 s3 ($n code(s) the SET-PIN arm sends, each named)"
+  # (s4, s5) showSessionPin without comment lines or trailing // comments
+  code=$(sed -E -e '/^[[:space:]]*(\/\/|\*|\/\*)/d' -e 's/[[:space:]]+\/\/[[:space:]].*$//' <<<"$body")
+  pst=$(between "$code" 'sendDaemon("PIN-STATUS\n")' '"nowhere-pin-status"')
+  [ -n "$pst" ] || { echo "FAIL s4: showSessionPin has no PIN-STATUS thread (sendDaemon(\"PIN-STATUS\\n\") .. \"nowhere-pin-status\")"; return 1; }
+  # the code before the PIN-STATUS thread's constructor (the last "new Thread(" before the PIN-STATUS send), back to
+  # the end of the Remove PIN block. A busy call inside the worker leaves the first frame blank and writes the
+  # TextView off the UI thread, so the search ends at the constructor, not at the send.
+  blk=${code%%'sendDaemon("PIN-STATUS\n")'*}
+  case "$blk" in *'new Thread('*) ;;
+    *) echo "FAIL s4: the PIN-STATUS send is not inside a new Thread(...)"; return 1 ;; esac
+  blk=${blk%'new Thread('*}
+  blk=${blk##*'"nowhere-clear-pin"'}
+  case "$blk" in *"StatusLine.busy(msg, PinCopy.CHECKING);"*) ;;
+    *) echo "FAIL s4: showSessionPin does not call StatusLine.busy(msg, PinCopy.CHECKING) before the PIN-STATUS thread starts"; return 1 ;; esac
+  case "$pst" in *'if (!has && !"NONE".equals(ps) && PinCopy.statusOwnsLine(msg.getText())) {'*) ;;
+    *) echo "FAIL s5: the no-answer condition does not test PinCopy.statusOwnsLine(msg.getText())"; return 1 ;; esac
+  case "$pst" in *'if ((has || "NONE".equals(ps)) && PinCopy.statusOwnsLine(msg.getText())) {'*) ;;
+    *) echo "FAIL s5: the SET/NONE condition does not test PinCopy.statusOwnsLine(msg.getText())"; return 1 ;; esac
+  case "$pst" in *"getText().length() == 0"*) echo "FAIL s5: the PIN-STATUS thread still tests for an empty line"; return 1 ;; esac
+  echo "  ok   source checks s1 s2 s3 s4 s5 ($n code(s) the SET-PIN arm sends, each named)"
 }
 check "$PC" "$PA" "$MG" || { echo "FAILED"; exit 1; }
 [ "$MUTATE" = yes ] || exit 0
@@ -107,4 +131,9 @@ mut "M4 the Remove block reverted to its inline text" pa 's/StatusLine\.error\(m
 mut "M5 the Set block reverted to its startsWith chain" pa 's/final String err = PinCopy\.setText\(r\);/final String err = r.startsWith("OK") ? null : r.startsWith("ERR-FLOOR") ? "the PIN must be 4-16 digits" : "couldn'"'"'t save the PIN - try again";/' "FAIL s1" || fails=$((fails+1))
 mut "M6 a new code in the SET-PIN arm (copy of main.go)" mg 's/(if pin != "" && !pinFloor\(pin\) \{\n\t\t\tfmt\.Fprint\(conn, ")ERR-FLOOR/${1}ERR-PINLEN/' 'FAIL s3: the SET-PIN arm sends "ERR-PINLEN"' || fails=$((fails+1))
 mut "M7 OK matched by startsWith" pc 's/"OK"\.equals\(r\)/r.startsWith("OK")/' "FAIL set: OKAY is not OK" || fails=$((fails+1))
+mut "M8 the checking line's busy call removed" pa 's/\n[ \t]*StatusLine\.busy\(msg, PinCopy\.CHECKING\);//' "FAIL s4: showSessionPin does not call StatusLine.busy(msg, PinCopy.CHECKING)" || fails=$((fails+1))
+mut "M12 the busy call moved into the PIN-STATUS worker" pa 's/\n[ \t]*StatusLine\.busy\(msg, PinCopy\.CHECKING\);(\n[ \t]*new Thread\(\(\) -> \{)(\n[ \t]*)(final String ps = sendDaemon\("PIN-STATUS)/$1$2StatusLine.busy(msg, PinCopy.CHECKING);$2$3/' "FAIL s4: showSessionPin does not call StatusLine.busy(msg, PinCopy.CHECKING) before the PIN-STATUS thread starts" || fails=$((fails+1))
+mut "M9 the old length() == 0 test restored" pa 's/PinCopy\.statusOwnsLine\(msg\.getText\(\)\)/msg.getText().length() == 0/g' "FAIL s5" || fails=$((fails+1))
+mut "M10 statusOwnsLine without the trim" pc 's/\.replace\(\(char\) 0x00A0, \x27 \x27\)\.trim\(\)/.replace((char) 0x00A0, \x27 \x27)/' 'FAIL owns: " " + CHECKING (trimmed)' || fails=$((fails+1))
+mut "M11 statusOwnsLine without the no-break space step" pc 's/\.replace\(\(char\) 0x00A0, \x27 \x27\)\.trim\(\)/.trim()/' "FAIL owns: the busy line (no-break space + CHECKING)" || fails=$((fails+1))
 [ "$fails" -eq 0 ] && echo "== all mutations convicted" || { echo "== $fails mutation(s) not convicted"; exit 1; }

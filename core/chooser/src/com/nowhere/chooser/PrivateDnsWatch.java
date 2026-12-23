@@ -31,7 +31,8 @@ import java.util.concurrent.atomic.AtomicBoolean;
  *
  * Started from NowhereApp.onCreate (every process birth: this process is android:persistent and can restart during a
  * session with no gate Activity) and from ChooserActivity.onCreate; idempotent. At start, and at every change of the
- * default network, it puts strict mode back if the marker is there (rule (ii)). When the default network says private
+ * default network, it puts strict mode back if the marker is there (rule (ii)), except on a return to the Wi-Fi network a
+ * session's Continue holds (NWP-20261231-04, PrivateDnsDowngrade.Gate.keepOff). When the default network says private
  * DNS is broken while strict mode is on, it asks on the prompt's surface: the decided dialog on the resumed gate, or,
  * while a roamed user is in front, a notification with the decided title and body in that user, whose tap opens the
  * same dialog there (PrivateDnsPromptActivity). That dialog's choice comes back to user 0 by an explicit broadcast
@@ -40,8 +41,11 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * ACTION_USER_SWITCHED and at every resume and pause of the gate.
  *
  * Everything here is RAM except the marker: files/dns-downgraded in user 0's files dir, empty, no network name
- * (docs/threat-model.md section 2, third table). "Stay private" keeps the Network object in RAM only. Logs carry the
- * mode word and a user id only, never a network name, SSID or id. All callbacks run on the main thread, so no locks.
+ * (docs/threat-model.md section 2, third table). "Stay private" keeps the Network object in RAM only. The held Wi-Fi
+ * name of a session's Continue (NWP-20261231-04) is RAM only too, in the Gate: never logged, never written, forgotten
+ * at a restart of this process and at ACTION_USER_REMOVED of its user. Logs carry the mode word, a user id, a fixed
+ * close reason and a fixed presence word only (NWP-20261231-03), never a network name, SSID or id. All callbacks run on
+ * the main thread, so no locks.
  * The prompt's state (which network it asks about, where it shows, when it closes, when a button may write) is
  * PrivateDnsDowngrade.Gate.
  */
@@ -86,6 +90,13 @@ final class PrivateDnsWatch {
             }
         } catch (Throwable t) {
             Log.w(TAG, "private dns watch: user-switch receiver: " + t.getClass().getName());
+        }
+        // NWP-20261231-04: a removed user's hold goes with it. Not ACTION_USER_STOPPED: every cold lock sends that.
+        try {
+            app.registerReceiver(new UserRemoved(), new IntentFilter(Intent.ACTION_USER_REMOVED), null,
+                    new Handler(Looper.getMainLooper()), Context.RECEIVER_NOT_EXPORTED);
+        } catch (Throwable t) {
+            Log.w(TAG, "private dns watch: user-removed receiver: " + t.getClass().getName());
         }
         ((Application) app).registerActivityLifecycleCallbacks(new GateFront());
         ConnectivityManager cm = app.getSystemService(ConnectivityManager.class);
@@ -132,10 +143,23 @@ final class PrivateDnsWatch {
         }
     }
 
+    /** ACTION_USER_REMOVED, on the main thread: that user's session and its hold are forgotten. */
+    private static final class UserRemoved extends BroadcastReceiver {
+        @Override
+        public void onReceive(Context c, Intent i) {
+            int gone = i.getIntExtra(Intent.EXTRA_USER_HANDLE, -1);
+            if (gone > 0) gate.onUserRemoved(gone);
+        }
+    }
+
     private static final class DefaultNet extends ConnectivityManager.NetworkCallback {
         @Override
         public void onAvailable(Network n) {
             if (!gate.onAvailable(n)) return; // the same default network: nothing changed
+            if (gate.keepOff(n)) { // NWP-20261231-04: the session's held Wi-Fi network is back
+                Log.i(TAG, "private dns mode kept off: same Wi-Fi, same session");
+                return;
+            }
             PrivateDnsDowngrade.restoreIfMarked(io); // rule (ii): a new default network
         }
 
@@ -204,6 +228,16 @@ final class PrivateDnsWatch {
     /**
      * The prompt on its surface: the dialog on the resumed gate, or a notification in the roamed user in front. Each
      * button, the dismissal and the notification's tap carry the token the Gate gave this prompt.
+     *
+     * NWP-20261231-03, evidence for the backlog row "The session's blocked-encrypted-DNS prompt was not shown". After
+     * the post line ("private dns prompt -> user N"), the post is checked in that user's NotificationManager at 2 s and
+     * at 30 s ("private dns prompt check -> user N at 2 s: present"). Every close of a posted prompt logs its reason
+     * ("private dns prompt closed -> user N (new-network)", PrivateDnsDowngrade.CLOSE_*), and so does the close of a gate
+     * sheet that is still showing ("... closed -> gate (reason)"). Read together: "present" at both checks and no close
+     * line means the post was kept; "absent" with no close line means the system dropped it; a close line names the
+     * Gate's (or a choice's) reason, and a close stops the checks. "unreadable" means the read failed, not that the post
+     * is gone. "present" says the notification is active, not that anyone saw it. The lines hold fixed words and a user
+     * id only: no title, body, channel, network name or profile.
      */
     private static final class PromptUi implements PrivateDnsDowngrade.Ui {
         private final Context app;
@@ -216,7 +250,7 @@ final class PrivateDnsWatch {
 
         @Override
         public boolean show(long token, int surface) {
-            dismiss(); // one prompt at a time
+            dismiss(PrivateDnsDowngrade.CLOSE_REPLACED); // one prompt at a time
             if (surface == PrivateDnsDowngrade.SURFACE_GATE) return showGate(token);
             if (surface > 0) return postSession(token, surface);
             return false;
@@ -277,6 +311,10 @@ final class PrivateDnsWatch {
                 postedUid = uid;
                 postedToken = token;
                 Log.i(TAG, "private dns prompt -> user " + uid + " (mode " + io.mode() + ")");
+                // NWP-20261231-03: notify returns without error when the system drops a post, so look again.
+                Handler h = new Handler(Looper.getMainLooper());
+                h.postDelayed(() -> checkPosted(uc, uid, token, 2), 2000L);
+                h.postDelayed(() -> checkPosted(uc, uid, token, 30), 30000L);
                 return true;
             } catch (Throwable t) {
                 Log.w(TAG, "private dns prompt -> user " + uid + ": " + t.getClass().getName());
@@ -284,26 +322,50 @@ final class PrivateDnsWatch {
             }
         }
 
+        /**
+         * NWP-20261231-03: the post with this token in user uid, atSeconds after it, is still in that user's
+         * NotificationManager, or not. Nothing when the prompt was closed or replaced since (its close line said why).
+         * The count is read through uc, the post's own context; the channel is not read: a cross-user channel read
+         * resolves in user uid while the post used the chooser's own uid, so it would say absent for a channel that works.
+         */
+        private void checkPosted(Context uc, int uid, long token, int atSeconds) {
+            if (postedUid != uid || postedToken != token) return; // closed since: the close line said why
+            int n = 0;
+            try {
+                NotificationManager nm = uc.getSystemService(NotificationManager.class);
+                for (android.service.notification.StatusBarNotification s : nm.getActiveNotifications()) {
+                    if (s.getId() == NOTIF_ID) n++;
+                }
+            } catch (Throwable t) {
+                n = -1;
+            }
+            Log.i(TAG, "private dns prompt check -> user " + uid + " at " + atSeconds + " s: "
+                    + PrivateDnsDowngrade.presence(n));
+        }
+
         /** A choice came back with this token: cancel the notification only when it carries this token. */
         void chosen(long token) {
             if (token == 0 || token != postedToken) return;
-            cancelSession();
+            cancelSession(PrivateDnsDowngrade.CLOSE_CHOICE);
         }
 
         @Override
-        public void dismiss() {
-            cancelSession();
+        public void dismiss(String reason) {
+            cancelSession(reason);
             Dialog d = dialog;
             dialog = null;
-            if (d == null) return;
+            // A sheet button dismisses the sheet before its choice reaches the Gate, so the field can still hold a sheet
+            // that is gone: only a sheet still showing is closed (and logged) here.
+            if (d == null || !d.isShowing()) return;
+            Log.i(TAG, "private dns prompt closed -> gate (" + reason + ")");
             try {
                 d.dismiss();
             } catch (Throwable ignored) {
             }
         }
 
-        /** Cancel the notification in the user it was posted to, if any. Never throws. */
-        private void cancelSession() {
+        /** Cancel the notification in the user it was posted to, if any, and log why. Never throws. */
+        private void cancelSession(String reason) {
             int uid = postedUid;
             postedUid = -1;
             postedToken = 0;
@@ -311,21 +373,57 @@ final class PrivateDnsWatch {
             try {
                 Context uc = app.createContextAsUser(android.os.UserHandle.of(uid), 0);
                 NotificationManager nm = uc.getSystemService(NotificationManager.class);
-                if (nm != null) nm.cancel(NOTIF_ID);
+                if (nm == null) {
+                    Log.w(TAG, "private dns prompt cancel, user " + uid + " (" + reason + "): no NotificationManager");
+                    return;
+                }
+                nm.cancel(NOTIF_ID);
+                Log.i(TAG, "private dns prompt closed -> user " + uid + " (" + reason + ")");
             } catch (Throwable t) {
-                Log.w(TAG, "private dns prompt cancel, user " + uid + ": " + t.getClass().getName());
+                Log.w(TAG, "private dns prompt cancel, user " + uid + " (" + reason + "): " + t.getClass().getName());
             }
         }
     }
 
-    /** The real Io: Settings.Global (the chooser holds WRITE_SECURE_SETTINGS) and the user-0 marker file. */
+    /**
+     * The real Io: Settings.Global (the chooser holds WRITE_SECURE_SETTINGS), the user-0 marker file, and a Wi-Fi
+     * network's name (RAM only, never logged).
+     */
     private static final class SettingsIo implements PrivateDnsDowngrade.Io {
+        private final Context app;
         private final ContentResolver cr;
         private final java.io.File marker;
 
         SettingsIo(Context app) {
+            this.app = app;
             cr = app.getContentResolver();
             marker = new java.io.File(app.getFilesDir(), "dns-downgraded");
+        }
+
+        /**
+         * NWP-20261231-04: the raw name of this network when it is Wi-Fi, read as ChooserActivity.readConnectedSsid
+         * reads it (the connected network id in the device owner's configured-network list: getSSID needs the location
+         * grant). Null when it is not Wi-Fi or on any failure. No log line here, so none can carry a name.
+         */
+        @Override
+        public String wifiName(Object n) {
+            try {
+                ConnectivityManager cm = app.getSystemService(ConnectivityManager.class);
+                NetworkCapabilities nc = cm == null ? null : cm.getNetworkCapabilities((Network) n);
+                if (nc == null || !nc.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) return null;
+                android.net.wifi.WifiManager wm = app.getSystemService(android.net.wifi.WifiManager.class);
+                android.net.wifi.WifiInfo info = wm == null ? null : wm.getConnectionInfo();
+                int id = info == null ? -1 : info.getNetworkId();
+                if (id == -1) return null;
+                java.util.List<android.net.wifi.WifiConfiguration> cfgs = wm.getConfiguredNetworks();
+                if (cfgs == null) return null;
+                for (android.net.wifi.WifiConfiguration c : cfgs) {
+                    if (c.networkId == id) return c.SSID;
+                }
+                return null;
+            } catch (Throwable t) {
+                return null;
+            }
         }
 
         @Override

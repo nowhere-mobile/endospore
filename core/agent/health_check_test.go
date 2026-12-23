@@ -567,6 +567,13 @@ func TestHealthProbeIsWired(t *testing.T) {
 	if start < 0 || !strings.Contains(src[start:][:end+1], `goSafeLoop("health-check loop"`) {
 		t.Error("the health-check loop must start inside loginDaemon")
 	}
+	// NWP-20270103-06: the save-health re-check loop, once, inside loginDaemon.
+	if n := strings.Count(src, `goSafeLoop("save-health recheck", func() { saveHealthRecheckLoop(dest) })`); n != 1 {
+		t.Errorf("the save-health re-check loop is started %d times, want 1", n)
+	}
+	if start < 0 || !strings.Contains(src[start:][:end+1], `goSafeLoop("save-health recheck"`) {
+		t.Error("the save-health re-check loop must start inside loginDaemon")
+	}
 	if !strings.Contains(src, `case "healthoom":`) {
 		t.Error(`main() lost case "healthoom"`)
 	}

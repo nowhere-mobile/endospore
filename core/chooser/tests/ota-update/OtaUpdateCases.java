@@ -71,6 +71,29 @@ public final class OtaUpdateCases {
         }
         s = OtaUpdate.parse(L("AVAIL 0.5.45", "PROG osdownload 1 2", "MANDATORY critical " + DL + " due", "REASON r", "CONSEQUENCE c"));
         check("parse: order of the extra lines does not matter", s.critical(), s.severity);
+        // NWP-20270101-08: a PREPARING line after AVAIL = the daemon holds a "Sign out & install" request. The update is
+        // then not offered (avail false, so not mandatory either), and the version stays for the words.
+        s = OtaUpdate.parse(L("AVAIL 1.2.3", "PREPARING"));
+        check("parse: AVAIL + PREPARING is preparing, not offered", s.preparing && !s.avail && !s.mandatory()
+                && "1.2.3".equals(s.version), s.preparing + " " + s.avail + " " + s.version);
+        s = OtaUpdate.parse(L("AVAIL 0.5.45", "MANDATORY critical " + DL + " due", "REASON " + REASON,
+                "CONSEQUENCE " + CONSEQ, "PREPARING"));
+        check("parse: a mandatory reply + PREPARING is preparing, not offered", s.preparing && !s.avail
+                && !s.mandatory() && !s.critical() && "0.5.45".equals(s.version), s.preparing + " " + s.avail);
+        check("banner: hidden while preparing", !OtaUpdate.bannerVisible(s, false, false, false)
+                && !OtaUpdate.bannerVisible(s, false, true, false), "");
+        s = OtaUpdate.parse(L("AVAIL 1.2.3", "PREPARING now"));
+        check("parse: only an exact PREPARING line counts", !s.preparing && s.avail, s.preparing + " " + s.avail);
+        s = OtaUpdate.parse(L("AVAIL 1.2.3", "PREPARINGX"));
+        check("parse: PREPARINGX is not PREPARING", !s.preparing && s.avail, s.preparing + " " + s.avail);
+        s = OtaUpdate.parse(L("AVAIL 1.2.3"));
+        check("parse: no PREPARING line, not preparing", !s.preparing && s.avail, s.preparing);
+        for (List<String> r : java.util.Arrays.<List<String>>asList(L("PREPARING"), L("NONE", "PREPARING"),
+                L("DOWNLOADING 1.2.3", "PREPARING"))) {
+            s = OtaUpdate.parse(r);
+            check("parse: " + r + " is NONE", s == OtaUpdate.NONE && !s.preparing && !s.avail, s.preparing + " " + s.avail);
+        }
+        check("parse: NONE is not preparing", !OtaUpdate.NONE.preparing, "");
 
         // ---- dueDate: the local date of the last instant before the deadline ----
         check("due: UTC", "October 19".equals(OtaUpdate.dueDate(DL, UTC, EN)), OtaUpdate.dueDate(DL, UTC, EN));

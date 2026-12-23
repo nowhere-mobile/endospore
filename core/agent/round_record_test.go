@@ -3,6 +3,7 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"strings"
 	"testing"
@@ -423,5 +424,161 @@ func TestRoundRecordRotationNeitherClearsNorWrites(t *testing.T) {
 	rrSeal(t, base, name, newpass)
 	if _, idx, _, _ := rrVault(t, base, name, newpass); idx[scopeRoundKey].Ref != "" {
 		t.Fatal("the first bare seal after the rotation left the last round's record in the index")
+	}
+}
+
+// (k) NWP-20270102-02: a round record over this session's own head moves the receipt to the head it wrote, and the
+// convergence base moves with it and stays indexed: the record changes only the scope index, so the base is the old
+// one with its head moved. Before the fix the base read idx=false, and every later vault round logged
+// why=unindexed-base.
+func TestRoundRecordOwnHeadKeepsAnIndexedBase(t *testing.T) {
+	t.Setenv("NOWHERE_STATE", t.TempDir())
+	t.Setenv("NOWHERE_CONVERGE", "1")
+	base := rrStore(t)
+	const name, pass = "rrownbase", "round record pass ten"
+	rrProfile(t, base, name, pass)
+	ref := profileRefV2(name, pass)
+	writeRestoreReceipt(ref, getRef(base, headKey(base, name, pass))) // the restore mints the receipt
+	rrSeal(t, base, name, pass)                                       // the seal notes its head: an indexed base
+	h0 := getRef(base, headKey(base, name, pass))
+	b0, ok := convergeReadBase(ref)
+	if !ok || !b0.Idx || b0.Head != h0 || restoreReceiptHead(ref) != h0 {
+		t.Fatalf("setup: after the seal the base is %+v (ok=%v), want an indexed base of the head", b0, ok)
+	}
+	log := captureStdout(t, func() {
+		if err := roundRecord(base, name, pass, "de=failed"); err != nil {
+			t.Fatalf("roundRecord: %v", err)
+		}
+	})
+	h1 := getRef(base, headKey(base, name, pass))
+	if h1 == h0 {
+		t.Fatal("the round record did not move the head")
+	}
+	if got := restoreReceiptHead(ref); got != h1 {
+		t.Fatalf("the receipt names %s, want the round record's head %s", short(got), short(h1))
+	}
+	b1, ok := convergeReadBase(ref)
+	if !ok || b1.Head != h1 {
+		t.Fatalf("the base is %+v (ok=%v), want the round record's head %s", b1, ok, short(h1))
+	}
+	if !b1.Idx {
+		t.Fatal("the round record left the vault's convergence base unindexed: the next vault round reads why=unindexed-base")
+	}
+	want := b0
+	want.Head = h1
+	if !reflect.DeepEqual(b1, want) {
+		t.Fatalf("the base after the round record is %+v, want the old base with its head moved: %+v", b1, want)
+	}
+	if strings.Contains(log, "another phone's") {
+		t.Fatalf("a round record over this session's own head logged the other-head line: %q", log)
+	}
+}
+
+// (l) NWP-20270102-02: a round record over another phone's head writes the record there and leaves this session's
+// receipt and base where they were. A and B sign in to one head; B seals and moves it; A's round record lands on B's
+// head; A's next bare seal sees the stale base and converges, so the stored head keeps B's work. Before the fix the
+// record re-anchored A's receipt on B's head, and A's seal published its tree over B's work with no fold.
+func TestRoundRecordOverAnotherPhonesHeadKeepsTheReceipt(t *testing.T) {
+	t.Setenv("NOWHERE_STATE", t.TempDir())
+	t.Setenv("NOWHERE_CONVERGE", "1")
+	t.Setenv("NOWHERE_SEQ_GUARD", "0")
+	blobCache = nil
+	contentCache = nil
+	const name, pass = "rrotherhead", "round record pass eleven"
+	a0, b0 := twoWriters(t, name, pass)
+	a, b := twCv(a0), twCv(b0)
+	const rel = "com.nowhere.shared/files/shared.txt"
+	a.write("", rel, "original")
+	if msg, l := a.sealIn("s1", ""); msg != "" {
+		t.Fatalf("setup seal: %s\n%s", msg, l)
+	}
+	a.login("")
+	b.login("")
+	h1 := a.headOf("")
+	ref := profileRefV2(name, pass)
+
+	b.write("", rel, "B's work")
+	if msg, l := b.sealIn("b1", ""); msg != "" {
+		t.Fatalf("B's seal: %s\n%s", msg, l)
+	}
+	hB := a.headOf("")
+	if hB == h1 {
+		t.Fatal("setup: B's seal did not move the head")
+	}
+
+	var log string
+	var receipt string
+	var vb convergeBase
+	var baseOK bool
+	a.do(func() {
+		log = captureStdout(t, func() {
+			if err := roundRecord(a.base, name, pass, "de=failed"); err != nil {
+				t.Fatalf("A's roundRecord: %v", err)
+			}
+		})
+		receipt = restoreReceiptHead(ref)
+		vb, baseOK = convergeReadBase(ref)
+	})
+	h2 := a.headOf("")
+	if h2 == hB {
+		t.Fatal("A's round record did not move the head")
+	}
+	var recorded, onB bool
+	a.do(func() {
+		v2, idx, _, _ := rrVault(t, a.base, name, pass)
+		_, parts, ok := roundOf(idx)
+		recorded = ok && parts == "de=failed"
+		vB, isV := parseVault(getHeadBlob(a.base, hB))
+		onB = isV && vB.Manifest == v2.Manifest
+	})
+	if !recorded || !onB {
+		t.Fatalf("A's round record is not in the index of B's head (recorded=%v, B's manifest=%v)", recorded, onB)
+	}
+	if receipt != h1 {
+		t.Fatalf("A's receipt names %s after a round record over B's head, want A's own head %s (B's %s, the record's %s)",
+			short(receipt), short(h1), short(hB), short(h2))
+	}
+	if !baseOK || vb.Head != h1 || !vb.Idx {
+		t.Fatalf("A's base is %+v (ok=%v) after a round record over B's head, want A's indexed base of %s", vb, baseOK, short(h1))
+	}
+	if want := "round-record: profile " + logProfile(name) + " -- the head is another phone's, the receipt stays (NWP-20270102-02)"; !strings.Contains(log, want) {
+		t.Fatalf("the other-head line is missing: want %q in %q", want, log)
+	}
+
+	// A's next bare seal sees the stale base: it converges, or the stale guard refuses it. Any other outcome fails
+	// here: a panic or another refusal the harness caught, a fold that dropped one side, or a publish with no fold.
+	a.write("", "com.nowhere.a/files/a.txt", "A's work")
+	refused, l := a.sealIn("a1", "")
+	ln := cvLine(l, "vault")
+	if strings.Contains(ln, "unindexed-base") {
+		t.Fatalf("A's vault round read an unindexed base: %q", ln)
+	}
+	switch refused {
+	case "":
+		// The fold: the convergence round ran over B's work, and the new head holds both phones' changes.
+		if !strings.HasPrefix(ln, "converge on: ") || !strings.Contains(ln, " remote=1 ") {
+			t.Fatalf("A's seal after its round record published with no convergence round over B's work (vault "+
+				"line %q): A's receipt stood on B's head\n%s", ln, l)
+		}
+		if a.headOf("") == h2 {
+			t.Fatalf("A's seal reported no refusal but the head did not move\n%s", l)
+		}
+		if got := a.stored("", rel); got != "B's work" {
+			t.Fatalf("A's fold lost B's work: the account holds %q at %s\n%s", got, rel, l)
+		}
+		if got := a.stored("", "com.nowhere.a/files/a.txt"); got != "A's work" {
+			t.Fatalf("A's fold lost A's work: the account holds %q\n%s", got, l)
+		}
+	case "refused: stale publish":
+		// The guard: nothing was published, so the head and B's work are as the round record left them.
+		if a.headOf("") != h2 {
+			t.Fatalf("A's seal was refused as stale but the head moved\n%s", l)
+		}
+		if got := a.stored("", rel); got != "B's work" {
+			t.Fatalf("A's refused seal changed B's work to %q\n%s", got, l)
+		}
+	default:
+		t.Fatalf("A's seal after its round record ended %s, want a convergence fold or a stale refusal\n%s",
+			outcome(refused), l)
 	}
 }

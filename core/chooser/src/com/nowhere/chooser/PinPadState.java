@@ -57,4 +57,20 @@ final class PinPadState {
         clear();
         return out;
     }
+
+    /** NWP-20270101-15: the gate's evidence line for where the pad sits on one appearance (backlog section C, the
+     *  2026-12-16 note: the pad's position moves between appearances). Pixels, counts and fixed view names only:
+     *  {@code why} is "enter" or "resume" (anything else prints "other"), any negative number prints -1, and
+     *  {@code belowShown} is a comma list of fixed view names ("-" when null or empty). Never a digit of the PIN. */
+    static String placeLine(String why, int padTop, int scrollY, int viewH, int contentH, int resultLines,
+            String belowShown) {
+        String w = "enter".equals(why) || "resume".equals(why) ? why : "other";
+        String shown = belowShown == null || belowShown.isEmpty() ? "-" : belowShown;
+        return "pin pad place (" + w + "): top=" + place(padTop) + " scroll=" + place(scrollY) + " view=" + place(viewH)
+                + " content=" + place(contentH) + " result_lines=" + place(resultLines) + " shown=" + shown;
+    }
+
+    private static int place(int n) {
+        return n < 0 ? -1 : n;
+    }
 }

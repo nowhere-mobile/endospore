@@ -18,6 +18,12 @@
 # the oracle's 0 or 1 for the default. The log's `+ N INTERNET default(s)` must equal the sum of E2 -- that is the
 # primary check of the rewritten match.
 #
+# NWP-20270102-03: only the three FLAGGED forms (`deny:user-set:`, `deny:user-fixed:`, `deny:user-set,user-fixed:` +
+# INTERNET) are a Network-off. A bare pre-fix `deny:android.permission.INTERNET` is not revoked, does not stop the
+# default, and is counted in the summary's `<n> old Network-off line(s) not honoured` (F14, F15). The oracle below
+# follows that rule; F5 and F5b-F5f pin each flagged form. F14 also asserts no revoke of the legacy package itself.
+# --mutate names, per mutant, the cases that must fail; a mutant is convicted only when each fails under EVERY shell.
+#
 # PINNED AS CURRENT BEHAVIOUR, NOT ENDORSED:
 #   - with no nowhere-perms file a sign-in call returns early (`-> 0 perms (no file, user`) and grants no INTERNET
 #     default (a package-filtered call with no file runs the default, NWP-20261201-19);
@@ -88,23 +94,27 @@ oracle() {
   [ -n "$filt" ] && [ "$pkg" != "$filt" ] && { echo 0; return; }
   [ -f "$pf" ] || { if [ -n "$filt" ]; then echo 1; else echo 0; fi; return; }
   grep -qxF "$pkg $INET" "$pf" && { echo 0; return; }
-  grep -qxF "$pkg deny:$INET" "$pf" && { echo 0; return; }
+  grep -qxF -e "$pkg deny:user-set:$INET" -e "$pkg deny:user-fixed:$INET" -e "$pkg deny:user-set,user-fixed:$INET" "$pf" \
+    && { echo 0; return; }
   echo 1
 }
 
-# fixture <fn> <shell> <label> <pkgfilter> <content|NOFILE> <e1: pkg=n,...> <extra> <pkg>...
+# fixture <fn> <shell> <label> <pkgfilter> <content|NOFILE> <e1: pkg=n,...> <extra...> <pkg>...
+# <extra> is ';'-separated checks, so a check may hold spaces (F8's logpfx is one whole log prefix). A <pkg> written `~<pkg>` is asserted but left out of the `pm list packages -3`
+# answer (an app still mid-install), so a pkgfilter call reaches the arm for a package the list lacks.
 # Runs the function once and asserts (a) the log's default count == sum(E2), (b) per pkg INTERNET grants == E1+E2,
 # (c) the case's extra check, (d) no unmodelled pm verb. Calls are read only after the shell has exited: the
 # function's own `wait` drains the backgrounded grants before it returns.
 fixture() {
-  local fn="$1" sh="$2" label="$3" filt="$4" content="$5" e1spec="$6" extra="$7" d pf pkg e1 e2 sum=0 got n why=""
+  local fn="$1" sh="$2" label="$3" filt="$4" content="$5" e1spec="$6" extras="$7" extra rest d pf pkg e1 e2 sum=0 got n why=""
   shift 7
   d=$(mktemp -d); pf="$d/root/$PFREL"
   mkdir -p "$d/state" "${pf%/*}"
   [ "$content" = NOFILE ] || printf '%s' "$content" > "$pf"
-  printf 'package:%s\n' "$@" > "$d/pkgs"
+  : > "$d/pkgs"
+  for pkg in "$@"; do case "$pkg" in "~"*) ;; *) printf 'package:%s\n' "$pkg" >> "$d/pkgs" ;; esac; done
   {
-    printf 'D=%s\nTROOT=%s\nSTATE=%s\nLOG=%s\n' "$d" "$d/root" "$d/state" "$d/log"
+    printf 'D=%s\nTROOT=%s\nSTATE=%s\nLOG=%s\nFIXTURE_SH=%s\n' "$d" "$d/root" "$d/state" "$d/log" "$sh"
     printf '%s\n' "$STUBS"
     cat "$fn"
     printf 'grant_perms_for %s "%s"\n' "$UIDV" "$filt"
@@ -112,6 +122,7 @@ fixture() {
   "$sh" "$d/run.sh" >/dev/null 2>&1
   touch "$d/calls" "$d/log"
   for pkg in "$@"; do
+    pkg=${pkg#"~"}
     e2=$(oracle "$pf" "$filt" "$pkg"); sum=$((sum + e2))
     e1=$(printf ',%s,' "$e1spec" | sed -n "s/.*,$pkg=\([0-9]*\),.*/\1/p"); e1=${e1:-0}
     got=$(grep -cxF "grant $pkg $INET" "$d/calls")
@@ -126,21 +137,34 @@ fixture() {
     n=$(sed -n 's/.*-> [0-9]* perms + \([0-9]*\) INTERNET default(s).*/\1/p' "$d/log")
     [ "$n" = "$sum" ] || why="$why log says '${n:-<no line>}' INTERNET default(s), grep -qxF oracle says $sum;"
   fi
-  case "$extra" in
-    "") ;;
-    revoke1:*)  [ "$(grep -cxF "revoke ${extra#revoke1:} $INET" "$d/calls")" = 1 ] || why="$why want exactly one revoke of ${extra#revoke1:};" ;;
-    nogrant)    ! grep -q '^grant ' "$d/calls" || why="$why want no grant at all, got: $(tr '\n' ';' < "$d/calls");" ;;
-    logpfx:*)   grep -qF -- "${extra#logpfx:}" "$d/log" || why="$why log '$(cat "$d/log")' lacks '${extra#logpfx:}';" ;;
-  esac
+  rest="$extras"
+  while [ -n "$rest" ]; do
+    extra=${rest%%;*}
+    if [ "$extra" = "$rest" ]; then rest=""; else rest=${rest#*;}; fi
+    case "$extra" in
+      revoke1:*)  [ "$(grep -cxF "revoke ${extra#revoke1:} $INET" "$d/calls")" = 1 ] || why="$why want exactly one revoke of ${extra#revoke1:};" ;;
+      norevoke)   ! grep -q '^revoke ' "$d/calls" || why="$why want no revoke at all, got: $(tr '\n' ';' < "$d/calls");" ;;
+      norevoke:*) [ "$(grep -cF "revoke ${extra#norevoke:} " "$d/calls")" = 0 ] \
+                    || why="$why want no revoke of ${extra#norevoke:}, got: $(tr '\n' ';' < "$d/calls");" ;;
+      nogrant)    ! grep -q '^grant ' "$d/calls" || why="$why want no grant at all, got: $(tr '\n' ';' < "$d/calls");" ;;
+      logpfx:*)   grep -qF -- "${extra#logpfx:}" "$d/log" || why="$why log '$(cat "$d/log")' lacks '${extra#logpfx:}';" ;;
+      legacy:*)   grep -qF -- "+ ${extra#legacy:} old Network-off line(s) not honoured (user $UIDV)" "$d/log" \
+                    || why="$why log '$(cat "$d/log")' does not count ${extra#legacy:} old Network-off line(s);" ;;
+      "")         ;;
+      *)          why="$why unknown check '$extra' (a typo would pass silently);" ;;
+    esac
+  done
   [ -s "$d/unexpected" ] && why="$why unmodelled: $(tr '\n' ';' < "$d/unexpected");"
   command rm -rf "$d"
-  if [ -z "$why" ]; then ok "$label [$sh]"; else no "$label [$sh] --$why"; fi
+  if [ -z "$why" ]; then ok "$label [$sh]"; else no "$label [$sh] --$why" "${label%% *}[$sh]"; fi
 }
 
 suite() {  # suite <roamd.sh> [quiet] -> 0 all ok, 1 a case failed, 2 the harness could not run
   local f="$1" quiet="${2:-}" fn p=0 x=0 sh rc NL
   ok() { p=$((p+1)); [ -n "$quiet" ] || printf '  ok    %s\n' "$1"; }
-  no() { x=$((x+1)); [ -n "$quiet" ] || printf '  FAIL  %s\n' "$1"; }
+  # no <message> <case>[<shell>]: SUITE_FAILS gets the pair alone, one per line, so mutate() matches a whole line.
+  no() { x=$((x+1)); SUITE_FAILS="$SUITE_FAILS$2$NL"; [ -n "$quiet" ] || printf '  FAIL  %s\n' "$1"; }
+  SUITE_FAILS=""
   fn=$(mktemp)
   prep_fn "$f" "$fn"; rc=$?
   [ "$rc" = 0 ] || { command rm -f "$fn"; return 2; }
@@ -154,8 +178,18 @@ suite() {  # suite <roamd.sh> [quiet] -> 0 all ok, 1 a case failed, 2 the harnes
       "com.foo $INET${NL}com.bar android.permission.CAMERA$NL" "com.foo=1" "" com.foo com.bar
     fixture "$fn" "$sh" "F4 ... the LAST line, no trailing newline -> no INTERNET grant (pinned quirk)" "" \
       "com.bar android.permission.CAMERA${NL}com.foo $INET" "" "" com.foo com.bar
-    fixture "$fn" "$sh" "F5 a deny line: no default, and the deny loop revokes once" "" \
-      "com.foo deny:$INET$NL" "" "revoke1:com.foo" com.foo
+    fixture "$fn" "$sh" "F5 a deny:user-set: line: no default, and the deny loop revokes once" "" \
+      "com.foo deny:user-set:$INET$NL" "" "revoke1:com.foo;legacy:0" com.foo
+    fixture "$fn" "$sh" "F5b a deny:user-fixed: line: no default, revoked once" "" \
+      "com.foo deny:user-fixed:$INET$NL" "" "revoke1:com.foo" com.foo
+    fixture "$fn" "$sh" "F5c a deny:user-set,user-fixed: line: no default, revoked once" "" \
+      "com.foo deny:user-set,user-fixed:$INET$NL" "" "revoke1:com.foo" com.foo
+    fixture "$fn" "$sh" "F5d pkgfilter, a package -3 does not list, deny:user-fixed:: no default" "com.foo" \
+      "com.foo deny:user-fixed:$INET$NL" "" "nogrant" "~com.foo"
+    fixture "$fn" "$sh" "F5f pkgfilter, a package -3 does not list, deny:user-set,user-fixed:: no default" "com.foo" \
+      "com.foo deny:user-set,user-fixed:$INET$NL" "" "nogrant" "~com.foo"
+    fixture "$fn" "$sh" "F5e pkgfilter, a package -3 does not list, deny:user-set:: no default" "com.foo" \
+      "com.foo deny:user-set:$INET$NL" "" "nogrant" "~com.foo"
     fixture "$fn" "$sh" "F6 other perms but no INTERNET line -> default granted" "" \
       "com.foo android.permission.CAMERA${NL}com.foo android.permission.RECORD_AUDIO$NL" "" "" com.foo
     fixture "$fn" "$sh" "F7 no lines at all for the package -> default granted" "" \
@@ -172,6 +206,10 @@ suite() {  # suite <roamd.sh> [quiet] -> 0 all ok, 1 a case failed, 2 the harnes
       "" "" "" com.foo
     fixture "$fn" "$sh" "F13 no nowhere-perms file, pkgfilter: the default for that package only" "com.foo" \
       NOFILE "" "" com.foo com.bar
+    fixture "$fn" "$sh" "F14 a bare legacy deny: no revoke, the default granted, counted 1" "" \
+      "com.foo deny:$INET${NL}com.bar deny:user-set:$INET$NL" "" "revoke1:com.bar;norevoke:com.foo;legacy:1" com.foo com.bar
+    fixture "$fn" "$sh" "F15 pkgfilter, a package -3 does not list, a bare legacy deny: the default granted, counted 1" "com.foo" \
+      "com.foo deny:$INET$NL" "" "norevoke;legacy:1" "~com.foo"
   done
   command rm -f "$fn"
   [ -n "$quiet" ] || printf '  -- %d ok, %d failed\n' "$p" "$x"
@@ -187,26 +225,89 @@ suite "$SUT"; rc=$?
 if [ "$MUTATE" = yes ]; then
   echo
   echo "mutations (each must CONVICT):"
-  mtmp=$(mktemp -d)
-  mutate() {  # <label> <sed program>
-    local label="$1" prog="$2" mf="$mtmp/r.sh" r
+  mtmp=$(mktemp -d); NL=$'\n'
+  # mutate <label> <sed program> <case>... -- a conviction needs EVERY named case to fail under EVERY shell in
+  # $SHELLS (a mutant one shell survives is not convicted: mksh, dash and bash read some constructs differently).
+  # A case is named by its label's first word (F5, F14, ...). SUITE_FAILS holds one "<case>[<shell>]" line per
+  # failed check, and each pair must match one WHOLE line: a pattern with a wildcard between case and shell could
+  # take F14 from one line and [sh] from F15's (RF-002). suite() runs in this shell, never a subshell.
+  mutate() {
+    local label="$1" prog="$2" mf="$mtmp/r.sh" r c sh miss="" hit=""
+    shift 2
     if ! sed "$prog" "$SUT" > "$mf"; then printf '  ERR   %-56s sed program failed\n' "$label"; MFAIL=1; return; fi
     if cmp -s "$SUT" "$mf"; then printf '  SKIP  %-56s mutation was a NO-OP\n' "$label"; MFAIL=1; return; fi
     suite "$mf" quiet >/dev/null 2>&1; r=$?
-    case "$r" in
-      0) printf '  XX    %-56s SURVIVED\n' "$label"; MFAIL=1 ;;
-      1) printf '  ok    %-56s convicted\n' "$label" ;;
-      *) printf '  ERR   %-56s harness error (rc=%s), not a conviction\n' "$label" "$r"; MFAIL=1 ;;
-    esac
+    case "$r" in 0|1) ;; *) printf '  ERR   %-56s harness error (rc=%s), not a conviction\n' "$label" "$r"; MFAIL=1; return ;; esac
+    for c in "$@"; do
+      for sh in $SHELLS; do
+        case "$NL$SUITE_FAILS" in
+          *"$NL$c[$sh]$NL"*) hit="$hit $c[$sh]" ;;
+          *) miss="$miss $c[$sh]" ;;
+        esac
+      done
+    done
+    MMISS="$miss"
+    if [ "$r" = 0 ] || [ -n "$miss" ]; then
+      printf '  XX    %-56s SURVIVED (not failed:%s)\n' "$label" "${miss:- any case}"; MFAIL=1
+    else
+      printf '  ok    %-56s convicted by%s\n' "$label" "$hit"
+    fi
   }
   mutate 'm1 the INTERNET match loses its leading ${NL}' \
-    's/\*"\${NL}\${dpkg} android.permission.INTERNET\${NL}"\*/*"${dpkg} android.permission.INTERNET${NL}"*/'
+    's/\*"\${NL}\${dpkg} android.permission.INTERNET\${NL}"\*/*"${dpkg} android.permission.INTERNET${NL}"*/' \
+    F2
   mutate 'm2 the INTERNET match loses its trailing ${NL}' \
-    's/\*"\${NL}\${dpkg} android.permission.INTERNET\${NL}"\*/*"${NL}${dpkg} android.permission.INTERNET"*/'
-  mutate 'm3 the deny case line is deleted' \
-    '/^    case "\$_pfx" in \*"\${NL}\${dpkg} deny:android.permission.INTERNET\${NL}"\*) continue;; esac$/d'
+    's/\*"\${NL}\${dpkg} android.permission.INTERNET\${NL}"\*/*"${NL}${dpkg} android.permission.INTERNET"*/' \
+    F10
+  mutate 'm3 the default loop forgets deny:user-set: and deny:user-fixed:' \
+    '/^      \*"\${NL}\${dpkg} deny:user-set:android.permission.INTERNET\${NL}"\*|.*) continue;;$/d' \
+    F5 F5b
+  # NWP-20270102-03: the legacy bare deny is not honoured, and every flagged form is.
+  mutate 'G1a the deny arm revokes a bare legacy deny again (and still counts it)' \
+    's/^\(          android.permission.INTERNET) _gleg=\$((_gleg + 1));\);$/\1 pm revoke --user "$uid" "$gpkg" android.permission.INTERNET <\/dev\/null >\/dev\/null 2>\&1;;/' \
+    F14 F15
+  mutate 'G1b the default loop skips a bare legacy deny again' \
+    's/^      \*"\${NL}\${dpkg} deny:user-set,user-fixed:android.permission.INTERNET\${NL}"\*) continue;;$/&\n      *"${NL}${dpkg} deny:android.permission.INTERNET${NL}"*) continue;;/' \
+    F14
+  mutate 'G1c the pkgfilter arm skips a bare legacy deny again' \
+    's/^      \*"\${NL}\${_gpf} deny:user-set,user-fixed:android.permission.INTERNET\${NL}"\*) continue;;$/&\n      *"${NL}${_gpf} deny:android.permission.INTERNET${NL}"*) continue;;/' \
+    F15
+  mutate 'G2a the deny arm drops deny:user-fixed:' \
+    's/^          user-set:android.permission.INTERNET|user-fixed:android.permission.INTERNET|/          user-set:android.permission.INTERNET|/' \
+    F5b
+  mutate 'G2b the default loop drops deny:user-set,user-fixed:' \
+    '/^      \*"\${NL}\${dpkg} deny:user-set,user-fixed:android.permission.INTERNET\${NL}"\*) continue;;$/d' \
+    F5c
+  mutate 'G2c the pkgfilter arm drops deny:user-set,user-fixed:' \
+    '/^      \*"\${NL}\${_gpf} deny:user-set,user-fixed:android.permission.INTERNET\${NL}"\*) continue;;$/d' \
+    F5f
+  mutate 'G2d the pkgfilter arm drops deny:user-set:' \
+    's/^      \*"\${NL}\${_gpf} deny:user-set:android.permission.INTERNET\${NL}"\*|/      /' \
+    F5e
+  mutate 'G3 the legacy count is stuck at 0' \
+    's/^          android.permission.INTERNET) _gleg=\$((_gleg + 1));;$/          android.permission.INTERNET) _gleg=0;;/' \
+    F14 F15
   mutate 'm4 the default loop ignores pkgfilter' \
-    '/^    \[ -n "\$pkgfilter" \] && \[ "\$dpkg" != "\$pkgfilter" \] && continue$/d'
+    '/^    \[ -n "\$pkgfilter" \] && \[ "\$dpkg" != "\$pkgfilter" \] && continue$/d' \
+    F8
+  # RF-004: F8's logpfx is one whole prefix, so a summary that loses the package filter must fail F8.
+  mutate 'm5 the GRANT summary drops its package filter' \
+    's/echo "\[roamd\] GRANT\${pkgfilter:+ (\$pkgfilter)} -> /echo "[roamd] GRANT -> /' \
+    F8
+  # P1 checks the runner itself (RF-002). The mutant counts the legacy line only for an unfiltered call under sh
+  # (FIXTURE_SH is the shell fixture() runs). F14[sh] passes and every other named pair fails, so mutate() must
+  # report the mutant SURVIVED with exactly F14[sh] not failed. A runner that matched across lines would call it
+  # convicted, because F15's [sh] line could supply the shell for F14.
+  pm_f="${MFAIL:-0}"; MMISS=""
+  mutate 'P1 runner self-check: legacy count only for unfiltered sh' \
+    's/^          android.permission.INTERNET) _gleg=\$((_gleg + 1));;$/          android.permission.INTERNET) [ "$FIXTURE_SH" = sh ] \&\& [ -z "$pkgfilter" ] \&\& _gleg=$((_gleg + 1));;/' \
+    F14 F15 > "$mtmp/p1.out"
+  MFAIL="$pm_f"
+  if [ "$MMISS" = " F14[sh]" ]; then
+    echo "  ok    P1 runner self-check: the runner reports only F14[sh] as not failed"
+  else
+    echo "  XX    P1 runner self-check: want only F14[sh] not failed, got '${MMISS:-<none>}': $(cat "$mtmp/p1.out")"; MFAIL=1
+  fi
   echo
   [ "${MFAIL:-0}" = 0 ] && echo "ALL MUTATIONS BEHAVED" || { echo "PROBLEM: a mutation did not behave"; FAILED=1; }
   command rm -rf "$mtmp"

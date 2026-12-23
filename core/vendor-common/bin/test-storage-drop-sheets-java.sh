@@ -11,7 +11,9 @@
 #   S2 the two stop methods call SheetDialog.confirm on their model with applyStorageDrop(pkg, repaint) in action slot 1
 #      and null in slot 0;
 #   S3 showOverPlanDialog still returns on isFinishing() || isDestroyed() before the sheet, keeps its try/catch, and
-#      calls showStorageBreakdown() from slot 0.
+#      calls showStorageBreakdown() from slot 0;
+#   S4 SheetDialog.toneIcon takes the Confirm and draws the warning "!" on p.warn for a routine notice (overPlan is
+#      one, NWP-20270101-20), and both of its callers pass the Confirm.
 #
 # ⚠ IT FAILS WHEN THERE IS NO JAVAC, IT NEVER SKIPS. javac comes from PATH, else from the build host's JDK below;
 # the version is printed first so the log proves which compiler ran.
@@ -32,6 +34,7 @@ SRC="$root/core/chooser/src/com/nowhere/chooser"
 POPUP="$SRC/PopupSheet.java"
 SHEETS="$SRC/StorageDropSheets.java"
 PA="$SRC/ProfileActivity.java"
+SD="$SRC/SheetDialog.java"
 CASES="$root/core/chooser/tests/storage-drop-sheets/StorageDropSheetsCases.java"
 RULES="$root/core/chooser/test-popup-rules.sh"
 HOST_JDK=/mnt/build/lineage/prebuilts/jdk/jdk21/linux-x86/bin
@@ -46,7 +49,7 @@ else
   exit 2
 fi
 "$JAVAC" -version || { echo "FAIL: $JAVAC does not run" >&2; exit 2; }
-for f in "$CASES" "$PA" "$POPUP"; do
+for f in "$CASES" "$PA" "$POPUP" "$SD"; do
   [ -f "$f" ] || { echo "FAIL: missing $f" >&2; exit 2; }
 done
 
@@ -113,36 +116,59 @@ pins() {
   [ "$bad" -eq 0 ]
 }
 
-# check_all <StorageDropSheets.java> <ProfileActivity.java> -> 0 when the cases and every pin pass, 1 when one fails,
-# 3 when the classes did not compile.
+# icon <SheetDialog.java> -> 0 when the S4 pin holds, 1 (with each reason) when not. The glyph and colour lines are
+# today's, so a routine notice reaches "!" and p.warn only through the tone the notice flag selects.
+icon() {
+  local sdf b n
+  sdf=$(mktemp -p "$W") || return 1
+  code "$1" > "$sdf"
+  b=$(meth "$sdf" toneIcon)
+  [ -n "$b" ] || { echo "  FAIL  S4 toneIcon( not found" >&2; return 1; }
+  has "$b" "View toneIcon(Context ctx, GatePalette p, PopupSheet.Confirm m) {" \
+    || { echo "  FAIL  S4 toneIcon does not take the Confirm" >&2; return 1; }
+  has "$b" "PopupSheet.Tone tone = m.tone == PopupSheet.Tone.ROUTINE && m.notice ? PopupSheet.Tone.WARNING : m.tone;" \
+    || { echo "  FAIL  S4 toneIcon does not draw a routine notice in the warning tone" >&2; return 1; }
+  has "$b" 'String glyph = tone == PopupSheet.Tone.WARNING ? "!" :' \
+    || { echo "  FAIL  S4 toneIcon does not draw \"!\" for the warning tone" >&2; return 1; }
+  has "$b" "int colour = tone == PopupSheet.Tone.WARNING ? p.warn" \
+    || { echo "  FAIL  S4 toneIcon does not colour the warning tone p.warn" >&2; return 1; }
+  n=$(grep -c "toneIcon(ctx, p, m)" "$sdf")
+  [ "$n" -eq 2 ] || { echo "  FAIL  S4 $n of toneIcon's two callers pass the Confirm" >&2; return 1; }
+  return 0
+}
+
+# check_all <StorageDropSheets.java> <ProfileActivity.java> <SheetDialog.java> -> 0 when the cases and every pin pass,
+# 1 when one fails, 3 when the classes did not compile.
 check_all() {
   local rc
   suite "$1"; rc=$?
   [ "$rc" -eq 3 ] && return 3
   pins "$2" || rc=1
+  icon "$3" || rc=1
   return "$rc"
 }
 
 echo "== StorageDropSheets, ProfileActivity's Storage confirmations"
-check_all "$SHEETS" "$PA"; rc=$?
+check_all "$SHEETS" "$PA" "$SD"; rc=$?
 [ "$rc" -eq 0 ] || { echo "FAILED"; exit 1; }
-echo "ok: cases + pins S1-S3"
+echo "ok: cases + pins S1-S4"
 [ "$MUTATE" = yes ] || exit 0
 
 command -v perl >/dev/null 2>&1 || { echo "FAIL: --mutate needs perl, and there is none -- refusing to report" >&2; exit 1; }
 echo "== mutations (each must be CONVICTED by its own assertion -- a mutant that does not compile or does not apply proves nothing)"
-# mut <label> <sheets|pa> <the assertion that must convict it> <perl-expr> [rules] -> 0 convicted. With "rules", the
+# mut <label> <sheets|pa|sd> <the assertion that must convict it> <perl-expr> [rules] -> 0 convicted. With "rules", the
 # ProfileActivity mutant must also make test-popup-rules.sh report it as NEW.
 mut() {
   local d c rc orig out sd rout rrc
   d=$(mktemp -d -p "$W") || return 1
-  case "$2" in sheets) orig="$SHEETS" ;; *) orig="$PA" ;; esac
+  case "$2" in sheets) orig="$SHEETS" ;; sd) orig="$SD" ;; *) orig="$PA" ;; esac
   c="$d/$(basename "$orig")"
   cp "$orig" "$c"
   if ! perl -0pi -e "$4" "$c"; then echo "  ERROR     $1 -- perl failed on the mutation"; rm -rf "$d"; return 1; fi
   if cmp -s "$orig" "$c"; then echo "  INERT     $1 -- the mutation changed nothing"; rm -rf "$d"; return 1; fi
   case "$2" in
-    sheets) out=$(check_all "$c" "$PA" 2>&1); rc=$? ;;
+    sheets) out=$(check_all "$c" "$PA" "$SD" 2>&1); rc=$? ;;
+    sd) out=$(icon "$c" 2>&1); rc=$? ;;
     *) out=$(pins "$c" 2>&1); rc=$? ;;
   esac
   case "$rc" in
@@ -180,4 +206,6 @@ mut "M4 a message line dropped"                     sheets "stopKeeping lines"  
 mut "M5 the label left out of a title"              sheets "stopCarrying title"       's/STOP_CARRYING_TITLE \+ label \+ QUESTION/STOP_CARRYING_TITLE + QUESTION/' || fails=$((fails+1))
 mut "M6 the isFinishing guard removed"              pa     "S3 showOverPlanDialog"    's/(void showOverPlanDialog\(.*?)if \(isFinishing\(\) \|\| isDestroyed\(\)\) return;\n/$1/s' || fails=$((fails+1))
 mut "M7 a .setNegativeButton(\"Cancel\" builder put back" pa "S1 confirmStopKeeping"  's/(void confirmStopKeeping\(final String pkg, final Runnable repaint\) \{\n)/${1}        new android.app.AlertDialog.Builder(this).setNegativeButton("Cancel", null).show();\n/' rules || fails=$((fails+1))
-[ "$fails" -eq 0 ] && echo "== all 7 mutations convicted" || { echo "== $fails mutation(s) not convicted"; exit 1; }
+mut "M8 toneIcon ignores the notice flag"          sd     "S4 toneIcon does not draw a routine notice" 's/m\.tone == PopupSheet\.Tone\.ROUTINE && m\.notice \? PopupSheet\.Tone\.WARNING : m\.tone;/m.tone;/' || fails=$((fails+1))
+mut "M9 overPlan without asNotice"                  sheets "overPlan notice"          's/(new PopupSheet\.Button\(PopupSheet\.NOT_NOW, PopupSheet\.Style\.OUTLINED\)\)\))\.asNotice\(\);/$1;/' || fails=$((fails+1))
+[ "$fails" -eq 0 ] && echo "== all 9 mutations convicted" || { echo "== $fails mutation(s) not convicted"; exit 1; }

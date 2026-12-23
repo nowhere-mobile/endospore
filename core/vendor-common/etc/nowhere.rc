@@ -35,10 +35,13 @@ service nowhere_provision /system/bin/nowhere_provision.sh
 # the confined nowhere domain can't). On-demand: the caller writes /data/nowhere/state/roam.req then
 # `setprop ctl.start nowhere_roamd`; the worker writes roam.res. The chooser (device owner) owns the
 # user lifecycle (create/start/switch/stop/remove via DPM/AM); this is only the privileged data half.
+# NWP-20270101-07: readproc, because Android mounts /proc hidepid=invisible,gid=readproc. Outside that group roamd
+# sees no other uid's /proc/<pid>, and pkg_live_pids (bootwake, silence-alarm, odrestore, the checkin note) reads
+# app processes' status there. Only this RW lane runs those ops; on Diaspore (su:s0) the group is harmless.
 service nowhere_roamd /system/bin/nowhere_roamd.sh
     class late_start
     user root
-    group root inet
+    group root inet readproc
     oneshot
     disabled
     seclabel u:r:su:s0

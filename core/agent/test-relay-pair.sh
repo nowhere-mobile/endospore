@@ -7,9 +7,14 @@
 # NWP-20261227-11: the profile's one ring address (RELAY-PUSH, first-wins with a compare-and-swap on a re-mint), the
 # SIM's own phone never writing it (OK OWN; RELAY-PAIR pairs with the kept Ep and never writes it), and a per-phone
 # "Don't ring here" (RELAY-HERE, RELAY-HERE-SET) (the TestRelayVault_ tests, V1..V9; M25, M26 re-aimed, M28..M34).
-# --mutate re-runs it against a COPY of core/agent under a temp root, relay_pair.go, bindings.go and main.go broken in
-# turn; the checked-out tree is never touched. Each mutant must be CONVICTED by a `--- FAIL` that names its assertion;
-# one that fails to apply, or fails to compile, counts as a failure. The control mutant (a comment) must SURVIVE.
+# --mutate re-runs it with one of relay_pair.go, bindings.go or main.go broken in turn: each mutant is a mutated copy of
+# that one file, put in place by `go test -overlay`; the checked-out tree is never touched. Each mutant must be CONVICTED
+# by a `--- FAIL` that names its assertion; one that fails to apply, or fails to compile, counts as a failure. The
+# control mutant (a comment) must SURVIVE.
+# NWP-20270104-12: MUTJOBS=<n> (default 1, the serial run) judges n mutants at once through ci/mutjobs.sh. Each judge
+# has its own files under $W (its mutated copy, its overlay, its TMPDIR and GOTMPDIR in one `mktemp -d -p "$W"` dir)
+# and nothing else, so the judges share nothing. Every mutant edits one file, so an overlay replaces the old shared
+# package copy, which was restored before each mutant and so could not be judged in parallel.
 set -uo pipefail
 cd "$(dirname "$0")"
 . ./suite-report.sh
@@ -23,14 +28,41 @@ out=$("${RUN[@]}" 2>&1); rc=$?
 report_plain_run "$rc" "$out" || exit 1
 [ "${1:-}" = --mutate ] || exit 0
 
-cp -a . "$W/agent"
 fails=0
-# mut <label> <file in the copy> <python-regex pattern> <replacement> <the assertion text that must convict it>
-# An empty assertion text marks the control: it must compile and pass.
+. ../../ci/mutjobs.sh || exit 2
+mj_init "$W/judge" || exit 2
+# judge <label> <mutant dir> <the assertion text>: run the tests with the mutant's overlay, print its verdict;
+# 0 for a conviction on the assertion text, or for a control whose go test exited 0. A go test that exits non-zero with
+# no `--- FAIL` (a bad overlay, a killed run) is BROKEN. A job of mj_run. Its TMPDIR and GOTMPDIR are its own, in
+# <mutant dir>, which it removes.
+judge() {
+  local res grc rc=1
+  if mkdir -p "$2/tmp"; then
+    res=$(TMPDIR="$2/tmp" GOTMPDIR="$2/tmp" "${RUN[@]}" -overlay "$2/ov.json" 2>&1); grc=$?
+    if [[ "$res" == *'build failed'* || "$res" == *'[setup failed]'* ]]; then
+      echo "  BROKEN    $1 -- did not compile"
+    elif [ "$grc" -ne 0 ] && [[ "$res" != *'--- FAIL'* ]]; then
+      echo "  BROKEN    $1 -- go test exited $grc with no --- FAIL"
+    elif [ -z "$3" ]; then
+      if [ "$grc" -eq 0 ]; then echo "  survived  $1 (control)"; rc=0
+      else echo "  CONVICTED $1 -- the control must survive"; fi
+    elif [[ "$res" == *'--- FAIL'* && "$res" == *"$3"* ]]; then echo "  convicted $1 -- $3"; rc=0
+    elif [[ "$res" == *'--- FAIL'* ]]; then echo "  WRONG     $1 -- failed, but not on: $3"
+    else echo "  SURVIVED  $1"; fi
+  else
+    echo "  BROKEN    $1 -- no temp dir"
+  fi
+  rm -rf "$2"
+  return "$rc"
+}
+# mut <label> <file> <python-regex pattern> <replacement> <the assertion text that must convict it>
+# Each mutant edits its own copy of <file> in a `mktemp -d -p "$W"` dir; `go test -overlay` puts that copy in place of
+# <file>, so the tree is never edited. An empty assertion text marks the control: it must compile and pass.
 mut() {
-  local res f
-  for f in relay_pair.go bindings.go main.go; do cp -f "$f" "$W/agent/$f"; done
-  python3 - "$W/agent/$2" "$3" "$4" <<'PY' || { echo "  INERT     $1 -- the mutation did not apply"; fails=$((fails+1)); return; }
+  local d
+  d=$(mktemp -d -p "$W" mut.XXXX) || { mj_now "  BROKEN    $1 -- no temp dir" 1; return; }
+  cp -f "$2" "$d/$2" || { mj_now "  BROKEN    $1 -- the copy failed" 1; rm -rf "$d"; return; }
+  python3 - "$d/$2" "$3" "$4" <<'PY' || { mj_now "  INERT     $1 -- the mutation did not apply" 1; rm -rf "$d"; return; }
 import re,sys
 p,pat,rep=sys.argv[1:4]
 s=open(p).read()
@@ -38,15 +70,8 @@ n,c=re.subn(pat,rep,s,count=1,flags=re.S)
 if c!=1 or n==s: sys.exit(1)
 open(p,'w').write(n)
 PY
-  res=$(cd "$W/agent" && "${RUN[@]}" 2>&1)
-  if [[ "$res" == *'build failed'* || "$res" == *'[setup failed]'* ]]; then
-    echo "  BROKEN    $1 -- did not compile"; fails=$((fails+1))
-  elif [ -z "$5" ]; then
-    if [[ "$res" == *'--- FAIL'* ]]; then echo "  CONVICTED $1 -- the control must survive"; fails=$((fails+1))
-    else echo "  survived  $1 (control)"; fi
-  elif [[ "$res" == *'--- FAIL'* && "$res" == *"$5"* ]]; then echo "  convicted $1 -- $5"
-  elif [[ "$res" == *'--- FAIL'* ]]; then echo "  WRONG     $1 -- failed, but not on: $5"; fails=$((fails+1))
-  else echo "  SURVIVED  $1"; fails=$((fails+1)); fi
+  printf '{"Replace":{"%s":"%s"}}\n' "$PWD/$2" "$d/$2" > "$d/ov.json" || { mj_now "  BROKEN    $1 -- no overlay" 1; rm -rf "$d"; return; }
+  mj_run "$1" judge "$1" "$d" "$5"
 }
 mut "M1 the read-back compare skipped" relay_pair.go 'if serializeRelayPair\(p\) != line \{' 'if false {' \
   'P3 a non-canonical field: read as 1 trusted'
@@ -120,4 +145,5 @@ mut "M33 RELAY-HERE not gated by the flag (NWP-20261227-11)" relay_pair.go '(fun
 mut "M34 the kept registration logged (NWP-20261227-11)" relay_pair.go 'relayReply\(conn, verb, class, "OK "' 'relayReply(conn, verb, class+" "+kept, "OK "' \
   'V9: a log line holds'
 mut "C1 control: a comment changed" relay_pair.go '// newRelayDeviceKey mints' '// newRelayDeviceKey makes' ''
+mj_drain; fails=$((fails + MJ_FAILS))
 [ "$fails" -eq 0 ] && echo "== all mutations convicted, the control survived" || { echo "== $fails mutation(s) not as required"; exit 1; }

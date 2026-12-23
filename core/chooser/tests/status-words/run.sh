@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # run.sh <core/chooser dir> [<repo root>] -- NWP-20261122-19: lift ChooserActivity.otaApplyPhase and otaFailReason and
-# ProfileActivity.coldLockWhy (pure, java.lang only) into a plain class and run StatusWordsCases against them. Then pin
-# the tokens they read to the code that writes them: the update_engine phases in nowhere_otad.sh, its download phase,
-# the FAILED codes of core/agent/main.go otaResState, and the line coldLockStatusLine formats. Each pin has a control
-# that must match first, so a pin that finds nothing fails instead of passing.
+# ProfileActivity.coldLockWhy and coldLockWhyAfter (pure, java.lang only) into a plain class and run StatusWordsCases
+# against them. Then pin the tokens they read to the code that writes them: the update_engine phases in
+# nowhere_otad.sh, its download phase, the FAILED codes of core/agent/main.go otaResState, the line coldLockStatusLine
+# formats, and the lock screen's COLD-LOCK-STATUS loop that renders coldLockWhyAfter (NWP-20270101-17). Each pin has
+# a control that must match first, so a pin that finds nothing fails instead of passing.
 # JAVAC and JAVA name the tools (default: javac, java on PATH); core/vendor-common/bin/test-status-words-java.sh
 # resolves them and is what CI runs. The repo root defaults to <core/chooser dir>/../.. .
 # Exit status: 0 every case and pin passed; 1 a case or a pin failed; 2 cannot run (a tool, a file or a member
@@ -42,8 +43,9 @@ body_go() {
 ap=$(lift otaApplyPhase "$CA")
 fr=$(lift otaFailReason "$CA")
 cw=$(lift coldLockWhy "$PA")
-printf '%s\n' "final class Lifted {" "$ap" "$fr" "$cw" "}" > "$D/Lifted.java"
-for m in otaApplyPhase otaFailReason coldLockWhy; do
+ca=$(lift coldLockWhyAfter "$PA")
+printf '%s\n' "final class Lifted {" "$ap" "$fr" "$cw" "$ca" "}" > "$D/Lifted.java"
+for m in otaApplyPhase otaFailReason coldLockWhy coldLockWhyAfter; do
   n=$(grep -cE "^[ \t]*static [^=;]* $m[(]" "$D/Lifted.java" || true)
   [ "$n" = 1 ] || { echo "run.sh: helper $m found $n time(s), want 1" >&2; exit 2; }
 done
@@ -167,6 +169,33 @@ k5() {
   fi
 }
 k5
+
+# K6 (NWP-20270101-17): the lock screen's COLD-LOCK-STATUS loop renders coldLockWhyAfter, not coldLockWhy, and sets
+# its flag from a non-empty line, so a LOCKING reply after a shown wait keeps the sentence. Read with comments
+# stripped: the loop is the while whose first statement sends COLD-LOCK-STATUS, with the two lines before it, to
+# the thread's "}).start();".
+k6() {
+  local loop
+  loop=$(perl -0ne 's{/\*.*?\*/}{}gs; s{^[ \t]*//[^\n]*\n}{}gm; s{[ \t]+//[ \t][^\n]*}{}g;
+    my @m = /((?:[^\n]*\n){2}[ \t]*while \(!isFinishing\(\) && !isDestroyed\(\)\) \{\n[^\n]*"COLD-LOCK-STATUS\\n".*?\n[ \t]*\}\)\.start\(\);)/gs;
+    print $m[0] if @m == 1' "$PA")
+  if ! has "$loop" 'sendDaemon("COLD-LOCK-STATUS\n")'; then
+    fail "K6 control" "no single COLD-LOCK-STATUS loop (a while sending sendDaemon(\"COLD-LOCK-STATUS\\n\") first) in ProfileActivity.java"
+    return
+  fi
+  pass "K6 control: the COLD-LOCK-STATUS loop found"
+  if has "$loop" 'boolean shown = false;' && has "$loop" 'coldLockWhyAfter(sendDaemon("COLD-LOCK-STATUS\n").trim(), shown)'; then
+    pass "K6 the loop renders coldLockWhyAfter(reply, shown), shown starting false"
+  else
+    fail "K6 loop call" "the COLD-LOCK-STATUS loop no longer renders coldLockWhyAfter(..., shown) from boolean shown = false"
+  fi
+  if has "$loop" 'if (!s.isEmpty()) shown = true;'; then
+    pass "K6 the loop sets shown once a non-empty line is rendered"
+  else
+    fail "K6 loop flag" "the COLD-LOCK-STATUS loop no longer sets shown from a non-empty line (if (!s.isEmpty()) shown = true;)"
+  fi
+}
+k6
 
 if [ "$jrc" -eq 0 ] && [ "$fails" -eq 0 ]; then
   echo "== all cases and pins passed"

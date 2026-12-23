@@ -74,6 +74,21 @@ public class RelayCallsCases {
         return got + " " + calls[0] + " calls " + slept[0] + " sleeps of " + slept[1];
     }
 
+    /** NWP-20270101-13: one CallsWait.untilFree run. replies[i] answers ask i (the last repeats until ask stopAt, then
+     *  "STOP", so a mutant that ignores a limit ends and is read as wrong, never hangs); wanted turns false once
+     *  wantedUntil asks were made (0: always wanted). Gives "<reply> <n> calls <k> sleeps of <ms> <f> first". */
+    static String waitRun(String[] replies, int wantedUntil, int maxBusy, int maxEmpty) {
+        final int stopAt = 5000;
+        final int[] calls = { 0 }, firsts = { 0 };
+        final long[] slept = { 0, 0 };
+        String got = CallsWait.untilFree(() -> {
+            int i = calls[0]++;
+            return i >= stopAt ? "STOP" : replies[Math.min(i, replies.length - 1)];
+        }, () -> wantedUntil == 0 || calls[0] < wantedUntil, () -> firsts[0]++,
+                ms -> { slept[0]++; slept[1] += ms; }, 7, maxBusy, maxEmpty);
+        return got + " " + calls[0] + " calls " + slept[0] + " sleeps of " + slept[1] + " " + firsts[0] + " first";
+    }
+
     public static void main(String[] a) {
         // R1: an OK reply with two SIMs -> two rows, their states and labels.
         List<RelayCalls.Row> rows = RelayCalls.parse(Arrays.asList("OK",
@@ -523,6 +538,57 @@ public class RelayCallsCases {
                 String.valueOf(RelayCalls.toggled("OK OWN")));
         check("H5-ok-done", RelayCalls.toggled("OK") == RelayCalls.Toggle.DONE
                 && RelayCalls.toggled("OK UNCHANGED") == RelayCalls.Toggle.DONE, "OK or OK UNCHANGED is not DONE");
+
+        // W (NWP-20270101-13): CallsWait.untilFree -- Profile > Calls waits out a held session lock.
+        String w;
+        check("W0-limits", CallsWait.GAP_MS == 2000 && CallsWait.MAX_BUSY == 900 && CallsWait.MAX_EMPTY == 4,
+                CallsWait.GAP_MS + " " + CallsWait.MAX_BUSY + " " + CallsWait.MAX_EMPTY);
+        w = waitRun(new String[]{ "BUSY", "BUSY", "OK" }, 0, CallsWait.MAX_BUSY, CallsWait.MAX_EMPTY);
+        check("W1-busy-busy-ok", w.equals("OK 3 calls 2 sleeps of 14 1 first"), w);
+        w = waitRun(new String[]{ "BUSY" }, 0, CallsWait.MAX_BUSY, CallsWait.MAX_EMPTY);
+        check("W2-busy-spent", w.equals("BUSY 900 calls 899 sleeps of 6293 1 first"), w);
+        w = waitRun(new String[]{ "" }, 0, CallsWait.MAX_BUSY, CallsWait.MAX_EMPTY);
+        check("W3-empty-spent", w.equals(" 4 calls 3 sleeps of 21 0 first"), w);
+        w = waitRun(new String[]{ null }, 0, CallsWait.MAX_BUSY, CallsWait.MAX_EMPTY);
+        check("W3-null-spent", w.equals(" 4 calls 3 sleeps of 21 0 first"), w);
+        w = waitRun(new String[]{ "", "BUSY", "", "BUSY", "", "" }, 0, CallsWait.MAX_BUSY, CallsWait.MAX_EMPTY);
+        check("W3-mixed", w.equals(" 6 calls 5 sleeps of 35 1 first"), w);
+        w = waitRun(new String[]{ "", "", "OK" }, 0, CallsWait.MAX_BUSY, CallsWait.MAX_EMPTY);
+        check("W3-empty-then-ok", w.equals("OK 3 calls 2 sleeps of 14 0 first"), w);
+        w = waitRun(new String[]{ "BUSY", "BUSY", "BUSY", "OK" }, 2, CallsWait.MAX_BUSY, CallsWait.MAX_EMPTY);
+        check("W4-not-wanted", w.equals("null 2 calls 2 sleeps of 14 1 first"), w);
+        w = waitRun(new String[]{ "OK" }, 0, CallsWait.MAX_BUSY, CallsWait.MAX_EMPTY);
+        check("W5-ok-first", w.equals("OK 1 calls 0 sleeps of 0 0 first"), w);
+        w = waitRun(new String[]{ "OK" }, 1, CallsWait.MAX_BUSY, CallsWait.MAX_EMPTY);
+        check("W5-first-ask-unconditional", w.equals("OK 1 calls 0 sleeps of 0 0 first"), w);
+        w = waitRun(new String[]{ "ERR-NOTOWNER", "OK" }, 0, CallsWait.MAX_BUSY, CallsWait.MAX_EMPTY);
+        check("W5-refusal-first", w.equals("ERR-NOTOWNER 1 calls 0 sleeps of 0 0 first"), w);
+        w = waitRun(new String[]{ "busy", "OK" }, 0, CallsWait.MAX_BUSY, CallsWait.MAX_EMPTY);
+        check("W5-busy-lower", w.equals("busy 1 calls 0 sleeps of 0 0 first"), w);
+        w = waitRun(new String[]{ "BUSY" }, 0, 1, CallsWait.MAX_EMPTY);
+        check("W7-busy-last-ask", w.equals("BUSY 1 calls 0 sleeps of 0 1 first"), w);
+        CallsWait.hold();
+        CallsWait.hold();
+        CallsWait.release();
+        check("W6-hold-hold-release", CallsWait.held() == 1, String.valueOf(CallsWait.held()));
+        CallsWait.release();
+        try {
+            CallsWait.hold();
+            try {
+                CallsWait.untilFree(() -> { throw new IllegalStateException("socket"); }, () -> true, () -> { },
+                        ms -> { }, 0, 3, 3);
+            } finally {
+                CallsWait.release();
+            }
+        } catch (IllegalStateException e) {
+            // the call threw: the finally released the hold
+        }
+        check("W6-release-after-throw", CallsWait.held() == 0, String.valueOf(CallsWait.held()));
+        final int[] cancelAsks = { 0 };
+        final boolean[] cancelled = { false };
+        String cw = CallsWait.untilFree(() -> { cancelAsks[0]++; return "BUSY"; }, () -> !cancelled[0], () -> { },
+                ms -> cancelled[0] = true, 0, 10, 4);
+        check("W4-cancelled-during-sleep", cw == null && cancelAsks[0] == 1, cw + " after " + cancelAsks[0] + " ask(s)");
 
         System.out.println(fails == 0 ? "all cases passed" : fails + " case(s) failed");
         System.exit(fails == 0 ? 0 : 1);

@@ -46,6 +46,15 @@
 # and the simulated vault restore waits until it has, so S3's byte-for-byte check also proves the failure arm removed
 # the hold. acct_restore stays a no-op stub: what it does with the hold is test-acct-place.sh's.
 #
+# NWP-20270104-08 (C1-C3; P5, R1-R7): ks_signin_reset started one rm per dropped entry and keystore_restore counted its
+# bundles with ls | wc, so the sign-in tail's Keystore part started more processes the more it dropped (docs/backlog.md,
+# "A sign-in starts a process for nearly every step, ..."). C1 calls both directly with rm, ls, wc, grep and mv counted:
+# the rm count is the same for 1 and 8 entries of each kind, at most 5, and no ls or wc runs. C2 pins the outcome for
+# awkward names, a *.keys dir, a parked user and symbolic links: origin/main's outcome for every entry that is not a
+# link, and for a link the moderator's rule (RF-006): it is decided against the tree as it was before both batch rm
+# calls. C3 pins that an entry rm left in place is not counted, and that a link to it still goes. R1-R7 are the cut's
+# mutants.
+#
 #   bash test-signin-keystore-staging.sh              # the cases
 #   bash test-signin-keystore-staging.sh --mutate     # ... plus mutants of roamd that must each CONVICT under every shell
 #
@@ -72,9 +81,43 @@ nleft() { printf '%s\n' "$1" | sed -E 's/(^|[[:space:]])#.*$//' | sed 's#\$ROOT/
 PLANTED_MAP='1110001 com.ex.a
 1110002 com.ex.b
 1010003 com.ex.c'
+# C2's outcome. Every entry that is not a link ends as it did on origin/main (e60f49987, before NWP-20270104-08): the
+# *.keys dir survives (rm -f refuses a directory, so it is not counted), the dangling import link and the link to itself
+# are never eligible ([ -e ] is false), each name holding a space or a * went as one entry, the outside link went and
+# its target stayed, the flat link into the departed dir 12 went, and the link to the *.keys dir went while the dir
+# stayed. Three links follow the moderator's rule (RF-006) and go, counted: the import link into 12, the import link
+# to the flat bundle com.ex*.keys and the second of the two chained import links 1210001/1210002. origin/main left those
+# three dangling and uncounted, and logged 5 import(s) where this logs 8.
+C2_TREE='d data
+d data/misc
+d data/misc/keystore
+d data/misc/keystore/nowhere-export
+d data/misc/keystore/nowhere-import
+d data/nowhere
+d data/nowhere/keystore-in
+d data/nowhere/keystore-in/10
+d data/nowhere/keystore-in/11
+d data/nowhere/keystore-in/com.exdir.keys
+d data/system
+d data/system/users
+d data/user
+d data/user/11
+f data/misc/keystore/nowhere-import/1010004.keys
+f data/misc/keystore/target
+f data/nowhere/keystore-in/10/com.ex.p.keys
+f data/nowhere/keystore-in/11/com.ex sp.keys
+f data/nowhere/keystore-in/11/com.ex.r.keys
+f data/nowhere/keystore-in/com.exdir.keys/inner
+f data/nowhere/keystore-map
+f data/system/users/10.xml
+f sim/target
+l data/misc/keystore/nowhere-import/1210007.keys -> ROOT/sim/missing
+l data/misc/keystore/nowhere-import/1210019.keys -> 1210019.keys'
+C2_RESET='[roamd] IN keystore staging reset for user 11: 1 bundle(s) left by an earlier session, 3 flat bundle(s) of an older build, 1 departed session dir(s), 1 parked session dir(s) kept, 8 import(s), 1 parked import(s) kept, 2 unsealed dump(s), 2 map row(s) of an earlier user 11 (NWP-20261108-01, NWP-20261112-01)'
+C2_RESTORED='[roamd] IN "zqprofile" #keys restored (2 bundle(s)) D'
 
 suite() {  # suite <roamd.sh> [quiet] [shells] -> 0 all ok, 1 a check failed, 2 the harness could not run
-  local f="$1" quiet="${2:-}" shells="${3:-$SHELLS}" p=0 x=0 QN IN RI KR KSD KID UDR KRS KFS IEL ACF n sh R HARN="" fa fn u I kf
+  local f="$1" quiet="${2:-}" shells="${3:-$SHELLS}" p=0 x=0 QN IN RI KR KSD KID UDR KRS KFS IEL ACF n sh R HARN="" fa fn u I kf sp c1n
   say() { [ -n "$quiet" ] || printf '%s\n' "$1"; }
   chk() {
     local l="$1"; shift
@@ -229,6 +272,78 @@ EOF
       *) printf '%s\n' "$PLANTED_MAP" > "$R/data/nowhere/keystore-map" ;;
     esac
   }
+  # NWP-20270104-08 (C1-C3): every tool the reset and the promotion may start, counted into sim/tools, then run
+  C1WRAP='date() { echo D; }
+rm() { echo rm >> "$ROOT/sim/tools"; _c1f=$1; for _c1a in "$@"; do [ "$_c1a" = "$_c1f" ] || printf "%s %s\n" "$_c1f" "${_c1a#"$ROOT"/}" >> "$ROOT/sim/rmargs"; done; command rm "$@"; }
+ls() { echo ls >> "$ROOT/sim/tools"; command ls "$@"; }
+wc() { echo wc >> "$ROOT/sim/tools"; command wc "$@"; }
+grep() { echo grep >> "$ROOT/sim/tools"; command grep "$@"; }
+mv() { echo mv >> "$ROOT/sim/tools"; command mv "$@"; }'
+  # an rm that leaves one named entry of each list in place and answers 1, as a failed removal does; it removes the rest
+  C3RM='rm() {
+  _c3n=$#; _c3k=0
+  for _c3a in "$@"; do
+    case "$_c3a" in */keystore-in/com.ex.f2.keys|*/keystore-in/22|*/nowhere-import/1210002.keys|*/nowhere-export/1110002.keys) _c3k=1 ;; *) set -- "$@" "$_c3a" ;; esac
+  done
+  shift "$_c3n"; command rm "$@"; [ "$_c3k" = 0 ]
+}'
+  ntool() { command grep -cx -- "$2" "$1/sim/tools" 2>/dev/null || true; }
+  # c1plant <N>: this uid's leftover, a parked user 10 (dir and import), the map, and N flat bundles, departed session dirs
+  # (21..2N), imports of departed user 12, export dumps and bundles staged in keystore-in/11.pre
+  c1plant() {
+    local k=1 KI I E
+    R=$(mktemp -d -p "$W"); KI="$R/data/nowhere/keystore-in"; I="$R/data/misc/keystore/nowhere-import"; E="$R/data/misc/keystore/nowhere-export"
+    mkdir -p "$R/sim" "$R/state" "$KI/11" "$KI/10" "$KI/11.pre" "$I" "$E" "$R/data/user/11" "$R/data/system/users"
+    echo a > "$KI/11/com.ex.a.keys"; echo p > "$KI/10/com.ex.p.keys"; : > "$R/data/system/users/10.xml"; echo k10 > "$I/1010004.keys"
+    printf '%s\n' "$PLANTED_MAP" > "$R/data/nowhere/keystore-map"
+    while [ "$k" -le "$1" ]; do
+      echo f > "$KI/com.ex.f$k.keys"; mkdir "$KI/2$k"; echo g > "$KI/2$k/com.ex.g.keys"
+      echo b > "$I/121000$k.keys"; echo c > "$E/111000$k.keys"; echo r > "$KI/11.pre/com.ex.r$k.keys"
+      k=$((k + 1))
+    done
+  }
+  # c1args <N>: each argument C1's rm calls get, with its flag, sorted: rm -rf only for this uid's dir (the reset's and
+  # the promotion's) and the departed dirs, rm -f for every file (RF-002)
+  c1args() {
+    local k=1
+    { echo "-rf data/nowhere/keystore-in/11"; echo "-rf data/nowhere/keystore-in/11"; echo "-f data/nowhere/keystore-map.signin"
+      while [ "$k" -le "$1" ]; do
+        echo "-rf data/nowhere/keystore-in/2$k"; echo "-f data/nowhere/keystore-in/com.ex.f$k.keys"
+        echo "-f data/misc/keystore/nowhere-import/121000$k.keys"; echo "-f data/misc/keystore/nowhere-export/111000$k.keys"
+        k=$((k + 1))
+      done; } | LC_ALL=C sort
+  }
+  c3gone() {
+    local k
+    for k in 1 3; do
+      absent "$1/data/nowhere/keystore-in/com.ex.f$k.keys" && absent "$1/data/nowhere/keystore-in/2$k" &&
+        absent "$1/data/misc/keystore/nowhere-import/121000$k.keys" && absent "$1/data/misc/keystore/nowhere-export/111000$k.keys" || return 1
+    done
+  }
+  # c2plant: names holding a space or a *, a link and a dangling link in the import dir, a directory named *.keys among
+  # the flat bundles, a departed user 12 and a parked user 10, and the link cases of the moderator's rule (RF-006)
+  c2plant() {
+    local KI I E
+    R=$(mktemp -d -p "$W"); KI="$R/data/nowhere/keystore-in"; I="$R/data/misc/keystore/nowhere-import"; E="$R/data/misc/keystore/nowhere-export"
+    mkdir -p "$R/sim" "$R/state" "$KI/11" "$KI/10" "$KI/12" "$KI/11.pre" "$KI/com.exdir.keys" "$I" "$E" "$R/data/user/11" "$R/data/system/users"
+    echo a > "$KI/11/com.ex.a.keys"; echo p > "$KI/10/com.ex.p.keys"; : > "$R/data/system/users/10.xml"; echo q > "$KI/12/com.ex.q.keys"
+    echo s > "$KI/com.ex sp.keys"; echo t > "$KI/com.ex*.keys"; echo d > "$KI/com.exdir.keys/inner"
+    echo k10 > "$I/1010004.keys"; echo z > "$I/10*.keys"; echo y > "$I/1210 5.keys"
+    echo t > "$R/sim/target"; ln -s "$R/sim/target" "$I/1010006.keys"; ln -s "$R/sim/missing" "$I/1210007.keys"
+    echo e > "$E/1110 02.keys"; echo e > "$E/1110003.keys"
+    echo r > "$KI/11.pre/com.ex sp.keys"; echo r > "$KI/11.pre/com.ex.r.keys"
+    # links as origin/main decided them too: a flat link into the departed dir 12 goes; a link to the *.keys dir goes
+    # and the dir stays; a link to itself never resolves ([ -e ] is false) and stays
+    ln -s 12/com.ex.q.keys "$KI/com.ex.lnk.keys"; ln -s ../../../nowhere/keystore-in/com.exdir.keys "$I/1210016.keys"
+    ln -s 1210019.keys "$I/1210019.keys"
+    # links the rule decides by the tree before the batch (RF-006), where origin/main left each dangling, uncounted: an
+    # import link into the departed dir 12, an import link to a flat bundle, and the second of two chained import links
+    ln -s ../../../nowhere/keystore-in/12/com.ex.q.keys "$I/1210015.keys"; ln -s ../../../nowhere/keystore-in/com.ex*.keys "$I/1210017.keys"
+    echo t > "$R/data/misc/keystore/target"; ln -s ../target "$I/1210001.keys"; ln -s 1210001.keys "$I/1210002.keys"
+    printf '%s\n' "$PLANTED_MAP" > "$R/data/nowhere/keystore-map"
+  }
+  # c2tree: one line per entry under data/ and the link target: its type, path and (a link) its target, the root as ROOT
+  c2tree() { ( cd "$1" && find data sim/target \( -type l -printf '%y %p -> %l\n' \) -o -printf '%y %p\n' | LC_ALL=C sort | sed "s#$1#ROOT#g" ); }
   # one line per planted file: its path and checksum, so a refused sign-in is proven byte for byte
   snap() { ( cd "$1/data" && find . -type f | LC_ALL=C sort | while read -r q; do printf '%s %s\n' "$q" "$(cksum < "$q")"; done ); }
   only_restored() {
@@ -306,6 +421,54 @@ EOF
     say "== [$sh] S1b: ks_signin_reset removes this uid's own keystore-in dir (NWP-20261112-01) =="
     mkroot; run_fn "$R" "$sh" 11 'ks_signin_reset 11'
     chk "S1b [$sh] keystore-in/11 is gone" absent "$R/data/nowhere/keystore-in/11"
+    command rm -rf "$R"
+
+    say "== [$sh] C1: the reset and the promotion start the same rm count for 1 and 8 entries, and no ls or wc (NWP-20270104-08) =="
+    c1n=""
+    for u in 1 8; do
+      c1plant "$u"
+      run_fn "$R" "$sh" 11 "$C1WRAP"'
+ks_signin_reset 11; keystore_restore'
+      chk "C1 [$sh] N=$u: the reset line carries N in each dropped count" has_line "$R/roam.log" "[roamd] IN keystore staging reset for user 11: 1 bundle(s) left by an earlier session, $u flat bundle(s) of an older build, $u departed session dir(s), 1 parked session dir(s) kept, $u import(s), 1 parked import(s) kept, $u unsealed dump(s), 2 map row(s) of an earlier user 11 (NWP-20261108-01, NWP-20261112-01)"
+      chk "C1 [$sh] N=$u: the restored line counts N bundles" has_line "$R/roam.log" "[roamd] IN \"zqprofile\" #keys restored ($u bundle(s)) D"
+      chk "C1 [$sh] N=$u: no ls and no wc ran" eqv "$(ntool "$R" ls)/$(ntool "$R" wc)" 0/0
+      chk "C1 [$sh] N=$u: at most 5 rm ran (got $(ntool "$R" rm))" eval '[ "$(ntool "$R" rm)" -le 5 ]'
+      chk "C1 [$sh] N=$u: rm -rf got only this uid's dir and the departed dirs, rm -f each file, each once" eqv "$(LC_ALL=C sort "$R/sim/rmargs" 2>/dev/null)" "$(c1args "$u")"
+      chk "C1 [$sh] N=$u: the map prune ran its two greps, and one mv beside the promotion's" eqv "$(ntool "$R" grep)/$(ntool "$R" mv)" 2/2
+      chk "C1 [$sh] N=$u: the parked user's dir and import are kept" eval 'held "$R/data/nowhere/keystore-in/10/com.ex.p.keys" p && held "$R/data/misc/keystore/nowhere-import/1010004.keys" k10'
+      c1n="$c1n $(ntool "$R" rm)"
+      command rm -rf "$R"
+    done
+    chk "C1 [$sh] the rm count does not grow with N (got$c1n)" eval 'set -- $c1n; [ "$#" = 2 ] && [ "$1" = "$2" ]'
+
+    say "== [$sh] C2: names with a space or a *, a link, a *.keys dir and a parked user end as they did (NWP-20270104-08) =="
+    c2plant
+    run_fn "$R" "$sh" 11 "$C1WRAP"'
+ks_signin_reset 11; keystore_restore'
+    chk "C2 [$sh] the surviving tree is the frozen one" eqv "$(c2tree "$R")" "$C2_TREE"
+    chk "C2 [$sh] at most 5 rm ran (got $(ntool "$R" rm))" eval '[ "$(ntool "$R" rm)" -le 5 ]'
+    chk "C2 [$sh] the reset line is the frozen one" has_line "$R/roam.log" "$C2_RESET"
+    chk "C2 [$sh] the restored line is the frozen one" has_line "$R/roam.log" "$C2_RESTORED"
+    chk "C2 [$sh] the log holds those two roamd lines only (rm's own refusal of the dir is beside them)" eqv "$(grep -c '^\[roamd\]' "$R/roam.log" 2>/dev/null)" 2
+    command rm -rf "$R"
+
+    say "== [$sh] C3: an entry rm leaves in place survives and is not counted; the others are (NWP-20270104-08) =="
+    c1plant 3
+    # RF-006: two import links into the flat set, one to a bundle rm removes and one to the bundle rm refuses. Both are
+    # decided before the batch, so both go and count, whatever rm then does to their targets
+    ln -s ../../../nowhere/keystore-in/com.ex.f1.keys "$R/data/misc/keystore/nowhere-import/1210008.keys"
+    ln -s ../../../nowhere/keystore-in/com.ex.f2.keys "$R/data/misc/keystore/nowhere-import/1210009.keys"
+    run_fn "$R" "$sh" 11 "$C3RM"'
+ks_signin_reset 11'
+    chk "C3 [$sh] the kept flat bundle, departed dir, import and dump survive" eval '[ -f "$R/data/nowhere/keystore-in/com.ex.f2.keys" ] && [ -d "$R/data/nowhere/keystore-in/22" ] && [ -f "$R/data/misc/keystore/nowhere-import/1210002.keys" ] && [ -f "$R/data/misc/keystore/nowhere-export/1110002.keys" ]'
+    chk "C3 [$sh] the other entries of each list are gone" c3gone "$R"
+    chk "C3 [$sh] both import links are gone, the one to the refused bundle too (RF-006)" eval '[ -z "$(find "$R/data" -type l)" ]'
+    chk "C3 [$sh] the reset line counts only the entries that went, the two links among the imports" has_line "$R/roam.log" "[roamd] IN keystore staging reset for user 11: 1 bundle(s) left by an earlier session, 2 flat bundle(s) of an older build, 2 departed session dir(s), 1 parked session dir(s) kept, 4 import(s), 1 parked import(s) kept, 2 unsealed dump(s), 2 map row(s) of an earlier user 11 (NWP-20261108-01, NWP-20261112-01)"
+    command rm -rf "$R"
+    c1plant 0
+    run_fn "$R" "$sh" 11 "$C1WRAP"'
+ks_signin_reset 11'
+    chk "C3 [$sh] nothing to drop: only this uid's dir removal and the temp removal run rm" eqv "$(ntool "$R" rm)" 2
     command rm -rf "$R"
 
     say "== [$sh] S5: a sign-in that lands keeps a parked user's restored bundles (NWP-20261112-01) =="
@@ -453,13 +616,29 @@ suite "$SUT"; rc=$?
 L_CALL='      ks_signin_reset "$uid"   # NWP-20261108-01: this landed sign-in drops every other session'"'"'s Keystore staging, before keystore_restore'
 L_RF='      for _pn in media.restore-ok .btlogoff .had_account; do [ -e "$STATE/$_pn" ] && mv "$STATE/$_pn" "$PARK/" 2>> "$LOG"; done'
 L_PRUNE='    grep -vE "^${_ksu}[0-9]{5}( |$)" "$KS_MAP" > "$_kst" 2>/dev/null; _ksr=$?'
-L_EXP='  for _ksf in "$KS_EXPORT"/*.keys; do [ -e "$_ksf" ] || continue; rm -f "$_ksf" 2>>"$LOG" && _ksc=$((_ksc + 1)); done'
+# NWP-20270104-08: the lines that collect a flat bundle, an import to drop and an export dump (U4, P5, M5 skip them)
+L_FLAT='  for _ksf in "$KS_IN"/*.keys; do [ -e "$_ksf" ] || continue; set -- "$@" "$_ksf"; done   # flat bundles of an older build'
+L_IMP='    set -- "$@" "$_ksf"   # an import to drop'
+L_EXP='  for _ksf in "$KS_EXPORT"/*.keys; do [ -e "$_ksf" ] || continue; set -- "$@" "$_ksf"; done   # unsealed export dumps'
 L_KR='      keystore_restore   # #210 p2: promote the name#keys bundles keystore_fetch staged; keystore_register promotes each bundle at the tap'
 L_RMIN='    rm -rf "$KS_IN/$_ksu" 2>>"$LOG"'
 L_KRRM='  rm -rf "$_krd"; mkdir -p "$_krd" 2>>"$LOG" || return 0'
 L_KEEP='    if userdir_has_record "$_ksn"; then _ksk=$((_ksk + 1)); continue; fi'
-L_GONE='    rm -rf "$_ksf" 2>>"$LOG" && _ksg=$((_ksg + 1))'
-L_FLAT='  for _ksf in "$KS_IN"/*.keys; do [ -e "$_ksf" ] || continue; rm -f "$_ksf" 2>>"$LOG" && _kse=$((_kse + 1)); done'
+L_GONE='    _ksl="$_ksl$_ksn,"   # a departed session dir'
+# NWP-20270104-08: the two batch removals and the dirs' guard, the two gone-checks, the imports loop and
+# keystore_restore's count
+L_RMF='  [ "$#" -gt 0 ] && rm -f "$@" 2>>"$LOG"   # the files, in one rm -f'
+L_RMD='    rm -rf "$@" 2>>"$LOG"'
+L_DGRD='  if [ -n "$_ksl" ]; then   # the departed session dirs, in one rm -rf'
+L_CNT='    [ ! -e "$_ksf" ] && [ ! -L "$_ksf" ] || continue   # a file that went'
+L_GCNT='    for _ksf in "$@"; do [ ! -e "$_ksf" ] && [ ! -L "$_ksf" ] && _ksg=$((_ksg + 1)); done   # a dir that went'
+L_ILOOP='  for _ksf in "$KS_IMPORT"/*.keys; do'
+M_R1='  for _ksf in "$KS_IN"/*.keys; do [ -e "$_ksf" ] || continue; rm -f "$_ksf" 2>>"$LOG" && _kse=$((_kse + 1)); done'
+M_R3D='    for _ksf in "$@"; do _ksg=$((_ksg + 1)); done'
+M_R6D='  if :; then'
+M_R7='  _ksy=$_ksl; while [ -n "$_ksy" ]; do command rm -rf "$KS_IN/${_ksy%%,*}"; _ksy=${_ksy#*,}; done'
+L_KCNT='  for _f in "$_krd"/*; do { [ -e "$_f" ] || [ -L "$_f" ]; } && _n=$((_n + 1)); done'
+M_R5='  _n=$(ls "$_krd" 2>/dev/null | wc -l)'
 L_KID='  case "$_u" in '"''"'|*[!0-9]*) return 1 ;; esac'
 L_AC='[ "$op" = "in" ] && rm -f "$STATE"/.armcred.* 2>/dev/null   # DIA-20260813-09: a new session must re-arm before ARM-PIN may claim PINSET'
 L_WB='    if [ "$_ksr" = 0 ] || [ "$_ksr" = 1 ]; then mv -f "$_kst" "$KS_MAP" 2>>"$LOG" || { _ksd=0; echo "[roamd] IN keystore-map rewrite FAILED -- the map is unchanged (NWP-20261124-24)" >> "$LOG"; }; else _ksd=0; fi'
@@ -475,12 +654,14 @@ M_P2='      case "$_ksn" in '"''"'|*[!0-9]*) ;; ??????*) _kso=${_ksn%"${_ksn#???
 M_P3='    if [ -n "$_kso" ] && userdir_has_record "$_kso"; then _ksj=$((_ksj + 1)); continue; fi'
 M_P4='    if [ -n "$_kso" ] && [ "$_kso" != "$_ksu" ] && userdir_has_record "$_kso"; then continue; fi'
 for l in "$L_CALL" "$L_RF" "$L_PRUNE" "$L_EXP" "$L_KR" "$L_RMIN" "$L_AC" "$L_WB" "$L_RIN" \
-         "$L_KRRM" "$L_KEEP" "$L_GONE" "$L_FLAT" "$L_KID" "$L_IOWN" "$L_IKEEP" "$L_KFR" "$L_PROM" "$L_PRE" "$L_HF"; do
+         "$L_KRRM" "$L_KEEP" "$L_GONE" "$L_FLAT" "$L_KID" "$L_IOWN" "$L_IKEEP" "$L_KFR" "$L_PROM" "$L_PRE" "$L_HF" \
+         "$L_IMP" "$L_RMF" "$L_RMD" "$L_DGRD" "$L_CNT" "$L_GCNT" "$L_KCNT" "$L_ILOOP"; do
   [ "$(grep -cxF -- "$l" "$SUT")" = 1 ] || { echo "EXTRACTION FAILED: anchor line not unique in $SUT: $l" >&2; exit 2; }
 done
 [ "$(grep -cF -- "$L_KFETCH" "$SUT")" = 1 ] || { echo "EXTRACTION FAILED: keystore_fetch's agent line not unique in $SUT" >&2; exit 2; }
 export L_CALL L_RF L_PRUNE L_EXP L_KR L_RMIN L_AC L_WB L_RIN L_KRRM L_KEEP L_GONE L_FLAT L_KID L_IOWN L_IKEEP \
-       L_KFR L_PROM L_PRE L_KFETCH L_HF M_P2 M_P3 M_P4
+       L_KFR L_PROM L_PRE L_KFETCH L_HF M_P2 M_P3 M_P4 L_IMP L_RMF L_RMD L_CNT L_GCNT L_KCNT M_R1 M_R5 \
+       L_DGRD L_ILOOP M_R3D M_R6D M_R7
 MFAIL=0
 # mut <name> <awk-program>: awk reads the anchors from the environment
 mut() {
@@ -517,6 +698,18 @@ mut "P1 the record check on imports dropped (every import removed)" '$0 == ENVIR
 mut "P2 the owner is the first five digits" '$0 == ENVIRON["L_IOWN"] {print ENVIRON["M_P2"]; next} {print}'
 mut "P3 this uid's own import kept" '$0 == ENVIRON["L_IKEEP"] {print ENVIRON["M_P3"]; next} {print}'
 mut "P4 the kept count never incremented" '$0 == ENVIRON["L_IKEEP"] {print ENVIRON["M_P4"]; next} {print}'
+mut "P5 an import that should go is kept (S9, S9b, S10 convict)" '$0 == ENVIRON["L_IMP"] {next} {print}'
+# NWP-20270104-08: the batch removals
+mut "R1 each flat bundle removed by its own rm again (C1 convicts)" '$0 == ENVIRON["L_FLAT"] {print ENVIRON["M_R1"]; next} {print}'
+mut "R2 the files list removed with rm -rf (C2 convicts: the *.keys dir goes)" '$0 == ENVIRON["L_RMF"] {sub(/rm -f/, "rm -rf")} {print}'
+mut "R3 a file counted whether or not it is gone (C3 convicts)" '$0 == ENVIRON["L_CNT"] {next} {print}'
+mut "R3d a departed dir counted whether or not it is gone (C3 convicts)" '$0 == ENVIRON["L_GCNT"] {print ENVIRON["M_R3D"]; next} {print}'
+mut "R4 the files list expanded unquoted (C2 convicts)" '$0 == ENVIRON["L_RMF"] {sub(/"\$@"/, "$@")} {print}'
+mut "R5 keystore_restore counts with ls again (C1 convicts)" '$0 == ENVIRON["L_KCNT"] {print ENVIRON["M_R5"]; next} {print}'
+mut "R6 an empty files list still runs rm (C3's nothing-to-drop case convicts)" '$0 == ENVIRON["L_RMF"] {sub(/\[ "\$#" -gt 0 \] && /, "")} {print}'
+mut "R6d an empty dirs list still runs rm (C3's nothing-to-drop case convicts)" '$0 == ENVIRON["L_DGRD"] {print ENVIRON["M_R6D"]; next} {print}'
+# RF-006: every entry is decided against the tree as it was before both batch rm calls
+mut "R7 the departed dirs go before the imports are decided (C2 convicts: the import link into 12 stays)" '$0 == ENVIRON["L_ILOOP"] {print ENVIRON["M_R7"]} {print}'
 mut "V1 keystore_fetch's rc-5 return dropped (U6 convicts: rc=0, .pre left)" '$0 == ENVIRON["L_KFR"] {next} {print}'
 mut "V2 keystore_restore's promotion dropped (U8, S1, K1 convict)" '$0 == ENVIRON["L_PROM"] {print "  if [ -e \"$_krd\" ]; then"; next} {print}'
 mut "V3 keystore_fetch writes keystore-in/<uid> directly (U6, U7 convict)" '$0 == ENVIRON["L_PRE"] {next} {print}'

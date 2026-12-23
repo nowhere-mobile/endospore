@@ -32,8 +32,8 @@
 #                     RELAY-STATUS; the failure sentence is an existing one, reused verbatim
 #   PIN screen        the Calls screen's title, the switch's words, the "SIM" fallback, its Back to Settings, the
 #                     switch set before its listener, and no log line naming a SIM, a label or a row; openRelayCalls
-#                     draws that screen until RELAY-STATUS answers, reads it at most four times while it is BUSY or
-#                     empty, and drops a late answer (NWP-20261205-19)
+#                     draws that screen until RELAY-STATUS answers and drops a late answer (NWP-20261205-19; how long
+#                     it asks is PIN calls-wait's since NWP-20270101-13: before, it asked at most four times)
 #   PIN busy-reads    probeRelayCalls, rereadRelayCalls and sessionSimRow read RELAY-STATUS only inside one
 #                     RelayCalls.untilNotBusy call, 4 asks 2000 ms apart, the interrupt flag kept, the whole last reply
 #                     parsed after it; the probe logs the last reply's class and the asks; the re-read redraws once,
@@ -204,6 +204,35 @@
 # rereadRelayHere's, which asks untilNotBusy twice.) Mutants M84..M90 and the control C6. What a handset does -- a phone B
 # with the switch on not ringing for phone A's SIM, and ringing again with it off -- is the merger's two-phone run.
 #
+# NWP-20270101-13 (backlog row "Profile > Calls says "Couldn't check this right now" while a sign-in's Auto sweep
+# holds the session lock, and turning the Calls switch on then makes no pairing"): the five relay verbs the Calls screen
+# sends are in the agent's TryLock set and answer BUSY while a sweep holds sessionMu. The screen now waits the lock
+# out, and a switch change made during it is held and sent once it is free. Compiles CallsWait.java unchanged with the
+# cases and adds:
+#   CASE W0      GAP_MS 2000, MAX_BUSY 900 (30 minutes), MAX_EMPTY 4
+#   CASE W1-*    untilFree: BUSY, BUSY, OK -> OK after 3 calls and 2 sleeps, onFirstBusy once
+#   CASE W2-*    900 BUSY -> BUSY after 900 calls and 899 sleeps (the fake answers STOP past 5000 asks, so a mutant
+#                that ignores a limit ends and fails, never hangs)
+#   CASE W3-*    "" or null four times -> "" after 4 calls, no onFirstBusy; mixed "" and BUSY stop at the 4th empty;
+#                "", "", OK -> OK
+#   CASE W4-*    wanted false after the 2nd ask -> null, no 3rd call; wanted turned false during a sleep -> null
+#   CASE W5-*    a first OK, a refusal or a lowercase busy -> returned at once, no sleep; the first ask is unconditional
+#   CASE W6-*    hold, hold, release -> held() 1; a release in a finally after a call that threw -> 0
+#   CASE W7      a BUSY on the last allowed ask -> returned, onFirstBusy once, no sleep
+#   PIN calls-wait  openRelayCalls reads RELAY-STATUS and RELAY-HERE only through CallsWait.untilFree, 2000 ms apart,
+#                   MAX_BUSY and MAX_EMPTY, off the UI thread; wanted asks the UI thread relayCallsLive(gen) through a
+#                   FutureTask; the first BUSY shows WAIT_CHECK only while the screen is shown; each supplier answers
+#                   BUSY without asking while CallsWait.held() > 0; a null (the screen left) draws nothing; RELAY-HERE
+#                   is not read after a last BUSY. relayCallsRow and relayHereRow send through CallsWait.untilFree with
+#                   wanted = !SignOutGate.begun() (never relayCallsLive: the change is sent even when the screen was
+#                   left), between CallsWait.hold() and CallsWait.release() in a finally, off the UI thread; a null
+#                   draws nothing; each row's WAIT_SET line starts GONE, is shown only while the screen is, and is
+#                   hidden on the final reply; the two sentences are exact; no log line names a reply
+# (PIN screen, revert, here-background changed with it: openRelayCalls has no four-ask loop, the toggles read their
+# reply from untilFree, and openRelayCalls' RELAY-HERE read is hereSwitch(CallsWait.untilFree(..)).) Mutants MW1..MW5 on
+# CallsWait, M91..M99 on ProfileActivity and the control C7. What a handset does during a real sweep is the merger's
+# follow-up (the row's CLOSES WHEN).
+#
 # What it does NOT prove: the screen on a handset (the chooser cannot be compiled off the build host). The merger turns
 # the switch on in Settings > Calls on lynx and reads RELAY-STATUS back. Nor that Telecom delivers the states relayEnds
 # waits for, or that a ring leaves phone A within the 3-second budget: that is the hands-on lynx session R4a was kept for
@@ -215,7 +244,7 @@
 #   bash test-relay-calls-java.sh --mutate   # ... plus broken copies that must each FAIL by their named check
 # RELAY_CALLS=<file> / SETTINGS_ROWS=<file> / PROFILE_ACTIVITY=<file> / IN_CALL=<file> / RELAY_RING=<file> /
 # RELAY_HANDOFF=<file> / CHOOSER_ACTIVITY=<file> / MANIFEST=<file> / RELAY_CARRIER_HOST=<file> /
-# RELAY_CARRIER_WIRE=<file> / CREDENTIAL_SERVICE=<file> point the suite at other copies.
+# RELAY_CARRIER_WIRE=<file> / CREDENTIAL_SERVICE=<file> / CALLS_WAIT=<file> point the suite at other copies.
 set -uo pipefail
 
 MUTATE=no
@@ -238,6 +267,7 @@ MF="${MANIFEST:-$root/core/chooser/AndroidManifest.xml}"
 CH="${RELAY_CARRIER_HOST:-$SRC/RelayCarrierHost.java}"
 CW="${RELAY_CARRIER_WIRE:-$SRC/RelayCarrierWire.java}"
 CS="${CREDENTIAL_SERVICE:-$SRC/CredentialService.java}"
+WT="${CALLS_WAIT:-$SRC/CallsWait.java}"
 CASES="$root/core/chooser/tests/relay-calls/RelayCallsCases.java"
 HOST_JDK=/mnt/build/lineage/prebuilts/jdk/jdk21/linux-x86/bin
 
@@ -411,7 +441,7 @@ if 'privatestaticfinalStringRELAY_FAILED=%s;' % SENT not in nb: fl.append('RELAY
 if nb.count(SENT) < 2: fl.append('the failure sentence is not reused: it is in ProfileActivity %d time(s)' % nb.count(SENT))
 if row is None: fl.append('relayCallsRow not found')
 else:
-    if 'RelayCalls.toggled(sendDaemon(' not in row: fl.append('the switch does not read its reply through RelayCalls.toggled')
+    if 'finalRelayCalls.Togglet=RelayCalls.toggled(reply);' not in row: fl.append('the switch does not read its reply through RelayCalls.toggled')
     t = 'if(t==RelayCalls.Toggle.REVERT){hsSetChecked(sw,l[0],!on);fail.setVisibility(android.view.View.VISIBLE);again=r.iccid;}rereadRelayCalls(gen,again);'
     if t not in row: fl.append('a REVERT answer does not put the switch back, show the failure line and re-read')
     if 'if(!relayCallsLive(gen))return;' not in row: fl.append('a late answer is not dropped (relayCallsLive)')
@@ -442,8 +472,8 @@ if row is not None:
 if opener is None: fl.append('openRelayCalls not found')
 else:
     for t in ('finalintgen=++relayGen;', 'LinearLayoutll=menuScreen("Calls",null);',
-              'finishMenuScreen(ll,this::showSettings);relayCallsView=shownView;', 'for(inti=0;i<4;i++){',
-              'if(!"BUSY".equals(c)&&!"none".equals(c))break;', 'if(!relayCallsLive(gen))return;', 'showRelayCalls(rows,null,here);'):
+              'finishMenuScreen(ll,this::showSettings);relayCallsView=shownView;',
+              'if(!relayCallsLive(gen))return;', 'showRelayCalls(rows,null,here);'):
         if t not in opener: fl.append('openRelayCalls lacks %s' % t)
 for name, b in (('showSettings', settings), ('probeRelayCalls', probe), ('showRelayCalls', calls), ('relayCallsRow', row), ('rereadRelayHere', reread), ('openRelayCalls', opener)):
     for m in re.finditer(r'Log\.\w\((.*?)\);', b or ''):
@@ -487,6 +517,10 @@ pin('busy-reads', fl)
 # ---- NWP-20261228-11: Profile > Calls' "Don't ring here" switch (docs/call-relay.md 6.2) ----
 HERE_READ = ('RelayCalls.hereSwitch(RelayCalls.untilNotBusy(()->DaemonSocket.roundTrip("RELAY-HERE\\n",DaemonReadCap.LONG_MS)'
              + PAUSE + ')')
+# NWP-20270101-13: openRelayCalls' RELAY-HERE read waits out a held lock (PIN calls-wait).
+WAIT_ARGS = ',CallsWait::pause,CallsWait.GAP_MS,CallsWait.MAX_BUSY,CallsWait.MAX_EMPTY)'
+HERE_READ_OPEN = ('RelayCalls.hereSwitch(CallsWait.untilFree(()->CallsWait.held()>0?"BUSY"'
+                  ':DaemonSocket.roundTrip("RELAY-HERE\\n",DaemonReadCap.LONG_MS),shown,waiting' + WAIT_ARGS + ')')
 # here-background: every RELAY-HERE read and every RELAY-HERE-SET send runs on a new Thread; the read is the one-line
 # roundTrip (RELAY-HERE is not multi-line) with LONG_MS inside untilNotBusy, 4 asks 2000 ms apart, through hereSwitch.
 fl = []
@@ -501,14 +535,17 @@ for frame in ('"RELAY-HERE\\n"', 'RelayCalls.hereSetFrame('):
     for i in idx:
         if not any(o < i < e for o, e in spans): fl.append('a %s at %d is not inside a new Thread body' % (frame, i))
         if any(o < i < e for o, e in ui): fl.append('a %s at %d is inside a runOnUiThread body' % (frame, i))
-if nb.count('"RELAY-HERE\\n"') != nb.count(HERE_READ):
-    fl.append('a RELAY-HERE read is not RelayCalls.hereSwitch(RelayCalls.untilNotBusy(() -> DaemonSocket.roundTrip(.., LONG_MS), 4, .., 2000))')
-for nm, b in (('openRelayCalls', opener), ('rereadRelayHere', reread)):
-    if b is None or b.count(HERE_READ) != 1: fl.append('%s does not read RELAY-HERE once through hereSwitch and untilNotBusy' % nm)
-    elif b.find(HERE_READ) < b.find('"RELAY-STATUS\\n"'): fl.append('%s reads RELAY-HERE before RELAY-STATUS' % nm)
+if nb.count('"RELAY-HERE\\n"') != nb.count(HERE_READ) + nb.count(HERE_READ_OPEN):
+    fl.append('a RELAY-HERE read is not RelayCalls.hereSwitch(RelayCalls.untilNotBusy(() -> DaemonSocket.roundTrip(.., LONG_MS), 4, .., 2000))'
+              ' or openRelayCalls\' hereSwitch(CallsWait.untilFree(..))')
+# NWP-20270101-13: openRelayCalls reads RELAY-HERE through CallsWait.untilFree (PIN calls-wait), rereadRelayHere as before.
+for nm, b, want in (('openRelayCalls', opener, HERE_READ_OPEN), ('rereadRelayHere', reread, HERE_READ)):
+    if b is None or b.count(want) != 1 or b.count('"RELAY-HERE\\n"') != 1:
+        fl.append('%s does not read RELAY-HERE once through hereSwitch and %s' % (nm, 'CallsWait.untilFree' if b is opener else 'untilNotBusy'))
+    elif b.find(want) < b.find('"RELAY-STATUS\\n"'): fl.append('%s reads RELAY-HERE before RELAY-STATUS' % nm)
 if 'roundTripLines("RELAY-HERE' in nb: fl.append('RELAY-HERE is read with roundTripLines: it is one line')
-if nb.count('RelayCalls.hereSetFrame(') != 1 or hrow is None or 'finalStringreply=sendDaemon(RelayCalls.hereSetFrame(off));' not in hrow:
-    fl.append('relayHereRow does not send sendDaemon(RelayCalls.hereSetFrame(off)) once')
+if nb.count('RelayCalls.hereSetFrame(') != 1 or hrow is None or 'reply=CallsWait.untilFree(()->sendDaemon(RelayCalls.hereSetFrame(off)),' not in hrow:
+    fl.append('relayHereRow does not send sendDaemon(RelayCalls.hereSetFrame(off)) once, through CallsWait.untilFree')
 if '"RELAY-HERE-SET' in nb: fl.append('a "RELAY-HERE-SET" literal in ProfileActivity: the frame is hereSetFrame\'s')
 pin('here-background', fl)
 
@@ -585,6 +622,75 @@ if opener is not None:
     for m in re.finditer(r'Log\.\w\((.*?)\);', opener):
         if re.search(r'\bhere\b|reply|first', lits_out(m.group(1))): fl.append('openRelayCalls logs %s' % m.group(1))
 pin('here-log', fl)
+
+# ---- NWP-20270101-13: Profile > Calls waits out a held session lock (CallsWait) ----
+# calls-wait: the Calls screen's two reads and the two switches' sends go through CallsWait.untilFree only, off the UI
+# thread. The screen stops when it is no longer shown (relayCallsLive, asked on the UI thread) and does not read while a
+# change is held; a change is sent until the lock is free unless a sign-out began, between hold() and a finally's
+# release(). Each row's WAIT_SET line starts GONE.
+fl = []
+WAIT_CHECK = '"The phone is busy saving or setting up apps. Waiting to check your calls…"'
+WAIT_SET = '"The phone is busy saving or setting up apps. Your change will be made when it\'s done."'
+for nm, t in (('WAIT_CHECK', WAIT_CHECK), ('WAIT_SET', WAIT_SET)):
+    if 'privatestaticfinalString%s=%s;' % (nm, t) not in nb: fl.append('%s is not the sentence %s' % (nm, t))
+    if nb.count(t) != 1: fl.append('the %s sentence is in ProfileActivity %d time(s), want 1' % (nm, nb.count(t)))
+ui = []
+for m in re.finditer(r'runOnUiThread\(\(\)->\{', nb):
+    o = m.end() - 1; e = match(nb, o, '{', '}')
+    if e > 0: ui.append((o, e))
+spans = threads(nb)
+for i in [m.start() for m in re.finditer(r'CallsWait\.untilFree\(', nb)]:
+    if not any(o < i < e for o, e in spans): fl.append('a CallsWait.untilFree at %d is not inside a new Thread body' % i)
+    if any(o < i < e for o, e in ui): fl.append('a CallsWait.untilFree at %d is inside a runOnUiThread body' % i)
+if opener is None: fl.append('openRelayCalls not found')
+else:
+    if opener.count('CallsWait.untilFree(') != 2: fl.append('openRelayCalls asks through CallsWait.untilFree %d time(s), want 2' % opener.count('CallsWait.untilFree('))
+    for t in ('RelayCalls.untilNotBusy(', 'Thread.sleep(', 'for(', 'while('):
+        if t in opener: fl.append('openRelayCalls still asks outside CallsWait.untilFree (%s)' % t)
+    if opener.count('shown,waiting' + WAIT_ARGS) != 2: fl.append('openRelayCalls\' two waits are not (shown, waiting, pause, GAP_MS, MAX_BUSY, MAX_EMPTY)')
+    for t in ('finaljava.util.function.BooleanSuppliershown=()->{finaljava.util.concurrent.FutureTask<Boolean>f='
+              'newjava.util.concurrent.FutureTask<>(()->relayCallsLive(gen));runOnUiThread(f);try{returnf.get();}',
+              'finalRunnablewaiting=()->runOnUiThread(()->{if(relayCallsLive(gen))StatusLine.busy(wait,WAIT_CHECK);});',
+              'finalStringfirst=CallsWait.untilFree(()->{asks[0]++;java.util.List<String>got=CallsWait.held()>0?'
+              'java.util.Collections.singletonList("BUSY"):DaemonSocket.roundTripLines("RELAY-STATUS\\n",DaemonReadCap.LONG_MS);'
+              'last.set(got==null?java.util.Collections.<String>emptyList():got);',
+              'returngot==null||got.isEmpty()?"":got.get(0);},shown,waiting' + WAIT_ARGS + ';if(first==null)return;'
+              'finaljava.util.List<String>reply=last.get();',
+              'finalBooleanhere="BUSY".equals(first)?null:' + HERE_READ_OPEN + ';',
+              'Log.i("NowhereChooser","relay calls screen: try "+asks[0]+" "+relayReplyClass(got)+" (NWP-20261204-31)");'):
+        if t not in opener: fl.append('openRelayCalls lacks %s' % t)
+    if opener.count('CallsWait.held()>0?') != 2: fl.append('openRelayCalls\' two reads do not answer BUSY to themselves while a change is held')
+    if opener.count('Log.') != 1: fl.append('openRelayCalls logs %d time(s), want its one per-try line' % opener.count('Log.'))
+for nm, b, send, logs in (
+        ('relayCallsRow', row, 'reply=CallsWait.untilFree(()->sendDaemon(on?RelayCalls.pairFrame(r.iccid,'
+         'RelayHandoffReceiver.storedEndpoint(getApplicationContext())):"RELAY-OFF\\n"+r.iccid+"\\n"),', 2),
+        ('relayHereRow', hrow, 'reply=CallsWait.untilFree(()->sendDaemon(RelayCalls.hereSetFrame(off)),', 2)):
+    if b is None: fl.append('%s not found' % nm); continue
+    if b.count('sendDaemon(') != 1 or b.count('CallsWait.untilFree(') != 1: fl.append('%s does not send once, through CallsWait.untilFree' % nm)
+    i = b.find(send)
+    if i < 0: fl.append('%s does not send its frame through CallsWait.untilFree(() -> sendDaemon(..))' % nm); continue
+    t = ('()->!SignOutGate.begun(),()->runOnUiThread(()->{if(relayCallsLive(gen))waitSet.setVisibility(android.view.View.VISIBLE);})'
+         + WAIT_ARGS + ';}finally{CallsWait.release();}if(reply==null){')
+    if b.find(t) != i + len(send): fl.append('%s\'s wait is not wanted = !SignOutGate.begun(), WAIT_SET shown while the screen is, then a finally release()' % nm)
+    h = b.find('CallsWait.hold();try{' + send)
+    if h < 0 or b.count('CallsWait.hold();') != 1: fl.append('%s does not hold() once, right before the try whose finally releases' % nm)
+    if b.count('CallsWait.release();') != 1 or b.count('finally{CallsWait.release();}') != 1: fl.append('%s releases outside its finally' % nm)
+    if 'relayCallsLive' in b[i:b.find('}finally{', i)].replace('if(relayCallsLive(gen))waitSet', ''):
+        fl.append('%s stops a held change when the screen is left (relayCallsLive in its wait)' % nm)
+    r0 = b.find('if(reply==null){', i); r1 = b.find('return;}', r0)
+    if r0 < 0 or r1 < 0 or 'runOnUiThread' in b[r0:r1] or 'Log.i("NowhereChooser",' not in b[r0:r1]:
+        fl.append('%s draws on a null (a sign-out began), or does not log it' % nm)
+    if 'if(!relayCallsLive(gen))return;waitSet.setVisibility(android.view.View.GONE);' not in b:
+        fl.append('%s does not hide WAIT_SET on the final reply, on the live screen only' % nm)
+    for t in ('waitSet.setText(WAIT_SET);', 'waitSet.setVisibility(android.view.View.GONE);box.addView(waitSet,newLinearLayout.LayoutParams(MATCH,WRAP));'):
+        if t not in b: fl.append('%s lacks %s (WAIT_SET starts GONE)' % (nm, t))
+    if b.find('waitSet.setVisibility(android.view.View.GONE);box.addView(waitSet') > b.find('setOnCheckedChangeListener('):
+        fl.append('%s does not draw WAIT_SET GONE before its listener' % nm)
+    if b.count('waitSet.setVisibility(android.view.View.VISIBLE);') != 1: fl.append('%s shows WAIT_SET outside its first BUSY' % nm)
+    if b.count('Log.') != logs: fl.append('%s logs %d time(s), want %d' % (nm, b.count('Log.'), logs))
+    for m in re.finditer(r'Log\.\w\((.*?)\);', b):
+        if re.search(r'reply|iccid|label|frame', lits_out(m.group(1))): fl.append('%s logs %s' % (nm, m.group(1)))
+pin('calls-wait', fl)
 
 # ---- NWP-20261128-67: the hand-off (call relay R4a) in NowhereInCallService and RelayRing ----
 def body_at(nb, sig):
@@ -1149,13 +1255,14 @@ PYEOF
 # this may convict a mutant), 3 the cases did not compile or a check did not run. A cases compile failure does not stop
 # the pins.
 suite() {
-  local rc_="$1" sr="$2" pa="$3" ic="$4" rr="$5" hr="$6" ca="$7" mf="$8" ch="$9" cw="${10}" cs="${11}" d c p
+  local rc_="$1" sr="$2" pa="$3" ic="$4" rr="$5" hr="$6" ca="$7" mf="$8" ch="$9" cw="${10}" cs="${11}" wt="${12}" d c p
   d=$(mktemp -d -p "$W") || return 3
   mkdir -p "$d/src/com/nowhere/chooser" "$d/out"
-  if [ -f "$rc_" ] && [ -f "$sr" ] && [ -f "$cw" ]; then
+  if [ -f "$rc_" ] && [ -f "$sr" ] && [ -f "$cw" ] && [ -f "$wt" ]; then
     cp "$rc_" "$d/src/com/nowhere/chooser/RelayCalls.java"
     cp "$sr" "$d/src/com/nowhere/chooser/SettingsRows.java"
     cp "$cw" "$d/src/com/nowhere/chooser/RelayCarrierWire.java"
+    cp "$wt" "$d/src/com/nowhere/chooser/CallsWait.java"
     cp "$CASES" "$d/src/com/nowhere/chooser/RelayCallsCases.java"
     if "$JAVAC" -J-Djava.io.tmpdir="$W" -encoding UTF-8 -nowarn -d "$d/out" "$d"/src/com/nowhere/chooser/*.java 2>&1; then
       "$JAVA" -Djava.io.tmpdir="$W" -Dfile.encoding=UTF-8 -cp "$d/out" com.nowhere.chooser.RelayCallsCases; c=$?
@@ -1164,7 +1271,7 @@ suite() {
       echo "--- FAIL: COMPILE the cases did not compile"; c=3
     fi
   else
-    echo "--- FAIL: CASE RelayCalls.java, SettingsRows.java or RelayCarrierWire.java does not exist: $rc_ $sr $cw"; c=1
+    echo "--- FAIL: CASE RelayCalls.java, SettingsRows.java, RelayCarrierWire.java or CallsWait.java does not exist: $rc_ $sr $cw $wt"; c=1
   fi
   if [ -f "$pa" ] && [ -f "$ic" ] && [ -f "$rr" ] && [ -f "$hr" ] && [ -f "$ca" ] && [ -f "$mf" ] && [ -f "$ch" ] && [ -f "$cs" ]; then
     python3 -I "$W/pins.py" "$pa" "$ic" "$rr" "$hr" "$ca" "$mf" "$ch" "$SRC" "$cs"; p=$?
@@ -1176,18 +1283,18 @@ suite() {
   return 1
 }
 
-echo "== $RC + $SR + $PA + $IC + $RR + $HR + $CA + $MF + $CH + $CW + $CS"
-out=$(suite "$RC" "$SR" "$PA" "$IC" "$RR" "$HR" "$CA" "$MF" "$CH" "$CW" "$CS" 2>&1); rc=$?
+echo "== $RC + $SR + $PA + $IC + $RR + $HR + $CA + $MF + $CH + $CW + $CS + $WT"
+out=$(suite "$RC" "$SR" "$PA" "$IC" "$RR" "$HR" "$CA" "$MF" "$CH" "$CW" "$CS" "$WT" 2>&1); rc=$?
 printf '%s\n' "$out"
 if [ "$rc" -ne 0 ]; then echo "FAILED (rc=$rc)"; exit 1; fi
 [ "$MUTATE" = yes ] || { echo "PASS"; exit 0; }
 
 command -v perl >/dev/null 2>&1 || { echo "FAIL: --mutate needs perl, and there is none -- refusing to report" >&2; exit 1; }
 echo "== mutations (each must be CONVICTED by its named check; one that does not apply or compile is a failure)"
-# mut <label> <rc|sr|pa|ic|rr|hr|ca|mf|ch|cw|cs> <convicting check, or - for the control that must survive> <perl-expr>
+# mut <label> <rc|sr|pa|ic|rr|hr|ca|mf|ch|cw|cs|wt> <convicting check, or - for the control that must survive> <perl-expr>
 mut() {
   local label="$1" which="$2" want="$3" expr="$4" d orig m o rc r="$RC" s="$SR" p="$PA" i="$IC" q="$RR" h="$HR" a="$CA" f="$MF"
-  local x="$CH" w="$CW" v="$CS"
+  local x="$CH" w="$CW" v="$CS" t="$WT"
   d=$(mktemp -d -p "$W") || return 1
   case "$which" in
     rc) orig="$RC"; m="$d/RelayCalls.java"; r="$m" ;;
@@ -1201,11 +1308,12 @@ mut() {
     ch) orig="$CH"; m="$d/RelayCarrierHost.java"; x="$m" ;;
     cw) orig="$CW"; m="$d/RelayCarrierWire.java"; w="$m" ;;
     cs) orig="$CS"; m="$d/CredentialService.java"; v="$m" ;;
+    wt) orig="$WT"; m="$d/CallsWait.java"; t="$m" ;;
     *) echo "  ERROR     $label -- unknown kind $which"; rm -rf "$d"; return 1 ;;
   esac
   if ! perl -0pe "$expr" "$orig" > "$m"; then echo "  ERROR     $label -- perl failed on the mutation"; rm -rf "$d"; return 1; fi
   if cmp -s "$orig" "$m"; then echo "  INERT     $label -- the mutation changed nothing"; rm -rf "$d"; return 1; fi
-  o=$(suite "$r" "$s" "$p" "$i" "$q" "$h" "$a" "$f" "$x" "$w" "$v" 2>&1); rc=$?
+  o=$(suite "$r" "$s" "$p" "$i" "$q" "$h" "$a" "$f" "$x" "$w" "$v" "$t" 2>&1); rc=$?
   rm -rf "$d"
   if [ "$want" = - ]; then
     [ "$rc" -eq 0 ] && { echo "  survived  $label (control)"; return 0; }
@@ -1236,8 +1344,9 @@ mut "M7 the Calls line counted before RELAY-STATUS answers" pa "PIN calls-row" \
   's/values\.add\(RelayCalls\.shows\(relayRows\) \? /values.add(true ? /' || fails=$((fails+1))
 mut "M7c no probe when the answer is not cached" pa "PIN calls-row" \
   's/if \(!RelayCalls\.shows\(relayRows\)\) probeRelayCalls\(relayGenNow\);//' || fails=$((fails+1))
-mut "M7b the Calls screen reads RELAY-STATUS once, BUSY or not" pa "PIN screen" \
-  's/for \(int i = 0; i < 4; i\+\+\) \{/for (int i = 0; i < 1; i++) {/' || fails=$((fails+1))
+# M7b: NWP-20270101-13 re-aimed it at CallsWait (it was the four-ask loop against PIN screen).
+mut "M7b the Calls screen asks RELAY-STATUS four times, BUSY or not" pa "PIN calls-wait" \
+  's/(\}, shown, waiting, CallsWait::pause, CallsWait\.GAP_MS, )CallsWait\.MAX_BUSY(, CallsWait\.MAX_EMPTY\);\n\s*if \(first == null\))/${1}4$2/' || fails=$((fails+1))
 # NWP-20261227-05: a BUSY RELAY-STATUS read as an answer again.
 mut "R1 probeRelayCalls back to one roundTripLines" pa "PIN busy-reads" \
   's/(private void probeRelayCalls\(.*?)RelayCalls\.untilNotBusy\(\(\) -> \{.*?\}, 2000\);/${1}last.set(DaemonSocket.roundTripLines("RELAY-STATUS\\n", DaemonReadCap.LONG_MS));/s' || fails=$((fails+1))
@@ -1246,7 +1355,7 @@ mut "R2 rereadRelayHere back to one roundTripLines" pa "PIN busy-reads" \
 mut "R3 sessionSimRow asks once" pa "PIN busy-reads" \
   's/(private void sessionSimRow\(.*?\}, )4(, ms -> \{)/${1}1$2/s' || fails=$((fails+1))
 mut "M8 RELAY-PAIR sent on the UI thread" pa "PIN background" \
-  's/new Thread\(\(\) -> \{(\n\s*final RelayCalls\.Toggle t = )(.*?)\}, "relay-toggle"\)\.start\(\);/((Runnable) () -> {$1$2}).run();/s' || fails=$((fails+1))
+  's/new Thread\(\(\) -> \{(\n\s*\/\/ NWP-20270101-13: a BUSY .*?)\}, "relay-toggle"\)\.start\(\);/((Runnable) () -> {$1}).run();/s' || fails=$((fails+1))
 # M9 (NWP-20261220-18 changed it: it was "a non-empty endpoint" against the empty-endpoint pin)
 mut "M9 the RELAY-PAIR endpoint hard-coded empty again" pa "PIN endpoint" \
   's/RelayCalls\.pairFrame\(r\.iccid, RelayHandoffReceiver\.storedEndpoint\(getApplicationContext\(\)\)\)/"RELAY-PAIR\\n" + r.iccid + "\\n\\n"/' || fails=$((fails+1))
@@ -1392,6 +1501,37 @@ mut "M89 the nudge sent on OK UNCHANGED" pa "PIN here-nudge" \
   's/if \("OK"\.equals\(reply\)\) \{/if (t == RelayCalls.Toggle.DONE) {/' || fails=$((fails+1))
 mut "M90 the nudge made implicit" pa "PIN here-nudge" \
   's/\n\s*\.setClassName\("com\.nowhere\.relay", "com\.nowhere\.relay\.push\.StartReceiver"\)\);/.setPackage("com.nowhere.relay"));/' || fails=$((fails+1))
+# NWP-20270101-13: Profile > Calls waits out a held session lock (CallsWait).
+mut "MW1 untilFree stops on the first BUSY" wt "CASE W1-busy-busy-ok" \
+  's/if \(!"BUSY"\.equals\(reply\)\) return reply;/if (reply != null) return reply;/' || fails=$((fails+1))
+mut "MW2 untilFree ignores maxBusy" wt "CASE W2-busy-spent" \
+  's/\n\s*if \(asks >= maxBusy\) return reply;//' || fails=$((fails+1))
+mut "MW3 an empty reply asked again with no cap" wt "CASE W3-empty-spent" \
+  's/if \(empty >= maxEmpty \|\| asks >= maxBusy\) return "";/if (asks >= maxBusy) return "";/' || fails=$((fails+1))
+mut "MW4 wanted not checked" wt "CASE W4-not-wanted" \
+  's/if \(Thread\.currentThread\(\)\.isInterrupted\(\) \|\| !wanted\.getAsBoolean\(\)\) return null;/if (Thread.currentThread().isInterrupted()) return null;/' || fails=$((fails+1))
+mut "MW5 onFirstBusy run at every BUSY" wt "CASE W1-busy-busy-ok" \
+  's/if \(!busySeen\) \{/if (true) {/' || fails=$((fails+1))
+mut "M91 openRelayCalls back to RelayCalls.untilNotBusy(.., 4, ..) for RELAY-HERE" pa "PIN calls-wait" \
+  's/RelayCalls\.hereSwitch\(CallsWait\.untilFree\(\n\s*\(\) -> CallsWait\.held\(\) > 0 \? "BUSY"\n\s*: (DaemonSocket\.roundTrip\("RELAY-HERE\\n", DaemonReadCap\.LONG_MS\)),\n\s*shown, waiting, CallsWait::pause, CallsWait\.GAP_MS, CallsWait\.MAX_BUSY, CallsWait\.MAX_EMPTY\)\)/RelayCalls.hereSwitch(RelayCalls.untilNotBusy(() -> $1, 4, ms -> {\n                        try { Thread.sleep(ms); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }\n                    }, 2000))/' || fails=$((fails+1))
+mut "M92 relayCallsRow sends with one sendDaemon" pa "PIN calls-wait" \
+  's/reply = CallsWait\.untilFree\(\(\) -> (sendDaemon\(on\n.*?"\\n"\)), \(\) -> !SignOutGate\.begun\(\),\n.*?CallsWait\.MAX_EMPTY\);/reply = $1;/s' || fails=$((fails+1))
+mut "M93 a held SIM change dropped when the screen is left (wanted = relayCallsLive)" pa "PIN calls-wait" \
+  's/("\\n"\), )\(\) -> !SignOutGate\.begun\(\),/$1() -> relayCallsLive(gen),/' || fails=$((fails+1))
+mut "M94 relayCallsRow's release() outside its finally" pa "PIN calls-wait" \
+  's/\} finally \{\n(\s*)CallsWait\.release\(\);\n(\s*)\}/} finally {\n$2}\n$2CallsWait.release();/' || fails=$((fails+1))
+mut "M95 openRelayCalls reads RELAY-STATUS while a change is held" pa "PIN calls-wait" \
+  's/java\.util\.List<String> got = CallsWait\.held\(\) > 0 \? java\.util\.Collections\.singletonList\("BUSY"\)\n\s*: /java.util.List<String> got = /' || fails=$((fails+1))
+mut "M96 relayHereRow sends with one sendDaemon" pa "PIN calls-wait" \
+  's/reply = CallsWait\.untilFree\(\(\) -> (sendDaemon\(RelayCalls\.hereSetFrame\(off\)\)),\n.*?CallsWait\.MAX_EMPTY\);/reply = $1;/s' || fails=$((fails+1))
+mut "M97 a held here change dropped when the screen is left (wanted = relayCallsLive)" pa "PIN calls-wait" \
+  's/(sendDaemon\(RelayCalls\.hereSetFrame\(off\)\),\n\s*)\(\) -> !SignOutGate\.begun\(\),/$1() -> relayCallsLive(gen),/' || fails=$((fails+1))
+mut "M98 WAIT_SET drawn visible" pa "PIN calls-wait" \
+  's/waitSet\.setVisibility\(android\.view\.View\.GONE\);\n(\s*)box\.addView\(waitSet/waitSet.setVisibility(android.view.View.VISIBLE);\n$1box.addView(waitSet/' || fails=$((fails+1))
+mut "M99 openRelayCalls draws after the screen was left" pa "PIN calls-wait" \
+  's/if \(first == null\) return;/if (first == null) { }/' || fails=$((fails+1))
+mut "C7 a comment-only edit in openRelayCalls (control)" pa - \
+  's/(\n(\s*)final String first = CallsWait\.untilFree\()/\n$2\/\/ a comment that changes nothing; RelayCalls.untilNotBusy(() -> "x", 4, null, 2000); Thread.sleep(1); Log.i("x", reply);$1/' || fails=$((fails+1))
 mut "C6 a comment-only edit in relayHereRow (control)" pa - \
   's/(l\[0\] = \(b, off\) -> \{\n)/$1            \/\/ a comment that changes nothing; sendBroadcast(new Intent("x")); Log.i("x", reply); "RELAY-HERE\\n";\n/' || fails=$((fails+1))
 mut "C5 a comment-only edit in CredentialService (control)" cs - \

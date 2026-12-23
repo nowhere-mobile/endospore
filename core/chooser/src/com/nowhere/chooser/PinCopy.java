@@ -9,6 +9,17 @@ package com.nowhere.chooser;
 final class PinCopy {
     private PinCopy() {}
 
+    /** NWP-20270101-20: the status line while the screen's PIN-STATUS read runs, so the screen is never blank. */
+    static final String CHECKING = "Checking whether a PIN is set…";
+
+    /** NWP-20270101-20: true when the PIN-STATUS answer may write the status line: it is null, empty or still
+     *  CHECKING. A saving or error line is never replaced. StatusLine.busy puts a no-break space (U+00A0) before the
+     *  text for its spinner, and String.trim keeps U+00A0, so it becomes a plain space before the trim. */
+    static boolean statusOwnsLine(CharSequence shown) {
+        if (shown == null || shown.length() == 0) return true;
+        return CHECKING.equals(shown.toString().replace((char) 0x00A0, ' ').trim());
+    }
+
     /** The text for a Set PIN reply, or null for OK. */
     static String setText(String reply) {
         if ("ERR-FLOOR".equals(trim(reply))) return "the PIN must be 4–16 digits";

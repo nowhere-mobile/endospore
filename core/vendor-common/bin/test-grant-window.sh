@@ -26,7 +26,8 @@
 #   G2 (the default's >1 in flight), G3 and G7 FAIL against origin/main's roamd (pass it as the first argument).
 # NWP-20261227-14: the sign-in call's plain grants go to ONE app_process helper, np.GrantPerms, when its jar exists.
 # G1-G7 run with no jar (the nohelper fallback, which forks every line as before). An `app_process` stub on PATH plays
-# the helper: it logs `S helper` and `E helper` to the calls file, keeps its stdin in helper.in, and answers `no <i>
+# the helper: it logs `S helper` and `E helper` to the calls file, keeps its stdin in helper.in (and, byte for byte, in
+# helper.raw since NWP-20270103-03), and answers `no <i>
 # SecurityException` for a line the fail file names as `grant <pkg> <perm>`, else `ok <i>`. A mode file makes it exit
 # 3, hang past NOWHERE_GRANT_TIMEOUT=1, drop its last line, add a line, or repeat index 1.
 #   G8 helper path: no `pm grant` for a plain line; the helper's stdin plus the forked grants equal the reference's
@@ -55,6 +56,38 @@
 #   G16 a PKGFILTER call runs app_process for neither, and forks its default and its flags calls as the reference does.
 #   G11 also checks one nohelper line for each new batch. G12, G14 and G15 FAIL against the roamd before
 #   NWP-20261228-14 (G13's fallback line too); G16 pins behaviour that does not change.
+# NWP-20270103-03: the three batch files are written once each, not by one printf per line (printf is /system/bin/printf
+# on the device's mksh, so that was a process start per line). The stubs make printf, mktemp, rm, cat, sort, sed, wc
+# and grep functions that append `F <tool>` to a forks file, so a run counts the function's tool starts under every
+# shell. The helper stub keeps its stdin byte for byte (helper.raw, helper.internet.raw, helper.declines.raw).
+#   G18 count: 10 plain lines (two with a foreground op), 3 appop:, 1 flagged deny:, 2 flags: lines and 6 packages
+#      with no line, then 40 plain lines and 24 packages: the same F count, at most G18_MAX (30 on this branch: 5 cat,
+#      7 mktemp, 7 rm, 7 wc, 2 printf, 1 sed, 1 sort). origin/main before this slice: 50 and 128.
+#   G19 bytes: for both G18 fixtures the three helper stdins are cmp-identical to frozen copies (g18_want) and to the
+#      reference's; the G12 fixture's three against the reference's too.
+#   G20 write failure, once per batch file (the plain batch, its foreground ops, the INTERNET default, the declines)
+#      and per way (the writer fails before writing, after part, or writes part and returns 0): no helper for that
+#      batch, no fallback line, and the calls, the GRANT line and .granted.<uid> equal G1's frozen values and the
+#      reference's. G20 injects into `cat`, so against a roamd that writes with printf it reports the write never failed.
+# NWP-20270104-07: the sign-in's appop: lines, its flagged deny: lines and the foreground op of each `ok` plain line go to
+# ONE np.GrantPerms run in its `ops` mode (`allow|fg <pkg> <op>`, `revoke <pkg> <perm>`), at or above
+# NOWHERE_GRANT_OPS_MIN lines (default 40; a case sets it through an opsmin file). The stub plays that run too (`ops` as
+# its fourth argument: helper.ops.in, .raw, .argv, hmode.ops; an ops line answers `no` when the fail file names the call
+# it stands for, `appops <pkg> <op>` or `revoke <pkg> <perm>`; hmode usage answers `ERR usage` exit 2, an old jar).
+# Every case above runs at the default threshold, where these fixtures fork as before; G19 and G20 also run at 1.
+#   G21 ops path: no appops or revoke fork; the ops stdin is byte for byte the frozen one (allow and revoke lines in
+#      file order, then the fg lines of the `ok` grant lines in batch order); it starts after the grant run ended; the
+#      GRANT line and .granted.<uid> equal the frozen ones and the reference's.
+#   G22 ops fallback on rc 3, a short answer and `ERR usage` exit 2: one `(ops)` fallback line with its code; the calls,
+#      the GRANT line and .granted.<uid> equal the frozen ones and the reference's.
+#   G23 count: 3 appop:, 1 deny: and 2 foreground lines, then 12, 4 and 8: no appops or revoke fork and the same F count
+#      in both, at most G18_MAX + 2 (the ops batch's cat and wc). origin/main forks one call per line.
+#   G24 threshold: the G1 fixture (5 ops lines) takes the ops run at MIN=5 and forks at MIN=6 (the calls, the GRANT line
+#      and the record equal the frozen ones and the reference's), and forks with MIN unset or not a number; the
+#      `GRANT ops:` line names the count, the path and the threshold.
+#   G19 also cmp's the ops batch of both G18 fixtures with a frozen copy; G20 also fails the ops batch's write (the
+#      second write to the first mktemp name): no ops run, no fallback line, every collected line forked.
+#   G21-G24 FAIL against origin/main before NWP-20270104-07 (no ops run, no `GRANT ops:` line).
 #
 # The function (and gwin_add, when present) is EXTRACTED by anchor, never copied; its nowhere-perms path is re-rooted
 # under a scratch dir as test-grant-internet-default.sh does. `pm` and `cmd` are shell-function stubs: each call
@@ -85,6 +118,8 @@ fi
 [ -z "$REF" ] || [ -f "$REF" ] || { echo "no such reference: $REF" >&2; exit 2; }
 # NWP-20261228-14: `--ref <an empty file>` runs with no reference, as CI's checkout does (only the frozen values hold).
 [ -z "$REF" ] || [ -s "$REF" ] || REF=""
+REFOLD=no
+[ -z "$REF" ] || grep -qF 'old Network-off line(s) not honoured' "$REF" || REFOLD=yes
 
 SHELLS="bash sh"
 for s in dash mksh; do command -v "$s" >/dev/null 2>&1 && SHELLS="$SHELLS $s"; done
@@ -96,7 +131,7 @@ INET=android.permission.INTERNET
 # POSIX sh stubs. `_dl` reads the package's delay (default 0.02 s); `_fl` is true for a call the fail file names.
 STUBS='
 _dl() { while read -r _p _s; do [ "$_p" = "$1" ] && { echo "$_s"; return 0; }; done < "$D/delay"; echo 0.02; }
-_fl() { grep -qxF -- "$1 $2 $3" "$D/fail" 2>/dev/null; }
+_fl() { command grep -qxF -- "$1 $2 $3" "$D/fail" 2>/dev/null; }
 _ev() {
   echo "S $1 $2 $3" >> "$D/calls"
   sleep "$(_dl "$2")"
@@ -105,7 +140,7 @@ _ev() {
 }
 pm() {
   case "$1 $2" in
-    "list packages") sed "s/^/package:/" "$D/pkgs"; return 0 ;;
+    "list packages") command sed "s/^/package:/" "$D/pkgs"; return 0 ;;
     "grant --user")  _ev grant "$4" "$5" ;;
     "revoke --user") _ev revoke "$4" "$5" ;;
     "set-permission-flags --user") _ev flags "$4" "$5${6:+ $6}${7:+ $7}" ;;
@@ -117,6 +152,45 @@ cmd() {
     "appops set --user") _ev appops "$5" "$6 $7" ;;
     *) echo "cmd $*" >> "$D/unexpected"; return 1 ;;
   esac
+}
+# NWP-20270103-03: every tool the function runs outside pm, cmd and app_process is a function that appends `F <tool>`
+# to forks and then runs the tool through `command`: a process start on the device, where printf is /system/bin/printf.
+# A function wins over the printf builtin of bash and dash, so forks counts the same under every shell. The stubs
+# above call their own tools through `command`, so forks counts the function only.
+_fk() { command printf "F %s\n" "$1" >> "$D/forks"; }
+printf() { _fk printf; command printf "$@"; }
+rm() { _fk rm; command rm "$@"; }
+sort() { _fk sort; command sort "$@"; }
+sed() { _fk sed; command sed "$@"; }
+wc() { _fk wc; command wc "$@"; }
+grep() { _fk grep; command grep "$@"; }
+# mktemp keeps each name it gives, in order, in mkt. With wfail (`<n> <mode>`) the cat whose stdout is the n-th name
+# fails: rc writes nothing and fails, part writes all but the last line and fails, short does the same and returns 0.
+mktemp() {
+  local _mf
+  _fk mktemp; _mf=$(command mktemp "$@") || return 1
+  command printf "%s\n" "$_mf" >> "$D/mkt"; command printf "%s\n" "$_mf"
+}
+# NWP-20270104-07: with a third field k (`<n> <mode> <k>`) only the k-th write to the n-th name fails: the ops batch is
+# the second write to the first name, after the plain batch.
+cat() {
+  local _wn _wm _wk _wf _wi=0 _wc
+  _fk cat
+  if [ "$#" = 0 ] && [ -s "$D/wfail" ] && read -r _wn _wm _wk < "$D/wfail"; then
+    while IFS= read -r _wf; do _wi=$((_wi + 1)); [ "$_wi" = "$_wn" ] && break; done < "$D/mkt"
+    if [ "$_wi" = "$_wn" ] && [ /dev/stdout -ef "$_wf" ] && [ -n "$_wk" ]; then
+      echo x >> "$D/wcount"; _wc=$(command wc -l < "$D/wcount"); [ "$((_wc + 0))" = "$_wk" ] || _wi=0
+    fi
+    if [ "$_wi" = "$_wn" ] && [ /dev/stdout -ef "$_wf" ]; then
+      command printf "%s\n" "$_wn $_wm${_wk:+ $_wk}" >> "$D/wfailed"
+      case "$_wm" in
+        rc) return 1 ;;
+        part) command sed "\$d"; return 1 ;;
+        short) command sed "\$d"; return 0 ;;
+      esac
+    fi
+  fi
+  command cat "$@"
 }
 '
 
@@ -147,7 +221,7 @@ newcase() {
   local d
   d=$(mktemp -d -p "$W") || return 2
   mkdir -p "$d/state" "$d/${PFREL%/*}"
-  : > "$d/calls"; : > "$d/pkgs"; : > "$d/delay"; : > "$d/fail"; : > "$d/log"
+  : > "$d/calls"; : > "$d/pkgs"; : > "$d/delay"; : > "$d/fail"; : > "$d/log"; : > "$d/forks"; : > "$d/mkt"
   echo "$d"
 }
 
@@ -160,6 +234,8 @@ run_fn() {
     # NWP-20261227-14: the helper's jar is <dir>/jar (absent unless a case makes it); the stub reads $D.
     printf "export D\nPATH='%s':\$PATH\nNOWHERE_GRANT_JAR='%s'\nNOWHERE_GRANT_TIMEOUT='%s'\n" "$W/bin" "$d/jar" \
       "$(cat "$d/tmo" 2>/dev/null || echo 30)"
+    # NWP-20270104-07: <dir>/opsmin sets NOWHERE_GRANT_OPS_MIN; with none it is unset (the default threshold).
+    if [ -f "$d/opsmin" ]; then printf "NOWHERE_GRANT_OPS_MIN='%s'\n" "$(cat "$d/opsmin")"; else printf 'unset NOWHERE_GRANT_OPS_MIN\n'; fi
     printf '%s\n' "$STUBS"
     cat "$fn"
     printf 'grant_perms_for'; printf ' %s' "$@"; printf '\n'; } > "$r"
@@ -169,6 +245,11 @@ run_fn() {
 # Helpers over a case dir.
 slines() { sed -n 's/^S //p' "$1/calls" | sort; }                                   # the call multiset
 gline() { sed -n 's/^\(\[roamd\] GRANT.*(user [0-9]*)\) .*$/\1/p' "$1/log"; }         # the GRANT line, no date
+# NWP-20270102-03: the reference compares. A reference from before that slice has no `+ <n> old Network-off line(s) not
+# honoured` and honours only the bare `deny:android.permission.INTERNET`, which the fixtures now write flagged. So the
+# compares drop that count (the frozen GRANT lines still pin it), and such a reference reads the bare form.
+glinecmp() { gline "$1" | sed 's/ + [0-9]* old Network-off line(s) not honoured (user / (user /'; }
+ref_compat() { [ "$REFOLD" != yes ] || sed -i 's/ deny:user-set:/ deny:/; s/ deny:user-fixed:/ deny:/' "$1/$PFREL"; }
 maxin() {  # maxin <dir> [<awk regex on the call>]: the most calls in flight at once
   awk -v re="${2:-.}" '{ c=$0; sub(/^[SE] /, "", c) } c ~ re && $1=="S" { n++; if (n>m) m=n } c ~ re && $1=="E" { n-- } END { print m+0 }' "$1/calls"
 }
@@ -182,25 +263,32 @@ mkdir -p "$W/bin"
 # declines line `<pkg> <perm> <flags>` answers `no <i> SecurityException` when the fail file names `flags <pkg> <perm>`.
 cat > "$W/bin/app_process" <<'STUB'
 #!/bin/sh
-if [ "${4:-}" = declines ]; then k=declines; x=.declines
+if [ "${4:-}" = ops ]; then k=ops; x=.ops
+elif [ "${4:-}" = declines ]; then k=declines; x=.declines
 elif [ -e "$D/helper.grant.ran" ]; then k=internet; x=.internet
 else k=grant; x=""; : > "$D/helper.grant.ran"; fi
+# NWP-20270103-03: the stdin byte for byte first (helper.raw, helper.internet.raw, helper.declines.raw); G19 cmp's it.
+cat > "$D/helper$x.raw"
 echo "S helper $k $3" >> "$D/calls"
 printf '%s|%s\n' "$CLASSPATH" "$*" >> "$D/helper$x.argv"
 m=$(cat "$D/hmode$x" 2>/dev/null)
 case "$m" in
   rc3) echo "ERR noservice"; echo "E helper $k $3" >> "$D/calls"; exit 3 ;;
+  usage) echo "ERR usage"; echo "E helper $k $3" >> "$D/calls"; exit 2 ;;
   hang) exec sleep 5 ;;
 esac
 i=0; out=""
 while IFS= read -r l; do
   i=$((i + 1)); echo "$l" >> "$D/helper$x.in"
-  if [ "$k" = declines ]; then f="flags ${l% *}"; else f="grant $l"; fi
+  if [ "$k" = declines ]; then f="flags ${l% *}"
+  elif [ "$k" = ops ]; then
+    case "${l%% *}" in allow|fg) f="appops ${l#* }" ;; revoke) f="revoke ${l#* }" ;; *) f="" ;; esac
+  else f="grant $l"; fi
   if grep -qxF -- "$f" "$D/fail" 2>/dev/null; then r="no $i SecurityException"; else r="ok $i"; fi
   [ "$m" = dup ] && r="ok 1"
   out="$out$r
 "
-done
+done < "$D/helper$x.raw"
 case "$m" in
   short) printf '%s' "$out" | sed '$d' ;;
   long) printf '%sok %s\n' "$out" "$((i + 1))" ;;
@@ -228,7 +316,7 @@ g1_fixture() {
 com.a android.permission.CAMERA
 com.a android.permission.READ_CONTACTS
 com.b appop:android:system_alert_window
-com.b deny:$INET
+com.b deny:user-set:$INET
 com.c flags:user-set:android.permission.POST_NOTIFICATIONS
 com.c flags:user-set,user-fixed:android.permission.READ_CALENDAR
 com.c flags:user-fixed:android.permission.ACCESS_FINE_LOCATION
@@ -286,6 +374,7 @@ leftover() { ls -A "$1/state" | grep -v -e '^\.granted\.' -e '^\.declined\.' | t
 # NWP-20261228-14: vcalls <dir> <kind>...: the call multiset with the named helper runs' stdin expanded into the calls
 # each line stands for: a grant or internet line `<pkg> <perm>` is `grant <pkg> <perm>`; a declines line `<pkg> <perm>
 # <flags>` is `flags <pkg> <perm> <flags, comma as space>` then `revoke <pkg> <perm>`, as the forked subshell calls them.
+# NWP-20270104-07: an ops line `allow|fg <pkg> <op>` is `appops <pkg> <op> allow|foreground`, `revoke <pkg> <perm>` itself.
 vcalls() {
   local d="$1" k
   shift
@@ -295,6 +384,7 @@ vcalls() {
         grant) sed 's/^/grant /' "$d/helper.in" 2>/dev/null ;;
         internet) sed 's/^/grant /' "$d/helper.internet.in" 2>/dev/null ;;
         declines) awk '{ f = $3; gsub(/,/, " ", f); print "flags " $1 " " $2 " " f; print "revoke " $1 " " $2 }' "$d/helper.declines.in" 2>/dev/null ;;
+        ops) awk '$1 == "allow" { print "appops " $2 " " $3 " allow" } $1 == "fg" { print "appops " $2 " " $3 " foreground" } $1 == "revoke" { print "revoke " $2 " " $3 }' "$d/helper.ops.in" 2>/dev/null ;;
       esac
     done; } | sort
 }
@@ -319,9 +409,9 @@ g12_fixture() {
 
 # The G8 fixture's GRANT line (frozen from origin/main's function, 1b9228e2e). G8, G9 and G11 check it with no
 # reference too: CI's checkout has no origin/main, and H1 survived there when only the reference compare held it.
-G8_GRANT="[roamd] GRANT -> 5 perms + 12 INTERNET default(s) + 3 declined kept (0 refused, 0 grant(s) withheld, declines on) + 0 left to the SMS role (user $UIDV)"
+G8_GRANT="[roamd] GRANT -> 5 perms + 12 INTERNET default(s) + 3 declined kept (0 refused, 0 grant(s) withheld, declines on) + 0 left to the SMS role + 0 old Network-off line(s) not honoured (user $UIDV)"
 # NWP-20261228-14: the G12-G16 fixture's values (frozen from origin/main's function, 6c8059175).
-G12_GRANT="[roamd] GRANT -> 7 perms + 11 INTERNET default(s) + 3 declined kept (2 refused, 0 grant(s) withheld, declines on) + 1 left to the SMS role (user $UIDV)"
+G12_GRANT="[roamd] GRANT -> 7 perms + 11 INTERNET default(s) + 3 declined kept (2 refused, 0 grant(s) withheld, declines on) + 1 left to the SMS role + 0 old Network-off line(s) not honoured (user $UIDV)"
 G12_INET='com.a android.permission.INTERNET
 com.c android.permission.INTERNET
 p01 android.permission.INTERNET
@@ -351,12 +441,99 @@ G14_DECL='com.android.messaging android.permission.CAMERA user-fixed
 com.c android.permission.ACCESS_FINE_LOCATION user-fixed
 com.c android.permission.POST_NOTIFICATIONS user-set
 com.c android.permission.READ_CALENDAR user-set,user-fixed'
-G1_GRANT="[roamd] GRANT -> 7 perms + 12 INTERNET default(s) + 3 declined kept (0 refused, 0 grant(s) withheld, declines on) + 0 left to the SMS role (user $UIDV)"
+G1_GRANT="[roamd] GRANT -> 7 perms + 12 INTERNET default(s) + 3 declined kept (0 refused, 0 grant(s) withheld, declines on) + 0 left to the SMS role + 0 old Network-off line(s) not honoured (user $UIDV)"
+
+# NWP-20270103-03: the G18-G19 fixture, g18_fixture <dir> <plain lines> <packages with no line>. Names use every
+# character a package or permission name can hold (letters of both cases, digits, `_` and `.`). Plain line 3 has a
+# foreground op (CAMERA), line 7 too (COARSE_LOCATION); 3 appop:, 1 flagged deny: and 2 flags: lines sit after line 5.
+# The packages of the other lines are not in the -3 list, so the INTERNET default is the <packages> alone.
+g18plain() { local i; for i in $(seq 1 "$1"); do
+  case "$i" in 3) echo "c03.Ab_9.z android.permission.CAMERA" ;; 7) echo "c07.Ab_9.z android.permission.ACCESS_COARSE_LOCATION" ;;
+    *) printf 'c%02d.Ab_9.z android.permission.Q_%d.xY9\n' "$i" "$i" ;; esac; done; }
+g18pkgs() { local j; for j in $(seq 1 "$1"); do printf 'd%02d.Zz_0.k\n' "$j"; done; }
+g18_fixture() {
+  local d="$1"
+  { g18plain 5
+    printf '%s\n' "a1.x_Y appop:android:write_settings" "a2.x9 appop:android:system_alert_window" \
+      "a3.X.y appop:android:get_usage_stats" "n1.N_0 deny:user-fixed:$INET" \
+      "f1.Q_0 flags:user-set:android.permission.READ_CONTACTS" "f2.q.9 flags:user-set,user-fixed:android.permission.CAMERA"
+    g18plain "$2" | tail -n +6; } > "$d/$PFREL"
+  g18pkgs "$3" > "$d/pkgs"
+}
+# The frozen helper stdins of a G18 fixture, g18_want <dir> <plain lines> <packages>: want.plain, want.internet and
+# want.declines, in order and byte for byte (frozen from origin/main's function, 90b59d378, for 10/6 and 40/24).
+g18_want() {
+  g18plain "$2" > "$1/want.plain"
+  g18pkgs "$3" | sed "s/\$/ $INET/" > "$1/want.internet"
+  printf '%s\n' "f1.Q_0 android.permission.READ_CONTACTS user-set" "f2.q.9 android.permission.CAMERA user-set,user-fixed" > "$1/want.declines"
+  # NWP-20270104-07: the ops batch at NOWHERE_GRANT_OPS_MIN=1 (both fixtures: plain lines 3 and 7 carry the fg ops).
+  printf '%s\n' "allow a1.x_Y android:write_settings" "allow a2.x9 android:system_alert_window" \
+    "allow a3.X.y android:get_usage_stats" "revoke n1.N_0 $INET" "fg c03.Ab_9.z CAMERA" "fg c07.Ab_9.z COARSE_LOCATION" > "$1/want.ops"
+}
+fcount() { local c; c=$(grep -c '^F ' "$1/forks" 2>/dev/null); echo "${c:-0}"; }   # the tool starts of one run
+# The F count of a G18 sign-in on this branch (bash, sh, dash and mksh alike): it does not grow with the lines.
+G18_MAX=30
+# NWP-20270103-03: the G1 fixture's plain batch, INTERNET default and record, frozen (from origin/main, 90b59d378).
+G1_PLAIN='com.a android.permission.CAMERA
+com.a android.permission.READ_CONTACTS
+com.d android.permission.ACCESS_FINE_LOCATION
+com.d android.permission.INTERNET
+com.e android.permission.RECORD_AUDIO'
+G1_INET='com.a android.permission.INTERNET
+com.c android.permission.INTERNET
+p01 android.permission.INTERNET
+p02 android.permission.INTERNET
+p03 android.permission.INTERNET
+p04 android.permission.INTERNET
+p05 android.permission.INTERNET
+p06 android.permission.INTERNET
+p07 android.permission.INTERNET
+p08 android.permission.INTERNET
+p09 android.permission.INTERNET
+p10 android.permission.INTERNET'
+G1_REC='com.a
+com.b
+com.c
+com.d
+p01
+p02
+p03
+p04
+p05
+p06
+p07
+p08
+p09
+p10'
+
+# NWP-20270104-07: the G21-G22 fixture, the G1 one plus a second appop: line (com.e write_settings). G21 also fails com.e's
+# RECORD_AUDIO grant, so its foreground op must not reach the ops run.
+g21_fixture() { g1_fixture "$1"; echo "com.e appop:android:write_settings" >> "$1/$PFREL"; }
+# The G21 fixture's ops batch (frozen from this branch's function: the order is the contract, allow and revoke lines in
+# file order, then the fg lines of the `ok` grant lines in batch order) and the G22 values (frozen from origin/main,
+# 9267b393e: G1's calls plus the second allow, and one more perm).
+G21_OPS="allow com.b android:system_alert_window
+revoke com.b $INET
+allow com.e android:write_settings
+fg com.a CAMERA
+fg com.d FINE_LOCATION"
+G22_WANT=$(printf '%s\n%s\n' "$G1_WANT" "appops com.e android:write_settings allow" | sort)
+G22_GRANT="[roamd] GRANT -> 8 perms + 12 INTERNET default(s) + 3 declined kept (0 refused, 0 grant(s) withheld, declines on) + 0 left to the SMS role + 0 old Network-off line(s) not honoured (user $UIDV)"
+# g23_fixture <dir> <appop: lines> <deny: lines> <foreground lines>: one plain line with no op, then the lines.
+g23_fixture() {
+  local d="$1" i
+  { echo "b01.x android.permission.READ_CONTACTS"
+    for i in $(seq 1 "$2"); do printf 'a%02d.x appop:android:write_settings\n' "$i"; done
+    for i in $(seq 1 "$3"); do printf 'n%02d.x deny:user-set:%s\n' "$i" "$INET"; done
+    for i in $(seq 1 "$4"); do printf 'c%02d.x android.permission.CAMERA\n' "$i"; done; } > "$d/$PFREL"
+  printf '%s\n' p01 p02 > "$d/pkgs"
+}
+opsline() { sed -n 's/^\(\[roamd\] GRANT ops: .*)\) .*$/\1/p' "$1/log"; }   # the ops decision line(s), no date
 
 # suite <sut> <shell> [<only case ids, space separated>]: every case under one shell. Exit 1 on any FAIL, 2 harness.
 suite() {
-  local sut="$1" sh="$2" only=" ${3:-G1 G2 G3 G4 G5 G6 G7 G8 G9 G10 G11 G12 G13 G14 G15 G16 G17} " fn rf d r e got i lastx firstf
-  local inside s6 e6 he m want
+  local sut="$1" sh="$2" only=" ${3:-G1 G2 G3 G4 G5 G6 G7 G8 G9 G10 G11 G12 G13 G14 G15 G16 G17 G18 G19 G20 G21 G22 G23 G24} " fn rf d r e got i lastx firstf
+  local inside s6 e6 he m want n1 n2 k f wn wm wk
   SH="$sh"; PASS=0; FAILN=0; HARN=0
   fn=$(mktemp -p "$W"); prep_fn "$sut" "$fn" || return 2
   rf=""
@@ -368,9 +545,9 @@ suite() {
     if [ "$got" = "$G1_WANT" ]; then ok "G1 the call multiset equals the expected set"; else no "G1 the call multiset differs from the expected set: $(diff <(echo "$G1_WANT") <(echo "$got") | tr '\n' ' ')"; fi
     if [ "$(gline "$d")" = "$G1_GRANT" ]; then ok "G1 the GRANT line is the expected one"; else no "G1 the GRANT line is '$(gline "$d")'"; fi
     if [ -n "$rf" ]; then
-      r=$(newcase) || return 2; g1_fixture "$r"; run_fn "$rf" "$sh" "$r" "$UIDV"
+      r=$(newcase) || return 2; g1_fixture "$r"; ref_compat "$r"; run_fn "$rf" "$sh" "$r" "$UIDV"
       if [ "$got" = "$(slines "$r")" ]; then ok "G1 the call multiset equals the reference's"; else no "G1 the call multiset differs from the reference's"; fi
-      if [ "$(gline "$d")" = "$(gline "$r")" ]; then ok "G1 the GRANT line equals the reference's"; else no "G1 the GRANT line differs from the reference's: '$(gline "$r")'"; fi
+      if [ "$(glinecmp "$d")" = "$(glinecmp "$r")" ]; then ok "G1 the GRANT line equals the reference's"; else no "G1 the GRANT line differs from the reference's: '$(gline "$r")'"; fi
       if [ "$(sort -u "$d/state/.granted.$UIDV")" = "$(sort -u "$r/state/.granted.$UIDV")" ]; then ok "G1 .granted.<uid> equals the reference's"; else no "G1 .granted.<uid> differs from the reference's"; fi
     else
       [ "$QUIET" = yes ] || echo "  note  G1 no reference roamd (no origin/main, no --ref): compared with the committed set only [$sh]"
@@ -414,8 +591,8 @@ suite() {
       *) no "G4 the GRANT line counts a failing call: '$(gline "$d")'" ;; esac
     if grep -qxF p03 "$d/state/.granted.$UIDV" 2>/dev/null; then no "G4 the failing default's package is in .granted.<uid>"; else ok "G4 the failing default's package is not in .granted.<uid>"; fi
     if [ -n "$rf" ]; then
-      r=$(newcase) || return 2; g1_fixture "$r"; cp "$d/fail" "$r/fail"; run_fn "$rf" "$sh" "$r" "$UIDV"
-      if [ "$(gline "$d")" = "$(gline "$r")" ]; then ok "G4 the GRANT line equals the reference's"; else no "G4 the GRANT line differs from the reference's: '$(gline "$r")'"; fi
+      r=$(newcase) || return 2; g1_fixture "$r"; ref_compat "$r"; cp "$d/fail" "$r/fail"; run_fn "$rf" "$sh" "$r" "$UIDV"
+      if [ "$(glinecmp "$d")" = "$(glinecmp "$r")" ]; then ok "G4 the GRANT line equals the reference's"; else no "G4 the GRANT line differs from the reference's: '$(gline "$r")'"; fi
     fi
   ;; esac
 
@@ -431,7 +608,7 @@ suite() {
   case "$only" in *" G6 "*)
     d=$(newcase) || return 2
     for i in 01 02 03 04 05 06 07; do echo "q$i android.permission.CAMERA" >> "$d/$PFREL"; echo "q$i 0.3" >> "$d/delay"; done
-    printf '%s\n' "q01 appop:android:write_settings" "q02 deny:$INET" \
+    printf '%s\n' "q01 appop:android:write_settings" "q02 deny:user-fixed:$INET" \
       "f01 flags:user-set:android.permission.READ_CONTACTS" "f02 flags:user-fixed:android.permission.CAMERA" >> "$d/$PFREL"
     for i in 01 02 03 04 05 06 07 08; do echo "p$i" >> "$d/pkgs"; echo "p$i 0.4" >> "$d/delay"; done
     run_fn "$fn" "$sh" "$d" "$UIDV"; harness "$d"
@@ -475,7 +652,7 @@ suite() {
     if [ "$(gline "$d")" = "$G8_GRANT" ]; then ok "G8 the GRANT line equals the frozen one"
     else no "G8 the GRANT line is '$(gline "$d")', want '$G8_GRANT'"; fi
     if [ -n "$rf" ]; then
-      r=$(newcase) || return 2; g8_fixture "$r"; run_fn "$rf" "$sh" "$r" "$UIDV"
+      r=$(newcase) || return 2; g8_fixture "$r"; ref_compat "$r"; run_fn "$rf" "$sh" "$r" "$UIDV"
       # NWP-20261228-14: the INTERNET defaults are in the second helper run's stdin, the declines in the third's.
       if [ "$( { gset "$d"; cat "$d/helper.in" "$d/helper.internet.in" 2>/dev/null; } | sort)" = "$(gset "$r")" ]; then
         ok "G8 the helper's stdin plus the forked grants equal the reference's grants"
@@ -483,7 +660,7 @@ suite() {
       if [ "$(vcalls "$d" grant internet declines | grep -v -e '^grant ' -e ' foreground$')" = "$(slines "$r" | grep -v -e '^grant ' -e ' foreground$')" ]; then
         ok "G8 the appop, deny and flags calls equal the reference's"
       else no "G8 the appop, deny and flags calls differ from the reference's"; fi
-      if [ "$(gline "$d")" = "$(gline "$r")" ]; then ok "G8 the GRANT line equals the reference's"
+      if [ "$(glinecmp "$d")" = "$(glinecmp "$r")" ]; then ok "G8 the GRANT line equals the reference's"
       else no "G8 the GRANT line is '$(gline "$d")', the reference's '$(gline "$r")'"; fi
       if [ "$(sort -u "$d/state/.granted.$UIDV")" = "$(sort -u "$r/state/.granted.$UIDV")" ]; then ok "G8 .granted.<uid> equals the reference's"
       else no "G8 .granted.<uid> differs from the reference's"; fi
@@ -503,11 +680,11 @@ suite() {
       if [ "$(gline "$d")" = "$G8_GRANT" ]; then ok "G9 $m: the GRANT line equals the frozen one"
       else no "G9 $m: the GRANT line is '$(gline "$d")', want '$G8_GRANT'"; fi
       if [ -n "$rf" ]; then
-        r=$(newcase) || return 2; g8_fixture "$r"; run_fn "$rf" "$sh" "$r" "$UIDV"
+        r=$(newcase) || return 2; g8_fixture "$r"; ref_compat "$r"; run_fn "$rf" "$sh" "$r" "$UIDV"
         # NWP-20261228-14: the INTERNET and declines helpers answer (no mode file for them), so their stdin stands in.
         if [ "$(vcalls "$d" internet declines)" = "$(slines "$r")" ]; then ok "G9 $m: the calls equal the reference's"
         else no "G9 $m: the calls differ from the reference's: $(diff <(slines "$r") <(vcalls "$d" internet declines) | tr '\n' ' ')"; fi
-        if [ "$(gline "$d")" = "$(gline "$r")" ]; then ok "G9 $m: the GRANT line equals the reference's"
+        if [ "$(glinecmp "$d")" = "$(glinecmp "$r")" ]; then ok "G9 $m: the GRANT line equals the reference's"
         else no "G9 $m: the GRANT line is '$(gline "$d")', the reference's '$(gline "$r")'"; fi
         if [ "$(sort -u "$d/state/.granted.$UIDV")" = "$(sort -u "$r/state/.granted.$UIDV")" ]; then ok "G9 $m: .granted.<uid> equals the reference's"
         else no "G9 $m: .granted.<uid> differs from the reference's"; fi
@@ -523,7 +700,7 @@ suite() {
     if [ "$got" = 0 ] && [ -z "$(fbline "$d")" ]; then ok "G10 a PKGFILTER call runs no helper and logs no fallback"
     else no "G10 a PKGFILTER call ran the helper $got time(s), fallback '$(fbline "$d")'"; fi
     if [ -n "$rf" ]; then
-      r=$(newcase) || return 2; g8_fixture "$r"; run_fn "$rf" "$sh" "$r" "$UIDV" com.a 1
+      r=$(newcase) || return 2; g8_fixture "$r"; ref_compat "$r"; run_fn "$rf" "$sh" "$r" "$UIDV" com.a 1
       if [ "$(helperless "$d")" = "$(slines "$r")" ]; then ok "G10 the PKGFILTER call's calls equal the reference's"
       else no "G10 the PKGFILTER call's calls differ from the reference's"; fi
     fi
@@ -542,9 +719,9 @@ suite() {
     if [ "$(gline "$d")" = "$G8_GRANT" ]; then ok "G11 the GRANT line equals the frozen one"
     else no "G11 the GRANT line is '$(gline "$d")', want '$G8_GRANT'"; fi
     if [ -n "$rf" ]; then
-      r=$(newcase) || return 2; g8_fixture "$r"; run_fn "$rf" "$sh" "$r" "$UIDV"
+      r=$(newcase) || return 2; g8_fixture "$r"; ref_compat "$r"; run_fn "$rf" "$sh" "$r" "$UIDV"
       if [ "$(slines "$d")" = "$(slines "$r")" ]; then ok "G11 the calls equal the reference's"; else no "G11 the calls differ from the reference's"; fi
-      if [ "$(gline "$d")" = "$(gline "$r")" ]; then ok "G11 the GRANT line equals the reference's"; else no "G11 the GRANT line differs from the reference's"; fi
+      if [ "$(glinecmp "$d")" = "$(glinecmp "$r")" ]; then ok "G11 the GRANT line equals the reference's"; else no "G11 the GRANT line differs from the reference's"; fi
       if [ "$(sort -u "$d/state/.granted.$UIDV")" = "$(sort -u "$r/state/.granted.$UIDV")" ]; then ok "G11 .granted.<uid> equals the reference's"
       else no "G11 .granted.<uid> differs from the reference's"; fi
     fi
@@ -573,13 +750,13 @@ suite() {
     got=$(tcount "$d" grant-helper-internet)
     if [ "$got" = 1 ]; then ok "G12 one TIMING grant-helper-internet line"; else no "G12 $got TIMING grant-helper-internet lines"; fi
     if [ -n "$rf" ]; then
-      r=$(newcase) || return 2; g12_fixture "$r"; run_fn "$rf" "$sh" "$r" "$UIDV"
+      r=$(newcase) || return 2; g12_fixture "$r"; ref_compat "$r"; run_fn "$rf" "$sh" "$r" "$UIDV"
       if [ "$got" = 1 ] && [ "$(sort "$d/helper.internet.in")" = "$(refdflt "$r" | sort)" ]; then
         ok "G12 the INTERNET helper's stdin equals the reference's default grants"
       else no "G12 the INTERNET helper's stdin differs from the reference's default grants"; fi
       if [ "$(vcalls "$d" grant internet declines)" = "$(slines "$r")" ]; then ok "G12 the calls, helper lines included, equal the reference's"
       else no "G12 the calls differ from the reference's: $(diff <(slines "$r") <(vcalls "$d" grant internet declines) | tr '\n' ' ')"; fi
-      if [ "$(gline "$d")" = "$(gline "$r")" ]; then ok "G12 the GRANT line equals the reference's"
+      if [ "$(glinecmp "$d")" = "$(glinecmp "$r")" ]; then ok "G12 the GRANT line equals the reference's"
       else no "G12 the GRANT line is '$(gline "$d")', the reference's '$(gline "$r")'"; fi
       if [ "$(sort -u "$d/state/.granted.$UIDV")" = "$(sort -u "$r/state/.granted.$UIDV")" ]; then ok "G12 .granted.<uid> equals the reference's"
       else no "G12 .granted.<uid> differs from the reference's"; fi
@@ -602,10 +779,10 @@ suite() {
       if [ "$(sort -u "$d/state/.granted.$UIDV" 2>/dev/null)" = "$G12_REC" ]; then ok "G13 $m: .granted.<uid> equals the frozen record"
       else no "G13 $m: .granted.<uid> differs from the frozen record"; fi
       if [ -n "$rf" ]; then
-        r=$(newcase) || return 2; g12_fixture "$r"; run_fn "$rf" "$sh" "$r" "$UIDV"
+        r=$(newcase) || return 2; g12_fixture "$r"; ref_compat "$r"; run_fn "$rf" "$sh" "$r" "$UIDV"
         if [ "$(vcalls "$d" grant declines)" = "$(slines "$r")" ]; then ok "G13 $m: the calls equal the reference's"
         else no "G13 $m: the calls differ from the reference's: $(diff <(slines "$r") <(vcalls "$d" grant declines) | tr '\n' ' ')"; fi
-        if [ "$(gline "$d")" = "$(gline "$r")" ]; then ok "G13 $m: the GRANT line equals the reference's"
+        if [ "$(glinecmp "$d")" = "$(glinecmp "$r")" ]; then ok "G13 $m: the GRANT line equals the reference's"
         else no "G13 $m: the GRANT line differs from the reference's"; fi
         if [ "$(sort -u "$d/state/.granted.$UIDV")" = "$(sort -u "$r/state/.granted.$UIDV")" ]; then ok "G13 $m: .granted.<uid> equals the reference's"
         else no "G13 $m: .granted.<uid> differs from the reference's"; fi
@@ -638,10 +815,10 @@ suite() {
     if [ -n "$lastx" ] && [ -n "$firstf" ] && [ "$firstf" -gt "$lastx" ]; then ok "G14 the declines helper starts after every grant, default and helper ended"
     else no "G14 the declines helper started (line ${firstf:-none}) before every grant ended (line ${lastx:-none})"; fi
     if [ -n "$rf" ]; then
-      r=$(newcase) || return 2; g12_fixture "$r"; run_fn "$rf" "$sh" "$r" "$UIDV"
+      r=$(newcase) || return 2; g12_fixture "$r"; ref_compat "$r"; run_fn "$rf" "$sh" "$r" "$UIDV"
       if [ "$(sort "$d/helper.declines.in" 2>/dev/null)" = "$(refdecl "$r")" ]; then ok "G14 the declines helper's stdin equals the reference's flags calls"
       else no "G14 the declines helper's stdin differs from the reference's flags calls: '$(refdecl "$r" | tr '\n' ',')'"; fi
-      if [ "$(gline "$d")" = "$(gline "$r")" ]; then ok "G14 the GRANT line equals the reference's"
+      if [ "$(glinecmp "$d")" = "$(glinecmp "$r")" ]; then ok "G14 the GRANT line equals the reference's"
       else no "G14 the GRANT line is '$(gline "$d")', the reference's '$(gline "$r")'"; fi
     fi
     got=$(leftover "$d")
@@ -671,10 +848,10 @@ suite() {
       if [ "$(sort -u "$d/state/.granted.$UIDV" 2>/dev/null)" = "$G12_REC" ]; then ok "G15 $m: .granted.<uid> equals the frozen record"
       else no "G15 $m: .granted.<uid> differs from the frozen record"; fi
       if [ -n "$rf" ]; then
-        r=$(newcase) || return 2; g12_fixture "$r"; run_fn "$rf" "$sh" "$r" "$UIDV"
+        r=$(newcase) || return 2; g12_fixture "$r"; ref_compat "$r"; run_fn "$rf" "$sh" "$r" "$UIDV"
         if [ "$(vcalls "$d" grant internet)" = "$(slines "$r")" ]; then ok "G15 $m: the calls equal the reference's"
         else no "G15 $m: the calls differ from the reference's: $(diff <(slines "$r") <(vcalls "$d" grant internet) | tr '\n' ' ')"; fi
-        if [ "$(gline "$d")" = "$(gline "$r")" ]; then ok "G15 $m: the GRANT line equals the reference's"
+        if [ "$(glinecmp "$d")" = "$(glinecmp "$r")" ]; then ok "G15 $m: the GRANT line equals the reference's"
         else no "G15 $m: the GRANT line differs from the reference's"; fi
       fi
       got=$(leftover "$d")
@@ -692,10 +869,10 @@ suite() {
     if [ "$got" = 4 ]; then ok "G16 the PKGFILTER call forks its default and its three flags calls"
     else no "G16 the PKGFILTER call forked $got default and flags call(s), want 4"; fi
     if [ -n "$rf" ]; then
-      r=$(newcase) || return 2; g12_fixture "$r"; run_fn "$rf" "$sh" "$r" "$UIDV" com.c 1
+      r=$(newcase) || return 2; g12_fixture "$r"; ref_compat "$r"; run_fn "$rf" "$sh" "$r" "$UIDV" com.c 1
       if [ "$(helperless "$d")" = "$(slines "$r")" ]; then ok "G16 the PKGFILTER call's calls equal the reference's"
       else no "G16 the PKGFILTER call's calls differ from the reference's"; fi
-      if [ "$(gline "$d")" = "$(gline "$r")" ]; then ok "G16 the PKGFILTER call's GRANT line equals the reference's"
+      if [ "$(glinecmp "$d")" = "$(glinecmp "$r")" ]; then ok "G16 the PKGFILTER call's GRANT line equals the reference's"
       else no "G16 the PKGFILTER call's GRANT line differs from the reference's"; fi
     fi
   ;; esac
@@ -715,6 +892,199 @@ suite() {
     if [ "$e" -le 16 ] && [ "$e" -ge 10 ]; then ok "G17 the declines replay keeps 10 to 16 calls in flight ($e)"
     else no "G17 the declines replay had $e calls in flight at once, want 10 to 16 (the window is 16)"; fi
     got=$(grep -c '^S flags d' "$d/calls"); [ "$got" = 22 ] || no "G17 $got declines flags calls, want 22"
+  ;; esac
+
+  # NWP-20270103-03: the three batch files are written once each, with no process per line.
+  case "$only" in *" G18 "*)
+    d=$(newcase) || return 2; g18_fixture "$d" 10 6; : > "$d/jar"; run_fn "$fn" "$sh" "$d" "$UIDV"; harness "$d"
+    n1=$(fcount "$d")
+    r=$(newcase) || return 2; g18_fixture "$r" 40 24; : > "$r/jar"; run_fn "$fn" "$sh" "$r" "$UIDV"; harness "$r"
+    n2=$(fcount "$r")
+    if [ "$n1" = "$n2" ] && [ "$n1" -le "$G18_MAX" ]; then ok "G18 the tool starts do not grow with the lines ($n1 for 10 lines and 6 defaults, $n2 for 40 and 24)"
+    else no "G18 $n1 tool starts for 10 lines and 6 defaults, $n2 for 40 and 24, want the same and at most $G18_MAX"; fi
+    got="$(hruns "$d" grant) $(hruns "$d" internet) $(hruns "$d" declines) $(hruns "$r" grant) $(hruns "$r" internet) $(hruns "$r" declines)"
+    if [ "$got" = "1 1 1 1 1 1" ]; then ok "G18 each run batches all three"; else no "G18 helper runs (grant internet declines, twice) '$got'"; fi
+  ;; esac
+
+  case "$only" in *" G19 "*)
+    for m in 10/6 40/24; do
+      # NWP-20270104-07: at NOWHERE_GRANT_OPS_MIN=1, so the ops batch is written too (the other three do not change).
+      d=$(newcase) || return 2; g18_fixture "$d" "${m%/*}" "${m#*/}"; : > "$d/jar"; echo 1 > "$d/opsmin"; run_fn "$fn" "$sh" "$d" "$UIDV"; harness "$d"
+      g18_want "$d" "${m%/*}" "${m#*/}"
+      for k in plain internet declines ops; do
+        case "$k" in plain) f=helper.raw ;; *) f=helper.$k.raw ;; esac
+        if [ -f "$d/$f" ] && cmp -s "$d/$f" "$d/want.$k"; then ok "G19 $m: the $k batch is byte for byte the frozen one"
+        else no "G19 $m: the $k batch differs from the frozen one: $(diff "$d/want.$k" "$d/$f" 2>&1 | head -3 | tr '\n' ' ')"; fi
+      done
+      if [ -n "$rf" ]; then
+        r=$(newcase) || return 2; g18_fixture "$r" "${m%/*}" "${m#*/}"; ref_compat "$r"; : > "$r/jar"; run_fn "$rf" "$sh" "$r" "$UIDV"
+        for f in helper.raw helper.internet.raw helper.declines.raw; do
+          if [ -f "$d/$f" ] && [ -f "$r/$f" ] && cmp -s "$d/$f" "$r/$f"; then ok "G19 $m: $f is byte for byte the reference's"
+          else no "G19 $m: $f differs from the reference's (or one is missing)"; fi
+        done
+      fi
+    done
+    # The G12 fixture (every batch, its SMS-role keep and refused lines) against the reference, the same way.
+    if [ -n "$rf" ]; then
+      d=$(newcase) || return 2; g12_fixture "$d"; : > "$d/jar"; run_fn "$fn" "$sh" "$d" "$UIDV"; harness "$d"
+      r=$(newcase) || return 2; g12_fixture "$r"; ref_compat "$r"; : > "$r/jar"; run_fn "$rf" "$sh" "$r" "$UIDV"
+      for f in helper.raw helper.internet.raw helper.declines.raw; do
+        if [ -f "$d/$f" ] && [ -f "$r/$f" ] && cmp -s "$d/$f" "$r/$f"; then ok "G19 G12 fixture: $f is byte for byte the reference's"
+        else no "G19 G12 fixture: $f differs from the reference's (or one is missing)"; fi
+      done
+    fi
+  ;; esac
+
+  # A failed write, once per batch file (the mktemp order: 1 the plain batch, 2 its foreground ops, 4 the INTERNET
+  # default, 6 the declines) and per way to fail: rc (nothing written), part (part written, rc 1), short (part, rc 0).
+  # NWP-20270104-07: `1 <way> 2` fails the second write to the first name, the ops batch, at NOWHERE_GRANT_OPS_MIN=1.
+  case "$only" in *" G20 "*)
+    if [ -n "$rf" ]; then r=$(newcase) || return 2; g1_fixture "$r"; ref_compat "$r"; run_fn "$rf" "$sh" "$r" "$UIDV"; fi
+    for m in "1 rc" "1 part" "1 short" "2 short" "4 rc" "4 short" "6 part" "6 short" "1 rc 2" "1 part 2" "1 short 2"; do
+      wn=${m%% *}; wm=${m#* }; wm=${wm%% *}
+      case "$m" in *" 2") wk=ops; want="1 1 1 0" ;; 1*|2*) wk=plain; want="1 0 1 0" ;; 4*) wk=internet; want="1 0 1 0" ;; 6*) wk=declines; want="1 1 0 0" ;; esac
+      d=$(newcase) || return 2; g1_fixture "$d"; : > "$d/jar"; echo "$m" > "$d/wfail"
+      [ "$wk" != ops ] || echo 1 > "$d/opsmin"
+      run_fn "$fn" "$sh" "$d" "$UIDV"; harness "$d"
+      if [ "$(cat "$d/wfailed" 2>/dev/null)" != "$m" ]; then no "G20 $wk $m: the write did not fail once (harness: '$(cat "$d/wfailed" 2>/dev/null | tr '\n' ',')')"; continue; fi
+      got="$(hruns "$d" grant) $(hruns "$d" internet) $(hruns "$d" declines) $(hruns "$d" ops)"
+      # With no plain run the stub names the INTERNET run `grant`: its stdin must then be the defaults alone.
+      case "$wk" in
+        plain) [ "$(sort "$d/helper.in" 2>/dev/null)" = "$G1_INET" ] || got="$got (the grant-mode stdin is not the defaults alone)" ;;
+        internet|ops) [ "$(sort "$d/helper.in" 2>/dev/null)" = "$G1_PLAIN" ] || got="$got (the grant-mode stdin is not the plain batch)" ;;
+      esac
+      if [ "$got" = "$want" ]; then ok "G20 $wk $m: no helper for that batch"; else no "G20 $wk $m: helper runs (grant internet declines ops) '$got', want '$want'"; fi
+      got="$(fbline "$d")|$(kfb "$d" internet)|$(kfb "$d" declines)|$(kfb "$d" ops)"
+      if [ "$got" = "|||" ]; then ok "G20 $wk $m: no fallback line"; else no "G20 $wk $m: fallback lines '$got'"; fi
+      got=$(vcalls "$d" grant internet declines)
+      if [ "$got" = "$G1_WANT" ]; then ok "G20 $wk $m: the calls equal G1's frozen set"
+      else no "G20 $wk $m: the calls differ from G1's frozen set: $(diff <(echo "$G1_WANT") <(echo "$got") | tr '\n' ' ')"; fi
+      if [ "$(gline "$d")" = "$G1_GRANT" ]; then ok "G20 $wk $m: the GRANT line equals G1's"; else no "G20 $wk $m: the GRANT line is '$(gline "$d")'"; fi
+      if [ "$(sort -u "$d/state/.granted.$UIDV" 2>/dev/null)" = "$G1_REC" ]; then ok "G20 $wk $m: .granted.<uid> equals G1's frozen record"
+      else no "G20 $wk $m: .granted.<uid> is '$(sort -u "$d/state/.granted.$UIDV" 2>/dev/null | tr '\n' ' ')'"; fi
+      if [ -n "$rf" ]; then
+        if [ "$got" = "$(slines "$r")" ]; then ok "G20 $wk $m: the calls equal the reference's"; else no "G20 $wk $m: the calls differ from the reference's"; fi
+        if [ "$(glinecmp "$d")" = "$(glinecmp "$r")" ]; then ok "G20 $wk $m: the GRANT line equals the reference's"; else no "G20 $wk $m: the GRANT line differs from the reference's"; fi
+        if [ "$(sort -u "$d/state/.granted.$UIDV")" = "$(sort -u "$r/state/.granted.$UIDV")" ]; then ok "G20 $wk $m: .granted.<uid> equals the reference's"
+        else no "G20 $wk $m: .granted.<uid> differs from the reference's"; fi
+      fi
+      got=$(leftover "$d")
+      if [ -z "$got" ]; then ok "G20 $wk $m: no batch file is left in \$STATE"; else no "G20 $wk $m: left in \$STATE: $got"; fi
+    done
+  ;; esac
+
+  # NWP-20270104-07: the appop:, flagged deny: and foreground-op lines in one ops run, at or above the threshold.
+  case "$only" in *" G21 "*)
+    d=$(newcase) || return 2; g21_fixture "$d"; echo "grant com.e android.permission.RECORD_AUDIO" > "$d/fail"
+    : > "$d/jar"; echo 1 > "$d/opsmin"; run_fn "$fn" "$sh" "$d" "$UIDV"; harness "$d"
+    got=$(hruns "$d" ops)
+    if [ "$got" = 1 ] && [ "$(cat "$d/helper.ops.argv" 2>/dev/null)" = "$d/jar|/system/bin np.GrantPerms $UIDV ops" ]; then
+      ok "G21 one ops run, CLASSPATH the jar, arguments /system/bin np.GrantPerms <uid> ops"
+    else no "G21 $got ops run(s), argv '$(tr '\n' ' ' 2>/dev/null < "$d/helper.ops.argv")'"; fi
+    got=$(grep -c -e '^S appops ' -e '^S revoke ' "$d/calls"); got=${got:-0}
+    if [ "$got" = 0 ]; then ok "G21 no appops or revoke call is forked"; else no "G21 $got appops or revoke call(s) forked: $(grep -e '^S appops ' -e '^S revoke ' "$d/calls" | tr '\n' ',')"; fi
+    if [ -f "$d/helper.ops.raw" ] && [ "$(cat "$d/helper.ops.raw")" = "$G21_OPS" ] && [ "$(tail -c 1 "$d/helper.ops.raw" | od -An -c | tr -d ' ')" = '\n' ]; then
+      ok "G21 the ops stdin is byte for byte the frozen batch (allow and revoke in file order, then the fg of the ok lines)"
+    else no "G21 the ops stdin is '$(tr '\n' ',' 2>/dev/null < "$d/helper.ops.raw")'"; fi
+    got=$(grep -c '^fg com\.e ' "$d/helper.ops.in" 2>/dev/null); got=${got:-0}
+    if [ "$got" = 0 ]; then ok "G21 no fg line for the no grant line"; else no "G21 a fg line for the no grant line"; fi
+    he=$(grep -n '^E helper grant ' "$d/calls" | cut -d: -f1); e=$(grep -n '^S helper ops ' "$d/calls" | head -1 | cut -d: -f1)
+    if [ -n "$he" ] && [ -n "$e" ] && [ "$e" -gt "$he" ]; then ok "G21 the ops run starts after the grant run ended"
+    else no "G21 the ops run (line ${e:-none}) started before the grant run ended (line ${he:-none})"; fi
+    got=$(tcount "$d" grant-helper-ops)
+    if [ "$got" = 1 ]; then ok "G21 one TIMING grant-helper-ops line"; else no "G21 $got TIMING grant-helper-ops lines"; fi
+    got="$(fbline "$d")|$(kfb "$d" internet)|$(kfb "$d" declines)|$(kfb "$d" ops)"
+    if [ "$got" = "|||" ]; then ok "G21 no fallback line"; else no "G21 fallback lines '$got'"; fi
+    got=$(opsline "$d")
+    if [ "$got" = "[roamd] GRANT ops: 6 line(s) -> helper (min 1)" ]; then ok "G21 one GRANT ops line: 6 lines, helper, min 1"
+    else no "G21 the GRANT ops line(s) are '$(echo "$got" | tr '\n' '|')'"; fi
+    if [ "$(gline "$d")" = "$G1_GRANT" ]; then ok "G21 the GRANT line equals the frozen one"; else no "G21 the GRANT line is '$(gline "$d")', want '$G1_GRANT'"; fi
+    if [ "$(sort -u "$d/state/.granted.$UIDV" 2>/dev/null)" = "$G1_REC" ]; then ok "G21 .granted.<uid> equals the frozen record"
+    else no "G21 .granted.<uid> is '$(sort -u "$d/state/.granted.$UIDV" 2>/dev/null | tr '\n' ' ')'"; fi
+    if [ -n "$rf" ]; then
+      r=$(newcase) || return 2; g21_fixture "$r"; ref_compat "$r"; cp "$d/fail" "$r/fail"; : > "$r/jar"; run_fn "$rf" "$sh" "$r" "$UIDV"
+      if [ "$(vcalls "$d" grant internet declines ops | grep -v ' foreground$')" = "$(vcalls "$r" grant internet declines | grep -v ' foreground$')" ]; then
+        ok "G21 the calls other than the foreground ops equal the reference's"
+      else no "G21 the calls differ from the reference's: $(diff <(vcalls "$r" grant internet declines | grep -v ' foreground$') <(vcalls "$d" grant internet declines ops | grep -v ' foreground$') | tr '\n' ' ')"; fi
+      if [ "$(glinecmp "$d")" = "$(glinecmp "$r")" ]; then ok "G21 the GRANT line equals the reference's"
+      else no "G21 the GRANT line is '$(gline "$d")', the reference's '$(gline "$r")'"; fi
+      if [ "$(sort -u "$d/state/.granted.$UIDV")" = "$(sort -u "$r/state/.granted.$UIDV")" ]; then ok "G21 .granted.<uid> equals the reference's"
+      else no "G21 .granted.<uid> differs from the reference's"; fi
+    fi
+    got=$(leftover "$d")
+    if [ -z "$got" ]; then ok "G21 no batch file is left in \$STATE"; else no "G21 left in \$STATE: $got"; fi
+  ;; esac
+
+  case "$only" in *" G22 "*)
+    if [ -n "$rf" ]; then r=$(newcase) || return 2; g21_fixture "$r"; ref_compat "$r"; : > "$r/jar"; run_fn "$rf" "$sh" "$r" "$UIDV"; fi
+    for m in rc3 short usage; do
+      case "$m" in usage) want=rc2 ;; *) want=$m ;; esac
+      d=$(newcase) || return 2; g21_fixture "$d"; : > "$d/jar"; echo 1 > "$d/opsmin"; echo "$m" > "$d/hmode.ops"
+      run_fn "$fn" "$sh" "$d" "$UIDV"; harness "$d"
+      got="$(fbline "$d")|$(kfb "$d" internet)|$(kfb "$d" declines)|$(kfb "$d" ops)"
+      if [ "$got" = "|||[roamd] GRANT helper fallback (ops): $want (lines=6)" ]; then ok "G22 $m: one ops fallback line, $want"
+      else no "G22 $m: the fallback lines are '$got', want one (ops): $want (lines=6)"; fi
+      got=$(vcalls "$d" grant internet declines)
+      if [ "$got" = "$G22_WANT" ]; then ok "G22 $m: the calls equal the frozen set"
+      else no "G22 $m: the calls differ from the frozen set: $(diff <(echo "$G22_WANT") <(echo "$got") | tr '\n' ' ')"; fi
+      if [ "$(gline "$d")" = "$G22_GRANT" ]; then ok "G22 $m: the GRANT line equals the frozen one"; else no "G22 $m: the GRANT line is '$(gline "$d")'"; fi
+      if [ "$(sort -u "$d/state/.granted.$UIDV" 2>/dev/null)" = "$G1_REC" ]; then ok "G22 $m: .granted.<uid> equals the frozen record"
+      else no "G22 $m: .granted.<uid> differs from the frozen record"; fi
+      if [ -n "$rf" ]; then
+        if [ "$got" = "$(vcalls "$r" grant internet declines)" ]; then ok "G22 $m: the calls equal the reference's"; else no "G22 $m: the calls differ from the reference's"; fi
+        if [ "$(glinecmp "$d")" = "$(glinecmp "$r")" ]; then ok "G22 $m: the GRANT line equals the reference's"; else no "G22 $m: the GRANT line differs from the reference's"; fi
+        if [ "$(sort -u "$d/state/.granted.$UIDV")" = "$(sort -u "$r/state/.granted.$UIDV")" ]; then ok "G22 $m: .granted.<uid> equals the reference's"
+        else no "G22 $m: .granted.<uid> differs from the reference's"; fi
+      fi
+      got=$(leftover "$d")
+      if [ -z "$got" ]; then ok "G22 $m: no batch file is left in \$STATE"; else no "G22 $m: left in \$STATE: $got"; fi
+    done
+  ;; esac
+
+  case "$only" in *" G23 "*)
+    n1=""; n2=""
+    for m in 3/1/2 12/4/8; do
+      d=$(newcase) || return 2; g23_fixture "$d" ${m//\// }; : > "$d/jar"; echo 1 > "$d/opsmin"; run_fn "$fn" "$sh" "$d" "$UIDV"; harness "$d"
+      got=$(grep -c -e '^S appops ' -e '^S revoke ' "$d/calls"); got=${got:-0}
+      if [ "$got" = 0 ]; then ok "G23 $m: no appops or revoke call is forked"; else no "G23 $m: $got appops or revoke call(s) forked"; fi
+      k=$(( $(echo "$m" | tr '/' '+') ))
+      got="$(hruns "$d" ops) $(wc -l < "$d/helper.ops.in" 2>/dev/null | tr -d ' ')"
+      if [ "$got" = "1 $k" ]; then ok "G23 $m: one ops run of $k lines"; else no "G23 $m: ops runs and lines '$got', want '1 $k'"; fi
+      case "$(gline "$d")" in "[roamd] GRANT -> $((k + 1)) perms "*) ok "G23 $m: the GRANT line counts the allow and revoke lines and the grants" ;;
+        *) no "G23 $m: the GRANT line is '$(gline "$d")'" ;; esac
+      if [ -z "$n1" ]; then n1=$(fcount "$d"); else n2=$(fcount "$d"); fi
+    done
+    if [ "$n1" = "$n2" ] && [ "$n1" -le $((G18_MAX + 2)) ]; then ok "G23 the tool starts do not grow with the ops lines ($n1 for 6, $n2 for 24)"
+    else no "G23 $n1 tool starts for 6 ops lines, $n2 for 24, want the same and at most $((G18_MAX + 2))"; fi
+  ;; esac
+
+  case "$only" in *" G24 "*)
+    # The G1 fixture: 1 appop: line, 1 flagged deny: line and 3 plain lines with a foreground op, 5 in all.
+    for m in 5 6 - abc; do
+      d=$(newcase) || return 2; g1_fixture "$d"; : > "$d/jar"; [ "$m" = - ] || echo "$m" > "$d/opsmin"
+      run_fn "$fn" "$sh" "$d" "$UIDV"; harness "$d"
+      case "$m" in 5) want="helper (min 5)"; k=1 ;; 6) want="forks (min 6)"; k=0 ;; *) want="forks (min 40)"; k=0 ;; esac
+      got=$(opsline "$d")
+      if [ "$got" = "[roamd] GRANT ops: 5 line(s) -> $want" ]; then ok "G24 MIN=$m: the GRANT ops line says 5 lines, $want"
+      else no "G24 MIN=$m: the GRANT ops line(s) are '$(echo "$got" | tr '\n' '|')', want 5 line(s) -> $want"; fi
+      got=$(hruns "$d" ops)
+      if [ "$got" = "$k" ]; then ok "G24 MIN=$m: $k ops run(s)"; else no "G24 MIN=$m: $got ops run(s), want $k"; fi
+      if [ "$k" = 0 ]; then
+        got=$(vcalls "$d" grant internet declines)
+        if [ "$got" = "$G1_WANT" ]; then ok "G24 MIN=$m: the calls equal G1's frozen set"
+        else no "G24 MIN=$m: the calls differ from G1's frozen set: $(diff <(echo "$G1_WANT") <(echo "$got") | tr '\n' ' ')"; fi
+      else got=$(vcalls "$d" grant internet declines ops); fi
+      if [ "$(gline "$d")" = "$G1_GRANT" ]; then ok "G24 MIN=$m: the GRANT line equals G1's"; else no "G24 MIN=$m: the GRANT line is '$(gline "$d")'"; fi
+      if [ "$(sort -u "$d/state/.granted.$UIDV" 2>/dev/null)" = "$G1_REC" ]; then ok "G24 MIN=$m: .granted.<uid> equals G1's frozen record"
+      else no "G24 MIN=$m: .granted.<uid> differs from G1's frozen record"; fi
+      if [ -n "$rf" ]; then
+        r=$(newcase) || return 2; g1_fixture "$r"; ref_compat "$r"; : > "$r/jar"; run_fn "$rf" "$sh" "$r" "$UIDV"
+        if [ "$got" = "$(vcalls "$r" grant internet declines)" ]; then ok "G24 MIN=$m: the calls equal the reference's"; else no "G24 MIN=$m: the calls differ from the reference's"; fi
+        if [ "$(glinecmp "$d")" = "$(glinecmp "$r")" ]; then ok "G24 MIN=$m: the GRANT line equals the reference's"; else no "G24 MIN=$m: the GRANT line differs from the reference's"; fi
+        if [ "$(sort -u "$d/state/.granted.$UIDV")" = "$(sort -u "$r/state/.granted.$UIDV")" ]; then ok "G24 MIN=$m: .granted.<uid> equals the reference's"
+        else no "G24 MIN=$m: .granted.<uid> differs from the reference's"; fi
+      fi
+    done
   ;; esac
 
   [ "$QUIET" = yes ] || echo "  -- [$sh] $PASS ok, $FAILN failed"
@@ -800,7 +1170,51 @@ mutant "H10: the SMS-role keep is skipped in the batch" G14 \
 mutant "H11: a short declines answer is accepted" G15 \
   '/^grant_perms_for() {$/,/^}$/s/^    \[ "\$_hi" = "\$5" \] || _ghc=short$/    [ "$_hi" = "$5" ] || [ "${6:-}" = declines ] || _ghc=short/'
 mutant "H12: the declines replay forks without the window" G17 \
-  '/^  # The fallback: the same subshell as the loop above, byte for byte, one per batched line\.$/,/^  done < "\$_gdb"$/{/^    gwin_add \$!$/d;}'
+  '/^  # The fallback: the same subshell as the loop above, byte for byte, one per batched line\. NWP-20270103-03/,/^  done$/{/^    gwin_add \$!$/d;}'
+# NWP-20270103-03: the batch writes, once per file.
+mutant "L1: the plain batch written by printf per line again" G18 \
+  '/^grant_perms_for() {$/,/^}$/s/^      _ghbt="\$_ghbt\$gpkg \$gperm\$NL"; /      printf %s "$gpkg" >> "$_ghb"; printf %s "$op" >> "$_gho"; &/'
+mutant "L2: the INTERNET batch written by printf per line again" G18 \
+  '/^grant_perms_for() {$/,/^}$/s/^    if \[ -n "\$_gib" \]; then _gibt=/    if [ -n "$_gib" ]; then printf %s "$dpkg" >> "$_gib"; _gibt=/'
+mutant "L3: the declines batch written by printf per line again" G18 \
+  '/^grant_perms_for() {$/,/^}$/s/^    if \[ -n "\$_gdb" \]; then _gdbt=/    if [ -n "$_gdb" ]; then printf %s "$gpkg" >> "$_gdb"; _gdbt=/'
+mutant "L4: one foreground-op line dropped from _gho" G8 \
+  '/^grant_perms_for() {$/,/^}$/s/ _ghot="\$_ghot\${op:--}\$NL";/ [ "$op" = CAMERA ] || _ghot="$_ghot${op:--}$NL";/'
+mutant "L5: a failed plain write still runs the helper" G20 \
+  '/^grant_perms_for() {$/,/^}$/s/^\(    grant_batch_write "\$_ghb" "\$_ghbt" && grant_batch_write "\$_gho" "\$_ghot"\) || _ghw=1$/\1 || :/'
+mutant "L5i: a failed INTERNET write still runs the helper" G20 \
+  '/^grant_perms_for() {$/,/^}$/s/ grant_batch_write "\$_gib" "\$_gibt" || _giw=1$/ grant_batch_write "$_gib" "$_gibt" || :/'
+mutant "L5d: a failed declines write still runs the helper" G20 \
+  '/^grant_perms_for() {$/,/^}$/s/ grant_batch_write "\$_gdb" "\$_gdbt" || _gdw=1$/ grant_batch_write "$_gdb" "$_gdbt" || :/'
+mutant "L6: a failed plain write logs a fallback line" G20 \
+  '/^grant_perms_for() {$/,/^}$/s/^    if \[ "\$_ghw" = 1 \]; then _ghc=-$/    if [ "$_ghw" = 1 ]; then _ghc=wfail/'
+mutant "L6i: a failed INTERNET write logs a fallback line" G20 \
+  '/^grant_perms_for() {$/,/^}$/s/ grant_batch_write "\$_gib" "\$_gibt" || _giw=1$/ grant_batch_write "$_gib" "$_gibt" || { _giw=1; _ghc=wfail; }/'
+mutant "L6d: a failed declines write logs a fallback line" G20 \
+  '/^grant_perms_for() {$/,/^}$/s/ grant_batch_write "\$_gdb" "\$_gdbt" || _gdw=1$/ grant_batch_write "$_gdb" "$_gdbt" || { _gdw=1; _ghc=wfail; }/'
+mutant "L7: the size check after the write removed" G20 \
+  '/^grant_perms_for() {$/,/^}$/s/^    \[ "\$((_bz + 0))" = "\${#2}" \]$/    :/'
+# NWP-20270104-07: the ops run.
+mutant "O1: an appop: line forks in the loop on the ops path (G21)" G21 \
+  '/^grant_perms_for() {$/,/^}$/{/^            if \[ -n "\$_ghb" \]; then _gopt="\${_gopt}allow /d;}'
+mutant "O1: an appop: line forks in the loop on the ops path (G23)" G23 \
+  '/^grant_perms_for() {$/,/^}$/{/^            if \[ -n "\$_ghb" \]; then _gopt="\${_gopt}allow /d;}'
+mutant "O2: an ok line's foreground op forks on the ops path" G21 \
+  '/^grant_perms_for() {$/,/^}$/{/^        if \[ "\$_gopx" = 1 \]; then _gopt="\${_gopt}fg /d;}'
+mutant "O3: a no line's foreground op is batched" G21 \
+  '/^grant_perms_for() {$/,/^}$/s/^          \*) continue ;;$/          *) ;;/'
+mutant "O4: an ops ok for revoke is not counted" G21 \
+  '/^grant_perms_for() {$/,/^}$/s/^          revoke) echo x >> "\$_gn"; echo "\$_ogp" >> "\$_gok" ;;$/          revoke) ;;/'
+mutant "O5: a short ops answer is accepted" G22 \
+  '/^grant_perms_for() {$/,/^}$/s/^    \[ "\$_hi" = "\$5" \] || _ghc=short$/    [ "$_hi" = "$5" ] || [ "${6:-}" = ops ] || _ghc=short/'
+mutant "O6: a failed ops write logs a fallback line" G20 \
+  '/^grant_perms_for() {$/,/^}$/s/^    else _ghc=-$/    else _ghc=wfail/'
+mutant "O7: the ops run starts before the grant run" G21 \
+  '/^grant_perms_for() {$/,/^}$/s/^  if \[ -n "\$_ghb" \] && \[ "\$_ghn" -gt 0 \]; then$/  [ -z "$_ghb" ] || grant_ops_run\n&/'
+mutant "O8: the threshold ignored" G24 \
+  '/^grant_perms_for() {$/,/^}$/s/^    \[ "\$_gops" -lt "\$_gopmin" \] || _gopx=1$/    _gopx=1/'
+mutant "O9: >= made >" G24 \
+  '/^grant_perms_for() {$/,/^}$/s/^    \[ "\$_gops" -lt "\$_gopmin" \] || _gopx=1$/    [ "$_gops" -le "$_gopmin" ] || _gopx=1/'
 mutant "control: a comment's wording" - \
   's/^# queued, waits the OLDEST and drops it\./# queued, waits the FIRST and drops it./'
 [ "$MFAIL" = 0 ] || { echo "test-grant-window: a mutant was not convicted (or the control was)"; exit 1; }

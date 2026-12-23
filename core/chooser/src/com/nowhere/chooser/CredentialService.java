@@ -213,21 +213,8 @@ public class CredentialService extends Service {
         if (intent != null && intent.getBooleanExtra("claims", false)) {
             new Thread(() -> {
                 try {
-                    AppClaim.applyFromFile(this, android.os.UserHandle.myUserId());
-                    // NWP-20260912-06: then say what WE hold, for the NEXT seal to publish. AFTER the apply,
-                    // never before, so this cycle’s claim record is what AppHeld reads to avoid asking for a
-                    // package another handset already holds.
-                    //
-                    // ⚠ THE PUBLISHED LIST IS ALWAYS ONE CYCLE OLD, BY CONSTRUCTION, and an earlier version of
-                    // this comment denied it ("the producer’s tick IS the seal’s tick"). roamd reads the held
-                    // list BEFORE the pushes and kicks this service AFTER them, so what a seal publishes is
-                    // what the producer computed at the end of the previous cycle. That is the feature’s
-                    // latency and the product decision already accepts it; what it is not is an invariant.
-                    //
-                    // ⚠ And the kick itself is gated on $CLAIMSOUT existing, which only the BARE-VAULT push
-                    // creates -- so a cycle whose vault push is skipped or refused does not refresh at all.
-                    // The login seed in UnarchiveService is what keeps a session from starting blind.
-                    AppHeld.refresh(this);
+                    // NWP-20270102-18: apply, announce and refresh run as ONE serialized cycle (claimsCycle).
+                    claimsCycle(this, android.os.UserHandle.myUserId());
                     // NWP-20260913-05 (#151): and relay this session’s next alarm to the gate while we still
                     // can. See relayNextAlarm below for why it has to happen HERE and not at the lock.
                     relayNextAlarm(this, "post-seal");
@@ -338,6 +325,411 @@ public class CredentialService extends Service {
             finishUnit();
         }
         return START_NOT_STICKY;
+    }
+
+    /**
+     * Serializes {@link #claimsCycle}. Every "claims" kick starts its own thread, and two can overlap.
+     */
+    private static final Object CLAIMS_CYCLE_LOCK = new Object();
+
+    /**
+     * One "claims" cycle: apply the seal's claim record, announce the holds it landed on apps used here, tell the user
+     * about each release ask it answered (NWP-20270103-10, {@link #completeReleaseAsks}), then refresh the held list.
+     * NWP-20270102-18 runs them under ONE lock. applyFromFile and AppHeld each lock only their own call, and that is
+     * not enough: thread A applies a new hold of an app and has not announced it yet; thread B
+     * applies the same record, finds the hold already in the receipt, and refreshes the held list, which drops the app
+     * because another device holds it; A then reads a list without the app, and neither thread tells the user.
+     */
+    static void claimsCycle(Context ctx, int userId) {
+        synchronized (CLAIMS_CYCLE_LOCK) {
+            AppClaim.Result applied = AppClaim.applyFromFile(ctx, userId);
+            // NWP-20270102-18: tell the user about a hold that landed on an app they opened here. BEFORE
+            // AppHeld.refresh: the held list as it stood before this cycle is "the apps used here".
+            announceHolds(ctx, userId, applied);
+            // NWP-20270103-11: then let go of a held app another phone asked for, by ReleaseHonour's rule. BEFORE
+            // AppHeld.refresh: AppHeld.release records the package's release floor, so this refresh does not add
+            // the app back and the next seal does not republish its claim.
+            honourReleaseAsks(ctx);
+            // NWP-20270103-10: then tell the user an app they asked another device to let go of can open here.
+            completeReleaseAsks(ctx, userId);
+            // NWP-20260912-06: then say what WE hold, for the NEXT seal to publish. AFTER the apply,
+            // never before, so this cycle’s claim record is what AppHeld reads to avoid asking for a
+            // package another handset already holds.
+            //
+            // ⚠ THE PUBLISHED LIST IS ALWAYS ONE CYCLE OLD, BY CONSTRUCTION, and an earlier version of
+            // this comment denied it ("the producer’s tick IS the seal’s tick"). roamd reads the held
+            // list BEFORE the pushes and kicks this service AFTER them, so what a seal publishes is
+            // what the producer computed at the end of the previous cycle. That is the feature’s
+            // latency and the product decision already accepts it; what it is not is an invariant.
+            //
+            // ⚠ And the kick itself is gated on $CLAIMSOUT existing, which only the BARE-VAULT push
+            // creates -- so a cycle whose vault push is skipped or refused does not refresh at all.
+            // The login seed in UnarchiveService is what keeps a session from starting blind.
+            AppHeld.refresh(ctx);
+        }
+    }
+
+    /**
+     * NWP-20270102-18: one notification per app this cycle's apply HELD that the user opened in this session, once per
+     * hold (backlog §C, "A HOLD LANDS SILENTLY ON AN APP THE USER IS USING"). {@link AppHoldNotice} decides which and the
+     * words; this method does the Android half. Only {@link #claimsCycle} calls it, under its lock.
+     *
+     * usedHere is {@code AppHeld.heldNow}: the apps opened here since sign-in or their last release, read BEFORE this
+     * cycle's {@code AppHeld.refresh}. The noticed set is files/{@value AppHoldNotice#FILE}, pruned against what is still
+     * claimed elsewhere, so a later hold of a released app is announced again. A package this cycle released
+     * ({@code applied.released}, set even when a hold of another package failed) has its notice cancelled and leaves
+     * the noticed set.
+     *
+     * ORDER. The released packages' notices are cancelled FIRST, each on its own, before any file is read or written:
+     * applyFromFile has already cleared them from its receipt, so no later cycle reports that release again, and a
+     * failed write must not leave their notices standing. Then every package the pruning drops from the noticed file,
+     * and every PENDING package of the file, has its notice cancelled too.
+     *
+     * A CANCEL THAT FAILS (RF-006, RF-007). Every cancel is attempted. A package whose cancel failed is written to the
+     * file as PENDING ({@link AppHoldNotice#PENDING}), not as noticed, and this call then posts nothing and logs the
+     * fixed failure line. The next cycle cancels a pending package again. Pending is not noticed: when a pending
+     * package is held again by the time a later cycle runs, that cycle announces it, and its post REPLACES the stale
+     * notice (same tag, same id) instead of cancelling it, so the new notice names the new holder. That later hold is
+     * found by the claim record AND this session's receipt ({@link AppClaim#holdsOnRecord}), not by
+     * {@code applied.held}: applyFromFile reports a hold once, and it may have landed in a cycle that posted nothing.
+     * The claim alone is not enough, because the framework can refuse the hold (RF-008). A notice that the rollback below cannot cancel stays noticed, because it is up.
+     *
+     * Then every notification is built, the noticed file is written
+     * (tmp + rename), and only then does the user see anything: a file that cannot be written posts nothing. A post that
+     * fails cancels what this call posted and takes back only this call's additions from the file; the pruning stands,
+     * so a released package's next hold is announced. All of it is in one try, and a failure logs one fixed line. No log
+     * line names a package, a label or a device: the counts only.
+     *
+     * No content intent: Profile reaches its held-apps screen only through its Apps menu, and no EXTRA_OPEN value
+     * opens it, so a tap on the notice only dismisses it (auto-cancel).
+     */
+    static void announceHolds(Context ctx, int userId, AppClaim.Result applied) {
+        if (applied == null) return;
+        java.util.List<String> posted = new java.util.ArrayList<>();
+        android.app.NotificationManager nm = null;
+        java.io.File f = null;
+        byte[] previous = null; // the file's bytes before this call; null when it did not exist
+        java.util.Set<String> before = null; // the noticed set as this call read it
+        java.util.Set<String> pendingBefore = null; // the pending cancels as this call read them
+        java.util.Set<String> noticed = null; // the noticed set as this call wrote it
+        java.util.LinkedHashMap<String, android.app.Notification> built = new java.util.LinkedHashMap<>();
+        boolean wrote = false;
+        try {
+            f = new java.io.File(ctx.getFilesDir(), AppHoldNotice.FILE);
+            java.util.List<String> released = applied.released;
+            if (applied.held.isEmpty() && released.isEmpty() && !f.exists()) return;
+            nm = ctx.getSystemService(android.app.NotificationManager.class);
+            if (nm == null) throw new IllegalStateException();
+            // The releases FIRST, apart from the file: a failed write below must not leave a released app's notice up.
+            // Each cancel is attempted; the ones that fail are kept for the file, below.
+            java.util.Set<String> uncancelled = new java.util.LinkedHashSet<>();
+            for (String pkg : released) {
+                try { nm.cancel(pkg, AppHoldNotice.NOTIF_ID); } catch (Throwable bad) { uncancelled.add(pkg); }
+            }
+            java.util.Set<String> usedHere = new java.util.HashSet<>(AppHeld.heldNow(ctx));
+            if (f.exists()) previous = java.nio.file.Files.readAllBytes(f.toPath());
+            String text = previous == null ? null : new String(previous, java.nio.charset.StandardCharsets.UTF_8);
+            before = AppHoldNotice.parse(text);
+            pendingBefore = AppHoldNotice.parsePending(text);
+            // An unreadable claim record says nothing about what is still held: keep the noticed set as it is.
+            java.util.Map<String, String> claims = AppClaim.claimsForScreen(ctx);
+            noticed = claims == null ? new java.util.LinkedHashSet<>(before)
+                    : AppHoldNotice.prune(before, claims.keySet());
+            noticed.removeAll(released); // released: held elsewhere no more, whatever the record says
+            // This cycle's holds, then a pending package that is claimed elsewhere again AND on this session's receipt:
+            // held again since its release, and not announced, because its stale notice is pending, not noticed
+            // (RF-007). The claim alone is not a hold: the framework may have refused it, and only an accepted hold
+            // writes a receipt line (RF-008). An unreadable receipt proves no hold, so it announces nothing here.
+            java.util.List<String> heldAgain = new java.util.ArrayList<>(applied.held);
+            java.util.List<String> onRecord = pendingBefore.isEmpty() || claims == null
+                    ? null : AppClaim.holdsOnRecord(ctx, userId);
+            if (onRecord != null) {
+                for (String pkg : pendingBefore) {
+                    if (claims.containsKey(pkg) && onRecord.contains(pkg) && !released.contains(pkg)) heldAgain.add(pkg);
+                }
+            }
+            java.util.List<String> announce = AppHoldNotice.toAnnounce(heldAgain, usedHere, noticed);
+            java.util.Map<String, String> names = announce.isEmpty()
+                    ? java.util.Collections.<String, String>emptyMap() : AppClaim.namesForScreen(ctx);
+            android.content.pm.PackageManager pm = ctx.getPackageManager();
+            for (String pkg : announce) {
+                CharSequence label;
+                try {
+                    label = pm.getApplicationLabel(pm.getApplicationInfo(pkg, 0));
+                } catch (android.content.pm.PackageManager.NameNotFoundException gone) {
+                    continue; // not installed for this user: nothing to announce
+                }
+                String title = AppHoldNotice.title(label.toString(), names.get(pkg));
+                built.put(pkg, new android.app.Notification.Builder(ctx, AppHoldNotice.CHANNEL)
+                        .setSmallIcon(R.drawable.ic_backup_warn)
+                        .setContentTitle(title)
+                        .setContentText(AppHoldNotice.body())
+                        .setStyle(new android.app.Notification.BigTextStyle().bigText(AppHoldNotice.body()))
+                        .setAutoCancel(true)
+                        .build());
+            }
+            // A package pruned from the file is held elsewhere no more, and a pending one has a stale notice up:
+            // cancel both. A package about to be posted is skipped, because its post replaces the stale notice.
+            java.util.Set<String> stale = new java.util.LinkedHashSet<>();
+            for (String pkg : before) if (!noticed.contains(pkg)) stale.add(pkg);
+            stale.addAll(pendingBefore);
+            stale.removeAll(released);
+            stale.removeAll(built.keySet());
+            for (String pkg : stale) {
+                try { nm.cancel(pkg, AppHoldNotice.NOTIF_ID); } catch (Throwable bad) { uncancelled.add(pkg); }
+            }
+            if (!uncancelled.isEmpty()) {
+                // A stale notice may still be up: keep its package PENDING for the next cycle, and post nothing. A
+                // package that was skipped above for its post keeps its stale notice too, so it stays pending.
+                java.util.Set<String> pending = new java.util.LinkedHashSet<>(uncancelled);
+                for (String pkg : built.keySet()) if (pendingBefore.contains(pkg)) pending.add(pkg);
+                noticed.removeAll(pending);
+                if (!noticed.equals(before) || !pending.equals(pendingBefore)) {
+                    writeNoticed(f, AppHoldNotice.render(noticed, pending));
+                }
+                throw new IllegalStateException();
+            }
+            noticed.addAll(built.keySet());
+            // The file FIRST, with no pending line left. Nothing below this line runs when the write fails.
+            if (!noticed.equals(before) || !pendingBefore.isEmpty()) {
+                writeNoticed(f, AppHoldNotice.render(noticed)); wrote = true;
+            }
+            if (!built.isEmpty()) {
+                nm.createNotificationChannel(new android.app.NotificationChannel(AppHoldNotice.CHANNEL,
+                        AppHoldNotice.CHANNEL_NAME, android.app.NotificationManager.IMPORTANCE_DEFAULT));
+            }
+            for (java.util.Map.Entry<String, android.app.Notification> e : built.entrySet()) {
+                nm.notify(e.getKey(), AppHoldNotice.NOTIF_ID, e.getValue());
+                posted.add(e.getKey());
+            }
+            int nAnnounced = posted.size();
+            int nNoticed = noticed.size();
+            android.util.Log.i("NowhereChooser", "hold notice: announced=" + nAnnounced + " noticed=" + nNoticed
+                    + " (NWP-20270102-18)");
+        } catch (Throwable t) {
+            java.util.Set<String> stillUp = new java.util.HashSet<>(); // posted, and the cancel failed
+            if (nm != null) {
+                for (String pkg : posted) {
+                    try { nm.cancel(pkg, AppHoldNotice.NOTIF_ID); } catch (Throwable bad) { stillUp.add(pkg); }
+                }
+            }
+            if (wrote) {
+                // Take back only this call's additions, so the packages whose notice was cancelled are announced
+                // again. The pruning stands: a package dropped as released stays dropped, or its next hold is
+                // filtered out as already noticed. A notice whose cancel failed is still up, so it stays noticed.
+                // A pending package that was never posted keeps its stale notice, so it stays pending.
+                // When nothing else changed, the previous bytes go back as they were.
+                try {
+                    java.util.Set<String> keep = new java.util.LinkedHashSet<>(noticed);
+                    for (String pkg : built.keySet()) if (!stillUp.contains(pkg)) keep.remove(pkg);
+                    java.util.Set<String> pending = new java.util.LinkedHashSet<>();
+                    for (String pkg : built.keySet()) {
+                        if (pendingBefore.contains(pkg) && !posted.contains(pkg)) pending.add(pkg);
+                    }
+                    if (keep.equals(before) && pending.equals(pendingBefore)) {
+                        if (previous == null) f.delete();
+                        else writeNoticed(f, new String(previous, java.nio.charset.StandardCharsets.UTF_8));
+                    } else {
+                        writeNoticed(f, AppHoldNotice.render(keep, pending));
+                    }
+                } catch (Throwable ignore) { }
+            }
+            android.util.Log.w("NowhereChooser", "hold notice failed: nothing announced (NWP-20270102-18)");
+        }
+    }
+
+    /**
+     * NWP-20270103-11: the holder's half of remote release, the Android half of {@link ReleaseHonour} (its class
+     * comment states the rule and why). Only {@link #claimsCycle} calls it, under its lock.
+     *
+     * It reads files/{@value ReleaseHonour#ASKS_IN} (absent or unreadable = no asks) and keeps the asks for apps this
+     * phone holds ({@code AppHeld.heldNow}). When one is left, it asks the daemon once for GET-SEAL-LANDED and once for
+     * GET-SYNC-STATUS (both lock-free, bounded; no answer = no landed save and not clean, so nothing is let go), and
+     * reads the usage events once. Usage events it cannot read let nothing go: unknown use is not "not used". Each
+     * HONOUR goes through {@code AppHeld.release}, the same call as Profile's Release, never releaseAll. Nothing is
+     * shown on this phone. The log lines carry counts only, never a package or a unit.
+     */
+    static void honourReleaseAsks(Context ctx) {
+        try {
+            String text = null;
+            try {
+                java.io.File f = new java.io.File(ctx.getFilesDir(), ReleaseHonour.ASKS_IN);
+                if (f.isFile()) {
+                    text = new String(java.nio.file.Files.readAllBytes(f.toPath()), java.nio.charset.StandardCharsets.UTF_8);
+                }
+            } catch (Throwable unreadable) {
+                text = null; // an unreadable file is no asks: nothing is let go
+            }
+            java.util.List<String> asks = ReleaseHonour.parseAsks(text);
+            if (asks.isEmpty()) return;
+            java.util.List<String> mine = new java.util.ArrayList<>(asks);
+            mine.retainAll(AppHeld.heldNow(ctx));
+            int let = 0, inUse = 0, unsaved = 0;
+            if (!mine.isEmpty()) {
+                long landedS = ReleaseHonour.landedSeconds(DaemonSocket.roundTrip("GET-SEAL-LANDED\n", 8000));
+                boolean clean = ReleaseHonour.clean(DaemonSocket.roundTrip("GET-SYNC-STATUS\n", 8000));
+                java.util.Map<String, java.util.List<ReleaseHonour.Event>> events = foregroundEvents(ctx, mine);
+                if (events == null) {
+                    android.util.Log.w("NowhereChooser", "release asks: " + asks.size()
+                            + " for this device, none let go: the usage events cannot be read");
+                    return;
+                }
+                for (String pkg : mine) {
+                    ReleaseHonour.Verdict v = ReleaseHonour.verdict(pkg, events.get(pkg), landedS, clean);
+                    if (v == ReleaseHonour.Verdict.HONOUR) {
+                        AppHeld.release(ctx, pkg);
+                        let++;
+                    } else if (v == ReleaseHonour.Verdict.IN_USE) {
+                        inUse++;
+                    } else {
+                        unsaved++;
+                    }
+                }
+            }
+            android.util.Log.i("NowhereChooser", "release asks: " + asks.size() + " for this device, " + let
+                    + " let go, " + inUse + " in use, " + unsaved + " not saved yet");
+        } catch (Throwable t) {
+            android.util.Log.w("NowhereChooser", "release asks: failed, nothing more let go this cycle");
+        }
+    }
+
+    /**
+     * NWP-20270103-11: the foreground events (resume, pause, stop) of {@code pkgs} over ReleaseHonour's window, per
+     * package in time order, from ONE UsageStatsManager.queryEvents; null when they cannot be read (no manager, a
+     * null result, an error). A package with no such event has no entry.
+     */
+    static java.util.Map<String, java.util.List<ReleaseHonour.Event>> foregroundEvents(Context ctx,
+            java.util.Collection<String> pkgs) {
+        try {
+            android.app.usage.UsageStatsManager usm = ctx.getSystemService(android.app.usage.UsageStatsManager.class);
+            if (usm == null) return null; // not "no usage": see AppHeld's NULL-manager note
+            long now = System.currentTimeMillis();
+            android.app.usage.UsageEvents ue = usm.queryEvents(now - ReleaseHonour.WINDOW_MS, now);
+            if (ue == null) return null;
+            java.util.Map<String, java.util.List<ReleaseHonour.Event>> out = new java.util.HashMap<>();
+            android.app.usage.UsageEvents.Event e = new android.app.usage.UsageEvents.Event();
+            while (ue.hasNextEvent()) {
+                ue.getNextEvent(e);
+                String p = e.getPackageName();
+                if (p == null || !pkgs.contains(p)) continue;
+                ReleaseHonour.Event ev = ReleaseHonour.foreground(e.getEventType(), e.getTimeStamp());
+                if (ev == null) continue;
+                java.util.List<ReleaseHonour.Event> l = out.get(p);
+                if (l == null) out.put(p, l = new java.util.ArrayList<>());
+                l.add(ev);
+            }
+            return out;
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    /**
+     * NWP-20270103-10: the completion of a remote release ask (backlog §C, "REMOTE RELEASE — ask the handset that holds
+     * an app to let go of it"). For each LIVE ask of files/{@value ReleaseAsk#FILE} whose package the claim record no
+     * longer lists ({@link ReleaseAsk#completed}): post one notice saying the app can open here, cancel that package's
+     * hold notice, and write the list without the ask. Only {@link #claimsCycle} calls it, under its lock, right after
+     * {@link #announceHolds}.
+     *
+     * The record is read with {@code AppClaim.claimsForScreen}, which returns null for an UNREADABLE record, and never
+     * with {@code claimedElsewhere}, which reads that as empty: an unreadable record must complete nothing, or every
+     * ask would read as answered. The list is read and written under the {@code ReleaseAsk.class} monitor, the lock
+     * ProfileActivity's Ask takes for its own read-modify-rename, so neither writer loses the other's change.
+     *
+     * The record alone does not say the app can open HERE. This device lets go of its own hold of the app only when it
+     * applies the record, and it can keep it: a refused release, the data barrier (AppClaim.release skips an app the
+     * barrier holds), or a receipt it cannot read. So a package also needs a READABLE receipt that no longer lists it
+     * ({@code AppClaim.holdsOnRecord}, null when unreadable) and must not be suspended now ({@code AppClaim.heldNow}).
+     * A package that fails either check keeps its ask and gets no notice; a later cycle that finds it released posts
+     * once.
+     *
+     * Per package, in this order: the post, the cancel, the write. A failure stops the call and keeps the ask, so the
+     * next cycle tries again; a repeated post replaces the same notice (the package is the TAG, {@link ReleaseAsk#NOTIF_ID}
+     * the id). A package no longer installed for this user leaves the list with no notice. No log line names a package,
+     * a label or a device: the counts only.
+     */
+    static void completeReleaseAsks(Context ctx, int userId) {
+        try {
+            java.io.File f = new java.io.File(ctx.getFilesDir(), ReleaseAsk.FILE);
+            int live;
+            int done = 0;
+            synchronized (ReleaseAsk.class) {
+                if (!f.exists()) return;
+                String text = readReleaseAsks(f);
+                if (text == null) throw new java.io.IOException();
+                long now = System.currentTimeMillis() / 1000L;
+                live = ReleaseAsk.liveCount(text, now);
+                java.util.Map<String, String> claims = AppClaim.claimsForScreen(ctx);
+                java.util.Set<String> claimed = claims == null ? null : claims.keySet();
+                java.util.List<String> completed = ReleaseAsk.completed(text, claimed, now);
+                java.util.List<String> onRecord = completed.isEmpty() ? null : AppClaim.holdsOnRecord(ctx, userId);
+                if (onRecord == null) completed.clear(); // the receipt cannot be read: no local release is proven
+                for (java.util.Iterator<String> it = completed.iterator(); it.hasNext(); ) {
+                    String pkg = it.next();
+                    if (onRecord.contains(pkg) || AppClaim.heldNow(ctx, userId, pkg)) it.remove(); // still held here
+                }
+                if (!completed.isEmpty()) {
+                    android.app.NotificationManager nm = ctx.getSystemService(android.app.NotificationManager.class);
+                    if (nm == null) throw new IllegalStateException();
+                    android.content.pm.PackageManager pm = ctx.getPackageManager();
+                    nm.createNotificationChannel(new android.app.NotificationChannel(AppHoldNotice.CHANNEL,
+                            AppHoldNotice.CHANNEL_NAME, android.app.NotificationManager.IMPORTANCE_DEFAULT));
+                    for (String pkg : completed) {
+                        CharSequence label = null;
+                        try {
+                            label = pm.getApplicationLabel(pm.getApplicationInfo(pkg, 0));
+                        } catch (android.content.pm.PackageManager.NameNotFoundException gone) {
+                            // not installed for this user: nothing to open, so no notice; the ask still leaves the list
+                        }
+                        if (label != null) {
+                            nm.notify(pkg, ReleaseAsk.NOTIF_ID, new android.app.Notification.Builder(ctx,
+                                    AppHoldNotice.CHANNEL)
+                                    .setSmallIcon(R.drawable.ic_backup_warn)
+                                    .setContentTitle(ReleaseAsk.noticeTitle(label.toString()))
+                                    .setContentText(ReleaseAsk.NOTICE_BODY)
+                                    .setStyle(new android.app.Notification.BigTextStyle().bigText(ReleaseAsk.NOTICE_BODY))
+                                    .setAutoCancel(true)
+                                    .build());
+                        }
+                        nm.cancel(pkg, AppHoldNotice.NOTIF_ID);
+                        text = ReleaseAsk.without(text, pkg);
+                        writeNoticed(f, text);
+                        done++;
+                    }
+                }
+            }
+            android.util.Log.i("NowhereChooser", "release asks: " + live + " live, " + done + " completed"
+                    + " (NWP-20270103-10)");
+        } catch (Throwable t) {
+            android.util.Log.w("NowhereChooser", "release asks failed: the asks are kept (NWP-20270103-10)");
+        }
+    }
+
+    /**
+     * NWP-20270103-10: the release asks' file as its raw UTF-8 text: "" when absent, null when present but unreadable.
+     * Raw, never line by line: BufferedReader.readLine also ends a line at a lone carriage return, where the agent's
+     * fileReleaseAsks splits on newline only. A line the agent skips must reach ReleaseAsk.parse whole, so it is
+     * skipped here too and a rewrite drops it. ProfileActivity's Ask reads the file through this too.
+     */
+    static String readReleaseAsks(java.io.File f) {
+        if (!f.exists()) return "";
+        try {
+            return new String(java.nio.file.Files.readAllBytes(f.toPath()), java.nio.charset.StandardCharsets.UTF_8);
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    /** Replace {@code f} with {@code text}: a sibling .tmp file, then an atomic rename. Leaves no .tmp file behind. */
+    private static void writeNoticed(java.io.File f, String text) throws java.io.IOException {
+        java.io.File tmp = new java.io.File(f.getParentFile(), f.getName() + ".tmp");
+        try {
+            java.nio.file.Files.write(tmp.toPath(), text.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            java.nio.file.Files.move(tmp.toPath(), f.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+                    java.nio.file.StandardCopyOption.ATOMIC_MOVE);
+        } finally {
+            if (tmp.isFile()) tmp.delete();
+        }
     }
 
     private void setCredential(String pw) {

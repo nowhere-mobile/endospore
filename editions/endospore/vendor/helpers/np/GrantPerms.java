@@ -65,11 +65,58 @@ import java.nio.charset.StandardCharsets;
 //   6. that PackageManagerShellCommand's set-permission-flags passes checkAdjustPolicyFlagPermission=true for these
 //      user flags, so this helper asks the service for exactly what the forked `pm` call asked.
 //
+//
+// NWP-20270104-06 (the same row, docs/backlog.md section B "A sign-in starts a process for nearly every step, and on a
+// phone where a process start is expensive that roughly doubles the sign-in"): a third mode, `ops`, for the sign-in's
+// last per-line forks in grant_perms_for. Before it roamd forked one subshell plus one `cmd appops set ... allow` per
+// allowlisted appop: line, one `pm revoke ... INTERNET` per flagged deny: line and, after the grant helper's answer,
+// one `cmd appops set ... foreground` per `ok` line with a foreground op. This mode makes those calls in one process.
+//
+//   CLASSPATH=/system_ext/framework/nowhere-grantperms.jar app_process /system/bin np.GrantPerms <userId> ops < batch
+//
+// stdin: one tagged line each, three fields split on whitespace:
+//   allow <pkg> <op>     what `cmd appops set --user <userId> <pkg> <op> allow` does
+//   fg <pkg> <op>        what `cmd appops set --user <userId> <pkg> <op> foreground` does
+//   revoke <pkg> <perm>  what `pm revoke --user <userId> <pkg> <perm>` does
+// stdout: for line i (1-based) `ok <i>`, or `no <i> <Word>` (an exception's simple class name, unwrapped, or NoUid when
+// the package has no uid in that user), then the next line; exit 0 at EOF. Any other first field or field count is
+// `no <i> IllegalArgumentException` and makes no call. It never prints a package, an op, a permission or a message.
+// Everything is resolved before stdin is read: the binders "appops", "package" and "permissionmgr" (`ERR noservice`,
+// exit 3, if any is null), then IAppOpsService.setMode(int, int, String, int), IPackageManager.getPackageUid (the
+// (String, long, int) form, else (String, int, int)), revokeRuntimePermission's two forms as the declines mode resolves
+// them, and the statics AppOpsManager.strOpToOp and strDebugOpToOp (`ERR nomethod`, exit 4, if setMode, both
+// getPackageUid forms, both revoke forms or either static is missing). The other setup answers are the grant mode's.
+// Per allow or fg line, as AppOpsService's shell `set` does: the op code is strOpToOp(op) (the `android:` names), else
+// strDebugOpToOp(op) (FINE_LOCATION and the other debug names); the uid is getPackageUid(pkg,
+// MATCH_UNINSTALLED_PACKAGES, userId), and a negative uid is `no <i> NoUid` with no setMode call; then setMode(code,
+// uid, pkg, MODE_ALLOWED or MODE_FOREGROUND). The shell also takes a decimal op number between those two lookups; this
+// mode does not, because roamd never writes one. A revoke line calls revokeRuntimePermission(pkg, perm, "default:0",
+// userId, null), else (pkg, perm, userId, null), and here its throw IS the answer. A jar older than this mode answers
+// `ERR usage`, exit 2, so roamd falls back to the per-line forks with one `GRANT helper fallback (ops)` line.
+//
+// Run as uid 0 by roamd, as the other modes are.
+//
+// THE BUILD HOST MUST VERIFY, for the ops mode, on the same tree:
+//   7. the exact AIDL signatures of IAppOpsService.setMode (frameworks/base/core/java/com/android/internal/app/
+//      IAppOpsService.aidl: (int code, int uid, String packageName, int mode)) and IPackageManager.getPackageUid
+//      (frameworks/base/core/java/android/content/pm/IPackageManager.aidl: (String packageName, long flags, int
+//      userId) on current trees, (String, int, int) on older ones).
+//   8. that AppOpsService.Shell's `set` with a package resolves the op as AppOpsManager.strOpToOp, then
+//      strDebugOpToOp, and the uid with getPackageUid(pkg, MATCH_UNINSTALLED_PACKAGES, user), and then calls
+//      setMode(op, uid, pkg, mode), so this mode asks the service for exactly what the forked `cmd appops set` asked.
+//   9. that AppOpsManager.MODE_ALLOWED is 0, MODE_FOREGROUND is 4 and PackageManager.MATCH_UNINSTALLED_PACKAGES is
+//      0x2000.
+//  10. that a uid 0 caller passes setMode's MANAGE_APP_OPS_MODES check (enforceManageAppOpsModes) for another user's
+//      package, and that endospore.te's appops_service and package_service finds cover the two new lookups.
+//
 // The binder calls are made by reflection so roam-helpers/run.sh can compile this file against small fakes.
 public final class GrantPerms {
     static final String DEVICE_DEFAULT = "default:0"; // VirtualDeviceManager.PERSISTENT_DEVICE_ID_DEFAULT
     static final int FLAG_USER_SET = 1; // PackageManager.FLAG_PERMISSION_USER_SET
     static final int FLAG_USER_FIXED = 2; // PackageManager.FLAG_PERMISSION_USER_FIXED
+    static final int MODE_ALLOWED = 0; // AppOpsManager.MODE_ALLOWED
+    static final int MODE_FOREGROUND = 4; // AppOpsManager.MODE_FOREGROUND
+    static final int MATCH_UNINSTALLED_PACKAGES = 0x2000; // PackageManager.MATCH_UNINSTALLED_PACKAGES
 
     public static void main(String[] a) {
         System.exit(run(a, System.in, System.out));
@@ -77,15 +124,18 @@ public final class GrantPerms {
 
     static int run(String[] a, InputStream in, PrintStream out) {
         try {
-            if (a.length != 1 && !(a.length == 2 && "declines".equals(a[1]))) {
+            if (a.length != 1 && !(a.length == 2 && ("declines".equals(a[1]) || "ops".equals(a[1])))) {
                 out.println("ERR usage");
                 return 2;
             }
-            boolean declines = a.length == 2;
+            boolean declines = a.length == 2 && "declines".equals(a[1]);
+            boolean ops = a.length == 2 && "ops".equals(a[1]);
             int userId = Integer.parseInt(a[0]);
-            Object b = Class.forName("android.os.ServiceManager").getMethod("getService", String.class)
-                    .invoke(null, "permissionmgr");
-            if (b == null) {
+            Method get = Class.forName("android.os.ServiceManager").getMethod("getService", String.class);
+            Object b = get.invoke(null, "permissionmgr");
+            Object bao = ops ? get.invoke(null, "appops") : null; // NWP-20270104-06: the ops mode's two binders
+            Object bpk = ops ? get.invoke(null, "package") : null;
+            if (b == null || (ops && (bao == null || bpk == null))) {
                 out.println("ERR noservice");
                 return 3;
             }
@@ -94,6 +144,9 @@ public final class GrantPerms {
             Class<?> pm = Class.forName("android.permission.IPermissionManager");
             if (declines) {
                 return declines(pm, mgr, userId, in, out);
+            }
+            if (ops) {
+                return ops(pm, mgr, bao, bpk, userId, in, out);
             }
             Method m4 = find(pm, String.class, String.class, String.class, int.class);
             Method m3 = m4 != null ? null : find(pm, String.class, String.class, int.class);
@@ -175,6 +228,92 @@ public final class GrantPerms {
         }
         out.flush();
         return 0;
+    }
+
+    // The ops mode (NWP-20270104-06). Every service and method is resolved before stdin is read.
+    static int ops(Class<?> pm, Object mgr, Object bao, Object bpk, int userId, InputStream in, PrintStream out)
+            throws Exception {
+        Class<?> ib = Class.forName("android.os.IBinder");
+        Class<?> ao = Class.forName("com.android.internal.app.IAppOpsService");
+        Object aops = Class.forName("com.android.internal.app.IAppOpsService$Stub").getMethod("asInterface", ib)
+                .invoke(null, bao);
+        Class<?> ip = Class.forName("android.content.pm.IPackageManager");
+        Object pkgs = Class.forName("android.content.pm.IPackageManager$Stub").getMethod("asInterface", ib)
+                .invoke(null, bpk);
+        Class<?> aom = Class.forName("android.app.AppOpsManager");
+        Method setMode = method(ao, "setMode", int.class, int.class, String.class, int.class);
+        Method uidL = method(ip, "getPackageUid", String.class, long.class, int.class);
+        Method uidI = uidL != null ? null : method(ip, "getPackageUid", String.class, int.class, int.class);
+        Method rv5 = method(pm, "revokeRuntimePermission", String.class, String.class, String.class, int.class,
+                String.class);
+        Method rv4 = rv5 != null ? null : method(pm, "revokeRuntimePermission", String.class, String.class, int.class,
+                String.class);
+        Method strOp = method(aom, "strOpToOp", String.class);
+        Method strDebugOp = method(aom, "strDebugOpToOp", String.class);
+        if (setMode == null || (uidL == null && uidI == null) || (rv5 == null && rv4 == null) || strOp == null
+                || strDebugOp == null) {
+            out.println("ERR nomethod");
+            return 4;
+        }
+        BufferedReader r = new BufferedReader(new InputStreamReader(in, StandardCharsets.UTF_8));
+        int i = 0;
+        for (String line; (line = r.readLine()) != null;) {
+            i++;
+            String[] f = line.trim().split("\\s+");
+            String no = null;
+            try {
+                if (f.length != 3) {
+                    throw new IllegalArgumentException();
+                }
+                if ("revoke".equals(f[0])) {
+                    if (rv5 != null) {
+                        rv5.invoke(mgr, f[1], f[2], DEVICE_DEFAULT, userId, null);
+                    } else {
+                        rv4.invoke(mgr, f[1], f[2], userId, null);
+                    }
+                } else {
+                    int mode;
+                    if ("allow".equals(f[0])) {
+                        mode = MODE_ALLOWED;
+                    } else if ("fg".equals(f[0])) {
+                        mode = MODE_FOREGROUND;
+                    } else {
+                        throw new IllegalArgumentException();
+                    }
+                    int code = opCode(strOp, strDebugOp, f[2]);
+                    int uid;
+                    if (uidL != null) {
+                        uid = (Integer) uidL.invoke(pkgs, f[1], (long) MATCH_UNINSTALLED_PACKAGES, userId);
+                    } else {
+                        uid = (Integer) uidI.invoke(pkgs, f[1], MATCH_UNINSTALLED_PACKAGES, userId);
+                    }
+                    if (uid < 0) {
+                        no = "NoUid";
+                    } else {
+                        setMode.invoke(aops, code, uid, f[1], mode);
+                    }
+                }
+            } catch (Throwable t) {
+                no = name(t);
+            }
+            out.println(no == null ? "ok " + i : "no " + i + " " + no);
+        }
+        out.flush();
+        return 0;
+    }
+
+    // An op name as AppOpsService's shell `set` resolves it: the `android:` name, else the debug name.
+    static int opCode(Method strOp, Method strDebugOp, String op) {
+        try {
+            return (Integer) strOp.invoke(null, op);
+        } catch (Throwable t) {
+            // not an `android:` name
+        }
+        try {
+            return (Integer) strDebugOp.invoke(null, op);
+        } catch (Throwable t) {
+            throw new IllegalArgumentException();
+        }
     }
 
     // The flags word roamd's declines pass allows, as a FLAG_PERMISSION_* mask; 0 for any other word.

@@ -175,7 +175,7 @@ final class SheetDialog {
         GatePalette p = GatePalette.active();
         Dialog dlg = new Dialog(ctx);
         LinearLayout panel = panel(ctx, p);
-        panel.addView(toneIcon(ctx, p, m.tone));
+        panel.addView(toneIcon(ctx, p, m));
         panel.addView(title(ctx, p, m.title), topMargin(ctx, 12));
         TextView context = text(ctx, m.context, 14, p.muted);
         panel.addView(context, topMargin(ctx, 4));
@@ -300,7 +300,7 @@ final class SheetDialog {
             dialog.setCanceledOnTouchOutside(true);
             GatePalette p = GatePalette.active();
             panel.removeAllViews();
-            panel.addView(toneIcon(ctx, p, m.tone));
+            panel.addView(toneIcon(ctx, p, m));
             panel.addView(title(ctx, p, m.title), topMargin(ctx, 12));
             panel.addView(text(ctx, m.context, 14, p.muted), topMargin(ctx, 4));
             for (PopupSheet.Line l : m.lines) if (l != null) panel.addView(line(ctx, p, l, dialog, null), topMargin(ctx, 4));
@@ -394,7 +394,10 @@ final class SheetDialog {
         return t;
     }
 
-    private static View toneIcon(Context ctx, GatePalette p, PopupSheet.Tone tone) {
+    /** The round tone icon. A routine notice (PopupSheet.Confirm.notice) draws the warning's "!" on p.warn: its
+     *  message says something did not go through, so a check would read as success (NWP-20270101-20). */
+    private static View toneIcon(Context ctx, GatePalette p, PopupSheet.Confirm m) {
+        PopupSheet.Tone tone = m.tone == PopupSheet.Tone.ROUTINE && m.notice ? PopupSheet.Tone.WARNING : m.tone;
         int colour = tone == PopupSheet.Tone.WARNING ? p.warn
                 : tone == PopupSheet.Tone.DESTRUCTIVE ? p.danger : p.accent;
         String glyph = tone == PopupSheet.Tone.WARNING ? "!" : tone == PopupSheet.Tone.DESTRUCTIVE ? "×" : "✓";

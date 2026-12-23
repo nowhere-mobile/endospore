@@ -17,7 +17,13 @@ public final class OtaCardCases {
     }
 
     static void shown(String name, String head, boolean want) {
-        check("installShown: " + name, OtaCard.installShown(head) == want, OtaCard.installShown(head));
+        check("installShown: " + name, OtaCard.installShown(head, false) == want, OtaCard.installShown(head, false));
+    }
+
+    // NWP-20270101-08: with a held "Sign out & install" request (preparing) Install update is never offered.
+    static void shownPreparing(String name, String head, boolean preparing, boolean want) {
+        boolean got = OtaCard.installShown(head, preparing);
+        check("installShown preparing=" + preparing + ": " + name, got == want, got);
     }
 
     static void started(String name, String reply, boolean want) {
@@ -38,6 +44,9 @@ public final class OtaCardCases {
         shown("UNKNOWN", "UNKNOWN", false);
         shown("empty", "", false);
         shown("null", null, false);
+        shownPreparing("AVAIL while preparing", "AVAIL", true, false);
+        shownPreparing("AVAIL not preparing", "AVAIL", false, true);
+        shownPreparing("FAILED not preparing", "FAILED", false, true);
 
         started("OK", "OK", true);
         started("BUSY", "BUSY", true);
@@ -88,11 +97,11 @@ public final class OtaCardCases {
         int re = rb < 0 ? -1 : src.indexOf("private static String otaApplyPhase(", rb);
         String r = rb >= 0 && re > rb ? src.substring(rb, re) : "";
         check("pin: renderOtaStatus asks OtaCard.installShown",
-                r.contains("install.setVisibility(OtaCard.installShown(head) ? View.VISIBLE : View.GONE);")
+                r.contains("install.setVisibility(OtaCard.installShown(head, preparing) ? View.VISIBLE : View.GONE);")
                         && !r.contains("\"AVAIL\".equals(head) || \"FAILED\".equals(head)"),
                 r.isEmpty() ? "renderOtaStatus not found" : "inline or absent");
         check("pin: a shown Install is enabled",
-                r.contains("if (OtaCard.installShown(head)) install.setEnabled(true);"), "absent");
+                r.contains("if (OtaCard.installShown(head, preparing)) install.setEnabled(true);"), "absent");
 
         System.out.println(fails == 0 ? "OK" : fails + " FAILED");
         System.exit(fails == 0 ? 0 : 1);

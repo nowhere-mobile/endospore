@@ -281,6 +281,95 @@ EOF_ROWS
   eq S11 "$(cat "$rec")" "$(sed 's/^secure long_press_timeout 600$/secure long_press_timeout 900/' "$t/old")" "a null row carries its old line"
   x=$(cat "$lg"); case "$x" in *'rows=18 captured=17 carried=1 '*) res S11 0 "the null row counts as carried" ;; *) res S11 1 "the null row is not counted as carried" ;; esac
 
+  # S12 (NWP-20270103-07): the surface's bytes. prefs.out and the log equal frozen expected bytes for each input and,
+  # when origin/main's roamd is readable, equal what origin/main's sroam_surface writes for the same input. date is
+  # fixed so the log lines compare byte for byte.
+  local r18="" w18="" i=0 sk vv off cr=$'\r' vals12
+  vals12=('wifi,custom(com.x/.Outer$Tile)' '3\0$HOME `id`' 'a b  c ' '' "1$cr" '\\' '-1' '1.5' '$(x)' '"q"' "'s'" \
+          '%s%n' '600' '1' '0' '150' '110' '1')
+  while IFS= read -r sk; do
+    set -- $sk
+    vv=${vals12[$i]}; i=$((i+1))
+    r18="$1 $2 $vv"$'\n'"$r18"
+    w18="${w18}sroam=$1 $2 $vv"$'\n'
+  done <<< "$ROWS18"
+  r18="secure off_list v"$'\n'"$r18"
+  s12run() {  # s12run <lib> <prefs.out> <log>: sroam_surface under the shell under test, date fixed.
+    LOG="$3" SROAM_LIST="$LIST" "$sh" -c '. "$1"; date() { echo D; }; sroam_surface "$2" "$3"' x "$1" "$ud" "$2"
+  }
+  s12() {  # s12 <label> <record|-> <prefs.out|-> <expected prefs.out|-> <expected n>; - is an absent file.
+    local lab="$1" r="$2" p="$3" wp="$4" n="$5"
+    fresh; rm -f "$pf"
+    [ "$r" = - ] || printf '%s' "$r" > "$rec"
+    [ "$p" = - ] || printf '%s' "$p" > "$pf"
+    s12run "$lib" "$pf" "$lg"
+    if [ "$wp" = - ]; then [ ! -e "$pf" ]; res S12 $? "$lab: prefs.out stays absent"
+    else printf '%s' "$wp" > "$t/s12.want"; cmp -s "$pf" "$t/s12.want"; res S12 $? "$lab: prefs.out equals the expected bytes"; fi
+    printf '[roamd] settings-roam: surfaced %s row(s) D\n' "$n" > "$t/s12.wantlog"
+    cmp -s "$lg" "$t/s12.wantlog"; res S12 $? "$lab: the log equals the expected line"
+    [ -n "$REFLIB" ] || return 0
+    rm -f "$t/s12.ref" "$t/s12.reflog"; : > "$t/s12.reflog"
+    [ "$p" = - ] || printf '%s' "$p" > "$t/s12.ref"
+    s12run "$REFLIB" "$t/s12.ref" "$t/s12.reflog"
+    if [ ! -e "$pf" ] && [ ! -e "$t/s12.ref" ]; then res S12 0 "$lab: absent, as origin/main leaves it"
+    else cmp -s "$pf" "$t/s12.ref"; res S12 $? "$lab: prefs.out equals origin/main's bytes"; fi
+    cmp -s "$lg" "$t/s12.reflog"; res S12 $? "$lab: the log equals origin/main's"
+  }
+  s12 "all eighteen rows, in list order" "$r18" $'idle=5\n' $'idle=5\n'"$w18" 18
+  s12 "a subset" $'secure long_press_timeout 600\nsystem screen_off_timeout 300000\nsecure sysui_qs_tiles a,b\n' \
+    $'idle=5\n' $'idle=5\nsroam=secure sysui_qs_tiles a,b\nsroam=system screen_off_timeout 300000\nsroam=secure long_press_timeout 600\n' 3
+  s12 "a duplicated row: the first wins" $'secure long_press_timeout first\nsecure tts_default_rate 1\nsecure long_press_timeout second\n' \
+    $'idle=5\n' $'idle=5\nsroam=secure long_press_timeout first\nsroam=secure tts_default_rate 1\n' 2
+  s12 "a row not on the list" $'secure off_list v\nglobal sysui_qs_tiles g\nsecure tts_default_pitch 110\n' \
+    $'idle=5\n' $'idle=5\nsroam=secure tts_default_pitch 110\n' 1
+  s12 "malformed rows" $'secure sysui_qs_tiles\nsecure  long_press_timeout 1\n secure long_press_timeout 2\nsecure long_press_timeoutX 3\n\nsystem screen_off_timeout a b?\nsecure tts_default_rate \n' \
+    $'idle=5\n' $'idle=5\nsroam=system screen_off_timeout a b?\nsroam=secure tts_default_rate \n' 2
+  s12 "a record with no trailing newline" $'secure off_list v\nsecure tts_default_pitch 110' \
+    $'idle=5\n' $'idle=5\nsroam=secure tts_default_pitch 110\n' 1
+  s12 "an empty prefs.out" $'secure sysui_qs_tiles a,b\nsecure tts_default_pitch 110\n' \
+    '' $'sroam=secure sysui_qs_tiles a,b\nsroam=secure tts_default_pitch 110\n' 2
+  s12 "an absent prefs.out" $'secure sysui_qs_tiles a,b\nsecure tts_default_pitch 110\n' \
+    - $'sroam=secure sysui_qs_tiles a,b\nsroam=secure tts_default_pitch 110\n' 2
+  s12 "a prefs.out with no trailing newline" $'secure sysui_qs_tiles a,b\nsecure tts_default_pitch 110\n' \
+    'idle=5' $'idle=5\nsroam=secure sysui_qs_tiles a,b\nsroam=secure tts_default_pitch 110\n' 2
+  s12 "no listed row, prefs.out absent" $'secure off_list v\nglobal tts_default_pitch 1\n' - - 0
+  s12 "no listed row, prefs.out with no trailing newline" $'secure off_list v\n' 'idle=5' 'idle=5' 0
+
+  # S13 (NWP-20270103-07): the surface's process starts do not grow with the rows. tail, cat, head, printf, sed, grep and
+  # cut become functions that count each call (a function wins over bash's and dash's printf builtin). With prefs.out
+  # non-empty the count is the same for 18 found rows as for 1, and at most 3: the list path's printf, one tail, one
+  # cat. A record with no listed row runs no tail and no cat.
+  local cl="$t/count-lib.sh" cnt="$t/count" c18 c1 c0 w
+  { cat "$lib"
+    for w in tail cat head printf sed grep cut; do printf '%s() { echo %s >> "$CNT"; command %s "$@"; }\n' "$w" "$w" "$w"; done
+  } > "$cl"
+  s13() {  # s13 <record>: prints the count file after one sroam_surface on prefs.out idle=5
+    fresh; printf '%s' "$1" > "$rec"; printf 'idle=5\n' > "$pf"; : > "$cnt"
+    CNT="$cnt" LOG="$lg" SROAM_LIST="$LIST" "$sh" -c '. "$1"; sroam_surface "$2" "$3"' x "$cl" "$ud" "$pf"
+    cat "$cnt"
+  }
+  c18=$(s13 "$r18"); c1=$(s13 $'secure tts_default_pitch 110\n'); c0=$(s13 $'secure off_list v\n')
+  eq S13 "$(printf '%s\n' "$c18" | grep -c .)" "$(printf '%s\n' "$c1" | grep -c .)" "18 found rows start as many tools as 1 found row"
+  [ "$(printf '%s\n' "$c18" | grep -c .)" -le 3 ]; res S13 $? "18 found rows start at most 3 tools (got $(printf '%s' "$c18" | tr '\n' ' '))"
+  eq S13 "$(printf '%s\n' "$c18" | grep -c '^tail$')" 1 "one tail for 18 found rows"
+  eq S13 "$(printf '%s\n' "$c18" | grep -c '^cat$')" 1 "one cat for 18 found rows"
+  eq S13 "$(printf '%s\n' "$c0" | grep -c '^tail$\|^cat$')" 0 "no listed row: no tail and no cat"
+
+  # S12 and S14 (NWP-20270103-07, reviewer finding RF-002): long values and many malformed lines. The bytes equal the
+  # frozen ones (and origin/main's), and one surface over an 8192-byte tile value and 10000 malformed lines ends within
+  # 2 s. Here it takes about 0.1 s under each shell; a scan that cut the record apart again for each list row took 2 s
+  # under mksh for the tile value alone and 23 s with the malformed lines.
+  local long junk s14 t0 t1
+  long=$(printf '%8192s' '' | tr ' ' a)
+  junk=$(printf 'x\n%.0s' $(seq 10000))
+  s12 "an 8192-byte tile value" "secure sysui_qs_tiles $long"$'\nsecure long_press_timeout 600\n' \
+    $'idle=5\n' $'idle=5\nsroam=secure sysui_qs_tiles '"$long"$'\nsroam=secure long_press_timeout 600\n' 2
+  s12 "10000 malformed lines before a listed row" "secure sysui_qs_tiles $long"$'\n'"$junk"$'\nsecure long_press_timeout 600\n' \
+    $'idle=5\n' $'idle=5\nsroam=secure sysui_qs_tiles '"$long"$'\nsroam=secure long_press_timeout 600\n' 2
+  fresh; printf '%s\n%s\n%s\n' "secure sysui_qs_tiles $long" "$junk" 'secure long_press_timeout 600' > "$rec"; printf 'idle=5\n' > "$pf"
+  t0=$(date +%s%N); s12run "$lib" "$pf" "$lg"; t1=$(date +%s%N); s14=$(( (t1 - t0) / 1000000 ))
+  [ "$s14" -le 2000 ]; res S14 $? "an 8192-byte tile value and 10000 malformed lines: ${s14} ms, at most 2000 ms"
+
   # S9: the set table.
   got=$(LONG=$(printf '%8192s' '' | tr ' ' a) "$sh" -c '. "$1"
     i=32
@@ -483,6 +572,14 @@ report() {  # report <title> <output>: prints it and counts its FAILs.
 
 LIB="$W/roamd-lib.sh"
 if ! make_lib "$ROAMD" "$LIB"; then echo "FAIL EXTRACTION: the settings-roam functions are not in $ROAMD"; exit 1; fi
+# S12's reference: origin/main's functions, when its roamd is readable. Without it S12 checks the frozen bytes only.
+REFLIB=""
+if git -C "$ROOT" show origin/main:core/vendor-common/bin/nowhere_roamd.sh > "$W/ref-roamd.sh" 2>/dev/null && [ -s "$W/ref-roamd.sh" ] \
+   && make_lib "$W/ref-roamd.sh" "$W/ref-lib.sh" >/dev/null; then
+  REFLIB="$W/ref-lib.sh"; echo "S12 reference: origin/main's sroam_surface"
+else
+  echo "S12 reference: origin/main is not readable -- S12 checks the frozen bytes only"
+fi
 
 OUT="$W/classes"
 if ! cj=$(compile_java "$JSUT" "$OUT"); then printf '%s\n' "$cj"; echo "FAIL J0 SettingsRoam does not compile"; exit 1; fi
@@ -610,8 +707,13 @@ shmut "M7 the capture skips the merge (custom tile dropped from storage)" S1m -e
 shmut "M8 the capture ignores the marker" S2 -e "$(sf sroam_seal_capture 's/^  if \[ "\$_v" != 1 \]; then$/  if false; then/')"
 shmut "M9 the capture logs the record" S7 -e "$(sf sroam_seal_capture 's/rows=\$_rows captured/rows=$_rows $_new captured/')"
 shmut "M10 a null read is captured" S3 -e "$(sf sroam_seal_capture "s/''|null|\*/''|*/")"
-shmut "M11 the surface drops a malformed row" S6 -e "$(sf sroam_surface 's/^    \[ -n "\$_l" \] || continue$/    sroam_tiles_valid "${_l##* }" || continue/')"
+shmut "M11 the surface drops a malformed row" S6 -e "$(sf sroam_surface 's/^    if \[ -n "\$_l" \]; then$/    if [ -n "$_l" ] \&\& sroam_tiles_valid "${_l##* }"; then/')"
 shmut "M12 a list with no row empties the record" S4z -e "$(sf sroam_seal_capture 's/^  if \[ "\$_rows" -eq 0 \]; then$/  if false; then/')"
+# NWP-20270103-07: the surface reads the record once and appends once.
+shmut "P1 the surface takes the LAST matching line" S12 -e "$(sf sroam_surface '/^      case "\$_nl\$_done" in \*"\$_nl\$_s \$_k\$_nl"\*) continue ;; esac$/d')"
+shmut "P2 the surface drops the newline check" S12 -e "$(sf sroam_surface '/^    \[ -s "\$_p" \] && \[ -n "\$(tail -c 1 "\$_p" 2>\/dev\/null)" \] && _out="\$_nl\$_out"$/d')"
+shmut "P3 the tail check back per row" S13 -e "$(sf sroam_surface 's/^    if \[ -n "\$_l" \]; then$/&\n      [ -s "$_p" ] \&\& [ -n "$(tail -c 1 "$_p" 2>\/dev\/null)" ] \&\& :/')"
+shmut "P4 a subshell lookup per row again" S13 -e "$(sf sroam_surface 's/^    sroam_row_ok "\$_s" "\$_k" "\$_kd" "\$_x" || continue$/&\n    _l=$(sroam_record_line "$_f" "$_s" "$_k")/')"
 shmut "M13 a refused merge writes the live value" S5r -e "$(sf sroam_seal_capture 's/then _v=\$_m; else _v=""; _ref=\$((_ref+1)); fi/then _v=$_m; else _ref=$((_ref+1)); fi/')"
 pinmut_roamd "R1 the capture call removed from out" S8 -e '/^ *sroam_seal_capture "\$USERDIR" "\$uid"/d'
 pinmut_roamd "R2 the surface call removed from in" S8 -e '/^ *sroam_surface "\$USERDIR" "\$STATE\/prefs.out"/d'
@@ -665,9 +767,10 @@ listmut "D8 the night start row removed (chain)" E4 chain -e '/^secure night_dis
 jmut "J-M13 the plain-row put skipped" J12 \
   -e '/^                else if (store\.put(row\.scope, row\.key, value)) res\.applied++;$/{s/.*/                else res.applied++;/;n;/^                else res\.failed++;$/d}'
 
-# A control that must SURVIVE: a log wording no case reads. A convicted control means the suite fails on anything.
+# A control that must SURVIVE: a spacing edit no case can see (S12 reads the surface's log line, so the control no longer
+# edits its wording). A convicted control means the suite fails on anything.
 ctl=$(mktemp -p "$W"); ctllib=$(mktemp -p "$W")
-sed -e "$(sf sroam_surface 's/surfaced \$_n row(s)/added $_n row(s)/')" "$ROAMD" > "$ctl"
+sed -e "$(sf sroam_surface 's/^      _n=\$((_n+1))$/      _n=$((_n + 1))/')" "$ROAMD" > "$ctl"
 if applied "$ROAMD" "$ctl" "CONTROL" && make_lib "$ctl" "$ctllib"; then
   out=""
   for sh in $SHELLS; do out="$out

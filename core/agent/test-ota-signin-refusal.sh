@@ -33,7 +33,7 @@ PY
 }
 CALL='\tif refuseSignInDuringOta\(conn, dest\) \{[^\n]*\n\t\treturn\n\t\}\n'
 mut "O1 otaInFlight ignores APPLYING" '(return strings\.HasPrefix\(s, "DOWNLOADING"\)) \|\| strings\.HasPrefix\(s, "APPLYING"\)' '\1'
-mut "O2 handleRoamIn call removed" '(func handleRoamIn\(conn[^\n]*\n\t//[^\n]*\n\tdropSigninFail\(dest\)\n)'"$CALL" '\1'
-mut "O3 call moved after handleRoamIn NOSTORE check" '(func handleRoamIn\(conn[^\n]*\n\t//[^\n]*\n\tdropSigninFail\(dest\)\n)'"$CALL"'(.*?\t\tfmt\.Fprint\(conn, "NOSTORE\\n"\)[^\n]*\n\t\treturn\n\t\}\n)' '\1\2\tif refuseSignInDuringOta(conn, dest) {\n\t\treturn\n\t}\n'
+mut "O2 handleRoamIn call removed" '(func handleRoamIn\(conn[^\n]*\n\t//[^\n]*\n\tdropSigninFail\(dest\)\n(?:\t//[^\n]*\n|\t(?:defer )?signin(?:Home|Est)Forget\(dest\)\n)*)'"$CALL" '\1'
+mut "O3 call moved after handleRoamIn NOSTORE check" '(func handleRoamIn\(conn[^\n]*\n\t//[^\n]*\n\tdropSigninFail\(dest\)\n(?:\t//[^\n]*\n|\t(?:defer )?signin(?:Home|Est)Forget\(dest\)\n)*)'"$CALL"'(.*?\t\tfmt\.Fprint\(conn, "NOSTORE\\n"\)[^\n]*\n\t\treturn\n\t\}\n)' '\1\2\tif refuseSignInDuringOta(conn, dest) {\n\t\treturn\n\t}\n'
 mut "O4 handleResume refuses too" '(func handleResume\(conn net\.Conn, dest, entry string\) \{\n)' '\1\tif refuseSignInDuringOta(conn, dest) {\n\t\treturn\n\t}\n'
 [ "$fails" -eq 0 ] && echo "== all mutations convicted" || { echo "== $fails mutation(s) not convicted"; exit 1; }

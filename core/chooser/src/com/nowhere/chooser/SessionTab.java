@@ -137,6 +137,31 @@ final class SessionTab {
         return used + " of " + plan + (term == null || term.isEmpty() ? "" : " · " + term);
     }
 
+    /** NWP-20270101-16: the outcome class of one daemon read behind the Storage line, for the chooser log. text is the
+     *  reply's text, timedOut and unreachable its failure flags (ProfileActivity.DaemonReply). The flags go first, so
+     *  a timeout is "timeout" even when text came back; then "" is "empty", a first token that starts with ERR is
+     *  "err", and every other reply is "ok". Only these five words come out: never the reply, a size or a date. */
+    static String readClass(String text, boolean timedOut, boolean unreachable) {
+        if (timedOut) return "timeout";
+        if (unreachable) return "unreachable";
+        final String t = text == null ? "" : text.trim();
+        if (t.isEmpty()) return "empty";
+        if (t.split("\\s+", 2)[0].startsWith("ERR")) return "err";
+        return "ok";
+    }
+
+    /** NWP-20270101-16: the one chooser log line of a Storage plan read: the class of each of its three reads
+     *  (readClass) and how long the read took. A class that is not one of readClass's five is written as "err", so
+     *  the line never holds a reply's text. */
+    static String storageReadLog(String billingClass, String usageClass, String entClass, long ms) {
+        return "session storage read: billing=" + logClass(billingClass) + " usage=" + logClass(usageClass)
+                + " ent=" + logClass(entClass) + " ms=" + ms;
+    }
+
+    private static String logClass(String c) {
+        return "ok".equals(c) || "timeout".equals(c) || "unreachable".equals(c) || "empty".equals(c) ? c : "err";
+    }
+
     /** How long a confirmed plan runs, in the Data tab's words: left = the plan's last period minus this one. */
     static String daysLeft(long left) {
         return left <= 0 ? "expires today" : left == 1 ? "1 day left" : left + " days left";

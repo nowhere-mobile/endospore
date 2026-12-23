@@ -31,6 +31,9 @@
 # NWP-20260918-08/-09: a pending state never renders as a settled answer). Mutants P1-P3: the past-tense arm never
 # taken, the wallet sentence back on the first paint, the past-tense arm also for a plan the gateway shows.
 #
+# NWP-20270102-24: the wallet sentence says the plan roams with the profile, not that it lives on this phone. Mutant
+# C1: the old sentence restored.
+#
 #   bash test-billing-copy-java.sh            # the cases
 #   bash test-billing-copy-java.sh --mutate   # ... plus broken copies that must each FAIL the cases
 set -uo pipefail
@@ -109,5 +112,6 @@ mut "G3 the moving sentence also on a plan the gateway shows (entitled > 0)" 's/
 mut "P1 the first-paint past-tense arm is never taken" 's/else if \(through >= nowEp && entitled < 0\)/else if (through >= nowEp \&\& entitled < -1)/' || fails=$((fails+1))
 mut "P2 the wallet sentence is back on the first paint" 's/if \(!\(through >= nowEp && entitled <= 0\)\)/if (!(through >= nowEp \&\& entitled == 0))/' || fails=$((fails+1))
 mut "P3 the past-tense arm also for a plan the gateway shows (entitled > 0)" 's/else if \(through >= nowEp && entitled < 0\)/else if (through >= nowEp \&\& entitled != 0)/' || fails=$((fails+1))
+mut "C1 the old wallet sentence is back (the plan lives on this phone)" 's/Your plan roams with your profile, in your wallet — not in an account\./Your plan lives on this phone, in your roaming wallet — not in an account./' || fails=$((fails+1))
 mut "W1 the waiting note says only that it is added on after (NWP-20261214-09)" 's/A bigger plan starts within a few minutes, /It is added on after your current plan. /' || fails=$((fails+1))
 [ "$fails" -eq 0 ] && echo "== all mutations convicted" || { echo "== $fails mutation(s) not convicted"; exit 1; }

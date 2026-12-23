@@ -489,7 +489,7 @@ func TestDaySummarySaveRC(t *testing.T) {
 			t.Errorf("rc(%q) = %q, want %q", out, got, want)
 		}
 	}
-	saveRe := regexp.MustCompile(`^v=1 t=1800000000 ev=save ms=[0-9]+ rc=refused kib=-$`)
+	saveRe := regexp.MustCompile(`^v=1 t=1800000000 ev=save ms=[0-9]+ rc=refused kib=- kinds=-$`)
 	for _, c := range []struct{ op, intent string }{{"in", "periodic"}, {"out", ""}, {"out", "logout"}, {"sealdelta", "manual"}} {
 		out := "ERR-REFUSED"
 		daySummaryRecordSave(c.op, c.intent, "53", dest, time.Now().Round(0), &out)
@@ -533,7 +533,7 @@ func TestDaySummaryBusyReturnIsRecorded(t *testing.T) {
 		t.Fatalf("triggerRoamWorkerKind = %q, want %q", got, workerBusy)
 	}
 	got := dsRead(t, daySummaryPath("54"))
-	if !regexp.MustCompile(`(?m)^v=1 t=1800000000 ev=save ms=[0-9]+ rc=busy kib=-\n\z`).MatchString(got) {
+	if !regexp.MustCompile(`(?m)^v=1 t=1800000000 ev=save ms=[0-9]+ rc=busy kib=- kinds=-\n\z`).MatchString(got) {
 		t.Fatalf("after a busy periodic out the file is %q, want one rc=busy save line", got)
 	}
 	// The same busy return for a session that has not opted in writes nothing.
@@ -701,7 +701,7 @@ func TestDaySummarySaveKiBSum(t *testing.T) {
 	t0 := time.Now().Round(0)
 	dsSplit(t, dest, dsSplitBody, t0.Add(time.Second))
 	got := dsSave(t, dest, "60", "OK", t0)
-	if !regexp.MustCompile(`^v=1 t=1800000000 ev=save ms=[0-9]+ rc=ok kib=2069\n$`).MatchString(got) {
+	if !regexp.MustCompile(`^v=1 t=1800000000 ev=save ms=[0-9]+ rc=ok kib=2069 kinds=-\n$`).MatchString(got) {
 		t.Fatalf("a fresh split after OK: %q, want one rc=ok kib=2069 save line", got)
 	}
 }
@@ -711,7 +711,7 @@ func TestDaySummarySaveKiBUnknown(t *testing.T) {
 	dsMarkerOn(t, "61")
 	t0 := time.Now().Round(0)
 	dsSplit(t, dest, strings.Replace(dsSplitBody, "de=300ms/16KiB", "de=300ms/?KiB", 1), t0.Add(time.Second))
-	if got := dsSave(t, dest, "61", "OK", t0); !strings.HasSuffix(got, " rc=ok kib=-\n") {
+	if got := dsSave(t, dest, "61", "OK", t0); !strings.HasSuffix(got, " rc=ok kib=- kinds=-\n") {
 		t.Fatalf("a split with a ?KiB entry: %q, want kib=-", got)
 	}
 }
@@ -719,7 +719,7 @@ func TestDaySummarySaveKiBUnknown(t *testing.T) {
 func TestDaySummarySaveKiBNoSplit(t *testing.T) {
 	dest := dsSetup(t, "dstest20", "62", 62*100000+10123)
 	dsMarkerOn(t, "62")
-	if got := dsSave(t, dest, "62", "OK", time.Now().Round(0)); !strings.HasSuffix(got, " rc=ok kib=-\n") {
+	if got := dsSave(t, dest, "62", "OK", time.Now().Round(0)); !strings.HasSuffix(got, " rc=ok kib=- kinds=-\n") {
 		t.Fatalf("no split file: %q, want kib=-", got)
 	}
 }
@@ -730,12 +730,12 @@ func TestDaySummarySaveKiBNotAVerdict(t *testing.T) {
 	t0 := time.Now().Round(0)
 	dsSplit(t, dest, dsSplitBody, t0.Add(time.Second))
 	for out, rc := range map[string]string{"ERR-TIMEOUT": "timeout", workerBusy: "busy", "SKIP-SUPERSEDED": "err"} {
-		if got := dsSave(t, dest, "63", out, t0); !strings.HasSuffix(got, " rc="+rc+" kib=-\n") {
+		if got := dsSave(t, dest, "63", out, t0); !strings.HasSuffix(got, " rc="+rc+" kib=- kinds=-\n") {
 			t.Errorf("reply %q with a split present: %q, want rc=%s kib=-", out, got, rc)
 		}
 	}
 	// A verdict roamd's out arm wrote does read it (ERR-NOCREDIT maps to rc=err).
-	if got := dsSave(t, dest, "63", "ERR-NOCREDIT", t0); !strings.HasSuffix(got, " rc=err kib=2069\n") {
+	if got := dsSave(t, dest, "63", "ERR-NOCREDIT", t0); !strings.HasSuffix(got, " rc=err kib=2069 kinds=-\n") {
 		t.Errorf("ERR-NOCREDIT with a fresh split: %q, want rc=err kib=2069", got)
 	}
 }
@@ -745,7 +745,7 @@ func TestDaySummarySaveKiBStale(t *testing.T) {
 	dsMarkerOn(t, "64")
 	t0 := time.Now().Round(0)
 	dsSplit(t, dest, dsSplitBody, t0.Add(-time.Hour))
-	if got := dsSave(t, dest, "64", "OK", t0); !strings.HasSuffix(got, " rc=ok kib=-\n") {
+	if got := dsSave(t, dest, "64", "OK", t0); !strings.HasSuffix(got, " rc=ok kib=- kinds=-\n") {
 		t.Fatalf("a split older than the op: %q, want kib=-", got)
 	}
 }
@@ -797,7 +797,7 @@ func TestDaySummarySaveKiBNotTaken(t *testing.T) {
 	dsMarkerOn(t, "66")
 	t0 := time.Now().Round(0)
 	dsSplit(t, dest, dsSplitBody, t0.Add(time.Second))
-	if got := dsSave(t, dest, "66", "OK", t0); !strings.HasSuffix(got, " kib=2069\n") {
+	if got := dsSave(t, dest, "66", "OK", t0); !strings.HasSuffix(got, " kib=2069 kinds=-\n") {
 		t.Fatalf("the record: %q, want kib=2069", got)
 	}
 	if got := dsRead(t, filepath.Join(dest, sealSplitFile)); got != dsSplitBody+"\n" {
@@ -858,6 +858,7 @@ func TestDaySummaryReportShapeRoundTrip(t *testing.T) {
 		"v=1 t=1800000000 ev=report kind=scheduled rc=toobig",
 		"v=1 t=1800000000 ev=report kind=scheduled rc=disabled",
 		"v=1 t=1800000000 ev=report kind=by_hand rc=http",
+		"v=1 t=1800000000 ev=report kind=failure rc=ok",
 	}
 	dsPlant(t, "81", lines[0]+"\n")
 	if got := daySummaryStatus(daySummaryPath("81")); got["day_summary"] != lines[0] {
@@ -887,6 +888,7 @@ func TestDaySummaryReportShapeRoundTrip(t *testing.T) {
 func TestDaySummaryReportKind(t *testing.T) {
 	for in, want := range map[string]string{
 		"scheduled": "scheduled", "by_hand": "by_hand", "junk": "none", "Scheduled": "none", "": "none", "by_hand ": "none",
+		"failure": "failure", "Failure": "none",
 	} {
 		if got := daySummaryReportKind(in); got != want {
 			t.Errorf("daySummaryReportKind(%q) = %q, want %q", in, got, want)

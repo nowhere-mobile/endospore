@@ -52,7 +52,7 @@ final class StorageDropSheetsCases {
         return c.buttons.size() > i && label.equals(c.buttons.get(i).label) && c.buttons.get(i).style == style;
     }
 
-    /** The seven cases of a stop sheet: amber, the label in the title, the green way out first, the red Stop second. */
+    /** The eight cases of a stop sheet: amber, the label in the title, the green way out first, the red Stop second. */
     private static void stop(String n, Confirm c, String title, String keep, String stop, String context,
             String line1, String line2, String today) {
         check(n + " tone", c.tone == Tone.WARNING);
@@ -64,6 +64,7 @@ final class StorageDropSheetsCases {
                 && line(c.lines, 1, line2));
         check(n + " message", today.equals(message(c)));
         check(n + " violations", PopupSheet.violations(c).isEmpty());
+        check(n + " not a notice", !c.notice);
     }
 
     public static void main(String[] args) {
@@ -91,6 +92,8 @@ final class StorageDropSheetsCases {
         check("overPlan lines", o.lines.size() == 1 && line(o.lines, 0, "Free up space or add storage, then try again."));
         check("overPlan message", TODAY_OVER_PLAN.equals(message(o)));
         check("overPlan violations", PopupSheet.violations(o).isEmpty());
+        // NWP-20270101-20: a routine sheet marked as a notice, so SheetDialog draws "!" and not a check.
+        check("overPlan notice", o.tone == Tone.ROUTINE && o.notice && !o.retry);
 
         if (failed > 0) {
             System.out.println(failed + " case(s) failed");

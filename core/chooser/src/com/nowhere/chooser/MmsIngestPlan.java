@@ -27,4 +27,12 @@ final class MmsIngestPlan {
     /** The message id the parts are saved under before the pdu exists: the arrival in ms, far above any provider
      *  _id. The mms/#/part URI takes digits only, so it is never negative (an arrival is always above 0). */
     static long placeholderMid(long when) { return when; }
+
+    /** NWP-20270102-06, row "On GrapheneOS 2026110200 an MMS delivered into a session can arrive without its sender or
+     *  its parts on a two-SIM phone". MmsProvider checks the addr and part inserts against a subscription too, and an
+     *  insert with no sub_id falls back to the default SMS subscription, which the session's user may not be
+     *  associated with. So deliverMms tags its sender and part inserts with the pdu's own sub_id when that is a real
+     *  subscription (0 or above); TelSub.NO_SUB (-1) and any other negative is not, and those inserts stay untagged.
+     *  The untagged insert also stays as the fallback when a tagged one is refused (TelIngest.insertChild). */
+    static boolean tagChildren(int sub) { return sub >= 0; }
 }

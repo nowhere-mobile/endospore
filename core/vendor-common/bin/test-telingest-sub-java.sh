@@ -68,7 +68,9 @@ pins() {
   r=$(method "$c" 'static void run(Context ctx, boolean live)')
   a=$(method "$c" 'private static void ackLanded(')
   b=$(method "$c" 'private static void readBackRows(')
-  unpin "TelIngest writes sub_id itself -- every row must go through TelSub.file" "$c" 'put\("sub_id"' || return 1
+  # NWP-20270102-06: insertChild's one tagged.put("sub_id", sub) copies the pdu's sub, which TelSub.file already filed,
+  # onto a copy of an addr or part row (test-mms-ingest-plan-java.sh S7 pins it). Every other sub_id put is refused.
+  unpin "TelIngest writes sub_id itself -- every row must go through TelSub.file" "$(perl -0pe 's/\Qtagged.put("sub_id", sub);\E//' <<<"$c")" 'put\("sub_id"' || return 1
   pin "deliver files an SMS through TelSub.file" "$d" 'sub = TelSub\.file\(v, TelSub\.rowTag\(f\), sims\);.*insert\(uri, v\)' || return 1
   pin "deliverMms files an MMS through TelSub.file" "$m" 'int sub = TelSub\.file\(pdu, TelSub\.rowTag\(f\), sims\);.*insert\(Uri\.parse\("content://mms"\), pdu\)' || return 1
   pin "deliver counts a row the provider took" "$d" 'if \(ins != null && !isCall\) tally\.inserted\(sub\);' || return 1

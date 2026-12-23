@@ -145,7 +145,7 @@ loop = block(sw, sw.index(lh))
 lc = 'cardStarted(card, pkg);'
 first = re.search(r'String pkg = work\.get\(i\);\s*cardStarted\(card, pkg\);', loop)
 second = re.search(r'MAT_LOCK\.lock\(\);\s*cardStarted\(card, pkg\);\s*'
-                   r'try \{ ok = materializeAndInstall\(pkg, true\); end = matEnd; \}', loop)
+                   r'try \{ matHoldable = true; ok = materializeAndInstall\(pkg, true\); end = matEnd; \}', loop)
 if loop.count(lc) != 2 or not first or not second:
     bad.append('(P3) the work loop does not call cardStarted(card, pkg) twice: right after String pkg = work.get(i); '
                'and between MAT_LOCK.lock(); and materializeAndInstall(pkg, true)')

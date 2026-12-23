@@ -23,19 +23,28 @@ import java.util.function.LongFunction;
  * THE REPLY (core/agent/discard_notice.go): GET-DISCARD-NOW and GET-DISCARD-NOTICE answer one line per entry,
  * "<unit>\t<won>\t<lost>\t<minute>", then END; or NONE; or ERR. won and lost are "" when the label is the same as
  * this device's or unknown: the agent applies the 2026-09-12 comparison, this class only renders "" as
- * {@link #OTHER_DEVICE}. A reply without its END line is incomplete and reads as no entries. One bad line is dropped;
- * the others stay.
+ * {@link #OTHER_DEVICE} (a #sys card says {@link #ONE_OF_YOUR_DEVICES} and {@link #ANOTHER_DEVICE}, see SYS UNIT).
+ * A reply without its END line is incomplete and reads as no entries. One bad line is dropped; the others stay.
  *
  * THE NOTIFICATION (NWP-20261230-22, backlog row "The "Changes not kept" notification names no apps and no phone,
  * though the sign-in card does"): one sentence per entry, in reply order, each on its own line, built by the card's own
- * sentence code ({@link #appKept}, {@link #recordKept}). GET-DISCARD-NOW is this device's own discard list, so the
- * device that lost the changes is {@link #THIS_DEVICE}, never device(lost). At most {@link #NOTIFICATION_LINES}
- * entries, then {@link #MORE}.
+ * sentence code ({@link #appKept}, {@link #recordKept}; a #sys unit its own {@link #sysNotKept}). GET-DISCARD-NOW is
+ * this device's own discard list, so the device that lost the changes is {@link #THIS_DEVICE}, never device(lost). At
+ * most {@link #NOTIFICATION_LINES} entries, then {@link #MORE}.
  *
  * RECORD KINDS (NWP-20261227-04, §9.5 "Record kinds in the notice"): a unit is a package name, or "#contact:<n>" or
  * "#event:<n>" for n per-record edits of that kind that were not kept (n 1-99999, no sign, no leading zero). Its words
  * name the kind and the count, never a record and never an app label. A '#' never starts a package name, so a chooser
  * older than this drops such a line and shows the others.
+ *
+ * SYS UNIT (NWP-20261231-02, §9.5 "`#sys` in the notice, the words"): the unit "#sys", exactly, is the profile's
+ * accounts (the AccountManager databases, first-wins with a notice by the 2026-10-22 decision, #69). They are sealed
+ * on every save whether or not they changed, so its words claim no change: they say whose copy was kept and that
+ * account changes made on the losing device in that session are not kept. A refused #sys push never advances the
+ * session's base, so every later #sys save of that session is refused too: the words never promise a later save. Its
+ * words never take an app label. The card says {@link #ANOTHER_DEVICE} for an empty lost label, never
+ * {@link #OTHER_DEVICE}: the agent sends lost "" when the loser is the reading device itself. Any other "#sys..."
+ * unit ("#sys:1", "#system") is no unit and its line drops alone; a chooser older than this drops the #sys line.
  *
  * Every word a user sees is here. They are drafts for the release check (decision 2026-11-20). "device", never
  * "phone": the other device can be any Nowhere device.
@@ -58,6 +67,12 @@ final class DiscardNoticeCopy {
     /** One edit of each record kind, and its plural with "s". */
     static final String CONTACT_EDIT = "contact edit";
     static final String EVENT_EDIT = "calendar event edit";
+    /** The #sys unit's subject: the profile's accounts, never an account name. */
+    static final String YOUR_ACCOUNTS = "Your accounts";
+    /** A #sys card's won label that is "". */
+    static final String ONE_OF_YOUR_DEVICES = "one of your devices";
+    /** A #sys card's lost label that is "": it can be the reading device itself, so never "your other device". */
+    static final String ANOTHER_DEVICE = "another device";
 
     /** The most entries the notification says one by one. */
     static final int NOTIFICATION_LINES = 8;
@@ -70,8 +85,8 @@ final class DiscardNoticeCopy {
     /** The largest minute accepted: 12 digits, about 1.9 million years. */
     static final long MAX_MINUTE = 999_999_999_999L;
 
-    /** One discard: the unit (a package), the winning and the losing device's label ("" = not named) and the unix
-     *  minute. */
+    /** One discard: the unit (a package, a record unit or #sys), the winning and the losing device's label ("" = not
+     *  named) and the unix minute. */
     static final class Entry {
         final String unit, won, lost;
         final long minute;
@@ -102,8 +117,8 @@ final class DiscardNoticeCopy {
         return out;
     }
 
-    /** One record line, or null when a field is bad: not exactly four tab-separated fields, a unit that is not a
-     *  package name, a label with a control character or too long, a minute that is not a positive decimal. */
+    /** One record line, or null when a field is bad: not exactly four tab-separated fields, a unit {@link #unitOk}
+     *  refuses, a label with a control character or too long, a minute that is not a positive decimal. */
     static Entry line(String s) {
         if (s == null) return null;
         String[] f = s.split("\t", -1);
@@ -114,9 +129,10 @@ final class DiscardNoticeCopy {
         return new Entry(f[0], f[1], f[2], t);
     }
 
-    /** A package name: letters, digits, '_' and '.', not empty; or a record unit ({@link #recordKind}). */
+    /** A package name: letters, digits, '_' and '.', not empty; or a record unit ({@link #recordKind}); or the
+     *  #sys unit ({@link #sysUnit}). */
     static boolean unitOk(String u) {
-        if (recordKind(u) != null) return true;
+        if (recordKind(u) != null || sysUnit(u)) return true;
         if (u == null || u.isEmpty() || u.length() > MAX_FIELD) return false;
         for (int i = 0; i < u.length(); i++) {
             char c = u.charAt(i);
@@ -141,6 +157,17 @@ final class DiscardNoticeCopy {
             if (ch < '0' || ch > '9') return null;
         }
         return k;
+    }
+
+    /** Whether u is the #sys unit, the profile's accounts: exactly "#sys", no count, nothing after it. */
+    static boolean sysUnit(String u) {
+        return "#sys".equals(u);
+    }
+
+    /** Whether a parsed unit is a package, the only kind of unit that has an app label: not a record unit and not
+     *  #sys. It classifies a unit {@link #unitOk} accepted; it does not validate one. */
+    static boolean packageUnit(String u) {
+        return recordKind(u) == null && !sysUnit(u);
     }
 
     /** The count of a record unit, or 0 when u is not one. */
@@ -227,7 +254,7 @@ final class DiscardNoticeCopy {
 
     /** The notification's text for the entries es of one read: one {@link #notificationLine} per entry, in order, one
      *  per line; past {@link #NOTIFICATION_LINES} entries, "and <k> more.". labels holds the app label of a package
-     *  unit (absent or null: "An app"); time formats an entry's minute. */
+     *  unit (absent or null: "An app"; a record or #sys unit never reads it); time formats an entry's minute. */
     static String notificationText(List<Entry> es, Map<String, String> labels, LongFunction<String> time) {
         StringBuilder b = new StringBuilder();
         int shown = Math.min(es.size(), NOTIFICATION_LINES);
@@ -241,8 +268,9 @@ final class DiscardNoticeCopy {
     }
 
     /** The notification's sentence for one entry of this device's own discards: the card's sentence with
-     *  {@link #THIS_DEVICE} as the device that lost the changes. A record unit never takes appLabel. */
+     *  {@link #THIS_DEVICE} as the device that lost the changes. A record or #sys unit never takes appLabel. */
     static String notificationLine(String unit, String appLabel, String won, String time) {
+        if (sysUnit(unit)) return sysNotKept(won, time);
         if (recordKind(unit) == null) {
             return appKept(appLabel, won, THIS_DEVICE, time);
         }
@@ -251,8 +279,9 @@ final class DiscardNoticeCopy {
 
     /** The sign-in card's sentence for one entry of the stored notice. A record unit says its count and kind and the
      *  device that lost the edits (the notice can hold a third device's loss), never an app label; a package goes to
-     *  the app sentence below. */
+     *  the app sentence below; #sys goes to its own sentence ({@link #sysCard}), never through an app label. */
     static String cardLine(String unit, String appLabel, String won, String lost, String time) {
+        if (sysUnit(unit)) return sysCard(won, lost, time);
         if (recordKind(unit) == null) return cardLine(appLabel, won, lost, time);
         boolean noWon = won == null || won.isEmpty(), noLost = lost == null || lost.isEmpty();
         if (noWon && noLost) {
@@ -282,6 +311,23 @@ final class DiscardNoticeCopy {
     private static String recordKept(String unit, String won, String lostWords, String time) {
         return recordEdits(unit) + " made on " + lostWords + recordWas(unit) + " not kept. The copy from "
                 + device(won) + " is kept (" + time + ").";
+    }
+
+    /** The notification's #sys sentence: this device lost, so its account changes of this session are not kept. It
+     *  claims no change (the accounts are sealed on every save) and promises no later save (a refused #sys push
+     *  never advances the base, so every later #sys save of the session is refused too). */
+    private static String sysNotKept(String won, String time) {
+        return YOUR_ACCOUNTS + " were saved by " + device(won) + " first, so account changes made on " + THIS_DEVICE
+                + " in this session will not be kept (" + time + ").";
+    }
+
+    /** The sign-in card's #sys sentence. An empty won is "one of your devices"; an empty lost is "another device",
+     *  never "your other device": the agent sends lost "" when the loser is the reading device itself. */
+    private static String sysCard(String won, String lost, String time) {
+        String w = (won == null || won.isEmpty()) ? ONE_OF_YOUR_DEVICES : won;
+        String l = (lost == null || lost.isEmpty()) ? ANOTHER_DEVICE : lost;
+        return YOUR_ACCOUNTS + " were saved by " + w + " first, so account changes made on " + l
+                + " in that session were not kept (" + time + ").";
     }
 
     // ---- The immediate notification's progress, kept in the session user's no-backup dir.

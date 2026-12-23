@@ -22,8 +22,10 @@ func saveHealthFixture(t *testing.T) {
 	t.Helper()
 	saveHealth.Lock()
 	ps, pc, pa := saveHealth.failStreak, saveHealth.cycles, saveHealth.settledAt
+	pl, pb := saveHealth.landed, saveHealth.base
 	saveHealth.failStreak, saveHealth.cycles, saveHealth.settledAt = 0, 0, time.Time{}
 	saveHealth.Unlock()
+	shDrain()
 	pendingReapMu.Lock()
 	pm, pu, pn := saveModeValue, saveNetUnmetered, saveNetAt
 	pf, pk, pr := sealInFlight, sealRunKind, sealRunAt
@@ -36,13 +38,26 @@ func saveHealthFixture(t *testing.T) {
 	t.Cleanup(func() {
 		saveHealth.Lock()
 		saveHealth.failStreak, saveHealth.cycles, saveHealth.settledAt = ps, pc, pa
+		saveHealth.landed, saveHealth.base = pl, pb
 		saveHealth.Unlock()
+		shDrain()
 		pendingReapMu.Lock()
 		saveModeValue, saveNetUnmetered, saveNetAt = pm, pu, pn
 		sealInFlight, sealRunKind, sealRunAt = pf, pk, pr
 		pendingReapMu.Unlock()
 		syncIntervalPath = prevPath
 	})
+}
+
+// shDrain empties saveHealthRecheck: another test's landed save may have left its signal there.
+func shDrain() {
+	for {
+		select {
+		case <-saveHealthRecheck:
+		default:
+			return
+		}
+	}
 }
 
 func shSet(streak, cycles int, settledAt time.Time) {
@@ -518,5 +533,158 @@ func TestHealthSaveWiredInMain(t *testing.T) {
 	}
 	if accept != 1 {
 		t.Errorf("handleBackup's accept arm calls saveHealthFixIfFiring %d times, want 1", accept)
+	}
+}
+
+// NWP-20270103-06: a landed save measures save-failing again at once (healthRecheckSave), so GET-HEALTH answers CLEAR
+// and the chooser withdraws the notice on its next slow tick, not at the next healthTick.
+
+// shRecheckSetup marks a session for uid with a stored FIRING save-failing result after checks checks, a streak of 3,
+// and a probe that fails the test if anything calls it.
+func shRecheckSetup(t *testing.T, name, uid string, checks int) (clock *time.Time, dest string, logged *[]string) {
+	t.Helper()
+	clock, _, logged = healthFixture(t)
+	healthProbeWorker = func(dest, name, uid string) string {
+		t.Errorf("the re-check sent a probe for uid %s", uid)
+		return "ERR-TIMEOUT"
+	}
+	dest = dsSetup(t, name, uid, 10123)
+	saveHealthReset(*clock)
+	shFiring(*clock, uid, healthFiring)
+	healthState.checks = checks
+	shSet(3, 2, clock.Add(-time.Hour))
+	return clock, dest, logged
+}
+
+// shLines counts the logged lines equal to want.
+func shLines(logged []string, want string) int {
+	n := 0
+	for _, l := range logged {
+		if l == want {
+			n++
+		}
+	}
+	return n
+}
+
+const shClearLine = "[logind] health save-failing: FIRING -> CLEAR (streak=0 quiet_s=0 interval_s=900)"
+
+func TestHealthSaveLandedRecheckClears(t *testing.T) {
+	clock, dest, logged := shRecheckSetup(t, "hstest13", "84", 4)
+	playBefore := healthState.results[0]
+	saveHealthLanded(*clock)
+	if !healthRecheckSave(dest) {
+		t.Fatal("healthRecheckSave after a landed save reported no change")
+	}
+	r := healthState.results[1]
+	if r.verdict != healthClear || !r.checkedAt.Equal(*clock) {
+		t.Fatalf("after a landed save: %s checkedAt %v, want CLEAR at %v", r.verdict, r.checkedAt, *clock)
+	}
+	if healthState.checks != 4 {
+		t.Errorf("health_checks %d, want 4: a re-check is not a health check", healthState.checks)
+	}
+	if healthState.results[0] != playBefore {
+		t.Errorf("play-push-frozen changed: %+v, want %+v", healthState.results[0], playBefore)
+	}
+	if got := healthVerb(t, dest); got != "play-push-frozen UNMEASURED -1\nsave-failing CLEAR 0\n" {
+		t.Errorf("GET-HEALTH = %q", got)
+	}
+	if healthRecheckSave(dest) {
+		t.Error("a second re-check with no change reported a change")
+	}
+	if n := shLines(*logged, shClearLine); n != 1 || len(*logged) != 1 {
+		t.Errorf("logged %q, want %q once", *logged, shClearLine)
+	}
+}
+
+func TestHealthSaveLandedRecheckDuringBackupNow(t *testing.T) {
+	clock, dest, _ := shRecheckSetup(t, "hstest14", "85", 1)
+	pendingReapMu.Lock()
+	sealInFlight, sealRunKind, sealRunAt = true, "manual", *clock
+	pendingReapMu.Unlock()
+	saveHealthLanded(*clock) // manualSaveDone: recordSealLanded runs before endManualSealRun
+	healthRecheckSave(dest)
+	if r := healthState.results[1]; r.verdict != healthClear {
+		t.Fatalf("a landed Back up now still in flight: %s, want CLEAR", r.verdict)
+	}
+}
+
+func TestHealthSaveLandedSignalNeverBlocks(t *testing.T) {
+	saveHealthFixture(t)
+	done := make(chan struct{})
+	go func() {
+		saveHealthLanded(ppfT0)
+		saveHealthLanded(ppfT0)
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("saveHealthLanded blocked with nobody reading the signal")
+	}
+	if n := len(saveHealthRecheck); n != 1 {
+		t.Fatalf("%d signals pending after two landings, want 1", n)
+	}
+}
+
+func TestHealthSaveLandedStaleTickKeepsClear(t *testing.T) {
+	clock, dest, _ := shRecheckSetup(t, "hstest15", "86", 2)
+	stale := saveHealthInputs(dest, *clock) // healthTick's read before the landing
+	saveHealthLanded(*clock)
+	healthRecheckSave(dest)
+	*clock = clock.Add(time.Second)
+	healthMu.Lock()
+	healthRules[1].apply(&healthState.results[1], healthInputs{save: stale}, *clock)
+	r := healthState.results[1]
+	healthMu.Unlock()
+	if r.verdict != healthClear {
+		t.Fatalf("a tick that read its inputs before the landing put back %s, want CLEAR", r.verdict)
+	}
+	shSet(3, 0, *clock)
+	fresh := saveHealthInputs(dest, *clock) // a tick that read after the landing still measures
+	healthMu.Lock()
+	healthRules[1].apply(&healthState.results[1], healthInputs{save: fresh}, *clock)
+	r = healthState.results[1]
+	healthMu.Unlock()
+	if r.verdict != healthFiring {
+		t.Fatalf("a tick read after the landing: %s, want FIRING", r.verdict)
+	}
+}
+
+func TestHealthSaveLandedModeOffNotApplicable(t *testing.T) {
+	clock, dest, _ := shRecheckSetup(t, "hstest16", "87", 1)
+	pendingReapMu.Lock()
+	saveModeValue, saveNetUnmetered, saveNetAt = saveModeOff, true, *clock
+	pendingReapMu.Unlock()
+	saveHealthLanded(*clock)
+	healthRecheckSave(dest)
+	if got := healthVerb(t, dest); got != "play-push-frozen UNMEASURED -1\nsave-failing NOT-APPLICABLE 0\n" {
+		t.Fatalf("GET-HEALTH = %q, want save-failing NOT-APPLICABLE", got)
+	}
+}
+
+func TestHealthSaveLandedOtherSessionUnchanged(t *testing.T) {
+	clock, dest, logged := shRecheckSetup(t, "hstest17", "88", 1)
+	saveHealthLanded(*clock) // the session before
+	saveHealthReset(*clock)  // a new sign-in before the re-check runs
+	if healthRecheckSave(dest) || healthState.results[1].verdict != healthFiring {
+		t.Fatalf("a landing of the session before changed this session's results: %+v", healthState.results[1])
+	}
+	shFiring(*clock, "89", healthFiring) // results stored for another uid
+	saveHealthLanded(*clock)
+	if healthRecheckSave(dest) || healthState.uid != "89" || healthState.results[1].verdict != healthFiring {
+		t.Fatalf("the re-check changed another uid's results: %+v", healthState)
+	}
+	healthState = nil // no results yet: the re-check creates none
+	if healthRecheckSave(dest) || healthState != nil {
+		t.Fatal("the re-check created results")
+	}
+	shFiring(*clock, "88", healthFiring)
+	healthEnabled = false
+	if healthRecheckSave(dest) || healthState.results[1].verdict != healthFiring {
+		t.Fatal("the re-check ran with the health checks off")
+	}
+	if len(*logged) != 0 {
+		t.Fatalf("logged %q, want nothing", *logged)
 	}
 }

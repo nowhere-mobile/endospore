@@ -11,7 +11,9 @@ import java.util.Set;
 
 /** NWP-20261027-11: RestorePhase.label in both modes, plus the wiring pins in ChooserActivity.onRestoreProgress.
  *  NWP-20261208-30: the `finishing` and `keys` tags, the media label's "and", RestorePhase.hold (H1), a whole sign-in
- *  run through label + hold as onRestoreProgress does (H2), and the hold's wiring pins (d) and (e). */
+ *  run through label + hold as onRestoreProgress does (H2), and the hold's wiring pins (d) and (e).
+ *  NWP-20270103-09: RestorePhase.signinEstLine (C2), its wiring pins (f), (g) and (h), and roamInStreaming's read loop
+ *  (C3), which run.sh lifts into RoamInReader. */
 public class RestorePhaseCases {
     static int fails = 0;
 
@@ -34,6 +36,16 @@ public class RestorePhaseCases {
         int e = s >= 0 ? src.indexOf("\n    }\n", s) : -1;
         ok(sig + " end found", e > s);
         return s >= 0 && e > s ? src.substring(s, e) : "";
+    }
+
+    /** C3: feed in to roamInStreaming's read loop and check the verdict, the range it kept and the PROGRESS count. */
+    static void reader(String what, String in, String verdict, long lo, long hi, int progress) throws Exception {
+        RoamInReader r = new RoamInReader();
+        String got = r.read(new java.io.BufferedReader(new java.io.StringReader(in)));
+        eq(what + " verdict", verdict, got);
+        ok(what + " range " + lo + " " + hi + " (got " + r.signinEstLo + " " + r.signinEstHi + ")",
+                r.signinEstLo == lo && r.signinEstHi == hi);
+        eqi(what + " PROGRESS lines", progress, r.progress.size());
     }
 
     public static void main(String[] a) throws Exception {
@@ -101,6 +113,21 @@ public class RestorePhaseCases {
         ok("H2 (iii) within a label the bar never goes back", monotonic);
         ok("H2 (iv) no frame reads Restoring your profile", !sawProfile);
 
+        // C2 (NWP-20270103-09): the sign-in's time left, in the Auto sweep's words.
+        long lo = 300_000L, hi = 600_000L;
+        eq("C2 elapsed 0 is the whole range", SweepEstimate.line(lo, hi), RestorePhase.signinEstLine(lo, hi, 0));
+        eq("C2 elapsed 0 reads 5-10 minutes", "About 5–10 minutes left", RestorePhase.signinEstLine(lo, hi, 0));
+        eq("C2 mid-range subtracts elapsed", SweepEstimate.line(60_000L, 360_000L), RestorePhase.signinEstLine(lo, hi, 240_000L));
+        eq("C2 mid-range reads 1-6 minutes", "About 1–6 minutes left", RestorePhase.signinEstLine(lo, hi, 240_000L));
+        eq("C2 past lo clamps lo at 0", SweepEstimate.line(0L, 100_000L), RestorePhase.signinEstLine(lo, hi, 500_000L));
+        eq("C2 at hi is not yet overrun", SweepEstimate.line(0L, 0L), RestorePhase.signinEstLine(lo, hi, hi));
+        eq("C2 past hi is the overrun", SweepEstimate.OVERRUN, RestorePhase.signinEstLine(lo, hi, hi + 1));
+        eq("C2 lo 0 is no range", "", RestorePhase.signinEstLine(0, hi, 0));
+        eq("C2 lo negative is no range", "", RestorePhase.signinEstLine(-5, hi, 0));
+        eq("C2 hi equal to lo is no range", "", RestorePhase.signinEstLine(lo, lo, 0));
+        eq("C2 hi below lo is no range", "", RestorePhase.signinEstLine(hi, lo, 0));
+        eq("C2 no range stays empty past hi", "", RestorePhase.signinEstLine(0, 0, hi + 1));
+
         String src = new String(Files.readAllBytes(Paths.get(a[0])), StandardCharsets.UTF_8);
         String body = body(src, "private void onRestoreProgress(");
         ok("(a) mirror passes label(phase, true)",
@@ -112,7 +139,7 @@ public class RestorePhaseCases {
         ok("(d) onRestoreProgress calls RestorePhase.hold(", body.contains("RestorePhase.hold(restoreBarLabel, restoreBarPct, "));
         ok("(d) the bar shows the held value", body.contains("progressBar.setProgress(shown);"));
         ok("(d) the result line shows the held value",
-                body.contains("result.setText(RestorePhase.label(phase, false) + \" — \" + shown + \"%\");"));
+                body.contains("result.setText(RestorePhase.label(phase, false) + \" — \" + shown + \"%\" + (est.isEmpty() ? \"\" : \" · \" + est));"));
         ok("(d) the mirror shows the held value",
                 body.contains("mirrorCreate(RestorePhase.label(phase, true) + \" — \" + shown + \"%\", shown);"));
         ok("(d) the held value is stored", body.contains("restoreBarPct = shown;") && body.contains("restoreBarLabel = "));
@@ -121,6 +148,30 @@ public class RestorePhaseCases {
         int reset = rib.indexOf("runOnUiThread(() -> { restoreBarLabel = null; restoreBarPct = 0; });");
         int loop = rib.indexOf("while ((line = br.readLine()) != null)");
         ok("(e) roamInStreaming resets the restore bar before its read loop", reset >= 0 && loop > reset);
+        // (f) NWP-20270103-09: a SIGNINEST line is never the verdict, so its branch comes before the verdict branch.
+        int est = rib.indexOf("} else if (line.equals(\"SIGNINEST\") || line.startsWith(\"SIGNINEST \")) {");
+        int verdict = rib.indexOf("} else if (!line.isEmpty()) {");
+        ok("(f) roamInStreaming's SIGNINEST branch precedes its verdict branch", est > loop && verdict > est);
+        // (g) one range per sign-in: reset with lastSealTs, before the read loop.
+        int estReset = rib.indexOf("signinEstLo = 0; signinEstHi = 0;");
+        ok("(g) roamInStreaming resets the range before its read loop", estReset >= 0 && loop > estReset);
+        // (h) the time left counts from the tap.
+        ok("(h) onRestoreProgress passes elapsedRealtime minus signinTapAt",
+                body.contains("RestorePhase.signinEstLine(signinEstLo, signinEstHi,\n                    android.os.SystemClock.elapsedRealtime() - signinTapAt)"));
+        ok("(h) the tap sets signinTapAt",
+                src.contains("final long tapAt = android.os.SystemClock.elapsedRealtime();\n        signinTapAt = tapAt;"));
+        ok("(h) the mirror carries no estimate", !body.contains("mirrorCreate(RestorePhase.label(phase, true) + \" — \" + shown + \"%\" +"));
+        // C3: roamInStreaming's own read loop (run.sh lifts it into RoamInReader). A SIGNINEST line, empty, bad or
+        // good, is never the verdict: the PROGRESS lines after it still reach onRestoreProgress, and the verdict is
+        // the first other line.
+        reader("C3 empty SIGNINEST", "SIGNINEST \nPROGRESS apps 1 2\nOK 10\n", "OK 10", 0, 0, 1);
+        reader("C3 bare SIGNINEST", "SIGNINEST\nPROGRESS apps 1 2\nOK 10\n", "OK 10", 0, 0, 1);
+        reader("C3 bad SIGNINEST", "SIGNINEST bogus\nPROGRESS apps 1 2\nOK 10\n", "OK 10", 0, 0, 1);
+        reader("C3 hi <= lo", "SIGNINEST 40 20\nOK 10\n", "OK 10", 0, 0, 0);
+        reader("C3 three numbers", "SIGNINEST 20 40 60\nOK 10\n", "OK 10", 0, 0, 0);
+        reader("C3 good SIGNINEST", "SIGNINEST 20000 40000\nPROGRESS apps 1 2\nPROGRESS apps 2 2\nOK 10\n",
+                "OK 10", 20000, 40000, 2);
+        reader("C3 BLANK", "LASTSEAL 5\nBLANK\n", "BLANK", 0, 0, 0);
         if (fails > 0) { System.out.println(fails + " failure(s)"); System.exit(1); }
         System.out.println("restore-phase: all cases passed");
     }

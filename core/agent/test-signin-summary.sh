@@ -44,6 +44,10 @@
 # test-od-parked-report.sh pins od_parked_report's own append.
 # --mutate breaks each guard in turn on a COPY (the roamd script or the Go package); each mutant must be CONVICTED
 # (the shell one under every shell; the Go ones by a real `--- FAIL`). One that fails to apply or compile is a failure.
+# NWP-20270102-13: MUTJOBS=<n> (default 1, the serial run) judges n mutants at once through ci/mutjobs.sh. The parent
+# builds each Go mutant's own package copy under $W in declaration order; the judge runs the Go tests in that copy,
+# scores it and removes the copy. Each judge has its own copy under $W and nothing else, so the judges share nothing.
+# The shell mutants stay in the parent (they are cheap) and give their verdicts, one per shell, in declaration order.
 set -uo pipefail
 cd "$(dirname "$0")"
 W=$(mktemp -d) || exit 2
@@ -429,23 +433,32 @@ echo "shell half passed"
 
 echo; echo "== mutants (each MUST be convicted) =="
 fails=0
+. ../../ci/mutjobs.sh || exit 2
+mj_init "$W/judge" || exit 2
 # smut <label> <sed args...>: a COPY of roamd, refused when the sed changed nothing; convicted under EVERY shell
 smut() {
   local label="$1" m s_; shift
-  m=$(mktemp -p "$W") || { fails=$((fails+1)); return; }
+  m=$(mktemp -p "$W") || { mj_now "  INERT     $label -- no temp file" 1; return; }
   sed "$@" "$ROAMD" > "$m"
-  if cmp -s "$ROAMD" "$m"; then echo "  INERT     $label -- the mutation did not apply"; fails=$((fails+1)); rm -f "$m"; return; fi
+  if cmp -s "$ROAMD" "$m"; then mj_now "  INERT     $label -- the mutation did not apply" 1; rm -f "$m"; return; fi
   for s_ in $SHELLS; do
-    if shellsuite "$m" "$s_" quiet; then echo "  SURVIVED  [$s_] $label"; fails=$((fails+1)); else echo "  convicted [$s_] $label"; fi
+    if shellsuite "$m" "$s_" quiet; then mj_now "  SURVIVED  [$s_] $label" 1; else mj_now "  convicted [$s_] $label" 0; fi
   done
   rm -f "$m"
 }
+# judge <label> <copy>: one Go mutant's verdict (score_mutant), run as a job by mj_run; it removes the copy
+judge() {
+  local label="$1" P="$2" res mrc
+  res=$(cd "$P" && go test -count=1 -timeout 180s -run "$TESTS" -v . 2>&1); mrc=$?
+  rm -rf "$P"
+  score_mutant "$label" "$mrc" "$res"
+}
 # mut <label> <file> <regex> <replacement>: exactly one substitution in a package copy; needs a real `--- FAIL`
 mut() {
-  local label=$1 file=$2 P res mrc
-  P=$(mktemp -d -p "$W") || { fails=$((fails+1)); return; }
-  cp -a . "$P" || { fails=$((fails+1)); return; }
-  python3 - "$P/$file" "$3" "$4" <<'PY' || { echo "  INERT     $label -- the mutation did not apply"; fails=$((fails+1)); rm -rf "$P"; return; }
+  local label=$1 file=$2 P
+  P=$(mktemp -d -p "$W") || { mj_now "  INERT     $label -- no temp dir" 1; return; }
+  cp -a . "$P" || { mj_now "  INERT     $label -- the package copy failed" 1; rm -rf "$P"; return; }
+  python3 - "$P/$file" "$3" "$4" <<'PY' || { mj_now "  INERT     $label -- the mutation did not apply" 1; rm -rf "$P"; return; }
 import re, sys
 p, pat, repl = sys.argv[1:4]
 s = open(p).read()
@@ -453,9 +466,7 @@ n, k = re.subn(pat, lambda m: m.expand(repl), s, count=1)
 if k != 1 or n == s: sys.exit(1)
 open(p, 'w').write(n)
 PY
-  res=$(cd "$P" && go test -count=1 -timeout 180s -run "$TESTS" -v . 2>&1); mrc=$?
-  score_mutant "$label" "$mrc" "$res" || fails=$((fails+1))
-  rm -rf "$P"
+  mj_run "$label" judge "$label" "$P"
 }
 
 mut "m1 the scope table accepts any phase" signin_summary.go \
@@ -547,11 +558,11 @@ smut "m48 _ssum in without its start count" -e 's/^      _ssum in "\$_sum0" "\${
 mut "m49 the reown procs replaced instead of summed" signin_summary.go '\t\t\t\tprocs\[m\[1\]\] \+= pn' '\t\t\t\tprocs[m[1]] = pn'
 tm=$(mktemp -p "$W") || exit 2
 sed '/^allow endospore_priv proc_stat:file { getattr open read };$/d' "$TE" > "$tm"
-if cmp -s "$TE" "$tm"; then echo "  INERT     m50 the proc_stat read removed -- the mutation did not apply"; fails=$((fails+1))
+if cmp -s "$TE" "$tm"; then mj_now "  INERT     m50 the proc_stat read removed -- the mutation did not apply" 1
 else
   for s_ in $SHELLS; do
-    if shellsuite "$ROAMD" "$s_" quiet "$tm"; then echo "  SURVIVED  [$s_] m50 the proc_stat read removed"; fails=$((fails+1))
-    else echo "  convicted [$s_] m50 the proc_stat read removed"; fi
+    if shellsuite "$ROAMD" "$s_" quiet "$tm"; then mj_now "  SURVIVED  [$s_] m50 the proc_stat read removed" 1
+    else mj_now "  convicted [$s_] m50 the proc_stat read removed" 0; fi
   done
 fi
 # NWP-20261226-10: the three `in` sub-steps. Each names the case that convicts it.
@@ -582,4 +593,5 @@ smut "m59 tail_reap reads a fresh start, not _sumt" \
 mut "m60 tail_hold dropped from signinSummaryPhaseRe" signin_summary.go \
   'tail_ks\|tail_hold\|tail_claims\|tail_reap\|tail_bt\|tail_btwait\|acct\|' 'tail_ks|tail_claims|tail_reap|tail_bt|tail_btwait|acct|'
 mut "m61 signinSummaryMaxBytes back to 4096" signin_summary.go 'const signinSummaryMaxBytes = 6144' 'const signinSummaryMaxBytes = 4096'
+mj_drain; fails=$((fails + MJ_FAILS))
 [ "$fails" -eq 0 ] && echo "== all 61 mutations convicted" || { echo "== $fails mutation(s) not convicted"; exit 1; }

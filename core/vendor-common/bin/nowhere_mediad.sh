@@ -300,6 +300,9 @@ export NOWHERE_MEDIA_CACHE_MIN_FREE="${NOWHERE_MEDIA_CACHE_MIN_FREE:-}"
 # NOWHERE_MEDIA_DEBUG=1 re-enables the high-frequency per-open/fetch/prefetch trace (quiet by default; the
 # error + lifecycle logs always print). Set it in nowhere.conf to diagnose a serve/search issue without a rebuild.
 export NOWHERE_MEDIA_DEBUG="${NOWHERE_MEDIA_DEBUG:-}"
+# NOWHERE_MEDIA_DELWATCH=measure turns on Q013's delete-watch measurement (NWP-20270101-01): an inotify watch on the
+# #media tree that logs counts only to this log and records nothing. Default off; no ring sets it.
+export NOWHERE_MEDIA_DELWATCH="${NOWHERE_MEDIA_DELWATCH:-}"
 
 [ -f "$REQ" ] || { echo "[mediad] no req $(date)" >> "$LOG"; exit 0; }
 # NWP-20261123-21: ALL FOUR LINES FROM ONE OPEN, as roamd reads roam.req (NWP-20260917-13). kickMediad publishes
@@ -438,6 +441,6 @@ print -r -- "[mediad] start $(qn "$name") -> user $uid $(date)" >> "$LOG"
 # and the name#media deferred sets -- the offline maps sealed to name#media are otherwise captured-but-unserved.
 if [ -d "$MEDIADIR" ]; then
   mkdir -p "$MEDIACACHE"; chmod 700 "$MEDIACACHE"
-  exec "$AGENT" mediad s3 "$name" "$(pw "$pass")" "$USERDIR" "$CACHE" "$MEDIADIR" "$MEDIACACHE" >> "$LOG" 2>&1
+  exec "$AGENT" mediad s3 "$(pw "$name")" "$(pw "$pass")" "$USERDIR" "$CACHE" "$MEDIADIR" "$MEDIACACHE" >> "$LOG" 2>&1
 fi
-exec "$AGENT" mediad s3 "$name" "$(pw "$pass")" "$USERDIR" "$CACHE" >> "$LOG" 2>&1
+exec "$AGENT" mediad s3 "$(pw "$name")" "$(pw "$pass")" "$USERDIR" "$CACHE" >> "$LOG" 2>&1

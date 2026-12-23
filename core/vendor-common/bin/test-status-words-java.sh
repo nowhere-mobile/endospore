@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # test-status-words-java.sh [--mutate] -- NWP-20261122-19: the Software update words and the Locking wait line.
-# Runs core/chooser/tests/status-words: ChooserActivity.otaApplyPhase / otaFailReason and ProfileActivity.coldLockWhy,
-# compiled and EXECUTED, and pinned to the tokens nowhere_otad.sh and core/agent/main.go write
+# Runs core/chooser/tests/status-words: ChooserActivity.otaApplyPhase / otaFailReason and ProfileActivity.coldLockWhy /
+# coldLockWhyAfter, compiled and EXECUTED, and pinned to the tokens nowhere_otad.sh and core/agent/main.go write
 # (tests/status-words/run.sh says how).
 #
 # WHY THIS IS COMMITTED. These three helpers turn a daemon token into the only words the owner sees, and each side
@@ -94,4 +94,16 @@ mut "E60 rounds 60 s up to 2"                     $P '(left + 59) / 60' '(left +
 mut "E61 rounds 61 s down to 1"                   $P '(left + 59) / 60' '(left + 58) / 60' || fails=$((fails+1))
 mut "E150 the bound read from the elapsed field"  $P 'left = Long.parseLong(f[3])' 'left = Long.parseLong(f[2])' || fails=$((fails+1))
 mut "M11 the four-field line gains a unit"        $G '"WAITING %s %d %d"' '"WAITING %s %d %ds"' || fails=$((fails+1))
+# NWP-20270101-17: coldLockWhyAfter and the loop that renders it. W3 anchors on coldLockWhyAfter's own LOCKING
+# return: the sentence alone occurs twice in coldLockWhy.
+mut "W1 the LOCKING branch deleted"               $P '        if (shown && "LOCKING".equals(reply.trim())) return "The phone locks itself as soon as it'"'"'s done, so you can put it down.";
+' '' || fails=$((fails+1))
+mut "W2 the shown check dropped"                  $P 'if (shown && "LOCKING".equals(reply.trim()))' \
+                                                     'if ("LOCKING".equals(reply.trim()))' || fails=$((fails+1))
+mut "W3 the sentence's words changed"             $P '"LOCKING".equals(reply.trim())) return "The phone locks itself as soon as' \
+                                                     '"LOCKING".equals(reply.trim())) return "The phone locks as soon as' || fails=$((fails+1))
+mut "W4 the loop back on coldLockWhy"             $P 'coldLockWhyAfter(sendDaemon("COLD-LOCK-STATUS\n").trim(), shown)' \
+                                                     'coldLockWhy(sendDaemon("COLD-LOCK-STATUS\n").trim())' || fails=$((fails+1))
+mut "W5 the flag never set"                       $P '                if (!s.isEmpty()) shown = true;
+' '' || fails=$((fails+1))
 [ "$fails" -eq 0 ] && echo "== all mutations convicted" || { echo "== $fails mutation(s) not convicted"; exit 1; }

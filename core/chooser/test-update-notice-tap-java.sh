@@ -1,15 +1,21 @@
 #!/usr/bin/env bash
 # test-update-notice-tap-java.sh [--mutate] [--tap <UpdateNoticeTap.java>] [--chooser <ChooserActivity.java>]
-#     [--profile <ProfileActivity.java>] -- the "update available" notice opens Profile at its Update card (NWP-20261208-32).
+#     [--profile <ProfileActivity.java>] -- the "update available" notice opens Profile at its Update card (NWP-20261208-32,
+#     NWP-20270101-09).
 #
-# WHAT IT PROVES. Cases U1-U5 compile the REAL UpdateNoticeTap and the REAL LandingLine against the android stubs in
+# WHAT IT PROVES. Cases U1-U6 compile the REAL UpdateNoticeTap and the REAL LandingLine against the android stubs in
 # core/chooser/tests/update-notice-tap/ and RUN them: the intent opens ProfileActivity in the given context's package
 # (U1) with EXTRA_OPEN = OPEN_UPDATE (U2), NEW_TASK and SINGLE_TOP (U3); pending() makes ONE immutable PendingIntent
 # on the very context it is given, the session user's, with the notice's id as its request (U4); act() over its whole
-# table (U5). Pins P1-P3 read the comment-stripped ChooserActivity and ProfileActivity: postUpdateNotice sets the
-# content intent once, made on uc, outside every if, so every channel carries it (P1), with no setAutoCancel (P2);
-# ProfileActivity calls openUpdateIfAsked() after the probe answers and from onNewIntent, records the Update card,
-# and removes the extra only under DROP and SCROLL (P3).
+# table, every (probed, avail, fresh) (U5); a screen probed before the offer answers RECHECK, not DROP, and SCROLL
+# after the re-read (U6, NWP-20270101-09). Pins P1-P7 read the comment-stripped ChooserActivity and ProfileActivity:
+# postUpdateNotice sets the content intent once, made on uc, outside every if, so every channel carries it (P1), with
+# no setAutoCancel (P2); ProfileActivity calls openUpdateIfAsked() after the probe answers and from onNewIntent,
+# records the Update card, and removes the extra only under DROP and SCROLL (P3). NWP-20270101-09: onNewIntent clears
+# updateFresh only for an OPEN_UPDATE intent, before openUpdateIfAsked() (P4); openUpdateIfAsked passes updateFresh to
+# act( and its case RECHECK keeps the extra and calls recheckUpdate() (P5); recheckUpdate reads OTA-STATUS through
+# roundTripLines on a new thread and sets updateFresh before openUpdateIfAsked() (P6); probeSession's apply sets
+# updateFresh before openUpdateIfAsked() (P7).
 # What it does NOT prove: that a tap on a handset opens Profile with the card in view (the merger's lynx check).
 #
 # ⚠ IT FAILS WHEN THERE IS NO JAVAC, IT NEVER SKIPS (exit 2), like the other javac suites.
@@ -194,6 +200,52 @@ if oua:
     else:
         pin('P3', False, 'openUpdateIfAsked switches over NONE, WAIT, DROP and SCROLL, each once')
 
+# P4-P7 (NWP-20270101-09): a tap delivered to a Profile screen already open re-reads OTA-STATUS before it acts.
+FRESH_OFF = 'updateFresh = false;'
+FRESH_ON = 'updateFresh = true;'
+OUA_CALL = 'openUpdateIfAsked();'
+# P4: onNewIntent clears updateFresh once, only under an UpdateNoticeTap.OPEN_UPDATE.equals( test, before
+# openUpdateIfAsked();.
+pin('P4', onnew.count(FRESH_OFF) == 1, 'onNewIntent sets %r exactly once (%d)' % (FRESH_OFF, onnew.count(FRESH_OFF)))
+if onnew.count(FRESH_OFF) == 1:
+    at = onnew.index(FRESH_OFF)
+    hdrs = open_headers(onnew, at)[1:]
+    line_start = onnew.rfind('\n', 0, at) + 1
+    same_line_if = onnew[line_start:at]
+    guarded = any(h.startswith('if') and 'UpdateNoticeTap.OPEN_UPDATE.equals(' in h for h in hdrs) \
+        or (same_line_if.lstrip().startswith('if') and 'UpdateNoticeTap.OPEN_UPDATE.equals(' in same_line_if)
+    pin('P4', guarded, 'the clear is under an `if (UpdateNoticeTap.OPEN_UPDATE.equals(` test (open: %r, line: %r)' % (hdrs, same_line_if.strip()))
+    pin('P4', onnew.count(OUA_CALL) == 1 and at < onnew.index(OUA_CALL), 'the clear comes before onNewIntent\'s %r' % OUA_CALL)
+# P5: openUpdateIfAsked passes updateFresh to act(; case RECHECK keeps the extra and calls recheckUpdate().
+if oua:
+    m = re.search(r'UpdateNoticeTap\.act\(([^;]*)\)\s*\)\s*\{', oua)
+    args = [x.strip() for x in m.group(1).split(',')] if m else []
+    pin('P5', len(args) == 4 and args[3] == 'updateFresh', 'openUpdateIfAsked passes updateFresh as act(\'s fourth argument (%r)' % args)
+    pin('P5', oua.count('case RECHECK:') == 1, 'openUpdateIfAsked has `case RECHECK:` once')
+    if oua.count('case RECHECK:') == 1:
+        r = oua.index('case RECHECK:')
+        nxt = [oua.find(l, r + 1) for l in ('case NONE:', 'case WAIT:', 'case DROP:', 'case SCROLL:')]
+        nxt = [x for x in nxt if x > r]
+        body = oua[r:min(nxt) if nxt else len(oua)]
+        pin('P5', 'removeExtra(' not in body, 'case RECHECK: removes no extra')
+        pin('P5', body.count('recheckUpdate();') == 1, 'case RECHECK: calls recheckUpdate(); once')
+# P6: recheckUpdate reads OTA-STATUS through roundTripLines, off the UI thread, and sets updateFresh = true before
+# its openUpdateIfAsked();.
+rec = method(pro, 'private void recheckUpdate() {')
+pin('P6', rec != '', 'recheckUpdate() is declared once')
+if rec:
+    pin('P6', 'DaemonSocket.roundTripLines("OTA-STATUS\\n", 5000)' in rec, 'recheckUpdate reads DaemonSocket.roundTripLines("OTA-STATUS\\n", 5000)')
+    pin('P6', 'new Thread(' in rec and 'DaemonSocket.roundTripLines(' in rec
+        and rec.index('new Thread(') < rec.index('DaemonSocket.roundTripLines('),
+        'the read runs on a new Thread(, off the UI thread')
+    pin('P6', rec.count(FRESH_ON) == 1 and rec.count(OUA_CALL) == 1 and rec.index(FRESH_ON) < rec.index(OUA_CALL),
+        'recheckUpdate sets %r once, before its %r' % (FRESH_ON, OUA_CALL))
+    pin('P6', 'updateStatus = OtaUpdate.parse(' in rec and rec.index('updateStatus = OtaUpdate.parse(') < rec.index(OUA_CALL),
+        'recheckUpdate parses the read into updateStatus before its %r' % OUA_CALL)
+# P7: probeSession's apply sets updateFresh = true before its openUpdateIfAsked();.
+pin('P7', apply_.count(FRESH_ON) == 1 and apply_.count(OUA_CALL) == 1 and apply_.index(FRESH_ON) < apply_.index(OUA_CALL),
+    'apply sets %r once, before its %r' % (FRESH_ON, OUA_CALL))
+
 sys.exit(1 if fails else 0)
 PY
 }
@@ -248,6 +300,13 @@ mut "M6 FLAG_ACTIVITY_SINGLE_TOP dropped" U3 tap 's/ \| Intent\.FLAG_ACTIVITY_SI
 mut "M7 getActivity on uc.getApplicationContext()" U4 tap 's/PendingIntent\.getActivity\(uc,/PendingIntent.getActivity(uc.getApplicationContext(),/' || fails=$((fails+1))
 mut "M8 act scrolls before the probe answers" U5 tap 's/if \(!probed\) return Act\.WAIT;/if (!probed) return Act.SCROLL;/' || fails=$((fails+1))
 mut "M9 apply's openUpdateIfAsked() removed" P3 profile 's/(if \(shownView == confirmView\) showConfirm\(\);\n(?:[^\n]*\n){0,6}?)[ \t]*openUpdateIfAsked\(\);\n/$1/' || fails=$((fails+1))
-mut "M10 onNewIntent's openUpdateIfAsked() removed" P3 profile 's/(openYourAppsIfAsked\(\);\n)[ \t]*openUpdateIfAsked\(\);\n/$1/' || fails=$((fails+1))
+mut "M10 onNewIntent's openUpdateIfAsked() removed" P3 profile 's/(updateFresh = false;\n)[ \t]*openUpdateIfAsked\(\);\n/$1/' || fails=$((fails+1))
 mut "M11 setAutoCancel(true) added" P2 chooser 's/(\n( +)b\.setContentIntent\(UpdateNoticeTap\.pending\(uc\)\);)/$1\n$2b.setAutoCancel(true);/' || fails=$((fails+1))
+# NWP-20270101-09: the tap delivered to a Profile screen already open.
+mut "M12 a stale probe answers DROP, not RECHECK" U6 tap 's/if \(!fresh\) return Act\.RECHECK;/if (!fresh) return Act.DROP;/' || fails=$((fails+1))
+mut "M13 RECHECK when fresh" U5 tap 's/if \(!fresh\) return Act\.RECHECK;/if (fresh) return Act.RECHECK;/' || fails=$((fails+1))
+mut "M14 onNewIntent no longer clears updateFresh" P4 profile 's/(UpdateNoticeTap\.OPEN_UPDATE\.equals\([^\n]*\)\)) updateFresh = false;/$1 { }/' || fails=$((fails+1))
+mut "M15 case RECHECK removes the extra" P5 profile 's/(case RECHECK:\n)([ \t]*)recheckUpdate\(\);/$1$2in.removeExtra(LandingLine.EXTRA_OPEN);\n$2recheckUpdate();/' || fails=$((fails+1))
+mut "M16 recheckUpdate never sets updateFresh" P6 profile 's/(updateStatus = OtaUpdate\.parse\(lines\);\n)[ \t]*updateFresh = true;\n/$1/' || fails=$((fails+1))
+mut "M17 apply leaves updateFresh false" P7 profile 's/(probed = true;\n)[ \t]*updateFresh = true;[^\n]*\n/$1/' || fails=$((fails+1))
 [ "$fails" -eq 0 ] && echo "== all mutations convicted" || { echo "== $fails mutation(s) not convicted"; exit 1; }

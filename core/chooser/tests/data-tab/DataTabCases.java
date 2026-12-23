@@ -6,7 +6,8 @@ import java.nio.file.Paths;
 import java.util.regex.Pattern;
 
 // NWP-20261213-05: the cases for Profile's Data screen -- DataTab's bar arithmetic and reply reader (C1), the remainder split
-// (C2, NWP-20261214-08), and, read as data with comments stripped, the wiring in ProfileActivity (S1-S9).
+// (C2, NWP-20261214-08), revealAgain (C3, NWP-20270102-22), and, read as data with comments stripped, the wiring in
+// ProfileActivity (S1-S10).
 // args: ProfileActivity.java, DataTab.java.
 // A failed check prints "FAIL <case> <what>", so test-data-tab-java.sh --mutate can name the case that convicts.
 public final class DataTabCases {
@@ -122,6 +123,14 @@ public final class DataTabCases {
                 && DataTab.VERSIONS_TITLE.equals("Earlier versions") && DataTab.OTHER_TITLE.equals("Shared and other data"),
                 DataTab.REMAINDER_TITLE + " / " + DataTab.VERSIONS_TITLE + " / " + DataTab.OTHER_TITLE);
 
+        // C3 (NWP-20270102-22): revealAgain is true the first time and whenever the line's content y or height changed.
+        int[][] rv = { { -1, 0, -1, 0, 1 }, { -1, 500, -1, 52, 1 }, { 500, 500, 52, 52, 0 }, { 500, 547, 52, 52, 1 },
+            { 500, 500, 52, 104, 1 }, { 500, 453, 104, 52, 1 }, { 0, 0, 0, 0, 0 } };
+        for (int[] c : rv) {
+            boolean got = DataTab.revealAgain(c[0], c[1], c[2], c[3]);
+            check("C3 revealAgain(" + c[0] + ", " + c[1] + ", " + c[2] + ", " + c[3] + ") is " + (c[4] == 1), got == (c[4] == 1), got);
+        }
+
         String pa = strip(read(a[0])), dt = strip(read(a[1]));
         String data = body(pa, "private void showData() {");
         String storage = body(pa, "private void buildStorageCard(final LinearLayout ll) {");
@@ -169,18 +178,51 @@ public final class DataTabCases {
         check("S7 buildYourDataCard adds Back up now, dataStatusTv, dataBar, then the Export/Restore row, each once",
                 ordered, at);
 
-        // S8 (NWP-20261225-19): doBackup brings the status line and the bar into view once, at the tap: after its first
-        // "Backing up…" setText and before its Thread starts, through a callback that runs once they are laid out.
-        // Progress and the verdict (in the Thread) never scroll the screen again.
+        // S8 (NWP-20261225-19, NWP-20270102-22): doBackup keeps the status line in view for the whole flow. One layout
+        // listener, registered after its "Backing up…" line and before its Thread, measures the line's y in the scrolled
+        // content from getTop() sums (never a scroll offset) and its height, and asks for the rectangle only when
+        // DataTab.revealAgain says one changed. It is removed only once the flow has ended (endReveal, run by every end
+        // on the UI thread) or the line has left the window, never after its first layout.
         String bk = body(pa, "private void doBackup() {");
         int first = bk.indexOf("st.setText(\"Backing up…\");"), thr = bk.indexOf("new Thread("),
-                rect = bk.indexOf("requestRectangleOnScreen("), lay = bk.indexOf("addOnGlobalLayoutListener(");
-        check("S8 doBackup calls requestRectangleOnScreen once, after its Backing up… line and before its Thread, from a "
-                + "layout callback", count(bk, "requestRectangleOnScreen(") == 1 && count(bk, "addOnGlobalLayoutListener(") == 1
-                && first >= 0 && first < lay && lay < rect && rect < thr,
-                "setText@" + first + " layout@" + lay + " rect@" + rect + " Thread@" + thr);
+                rect = bk.indexOf("requestRectangleOnScreen("), lay = bk.indexOf("obs[0].addOnGlobalLayoutListener(reveal);");
+        check("S8 doBackup registers its one layout listener after its Backing up… line and before its Thread",
+                count(bk, "addOnGlobalLayoutListener(") == 1 && first >= 0 && first < lay && lay < thr,
+                "setText@" + first + " layout@" + lay + " Thread@" + thr);
+        check("S8 requestRectangleOnScreen runs once, in the listener, only under DataTab.revealAgain",
+                count(bk, "requestRectangleOnScreen(") == 1 && rect < lay && Pattern.compile(
+                "if \\(DataTab\\.revealAgain\\(shown\\[0\\], y, shown\\[1\\], h\\)\\) \\{\\s*shown\\[0\\] = y;\\s*"
+                + "shown\\[1\\] = h;\\s*st\\.requestRectangleOnScreen\\(").matcher(bk).find(), "rect@" + rect + " layout@" + lay);
+        check("S8 the line's y is the getTop() sum up to the ScrollView's child, its height getHeight()",
+                bk.contains("y += v.getTop();") && bk.contains("if (v.getParent() instanceof android.widget.ScrollView) break;")
+                && bk.contains("final int h = st.getHeight();") && bk.contains("final int[] shown = { -1, -1 };")
+                && !bk.contains("getScrollY(") && !bk.contains("getLocationOnScreen(") && !bk.contains("getLocationInWindow("),
+                "the measure changed");
+        check("S8 the listener is removed only when the flow ended or the line left the window", count(bk,
+                "removeOnGlobalLayoutListener(") == 3 && bk.contains("if (ended[0]) obs[0].removeOnGlobalLayoutListener(this);")
+                && bk.contains("if (obs[0].isAlive()) obs[0].removeOnGlobalLayoutListener(this);")
+                && bk.contains("else if (obs[0].isAlive()) obs[0].removeOnGlobalLayoutListener(reveal);")
+                && count(bk, "ended[0] = true;") == 1, count(bk, "removeOnGlobalLayoutListener(") + " removals");
+        String eb = bk.substring(Math.max(0, bk.indexOf("final Runnable endReveal = () -> {")));
+        eb = eb.substring(0, Math.max(0, eb.indexOf("};")));
+        check("S8 endReveal marks the end and asks for the last layout", eb.contains("ended[0] = true;")
+                && eb.contains("if (st.isAttachedToWindow()) st.requestLayout();"), eb.isEmpty() ? "no endReveal" : eb);
+        // The five ends of the flow: landed unseen, never started, joined, the verdict, the refusal; each on the UI thread.
+        check("S8 every end of the flow runs endReveal on the UI thread", count(bk, "endReveal.run();") == 5
+                && count(bk, "st.setText(\"\"); endReveal.run(); });") == 2
+                && bk.contains("st.setText(BACKUP_SLOW); endReveal.run(); });")
+                && bk.contains("st.setText(msg); endReveal.run(); });")
+                && Pattern.compile("st\\.setText\\(\"Backed up just now\\.\"\\);\\s*\\}\\s*endReveal\\.run\\(\\);\\s*\\}\\);")
+                .matcher(bk).find(), count(bk, "endReveal.run();") + " calls");
         check("S8 doBackup has no other scroll (scrollTo, smoothScroll, fullScroll)", !bk.isEmpty()
                 && !bk.contains("scrollTo(") && !bk.contains("smoothScroll") && !bk.contains("fullScroll("), bk.isEmpty() ? "no doBackup" : "a scroll");
+
+        // S10 (NWP-20270102-22): at the poll's first SEALING frame doBackup loads SEAL-DELTA once, so liveRun is set and
+        // the save-lines poll draws the running save in the headline instead of "No save since you signed in.".
+        check("S10 the poll loads SEAL-DELTA once, at its first SEALING frame", Pattern.compile(
+                "if \\(s\\.startsWith\\(\"SEALING\"\\)\\) \\{\\s*if \\(!sawSealing\\) \\{\\s*sawSealing = true;\\s*loadSealDelta\\(\\);\\s*\\}")
+                .matcher(bk).find() && count(bk, "sawSealing = true;") == 1 && bk.contains("boolean sawSealing = false;"),
+                "no first-SEALING load");
 
         // S4: and it is gone from Your apps.
         check("S4 showYourApps holds no Save automatically row", !apps.isEmpty() && !apps.contains("\"Save automatically\"")

@@ -33,6 +33,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -67,6 +68,7 @@ type bgLander struct {
 	wrote    int      // NWP-20261114-34: files this run landed, guarded by mu
 	parked   bool     // NWP-20261207-11: the last pass parked on transient fetch errors, guarded by mu
 	heldApps int      // NWP-20261218-03: every pending rel is held, of this many apps (0: not so), guarded by mu
+	heldPkgs []string // NWP-20270101-11: those apps, sorted; heldApps is its length. Guarded by mu, never logged
 	ref      string   // NWP-20261218-14: the landed roster's ref and key, for dropPending
 	dk       []byte
 	dropMu   sync.Mutex
@@ -229,6 +231,8 @@ func (l *bgLander) Stop() {
 	close(l.wake)
 	l.parked = false // no publish: after Stop the lander says nothing
 	l.heldApps = 0
+	l.heldPkgs = nil
+	l.prog.dropHeldApps() // NWP-20270101-11: the names leave with the lander, not with the next publish
 	l.flushListLocked()
 	l.clearHeldLocked()
 }
@@ -260,12 +264,16 @@ func (l *bgLander) unlessStopped(fn func()) {
 	fn()
 }
 
-func (l *bgLander) publishLocked() { l.prog.setRestoring(l.doneB, l.totalB, l.left, l.heldApps) }
+func (l *bgLander) publishLocked() {
+	l.prog.setRestoring(l.doneB, l.totalB, l.left, l.heldApps, l.heldPkgs)
+}
 
-// onAllHeld publishes the count of parked apps whose held files are all that is left, 0 when that is no longer so.
-func (l *bgLander) onAllHeld(apps int) {
+// onAllHeld publishes the parked apps whose held files are all that is left, none when that is no longer so: their
+// count on the RESTORE-HELD line, their names only in media.heldapps (NWP-20270101-11).
+func (l *bgLander) onAllHeld(heldPackages []string) {
 	l.unlessStopped(func() {
-		l.heldApps = apps
+		l.heldPkgs = slices.Clone(heldPackages)
+		l.heldApps = len(l.heldPkgs)
 		l.publishLocked()
 	})
 }
@@ -345,6 +353,7 @@ func (l *bgLander) finish() {
 		if l.left > 0 {
 			l.left = 0
 			l.heldApps = 0
+			l.heldPkgs = nil
 			l.publishLocked()
 		}
 		if l.wrote > 0 { // NWP-20261114-34: the Gallery learns of the landed files by a rescan

@@ -76,6 +76,8 @@ shellsuite() {
         printf '%s() { echo %s >> "$CALLS"; return 0; }\n' "$fn" "$fn"
       done
       printf '%s\n' 'vpn_apply() { echo "vpn_apply $1" >> "$CALLS"; printf "%b" "$TOKEN"; }'
+      # NWP-20261231-05: the CHECKIN kick's helpers; capture off, so the send keeps /dev/null as before.
+      printf '%s\n' 'checkin_can_capture(){ return 1; }; checkin_kick_note(){ echo "bc=nocap res=- live=no"; }; checkin_rcv_count(){ echo '\''?'\''; }'
       sed -e "s#/data/#$d/data/#g" \
         -e 's#^    echo "OK" > "\$RES"$#&; if [ -e "$STATE/.grantvpn.$uid" ]; then : > "$STATE/../seen-at-res"; fi#' "$body"
     } > "$d/run.sh"

@@ -92,6 +92,8 @@ shellsuite() {
       printf '%s\n' "ACCT_AUTH_PKG=com.google.android.gms; PLAY_STORE_PKG=com.android.vending"
       printf '%s\n' 'home_pin() { :; }; nav_apply() { :; }; aod_apply() { :; }; a11y_apply() { :; }; compstate_apply() { :; }; autofill_apply() { :; }; shortcut_apply() { :; }'
       printf '%s\n' 'acct_reload() { :; }; sync_apply() { :; }; am() { :; }; pm() { :; }; immersive_confirm_apply() { :; }'
+      # NWP-20261231-05: the CHECKIN kick's helpers; capture off, so the send keeps /dev/null as before.
+      printf '%s\n' 'checkin_can_capture(){ return 1; }; checkin_kick_note(){ echo "bc=nocap res=- live=no"; }; checkin_rcv_count(){ echo '\''?'\''; }'
       printf 'grant_perms_for() { pbump 7; %s; }\n' "$3"
       printf '%s\n' 'keystore_register_all() { mkdir -p "$MOVED"; mv "$KS_IN/10"/*.keys "$MOVED/" 2>/dev/null; ks_bump; return 0; }'
       sed "s#/data/#$d/data/#g" "$body"

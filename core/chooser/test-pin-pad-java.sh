@@ -6,12 +6,14 @@
 # delete, OK) in place of the passphrase field, and the digits are never in an EditText. The chooser does not compile
 # off the build host, so this suite checks three things javac can reach:
 #   B  PinPadState itself, compiled as-is: append, delete, clear, the 16-digit maximum, toCharsAndWipe, and every
-#      slot of its buffer after each of them (read by reflection).
+#      slot of its buffer after each of them (read by reflection); and placeLine, the pad's place evidence line
+#      (NWP-20270101-15).
 #   L  the ChooserActivity members that hand the PIN to the resume submit, LIFTED byte for byte into a harness:
 #      resumeEntry, resumeEntryPeek, takePadPin, peekPadPin, returnPinToPad, clearPinPad.
 #   S  source pins over ChooserActivity.java (comments stripped): the PIN branch builds no EditText and never calls
 #      toString on the digits, the eye stays, a screen-off / leaving resume / a wrong PIN clear the pad, every resume
-#      submit reads resumeEntry, no keyboard is raised over the pad, and no log line names the digits.
+#      submit reads resumeEntry, no keyboard is raised over the pad, no log line names the digits, and every
+#      appearance of the pad logs its place (logPinPadPlace after showPinPad in enterResumeMode, and in onResume).
 # --mutate runs broken copies; each must fail the assertion its name gives, never a compile error or a missed edit.
 #
 # FAILS WHEN THERE IS NO JAVAC OR PYTHON3, IT NEVER SKIPS.
@@ -134,6 +136,30 @@ public class PinPadCases {
             p.append('2');
             char[] c = p.toCharsAndWipe();
             check("pad_is_reusable_after_transfer", c.length == 1 && c[0] == '2' && p.length() == 0, new String(c));
+        });
+
+        // ---- B: the place line (NWP-20270101-15) ----
+        guard("place_line_exact", () -> {
+            String l = PinPadState.placeLine("enter", 1500, 0, 2400, 2400, 1, "");
+            check("place_line_exact", ("pin pad place (enter): top=1500 scroll=0 view=2400 content=2400 result_lines=1"
+                    + " shown=-").equals(l) && "pin pad place (resume): top=7 scroll=8 view=9 content=10 result_lines=0 shown=-"
+                    .equals(PinPadState.placeLine("resume", 7, 8, 9, 10, 0, null)), l);
+        });
+        guard("place_line_keeps_the_list", () -> {
+            String l = PinPadState.placeLine("resume", 900, 12, 2400, 2600, 2, "install,keys,alt,notice");
+            check("place_line_keeps_the_list", l.endsWith(" result_lines=2 shown=install,keys,alt,notice")
+                    && l.startsWith("pin pad place (resume): top=900 scroll=12 view=2400 content=2600 "), l);
+        });
+        guard("place_line_other_why", () -> {
+            String l = PinPadState.placeLine("x", 1, 2, 3, 4, 5, "sim"), n = PinPadState.placeLine(null, 1, 2, 3, 4, 5, "sim");
+            check("place_line_other_why", l.startsWith("pin pad place (other): top=1 ") && l.equals(n), l + " / " + n);
+        });
+        guard("place_line_negative_is_minus_one", () -> {
+            String l = PinPadState.placeLine("enter", 1500, -40, 2400, 2400, 1, "");
+            String all = PinPadState.placeLine("enter", -2, -3, -4, -5, -6, "");
+            check("place_line_negative_is_minus_one", l.contains(" scroll=-1 view=2400 ")
+                    && ("pin pad place (enter): top=-1 scroll=-1 view=-1 content=-1 result_lines=-1 shown=-").equals(all),
+                    l + " / " + all);
         });
 
         // ---- L: the lifted ChooserActivity members ----
@@ -299,6 +325,8 @@ refail = body("private void resumeFailReenable() {")
 resume = body("private void resume(final String pass, final boolean keyAlreadyAsserted) {")
 nudge = body("private void scheduleGateKbNudge(final long delay) {")
 pause = body("protected void onPause() {")
+onres = body("protected void onResume() {")
+place = body("private void logPinPadPlace(final String why) {")
 setcv = body("public void setContentView(android.view.View view) {")
 pad_all = "".join(PAD.values())
 
@@ -339,6 +367,17 @@ pin("pin_resume_shows_the_pad",
     "showPinPad(needsPin);" in enter and "TYPE_CLASS_NUMBER" not in enter and "TYPE_CLASS_NUMBER" not in refail
     and re.search(r"if \(needsPin\) \{\s*hideKeyboard\(\);\s*\} else \{\s*passField\.requestFocus\(\);\s*nudgeGateKeyboard\(\);\s*\}", enter),
     "enterResumeMode does not show the pad for needsPin, or still makes passField numeric")
+
+# pad_place_logged_on_enter / pad_place_logged_on_resume (NWP-20270101-15): every appearance of the pad logs where it
+# sits. enterResumeMode returns early once resume mode is up, so onResume carries the line for a second appearance.
+place_ok = ("android.util.Log.i(\"NowhereChooser\", PinPadState.placeLine(why, top, scroll, viewH, contentH, lines, below));"
+            in place and "pad.post(" in place)
+pin("pad_place_logged_on_enter",
+    place_ok and re.search(r"showPinPad\(needsPin\);\s*if \(needsPin\) logPinPadPlace\(\"enter\"\);", enter),
+    "logPinPadPlace(\"enter\") does not follow showPinPad(needsPin) under needsPin, or logPinPadPlace does not log placeLine")
+pin("pad_place_logged_on_resume",
+    place_ok and re.search(r"if \(resumeMode && pinPadShown\) logPinPadPlace\(\"resume\"\);", onres),
+    "onResume does not call logPinPadPlace(\"resume\") when resumeMode && pinPadShown")
 
 # screen_off_clears_pad
 pin("screen_off_clears_pad", clear.count("clearPinPad();") == 1, "clearSignInFields calls clearPinPad() %d times" % clear.count("clearPinPad();"))
@@ -474,13 +513,21 @@ mut "M15 a log line names the PIN" no_log_carries_a_digit ChooserActivity.java \
 mut "M16 the digits drawn with the eye off" pin_masked_by_default ChooserActivity.java \
   's/if \(pinPadRevealed && n > 0\) \{/if (n > 0) {/' || fails=$((fails+1))
 mut "M17 the PIN resume still uses the number field" pin_resume_shows_the_pad ChooserActivity.java \
-  's/\n\s*showPinPad\(needsPin\);\n\s*passField\.setInputType\(InputType\.TYPE_CLASS_TEXT \| InputType\.TYPE_TEXT_VARIATION_PASSWORD\);/\n        passField.setInputType(needsPin ? InputType.TYPE_CLASS_NUMBER : InputType.TYPE_CLASS_TEXT);/' || fails=$((fails+1))
+  's/\n\s*showPinPad\(needsPin\);\n\s*if \(needsPin\) logPinPadPlace[^\n]*\n\s*passField\.setInputType\(InputType\.TYPE_CLASS_TEXT \| InputType\.TYPE_TEXT_VARIATION_PASSWORD\);/\n        passField.setInputType(needsPin ? InputType.TYPE_CLASS_NUMBER : InputType.TYPE_CLASS_TEXT);/' || fails=$((fails+1))
 mut "M18 the pause leaves the digits shown" pause_masks_pad ChooserActivity.java \
   's/\n\s*setPinPadRevealed\(false\); \/\/ NWP-20261218-17: the PIN pad.s digits go back to dots//' || fails=$((fails+1))
 mut "M19 a peek empties the pad" peek_leaves_the_pad ChooserActivity.java \
   's/(    private String resumeEntryPeek\(\) \{\n\s*return pinPadShown \? )peekPadPin\(\)/$1takePadPin()/' || fails=$((fails+1))
 mut "M20 the form opening drops the PIN instead of returning it" return_puts_the_pin_back ChooserActivity.java \
   's/(    private void returnPinToPad\(\) \{.*?)pinPad\.append\(c\);/$1;/s' || fails=$((fails+1))
+mut "Q1 no place line on a second appearance" pad_place_logged_on_resume ChooserActivity.java \
+  's/\n\s*if \(resumeMode && pinPadShown\) logPinPadPlace\("resume"\);//' || fails=$((fails+1))
+mut "Q2 no place line on enter" pad_place_logged_on_enter ChooserActivity.java \
+  's/\n\s*if \(needsPin\) logPinPadPlace\("enter"\);[^\n]*//' || fails=$((fails+1))
+mut "Q3 the place line drops result_lines" place_line_exact PinPadState.java \
+  's/ \+ " result_lines=" \+ place\(resultLines\)//' || fails=$((fails+1))
+mut "Q4 the place line logs the PIN length" no_log_carries_a_digit ChooserActivity.java \
+  's/PinPadState\.placeLine\(why, top, scroll, viewH, contentH, lines, below\)\);/PinPadState.placeLine(why, top, scroll, viewH, contentH, lines, below) + " n=" + pinPad.length());/' || fails=$((fails+1))
 
 if [ "$fails" -ne 0 ]; then echo "FAILED: $fails mutant(s) not convicted"; exit 1; fi
 echo "PASS: every mutant convicted"

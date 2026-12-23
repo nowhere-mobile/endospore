@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # test-no-name-in-argv.sh [<nowhere_roamd.sh>] [--mutate] -- roamd passes the profile name to the agent as an @file:
-# argument, never in argv (NWP-20261218-06).
+# argument, never in argv (NWP-20261218-06); so does mediad's launcher (NWP-20270102-14, THE MEDIAD LEG below).
 #
 # WHY THIS IS COMMITTED. /proc/<pid>/cmdline is world-readable on Android, so `ps -A -o args` shows every argument of
 # every agent process roamd starts. The passphrase left argv in DIA-20260812-02 (#106): roamd's pw() stages it in a
@@ -32,6 +32,17 @@
 #
 # MUTANTS (--mutate): for each call site, the profile argument goes back to the bare value (`"$(pw "${name}#de")"` ->
 # `"${name}#de"`; for a site that stages it in a variable first, `"$_dpn"` -> the value its `_dpn=$(pw "...")` staged). The mutant must change exactly one line, and <site>/noname must fail for it under every shell.
+#
+# THE MEDIAD LEG (NWP-20270102-14). nowhere_mediad.sh EXECs the agent as `mediad s3 <name> <pass> ...`, a daemon that
+# lives for the whole session, so a bare name there sat in `ps -A -o args` from login to logoff. backlog section B,
+# "The mediad process carries the profile name in its command line for the whole session: `nowhere_mediad.sh` starts
+# `nowhere_agent mediad s3 <name> ...`". test-mediad-serve.sh EXECUTES both exec lines under every shell; this suite
+# scans the launcher's source, $HERE/nowhere_mediad.sh, independently of the roamd harness above:
+#   mediad/noname    no line holding `"$AGENT"` passes a bare `"$name"` or `"${name}...` argument (each
+#                    `$(pw "...")` is removed from the line first, so the staged form does not match), and exactly
+#                    2 lines hold `"$AGENT" mediad s3 "$(pw "$name")"`, so a renamed or deleted line cannot pass by
+#                    absence.
+#   mutant (--mutate): the exec without MEDIADIR goes back to `"$name"`; mediad/noname must fail for it.
 #
 # ⚠ NO `cmd | grep -q` ANYWHERE IN THIS FILE (a SIGPIPE under pipefail fails a pipeline whose grep matched).
 #
@@ -330,10 +341,30 @@ suite() {
   return "$total"
 }
 
+# mediad_scan <nowhere_mediad.sh> -> prints the ok / --- FAIL line of mediad/noname; returns 1 on a failure.
+# A source scan, so it runs once, not per shell.
+MEDIAD="$HERE/nowhere_mediad.sh"
+mediad_scan() {
+  local f="$1" bare staged
+  [ -f "$f" ] || { printf -- '--- FAIL mediad/noname: no such script: %s\n' "$f"; return 1; }
+  bare=$(awk 'index($0, "\"$AGENT\"") { l = $0; gsub(/\$\(pw "[^"]*"\)/, "", l)
+                if (index(l, "\"$name\"") || index(l, "\"${name")) printf " %d", NR }' "$f")
+  staged=$(awk 'index($0, "\"$AGENT\" mediad s3 \"$(pw \"$name\")\"") { n++ } END { print n + 0 }' "$f")
+  if [ -n "$bare" ]; then
+    printf -- '--- FAIL mediad/noname: a bare profile name in an agent call on line(s)%s\n' "$bare"; return 1
+  fi
+  if [ "$staged" != 2 ]; then
+    printf -- '--- FAIL mediad/noname: %s line(s) hold "$AGENT" mediad s3 "$(pw "$name")", want 2\n' "$staged"; return 1
+  fi
+  printf 'ok      mediad/noname\n'
+}
+
 echo "no-name-in-argv: $SUT (shells: $SHELLS)"
 out=$(suite "$SUT"); rc=$?
+mout=$(mediad_scan "$MEDIAD") || rc=$((rc + 1))
+out="$out"$'\n'"$mout"
 nok=$(grep -c '^ok ' <<<"$out")
-if [ "$rc" = 0 ]; then out="$out"$'\n'"PASS: $nok assertions, $(grep -c . <<<"$SITES") call sites"
+if [ "$rc" = 0 ]; then out="$out"$'\n'"PASS: $nok assertions, $(grep -c . <<<"$SITES") call sites and the mediad launcher"
 else out="$out"$'\n'"$rc assertion(s) failed"; rc=1; fi
 report_plain_run "$rc" "$out" || exit 1
 
@@ -367,5 +398,12 @@ while IFS= read -r row; do
   if [ "$hit" = "$nsh" ]; then echo "  CONVICTED $id -- by $id/noname under $SHELLS"
   else echo "  SURVIVED  $id -- $id/noname failed under $hit of $nsh shell(s); failed: [$FAILED_IDS ]"; mfail=1; fi
 done <<<"$SITES"
+# The mediad leg: the exec without MEDIADIR back to the bare name. It must change exactly one line.
+M=$(mktemp -p "$W") || exit 2
+sed '/^exec "\$AGENT" mediad s3 /s/"\$(pw "\$name")"/"$name"/' "$MEDIAD" > "$M"
+d=$(diff "$MEDIAD" "$M" | grep -c '^>')
+if [ "$d" != 1 ]; then echo "  BROKEN    mediad-exec -- the mutant changed $d line(s), want 1"; mfail=1
+elif mout=$(mediad_scan "$M"); then echo "  SURVIVED  mediad-exec -- mediad/noname passed"; mfail=1
+else echo "  CONVICTED mediad-exec -- by mediad/noname"; fi
 if [ "$mfail" != 0 ]; then echo "MUTATE FAILED"; exit 1; fi
 echo "MUTATE OK: every mutant convicted"

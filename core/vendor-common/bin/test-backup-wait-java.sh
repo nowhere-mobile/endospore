@@ -8,10 +8,12 @@
 # the words and is pure Java, so this suite compiles it and runs core/chooser/tests/backup-wait/BackupWaitCases.java.
 # The PINS check, on ProfileActivity.java with comments stripped, that:
 #   P1 the one-arg sendDaemonReply only delegates to the two-arg form (one copy of the error handling);
-#   P2 the two-arg form reads a second line only when the caller asks AND line 1 trimmed is exactly "OK", inside its
+#   P2 the two-arg form reads a second line only when the caller asks AND line 1 trimmed is exactly "OK" or is BUSY
+#      session-lock-queued (NWP-20270102-22, RF-006, RF-009: the waiter's own second and base, B8), inside its
 #      own catch of IOException (a slow or failed second read never turns an answered OK into timedOut/unreachable);
-#   P3 doBackup sends BACKUP through the two-arg form and, right after the OK-or-joined line, shows
-#      BackupWait.text(wait[0]) on the UI thread, never for a joined reply.
+#   P3 doBackup sends BACKUP through the two-arg form and, right after the OK-joined-or-started line, shows
+#      BackupWait.text(wait[0]) on the UI thread, never for a joined reply or a queued save that started or joined
+#      (NWP-20270102-22).
 #
 # ⚠ IT FAILS WHEN THERE IS NO JAVAC, IT NEVER SKIPS (see test-reply-copy-java.sh). javac comes from PATH, else from
 # the build host's JDK; the version is printed first so the log proves which compiler ran.
@@ -44,7 +46,7 @@ else
        "build VM." >&2
   exit 2
 fi
-"$JAVAC" -version || { echo "FAIL: $JAVAC does not run" >&2; exit 2; }
+"$JAVAC" -J-XX:-UsePerfData -version || { echo "FAIL: $JAVAC does not run" >&2; exit 2; }
 command -v perl >/dev/null 2>&1 || { echo "FAIL: this suite needs perl, and there is none" >&2; exit 2; }
 [ -f "$PA" ] && [ -f "$CASES" ] || { echo "FAIL: missing $PA or $CASES" >&2; exit 2; }
 
@@ -64,9 +66,9 @@ cases() {
   mkdir -p "$d/src/com/nowhere/chooser" "$d/out"
   cp "$1" "$d/src/com/nowhere/chooser/BackupWait.java"
   sed '1i package com.nowhere.chooser;' "$CASES" > "$d/src/com/nowhere/chooser/BackupWaitCases.java"
-  "$JAVAC" -encoding UTF-8 -d "$d/out" "$d/src/com/nowhere/chooser/BackupWait.java" \
+  "$JAVAC" -J-XX:-UsePerfData -encoding UTF-8 -d "$d/out" "$d/src/com/nowhere/chooser/BackupWait.java" \
     "$d/src/com/nowhere/chooser/BackupWaitCases.java" || return 3
-  "$JAVA" -Djava.io.tmpdir="$W" -cp "$d/out" com.nowhere.chooser.BackupWaitCases || return 1
+  "$JAVA" -XX:-UsePerfData -Djava.io.tmpdir="$W" -cp "$d/out" com.nowhere.chooser.BackupWaitCases || return 1
 }
 
 # suite <BackupWait.java> <ProfileActivity.java> -> 0 pass, 1 a case or a pin failed, 3 compile error.
@@ -79,8 +81,8 @@ suite() {
   body=$(mktemp -p "$W")
   perl -0ne 'print $1 if /(private DaemonReply sendDaemonReply\(String msg, String\[\] second\) \{.*?\n    \}\n)/s' "$s" > "$body"
   [ -s "$body" ] || { echo "  PIN   P2 there is no two-arg sendDaemonReply(String msg, String[] second)" >&2; return 1; }
-  pin "$body" "P2 the second line is not read only after an exact OK, inside its own catch of IOException" \
-    'if \(second != null && line != null && line\.trim\(\)\.equals\("OK"\)\) \{\s*try \{\s*second\[0\] = br\.readLine\(\);\s*\} catch \(java\.io\.IOException \w+\) \{\s*\}\s*\}' || return 1
+  pin "$body" "P2 the second line is not read only after an exact OK or a queued reply, inside its own catch of IOException" \
+    'if \(second != null && line != null && \(line\.trim\(\)\.equals\("OK"\) \|\| BackupNowReply\.queued\(line\)\)\) \{\s*try \{\s*second\[0\] = br\.readLine\(\);\s*\} catch \(java\.io\.IOException \w+\) \{\s*\}\s*\}' || return 1
   n=$(grep -o 'readLine()' "$body" | wc -l)
   [ "$n" -eq 2 ] || { echo "  PIN   P2 the two-arg sendDaemonReply reads $n lines, want 2 (one unguarded)" >&2; return 1; }
   body=$(mktemp -p "$W")
@@ -88,8 +90,8 @@ suite() {
   [ -s "$body" ] || { echo "  PIN   P3 there is no doBackup()" >&2; return 1; }
   pin "$body" "P3 doBackup does not send BACKUP through sendDaemonReply(\"BACKUP\\\\n\", wait)" \
     'final String\[\] wait = new String\[1\];\s*final DaemonReply br = sendDaemonReply\("BACKUP\\n", wait\);' || return 1
-  pin "$body" "P3 doBackup does not show BackupWait.text(wait[0]) on the UI thread after the OK-or-joined line, never when joined" \
-    'if \(r\.startsWith\("OK"\) \|\| joined\) \{\s*final String waitText = joined \? null : BackupWait\.text\(wait\[0\]\);\s*if \(waitText != null\) runOnUiThread\(\(\) -> st\.setText\(waitText\)\);' || return 1
+  pin "$body" "P3 doBackup does not show BackupWait.text(wait[0]) on the UI thread after the OK-joined-or-queued line, never when joined or queued" \
+    'if \(r\.startsWith\("OK"\) \|\| follows \|\| q == BackupNowReply\.Q_STARTED \|\| q == BackupNowReply\.Q_FAILED\) \{\s*final String waitText = follows \|\| q != -1 \? null : BackupWait\.text\(wait\[0\]\);\s*if \(waitText != null\) runOnUiThread\(\(\) -> st\.setText\(waitText\)\);' || return 1
   cases "$bw"
 }
 
@@ -129,12 +131,14 @@ mut "B2 equals becomes startsWith"              bw '--- FAIL text("WAIT rekey-ba
 mut "B3 REKEY_BATCH loses its Backing up lead"  bw '--- FAIL REKEY_BATCH starts with' \
   's/"Backing up\x{e2}\x{80}\x{a6} your save starts/"Your save starts/' || fails=$((fails+1))
 mut "B4 the OK check dropped from the second read" pa 'PIN   P2 the second line is not read only after an exact OK' \
-  's/ && line != null && line\.trim\(\)\.equals\("OK"\)\) \{\n(\s*)try \{ second/) {\n$1try { second/' || fails=$((fails+1))
+  's/ && line != null && \(line\.trim\(\)\.equals\("OK"\) \|\| BackupNowReply\.queued\(line\)\)\) \{\n(\s*)try \{ second/) {\n$1try { second/' || fails=$((fails+1))
+mut "B8 the queued reply's second line is not read (NWP-20270102-22, RF-006)" pa 'PIN   P2 the second line is not read only after an exact OK' \
+  's/\(line\.trim\(\)\.equals\("OK"\) \|\| BackupNowReply\.queued\(line\)\)/line.trim().equals("OK")/' || fails=$((fails+1))
 mut "B5 the second read loses its own catch"    pa 'PIN   P2 the second line is not read only after an exact OK' \
   's/try \{ second\[0\] = br\.readLine\(\); \} catch \(java\.io\.IOException \w+\) \{\}/second[0] = br.readLine();/' || fails=$((fails+1))
 mut "B6 doBackup no longer asks BackupWait"     pa 'PIN   P3 doBackup does not show BackupWait.text' \
-  's/\n[^\n]*final String waitText = joined[^\n]*\n[^\n]*if \(waitText != null\)[^\n]*//' || fails=$((fails+1))
+  's/\n[^\n]*final String waitText = follows[^\n]*\n[^\n]*if \(waitText != null\)[^\n]*//' || fails=$((fails+1))
 mut "B7 the joined guard is removed"            pa 'PIN   P3 doBackup does not show BackupWait.text' \
-  's/joined \? null : BackupWait\.text/BackupWait.text/' || fails=$((fails+1))
+  's/follows \|\| q != -1 \? null : BackupWait\.text/BackupWait.text/' || fails=$((fails+1))
 if [ "$fails" -ne 0 ]; then echo "FAIL: $fails mutant(s) not convicted"; exit 1; fi
-echo "PASS: 7 mutants convicted"
+echo "PASS: 8 mutants convicted"

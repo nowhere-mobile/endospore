@@ -15,5 +15,5 @@ cp "$SRC" "$D/com/nowhere/chooser/BackupNowReply.java"
 cp "$RC" "$D/com/nowhere/chooser/ReplyCopy.java"
 # The cases live in the default package, so they reach the package-private classes through a same-package shim.
 sed -e '1i package com.nowhere.chooser;' "$here/BackupNowReplyCases.java" > "$D/com/nowhere/chooser/BackupNowReplyCases.java"
-"$JAVAC" -J-Djava.io.tmpdir="$D" -d "$D/out" "$D"/com/nowhere/chooser/*.java || exit 3
-"$JAVA" -Djava.io.tmpdir="$D" -cp "$D/out" com.nowhere.chooser.BackupNowReplyCases || exit 1
+"$JAVAC" -J-XX:-UsePerfData -J-Djava.io.tmpdir="$D" -d "$D/out" "$D"/com/nowhere/chooser/*.java || exit 3
+"$JAVA" -XX:-UsePerfData -Djava.io.tmpdir="$D" -cp "$D/out" com.nowhere.chooser.BackupNowReplyCases || exit 1

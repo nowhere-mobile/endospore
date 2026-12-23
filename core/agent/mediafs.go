@@ -832,6 +832,9 @@ func runMediad(args []string) {
 		// NWP-20261201-14: a run with no mounts can leave a DAMAGED name for the session. Only a served scope cleared
 		// the file before, so a later sign-in that serves nothing would relay another profile's file name.
 		os.Remove(filepath.Join(stateDir, mediaProgressFile))
+		os.Remove(filepath.Join(stateDir, mediaHeldAppsFile)) // NWP-20270101-11: nor another session's held app names
+		// NWP-20270101-11: nor its temp file, which a SIGKILL between the write and the rename leaves holding names.
+		os.Remove(filepath.Join(stateDir, mediaHeldAppsFile+".tmp"))
 		// NWP-20261114-34: each mediad start counts its own landings from 1. The gate compares numbers, not sizes, so
 		// a restart mid-session still reads as new work, and a previous session's count is never relayed.
 		os.Remove(filepath.Join(stateDir, mediaLandedFile))
@@ -890,6 +893,13 @@ func runMediad(args []string) {
 		})
 	}
 	announceMediaOverlays(stateDir, mediaMounts)
+	// NWP-20270101-01 (Q013): the delete-watch measurement, off unless NOWHERE_MEDIA_DELWATCH=measure; counts only, to
+	// this log. It starts here because every overlay is mounted now, so its walk reaches each FUSE root and not the
+	// hidden directory beneath it.
+	var delWatch *mediaDelWatch
+	if len(args) >= 7 {
+		delWatch = startMediaDelWatch(args[5])
+	}
 	// NWP-20261205-08: publish the read-latency counts (numbers only) for the in-session issue report.
 	if stateDir != "" {
 		if u, err := strconv.Atoi(filepath.Base(userDir)); err == nil && u >= 0 {
@@ -900,15 +910,19 @@ func runMediad(args []string) {
 	// Serve until told to stop; then unmount every overlay + drop its bind, so no stale FUSE mount is left
 	// behind. NEVER blanket-abort /sys/fs/fuse/connections -- that kills Android's own storage FUSE (spike).
 	if !mediadServe(ch, len(allMounts) > 0 || deleter, lander.doneC()) {
+		delWatch.Stop() // NWP-20270101-01: the final counts line on this exit too
 		dlog("mediad: background restore finished, nothing mounted -> exiting")
 		return
 	}
+	delWatch.Stop() // NWP-20270101-01: before lander.Stop and the unmounts, so neither is counted
 	// ⚠ STOP THE LANDER FIRST. A file landed into an overlay's hidden directory after its bind is gone lands in an
 	// orphan directory, its digest reads as landed, and the next seal drops it as a deletion.
 	lander.Stop()
 	if stateDir != "" {
 		os.Remove(filepath.Join(stateDir, mediaUndersFile))   // DIA-20260816-13: the overlay map dies with the mounts
 		os.Remove(filepath.Join(stateDir, mediaProgressFile)) // #90: clear the "Loading…" line so it can't linger
+		os.Remove(filepath.Join(stateDir, mediaHeldAppsFile)) // NWP-20270101-11: the held app names die with it
+		os.Remove(filepath.Join(stateDir, mediaHeldAppsFile+".tmp"))
 	}
 	for _, mt := range allMounts {
 		if err := mt.server.Unmount(); err != nil {

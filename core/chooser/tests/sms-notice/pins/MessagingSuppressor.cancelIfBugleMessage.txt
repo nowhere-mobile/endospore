@@ -1,0 +1,13 @@
+    /** Cancel a Bugle notice that duplicates our injected-SMS notice (duplicateNoticeClass says which), and log its
+     *  class only. A non-message Bugle notice (any other tag, no message category, no conversation channel) is untouched. */
+    private void cancelIfBugleMessage(StatusBarNotification sbn) {
+        try {
+            if (sbn == null) return;
+            Notification n = sbn.getNotification();
+            if (n == null) return;
+            String cls = duplicateNoticeClass(sbn.getPackageName(), sbn.getTag(), n.category, n.getChannelId());
+            if (cls.isEmpty()) return;
+            cancelNotification(sbn.getKey());
+            android.util.Log.i("NowhereChooser", "suppressed a messaging duplicate: " + cls);
+        } catch (Throwable ignore) {}
+    }

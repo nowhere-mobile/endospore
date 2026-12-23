@@ -92,6 +92,8 @@ func TestConcurrentSafeCmd(t *testing.T) {
 		"GET-MEDIA-STATUS", "GET-MEDIA-APP-PROGRESS", "GET-PREFETCH-METERED",
 		// NWP-20261114-34: the gate's landed-counter poll, a read of one RAM file published by rename.
 		"GET-MEDIA-LANDED",
+		// NWP-20270101-11: the gate's held-apps read for the media notice, one RAM file published by rename.
+		"GET-MEDIA-HELD-APPS",
 		// NWP-20261201-03: a file read; the SET-SEAL-HOLD case; and the gate's memory-only network report.
 		"GET-SAVE-MODE", "SET-SAVE-MODE", "SAVE-NET-UNMETERED", "SAVE-NET-METERED",
 		// NWP-20261118-06: the kept storage count; a RAM read and a goSafe start.

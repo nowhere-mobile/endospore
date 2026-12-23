@@ -1,0 +1,100 @@
+package com.nowhere.chooser;
+
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+
+/**
+ * D10 (NWP-20261231-03). test-private-dns-downgrade-java.sh cuts the REAL PromptUi.show and PromptUi.dismiss out of
+ * PrivateDnsWatch.java (so a mutant of either runs here) and puts them where the marker line below stands. Dialog, Log,
+ * showGate, postSession and cancelSession are stubs; the Gate is the real PrivateDnsDowngrade.Gate.
+ *
+ * A sheet button dismisses the sheet first, then its choice reaches the Gate, and the field keeps the dismissed sheet.
+ * The next show must not log "closed -> gate (replaced)" for it: that line would name a close that did not happen.
+ */
+public class PromptUiHarness {
+    static final String TAG = "NowhereChooser";
+    static final List<String> LOG = new ArrayList<>();
+    static Dialog dialog;
+    static PrivateDnsDowngrade.Gate gate;
+    static int fails = 0;
+
+    static final class Log {
+        static int i(String tag, String msg) { LOG.add(msg); return 0; }
+        static int w(String tag, String msg) { LOG.add(msg); return 0; }
+    }
+
+    /** A sheet: showing until dismissed. */
+    static final class Dialog {
+        boolean showing = true;
+        boolean isShowing() { return showing; }
+        void dismiss() { showing = false; }
+    }
+
+    static final class Ui implements PrivateDnsDowngrade.Ui {
+        long lastToken;
+
+        private boolean showGate(long token) {
+            dialog = new Dialog();
+            lastToken = token;
+            return true;
+        }
+
+        private boolean postSession(long token, int uid) { return false; }
+
+        private void cancelSession(String reason) {}
+
+        // @PROMPTUI_METHODS@
+    }
+
+    static final class Io implements PrivateDnsDowngrade.Io {
+        @Override public String mode() { return "hostname"; }
+        @Override public boolean setMode(String m) { return true; }
+        @Override public boolean marked() { return false; }
+        @Override public boolean mark() { return true; }
+        @Override public boolean unmark() { return true; }
+        @Override public String specifier() { return null; }
+        @Override public boolean setSpecifier(String h) { return true; }
+        @Override public String wifiName(Object n) { return null; }
+    }
+
+    static void eq(String what, Object got, Object want) {
+        if (want.equals(got)) { System.out.println("ok " + what); return; }
+        fails++;
+        System.out.println("FAIL " + what + ": got " + got + ", want " + want);
+    }
+
+    public static void main(String[] a) {
+        final int GATE = PrivateDnsDowngrade.SURFACE_GATE;
+        Object netA = "network-a", netB = "network-b";
+        Ui ui = new Ui();
+        gate = new PrivateDnsDowngrade.Gate(new Io(), ui);
+        gate.onAvailable(netA);
+        gate.onSurface(GATE);
+        gate.onBroken(netA, true);
+        Dialog first = dialog;
+        eq("D10 the gate sheet shows", first != null && first.isShowing(), true);
+        eq("D10 ... nothing logged", LOG, new ArrayList<String>());
+
+        // Stay private on the sheet: the sheet is dismissed first, then the choice reaches the Gate.
+        first.dismiss();
+        gate.onStay(ui.lastToken);
+        gate.onAvailable(netB);
+        gate.onBroken(netB, true);
+        eq("D10 the next network's sheet shows", dialog != null && dialog != first && dialog.isShowing(), true);
+        eq("D10 ... and the sheet a choice dismissed logs no close", LOG, new ArrayList<String>());
+
+        // Controls: a sheet still showing is closed and logged with the Gate's reason, and a replaced one with replaced.
+        Dialog second = dialog;
+        gate.onSurface(PrivateDnsDowngrade.SURFACE_NONE);
+        eq("D10 the surface to NONE closes the showing sheet", second.isShowing(), false);
+        eq("D10 ... and logs its reason", LOG, Arrays.asList("private dns prompt closed -> gate (no-surface)"));
+        LOG.clear();
+        ui.show(1L, GATE);
+        Dialog third = dialog;
+        ui.show(2L, GATE);
+        eq("D10 a sheet still showing is replaced", third.isShowing(), false);
+        eq("D10 ... and logs replaced once", LOG, Arrays.asList("private dns prompt closed -> gate (replaced)"));
+        System.exit(fails == 0 ? 0 : 1);
+    }
+}

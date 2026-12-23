@@ -94,6 +94,9 @@ func releaseMobileDataAtLock(dest, uid string) {
 	if out := coldLockWorker(dest, "mdrelease", "coldlock", "", uid, "", true); !strings.HasPrefix(out, "OK") {
 		fmt.Fprintf(os.Stderr, "[logind] cold-lock mobiledata release for user %s answered %s -- completing the lock; "+
 			"the reap and the boot sweep put the gate's value back (NWP-20261026-06)\n", uid, logVal(locReplyToken(out)))
+		if out == workerBusy {
+			coldLockLateStep(dest, uid, "mdrelease") // Q183: re-run once the abandoned op ends (NWP-20270101-02)
+		}
 	}
 }
 

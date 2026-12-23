@@ -4,7 +4,7 @@ import android.app.PendingIntent;
 import android.content.Context;
 import android.content.Intent;
 
-/** NWP-20261208-32: the REAL UpdateNoticeTap (and the real LandingLine) against the stubs. Each failed check prints
+/** NWP-20261208-32, NWP-20270101-09: the REAL UpdateNoticeTap (and the real LandingLine) against the stubs. Each failed check prints
  *  "--- FAIL U<n> <reason>"; the JVM exits 1 if any failed. */
 public final class UpdateNoticeTapCases {
     private static int failed;
@@ -50,22 +50,34 @@ public final class UpdateNoticeTapCases {
                     "the PendingIntent wraps intent(uc)");
         }
 
-        // U5: the whole decision table.
+        // U5: the whole decision table. fresh is false only after onNewIntent took an OPEN_UPDATE and before the
+        // re-read of OTA-STATUS answered (NWP-20270101-09).
         boolean[] tf = {false, true};
         for (boolean probed : tf) {
             for (boolean avail : tf) {
-                UpdateNoticeTap.Act want = !probed ? UpdateNoticeTap.Act.WAIT
-                        : avail ? UpdateNoticeTap.Act.SCROLL : UpdateNoticeTap.Act.DROP;
-                UpdateNoticeTap.Act got = UpdateNoticeTap.act(UpdateNoticeTap.OPEN_UPDATE, probed, avail);
-                check("U5", got == want, "act(OPEN_UPDATE, probed=" + probed + ", avail=" + avail + ") = " + got + ", want " + want);
-                // PlayFinishPrompt.OPEN_PLAY is "play-entry"; PlayFinishPrompt is not compiled here.
-                for (String other : new String[] {null, LandingLine.OPEN_YOUR_APPS, "play-entry"}) {
-                    UpdateNoticeTap.Act g = UpdateNoticeTap.act(other, probed, avail);
-                    check("U5", g == UpdateNoticeTap.Act.NONE,
-                            "act(" + other + ", probed=" + probed + ", avail=" + avail + ") = " + g + ", want NONE");
+                for (boolean fresh : tf) {
+                    UpdateNoticeTap.Act want = !probed ? UpdateNoticeTap.Act.WAIT
+                            : !fresh ? UpdateNoticeTap.Act.RECHECK
+                            : avail ? UpdateNoticeTap.Act.SCROLL : UpdateNoticeTap.Act.DROP;
+                    UpdateNoticeTap.Act got = UpdateNoticeTap.act(UpdateNoticeTap.OPEN_UPDATE, probed, avail, fresh);
+                    check("U5", got == want, "act(OPEN_UPDATE, probed=" + probed + ", avail=" + avail + ", fresh=" + fresh
+                            + ") = " + got + ", want " + want);
+                    // PlayFinishPrompt.OPEN_PLAY is "play-entry"; PlayFinishPrompt is not compiled here.
+                    for (String other : new String[] {null, LandingLine.OPEN_YOUR_APPS, "play-entry"}) {
+                        UpdateNoticeTap.Act g = UpdateNoticeTap.act(other, probed, avail, fresh);
+                        check("U5", g == UpdateNoticeTap.Act.NONE, "act(" + other + ", probed=" + probed + ", avail="
+                                + avail + ", fresh=" + fresh + ") = " + g + ", want NONE");
+                    }
                 }
             }
         }
+
+        // U6: the stale case of the backlog row. A Profile screen probed before the offer (no update) gets the tap
+        // through onNewIntent: it must re-read, not drop the extra. After the re-read finds the offer: SCROLL.
+        UpdateNoticeTap.Act stale = UpdateNoticeTap.act(UpdateNoticeTap.OPEN_UPDATE, true, false, false);
+        check("U6", stale == UpdateNoticeTap.Act.RECHECK, "a stale probe with no update answers RECHECK, not DROP (got " + stale + ")");
+        UpdateNoticeTap.Act after = UpdateNoticeTap.act(UpdateNoticeTap.OPEN_UPDATE, true, true, true);
+        check("U6", after == UpdateNoticeTap.Act.SCROLL, "the re-read that finds the offer answers SCROLL (got " + after + ")");
 
         System.exit(failed == 0 ? 0 : 1);
     }

@@ -9,10 +9,12 @@ package main
 // The gate (SigninHomeClock.java) times an Unlock or a Create from the tap to ACTION_USER_SWITCHED for the new user,
 // and sends it once:
 //
-//	SIGNIN-HOME\n<uid>\n<home ms>\n<create ms>\n<switch ms>\n -> OK | ERR-ARGS | ERR-STATE
+//	SIGNIN-HOME\n<uid>\n<home ms>\n<create ms>\n<switch ms>\n<kind>\n -> OK | ERR-ARGS | ERR-STATE
 //
 // home is the tap to the switch completing, create is createroamuser-total (user creation and the SSAID seed), switch
-// is switchToUser to the switch completing. The handler appends three lines to $STATE/signin-summary.<uid>, which
+// is switchToUser to the switch completing. kind (NWP-20270102-17) is 0 for an Unlock, 1 for a Create: both create a
+// user, so create ms cannot tell them apart. Any other kind, or none, is ERR-ARGS: the chooser and the agent ship in
+// one image. The handler appends three lines to $STATE/signin-summary.<uid>, which
 // signinSummaryStatus reads into signin_home_ms, signin_create_ms and signin_switch_ms:
 //
 //	v=1 phase=home ms=<h>
@@ -28,6 +30,10 @@ package main
 //
 // NWP-20261218-11: after the three lines, signinMemHome appends the home memory sample and the daemon's VmHWM
 // (signin_mem.go). Their failure writes nothing and never changes the reply.
+//
+// NWP-20270102-17: then, for an Unlock only, signinHomeRecord writes $STATE/signin-home.last, the sample the next
+// bare-vault seal adds to the profile's sign-in history (signin_estimate.go). A Create is not a sign-in, and its home
+// time would skew the range. Its failure is logged and never changes the reply.
 
 import (
 	"bufio"
@@ -38,15 +44,18 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // signinHomeUIDRe and signinHomeMsRe are the request's only accepted line shapes.
 var signinHomeUIDRe = regexp.MustCompile(`^[0-9]{1,9}$`)
 var signinHomeMsRe = regexp.MustCompile(`^[0-9]{1,12}$`)
+var signinHomeKindRe = regexp.MustCompile(`^[01]$`) // NWP-20270102-17: 0 Unlock, 1 Create
 
-// handleSigninHome: "SIGNIN-HOME\n<uid>\n<home>\n<create>\n<switch>\n" -> OK | ERR-ARGS | ERR-STATE (the append failed).
+// handleSigninHome: "SIGNIN-HOME\n<uid>\n<home>\n<create>\n<switch>\n<kind>\n" -> OK | ERR-ARGS | ERR-STATE (the
+// append failed).
 func handleSigninHome(conn net.Conn, r *bufio.Reader, dest string) {
-	var f [4]string
+	var f [5]string
 	for i := range f {
 		line, err := r.ReadString('\n')
 		if err != nil {
@@ -60,8 +69,13 @@ func handleSigninHome(conn net.Conn, r *bufio.Reader, dest string) {
 		fmt.Fprint(conn, "ERR-ARGS\n")
 		return
 	}
+	if !signinHomeKindRe.MatchString(f[4]) {
+		fmt.Fprint(conn, "ERR-ARGS\n")
+		return
+	}
+	unlock := f[4] == "0"
 	var ms [3]int64
-	for i, s := range f[1:] {
+	for i, s := range f[1:4] {
 		if !signinHomeMsRe.MatchString(s) {
 			fmt.Fprint(conn, "ERR-ARGS\n")
 			return
@@ -84,6 +98,12 @@ func handleSigninHome(conn net.Conn, r *bufio.Reader, dest string) {
 		return
 	}
 	signinMemHome(filepath.Join(loginStateDir(), signinSummaryPrefix+uid)) // NWP-20261218-11: home memory and the daemon's VmHWM
+	// NWP-20270102-17: an Unlock's home time, for the next bare-vault seal's sign-in history.
+	if unlock {
+		if err := signinHomeRecord(uid, time.Now(), home); err != nil {
+			fmt.Fprintf(os.Stderr, "[logind] signin-home user %s: no estimate sample (%v)\n", uid, err)
+		}
+	}
 	fmt.Fprintf(os.Stderr, "[logind] signin-home user %s: home=%dms create=%dms switch=%dms\n", uid, home, create, sw)
 	fmt.Fprint(conn, "OK\n")
 }

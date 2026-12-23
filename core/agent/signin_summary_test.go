@@ -401,7 +401,7 @@ func TestSigninSummaryPrefetchCountsCapCalls(t *testing.T) {
 	}
 }
 
-// The 38 lines a sign-in writes, every field at its widest, fit the reader's bound and read back. NWP-20261228-13: with
+// The 39 lines a sign-in writes, every field at its widest, fit the reader's bound and read back. NWP-20261228-13: with
 // the eight tail_<step> lines the widest file is over the old bound of 4096, so this test fails under it.
 func TestSigninSummaryWidestFits(t *testing.T) {
 	n := "999999999999"
@@ -428,7 +428,8 @@ func TestSigninSummaryWidestFits(t *testing.T) {
 	b.WriteString("v=1 recbase kind=call rows=" + n9 + " dup=" + n9 + " field_bytes=" + n + " table_bytes=" + n + "\n") // NWP-20261217-05
 	// NWP-20261224-02: the sms and mms base tables' lines.
 	b.WriteString("v=1 recbase kind=sms rows=" + n9 + " dup=" + n9 + " field_bytes=" + n + " table_bytes=" + n + "\n")
-	b.WriteString("v=1 recbase kind=mms rows=" + n9 + " dup=" + n9 + " field_bytes=" + n + " media=" + n + " table_bytes=" + n + "\n")
+	b.WriteString("v=1 recbase kind=mms rows=" + n9 + " dup=" + n9 + " field_bytes=" + n + " media=" + n + " table_bytes=" + n +
+		" media_msgs=" + n9 + " part_files=" + n9 + " part_bytes=lt256k part_max=lt256m\n") // NWP-20270103-01: the widest tail
 	// NWP-20261225-06: the contacts base table's line.
 	b.WriteString("v=1 recbase kind=contact rows=" + n9 + " unminted=" + n9 + " multi=" + n9 + " deleted=" + n9 + " dup=" + n9 +
 		" synced=" + n9 + " field_bytes=" + n + " table_bytes=" + n + "\n")
@@ -439,11 +440,16 @@ func TestSigninSummaryWidestFits(t *testing.T) {
 		b.WriteString("v=1 mem phase=" + p + " avail_kib=" + n + " swap_used_kib=" + n + "\n")
 	}
 	b.WriteString("v=1 mem daemon_hwm_kib=" + n + "\n")
+	b.WriteString("v=1 est lo=" + n + " hi=" + n + " n=999\n") // NWP-20270102-17: the sign-in estimate at its widest
 	if b.Len() > signinSummaryMaxBytes {
 		t.Fatalf("the widest file is %d bytes, over the reader's %d", b.Len(), signinSummaryMaxBytes)
 	}
-	if b.Len() <= 4096 || strings.Count(b.String(), "\n") != 38 { // NWP-20261228-13: the old bound no longer holds it
-		t.Fatalf("the widest file is %d bytes in %d lines, want over 4096 in 38", b.Len(), strings.Count(b.String(), "\n"))
+	if b.Len() <= 4096 || strings.Count(b.String(), "\n") != 39 { // NWP-20261228-13: the old bound no longer holds it
+		t.Fatalf("the widest file is %d bytes in %d lines, want over 4096 in 39", b.Len(), strings.Count(b.String(), "\n"))
+	}
+	if got := signinSummaryStatus(signinSummaryPlant(t, t.TempDir(), "e", b.String())); got["signin_est_lo_ms"] != n ||
+		got["signin_est_hi_ms"] != n || got["signin_est_n"] != "999" {
+		t.Errorf("the widest file: est lo %q hi %q n %q", got["signin_est_lo_ms"], got["signin_est_hi_ms"], got["signin_est_n"])
 	}
 	got := signinSummaryStatus(signinSummaryPlant(t, t.TempDir(), "s", b.String()))
 	if got["signin_summary"] != "" || got["signin_reown_ms"] != "2999999999997" || got["signin_heal_ms"] != "4999999999995" {
@@ -472,6 +478,11 @@ func TestSigninSummaryWidestFits(t *testing.T) {
 		got["signin_recbase_mms_table_bytes"] != n {
 		t.Errorf("the widest file: recbase sms dup %q table_bytes %q, mms media %q table_bytes %q", got["signin_recbase_sms_dup"],
 			got["signin_recbase_sms_table_bytes"], got["signin_recbase_mms_media"], got["signin_recbase_mms_table_bytes"])
+	}
+	if got["signin_recbase_mms_media_msgs"] != n9 || got["signin_recbase_mms_part_files"] != n9 ||
+		got["signin_recbase_mms_part_bytes"] != "lt256k" || got["signin_recbase_mms_part_max"] != "lt256m" {
+		t.Errorf("the widest file: recbase mms media_msgs %q part_files %q part_bytes %q part_max %q", got["signin_recbase_mms_media_msgs"],
+			got["signin_recbase_mms_part_files"], got["signin_recbase_mms_part_bytes"], got["signin_recbase_mms_part_max"])
 	}
 	if got["signin_recbase_contact_synced"] != n9 || got["signin_recbase_contact_table_bytes"] != n {
 		t.Errorf("the widest file: recbase contact synced %q table_bytes %q", got["signin_recbase_contact_synced"],
@@ -1292,11 +1303,68 @@ func TestSigninSummaryRecSms(t *testing.T) {
 		"v=1 recbase kind=mms rows=1 dup=0 field_bytes=2 table_bytes=3",
 		"v=1 recbase kind=mms rows=1 dup=0 field_bytes=2 table_bytes=3 media=1",
 		"v=1 recbase kind=mms rows=1 dup=0 field_bytes=2 media=x table_bytes=3",
+		// NWP-20270103-01: the part-bytes tail, each value by its own closed pattern, and all four or none
+		"v=1 recbase kind=mms rows=1 dup=0 field_bytes=2 media=1 table_bytes=3 media_msgs=1 part_files=1 part_bytes=lt2k part_max=lt16k",
+		"v=1 recbase kind=mms rows=1 dup=0 field_bytes=2 media=1 table_bytes=3 media_msgs=1 part_files=1 part_bytes=lt16k part_max=16k",
+		"v=1 recbase kind=mms rows=1 dup=0 field_bytes=2 media=1 table_bytes=3 media_msgs=1234567890 part_files=1 part_bytes=lt16k part_max=lt16k",
+		"v=1 recbase kind=mms rows=1 dup=0 field_bytes=2 media=1 table_bytes=3 media_msgs=1 part_files=1234567890 part_bytes=lt16k part_max=lt16k",
+		"v=1 recbase kind=mms rows=1 dup=0 field_bytes=2 media=1 table_bytes=3 media_msgs=? part_files=1 part_bytes=lt16k part_max=lt16k",
+		"v=1 recbase kind=mms rows=1 dup=0 field_bytes=2 media=1 table_bytes=3 media_msgs=1 part_files=x part_bytes=lt16k part_max=lt16k",
+		"v=1 recbase kind=mms rows=1 dup=0 field_bytes=2 media=1 table_bytes=3 media_msgs=1 part_files=1 part_bytes=lt16k",
+		"v=1 recbase kind=mms rows=1 dup=0 field_bytes=2 media=1 table_bytes=3 media_msgs=1",
+		"v=1 recbase kind=mms rows=1 dup=0 field_bytes=2 media=1 table_bytes=3 media_msgs=1 part_files=1 part_bytes=lt16k part_max=lt16k extra=1",
 		"v=1 recbase kind=sms rows=1234567890 dup=0 field_bytes=2 table_bytes=3",
 		"v=1 recbase kind=sms rows=1 dup=0 field_bytes=2 table_bytes=3 extra=1",
 	} {
 		if g := signinSummaryStatus(signinSummaryPlant(t, t.TempDir(), "s", "v=1 phase=in ms=5\n"+bad+"\n")); g["signin_summary"] != "unreadable" || len(g) != 1 {
 			t.Errorf("malformed %q: %v, want unreadable alone", bad, g)
+		}
+	}
+}
+
+// NWP-20270103-01: the mms line's part-bytes tail. With the tail the line gives its five keys and the four tail keys;
+// without it, exactly the five keys it gave before; `?` in the three part fields (roamd's unread) is a value.
+func TestSigninSummaryRecMmsParts(t *testing.T) {
+	five := map[string]string{
+		"signin_recbase_mms_rows": "5", "signin_recbase_mms_dup": "1", "signin_recbase_mms_field_bytes": "600",
+		"signin_recbase_mms_media": "3", "signin_recbase_mms_table_bytes": "400",
+	}
+	base := "v=1 recbase kind=mms rows=5 dup=1 field_bytes=600 media=3 table_bytes=400"
+	for _, c := range []struct {
+		tail string
+		keys map[string]string
+	}{
+		{"", nil},
+		{" media_msgs=2 part_files=3 part_bytes=lt256k part_max=lt64k", map[string]string{"media_msgs": "2", "part_files": "3",
+			"part_bytes": "lt256k", "part_max": "lt64k"}},
+		{" media_msgs=0 part_files=0 part_bytes=0 part_max=0", map[string]string{"media_msgs": "0", "part_files": "0",
+			"part_bytes": "0", "part_max": "0"}},
+		{" media_msgs=999999999 part_files=? part_bytes=? part_max=?", map[string]string{"media_msgs": "999999999", "part_files": "?",
+			"part_bytes": "?", "part_max": "?"}},
+		{" media_msgs=1 part_files=999999999 part_bytes=ge1g part_max=lt1g", map[string]string{"media_msgs": "1",
+			"part_files": "999999999", "part_bytes": "ge1g", "part_max": "lt1g"}},
+	} {
+		got := signinSummaryStatus(signinSummaryPlant(t, t.TempDir(), "s", base+c.tail+"\n"))
+		want := map[string]string{}
+		for k, v := range five {
+			want[k] = v
+		}
+		for k, v := range c.keys {
+			want["signin_recbase_mms_"+k] = v
+		}
+		if len(got) != len(want) {
+			t.Errorf("tail %q: %d keys %v, want %v", c.tail, len(got), got, want)
+		}
+		for k, v := range want {
+			if got[k] != v {
+				t.Errorf("tail %q: %s = %q, want %q", c.tail, k, got[k], v)
+			}
+		}
+	}
+	for _, w := range []string{"0", "lt16k", "lt64k", "lt256k", "lt1m", "lt4m", "lt16m", "lt64m", "lt256m", "lt1g", "ge1g", "?"} {
+		got := signinSummaryStatus(signinSummaryPlant(t, t.TempDir(), "s", base+" media_msgs=1 part_files=1 part_bytes="+w+" part_max="+w+"\n"))
+		if got["signin_recbase_mms_part_bytes"] != w || got["signin_recbase_mms_part_max"] != w {
+			t.Errorf("ladder word %q: part_bytes %q part_max %q", w, got["signin_recbase_mms_part_bytes"], got["signin_recbase_mms_part_max"])
 		}
 	}
 }

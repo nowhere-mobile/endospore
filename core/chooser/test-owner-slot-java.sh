@@ -22,9 +22,19 @@
 # CEIL_DAYS 1095, CEIL_RTH 17520, and the re-typed code matches; (A6) monthsSince2020; (A7) REF6 and a toString with no
 # code in it; (A8) the accessors hand out copies. --mutate adds A-M1..A-M10 against Crockford and OwnerArm.
 #
+# THE GATE'S VERDICT (NWP-20270102-01). OwnerGate is compiled in the same pass, and tests/owner-slot/OwnerGateCases.java
+# RUNS after OwnerArmCases. (G1) fromRead() gives section 5.4's Claim and its Why for an empty block, 1024 zero bytes, no
+# section 0x0004, garbage, a CFLAGS bit, the released form, an armed slot, a SecurityException, an IOException and a
+# null read, and only NOT_READ and CLAIMED block enrol; (G2) the wall ceiling of origin 83 and 1095 days is 1890691200,
+# a literal from python3, never from java.time, and fires at that second, not one before; (G3) the runtime ceiling
+# fires at 17,520 h, reads a negative count as 0, and the wall branch wins when both fire; (G4) readAgain() retries
+# only UNAVAILABLE, 3 reads in all; (G5) tryCode(): OK, WRONG, MALFORMED and NOT_CLAIMED, 10 counted tries a boot, and
+# a malformed code or a refused try counts nothing; (G6) 2000 random reads never throw. --mutate adds G-M1..G-M10.
+#
 # What this does NOT prove: that a phone's persistent data block holds an owner slot, or that the gate honours it.
-# Nothing calls OwnerArm yet. Arming at enrol (the shown code, the PDB write and its read-back), the section 5.4 gate
-# and FrpRelease are later slices; the device proof is theirs.
+# Nothing calls OwnerArm or OwnerGate yet. The runtime accumulator, the binder read loop, the gate at the three enrol
+# choke points with the claim screen, arming at enrol (the shown code, the PDB write and its read-back) and release
+# are later slices; the device proof is theirs.
 #
 # ⚠ IT FAILS WHEN THERE IS NO JAVAC OR NO PYTHON3, IT NEVER SKIPS (exit 2), like the other javac suites.
 #
@@ -61,8 +71,10 @@ OS="$SRC/OwnerSlot.java"
 PC="$SRC/PdbContainer.java"
 CR="$SRC/Crockford.java"
 OA="$SRC/OwnerArm.java"
+OG="$SRC/OwnerGate.java"
 CASES="$HERE/tests/owner-slot/OwnerSlotCases.java"
 ACASES="$HERE/tests/owner-slot/OwnerArmCases.java"
+GCASES="$HERE/tests/owner-slot/OwnerGateCases.java"
 
 # The oracle, from docs/owner-identity-spec.md section 2.2 and section 5.2's table, never from the Java:
 # TAG_U = HMAC-SHA256(PBKDF2-HMAC-SHA256(code_ascii, SALT_U, KDF_ITERS, 32), "nwid/v1/U|" || hex(DPUB)), and the
@@ -98,12 +110,12 @@ PY
 
 cases() { # cases [<a mutated copy of one source>] [quiet]: 0 pass, 1 a case or the oracle failed, 2 did not compile
   # The copy replaces the source of the same file name; with none, every source is the tree's own.
-  local mut=${1:-} quiet=${2:-} cls out aout rc=0 key want have f
+  local mut=${1:-} quiet=${2:-} cls out aout gout rc=0 key want have f
   local srcs=()
-  for f in "$OS" "$PC" "$CR" "$OA" "$CASES" "$ACASES"; do
+  for f in "$OS" "$PC" "$CR" "$OA" "$OG" "$CASES" "$ACASES" "$GCASES"; do
     if [ -n "$mut" ] && [ "$(basename "$f")" = "$(basename "$mut")" ]; then f=$mut; fi
     if [ ! -f "$f" ]; then
-      [ -z "$quiet" ] && echo "FAIL O1-A8 $f is missing"
+      [ -z "$quiet" ] && echo "FAIL O1-G6 $f is missing"
       return 1
     fi
     srcs+=("$f")
@@ -117,8 +129,10 @@ cases() { # cases [<a mutated copy of one source>] [quiet]: 0 pass, 1 a case or 
     com.nowhere.chooser.OwnerSlotCases 2>&1) || rc=1
   aout=$("$JAVA" -Djava.io.tmpdir="$W" -Dfile.encoding=UTF-8 -Dstdout.encoding=UTF-8 -cp "$cls" \
     com.nowhere.chooser.OwnerArmCases 2>&1) || rc=1
+  gout=$("$JAVA" -Djava.io.tmpdir="$W" -Dfile.encoding=UTF-8 -Dstdout.encoding=UTF-8 -cp "$cls" \
+    com.nowhere.chooser.OwnerGateCases 2>&1) || rc=1
   rm -rf "$cls"
-  out=$(printf '%s\n%s\n' "$out" "$aout")
+  out=$(printf '%s\n%s\n%s\n' "$out" "$aout" "$gout")
   [ -z "$quiet" ] && printf '%s\n' "$out" | grep -v '^tag \|^slot \|^crock \|^ref \|^code '
   for key in "tag O1" "slot O2" "crock A1" "ref A1" "code A4"; do
     want=$(printf '%s\n' "$ORACLE" | sed -n "s/^$key //p")
@@ -208,6 +222,36 @@ mutant "A-M9 wrongGroup returns the last differing group (A3)" 'for (int g = 0; 
 mutant "A-M10 codeAscii keeps the dashes (A5)" 'return code16.getBytes(StandardCharsets.US_ASCII);' \
   'return resetCode().substring(CODE_PREFIX.length()).getBytes(StandardCharsets.US_ASCII);' convicted "$OA"
 mutant "A-C0 a comment edit in OwnerArm (control)" '/** Never a field. */' '/** Never a field (control edit). */' survives "$OA"
+# NWP-20270102-01: the gate's verdict, OwnerGate.
+mutant "G-M1 the wall test > in place of >= (G2)" 'if (nowUnixSecs >= wallCeilingUnix(' 'if (nowUnixSecs > wallCeilingUnix(' \
+  convicted "$OG"
+mutant "G-M2 the runtime branch removed (G3)" 'if (hours >= s.ceilRth()) {' 'if (false) {' convicted "$OG"
+mutant "G-M3 RELEASED read as CLAIMED (G1)" 'return of(Claim.RELEASED, Why.NONE);' \
+  'return new Verdict(Claim.CLAIMED, Why.NONE, s);' convicted "$OG"
+mutant "G-M4 DENIED mapped to NONE (G1)" 'return of(Claim.UNAVAILABLE, Why.DENIED);' 'return of(Claim.NONE, Why.DENIED);' \
+  convicted "$OG"
+mutant "G-M10 EMPTY decided by raw.length == 0 alone (G1)" \
+  'return PdbContainer.decode(raw).status() == PdbContainer.Status.EMPTY' 'return raw.length == 0' convicted "$OG"
+mutant "G-M5 MALFORMED counted (G5)" '            if (code == null) {
+                return Attempt.MALFORMED;' '            if (code == null) {
+                t.used++;
+                return Attempt.MALFORMED;' convicted "$OG"
+mutant "G-M6 MAX_TRIES 11 (G5)" 'MAX_TRIES = 10;' 'MAX_TRIES = 11;' convicted "$OG"
+mutant "G-M7 the TOO_MANY check after matches (G5)" '            if (t.used >= MAX_TRIES) {
+                return Attempt.TOO_MANY;
+            }
+            t.used++;
+            return OwnerSlot.matches(v.slot, code.getBytes(StandardCharsets.US_ASCII)) ? Attempt.OK : Attempt.WRONG;' \
+  '            t.used++;
+            if (OwnerSlot.matches(v.slot, code.getBytes(StandardCharsets.US_ASCII))) {
+                return Attempt.OK;
+            }
+            return t.used > MAX_TRIES ? Attempt.TOO_MANY : Attempt.WRONG;' convicted "$OG"
+mutant "G-M8 READ_TRIES 4 (G4)" 'READ_TRIES = 3;' 'READ_TRIES = 4;' convicted "$OG"
+mutant "G-M9 the origin month counted from 1 (G2)" '.plusMonths(originMonths)' '.plusMonths(originMonths - 1)' \
+  convicted "$OG"
+mutant "G-C0 a comment edit in OwnerGate (control)" '/** The enum names only. */' \
+  '/** The enum names only (control edit). */' survives "$OG"
 
 if [ "$fails" -ne 0 ]; then echo "test-owner-slot-java: FAIL -- $fails mutant(s) not convicted"; exit 1; fi
 echo "test-owner-slot-java: all mutants convicted, the control survives"

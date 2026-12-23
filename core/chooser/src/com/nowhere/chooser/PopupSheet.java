@@ -21,6 +21,8 @@ import java.util.Locale;
  * warning tone with one green "Got it" and nothing else (Chester, 2026-11-15, NWP-20261206-08: "3301 amber"); it has no
  * risky choice to outline in red. A warning whose green button retries the same action may have an outlined Not now
  * and no red-outlined risk (NWP-20261208-28): the Confirm says so with retry. A lone "Got it" is never destructive.
+ * A routine sheet whose message says something did not go through is marked with notice (asNotice): it keeps the
+ * routine rules and buttons, and SheetDialog draws the warning "!" instead of the check (NWP-20270101-20).
  * A progress sheet (Progress) is the routine tone with no buttons: a title that ends in "…", one context sentence and
  * one line; SheetDialog.Live shows it, then changes it in place to the result (NWP-20261208-28).
  * NWP-20261211-22 (drafts, for Chester's mockup): a warning notice may say "Continue" (CONTINUE, Q098's word) as its
@@ -125,18 +127,33 @@ final class PopupSheet {
         final List<Button> buttons;
         /** The green button retries the action that failed; see violations(Confirm). */
         final boolean retry;
+        /** A routine sheet whose message says something did not go through (NWP-20270101-20). It changes only the
+         *  icon: SheetDialog draws the warning "!" for it. violations(Confirm), the button rules and the layout stay
+         *  the routine tone's. Set it with asNotice(). */
+        final boolean notice;
 
         Confirm(Tone tone, String title, String context, List<Line> lines, List<Button> buttons) {
             this(tone, title, context, lines, buttons, false);
         }
 
         Confirm(Tone tone, String title, String context, List<Line> lines, List<Button> buttons, boolean retry) {
+            this(tone, title, context, lines, buttons, retry, false);
+        }
+
+        private Confirm(Tone tone, String title, String context, List<Line> lines, List<Button> buttons,
+                boolean retry, boolean notice) {
             this.tone = tone;
             this.title = title;
             this.context = context;
             this.lines = copy(lines);
             this.buttons = copy(buttons);
             this.retry = retry;
+            this.notice = notice;
+        }
+
+        /** The same sheet with notice true; see notice. */
+        Confirm asNotice() {
+            return new Confirm(tone, title, context, lines, buttons, retry, true);
         }
     }
 

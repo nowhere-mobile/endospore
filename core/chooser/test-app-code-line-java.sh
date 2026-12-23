@@ -19,6 +19,13 @@
 # reads pinned in source: one readAppModesStrictIn of the keep-set and SettingsText.read of the old list, where a null
 # from either returns before any delete, write or rmTree.
 #
+# NWP-20270104-09 (backlog row "An app that is updated or killed in the middle of a session is not woken again: ..."):
+# the REPLACED branch also counts the update. ReplacedPkgs.java (pure java.lang) is compiled ALONE and
+# ReplacedPkgsCases (RP1-RP5) runs over it: the zero state, the store/store_boot/ours/unread split, the age of the last
+# store_boot update, the cap and the value's shape. AppInstallReceiver.noteReplaced and the reportStatus key are
+# PINNED (P14-P17): the call after the re-capture, the user-0 guard first, the installer equality, both boot queries,
+# the try/catch, a log line with no package, and pkg_replaced in its own try block.
+#
 # ⚠ IT FAILS WHEN THERE IS NO JAVAC, IT NEVER SKIPS (exit 2), like the other javac suites.
 #
 #   bash test-app-code-line-java.sh            # the cases and the pins
@@ -31,6 +38,7 @@ ALC="${ALC:-$SRC/AppCodeLine.java}"
 AIR="${AIR:-$SRC/AppInstallReceiver.java}"
 NAPP="${NAPP:-$SRC/NowhereApp.java}"
 PA="${PA:-$SRC/ProfileActivity.java}"
+RPK="${RPK:-$SRC/ReplacedPkgs.java}"
 MUTATE=no
 for a in "$@"; do case "$a" in --mutate) MUTATE=yes ;; *) echo "usage: $0 [--mutate]" >&2; exit 2 ;; esac; done
 HOST_JDK=/mnt/build/lineage/prebuilts/jdk/jdk21/linux-x86/bin
@@ -192,6 +200,73 @@ else
   no "cases: no AppCodeLine.java at $ALC"
 fi
 
+echo "== ReplacedPkgs under javac (NWP-20270104-09) =="
+RPCASES='package com.nowhere.chooser;
+
+public class ReplacedPkgsCases {
+    static int fails = 0;
+    static void check(String name, boolean c) { System.out.println((c ? "  ok    " : "  FAIL  ") + name); if (!c) fails++; }
+    static void eq(String name, String got, String want) {
+        boolean c = want.equals(got);
+        check(name + (c ? "" : " -- got [" + got + "] want [" + want + "]"), c);
+    }
+
+    public static void main(String[] a) {
+        ReplacedPkgs.reset();
+        String z = ReplacedPkgs.reportValue(1000);
+        eq("RP1 a fresh state reads all zero and no age", z, "store=0 store_boot=0 ours=0 unread=0 last_store_boot_s=none");
+        // RP2: a store update with no receiver, one with a receiver, then our own install with a receiver.
+        ReplacedPkgs.note(false, false, false, 1000);
+        ReplacedPkgs.note(false, true, false, 5000);
+        ReplacedPkgs.note(true, true, false, 9000);
+        String v2 = ReplacedPkgs.reportValue(65000);
+        eq("RP2 two store updates, one with a receiver, and one of ours; the age counts from the receiver note", v2,
+           "store=2 store_boot=1 ours=1 unread=0 last_store_boot_s=60");
+        // RP3: an unread note counts unread only, whatever its other two facts.
+        ReplacedPkgs.reset();
+        ReplacedPkgs.note(true, true, true, 2000);
+        ReplacedPkgs.note(false, true, true, 3000);
+        eq("RP3 an unread note counts unread only", ReplacedPkgs.reportValue(4000),
+           "store=0 store_boot=0 ours=0 unread=2 last_store_boot_s=none");
+        // RP4: every count stops at 9999.
+        ReplacedPkgs.reset();
+        for (int i = 0; i < 10001; i++) {
+            ReplacedPkgs.note(false, true, false, 0);
+            ReplacedPkgs.note(true, false, false, 0);
+            ReplacedPkgs.note(false, false, true, 0);
+        }
+        eq("RP4 every count stops at 9999", ReplacedPkgs.reportValue(7000),
+           "store=9999 store_boot=9999 ours=9999 unread=9999 last_store_boot_s=7");
+        // RP5: the shape of every value above.
+        String re = "^store=\\d+ store_boot=\\d+ ours=\\d+ unread=\\d+ last_store_boot_s=(\\d+|none)$";
+        boolean all = true;
+        for (String v : new String[]{z, v2, ReplacedPkgs.reportValue(7000)}) all &= java.util.regex.Pattern.matches(re, v);
+        check("RP5 the value matches " + re, all);
+        System.out.println(fails == 0 ? "rp cases: all passed" : "rp cases: " + fails + " failed");
+        System.exit(fails == 0 ? 0 : 1);
+    }
+}'
+run_rp_cases(){  # <ReplacedPkgs.java>: compile it ALONE with the cases and run them; prints the case lines.
+  local d out rc
+  d=$(mktemp -d -p "$W") || exit 2
+  mkdir -p "$d/src/com/nowhere/chooser" "$d/classes" || exit 2
+  cp -- "$1" "$d/src/com/nowhere/chooser/ReplacedPkgs.java" || exit 2
+  printf '%s\n' "$RPCASES" > "$d/src/com/nowhere/chooser/ReplacedPkgsCases.java" || exit 2
+  out=$("$JAVAC" -J-Djava.io.tmpdir="$W" -d "$d/classes" "$d/src/com/nowhere/chooser/ReplacedPkgs.java" \
+        "$d/src/com/nowhere/chooser/ReplacedPkgsCases.java" 2>&1); rc=$?
+  if [ "$rc" -ne 0 ]; then printf '%s\n' "$out"; echo "  FAIL  RP cases: ReplacedPkgs.java does not compile alone"; return 1; fi
+  "$JAVA" -Djava.io.tmpdir="$W" -cp "$d/classes" com.nowhere.chooser.ReplacedPkgsCases
+}
+if [ -f "$RPK" ]; then
+  out=$(run_rp_cases "$RPK"); rc=$?
+  printf '%s\n' "$out"
+  n=$(grep -c '^  ok    ' <<<"$out"); PASS=$((PASS+${n:-0}))
+  n=$(grep -c '^  FAIL  ' <<<"$out"); FAIL=$((FAIL+${n:-0}))
+  [ "$rc" -eq 0 ] || [ "${n:-0}" -gt 0 ] || no "RP cases: the case run failed (rc=$rc)"
+else
+  no "RP1-RP5 no ReplacedPkgs.java at $RPK"
+fi
+
 echo "== AppCodeLine: the shared lock =="
 if [ -f "$ALC" ] && [ "$(count "$(cat -- "$ALC")" 'static final Object LOCK = new Object();')" -eq 1 ]; then
   ok "P0 AppCodeLine declares the one static LOCK"
@@ -327,6 +402,57 @@ else
   no "P13 AppCodeLine has no static java.util.Map<String,String> oldLinesByPkg(String text)"
 fi
 
+echo "== AppInstallReceiver and ProfileActivity: the session's package updates are counted (NWP-20270104-09) =="
+rcap=$(lineno "$rp_blk" 'recaptureCode(context, up, "update");')
+rrec=$(lineno "$rp_blk" 'SettingsRoamLive.reconcile(context);')
+rnote=$(lineno "$rp_blk" 'noteReplaced(context, up);')
+if [ "$(count "$rp_blk" 'noteReplaced(context, up);')" -eq 1 ] && [ "$(count "$air" 'noteReplaced(context, up);')" -eq 1 ] \
+   && [ "$rcap" -gt 0 ] && [ "$rrec" -gt "$rcap" ] && [ "$rnote" -gt "$rrec" ]; then
+  ok "P14 REPLACED calls noteReplaced(context, up) after the re-capture and the settings reconcile"
+else
+  no "P14 the REPLACED block does not call noteReplaced(context, up) after recaptureCode and reconcile (capture=$rcap reconcile=$rrec note=$rnote)"
+fi
+nr=$(body "$AIR" 'static void noteReplaced(Context context, String up) {')
+if [ -z "$nr" ]; then
+  no "P15 AppInstallReceiver has no static void noteReplaced(Context context, String up)"
+  no "P16 no noteReplaced, so no log line to read"
+else
+  ntry=$(lineno "$nr" 'try {')
+  ng=$(lineno "$nr" 'if (android.os.UserHandle.myUserId() == 0) return;')
+  npm=$(lineno "$nr" 'context.getPackageManager()')
+  nis=$(lineno "$nr" 'String installer = pm.getInstallSourceInfo(up).getInstallingPackageName();')
+  neq=$(lineno "$nr" 'ours = context.getPackageName().equals(installer);')
+  nb=$(count "$nr" 'pm.queryBroadcastReceivers(new Intent(Intent.ACTION_BOOT_COMPLETED).setPackage(up), 0).isEmpty()')
+  nlb=$(count "$nr" 'pm.queryBroadcastReceivers(new Intent(Intent.ACTION_LOCKED_BOOT_COMPLETED).setPackage(up), 0).isEmpty()')
+  nnote=$(lineno "$nr" 'ReplacedPkgs.note(ours, boot, unread, now);')
+  last2=$(tail -n 2 <<<"$nr" | tr -d '[:space:]')
+  if [ "$ntry" -eq 2 ] && [ "$ng" -eq 3 ] && [ "$npm" -gt "$ng" ] && [ "$nis" -gt "$ng" ] && [ "$neq" -gt "$nis" ] \
+     && [ "$(count "$nr" 'installer != null')" -eq 0 ] && [ "$nb" -eq 1 ] && [ "$nlb" -eq 1 ] && [ "$nnote" -gt "$neq" ] \
+     && [ "$(count "$nr" 'unread = true;')" -eq 2 ] && [ "$last2" = '}catch(Throwableignore){}}' ]; then
+    ok "P15 noteReplaced returns for user 0 first, takes ours from installer equality, queries both boot actions, in try/catch"
+  else
+    no "P15 noteReplaced: guard, equality, both boot queries or the outer try/catch missing (try=$ntry guard=$ng installer=$nis eq=$neq boot=$nb locked=$nlb note=$nnote)"
+  fi
+  # The one log statement, from android.util.Log to its ;, with every string literal cut.
+  nlog=$(awk 'index($0, "android.util.Log.") { on = 1 } on { print } on && /;[[:space:]]*$/ { exit }' <<<"$nr" | sed 's/"[^"]*"//g')
+  if [ "$(count "$nr" 'android.util.Log.')" -eq 1 ] && [ -n "$nlog" ] \
+     && [ "$(grep -cE '(^|[^A-Za-z0-9_])(up|pkg)([^A-Za-z0-9_]|$)' <<<"$nlog")" -eq 0 ] \
+     && [ "$(count "$nlog" 'ReplacedPkgs.reportValue(now)')" -eq 1 ]; then
+    ok "P16 noteReplaced logs one line that holds no up or pkg"
+  else
+    no "P16 noteReplaced logs more than one line, or its log line holds up or pkg"
+  fi
+fi
+rs=$(body "$PA" 'static org.json.JSONObject reportStatus(android.content.Context ctx) throws org.json.JSONException {')
+pput=$(lineno "$rs" 'st.put("pkg_replaced", ReplacedPkgs.reportValue(android.os.SystemClock.elapsedRealtime()));')
+psw=$(lineno "$rs" 'st.put("sweep_health", SweepHealth.reportValue(')
+if [ "$(count "$rs" '"pkg_replaced"')" -eq 1 ] && [ "$pput" -gt 0 ] && [ "$psw" -gt 0 ] && [ "$pput" -gt "$psw" ] \
+   && [ "$(at "$rs" $((pput-1)))" = 'try{' ] && [ "$(at "$rs" $((pput+1)))" = '}catch(Throwableignore){}' ]; then
+  ok "P17 reportStatus puts pkg_replaced from ReplacedPkgs.reportValue in its own try block, after sweep_health"
+else
+  no "P17 reportStatus does not put pkg_replaced from ReplacedPkgs.reportValue in its own try block (put=$pput sweep=$psw)"
+fi
+
 echo "$PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ] || exit 1
 [ "$MUTATE" = yes ] || exit 0
@@ -339,7 +465,7 @@ done
 
 echo "== mutations (each MUST be convicted) =="
 MPASS=0; MFAIL=0
-# mutant <label> <ALC|AIR|NAPP|PA> <python statements calling r(old, new)>: r needs EXACTLY one match, or the mutant
+# mutant <label> <ALC|AIR|NAPP|PA|RPK> <python statements calling r(old, new)>: r needs EXACTLY one match, or the mutant
 # failed to apply, which is a failure, never a pass.
 mutant(){
   local label="$1" var="$2" py="$3" src out o rc
@@ -389,6 +515,13 @@ mutant "M16 the keep-set null check removed" PA 'r("                if (km == nu
 mutant "M17 the code-list null check removed" PA 'r("                if (oldCodeByPkg == null) {\n                    android.util.Log.w(\"NowhereChooser\", \"nowhere-appcode.list unreadable -- left as restored, meta untouched (NWP-20261123-12)\");\n                    return;\n                }\n", "")'
 mutant "M18 the lenient keep-set read restored" PA 'r("allow.addAll(km.keySet());", "allow.addAll(readAppKeep());")'
 mutant "M19 the carry-forward reads the keep-set again" PA 'r("e : km.entrySet()) {", "e : readAppModes().entrySet()) {")'
+mutant "M20 ours from any installer, not from our own" AIR 'r("ours = context.getPackageName().equals(installer);", "ours = installer != null;")'
+mutant "M21 the LOCKED_BOOT_COMPLETED query dropped" AIR 'r("\n                        || !pm.queryBroadcastReceivers(new Intent(Intent.ACTION_LOCKED_BOOT_COMPLETED).setPackage(up), 0).isEmpty();", ";")'
+mutant "M22 the noteReplaced user-0 guard removed" AIR 'r("            if (android.os.UserHandle.myUserId() == 0) return; // only a session\x27s packages count\n", "")'
+mutant "M23 store_boot counted without the receiver" RPK 'r("if (bootReceiver) {", "if (true) {")'
+mutant "M24 the package appended to the log line" AIR 'r("+ \") (NWP-20270104-09)\");", "+ \") \" + up + \" (NWP-20270104-09)\");")'
+mutant "M25 the noteReplaced call removed" AIR 'r("                    noteReplaced(context, up);\n", "")'
+mutant "M26 the cap removed" RPK 'r("return n < CAP ? n + 1 : CAP;", "return n + 1;")'
 echo "$MPASS convicted, $MFAIL failed"
-[ "$MFAIL" -eq 0 ] && [ "$MPASS" -eq 23 ] || exit 1
+[ "$MFAIL" -eq 0 ] && [ "$MPASS" -eq 30 ] || exit 1
 exit 0

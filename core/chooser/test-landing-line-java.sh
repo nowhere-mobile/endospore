@@ -111,7 +111,10 @@
 # null for no samples or no app left; E4 line() at 59 s, 60 s, equal bounds, 1, 119 and 120 minutes and in hours;
 # E5 overrun() at high (no) and high + 1 (yes); E6 the published record is read only for its own sweep. (P28) pins the
 # service and the card: the history is new File(getFilesDir(), "nowhere-timings") in sweepAuto (not
-# getNoBackupFilesDir, not nowhere-prefs, and no other source names it, so no gate screen reads it), read once before
+# getNoBackupFilesDir, not nowhere-prefs, and no other source names it, so no gate screen reads it; no source but the
+# sweep, the card, SignOutEstimate.java and RestorePhase.java reads SweepEstimate; SignOutEstimate.java
+# (NWP-20270101-04) only reuses its words for the sign-out screen's estimate, with no history, and RestorePhase.java
+# (NWP-20270103-09) only its line and OVERRUN for the sign-in's restore line), read once before
 # the Resume arm; the per-app ms is one appMs that SweepOutcome.request takes; `if (ok)` records it after the request's
 # round trip and before LandingLine.Sweep.outcome, then the estimate is published for the apps left, and the RETRY arm
 # does neither; the estimate is published in the adopted-card branch (after card = waitCard, before Sweep.go
@@ -1354,8 +1357,12 @@ for fn in (sorted(os.listdir(sd28)) if os.path.isdir(sd28) else []):
     o28 = strip(io.open(os.path.join(sd28, fn), encoding='utf-8').read())
     if 'nowhere-timings' in o28:
         bad.append('(P28) %s names nowhere-timings: only the sweep reads the history' % fn)
-    if fn not in ('LandingNoticeActivity.java', 'SweepEstimate.java') and 'SweepEstimate.' in o28:
+    if fn not in ('LandingNoticeActivity.java', 'SweepEstimate.java', 'SignOutEstimate.java', 'RestorePhase.java') and 'SweepEstimate.' in o28:
         bad.append('(P28) %s reads SweepEstimate: only the sweep and its card do' % fn)
+    # NWP-20270103-09: RestorePhase.signinEstLine reuses the words only (line and OVERRUN) for the sign-in's restore
+    # line; its range comes from the agent's SIGNINEST line, never from the sweep's history.
+    if fn == 'RestorePhase.java' and re.sub(r'SweepEstimate\.(?:line\(|OVERRUN\b)', '', o28).count('SweepEstimate.'):
+        bad.append('(P28) RestorePhase.java reads SweepEstimate beyond its words (line, OVERRUN)')
 rd28 = 'String timings = readSweepTimings(timingFile);'
 if src.count('readSweepTimings(') != 2 or sweep.count(rd28) != 1 \
         or not (0 <= sweep.find(rd28) < sweep.find('long resumed = SweepHold.takeResumed();')):
@@ -1596,7 +1603,7 @@ mutant "M74 moreCount counts the ready row (W1)" ll 'if \(!landed\[r\]\) left--;
 mutant "M75 state says coming back for installing (W7)" ll 'if \(installing\) return INSTALLING;' 'if (installing) return CLOCK + " " + COMING;'
 mutant "M76 end keeps installing (W5)" ll '(done = true;)\n[^\n]*installing = -1;\n[^\n]*resume = -1;' '\1'
 mutant "M77 cardStarted call removed (P17)" us '\n[^\n]*cardStarted\(card, pkg\);[^\n]*' ''
-mutant "M78 cardStarted moved after materializeAndInstall (P17)" us '(\n[^\n]*cardStarted\(card, pkg\);[^\n]*)(.*?finally \{ MAT_LOCK\.unlock\(\); \})' '\2\1'
+mutant "M78 cardStarted moved after materializeAndInstall (P17)" us '(\n[^\n]*cardStarted\(card, pkg\);[^\n]*)(.*?finally \{ matHoldable = false; MAT_LOCK\.unlock\(\); \})' '\2\1'
 mutant "M79 cardDepStarted removed (P18)" us '\n[^\n]*cardDepStarted\(dep\);' ''
 mutant "M80 ACTION_STARTED not registered (P20)" la '\n[^\n]*f\.addAction\(ACTION_STARTED\);' ''
 mutant "M81 paintRow ignores installing (P20)" la 'LandingLine\.state\(landed\[i\], i == installing, waiting\)' 'LandingLine.state(landed[i], false, waiting)'

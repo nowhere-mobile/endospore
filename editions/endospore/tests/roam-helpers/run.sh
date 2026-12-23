@@ -8,7 +8,10 @@
 # drift apart. NWP-20261227-14: np.GrantPerms is compiled and run the same way, against the Android 15 fake of
 # IPermissionManager, and again against each variant in variants/ (GrantVariantCases); and endospore.te must let
 # endospore_priv find permissionmgr_service (a pin). NWP-20261228-14: and its declines mode, against the fake's two
-# arities of updatePermissionFlags and revokeRuntimePermission and the variants decl6, decl0 and declr0. JAVAC and JAVA name the tools (default: javac, java on PATH);
+# arities of updatePermissionFlags and revokeRuntimePermission and the variants decl6, decl0 and declr0.
+# NWP-20270104-06: and its ops mode, against fakes of IAppOpsService, IPackageManager and AppOpsManager and the variants
+# opsuid3 (the older getPackageUid only) and opsnomode (no setMode); endospore.te must let endospore_priv find
+# appops_service (a second pin). JAVAC and JAVA name the tools (default: javac, java on PATH);
 # core/vendor-common/bin/test-roam-helpers-java.sh resolves them and is what CI runs.
 set -euo pipefail
 SYNC="${1:?usage: run.sh SyncRoam.java VpnAlwaysOn.java ProfileActivity.java nowhere_roamd.sh GrantPerms.java endospore.te}"
@@ -40,12 +43,18 @@ TMO=$(sed -n 's/^SYNC_TIMEOUT="\${NOWHERE_SYNC_TIMEOUT:-\([0-9][0-9]*\)}"$/\1/p'
 "$JAVA" -Djava.io.tmpdir="$D" -cp "$D/classes" np.RoamHelperCases "$D/picks" "$TMO"
 
 # NWP-20261227-14: np.GrantPerms against the other IPermissionManager forms, each in its own class dir: the fakes with
-# android/permission replaced by the variant.
+# android/permission replaced by the variant. NWP-20270104-06: the ops variants replace another fake package instead,
+# opsuid3 android/content/pm (IPackageManager) and opsnomode com/android/internal/app (IAppOpsService).
 gfails=0
-for v in grant3 grant0 decl6 decl0 declr0; do
+for v in grant3 grant0 decl6 decl0 declr0 opsuid3 opsnomode; do
+  case "$v" in
+    opsuid3) vx='*/android/content/pm/*' ;;
+    opsnomode) vx='*/com/android/internal/app/*' ;;
+    *) vx='*/android/permission/*' ;;
+  esac
   mkdir -p "$D/$v"
   "$JAVAC" -J-Djava.io.tmpdir="$D" -encoding UTF-8 -Xlint:-options -d "$D/$v" \
-    $(find "$here/fakes" -name '*.java' ! -path '*/android/permission/*') $(find "$here/variants/$v" -name '*.java') \
+    $(find "$here/fakes" -name '*.java' ! -path "$vx") $(find "$here/variants/$v" -name '*.java') \
     "$D/np/GrantPerms.java" "$here/GrantVariantCases.java"
   "$JAVA" -Djava.io.tmpdir="$D" -cp "$D/$v" np.GrantVariantCases "$v" || gfails=1
 done
@@ -54,6 +63,12 @@ TELINE='allow endospore_priv permissionmgr_service:service_manager find;'
 n=$(grep -cxF -- "$TELINE" "$TE" || true)
 if [ "$n" = 1 ]; then echo "ok   grant: endospore.te lets endospore_priv find permissionmgr_service"
 else echo "FAIL grant: endospore.te lets endospore_priv find permissionmgr_service (found $n)"; gfails=1; fi
+# NWP-20270104-06: the ops mode looks up "appops" too (and "package", in the multi-line find block of the cmd
+# delegation); without this find the ops batch answers `ERR noservice` and roamd forks every line again.
+TELINE='allow endospore_priv { appops_service account_service }:service_manager find;'
+n=$(grep -cxF -- "$TELINE" "$TE" || true)
+if [ "$n" = 1 ]; then echo "ok   ops: endospore.te lets endospore_priv find appops_service"
+else echo "FAIL ops: endospore.te lets endospore_priv find appops_service (found $n)"; gfails=1; fi
 
 # The cross-language pin: roamd's vpn_choice must read exactly what the picker writes.
 FN=$(sed -n '/^vpn_choice() {$/,/^}$/p' "$ROAMD")

@@ -41,6 +41,10 @@
 #   E3 the removal's record drop removed                    TestPortRootEnrolRemoval
 #   E4 a record dropped when no key-root opens              TestPortRootEnrolRemoval
 #   E5 the DK-only envelope kept after the first record     TestPortRootEnrolAddsRecordFromDK
+# NWP-20270104-12: MUTJOBS=<n> (default 1, the serial run) judges n mutants at once through ci/mutjobs.sh. Each judge
+# has its own files under $W (its mutated copy, its overlay, its TMPDIR and GOTMPDIR in one `mktemp -d -p "$W"` dir)
+# and nothing else, so the judges share nothing. The parent applies each mutant in declaration order; a judge runs its
+# `go vet` (NOCOMPILE), its `go test` and the score_mutant/WRONG-TEST scoring.
 set -uo pipefail
 cd "$(dirname "$0")"
 . ./suite-report.sh
@@ -56,11 +60,35 @@ report_plain_run "$rc" "$out" || exit 1
 [ "$MUTATE" = 1 ] || exit 0
 
 fails=0
+. ../../ci/mutjobs.sh || exit 2
+mj_init "$W/judge" || exit 2
+# judge <label> <want tests> <src> <mutant dir>: vet and test the package with the mutant's overlay, print its verdict;
+# 0 only for a conviction by every wanted test. A job of mj_run. Its TMPDIR and GOTMPDIR are its own, in <mutant dir>,
+# which it removes.
+judge() {
+  local label="$1" want="$2" src="$3" d="$4" out rc w wired="" vrc=1
+  mkdir -p "$d/tmp" || { echo "  BROKEN    $label -- no temp dir"; rm -rf "$d"; return 1; }
+  if ! out=$(TMPDIR="$d/tmp" GOTMPDIR="$d/tmp" go vet -overlay "$d/ov.json" . 2>&1); then
+    echo "  NOCOMPILE $label"; head -5 <<<"$out"; rm -rf "$d"; return 1
+  fi
+  [ "$src" = main.go ] && wired="$d/$src"
+  out=$(TMPDIR="$d/tmp" GOTMPDIR="$d/tmp" PORTROOT_WIRED_SRC="$wired" go test -count=1 -overlay "$d/ov.json" -run "$RUN_RE" . 2>&1); rc=$?
+  if score_mutant "$label" "$rc" "$out" >"$d/verdict"; then
+    vrc=0
+    for w in $want; do
+      if [[ "$out" != *"--- FAIL: $w "* ]]; then
+        echo "  WRONG-TEST $label -- $w did not fail" >"$d/verdict"; vrc=1; break
+      fi
+    done
+  fi
+  cat "$d/verdict"; rm -rf "$d"
+  return "$vrc"
+}
 mut() { # mut <label> <want tests> <file> <old> <new> ...: replaces the FIRST exact match of each old in file
-  local label="$1" want="$2" src="$3" m ov out rc w wired=""
+  local label="$1" want="$2" src="$3" d
   shift 3
-  m=$(mktemp -p "$W" mut.XXXX.go) && ov=$(mktemp -p "$W" ov.XXXX.json) || { echo "  INERT     $label -- no temp file"; fails=$((fails+1)); return; }
-  python3 -I - "$src" "$m" "$@" <<'PY' || { echo "  INERT     $label -- the mutation did not apply"; fails=$((fails+1)); return; }
+  d=$(mktemp -d -p "$W" mut.XXXX) || { mj_now "  INERT     $label -- no temp file" 1; return; }
+  python3 -I - "$src" "$d/$src" "$@" <<'PY' || { mj_now "  INERT     $label -- the mutation did not apply" 1; rm -rf "$d"; return; }
 import sys
 src, dst, pairs = sys.argv[1], sys.argv[2], sys.argv[3:]
 s = open(src).read()
@@ -71,18 +99,8 @@ for k in range(0, len(pairs), 2):
     s = s.replace(old, new, 1)
 open(dst, 'w').write(s)
 PY
-  printf '{"Replace":{"%s":"%s"}}\n' "$PWD/$src" "$m" >"$ov"
-  if ! out=$(go vet -overlay "$ov" . 2>&1); then
-    echo "  NOCOMPILE $label"; head -5 <<<"$out"; fails=$((fails+1)); return
-  fi
-  [ "$src" = main.go ] && wired="$m"
-  out=$(PORTROOT_WIRED_SRC="$wired" go test -count=1 -overlay "$ov" -run "$RUN_RE" . 2>&1); rc=$?
-  if ! score_mutant "$label" "$rc" "$out"; then fails=$((fails+1)); return; fi
-  for w in $want; do
-    if [[ "$out" != *"--- FAIL: $w "* ]]; then
-      echo "  WRONG-TEST $label -- $w did not fail"; fails=$((fails+1)); return
-    fi
-  done
+  printf '{"Replace":{"%s":"%s"}}\n' "$PWD/$src" "$d/$src" >"$d/ov.json" || { mj_now "  INERT     $label -- no temp file" 1; rm -rf "$d"; return; }
+  mj_run "$label" judge "$label" "$want" "$src" "$d"
 }
 mut "P1 the DK-only envelope kept after the first key" TestPortRootNoDKEnvelopeWhileAKeyIsEnrolled portable_root.go \
   $'\tnp.DK = "" // while a security key is enrolled, the vault holds no DK-only envelope\n' ''
@@ -135,4 +153,5 @@ mut "E4 a record dropped when no key-root opens" TestPortRootEnrolRemoval portab
   $'\t\t\tclear(root)\n\t\t}\n' $'\t\t\tclear(root)\n\t\t} else {\n\t\t\tnp := portRootCopy(cur.PortRoot)\n\t\t\tnp.Keys = nil\n\t\t\tcur.PortRoot = &np\n\t\t}\n'
 mut "E5 the DK-only envelope kept after the first record" TestPortRootEnrolAddsRecordFromDK portable_root.go \
   $'\tnp.DK = "" // while a security key is enrolled, the vault holds no DK-only envelope\n' ''
+mj_drain; fails=$((fails + MJ_FAILS))
 [ "$fails" -eq 0 ] && echo "== all mutations convicted" || { echo "== $fails mutation(s) not convicted"; exit 1; }

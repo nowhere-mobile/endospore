@@ -103,4 +103,11 @@ mut "m10 persistent_properties added to the state list" seal_change_walk.go \
   '		"/data/system/packages.xml",      // appcode_seal (#apps): an install, update or uninstall' \
   '		"/data/system/packages.xml",      // appcode_seal (#apps): an install, update or uninstall
 		"/data/property/persistent_properties",' -- "$P2"
+mut "m11 nowhere-relreq-in dropped from the self list" seal_change_walk.go \
+  '	sealChangeSelfDir + "/nowhere-relreq-in", // the vault push (RELREQOUT, writeReleaseAsksOut)' '' -- "$C3"
+mut "m12 nowhere-relreq-in.tmp dropped from the self list" seal_change_walk.go \
+  '	sealChangeSelfDir + "/nowhere-relreq-in.tmp",' '' -- "$C3"
+mut "m13 nowhere-relreq.list (the chooser's asks) added to the self list" seal_change_walk.go \
+  '	sealChangeSelfDir + "/nowhere-relreq-in.tmp",' '	sealChangeSelfDir + "/nowhere-relreq-in.tmp",
+	sealChangeSelfDir + "/nowhere-relreq.list",' -- "$C4"
 [ "$fails" -eq 0 ] && echo "== all mutations convicted" || { echo "== $fails mutation(s) not convicted"; exit 1; }

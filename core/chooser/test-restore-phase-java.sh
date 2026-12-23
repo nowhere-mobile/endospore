@@ -11,6 +11,12 @@
 # shown percent never goes back. H1 runs hold's table, H2 runs a whole sign-in through label + hold, and pins (d) and (e)
 # hold onRestoreProgress's use of the held value and roamInStreaming's reset per sign-in.
 #
+# NWP-20270103-09: RestorePhase.signinEstLine is the sign-in's time left in the Auto sweep's words (SweepEstimate.java,
+# which tests/restore-phase/run.sh compiles beside it with tests/restore-phase/RestorePhaseCases.java). C2 runs its table; pins (f), (g) and (h) hold roamInStreaming's SIGNINEST branch above the
+# verdict branch, the range's reset per sign-in, and onRestoreProgress's elapsed time from the tap. C3 runs
+# roamInStreaming's own read loop (run.sh lifts it into RoamInReader): an empty, bare or bad SIGNINEST line is never the
+# verdict, and the PROGRESS lines and the verdict after it still arrive.
+#
 # ⚠ IT FAILS WHEN THERE IS NO JAVAC, IT NEVER SKIPS (exit 2), like the other javac suites.
 #
 #   bash test-restore-phase-java.sh            # the cases
@@ -85,5 +91,11 @@ mut "P8 keys falls to the default (label case keys, H2)" rp 's/\n[ \t]*case "key
 mut "P9 the media label back to & (label case media)" rp 's/"Restoring photos and files"/"Restoring photos & files"/g' || fails=$((fails+1))
 mut "P10 the bar shows pct, not the held value ((d))" ca 's/progressBar\.setProgress\(shown\)/progressBar.setProgress(pct)/' || fails=$((fails+1))
 mut "P11 the per-sign-in reset removed ((e))" ca 's/\n[ \t]*runOnUiThread\(\(\) -> \{ restoreBarLabel = null; restoreBarPct = 0; \}\);[^\n]*//' || fails=$((fails+1))
+mut "P12 the overrun check removed (C2)" rp 's/\n[ \t]*if \(elapsed > hi\) return SweepEstimate\.OVERRUN;//' || fails=$((fails+1))
+mut "P13 elapsed not subtracted (C2)" rp 's/SweepEstimate\.line\(Math\.max\(0L, lo - elapsed\), hi - elapsed\)/SweepEstimate.line(lo, hi)/' || fails=$((fails+1))
+mut "P14 the SIGNINEST branch after the verdict branch ((f))" ca 's/(\n[ \t]*\} else if \(line\.equals\("SIGNINEST"\) \|\| line\.startsWith\("SIGNINEST "\)\) \{.*?)(\n[ \t]*\} else if \(!line\.isEmpty\(\)\) \{\n[ \t]*verdict = line;\n[ \t]*break;)/$2$1/s' || fails=$((fails+1))
+mut "P15 the per-sign-in range reset removed ((g))" ca 's/\n[ \t]*signinEstLo = 0; signinEstHi = 0;[^\n]*//' || fails=$((fails+1))
+mut "P16 the bare SIGNINEST falls to the verdict (C3)" ca 's/line\.equals\("SIGNINEST"\) \|\| line\.startsWith\("SIGNINEST "\)/line.startsWith("SIGNINEST ")/' || fails=$((fails+1))
+mut "P17 a bad SIGNINEST is the verdict (C3)" ca 's/(\} catch \(NumberFormatException ignore\) \{\}\n[ \t]*\})/$1 else { verdict = line; break; }/' || fails=$((fails+1))
 mut "C1 hold's javadoc reworded" rp 's/One bar per label/One bar for each label/' control || fails=$((fails+1))
 [ "$fails" -eq 0 ] && echo "== all mutations convicted, control survived" || { echo "== $fails mutation(s) not convicted"; exit 1; }

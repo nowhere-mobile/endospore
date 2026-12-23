@@ -129,7 +129,7 @@ final class RecMmsApply {
         for (int k = 0; k < texts.size(); k++) {
             String t = texts.get(k);
             byte[] bytes = t == null ? new byte[0] : t.getBytes(java.nio.charset.StandardCharsets.UTF_8);
-            if (!TelIngest.insertMmsPart(ctx, id, k, "text/plain", "", bytes)) return false;
+            if (!TelIngest.insertMmsPart(ctx, id, k, "text/plain", "", bytes, TelSub.NO_SUB)) return false;
             if (t == null && !nullText(cr, id, k)) return false;
         }
         return true;

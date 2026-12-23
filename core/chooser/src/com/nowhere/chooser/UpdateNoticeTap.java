@@ -33,12 +33,19 @@ final class UpdateNoticeTap {
     }
 
     /** What Profile does with an EXTRA_OPEN: NONE (not ours), WAIT (the probe has not answered: keep the extra),
-     *  DROP (answered, no update offered: remove the extra), SCROLL (answered and offered: remove it, show the card). */
-    enum Act { NONE, WAIT, DROP, SCROLL }
+     *  RECHECK (answered, but before this intent arrived: keep the extra and re-read OTA-STATUS), DROP (a fresh answer,
+     *  no update offered: remove the extra), SCROLL (a fresh answer, offered: remove it, show the card).
+     *  NWP-20270101-09: RECHECK exists for the backlog row "The "update available" notification does nothing when
+     *  tapped". The tap's intent is SINGLE_TOP, so a Profile screen already open gets it through onNewIntent, and the
+     *  probe that screen ran at its start can predate the offer. Judged against that probe, the tap answered DROP and
+     *  the card never opened (frankel 2026121201, 2026-12-15). */
+    enum Act { NONE, WAIT, RECHECK, DROP, SCROLL }
 
-    static Act act(String open, boolean probed, boolean avail) {
+    /** fresh: the OTA-STATUS answer was read after the intent being judged arrived (ProfileActivity.updateFresh). */
+    static Act act(String open, boolean probed, boolean avail, boolean fresh) {
         if (!OPEN_UPDATE.equals(open)) return Act.NONE;
         if (!probed) return Act.WAIT;
+        if (!fresh) return Act.RECHECK;
         return avail ? Act.SCROLL : Act.DROP;
     }
 }

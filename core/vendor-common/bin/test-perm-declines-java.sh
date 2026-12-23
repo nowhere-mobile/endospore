@@ -59,7 +59,7 @@ else
   exit 2
 fi
 export JAVAC JAVA
-"$JAVAC" -version || { echo "FAIL: $JAVAC does not run" >&2; exit 2; }
+"$JAVAC" -J-XX:-UsePerfData -version || { echo "FAIL: $JAVAC does not run" >&2; exit 2; }
 [ -f "$RUN" ] || { echo "FAIL: missing $RUN" >&2; exit 2; }
 
 # suite <root> -> 0 pass, 1 a case failed, 2 a file or method is missing, 3 the lifted class did not compile.
@@ -233,6 +233,22 @@ suite() {
     ok "retryRefused: a takeover declines the six for Messaging, the stand-in (X10)"
   else no "retryRefused: Messaging keeps the six after the recorded app takes the role over"; fi
 
+  # NWP-20270102-03: the INTERNET flag word is read DIRECTLY. declinedWord's PROTECTION_DANGEROUS gate would answer null
+  # for every INTERNET on a platform that does not class it dangerous, and no INTERNET Network-off would roam.
+  body=$(m "$PD" "static String internetWord(")
+  if grep -qF 'pflags = pm.getPermissionFlags("android.permission.INTERNET", pkg, user);' <<<"$body" \
+     && ! grep -qF 'PROTECTION_DANGEROUS' <<<"$body" && ! grep -qF 'declinedWord(' <<<"$body"; then
+    ok "internetWord reads INTERNET's flags directly, with no dangerous-protection gate (W1)"
+  else no "internetWord is missing, or gates INTERNET on PROTECTION_DANGEROUS -- a Network-off would never roam"; fi
+  if grep -qF 'if ((pflags & android.content.pm.PackageManager.FLAG_PERMISSION_AUTO_REVOKED) != 0) return null;' <<<"$body" \
+     && grep -qF '(pflags & android.content.pm.PackageManager.FLAG_PERMISSION_USER_SET) != 0,' <<<"$body" \
+     && grep -qF '(pflags & android.content.pm.PackageManager.FLAG_PERMISSION_USER_FIXED) != 0);' <<<"$body"; then
+    ok "internetWord: AUTO_REVOKED is no Network-off; USER_SET and USER_FIXED decide it (W2)"
+  else no "internetWord counts AUTO_REVOKED as the user's Network-off, or ignores a user flag"; fi
+  if [ "$(grep -cF 'fails.add(t);' <<<"$body")" = 1 ] && [ "$(grep -A2 -F '} catch (Throwable t) {' <<<"$body" | tr -d ' ' | tr '\n' '~')" = '}catch(Throwablet){~fails.add(t);~returnnull;~' ]; then
+    ok "internetWord counts a failed flag read and answers null, so a flagged line on record is carried (W3)"
+  else no "internetWord swallows a failed read, or answers a word for it"; fi
+
   if grep -qF '<uses-permission android:name="android.permission.REVOKE_RUNTIME_PERMISSIONS"/>' "$MF"; then
     ok "the manifest requests REVOKE_RUNTIME_PERMISSIONS"
   else no "the manifest does not request REVOKE_RUNTIME_PERMISSIONS -- every re-apply throws"; fi
@@ -328,4 +344,11 @@ mut "B16 oldDeclineWord looks up perm as the pkg"    PermDeclines.java 's/String
 mut "K3 the carry's lookup is SMS-only again"        PermDeclines.java 's/        String old = oldDeclineWord\(oldLines, pkg, perm\);/        String old = smsRolePerm(perm) ? oldDeclineWord(oldLines, pkg, perm) : null;/' || fails=$((fails+1))
 mut "K4 the carry records a not-dangerous permission" PermDeclines.java 's/(        if \(old == null\) return null;\n        try \{\n)            if \(pm\.getPermissionInfo\(perm, 0\)\.getProtection\(\)\n                    != android\.content\.pm\.PermissionInfo\.PROTECTION_DANGEROUS\) return null;/$1            pm.getPermissionInfo(perm, 0);/' || fails=$((fails+1))
 mut "K5 the carry records an undefined permission"    PermDeclines.java 's/(PackageManager\.NameNotFoundException undefined\) \{\n)            return null;(\n        \} catch \(Throwable t\) \{\n            fails\.add\(t\);\n            return old;)/$1            return old;$2/' || fails=$((fails+1))
+# NWP-20270102-03: the INTERNET line of a capture (internetLine, internetWord).
+mut "D1 a bare legacy INTERNET deny is carried"       PermDeclines.java 's/(        if \(oldLines == null\) return null;\n)/$1        if (oldLines.contains(pkg + " deny:" + inet)) return pkg + " deny:" + inet;\n/' || fails=$((fails+1))
+mut "D2 the flag word is dropped from the line"      PermDeclines.java 's/return pkg \+ " deny:" \+ word \+ ":" \+ inet;/return pkg + " deny:" + inet;/' || fails=$((fails+1))
+mut "D3 the package match is removed"                PermDeclines.java 's/for \(String ln : oldLines\) if \(want\.equals\(ln\)\) return ln;/for (String ln : oldLines) if (ln.endsWith(want.substring(pkg.length()))) return ln;/' || fails=$((fails+1))
+mut "W1 internetWord goes through declinedWord"     PermDeclines.java 's/(static String internetWord\(android\.content\.pm\.PackageManager pm, String pkg, android\.os\.UserHandle user, Fails fails\) \{\n)/$1        if (true) return declinedWord(pm, pkg, "android.permission.INTERNET", user, fails);\n/' || fails=$((fails+1))
+mut "W2 internetWord takes AUTO_REVOKED as the user's" PermDeclines.java 's/(pflags = pm\.getPermissionFlags\("android\.permission\.INTERNET", pkg, user\);(?:\n.*){4}\n)        if \(\(pflags & android\.content\.pm\.PackageManager\.FLAG_PERMISSION_AUTO_REVOKED\) != 0\) return null;\n/$1/' || fails=$((fails+1))
+mut "W3 internetWord swallows a failed read"        PermDeclines.java 's/(pflags = pm\.getPermissionFlags\("android\.permission\.INTERNET", pkg, user\);\n        \} catch \(Throwable t\) \{\n)            fails\.add\(t\);\n/$1/' || fails=$((fails+1))
 [ "$fails" -eq 0 ] && echo "== all mutations convicted" || { echo "== $fails mutation(s) not convicted"; exit 1; }

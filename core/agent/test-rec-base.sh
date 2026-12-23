@@ -2,7 +2,7 @@
 # test-rec-base.sh [--mutate] -- NWP-20261217-05 (slice 3 of docs/multi-device-convergence.md: the call log's K2
 # identity, its base table and the #rec size measurement, behind NOWHERE_CONVERGE).
 #
-# Go: `go test -run 'RecBase|SigninSummary|RecSet|RecPlan|RecDel|RecSms|RecWire|RecContact|RecEvent|RecTextPlan|RecVerdict|RecTextSet|RecEventSet|RecContactDigest|RecContactVerdict|RecMint|RecRecordWire'` (rec_base_test.go, signin_summary_test.go, and since
+# Go: `go test -run 'RecBase|SigninSummary|RecSet|RecPlan|RecDel|RecSms|RecMms|RecWire|RecContact|RecEvent|RecTextPlan|RecVerdict|RecTextSet|RecEventSet|RecContactDigest|RecContactVerdict|RecMint|RecRecordWire'` (rec_base_test.go, signin_summary_test.go, and since
 # NWP-20261223-01 rec_call_test.go: rec_call.go's `#rec` call record set v1 and the call log's merge-in plan, pure
 # functions nothing calls yet, rec_del_test.go).
 # NWP-20261223-02: rec_del.go, the call log's deletion record (§7.3, §7.4; pure functions, nothing calls them):
@@ -248,13 +248,28 @@
 # skipped when contacts2.db is missing (L17); X19 rec_base_contact restores under measure (H6); X20 NOWHERE_REC_SET
 # dropped from rec_base_event's no-db path (I5); X21 the repair loop moved before the record writers (L18). smut_in
 # takes further <old line> <new line> pairs for X21.
+# NWP-20270103-01 (the MMS part-bytes measurement a `#rec` text record v2 is sized on): rec_base_sms, once the db copy
+# succeeded, stats the files in /data/user_de/<uid>/com.android.providers.telephony/app_parts (one find, at most 3 s)
+# and hands both piped rec-base calls NOWHERE_MMS_PARTS; rec_sms.go's recMmsPartsMeasure and recMmsBytesBucket put
+# media_msgs, part_files, part_bytes and part_max after table_bytes on the mms line (TestRecSmsRun, TestRecMmsBytesBucket,
+# TestRecSmsNoNames), and signin_summary.go reads them (TestSigninSummaryRecMmsParts). run_scase's [parts] sets the dir:
+#   S10 three files of 1, 20000 and 70000 bytes (measure, 1): the agent gets `3 90001 70000`, roamd's line is unchanged
+#   S11 no app_parts dir: `none`; no db: the empty-stdin call gets no NOWHERE_MMS_PARTS at all
+#   S12 a stub find that prints a size and exits 1: `unread`
+#   S13 a stub find that prints a non-digit line: `unread`, and no file name reaches the log or the agent; a stub find
+#       that prints a size and a false `nowhere-rc=1` line and exits 0: `unread` (one trailer, and it is the last line)
+# Mutants (Z1-Z8 are rec_event_test.go's cases, so these are PB): PB1 the rc trailer ignored (S12); PB2 the digits
+# check dropped (S13); PB3 NOWHERE_MMS_PARTS not passed on the mode-1 call (S10); PB4 a bucket bound made <=
+# (TestRecMmsBytesBucket); PB5 media_msgs counts every mms row (TestRecSmsRun); PB6 the tail made required in the
+# regexp (TestSigninSummaryRecMmsParts); PB7 the unparsed env value printed raw (TestRecSmsRun); PB8 a second rc trailer
+# accepted (S13).
 set -uo pipefail
 cd "$(dirname "$0")"
 . ./suite-report.sh
 W=$(mktemp -d) || exit 2
 trap 'rm -rf "$W"' EXIT
 export TMPDIR="$W" GOTMPDIR="$W"
-RUN_RE='RecBase|SigninSummary|RecSet|RecPlan|RecDel|RecSms|RecWire|RecContact|RecEvent|RecTextPlan|RecVerdict|RecTextSet|RecEventSet|RecContactDigest|RecContactVerdict|RecTextWire|RecTextSave|RecMint|RecRecordWire|RecRecordSave'
+RUN_RE='RecBase|SigninSummary|RecSet|RecPlan|RecDel|RecSms|RecMms|RecWire|RecContact|RecEvent|RecTextPlan|RecVerdict|RecTextSet|RecEventSet|RecContactDigest|RecContactVerdict|RecTextWire|RecTextSave|RecMint|RecRecordWire|RecRecordSave'
 ROAMD=../vendor-common/bin/nowhere_roamd.sh
 MUTATE=0
 [ "${1:-}" = --mutate ] && MUTATE=1
@@ -420,10 +435,26 @@ cases() {
 # sms.set in its destination and exits [restore rc]; `rec-base` records NOWHERE_REC_SET and NOWHERE_REC_SET_RC and
 # whether the restored sms.set is there when it runs.
 SMSREL='com.android.providers.telephony/databases/mmssms.db'
+PARTSREL='com.android.providers.telephony/app_parts'
 run_scase() {
-  local sh=$1 fn=$2 mode=$3 db=$4 tool=$5 arc=${6:-0} cpf=${7:-no} rrc=${8:-0}
+  local sh=$1 fn=$2 mode=$3 db=$4 tool=$5 arc=${6:-0} cpf=${7:-no} rrc=${8:-0} parts=${9:-nodir}
   T=$(mktemp -d -p "$W" scase.XXXX) || return 1
   mkdir -p "$T/bin" "$T/state" "$(dirname "$T/data/user/10/$SMSREL")" "$(dirname "$T/data/user_de/10/$SMSREL")"
+  # NWP-20270103-01: [parts] is the app_parts dir: nodir, files (three files of 1, 20000 and 70000 bytes), or a dir
+  # with a stub find first on PATH: fail (prints a size and exits 1), junk (prints a non-digit line and exits 0),
+  # trailer (prints a size and a false `nowhere-rc=1` line and exits 0)
+  case "$parts" in
+    nodir) ;;
+    *) mkdir -p "$T/data/user_de/10/$PARTSREL" "$T/fbin"
+       head -c 1 /dev/zero > "$T/data/user_de/10/$PARTSREL/PART_1"
+       head -c 20000 /dev/zero > "$T/data/user_de/10/$PARTSREL/PART_2"
+       head -c 70000 /dev/zero > "$T/data/user_de/10/$PARTSREL/PART_3" ;;
+  esac
+  case "$parts" in
+    fail) printf '#!/bin/sh\necho 5\nexit 1\n' > "$T/fbin/find"; chmod +x "$T/fbin/find" ;;
+    junk) printf '#!/bin/sh\necho 5\necho PART_1\nexit 0\n' > "$T/fbin/find"; chmod +x "$T/fbin/find" ;;
+    trailer) printf '#!/bin/sh\necho 5\necho nowhere-rc=1\nexit 0\n' > "$T/fbin/find"; chmod +x "$T/fbin/find" ;;
+  esac
   case "$db" in ce|both) printf 'cedb' > "$T/data/user/10/$SMSREL"; printf 'cewal' > "$T/data/user/10/$SMSREL-wal" ;; esac
   case "$db" in de|both) printf 'dedb' > "$T/data/user_de/10/$SMSREL"; printf 'dewal' > "$T/data/user_de/10/$SMSREL-wal" ;; esac
   if [ "$tool" = yes ]; then
@@ -442,6 +473,7 @@ EOF
 echo "agent \$1 \$2 \$3 \$4 \$5" >> "$T/calls"
 if [ "\$1" = restore ]; then mkdir -p "\$5" && echo set > "\$5/sms.set"; exit $rrc; fi
 echo "agent env set=\${NOWHERE_REC_SET-unset} rc=\${NOWHERE_REC_SET_RC-unset}" >> "$T/calls"
+echo "agent parts=\${NOWHERE_MMS_PARTS-unset}." >> "$T/calls"
 [ -f "\${NOWHERE_REC_SET:-/nonexistent}/sms.set" ] && echo "agent sees the restored sms.set" >> "$T/calls"
 in=\$(cat)
 if [ -z "\$in" ]; then echo "agent stdin empty" >> "$T/calls"; else echo "agent stdin \$in" | tr '\t\n' ' _' >> "$T/calls"; echo >> "$T/calls"; fi
@@ -456,6 +488,7 @@ EOF
     printf 'pw() { printf "%%s\\n" "%s/pw.$1"; }\n' "$T"
     printf 'pwv() { [ -z "$1" ] || pw "$1"; }\n'
     printf 'cp() { echo "cp" >> "%s/calls"; case "%s:$1" in db:*mmssms.db|wal:*-wal) return 1 ;; esac; command cp "$@"; }\n' "$T" "$cpf"
+    [ ! -d "$T/fbin" ] || printf 'PATH="%s/fbin:$PATH"\n' "$T"
     cat "$T/fn"
     printf 'rec_base_sms 10; echo "$?" > "%s/rc"; echo "$name|$pass|$uid" > "%s/globals"\n' "$T" "$T"
   } > "$T/run.sh"
@@ -561,6 +594,28 @@ scases() {
     case "$1$2" in ceyes) r="rc=0 db=ce" ;; noyes) r="unread no-db db=none" ;; *) r="unread no-tool db=ce" ;; esac
     chk "$(t [ "$(grep '^\[roamd\]' "$T/log")" = "[roamd] rec base sms: $r (user 10)" ])" "S9 measure (db $1, tool $2): the line is today's, byte for byte"
     chk "$(t [ ! -e "$T/state/recset-sms" ])" "S9 measure (db $1, tool $2): no #rec dir"
+  done
+  # NWP-20270103-01: S10-S13, the part-bytes measurement roamd hands both piped rec-base calls as NOWHERE_MMS_PARTS.
+  for m in measure 1; do
+    if [ "$m" = 1 ]; then x=" set=0"; else x=""; fi
+    run_scase "$sh" "$fn" "$m" ce yes 0 no 0 files || return 99
+    chk "$(t calls "agent parts=3 90001 70000.")" "S10 app_parts ($m): the agent gets 3 90001 70000"
+    chk "$(t calls "agent stdin sms-row-fixture_end 1")" "S10 app_parts ($m): the agent still reads the tool's rows"
+    chk "$(t [ "$(grep '^\[roamd\]' "$T/log")" = "[roamd] rec base sms: rc=0 db=ce$x (user 10)" ])" "S10 app_parts ($m): roamd's line is unchanged"
+    chk "$(t [ "$(cat "$T/rc")" = 0 ])" "S10 app_parts ($m): returns 0"
+    run_scase "$sh" "$fn" "$m" ce yes || return 99
+    chk "$(t calls "agent parts=none.")" "S11 no app_parts dir ($m): the agent gets none"
+    run_scase "$sh" "$fn" "$m" no yes 0 no 0 files || return 99
+    chk "$(t calls "agent parts=unset.")" "S11 no db ($m): the empty-stdin call gets no NOWHERE_MMS_PARTS"
+    run_scase "$sh" "$fn" "$m" ce yes 0 no 0 fail || return 99
+    chk "$(t calls "agent parts=unread.")" "S12 find exits 1 ($m): the agent gets unread"
+    chk "$(t calls "agent stdin sms-row-fixture_end 1")" "S12 find exits 1 ($m): the agent still reads the tool's rows"
+    chk "$(t [ "$(grep '^\[roamd\]' "$T/log")" = "[roamd] rec base sms: rc=0 db=ce$x (user 10)" ])" "S12 find exits 1 ($m): roamd's line is unchanged"
+    run_scase "$sh" "$fn" "$m" ce yes 0 no 0 junk || return 99
+    chk "$(t calls "agent parts=unread.")" "S13 find prints a non-digit line ($m): the agent gets unread"
+    chk "$(t [ "$(grep -c PART_ "$T/log" "$T/calls" | awk -F: '{s += $NF} END {print s + 0}')" = 0 ])" "S13 find prints a non-digit line ($m): no file name reaches the log or the agent"
+    run_scase "$sh" "$fn" "$m" ce yes 0 no 0 trailer || return 99
+    chk "$(t calls "agent parts=unread.")" "S13 find prints its own rc trailer ($m): the agent gets unread"
   done
   return "$n"
 }
@@ -2055,4 +2110,22 @@ X21C=$(printf '%s\n' "$X18" | sed 's/^ *//')
 lsmut "X21 the repair loop moved before the record writers" "L18 contact 1 removes its files, event 0: the push carries the restored contact.set;L18 contact 1 removes its files, event 0: the push carries every kind" \
   "$X21G" '  if false; then' \
   "$X18" "  if [ \"\$_s\" = 0 ]; then for _f in \$_ks; do $X21L; done; fi; $X21C"
+# NWP-20270103-01: the part-bytes measurement. PB1-PB3 on rec_base_sms (ssmut), PB4-PB7 on the agent (mut).
+ssmut "PB1 the rc trailer ignored" "S12 find exits 1 (measure): the agent gets unread;S12 find exits 1 (1): the agent gets unread" \
+  '        if (bad || rc != "nowhere-rc=0") { print "unread"; exit }' '        if (bad) { print "unread"; exit }'
+ssmut "PB2 the digits check dropped" "S13 find prints a non-digit line (measure): the agent gets unread;S13 find prints a non-digit line (1): the agent gets unread" \
+  '      { bad = 1 }' '      { next }'
+ssmut "PB8 a second rc trailer accepted" "S13 find prints its own rc trailer (measure): the agent gets unread;S13 find prints its own rc trailer (1): the agent gets unread" \
+  '      /^nowhere-rc=/ { if (rc != "") bad = 1; rc = $0; next }' '      /^nowhere-rc=/ { rc = $0; next }'
+PB3=$(grep -F '| NOWHERE_MMS_PARTS="$_pp" NOWHERE_REC_SET="$STATE/recset-sms" ' "$FNS")
+ssmut "PB3 NOWHERE_MMS_PARTS not passed on the mode-1 call" "S10 app_parts (1): the agent gets 3 90001 70000" \
+  "$PB3" "${PB3/NOWHERE_MMS_PARTS=\"\$_pp\" /}"
+mut "PB4 a bucket bound made <=" TestRecMmsBytesBucket rec_sms.go \
+  '		if n < b.lt {' '		if n <= b.lt {'
+mut "PB5 media_msgs counts every mms row" TestRecSmsRun rec_sms.go \
+  '		if r.media > 0 {' '		if r.media >= 0 {'
+mut "PB6 the part-bytes tail required" TestSigninSummaryRecMmsParts signin_summary.go \
+  ' part_max=(` + signinSummaryBytesWords + `))?$`)' ' part_max=(` + signinSummaryBytesWords + `))$`)'
+mut "PB7 the unparsed env value printed raw" TestRecSmsRun rec_sms.go \
+  'pf, pb, px := recMmsPartsMeasure(os.Getenv("NOWHERE_MMS_PARTS"))' 'pf, pb, px := os.Getenv("NOWHERE_MMS_PARTS"), "?", "?"'
 [ "$fails" -eq 0 ] && echo "== all mutations convicted" || { echo "== $fails mutation(s) not convicted"; exit 1; }

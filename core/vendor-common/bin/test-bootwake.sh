@@ -23,10 +23,18 @@
 # NWP-20261210-16 (the R cases, R mutants): the log line also reads the stopped flags back after the pass, as counts.
 # NWP-20261220-03 (the P cases, P mutants): a package the query leaves out (a receiver declared exported=false) is
 # found in its own `dumpsys package` (stubbed: $ROOT/dump.<pkg>), from the -3 listing ($ROOT/third) or the srcunit.
+# NWP-20270103-02 (P13-P18, P13M-P19M): that read also takes the package's `User <n>:` block for the session user: a
+# package whose every matched boot receiver is in this user's disabledComponents is left out and counted; one in its
+# enabledComponents is counted as enabled. The dump fixtures carry the block in Settings.dumpPackageLPr's form, read
+# from AOSP source, not from a device.
 # NWP-20261230-16 (the L cases, L-M mutants): after the pass the log line also counts the candidates with a process
-# running for the user (a receiver that ran starts its app). The REAL pkg_live_pids is extracted, its /proc paths
-# re-rooted under the case root; `pidof` answers from $ROOT/pids.<pkg>, which the `am broadcast` stub fills from
-# $ROOT/spawn.<pkg> when that package is sent BOOT_COMPLETED (so a process exists only after its send).
+# running for the user (a receiver that ran starts its app). The REAL pkg_live_pids is extracted, its /proc and
+# /data/system/packages.list paths re-rooted under the case root (NWP-20270101-07: it reads each status, never pidof):
+# $ROOT/packages.list gives each session app an id, $ROOT/proc/9 is the gate's own process (a readable app uid, as on
+# any running phone), and the `am broadcast` stub writes $ROOT/proc/<pid>/status from $ROOT/spawn.<pkg> when that
+# package is sent BOOT_COMPLETED (so a process exists only after its send). The harness adds one line at the helper's
+# entry that records each read in $ROOT/plpreads. L10 and L-M5 (NWP-20270101-07): a read that answers `?` (the scan saw
+# no app process) counts as unreadable, never as running.
 # NWP-20261211-11 (the V12 NOSRC and V13 NOSRC cases, NOSRC mutants): kind `vpnonly` (an app that RESTORE-ODDATA answered
 # `OK NOSRC` for) runs only the deferred always-on VPN apply and sends nothing. V12 NOSRC runs the REAL vpn_deferred_retry
 # chain (vpn_apply_choice, vpn_pick_consume, vpn_diag_note, extracted too) with the helper, `cmd` and `settings` stubbed
@@ -36,6 +44,9 @@
 # writes nothing). K4 runs the convsettle arm, extracted by anchor too, with the agent a recording script: off answers
 # OK OFF and runs nothing; on runs `converge-settle <name> <pass> <ce-dir> <de-dir>` bounded at 60 s and answers OK or
 # ERR-SETTLE by its exit code, in one log line that names no package and no profile.
+# NWP-20270101-03 (K5-K8, K-M7..K-M10): the convsettle arm writes the own list first (converge_own_prep, stubbed to
+# append `own` to $ROOT/seq; the agent appends `agent`) when restore-receipts/converge.own is missing or empty, after
+# the flag case and before the agent: K5 missing, K6 non-empty (agent only), K7 empty, K8 off (nothing at all).
 set -uo pipefail
 
 MUTATE=no; SUT=""
@@ -77,8 +88,12 @@ A=$(awk -v l="  bootwake)" '$0==l{on=1} on{print} on&&/^    ;;$/{exit}' "$SUT")
 CS=$(awk -v l="  convsettle)" '$0==l{on=1} on{print} on&&/^    ;;$/{exit}' "$SUT")   # NWP-20261230-02 (K4)
 case "$CS" in *'converge-settle'*) ;; *) echo "EXTRACTION FAILED: the convsettle arm in $SUT" >&2; exit 2 ;; esac
 ODH=$(grep -m1 -E '^ODHOLD=' "$SUT")
-# NWP-20261230-16: the real pkg_live_pids, its two /proc paths re-rooted under the case root.
-PLP=$(awk '/^pkg_live_pids\(\) \{/{on=1} on{print} on&&/^}$/{exit}' "$SUT" | sed 's#"/proc/#"$ROOT/proc/#g')
+# NWP-20261230-16: the real pkg_live_pids, its /proc and packages.list paths re-rooted under the case root.
+# NWP-20270101-07: one harness line after its opening records each read (`<pkg> res=yes|no`: whether $RES exists yet).
+PLP0=$(awk '/^pkg_live_pids\(\) \{/{on=1} on{print} on&&/^}$/{exit}' "$SUT")
+PLP=$(printf '%s\n' "$PLP0" | sed -e 's#/proc/#$ROOT/proc/#g' -e 's#/data/system/packages.list#$ROOT/packages.list#g' \
+  -e '1a\
+  if [ -e "$RES" ]; then echo "$1 res=yes" >> "$ROOT/plpreads"; else echo "$1 res=no" >> "$ROOT/plpreads"; fi')
 # NWP-20261211-11: the real deferred-apply chain, for the V12 NOSRC case only.
 fn() { awk -v l="$1() {" '$0==l{on=1} on{print} on&&/^}$/{exit}' "$SUT"; }
 VC=$(fn vpn_apply_choice); VK=$(fn vpn_pick_consume); VR=$(fn vpn_deferred_retry); VDN=$(fn vpn_diag_note)
@@ -91,9 +106,9 @@ case "$A" in *'cutoff_run boot'*) ;; *) echo "EXTRACTION FAILED: the bootwake ar
 case "$L" in *'query-receivers'*) ;; *) echo "EXTRACTION FAILED: bootwake_list in $SUT" >&2; exit 2 ;; esac
 case "$V" in *'android.net.VpnService'*) ;; *) echo "EXTRACTION FAILED: bootwake_vpnapp in $SUT" >&2; exit 2 ;; esac
 [ -n "$ODH" ] || { echo "EXTRACTION FAILED: ODHOLD= not found in $SUT" >&2; exit 2; }
-case "$PLP" in *'pidof "$1"'*'"$ROOT/proc/$_p/status"'*) ;; *) echo "EXTRACTION FAILED: pkg_live_pids in $SUT" >&2; exit 2 ;; esac
-n=$(printf '%s\n' "$PLP" | sed 's#\$ROOT/proc/##g' | grep -c '/proc')
-[ "$n" = 0 ] || { echo "RE-ROOT INCOMPLETE: pkg_live_pids keeps $n /proc path(s)" >&2; exit 2; }
+case "$PLP0" in *'/data/system/packages.list'*'/proc/[0-9]*'*'done < "$_d/status"; } 2>/dev/null'*) ;; *) echo "EXTRACTION FAILED: pkg_live_pids in $SUT" >&2; exit 2 ;; esac
+n=$(printf '%s\n' "$PLP" | sed -e 's#\$ROOT/proc/##g' -e 's#\$ROOT/packages.list##g' | grep -cE '/proc|/data/')
+[ "$n" = 0 ] || { echo "RE-ROOT INCOMPLETE: pkg_live_pids keeps $n /proc or /data path(s)" >&2; exit 2; }
 # roamd's reap scrub (as test-stop-mediad-verify.sh reads it): B8 passes the bootwake line through it.
 SCRUB=$(grep -m1 '^LOG_SCRUB_SED=' "$SUT")
 [ -n "$SCRUB" ] || { echo "EXTRACTION FAILED: LOG_SCRUB_SED in $SUT" >&2; exit 2; }
@@ -127,11 +142,9 @@ n=$(nleft "$RA")
 #                                                         `dump <pkg>`. With $ROOT/dumpsleep it marks itself in
 #                                                         $ROOT/inflight for 0.3 s and records the count it saw in
 #                                                         $ROOT/maxin
-#   pidof <pkg>                                        -> the pids in $ROOT/pids.<pkg> on one line (nothing when
-#                                                         absent); records `<pkg> res=yes|no` in $ROOT/pidofs
 #   am broadcast ... -a BOOT_COMPLETED -p <pkg>        -> also starts each `<pid> <full uid>` line of $ROOT/spawn.<pkg>:
-#                                                         $ROOT/proc/<pid>/status (none when the uid is -), the pid
-#                                                         appended to $ROOT/pids.<pkg> (NWP-20261230-16)
+#                                                         $ROOT/proc/<pid>/status naming <pkg> (a pid dir with no
+#                                                         status when the uid is -) (NWP-20261230-16, NWP-20270101-07)
 STUBS=$(cat <<'EOF'
 # NWP-20261130-04: test-vpn-apply-on-install.sh runs the real one in this arm. Here it records its place (V11).
 # NWP-20261211-06: it sets VPN_DR_WHY as the real one does; the VPN lines end with it (vp below).
@@ -161,11 +174,6 @@ dumpsys(){
   return 0
 }
 timeout(){ shift 3; echo "via-timeout $1 $2" >> "$ROOT/tcalls"; "$@"; }
-pidof(){
-  if [ -e "$RES" ]; then echo "$1 res=yes" >> "$ROOT/pidofs"; else echo "$1 res=no" >> "$ROOT/pidofs"; fi
-  [ -s "$ROOT/pids.$1" ] && tr '\n' ' ' < "$ROOT/pids.$1" && echo
-  return 0
-}
 pm(){
   case "$1" in
     list)
@@ -226,7 +234,6 @@ am(){
         while read -r _st_pid _st_uid; do
           mkdir -p "$ROOT/proc/$_st_pid"
           [ "$_st_uid" = - ] || printf 'Name:\t%s\nUid:\t%s\t%s\t%s\t%s\n' "$_st_p" "$_st_uid" "$_st_uid" "$_st_uid" "$_st_uid" > "$ROOT/proc/$_st_pid/status"
-          echo "$_st_pid" >> "$ROOT/pids.$_st_p"
         done < "$ROOT/spawn.$_st_p"
       fi
       if [ "$_st_s" = no ]; then echo "Broadcasting: Intent { act=$_st_a }"; echo "Broadcast completed: result=0"; fi ;;
@@ -236,6 +243,10 @@ am(){
 }
 EOF
 )
+# NWP-20270101-07: only an arm that calls pidof (the L-M1 mutant) gets a pidof, the device's: the pids whose status
+# names the package, in every user.
+case "$A" in *'pidof '*) STUBS="$STUBS
+pidof(){ for _st_d in \"\$ROOT\"/proc/[0-9]*; do grep -qx \"Name:	\$1\" \"\$_st_d/status\" 2>/dev/null && printf '%s ' \"\${_st_d##*/}\"; done; echo; return 0; }" ;; esac
 BODY=$(printf '%s\n' "$ODH" "$F" "$L" "$V" "$PLP" 'umask 022' 'case "$op" in' "$RA" 'esac')
 # NWP-20261211-11: the V12 NOSRC body. The real chain comes after STUBS, so its vpn_deferred_retry replaces the recorder.
 # Its stubs: `timeout` takes vpn_apply_choice's `timeout <s>` form too; `settings` answers $ROOT/live/<key> (null when empty) and records each read in calls; the helper records
@@ -282,6 +293,13 @@ session() {
   # NWP-20261220-03: the third-party listing (pm list packages -3): the session's own apps. com.plain is the one the
   # queries do not list, so it is the one package-dump read of the standard session (it has no dump: it adds nothing).
   printf 'package:%s\n' com.car.key com.vpn.tail com.clock com.dup com.plain com.held > "$d/third"
+  # NWP-20270101-07: the packages.list pkg_live_pids reads (app ids 10099 and 10123-10128), and the gate's own process in
+  # user 0, the readable app uid a running phone always has. Without it every read would answer `?` (L10).
+  printf '%s %s 0 /data/user/0/%s default:targetSdkVersion=34 3003\n' com.nowhere.chooser 10099 com.nowhere.chooser \
+    com.car.key 10123 com.car.key com.vpn.tail 10124 com.vpn.tail com.clock 10125 com.clock com.dup 10126 com.dup \
+    com.plain 10127 com.plain com.held 10128 com.held > "$d/packages.list"
+  mkdir -p "$d/proc/9"
+  printf 'Name:\t%s\nUid:\t%s\t%s\t%s\t%s\n' com.nowhere.chooser 10099 10099 10099 10099 > "$d/proc/9/status"
   printf '%s\n' "$d"
 }
 # run <root> [srcunit] [budget] [kind] [body]: the arm over the device, from <root>/run.sh under "$SHP". RES lands in
@@ -315,7 +333,9 @@ bt() { printf 'broadcast %s 200 %s user=10 stopped=yes' "$1" "$BB"; }
 # NWP-20261128-37: the bootwake log line of a case, and the parse counts it must end with.
 bwline() { grep -m1 '^\[roamd\] bootwake user 10: ' "$1/log"; }
 # NWP-20261220-03: the private count follows, 0 unless a fourth argument is given.
-pl() { printf 'pm listed %s component line(s), %s no-receivers line(s), %s other line(s) (NWP-20261128-37), %s private receiver(s) found by the package dump (NWP-20261220-03)' "$1" "$2" "$3" "${4:-0}"; }
+# NWP-20270103-02: then the found ones' per-user state: <5> left out as disabled for this user, <6> of the found enabled
+# for this user, each 0 unless given.
+pl() { printf 'pm listed %s component line(s), %s no-receivers line(s), %s other line(s) (NWP-20261128-37), %s private receiver(s) found by the package dump (NWP-20261220-03), %s left out as disabled for this user, %s of the found enabled for this user (NWP-20270103-02)' "$1" "$2" "$3" "${4:-0}" "${5:-0}" "${6:-0}"; }
 # fixtures <root> <LOCKED file> <BOOT file>: both receiver listings from files of the case (an empty file: no output).
 # NWP-20261202-35: the clause of the sends that finished delivery.
 sf() { printf 'sends finished: LOCKED_BOOT_COMPLETED %s of %s, BOOT_COMPLETED %s of %s (NWP-20261202-35)' "$1" "$3" "$2" "$3"; }
@@ -334,12 +354,12 @@ rb1() { printf 'after the pass %s of %s read stopped=false, %s still stopped (NW
 RBU='after the pass the stopped read-back was unreadable (NWP-20261210-16)'
 # NWP-20261230-16: the process clause, and a process planted now (plant) or at the package's BOOT_COMPLETED send (spawn).
 # A full uid is the Android user * 100000 + the app id; - plants a pid with no readable status.
-pf() { printf 'after the pass %s of %s had a process running, %s not read (NWP-20261230-16)' "$@"; }
+# NWP-20270101-07: pf <running> <candidates> <not read> <unreadable>.
+pf() { printf 'after the pass %s of %s had a process running, %s not read, %s unreadable (NWP-20261230-16, NWP-20270101-07)' "$@"; }
 spawn() { printf '%s %s\n' "$3" "$4" >> "$1/spawn.$2"; }
 plant() {
   mkdir -p "$1/proc/$3"
   [ "$4" = - ] || printf 'Name:\t%s\nUid:\t%s\t%s\t%s\t%s\n' "$2" "$4" "$4" "$4" "$4" > "$1/proc/$3/status"
-  echo "$3" >> "$1/pids.$2"
 }
 herr() { local e; e=$(grep -m1 -E 'not found|unbound variable|syntax error|bad substitution' "$1/stderr" 2>/dev/null); printf '%s' "$e"; }
 
@@ -481,10 +501,10 @@ cases() {
 
   # B4: the form path is a directory; the op answers and sends as without it, and the line shows ? counts.
   d=$(session); mkdir "$d/state/.cutoff.10.bootwake.form"; run "$d"; BL=$(bwline "$d")
-  case "$BL" in *"(NWP-20261114-01); $(pl '?' '?' '?' '?'); "*) e=yes ;; *) e=no ;; esac
+  case "$BL" in *"(NWP-20261114-01); $(pl '?' '?' '?' '?' '?' '?'); "*) e=yes ;; *) e=no ;; esac
   { [ "$e" = yes ] && [ "$(res "$d")" = "BOOTWAKE $CAND $DECL" ] && [ "$(sends "$d")" = $((UNST + 2 * CAND)) ] \
     && [ -z "$(herr "$d")" ]; } \
-    && ok "(B4) an unwritable form file: BOOTWAKE $CAND $DECL, $((UNST + 2 * CAND)) sends, $(pl '?' '?' '?' '?')" \
+    && ok "(B4) an unwritable form file: BOOTWAKE $CAND $DECL, $((UNST + 2 * CAND)) sends, $(pl '?' '?' '?' '?' '?' '?')" \
     || no "(B4) line [$BL], answer [$(res "$d")], $(sends "$d") call(s), stderr [$(herr "$d")]"
   s=$(ls -A "$d/state" | grep '^\.cutoff\.10\.bootwake' | tr '\n' ' ')
   { [ "$s" = ".cutoff.10.bootwake.form " ] && [ -d "$d/state/.cutoff.10.bootwake.form" ] \
@@ -642,10 +662,10 @@ cases() {
   for r in R1 R2 R3 R4; do
     d=$(session)
     case "$r" in
-      R1) run "$d"; want="(NWP-20261202-35); $(rb 4 4 0 1 1); $(pf 0 4 0) "; s="BOOTWAKE $CAND $DECL" ;;
-      R2) ( : > "$d/nounstop.com.clock" ); run "$d"; want="(NWP-20261202-35); $(rb 3 4 1 1 1); $(pf 0 4 0) "; s="BOOTWAKE $CAND $DECL" ;;
-      R3) run "$d" com.car.key; want="(NWP-20261202-35); $(rb1 1 1 0); $(pf 0 1 0) "; s="BOOTWAKE 1 $DECL" ;;
-      R4) ( : > "$d/listfail2" ); run "$d"; want="(NWP-20261202-35); $RBU; $(pf 0 4 0) "; s="BOOTWAKE $CAND $DECL" ;;
+      R1) run "$d"; want="(NWP-20261202-35); $(rb 4 4 0 1 1); $(pf 0 4 0 0) "; s="BOOTWAKE $CAND $DECL" ;;
+      R2) ( : > "$d/nounstop.com.clock" ); run "$d"; want="(NWP-20261202-35); $(rb 3 4 1 1 1); $(pf 0 4 0 0) "; s="BOOTWAKE $CAND $DECL" ;;
+      R3) run "$d" com.car.key; want="(NWP-20261202-35); $(rb1 1 1 0); $(pf 0 1 0 0) "; s="BOOTWAKE 1 $DECL" ;;
+      R4) ( : > "$d/listfail2" ); run "$d"; want="(NWP-20261202-35); $RBU; $(pf 0 4 0 0) "; s="BOOTWAKE $CAND $DECL" ;;
     esac
     BL=$(bwline "$d")
     case "$BL" in *"$want"*) e=yes ;; *) e=no ;; esac
@@ -676,21 +696,25 @@ cases() {
   # receiver-reached evidence beside `sends finished`. The processes start only at their package's BOOT_COMPLETED send.
   echo "== [$SH] the candidates with a process after the pass (NWP-20261230-16) =="
   local lw lr lp
-  for r in L1 L2 L3 L4 L6; do
+  for r in L1 L2 L3 L4 L6 L10; do
     d=$(session)
     case "$r" in
       L1) # com.dup's data is parked, so 3 candidates: com.car.key and com.vpn.tail start a user-10 process, com.clock none.
         mkdir -p "$d/data/user/10/com.nowhere.chooser/.nowhere-odhold/com.dup"
         spawn "$d" com.car.key 4242 1010123; spawn "$d" com.car.key 4243 1010123; spawn "$d" com.vpn.tail 4343 1010124
-        run "$d"; want="$(pf 2 3 0) "; s="BOOTWAKE 3 $DECL" ;;
+        run "$d"; want="$(pf 2 3 0 0) "; s="BOOTWAKE 3 $DECL" ;;
       L2) # the only process of the one candidate belongs to Android user 11.
-        spawn "$d" com.car.key 4242 1110123; run "$d" com.car.key; want="$(pf 0 1 0) "; s="BOOTWAKE 1 $DECL" ;;
-      L3) spawn "$d" com.car.key 4242 1010123; run "$d" com.car.key; want="$(pf 1 1 0) "; s="BOOTWAKE 1 $DECL" ;;
+        spawn "$d" com.car.key 4242 1110123; run "$d" com.car.key; want="$(pf 0 1 0 0) "; s="BOOTWAKE 1 $DECL" ;;
+      L3) spawn "$d" com.car.key 4242 1010123; run "$d" com.car.key; want="$(pf 1 1 0 0) "; s="BOOTWAKE 1 $DECL" ;;
       L4) # the budget is spent: nothing is sent and no read starts, though two candidates already run.
         plant "$d" com.car.key 4242 1010123; plant "$d" com.clock 4545 1010125
-        run "$d" "" 0; want="$(pf 0 4 4) "; s="BOOTWAKE 0 $DECL" ;;
-      L6) # a pid whose owner cannot be read counts: unknown is not "stopped" (pkg_live_pids).
-        spawn "$d" com.car.key 4242 -; run "$d" com.car.key; want="$(pf 1 1 0) "; s="BOOTWAKE 1 $DECL" ;;
+        run "$d" "" 0; want="$(pf 0 4 4 0) "; s="BOOTWAKE 0 $DECL" ;;
+      L6) # NWP-20270101-07: a pid whose status cannot be read is skipped, while the scan sees an app (the gate).
+        spawn "$d" com.car.key 4242 -; run "$d" com.car.key; want="$(pf 0 1 0 0) "; s="BOOTWAKE 1 $DECL" ;;
+      L10) # NWP-20270101-07: the scan sees no app process at all (the gate's status unreadable too): pkg_live_pids
+        # answers `?`, which counts as unreadable, never as running.
+        rm -f "$d/proc/9/status"; spawn "$d" com.car.key 4242 -; run "$d" com.car.key; want="$(pf 0 1 0 1) "
+        s="BOOTWAKE 1 $DECL" ;;
     esac
     [ -z "$(herr "$d")" ] || no "($r) harness: $(herr "$d")"
     BL=$(bwline "$d")
@@ -704,28 +728,28 @@ cases() {
   d=$(session); mkdir -p "$d/data/user/10/com.nowhere.chooser/.nowhere-odhold/com.dup"
   spawn "$d" com.car.key 4242 1010123; spawn "$d" com.vpn.tail 4343 1010124
   run "$d"; BL=$(bwline "$d")
-  lw=$(grep -o '; after the pass [^;]*(NWP-20261230-16)' "$d/log")
+  lw=$(grep -o '; after the pass [^;]*(NWP-20261230-16, NWP-20270101-07)' "$d/log")
   bad=""; for k in $NAMES -evil 4242 4343 1010123 1010124 /proc "$d"; do case "$(cat "$d/log")" in *"$k"*) bad="$bad $k" ;; esac; done
-  { [ "$lw" = "; $(pf 2 3 0)" ] && [ "$(grep -c 'NWP-20261230-16' "$d/log")" = 1 ] && [ -z "$bad" ]; } \
+  { [ "$lw" = "; $(pf 2 3 0 0)" ] && [ "$(grep -c 'NWP-20261230-16' "$d/log")" = 1 ] && [ -z "$bad" ]; } \
     && ok "(L5) one fragment, counts only: no package, pid, uid or path in the log" \
     || no "(L5) fragment [$lw], log names:$bad"
   printf 'BOOTWAKE 3 %s\n' "$DECL" > "$d/want.res"
   cmp -s "$d/res" "$d/want.res" && ok "(L5) the reply is byte-for-byte BOOTWAKE 3 $DECL" \
     || no "(L5) the reply [$(od -c "$d/res" | head -2 | tr '\n' ' ')]"
-  lr=$(sort -u "$d/pidofs" 2>/dev/null | tr '\n' ' ')
-  lp=$(grep -c . "$d/pidofs" 2>/dev/null)
+  lr=$(sort -u "$d/plpreads" 2>/dev/null | tr '\n' ' ')
+  lp=$(grep -c . "$d/plpreads" 2>/dev/null)
   { [ "$lp" = 3 ] && [ "$lr" = "com.car.key res=no com.clock res=no com.vpn.tail res=no " ] \
-    && [ -e "$d/pids.com.car.key" ] && [ -e "$d/pids.com.vpn.tail" ]; } \
+    && [ -e "$d/proc/4242/status" ] && [ -e "$d/proc/4343/status" ]; } \
     && ok "(L5) one process read per candidate, every one before the reply" \
     || no "(L5) $lp process read(s): [$lr]"
   S=$(printf '%s\n' "$BL" | sed -E "$LOG_SCRUB_SED")
   [ "$S" = "$BL" ] && ok "(L5) the reap scrub leaves the line byte-identical" || no "(L5) line [$BL] scrubbed to [$S]"
   # Zero candidates (no app declares a boot receiver): 0 of 0, no process read.
   d=$(session); printf '%s\n' 'No receivers found' > "$d/rcv.LOCKED"; cp "$d/rcv.LOCKED" "$d/rcv.BOOT"; run "$d"; BL=$(bwline "$d")
-  case "$BL" in *"; $(pf 0 0 0) "*) e=yes ;; *) e=no ;; esac
-  { [ "$e" = yes ] && [ ! -s "$d/pidofs" ] && [ "$(res "$d")" = "BOOTWAKE 0 0" ]; } \
-    && ok "(L5) no candidate: $(pf 0 0 0), no process read, BOOTWAKE 0 0" \
-    || no "(L5) no candidate: line [$BL], reads [$(tr '\n' ' ' < "$d/pidofs" 2>/dev/null)], answer [$(res "$d")]"
+  case "$BL" in *"; $(pf 0 0 0 0) "*) e=yes ;; *) e=no ;; esac
+  { [ "$e" = yes ] && [ ! -s "$d/plpreads" ] && [ "$(res "$d")" = "BOOTWAKE 0 0" ]; } \
+    && ok "(L5) no candidate: $(pf 0 0 0 0), no process read, BOOTWAKE 0 0" \
+    || no "(L5) no candidate: line [$BL], reads [$(tr '\n' ' ' < "$d/plpreads" 2>/dev/null)], answer [$(res "$d")]"
 
   # NWP-20261211-11: kind `vpnonly`, the daemon's op after RESTORE-ODDATA answered `OK NOSRC` (installed, no stored
   # data). The deferred always-on VPN that names the package applies; nothing is listed and nothing is sent.
@@ -776,14 +800,26 @@ cases() {
   local pd pk dl tn
   pk=com.priv.key
   pd=$(mktemp -d -p "$W")
-  # rt <file> <action> <component token> [<table>]: one dump with the action and the component in one resolver table.
+  # rt <file> <action> <component token> [<table>] [<per-user block>...]: one dump with the action and the component in
+  # one resolver table. NWP-20270103-02: each further argument (uk's output) goes at the end of the package's block.
   rt() {
+    local f=$1
     printf '%s\n' 'Activity Resolver Table:' '  Non-Data Actions:' '      android.intent.action.MAIN:' \
-      '        1a2b3c com.priv.key/.Main filter 4d5e6f' '' > "$1"
+      '        1a2b3c com.priv.key/.Main filter 4d5e6f' '' > "$f"
     printf '%s\n' "${4:-Receiver Resolver Table:}" '  Non-Data Actions:' "      $2:" "        7a8b9c $3 filter 1f2e3d" \
       '          Action: "'"${2%:}"'"' '' 'Service Resolver Table:' '  Non-Data Actions:' \
       '      android.intent.action.VIEW:' '        5c6d7e com.priv.key/.S filter 2b3c4d' '' 'Packages:' \
-      '  Package [com.priv.key] (abc123):' '    userId=10123' >> "$1"
+      '  Package [com.priv.key] (abc123):' '    userId=10123' >> "$f"
+    shift 3; [ $# -gt 0 ] && shift
+    [ $# -gt 0 ] && printf '%s\n' "$@" >> "$f"
+    return 0
+  }
+  # uk <user> <disabled|enabled> <class>...: one per-user block in Settings.dumpPackageLPr's form (read from AOSP
+  # source, not from a device): the `User <n>:` line at 4 spaces, the list at 6, one full class name a line at 8.
+  uk() {
+    local u=$1 l=$2 c; shift 2
+    printf '%s\n' "    User $u: ceDataInode=1 installed=true stopped=true" "      ${l}Components:"
+    for c in "$@"; do printf '        %s\n' "$c"; done
   }
   rt "$pd/boot" android.intent.action.BOOT_COMPLETED "$pk/.BootReceiver"
   rt "$pd/locked" android.intent.action.LOCKED_BOOT_COMPLETED "$pk/com.priv.key.LockedInit"
@@ -792,6 +828,19 @@ cases() {
   rt "$pd/near" android.intent.action.BOOT_COMPLETED "com.priv.keyx/.BootReceiver"
   rt "$pd/prefix" android.intent.action.BOOT_COMPLETED_X "$pk/.BootReceiver"
   rt "$pd/act" android.intent.action.BOOT_COMPLETED "$pk/.BootReceiver" 'Provider Resolver Table:'
+  # NWP-20270103-02: the user's component state. P13 disabled for user 10; P14 only for user 11; P15 enabled for user 10;
+  # P16 a second boot receiver in neither list; P17 the full-name token disabled; P18 only a longer class disabled.
+  rt "$pd/dis10" android.intent.action.BOOT_COMPLETED "$pk/.BootReceiver" "" "$(uk 10 disabled $pk.BootReceiver)"
+  rt "$pd/dis11" android.intent.action.BOOT_COMPLETED "$pk/.BootReceiver" "" "$(uk 11 disabled $pk.BootReceiver)" \
+    "$(uk 10 enabled $pk.Other)"
+  rt "$pd/ena10" android.intent.action.BOOT_COMPLETED "$pk/.BootReceiver" "" "$(uk 11 disabled $pk.BootReceiver)" \
+    "$(uk 10 enabled $pk.BootReceiver)"
+  rt "$pd/two" android.intent.action.BOOT_COMPLETED "$pk/.BootReceiver" "" "$(uk 10 disabled $pk.BootReceiver)"
+  sed -i "/^        7a8b9c $pk\/\.BootReceiver filter /a\\
+        7a8b9d $pk/.Second filter 1f2e3e" "$pd/two"
+  rt "$pd/dislk" android.intent.action.LOCKED_BOOT_COMPLETED "$pk/com.priv.key.LockedInit" "" \
+    "$(uk 10 disabled $pk.LockedInit)"
+  rt "$pd/longer" android.intent.action.BOOT_COMPLETED "$pk/.BootReceiver" "" "$(uk 10 disabled $pk.BootReceiverX)"
   ( : > "$pd/empty" ); printf '%s\n' 'Unable to find package: com.priv.key' 'Dexopt state:' '  [com.priv.key]' > "$pd/odd"
   # P9: the boot action names the package only in the Activity table; the receiver table holds another action.
   printf '%s\n' 'Activity Resolver Table:' '  Non-Data Actions:' '      android.intent.action.BOOT_COMPLETED:' \
@@ -851,6 +900,23 @@ cases() {
       && [ "$(res "$d")" = "BOOTWAKE $CAND $DECL" ] && case "$BL" in *"$(pl 11 0 3 0)"*) true ;; *) false ;; esac; } \
       && ok "($tn) dump [${k%%:*}] adds nothing: no call to $pk, BOOTWAKE $CAND $DECL, 0 private" \
       || no "($tn) dump [${k%%:*}]: $(names "$d" $pk) call(s) to $pk, $(sends "$d") send(s), answer [$(res "$d")], line [$BL]"
+  done
+  # NWP-20270103-02: a receiver this user disabled is left out; another user's state, a receiver in neither list or a
+  # longer class name does not leave it out. The line counts the left-out ones and the found ones enabled for the user.
+  for k in dis10:P13 dislk:P17; do
+    tn=${k#*:}; d=$(privsess "$pd/${k%%:*}"); run "$d"; BL=$(bwline "$d")
+    { [ "$(names "$d" $pk)" = 0 ] && [ "$(sends "$d")" = $((UNST + 2 * CAND)) ] \
+      && [ "$(res "$d")" = "BOOTWAKE $CAND $DECL" ] && case "$BL" in *"(NWP-20261114-01); $(pl 11 0 3 0 1 0); "*) true ;; *) false ;; esac; } \
+      && ok "($tn) dump [${k%%:*}]: disabled for user 10, left out: no call to $pk, BOOTWAKE $CAND $DECL, $(pl 11 0 3 0 1 0)" \
+      || no "($tn) dump [${k%%:*}]: $(names "$d" $pk) call(s) to $pk, $(sends "$d") send(s), answer [$(res "$d")], line [$BL]"
+  done
+  for k in dis11:P14:0 ena10:P15:1 two:P16:0 longer:P18:0; do
+    tn=${k#*:}; e=${tn#*:}; tn=${tn%%:*}; d=$(privsess "$pd/${k%%:*}"); run "$d"; BL=$(bwline "$d")
+    { has "$d" "unstop $pk user=10" && has "$d" "$(lk $pk)" && has "$d" "$(bt $pk)" \
+      && [ "$(res "$d")" = "BOOTWAKE $((CAND + 1)) $((DECL + 1))" ] \
+      && case "$BL" in *"(NWP-20261114-01); $(pl 11 0 3 1 0 "$e"); "*) true ;; *) false ;; esac; } \
+      && ok "($tn) dump [${k%%:*}]: found, unstop and both broadcasts, BOOTWAKE $((CAND + 1)) $((DECL + 1)), $(pl 11 0 3 1 0 "$e")" \
+      || no "($tn) dump [${k%%:*}]: $(names "$d" $pk) call(s) to $pk, answer [$(res "$d")], line [$BL]"
   done
   d=$(privsess "$pd/boot"); ( : > "$d/dumpfail.$pk" ); run "$d"
   { [ "$(names "$d" $pk)" = 0 ] && [ "$(res "$d")" = "BOOTWAKE $CAND $DECL" ]; } \
@@ -913,12 +979,13 @@ cases() {
     mkdir -p "$d/state"; echo "$3" > "$d/agentrc"; printf '%s\n' fh-k4 > "$d/state/.fido2hmac"
     printf '%s\n' '#!/bin/sh' 'd=$(dirname "$0")' 'printf "%s\n" "$@" > "$d/args"' \
       'printf "se=%s fh=%s\n" "$NOWHERE_SE_SECRET" "$NOWHERE_FIDO2_HMAC" > "$d/env"' \
-      'echo "converge-settle: settled 2 woke=2"' 'exit "$(cat "$d/agentrc")"' > "$d/agent"
+      'echo agent >> "$d/seq"' 'echo "converge-settle: settled 2 woke=2"' 'exit "$(cat "$d/agentrc")"' > "$d/agent"
     chmod 755 "$d/agent"
     {
       printf "ROOT='%s'; uid=10; STATE=\"\$ROOT/state\"; RES=\"\$ROOT/res\"; LOG=\"\$ROOT/log\"; AGENT=\"\$ROOT/agent\"\n" "$d"
       printf '%s\n' "name='cvk4-profile-zz'; pass='pw-k4'; _se_v='se-k4'; _fh_v=''; srcunit=''; op=convsettle"
       [ "$2" = unset ] || printf "NOWHERE_CONVERGE='%s'\n" "$2"
+      printf '%s\n' 'converge_own_prep(){ echo own >> "$ROOT/seq"; }'   # NWP-20270101-03 (K5-K8)
       printf '%s\n' 'pw(){ printf "PW[%s]\n" "$1"; }' 'pwv(){ [ -z "$1" ] || pw "$1"; }' \
         'timeout(){ echo "timeout $1 $2 $3" >> "$ROOT/tcalls"; shift 3; "$@"; }'
       printf '%s\n' 'case "$op" in' "$CS" 'esac' 'echo fell-through >> "$ROOT/tcalls"'
@@ -946,6 +1013,30 @@ cases() {
     { [ "$e" = yes ] && [ "$(grep -c '^\[roamd\] convsettle' "$d/log")" = 1 ] && [ -z "$bad" ]; } \
       && ok "(K4) one log line, the uid and the exit code only: rc=$rc" \
       || no "(K4) log line [$line], names:$bad"
+  done
+  # NWP-20270101-03: the own list is written first when the session has none. seq is the order of the calls.
+  sq() { tr '\n' ' ' < "$1/seq" 2>/dev/null; }
+  for cv in measure 1; do
+    d=$(mktemp -d -p "$W"); ksettle "$d" "$cv" 0
+    { [ "$(sq "$d")" = "own agent " ] && [ "$(res "$d")" = OK ]; } \
+      && ok "(K5) NOWHERE_CONVERGE $cv, no own list: converge_own_prep runs, then the agent" \
+      || no "(K5) NOWHERE_CONVERGE $cv, no own list: calls [$(sq "$d")], answer [$(res "$d")]"
+  done
+  d=$(mktemp -d -p "$W"); mkdir -p "$d/state/restore-receipts"; echo com.own.app > "$d/state/restore-receipts/converge.own"
+  ksettle "$d" 1 0
+  { [ "$(sq "$d")" = "agent " ] && [ "$(res "$d")" = OK ]; } \
+    && ok "(K6) a non-empty own list: the agent runs and converge_own_prep does not" \
+    || no "(K6) a non-empty own list: calls [$(sq "$d")], answer [$(res "$d")]"
+  d=$(mktemp -d -p "$W"); mkdir -p "$d/state/restore-receipts"; : > "$d/state/restore-receipts/converge.own"
+  ksettle "$d" 1 0
+  { [ "$(sq "$d")" = "own agent " ] && [ "$(res "$d")" = OK ]; } \
+    && ok "(K7) an empty own list: converge_own_prep runs, then the agent" \
+    || no "(K7) an empty own list: calls [$(sq "$d")], answer [$(res "$d")]"
+  for cv in unset 0 off; do
+    d=$(mktemp -d -p "$W"); ksettle "$d" "$cv" 0
+    { [ ! -e "$d/seq" ] && [ "$(res "$d")" = "OK OFF" ]; } \
+      && ok "(K8) NOWHERE_CONVERGE $cv: OK OFF, neither converge_own_prep nor the agent runs" \
+      || no "(K8) NOWHERE_CONVERGE $cv: calls [$(sq "$d")], answer [$(res "$d")]"
   done
 }
 
@@ -1105,6 +1196,8 @@ if [ "$MUTATE" = yes ]; then
   mutate_by L2 "L-M1 the count reads pidof without the user scope" \
     '_bplive=$(pkg_live_pids "$_p" "$uid")' '_bplive=$(pidof "$_p" 2>/dev/null)'
   mutate_by L1 "L-M2 the fragment prints the sends" 'after the pass $_bprs of $_bcs had' 'after the pass $_bsent of $_bcs had'
+  mutate_by L10 "L-M5 a ? read counts as running (NWP-20270101-07)" \
+    'if [ "$_bplive" = "?" ]; then _bpb=$((_bpb + 1))' 'if false; then _bpb=$((_bpb + 1))'
   mutate_by L4 "L-M3 the deadline check is removed" \
     'if [ "$_bpu" -gt 0 ] || [ "$_bpnow" -ge "$_bpdl" ]; then _bpu=$((_bpu + 1)); continue; fi' ':'
   mutate_by L1 "L-M4 the read moves before the boot pass" "$LBK" '' "$BO" "$LBK$BO"
@@ -1125,13 +1218,13 @@ if [ "$MUTATE" = yes ]; then
   mutate_by P1 "the package-dump read is dropped" \
     'if _v=$(timeout -k 2 10 dumpsys package "$_p" </dev/null 2>/dev/null); then' 'if false; then'
   mutate_by P9 "the Receiver Resolver Table bound is ignored" \
-    'ind == 0 { inr = (s == "Receiver Resolver Table:"); act = 0; next }' 'ind == 0 { inr = 1; act = 0; next }'
+    'inr = (s == "Receiver Resolver Table:");' 'inr = 1;'
   mutate_by P10 "the action match is a prefix" \
     's == "android.intent.action.LOCKED_BOOT_COMPLETED:" || s == "android.intent.action.BOOT_COMPLETED:" {' \
     'index(s, "android.intent.action.LOCKED_BOOT_COMPLETED") == 1 || index(s, "android.intent.action.BOOT_COMPLETED") == 1 {'
   mutate_by P11 "the next action does not end the boot action's entries" '          act && ind <= ai { act = 0 }
 ' ''
-  mutate_by P4 "the package compare is dropped" 'if (index(f[j], P "/") == 1) hit = 1' 'if (index(f[j], "/") > 0) hit = 1'
+  mutate_by P4 "the package compare is dropped" 'if (index(f[j], P "/") == 1) {' 'if (index(f[j], "/") > 0) {'
   mutate_by P6 "the packages the query listed are dumped too" \
     'case "$_o$_bpc" in *" $_p "*) continue ;; esac' 'case "$_bpc" in *" $_p "*) continue ;; esac'
   mutate_by P12 "the private read's deadline is ignored" '[ "$(date +%s)" -lt "$_bpd" ] || break' ':'
@@ -1139,6 +1232,17 @@ if [ "$MUTATE" = yes ]; then
     ', $_bfq private receiver(s) found by the package dump (NWP-20261220-03)' ''
   mutate_by P8 "the private read's scratch is not removed" '    rm -f "$_bpf.p$_bpk"
 ' ''
+  # NWP-20270103-02: the per-user component state of the private read.
+  UNL='else if (!(k in dis)) un = 1'
+  mutate_by P13 "P13M the disabled check is dropped" "$UNL" 'else un = 1'
+  mutate_by P14 "P14M the user compare is dropped" 'inu = (n == U)' 'inu = 1'
+  mutate_by P15 "P15M on is read as yes" 'if (on) print "on"' 'if (on) print "yes"'
+  mutate_by P16 "P16M off when any matched receiver is disabled" "$UNL" 'else if (k in dis) nd = 1; else un = 1' \
+    'else if (un) print "yes"' 'else if (un && !nd) print "yes"'
+  mutate_by P17 "P17M only the /. form is resolved (a full name is prefixed too)" 'if (substr(k, 1, 1) == ".") k = P k' 'k = P k'
+  mutate_by P18 "P18M the disabled compare is a prefix" "$UNL" \
+    'else { x = 0; for (q in dis) if (index(q, k) == 1) x = 1; if (!x) un = 1 }'
+  mutate_by P13 "P19M the left-out count is dropped from the log line" ', $_bfd left out as disabled for this user' ''
   # NWP-20261230-02: the woke list and the convsettle arm. WB is the arm's woke-list block, read from the script.
   WB=$(awk '/^          # NWP-20261230-02 \(CV1b/{on=1} on{print} on&&/^          esac$/{exit}' "$SUT")"
 "
@@ -1154,6 +1258,19 @@ if [ "$MUTATE" = yes ]; then
   mutate_by K4 "K-M5 the off arm runs the agent" '      *) echo "OK OFF" > "$RES"; chmod 600 "$RES"; exit 0 ;;' \
     '      *) "$AGENT" converge-settle "$(pw "$name")" "$(pw "$pass")" "/data/user/$uid" "/data/user_de/$uid" >> "$LOG" 2>&1; echo "OK OFF" > "$RES"; chmod 600 "$RES"; exit 0 ;;'
   mutate_by K4 "K-M6 the log line names the profile" 'rc=$_cvrc (NWP-20261230-02)' 'rc=$_cvrc session=$name (NWP-20261230-02)'
+  # NWP-20270101-03: the own line of the convsettle arm. OWN ends at the next line's start, so it is the arm's only.
+  OWN='    [ -s "$STATE/restore-receipts/converge.own" ] || converge_own_prep
+'
+  FH='    [ -f "$STATE/.fido2hmac" ] && _fh_v'
+  mutate_by K5 "K-M7 the own line is removed" "$OWN$FH" "$FH"
+  mutate_by K5 "K-M8 the own line moves after the agent call" "$OWN$FH" "$FH" '    _cvrc=$?
+' '    _cvrc=$?
+'"$OWN"
+  mutate_by K6 "K-M9 the non-empty guard is dropped" "$OWN$FH" '    converge_own_prep
+'"$FH"
+  mutate_by K8 "K-M10 the own line moves before the flag case" "$OWN$FH" "$FH" '    # code only, never a package or the profile.
+' '    # code only, never a package or the profile.
+'"$OWN"
   rm -rf "$M"
 fi
 

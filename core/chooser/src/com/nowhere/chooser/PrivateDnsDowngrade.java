@@ -11,9 +11,22 @@ package com.nowhere.chooser;
  * "Continue without encryption" sets private DNS Off (plain DNS, B1); "Stay private" leaves the phone offline there.
  *
  * Rule (ii): the downgrade writes ONE marker that holds no network name, BEFORE the mode, so a restart can never leave
- * the phone unencrypted with nothing to say so. At every start and every network change the gate turns strict mode
- * back on only if the marker is there, then removes it; with no marker nothing is written, so an owner's own
- * private-DNS setting survives.
+ * the phone unencrypted with nothing to say so. At every start, and at every network change except a return to the
+ * held Wi-Fi network below, the gate turns strict mode back on only if the marker is there, then removes it; with no
+ * marker nothing is written, so an owner's own private-DNS setting survives.
+ *
+ * NWP-20261231-04 (docs/product-decisions.md 2026-12-15, "within a session, an encrypted-DNS "off" holds on the same
+ * Wi-Fi network", which narrows rule (ii) above, Q028 and h50 #4): the hold belongs to the SESSION, not to the gate. A
+ * Continue made while a roamed session exists (in its notification dialog, or on the gate sheet while that session is
+ * cold-locked) holds for that session's user and that Wi-Fi network's name. While that user is the session and the
+ * default network is a Wi-Fi network of the same name, a new Network object keeps Off ({@link Gate#keepOff}): the
+ * phone's own Wi-Fi drops at a cold lock and its resume no longer bring strict mode back. Another Wi-Fi network or
+ * mobile data restores strict mode and asks there, but does not end the hold: back on the held name it is Off again.
+ * A Continue with no session (before any sign-in, after the session's user is removed) holds nothing and is re-asked
+ * per Network object, as before. An unreadable name never holds. The hold is forgotten at that user's removal, when
+ * another roamed user comes in front, and at any restart of user 0's process (start's restore puts strict mode back,
+ * the safe direction). The name is RAM only: never logged, never written, never in the marker. "Stay private" is
+ * unchanged (per Network object, RAM).
  *
  * Pure java.* and PopupSheet so a plain javac suite runs it (core/chooser/test-private-dns-downgrade-java.sh). The settings and the
  * marker come through {@link Io}; PrivateDnsWatch supplies the real one.
@@ -37,6 +50,11 @@ final class PrivateDnsDowngrade {
         String specifier();
         /** Write private_dns_specifier; true when the write landed. */
         boolean setSpecifier(String host);
+        /**
+         * NWP-20261231-04: the raw Wi-Fi name (SSID) of this network; null when it is not Wi-Fi or cannot be read. A
+         * binder call: the Gate reads it only while a hold exists. Never logged.
+         */
+        String wifiName(Object network);
     }
 
     /** Where the prompt shows; PrivateDnsWatch puts it on the resumed gate or in the roamed user in front. */
@@ -46,8 +64,11 @@ final class PrivateDnsDowngrade {
          * uid > 0. Its buttons and its dismissal come back with this token. False when it did not show.
          */
         boolean show(long token, int surface);
-        /** Close the showing prompt, on whichever surface it went to. */
-        void dismiss();
+        /**
+         * Close the showing prompt, on whichever surface it went to. The reason is one of the CLOSE_* words; the UI logs
+         * it (NWP-20261231-03).
+         */
+        void dismiss(String reason);
     }
 
     // The prompt's surface: nobody can see it, the resumed gate, or (a value > 0) the uid of the roamed user in front.
@@ -55,6 +76,14 @@ final class PrivateDnsDowngrade {
 
     // The choice a session's dialog sends to user 0 (PrivateDnsChoiceReceiver); protocol words, never shown.
     static final String CHOICE_CONTINUE = "continue", CHOICE_STAY = "stay";
+
+    // NWP-20261231-03: why an open prompt closed, one fixed word per cause, for the chooser's log only; protocol words,
+    // never shown. A new default network; the loss of this one; the signal cleared or the mode left strict (and any other
+    // reason the prompt no longer holds); the surface went to NONE; the surface moved (gate and session, session A and
+    // session B); PromptUi replaced it with the next one; a choice came back from the session's dialog.
+    static final String CLOSE_NEW_NETWORK = "new-network", CLOSE_LOST = "lost", CLOSE_NOT_BLOCKED = "not-blocked",
+            CLOSE_NO_SURFACE = "no-surface", CLOSE_SURFACE = "surface-change", CLOSE_REPLACED = "replaced",
+            CLOSE_CHOICE = "choice";
 
     static final String MODE_STRICT = "hostname";
     static final String MODE_OFF = "off";
@@ -83,6 +112,15 @@ final class PrivateDnsDowngrade {
                         new PopupSheet.Button(CONTINUE, PopupSheet.Style.RED_OUTLINED)));
     }
 
+    /**
+     * NWP-20261231-03: the count of the prompt's notifications that user's NotificationManager still holds, as one fixed
+     * word for the log: "unreadable" when the read failed (a negative count), "absent" for none, "present" otherwise.
+     */
+    static String presence(int matches) {
+        if (matches < 0) return "unreadable";
+        return matches == 0 ? "absent" : "present";
+    }
+
     /** Strict mode is on and the network says private DNS is broken. */
     static boolean blocked(String mode, boolean privateDnsBroken) {
         return MODE_STRICT.equals(mode) && privateDnsBroken;
@@ -104,6 +142,18 @@ final class PrivateDnsDowngrade {
     static int surface(boolean gateResumed, int currentUser) {
         if (gateResumed) return SURFACE_GATE;
         return currentUser > 0 ? currentUser : SURFACE_NONE;
+    }
+
+    /**
+     * NWP-20261231-04: a Wi-Fi name as the hold compares it: one pair of surrounding quotes stripped (WifiConfiguration
+     * quotes a UTF-8 SSID). Null for null, empty, or Android's unknown name: an unreadable name never holds.
+     */
+    static String wifiKey(String raw) {
+        if (raw == null) return null;
+        String k = raw;
+        if (k.length() >= 2 && k.startsWith("\"") && k.endsWith("\"")) k = k.substring(1, k.length() - 1);
+        if (k.isEmpty() || "<unknown ssid>".equals(k)) return null;
+        return k;
     }
 
     /**
@@ -143,6 +193,9 @@ final class PrivateDnsDowngrade {
      * dialog that outlived a restart of this process carries no token the new Gate accepts. A button of a closed dialog
      * does nothing, and Continue writes only while the dialog's network is still the default network and still blocked.
      * PrivateDnsWatch feeds it the callbacks; the javac suite feeds it sequences. Main thread only, like the callbacks.
+     *
+     * NWP-20261231-04: it also holds the session's "off" on one Wi-Fi name (the class comment): session is the roamed
+     * user last in front (the gate in front, a cold lock, does not end it), and heldUid/heldName the hold. RAM only.
      */
     static final class Gate {
         private final Io io;
@@ -154,6 +207,9 @@ final class PrivateDnsDowngrade {
         private Object askedOn;             // the network of the showing prompt
         private long asked;                 // the showing prompt's token; 0 = none
         private long lastToken;             // random at construction: no token of an earlier Gate is reused
+        private int session = -1;           // the roamed user last in front, or -1 (none, or removed)
+        private int heldUid = -1;           // the session a Continue was made in, or -1
+        private String heldName;            // that Wi-Fi network's name (wifiKey); RAM only, never logged or written
 
         Gate(Io io, Ui ui) {
             this.io = io;
@@ -169,7 +225,7 @@ final class PrivateDnsDowngrade {
             if (n.equals(current)) return false;
             current = n;
             broken = false;
-            close(); // the old network's dialog is no consent for this one
+            close(CLOSE_NEW_NETWORK); // the old network's dialog is no consent for this one
             return true;
         }
 
@@ -177,7 +233,7 @@ final class PrivateDnsDowngrade {
             if (!n.equals(current)) return;
             current = null;
             broken = false;
-            close();
+            close(CLOSE_LOST);
         }
 
         void onBroken(Object n, boolean b) {
@@ -188,9 +244,14 @@ final class PrivateDnsDowngrade {
 
         /** The surface changed or was read again: a new surface closes the open prompt, then it is evaluated. */
         void onSurface(int s) {
+            if (s > 0 && s != session) {
+                session = s;
+                if (heldUid != s) clearHold(); // another roamed user in front: the hold is not theirs
+            }
             if (s != surface) {
                 surface = s;
-                close(); // the old surface's prompt is closed; a new token goes to the new one
+                // the old surface's prompt is closed; a new token goes to the new one
+                close(s == SURFACE_NONE ? CLOSE_NO_SURFACE : CLOSE_SURFACE);
             }
             evaluate();
         }
@@ -203,7 +264,42 @@ final class PrivateDnsDowngrade {
             askedOn = null;
             if (current == null || !current.equals(on)) return false; // the default network changed under it
             if (!blocked(io.mode(), broken)) return false;            // no longer blocked
-            return downgrade(io);
+            boolean done = downgrade(io);
+            // Within a session, the Continue holds on this Wi-Fi network's name; with no session it holds nothing.
+            String key = done && session > 0 ? wifiKey(io.wifiName(on)) : null;
+            if (key != null) {
+                heldUid = session;
+                heldName = key;
+            } else {
+                clearHold();
+            }
+            return done;
+        }
+
+        /** ACTION_USER_REMOVED: a removed user is no session, and its hold goes with it. */
+        void onUserRemoved(int uid) {
+            if (uid <= 0) return;
+            if (session == uid) session = -1;
+            if (heldUid == uid) clearHold();
+        }
+
+        /**
+         * A new default network came up (after {@link #onAvailable} said so): true when it is the held Wi-Fi network of
+         * the session in front or cold-locked, so the caller keeps Off and does not restore. Off is then in place: the
+         * marker and Off are there already (nothing written), or {@link #downgrade} puts them back, marker first (an
+         * onLost restored strict mode in the gap). Nothing is written when the mode is no longer strict: an owner's own
+         * setting. The name is read only while a hold exists: a binder call on the main thread.
+         */
+        boolean keepOff(Object n) {
+            if (heldName == null || heldUid != session) return false;
+            if (!heldName.equals(wifiKey(io.wifiName(n)))) return false;
+            if (io.marked() && MODE_OFF.equals(io.mode())) return true;
+            return downgrade(io); // keepOff: the marker first, then Off
+        }
+
+        private void clearHold() {
+            heldUid = -1;
+            heldName = null;
         }
 
         /** "Stay private" on the dialog with this token: not asked again on that network. */
@@ -222,8 +318,9 @@ final class PrivateDnsDowngrade {
         }
 
         private void evaluate() {
-            if (!prompt(blocked(io.mode(), broken), surface, current, declinedOn)) {
-                close();
+            boolean b = blocked(io.mode(), broken);
+            if (!prompt(b, surface, current, declinedOn)) {
+                close(b && surface == SURFACE_NONE ? CLOSE_NO_SURFACE : CLOSE_NOT_BLOCKED);
                 return;
             }
             if (asked != 0) return;
@@ -237,11 +334,12 @@ final class PrivateDnsDowngrade {
             }
         }
 
-        private void close() {
+        /** Close the open prompt for this CLOSE_* reason; nothing (no dismiss, no log line) when none is open. */
+        private void close(String reason) {
             if (asked == 0) return;
             asked = 0;
             askedOn = null;
-            ui.dismiss();
+            ui.dismiss(reason);
         }
     }
 }

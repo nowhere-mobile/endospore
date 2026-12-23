@@ -25,9 +25,11 @@ import java.util.concurrent.ConcurrentHashMap;
  * call or MMS whose first attempt timed out while it still landed was sealed again under a new name.
  *
  * RETRIED TO A DEADLINE, NOT A COUNT. A refused connect returns at once (DaemonSocket), so a few attempts covered a
- * few seconds; the daemon can be starting, or restarting after a crash, for longer (SEAL_DEADLINE_MS says how
+ * few seconds; the daemon can be starting, or restarting after a crash, for longer (sealDeadlineMs says how
  * much). A reply that is not ERR ends the retries; after the deadline the arrival counts as not kept, and the gate
- * shows the loss notice unless the line is known to be Private (docs/product-decisions.md 2026-09-30, answer 2).
+ * shows the loss notice unless the line is known to be Private (docs/product-decisions.md 2026-09-30, answer 2). A
+ * text's attempts and any loss notice wait for its 10-minute cap (untilCap), UNRESOLVED and FULL included. A text is
+ * then still tried once a minute, and a later kept answer withdraws its notice (SmsDeliverReceiver.sealLate).
  *
  * WHICH SIM. An arrival whose SIM the platform does not name is NOT given the default SIM any more (a guess could
  * seal one line's arrival to another line's owners). The framework names, on a text's and a WAP push's intent alike,
@@ -38,13 +40,27 @@ import java.util.concurrent.ConcurrentHashMap;
 final class TelArrival {
     private TelArrival() {}
 
-    /** How long, from when its seal starts -- a text: its arrival; a call: its end, when it is recorded; an MMS: its
-     *  download callback -- the chooser keeps retrying a seal the daemon has not answered. At boot the daemon starts
-     *  within about a second of user 0's unlock (lynx, 2026-09-29: its first log line 0.3 s before the unlock
-     *  broadcast). A crashed daemon is restarted by init after its restart period, and then listens once its start-up
-     *  is done; how long that takes on lynx is not measured yet, and closing docs/backlog.md, "An SMS whose seal times
-     *  out is never retried, ...", needs it measured and this deadline checked against it. */
+    /** How long, from when its seal starts -- a call: its end, when it is recorded; an MMS: its download callback --
+     *  the chooser keeps retrying a seal the daemon has not answered. A text's is SMS_NOTICE_CAP_MS (sealDeadlineMs).
+     *  At boot the daemon starts within about a second of user 0's unlock (lynx, 2026-09-29: its first log line 0.3 s
+     *  before the unlock broadcast). A crashed daemon is restarted by init after its restart period, and then listens
+     *  once its start-up is done; how long that takes on lynx is not measured yet, and closing docs/backlog.md, "An SMS
+     *  whose seal times out is never retried, ...", needs it measured and this deadline checked against it. */
     static final long SEAL_DEADLINE_MS = 60_000L;
+
+    /** A text's seal deadline (NWP-20270102-09, the 2026-12-17 ruling on docs/backlog.md, "An SMS whose seal times out
+     *  is never retried, ..."): a text the daemon has not answered is retried for 10 minutes from when its seal starts,
+     *  and its loss notice posts only if it is still unconfirmed then. Q029's partial hold for a text ends here too. */
+    static final long SMS_NOTICE_CAP_MS = 10 * 60_000L;
+
+    /** After the cap, a text still unanswered is tried once a minute until the daemon answers it
+     *  (SmsDeliverReceiver.sealLate). */
+    static final long SMS_LATE_RETRY_MS = 60_000L;
+
+    /** The longest single Thread.sleep of a wait to an elapsed-time deadline (sleepUntil). Thread.sleep counts only
+     *  awake time and stamp() counts suspension too, so a wait in short steps notices a deadline passed in suspension
+     *  within one step of the wake, as untilAnswered's back-off of 8 s at most does. */
+    static final long WAIT_STEP_MS = 5_000L;
 
     /** GET-BINDINGS answered "ERR damaged": bindings.conf cannot be read at all (the daemon's bindings_check.go). A
      *  sentinel, compared by identity, so the owner-mode screen says so instead of "the phone is busy". */
@@ -199,6 +215,20 @@ final class TelArrival {
         return r;
     }
 
+    /** The seal deadline of an arrival of this kind: SMS_NOTICE_CAP_MS for a text, SEAL_DEADLINE_MS for a call or an MMS. */
+    static long sealDeadlineMs(String kind) {
+        return "sms".equals(kind) ? SMS_NOTICE_CAP_MS : SEAL_DEADLINE_MS;
+    }
+
+    /** Whether a reply settles the arrival as answered on time: an OK kept for every owner (not PARTIAL), OWNER, NONE or
+     *  REMOVED. Null, ERR, UNRESOLVED, FULL and an OK PARTIAL do not: each of them leaves the loss notice (settle).
+     *  NONE is the daemon's final answer, not a proof the arrival was stored. */
+    static boolean confirmsArrival(Reply r) {
+        if (r == null) return false;
+        if ("OK".equals(r.kind)) return !r.partial;
+        return "OWNER".equals(r.kind) || "NONE".equals(r.kind) || "REMOVED".equals(r.kind);
+    }
+
     /** Sends req until the daemon answers something other than ERR, or until deadline (elapsedRealtime) passes.
      *  Returns the last reply parsed, or null when the daemon never answered at all. */
     static Reply untilAnswered(String req, int timeoutMs, long deadline, String iccid) {
@@ -214,6 +244,33 @@ final class TelArrival {
             if (stamp() + wait > deadline) return last;
             try { Thread.sleep(wait); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); return last; }
         }
+    }
+
+    /** Waits until stamp() reaches deadline (elapsedRealtime, which counts suspension), in steps of WAIT_STEP_MS at
+     *  most (NWP-20270102-09, the review finding RF-002). One long Thread.sleep counts only awake time: a phone
+     *  suspended for 8 minutes of a 10-minute hold ended it at 18 minutes, while an ERR (untilAnswered) still ended at
+     *  10, so a partial or a FULL failure was told from a total one by its timing (Q029). A deadline of 0 or one
+     *  already passed returns at once. Returns false when interrupted (the flag kept). */
+    static boolean sleepUntil(long deadline) {
+        for (long left; (left = deadline - stamp()) > 0; ) {
+            try { Thread.sleep(Math.min(left, WAIT_STEP_MS)); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); return false; }
+        }
+        return true;
+    }
+
+    /** A text's attempts to its cap (NWP-20270102-09, the 2026-12-17 ruling): untilAnswered to cap; then a reply that
+     *  leaves the loss notice is held until the cap, so the notice of a text posts no earlier than its cap, whether its
+     *  seal failed at once or never got an answer. UNRESOLVED and FULL stay final: they are held, not sent again. No
+     *  answer, or ERR, gets one last attempt AT the cap, because untilAnswered stops when its next wait would pass the
+     *  cap (up to 8 s before it), and a daemon that came back in that last interval must still be heard. That attempt's
+     *  answer is returned, or the earlier reply when it gets none. A call and an MMS do not come here. */
+    static Reply untilCap(String req, int timeoutMs, long cap, String iccid) {
+        final Reply r = untilAnswered(req, timeoutMs, cap, iccid);
+        if (r != null && !"ERR".equals(r.kind) && !"UNRESOLVED".equals(r.kind) && !"FULL".equals(r.kind)) return r;
+        if (!sleepUntil(cap)) return r;
+        if (r != null && !"ERR".equals(r.kind)) return r; // UNRESOLVED or FULL: final, held to the cap
+        final Reply at = untilAnswered(req, timeoutMs, stamp(), iccid); // one attempt: the deadline is now
+        return at != null ? at : r;
     }
 
     // The dial each line last answered with in this process, by ICCID: a line last seen as Private stays quiet on a

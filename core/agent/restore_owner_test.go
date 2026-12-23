@@ -105,6 +105,8 @@ func TestRestoreOwner_OffUnlessAsked(t *testing.T) {
 // owned as it is made (its file by descriptor), and nothing in a package dir the restore creates is touched.
 func TestRestoreOwner_UntarOwnsAsItCreates(t *testing.T) {
 	root, me := roTree(t)
+	// NWP-20270104-05: the seal leaves cache files out; keep-list com.a so the tar still holds one, as an old head does.
+	keepAppCache(t, "com.a")
 	src := t.TempDir()
 	for rel, body := range map[string]string{
 		"com.a/databases/x.db": "x", "com.a/cache/img/z": "z", "com.made/files/f": "f", "top.txt": "t",

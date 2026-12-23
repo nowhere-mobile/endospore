@@ -71,7 +71,7 @@ mut "B6 RESTART-UNSAVED's BUSY seal line removed" TestBusyReplyEverySiteLogs end
 # verb. The source scan alone must convict it: a log under a condition the reply does not share does not count.
 # NWP-20261230-25: the anchor spans BACKUP's queued/refused pair, which replaces the old single refusal line.
 mut "B7 the TryLock block as it stood before this slice" TestBusyReplyEverySiteLogs main.go \
-  '(\t+)if name == "BACKUP" \{\n\t+if queued, word := backupQueueAtSessionLock\(dest, time\.Now\(\)\); queued \{\n.*?\} else \{\n(\t+fmt\.Fprint\(os\.Stderr, "\[logind\] manual backup refused BUSY: session-lock\\n"\)\n)\t+fmt\.Fprint\(conn, "BUSY\\n"\)\n\t+\}\n\t+\} else \{\n(?:\t+//[^\n]*\n)*\t+answerBusy\(conn, name, busySessionLock\)\n\t+\}\n(\t+)return' \
+  '(\t+)if name == "BACKUP" \{\n\t+if queued, word, after, base := backupQueueAtSessionLock\(dest, time\.Now\(\)\); queued \{\n.*?\} else \{\n(\t+fmt\.Fprint\(os\.Stderr, "\[logind\] manual backup refused BUSY: session-lock\\n"\)\n)\t+fmt\.Fprint\(conn, "BUSY\\n"\)\n\t+\}\n\t+\} else \{\n(?:\t+//[^\n]*\n)*\t+answerBusy\(conn, name, busySessionLock\)\n\t+\}\n(\t+)return' \
   '\1if name == "BACKUP" {\n\2\1}\n\3fmt.Fprint(conn, "BUSY\\n")\n\3return'
 # B8-B12 (NWP-20261228-10): the string-returned BUSY answers.
 mut "B8 GET-EXPORT-MANIFEST writes why bare again" TestBusyReplyDecidersClassified export_seal_first.go \

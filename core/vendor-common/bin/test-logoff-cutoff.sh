@@ -119,6 +119,8 @@ esac" 2>/dev/null && bash -n <<<"$C" 2>/dev/null || { no "THE BLOCKS DO NOT PARS
             [ -e "$d/amdone" ] && echo "Broadcast completed: result=0" ;;   # C37: what am prints on a device
         esac
       }
+      # NWP-20261231-05: the CHECKIN kick's helpers; capture off, so the send keeps /dev/null as before.
+      checkin_can_capture(){ return 1; }; checkin_kick_note(){ echo "bc=nocap res=- live=no"; }; checkin_rcv_count(){ echo '?'; }
       settings(){ wu "$3" settings; echo "settings $5" >> "$d/calls"; cat "$d/set.$5" 2>/dev/null   # get --user <uid> secure <key>
         [ -s "$d/slowset" ] && sleep "$(cat "$d/slowset")"; return 0; }   # C24a: a slow settings provider
       # C32: a short union -- the record's sort drops its first line.
@@ -169,6 +171,10 @@ am(){
       [ -e "$d/amdone" ] && echo "Broadcast completed: result=0" ;;
   esac
 }
+# NWP-20261231-05: the CHECKIN kick's helpers; capture off, so the send keeps /dev/null as before.
+checkin_can_capture(){ return 1; }
+checkin_kick_note(){ echo "bc=nocap res=- live=no"; }
+checkin_rcv_count(){ echo '?'; }
 settings(){ wu "$3" settings; echo "settings $5" >> "$d/calls"; cat "$d/set.$5" 2>/dev/null; return 0; }
 # C36: a full filesystem under the leftover. While the wake writes .left, the echo of the package named in echofail
 # writes only the first 8 bytes of its name, with no newline, and fails.

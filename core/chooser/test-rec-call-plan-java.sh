@@ -1877,10 +1877,10 @@ KIDS=$(body "$MAPPLY" "    private static boolean children(Context ctx, ContentR
 k_addr=$(bline "$KIDS" '            if (cr.insert(addrUri, v) == null) return false;')
 k_cs=$(bline "$KIDS" '            v.put("charset", 106);')
 k_bytes=$(bline "$KIDS" '            byte[] bytes = t == null ? new byte[0] : t.getBytes(java.nio.charset.StandardCharsets.UTF_8);')
-k_part=$(bline "$KIDS" '            if (!TelIngest.insertMmsPart(ctx, id, k, "text/plain", "", bytes)) return false;')
+k_part=$(bline "$KIDS" '            if (!TelIngest.insertMmsPart(ctx, id, k, "text/plain", "", bytes, TelSub.NO_SUB)) return false;')
 k_null=$(bline "$KIDS" '            if (t == null && !nullText(cr, id, k)) return false;')
 k_ok=$(bline "$KIDS" '        return true;')
-inorder "M10 a failed addr or part write answers false, so the pdu row is deleted; each text is one text/plain part with an empty name and non-null bytes" \
+inorder "M10 a failed addr or part write answers false, so the pdu row is deleted; each text is one text/plain part with an empty name, non-null bytes and no sub (TelSub.NO_SUB)" \
         "$k_cs" "$k_addr" "$k_bytes" "$k_part" "$k_null" "$k_ok"
 n_parts=$(grep -c 'insertMmsPart(' "$MAPPLY")
 if [ "$n_parts" = 1 ]; then ok "M10 RecMmsApply writes its parts through one insertMmsPart call"; else no "M10 RecMmsApply calls insertMmsPart on $n_parts lines, not 1"; fi
@@ -1911,8 +1911,8 @@ MLOGS=$(grep -F 'android.util.Log' "$MAPPLY")
 if [ "$MLOGS" = '        android.util.Log.i("NowhereChooser", "rec mms plan: inserted " + ins + ", deleted " + del + ", flagged " + flg' ]; then
   ok "M10 RecMmsApply logs one line, its four counts only"
 else no "M10 RecMmsApply logs something other than its one counts line"; fi
-n_tsig=$(grep -cxF '    static boolean insertMmsPart(Context ctx, long mid, int seq, String ct, String name, byte[] data) {' "$TELI")
-if [ "$n_tsig" = 1 ]; then ok "M10 TelIngest.insertMmsPart is package-private, with its signature unchanged"
+n_tsig=$(grep -cxF '    static boolean insertMmsPart(Context ctx, long mid, int seq, String ct, String name, byte[] data, int sub) {' "$TELI")
+if [ "$n_tsig" = 1 ]; then ok "M10 TelIngest.insertMmsPart is package-private, with the seven-parameter signature RecMmsApply calls"
 else no "M10 TelIngest.insertMmsPart is not the package-private method RecMmsApply calls"; fi
 
 # --- M11: CredentialService runs the MMS apply right after the SMS apply -----------------------------------------
@@ -2029,7 +2029,7 @@ if [ "$MUTATE" = yes ]; then
          's/\n                Boolean present = present\(cr, uri, o\);\n                if \(present == null\) \{ failed\+\+; continue; \}\n                if \(present\) continue;//' \
          'M10 the insert loop skips a media MMS, looks up before it inserts'
   mutate "M16 the pdu row kept after a failed part" RecMmsApply.java \
-         's/if \(!TelIngest\.insertMmsPart\(ctx, id, k, "text\/plain", "", bytes\)\) return false;/TelIngest.insertMmsPart(ctx, id, k, "text\/plain", "", bytes);/' \
+         's/if \(!TelIngest\.insertMmsPart\(ctx, id, k, "text\/plain", "", bytes, TelSub\.NO_SUB\)\) return false;/TelIngest.insertMmsPart(ctx, id, k, "text\/plain", "", bytes, TelSub.NO_SUB);/' \
          'M10 a failed addr or part write answers false'
   mutate "M17 the MMS plan applied in the live branch" CredentialService.java \
          's/if \(!live\) RecMmsApply\.run\(this\);/if (live) RecMmsApply.run(this);/' 'M11 CredentialService runs RecMmsApply.run only when not live'

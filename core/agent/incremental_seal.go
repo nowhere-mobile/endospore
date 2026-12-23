@@ -484,6 +484,14 @@ func attrPkgForRel(rel string) string {
 type pkgAcct struct {
 	single map[int]string // chunk index -> the one package that owns it
 	groups []groupSpan    // [start,end) spans emitted by one flushGroup, with per-package weights
+	// NWP-20270103-05 (save_kinds.go): the save kind of a large file's chunk, package or not, and this walk's changed
+	// regular files by save kind. A measurement only: nothing the seal decides reads either.
+	singleKind map[int]string
+	kindPkg    map[int]string // the package of a singleKind chunk, deferred files included (single leaves those out)
+	files      map[string]int
+	// NWP-20270104-13 (save_kinds.go): the "other" word of a large file's chunk, and changed "other" files by word.
+	singleOther map[int]string
+	otherFiles  map[string]int
 	// sum collects the per-unit content digest (NWP-20261209-02, pkg_sum.go). nil = off: the writers then hash nothing
 	// and both caches behave exactly as before. pushProfile sets it only when pkgSumScope says so.
 	sum *pkgSumBuilder
@@ -494,9 +502,13 @@ type groupSpan struct {
 	weights    map[string]int64 // package -> plaintext bytes it contributed to this group
 	unit       string           // NWP-20261127-01: the groupUnit that bounded the group ("" for loose root entries only)
 	mixed      bool             // NWP-20261127-01: the group held entries of more than one unit (a loose root entry counts)
+	// NWP-20270103-05 (save_kinds.go): plaintext bytes by save kind, package or not, and by package and save kind.
+	kinds    map[string]int64
+	pkgKinds map[string]map[string]int64
+	others   map[string]int64 // NWP-20270104-13: the "other" kind's bytes by saveOtherWords
 }
 
-func newPkgAcct() *pkgAcct { return &pkgAcct{single: map[int]string{}} }
+func newPkgAcct() *pkgAcct { return &pkgAcct{single: map[int]string{}, singleKind: map[int]string{}} }
 
 // own records that chunk i is wholly pkg's. Nil-safe and ""-safe so callers need no guards.
 func (a *pkgAcct) own(i int, pkg string) {
@@ -1271,9 +1283,11 @@ func walkChunksExcl(src string, sc *fileScanCache, threshold int64, forceFull bo
 				regBytes += e.info.Size()
 				regFiles++
 				if acct != nil {
-					if p := attrPkgForRel(e.rel); p != "" {
+					p := attrPkgForRel(e.rel)
+					if p != "" {
 						gs.weights[p] += e.info.Size()
 					}
+					gs.weighKind(p, e.rel, e.info.Size()) // NWP-20270103-05
 				}
 			}
 		}
@@ -1376,6 +1390,8 @@ func walkChunksExcl(src string, sc *fileScanCache, threshold int64, forceFull bo
 		if info.Mode().IsRegular() && (info.Size() >= threshold || fd) {
 			st.large++
 			sc.noteWriterFile(rel, info) // NWP-20261201-12
+			// NWP-20270103-05: the changed file by save kind, on noteWriterFile's baseline.
+			acct.noteSaveKindFile(sc, rel, info)
 			seen[rel] = true
 			mt, sz, md := info.ModTime().UnixNano(), info.Size(), uint32(info.Mode())
 			// #129: decide this file's offline-media tier. classifyTier layers #108 pin > per-profile override >
@@ -1465,9 +1481,12 @@ func walkChunksExcl(src string, sc *fileScanCache, threshold int64, forceFull bo
 					return
 				}
 				{
+					dkind, dpkg := saveKindOf(rel), attrPkgForRel(rel) // NWP-20270103-05
 					cdcSplit(f, func(c []byte) {
 						nb += int64(len(c))
 						i := emitSeal(c)
+						acct.ownKind(i, dkind, dpkg) // NWP-20270103-05: not own(): Pkg leaves a deferred file out
+						acct.ownOther(i, rel)        // NWP-20270104-13
 						if start < 0 {
 							start = i
 						}
@@ -1541,6 +1560,7 @@ func walkChunksExcl(src string, sc *fileScanCache, threshold int64, forceFull bo
 			// moves. And the manifest is order-filtered (main.go builds `chunks` as emit order minus
 			// deferredIdx), so a deferred file's chunks landing before the group's changes no essential index.
 			apkg := attrPkgForRel(rel)
+			akind := saveKindOf(rel) // NWP-20270103-05: the save kind of every chunk of this file
 			// NWP-20260906-16: this arm records its range TOO. It used to record none, and the consequence was
 			// invisible because nothing read `ranges` except the scan cache -- but the #91 slice-5c essential
 			// index is built from it, and in STEADY STATE almost every file takes this branch. The index would
@@ -1560,6 +1580,8 @@ func walkChunksExcl(src string, sc *fileScanCache, threshold int64, forceFull bo
 				for _, h := range cached {
 					i := emitCached(h)
 					acct.own(i, apkg)
+					acct.ownKind(i, akind, apkg)
+					acct.ownOther(i, rel) // NWP-20270104-13
 					if start < 0 {
 						start = i
 					}
@@ -1596,6 +1618,8 @@ func walkChunksExcl(src string, sc *fileScanCache, threshold int64, forceFull bo
 					cdcSplit(pr, func(c []byte) {
 						i := emitSeal(c)
 						acct.own(i, apkg)
+						acct.ownKind(i, akind, apkg)
+						acct.ownOther(i, rel) // NWP-20270104-13
 						if start < 0 {
 							start = i
 						}
@@ -1691,6 +1715,8 @@ func walkChunksExcl(src string, sc *fileScanCache, threshold int64, forceFull bo
 				groupMixed = true // a loose root entry joins u's group
 			}
 			sc.noteWriterFile(rel, info) // NWP-20261201-12: this arm also takes directories and symlinks; it counts regular files only
+			// NWP-20270103-05: regular files only, by save kind, on noteWriterFile's baseline.
+			acct.noteSaveKindFile(sc, rel, info)
 			group = append(group, walkEnt{p, rel, info})
 		}
 	}
@@ -1746,6 +1772,14 @@ func walkChunksExcl(src string, sc *fileScanCache, threshold int64, forceFull bo
 			if isPlayDownloadPath(rel) {
 				// NWP-20261102-01 (Q076): Play's download cache is never sealed. Priced for the shrink guard so
 				// the first seal's drop of what an old head held essential is explained, not refused.
+				dropped += subtreeBytes(p)
+				return filepath.SkipDir
+			}
+			if cacheDir, _ := isAppCacheRel(rel); cacheDir {
+				// NWP-20270104-05: an app's cache/ or code_cache/ keeps only its directory entry. The entry stays so
+				// a restore re-creates the folder empty, with its mode, as the app expects; the files below it are
+				// never sealed. Priced for the shrink guard, so a head that held them may drop them unrefused.
+				visit(p, rel, info)
 				dropped += subtreeBytes(p)
 				return filepath.SkipDir
 			}

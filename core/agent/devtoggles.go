@@ -72,5 +72,8 @@ func releaseDevTogglesAtLock(dest, uid string) {
 	if out := coldLockWorker(dest, "dtrelease", "coldlock", "", uid, "", true); !strings.HasPrefix(out, "OK") {
 		fmt.Fprintf(os.Stderr, "[logind] cold-lock devtoggles release for user %s answered %s -- completing the lock; "+
 			"the reap and the boot sweep put the gate's values back (NWP-20261027-08)\n", uid, logVal(locReplyToken(out)))
+		if out == workerBusy {
+			coldLockLateStep(dest, uid, "dtrelease") // Q183: re-run once the abandoned op ends (NWP-20270101-02)
+		}
 	}
 }

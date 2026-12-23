@@ -108,6 +108,8 @@ suite() {
       printf '%s\n' "ACCT_AUTH_PKG=com.google.android.gms; PLAY_STORE_PKG=com.android.vending"
       printf '%s\n' 'home_pin() { :; }; nav_apply() { :; }; aod_apply() { :; }; a11y_apply() { :; }; compstate_apply() { :; }; autofill_apply() { :; }; shortcut_apply() { :; }'
       printf '%s\n' 'grant_perms_for() { :; }; acct_reload() { :; }; sync_apply() { :; }; keystore_unit() { :; }; am() { :; }'
+      # NWP-20261231-05: the CHECKIN kick's helpers; capture off, so the send keeps /dev/null as before.
+      printf '%s\n' 'checkin_can_capture(){ return 1; }; checkin_kick_note(){ echo "bc=nocap res=- live=no"; }; checkin_rcv_count(){ echo '\''?'\''; }'
       printf '%s\n' 'chmod() { echo "$*" >> "$CMLOG"; }; chown() { echo "$*" >> "$COLOG"; }; restorecon() { echo "$*" >> "$RCLOG"; }'
       printf '%s\n' 'mv() { echo "$*" >> "$MVLOG"; command mv "$@"; }; basename() { echo "$*" >> "$BNLOG"; command basename "$@"; }'
       printf '%s\n' 'date() { echo x >> "$DTLOG"; echo DATE; }'

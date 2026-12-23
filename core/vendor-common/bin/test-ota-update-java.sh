@@ -145,12 +145,19 @@ IFS= read -r -d '' P_APPLY <<'EOF'
                         break;
                     }
                     try { Thread.sleep(OtaUpdate.retryDelayMs(attempt)); }
-                    catch (InterruptedException ie) { runOnUiThread(() -> afterLogoffPreparing(false)); return; }
+                    catch (InterruptedException ie) {
+                        runOnUiThread(() -> afterLogoffPreparing(false));
+                        runOnUiThread(this::checkForOta);
+                        return;
+                    }
                 }
 EOF
 IFS= read -r -d '' P_PREPEXIT <<'EOF'
                 }
                 runOnUiThread(() -> afterLogoffPreparing(false)); // every exit: Settings or the outcome takes over
+                // NWP-20270101-08: the request has ended, so OTA-STATUS no longer says PREPARING: re-check, and a
+                // DROPPED, REFUSED or TIMEOUT brings the banner and the gear back while the update is still offered.
+                runOnUiThread(this::checkForOta);
                 android.util.Log.i("NowhereChooser", "sign out & install: " + outcome);
 EOF
 IFS= read -r -d '' P_PREPHELPER <<'EOF'
@@ -294,6 +301,57 @@ prep_checks() {
   return "$bad"
 }
 
+# stripped <file>: the source without its comments (a `//` comment after whitespace, and a doc comment that opens a
+# line), so a pin below cannot be met by a comment that quotes the code.
+stripped() {
+  perl -0pe 's{^[ \t]*/\*\*.*?\*/[ \t]*\n}{}gms; s{(^|[ \t])//[^\n]*}{$1}gm; s{[ \t]+\n}{\n}g' "$1"
+}
+
+# has <text> <label> <perl regex>: the regex must match the text. 0 ok, 1 not.
+has() {
+  local t="$1"
+  printf '%s' "$t" | RX="$3" perl -0ne 'exit(/$ENV{RX}/ ? 0 : 1)' && return 0
+  echo "  CHECK $2" >&2
+  return 1
+}
+
+# preparing_checks <ChooserActivity>: NWP-20270101-08. While a "Sign out & install" request is held, OTA-STATUS adds a
+# PREPARING line; every gate surface stops offering the update, and the gate re-checks once the request ends. Read on
+# the comment-stripped source. 0 ok, 1 a check failed.
+preparing_checks() {
+  local c bad=0 r m n k
+  c=$(stripped "$1")
+  # otaStatusAndProg hands the parsed flag on as its fourth element
+  has "$c" "otaStatusAndProg does not return the preparing flag" \
+    'final OtaUpdate\.Status st = OtaUpdate\.parse\(ls\);\s*return new String\[\] \{ state, prog,\s*OtaUpdate\.settingsDetail\(st, [^\n]*\n\s*st\.preparing \? "1" : "0" \};' || bad=1
+  # the gate's gear and banner read the parsed status (parse says !avail while preparing)
+  has "$c" "checkForOta does not tint the gear and show the banner from the parsed status" \
+    'final OtaUpdate\.Status st = OtaUpdate\.parse\(DaemonSocket\.roundTripLines\("OTA-STATUS\\n", 8000\)\);[\s\S]*?st\.avail \? ACCENT[\s\S]*?showOtaBanner\(st\);' || bad=1
+  # the session notice reads the parsed status too: a preparing reply is neither mandatory nor avail
+  has "$c" "the session notice does not read the parsed status" \
+    'OtaUpdate\.Status us = OtaUpdate\.parse\(DaemonSocket\.roundTripLines\("OTA-STATUS\\n", 5000\)\);' || bad=1
+  # Settings: AVAIL while preparing says the preparing sentence, offers neither Install nor Check
+  r=$(printf '%s\n' "$c" | awk '/^    private void renderOtaStatus\(/ { on = 1 } on { print } on && /^    }$/ { exit }')
+  has "$r" "renderOtaStatus has no preparing parameter" \
+    '^    private void renderOtaStatus\(String r, String prog, String detail, boolean preparing,' || bad=1
+  has "$r" "renderOtaStatus's AVAIL case does not show OtaUpdate.PREPARING while preparing" \
+    'case "AVAIL":\n\s*if \(preparing\) \{\n\s*StatusLine\.busy\(msg, OtaUpdate\.PREPARING\);\n\s*break;\n\s*\}' || bad=1
+  has "$r" "renderOtaStatus shows Check while preparing" \
+    'check\.setVisibility\(inFlight \|\| preparing \? View\.GONE : View\.VISIBLE\);' || bad=1
+  # the Settings poll renders each read with its own flag and keeps polling while preparing
+  has "$c" "the poll does not read the flag with each status" \
+    'String prep = rp\[3\];[\s\S]*?final boolean curPrep = "1"\.equals\(prep\);[\s\S]*?boolean preparing = "AVAIL"\.equals\(head\) && curPrep;[\s\S]*?renderOtaStatus\(cur, curProg, curDet, curPrep, [\s\S]*?if \(!inFlight && !preparing && !retryUnknown\) break;[\s\S]*?det = rp\[2\];\n\s*prep = rp\[3\];' || bad=1
+  has "$c" "the failed tap check does not pass the flag" \
+    'renderOtaStatus\(rp\[0\], rp\[1\], rp\[2\], "1"\.equals\(rp\[3\]\), swMsg,' || bad=1
+  # every exit of maybeInstallAfterLogoff that clears the preparing line also re-checks the update
+  m=$(printf '%s\n' "$c" | awk '$0 == "    void maybeInstallAfterLogoff(final int uid) {" { on = 1 } on { print } on && /^    }$/ { exit }')
+  n=$(printf '%s' "$m" | perl -0ne 'my $k = () = /runOnUiThread\(\(\) -> afterLogoffPreparing\(false\)\);/g; print $k')
+  k=$(printf '%s' "$m" | perl -0ne 'my $k = () = /runOnUiThread\(\(\) -> afterLogoffPreparing\(false\)\);\s*runOnUiThread\(this::checkForOta\);/g; print $k')
+  { [ "${n:-0}" -ge 3 ] && [ "$n" = "$k" ]; } \
+    || { echo "  CHECK maybeInstallAfterLogoff: $k of $n exits re-check the update after the preparing line" >&2; bad=1; }
+  return "$bad"
+}
+
 # suite <OtaUpdate> <ChooserActivity> <ProfileActivity> <ProfileProbe> -> 0 pass; 1 a case or a pin failed (both are
 # behaviour for this purpose: a pin is how a call-site mutant is convicted); 3 the class or the cases did not compile.
 suite() {
@@ -316,6 +374,7 @@ suite() {
   pinned "$c" "the preparing line: set on an idle gate, cleared if still ours" "$P_PREPHELPER" || bad=1
   pinned "$c" "the preparing line's hand-over: determinate, hidden unless owned" "$P_PREPHANDOFF" || bad=1
   prep_checks "$c" || bad=1
+  preparing_checks "$c" || bad=1
   pinned "$c" "undecided drops only a real request"                  "$P_UNDECIDED" || bad=1
   pinned "$c" "the install-time trigger skips a live session"       "$P_AUTOTIME"  || bad=1
   pinned "$c" "the screen-off trigger skips a live session"         "$P_AUTOSCREEN" || bad=1
@@ -427,4 +486,14 @@ mut "P9 a late clear under a sign-in"               C 's/ {8}if \(!gateIdle\) re
 mut "P10 the hand-over hides a sign-in's bar"       C 's/if \(!sessionLive && !loginInProgress && !resumeMode\) progressBar\.setVisibility\(View\.GONE\);/progressBar.setVisibility(View.GONE);/' || fails=$((fails+1))
 mut "P11 no watcher: no hand-over at the first write" C 's/ {12}result\.addTextChangedListener\(afterLogoffPrepWatch\);\n//' || fails=$((fails+1))
 mut "P12 the hand-over fires on any write"          C 's/if \(!String\.valueOf\(result\.getText\(\)\)\.endsWith\(OtaUpdate\.PREPARING\)\) afterLogoffPrepHandOff\(\);/afterLogoffPrepHandOff();/' || fails=$((fails+1))
+# NWP-20270101-08: a held "Sign out & install" request stops every offer
+mut "R1 parse keeps avail true while preparing"    O 's/new Status\(!preparing, /new Status(true, /g' || fails=$((fails+1))
+mut "R2 parse ignores the PREPARING line"          O 's/\} else if \(l\.equals\("PREPARING"\)\) \{\n {16}preparing = true;\n/} else if (false) {\n/' || fails=$((fails+1))
+mut "R3 otaStatusAndProg never says preparing"     C 's/st\.preparing \? "1" : "0" \};/"0" };/' || fails=$((fails+1))
+mut "R4 renderOtaStatus drops the PREPARING branch" C 's/(case "AVAIL":\n) {16}if \(preparing\) \{\n[^\n]*\n {20}StatusLine\.busy\(msg, OtaUpdate\.PREPARING\);\n {20}break;\n {16}\}\n/$1/' || fails=$((fails+1))
+mut "R5 Check shown while preparing"               C 's/check\.setVisibility\(inFlight \|\| preparing \? /check.setVisibility(inFlight ? /' || fails=$((fails+1))
+mut "R6 the poll stops while preparing"            C 's/if \(!inFlight && !preparing && !retryUnknown\) break;/if (!inFlight \&\& !retryUnknown) break;/' || fails=$((fails+1))
+mut "R7 maybeInstallAfterLogoff's re-check removed" C 's/(DROPPED, REFUSED or TIMEOUT[^\n]*\n) {16}runOnUiThread\(this::checkForOta\);\n/$1/' || fails=$((fails+1))
+mut "R8 an interrupted wait does not re-check"     C 's/(catch \(InterruptedException ie\) \{\n {24}runOnUiThread\(\(\) -> afterLogoffPreparing\(false\)\);\n) {24}runOnUiThread\(this::checkForOta\);\n/$1/' || fails=$((fails+1))
+mut "R9 a thrown exit does not re-check"           C 's/(\} catch \(Throwable t\) \{\n {16}runOnUiThread\(\(\) -> afterLogoffPreparing\(false\)\);\n) {16}runOnUiThread\(this::checkForOta\);\n/$1/' || fails=$((fails+1))
 [ "$fails" -eq 0 ] && echo "== all mutations convicted" || { echo "== $fails mutation(s) not convicted"; exit 1; }

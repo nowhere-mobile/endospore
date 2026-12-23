@@ -8,7 +8,11 @@ package com.nowhere.chooser;
  * right before switchToUser, with the tap stamp, the createroamuser-total it measured and the switch stamp (all
  * SystemClock.elapsedRealtime). ensureUserSwitchWatcher's receiver asks {@link #onSwitched} with the user switched TO
  * and the broadcast's own stamp; a match returns the daemon request
- * {@code SIGNIN-HOME\n<uid>\n<home>\n<create>\n<switch>\n} once (core/agent/signin_home.go). A Resume does not arm it.
+ * {@code SIGNIN-HOME\n<uid>\n<home>\n<create>\n<switch>\n<kind>\n} once (core/agent/signin_home.go). A Resume does not
+ * arm it.
+ *
+ * <p>NWP-20270102-17: kind is 0 for an Unlock and 1 for a Create. Both create a user, so the create time cannot tell
+ * them apart, and the agent keeps an Unlock's home time as the profile's sign-in history (a Create is not a sign-in).
  *
  * <p>Pure and static: no Android type, so test-signin-home-clock-java.sh runs it under plain javac. Content-free:
  * durations and the uid only.
@@ -22,16 +26,21 @@ final class SigninHomeClock {
     private static long armedTapAt;
     private static long armedCreateMs;
     private static long armedSwitchAt;
+    private static boolean armedCreate;
 
     private SigninHomeClock() {}
 
-    /** Arms the clock for uid, replacing any earlier arm. tapAt and switchAt are elapsedRealtime stamps. */
-    static synchronized void arm(int uid, long tapAt, long createMs, long switchAt) {
+    /**
+     * Arms the clock for uid, replacing any earlier arm. tapAt and switchAt are elapsedRealtime stamps; isCreate is a
+     * Create, not an Unlock.
+     */
+    static synchronized void arm(int uid, long tapAt, long createMs, long switchAt, boolean isCreate) {
         armed = true;
         armedUid = uid;
         armedTapAt = tapAt;
         armedCreateMs = createMs;
         armedSwitchAt = switchAt;
+        armedCreate = isCreate;
     }
 
     /** Disarms the clock: the switch was refused, so no ACTION_USER_SWITCHED belongs to this sign-in. */
@@ -50,6 +59,7 @@ final class SigninHomeClock {
         long sw = now - armedSwitchAt;
         if (sw < 0 || sw > MAX_SWITCH_MS) return null;
         long home = now - armedTapAt;
-        return "SIGNIN-HOME\n" + armedUid + "\n" + home + "\n" + armedCreateMs + "\n" + sw + "\n";
+        return "SIGNIN-HOME\n" + armedUid + "\n" + home + "\n" + armedCreateMs + "\n" + sw + "\n"
+                + (armedCreate ? "1" : "0") + "\n";
     }
 }

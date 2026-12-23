@@ -87,10 +87,11 @@ public final class DiscardNowReceiver extends BroadcastReceiver {
             android.app.NotificationChannel ch = new android.app.NotificationChannel(
                     CHANNEL, DiscardNoticeCopy.CHANNEL_NAME, android.app.NotificationManager.IMPORTANCE_DEFAULT);
             nm.createNotificationChannel(ch);
-            // One label per distinct package unit; a record unit (#contact:<n>, #event:<n>) is no package and gets none.
+            // One label per distinct package unit; a record unit (#contact:<n>, #event:<n>) or #sys is no package and
+            // gets none.
             java.util.Map<String, String> labels = new java.util.HashMap<>();
             for (String u : DiscardNoticeCopy.units(es)) {
-                if (DiscardNoticeCopy.recordKind(u) == null) labels.put(u, appLabel(c, u));
+                if (DiscardNoticeCopy.packageUnit(u)) labels.put(u, appLabel(c, u));
             }
             // The card's time format, in the session's zone (this receiver runs in the session user).
             final java.util.TimeZone zone = java.util.TimeZone.getDefault();

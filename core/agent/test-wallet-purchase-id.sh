@@ -5,6 +5,10 @@
 # Plain: the focused set. --mutate copies the package into the temp root for every mutant, applies the mutant to THAT
 # copy and runs the same focused set there; each must be CONVICTED by the named `--- FAIL` of each test. The working
 # tree is never edited. A mutant that fails to apply (its literal must occur exactly once) or to compile is a failure.
+# NWP-20270102-13: MUTJOBS=<n> (default 1, the serial run) judges n mutants at once through ci/mutjobs.sh. The parent
+# builds each mutant's own package copy under $W in declaration order; the judge runs the focused set in that copy,
+# prints every "convicted <label> by <test>" or SURVIVED line of that mutant as its one verdict and removes the copy.
+# Each judge has its own copy under $W and nothing else, so the judges share nothing.
 set -uo pipefail
 cd "$(dirname "$0")"
 . ./suite-report.sh
@@ -19,13 +23,29 @@ report_plain_run "$rc" "$out" || exit 1
 [ "${1:-}" = --mutate ] || exit 0
 
 fails=0
+. ../../ci/mutjobs.sh || exit 2
+mj_init "$W/judge" || exit 2
+# judge <label> <copy> <convicting test>...: one mutant's verdict, run as a job by mj_run. It returns 0 only when every
+# named test failed; a mutant that did not compile is BROKEN.
+judge() {
+  local label="$1" d="$2" res want bad=0
+  shift 2
+  res=$(cd "$d" && go test -count=1 -run "$FOCUS" . 2>&1)
+  rm -rf "$d"
+  if [[ "$res" == *'[build failed]'* ]]; then echo "  BROKEN    $label -- did not compile"; return 1; fi
+  for want in "$@"; do
+    if [[ "$res" == *"--- FAIL: $want"* ]]; then echo "  convicted $label by $want"
+    else echo "  SURVIVED  $label -- no --- FAIL: $want"; bad=1; fi
+  done
+  return "$bad"
+}
 # mut <label> <file> <old-literal> <new-literal> <convicting test>... (old must occur exactly once)
 mut() {
-  local label="$1" file="$2" old="$3" new="$4" res want d
+  local label="$1" file="$2" old="$3" new="$4" d
   shift 4
-  d=$(mktemp -d -p "$W") || { fails=$((fails+1)); return; }
-  cp -R "$SRC/." "$d/"
-  python3 - "$d/$file" "$old" "$new" <<'PY' || { echo "  INERT     $label -- the mutation did not apply"; fails=$((fails+1)); rm -rf "$d"; return; }
+  d=$(mktemp -d -p "$W") || { mj_now "  INERT     $label -- no temp dir" 1; return; }
+  cp -R "$SRC/." "$d/" || { mj_now "  INERT     $label -- the package copy failed" 1; rm -rf "$d"; return; }
+  python3 - "$d/$file" "$old" "$new" <<'PY' || { mj_now "  INERT     $label -- the mutation did not apply" 1; rm -rf "$d"; return; }
 import sys
 p, old, new = sys.argv[1:4]
 s = open(p, encoding='utf-8').read()
@@ -33,15 +53,7 @@ if s.count(old) != 1:
     sys.exit(1)
 open(p, 'w', encoding='utf-8').write(s.replace(old, new))
 PY
-  res=$(cd "$d" && go test -count=1 -run "$FOCUS" . 2>&1)
-  if [[ "$res" == *'[build failed]'* ]]; then echo "  BROKEN    $label -- did not compile"; fails=$((fails+1))
-  else
-    for want in "$@"; do
-      if [[ "$res" == *"--- FAIL: $want"* ]]; then echo "  convicted $label by $want"
-      else echo "  SURVIVED  $label -- no --- FAIL: $want"; fails=$((fails+1)); fi
-    done
-  fi
-  rm -rf "$d"
+  mj_run "$label" judge "$label" "$d" "$@"
 }
 TWO=TestWalletPurchaseID_TwoPhonesWaitingPurchasesAreBothKept
 IDLE=TestWalletPurchaseID_AnIdlePhoneQueuesBothOfTheOthers
@@ -80,4 +92,5 @@ mut "M15 leaseReq gains the id" billing.go $'type leaseReq struct {\n' $'type le
 mut "M22 a failed read still mints an id" billing.go $'recorded without one (h60 #14)")\n\t\treturn ""\n' $'recorded without one (h60 #14)")\n\t\treturn hex.EncodeToString(b)\n' "$RANDFAIL"
 mut "M23 a failed read logs the reader's error" billing.go 'recorded without one (h60 #14)")' 'recorded without one (h60 #14)", err)' "$RANDFAIL"
 mut "M16 the cap fold drops the id" main.go $'\t\t\t\t\tw.PlanID = promoted.PlanID\n' '' "$FOLD"
+mj_drain; fails=$((fails + MJ_FAILS))
 [ "$fails" -eq 0 ] && echo "== all mutations convicted" || { echo "== $fails mutation(s) not convicted"; exit 1; }

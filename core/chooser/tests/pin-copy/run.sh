@@ -14,6 +14,6 @@ mkdir -p "$D/com/nowhere/chooser"
 cp "$SRC" "$D/com/nowhere/chooser/PinCopy.java"
 # The cases live in the default package, so they reach the package-private PinCopy through a same-package shim.
 sed -e '1i package com.nowhere.chooser;' "$here/PinCopyCases.java" > "$D/com/nowhere/chooser/PinCopyCases.java"
-"$JAVAC" -encoding UTF-8 -J-Djava.io.tmpdir="$D" -d "$D/out" "$D/com/nowhere/chooser/PinCopy.java" \
+"$JAVAC" -J-XX:-UsePerfData -encoding UTF-8 -J-Djava.io.tmpdir="$D" -d "$D/out" "$D/com/nowhere/chooser/PinCopy.java" \
   "$D/com/nowhere/chooser/PinCopyCases.java" || exit 3
-"$JAVA" -Djava.io.tmpdir="$D" -Dfile.encoding=UTF-8 -cp "$D/out" com.nowhere.chooser.PinCopyCases || exit 1
+"$JAVA" -XX:-UsePerfData -Djava.io.tmpdir="$D" -Dfile.encoding=UTF-8 -cp "$D/out" com.nowhere.chooser.PinCopyCases || exit 1

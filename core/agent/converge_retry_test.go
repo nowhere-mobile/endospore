@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"reflect"
 	"sort"
 	"strings"
 	"sync"
@@ -422,6 +423,47 @@ func TestConvergeRetryVaultFields(t *testing.T) {
 	}
 	if !found {
 		t.Fatal("the retry's vault History does not hold B's head")
+	}
+}
+
+// RecoveryRef: B's seal published its head at ref/<RecoveryRef>; A's retry merges over B's head and republishes the
+// recovery ref beside the merged vault head, so the recovery side names the vault the passphrase side names (backlog
+// row "`ref/<RecoveryRef>` is LAST-WRITER-WINS and the compare-and-swap guard cannot see it", NWP-20270104-10).
+func TestConvergeRetryRecoveryRef(t *testing.T) {
+	r := crSetup(t, "crrecref", "1", false)
+	rref := crVault(t, r, r.h0).RecoveryRef
+	if rref == "" {
+		t.Fatalf("the seeded vault at head %s names no recovery ref", short(r.h0))
+	}
+	recovery := func() string {
+		r.st.mu.Lock()
+		defer r.st.mu.Unlock()
+		return strings.TrimSpace(r.st.refs[rref])
+	}
+	if got := r.get(); got != r.h0 {
+		t.Fatalf("before A's seal the head key names %s, want A's restored head %s", short(got), short(r.h0))
+	}
+	if got := recovery(); got != r.hb {
+		t.Fatalf("before A's seal the recovery ref names %s, want B's head %s", short(got), short(r.hb))
+	}
+	if rf, l := r.sealLosing(t, "r2"); rf != "" {
+		t.Fatalf("A's retry did not land: %s\n%s", rf, l)
+	}
+	h := r.get()
+	if h == r.h0 || h == r.hb {
+		t.Fatalf("after A's retry the head key names %s, want a merged head (not A's restored %s, not B's %s)",
+			short(h), short(r.h0), short(r.hb))
+	}
+	got := recovery()
+	if got != h {
+		t.Fatalf("after A's retry the recovery ref names %s, want the merged head %s the head key names", short(got), short(h))
+	}
+	vh := crVault(t, r, h)
+	if vh.RecoveryRef != rref {
+		t.Fatalf("the merged vault at head %s names recovery ref %s, want %s", short(h), short(vh.RecoveryRef), short(rref))
+	}
+	if vr := crVault(t, r, got); !reflect.DeepEqual(vr, vh) {
+		t.Fatalf("the recovery ref's vault (%s) is not the head key's vault (%s)", short(got), short(h))
 	}
 }
 

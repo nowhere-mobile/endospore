@@ -27,6 +27,11 @@ final class MediaStatus {
      *  parked app's files are left (they arrive at that app's install). */
     static final String RESTORED_TITLE = "Photos and files restored";
 
+    /** NWP-20270101-12: the request code of the finished form's tap (ChooserActivity.postMediaNotice), which opens
+     *  Profile on Your apps. It equals the notice's id (ChooserActivity.NOTIF_MEDIA_ID), so the notice has one
+     *  PendingIntent. */
+    static final int HELD_TAP_REQUEST = 0x0D1C;
+
     static String[] route(List<String> lines) {
         String[] out = new String[6];
         if (lines == null) return out;

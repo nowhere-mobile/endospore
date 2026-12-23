@@ -6,8 +6,10 @@ package com.nowhere.chooser;
  *
  * The shape is decided in docs/product-decisions.md, 2026-09-12: "two handsets MAY be signed in at once" gave a
  * read-only list of held packages and the device holding each, on one screen; "a handset can let go of its own holds,
- * and can ASK another handset to let go of one" gave THIS device's holds a Release, so the other device's holds get
- * no control here; and "name the other device only when its name is not ambiguous" names the holder ("Same, or
+ * and can ASK another handset to let go of one" gave THIS device's holds a Release and, in its slice 2
+ * (NWP-20270103-10), each of the other device's holds an Ask: a request the holder honours, never a grab, whose
+ * words, progress and lapse are {@link ReleaseAsk}'s; and "name the other device only when its name is not
+ * ambiguous" names the holder ("Same, or
  * unknown -- render "your other device""; the word is device). The 2026-09-11 question they answer scoped it: what
  * is HELD, not what is running, no take-it-back control, no timeout control, one screen.
  *

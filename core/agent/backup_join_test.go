@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"fmt"
 	"net"
 	"os"
 	"path/filepath"
@@ -61,16 +62,20 @@ func bjFixture(t *testing.T, profile string) *bjFix {
 	pendingReapMu.Lock()
 	oldKind, oldAt, oldFlight, oldLogin, oldArmed := sealRunKind, sealRunAt, sealInFlight, loginSettleUntil, queuedSaveArmed
 	sealRunKind, sealRunAt, sealInFlight, loginSettleUntil, queuedSaveArmed = "", time.Time{}, false, time.Time{}, false
+	oldQueuedAfter, oldQueuedBase := queuedSaveAfter, queuedSaveBase
+	queuedSaveAfter, queuedSaveBase = 0, 0
 	pendingReapMu.Unlock()
 	oldPoll, oldDeadline, oldStart, oldWait := queuedSavePoll, queuedSaveDeadline, queuedSaveStart, backupAfterWait
-	oldLanded, oldWaiting := lastLandedSealStartedAt.Load(), userOpWaiting.Load()
+	oldLanded, oldWaiting, oldStarted := lastLandedSealStartedAt.Load(), userOpWaiting.Load(), lastSealStartedAt.Load()
 	t.Cleanup(func() {
 		pendingReapMu.Lock()
 		sealRunKind, sealRunAt, sealInFlight, loginSettleUntil, queuedSaveArmed = oldKind, oldAt, oldFlight, oldLogin, oldArmed
+		queuedSaveAfter, queuedSaveBase = oldQueuedAfter, oldQueuedBase
 		pendingReapMu.Unlock()
 		queuedSavePoll, queuedSaveDeadline, queuedSaveStart, backupAfterWait = oldPoll, oldDeadline, oldStart, oldWait
 		lastLandedSealStartedAt.Store(oldLanded)
 		userOpWaiting.Store(oldWaiting)
+		lastSealStartedAt.Store(oldStarted)
 	})
 	t.Cleanup(func() { tr.wait(t, bjLimit) })
 
@@ -78,6 +83,7 @@ func bjFixture(t *testing.T, profile string) *bjFix {
 	queuedSavePoll, queuedSaveDeadline, queuedSaveStart = 5*time.Millisecond, 10*time.Second, f.hook.start
 	lastLandedSealStartedAt.Store(0)
 	userOpWaiting.Store(0)
+	lastSealStartedAt.Store(0)
 	if err := markRoamSession(f.dest, profile, ropPass, "12", ""); err != nil {
 		t.Fatal(err)
 	}
@@ -241,6 +247,8 @@ func TestQueuedSaveStep(t *testing.T) {
 		login   time.Time
 		waiting int32
 		landed  int64
+		started int64 // lastSealStartedAt
+		base    int64 // lastSealStartedAt when the waiter was armed
 	}
 	cases := []struct {
 		name string
@@ -253,9 +261,12 @@ func TestQueuedSaveStep(t *testing.T) {
 		{"a sign-out from after the reconnect", in{live: "12", kind: "logoff", runAt: newer}, queuedDropSignOut},
 		{"landed at the reconnect", in{live: "12", landed: after}, queuedDropLanded},
 		{"landed after the reconnect", in{live: "12", landed: after + 5}, queuedDropLanded},
-		{"a newer periodic, announced at the reconnect", in{live: "12", kind: "periodic", runAt: time.Unix(after, 0)}, queuedDropNewerSave},
-		{"a newer periodic", in{live: "12", kind: "periodic", runAt: newer}, queuedDropNewerSave},
-		{"a newer manual", in{live: "12", kind: "manual", runAt: newer}, queuedDropNewerSave},
+		{"a newer periodic, announced at the reconnect", in{live: "12", kind: "periodic", runAt: time.Unix(after, 0), started: after, base: after - 300}, queuedDropNewerSave},
+		{"a newer periodic", in{live: "12", kind: "periodic", runAt: newer, started: after + 10, base: after - 300}, queuedDropNewerSave},
+		{"a newer manual", in{live: "12", kind: "manual", runAt: newer, started: after + 10, base: after - 300}, queuedDropNewerSave},
+		// RF-008: a periodic save dispatched before the arm in after's own second (lastStart == base) is not the newer
+		// save, also while it runs: the waiter waits for it, as the chooser does (BackupNowReply.newSave).
+		{"the save running at the arm, announced in after's second", in{live: "12", kind: "periodic", runAt: time.Unix(after, 0), started: after, base: after}, queuedStepWait},
 		{"the older run is still live", in{live: "12", kind: "periodic", runAt: older}, queuedStepWait},
 		{"an unstamped run", in{live: "12", kind: "periodic"}, queuedStepWait},
 		{"seal in flight with no kind", in{live: "12", busy: true}, queuedStepWait},
@@ -265,9 +276,15 @@ func TestQueuedSaveStep(t *testing.T) {
 		{"the older run expired", in{live: "12", kind: "periodic", runAt: expired}, queuedStepStart},
 		{"idle", in{live: "12"}, queuedStepStart},
 		{"idle, landed before the reconnect", in{live: "12", landed: after - 1}, queuedStepStart},
+		// NWP-20270102-22 (RF-008): a save dispatched since the arm that ended between two ticks.
+		{"a newer save dispatched since the arm, ended unlanded", in{live: "12", started: after + 1, base: after - 300}, queuedDropNewerSave},
+		{"a newer save dispatched since the arm, in after's own second", in{live: "12", started: after, base: after - 300}, queuedDropNewerSave},
+		{"the save dispatched before the arm, in after's own second", in{live: "12", started: after, base: after}, queuedStepStart},
+		{"dispatched since the arm, announced before after", in{live: "12", started: after - 1, base: after - 300}, queuedStepStart},
+		{"nothing dispatched this daemon lifetime", in{live: "12"}, queuedStepStart},
 	}
 	for _, c := range cases {
-		if got := queuedSaveStep(now, "12", c.in.live, c.in.kind, c.in.runAt, c.in.busy, c.in.login, c.in.waiting, c.in.landed, after); got != c.want {
+		if got := queuedSaveStep(now, "12", c.in.live, c.in.kind, c.in.runAt, c.in.busy, c.in.login, c.in.waiting, c.in.landed, after, c.in.started, c.in.base); got != c.want {
 			t.Errorf("%s: got %d, want %d", c.name, got, c.want)
 		}
 	}
@@ -551,9 +568,12 @@ func TestBackupQueueAtSessionLockQueuesOne(t *testing.T) {
 	queuedSaveStart = h.start
 	// A save that landed a minute before the tap: it is not the save the tap asks for, so the waiter must not drop.
 	lastLandedSealStartedAt.Store(f.after - 60)
+	lastSealStartedAt.Store(f.after - 90) // RF-009: the base both replies carry
+
 	bjSessionFree(t)
 	var replies []string
 	var heldAsks, heldStarts, heldWaiters int
+	t0 := time.Now().Unix()
 	logged := captureStderr(t, func() {
 		func() {
 			sessionMu.Lock()
@@ -567,10 +587,23 @@ func TestBackupQueueAtSessionLockQueuesOne(t *testing.T) {
 		}()
 		f.bjWaiterEnds(t)
 	})
+	t1 := time.Now().Unix()
+	// NWP-20270102-22 (RF-006): both replies carry the waiter's own second, the one the first tap armed it with.
+	var afters []string
 	for i, got := range replies {
-		if got != "BUSY session-lock-queued" {
-			t.Errorf("tap %d while sessionMu is held replied %q, want exactly BUSY session-lock-queued", i, got)
+		first, second, _ := strings.Cut(got, "\n")
+		if first != "BUSY session-lock-queued" {
+			t.Errorf("tap %d while sessionMu is held replied %q, want BUSY session-lock-queued first", i, got)
 		}
+		var n int64
+		var b int64
+		if _, err := fmt.Sscanf(second, "after %d base %d", &n, &b); err != nil || second != fmt.Sprintf("after %d base %d", n, b) || n < t0 || n > t1 || b != f.after-90 {
+			t.Errorf("tap %d's second line is %q, want exactly after <the waiter's second, %d..%d> base %d", i, second, t0, t1, f.after-90)
+		}
+		afters = append(afters, second)
+	}
+	if len(afters) == 2 && afters[0] != afters[1] {
+		t.Errorf("the two taps carried %q and %q, want the one waiter's second twice", afters[0], afters[1])
 	}
 	if heldWaiters != 1 {
 		t.Errorf("two taps left %d queued-backup waiter(s) running, want exactly 1", heldWaiters)
@@ -601,6 +634,107 @@ func TestBackupQueueAtSessionLockQueuesOne(t *testing.T) {
 	}
 	if bjArmed() {
 		t.Error("queuedSaveArmed stayed set after the waiter ended")
+	}
+}
+
+// TestBackupQueueAtSessionLockCarriesTheWaitersSecond: NWP-20270102-22 (RF-006). A tap that finds a waiter armed
+// answers with that waiter's own second, not its own, and a join that arms the waiter records the join's second. The
+// chooser counts a save as the tap's from this second on, as the waiter does.
+func TestBackupQueueAtSessionLockCarriesTheWaitersSecond(t *testing.T) {
+	f := bjFixture(t, "bj-lockafter")
+	pendingReapMu.Lock()
+	queuedSaveArmed, queuedSaveAfter, queuedSaveBase = true, f.after-30, f.after-40
+	pendingReapMu.Unlock()
+	// RF-009: a save dispatched since the arm moved lastStart; the tap still answers the waiter's own base.
+	lastSealStartedAt.Store(f.after - 20)
+	queued, word, after, base := backupQueueAtSessionLock(f.dest, time.Unix(f.after, 0))
+	if !queued || word != "already queued" || after != f.after-30 || base != f.after-40 {
+		t.Errorf("a tap with a waiter armed at %d base %d returned (%v, %q, %d, %d), want (true, \"already queued\", %d, %d)",
+			f.after-30, f.after-40, queued, word, after, base, f.after-30, f.after-40)
+	}
+	if n := f.tr.count("queued-backup"); n != 0 {
+		t.Errorf("a tap with a waiter armed started %d more waiter(s)", n)
+	}
+
+	pendingReapMu.Lock()
+	queuedSaveArmed, queuedSaveAfter = false, 0
+	sealRunKind, sealRunAt = "periodic", time.Unix(f.after-60, 0)
+	_, queue := backupJoinLocked("seal-run:periodic", f.after)
+	got := queuedSaveAfter
+	queuedSaveArmed, sealRunKind, sealRunAt = false, "", time.Time{}
+	pendingReapMu.Unlock()
+	if !queue || got != f.after {
+		t.Errorf("a join that queued (%v) recorded the waiter's second %d, want %d", queue, got, f.after)
+	}
+}
+
+// TestQueuedSaveDropsForASaveThatEndedBetweenTicks: NWP-20270102-22 (RF-008). A save dispatched after the waiter
+// was armed, announced at or after its second, can start and fail between two ticks. The waiter never sees it run, and
+// the chooser has followed it to its end as the tap's save (BackupNowReply.Q_JOINED or Q_FAILED). The waiter drops,
+// and starts no second save that nobody follows.
+func TestQueuedSaveDropsForASaveThatEndedBetweenTicks(t *testing.T) {
+	f := bjFixture(t, "bj-between-ticks")
+	lastSealStartedAt.Store(f.after - 60) // the last save before the tap
+	userOpWaiting.Store(1)                // a user op holds the waiter at queuedStepWait
+	var queued bool
+	logged := captureStderr(t, func() {
+		queued, _, _, _ = backupQueueAtSessionLock(f.dest, time.Unix(f.after, 0))
+		time.Sleep(4 * queuedSavePoll)
+		// One step between two ticks: a periodic save announced in the tap's second ran and failed (no landed stamp),
+		// and the user op ended.
+		lastSealStartedAt.Store(f.after)
+		userOpWaiting.Store(0)
+		f.bjWaiterEnds(t)
+	})
+	if !queued {
+		t.Fatal("the tap did not queue")
+	}
+	if n := f.hook.count(); n != 0 {
+		t.Errorf("queuedSaveStart called %d time(s) after a newer save ended between ticks; stderr was %q", n, logged)
+	}
+	if !strings.Contains(logged, "queued save dropped: newer-save") {
+		t.Errorf("stderr was %q", logged)
+	}
+}
+
+// TestQueuedSaveStartsAfterAnOlderFailureInItsSecond: NWP-20270102-22 (RF-008). A save dispatched before the arm in
+// the tap's own second, and failed, is not the tap's: the waiter still starts the queued save.
+func TestQueuedSaveStartsAfterAnOlderFailureInItsSecond(t *testing.T) {
+	f := bjFixture(t, "bj-older-same-second")
+	lastSealStartedAt.Store(f.after)
+	logged := captureStderr(t, func() {
+		backupQueueAtSessionLock(f.dest, time.Unix(f.after, 0))
+		f.bjWaiterEnds(t)
+	})
+	if n := f.hook.count(); n != 1 || !strings.Contains(logged, "queued save started (session-lock)") {
+		t.Errorf("%d starts; stderr was %q", n, logged)
+	}
+}
+
+// TestQueuedSaveStartsAfterARunningSameSecondSaveFails: NWP-20270102-22 (RF-008). A periodic save started earlier in
+// the tap's own second, so lastStart equals the waiter's base. The waiter sees it run for several ticks, then it fails
+// (no landed stamp). It is not the newer save for the waiter, as for the chooser (BackupNowReply.newSave): the waiter
+// must not drop while it runs, and starts the queued save once it ended.
+func TestQueuedSaveStartsAfterARunningSameSecondSaveFails(t *testing.T) {
+	f := bjFixture(t, "bj-running-same-second")
+	pendingReapMu.Lock()
+	sealRunKind, sealRunAt, sealInFlight = "periodic", time.Unix(f.after, 0), true
+	pendingReapMu.Unlock()
+	lastSealStartedAt.Store(f.after)
+	var base int64
+	logged := captureStderr(t, func() {
+		_, _, _, base = backupQueueAtSessionLock(f.dest, time.Unix(f.after, 0))
+		time.Sleep(6 * queuedSavePoll) // the waiter ticks while the periodic save runs
+		pendingReapMu.Lock()
+		sealRunKind, sealInFlight = "", false // the periodic save failed: the landed stamp stays
+		pendingReapMu.Unlock()
+		f.bjWaiterEnds(t)
+	})
+	if base != f.after {
+		t.Errorf("the reply's base is %d, want lastStart at the arm %d", base, f.after)
+	}
+	if n := f.hook.count(); n != 1 || strings.Contains(logged, "queued save dropped") {
+		t.Errorf("%d starts after a same-second save that ran at the arm failed, want 1 and no drop; stderr was %q", n, logged)
 	}
 }
 
@@ -649,5 +783,91 @@ func TestBackupQueueAtSessionLockDeleteControl(t *testing.T) {
 	}
 	if strings.Contains(logged, "manual backup") || f.tr.count("queued-backup") != 0 || bjArmed() {
 		t.Errorf("a DELETE at the session lock touched the backup queue; stderr was %q", logged)
+	}
+}
+
+// NWP-20270101-03: a queued Back up now waits while the sign-in's settle is pending for the same user, at most
+// convergeSettleHoldMax past the settle's deadline.
+
+// bjSettle sets convergeSettlePending field by field. Its cleanup is registered after bjFixture's, so it runs first:
+// a waiter the test left held is released before the fixture joins it.
+func bjSettle(t *testing.T, uid string, due time.Time) {
+	t.Helper()
+	s := &convergeSettlePending
+	s.mu.Lock()
+	oldGen, oldDest, oldUID, oldDue, oldRunning := s.gen, s.dest, s.uid, s.due, s.running
+	s.uid, s.due, s.running = uid, due, true
+	s.mu.Unlock()
+	t.Cleanup(func() {
+		s.mu.Lock()
+		s.gen, s.dest, s.uid, s.due, s.running = oldGen, oldDest, oldUID, oldDue, oldRunning
+		s.mu.Unlock()
+	})
+}
+
+func bjSettleDone() {
+	convergeSettlePending.mu.Lock()
+	convergeSettlePending.running = false
+	convergeSettlePending.mu.Unlock()
+}
+
+// bjStartWaiter starts the waiter for the fixture's session (uid 12), as the session-lock queue does.
+func (f *bjFix) bjStartWaiter() {
+	goSafe("queued-backup", func() { runQueuedSave(f.dest, "12", f.after, "test") })
+}
+
+const bjSettleWaits = "queued save waits for the sign-in's settle (NWP-20270101-03)"
+
+func TestQueuedSaveWaitsForTheSettle(t *testing.T) {
+	f := bjFixture(t, "bj-settle-waits")
+	bjSettle(t, "12", time.Now())
+	var held int
+	logged := captureStderr(t, func() {
+		f.bjStartWaiter()
+		time.Sleep(20 * queuedSavePoll)
+		held = f.hook.count()
+		bjSettleDone()
+		f.bjWaiterEnds(t)
+	})
+	if held != 0 {
+		t.Errorf("queuedSaveStart called %d time(s) while the settle was pending", held)
+	}
+	if n := f.hook.count(); n != 1 {
+		t.Errorf("queuedSaveStart called %d time(s) after the settle, want 1", n)
+	}
+	if n := strings.Count(logged, bjSettleWaits); n != 1 {
+		t.Errorf("%d waits lines, want 1; stderr was %q", n, logged)
+	}
+	if n := strings.Count(logged, "queued save started (test)"); n != 1 {
+		t.Errorf("%d started lines, want 1; stderr was %q", n, logged)
+	}
+}
+
+func TestQueuedSaveSettleOfAnotherUserDoesNotHold(t *testing.T) {
+	f := bjFixture(t, "bj-settle-other")
+	queuedSaveDeadline = 2 * time.Second
+	bjSettle(t, "13", time.Now().Add(time.Minute))
+	logged := captureStderr(t, func() {
+		f.bjStartWaiter()
+		f.bjWaiterEnds(t)
+	})
+	if n := f.hook.count(); n != 1 || strings.Contains(logged, bjSettleWaits) {
+		t.Errorf("queuedSaveStart called %d time(s), want 1; stderr was %q", n, logged)
+	}
+}
+
+func TestQueuedSaveSettleHoldIsBounded(t *testing.T) {
+	f := bjFixture(t, "bj-settle-bound")
+	queuedSaveDeadline = 2 * time.Second
+	bjSettle(t, "12", time.Now().Add(-convergeSettleHoldMax-time.Second))
+	logged := captureStderr(t, func() {
+		f.bjStartWaiter()
+		f.bjWaiterEnds(t)
+	})
+	if n := f.hook.count(); n != 1 || strings.Contains(logged, bjSettleWaits) {
+		t.Errorf("queuedSaveStart called %d time(s), want 1; stderr was %q", n, logged)
+	}
+	if !convergeSettleHeld("12", time.Now().Add(-convergeSettleHoldMax-2*time.Second)) {
+		t.Error("convergeSettleHeld is false before the bound")
 	}
 }

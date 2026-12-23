@@ -37,7 +37,13 @@ var saveHealth struct {
 	failStreak int       // periodic saves in a row that failed or were refused
 	cycles     int       // periodic cycles that ran since settledAt without a landed or settled save
 	settledAt  time.Time // the last landed save, settled cycle or session start
+	landed     uint64    // NWP-20270103-06: landed saves since the daemon started; it never goes back
+	base       uint64    // landed at this session's start (saveHealthReset)
 }
+
+// saveHealthRecheck is saveHealthLanded's signal to saveHealthRecheckLoop (NWP-20270103-06). Its one slot joins a
+// second landing to a signal that is not read yet: the loop reads the latest counters.
+var saveHealthRecheck = make(chan struct{}, 1)
 
 // saveHealthSettlingDefers are the syncLoop deferrals that are holds by design, not a failed save: each one restarts
 // the no-save clock. seal-in-flight, user-op-waiting, delete-in-flight and rotate-in-flight are not here.
@@ -58,6 +64,8 @@ type saveHealthIn struct {
 	cycles         int           // saveHealth.cycles
 	settledAt      time.Time     // saveHealth.settledAt, seeded when zero
 	interval       time.Duration // the session's save interval (syncIntervalGet)
+	landed         uint64        // saveHealth.landed, read with the counters
+	base           uint64        // saveHealth.base, read with the counters
 }
 
 // saveHealthReset starts a new session's counters (resetSealSignals: a new sign-in).
@@ -65,6 +73,7 @@ func saveHealthReset(now time.Time) {
 	saveHealth.Lock()
 	defer saveHealth.Unlock()
 	saveHealth.failStreak, saveHealth.cycles, saveHealth.settledAt = 0, 0, now.Round(0)
+	saveHealth.base = saveHealth.landed
 }
 
 // saveHealthIdle is syncLoop's cycle with no session: the clock is not known until the next session's first check.
@@ -81,13 +90,20 @@ func saveHealthCycle() {
 	saveHealth.cycles++
 }
 
-// saveHealthLanded is recordSealLanded's OK arm: a periodic, manual or sign-out save landed.
+// saveHealthLanded is recordSealLanded's OK arm: a periodic, manual or sign-out save landed. NWP-20270103-06: after
+// the Unlock it signals saveHealthRecheckLoop with a send that never waits and takes no mutex, so recordSealLanded may
+// still hold sealMu.
 func saveHealthLanded(now time.Time) {
 	saveHealth.Lock()
-	defer saveHealth.Unlock()
 	saveHealth.failStreak = 0
 	saveHealth.cycles = 0
 	saveHealth.settledAt = now.Round(0)
+	saveHealth.landed++
+	saveHealth.Unlock()
+	select {
+	case saveHealthRecheck <- struct{}{}:
+	default:
+	}
 }
 
 // saveHealthSettled is a cycle that saved nothing by design: the change test found no change, or a hold deferred it.
@@ -118,14 +134,15 @@ func saveHealthPeriodicVerdict(out string) {
 }
 
 // saveHealthRead is healthTick's read of the counters. A zero settledAt is seeded to now: after a daemon restart or a
-// resume the rule waits a full 2*interval before the quiet clock can fire.
-func saveHealthRead(now time.Time) (streak, cycles int, settledAt time.Time) {
+// resume the rule waits a full 2*interval before the quiet clock can fire. NWP-20270103-06: the landed sequence and the
+// session's base are read under the same Lock.
+func saveHealthRead(now time.Time) (streak, cycles int, settledAt time.Time, landed, base uint64) {
 	saveHealth.Lock()
 	defer saveHealth.Unlock()
 	if saveHealth.settledAt.IsZero() {
 		saveHealth.settledAt = now.Round(0)
 	}
-	return saveHealth.failStreak, saveHealth.cycles, saveHealth.settledAt
+	return saveHealth.failStreak, saveHealth.cycles, saveHealth.settledAt, saveHealth.landed, saveHealth.base
 }
 
 // saveHealthInputs is healthTick's whole read, taken after the probe returns. pendingReapMu is held only for the mode
@@ -136,7 +153,7 @@ func saveHealthInputs(dest string, now time.Time) saveHealthIn {
 	in.modeDefers = saveModeDeferReason(saveModeValue, saveNetUnmetered, saveNetAt, now) != ""
 	in.manualInFlight = sealInFlight && sealRunKind == "manual" && (sealRunAt.IsZero() || now.Sub(sealRunAt) <= sealRunExpiry)
 	pendingReapMu.Unlock()
-	in.streak, in.cycles, in.settledAt = saveHealthRead(now)
+	in.streak, in.cycles, in.settledAt, in.landed, in.base = saveHealthRead(now)
 	return in
 }
 
@@ -145,10 +162,16 @@ func saveHealthInputs(dest string, now time.Time) saveHealthIn {
 // or a save mode that holds periodic saves is NOT-APPLICABLE. FIRING when the streak is 3 or more, or when the quiet
 // time is strictly more than 2*interval AND at least two cycles really ran in it: a check that wakes from a suspend
 // before syncLoop's catch-up cycle, or one during a long periodic seal (which blocks syncLoop), must not fire.
+// NWP-20270103-06: input read before a landing the result already holds is stale, and changes nothing: a healthTick
+// that read its counters before a save landed must not put back the FIRING that healthRecheckSave cleared.
 func applySaveFailing(r *healthRuleResult, in saveHealthIn, now time.Time) {
 	if in.manualInFlight {
 		return
 	}
+	if in.landed < r.landed {
+		return
+	}
+	r.landed = in.landed
 	r.checkedAt = now
 	quiet := now.Sub(in.settledAt)
 	r.detail = fmt.Sprintf("streak=%d quiet_s=%d interval_s=%d", in.streak, healthClampS(quiet), healthClampS(in.interval))
@@ -183,4 +206,61 @@ func saveHealthFixIfFiring(uid string) bool {
 	}
 	healthFixRecord(uid, healthSaveRuleID, healthFixNow())
 	return true
+}
+
+// healthRecheckSave is the re-check of save-failing after a landed save (NWP-20270103-06, the backlog row "The
+// saves-failing notice stays up after a save lands, until the next health check up to ten minutes later"). It only
+// measures again (docs/product-decisions.md, 2026-11-08): no probe, no RO-lane request, healthState.checks and every
+// other rule unchanged. It applies only to the stored results of the live session, and only after a landing in this
+// session (landed > base), so a landing of an earlier session changes nothing. A Back up now that landed is the
+// outcome applySaveFailing's manualInFlight return waits for: manualSaveDone records the landing before
+// endManualSealRun clears sealInFlight, so manualInFlight is forced false here. It reports whether the verdict changed.
+func healthRecheckSave(dest string) bool {
+	if !healthEnabled {
+		return false
+	}
+	name, _, uid := readRoamSession(dest)
+	if name == "" || !healthSessionLive(uid) {
+		return false
+	}
+	healthMu.Lock()
+	owned := healthState != nil && healthState.uid == uid
+	healthMu.Unlock()
+	if !owned {
+		return false
+	}
+	now := healthNow()
+	in := saveHealthInputs(dest, now) // before healthMu, never under it, as healthTick does
+	if in.landed <= in.base {
+		return false
+	}
+	in.manualInFlight = false
+	changed, line := false, ""
+	healthMu.Lock()
+	if healthState != nil && healthState.uid == uid {
+		for i, rule := range healthRules {
+			if rule.id != healthSaveRuleID {
+				continue
+			}
+			r := &healthState.results[i]
+			was := r.verdict
+			rule.apply(r, healthInputs{save: in}, now)
+			if r.verdict != was {
+				changed = true
+				line = fmt.Sprintf("[logind] health %s: %s -> %s%s", rule.id, was, r.verdict, healthLogFields(r))
+			}
+		}
+	}
+	healthMu.Unlock()
+	if changed {
+		healthLog(line)
+	}
+	return changed
+}
+
+// saveHealthRecheckLoop is started only through goSafeLoop in loginDaemon: one re-check per signal.
+func saveHealthRecheckLoop(dest string) {
+	for range saveHealthRecheck {
+		healthRecheckSave(dest)
+	}
 }

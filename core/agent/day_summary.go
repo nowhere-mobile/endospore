@@ -17,18 +17,19 @@ package main
 // written only while the marker exists. Its only line shapes, one per event:
 //
 //	v=1 t=<unix s> ev=signin ms=<vault>+<de>+<media>+<apps>+<sys> home=<n|->           DIAG-SUMMARY on, from signin-summary.<uid>
-//	v=1 t=<unix s> ev=save ms=<n> rc=<ok|partial|refused|timeout|busy|err> kib=<n|->   triggerRoamWorkerKind, periodic + manual
+//	v=1 t=<unix s> ev=save ms=<n> rc=<ok|partial|refused|timeout|busy|err> kib=<n|-> kinds=<k>,<k>,<k>,<k>,<k>,<k>,<k>|-
+//	                                                                                   triggerRoamWorkerKind, periodic + manual
 //	v=1 t=<unix s> ev=sweep apps=<n> ok=<n> fail=<n> ms=<n>                            DIAG-EVENT sweep (the chooser's Auto sweep)
-//	v=1 t=<unix s> ev=report kind=<scheduled|by_hand|none> rc=<ok|net|nogw|toobig|disabled|http>
+//	v=1 t=<unix s> ev=report kind=<scheduled|by_hand|failure|none> rc=<ok|net|nogw|toobig|disabled|http>
 //	                                                                                   handleReportIssue, session scope
 //	v=1 t=<unix s> ev=vpnstate app=<1|0|-> lock=<1|0|-> pend=<1|0|-> net=<1|0|->       REPORT-ISSUE, a sent in-session report
 //	v=1 t=<unix s> ev=vpn at=<at> rc=<rc> s=<n|-> lock=<0|1|->                         daySummaryTakeVpn, from roamd's .vpndiag.<uid>
 //
 // The report line (NWP-20261202-11) is written by handleReportIssue AFTER its reply, on the send path and on ERR-NOGW,
 // at session scope only: a preview, a gate report and a device-scope report write none. kind is the caller's
-// report_kind (scheduled or by_hand, else none) and rc is the reply's class; no ticket, no tag. The line is written
-// after this report was built, so it shows in the NEXT report: that report tells whether a scheduled report reached
-// the agent and how the gateway answered.
+// report_kind (scheduled, by_hand or failure, else none; failure since NWP-20270102-07) and rc is the reply's class;
+// no ticket, no tag. The line is written after this report was built, so it shows in the NEXT report: that report
+// tells whether a scheduled report reached the agent and how the gateway answered.
 //
 // A vpn line (NWP-20261202-41) is one always-on VPN apply. at: signin = the sign-in's vpnup (retryVpnup); seal = the
 // deferred apply at a save; install = the deferred apply after one package's install (bootwake). rc is one of
@@ -47,6 +48,15 @@ package main
 //
 // A save line's kib (NWP-20261128-29) is that run's upload KiB, the sum of <dest>/seal-split (push_stat.go), or "-"
 // when the run left none. A save line without kib (written before NWP-20261128-29) still reads.
+//
+// A save line's kinds (NWP-20270104-14) is that run's sealed KiB by folder kind, in saveKindWords' order (cache,
+// code_cache, files, databases, shared_prefs, no_backup, other): the sum of the push lines of this run's
+// save-kinds.<label> records (save_kinds.go), or "-" when no record is this run's or one of this run's records is
+// unreadable. It is seven numbers and fixed words only: no package, path or profile name. It follows kib only; a save
+// line without it (written before NWP-20270104-14) still reads. It adds at most 118 bytes to a save line, so the
+// longest save line is 191 bytes and a newline. The 16 KiB bound is unchanged: at least 64 of the longest save lines
+// fit beside a full 4 KiB of other lines (85 with no other line), and a typical save line of about 90 bytes leaves
+// room for about 180 saves.
 //
 // A vpnstate line (NWP-20261202-43) is the always-on VPN's live state, read by roamd's read-only vpnstate op when an
 // in-session report is sent: an app set, always_on_vpn_lockdown, a pending block for that app, and that app's
@@ -106,9 +116,9 @@ var daySummaryMu sync.Mutex
 
 // The file's only accepted line shapes, and DIAG-EVENT's only accepted argument.
 var daySummarySigninRe = regexp.MustCompile(`^v=1 t=([0-9]{1,12}) ev=signin ms=([0-9]{1,12}|-)\+([0-9]{1,12}|-)\+([0-9]{1,12}|-)\+([0-9]{1,12}|-)\+([0-9]{1,12}|-) home=([0-9]{1,12}|-)$`)
-var daySummarySaveRe = regexp.MustCompile(`^v=1 t=([0-9]{1,12}) ev=save ms=([0-9]{1,12}) rc=(ok|partial|refused|timeout|busy|err)( kib=([0-9]{1,15}|-))?$`)
+var daySummarySaveRe = regexp.MustCompile(`^v=1 t=([0-9]{1,12}) ev=save ms=([0-9]{1,12}) rc=(ok|partial|refused|timeout|busy|err)( kib=([0-9]{1,15}|-)( kinds=(-|[0-9]{1,15}(,[0-9]{1,15}){6}))?)?$`)
 var daySummarySweepRe = regexp.MustCompile(`^v=1 t=([0-9]{1,12}) ev=sweep apps=([0-9]{1,12}) ok=([0-9]{1,12}) fail=([0-9]{1,12}) ms=([0-9]{1,12})$`)
-var daySummaryReportRe = regexp.MustCompile(`^v=1 t=([0-9]{1,12}) ev=report kind=(scheduled|by_hand|none) rc=(ok|net|nogw|toobig|disabled|http)$`)
+var daySummaryReportRe = regexp.MustCompile(`^v=1 t=([0-9]{1,12}) ev=report kind=(scheduled|by_hand|failure|none) rc=(ok|net|nogw|toobig|disabled|http)$`)
 var daySummaryVpnStateRe = regexp.MustCompile(`^v=1 t=([0-9]{1,12}) ev=vpnstate app=(1|0|-) lock=(1|0|-) pend=(1|0|-) net=(1|0|-)$`)
 var daySummaryVpnRe = regexp.MustCompile(`^v=1 t=([0-9]{1,12}) ev=vpn at=(signin|seal|install) rc=(applied|none|nohelper|deferred|notready|gaveup|dropped|other) s=([0-9]{1,9}|-) lock=(0|1|-)$`)
 var daySummaryEventRe = regexp.MustCompile(`^sweep ([0-9]{1,12}) ([0-9]{1,12}) ([0-9]{1,12}) ([0-9]{1,12})$`)
@@ -283,21 +293,77 @@ func daySummarySaveKiB(dest string, t0 time.Time, out string) string {
 	return strconv.FormatInt(kib, 10)
 }
 
+// daySummaryKindsMax is the largest kinds figure, 15 digits as kib's: a sum past it gives "-", never a longer number.
+const daySummaryKindsMax = 999999999999999
+
+// daySummarySaveKinds is the save line's kinds (NWP-20270104-14): this run's sealed KiB by folder kind, the sum of the
+// push lines (never the session sums) of every save-kinds.<label> record that is this run's on daySummarySaveKiB's
+// rule -- out is a verdict roamd's out arm wrote (sealSplitVerdicts) and the record is not older than t0. "-" when no
+// record is this run's, when one of this run's records is unreadable (saveKindsRead), or when a sum passes 15 digits.
+// An absent record is a scope this run did not push. It reads only; the sign-in and the landed sign-out remove the
+// records (removeSaveKinds).
+func daySummarySaveKinds(dest string, t0 time.Time, out string) string {
+	if !sealSplitVerdicts[sealVerb(out)] {
+		return "-"
+	}
+	sums := make([]int64, len(saveKindWords))
+	found := false
+	for _, label := range saveKindsLabels {
+		p := filepath.Join(dest, saveKindsPrefix+label)
+		st, err := os.Stat(p)
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			return "-"
+		}
+		if st.ModTime().Before(t0) { // an earlier run's record
+			continue
+		}
+		lines, _ := saveKindsRead(p)
+		if lines == nil {
+			return "-"
+		}
+		m := saveKindsPushRe.FindStringSubmatch(lines[0])
+		if m == nil {
+			return "-"
+		}
+		for i := range saveKindWords {
+			n, err := strconv.ParseInt(m[3+i], 10, 64)
+			if err != nil || n > daySummaryKindsMax-sums[i] {
+				return "-"
+			}
+			sums[i] += n
+		}
+		found = true
+	}
+	if !found {
+		return "-"
+	}
+	parts := make([]string, len(sums))
+	for i, n := range sums {
+		parts[i] = strconv.FormatInt(n, 10)
+	}
+	return strings.Join(parts, ",")
+}
+
 // daySummaryRecordSave is triggerRoamWorkerKind's deferred writer: one save line for every return of a periodic or
 // manual (Back up now) `out`, with the op's WALL ms (t0 is time.Now().Round(0), NWP-20260913-18), its reply's rc and
-// this run's upload KiB (daySummarySaveKiB). The marker check is in the append, so a session that has not opted in
-// writes nothing.
+// this run's upload KiB (daySummarySaveKiB) and sealed KiB by folder kind (daySummarySaveKinds). The marker check is
+// in the append, so a session that has not opted in writes nothing.
 func daySummaryRecordSave(op, intent, uid, dest string, t0 time.Time, out *string) {
 	if op != "out" || (intent != "periodic" && intent != "manual") || out == nil {
 		return
 	}
-	daySummaryAppend(uid, fmt.Sprintf("v=1 t=%d ev=save ms=%d rc=%s kib=%s", daySummaryNow().Unix(),
-		time.Since(t0).Milliseconds(), daySummarySaveRC(*out), daySummarySaveKiB(dest, t0, *out)))
+	daySummaryAppend(uid, fmt.Sprintf("v=1 t=%d ev=save ms=%d rc=%s kib=%s kinds=%s", daySummaryNow().Unix(),
+		time.Since(t0).Milliseconds(), daySummarySaveRC(*out), daySummarySaveKiB(dest, t0, *out),
+		daySummarySaveKinds(dest, t0, *out)))
 }
 
-// daySummaryReportKind is the report line's kind: the caller's report_kind when it is scheduled or by_hand, else none.
+// daySummaryReportKind is the report line's kind: the caller's report_kind when it is scheduled, by_hand or failure
+// (the chooser's failure-triggered report, NWP-20270102-07), else none.
 func daySummaryReportKind(v string) string {
-	if v == "scheduled" || v == "by_hand" {
+	if v == "scheduled" || v == "by_hand" || v == "failure" {
 		return v
 	}
 	return "none"

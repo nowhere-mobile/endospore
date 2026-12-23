@@ -21,6 +21,7 @@ import (
 // NWP-20261201-03 adds SAVE-NET-UNMETERED and SAVE-NET-METERED: only the gate's slow tick reports the network.
 // NWP-20261211-07 adds SSAID-PREP: only the gate creates a sign-in's user and prepares its SSAID seed.
 // NWP-20261220-15 adds GET-WIFI-OWNER and PUT-WIFI-OWNER: the owner network list is user 0's (wifi-retention-spec §2.4).
+// NWP-20270101-11 adds GET-MEDIA-HELD-APPS: only the user-0 gate posts the media notice that names the held apps.
 // session's chooser shares the gate's appId and SELinux domain, so the accept-time pin alone cannot tell the two apart.
 // The seams (ownerPeerUID, the worker, the reap queue) are package-global, so nothing here is parallel.
 
@@ -33,6 +34,7 @@ var gateOnlyVerbs = []string{
 	"RERUN-REAP",
 	"SAVE-NET-UNMETERED", "SAVE-NET-METERED",
 	"GET-WIFI-OWNER", "PUT-WIFI-OWNER",
+	"GET-MEDIA-HELD-APPS",
 }
 
 // gateOnlyGrantTail reads the stubbed grant tail (seed-home, then bootwake) that the GRANT-PERMS fixture installed.
@@ -266,7 +268,7 @@ func gateOnlyFixture(t *testing.T, verb string, plan []abPlan) (f *abInit, rest 
 		if err := markRoamSession(dest, "gohome", "pw-gohome", "15", ""); err != nil {
 			t.Fatal(err)
 		}
-		return f, "15\n9000\n3000\n2000\n", func(t *testing.T, label string) {
+		return f, "15\n9000\n3000\n2000\n1\n", func(t *testing.T, label string) {
 			t.Helper()
 			if _, err := os.Stat(filepath.Join(dest, signinSummaryPrefix+"15")); err == nil {
 				t.Errorf("%s: a sign-in summary was written", label)
@@ -291,6 +293,13 @@ func gateOnlyFixture(t *testing.T, verb string, plan []abPlan) (f *abInit, rest 
 				t.Errorf("%s: the owner list is %q (%v), want %q", label, b, err, list)
 			}
 			atomicFileNoTmp(t, wifiOwnerPath)
+		}
+	case "GET-MEDIA-HELD-APPS":
+		// Two held names: a refused read answers DENIED, never them, and leaves the file as planted.
+		write(mediaHeldAppsFile, "org.example.parked\norg.example.parkedtoo\n")
+		return f, "x\n", func(t *testing.T, label string) {
+			t.Helper()
+			sameBytes(t, label, mediaHeldAppsFile, "org.example.parked\norg.example.parkedtoo\n")
 		}
 	case "SET-DEVICE-LABEL":
 		p := useTempDeviceLabel(t)
@@ -450,6 +459,8 @@ func TestGateOnlyVerbs_GateAndRootReachTheHandler(t *testing.T) {
 					want = "OK GONE" // the fixture's marker is user 15's, the request names 16
 				case "GET-WIFI-OWNER":
 					want = "OK\n" + wifiOwnerTestSalt + "\n" + wifiOwnerTestH1
+				case "GET-MEDIA-HELD-APPS":
+					want = "org.example.parked\norg.example.parkedtoo"
 				}
 				reply, _, answered := gateOnlyDrive(t, f.dest, verb, rest, 10*time.Second)
 				if !answered {

@@ -88,6 +88,9 @@ public class ChooserActivity extends Activity {
     private TextView result;
     private TextView installLine; // NWP-20261208-25: "Installing <app> (<i> of <n>)" under the status line during Finishing up
     private volatile long lastSealTs = 0; // "last active" unix ts streamed by the daemon on a returning login (DIA-20260625-05)
+    // NWP-20270103-09: this sign-in's range (ms, from the tap to home), streamed by the daemon as "SIGNINEST <lo> <hi>"
+    // during ROAM-IN; 0 = none. signinTapAt is the tap's elapsedRealtime, so the restore line shows the range less it.
+    private volatile long signinEstLo = 0, signinEstHi = 0, signinTapAt = 0;
     private TextView toggle; // the create-profile / sign-in mode switch (locked during restore)
     private android.widget.ImageView gear; // the gate shade's Gate settings sliders (the top bar's until NWP-20261224-07); accent-tinted when an OS update is available (DIA-20260618-04, NWP-20261211-10)
     private OwnerGlyphView ownerGlyph; // #136 top-bar "Owner settings" shield (NWP-20261211-10) -> owner mode -> user-0 Settings (field so lockGateForm can dim it mid-login)
@@ -179,6 +182,8 @@ public class ChooserActivity extends Activity {
     private boolean pinPadShown = false, pinPadRevealed = false;
     private String resumePinTaken = null;
     private LinearLayout pinPadView;
+    private android.widget.ScrollView gateScrollView; // NWP-20270101-15: the gate's ScrollView, for logPinPadPlace only
+    private LinearLayout keyBtnRowView; // NWP-20270101-15: the key Cancel/Retry row, for logPinPadPlace only
     private TextView pinPadDots;
     private android.widget.ImageView pinPadEye;
     private final java.util.ArrayList<View> pinPadKeys = new java.util.ArrayList<>();
@@ -207,6 +212,24 @@ public class ChooserActivity extends Activity {
     private android.widget.SeekBar shadeBrightness;
     private android.widget.Switch shadeAuto;
     private boolean shadeReading;
+    // NWP-20270101-05: the Brightness bar shows the display's own brightness (BrightnessInfo, Auto's level included) on
+    // SystemUI's gamma curve, between the last read's minimum and maximum. shadeTracking is true while a finger holds the
+    // bar. While the shade is VISIBLE, shadeBrightRx (or, where no brightness subscription resolves, the shadeBrightTick
+    // timer) re-reads the bar, so Auto's own moves show; listenShadeBrightness starts it, stopShadeBrightness ends it.
+    private float shadeBrightMin = 0f, shadeBrightMax = 1f;
+    private boolean shadeTracking;
+    private android.hardware.display.DisplayManager.DisplayListener shadeBrightRx;
+    private boolean shadeBrightPolling;
+    private final android.os.Handler shadeBrightHandler = new android.os.Handler(android.os.Looper.getMainLooper());
+    private final Runnable shadeBrightTick = new Runnable() {
+        @Override public void run() {
+            if (!shadeBrightPolling) return;
+            if (gateShade == null || gateShade.getVisibility() != View.VISIBLE) { stopShadeBrightness(); return; }
+            if (!shadeTracking) readShadeBrightness();
+            shadeBrightHandler.postDelayed(this, SHADE_BRIGHT_POLL_MS);
+        }
+    };
+    private static final long SHADE_BRIGHT_POLL_MS = 250;
     private boolean gateFormLocked;
     // NWP-20261225-14: the shade's Wi-Fi and Airplane mode tiles. shadeWifiOn / shadeAirOn hold the LAST READ (null:
     // unread); a tile shows only that. A tile whose write runs is busy, so an open's read leaves it alone. The Wi-Fi
@@ -885,8 +908,9 @@ public class ChooserActivity extends Activity {
         gateCreateSlot.setOrientation(LinearLayout.VERTICAL);
         ll.addView(gateCreateSlot, new LinearLayout.LayoutParams(MATCH, WRAP));
 
-        // The line under the form: "Create a profile" left, "Trouble signing in?" right (NWP-20261211-10).
-        LinearLayout linkRow = new LinearLayout(this);
+        // The line under the form: "Create a profile" left, "Trouble signing in?" right (NWP-20261211-10). A FitRow
+        // (NWP-20270101-18): when the two do not fit side by side, "Trouble signing in?" goes under "Create a profile".
+        LinearLayout linkRow = new FitRow(this);
         linkRow.setOrientation(LinearLayout.HORIZONTAL);
         linkRow.setGravity(Gravity.CENTER_VERTICAL);
         toggle = new TextView(this);
@@ -997,6 +1021,7 @@ public class ChooserActivity extends Activity {
         LinearLayout.LayoutParams kbrLp = new LinearLayout.LayoutParams(MATCH, WRAP);
         kbrLp.topMargin = dp(6);
         ll.addView(keyBtnRow, kbrLp);
+        keyBtnRowView = keyBtnRow; // NWP-20270101-15
 
         // P4: resume-mode escape hatch -- "not you? sign in as someone else" drops the "Welcome back" prompt
         // back to the normal fresh-login gate (a different profile, or a deliberate fresh login). Hidden until
@@ -1056,8 +1081,10 @@ public class ChooserActivity extends Activity {
         // so resume mode hides it and never Emergency call: a kiosk must allow 911. NWP-20261220-23: the footnote takes
         // what the row leaves (weight 1) and wraps inside its own column; Emergency call wraps its content, one line,
         // at least 48dp both ways (emergencyLink), and is the row's last child, so a large font, a large display size or
-        // a long translation never shrinks, truncates or moves it.
-        LinearLayout bottomRow = new LinearLayout(this);
+        // a long translation never shrinks, truncates or moves it. NWP-20270101-18: a FitRow, so when the two do not fit
+        // side by side Emergency call goes under the footnote and the footnote keeps whole words; and the bottom line
+        // sits under the scroll (gateColumn below), so it is on screen without a scroll.
+        LinearLayout bottomRow = new FitRow(this);
         bottomRow.setOrientation(LinearLayout.HORIZONTAL);
         bottomRow.setGravity(Gravity.CENTER_VERTICAL);
         bottomRow.setPadding(dp(28), dp(4), dp(28), dp(20));
@@ -1076,7 +1103,6 @@ public class ChooserActivity extends Activity {
         emerg.setTypeface(GateFonts.body(this, 500));
         emerg.setPadding(dp(8), 0, 0, 0);
         bottomRow.addView(emerg, new LinearLayout.LayoutParams(WRAP, WRAP));
-        gateRoot.addView(bottomRow, new LinearLayout.LayoutParams(MATCH, WRAP));
 
         // The gate SCROLLS. A long status message or the create form otherwise grows the column past the screen and
         // pushes controls off the bottom with no way to reach them. fillViewport keeps the column filling the screen
@@ -1085,6 +1111,7 @@ public class ChooserActivity extends Activity {
         gateScroll.setBackgroundColor(BG);
         gateScroll.setFillViewport(true);
         gateScroll.addView(gateRoot);
+        gateScrollView = gateScroll; // NWP-20270101-15
         // NWP-20261122-22: with the keyboard up, the part below the focused field shows too (GateKbReveal): when the
         // keyboard shrinks the viewport, and when focus moves between the form's fields.
         gateScroll.addOnLayoutChangeListener((lv, lL, lT, lR, lB, oL, oT, oR, oB) -> {
@@ -1096,9 +1123,16 @@ public class ChooserActivity extends Activity {
         // NWP-20261224-07: a swipe down from the top edge anywhere on the gate pulls the gate's own shade down with the
         // finger (GateFrame, NWP-20261225-13); a tap on the handle at the top edge opens it too (openGateShade). Both
         // start from prepareGateShade. The handle is an overlay: it takes no layout room.
+        // NWP-20270101-18: the frame's first child is a column of the scroll (the rest of the height) and the bottom
+        // line under it, so Emergency call stays on screen however tall the scrolled column grows. The shade and the
+        // handle are the frame's later children: they overlay the column.
+        LinearLayout gateColumn = new LinearLayout(this);
+        gateColumn.setOrientation(LinearLayout.VERTICAL);
+        gateColumn.addView(gateScroll, new LinearLayout.LayoutParams(MATCH, 0, 1f));
+        gateColumn.addView(bottomRow, new LinearLayout.LayoutParams(MATCH, WRAP));
         GateFrame gateFrame = new GateFrame(this, false);
         gateFrame.setBackgroundColor(BG);
-        gateFrame.addView(gateScroll);
+        gateFrame.addView(gateColumn);
         gateFrame.addView(buildGateHandle(pal), new android.widget.FrameLayout.LayoutParams(dp(88), dp(24),
                 Gravity.TOP | Gravity.CENTER_HORIZONTAL));
         gateShade = buildGateShade(pal, shadeRow);
@@ -1460,6 +1494,9 @@ public class ChooserActivity extends Activity {
             NowhereInCallService.cancelFrameworkMissedCall(app);
         }, "nowhere-scrub-gate").start();
         nudgeGateKeyboard(); // DIA-20260624-11: re-bind the IME after a logoff transition (no-keyboard-at-gate)
+        // NWP-20270101-15: a second appearance of the pad does not pass showPinPad (enterResumeMode returns early
+        // when resume mode is already up), so this is the only place line for it.
+        if (resumeMode && pinPadShown) logPinPadPlace("resume");
         // #136 owner mode: during an owner session the gate is intentionally un-locked (owner in Settings), so do
         // NOT re-kiosk on a transient resume. Once Settings has foregrounded (ownerSettled), the gate coming back
         // means the owner returned -> re-arm the kiosk.
@@ -1707,6 +1744,7 @@ public class ChooserActivity extends Activity {
             if (gateView != null) setContentView(gateView);
         }
         endDeviceVisit(); // NWP-20261124-11: a screen-off or task switch ends the Settings verify; the painted screen asks again at the next tap
+        cancelRevealReask(); // NWP-20270101-14: the re-ask runs only while the gate is in front
         // NWP-20261130-14: the picker is a window of its own, so the swap to the gate above leaves it up. Close it, or
         // the next person to wake the phone could pick a cadence with no verify.
         if (syncPicker != null) { syncPicker.dismiss(); syncPicker = null; }
@@ -1760,6 +1798,7 @@ public class ChooserActivity extends Activity {
             try { unregisterReceiver(shadeWifiRx); } catch (Exception ignored) {}
             shadeWifiRx = null;
         }
+        stopShadeBrightness(); // NWP-20270101-05: the brightness display listener, or its timer
         if (otaTimer != null) {
             otaTimer.removeCallbacks(otaTimeCheck);
             otaTimer = null;
@@ -2142,8 +2181,9 @@ public class ChooserActivity extends Activity {
     }
 
     /** The GET-COLDLOCK reveal's UI step: tear the #134 cover down and show the resume prompt for a cold-locked
-     *  session, else the plain gate. Shared by onResume and the gate's own retire timer (scheduleColdCoverRetire);
-     *  both re-check SwitchCoverHold.revealStandsAside on the UI thread before they call it. */
+     *  session, the plain gate for NONE, and keep the screen for no answer (NWP-20270101-14). Shared by onResume,
+     *  the gate's own retire timer (scheduleColdCoverRetire) and the KEEP re-ask (reaskColdLockReveal); each
+     *  re-checks SwitchCoverHold.revealStandsAside on the UI thread before it calls it. */
     private void applyColdLockReveal(String cl) {
         // #134 v2: a cold-lock switch raised the opaque cover (showSwitchCover -> setContentView(col));
         // this GET-COLDLOCK reveal replaces it. enterResumeMode/exitResumeMode only re-toggle gateView's
@@ -2159,20 +2199,64 @@ public class ChooserActivity extends Activity {
         // applySigningOutUi, and this path only runs when !signingOut and no sign-in runs (both callers guard it
         // with SwitchCoverHold.revealStandsAside).
         getWindow().clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-        if (cl.startsWith("COLDLOCK ")) {
+        // NWP-20270101-14: only an explicit NONE leaves resume mode. "" (a dead socket), an ERR line or a garbled
+        // reply is no answer: keep the screen the gate has, say so on the resume screen (TapProbes.NO_ANSWER, the
+        // words the first-run screen and the create tap already show), and ask again.
+        int kind = ResumeOfferGone.reveal(cl);
+        if (kind == ResumeOfferGone.REVEAL_ENTER) {
             // "<uid> <keyflag> <pinflag> <name…>" -- uid first, name LAST so a spaced name survives;
             // the #81 keyflag (fido2|nokey) says whether resume re-asserts the security key, and the
             // pinflag (pin|nopin, #81 item 4) says whether the user types a numeric PIN vs the passphrase.
-            String rest = cl.substring(9).trim();
+            String rest = cl.trim().substring(9).trim();
             int sp = rest.indexOf(' ');
-            int sp2 = sp > 0 ? rest.indexOf(' ', sp + 1) : -1;
-            int sp3 = sp2 > 0 ? rest.indexOf(' ', sp2 + 1) : -1;
-            if (sp3 > 0) enterResumeMode(rest.substring(sp3 + 1), rest.substring(0, sp),
+            int sp2 = rest.indexOf(' ', sp + 1);
+            int sp3 = rest.indexOf(' ', sp2 + 1);
+            // enterResumeMode returns early when resume mode is already up, so it never clears the waiting line
+            // a KEEP set. Clear only that line: a key hint or a wrong-PIN line stays.
+            if (resumeMode && TapProbes.NO_ANSWER.contentEquals(result.getText())) result.setText("");
+            enterResumeMode(rest.substring(sp3 + 1), rest.substring(0, sp),
                     "fido2".equals(rest.substring(sp + 1, sp2)),
                     "pin".equals(rest.substring(sp2 + 1, sp3)));
-        } else {
+        } else if (kind == ResumeOfferGone.REVEAL_EXIT) {
             exitResumeMode();
+        } else {
+            if (resumeMode) { result.setTextColor(MUTED); result.setText(TapProbes.NO_ANSWER); }
+            android.util.Log.i("NowhereChooser", "cold-lock reveal kept the screen (no answer), re-asking");
+            scheduleRevealReask();
         }
+    }
+
+    /** NWP-20270101-14: how long after a KEEP reveal the gate asks GET-COLDLOCK again. */
+    private static final long REVEAL_REASK_MS = 5000;
+    private final android.os.Handler revealReaskHandler = new android.os.Handler(android.os.Looper.getMainLooper());
+    private final Runnable revealReask = this::reaskColdLockReveal;
+
+    /** NWP-20270101-14: post the one re-ask, REVEAL_REASK_MS from now; a pending one is dropped first. */
+    private void scheduleRevealReask() {
+        revealReaskHandler.removeCallbacks(revealReask);
+        revealReaskHandler.postDelayed(revealReask, REVEAL_REASK_MS);
+    }
+
+    /** NWP-20270101-14: drop a pending re-ask (onPause, and a sign-in, create or resume that starts). Any thread. */
+    private void cancelRevealReask() {
+        revealReaskHandler.removeCallbacks(revealReask);
+    }
+
+    /** NWP-20270101-14: the re-ask after a KEEP reveal. It re-runs onResume's reveal (GET-COLDLOCK off the UI thread,
+     *  the revealStandsAside re-check on it, then applyColdLockReveal) but never the #73 orphan sweep, which acts on
+     *  a definitive answer onResume already had. It stops when the gate is not in front; applyColdLockReveal posts
+     *  the next one only for another KEEP. UI thread. */
+    private void reaskColdLockReveal() {
+        if (sLiveGate != this) return;
+        if (SwitchCoverHold.revealStandsAside(signingOut, resumeBusy, loginInProgress, switchingIn)) return;
+        new Thread(() -> {
+            String cl = sendDaemon("GET-COLDLOCK\n").trim();
+            runOnUiThread(() -> {
+                if (sLiveGate != this) return;
+                if (SwitchCoverHold.revealStandsAside(signingOut, resumeBusy, loginInProgress, switchingIn)) return;
+                applyColdLockReveal(cl);
+            });
+        }, "nowhere-coldlock-reask").start();
     }
 
     /** NWP-20261120-19 (backlog row "THE GATE STAYS ON THE “Locking…” COVER AFTER A HAND-SWITCH TEARDOWN, UNTIL THE
@@ -3608,8 +3692,11 @@ public class ChooserActivity extends Activity {
             if (t.startsWith("PROG ")) { prog = t; break; }
         }
         // NWP-20261011-05: [2] is the mandatory line for the Software update screen ("" for an ordinary update).
+        // NWP-20270101-08: [3] is "1" while the daemon holds a "Sign out & install" request (a PREPARING line), else "0".
+        final OtaUpdate.Status st = OtaUpdate.parse(ls);
         return new String[] { state, prog,
-                OtaUpdate.settingsDetail(OtaUpdate.parse(ls), java.util.TimeZone.getDefault(), java.util.Locale.getDefault()) };
+                OtaUpdate.settingsDetail(st, java.util.TimeZone.getDefault(), java.util.Locale.getDefault()),
+                st.preparing ? "1" : "0" };
     }
 
     /** Computed se_secrets, cached per identity. The value is DETERMINISTIC (HMAC of the persistent StrongBox key
@@ -4049,13 +4136,18 @@ public class ChooserActivity extends Activity {
                 String r = rp[0];
                 String pr = rp[1];
                 String det = rp[2];
+                String prep = rp[3];
                 int settle = 0;
                 for (;;) {
                     final String cur = r;
                     final String curProg = pr;
                     final String curDet = det;
+                    final boolean curPrep = "1".equals(prep);
                     String head = cur.isEmpty() ? "" : cur.split(" ", 2)[0];
                     boolean inFlight = "DOWNLOADING".equals(head) || "APPLYING".equals(head);
+                    // NWP-20270101-08: a held "Sign out & install" is about to start the install, so keep polling while
+                    // it prepares: DOWNLOADING takes over, or AVAIL comes back if the request ends without one.
+                    boolean preparing = "AVAIL".equals(head) && curPrep;
                     // #103 (DIA-20260813-19): an UNKNOWN answer is TRANSIENT -- the daemon kicks a background
                     // re-check as it answers, so the truth is typically seconds away. The old one-shot render
                     // flashed a STALE boot-time failure ("Couldn't check -- is Wi-Fi on?") that had often
@@ -4080,18 +4172,19 @@ public class ChooserActivity extends Activity {
                         } else {
                             runOnUiThread(() -> {
                                 swCheckIcon.setVisibility(View.GONE);
-                                renderOtaStatus(cur, curProg, curDet, swMsg, check, install, otaBar, otaBelow);
+                                renderOtaStatus(cur, curProg, curDet, curPrep, swMsg, check, install, otaBar, otaBelow);
                                 swTick.accept(head);
                             });
                         }
                     }
-                    if (!inFlight && !retryUnknown) break;
+                    if (!inFlight && !preparing && !retryUnknown) break;
                     if (retryUnknown) settle++;
                     try { Thread.sleep(retryUnknown ? 2500 : 3000); } catch (InterruptedException ie) { break; }
                     rp = otaStatusAndProg();
                     r = rp[0];
                     pr = rp[1];
                     det = rp[2];
+                    prep = rp[3];
                 }
             }).start();
         };
@@ -4122,7 +4215,7 @@ public class ChooserActivity extends Activity {
                             final String head = rp[0].isEmpty() ? "" : rp[0].split(" ", 2)[0];
                             runOnUiThread(() -> {
                                 swCheckIcon.setVisibility(View.GONE);
-                                renderOtaStatus(rp[0], rp[1], rp[2], swMsg, check, install, otaBar, otaBelow);
+                                renderOtaStatus(rp[0], rp[1], rp[2], "1".equals(rp[3]), swMsg, check, install, otaBar, otaBelow);
                                 // the check this tap started failed: the cache's "Up to date" is not an answer to it
                                 if (OtaCheckWait.replaceUpToDate(d, head)) StatusLine.error(swMsg, "Couldn't check for updates — is Wi-Fi on?");
                                 else swTick.accept(head);
@@ -4387,13 +4480,14 @@ public class ChooserActivity extends Activity {
     }
 
     /** #21: render one OTA-STATUS reply into the Software-update screen. States:
-     *   AVAIL <ver>  -> "Update available" + Install
+     *   AVAIL <ver>  -> "Update available" + Install; with {@code preparing} (a held "Sign out & install",
+     *                   NWP-20270101-08) -> OtaUpdate.PREPARING, Install + Check hidden
      *   NONE         -> "Up to date"
      *   DOWNLOADING/APPLYING [ver] -> phase text + activity bar, Install + Check hidden (an install is running)
      *   FAILED <code> -> the failure reason (StatusLine's error red) + Install re-enabled to retry
      *   ""           -> "Couldn't check" (daemon/network unreachable) */
-    private void renderOtaStatus(String r, String prog, String detail, TextView msg, TextView check, Button install,
-                                 android.widget.ProgressBar bar, TextView below) {
+    private void renderOtaStatus(String r, String prog, String detail, boolean preparing, TextView msg, TextView check,
+                                 Button install, android.widget.ProgressBar bar, TextView below) {
         String head = r.isEmpty() ? "" : r.split(" ", 2)[0];
         String rest = r.contains(" ") ? r.substring(r.indexOf(' ') + 1).trim() : "";
         boolean inFlight = "DOWNLOADING".equals(head) || "APPLYING".equals(head);
@@ -4419,6 +4513,11 @@ public class ChooserActivity extends Activity {
         msg.setClickable(false);
         switch (head) {
             case "AVAIL":
+                if (preparing) {
+                    // NWP-20270101-08: the install a "Sign out & install" asked for is being prepared: say so, offer nothing.
+                    StatusLine.busy(msg, OtaUpdate.PREPARING);
+                    break;
+                }
                 msg.setTextColor(MUTED);
                 // NWP-20261011-05: a mandatory update says so here too, with the signed reason (OtaUpdate.settingsDetail).
                 msg.setText(android.text.TextUtils.concat(withLink("Update available" + verParen + "  ·  ", "what's new"), detail));
@@ -4465,9 +4564,9 @@ public class ChooserActivity extends Activity {
         }
         // Install offered only when there's something installable (AVAIL) or to retry a FAILED one; hidden while
         // an install is in flight. Check hidden while in flight too (a re-check would fight the running apply).
-        install.setVisibility(OtaCard.installShown(head) ? View.VISIBLE : View.GONE);
-        if (OtaCard.installShown(head)) install.setEnabled(true); // NWP-20261206-19: a tap disabled it
-        check.setVisibility(inFlight ? View.GONE : View.VISIBLE);
+        install.setVisibility(OtaCard.installShown(head, preparing) ? View.VISIBLE : View.GONE);
+        if (OtaCard.installShown(head, preparing)) install.setEnabled(true); // NWP-20261206-19: a tap disabled it
+        check.setVisibility(inFlight || preparing ? View.GONE : View.VISIBLE);
         bar.setVisibility(inFlight ? View.VISIBLE : View.GONE);
         // NWP-20260901-23: the restart notice tracks the APPLY only -- a download can still be interrupted
         // by anything (network, power) without a restart, so promising one there would be wrong.
@@ -4990,6 +5089,7 @@ public class ChooserActivity extends Activity {
         // passphrase row, no text field and no keyboard; a passphrase resume keeps the field. The field below stays
         // the passphrase field either way.
         showPinPad(needsPin);
+        if (needsPin) logPinPadPlace("enter"); // NWP-20270101-15: where the pad sits, measured after layout
         passField.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
         passField.setHint("passphrase");
         // #81: keep the keyboard INLINE on the resume screen (NO fullscreen extract UI), + the Done/tick to submit.
@@ -5185,6 +5285,48 @@ public class ChooserActivity extends Activity {
         clearPinPad();
     }
 
+    /** NWP-20270101-15 (backlog section C, the 2026-12-16 note: the pad's position moves between appearances): logs
+     *  where the pad sits once layout has run, so a device run can name the view that moves it. Pixels, counts and
+     *  fixed view names only: never a digit, a name, a uid or the text of a view. The numbers go into locals whose
+     *  names do not start with pinPad, so test-pin-pad-java.sh's no_log_carries_a_digit pin still reads the Log call.
+     *  Any Throwable: no line. */
+    private void logPinPadPlace(final String why) {
+        try {
+            final View pad = pinPadView;
+            if (!pinPadShown || pad == null || !pad.isAttachedToWindow()) return;
+            pad.post(() -> {
+                try {
+                    if (!pinPadShown || !pad.isAttachedToWindow()) return;
+                    int[] at = new int[2];
+                    pad.getLocationInWindow(at);
+                    int top = at[1];
+                    android.widget.ScrollView sv = gateScrollView;
+                    int scroll = sv != null ? sv.getScrollY() : -1;
+                    int viewH = sv != null ? sv.getHeight() : -1;
+                    int contentH = sv != null && sv.getChildCount() > 0 ? sv.getChildAt(0).getHeight() : -1;
+                    int lines = result != null ? result.getLineCount() : -1;
+                    StringBuilder shown = new StringBuilder();
+                    placeShown(shown, installLine, "install");
+                    placeShown(shown, keyBtnRowView, "keys");
+                    placeShown(shown, resumeAlt, "alt");
+                    placeShown(shown, addPhoneLink, "addphone");
+                    placeShown(shown, simUnlockLink, "sim");
+                    placeShown(shown, noticeBanner, "notice");
+                    placeShown(shown, otaBanner, "ota");
+                    String below = shown.toString();
+                    android.util.Log.i("NowhereChooser", PinPadState.placeLine(why, top, scroll, viewH, contentH, lines, below));
+                } catch (Throwable ignore) {}
+            });
+        } catch (Throwable ignore) {}
+    }
+
+    /** NWP-20270101-15: appends the fixed {@code label} of a VISIBLE view to logPinPadPlace's comma list. */
+    private static void placeShown(StringBuilder out, View v, String label) {
+        if (v == null || v.getVisibility() != View.VISIBLE) return;
+        if (out.length() > 0) out.append(',');
+        out.append(label);
+    }
+
     /** NWP-20261218-17: empty the pad, drop the PIN an attempt took, and turn the eye off. A screen-off
      *  (clearSignInFields), leaving resume mode, a wrong PIN and a resume that switched in all call it. */
     private void clearPinPad() {
@@ -5269,6 +5411,7 @@ public class ChooserActivity extends Activity {
             return;
         }
         resumeBusy = true; sResumeBusy = true;
+        cancelRevealReask(); // NWP-20270101-14: a resume owns the screen now
         // #v: give resume the login gate's submit treatment -- disable the WHOLE form (not just the button) + hide
         // the keyboard. The Retry/Cancel row is a security-KEY affordance only (USB insert / NFC tap need a manual
         // re-run) -- show it for a key resume, hide it for a passphrase-/PIN-only one (a wrong pass re-enables the
@@ -5964,7 +6107,9 @@ public class ChooserActivity extends Activity {
             runOnUiThread(() -> { if (result != null) { result.setTextColor(ACCENT); result.setText("Finishing up…"); } });
             return;
         }
+        cancelRevealReask(); // NWP-20270101-14: a sign-in or create owns the screen now
         final long tapAt = android.os.SystemClock.elapsedRealtime();
+        signinTapAt = tapAt; // NWP-20270103-09: the sign-in estimate's time left counts from here
         runOnUiThread(() -> {
             lockGateForm(true);
             hideKeyboard();
@@ -6337,7 +6482,7 @@ public class ChooserActivity extends Activity {
                 final java.util.Set<String> ownedLbls = ownedLabels(name, pw); // per-line clear: only THIS profile's SIM-line notices get cleared at switch-in
                 switched[0] = true; // NWP-20260820-30: set HERE, synchronously, before the post -- the finally may run first
                 // NWP-20261211-16: SigninHomeClock times the tap to the switch landing, once; a refused switch disarms it.
-                runOnUiThread(() -> { switchingIn = true; switchingInAt = android.os.SystemClock.uptimeMillis(); signinWorkerRunning = false; switchingInCreate = isCreate; lockGate(false); SigninHomeClock.arm(uid, tapAt, createMs, android.os.SystemClock.elapsedRealtime()); if (!switchToUser(uid, ownedLbls)) SigninHomeClock.disarm(); finish(); }); // #50: cover the switch-in flash
+                runOnUiThread(() -> { switchingIn = true; switchingInAt = android.os.SystemClock.uptimeMillis(); signinWorkerRunning = false; switchingInCreate = isCreate; lockGate(false); SigninHomeClock.arm(uid, tapAt, createMs, android.os.SystemClock.elapsedRealtime(), isCreate); if (!switchToUser(uid, ownedLbls)) SigninHomeClock.disarm(); finish(); }); // #50: cover the switch-in flash
                 // L1 (DIA-20260623-13): DON'T set the session credential now -- enrolling a lockscreen
                 // credential LOCKS the screen, which would dump the user (who just authenticated at the gate)
                 // straight onto a lockscreen (the "double passphrase" / brief-home-then-lock you saw). Instead
@@ -9833,7 +9978,10 @@ public class ChooserActivity extends Activity {
                 } else if ("NOKEY".equals(kind)) result = "NOKEY";
                 else if ("NET".equals(kind)) result = "NET"; // the store did not answer: not a verdict on the name or passphrase
                 else result = "NONE"; // NONE / NOSTORE / wrong creds -> blind: don't say which
-                if ("OK".equals(result)) reapplyLiveTelVerdict(); // NWP-20261005-12: a session signed in now takes the new verdict
+                if ("OK".equals(result)) {
+                    reapplyLiveTelVerdict(); // NWP-20261005-12: a session signed in now takes the new verdict
+                    SmsDeliverReceiver.relabelUnbound(this, TelSub.simTag(iccid), sent[0], sent[1]); // NWP-20270102-25: the gate's line names the binding
+                }
                 runOnUiThread(() -> {
                     bind.setEnabled(true);
                     if ("OK".equals(result)) {
@@ -11336,7 +11484,7 @@ public class ChooserActivity extends Activity {
     }
 
     /** Send ROAM-IN and read the streamed reply: "PROGRESS <phase> <done> <total>" lines drive the restore
-     *  bar; the first non-PROGRESS line is the verdict ("OK <uid>" | "BLANK"). Falls back gracefully (no
+     *  bar, "LASTSEAL <ts>" and "SIGNINEST <lo> <hi>" (NWP-20270103-09) set fields; the first other line is the verdict ("OK <uid>" | "BLANK"). Falls back gracefully (no
      *  progress lines for a tiny/instant restore -> the verdict arrives directly). */
     private String roamInStreaming(String name, String pw, int uid, String keyMode) {
         LocalSocket s = DaemonSocket.connect(); // #77: bounded connect; the streamed read below has its own long cap
@@ -11359,6 +11507,7 @@ public class ChooserActivity extends Activity {
             os.flush();
             BufferedReader br = new BufferedReader(new InputStreamReader(s.getInputStream(), "UTF-8"));
             lastSealTs = 0;
+            signinEstLo = 0; signinEstHi = 0; // NWP-20270103-09: one range per sign-in
             runOnUiThread(() -> { restoreBarLabel = null; restoreBarPct = 0; }); // NWP-20261208-30: one bar reset per sign-in
             String line, verdict = "";
             while ((line = br.readLine()) != null) {
@@ -11367,6 +11516,17 @@ public class ChooserActivity extends Activity {
                     onRestoreProgress(line.substring("PROGRESS ".length()));
                 } else if (line.startsWith("LASTSEAL ")) {
                     try { lastSealTs = Long.parseLong(line.substring("LASTSEAL ".length()).trim()); } catch (Throwable ignore) {}
+                } else if (line.equals("SIGNINEST") || line.startsWith("SIGNINEST ")) {
+                    // NWP-20270103-09: the range, before the PROGRESS line it rides with. A bad line is ignored, never
+                    // the verdict, so this branch stays above the verdict branch. The trim above turns an empty
+                    // "SIGNINEST " into a bare "SIGNINEST", so the branch takes the bare word too.
+                    String[] e = line.substring("SIGNINEST".length()).trim().split(" ");
+                    if (e.length == 2) {
+                        try {
+                            long lo = Long.parseLong(e[0]), hi = Long.parseLong(e[1]);
+                            if (lo > 0 && hi > lo) { signinEstLo = lo; signinEstHi = hi; }
+                        } catch (NumberFormatException ignore) {}
+                    }
                 } else if (!line.isEmpty()) {
                     verdict = line;
                     break;
@@ -11382,7 +11542,9 @@ public class ChooserActivity extends Activity {
     }
 
     /** Drive the bar from a "<phase> <done> <total>" progress line. NWP-20261208-30: within one label the bar never goes
-     *  back (RestorePhase.hold), so a scope's tail that restarts its count continues that scope's bar. */
+     *  back (RestorePhase.hold), so a scope's tail that restarts its count continues that scope's bar. NWP-20270103-09:
+     *  the result line adds the sign-in's time left (RestorePhase.signinEstLine) when the daemon sent a range. It changes
+     *  only with a PROGRESS line (the worker re-sends its last one about every 10 s), so it is never a ticking count. */
     private void onRestoreProgress(String s) {
         sawRestoreProgress = true; // #70/#75: any progress means the creds were accepted + the restore started
         String[] p = s.split("\\s+");
@@ -11402,7 +11564,9 @@ public class ChooserActivity extends Activity {
             progressBar.setVisibility(View.VISIBLE);
             progressBar.setProgress(shown);
             result.setTextColor(ACCENT);
-            result.setText(RestorePhase.label(phase, false) + " — " + shown + "%");
+            String est = RestorePhase.signinEstLine(signinEstLo, signinEstHi,
+                    android.os.SystemClock.elapsedRealtime() - signinTapAt); // NWP-20270103-09: "" when no range
+            result.setText(RestorePhase.label(phase, false) + " — " + shown + "%" + (est.isEmpty() ? "" : " · " + est));
             // NWP-20261027-11: mirrorCreate paints only while the creating screen is up, and that screen is up only
             // after a create's recovery-code screen -- a create's first sign-in restores the vault it just wrote, so
             // its text says "Setting up". A login that auto-migrates a legacy profile reaches showRecoveryCode only
@@ -11599,7 +11763,8 @@ public class ChooserActivity extends Activity {
      *  brightness and mode again, and shows the gate's own view closed: the panel one height up, the scrim clear
      *  (NWP-20261225-13). Returns false when it refused. Never the system shade. UI thread. NWP-20261225-14: it reads
      *  the Wi-Fi and Airplane mode tiles again too (readShadeTiles), and from then on hears Wi-Fi state changes
-     *  (listenShadeWifi). */
+     *  (listenShadeWifi). NWP-20270101-05: and the display's brightness changes (listenShadeBrightness), until the
+     *  shade ends GONE. */
     private boolean prepareGateShade() {
         if (!GateShade.mayOpen(gateFormLocked)) return false;
         if (gateShade == null || gateShadePanel == null || gateShadeScrim == null) return false;
@@ -11609,6 +11774,7 @@ public class ChooserActivity extends Activity {
         gateShadeScrim.setAlpha(0f);
         readShadeTiles();
         listenShadeWifi();
+        listenShadeBrightness();
         gateShade.setVisibility(View.VISIBLE);
         gateShade.bringToFront();
         return true;
@@ -11664,9 +11830,10 @@ public class ChooserActivity extends Activity {
         }
         if (GateShade.PULL_END.equals(phase)) {
             shadePullGen = -1;
-            float fling = android.view.ViewConfiguration.get(this).getScaledMinimumFlingVelocity();
+            float fling = GateShade.FLING_DP_PER_S * getResources().getDisplayMetrics().density;
             settleGateShade(GateShade.releaseOpens(gateFormLocked,
-                    GateShade.dragFraction(h + gateShadePanel.getTranslationY(), h), vy, fling));
+                    GateShade.dragFraction(h + gateShadePanel.getTranslationY(), h),
+                    h + gateShadePanel.getTranslationY(), vy, fling, dp(GateShade.FLING_MIN_TRAVEL_DP)));
         } else if (GateShade.PULL_CANCEL.equals(phase)) {
             shadePullGen = -1;
             settleGateShade(false);
@@ -11708,30 +11875,136 @@ public class ChooserActivity extends Activity {
     }
 
     /** NWP-20261225-13: slides the shade open (translationY 0, the scrim at SCRIM_ALPHA) or closed (one height up, the
-     *  scrim clear, then GONE) over GateShade.SETTLE_MS. A closed shade only stops moving. UI thread. */
+     *  scrim clear, then GONE) over GateShade.SETTLE_MS. A closed shade only stops moving. UI thread. NWP-20270101-05:
+     *  a current close that ends GONE stops the brightness listener (stopShadeBrightness); a stale one does not. */
     private void settleGateShade(boolean open) {
         final int gen = holdGateShade();
         if (gateShade == null || gateShadePanel == null || gateShadeScrim == null) return;
         if (!open && gateShade.getVisibility() != View.VISIBLE) return;
         gateShadePanel.animate().translationY(open ? 0f : -gateShadeHeight()).setDuration(GateShade.SETTLE_MS)
-                .withEndAction(() -> { if (!open && gen == gateShadeGen) gateShade.setVisibility(View.GONE); });
+                .withEndAction(() -> { if (!open && gen == gateShadeGen) { gateShade.setVisibility(View.GONE); stopShadeBrightness(); } });
         gateShadeScrim.animate().alpha(open ? GateShade.SCRIM_ALPHA : 0f).setDuration(GateShade.SETTLE_MS);
     }
 
-    /** NWP-20261224-07: sets the slider and Auto from user 0's Settings.System values, writing nothing. */
+    /** NWP-20261224-07: sets the slider and Auto from user 0's own setting, writing nothing. NWP-20270101-05: the bar
+     *  reads the display's BrightnessInfo, the level the screen shows now (Auto's included), on SystemUI's gamma curve
+     *  (GateShade.toBar), and keeps its minimum and maximum for the bar's writes; Auto reads SCREEN_BRIGHTNESS_MODE.
+     *  A failed or empty read leaves both as they were. No log carries a value. */
     private void readShadeBrightness() {
         if (shadeBrightness == null || shadeAuto == null) return;
-        int v = 128, mode = 0;
+        android.hardware.display.BrightnessInfo info = null;
+        int mode = 0;
         try {
-            v = android.provider.Settings.System.getInt(getContentResolver(), android.provider.Settings.System.SCREEN_BRIGHTNESS, 128);
+            info = getDisplay().getBrightnessInfo();
             mode = android.provider.Settings.System.getInt(getContentResolver(), android.provider.Settings.System.SCREEN_BRIGHTNESS_MODE, 0);
         } catch (Throwable t) {
-            android.util.Log.w("NowhereChooser", "gate shade: brightness not read");
+            info = null;
         }
+        if (info == null) {
+            android.util.Log.w("NowhereChooser", "gate shade: brightness not read");
+            return;
+        }
+        shadeBrightMin = info.brightnessMinimum;
+        shadeBrightMax = info.brightnessMaximum;
         shadeReading = true;
-        shadeBrightness.setProgress(GateShade.fromSetting(v));
-        shadeAuto.setChecked(mode == 1);
-        shadeReading = false;
+        try {
+            shadeBrightness.setProgress(GateShade.toBar(info.brightness, shadeBrightMin, shadeBrightMax));
+            shadeAuto.setChecked(mode == 1);
+        } finally {
+            shadeReading = false;
+        }
+    }
+
+    /** NWP-20270101-05: the bar's write while a finger moves it: the display shows the level at once and nothing is
+     *  stored (DisplayManager.setTemporaryBrightness, as SystemUI's BrightnessController does). Needs
+     *  CONTROL_DISPLAY_BRIGHTNESS. One fixed log on a failure. */
+    private void writeShadeBrightnessTemporary(int bar) {
+        try {
+            getSystemService(android.hardware.display.DisplayManager.class).setTemporaryBrightness(
+                    getDisplay().getDisplayId(), GateShade.toLinear(bar, shadeBrightMin, shadeBrightMax));
+        } catch (Throwable t) {
+            android.util.Log.w("NowhereChooser", "gate shade: brightness not written");
+        }
+    }
+
+    /** NWP-20270101-05: the bar's write on release: DisplayManager.setBrightness, as SystemUI's BrightnessController
+     *  does in both modes. In Auto the display controller takes it as the user's adjustment of the auto level, so a
+     *  drag nudges Auto. One fixed log on a failure. */
+    private void writeShadeBrightness(int bar) {
+        try {
+            getSystemService(android.hardware.display.DisplayManager.class).setBrightness(
+                    getDisplay().getDisplayId(), GateShade.toLinear(bar, shadeBrightMin, shadeBrightMax));
+        } catch (Throwable t) {
+            android.util.Log.w("NowhereChooser", "gate shade: brightness not written");
+        }
+    }
+
+    /** NWP-20270101-05: from the shade's open until it ends GONE, the bar follows the display's brightness, so Auto's
+     *  own moves show. Started once by prepareGateShade, on the main thread. The plain registerDisplayListener does
+     *  not deliver brightness changes, and the brightness subscription differs between the two editions' trees, so it
+     *  is found by reflection: (a) the field EVENT_TYPE_DISPLAY_BRIGHTNESS with registerDisplayListener(listener,
+     *  handler, long); else (b) the field PRIVATE_EVENT_FLAG_DISPLAY_BRIGHTNESS with registerDisplayListener(listener,
+     *  handler, long, long), whose first mask is EVENT_FLAG_DISPLAY_CHANGED; else (c) a SHADE_BRIGHT_POLL_MS timer
+     *  that re-reads while the shade is VISIBLE. A finger on the bar skips the re-read. Each route logs one fixed code. */
+    private void listenShadeBrightness() {
+        if (shadeBrightRx != null || shadeBrightPolling) return;
+        final android.hardware.display.DisplayManager dm = getSystemService(android.hardware.display.DisplayManager.class);
+        final android.hardware.display.DisplayManager.DisplayListener rx = new android.hardware.display.DisplayManager.DisplayListener() {
+            @Override public void onDisplayAdded(int id) {}
+            @Override public void onDisplayRemoved(int id) {}
+            @Override public void onDisplayChanged(int id) {
+                android.view.Display d = getDisplay();
+                if (d == null || id != d.getDisplayId()) return;
+                if (gateShade == null || gateShade.getVisibility() != View.VISIBLE || shadeTracking) return;
+                readShadeBrightness();
+            }
+        };
+        if (dm != null) {
+            try {
+                long brightness = ((Number) android.hardware.display.DisplayManager.class
+                        .getField("EVENT_TYPE_DISPLAY_BRIGHTNESS").get(null)).longValue();
+                java.lang.reflect.Method reg = android.hardware.display.DisplayManager.class.getMethod("registerDisplayListener",
+                        android.hardware.display.DisplayManager.DisplayListener.class, android.os.Handler.class, long.class);
+                reg.invoke(dm, rx, shadeBrightHandler, brightness);
+                shadeBrightRx = rx;
+                android.util.Log.i("NowhereChooser", "gate shade: brightness-route-a");
+                return;
+            } catch (Throwable t) {
+                shadeBrightRx = null;
+            }
+            try {
+                long brightness = ((Number) android.hardware.display.DisplayManager.class
+                        .getField("PRIVATE_EVENT_FLAG_DISPLAY_BRIGHTNESS").get(null)).longValue();
+                long changed = ((Number) android.hardware.display.DisplayManager.class
+                        .getField("EVENT_FLAG_DISPLAY_CHANGED").get(null)).longValue();
+                java.lang.reflect.Method reg = android.hardware.display.DisplayManager.class.getMethod("registerDisplayListener",
+                        android.hardware.display.DisplayManager.DisplayListener.class, android.os.Handler.class, long.class, long.class);
+                reg.invoke(dm, rx, shadeBrightHandler, changed, brightness);
+                shadeBrightRx = rx;
+                android.util.Log.i("NowhereChooser", "gate shade: brightness-route-b");
+                return;
+            } catch (Throwable t) {
+                shadeBrightRx = null;
+            }
+        }
+        shadeBrightPolling = true;
+        shadeBrightHandler.removeCallbacks(shadeBrightTick);
+        shadeBrightHandler.postDelayed(shadeBrightTick, SHADE_BRIGHT_POLL_MS);
+        android.util.Log.i("NowhereChooser", "gate shade: brightness-route-c");
+    }
+
+    /** NWP-20270101-05: ends what listenShadeBrightness started: unregisters the display listener and stops the timer
+     *  (its state cleared first, so a queued tick cannot post itself again). Where the shade ends GONE and in
+     *  onDestroy; safe when nothing runs. */
+    private void stopShadeBrightness() {
+        if (shadeBrightRx != null) {
+            try {
+                getSystemService(android.hardware.display.DisplayManager.class).unregisterDisplayListener(shadeBrightRx);
+            } catch (Throwable ignored) {}
+            shadeBrightRx = null;
+        }
+        shadeBrightPolling = false;
+        shadeBrightHandler.removeCallbacks(shadeBrightTick);
     }
 
     /** NWP-20261225-14: reads Wi-Fi and airplane mode again, each time the shade opens, and sets each tile that is
@@ -12047,21 +12320,23 @@ public class ChooserActivity extends Activity {
         bRow.setOrientation(LinearLayout.HORIZONTAL);
         bRow.setGravity(Gravity.CENTER_VERTICAL);
         shadeBrightness = new android.widget.SeekBar(this);
-        shadeBrightness.setMax(100);
+        shadeBrightness.setMax(GateShade.SLIDER_MAX);
         shadeBrightness.setContentDescription(GateShade.BRIGHTNESS);
         shadeBrightness.setProgressTintList(android.content.res.ColorStateList.valueOf(pal.accent));
         shadeBrightness.setThumbTintList(android.content.res.ColorStateList.valueOf(pal.accent));
         shadeBrightness.setOnSeekBarChangeListener(new android.widget.SeekBar.OnSeekBarChangeListener() {
             @Override public void onProgressChanged(android.widget.SeekBar sb, int p, boolean fromUser) {
                 if (!fromUser || shadeReading) return;
-                try {
-                    android.provider.Settings.System.putInt(getContentResolver(), android.provider.Settings.System.SCREEN_BRIGHTNESS, GateShade.toSetting(p));
-                } catch (Throwable t) {
-                    android.util.Log.w("NowhereChooser", "gate shade: brightness not written");
-                }
+                writeShadeBrightnessTemporary(p);
+                if (!shadeTracking) writeShadeBrightness(p); // a move with no finger held (a key, accessibility): stored at once, as SystemUI does
             }
-            @Override public void onStartTrackingTouch(android.widget.SeekBar sb) {}
-            @Override public void onStopTrackingTouch(android.widget.SeekBar sb) {}
+            @Override public void onStartTrackingTouch(android.widget.SeekBar sb) {
+                shadeTracking = true;
+            }
+            @Override public void onStopTrackingTouch(android.widget.SeekBar sb) {
+                shadeTracking = false;
+                writeShadeBrightness(sb.getProgress());
+            }
         });
         bRow.addView(shadeBrightness, new LinearLayout.LayoutParams(0, WRAP, 1f));
         TextView aLabel = new TextView(this);
@@ -12102,6 +12377,43 @@ public class ChooserActivity extends Activity {
      *  drag (GateShade.closesOnSwipe) and its release always settles closed (GateShade.releaseOpens), so a drag cannot
      *  cancel the close that lockGateForm started. A drag moves the panel from where it stood when the drag took it
      *  (startTy; GateShade.dragTranslation), so taking it mid-animation never makes it jump. */
+    /**
+     * NWP-20270101-18: a row of two items (start, then end) that stacks them when side by side they do not fit, so each
+     * keeps whole words at the largest font and display size. It measures both items on one line (UNSPECIFIED) and asks
+     * GateFit.stacks with its own width less its padding. Side by side (HORIZONTAL) it keeps the params it was built
+     * with: the start item takes what is left (width 0, weight 1), the end item wraps. Stacked (VERTICAL) both wrap,
+     * with no weight, and the end item aligns to the end. It changes the orientation and the params in place, only when
+     * the choice flips; the extra pass that setOrientation asks for gives the same choice, so it settles.
+     */
+    private static final class FitRow extends LinearLayout {
+        FitRow(Context c) { super(c); }
+
+        @Override protected void onMeasure(int widthSpec, int heightSpec) {
+            int mode = MeasureSpec.getMode(widthSpec);
+            if (getChildCount() == 2 && (mode == MeasureSpec.EXACTLY || mode == MeasureSpec.AT_MOST)) {
+                View start = getChildAt(0), end = getChildAt(1);
+                int free = MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED);
+                start.measure(free, free);
+                end.measure(free, free);
+                int startW = start.getVisibility() == View.GONE ? 0 : start.getMeasuredWidth();
+                int endW = end.getVisibility() == View.GONE ? 0 : end.getMeasuredWidth();
+                boolean stack = GateFit.stacks(startW, endW, MeasureSpec.getSize(widthSpec) - getPaddingLeft() - getPaddingRight());
+                int want = stack ? LinearLayout.VERTICAL : LinearLayout.HORIZONTAL;
+                if (getOrientation() != want) {
+                    setOrientation(want);
+                    LinearLayout.LayoutParams s = (LinearLayout.LayoutParams) start.getLayoutParams();
+                    LinearLayout.LayoutParams e = (LinearLayout.LayoutParams) end.getLayoutParams();
+                    s.width = stack ? LinearLayout.LayoutParams.WRAP_CONTENT : 0;
+                    s.weight = stack ? 0f : 1f;
+                    e.width = LinearLayout.LayoutParams.WRAP_CONTENT;
+                    e.weight = 0f;
+                    e.gravity = stack ? Gravity.END : -1;
+                }
+            }
+            super.onMeasure(widthSpec, heightSpec);
+        }
+    }
+
     private final class GateFrame extends android.widget.FrameLayout {
         private final boolean closing;
         private float downX, downY;
@@ -12158,8 +12470,8 @@ public class ChooserActivity extends Activity {
                 if (live) {
                     float vy = 0f;
                     if (vt != null) { vt.computeCurrentVelocity(1000); vy = vt.getYVelocity(pointer); }
-                    float fling = android.view.ViewConfiguration.get(getContext()).getScaledMinimumFlingVelocity();
-                    settleGateShade(GateShade.releaseOpens(gateFormLocked, GateShade.dragFraction(h + gateShadePanel.getTranslationY(), h), vy, fling));
+                    float fling = GateShade.FLING_DP_PER_S * getContext().getResources().getDisplayMetrics().density;
+                    settleGateShade(GateShade.releaseOpens(gateFormLocked, GateShade.dragFraction(h + gateShadePanel.getTranslationY(), h), h + gateShadePanel.getTranslationY(), vy, fling, dp(GateShade.FLING_MIN_TRAVEL_DP)));
                 }
                 swiped = false;
                 dropTracker();
@@ -14648,6 +14960,21 @@ public class ChooserActivity extends Activity {
             } else {
                 b.setProgress(0, 0, true); // prefetch or unknown size -> indeterminate "working" bar
             }
+            if (finished) {
+                // NWP-20270101-12, backlog row "The finished media notice, "Photos and files restored / Files for 1 app
+                // arrive when it is installed", names no app and does nothing when tapped, ...": a tap on the finished
+                // form opens Profile on Your apps, where the parked apps' Install is, and closes the notice. The
+                // PendingIntent is made on uc, the session user's context, as UpdateNoticeTap does: made on user 0's
+                // context, the tap would open Profile in the gate's user. The LOADING, PREFETCH and restoring forms get
+                // no content intent. The dedupe above (uid:heldApps) keeps a tapped notice from coming back for the
+                // same count.
+                b.setContentIntent(android.app.PendingIntent.getActivity(uc, MediaStatus.HELD_TAP_REQUEST,
+                        new Intent().setClassName(uc, "com.nowhere.chooser.ProfileActivity")
+                                .putExtra(LandingLine.EXTRA_OPEN, LandingLine.OPEN_YOUR_APPS)
+                                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP),
+                        android.app.PendingIntent.FLAG_UPDATE_CURRENT | android.app.PendingIntent.FLAG_IMMUTABLE));
+                b.setAutoCancel(true);
+            }
             nm.notify(NOTIF_MEDIA_ID, b.build());
             mediaFinishedPosted = finished ? uid + ":" + heldApps : null;
         } catch (Throwable t) {
@@ -16045,9 +16372,16 @@ public class ChooserActivity extends Activity {
                         break;
                     }
                     try { Thread.sleep(OtaUpdate.retryDelayMs(attempt)); }
-                    catch (InterruptedException ie) { runOnUiThread(() -> afterLogoffPreparing(false)); return; }
+                    catch (InterruptedException ie) {
+                        runOnUiThread(() -> afterLogoffPreparing(false));
+                        runOnUiThread(this::checkForOta);
+                        return;
+                    }
                 }
                 runOnUiThread(() -> afterLogoffPreparing(false)); // every exit: Settings or the outcome takes over
+                // NWP-20270101-08: the request has ended, so OTA-STATUS no longer says PREPARING: re-check, and a
+                // DROPPED, REFUSED or TIMEOUT brings the banner and the gear back while the update is still offered.
+                runOnUiThread(this::checkForOta);
                 android.util.Log.i("NowhereChooser", "sign out & install: " + outcome);
                 if ("STARTED".equals(outcome)) {
                     runOnUiThread(() -> {
@@ -16059,6 +16393,7 @@ public class ChooserActivity extends Activity {
                 if (!msg.isEmpty() && !sessionLive && !loginInProgress) showMsg(msg);
             } catch (Throwable t) {
                 runOnUiThread(() -> afterLogoffPreparing(false));
+                runOnUiThread(this::checkForOta);
                 android.util.Log.w("NowhereChooser", "maybeInstallAfterLogoff", t);
             }
         }, "nowhere-ota-after-logoff").start();
@@ -17251,6 +17586,8 @@ public class ChooserActivity extends Activity {
      *    the line's records are already deleted, so its hints would announce records that are gone;
      *  - a resume, through the same successful switch-in and the same owned-label scope (NWP-20261017-10);
      *    no caller passes null, which would cancel ALL.
+     *  A notice marked as the unassigned line's (nowhere_line "unbound") is matched as UNBOUND_LINE whatever its title
+     *  names, so one a bind re-titled is cleared by the owner inbox, never by the bound profile's sign-in (NWP-20270102-25).
      *  A scoped clear can leave OTHER lines' notices, so the banner is rebuilt from what is left, not hidden. */
     private void cancelTelNotices(java.util.Set<String> labels) {
         final java.util.Set<String> gone = new java.util.HashSet<>();
@@ -17261,7 +17598,8 @@ public class ChooserActivity extends Activity {
                 if (act != null) for (android.service.notification.StatusBarNotification sbn : act) {
                     if (sbn == null || sbn.getNotification() == null) continue;
                     if (!SmsDeliverReceiver.TEL_CHANNEL.equals(sbn.getNotification().getChannelId())) continue;
-                    if (labels != null && !labels.contains(noticeLabel(sbn))) continue; // a stranger's throwaway owns nothing
+                    // NWP-20270102-25: an unassigned-SIM notice a bind re-titled is still cleared as the unassigned line's.
+                    if (labels != null && !labels.contains(TelNoticeClear.clearLabel(noticeLabel(sbn), "unbound".equals(sbn.getNotification().extras.getString("nowhere_line", "")), SmsDeliverReceiver.UNBOUND_LINE))) continue; // a stranger's throwaway owns nothing
                     if (!sbn.getNotification().extras.getString("nowhere_class", "").isEmpty()) continue; // a loss notice: the arrival's only trace
                     nm.cancel(sbn.getTag(), sbn.getId());
                     gone.add(sbn.getKey());

@@ -28,6 +28,19 @@ var queuedSaveDeadline = sealRunExpiry
 // queuedSaveArmed: a waiter is running. Guarded by pendingReapMu, so six taps arm one waiter.
 var queuedSaveArmed bool
 
+// queuedSaveAfter is the running waiter's own after: the second from which it counts a save as the one it waits for.
+// Guarded by pendingReapMu and set with queuedSaveArmed. NWP-20270102-22 (RF-006): BUSY session-lock-queued carries
+// it on a second line, so the chooser follows the save the waiter counts, not one bounded by its own clock.
+var queuedSaveAfter int64
+
+// queuedSaveBase is lastSealStartedAt as read when the running waiter was armed, under the same pendingReapMu hold.
+// NWP-20270102-22 (RF-008, RF-009): a save dispatched since then (lastSealStartedAt above it) and announced at or after
+// the waiter's after is THE newer save, running or ended, and no other save is. BUSY session-lock-queued carries the
+// base beside after, so the chooser (BackupNowReply.newSave) applies the same rule to the same two numbers and follows
+// exactly the save the waiter drops for. A save that ran at the arm, or was dispatched in the base's own second, is
+// counted by neither: the waiter waits for it to end and starts the queued save, which the chooser then follows.
+var queuedSaveBase int64
+
 // queuedSaveStart is the waiter's Back up now, a hook for the tests. It is assigned in init because a package-level
 // initializer here is an initialization cycle: startQueuedBackup -> handleBackup -> runQueuedSave -> queuedSaveStart.
 var queuedSaveStart func(dest string) string
@@ -114,13 +127,20 @@ func backupJoinLocked(why string, after int64) (word string, queue bool) {
 	queue = queueFollowUp(after, sealRunKind, sealRunAt, armed)
 	if queue {
 		queuedSaveArmed = true
+		queuedSaveAfter = after
+		queuedSaveBase = lastSealStartedAt.Load()
 	}
 	return followUpWord(sealRunKind, armed, queue), queue
 }
 
 // queuedSaveStep is one waiter tick. Pure; the caller holds pendingReapMu and passes the globals in. landed is
-// lastLandedSealStartedAt, the announce stamp of the last save that landed.
-func queuedSaveStep(now time.Time, armedUID, liveUID, kind string, runAt time.Time, sealBusy bool, loginWin time.Time, userWaiting int32, landed, after int64) int {
+// lastLandedSealStartedAt, the announce stamp of the last save that landed. lastStart is lastSealStartedAt and base
+// its value when the waiter was armed (queuedSaveBase): a save dispatched since, announced at or after after, is the
+// newer save whether it still runs or already ended, landed or not (NWP-20270102-22, RF-008). It is the ONLY newer-save
+// rule: the waiter ticks every queuedSavePoll, so a rule on the live run (kind, runAt) dropped for a save it happened
+// to see running and started a second save for the same save when it failed between two ticks, and the chooser could
+// not tell which. kind and runAt still decide the sign-out drop and the busy wait.
+func queuedSaveStep(now time.Time, armedUID, liveUID, kind string, runAt time.Time, sealBusy bool, loginWin time.Time, userWaiting int32, landed, after, lastStart, base int64) int {
 	switch {
 	case liveUID != armedUID:
 		return queuedDropSessionEnded
@@ -128,7 +148,7 @@ func queuedSaveStep(now time.Time, armedUID, liveUID, kind string, runAt time.Ti
 		return queuedDropSignOut
 	case landed >= after:
 		return queuedDropLanded
-	case kind != "" && !runAt.IsZero() && runAt.Unix() >= after && now.Sub(runAt) <= sealRunExpiry:
+	case lastStart > base && lastStart >= after:
 		return queuedDropNewerSave
 	}
 	if backupBusyReason(now, sealBusy, loginWin, userWaiting, kind, runAt) != "" {
@@ -142,22 +162,28 @@ func queuedSaveStep(now time.Time, armedUID, liveUID, kind string, runAt time.Ti
 // sessionMu, as the waiter does. No live session, or a local-only one, queues nothing: the caller keeps its bare BUSY.
 // after is the tap's own second, so a save announced at or after the tap that lands or runs is the save the user
 // asked for, and the waiter drops (queuedSaveStep). startQueuedBackup's own TryLock keeps it waiting while the lock is
-// held. The flag is the join's, so a join and a session-lock tap together arm one waiter.
-func backupQueueAtSessionLock(dest string, now time.Time) (queued bool, word string) {
+// held. The flag is the join's, so a join and a session-lock tap together arm one waiter. after and base are the
+// running waiter's own (queuedSaveAfter, queuedSaveBase): this tap's when it armed the waiter, else the earlier tap's
+// or join's that did (NWP-20270102-22, RF-006, RF-009), and the reply carries both.
+func backupQueueAtSessionLock(dest string, now time.Time) (queued bool, word string, after, base int64) {
 	name, _, uid := readRoamSession(dest)
 	if name == "" || uid == "" || localOnlySession(dest) {
-		return false, ""
+		return false, "", 0, 0
 	}
 	pendingReapMu.Lock()
 	armed := queuedSaveArmed
-	queuedSaveArmed = true
+	if !armed {
+		queuedSaveArmed = true
+		queuedSaveAfter = now.Unix()
+		queuedSaveBase = lastSealStartedAt.Load()
+	}
+	after, base = queuedSaveAfter, queuedSaveBase
 	pendingReapMu.Unlock()
 	if armed {
-		return true, "already queued"
+		return true, "already queued", after, base
 	}
-	after := now.Unix()
 	goSafe("queued-backup", func() { runQueuedSave(dest, uid, after, "session-lock") })
-	return true, "queued"
+	return true, "queued", after, base
 }
 
 // runQueuedSave is the waiter: it holds no lock while it sleeps and no worker lane at all. The defer clears the flag
@@ -170,7 +196,11 @@ func runQueuedSave(dest, armedUID string, after int64, why string) {
 		pendingReapMu.Unlock()
 	}()
 	drop := func(why string) { fmt.Fprintf(os.Stderr, "[logind] queued save dropped: %s\n", why) }
+	pendingReapMu.Lock()
+	base := queuedSaveBase // set with the flag that armed this waiter; no other arm happens while it runs
+	pendingReapMu.Unlock()
 	deadline := time.Now().Add(queuedSaveDeadline)
+	settleLogged := false
 	for {
 		time.Sleep(queuedSavePoll)
 		now := time.Now()
@@ -180,11 +210,20 @@ func runQueuedSave(dest, armedUID string, after int64, why string) {
 		}
 		_, _, liveUID := readRoamSession(dest)
 		pendingReapMu.Lock()
-		step := queuedSaveStep(now, armedUID, liveUID, sealRunKind, sealRunAt, sealInFlight, loginSettleUntil, userOpWaiting.Load(), lastLandedSealStartedAt.Load(), after)
+		step := queuedSaveStep(now, armedUID, liveUID, sealRunKind, sealRunAt, sealInFlight, loginSettleUntil, userOpWaiting.Load(), lastLandedSealStartedAt.Load(), after, lastSealStartedAt.Load(), base)
 		pendingReapMu.Unlock()
 		switch step {
 		case queuedStepWait:
 		case queuedStepStart:
+			// NWP-20270101-03: the sign-in's settle for this user runs first, at most convergeSettleHoldMax past its
+			// deadline; the queued deadline still applies.
+			if convergeSettleHeld(armedUID, now) {
+				if !settleLogged {
+					settleLogged = true
+					fmt.Fprint(os.Stderr, "[logind] queued save waits for the sign-in's settle (NWP-20270101-03)\n")
+				}
+				continue
+			}
 			switch reply := queuedSaveStart(dest); {
 			case reply == "OK":
 				fmt.Fprintf(os.Stderr, "[logind] queued save started (%s)\n", why)

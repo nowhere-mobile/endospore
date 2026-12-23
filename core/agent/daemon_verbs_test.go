@@ -433,6 +433,7 @@ var chooserSender = map[string]senderSpec{
 	"fetchVerdict":         {files: []string{"StoreService.java"}},
 	"send":                 {files: []string{"WifiMirror.java"}},
 	"untilAnswered":        {files: []string{"SmsDeliverReceiver.java", "TelArrival.java"}},
+	"untilCap":             {files: []string{"SmsDeliverReceiver.java"}},
 	"run":                  {files: []string{"ProfileActivity.java"}, qual: "NfcFido2", arg: 1},
 	"armGate":              {files: []string{"ChooserActivity.java"}, qual: "NfcFido2", arg: 1},
 }
@@ -494,6 +495,7 @@ var opaqueAllowed = map[string][]string{
 	"StoreService.java#lenReply":             {},
 	"StoreService.java#fetchVerdict":         {},
 	"TelArrival.java#untilAnswered":          {},
+	"TelArrival.java#untilCap":               {}, // a text's attempts to its cap (NWP-20270102-09): untilAnswered with its own request
 	"UnarchiveService.java#daemon":           {},
 	"WifiMirror.java#send":                   {},
 	"NfcFido2.java#shuttle":                  {},
@@ -572,8 +574,10 @@ var opaqueAllowed = map[string][]string{
 	"ChooserActivity.java#evictRecheck": {"EVICT-RECHECK", "EVICT-RECHECK-SAVED"},
 	// The passphrase change: changeOwnerPass sends what OwnerPassChange.rewrapRequest built, "OWNER-KEY-REWRAP\nv1\n..." (NWP-20261022-01).
 	"ChooserActivity.java#changeOwnerPass": {"OWNER-KEY-REWRAP"},
-	// The arrival: TelArrival.telRequest / mmsRequest build "SEAL-TEL\nv2\n..." and "SEAL-MMS\nv2\n...".
+	// The arrival: TelArrival.telRequest / mmsRequest build "SEAL-TEL\nv2\n..." and "SEAL-MMS\nv2\n...". sealLate
+	// resends a text's SEAL-TEL once a minute after its 10-minute cap (NWP-20270102-09).
 	"SmsDeliverReceiver.java#sealAndNotify":    {"SEAL-TEL"},
+	"SmsDeliverReceiver.java#sealLate":         {"SEAL-TEL"},
 	"SmsDeliverReceiver.java#sealMmsAndNotify": {"SEAL-MMS"},
 	// The Auto sweep's per-app outcome: SweepOutcome.request(i, n, token, ms) builds "AUTO-SWEEP-APP\n<i>\n<n>\n<token>\n<ms>\n",
 	// sent once per app and once for a sign-out's stop (NWP-20261113-17).

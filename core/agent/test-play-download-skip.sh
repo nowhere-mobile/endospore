@@ -2,14 +2,18 @@
 # test-play-download-skip.sh [--mutate] -- NWP-20261102-01 (Q076): Play's download cache
 # (com.android.vending/files/phonesky-download-service) is skipped by every seal walker and priced for the shrink guard,
 # while an old head's deferred records there follow the existing fetched-then-gone carry rule (carried until the sign-in
-# heal handled them, never dropped unfetched). Runs the focused Go tests; --mutate applies each mutant to a pristine
-# copy of the source (restored on exit) and requires a real `--- FAIL`: a mutant that does not apply, or that does not
-# compile, is a failure, never a conviction.
+# heal handled them, never dropped unfetched). NWP-20270104-05 (docs/product-decisions.md, 2026-12-20, saves stop
+# carrying app caches): an app's cache/ and code_cache/ keep only their directory entries in walkChunks, tarDirTo and
+# converge's local digest walk, priced for the shrink guard; unlike Play's cache, an old head's deferred record inside
+# one is DROPPED by the carry (a deliberate exclusion); the exception list appCacheKeepPkgs ships empty. Runs the
+# focused Go tests; --mutate applies each of the 16 mutants (P1-P6, P3b, A1-A9) to a pristine copy of the source
+# (restored on exit) and requires a real `--- FAIL`: a mutant that does not apply, or that does not compile, is a
+# failure, never a conviction.
 set -uo pipefail
 cd "$(dirname "$0")" || exit 2
 . ./suite-report.sh
 W=$(mktemp -d) || exit 2
-FILES="media_server.go incremental_seal.go main.go"
+FILES="media_server.go incremental_seal.go main.go seal_app_cache.go converge.go"
 restore() {
   local f
   for f in $FILES; do [ -f "$W/$f.orig" ] && cp "$W/$f.orig" "$f"; done
@@ -19,7 +23,7 @@ for f in $FILES; do cp "$f" "$W/$f.orig" || exit 2; done
 trap 'restore; rm -rf "$W"' EXIT
 export GOTMPDIR="$W" TMPDIR="$W"
 
-RUN='PlayDownload'
+RUN='PlayDownload|AppCache'
 out=$(go test -count=1 -run "$RUN" . 2>&1); rc=$?
 report_plain_run "$rc" "$out" || exit 1
 [ "${1:-}" = "--mutate" ] || exit 0
@@ -61,5 +65,23 @@ mutate "P5: the carry's healHandled arm is removed (a fetched record is still ca
 t = t.replace('if healHandled[rel] {', 'if false && healHandled[rel] {', 1)"
 mutate "P6: an unconditional isPlayDownloadPath drop is added to the carry (an unfetched record is dropped)" main.go TestPlayDownloadDeferredCarriedUntilHealed "
 t = t.replace('if healHandled[rel] {', 'if isPlayDownloadPath(rel) {\n\t\t\t\tcontinue\n\t\t\t}\n\t\t\tif healHandled[rel] {', 1)"
+mutate "A1: walkChunks' app cache skip is removed" incremental_seal.go TestAppCacheWalk "
+t = t.replace('if cacheDir, _ := isAppCacheRel(rel); cacheDir {', 'if cacheDir, _ := isAppCacheRel(rel); false \x26\x26 cacheDir {', 1)"
+mutate "A2: walkChunks does not visit the app cache folder's own entry" incremental_seal.go TestAppCacheRestore "
+t = t.replace('\t\t\t\tvisit(p, rel, info)\n\t\t\t\tdropped += subtreeBytes(p)\n', '\t\t\t\tdropped += subtreeBytes(p)\n', 1)"
+mutate "A3: walkChunks does not price the app cache folder's contents" incremental_seal.go TestAppCacheWalk "
+t = t.replace('\t\t\t\tvisit(p, rel, info)\n\t\t\t\tdropped += subtreeBytes(p)\n', '\t\t\t\tvisit(p, rel, info)\n', 1)"
+mutate "A4: tarDirTo's app cache skip is removed" main.go TestAppCacheWalk "
+t = t.replace('if cacheDir, _ := isAppCacheRel(rel); info.IsDir() \x26\x26 cacheDir {', 'if cacheDir, _ := isAppCacheRel(rel); false \x26\x26 cacheDir {', 1)"
+mutate "A5: the predicate matches any cache component" seal_app_cache.go TestAppCacheRel "
+t = t.replace('\tpkg, held, next := sealWriterParts(rel)\n', '\tfor i, c := range strings.Split(rel, \x22/\x22) {\n\t\tif n := len(strings.Split(rel, \x22/\x22)); c == \x22cache\x22 || c == \x22code_cache\x22 {\n\t\t\treturn i == n-1, i < n-1\n\t\t}\n\t}\n\tpkg, held, next := sealWriterParts(rel)\n', 1)"
+mutate "A6: the predicate ignores the keep list" seal_app_cache.go TestAppCacheKeepListShipsEmpty "
+t = t.replace('|| appCacheKeepPkgs[pkg] {', '|| false \x26\x26 appCacheKeepPkgs[pkg] {', 1)"
+mutate "A7: the carry's app cache drop is removed (an old head's cache record is carried)" main.go TestAppCacheCarry "
+t = t.replace('if _, inCache := isAppCacheRel(rel); inCache {', 'if _, inCache := isAppCacheRel(rel); false \x26\x26 inCache {', 1)"
+mutate "A8: converge's local digest walk reads app cache contents" converge.go TestAppCacheConvergeDigest "
+t = t.replace('if cacheDir, _ := isAppCacheRel(rel); info.IsDir() \x26\x26 cacheDir {', 'if cacheDir, _ := isAppCacheRel(rel); false \x26\x26 cacheDir {', 1)"
+mutate "A9: the exception list ships a package" seal_app_cache.go TestAppCacheKeepListShipsEmpty "
+t = t.replace('var appCacheKeepPkgs = map[string]bool{}', 'var appCacheKeepPkgs = map[string]bool{\x22com.example.shipped\x22: true}', 1)"
 [ "$FAILS" = 0 ] || { echo "$FAILS mutant(s) not convicted"; exit 1; }
 echo "$N mutants convicted"

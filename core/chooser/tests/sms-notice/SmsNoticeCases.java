@@ -391,15 +391,50 @@ public final class SmsNoticeCases {
         check("lookup: not for a blank number", !Lifted.lookUpSender("  ", 10), "");
         check("lookup: not for no number", !Lifted.lookUpSender(null, 10), "");
 
+        // ---- duplicateNoticeClass: which session-SMS-app notice duplicates ours (NWP-20270102-16) ----
+        final String SEC = MSG + ":secondaryuser";
+        dup("D1 the secondary-user notice, no category, channel 76", MSG, SEC, null, "76", "secondaryuser");
+        dup("D2 a message-category notice", MSG, "x", "msg", "76", "message");
+        dup("D3 a conversation channel, any case", MSG, null, null, "Conversation_1", "conversation");
+        dup("D4 another tag of the app, no category, channel 76", MSG, MSG + ":error:3", null, "76", "");
+        dup("D5 another package, whatever it carries", "com.other.app", SEC, "msg", "conversation", "");
+        dup("D6 nulls everywhere", null, null, null, null, "");
+        dup("D7 the tag matched exactly, not by prefix", MSG, SEC + ":9", null, "76", "");
+
         manifestChecks(args[0], comps);
         drawableChecks(args[0]);
         messageDrawableChecks(args[0]);
         pinChecks(args[1], args[2]);
         unknownRecordChecks(args[1]);
         gateHandOffChecks(args[1]);
+        suppressorControlChecks(args[1]);
 
         System.out.println(runs + " checks, " + fails + " failed");
         if (fails > 0) System.exit(1);
+    }
+
+    // NWP-20270102-16: one duplicateNoticeClass case; a throw is a failed case, never a crash of the run.
+    static void dup(String name, String pkg, String tag, String category, String channel, String want) {
+        String got;
+        try { got = Lifted.duplicateNoticeClass(pkg, tag, category, channel); } catch (Throwable t) { got = "threw " + t; }
+        check("dup: " + name, want.equals(got), got);
+    }
+
+    // NWP-20270102-16: cancelIfBugleMessage (comments and literals blanked) asks duplicateNoticeClass once and cancels
+    // through cancelNotification(sbn.getKey()) once -- its pin holds the text, this holds the two calls by count.
+    static void suppressorControlChecks(String srcDir) throws Exception {
+        String raw = new String(java.nio.file.Files.readAllBytes(new java.io.File(srcDir, "MessagingSuppressor.java").toPath()),
+                java.nio.charset.StandardCharsets.UTF_8);
+        String src = blank(raw);
+        final String U = "source: cancelIfBugleMessage: ";
+        int a = src.indexOf("private void cancelIfBugleMessage(");
+        int ob = a < 0 ? -1 : src.indexOf('{', a);
+        int cb = close(src, ob);
+        if (cb < 0) { check(U + "found 'private void cancelIfBugleMessage(' and its body", false, "missing"); return; }
+        String body = src.substring(ob, cb + 1);
+        check(U + "calls duplicateNoticeClass( once", count(body, "duplicateNoticeClass(") == 1, count(body, "duplicateNoticeClass("));
+        check(U + "calls cancelNotification(sbn.getKey()) once", count(body, "cancelNotification(sbn.getKey())") == 1,
+                count(body, "cancelNotification(sbn.getKey())"));
     }
 
     // The components whose intent filters make the chooser a default-SMS-app candidate, read from the manifest, must be

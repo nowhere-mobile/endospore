@@ -6,10 +6,15 @@
 # a session's issue report carries them as health_* keys.
 # NWP-20261227-09 adds rule save-failing (health_save.go, health_save_test.go; it reads main.go and health_fix.go): FIRING
 # when the last 3 periodic saves failed or were refused, or no save completed for more than twice the save interval.
+# NWP-20270103-06: a landed save measures save-failing again at once (healthRecheckSave in health_save.go), G24-G28.
 #
 # Runs health_check_test.go, then the `healthprobe)` arm of nowhere_roamd.sh, extracted by anchor, under every shell found
 # (bash sh dash mksh). --mutate breaks each guard in turn; each mutant must be CONVICTED. A Go mutant needs a real
 # `--- FAIL`; one that fails to apply or compile is a failure. A shell mutant needs a failed assertion under EACH shell.
+# NWP-20270103-08: MUTJOBS=<n> (default 1, the serial run) judges n Go mutants at once through ci/mutjobs.sh. The
+# parent makes each mutant's package copy under $W (`mktemp -d -p "$W"`); its judge runs the tests there, scores them,
+# prints one verdict block and removes the copy. Each judge has its own copy under $W and nothing else, so the judges
+# share nothing; the verdicts print in declaration order. The Go verdicts are drained before the shell mutants run.
 set -uo pipefail
 cd "$(dirname "$0")"
 W=$(mktemp -d) || exit 2
@@ -99,15 +104,29 @@ done
 echo; echo "== Go mutants (each MUST be convicted) =="
 fails=0
 VC=$(cd ../vendor-common && pwd) || exit 2
+. ../../ci/mutjobs.sh || exit 2
+mj_init "$W/judge" || exit 2
+# judge <label> <copy root>: run the tests in the mutant's copy <R>/agent, print its verdict and the tests that failed
+# as one block, remove the copy; 0 only for a conviction. A job of mj_run.
+judge() {
+  local res mrc rc=1
+  res=$(cd "$2/agent" && go test -count=1 -timeout 180s -run "$TESTS" -v . 2>&1); mrc=$?
+  if score_mutant "$1" "$mrc" "$res"; then
+    sed -n 's/^--- FAIL: \([^ ]*\).*/      by \1/p' <<<"$res"
+    rc=0
+  fi
+  rm -rf "$2"
+  return "$rc"
+}
 # mut <label> <file> <regex> <replacement>: exactly one substitution in a package copy; needs a real `--- FAIL`, and the
 # tests that failed are printed. The copy is <R>/agent beside a link to the real ../vendor-common, which
 # TestHealthProbeIsWired reads.
 mut() {
-  local label=$1 file=$2 R P res mrc
-  R=$(mktemp -d -p "$W") || { fails=$((fails+1)); return; }
+  local label=$1 file=$2 R P
+  R=$(mktemp -d -p "$W") || { mj_now "  BROKEN    $label -- no temp dir" 1; return; }
   P="$R/agent"
-  { cp -a . "$P" && ln -s "$VC" "$R/vendor-common"; } || { fails=$((fails+1)); rm -rf "$R"; return; }
-  python3 - "$P/$file" "$3" "$4" <<'PY' || { echo "  INERT     $label -- the mutation did not apply"; fails=$((fails+1)); rm -rf "$R"; return; }
+  { cp -a . "$P" && ln -s "$VC" "$R/vendor-common"; } || { mj_now "  BROKEN    $label -- the copy failed" 1; rm -rf "$R"; return; }
+  python3 - "$P/$file" "$3" "$4" <<'PY' || { mj_now "  INERT     $label -- the mutation did not apply" 1; rm -rf "$R"; return; }
 import re, sys
 p, pat, repl = sys.argv[1:4]
 s = open(p).read()
@@ -115,13 +134,7 @@ n, k = re.subn(pat, lambda m: m.expand(repl), s, count=1)
 if k != 1 or n == s: sys.exit(1)
 open(p, 'w').write(n)
 PY
-  res=$(cd "$P" && go test -count=1 -timeout 180s -run "$TESTS" -v . 2>&1); mrc=$?
-  if score_mutant "$label" "$mrc" "$res"; then
-    sed -n 's/^--- FAIL: \([^ ]*\).*/      by \1/p' <<<"$res"
-  else
-    fails=$((fails+1))
-  fi
-  rm -rf "$R"
+  mj_run "$label" judge "$label" "$R"
 }
 
 mut "G1 15 minutes becomes 1 minute" health_check.go \
@@ -144,7 +157,7 @@ mut "G10 the clock keeps its monotonic reading" health_check.go \
 mut "G11 the streak needs 4" health_save.go 'const healthSaveFailStreak = 3' 'const healthSaveFailStreak = 4'
 mut "G12 the quiet time needs 3*interval" health_save.go 'case quiet > 2\*in\.interval && ' 'case quiet > 3*in.interval && '
 mut "G13 a landed save keeps the streak" health_save.go \
-  '(func saveHealthLanded\(now time\.Time\) \{\n\tsaveHealth\.Lock\(\)\n\tdefer saveHealth\.Unlock\(\)\n)\tsaveHealth\.failStreak = 0\n' '\1'
+  '(func saveHealthLanded\(now time\.Time\) \{\n\tsaveHealth\.Lock\(\)\n)\tsaveHealth\.failStreak = 0\n' '\1'
 mut "G14 the no-change skip does not settle" main.go \
   '\n\t\t\tsaveHealthSettled\(healthNow\(\)\) // NWP-20261227-09: an unchanged session is not a failed save' ''
 mut "G15 the save mode is ignored" health_save.go 'case in\.local \|\| in\.modeDefers:' 'case in.local:'
@@ -160,6 +173,16 @@ mut "G21 the two-cycle guard is dropped" health_save.go 'case quiet > 2\*in\.int
 mut "G22 the Fix is recorded whatever the verdict" health_save.go '\tif !firing \{\n\t\treturn false\n' '\tif false && !firing {\n\t\treturn false\n'
 mut "G23 a zero settledAt is not seeded" health_save.go \
   '\tif saveHealth\.settledAt\.IsZero\(\) \{\n\t\tsaveHealth\.settledAt = now\.Round\(0\)\n\t\}\n' ''
+# NWP-20270103-06: a landed save measures save-failing again at once (healthRecheckSave, saveHealthRecheckLoop).
+mut "G24 saveHealthLanded sends no signal" health_save.go \
+  '\tselect \{\n\tcase saveHealthRecheck <- struct\{\}\{\}:\n\tdefault:\n\t\}\n' ''
+mut "G25 the re-check keeps manualInFlight" health_save.go '\n\tin\.manualInFlight = false\n' '\n'
+mut "G26 the re-check applies nothing" health_save.go \
+  '\t\t\trule\.apply\(r, healthInputs\{save: in\}, now\)\n' '\t\t\t_ = in\n'
+mut "G27 the stale-sequence skip is removed" health_save.go '\tif in\.landed < r\.landed \{\n\t\treturn\n\t\}\n' ''
+mut "G28 the re-check sends a probe and counts a check" health_save.go \
+  '(\tin := saveHealthInputs\(dest, now\) // before healthMu)' '\thealthProbeWorker(dest, name, uid)\n\thealthMu.Lock()\n\thealthState.checks++\n\thealthMu.Unlock()\n\1'
+mj_drain; fails=$((fails + MJ_FAILS))
 
 echo; echo "== shell mutants (each MUST be convicted under each shell) =="
 # smut <label> <sed script>: a mutant of a copy of roamd must fail an assertion under every shell.

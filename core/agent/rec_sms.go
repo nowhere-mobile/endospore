@@ -38,7 +38,8 @@ package main
 // THE MEASUREMENT (§1, the #rec row):
 //
 //	rec base sms: rows=<n> dup=<n> field_bytes=<n> table_bytes=<n>
-//	rec base mms: rows=<n> dup=<n> field_bytes=<n> media=<n> table_bytes=<n>
+//	rec base mms: rows=<n> dup=<n> field_bytes=<n> media=<n> table_bytes=<n> media_msgs=<n> part_files=<n|?>
+//	              part_bytes=<bucket|?> part_max=<bucket|?>
 //
 // rows counts the input rows of the kind, duplicates included. field_bytes is the payload a `#rec` record would hold:
 // for an SMS its address and body bytes and the decimal lengths of its six integers; for an MMS its m_id bytes, the
@@ -46,6 +47,14 @@ package main
 // the media counts; table_bytes is the written file's size. With an absolute NOWHERE_SIGNIN_SUMMARY the same counts go
 // to the sign-in summary as `v=1 recbase kind=sms ...` and `v=1 recbase kind=mms ...` (signin_summary.go). A failure
 // prints ONE line, `rec base sms: unread <empty|parse|key|write>`.
+//
+// THE PART-BYTES MEASUREMENT (NWP-20270103-01; docs/multi-device-convergence.md: a `#rec` text record v2 that carries
+// part files is sized on it). media_msgs counts the MMS rows whose media count is above 0 (the ones v1 holds out,
+// rec_text_set.go). part_files, part_bytes and part_max come from roamd's NOWHERE_MMS_PARTS, one bounded stat of the
+// provider's app_parts dir (rec_base_sms): `none` (no dir) reads 0 0 0; `<files> <total> <largest>` reads the count
+// as is and the two sizes as recMmsBytesBucket's words; anything else (roamd's `unread`, an empty or unset value)
+// reads `?` for all three, and the raw value is never printed. The tail goes AFTER table_bytes, so a reader of the
+// leading fields is unaffected. The files are the whole profile's parts, not only the media MMS rows read here.
 //
 // PRIVACY: no line holds a number, a body, an identity, a digest, a profile or a path. Counts and fixed words only.
 //
@@ -324,6 +333,53 @@ func recSmsSummaryAppend(sms, mms string) {
 	_ = f.Close()
 }
 
+// recMmsBytesLadder is recMmsBytesBucket's fixed ladder: each word holds the sizes strictly below its bound.
+var recMmsBytesLadder = []struct {
+	lt   int64
+	word string
+}{
+	{16 << 10, "lt16k"}, {64 << 10, "lt64k"}, {256 << 10, "lt256k"}, {1 << 20, "lt1m"}, {4 << 20, "lt4m"},
+	{16 << 20, "lt16m"}, {64 << 20, "lt64m"}, {256 << 20, "lt256m"}, {1 << 30, "lt1g"},
+}
+
+// recMmsBytesBucket is a byte count's word on the fixed ladder 0, lt16k, lt64k, lt256k, lt1m, lt4m, lt16m, lt64m,
+// lt256m, lt1g, ge1g (k = 1024, each bound strict), so the report carries a size class, never an exact size.
+func recMmsBytesBucket(n int64) string {
+	if n <= 0 {
+		return "0"
+	}
+	for _, b := range recMmsBytesLadder {
+		if n < b.lt {
+			return b.word
+		}
+	}
+	return "ge1g"
+}
+
+// recMmsPartsMeasure reads roamd's NOWHERE_MMS_PARTS: `none` is 0 0 0; exactly three space-separated decimals of 1 to
+// 15 digits are the file count as is and the total and largest sizes bucketed; anything else is ? ? ?.
+func recMmsPartsMeasure(env string) (files, total, largest string) {
+	if env == "none" {
+		return "0", "0", "0"
+	}
+	f := strings.Split(env, " ")
+	if len(f) != 3 {
+		return "?", "?", "?"
+	}
+	var n [3]int64
+	for i, v := range f {
+		if len(v) == 0 || len(v) > 15 || strings.Trim(v, "0123456789") != "" {
+			return "?", "?", "?"
+		}
+		x, err := strconv.ParseInt(v, 10, 64)
+		if err != nil {
+			return "?", "?", "?"
+		}
+		n[i] = x
+	}
+	return f[0], recMmsBytesBucket(n[1]), recMmsBytesBucket(n[2])
+}
+
 // recSmsRun is the rec-base verb's sms kind, after recBaseRun's flag and argument checks. It returns 0 when both
 // tables were written and 1 unread.
 func recSmsRun(base, bare, pass string, in io.Reader, out io.Writer) int {
@@ -365,16 +421,21 @@ func recSmsRun(base, bare, pass string, in io.Reader, out io.Writer) int {
 	if err != nil {
 		return unread("write")
 	}
-	var sfb, mfb, media int64
+	var sfb, mfb, media, mediaMsgs int64
 	for _, r := range sms {
 		sfb += recSmsFieldBytes(r)
 	}
 	for _, r := range mms {
 		mfb += recMmsFieldBytes(r)
 		media += r.media
+		if r.media > 0 {
+			mediaMsgs++
+		}
 	}
+	pf, pb, px := recMmsPartsMeasure(os.Getenv("NOWHERE_MMS_PARTS"))
 	sl := fmt.Sprintf("rows=%d dup=%d field_bytes=%d table_bytes=%d", len(sms), sdup, sfb, ss.Size())
-	ml := fmt.Sprintf("rows=%d dup=%d field_bytes=%d media=%d table_bytes=%d", len(mms), mdup, mfb, media, sm.Size())
+	ml := fmt.Sprintf("rows=%d dup=%d field_bytes=%d media=%d table_bytes=%d media_msgs=%d part_files=%s part_bytes=%s part_max=%s",
+		len(mms), mdup, mfb, media, sm.Size(), mediaMsgs, pf, pb, px)
 	fmt.Fprintf(out, "rec base sms: %s\nrec base mms: %s\n", sl, ml)
 	recSmsSummaryAppend(sl, ml)
 	recPlanSigninText(out, bare, pass, mk, sms, mms, ts, fs, tm, fm) // NWP-20261228-04: the texts' merge-in plans (rec_text_wire.go)

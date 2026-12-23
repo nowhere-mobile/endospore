@@ -45,6 +45,6 @@ mut "S4 SIGNIN-SHOWN out of concurrentSafeCmd" main.go '\t\t"SIGNIN-SHOWN",\n\t\
 mut "S5 SIGNIN-SHOWN out of gateOnlyCmd" owner_key.go '"OTA-APPLY", "SIGNIN-SHOWN",' '"OTA-APPLY",'
 mut "S6 merged at session scope" signin_fail.go 'if !deviceScope \|\| status == nil \{' 'if status == nil {'
 mut "S7 hold computed as stall" signin_fail.go 'secs\(now\.Sub\(from\)\), secs\(now\.Sub\(t0\)\)' 'secs(now.Sub(from)), secs(now.Sub(from))'
-mut "S8 handleRoamIn's drop after the OTA refusal" main.go '(func handleRoamIn\(conn[^\n]*\n)(\t//[^\n]*\n\tdropSigninFail\(dest\)\n)(\tif refuseSignInDuringOta\(conn, dest\) \{[^\n]*\n\t\treturn\n\t\}\n)' '\1\3\2'
+mut "S8 handleRoamIn's drop after the OTA refusal" main.go '(func handleRoamIn\(conn[^\n]*\n)(\t//[^\n]*\n\tdropSigninFail\(dest\)\n(?:\t//[^\n]*\n|\t(?:defer )?signin(?:Home|Est)Forget\(dest\)\n)*)(\tif refuseSignInDuringOta\(conn, dest\) \{[^\n]*\n\t\treturn\n\t\}\n)' '\1\3\2'
 
 [ "$fails" -eq 0 ] && echo "== all mutations convicted" || { echo "== $fails mutation(s) not convicted"; exit 1; }

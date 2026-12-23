@@ -111,7 +111,7 @@ sources() {
     exit 1 unless $i == 1;
     my $p = () = $c =~ /hardFailedPkgs\.add\(/g; exit 1 unless $p == 1;
     exit 1 if $c =~ /hardFailed\+\+/;
-    exit($c =~ /if \(ok\) done\+\+; else if \(step == SweepBusy\.Step\.NEXT\) failed\+\+;\s*if \(!ok && step == SweepBusy\.Step\.NEXT && SweepFailNotice\.hard\(end\)\) hardFailedPkgs\.add\(pkg\);/ ? 0 : 1);' <<<"$sweep" || bad=1
+    exit($c =~ /if \(ok\) done\+\+; else if \(step == SweepBusy\.Step\.NEXT && !SweepOutcome\.STOPPED\.equals\(end\)\) failed\+\+;\s*if \(!ok && step == SweepBusy\.Step\.NEXT && SweepFailNotice\.hard\(end\)\) hardFailedPkgs\.add\(pkg\);/ ? 0 : 1);' <<<"$sweep" || bad=1
   pin S2 "the action is decided once, at the end, after ACTION_SWEEP_DONE and the older-copy line, on the re-check" '
     my $call = "SweepFailNotice.afterRecheck(work.size(), done, hardFailedPkgs.size(), hardFailed)";
     my $n = () = $c =~ /\Q$call\E/g; exit 1 unless $n == 1;

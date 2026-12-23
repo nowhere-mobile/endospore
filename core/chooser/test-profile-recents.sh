@@ -22,6 +22,16 @@
 #      BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE (never BEHAVIOR_DEFAULT) and logs a fixed text only;
 #   R8 onWindowFocusChanged calls super and hides again only when it has focus AND loggingOff;
 #   R9 ProfileActivity calls neither startLockTask nor startSystemLockTaskMode (pins what stays absent).
+# NWP-20270101-19, the same row's 2026-12-16 note (a swipe up during the cover showed the handle for about 2 s, the
+# transient bars): the cover also disables Home and Recents through StatusBarManager, so SystemUI draws no handle.
+#   R10 holdCoverBars calls coverBars.disable( with exactly DISABLE_HOME | DISABLE_RECENT (either order), never
+#       DISABLE_EXPAND or DISABLE_BACK, inside its try, and logs one fixed text only;
+#   R11 releaseCoverBars calls coverBars.disable(...DISABLE_NONE) under a null test of coverBars, and logs one fixed
+#       text only;
+#   R12 hideNavForCover calls holdCoverBars() and restoreNavAfterCover calls releaseCoverBars(), each before its
+#       SDK_INT guard, and onDestroy calls releaseCoverBars();
+#   R13 the "statusbar" service is fetched only inside holdCoverBars, into coverBars, and no other ProfileActivity
+#       method calls .disable( (one token: the release uses the hold's own instance).
 # Pins are per element and per method, never a manifest-wide count of excludeFromRecents.
 #
 # ⚠ IT FAILS WHEN THERE IS NO PYTHON3 (AND, FOR --mutate, NO PERL). IT NEVER SKIPS.
@@ -217,6 +227,63 @@ for call in ('startLockTask(', 'startSystemLockTaskMode('):
     if call in pa:
         bad.append('R9 ProfileActivity calls %s (no Lock Task and no pinning on the sign-out covers)' % call[:-1])
 
+# R10-R13 (NWP-20270101-19): the cover's Home and Recents disable, one StatusBarManager, one token.
+SBM = 'android.app.StatusBarManager.'
+def one_fixed_log(tag, sig, b):
+    if not re.search(FIXED_LOG, b) or len(re.findall(r'Log\.', b)) != 1:
+        bad.append('%s %s does not log one fixed text only in its catch' % (tag, sig))
+def disable_args(b):
+    # The argument text of each coverBars.disable( call in b, up to its matching parenthesis.
+    out = []
+    for m in re.finditer(r'coverBars\.disable\(', b):
+        i, depth = m.end(), 1
+        while i < len(b) and depth:
+            depth += {'(': 1, ')': -1}.get(b[i], 0); i += 1
+        out.append((m.start(), b[m.end():i - 1]))
+    return out
+hold = method(pa, 'private void holdCoverBars()')
+if not hold:
+    bad.append('R10 no holdCoverBars() in ProfileActivity')
+else:
+    calls = disable_args(hold)
+    tr = hold.find('try {'); ca = hold.find('catch (')
+    if len(calls) != 1:
+        bad.append('R10 holdCoverBars has %d coverBars.disable( call(s), want 1' % len(calls))
+    else:
+        at, arg = calls[0]
+        flags = sorted(x.strip().replace(SBM, '') for x in arg.split('|'))
+        if flags != ['DISABLE_HOME', 'DISABLE_RECENT']:
+            bad.append('R10 holdCoverBars disables %s, want exactly DISABLE_HOME | DISABLE_RECENT' % '|'.join(flags))
+        if tr < 0 or ca < 0 or not (tr < at < ca):
+            bad.append('R10 holdCoverBars does not call coverBars.disable( inside its try')
+    for f in ('DISABLE_EXPAND', 'DISABLE_BACK'):
+        if f in hold:
+            bad.append('R10 holdCoverBars names %s (Home and Recents only)' % f)
+    one_fixed_log('R10', 'holdCoverBars', hold)
+rel = method(pa, 'private void releaseCoverBars()')
+if not rel:
+    bad.append('R11 no releaseCoverBars() in ProfileActivity')
+else:
+    if not re.search(r'if \(coverBars != null\)\s*\{?\s*coverBars\.disable\(' + re.escape(SBM) + r'DISABLE_NONE\);', rel) \
+            or len(disable_args(rel)) != 1:
+        bad.append('R11 releaseCoverBars does not call coverBars.disable(DISABLE_NONE) once under if (coverBars != null)')
+    one_fixed_log('R11', 'releaseCoverBars', rel)
+for sig, call in (('private void hideNavForCover()', 'holdCoverBars();'),
+                  ('private void restoreNavAfterCover()', 'releaseCoverBars();')):
+    b = method(pa, sig); c = b.find(call); g = re.search(GUARD, b)
+    if c < 0 or (g and g.start() < c):
+        bad.append('R12 %s does not call %s before its SDK_INT guard' % (sig.split('(')[0].split()[-1], call))
+od = method(pa, 'protected void onDestroy()')
+if 'releaseCoverBars();' not in od:
+    bad.append('R12 onDestroy does not call releaseCoverBars();')
+fetch_re = re.compile(r'"statusbar"|STATUS_BAR_SERVICE|StatusBarManager\.class')
+if len(fetch_re.findall(pa)) != len(fetch_re.findall(hold)) or \
+        not re.search(r'coverBars\s*=\s*\(android\.app\.StatusBarManager\)\s*getSystemService\("statusbar"\);', hold):
+    bad.append('R13 the "statusbar" service is not fetched only inside holdCoverBars, into coverBars')
+nd = len(re.findall(r'\.disable\(', pa))
+if nd != len(re.findall(r'\.disable\(', hold)) + len(re.findall(r'\.disable\(', rel)):
+    bad.append('R13 a ProfileActivity method other than holdCoverBars and releaseCoverBars calls .disable(')
+
 for b in bad:
     print('  PIN   ' + b)
 print('ok' if not bad else 'FAILED (%d)' % len(bad))
@@ -293,6 +360,22 @@ mut "C4 (task M4) BEHAVIOR_DEFAULT instead of the transient behaviour in the hid
 mut "C5 (task M5) the focus re-hide without the loggingOff test (R8)" profile \
   's/if \(hasFocus && loggingOff\) hideNavForCover\(\);/if (hasFocus) hideNavForCover();/' R8 || fails=$((fails+1))
 mut "C6 (task M6) the SDK_INT guard dropped from the hide (R7)" profile \
-  's/(private void hideNavForCover\(\) \{\n)[ \t]*if \(android\.os\.Build\.VERSION\.SDK_INT < 30\) return;\n/$1/' R7 \
+  's/(private void hideNavForCover\(\) \{\n(?:[ \t]*holdCoverBars\(\);\n)?)[ \t]*if \(android\.os\.Build\.VERSION\.SDK_INT < 30\) return;\n/$1/' R7 \
   || fails=$((fails+1))
+# NWP-20270101-19: C7-C12, the cover's Home and Recents disable.
+mut "C7 the hold dropped from hideNavForCover (R12)" profile \
+  's/(private void hideNavForCover\(\) \{\n)[ \t]*holdCoverBars\(\);\n/$1/' R12 || fails=$((fails+1))
+mut "C8 the release dropped from restoreNavAfterCover (R12)" profile \
+  's/(private void restoreNavAfterCover\(\) \{\n)[ \t]*releaseCoverBars\(\);\n/$1/' R12 || fails=$((fails+1))
+mut "C9 the release dropped from onDestroy (R12)" profile \
+  's/(LIVE\.remove\(this\);\n[^\n]*\n)[ \t]*releaseCoverBars\(\);\n/$1/' R12 || fails=$((fails+1))
+mut "C10 DISABLE_RECENT dropped from the mask, the handle stays drawn (R10)" profile \
+  's/(coverBars\.disable\(android\.app\.StatusBarManager\.DISABLE_HOME)\s*\|\s*android\.app\.StatusBarManager\.DISABLE_RECENT\)/$1)/' \
+  R10 || fails=$((fails+1))
+mut "C11 the release on a fresh StatusBarManager instead of coverBars (R13)" profile \
+  's/coverBars\.disable\((android\.app\.StatusBarManager\.DISABLE_NONE\))/((android.app.StatusBarManager) getSystemService("statusbar")).disable($1/' \
+  R13 || fails=$((fails+1))
+mut "C12 DISABLE_EXPAND added to the mask (R10)" profile \
+  's/(\|\s*android\.app\.StatusBarManager\.DISABLE_RECENT)\);/$1 | android.app.StatusBarManager.DISABLE_EXPAND);/' \
+  R10 || fails=$((fails+1))
 [ "$fails" -eq 0 ] && echo "== all mutations convicted" || { echo "== $fails mutation(s) not convicted"; exit 1; }

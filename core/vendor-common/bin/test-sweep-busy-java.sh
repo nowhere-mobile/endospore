@@ -121,11 +121,11 @@ $mmem" || bad=1
   pin P3 "sweepAuto's loop calls SweepBusy.step once after the unlock, and its RETRY branch takes the SAME app (i--; continue;) without counting or sending" '
       my ($loop, $retry) = split /\n<<<SPLIT>>>\n/, $c;
       my $n = () = $loop =~ /SweepBusy\.step\(/g; exit 1 unless $n == 1;
-      $loop =~ /finally \{ MAT_LOCK\.unlock\(\); \}\s*SweepBusy\.Step step = SweepBusy\.step\(end, busyTries, busyWaited\);\s*if \(step == SweepBusy\.Step\.RETRY\) \{/s
+      $loop =~ /finally \{ matHoldable = false; MAT_LOCK\.unlock\(\); \}\s*SweepBusy\.Step step = SweepBusy\.step\(end, busyTries, busyWaited\);\s*if \(step == SweepBusy\.Step\.RETRY\) \{/s
         or exit 1;
       $retry =~ /\bi--;\s*continue;\s*\z/ or exit 1;
       exit 1 if $retry =~ /\bi\+\+|\bdone\+\+|\bfailed\+\+|SweepOutcome\.request\(|\bbreak;\s*\z/;
-      $loop =~ /if \(ok\) done\+\+; else if \(step == SweepBusy\.Step\.NEXT\) failed\+\+;/ or exit 1;
+      $loop =~ /if \(ok\) done\+\+; else if \(step == SweepBusy\.Step\.NEXT && !SweepOutcome\.STOPPED\.equals\(end\)\) failed\+\+;/ or exit 1;
       exit 0;' <<<"$loop
 <<<SPLIT>>>
 $retry" || bad=1
@@ -184,7 +184,7 @@ mut "S5 BUSY dropped from TOKENS" "$O" 's/, ERROR, BUSY, NEEDS_PLAY, OLDER_COPY 
 mut "S6 a busy MATERIALIZE-APP reply read as fetch-failed again" "$U" 's{if \(SweepBusy\.isBusy\(reply\)\) \{(?:\s*//[^\n]*)*\s*qDrop\(group\);\s*matEnd = SweepOutcome\.BUSY;\s*return false;\s*\}\s*}{}' P1 || fails=$((fails+1))
 mut "S7 the dep abort's busy arm removed" "$U" 's/^[ \t]*if \(depBusy\) \{ matEnd = SweepOutcome\.BUSY; return false; \}[^\n]*\n//m' P2 || fails=$((fails+1))
 mut "S8 the wait no longer checks SignOutGate" "$U" 's/for \(long left = w; left > 0 && !SignOutGate\.begun\(\)/for (long left = w; left > 0/' P4 || fails=$((fails+1))
-mut "S9 the STOP no longer qDrops the rest" "$U" 's/^[ \t]*qDrop\(SignOutGate\.rest\(work, i \+ 1\)\);\n//m' P5 || fails=$((fails+1))
+mut "S9 the STOP no longer qDrops the rest" "$U" 's/(if \(step == SweepBusy\.Step\.STOP\) \{\n(?:[ \t]*\/\/[^\n]*\n)*)[ \t]*qDrop\(SignOutGate\.rest\(work, i \+ 1\)\);\n/$1/' P5 || fails=$((fails+1))
 mut "S10 the schedule flattened to one constant" "$B" 's/return SCHEDULE_MS\[Math\.min\(attempt, SCHEDULE_MS\.length - 1\)\];/return 60_000L;/' B2 || fails=$((fails+1))
 mut "S11 the busy arm no longer qDrops its group" "$U" 's{(SweepBusy\.isBusy\(reply\)\)\s*\{(?:\s*//[^\n]*)*\s*)qDrop\(group\);\s*}{$1}' P1 || fails=$((fails+1))
 mut "S12 materializeMember no longer records a busy dep" "$U" 's/^[ \t]*depBusy = SweepBusy\.isBusy\(reply\);[^\n]*\n//m' P2 || fails=$((fails+1))

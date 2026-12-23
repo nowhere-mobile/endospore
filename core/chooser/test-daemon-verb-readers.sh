@@ -188,10 +188,10 @@ ProfileActivity:doDeleteSnapshot copy # DELETE-SNAPSHOT: SnapshotCopy, "busy rig
 ProfileActivity:doLogoffImpl ignored-safe # EXPECT-SHRINK and EXPECT-SHRINK-INFERRED: the seal is refused and the old head survives; the next logoff retries
 ProfileActivity:doRollback copy # ROLLBACK: SnapshotCopy, "busy right now, nothing was restored"
 ProfileActivity:endUnsaved copy # END-UNSAVED: endUnsavedReplyMessage
-ProfileActivity:openRelayCalls retry # RELAY-STATUS: four asks two seconds apart while BUSY or empty; RELAY-HERE: RelayCalls.untilNotBusy, 4 asks 2000 ms apart (NWP-20261228-11)
+ProfileActivity:openRelayCalls retry # RELAY-STATUS and RELAY-HERE: CallsWait.untilFree, asked 2000 ms apart while BUSY (up to 900 asks, 30 minutes, with WAIT_CHECK) or empty (4 asks), while the screen is shown (NWP-20270101-13)
 ProfileActivity:probeRelayCalls retry # RELAY-STATUS: RelayCalls.untilNotBusy, 4 asks 2000 ms apart (NWP-20261227-05)
-ProfileActivity:relayCallsRow copy # RELAY-PAIR / RELAY-OFF: RelayCalls.toggled gives REVERT, the switch flips back with RELAY_FAILED
-ProfileActivity:relayHereRow copy # RELAY-HERE-SET: RelayCalls.toggled gives REVERT, the switch flips back with RELAY_FAILED (NWP-20261228-11)
+ProfileActivity:relayCallsRow retry # RELAY-PAIR / RELAY-OFF: CallsWait.untilFree holds the change while BUSY (WAIT_SET, up to 900 asks 2000 ms apart) and sends it once the lock is free; a last reply RelayCalls.toggled reads as REVERT flips the switch back with RELAY_FAILED (NWP-20270101-13)
+ProfileActivity:relayHereRow retry # RELAY-HERE-SET: CallsWait.untilFree holds the change while BUSY (WAIT_SET, up to 900 asks 2000 ms apart) and sends it once the lock is free; a last reply RelayCalls.toggled reads as REVERT flips the switch back with RELAY_FAILED (NWP-20270101-13)
 ProfileActivity:rereadRelayHere retry # RELAY-STATUS and RELAY-HERE: RelayCalls.untilNotBusy, 4 asks 2000 ms apart each (NWP-20261227-05, NWP-20261228-11; rereadRelayCalls hands its re-read here)
 ProfileActivity:restartUnsaved copy # RESTART-UNSAVED: endUnsavedReplyMessage
 ProfileActivity:runTieVerb copy # SE-TIE / SE-UNTIE: TieCopy, "busy saving, nothing changed"

@@ -359,8 +359,9 @@ import had unbounded slack. The on-demand tap path removed that slack.
 - **`am force-stop` leaves the package STOPPED**, and AMS adds `FLAG_EXCLUDE_STOPPED_PACKAGES` to every
   broadcast — so the `CHECKIN` kick fired later in the *same* `odrestore` op would have been silently
   dropped, regressing the proven DIA-20260802-12 android_id bootstrap (and the next line logs
-  "checkin kicked" regardless). The kick now passes `--include-stopped-packages`, which also cold-starts
-  gms — what the kick wants anyway — and clears the stopped flag before `acct_reload`.
+  "checkin kicked" regardless). The kick now passes `--include-stopped-packages`, ~~which also cold-starts
+  gms — what the kick wants anyway — and clears the stopped flag before `acct_reload`~~
+  *(superseded by NWP-20261231-05: not shown on a device; see the backlog row)*.
 - **`keystore-roam.sh` skipped whenever its marker was present**, so applying it to an already-patched
   tree would have shipped a build *without* this fix while reporting success. The marker is now
   version-aware: it refuses, prints the revert command, and a post-patch check enforces that the version

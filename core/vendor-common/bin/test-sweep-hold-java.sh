@@ -29,6 +29,14 @@
 #   H15 (NWP-20261217-24, h62 #5) onCreate installs sendSweepHold as SweepHold's sink; sendSweepHold queues
 #       DaemonSocket.roundTrip(line, 2000) on one single-thread executor; sweepAuto, while not armed, seeds from a literal
 #       GET-SWEEP-HOLD before the held return, logs "hold seeded", and a by-hand start clears a seeded hold.
+#   H16 (NWP-20270101-10, backlog "A paused Auto sweep still let Play Store be staged and installed, ...") the hold
+#       also works inside one item's group: materializeLocked checks `matHoldable && SweepHold.held()` in the dep loop
+#       before qStart(dep) and again before the entry point's qStart(pkg); each drops the group, logs counts only, sets
+#       matEnd = SweepOutcome.STOPPED and returns false. matHoldable is set true only in sweepAuto's Auto loop,
+#       just before its materializeAndInstall call, and false in that try's finally, never in the remembered-tap loop.
+#       materializeAndInstall takes back the claim of a STOPPED end (never qFinish); sweepAuto counts STOPPED neither
+#       done nor failed, and after the card broadcast cuts the pass on a STOPPED end (qDrop of the rest, cut = true,
+#       break) with no condition on the index, so a last app pauses the card too.
 #   The cases also run five daemon-copy scenarios (send, seed-paused, seed-stopped, seed-after-pause, reject), each in
 #   a fresh JVM: V wire lines, K sends and arming, D seeds.
 #
@@ -155,10 +163,12 @@ h5() { # h5 <root>
 
 # sources <root>: H1-H13 over <root>'s chooser sources. Every check prints its own line and the next one still runs.
 sources() {
-  local r=$1 sweep start svc pause stop resume hold render row holdmode notice repause bad=0
+  local r=$1 sweep start svc pause stop resume hold render row holdmode notice repause mloc mand bad=0
   sweep=$(code "$r/$CH/UnarchiveService.java" "    private void sweepAuto(boolean byHand) {")
   start=$(code "$r/$CH/UnarchiveService.java" "    public int onStartCommand(Intent intent, int flags, int startId) {")
   repause=$(code "$r/$CH/UnarchiveService.java" "    private void repauseResumed() {")
+  mloc=$(code "$r/$CH/UnarchiveService.java" "    private boolean materializeLocked(String pkg, boolean quiet) {")
+  mand=$(code "$r/$CH/UnarchiveService.java" "    private boolean materializeAndInstall(String pkg, boolean quiet) {")
   row=$(code "$r/$CH/ProfileActivity.java" "    private LinearLayout installPendingRow(int n, boolean allowMetered, boolean onWifi, int mode) {")
   holdmode=$(code "$r/$CH/HoldRow.java" "    static int mode(")
   pause=$(code "$r/$CH/LandingNoticeActivity.java" "    private void tapPause() {")
@@ -320,6 +330,41 @@ $notice" || bad=1
       exit 0;' <<<"$sweep
 <<<SPLIT>>>
 $svc" || bad=1
+
+  # H16 prints the first part that fails, so a mutant's conviction is readable in the --mutate output.
+  pin H16 "a Pause or Stop holds an Auto item's group between members: the dep loop and the entry point check matHoldable, which only the Auto loop sets; a STOPPED end is taken back, not failed, and cuts the pass" '
+      my ($m, $a, $s, $f) = split /\n<<<SPLIT>>>\n/, $c, 4;
+      sub nok { print "  H16: $_[0]\n"; exit 1; }
+      my $hb = qr/if \(matHoldable && SweepHold\.held\(\)\) \{\s*qDrop\(group\);\s*android\.util\.Log\.i\(([^;]*)\);\s*matEnd = SweepOutcome\.STOPPED;\s*return false;\s*\}/;
+      $m =~ /for \(String dep : deps\) \{\s*$hb\s*qStart\(dep\);/ or nok("the dep loop does not check the hold before qStart(dep)");
+      my $dl = $1;
+      $m =~ /\}\s*$hb\s*qStart\(pkg\);/ or nok("the entry point does not check the hold before qStart(pkg)");
+      my $el = $1;
+      my $n = () = $m =~ /matHoldable && SweepHold\.held\(\)/g; $n == 2 or nok("materializeLocked has $n hold checks, want 2");
+      for my $l ($dl, $el) {
+        index($l, q{"#130 sweep: held inside a group -- "}) >= 0 or nok("a held line lost its text");
+        $l !~ /\b(?:pkg|dep|deps)\b|group\.get/ or nok("a held line names a package variable");
+      }
+      $f =~ /^\s*private static boolean matHoldable;$/m or nok("no private static boolean matHoldable;");
+      my $w = () = $f =~ /\bmatHoldable\s*=[^=]/g; $w == 2 or nok("matHoldable is written $w times, want 2");
+      $s =~ /try \{ matHoldable = true; ok = materializeAndInstall\(pkg, true\); end = matEnd; \}\s*catch \(Throwable t\) \{[^\n]*\}\s*finally \{ matHoldable = false; MAT_LOCK\.unlock\(\); \}/ or nok("the Auto loop does not set matHoldable around its call and reset it in the finally");
+      my $t = index($s, "for (int k = 0; k < remembered.size()"); my $tb = index($s, "if (tapLaneBusy) {");
+      ($t >= 0 && $tb > $t) or nok("no remembered-tap loop");
+      substr($s, $t, $tb - $t) !~ /\bmatHoldable\b/ or nok("the remembered-tap loop names matHoldable");
+      $a =~ /if \(!matRan \|\| SweepOutcome\.BUSY\.equals\(matEnd\) \|\| SweepOutcome\.STOPPED\.equals\(matEnd\)\)\s*qDrop\(java\.util\.Collections\.singletonList\(pkg\)\);\s*else qFinish\(pkg\);/ or nok("materializeAndInstall does not take back a STOPPED end");
+      $s =~ /if \(ok\) done\+\+; else if \(step == SweepBusy\.Step\.NEXT && !SweepOutcome\.STOPPED\.equals\(end\)\) failed\+\+;/ or nok("sweepAuto counts a STOPPED end failed");
+      my $k = () = $s =~ /failed\+\+/g; $k == 1 or nok("sweepAuto has $k failed++, want 1");
+      $s =~ /if \(SweepOutcome\.STOPPED\.equals\(end\)\) \{\s*qDrop\(SignOutGate\.rest\(work, i \+ 1\)\);\s*android\.util\.Log\.i\(([^;]*)\);\s*cut = true;\s*break;\s*\}\s*if \(step == SweepBusy\.Step\.STOP\) \{/ or nok("a STOPPED end does not cut the pass before the busy STOP branch");
+      my ($cl, $cp) = ($1, $-[0]);
+      $cl !~ /\bpkg\b/ or nok("the cut line names pkg");
+      my $b = index($s, "LandingNoticeActivity.EXTRA_OK, ok));"); ($b >= 0 && $b < $cp) or nok("the cut is not after the card broadcast");
+      exit 0;' <<<"$mloc
+<<<SPLIT>>>
+$mand
+<<<SPLIT>>>
+$sweep
+<<<SPLIT>>>
+$svc" || bad=1
   return "$bad"
 }
 
@@ -430,4 +475,14 @@ mut "M66 sweepAuto never seeds" "$U" 's/if \(SweepHold\.seed\(holdReply\)\) \{/i
 mut "M67 a by-hand start keeps a seeded hold" "$U" 's/^[ \t]*if \(byHand\) SweepHold\.clear\(\); \/\/ the by-hand start[^\n]*\n//m' H15 || fails=$((fails+1))
 mut "M68 the seed moves after the held return" "$U" 's/(        \/\/ NWP-20261217-24 \(h62 #5\): a new process.*?\n        \}\n)((?:        \/\/[^\n]*\n)*        if \(!byHand && SweepHold\.held\(\)\) \{.*?\n        \}\n)/$2$1/s' H15 || fails=$((fails+1))
 mut "M69 a malformed card arms the sender" "$H" 's/if \(ch < .0. \|\| ch > .9.\) return false;/if (ch < \x270\x27 || ch > \x279\x27) break;/' "K2 seed(HOLD paused +3) arms nothing" || fails=$((fails+1))
+# NWP-20270101-10: the hold inside an item's group.
+mut "M70 the dep loop's hold check removed" "$U" 's/(for \(String dep : deps\) \{\n(?:[ \t]*\/\/[^\n]*\n)*)[ \t]*if \(matHoldable && SweepHold\.held\(\)\) \{.*?return false;\n[ \t]*\}\n/$1/s' H16 || fails=$((fails+1))
+mut "M71 the entry point's hold check removed" "$U" 's/[ \t]*if \(matHoldable && SweepHold\.held\(\)\) \{ \/\/[^\n]*\n.*?return false;\n[ \t]*\}\n(\s*qStart\(pkg\);)/$1/s' H16 || fails=$((fails+1))
+mut "M72 the remembered-tap loop sets matHoldable" "$U" 's/(tapHeld = false;[^\n]*\n)/$1 matHoldable = true;\n/' H16 || fails=$((fails+1))
+mut "M73 matHoldable never reset" "$U" 's/finally \{ matHoldable = false; MAT_LOCK\.unlock\(\); \}/finally { MAT_LOCK.unlock(); }/' H16 || fails=$((fails+1))
+mut "M74 a STOPPED end counted failed" "$U" 's/ && !SweepOutcome\.STOPPED\.equals\(end\)\) failed\+\+;/) failed++;/' H16 || fails=$((fails+1))
+mut "M75 the STOPPED cut removed" "$U" 's/[ \t]*if \(SweepOutcome\.STOPPED\.equals\(end\)\) \{\n.*?break;\n[ \t]*\}\n//s' H16 || fails=$((fails+1))
+mut "M76 the STOPPED cut only before the last app" "$U" 's/if \(SweepOutcome\.STOPPED\.equals\(end\)\) \{/if (SweepOutcome.STOPPED.equals(end) \&\& i + 1 < work.size()) {/' H16 || fails=$((fails+1))
+mut "M77 a STOPPED end reaches qFinish" "$U" 's/ \|\| SweepOutcome\.STOPPED\.equals\(matEnd\)\)/)/' H16 || fails=$((fails+1))
+mut "M78 the held line prints dep" "$U" 's/(" member\(s\) left for a Resume")/$1 + dep/' H16 || fails=$((fails+1))
 [ "$fails" -eq 0 ] && echo "== all mutations convicted" || { echo "== $fails mutation(s) not convicted"; exit 1; }

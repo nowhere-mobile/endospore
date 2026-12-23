@@ -9,7 +9,8 @@
 #
 # WHAT RUNS. SigninHomeClock.java is pure (no Android type), so it compiles under plain javac with a cases class in its
 # package: a match gives the request with the right three numbers, a wrong uid stays armed, a second switch after a match
-# gives null, past 120 s gives null and disarms, disarm gives null. ChooserActivity.java needs Android and cannot be
+# gives null, past 120 s gives null and disarms, disarm gives null, and the kind line is 1 for a Create and 0 for an
+# Unlock (NWP-20270102-17). ChooserActivity.java needs Android and cannot be
 # compiled here (test-chooser-javac-whole.sh and the build host do that), so its three call sites are PINNED: roamLogin
 # keeps createroamuser-total as createMs, the switch-in post arms the clock right before switchToUser and disarms it when
 # the switch is refused, and the user-switch watcher asks the clock on the main thread and sends before
@@ -58,32 +59,38 @@ public class SigninHomeClockCases {
 
     public static void main(String[] a) {
         // C1 a match: tap at 1000, create 3000 ms, switchToUser at 5000, landing at 7000 -> home 6000, switch 2000.
-        SigninHomeClock.arm(15, 1000, 3000, 5000);
-        eq("C1 a match gives home, create and switch", SigninHomeClock.onSwitched(15, 7000), "SIGNIN-HOME\n15\n6000\n3000\n2000\n");
+        SigninHomeClock.arm(15, 1000, 3000, 5000, false);
+        eq("C1 a match gives home, create and switch", SigninHomeClock.onSwitched(15, 7000), "SIGNIN-HOME\n15\n6000\n3000\n2000\n0\n");
         // C2 one-shot: a second switch to the same user after a match gives nothing.
         eq("C2 a second switch after a match gives null", SigninHomeClock.onSwitched(15, 7100), null);
         // C3 a switch to another user leaves the clock armed for this one.
-        SigninHomeClock.arm(16, 0, 100, 200);
+        SigninHomeClock.arm(16, 0, 100, 200, false);
         eq("C3 a switch to another user gives null", SigninHomeClock.onSwitched(0, 300), null);
-        eq("C3 ... and the clock is still armed for its user", SigninHomeClock.onSwitched(16, 300), "SIGNIN-HOME\n16\n300\n100\n100\n");
+        eq("C3 ... and the clock is still armed for its user", SigninHomeClock.onSwitched(16, 300), "SIGNIN-HOME\n16\n300\n100\n100\n0\n");
         // C4 past 120 s after switchToUser: null, and disarmed.
-        SigninHomeClock.arm(17, 1000, 3000, 5000);
+        SigninHomeClock.arm(17, 1000, 3000, 5000, false);
         eq("C4 a landing 120001 ms after switchToUser gives null", SigninHomeClock.onSwitched(17, 5000 + 120001), null);
         eq("C4 ... and disarms the clock", SigninHomeClock.onSwitched(17, 5000 + 100), null);
         // C5 the bounds are inclusive: 0 ms and 120000 ms.
-        SigninHomeClock.arm(18, 1000, 3000, 5000);
-        eq("C5 a landing 120000 ms after switchToUser counts", SigninHomeClock.onSwitched(18, 125000), "SIGNIN-HOME\n18\n124000\n3000\n120000\n");
-        SigninHomeClock.arm(18, 1000, 3000, 5000);
-        eq("C5 a landing at the switchToUser stamp counts", SigninHomeClock.onSwitched(18, 5000), "SIGNIN-HOME\n18\n4000\n3000\n0\n");
+        SigninHomeClock.arm(18, 1000, 3000, 5000, false);
+        eq("C5 a landing 120000 ms after switchToUser counts", SigninHomeClock.onSwitched(18, 125000), "SIGNIN-HOME\n18\n124000\n3000\n120000\n0\n");
+        SigninHomeClock.arm(18, 1000, 3000, 5000, false);
+        eq("C5 a landing at the switchToUser stamp counts", SigninHomeClock.onSwitched(18, 5000), "SIGNIN-HOME\n18\n4000\n3000\n0\n0\n");
         // C6 a landing stamped before switchToUser is not this sign-in's.
-        SigninHomeClock.arm(19, 1000, 3000, 5000);
+        SigninHomeClock.arm(19, 1000, 3000, 5000, false);
         eq("C6 a landing before switchToUser gives null", SigninHomeClock.onSwitched(19, 4999), null);
         // C7 disarm: nothing is sent.
-        SigninHomeClock.arm(20, 1000, 3000, 5000);
+        SigninHomeClock.arm(20, 1000, 3000, 5000, false);
         SigninHomeClock.disarm();
         eq("C7 a disarmed clock gives null", SigninHomeClock.onSwitched(20, 7000), null);
         // C8 never armed (a Resume): nothing.
         eq("C8 an unarmed clock gives null", SigninHomeClock.onSwitched(21, 7000), null);
+        // C9 (NWP-20270102-17) the kind line: 1 for a Create, 0 for an Unlock, both with a create time.
+        SigninHomeClock.arm(22, 1000, 3000, 5000, true);
+        eq("C9 a Create ends in kind 1", SigninHomeClock.onSwitched(22, 7000), "SIGNIN-HOME\n22\n6000\n3000\n2000\n1\n");
+        SigninHomeClock.arm(23, 1000, 3000, 5000, true);
+        SigninHomeClock.arm(23, 1000, 3000, 5000, false);
+        eq("C9 an Unlock armed over a Create ends in kind 0", SigninHomeClock.onSwitched(23, 7000), "SIGNIN-HOME\n23\n6000\n3000\n2000\n0\n");
         System.exit(bad == 0 ? 0 : 1);
     }
 }
@@ -109,7 +116,7 @@ ROAM_SIG='    private void roamLogin(final String name, final String pw, final b
 WATCH_SIG='    static void ensureUserSwitchWatcher(Context ctx) {'
 CREATE_MS='            final long createMs = android.os.SystemClock.elapsedRealtime() - tRoamUser; // NWP-20261211-16: also the SIGNIN-HOME create'
 CREATE_LOG='            gateTiming("createroamuser-total", createMs);'
-ARM='lockGate(false); SigninHomeClock.arm(uid, tapAt, createMs, android.os.SystemClock.elapsedRealtime()); if (!switchToUser(uid, ownedLbls)) SigninHomeClock.disarm(); finish(); });'
+ARM='lockGate(false); SigninHomeClock.arm(uid, tapAt, createMs, android.os.SystemClock.elapsedRealtime(), isCreate); if (!switchToUser(uid, ownedLbls)) SigninHomeClock.disarm(); finish(); });'
 ASK='                final String home = SigninHomeClock.onSwitched(to, android.os.SystemClock.elapsedRealtime());'
 SEND='                        String r = DaemonSocket.roundTrip(home, 5000);'
 HANDLE='                    handleUserSwitched(app, to);'
@@ -189,7 +196,9 @@ mut J4 "switch measured from tapAt" clock 's/long sw = now - armedSwitchAt;/long
 mut J5 "disarm does nothing" clock '/static synchronized void disarm()/,/^    }/{/^        armed = false;$/d}'
 mut P1m "createMs is not createroamuser-total" act 's/            gateTiming("createroamuser-total", createMs);/            gateTiming("createroamuser-total", android.os.SystemClock.elapsedRealtime() - tRoamUser);/'
 mut P2m "a refused switch leaves the clock armed" act 's/if (!switchToUser(uid, ownedLbls)) SigninHomeClock.disarm();/switchToUser(uid, ownedLbls);/'
-mut P2n "the arm is deleted" act 's/ SigninHomeClock.arm(uid, tapAt, createMs, android.os.SystemClock.elapsedRealtime());//'
+mut P2n "the arm is deleted" act 's/ SigninHomeClock.arm(uid, tapAt, createMs, android.os.SystemClock.elapsedRealtime(), isCreate);//'
+mut J6 "the kind is always an Unlock" clock 's/(armedCreate ? "1" : "0")/"0"/'
+mut P2k "the arm passes Unlock for a Create" act 's/android.os.SystemClock.elapsedRealtime(), isCreate);/android.os.SystemClock.elapsedRealtime(), false);/'
 mut P3m "the send runs after handleUserSwitched" act '/^                    handleUserSwitched(app, to);$/d; s/^                    if (home != null) {$/                    handleUserSwitched(app, to);\n&/'
 mut control "a comment edit" clock 's/no record\./no record (control)./'
 if [ "$fails" != 0 ]; then echo "== $fails mutant(s) not convicted or control failed" >&2; exit 1; fi

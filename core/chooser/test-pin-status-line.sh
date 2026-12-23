@@ -4,9 +4,11 @@
 # WHY COMMITTED. The screen only relabelled its button, so a user who suspected the PIN was gone could not check; and
 # "Remove PIN" destroys a roamed credential. Neither regresses loudly (no build break, no log line), so the source
 # of the PIN screen is pinned: the PIN-STATUS callback writes "A PIN is set for this profile." for SET and
-# "No PIN is set." for NONE, only while the status line is empty and in MUTED, and the Remove click opens the shared
-# sheet, SheetDialog.confirm(this, KeyPinSheets.removePin(), ...), with no AlertDialog.Builder, nothing on the sheet's
-# button 0 and the SET-PIN clear thread on its button 1 (null, () -> new Thread): no SET-PIN is sent before "Remove".
+# "No PIN is set." for NONE, only while PinCopy.statusOwnsLine says the status line is empty or still the checking
+# line (NWP-20270101-20; test-pin-copy-java.sh pins the rest of that change), and in MUTED, and the Remove click opens
+# the shared sheet, SheetDialog.confirm(this, KeyPinSheets.removePin(), ...), with no AlertDialog.Builder, nothing on
+# the sheet's button 0 and the SET-PIN clear thread on its button 1 (null, () -> new Thread): no SET-PIN is sent before
+# "Remove".
 # The sheet's title and button words are pinned in core/vendor-common/bin/test-key-pin-sheets-java.sh (NWP-20261206-16).
 #
 #   bash test-pin-status-line.sh            # the invariants
@@ -33,14 +35,14 @@ check() {
     cb=${r#*\"nowhere-clear-pin\"}
     case "$cb" in *'"A PIN is set for this profile."'*) ;; *) echo "FAIL SET status sentence missing"; fails=1 ;; esac
     case "$cb" in *'"No PIN is set."'*) ;; *) echo "FAIL NONE status sentence missing"; fails=1 ;; esac
-    case "$cb" in *'(has || "NONE".equals(ps)) && msg.getText().length() == 0'*) ;;
-        *) echo "FAIL status sentence not guarded by an empty status line"; fails=1 ;; esac
+    case "$cb" in *'(has || "NONE".equals(ps)) && PinCopy.statusOwnsLine(msg.getText())'*) ;;
+        *) echo "FAIL status sentence not guarded by PinCopy.statusOwnsLine"; fails=1 ;; esac
     case "$cb" in *'msg.setTextColor(MUTED)'*) ;; *) echo "FAIL status sentence not MUTED"; fails=1 ;; esac
     return $fails
 }
 
 out=$(check "$ACT"); rc=$?
-if [ $rc -eq 0 ]; then echo "  ok    PIN screen states SET/NONE (empty status only, MUTED) and Remove PIN confirms"
+if [ $rc -eq 0 ]; then echo "  ok    PIN screen states SET/NONE (owned status line only, MUTED) and Remove PIN confirms"
 else printf '%s\n' "$out"; echo "FAILED"; exit 1; fi
 
 [ "$MUTATE" = yes ] || { echo "PASSED"; exit 0; }
@@ -58,6 +60,6 @@ mutant "dialog builder removed" 's/SheetDialog\.confirm(this, KeyPinSheets\.remo
 mutant "Keep it button removed" 's/new Runnable\[\] { null, () -> new Thread(() -> {/new Runnable[] { () -> new Thread(() -> {/'
 mutant "SET sentence dropped" 's/"A PIN is set for this profile."/""/'
 mutant "NONE sentence dropped" 's/"No PIN is set."/""/'
-mutant "empty-status guard dropped" 's/(has || "NONE".equals(ps)) \&\& msg.getText().length() == 0/(has || "NONE".equals(ps))/'
+mutant "owned-status guard dropped" 's/(has || "NONE".equals(ps)) \&\& PinCopy.statusOwnsLine(msg.getText())/(has || "NONE".equals(ps))/'
 mutant "MUTED dropped" 's/msg.setTextColor(MUTED);/msg.setTextColor(0xFFFFFFFF);/'
 [ $bad -eq 0 ] && echo "PASSED (mutants)" || { echo "FAILED (mutants)"; exit 1; }

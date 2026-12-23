@@ -199,6 +199,24 @@ final class PermDeclines {
         return oldWord;
     }
 
+    /** NWP-20270102-03 (docs/backlog.md, §B "A roamed app can come back with GrapheneOS's Network permission off ...",
+     *  part (2); docs/product-decisions.md 2026-11-09 item 8, option C): the line a capture writes for pkg's NOT granted
+     *  INTERNET. word is internetWord's answer. A user flag -> `<pkg> deny:<word>:android.permission.INTERNET`, the
+     *  user's Network-off. No flag (never answered, AUTO_REVOKED, or the read failed) -> pkg's flagged line already on
+     *  record in oldLines, verbatim, else null: no line, so the next sign-in gives the INTERNET default. A bare pre-fix
+     *  `deny:android.permission.INTERNET` is never carried: roamd no longer honours it (part (3)). */
+    static String internetLine(String pkg, String word, java.util.List<String> oldLines) {
+        final String inet = "android.permission.INTERNET";
+        if (pkg == null) return null;
+        if (wordBits(word) != 0) return pkg + " deny:" + word + ":" + inet;
+        if (oldLines == null) return null;
+        for (String w : new String[] { "user-set", "user-fixed", "user-set,user-fixed" }) {
+            String want = pkg + " deny:" + w + ":" + inet;
+            for (String ln : oldLines) if (want.equals(ln)) return ln;
+        }
+        return null;
+    }
+
     // ---- END PURE ----
 
     /** A failure tally: how many reads or writes threw, and the first reason. */
@@ -227,6 +245,24 @@ final class PermDeclines {
             pflags = pm.getPermissionFlags(perm, pkg, user);
         } catch (Throwable t) {
             // Without GET_RUNTIME_PERMISSIONS this throws SecurityException for every permission.
+            fails.add(t);
+            return null;
+        }
+        if ((pflags & android.content.pm.PackageManager.FLAG_PERMISSION_AUTO_REVOKED) != 0) return null;
+        return flagWord((pflags & android.content.pm.PackageManager.FLAG_PERMISSION_USER_SET) != 0,
+                (pflags & android.content.pm.PackageManager.FLAG_PERMISSION_USER_FIXED) != 0);
+    }
+
+    /** NWP-20270102-03: the user flag word of pkg's NOT granted INTERNET (internetLine's word), or null. The flags are
+     *  read DIRECTLY, not through declinedWord: its PROTECTION_DANGEROUS gate would answer null for every INTERNET on a
+     *  platform that does not class INTERNET dangerous, and the lynx check (2026-11-09) proved the flags, not the
+     *  protection level. AUTO_REVOKED -> null (hibernation took it, not the user). A read that throws is counted in
+     *  fails and answers null, so internetLine carries a flagged line already on record. */
+    static String internetWord(android.content.pm.PackageManager pm, String pkg, android.os.UserHandle user, Fails fails) {
+        int pflags;
+        try {
+            pflags = pm.getPermissionFlags("android.permission.INTERNET", pkg, user);
+        } catch (Throwable t) {
             fails.add(t);
             return null;
         }

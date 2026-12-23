@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # test-roam-helpers-java.sh [--mutate] -- NWP-20261010-15: roamd's app_process helpers (np.SyncRoam, np.VpnAlwaysOn and,
 # since NWP-20261227-14, np.GrantPerms with the endospore.te pin on its service lookup; since NWP-20261228-14 its
-# declines mode too)
+# declines mode too; since NWP-20270104-06 its ops mode, with a second endospore.te pin on appops_service)
 # and the chooser's VPN-picker decisions, compiled and EXECUTED (editions/endospore/tests/roam-helpers). The fakes refuse
 # what GrapheneOS refuses -- a root caller's per-account sync switch, an authority with no adapter package -- silently,
 # as the framework does, so a helper that makes its calls as root or re-reads a switch it cannot see fails here and not
@@ -12,6 +12,7 @@
 #
 # NWP-20261228-14: the files it compiles beside the helpers, named here so ci/mutate-gate.sh runs --mutate when one
 # changes: run.sh, RoamHelperCases.java, GrantVariantCases.java, IPermissionManager.java (the fake and its variants).
+# NWP-20270104-06: and the ops mode's fakes and variants: IAppOpsService.java, IPackageManager.java, AppOpsManager.java.
 #
 #   bash test-roam-helpers-java.sh            # the cases
 #   bash test-roam-helpers-java.sh --mutate   # ... plus mutants of the real sources, each of which must FAIL the cases
@@ -212,7 +213,31 @@ mutant "grant J6: the revoke is skipped when the flags call throws" grant \
   's/^                if (r5 != null) {$/                if (failed != null) {\n                } else if (r5 != null) {/' \
   '                if (r5 != null) {' 'declines: the revoke runs after a throwing flags call and the line reads `no <i> SecurityException`'
 mutant "grant J7: the grant mode is broken by the declines mode" grant \
-  's/^            boolean declines = a.length == 2;$/            boolean declines = a.length >= 1;/' \
-  'boolean declines = a.length == 2;' 'grant: the 4-argument form receives the package, the permission, "default:0" and the userId'
+  's/^            boolean declines = a.length == 2 \&\& "declines".equals(a\[1\]);$/            boolean declines = a.length >= 1;/' \
+  'boolean declines = a.length == 2 && "declines".equals(a[1]);' 'grant: the 4-argument form receives the package, the permission, "default:0" and the userId'
+# NWP-20270104-06: the ops mode and its policy line.
+mutant "ops O1: the userId is ignored in getPackageUid" grant \
+  's/uid = (Integer) uidL.invoke(pkgs, f\[1\], (long) MATCH_UNINSTALLED_PACKAGES, userId);/uid = (Integer) uidL.invoke(pkgs, f[1], (long) MATCH_UNINSTALLED_PACKAGES, 0);/' \
+  'uid = (Integer) uidL.invoke(pkgs, f[1], (long) MATCH_UNINSTALLED_PACKAGES, userId);' \
+  "ops: allow reaches setMode with the op's code, the package's uid in THAT user and MODE_ALLOWED (0)"
+mutant "ops O2: fg sets MODE_ALLOWED" grant \
+  's/^                        mode = MODE_FOREGROUND;$/                        mode = MODE_ALLOWED;/' \
+  'mode = MODE_FOREGROUND;' 'ops: fg reaches setMode with MODE_FOREGROUND (4)'
+mutant "ops O3: a throw ends the loop" grant \
+  's/^                no = name(t);$/&\n                out.println("no " + i + " " + no);\n                break;/' \
+  '                no = name(t);' 'ops: a throwing call answers `no <i> SecurityException` and the next line runs'
+mutant "ops O4: a negative uid still calls setMode" grant \
+  's/^                    if (uid < 0) {$/                    if (false) {/' \
+  'if (uid < 0) {' 'ops: an absent package is `no <i> NoUid` and makes no setMode call'
+mutant "ops O5: the strDebugOpToOp fallback is dropped" grant \
+  's/^            return (Integer) strDebugOp.invoke(null, op);$/            throw new IllegalArgumentException();/' \
+  'return (Integer) strDebugOp.invoke(null, op);' 'ops: a debug name (FINE_LOCATION) resolves through strDebugOpToOp'
+mutant "ops O6: revoke calls grantRuntimePermission" grant \
+  's/rv5.invoke(mgr, f\[1\], f\[2\], DEVICE_DEFAULT, userId, null);/find(pm, String.class, String.class, String.class, int.class).invoke(mgr, f[1], f[2], DEVICE_DEFAULT, userId);/' \
+  'rv5.invoke(mgr, f[1], f[2], DEVICE_DEFAULT, userId, null);' 'ops: revoke uses the Android 15 form with "default:0"'
+mutant "ops O7: endospore.te loses the appops_service find" te \
+  '/^allow endospore_priv { appops_service account_service }:service_manager find;$/d' \
+  'allow endospore_priv { appops_service account_service }:service_manager find;' \
+  'ops: endospore.te lets endospore_priv find appops_service'
 echo; [ "$rc" = 0 ] && echo "all mutants convicted" || echo "⚠ a mutant survived or did not apply"
 exit $rc

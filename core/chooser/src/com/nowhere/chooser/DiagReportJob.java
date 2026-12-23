@@ -139,8 +139,31 @@ public class DiagReportJob extends JobService {
         @Override public String pending() { return DiagReportJob.pending(ctx); }
         @Override public void cancel() { DiagReportJob.cancel(ctx); }
         @Override public boolean[] net() { return netState(ctx); }
+        @Override public String[] sealDelta() { return sealDeltaRequest(); }
         @Override public long now() { return System.currentTimeMillis(); }
         @Override public String newTag() { return DiagReports.newTag(new java.security.SecureRandom()); }
+    }
+
+    /** NWP-20270102-07: SEAL-DELTA's {verdict, cause, lastStart, run}, four "" when the daemon does not answer, the
+     *  reply does not parse, or the session is not stored. GET-SYNC-STATUS (lock-free, no store read) is asked first,
+     *  and only its exact STALE (the verdict fail; NOCREDIT and REFUSED carry a suffix) asks SEAL-DELTA: every
+     *  SEAL-DELTA starts a background #apps head read (an Argon2 and two store round trips), which an hourly run must
+     *  not add to a profile whose saves are fine. */
+    private static String[] sealDeltaRequest() {
+        String[] none = {"", "", "", ""};
+        try {
+            if (!"STALE".equals(DaemonSocket.roundTrip("GET-SYNC-STATUS\n", 8000))) return none;
+            String[] lr = DaemonSocket.lenReply("SEAL-DELTA\n", 8000);
+            if (lr == null || lr.length < 2 || lr[1] == null || lr[1].isEmpty()) return none;
+            org.json.JSONObject o = new org.json.JSONObject(lr[1]);
+            if (!"stored".equals(o.optString("session", ""))) return none;
+            long ls = o.optLong("lastStart", 0L);
+            if (ls <= 0) return none;
+            return new String[] {o.optString("verdict", ""), o.optString("cause", ""), Long.toString(ls),
+                    o.optString("run", "")};
+        } catch (Throwable t) {
+            return none;
+        }
     }
 
     private static String statusRequest() {
@@ -159,8 +182,9 @@ public class DiagReportJob extends JobService {
         return r;
     }
 
-    /** One scheduled report: the by-hand report's device keys plus {@code extra} (the tag, report_kind=scheduled), an
-     *  empty note, no preview. One `OK <ticket>` / `ERR-...` line back; "" when it was not built. No ticket-table row. */
+    /** One scheduled report: the by-hand report's device keys plus {@code extra} (the tag, report_kind=scheduled or,
+     *  NWP-20270102-07, report_kind=failure with failure_cause), an empty note, no preview. One `OK <ticket>` /
+     *  `ERR-...` line back; "" when it was not built. No ticket-table row. */
     private static String sendScheduled(Context ctx, Map<String, String> extra) {
         String reply;
         try {

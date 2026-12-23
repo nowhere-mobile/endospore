@@ -305,7 +305,24 @@ type convergeBase struct {
 var (
 	convergeHeadsMu sync.Mutex
 	convergeHeads   = map[string]chunkManifest{} // head value -> its manifest, for the receipt writes of that head
+	convergeSame    = map[string]string{}        // head value -> the head whose manifest it carries unchanged
 )
+
+// convergeSameManifest tells the base writer that newHead carries oldHead's manifest unchanged: a vault edit that
+// changes only the scope index (roundRecord's own-head arm, NWP-20270102-02). The receipt write for newHead then keeps
+// the base that names oldHead (idx, sum, unk, appsok and apps), with only its head moved. A base that names another
+// head, or none, takes the path of an unnoted head. A no-op when the flag is off.
+func convergeSameManifest(newHead, oldHead string) {
+	if newHead == "" || oldHead == "" || convergeDir() == "" {
+		return
+	}
+	convergeHeadsMu.Lock()
+	if len(convergeSame) >= 8 {
+		convergeSame = map[string]string{} // one process records a few rounds; never let it grow
+	}
+	convergeSame[newHead] = oldHead
+	convergeHeadsMu.Unlock()
+}
 
 // convergeNoteHead tells the base writer which manifest a head carries: the restore of a head, or the head a seal is
 // about to publish. The receipt write for that head consumes it. A no-op when the flag is off.
@@ -337,12 +354,31 @@ func convergeBaseFile(ref string) string {
 func convergeWriteBase(ref, head string) {
 	convergeHeadsMu.Lock()
 	m, known := convergeHeads[head] // kept: a seal writes the receipt of one head twice (reanchorReceipt and its own)
+	old, same := convergeSame[head]
 	held := convergeBaseHeld
 	convergeHeadsMu.Unlock()
 	if held {
 		return
 	}
+	if same && !known && convergeMoveBase(ref, old, head) {
+		return
+	}
 	convergeWriteBaseOf(ref, head, m, known)
+}
+
+// convergeMoveBase rewrites the base of ref from oldHead to head, every other field kept (convergeSameManifest). False
+// when the base does not name oldHead: the caller then writes the base of an unnoted head.
+func convergeMoveBase(ref, oldHead, head string) bool {
+	b, ok := convergeReadBase(ref)
+	if !ok || b.Head != oldHead {
+		return false
+	}
+	b.Head = head
+	if f := convergeBaseFile(ref); convergeWrite(f, b) != nil {
+		os.Remove(f) // a base that may be stale is worse than none: none takes today's path
+		fmt.Println("converge: a base was not written; that scope takes today's path (NWP-20261209-03)")
+	}
+	return true
 }
 
 // convergeBaseHeld is set by convergeHoldBase for the length of one push (NWP-20261211-01).
@@ -808,9 +844,14 @@ func convergePlanFor(profile, pass, head string, oldM chunkManifest) *convergePl
 			for u := range m {
 				bd, inB := b.Apps[u]
 				rd, inR := rs[u]
-				if inB == inR && bd == rd || p.remote[u] || (!inR && gone[u]) || p.own[u] {
-					continue // unchanged; or the round takes its stored side; or deleted by Gone, which the carry drops;
-					// or this phone's own unit (NWP-20261228-01): its local line is published
+				// Each continue is a row of §9.1's "The rule" table. Unchanged since the base: nothing moved. On the
+				// remote side: the round takes the stored side. Absent in the stored head, present in the base (the
+				// loop ranges over the base and the stored sums, so !inR implies inB): a deletion only if Gone names
+				// it, which the carry drops; otherwise keep local, the walk publishes this phone's line
+				// (NWP-20270104-11). Absence is never read as a deletion on its own. This phone's own unit
+				// (NWP-20261228-01): its local line is published. Any other unit moved outside the verdicts: doubt.
+				if inB == inR && bd == rd || p.remote[u] || !inR || p.own[u] {
+					continue
 				}
 				return doubt("apps-moved")
 			}
@@ -1073,6 +1114,10 @@ func convergeUnitDigests(profile string, key []byte, src string, want map[string
 			}
 			rel, _ := filepath.Rel(src, p)
 			if info.IsDir() && (isPlayDownloadPath(rel) || strings.HasPrefix(info.Name(), mediaCacheDirName) || isOdFetchStagePath(rel) || isAppCodeStagePath(rel)) {
+				return filepath.SkipDir
+			}
+			if cacheDir, _ := isAppCacheRel(rel); info.IsDir() && cacheDir {
+				visit(p, rel, info) // NWP-20270104-05: the seal's entry rule -- the folder's entry, none of its files
 				return filepath.SkipDir
 			}
 			if info.Mode().IsRegular() && isMediaTempName(info.Name()) {

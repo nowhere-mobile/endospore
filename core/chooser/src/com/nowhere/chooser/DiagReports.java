@@ -21,7 +21,13 @@ import java.util.concurrent.atomic.AtomicBoolean;
  *
  *  NWP-20261202-08: every arm, schedule, job start and stop, run outcome and send reply is kept as codes in RUNS_FILE,
  *  and a report made with the switch on carries it as diag_job (jobStatus), so a by-hand report names the step where
- *  the scheduled sender stops. */
+ *  the scheduled sender stops.
+ *
+ *  NWP-20270102-07 (step 3 of the backlog row "Failures reach nobody unless someone looks: ..."; decision of
+ *  2026-11-26 in docs/product-decisions.md, "monitoring reaches the operator ..."): on beta, with the switch on, the
+ *  hourly run also sends the same scrubbed report with report_kind failure when the session's last save failed (a
+ *  failed seal, a gateway 5xx, a sign-out refused because its save failed) and that save was not reported yet, at most
+ *  once an hour. Its own marker is FAIL_FILE, so the 6-hour cadence of SENT_FILE is unchanged. */
 final class DiagReports {
     private DiagReports() {}
 
@@ -31,6 +37,9 @@ final class DiagReports {
     static final String TAG_FILE = "nowhere-diag-tag";
     /** ms of the last scheduled report the gateway took (an `OK ` reply). */
     static final String SENT_FILE = "nowhere-diag-sent";
+    /** NWP-20270102-07: one line `<sent ms> <lastStart s>`: when the gateway took (an `OK ` reply) the last failure
+     *  report, and the SEAL-DELTA lastStart of the failed save it reported. */
+    static final String FAIL_FILE = "nowhere-diag-fail";
     /** ms of the last job run on an unmetered validated network. */
     static final String WIFI_FILE = "nowhere-diag-wifi";
     /** NWP-20261202-08: the scheduled sender's run record, `<ms> <ev> <code>` per line, the newest RUNS_KEEP kept.
@@ -43,6 +52,8 @@ final class DiagReports {
 
     static final long SIX_H = 6 * 3600_000L;
     static final long TWELVE_H = 12 * 3600_000L;
+    /** NWP-20270102-07: the least spacing of two failure reports. */
+    static final long ONE_H = 3600_000L;
 
     static final String SEND = "SEND";
     static final String WAIT = "WAIT";
@@ -135,6 +146,39 @@ final class DiagReports {
         return m;
     }
 
+    /** NWP-20270102-07: SEND or WAIT for a failure report, from FAIL_FILE's text and SEAL-DELTA's verdict, cause,
+     *  lastStart (unix s) and run. SEND only when online, no seal runs now, the verdict is exactly fail, lastStart is
+     *  set and is not the one FAIL_FILE already reported, and the last failure report is at least ONE_H old (FAIL_FILE
+     *  absent or unparsable = never sent). nocredit (a plan state) and refused (a guard) are not faults: they never
+     *  send. The cause does not change the answer; failureStatus carries it. */
+    static String failureDue(long now, String failText, String verdict, String cause, long lastStart, String run,
+            boolean online) {
+        if (!online) return WAIT;
+        if (run != null && !run.isEmpty()) return WAIT;
+        if (!"fail".equals(verdict)) return WAIT;
+        if (lastStart <= 0) return WAIT;
+        long sentMs = 0L, sentStart = 0L;
+        String t = failText == null ? "" : failText.trim();
+        if (t.matches("[0-9]{1,15} [0-9]{1,15}")) {
+            String[] f = t.split(" ");
+            sentMs = Long.parseLong(f[0]);
+            sentStart = Long.parseLong(f[1]);
+        }
+        if (lastStart == sentStart) return WAIT;
+        if (sentMs > 0 && now - sentMs < ONE_H) return WAIT;
+        return SEND;
+    }
+
+    /** NWP-20270102-07: a failure report's three status keys. failure_cause is a closed class: server when the daemon
+     *  named a gateway 5xx, else fail; no other value ever leaves the phone. */
+    static Map<String, String> failureStatus(String tag, String cause) {
+        Map<String, String> m = new LinkedHashMap<>();
+        m.put("tester_tag", tag);
+        m.put("report_kind", "failure");
+        m.put("failure_cause", "server".equals(cause) ? "server" : "fail");
+        return m;
+    }
+
     /** The record's code for a daemon reply (`DIAG-SUMMARY on` or `REPORT-ISSUE`). An `OK <ticket>` is ok-ticket: the
      *  ticket is never kept. */
     static String replyClass(String r) {
@@ -204,7 +248,7 @@ final class DiagReports {
         String status();
         String on();
         String off();
-        /** One scheduled `REPORT-ISSUE` with these extra status keys; the one reply line. */
+        /** One scheduled or failure `REPORT-ISSUE` with these extra status keys; the one reply line. */
         String report(Map<String, String> extra);
         /** Schedule the job; the record's code (DiagReportJob.schedule). */
         String schedule();
@@ -213,6 +257,9 @@ final class DiagReports {
         void cancel();
         /** {online, onWifi}. */
         boolean[] net();
+        /** NWP-20270102-07: SEAL-DELTA's {verdict, cause, lastStart, run}; four "" when the daemon does not answer, the
+         *  session is not stored, or GET-SYNC-STATUS does not say STALE. */
+        String[] sealDelta();
         long now();
         String newTag();
     }
@@ -241,6 +288,7 @@ final class DiagReports {
     static final String R_WAIT = "WAIT";
     static final String R_SENT = "SENT";
     static final String R_NOT_SENT = "NOT-SENT";
+    static final String R_SENT_FAILURE = "SENT-FAILURE";
 
     /** The tag, a new one written first when TAG_FILE is absent or holds another shape. */
     static String ensureTag(Port p) {
@@ -283,7 +331,9 @@ final class DiagReports {
      *  timeout): skip this run only, the period stays. Then, under LOCK, OPT_FILE is read again and {@code stopped}
      *  (onStopJob) checked, so an Off or a stop during the status request sends nothing. At most one REPORT-ISSUE,
      *  never retried; only an `OK ` reply records SENT_FILE. Every step but an opt-in-off return is recorded in RUNS_FILE
-     *  (NWP-20261202-08). */
+     *  (NWP-20261202-08). NWP-20270102-07: when the scheduled report waits and the phone is online, SEAL-DELTA is read
+     *  and failureDue may send a failure report through the same one send; its `OK ` records FAIL_FILE, never
+     *  SENT_FILE. */
     static String runJob(Port p, AtomicBoolean stopped) {
         if (!optedIn(p.read(OPT_FILE))) { p.cancel(); return R_OFF; }
         String st = p.status();
@@ -301,11 +351,28 @@ final class DiagReports {
             if (onWifi) p.write(WIFI_FILE, now + "\n");
             long lastSent = parseMs(p.read(SENT_FILE));
             long lastWifi = parseMs(p.read(WIFI_FILE));
-            if (!SEND.equals(due(now, lastSent, lastWifi, onSince(opt), onWifi, online))) return ran(p, R_WAIT);
+            long failStart = 0L; // the reported save's lastStart; 0 = the scheduled report
+            Map<String, String> keys;
+            if (SEND.equals(due(now, lastSent, lastWifi, onSince(opt), onWifi, online))) {
+                keys = status(ensureTag(p), true);
+            } else {
+                if (!online) return ran(p, R_WAIT);
+                String[] sd = p.sealDelta();
+                if (sd == null || sd.length < 4) return ran(p, R_WAIT);
+                long ls = parseMs(sd[2]);
+                String fd = failureDue(now, p.read(FAIL_FILE), sd[0], sd[1], ls, sd[3], online);
+                if (!SEND.equals(fd)) return ran(p, R_WAIT);
+                failStart = ls;
+                keys = failureStatus(ensureTag(p), sd[1]);
+            }
             if (stopped.get()) return ran(p, R_STOPPED);
-            String reply = p.report(status(ensureTag(p), true));
+            String reply = p.report(keys);
             record(p, "send", replyClass(reply));
             if (reply == null || !reply.startsWith("OK ")) return ran(p, R_NOT_SENT);
+            if (failStart > 0) {
+                p.write(FAIL_FILE, now + " " + failStart + "\n");
+                return ran(p, R_SENT_FAILURE);
+            }
             p.write(SENT_FILE, p.now() + "\n");
             return ran(p, R_SENT);
         }

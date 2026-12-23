@@ -42,4 +42,14 @@ final class RestorePhase {
     static int hold(String prevLabel, int prevPct, String label, int pct) {
         return prevLabel != null && prevLabel.equals(label) && pct < prevPct ? prevPct : pct;
     }
+
+    /** NWP-20270103-09 (docs/product-decisions.md 2026-12-12): the sign-in's time left after the restore line's percent,
+     *  in the Auto sweep's words. lo and hi are this profile's sign-in range on this phone (ms, from the tap to home, the
+     *  daemon's SIGNINEST line); elapsed is the time since the tap. "" when there is no range (lo <= 0 or hi <= lo),
+     *  SweepEstimate.OVERRUN once elapsed passes hi, else the range less elapsed. */
+    static String signinEstLine(long lo, long hi, long elapsed) {
+        if (lo <= 0 || hi <= lo) return "";
+        if (elapsed > hi) return SweepEstimate.OVERRUN;
+        return SweepEstimate.line(Math.max(0L, lo - elapsed), hi - elapsed);
+    }
 }

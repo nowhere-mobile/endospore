@@ -611,6 +611,24 @@ func otaAfterLogoffPending(uid int, now time.Time) bool {
 	return c.uid == uid
 }
 
+// otaAfterLogoffHeld reports whether a live "Sign out & install" request is held, made by any user. OTA-STATUS uses it
+// (NWP-20270101-08): while a request is held, its AVAIL reply adds a PREPARING line, so the gate's banner and gear,
+// Settings' Install update and the session notice stop offering an update that is already being prepared. It does NOT
+// consume the request; an expired one is cleared, on the same monotonic TTL as otaAfterLogoffPending.
+func otaAfterLogoffHeld(now time.Time) bool {
+	otaAfterLogoffMu.Lock()
+	defer otaAfterLogoffMu.Unlock()
+	c := otaAfterLogoffCur
+	if c.at.IsZero() {
+		return false
+	}
+	if age := now.Sub(c.at); age >= otaAfterLogoffTTL || age < 0 {
+		otaAfterLogoffCur = otaAfterLogoffReq{}
+		return false
+	}
+	return true
+}
+
 // consumeOtaAfterLogoff clears the request made by user uid (and only that one), and reports whether there was one to
 // clear. The install starts only when this says true: between the pending check and here a drop or the requesting
 // Profile's own withdrawal may have removed it, and that must win.

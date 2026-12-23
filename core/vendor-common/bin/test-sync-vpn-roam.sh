@@ -102,6 +102,10 @@ app_process(){
 }
 cmd(){ echo "cmd $*" >> "$T/trace"; }
 am(){ echo "am $*" >> "$T/trace"; }
+# NWP-20261231-05: the CHECKIN kick's helpers; capture off, so the send keeps /dev/null as before.
+checkin_can_capture(){ return 1; }
+checkin_kick_note(){ echo "bc=nocap res=- live=no"; }
+checkin_rcv_count(){ echo '?'; }
 # pm: an app with code -- `list packages -U ... <pkg>` lists the package's own line, so a case that runs the odrestore
 # arm reads it as installed (its NWP-20261122-03 read); every other pm call answers nothing, as before.
 pm(){ local _pa; case "$*" in "list packages -U "*) for _pa; do :; done; printf 'package:%s uid:1110234\n' "$_pa" ;; esac; return 0; }

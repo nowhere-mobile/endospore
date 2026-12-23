@@ -25,7 +25,8 @@ import java.util.TimeZone;
  * </pre>
  * The daemon writes them only from release metadata whose signature it verified. This parser is strict in the same
  * direction: anything malformed or missing reads as an ordinary update, so the phone never nags on text it cannot
- * account for.
+ * account for. NWP-20270101-08: while a "Sign out & install" request is held, the daemon adds a last line
+ * {@code PREPARING}; the parse then reports preparing and not avail.
  *
  * WHOSE WORDS. The reason and the consequence are shown exactly as signed; the phone never composes a reason of its
  * own. Every other word here -- titles, the deadline line, the instructions, the buttons -- is ours.
@@ -44,18 +45,19 @@ final class OtaUpdate {
         final boolean overdue;
         final String reason;      // signed; "" unless mandatory
         final String consequence; // signed; "" unless mandatory
+        final boolean preparing;  // NWP-20270101-08: a "Sign out & install" request is held; avail is then false
 
         Status(boolean avail, String version, String severity, long deadlineSec, boolean overdue, String reason,
-               String consequence) {
+               String consequence, boolean preparing) {
             this.avail = avail; this.version = version; this.severity = severity; this.deadlineSec = deadlineSec;
-            this.overdue = overdue; this.reason = reason; this.consequence = consequence;
+            this.overdue = overdue; this.reason = reason; this.consequence = consequence; this.preparing = preparing;
         }
 
         boolean mandatory() { return avail && !severity.isEmpty(); }
         boolean critical() { return mandatory() && "critical".equals(severity); }
     }
 
-    static final Status NONE = new Status(false, "", "", 0, false, "", "");
+    static final Status NONE = new Status(false, "", "", 0, false, "", "", false);
 
     /** Parse an OTA-STATUS reply (all lines, as DaemonSocket.roundTripLines returns them). */
     static Status parse(List<String> lines) {
@@ -65,7 +67,7 @@ final class OtaUpdate {
         String ver = head.length() > 5 ? head.substring(6).trim() : "";
         String sev = "", reason = "", consequence = "";
         long deadline = 0;
-        boolean overdue = false, sawMandatory = false;
+        boolean overdue = false, sawMandatory = false, preparing = false;
         for (int i = 1; i < lines.size(); i++) {
             String l = lines.get(i).trim();
             if (l.startsWith("MANDATORY ")) {
@@ -81,12 +83,17 @@ final class OtaUpdate {
                 reason = l.substring(7).trim();
             } else if (l.startsWith("CONSEQUENCE ")) {
                 consequence = l.substring(12).trim();
+            } else if (l.equals("PREPARING")) {
+                preparing = true;
             }
         }
+        // NWP-20270101-08: PREPARING = the daemon holds a "Sign out & install" request, so the update is already being
+        // prepared. avail is then false, and no surface that offers on avail (the gate's banner and gear, the session
+        // notice, Profile's Update card) offers it again; the version stays for the words.
         if (!sawMandatory || reason.isEmpty() || consequence.isEmpty()) {
-            return new Status(true, ver, "", 0, false, "", "");
+            return new Status(!preparing, ver, "", 0, false, "", "", preparing);
         }
-        return new Status(true, ver, sev, deadline, overdue, reason, consequence);
+        return new Status(!preparing, ver, sev, deadline, overdue, reason, consequence, preparing);
     }
 
     /** The deadline as a date in the phone's zone: the local date of the last instant BEFORE it, so "install by

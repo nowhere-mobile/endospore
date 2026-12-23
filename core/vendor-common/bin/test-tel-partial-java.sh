@@ -2,8 +2,9 @@
 # test-tel-partial-java.sh [--mutate] -- NWP-20261110-12 (Q029, docs/product-decisions.md 2026-10-20): a co-owned SIM
 # whose seal reaches only some of its owners. The daemon answers "OK ... PARTIAL" (NWP-20261110-11); the gate then posts
 # the hedged "may not have been saved" loss notice INSTEAD OF the line's normal one, under the same arrival id, only once
-# the arrival's 60 s seal deadline has passed -- so a partial failure and a total failure look the same in text and in
-# timing, and no notice shows that the line has more than one owner. Posting both is ruled out.
+# the arrival's seal deadline has passed (60 s; a text's 10-minute cap, NWP-20270102-09) -- so a partial failure and a
+# total failure look the same in text and in timing, and no notice shows that the line has more than one owner. Posting
+# both is ruled out.
 #
 # Two halves. The pure helpers that decide it -- SmsDeliverReceiver.holdMs (how long the notice waits) and .partialLoss
 # (whether it is posted, under the failure branch's Private rule) -- are lifted by name with TelArrival.Reply and
@@ -96,16 +97,22 @@ suite(){
   l1=$(line "$st" 'if (r.partial) {'); l2=$(line "$st" 'if (r.liveUid >= 0) {')
   if [ "$l1" -gt 0 ] && [ "$l2" -gt 0 ] && [ "$l1" -lt "$l2" ]; then ok "S1 the partial branch comes before the full OK's live-or-labelled path"
   else no "S1 no partial branch ahead of 'if (r.liveUid >= 0) {' -- a partial seal shows the line's normal notice at once"; fi
-  l1=$(line "$br" 'try { Thread.sleep(holdMs(r.deadline, TelArrival.stamp())); }'); l2=$(line "$br" 'if (partialLoss(r, TelArrival.knownPrivate(iccid))) postLossNotice(ctx, kind, callType, aid, GateLossLog.PARTIAL);')
-  if [ "$l1" -gt 0 ] && [ "$l2" -gt 0 ] && [ "$l1" -lt "$l2" ] && has "$br" 'return SEAL_SEALED;'; then ok "S2 the branch waits out holdMs to the deadline, then posts the loss notice under the Private rule, and answers SEALED"
-  else no "S2 the branch posts its loss notice before the deadline, without the Private rule, or answers other than SEALED -- a partial failure would be told from a total one by its timing"; fi
+  # NWP-20270102-09: a text waits in elapsed time (TelArrival.sleepUntil, so suspension does not stretch its cap); a call
+  # and an MMS keep the holdMs sleep they had (RF-003: calls and MMS unchanged).
+  local l0
+  l0=$(line "$br" 'if ("sms".equals(kind)) TelArrival.sleepUntil(r.deadline);')
+  l1=$(line "$br" 'else try { Thread.sleep(holdMs(r.deadline, TelArrival.stamp())); }'); l2=$(line "$br" 'if (partialLoss(r, TelArrival.knownPrivate(iccid))) postLossNotice(ctx, kind, callType, aid, GateLossLog.PARTIAL);')
+  if [ "$l0" -gt 0 ] && [ "$l1" = $((l0+1)) ] && [ "$l2" -gt "$l1" ] && [ "$(count "$br" 'Thread.sleep(')" = 1 ] && [ "$(count "$br" 'sleepUntil(')" = 1 ] && has "$br" 'return SEAL_SEALED;'; then ok "S2 the branch waits to the deadline (a text in elapsed time, a call or an MMS by holdMs as before), then posts the loss notice under the Private rule, and answers SEALED"
+  else no "S2 the branch posts its loss notice before the deadline, changes a call's or an MMS's wait, without the Private rule, or answers other than SEALED -- a partial failure would be told from a total one by its timing"; fi
   if [ -n "$br" ] && ! has "$br" 'postMessageNotice' && ! has "$br" 'gateNotice'; then ok "S3 the branch never posts the line's normal notice, and does not depend on gateNotice"
   else no "S3 the branch posts the line's normal notice too (both notices are ruled out), or hangs the loss notice on gateNotice"; fi
   b=0
-  for t in "$s|TelArrival.untilAnswered(req, 5000, deadline, safe(iccid));|settle(ctx, r, kind, callType, safe(iccid), from, gateNotice, aid);" \
-           "$m|TelArrival.untilAnswered(req, 10_000, deadline, iccid);|settle(ctx, r, \"mms\", 0, iccid, from, true, aid);"; do
-    local x="${t%%|*}" rest="${t#*|}"; local ua="${rest%%|*}" se="${rest#*|}" ld lu lr ls
-    ld=$(line "$x" 'final long deadline = TelArrival.stamp() + TelArrival.SEAL_DEADLINE_MS;'); lu=$(line "$x" "$ua")
+  # NWP-20270102-09: sealAndNotify's deadline is the kind's (sealDeadlineMs: a text's 10-minute cap); an MMS's stays
+  # SEAL_DEADLINE_MS. A text's attempts go through untilCap (held to the cap), on the line before a call's untilAnswered.
+  for t in "$s|final long deadline = TelArrival.stamp() + TelArrival.sealDeadlineMs(kind);|TelArrival.untilCap(req, 5000, deadline, safe(iccid))|settle(ctx, r, kind, callType, safe(iccid), from, gateNotice, aid);" \
+           "$m|final long deadline = TelArrival.stamp() + TelArrival.SEAL_DEADLINE_MS;|TelArrival.untilAnswered(req, 10_000, deadline, iccid);|settle(ctx, r, \"mms\", 0, iccid, from, true, aid);"; do
+    local x="${t%%|*}" rest="${t#*|}"; local dl="${rest%%|*}"; rest="${rest#*|}"; local ua="${rest%%|*}" se="${rest#*|}" ld lu lr ls
+    ld=$(line "$x" "$dl"); lu=$(line "$x" "$ua")
     lr=$(line "$x" 'if (r != null) r.deadline = deadline;'); ls=$(line "$x" "$se")
     { [ "$(count "$x" 'final long deadline = ')" = 1 ] && [ "$(count "$x" 'r.deadline = deadline;')" = 1 ] \
       && [ "$ld" -gt 0 ] && [ "$ld" -lt "$lu" ] && [ "$lu" -lt "$lr" ] && [ "$lr" -lt "$ls" ]; } || b=1
@@ -140,12 +147,16 @@ if [ "$MUTATE" = yes ] && [ "$base" = 0 ]; then
   mutate "M1 the partial branch removed" \
     '/^        if (r.partial) {/,/^        }$/d'
   mutate "M2 postLossNotice before the sleep" \
-    '/try { Thread.sleep(holdMs(r.deadline, TelArrival.stamp()));/{h;d}; /if (partialLoss(r, TelArrival.knownPrivate(iccid))) postLossNotice(ctx, kind, callType, aid, GateLossLog.PARTIAL);/G'
+    '/if ("sms".equals(kind)) TelArrival.sleepUntil(r.deadline);/{N;h;d}; /if (partialLoss(r, TelArrival.knownPrivate(iccid))) postLossNotice(ctx, kind, callType, aid, GateLossLog.PARTIAL);/G'
   mutate "M3 postMessageNotice added to the branch" \
     '/^        if (r.partial) {/,/^        }$/{/return SEAL_SEALED;/i\            postMessageNotice(ctx, r.label, kind, callType, null);
 }'
   mutate "M4 holdMs returns deadline, not deadline - now" \
     's/return deadline <= 0 ? 0 : Math.max(0, deadline - now);/return deadline <= 0 ? 0 : deadline;/'
+  mutate "M7 every kind's hold in elapsed time (RF-003)" \
+    's/if ("sms".equals(kind)) TelArrival.sleepUntil(r.deadline);/TelArrival.sleepUntil(r.deadline);/; /else try { Thread.sleep(holdMs(r.deadline, TelArrival.stamp()));/d'
+  mutate "M8 a text's hold one awake-time sleep again (RF-002)" \
+    's/if ("sms".equals(kind)) TelArrival.sleepUntil(r.deadline);/if ("sms".equals(kind)) try { Thread.sleep(Math.max(0, r.deadline - TelArrival.stamp())); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); }/'
   mutate "M5 partialLoss ignores knownPrivate" \
     '/static boolean partialLoss(/,/^    }$/s/ \&\& !knownPrivate//'
   mutate "M6 sealAndNotify leaves r.deadline unset" \

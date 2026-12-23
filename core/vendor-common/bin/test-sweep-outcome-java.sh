@@ -17,8 +17,9 @@
 #   O3e AUTO-SWEEP 0 is still sent from sweepAuto's finally, once.
 #   O3f every exit records where it ended: materializeAndInstall resets matEnd to ERROR first and records ALREADY /
 #       RESTORE_ONLY before its two fast-path returns; every `return false;` of materializeLocked follows its token
-#       (ERROR at the unconfirmed Play-stack ask, which the sweep never reaches; then BUSY and FETCH_FAILED at the dep
-#       abort, INSTALL_FAILED, BUSY and FETCH_FAILED at the MATERIALIZE-APP reply (NWP-20261118-05), FETCH_FAILED,
+#       (ERROR at the unconfirmed Play-stack ask, which the sweep never reaches; STOPPED when a Pause or Stop holds
+#       the group before a dep (NWP-20270101-10); then BUSY and FETCH_FAILED at the dep abort; STOPPED when the hold
+#       falls before the entry point; INSTALL_FAILED, BUSY and FETCH_FAILED at the MATERIALIZE-APP reply (NWP-20261118-05), FETCH_FAILED,
 #       NEEDS_PLAY when a Play client with no Play stack keeps its placeholder (NWP-20261119-15), OLDER_COPY when the
 #       sweep's fetched copy is older than its placeholder (NWP-20261126-07), OLDER_COPY when PackageInstaller refuses
 #       a stored set that mixes two versions (NWP-20261120-44), ERROR), and `ok`
@@ -244,13 +245,13 @@ sources() {
         my $pre = substr($mloc, 0, $-[0]);
         push @got, ($pre =~ /matEnd = SweepOutcome\.(\w+);\s*\z/ ? $1 : "NONE");
       }
-      my $want = "ERROR BUSY FETCH_FAILED INSTALL_FAILED BUSY FETCH_FAILED FETCH_FAILED NEEDS_PLAY OLDER_COPY OLDER_COPY ERROR";
+      my $want = "ERROR STOPPED BUSY FETCH_FAILED STOPPED INSTALL_FAILED BUSY FETCH_FAILED FETCH_FAILED NEEDS_PLAY OLDER_COPY OLDER_COPY ERROR";
       join(" ", @got) eq $want or push @e, "materializeLocked return false exits record [@got], want [$want]";
       my $t = () = $mloc =~ /matEnd = ok \? SweepOutcome\.INSTALLED : SweepOutcome\.INSTALL_FAILED;/g;
       $t == 1 or push @e, "materializeLocked does not record ok ? INSTALLED : INSTALL_FAILED once";
       my ($q, $o) = (index($mloc, "matEnd = ok ?"), index($mloc, "if (ok) {"));
       ($q >= 0 && $o > $q) or push @e, "the ok record is not before if (ok) {";
-      $loop =~ /MAT_LOCK\.lock\(\);\s*(?:cardStarted\(card, pkg\);\s*)?try \{[^}]*materializeAndInstall\(pkg, true\);\s*\w+ = matEnd;\s*\}.*?finally \{\s*MAT_LOCK\.unlock\(\);\s*\}/s
+      $loop =~ /MAT_LOCK\.lock\(\);\s*(?:cardStarted\(card, pkg\);\s*)?try \{[^}]*materializeAndInstall\(pkg, true\);\s*\w+ = matEnd;\s*\}.*?finally \{\s*(?:matHoldable = false;\s*)?MAT_LOCK\.unlock\(\);\s*\}/s
         or push @e, "the loop does not read matEnd between MAT_LOCK.lock() and MAT_LOCK.unlock()";
       print join("; ", @e);' <<<"$mai
 <<<SPLIT>>>
@@ -305,7 +306,7 @@ mut "M4 the error branch removed from the catch" "$U" 's/catch \(Throwable t\) \
 mut "M5 the stopped send moved into a per-remaining-app loop" "$U" 's/String stop = SweepOutcome\.request\(i \+ 1, work\.size\(\), SweepOutcome\.STOPPED, 0\);\n(\s*)if \(stop != null\) DaemonSocket\.roundTrip\(stop, 5000\);/for (int k = i; k < work.size(); k++) { String stop = SweepOutcome.request(k + 1, work.size(), SweepOutcome.STOPPED, 0);\n$1if (stop != null) DaemonSocket.roundTrip(stop, 5000); }/' O3d || fails=$((fails+1))
 mut "M6 the i > n bound removed from request()" "$CH/SweepOutcome.java" 's/ \|\| i > n \|\|/ ||/' "O1 request(3, 2, ...) (i>n)" || fails=$((fails+1))
 mut "M7 the no-APK exit records nothing" "$U" 's/("no materialised apk for " \+ pkg\);\n)\s*matEnd = SweepOutcome\.FETCH_FAILED;\n/$1/' O3f || fails=$((fails+1))
-mut "M8 the loop no longer reads matEnd under the lock" "$U" 's/ end = matEnd; \}/ }/; s/(finally \{ MAT_LOCK\.unlock\(\); \})/$1 end = matEnd;/' O3f || fails=$((fails+1))
+mut "M8 the loop no longer reads matEnd under the lock" "$U" 's/ end = matEnd; \}/ }/; s/(finally \{ matHoldable = false; MAT_LOCK\.unlock\(\); \})/$1 end = matEnd;/' O3f || fails=$((fails+1))
 mut "M9 the stopped send removed" "$U" 's/^[ \t]*if \(stop != null\) DaemonSocket\.roundTrip\(stop, 5000\);\n//m' O3d || fails=$((fails+1))
 mut "M10 \"busy\" dropped from the agent's list only" "$AG" 's/, "busy", "needs-play", "older-copy"\}/, "needs-play", "older-copy"}/' O2 || fails=$((fails+1))
 mut "M11 BUSY dropped from the chooser's TOKENS only" "$CH/SweepOutcome.java" 's/, BUSY, NEEDS_PLAY, OLDER_COPY \}/, NEEDS_PLAY, OLDER_COPY }/' O2 || fails=$((fails+1))

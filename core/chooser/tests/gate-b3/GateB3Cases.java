@@ -7,10 +7,12 @@ import java.util.Locale;
 /**
  * NWP-20261211-10: the B3 gate's pure pieces (docs/product-decisions.md 2026-11-20): GateClock's formats, the Trouble
  * sheet's model, the thirteen B3 palette roles and their contrast, and GateFonts' choice and fallback. NWP-20261224-07
- * adds GateShade (the gate shade's words, swipe, mayOpen, brightness conversion and time); NWP-20261225-14 its Wi-Fi
- * and Airplane mode tiles (wifiSub, wifiSettled, airplaneSub, with GateWifiName and GateAirplane). Compiled by
- * core/vendor-common/bin/test-gate-b3-java.sh with the Android stubs beside this file. Each failing case prints
- * "--- FAIL <name>"; the suite's mutants name the case that convicts them.
+ * adds GateShade (the gate shade's words, swipe, mayOpen, brightness conversion and time; NWP-20270101-05 makes the
+ * conversion SystemUI's gamma curve); NWP-20261225-14 its Wi-Fi and Airplane mode tiles (wifiSub, wifiSettled,
+ * airplaneSub, with GateWifiName and GateAirplane); NWP-20270101-18
+ * GateFit (when the gate's two-item rows stack). Compiled by core/vendor-common/bin/test-gate-b3-java.sh with the
+ * Android stubs beside this file. Each failing case prints "--- FAIL <name>"; the suite's mutants name the case that
+ * convicts them.
  */
 public final class GateB3Cases {
     private static int failed;
@@ -97,29 +99,43 @@ public final class GateB3Cases {
                 + ", other pull " + GateShade.pullTakes("end", 8L, 9, 9L, 3));
         check("C-SHADE-MAYOPEN", GateShade.mayOpen(false) && !GateShade.mayOpen(true),
                 "mayOpen(false) " + GateShade.mayOpen(false) + ", mayOpen(true) " + GateShade.mayOpen(true));
-        // the brightness: 0..100 to 1..255, clamped both ways, monotone, round trip within 1
-        check("C-SHADE-BRIGHTNESS ends", GateShade.toSetting(0) == 1 && GateShade.toSetting(100) == 255
-                && GateShade.fromSetting(1) == 0 && GateShade.fromSetting(255) == 100,
-                GateShade.toSetting(0) + " " + GateShade.toSetting(100) + " " + GateShade.fromSetting(1) + " " + GateShade.fromSetting(255));
-        check("C-SHADE-BRIGHTNESS clamp", GateShade.toSetting(-5) == 1 && GateShade.toSetting(Integer.MIN_VALUE) == 1
-                && GateShade.toSetting(250) == 255 && GateShade.toSetting(Integer.MAX_VALUE) == 255
-                && GateShade.fromSetting(0) == 0 && GateShade.fromSetting(-40) == 0 && GateShade.fromSetting(4000) == 100,
-                "toSetting(-5) " + GateShade.toSetting(-5) + ", toSetting(250) " + GateShade.toSetting(250)
-                        + ", fromSetting(0) " + GateShade.fromSetting(0) + ", fromSetting(4000) " + GateShade.fromSetting(4000));
-        boolean trip = true, mono = true;
-        String bad = "";
+        // NWP-20270101-05: the brightness bar on SystemUI's gamma curve (BrightnessUtils), over BrightnessInfo's
+        // min..max; lynx's minimum and maximum here
+        final float bmin = 0.0035f, bmax = 1f;
+        check("C-SHADE-GAMMA ends", GateShade.toBar(bmin, bmin, bmax) == 0 && GateShade.toBar(bmax, bmin, bmax) == 100
+                && Math.abs(GateShade.toLinear(0, bmin, bmax) - bmin) < 1e-4f
+                && Math.abs(GateShade.toLinear(100, bmin, bmax) - bmax) < 1e-4f && GateShade.SLIDER_MAX == 100,
+                "toBar(min) " + GateShade.toBar(bmin, bmin, bmax) + ", toBar(max) " + GateShade.toBar(bmax, bmin, bmax)
+                        + ", toLinear(0) " + GateShade.toLinear(0, bmin, bmax) + ", toLinear(100) " + GateShade.toLinear(100, bmin, bmax));
+        // the curve's knee (R): a twelfth of the range is the bar's half; a linear map gives 8
+        int knee = GateShade.toBar(bmin + (bmax - bmin) / 12f, bmin, bmax);
+        check("C-SHADE-GAMMA knee", knee == 50, "toBar(a twelfth of the range) is " + knee + ", not 50");
+        boolean gtrip = true, gmono = true;
+        String gbad = "";
         for (int p = 0; p <= 100; p++) {
-            int v = GateShade.toSetting(p);
-            if (v < 1 || v > 255 || Math.abs(GateShade.fromSetting(v) - p) > 1) { trip = false; bad = "p " + p + " -> " + v; }
-            if (p > 0 && v < GateShade.toSetting(p - 1)) mono = false;
+            float v = GateShade.toLinear(p, bmin, bmax);
+            int back = GateShade.toBar(v, bmin, bmax);
+            if (Float.isNaN(v) || v < bmin || v > bmax || Math.abs(back - p) > 1) { gtrip = false; gbad = "bar " + p + " -> " + v + " -> " + back; }
+            if (p > 0 && !(v > GateShade.toLinear(p - 1, bmin, bmax))) gmono = false;
         }
-        for (int v = 1; v <= 255; v++) {
-            int p = GateShade.fromSetting(v);
-            if (p < 0 || p > 100) { trip = false; bad = "v " + v + " -> " + p; }
-            if (v > 1 && p < GateShade.fromSetting(v - 1)) mono = false;
+        int prev = -1;
+        for (int i = 0; i <= 1000; i++) {
+            int bar = GateShade.toBar(bmin + (bmax - bmin) * i / 1000f, bmin, bmax);
+            if (bar < 0 || bar > 100 || bar < prev) gmono = false;
+            prev = bar;
         }
-        check("C-SHADE-BRIGHTNESS trip", trip, "a round trip is off by more than 1: " + bad);
-        check("C-SHADE-BRIGHTNESS monotone", mono, "the conversion is not monotone");
+        check("C-SHADE-GAMMA trip", gtrip, "a round trip is off by more than 1: " + gbad);
+        check("C-SHADE-GAMMA monotone", gmono, "the conversion is not monotone both ways");
+        float lo = GateShade.toLinear(-5, bmin, bmax), hi = GateShade.toLinear(250, bmin, bmax);
+        float flat = GateShade.toLinear(40, 0.5f, 0.5f), inv = GateShade.toLinear(40, 1f, 0.5f);
+        check("C-SHADE-GAMMA clamp", GateShade.toBar(0f, bmin, bmax) == 0 && GateShade.toBar(-1f, bmin, bmax) == 0
+                && GateShade.toBar(1.5f, bmin, bmax) == 100 && GateShade.toBar(Float.NaN, bmin, bmax) == 0
+                && Math.abs(lo - bmin) < 1e-4f && Math.abs(hi - bmax) < 1e-4f
+                && GateShade.toBar(0.5f, 0.5f, 0.5f) == 0 && GateShade.toBar(0.7f, 1f, 0.5f) == 0
+                && !Float.isNaN(flat) && !Float.isNaN(inv),
+                "toBar(0) " + GateShade.toBar(0f, bmin, bmax) + ", toBar(1.5) " + GateShade.toBar(1.5f, bmin, bmax)
+                        + ", toLinear(-5) " + lo + ", toLinear(250) " + hi + ", toBar(max == min) " + GateShade.toBar(0.5f, 0.5f, 0.5f)
+                        + ", toLinear(max == min) " + flat + ", toLinear(max < min) " + inv);
         // NWP-20261225-13: the shade follows the finger. The drag's fraction: travel over height, clamped to 0..1, 0 for
         // a height of 0 or less (not measured yet)
         check("C-SHADE-DRAG", GateShade.dragFraction(0f, 400f) == 0f && GateShade.dragFraction(200f, 400f) == 0.5f
@@ -129,14 +145,38 @@ public final class GateB3Cases {
                 "dragFraction 0/400 " + GateShade.dragFraction(0f, 400f) + ", 200/400 " + GateShade.dragFraction(200f, 400f)
                         + ", 900/400 " + GateShade.dragFraction(900f, 400f) + ", -50/400 " + GateShade.dragFraction(-50f, 400f)
                         + ", 100/0 " + GateShade.dragFraction(100f, 0f) + ", 100/-400 " + GateShade.dragFraction(100f, -400f));
-        // where a release settles: slow, by half way; a downward fling opens, an upward fling closes (at the threshold)
-        float fling = 150f;
-        check("C-SHADE-SETTLE slow", !GateShade.settlesOpen(0.49f, 0f, fling) && GateShade.settlesOpen(0.5f, 0f, fling)
-                && !GateShade.settlesOpen(0.49f, 149f, fling) && GateShade.settlesOpen(0.5f, -149f, fling),
+        // where a release settles: slow, by half way; a downward fling opens once the panel has come down the minimum
+        // travel, an upward fling closes (at the threshold). NWP-20270101-06: the threshold is SystemUI's shade fling,
+        // 250 dp/s, and the travel 48 dp, both at lynx's density 2.625.
+        float fling = 656f;
+        float minT = 126f;
+        check("C-SHADE-SETTLE slow", !GateShade.settlesOpen(0.49f, 200f, 0f, fling, minT)
+                && GateShade.settlesOpen(0.5f, 200f, 0f, fling, minT)
+                && !GateShade.settlesOpen(0.49f, 200f, 655f, fling, minT)
+                && GateShade.settlesOpen(0.5f, 200f, -655f, fling, minT),
                 "a slow release at 0.49 opens or one at 0.5 closes");
-        check("C-SHADE-SETTLE fling", GateShade.settlesOpen(0.1f, 2000f, fling) && GateShade.settlesOpen(0.1f, 150f, fling)
-                && !GateShade.settlesOpen(0.9f, -2000f, fling) && !GateShade.settlesOpen(0.9f, -150f, fling),
+        check("C-SHADE-SETTLE fling", GateShade.settlesOpen(0.1f, 200f, 2000f, fling, minT)
+                && GateShade.settlesOpen(0.1f, 200f, 656f, fling, minT)
+                && !GateShade.settlesOpen(0.9f, 200f, -2000f, fling, minT)
+                && !GateShade.settlesOpen(0.9f, 200f, -656f, fling, minT),
                 "a downward fling at 0.1 does not open, or an upward fling at 0.9 does not close");
+        // NWP-20270101-06: on lynx 2026121502 a short brush down opened the shade fully, because a release at the
+        // platform's minimum fling (about 131 px/s) opened it whatever the distance.
+        check("C-SHADE-FLING brush", !GateShade.settlesOpen(0.05f, 20f, 2000f, fling, minT),
+                "a fast brush that moved the panel 20 px opens the shade");
+        check("C-SHADE-FLING far", GateShade.settlesOpen(0.3f, 200f, 700f, fling, minT),
+                "a fling at 700 px/s after 200 px of travel does not open the shade");
+        check("C-SHADE-FLING slowfast", !GateShade.settlesOpen(0.3f, 200f, 300f, fling, minT)
+                && GateShade.settlesOpen(0.6f, 200f, 300f, fling, minT),
+                "a release at 300 px/s (past the old 131, under 656) does not settle by the half-way rule");
+        check("C-SHADE-FLING up", !GateShade.settlesOpen(0.9f, 200f, -700f, fling, minT)
+                && GateShade.settlesOpen(0.9f, 200f, -300f, fling, minT),
+                "an upward fling at -700 px/s does not close the shade, or a slow one at -300 px/s at 0.9 closes it");
+        check("C-SHADE-FLING edge", GateShade.settlesOpen(0.2f, 126f, 656f, fling, minT),
+                "a fling at exactly the threshold after exactly the minimum travel does not open the shade");
+        check("C-SHADE-FLING const", GateShade.FLING_DP_PER_S == 250f && GateShade.FLING_MIN_TRAVEL_DP == 48,
+                "FLING_DP_PER_S " + GateShade.FLING_DP_PER_S + ", FLING_MIN_TRAVEL_DP " + GateShade.FLING_MIN_TRAVEL_DP
+                        + " (want 250, 48)");
         // RF-001: a sign-in locks the form between the finger's DOWN on the open shade and its upward move past the
         // slop. lockGateForm(true) has started the close; the move must not start a drag that cancels it, and a release
         // under a locked form settles closed whatever its fraction or velocity.
@@ -148,10 +188,13 @@ public final class GateB3Cases {
                 && !GateShade.closesOnSwipe(40f, 0f, slopUp, false),
                 "DOWN unlocked, then the lock, then a 40px move up: unlocked takes " + unlockedTakes + ", locked takes "
                         + lockedTakes + " (want true, false; a move inside the slop, sideways or down takes nothing)");
-        check("C-SHADE-LOCKRELEASE", !GateShade.releaseOpens(true, 0.9f, 0f, fling)
-                && !GateShade.releaseOpens(true, 0.1f, 2000f, fling) && !GateShade.releaseOpens(true, 1f, 0f, fling)
-                && GateShade.releaseOpens(false, 0.9f, 0f, fling) && GateShade.releaseOpens(false, 0.1f, 2000f, fling)
-                && !GateShade.releaseOpens(false, 0.49f, 0f, fling),
+        check("C-SHADE-LOCKRELEASE", !GateShade.releaseOpens(true, 0.9f, 360f, 0f, fling, minT)
+                && !GateShade.releaseOpens(true, 0.1f, 200f, 2000f, fling, minT)
+                && !GateShade.releaseOpens(true, 1f, 400f, 0f, fling, minT)
+                && GateShade.releaseOpens(false, 0.9f, 360f, 0f, fling, minT)
+                && GateShade.releaseOpens(false, 0.1f, 200f, 2000f, fling, minT)
+                && !GateShade.releaseOpens(false, 0.49f, 196f, 0f, fling, minT)
+                && !GateShade.releaseOpens(false, 0.05f, 20f, 2000f, fling, minT),
                 "a release under a locked form opens the shade, or an unlocked release ignores settlesOpen");
         // RF-002: a drag that takes the panel mid-animation moves it from where it stands (h 400). An opening animation
         // taken at -80: up 30 is -110 (never -30, a jump down), down 30 is -50. A closing animation taken at -320: up 30
@@ -499,6 +542,12 @@ public final class GateB3Cases {
                 got + " " + android.util.Log.warned);
 
         shade(ctx);
+
+        // NWP-20270101-18: the gate's two-item rows stack only when side by side they do not fit (GateFit).
+        check("C-FIT fits", !GateFit.stacks(300, 200, 500), "300 + 200 in 500 must stay side by side");
+        check("C-FIT over", GateFit.stacks(300, 201, 500), "300 + 201 in 500 must stack");
+        check("C-FIT unmeasured", !GateFit.stacks(10, 10, 0) && !GateFit.stacks(10, 10, -1),
+                "a row not measured yet (width 0 or less) must stay side by side");
 
         System.out.println(failed == 0 ? "GateB3Cases: all cases pass" : "GateB3Cases: " + failed + " case(s) FAILED");
         System.exit(failed == 0 ? 0 : 1);

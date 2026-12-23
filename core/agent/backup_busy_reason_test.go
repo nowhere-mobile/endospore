@@ -163,8 +163,8 @@ func TestBackupBusyAtSessionLockIsLogged(t *testing.T) {
 			got = bjHeldTaps(t, f.dest, "BACKUP\n")
 			f.bjWaiterEnds(t)
 		})
-		if got[0] != "BUSY session-lock-queued" {
-			t.Fatalf("BACKUP while sessionMu is held replied %q, want exactly BUSY session-lock-queued", got[0])
+		if first, _, _ := strings.Cut(got[0], "\n"); first != "BUSY session-lock-queued" {
+			t.Fatalf("BACKUP while sessionMu is held replied %q, want BUSY session-lock-queued first", got[0])
 		}
 		if n := strings.Count(logged, "[logind] manual backup queued behind the session lock: queued\n"); n != 1 {
 			t.Errorf("the queued tap logged its line %d time(s), want once; stderr was %q", n, logged)

@@ -10,11 +10,14 @@ import android.content.Intent;
  * gate's session watcher) sends it an explicit broadcast every SweepHealth.CHECK_EVERY_MS of a live session.
  *
  * One check: the pending Auto apps (UnarchiveService.pendingAutoApps), the hold and the network rule
- * (UnarchiveService.sweepHealthGates), and SweepJoin.running(), into SweepHealth.check. Then the notice in this user's
- * shade: every NONE cancels it, whatever this process last posted (a notice outlives a chooser process that died, and
- * a restarted process starts at NONE); any other offer posts only when it differs from the last offer this process
- * posted. Fix is the "Install pending apps now" start (UnarchiveService, EXTRA_SWEEP and EXTRA_BY_HAND, ACTION_FIX);
- * Sign out, only on FIX_AND_SIGN_OUT, opens the Profile screen, whose own button is the sign-out.
+ * (UnarchiveService.sweepHealthGates), SweepJoin.running() and UnarchiveService.sweepStuck(), into SweepHealth.check.
+ * Then the notice in this user's shade: every NONE cancels it, whatever this process last posted (a notice outlives a
+ * chooser process that died, and a restarted process starts at NONE); any other offer posts only when it differs from
+ * the last offer this process posted. Fix is the "Install pending apps now" start (UnarchiveService, EXTRA_SWEEP and
+ * EXTRA_BY_HAND, ACTION_FIX); Sign out, only on FIX_AND_SIGN_OUT and SIGN_OUT_ONLY, opens the Profile screen, whose
+ * own button is the sign-out. SIGN_OUT_ONLY posts Sign out alone, with no Fix (NWP-20270104-03): the abandoned pass's
+ * thread has not left its loop (UnarchiveService.sweepStuck) for SweepHealth.STUCK_MS, and a Fix would only join that
+ * pass, which never ends.
  *
  * It never starts a sweep and never signs out: only the user's tap acts. goAsync and one worker thread; the reads are
  * bounded (a 2 s and a 5 s read cap behind the connect cap) so a check ends inside the 60 s background-broadcast
@@ -56,7 +59,8 @@ public class SweepHealthReceiver extends BroadcastReceiver {
             boolean pending = !UnarchiveService.pendingAutoApps(ctx, false).isEmpty();
             boolean[] gates = UnarchiveService.sweepHealthGates(ctx); // {held, mayFetch}
             boolean running = SweepJoin.running();
-            int offer = SweepHealth.check(pending, gates[1], gates[0], running,
+            boolean stuck = UnarchiveService.sweepStuck(); // NWP-20270104-03: read before SweepHealth's monitor
+            int offer = SweepHealth.check(pending, gates[1], gates[0], running, stuck,
                     android.os.SystemClock.elapsedRealtime());
             String line = SweepHealth.takeLog();
             if (line != null) android.util.Log.i("NowhereChooser", line);
@@ -88,7 +92,8 @@ public class SweepHealthReceiver extends BroadcastReceiver {
                     CHANNEL, "Phone health", android.app.NotificationManager.IMPORTANCE_DEFAULT);
             ch.setDescription("Tells you about a known fault on this phone and offers a fix");
             nm.createNotificationChannel(ch);
-            String body = offer == SweepHealth.FIX_AND_SIGN_OUT ? SweepHealth.BODY_STILL : SweepHealth.BODY;
+            boolean still = offer == SweepHealth.FIX_AND_SIGN_OUT || offer == SweepHealth.SIGN_OUT_ONLY;
+            String body = still ? SweepHealth.BODY_STILL : SweepHealth.BODY;
             android.app.PendingIntent fix = android.app.PendingIntent.getForegroundService(ctx, SweepHealth.FIX_REQUEST,
                     new Intent(ctx, UnarchiveService.class).setAction(SweepHealth.ACTION_FIX)
                             .putExtra(UnarchiveService.EXTRA_SWEEP, true)
@@ -99,11 +104,14 @@ public class SweepHealthReceiver extends BroadcastReceiver {
                     .setContentTitle(SweepHealth.TITLE)
                     .setContentText(body)
                     .setStyle(new android.app.Notification.BigTextStyle().bigText(body))
-                    .addAction(new android.app.Notification.Action.Builder(
-                            (android.graphics.drawable.Icon) null, SweepHealth.FIX, fix).build())
                     .setOnlyAlertOnce(true)
                     .setShowWhen(false);
-            if (offer == SweepHealth.FIX_AND_SIGN_OUT) {
+            // NWP-20270104-03: no Fix on SIGN_OUT_ONLY: it would only join the stuck pass.
+            if (offer != SweepHealth.SIGN_OUT_ONLY) {
+                b.addAction(new android.app.Notification.Action.Builder(
+                        (android.graphics.drawable.Icon) null, SweepHealth.FIX, fix).build());
+            }
+            if (offer == SweepHealth.FIX_AND_SIGN_OUT || offer == SweepHealth.SIGN_OUT_ONLY) {
                 android.app.PendingIntent open = android.app.PendingIntent.getActivity(ctx, SweepHealth.FIX_REQUEST,
                         new Intent().setClassName(ctx, HealthNotice.SIGN_OUT_CLASS)
                                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),

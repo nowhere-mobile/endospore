@@ -177,7 +177,7 @@ public class ProbeHarness {
     final Object confirmView = new Object();
     Object shownView, updateStatus;
     String sessionType = "CHECKING", sessionName;
-    boolean offlineSession, probed, loggingOff;
+    boolean offlineSession, probed, updateFresh, loggingOff; // updateFresh: NWP-20270101-09
     ProfileTabs.Tab shownTab;
     ProfileTabs.Tab[] barTabs;
     int contentDraws;

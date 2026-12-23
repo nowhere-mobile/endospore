@@ -12,12 +12,13 @@
 #
 # SWEEP-STALLED (NWP-20261227-08). Backlog row "The phone does not notice when the Auto sweep stops installing apps"
 # (it diagnoses "P1: An Auto sweep stalls after its first fetch and no app installs for the rest of the session ...").
-# SweepHealth is pure: javac compiles the real file with its cases H1-H11 alone, no stubs, on a fake clock.
+# SweepHealth is pure: javac compiles the real file with its cases H1-H14 alone, no stubs, on a fake clock.
 # SweepHealthReceiver and SweepHealthRelay compile against the same android.* stubs, with a stub UnarchiveService and
 # DaemonSocket, for the notice cases (P-S9 among them) and the relay's schedule (R1-R4). The P-S pins read
 # SweepHealthReceiver.java, SweepHealthRelay.java, UnarchiveService.java, ChooserActivity.java, ProfileActivity.java and
 # AndroidManifest.xml as data; --mutate plants into SweepHealth.java, SweepHealthReceiver.java, UnarchiveService.java
-# and ProfileActivity.java (S1-S14).
+# and ProfileActivity.java (S1-S20). NWP-20270104-03 (H12-H14, P-S14, S15-S20): a stuck pass (abandoned, its thread
+# not unwound; UnarchiveService.sweepStuck) gets Sign out alone after SweepHealth.STUCK_MS, since its Fix only joins it.
 #
 # Every java run is under `timeout 60`: a probe that ignores its wait limit hangs on a hung Callable, and the guard
 # reports HANG (rc 124) as a failure.
@@ -410,21 +411,25 @@ public class SweepHealthCases {
         else System.out.println("ok   " + name);
     }
     static final long S = 1000L, M = 60 * S;
-    static final int NONE = SweepHealth.NONE, FIX = SweepHealth.FIX_ONLY, BOTH = SweepHealth.FIX_AND_SIGN_OUT;
+    static final int NONE = SweepHealth.NONE, FIX = SweepHealth.FIX_ONLY, BOTH = SweepHealth.FIX_AND_SIGN_OUT,
+            ALONE = SweepHealth.SIGN_OUT_ONLY;
     /** An applicable check: apps pending, the network allows, no hold, a sweep running. */
     static int ok(long now) { return SweepHealth.check(true, true, false, true, now); }
+    /** The same check with the pass stuck (abandoned, its thread not unwound). */
+    static int st(long now) { return SweepHealth.check(true, true, false, true, true, now); }
     static String offers(int... o) { StringBuilder b = new StringBuilder(); for (int x : o) b.append(x).append(','); return b.toString(); }
 
     public static void main(String[] a) {
         eq("QUIET_MS is 20 minutes", SweepHealth.QUIET_MS, 20 * M);
         eq("CHECK_EVERY_MS is 5 minutes", SweepHealth.CHECK_EVERY_MS, 5 * M);
         eq("RECHECK_AFTER_FIX_MS is 5 minutes", SweepHealth.RECHECK_AFTER_FIX_MS, 5 * M);
+        eq("STUCK_MS is 2 minutes", SweepHealth.STUCK_MS, 2 * M);
         eq("the ids", SweepHealth.NOTIF_ID + "," + SweepHealth.FIX_REQUEST, 0x0A32 + "," + 0x0A33);
-        eq("the three offers are distinct", new HashSet<>(Arrays.asList(NONE, FIX, BOTH)).size(), 3);
+        eq("the four offers are distinct", new HashSet<>(Arrays.asList(NONE, FIX, BOTH, ALONE)).size(), 4);
         eq("the Fix action", SweepHealth.ACTION_FIX, "com.nowhere.chooser.SWEEP_HEALTH_FIX");
 
         SweepHealth.reset();
-        eq("UNMEASURED before the first check", SweepHealth.reportValue(0), "UNMEASURED quiet_s=0 fix=none running=0 finished=0");
+        eq("UNMEASURED before the first check", SweepHealth.reportValue(0), "UNMEASURED quiet_s=0 fix=none running=0 finished=0 stuck=0");
 
         // H1: a pass began at 0 and nothing moved since.
         SweepHealth.reset(); SweepHealth.passBegan(0);
@@ -466,23 +471,59 @@ public class SweepHealthCases {
         SweepHealth.reset();
         eq("H10 first check of a fresh process -> NONE until 20 min after it", offers(ok(100 * M), ok(120 * M - S), ok(120 * M)), offers(NONE, NONE, FIX));
 
+        // H12: stuck from the first firing check: that check offers today's offer, a check STUCK_MS or more later Sign
+        // out alone; a not-stuck firing check offers Fix again and forgets the stuck start, so the next stuck check waits
+        // STUCK_MS again.
+        SweepHealth.reset(); SweepHealth.passBegan(0); ok(0);
+        eq("H12 stuck at 20 min -> FIX_ONLY, 22 min -> SIGN_OUT_ONLY, not stuck 23 min -> FIX_ONLY, stuck 24 min -> FIX_ONLY, 26 min -> SIGN_OUT_ONLY",
+                offers(st(20 * M), st(22 * M), ok(23 * M), st(24 * M), st(26 * M)), offers(FIX, ALONE, FIX, FIX, ALONE));
+
+        // H13: stuck while CLEAR or NOT_APPLICABLE offers NONE and forgets the stuck start.
+        SweepHealth.reset(); SweepHealth.passBegan(0);
+        int h13a = st(0), h13b = st(20 * M); SweepHealth.advance(21 * M);
+        int h13c = st(22 * M), h13d = st(41 * M), h13e = st(43 * M);
+        int h13f = SweepHealth.check(true, true, true, true, true, 44 * M);
+        int h13g = st(45 * M), h13h = st(65 * M), h13i = st(67 * M);
+        eq("H13 stuck: CLEAR -> NONE, fires -> FIX_ONLY, an advance (CLEAR) -> NONE and forgets, fires -> FIX_ONLY then"
+                + " SIGN_OUT_ONLY, held -> NONE and forgets, fires again -> FIX_ONLY then SIGN_OUT_ONLY",
+                offers(h13a, h13b, h13c, h13d, h13e, h13f, h13g, h13h, h13i), offers(NONE, FIX, NONE, FIX, ALONE, NONE, NONE, FIX, ALONE));
+
+        // H14: a check 1 min 59 s after the first stuck check still offers today's offer, FIX_AND_SIGN_OUT included.
+        SweepHealth.reset(); SweepHealth.passBegan(0); ok(0);
+        int h14a = st(20 * M), h14b = st(22 * M - S), h14c = st(22 * M);
+        SweepHealth.reset(); SweepHealth.passBegan(0); ok(0); ok(20 * M); SweepHealth.noteFix(20 * M);
+        int h14d = st(25 * M), h14e = st(27 * M - S), h14f = st(27 * M);
+        eq("H14 stuck 1 min 59 s -> today's offer (FIX_ONLY, FIX_AND_SIGN_OUT), 2 min -> SIGN_OUT_ONLY",
+                offers(h14a, h14b, h14c, h14d, h14e, h14f), offers(FIX, FIX, ALONE, BOTH, BOTH, ALONE));
+
         // H11: the report value's fields are fixed.
-        String re = "^(FIRING|CLEAR|NOT-APPLICABLE|UNMEASURED) quiet_s=\\d+ (fix_age=\\d+|fix=none) running=[01] finished=[01]$";
+        String re = "^(FIRING|CLEAR|NOT-APPLICABLE|UNMEASURED) quiet_s=\\d+ (fix_age=\\d+|fix=none) running=[01] finished=[01] stuck=[01]$";
         List<String> vals = new ArrayList<>();
         SweepHealth.reset(); vals.add(SweepHealth.reportValue(5 * M));
         SweepHealth.passBegan(0); ok(0); vals.add(SweepHealth.reportValue(3 * M));
         ok(20 * M); SweepHealth.noteFix(20 * M); vals.add(SweepHealth.reportValue(22 * M));
         SweepHealth.check(true, true, true, false, 23 * M); vals.add(SweepHealth.reportValue(23 * M));
+        SweepHealth.check(true, true, false, true, true, 24 * M); vals.add(SweepHealth.reportValue(24 * M));
         String bad = "";
         for (String v : vals) if (!v.matches(re)) bad += "[" + v + "]";
         eq("H11 reportValue carries only the fixed fields", bad, "");
-        eq("H11 the firing value", vals.get(2), "FIRING quiet_s=1320 fix_age=120 running=1 finished=0");
-        eq("H11 a not-applicable check forgets the Fix", vals.get(3), "NOT-APPLICABLE quiet_s=0 fix=none running=0 finished=0");
+        eq("H11 the firing value", vals.get(2), "FIRING quiet_s=1320 fix_age=120 running=1 finished=0 stuck=0");
+        eq("H11 a not-applicable check forgets the Fix", vals.get(3), "NOT-APPLICABLE quiet_s=0 fix=none running=0 finished=0 stuck=0");
+        eq("H11 the last check's stuck input", vals.get(4), "CLEAR quiet_s=0 fix=none running=1 finished=0 stuck=1");
 
         SweepHealth.reset(); SweepHealth.passBegan(0); ok(0);
         String l0 = SweepHealth.takeLog(); ok(5 * M); String l1 = SweepHealth.takeLog(); ok(20 * M); String l2 = SweepHealth.takeLog();
         eq("logLine on a verdict change only", (l0 != null) + "," + (l1 == null) + "," + l2,
-                "true,true,sweep health: FIRING (quiet_s=1200 pending=1 net=1 held=0 running=1 finished=0)");
+                "true,true,sweep health: FIRING (quiet_s=1200 pending=1 net=1 held=0 running=1 finished=0 stuck=0)");
+
+        // A change of the offer to or from SIGN_OUT_ONLY logs once, with the verdict unchanged (FIRING).
+        SweepHealth.reset(); SweepHealth.passBegan(0); ok(0); ok(20 * M); SweepHealth.takeLog();
+        st(21 * M); String k0 = SweepHealth.takeLog(); st(23 * M); String k1 = SweepHealth.takeLog();
+        st(28 * M); String k2 = SweepHealth.takeLog(); ok(33 * M); String k3 = SweepHealth.takeLog();
+        ok(38 * M); String k4 = SweepHealth.takeLog();
+        eq("logLine on a change to or from SIGN_OUT_ONLY only", k0 + " / " + k1 + " / " + k2 + " / " + k3 + " / " + k4,
+                "null / sweep health: FIRING (quiet_s=1380 pending=1 net=1 held=0 running=1 finished=0 stuck=1) / null"
+                + " / sweep health: FIRING (quiet_s=1980 pending=1 net=1 held=0 running=1 finished=0 stuck=0) / null");
 
         if (failed > 0) { System.out.println(failed + " case(s) failed"); System.exit(1); }
         System.out.println("all sweep-health cases passed");
@@ -538,11 +579,41 @@ public class SweepHealthReceiverCases {
         eq("NONE cancels and the next offer posts again", NotificationManager.cancels + "/" + NotificationManager.posts, "1/3");
         SweepHealthReceiver.show(c, SweepHealth.NONE);
 
+        // NWP-20270104-03: SIGN_OUT_ONLY: BODY_STILL and one action, Sign out; no Fix, which would join the stuck pass.
+        NotificationManager.reset();
+        SweepHealthReceiver.show(c, SweepHealth.SIGN_OUT_ONLY);
+        n = NotificationManager.last;
+        String alone = NotificationManager.posts + " " + n.text + " " + n.actions.size();
+        for (Notification.Action ac : n.actions) alone += " [" + ac.title + " " + ac.intent.kind + " " + ac.intent.intent.className
+                + " " + ac.intent.intent.extras + " " + ac.intent.intent.target + "]";
+        eq("SIGN_OUT_ONLY posts BODY_STILL with exactly one action, Sign out, opening SIGN_OUT_CLASS with no extra", alone,
+                "1 " + SweepHealth.BODY_STILL + " 1 [" + HealthNotice.SIGN_OUT + " activity " + HealthNotice.SIGN_OUT_CLASS + " {} null]");
+        SweepHealthReceiver.show(c, SweepHealth.FIX_AND_SIGN_OUT);
+        n = NotificationManager.last;
+        eq("after SIGN_OUT_ONLY, FIX_AND_SIGN_OUT re-posts unchanged: BODY_STILL, Fix then Sign out", NotificationManager.posts + " " + n.text + " "
+                + n.actions.size() + " " + n.actions.get(0).title + " " + n.actions.get(0).intent.kind + " " + n.actions.get(1).title,
+                "2 " + SweepHealth.BODY_STILL + " 2 Fix fgservice " + HealthNotice.SIGN_OUT);
+        SweepHealthReceiver.show(c, SweepHealth.NONE);
+
         // One whole check: a fresh process with apps pending is quiet for now -> NONE -> cancel.
         NotificationManager.reset(); SweepHealth.reset(); UnarchiveService.pending = true;
         android.os.SystemClock.now = 0;
         SweepHealthReceiver.check(c);
         eq("a fresh process's first check reads the gates once and cancels", NotificationManager.cancels + "/" + NotificationManager.posts + " gates=" + UnarchiveService.gateReads, "1/0 gates=1");
+
+        // NWP-20270104-03: one whole check with the pass stuck reaches SweepHealth: Fix at the first firing check, Sign
+        // out alone STUCK_MS later, and the report says stuck=1.
+        NotificationManager.reset(); SweepHealth.reset(); SweepHealth.passBegan(0); UnarchiveService.stuck = true;
+        android.os.SystemClock.now = 0; SweepHealthReceiver.check(c);
+        android.os.SystemClock.now = 20 * 60 * 1000L; SweepHealthReceiver.check(c);
+        String w0 = NotificationManager.posts + " " + NotificationManager.last.actions.size();
+        android.os.SystemClock.now = 20 * 60 * 1000L + SweepHealth.STUCK_MS; SweepHealthReceiver.check(c);
+        n = NotificationManager.last;
+        eq("a whole check with sweepStuck() true: Fix first, Sign out alone STUCK_MS later, stuck=1 in the report",
+                w0 + " / " + NotificationManager.posts + " " + n.actions.size() + " " + n.actions.get(0).title + " / "
+                + SweepHealth.reportValue(android.os.SystemClock.now).endsWith(" stuck=1"),
+                "1 1 / 2 1 " + HealthNotice.SIGN_OUT + " / true");
+        UnarchiveService.stuck = false; SweepHealthReceiver.show(c, SweepHealth.NONE);
 
         // The relay: the first tick sends nothing, then one send every CHECK_EVERY_MS; a failed send waits a period.
         long P = SweepHealth.CHECK_EVERY_MS;
@@ -601,6 +672,8 @@ class UnarchiveService {
         return pending ? java.util.Collections.singletonList("p") : java.util.Collections.<String>emptyList();
     }
     static boolean[] sweepHealthGates(android.content.Context c) { gateReads++; return new boolean[] { false, true }; }
+    static volatile boolean stuck;
+    static boolean sweepStuck() { return stuck; }
 }
 EOF
   "$JAVAC" -J-Djava.io.tmpdir="$W" -nowarn -d "$d/rout" $(find "$STUBS" "$q" -name '*.java') || return 3
@@ -612,7 +685,7 @@ EOF
 # sweep_pins <SweepHealth> <SweepHealthReceiver> <SweepHealthRelay> <UnarchiveService> <ChooserActivity>
 #            <ProfileActivity> <manifest> -> 0 pass, 1 a pin failed.
 sweep_pins() {
-  local bad=0 w rs rpost hpost s3 s1 sp joined osc gates f
+  local bad=0 w rs rpost hpost s3 s1 sp joined osc gates stk rchk f
   w=$(mktemp -p "$W"); watcher "$5" > "$w"
   rs=$(mktemp -p "$W"); member "$6" 'static org.json.JSONObject reportStatus(' > "$rs"
   rpost=$(mktemp -p "$W"); member "$2" 'static boolean post(' > "$rpost"
@@ -623,10 +696,12 @@ sweep_pins() {
   joined=$(member "$4" 'private void sweepAutoJoined(boolean byHand) {')
   osc=$(member "$4" 'public int onStartCommand(')
   gates=$(member "$4" 'static boolean[] sweepHealthGates(')
+  stk=$(member "$4" 'static boolean sweepStuck() {')
+  rchk=$(member "$2" 'static void check(Context ctx) {')
   if [ ! -s "$w" ] || [ ! -s "$rs" ] || [ ! -s "$rpost" ] || [ ! -s "$hpost" ] || [ -z "$s3" ] || [ -z "$s1" ] \
-     || [ -z "$sp" ] || [ -z "$joined" ] || [ -z "$osc" ] || [ -z "$gates" ]; then
+     || [ -z "$sp" ] || [ -z "$joined" ] || [ -z "$osc" ] || [ -z "$gates" ] || [ -z "$rchk" ]; then
     echo "  PIN   ERROR a sweep-health member was not found (watcher, reportStatus, post, postHealthNotice, step," \
-         "stepProgress, sweepAutoJoined, onStartCommand, sweepHealthGates)" >&2
+         "stepProgress, sweepAutoJoined, onStartCommand, sweepHealthGates, the receiver's check)" >&2
     return 1
   fi
   if grep -qE 'android\.' "$1" || grep -qE '^import ' "$1"; then
@@ -650,10 +725,16 @@ sweep_pins() {
   if ! grep -qF 'SweepHealthRelay.tick(app, uid);' "$w" || ! grep -qF 'SweepHealthRelay.end(app);' "$w"; then
     echo "  PIN   P-S6 the watcher does not call SweepHealthRelay.tick and SweepHealthRelay.end" >&2; bad=1; fi
   perl -0ne 'my $all = () = /HealthNotice\.SIGN_OUT/g;
-             exit 1 unless /if \(offer == SweepHealth\.FIX_AND_SIGN_OUT\) \{(.*?)\n            \}\n/s;
+             exit 1 unless /if \(offer == SweepHealth\.FIX_AND_SIGN_OUT \|\| offer == SweepHealth\.SIGN_OUT_ONLY\) \{(.*?)\n            \}\n/s;
              my $b = $1; my $in = () = $b =~ /HealthNotice\.SIGN_OUT/g;
              exit($all >= 1 && $in == $all ? 0 : 1)' "$2" \
-    || { echo "  PIN   P-S7 HealthNotice.SIGN_OUT is used outside \"if (offer == SweepHealth.FIX_AND_SIGN_OUT)\"" >&2; bad=1; }
+    || { echo "  PIN   P-S7 HealthNotice.SIGN_OUT is used outside \"if (offer == SweepHealth.FIX_AND_SIGN_OUT || offer == SweepHealth.SIGN_OUT_ONLY)\"" >&2; bad=1; }
+  # NWP-20270104-03: sweepStuck() reads SweepStall.abandoned() and SWEEP_THREAD in one step under the SweepStall class
+  # monitor, and the receiver's check passes it to SweepHealth.check.
+  perl -0e '$_ = shift; exit(/synchronized \(SweepStall\.class\) \{\s*return SweepStall\.abandoned\(\) && SWEEP_THREAD != null;\s*\}/
+            && /catch \(Throwable \w+\) \{\s*return false;\s*\}/ ? 0 : 1)' "$stk" \
+    && perl -0e '$_ = shift; exit(/boolean (\w+) = UnarchiveService\.sweepStuck\(\);.*?SweepHealth\.check\(pending, gates\[1\], gates\[0\], running, \1,/s ? 0 : 1)' "$rchk" \
+    || { echo "  PIN   P-S14 sweepStuck() does not read SweepStall.abandoned() and SWEEP_THREAD under SweepStall.class, or the receiver's check does not pass UnarchiveService.sweepStuck()" >&2; bad=1; }
   if grep -qE 'DaemonSocket|LocalSocket|nowhere_login' "$2" "$3"; then
     echo "  PIN   P-S8 SweepHealthReceiver.java or SweepHealthRelay.java names DaemonSocket, LocalSocket or nowhere_login" >&2; bad=1; fi
   perl -0e '$_ = shift; exit(/sweepPassBegin\(\);.*?SweepHealth\.passBegan\(android\.os\.SystemClock\.elapsedRealtime\(\)\);.*?sweepAuto\(/s
@@ -779,7 +860,14 @@ mut "S8 the Fix intent loses EXTRA_BY_HAND" sr 's/\n\s*\.putExtra\(UnarchiveServ
 mut "S9 step() stops calling advance" us 's/(SweepStall\.enter\(token, i, n, android\.os\.SystemClock\.elapsedRealtime\(\)\);\n)[ \t]*SweepHealth\.advance\([^\n]*\n/$1/' 'PIN   P-S2 a step( helper'
 mut "S10 the receiver starts the sweep itself" sr 's/(\n(\s*)show\(ctx, offer\);\n)/$1$2ctx.startForegroundService(new Intent(ctx, UnarchiveService.class).putExtra(UnarchiveService.EXTRA_SWEEP, true));\n/' 'PIN   P-S3 SweepHealthReceiver starts'
 mut "S11 the report key is health_sweep" pa 's/st\.put\("sweep_health", /st.put("health_sweep", /' 'PIN   P-S4 reportStatus does not put'
-mut "S12 Sign out on any offer" sr 's/if \(offer == SweepHealth\.FIX_AND_SIGN_OUT\) \{/if (offer != SweepHealth.NONE) {/' 'PIN   P-S7 HealthNotice.SIGN_OUT is used outside'
+mut "S12 Sign out on any offer" sr 's/if \(offer == SweepHealth\.FIX_AND_SIGN_OUT \|\| offer == SweepHealth\.SIGN_OUT_ONLY\) \{/if (offer != SweepHealth.NONE) {/' 'PIN   P-S7 HealthNotice.SIGN_OUT is used outside'
 mut "S13 the receiver reads GET-SWEEP-HOLD itself" sr 's/(\n(\s*)boolean running = SweepJoin\.running\(\);\n)/$1$2String holdReply = DaemonSocket.roundTrip("GET-SWEEP-HOLD\\n", 2000);\n/' 'PIN   P-S8 SweepHealthReceiver.java or SweepHealthRelay.java names'
 mut "S14 a NONE check cancels only after a post" sr 's/(if \(offer == SweepHealth\.NONE\) \{\n\s*)cancel\(ctx\);/$1if (sPosted != SweepHealth.NONE) cancel(ctx);/' '--- FAIL P-S9 a NONE check cancels even when this process posted nothing'
+# a stuck pass gets Sign out alone (NWP-20270104-03)
+mut "S15 STUCK_MS is 0" sh 's/static final long STUCK_MS = 2L \* 60 \* 1000;/static final long STUCK_MS = 0;/' '--- FAIL H14 stuck 1 min 59 s'
+mut "S16 stuck is ignored, never SIGN_OUT_ONLY" sh 's/else if \(now - stuckSince >= STUCK_MS\) offer = SIGN_OUT_ONLY;/else if (now - stuckSince >= STUCK_MS) offer = offer;/' '--- FAIL H12 stuck at 20 min'
+mut "S17 SIGN_OUT_ONLY still adds the Fix action" sr 's/if \(offer != SweepHealth\.SIGN_OUT_ONLY\) \{/if (offer != SweepHealth.NONE) {/' '--- FAIL SIGN_OUT_ONLY posts BODY_STILL with exactly one action'
+mut "S18 sweepStuck drops the SWEEP_THREAD test" us 's/return SweepStall\.abandoned\(\) && SWEEP_THREAD != null;/return SweepStall.abandoned();/' 'PIN   P-S14 sweepStuck() does not read'
+mut "S19 the receiver passes false" sr 's/boolean stuck = UnarchiveService\.sweepStuck\(\);/boolean stuck = false;/' 'PIN   P-S14 sweepStuck() does not read'
+mut "S20 a not-stuck check keeps the stuck start" sh 's/if \(!stuck\) stuckSince = UNSET;/if (!stuck) { }/' '--- FAIL H12 stuck at 20 min'
 [ "$fails" -eq 0 ] && echo "== all mutations convicted" || { echo "== $fails mutation(s) not convicted"; exit 1; }

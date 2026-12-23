@@ -145,6 +145,17 @@ func TestSealChangeWalkC3SelfWritesOnly(t *testing.T) {
 	if o.SelfSkipped != 3 {
 		t.Fatalf("selfSkipped = %d, want 3", o.SelfSkipped)
 	}
+	// nowhere-relreq-in and its .tmp: the vault push writes it at every seal, even when empty (NWP-20270102-20).
+	for _, f := range []string{"nowhere-relreq-in", "nowhere-relreq-in.tmp"} {
+		tr.scwAgeAll(t)
+		scwWrite(t, filepath.Join(tr.base, d, f))
+		tr.scwNew(t, d+"/"+f, d)
+		_, _, o = tr.walk(t, tr.change())
+		if o.ChangedFiles != 0 || o.SelfSkipped != 1 {
+			t.Fatalf("%s alone: changedFiles=%d selfSkipped=%d, want 0 and 1", f, o.ChangedFiles, o.SelfSkipped)
+		}
+		os.Remove(filepath.Join(tr.base, d, f))
+	}
 	// nowhere-claims alone: the vault push writes it at every seal, even when empty.
 	tr.scwAgeAll(t)
 	tr.scwNew(t, d+"/nowhere-claims", d)
@@ -162,6 +173,14 @@ func TestSealChangeWalkC4ChooserChoiceCounts(t *testing.T) {
 	_, _, o := tr.walk(t, tr.change())
 	if o.ChangedFiles != 1 || o.ChangedDirs != 0 {
 		t.Fatalf("a chooser choice written: changedFiles=%d changedDirs=%d, want 1 and 0", o.ChangedFiles, o.ChangedDirs)
+	}
+	// The chooser's release asks (NWP-20270102-20) are the user's own choice, unlike the seal's nowhere-relreq-in.
+	scwWrite(t, filepath.Join(tr.base, d, "nowhere-relreq.list"))
+	tr.scwAgeAll(t)
+	tr.scwNew(t, d+"/nowhere-relreq.list", d)
+	_, _, o = tr.walk(t, tr.change())
+	if o.ChangedFiles != 1 || o.SelfSkipped != 0 {
+		t.Fatalf("a release ask written: changedFiles=%d selfSkipped=%d, want 1 and 0", o.ChangedFiles, o.SelfSkipped)
 	}
 }
 
@@ -365,10 +384,10 @@ func TestSealChangeWalkP1SelfWrittenHaveWriters(t *testing.T) {
 				}
 			}
 		}
-		// The out arm's own write-backs: the claims list (the vault push writes it, then .tmp + rename) and the
-		// media-scan list (the arm's sed > "$_msdst").
+		// The out arm's own write-backs: the claims list and the release request list (the vault push writes each,
+		// then .tmp + rename) and the media-scan list (the arm's sed > "$_msdst").
 		armS := arm.String()
-		for _, v := range []string{"CLAIMSOUT", "_msdst"} {
+		for _, v := range []string{"CLAIMSOUT", "RELREQOUT", "_msdst"} {
 			for _, sfx := range []string{"", ".tmp"} {
 				b := strings.TrimSuffix(name, sfx)
 				if prefix || b+sfx != name || !strings.Contains(armS, v+`="$USERDIR/`+sealChangeSelfDir+"/"+b+`"`) {
@@ -381,6 +400,10 @@ func TestSealChangeWalkP1SelfWrittenHaveWriters(t *testing.T) {
 					}
 				case "CLAIMSOUT":
 					if strings.Contains(armS, `NOWHERE_CLAIMS_OUT="$CLAIMSOUT"`) && scwClaimsWriter(t) {
+						return true
+					}
+				case "RELREQOUT":
+					if strings.Contains(armS, `NOWHERE_RELREQ_OUT="$RELREQOUT"`) && scwAgentWriter(t, "NOWHERE_RELREQ_OUT") {
 						return true
 					}
 				}
@@ -412,6 +435,26 @@ func scwClaimsWriter(t *testing.T) bool {
 	}
 	s := string(b)
 	return strings.Contains(s, `os.Getenv("NOWHERE_CLAIMS_OUT")`) && strings.Contains(s, "tmp := p + \".tmp\"") && strings.Contains(s, "os.Rename(tmp, p)")
+}
+
+// scwAgentWriter reports whether the function in app_claim.go that reads env writes its path through a .tmp and a
+// rename, in that same function.
+func scwAgentWriter(t *testing.T, env string) bool {
+	t.Helper()
+	b, err := os.ReadFile("app_claim.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := string(b)
+	i := strings.Index(s, `os.Getenv("`+env+`")`)
+	if i < 0 {
+		return false
+	}
+	body := s[i:]
+	if j := strings.Index(body, "\nfunc "); j >= 0 {
+		body = body[:j]
+	}
+	return strings.Contains(body, "tmp := p + \".tmp\"") && strings.Contains(body, "os.Rename(tmp, p)")
 }
 
 func TestSealChangeWalkP2NoPropertyPath(t *testing.T) {

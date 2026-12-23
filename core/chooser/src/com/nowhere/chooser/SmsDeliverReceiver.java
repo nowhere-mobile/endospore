@@ -43,13 +43,17 @@ public final class SmsDeliverReceiver extends BroadcastReceiver {
         final Context app = ctx.getApplicationContext();
         final String iccid = iccidForSub(app, subId); // stable binding key; best-effort ("" if unavailable)
         final String text = body.toString();
+        final String aid = TelArrival.smsId(subId, when, from, text); // the arrival id, taken once, as the stamp is
         new Thread(() -> {
-            sealAndNotify(app, "sms", subId, iccid, from, when, text, 0, 0, true, TelArrival.smsId(subId, when, from, text), mono);
+            final int st = sealAndNotify(app, "sms", subId, iccid, from, when, text, 0, 0, true, aid, mono);
             // #135 B5: we own+skip the inbox write, but the framework stores every segment in the SMS `raw` table
             // before SMS_DELIVER reaches us. This removes stray sms rows, and the raw rows of dispatched texts once
             // their SMSC timestamp is an hour old (TelScrub.sms): the framework keeps them that hour to discard a
             // network re-send. The per-boot su:s0 janitor leaves raw alone and secure-erases the freed pages.
             TelScrub.sms(app);
+            // NWP-20270102-09: a text the daemon never answered by the cap is still tried, once a minute (sealLate).
+            // SEAL_UNKEPT (UNRESOLVED, FULL) is final: a repeat of this arrival id is answered the same.
+            if (st == SEAL_FAILED) sealLate(app, subId, iccid, from, when, text, aid, mono);
         }).start();
     }
 
@@ -80,7 +84,11 @@ public final class SmsDeliverReceiver extends BroadcastReceiver {
      *  Shared by the SMS receiver and the call handlers. Returns a SEAL_* outcome.
      *  NWP-20260930-05: the v2 wire. aid and mono are this arrival's id and stamp (TelArrival), the same on every
      *  attempt, so the daemon answers a retry from its replay table and never seals it twice, and resolves it against
-     *  the SIM links in force when it came in; attempts go on until SEAL_DEADLINE_MS after the seal starts (a call's at its end).
+     *  the SIM links in force when it came in; attempts go on until TelArrival.sealDeadlineMs(kind) after the seal starts
+     *  (a call's at its end): SEAL_DEADLINE_MS for a call, SMS_NOTICE_CAP_MS for a text (the 2026-12-17 ruling), so a
+     *  text's loss notice posts only if it is still unconfirmed 10 minutes after its arrival. A text goes through
+     *  TelArrival.untilCap: a final failure (UNRESOLVED, FULL) is held to the cap too, and no answer or ERR gets one last
+     *  attempt at the cap, so the notice never posts before the cap, at once or in untilAnswered's last back-off.
      *  gateNotice=false seals SILENTLY: the cross-user reject-and-seal path (NowhereCallControlService, sealed in user 0
      *  by RejectedCallSealReceiver) seals a call rejected while a STRANGER held the phone, so a labelled notice would
      *  show that stranger the owner's line label -- an amnesia leak; the owner still gets the record at next login.
@@ -90,8 +98,9 @@ public final class SmsDeliverReceiver extends BroadcastReceiver {
     static int sealAndNotify(Context ctx, String kind, int subId, String iccid, String from, long when, String body,
                              int callType, int durSec, boolean gateNotice, String aid, long mono) {
         final String req = TelArrival.telRequest(aid, mono, kind, subId, safe(iccid), from, when, body, callType, durSec);
-        final long deadline = TelArrival.stamp() + TelArrival.SEAL_DEADLINE_MS;
-        final TelArrival.Reply r = TelArrival.untilAnswered(req, 5000, deadline, safe(iccid));
+        final long deadline = TelArrival.stamp() + TelArrival.sealDeadlineMs(kind);
+        final TelArrival.Reply r = "sms".equals(kind) ? TelArrival.untilCap(req, 5000, deadline, safe(iccid)) // held to the cap
+                : TelArrival.untilAnswered(req, 5000, deadline, safe(iccid));
         if (r != null) r.deadline = deadline;
         return settle(ctx, r, kind, callType, safe(iccid), from, gateNotice, aid);
     }
@@ -99,12 +108,15 @@ public final class SmsDeliverReceiver extends BroadcastReceiver {
     /** What an arrival's final reply means, and the notice it raises (NWP-20260930-05):
      *  - OK: kept for at least one owner, sealed or queued -- an "OK ... 0" used to read as nothing kept, when it also
      *    means queued for the session being brought up. A LIVE uid is kicked to insert it there, with no gate notice.
-     *  - OK PARTIAL (Q029, docs/product-decisions.md 2026-10-20): kept for some owners of a co-owned SIM, not every one.
-     *    A LIVE uid is still kicked (the owner in session has it); then the gate waits until the arrival's seal deadline
-     *    (r.deadline) and posts the loss notice under the same arrival id, unless the line is Private by the rule the
-     *    failure case below applies -- never the line's normal notice, and never both, so a partial failure looks like
-     *    a total one in text and in timing and shows no one that the line has more than one owner. Like the loss
-     *    notice of a failure, it does not depend on gateNotice.
+     *  - OK PARTIAL (Q029, docs/product-decisions.md 2026-10-20, narrowed for SMS by the 2026-12-17 ruling): kept for
+     *    some owners of a co-owned SIM, not every one. A LIVE uid is still kicked (the owner in session has it); then
+     *    the gate waits until the arrival's seal deadline (r.deadline; a text's in elapsed time, TelArrival.sleepUntil,
+     *    so a suspended phone does not stretch its cap; a call's and an MMS's as before, holdMs) and posts the loss
+     *    notice under the same arrival id, unless the line is Private by the rule the failure case below applies --
+     *    never the line's normal notice, and never both, so a partial failure looks like a total one in text and in
+     *    timing and shows no one that the line has more than one owner. Like the loss notice of a failure, it does not depend on gateNotice. A text's
+     *    seal deadline is its 10-minute cap (sealDeadlineMs), so a text's hold ends there, when a text that failed in
+     *    full posts its notice.
      *  - OWNER (Slice D: the unbound SIM's arrival sealed to the device-owner inbox) or NONE (no owner key yet): the
      *    unassigned-SIM notice, in user 0 -- the gate shows the same either way and never reveals whether the arrival
      *    was kept. A call rejected in a stranger's session is sealed by user 0, where the notice is posted. It carries
@@ -114,7 +126,8 @@ public final class SmsDeliverReceiver extends BroadcastReceiver {
      *  - UNRESOLVED (the SIM was not identified, or its link is unknown), FULL (the store is full), ERR, or no answer
      *    by the deadline: the loss notice, unless the line is known to be Private -- docs/product-decisions.md
      *    2026-09-30, answer 2. An ERR or no answer may still have been kept (a request queued at the daemon can land
-     *    after the chooser stops waiting), which is why the notice says "may not have been saved".
+     *    after the chooser stops waiting), which is why the notice says "may not have been saved". A text's reply
+     *    gets here at its 10-minute cap (TelArrival.untilCap holds it there), so its notice posts no earlier.
      *  - REMOVED: its SIM was unassigned since it came in, which deleted its records and notices: nothing.
      *  An unknown reply reads as NONE (TelArrival.parse). */
     static int settle(Context ctx, TelArrival.Reply r, String kind, int callType, String iccid, String from,
@@ -127,12 +140,14 @@ public final class SmsDeliverReceiver extends BroadcastReceiver {
         if (!"OK".equals(r.kind)) { // OWNER (sealed to the device-owner inbox, Slice D) or NONE (no owner key yet):
             // the SAME unassigned-SIM notice in user 0 -- the gate never reveals whether it was kept. The number follows
             // the owner's opt-in (the reply's "number", h59 #13) and, as on a bound line, gateNotice; the notice does not.
-            postMessageNotice(asGate(ctx), UNBOUND_LINE, kind, callType, gateNotice && "number".equals(r.vis) ? from : null); // #196
+            // NWP-20270102-25: the notice names its SIM by tag (none when the SIM is not known), so a bind re-titles it.
+            postMessageNotice(asGate(ctx), UNBOUND_LINE, kind, callType, gateNotice && "number".equals(r.vis) ? from : null, iccid.isEmpty() ? null : TelSub.simTag(iccid)); // #196
             return SEAL_NONE; // no bound owner to count, no live session to kick -- the owner reads it in the inbox
         }
         if (r.partial) { // Q029: kept for some owners, not every one -- the loss notice at the deadline, never the line's own
             if (r.liveUid >= 0) kickLiveTelingest(ctx, r.liveUid); // the owner in session has it
-            try { Thread.sleep(holdMs(r.deadline, TelArrival.stamp())); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); }
+            if ("sms".equals(kind)) TelArrival.sleepUntil(r.deadline); // a text: elapsed time, so suspension does not stretch its cap (RF-002)
+            else try { Thread.sleep(holdMs(r.deadline, TelArrival.stamp())); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); } // a call or an MMS: unchanged (RF-003)
             if (partialLoss(r, TelArrival.knownPrivate(iccid))) postLossNotice(ctx, kind, callType, aid, GateLossLog.PARTIAL);
             return SEAL_SEALED;
         }
@@ -141,7 +156,7 @@ public final class SmsDeliverReceiver extends BroadcastReceiver {
             return SEAL_SEALED;
         }
         // Private (owner opted out) OR gateNotice=false (stranger foreground, cross-user seal-for-owner): show nothing.
-        if (gateNotice && !"private".equals(r.vis)) postMessageNotice(ctx, r.label, kind, callType, "number".equals(r.vis) ? from : null);
+        if (gateNotice && !"private".equals(r.vis)) postMessageNotice(ctx, r.label, kind, callType, "number".equals(r.vis) ? from : null, null);
         return SEAL_SEALED;
     }
 
@@ -149,6 +164,46 @@ public final class SmsDeliverReceiver extends BroadcastReceiver {
      *  (deadline 0) or already passed. */
     static long holdMs(long deadline, long now) {
         return deadline <= 0 ? 0 : Math.max(0, deadline - now);
+    }
+
+    /** NWP-20270102-09, the 2026-12-17 ruling on docs/backlog.md, "An SMS whose seal times out is never retried, ...":
+     *  a text the daemon did not answer by its 10-minute cap (sealAndNotify answered SEAL_FAILED, and settle posted the
+     *  loss notice, unless the line is Private) is tried again, once a minute, with the IDENTICAL request: the same
+     *  arrival id and stamp, so the daemon seals it once (it never keeps an ERR in its replay table). The first answer
+     *  that is not ERR ends it. A kept one (TelArrival.confirmsArrival) withdraws the loss notice, then settles as an
+     *  on-time answer would: the line's notice, a live session's kick, or the unassigned-SIM notice. An OK PARTIAL,
+     *  UNRESOLVED or FULL re-posts the loss notice under the same id, with no second chime (r.deadline stays 0: the
+     *  cap has passed, so a partial does not wait again).
+     *  The body stays in this process's memory until the daemon answers. The chooser is persistent, but nothing else
+     *  holds the text (Q032: no spool, no new /data/nowhere path), so a power-off or a chooser crash ends the retries,
+     *  and a crash BEFORE the cap leaves no notice: Q032's decided loss, whose window grows from 60 s to the cap (a
+     *  crash after 60 s used to leave the notice posted at 60 s; that is the cost of the ruling).
+     *  What can hold the daemon past 60 s: SEAL-TEL is served on each connection's own goroutine and takes only telMu,
+     *  so it waits while another telMu holder runs (a binding change, a staging or hand-off step, a relay pair, an
+     *  inbox move: local work that grows with the records it scans), and a paused or restarting daemon answers nothing.
+     *  Its log lines carry fixed words, the reply kind and whole minutes since arrival: never a number, a body, a
+     *  label, an ICCID, an arrival id or a profile. */
+    static int sealLate(Context ctx, int subId, String iccid, String from, long when, String body, String aid, long mono) {
+        final String req = TelArrival.telRequest(aid, mono, "sms", subId, safe(iccid), from, when, body, 0, 0);
+        TelArrival.Reply r;
+        do {
+            if (!TelArrival.sleepUntil(TelArrival.stamp() + TelArrival.SMS_LATE_RETRY_MS)) return SEAL_FAILED; // a minute of elapsed time
+            r = TelArrival.untilAnswered(req, 5000, TelArrival.stamp(), safe(iccid)); // one attempt: the deadline is now
+        } while (r == null || "ERR".equals(r.kind));
+        android.util.Log.i("NowhereChooser", "late text seal answered " + r.kind + " after " + ((TelArrival.stamp() - mono) / 60_000L) + " min");
+        if (TelArrival.confirmsArrival(r)) clearLossNotice(ctx, aid);
+        return settle(ctx, r, "sms", 0, safe(iccid), from, true, aid);
+    }
+
+    /** NWP-20270102-09: withdraw an arrival's loss notice in user 0 (a no-op when none is posted), and tell a live
+     *  gate to recount its banner. LOSS_ANNOUNCED keeps the arrival, so a re-post never chimes again. */
+    static void clearLossNotice(Context ctx, String aid) {
+        try {
+            final Context gate = asGate(ctx);
+            android.app.NotificationManager nm = gate.getSystemService(android.app.NotificationManager.class);
+            if (nm != null) nm.cancel(TEL_LOSS_TAG, java.util.Objects.hashCode(aid));
+            try { gate.sendBroadcast(new Intent(ACTION_TEL_NOTICE).setPackage(gate.getPackageName())); } catch (Throwable ignore) {}
+        } catch (Throwable ignore) {}
     }
 
     /** Q029: whether a partial seal leaves the loss notice -- an OK PARTIAL, under the Private rule settle's failure
@@ -331,8 +386,11 @@ public final class SmsDeliverReceiver extends BroadcastReceiver {
      *  (the owner opted in via Settings -> Messages & calls, #146); otherwise it is null and withheld, so a
      *  stranger holding the locked phone can't see who called. Distinct id per (label, KIND) so neither two
      *  lines NOR a call+message on one line collapse. On TEL_CHANNEL, which is IMPORTANCE_HIGH (ensureTelChannel);
-     *  the locked gate mutes it all the same, which is why alertGateArrival exists. */
-    private static void postMessageNotice(Context ctx, String label, String kind, int callType, String number) {
+     *  the locked gate mutes it all the same, which is why alertGateArrival exists.
+     *  NWP-20270102-25: simTag (TelSub.simTag of the arrival's SIM; null when not known, and on a bound line) names
+     *  the SIM of an unassigned-SIM notice: such a notice gets its own id per SIM and KIND and the extra nowhere_sim,
+     *  so a bind of that SIM re-titles exactly its notices (relabelUnbound). Every other notice keeps its id and extras. */
+    private static void postMessageNotice(Context ctx, String label, String kind, int callType, String number, String simTag) {
         try {
             android.app.NotificationManager nm = ctx.getSystemService(android.app.NotificationManager.class);
             if (nm == null) return;
@@ -347,7 +405,9 @@ public final class SmsDeliverReceiver extends BroadcastReceiver {
             // NWP-20261128-18: an answered call ("ci") and a missed call ("c") are apart too: on one id the last call
             // re-titled the whole running count, so an answered call then a missed one read "2 missed calls". A missed
             // call keeps "c", so a missed-call notice posted before this build is still found and counted.
-            final int nid = Math.abs(("t" + line + "|" + (isCall ? (callType == 1 ? "ci" : "c") : "m")).hashCode());
+            final String k = (isCall ? (callType == 1 ? "ci" : "c") : "m"); // the KIND, as before
+            final boolean perSim = UNBOUND_LINE.equals(line) && simTag != null && !simTag.isEmpty(); // NWP-20270102-25
+            final int nid = perSim ? Math.abs(("u" + simTag + "|" + k).hashCode()) : Math.abs(("t" + line + "|" + k).hashCode());
             // NWP-20261013-41: a second arrival replaces the first in place, so the running count rides on the notice
             // (nowhere_count) -- 1 for a notice posted before this build, 0 when there is none -- and the title says so.
             int count = 1;
@@ -372,6 +432,7 @@ public final class SmsDeliverReceiver extends BroadcastReceiver {
             nx.putInt("nowhere_count", count);
             // NWP-20261006-04: mark the unassigned line's notice, so the gate banner knows a tap may lead to the owner inbox.
             if (UNBOUND_LINE.equals(line)) nx.putString("nowhere_line", "unbound");
+            if (perSim) nx.putString("nowhere_sim", simTag); // NWP-20270102-25: which SIM, for relabelUnbound
             // NWP-20261010-13: a message notice is named "Messages", not the chooser's label (substituteAppName).
             if (substituteAppName(kind) != null) nx.putString(EXTRA_SUBST_APP_NAME, substituteAppName(kind));
             b.addExtras(nx);
@@ -387,6 +448,35 @@ public final class SmsDeliverReceiver extends BroadcastReceiver {
             // is SILENT at the gate no matter its importance -- alert the user ourselves for a message/MMS. A call
             // already rang via telecom's own over-keyguard Ringtone path (not a notification), so skip it there.
             if (!isCall) alertGateArrival(ctx);
+        } catch (Throwable ignore) {}
+    }
+
+    /** NWP-20270102-25 (ruled 2026-12-17, harvest 91): once a SIM is bound, the gate's line names its binding. Re-title
+     *  in place the unassigned-SIM notices of the SIM whose tag is simTag (nowhere_line "unbound" and nowhere_sim
+     *  simTag) with the binding's line, TelNoticeClear.lineFor(label, vis): none when the label is blank or the line
+     *  is Private. Same tag, same id, extras kept: the notice stays the unassigned line's, so its tap still offers the
+     *  owner inbox (those arrivals were sealed there, not to the profile) and cancelTelNotices clears it as that
+     *  line's. Silent (setOnlyAlertOnce). In user 0 (asGate). Logs nothing: no SIM, label or number. */
+    static void relabelUnbound(Context ctx, String simTag, String label, String vis) {
+        if (simTag == null || simTag.isEmpty()) return;
+        try {
+            final Context gate = asGate(ctx);
+            android.app.NotificationManager nm = gate.getSystemService(android.app.NotificationManager.class);
+            if (nm == null) return;
+            final String line = TelNoticeClear.lineFor(label, vis);
+            for (android.service.notification.StatusBarNotification sbn : nm.getActiveNotifications()) {
+                if (sbn == null || sbn.getNotification() == null || !TEL_CHANNEL.equals(sbn.getTag())) continue;
+                android.os.Bundle ex = sbn.getNotification().extras;
+                if (ex == null || !"unbound".equals(ex.getString("nowhere_line", "")) || !simTag.equals(ex.getString("nowhere_sim", ""))) continue;
+                CharSequence title = ex.getCharSequence(android.app.Notification.EXTRA_TITLE);
+                android.app.Notification.Builder b = android.app.Notification.Builder.recoverBuilder(gate, sbn.getNotification())
+                        .setContentTitle(TelNoticeClear.relabel(title == null ? null : title.toString(), line))
+                        .setOnlyAlertOnce(true);
+                nm.notify(sbn.getTag(), sbn.getId(), b.build());
+            }
+            try {
+                gate.sendBroadcast(new Intent(ACTION_TEL_NOTICE).setPackage(gate.getPackageName()));
+            } catch (Throwable ignore) {}
         } catch (Throwable ignore) {}
     }
 

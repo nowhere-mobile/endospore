@@ -21,6 +21,10 @@
 #   RECORD RCARD RNOTE  the record-kind unit (NWP-20261227-04, #contact:<n> / #event:<n>): the strict unit grammar, a
 #        mixed reply, the card's words by count and kind with the losing device named (never an app label, never
 #        "this device"), and the notification's record line ("made on this device", its winner and minute).
+#   SYS       the #sys unit (NWP-20261231-02, the profile's accounts, first-wins with a notice by the 2026-10-22
+#        decision #69): exactly "#sys" parses and its told key survives a restart, "#sys:1" / "#sys2" / "#system" drop
+#        alone; the notification's and the card's own #sys sentences with each empty-label fallback (the card's empty
+#        lost is "another device": it can be the reading device); never an app label, "phone" or "until you sign in".
 #   THE NOTIFICATION'S WORDS (NWP-20261230-22, backlog row "The "Changes not kept" notification names no apps and no
 #        phone, though the sign-in card does"): WORDS, NAMES and RNOTE run notificationText(entries, labels, time) and
 #        notificationLine: one card sentence per entry with its app label, its winner and its minute (the card's
@@ -35,12 +39,13 @@
 # WHAT IS PINNED BY ANCHOR (comments stripped; the chooser cannot be compiled off the build host):
 #   RECV   readAndPost sends GET-DISCARD-NOW with the stored cursor (a literal verb) and calls post( once, in no loop,
 #          before it records and stores the progress. post calls notificationText( once, with the label map and the
-#          card's time format in the session zone; it reads appLabel only for a distinct unit whose recordKind is null;
+#          card's time format in the session zone; it reads appLabel only for a distinct unit that is a packageUnit;
 #          setContentText gets the first line and BigTextStyle.bigText the whole text (the stub keeps no style).
 #   CARD   DiscardNoticeActivity sends DISCARD-NOTICE-SHOWN only from recordShown, and calls recordShown only from
 #          onResume behind the once-flag that onCreate restores and onSaveInstanceState saves; check() reads
 #          GET-DISCARD-NOTICE with a 70 s cap and never folds into LandingQueue. onCreate calls appLabel only when
-#          DiscardNoticeCopy.recordKind(e.unit) is null, and passes e.unit to the five-argument cardLine. Its when(minute)
+#          DiscardNoticeCopy.packageUnit(e.unit) is true (no record unit, no #sys), and passes e.unit to the
+#          five-argument cardLine. Its when(minute)
 #          and DiscardNoticeCopy.when(minute, zone) use one format (MEDIUM date, SHORT time, minuteMs): the card's time
 #          and the notification's time cannot drift apart.
 #   WIRE   ChooserActivity calls DiscardNowRelay.end(app) on the line after FreeFullNotice.end(app) and
@@ -58,7 +63,7 @@
 # ⚠ IT FAILS WHEN THERE IS NO JAVAC, IT NEVER SKIPS. javac comes from PATH, else from the build host's JDK below.
 #
 #   bash test-discard-notice-java.sh            # the cases and the pins
-#   bash test-discard-notice-java.sh --mutate   # ... plus mutants M1-M24 that must each CONVICT their named check
+#   bash test-discard-notice-java.sh --mutate   # ... plus mutants M1-M31 that must each CONVICT their named check
 set -uo pipefail
 
 MUTATE=no
@@ -231,8 +236,8 @@ if which == 'RECV':
     al = [x.start() for x in re.finditer(r'\bappLabel\(', pbm)]
     if len(al) != 1: fail("post calls appLabel( %d times, want 1" % len(al))
     g = re.search(r'for \(String (\w+) : DiscardNoticeCopy\.units\(es\)\) \{\s*'
-                  r'if \(DiscardNoticeCopy\.recordKind\(\1\) == null\) (\w+)\.put\(\1, appLabel\(c, \1\)\);\s*\}', pb)
-    if not g: fail("post does not read appLabel once per distinct unit, only when DiscardNoticeCopy.recordKind is null")
+                  r'if \(DiscardNoticeCopy\.packageUnit\(\1\)\) (\w+)\.put\(\1, appLabel\(c, \1\)\);\s*\}', pb)
+    if not g: fail("post does not read appLabel once per distinct unit, only when DiscardNoticeCopy.packageUnit is true")
     if not re.search(r'String text = DiscardNoticeCopy\.notificationText\(es, %s,' % g.group(2), pb):
         fail("the label map read is not the one passed to notificationText")
     if not re.search(r"int (\w+) = text\.indexOf\('\\n'\);\s*String first = \1 < 0 \? text : text\.substring\(0, \1\);", pb):
@@ -280,9 +285,9 @@ elif which == 'CARD':
     al = [x.start() for x in re.finditer(r'\bappLabel\(', m) if x.start() != decl_l]
     if len(al) != 1 or inside(al[0]) != ['onCreate']: fail("appLabel( is called %d times, want once, in onCreate" % len(al))
     cb = src[co:ce]
-    if not re.search(r'String (\w+) = DiscardNoticeCopy\.recordKind\(e\.unit\) == null \? appLabel\(pm, e\.unit\) : null;\s*'
+    if not re.search(r'String (\w+) = DiscardNoticeCopy\.packageUnit\(e\.unit\) \? appLabel\(pm, e\.unit\) : null;\s*'
                      r'words\.setText\(DiscardNoticeCopy\.cardLine\(e\.unit, \1, e\.won, e\.lost, when\(e\.minute\)\)\);', cb):
-        fail("the card does not call appLabel only when DiscardNoticeCopy.recordKind(e.unit) is null, or does not pass e.unit to cardLine")
+        fail("the card does not call appLabel only when DiscardNoticeCopy.packageUnit(e.unit) is true, or does not pass e.unit to cardLine")
     def fmt(b):
         return re.sub(r'\s+', ' ', b)
     wo, we = body(m, r'^    static String when\(long minute\)')
@@ -366,7 +371,7 @@ PY
 
 fails=0
 # Quiet on a pass; a failed check runs once more with its output.
-for id in PARSE WORDS WON LOST NAMES DEDUP RECORD RCARD RNOTE RELAY RECEIVER; do
+for id in PARSE WORDS WON LOST NAMES DEDUP RECORD RCARD RNOTE SYS RELAY RECEIVER; do
   if cases "$SRC" "$id" quiet; then echo "PASS cases $id"
   else cases "$SRC" "$id" | grep -v '^ok '; echo "FAIL cases $id"; fails=$((fails + 1)); fi
 done
@@ -437,11 +442,11 @@ elif mid == 'M15':
     t = rep(s, "if (d.isEmpty() || d.length() > MAX_RECORD_DIGITS || d.charAt(0) == '0') return null;",
             "if (d.isEmpty() || d.length() > MAX_RECORD_DIGITS || d.equals(\"0\")) return null;")
 elif mid == 'M16':
-    t = rep(s, 'String label = DiscardNoticeCopy.recordKind(e.unit) == null ? appLabel(pm, e.unit) : null;',
+    t = rep(s, 'String label = DiscardNoticeCopy.packageUnit(e.unit) ? appLabel(pm, e.unit) : null;',
             'String label = appLabel(pm, e.unit);')
 elif mid == 'M17':
-    t = rep(s, '''    static String notificationLine(String unit, String appLabel, String won, String time) {
-        if (recordKind(unit) == null) {''', '''    static String notificationLine(String unit, String appLabel, String won, String time) {
+    t = rep(s, '''        if (sysUnit(unit)) return sysNotKept(won, time);
+        if (recordKind(unit) == null) {''', '''        if (sysUnit(unit)) return sysNotKept(won, time);
         if (true) {''')
 elif mid == 'M18':
     t = rep(s, 'return recordKept(unit, won, device(lost), time);', 'return recordKept(unit, won, THIS_DEVICE, time);')
@@ -459,12 +464,27 @@ elif mid == 'M21':
     t = rep(s, 'b.append(notificationLine(e.unit, labels == null ? null : labels.get(e.unit), e.won, time.apply(e.minute)));',
             'b.append(notificationLine(e.unit, labels == null ? null : labels.get(e.unit), e.won, ""));')
 elif mid == 'M22':
-    t = rep(s, 'if (DiscardNoticeCopy.recordKind(u) == null) labels.put(u, appLabel(c, u));', 'labels.put(u, appLabel(c, u));')
+    t = rep(s, 'if (DiscardNoticeCopy.packageUnit(u)) labels.put(u, appLabel(c, u));', 'labels.put(u, appLabel(c, u));')
 elif mid == 'M23':
     t = rep(s, 'int shown = Math.min(es.size(), NOTIFICATION_LINES);', 'int shown = es.size();')
 elif mid == 'M24':
     t = rep(s, 'return recordKept(unit, won, THIS_DEVICE, time);', 'return recordKept(unit, won, device(""), time);')
     t = rep(t, 'return appKept(appLabel, won, THIS_DEVICE, time);', 'return appKept(appLabel, won, device(""), time);')
+elif mid == 'M25':
+    t = rep(s, 'if (recordKind(u) != null || sysUnit(u)) return true;', 'if (recordKind(u) != null) return true;')
+elif mid == 'M26':
+    t = rep(s, '        if (sysUnit(unit)) return sysNotKept(won, time);\n', '')
+elif mid == 'M27':
+    t = rep(s, 'return YOUR_ACCOUNTS + " were saved by " + device(won) + " first,', 'return YOUR_ACCOUNTS + " were saved by " + device("") + " first,')
+elif mid == 'M28':
+    t = rep(s, '" first, so account changes made on " + THIS_DEVICE', '" first, so account changes made on " + device("")')
+elif mid == 'M29':
+    t = rep(s, 'if (DiscardNoticeCopy.packageUnit(u)) labels.put(u, appLabel(c, u));',
+            'if (DiscardNoticeCopy.recordKind(u) == null) labels.put(u, appLabel(c, u));')
+elif mid == 'M30':
+    t = rep(s, 'return "#sys".equals(u);', 'return u != null && u.startsWith("#sys");')
+elif mid == 'M31':
+    t = rep(s, 'String l = (lost == null || lost.isEmpty()) ? ANOTHER_DEVICE : lost;', 'String l = device(lost);')
 else:
     print("no mutant %s" % mid); sys.exit(2)
 if t == s:
@@ -515,6 +535,13 @@ convict M21 WORDS DiscardNoticeCopy.java "the time dropped from a notification l
 convict M22 RECV DiscardNowReceiver.java "an app label read for a record unit"
 convict M23 WORDS DiscardNoticeCopy.java "the 8-line cap removed"
 convict M24 RNOTE DiscardNoticeCopy.java "this device's own loss worded as device(lost): your other device"
+convict M25 SYS DiscardNoticeCopy.java "unitOk refuses #sys, so its line drops"
+convict M26 SYS DiscardNoticeCopy.java "a #sys notification entry given the app sentence (An app ...)"
+convict M27 SYS DiscardNoticeCopy.java "the winner dropped from the #sys notification line"
+convict M28 SYS DiscardNoticeCopy.java "the #sys notification's this device worded as device(lost): your other device"
+convict M29 RECV DiscardNowReceiver.java "an app label read for a #sys unit"
+convict M30 SYS DiscardNoticeCopy.java "sysUnit matches any #sys prefix, so #sys:1 is kept"
+convict M31 SYS DiscardNoticeCopy.java "a #sys card's empty lost label worded your other device"
 
 if [ "$MFAILS" -ne 0 ]; then echo "FAIL: $MFAILS mutant check(s) failed"; exit 1; fi
-echo "OK: all 24 mutants convicted"
+echo "OK: all 31 mutants convicted"

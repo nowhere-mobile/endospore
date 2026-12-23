@@ -62,13 +62,14 @@ final class StorageDropSheets {
                         new PopupSheet.Button(STOP_CARRYING_IT, PopupSheet.Style.RED_OUTLINED)));
     }
 
-    /** Routine: slot 0 opens the storage breakdown, slot 1 only closes the sheet. */
+    /** Routine, marked as a notice so the icon is the warning "!", not a check (NWP-20270101-20): slot 0 opens the
+     *  storage breakdown, slot 1 only closes the sheet. */
     static PopupSheet.Confirm overPlan(String name) {
         return new PopupSheet.Confirm(PopupSheet.Tone.ROUTINE, OVER_PLAN_TITLE + name,
                 OVER_PLAN_CONTEXT_START + name + OVER_PLAN_CONTEXT_END,
                 Arrays.asList(new PopupSheet.Line(OVER_PLAN_LINE, null)),
                 Arrays.asList(
                         new PopupSheet.Button(SEE_SPACE, PopupSheet.Style.GREEN_FILLED),
-                        new PopupSheet.Button(PopupSheet.NOT_NOW, PopupSheet.Style.OUTLINED)));
+                        new PopupSheet.Button(PopupSheet.NOT_NOW, PopupSheet.Style.OUTLINED))).asNotice();
     }
 }

@@ -70,6 +70,8 @@ var sealChangeSelfWritten = []string{
 	sealChangeSelfDir + "/nowhere-settings-roam.tmp",
 	sealChangeSelfDir + "/nowhere-claims", // the vault push (CLAIMSOUT, writeClaimsToNamed)
 	sealChangeSelfDir + "/nowhere-claims.tmp",
+	sealChangeSelfDir + "/nowhere-relreq-in", // the vault push (RELREQOUT, writeReleaseAsksOut)
+	sealChangeSelfDir + "/nowhere-relreq-in.tmp",
 	sealChangeSelfDir + "/nowhere-mediascan.list", // the out arm's _msdst
 }
 

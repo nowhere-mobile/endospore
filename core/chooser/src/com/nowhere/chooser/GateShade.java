@@ -48,9 +48,14 @@ final class GateShade {
     static final String TIME_12 = "h:mm";
     static final String TIME_24 = "HH:mm";
 
-    /** The lowest and highest Settings.System.SCREEN_BRIGHTNESS value the slider writes. */
-    static final int SETTING_MIN = 1;
-    static final int SETTING_MAX = 255;
+    /** NWP-20270101-05: the Brightness bar's range (SeekBar.setMax). */
+    static final int SLIDER_MAX = 100;
+
+    /** NWP-20270101-05: the constants of SystemUI's BrightnessUtils curve (the HLG transfer function). */
+    static final float GAMMA_R = 0.5f;
+    static final float GAMMA_A = 0.17883277f;
+    static final float GAMMA_B = 0.28466892f;
+    static final float GAMMA_C = 0.55991073f;
 
     /** NWP-20261206-28: the top edge band's depth, from the top of the gate (just under the status bar). It was 32 dp,
      *  and on lynx 2026120603 a pull from the top did not open the shade: drags starting at 125, 130 and 150 px (screen
@@ -122,10 +127,20 @@ final class GateShade {
         return Math.max(0f, Math.min(1f, travelPx / shadeHeightPx));
     }
 
-    /** Where a released drag settles: a downward fling (velocity at or past +fling) opens the shade, an upward fling
-     *  (at or past -fling) closes it, and a slower release opens it at half way or more, else closes it. */
-    static boolean settlesOpen(float fraction, float velocityPxPerS, float flingPxPerS) {
-        if (velocityPxPerS >= flingPxPerS) return true;
+    /** NWP-20270101-06: the fling threshold of a release, in dp per second. It is SystemUI's own shade threshold
+     *  (FlingAnimationUtils.MIN_VELOCITY_DP_PER_SECOND). The platform's minimum fling (about 131 px/s on lynx) opened
+     *  the shade on a short brush down (lynx 2026121502, 2026-12-16). The callers scale it by the display's density. */
+    static final float FLING_DP_PER_S = 250f;
+
+    /** NWP-20270101-06: how far open the panel must be, in dp, before a downward fling opens it. The rule, not the
+     *  number, is the fix: a brush that moved the panel a few dp settles by the half-way rule. A device check tunes it. */
+    static final int FLING_MIN_TRAVEL_DP = 48;
+
+    /** Where a released drag settles. A downward fling (velocity at or past +fling) opens the shade when the panel is
+     *  open by minTravel or more (openPx, the value dragFraction is given); an upward fling (at or past -fling) closes
+     *  it; every other release opens it at half way or more, else closes it (NWP-20270101-06). */
+    static boolean settlesOpen(float fraction, float openPx, float velocityPxPerS, float flingPxPerS, float minTravelPx) {
+        if (velocityPxPerS >= flingPxPerS && openPx >= minTravelPx) return true;
         if (velocityPxPerS <= -flingPxPerS) return false;
         return fraction >= 0.5f;
     }
@@ -147,21 +162,36 @@ final class GateShade {
         return Math.max(-shadeHeightPx, Math.min(0f, startTy + dy));
     }
 
-    /** NWP-20261225-13: where a released drag settles. A locked form always closes it; else settlesOpen decides. */
-    static boolean releaseOpens(boolean formLocked, float fraction, float velocityPxPerS, float flingPxPerS) {
-        return mayOpen(formLocked) && settlesOpen(fraction, velocityPxPerS, flingPxPerS);
+    /** NWP-20261225-13: where a released drag settles. A locked form always closes it; else settlesOpen decides, with
+     *  the panel's open extent and the minimum travel of a downward fling (NWP-20270101-06). */
+    static boolean releaseOpens(boolean formLocked, float fraction, float openPx, float velocityPxPerS, float flingPxPerS,
+            float minTravelPx) {
+        return mayOpen(formLocked) && settlesOpen(fraction, openPx, velocityPxPerS, flingPxPerS, minTravelPx);
     }
 
-    /** The slider's percent (0..100, clamped) to a SCREEN_BRIGHTNESS value (1..255). */
-    static int toSetting(int pct) {
-        int p = Math.max(0, Math.min(100, pct));
-        return (int) Math.round(SETTING_MIN + p * (double) (SETTING_MAX - SETTING_MIN) / 100.0);
+    /** NWP-20270101-05: the display's brightness (BrightnessInfo's float, min..max) to the bar's position
+     *  (0..SLIDER_MAX), as SystemUI's BrightnessUtils.convertLinearToGammaFloat does. It is SystemUI's own mapping, so
+     *  the gate's bar and a session's system slider agree. Clamped; a max at or under min is 0. */
+    static int toBar(float linear, float min, float max) {
+        if (!(max > min)) return 0;
+        float norm = (linear - min) / (max - min);
+        if (!(norm > 0f)) norm = 0f;
+        if (norm > 1f) norm = 1f;
+        float x = norm * 12f;
+        double g = x <= 1f ? Math.sqrt(x) * GAMMA_R : GAMMA_A * Math.log(x - GAMMA_B) + GAMMA_C;
+        long bar = Math.round(g * SLIDER_MAX);
+        return (int) Math.max(0L, Math.min(SLIDER_MAX, bar));
     }
 
-    /** A SCREEN_BRIGHTNESS value (clamped to 1..255) to the slider's percent (0..100). */
-    static int fromSetting(int v) {
-        int s = Math.max(SETTING_MIN, Math.min(SETTING_MAX, v));
-        return (int) Math.round((s - SETTING_MIN) * 100.0 / (SETTING_MAX - SETTING_MIN));
+    /** NWP-20270101-05: the bar's position (clamped to 0..SLIDER_MAX) to the display's brightness (min..max), as
+     *  SystemUI's BrightnessUtils.convertGammaToLinearFloat does. A max at or under min is min. */
+    static float toLinear(int bar, float min, float max) {
+        if (!(max > min)) return min;
+        int b = Math.max(0, Math.min(SLIDER_MAX, bar));
+        float x = b / (float) SLIDER_MAX;
+        double y = x <= GAMMA_R ? (x / GAMMA_R) * (x / GAMMA_R) : Math.exp((x - GAMMA_C) / GAMMA_A) + GAMMA_B;
+        y = Math.max(0.0, Math.min(12.0, y));
+        return (float) (min + (max - min) * (y / 12.0));
     }
 
     /** The shade's time, a TextClock that follows the system's 12/24-hour setting. */

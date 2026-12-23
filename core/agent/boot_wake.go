@@ -155,6 +155,21 @@ type convergeSettleSched struct {
 // the function the settle op runs; both landed in harvest 88 and main stopped compiling).
 var convergeSettlePending convergeSettleSched
 
+// convergeSettleHoldMax bounds convergeSettleHeld past the settle's deadline, so a stuck settle cannot hold a queued
+// save for longer. A var so tests set it.
+var convergeSettleHoldMax = 3 * time.Minute
+
+// convergeSettleHeld is NWP-20270101-03 (the 2026-12-16 note of the boot-wake row): a queued Back up now must not save
+// before the sign-in's settle has run, or the woken apps' own writes count as a change. It is true while the settle
+// for user uid is pending or running, and now is before its deadline plus convergeSettleHoldMax. A settle pending for
+// another user does not hold.
+func convergeSettleHeld(uid string, now time.Time) bool {
+	s := &convergeSettlePending
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.running && s.uid == uid && now.Before(s.due.Add(convergeSettleHoldMax))
+}
+
 // convergeSettleSoon records a wake that sent something for user uid and starts the one settle goroutine if none
 // runs. A wake while it waits moves the deadline; a wake while its op runs makes it wait and run once more.
 func convergeSettleSoon(dest, uid string) {

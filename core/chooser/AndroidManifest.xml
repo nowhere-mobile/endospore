@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.nowhere.chooser"
-    android:versionCode="811"
-    android:versionName="10.45">
+    android:versionCode="842"
+    android:versionName="10.76">
   <uses-sdk android:minSdkVersion="24" android:targetSdkVersion="34"/>
   <!-- #747 (DIA-20260818-08): the storefront UI now lives in its OWN package (nApps) so it appears in
        Settings > Apps as its own app. It cannot talk to the login daemon: the daemon pins the first peer's
@@ -177,6 +177,13 @@
        core/vendor-common/Android.bp), the same route as MODIFY_PHONE_STATE above. The chooser is NOT a priv-app
        (no privileged: true), so no privapp-permissions allowlist applies to it and none is needed. -->
   <uses-permission android:name="android.permission.SUBSTITUTE_NOTIFICATION_APP_NAME"/>
+  <!-- NWP-20270101-05: the gate shade's Brightness bar sets the screen's brightness as SystemUI's slider does:
+       DisplayManager.setTemporaryBrightness while a finger moves the bar, then DisplayManager.setBrightness on release,
+       which in Auto nudges the auto level (ChooserActivity writeShadeBrightnessTemporary / writeShadeBrightness). Both
+       enforce this permission. protectionLevel signature|privileged: granted by the platform signature, the same route
+       as SUBSTITUTE_NOTIFICATION_APP_NAME above. The chooser is NOT a priv-app, so no privapp-permissions allowlist
+       applies to it and none is needed. -->
+  <uses-permission android:name="android.permission.CONTROL_DISPLAY_BRIGHTNESS"/>
   <!-- "Sign out of Google" (NWP-20261107-11, #743): lists the profile's com.google accounts. Removing another
        authenticator's account is allowed to the user's profile owner (AccountManagerService.removeAccountAsUser), which
        the chooser is for every user it creates with createAndManageUser; the device check proves both.

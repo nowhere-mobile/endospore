@@ -19,8 +19,10 @@ final class OtaCard {
     /** How long after an accepted OTA-APPLY the screen holds "Starting update…" over a reply that would re-offer Install. */
     static final long HOLD_MS = 60000;
 
-    /** Install update is offered for something installable (AVAIL) or to retry a failed install (FAILED). */
-    static boolean installShown(String head) {
+    /** Install update is offered for something installable (AVAIL) or to retry a failed install (FAILED), and never
+     *  while a "Sign out & install" request is held ({@code preparing}, NWP-20270101-08): that install is coming. */
+    static boolean installShown(String head, boolean preparing) {
+        if (preparing) return false;
         return "AVAIL".equals(head) || "FAILED".equals(head);
     }
 

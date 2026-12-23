@@ -378,6 +378,7 @@ func TestRecSmsRun(t *testing.T) {
 	recBaseEnv(t, "measure", prof, recBaseDK1)
 	sum := filepath.Join(t.TempDir(), "signin-summary.12")
 	t.Setenv("NOWHERE_SIGNIN_SUMMARY", sum)
+	t.Setenv("NOWHERE_MMS_PARTS", "3 70000 65536") // NWP-20270103-01: roamd's app_parts measurement
 	rc, out := recSmsDo(t, prof, pass, recSmsFixture)
 	if rc != 0 {
 		t.Fatalf("rc %d %q, want 0", rc, out)
@@ -399,9 +400,11 @@ func TestRecSmsRun(t *testing.T) {
 	}
 	// field_bytes. SMS: 12+13 + 1+13+13+1+1+1, the same again, 0+0 + 1+13+1+0+0+1 = 126.
 	// MMS: 10 + 1+10+10+1+1+1 + 57 (the addrs as printed) + 13+0 = 104; 0 + 1+10+1+1+1+1 + 1 = 16;
-	// 0 + 1+10+0+1+0+0 + 5 + 11 = 28: 148. media 2+0+1.
+	// 0 + 1+10+0+1+0+0 + 5 + 11 = 28: 148. media 2+0+1. NWP-20270103-01: two of the three MMS hold media, and the
+	// part files are roamd's three of 70000 bytes, the largest 65536 (both in the lt256k bucket).
 	sl := "rows=3 dup=1 field_bytes=126 table_bytes=" + strconv.FormatInt(ss.Size(), 10)
-	ml := "rows=3 dup=0 field_bytes=148 media=3 table_bytes=" + strconv.FormatInt(sm.Size(), 10)
+	ml := "rows=3 dup=0 field_bytes=148 media=3 table_bytes=" + strconv.FormatInt(sm.Size(), 10) +
+		" media_msgs=2 part_files=3 part_bytes=lt256k part_max=lt256k"
 	if want := "rec base sms: " + sl + "\nrec base mms: " + ml + "\n"; out != want {
 		t.Errorf("the lines %q, want %q", out, want)
 	}
@@ -432,6 +435,8 @@ func TestRecSmsRun(t *testing.T) {
 		"signin_recbase_sms_table_bytes": strconv.FormatInt(ss.Size(), 10),
 		"signin_recbase_mms_rows":        "3", "signin_recbase_mms_dup": "0", "signin_recbase_mms_field_bytes": "148",
 		"signin_recbase_mms_media": "3", "signin_recbase_mms_table_bytes": strconv.FormatInt(sm.Size(), 10),
+		"signin_recbase_mms_media_msgs": "2", "signin_recbase_mms_part_files": "3",
+		"signin_recbase_mms_part_bytes": "lt256k", "signin_recbase_mms_part_max": "lt256k",
 	}
 	if len(got) != len(want) {
 		t.Errorf("%d summary keys %v, want %v", len(got), got, want)
@@ -441,6 +446,36 @@ func TestRecSmsRun(t *testing.T) {
 			t.Errorf("%s = %q, want %q", k, got[k], v)
 		}
 	}
+	// NWP-20270103-01: what roamd hands in NOWHERE_MMS_PARTS. `none` (no app_parts dir) is three zeros; anything but
+	// exactly three decimals of at most 15 digits is `?` for all three, the raw value never printed.
+	for _, c := range []struct{ env, tail string }{
+		{"none", " media_msgs=2 part_files=0 part_bytes=0 part_max=0"},
+		{"", " media_msgs=2 part_files=? part_bytes=? part_max=?"},
+		{"unset", " media_msgs=2 part_files=? part_bytes=? part_max=?"},
+		{"unread", " media_msgs=2 part_files=? part_bytes=? part_max=?"},
+		{"3 x 5", " media_msgs=2 part_files=? part_bytes=? part_max=?"},
+		{"3 70000 65536 1", " media_msgs=2 part_files=? part_bytes=? part_max=?"},
+		{"3 1234567890123456 65536", " media_msgs=2 part_files=? part_bytes=? part_max=?"},
+	} {
+		recBaseEnv(t, "measure", prof, recBaseDK1)
+		t.Setenv("NOWHERE_SIGNIN_SUMMARY", sum)
+		if c.env == "unset" {
+			os.Unsetenv("NOWHERE_MMS_PARTS")
+		} else {
+			t.Setenv("NOWHERE_MMS_PARTS", c.env)
+		}
+		os.Remove(sum)
+		rc, out := recSmsDo(t, prof, pass, recSmsFixture)
+		lines := strings.Split(strings.TrimSuffix(out, "\n"), "\n")
+		if rc != 0 || len(lines) != 2 || !strings.HasPrefix(lines[1], "rec base mms: rows=3 dup=0 field_bytes=148 media=3 table_bytes=") ||
+			!strings.HasSuffix(lines[1], c.tail) {
+			t.Errorf("NOWHERE_MMS_PARTS %q: rc %d %q, want the mms line to end %q", c.env, rc, out, c.tail)
+		}
+		if sb, _ := os.ReadFile(sum); !strings.HasSuffix(string(sb), c.tail+"\n") {
+			t.Errorf("NOWHERE_MMS_PARTS %q: the summary %q, want the mms line to end %q", c.env, sb, c.tail)
+		}
+	}
+	t.Setenv("NOWHERE_MMS_PARTS", "3 70000 65536")
 	// two phones on one profile: the same tables, byte for byte
 	sb, _ := os.ReadFile(fs)
 	mb, _ := os.ReadFile(fm)
@@ -483,6 +518,34 @@ func TestRecSmsRun(t *testing.T) {
 	}
 }
 
+// TestRecMmsBytesBucket (NWP-20270103-01): every edge of the fixed byte ladder, each bound strict, k = 1024.
+func TestRecMmsBytesBucket(t *testing.T) {
+	const k, m, g = 1024, 1024 * 1024, 1024 * 1024 * 1024
+	for _, c := range []struct {
+		n    int64
+		want string
+	}{
+		{0, "0"}, {1, "lt16k"}, {16*k - 1, "lt16k"}, {16 * k, "lt64k"}, {64*k - 1, "lt64k"}, {64 * k, "lt256k"},
+		{256*k - 1, "lt256k"}, {256 * k, "lt1m"}, {m - 1, "lt1m"}, {m, "lt4m"}, {4*m - 1, "lt4m"}, {4 * m, "lt16m"},
+		{16*m - 1, "lt16m"}, {16 * m, "lt64m"}, {64*m - 1, "lt64m"}, {64 * m, "lt256m"}, {256*m - 1, "lt256m"},
+		{256 * m, "lt1g"}, {g - 1, "lt1g"}, {g, "ge1g"}, {999999999999999, "ge1g"},
+	} {
+		if got := recMmsBytesBucket(c.n); got != c.want {
+			t.Errorf("recMmsBytesBucket(%d) = %q, want %q", c.n, got, c.want)
+		}
+	}
+	for _, c := range []struct{ env, f, b, x string }{
+		{"none", "0", "0", "0"}, {"3 90001 70000", "3", "lt256k", "lt256k"}, {"0 0 0", "0", "0", "0"},
+		{"2 999999999999999 1073741824", "2", "ge1g", "ge1g"}, {"unread", "?", "?", "?"}, {"", "?", "?", "?"},
+		{"3 x 5", "?", "?", "?"}, {"1 2", "?", "?", "?"}, {"1 2 3 4", "?", "?", "?"}, {"1  2 3", "?", "?", "?"},
+		{"1 2 1234567890123456", "?", "?", "?"}, {"-1 2 3", "?", "?", "?"}, {" 1 2 3", "?", "?", "?"},
+	} {
+		if f, b, x := recMmsPartsMeasure(c.env); f != c.f || b != c.b || x != c.x {
+			t.Errorf("recMmsPartsMeasure(%q) = %q %q %q, want %q %q %q", c.env, f, b, x, c.f, c.b, c.x)
+		}
+	}
+}
+
 // TestRecSmsEmpty is Q7: an empty stdin reads `unread empty`, resolves no key and removes both earlier tables.
 func TestRecSmsEmpty(t *testing.T) {
 	const prof, pass = "rsEmptyProf", "pw-sms-empty"
@@ -508,7 +571,11 @@ func TestRecSmsNoNames(t *testing.T) {
 	recBaseEnv(t, "1", prof, recBaseDK1)
 	sum := filepath.Join(t.TempDir(), "signin-summary.13")
 	t.Setenv("NOWHERE_SIGNIN_SUMMARY", sum)
+	t.Setenv("NOWHERE_MMS_PARTS", "2 20001 20000") // NWP-20270103-01: the part-bytes tail is on the lines checked
 	_, okOut := recSmsDo(t, prof, pass, recSmsFixture)
+	if !strings.Contains(okOut, " media_msgs=2 part_files=2 part_bytes=lt64k part_max=lt64k\n") {
+		t.Errorf("the success lines %q do not carry the part-bytes tail", okOut)
+	}
 	ts := recSmsLoad(t, recBaseFile(prof, pass, "sms"), "sms")
 	tm := recSmsLoad(t, recBaseFile(prof, pass, "mms"), "mms")
 	forbidden := []string{prof, pass, recBaseFile(prof, pass, "sms"), recBaseFile(prof, pass, "mms")}

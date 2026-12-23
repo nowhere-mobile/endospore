@@ -13,6 +13,8 @@
 #     P-google no Google row below 1 account  P-throw a throwaway has none of the card's shortcuts
 #     V-storage V-google V-sim V-tie V-standby the value lines, and no line for a failed read
 #     V-term Storage's term: a pending purchase, a moving plan, no grant and a failed read are never "free tier"
+#     NWP-20270101-16, the Storage read's log line: V-read readClass's five classes  V-log storageReadLog's exact line
+#     V-nodigit a reply with bytes, covered or dates gives a class, so the line holds no digit but the duration's
 #   pins (showConfirm, addUpdateCard, addPrivacyLevelCard and every session* helper, comments stripped):
 #     N1 SessionTab.parts drives the card            N2 Lock and Log off share one horizontal row, weight 1 each
 #     N3 Back up runs showYourData() before doBackup() N4 no "Done"
@@ -27,6 +29,11 @@
 #     P-nolink showConfirm and the session* helpers open neither Report an issue nor Help
 #     P-busy a value that does not land (a failed read, a Session tab no longer shown) clears the busy line's
 #            spinner before it hides the second line; sessionPlanTerm is SessionTab.planTerm (V-term)
+#     NWP-20270101-16, sessionStorageRow: S-a the read thread starts only under !storageReading
+#     S-b storageReading is set before the thread and cleared in a finally of the UI-thread completion
+#     S-c the answer paints storageVal (the current draw's view), never the view of the draw that started the read
+#     S-d the last line (storageLast) is drawn without a spinner  S-e the thread logs SessionTab.storageReadLog once
+#     S-f GET-BILLING, GET-USAGE and GET-ENTITLEMENT go through sendDaemonReply, so each read's class is known
 #
 # ⚠ IT FAILS WHEN THERE IS NO JAVAC, IT NEVER SKIPS. javac comes from PATH, else from the build host's JDK.
 #
@@ -295,10 +302,53 @@ ok('P-busy', 0 <= vi < val.find('val.setText("");', vi) < val.find('val.setVisib
    'a null value clears the text (and the spinner with it) before it hides the line')
 stor = helpers.get('sessionStorageRow', '')
 count('P-busy', stor, 'StatusLine.busy(val, "Checking your plan…");')
-count('P-busy', stor, 'runOnUiThread(() -> sessionValue(val, sessionLive(val) ? shown : null));')
+count('P-busy', stor, 'if (now != null) sessionValue(now, sessionLive(now) ? storageLast : null);')
+count('P-busy', stor, 'if (val != now) sessionValue(val, null);')
 count('P-busy', stor, 'runOnUiThread(', 1)
 count('P-busy', body(s, 'private static String sessionPlanTerm('),
       'return SessionTab.planTerm(billReply, entitled, System.currentTimeMillis() / 1000L);')
+
+# --- NWP-20270101-16: one plan read at a time, its answer on the current draw, the last line kept, a log line ---
+def flat(t):
+    return re.sub(r'\s+', ' ', t)
+ok('S-a', stor != '', 'control: sessionStorageRow is found')
+gi = stor.find('if (!storageReading) {')
+guard = body_at(stor, gi) if gi >= 0 else ''
+count('S-a', stor, 'if (!storageReading) {')
+count('S-a', stor, 'new Thread(', 1)
+ok('S-a', 'new Thread(' in guard, 'the read thread starts only under if (!storageReading)')
+count('S-b', stor, 'storageReading = true;')
+count('S-b', stor, 'storageReading = false;')
+ok('S-b', 0 <= guard.find('storageReading = true;') < guard.find('new Thread('),
+   'storageReading = true is set before the thread starts')
+ui = stor.find('runOnUiThread(() -> {')
+uib = body_at(stor, ui) if ui >= 0 else ''
+fi = uib.find('} finally {')
+ok('S-b', fi >= 0 and 'storageReading = false;' in body_at(uib, fi + 2),
+   'storageReading = false is in a finally inside the UI-thread completion')
+tf = stor.find('} finally {')
+ok('S-b', 0 <= tf < ui and stor.find('runOnUiThread(', tf) == ui,
+   'the UI-thread completion is posted from the thread\'s finally')
+count('S-c', stor, 'storageVal = val;')
+count('S-c', uib, 'final TextView now = storageVal;')
+ok('S-c', 'sessionValue(val, sessionLive' not in uib and 'sessionValue(val, shown' not in uib
+   and 'sessionValue(val, storageLast' not in uib, 'the answer never paints the starting draw\'s view')
+ok('S-c', 0 <= stor.find('storageVal = val;') < gi, 'each draw sets storageVal before the read guard')
+fs = flat(stor)
+count('S-d', fs, 'if (storageLast != null) sessionValue(val, storageLast); else StatusLine.busy(val, "Checking your plan…");')
+count('S-d', stor, 'StatusLine.busy(', 1)
+count('S-d', uib, 'if (shown != null) storageLast = shown;')
+count('S-d', stor, 'storageLast =', 1)
+count('S-e', stor, 'SessionTab.storageReadLog(', 1)
+count('S-e', fs, 'Log.i("NowhereChooser", SessionTab.storageReadLog(bc, uc, ec, android.os.SystemClock.elapsedRealtime() - t0));')
+ok('S-e', 0 <= tf < stor.find('SessionTab.storageReadLog(') < ui, 'the log line is written from the thread, before the UI post')
+ok('S-e', re.search(r'storageReadLog\([^;]*\.text', stor) is None, 'no reply text reaches the log line')
+count('S-f', stor, 'sendDaemonReply("GET-BILLING\\n")')
+count('S-f', stor, 'sendDaemonReply("GET-USAGE\\n")')
+count('S-f', stor, 'sendDaemonReply("GET-ENTITLEMENT\\n")')
+count('S-f', stor, 'sendDaemon(', 0)
+for k, v in (('bc', 'b'), ('uc', 'u'), ('ec', 'e')):
+    count('S-f', stor, '%s = SessionTab.readClass(%s.text, %s.timedOut, %s.unreachable);' % (k, v, v, v))
 sys.exit(1 if fails else 0)
 PY
 
@@ -397,7 +447,17 @@ mutant "M7 a shortcut drawn outside its case" P-card pa 's/(\n                ca
 mutant "M8 the save row rewritten"          P-save pa 's/daemonLenReply\("SEAL-DELTA\\n", 8000\)/daemonLenReply("SEAL-DELTA\\n", 4000)/'
 mutant "M9 the Session tab opens Help"      P-nolink pa 's/(head\.setText\(SessionTab\.CARD_TITLE\);)/$1\n        head.setOnClickListener(v -> showHelp());/'
 mutant "M10 a failed value keeps the spinner" P-busy pa 's/(if \(value == null\) \{\n(?:\s*\/\/[^\n]*\n)*)\s*val\.setText\(""\);\n/$1/'
-mutant "M11 a stale Storage read left busy" P-busy pa 's/runOnUiThread\(\(\) -> sessionValue\(val, sessionLive\(val\) \? shown : null\)\);/runOnUiThread(() -> { if (sessionLive(val)) sessionValue(val, shown); });/'
+mutant "M11 a stale Storage read left busy" P-busy pa 's/if \(now != null\) sessionValue\(now, sessionLive\(now\) \? storageLast : null\);/if (now != null \&\& sessionLive(now)) sessionValue(now, storageLast);/'
+mutant "M15 the starting draw left busy"   P-busy pa 's/\n\s*if \(val != now\) sessionValue\(val, null\);//'
+mutant "S1 the read guard removed"         S-a pa 's/if \(!storageReading\) \{/if (true) {/'
+mutant "S2 storageReading never cleared"   S-b pa 's/(\} finally \{\n\s*)storageReading = false;/$1;/'
+mutant "S3 the answer on the starting view" S-c pa 's/final TextView now = storageVal;/final TextView now = val;/'
+mutant "S4 the last line under a spinner"  S-d pa 's/if \(storageLast != null\) sessionValue\(val, storageLast\);/if (storageLast != null) StatusLine.busy(val, storageLast);/'
+mutant "S5 the read logged from the UI post" S-e pa 's/(\n\s*)(Log\.i\("NowhereChooser", SessionTab\.storageReadLog\(bc, uc, ec,\n\s*android\.os\.SystemClock\.elapsedRealtime\(\) - t0\)\);)(.*?runOnUiThread\(\(\) -> \{)/$3$1$2/s'
+mutant "S6 billing uses sendDaemon"        S-f pa 's/final DaemonReply b = sendDaemonReply\("GET-BILLING\\n"\);\n(\s*)bc = [^\n]*\n(\s*)final String billReply = b\.text;/final String billReply = sendDaemon("GET-BILLING\\n").trim();/'
+mutant "S7 entitlement uses sendDaemon"    S-f pa 's/final DaemonReply e = sendDaemonReply\("GET-ENTITLEMENT\\n"\);\n(\s*)ec = [^\n]*\n(\s*)final String entReply = e\.text;/final String entReply = sendDaemon("GET-ENTITLEMENT\\n").trim();/'
+mutant "S8 readClass gives the raw reply"  "V-read V-nodigit" st 's/if \(t\.split\("\\\\s\+", 2\)\[0\]\.startsWith\("ERR"\)\) return "err";\n(\s*)return "ok";/if (t.split("\\\\s+", 2)[0].startsWith("ERR")) return "err";\n$1return t;/'
+mutant "S9 a class outside the five logged" V-log st 's/return "ok"\.equals\(c\) \|\| /return c != null || "ok".equals(c) || /'
 mutant "M12 free tier before the wallet"   V-term st 's/(static String planTerm\(String billReply, long entitled, long nowSec\) \{\n)/$1        if (entitled == 0) return "free tier";\n/'
 mutant "M13 a pending purchase unstated"   V-term st 's/return pending > 0 \? "starting shortly" : null;/return null;/'
 mutant "M14 an unconfirmed term stated"    V-term st 's/if \(through < nowEp \|\| entitled <= 0\) return null;/if (through < nowEp) return null;/'

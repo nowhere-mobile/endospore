@@ -377,6 +377,9 @@ public class ProfileActivity extends Activity {
             return;
         }
         openYourAppsIfAsked();
+        // NWP-20270101-09: the probe this screen ran at its start can predate the offer the tap is for, so an update
+        // tap is judged against a fresh OTA-STATUS read (UpdateNoticeTap.Act.RECHECK).
+        if (UpdateNoticeTap.OPEN_UPDATE.equals(intent.getStringExtra(LandingLine.EXTRA_OPEN))) updateFresh = false;
         openUpdateIfAsked();
         openDataIfAsked();
     }
@@ -419,14 +422,18 @@ public class ProfileActivity extends Activity {
 
     /** NWP-20261208-32: the "update available" notice starts this screen with EXTRA_OPEN = UpdateNoticeTap.OPEN_UPDATE,
      *  and it opens the hub scrolled to its Update card ("Sign out &amp; install"). UpdateNoticeTap.act decides: NONE (not
-     *  ours) and WAIT (the probe has not answered) keep the extra, so apply() asks again; DROP (no update offered) and
-     *  SCROLL remove it, so it is honoured once. UI thread only. */
+     *  ours) and WAIT (the probe has not answered) keep the extra, so apply() asks again; RECHECK (the answer predates
+     *  this intent, NWP-20270101-09) keeps it and re-reads OTA-STATUS (recheckUpdate), which asks again; DROP (no
+     *  update offered) and SCROLL remove it, so it is honoured once. UI thread only. */
     private void openUpdateIfAsked() {
         Intent in = getIntent();
         String open = in == null ? null : in.getStringExtra(LandingLine.EXTRA_OPEN);
-        switch (UpdateNoticeTap.act(open, probed, updateStatus.avail)) {
+        switch (UpdateNoticeTap.act(open, probed, updateStatus.avail, updateFresh)) {
             case NONE:
             case WAIT:
+                return;
+            case RECHECK:
+                recheckUpdate();
                 return;
             case DROP:
                 in.removeExtra(LandingLine.EXTRA_OPEN);
@@ -481,6 +488,7 @@ public class ProfileActivity extends Activity {
                             updateStatus = OtaUpdate.parse(r.otaLines);
                             sweepGoogleMarks();
                             probed = true;
+                            updateFresh = true; // NWP-20270101-09: this read answers the intents that waited for it
                             if (shownView == confirmView) showConfirm();
                             // NWP-20261213-01: the answer can take a tab away (a throwaway: Apps and Data; offline: Data).
                             // The shown tab gone -> Session; still there -> its bar is redrawn when the set changed.
@@ -493,6 +501,25 @@ public class ProfileActivity extends Activity {
                         });
                     }
                 }), "nowhere-profile-probe").start();
+    }
+
+    /** NWP-20270101-09: re-read OTA-STATUS for an update tap that reached this screen after its probe (RECHECK), with
+     *  probeSession's read and cap. Once at a time: a RECHECK while a read runs starts nothing, and the read's answer
+     *  judges the extra. An empty or failed read parses to OtaUpdate.NONE, so act answers DROP: no loop. UI thread. */
+    private void recheckUpdate() {
+        if (updateRechecking) return;
+        updateRechecking = true;
+        new Thread(() -> {
+            java.util.List<String> lines = DaemonSocket.roundTripLines("OTA-STATUS\n", 5000);
+            runOnUiThread(() -> {
+                updateRechecking = false;
+                if (isFinishing() || loggingOff) return;
+                updateStatus = OtaUpdate.parse(lines);
+                updateFresh = true;
+                if (shownView == confirmView) showConfirm();
+                openUpdateIfAsked();
+            });
+        }, "nowhere-profile-ota").start();
     }
 
     /** The live session's profile name, or null -> the caller uses generic copy.
@@ -531,6 +558,10 @@ public class ProfileActivity extends Activity {
     private volatile OtaUpdate.Status updateStatus = OtaUpdate.NONE;
     // NWP-20261208-32 (UI thread only): the probe has answered, and the Update card last drawn -- openUpdateIfAsked.
     private boolean probed;
+    // NWP-20270101-09 (UI thread only): updateStatus was read after the last update tap arrived (onNewIntent clears it,
+    // probeSession's apply and recheckUpdate set it), and a recheckUpdate read is running.
+    private boolean updateFresh;
+    private boolean updateRechecking;
     private android.view.View updateCard;
     // NWP-20261011-05: this Profile instance's nonce for "Sign out & install": the request it makes carries it (with this
     // user's id, so only the reap of THIS session takes it), and a refused sign-out withdraws only that request.
@@ -879,36 +910,73 @@ public class ProfileActivity extends Activity {
         return false;
     }
 
+    /** NWP-20270101-16: the Storage line's state across Session draws, UI thread only. storageLast is the last line a
+     *  read gave (null until one landed), storageReading is true while a plan read runs, and storageVal is the Storage
+     *  value view of the latest Session draw, the one a read that lands paints. */
+    private String storageLast;
+    private boolean storageReading;
+    private TextView storageVal;
+
     /** NWP-20261220-12: Storage, opening the Data tab. Its value is the Data tab's: GET-USAGE's bytes= and
      *  GET-ENTITLEMENT's covered= ("<used> of <plan>"), then how long the plan runs (sessionPlanTerm). The reads run
-     *  off the UI thread under the Data tab's busy line; either figure missing leaves no second line. */
+     *  off the UI thread under the Data tab's busy line; either figure missing leaves no second line.
+     *  NWP-20270101-16: before, every Session draw started three new reads (up to 90 s each) behind a new spinner and
+     *  dropped the answer of the read before it, so while the daemon was slow the line spun for the whole session.
+     *  Now a draw shows the last line at once (storageLast, no spinner), only one plan read runs at a time
+     *  (storageReading), and its answer paints the Storage line of the draw that is shown when it lands (storageVal).
+     *  A read that gives no line keeps the last line. Each read logs the class of its three replies and its duration
+     *  (SessionTab.storageReadLog), never a reply's text. */
     private void sessionStorageRow(LinearLayout card) {
         final TextView val = sessionShortcut(card, SessionTab.STORAGE_TITLE, "", () -> showData());
-        StatusLine.busy(val, "Checking your plan…");
-        new Thread(() -> {
-            String line = null;
-            try {
-                final String billReply = sendDaemon("GET-BILLING\n").trim();
-                final DaemonReply u = sendDaemonReply("GET-USAGE\n");
-                long occ = -1;
-                if (usageReason(u.text, u.reason()) == null && u.text != null && u.text.startsWith("OK")) {
-                    for (String tok : u.text.split("\\s+")) {
-                        if (tok.startsWith("bytes=")) {
-                            try { occ = Long.parseLong(tok.substring(6)); } catch (NumberFormatException ignore) { }
+        storageVal = val;
+        if (storageLast != null) sessionValue(val, storageLast);
+        else StatusLine.busy(val, "Checking your plan…");
+        if (!storageReading) {
+            storageReading = true;
+            new Thread(() -> {
+                final long t0 = android.os.SystemClock.elapsedRealtime();
+                String line = null, bc = "err", uc = "err", ec = "err";
+                try {
+                    final DaemonReply b = sendDaemonReply("GET-BILLING\n");
+                    bc = SessionTab.readClass(b.text, b.timedOut, b.unreachable);
+                    final String billReply = b.text;
+                    final DaemonReply u = sendDaemonReply("GET-USAGE\n");
+                    uc = SessionTab.readClass(u.text, u.timedOut, u.unreachable);
+                    long occ = -1;
+                    if (usageReason(u.text, u.reason()) == null && u.text != null && u.text.startsWith("OK")) {
+                        for (String tok : u.text.split("\\s+")) {
+                            if (tok.startsWith("bytes=")) {
+                                try { occ = Long.parseLong(tok.substring(6)); } catch (NumberFormatException ignore) { }
+                            }
                         }
                     }
+                    final DaemonReply e = sendDaemonReply("GET-ENTITLEMENT\n");
+                    ec = SessionTab.readClass(e.text, e.timedOut, e.unreachable);
+                    final String entReply = e.text;
+                    final long covered = DataTab.coveredFrom(entReply);
+                    line = SessionTab.storageLine(occ < 0 ? null : humanBytes(occ),
+                            covered <= 0 ? null : humanBytes(covered), sessionPlanTerm(billReply, entitledFrom(entReply)));
+                } catch (Throwable t) {
+                    line = null;
+                } finally {
+                    Log.i("NowhereChooser", SessionTab.storageReadLog(bc, uc, ec,
+                            android.os.SystemClock.elapsedRealtime() - t0));
+                    final String shown = line;
+                    runOnUiThread(() -> {
+                        try {
+                            if (shown != null) storageLast = shown;
+                            // The Storage line of the draw shown now takes the answer; one no longer on the Session
+                            // tab gets null, so the busy line's spinner stops there too.
+                            final TextView now = storageVal;
+                            if (now != null) sessionValue(now, sessionLive(now) ? storageLast : null);
+                            if (val != now) sessionValue(val, null);
+                        } finally {
+                            storageReading = false;
+                        }
+                    });
                 }
-                final String entReply = sendDaemon("GET-ENTITLEMENT\n").trim();
-                final long covered = DataTab.coveredFrom(entReply);
-                line = SessionTab.storageLine(occ < 0 ? null : humanBytes(occ), covered <= 0 ? null : humanBytes(covered),
-                        sessionPlanTerm(billReply, entitledFrom(entReply)));
-            } catch (Throwable t) {
-                line = null;
-            }
-            // A view no longer on the Session tab gets null, so the busy line's spinner stops there too.
-            final String shown = line;
-            runOnUiThread(() -> sessionValue(val, sessionLive(val) ? shown : null));
-        }, "session-storage").start();
+            }, "session-storage").start();
+        }
     }
 
     /** NWP-20261220-12: how long the plan runs, in the Data tab's Storage card's words: SessionTab.planTerm on the
@@ -1794,10 +1862,15 @@ public class ProfileActivity extends Activity {
     }
 
     /** NWP-20261204-31: the Calls row's tap. Draws the Calls screen with "Checking…", reads RELAY-STATUS off the UI
-     *  thread -- up to four tries two seconds apart while the answer is BUSY or empty -- and redraws the screen from
-     *  the rows while it is still the one shown. An OK with no SIM says the profile owns none on this phone.
-     *  NWP-20261228-11: the same thread then reads RELAY-HERE (RelayCalls.untilNotBusy, four asks two seconds apart)
-     *  for the "Don't ring here" switch (RelayCalls.hereSwitch); with no switch the screen is the one above. */
+     *  thread and redraws the screen from the rows while it is still the one shown. An OK with no SIM says the profile
+     *  owns none on this phone. NWP-20261228-11: the same thread then reads RELAY-HERE for the "Don't ring here" switch
+     *  (RelayCalls.hereSwitch); with no switch the screen is the one above.
+     *  NWP-20270101-13: both reads go through CallsWait.untilFree. While the session lock is held (a sign-in's Auto
+     *  sweep) the verbs answer BUSY: the screen asks again 2 s apart for up to 30 minutes while it is shown, and the
+     *  "Checking…" line becomes WAIT_CHECK. An empty answer is asked at most four times. While a switch change is held
+     *  (CallsWait.held() above 0) each read answers BUSY to itself without asking, so the screen never draws the state
+     *  that change is about to replace. A screen that is no longer shown stops asking and draws nothing; a last BUSY
+     *  draws RELAY_FAILED, as before. */
     private void openRelayCalls() {
         final int gen = ++relayGen;
         LinearLayout ll = menuScreen("Calls", null);
@@ -1811,20 +1884,44 @@ public class ProfileActivity extends Activity {
         finishMenuScreen(ll, this::showSettings);
         relayCallsView = shownView;
         new Thread(() -> {
-            java.util.List<String> reply = null;
-            for (int i = 0; i < 4; i++) {
-                reply = DaemonSocket.roundTripLines("RELAY-STATUS\n", DaemonReadCap.LONG_MS);
-                String c = relayReplyClass(reply);
-                Log.i("NowhereChooser", "relay calls screen: try " + (i + 1) + " " + c + " (NWP-20261204-31)");
-                if (!"BUSY".equals(c) && !"none".equals(c)) break;
-                try { Thread.sleep(2000); } catch (InterruptedException e) { return; }
-            }
+            // relayCallsLive reads UI-thread fields: the worker asks the UI thread, and waits for its answer.
+            final java.util.function.BooleanSupplier shown = () -> {
+                final java.util.concurrent.FutureTask<Boolean> f =
+                        new java.util.concurrent.FutureTask<>(() -> relayCallsLive(gen));
+                runOnUiThread(f);
+                try {
+                    return f.get();
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    return false;
+                } catch (java.util.concurrent.ExecutionException e) {
+                    return false;
+                }
+            };
+            final Runnable waiting = () -> runOnUiThread(() -> {
+                if (relayCallsLive(gen)) StatusLine.busy(wait, WAIT_CHECK);
+            });
+            final java.util.concurrent.atomic.AtomicReference<java.util.List<String>> last =
+                    new java.util.concurrent.atomic.AtomicReference<>(java.util.Collections.<String>emptyList());
+            final int[] asks = {0};
+            final String first = CallsWait.untilFree(() -> {
+                asks[0]++;
+                java.util.List<String> got = CallsWait.held() > 0 ? java.util.Collections.singletonList("BUSY")
+                        : DaemonSocket.roundTripLines("RELAY-STATUS\n", DaemonReadCap.LONG_MS);
+                last.set(got == null ? java.util.Collections.<String>emptyList() : got);
+                Log.i("NowhereChooser", "relay calls screen: try " + asks[0] + " " + relayReplyClass(got)
+                        + " (NWP-20261204-31)");
+                return got == null || got.isEmpty() ? "" : got.get(0);
+            }, shown, waiting, CallsWait::pause, CallsWait.GAP_MS, CallsWait.MAX_BUSY, CallsWait.MAX_EMPTY);
+            if (first == null) return; // the screen was left: draw nothing
+            final java.util.List<String> reply = last.get();
             final boolean ok = "OK".equals(relayReplyClass(reply));
             final java.util.List<RelayCalls.Row> rows = RelayCalls.parse(reply);
-            final Boolean here = RelayCalls.hereSwitch(RelayCalls.untilNotBusy(
-                    () -> DaemonSocket.roundTrip("RELAY-HERE\n", DaemonReadCap.LONG_MS), 4, ms -> {
-                        try { Thread.sleep(ms); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
-                    }, 2000));
+            // A RELAY-STATUS still BUSY after 30 minutes is RELAY_FAILED: RELAY-HERE is not waited for again.
+            final Boolean here = "BUSY".equals(first) ? null : RelayCalls.hereSwitch(CallsWait.untilFree(
+                    () -> CallsWait.held() > 0 ? "BUSY"
+                            : DaemonSocket.roundTrip("RELAY-HERE\n", DaemonReadCap.LONG_MS),
+                    shown, waiting, CallsWait::pause, CallsWait.GAP_MS, CallsWait.MAX_BUSY, CallsWait.MAX_EMPTY));
             runOnUiThread(() -> {
                 if (!relayCallsLive(gen)) return;
                 if (ok && rows.isEmpty() && here == null) { wait.setText("This profile has no SIM on this phone."); return; }
@@ -1836,6 +1933,15 @@ public class ProfileActivity extends Activity {
     /** The muted line under a Calls row whose change did not land, and the Calls screen's only line when RELAY-STATUS
      *  gave no answer. The sentence is showPhoneTie's, reused verbatim. */
     private static final String RELAY_FAILED = "Couldn't check this right now. Go back and try again.";
+
+    /** NWP-20270101-13: the Calls screen's line while RELAY-STATUS or RELAY-HERE answers BUSY (the session lock is
+     *  held, CallsWait). */
+    private static final String WAIT_CHECK = "The phone is busy saving or setting up apps. Waiting to check your calls…";
+
+    /** NWP-20270101-13: the muted line under a Calls row whose change waits for the session lock: the change is
+     *  held and sent once the lock is free (CallsWait). */
+    private static final String WAIT_SET =
+            "The phone is busy saving or setting up apps. Your change will be made when it's done.";
 
     /** NWP-20261217-11: Settings > Calls, the call relay's profile switch (docs/call-relay.md 6.2a): one switch per SIM
      *  this profile owns on this phone, in the vault, roaming with the profile, default off. On sends RELAY-PAIR with
@@ -1878,7 +1984,11 @@ public class ProfileActivity extends Activity {
 
     /** One Calls row: the SIM's label ("SIM" when it has none; never its ICCID or number), the switch's words under
      *  it, the switch, and the muted failure line (shown when failed). A change disables every switch on the screen
-     *  until RELAY-STATUS has been read again and the rows redrawn from it. */
+     *  until RELAY-STATUS has been read again and the rows redrawn from it.
+     *  NWP-20270101-13: the change goes through CallsWait.untilFree. While the session lock is held it is HELD: asked
+     *  again 2 s apart until the lock is free, even when the screen was left, the switch keeping its new position and
+     *  the row showing WAIT_SET; only a sign-out that began (SignOutGate) drops it. CallsWait.hold / release count it
+     *  for openRelayCalls. */
     private LinearLayout relayCallsRow(final RelayCalls.Row r, final int gen, boolean failed,
                                        final java.util.ArrayList<android.widget.Switch> all) {
         LinearLayout box = new LinearLayout(this);
@@ -1914,17 +2024,42 @@ public class ProfileActivity extends Activity {
         fail.setPadding(dp(4), dp(2), dp(4), dp(4));
         fail.setVisibility(failed ? android.view.View.VISIBLE : android.view.View.GONE);
         box.addView(fail, new LinearLayout.LayoutParams(MATCH, WRAP));
+        final TextView waitSet = new TextView(this);
+        waitSet.setText(WAIT_SET);
+        waitSet.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        waitSet.setTextColor(MUTED);
+        waitSet.setPadding(dp(4), dp(2), dp(4), dp(4));
+        waitSet.setVisibility(android.view.View.GONE);
+        box.addView(waitSet, new LinearLayout.LayoutParams(MATCH, WRAP));
         final android.widget.CompoundButton.OnCheckedChangeListener[] l = new android.widget.CompoundButton.OnCheckedChangeListener[1];
         l[0] = (b, on) -> {
             for (android.widget.Switch s : all) s.setEnabled(false);
             fail.setVisibility(android.view.View.GONE);
             new Thread(() -> {
-                final RelayCalls.Toggle t = RelayCalls.toggled(sendDaemon(on
-                        ? RelayCalls.pairFrame(r.iccid, RelayHandoffReceiver.storedEndpoint(getApplicationContext()))
-                        : "RELAY-OFF\n" + r.iccid + "\n"));
+                // NWP-20270101-13: a BUSY (the session lock is held) is asked again until the lock is free, even when
+                // the screen was left; only a sign-out that began stops it. Every switch stays disabled meanwhile.
+                final String reply;
+                CallsWait.hold();
+                try {
+                    reply = CallsWait.untilFree(() -> sendDaemon(on
+                            ? RelayCalls.pairFrame(r.iccid, RelayHandoffReceiver.storedEndpoint(getApplicationContext()))
+                            : "RELAY-OFF\n" + r.iccid + "\n"), () -> !SignOutGate.begun(),
+                            () -> runOnUiThread(() -> {
+                                if (relayCallsLive(gen)) waitSet.setVisibility(android.view.View.VISIBLE);
+                            }), CallsWait::pause, CallsWait.GAP_MS, CallsWait.MAX_BUSY, CallsWait.MAX_EMPTY);
+                } finally {
+                    CallsWait.release();
+                }
+                if (reply == null) {
+                    Log.i("NowhereChooser", "relay calls: " + (on ? "on " : "off ")
+                            + "dropped, signing out (NWP-20270101-13)");
+                    return;
+                }
+                final RelayCalls.Toggle t = RelayCalls.toggled(reply);
                 Log.i("NowhereChooser", "relay calls: " + (on ? "on " : "off ") + t + " (NWP-20261217-11)");
                 runOnUiThread(() -> {
                     if (!relayCallsLive(gen)) return;
+                    waitSet.setVisibility(android.view.View.GONE);
                     String again = null;
                     if (t == RelayCalls.Toggle.REVERT) {
                         hsSetChecked(sw, l[0], !on);
@@ -1947,7 +2082,8 @@ public class ProfileActivity extends Activity {
     /** NWP-20261228-11: the "Don't ring here" row (docs/call-relay.md 6.2), drawn as relayCallsRow draws a SIM's: shown
      *  only on a phone that is not the SIM's own while the relay is set up (RelayCalls.hereSwitch). dontRing is the
      *  switch's state: on, this phone does not ring for the profile. A change disables every switch on the screen and
-     *  sends RelayCalls.hereSetFrame off the UI thread. A REVERT puts the switch back and shows the failure line; a
+     *  sends RelayCalls.hereSetFrame off the UI thread, held while the session lock is as relayCallsRow's change
+     *  (NWP-20270101-13). A REVERT puts the switch back and shows the failure line; a
      *  reply of exactly "OK" (a write landed) asks the relay app to read its state again now (STATE_RETRY to its
      *  StartReceiver), so the change does not wait for the next sign-in. The screen is then read again. No log line
      *  names a reply, a frame, a registration or the profile. */
@@ -1986,13 +2122,35 @@ public class ProfileActivity extends Activity {
         fail.setPadding(dp(4), dp(2), dp(4), dp(4));
         fail.setVisibility(failed ? android.view.View.VISIBLE : android.view.View.GONE);
         box.addView(fail, new LinearLayout.LayoutParams(MATCH, WRAP));
+        final TextView waitSet = new TextView(this);
+        waitSet.setText(WAIT_SET);
+        waitSet.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        waitSet.setTextColor(MUTED);
+        waitSet.setPadding(dp(4), dp(2), dp(4), dp(4));
+        waitSet.setVisibility(android.view.View.GONE);
+        box.addView(waitSet, new LinearLayout.LayoutParams(MATCH, WRAP));
         final android.widget.CompoundButton.OnCheckedChangeListener[] l = new android.widget.CompoundButton.OnCheckedChangeListener[1];
         // off is the switch's new state: true turns this phone's ringing off (the agent's word "off").
         l[0] = (b, off) -> {
             for (android.widget.Switch s : all) s.setEnabled(false);
             fail.setVisibility(android.view.View.GONE);
             new Thread(() -> {
-                final String reply = sendDaemon(RelayCalls.hereSetFrame(off));
+                // NWP-20270101-13: held while the session lock is, as relayCallsRow's change.
+                final String reply;
+                CallsWait.hold();
+                try {
+                    reply = CallsWait.untilFree(() -> sendDaemon(RelayCalls.hereSetFrame(off)),
+                            () -> !SignOutGate.begun(), () -> runOnUiThread(() -> {
+                                if (relayCallsLive(gen)) waitSet.setVisibility(android.view.View.VISIBLE);
+                            }), CallsWait::pause, CallsWait.GAP_MS, CallsWait.MAX_BUSY, CallsWait.MAX_EMPTY);
+                } finally {
+                    CallsWait.release();
+                }
+                if (reply == null) {
+                    Log.i("NowhereChooser", "relay calls: here " + (off ? "off " : "on ")
+                            + "dropped, signing out (NWP-20270101-13)");
+                    return;
+                }
                 final RelayCalls.Toggle t = RelayCalls.toggled(reply);
                 boolean nudged = false;
                 if ("OK".equals(reply)) {
@@ -2008,6 +2166,7 @@ public class ProfileActivity extends Activity {
                         + (nudged ? " nudged" : "") + " (NWP-20261228-11)");
                 runOnUiThread(() -> {
                     if (!relayCallsLive(gen)) return;
+                    waitSet.setVisibility(android.view.View.GONE);
                     if (t == RelayCalls.Toggle.REVERT) {
                         hsSetChecked(sw, l[0], !off);
                         fail.setVisibility(android.view.View.VISIBLE);
@@ -3023,6 +3182,13 @@ public class ProfileActivity extends Activity {
         // drops every health_ key a caller sends. Fixed words and numbers only.
         try {
             st.put("sweep_health", SweepHealth.reportValue(android.os.SystemClock.elapsedRealtime()));
+        } catch (Throwable ignore) {}
+        // NWP-20270104-09 (backlog row "An app that is updated or killed in the middle of a session is not woken
+        // again: ..."): the session's package updates (ReplacedPkgs): by another installer, of those how many declare
+        // a boot receiver, by our own install, failed reads, and the age of the last such update. Not health_*: the
+        // daemon's mergeHealth drops those. Counts only, never a package name.
+        try {
+            st.put("pkg_replaced", ReplacedPkgs.reportValue(android.os.SystemClock.elapsedRealtime()));
         } catch (Throwable ignore) {}
         // NWP-20261204-14: Q056 (docs/product-decisions.md, 2026-10-20) measures half-materialised apps before any Repair.
         // od_half counts the profile's Auto and on-demand apps with code and no confirmed restore (on-demand split by our
@@ -4145,17 +4311,19 @@ public class ProfileActivity extends Activity {
                 }
             });
         }, "nowhere-clear-pin").start() }, null));
+        // NWP-20270101-20: the checking line shows from the first frame; the answer replaces only that line.
+        StatusLine.busy(msg, PinCopy.CHECKING);
         new Thread(() -> {
             final String ps = sendDaemon("PIN-STATUS\n").trim();
             final boolean has = "SET".equals(ps);
             runOnUiThread(() -> {
                 // NWP-20261006-23: SET and NONE are the answers. No reply used to read as NONE: "Set PIN" with no
                 // Remove, telling a profile that has a PIN it has none.
-                if (!has && !"NONE".equals(ps) && msg.getText().length() == 0) {
+                if (!has && !"NONE".equals(ps) && PinCopy.statusOwnsLine(msg.getText())) {
                     StatusLine.error(msg, "Couldn't check whether a PIN is set. Go back and open this screen again in a moment.");
                 }
                 // NWP-20261014-36: the screen answers "is a PIN set". Never over a saving or error status.
-                if ((has || "NONE".equals(ps)) && msg.getText().length() == 0) {
+                if ((has || "NONE".equals(ps)) && PinCopy.statusOwnsLine(msg.getText())) {
                     msg.setText(has ? "A PIN is set for this profile." : "No PIN is set.");
                     msg.setTextColor(MUTED);
                 }
@@ -5970,38 +6138,98 @@ public class ProfileActivity extends Activity {
         st.setTextColor(ACCENT);
         st.setText("Backing up…");
         dataBarIndeterminate(); // #88: show activity immediately; flips to determinate once the seal reports a %
-        // NWP-20261225-19: bring the line and the bar into view once they are laid out, at the tap only. The Session
-        // card's Back up opens this screen at its top, and a tap on it can come with the line scrolled away. Progress
-        // and the verdict write the same views and never scroll the screen again.
+        // NWP-20261225-19: bring the line and the bar into view once they are laid out. The Session card's Back up opens
+        // this screen at its top, and a tap on it can come with the line scrolled away.
+        // NWP-20270102-22: the listener stays for the whole flow. On each layout it measures the line's y in the scrolled
+        // content (getTop() summed up to the ScrollView's child, never a scroll offset) and its height, and brings it
+        // into view again only when DataTab.revealAgain says one changed: the line's own text grew (the queued line is
+        // two lines) or a card above it grew (the Storage reads landing). A user's scroll moves neither, so it is never
+        // undone. The flow's end (endReveal) marks it ended; the next layout reveals a last time if needed and removes it.
         final View bar = dataBar;
-        st.getViewTreeObserver().addOnGlobalLayoutListener(new android.view.ViewTreeObserver.OnGlobalLayoutListener() {
+        // The observer that dispatches to the listener. From the Session card the line is not attached yet, so its first
+        // observer is merged into the window's at attach; each attached layout records the window's.
+        final android.view.ViewTreeObserver[] obs = { st.getViewTreeObserver() };
+        final int[] shown = { -1, -1 }; // the line's content y and height at the last reveal; -1 = never revealed
+        final boolean[] ended = { false };
+        final android.view.ViewTreeObserver.OnGlobalLayoutListener reveal =
+                new android.view.ViewTreeObserver.OnGlobalLayoutListener() {
             @Override
             public void onGlobalLayout() {
-                st.getViewTreeObserver().removeOnGlobalLayoutListener(this);
-                st.requestRectangleOnScreen(new android.graphics.Rect(0, 0, Math.max(st.getWidth(), bar.getWidth()),
-                        Math.max(st.getHeight(), bar.getBottom() - st.getTop())));
+                if (!st.isAttachedToWindow()) { // the screen was left: nothing to show, stop listening
+                    if (obs[0].isAlive()) obs[0].removeOnGlobalLayoutListener(this);
+                    return;
+                }
+                obs[0] = st.getViewTreeObserver();
+                int y = 0;
+                for (View v = st; v != null; v = v.getParent() instanceof View ? (View) v.getParent() : null) {
+                    y += v.getTop();
+                    if (v.getParent() instanceof android.widget.ScrollView) break; // v is the ScrollView's child
+                }
+                final int h = st.getHeight();
+                if (DataTab.revealAgain(shown[0], y, shown[1], h)) {
+                    shown[0] = y;
+                    shown[1] = h;
+                    st.requestRectangleOnScreen(new android.graphics.Rect(0, 0, Math.max(st.getWidth(), bar.getWidth()),
+                            Math.max(st.getHeight(), bar.getBottom() - st.getTop())));
+                }
+                if (ended[0]) obs[0].removeOnGlobalLayoutListener(this);
             }
-        });
+        };
+        obs[0].addOnGlobalLayoutListener(reveal);
+        // Every end of the flow (verdict, refusal, landed, timeout) runs this on the UI thread after its last setText.
+        final Runnable endReveal = () -> {
+            ended[0] = true;
+            if (st.isAttachedToWindow()) st.requestLayout(); // the last layout reveals the final text, then removes
+            else if (obs[0].isAlive()) obs[0].removeOnGlobalLayoutListener(reveal);
+        };
         st.requestLayout(); // a layout pass comes even when nothing above changed size
         new Thread(() -> {
             final String[] wait = new String[1];
             final DaemonReply br = sendDaemonReply("BACKUP\n", wait);
+            // NWP-20270102-22: the reply's second, read after BACKUP's reply came back. The daemon took its queue second
+            // before it wrote the reply, so a save announced at or after replySec is one its waiter counts as the tap's
+            // too (BackupNowReply.queuedStep). The tap's own second can be earlier than the daemon's, and would let an
+            // older save still running pass as the queued one. RF-006: a queued reply carries the waiter's own second,
+            // and waitQueued uses that one (BackupNowReply.queuedBound); replySec is the bound only without it.
+            final long replySec = System.currentTimeMillis() / 1000;
             final String r = br.failed() ? "" : br.text.trim();
             final boolean joined = BackupNowReply.joins(r); // NWP-20261201-09: a save is running; follow it, no retry text
-            if (r.startsWith("OK") || joined) {
+            // NWP-20270102-22: a queued save (BUSY session-lock-queued) is followed until it starts or lands.
+            final long[] qStart = { -1 }; // the followed queued save's SEAL-DELTA lastStart (Q_STARTED)
+            final String[] qFailed = { null }; // the failure line of a queued save that ended unlanded (Q_FAILED)
+            // RF-006, RF-009: the queued reply's second line (in wait[0]) is the waiter's own second and base.
+            final int q = BackupNowReply.queued(r)
+                    ? waitQueued(st, wait[0] == null ? r : r + "\n" + wait[0].trim(), replySec, qStart, qFailed) : -1;
+            // A queued tap whose save gave way to a newer save of another kind follows that save as a joined tap.
+            final boolean follows = joined || q == BackupNowReply.Q_JOINED;
+            if (q == BackupNowReply.Q_LANDED) { // it ran and landed between two reads: the headline tells the truth
+                runOnUiThread(() -> { st.setText(""); endReveal.run(); });
+                loadSealDelta();
+                return;
+            }
+            if (q == BackupNowReply.Q_WAIT) {
+                runOnUiThread(() -> { st.setTextColor(MUTED); st.setText(BACKUP_SLOW); endReveal.run(); });
+                return;
+            }
+            if (r.startsWith("OK") || follows || q == BackupNowReply.Q_STARTED || q == BackupNowReply.Q_FAILED) {
                 // NWP-20261206-20: during a re-key batch the OK carries "WAIT rekey-batch"; say why the save waits
                 // (DRAFT words in BackupWait). The first SEALING frame with a total below replaces them.
-                final String waitText = joined ? null : BackupWait.text(wait[0]);
+                final String waitText = follows || q != -1 ? null : BackupWait.text(wait[0]);
                 if (waitText != null) runOnUiThread(() -> st.setText(waitText));
+                if (q == BackupNowReply.Q_STARTED || q == BackupNowReply.Q_JOINED) { // the save from the tap on runs: show it
+                    dataBarIndeterminate();
+                    runOnUiThread(() -> { st.setTextColor(ACCENT); st.setText("Backing up…"); });
+                }
                 // NWP-20260901-28: the poll's exits are now HONEST. The old loop treated null (a failed status
                 // read) identically to DONE and then unconditionally painted "Backed up just now." -- a false
                 // save claim on the one screen whose job is to answer "is it saved?" (design "what it must NOT
                 // do" #3). null now keeps polling with a miss counter and a deadline; ONLY a seen DONE prints
                 // success, and a DONE PARTIAL: names what was left behind instead of claiming a clean save.
-                String done = null;
+                String done = qFailed[0]; // RF-004: a queued save that ended unlanded has its verdict already; no poll
                 int misses = 0, lastScopeIdx = -1;
+                boolean sawSealing = false;
                 long deadline = System.currentTimeMillis() + 15 * 60 * 1000L; // > the worker's own ceilings
-                while (System.currentTimeMillis() < deadline) {
+                while (done == null && System.currentTimeMillis() < deadline) {
                     String s = sealStatus();
                     if (s == null) {
                         if (++misses == 5) runOnUiThread(() -> { st.setTextColor(MUTED);
@@ -6013,6 +6241,10 @@ public class ProfileActivity extends Activity {
                     if (s.startsWith("DONE")) { done = s; break; }
                     if (s.startsWith("FAILED")) { done = s; break; }
                     if (s.startsWith("SEALING")) {
+                        if (!sawSealing) { // NWP-20270102-22: SEAL-DELTA's run is set now, so the headline shows the save
+                            sawSealing = true;
+                            loadSealDelta();
+                        }
                         long[] dt = sealBytes(s);
                         if (dt != null && dt[1] > 0) { // only frames with a real total (no number-less flicker, DIA-20260701-03)
                             final int pct = sealPct(s);
@@ -6042,10 +6274,20 @@ public class ProfileActivity extends Activity {
                 dataBarHide(); // #88
                 // A joined reply reads no verdict: SEAL-STATUS's DONE/FAILED comes only from manual and sign-out seals, so
                 // after a periodic seal it is stale and a failed save could print "Backed up just now". The headline tells the truth.
-                if (joined) {
-                    runOnUiThread(() -> st.setText(""));
+                if (follows) {
+                    runOnUiThread(() -> { st.setText(""); endReveal.run(); });
                     loadSealDelta();
                     return;
+                }
+                // NWP-20270102-22 (RF-003): a manual save that fails (ERR-NOCREDIT, ERR-REFUSED, ...) never sets
+                // SEAL-STATUS's FAILED, so a followed queued save ends on DONE either way. The landed stamp says whether
+                // it landed, and SEAL-DELTA's verdict names the cause when it did not; both are read after DONE.
+                if (q == BackupNowReply.Q_STARTED && done != null) {
+                    final long landedNow = SaveLinesRefresh.parseLanded(sendDaemon("GET-SEAL-LANDED\n"));
+                    final org.json.JSONObject o = readSealDelta("doBackup");
+                    done = BackupNowReply.startedVerdict(done, landedNow, qStart[0],
+                            o == null ? "" : o.optString("verdict", ""),
+                            o != null && o.has("lastStart") ? o.optLong("lastStart", -1) : -1);
                 }
                 final String verdict = done;
                 // NWP-20261113-11 (case 2): a manual seal never sets sealFail, so a refused data scope reads DONE
@@ -6074,7 +6316,7 @@ public class ProfileActivity extends Activity {
                 runOnUiThread(() -> {
                     if (verdict == null) {
                         st.setTextColor(MUTED);
-                        st.setText("The save is taking unusually long. It may still finish — check back before signing out.");
+                        st.setText(BACKUP_SLOW);
                     } else if (verdict.startsWith("DONE PARTIAL:")) {
                         st.setTextColor(ACCENT);
                         // NWP-20261008-07: name the parts in the user's terms; this printed the raw token
@@ -6116,6 +6358,7 @@ public class ProfileActivity extends Activity {
                         st.setTextColor(ACCENT);
                         st.setText("Backed up just now.");
                     }
+                    endReveal.run();
                 });
                 loadSealDelta(); // refresh the headline ("Last saved just now") + the unsaved-apps row
             } else {
@@ -6126,9 +6369,93 @@ public class ProfileActivity extends Activity {
                         : br.failed() ? "Couldn't reach the save service (" + br.reason() + ") — try again in a moment."
                         : "Couldn't back up — check your connection and try again.";
                 dataBarHide(); // #88
-                runOnUiThread(() -> { st.setTextColor(MUTED); st.setText(msg); });
+                runOnUiThread(() -> { st.setTextColor(MUTED); st.setText(msg); endReveal.run(); });
             }
         }).start();
+    }
+
+    /** NWP-20270102-22: what doBackup's two no-verdict ends say (its poll's deadline, and a queued save that never
+     *  started). */
+    private static final String BACKUP_SLOW =
+            "The save is taking unusually long. It may still finish — check back before signing out.";
+
+    /**
+     * NWP-20270102-22: follow a queued Back up now (BUSY session-lock-queued) on doBackup's thread. Shows
+     * ReplyCopy.backupBusy's words, reads GET-SEAL-LANDED once as the stamp at the reply, then every second reads
+     * SEAL-STATUS (and GET-SEAL-LANDED and SEAL-DELTA every 5th second) until BackupNowReply.queuedStep says a save the
+     * daemon waiter counts started or landed, up to the OK arm's 15 minutes. A SEALING frame alone does not say which
+     * save runs, so on one it reads SEAL-DELTA's run and lastStart. The stamp at the reply stays as read; only while it
+     * is unreadable (-1) does a later readable read become it, so a landing needs a rise over a stamp read earlier.
+     * RF-010: that first readable read gets the reply's own check first (landedBeforeReply), so a save the waiter
+     * counts that landed while the stamp was unread ends the wait as Q_LANDED, as the daemon waiter drops for it.
+     * RF-004: a save the waiter counts can start and fail between two reads, and a failed save leaves no frame and no
+     * landing; when a read finds it ended unlanded (BackupNowReply.endedUnlanded), the next second reads all three again
+     * and, when they say the same for the same save, returns Q_FAILED with failedVerdict's line in failed[0]. RF-006,
+     * RF-008, RF-009: the waiter's own second and base come from the reply (queuedBound, queuedBase), and
+     * BackupNowReply.newSave is the waiter's own rule, so this follows exactly the save the waiter drops for. Returns the
+     * step (Q_STARTED with the save's lastStart in runStartOut[0]); Q_WAIT at the deadline or when interrupted.
+     */
+    private int waitQueued(final TextView st, final String r, final long replySec, final long[] runStartOut,
+            final String[] failed) {
+        final String msg = ReplyCopy.backupBusy(r);
+        dataBarHide(); // #88: nothing runs yet
+        runOnUiThread(() -> { st.setTextColor(MUTED); st.setText(msg); });
+        // RF-006, RF-009: the daemon waiter's own second and base, which the reply carries; replySec only without them.
+        final long after = BackupNowReply.queuedBound(r, replySec);
+        final long base = BackupNowReply.queuedBase(r);
+        long landedAtReply = SaveLinesRefresh.parseLanded(sendDaemon("GET-SEAL-LANDED\n"));
+        // A tap that found the waiter armed can come after a save it counts landed, before the waiter drops for it.
+        if (BackupNowReply.landedBeforeReply(landedAtReply, BackupNowReply.queuedAfter(r))) return BackupNowReply.Q_LANDED;
+        long landed = landedAtReply;
+        long ended = -1; // RF-004: lastStart of a save one read found ended unlanded; the next read confirms it
+        final long deadline = System.currentTimeMillis() + 15 * 60 * 1000L; // the OK arm's deadline
+        for (int tick = 1; System.currentTimeMillis() < deadline; tick++) {
+            try { Thread.sleep(1000); } catch (InterruptedException ie) { return BackupNowReply.Q_WAIT; }
+            final boolean probe = tick % 5 == 0 || ended != -1;
+            if (probe) {
+                landed = SaveLinesRefresh.parseLanded(sendDaemon("GET-SEAL-LANDED\n"));
+                if (landedAtReply == -1) { // RF-010: the stamp at the reply was unread; this is the first one read
+                    // A save the waiter counts can land before it: the reply's own check, else this is the base.
+                    if (BackupNowReply.landedBeforeReply(landed, BackupNowReply.queuedAfter(r))) {
+                        return BackupNowReply.Q_LANDED;
+                    }
+                    landedAtReply = landed; // a stamp below the waiter's second is the base, never a rise
+                }
+            }
+            final String s = sealStatus();
+            String run = "", verdict = "";
+            long lastStart = -1;
+            if (probe || (s != null && s.startsWith("SEALING "))) { // which save runs, or which one ended: SEAL-DELTA
+                final org.json.JSONObject o = readSealDelta("waitQueued");
+                if (o != null) {
+                    run = o.optString("run", "");
+                    lastStart = o.has("lastStart") ? o.optLong("lastStart", -1) : -1;
+                    verdict = o.optString("verdict", "");
+                }
+            }
+            final int step = BackupNowReply.queuedStep(s, run, lastStart, landed, landedAtReply, after, base);
+            if (step == BackupNowReply.Q_STARTED) runStartOut[0] = lastStart;
+            if (step != BackupNowReply.Q_WAIT) return step;
+            if (BackupNowReply.endedUnlanded(run, lastStart, landed, after, base)) {
+                if (ended == lastStart) {
+                    failed[0] = BackupNowReply.failedVerdict(verdict);
+                    return BackupNowReply.Q_FAILED;
+                }
+                ended = lastStart;
+            } else {
+                ended = -1;
+            }
+        }
+        return BackupNowReply.Q_WAIT;
+    }
+
+    /** NWP-20270102-22: SEAL-DELTA's JSON body, or null when it cannot be read. who names the caller in the log. */
+    private org.json.JSONObject readSealDelta(String who) {
+        try {
+            String[] lr = daemonLenReply("SEAL-DELTA\n", 8000);
+            if (lr != null && lr[1] != null && !lr[1].isEmpty()) return new org.json.JSONObject(lr[1]);
+        } catch (Throwable t) { Log.w("NowhereChooser", who + " SEAL-DELTA", t); }
+        return null;
     }
 
     /** "Export a copy": contacts (vCard) + calendar (iCal) + messages/calls (XML) -> one zip, sealed under the
@@ -6808,7 +7135,8 @@ public class ProfileActivity extends Activity {
      * a Release for each. Since NWP-20261120-15 it also lists, read-only, what the claim record says another
      * device holds. Since NWP-20261128-23 each holder is named per the 2026-09-12 rule (the record's name column,
      * h54 #1), else "your other device" (HeldElsewhereCopy.WHERE). It cannot take a hold back from that device —
-     * a remote release is a request the holder honours, and it is its own slice (docs/backlog.md).
+     * a remote release is a request the holder honours. Since NWP-20270103-10 each app another device holds has an
+     * Ask, which writes that request ({@link ReleaseAsk}), and then the ask's progress, or its lapse after an hour.
      *
      * ⚠ EVERY SENTENCE HERE IS LOAD-BEARING AND FOUR OF THEM WERE WRONG IN THE FIRST DRAFT, caught by review
      * before this shipped. The rules they now obey: (a) do not claim the other device HAS been told -- the
@@ -6834,6 +7162,8 @@ public class ProfileActivity extends Activity {
         // The holder's name per package (h54 #1); empty until read, so a timed-out snapshot names nobody.
         final java.util.concurrent.atomic.AtomicReference<java.util.Map<String, String>> namesBox =
                 new java.util.concurrent.atomic.AtomicReference<>(java.util.Collections.<String, String>emptyMap());
+        // NWP-20270103-10: the release asks' text (ReleaseAsk.FILE); null until read, or when it cannot be read.
+        final java.util.concurrent.atomic.AtomicReference<String> asksBox = new java.util.concurrent.atomic.AtomicReference<>();
         Thread snap = new Thread(() -> {
             // FIRST, before heldNow: the claim read takes no lock, but heldNow can wait on AppHeld's lock past the
             // 2000 ms join below. A claim read queued behind it would then leave the box null, and the screen would
@@ -6845,6 +7175,12 @@ public class ProfileActivity extends Activity {
             } catch (Throwable t) {
                 // A throw is an unreadable record, never an empty one: the box stays null. A throw in the names
                 // read comes after elsewhereBox is set, so it leaves the names empty and the list readable.
+            }
+            // NWP-20270103-10: the asks, before heldNow for the same reason: this read takes no AppHeld lock.
+            try {
+                asksBox.set(CredentialService.readReleaseAsks(new java.io.File(getFilesDir(), ReleaseAsk.FILE)));
+            } catch (Throwable t) {
+                // unreadable: every app shows its Ask, and a tap reports that it could not be saved
             }
             held.addAll(AppHeld.heldNow(this));
             ranBox[0] = AppHeld.hasRun(this);
@@ -6912,9 +7248,12 @@ public class ProfileActivity extends Activity {
             }
         }
 
-        // NWP-20261120-15: what another device holds, READ-ONLY -- no Release, no card. Releasing it is that
-        // device's to do (NWP-20260912-05). An empty record draws nothing, so a one-device profile sees no change.
+        // NWP-20261120-15: what another device holds -- no Release. Releasing it is that device's to do
+        // (NWP-20260912-05). An empty record draws nothing, so a one-device profile sees no change.
         // NWP-20261128-23: one heading per holder, grouped by the rule the tap dialog uses (AppClaim.holdGroups).
+        // NWP-20270103-10: under each holder's list, per app, an Ask row ("Ask <where> to let go of <label>"), or the
+        // progress of its live ask, or the lapse of an ask an hour old with the Ask row again (ReleaseAsk). The ask is
+        // a REQUEST the holder honours when the app is idle there and saved; this screen never takes a hold.
         final String[] elsewhere = elsewhereBox[0];
         if (elsewhere == null) {
             TextView unread = new TextView(this);
@@ -6944,9 +7283,72 @@ public class ProfileActivity extends Activity {
                 list.setPadding(dp(8), dp(4), dp(8), dp(4));
                 list.setText(HeldElsewhereCopy.body(labels, g.getKey()));
                 ll.addView(list, new LinearLayout.LayoutParams(MATCH, WRAP));
+                final String where = g.getKey();
+                String asks = asksBox.get();
+                long now = System.currentTimeMillis() / 1000L;
+                java.util.List<String> askLabels = new java.util.ArrayList<>();
+                java.util.List<Runnable> askActions = new java.util.ArrayList<>();
+                for (int i = 0; i < g.getValue().size(); i++) {
+                    final String pkg = g.getValue().get(i);
+                    final String label = labels.get(i);
+                    long at = ReleaseAsk.askedAt(asks, pkg, now);
+                    String state = null;
+                    if (at >= 0) {
+                        state = ReleaseAsk.progress(where, ReleaseAsk.minutesAgo(at, now));
+                    } else if (ReleaseAsk.lapsed(asks, pkg, now)) {
+                        state = ReleaseAsk.lapsedLine(where, label);
+                    }
+                    if (state != null) {
+                        TextView line = new TextView(this);
+                        line.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+                        line.setTextColor(MUTED);
+                        line.setLineSpacing(dp(4), 1f);
+                        line.setPadding(dp(8), dp(8), dp(8), dp(4));
+                        line.setText(label + "\n" + state);
+                        ll.addView(line, new LinearLayout.LayoutParams(MATCH, WRAP));
+                    }
+                    if (at < 0) {
+                        askLabels.add(ReleaseAsk.row(where, label));
+                        askActions.add(() -> askRelease(pkg));
+                    }
+                }
+                if (!askLabels.isEmpty()) {
+                    sectionCard(ll, null, askLabels.toArray(new String[0]), askActions.toArray(new Runnable[0]), false);
+                }
             }
         }
         finishMenuScreen(ll, this::showPreferences);
+    }
+
+    /**
+     * NWP-20270103-10: ask the device that holds {@code pkg} to let go of it. OFF THE UI THREAD: the file is read and
+     * replaced (tmp + rename, {@code StoreInstaller.writeAtomic}) in this session's files dir, under the
+     * {@code ReleaseAsk.class} monitor that CredentialService's completion takes too, so neither writer loses the
+     * other's change. {@link ReleaseAsk#withAsk} keeps a live ask as it is. The next save publishes the ask; this
+     * starts no save. Then the screen is drawn again, with the ask's progress. A list that cannot be read or written
+     * is never shown as an ask: the screen is drawn again with the Ask row, and a sheet says it failed.
+     */
+    private void askRelease(final String pkg) {
+        new Thread(() -> {
+            boolean ok = false;
+            try {
+                synchronized (ReleaseAsk.class) {
+                    java.io.File f = new java.io.File(getFilesDir(), ReleaseAsk.FILE);
+                    String text = CredentialService.readReleaseAsks(f);
+                    if (text != null) {
+                        StoreInstaller.writeAtomic(f, ReleaseAsk.withAsk(text, pkg, System.currentTimeMillis() / 1000L));
+                        ok = true;
+                    }
+                }
+            } catch (Throwable t) {
+                Log.w("NowhereChooser", "release ask: the list could not be written (NWP-20270103-10)");
+            }
+            final boolean saved = ok;
+            runOnUiThread(() -> {
+                showHeldApps();
+                if (!saved) noticeSheet(PopupSheet.Tone.WARNING, "Couldn't save the ask. Nothing changed — try again.");
+            });
+        }, "nowhere-relask").start();
     }
 
     /**
@@ -7625,6 +8027,9 @@ public class ProfileActivity extends Activity {
                 // counter at all rather than a fake "1 of 1".
                 boolean adoptedRound = false;
                 boolean ownRoundSeen = false;
+                // NWP-20270101-04 (docs/product-decisions.md 2026-12-12): the time left, during the last leg only, from
+                // the bytes left over the upload rate measured during this sign-out. Held in RAM, never stored.
+                final SignOutEstimate est = new SignOutEstimate();
                 while (true) {
                     String st = sealStatus();
                     if (st == null || st.startsWith("DONE")) {
@@ -7697,6 +8102,9 @@ public class ProfileActivity extends Activity {
                             final String roundOf = ownRoundSeen ? "Save 2 of 2\n"
                                     : (adoptedRound ? "Save 1 of 2\n" : "");
                             if (segIdx >= 0) lastSeg = segIdx;
+                            // NWP-20270101-04: one estimate per round, made on the apps leg; no log line carries it.
+                            est.frame(sv, segIdx, newRound, dt[0], dt[1], android.os.SystemClock.elapsedRealtime());
+                            final String estLine = est.line(android.os.SystemClock.elapsedRealtime());
                             runOnUiThread(() -> {
                                 if (segIdx >= 0) {
                                     bar.setVisibility(View.VISIBLE);
@@ -7704,7 +8112,9 @@ public class ProfileActivity extends Activity {
                                     bar.set(segIdx, segF);
                                 }
                                 tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 26);
-                                String warn = "\n\nKeep this screen open until it's done.\nLeaving now can lose your latest changes.";
+                                // NWP-20270101-04: the estimate leads the muted span, under the saving line.
+                                String warn = (estLine.isEmpty() ? "" : "\n" + estLine)
+                                        + "\n\nKeep this screen open until it's done.\nLeaving now can lose your latest changes.";
                                 // DIA-20260818-07: the counter leads, so a restart reads as "2 of 2".
                                 final String full = roundOf + head;
                                 android.text.SpannableString ss = new android.text.SpannableString(full + warn);
@@ -7881,8 +8291,12 @@ public class ProfileActivity extends Activity {
                 return;
             }
             // The stop that completes the lock kills this process, which ends the loop; isFinishing is the backstop.
+            // NWP-20270101-17: once a wait line has been shown, the line after the wait keeps saying the phone locks
+            // itself, without a time (coldLockWhyAfter).
+            boolean shown = false;
             while (!isFinishing() && !isDestroyed()) {
-                final String s = coldLockWhy(sendDaemon("COLD-LOCK-STATUS\n").trim());
+                final String s = coldLockWhyAfter(sendDaemon("COLD-LOCK-STATUS\n").trim(), shown);
+                if (!s.isEmpty()) shown = true;
                 runOnUiThread(() -> {
                     why.setText(s);
                     why.setVisibility(s.isEmpty() ? View.GONE : View.VISIBLE);
@@ -7917,6 +8331,20 @@ public class ProfileActivity extends Activity {
         long min = secs / 60;
         String waited = min < 1 ? "under a minute" : (min == 1 ? "1 minute" : min + " minutes");
         return what + " The phone locks itself as soon as it's done, so you can put it down.\nWaiting " + waited + ".";
+    }
+
+    /** NWP-20270101-17 (docs/backlog.md row "The cold-lock wait copy promises "under a minute" or "within 1
+     *  minute" for a lock that took about five minutes"): the line under "Locking…" once the screen may already have
+     *  stated a wait. A WAITING reply gives coldLockWhy's line unchanged. When the wait ends, the daemon replies
+     *  LOCKING while the teardown still runs; coldLockWhy hides the line then, so a stated "Locking within 1 minute."
+     *  simply ran on past its time. If a line was shown ({@code shown}), LOCKING now keeps coldLockWhy's middle
+     *  sentence and states no time: the work after the wait is not in the daemon's bound, so no time can be promised
+     *  for it. A lock that never waited (LOCKING with nothing shown) keeps no line, as before. No new words. */
+    static String coldLockWhyAfter(String reply, boolean shown) {
+        String w = coldLockWhy(reply);
+        if (!w.isEmpty()) return w;
+        if (shown && "LOCKING".equals(reply.trim())) return "The phone locks itself as soon as it's done, so you can put it down.";
+        return "";
     }
 
     /** #151 (a phone that can't wake you): relay THIS session's next alarm time to the user-0 gate before the
@@ -9364,8 +9792,15 @@ public class ProfileActivity extends Activity {
      *  navigation bar, so no gesture handle invites the swipe away that the cover's own text warns against. A swipe
      *  shows the bar for a moment only (transient); onWindowFocusChanged hides it again. This is a request of this
      *  window only: it does not block a gesture, and it is no Lock Task and no pinning (see NO PINNING in
-     *  doLogoffImpl). Back, onUserLeaveHint and the Recents exclusion stay as they are. API 30+; never throws. */
+     *  doLogoffImpl). Back, onUserLeaveHint and the Recents exclusion stay as they are. API 30+; never throws.
+     *  NWP-20270101-19: the transient reveal still drew the gesture handle for about 2 s (lynx, 2026-12-16), so the
+     *  cover also asks SystemUI to disable Home and Recents (holdCoverBars, before the API guard: disable predates
+     *  API 30). With both disabled SystemUI draws no home handle and the home and overview gestures stop. This is
+     *  a StatusBarManager disable record, still no Lock Task and no pinning. restoreNavAfterCover and onDestroy
+     *  release it on the same token. After the reap's switch to the gate another user is current, so SystemUI does
+     *  not apply the departing user's record, and the record goes with this process at that user's stop. */
     private void hideNavForCover() {
+        holdCoverBars();
         if (android.os.Build.VERSION.SDK_INT < 30) return;
         try {
             android.view.WindowInsetsController c = getWindow().getInsetsController();
@@ -9378,8 +9813,10 @@ public class ProfileActivity extends Activity {
     }
 
     /** NWP-20261220-25: the cover gave way and this window shows the menu again: show the navigation bar and put
-     *  back the default behaviour. An exit that ends the window needs no call: the next window draws its own bars. */
+     *  back the default behaviour. An exit that ends the window needs no call: the next window draws its own bars.
+     *  NWP-20270101-19: give Home and Recents back first (releaseCoverBars), on any API level. */
     private void restoreNavAfterCover() {
+        releaseCoverBars();
         if (android.os.Build.VERSION.SDK_INT < 30) return;
         try {
             android.view.WindowInsetsController c = getWindow().getInsetsController();
@@ -9391,11 +9828,41 @@ public class ProfileActivity extends Activity {
         }
     }
 
+    /** NWP-20270101-19: the one StatusBarManager of the cover's Home and Recents disable. Its disable token is this
+     *  instance's, so the release must go through the same instance; null until the first cover. */
+    private android.app.StatusBarManager coverBars;
+
+    /** NWP-20270101-19: while a sign-out cover stands, disable Home and Recents (and only them: Back is already
+     *  swallowed, and the shade is not this row). SystemUI then draws no gesture handle, not even on a transient
+     *  reveal. The focus re-run sends the same mask on the same token. Never throws. */
+    private void holdCoverBars() {
+        try {
+            if (coverBars == null) coverBars = (android.app.StatusBarManager) getSystemService("statusbar");
+            if (coverBars == null) return;
+            coverBars.disable(android.app.StatusBarManager.DISABLE_HOME
+                    | android.app.StatusBarManager.DISABLE_RECENT);
+        } catch (Throwable t) {
+            android.util.Log.w("NowhereChooser", "coverbars hold");
+        }
+    }
+
+    /** NWP-20270101-19: the cover gave way (or the activity ends): clear the cover's disable on its own token.
+     *  A no-op before the first cover. Never throws. */
+    private void releaseCoverBars() {
+        try {
+            if (coverBars != null) coverBars.disable(android.app.StatusBarManager.DISABLE_NONE);
+        } catch (Throwable t) {
+            android.util.Log.w("NowhereChooser", "coverbars release");
+        }
+    }
+
     @Override
     protected void onDestroy() {
         super.onDestroy();
         // NWP-20261208-02: this screen is no longer live for the L4 backstop's check.
         LIVE.remove(this);
+        // NWP-20270101-19: release a cover's Home and Recents disable when this activity ends.
+        releaseCoverBars();
         // NWP-20261128-10: drop the Back callback with the activity.
         if (android.os.Build.VERSION.SDK_INT >= 33 && backRegistered) {
             try {
@@ -11681,12 +12148,14 @@ public class ProfileActivity extends Activity {
         // the wallet is EMPTY BY DESIGN, so keying a warning on credit == 0 would fire at every paying
         // customer on every screen. Out-of-time is already stated above, where it is true.
         // ⚠ SUPPRESSED when the gateway does not corroborate the plan: it is the one sentence on this
-        // screen that is actively FALSE in that state. The plan does not live only on this phone -- the
-        // entitlement that backs it lives on the server, under a key this profile no longer presents, which
+        // screen that is actively FALSE in that state. The plan is not carried only in the profile's wallet --
+        // the entitlement that backs it lives on the server, under a key this profile no longer presents, which
         // is precisely why the screen is having to say anything at all. Held back on the first paint too
         // (entitled -1, NWP-20261117-22): before the gateway answers it is a settled answer nobody has given.
+        // The sentence says the plan roams with the profile (NWP-20270102-24, backlog row "The Data tab says ...
+        // but the plan roams with the profile").
         if (!(through >= nowEp && entitled <= 0)) {
-            sb.append("\n\nYour plan lives on this phone, in your roaming wallet — not in an account.");
+            sb.append("\n\nYour plan roams with your profile, in your wallet — not in an account.");
         }
         return sb;
     }
@@ -12952,7 +13421,8 @@ public class ProfileActivity extends Activity {
     }
 
     /** sendDaemonReply, plus an optional second line in {@code second[0]} (NWP-20261206-20; the sealStatus(String[])
-     *  precedent). It is read only when the caller asks and line 1 is exactly "OK", inside its own catch: a slow or
+     *  precedent). It is read only when the caller asks and line 1 is exactly "OK", or BUSY session-lock-queued, whose
+     *  second line is the daemon waiter's own second and base (NWP-20270102-22, RF-006, RF-009), inside its own catch: a slow or
      *  failed second read never turns an answered OK into timedOut/unreachable. A daemon that sends one line closes
      *  the socket, so the read returns null at once. */
     private DaemonReply sendDaemonReply(String msg, String[] second) {
@@ -12967,7 +13437,7 @@ public class ProfileActivity extends Activity {
             os.flush();
             BufferedReader br = new BufferedReader(new InputStreamReader(s.getInputStream(), "UTF-8"));
             String line = br.readLine();
-            if (second != null && line != null && line.trim().equals("OK")) {
+            if (second != null && line != null && (line.trim().equals("OK") || BackupNowReply.queued(line))) {
                 try { second[0] = br.readLine(); } catch (java.io.IOException ignore) {}
             }
             return new DaemonReply(line, false, false);
@@ -13922,8 +14392,18 @@ public class ProfileActivity extends Activity {
                                 // revokes explicit (`deny:`), an ABSENT line unambiguously means "never captured"
                                 // and grant_perms_for can safely re-establish the platform default, while a user's
                                 // deliberate Network-off toggle still roams as the denial it is.
+                                // NWP-20270102-03 (docs/product-decisions.md 2026-11-09 item 8, option C): only that
+                                // toggle. Not granted is not enough -- an install that never granted INTERNET reads the
+                                // same -- so the line is written only with USER_SET or USER_FIXED (internetWord, read
+                                // directly), as `deny:<word>:`, or carried when one is already on record (internetLine).
+                                // roamd honours only those flagged forms; a bare pre-fix `deny:` heals at the sign-in.
                                 if ("android.permission.INTERNET".equals(perm)) {
-                                    sb.append(pkg).append(" deny:").append(perm).append('\n');
+                                    String inetLine = PermDeclines.internetLine(pkg, PermDeclines.internetWord(pm, pkg,
+                                            android.os.Process.myUserHandle(), flagFails), oldByPkg.get(pkg));
+                                    if (inetLine != null) {
+                                        sb.append(inetLine).append('\n');
+                                        declined++;
+                                    }
                                     continue;
                                 }
                                 // NWP-20261012-05: a DECLINED dangerous permission. Not granted is not enough -- a fresh

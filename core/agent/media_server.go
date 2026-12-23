@@ -8,6 +8,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -151,6 +152,13 @@ const mediaUndersFile = "media-unders"
 // fetch progress (#90) and the login daemon reads it for GET-MEDIA-STATUS. Both processes resolve it against
 // the same $NOWHERE_STATE, so the string must agree.
 const mediaProgressFile = "media.progress"
+
+// mediaHeldAppsFile (NWP-20270101-11) is a leaf under NOWHERE_STATE, beside media.progress: the package names of the
+// parked apps whose held files are all the lander has left, sorted, one per line, each passing validPkgName. writeProg
+// writes it, by temp file and rename (0600), exactly while it writes the RESTORE-HELD line, and removes it otherwise;
+// runMediad removes it where it removes media.progress. The login daemon relays it to the gate only
+// (GET-MEDIA-HELD-APPS), for the media notice. RESTORE-HELD stays a count, and no log line takes a name from here.
+const mediaHeldAppsFile = "media.heldapps"
 
 // mediaAppProgFile (#129 P5) is the per-app materialize progress (leaf under NOWHERE_STATE): Sigma chunk bytes
 // done/total for each app being Tier-2 prefetched, one line "app done total FETCHING|DONE". The login daemon
@@ -467,9 +475,11 @@ type mediaServer struct {
 	restoring   struct {             // NWP-20261201-14: the #media lander's numbers, published RESTORING (guarded by progMu)
 		done, total int64
 		left        int
-		waiting     bool // NWP-20261207-11: the lander is parked on transient fetch errors, published RESTORE-WAITING
-		heldApps    int  // NWP-20261218-03: every pending rel is a held one, of this many parked apps, published RESTORE-HELD
+		waiting     bool     // NWP-20261207-11: the lander is parked on transient fetch errors, published RESTORE-WAITING
+		heldApps    int      // NWP-20261218-03: every pending rel is a held one, of this many parked apps, published RESTORE-HELD
+		heldPkgs    []string // NWP-20270101-11: those apps' names, published only to media.heldapps
 	}
+	heldAppsBody string // NWP-20270101-11: media.heldapps as last written ("" = not there), guarded by progMu
 }
 
 // errDamagedChunk marks a fetch failure as PERMANENT store corruption (verified-hash mismatch after retries,
@@ -530,17 +540,73 @@ func (s *mediaServer) markDamaged(key, rel string, i int) {
 // setRestoring publishes the lander's progress (NWP-20261201-14): numbers only, and left 0 ends the line.
 // NWP-20261218-03: heldApps > 0 says every rel left is a held one (its app parked until its hand-back), and how many
 // distinct apps they belong to: the RESTORE-HELD line, written only with the RESTORING line. Left 0 clears it.
-func (s *mediaServer) setRestoring(done, total int64, left, heldApps int) {
+// NWP-20270101-11: heldPkgs names those apps for media.heldapps only (writeHeldAppsLocked); nil when there are none.
+func (s *mediaServer) setRestoring(done, total int64, left, heldApps int, heldPkgs []string) {
 	s.progMu.Lock()
 	defer s.progMu.Unlock()
 	if s.progPath == "" {
 		return
 	}
-	if left <= 0 || heldApps < 0 {
-		heldApps = 0
+	if left <= 0 || heldApps <= 0 {
+		heldApps, heldPkgs = 0, nil
 	}
 	s.restoring.done, s.restoring.total, s.restoring.left, s.restoring.heldApps = done, total, left, heldApps
+	s.restoring.heldPkgs = slices.Clone(heldPkgs)
 	s.writeProg()
+}
+
+// dropHeldApps forgets the held names and removes media.heldapps (NWP-20270101-11): bgLander.Stop, which publishes
+// nothing else. A later writeProg then has no names to write.
+func (s *mediaServer) dropHeldApps() {
+	if s == nil {
+		return
+	}
+	s.progMu.Lock()
+	defer s.progMu.Unlock()
+	s.restoring.heldPkgs = nil
+	s.writeHeldAppsLocked(false)
+}
+
+// writeHeldAppsLocked publishes media.heldapps when show is true, else removes it (NWP-20270101-11). The body is the
+// held names that pass validPkgName, sorted, one per line; with none it removes the file. A failed write leaves no
+// file and no record of it, so the next publish tries again. Caller holds progMu. progPath "" publishes nothing.
+func (s *mediaServer) writeHeldAppsLocked(show bool) {
+	if s.progPath == "" {
+		return
+	}
+	path := filepath.Join(filepath.Dir(s.progPath), mediaHeldAppsFile)
+	body := ""
+	if show {
+		var names []string
+		for _, p := range s.restoring.heldPkgs {
+			if validPkgName(p) {
+				names = append(names, p)
+			}
+		}
+		slices.Sort(names)
+		names = slices.Compact(names)
+		if len(names) > 0 {
+			body = strings.Join(names, "\n") + "\n"
+		}
+	}
+	if body == "" {
+		os.Remove(path)
+		os.Remove(path + ".tmp")
+		s.heldAppsBody = ""
+		return
+	}
+	if body == s.heldAppsBody {
+		return
+	}
+	tmp := path + ".tmp"
+	os.Remove(tmp) // WriteFile keeps the mode of a file that is there: start from none, so it is 0600
+	if os.WriteFile(tmp, []byte(body), 0o600) == nil && os.Rename(tmp, path) == nil {
+		s.heldAppsBody = body
+		return
+	}
+	os.Remove(tmp)
+	os.Remove(path) // a stale list must not outlive the publish that replaced it
+	s.heldAppsBody = ""
 }
 
 // setRestoreWaiting publishes whether the lander is parked on transient fetch errors (NWP-20261207-11): the
@@ -761,6 +827,8 @@ func (s *mediaServer) publishAppProg() {
 // writeProg atomically publishes the dominant active fetch (+ any damaged verdict, #110), or removes the file
 // when there is nothing to say. Caller holds progMu.
 func (s *mediaServer) writeProg() {
+	// NWP-20270101-11: media.heldapps exists exactly while the RESTORE-HELD line below is written.
+	s.writeHeldAppsLocked(s.restoring.left > 0 && s.restoring.heldApps > 0)
 	if len(s.active) == 0 && len(s.dmg) == 0 && len(s.incomplete) == 0 && s.restoring.left == 0 {
 		os.Remove(s.progPath)
 		return

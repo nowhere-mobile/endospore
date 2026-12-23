@@ -210,6 +210,39 @@ func TestOtaRefreshPublishedMarkerIsAvail(t *testing.T) {
 	if got := driveLogin(t, t.TempDir(), "OTA-STATUS\n"); !strings.HasPrefix(got, "AVAIL 999.0.0") {
 		t.Errorf("OTA-STATUS = %q, want AVAIL 999.0.0", got)
 	}
+	// NWP-20270101-08: while a "Sign out & install" request is held, the reply keeps line 1 exactly AVAIL <ver> (an
+	// older chooser reads only that) and adds a PREPARING line; without a request there is no such line.
+	otaAfterLogoffMu.Lock()
+	saved := otaAfterLogoffCur
+	otaAfterLogoffCur = otaAfterLogoffReq{}
+	otaAfterLogoffMu.Unlock()
+	t.Cleanup(func() {
+		otaAfterLogoffMu.Lock()
+		otaAfterLogoffCur = saved
+		otaAfterLogoffMu.Unlock()
+	})
+	hasPreparing := func(reply string) bool {
+		t.Helper()
+		lines := strings.Split(reply, "\n")
+		if lines[0] != "AVAIL 999.0.0" {
+			t.Errorf("OTA-STATUS line 1 = %q, want exactly AVAIL 999.0.0 (reply %q)", lines[0], reply)
+		}
+		for _, l := range lines[1:] {
+			if l == "PREPARING" {
+				return true
+			}
+		}
+		return false
+	}
+	if got := driveLogin(t, t.TempDir(), "OTA-STATUS\n"); hasPreparing(got) {
+		t.Errorf("OTA-STATUS = %q with no request held, want no PREPARING line", got)
+	}
+	if err := setOtaAfterLogoff("1 11 0f1e2d3c-eeee-ffff", time.Now(), false); err != nil {
+		t.Fatal(err)
+	}
+	if got := driveLogin(t, t.TempDir(), "OTA-STATUS\n"); !hasPreparing(got) {
+		t.Errorf("OTA-STATUS = %q with a Sign out & install request held, want a PREPARING line after AVAIL", got)
+	}
 	otaRefreshQuiesce(t)
 }
 

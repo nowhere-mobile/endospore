@@ -688,6 +688,8 @@ func gateOnlyCmd(name string) bool {
 		return true
 	case "GET-WIFI-OWNER", "PUT-WIFI-OWNER": // NWP-20261220-15, wifi-retention-spec §2.4: its own case, the SSAID-PREP reason
 		return true
+	case "GET-MEDIA-HELD-APPS": // NWP-20270101-11: a session's package names go only to the gate, which posts the media notice
+		return true
 	}
 	return false
 }

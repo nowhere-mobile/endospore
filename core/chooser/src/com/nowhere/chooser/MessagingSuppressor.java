@@ -4,8 +4,6 @@ import android.app.Notification;
 import android.service.notification.NotificationListenerService;
 import android.service.notification.StatusBarNotification;
 
-import java.util.Locale;
-
 /**
  * task_c272758a (force-ours): in a roamed session the amnesiac phone delivers every SMS/MMS by INJECTING it
  * into the user's own provider -- the SIM stays on the gate and is never natively delivered here (#148/#149).
@@ -118,18 +116,37 @@ public final class MessagingSuppressor extends NotificationListenerService {
         roleListener = null;
     }
 
-    /** Cancel a Bugle conversation/message notification (the duplicate of our injected-SMS notice). Scoped to
-     *  message notices (category MESSAGE, or a "conversation" channel) so a non-message Bugle notice is untouched. */
+    /** Cancel a Bugle notice that duplicates our injected-SMS notice (duplicateNoticeClass says which), and log its
+     *  class only. A non-message Bugle notice (any other tag, no message category, no conversation channel) is untouched. */
     private void cancelIfBugleMessage(StatusBarNotification sbn) {
         try {
-            if (sbn == null || !BUGLE.equals(sbn.getPackageName())) return;
+            if (sbn == null) return;
             Notification n = sbn.getNotification();
             if (n == null) return;
-            String ch = n.getChannelId();
-            boolean isMessage = Notification.CATEGORY_MESSAGE.equals(n.category)
-                    || (ch != null && ch.toLowerCase(Locale.ROOT).contains("conversation"));
-            if (isMessage) cancelNotification(sbn.getKey());
+            String cls = duplicateNoticeClass(sbn.getPackageName(), sbn.getTag(), n.category, n.getChannelId());
+            if (cls.isEmpty()) return;
+            cancelNotification(sbn.getKey());
+            android.util.Log.i("NowhereChooser", "suppressed a messaging duplicate: " + cls);
         } catch (Throwable ignore) {}
+    }
+
+    /** NWP-20270102-16: the class of a notice that duplicates our message notice, or "" to leave it. Only Bugle's
+     *  notices count: "message" for category MESSAGE, "conversation" for a channel id holding "conversation" (any
+     *  case), "secondaryuser" for the tag BUGLE + ":secondaryuser", matched exactly. The last is the backlog row "A text
+     *  the gate delivered into a session shows twice, as the chooser's own notice and as the session SMS app's, because
+     *  MessagingSuppressor does not match that app's secondary-user notice (no category, channel "76")": on frankel
+     *  0.5.65 (2026-12-16) Messaging posted a speech-bubble notice with that tag, no category and channel "76" beside
+     *  our envelope one. The channel id "76" is not matched: it is a number Messaging assigns, not a stable name. Why
+     *  Messaging posts that notice in a session is the open question of the TRIAGE row "Roamed Messaging can receive
+     *  raw `SMS_RECEIVED` (incl. an unowned SIM) — amnesia leak"; this only cancels it. java.lang/java.util only, so
+     *  the javac suite runs it. */
+    static String duplicateNoticeClass(String pkg, String tag, String category, String channelId) {
+        if (!BUGLE.equals(pkg)) return "";
+        // "msg" is the value of android.app.Notification.CATEGORY_MESSAGE, spelled out so this lifts without Android.
+        if ("msg".equals(category)) return "message";
+        if (channelId != null && channelId.toLowerCase(java.util.Locale.ROOT).contains("conversation")) return "conversation";
+        if ((BUGLE + ":secondaryuser").equals(tag)) return "secondaryuser";
+        return "";
     }
 
     /** NWP-20261010-13: start clearing read notices for as long as the listener is connected: a sweep now (a text may

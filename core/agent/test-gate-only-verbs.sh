@@ -4,8 +4,13 @@
 # CLEAR-COLDLOCK, CLAIM-COLDLOCK, GET-GATE-ALARM, OTA-APPLY, SET-OTA-AUTO, SET-OTA-TIME, SET-SYNC-INTERVAL and
 # SEED-SSAID, EVICT-RECHECK-SAVED, SIGNIN-SHOWN (NWP-20261106-07), SET-DEVICE-LABEL (NWP-20261114-24), DROP-SSAID (NWP-20261115-01),
 # GRANT-PERMS, PREFETCH-ARM, PREFETCH-DISARM, REKEY-ARM, REKEY-DISARM, REKEY-WAIT-WIFI, REKEY-WAIT-NET and
-# REKEY-WAIT-BATTERY (NWP-20261118-15) broken in turn, restoring both files on exit. Each mutant must be
-# CONVICTED by a `--- FAIL`; one that fails to apply, or fails to compile, counts as a failure.
+# REKEY-WAIT-BATTERY (NWP-20261118-15) broken in turn. Each mutant must be CONVICTED by a `--- FAIL`; one that fails
+# to apply, or fails to compile, counts as a failure.
+# NWP-20270103-08: MUTJOBS=<n> (default 1, the serial run) judges n mutants at once through ci/mutjobs.sh. The parent
+# writes each mutant's file to its own copy under $W (`mktemp -d -p "$W"`) and the judge reads it through
+# `go test -overlay`, so no mutant edits the package. A whole-package copy is not needed: each mutant changes one file,
+# and no TestGateOnly test reads a source file. Each judge has its own copy under $W and nothing else, so the judges
+# share nothing; the verdicts print in declaration order.
 set -uo pipefail
 cd "$(dirname "$0")"
 . ./suite-report.sh
@@ -18,32 +23,35 @@ report_plain_run "$rc" "$out" || exit 1
 [ "${1:-}" = --mutate ] || exit 0
 
 W=$(mktemp -d) || exit 2
-cp "$OK" "$W/owner_key.go.orig"
-cp "$MAIN" "$W/main.go.orig"
-trap 'cp -f "$W/owner_key.go.orig" "$OK" 2>/dev/null; cp -f "$W/main.go.orig" "$MAIN" 2>/dev/null; rm -rf "$W"' EXIT
+trap 'rm -rf "$W"' EXIT
+export TMPDIR="$W" GOTMPDIR="$W"
 fails=0
-restore() { cp "$W/owner_key.go.orig" "$OK"; cp "$W/main.go.orig" "$MAIN"; }
-# conv <label>: run the suite against the mutated tree, then restore it.
-conv() {
-  local res
-  res=$("${RUN[@]}" 2>&1)
-  if [[ "$res" == *'[build failed]'* ]]; then echo "  BROKEN    $1 -- did not compile"; fails=$((fails+1))
-  elif [[ "$res" == *'--- FAIL: TestGateOnly'* ]]; then echo "  convicted $1"
-  else echo "  SURVIVED  $1"; fails=$((fails+1)); fi
-  restore
+. ../../ci/mutjobs.sh || exit 2
+mj_init "$W/judge" || exit 2
+# judge <label> <mutant dir>: run the suite with the mutant's overlay, print its verdict, remove its copy.
+judge() {
+  local res rc=1
+  res=$(go test -overlay "$2/ov.json" "${RUN[@]:2}" 2>&1)
+  if [[ "$res" == *'[build failed]'* ]]; then echo "  BROKEN    $1 -- did not compile"
+  elif [[ "$res" == *'--- FAIL: TestGateOnly'* ]]; then echo "  convicted $1"; rc=0
+  else echo "  SURVIVED  $1"; fi
+  rm -rf "$2"
+  return "$rc"
 }
-inert() { echo "  INERT     $1 -- the mutation did not apply"; fails=$((fails+1)); restore; }
-# mut <label> <file> <python-regex pattern> <replacement>: exactly one match, or INERT.
+# mut <label> <file> <python-regex pattern> <replacement>: exactly one match in a copy of <file>, or INERT.
 mut() {
-  python3 - "$2" "$3" "$4" <<'PY' || { inert "$1"; return; }
+  local d
+  d=$(mktemp -d -p "$W" mut.XXXX) || { mj_now "  INERT     $1 -- no temp dir" 1; return; }
+  python3 - "$2" "$d/$2" "$3" "$4" <<'PY' || { mj_now "  INERT     $1 -- the mutation did not apply" 1; rm -rf "$d"; return; }
 import re,sys
-p,pat,rep=sys.argv[1:4]
+p,dst,pat,rep=sys.argv[1:5]
 s=open(p).read()
 n,c=re.subn(pat,rep,s,count=1,flags=re.S)
 if c!=1 or len(re.findall(pat,s,flags=re.S))!=1 or n==s: sys.exit(1)
-open(p,'w').write(n)
+open(dst,'w').write(n)
 PY
-  conv "$1"
+  printf '{"Replace":{"%s":"%s"}}\n' "$PWD/$2" "$d/$2" > "$d/ov.json"
+  mj_run "$1" judge "$1" "$d"
 }
 CALL='\tif refusedGateOnlyCaller\(conn, name\) \{\n\t\treturn\n\t\}\n'
 # The verb lists in the case line of gateOnlyCmd: drop one verb from it.
@@ -74,4 +82,5 @@ mut "G6 the failed-read refusal dropped" "$MAIN" 'return uid >= 0 && uid < 10000
 mut "G7 root refused" "$MAIN" 'uid >= 0 && uid < 100000' 'uid >= 1 && uid < 100000'
 mut "G8 the check removed from handleLogin" "$MAIN" "$CALL" ''
 mut "G9 the check moved after sessionMu" "$MAIN" "$CALL"'(.*?)(\tif name == "STATUS" \{)' '\1\tif refusedGateOnlyCaller(conn, name) {\n\t\treturn\n\t}\n\2'
+mj_drain; fails=$((fails + MJ_FAILS))
 [ "$fails" -eq 0 ] && echo "== all mutations convicted" || { echo "== $fails mutation(s) not convicted"; exit 1; }

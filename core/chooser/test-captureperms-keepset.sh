@@ -29,6 +29,9 @@
 # old lines WHOLE, which is what lets a flags line survive a session the app spent as a placeholder, and re-emits only
 # the `flags:` lines of one materialised and archived again this session (withhold-only, so a stale line is safe).
 # The old record is read strictly and grouped by PermsCaptureRule.oldLinesByPkg (NWP-20261123-11).
+# NWP-20270102-03: a not-granted INTERNET is written as a Network-off only with a user flag, `deny:<word>:`
+# (PermDeclines.internetWord reads the flags directly, internetLine builds the line or carries a flagged one on
+# record). The old bare `" deny:"` append, which recorded ANY not-granted INTERNET, must not come back.
 # What "declined" means (dangerous, USER_SET/USER_FIXED, not AUTO_REVOKED) is PermDeclines.declinedWord, pinned with
 # the role re-apply by core/vendor-common/bin/test-perm-declines-java.sh.
 #
@@ -116,21 +119,35 @@ echo "== a DECLINED permission is recorded, not just the granted ones (NWP-20261
 # line <fixed string> -> the line number of its first occurrence inside capturePerms, 0 when absent
 line(){ local l; l=$(grep -nF -- "$1" <<<"$PERMS" | head -1 | cut -d: -f1); echo "${l:-0}"; }
 NOTG=$(line '& android.content.pm.PackageInfo.REQUESTED_PERMISSION_GRANTED) == 0) {')
-INETL=$(line '.append(" deny:")')
+INETL=$(line 'String inetLine = PermDeclines.internetLine(pkg, PermDeclines.internetWord(pm, pkg,')
 READ=$(line 'String word = PermDeclines.declinedWord(pm, pkg, perm, android.os.Process.myUserHandle(), flagFails);')
 EMIT=$(line 'sb.append(pkg).append(" flags:").append(word).append('"':'"').append(perm).append('"'\n'"');')
 GRANTED=$(line 'try { // only roam DANGEROUS (runtime) grants')
 if [ "$NOTG" -gt 0 ] && [ "$INETL" -gt "$NOTG" ] && [ "$READ" -gt "$INETL" ] && [ "$EMIT" -gt "$READ" ] \
    && [ "$GRANTED" -gt "$EMIT" ]; then
-  ok "the decline is read and written in the NOT-granted branch, after INTERNET's deny: (lines $NOTG<$INETL<$READ<$EMIT<$GRANTED)"
+  ok "the decline is read and written in the NOT-granted branch, after INTERNET's own line (lines $NOTG<$INETL<$READ<$EMIT<$GRANTED)"
 else
   no "the declined-permission read is missing or out of place (not-granted $NOTG, deny $INETL, read $READ, emit $EMIT, granted $GRANTED)"
 fi
-if grep -qF 'if ("android.permission.INTERNET".equals(perm)) {' <<<"$PERMS" \
-   && [ "$(sed -n "$((INETL + 1))p" <<<"$PERMS" | tr -d ' ')" = 'continue;' ]; then
-  ok "INTERNET keeps its own deny: channel and never reaches the decline read"
+# NWP-20270102-03: the INTERNET branch, whole. internetWord reads the flags, internetLine writes `deny:<word>:` or carries
+# a flagged line on record, and the branch ends there. The control: the branch is found first, so the absence checks
+# below can never pass on an extraction that missed it.
+INETIF=$(line 'if ("android.permission.INTERNET".equals(perm)) {')
+INETB=$([ "$INETIF" -gt 0 ] && sed -n "$INETIF,$((INETIF + 8))p" <<<"$PERMS" | tr -d ' ' | tr '\n' '~')
+if [ "$INETIF" -gt "$NOTG" ] && [ "$INETL" = $((INETIF + 1)) ] && [ "$INETB" = 'if("android.permission.INTERNET".equals(perm)){~StringinetLine=PermDeclines.internetLine(pkg,PermDeclines.internetWord(pm,pkg,~android.os.Process.myUserHandle(),flagFails),oldByPkg.get(pkg));~if(inetLine!=null){~sb.append(inetLine).append('"'\\n'"');~declined++;~}~continue;~}~' ]; then
+  ok "INTERNET: internetWord then internetLine, the line written only when non-null and counted, and the branch ends"
 else
-  no "INTERNET's deny: no longer ends its branch -- it would also be written as a flags line roamd refuses"
+  no "INTERNET's branch changed (if $INETIF, line $INETL): '$INETB'"
+fi
+if [ "$INETIF" -gt 0 ] && grep -qF 'sb.append(pkg).append(" flags:")' <<<"$PERMS"; then
+  if ! grep -qF '.append(" deny:")' <<<"$PERMS" \
+     && ! sed -n "$INETIF,$((INETIF + 8))p" <<<"$PERMS" | grep -cF 'declinedWord(' >/dev/null; then
+    ok "no bare \" deny:\" append is left, and INTERNET never reaches declinedWord"
+  else
+    no "a bare \" deny:\" line is written again, or INTERNET goes through declinedWord's dangerous gate"
+  fi
+else
+  no "control failed: the INTERNET branch or the flags append was not found, so the absence check proves nothing"
 fi
 if [ "$EMIT" -gt 0 ] && [ "$(sed -n "$((EMIT - 1))p" <<<"$PERMS" | tr -d ' ')" = 'if(word!=null){' ]; then
   ok "only an ANSWERED permission is written as declined (word != null)"
@@ -247,7 +264,13 @@ io.open(out,'w',encoding='utf-8',newline=chr(10)).write(s)
   mutate "the summary line loses its counts (C3)" \
     "s=s.replace('+ declined + \" declined kept, \" + flagFails.n + \" flag read(s) failed)\");','+ \"0 declined kept, 0 flag read(s) failed)\");',1)"
   mutate "INTERNET falls through to the decline read" \
-    "i=s.index('static void capturePerms(');j=s.index('.append(\" deny:\")',i);k=s.index('continue;',j);s=s[:k]+s[k+len('continue;'):]"
+    "i=s.index('static void capturePerms(');j=s.index('PermDeclines.internetLine(pkg,',i);k=s.index('continue;',j);s=s[:k]+s[k+len('continue;'):]"
+  mutate "C1 the bare deny: append is restored (any not-granted INTERNET)" \
+    "s=s.replace('sb.append(inetLine).append(','sb.append(pkg).append(\" deny:\").append(perm).append(\'\\\\n\');'+chr(10)+'sb.append(inetLine).append(',1)"
+  mutate "C1b INTERNET's word comes from declinedWord" \
+    "s=s.replace('PermDeclines.internetWord(pm, pkg,'+chr(10)+'                                            android.os.Process.myUserHandle(), flagFails)','PermDeclines.declinedWord(pm, pkg, perm,'+chr(10)+'                                            android.os.Process.myUserHandle(), flagFails)',1)"
+  mutate "C1c the INTERNET line is not counted" \
+    "i=s.index('if (inetLine != null) {');j=s.index('declined++;',i);s=s[:j]+s[j+len('declined++;'):]"
   mutate "a materialised-then-archived app drops its declines again (F4)" \
     "s=s.replace('                    boolean declinesOnly = materialised.contains(pkg);','                    if (materialised.contains(pkg)) continue;'+chr(10)+'                    boolean declinesOnly = false;',1)"
   mutate "a materialised-then-archived app re-emits its stale grants too" \

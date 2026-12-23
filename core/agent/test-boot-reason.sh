@@ -3,16 +3,18 @@
 # own boot reason (boot_reason, boot_reason_last, boot_reason_history) at every scope, read by /system/bin/getprop; unread
 # when the read is empty or refused; the history joined with "; " and capped at 512 bytes. NWP-20261204-13: boot_reason
 # falls back to androidboot.bootreason from /proc/bootconfig, then /proc/cmdline (that one value only), boot_reason_src
-# names the source, and boot_reason_read says per source why a read did not answer. --mutate re-runs the cases
-# against a COPY of the package with each guard broken in turn. Each mutant must be CONVICTED by a real `--- FAIL`; one
-# that fails to apply or to compile is a failure.
+# names the source, and boot_reason_read says per source why a read did not answer. NWP-20270102-23 adds
+# report_cpu_test.go (TestCpuTopology): every report carries cpu_n, cpu_capacity, cpu_maxfreq_khz, cpu_read and
+# dex2oat_props from report_cpu.go, the lists in numeric CPU order, "?" for a missing or bad value. --mutate re-runs
+# the cases against a COPY of the package with each guard broken in turn. Each mutant must be CONVICTED by a real
+# `--- FAIL`; one that fails to apply or to compile is a failure.
 set -uo pipefail
 cd "$(dirname "$0")"
 W=$(mktemp -d) || exit 2
 trap 'rm -rf "$W"' EXIT
 export TMPDIR="$W" GOTMPDIR="$W"
 . ./suite-report.sh
-TESTS='TestBootReason'
+TESTS='TestBootReason|TestCpuTopology'
 
 out=$(go test -count=1 -timeout 180s -run "$TESTS" -v . 2>&1); rc=$?
 report_plain_run "$rc" "$out" || exit 1
@@ -52,4 +54,9 @@ mut "M12 the cmdline parser returns the whole line (TestBootReasonFallsBackToCmd
 mut "M13 denied reported as absent (TestBootReasonReadSaysWhyPerSource)" report_issue.go '(case errors\.Is\(err, fs\.ErrPermission\):\n\t\treturn )"denied"' '\1"absent"'
 mut "M14 boot_reason_src always getprop (TestBootReasonFallsBackToBootconfig)" report_issue.go '"boot_reason_src":     src,' '"boot_reason_src":     src[:0] + "getprop",'
 mut "M15 propfiles reports only the first entry (TestBootReasonReadSaysWhyPerSource)" report_issue.go 'return strings\.Join\(toks, ","\)' 'return toks[0]'
-[ "$fails" -eq 0 ] && echo "== all 15 mutations convicted" || { echo "== $fails mutation(s) not convicted"; exit 1; }
+mut "T1 the CPUs sorted as text (TestCpuTopologyNumericOrder)" report_cpu.go 'return cpuIndexLess\(nums\[i\], nums\[j\]\)' 'return nums[i] < nums[j]'
+mut "T2 a missing file read as 0 (TestCpuTopologyMissingValueIsUnknown)" report_cpu.go '(if err != nil \{\n\t\treturn )"\?"' '\1"0"'
+mut "T3 the sysfs digit check removed (TestCpuTopologyNonDigitIsUnknown)" report_cpu.go 'if !reCPUValue\.MatchString\(v\) \{' 'if v == "" {'
+mut "T4 the prop value check removed (TestCpuTopologyDex2oatProps)" report_cpu.go 'case !reDex2oatProp\.MatchString\(v\):' 'case false:'
+mut "T5 the marker not merged into the report (TestCpuTopologyInReport)" report_issue.go 'range cpuTopologyMarker\(\)' 'range map[string]string{}'
+[ "$fails" -eq 0 ] && echo "== all 20 mutations convicted" || { echo "== $fails mutation(s) not convicted"; exit 1; }

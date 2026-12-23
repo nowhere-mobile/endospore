@@ -74,7 +74,8 @@ public final class BillingCases {
         // --- live plan
         String ep = " epochsec=86400";
         r = st.formatBilling("OK through=" + (now + 5) + ep + " plangb=10", 10 * GIB);
-        has("live +5", r, "10 GB plan · 5 days left", "Expires ", "Your plan lives on this phone");
+        has("live +5", r, "10 GB plan · 5 days left", "Expires ", "Your plan roams with your profile, in your wallet — not in an account.");
+        lacks("live +5 old wording", r, "lives on this phone");
         lacks("live +5", r, "Our servers don't show", "expired", "waiting to start");
         r = st.formatBilling("OK through=" + now + ep, 10 * GIB);
         has("live today", r, "Plan · expires today"); lacks("live today", r, "days left", "1 day left");
@@ -87,7 +88,7 @@ public final class BillingCases {
         final String NOSHOW = "don't show this plan";
         r = st.formatBilling("OK through=" + (now + 5) + ep + " plangb=10", -1);
         has("first paint live", r, "10 GB plan — bought through");
-        lacks("first paint live", r, "days left", "Expires ", "Your plan lives on this phone", "Our servers don't show", MOVING);
+        lacks("first paint live", r, "days left", "Expires ", "Your plan roams with your profile, in your wallet — not in an account.", "Our servers don't show", MOVING);
         r = st.formatBilling("OK through=" + now + ep, -1);
         has("first paint today", r, "Plan — bought through"); lacks("first paint today", r, "expires today", "days left");
         r = st.formatBilling("OK through=" + (now + 5) + ep + " plangb=10 pending=1", -1);
@@ -99,14 +100,14 @@ public final class BillingCases {
         // --- the server does not show this plan: only for a live term and entitled == 0
         r = st.formatBilling("OK through=" + (now + 5) + ep + " plangb=10 deadline=" + (now + 40), 0);
         has("live, entitled 0", r, "Our servers don't show this plan", "bought through", "Your data is kept until");
-        lacks("live, entitled 0", r, "Your plan lives on this phone", "days left");
+        lacks("live, entitled 0", r, "Your plan roams with your profile, in your wallet — not in an account.", "days left");
         r = st.formatBilling("OK through=" + (now + 5) + ep, -1);
         lacks("live, entitled -1", r, "Our servers don't show");
         r = st.formatBilling("OK through=" + (now + 5) + ep, 10 * GIB);
         lacks("live, entitled>0", r, "Our servers don't show"); has("live, entitled>0", r, "5 days left");
         r = st.formatBilling("OK through=" + (now - 3) + ep, 0);
         has("expired, entitled 0", r, "Plan expired"); lacks("expired, entitled 0", r, "Our servers don't show");
-        has("expired, entitled 0 wallet line", r, "Your plan lives on this phone");
+        has("expired, entitled 0 wallet line", r, "Your plan roams with your profile, in your wallet — not in an account.");
 
         // --- expired
         r = st.formatBilling("OK through=" + (now - 3) + ep + " deadline=" + (now + 20), -1);

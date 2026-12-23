@@ -100,6 +100,12 @@ if [ "$MUTATE" = yes ] && [ "$rc" = 0 ]; then
   mutate "the re-sweep never backs off"                    $S 's/return 15_000L << Math.max(idle, 0);/return 15_000L;/'
   mutate "an event does not restart the backoff"           $S 's/return event || cleared > 0 ? 0 : idle + 1;/return cleared > 0 ? 0 : idle + 1;/'
   mutate "the sweep debounced with no throttle"            $S 's/return Math.max(0L, Math.min(500L, pendingSince + 2_000L - now));/return 500L;/'
+  # the session SMS app's duplicate notice (NWP-20270102-16)
+  mutate "U1 the secondaryuser arm deleted (case: dup: D1)"    $S '/^        if ((BUGLE + ":secondaryuser").equals(tag)) return "secondaryuser";$/d' 'dup: D1'
+  mutate "U2 the tag compared with startsWith (case: dup: D7)" $S 's/^        if ((BUGLE + ":secondaryuser").equals(tag)) return "secondaryuser";$/        if (tag != null \&\& tag.startsWith(BUGLE + ":secondaryuser")) return "secondaryuser";/' 'dup: D7'
+  mutate "U3 the package check dropped (case: dup: D5)"        $S '/^        if (!BUGLE.equals(pkg)) return "";$/d' 'dup: D5'
+  mutate "U4 any tag of the app matched (case: dup: D4)"       $S 's/^        if ((BUGLE + ":secondaryuser").equals(tag)) return "secondaryuser";$/        if (tag != null \&\& tag.startsWith(BUGLE + ":")) return "secondaryuser";/' 'dup: D4'
+  mutate "U5 a duplicate no longer cancelled (pin: MessagingSuppressor.cancelIfBugleMessage)" $S '/^            cancelNotification(sbn.getKey());$/d' 'pinned: MessagingSuppressor.cancelIfBugleMessage'
   # the tap
   mutate "the tap pinned to the chooser"                   $T 's/if (roleHolder != null \&\& !roleHolder.isEmpty() \&\& !roleHolder.equals(self)) return roleHolder;/if (roleHolder != null \&\& !roleHolder.isEmpty()) return roleHolder;/'
   mutate "the tap left implicit when the holder is unknown" $T 's/return fallback == null || fallback.isEmpty() || fallback.equals(self) ? null : fallback;/return null;/'

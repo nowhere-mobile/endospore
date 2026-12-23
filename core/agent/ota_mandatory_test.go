@@ -637,6 +637,72 @@ func TestOtaAfterLogoff(t *testing.T) {
 	}
 }
 
+// NWP-20270101-08: OTA-STATUS adds PREPARING while a "Sign out & install" request is held. Held is any user's live
+// request: not withdrawn, not consumed, not dropped by a cold lock, and inside the monotonic TTL (an expired one is
+// cleared). Asking never consumes it.
+func TestOtaAfterLogoffHeld(t *testing.T) {
+	otaAfterLogoffMu.Lock()
+	saved := otaAfterLogoffCur
+	otaAfterLogoffCur = otaAfterLogoffReq{}
+	otaAfterLogoffMu.Unlock()
+	t.Cleanup(func() {
+		otaAfterLogoffMu.Lock()
+		otaAfterLogoffCur = saved
+		otaAfterLogoffMu.Unlock()
+	})
+	now := time.Now()
+	const n1 = "0f1e2d3c-aaaa-1111"
+	set := func(line string) {
+		t.Helper()
+		if err := setOtaAfterLogoff(line, now, false); err != nil {
+			t.Fatalf("%q: %v", line, err)
+		}
+	}
+	if otaAfterLogoffHeld(now) {
+		t.Error("held with no request made")
+	}
+	set("1 11 " + n1)
+	if !otaAfterLogoffHeld(now) {
+		t.Error("a live request was not held -- OTA-STATUS would keep offering the update it is preparing")
+	}
+	if !otaAfterLogoffHeld(now.Add(otaAfterLogoffTTL - time.Second)) {
+		t.Error("a request just inside its TTL was not held")
+	}
+	if !otaAfterLogoffPending(11, now) {
+		t.Error("asking whether a request is held consumed it")
+	}
+	set("0 " + n1)
+	if otaAfterLogoffHeld(now) {
+		t.Error("a request its own Profile withdrew was still held")
+	}
+	set("1 11 " + n1)
+	if otaAfterLogoffHeld(now.Add(otaAfterLogoffTTL)) {
+		t.Error("a request at its TTL was held")
+	}
+	otaAfterLogoffMu.Lock()
+	cleared := otaAfterLogoffCur.at.IsZero()
+	otaAfterLogoffMu.Unlock()
+	if !cleared {
+		t.Error("an expired request was not cleared")
+	}
+	set("1 11 " + n1)
+	if otaAfterLogoffHeld(now.Add(-time.Minute)) {
+		t.Error("a request stamped after now was held")
+	}
+	set("1 11 " + n1)
+	if !consumeOtaAfterLogoff(11) {
+		t.Fatal("setup: the request was not consumed")
+	}
+	if otaAfterLogoffHeld(now) {
+		t.Error("a consumed request was still held")
+	}
+	set("1 11 " + n1)
+	captureStderr(t, func() { withdrawOtaAfterLogoffForColdLock("11") })
+	if otaAfterLogoffHeld(now) {
+		t.Error("a request a cold lock withdrew was still held")
+	}
+}
+
 // The request must come FROM the user it names: SO_PEERCRED uid / 100000. Withdrawals need no check.
 func TestOtaAfterLogoffCaller(t *testing.T) {
 	const n = "0f1e2d3c-aaaa-bbbb"

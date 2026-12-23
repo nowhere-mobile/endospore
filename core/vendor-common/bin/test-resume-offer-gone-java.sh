@@ -5,6 +5,10 @@
 # enterResumeMode's first statement, resume()'s first guard and its two log lines, and the btn listener's resumeMode
 # branch. Backlog row: "After the gate's re-check wipes a cold-locked session, the gate keeps offering \"Welcome
 # back\" for it: the resume screen stays up for a session that no longer exists".
+# NWP-20270101-14 adds ResumeOfferGone.reveal (R1-R7: only an exact NONE leaves resume mode, no answer keeps the
+# screen) and pins applyColdLockReveal's EXIT-only exit, the KEEP branch's re-ask, onPause's cancel, the re-ask's
+# lack of an orphan sweep and the reused waiting line (P-a-P-e). Backlog row: "With the login daemon unreachable,
+# the gate drops a cold-locked session's resume screen and shows plain sign-in, with nothing on screen".
 #
 # It needs a JDK, and it FAILS when there is none: a Java suite that skips without one would read green on a runner
 # that never ran it. javac/java come from PATH, then the build VM's prebuilt JDK 21.
@@ -49,11 +53,11 @@ if c!=1 or n==s: sys.exit(1)
 open(p,'w').write(n)
 PY
 }
-copy() { # copy -> a fresh tree in $W holding the two sources
+copy() { # copy -> a fresh tree in $W holding the sources the cases read (TapProbes.java: P-e)
   local d
   d=$(mktemp -d -p "$W")
   mkdir -p "$d/$CH"
-  cp "$ROOT/$CH/ResumeOfferGone.java" "$ROOT/$CH/ChooserActivity.java" "$d/$CH/"
+  cp "$ROOT/$CH/ResumeOfferGone.java" "$ROOT/$CH/ChooserActivity.java" "$ROOT/$CH/TapProbes.java" "$d/$CH/"
   echo "$d"
 }
 mut() { # mut <label> <case id that must convict it> <file> <python-regex> <replacement>
@@ -92,5 +96,13 @@ mut "M11 the busy return's log removed" P4 ChooserActivity.java 'if \(resumeBusy
 # the field resumeName is in scope there; doRemove's first sLiveGate block holds the local ChooserActivity g.
 mut "M12 consumeNoneRemoval's withdrawn line prints the profile name" P5 ChooserActivity.java '(if \(ResumeOfferGone\.exits\(resumeMode, resumeUid, uid\)\) \{\n\s*android\.util\.Log\.i\("NowhereChooser", "resume offer for user " \+ uid)\n' '\1 + " " + resumeName\n' || fails=$((fails+1))
 mut "M12b doRemove's withdrawn line prints the profile name" P5 ChooserActivity.java '(if \(ResumeOfferGone\.exits\(g\.resumeMode, g\.resumeUid, uid\)\) \{\n\s*android\.util\.Log\.i\("NowhereChooser", "resume offer for user " \+ uid)\n' '\1 + " " + g.resumeName\n' || fails=$((fails+1))
+# NWP-20270101-14: the reveal rule and the re-ask. G1/G6 break ResumeOfferGone.reveal; G2-G5 break its call sites.
+mut "G1 reveal returns EXIT for an empty reply" R3 ResumeOfferGone.java 'if \(t\.equals\("NONE"\)\) return REVEAL_EXIT;' 'if (t.equals("NONE") || t.isEmpty()) return REVEAL_EXIT;' || fails=$((fails+1))
+mut "G2 the KEEP branch of applyColdLockReveal exits resume mode again" P-a ChooserActivity.java '(\} else \{\n\s*)if \(resumeMode\) \{ result\.setTextColor\(MUTED\); result\.setText\(TapProbes\.NO_ANSWER\); \}' '\1exitResumeMode();' || fails=$((fails+1))
+mut "G3 the KEEP branch does not post the re-ask" P-b ChooserActivity.java '\n\s*scheduleRevealReask\(\);' '' || fails=$((fails+1))
+mut "G4 onPause does not drop the re-ask" P-c ChooserActivity.java '\n\s*cancelRevealReask\(\); // NWP-20270101-14: the re-ask runs only while the gate is in front' '' || fails=$((fails+1))
+mut "G5 the re-ask runs the #73 orphan sweep" P-d ChooserActivity.java '(private void reaskColdLockReveal\(\) \{.*?applyColdLockReveal\(cl\);\n\s*\}\);)' '\1 reapOrphanSecondaryUsers(-1);' || fails=$((fails+1))
+mut "G6 reveal matches NONE as a prefix" R7 ResumeOfferGone.java 'if \(t\.equals\("NONE"\)\) return REVEAL_EXIT;' 'if (t.startsWith("NONE")) return REVEAL_EXIT;' || fails=$((fails+1))
+control "C0b a comment naming exitResumeMode and the sweep in the KEEP branch" ChooserActivity.java '(\n(\s*)scheduleRevealReask\(\);)' '\n\2// exitResumeMode(); reapOrphanSecondaryUsers(-1);\1' || fails=$((fails+1))
 control "C0 a comment's wording" ChooserActivity.java '// NWP-20261211-17: the gate removed the user this offer names -> the normal gate, no RESUME verb\.' '// NWP-20261211-17: the offered user was removed, so show the normal gate and send no RESUME verb.' || fails=$((fails+1))
 [ "$fails" -eq 0 ] && echo "== all mutations convicted, the control survived" || { echo "== $fails mutation(s) not as required"; exit 1; }

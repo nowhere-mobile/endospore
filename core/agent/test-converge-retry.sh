@@ -141,5 +141,9 @@ mut "R21 a flipped unit keeps the walked winner" TestConvergeRetryWinner \
 		if w, has := remote.PkgBy[u]; has {' 'if w, has := remote.PkgBy[u]; has && false {'
 mut "R22 a flipped unit's winner dropped when the walk has no labels" TestConvergeRetryWinnerNoWalkedLabels \
   'if w, has := remote.PkgBy[u]; has {' 'if w, has := remote.PkgBy[u]; has && walked.PkgBy != nil {'
+mut "RR1 the retry publishes the head alone (the recovery ref keeps B's head)" TestConvergeRetryRecoveryRef \
+  'putRef(c.base, pv.RecoveryRef, v)' ''
+mut "RR2 the retry publishes the re-read head at the recovery ref" TestConvergeRetryRecoveryRef \
+  'putRef(c.base, pv.RecoveryRef, v)' 'putRef(c.base, pv.RecoveryRef, h)'
 mj_drain; fails=$((fails + MJ_FAILS))
 [ "$fails" -eq 0 ] && echo "== all mutations convicted" || { echo "== $fails mutation(s) not convicted"; exit 1; }

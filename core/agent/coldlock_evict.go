@@ -142,6 +142,9 @@ func sweepMediaAtLock(dest, name, pass, uid string) {
 	if out := coldLockWorker(dest, "coldsweep", name, pass, uid, "", true); out != "OK" {
 		fmt.Fprintf(os.Stderr, "[logind] cold-lock media sweep for user %s returned [%s] -- completing the lock; "+
 			"dropcaches sweeps again after the stop\n", uid, out)
+		if out == workerBusy {
+			coldLockLateStep(dest, uid, "coldsweep") // Q183: re-run once the abandoned op ends (NWP-20270101-02)
+		}
 	}
 }
 

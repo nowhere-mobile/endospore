@@ -116,8 +116,8 @@ suite() {  # suite <roamd.sh> [quiet] -> 0 all ok, 1 a case failed, 2 the harnes
   NL=$'\n'
   local signin="grant_perms_for $UIDV" PERMS
   # com.a: a grant + an appop; com.b: a grant (not installed); com.c: appop only (not in the package list, so the
-  # INTERNET default never touches it); com.d: an explicit INTERNET deny
-  PERMS="com.a $CAM${NL}com.a $SAW${NL}com.b $CAM${NL}com.c $SAW${NL}com.d deny:$INET${NL}com.a $INET$NL"
+  # INTERNET default never touches it); com.d: an explicit INTERNET deny (the flagged form, NWP-20270102-03)
+  PERMS="com.a $CAM${NL}com.a $SAW${NL}com.b $CAM${NL}com.c $SAW${NL}com.d deny:user-set:$INET${NL}com.a $INET$NL"
 
   # G7: the roam-in block, pinned as a block
   sh=script; why=""

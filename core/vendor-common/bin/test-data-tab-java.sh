@@ -15,8 +15,12 @@
 #   S6 no 0x colour literal or parseColor in the five new methods or DataTab.java;
 #   S7 (NWP-20261225-19) buildYourDataCard adds Back up now, dataStatusTv, dataBar, then the Export/Restore row, each
 #      once, so a tap's start, progress and refusal are drawn under the button, not below the tab bar;
-#   S8 (NWP-20261225-19) doBackup brings that line into view once, from a layout callback, after its "Backing up…"
-#      line and before its Thread starts, so progress and the verdict never scroll the screen again.
+#   S8 (NWP-20261225-19, NWP-20270102-22) doBackup registers one layout listener after its "Backing up…" line and
+#      before its Thread starts; it brings the line into view again only when DataTab.revealAgain says the line's y in
+#      the scrolled content (getTop() sums) or its height changed, and it is removed only at the flow's ends;
+#   S10 (NWP-20270102-22) doBackup's poll loads SEAL-DELTA once at its first SEALING frame, so the headline shows the
+#      running save.
+#   C3 (NWP-20270102-22) DataTab.revealAgain.
 #   C2 (NWP-20261214-08) DataTab.remainder splits the plan's remainder into earlier versions (automatic and Back up
 #      now) and other data, and versionsLine says what the Back up now saves hold;
 #   S9 (NWP-20261214-08) renderStorageList (What's using space) draws the earlier versions row before the other
@@ -116,8 +120,8 @@ mut "M10 the bar above Back up now" screen \
   || fails=$((fails+1))
 mut "M11 the tap's scroll is removed" screen 's/\n *st\.requestRectangleOnScreen\(new android\.graphics\.Rect\([^;]*;//' S8 \
   || fails=$((fails+1))
-mut "M12 the scroll runs inside the poll loop" screen \
-  'my $b; s/(\n +final View bar = dataBar;.*?\n +st\.requestLayout\(\);[^\n]*)//s and $b = $1; s/(\n +misses = 0;)/$1$b/' S8 \
+mut "M12 the listener is registered inside the poll loop" screen \
+  'my $b; s/(\n +obs\[0\]\.addOnGlobalLayoutListener\(reveal\);)//s and $b = $1; s/(\n +misses = 0;)/$1$b/' S8 \
   || fails=$((fails+1))
 mut "M13 other keeps the whole remainder" tab \
   's/return new long\[\] \{ versions, manual, Math\.max\(0, storeOther - versions\) \};/return new long[] { versions, manual, storeOther };/' C2 \
@@ -131,4 +135,11 @@ mut "M16 the other row drawn before the versions row" screen \
   's/(\n +final long\[\] rem = DataTab\.remainder\([^\n]*)(\n +if \(rem\[0\] > 0\) \{.*?\n        \})(\n +if \(si\.storeMeasured && rem\[2\] > 0\) \{.*?\n        \})/$1$3$2/s' S9 \
   || fails=$((fails+1))
 mut "M17 snap_measured is not read" screen 's/\n *si\.snapMeasured  = o\.optBoolean\("snap_measured", false\);//' S9 || fails=$((fails+1))
-[ "$fails" -eq 0 ] && echo "== all 17 mutations convicted" || { echo "== $fails mutation(s) not convicted"; exit 1; }
+mut "M18 the listener is removed after its first layout" screen \
+  's/if \(ended\[0\]\) obs\[0\]\.removeOnGlobalLayoutListener\(this\);/obs[0].removeOnGlobalLayoutListener(this);/' S8 \
+  || fails=$((fails+1))
+mut "M19 the first-SEALING loadSealDelta call is deleted" screen \
+  's/(\n +if \(!sawSealing\) \{[^\n]*\n +sawSealing = true;)\n +loadSealDelta\(\);/$1/' S10 || fails=$((fails+1))
+mut "M20 revealAgain ignores a change of height" tab \
+  's/return lastY == -1 \|\| lastY != y \|\| lastH != h;/return lastY == -1 || lastY != y;/' C3 || fails=$((fails+1))
+[ "$fails" -eq 0 ] && echo "== all 20 mutations convicted" || { echo "== $fails mutation(s) not convicted"; exit 1; }

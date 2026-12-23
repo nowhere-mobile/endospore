@@ -73,6 +73,9 @@ public final class RestoreHeldCases {
         eq("K9b malformed line: today's bar", form(rest, "RESTORE-HELD 0"),
                 "Restoring photos and files | 6 MB / 6 MB | bar=true | finished=false");
 
+        // K10 (NWP-20270101-12): the finished notice's tap has one PendingIntent, keyed by the notice's id.
+        eq("K10 HELD_TAP_REQUEST is the media notice's id", MediaStatus.HELD_TAP_REQUEST, 0x0D1C);
+
         if (bad == 0) {
             System.out.println("all cases ok");
             System.exit(0);

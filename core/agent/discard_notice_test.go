@@ -702,3 +702,202 @@ func TestDiscardNoticeRecPendingOtherScopes(t *testing.T) {
 		t.Fatalf("a record was written")
 	}
 }
+
+// dnSysWorld (NWP-20261231-01) is staleSeal's arrangement (TestConvergeGuardArmedOnlyWhenOn) for `#sys`: A ("Phone A",
+// or winner) seals a change, then B ("Phone B"), signed in before it and its convergence base gone, seals its own
+// change over A's head. It returns both phones and B's refusal and log.
+func dnSysWorld(t *testing.T, name, mode, guard, winner string, setLabel func(string)) (a, b *cvPhone, refused, log string) {
+	t.Helper()
+	setLabel("Seed Phone")
+	ps := cvWorld(t, name, mode, 2, "com.a.x")
+	t.Setenv("NOWHERE_SEQ_GUARD", guard)
+	a, b = ps[0], ps[1]
+	for _, p := range ps {
+		p.dirs["#sys"] = t.TempDir()
+	}
+	a.write("#sys", "sys.xml", "seed sys")
+	if r, l := a.sealIn("q0", "#sys"); r != "" {
+		t.Fatalf("setup #sys seal: %s\n%s", r, l)
+	}
+	b.login("#sys")
+	a.write("#sys", "sys.xml", "A sys")
+	b.write("#sys", "sys.xml", "B sys")
+	setLabel(winner)
+	if r, l := a.sealIn("q1", "#sys"); r != "" {
+		t.Fatalf("A's seal: %s\n%s", r, l)
+	}
+	b.do(func() { os.RemoveAll(filepath.Dir(convergeBaseFile(profileRefV2(b.name, b.pass)))) })
+	setLabel("Phone B")
+	sealRefusedWhy = ""
+	refused, log = b.sealIn("q2", "#sys")
+	return a, b, refused, log
+}
+
+// TestDiscardNoticeSysRefused (NWP-20261231-01, docs/multi-device-convergence.md section 9.5 "`#sys` in the notice"):
+// with NOWHERE_CONVERGE=1 a stale `#sys` base is refused (NWP-20261230-10) and B's copy is discarded. The refusal lists
+// one `#sys` entry naming A, whose `#sys` head was kept, GET-DISCARD-NOW tells it and the same push seals it into the
+// record. A second refusal in the session adds no line and no entry. Both NOWHERE_SEQ_GUARD settings.
+func TestDiscardNoticeSysRefused(t *testing.T) {
+	for _, guard := range []string{"0", "1"} {
+		t.Run("guard"+guard, func(t *testing.T) {
+			setLabel, advance := dnSetup(t)
+			a, b, r, l := dnSysWorld(t, "dnsysrefused"+guard, "1", guard, "Phone A", setLabel)
+			if r == "" || sealRefusedWhy != "stale-base" {
+				t.Fatalf("setup: B's stale #sys seal was %s (why %q)\n%s", outcome(r), sealRefusedWhy, l)
+			}
+			if got := a.stored("#sys", "sys.xml"); got != "A sys" {
+				t.Fatalf("the refused #sys seal left the stored sys.xml %q; A's copy must stay", got)
+			}
+			if by := dnHead(t, a, "#sys").PkgBy; len(by) != 1 || by["#sys"] != "Phone A" {
+				t.Fatalf("A's #sys head pby %v, want exactly {#sys: Phone A}", by)
+			}
+			m := dnMinute(0)
+			line := fmt.Sprintf("#sys\tsys\t%d\t\"Phone A\"\t\"Phone B\"\n", m)
+			if got := dnList(t, b); got != line {
+				t.Fatalf("B's discard list %q, want exactly %q\n%s", got, line, l)
+			}
+			want := []discardNoticeEntry{{U: "#sys", W: "Phone A", L: "Phone B", T: m}}
+			rec, _, ok := dnRecord(t, b)
+			if !ok || !discardNoticeSame(rec.E, want) {
+				t.Fatalf("stored record %+v (present %v), want %+v\n%s", rec.E, ok, want, l)
+			}
+			if !strings.Contains(l, "push: discard notice written n=1") {
+				t.Fatalf("the refused push logged no record write\n%s", l)
+			}
+			dest := dnSession(t, b)
+			if got, w := dnNow(t, b, dest, "0\n"), fmt.Sprintf("#sys\tPhone A\t\t%d\nEND", m); got != w {
+				t.Fatalf("GET-DISCARD-NOW 0: %q, want %q", got, w)
+			}
+			if got, w := dnGet(t, b, dest), fmt.Sprintf("#sys\tPhone A\t\t%d\nEND", m); got != w {
+				t.Fatalf("GET-DISCARD-NOTICE: %q, want %q", got, w)
+			}
+			// The next save of the session: refused again (its base never advanced), told once.
+			advance(2 * time.Minute)
+			b.write("#sys", "sys.xml", "B sys 2")
+			sealRefusedWhy = ""
+			r, l = b.sealIn("q3", "#sys")
+			if r == "" || sealRefusedWhy != "stale-base" {
+				t.Fatalf("setup: B's second #sys seal was %s (why %q)\n%s", outcome(r), sealRefusedWhy, l)
+			}
+			if got := dnList(t, b); got != line {
+				t.Fatalf("a second refusal changed B's discard list to %q, want %q", got, line)
+			}
+			if rec, _, _ := dnRecord(t, b); !discardNoticeSame(rec.E, want) {
+				t.Fatalf("a second refusal changed the record to %+v, want %+v", rec.E, want)
+			}
+		})
+	}
+}
+
+// TestDiscardNoticeSysNoWinner (NWP-20261231-01): a stored `#sys` head with no pby (sealed before this slice, or by a
+// phone with no label) names no winner: the entry's won is "", which the chooser words "your other device".
+func TestDiscardNoticeSysNoWinner(t *testing.T) {
+	setLabel, _ := dnSetup(t)
+	a, b, r, l := dnSysWorld(t, "dnsysnowinner", "1", "0", "", setLabel)
+	if r == "" || sealRefusedWhy != "stale-base" {
+		t.Fatalf("setup: B's stale #sys seal was %s (why %q)\n%s", outcome(r), sealRefusedWhy, l)
+	}
+	if dnHeadHasPby(t, a, "#sys") {
+		t.Fatal("A sealed #sys with no label, yet its head carries a pby key")
+	}
+	m := dnMinute(0)
+	if got, w := dnList(t, b), fmt.Sprintf("#sys\tsys\t%d\t\"\"\t\"Phone B\"\n", m); got != w {
+		t.Fatalf("B's discard list %q, want %q", got, w)
+	}
+	want := []discardNoticeEntry{{U: "#sys", L: "Phone B", T: m}}
+	if rec, _, ok := dnRecord(t, b); !ok || !discardNoticeSame(rec.E, want) {
+		t.Fatalf("stored record %+v (present %v), want %+v", rec.E, ok, want)
+	}
+}
+
+// TestDiscardNoticeSysOnlyThatRefusal (NWP-20261231-01): only a stale `#sys` base refused with NOWHERE_CONVERGE=1 lists
+// the entry. Under measure and off a stale #sys seal publishes, or (NOWHERE_SEQ_GUARD=1) is refused, and lists
+// nothing; their heads carry no pby key. A stale vault refusal and a `#sys` no-receipt refusal list no `#sys` line and
+// seal nothing.
+func TestDiscardNoticeSysOnlyThatRefusal(t *testing.T) {
+	for _, mode := range []string{"measure", "0"} {
+		t.Run("publish"+mode, func(t *testing.T) {
+			setLabel, _ := dnSetup(t)
+			a, b, r, l := dnSysWorld(t, "dnsysonlypub"+mode, mode, "0", "Phone A", setLabel)
+			if r != "" {
+				t.Fatalf("setup: under %s a stale #sys seal was %s\n%s", mode, outcome(r), l)
+			}
+			if got := dnList(t, b); got != "<none>" {
+				t.Fatalf("under %s B's discard list is %q, want none", mode, got)
+			}
+			for _, p := range []*cvPhone{a, b} {
+				if dnHeadHasPby(t, p, "#sys") {
+					t.Fatalf("under %s the #sys head carries a pby key", mode)
+				}
+			}
+		})
+		t.Run("guard"+mode, func(t *testing.T) {
+			setLabel, _ := dnSetup(t)
+			_, b, r, l := dnSysWorld(t, "dnsysonlyguard"+mode, mode, "1", "Phone A", setLabel)
+			if r == "" || sealRefusedWhy != "stale-base" {
+				t.Fatalf("setup: under %s, NOWHERE_SEQ_GUARD=1, a stale #sys seal was %s (why %q)\n%s", mode, outcome(r), sealRefusedWhy, l)
+			}
+			if got := dnList(t, b); got != "<none>" {
+				t.Fatalf("under %s, NOWHERE_SEQ_GUARD=1, B's discard list is %q, want none", mode, got)
+			}
+		})
+	}
+	t.Run("vault", func(t *testing.T) {
+		setLabel, _ := dnSetup(t)
+		setLabel("Seed Phone")
+		ps := cvWorld(t, "dnsysonlyvault", "1", 2, "com.a.x")
+		a, b := ps[0], ps[1]
+		setLabel("Phone A")
+		a.change("com.a.x", "A", "")
+		if r, l := a.sealIn("v1", ""); r != "" {
+			t.Fatalf("A's seal: %s\n%s", r, l)
+		}
+		b.do(func() { os.RemoveAll(filepath.Dir(convergeBaseFile(profileRefV2(b.name, b.pass)))) })
+		setLabel("Phone B")
+		sealRefusedWhy = ""
+		r, l := b.sealIn("v2", "")
+		if r == "" || sealRefusedWhy != "stale-base" {
+			t.Fatalf("setup: B's stale vault seal was %s (why %q)\n%s", outcome(r), sealRefusedWhy, l)
+		}
+		if got := dnList(t, b); strings.Contains(got, "#sys") {
+			t.Fatalf("a stale vault refusal listed a #sys line: %q", got)
+		}
+		if rec, _, ok := dnRecord(t, b); ok {
+			t.Fatalf("a stale vault refusal wrote a record %+v", rec.E)
+		}
+	})
+	t.Run("noreceipt", func(t *testing.T) {
+		setLabel, _ := dnSetup(t)
+		setLabel("Seed Phone")
+		ps := cvWorld(t, "dnsysonlyrcpt", "1", 2, "com.a.x")
+		a, b := ps[0], ps[1]
+		for _, p := range ps {
+			p.dirs["#sys"] = t.TempDir()
+		}
+		setLabel("Phone A")
+		a.write("#sys", "sys.xml", "A sys")
+		if r, l := a.sealIn("n1", "#sys"); r != "" {
+			t.Fatalf("A's seal: %s\n%s", r, l)
+		}
+		setLabel("Phone B")
+		b.write("#sys", "sys.xml", "B sys")
+		sealRefusedWhy = ""
+		r, l := b.sealIn("n2", "#sys") // B never restored #sys: no receipt
+		if r == "" || sealRefusedWhy != "no-receipt" {
+			t.Fatalf("setup: B's #sys seal with no receipt was %s (why %q)\n%s", outcome(r), sealRefusedWhy, l)
+		}
+		if got := dnList(t, b); got != "<none>" {
+			t.Fatalf("a #sys no-receipt refusal listed %q", got)
+		}
+		if rec, _, ok := dnRecord(t, b); ok {
+			t.Fatalf("a #sys no-receipt refusal wrote a record %+v", rec.E)
+		}
+	})
+	t.Run("landed", func(t *testing.T) {
+		setLabel, _ := dnSetup(t)
+		a, _, _, _ := dnSysWorld(t, "dnsysonlylanded", "1", "0", "Phone A", setLabel)
+		if by := dnHead(t, a, "#sys").PkgBy; len(by) != 1 || by["#sys"] != "Phone A" {
+			t.Fatalf("with the flag on A's landed #sys head pby %v, want exactly {#sys: Phone A}", by)
+		}
+	})
+}

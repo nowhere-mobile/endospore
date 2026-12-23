@@ -47,7 +47,16 @@ public final class MmsIngestPlanCases {
         long when = 1767225600123L;
         eq("C3", "placeholderMid(when)", when, MmsIngestPlan.placeholderMid(when));
         eq("C3", "placeholderMid(when) > 0", true, MmsIngestPlan.placeholderMid(when) > 0);
-        report("C3"); bad |= failed;
+        report("C3"); bad |= failed; failed = false;
+
+        // C4: NWP-20270102-06 -- the sender and part inserts are tagged only for a real subscription (0 or above);
+        // TelSub.NO_SUB (-1) and any other negative stays untagged.
+        eq("C4", "tagChildren(0)", true, MmsIngestPlan.tagChildren(0));
+        eq("C4", "tagChildren(1)", true, MmsIngestPlan.tagChildren(1));
+        eq("C4", "tagChildren(2)", true, MmsIngestPlan.tagChildren(2));
+        eq("C4", "tagChildren(-1) (TelSub.NO_SUB)", false, MmsIngestPlan.tagChildren(-1));
+        eq("C4", "tagChildren(-5)", false, MmsIngestPlan.tagChildren(-5));
+        report("C4"); bad |= failed;
 
         System.exit(bad ? 1 : 0);
     }

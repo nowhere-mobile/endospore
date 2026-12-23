@@ -1,8 +1,13 @@
 #!/usr/bin/env bash
 # test-logout-wallet.sh [--mutate] -- runs logout_wallet_test.go (NWP-20261017-02; the store retry and the forget
 # line's outcome, NWP-20261220-10); --mutate re-runs it against logout_wallet.go / wallet_lock.go / main.go with each
-# guard broken in turn, restoring the files on exit. Each mutant must be CONVICTED by a real `--- FAIL`; one that
-# fails to apply or to compile is a failure.
+# guard broken in turn. Each mutant must be CONVICTED by a real `--- FAIL`; one that fails to apply or to compile is a
+# failure.
+# NWP-20270103-08: MUTJOBS=<n> (default 1, the serial run) judges n mutants at once through ci/mutjobs.sh. The parent
+# writes each mutant's file to its own copy under $W (`mktemp -d -p "$W"`) and the judge reads it through
+# `go test -overlay`, so no mutant edits the package. A whole-package copy is not needed: each mutant changes one file,
+# and no TestLogoutWallet_ test reads a source file. Each judge has its own copy under $W and nothing else, so the
+# judges share nothing; the verdicts print in declaration order.
 set -uo pipefail
 cd "$(dirname "$0")"
 . ./suite-report.sh
@@ -14,22 +19,34 @@ echo "$out" | grep -E '^(--- |ok|FAIL|PASS)' | tail -15
 [ $rc -eq 0 ] || { echo FAILED; exit 1; }
 [ "${1:-}" = --mutate ] || exit 0
 
-for f in "$LW" "$WL" "$MAIN"; do cp "$f" "$f.orig"; done
-trap 'for f in "$LW" "$WL" "$MAIN"; do mv -f "$f.orig" "$f"; done' EXIT
+W=$(mktemp -d) || exit 2
+trap 'rm -rf "$W"' EXIT
+export TMPDIR="$W" GOTMPDIR="$W"
 fails=0
-mut() { # mut <label> <file> <regex pattern> <repl>
-  python3 - "$2" "$3" "$4" <<'PY' || { echo "  INERT     $1 -- the mutation did not apply"; fails=$((fails+1)); return; }
+. ../../ci/mutjobs.sh || exit 2
+mj_init "$W/judge" || exit 2
+# judge <label> <mutant dir>: one mutant's verdict, run as a job by mj_run; it reads the mutant through the overlay
+# in <mutant dir>, prints the verdict block of score_mutant and removes its copy.
+judge() {
+  local fails=0 res mrc
+  res=$(go test -overlay "$2/ov.json" "${RUN[@]:2}" 2>&1); mrc=$?
+  score_mutant "$1" "$mrc" "$res" || fails=$((fails+1))
+  rm -rf "$2"
+  return "$fails"
+}
+mut() { # mut <label> <file> <regex pattern> <repl>: exactly one substitution in a copy of <file> under $W, or INERT
+  local d
+  d=$(mktemp -d -p "$W" mut.XXXX) || { mj_now "  INERT     $1 -- no temp dir" 1; return; }
+  python3 - "$2" "$d/$2" "$3" "$4" <<'PY' || { mj_now "  INERT     $1 -- the mutation did not apply" 1; rm -rf "$d"; return; }
 import re,sys
-p,pat,rep=sys.argv[1:4]
+p,dst,pat,rep=sys.argv[1:5]
 s=open(p).read()
 n,c=re.subn(pat,lambda m: rep,s,count=1,flags=re.S)
 if c!=1: sys.exit(1)
-open(p,'w').write(n)
+open(dst,'w').write(n)
 PY
-  local res mrc
-  res=$("${RUN[@]}" 2>&1); mrc=$?
-  score_mutant "$1" "$mrc" "$res" || fails=$((fails+1))
-  for f in "$LW" "$WL" "$MAIN"; do cp "$f.orig" "$f"; done
+  printf '{"Replace":{"%s":"%s"}}\n' "$PWD/$2" "$d/$2" > "$d/ov.json"
+  mj_run "$1" judge "$1" "$d"
 }
 mut "M1 publish from the file, not the copy" "$LW" 'sealWalletValueDurable\("s3", name, pass, dk, wp, &w, basis, gen, proven\)' 'sealWalletDurable("s3", name, pass, dk, wp)'
 mut "M2 bytes check removed" "$WL" '\|\| !bytes\.Equal\(cur, basis\)' '|| (false && !bytes.Equal(cur, basis))'
@@ -39,19 +56,25 @@ mut "M4 file removed on a publish error" "$LW" 'if err != nil \{\n(\t\t\tfmt\.Fp
 			os.Remove(wp)
 			fmt.Fprintf(os.Stderr, "[logind] logout wallet user %s: NOT'
 mut "M5a call removed" "$MAIN" '\t\tgoSafe\("logout-wallet", func\(\) \{\n\t\t\tlogoutRenewStep[^\n]*\n.*?\n\t\t\}\)\n' ''
-cp "$MAIN" "$MAIN.m5"
-python3 - "$MAIN" <<'PY' || { echo "  INERT     M5b -- the failed-arm insertion did not apply"; fails=$((fails+1)); }
+# M5b: two edits of one copy of main.go (the call removed, then put back in the failed arm), judged as one mutant.
+# A failed mktemp is a failed mutant, never an exit: an exit here would remove $W under the running judges.
+if ! m5=$(mktemp -d -p "$W" mut.XXXX); then
+  mj_now "  INERT     M5b -- no temp dir" 1
+elif python3 - "$MAIN" "$m5/$MAIN" <<'PY'
 import sys
-p=sys.argv[1]; s=open(p).read()
+p,dst=sys.argv[1:3]; s=open(p).read()
 a='\t\tgoSafe("logout-wallet", func() {\n\t\t\tlogoutRenewStep(dest, name, pass, seFromHex(seSecret), lgen, uid)\n\t\t\tlogoutWalletThenForget(dest, name, pass, seFromHex(seSecret), lgen, uid)\n\t\t})\n'
 k='\t\t\tfmt.Fprintf(os.Stderr, "[logind] logout seal %q user %s FAILED (%s) -> staying signed in, NOT reaping\\n"'
 assert s.count(a)==1 and s.count(k)==1
 s=s.replace(a,'').replace(k,a+k)
-open(p,'w').write(s)
+open(dst,'w').write(s)
 PY
-res=$("${RUN[@]}" 2>&1); mrc=$?
-score_mutant "M5b call moved into the failed arm" "$mrc" "$res" || fails=$((fails+1))
-for f in "$LW" "$WL" "$MAIN"; do cp "$f.orig" "$f"; done; rm -f "$MAIN.m5"
+then
+  printf '{"Replace":{"%s":"%s"}}\n' "$PWD/$MAIN" "$m5/$MAIN" > "$m5/ov.json"
+  mj_run "M5b call moved into the failed arm" judge "M5b call moved into the failed arm" "$m5"
+else
+  mj_now "  INERT     M5b -- the failed-arm insertion did not apply" 1; rm -rf "$m5"
+fi
 mut "M6 proven check removed" "$LW" 'if !proven \{\n\t\treturn logoutWalletResult\{\}, errWalletNotRestored\n\t\}' 'proven = true'
 mut "M7 removal outcome ignored" "$WL" 'if len\(left\) > 0 \{' 'if false && len(left) > 0 {'
 # NWP-20261220-10: the retry of a store failure, its bound and its stops, and the forget line's outcome.
@@ -80,4 +103,5 @@ mut "M19 the reap queued behind the retry (W6)" "$MAIN" '(\t\t\tlogoutWalletThen
 			reapOrReboot(uid)
 		})
 '
+mj_drain; fails=$((fails + MJ_FAILS))
 [ "$fails" -eq 0 ] && echo "== all mutations convicted" || { echo "== $fails mutation(s) not convicted"; exit 1; }

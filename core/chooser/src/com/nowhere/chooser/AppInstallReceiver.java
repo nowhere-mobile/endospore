@@ -97,13 +97,14 @@ public class AppInstallReceiver extends BroadcastReceiver {
                 // NWP-20261119-10: an UPDATE (Play, or a materialise over an archived placeholder) moves the app to a
                 // new /data/app dir, so its code line is re-captured. Android sends ADDED(EXTRA_REPLACING) and then
                 // REPLACED for one update; the ADDED branch below already ran decide, heal and the SMS role for it,
-                // so this branch does the re-capture ONLY.
+                // so this branch does the re-capture, the settings reconcile and the update count (noteReplaced) only.
                 if (Intent.ACTION_PACKAGE_REPLACED.equals(intent.getAction())) {
                     android.net.Uri u = intent.getData();
                     String up = u == null ? null : u.getSchemeSpecificPart();
                     if (up == null || up.isEmpty() || up.equals(context.getPackageName())) return;
                     recaptureCode(context, up, "update");
                     SettingsRoamLive.reconcile(context); // NWP-20261130-12: a materialise over a placeholder can arrive here
+                    noteReplaced(context, up);
                     return;
                 }
                 if (!Intent.ACTION_PACKAGE_ADDED.equals(intent.getAction())) return;
@@ -283,6 +284,41 @@ public class AppInstallReceiver extends BroadcastReceiver {
         } catch (Throwable t) {
             android.util.Log.w("NowhereChooser", "install-heal " + pkg, t);
         }
+    }
+
+    /** NWP-20270104-09 (backlog row "An app that is updated or killed in the middle of a session is not woken again:
+     *  ..."): evidence only. The sign-in wake sends the boot broadcasts once; an app updated later in the session is
+     *  not started again. This counts each session package that is replaced (ReplacedPkgs) and logs one line, so an
+     *  issue report shows whether an update can be the cause. It sends no broadcast and starts nothing.
+     *
+     *  User 0: nothing (the gate holds no session apps). A materialise over an archived placeholder also arrives as
+     *  REPLACED, so the installing package tells our own install from an update by another installer. A read that
+     *  throws counts as unread, once. The log line and the count hold no package name. A throw here never stops the
+     *  REPLACED branch. */
+    static void noteReplaced(Context context, String up) {
+        try {
+            if (android.os.UserHandle.myUserId() == 0) return; // only a session's packages count
+            boolean ours = false;
+            boolean boot = false;
+            boolean unread = false;
+            android.content.pm.PackageManager pm = context.getPackageManager();
+            try {
+                String installer = pm.getInstallSourceInfo(up).getInstallingPackageName();
+                ours = context.getPackageName().equals(installer);
+            } catch (Throwable t) {
+                unread = true;
+            }
+            try {
+                boot = !pm.queryBroadcastReceivers(new Intent(Intent.ACTION_BOOT_COMPLETED).setPackage(up), 0).isEmpty()
+                        || !pm.queryBroadcastReceivers(new Intent(Intent.ACTION_LOCKED_BOOT_COMPLETED).setPackage(up), 0).isEmpty();
+            } catch (Throwable t) {
+                unread = true;
+            }
+            long now = android.os.SystemClock.elapsedRealtime();
+            ReplacedPkgs.note(ours, boot, unread, now);
+            android.util.Log.i("NowhereChooser", "replaced: " + (unread ? "unread" : ours ? "ours" : "store")
+                    + " boot_receiver=" + (boot ? 1 : 0) + " (" + ReplacedPkgs.reportValue(now) + ") (NWP-20270104-09)");
+        } catch (Throwable ignore) {}
     }
 
     /** NWP-20261119-10 (backlog row "A periodic seal's `#apps` staging spends two to three minutes staging nothing:

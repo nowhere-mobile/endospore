@@ -592,3 +592,166 @@ func TestColdLockAbandonedLateStepsNeedAnAbandonedOp(t *testing.T) {
 		t.Errorf("%d waiter(s) started with no abandoned op recorded, want 0", n)
 	}
 }
+
+// NWP-20270101-02 (Q183, "every step runs"): the waiter also re-runs locrelease, mdrelease, dtrelease and coldsweep
+// when they answered busy behind the abandoned op, in the teardown's order: btpark, locrelease, mdrelease, dtrelease,
+// coldsweep, dropcaches. Cases L-l..L-o are the task's L-h..L-k (L-h and L-i above were already taken).
+
+var cllAllSix = []string{"btpark", "locrelease", "mdrelease", "dtrelease", "coldsweep", "dropcaches"}
+
+// cllWantName is the name slot each late step sends: the teardown's "coldlock" token for the three releases, "x" for
+// the rest.
+func cllWantName(op string) string {
+	switch op {
+	case "locrelease", "mdrelease", "dtrelease":
+		return "coldlock"
+	}
+	return "x"
+}
+
+func cllOps(c []cllCall) []string {
+	ops := make([]string, len(c))
+	for i, x := range c {
+		ops[i] = x.op
+	}
+	return ops
+}
+
+// L-l (the task's L-h). All six steps registered in a scrambled order; the instance stops: each runs once, in the
+// teardown's order, for user 10, with its own name and no passphrase.
+func TestColdLockAbandonedLateAllSixInTeardownOrder(t *testing.T) {
+	dest, st := cllDirect(t, claRunning)
+	late := cllSeams(t, dest, st, 5*time.Second)
+	for _, op := range []string{"dropcaches", "coldsweep", "dtrelease", "mdrelease", "locrelease", "btpark"} {
+		coldLockLateStep(dest, "10", op)
+	}
+	if n := coldLockLateStarts.Load(); n != 1 {
+		t.Errorf("%d waiter(s) started for six busy steps of user 10, want 1", n)
+	}
+	st.setScript(claStopped)
+	if !clwWaitFor(2*time.Second, func() bool { return coldLockLateActive.Load() == 0 }) {
+		t.Fatal("the waiter did not end within 2s of the abandoned op stopping")
+	}
+	c := late.snapshot()
+	if got := strings.Join(cllOps(c), ","); got != strings.Join(cllAllSix, ",") {
+		t.Fatalf("re-run steps = %s, want %s, once each", got, strings.Join(cllAllSix, ","))
+	}
+	for _, x := range c {
+		if x.uid != "10" || x.pass != "" || x.seSecret != "" || x.name != cllWantName(x.op) {
+			t.Errorf("%s re-ran with uid=%q name=%q pass=%q seSecret=%q, want uid 10, name %q, no passphrase, no secret",
+				x.op, x.uid, x.name, x.pass, x.seSecret, cllWantName(x.op))
+		}
+	}
+	clwWaitFor(time.Second, func() bool { return strings.Contains(late.log.String(), "OK EVICTED") })
+	log := late.log.String()
+	for _, op := range cllAllSix {
+		if !strings.Contains(log, cllLine(op, "OK")) {
+			t.Errorf("missing log line %q; log:\n%s", cllLine(op, "OK"), log)
+		}
+	}
+}
+
+// L-m (the task's L-i). locrelease answers busy on its first re-run: the pass stops there, and the next poll runs
+// locrelease again and then the rest. No step runs again after its OK.
+func TestColdLockAbandonedLateBusyStepStopsThePass(t *testing.T) {
+	dest, st := cllDirect(t, claRunning)
+	late := cllSeams(t, dest, st, 5*time.Second)
+	coldLockAbandonedPoll = time.Second // the first pass is judged well before the next poll can run
+	late.ret = func(op string, nth int) string {
+		if op == "locrelease" && nth == 1 {
+			return workerBusy
+		}
+		return ""
+	}
+	for _, op := range cllAllSix {
+		coldLockLateStep(dest, "10", op)
+	}
+	st.setScript(claStopped)
+	if !clwWaitFor(2500*time.Millisecond, func() bool { return len(late.snapshot()) >= 2 }) {
+		t.Fatalf("the first pass did not reach locrelease; calls: %+v", late.snapshot())
+	}
+	time.Sleep(100 * time.Millisecond)
+	if got := strings.Join(cllOps(late.snapshot()), ","); got != "btpark,locrelease" {
+		t.Errorf("first pass = %s, want btpark,locrelease (busy) and nothing after it", got)
+	}
+	if !clwWaitFor(3*time.Second, func() bool { return coldLockLateActive.Load() == 0 }) {
+		t.Fatal("the waiter did not end")
+	}
+	want := "btpark,locrelease,locrelease,mdrelease,dtrelease,coldsweep,dropcaches"
+	if got := strings.Join(cllOps(late.snapshot()), ","); got != want {
+		t.Errorf("re-run steps = %s, want %s", got, want)
+	}
+}
+
+// L-n (the task's L-j). Each of the four teardown call sites registers its op when it answered busy behind an
+// abandoned RW op, and starts no waiter when it answered OK.
+func TestColdLockAbandonedLateCallSitesRegister(t *testing.T) {
+	prevW := coldLockWorker
+	prevL, prevM, prevD := locGlobalsSupported, mobileDataSupported, devTogglesSupported
+	t.Cleanup(func() {
+		coldLockWorker = prevW
+		locGlobalsSupported, mobileDataSupported, devTogglesSupported = prevL, prevM, prevD
+	})
+	locGlobalsSupported = func() bool { return true }
+	mobileDataSupported = func() bool { return true }
+	devTogglesSupported = func() bool { return true }
+	sites := []struct {
+		op   string
+		call func(dest string)
+	}{
+		{"locrelease", func(dest string) { releaseLocAtLock(dest, "10") }},
+		{"mdrelease", func(dest string) { releaseMobileDataAtLock(dest, "10") }},
+		{"dtrelease", func(dest string) { releaseDevTogglesAtLock(dest, "10") }},
+		{"coldsweep", func(dest string) { sweepMediaAtLock(dest, "x", "", "10") }},
+	}
+	for _, s := range sites {
+		for _, reply := range []string{workerBusy, "OK"} {
+			t.Run(s.op+"/"+reply, func(t *testing.T) {
+				dest, st := cllDirect(t, claRunning)
+				late := cllSeams(t, dest, st, 5*time.Second)
+				asked := 0
+				coldLockWorker = func(dest, op, name, pass, uid, se string, rwHeld bool) string {
+					asked++
+					return reply
+				}
+				s.call(dest)
+				if asked != 1 {
+					t.Fatalf("control: %s dispatched %d op(s), want 1", s.op, asked)
+				}
+				if reply == "OK" {
+					if n := coldLockLateStarts.Load(); n != 0 {
+						t.Errorf("%d waiter(s) started although %s answered OK", n, s.op)
+					}
+					return
+				}
+				if n := coldLockLateStarts.Load(); n != 1 {
+					t.Errorf("%d waiter(s) started for a busy %s, want 1", n, s.op)
+				}
+				st.setScript(claStopped)
+				if !clwWaitFor(2*time.Second, func() bool { return coldLockLateActive.Load() == 0 }) {
+					t.Fatal("the waiter did not end within 2s of the abandoned op stopping")
+				}
+				c := late.snapshot()
+				if len(c) != 1 || c[0].op != s.op || c[0].uid != "10" || c[0].pass != "" {
+					t.Errorf("re-run steps = %+v, want one %s for user 10 with no passphrase", c, s.op)
+				}
+			})
+		}
+	}
+}
+
+// L-o (the task's L-k). An op outside the late list registers nothing and starts no waiter.
+func TestColdLockAbandonedLateOtherOpIgnored(t *testing.T) {
+	dest, st := cllDirect(t, claRunning)
+	cllSeams(t, dest, st, 5*time.Second)
+	coldLockLateStep(dest, "10", "kspark")
+	if n := coldLockLateStarts.Load(); n != 0 {
+		t.Errorf("%d waiter(s) started for kspark, want 0", n)
+	}
+	coldLockLateMu.Lock()
+	_, pending := coldLockLateByUID["10"]
+	coldLockLateMu.Unlock()
+	if pending {
+		t.Error("kspark left a pending entry for user 10")
+	}
+}

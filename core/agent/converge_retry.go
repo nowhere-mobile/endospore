@@ -425,6 +425,8 @@ type convergeRun struct {
 	old                          chunkManifest     // the stored manifest the walk read
 	val                          string            // the head value the first attempt wrote
 	vault                        bool              // a vault-shaped head: rebuilt from the re-read vault
+	landed                       *chunkManifest    // NWP-20270102-20: the manifest a landed retry published, else nil
+	asks                         map[string]int64  // NWP-20270102-20: the local release asks the seal read (bare vault), unfiltered
 }
 
 // retake is this scope's verdict over a re-read head: the unit verdicts (convergeRetake for the data scopes,
@@ -462,7 +464,9 @@ func (c *convergeRun) retake(rm chunkManifest) (convergeRetaken, bool) {
 		return rt, false
 	}
 	rt.won = rm.PkgBy
-	rt.m = convergeRetakeShared(c.plan.scope, c.old, rt.m, rm, deviceUnitID(), deviceLabel(), time.Now().Unix())
+	unit, now := deviceUnitID(), time.Now().Unix()
+	rt.m = convergeRetakeShared(c.plan.scope, c.old, rt.m, rm, unit, deviceLabel(), now)
+	rt.m.Asks = convergeRetakeAsks(c.plan.scope, rm, rt.m.Claims, unit, c.asks, now)
 	return rt, true
 }
 
@@ -518,7 +522,8 @@ func convergeRetakeOther(rt *convergeRetaken, own map[string]bool, rm chunkManif
 // head, so a retry never reverts what the winner published there:
 //   - Claims and Labels (bare vault only, where the seal writes them): by the seal's own rules, claimsToPublish and
 //     labelsToPublish, from the re-read head's maps and the claims this unit held in the walked manifest. Another
-//     unit's live claim and its label survive; this unit's claims are refreshed.
+//     unit's live claim and its label survive; this unit's claims are refreshed. Asks are rebuilt beside this
+//     function, by convergeRetakeAsks.
 //   - Gone: a three-way merge. The re-read head's map, plus every entry this push added or changed, minus every
 //     entry this push dropped, each against the head the walk read.
 //
@@ -556,6 +561,18 @@ func convergeRetakeShared(scope string, old, m, rm chunkManifest, unit, label st
 		m.Gone = gone
 	}
 	return m
+}
+
+// convergeRetakeAsks rebuilds the release requests (NWP-20270102-20) over the re-read head rm by the seal's own rule,
+// releaseReqsToPublish: another unit's live request in rm survives, and this unit's are rebuilt from asks, the local
+// list the seal parsed, against claims, the claims the retry publishes. It never starts from the walked manifest's
+// requests: the first attempt filtered those against the head it read, so an ask that lost to another unit's request
+// there (first asker wins) would stay lost after that unit withdrew. A scoped push publishes none (the one home).
+func convergeRetakeAsks(scope string, rm chunkManifest, claims map[string]appClaim, unit string, asks map[string]int64, now int64) map[string]releaseReq {
+	if scope != "" {
+		return nil
+	}
+	return releaseReqsToPublish(rm.Asks, unit, asks, claims, now)
 }
 
 // convergeSameLines reports whether two package indexes hold the same lines.
@@ -999,6 +1016,8 @@ func (c *convergeRun) after(flushed bool) string {
 		})
 		if res.landed {
 			val = res.val
+			lm := m
+			c.landed = &lm             // the seal's asks report reads the head that landed, not the walked one
 			setPushStaleRefusal(false) // this push's refusal is replaced by the head that landed
 		} else {
 			setPushStaleRefusal(true) // the refusal stands as it was: main exits exitSealRefused

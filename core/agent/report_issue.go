@@ -1738,6 +1738,13 @@ func buildIssueReportWith(name string, deviceScope bool, note string, extra map[
 		}
 		status[k] = v
 	}
+	// NWP-20270102-23: the CPU numbering (cpu_n, cpu_capacity, cpu_maxfreq_khz, cpu_read) and the dex2oat thread and
+	// CPU-set properties (dex2oat_props), at EVERY scope (report_cpu.go). They are device facts with no session,
+	// profile, app or path. Digits, commas and fixed words only, so they skip statusValue: its digit backstop
+	// (reIssueDigits) would rewrite each 7-digit kHz value to <num>.
+	for k, v := range cpuTopologyMarker() {
+		status[k] = v
+	}
 	// NWP-20261117-28: Android's own record of why the phone booted, at EVERY scope including the gate. The
 	// last_reboot_* keys above are Nowhere's record only. A reset that no Nowhere path issued leaves them stale:
 	// frankel's reboot of 2026-10-28 had ro.boot.bootreason=reset,warm,ecc_ras_error, and the next report named an
@@ -2082,9 +2089,11 @@ func handleReportIssue(conn net.Conn, dest, reqLine string) {
 	mergeGmsExits(rep.Status, func() string { return fetchGmsExits(dest, name, uid) }, dest, deviceScope)
 	// NWP-20261208-06: session scope only; the fetch waits at most mediaExitsWait.
 	mergeMediaExits(rep.Status, func() string { return fetchMediaExits(dest, name, uid) }, dest, deviceScope)
-	mergeHealth(rep.Status, uid, deviceScope)        // NWP-20261201-08: session scope only, this session's uid only
-	mergeMediaIO(rep.Status, dest, uid, deviceScope) // NWP-20261205-08: session scope only, this session's uid only
-	mergeCredChange(rep.Status, dest, deviceScope)   // NWP-20261208-05: session scope only, the signed-in profile only
+	mergeHealth(rep.Status, uid, deviceScope)          // NWP-20261201-08: session scope only, this session's uid only
+	mergeSaveKinds(rep.Status, dest, deviceScope)      // NWP-20270103-05: session scope only, this session's records only
+	mergeMediaIO(rep.Status, dest, uid, deviceScope)   // NWP-20261205-08: session scope only, this session's uid only
+	mergeMediaZero(rep.Status, dest, uid, deviceScope) // NWP-20270102-05: session scope only, this session's uid only
+	mergeCredChange(rep.Status, dest, deviceScope)     // NWP-20261208-05: session scope only, the signed-in profile only
 
 	if req.Preview {
 		// "View what's sent": hand the chooser the EXACT scrubbed bytes to show the user before they consent.

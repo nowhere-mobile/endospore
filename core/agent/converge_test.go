@@ -1035,6 +1035,55 @@ func TestConvergeAppsMovedOutsideVerdict(t *testing.T) {
 	cvWant(t, b, "#apps", "com.a.x", "A #apps")
 }
 
+// §9.1, "absent in remote, present in base": A's #apps head no longer lists Y and its Gone does not name it. Absence
+// is not a deletion, so B's #apps plan keeps B's line of Y (no apps-moved doubt, no STALE BASE refusal) and carries
+// A's stored line of X.
+func TestConvergeAppsAbsentRemoteKeepsLocal(t *testing.T) {
+	ps := cvAppsWorld(t, "cvappsabsent", "com.a.x", "com.b.y")
+	a, b := ps[0], ps[1]
+	a.change("com.a.x", "A", "", "#de", "#keys", "#apps")
+	os.RemoveAll(filepath.Join(a.dirs["#apps"], "com.b.y"))
+	a.write("#apps", appManifestRel, cvAppsLines(map[string]int{"com.a.x": 2}))
+	a.save("ar1", "", "#de", "#keys")
+	// A's drop list names Y, so the carry does not re-emit Y's stored line. There is no gone list, so Gone stays empty.
+	t.Setenv("NOWHERE_DROP_LIST", filepath.Join(t.TempDir(), "drop.list"))
+	if err := os.WriteFile(os.Getenv("NOWHERE_DROP_LIST"), []byte("com.b.y\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	a.save("ar1", "#apps")
+	os.Unsetenv("NOWHERE_DROP_LIST")
+	a.do(func() {
+		key, mb, _, ok := resolveKeyHead(a.base, a.name+"#apps", a.pass)
+		if !ok {
+			t.Fatal("A's #apps head is not readable")
+		}
+		pt := unseal(key, mb)
+		var m chunkManifest
+		if !bytes.HasPrefix(pt, cdcMagic) || json.Unmarshal(pt[len(cdcMagic):], &m) != nil {
+			t.Fatal("A's #apps head is not a CDC manifest")
+		}
+		if _, has := m.Apps["com.b.y"]; has || len(m.Gone) != 0 || m.Apps["com.a.x"] == "" {
+			t.Fatalf("A's #apps head must list X only, with an empty Gone: apps=%v gone=%v", m.Apps, m.Gone)
+		}
+	})
+	b.change("com.b.y", "B", "", "#de", "#keys", "#apps")
+	b.write("#apps", appManifestRel, cvAppsLines(map[string]int{"com.a.x": 1, "com.b.y": 3}))
+	b.save("ar2", "", "#de", "#keys")
+	r, l := b.sealIn("ar2", "#apps")
+	if ln := cvLine(l, "apps"); strings.Contains(ln, "apps-moved") {
+		t.Fatalf("an app absent from the stored head, not named in Gone, is doubt: %q\n%s", ln, l)
+	}
+	if r != "" || strings.Contains(l, "SEAL REFUSED") {
+		t.Fatalf("B's #apps push was refused: %s\n%s", r, l)
+	}
+	m := b.stored("#apps", appManifestRel)
+	if !strings.Contains(m, "com.a.x\t2\t") || !strings.Contains(m, "com.b.y\t3\t") {
+		t.Fatalf("B's #apps head does not hold the stored line of X and B's line of Y: %q", m)
+	}
+	cvWant(t, b, "#apps", "com.a.x", "A #apps")
+	cvWant(t, b, "#apps", "com.b.y", "B #apps")
+}
+
 // The #apps half of the carried check (RF-005): the exempt push is published only when every remote-side app holds the
 // stored line in the index it publishes and every stored file of it was carried with the stored chunk hashes.
 func TestConvergeAppsCarryCheck(t *testing.T) {

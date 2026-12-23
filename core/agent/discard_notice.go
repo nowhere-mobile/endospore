@@ -13,7 +13,9 @@ package main
 // WHO WON A UNIT. A data scope's head carries PkgBy: unit -> the label (deviceLabel()) of the phone whose LOCAL change
 // produced the unit's digest. convergePkgBy writes it at the seal's assembly, with the flag on only: this phone's
 // label for a unit taken local whose digest moved from the base, and the stored head's entry for a unit taken remote
-// or unchanged. Off and measure write no pby key, so their heads are byte-identical to slice 1b's.
+// or unchanged. Off and measure write no pby key, so their heads are byte-identical to slice 1b's. A `#sys` head
+// (NWP-20261231-01) has no plan: the scope is one unit (docs/multi-device-convergence.md section 3.1), so with the flag
+// on its head carries {"#sys": this phone's label}, the phone that published it; no pby key when the label is "".
 //
 // THE RECORD. One per profile, at hex(HMAC-SHA256(dk, "nowhere-discard-notice-v1")), sealed under the profile's DK
 // (skip_notice.go's pattern): the gateway sees an opaque address and ciphertext, nothing new. Its body is
@@ -21,10 +23,10 @@ package main
 // minute. No profile name, no device unit id and no scope list. At most discardNoticeMax entries; the newest stay.
 //
 // WRITING IT. After a push whose round appended discards to the session's discard list (converge.go) and whose head
-// landed, the new entries are merged into the stored record, in the record's own cap bracket under recovered(). Never
-// for measure or off, never when the profile's recovery entry point is tombstoned, never when the fence blocks. The
-// write arms expectRef on what it read: a refused (moved) record is read, merged and written once more. A failure
-// never changes the seal's verdict or exit.
+// landed (or a refused push that listed the `#sys` entry, below), the new entries are merged into the stored record,
+// in the record's own cap bracket under recovered(). Never for measure or off, never when the profile's recovery entry
+// point is tombstoned, never when the fence blocks. The write arms expectRef on what it read: a refused (moved) record
+// is read, merged and written once more. A failure never changes the seal's verdict or exit.
 //
 // THE VERBS (each behind skipNoticeSession's gate; every refusal reads NONE):
 //   - GET-DISCARD-NOTICE: the stored entries later than the shown record, one line each, then END.
@@ -36,15 +38,25 @@ package main
 // One line per entry: "<unit>\t<won>\t<lost>\t<minute>". won and lost are the raw labels passed through the
 // 2026-09-12 rule against THIS phone's label: the label when it differs, "" when it is the same or unknown.
 //
-// RECORD KINDS (NWP-20261227-04, §9.5 "Record kinds in the notice"): a unit is a package name, or "#<kind>:<n>" for
-// n per-record edits of one kind that this phone lost (recVerdictT.Discard's length), kind contact or event, n 1-99999
-// decimal. A '#' never starts a package name, so an older chooser drops that line and shows the rest. The entry rides
-// discardNoticeEntry.U like any unit: the record, the merge and the wire are unchanged. It names a kind and a count,
-// never a record. discardNoticeRecordEntry builds one; its caller is the records' save (NWP-20261230-03, §9.5 "Record
-// kinds, wired"): rec-save contact and event write their count to a pending file beside the discard list
-// (recDiscardPendingFile), and the `#rec` push that publishes that save moves it into the list once its head landed
-// and before recordAfterPush reads the list (discardNoticeMoveRecPending), so the same push seals it and
-// GET-DISCARD-NOW tells it. A refused or unlanded push leaves it; the next save's rec-save replaces it.
+// RECORD KINDS (NWP-20261227-04, §9.5 "Record kinds in the notice"): a unit is a package name, "#sys" (below), or
+// "#<kind>:<n>" for n per-record edits of one kind that this phone lost (recVerdictT.Discard's length), kind contact or
+// event, n 1-99999 decimal. A '#' never starts a package name, so an older chooser drops that line and shows the rest.
+// The entry rides discardNoticeEntry.U like any unit: the record, the merge and the wire are unchanged. It names a kind
+// and a count, never a record. discardNoticeRecordEntry builds one; its caller is the records' save (NWP-20261230-03,
+// §9.5 "Record kinds, wired"): rec-save contact and event write their count to a pending file beside the discard list
+// (recDiscardPendingFile), and the `#rec` push that publishes that save moves it into the list once its head landed and
+// before recordAfterPush reads the list (discardNoticeMoveRecPending), so the same push seals it and GET-DISCARD-NOW
+// tells it. A refused or unlanded push leaves it; the next save's rec-save replaces it.
+//
+// `#sys` (NWP-20261231-01, section 9.5 "`#sys` in the notice"): the account data is one first-wins unit, so with the
+// flag on a stale `#sys` base is refused before the walk (NWP-20261230-10, main.go) and this phone's copy is discarded.
+// That refusal lists ONE entry, unit "#sys", scope word sys, in the session's discard list
+// (discardNoticeSysRefused): the winner is the stored head's PkgBy["#sys"] ("" for a head sealed before this slice:
+// "your other device"), the loser this phone's label. A refused `#sys` push never advances the session's base, so
+// every later `#sys` push of the session is refused too: a list that already holds a `#sys` line gets no second one.
+// The push that listed it seals it into the record although it was refused (discardNoticePending.sysTell): the
+// stored `#sys` head that beat this phone is already the published one. A chooser that does not know the unit drops
+// the line; ConvergeSwap never swaps `#sys`.
 //
 // NOT HERE: the chooser's notification and sign-in notice (words by mockup), and the swap of the live copy.
 //
@@ -132,7 +144,16 @@ func discardNoticeShownRef(dk []byte) string { return discardNoticeHMAC(dk, disc
 // convergePkgBy is the head's PkgBy for a data-scope seal with the flag on; nil otherwise (no pby key). sum and idx
 // are the digests this seal publishes; oldM is the stored head the push read.
 func convergePkgBy(p *convergePlan, profile, pass string, sum map[string]string, idx bool, oldM chunkManifest) map[string]string {
-	if p == nil || p.mode != cvOn || p.scope == "#apps" || !idx || len(sum) == 0 {
+	if p == nil {
+		// NWP-20261231-01: `#sys` has no plan (convergeScopeOn); its head names the phone that published the scope.
+		if _, sc := convergeSplit(profile); sc == "#sys" && convergeMode() == cvOn {
+			if me := deviceLabel(); me != "" {
+				return map[string]string{"#sys": me}
+			}
+		}
+		return nil
+	}
+	if p.mode != cvOn || p.scope == "#apps" || !idx || len(sum) == 0 {
 		return nil
 	}
 	bsum, hasB := p.bsum, p.bsum != nil
@@ -271,6 +292,7 @@ type discardNoticePending struct {
 	base, profile, pass string
 	from                int64 // the discard list's size when the push started
 	landed              bool  // the push's head PUT landed (capAfterPublish)
+	sysTell             bool  // this push's stale `#sys` refusal listed the session's `#sys` entry (NWP-20261231-01)
 }
 
 // discardNoticeBegin is taken at the top of pushProfile: nil unless NOWHERE_CONVERGE=1 and the push has state.
@@ -293,11 +315,55 @@ func (dn *discardNoticePending) headLanded() {
 	}
 }
 
+// sysRefusalListed marks that this push listed the session's `#sys` entry (discardNoticeSysRefused): recordAfterPush
+// seals it although the push was refused.
+func (dn *discardNoticePending) sysRefusalListed() {
+	if dn != nil {
+		dn.sysTell = true
+	}
+}
+
+// discardNoticeSysRefused lists the session's `#sys` entry after a stale `#sys` base was refused with the flag on
+// (NWP-20261231-01): one line in convergeAppendDiscards' format, unit "#sys", the winner the stored head's
+// PkgBy["#sys"] ("" when absent), the loser this phone's label. It writes nothing and returns false when the flag is
+// not on, when there is no list path, or when the list already holds a `#sys` line (once per session). true only when
+// the whole line was appended. A failure prints one fixed line; the refusal's verdict never changes.
+func discardNoticeSysRefused(bare, pass string, oldM chunkManifest) bool {
+	if convergeMode() != cvOn {
+		return false
+	}
+	f := discardListFile(bare, pass)
+	if f == "" {
+		return false
+	}
+	if b, err := os.ReadFile(f); err == nil {
+		for _, ln := range strings.Split(string(b), "\n") {
+			if u, _, _ := strings.Cut(ln, "\t"); u == "#sys" {
+				return false
+			}
+		}
+	}
+	w, _ := json.Marshal(oldM.PkgBy["#sys"])
+	l, _ := json.Marshal(deviceLabel())
+	line := fmt.Sprintf("#sys\tsys\t%d\t%s\t%s\n", discardNoticeNow().Unix()/60, w, l)
+	if err := os.MkdirAll(filepath.Dir(f), 0o700); err == nil {
+		if fh, err := os.OpenFile(f, os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0o600); err == nil {
+			_, werr := fh.WriteString(line)
+			if cerr := fh.Close(); werr == nil && cerr == nil {
+				return true
+			}
+		}
+	}
+	fmt.Println("push: discard notice not listed (could not write)")
+	return false
+}
+
 // recordAfterPush runs after capFlush (registered before it): the entries this push appended, merged into the record
-// when the head landed. It never changes the push's verdict. Its name is unique in the package on purpose:
+// when the head landed, or when this push listed the session's `#sys` entry (sysTell) although it was refused. It never
+// changes the push's verdict. Its name is unique in the package on purpose:
 // TestNoBracketOpensInsideABracket follows calls by name, and a shared name such as finish joins other call chains.
 func (dn *discardNoticePending) recordAfterPush(refused bool) {
-	if dn == nil || !dn.landed || refused {
+	if dn == nil || (!dn.sysTell && (!dn.landed || refused)) {
 		return
 	}
 	bare, scope := convergeSplit(dn.profile)

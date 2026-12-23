@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # test-tel-wire-java.sh [--mutate] -- NWP-20261022-11: the chooser half of the v2 SEAL-TEL wire, EXECUTED. Runs
-# core/chooser/tests/tel-wire: TelArrival's telRequest, arrival ids, parse and untilAnswered, lifted by name from the
-# real source and compiled under plain javac, against core/agent/testdata/tel-wire-v2.txt -- the fixture the daemon's
+# core/chooser/tests/tel-wire: TelArrival's telRequest, arrival ids, parse, untilAnswered, untilCap, sealDeadlineMs and
+# confirmsArrival and sleepUntil (with the seal-deadline constants), lifted by name from the real source and compiled under plain
+# javac, against core/agent/testdata/tel-wire-v2.txt -- the fixture the daemon's
 # Go test (core/agent/tel_wire_contract_test.go) reads too, so the two sides are checked against each other and not
 # only against pins of their own text (core/chooser/test-tel-seal.sh pins TelArrival byte for byte and executes nothing).
 # A retry is shown to resend the identical request, which is what lets the daemon seal a repeated arrival once.
@@ -72,6 +73,23 @@ if [ "$MUTATE" = yes ] && [ "$rc" = 0 ]; then
   mutate "J2 parse sets partial from STRIPPED" 's/"PARTIAL".equals(f\[i\])/"STRIPPED".equals(f[i])/'
   mutate "W2 parse drops OWNER's vis" 's/if (f.length > 1) r.vis = f\[1\];/if (f.length > 1 \&\& !"OWNER".equals(f[0])) r.vis = f[1];/'
   mutate "W3 parse drops NONE's vis" 's/if (f.length > 1) r.vis = f\[1\];/if (f.length > 1 \&\& !"NONE".equals(f[0])) r.vis = f[1];/'
+  # NWP-20270102-09: a text's cap, and which late answer withdraws its loss notice
+  mutate "T1 confirmsArrival confirms a partial" 's/if ("OK".equals(r.kind)) return !r.partial;/if ("OK".equals(r.kind)) return true;/'
+  mutate "T2 confirmsArrival confirms ERR" 's/if (r == null) return false;/if (r == null) return false; if ("ERR".equals(r.kind)) return true;/'
+  mutate "T3 confirmsArrival confirms UNRESOLVED and FULL" \
+    's/return "OWNER".equals(r.kind) || "NONE".equals(r.kind) || "REMOVED".equals(r.kind);/return !"ERR".equals(r.kind);/'
+  mutate "T4 the text cap is 60 s" 's/static final long SMS_NOTICE_CAP_MS = 10 \* 60_000L;/static final long SMS_NOTICE_CAP_MS = 60_000L;/'
+  mutate "T5 sealDeadlineMs ignores the kind" 's/return "sms".equals(kind) ? SMS_NOTICE_CAP_MS : SEAL_DEADLINE_MS;/return SEAL_DEADLINE_MS;/'
+  # RF-001: a text's final failure is held to its cap, and its last interval is tried (TelArrival.untilCap)
+  mutate "T6 untilCap returns FULL and UNRESOLVED at once" \
+    's/if (r != null \&\& !"ERR".equals(r.kind) \&\& !"UNRESOLVED".equals(r.kind) \&\& !"FULL".equals(r.kind)) return r;/if (r != null \&\& !"ERR".equals(r.kind)) return r;/'
+  mutate "T7 untilCap makes no attempt at the cap" 's/final Reply at = untilAnswered(req, timeoutMs, stamp(), iccid);/final Reply at = null;/'
+  mutate "T8 untilCap does not wait for the cap" 's/if (!sleepUntil(cap)) return r;//'
+  mutate "T9 untilCap sends FULL and UNRESOLVED again" 's|if (r != null \&\& !"ERR".equals(r.kind)) return r; // UNRESOLVED or FULL: final, held to the cap||'
+  # RF-002: the waits count elapsed time, so a suspended phone does not stretch a text's cap (TelArrival.sleepUntil)
+  mutate "T10 sleepUntil is one awake-time sleep" 's/SystemClock.sleep(Math.min(left, WAIT_STEP_MS));/SystemClock.sleep(left);/'
+  mutate "T11 the wait step is the whole cap" 's/static final long WAIT_STEP_MS = 5_000L;/static final long WAIT_STEP_MS = 600_000L;/'
+  mutate "T12 sleepUntil sleeps a step for a passed deadline" 's/for (long left; (left = deadline - stamp()) > 0; ) {/try { SystemClock.sleep(WAIT_STEP_MS); } catch (InterruptedException ie) { return false; } for (long left; (left = deadline - stamp()) > 0; ) {/'
 fi
 
 echo

@@ -19,7 +19,7 @@ ROAMD=../vendor-common/bin/nowhere_roamd.sh
 # rmline <roamd>: the in arm's rm names lastsave.<uid> and its three tag files, by name, with no glob.
 rmline() {
   local f="$1" want n
-  want='    case "$uid" in '"''"'|*[!0-9]*) ;; *) rm -f "$STATE/lastsave.$uid" "$STATE/lastsave.$uid".rnd.vault "$STATE/lastsave.$uid".rnd.de "$STATE/lastsave.$uid".rnd.media 2>/dev/null'
+  want='    case "$uid" in '"''"'|*[!0-9]*) ;; *) rm -f "$STATE/lastsave.$uid" "$STATE/lastsave.$uid".rnd.vault "$STATE/lastsave.$uid".rnd.de "$STATE/lastsave.$uid".rnd.media "$STATE/mediazero.$uid" 2>/dev/null'
   n=$(grep -cxF -- "$want" "$f")
   if [ "$n" = 1 ]; then
     echo "  ok    the in arm removes lastsave.<uid> and its three round tags by name"
@@ -91,7 +91,7 @@ s1=$(mktemp -p "$W" roamd.XXXX)
 if python3 -I - "$ROAMD" "$s1" <<'PY'
 import sys
 s = open(sys.argv[1]).read()
-old = ' "$STATE/lastsave.$uid".rnd.vault "$STATE/lastsave.$uid".rnd.de "$STATE/lastsave.$uid".rnd.media 2>/dev/null'
+old = ' "$STATE/lastsave.$uid".rnd.vault "$STATE/lastsave.$uid".rnd.de "$STATE/lastsave.$uid".rnd.media "$STATE/mediazero.$uid" 2>/dev/null'
 if old not in s:
     sys.exit(1)
 open(sys.argv[2], 'w').write(s.replace(old, ' 2>/dev/null', 1))

@@ -1,0 +1,8 @@
+version 0.5.66
+previous 0.5.65
+- Signing in and signing out show the time left, and say when it is taking longer than usual.
+- In Apps this device is holding, Ask another phone to let go of an app; a notice says when it can open here.
+- The Auto sweep waits while the phone is hot, and app installs compile on the small cores, so the phone runs cooler.
+- Saves leave out app caches, so each backup uploads less, and Back up now shows its progress until the save lands.
+- Pausing the Auto sweep stops Play Store installs too, and a text that looked unsaved is retried before you are warned.
+- The sign-in screen's pull-down ignores short brushes, its brightness bar matches the screen, and it fits the largest text.

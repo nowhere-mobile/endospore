@@ -18,9 +18,23 @@
 #   S4  "HEAT-TRACE\n" is sent at exactly one place in the chooser, the watcher's literal-first send, in try/catch.
 #   S5  sweepLive comes from the one GET-SWEEP read of the tick, which the rescan hold reuses; landerLive is
 #       MediaStatus.restoring(restLine) != null.
+# NWP-20270104-02 adds the sweep's thermal pacing: ThermalPace is compiled with tests/heat-trace ALONE and its cases
+# EXECUTED (T1-T6), then UnarchiveService's call and heatPace, and SweepStall's bound, are checked the same way (S6-S10):
+#   T1  status 0 and 1 go now (0).
+#   T2  status 2..6 wait POLL_MS (15 s) at waited 0.
+#   T3  the last poll is cut to MAX_WAIT_MS - waited; waited >= MAX_WAIT_MS (3 min) goes now.
+#   T4  a failed read (-1, or 7) goes now: it never holds the sweep.
+#   T5  MAX_WAIT_MS is below 5 minutes (SweepStall.STALL_MS).
+#   T6  a fake status sequence 3, 3, 2, 1 waits 45 s and stops at the 1.
+#   S6  the per-app loop's first statement is `if (i > 0 && busyTries == 0) heatPace(i + 1, work.size());`.
+#   S7  heatPace calls getCurrentThermalStatus at exactly one call site, inside try/catch, with -1 on a throw.
+#   S8  heatPace's loop stops on SignOutGate.begun(), SweepHold.held() and SweepStall.abandoned(), calls
+#       stepProgress() and re-asserts the interrupt in its catch.
+#   S9  heatPace's log line concatenates no pkg variable: numbers only.
+#   S10 SweepStall.STALL_MS is 5L * 60 * 1000, the premise of the 3-minute bound.
 #
 # It needs a JDK, and it FAILS when there is none. javac/java come from PATH, then the build VM's prebuilt JDK 21.
-# --mutate re-runs it against broken copies of HeatTrace and ChooserActivity, each of which must FAIL a named check. A
+# --mutate re-runs it against broken copies of HeatTrace, ThermalPace, ChooserActivity and UnarchiveService, each of which must FAIL a named check. A
 # mutant that does not apply (INERT) or does not compile (BROKEN) counts as a failure, never a pass.
 #
 #   bash test-heat-trace-java.sh            # the cases and the source checks
@@ -45,13 +59,19 @@ trap 'rm -rf "$W"' EXIT
 "$JAVAC" -version 2>&1 | sed 's/^/using /' # proves which compiler ran
 CH=core/chooser/src/com/nowhere/chooser
 CASES=$ROOT/core/chooser/tests/heat-trace/HeatTraceCases.java
+TCASES=$ROOT/core/chooser/tests/heat-trace/ThermalPaceCases.java
 
-# cases <root>: compile <root>'s HeatTrace with the cases into a fresh dir and run them.
+# cases <root>: compile <root>'s HeatTrace with its cases, and <root>'s ThermalPace with its cases, each into a fresh
+# dir, and run both. 3 when either does not compile.
 cases() {
-  local d
+  local d t rc=0
   d=$(mktemp -d -p "$W")
+  t=$(mktemp -d -p "$W")
   "$JAVAC" -J-Djava.io.tmpdir="$W" -encoding UTF-8 -d "$d" "$1/$CH/HeatTrace.java" "$CASES" || return 3
-  "$JAVA" -Djava.io.tmpdir="$W" -cp "$d" com.nowhere.chooser.HeatTraceCases
+  "$JAVAC" -J-Djava.io.tmpdir="$W" -encoding UTF-8 -d "$t" "$1/$CH/ThermalPace.java" "$TCASES" || return 3
+  "$JAVA" -Djava.io.tmpdir="$W" -cp "$d" com.nowhere.chooser.HeatTraceCases || rc=1
+  "$JAVA" -Djava.io.tmpdir="$W" -cp "$t" com.nowhere.chooser.ThermalPaceCases || rc=1
+  return "$rc"
 }
 
 # code <file> <signature line>: the method from its signature to its closing `    }`, with whole-line comments dropped
@@ -105,6 +125,32 @@ sources() {
   return "$bad"
 }
 
+# pace <root>: S6-S10 over <root>'s UnarchiveService.java (sweepAuto's per-app loop and heatPace) and SweepStall.java.
+pace() {
+  local r=$1 sa hp ss bad=0
+  sa=$(code "$r/$CH/UnarchiveService.java" "    private void sweepAuto(boolean byHand) {")
+  hp=$(code "$r/$CH/UnarchiveService.java" "    private void heatPace(int i, int n) {")
+  ss=$(code "$r/$CH/SweepStall.java")
+  [ -n "$sa" ] || { echo "FAIL S6 sweepAuto not found"; bad=1; }
+  [ -n "$hp" ] || { echo "FAIL S7 heatPace not found"; echo "FAIL S8 heatPace not found"; echo "FAIL S9 heatPace not found"; bad=1; }
+  pin S6 "the per-app loop's first statement paces between two apps, never inside a busy retry" '
+    my $n = () = $c =~ /\bheatPace\(/g; exit 1 unless $n == 1;
+    exit((index($c, "for (int i = 0; i < work.size(); i++) { if (i > 0 && busyTries == 0) heatPace(i + 1, work.size()); if (SignOutGate.begun()) {") >= 0) ? 0 : 1);' <<<"$sa" || bad=1
+  pin S7 "heatPace reads getCurrentThermalStatus at one call site, in try/catch, -1 on a throw" '
+    my $n = () = $c =~ /getCurrentThermalStatus\(/g; exit 1 unless $n == 1;
+    exit(($c =~ /try \{ android\.os\.PowerManager pm = getSystemService\(android\.os\.PowerManager\.class\); status = pm == null \? -1 : pm\.getCurrentThermalStatus\(\); \} catch \(Throwable t\) \{ status = -1; \}/) ? 0 : 1);' <<<"$hp" || bad=1
+  pin S8 "heatPace stops on a sign-out, a Pause or Stop and the abandon, marks progress, re-asserts the interrupt" '
+    my $l = index($c, "long d = ThermalPace.next(status, waited); if (d == 0 || SignOutGate.begun() || SweepHold.held() || SweepStall.abandoned()) break; stepProgress(); try { Thread.sleep(d); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); break; } waited += d; }");
+    exit(($l >= 0) ? 0 : 1);' <<<"$hp" || bad=1
+  pin S9 "heatPace logs numbers only, never a package" '
+    my $n = () = $c =~ /android\.util\.Log\./g; exit 1 unless $n == 1;
+    exit 1 if $c =~ /\bpkg\b/;
+    exit((index($c, "if (waited > 0) android.util.Log.i(\"NowhereChooser\", \"#130 sweep: thermal pacing waited \" + (waited / 1000) + \"s before app \" + i + \"/\" + n + \" (status \" + first + \"..\" + last + \")\");") >= 0) ? 0 : 1);' <<<"$hp" || bad=1
+  pin S10 "SweepStall.STALL_MS is 5 minutes, the premise of ThermalPace.MAX_WAIT_MS" '
+    exit((index($c, "static final long STALL_MS = 5L * 60 * 1000;") >= 0) ? 0 : 1);' <<<"$ss" || bad=1
+  return "$bad"
+}
+
 # check <root>: 0 pass, 1 a failed check, 3 the cases did not compile.
 check() {
   local rc=0 crc
@@ -112,6 +158,7 @@ check() {
   [ "$crc" -eq 3 ] && return 3
   [ "$crc" -eq 0 ] || rc=1
   sources "$1" || rc=1
+  pace "$1" || rc=1
   return "$rc"
 }
 
@@ -142,4 +189,22 @@ mut "J2 the peak ignores the closing reading" "$H" 's/\n\s*if \(s > peak\) peak 
   || fails=$((fails+1))
 mut "J3 endAll not called on the uid change" "$C" 's/\n\s*heatSend\.accept\(heat\.endAll\(thermal, heatNow\)\);\n/\n/' S3 || fails=$((fails+1))
 mut "J4 the failed-read guard removed (a failed read becomes 0)" "$H" 's/\? FAILED : status;/? 0 : status;/' H4 || fails=$((fails+1))
+T=$CH/ThermalPace.java
+U=$CH/UnarchiveService.java
+mut "J5 pacing starts at status 3" "$T" 's/public static final int MODERATE = 2;/public static final int MODERATE = 3;/' T2 \
+  || fails=$((fails+1))
+mut "J6 the bound removed" "$T" 's/if \(waitedMs >= MAX_WAIT_MS\) return 0L;\n\s*return Math\.min\(POLL_MS, MAX_WAIT_MS - waitedMs\);/return POLL_MS;/' T3 \
+  || fails=$((fails+1))
+mut "J7 a failed read holds the sweep" "$T" 's/if \(status < MODERATE \|\| status > MAX_STATUS\) return 0L;/if (status >= 0 \&\& status < MODERATE) return 0L;/' T4 \
+  || fails=$((fails+1))
+mut "J8 the busyTries guard dropped from the call" "$U" 's/if \(i > 0 && busyTries == 0\) heatPace\(/if (i > 0) heatPace(/' S6 \
+  || fails=$((fails+1))
+mut "J9 the sign-out stop removed from heatPace" "$U" 's/if \(d == 0 \|\| SignOutGate\.begun\(\) \|\| SweepHold/if (d == 0 || SweepHold/' S8 \
+  || fails=$((fails+1))
+mut "J10 heatPace's catch swallows the interrupt" "$U" 's/catch \(InterruptedException ie\) \{ Thread\.currentThread\(\)\.interrupt\(\); break; \}\n(\s*)waited \+= d;/catch (InterruptedException ie) { break; }\n$1waited += d;/' S8 \
+  || fails=$((fails+1))
+mut "J11 stepProgress removed from heatPace" "$U" 's/SweepStall\.abandoned\(\)\) break;\n\s*stepProgress\(\);\n/SweepStall.abandoned()) break;\n/' S8 \
+  || fails=$((fails+1))
+mut "J12 SweepStall's stall bound changed (S10 is not inert)" "$CH/SweepStall.java" 's/static final long STALL_MS = 5L \* 60 \* 1000;/static final long STALL_MS = 2L * 60 * 1000;/' S10 \
+  || fails=$((fails+1))
 [ "$fails" -eq 0 ] && echo "== all mutations convicted" || { echo "== $fails mutation(s) not convicted"; exit 1; }

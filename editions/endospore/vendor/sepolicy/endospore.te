@@ -499,6 +499,15 @@ allow endospore_priv proc_pipe_conf:file r_file_perms;
 allow endospore_priv proc_stat:file { getattr open read };
 # roamd maps package -> uid from /data/system/packages.list for the per-package chown.
 allow endospore_priv packages_list_file:file r_file_perms;
+# NWP-20270101-07 (backlog: The boot wake reaches no receiver of an app that enables its boot receivers at run time):
+# roamd's pkg_live_pids reads /proc/<pid>/status of app processes, to find an app's process in one user. /proc is
+# mounted hidepid=invisible,gid=readproc: roamd joins group readproc (nowhere.rc), so the kernel shows it every pid
+# without the sys_ptrace capability that pidof needed, and this rule lets the SELinux check pass for app processes.
+# Read only: no ptrace, no sys_ptrace. Every other process stays unreadable by design, and its denial is not audited
+# (else one AVC per non-app process at every scan); an app process's denial stays audited.
+r_dir_file(endospore_priv, appdomain)
+dontaudit endospore_priv { domain -appdomain }:dir search;
+dontaudit endospore_priv { domain -appdomain }:file { open read };
 # a roamd sweep stats from / -- harmless, and cheaper to allow than to restructure the walk.
 allow endospore_priv rootfs:dir r_dir_perms;
 

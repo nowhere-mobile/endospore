@@ -15,6 +15,11 @@ import java.util.Arrays;
  *   P-google no Google row below one account         P-throw a throwaway shows none of the card's shortcuts
  *   V-storage V-google V-sim V-tie V-standby the value lines; a failed read gives null (no second line)
  *   V-term Storage's term on the Data tab's billing arms: pending, moving, no grant, a failed read
+ *
+ * NWP-20270101-16, the Storage line's read log:
+ *   V-read readClass: ok, empty, timeout (first, even with text), unreachable, err (a first token that starts ERR)
+ *   V-log storageReadLog's exact line, a class outside the five written as err
+ *   V-nodigit a reply that carries bytes, covered, dates gives a class: the line holds no digit but the duration's
  */
 public final class SessionTabCases {
     static int fails = 0;
@@ -241,6 +246,44 @@ public final class SessionTabCases {
         eq("V-standby", SessionTab.standbyLine(-1, -1, "tied to this phone"), null, "a prefs read that failed");
         eq("V-standby", SessionTab.standbyLine(5, 0, null), null, "idle out of range");
         eq("V-standby", SessionTab.standbyLine(0, 6, null), null, "wipe out of range");
+
+        // NWP-20270101-16: V-read the class of each read behind the Storage line; V-log the one log line of a read;
+        // V-nodigit a reply that carries figures gives a class, so the line holds no digit but the duration's.
+        eq("V-read", SessionTab.readClass("OK bytes=1288490188", false, false), "ok", "GET-USAGE answered");
+        eq("V-read", SessionTab.readClass("OK through=0 epochsec=86400 pending=1", false, false), "ok", "GET-BILLING answered");
+        eq("V-read", SessionTab.readClass("OK", false, false), "ok", "a bare OK");
+        eq("V-read", SessionTab.readClass("NONE", false, false), "ok", "a reply that is not an error");
+        eq("V-read", SessionTab.readClass("", false, false), "empty", "an empty reply");
+        eq("V-read", SessionTab.readClass(null, false, false), "empty", "no reply");
+        eq("V-read", SessionTab.readClass("OK bytes=5", true, false), "timeout", "a timeout, even with text");
+        eq("V-read", SessionTab.readClass("", true, true), "timeout", "a timeout before unreachable");
+        eq("V-read", SessionTab.readClass("", false, true), "unreachable", "no daemon");
+        eq("V-read", SessionTab.readClass("OK", false, true), "unreachable", "unreachable, even with text");
+        eq("V-read", SessionTab.readClass("ERR busy", false, false), "err", "ERR busy");
+        eq("V-read", SessionTab.readClass("ERR", false, false), "err", "a bare ERR");
+        eq("V-read", SessionTab.readClass("ERRNOSESSION", false, false), "err", "a first token that starts with ERR");
+        eq("V-read", SessionTab.readClass("OK note=ERR", false, false), "ok", "ERR past the first token");
+        eq("V-log", SessionTab.storageReadLog("ok", "timeout", "unreachable", 90123),
+                "session storage read: billing=ok usage=timeout ent=unreachable ms=90123", "the line");
+        eq("V-log", SessionTab.storageReadLog("empty", "err", "ok", 0),
+                "session storage read: billing=empty usage=err ent=ok ms=0", "empty and err");
+        eq("V-log", SessionTab.storageReadLog("OK bytes=1288490188", null, "busy", 7),
+                "session storage read: billing=err usage=err ent=err ms=7", "a class outside the five is err");
+        java.util.List<String> five = Arrays.asList("ok", "timeout", "unreachable", "empty", "err");
+        String[] figures = {"OK bytes=1288490188", "OK covered=10737418240 entitled=10737418240",
+                "OK through=2911 epochsec=604800 pending=0 plangb=10", "OK until=2027-02-16", "ERR quota 1288490188",
+                "1288490188"};
+        for (String r : figures) {
+            for (boolean to : new boolean[] {false, true}) {
+                String c = SessionTab.readClass(r, to, false);
+                check("V-nodigit", five.contains(c) && !c.matches(".*[0-9].*"),
+                        "<" + r + ">" + (to ? " timed out" : "") + " gives a class: <" + c + ">");
+                String line = SessionTab.storageReadLog(c, SessionTab.readClass(r, false, false),
+                        SessionTab.readClass(r, false, true), 42);
+                check("V-nodigit", line.endsWith(" ms=42") && !line.substring(0, line.length() - 2).matches(".*[0-9].*"),
+                        "the line of <" + r + "> holds no digit but the duration's: " + line);
+            }
+        }
 
         GatePalette d = GatePalette.DARK, l = GatePalette.LIGHT;
         role("DARK glyph", d.glyph, 0xFF8595A4);           role("LIGHT glyph", l.glyph, 0xFF5A6878);

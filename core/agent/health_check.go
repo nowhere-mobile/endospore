@@ -93,6 +93,7 @@ type healthRuleResult struct {
 	state     string
 	bound     bool
 	detail    string // a rule's own numeric fields, printed as they are (save-failing: health_save.go)
+	landed    uint64 // save-failing: the landed-save sequence it was applied at (NWP-20270103-06, applySaveFailing)
 }
 
 // healthInputs is one check's input to every rule: the probe's reply and the daemon's save state (health_save.go).

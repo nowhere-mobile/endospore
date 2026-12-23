@@ -21,6 +21,16 @@
 #   S8  a shipped row with an existing hold: its canonical is neither merged nor removed
 #   S9  no keep-set: no pm call, no log line
 #
+# NWP-20270102-19 (backlog row "A sign-in starts a process for nearly every step, and on a phone where a process start
+# is expensive that roughly doubles the sign-in"): hold_ondemand runs `mkdir -p` and `restorecon -R` once per hold dir
+# it used, not once per parked app per volume. The restorecon stub and a mkdir wrapper append to call logs in the case:
+#   H1  three parked apps with CE and DE data: one restorecon per hold dir (2), the data moved as before
+#   H2  the same with ext data and obb: four restorecon calls in all, one per hold dir, never one per app
+#   H3  a run that parks nothing (the canonical dirs are absent): no restorecon, no mkdir
+#   H4  a merge into an existing hold on all four volumes: merged as before, each hold relabelled once, no mkdir
+#   H5  (H2's run) mkdir -p of a hold dir at most once per run: four calls, no repeat
+#   H6  a failed move (the hold entry is a file) still relabels that hold dir, once
+#
 # NWP-20261228-02 (CONVFIX, roamd half): it also EXECUTES the extracted converge_own_prep and cutoff_pkgok, and the out
 # op's convergence round block, under every shell found, with pm and timeout stubbed. converge_own_prep writes
 # restore-receipts/converge.own, the convergence plan's own list: -s minus -3 minus every package with a launcher
@@ -40,7 +50,8 @@
 #
 #   bash test-hold-shipped.sh                # the cases, under every shell found
 #   bash test-hold-shipped.sh --mutate       # ... plus mutants that must each CONVICT their case under EACH shell
-#                                            #     (M1-M8 hold_ondemand, N1-N5 converge_own_prep, N6 the out op)
+#                                            #     (M1-M8 and P1-P4 hold_ondemand, N1-N5 converge_own_prep,
+#                                            #     N6 the out op)
 #
 # Pure logic -- no device. Every temp is made inside W, so a pass, a failed check or --mutate leaves nothing.
 set -uo pipefail
@@ -93,7 +104,7 @@ reroot() {
 # suite <hold_ondemand text> <converge_own_prep text> <out op text> [quiet] -> 0 all ok, 1 a case failed, 2 the harness
 # could not run
 suite() {
-  local fn="$1" own="$2" outop="$3" quiet="${4:-}" p=0 x=0 FNR sh HARN="" R C L v t h RB
+  local fn="$1" own="$2" outop="$3" quiet="${4:-}" p=0 x=0 FNR sh HARN="" R C L v t h k RB
   FNR=$(reroot "$fn") || return 2
   say() { [ -n "$quiet" ] || printf '%s\n' "$1"; }
   chk() {
@@ -113,13 +124,15 @@ suite() {
     C="$R/sim"
     mkdir -p "$C" "$R/data/user/$U/com.nowhere.chooser/files"
     printf '%s' "$1" > "$R/data/user/$U/com.nowhere.chooser/files/nowhere-appkeep"
-    : > "$C/pm.calls"; : > "$C/timeout.calls"; : > "$C/restorecon.calls"; : > "$R/roam.log"
+    : > "$C/pm.calls"; : > "$C/timeout.calls"; : > "$C/restorecon.calls"; : > "$C/mkdir.calls"; : > "$R/roam.log"
   }
   listing() { printf '%s' "$3" > "$C/$1.out"; printf '%s' "$2" > "$C/$1.rc"; }
-  # plant <pkg>: distinct readable bytes in the canonical dir on each volume.
+  # plant <pkg> [<tags>]: distinct readable bytes in the canonical dir on each volume (or only those whose tag is in
+  # the space-separated <tags>, e.g. "CE DE").
   plant() {
     local v d t
     while read -r v t; do
+      case " ${2:-$t} " in *" $t "*) ;; *) continue ;; esac
       d="$R/$v/$1"; mkdir -p "$d"; printf '%s' "$t:$1" > "$d/f.bin"
     done < <(vols)
   }
@@ -131,6 +144,7 @@ suite() {
 set -u
 date() { echo DATE; }
 restorecon() { echo "$*" >> "$C/restorecon.calls"; }
+mkdir() { echo "$*" >> "$C/mkdir.calls"; command mkdir "$@"; }
 timeout() { echo "$*" >> "$C/timeout.calls"; while [ "${1:-}" = -k ]; do shift 2; done; shift; "$@"; }
 pm() {
   echo "$*" >> "$C/pm.calls"
@@ -166,6 +180,15 @@ EOF
       chk "$L $1 $2 $t: canonical gone" absent "$R/$v/$2"
     done < <(vols)
   }
+  # rclines: the restorecon calls, sorted. hdirs <tags>: the expected `-R <hold dir>` lines of those volumes, sorted.
+  rclines() { sort "$C/restorecon.calls"; }
+  hdirs() {
+    local v t
+    while read -r v t; do
+      case " $1 " in *" $t "*) printf -- '-R %s\n' "$R/$v/com.nowhere.chooser/$HOLD" ;; esac
+    done < <(vols) | sort
+  }
+  ncalls() { wc -l < "$C/$1.calls" | tr -d ' '; }
   counts() { printf '[roamd] hold: %s kept app(s) the image ships left in place, not parked (NWP-20261129-27) DATE' "$1"; }
   nocounts() { local n; n=$(grep -c 'the image ships left in place' "$R/roam.log"); chk "$L $1 no counts line" eqv "$n" 0; }
   once_unreadable() { chk "$L $1 the unreadable line, once" eqv "$(nlines "$R/roam.log" "$UNREADABLE")" 1; }
@@ -173,6 +196,15 @@ EOF
 
   TWO="$SHIPPED	installed
 $USERAPP	installed
+"
+  THREE_P="org.example.one org.example.two org.example.three"
+  THREE="org.example.one	installed
+org.example.two	ondemand
+org.example.three	auto
+"
+  THREE_T="package:org.example.one
+package:org.example.two
+package:org.example.three
 "
   for sh in "${SHELLS[@]}"; do
     L="[$sh]"
@@ -314,6 +346,74 @@ package:android
     run; rc0
     chk "$L S9 no pm call" eqv "$(wc -l < "$C/pm.calls" | tr -d ' ')" 0
     chk "$L S9 no log line" eqv "$(wc -c < "$R/roam.log" | tr -d ' ')" 0
+
+    # ---- NWP-20270102-19: one mkdir and one restorecon per hold dir, not per parked app ----
+    say "== $sh H1: three parked apps with CE and DE data: one restorecon per hold dir =="
+    newcase "$THREE"; listing s 0 "package:android
+"; listing t 0 "$THREE_T"
+    for k in $THREE_P; do plant "$k" "CE DE"; done
+    run; rc0
+    for k in $THREE_P; do
+      for t in CE DE; do
+        v=$(vols | awk -v t="$t" '$2 == t {print $1}')
+        chk "$L H1 $k $t: parked with its bytes" eqv "$(val "$R/$v/com.nowhere.chooser/$HOLD/$k/f.bin")" "$t:$k"
+        chk "$L H1 $k $t: canonical gone" absent "$R/$v/$k"
+      done
+    done
+    chk "$L H1 restorecon once per hold dir used (CE, DE)" eqv "$(rclines)" "$(hdirs "CE DE")"
+    chk "$L H1 the held lines, one per app per volume" eqv "$(grep -c '^\[roamd\] held on-demand data ' "$R/roam.log")" 6
+
+    say "== $sh H2: the same with ext data: four restorecon calls in all =="
+    newcase "$THREE"; listing s 0 "package:android
+"; listing t 0 "$THREE_T"
+    for k in $THREE_P; do plant "$k"; done
+    run; rc0
+    for k in $THREE_P; do parked H2 "$k"; done
+    chk "$L H2 restorecon once per hold dir used (CE, DE, DATA, OBB)" eqv "$(rclines)" "$(hdirs "CE DE DATA OBB")"
+    chk "$L H2 four restorecon calls in all" eqv "$(ncalls restorecon)" 4
+    chk "$L H5 mkdir -p of a hold dir at most once per run (no repeat)" eqv "$(sort "$C/mkdir.calls" | uniq -d)" ""
+    chk "$L H5 four mkdir calls, one per hold dir" eqv "$(ncalls mkdir)" 4
+
+    say "== $sh H3: a run that parks nothing: no restorecon, no mkdir =="
+    newcase "$THREE"; listing s 0 "package:android
+"; listing t 0 "$THREE_T"
+    run; rc0
+    chk "$L H3 no restorecon" eqv "$(ncalls restorecon)" 0
+    chk "$L H3 no mkdir" eqv "$(ncalls mkdir)" 0
+    chk "$L H3 no hold dir" eqv "$(find "$R/data" -name "$HOLD" | wc -l | tr -d ' ')" 0
+
+    say "== $sh H4: a merge into an existing hold relabels that hold once =="
+    newcase "$THREE"; listing s 0 "package:android
+"; listing t 0 "$THREE_T"
+    for k in $THREE_P; do
+      plant "$k"
+      while read -r v t; do
+        h="$R/$v/com.nowhere.chooser/$HOLD/$k"; command mkdir -p "$h"; printf '%s' "HOLD:$t" > "$h/hold-only.bin"
+      done < <(vols)
+    done
+    run; rc0
+    for k in $THREE_P; do
+      while read -r v t; do
+        h="$R/$v/com.nowhere.chooser/$HOLD/$k"
+        chk "$L H4 $k $t: the canonical merged in" eqv "$(val "$h/f.bin")" "$t:$k"
+        chk "$L H4 $k $t: the hold keeps its own file" eqv "$(val "$h/hold-only.bin")" "HOLD:$t"
+        chk "$L H4 $k $t: canonical gone" absent "$R/$v/$k"
+      done < <(vols)
+    done
+    chk "$L H4 restorecon once per hold dir (CE, DE, DATA, OBB)" eqv "$(rclines)" "$(hdirs "CE DE DATA OBB")"
+    chk "$L H4 no mkdir (every hold dir exists)" eqv "$(ncalls mkdir)" 0
+
+    say "== $sh H6: a failed move still relabels its hold dir, once =="
+    newcase "$USERAPP	installed
+"; listing s 0 "package:android
+"; listing t 0 "package:$USERAPP
+"
+    plant "$USERAPP" "CE"
+    command mkdir -p "$R/data/user/$U/com.nowhere.chooser/$HOLD"
+    printf 'x' > "$R/data/user/$U/com.nowhere.chooser/$HOLD/$USERAPP"
+    run; rc0
+    chk "$L H6 the canonical stays (the move failed)" eqv "$(val "$R/data/user/$U/$USERAPP/f.bin")" "CE:$USERAPP"
+    chk "$L H6 restorecon once, on the CE hold dir" eqv "$(rclines)" "$(hdirs CE)"
   done
 
   # ---- NWP-20261228-02: converge_own_prep and the out op's round block ----
@@ -529,6 +629,20 @@ mutant M5 "the skip moves below the CE/DE loop" S1 "$M5"
 mutant M6 "the -3 status is ignored" S7 "${FN/' && [ "$_trc" = 0 ]'/}"
 mutant M7 "an empty -s listing is usable" S3b "${FN/' && [ -n "$_sl" ]'/}"
 mutant M8 "the -3 match is a substring" S5b "${FN/"$T_PAT"/case \"\$_tl\" in *\"package:\$pkg\"*)}"
+
+# NWP-20270102-19: one mkdir and one restorecon per hold dir.
+CEHELD='        echo "[roamd] held on-demand data $pkg ($vol) $(date)" >> "$LOG"
+      fi
+'
+HLADD='*) _hl="$_hl$holddir$_nl" ;;'
+HDSKIP='    [ -n "$_hd" ] || continue
+'
+mutant P1 "restorecon back inside the CE/DE loop" H1 "${FN/"$CEHELD"/"$CEHELD      restorecon -R \"\$holddir\" 2>>\"\$LOG\"
+"}"
+mutant P2 "the hold dir list is never filled" H1 "${FN//"$HLADD"/*) ;;}"
+mutant P3 "the final relabel skips the ext hold dirs" H2 "${FN/"$HDSKIP"/"$HDSKIP    case \"\$_hd\" in */Android/*) continue ;; esac
+"}"
+mutant P4 "the mkdir guard is removed" H5 "${FN//'[ -d "$holddir" ] || mkdir -p'/mkdir -p}"
 
 # NWP-20261228-02: converge_own_prep and the out op's call.
 SUB='LC_ALL=C comm -23 "$_f.s" "$_f.t" 2>/dev/null | LC_ALL=C comm -23 - "$_f.l" > "$_f.tmp" 2>/dev/null'

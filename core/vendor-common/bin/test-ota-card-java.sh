@@ -12,7 +12,8 @@
 #
 # THE CALL SITES ARE PINNED (a correct helper called wrongly is the same bug): the Install listener disables the button
 # before its thread and re-enables it before the parked-session confirm; startInstall keeps OTA-APPLY's reply and asks
-# OtaCard.holdStarting before doCheck; renderOtaStatus shows and enables Install through OtaCard.installShown.
+# OtaCard.holdStarting before doCheck; renderOtaStatus shows and enables Install through OtaCard.installShown,
+# which hides it while a "Sign out & install" request is held (preparing, NWP-20270101-08).
 #
 # ⚠ IT FAILS WHEN THERE IS NO JAVAC, IT NEVER SKIPS (the missing-gofmt rc-127 false green, nowhere-phone/worklog.md).
 # javac comes from PATH, else from the build host's JDK below; the CI runner is the build VM, which has it.
@@ -91,8 +92,11 @@ mut "C6 the listener does not disable Install" C 's/(install\.setOnClickListener
   "pin: the listener disables Install before its thread" || fails=$((fails+1))
 mut "C7 startInstall calls doCheck without the hold loop" C 's/                for \(;;\) \{\n                    String\[\] rp = otaStatusAndProg\(\);\n.*?\n                \}\n(                doCheck\.run\(\);)/$1/s' \
   "pin: startInstall holds before doCheck" || fails=$((fails+1))
-mut "C8 renderOtaStatus back to the inline AVAIL/FAILED test" C 's/install\.setVisibility\(OtaCard\.installShown\(head\) \?/install.setVisibility("AVAIL".equals(head) || "FAILED".equals(head) ?/' \
+mut "C8 renderOtaStatus back to the inline AVAIL/FAILED test" C 's/install\.setVisibility\(OtaCard\.installShown\(head, preparing\) \?/install.setVisibility("AVAIL".equals(head) || "FAILED".equals(head) ?/' \
   "pin: renderOtaStatus asks OtaCard.installShown" || fails=$((fails+1))
-mut "C9 a shown Install stays disabled" C 's/\n        if \(OtaCard\.installShown\(head\)\) install\.setEnabled\(true\);[^\n]*//' \
+mut "C9 a shown Install stays disabled" C 's/\n        if \(OtaCard\.installShown\(head, preparing\)\) install\.setEnabled\(true\);[^\n]*//' \
   "pin: a shown Install is enabled" || fails=$((fails+1))
+# NWP-20270101-08: a held "Sign out & install" request hides Install update
+mut "C10 installShown ignores preparing" O 's/\n        if \(preparing\) return false;//' \
+  "installShown preparing=true: AVAIL while preparing" || fails=$((fails+1))
 [ "$fails" -eq 0 ] && echo "== all mutations convicted" || { echo "== $fails mutation(s) not convicted"; exit 1; }

@@ -21,7 +21,7 @@ func signinHomeSetup(t *testing.T, name, uid string) (dest, sum string) {
 	return dest, filepath.Join(loginStateDir(), signinSummaryPrefix+uid)
 }
 
-// signinHomeVerb sends one SIGNIN-HOME request with its four lines through the real handleLogin.
+// signinHomeVerb sends one SIGNIN-HOME request with its five lines through the real handleLogin.
 func signinHomeVerb(t *testing.T, dest, lines string) string {
 	t.Helper()
 	c := &dsConn{r: strings.NewReader("SIGNIN-HOME\n" + lines)}
@@ -75,15 +75,15 @@ func TestSigninHomeVerb(t *testing.T) {
 		t.Fatal(err)
 	}
 	for label, req := range map[string]string{
-		"another uid":     "22\n9000\n3000\n2000\n",
-		"a letter":        "21\n90a0\n3000\n2000\n",
-		"13 digits":       "21\n1000000000000\n3000\n2000\n",
-		"a 10-digit uid":  "0000000021\n9000\n3000\n2000\n",
-		"an empty ms":     "21\n\n3000\n2000\n",
-		"switch > home":   "21\n9000\n3000\n9001\n",
-		"create > home":   "21\n9000\n9001\n2000\n",
-		"three lines":     "21\n9000\n3000\n",
-		"no final ending": "21\n9000\n3000\n2000",
+		"another uid":     "22\n9000\n3000\n2000\n0\n",
+		"a letter":        "21\n90a0\n3000\n2000\n0\n",
+		"13 digits":       "21\n1000000000000\n3000\n2000\n0\n",
+		"a 10-digit uid":  "0000000021\n9000\n3000\n2000\n0\n",
+		"an empty ms":     "21\n\n3000\n2000\n0\n",
+		"switch > home":   "21\n9000\n3000\n9001\n0\n",
+		"create > home":   "21\n9000\n9001\n2000\n0\n",
+		"four lines":      "21\n9000\n3000\n2000\n",
+		"no final ending": "21\n9000\n3000\n2000\n0",
 	} {
 		if got := signinHomeVerb(t, dest, req); got != "ERR-ARGS" {
 			t.Errorf("%s: %q, want ERR-ARGS", label, got)
@@ -92,7 +92,7 @@ func TestSigninHomeVerb(t *testing.T) {
 			t.Errorf("%s: the summary reads %q (%v), want it unchanged", label, b, err)
 		}
 	}
-	if got := signinHomeVerb(t, dest, "21\n9000\n3000\n2000\n"); got != "OK" {
+	if got := signinHomeVerb(t, dest, "21\n9000\n3000\n2000\n0\n"); got != "OK" {
 		t.Fatalf("a good request: %q, want OK", got)
 	}
 	want := prior + "v=1 phase=home ms=9000\nv=1 phase=create ms=3000\nv=1 phase=switch ms=2000\n"
@@ -103,7 +103,7 @@ func TestSigninHomeVerb(t *testing.T) {
 		t.Errorf("the summary's mode: %v %v", fi, err)
 	}
 	// home equal to switch and to create is a good request (the bound is inclusive).
-	if got := signinHomeVerb(t, dest, "21\n500\n500\n500\n"); got != "OK" {
+	if got := signinHomeVerb(t, dest, "21\n500\n500\n500\n0\n"); got != "OK" {
 		t.Errorf("home == create == switch: %q, want OK", got)
 	}
 	st := signinSummaryStatus(sum)
@@ -117,7 +117,7 @@ func TestSigninHomeVerb(t *testing.T) {
 // No live session: nothing to time, nothing written.
 func TestSigninHomeVerbNoSession(t *testing.T) {
 	dest, _ := signinHomeSetup(t, "", "")
-	if got := signinHomeVerb(t, dest, "21\n9000\n3000\n2000\n"); got != "ERR-ARGS" {
+	if got := signinHomeVerb(t, dest, "21\n9000\n3000\n2000\n0\n"); got != "ERR-ARGS" {
 		t.Errorf("no session: %q, want ERR-ARGS", got)
 	}
 	if _, err := os.Stat(filepath.Join(loginStateDir(), signinSummaryPrefix+"21")); err == nil {
@@ -129,7 +129,7 @@ func TestSigninHomeVerbNoSession(t *testing.T) {
 func TestSigninHomeVerbWriteFails(t *testing.T) {
 	dest, _ := signinHomeSetup(t, "shtest03", "23")
 	t.Setenv("NOWHERE_STATE", filepath.Join(t.TempDir(), "missing"))
-	if got := signinHomeVerb(t, dest, "23\n9000\n3000\n2000\n"); got != "ERR-STATE" {
+	if got := signinHomeVerb(t, dest, "23\n9000\n3000\n2000\n0\n"); got != "ERR-STATE" {
 		t.Errorf("an unwritable state dir: %q, want ERR-STATE", got)
 	}
 }

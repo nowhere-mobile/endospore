@@ -61,12 +61,12 @@ public final class PlanChoiceCases {
         eq("CLAIM2 keep", "CLAIM2\nabc\nkeep\n", guard(() -> PlanChoice.claimRequest("abc", true, true)));
 
         // NWP-20261214-09: the waiting paragraph's span, from its opening to the next blank line or the end.
-        final String live = "50 GB plan · 76 days left\n\nAnother purchase is waiting to start. A bigger plan starts.\n\nYour plan lives on this phone.";
+        final String live = "50 GB plan · 76 days left\n\nAnother purchase is waiting to start. A bigger plan starts.\n\nYour plan roams with your profile.";
         final int ls = live.indexOf("Another"), le = live.indexOf("\n\nYour");
         eq("waiting, live", ls + "-" + le, span(live));
         final String none = "Plan expired\n\nA purchase is waiting to start — it starts shortly.";
         eq("waiting, no term, at the end", none.indexOf("A purchase") + "-" + none.length(), span(none));
-        eq("no waiting paragraph", "null", span("50 GB plan · 76 days left\n\nYour plan lives on this phone."));
+        eq("no waiting paragraph", "null", span("50 GB plan · 76 days left\n\nYour plan roams with your profile."));
         eq("null text", "null", span(null));
 
         // h51 #5 (2026-11-01, docs/product-decisions.md): the two lines and their grey lines, verbatim.

@@ -15,7 +15,7 @@ final class SweepOutcome {
     static final String RESTORE_ONLY = "restore-only";     // it had code: its restore was retried, nothing fetched
     static final String FETCH_FAILED = "fetch-failed";     // a dependency, a non-OK MATERIALIZE-APP other than busy, or no APK
     static final String INSTALL_FAILED = "install-failed"; // the fetched APK set did not install
-    static final String STOPPED = "stopped";               // a sign-out stopped the sweep before this app
+    static final String STOPPED = "stopped";               // a sign-out, or a Pause/Stop inside an item's group, stopped this app
     static final String ERROR = "error";                   // the call threw, or ended at no recorded exit
     static final String BUSY = "busy";                     // NWP-20261118-05: the worker lane stayed busy; this app was not attempted
     static final String NEEDS_PLAY = "needs-play";         // NWP-20261119-15: a Play client with no Play stack; its placeholder stays

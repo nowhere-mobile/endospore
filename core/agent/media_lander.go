@@ -33,6 +33,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -263,7 +264,7 @@ type landerInput struct {
 	onStart   func(pending []string)                                                      // once, before any fetch, also with an empty set
 	onSettled func(rel string, landedHere bool)                                           // once per rel landed (true), present-skipped or copy-dropped (false)
 	onWritten func(rel string)                                                            // inside commit, after a write that landed rel
-	onAllHeld func(apps int)                                                              // NWP-20261218-03: every pending rel is held, of apps parked apps; 0 when not
+	onAllHeld func(pkgs []string)                                                         // NWP-20261218-03: every pending rel is held, of these parked apps, sorted (NWP-20270101-11); empty when not
 	commit    func(write func() error) error                                              // wraps each write; errLanderStopped ends the run as a stop does
 	cacheDir  string                                                                      // the seal's cache dir (roamd's NOWHERE_BLOBCACHE); "" records nothing
 	manifest  string                                                                      // the head's manifest blob, loaded from the store; recorded present under cacheDir
@@ -355,7 +356,7 @@ func landBackground(in landerInput, m chunkManifest) landerCounts {
 		in.onWritten = func(string) {}
 	}
 	if in.onAllHeld == nil {
-		in.onAllHeld = func(int) {}
+		in.onAllHeld = func([]string) {}
 	}
 	if in.commit == nil {
 		in.commit = func(write func() error) error { return write() }
@@ -414,13 +415,14 @@ func landBackground(in landerInput, m chunkManifest) landerCounts {
 		in.onDamaged(rel)
 	}
 	wait := landerWaitMin
-	// NWP-20261218-03: heldShown is the count onAllHeld last reported. unheld takes it back the moment a pass meets a rel
+	// NWP-20261218-03: heldShown is the set onAllHeld last reported. unheld takes it back the moment a pass meets a rel
 	// that is not held, so the chooser never reads "only held files are left" while a file is still on its way.
-	heldShown := 0
+	// NWP-20270101-11: a set, not a count: two apps can trade places with the count unchanged.
+	var heldShown []string
 	unheld := func() {
-		if heldShown != 0 {
-			heldShown = 0
-			in.onAllHeld(0)
+		if len(heldShown) != 0 {
+			heldShown = nil
+			in.onAllHeld(nil)
 		}
 	}
 	for len(pending) > 0 {
@@ -574,13 +576,15 @@ func landBackground(in landerInput, m chunkManifest) landerCounts {
 			break
 		}
 		// NWP-20261218-03: only when every rel left is held is the user's own restore done; the count is of apps.
-		apps := 0
+		// NWP-20270101-11: the apps go on as a sorted list. A segment validPkgName refuses stays in it, so the count is
+		// as before; the server lists only valid names (writeHeldAppsLocked).
+		var heldPackages []string
 		if heldRels == len(pending) {
-			apps = len(heldPkgs)
+			heldPackages = slices.Sorted(maps.Keys(heldPkgs))
 		}
-		if apps != heldShown {
-			heldShown = apps
-			in.onAllHeld(apps)
+		if !slices.Equal(heldPackages, heldShown) {
+			heldShown = heldPackages
+			in.onAllHeld(heldPackages)
 		}
 		heldCounts() // the last file of the pass may have landed one: publish before the wait
 		if c.landed > before {

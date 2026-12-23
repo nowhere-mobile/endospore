@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # run.sh <PermDeclines.java> -- NWP-20261012-05: lift PermDeclines' PURE block (flagWord, wordBits, plainName, parse,
 # softenedDecline, and NWP-20261012-08's smsRolePerm, exceptSmsRole, onlySmsRole, smsCandidates, oldDeclineWord,
-# keptDecline: java.lang and java.util only) into a plain class and run Cases against it under
+# keptDecline, and NWP-20270102-03's internetLine: java.lang and java.util only) into a plain class and run Cases against it under
 # javac/java, no Android SDK. The compiler and VM come from $JAVAC / $JAVA (default: PATH);
 # core/vendor-common/bin/test-perm-declines-java.sh is the CI entry point and finds them.
 #
@@ -22,9 +22,9 @@ trap 'rm -rf "$D"' EXIT
 for m in "static String flagWord(" "static int wordBits(" "static boolean plainName(" "static java.util.List<String[]> parse(" "static String softenedDecline(" \
          "static boolean smsRolePerm(" "static java.util.List<String[]> exceptSmsRole(" \
          "static java.util.List<String[]> onlySmsRole(" "static java.util.List<String> smsCandidates(" \
-         "static String oldDeclineWord(" "static String keptDecline("; do
+         "static String oldDeclineWord(" "static String keptDecline(" "static String internetLine("; do
   grep -qF "$m" "$D/Lifted.java" || { echo "extraction missed $m" >&2; exit 2; }
 done
 cp "$here/Cases.java" "$D/"
-"$JAVAC" -J-Djava.io.tmpdir="$D" -encoding UTF-8 -d "$D" "$D/Lifted.java" "$D/Cases.java" || exit 3
-"$JAVA" -Djava.io.tmpdir="$D" -cp "$D" Cases
+"$JAVAC" -J-XX:-UsePerfData -J-Djava.io.tmpdir="$D" -encoding UTF-8 -d "$D" "$D/Lifted.java" "$D/Cases.java" || exit 3
+"$JAVA" -XX:-UsePerfData -Djava.io.tmpdir="$D" -cp "$D" Cases

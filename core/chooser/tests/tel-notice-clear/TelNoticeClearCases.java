@@ -76,6 +76,35 @@ public final class TelNoticeClearCases {
         c("K8 the label cannot change the kind", () -> eq("K8 the label cannot change the kind",
                 TelNoticeClear.kindOf("call", "", "2 missed calls  -  x incoming calls"), "call"));
         c("K9 null extras and title", () -> eq("K9 null extras and title", TelNoticeClear.kindOf(null, null, null), "message"));
+
+        // NWP-20270102-25: once a SIM is bound, its unassigned-SIM notices name the binding (lineFor, relabel), and
+        // are still cleared as the unassigned line's (clearLabel).
+        c("B1 lineFor an Open label", () -> eq("B1 lineFor an Open label", TelNoticeClear.lineFor("Work", "open"), "Work"));
+        c("B1 lineFor a number line", () -> eq("B1 lineFor a number line", TelNoticeClear.lineFor("Work", "number"), "Work"));
+        c("B1 lineFor trims", () -> eq("B1 lineFor trims", TelNoticeClear.lineFor("  Work ", "open"), "Work"));
+        c("B2 lineFor a blank label", () -> eq("B2 lineFor a blank label", TelNoticeClear.lineFor("   ", "open"), ""));
+        c("B2 lineFor an empty label", () -> eq("B2 lineFor an empty label", TelNoticeClear.lineFor("", "open"), ""));
+        c("B3 lineFor a Private label", () -> eq("B3 lineFor a Private label", TelNoticeClear.lineFor("Work", "private"), ""));
+        c("B4 lineFor null", () -> eq("B4 lineFor null", TelNoticeClear.lineFor(null, "open"), ""));
+        c("B4 lineFor null dial", () -> eq("B4 lineFor null dial", TelNoticeClear.lineFor("Work", null), "Work"));
+        c("R1 relabel to a label", () -> eq("R1 relabel to a label",
+                TelNoticeClear.relabel("4 missed calls  -  an unassigned SIM", "Work"), "4 missed calls  -  Work"));
+        c("R2 relabel to no line", () -> eq("R2 relabel to no line",
+                TelNoticeClear.relabel("4 missed calls  -  an unassigned SIM", ""), "4 missed calls"));
+        c("R2 relabel to a null line", () -> eq("R2 relabel to a null line",
+                TelNoticeClear.relabel("Missed call  -  an unassigned SIM", null), "Missed call"));
+        c("R3 relabel a title with no separator", () -> eq("R3 relabel a title with no separator",
+                TelNoticeClear.relabel("New message", "Work"), "New message  -  Work"));
+        c("R3 relabel a bare title to no line", () -> eq("R3 relabel a bare title to no line",
+                TelNoticeClear.relabel("New message", ""), "New message"));
+        c("R4 relabel replaces after the first separator", () -> eq("R4 relabel replaces after the first separator",
+                TelNoticeClear.relabel("2 new messages  -  a  -  b", "Work"), "2 new messages  -  Work"));
+        c("C1 clearLabel of a marked notice", () -> eq("C1 clearLabel of a marked notice",
+                TelNoticeClear.clearLabel("Work", true, "an unassigned SIM"), "an unassigned SIM"));
+        c("C1 clearLabel of a marked notice with no line", () -> eq("C1 clearLabel of a marked notice with no line",
+                TelNoticeClear.clearLabel("", true, "an unassigned SIM"), "an unassigned SIM"));
+        c("C2 clearLabel of an unmarked notice", () -> eq("C2 clearLabel of an unmarked notice",
+                TelNoticeClear.clearLabel("Work", false, "an unassigned SIM"), "Work"));
         System.exit(bad == 0 ? 0 : 1);
     }
 }

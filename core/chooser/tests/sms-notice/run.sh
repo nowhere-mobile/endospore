@@ -27,8 +27,9 @@ command -v "$JAVAC" >/dev/null 2>&1 && command -v "$JAVA" >/dev/null 2>&1   || {
 methods="noticeTag noticeRow rowQuery rowState noticeAction noticeActions mmsKey messageTapPackage messageTapAction
   sweepDelay nextIdleResweeps resweepDelay roamedSmsComponents substituteAppName
   isPackageName parseSmsRecord recordUnknown markerText parseMarker smsSignInPlan smsCaptureValue takeOverFromStandIn roleHeldBy smsRoleStep
-  standInState repairStillValid materialiseTarget retryRefusedTarget takeoverStep gateHandOff senderTitle lookUpSender"
-consts="ROW_BLIND ROW_GONE NOTICE_CLEAR NOTICE_POLL NOTICE_KEEP GONE_GRACE_MS SMS_REPAIR_DELAY_MS GATE_HANDOFF_SETTLE_MS"
+  standInState repairStillValid materialiseTarget retryRefusedTarget takeoverStep gateHandOff senderTitle lookUpSender
+  duplicateNoticeClass"
+consts="ROW_BLIND ROW_GONE NOTICE_CLEAR NOTICE_POLL NOTICE_KEEP GONE_GRACE_MS SMS_REPAIR_DELAY_MS GATE_HANDOFF_SETTLE_MS BUGLE"
 D=$(mktemp -d)
 trap 'rm -rf "$D"' EXIT
 {

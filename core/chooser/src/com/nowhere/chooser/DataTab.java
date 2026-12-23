@@ -70,6 +70,15 @@ final class DataTab {
         return s;
     }
 
+    /**
+     * NWP-20270102-22: true when Back up now's status line must be brought into view again: its y in the scrolled
+     * content or its height changed since the last reveal. lastY -1 means it was never revealed. A scroll moves neither
+     * value, so a user's scroll never pulls the line back.
+     */
+    static boolean revealAgain(int lastY, int y, int lastH, int h) {
+        return lastY == -1 || lastY != y || lastH != h;
+    }
+
     static long coveredFrom(String reply) {
         if (reply == null || !reply.startsWith("OK")) return -1;
         for (String tok : reply.split("\\s+")) {

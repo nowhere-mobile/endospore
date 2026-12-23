@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # run.sh <chooser dir> <fixture> [<sed script> [<work dir>]] -- NWP-20261022-11: run TelWireCases against the chooser's real
-# TelArrival (telRequest, the arrival ids, parse, untilAnswered) under plain javac/java, and against the fixture the
-# daemon's Go test reads too (core/agent/testdata/tel-wire-v2.txt). core/vendor-common/bin/test-tel-wire-java.sh
-# resolves the JDK and is what CI runs.
+# TelArrival (telRequest, the arrival ids, parse, untilAnswered, untilCap, sleepUntil, the seal deadlines, confirmsArrival) under plain
+# javac/java, and against the fixture the daemon's Go test reads too (core/agent/testdata/tel-wire-v2.txt).
+# core/vendor-common/bin/test-tel-wire-java.sh resolves the JDK and is what CI runs.
 #
 # The members are LIFTED BY NAME from TelArrival.java into one class and EXECUTED; a name that is missing, or found
 # twice, stops the run (exit 2, EXTRACTION FAILED) rather than a stale copy passing. android.util.Base64,
@@ -36,7 +36,9 @@ else
   trap 'rm -rf "$W"' EXIT
 fi
 
-methods="backoffMs stamp smsId callId mmsId sha256Hex telRequest b64 parse untilAnswered rememberDial knownPrivate"
+methods="backoffMs stamp smsId callId mmsId sha256Hex telRequest b64 parse untilAnswered untilCap sleepUntil rememberDial knownPrivate sealDeadlineMs confirmsArrival"
+# the one-line constants those methods and the cases read (NWP-20270102-09: a text's cap and late wait, the wait step)
+consts="SEAL_DEADLINE_MS SMS_NOTICE_CAP_MS SMS_LATE_RETRY_MS WAIT_STEP_MS"
 mkdir -p "$W/src" "$W/classes"
 {
   cat <<'HDR'
@@ -56,6 +58,7 @@ HDR
     on { print; depth+=gsub(/\{/,"{")-gsub(/\}/,"}"); if (depth==0) on=0 }
   ' "$SRC"
   grep -E '^[ \t]*private static final [^=]* DIALS = [^;]*;' "$SRC" | sed -E 's/^([ \t]*)private /\1/'
+  for c in $consts; do grep -E "^[ \t]*static final long $c = [^;]*;" "$SRC"; done
   for m in $methods; do
     # from the declaration (optional modifier, then 'static' -- never a call site) to the brace closing it
     awk -v m="$m" '
@@ -74,7 +77,17 @@ n=$(grep -cE '^[ \t]*static final class Reply ' "$W/src/TelArrival.java" || true
 [ "$n" = 1 ] || { echo "run.sh: EXTRACTION FAILED: Reply found $n time(s), want 1" >&2; bad=1; }
 n=$(grep -cE '^[ \t]*static final [^=]* DIALS = ' "$W/src/TelArrival.java" || true)
 [ "$n" = 1 ] || { echo "run.sh: EXTRACTION FAILED: DIALS found $n time(s), want 1" >&2; bad=1; }
+for c in $consts; do
+  n=$(grep -cE "^[ \t]*static final long $c = " "$W/src/TelArrival.java" || true)
+  [ "$n" = 1 ] || { echo "run.sh: EXTRACTION FAILED: $c found $n time(s), want 1" >&2; bad=1; }
+done
 [ "$bad" = 0 ] || exit 2
+# The waits run on the stub clock: Thread.sleep in the lifted copy becomes SystemClock.sleep (stubs/), which moves the
+# clock on by the wait and returns at once, so a 10-minute cap is checked in milliseconds and to the millisecond. The
+# stub can also add a suspension to one sleep (elapsed time that Thread.sleep does not count, RF-002).
+n=$(grep -c 'Thread\.sleep(' "$W/src/TelArrival.java" || true)
+[ "$n" -ge 2 ] || { echo "run.sh: EXTRACTION FAILED: Thread.sleep found $n time(s), want 2 or more" >&2; exit 2; }
+sed -i 's/Thread\.sleep(/SystemClock.sleep(/g' "$W/src/TelArrival.java" || exit 2
 
 if [ -n "$SEDS" ]; then
   cp "$W/src/TelArrival.java" "$W/orig.java"

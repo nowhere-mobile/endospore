@@ -10,8 +10,8 @@
 # ColdCoverRetire, a pure class with no android.* import, compiled here with its cases. Source pins check that
 # doColdLock schedules the retire after applySigningOutUi, that the retire runnable asks ColdCoverRetire.due and
 # SwitchCoverHold.revealStandsAside before it clears coldLockIn, that its UI step re-checks revealStandsAside before
-# applyColdLockReveal, that onResume and the runnable both reach applyColdLockReveal, and that onResume still holds
-# both revealStandsAside guards.
+# applyColdLockReveal, that onResume, the runnable and the KEEP re-ask (NWP-20270101-14) each reach
+# applyColdLockReveal once, and that onResume still holds both revealStandsAside guards.
 #
 # ⚠ IT FAILS WHEN THERE IS NO JAVAC, IT NEVER SKIPS. javac comes from PATH, else from the build host's JDK below;
 # the version is printed first so the log proves which compiler ran.
@@ -95,11 +95,12 @@ line_of() { grep -n -F -- "$2" <<<"$1" | head -1 | cut -d: -f1; }
 
 # pins <ChooserActivity.java> -> 0 clean, 1 a pin failed.
 pins() {
-  local act="$1" bad=0 resume cold sched apply n next l_due l_rsa1 l_rsa2 l_clear l_apply first
+  local act="$1" bad=0 resume cold sched apply reask n next l_due l_rsa1 l_rsa2 l_clear l_apply first
   resume=$(method "$act" '^    protected void onResume\(\) \{$' | sed 's,//.*$,,')
   cold=$(method "$act" '^    private static void doColdLock\(' | sed 's,//.*$,,')
   sched=$(method "$act" '^    private void scheduleColdCoverRetire\(\) \{$' | sed 's,//.*$,,')
   apply=$(method "$act" '^    private void applyColdLockReveal\(String cl\) \{$' | sed 's,//.*$,,')
+  reask=$(method "$act" '^    private void reaskColdLockReveal\(\) \{$' | sed 's,//.*$,,')
   case "$resume" in *'lockGate(true)'*) ;; *) echo "  PIN control: the extraction did not find onResume" >&2; return 1 ;; esac
   case "$cold" in *'armWipeWatcher(app, uid);'*) ;; *) echo "  PIN control: the extraction did not find doColdLock" >&2; return 1 ;; esac
   [ -n "$sched" ] || { echo "  PIN R2 there is no 'private void scheduleColdCoverRetire() {'" >&2; bad=1; }
@@ -135,13 +136,25 @@ pins() {
     case "$sched" in *reapOrphanSecondaryUsers*) echo "  PIN R3 scheduleColdCoverRetire runs the #73 orphan-reap sweep" >&2; bad=1 ;; esac
   fi
 
-  # R4: applyColdLockReveal is reached from onResume and from the retire runnable, and from nowhere else.
+  # R4: applyColdLockReveal is reached from onResume, from the retire runnable and from the KEEP re-ask
+  # (reaskColdLockReveal, NWP-20270101-14), and from nowhere else. The re-ask calls it once, after its re-check.
   n=$(sed 's,//.*$,,' "$act" | grep -c -F 'applyColdLockReveal(cl);')
-  [ "$n" = 2 ] || { echo "  PIN R4 applyColdLockReveal(cl); is called $n time(s) in the file, want 2" >&2; bad=1; }
+  [ "$n" = 3 ] || { echo "  PIN R4 applyColdLockReveal(cl); is called $n time(s) in the file, want 3" >&2; bad=1; }
   n=$(grep -c -F 'applyColdLockReveal(cl);' <<<"$resume")
   [ "$n" = 1 ] || { echo "  PIN R4 onResume calls applyColdLockReveal(cl); $n time(s), want 1" >&2; bad=1; }
   n=$(grep -c -F 'applyColdLockReveal(cl);' <<<"$sched")
   [ "$n" = 1 ] || { echo "  PIN R4 scheduleColdCoverRetire calls applyColdLockReveal(cl); $n time(s), want 1" >&2; bad=1; }
+  if [ -z "$reask" ]; then
+    echo "  PIN R4 there is no 'private void reaskColdLockReveal() {'" >&2; bad=1
+  else
+    n=$(grep -c -F 'applyColdLockReveal(cl);' <<<"$reask")
+    [ "$n" = 1 ] || { echo "  PIN R4 reaskColdLockReveal calls applyColdLockReveal(cl); $n time(s), want 1" >&2; bad=1; }
+    l_rsa2=$(grep -n -F -- "if ($STANDS) return;" <<<"$reask" | sed -n 2p | cut -d: -f1)
+    l_apply=$(line_of "$reask" 'applyColdLockReveal(cl);')
+    if [ -z "$l_rsa2" ] || [ -z "$l_apply" ] || [ "$l_rsa2" -ge "$l_apply" ]; then
+      echo "  PIN R4 the re-ask's UI step does not re-check revealStandsAside before applyColdLockReveal(cl)" >&2; bad=1
+    fi
+  fi
 
   # R5: onResume still holds both revealStandsAside guards, and the #73 sweep stays there.
   n=$(grep -c -F 'SwitchCoverHold.revealStandsAside(' <<<"$resume")

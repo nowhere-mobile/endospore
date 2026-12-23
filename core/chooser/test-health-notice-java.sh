@@ -279,6 +279,9 @@ public class HealthNoticeCases {
         eq("V3 play FIRING, save CLEAR -> save NONE", SaveHealthNotice.offer(both, "NONE"), NONE);
         eq("V3 play FIRING, save CLEAR -> play FIX_ONLY", HealthNotice.offer(both, "NONE"), FIX);
         eq("V3 play CLEAR, save FIRING -> play NONE", HealthNotice.offer(L(R + " CLEAR 5", S + " FIRING 5"), "NONE"), NONE);
+        // NWP-20270103-06: the agent re-checks save-failing when a save lands, so the next read after FIRING is CLEAR 0.
+        int v3f = SaveHealthNotice.offer(L(R + " CLEAR 5", S + " FIRING 5"), "NONE");
+        eq("V3 save: CLEAR 0 after FIRING -> NONE", v3f != NONE ? SaveHealthNotice.offer(L(R + " CLEAR 5", S + " CLEAR 0"), "NONE") : -1, NONE);
 
         DaemonSocket.sent.clear();
         new HealthFixReceiver().onReceive(new Context(13), new Intent(new Context(13), HealthFixReceiver.class).setAction(SaveHealthNotice.ACTION_BACKUP));

@@ -72,7 +72,7 @@ IFS= read -r -d '' P_TAP <<'EOF'
                             final String head = rp[0].isEmpty() ? "" : rp[0].split(" ", 2)[0];
                             runOnUiThread(() -> {
                                 swCheckIcon.setVisibility(View.GONE);
-                                renderOtaStatus(rp[0], rp[1], rp[2], swMsg, check, install, otaBar, otaBelow);
+                                renderOtaStatus(rp[0], rp[1], rp[2], "1".equals(rp[3]), swMsg, check, install, otaBar, otaBelow);
                                 // the check this tap started failed: the cache's "Up to date" is not an answer to it
                                 if (OtaCheckWait.replaceUpToDate(d, head)) StatusLine.error(swMsg, "Couldn't check for updates — is Wi-Fi on?");
                                 else swTick.accept(head);

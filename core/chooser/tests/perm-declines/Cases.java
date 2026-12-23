@@ -160,6 +160,30 @@ final class Cases {
         check(Lifted.keptDecline(CP, true, false, Lifted.oldDeclineWord(dialer, "com.dialer", CP)) == null,
                 "... but a CALL_PHONE grant the user gave (USER_SET) is recorded as a grant");
 
+        // NWP-20270102-03 (docs/product-decisions.md 2026-11-09 item 8, option C): the INTERNET line of a capture.
+        System.out.println("== internetLine: an INTERNET Network-off only with a user flag, or one already on record");
+        final String FS = "com.foo deny:user-set:" + I, FF = "com.foo deny:user-fixed:" + I,
+                BF = "com.bar deny:user-set,user-fixed:" + I, LEG = "com.foo deny:" + I;
+        check(FS.equals(Lifted.internetLine("com.foo", "user-set", java.util.Arrays.asList(LEG))),
+                "I1 a user-set word -> the flagged line, never the bare legacy one on record");
+        check(("com.foo deny:user-set,user-fixed:" + I).equals(Lifted.internetLine("com.foo", "user-set,user-fixed", null))
+                && FF.equals(Lifted.internetLine("com.foo", "user-fixed", java.util.Collections.<String>emptyList())),
+                "I1b user-fixed and both flags -> their own flagged lines");
+        check(FF.equals(Lifted.internetLine("com.foo", null, java.util.Arrays.asList("com.foo " + C, LEG, FF))),
+                "I2 no word, a flagged line on record -> that line verbatim");
+        check(Lifted.internetLine("com.foo", null, java.util.Arrays.asList(LEG, "com.foo " + C)) == null,
+                "I3 no word, only a bare legacy deny on record -> no line (the INTERNET default heals it)");
+        check(Lifted.internetLine("com.foo", null, null) == null
+                && Lifted.internetLine("com.foo", null, java.util.Collections.<String>emptyList()) == null,
+                "I4 no word, nothing on record -> no line");
+        check(Lifted.internetLine("com.foo", null, java.util.Arrays.asList(BF, "xcom.foo deny:user-set:" + I,
+                "com.foo.x deny:user-set:" + I)) == null,
+                "I5 another package's flagged line is not carried");
+        check(Lifted.internetLine("com.foo", null, java.util.Arrays.asList("com.foo deny:review-required:" + I,
+                "com.foo deny:user-set:" + C, "com.foo flags:user-set:" + I)) == null
+                && Lifted.internetLine("com.foo", "review-required", null) == null,
+                "I6 a refused word or another permission's line is neither written nor carried");
+
         System.out.println("passed " + pass + ", failed " + fail);
         System.exit(fail == 0 ? 0 : 1);
     }

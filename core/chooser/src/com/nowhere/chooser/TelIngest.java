@@ -708,7 +708,7 @@ final class TelIngest {
                 deleteMmsParts(ctx, ph); // an earlier attempt of this same unacknowledged delivery that died midway
                 early = true;
                 for (int k = 0; k < total && early; k++) {
-                    ok[k] = insertMmsPart(ctx, ph, k, cts[k], names[k], datas[k]);
+                    ok[k] = insertMmsPart(ctx, ph, k, cts[k], names[k], datas[k], sub);
                     early = ok[k];
                 }
                 if (!early) deleteMmsParts(ctx, ph); // a refused part: this message takes today's order
@@ -742,12 +742,13 @@ final class TelIngest {
             addr.put("address", from.isEmpty() ? "insert-address-token" : from);
             addr.put("type", 137);
             addr.put("charset", 106);
+            // NWP-20270102-06: insertChild tags it with the pdu's sub_id first, untagged as the fallback
             Uri addrUri = null; // NWP-20261129-02: still non-fatal; a throw counts as not inserted
-            try { addrUri = ctx.getContentResolver().insert(Uri.parse("content://mms/" + id + "/addr"), addr); } catch (Throwable ignore) {}
+            try { addrUri = insertChild(ctx, Uri.parse("content://mms/" + id + "/addr"), addr, sub); } catch (Throwable ignore) {}
             seen.addr(addrUri != null);
 
             if (!early) {
-                for (int k = 0; k < total; k++) ok[k] = insertMmsPart(ctx, id, k, cts[k], names[k], datas[k]);
+                for (int k = 0; k < total; k++) ok[k] = insertMmsPart(ctx, id, k, cts[k], names[k], datas[k], sub);
             }
             for (boolean b : ok) seen.part(b); // NWP-20261129-02: each part's final outcome, once
             insertedThisRun.add(mmsK2Key(when));
@@ -985,8 +986,9 @@ final class TelIngest {
     /** #150 P4: insert one MMS part row + (for media) stream its bytes into the provider. text/plain +
      *  application/smil go in the "text" column; binary media (image/...) is written via openOutputStream on
      *  the returned part Uri (the provider stores it at _data). NWP-20261129-02: returns whether the part row's insert
-     *  returned a Uri; a byte write that fails after it still returns true, since the row is there. */
-    static boolean insertMmsPart(Context ctx, long mid, int seq, String ct, String name, byte[] data) {
+     *  returned a Uri; a byte write that fails after it still returns true, since the row is there. NWP-20270102-06:
+     *  sub is the pdu's sub_id, which the row insert carries first (insertChild); TelSub.NO_SUB inserts it untagged. */
+    static boolean insertMmsPart(Context ctx, long mid, int seq, String ct, String name, byte[] data, int sub) {
         boolean inserted = false;
         try {
             ContentValues v = new ContentValues();
@@ -999,7 +1001,7 @@ final class TelIngest {
                 v.put("chset", 106); // UTF-8
                 v.put("text", new String(data, java.nio.charset.StandardCharsets.UTF_8));
             }
-            Uri partUri = ctx.getContentResolver().insert(Uri.parse("content://mms/" + mid + "/part"), v);
+            Uri partUri = insertChild(ctx, Uri.parse("content://mms/" + mid + "/part"), v, sub);
             inserted = partUri != null;
             if (!isText && partUri != null && data.length > 0) {
                 // Write the media bytes. During login bring-up the per-user provider is still settling, so the
@@ -1023,6 +1025,26 @@ final class TelIngest {
             android.util.Log.w("NowhereChooser", "mms part", t);
         }
         return inserted;
+    }
+
+    /** NWP-20270102-06, row "On GrapheneOS 2026110200 an MMS delivered into a session can arrive without its sender or
+     *  its parts on a two-SIM phone": insert one addr or part row of an MMS. MmsProvider checks these inserts against
+     *  their sub_id, and one with no sub_id against the default SMS subscription, which the session's user may not be
+     *  associated with. So for a real subscription (MmsIngestPlan.tagChildren) a COPY of v carrying sub_id goes in
+     *  first; v itself is never changed. When that insert returns null or throws, or sub is not a real subscription,
+     *  the untagged insert of v runs as before: the addr and part tables may have no sub_id column, and there the
+     *  untagged insert keeps today's result. Its Throwable reaches the caller's catch, as before. No log line: the
+     *  telingest read-back counters say whether the sender and the parts landed. */
+    private static Uri insertChild(Context ctx, Uri uri, ContentValues v, int sub) {
+        if (MmsIngestPlan.tagChildren(sub)) {
+            try {
+                ContentValues tagged = new ContentValues(v);
+                tagged.put("sub_id", sub);
+                Uri u = ctx.getContentResolver().insert(uri, tagged);
+                if (u != null) return u;
+            } catch (Throwable ignore) {}
+        }
+        return ctx.getContentResolver().insert(uri, v);
     }
 
     /** NWP-20261204-10: delete every part row under mid (deliverMms's placeholder, or a fallback's partial move). */

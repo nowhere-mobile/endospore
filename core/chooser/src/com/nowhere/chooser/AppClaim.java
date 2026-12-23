@@ -86,11 +86,30 @@ final class AppClaim {
         final java.util.List<String> changed;
         /** Packages it declined, verbatim from the API's return value. */
         final java.util.List<String> refused;
+        /**
+         * NWP-20270102-18: the packages applyFromFile's hold() calls changed, a subset of {@link #changed} on an
+         * APPLIED result. Empty everywhere else. CredentialService's hold notice reads it.
+         */
+        final java.util.List<String> held;
+        /**
+         * NWP-20270102-18: the packages applyFromFile's release() call changed. Set on EVERY return after the
+         * release, a failed hold's included: the release already cleared their receipt lines, so this is the only
+         * report of it. CredentialService cancels their hold notices.
+         */
+        final java.util.List<String> released;
 
         Result(int state, java.util.List<String> changed, java.util.List<String> refused) {
+            this(state, changed, refused, java.util.Collections.<String>emptyList(),
+                    java.util.Collections.<String>emptyList());
+        }
+
+        Result(int state, java.util.List<String> changed, java.util.List<String> refused,
+               java.util.List<String> held, java.util.List<String> released) {
             this.state = state;
             this.changed = changed;
             this.refused = refused;
+            this.held = held;
+            this.released = released;
         }
 
         /** True only when every package asked for actually changed state. */
@@ -182,6 +201,16 @@ final class AppClaim {
     static boolean claimHeld(Context ctx, int userId, String pkg) {
         java.util.List<String> held = readReceipt(ctx, userId);
         return held == null || held.contains(pkg);
+    }
+
+    /**
+     * NWP-20270102-18 (RF-008): the packages this session's receipt records as held, or null when the receipt is present
+     * but unreadable. Only a hold() the framework ACCEPTED writes a receipt line, so this is the hold notice's evidence
+     * that a hold is in force. The claim record alone is not: it names what another device claims, and the framework
+     * can refuse the hold. Unlike {@link #claimHeld}, an unreadable receipt proves nothing here.
+     */
+    static java.util.List<String> holdsOnRecord(Context ctx, int userId) {
+        return readReceipt(ctx, userId);
     }
 
     /** Is {@code pkg} suspended in {@code userId} right now? Read from the framework, not from the receipt. */
@@ -321,15 +350,24 @@ final class AppClaim {
             }
         }
 
-        for (Result h : holds) if (h.state != APPLIED) return h;
-        if (rel != null && rel.state != APPLIED) return rel;
+        // NWP-20270102-18: `held` is what the hold() calls changed and `released` what the release() call changed,
+        // for the hold notice. A failed group still returns its own state, changed and refused as before; `held` and
+        // `released` then still name what did change, so a refused hold cannot hide a release that landed.
+        java.util.List<String> held = new java.util.ArrayList<>();
+        for (Result h : holds) if (h.state == APPLIED) held.addAll(h.changed);
+        java.util.List<String> released = rel == null
+                ? java.util.Collections.<String>emptyList() : new java.util.ArrayList<>(rel.changed);
+        for (Result h : holds) if (h.state != APPLIED) return new Result(h.state, h.changed, h.refused, held, released);
+        if (rel != null && rel.state != APPLIED) {
+            return new Result(rel.state, rel.changed, rel.refused, held, released);
+        }
         java.util.List<String> changed = new java.util.ArrayList<>();
         for (Result h : holds) changed.addAll(h.changed);
         if (rel != null) changed.addAll(rel.changed);
         java.util.List<String> refused = new java.util.ArrayList<>();
         for (Result h : holds) refused.addAll(h.refused);
         if (rel != null) refused.addAll(rel.refused);
-        return new Result(APPLIED, changed, refused);
+        return new Result(APPLIED, changed, refused, held, released);
     }
 
     /**

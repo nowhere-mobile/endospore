@@ -12,7 +12,9 @@
 # so mediad derives a different key and serves nothing); the req no longer consumed; the MEDIADIR arm dropped (the
 # offline maps sealed to name#media are captured but never served, #129); the FIDO2 hmac or the chip secret put
 # back in the environment as a value, or an empty chip secret staged; the uid floor dropped, so a req for uid 0
-# mounts a profile's media over the gate's own storage and caches it in plaintext where no reap removes it.
+# mounts a profile's media over the gate's own storage and caches it in plaintext where no reap removes it; the
+# profile name handed to either exec bare again (NWP-20270102-14): argument 3 must be an @file: under the state dir,
+# as the pass at argument 4 is, and neither value may sit in any argv element or env value.
 #
 # HOW. Each case stages the WHOLE script into its own scratch root with every absolute path rewritten into it
 # (STAGING FAILED, exit 2, when the agent path or a parse no longer comes out right), and runs it under every shell
@@ -163,21 +165,27 @@ refused() {
   else no "$label: called$calls ($sh)"; fi
 }
 
-# pass_absent <label> <R> <pass> <shell>: no argv element and no env line holds the pass. An exact match always; a
-# substring only for a pass long enough not to occur by chance in a scratch path.
-pass_absent() {
-  local label="$1" R="$2" pass="$3" sh="$4" l hit=""
+# value_absent <label> <R> <value> <what> <shell>: no argv element and no env line holds <value>. An exact match
+# always; a substring only for a value long enough not to occur by chance in a scratch path.
+value_absent() {
+  local label="$1" R="$2" val="$3" what="$4" sh="$5" l hit=""
   while IFS= read -r l; do
-    [ "$l" = "$pass" ] && hit=argv
-    [ "${#pass}" -ge 4 ] && has "$l" "$pass" && hit=argv
+    [ "$l" = "$val" ] && hit=argv
+    [ "${#val}" -ge 4 ] && has "$l" "$val" && hit=argv
   done < "$R/agent.argv"
   while IFS= read -r l; do
-    [ "${l#*=}" = "$pass" ] && hit="${hit:+$hit+}env"
-    [ "${#pass}" -ge 4 ] && has "$l" "$pass" && hit="${hit:+$hit+}env"
+    [ "${l#*=}" = "$val" ] && hit="${hit:+$hit+}env"
+    [ "${#val}" -ge 4 ] && has "$l" "$val" && hit="${hit:+$hit+}env"
   done < "$R/agent.env"
-  if [ -z "$hit" ]; then ok "$label: the pass is in no argv element or env value ($sh)"
-  else no "$label: the pass is in the agent's $hit ($sh)"; fi
+  if [ -z "$hit" ]; then ok "$label: the $what is in no argv element or env value ($sh)"
+  else no "$label: the $what is in the agent's $hit ($sh)"; fi
 }
+# pass_absent <label> <R> <pass> <shell>: the passphrase (#106).
+pass_absent() { value_absent "$1" "$2" "$3" pass "$4"; }
+# name_absent <label> <R> <name> <shell>: the profile name (NWP-20270102-14). mediad is a daemon for the whole
+# session, so a name in its argv sat in `ps -A -o args` from login to logoff for the shell uid to read, and the
+# blind-login property says nothing may show which profiles exist.
+name_absent() { value_absent "$1" "$2" "$3" name "$4"; }
 
 # staged_pw <label> <R> <arg> <text> <shell> <what>: <arg> is @file:<state>/.pw.mediad.XXXXXX and the file the stub
 # copied out of it holds exactly <text>.
@@ -209,10 +217,12 @@ serve() {
   want=6; [ "$media" = yes ] && want=8
   n=$(argc "$R")
   if [ "$n" = "$want" ]; then ok "$label: $want arguments ($sh)"; else no "$label: $n arguments, not $want ($sh)"; fi
-  if [ "$(argv_line "$R" 1)" = mediad ] && [ "$(argv_line "$R" 2)" = s3 ] && [ "$(argv_line "$R" 3)" = 'a "b" c' ] \
+  if [ "$(argv_line "$R" 1)" = mediad ] && [ "$(argv_line "$R" 2)" = s3 ] \
      && [ "$(argv_line "$R" 5)" = "$u" ] && [ "$(argv_line "$R" 6)" = "$u/com.nowhere.chooser/files/.nowhere-media" ]
   then ok "$label: argv is mediad s3 <name> <pw> <userdir> <cache> ($sh)"
   else no "$label: argv is not mediad s3 <name> <pw> <userdir> <cache> ($sh)"; fi
+  staged_pw "$label name" "$R" "$(argv_line "$R" 3)" 'a "b" c' "$sh" "$R/agent.arg.3"
+  name_absent "$label" "$R" 'a "b" c' "$sh"
   staged_pw "$label pass" "$R" "$(argv_line "$R" 4)" "$pass" "$sh" "$R/agent.arg.4"
   pass_absent "$label" "$R" "$pass" "$sh"
   req_gone "$label" "$R" "$sh"
@@ -371,10 +381,16 @@ sedmut_each() {
 }
 
 sedmut_each 'the exec without MEDIADIR hands the agent "$pass"' \
-  '/^exec "\$AGENT" mediad s3 "\$name" "\$(pw "\$pass")" "\$USERDIR" "\$CACHE" >> /s/"\$(pw "\$pass")"/"$pass"/' \
+  '/^exec "\$AGENT" mediad s3 "\$(pw "\$name")" "\$(pw "\$pass")" "\$USERDIR" "\$CACHE" >> /s/"\$(pw "\$pass")"/"$pass"/' \
   'S4' 'S4b' 'S4c'
 sedmut_each 'the exec with MEDIADIR hands the agent "$pass"' \
-  '/"\$MEDIADIR" "\$MEDIACACHE" >> /s/"\$(pw "\$pass")"/"$pass"/' 'S5'
+  '/^  exec "\$AGENT" mediad s3 "\$(pw "\$name")" "\$(pw "\$pass")" "\$USERDIR" "\$CACHE" "\$MEDIADIR" "\$MEDIACACHE" >> /s/"\$(pw "\$pass")"/"$pass"/' 'S5'
+# NWP-20270102-14: the profile name back in the daemon's argv, where `ps -A -o args` shows it for the whole session.
+sedmut_each 'N1 the exec without MEDIADIR hands the agent "$name"' \
+  '/^exec "\$AGENT" mediad s3 "\$(pw "\$name")" "\$(pw "\$pass")" "\$USERDIR" "\$CACHE" >> /s/"\$(pw "\$name")"/"$name"/' \
+  'S4' 'S4b' 'S4c'
+sedmut_each 'N2 the exec with MEDIADIR hands the agent "$name"' \
+  '/^  exec "\$AGENT" mediad s3 "\$(pw "\$name")" "\$(pw "\$pass")" "\$USERDIR" "\$CACHE" "\$MEDIADIR" "\$MEDIACACHE" >> /s/"\$(pw "\$name")"/"$name"/' 'S5'
 sedmut_each "pw writes the pass file with echo" \
   's/print -r -- "\$1" > "\$f"/echo "$1" > "$f"/' 'S4c'
 sedmut_each 'the req is no longer removed' '/^rm -f "\$REQ"/d' 'S2' 'S2b' 'S3' 'S4'

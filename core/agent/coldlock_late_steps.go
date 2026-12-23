@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -15,13 +16,18 @@ import (
 // them: the lynx run of 2026-12-04 kept the Bluetooth bonds, the location claim and a readable CE for the whole lock.
 //
 // coldLockLateStep records such a step as pending for the locked uid and starts at most one waiter per uid. The
-// waiter re-runs the pending steps, btpark first and then dropcaches, once the RW lane's instance has stopped, and
-// only while .coldlock still names that uid. It takes sessionMu with TryLock and holds it while it checks and runs:
-// a RESUME holds sessionMu for its whole run, btresume included, so a late btpark can never clear a resumed session's
-// bonds. It holds no passphrase: roamd's btpark arm reads only the uid (and drops the keystore-push stash first).
+// waiter re-runs the pending steps in the teardown's own order (coldLockLateOrder) once the RW lane's instance has
+// stopped, and only while .coldlock still names that uid. It takes sessionMu with TryLock and holds it while it
+// checks and runs: a RESUME holds sessionMu for its whole run, btresume included, so a late btpark can never clear a
+// resumed session's bonds. It holds no passphrase: roamd's btpark arm reads only the uid (and drops the keystore-push
+// stash first), and so do locrelease, mdrelease, dtrelease (the uid and a reason token) and coldsweep.
 //
-// Out of scope here: locrelease, mdrelease, dtrelease and coldsweep (busy in the same run), and a DRM park push after
-// a late btpark (that park stays for the resume or the reap).
+// NWP-20270101-02 (Q183, "every step runs"): the waiter re-runs every RW teardown step that answered busy, not only
+// btpark and dropcaches -- the lynx run of 2026-12-16 saw locrelease, mdrelease, dtrelease and coldsweep answer busy
+// and never run. Still out of scope here: a DRM park push and kspark after a late btpark (that park stays for the
+// resume or the reap), and re-issuing the CE key removal after a definite ERR-EVICT-INCOMPLETE (DECIDED 2026-12-16,
+// NWP-20261216-15: roamd asks vold to lock the CE key again; built and proved on lynx by the moderator after this
+// slice).
 
 // coldLockLateBound is how long a waiter waits for the abandoned instance to stop. A variable so tests can shrink it.
 var coldLockLateBound = 30 * time.Minute
@@ -30,11 +36,24 @@ var coldLockLateBound = 30 * time.Minute
 // test can record the request without a real worker.
 var coldLockLateWorker = triggerRoamWorker
 
+// coldLockLateOrder is every step the waiter re-runs, in the teardown's own order: btpark, the three session-scoped
+// releases, the media sweep, and the gate's dropcaches after the stop.
+var coldLockLateOrder = []string{"btpark", "locrelease", "mdrelease", "dtrelease", "coldsweep", "dropcaches"}
+
+// coldLockLateName is the name slot a re-run sends: the teardown's reason token "coldlock" for the three releases,
+// so roamd's release logs read as they do at the lock, and "x" (non-empty for the worker arg check) for the rest.
+func coldLockLateName(op string) string {
+	switch op {
+	case "locrelease", "mdrelease", "dtrelease":
+		return "coldlock"
+	}
+	return "x"
+}
+
 // coldLockLateEntry is one uid's pending steps. Its fields are read and written under coldLockLateMu only.
 type coldLockLateEntry struct {
-	dest       string
-	btpark     bool
-	dropcaches bool
+	dest    string
+	pending map[string]bool // keyed by op; an op is present only while it still has to run
 }
 
 var (
@@ -49,7 +68,7 @@ var (
 // coldLockLateStep is called by a cold-lock step that answered workerBusy. It records op for uid when the RW lane has
 // an abandoned op; busy for any other reason (a slot wait cap, a ctl call still running) is not this case.
 func coldLockLateStep(dest, uid, op string) {
-	if (op != "btpark" && op != "dropcaches") || uid == "" {
+	if !slices.Contains(coldLockLateOrder, op) || uid == "" {
 		return
 	}
 	if laneAbandonedOp(laneRW) == "" {
@@ -58,14 +77,10 @@ func coldLockLateStep(dest, uid, op string) {
 	coldLockLateMu.Lock()
 	e, waiting := coldLockLateByUID[uid]
 	if !waiting {
-		e = &coldLockLateEntry{dest: dest}
+		e = &coldLockLateEntry{dest: dest, pending: map[string]bool{}}
 		coldLockLateByUID[uid] = e
 	}
-	if op == "btpark" {
-		e.btpark = true
-	} else {
-		e.dropcaches = true
-	}
+	e.pending[op] = true
 	coldLockLateMu.Unlock()
 	fmt.Fprintf(os.Stderr, "[logind] cold-lock user %s: %s answered busy behind the abandoned op -- it re-runs once that op ends (Q183, NWP-20261225-10)\n", uid, op)
 	if waiting {
@@ -128,30 +143,27 @@ func coldLockLateWait(uid string, e *coldLockLateEntry) {
 	}
 }
 
-// coldLockLateRunPending runs uid's pending steps in order. The caller holds sessionMu. It answers true when the
-// waiter is done (every step ran, or the lock ended, or the bound passed, the entry then removed) and false when a
-// step answered busy again and the waiter polls on.
+// coldLockLateRunPending runs uid's pending steps in coldLockLateOrder. The caller holds sessionMu. It answers true
+// when the waiter is done (every step ran, the entry then removed) and false when it polls on: the lock ended or the
+// bound passed (the loop's own checks say so), or a step answered busy again. A busy step ends the pass: it and every
+// later pending step stay pending, so the next poll resumes at the first pending step and the order holds.
 func coldLockLateRunPending(dest, uid string, e *coldLockLateEntry, start time.Time) bool {
-	for _, op := range []string{"btpark", "dropcaches"} {
+	for _, op := range coldLockLateOrder {
 		if !coldLockLateStands(dest, uid) || time.Since(start) >= coldLockLateBound {
 			return false // the loop's own checks log the reason and remove the entry
 		}
 		coldLockLateMu.Lock()
-		pending := (op == "btpark" && e.btpark) || (op == "dropcaches" && e.dropcaches)
+		pending := e.pending[op]
 		coldLockLateMu.Unlock()
 		if !pending {
 			continue
 		}
-		out := coldLockLateWorker(dest, op, "x", "", uid, "", nil) // name="x" non-empty for the worker arg check
+		out := coldLockLateWorker(dest, op, coldLockLateName(op), "", uid, "", nil) // never a passphrase
 		if out == workerBusy {
-			return false // still busy: btpark stays first, both stay pending
+			return false // still busy: this step and every later one stay pending, in order
 		}
 		coldLockLateMu.Lock()
-		if op == "btpark" {
-			e.btpark = false
-		} else {
-			e.dropcaches = false
-		}
+		delete(e.pending, op)
 		coldLockLateMu.Unlock()
 		fmt.Fprintf(os.Stderr, "[logind] cold-lock user %s: %s re-run after the abandoned op ended: %s (Q183, NWP-20261225-10)\n", uid, op, abandonedReplyToken(out))
 		if op == "dropcaches" {
@@ -160,7 +172,7 @@ func coldLockLateRunPending(dest, uid string, e *coldLockLateEntry, start time.T
 	}
 	coldLockLateMu.Lock()
 	defer coldLockLateMu.Unlock()
-	if e.btpark || e.dropcaches {
+	if len(e.pending) != 0 {
 		return false // a step registered while this pass ran: the next poll runs it
 	}
 	if coldLockLateByUID[uid] == e {
