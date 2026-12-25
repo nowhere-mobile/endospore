@@ -17,14 +17,16 @@
 #   O1 onCreate creates ownerGlyph once, with its description and click, and puts it in the gate shade's row after the
 #      sun/moon (NWP-20261224-07; it was the top bar);
 #   C1 option B (NWP-20261202-46): the hours, the minutes and the date are the block's own children in that order, and
-#      no row or column between them; at 120sp (NWP-20261224-08) the block's top padding is GateClock.CLOCK_TOP_SP,
-#      the minutes' one margin pulls them up GateClock.MINUTES_PULL_SP under the hour, and the date sits
-#      GateClock.DATE_TOP_SP under them;
+#      no row or column between them; GateClock.sizes is called once, with the screen's width, its height and what one
+#      sp of the digits measures in dp, and never the font scale (NWP-20270106-07); the block's top padding, the
+#      minutes' one margin (a pull up under the hour) and the date's margin come from it;
 #   C2 the date is the clock block's last child, and onCreate adds subTitle to the block after it, once;
-#   C3 clockDigits takes GateClock.DIGIT_SP and LINE_HEIGHT_SP, and neither ChooserActivity nor GateClock names a
+#   C3 clockDigits and clockDateLine take their sizes from GateClock.sizes, in sp; outside the one measure
+#      ChooserActivity reads none of GateClock's reference sizes; and neither ChooserActivity nor GateClock names a
 #      GAP_SP (the cases hold the numbers: 120sp, the line 0.9 of it, the minutes' pull 0.192 of it, no gap constant;
 #      C-CLOCK-EVEN, C-CLOCK-DOUBLE and C-CLOCK-DATETOP hold the spacing from GateClock's font model, and C-CLOCK-FONT
-#      reads that model's numbers from the fonts in core/chooser/res/font, docs/product-decisions.md 2026-12-03 item 4);
+#      reads that model's numbers from the fonts in core/chooser/res/font, docs/product-decisions.md 2026-12-03 item 4;
+#      C-CLOCK-REF, -SCALE, -CAP, -SHORT, -FLOOR and -JUNK hold GateClock.sizes, 2026-12-22);
 #   E1 onCreate calls emergencyLink() once, recolours it dangerText and adds it to the bottom line;
 #   E2 Emergency call is WRAP/WRAP, at least 48dp tall and wide, single-line, never ellipsized, never resized by the
 #      gate, and the bottom line's last child (NWP-20261220-23);
@@ -228,18 +230,28 @@ pins() {
   # C1 option B: the hours, the minutes, the date, each the block's own child, in that order; no row or column
   need C1 "$bg" 'block.addView(hours, new LinearLayout.LayoutParams(WRAP, WRAP));' 1 || bad=1
   need C1 "$bg" 'LinearLayout.LayoutParams minutesLp = new LinearLayout.LayoutParams(WRAP, WRAP);' 1 || bad=1
-  need C1 "$bg" 'minutesLp.topMargin = -spPx(GateClock.MINUTES_PULL_SP);' 1 || bad=1
+  need C1 "$bg" 'minutesLp.topMargin = -spPx(sizes.minutesPullSp);' 1 || bad=1
   need C1 "$bg" 'minutesLp.' 1 || bad=1
   need C1 "$bg" 'block.addView(minutes, minutesLp);' 1 || bad=1
-  need C1 "$bg" 'block.setPadding(dp(28), spPx(GateClock.CLOCK_TOP_SP), dp(28), 0);' 1 || bad=1
+  need C1 "$bg" 'block.setPadding(dp(28), spPx(sizes.clockTopSp), dp(28), 0);' 1 || bad=1
   need C1 "$bg" 'block.setPadding(' 1 || bad=1
-  need C1 "$bg" 'dateLp.topMargin = spPx(GateClock.DATE_TOP_SP);' 1 || bad=1
+  need C1 "$bg" 'dateLp.topMargin = spPx(sizes.dateTopSp);' 1 || bad=1
   need C1 "$bg" 'dateLp.' 1 || bad=1
   need C1 "$bg" 'block.addView(date, dateLp);' 1 || bad=1
   before C1 "$bg" 'block.addView(hours, ' 'block.addView(minutes, ' || bad=1
   before C1 "$bg" 'block.addView(minutes, ' 'block.addView(date, ' || bad=1
   need C1 "$bg" 'new LinearLayout(this)' 1 || bad=1
   need C1 "$bg" 'block.addView(' 3 || bad=1
+  # C1 the one sizing call (NWP-20270106-07): the width, the height, the measured dp per sp, never the font scale
+  need C1 "$bg" 'android.content.res.Configuration cfg = getResources().getConfiguration();' 1 || bad=1
+  need C1 "$bg" 'android.util.DisplayMetrics dm = getResources().getDisplayMetrics();' 1 || bad=1
+  need C1 "$(printf '%s' "$bg" | tr -s ' \n' ' ')" 'float dpPerSp = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, GateClock.DIGIT_SP, dm) / (GateClock.DIGIT_SP * dm.density);' 1 || bad=1
+  need C1 "$bg" 'GateClock.Sizes sizes = GateClock.sizes(cfg.screenWidthDp, cfg.screenHeightDp, dpPerSp);' 1 || bad=1
+  need C1 "$all" 'GateClock.sizes(' 1 || bad=1
+  need C1 "$bg" '.fontScale' 0 || bad=1
+  need C1 "$bg" 'clockDigits(hours, pal.title, sizes);' 1 || bad=1
+  need C1 "$bg" 'clockDigits(minutes, pal.accent, sizes);' 1 || bad=1
+  need C1 "$bg" 'clockDateLine(date, pal.secondary, sizes);' 1 || bad=1
 
   # C2 the tagline on its own line under the date
   x=$(printf '%s\n' "$bg" | grep -F 'block.addView(' | tail -1 | sed -E 's/^[[:space:]]+//')
@@ -252,11 +264,20 @@ pins() {
   before C2 "$oc" 'LinearLayout clockBlock = buildGateClock(pal);' 'clockBlock.addView(sub, subLp);' || bad=1
   before C2 "$oc" 'clockBlock.addView(sub, subLp);' 'gateRoot.addView(clockBlock, ' || bad=1
 
-  # C3 the digits' size, line height and gap come from GateClock
+  # C3 the digits' size and line height and the date's size come from GateClock.sizes, in sp
   b=$(meth "$caf" clockDigits)
-  need C3 "$b" 't.setTextSize(TypedValue.COMPLEX_UNIT_SP, GateClock.DIGIT_SP);' 1 || bad=1
+  need C3 "$b" 't.setTextSize(TypedValue.COMPLEX_UNIT_SP, sizes.digitSp);' 1 || bad=1
   need C3 "$b" 't.setTextSize(' 1 || bad=1
-  need C3 "$b" 't.setLineHeight(spPx(GateClock.LINE_HEIGHT_SP));' 1 || bad=1
+  need C3 "$b" 't.setLineHeight(spPx(sizes.lineHeightSp));' 1 || bad=1
+  b=$(meth "$caf" clockDateLine)
+  need C3 "$b" 't.setTextSize(TypedValue.COMPLEX_UNIT_SP, sizes.dateSp);' 1 || bad=1
+  need C3 "$b" 't.setTextSize(' 1 || bad=1
+  # the reference size is read twice, both in C1's measure (its ratio); the other reference sizes never
+  n=$(printf '%s\n' "$all" | grep -oF 'GateClock.DIGIT_SP' | wc -l); n=$((n))
+  [ "$n" = 2 ] || { echo "--- FAIL C3: ChooserActivity reads GateClock.DIGIT_SP $n time(s), want 2 (the one measure)"; bad=1; }
+  for x in LINE_HEIGHT_SP MINUTES_PULL_SP CLOCK_TOP_SP DATE_TOP_SP; do
+    need C3 "$all" "GateClock.$x" 0 || bad=1
+  done
   need C3 "$all" 'GAP_SP' 0 || bad=1
   if [ -f "$src/GateClock.java" ]; then need C3 "$(code "$src/GateClock.java")" 'GAP_SP' 0 || bad=1; fi
   need C3 "$(meth "$caf" spPx)" 'return Math.round(TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, sp, getResources().getDisplayMetrics()));' 1 || bad=1
@@ -905,7 +926,7 @@ mut "X7 a colour literal in onCreate"            ChooserActivity.java  "P1"     
 mut "X8 LIGHT footnote 0xFF9AA0A6"               GatePalette.java      "C-CONTRAST footnote" 's/(footnote\s*= light \? )0xFF5C6570/${1}0xFF9AA0A6/' || fails=$((fails+1))
 mut "X9 no ownerGlyph on the gate"               ChooserActivity.java  "O1"                's/\n\s*ownerGlyph = new OwnerGlyphView\(this, pal\.glyph[^\n]*//' || fails=$((fails+1))
 mut "X10 no Emergency call on the gate"          ChooserActivity.java  "E1"                's/\n\s*bottomRow\.addView\(emerg, [^\n]*//' || fails=$((fails+1))
-mut "X11 the date clock reads resumeName"        ChooserActivity.java  "K2"                's/(dateLp\.topMargin = spPx\(GateClock\.DATE_TOP_SP\);)/$1\n        if (resumeName != null) date.setContentDescription(resumeName);/' || fails=$((fails+1))
+mut "X11 the date clock reads resumeName"        ChooserActivity.java  "K2"                's/(dateLp\.topMargin = spPx\(sizes\.dateTopSp\);)/$1\n        if (resumeName != null) date.setContentDescription(resumeName);/' || fails=$((fails+1))
 mut "X12 troubleSheet not dismissed"             ChooserActivity.java  "B3-SCREENOFF-TROUBLE" 's/\n\s*if \(troubleSheet != null\) \{ troubleSheet\.dismiss\(\); troubleSheet = null; \}//' || fails=$((fails+1))
 mut "X13 restorePicker not dismissed"            ChooserActivity.java  "B3-SCREENOFF-RESTORE" 's/\n\s*if \(restorePicker != null\) \{ restorePicker\.dismiss\(\); restorePicker = null; \}//' || fails=$((fails+1))
 mut "X14 the restore callback's guard removed"   ChooserActivity.java  "B3-RESTORE-GENERATION" 's/\n\s*if \(surfaceGen != gateSurfaceGen\) return;[^\n]*//' || fails=$((fails+1))
@@ -922,7 +943,7 @@ mut "M2 Emergency call ellipsized"               ChooserActivity.java  "E2"     
 mut "M3 the footnote single-line"                ChooserActivity.java  "E3"                's/(\n(\s*)footerView = footer;)/\n$2footer.setSingleLine(true);$1/' || fails=$((fails+1))
 mut "M4 the date above the minutes"              ChooserActivity.java  "C1"                's/(\n\s*block\.addView\(minutes, [^\n]*)(\n\s*android\.widget\.TextClock date = [^\n]*\n\s*clockDateLine[^\n]*\n\s*LinearLayout\.LayoutParams dateLp[^\n]*\n\s*dateLp\.topMargin[^\n]*\n\s*block\.addView\(date, dateLp\);)/$2$1/' || fails=$((fails+1))
 mut "M5 the tagline above the clock"             ChooserActivity.java  "C2"                's/clockBlock\.addView\(sub, subLp\);/clockBlock.addView(sub, 0, subLp);/' || fails=$((fails+1))
-mut "M6 a colour literal on the date"            ChooserActivity.java  "P1"                's/clockDateLine\(date, pal\.secondary\);/clockDateLine(date, 0xFFA7B3BF);/' || fails=$((fails+1))
+mut "M6 a colour literal on the date"            ChooserActivity.java  "P1"                's/clockDateLine\(date, pal\.secondary, sizes\);/clockDateLine(date, 0xFFA7B3BF, sizes);/' || fails=$((fails+1))
 mut "M7 the digits back to 140sp"                GateClock.java        "C-CLOCK-METRICS"   's/DIGIT_SP = 120f;/DIGIT_SP = 140f;/' || fails=$((fails+1))
 mut "M8 the minutes back in a row with a gap"     ChooserActivity.java  "C1"                's/block\.addView\(minutes, minutesLp\);/LinearLayout minutesRow = new LinearLayout(this);\n        minutesRow.addView(minutes, new LinearLayout.LayoutParams(WRAP, WRAP));\n        block.addView(minutesRow, minutesLp);/' || fails=$((fails+1))
 mut "M9 the hour unpadded under 12-hour"        GateClock.java        "C-CLOCK-CONSTANTS" 's/HOUR_12 = "hh";/HOUR_12 = "h";/' || fails=$((fails+1))
@@ -930,16 +951,31 @@ mut "M11 the date's pattern from a fixed locale" GateClock.java        "C-CLOCK-
 mut "M12 a gap back between hour and minutes"   GateClock.java        "C3"                's/(static final float LINE_HEIGHT_SP = [^\n]*\n)/$1    static final float GAP_SP = DIGIT_SP \/ 6f;\n/' || fails=$((fails+1))
 # NWP-20261202-55: the 140sp clock kept the date where it sat at 96sp; NWP-20261224-08: the 120sp clock keeps it there,
 # with the wordmark-to-hour and minutes-to-date gaps equal and the hour-to-minutes gap double the 140sp build's.
-mut "M13 the minutes not pulled up"            ChooserActivity.java  "C1"                's/\n\s*minutesLp\.topMargin = -spPx\(GateClock\.MINUTES_PULL_SP\);//' || fails=$((fails+1))
-mut "M14 the 56dp top padding back"            ChooserActivity.java  "C1"                's/block\.setPadding\(dp\(28\), spPx\(GateClock\.CLOCK_TOP_SP\), dp\(28\), 0\);/block.setPadding(dp(28), dp(56), dp(28), 0);/' || fails=$((fails+1))
+mut "M13 the minutes not pulled up"            ChooserActivity.java  "C1"                's/\n\s*minutesLp\.topMargin = -spPx\(sizes\.minutesPullSp\);//' || fails=$((fails+1))
+mut "M14 the 56dp top padding back"            ChooserActivity.java  "C1"                's/block\.setPadding\(dp\(28\), spPx\(sizes\.clockTopSp\), dp\(28\), 0\);/block.setPadding(dp(28), dp(56), dp(28), 0);/' || fails=$((fails+1))
 mut "M15 the minutes' pull halved"             GateClock.java        "C-CLOCK-DOUBLE"    's/MINUTES_PULL_SP = DIGIT_SP \* 0\.192f;/MINUTES_PULL_SP = DIGIT_SP * 0.096f;/' || fails=$((fails+1))
 mut "M16 the pull back to 0.37"                GateClock.java        "C-CLOCK-DOUBLE"    's/MINUTES_PULL_SP = DIGIT_SP \* 0\.192f;/MINUTES_PULL_SP = DIGIT_SP * 0.37f;/' || fails=$((fails+1))
 mut "M17 the pull 0.37 x 2"                    GateClock.java        "C-CLOCK-DOUBLE"    's/MINUTES_PULL_SP = DIGIT_SP \* 0\.192f;/MINUTES_PULL_SP = DIGIT_SP * 0.37f * 2f;/' || fails=$((fails+1))
 mut "M18 CLOCK_TOP_SP set to 0"                GateClock.java        "C-CLOCK-EVEN;C-CLOCK-DATETOP" 's/static final float CLOCK_TOP_SP = [^;]*;/static final float CLOCK_TOP_SP = 0f;/' || fails=$((fails+1))
 mut "M19 DATE_INK_TOP_SP plus 2"               GateClock.java        "C-CLOCK-FONT"      's/DATE_INK_TOP_SP = 5\.706f;/DATE_INK_TOP_SP = 5.706f + 2f;/' || fails=$((fails+1))
 mut "M20 DATE_TOP_SP back to 6"                GateClock.java        "C-CLOCK-EVEN"      's/static final float DATE_TOP_SP = [^;]*;/static final float DATE_TOP_SP = 6f;/' || fails=$((fails+1))
-mut "M21 the block's top padding back to 0"    ChooserActivity.java  "C1"                's/block\.setPadding\(dp\(28\), spPx\(GateClock\.CLOCK_TOP_SP\), dp\(28\), 0\);/block.setPadding(dp(28), 0, dp(28), 0);/' || fails=$((fails+1))
-mut "M22 the date's margin back to dp(6)"      ChooserActivity.java  "C1"                's/dateLp\.topMargin = spPx\(GateClock\.DATE_TOP_SP\);/dateLp.topMargin = dp(6);/' || fails=$((fails+1))
+mut "M21 the block's top padding back to 0"    ChooserActivity.java  "C1"                's/block\.setPadding\(dp\(28\), spPx\(sizes\.clockTopSp\), dp\(28\), 0\);/block.setPadding(dp(28), 0, dp(28), 0);/' || fails=$((fails+1))
+mut "M22 the date's margin back to dp(6)"      ChooserActivity.java  "C1"                's/dateLp\.topMargin = spPx\(sizes\.dateTopSp\);/dateLp.topMargin = dp(6);/' || fails=$((fails+1))
+# NWP-20270106-07: the block scales with the screen's width, with a cap and a bound from the height.
+mut "SC-M1 the width ignored"                      GateClock.java        "C-CLOCK-SCALE;C-CLOCK-CAP" 's/float k = Math\.min\(widthDp, CAP_WIDTH_DP\) \/ REF_WIDTH_DP;/float k = 1f;/' || fails=$((fails+1))
+mut "SC-M2 the cap dropped"                        GateClock.java        "C-CLOCK-CAP 840"   's/Math\.min\(widthDp, CAP_WIDTH_DP\) \/ REF_WIDTH_DP/widthDp \/ REF_WIDTH_DP/' || fails=$((fails+1))
+mut "SC-M3 the height bound dropped"               GateClock.java        "C-CLOCK-SHORT height" 's/\n\s*k = Math\.min\(k, BLOCK_HEIGHT_SHARE[^\n]*//' || fails=$((fails+1))
+mut "SC-M4 dpPerSp left out of the bound"          GateClock.java        "C-CLOCK-SHORT font" 's/\(DATE_VIEW_TOP_SP \* dpPerSp\)/DATE_VIEW_TOP_SP/' || fails=$((fails+1))
+mut "SC-M5 width and height swapped at the call"   ChooserActivity.java  "C1"                's/GateClock\.sizes\(cfg\.screenWidthDp, cfg\.screenHeightDp, /GateClock.sizes(cfg.screenHeightDp, cfg.screenWidthDp, /' || fails=$((fails+1))
+mut "SC-M6 the font scale passed for dpPerSp"      ChooserActivity.java  "C1"                's/cfg\.screenHeightDp, dpPerSp\)/cfg.screenHeightDp, cfg.fontScale)/' || fails=$((fails+1))
+mut "SC-M7 the date's size not scaled"             GateClock.java        "C-CLOCK-SCALE"     's/dateSp = DATE_SP \* k;/dateSp = DATE_SP;/' || fails=$((fails+1))
+mut "SC-M8 the pull not scaled"                    GateClock.java        "C-CLOCK-SCALE;C-CLOCK-DOUBLE 448" 's/minutesPullSp = MINUTES_PULL_SP \* k;/minutesPullSp = MINUTES_PULL_SP;/' || fails=$((fails+1))
+mut "SC-M9 the wordmark's offset scaled with k"    GateClock.java        "C-CLOCK-EVEN 448"  's/SCALED_DIFF_SP \* k - WORDMARK_BASELINE_ABOVE_SP;/(SCALED_DIFF_SP - WORDMARK_BASELINE_ABOVE_SP) * k;/' || fails=$((fails+1))
+mut "SC-M10 clockDigits back to the constant"      ChooserActivity.java  "C3"                's/COMPLEX_UNIT_SP, sizes\.digitSp\);/COMPLEX_UNIT_SP, GateClock.DIGIT_SP);/' || fails=$((fails+1))
+mut "SC-M11 the digits' size in px"                ChooserActivity.java  "C3"                's/COMPLEX_UNIT_SP, sizes\.digitSp\);/COMPLEX_UNIT_PX, sizes.digitSp);/' || fails=$((fails+1))
+mut "SC-M12 the date's size back to 15"            ChooserActivity.java  "C3"                's/COMPLEX_UNIT_SP, sizes\.dateSp\);/COMPLEX_UNIT_SP, 15);/' || fails=$((fails+1))
+mut "SC-M13 the top padding goes negative"         GateClock.java        "C-CLOCK-FLOOR"     's/Math\.max\(0f, \(sum \+ diff\) \/ 2f\);/(sum + diff) \/ 2f;/' || fails=$((fails+1))
+mut "SC-M14 junk input not refused"                GateClock.java        "C-CLOCK-JUNK"      's/\n\s*if \(!positive\(widthDp\)[^\n]*//' || fails=$((fails+1))
 # NWP-20270101-18: the two-item rows stack when they do not fit; the bottom line sits under the scroll.
 mut "FIT-M1 stacks always false"                 GateFit.java          "C-FIT over"        's/return startW \+ endW > availW;/return false;/' || fails=$((fails+1))
 mut "FIT-M2 a row that just fits stacks"         GateFit.java          "C-FIT fits"        's/startW \+ endW > availW/startW + endW >= availW/' || fails=$((fails+1))

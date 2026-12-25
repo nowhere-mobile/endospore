@@ -502,6 +502,21 @@ times, the result), the output is `r2.out` (Details, `/release/<BN>/details/r2`)
 `r2-upload` line. After a refused, failed or ended run, "Retry the upload" runs it again. The script never overwrites
 an object, so a rerun only verifies what is there.
 
+**While it runs (`NWP-20261223-17`).** The section shows how far the upload has got, under "The Desk is uploading the
+images to R2.":
+
+- "Step 1 of 2: checking the images before the upload. Nothing is sent yet." while the dry run runs.
+- "Step 2 of 2: uploading. 3 of 10 files are on R2 (5.4 GB of 17.9 GB)." while the `--r2` run runs. The byte totals
+  show only when the dry run gave the size of every object.
+- "Uploading now: <name> (1.9 GB), for 2m 10s." for the file the script has started and not yet verified.
+- "started <time>, running for <duration>".
+
+The Desk reads this from the script's documented lines as the child writes them (`asset <name> <bytes>`, `r2
+uploading`, `r2 verified`, `r2 already in R2`) and counts only this release's objects. It keeps it in memory for the
+page alone: the record, the output and the log are written at the end of the run, as before, and are unchanged. The
+script prints nothing inside one file, so the count moves once a file; the "for" time shows that the file in flight
+is still being sent.
+
 | Words | When |
 | --- | --- |
 | The images are on R2. | The upload holds every object |

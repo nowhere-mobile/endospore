@@ -6,6 +6,7 @@ package main
 
 import (
 	"bufio"
+	"io"
 	"net"
 	"os"
 	"reflect"
@@ -17,16 +18,16 @@ import (
 
 type bootWakeCall struct{ op, dest, uid, pkg string }
 
-// bootWakeFakes replaces the two worker hooks with recorders and sets grantTailDelay to 0. It returns a reader of
-// the calls made so far.
+// bootWakeFakes replaces the three worker hooks (NWP-20270105-03: recBaseOp too, recorded as {"recbase", dest, uid,
+// ""}, answering OK) with recorders and sets grantTailDelay to 0. It returns a reader of the calls made so far.
 func bootWakeFakes(t *testing.T) func() []bootWakeCall {
 	t.Helper()
 	var mu sync.Mutex
 	var calls []bootWakeCall
-	oldBoot, oldSeed, oldDelay := bootWakeOp, seedHomeOp, grantTailDelay
+	oldBoot, oldSeed, oldRec, oldDelay := bootWakeOp, seedHomeOp, recBaseOp, grantTailDelay
 	bootWakeGate.clear()
 	t.Cleanup(func() {
-		bootWakeOp, seedHomeOp, grantTailDelay = oldBoot, oldSeed, oldDelay
+		bootWakeOp, seedHomeOp, recBaseOp, grantTailDelay = oldBoot, oldSeed, oldRec, oldDelay
 		bootWakeGate.clear()
 	})
 	bootWakeOp = func(dest, uid, pkg string) string {
@@ -39,6 +40,12 @@ func bootWakeFakes(t *testing.T) func() []bootWakeCall {
 		mu.Lock()
 		defer mu.Unlock()
 		calls = append(calls, bootWakeCall{"seed-home", dest, uid, ""})
+		return "OK\n"
+	}
+	recBaseOp = func(dest, name, pass, uid, se string) string {
+		mu.Lock()
+		defer mu.Unlock()
+		calls = append(calls, bootWakeCall{"recbase", dest, uid, ""})
 		return "OK\n"
 	}
 	grantTailDelay = 0
@@ -56,6 +63,60 @@ func TestGrantTail_SeedHomeThenBootWake(t *testing.T) {
 	want := []bootWakeCall{{"seed-home", "D", "10", ""}, {"bootwake", "D", "10", ""}}
 	if c := got(); !reflect.DeepEqual(c, want) {
 		t.Fatalf("grantTail made %v, want seed-home then bootwake for every package, once each: %v", c, want)
+	}
+}
+
+// NWP-20270105-03: the recbase op after the bootwake, with the signed-in session's name, pass and SE secret.
+func TestGrantTail_RecBaseAfterBootWake(t *testing.T) {
+	got := bootWakeFakes(t)
+	dest := settleSession(t, "recbase-tail", "10")
+	var args []settleCall
+	fake := recBaseOp
+	recBaseOp = func(dest, name, pass, uid, se string) string {
+		args = append(args, settleCall{dest, name, pass, uid, se})
+		return fake(dest, name, pass, uid, se)
+	}
+	out := captureStderr(t, func() {
+		grantTail(dest, "10")
+		convergeSettleIdle(t)
+	})
+	want := []bootWakeCall{{"seed-home", dest, "10", ""}, {"bootwake", dest, "10", ""}, {"recbase", dest, "10", ""}}
+	if c := got(); !reflect.DeepEqual(c, want) {
+		t.Fatalf("grantTail made %v, want seed-home, bootwake, then recbase: %v", c, want)
+	}
+	wantArgs := []settleCall{{dest, "recbase-tail", "pw-recbase-tail", "10", "se-recbase-tail"}}
+	if !reflect.DeepEqual(args, wantArgs) {
+		t.Errorf("recbase ran with %v, want the session's name, pass and SE secret: %v", args, wantArgs)
+	}
+	if !strings.Contains(out, "[logind] recbase user 10 -> OK (NWP-20270105-03)") {
+		t.Errorf("the log %q lacks `[logind] recbase user 10 -> OK`", out)
+	}
+	if strings.Contains(out, "recbase-tail") {
+		t.Errorf("the log %q names the profile", out)
+	}
+}
+
+// NWP-20270105-03: no recbase op while another user, or nobody, is signed in; the fixed line instead.
+func TestGrantTail_RecBaseOnlyForTheSignedInUser(t *testing.T) {
+	got := bootWakeFakes(t)
+	other := settleSession(t, "recbase-other", "11")
+	none := t.TempDir()
+	out := captureStderr(t, func() {
+		grantTail(other, "10")
+		convergeSettleIdle(t)
+		grantTail(none, "10")
+		convergeSettleIdle(t)
+	})
+	for _, c := range got() {
+		if c.op == "recbase" {
+			t.Fatalf("a grant tail of user 10 ran the recbase op while user 11 (or nobody) is signed in: %v", got())
+		}
+	}
+	if n := strings.Count(out, "[logind] recbase: the signed-in session is not user 10 -- not run (NWP-20270105-03)"); n != 2 {
+		t.Errorf("want the fixed not-run line twice, got %d in %q", n, out)
+	}
+	if strings.Contains(out, "recbase-other") {
+		t.Errorf("the log %q names the profile", out)
 	}
 }
 
@@ -454,5 +515,217 @@ func TestConvergeSettleCall_OtherUidNoOp(t *testing.T) {
 	}
 	if strings.Contains(out, "cvsettle-other") {
 		t.Errorf("the log %q names the profile", out)
+	}
+}
+
+// NWP-20270105-06: the login daemon's BOOTWAKE-UPDATED <pkg> verb (handleBootWakeUpdated), sent through the real
+// dispatcher (evictConn). Each test presents its caller with sessionPeerUID and gives its session its own profile name.
+
+// bootWakeUpdatedPeer presents every caller as uid puid, and restores the read in t.Cleanup.
+func bootWakeUpdatedPeer(t *testing.T, puid int) {
+	t.Helper()
+	old := sessionPeerUID
+	t.Cleanup(func() { sessionPeerUID = old })
+	sessionPeerUID = func(net.Conn) int { return puid }
+}
+
+// bootWakeUpdatedIdle waits up to 5 s until no wake this verb queued is still queued or running.
+func bootWakeUpdatedIdle(t *testing.T) {
+	t.Helper()
+	for end := time.Now().Add(5 * time.Second); ; {
+		bootWakeUpdatedMu.Lock()
+		n := len(bootWakeUpdatedBusy)
+		bootWakeUpdatedMu.Unlock()
+		if n == 0 {
+			return
+		}
+		if time.Now().After(end) {
+			t.Fatal("a wake BOOTWAKE-UPDATED queued still runs after 5 s")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// bootWakeUpdatedConn is a server conn whose reads end (io.EOF) after the request bytes, so a request cut short
+// meets its end at once and not at the read deadline. Writes go to the pipe.
+type bootWakeUpdatedConn struct {
+	net.Conn
+	req io.Reader
+}
+
+func (c bootWakeUpdatedConn) Read(b []byte) (int, error) { return c.req.Read(b) }
+
+// bootWakeUpdatedCut sends req through the real dispatcher and ends the request after its bytes.
+func bootWakeUpdatedCut(t *testing.T, dest, req string) string {
+	t.Helper()
+	cli, srv := net.Pipe()
+	defer cli.Close()
+	reply := make(chan string, 1)
+	go func() {
+		b, _ := io.ReadAll(cli)
+		reply <- string(b)
+	}()
+	handleLogin(bootWakeUpdatedConn{srv, strings.NewReader(req)}, dest) // closes srv itself
+	select {
+	case s := <-reply:
+		return strings.TrimRight(s, "\r\n")
+	case <-time.After(5 * time.Second):
+		t.Fatalf("%q: no reply within 5s", req)
+		return ""
+	}
+}
+
+func TestBootWakeUpdated_ArmedSessionWakesThePackage(t *testing.T) {
+	got := bootWakeFakes(t)
+	dest := settleSession(t, "bwupd-armed", "10")
+	bootWakeGate.arm("10")
+	bootWakeUpdatedPeer(t, 10*100000+10123)
+	var reply string
+	out := captureStderr(t, func() {
+		reply = evictConn(t, dest, "BOOTWAKE-UPDATED\norg.example.bwupdarmed\n")
+		bootWakeUpdatedIdle(t)
+		convergeSettleIdle(t)
+	})
+	if reply != "OK" {
+		t.Fatalf("an update in the armed session of user 10 answered %q, want OK", reply)
+	}
+	want := []bootWakeCall{{"bootwake", dest, "10", "org.example.bwupdarmed"}}
+	if c := got(); !reflect.DeepEqual(c, want) {
+		t.Errorf("the verb ran %v, want one bootwake op for user 10 and that package: %v", c, want)
+	}
+	if !strings.Contains(out, "[logind] bootwake after an update user 10: OK (NWP-20270105-06)\n") {
+		t.Errorf("the log %q lacks the line with the uid and the reply", out)
+	}
+	if strings.Contains(out, "org.example.bwupdarmed") || strings.Contains(out, "bwupd-armed") {
+		t.Errorf("the log %q names the package or the profile", out)
+	}
+}
+
+func TestBootWakeUpdated_UnarmedRunsNothing(t *testing.T) {
+	for _, c := range []struct {
+		why, armed string
+		marker     bool
+	}{
+		{"the gate is clear", "", true},
+		{"the gate is armed for user 11", "11", true},
+		{"no session marker", "10", false},
+	} {
+		got := bootWakeFakes(t)
+		dest := t.TempDir()
+		if c.marker {
+			dest = settleSession(t, "bwupd-unarmed", "10")
+		}
+		if c.armed != "" {
+			bootWakeGate.arm(c.armed)
+		}
+		bootWakeUpdatedPeer(t, 10*100000+10123)
+		var reply string
+		out := captureStderr(t, func() { reply = evictConn(t, dest, "BOOTWAKE-UPDATED\norg.example.bwupdunarmed\n") })
+		bootWakeUpdatedIdle(t)
+		if reply != "OK UNARMED" {
+			t.Errorf("%s: the verb answered %q, want OK UNARMED", c.why, reply)
+		}
+		if n := got(); len(n) != 0 {
+			t.Errorf("%s: the verb ran %v, want nothing", c.why, n)
+		}
+		if !strings.Contains(out, ": OK UNARMED (NWP-20270105-06)") {
+			t.Errorf("%s: the log %q lacks the reply", c.why, out)
+		}
+	}
+}
+
+func TestBootWakeUpdated_OtherCallerDenied(t *testing.T) {
+	for _, puid := range []int{11*100000 + 10123, 1000, -1} {
+		got := bootWakeFakes(t)
+		dest := settleSession(t, "bwupd-denied", "10")
+		bootWakeGate.arm("10")
+		bootWakeUpdatedPeer(t, puid)
+		if r := evictConn(t, dest, "BOOTWAKE-UPDATED\norg.example.bwupddenied\n"); r != "DENIED" {
+			t.Errorf("peer uid %d: the verb answered %q, want DENIED", puid, r)
+		}
+		bootWakeUpdatedIdle(t)
+		if c := got(); len(c) != 0 {
+			t.Errorf("peer uid %d: the verb ran %v, want nothing", puid, c)
+		}
+	}
+}
+
+func TestBootWakeUpdated_BadPackageRefused(t *testing.T) {
+	long := "a." + strings.Repeat("b", 254)
+	for _, pkg := range []string{"\n", "..\n", "a\n", "a/b.c\n", long + "\n", "org.example.bwupdcut"} {
+		got := bootWakeFakes(t)
+		dest := settleSession(t, "bwupd-badpkg", "10")
+		bootWakeGate.arm("10")
+		bootWakeUpdatedPeer(t, 10*100000+10123)
+		var reply string
+		out := captureStderr(t, func() { reply = bootWakeUpdatedCut(t, dest, "BOOTWAKE-UPDATED\n"+pkg) })
+		bootWakeUpdatedIdle(t)
+		if reply != "ERR-ARG" {
+			t.Errorf("package line %q: the verb answered %q, want ERR-ARG", pkg, reply)
+		}
+		if c := got(); len(c) != 0 {
+			t.Errorf("package line %q: the verb ran %v, want nothing", pkg, c)
+		}
+		if in := strings.TrimSuffix(pkg, "\n"); len(in) > 1 && strings.Contains(out, in) {
+			t.Errorf("package line %q: the log %q names the input", pkg, out)
+		}
+	}
+}
+
+func TestBootWakeUpdated_OneAtATimePerPackage(t *testing.T) {
+	bootWakeFakes(t)
+	dest := settleSession(t, "bwupd-busy", "10")
+	bootWakeGate.arm("10")
+	bootWakeUpdatedPeer(t, 10*100000+10123)
+	release := make(chan struct{})
+	ran := make(chan string, 8)
+	var once sync.Once
+	t.Cleanup(func() { once.Do(func() { close(release) }); bootWakeUpdatedIdle(t) })
+	bootWakeOp = func(dest, uid, pkg string) string {
+		ran <- pkg
+		<-release
+		return "BOOTWAKE 0 1\n"
+	}
+	wait := func(n int) {
+		t.Helper()
+		for i := 0; i < n; i++ {
+			select {
+			case <-ran:
+			case <-time.After(5 * time.Second):
+				t.Fatalf("only %d of %d bootwake call(s) ran within 5 s", i, n)
+			}
+		}
+	}
+	send := func(pkg string) string {
+		return evictConn(t, dest, "BOOTWAKE-UPDATED\n"+pkg+"\n")
+	}
+	if r := send("org.example.bwupdone"); r != "OK" {
+		t.Fatalf("the first update answered %q, want OK", r)
+	}
+	wait(1)
+	if r := send("org.example.bwupdone"); r != "OK BUSY" {
+		t.Errorf("a second update of the same package while its wake runs answered %q, want OK BUSY", r)
+	}
+	if r := send("org.example.bwupdtwo"); r != "OK" {
+		t.Errorf("an update of another package answered %q, want OK", r)
+	}
+	wait(1)
+	once.Do(func() { close(release) })
+	bootWakeUpdatedIdle(t)
+	if r := send("org.example.bwupdone"); r != "OK" {
+		t.Errorf("an update of the first package after its wake ended answered %q, want OK", r)
+	}
+	wait(1)
+	bootWakeUpdatedIdle(t)
+	select {
+	case p := <-ran:
+		t.Errorf("an extra bootwake call ran for %q", p)
+	case <-time.After(100 * time.Millisecond):
+	}
+}
+
+func TestBootWakeUpdated_IsConcurrentSafe(t *testing.T) {
+	if !concurrentSafeCmd("BOOTWAKE-UPDATED") {
+		t.Error("BOOTWAKE-UPDATED is serialised: the chooser's package-broadcast worker would wait behind a materialise that holds sessionMu")
 	}
 }

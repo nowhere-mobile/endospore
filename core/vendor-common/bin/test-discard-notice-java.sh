@@ -14,22 +14,25 @@
 # test-discard-notice.sh is the agent's Go.
 #
 # WHAT RUNS (core/chooser/tests/discard-notice/, the REAL sources under javac, android stubs beside the cases):
-#   PARSE WORDS WON LOST NAMES DEDUP  DiscardNoticeCases with DiscardNoticeCopy alone: the reply parser (0/1/n lines,
-#        END, NONE, ERR, a cut reply, a bad minute, a missing tab), the exact words and no "phone" in them, the device
-#        rule for an empty won and lost label, several winners, both labels empty, the app-label fallback, and the
-#        cursor and told keys (the same minute twice, two units in one minute, a restart, another user's file).
-#   RECORD RCARD RNOTE  the record-kind unit (NWP-20261227-04, #contact:<n> / #event:<n>): the strict unit grammar, a
-#        mixed reply, the card's words by count and kind with the losing device named (never an app label, never
-#        "this device"), and the notification's record line ("made on this device", its winner and minute).
+#   PARSE WORDS WON NAMES DEDUP  DiscardNoticeCases with DiscardNoticeCopy alone: the reply parser (0/1/n lines, END,
+#        NONE, ERR, a cut reply, a bad minute, a missing tab), the exact words and no "phone" in the notification's, the
+#        device rule for an empty won label, several winners, the app-label fallback, and the cursor and told keys (the
+#        same minute twice, two units in one minute, a restart, another user's file).
+#   RECORD RNOTE  the record-kind unit (NWP-20261227-04, #contact:<n> / #event:<n>): the strict unit grammar, a mixed
+#        reply, and the notification's record line ("made on this device", its winner and minute, never an app label).
 #   SYS       the #sys unit (NWP-20261231-02, the profile's accounts, first-wins with a notice by the 2026-10-22
 #        decision #69): exactly "#sys" parses and its told key survives a restart, "#sys:1" / "#sys2" / "#system" drop
-#        alone; the notification's and the card's own #sys sentences with each empty-label fallback (the card's empty
-#        lost is "another device": it can be the reading device); never an app label, "phone" or "until you sign in".
+#        alone; the notification's own #sys sentence with its empty-label fallback; never an app label, "phone" or
+#        "until you sign in".
 #   THE NOTIFICATION'S WORDS (NWP-20261230-22, backlog row "The "Changes not kept" notification names no apps and no
 #        phone, though the sign-in card does"): WORDS, NAMES and RNOTE run notificationText(entries, labels, time) and
-#        notificationLine: one card sentence per entry with its app label, its winner and its minute (the card's
-#        format, DiscardNoticeCopy.when), at most 8 lines then "and <k> more.", and the same Entry through cardLine and
-#        notificationLine naming the same app, kept device and time.
+#        notificationLine: one sentence per entry with its app label, its winner and its minute (DiscardNoticeCopy.when),
+#        at most 8 lines then "and <k> more.".
+#   BLOCK EVENTS WINNER DATE  the sign-in card (NWP-20270106-05, decision 2026-12-22, backlog row "The sign-in card for
+#        changes that were not kept shows one near-identical sentence per app ..."): one block per losing device and
+#        minute, newest first; three names and a count, the system parts and the unlabelled apps only counted, the
+#        expanded list; the same text for every won label, and "another device" for an empty lost label; the date first,
+#        with the year when it is an earlier one. WORDS holds the card's constants to the decision's sentences.
 #   RELAY     DiscardRelayCases with DiscardNowRelay, BackNowCycle and DaemonReadCap: GET-SEAL-LANDED at most every
 #        60 s; one explicit broadcast into the session user per moved stamp; a failed read or send loses nothing; a
 #        read that ends after its session sends nothing.
@@ -39,15 +42,14 @@
 # WHAT IS PINNED BY ANCHOR (comments stripped; the chooser cannot be compiled off the build host):
 #   RECV   readAndPost sends GET-DISCARD-NOW with the stored cursor (a literal verb) and calls post( once, in no loop,
 #          before it records and stores the progress. post calls notificationText( once, with the label map and the
-#          card's time format in the session zone; it reads appLabel only for a distinct unit that is a packageUnit;
+#          one time format (DiscardNoticeCopy.when) in the session zone; it reads appLabel only for a distinct unit that is a packageUnit;
 #          setContentText gets the first line and BigTextStyle.bigText the whole text (the stub keeps no style).
 #   CARD   DiscardNoticeActivity sends DISCARD-NOTICE-SHOWN only from recordShown, and calls recordShown only from
 #          onResume behind the once-flag that onCreate restores and onSaveInstanceState saves; check() reads
-#          GET-DISCARD-NOTICE with a 70 s cap and never folds into LandingQueue. onCreate calls appLabel only when
-#          DiscardNoticeCopy.packageUnit(e.unit) is true (no record unit, no #sys), and passes e.unit to the
-#          five-argument cardLine. Its when(minute)
-#          and DiscardNoticeCopy.when(minute, zone) use one format (MEDIUM date, SHORT time, minuteMs): the card's time
-#          and the notification's time cannot drift apart.
+#          GET-DISCARD-NOTICE with a 70 s cap and never folds into LandingQueue. onCreate builds the card from one
+#          DiscardNoticeCopy.events(es) call and has no loop over the entries; it calls appLabel once per distinct unit
+#          and only when DiscardNoticeCopy.packageUnit(u) is true (no record unit, no #sys). Which lists are expanded is
+#          saved in onSaveInstanceState and restored in onCreate, and a tap sets it.
 #   WIRE   ChooserActivity calls DiscardNowRelay.end(app) on the line after FreeFullNotice.end(app) and
 #          DiscardNowRelay.tick(app, uid) on the line after FreeFullNotice.tick(app, uid), once each.
 #   START  UnarchiveService starts DiscardNoticeActivity.check on its own daemon thread with the application context,
@@ -63,7 +65,7 @@
 # ⚠ IT FAILS WHEN THERE IS NO JAVAC, IT NEVER SKIPS. javac comes from PATH, else from the build host's JDK below.
 #
 #   bash test-discard-notice-java.sh            # the cases and the pins
-#   bash test-discard-notice-java.sh --mutate   # ... plus mutants M1-M31 that must each CONVICT their named check
+#   bash test-discard-notice-java.sh --mutate   # ... plus mutants (M1-M44 but the retired M6, M18, M31) that must each CONVICT their named check
 set -uo pipefail
 
 MUTATE=no
@@ -285,22 +287,24 @@ elif which == 'CARD':
     al = [x.start() for x in re.finditer(r'\bappLabel\(', m) if x.start() != decl_l]
     if len(al) != 1 or inside(al[0]) != ['onCreate']: fail("appLabel( is called %d times, want once, in onCreate" % len(al))
     cb = src[co:ce]
-    if not re.search(r'String (\w+) = DiscardNoticeCopy\.packageUnit\(e\.unit\) \? appLabel\(pm, e\.unit\) : null;\s*'
-                     r'words\.setText\(DiscardNoticeCopy\.cardLine\(e\.unit, \1, e\.won, e\.lost, when\(e\.minute\)\)\);', cb):
-        fail("the card does not call appLabel only when DiscardNoticeCopy.packageUnit(e.unit) is true, or does not pass e.unit to cardLine")
-    def fmt(b):
-        return re.sub(r'\s+', ' ', b)
-    wo, we = body(m, r'^    static String when\(long minute\)')
-    want_card = ('{ java.text.DateFormat df = java.text.DateFormat.getDateTimeInstance( java.text.DateFormat.MEDIUM, '
-                 'java.text.DateFormat.SHORT); df.setTimeZone(java.util.TimeZone.getDefault()); '
-                 'return df.format(new java.util.Date(DiscardNoticeCopy.minuteMs(minute))); }')
-    if fmt(src[wo:we + 1]) != want_card: fail("the card's when(minute) is not MEDIUM date, SHORT time, the default zone, minuteMs")
-    csrc = strip(read('DiscardNoticeCopy.java')); cm = mask(csrc)
-    co2, ce2 = body(cm, r'^    static String when\(long minute, java\.util\.TimeZone zone\)')
-    want_copy = want_card.replace('java.util.TimeZone.getDefault()', 'zone').replace('DiscardNoticeCopy.minuteMs', 'minuteMs')
-    if fmt(csrc[co2:ce2 + 1]) != want_copy:
-        fail("DiscardNoticeCopy.when(minute, zone) is not the card's format: the notification's time drifts from the card's")
-    print("PASS CARD the card records the notice shown at its first onResume only, once")
+    if not re.search(r'for \(String (\w+) : DiscardNoticeCopy\.units\(es\)\) \{\s*'
+                     r'if \(DiscardNoticeCopy\.packageUnit\(\1\)\) labels\.put\(\1, appLabel\(pm, \1\)\);\s*\}', cb):
+        fail("onCreate does not read appLabel once per distinct unit, only when DiscardNoticeCopy.packageUnit is true")
+    if 'List<DiscardNoticeCopy.Event> events = DiscardNoticeCopy.events(es);' not in cb or src.count('DiscardNoticeCopy.events(') != 1:
+        fail("onCreate does not build the card from one DiscardNoticeCopy.events(es) call")
+    if re.search(r'DiscardNoticeCopy\.Entry \w+ (?::|=)|\bes\.(get|iterator|forEach|stream)\(', cb):
+        fail("onCreate walks the entries: the card is one block per event, not one line per entry")
+    if not re.search(r'boolean\[\] was = b == null \? null : b\.getBooleanArray\(STATE_EXPANDED\);\s*'
+                     r'expanded = was != null && was\.length == events\.size\(\) \? was\.clone\(\) : new boolean\[events\.size\(\)\];', cb):
+        fail("onCreate does not restore which lists are expanded")
+    if 'out.putBooleanArray(STATE_EXPANDED, expanded);' not in src[oo:oe]:
+        fail("onSaveInstanceState does not save which lists are expanded")
+    lo, le = body(m, r'^    private TextView listLine\(')
+    if not re.search(r'setOnClickListener\(\w+ -> \{\s*expanded\[i\] = true;\s*v\.setText\(all\);', src[lo:le]):
+        fail("a tap on a list line does not record and show the expanded list")
+    if 'if (expanded[i]) { v.setText(all); return v; }' not in src[lo:le]:
+        fail("a restored expanded list is not shown expanded")
+    print("PASS CARD the card records the notice shown at its first onResume only, once, and shows one block per event")
 elif which == 'WIRE':
     src = strip(read('ChooserActivity.java'))
     lines = [l.strip() for l in src.split('\n') if l.strip()]
@@ -371,7 +375,7 @@ PY
 
 fails=0
 # Quiet on a pass; a failed check runs once more with its output.
-for id in PARSE WORDS WON LOST NAMES DEDUP RECORD RCARD RNOTE SYS RELAY RECEIVER; do
+for id in PARSE WORDS WON NAMES DEDUP RECORD RNOTE SYS BLOCK EVENTS WINNER DATE RELAY RECEIVER; do
   if cases "$SRC" "$id" quiet; then echo "PASS cases $id"
   else cases "$SRC" "$id" | grep -v '^ok '; echo "FAIL cases $id"; fails=$((fails + 1)); fi
 done
@@ -412,9 +416,6 @@ elif mid == 'M4':
             '            recordShown(DiscardNoticeCopy.newest(es));\n')
 elif mid == 'M5':
     t = rep(s, '"discard now: told n=" + fresh.size());', '"discard now: told n=" + fresh.size() + " " + fresh.get(0).unit);')
-elif mid == 'M6':
-    t = rep(s, 'return appKept(appLabel, won, device(lost), time);',
-            'return appKept(appLabel, won, lost.isEmpty() ? "this device" : lost, time);')
 elif mid == 'M7':
     t = rep(s, 'return lastMs < 0 || nowMs - lastMs >= POLL_MS;', 'return true;')
 elif mid == 'M8':
@@ -437,19 +438,16 @@ elif mid == 'M13':
 ''', '''                        DiscardNoticeActivity.check(dnCtx);
 ''')
 elif mid == 'M14':
-    t = rep(s, 'return recordCount(unit) == 1;', 'return false;')
+    t = rep(s, 'return n == 1;', 'return false;')
 elif mid == 'M15':
     t = rep(s, "if (d.isEmpty() || d.length() > MAX_RECORD_DIGITS || d.charAt(0) == '0') return null;",
             "if (d.isEmpty() || d.length() > MAX_RECORD_DIGITS || d.equals(\"0\")) return null;")
 elif mid == 'M16':
-    t = rep(s, 'String label = DiscardNoticeCopy.packageUnit(e.unit) ? appLabel(pm, e.unit) : null;',
-            'String label = appLabel(pm, e.unit);')
+    t = rep(s, 'if (DiscardNoticeCopy.packageUnit(u)) labels.put(u, appLabel(pm, u));', 'labels.put(u, appLabel(pm, u));')
 elif mid == 'M17':
     t = rep(s, '''        if (sysUnit(unit)) return sysNotKept(won, time);
         if (recordKind(unit) == null) {''', '''        if (sysUnit(unit)) return sysNotKept(won, time);
         if (true) {''')
-elif mid == 'M18':
-    t = rep(s, 'return recordKept(unit, won, device(lost), time);', 'return recordKept(unit, won, THIS_DEVICE, time);')
 elif mid == 'M19':
     t = rep(s, '''        StringBuilder b = new StringBuilder();
         int shown = Math.min(es.size(), NOTIFICATION_LINES);''', '''        if (units(es).size() > 1) {
@@ -483,8 +481,34 @@ elif mid == 'M29':
             'if (DiscardNoticeCopy.recordKind(u) == null) labels.put(u, appLabel(c, u));')
 elif mid == 'M30':
     t = rep(s, 'return "#sys".equals(u);', 'return u != null && u.startsWith("#sys");')
-elif mid == 'M31':
-    t = rep(s, 'String l = (lost == null || lost.isEmpty()) ? ANOTHER_DEVICE : lost;', 'String l = device(lost);')
+elif mid == 'M32':
+    t = rep(s, 'String key = e.minute + "\\t" + e.lost;', 'String key = e.minute + "\\t";')
+elif mid == 'M33':
+    t = rep(s, 'String key = e.minute + "\\t" + e.lost;', 'String key = "\\t" + e.lost;')
+elif mid == 'M34':
+    t = rep(s, 'Long.compare(b.minute, a.minute)', 'Long.compare(a.minute, b.minute)')
+elif mid == 'M35':
+    t = rep(s, 'CARD_NAMES = 3;', 'CARD_NAMES = 4;')
+elif mid == 'M36':
+    t = rep(s, '(SYSTEM_PARTS.contains(u) ? it.system : it.named).add(l);', 'it.named.add(l);')
+elif mid == 'M37':
+    t = rep(s, 'if (l == null || l.trim().isEmpty()) it.unlabelled++;', 'if (l == null || l.trim().isEmpty()) it.named.add(app(l));')
+elif mid == 'M38':
+    t = rep(s, 'rest = total - shown;', 'rest = total - shown - 1;')
+elif mid == 'M39':
+    t = rep(s, 'ev = new Event(e.lost, e.minute)', 'ev = new Event(device(e.won), e.minute)')
+elif mid == 'M40':
+    t = rep(s, '(ev.lost == null || ev.lost.isEmpty()) ? ANOTHER_DEVICE : ev.lost;', 'device(ev.lost);')
+elif mid == 'M41':
+    t = rep(s, '"On %s at %s this profile was in use on two phones at once."', '"This profile was in use on two phones at once on %s at %s."')
+elif mid == 'M42':
+    t = rep(s, 'List<DiscardNoticeCopy.Event> events = DiscardNoticeCopy.events(es);',
+            'List<DiscardNoticeCopy.Event> events = new ArrayList<>();\n'
+            '        for (DiscardNoticeCopy.Entry x : es) events.addAll(DiscardNoticeCopy.events(java.util.Collections.singletonList(x)));')
+elif mid == 'M43':
+    t = rep(s, '        out.putBooleanArray(STATE_EXPANDED, expanded);\n', '')
+elif mid == 'M44':
+    t = rep(s, 'thisYear ? "MMM d" : "MMM d, yyyy"', '"MMM d"')
 else:
     print("no mutant %s" % mid); sys.exit(2)
 if t == s:
@@ -513,7 +537,6 @@ convict() {
 
 convict M1 WORDS DiscardNoticeCopy.java "a word says phone"
 convict M2 WON DiscardNoticeCopy.java "an empty won label rendered as \"\""
-convict M6 LOST DiscardNoticeCopy.java "an empty lost label rendered as something other than your other device"
 convict M3 DEDUP DiscardNoticeCopy.java "the told keys dropped"
 convict M4 CARD DiscardNoticeActivity.java "the notice marked shown at check() instead of onResume"
 convict M5 PRIV DiscardNowReceiver.java "a Log line names the unit"
@@ -524,11 +547,10 @@ convict M10 RECEIVER DiscardNowReceiver.java "a refused post still stores the pr
 convict M11 RECV DiscardNowReceiver.java "one notification per entry"
 convict M12 WIRE ChooserActivity.java "the relay not ended with the session"
 convict M13 START UnarchiveService.java "the sign-in check run on the service thread"
-convict M14 RCARD DiscardNoticeCopy.java "a record unit of one edit worded in the plural"
+convict M14 RNOTE DiscardNoticeCopy.java "a record unit of one edit worded in the plural"
 convict M15 RECORD DiscardNoticeCopy.java "a record count with a leading zero accepted"
-convict M16 CARD DiscardNoticeActivity.java "a record unit's card looked up through appLabel"
+convict M16 CARD DiscardNoticeActivity.java "an app label read for a record unit or #sys on the card"
 convict M17 RNOTE DiscardNoticeCopy.java "a notification's record entry given the app sentence"
-convict M18 RCARD DiscardNoticeCopy.java "a record card says this device instead of the device that lost the edits"
 convict M19 WORDS DiscardNoticeCopy.java "the old count-only sentence kept for several units"
 convict M20 WORDS DiscardNoticeCopy.java "the won device dropped from a notification line"
 convict M21 WORDS DiscardNoticeCopy.java "the time dropped from a notification line"
@@ -541,7 +563,19 @@ convict M27 SYS DiscardNoticeCopy.java "the winner dropped from the #sys notific
 convict M28 SYS DiscardNoticeCopy.java "the #sys notification's this device worded as device(lost): your other device"
 convict M29 RECV DiscardNowReceiver.java "an app label read for a #sys unit"
 convict M30 SYS DiscardNoticeCopy.java "sysUnit matches any #sys prefix, so #sys:1 is kept"
-convict M31 SYS DiscardNoticeCopy.java "a #sys card's empty lost label worded your other device"
+convict M32 EVENTS DiscardNoticeCopy.java "the grouping ignores the losing device"
+convict M33 EVENTS DiscardNoticeCopy.java "the grouping ignores the minute"
+convict M34 EVENTS DiscardNoticeCopy.java "the oldest event first"
+convict M35 BLOCK DiscardNoticeCopy.java "a fourth name in the list line"
+convict M36 BLOCK DiscardNoticeCopy.java "a system part named in the list line"
+convict M37 BLOCK DiscardNoticeCopy.java "an unlabelled app named An app in the list line"
+convict M38 BLOCK DiscardNoticeCopy.java "the count off by one"
+convict M39 WINNER DiscardNoticeCopy.java "the heading names the winner, device(won)"
+convict M40 WINNER DiscardNoticeCopy.java "an empty lost label worded your other device"
+convict M41 DATE DiscardNoticeCopy.java "the date after the sentence"
+convict M42 CARD DiscardNoticeActivity.java "one block per entry again"
+convict M43 CARD DiscardNoticeActivity.java "the expanded lists forgotten on a rotation"
+convict M44 DATE DiscardNoticeCopy.java "the year of an earlier year dropped"
 
 if [ "$MFAILS" -ne 0 ]; then echo "FAIL: $MFAILS mutant check(s) failed"; exit 1; fi
-echo "OK: all 31 mutants convicted"
+echo "OK: all 41 mutants convicted"

@@ -21,10 +21,15 @@
 #
 # NWP-20270104-09 (backlog row "An app that is updated or killed in the middle of a session is not woken again: ..."):
 # the REPLACED branch also counts the update. ReplacedPkgs.java (pure java.lang) is compiled ALONE and
-# ReplacedPkgsCases (RP1-RP5) runs over it: the zero state, the store/store_boot/ours/unread split, the age of the last
+# ReplacedPkgsCases (RP1-RP7) runs over it: the zero state, the store/store_boot/ours/unread split, the age of the last
 # store_boot update, the cap and the value's shape. AppInstallReceiver.noteReplaced and the reportStatus key are
 # PINNED (P14-P17): the call after the re-capture, the user-0 guard first, the installer equality, both boot queries,
 # the try/catch, a log line with no package, and pkg_replaced in its own try block.
+#
+# NWP-20270106-03 (the same row): noteReplaced then asks the login daemon to wake the updated app again. RP6 and RP7
+# run ReplacedPkgs.wakeWanted (all eight combinations) and wakeClass (six fixed words, never a part of the reply).
+# AppInstallReceiver.wakeReplaced is PINNED (P18-P20): one call, last in noteReplaced's try block, wakeWanted before the
+# one BOOTWAKE-UPDATED send, the read cap constant, no thread and no retry, and one log line with no package.
 #
 # ⚠ IT FAILS WHEN THERE IS NO JAVAC, IT NEVER SKIPS (exit 2), like the other javac suites.
 #
@@ -242,6 +247,24 @@ public class ReplacedPkgsCases {
         boolean all = true;
         for (String v : new String[]{z, v2, ReplacedPkgs.reportValue(7000)}) all &= java.util.regex.Pattern.matches(re, v);
         check("RP5 the value matches " + re, all);
+        // RP6: a wake is wanted for another installer, a boot receiver and a good read, and for nothing else.
+        for (int i = 0; i < 8; i++) {
+            boolean byUs = (i & 4) != 0, bootReceiver = (i & 2) != 0, failedRead = (i & 1) != 0;
+            boolean want = i == 2;
+            check("RP6 wakeWanted(byUs=" + byUs + ", bootReceiver=" + bootReceiver + ", failedRead=" + failedRead + ") is " + want,
+                  ReplacedPkgs.wakeWanted(byUs, bootReceiver, failedRead) == want);
+        }
+        // RP7: the reply class is one of six fixed words, and it holds no part of the reply.
+        String[][] rc = {{"OK", "OK"}, {"OK UNARMED", "UNARMED"}, {"OK BUSY", "BUSY"}, {"DENIED", "DENIED"},
+                         {"ERR-ARG", "ERR"}, {"", "none"}, {null, "none"}, {"BLANK", "ERR"}, {"ok", "ERR"},
+                         {"OK org.example.app", "ERR"}};
+        boolean clean = true;
+        for (String[] c : rc) {
+            String got = ReplacedPkgs.wakeClass(c[0]);
+            eq("RP7 wakeClass(" + (c[0] == null ? "null" : "\"" + c[0] + "\"") + ")", got, c[1]);
+            for (String part : new String[]{"org", "example", "app"}) clean &= got != null && !got.contains(part);
+        }
+        check("RP7 no class holds a part of the package name", clean);
         System.out.println(fails == 0 ? "rp cases: all passed" : "rp cases: " + fails + " failed");
         System.exit(fails == 0 ? 0 : 1);
     }
@@ -264,7 +287,7 @@ if [ -f "$RPK" ]; then
   n=$(grep -c '^  FAIL  ' <<<"$out"); FAIL=$((FAIL+${n:-0}))
   [ "$rc" -eq 0 ] || [ "${n:-0}" -gt 0 ] || no "RP cases: the case run failed (rc=$rc)"
 else
-  no "RP1-RP5 no ReplacedPkgs.java at $RPK"
+  no "RP1-RP7 no ReplacedPkgs.java at $RPK"
 fi
 
 echo "== AppCodeLine: the shared lock =="
@@ -443,6 +466,53 @@ else
     no "P16 noteReplaced logs more than one line, or its log line holds up or pkg"
   fi
 fi
+
+echo "== AppInstallReceiver: an app another installer updated is woken again (NWP-20270106-03) =="
+wcall='wakeReplaced(up, ours, boot, unread);'
+wat=$(lineno "$nr" "$wcall")
+wg=$(lineno "$nr" 'if (android.os.UserHandle.myUserId() == 0) return;')
+wn=$(lineno "$nr" 'ReplacedPkgs.note(')
+wl=$(awk 'index($0, "android.util.Log.") { on = 1 } on && /;[[:space:]]*$/ { print NR; exit }' <<<"$nr"); wl=${wl:-0}
+wlast=$(tail -n 3 <<<"$nr" | head -n 1 | tr -d '[:space:]')
+# Every "wakeReplaced(" in the file: the declaration and the one call.
+wall=$(grep -oF 'wakeReplaced(' <<<"$air" | wc -l)
+if [ "$(count "$nr" "$wcall")" -eq 1 ] && [ "$wall" -eq 2 ] \
+   && [ "$(count "$air" 'static void wakeReplaced(String up, boolean ours, boolean boot, boolean unread) {')" -eq 1 ] \
+   && [ "$wg" -gt 0 ] && [ "$wat" -gt "$wg" ] && [ "$wn" -gt 0 ] && [ "$wat" -gt "$wn" ] && [ "$wl" -gt 0 ] \
+   && [ "$wat" -gt "$wl" ] && [ "$wlast" = "${wcall// /}" ]; then
+  ok "P18 noteReplaced calls wakeReplaced once, after the user-0 return, the count and its log line, inside its try"
+else
+  no "P18 noteReplaced does not call wakeReplaced(up, ours, boot, unread) once, last in its try block (guard=$wg note=$wn log=$wl call=$wat uses=$wall)"
+fi
+wr=$(body "$AIR" 'static void wakeReplaced(String up, boolean ours, boolean boot, boolean unread) {')
+if [ -z "$wr" ]; then
+  no "P19 AppInstallReceiver has no static void wakeReplaced(String, boolean, boolean, boolean)"
+  no "P20 no wakeReplaced, so no log line to read"
+else
+  wtry=$(lineno "$wr" 'try {')
+  ww=$(lineno "$wr" 'if (!ReplacedPkgs.wakeWanted(ours, boot, unread)) return;')
+  wsend='DaemonSocket.roundTrip("BOOTWAKE-UPDATED\n" + up + "\n", ReplacedPkgs.WAKE_READ_MS)'
+  ws=$(lineno "$wr" "$wsend")
+  wbad=$(grep -cE 'new Thread|execute\(|roundTripLines|(^|[^A-Za-z0-9_])(for|while|do)[[:space:]]*[({]' <<<"$wr")
+  wend=$(tail -n 2 <<<"$wr" | tr -d '[:space:]')
+  if [ "$wtry" -eq 2 ] && [ "$ww" -gt 0 ] && [ "$ws" -gt "$ww" ] && [ "$(count "$wr" "$wsend")" -eq 1 ] \
+     && [ "$(grep -oF 'DaemonSocket.' <<<"$wr" | wc -l)" -eq 1 ] && [ "$wbad" -eq 0 ] \
+     && [ "$wend" = '}catch(Throwableignore){}}' ]; then
+    ok "P19 wakeReplaced tests wakeWanted, then sends BOOTWAKE-UPDATED once with WAKE_READ_MS: no thread, no retry"
+  else
+    no "P19 wakeReplaced does not test wakeWanted before one whole BOOTWAKE-UPDATED send with WAKE_READ_MS (try=$wtry wanted=$ww send=$ws banned=$wbad)"
+  fi
+  # As P16: the one log statement, with every string literal cut.
+  wlog=$(awk 'index($0, "android.util.Log.") { on = 1 } on { print } on && /;[[:space:]]*$/ { exit }' <<<"$wr" | sed 's/"[^"]*"//g')
+  if [ "$(count "$wr" 'android.util.Log.')" -eq 1 ] && [ -n "$wlog" ] \
+     && [ "$(grep -cE '(^|[^A-Za-z0-9_])(up|pkg)([^A-Za-z0-9_]|$)' <<<"$wlog")" -eq 0 ] \
+     && [ "$(count "$wlog" 'ReplacedPkgs.wakeClass(')" -eq 1 ] \
+     && [ "$(count "$wr" '"replaced wake: " + ReplacedPkgs.wakeClass(reply) + " (NWP-20270106-03)");')" -eq 1 ]; then
+    ok "P20 wakeReplaced logs one line: the reply's class, and no up or pkg"
+  else
+    no "P20 wakeReplaced logs more than one line, or its log line is not the reply's class alone"
+  fi
+fi
 rs=$(body "$PA" 'static org.json.JSONObject reportStatus(android.content.Context ctx) throws org.json.JSONException {')
 pput=$(lineno "$rs" 'st.put("pkg_replaced", ReplacedPkgs.reportValue(android.os.SystemClock.elapsedRealtime()));')
 psw=$(lineno "$rs" 'st.put("sweep_health", SweepHealth.reportValue(')
@@ -522,6 +592,21 @@ mutant "M23 store_boot counted without the receiver" RPK 'r("if (bootReceiver) {
 mutant "M24 the package appended to the log line" AIR 'r("+ \") (NWP-20270104-09)\");", "+ \") \" + up + \" (NWP-20270104-09)\");")'
 mutant "M25 the noteReplaced call removed" AIR 'r("                    noteReplaced(context, up);\n", "")'
 mutant "M26 the cap removed" RPK 'r("return n < CAP ? n + 1 : CAP;", "return n + 1;")'
+mutant "M27 wakeWanted ignores byUs" RPK 'r("return !failedRead && !byUs && bootReceiver;", "return !failedRead && bootReceiver;")'
+mutant "M28 wakeWanted ignores bootReceiver" RPK 'r("return !failedRead && !byUs && bootReceiver;", "return !failedRead && !byUs;")'
+mutant "M29 wakeWanted ignores failedRead" RPK 'r("return !failedRead && !byUs && bootReceiver;", "return !byUs && bootReceiver;")'
+mutant "M30 wakeClass returns an unknown reply as it is" RPK 'r("return \"ERR\";", "return reply;")'
+mutant "M31 OK UNARMED read as OK by a prefix match" RPK 'r("if (reply.equals(\"OK\")) return \"OK\";", "if (reply.startsWith(\"OK\")) return \"OK\";")'
+mutant "M32 the wakeReplaced call removed" AIR 'r("            wakeReplaced(up, ours, boot, unread);\n", "")'
+mutant "M33 the wakeReplaced call above the user-0 return" AIR '
+c = "            wakeReplaced(up, ours, boot, unread);\n"
+g = "            if (android.os.UserHandle.myUserId() == 0) return; // only a session\x27s packages count\n"
+r(c, "")
+r(g, c + g)'
+mutant "M34 every update is sent" AIR 'r("            if (!ReplacedPkgs.wakeWanted(ours, boot, unread)) return;\n", "")'
+mutant "M35 the request cut short" AIR 'r("\"BOOTWAKE-UPDATED\\n\" + up + \"\\n\"", "\"BOOTWAKE-UPDATED\\n\" + up")'
+mutant "M36 the read cap a literal 130000" AIR 'r("ReplacedPkgs.WAKE_READ_MS)", "130000)")'
+mutant "M37 the package appended to the wake log line" AIR 'r("+ \" (NWP-20270106-03)\");", "+ \" (NWP-20270106-03) \" + up);")'
 echo "$MPASS convicted, $MFAIL failed"
-[ "$MFAIL" -eq 0 ] && [ "$MPASS" -eq 30 ] || exit 1
+[ "$MFAIL" -eq 0 ] && [ "$MPASS" -eq 41 ] || exit 1
 exit 0

@@ -149,6 +149,64 @@ func handleGetSweep(conn net.Conn) {
 	fmt.Fprint(conn, "NONE\n")
 }
 
+// NWP-20270105-01 (the backlog row "P1: An Auto sweep stalls after its first fetch and no app installs for the rest
+// of the session ..."; docs/product-decisions.md, "2026-12-21 — DECIDED: a sweep pass that never unwinds is freed by
+// restarting the session's chooser process, not by an in-process release", Chester: "Restart chooser (B)"): when a
+// sweep pass is stuck, the session's chooser asks AUTO-SWEEP-RESTART before it restarts its own process, and the
+// report reads the count with GET-SWEEP-RESTARTS. The daemon only grants and counts; it restarts nothing. Sign out
+// stays the recovery once the bound is reached. RAM only, under pendingReapMu: no store, no session file, no lease,
+// no worker lane. Its log lines hold fixed text and numbers only.
+
+// sweepRestartMax is how many restarts one session may make: one for a stuck pass, and one more if a later pass
+// sticks again. After that the user's Sign out is the recovery, as the decision keeps it.
+const sweepRestartMax = 2
+
+var (
+	// sweepRestarts is how many restarts this session's chooser was granted. Guarded by pendingReapMu.
+	sweepRestarts int
+	// sweepRestartsEpoch is odWindowEpoch when sweepRestarts was set, so a count from before the last resetOdWindow
+	// reads as 0 (the sweepPassAt / sweepPassEpoch rule). Guarded by pendingReapMu.
+	sweepRestartsEpoch uint64
+)
+
+// sweepRestartCount is the restart count of the session at epoch: n when it was set under that epoch, else 0. PURE.
+func sweepRestartCount(n int, atEpoch, epoch uint64) int {
+	if atEpoch != epoch {
+		return 0
+	}
+	return n
+}
+
+// handleAutoSweepRestart is "AUTO-SWEEP-RESTART" -> "OK <n>" (the restart is granted and is the session's n-th) or
+// "LIMIT <n>" (the session made sweepRestartMax restarts; the count does not move). ONE log line either way. On the
+// lock-free allowlist; it reads no second line.
+func handleAutoSweepRestart(conn net.Conn) {
+	pendingReapMu.Lock()
+	n := sweepRestartCount(sweepRestarts, sweepRestartsEpoch, odWindowEpoch)
+	granted := n < sweepRestartMax
+	if granted {
+		n++
+		sweepRestarts, sweepRestartsEpoch = n, odWindowEpoch
+	}
+	pendingReapMu.Unlock()
+	if granted {
+		fmt.Fprintf(os.Stderr, "[logind] auto sweep restart %d/%d\n", n, sweepRestartMax)
+		fmt.Fprintf(conn, "OK %d\n", n)
+		return
+	}
+	fmt.Fprintf(os.Stderr, "[logind] auto sweep restart refused %d/%d\n", n, sweepRestartMax)
+	fmt.Fprintf(conn, "LIMIT %d\n", n)
+}
+
+// handleGetSweepRestarts is "GET-SWEEP-RESTARTS" -> "RESTARTS <n>": this session's restart count. A pure read under
+// pendingReapMu, no log line, on the lock-free allowlist.
+func handleGetSweepRestarts(conn net.Conn) {
+	pendingReapMu.Lock()
+	n := sweepRestartCount(sweepRestarts, sweepRestartsEpoch, odWindowEpoch)
+	pendingReapMu.Unlock()
+	fmt.Fprintf(conn, "RESTARTS %d\n", n)
+}
+
 // mediaLandedCount is mediad's landed counter (media.landed under dest, raised once per background run that made
 // files local; mediad's start removes the file, so a restarted mediad counts from 1 again). Absent, unreadable, not
 // a number or negative is 0. NWP-20261211-13.

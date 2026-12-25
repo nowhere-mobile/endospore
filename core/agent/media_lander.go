@@ -22,6 +22,12 @@ package main
 // app's Android/{data,obb}/<pkg> into the chooser's hold at sign-in, before the gate, so such a rel finds no package dir.
 // landerHoldTarget lands it in the hold beside the rest of that app's data, and odrestore's hand-back returns it with
 // the hold. A held result is never recorded in the landed roster: see landBackground.
+//
+// NWP-20261223-24: THE HELD WRITE MAKES THE FOLDERS ITS HOLD LACKS, beneath the hold's package dir only, and writes
+// nothing into a hold once the app's canonical package dir exists. Until then a held rel whose folder the hold lacked
+// took the canonical path, had no package dir there to own it, and was fetched at every pass and never written, so
+// media.holdpending never reached 0 and roamd's hand-back, which makes that package dir only after the count is 0,
+// waited with no end (seen on a phone 2026-12-23: 85 files, 27.5 MB). A rel with no package dir is no longer fetched.
 
 import (
 	"archive/tar"
@@ -55,6 +61,11 @@ var errLanderStopped = errors.New("media lander stopped")
 // errLanderDropped is the commit seam's other refusal (NWP-20261218-14): Delete from store took the rel before it landed,
 // so nothing was written, and the landed roster already records it.
 var errLanderDropped = errors.New("media lander: deleted from the store")
+
+// errLanderHandBack is the held write's refusal (NWP-20261223-24): the app's canonical package dir is there, so its
+// hand-back has begun or the app made its own folder. Nothing was written into the hold and the rel stays pending: the
+// next pass takes the canonical path.
+var errLanderHandBack = errors.New("media lander: the app's own folder is here")
 
 // renameat2 is a seam: a test returns EINVAL through it to force renameNoReplace's fallback.
 var renameat2 = unix.Renameat2
@@ -120,12 +131,14 @@ func landerTarget(dest, rel string, unders map[string]string) (target, root stri
 
 // landerHoldTarget is where rel lands while hold_ondemand has parked its app (NWP-20261217-02). For rel
 // Android/<kind>/<pkg>/<rest>, kind data or obb, pkg not the chooser and rest not empty, it is
-// Android/<kind>/<chooserPkg>/<odHoldDirName>/<pkg>/<rest>, and ok only when all three hold:
+// Android/<kind>/<chooserPkg>/<odHoldDirName>/<pkg>/<rest>, and ok only when both hold:
 //
 //   - dest/Android/<kind>/<pkg> does not exist (Lstat, ENOENT only): an app that is here, or a path in any other
 //     state, takes the canonical path as today;
-//   - the hold's package dir is a real directory (Lstat: a link is refused);
-//   - the held rel's parent directory exists: the held write creates no directory (writeMaterializedDirs).
+//   - the hold's package dir is a real directory (Lstat: a link is refused).
+//
+// NWP-20261223-24: the held rel's parent directory need not exist; the held write makes the folders the hold lacks
+// (landBackground, writeMaterializedDirs). Until then it had to, and a rel without one could never land.
 //
 // Every other rel is not ok. It uses chooserPkg and odHoldDirName, the hold's one spelling.
 func landerHoldTarget(dest, rel string) (heldRel string, ok bool) {
@@ -150,10 +163,6 @@ func landerHoldTarget(dest, rel string) (heldRel string, ok bool) {
 		return "", false
 	}
 	heldRel = "Android/" + kind + "/" + chooserPkg + "/" + odHoldDirName + "/" + pkg + "/" + rest
-	parent := filepath.Dir(filepath.Join(dest, filepath.FromSlash(heldRel)))
-	if st, err := os.Lstat(parent); err != nil || !st.Mode().IsDir() {
-		return "", false
-	}
 	return heldRel, true
 }
 
@@ -175,6 +184,13 @@ func landerHeldPkg(rel string) string {
 		return ""
 	}
 	return parts[2]
+}
+
+// landerHoldDirs are, for a rel landerHoldTarget resolved, its app's canonical package dir and the hold's package dir.
+func landerHoldDirs(dest, rel string) (canon, hold string) {
+	parts := strings.SplitN(rel, "/", 4) // Android/<kind>/<pkg>/<rest>: landerHoldTarget checked the shape
+	kindDir := filepath.Join(dest, "Android", parts[1])
+	return filepath.Join(kindDir, parts[2]), filepath.Join(kindDir, chooserPkg, odHoldDirName, parts[2])
 }
 
 // landerRelOK refuses a rel that could leave dest. It tests components: a file named IMG..1.jpg is real.
@@ -277,9 +293,13 @@ type landerInput struct {
 // landerCounts is one run's result. skipped holds both a rel found present and a copy dropped because a file appeared
 // in the fetch window. pending is what is still unresolved at return.
 // held counts writes into an app's hold (NWP-20261217-02): such a rel stays pending, so it is in pending too.
+// unplaced is how many rels the last whole pass left pending for a reason that is neither a failed fetch nor a held
+// file (NWP-20261223-24): a link or a non-directory on the path, no package dir to own it, a refused or failed write.
+// They are in pending too.
 type landerCounts struct {
 	landed, skipped, damaged, pending, held int
 	bytes                                   int64
+	unplaced                                int
 }
 
 // landBackground lands bgSplit(m)'s rels minus those the landed roster holds, in landerOrder, and returns when none
@@ -308,6 +328,8 @@ type landerCounts struct {
 //     listed; each pass starts again in landerOrder. onHeld gets each package's count of rels whose file is not
 //     present, in the hold or at the canonical path, before the first fetch, between files and before each wait. With
 //     no request, the order is landerOrder's exactly.
+//   - NOWHERE TO LAND (NWP-20261223-24): a rel whose target has no package dir to own it (appExtOwner,
+//     errAppExtNotHere) is not fetched; materializeCarried asks first too. It stays pending and is not transient.
 //
 // A rel's digest is recorded after its rename (or its skip) and before the next fetch (NWP-20261130-17): a kill between
 // the rename and the digest is the present-skip above, and a landing the user deletes during a later fetch stays
@@ -317,14 +339,16 @@ type landerCounts struct {
 // NEVER RECORDED in the landed roster and never settled. The hand-back (odrestore, nowhere_roamd.sh) copies the hold to
 // the canonical dir and then removes the hold, and nothing serialises it with mediad: a write into the hold after its
 // cp passed that directory and before its rm -rf is lost, and a digest for it would make the next seal drop the rel as
-// a user deletion. So a held landing, and a file found present at the held path, write no digest, call no onSettled
-// and leave the rel pending, fetching nothing more while the held file is there. The rel settles only at its canonical
-// path, once the hand-back made it: present there (the copy carried it) is the present-skip, absent (the race) is a
-// normal landing. Until then the seal reads it as unlanded and carries it by span, beside the walked hold copy. So a
-// parked app's rels keep the set, and its RESTORING count, non-empty until its hand-back.
+// a user deletion. The held write makes the folders the hold lacks beneath the hold's package dir, and under commit,
+// after the fetch, refuses when the canonical package dir exists (errLanderHandBack): the hand-back makes that dir
+// before it copies the hold. So a held landing, and a file found present at the held path, write no digest, call no
+// onSettled and leave the rel pending, fetching nothing more while the held file is there. The rel settles only at its
+// canonical path, once the hand-back made it: present there (the copy carried it) is the present-skip, absent (the
+// race) is a normal landing. Until then the seal reads it as unlanded and carries it by span, beside the walked hold
+// copy. So a parked app's rels keep the set, and its RESTORING count, non-empty until its hand-back.
 //
-// It logs one line of counts only: a rel names a user's file, and a fetch or write error can name a path, so no error is
-// logged here.
+// It logs counts only: a rel names a user's file, and a fetch or write error can name a path, so no error is logged
+// here. NWP-20261223-24 adds one line, when the number of rels a whole pass could not put in place changes.
 func landBackground(in landerInput, m chunkManifest) landerCounts {
 	var spanLines, spanSealed []string // the last default fetch's content-cache lines and chunk hashes (landerFetchSpan)
 	if in.fetch == nil {
@@ -475,6 +499,12 @@ func landBackground(in landerInput, m chunkManifest) landerCounts {
 				continue
 			}
 			unheld() // a file still to fetch is not a held one
+			// NWP-20261223-24: no package dir to own it. It was fetched at every pass, its content-cache lines appended
+			// again, and then refused by the write.
+			if _, _, _, _, err := appExtOwner(root, target); errors.Is(err, errAppExtNotHere) {
+				next = append(next, rel) // nowhere to land: no fetch, no digest, no onSettled
+				continue
+			}
 			spanLines, spanSealed = nil, nil
 			frag, err := in.fetch(in.base, in.key, m, m.Ess[rel])
 			if err != nil {
@@ -492,11 +522,19 @@ func landBackground(in landerInput, m chunkManifest) landerCounts {
 				continue
 			}
 			if inHold {
-				// No directory is created (writeMaterializedDirs): a hold the hand-back removed fails the write. The
-				// file takes appExtOwner's owner for a hold path, the chooser's external dir; the hand-back's
-				// reown_ext_appdata (nowhere_roamd.sh, odrestore) then gives it the app's owner, as every held file.
+				// NWP-20261223-24: the write makes the folders the hold lacks beneath the hold's package dir and nothing
+				// at or above it: a hold the hand-back removed fails the first Mkdir. Folders and file take appExtOwner's
+				// owner for a hold path, the chooser's external dir; the hand-back's reown_ext_appdata (nowhere_roamd.sh,
+				// odrestore) then gives them the app's owner, as every held file.
+				canon, below := landerHoldDirs(in.dest, rel)
 				err = in.commit(func() error {
-					if err := writeMaterializedDirs(target, root, hdr, data, renameNoReplace, false); err != nil {
+					// The hand-back makes the canonical package dir BEFORE it copies the hold. Once it is there the copy
+					// may have passed this file's folder, so nothing more goes into the hold. Asked here, after the
+					// fetch, and not only by landerHoldTarget before it.
+					if _, e := os.Lstat(canon); !errors.Is(e, fs.ErrNotExist) {
+						return errLanderHandBack
+					}
+					if err := writeMaterializedDirs(target, root, hdr, data, renameNoReplace, below); err != nil {
 						return err
 					}
 					in.onWritten(heldRel) // bgLander.onWritten lists no hold path (landerHeldRel)
@@ -572,6 +610,14 @@ func landBackground(in landerInput, m chunkManifest) landerCounts {
 		// is already in that order.
 		slices.SortStableFunc(next, func(a, b string) int { return cmp.Compare(rank[a], rank[b]) })
 		pending = next
+		// NWP-20261223-24: what a whole pass left is a fetch that failed and may succeed later, a file in its hold, or
+		// a file it could not put in place. The last is logged as a count when it changes, never a rel or a package.
+		if !stopped {
+			if n := len(next) - transient - heldRels; n != c.unplaced {
+				c.unplaced = n
+				fmt.Printf("media lander: %d file(s) not put in place this pass (NWP-20261223-24)\n", n)
+			}
+		}
 		if stopped || len(pending) == 0 {
 			break
 		}

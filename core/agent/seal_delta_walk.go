@@ -215,6 +215,13 @@ func sealDeltaWalkMode(roots map[string]string, unders map[string]string, idx ma
 					skipPre = append(skipPre, sealDeltaIdxKey(scope, rel))
 					continue
 				}
+				// docs/product-decisions.md, 2026-12-20 -- DECIDED: saves stop carrying app caches (`cache/`,
+				// `code_cache/`) (NWP-20270105-05). The seal keeps only the folder's own entry (met above), so nothing
+				// below it counts: no changed file, no deferred record, no directory mtime, no listed key as deleted.
+				if cacheDir, _ := isAppCacheRel(rel); cacheDir {
+					skipPre = append(skipPre, sealDeltaIdxKey(scope, rel))
+					continue
+				}
 				if u, ok := unders[p]; ok {
 					walkDir(scope, u, rel) // measure the real tree the seal reads, not the overlay
 					continue

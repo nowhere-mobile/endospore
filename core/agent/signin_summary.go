@@ -36,6 +36,8 @@ package main
 //	v=1 mem phase=<gate|start|home> avail_kib=<n> swap_used_kib=<n>                 signinMemPublish, the start job, signinMemHome (signin_mem.go)
 //	v=1 mem daemon_hwm_kib=<n>                                                       signinMemHome (signin_mem.go)
 //	v=1 est lo=<ms> hi=<ms> n=<k>                                                     signinSummaryAppend (signin_estimate.go)
+//	v=1 hist i=<0..4> ver=<a.b.c> home=<ms> create=<v> switch=<v> in=<v> in_vault=<v> in_lanes=<v> in_tail=<v>
+//	    reown=<v> grant=<v> fetched=<v>, each <v> digits or `-`                      signinSummaryAppend (signinHistLines)
 //
 // NWP-20261217-03 (backlog: All of shared storage restores after the gate, ...): the user_files.. form may end in the
 // split mediaRestorePlan made. The group is optional, as a restore that never planned (a test, an older caller) has
@@ -124,12 +126,22 @@ package main
 //	                         (NWP-20270102-17: signinRange over the restored vault manifest's SignIns)
 //	signin_est_hi_ms         "<n>" its high end; set it against signin_home_ms to see the estimate against the actual
 //	signin_est_n             "<n>" the past sign-ins it came from (1..5); no est keys when there were none
+//	signin_hist_<i>          "ver=<a.b.c> home=<ms> create=<v> ... fetched=<v>" one kept past sign-in of this profile on
+//	                         this phone (NWP-20270106-06): i=0 is the newest kept one, 4 the oldest; the current
+//	                         sign-in is not among them, its own signin_* keys are beside it. ver is the release it ran
+//	                         on, the rest are ms but fetched, the chunks its vault and #de restores fetched from the
+//	                         store; `-` is not measured. The one key here that is not digits or one word.
+//
+// NWP-20270106-06 (backlog: A small profile's sign-in on husky has grown from about 95 s to 124 s over five releases,
+// while the sign-in cuts shipped; docs/product-decisions.md 2026-12-23): the restore writes the hist lines under the
+// est line's two conditions. No date or time of a sign-in, no unit id and no other phone's sample is in them. A hist
+// line of any other shape is SKIPPED, as an est line is.
 //
 // NWP-20270102-17 (backlog: Show an estimated time left for the Auto sweep, sign-out and sign-in, from this profile's
 // own past timings): the bare-vault restore writes the est line, not under NOWHERE_UNIT_SRC (another phone's head)
 // and only when the history holds a sample of this phone. A later est line replaces the earlier. An est line of any
-// other shape is SKIPPED, never making the whole file unreadable: the estimate is the one line the restore computes
-// from data the store gave it.
+// other shape is SKIPPED, never making the whole file unreadable: the estimate and the hist lines are the lines the
+// restore computes from data the store gave it.
 //
 // NWP-20261218-11 (backlog: A sign-in on an 8 GB phone runs out of memory: ...): a later line of one phase replaces the
 // earlier, as the hwm line does. A sign-in with no SSAID-PREP to bind (key-only, offline, recovery) has no gate or
@@ -176,8 +188,8 @@ package main
 // (wait_ms, fetched_bytes) and the untar (write_ms), and carry the parked skip's counts (restore_split.go). They are
 // mandatory: a scope line without them is unreadable.
 //
-// A missing file gives no keys. Any other read error, an oversized file or ANY line of another shape gives
-// signin_summary=unreadable alone. It never copies any other text: no profile name, no path, no package.
+// A missing file gives no keys. Any other read error, an oversized file or ANY line of another shape (but
+// an est or hist line, skipped as above) gives signin_summary=unreadable alone. It never copies any other text: no profile name, no path, no package.
 // Diagnostics only: nothing about what is restored, or when, changes.
 
 import (
@@ -196,14 +208,16 @@ import (
 // signinSummaryPrefix names a sign-in's file in the state tmpfs: signin-summary.<uid>.
 const signinSummaryPrefix = "signin-summary."
 
-// signinSummaryMaxBytes bounds what a report reads of the file. The 39 lines a sign-in writes (five scopes, parked,
+// signinSummaryMaxBytes bounds what a report reads of the file. The 44 lines a sign-in writes (five scopes, parked,
 // three reown, two reap, the other two roamd phases, the three `in` sub-steps, the eight tail steps, the three gate
-// phases, appsindex, appsseal, the five recbase kinds, the three mem phases, the mem hwm and the estimate) fit at
-// their widest (TestSigninSummaryWidestFits). NWP-20261224-10: a 12-digit procs field adds 19 bytes to a phase line.
+// phases, appsindex, appsseal, the five recbase kinds, the three mem phases, the mem hwm, the estimate and the
+// five hist lines) fit at their widest (TestSigninSummaryWidestFits).
+// NWP-20261224-10: a 12-digit procs field adds 19 bytes to a phase line.
 // NWP-20261225-06: the contact recbase line adds 174 bytes. NWP-20261226-10: the in_vault, in_lanes and in_tail lines
 // add 161 bytes. NWP-20261228-13: the eight tail_<step> lines add 445 bytes, so twenty-one phase lines; the test
 // logs the widest file at 4106 of 6144, over the old bound of 4096. NWP-20270102-17: the est line adds 46 bytes (4152).
 // NWP-20270103-01: the mms line's part-bytes tail adds 76 bytes at its widest (4228).
+// NWP-20270106-06: the five hist lines add 230 bytes each (5378).
 const signinSummaryMaxBytes = 6144
 
 // signinSummaryScope is the CLOSED map from the roam worker's NOWHERE_PHASE to a scope word. Any other phase writes
@@ -257,6 +271,12 @@ var signinSummaryEstRe = regexp.MustCompile(`^v=1 est lo=([0-9]{1,12}) hi=([0-9]
 
 const signinSummaryEstPrefix = "v=1 est "
 
+// signinSummaryHistRe is one kept past sign-in's line (NWP-20270106-06): its index, then the text the key carries. A
+// line with signinSummaryHistPrefix that does not match it is skipped, as the est line's is.
+var signinSummaryHistRe = regexp.MustCompile(`^v=1 hist i=([0-4]) (ver=[0-9]{1,4}(?:\.[0-9]{1,4}){2} home=[0-9]{1,12} create=(?:-|[0-9]{1,12}) switch=(?:-|[0-9]{1,12}) in=(?:-|[0-9]{1,12}) in_vault=(?:-|[0-9]{1,12}) in_lanes=(?:-|[0-9]{1,12}) in_tail=(?:-|[0-9]{1,12}) reown=(?:-|[0-9]{1,12}) grant=(?:-|[0-9]{1,12}) fetched=(?:-|[0-9]{1,12}))$`)
+
+const signinSummaryHistPrefix = "v=1 hist "
+
 // signinSummaryAppsSealKeys are the appsseal line's keys, in the order of its fields.
 var signinSummaryAppsSealKeys = []string{"stored", "dormant", "adopted", "carried", "dropped", "published", "lost", "vanished", "guard"}
 
@@ -306,6 +326,7 @@ func signinSummaryAppend(m chunkManifest, restMs, healMs int64) {
 		if lo, hi, n := signinRange(m.SignIns, deviceUnitID()); n > 0 {
 			line += fmt.Sprintf("v=1 est lo=%d hi=%d n=%d\n", lo, hi, n)
 		}
+		line += signinHistLines(m.SignIns, deviceUnitID()) // NWP-20270106-06: this phone's kept sign-ins, newest first
 	}
 	f, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0o600)
 	if err != nil {
@@ -458,6 +479,13 @@ func signinSummaryStatus(path string) map[string]string {
 		if l == strings.TrimSpace(signinSummaryEstPrefix) || strings.HasPrefix(l, signinSummaryEstPrefix) {
 			continue // a malformed or truncated estimate is skipped, never the whole file
 		}
+		if m := signinSummaryHistRe.FindStringSubmatch(l); m != nil { // NWP-20270106-06
+			out["signin_hist_"+m[1]] = m[2]
+			continue
+		}
+		if l == strings.TrimSpace(signinSummaryHistPrefix) || strings.HasPrefix(l, signinSummaryHistPrefix) {
+			continue // likewise
+		}
 		return unreadable
 	}
 	if len(heal) > 0 {
@@ -477,13 +505,20 @@ func signinSummaryStatus(path string) map[string]string {
 }
 
 // mergeSigninSummary adds the summary of the session's own sign-in (uid) to an in-session report's status, after
-// buildIssueReportWith (so outside its size trim: about 5.3 KiB of key and value text at most, 5443 bytes as
-// TestSigninSummaryWidestFits measures, the widest file's 162 keys, eighteen of them procs keys; NWP-20261224-10,
+// buildIssueReportWith (so outside its size trim: about 6.5 KiB of key and value text at most, 6588 bytes as
+// TestSigninSummaryWidestFits measures, the widest file's 167 keys, eighteen of them procs keys; NWP-20261224-10,
 // NWP-20261226-10 adds the six in_vault, in_lanes and in_tail keys, NWP-20261228-13 the sixteen tail_<step> keys,
-// NWP-20270102-17 the three signin_est keys, and NWP-20270103-01 the four signin_recbase_mms_ part-bytes keys).
+// NWP-20270102-17 the three signin_est keys, NWP-20270103-01 the four signin_recbase_mms_ part-bytes keys, and
+// NWP-20270106-06 the five signin_hist_<i> keys, 1145 bytes).
 // It deletes every caller-sent signin_* and lastseal_apps_* key first, so only this file can set one. Never at device
-// scope: a gate report carries no sign-in's numbers.
+// scope: a gate report carries no sign-in's numbers. A caller-sent signin_hist_<i> is deleted at device scope too, so no
+// gate report holds one.
 func mergeSigninSummary(status map[string]string, uid string, deviceScope bool) {
+	for sent := range status { // NWP-20270106-06: before the return below, so at every scope
+		if strings.HasPrefix(sent, "signin_hist_") {
+			delete(status, sent)
+		}
+	}
 	if deviceScope || status == nil || uid == "" || strings.Trim(uid, "0123456789") != "" {
 		return
 	}

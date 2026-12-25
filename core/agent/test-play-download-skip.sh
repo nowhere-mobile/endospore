@@ -5,15 +5,17 @@
 # heal handled them, never dropped unfetched). NWP-20270104-05 (docs/product-decisions.md, 2026-12-20, saves stop
 # carrying app caches): an app's cache/ and code_cache/ keep only their directory entries in walkChunks, tarDirTo and
 # converge's local digest walk, priced for the shrink guard; unlike Play's cache, an old head's deferred record inside
-# one is DROPPED by the carry (a deliberate exclusion); the exception list appCacheKeepPkgs ships empty. Runs the
-# focused Go tests; --mutate applies each of the 16 mutants (P1-P6, P3b, A1-A9) to a pristine copy of the source
+# one is DROPPED by the carry (a deliberate exclusion); the exception list appCacheKeepPkgs ships empty.
+# NWP-20270105-05: the save-change estimate (sealDeltaWalk, plain and change mode) and the legacy NOWHERE_SEAL_FULL=1
+# progress pre-walk skip the same contents, so cache writes alone count as no change and the bar's total is the sealed
+# bytes. Runs the focused Go tests; --mutate applies each of the 19 mutants (P1-P6, P3b, A1-A12) to a pristine copy of the source
 # (restored on exit) and requires a real `--- FAIL`: a mutant that does not apply, or that does not compile, is a
 # failure, never a conviction.
 set -uo pipefail
 cd "$(dirname "$0")" || exit 2
 . ./suite-report.sh
 W=$(mktemp -d) || exit 2
-FILES="media_server.go incremental_seal.go main.go seal_app_cache.go converge.go"
+FILES="media_server.go incremental_seal.go main.go seal_app_cache.go converge.go seal_delta_walk.go"
 restore() {
   local f
   for f in $FILES; do [ -f "$W/$f.orig" ] && cp "$W/$f.orig" "$f"; done
@@ -83,5 +85,11 @@ mutate "A8: converge's local digest walk reads app cache contents" converge.go T
 t = t.replace('if cacheDir, _ := isAppCacheRel(rel); info.IsDir() \x26\x26 cacheDir {', 'if cacheDir, _ := isAppCacheRel(rel); false \x26\x26 cacheDir {', 1)"
 mutate "A9: the exception list ships a package" seal_app_cache.go TestAppCacheKeepListShipsEmpty "
 t = t.replace('var appCacheKeepPkgs = map[string]bool{}', 'var appCacheKeepPkgs = map[string]bool{\x22com.example.shipped\x22: true}', 1)"
+mutate "A10: the delta walk's app cache skip is removed" seal_delta_walk.go TestAppCacheDeltaWalkPlain "
+t = t.replace('if cacheDir, _ := isAppCacheRel(rel); cacheDir {', 'if cacheDir, _ := isAppCacheRel(rel); false \x26\x26 cacheDir {', 1)"
+mutate "A11: the delta walk's app cache skip has no skipPre entry (a listed key below it counts as deleted)" seal_delta_walk.go TestAppCacheDeltaWalkDeleted "
+t = t.replace('isAppCacheRel(rel); cacheDir {\n\t\t\t\t\tskipPre = append(skipPre, sealDeltaIdxKey(scope, rel))\n', 'isAppCacheRel(rel); cacheDir {\n', 1)"
+mutate "A12: the legacy full-seal progress pre-walk's app cache skip is removed" main.go TestAppCacheFullSealTotal "
+t = t.replace('if cacheDir, _ := isAppCacheRel(filepath.ToSlash(rel)); cacheDir {', 'if cacheDir, _ := isAppCacheRel(filepath.ToSlash(rel)); false \x26\x26 cacheDir {', 1)"
 [ "$FAILS" = 0 ] || { echo "$FAILS mutant(s) not convicted"; exit 1; }
 echo "$N mutants convicted"

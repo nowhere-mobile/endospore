@@ -88,9 +88,22 @@ func TestUnreachableIsMarkedOnEveryReadPathAndPassedThrough(t *testing.T) {
 		rest := src[i:]
 		return rest[:strings.Index(rest, "\n}\n")]
 	}
-	for _, sig := range []string{"func capGet(key string) ([]byte, bool) {", "func s3Get(key string) ([]byte, bool) {"} {
+	// The mark is in the function that does the read; every other read function must still end in that one.
+	for _, sig := range []string{"func capGetMaxOpt(", "func s3GetMax("} {
 		if !strings.Contains(body(sig), "checkRead(") {
 			t.Errorf("%s no longer marks a transport failure unreachable", sig)
+		}
+	}
+	for _, w := range []struct{ sig, call string }{
+		{"func capGet(", "return capGetMax("},
+		{"func capGetMax(", "return capGetMaxOpt("},
+		{"func capGetStrict(", "return capGetMaxOpt("},
+		{"func s3Get(", "return s3GetMax("},
+	} {
+		// The first return after the signature is the wrapper's own, on its line or on the next.
+		b := body(w.sig)
+		if i := strings.Index(b, "return "); i < 0 || !strings.HasPrefix(b[i:], w.call) {
+			t.Errorf("%s no longer reads through %q, where a transport failure is marked", w.sig, w.call)
 		}
 	}
 	h := body("func handleRoamIn(")

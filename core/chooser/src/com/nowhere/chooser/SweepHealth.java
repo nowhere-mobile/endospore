@@ -26,9 +26,21 @@ package com.nowhere.chooser;
  * left its loop (UnarchiveService.sweepStuck), at a firing check at least {@link #STUCK_MS} after the first firing
  * check that found it so. The Fix would then only join that pass (SweepJoin.enter returns false), and that pass never
  * ends, so the notice stops offering it (NWP-20270104-03, backlog section B row "P1: An Auto sweep stalls after its
- * first fetch ..."; freeing the lane from such a pass is NOWHERE-2430's plan, deferred). A firing check that finds the
- * pass not stuck, and any check that does not fire, forgets the stuck start, so a later stuck pass waits STUCK_MS
- * again.
+ * first fetch ..."). A firing check that finds the pass not stuck, and any check that does not fire, forgets the stuck
+ * start, so a later stuck pass waits STUCK_MS again.
+ *
+ * The restart (NWP-20270105-02): docs/product-decisions.md, "2026-12-21 -- DECIDED: a sweep pass that never unwinds is
+ * freed by restarting the session's chooser process, not by an in-process release". The restart is this rule's one
+ * automatic act, with the one sweep start it arms. It is due exactly where the offer becomes SIGN_OUT_ONLY ({@link
+ * #STUCK_MS}): {@link #claimRestart} is true once per stuck episode, the receiver asks the daemon (AUTO-SWEEP-RESTART,
+ * at most 2 per session: the daemon's RAM count survives the process) and, when granted, ends its own process, which
+ * comes back with the lane, the walk and the join free. Before it ends the process the receiver stops the sweep
+ * service (NWP-20261224-23), so the system holds no record of it that would keep the armed start from the new
+ * process. The next Auto sweep of that new process (NWP-20270106-01;
+ * docs/product-decisions.md, "2026-12-22 -- DECIDED: after a granted restart the fresh chooser starts the next Auto
+ * sweep itself, once"): a granted restart arms one start, {@link #RESTART_START_DELAY_MS} out, with no retry, so at
+ * most two per session. Nothing else arms or starts anything: a refused or unanswered claim keeps Sign out alone, and
+ * an ordinary process birth starts no sweep. The rule never signs out.
  *
  * Pure: java.lang only, time is a parameter (elapsedRealtime), and every state access holds the class monitor, so
  * core/chooser/test-media-health-java.sh compiles it with its cases alone. The state is in RAM only. No log line or
@@ -44,6 +56,9 @@ final class SweepHealth {
 
     static final int NOTIF_ID = 0x0A32; // LandingLine.REOPEN_REQUEST holds 0x0A31
     static final int FIX_REQUEST = 0x0A33;
+    /** NWP-20270106-01: the one sweep start a granted restart arms: its request code, and its delay from the check. */
+    static final int RESTART_START_REQUEST = 0x0A34;
+    static final long RESTART_START_DELAY_MS = 5000L;
     static final String ACTION_FIX = "com.nowhere.chooser.SWEEP_HEALTH_FIX";
 
     static final String TITLE = "Apps aren't installing"; // Chester approved 2026-12-10 (NWP-20261210-31)
@@ -73,6 +88,10 @@ final class SweepHealth {
     private static boolean lastStuck;
     private static int lastOffer = NONE;
     private static String pendingLog;
+    /** NWP-20270105-02: this stuck episode already claimed its restart. Cleared wherever stuckSince is. */
+    private static boolean restartAsked;
+    /** NWP-20270105-02: the daemon's restart count for this session, as last read (0 until read). */
+    private static int restarts;
 
     /** The sweep advanced: a step entered or moved, or an app's outcome. */
     static synchronized void advance(long now) {
@@ -116,6 +135,7 @@ final class SweepHealth {
             applicableSince = UNSET;
             fixAt = UNSET;
             stuckSince = UNSET;
+            restartAsked = false;
             v = NOT_APPLICABLE;
             offer = NONE;
         } else {
@@ -124,12 +144,13 @@ final class SweepHealth {
             if (quiet < QUIET_MS) {
                 fixAt = UNSET;
                 stuckSince = UNSET;
+                restartAsked = false;
                 v = CLEAR;
                 offer = NONE;
             } else {
                 v = FIRING;
                 offer = fixAt != UNSET && now - fixAt >= RECHECK_AFTER_FIX_MS ? FIX_AND_SIGN_OUT : FIX_ONLY;
-                if (!stuck) stuckSince = UNSET;
+                if (!stuck) { stuckSince = UNSET; restartAsked = false; }
                 else if (stuckSince == UNSET) stuckSince = now;
                 else if (now - stuckSince >= STUCK_MS) offer = SIGN_OUT_ONLY;
             }
@@ -140,6 +161,38 @@ final class SweepHealth {
         verdict = v;
         lastOffer = offer;
         return offer;
+    }
+
+    /** NWP-20270105-02: true once per stuck episode, at an offer of SIGN_OUT_ONLY: the receiver then asks the daemon
+     *  for the restart. False for every other offer and for a later check of the same episode. */
+    static synchronized boolean claimRestart(int offer) {
+        if (offer != SIGN_OUT_ONLY || restartAsked) return false;
+        restartAsked = true;
+        return true;
+    }
+
+    /** NWP-20270105-02: the AUTO-SWEEP-RESTART reply: n for exactly "OK <n>" with 1 <= n <= 9, else -1 (no reply,
+     *  LIMIT, BLANK, ERR or anything else). */
+    static int restartGranted(String reply) {
+        int n = oneDigit(reply, "OK ");
+        return n >= 1 ? n : -1;
+    }
+
+    /** NWP-20270105-02: the GET-SWEEP-RESTARTS reply: n for exactly "RESTARTS <n>" with 0 <= n <= 9, else -1. */
+    static int restartsRead(String reply) {
+        return oneDigit(reply, "RESTARTS ");
+    }
+
+    /** The digit after {@code head} when the reply is exactly that head and one digit, else -1. */
+    private static int oneDigit(String reply, String head) {
+        if (reply == null || reply.length() != head.length() + 1 || !reply.startsWith(head)) return -1;
+        char c = reply.charAt(head.length());
+        return c >= '0' && c <= '9' ? c - '0' : -1;
+    }
+
+    /** NWP-20270105-02: the daemon's restart count; a negative n (no valid reply) keeps the last count. */
+    static synchronized void noteRestarts(int n) {
+        if (n >= 0) restarts = n;
     }
 
     /** Under the monitor: the later of the last advance and the first applicable check. */
@@ -165,13 +218,14 @@ final class SweepHealth {
 
     /** The issue report's sweep_health value, from the last check:
      *  {@code <FIRING|CLEAR|NOT-APPLICABLE|UNMEASURED> quiet_s=<n> <fix_age=<n>|fix=none> running=<0|1> finished=<0|1>
-     *  stuck=<0|1>}; stuck is the last check's stuck input.
+     *  stuck=<0|1> restarts=<n>}; stuck is the last check's stuck input, restarts the daemon's restart count for this
+     *  session as last read (0 until read, NWP-20270105-02).
      *  quiet_s counts to {@code now} from the quiet start while the last check found the rule applicable, else 0. */
     static synchronized String reportValue(long now) {
         long quietS = verdict == FIRING || verdict == CLEAR ? Math.max(0, now - quietStart()) / 1000 : 0;
         String fix = fixAt == UNSET ? "fix=none" : "fix_age=" + Math.max(0, now - fixAt) / 1000;
         return verdictName(verdict) + " quiet_s=" + quietS + " " + fix + " running=" + bit(lastRunning)
-                + " finished=" + bit(finished) + " stuck=" + bit(lastStuck);
+                + " finished=" + bit(finished) + " stuck=" + bit(lastStuck) + " restarts=" + restarts;
     }
 
     static String verdictName(int v) {
@@ -188,7 +242,8 @@ final class SweepHealth {
     /** For the cases only: a fresh process. */
     static synchronized void reset() {
         lastAdvance = applicableSince = fixAt = stuckSince = UNSET;
-        finished = lastRunning = lastStuck = false;
+        finished = lastRunning = lastStuck = restartAsked = false;
+        restarts = 0;
         verdict = UNMEASURED;
         lastOffer = NONE;
         pendingLog = null;

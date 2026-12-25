@@ -1,9 +1,10 @@
 package main
 
 // NWP-20261218-01: HELD FIRST (media_hold_first.go, docs/media-after-gate.md §6, the 2026-11-23 decision, option (a)).
-// TestMediaHoldFirst A to J, the cases test-media-hold-first.sh runs and mutates. Each runs the lander through
+// TestMediaHoldFirst A to M, the cases test-media-hold-first.sh runs and mutates. Each runs the lander through
 // bgLander.wire, so the request and the state are the real files under its own state directory, and each has its own
 // state, ref and package names. No test sleeps: the sleep seam ends the run after two passes.
+// NWP-20261223-24 adds L (a held rel whose folder the hold lacks still reaches 0) and M (what that slice does not end).
 
 import (
 	"errors"
@@ -393,5 +394,80 @@ func TestMediaHoldFirst_K_AFailedWriteIsTriedAgain(t *testing.T) {
 	}
 	if atWaits[1] != want[1] {
 		t.Fatalf("K: media.holdpending at the second wait reads %q, want %q (the failed write was not tried again)", atWaits[1], want[1])
+	}
+}
+
+// L: the hold has the app's cache/ and nothing below it, as a save leaves it since NWP-20270104-05, and the head still
+// lists a file below cache/img/. The lander makes the folder in the hold, so media.holdpending reads `B 0 0` at the
+// first wait. Until NWP-20261223-24 the rel was fetched at every pass and never written, the count never fell, and
+// roamd's hand-back, which waits for 0 with no time bound, never ended (seen on a phone 2026-12-23).
+func TestMediaHoldFirst_L_AMissingFolderStillReachesZero(t *testing.T) {
+	const b = "org.example.hfl.bee"
+	cache := "Android/data/" + b + "/cache/img/t.bin"
+	h := mhfNew(t, mhfDCIM, cache)
+	mlhMkdir(t, filepath.Join(h.in.dest, "Android", "data", chooserPkg, odHoldDirName, b, "cache"))
+	h.request(b + "\n")
+	var atFirstFetch, atWait string
+	fetch := h.in.fetch
+	h.in.fetch = func(base string, key []byte, m chunkManifest, reg essRegion) ([]byte, error) {
+		if atFirstFetch == "" {
+			atFirstFetch = h.pending()
+		}
+		return fetch(base, key, m, reg)
+	}
+	sleep := h.in.sleep
+	h.in.sleep = func(d time.Duration) bool {
+		if atWait == "" {
+			atWait = h.pending()
+		}
+		return sleep(d)
+	}
+	c, _ := h.run()
+	if want := mhfLine(b, cache); atFirstFetch != want {
+		t.Fatalf("L: media.holdpending at the first fetch reads %q, want %q", atFirstFetch, want)
+	}
+	if want := b + " 0 0\n"; atWait != want {
+		t.Fatalf("L: media.holdpending at the first wait reads %q, want %q", atWait, want)
+	}
+	if got := mlRead(t, mhfHeldPath(h.in.dest, b, cache)); got != mlBody(cache) {
+		t.Fatalf("L: B's held file holds %q", got)
+	}
+	if c.held != 1 || c.unplaced != 0 {
+		t.Fatalf("L: the lander's counts %+v, want 1 held and none not put in place", c)
+	}
+}
+
+// M: what NWP-20261223-24 does NOT end, pinned so the slice that ends it changes this test on purpose. B has a hold on
+// the data volume and neither a hold nor a package dir on the obb volume, so its obb rel has nowhere to land: it is not
+// fetched, it stays counted in media.holdpending, and roamd's wait for B ends only on "Open now anyway" or a sign-out
+// (docs/backlog.md, the row "An On-demand app's hand-back waits with no end when a file of the app cannot be put in
+// its hold ...").
+func TestMediaHoldFirst_M_AVolumeWithNoHoldStaysCountedAndIsNotFetched(t *testing.T) {
+	const b = "org.example.hfm.bee"
+	h := mhfNew(t, mhfDCIM, mhfData(b), mhfObb(b))
+	mlhMkdir(t, filepath.Join(h.in.dest, "Android", "data", chooserPkg, odHoldDirName, b, "files"))
+	h.request(b + "\n")
+	var atWait string
+	sleep := h.in.sleep
+	h.in.sleep = func(d time.Duration) bool {
+		if atWait == "" {
+			atWait = h.pending()
+		}
+		return sleep(d)
+	}
+	c, _ := h.run()
+	if want := mhfLine(b, mhfObb(b)); atWait != want {
+		t.Fatalf("M: media.holdpending at the first wait reads %q, want %q", atWait, want)
+	}
+	for _, s := range h.snaps {
+		if strings.HasPrefix(s, b+" 0 ") {
+			t.Fatalf("M: media.holdpending read %q while the obb rel had nowhere to land", s)
+		}
+	}
+	if slices.Contains(h.fetched, mhfObb(b)) {
+		t.Fatalf("M: fetched %v: a rel with no package dir to own it must not be fetched", h.fetched)
+	}
+	if c.unplaced != 1 || c.held != 1 {
+		t.Fatalf("M: the lander's counts %+v, want 1 not put in place and 1 held", c)
 	}
 }

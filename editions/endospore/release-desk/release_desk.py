@@ -2104,24 +2104,56 @@ def pub_env(token=None):
     return env
 
 
-def run_pub(argv, cwd, env, secret=None):
+def run_pub(argv, cwd, env, secret=None, on_line=None):
     """One publication child, its own process group, stdin /dev/null, stdout and stderr captured together in memory.
-    -> (rc, text). The token is cut out of the text before anything else sees it. rc -9: killed at PUB_TIMEOUT."""
+    -> (rc, text). The token is cut out of the text before anything else sees it. rc -9: killed at PUB_TIMEOUT.
+    on_line (NWP-20261223-17): called with each output line as the child writes it, the token already cut out, for a
+    page that shows progress. The text returned is the same with or without it, and what on_line raises is dropped."""
     try:
         p = subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                              stderr=subprocess.STDOUT, start_new_session=True)
     except OSError:
         return 127, "the Desk could not start %s\n" % os.path.basename(argv[1] if len(argv) > 1 else argv[0])
+    pump = None
+    if on_line is not None:
+        pump = threading.Thread(target=pump_lines, args=(p.stdout, on_line, secret), daemon=True)
+        pump.chunks = []
+        pump.start()
     try:
-        data, _ = p.communicate(timeout=PUB_TIMEOUT)
+        if pump is None:
+            data, _ = p.communicate(timeout=PUB_TIMEOUT)
+        else:
+            p.wait(timeout=PUB_TIMEOUT)
         rc = p.returncode
     except subprocess.TimeoutExpired:
         stop_group(p, signal.SIGKILL)
-        data, _ = p.communicate()
+        if pump is None:
+            data, _ = p.communicate()
+        else:
+            p.wait()
         rc = -9
+    if pump is not None:
+        pump.join(PUMP_JOIN)        # the child is gone; a grandchild that kept the pipe open does not hold the Desk
+        data = b"".join(pump.chunks)
     if secret:
         data = data.replace(secret.encode("utf-8"), b"[token]")
     return rc, data[-(1 << 20):].decode("utf-8", "replace")
+
+
+PUMP_JOIN = 30                  # seconds run_pub waits for the output's end after the child itself has ended
+
+
+def pump_lines(pipe, on_line, secret):
+    """run_pub's reader thread: every line of the child's output, kept for run_pub and shown to on_line."""
+    me = threading.current_thread()
+    for raw in pipe:
+        me.chunks.append(raw)
+        try:
+            if secret:
+                raw = raw.replace(secret.encode("utf-8"), b"[token]")
+            on_line(raw.decode("utf-8", "replace").rstrip("\r\n"))
+        except Exception:  # noqa: BLE001 -- progress is a courtesy; it never changes the run
+            pass
 
 
 def git_wt(wt, *args):
@@ -2538,6 +2570,10 @@ R2_WORDS = {
     "button": "Upload the images to R2",
     "retry": "Retry the upload",
     "running": "The Desk is uploading the images to R2. This page reloads every 10 seconds.",
+    "phase check": "Step 1 of 2: checking the images before the upload. Nothing is sent yet.",
+    "phase upload": "Step 2 of 2: uploading.",
+    "count": "%d of %d files are on R2",
+    "now": "Uploading now: %s",
     "not yet": "The images are not on R2 yet. Upload the images to R2 first.",
     "sig": "Place every device's .sig before you upload the images to R2.",
     "dry not clean": "The images dry run did not pass:",
@@ -2562,6 +2598,58 @@ IMG_PROGRESS_RES = (
     re.compile(r"\[images\] \S+ is already there"),
     re.compile(r"\[images\] (published|already published) endospore \S+ build [0-9]{10}: [0-9]+ assets (to|at) \S+"),
 )
+
+
+# What a running upload has reached, for the page (NWP-20261223-17): {BN: {phase, want, sizes, done, now, now_utc}}. Kept in
+# memory only, replaced whole by the session thread and dropped when the session ends; the record of a run is still
+# r2.json and r2.out, written at its end. It is read from ci/publish-images.sh's documented lines and from nothing else:
+# `asset <name> <bytes>` (the dry run), `r2 uploading <name> <key>`, `r2 verified` and `r2 already in R2`.
+R2_PROGRESS = {}
+R2_START_RE = re.compile(r"\[images\] r2 uploading (\S+) (\S+)")
+
+
+def r2_track(prog, line):
+    """-> the progress after one output line. prog["want"]: the names of this release's R2 objects; a line that names
+    any other file changes nothing."""
+    want = prog.get("want") or []
+    m = IMG_ASSET_RE.fullmatch(line)
+    if m and m.group(1) in want:
+        return dict(prog, sizes=dict(prog.get("sizes") or {}, **{m.group(1): int(m.group(2))}))
+    m = R2_START_RE.fullmatch(line)
+    if m and m.group(1) in want:
+        return dict(prog, now=m.group(1), now_utc=utc_now())
+    m = R2_DONE_RE.fullmatch(line)
+    if m and m.group(2) in want:
+        done = sorted(set(prog.get("done") or []) | {m.group(2)})
+        return dict(prog, done=done, now=None, now_utc=None)
+    return prog
+
+
+def gb(n):
+    return "%.1f GB" % (n / 1e9)
+
+
+def r2_progress_lines(prog):
+    """-> the page's lines for a running upload: the step, then for the upload how many files are on R2 (and how many
+    bytes of the total, when the dry run gave every size) and the file being sent with how long it has taken."""
+    if not prog:
+        return []
+    if prog.get("phase") != "upload":
+        return [R2_WORDS["phase check"]]
+    want = prog.get("want") or []
+    sizes, done = prog.get("sizes") or {}, [n for n in prog.get("done") or [] if n in want]
+    count = R2_WORDS["count"] % (len(done), len(want))
+    if all(n in sizes for n in want):
+        count += " (%s of %s)" % (gb(sum(sizes[n] for n in done)), gb(sum(sizes[n] for n in want)))
+    out = [R2_WORDS["phase upload"] + " " + count + "."]
+    now = prog.get("now")
+    if now in want:
+        line = R2_WORDS["now"] % now
+        if now in sizes:
+            line += " (%s)" % gb(sizes[now])
+        since = took(prog.get("now_utc"), utc_now())
+        out.append(line + (", for %s." % since if since else "."))
+    return out
 
 
 def r2_path(bn):
@@ -2656,13 +2744,19 @@ def r2_session(login, rec, st):
         wt = worktree_path(bn)
         make_worktree(wt, commit)
         check_marker(wt, version)
-        rc, text = run_pub(images_argv(version, bn, False, root=wt), wt, pub_env())
+
+        def seen(line):
+            R2_PROGRESS[bn] = r2_track(R2_PROGRESS.get(bn) or {}, line)
+
+        R2_PROGRESS[bn] = {"phase": "check", "want": sorted(r2_keys(rec, version))}
+        rc, text = run_pub(images_argv(version, bn, False, root=wt), wt, pub_env(), on_line=seen)
         out.append(text)
         dry = parse_images_dry(rc, text, rec, version)
         st["dry"] = {"clean": dry["clean"], "rc": rc}
         if not dry["clean"]:
             raise Refused("%s %s" % (R2_WORDS["dry not clean"], dry["refusal"]))
-        rc, text = run_pub(images_argv(version, bn, False, r2=True, root=wt), wt, pub_env())
+        R2_PROGRESS[bn] = dict(R2_PROGRESS.get(bn) or {}, phase="upload")
+        rc, text = run_pub(images_argv(version, bn, False, r2=True, root=wt), wt, pub_env(), on_line=seen)
         out.append(text)
         st.update(parse_r2(rc, text, rec, version))
     except Refused as r:
@@ -2682,6 +2776,7 @@ def r2_session(login, rec, st):
             save_r2(bn, st)
             log_action(login, "r2-upload", bn, "-", st["result"])
         finally:
+            R2_PROGRESS.pop(bn, None)
             ACTIVE_R2 = None
             CHILD_LOCK.release()
 
@@ -2719,6 +2814,11 @@ def r2_section(rec):
     res = st.get("result")
     if ACTIVE_R2 == bn:
         b.append("<p>%s</p>" % e(R2_WORDS["running"]))
+        for line in r2_progress_lines(R2_PROGRESS.get(bn)):
+            b.append("<p>%s</p>" % e(line))
+        since = took(st.get("started_utc"), utc_now())
+        if since:
+            b.append("<p class=small>started %s, running for %s</p>" % (e(str(st.get("started_utc"))), e(since)))
     elif st:
         times = "started %s, ended %s, took %s" % (st.get("started_utc") or "-", st.get("ended_utc") or "-",
                                                    took(st.get("started_utc"), st.get("ended_utc")) or "-")

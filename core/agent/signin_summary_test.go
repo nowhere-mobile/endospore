@@ -441,11 +441,23 @@ func TestSigninSummaryWidestFits(t *testing.T) {
 	}
 	b.WriteString("v=1 mem daemon_hwm_kib=" + n + "\n")
 	b.WriteString("v=1 est lo=" + n + " hi=" + n + " n=999\n") // NWP-20270102-17: the sign-in estimate at its widest
+	// NWP-20270106-06: the five kept sign-ins, 230 bytes each.
+	hist := "ver=9999.9999.9999 home=" + n
+	for _, w := range signinHistPhases {
+		hist += " " + w + "=" + n
+	}
+	for i := 0; i < signinSamplesPerUnit; i++ {
+		l := fmt.Sprintf("v=1 hist i=%d %s\n", i, hist)
+		if len(l) != 230 {
+			t.Fatalf("a widest hist line is %d bytes, want 230", len(l))
+		}
+		b.WriteString(l)
+	}
 	if b.Len() > signinSummaryMaxBytes {
 		t.Fatalf("the widest file is %d bytes, over the reader's %d", b.Len(), signinSummaryMaxBytes)
 	}
-	if b.Len() <= 4096 || strings.Count(b.String(), "\n") != 39 { // NWP-20261228-13: the old bound no longer holds it
-		t.Fatalf("the widest file is %d bytes in %d lines, want over 4096 in 39", b.Len(), strings.Count(b.String(), "\n"))
+	if b.Len() <= 4096 || strings.Count(b.String(), "\n") != 44 { // NWP-20261228-13: the old bound no longer holds it
+		t.Fatalf("the widest file is %d bytes in %d lines, want over 4096 in 44", b.Len(), strings.Count(b.String(), "\n"))
 	}
 	if got := signinSummaryStatus(signinSummaryPlant(t, t.TempDir(), "e", b.String())); got["signin_est_lo_ms"] != n ||
 		got["signin_est_hi_ms"] != n || got["signin_est_n"] != "999" {
@@ -493,6 +505,11 @@ func TestSigninSummaryWidestFits(t *testing.T) {
 			got["signin_recbase_event_table_bytes"])
 	}
 	t.Logf("the widest file: %d keys", len(got))
+	for i := 0; i < signinSamplesPerUnit; i++ {
+		if k := fmt.Sprintf("signin_hist_%d", i); got[k] != hist {
+			t.Errorf("the widest file: %s = %q, want %q", k, got[k], hist)
+		}
+	}
 	if got["signin_mem_start_swap_used_kib"] != n || got["signin_mem_daemon_hwm_kib"] != n {
 		t.Errorf("the widest file: mem start swap_used %q hwm %q", got["signin_mem_start_swap_used_kib"], got["signin_mem_daemon_hwm_kib"])
 	}

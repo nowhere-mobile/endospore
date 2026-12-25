@@ -116,6 +116,37 @@ var (
 	vpnStateLogged string
 )
 
+// NWP-20270105-08: the change-only state of the #219 line. deadTunIface is the VPN interface last reported dead
+// ("" when none) and deadTunRepeats the number of good passes since that found it still dead. deadTunMu guards both
+// and orders the two lines; refreshNet takes it only before netMu.Lock, and it is never taken under netMu or dotMu.
+var (
+	deadTunMu      sync.Mutex
+	deadTunIface   string
+	deadTunRepeats int
+)
+
+// logDeadTun records one good read's #219 observation: dead is the VPN interface the dump reports but that is not
+// usable, or "" when there is none (the VPN is usable, has no interface, or is not reported). It writes the #219 line
+// when dead differs from the interface last reported dead, and a recovery line for that interface first, with the
+// number of passes it suppressed, when the interface is usable again, gone, or replaced by another dead one. The
+// interface name is the only variable text.
+func logDeadTun(dead string) {
+	deadTunMu.Lock()
+	defer deadTunMu.Unlock()
+	if dead != "" && dead == deadTunIface {
+		deadTunRepeats++
+		return
+	}
+	if deadTunIface != "" {
+		fmt.Fprintf(os.Stderr, "[resolver] VPN %q tunnel usable again or gone after %d repeated #219 pass(es) (#219)\n", deadTunIface, deadTunRepeats)
+		deadTunIface, deadTunRepeats = "", 0
+	}
+	if dead != "" {
+		fmt.Fprintf(os.Stderr, "[resolver] VPN %q reported CONNECTED but the tunnel is not usable -- staying on the physical network (#219)\n", dead)
+		deadTunIface = dead
+	}
+}
+
 // vpnIfaceUsable is ifaceUsable behind a seam, so a test can hold a tun "up" that does not exist on the host.
 var vpnIfaceUsable = ifaceUsable
 
@@ -205,12 +236,16 @@ func refreshNet(force bool) {
 	// Every VPN's own resolvers are kept out of the all-networks fallback tier, whether or not the VPN is taken: one
 	// that is split, unreadable, dead (#219) or has no interface (an IKEv2 reconnect) may answer only through it.
 	vpnDNSExclude := parseDnsAddresses(vpnNetworkBlock(dump))
+	deadTun := "" // the VPN's interface when the dump reports it but it is not usable (#219)
 	if vIf, vd := parseVpnNetwork(dump); vIf != "" {
 		vDNS = vd
 		vBlock := vpnNetworkBlock(dump)
 		if !vpnIfaceUsable(vIf) {
 			vpnGone = false // #219, unchanged: a reported-but-dead tunnel does not by itself retire a VPN-scoped list
-			fmt.Fprintf(os.Stderr, "[resolver] VPN %q reported CONNECTED but the tunnel is not usable -- staying on the physical network (#219)\n", vIf)
+			// NWP-20270105-08 (backlog row "The resolver writes its #219 line ... on every resolve"): the #219 line is
+			// change-only. logDeadTun below writes it once when this interface turns unusable, and writes one
+			// recovery line, which carries the number of suppressed passes, when it is usable again or gone.
+			deadTun = vIf
 		} else if routes := parseVpnRoutes(vBlock); len(routes) == 0 {
 			vpnState = vIf + " unreadable" // no route we can read: send it nothing we cannot show it takes
 		} else {
@@ -225,6 +260,9 @@ func refreshNet(force bool) {
 				vpnState = vIf + " split"
 			}
 		}
+	}
+	if dumpOK { // a failed read decides nothing about the VPN, so it neither recovers nor counts a dead tunnel
+		logDeadTun(deadTun)
 	}
 	// NWP-20260822-04 (#64): DISCOVER only -- no public fallback here. Whether to fall back is a decision that
 	// needs the CACHED list too, and it is made by dnsAdopt below. The VPN's own resolvers are kept out of the

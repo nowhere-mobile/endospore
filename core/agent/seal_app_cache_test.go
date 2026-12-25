@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -424,5 +425,116 @@ func TestAppCacheKeepListShipsEmpty(t *testing.T) {
 		if names[f] != tar.TypeReg {
 			t.Errorf("a keep-listed package's cache file %q was not sealed", f)
 		}
+	}
+}
+
+// NWP-20270105-05: the save-change estimate (sealDeltaWalk, plain and change mode) and the legacy NOWHERE_SEAL_FULL=1
+// progress pre-walk skip what the seal skips: the contents of an app's cache/ and code_cache/. Cache writes alone
+// then count as no change, and the bar's total is the sealed bytes.
+
+// acAge sets the mtime of each path below root (or root itself for "") to at.
+func acAge(t *testing.T, root string, at time.Time, rels ...string) {
+	t.Helper()
+	for _, rel := range rels {
+		if err := os.Chtimes(filepath.Join(root, filepath.FromSlash(rel)), at, at); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestAppCacheDeltaWalkPlain(t *testing.T) {
+	const pkg = "com.example.dwa"
+	root := t.TempDir()
+	since := time.Now().Add(-10 * time.Minute)
+	fresh := since.Add(time.Minute)
+	writeAged(t, filepath.Join(root, pkg, "cache", "a"), 4000, fresh)
+	writeAged(t, filepath.Join(root, pkg, "code_cache", "b"), 3000, fresh)
+	writeAged(t, filepath.Join(root, pkg, "files", "c"), 10, fresh)
+	roots := map[string]string{"vault": root}
+	out := sealDeltaWalk(roots, nil, nil, nil, since.Unix())
+	if out.ChangedFiles != 1 || out.ChangedBytes != 10 {
+		t.Errorf("changed = %d files / %d bytes, want 1/10: the estimate counted an app's cache/ or code_cache/",
+			out.ChangedFiles, out.ChangedBytes)
+	}
+	keepAppCache(t, pkg) // the control: a keep-listed package's caches are saved, so they count
+	out = sealDeltaWalk(roots, nil, nil, nil, since.Unix())
+	if out.ChangedFiles != 3 || out.ChangedBytes != 7010 {
+		t.Errorf("keep-listed: changed = %d files / %d bytes, want 3/7010", out.ChangedFiles, out.ChangedBytes)
+	}
+}
+
+func TestAppCacheDeltaWalkChangeMode(t *testing.T) {
+	const pkg = "com.example.dwb"
+	root := t.TempDir()
+	since := time.Now().Add(-10 * time.Minute)
+	old, fresh := since.Add(-time.Hour), since.Add(time.Minute)
+	writeAged(t, filepath.Join(root, pkg, "cache", "a"), 4000, fresh)
+	writeAged(t, filepath.Join(root, pkg, "files", "c"), 10, old)
+	acAge(t, root, fresh, pkg+"/cache")
+	acAge(t, root, old, pkg+"/files", pkg, "")
+	roots := map[string]string{"vault": root}
+	out, cc := sealDeltaWalkMode(roots, nil, nil, nil, since.Unix(), true)
+	if cc.ChangedDirs != 0 {
+		t.Errorf("ChangedDirs = %d, want 0: a write in an app's cache/ moved the change walk", cc.ChangedDirs)
+	}
+	if out.ChangedFiles != 0 {
+		t.Errorf("ChangedFiles = %d, want 0: a cache file counted as a change", out.ChangedFiles)
+	}
+	acAge(t, root, fresh, pkg+"/files/c", pkg+"/files")
+	out, cc = sealDeltaWalkMode(roots, nil, nil, nil, since.Unix(), true)
+	if cc.ChangedDirs != 1 || out.ChangedFiles != 1 {
+		t.Errorf("after a files/ change: ChangedDirs %d, ChangedFiles %d, want 1 and 1", cc.ChangedDirs, out.ChangedFiles)
+	}
+}
+
+func TestAppCacheDeltaWalkDeleted(t *testing.T) {
+	const pkg = "com.example.dwc"
+	root := t.TempDir()
+	old := time.Now().Add(-time.Hour)
+	writeAged(t, filepath.Join(root, pkg, "cache", "rec"), 500, old)
+	writeAged(t, filepath.Join(root, pkg, "files", "kept"), 10, old)
+	listed := map[string]int64{
+		sealDeltaIdxKey("vault", pkg+"/cache/x"): 4096, // absent: the seal never carries it, so it is not deleted
+		sealDeltaIdxKey("vault", pkg+"/files/y"): 2048, // absent: a real deletion
+	}
+	// A deferred record inside cache/ that no longer matches the file: rule A must not read it.
+	idx := map[string]sealDeltaIdxEnt{sealDeltaIdxKey("vault", pkg+"/cache/rec"): {size: 9999, mtime: old.UnixNano()}}
+	out := sddWalk(map[string]string{"vault": root}, nil, idx, listed)
+	if out.DeletedFiles != 1 || out.DeletedBytes != 2048 {
+		t.Errorf("deleted = %d files / %d bytes, want 1/2048 (files/y only)", out.DeletedFiles, out.DeletedBytes)
+	}
+	if out.DeferredFiles != 0 {
+		t.Errorf("DeferredFiles = %d, want 0: a deferred record in an app's cache/ counted", out.DeferredFiles)
+	}
+}
+
+func TestAppCacheFullSealTotal(t *testing.T) {
+	blobCache = nil
+	contentCache = nil
+	contentCacheLoadedTag = ""
+	t.Setenv("NOWHERE_BLOBCACHE", t.TempDir())
+	t.Setenv("NOWHERE_SEAL_FULL", "1")
+	t.Setenv("NOWHERE_ONDEMAND_MEDIA", "0")
+	base := newHTTPStore(t)
+	name, pass := "accache-fulltotal", "app cache full seal total horse staple"
+	createVault(base, name, pass)
+	const pkg = "com.example.dwd"
+	src := t.TempDir()
+	iwrite(t, src, pkg+"/cache/a", bytes.Repeat([]byte("C"), 4000))
+	iwrite(t, src, pkg+"/code_cache/b", bytes.Repeat([]byte("K"), 3000))
+	iwrite(t, src, pkg+"/files/c", bytes.Repeat([]byte("F"), 10))
+	var total *atomic.Int64
+	prev := sealProgTotalHook
+	sealProgTotalHook = func(tot *atomic.Int64) { total = tot }
+	t.Cleanup(func() { sealProgTotalHook = prev })
+	pushProfile(base, name, pass, src)
+	if sealRefused {
+		t.Fatalf("the full seal was refused: %s", sealRefusedWhy)
+	}
+	if total == nil {
+		t.Fatal("the seal never handed its progress total")
+	}
+	if got := total.Load(); got != 10 {
+		t.Errorf("the progress total is %d, want 10 (files/ only): the pre-walk priced an app's cache/ or code_cache/", got)
 	}
 }

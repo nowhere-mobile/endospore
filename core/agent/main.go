@@ -3810,8 +3810,11 @@ func s3Size(key string) (int64, bool) {
 // ≤1 byte of body. Returns -1 on any error / non-range store, so blobSize falls back to a full read. (#87 --
 // without this, sizing a cap-mode blob DOWNLOADED the whole chunk, so GET-USAGE/footprint re-fetched the whole
 // profile.) key is the full store key, e.g. "blob/<hash>".
-func capSize(key string) int64 {
-	u, err := capReadURL(key)
+func capSize(key string) int64 { return capSizeFrom(processCaps{}, key) }
+
+// capSizeFrom is capSize with the presigned URL taken from src (gateway_store.go).
+func capSizeFrom(src capSource, key string) int64 {
+	u, err := src.readURL(key)
 	if err != nil {
 		return -1
 	}
@@ -3822,7 +3825,7 @@ func capSize(key string) int64 {
 	req.Header.Set("Range", "bytes=0-0")
 	resp, err := storeHTTP.Do(req)
 	if err != nil {
-		capInvalidate(key) // a stale cached presign -> force a fresh one next time
+		src.invalidate(key) // a stale cached presign -> force a fresh one next time
 		return -1
 	}
 	defer resp.Body.Close()
@@ -4080,7 +4083,9 @@ func capGet(key string) ([]byte, bool) { return capGetMax(key, 0) }
 // TestCapGetFitsTheStallBudget holds these together.
 const capGetRetryWindow = 15 * time.Second
 
-func capGetMax(key string, max int64) ([]byte, bool) { return capGetMaxOpt(key, max, true) }
+func capGetMax(key string, max int64) ([]byte, bool) {
+	return capGetMaxOpt(processCaps{}, key, max, true)
+}
 
 // capGetStrict is capGet for a read that must never take a failure for absence (NWP-20261013-20, the wallet
 // restore): a 404 is still absence, but a 403 -- even on a freshly fetched cap -- is a FAILED read, retried and then
@@ -4091,11 +4096,12 @@ func capGetMax(key string, max int64) ([]byte, bool) { return capGetMaxOpt(key, 
 // locked". The throwaway rule still holds there: the managed store answers 404 for a missing key, and a direct-S3
 // read (s3Get) already took only NoSuchKey or a 404 as absent. The head blob was never lenient: getBlob fails on
 // every miss.
-func capGetStrict(key string) ([]byte, bool) { return capGetMaxOpt(key, 0, false) }
+func capGetStrict(key string) ([]byte, bool) { return capGetMaxOpt(processCaps{}, key, 0, false) }
 
 // capGetMaxOpt is capGetMax with the fresh-cap 403 in the caller's hands: forbiddenIsAbsent=true reads it as absence
-// (every caller but capGetStrict), false as a failed read.
-func capGetMaxOpt(key string, max int64, forbiddenIsAbsent bool) ([]byte, bool) {
+// (every caller but capGetStrict and storeReader.getStrict), false as a failed read. src says where the presigned URL
+// comes from: processCaps for the process's one gateway, a gatewayStore for a named one (gateway_store.go).
+func capGetMaxOpt(src capSource, key string, max int64, forbiddenIsAbsent bool) ([]byte, bool) {
 	// RETRY the whole read (gateway /cap fetch + presigned GET + body read) with backoff so a transient blip --
 	// the "software caused connection abort" that used to dump a mid-restore login back to the gate -- costs a
 	// retry, not the whole restore (#70). Mirrors s3Get: a 404/403 is a DEFINITIVE absence (miss), never retried,
@@ -4112,11 +4118,11 @@ func capGetMaxOpt(key string, max int64, forbiddenIsAbsent bool) ([]byte, bool) 
 	fresh403 := false // set once a 403 forced a cap refetch: only a FRESH cap's 403 counts as absence
 	err := retryStoreWithin("cap GET "+key, capGetRetryWindow, func() error {
 		miss, out = false, nil
-		u, uerr := capReadURL(key)
+		u, uerr := src.readURL(key)
 		if uerr != nil {
 			return uerr // transient gateway /cap error -> retry
 		}
-		// NWP-20260820-27: the OBJECT-STORE leg. Registered AFTER the capReadURL check so the gateway leg is
+		// NWP-20260820-27: the OBJECT-STORE leg. Registered AFTER the readURL check so the gateway leg is
 		// never double-counted here, and deferred so it fires on every exit of this attempt (200, 404, 403,
 		// mid-body read error). Per ATTEMPT is deliberate: a retry is a real second round trip.
 		traceRead(key)
@@ -4135,7 +4141,7 @@ func capGetMaxOpt(key string, max int64, forbiddenIsAbsent bool) ([]byte, bool) 
 		}
 		resp, gerr := storeXfer(req, est)
 		if gerr != nil {
-			capInvalidate(key) // the cached cap may be stale -> force a fresh one on the next attempt
+			src.invalidate(key) // the cached cap may be stale -> force a fresh one on the next attempt
 			// NWP-20261203-21: a timed-out GET drops the idle pool, so the retry dials fresh.
 			dropPooledConnsAfterTimeout(gerr)
 			return gerr
@@ -4153,18 +4159,18 @@ func capGetMaxOpt(key string, max int64, forbiddenIsAbsent bool) ([]byte, bool) 
 			// counts as absence; the first one costs a cap refetch + retry, never a wrong answer.
 			if !fresh403 {
 				fresh403 = true
-				capInvalidate(key)
+				src.invalidate(key)
 				return fmt.Errorf("cap GET %s -> 403 on a possibly-stale cap (refetching)", key)
 			}
 			if !forbiddenIsAbsent {
-				capInvalidate(key)
+				src.invalidate(key)
 				return fmt.Errorf("cap GET %s -> 403 on a fresh cap, read as a failure (strict read)", key)
 			}
 			miss = true
 			return nil // 403 on a freshly-fetched cap -> genuine hide-existence absence
 		}
 		if resp.StatusCode != http.StatusOK {
-			capInvalidate(key)
+			src.invalidate(key)
 			return fmt.Errorf("cap GET %s -> status %d", key, resp.StatusCode)
 		}
 		b, rerr := io.ReadAll(limitBody(resp.Body, max))
@@ -8156,6 +8162,12 @@ func pushProfile(base, profile, pass, src string) {
 					return filepath.SkipDir // NWP-20261102-01: the seal walks skip Play's download cache -- keep the denominator in step
 				}
 			}
+			if fi.IsDir() {
+				rel, _ := filepath.Rel(src, p)
+				if cacheDir, _ := isAppCacheRel(filepath.ToSlash(rel)); cacheDir {
+					return filepath.SkipDir // the seal walks keep only the folder entry -- keep the denominator in step (NWP-20270105-05)
+				}
+			}
 			if fi.Mode().IsRegular() && isMediaTempName(fi.Name()) {
 				return nil // NWP-20261128-03: the seal walks skip a media writer's temp -- keep the denominator in step
 			}
@@ -11800,6 +11812,10 @@ func concurrentSafeCmd(name string) bool {
 		// and a pass may start while a materialise holds sessionMu; GET-SWEEP-PASS is the gate's kick check, which
 		// asks while the sweep it checks on materialises under sessionMu for minutes.
 		"SWEEP-PASS", "GET-SWEEP-PASS",
+		// AUTO-SWEEP-RESTART + GET-SWEEP-RESTARTS (NWP-20270105-01): a session's count of chooser restarts for a stuck
+		// sweep pass, in RAM under pendingReapMu only -- no store, no session files. The chooser asks from a health
+		// check while the stuck pass may hold sessionMu through a materialise; queued behind it, no restart could start.
+		"AUTO-SWEEP-RESTART", "GET-SWEEP-RESTARTS",
 		// SET-SWEEP-HOLD (NWP-20261217-20): the landing card's Pause or Stop, kept in RAM under pendingReapMu only.
 		"SET-SWEEP-HOLD",
 		// GET-SWEEP-HOLD (NWP-20261217-20): read under pendingReapMu only; a resume asks while a materialise holds sessionMu.
@@ -11818,6 +11834,10 @@ func concurrentSafeCmd(name string) bool {
 		// files. The gate sends it when an Auto sweep or an after-gate restore ends, beside materialises that hold
 		// sessionMu for minutes.
 		"HEAT-TRACE",
+		// BOOTWAKE-UPDATED (NWP-20270105-06): one package's boot wake after an update, queued to a goroutine under its
+		// own in-flight lock, no store, no session files. The chooser sends it from its serial package-broadcast
+		// worker while a materialise can hold sessionMu for minutes.
+		"BOOTWAKE-UPDATED",
 		// LANDING-CARD (NWP-20261227-30): one validated line of a landing-card decision to stderr (login.log), no
 		// store, no session files. The chooser sends it during a sweep whose materialise holds sessionMu for minutes.
 		"LANDING-CARD",
@@ -12638,6 +12658,14 @@ func handleLogin(conn net.Conn, dest string) {
 		handleAutoSweepStep(conn, r) // NWP-20261203-03: a sweep step with no progress, its end, an abandon, a join (auto_sweep.go)
 		return
 	}
+	if name == "AUTO-SWEEP-RESTART" {
+		handleAutoSweepRestart(conn) // NWP-20270105-01: a stuck pass's chooser asks to restart itself (auto_sweep.go)
+		return
+	}
+	if name == "GET-SWEEP-RESTARTS" {
+		handleGetSweepRestarts(conn) // NWP-20270105-01: the session's restart count (auto_sweep.go)
+		return
+	}
 	if name == "PLACEHOLDER-OUTCOMES" {
 		handlePlaceholderOutcomes(conn, r) // NWP-20261127-08: a sign-in's placeholder outcome counts (placeholder_outcomes.go)
 		return
@@ -12648,6 +12676,10 @@ func handleLogin(conn net.Conn, dest string) {
 	}
 	if name == "HEAT-TRACE" {
 		handleHeatTrace(conn, r) // NWP-20261227-21: the thermal status over a sweep or a restore (heat_trace.go)
+		return
+	}
+	if name == "BOOTWAKE-UPDATED" {
+		handleBootWakeUpdated(conn, r, dest) // NWP-20270105-06: the wake after an app update (boot_wake.go)
 		return
 	}
 	if name == "LANDING-CARD" {
@@ -21035,6 +21067,10 @@ func coldLockTeardown(dest, name, pass, uid string, bell <-chan struct{}) bool {
 	// stopped (coldlock_keys.go). Bounded by its own deadline pair (worker_stop.go); never fails the lock.
 	coldLockKeysPush(dest, name, pass, uid, drmTie)
 	coldLockSweepMedia(dest, name, pass, uid)
+	// NWP-20270105-03: the record base snapshot's plaintext copies go before the STOP, with no worker, so a coldsweep
+	// that answers busy behind an abandoned op cannot keep them past the CE eviction (RF-001 of NOWHERE-2462). A revoked
+	// lock returned above and keeps the snapshot (coldlock_evict.go).
+	dropRecSnapAtLock(dest, uid)
 	// Flags BEFORE release: the LOCK is published while this teardown still holds the slot, so the next op in the
 	// queue sees it. The chooser takes it only once it has acked the SWITCH above (nextReapAction).
 	pendingReapMu.Lock()

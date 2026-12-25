@@ -1533,6 +1533,27 @@ public class UnarchiveService extends Service {
         }
     }
 
+    /** NWP-20270105-02: ask the daemon for the stuck pass's restart (AUTO-SWEEP-RESTART, at most 2 per session, the
+     *  count in the daemon's RAM). n (1..9) when granted, else -1: LIMIT, BLANK (a daemon without the arm), no reply
+     *  or an error. SweepHealthReceiver reaches the daemon only through this class. Never throws. */
+    static int sweepRestartClaim() {
+        try {
+            return SweepHealth.restartGranted(DaemonSocket.roundTrip("AUTO-SWEEP-RESTART\n", 2000));
+        } catch (Throwable t) {
+            return -1;
+        }
+    }
+
+    /** NWP-20270105-02: the daemon's restart count for this session (GET-SWEEP-RESTARTS), for the report's
+     *  sweep_health; -1 when there is no valid reply. Never throws. */
+    static int sweepRestarts() {
+        try {
+            return SweepHealth.restartsRead(DaemonSocket.roundTrip("GET-SWEEP-RESTARTS\n", 2000));
+        } catch (Throwable t) {
+            return -1;
+        }
+    }
+
     /** NWP-20261203-03: on the sweep thread, `s` becomes SWEEP_SOCK, so the abandon can close it. False (and `s` is
      *  closed) when the pass was already abandoned: the abandon ran before this socket existed, and the call must not
      *  then read for READ_CAP_MS. Another thread's socket is not the sweep's: true, nothing recorded. */

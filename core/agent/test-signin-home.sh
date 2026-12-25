@@ -8,6 +8,8 @@
 # the seal's marker check, the range and its summary line, and SIGNIN-HOME's Unlock-only signin-home.last.
 # NWP-20270103-09 adds the range's hand-off to the gate: the vault restore's signin-est, ROAM-IN's one SIGNINEST line
 # and the file's removal at ROAM-IN's start and return (TestSigninEstStage, TestSigninEstRelay, TestSigninEstWiring).
+# NWP-20270106-06 adds each kept sign-in's release and phase times: signin-home.last's long shape, the seal's judge, the
+# `v=1 hist` lines and the report's signin_hist_<i> keys (TestSigninEstHist*).
 # --mutate breaks signin_summary.go / signin_home.go / day_summary.go / owner_key.go / signin_estimate.go / main.go one
 # part at a time and restores all six on exit. Each mutant must be CONVICTED by the named test's `--- FAIL`; one that fails to apply, or to compile, is a
 # failure. The control (a comment edit) must survive.
@@ -82,5 +84,16 @@ mut "S12 the relay sends on every call" "$EST" '\tif \*sent \{\n\t\treturn\n\t\}
 mut "S13 ROAM-IN keeps the last range" "$MAIN" '\n\tsigninEstForget\(dest\)\n' '\n' TestSigninEstWiring
 mut "S14 the stage ignores the scope word" "$EST" 'if signinSummaryScope\[os\.Getenv\("NOWHERE_PHASE"\)\] != "vault" \|\| ' 'if ' TestSigninEstStage
 mut "S15 the relay reads 65 bytes" "$EST" 'io\.LimitReader\(f, 64\)' 'io.LimitReader(f, 65)' TestSigninEstRelay
+# NWP-20270106-06: the kept sign-ins' release and phase times.
+mut "S16 a Create records the long shape" "$HOME_GO" '\tif unlock \{\n\t\tph := ' '\tif unlock || home >= 0 {\n\t\tph := ' TestSigninEstHistRecord
+mut "S17 the seal reads 257 bytes" "$EST" 'const signinHomeLastMaxBytes = 256' 'const signinHomeLastMaxBytes = 257' TestSigninEstHistSeal
+mut "S18 a bad Ph drops the whole sample" "$EST" '\t\ts\.Ver, s\.Ph = "", ""\n' '\t\tif s.Ph != "" {\n\t\t\ts.Ms = 0\n\t\t}\n\t\ts.Ver, s.Ph = "", ""\n' TestSigninEstHistSeal
+mut "S19 the unit filter removed from the hist lines" "$EST" 's\.Unit == unit && signinSampleValid\(s\) && s\.Ver != ""' 'signinSampleValid(s) && s.Ver != ""' TestSigninEstHistSummary
+mut "S20 the hist regexp accepts a missing fetched field" "$SUM" ' fetched=\(\?:-\|\[0-9\]\{1,12\}\)\)\$`\)' '(?: fetched=(?:-|[0-9]{1,12}))?)$`)' TestSigninEstHistStatus
+mut "S21 the hist lines oldest first" "$EST" 'return mine\[i\]\.At > mine\[j\]\.At' 'return mine[i].At < mine[j].At' TestSigninEstHistSummary
+mut "S22 a gate report keeps a caller's hist key" "$SUM" '\t\t\tdelete\(status, sent\)\n' '' TestSigninEstHistStatus
+mut "S23 a manifest's pair is not judged" "$EST" '\*s = signinHistChecked\((signinSample\{Unit: d\.Unit[^\n]*\})\)\n' '*s = \1\n' TestSigninEstHistPush
+mut "S24 a v or p of another type refuses the manifest" "$EST" 'Ph   json\.RawMessage `json:"p"`(.*?)Ph: text\(d\.Ph\)' 'Ph   string `json:"p"`\1Ph: d.Ph' TestSigninEstHistPush
+mut "S25 an unreadable grant-timing file gives the long shape" "$EST" 'grant\["grant_timing"\]; bad' 'grant["grant_timing"]; bad && false' TestSigninEstHistRecord
 mut "C0 a comment edit" "$HOME_GO" '// signinHomeAppend appends body to path in one write\.' '// signinHomeAppend appends body to path, in one write.'
 [ "$fails" -eq 0 ] && echo "== all mutations convicted" || { echo "== $fails mutation(s) not convicted"; exit 1; }

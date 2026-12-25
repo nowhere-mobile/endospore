@@ -6,9 +6,10 @@
 # `status` (and for sms a `storage`). Each rec_base_<kind> calls it in place of its build when it gets ONE argument,
 # _recsnap is 1 and NOWHERE_CONVERGE is measure. With a SECOND argument (the snapshot dir) it builds from the
 # snapshot and stages inside it. The recbase op runs the four over the snapshot and removes it. Five lines remove the
-# snapshot: the `in` op's start, a sign-in that did not land, `out`, coldsweep and the reap (cleanstorage). Nothing in
-# this slice sets _recsnap or sends recbase, so a sign-in is unchanged; core/agent/test-rec-base.sh still pins the
-# inline build. THE RULE (RF-002 of NOWHERE-2462): every plaintext copy made from or for the snapshot lives inside
+# snapshot: the `in` op's start, a sign-in that did not land, `out`, coldsweep and the reap (cleanstorage). Since
+# NWP-20270105-03 the `in` op sets _recsnap under measure only (N8), and the login daemon's grantTail sends recbase after
+# home (core/agent/test-bootwake-calls.sh); NOWHERE_CONVERGE=1 still builds inline, as core/agent/test-rec-base.sh
+# pins. THE RULE (RF-002 of NOWHERE-2462): every plaintext copy made from or for the snapshot lives inside
 # $STATE/recsnap.<uid>, so one removal of that dir removes all of it, interrupted or not.
 #   N1 snapshot write (_recsnap=1, measure): each kind's db, -wal and -shm copied byte-identical, status ok, mode 700,
 #      no agent or tool call, no $STATE/recbase* dir, one `rec snap <kind>: ok` line; sms DE fallback -> storage de;
@@ -27,6 +28,9 @@
 #      tool of rec_base_call 10 <dir> after it made its -shm and -journal; before any removal every file under $STATE
 #      is under recsnap.10; after the coldsweep and `out` removal lines `find "$STATE" -type f` prints nothing (a
 #      control file outside STATE proves find ran)
+#   N8 (NWP-20270105-03) the `in` op's line that sets _recsnap: once in the file, inside the `  in)` arm, after the
+#      start removal and before `rec_base_call "$uid"`; run alone under the case shell, NOWHERE_CONVERGE measure ->
+#      _recsnap=1, 1 and unset -> empty
 #
 # EXTRACTION. rec_snap by name (rh_fn). The four rec_base_* by their header lines (`rec_base_call() { # <uid>`): rh_fn
 # matches `<name>() {` exactly and these headers carry a comment that test-rec-base.sh extracts by, so neither may
@@ -43,7 +47,7 @@
 # ⚠ NO `cmd | grep -q` ANYWHERE IN THIS FILE (pipefail + SIGPIPE): match against a variable or a file.
 #
 #   bash test-rec-snap.sh            # the cases
-#   bash test-rec-snap.sh --mutate   # ... plus K1-K9, each of which must be CONVICTED
+#   bash test-rec-snap.sh --mutate   # ... plus K1-K11, each of which must be CONVICTED
 set -uo pipefail
 
 MUTATE=no; SUT=""
@@ -135,7 +139,7 @@ ksub() { case "$1" in call) echo calllog-rows ;; sms) echo sms-rows ;; contact) 
 # suite <script> [quiet] -> 0 iff every case passed, 1 when one failed, 2 on an extraction failure.
 suite() {
   local f="$1" quiet="${2:-}" p=0 x=0 FN PRE ARM_RB ARM_IN ARM_OUT ARM_CS CLEAN T sh k RC
-  local d db md rb left pat mode want ag rsn wr rd kinds sumv tl bad q how where rg cl which mark what s n
+  local d db md rb left pat mode want ag rsn wr rd kinds sumv tl bad q how where rg cl which mark what s n N8R n8 got cv
   ok() { p=$((p + 1)); [ -n "$quiet" ] || printf '  ok    [%s] %s\n' "$sh" "$1"; }
   no() { x=$((x + 1)); printf '  FAIL  [%s] %s\n' "$sh" "$1"; }
 
@@ -148,6 +152,8 @@ suite() {
   ARM_OUT=$(awk '$0 == "  out)" {f = 1; next} f && /out start user/ {g = 1; next} g {print; exit}' "$f")
   ARM_CS=$(awk '$0 == "  coldsweep)" {f = 1; next} f && $0 == "    stop_mediad" {exit} f {print}' "$f")
   CLEAN=$(awk '/^if \[ "\$op" = "cleanstorage" \]; then$/ {f = 1} f && /^fi$/ {exit} f {print}' "$f")
+  # N8's region: the `in` arm from its label to the first call site of rec_base_call (a missing line is a FAIL).
+  N8R=$(awk '$0 == "  in)" {f = 1} f {print} f && /^[[:space:]]*rec_base_call "\$uid"/ {exit}' "$f")
   [ -n "$ARM_IN" ] && [ -n "$ARM_OUT" ] && [ -n "$ARM_CS" ] && [ -n "$CLEAN" ] \
     || { echo "EXTRACTION FAILED -- a removal site (in, out, coldsweep, cleanstorage) in $f" >&2; return 2; }
   PRE=$(mktemp -p "$W") || exit 2
@@ -370,6 +376,24 @@ $ln"
         else no "N7 $what: after the $where removal line files are left: [$(printf '%s' "$left" | tr '\n' ' ')]"; fi
       done
     done
+
+    # ---------------------------------------------------------------- N8
+    n=$(grep -c '_recsnap=1 ;;' "$f")
+    n8=$(printf '%s\n' "$N8R" | awk -v r='    rm -rf "$STATE/recsnap.$uid" 2>/dev/null' \
+      'index($0, r) == 1 {g = 1; next} g && /_recsnap=1 ;;/ {print; c++} END {exit c != 1}') || n8=""
+    case "$N8R" in *'rec_base_call "$uid"'*) ;; *) n8="" ;; esac
+    if [ "$n" = 1 ] && [ -n "$n8" ]; then
+      ok "N8 the line that sets _recsnap: once, in the in arm, after the start removal, before rec_base_call"
+    else no "N8 the line that sets _recsnap: $n in the file, in its place [${n8:-none}]"; fi
+    for mode in measure 1 -; do
+      newcase
+      want=""; [ "$mode" = measure ] && want=1
+      cv="export NOWHERE_CONVERGE='$mode'"; [ "$mode" = - ] && cv="unset NOWHERE_CONVERGE"
+      printf "%s\nunset _recsnap\n%s\nprintf '%%s' \"\${_recsnap:-}\"\n" "$cv" "${n8:-:}" > "$T/n8.sh"
+      got=$("$sh" "$T/n8.sh" < /dev/null 2>&1)
+      if [ -n "$n8" ] && [ "$got" = "$want" ]; then ok "N8 NOWHERE_CONVERGE $mode: _recsnap [$want]"
+      else no "N8 NOWHERE_CONVERGE $mode: _recsnap [$got], want [$want]"; fi
+    done
   done
 
   # R5/S6/H4/I4 of test-rec-base.sh count these call-site patterns over the whole script; the recbase op's dispatch
@@ -441,6 +465,10 @@ sys.stdout.write(s.replace(o, n))'
     '    rm -rf "$STATE/recsnap.$uid" 2>/dev/null   # NWP-20270104-04: a record base snapshot no recbase consumed never outlives a save' '    :'
   mut "K9 rec_snap copies into \$STATE/recbase-<kind> (N7)" \
     '_d="$STATE/recsnap.$1"; _k="$_d/$2";' '_d="$STATE/recsnap.$1"; _k="$STATE/recbase-$2";'
+  mut "K10 the in op never sets _recsnap (N8)" \
+    '    case "${NOWHERE_CONVERGE:-}" in measure) _recsnap=1 ;; esac   # NWP-20270105-03: snapshot now, grantTail sends recbase after home' '    :'
+  mut "K11 NOWHERE_CONVERGE=1 sets _recsnap too (N8)" \
+    'in measure) _recsnap=1 ;; esac' 'in measure|1) _recsnap=1 ;; esac'
   rh_flush; MISSED=$?
   [ "$MISSED" -eq 0 ] || { echo "RESULT: FAIL ($MISSED mutant(s) not convicted)"; exit 1; }
 fi

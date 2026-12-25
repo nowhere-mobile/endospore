@@ -6502,6 +6502,11 @@ EOT
 # three unloads and shortcut_apply its one (NWP-20261230-24 adds none and removes none): unload 2's checksum compare
 # and unload 3's verify are the race guards, and nothing shows that dropping one is safe. The late-return line counts
 # `verifyabsent` (launcher files absent after unload 3) as the evidence for the fix, a later slice.
+# home_rows_check counts the rows the launcher dropped while their pins stayed (NWP-20270105-04) and puts each back
+# once per session, at the save after the one that saw it gone (NWP-20270106-02).
+# MITIGATED (NWP-20270105-07): shortcut_late saves the other live owners' home-screen rows before its first unload and
+# puts back any row the unloads cost, while the waiting owner's pin comes back (guard=, guardput=, guardfail=). It
+# cannot close a Launcher3 delete that lands after the put-back and its restart; only a device can show that one.
 # BUILT (NWP-20261217-10, docs/product-decisions.md 2026-11-22, "a pinned shortcut whose app comes back later in the
 # session returns by saving its home-screen row at sign-in (option (a)), not by a framework patch"): an owner installed
 # later in the session gets its shortcut back from the odrestore op's shortcut_late, which puts the owner's saved
@@ -6572,28 +6577,29 @@ shortcut_seal_capture() {
   local _nl='
 '
   local _pl; local _fp; local _f; local _n; local _p; local _u; local _sz; local _bad=0; local _nn=0; local _nw=0; local _nm=0
-  [ -d "$_bd" ] || return 0
+  SHORTCUT_CAP_CLS=other   # NWP-20270105-04: home_rows_check reads it; captured, unchanged or other at each return
+  [ -d "$_bd" ] || { SHORTCUT_CAP_CLS=other; return 0; }
   if [ ! -e "$STATE/.shortcutsapplied.$_uid" ]; then
     echo "[roamd] shortcuts: not applied yet this session for user $_uid -> the profile's record is kept (unapplied) $(date)" >> "$LOG"
-    return 0
+    SHORTCUT_CAP_CLS=other; return 0
   fi
   _pl=$(pm list packages --user "$_uid" </dev/null 2>/dev/null)
   if [ -z "$_pl" ]; then
     echo "[roamd] shortcuts: package listing empty for user $_uid -> the profile's record is kept (nolisting) $(date)" >> "$LOG"
-    return 0
+    SHORTCUT_CAP_CLS=other; return 0
   fi
   if [ ! -d "$_live/packages" ] || [ ! -d "$_live/launchers" ]; then
     echo "[roamd] shortcuts: no shortcut_service layout for user $_uid -> the profile's record is kept (layout) $(date)" >> "$LOG"
-    return 0
+    SHORTCUT_CAP_CLS=other; return 0
   fi
   if ! command -v abx2xml >/dev/null 2>&1; then
     echo "[roamd] shortcuts: abx2xml missing for user $_uid -> the profile's record is kept (notool) $(date)" >> "$LOG"
-    return 0
+    SHORTCUT_CAP_CLS=other; return 0
   fi
   _fp=$(ls -lnR "$_live" 2>/dev/null; printf '%s\n' "$_pl")
   if [ -f "$_rec/.fp" ] && [ "$(cat "$_rec/.fp" 2>/dev/null)" = "$_fp" ]; then
     echo "[roamd] shortcuts: user $_uid unchanged since the last capture (unchanged) $(date)" >> "$LOG"
-    return 0
+    SHORTCUT_CAP_CLS=unchanged; return 0
   fi
   case "$_cap" in ''|*[!0-9]*) _cap=8388608 ;; esac
   rm -rf "$_new" 2>/dev/null
@@ -6681,33 +6687,33 @@ EOT
   if [ "$_bad" != 0 ]; then
     rm -rf "$_new" 2>/dev/null
     echo "[roamd] shortcuts: a conversion or write failed for user $_uid -> the profile's record is kept (writefail) $(date)" >> "$LOG"
-    return 0
+    SHORTCUT_CAP_CLS=other; return 0
   fi
   if [ "$((_nn+_nw))" = 0 ]; then
     rm -rf "$_new" "$_rec" 2>/dev/null
     echo "[roamd] shortcuts: captured for user $_uid: 0 pinned owner(s), 0 waiting for install, $_nm malformed (NWP-20261202-13) $(date)" >> "$LOG"
-    return 0
+    SHORTCUT_CAP_CLS=captured; return 0
   fi
   _sz=$(find "$_new" -type f -exec cat {} + 2>/dev/null | wc -c | tr -d ' ')
   case "$_sz" in ''|*[!0-9]*) _sz=$((_cap+1)) ;; esac
   if [ "$_sz" -gt "$_cap" ]; then
     rm -rf "$_new" 2>/dev/null
     echo "[roamd] shortcuts: capture for user $_uid is over the size cap -> the profile's record is kept (toolarge) $(date)" >> "$LOG"
-    return 0
+    SHORTCUT_CAP_CLS=other; return 0
   fi
-  printf '%s\n' "$_fp" > "$_new/.fp" 2>/dev/null || { rm -rf "$_new"; echo "[roamd] shortcuts: could not write the capture for user $_uid -> the profile's record is kept (writefail) $(date)" >> "$LOG"; return 0; }
+  printf '%s\n' "$_fp" > "$_new/.fp" 2>/dev/null || { rm -rf "$_new"; echo "[roamd] shortcuts: could not write the capture for user $_uid -> the profile's record is kept (writefail) $(date)" >> "$LOG"; SHORTCUT_CAP_CLS=other; return 0; }
   find "$_new" -type d -exec chmod 700 {} + 2>/dev/null; find "$_new" -type f -exec chmod 600 {} + 2>/dev/null
   rm -rf "$_rec.old" 2>/dev/null
-  if [ -d "$_rec" ]; then mv "$_rec" "$_rec.old" 2>/dev/null || { rm -rf "$_new"; echo "[roamd] shortcuts: could not swap the capture for user $_uid -> the profile's record is kept (writefail) $(date)" >> "$LOG"; return 0; }; fi
+  if [ -d "$_rec" ]; then mv "$_rec" "$_rec.old" 2>/dev/null || { rm -rf "$_new"; echo "[roamd] shortcuts: could not swap the capture for user $_uid -> the profile's record is kept (writefail) $(date)" >> "$LOG"; SHORTCUT_CAP_CLS=other; return 0; }; fi
   if mv "$_new" "$_rec" 2>/dev/null; then
     rm -rf "$_rec.old" 2>/dev/null
   else
     rm -rf "$_new" 2>/dev/null; [ -d "$_rec.old" ] && mv "$_rec.old" "$_rec" 2>/dev/null
     echo "[roamd] shortcuts: could not swap the capture for user $_uid -> the profile's record is kept (writefail) $(date)" >> "$LOG"
-    return 0
+    SHORTCUT_CAP_CLS=other; return 0
   fi
   echo "[roamd] shortcuts: captured for user $_uid: $_nn pinned owner(s), $_nw waiting for install, $_nm malformed (NWP-20261202-13) $(date)" >> "$LOG"
-  return 0
+  SHORTCUT_CAP_CLS=captured; return 0
 }
 
 # Re-place the recorded pins of the INSTALLED owners for the freshly minted user, in `grant`, before switch-in. Every
@@ -6968,12 +6974,190 @@ shortcut_rows_grant() {
   return 0
 }
 
+# NWP-20270105-04 (backlog row "A pinned home-screen shortcut (Chrome or Vanadium "Add shortcut") is lost at every
+# sign-out", its NW-68fddc8218b1 paragraph): `home_rows_check USERDIR UID`, called by the seal on the line after
+# shortcut_seal_capture, COUNTS the launcher.db rows of pinned shortcuts that the launcher dropped while ShortcutService
+# still holds their pins, and puts such a row back at the next check, once per session (NWP-20270106-02: PENDING, DUE and
+# PUT below). It does nothing, and logs nothing, unless this session's apply ran ($STATE/.shortcutsapplied.<uid>) and
+# SHORTCUT_CAP_CLS (set by shortcut_seal_capture at each return) is captured or unchanged: only then is the record's pin
+# list the live one.
+#   OWNERS: each nowhere-shortcuts/packages/<P>.xml with a valid package name that is not a line of .waiting. PINS(P)
+#           is the number of `<pin ` lines in P's `P @U@` blocks of the record's launchers/*.xml.
+#   ROWS:   one `nowhere_seed_home save-shortcuts <launcher.db> <owners> <out>` (stdin and stderr /dev/null, stdout
+#           read for nothing), then shortcut_rows_grant's -wal/-shm/-journal owner and context fix-up.
+#   SNAPSHOT: $STATE/.homesnap.<uid> (state tmpfs, RAM, 0600, through .homesnap.<uid>.new and a mv): `pins<TAB>P<TAB>N`
+#           per owner, `row<TAB><the save line>` per row, `pend<TAB>N<TAB><the save line>` per row found lost at that
+#           check (N = its owner's PINS then), `back<TAB>P<TAB><hex intent>` per row this session has already put back,
+#           and `total<TAB><n>`, the rows counted dropped this session.
+#           Work files only in $STATE/.homesnap.<uid>.w, removed on every return. The `in` op and the reap remove all
+#           three, so a reused uid never compares against another session's rows.
+#   COMPARE: for each owner P in the old snapshot and now, lost(P) = old rows of P whose hex intent (field 11 of a v1 or
+#           a v2 line) no current row of P carries; unpinned(P) = max(0, old PINS(P) - PINS(P));
+#           dropped(P) = max(0, lost(P) - unpinned(P)). A row moved to another cell or into a folder keeps its intent,
+#           so it is not lost; a shortcut the user removed takes its pin with it, so it is unpinned, not dropped; an
+#           owner that left the record is not compared. THE BOUND: a removal whose unpin ShortcutService has not saved
+#           yet can count once.
+#   PENDING: a lost row of an owner whose unpinned(P) is 0, with no `back` line for its (owner, intent), becomes a
+#           `pend` line. An owner with unpinned(P) > 0 pends nothing: which of its lost rows the user removed cannot
+#           be told.
+#   DUE:    at the next check that reaches the compare, an old `pend` line is due when its owner is still an owner,
+#           PINS(P) is at least N, no current row of P carries its intent and it has no `back` line. Every other old
+#           `pend` line is forgotten. Waiting one check keeps THE BOUND's late-saved unpin from putting back a shortcut
+#           the user has just removed. THE CASE THE COUNT CANNOT TELL: a removal followed, before the next check, by a
+#           new pin of the same owner reads as due; that row goes back with no pin and Launcher3 drops it at its restart.
+#   PUT:    a due row's `back` line is in the new snapshot, and that snapshot in place (class ok), before any put: so a
+#           row is put at most once per session, and a failed put is never retried. One `put-shortcuts <launcher.db> P
+#           <due>` per owner with a due row, then the side-file fix-up. A row still present is a dup and a taken cell is
+#           occupied: neither inserts. A non-zero exit, a failed fix-up or an answer that does not parse is putfail.
+#   RESTART: one Launcher3 force-stop after the last put, only when a put inserted a row or an exit-0 answer did not
+#           parse (it may have inserted): the running launcher's cached next item id would collide.
+# No owner: noowners, and the snapshot becomes its `total` and `back` lines alone, so the session's count and its
+# put-back rows survive; the `pend` lines go, their owners left. Exit 2 is nomode, 3 or 6 dbfail (a db busy under
+# the live launcher lands here), 4 writefail, as is a failed fix-up or snapshot write; no launcher.db is nodb, no tool
+# notool. Each of those keeps the snapshot byte for byte, `pend` and `back` lines included, counts nothing and puts
+# nothing.
+# ONE line per run, counts and a class word only (ok, first, noowners, notool, nodb, nomode, dbfail, writefail): never
+# a package, a title, an intent or an id. pending= is the rows pended at this check, putback= the rows inserted,
+# occupied= the taken cells, putfail= the owners whose put failed; all four are 0 on every class but ok.
+home_rows_check() {
+  local _uid="$2"; local _rec="$1/com.nowhere.chooser/files/nowhere-shortcuts"
+  local _db="$1/com.android.launcher3/databases/launcher.db"; local _tool="${SEEDHOME_TOOL:-/system/bin/nowhere_seed_home}"
+  local _snap="$STATE/.homesnap.$2"; local _w="$STATE/.homesnap.$2.w"
+  local _f; local _p; local _n; local _x; local _s; local _rc; local _own; local _ctx; local _fix=0; local _old=/dev/null
+  local _cls=ok; local _no=0; local _nr=0; local _nd=0; local _nk=0; local _tot=0; local _res
+  local _npd=0; local _npb=0; local _nocc=0; local _npf=0; local _out; local _hstop=no
+  [ -e "$STATE/.shortcutsapplied.$_uid" ] || return 0
+  case "${SHORTCUT_CAP_CLS:-}" in captured|unchanged) ;; *) return 0 ;; esac
+  rm -rf "$_w" "$_snap.new" 2>/dev/null
+  if [ -f "$_snap" ]; then
+    _old="$_snap"
+    _tot=$(awk -F'\t' '$1 == "total" { print $2; exit }' "$_snap" 2>/dev/null)
+    case "$_tot" in ''|*[!0-9]*) _tot=0 ;; esac
+  else
+    _cls=first
+  fi
+  if ! ( umask 077; mkdir "$_w" && ( : > "$_w/owners" ) && ( : > "$_w/pins" ) ) 2>/dev/null; then
+    _cls=writefail
+  else
+    for _f in "$_rec"/packages/*.xml; do
+      [ -f "$_f" ] || continue
+      _p=${_f##*/}; _p=${_p%.xml}
+      [ -n "$(printf '%s\n' "$_p" | grep -Ex '[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+')" ] || continue
+      [ -f "$_rec/.waiting" ] && grep -qxF -- "$_p" "$_rec/.waiting" 2>/dev/null && continue
+      printf '%s\n' "$_p" >> "$_w/owners" 2>/dev/null || _cls=writefail
+    done
+    while [ "$_cls" != writefail ] && IFS= read -r _p; do
+      _no=$((_no+1)); _n=0
+      printf '%s @U@\n' "$_p" > "$_w/key" 2>/dev/null || { _cls=writefail; break; }
+      for _f in "$_rec"/launchers/*.xml; do
+        [ -f "$_f" ] || continue
+        _x=$(shortcut_pins blocks "$_w/key" "$_f" 2>/dev/null | grep -c '^<pin ')
+        case "$_x" in ''|*[!0-9]*) _x=0 ;; esac
+        _n=$((_n+_x))
+      done
+      printf '%s\t%s\n' "$_p" "$_n" >> "$_w/pins" 2>/dev/null || _cls=writefail
+    done < "$_w/owners"
+    if [ "$_cls" = writefail ]; then
+      :
+    elif [ "$_no" = 0 ]; then
+      _cls=noowners
+      { { printf 'total\t%s\n' "$_tot" && awk -F'\t' '$1 == "back"' "$_old"; } > "$_snap.new" && chmod 600 "$_snap.new" && mv -f "$_snap.new" "$_snap"; } 2>/dev/null || _cls=writefail
+    elif [ ! -f "$_db" ]; then
+      _cls=nodb
+    elif [ ! -x "$_tool" ]; then
+      _cls=notool
+    else
+      "$_tool" save-shortcuts "$_db" "$_w/owners" "$_w/rows" </dev/null >/dev/null 2>/dev/null; _rc=$?
+      # The fix-up, as shortcut_rows_grant's: launcher.db's owner and context onto each side file the tool left.
+      _own=$(stat -c %u:%g "$_db" 2>/dev/null); _ctx=$(stat -c %C "$_db" 2>/dev/null)
+      for _s in -wal -shm -journal; do
+        [ -e "$_db$_s" ] || continue
+        { [ -n "$_own" ] && [ -n "$_ctx" ] && chown "$_own" "$_db$_s" </dev/null >/dev/null 2>&1 \
+          && chcon -h "$_ctx" "$_db$_s" </dev/null >/dev/null 2>&1; } || _fix=1
+      done
+      case "$_rc" in
+        0) [ "$_fix" = 0 ] && [ -f "$_w/rows" ] || _cls=writefail ;;
+        2) _cls=nomode ;;
+        4) _cls=writefail ;;
+        *) _cls=dbfail ;;
+      esac
+      if [ "$_cls" = ok ] || [ "$_cls" = first ]; then
+        _res=$(awk -F'\t' -v out="$_w/snap" -v due="$_w/due" '
+          FILENAME == ARGV[1] {
+            if ($1 == "pins") op[$2] = $3
+            else if ($1 == "row" && ($3 == "v1" || $3 == "v2")) { no++; ow[no] = $2; oi[no] = $12; ol[no] = substr($0, 5) }
+            else if ($1 == "pend") { nq++; qn[nq] = $2; qw[nq] = $3; qi[nq] = $13; ql[nq] = substr($0, length($2) + 7) }
+            else if ($1 == "back") { bk[$2 SUBSEP $3] = 1; print > out }
+            next
+          }
+          FILENAME == ARGV[2] { np[$1] = $2; print "pins\t" $0 > out; next }
+          { nr++; ni[$1 SUBSEP $11] = 1; print "row\t" $0 > out }
+          END {
+            for (i = 1; i <= no; i++) if ((ow[i] in np) && (ow[i] in op) && !((ow[i] SUBSEP oi[i]) in ni)) lost[ow[i]]++
+            for (p in lost) { u = op[p] - np[p]; if (u < 0) u = 0; d = lost[p] - u; if (d > 0) { nd += d; nk++ }; un[p] = u }
+            for (i = 1; i <= no; i++) {
+              k = ow[i] SUBSEP oi[i]
+              if ((ow[i] in un) && un[ow[i]] == 0 && !(k in ni) && !(k in bk)) { npd++; print "pend\t" np[ow[i]] "\t" ol[i] > out }
+            }
+            for (i = 1; i <= nq; i++) {
+              k = qw[i] SUBSEP qi[i]
+              if (!(qw[i] in np) || (k in bk)) continue
+              if (np[qw[i]] + 0 < qn[i] + 0) continue
+              if (k in ni) continue
+              print ql[i] > due
+              if (!(k in nb)) { nb[k] = 1; print "back\t" qw[i] "\t" qi[i] > out }
+            }
+            printf "%d %d %d %d\n", nr, nd, nk, npd
+          }' "$_old" "$_w/pins" "$_w/rows" 2>/dev/null) || _cls=writefail
+        if [ "$_cls" != writefail ]; then
+          _nr=${_res%% *}; _x=${_res#* }; _nd=${_x%% *}; _x=${_x#* }; _nk=${_x%% *}; _npd=${_x#* }
+          for _x in "$_nr" "$_nd" "$_nk" "$_npd"; do case "$_x" in ''|*[!0-9]*) _cls=writefail ;; esac; done
+        fi
+        if [ "$_cls" != writefail ]; then
+          _tot=$((_tot+_nd))
+          { printf 'total\t%s\n' "$_tot" >> "$_w/snap" && mv -f "$_w/snap" "$_snap.new" && chmod 600 "$_snap.new" \
+            && mv -f "$_snap.new" "$_snap"; } 2>/dev/null || { _cls=writefail; _tot=$((_tot-_nd)); }
+        fi
+        # NWP-20270106-02: the put-back, only once the snapshot that holds the due rows' `back` lines is in place.
+        if [ "$_cls" = ok ] && [ -s "$_w/due" ]; then
+          while IFS= read -r _p; do
+            [ -n "$(awk -F'\t' -v p="$_p" '$1 == p { print 1; exit }' "$_w/due" 2>/dev/null)" ] || continue
+            _out=$("$_tool" put-shortcuts "$_db" "$_p" "$_w/due" </dev/null 2>/dev/null); _rc=$?
+            _fix=0; _own=$(stat -c %u:%g "$_db" 2>/dev/null); _ctx=$(stat -c %C "$_db" 2>/dev/null)
+            for _s in -wal -shm -journal; do
+              [ -e "$_db$_s" ] || continue
+              { [ -n "$_own" ] && [ -n "$_ctx" ] && chown "$_own" "$_db$_s" </dev/null >/dev/null 2>&1 \
+                && chcon -h "$_ctx" "$_db$_s" </dev/null >/dev/null 2>&1; } || _fix=1
+            done
+            if [ "$_rc" != 0 ]; then _npf=$((_npf+1)); continue; fi
+            _x=$(printf '%s\n' "$_out" | awk 'NF == 8 && $1 == "put" && $3 == "dup" && $5 == "occupied" && $7 == "malformed" \
+              && $2 ~ /^[0-9]+$/ && $4 ~ /^[0-9]+$/ && $6 ~ /^[0-9]+$/ && $8 ~ /^[0-9]+$/ { print $2, $6; exit }')
+            # An exit 0 whose answer does not parse may have inserted rows: restart the launcher, count the put failed.
+            [ -n "$_x" ] || { _hstop=yes; _npf=$((_npf+1)); continue; }
+            _npb=$((_npb+${_x% *})); _nocc=$((_nocc+${_x#* }))
+            [ "${_x% *}" = 0 ] || _hstop=yes
+            [ "$_fix" = 0 ] || _npf=$((_npf+1))
+          done < "$_w/owners"
+          [ "$_hstop" = yes ] && am force-stop --user "$_uid" com.android.launcher3 </dev/null >/dev/null 2>&1
+        fi
+      fi
+    fi
+  fi
+  case "$_cls" in ok|first|noowners) ;; *) _nr=0; _nd=0; _nk=0; _npd=0 ;; esac
+  rm -rf "$_w" "$_snap.new" 2>/dev/null
+  echo "[roamd] shortcuts: home rows check for user $_uid: owners=$_no rows=$_nr dropped=$_nd dropowners=$_nk session=$_tot pending=$_npd putback=$_npb occupied=$_nocc putfail=$_npf ($_cls) (NWP-20270105-04) $(date)" >> "$LOG"
+  return 0
+}
+
 # NWP-20261217-10 (docs/product-decisions.md 2026-11-22, option (a)): `shortcut_late <uid> <pkg>`, from the odrestore
 # op, gives a WAITING owner its pinned shortcut back when its app is installed later in the session. It does nothing,
 # and logs nothing, unless this session's apply ran ($STATE/.shortcutsapplied.<uid>), <pkg> is a line of the record's
 # .waiting and the record holds packages/<pkg>.xml. Then, in this order:
 #   STAGE   (before any unload) in <CE root>/<uid>/.nowhere-shortcuts-late-stage: the package file and its bitmaps,
 #           and each record launcher file's `<pkg> @U@` block, converted to <uid>.
+#   GUARD   (before any unload) the guard owners are the record's packages/<P>.xml owners that are neither <pkg> nor
+#           a line of .waiting (their pins are live). With one or more and the tool executable, one save-shortcuts of
+#           their launcher.db rows into the stage. A failed save (guard=nosave) never stops the return.
 #   UNLOAD 1, then each launcher file is built in the stage: the live one (abx2xml) with the staged block inserted,
 #           unless it already lists `<pkg> <uid>`; with no live file, the block alone as shortcut_apply builds one.
 #           A live file with no `<launcher-pins` line (an EMPTY DOCUMENT: the launcher holds no other pin) has nothing
@@ -6988,12 +7172,15 @@ shortcut_rows_grant() {
 #           chown, chmod and restorecon.
 #   VERIFY: UNLOAD 3 and the placed launcher files read back. A stale reload between unload 2 and the renames saves
 #           over them; then the block is gone (raced) and <pkg> stays waiting with its lines.
+#   PUT BACK: after every return that ran UNLOAD 1 (placed or not), one put-shortcuts per guard owner with saved
+#           rows. An unload on a live user can make Launcher3 remove every pinned row; a row still there is a dup.
 # Launcher3 caches its next item id at load, so a put that inserted a row restarts it, whatever the placement did.
 # Only full success takes <pkg> off .waiting and drops its homerows lines (an `occupied` line with them: the cell was
 # taken this session). Every error stream goes to /dev/null (paths name packages); the one log line carries counts,
 # a class word and the uid: put, dup, occupied and malformed from the tool, lines (the owner's saved homerows lines),
 # emptypin (empty live documents built from the record) and verifyabsent (launcher files absent after unload 3: the
-# open unload hazard, see the RESIDUAL above). The stage is removed on every return.
+# open unload hazard, see the RESIDUAL above), then guard (the guard owners, or nosave), guardput (rows the put-back
+# inserted) and guardfail (put-backs that failed or whose line did not parse). The stage is removed on every return.
 shortcut_late() {
   local _uid="$1"; local _pkg="$2"; local _rec="${SHORTCUT_USER_ROOT:-/data/user}/$1/com.nowhere.chooser/files/nowhere-shortcuts"
   local _live="${SHORTCUT_CE_ROOT:-/data/system_ce}/$1/shortcut_service"; local _stg="${SHORTCUT_CE_ROOT:-/data/system_ce}/$1/.nowhere-shortcuts-late-stage"
@@ -7003,6 +7190,7 @@ shortcut_late() {
 '
   local _t0; local _f; local _n; local _c; local _o; local _x; local _rc; local _out; local _cnt; local _cls=""; local _bad=0
   local _rows=0; local _put=0; local _dup=0; local _occ=0; local _mal=0; local _emp=0; local _vab=0; local _stop=no
+  local _gw=0; local _gput=0; local _gfail=0; local _gx; local _u1=no
   rm -rf "$_stg" 2>/dev/null
   [ -e "$STATE/.shortcutsapplied.$_uid" ] || return 0
   [ -n "$(printf '%s\n' "$_pkg" | grep -Ex '[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+' 2>/dev/null)" ] || return 0
@@ -7026,8 +7214,36 @@ shortcut_late() {
       { shortcut_xml @U@ "$_uid" "$_stg/.w/b" "$_stg/.w/blk.$_n" && printf '%s\n' "$_n" >> "$_stg/.w/names"; } 2>/dev/null || _bad=1
     done
     [ "$_bad" = 0 ] && [ -s "$_stg/.w/names" ] || { _cls=stagefail; break; }
+    # GUARD: the other live owners' home-screen rows, saved before UNLOAD 1. A guard owner has a record package file
+    # and is neither <pkg> nor waiting. A failed save is counted (nosave) and the return goes on without the guard.
+    # A name with a newline is refused before the name check: grep matches per line, so one good line would pass it.
+    for _f in "$_rec"/packages/*.xml; do
+      [ -f "$_f" ] || continue
+      _n=${_f##*/}; _n=${_n%.xml}
+      case "$_n" in *"$_nl"*) continue ;; esac
+      [ -n "$(printf '%s\n' "$_n" | grep -Ex '[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+' 2>/dev/null)" ] || continue
+      [ "$_n" != "$_pkg" ] || continue
+      grep -qxF -- "$_n" "$_rec/.waiting" 2>/dev/null && continue
+      [ "$_gw" = nosave ] && continue
+      if printf '%s\n' "$_n" >> "$_stg/.w/gown" 2>/dev/null; then _gw=$((_gw+1)); else _gw=nosave; fi
+    done
+    if [ "$_gw" != nosave ] && [ "$_gw" != 0 ]; then
+      if [ -x "$_tool" ]; then
+        _out=$("$_tool" save-shortcuts "$_ldb" "$_stg/.w/gown" "$_stg/.w/guard" </dev/null 2>/dev/null) || _gw=nosave
+        _o=$(stat -c %u:%g "$_ldb" 2>/dev/null); _c=$(stat -c %C "$_ldb" 2>/dev/null)
+        for _x in -wal -shm -journal; do
+          [ -e "$_ldb$_x" ] || continue
+          { [ -n "$_o" ] && [ -n "$_c" ] && chown "$_o" "$_ldb$_x" </dev/null >/dev/null 2>&1 \
+            && chcon -h "$_c" "$_ldb$_x" </dev/null >/dev/null 2>&1; } || _gw=nosave
+        done
+      else
+        _gw=nosave
+      fi
+    fi
+    [ "$_gw" != nosave ] || rm -f "$_stg/.w/guard" 2>/dev/null
     # UNLOAD 1: the live launcher files are read only after it.
     if ! cmd shortcut unload-user --user "$_uid" </dev/null >/dev/null 2>&1; then _cls=unload-failed; break; fi
+    _u1=yes
     while IFS= read -r _n; do
       _f="$_live/launchers/$_n$_uid.xml"
       if [ -f "$_f" ]; then
@@ -7137,11 +7353,32 @@ shortcut_late() {
     [ -s "$_rec/.waiting" ] || rm -f "$_rec/.waiting" 2>/dev/null
     break
   done
+  # PUT BACK: every return that ran UNLOAD 1, whatever its class, puts each guard owner's saved rows back. A row still
+  # in launcher.db is a dup and inserts nothing. A failed put is counted, never retried here.
+  if [ "$_u1" = yes ] && [ "$_gw" != nosave ] && [ -s "$_stg/.w/guard" ]; then
+    while IFS= read -r _n; do
+      [ -n "$(awk -v p="$_n" '$1 == p { print 1; exit }' "$_stg/.w/guard" 2>/dev/null)" ] || continue
+      _out=$("$_tool" put-shortcuts "$_ldb" "$_n" "$_stg/.w/guard" </dev/null 2>/dev/null); _rc=$?
+      _gx=0; _o=$(stat -c %u:%g "$_ldb" 2>/dev/null); _c=$(stat -c %C "$_ldb" 2>/dev/null)
+      for _x in -wal -shm -journal; do
+        [ -e "$_ldb$_x" ] || continue
+        { [ -n "$_o" ] && [ -n "$_c" ] && chown "$_o" "$_ldb$_x" </dev/null >/dev/null 2>&1 \
+          && chcon -h "$_c" "$_ldb$_x" </dev/null >/dev/null 2>&1; } || _gx=1
+      done
+      if [ "$_rc" != 0 ]; then _gfail=$((_gfail+1)); continue; fi
+      _cnt=$(printf '%s\n' "$_out" | awk 'NF == 8 && $1 == "put" && $3 == "dup" && $5 == "occupied" && $7 == "malformed" \
+        && $2 ~ /^[0-9]+$/ && $4 ~ /^[0-9]+$/ && $6 ~ /^[0-9]+$/ && $8 ~ /^[0-9]+$/ { print $2; exit }')
+      # An exit 0 whose line does not parse may have inserted rows: restart the launcher, count the put as failed.
+      [ -n "$_cnt" ] || { _stop=yes; _gfail=$((_gfail+1)); continue; }
+      _gput=$((_gput+_cnt)); [ "$_cnt" = 0 ] || _stop=yes
+      [ "$_gx" = 0 ] || _gfail=$((_gfail+1))
+    done < "$_stg/.w/gown"
+  fi
   rm -rf "$_stg" "$_rec/homerows.new" "$_rec/.waiting.new" 2>/dev/null
   # A row inserted under a running Launcher3 needs its restart (its cached next item id would collide); after a failed
   # placement the restart drops the unpinned row, and the kept lines put it back at the retry.
   [ "$_stop" = yes ] && am force-stop --user "$_uid" com.android.launcher3 </dev/null >/dev/null 2>&1
-  echo "[roamd] shortcuts: late return for user $_uid: $_cls rows put=$_put dup=$_dup occupied=$_occ malformed=$_mal lines=$_rows emptypin=$_emp verifyabsent=$_vab $(( $(_ms 2>/dev/null) - ${_t0:-0} )) ms (NWP-20261217-10)" >> "$LOG"
+  echo "[roamd] shortcuts: late return for user $_uid: $_cls rows put=$_put dup=$_dup occupied=$_occ malformed=$_mal lines=$_rows emptypin=$_emp verifyabsent=$_vab guard=$_gw guardput=$_gput guardfail=$_gfail $(( $(_ms 2>/dev/null) - ${_t0:-0} )) ms (NWP-20261217-10)" >> "$LOG"
   return 0
 }
 
@@ -9912,6 +10149,7 @@ if [ "$op" = "cleanstorage" ]; then
   # no vault or #de seal of this uid can follow.
   [ -n "${STATE:-}" ] && rm -rf "$STATE/odfetch.$uid" 2>/dev/null
   [ -n "${STATE:-}" ] && rm -rf "$STATE/recsnap.$uid" 2>/dev/null   # NWP-20270104-04: and the session's record base snapshot (rec_snap)
+  [ -n "${STATE:-}" ] && rm -rf "$STATE/.homesnap.$uid" "$STATE/.homesnap.$uid.new" "$STATE/.homesnap.$uid.w" 2>/dev/null   # NWP-20270105-04: and home_rows_check's snapshot (owner names, hex titles and intents)
   # NWP-20261216-03: and its on-demand app stage, matapp/<uid> (an APK set, .oddata's sealed chunks, .odchunks). The
   # login daemon removes it at each reply, but a daemon killed mid-download leaves it, with the package name. The uid
   # is checked numeric above; a link at matapp is never followed (a link at <uid> is removed, not its target).
@@ -12551,7 +12789,7 @@ calllog_late() { # <uid> <ms the #de push ended>
 # SNAPSHOT. rec_snap <uid> <kind> <db> <class> copies one kind's restored db (kind call, sms, contact or event) and its
 # -wal and -shm, when they exist, into $STATE/recsnap.<uid>/<kind>/, so a later recbase op can build the base table
 # from the bytes the restore placed, after the switch. Each rec_base_<kind> calls it, with its db and class, in place of
-# its build when it gets one argument, _recsnap is 1 and NOWHERE_CONVERGE is measure (nothing sets _recsnap yet). The
+# its build when it gets one argument, _recsnap is 1 and NOWHERE_CONVERGE is measure (the `in` op sets it, NWP-20270105-03). The
 # dir is mode 700 and made when absent (a link there is removed first); <kind>/ is removed and made again. For sms the
 # file `storage` holds the class (ce, de, or none with no db); then the file `status`, LAST: ok, no-db (no db) or copy
 # (a copy failed; its partial files are removed). A failed mkdir or write removes <kind>/, so it has no status and
@@ -14610,6 +14848,8 @@ case "$op" in
     rm -f "$STATE/.autofillapplied.$uid" 2>/dev/null   # NWP-20261109-15: same reason, for autofill_seal_capture
     rm -f "$STATE/.shortcutsapplied.$uid" 2>/dev/null   # NWP-20261202-13: same reason, for shortcut_seal_capture
     rm -rf "$STATE/recsnap.$uid" 2>/dev/null   # NWP-20270104-04: a recycled uid's record base snapshot never reaches this session's recbase
+    case "${NOWHERE_CONVERGE:-}" in measure) _recsnap=1 ;; esac   # NWP-20270105-03: snapshot now, grantTail sends recbase after home
+    rm -rf "$STATE/.homesnap.$uid" "$STATE/.homesnap.$uid.new" "$STATE/.homesnap.$uid.w" 2>/dev/null   # NWP-20270105-04: a recycled uid never compares against another session's home rows
     # NWP-20260923-02: ONE deadline for every heal in this sign-in. The vault and #de restores each fetch what
     # their head still carries deferred (core/agent/media_heal.go), and the daemon's 60-minute ceiling covers
     # this whole op, so the heals share 40 minutes from here rather than taking a budget each. What is left at
@@ -15581,6 +15821,7 @@ case "$op" in
     autofill_seal_capture "$USERDIR" "$uid"  # NWP-20261109-15: the chosen autofill service (Q078), same dir, same seal
     compstate_seal_capture "$USERDIR" "$uid"  # NWP-20261230-06: apps' per-user enabled/disabled components, same dir, same seal
     shortcut_seal_capture "$USERDIR" "$uid"  # NWP-20261202-13: pinned home-screen shortcuts, same dir, same seal
+    home_rows_check "$USERDIR" "$uid"    # NWP-20270105-04: counts the home rows the launcher dropped while their pins stayed
     tz_seal_capture "$USERDIR"           # NWP-20261102-06: last time zone (Q148), same dir, same seal
     vpn_deferred_retry "$uid"            # NWP-20261010-15: a VPN deferred for its on-demand app, once it exists
     vpn_seal_capture "$USERDIR" "$uid"   # NWP-20261010-15: always-on VPN + its block, same dir, same seal
@@ -17159,8 +17400,8 @@ $pkg
     ;;
   recbase)
     # NWP-20270104-04 (docs/multi-device-convergence.md §5.3 B2): build the four record base tables from the snapshot
-    # rec_snap wrote at sign-in, $STATE/recsnap.<uid>, so the build leaves the sign-in chain. Nothing sends this op yet:
-    # the wiring (the daemon's grantTail after bootwake) is the next slice. NOWHERE_CONVERGE not measure: the snapshot
+    # rec_snap wrote at sign-in, $STATE/recsnap.<uid>, so the build leaves the sign-in chain. The daemon's grantTail
+    # sends it after bootwake, while that session is signed in (NWP-20270105-03). NOWHERE_CONVERGE not measure: the snapshot
     # is removed, OK OFF, no agent. The dir a link, absent, or any of the four kinds without a status of ok, no-db or
     # copy: removed, OK NOSNAP, no agent. Else rec_base_call, _sms, _contact and _event run in that order over the dir,
     # with the FIDO2 input as convsettle reads it and the sign-in summary the `in` op exports (appended to, never

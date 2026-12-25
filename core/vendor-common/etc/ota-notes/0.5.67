@@ -1,0 +1,6 @@
+version 0.5.67
+previous 0.5.66
+- Fixed a case where one app waiting for its files after sign-in held up every later app install and save for the rest of the session.
+- If the Auto sweep freezes in a way that only signing out could clear, the phone now restarts it by itself first, up to twice a session.
+- A pinned shortcut that drops off the home screen while you are signed in is put back by a later save.
+- The clock and date on the sign-in screen grow with the screen's width, so they are larger on a larger phone.

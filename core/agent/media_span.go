@@ -221,14 +221,18 @@ func writeMaterialized(target, root string, hdr *tar.Header, data []byte) error 
 // writeMaterializedVia is writeMaterialized with its last step passed in: finalize moves the finished temp to target.
 // The lander passes renameNoReplace (media_lander.go). A finalize error leaves no temp, through the deferred Remove.
 func writeMaterializedVia(target, root string, hdr *tar.Header, data []byte, finalize func(tmp, target string) error) error {
-	return writeMaterializedDirs(target, root, hdr, data, finalize, true)
+	return writeMaterializedDirs(target, root, hdr, data, finalize, "")
 }
 
-// writeMaterializedDirs is writeMaterializedVia with a choice of directory creation. With mkdirs false it creates NO
-// directory, neither through mkdirOwnedBelow nor through MkdirAll: a missing parent fails CreateTemp and nothing is
-// written. The lander's write into an app's hold takes that (NWP-20261217-02, media_lander.go landerHoldTarget): the
-// hand-back can remove the hold at any time, and a directory made again after it would be an orphan nobody hands back.
-func writeMaterializedDirs(target, root string, hdr *tar.Header, data []byte, finalize func(tmp, target string) error, mkdirs bool) error {
+// writeMaterializedDirs is writeMaterializedVia with a bound on directory creation. With below "" it creates every
+// missing directory, as writeMaterializedVia always has. With below set it creates only the levels BENEATH below, each
+// with the file's owner (mkdirOwnedBelow), and only for an app-external target: below itself and every level above it
+// are never created, so a below that is gone fails the first Mkdir and nothing is written, and for any other target a
+// missing parent fails CreateTemp. The lander's write into an app's hold passes the hold's package dir (media_lander.go,
+// NWP-20261223-24). ~~With mkdirs false it creates NO directory~~ (NWP-20261217-02, superseded by NWP-20261223-24: a
+// held rel whose folder the hold lacked could then never land). The bound keeps that rule's reason: the hand-back can
+// remove the hold at any time, and a package dir made again after it would be an orphan nobody hands back.
+func writeMaterializedDirs(target, root string, hdr *tar.Header, data []byte, finalize func(tmp, target string) error, below string) error {
 	dir := filepath.Dir(target)
 	if root != "" {
 		if err := noLinkBelow(root, dir); err != nil {
@@ -239,8 +243,12 @@ func writeMaterializedDirs(target, root string, hdr *tar.Header, data []byte, fi
 	if err != nil {
 		return err
 	}
-	if !mkdirs {
-		// No directory: a parent the hand-back removed fails CreateTemp below, and the rel stays pending.
+	if below != "" {
+		if appExt {
+			if err := mkdirOwnedBelow(below, dir, uid, gid); err != nil {
+				return err
+			}
+		}
 	} else if appExt {
 		if err := mkdirOwnedBelow(pkgDir, dir, uid, gid); err != nil {
 			return err

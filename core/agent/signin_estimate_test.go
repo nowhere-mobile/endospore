@@ -360,8 +360,9 @@ func TestSigninEstHomeRecord(t *testing.T) {
 		t.Fatalf("an Unlock: %q, want OK", got)
 	}
 	b, err := os.ReadFile(last)
-	if err != nil || !regexp.MustCompile(`^51 [0-9]{10} 8000\n$`).Match(b) {
-		t.Fatalf("signin-home.last reads %q (%v), want \"51 <unix seconds> 8000\"", b, err)
+	// NWP-20270106-06: the long shape; only create and switch are measured here (no `in` op, no grant op ran).
+	if err != nil || !regexp.MustCompile(`^51 [0-9]{10} 8000 [0-9.]+ 3000,2000,-,-,-,-,-,-,-\n$`).Match(b) {
+		t.Fatalf("signin-home.last reads %q (%v), want \"51 <unix seconds> 8000 <ver> 3000,2000,-,-,-,-,-,-,-\"", b, err)
 	}
 	if fi, err := os.Stat(last); err != nil || fi.Mode().Perm() != 0o600 {
 		t.Errorf("signin-home.last's mode: %v %v", fi, err)
@@ -552,5 +553,327 @@ func TestSigninEstWiring(t *testing.T) {
 	rest := strings.Index(src, "skipped = restoreSkippingParked(base, key, profile, mediaRestorePlan(")
 	if conv < 0 || rest < 0 || st < conv || st > rest {
 		t.Errorf("the restore verb does not stage the range after convergeNoteHead and before restoreSkippingParked (%d %d %d)", conv, st, rest)
+	}
+}
+
+// signinHistPh is a whole, valid Ph; signinHistText is the hist line's text for it.
+const signinHistPh = "3000,2000,50000,11000,45000,29000,12000,22000,123"
+const signinHistText = " create=3000 switch=2000 in=50000 in_vault=11000 in_lanes=45000 in_tail=29000 reown=12000 grant=22000 fetched=123"
+
+// H1 (NWP-20270106-06): an Unlock's signin-home.last holds the release and the nine phase values, in signinHistPhases'
+// order; a Create writes no file; no grant-timing file gives `-`; an unreadable summary gives the short shape and OK.
+func TestSigninEstHistRecord(t *testing.T) {
+	scope := func(word, fetched string) string {
+		return "v=1 scope=" + word + " ms=1 chunks=9 cached=1 fetched=" + fetched + " heal_ms=0 store_reads=1 cap_calls=1 fetched_bytes=1" +
+			" wait_ms=1 write_ms=1 unfetched_pkgs=0 unfetched_bytes=0 unfetched_chunks=0\n"
+	}
+	base := scope("vault", "100") + scope("de", "23") + "v=1 phase=in ms=50000\nv=1 phase=in_vault ms=11000\n" +
+		"v=1 phase=in_lanes ms=45000\nv=1 phase=in_tail ms=29000\nv=1 phase=reown ms=5000\nv=1 phase=reown ms=7000\n"
+	grant := "v=1 bundles=1 keystore_ms=2 perms_ms=3 total_ms=22000\n"
+	ver := regexp.QuoteMeta(runningOtaVersion())
+	for label, c := range map[string]struct{ summary, grant, kind, want string }{
+		"an Unlock":             {base, grant, "0", " " + ver + " " + signinHistPh},
+		"no grant-timing":       {base, "", "0", " " + ver + " 3000,2000,50000,11000,45000,29000,12000,-,123"},
+		"no #de restore":        {scope("vault", "100"), grant, "0", " " + ver + " 3000,2000,-,-,-,-,-,22000,-"},
+		"an unreadable summary": {base + "garbage\n", grant, "0", ""},
+		"an unreadable grant":   {base, "garbage\n", "0", ""},
+		"a Create":              {base, grant, "1", "none"},
+	} {
+		dest, sum := signinHomeSetup(t, "histprof01", "71")
+		if err := os.WriteFile(sum, []byte(c.summary), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if c.grant != "" {
+			if err := os.WriteFile(filepath.Join(loginStateDir(), grantTimingFile), []byte(c.grant), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if got := signinHomeVerb(t, dest, "71\n90000\n3000\n2000\n"+c.kind+"\n"); got != "OK" {
+			t.Errorf("%s: %q, want OK", label, got)
+		}
+		b, err := os.ReadFile(filepath.Join(loginStateDir(), signinHomeLastFile))
+		if c.want == "none" {
+			if err == nil {
+				t.Errorf("%s wrote signin-home.last: %q", label, b)
+			}
+			continue
+		}
+		if err != nil || !regexp.MustCompile(`^71 [0-9]{10} 90000`+c.want+`\n$`).Match(b) {
+			t.Errorf("%s: signin-home.last reads %q (%v), want the tail %q", label, b, err, c.want)
+		}
+	}
+	// The helper alone: a value over 12 digits, and a fetched sum over 12 digits, are not measured.
+	if got := signinHistPhasesOf(map[string]string{"signin_reown_ms": "2999999999997", "signin_in_ms": "5",
+		"signin_vault_fetched": "999999999999", "signin_de_fetched": "1"}, nil); got != "-,-,5,-,-,-,-,-,-" {
+		t.Errorf("over 12 digits: %q", got)
+	}
+}
+
+// H2 (NWP-20270106-06): the seal's sample carries Ver and Ph from the long shape only. A file over 256 bytes gives no
+// sample; a bad Ver or Ph loses both fields and nothing else; the marker rule holds for the long shape too.
+func TestSigninEstHistSeal(t *testing.T) {
+	unit := signinEstUnit(t, "unit-hist-02")
+	dir := t.TempDir()
+	t.Setenv("NOWHERE_STATE", dir)
+	if err := markRoamSession(dir, "histprof02", "pw-histprof02", "72", ""); err != nil {
+		t.Fatal(err)
+	}
+	short := signinSample{Unit: unit, At: 1800000000, Ms: 9000}
+	long := short
+	long.Ver, long.Ph = "0.5.66", signinHistPh
+	head := "72 1800000000 9000"
+	pad := func(n int) string { // a long shape of n bytes; its ver token is a run of digits, so no valid Ver
+		s := head + "  " + signinHistPh + "\n"
+		return head + " " + strings.Repeat("9", n-len(s)) + " " + signinHistPh + "\n"
+	}
+	for label, c := range map[string]struct {
+		body string
+		want *signinSample
+	}{
+		"the long shape":     {head + " 0.5.66 " + signinHistPh + "\n", &long},
+		"the short shape":    {head + "\n", &short},
+		"256 bytes":          {pad(256), &short},
+		"257 bytes":          {pad(257), nil},
+		"a two-part ver":     {head + " 0.5 " + signinHistPh + "\n", &short},
+		"a ver with a word":  {head + " 0.5.66-x " + signinHistPh + "\n", &short},
+		"a ten-value ph":     {head + " 0.5.66 " + signinHistPh + ",1\n", &short},
+		"an eight-value ph":  {head + " 0.5.66 1,2,3,4,5,6,7,8\n", &short},
+		"a 13-digit value":   {head + " 0.5.66 1000000000000,2,3,4,5,6,7,8,9\n", &short},
+		"ver without ph":     {head + " 0.5.66\n", nil},
+		"a sixth token":      {head + " 0.5.66 " + signinHistPh + " x\n", nil},
+		"another uid's file": {"73 1800000000 9000 0.5.66 " + signinHistPh + "\n", nil},
+	} {
+		if err := os.WriteFile(filepath.Join(dir, signinHomeLastFile), []byte(c.body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		got, added := signinsForSeal("histprof02", nil)
+		if c.want == nil {
+			if added || len(got) != 0 {
+				t.Errorf("%s: %v added=%v, want no sample", label, got, added)
+			}
+		} else if !added || len(got) != 1 || got[0] != *c.want {
+			t.Errorf("%s: %v added=%v, want %v", label, got, added, *c.want)
+		}
+		if got, added := signinsForSeal("histprof02other", nil); added || len(got) != 0 {
+			t.Errorf("%s: another profile's seal took %v", label, got)
+		}
+	}
+}
+
+// signinHistOdd is each JSON tail of a manifest sample whose Ver or Ph has a wrong type or shape.
+var signinHistOdd = map[string]string{
+	"a p array":        `,"v":"1.2.3","p":[1,2]`,
+	"a p object":       `,"v":"1.2.3","p":{"a":1}`,
+	"a v number":       `,"v":7,"p":"` + signinHistPh + `"`,
+	"a null v":         `,"v":null,"p":"` + signinHistPh + `"`,
+	"a two-value p":    `,"v":"1.2.3","p":"1,2"`,
+	"a v with no p":    `,"v":"1.2.3"`,
+	"a p with newline": `,"v":"1.2.3","p":"` + signinHistPh + `\n"`,
+}
+
+// H2, the manifest side (NWP-20270106-06): a head whose sample holds a bad v or p reads as a good manifest, the sample
+// keeps Unit, At and Ms, and a scoped push and a bare seal both publish it without the two fields.
+func TestSigninEstHistPush(t *testing.T) {
+	fenceTestEnv(t)
+	t.Setenv("NOWHERE_SEAL_FORCE", "1")
+	signinEstUnit(t, "unit-hist-06")
+	t.Setenv("NOWHERE_STATE", t.TempDir()) // no session marker: a seal adds no sample
+	name, pass := "histprof06", "pw-histprof06"
+	base := newHookStore(t, nil)
+	createVault(base, name, pass)
+	good := signinSample{Unit: "ua", At: 200, Ms: 40000, Ver: "0.5.66", Ph: signinHistPh}
+	clean := signinSample{Unit: "ua", At: 100, Ms: 20000}
+	goodJSON, err := json.Marshal(good)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seed := 2
+	for _, p := range []string{name, name + "#de"} {
+		sealDone()
+		pushProfile(base, p, pass, seedDir(t, seed))
+		for label, tail := range signinHistOdd {
+			key, mb, ok := resolveKey(base, p, pass)
+			if !ok {
+				t.Fatalf("%s: no head", p)
+			}
+			var m map[string]json.RawMessage
+			if err := json.Unmarshal(unseal(key, mb)[len(cdcMagic):], &m); err != nil {
+				t.Fatal(err)
+			}
+			m["signins"] = json.RawMessage(`[{"u":"ua","t":100,"ms":20000` + tail + `},` + string(goodJSON) + `]`)
+			body, err := json.Marshal(m)
+			if err != nil {
+				t.Fatal(err)
+			}
+			mh := postBlob(base, seal(key, append(append([]byte{}, cdcMagic...), body...)))
+			if v, ok := openVaultHead(base, p, pass); ok {
+				v.Manifest = mh
+				signVault(v, key)
+				putHead(base, p, pass, postBlob(base, serializeVault(v)))
+			} else {
+				putRef(base, profileRefV2(p, pass), mh)
+			}
+			got, how := classifyManifestLoad(base, key, mh)
+			if how != mlOK || len(got.SignIns) != 2 || got.SignIns[0] != clean || got.SignIns[1] != good {
+				t.Errorf("%s, %s: the head reads %v (%v), want [%v %v]", p, label, got.SignIns, how, clean, good)
+			}
+			seed++
+			sealDone()
+			pushProfile(base, p, pass, seedDir(t, seed))
+			_, mb, ok = resolveKey(base, p, pass)
+			if !ok {
+				t.Fatalf("%s, %s: no head after the push", p, label)
+			}
+			var out struct {
+				SignIns json.RawMessage `json:"signins"`
+			}
+			if err := json.Unmarshal(unseal(key, mb)[len(cdcMagic):], &out); err != nil {
+				t.Fatal(err)
+			}
+			if want := `[{"u":"ua","t":100,"ms":20000},` + string(goodJSON) + `]`; string(out.SignIns) != want {
+				t.Errorf("%s, %s: the push published %s, want %s", p, label, out.SignIns, want)
+			}
+		}
+	}
+	// A bad Unit, At or Ms is still an error, as before the two fields.
+	var s signinSample
+	if err := json.Unmarshal([]byte(`{"u":"ua","t":"x","ms":1}`), &s); err == nil {
+		t.Error("a sample whose t is a string decoded")
+	}
+}
+
+// H3 (NWP-20270106-06): a manifest an older release wrote (no v, no p) reads, gives the same range and republishes
+// byte for byte.
+func TestSigninEstHistOldManifest(t *testing.T) {
+	old := `[{"u":"ua","t":100,"ms":20000},{"u":"ub","t":150,"ms":70000},{"u":"ua","t":200,"ms":40000}]`
+	var ss []signinSample
+	if err := json.Unmarshal([]byte(old), &ss); err != nil {
+		t.Fatal(err)
+	}
+	if lo, hi, n := signinRange(ss, "ua"); lo != 20000 || hi != 40000 || n != 2 {
+		t.Errorf("the range: %d %d %d, want 20000 40000 2", lo, hi, n)
+	}
+	with := append([]signinSample(nil), ss...)
+	for i := range with {
+		with[i].Ver, with[i].Ph = "0.5.66", signinHistPh
+	}
+	if lo, hi, n := signinRange(with, "ua"); lo != 20000 || hi != 40000 || n != 2 {
+		t.Errorf("the range with the two fields: %d %d %d, want the same", lo, hi, n)
+	}
+	if b, err := json.Marshal(signinsToPublish(ss, nil)); err != nil || string(b) != old {
+		t.Errorf("republished as %s (%v), want %s", b, err, old)
+	}
+}
+
+// H4 (NWP-20270106-06): the vault restore writes one hist line per sample of this phone that holds both fields, newest
+// first, at most five, under the est line's two conditions. Nothing unjudged is printed.
+func TestSigninEstHistSummary(t *testing.T) {
+	unit := signinEstUnit(t, "unit-hist-04")
+	write := func(phase, src string, ss []signinSample) (string, map[string]string) {
+		t.Helper()
+		signinSummaryCounters(t, 1, 2)
+		p := filepath.Join(t.TempDir(), "sum")
+		t.Setenv("NOWHERE_SIGNIN_SUMMARY", p)
+		t.Setenv("NOWHERE_PHASE", phase)
+		t.Setenv("NOWHERE_UNIT_SRC", src)
+		signinSummaryAppend(chunkManifest{SignIns: ss}, 100, 0)
+		b, err := os.ReadFile(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		st := signinSummaryStatus(p)
+		if st["signin_summary"] != "" {
+			t.Errorf("the file is unreadable: %q", b)
+		}
+		return string(b), st
+	}
+	var ss []signinSample
+	for k := 1; k <= 6; k++ {
+		ss = append(ss, signinSample{Unit: unit, At: int64(1700000000 + k), Ms: int64(90000 + k), Ver: "0.5." + string(rune('0'+k)), Ph: signinHistPh})
+	}
+	ss = append(ss, signinSample{Unit: "other-unit", At: 1700000009, Ms: 77777, Ver: "0.5.9", Ph: signinHistPh},
+		signinSample{Unit: "other-unit", At: 1600000000, Ms: 77778, Ver: "0.5.8", Ph: signinHistPh})
+	want := ""
+	for i := 0; i < 5; i++ {
+		d := string(rune('6' - i))
+		want += "v=1 hist i=" + string(rune('0'+i)) + " ver=0.5." + d + " home=9000" + d + signinHistText + "\n"
+	}
+	body, _ := write("apps", "", ss)
+	if k := strings.Index(body, "v=1 hist"); k < 0 || body[k:] != want {
+		t.Errorf("the summary reads\n%swant its hist lines\n%s", body, want)
+	}
+	for _, no := range []string{unit, "other-unit", "17000000", "16000000", "7777"} {
+		if strings.Contains(body, no) {
+			t.Errorf("the summary holds %q:\n%s", no, body)
+		}
+	}
+	for label, s := range map[string]signinSample{
+		"no fields":     {Unit: unit, At: 9, Ms: 5000},
+		"a newline":     {Unit: unit, At: 9, Ms: 5000, Ver: "0.5.6", Ph: signinHistPh + "\n"},
+		"a tenth value": {Unit: unit, At: 9, Ms: 5000, Ver: "0.5.6", Ph: signinHistPh + ",1"},
+		"a bad ver":     {Unit: unit, At: 9, Ms: 5000, Ver: "0.5.6\nx", Ph: signinHistPh},
+	} {
+		if body, st := write("apps", "", []signinSample{s}); strings.Contains(body, "hist") || st["signin_est_n"] != "1" {
+			t.Errorf("%s: %q, want the est line and no hist line", label, body)
+		}
+	}
+	for _, c := range [][2]string{{"apps", "unit-src"}, {"secure", ""}, {"media", ""}, {"accounts", ""}} {
+		if body, _ := write(c[0], c[1], ss); strings.Contains(body, "hist") {
+			t.Errorf("phase %q with source unit %q wrote %q", c[0], c[1], body)
+		}
+	}
+}
+
+// H5 (NWP-20270106-06): each hist line is one signin_hist_<i> key; a line of another shape is skipped and the rest
+// reads; a caller cannot set the key, and a gate report has none.
+func TestSigninEstHistStatus(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("NOWHERE_STATE", dir)
+	text := "ver=0.5.66 home=94200" + signinHistText
+	dash := "ver=0.5.65 home=94201 create=- switch=- in=- in_vault=- in_lanes=- in_tail=- reown=- grant=- fetched=-"
+	body := "v=1 phase=in ms=50000\n"
+	for _, i := range []string{"0", "1", "2", "3"} {
+		body += "v=1 hist i=" + i + " " + text + "\n"
+	}
+	p := signinSummaryPlant(t, dir, signinSummaryPrefix+"75", body+"v=1 hist i=4 "+dash+"\n")
+	got := signinSummaryStatus(p)
+	if len(got) != 6 || got["signin_in_ms"] != "50000" || got["signin_hist_4"] != dash {
+		t.Errorf("the file reads %v", got)
+	}
+	for _, i := range []string{"0", "1", "2", "3"} {
+		if got["signin_hist_"+i] != text {
+			t.Errorf("signin_hist_%s = %q, want %q", i, got["signin_hist_"+i], text)
+		}
+	}
+	for _, bad := range []string{
+		"v=1 hist i=0 " + strings.TrimSuffix(text, " fetched=123"),
+		"v=1 hist i=0 " + text + " more=1",
+		"v=1 hist i=5 " + text,
+		"v=1 hist i=0 " + strings.Replace(text, "home=94200", "home=-", 1),
+		"v=1 hist i=0 ver=0.5",
+		"v=1 hist ",
+		"v=1 hist",
+	} {
+		got := signinSummaryStatus(signinSummaryPlant(t, t.TempDir(), "s", "v=1 phase=in ms=50000\n"+bad+"\nv=1 phase=home ms=31000\n"))
+		if len(got) != 2 || got["signin_in_ms"] != "50000" || got["signin_home_ms"] != "31000" {
+			t.Errorf("%q: the file reads %v, want the other two keys alone", bad, got)
+		}
+	}
+	st := map[string]string{"signin_hist_0": "sent", "other": "x"}
+	mergeSigninSummary(st, "75", false)
+	if st["signin_hist_0"] != text || st["signin_hist_4"] != dash || st["other"] != "x" {
+		t.Errorf("a session report: %v", st)
+	}
+	st = map[string]string{"signin_hist_0": "sent"}
+	mergeSigninSummary(st, "76", false) // no file for this uid
+	if v, ok := st["signin_hist_0"]; ok {
+		t.Errorf("a caller-sent signin_hist_0 stays: %q", v)
+	}
+	for _, uid := range []string{"75", ""} {
+		st = map[string]string{"signin_hist_0": "sent", "signin_hist_4": "sent", "other": "x"}
+		mergeSigninSummary(st, uid, true)
+		if len(st) != 1 || st["other"] != "x" {
+			t.Errorf("a gate report (uid %q) holds %v, want only other=x", uid, st)
+		}
 	}
 }

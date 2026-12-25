@@ -10,7 +10,8 @@ import java.util.Locale;
  * adds GateShade (the gate shade's words, swipe, mayOpen, brightness conversion and time; NWP-20270101-05 makes the
  * conversion SystemUI's gamma curve); NWP-20261225-14 its Wi-Fi and Airplane mode tiles (wifiSub, wifiSettled,
  * airplaneSub, with GateWifiName and GateAirplane); NWP-20270101-18
- * GateFit (when the gate's two-item rows stack). Compiled by core/vendor-common/bin/test-gate-b3-java.sh with the
+ * GateFit (when the gate's two-item rows stack); NWP-20270106-07 GateClock.sizes (the clock block scaled to the
+ * screen's width). Compiled by core/vendor-common/bin/test-gate-b3-java.sh with the
  * Android stubs beside this file. Each failing case prints "--- FAIL <name>"; the suite's mutants name the case that
  * convicts them.
  */
@@ -375,6 +376,105 @@ public final class GateB3Cases {
         }
     }
 
+    /** GateClock.sizes, by reflection, so a GateClock without it fails here by name: digitSp, lineHeightSp,
+     *  minutesPullSp, clockTopSp, dateTopSp, dateSp; null when any is missing. */
+    private static double[] sizes(float widthDp, float heightDp, float dpPerSp) {
+        try {
+            Object s = GateClock.class.getDeclaredMethod("sizes", float.class, float.class, float.class)
+                    .invoke(null, widthDp, heightDp, dpPerSp);
+            String[] names = {"digitSp", "lineHeightSp", "minutesPullSp", "clockTopSp", "dateTopSp", "dateSp"};
+            double[] r = new double[names.length];
+            for (int i = 0; i < names.length; i++) r[i] = s.getClass().getDeclaredField(names[i]).getFloat(s);
+            return r;
+        } catch (ReflectiveOperationException | RuntimeException e) { return null; }
+    }
+
+    /** True when the two hold the same numbers within eps; false for null and for NaN. */
+    private static boolean near(double[] a, double[] b, double eps) {
+        if (a == null || b == null || a.length != b.length) return false;
+        for (int i = 0; i < a.length; i++) if (!(Math.abs(a[i] - b[i]) <= eps)) return false;
+        return true;
+    }
+
+    /** The date's view top under the top bar, in sp, that the six sizes lay out: P + two lines - the pull + m. */
+    private static double viewTop(double[] s) { return s[3] + 2 * 1.276 * s[0] - s[2] + s[4]; }
+
+    /** NWP-20270106-07 (docs/product-decisions.md 2026-12-22): the block scales with the screen's width, 120 sp at 411 dp,
+     *  up to a cap and within a share of the screen's height. The wanted numbers are worked out here from the decision
+     *  and the fonts' numbers (which C-CLOCK-FONT reads), not from GateClock's results. */
+    private static void clockScale() {
+        // lynx: exactly the reference constants, so every C-CLOCK case above describes lynx.
+        Float[] c = {metric("DIGIT_SP"), metric("LINE_HEIGHT_SP"), metric("MINUTES_PULL_SP"), metric("CLOCK_TOP_SP"),
+                metric("DATE_TOP_SP")};
+        double[] ref = {120, 108, 23.04, 11.429, 16.851, 15};
+        double[] lynx = sizes(411, 914, 1);
+        boolean same = near(lynx, ref, 0.001);
+        for (int i = 0; i < c.length; i++) same = same && lynx != null && c[i] != null && Math.abs(lynx[i] - c[i]) <= 0.001;
+        check("C-CLOCK-REF", same, "411 x 914 dp gives " + Arrays.toString(lynx) + ", want " + Arrays.toString(ref)
+                + " and the constants " + Arrays.toString(c));
+
+        for (int[] wh : new int[][] {{448, 997}, {360, 800}}) {
+            double k = wh[0] / 411.0;
+            double[] s = sizes(wh[0], wh[1], 1);
+            check("C-CLOCK-SCALE " + wh[0], s != null && Math.abs(s[0] - 120 * k) <= 0.001
+                    && Math.abs(s[1] - 0.9 * s[0]) <= 0.001 && Math.abs(s[2] - 0.192 * s[0]) <= 0.001
+                    && Math.abs(s[5] - 15 * k) <= 0.001,
+                    Arrays.toString(s) + ", want digits " + 120 * k + ", the line 0.9 and the pull 0.192 of them, date " + 15 * k);
+        }
+
+        for (int w : new int[] {600, 840, 1280}) {
+            double[] s = sizes(w, 2000, 1);
+            check("C-CLOCK-CAP " + w, s != null && Math.abs(s[0] - 175.18) <= 0.01,
+                    Arrays.toString(s) + ", want digits 175.18 sp from 600 dp of width up");
+        }
+
+        // Bounded: the block is 0.45 of the height, in dp. Not bounded: the digits keep the width's size.
+        double[] shortS = sizes(411, 480, 1), bigFont = sizes(411, 914, 2), room = sizes(411, 914, 1.3f);
+        check("C-CLOCK-SHORT height", shortS != null && Math.abs(viewTop(shortS) - 0.45 * 480) <= 0.01
+                && Math.abs(311.48 * shortS[0] / 120 - 0.45 * 480) <= 0.01,
+                "411 x 480 dp gives " + Arrays.toString(shortS) + ", want a block of " + 0.45 * 480 + " dp");
+        check("C-CLOCK-SHORT font", bigFont != null && Math.abs(viewTop(bigFont) * 2 - 0.45 * 914) <= 0.02
+                && Math.abs(311.48 * bigFont[0] / 120 * 2 - 0.45 * 914) <= 0.02,
+                "411 x 914 dp at 2 dp per sp gives " + Arrays.toString(bigFont) + ", want a block of " + 0.45 * 914 + " dp");
+        check("C-CLOCK-SHORT room", near(room, ref, 0.001),
+                "411 x 914 dp at 1.3 dp per sp gives " + Arrays.toString(room) + ", want the reference sizes");
+
+        // The spacing rules at each width. The wordmark (15.448 sp) does not scale; the date's ink offset does.
+        for (int[] wh : new int[][] {{360, 800}, {411, 914}, {448, 997}, {600, 2000}}) {
+            double k = wh[0] / 411.0;
+            double[] s = sizes(wh[0], wh[1], 1);
+            if (s == null) {
+                for (String n : new String[] {"C-CLOCK-EVEN ", "C-CLOCK-DOUBLE ", "C-CLOCK-DATETOP "}) {
+                    check(n + wh[0], false, "GateClock has no sizes(float, float, float) with the six sizes");
+                }
+                continue;
+            }
+            double gap1 = 15.448 + s[3] + 0.256 * s[0], gap2 = 0.292 * s[0] + s[4] + 5.706 * k;
+            check("C-CLOCK-EVEN " + wh[0], Math.abs(gap1 - gap2) <= 0.01, String.format(
+                    "wordmark baseline to hour ink %.3f sp, minutes ink to date ink %.3f sp, want equal", gap1, gap2));
+            double em = 0.548 - s[2] / s[0];
+            check("C-CLOCK-DOUBLE " + wh[0], Math.abs(em - 0.356) <= 0.0001,
+                    String.format("hour-to-minutes ink gap %.4f em, want 0.356", em));
+            check("C-CLOCK-DATETOP " + wh[0], Math.abs(viewTop(s) - 311.48 * k) <= 0.01,
+                    String.format("the date's view top %.3f sp under the top bar, want %.3f", viewTop(s), 311.48 * k));
+        }
+
+        // A very narrow screen: the top padding stops at 0 and the date keeps its place.
+        double[] tiny = sizes(150, 2000, 1);
+        check("C-CLOCK-FLOOR", tiny != null && tiny[3] == 0 && Math.abs(viewTop(tiny) - 311.48 * 150 / 411) <= 0.01,
+                "150 dp wide gives " + Arrays.toString(tiny) + ", want a top padding of 0 and the date at "
+                        + 311.48 * 150 / 411 + " sp");
+
+        // Anything but a positive finite number, in any place, gives the reference sizes. The other two are husky's.
+        StringBuilder wrong = new StringBuilder();
+        for (float bad : new float[] {0f, -1f, Float.NaN, Float.POSITIVE_INFINITY, Float.NEGATIVE_INFINITY}) {
+            if (!near(sizes(bad, 997, 1), ref, 0.001)) wrong.append(" width ").append(bad);
+            if (!near(sizes(448, bad, 1), ref, 0.001)) wrong.append(" height ").append(bad);
+            if (!near(sizes(448, 997, bad), ref, 0.001)) wrong.append(" dpPerSp ").append(bad);
+        }
+        check("C-CLOCK-JUNK", wrong.length() == 0, "not the reference sizes for:" + wrong);
+    }
+
     /** The few TrueType numbers the clock's model uses: head unitsPerEm, yMax and yMin; hhea ascender and descender;
      *  OS/2 sCapHeight (version 2 and up). */
     static final class Font {
@@ -461,6 +561,7 @@ public final class GateB3Cases {
                 "digit " + digit + " (want 120), line " + line + " (want 0.9 of it), pull " + pull
                         + " (want 0.192 of it), gap " + gap + " (want none: option B stacks the hour and the minutes)");
         clockSpacing(digit, pull);
+        clockScale();
 
         // The Trouble sheet: the words exact, Forgot first, Restore only with multi-device, no rules breach.
         check("C-TROUBLE-WORDS", "Trouble signing in?".equals(GateTroubleSheet.TITLE)

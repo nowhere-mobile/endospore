@@ -34,6 +34,10 @@ package main
 // NWP-20270102-17: then, for an Unlock only, signinHomeRecord writes $STATE/signin-home.last, the sample the next
 // bare-vault seal adds to the profile's sign-in history (signin_estimate.go). A Create is not a sign-in, and its home
 // time would skew the range. Its failure is logged and never changes the reply.
+//
+// NWP-20270106-06: that sample also holds the release it ran on (runningOtaVersion, a file read) and its phase times,
+// read back from this uid's signin-summary file after the append above and from the grant-timing file. A failed read
+// leaves the two fields out and never changes the reply.
 
 import (
 	"bufio"
@@ -100,7 +104,9 @@ func handleSigninHome(conn net.Conn, r *bufio.Reader, dest string) {
 	signinMemHome(filepath.Join(loginStateDir(), signinSummaryPrefix+uid)) // NWP-20261218-11: home memory and the daemon's VmHWM
 	// NWP-20270102-17: an Unlock's home time, for the next bare-vault seal's sign-in history.
 	if unlock {
-		if err := signinHomeRecord(uid, time.Now(), home); err != nil {
+		ph := signinHistPhasesOf(signinSummaryStatus(filepath.Join(loginStateDir(), signinSummaryPrefix+uid)),
+			grantTimingStatus(filepath.Join(loginStateDir(), grantTimingFile))) // NWP-20270106-06
+		if err := signinHomeRecord(uid, time.Now(), home, runningOtaVersion(), ph); err != nil {
 			fmt.Fprintf(os.Stderr, "[logind] signin-home user %s: no estimate sample (%v)\n", uid, err)
 		}
 	}

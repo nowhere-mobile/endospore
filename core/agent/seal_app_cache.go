@@ -9,7 +9,10 @@ import (
 // DECIDED: saves stop carrying app caches (`cache/`, `code_cache/`); the "other" folders keep being saved until they
 // are split". Every scope is covered (CE, DE, Android/data and Android/obb, the On-demand hold). Each seal walker keeps
 // the folder itself as an empty directory entry, so a restore brings it back empty with its mode, and leaves out
-// everything below it. An old head that holds cache files still restores them; its next save drops them.
+// everything below it. An old head that holds cache files still restores them; its next save drops them. That holds
+// for an installed app only (NWP-20261223-24): a parked app's shared-storage cache files are carried from head to head
+// by the #media essential carry, which has no app-cache arm, and land in its hold at every sign-in (docs/backlog.md,
+// the row "A save carries every app's `cache/` and `code_cache/` folders ...").
 
 // appCacheKeepPkgs is the decision's exception list: packages whose cache/ and code_cache/ are still saved. It ships
 // EMPTY. A package goes in only for an app found to keep something real in its cache folders, with that evidence.

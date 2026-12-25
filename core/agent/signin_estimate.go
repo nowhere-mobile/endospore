@@ -13,8 +13,9 @@ package main
 //
 //  1. ROAM-IN removes $STATE/signin-home.last before its restore starts (main.go handleRoamIn), so one profile's
 //     sample never reaches another profile's seal.
-//  2. SIGNIN-HOME, after its summary append, writes "<uid> <unix seconds> <home ms>\n" there for an Unlock only
-//     (signinHomeRecord): a Create is not a sign-in, and its home time would skew the range.
+//  2. SIGNIN-HOME, after its summary append, writes "<uid> <unix seconds> <home ms>[ <ver> <ph>]\n" there for an
+//     Unlock only (signinHomeRecord): a Create is not a sign-in, and its home time would skew the range.
+//     NWP-20270106-06: ver is the release the sign-in ran on, ph its nine phase values (signinHistPhases).
 //  3. Each bare-vault seal (signinsForSeal) adds that sample, under this phone's unit id, only when the session
 //     marker names THIS push's profile and the file's uid. A repeated seal adds nothing (Unit and At dedupe).
 //  4. Each vault restore (signinSummaryAppend) records `v=1 est lo=<ms> hi=<ms> n=<k>` from signinRange, beside
@@ -23,10 +24,19 @@ package main
 //     the range to $STATE/signin-est (signinEstStage). ROAM-IN's progress callback relays it to the gate once, as
 //     "SIGNINEST <lo> <hi>" before a PROGRESS line (signinEstRelay), and the gate's restore line shows the time left.
 //     ROAM-IN removes the file at its start and at its return (signinEstForget).
+//  6. NWP-20270106-06 (backlog: A small profile's sign-in on husky has grown from about 95 s to 124 s over five
+//     releases, ...; docs/product-decisions.md 2026-12-23): beside the est line, the vault restore writes one
+//     `v=1 hist` line per sample of this phone that holds both fields (signinHistLines), so one session report
+//     carries the profile's last five sign-ins here, each with its release and phase times. No line holds the unix
+//     second or the unit id.
+//
+// An older release ignores the two fields, so its next bare seal republishes every sample without them; Unit, At and
+// Ms stay, and the estimate is unchanged.
 //
 // Counts and durations only: no profile name, no path. The state tmpfs file is wiped at power-off.
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -41,11 +51,120 @@ import (
 )
 
 // signinSample is one sign-in's tap-to-home time on one phone: Unit is deviceUnitID(), At the unix second the gate
-// reported it, Ms the home time.
+// reported it, Ms the home time. Ver and Ph (NWP-20270106-06) are the release the sign-in ran on and its phase times,
+// both or neither: signinHistChecked judges the pair. Strings, so the struct stays comparable.
 type signinSample struct {
 	Unit string `json:"u"`
 	At   int64  `json:"t"`
 	Ms   int64  `json:"ms"`
+	Ver  string `json:"v,omitempty"`
+	Ph   string `json:"p,omitempty"`
+}
+
+// signinHistPhases is the closed, ordered list of the values Ph holds: seven signin_<word>_ms keys, the grant op's
+// total and the chunks the vault and #de restores fetched from the store (the tell of a cold cache).
+var signinHistPhases = [...]string{"create", "switch", "in", "in_vault", "in_lanes", "in_tail", "reown", "grant", "fetched"}
+
+// signinHistNumRe, signinHistVerRe and signinHistPhRe are the shapes of one phase value, of Ver and of Ph.
+var (
+	signinHistNumRe = regexp.MustCompile(`^[0-9]{1,12}$`)
+	signinHistVerRe = regexp.MustCompile(`^[0-9]{1,4}(\.[0-9]{1,4}){2}$`)
+	signinHistPhRe  = regexp.MustCompile(fmt.Sprintf(`^(?:-|[0-9]{1,12})(?:,(?:-|[0-9]{1,12})){%d}$`, len(signinHistPhases)-1))
+)
+
+// signinHistChecked is the ONE judge of a sample's Ver and Ph, for the state file's sample and for every sample read
+// from a manifest: unless both have their shape, both are cleared. The sample itself is never dropped for them.
+func signinHistChecked(s signinSample) signinSample {
+	if !signinHistVerRe.MatchString(s.Ver) || !signinHistPhRe.MatchString(s.Ph) {
+		s.Ver, s.Ph = "", ""
+	}
+	return s
+}
+
+// UnmarshalJSON reads one sample of a manifest's list and judges its Ver and Ph with signinHistChecked, so every reader
+// and every push, a scoped one included, holds a valid pair or none. A v or p that is not a string counts as a bad
+// shape: it never makes the manifest unreadable. A bad Unit, At or Ms is an error, as it was before the two fields.
+func (s *signinSample) UnmarshalJSON(b []byte) error {
+	var d struct {
+		Unit string          `json:"u"`
+		At   int64           `json:"t"`
+		Ms   int64           `json:"ms"`
+		Ver  json.RawMessage `json:"v"`
+		Ph   json.RawMessage `json:"p"`
+	}
+	if err := json.Unmarshal(b, &d); err != nil {
+		return err
+	}
+	text := func(raw json.RawMessage) string {
+		var t string
+		if json.Unmarshal(raw, &t) != nil {
+			return ""
+		}
+		return t
+	}
+	*s = signinHistChecked(signinSample{Unit: d.Unit, At: d.At, Ms: d.Ms, Ver: text(d.Ver), Ph: text(d.Ph)})
+	return nil
+}
+
+// signinHistPhasesOf builds Ph from the sign-in's own status keys: sum is signinSummaryStatus of its summary file, grant
+// is grantTimingStatus. A value that is absent or over 12 digits is `-`; fetched is `-` when an addend is. An
+// unreadable summary or grant-timing file gives "", so the sample is recorded without the two fields.
+func signinHistPhasesOf(sum, grant map[string]string) string {
+	if _, bad := sum["signin_summary"]; bad {
+		return ""
+	}
+	if _, bad := grant["grant_timing"]; bad { // unreadable; a missing file has no keys, and gives `-`
+		return ""
+	}
+	num := func(v string) string {
+		if !signinHistNumRe.MatchString(v) {
+			return "-"
+		}
+		return v
+	}
+	vals := make([]string, 0, len(signinHistPhases))
+	for _, w := range signinHistPhases {
+		switch w {
+		case "grant":
+			vals = append(vals, num(grant["grant_total_ms"]))
+		case "fetched":
+			v, d := num(sum["signin_vault_fetched"]), num(sum["signin_de_fetched"])
+			if v == "-" || d == "-" {
+				vals = append(vals, "-")
+				continue
+			}
+			vn, _ := strconv.ParseInt(v, 10, 64) // at most 12 digits, so it cannot fail
+			dn, _ := strconv.ParseInt(d, 10, 64)
+			vals = append(vals, num(strconv.FormatInt(vn+dn, 10)))
+		default:
+			vals = append(vals, num(sum["signin_"+w+"_ms"]))
+		}
+	}
+	return strings.Join(vals, ",")
+}
+
+// signinHistLines is the summary's `v=1 hist` lines for unit: one per valid sample of that unit that holds both fields,
+// newest first, at most signinSamplesPerUnit. Durations, a chunk count and a release only.
+func signinHistLines(samples []signinSample, unit string) string {
+	var mine []signinSample
+	for _, s := range samples {
+		if s = signinHistChecked(s); s.Unit == unit && signinSampleValid(s) && s.Ver != "" {
+			mine = append(mine, s)
+		}
+	}
+	sort.SliceStable(mine, func(i, j int) bool { return mine[i].At > mine[j].At }) // newest first
+	if len(mine) > signinSamplesPerUnit {
+		mine = mine[:signinSamplesPerUnit]
+	}
+	var b strings.Builder
+	for i, s := range mine {
+		fmt.Fprintf(&b, "v=1 hist i=%d ver=%s home=%d", i, s.Ver, s.Ms)
+		for j, v := range strings.Split(s.Ph, ",") {
+			fmt.Fprintf(&b, " %s=%s", signinHistPhases[j], v)
+		}
+		b.WriteByte('\n')
+	}
+	return b.String()
 }
 
 const (
@@ -80,7 +199,7 @@ func signinsToPublish(old []signinSample, s *signinSample) []signinSample {
 			}
 		}
 		if !dup {
-			all = append(all, *s)
+			all = append(all, signinHistChecked(*s))
 		}
 	}
 	sort.SliceStable(all, func(i, j int) bool { return all[i].At > all[j].At }) // newest first
@@ -135,17 +254,26 @@ func signinRange(samples []signinSample, unit string) (lo, hi int64, n int) {
 	return lo, hi, len(ms)
 }
 
-// signinHomeLastRe is the state file's one accepted shape: "<uid> <unix seconds> <home ms>".
-var signinHomeLastRe = regexp.MustCompile(`^([0-9]{1,9}) ([0-9]{1,12}) ([0-9]{1,12})\n$`)
+// signinHomeLastRe is the state file's two accepted shapes: "<uid> <unix seconds> <home ms>", and the same with
+// " <ver> <ph>", two tokens signinHistChecked then judges.
+var signinHomeLastRe = regexp.MustCompile(`^([0-9]{1,9}) ([0-9]{1,12}) ([0-9]{1,12})(?: (\S+) (\S+))?\n$`)
 
-// signinHomeRecord writes the last Unlock's home time for the next bare-vault seal: tmp + rename, 0600.
-func signinHomeRecord(uid string, at time.Time, homeMs int64) error {
+// signinHomeLastMaxBytes bounds the state file; its long shape is 168 bytes at its widest.
+const signinHomeLastMaxBytes = 256
+
+// signinHomeRecord writes the last Unlock's home time for the next bare-vault seal: tmp + rename, 0600. ver and ph are
+// written only when signinHistChecked accepts the pair.
+func signinHomeRecord(uid string, at time.Time, homeMs int64, ver, ph string) error {
 	dir := loginStateDir()
 	tmp, err := os.CreateTemp(dir, "."+signinHomeLastFile+".tmp-*")
 	if err != nil {
 		return err
 	}
-	body := fmt.Sprintf("%s %d %d\n", uid, at.Unix(), homeMs)
+	body := fmt.Sprintf("%s %d %d", uid, at.Unix(), homeMs)
+	if s := signinHistChecked(signinSample{Ver: ver, Ph: ph}); s.Ver != "" {
+		body += " " + s.Ver + " " + s.Ph
+	}
+	body += "\n"
 	_, werr := tmp.WriteString(body)
 	if cerr := tmp.Close(); werr == nil {
 		werr = cerr
@@ -174,7 +302,7 @@ func signinHomeForget(dest string) {
 func signinSealSample(profile string) *signinSample {
 	dir := loginStateDir()
 	b, err := os.ReadFile(filepath.Join(dir, signinHomeLastFile))
-	if err != nil || len(b) > 64 {
+	if err != nil || len(b) > signinHomeLastMaxBytes {
 		return nil
 	}
 	m := signinHomeLastRe.FindStringSubmatch(string(b))
@@ -187,11 +315,13 @@ func signinSealSample(profile string) *signinSample {
 	}
 	at, _ := strconv.ParseInt(m[2], 10, 64) // at most 12 digits, so it cannot fail
 	ms, _ := strconv.ParseInt(m[3], 10, 64)
-	return &signinSample{Unit: deviceUnitID(), At: at, Ms: ms}
+	s := signinHistChecked(signinSample{Unit: deviceUnitID(), At: at, Ms: ms, Ver: m[4], Ph: m[5]})
+	return &s
 }
 
 // signinsForSeal is the SignIns a seal of profile publishes. A scoped push, and a bare seal with no sample to add,
-// carry old unchanged; otherwise signinsToPublish. added says whether this seal's sample is new in the result.
+// carry old unchanged (UnmarshalJSON judged its Ver and Ph when the head was read); otherwise signinsToPublish. added
+// says whether this seal's sample is new in the result.
 func signinsForSeal(profile string, old []signinSample) (out []signinSample, added bool) {
 	if strings.IndexByte(profile, '#') >= 0 {
 		return old, false

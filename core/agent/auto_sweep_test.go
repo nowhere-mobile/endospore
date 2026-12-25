@@ -654,3 +654,167 @@ func TestAutoSweepStepAnswersWhileSessionMuIsHeld(t *testing.T) {
 		t.Fatal("AUTO-SWEEP-STEP waited on the session lock a materialise holds")
 	}
 }
+
+// NWP-20270105-01 (the backlog row "P1: An Auto sweep stalls after its first fetch and no app installs for the rest
+// of the session ..."; docs/product-decisions.md 2026-12-21, "Restart chooser (B)"): AUTO-SWEEP-RESTART grants a
+// session's chooser at most sweepRestartMax restarts of its own process, and GET-SWEEP-RESTARTS reads the count.
+
+// sweepRestartState starts a test at a fresh session: resetOdWindow bumps odWindowEpoch, so any restart count an
+// earlier test left reads as 0. It saves what resetOdWindow clears beyond sweepState and puts it back at cleanup. The
+// epoch is not put back: it only moves forward, so a count from this test can never read as live again.
+func sweepRestartState(t *testing.T) {
+	t.Helper()
+	sweepState(t)
+	pendingReapMu.Lock()
+	hs, hc, hu := sweepHoldState, sweepHoldCard, sweepHoldUID
+	sm, su, sa := saveModeValue, saveNetUnmetered, saveNetAt
+	pendingReapMu.Unlock()
+	resetOdWindow()
+	t.Cleanup(func() {
+		pendingReapMu.Lock()
+		sweepHoldState, sweepHoldCard, sweepHoldUID = hs, hc, hu
+		saveModeValue, saveNetUnmetered, saveNetAt = sm, su, sa
+		pendingReapMu.Unlock()
+	})
+}
+
+// sweepRestart sends one AUTO-SWEEP-RESTART and returns the reply and what the daemon logged.
+func sweepRestart(t *testing.T, d string) (reply, logged string) {
+	t.Helper()
+	logged = captureStderr(t, func() { reply = evictConn(t, d, "AUTO-SWEEP-RESTART\n") })
+	return reply, logged
+}
+
+// sweepRestartsRead sends one GET-SWEEP-RESTARTS and returns the reply and what the daemon logged.
+func sweepRestartsRead(t *testing.T, d string) (reply, logged string) {
+	t.Helper()
+	logged = captureStderr(t, func() { reply = evictConn(t, d, "GET-SWEEP-RESTARTS\n") })
+	return reply, logged
+}
+
+// sweepRestartLines is every line of s that names the restart verb's log text.
+func sweepRestartLines(s string) []string {
+	var out []string
+	for _, l := range strings.Split(s, "\n") {
+		if strings.Contains(l, "auto sweep restart") {
+			out = append(out, l)
+		}
+	}
+	return out
+}
+
+func TestAutoSweepRestartGrantsTwiceThenRefuses(t *testing.T) {
+	sweepRestartState(t)
+	d := t.TempDir()
+	want := []struct{ reply, line string }{
+		{"OK 1", "[logind] auto sweep restart 1/2"},
+		{"OK 2", "[logind] auto sweep restart 2/2"},
+		{"LIMIT 2", "[logind] auto sweep restart refused 2/2"},
+	}
+	for x, w := range want {
+		reply, logged := sweepRestart(t, d)
+		if reply != w.reply {
+			t.Errorf("send %d: reply %q, want %q", x+1, reply, w.reply)
+		}
+		if got := sweepRestartLines(logged); len(got) != 1 || got[0] != w.line {
+			t.Errorf("send %d: logged %q, want exactly %q", x+1, got, w.line)
+		}
+	}
+	// A refusal does not move the count.
+	if reply, _ := sweepRestartsRead(t, d); reply != "RESTARTS 2" {
+		t.Errorf("after the refusal: GET-SWEEP-RESTARTS %q, want RESTARTS 2", reply)
+	}
+	if reply, _ := sweepRestart(t, d); reply != "LIMIT 2" {
+		t.Errorf("a fourth send: reply %q, want LIMIT 2", reply)
+	}
+}
+
+func TestAutoSweepRestartCountsPerSession(t *testing.T) {
+	sweepRestartState(t)
+	d := t.TempDir()
+	if reply, _ := sweepRestart(t, d); reply != "OK 1" {
+		t.Fatalf("first send: reply %q, want OK 1", reply)
+	}
+	resetOdWindow() // the session boundary
+	if reply, _ := sweepRestartsRead(t, d); reply != "RESTARTS 0" {
+		t.Errorf("after resetOdWindow: GET-SWEEP-RESTARTS %q, want RESTARTS 0", reply)
+	}
+	if reply, _ := sweepRestart(t, d); reply != "OK 1" {
+		t.Errorf("first send of the new session: reply %q, want OK 1", reply)
+	}
+}
+
+func TestGetSweepRestartsIsARead(t *testing.T) {
+	sweepRestartState(t)
+	d := t.TempDir()
+	for x := 0; x < 2; x++ {
+		reply, logged := sweepRestartsRead(t, d)
+		if reply != "RESTARTS 0" {
+			t.Errorf("read %d before a grant: %q, want RESTARTS 0", x+1, reply)
+		}
+		if logged != "" {
+			t.Errorf("read %d before a grant logged %q", x+1, logged)
+		}
+	}
+	reply, logged := sweepRestart(t, d)
+	if reply != "OK 1" {
+		t.Fatalf("the grant: reply %q, want OK 1", reply)
+	}
+	if got := sweepRestartLines(logged); len(got) != 1 || got[0] != "[logind] auto sweep restart 1/2" {
+		t.Errorf("the grant logged %q", got)
+	}
+	for x := 0; x < 2; x++ {
+		reply, logged := sweepRestartsRead(t, d)
+		if reply != "RESTARTS 1" {
+			t.Errorf("read %d after a grant: %q, want RESTARTS 1", x+1, reply)
+		}
+		if logged != "" {
+			t.Errorf("read %d after a grant logged %q", x+1, logged)
+		}
+	}
+}
+
+// The chooser asks from a health check while the stuck pass may hold sessionMu through a materialise.
+func TestAutoSweepRestartAnswersWhileSessionMuIsHeld(t *testing.T) {
+	sweepRestartState(t)
+	for _, v := range []string{"AUTO-SWEEP-RESTART", "GET-SWEEP-RESTARTS"} {
+		if !concurrentSafeCmd(v) {
+			t.Errorf("%s is serialised on sessionMu", v)
+		}
+	}
+	d := t.TempDir()
+	cases := []struct{ req, want string }{
+		{"AUTO-SWEEP-RESTART\n", "OK 1"},
+		{"GET-SWEEP-RESTARTS\n", "RESTARTS 1"},
+	}
+	sessionMu.Lock() // a materialise in progress
+	var dones []chan string
+	for _, c := range cases {
+		done := make(chan string, 1)
+		dones = append(dones, done)
+		req := c.req
+		func() { // one at a time, so the read follows the grant
+			go func() { done <- evictConn(t, d, req) }()
+			select {
+			case got := <-done:
+				done <- got
+			case <-time.After(3 * time.Second):
+			}
+		}()
+	}
+	var failed []string
+	for x, c := range cases {
+		select {
+		case got := <-dones[x]:
+			if got != c.want {
+				failed = append(failed, strings.TrimSpace(c.req)+" replied "+got+", want "+c.want)
+			}
+		default:
+			failed = append(failed, strings.TrimSpace(c.req)+" waited on the session lock a materialise holds")
+		}
+	}
+	sessionMu.Unlock() // before any report, so a handler still queued behind it can finish
+	for _, f := range failed {
+		t.Error(f)
+	}
+}

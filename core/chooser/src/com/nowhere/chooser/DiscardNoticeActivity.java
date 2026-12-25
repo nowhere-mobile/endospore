@@ -4,6 +4,7 @@ import android.app.Activity;
 import android.content.Context;
 import android.content.Intent;
 import android.graphics.Color;
+import android.graphics.Typeface;
 import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.GradientDrawable;
 import android.os.Bundle;
@@ -14,12 +15,15 @@ import android.widget.ScrollView;
 import android.widget.TextView;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 
 /**
  * NWP-20261220-04 (slice 2's chooser half 1, docs/multi-device-convergence.md §9.5; 2026-11-17 answer 2): the card a
  * sign-in shows when an app's changes on one device were discarded because the app was also changed on another. The
- * words are {@link DiscardNoticeCopy}'s; one sentence per discard and one OK button.
+ * words are {@link DiscardNoticeCopy}'s: a title, one short block per event (NWP-20270106-05, decision 2026-12-22), a
+ * closing line and one OK button. A tap on a block's list line shows its whole list; a rotation keeps it open.
  *
  * {@link #check} runs on its own daemon thread from {@link UnarchiveService}'s switch-landing start (every sign-in and
  * cold-lock resume), beside SkipNoticeActivity.check. It asks GET-DISCARD-NOTICE and starts this card on entries. The
@@ -39,11 +43,14 @@ public class DiscardNoticeActivity extends Activity {
     static final String EXTRA_LOST = "nowhere.discardnotice.lost";
     static final String EXTRA_MINUTES = "nowhere.discardnotice.minutes";
     private static final String STATE_SHOWN_SENT = "nowhere.discardnotice.shownSent";
+    /** boolean[]: which events' lists are expanded, in the card's order (the same intent gives the same order). */
+    private static final String STATE_EXPANDED = "nowhere.discardnotice.expanded";
     static final int READ_CAP_MS = 70000;
 
     private GatePalette look = GatePalette.DARK;
     private long newest;
     private boolean shownSent;
+    private boolean[] expanded = new boolean[0];
 
     /** Read the entries and, when there are any, start the card. Blocks up to 70 s: never on the main thread. */
     static void check(Context app) {
@@ -91,15 +98,6 @@ public class DiscardNoticeActivity extends Activity {
         return es;
     }
 
-    /** A minute as the words show it. The chooser runs in the session's own Android user, so the default zone is the
-     *  session's. */
-    static String when(long minute) {
-        java.text.DateFormat df = java.text.DateFormat.getDateTimeInstance(
-                java.text.DateFormat.MEDIUM, java.text.DateFormat.SHORT);
-        df.setTimeZone(java.util.TimeZone.getDefault());
-        return df.format(new java.util.Date(DiscardNoticeCopy.minuteMs(minute)));
-    }
-
     @Override protected void onCreate(Bundle b) {
         // The gate's one device-wide look, read as SkipNoticeActivity reads it. A failed read is dark.
         try {
@@ -125,27 +123,37 @@ public class DiscardNoticeActivity extends Activity {
         bg.setCornerRadius(dp(20));
         card.setBackground(bg);
 
-        // One sentence per discard, in a scroll view so many entries never push OK off the screen.
+        // The app labels, once per package. A record unit (#contact:<n>, #event:<n>) or #sys has none.
+        android.content.pm.PackageManager pm = getPackageManager();
+        Map<String, String> labels = new HashMap<>();
+        for (String u : DiscardNoticeCopy.units(es)) {
+            if (DiscardNoticeCopy.packageUnit(u)) labels.put(u, appLabel(pm, u));
+        }
+        List<DiscardNoticeCopy.Event> events = DiscardNoticeCopy.events(es);
+        boolean[] was = b == null ? null : b.getBooleanArray(STATE_EXPANDED);
+        expanded = was != null && was.length == events.size() ? was.clone() : new boolean[events.size()];
+
+        card.addView(words(DiscardNoticeCopy.CARD_TITLE, 20, true), below(0));
+
+        // One block per event, in a scroll view so many events never push the closing line or OK off the screen.
         LinearLayout list = new LinearLayout(this);
         list.setOrientation(LinearLayout.VERTICAL);
-        android.content.pm.PackageManager pm = getPackageManager();
-        for (int i = 0; i < es.size(); i++) {
-            DiscardNoticeCopy.Entry e = es.get(i);
-            TextView words = new TextView(this);
-            // A record unit (#contact:<n>, #event:<n>) or #sys is no package: its words never take an app label.
-            String label = DiscardNoticeCopy.packageUnit(e.unit) ? appLabel(pm, e.unit) : null;
-            words.setText(DiscardNoticeCopy.cardLine(e.unit, label, e.won, e.lost, when(e.minute)));
-            words.setTextSize(17);
-            words.setTextColor(look.ink);
-            LinearLayout.LayoutParams wl = new LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-            if (i > 0) wl.topMargin = dp(12);
-            list.addView(words, wl);
+        // The chooser runs in the session's own Android user, so the default zone is the session's.
+        java.util.TimeZone zone = java.util.TimeZone.getDefault();
+        long now = System.currentTimeMillis();
+        for (int i = 0; i < events.size(); i++) {
+            DiscardNoticeCopy.Event ev = events.get(i);
+            list.addView(words(DiscardNoticeCopy.lead(ev, i == 0, zone, now), 17, false), below(i == 0 ? 0 : 24));
+            list.addView(words(DiscardNoticeCopy.heading(ev), 17, true), below(12));
+            list.addView(listLine(ev, i, labels), below(0));
         }
         ScrollView scroll = new ScrollView(this);
         scroll.addView(list);
-        card.addView(scroll, new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        LinearLayout.LayoutParams sl = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+        sl.topMargin = dp(12);
+        card.addView(scroll, sl);
+        card.addView(words(DiscardNoticeCopy.CARD_CLOSING, 17, false), below(12));
 
         Button ok = new Button(this);
         ok.setText(DiscardNoticeCopy.OK_BUTTON);
@@ -166,7 +174,41 @@ public class DiscardNoticeActivity extends Activity {
                 WindowManager.LayoutParams.WRAP_CONTENT);
     }
 
-    /** The installed app's label in this user, or null (the words then say "An app"). */
+    /** Event i's list: its short line, or its whole list once tapped open. */
+    private TextView listLine(DiscardNoticeCopy.Event ev, int i, Map<String, String> labels) {
+        TextView v = words(DiscardNoticeCopy.shortLine(ev, labels), 17, false);
+        if (!DiscardNoticeCopy.expandable(ev, labels)) return v;
+        String all = DiscardNoticeCopy.expandedList(ev, labels);
+        if (expanded[i]) { v.setText(all); return v; }
+        v.setClickable(true);
+        v.setFocusable(true);
+        v.setOnClickListener(x -> {
+            expanded[i] = true;
+            v.setText(all);
+            v.setOnClickListener(null);
+            v.setClickable(false); // nothing more to open
+        });
+        return v;
+    }
+
+    private TextView words(String text, int sp, boolean bold) {
+        TextView v = new TextView(this);
+        v.setText(text);
+        v.setTextSize(sp);
+        v.setTextColor(look.ink);
+        if (bold) v.setTypeface(Typeface.DEFAULT_BOLD);
+        return v;
+    }
+
+    /** Full width, topDp under the view above. */
+    private LinearLayout.LayoutParams below(int topDp) {
+        LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        p.topMargin = dp(topDp);
+        return p;
+    }
+
+    /** The installed app's label in this user, or null (the card then only counts the app). */
     private static String appLabel(android.content.pm.PackageManager pm, String unit) {
         try {
             CharSequence l = pm.getApplicationLabel(pm.getApplicationInfo(unit, 0));
@@ -191,6 +233,7 @@ public class DiscardNoticeActivity extends Activity {
     @Override protected void onSaveInstanceState(Bundle out) {
         super.onSaveInstanceState(out);
         out.putBoolean(STATE_SHOWN_SENT, shownSent);
+        out.putBooleanArray(STATE_EXPANDED, expanded);
     }
 
     /** Record the entries up to minute t shown. No retry: an unrecorded notice shows again at the next sign-in. */

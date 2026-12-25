@@ -148,6 +148,26 @@ func sweepMediaAtLock(dest, name, pass, uid string) {
 	}
 }
 
+// dropRecSnapAtLock removes the session's record base snapshot, $STATE/recsnap.<uid> (roamd's rec_snap, NWP-20270104-04),
+// before the stop, with no worker (NWP-20270105-03). The snapshot holds plaintext copies of the session's call log,
+// messages, contacts and calendar; coldsweep removes it too, but a coldsweep that answers busy behind an abandoned op
+// does not, and the copies must not outlive the CE eviction (RF-001 of NOWHERE-2462). dest is roamd's $STATE. A
+// non-numeric uid or an empty dest touches nothing; a link there is removed, never its target. One line, the uid only.
+func dropRecSnapAtLock(dest, uid string) {
+	if dest == "" || !allDigits(uid) {
+		return
+	}
+	p := filepath.Join(dest, "recsnap."+uid)
+	if _, err := os.Lstat(p); err != nil {
+		return
+	}
+	if err := os.RemoveAll(p); err != nil {
+		fmt.Fprintf(os.Stderr, "[logind] cold-lock record base snapshot of user %s: remove failed: %v (NWP-20270105-03)\n", uid, err)
+		return
+	}
+	fmt.Fprintf(os.Stderr, "[logind] cold-lock record base snapshot of user %s: removed (NWP-20270105-03)\n", uid)
+}
+
 // relayAlarmAtLock asks the session for its next alarm and waits, bounded, for the answer to reach the daemon.
 //
 // ⚠ WHY AT THE LOCK, AND NOT ONLY AFTER EACH SEAL. #151's periodic relay rides the post-seal claims kick, and that

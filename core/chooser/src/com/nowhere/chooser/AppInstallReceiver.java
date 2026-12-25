@@ -97,7 +97,8 @@ public class AppInstallReceiver extends BroadcastReceiver {
                 // NWP-20261119-10: an UPDATE (Play, or a materialise over an archived placeholder) moves the app to a
                 // new /data/app dir, so its code line is re-captured. Android sends ADDED(EXTRA_REPLACING) and then
                 // REPLACED for one update; the ADDED branch below already ran decide, heal and the SMS role for it,
-                // so this branch does the re-capture, the settings reconcile and the update count (noteReplaced) only.
+                // so this branch does the re-capture, the settings reconcile and noteReplaced (the update count, then the
+                // wake) only.
                 if (Intent.ACTION_PACKAGE_REPLACED.equals(intent.getAction())) {
                     android.net.Uri u = intent.getData();
                     String up = u == null ? null : u.getSchemeSpecificPart();
@@ -287,9 +288,9 @@ public class AppInstallReceiver extends BroadcastReceiver {
     }
 
     /** NWP-20270104-09 (backlog row "An app that is updated or killed in the middle of a session is not woken again:
-     *  ..."): evidence only. The sign-in wake sends the boot broadcasts once; an app updated later in the session is
-     *  not started again. This counts each session package that is replaced (ReplacedPkgs) and logs one line, so an
-     *  issue report shows whether an update can be the cause. It sends no broadcast and starts nothing.
+     *  ..."): the sign-in wake sends the boot broadcasts once, so an app updated later in the session is not started
+     *  again by it. This counts each session package that is replaced (ReplacedPkgs) and logs one line, so an issue
+     *  report shows whether an update can be the cause. Then wakeReplaced asks the daemon for the wake, when one is due.
      *
      *  User 0: nothing (the gate holds no session apps). A materialise over an archived placeholder also arrives as
      *  REPLACED, so the installing package tells our own install from an update by another installer. A read that
@@ -318,6 +319,29 @@ public class AppInstallReceiver extends BroadcastReceiver {
             ReplacedPkgs.note(ours, boot, unread, now);
             android.util.Log.i("NowhereChooser", "replaced: " + (unread ? "unread" : ours ? "ours" : "store")
                     + " boot_receiver=" + (boot ? 1 : 0) + " (" + ReplacedPkgs.reportValue(now) + ") (NWP-20270104-09)");
+            wakeReplaced(up, ours, boot, unread);
+        } catch (Throwable ignore) {}
+    }
+
+    /** NWP-20270106-03 (the same backlog row; decision docs/product-decisions.md 2026-10-24): asks the login daemon to
+     *  send the boot broadcasts again to an app another installer updated in the session. The update killed its process,
+     *  and the sign-in wake does not run again. The daemon answers at once and runs the wake on its own
+     *  (core/agent/boot_wake.go, BOOTWAKE-UPDATED); its login.log line is the evidence of a wake.
+     *
+     *  Not sent, and not logged here (noteReplaced's own line says why):
+     *  - our own install: a materialise's RESTORE-ODDATA already wakes its package;
+     *  - an installer or receiver query that threw: the facts are not known;
+     *  - no boot receiver: there is nothing to wake;
+     *  - user 0: noteReplaced returned before the call, because the gate holds no session apps.
+     *
+     *  One request for each replaced-package event, with no retry on any reply. It runs on the serial WORKER, like the
+     *  whole REPLACED branch. Behind a wedged daemon the worker waits at worst DaemonSocket.CONNECT_CAP_MS (8 s) plus
+     *  ReplacedPkgs.WAKE_READ_MS (5 s). The log line holds the reply's class only, never the package. */
+    static void wakeReplaced(String up, boolean ours, boolean boot, boolean unread) {
+        try {
+            if (!ReplacedPkgs.wakeWanted(ours, boot, unread)) return;
+            String reply = DaemonSocket.roundTrip("BOOTWAKE-UPDATED\n" + up + "\n", ReplacedPkgs.WAKE_READ_MS);
+            android.util.Log.i("NowhereChooser", "replaced wake: " + ReplacedPkgs.wakeClass(reply) + " (NWP-20270106-03)");
         } catch (Throwable ignore) {}
     }
 

@@ -16,6 +16,12 @@ package main
 // with no rels in the head reads `<pkg> 0 0` at once, so roamd never waits on an unknown name. The file is published by
 // rename when its bytes change and removed when the lander ends (bgLander.finish, Stop).
 //
+// NWP-20261223-24: a rel whose folder the hold lacks now lands there (the lander makes the folder), so its count falls.
+// A rel that cannot be put in the hold at all (no hold package dir on its volume, a link on its path, a damaged span, a
+// write that keeps failing) still counts, with no end to roamd's wait but Open now anyway or a sign-out:
+// docs/backlog.md, the row "An On-demand app's hand-back waits with no end when a file of the app cannot be put in its
+// hold ...".
+//
 // Neither file is logged: a package name says which apps a profile holds. The lander logs one line of counts.
 
 import (

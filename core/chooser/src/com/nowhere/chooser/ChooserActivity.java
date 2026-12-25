@@ -3507,46 +3507,54 @@ public class ChooserActivity extends Activity {
     /** NWP-20261211-10: the B3 side clock (docs/product-decisions.md 2026-11-20), 28dp in from each side, laid out as
      *  option B by NWP-20261202-46 (docs/product-decisions.md 2026-12-01): the hour (GateClock.DIGIT_SP Space Grotesk
      *  Light, title, zero-padded) stacked over the minutes (the same, accent), no row or column between them, then the
-     *  date on one line under them (15sp, secondary). NWP-20261224-08 (120 sp, docs/product-decisions.md 2026-12-03,
-     *  item 4): the block's top padding GateClock.CLOCK_TOP_SP, the minutes pulled up GateClock.MINUTES_PULL_SP
-     *  under the hour and the date GateClock.DATE_TOP_SP under them, so the wordmark-to-hour gap equals the
-     *  minutes-to-date gap, the hour-to-minutes gap is double the 140 sp build's and the date stays where that build put
-     *  it (GateClock's font model holds the arithmetic). Time and date only: nothing here reads a profile, a field or
-     *  the daemon, so blind login is unchanged. onCreate adds subTitle under the date. */
+     *  date on one line under them (15sp at lynx's width, secondary). NWP-20261224-08 (120 sp,
+     *  docs/product-decisions.md 2026-12-03, item 4): the block's top padding GateClock.CLOCK_TOP_SP, the minutes
+     *  pulled up GateClock.MINUTES_PULL_SP under the hour and the date GateClock.DATE_TOP_SP under them, so the
+     *  wordmark-to-hour gap equals the minutes-to-date gap, the hour-to-minutes gap is double the 140 sp build's and
+     *  the date stays where that build put it (GateClock's font model holds the arithmetic). NWP-20270106-07
+     *  (docs/product-decisions.md 2026-12-22): those constants are the sizes at lynx's width, and GateClock.sizes
+     *  scales them to this screen. It takes what one sp of the digits measures in dp here, not the font scale, which
+     *  from Android 14 need not apply to the largest sizes. Time and date only: nothing here reads a profile, a field
+     *  or the daemon, so blind login is unchanged. onCreate adds subTitle under the date. */
     private LinearLayout buildGateClock(GatePalette pal) {
+        android.content.res.Configuration cfg = getResources().getConfiguration();
+        android.util.DisplayMetrics dm = getResources().getDisplayMetrics();
+        float dpPerSp = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, GateClock.DIGIT_SP, dm)
+                / (GateClock.DIGIT_SP * dm.density);
+        GateClock.Sizes sizes = GateClock.sizes(cfg.screenWidthDp, cfg.screenHeightDp, dpPerSp);
         LinearLayout block = new LinearLayout(this);
         block.setOrientation(LinearLayout.VERTICAL);
-        block.setPadding(dp(28), spPx(GateClock.CLOCK_TOP_SP), dp(28), 0);
+        block.setPadding(dp(28), spPx(sizes.clockTopSp), dp(28), 0);
         android.widget.TextClock hours = GateClock.hours(this);
-        clockDigits(hours, pal.title);
+        clockDigits(hours, pal.title, sizes);
         block.addView(hours, new LinearLayout.LayoutParams(WRAP, WRAP));
         android.widget.TextClock minutes = GateClock.minutes(this);
-        clockDigits(minutes, pal.accent);
+        clockDigits(minutes, pal.accent, sizes);
         LinearLayout.LayoutParams minutesLp = new LinearLayout.LayoutParams(WRAP, WRAP);
-        minutesLp.topMargin = -spPx(GateClock.MINUTES_PULL_SP);
+        minutesLp.topMargin = -spPx(sizes.minutesPullSp);
         block.addView(minutes, minutesLp);
         android.widget.TextClock date = GateClock.date(this);
-        clockDateLine(date, pal.secondary);
+        clockDateLine(date, pal.secondary, sizes);
         LinearLayout.LayoutParams dateLp = new LinearLayout.LayoutParams(WRAP, WRAP);
-        dateLp.topMargin = spPx(GateClock.DATE_TOP_SP);
+        dateLp.topMargin = spPx(sizes.dateTopSp);
         block.addView(date, dateLp);
         return block;
     }
 
-    /** The clock's digits: GateClock.DIGIT_SP (120 sp) Space Grotesk Light, letter-spacing -5px at 120sp in ems (so it
-     *  scales with the digits), line height GateClock.LINE_HEIGHT_SP. */
-    private void clockDigits(TextView t, int color) {
-        t.setTextSize(TypedValue.COMPLEX_UNIT_SP, GateClock.DIGIT_SP);
+    /** The clock's digits: Space Grotesk Light at this screen's size (GateClock.sizes), letter-spacing -5px at 120sp in
+     *  ems (so it scales with the digits), and the line height from the same sizes. */
+    private void clockDigits(TextView t, int color, GateClock.Sizes sizes) {
+        t.setTextSize(TypedValue.COMPLEX_UNIT_SP, sizes.digitSp);
         t.setTextColor(color);
         t.setTypeface(GateFonts.heading(this, 300));
         t.setLetterSpacing(-5f / 120f);
         t.setIncludeFontPadding(false);
-        t.setLineHeight(spPx(GateClock.LINE_HEIGHT_SP));
+        t.setLineHeight(spPx(sizes.lineHeightSp));
     }
 
-    /** A line of the clock's date: 15sp Inter Regular. */
-    private void clockDateLine(TextView t, int color) {
-        t.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+    /** A line of the clock's date: Inter Regular, 15sp at lynx's width, scaled with the digits (GateClock.sizes). */
+    private void clockDateLine(TextView t, int color, GateClock.Sizes sizes) {
+        t.setTextSize(TypedValue.COMPLEX_UNIT_SP, sizes.dateSp);
         t.setTextColor(color);
         t.setTypeface(GateFonts.body(this, 400));
     }

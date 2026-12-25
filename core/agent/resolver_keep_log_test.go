@@ -232,3 +232,125 @@ func TestKeepLog_NoAddressOrIface(t *testing.T) {
 		t.Fatalf("the report's scrub changed the fallback line beyond the name rules:\n got %q\nwant %q", got, applyIssueNameRules(egress))
 	}
 }
+
+// NWP-20270105-08 (backlog row "The resolver writes its #219 line ... on every resolve"): the #219 line is change-only.
+// It is written once when a VPN interface turns unusable, and one recovery line, which carries the number of suppressed
+// passes, is written when that interface is usable again or gone. A failed read changes nothing.
+
+func deadTunDeadLine(iface string) string {
+	return fmt.Sprintf("[resolver] VPN %q reported CONNECTED but the tunnel is not usable -- staying on the physical network (#219)", iface)
+}
+
+func deadTunBackLine(iface string, n int) string {
+	return fmt.Sprintf("[resolver] VPN %q tunnel usable again or gone after %d repeated #219 pass(es) (#219)", iface, n)
+}
+
+// deadTun219Lines returns the #219 lines of log in order: the dead line and the recovery line, nothing else.
+func deadTun219Lines(log string) []string {
+	var out []string
+	for _, ln := range strings.Split(log, "\n") {
+		if strings.HasPrefix(ln, "[resolver] VPN ") && strings.HasSuffix(ln, "(#219)") {
+			out = append(out, ln)
+		}
+	}
+	return out
+}
+
+// sampleDumpsysVpnV4OnlyTun9 is sampleDumpsysVpnV4Only with the VPN on another interface.
+var sampleDumpsysVpnV4OnlyTun9 = strings.ReplaceAll(sampleDumpsysVpnV4Only, "tun4", "tun9")
+
+// deadTunSetup resets the resolver and the #219 state, and holds every interface in usable[name] (false = dead).
+func deadTunSetup(t *testing.T, usable map[string]bool) {
+	t.Helper()
+	ksSetup(t)
+	sUsable := vpnIfaceUsable
+	vpnIfaceUsable = func(i string) bool { return usable[i] }
+	reset := func() {
+		deadTunMu.Lock()
+		deadTunIface, deadTunRepeats = "", 0
+		deadTunMu.Unlock()
+	}
+	reset()
+	t.Cleanup(func() {
+		vpnIfaceUsable = sUsable
+		reset()
+	})
+}
+
+func deadTunWant(t *testing.T, step, log string, want ...string) {
+	t.Helper()
+	if got := deadTun219Lines(log); !slices.Equal(got, want) {
+		t.Fatalf("%s: the #219 lines are %q, want %q; log:\n%s", step, got, want, log)
+	}
+}
+
+// Five passes over a dead tunnel write the #219 line once.
+func TestKeepLog_DeadTunOnce(t *testing.T) {
+	deadTunSetup(t, map[string]bool{"tun4": false})
+	log := ""
+	for range 5 {
+		log += klRefresh(t, sampleDumpsysVpnV4Only, false)
+	}
+	deadTunWant(t, "five dead passes", log, deadTunDeadLine("tun4"))
+}
+
+// The pass that finds the tunnel usable again writes one recovery line with the four suppressed passes, and later
+// passes write nothing.
+func TestKeepLog_DeadTunRecovery(t *testing.T) {
+	usable := map[string]bool{"tun4": false}
+	deadTunSetup(t, usable)
+	for range 5 {
+		klRefresh(t, sampleDumpsysVpnV4Only, false)
+	}
+	usable["tun4"] = true
+	deadTunWant(t, "the usable pass", klRefresh(t, sampleDumpsysVpnV4Only, false), deadTunBackLine("tun4", 4))
+	log := klRefresh(t, sampleDumpsysVpnV4Only, false) + klRefresh(t, sampleDumpsysDefaultWifi, false)
+	deadTunWant(t, "the passes after recovery", log)
+}
+
+// A second outage after a recovery writes the #219 line again, and its count starts at zero.
+func TestKeepLog_DeadTunSecondOutage(t *testing.T) {
+	usable := map[string]bool{"tun4": false}
+	deadTunSetup(t, usable)
+	log := klRefresh(t, sampleDumpsysVpnV4Only, false) + klRefresh(t, sampleDumpsysVpnV4Only, false)
+	usable["tun4"] = true
+	log += klRefresh(t, sampleDumpsysVpnV4Only, false)
+	usable["tun4"] = false
+	log += klRefresh(t, sampleDumpsysVpnV4Only, false)
+	usable["tun4"] = true
+	log += klRefresh(t, sampleDumpsysVpnV4Only, false)
+	deadTunWant(t, "two outages", log, deadTunDeadLine("tun4"), deadTunBackLine("tun4", 1), deadTunDeadLine("tun4"), deadTunBackLine("tun4", 0))
+}
+
+// A failed or refused read between dead passes writes nothing, is no recovery and is not counted.
+func TestKeepLog_DeadTunFailedDump(t *testing.T) {
+	usable := map[string]bool{"tun4": false}
+	deadTunSetup(t, usable)
+	deadTunWant(t, "the first dead pass", klRefresh(t, sampleDumpsysVpnV4Only, false), deadTunDeadLine("tun4"))
+	log := klRefresh(t, sampleDumpsysFailed, false) + klRefresh(t, sampleDumpsysDenied, false)
+	deadTunWant(t, "a failed and a refused read", log)
+	deadTunWant(t, "the dead pass after them", klRefresh(t, sampleDumpsysVpnV4Only, false))
+	usable["tun4"] = true
+	deadTunWant(t, "the usable pass", klRefresh(t, sampleDumpsysVpnV4Only, false), deadTunBackLine("tun4", 1))
+}
+
+// A good read with no VPN block, or with a VPN block that has no interface, is the tunnel gone: one recovery line.
+func TestKeepLog_DeadTunGone(t *testing.T) {
+	deadTunSetup(t, map[string]bool{"tun4": false})
+	klRefresh(t, sampleDumpsysVpnV4Only, false)
+	deadTunWant(t, "no VPN block", klRefresh(t, sampleDumpsysDefaultWifi, false), deadTunBackLine("tun4", 0))
+	deadTunWant(t, "the next pass with no VPN block", klRefresh(t, sampleDumpsysDefaultWifi, false))
+
+	klRefresh(t, sampleDumpsysVpnV4Only, false)
+	klRefresh(t, sampleDumpsysVpnV4Only, false)
+	deadTunWant(t, "a VPN block with no interface", klRefresh(t, sampleDumpsysVpnIKEv2Lost, false), deadTunBackLine("tun4", 1))
+}
+
+// Another interface dead: the old interface's recovery line comes first, then the new interface's #219 line.
+func TestKeepLog_DeadTunReplacement(t *testing.T) {
+	deadTunSetup(t, map[string]bool{"tun4": false, "tun9": false})
+	log := klRefresh(t, sampleDumpsysVpnV4Only, false) + klRefresh(t, sampleDumpsysVpnV4Only, false) +
+		klRefresh(t, sampleDumpsysVpnV4OnlyTun9, false) + klRefresh(t, sampleDumpsysVpnV4OnlyTun9, false)
+	deadTunWant(t, "tun4 dead, then tun9 dead", log, deadTunDeadLine("tun4"), deadTunBackLine("tun4", 1), deadTunDeadLine("tun9"))
+	deadTunWant(t, "the pass with no VPN", klRefresh(t, sampleDumpsysDefaultWifi, false), deadTunBackLine("tun9", 1))
+}

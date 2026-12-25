@@ -19,6 +19,16 @@
 # AndroidManifest.xml as data; --mutate plants into SweepHealth.java, SweepHealthReceiver.java, UnarchiveService.java
 # and ProfileActivity.java (S1-S20). NWP-20270104-03 (H12-H14, P-S14, S15-S20): a stuck pass (abandoned, its thread
 # not unwound; UnarchiveService.sweepStuck) gets Sign out alone after SweepHealth.STUCK_MS, since its Fix only joins it.
+# NWP-20270105-02 (H15-H16, the restart receiver cases, the fresh-loader case, P-S15-P-S18, S21-S30): at that check the
+# session's chooser asks the daemon (AUTO-SWEEP-RESTART) once per stuck pass and, when granted, cancels the notice and
+# ends its own process after the broadcast is finished. The pins also read NowhereApp.java (P-S18: no process-birth
+# start). NWP-20270106-01 (the armed-start cases, P-S18 to its new rule, P-S19, S28-S29 rewritten, S31-S42): a granted
+# restart arms exactly one alarm, 5 s out, that starts the new process's Auto sweep (the sweep only, not by hand);
+# nothing else arms or starts anything. The rule before it was "the restart schedules nothing". NWP-20261224-23 (the
+# stop cases, P-S16 to its new shape, P-S20, S24, S25 and S39 to the order case's new name, S43-S50): a granted restart
+# stops UnarchiveService after the broadcast is finished and before the exit, with a bare intent, so ActivityManager
+# holds no record of the service when the process dies (lynx, 2026-12-24: the dead service's record stayed on the
+# restart list and held the armed start, so no sweep ran). A failed stop is logged and the exit still runs.
 #
 # Every java run is under `timeout 60`: a probe that ignores its wait limit hangs on a hung Callable, and the guard
 # reports HANG (rc 124) as a failure.
@@ -36,6 +46,7 @@ W=$(mktemp -d) || exit 2
 trap 'rm -rf "$W"' EXIT
 
 here=$(cd "$(dirname "$0")" && pwd)
+SELF="$here/$(basename "$0")"
 root=$(cd "$here/../.." && pwd)
 DIR="$root/core/chooser/src/com/nowhere/chooser"
 MH="$DIR/MediaHealth.java"
@@ -49,6 +60,7 @@ SL="$DIR/SweepHealthRelay.java"
 US="$DIR/UnarchiveService.java"
 SJ="$DIR/SweepJoin.java"
 HN="$DIR/HealthNotice.java"
+NA="$DIR/NowhereApp.java"
 HOST_JDK=/mnt/build/lineage/prebuilts/jdk/jdk21/linux-x86/bin
 
 if command -v javac >/dev/null 2>&1 && command -v java >/dev/null 2>&1; then
@@ -64,10 +76,39 @@ export TMPDIR="$W"
 "$JAVAC" -J-Djava.io.tmpdir="$W" -version || { echo "FAIL: $JAVAC does not run" >&2; exit 2; }
 command -v perl >/dev/null 2>&1 || { echo "FAIL: the pins need perl, and there is none -- refusing to report" >&2; exit 2; }
 command -v timeout >/dev/null 2>&1 || { echo "FAIL: the hang guard needs timeout, and there is none" >&2; exit 2; }
-for f in "$MH" "$MR" "$CH" "$PA" "$MF" "$SH" "$SR" "$SL" "$US" "$SJ" "$HN"; do [ -f "$f" ] || { echo "FAIL: $f is missing"; exit 1; }; done
+for f in "$MH" "$MR" "$CH" "$PA" "$MF" "$SH" "$SR" "$SL" "$US" "$SJ" "$HN" "$NA"; do [ -f "$f" ] || { echo "FAIL: $f is missing"; exit 1; }; done
 
 # The android.* stubs: just enough to compile MediaFixReceiver, and to read back what it built.
 STUBS="$W/stubs"; mkdir -p "$STUBS/android/app" "$STUBS/android/content" "$STUBS/android/util" "$STUBS/android/graphics/drawable" "$STUBS/android/os"
+# NWP-20270105-02, NWP-20270106-01: the alarm a granted restart arms, and the process kill a case must never reach.
+cat > "$STUBS/android/app/AlarmManager.java" <<'EOF'
+package android.app;
+public class AlarmManager {
+    public static final int ELAPSED_REALTIME_WAKEUP = 2;
+    public static final java.util.List<String> sets = java.util.Collections.synchronizedList(new java.util.ArrayList<>());
+    public static volatile PendingIntent lastPi; public static volatile long lastWhen = -1;
+    public static volatile boolean failExact, failInexact;
+    public void setExactAndAllowWhileIdle(int type, long when, PendingIntent pi) {
+        if (failExact) throw new SecurityException("exact refused");
+        set("exact " + type, when, pi);
+    }
+    public void setAndAllowWhileIdle(int type, long when, PendingIntent pi) {
+        if (failInexact) throw new SecurityException("inexact refused");
+        set("inexact " + type, when, pi);
+    }
+    private static void set(String kind, long when, PendingIntent pi) {
+        sets.add(kind); lastPi = pi; lastWhen = when; android.content.BroadcastReceiver.events.add("armed");
+    }
+    public static void reset() { sets.clear(); lastPi = null; lastWhen = -1; failExact = failInexact = false; }
+}
+EOF
+cat > "$STUBS/android/os/Process.java" <<'EOF'
+package android.os;
+public class Process {
+    public static int myPid() { return 4242; }
+    public static void killProcess(int pid) { throw new IllegalStateException("a case reached killProcess(" + pid + ")"); }
+}
+EOF
 cat > "$STUBS/android/util/Log.java" <<'EOF'
 package android.util;
 public class Log {
@@ -86,7 +127,10 @@ package android.content;
 public class Context {
     public final int user;
     public Context(int u) { user = u; }
-    public <T> T getSystemService(Class<T> c) { return c.cast(new android.app.NotificationManager(this)); }
+    public <T> T getSystemService(Class<T> c) {
+        if (c == android.app.AlarmManager.class) return c.cast(new android.app.AlarmManager());
+        return c.cast(new android.app.NotificationManager(this));
+    }
     // NWP-20261227-08: the relay's sends, and a start a receiver must never make.
     public static final java.util.List<String> sends = java.util.Collections.synchronizedList(new java.util.ArrayList<>());
     public static volatile boolean failSend;
@@ -94,7 +138,18 @@ public class Context {
         if (failSend) throw new SecurityException("refused");
         sends.add((i.target == null ? "null" : i.target.getSimpleName()) + "@" + u.id);
     }
-    public Object startForegroundService(Intent i) { return null; }
+    // NWP-20270105-02: every service start, so a case can require none.
+    public static final java.util.List<String> starts = java.util.Collections.synchronizedList(new java.util.ArrayList<>());
+    public Object startForegroundService(Intent i) { starts.add(i.target == null ? "null" : i.target.getSimpleName()); return null; }
+    // NWP-20261224-23: every service stop, with all the intent carries, so a case can require exactly one or none.
+    public static final java.util.List<String> stops = java.util.Collections.synchronizedList(new java.util.ArrayList<>());
+    public static volatile boolean failStop;
+    public boolean stopService(Intent i) {
+        if (failStop) throw new SecurityException("refused");
+        stops.add((i.target == null ? "null" : i.target.getSimpleName()) + "@" + user + " action=" + i.action + " " + i.extras);
+        BroadcastReceiver.events.add("stop");
+        return true;
+    }
 }
 EOF
 cat > "$STUBS/android/content/Intent.java" <<'EOF'
@@ -115,7 +170,9 @@ EOF
 cat > "$STUBS/android/content/BroadcastReceiver.java" <<'EOF'
 package android.content;
 public abstract class BroadcastReceiver {
-    public static class PendingResult { public final java.util.concurrent.CountDownLatch finished = new java.util.concurrent.CountDownLatch(1); public void finish() { finished.countDown(); } }
+    // NWP-20270105-02: events records the order of cancel, armed, finish and exit. NWP-20261224-23: and of stop.
+    public static final java.util.List<String> events = java.util.Collections.synchronizedList(new java.util.ArrayList<>());
+    public static class PendingResult { public final java.util.concurrent.CountDownLatch finished = new java.util.concurrent.CountDownLatch(1); public void finish() { events.add("finish"); finished.countDown(); } }
     public static volatile PendingResult last;
     public final PendingResult goAsync() { last = new PendingResult(); return last; }
     public abstract void onReceive(Context c, Intent i);
@@ -124,12 +181,13 @@ EOF
 cat > "$STUBS/android/app/PendingIntent.java" <<'EOF'
 package android.app;
 public class PendingIntent {
-    public static final int FLAG_UPDATE_CURRENT = 1, FLAG_IMMUTABLE = 2;
-    public final String kind; public final int user; public final android.content.Intent intent; public final int flags;
-    PendingIntent(String k, android.content.Context c, android.content.Intent i, int f) { kind = k; user = c.user; intent = i; flags = f; }
-    public static PendingIntent getBroadcast(android.content.Context c, int r, android.content.Intent i, int f) { return new PendingIntent("broadcast", c, i, f); }
-    public static PendingIntent getForegroundService(android.content.Context c, int r, android.content.Intent i, int f) { return new PendingIntent("fgservice", c, i, f); }
-    public static PendingIntent getActivity(android.content.Context c, int r, android.content.Intent i, int f) { return new PendingIntent("activity", c, i, f); }
+    public static final int FLAG_UPDATE_CURRENT = 1, FLAG_IMMUTABLE = 2, FLAG_ONE_SHOT = 4;
+    public final String kind; public final int user; public final android.content.Intent intent; public final int flags; public final int req;
+    PendingIntent(String k, android.content.Context c, int r, android.content.Intent i, int f) { kind = k; user = c.user; req = r; intent = i; flags = f; }
+    public static PendingIntent getBroadcast(android.content.Context c, int r, android.content.Intent i, int f) { return new PendingIntent("broadcast", c, r, i, f); }
+    public static PendingIntent getForegroundService(android.content.Context c, int r, android.content.Intent i, int f) { return new PendingIntent("fgservice", c, r, i, f); }
+    public static PendingIntent getService(android.content.Context c, int r, android.content.Intent i, int f) { return new PendingIntent("service", c, r, i, f); }
+    public static PendingIntent getActivity(android.content.Context c, int r, android.content.Intent i, int f) { return new PendingIntent("activity", c, r, i, f); }
 }
 EOF
 cat > "$STUBS/android/app/NotificationChannel.java" <<'EOF'
@@ -145,7 +203,7 @@ public class NotificationManager {
     public NotificationManager(android.content.Context c) { this.c = c; }
     public void createNotificationChannel(NotificationChannel ch) { lastChannel = ch.id; }
     public void notify(int id, Notification n) { posts++; lastUser = c.user; lastId = id; last = n; }
-    public void cancel(int id) { cancels++; lastUser = c.user; lastId = id; }
+    public void cancel(int id) { cancels++; lastUser = c.user; lastId = id; android.content.BroadcastReceiver.events.add("cancel"); }
     public static void reset() { lastUser = -1; posts = 0; cancels = 0; lastId = -1; lastChannel = null; last = null; }
 }
 EOF
@@ -429,7 +487,7 @@ public class SweepHealthCases {
         eq("the Fix action", SweepHealth.ACTION_FIX, "com.nowhere.chooser.SWEEP_HEALTH_FIX");
 
         SweepHealth.reset();
-        eq("UNMEASURED before the first check", SweepHealth.reportValue(0), "UNMEASURED quiet_s=0 fix=none running=0 finished=0 stuck=0");
+        eq("UNMEASURED before the first check", SweepHealth.reportValue(0), "UNMEASURED quiet_s=0 fix=none running=0 finished=0 stuck=0 restarts=0");
 
         // H1: a pass began at 0 and nothing moved since.
         SweepHealth.reset(); SweepHealth.passBegan(0);
@@ -496,8 +554,44 @@ public class SweepHealthCases {
         eq("H14 stuck 1 min 59 s -> today's offer (FIX_ONLY, FIX_AND_SIGN_OUT), 2 min -> SIGN_OUT_ONLY",
                 offers(h14a, h14b, h14c, h14d, h14e, h14f), offers(FIX, FIX, ALONE, BOTH, BOTH, ALONE));
 
+        // H15 (NWP-20270105-02): claimRestart is true once per stuck episode, at its first SIGN_OUT_ONLY; a not-stuck
+        // check ends the episode, so the next one claims again; never for FIX_ONLY or FIX_AND_SIGN_OUT.
+        SweepHealth.reset(); SweepHealth.passBegan(0); ok(0);
+        int h15a = st(20 * M); boolean c0 = SweepHealth.claimRestart(h15a);
+        int h15b = st(22 * M); boolean c1 = SweepHealth.claimRestart(h15b);
+        int h15c = st(24 * M); boolean c2 = SweepHealth.claimRestart(h15c);
+        int h15d = ok(25 * M); boolean c3 = SweepHealth.claimRestart(h15d);
+        int h15e = st(26 * M); boolean c4 = SweepHealth.claimRestart(h15e);
+        int h15f = st(28 * M); boolean c5 = SweepHealth.claimRestart(h15f);
+        eq("H15 claimRestart: once at the first SIGN_OUT_ONLY, not at the next stuck check, again after a not-stuck check and a new episode",
+                offers(h15a, h15b, h15c, h15d, h15e, h15f) + " " + c0 + c1 + c2 + c3 + c4 + c5,
+                offers(FIX, ALONE, ALONE, FIX, FIX, ALONE) + " falsetruefalsefalsefalsetrue");
+        SweepHealth.reset(); SweepHealth.passBegan(0); ok(0);
+        st(20 * M); SweepHealth.claimRestart(st(22 * M)); SweepHealth.advance(23 * M); st(24 * M);
+        st(43 * M); boolean c6 = SweepHealth.claimRestart(st(45 * M));
+        SweepHealth.check(true, true, true, true, true, 46 * M); ok(47 * M); st(67 * M);
+        boolean c7 = SweepHealth.claimRestart(st(69 * M));
+        SweepHealth.claimRestart(st(71 * M)); SweepHealth.reset(); SweepHealth.passBegan(0); ok(0); st(20 * M);
+        boolean c8 = SweepHealth.claimRestart(st(22 * M));
+        eq("H15 a CLEAR check, a hold and reset each end the episode", "" + c6 + c7 + c8, "truetruetrue");
+        // A fresh episode with no claim yet, so only the offer guard can refuse; SIGN_OUT_ONLY still claims after.
+        SweepHealth.reset(); SweepHealth.passBegan(0); ok(0); st(20 * M);
+        eq("H15 never for NONE, FIX_ONLY or FIX_AND_SIGN_OUT, before any claim; then SIGN_OUT_ONLY claims",
+                "" + SweepHealth.claimRestart(NONE) + SweepHealth.claimRestart(FIX) + SweepHealth.claimRestart(BOTH)
+                        + SweepHealth.claimRestart(ALONE), "falsefalsefalsetrue");
+
+        // H16 (NWP-20270105-02): the two replies, exactly.
+        StringBuilder h16 = new StringBuilder();
+        for (String r : new String[]{"OK 1", "OK 2", "LIMIT 2", "BLANK", null, "OK 0", "OK x", "OK 1 2", "RESTARTS 3", "OK 9", "ERR", ""})
+            h16.append(r).append('=').append(SweepHealth.restartGranted(r)).append(',');
+        eq("H16 restartGranted", h16.toString(), "OK 1=1,OK 2=2,LIMIT 2=-1,BLANK=-1,null=-1,OK 0=-1,OK x=-1,OK 1 2=-1,RESTARTS 3=-1,OK 9=9,ERR=-1,=-1,");
+        h16.setLength(0);
+        for (String r : new String[]{"RESTARTS 3", "RESTARTS 0", "RESTARTS 9", "OK 1", "LIMIT 2", "BLANK", null, "RESTARTS x", "RESTARTS 1 2", "RESTARTS 10", ""})
+            h16.append(r).append('=').append(SweepHealth.restartsRead(r)).append(',');
+        eq("H16 restartsRead", h16.toString(), "RESTARTS 3=3,RESTARTS 0=0,RESTARTS 9=9,OK 1=-1,LIMIT 2=-1,BLANK=-1,null=-1,RESTARTS x=-1,RESTARTS 1 2=-1,RESTARTS 10=-1,=-1,");
+
         // H11: the report value's fields are fixed.
-        String re = "^(FIRING|CLEAR|NOT-APPLICABLE|UNMEASURED) quiet_s=\\d+ (fix_age=\\d+|fix=none) running=[01] finished=[01] stuck=[01]$";
+        String re = "^(FIRING|CLEAR|NOT-APPLICABLE|UNMEASURED) quiet_s=\\d+ (fix_age=\\d+|fix=none) running=[01] finished=[01] stuck=[01] restarts=[0-9]$";
         List<String> vals = new ArrayList<>();
         SweepHealth.reset(); vals.add(SweepHealth.reportValue(5 * M));
         SweepHealth.passBegan(0); ok(0); vals.add(SweepHealth.reportValue(3 * M));
@@ -507,9 +601,16 @@ public class SweepHealthCases {
         String bad = "";
         for (String v : vals) if (!v.matches(re)) bad += "[" + v + "]";
         eq("H11 reportValue carries only the fixed fields", bad, "");
-        eq("H11 the firing value", vals.get(2), "FIRING quiet_s=1320 fix_age=120 running=1 finished=0 stuck=0");
-        eq("H11 a not-applicable check forgets the Fix", vals.get(3), "NOT-APPLICABLE quiet_s=0 fix=none running=0 finished=0 stuck=0");
-        eq("H11 the last check's stuck input", vals.get(4), "CLEAR quiet_s=0 fix=none running=1 finished=0 stuck=1");
+        eq("H11 the firing value", vals.get(2), "FIRING quiet_s=1320 fix_age=120 running=1 finished=0 stuck=0 restarts=0");
+        eq("H11 a not-applicable check forgets the Fix", vals.get(3), "NOT-APPLICABLE quiet_s=0 fix=none running=0 finished=0 stuck=0 restarts=0");
+        eq("H11 the last check's stuck input", vals.get(4), "CLEAR quiet_s=0 fix=none running=1 finished=0 stuck=1 restarts=0");
+        // NWP-20270105-02: the noted count; a -1 (no valid reply) keeps it; reset forgets it.
+        SweepHealth.noteRestarts(2); String r2 = SweepHealth.reportValue(24 * M);
+        SweepHealth.noteRestarts(-1); String r3 = SweepHealth.reportValue(24 * M);
+        SweepHealth.reset(); String r4 = SweepHealth.reportValue(0);
+        eq("H11 reportValue shows the noted restart count, keeps it on -1, and reset forgets it",
+                r2 + " / " + r3.endsWith(" restarts=2") + " / " + r4,
+                "CLEAR quiet_s=0 fix=none running=1 finished=0 stuck=1 restarts=2 / true / UNMEASURED quiet_s=0 fix=none running=0 finished=0 stuck=0 restarts=0");
 
         SweepHealth.reset(); SweepHealth.passBegan(0); ok(0);
         String l0 = SweepHealth.takeLog(); ok(5 * M); String l1 = SweepHealth.takeLog(); ok(20 * M); String l2 = SweepHealth.takeLog();
@@ -543,8 +644,30 @@ public class SweepHealthReceiverCases {
         if (!Objects.equals(got, want)) { System.out.println("--- FAIL " + name + ": got " + got + ", want " + want); failed++; }
         else System.out.println("ok   " + name);
     }
-    public static void main(String[] a) {
+    // NWP-20270105-02: the exit hook, replaced before any onReceive, so no case ends this JVM.
+    static final java.util.concurrent.atomic.AtomicInteger exits = new java.util.concurrent.atomic.AtomicInteger();
+    /** The work a restart scheduled: alarms set and services started. A restart must leave both at zero. */
+    static String scheduled() { return "alarms=" + android.app.AlarmManager.sets.size() + " starts=" + Context.starts.size(); }
+    /** The events so far, read under the list's own lock: in a mutant the worker can add one while a case reads. */
+    static String order() { synchronized (BroadcastReceiver.events) { return String.join(",", BroadcastReceiver.events); } }
+    /** NWP-20270106-01: the PendingIntent of the last alarm, every field. */
+    static String armedStart() {
+        PendingIntent p = android.app.AlarmManager.lastPi;
+        return p == null ? "none" : p.kind + " user=" + p.user + " req=" + p.req + " flags=" + p.flags + " "
+                + (p.intent.target == null ? "null" : p.intent.target.getSimpleName()) + " action=" + p.intent.action + " " + p.intent.extras;
+    }
+    static volatile java.util.concurrent.CountDownLatch exitLatch = new java.util.concurrent.CountDownLatch(1);
+    /** One whole broadcast at {@code now}: onReceive, then wait for the PendingResult finish. */
+    static void receive(Context c, long now) throws Exception {
+        android.os.SystemClock.now = now;
+        new SweepHealthReceiver().onReceive(c, new Intent());
+        if (!BroadcastReceiver.last.finished.await(10, java.util.concurrent.TimeUnit.SECONDS)) {
+            System.out.println("--- FAIL the receiver did not finish"); failed++;
+        }
+    }
+    public static void main(String[] a) throws Exception {
         Context c = new Context(11);
+        SweepHealthReceiver.sExit = () -> { BroadcastReceiver.events.add("exit"); exits.incrementAndGet(); exitLatch.countDown(); };
         // P-S9: a NONE check cancels, whatever this process last posted: a notice outlives a chooser process.
         NotificationManager.reset();
         SweepHealthReceiver.show(c, SweepHealth.NONE);
@@ -611,9 +734,128 @@ public class SweepHealthReceiverCases {
         n = NotificationManager.last;
         eq("a whole check with sweepStuck() true: Fix first, Sign out alone STUCK_MS later, stuck=1 in the report",
                 w0 + " / " + NotificationManager.posts + " " + n.actions.size() + " " + n.actions.get(0).title + " / "
-                + SweepHealth.reportValue(android.os.SystemClock.now).endsWith(" stuck=1"),
+                + SweepHealth.reportValue(android.os.SystemClock.now).endsWith(" stuck=1 restarts=0"),
                 "1 1 / 2 1 " + HealthNotice.SIGN_OUT + " / true");
         UnarchiveService.stuck = false; SweepHealthReceiver.show(c, SweepHealth.NONE);
+
+        // NWP-20270105-02: a stuck check whose restart the daemon grants: cancel, armed, finish, stop, exit, in that order;
+        // it posts nothing, asks once and ends the process once. The report carries the daemon's count. NWP-20270106-01:
+        // it arms exactly one alarm, for the new process's Auto sweep, and starts no service itself. NWP-20261224-23: it
+        // stops UnarchiveService once, after the finish and before the exit, with an intent that carries nothing.
+        long M = 60 * 1000L;
+        NotificationManager.reset(); SweepHealth.reset(); SweepHealth.passBegan(0);
+        UnarchiveService.pending = true; UnarchiveService.stuck = true; UnarchiveService.claim = 1; UnarchiveService.claims = 0;
+        UnarchiveService.restarts = 1; exits.set(0); android.app.AlarmManager.reset(); Context.starts.clear(); Context.stops.clear();
+        receive(c, 0); receive(c, 20 * M);
+        int posts0 = NotificationManager.posts; BroadcastReceiver.events.clear(); android.util.Log.lines.clear();
+        exitLatch = new java.util.concurrent.CountDownLatch(1);
+        receive(c, 20 * M + SweepHealth.STUCK_MS);
+        exitLatch.await(10, java.util.concurrent.TimeUnit.SECONDS);
+        eq("restart granted: cancel, armed, finish, stop, exit in that order", order(), "cancel,armed,finish,stop,exit");
+        eq("restart granted: posts nothing, one claim, one exit, the fixed log line, the count in the report",
+                (NotificationManager.posts - posts0) + " " + UnarchiveService.claims + " " + exits.get() + " "
+                + android.util.Log.lines.contains("sweep health: stuck pass, restarting the chooser process") + " "
+                + SweepHealth.reportValue(android.os.SystemClock.now).endsWith(" stuck=1 restarts=1"),
+                "0 1 1 true true");
+        eq("restart granted: arms exactly one alarm and starts no service itself", scheduled(), "alarms=1 starts=0");
+        // Literals, not SweepHealth's names: the ids and the time are the contract. 6 = ONE_SHOT | IMMUTABLE.
+        eq("the armed start: one exact ELAPSED_REALTIME_WAKEUP alarm, 5000 ms after the check",
+                android.app.AlarmManager.sets + " +" + (android.app.AlarmManager.lastWhen - android.os.SystemClock.now), "[exact 2] +5000");
+        eq("the armed start: the foreground sweep-only start of UnarchiveService in this user, one shot, not by hand",
+                armedStart(), "fgservice user=11 req=" + 0x0A34 + " flags=6 UnarchiveService action=null "
+                + "{nowhere.unarchive.netrekick=true, nowhere.unarchive.sweep=true}");
+        eq("the armed start: its fixed log line, once", java.util.Collections.frequency(android.util.Log.lines,
+                "sweep health: one Auto sweep start armed after the restart"), 1);
+        // NWP-20261224-23: the stop names the service and nothing else: no action and no extra, so it is not a sweep start.
+        eq("the stop: one stop, of UnarchiveService in this user, with no action and no extras", String.valueOf(Context.stops),
+                "[UnarchiveService@11 action=null {}]");
+        eq("the stop: its fixed log line with found=1, once", java.util.Collections.frequency(android.util.Log.lines,
+                "sweep health: the sweep service was stopped before the restart (found=1)"), 1);
+        // A second stuck check of the same pass does not claim again: Sign out alone, no exit, nothing more armed.
+        receive(c, 20 * M + SweepHealth.STUCK_MS + 5 * M); Thread.sleep(300);
+        eq("a second stuck check does not claim again: Sign out alone, no second exit, nothing more armed",
+                UnarchiveService.claims + " " + exits.get() + " " + scheduled() + " " + NotificationManager.last.actions.size() + " "
+                + NotificationManager.last.actions.get(0).title, "1 1 alarms=1 starts=0 1 " + HealthNotice.SIGN_OUT);
+        eq("a second stuck check does not stop the sweep service again", Context.stops.size(), 1);
+        UnarchiveService.stuck = false; SweepHealthReceiver.show(c, SweepHealth.NONE);
+
+        // NWP-20270106-01: the exact alarm refused: one inexact alarm, the same start and time, and the restart still runs.
+        // Both refused: nothing is armed, a fixed line says so, and the restart still runs.
+        for (boolean both : new boolean[] { false, true }) {
+            NotificationManager.reset(); SweepHealth.reset(); SweepHealth.passBegan(0); android.app.AlarmManager.reset();
+            UnarchiveService.stuck = true; UnarchiveService.claim = 1; UnarchiveService.claims = 0; exits.set(0);
+            Context.stops.clear();
+            receive(c, 0); receive(c, 20 * M);
+            BroadcastReceiver.events.clear(); android.util.Log.lines.clear();
+            android.app.AlarmManager.failExact = true; android.app.AlarmManager.failInexact = both;
+            exitLatch = new java.util.concurrent.CountDownLatch(1);
+            receive(c, 20 * M + SweepHealth.STUCK_MS);
+            exitLatch.await(10, java.util.concurrent.TimeUnit.SECONDS);
+            String did = order() + " " + scheduled() + " exits=" + exits.get()
+                    + " refused=" + android.util.Log.lines.contains("sweep health: exact alarm refused, the start is armed inexact")
+                    + " failed=" + android.util.Log.lines.contains("sweep health: the start after the restart could not be armed")
+                    + " armed=" + android.util.Log.lines.contains("sweep health: one Auto sweep start armed after the restart");
+            if (both) eq("exact and inexact refused: nothing armed, the failure is logged, the restart still runs", did,
+                    "cancel,finish,stop,exit alarms=0 starts=0 exits=1 refused=true failed=true armed=false");
+            else eq("exact alarm refused: one inexact alarm, the same start and time, the restart still runs",
+                    did + " " + android.app.AlarmManager.sets + " +" + (android.app.AlarmManager.lastWhen - android.os.SystemClock.now)
+                    + " " + armedStart(),
+                    "cancel,armed,finish,stop,exit alarms=1 starts=0 exits=1 refused=true failed=false armed=true [inexact 2] +5000 "
+                    + "fgservice user=11 req=" + 0x0A34 + " flags=6 UnarchiveService action=null "
+                    + "{nowhere.unarchive.netrekick=true, nowhere.unarchive.sweep=true}");
+            UnarchiveService.stuck = false; SweepHealthReceiver.show(c, SweepHealth.NONE);
+        }
+
+        // NWP-20261224-23: a stop that throws: nothing is stopped, one fixed line says so, and the restart still runs: the
+        // exit follows the finish, once.
+        NotificationManager.reset(); SweepHealth.reset(); SweepHealth.passBegan(0); android.app.AlarmManager.reset();
+        UnarchiveService.stuck = true; UnarchiveService.claim = 1; UnarchiveService.claims = 0; exits.set(0);
+        Context.stops.clear();
+        receive(c, 0); receive(c, 20 * M);
+        BroadcastReceiver.events.clear(); android.util.Log.lines.clear();
+        Context.failStop = true;
+        exitLatch = new java.util.concurrent.CountDownLatch(1);
+        receive(c, 20 * M + SweepHealth.STUCK_MS);
+        exitLatch.await(10, java.util.concurrent.TimeUnit.SECONDS);
+        Context.failStop = false;
+        eq("the stop refused: nothing stopped, the failure is logged once, the restart still runs",
+                order() + " stops=" + Context.stops.size() + " exits=" + exits.get()
+                + " failed=" + java.util.Collections.frequency(android.util.Log.lines,
+                        "sweep health: the sweep service could not be stopped before the restart")
+                + " stopped=" + android.util.Log.lines.contains("sweep health: the sweep service was stopped before the restart (found=1)"),
+                "cancel,armed,finish,exit stops=0 exits=1 failed=1 stopped=false");
+        UnarchiveService.stuck = false; SweepHealthReceiver.show(c, SweepHealth.NONE);
+
+        // NWP-20270105-02: a LIMIT and an unanswered claim, each through the real reply parser (-1), keep Sign out alone:
+        // no exit, nothing armed. NWP-20261224-23: and the sweep service is not stopped.
+        for (String reply : new String[] { "LIMIT 2", null }) {
+            NotificationManager.reset(); SweepHealth.reset(); SweepHealth.passBegan(0); android.app.AlarmManager.reset();
+            UnarchiveService.stuck = true; UnarchiveService.claim = SweepHealth.restartGranted(reply);
+            UnarchiveService.claims = 0; exits.set(0); Context.stops.clear();
+            receive(c, 0); receive(c, 20 * M); receive(c, 20 * M + SweepHealth.STUCK_MS); Thread.sleep(300);
+            n = NotificationManager.last;
+            eq((reply == null ? "restart unanswered" : "restart LIMIT") + ": Sign out alone is posted, one claim, no exit and nothing armed",
+                    n.actions.size() + " " + n.actions.get(0).title + " " + UnarchiveService.claims + " " + exits.get() + " " + scheduled(),
+                    "1 " + HealthNotice.SIGN_OUT + " 1 0 alarms=0 starts=0");
+            eq((reply == null ? "restart unanswered" : "restart LIMIT") + ": the sweep service is not stopped", Context.stops.size(), 0);
+            UnarchiveService.stuck = false; SweepHealthReceiver.show(c, SweepHealth.NONE);
+        }
+        UnarchiveService.stuck = false; UnarchiveService.restarts = -1; SweepHealthReceiver.show(c, SweepHealth.NONE);
+
+        // NWP-20270105-02: a new process starts free. One class loader enters SweepJoin and marks the pass stuck; a NEW
+        // loader of the same compiled classes finds the walk free and the rule unmeasured, and its whole not-stuck
+        // broadcast starts nothing, stops nothing (NWP-20261224-23) and ends nothing.
+        java.net.URL[] out = { SweepHealthReceiverCases.class.getProtectionDomain().getCodeSource().getLocation() };
+        String f1, f2;
+        try (java.net.URLClassLoader l1 = new java.net.URLClassLoader(out, ClassLoader.getPlatformClassLoader());
+             java.net.URLClassLoader l2 = new java.net.URLClassLoader(out, ClassLoader.getPlatformClassLoader())) {
+            f1 = (String) l1.loadClass("com.nowhere.chooser.FreshDriver").getMethod("first").invoke(null);
+            f2 = (String) l2.loadClass("com.nowhere.chooser.FreshDriver").getMethod("second").invoke(null);
+        }
+        eq("fresh process: the first loader holds the walk and a stuck pass", f1,
+                "true FIRING quiet_s=1320 fix=none running=1 finished=0 stuck=1 restarts=0 " + SweepHealth.SIGN_OUT_ONLY);
+        eq("fresh process: a new loader starts with the walk free, unmeasured, stuck=0; its broadcast claims, schedules, stops and exits nothing",
+                f2, "false UNMEASURED quiet_s=0 fix=none running=0 finished=0 stuck=0 restarts=0 / alarms=0 starts=0 exits=0 claims=0 posts=0 stops=0");
 
         // The relay: the first tick sends nothing, then one send every CHECK_EVERY_MS; a failed send waits a period.
         long P = SweepHealth.CHECK_EVERY_MS;
@@ -653,6 +895,34 @@ sweep_run() {
   # The receiver and the relay on the android.* stubs.
   cp "$1" "$q/SweepHealth.java"; cp "$2" "$q/SweepHealthReceiver.java"; cp "$3" "$q/SweepHealthRelay.java"
   cp "$SJ" "$q/SweepJoin.java"; cp "$HN" "$q/HealthNotice.java"; cp "$RCASES" "$q/SweepHealthReceiverCases.java"
+  # NWP-20270105-02: driven in two class loaders by the fresh-process case.
+  cat > "$q/FreshDriver.java" <<'EOF'
+package com.nowhere.chooser;
+public class FreshDriver {
+    static final long M = 60 * 1000L;
+    public static String first() {
+        boolean owns = SweepJoin.enter(0);
+        SweepHealth.passBegan(0);
+        SweepHealth.check(true, true, false, true, true, 0);
+        SweepHealth.check(true, true, false, true, true, 20 * M);
+        int offer = SweepHealth.check(true, true, false, true, true, 22 * M);
+        return (owns && SweepJoin.running()) + " " + SweepHealth.reportValue(22 * M) + " " + offer;
+    }
+    public static String second() throws Exception {
+        String before = SweepJoin.running() + " " + SweepHealth.reportValue(0);
+        final int[] exits = {0};
+        SweepHealthReceiver.sExit = () -> exits[0]++;
+        UnarchiveService.pending = true; UnarchiveService.stuck = false; UnarchiveService.claim = 1;
+        new SweepHealthReceiver().onReceive(new android.content.Context(11), new android.content.Intent());
+        if (!android.content.BroadcastReceiver.last.finished.await(10, java.util.concurrent.TimeUnit.SECONDS)) return "no finish";
+        Thread.sleep(300);
+        return before + " / alarms=" + android.app.AlarmManager.sets.size() + " starts=" + android.content.Context.starts.size()
+                + " exits=" + exits[0] + " claims="
+                + UnarchiveService.claims + " posts=" + android.app.NotificationManager.posts
+                + " stops=" + android.content.Context.stops.size();
+    }
+}
+EOF
   cat > "$q/R.java" <<'EOF'
 package com.nowhere.chooser;
 class R { static class drawable { static final int ic_backup_warn = 1; } }
@@ -666,6 +936,7 @@ package com.nowhere.chooser;
 class UnarchiveService {
     static final String EXTRA_SWEEP = "nowhere.unarchive.sweep";
     static final String EXTRA_BY_HAND = "nowhere.unarchive.byhand";
+    static final String EXTRA_NET_REKICK = "nowhere.unarchive.netrekick";
     static volatile boolean pending;
     static volatile int gateReads;
     static java.util.List<String> pendingAutoApps(android.content.Context c, boolean log) {
@@ -674,6 +945,10 @@ class UnarchiveService {
     static boolean[] sweepHealthGates(android.content.Context c) { gateReads++; return new boolean[] { false, true }; }
     static volatile boolean stuck;
     static boolean sweepStuck() { return stuck; }
+    // NWP-20270105-02: the daemon's restart answers, settable.
+    static volatile int claim = -1, claims, restarts = -1;
+    static int sweepRestartClaim() { claims++; return claim; }
+    static int sweepRestarts() { return restarts; }
 }
 EOF
   "$JAVAC" -J-Djava.io.tmpdir="$W" -nowarn -d "$d/rout" $(find "$STUBS" "$q" -name '*.java') || return 3
@@ -683,9 +958,9 @@ EOF
 }
 
 # sweep_pins <SweepHealth> <SweepHealthReceiver> <SweepHealthRelay> <UnarchiveService> <ChooserActivity>
-#            <ProfileActivity> <manifest> -> 0 pass, 1 a pin failed.
+#            <ProfileActivity> <manifest> <NowhereApp> -> 0 pass, 1 a pin failed.
 sweep_pins() {
-  local bad=0 w rs rpost hpost s3 s1 sp joined osc gates stk rchk f
+  local bad=0 w rs rpost hpost s3 s1 sp joined osc gates stk rchk f rcl rrd orcv lit
   w=$(mktemp -p "$W"); watcher "$5" > "$w"
   rs=$(mktemp -p "$W"); member "$6" 'static org.json.JSONObject reportStatus(' > "$rs"
   rpost=$(mktemp -p "$W"); member "$2" 'static boolean post(' > "$rpost"
@@ -697,11 +972,16 @@ sweep_pins() {
   osc=$(member "$4" 'public int onStartCommand(')
   gates=$(member "$4" 'static boolean[] sweepHealthGates(')
   stk=$(member "$4" 'static boolean sweepStuck() {')
-  rchk=$(member "$2" 'static void check(Context ctx) {')
+  rchk=$(member "$2" 'static boolean check(Context ctx) {')
+  rcl=$(member "$4" 'static int sweepRestartClaim() {')
+  rrd=$(member "$4" 'static int sweepRestarts() {')
+  orcv=$(member "$2" 'public void onReceive(final Context ctx, Intent intent) {')
   if [ ! -s "$w" ] || [ ! -s "$rs" ] || [ ! -s "$rpost" ] || [ ! -s "$hpost" ] || [ -z "$s3" ] || [ -z "$s1" ] \
-     || [ -z "$sp" ] || [ -z "$joined" ] || [ -z "$osc" ] || [ -z "$gates" ] || [ -z "$rchk" ]; then
+     || [ -z "$sp" ] || [ -z "$joined" ] || [ -z "$osc" ] || [ -z "$gates" ] || [ -z "$rchk" ] || [ -z "$rcl" ] \
+     || [ -z "$rrd" ] || [ -z "$orcv" ]; then
     echo "  PIN   ERROR a sweep-health member was not found (watcher, reportStatus, post, postHealthNotice, step," \
-         "stepProgress, sweepAutoJoined, onStartCommand, sweepHealthGates, the receiver's check)" >&2
+         "stepProgress, sweepAutoJoined, onStartCommand, sweepHealthGates, the receiver's check, sweepRestartClaim," \
+         "sweepRestarts, onReceive)" >&2
     return 1
   fi
   if grep -qE 'android\.' "$1" || grep -qE '^import ' "$1"; then
@@ -750,7 +1030,57 @@ sweep_pins() {
      || ! grep -qF 'static final String CHANNEL = "nowhere.health";' "$2"; then
     echo "  PIN   P-S12 SweepHealthReceiver's channel differs from the health channel (id, name or description)" >&2; bad=1; fi
   [ "$(cat "$DIR"/*.java | grep -c '0x0A32')" = 1 ] && [ "$(cat "$DIR"/*.java | grep -c '0x0A33')" = 1 ] \
-    || { echo "  PIN   P-S13 the ids 0x0A32 and 0x0A33 are not each held once, by SweepHealth" >&2; bad=1; }
+    && [ "$(cat "$DIR"/*.java | grep -c '0x0A34')" = 1 ] && grep -qF 'RESTART_START_REQUEST = 0x0A34;' "$1" \
+    || { echo "  PIN   P-S13 the ids 0x0A32, 0x0A33 and 0x0A34 are not each held once, by SweepHealth" >&2; bad=1; }
+  # NWP-20270105-02: the two restart reads send exactly their literal, 2 s cap, through SweepHealth's parsers.
+  perl -0e '$_ = shift; exit(/return SweepHealth\.restartGranted\(DaemonSocket\.roundTrip\("AUTO-SWEEP-RESTART\\n", 2000\)\);/
+            && /catch \(Throwable \w+\) \{\s*return -1;\s*\}/ ? 0 : 1)' "$rcl" \
+    && perl -0e '$_ = shift; exit(/return SweepHealth\.restartsRead\(DaemonSocket\.roundTrip\("GET-SWEEP-RESTARTS\\n", 2000\)\);/
+            && /catch \(Throwable \w+\) \{\s*return -1;\s*\}/ ? 0 : 1)' "$rrd" \
+    || { echo "  PIN   P-S15 sweepRestartClaim or sweepRestarts does not send its literal with a 2000 cap through restartGranted / restartsRead" >&2; bad=1; }
+  # killProcess only in sExit's default; sExit runs once, after the PendingResult finish. NWP-20261224-23: the stop is
+  # its own statement between the two, so the broadcast is finished before it and the exit is the next thing after it.
+  if [ "$(grep -c 'killProcess' "$2")" != 1 ] \
+     || ! grep -qF 'static Runnable sExit = () -> android.os.Process.killProcess(android.os.Process.myPid());' "$2" \
+     || [ "$(grep -c 'sExit\.run()' "$2")" != 1 ] \
+     || ! perl -0e '$_ = shift; exit(/\} finally \{\s*pr\.finish\(\);\s*\}\s*(\/\/[^\n]*\s*)?if \(restart\) sStopSweepService\.accept\(ctx\);\s*(\/\/[^\n]*\s*)?if \(restart\) sExit\.run\(\);/ ? 0 : 1)' "$orcv"; then
+    echo "  PIN   P-S16 killProcess is not only in sExit's default, or sExit does not run once, after pr.finish() and the sweep service's stop" >&2; bad=1; fi
+  # The lane and the pass slot are plain static fields: a new process starts with them free (no file or daemon read).
+  if ! grep -qxF '    private static final OwnedLock MAT_LOCK = new OwnedLock();' "$4" \
+     || ! grep -qxF '    static volatile Thread SWEEP_THREAD;' "$4" \
+     || [ -n "$(grep -oE 'SWEEP_THREAD = [^;]*;' "$4" | grep -vE '^SWEEP_THREAD = (Thread\.currentThread\(\)|null);$')" ]; then
+    echo "  PIN   P-S17 MAT_LOCK or SWEEP_THREAD is not a plain static declaration (or SWEEP_THREAD is set from elsewhere)" >&2; bad=1; fi
+  # NWP-20270106-01: a granted restart arms one start and nothing else arms or starts anything. The granted branch is the
+  # cancel, the log line, one sStartAfterRestart.accept( and the return; the receiver names an alarm only inside that
+  # hook's default, exact in a try whose catch logs and falls back; its foreground-service PendingIntents are the Fix and
+  # this start; NowhereApp starts no sweep at process birth. (Before: the restart schedules nothing.)
+  if ! perl -0e '$_ = shift; exit(/if \(SweepHealth\.claimRestart\(offer\) && UnarchiveService\.sweepRestartClaim\(\) > 0\) \{\n((?:(?!\n            \}\n).)*?)\n            \}\n/s
+                && $1 =~ /\A\s*synchronized \(LOCK\) \{\s*cancel\(ctx\);\s*sPosted = SweepHealth\.NONE;\s*\}\s*android\.util\.Log\.i\("NowhereChooser", "sweep health: stuck pass, restarting the chooser process"\);\s*sStartAfterRestart\.accept\(ctx\);[^\n]*\n\s*return true;\s*\z/ ? 0 : 1)' "$rchk" \
+     || [ "$(grep -oF 'sStartAfterRestart.accept(' "$2" | wc -l)" != 1 ] \
+     || ! perl -0ne 'exit 1 unless s/^    static java\.util\.function\.Consumer<Context> sStartAfterRestart = ctx -> \{\n(.*?)^    \};\n//ms;
+                     my $h = $1; exit 1 if /AlarmManager|setExact|AllowWhileIdle/;
+                     exit($h =~ /try \{\s*am\.setExactAndAllowWhileIdle\([^;]*\);\s*\} catch \(Throwable \w+\) \{\s*android\.util\.Log\.w\([^;]*\);\s*am\.setAndAllowWhileIdle\([^;]*\);\s*\}/ ? 0 : 1)' "$2" \
+     || grep -qE 'getService\(|getBroadcast\(' "$2" \
+     || [ "$(grep -oF 'getForegroundService(' "$2" | wc -l)" != 2 ] \
+     || grep -qE 'UnarchiveService|EXTRA_SWEEP' "$8"; then
+    echo "  PIN   P-S18 the granted restart does not arm exactly one start through sStartAfterRestart, something else names an alarm or a start, or NowhereApp starts the sweep" >&2; bad=1; fi
+  # NWP-20270106-01: the armed start runs the sweep only: the extra the cases use is the real one, and the real service's
+  # netRekick branch sweeps not by hand and returns before any switch-landing work.
+  lit=$(grep -E '^    static final String EXTRA_NET_REKICK = "[^"]*";$' "$SELF")
+  if [ -z "$lit" ] || ! grep -qxF -- "$lit" "$4" \
+     || ! perl -0e '$_ = shift; exit 1 unless /netRekick = intent != null && intent\.getBooleanExtra\(EXTRA_NET_REKICK, false\);/;
+                exit 1 unless /\n                if \(netRekick\) \{\n(.*?)\n                \}\n/s;
+                my ($b, $end) = ($1, $+[0]); my ($l, $d) = (index($_, "LANDING.set("), index($_, "DiscardNoticeActivity.check"));
+                exit($b =~ /try \{ sweepAutoJoined\(false\); \}/ && $b =~ /\n                    return;\z/
+                     && $l >= $end && $d >= $end ? 0 : 1)' "$osc"; then
+    echo "  PIN   P-S19 EXTRA_NET_REKICK differs from the cases' literal, or its branch does not run sweepAutoJoined(false) and return before the switch-landing work" >&2; bad=1; fi
+  # NWP-20261224-23: the receiver stops one service and only in sStopSweepService's default: UnarchiveService, with an
+  # intent that carries nothing, in a try whose catch only logs. The hook is called once (P-S16 holds where).
+  if [ "$(grep -oF 'stopService(' "$2" | wc -l)" != 1 ] \
+     || [ "$(grep -oF 'sStopSweepService.accept(' "$2" | wc -l)" != 1 ] \
+     || ! perl -0ne 'exit 1 unless /^    static java\.util\.function\.Consumer<Context> sStopSweepService = ctx -> \{\n(.*?)^    \};\n/ms;
+                     exit($1 =~ /\A\s*try \{\s*boolean found = ctx\.stopService\(new Intent\(ctx, UnarchiveService\.class\)\);\s*android\.util\.Log\.i\([^;]*\);\s*\} catch \(Throwable \w+\) \{\s*android\.util\.Log\.w\([^;]*\);\s*\}\s*\z/ ? 0 : 1)' "$2"; then
+    echo "  PIN   P-S20 the receiver does not stop exactly one service, UnarchiveService with a bare intent, once through sStopSweepService, or a failed stop is not only logged" >&2; bad=1; fi
   return "$bad"
 }
 
@@ -803,7 +1133,7 @@ RUNS="media sweep"
 suite() {
   local p q r=0 s=0
   pins "$MH" "$MR" "$CH" "$PA" "$MF"; p=$?
-  sweep_pins "$SH" "$SR" "$SL" "$US" "$CH" "$PA" "$MF"; q=$?
+  sweep_pins "$SH" "$SR" "$SL" "$US" "$CH" "$PA" "$MF" "$NA"; q=$?
   case " $RUNS " in *" media "*) run "$MH" "$MR"; r=$? ;; esac
   case " $RUNS " in *" sweep "*) sweep_run "$SH" "$SR" "$SL"; s=$? ;; esac
   if [ "$r" = 3 ] || [ "$s" = 3 ]; then return 3; fi
@@ -817,17 +1147,17 @@ suite || { echo "FAILED"; exit 1; }
 
 echo "== mutations (each must be CONVICTED by the assertion named -- one that does not apply or compile proves nothing)"
 fails=0
-# mut <label> <mh|mr|ch|pa|sh|sr|us> <perl-expr> <the output text that must convict it>
+# mut <label> <mh|mr|ch|pa|sh|sr|us|na> <perl-expr> <the output text that must convict it>
 mut() {
   local d src m rc
-  local MH="$MH" MR="$MR" CH="$CH" PA="$PA" SH="$SH" SR="$SR" US="$US" RUNS
+  local MH="$MH" MR="$MR" CH="$CH" PA="$PA" SH="$SH" SR="$SR" US="$US" NA="$NA" RUNS
   d=$(mktemp -d -p "$W")
-  case "$2" in mh) src="$MH" ;; mr) src="$MR" ;; ch) src="$CH" ;; pa) src="$PA" ;; sh) src="$SH" ;; sr) src="$SR" ;; us) src="$US" ;;
+  case "$2" in mh) src="$MH" ;; mr) src="$MR" ;; ch) src="$CH" ;; pa) src="$PA" ;; sh) src="$SH" ;; sr) src="$SR" ;; us) src="$US" ;; na) src="$NA" ;;
     *) echo "  ERROR     $1 -- unknown target $2"; fails=$((fails+1)); return ;; esac
   m="$d/$(basename "$src")"
   if ! perl -0pe "$3" "$src" > "$m" || [ ! -s "$m" ]; then echo "  ERROR     $1 -- perl failed on the mutation"; fails=$((fails+1)); return; fi
   if cmp -s "$src" "$m"; then echo "  INERT     $1 -- the mutation changed nothing"; fails=$((fails+1)); return; fi
-  case "$2" in mh) MH="$m" ;; mr) MR="$m" ;; ch) CH="$m" ;; pa) PA="$m" ;; sh) SH="$m" ;; sr) SR="$m" ;; us) US="$m" ;; esac
+  case "$2" in mh) MH="$m" ;; mr) MR="$m" ;; ch) CH="$m" ;; pa) PA="$m" ;; sh) SH="$m" ;; sr) SR="$m" ;; us) US="$m" ;; na) NA="$m" ;; esac
   case "$2" in mh|mr) RUNS="media" ;; sh|sr) RUNS="sweep" ;; *) RUNS="" ;; esac
   suite > "$d/out" 2>&1; rc=$?
   if [ "$rc" = 3 ]; then echo "  BROKEN    $1 -- the mutant did not compile"; fails=$((fails+1))
@@ -869,5 +1199,38 @@ mut "S16 stuck is ignored, never SIGN_OUT_ONLY" sh 's/else if \(now - stuckSince
 mut "S17 SIGN_OUT_ONLY still adds the Fix action" sr 's/if \(offer != SweepHealth\.SIGN_OUT_ONLY\) \{/if (offer != SweepHealth.NONE) {/' '--- FAIL SIGN_OUT_ONLY posts BODY_STILL with exactly one action'
 mut "S18 sweepStuck drops the SWEEP_THREAD test" us 's/return SweepStall\.abandoned\(\) && SWEEP_THREAD != null;/return SweepStall.abandoned();/' 'PIN   P-S14 sweepStuck() does not read'
 mut "S19 the receiver passes false" sr 's/boolean stuck = UnarchiveService\.sweepStuck\(\);/boolean stuck = false;/' 'PIN   P-S14 sweepStuck() does not read'
-mut "S20 a not-stuck check keeps the stuck start" sh 's/if \(!stuck\) stuckSince = UNSET;/if (!stuck) { }/' '--- FAIL H12 stuck at 20 min'
+mut "S20 a not-stuck check keeps the stuck start" sh 's/if \(!stuck\) \{ stuckSince = UNSET; restartAsked = false; \}/if (!stuck) { restartAsked = false; }/' '--- FAIL H12 stuck at 20 min'
+# the stuck pass's restart (NWP-20270105-02)
+mut "S21 claimRestart ignores restartAsked" sh 's/if \(offer != SIGN_OUT_ONLY \|\| restartAsked\) return false;/if (offer != SIGN_OUT_ONLY) return false;/' '--- FAIL H15 claimRestart: once at the first SIGN_OUT_ONLY'
+mut "S22 restartGranted accepts LIMIT" sh 's/int n = oneDigit\(reply, "OK "\);/int n = reply != null \&\& reply.startsWith("LIMIT ") ? oneDigit(reply, "LIMIT ") : oneDigit(reply, "OK ");/' '--- FAIL H16 restartGranted'
+mut "S23 the claim result unchecked, a LIMIT restarts" sr 's/UnarchiveService\.sweepRestartClaim\(\) > 0\) \{/(UnarchiveService.sweepRestartClaim() > 0 || true)) {/' '--- FAIL restart LIMIT'
+mut "S24 sExit runs before pr.finish()" sr 's/\n[ \t]*\/\/ NWP-20270105-02: the broadcast is finished before the process ends\.\n[ \t]*if \(restart\) sExit\.run\(\);//; s/(\} finally \{\n([ \t]*))pr\.finish\(\);/$1if (restart) sExit.run();\n$2pr.finish();/' '--- FAIL restart granted: cancel, armed, finish, stop, exit in that order'
+mut "S25 the restart skips the cancel" sr 's/cancel\(ctx\);\n([ \t]*sPosted = SweepHealth\.NONE;\n[ \t]*\}\n[ \t]*android\.util\.Log\.i\("NowhereChooser", "sweep health: stuck pass)/$1/' '--- FAIL restart granted: cancel, armed, finish, stop, exit in that order'
+mut "S26 reportValue drops restarts" sh 's/ \+ " restarts=" \+ restarts;/;/' '--- FAIL H11 reportValue carries only the fixed fields'
+mut "S27 restartAsked not cleared with stuckSince" sh 's/if \(!stuck\) \{ stuckSince = UNSET; restartAsked = false; \}/if (!stuck) { stuckSince = UNSET; }/' '--- FAIL H15 claimRestart: once at the first SIGN_OUT_ONLY'
+mut "S28 the hook is also called on a LIMIT" sr 's/(\n([ \t]*)show\(ctx, offer\);\n)/\n$2if (offer == SweepHealth.SIGN_OUT_ONLY) sStartAfterRestart.accept(ctx);$1/' '--- FAIL restart LIMIT'
+mut "S29 a granted restart arms no start" sr 's/[ \t]*sStartAfterRestart\.accept\(ctx\);[^\n]*\n//' '--- FAIL restart granted: arms exactly one alarm and starts no service itself'
+mut "S30 claimRestart also claims FIX_AND_SIGN_OUT" sh 's/if \(offer != SIGN_OUT_ONLY \|\| restartAsked\) return false;/if (offer < FIX_AND_SIGN_OUT || restartAsked) return false;/' '--- FAIL H15 never for NONE, FIX_ONLY or FIX_AND_SIGN_OUT'
+# the one start after a granted restart (NWP-20270106-01)
+mut "S31 the hook is called twice" sr 's/([ \t]*sStartAfterRestart\.accept\(ctx\);[^\n]*\n)/$1$1/' '--- FAIL restart granted: arms exactly one alarm and starts no service itself'
+mut "S32 the start is by hand" sr 's/(putExtra\(UnarchiveService\.EXTRA_NET_REKICK, true\))/$1.putExtra(UnarchiveService.EXTRA_BY_HAND, true)/' '--- FAIL the armed start: the foreground sweep-only start'
+mut "S33 the start loses EXTRA_NET_REKICK" sr 's/\n\s*\.putExtra\(UnarchiveService\.EXTRA_NET_REKICK, true\)//' '--- FAIL the armed start: the foreground sweep-only start'
+mut "S34 getService instead of getForegroundService" sr 's/getForegroundService\(ctx,(\s*SweepHealth\.RESTART_START_REQUEST)/getService(ctx,$1/' '--- FAIL the armed start: the foreground sweep-only start'
+mut "S35 an inexact alarm only" sr 's/am\.setExactAndAllowWhileIdle\(/am.setAndAllowWhileIdle(/' '--- FAIL the armed start: one exact ELAPSED_REALTIME_WAKEUP alarm'
+mut "S36 no fallback when the exact alarm is refused" sr 's/(the start is armed inexact"\);\n)[ \t]*am\.setAndAllowWhileIdle\([^\n]*\n/$1/' '--- FAIL exact alarm refused: one inexact alarm'
+mut "S37 the restart also starts the service directly" sr 's/([ \t]*sStartAfterRestart\.accept\(ctx\);[^\n]*\n)/$1                ctx.startForegroundService(restartStartIntent(ctx));\n/' 'PIN   P-S3 SweepHealthReceiver starts'
+mut "S38 the start is not one shot" sr 's/android\.app\.PendingIntent\.FLAG_ONE_SHOT \| //' '--- FAIL the armed start: the foreground sweep-only start'
+mut "S39 the start is armed after the exit" sr 's/[ \t]*sStartAfterRestart\.accept\(ctx\);[^\n]*\n//; s/if \(restart\) sExit\.run\(\);/if (restart) { sExit.run(); sStartAfterRestart.accept(ctx); }/' '--- FAIL restart granted: cancel, armed, finish, stop, exit in that order'
+mut "S40 the process birth starts the sweep" na 's/(super\.onCreate\(\);\n)/$1        startForegroundService(new android.content.Intent(this, UnarchiveService.class).putExtra(UnarchiveService.EXTRA_SWEEP, true));\n/' 'PIN   P-S18 the granted restart does not arm exactly one start'
+mut "S41 the re-kick branch falls through to the switch-landing" us 's/(auto sweep \(re-kick\)", t\); \}\n[ \t]*finally \{ workerDone\(\); \}\n)[ \t]*return;\n/$1/' 'PIN   P-S19 EXTRA_NET_REKICK differs'
+mut "S42 a failed arm escapes and the process does not end" sr 's/(could not be armed"\);\n)/$1            throw new IllegalStateException(t);\n/' '--- FAIL exact and inexact refused'
+# the sweep service is stopped before the exit (NWP-20261224-23)
+mut "S43 the restart does not stop the sweep service" sr 's/[ \t]*if \(restart\) sStopSweepService\.accept\(ctx\);\n//' '--- FAIL restart granted: cancel, armed, finish, stop, exit in that order'
+mut "S44 the stop runs after the exit" sr 's/([ \t]*if \(restart\) sStopSweepService\.accept\(ctx\);\n)([ \t]*\/\/[^\n]*\n[ \t]*if \(restart\) sExit\.run\(\);\n)/$2$1/' '--- FAIL restart granted: cancel, armed, finish, stop, exit in that order'
+mut "S45 the stop runs before pr.finish()" sr 's/[ \t]*if \(restart\) sStopSweepService\.accept\(ctx\);\n//; s/(\} finally \{\n([ \t]*))pr\.finish\(\);/$1if (restart) sStopSweepService.accept(ctx);\n$2pr.finish();/' '--- FAIL restart granted: cancel, armed, finish, stop, exit in that order'
+mut "S46 the stop also runs on a LIMIT" sr 's/(\n([ \t]*)show\(ctx, offer\);\n)/\n$2if (offer == SweepHealth.SIGN_OUT_ONLY) sStopSweepService.accept(ctx);$1/' '--- FAIL restart LIMIT: the sweep service is not stopped'
+mut "S47 a failed stop escapes and the process does not end" sr 's/(could not be stopped before the restart"\);\n)/$1            throw new IllegalStateException(t);\n/' '--- FAIL the stop refused'
+mut "S48 the stop carries the sweep extras" sr 's/ctx\.stopService\(new Intent\(ctx, UnarchiveService\.class\)\)/ctx.stopService(restartStartIntent(ctx))/' '--- FAIL the stop: one stop, of UnarchiveService in this user, with no action and no extras'
+mut "S49 the stop runs at every check, granted or not" sr 's/if \(restart\) (sStopSweepService\.accept\(ctx\);)/$1/' '--- FAIL fresh process: a new loader starts with the walk free'
+mut "S50 the stop is also made outside the hook" sr 's/([ \t]*)(if \(restart\) sStopSweepService\.accept\(ctx\);\n)/$1$2$1if (restart) ctx.stopService(new Intent(ctx, UnarchiveService.class));\n/' 'PIN   P-S20 the receiver does not stop exactly one service'
 [ "$fails" -eq 0 ] && echo "== all mutations convicted" || { echo "== $fails mutation(s) not convicted"; exit 1; }

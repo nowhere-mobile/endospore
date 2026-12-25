@@ -1,6 +1,9 @@
 package com.nowhere.chooser;
 
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -22,13 +25,20 @@ import java.util.function.LongFunction;
  *
  * THE REPLY (core/agent/discard_notice.go): GET-DISCARD-NOW and GET-DISCARD-NOTICE answer one line per entry,
  * "<unit>\t<won>\t<lost>\t<minute>", then END; or NONE; or ERR. won and lost are "" when the label is the same as
- * this device's or unknown: the agent applies the 2026-09-12 comparison, this class only renders "" as
- * {@link #OTHER_DEVICE} (a #sys card says {@link #ONE_OF_YOUR_DEVICES} and {@link #ANOTHER_DEVICE}, see SYS UNIT).
+ * this device's or unknown: the agent applies the 2026-09-12 comparison, this class only renders "": the notification
+ * as {@link #OTHER_DEVICE}, the sign-in card as {@link #ANOTHER_DEVICE}.
  * A reply without its END line is incomplete and reads as no entries. One bad line is dropped; the others stay.
  *
+ * THE SIGN-IN CARD (NWP-20270106-05, decision 2026-12-22 "the sign-in card for changes that were not kept is one short
+ * block per event, not one sentence per app"): the entries that share the losing device and the minute are one
+ * {@link Event}, newest first. Each block is a lead sentence with the date first ({@link #lead}), the losing device
+ * ({@link #heading}) and one list line ({@link #shortLine}) that a tap replaces with {@link #expandedList}. The card
+ * names only the losing device. An {@link Event} holds no won label, so the card cannot call the reading device "your
+ * other device". An empty lost label is {@link #ANOTHER_DEVICE}: the loser can be the reading device itself.
+ *
  * THE NOTIFICATION (NWP-20261230-22, backlog row "The "Changes not kept" notification names no apps and no phone,
- * though the sign-in card does"): one sentence per entry, in reply order, each on its own line, built by the card's own
- * sentence code ({@link #appKept}, {@link #recordKept}; a #sys unit its own {@link #sysNotKept}). GET-DISCARD-NOW is
+ * though the sign-in card does"): one sentence per entry, in reply order, each on its own line ({@link #appKept},
+ * {@link #recordKept}, and for a #sys unit {@link #sysNotKept}). GET-DISCARD-NOW is
  * this device's own discard list, so the device that lost the changes is {@link #THIS_DEVICE}, never device(lost). At
  * most {@link #NOTIFICATION_LINES} entries, then {@link #MORE}.
  *
@@ -42,17 +52,17 @@ import java.util.function.LongFunction;
  * on every save whether or not they changed, so its words claim no change: they say whose copy was kept and that
  * account changes made on the losing device in that session are not kept. A refused #sys push never advances the
  * session's base, so every later #sys save of that session is refused too: the words never promise a later save. Its
- * words never take an app label. The card says {@link #ANOTHER_DEVICE} for an empty lost label, never
- * {@link #OTHER_DEVICE}: the agent sends lost "" when the loser is the reading device itself. Any other "#sys..."
+ * words never take an app label. The card lists it as {@link #YOUR_ACCOUNTS}. Any other "#sys..."
  * unit ("#sys:1", "#system") is no unit and its line drops alone; a chooser older than this drops the #sys line.
  *
- * Every word a user sees is here. They are drafts for the release check (decision 2026-11-20). "device", never
- * "phone": the other device can be any Nowhere device.
+ * Every word a user sees is here. The notification's are drafts for the release check (decision 2026-11-20) and say
+ * "device", never "phone": the other device can be any Nowhere device. The card's are the 2026-12-22 decision's own
+ * sentences, and those say "phones".
  */
 final class DiscardNoticeCopy {
     private DiscardNoticeCopy() {}
 
-    // ---- New words (drafts: Chester checks them on the release candidate).
+    // ---- The notification's words, and the words both surfaces use.
     static final String TITLE = "Changes not kept";
     static final String CHANNEL_NAME = "Changes not kept";
     static final String OK_BUTTON = "OK";
@@ -69,10 +79,27 @@ final class DiscardNoticeCopy {
     static final String EVENT_EDIT = "calendar event edit";
     /** The #sys unit's subject: the profile's accounts, never an account name. */
     static final String YOUR_ACCOUNTS = "Your accounts";
-    /** A #sys card's won label that is "". */
-    static final String ONE_OF_YOUR_DEVICES = "one of your devices";
-    /** A #sys card's lost label that is "": it can be the reading device itself, so never "your other device". */
+
+    // ---- The sign-in card's words (decision 2026-12-22, verbatim).
+    static final String CARD_TITLE = "Some changes weren't kept";
+    /** The date and the time of the event. */
+    static final String CARD_LEAD = "On %s at %s this profile was in use on two phones at once.";
+    /** Said once, after the newest event's lead. */
+    static final String CARD_ONE_COPY = "Where both phones changed the same app, only one copy could be kept.";
+    static final String CARD_HEADING = "Not kept from %s:";
+    static final String CARD_CLOSING = "Nothing is wrong now, and nothing else was affected.";
+    /** A lost label that is "": it can be the reading device itself, so never "your other device". */
     static final String ANOTHER_DEVICE = "another device";
+    /** The items a list does not name. */
+    static final String CARD_MORE = "%d more";
+    /** The list line of an event with nothing it may name. PROPOSED: the 2026-12-22 card has no line for it. */
+    static final String CARD_ONE_APP = "1 app";
+    static final String CARD_APPS = "%d apps";
+    /** The most items a list line names. */
+    static final int CARD_NAMES = 3;
+    /** Packages no user recognises: counted in the list line, named only in the expanded list. */
+    static final Set<String> SYSTEM_PARTS = new HashSet<>(Arrays.asList(
+            "com.android.providers.contacts", "com.android.providers.calendar", "com.android.providers.telephony"));
 
     /** The most entries the notification says one by one. */
     static final int NOTIFICATION_LINES = 8;
@@ -176,20 +203,25 @@ final class DiscardNoticeCopy {
         return Integer.parseInt(u.substring(u.indexOf(':') + 1)); // at most five digits: no overflow
     }
 
-    /** Whether a record unit counts one edit: the words then take the singular. */
-    private static boolean oneEdit(String unit) {
-        return recordCount(unit) == 1;
+    /** Whether n edits are one edit: the words then take the singular. */
+    private static boolean oneEdit(long n) {
+        return n == 1;
     }
 
-    /** A record unit's edits as the words say them: "1 contact edit", "4 contact edits". */
+    /** n edits of a record kind as the words say them: "1 contact edit", "4 contact edits". */
+    private static String edits(String kind, long n) {
+        String noun = "contact".equals(kind) ? CONTACT_EDIT : EVENT_EDIT;
+        return oneEdit(n) ? "1 " + noun : n + " " + noun + "s";
+    }
+
+    /** A record unit's edits as the words say them. */
     private static String recordEdits(String unit) {
-        String noun = "contact".equals(recordKind(unit)) ? CONTACT_EDIT : EVENT_EDIT;
-        return oneEdit(unit) ? "1 " + noun : recordCount(unit) + " " + noun + "s";
+        return edits(recordKind(unit), recordCount(unit));
     }
 
     /** The verb that agrees with recordEdits(unit). */
     private static String recordWas(String unit) {
-        return oneEdit(unit) ? " was" : " were";
+        return oneEdit(recordCount(unit)) ? " was" : " were";
     }
 
     /** A label as the agent sends it: any text without a control character; "" is a label (not named). */
@@ -224,9 +256,9 @@ final class DiscardNoticeCopy {
         return n;
     }
 
-    // ---- Words.
+    // ---- The notification's words.
 
-    /** A device label as the words say it: the label, or "your other device" for "". */
+    /** A device label as the notification says it: the label, or "your other device" for "". */
     static String device(String label) {
         return (label == null || label.isEmpty()) ? OTHER_DEVICE : label;
     }
@@ -243,8 +275,8 @@ final class DiscardNoticeCopy {
         return new ArrayList<>(u);
     }
 
-    /** A minute as the words show it: DateFormat MEDIUM date, SHORT time, in zone (DiscardNoticeActivity.when's
-     *  format; the receiver passes the session's default zone). */
+    /** A minute as the notification shows it: DateFormat MEDIUM date, SHORT time, in zone (the receiver passes the
+     *  session's default zone). */
     static String when(long minute, java.util.TimeZone zone) {
         java.text.DateFormat df = java.text.DateFormat.getDateTimeInstance(
                 java.text.DateFormat.MEDIUM, java.text.DateFormat.SHORT);
@@ -267,8 +299,8 @@ final class DiscardNoticeCopy {
         return b.toString();
     }
 
-    /** The notification's sentence for one entry of this device's own discards: the card's sentence with
-     *  {@link #THIS_DEVICE} as the device that lost the changes. A record or #sys unit never takes appLabel. */
+    /** The notification's sentence for one entry of this device's own discards, with {@link #THIS_DEVICE} as the
+     *  device that lost the changes. A record or #sys unit never takes appLabel. */
     static String notificationLine(String unit, String appLabel, String won, String time) {
         if (sysUnit(unit)) return sysNotKept(won, time);
         if (recordKind(unit) == null) {
@@ -277,37 +309,13 @@ final class DiscardNoticeCopy {
         return recordKept(unit, won, THIS_DEVICE, time);
     }
 
-    /** The sign-in card's sentence for one entry of the stored notice. A record unit says its count and kind and the
-     *  device that lost the edits (the notice can hold a third device's loss), never an app label; a package goes to
-     *  the app sentence below; #sys goes to its own sentence ({@link #sysCard}), never through an app label. */
-    static String cardLine(String unit, String appLabel, String won, String lost, String time) {
-        if (sysUnit(unit)) return sysCard(won, lost, time);
-        if (recordKind(unit) == null) return cardLine(appLabel, won, lost, time);
-        boolean noWon = won == null || won.isEmpty(), noLost = lost == null || lost.isEmpty();
-        if (noWon && noLost) {
-            return recordEdits(unit) + recordWas(unit) + " changed on two of your devices at once. One copy was kept and"
-                    + " the other's changes were discarded (" + time + ").";
-        }
-        return recordKept(unit, won, device(lost), time);
-    }
-
-    /** The sign-in card's sentence for one app entry. time is the formatted minute. */
-    static String cardLine(String appLabel, String won, String lost, String time) {
-        boolean noWon = won == null || won.isEmpty(), noLost = lost == null || lost.isEmpty();
-        if (noWon && noLost) {
-            return app(appLabel) + " was changed on two of your devices at once. One copy was kept and the other's"
-                    + " changes were discarded (" + time + ").";
-        }
-        return appKept(appLabel, won, device(lost), time);
-    }
-
-    /** The app sentence the card and the notification share. lostWords is the losing device as the words say it. */
+    /** The notification's app sentence. lostWords is the losing device as the words say it. */
     private static String appKept(String appLabel, String won, String lostWords, String time) {
         return app(appLabel) + " was changed on two devices at once. The copy from " + device(won)
                 + " was kept and the changes made on " + lostWords + " were discarded (" + time + ").";
     }
 
-    /** The record sentence the card and the notification share. lostWords is the losing device as the words say it. */
+    /** The notification's record sentence. lostWords is the losing device as the words say it. */
     private static String recordKept(String unit, String won, String lostWords, String time) {
         return recordEdits(unit) + " made on " + lostWords + recordWas(unit) + " not kept. The copy from "
                 + device(won) + " is kept (" + time + ").";
@@ -321,13 +329,128 @@ final class DiscardNoticeCopy {
                 + " in this session will not be kept (" + time + ").";
     }
 
-    /** The sign-in card's #sys sentence. An empty won is "one of your devices"; an empty lost is "another device",
-     *  never "your other device": the agent sends lost "" when the loser is the reading device itself. */
-    private static String sysCard(String won, String lost, String time) {
-        String w = (won == null || won.isEmpty()) ? ONE_OF_YOUR_DEVICES : won;
-        String l = (lost == null || lost.isEmpty()) ? ANOTHER_DEVICE : lost;
-        return YOUR_ACCOUNTS + " were saved by " + w + " first, so account changes made on " + l
-                + " in that session were not kept (" + time + ").";
+    // ---- The sign-in card, one block per event (NWP-20270106-05).
+
+    /** The changes one device lost in one minute: its label ("" = not named), the minute and the distinct units, in
+     *  reply order. It holds no won label. */
+    static final class Event {
+        final String lost;
+        final long minute;
+        final Set<String> units = new LinkedHashSet<>();
+
+        Event(String lost, long minute) {
+            this.lost = lost;
+            this.minute = minute;
+        }
+    }
+
+    /** The events of es: the entries that share the lost label and the minute, newest first, ties in reply order. */
+    static List<Event> events(List<Entry> es) {
+        Map<String, Event> by = new LinkedHashMap<>();
+        for (Entry e : es) {
+            String key = e.minute + "\t" + e.lost;
+            Event ev = by.get(key);
+            if (ev == null) by.put(key, ev = new Event(e.lost, e.minute));
+            ev.units.add(e.unit);
+        }
+        List<Event> out = new ArrayList<>(by.values());
+        out.sort((a, b) -> Long.compare(b.minute, a.minute)); // a stable sort
+        return out;
+    }
+
+    /** An event's lead: its date and time in zone, and for the newest event {@link #CARD_ONE_COPY} too. The date says
+     *  its year only when that is not nowMs's year (PROPOSED: the 2026-12-22 card shows no year). */
+    static String lead(Event ev, boolean newest, java.util.TimeZone zone, long nowMs) {
+        java.util.Date at = new java.util.Date(minuteMs(ev.minute));
+        boolean thisYear = year(at.getTime(), zone) == year(nowMs, zone);
+        java.text.DateFormat date = new java.text.SimpleDateFormat(thisYear ? "MMM d" : "MMM d, yyyy",
+                java.util.Locale.getDefault());
+        java.text.DateFormat time = java.text.DateFormat.getTimeInstance(java.text.DateFormat.SHORT);
+        date.setTimeZone(zone);
+        time.setTimeZone(zone);
+        String s = String.format(java.util.Locale.ROOT, CARD_LEAD, date.format(at), time.format(at));
+        return newest ? s + " " + CARD_ONE_COPY : s;
+    }
+
+    private static int year(long ms, java.util.TimeZone zone) {
+        java.util.Calendar c = new java.util.GregorianCalendar(zone);
+        c.setTimeInMillis(ms);
+        return c.get(java.util.Calendar.YEAR);
+    }
+
+    /** An event's heading: the device whose changes were not kept. */
+    static String heading(Event ev) {
+        String l = (ev.lost == null || ev.lost.isEmpty()) ? ANOTHER_DEVICE : ev.lost;
+        return String.format(java.util.Locale.ROOT, CARD_HEADING, l);
+    }
+
+    /** An event's list items. A record kind is one item and so is #sys. */
+    private static final class Items {
+        /** What the list line may name: the labelled apps, then the record kinds, then the accounts. */
+        final List<String> named = new ArrayList<>();
+        /** The labels of the {@link #SYSTEM_PARTS} that have one. */
+        final List<String> system = new ArrayList<>();
+        /** Packages, system parts included, with no label this user can read. */
+        int unlabelled;
+
+        int total() {
+            return named.size() + system.size() + unlabelled;
+        }
+    }
+
+    /** labels holds the app label of a package unit (absent, null or blank: not readable). */
+    private static Items items(Event ev, Map<String, String> labels) {
+        Items it = new Items();
+        long contacts = 0, calendar = 0;
+        boolean sys = false;
+        for (String u : ev.units) {
+            if (packageUnit(u)) {
+                String l = labels.get(u);
+                if (l == null || l.trim().isEmpty()) it.unlabelled++;
+                else (SYSTEM_PARTS.contains(u) ? it.system : it.named).add(l);
+            } else if (sysUnit(u)) {
+                sys = true;
+            } else if ("contact".equals(recordKind(u))) {
+                contacts += recordCount(u);
+            } else {
+                calendar += recordCount(u);
+            }
+        }
+        if (contacts > 0) it.named.add(edits("contact", contacts));
+        if (calendar > 0) it.named.add(edits("event", calendar));
+        if (sys) it.named.add(YOUR_ACCOUNTS);
+        return it;
+    }
+
+    private static String more(int n) {
+        return String.format(java.util.Locale.ROOT, CARD_MORE, n);
+    }
+
+    /** An event's list line: at most {@link #CARD_NAMES} names and a count of every other item. System parts and
+     *  unlabelled packages are only counted. With nothing to name: "1 app" or "<n> apps". */
+    static String shortLine(Event ev, Map<String, String> labels) {
+        Items it = items(ev, labels);
+        int total = it.total(), shown = Math.min(it.named.size(), CARD_NAMES), rest = total - shown;
+        if (shown == 0) return total == 1 ? CARD_ONE_APP : String.format(java.util.Locale.ROOT, CARD_APPS, total);
+        List<String> parts = new ArrayList<>(it.named.subList(0, shown));
+        String last = rest > 0 ? more(rest) : parts.remove(shown - 1);
+        return parts.isEmpty() ? last : String.join(", ", parts) + " and " + last;
+    }
+
+    /** An event's expanded list, one item per line: every name, the labelled system parts, then "and <n> more" for
+     *  the packages with no label. */
+    static String expandedList(Event ev, Map<String, String> labels) {
+        Items it = items(ev, labels);
+        List<String> lines = new ArrayList<>(it.named);
+        lines.addAll(it.system);
+        if (it.unlabelled > 0) lines.add("and " + more(it.unlabelled));
+        return String.join("\n", lines);
+    }
+
+    /** Whether the expanded list names more than the list line does. */
+    static boolean expandable(Event ev, Map<String, String> labels) {
+        Items it = items(ev, labels);
+        return it.named.size() > CARD_NAMES || !it.system.isEmpty();
     }
 
     // ---- The immediate notification's progress, kept in the session user's no-backup dir.

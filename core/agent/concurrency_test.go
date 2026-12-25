@@ -30,11 +30,13 @@ func TestConcurrentSafeCmd(t *testing.T) {
 		// a progress poll during a login or materialise froze the very bar it was feeding.
 		"SEAL-STATUS", "GET-SYNC-STATUS", "GET-SWEEP", "AUTO-SWEEP", "AUTO-SWEEP-APP", "AUTO-SWEEP-STEP",
 		"SWEEP-PASS", "GET-SWEEP-PASS", // NWP-20261216-05: the first send of a sweep pass, and the gate's kick check
+		"AUTO-SWEEP-RESTART", "GET-SWEEP-RESTARTS", // NWP-20270105-01: a health check asks while a stuck pass holds sessionMu
 		"SET-SWEEP-HOLD", "GET-SWEEP-HOLD", // NWP-20261217-20: the sweep's Pause or Stop, in RAM under pendingReapMu
 		"PLACEHOLDER-OUTCOMES", // NWP-20261127-08: a sign-in sends it while it holds sessionMu
 		"TELINGEST-SEEN",       // NWP-20261129-02: a session whose seals hold sessionMu for minutes sends it
 		"HEAT-TRACE",           // NWP-20261227-21: the gate sends it beside materialises that hold sessionMu
 		"LANDING-CARD",         // NWP-20261227-30: the chooser sends it during a sweep's materialise
+		"BOOTWAKE-UPDATED",     // NWP-20270105-06: the chooser's package-broadcast worker sends it during a materialise
 		// NWP-20261117-27: one atomic read; a materialise or a sign-in holds sessionMu for minutes.
 		"GET-SEAL-LANDED",
 		"COLD-LOCK-STATUS",     // NWP-20261005-09: explains a lock queued behind a seal, which holds sessionMu

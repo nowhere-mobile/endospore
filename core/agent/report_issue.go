@@ -2093,6 +2093,7 @@ func handleReportIssue(conn net.Conn, dest, reqLine string) {
 	mergeSaveKinds(rep.Status, dest, deviceScope)      // NWP-20270103-05: session scope only, this session's records only
 	mergeMediaIO(rep.Status, dest, uid, deviceScope)   // NWP-20261205-08: session scope only, this session's uid only
 	mergeMediaZero(rep.Status, dest, uid, deviceScope) // NWP-20270102-05: session scope only, this session's uid only
+	mergeHomeRows(rep.Status, dest, uid, deviceScope)  // NWP-20270106-04: session scope only, this session's uid only
 	mergeCredChange(rep.Status, dest, deviceScope)     // NWP-20261208-05: session scope only, the signed-in profile only
 
 	if req.Preview {

@@ -806,18 +806,18 @@ func TestWifiRecoveryStoreBodyComplete(t *testing.T) {
 				t.Error("a body cut short did not fail")
 			}
 		}()
-		capGetMaxOpt("wr-cut", 0, true)
+		capGetMaxOpt(processCaps{}, "wr-cut", 0, true)
 	}()
 	if n := wrReads(h.o); n != 0 {
 		t.Fatalf("a failed body was noted as a completed read (reads=%d)", n)
 	}
-	if b, ok := capGetMaxOpt("wr-whole", 4, true); !ok || len(b) != 4 || wrReads(h.o) != 0 {
+	if b, ok := capGetMaxOpt(processCaps{}, "wr-whole", 4, true); !ok || len(b) != 4 || wrReads(h.o) != 0 {
 		t.Fatalf("a body cut at its bound was noted as complete (ok=%v len=%d reads=%d)", ok, len(b), wrReads(h.o))
 	}
-	if _, ok := capGetMaxOpt("wr-gone", 0, true); ok || wrReads(h.o) != 0 {
+	if _, ok := capGetMaxOpt(processCaps{}, "wr-gone", 0, true); ok || wrReads(h.o) != 0 {
 		t.Fatal("an absent object was noted as a completed read")
 	}
-	if b, ok := capGetMaxOpt("wr-whole", 0, true); !ok || string(b) != "0123456789" || wrReads(h.o) != 1 {
+	if b, ok := capGetMaxOpt(processCaps{}, "wr-whole", 0, true); !ok || string(b) != "0123456789" || wrReads(h.o) != 1 {
 		t.Fatalf("a whole cap-mode body was not noted (ok=%v reads=%d)", ok, wrReads(h.o))
 	}
 }

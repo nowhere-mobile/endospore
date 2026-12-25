@@ -29,6 +29,12 @@
 #   L14 the live launcher file absent after unload 3: raced, verifyabsent=1
 #   P1  the odrestore op calls shortcut_late in the has-code branch only, after keystore_register
 #   P2  shortcut_late runs exactly three unloads and shortcut_apply one (the open unload hazard: none added)
+#   G1  another live owner's two rows wiped at unload 3: both put back, guardput=2, one restart, the owner placed
+#   G2  rows wiped at unload 1 and raced at unload 2: still put back    G3  no wipe: guardput=0, no restart
+#   G4  no other live owner (the other one is waiting): today's tool calls    G5 the guard save exits 6: nosave, placed
+#   G6  one guard put exits 6: guardfail=1, the next guard owner still put   G7 no package on roam.log or stderr
+#   G8  P2 again: the guard adds no unload (NWP-20270105-07). G4 also holds a record file whose name has a newline;
+#   L8 and G7 check every fixture intent, the guard owners' included
 #
 #   bash test-shortcut-late.sh            # the cases + the source pin
 #   bash test-shortcut-late.sh --mutate   # ... plus mutants that must each CONVICT, under every shell
@@ -48,17 +54,38 @@ for s in bash sh dash mksh; do command -v "$s" >/dev/null 2>&1 && SHELLS="$SHELL
 echo "shells:$SHELLS"
 
 # The tool stub: an executable, because roamd runs it by path. It logs its call, notes whether the owner's package
-# file was already placed (rows first), makes a -wal beside the db on success, prints TOOLOUT and exits TOOLRC.
+# file was already placed (rows first), makes a -wal beside the db on success, and prints a name on stderr (as the real
+# tool can: G7). With no fake db ($FX/db.rows, one "<owner> ... <intent>" line per itemType=6 row) a put prints TOOLOUT
+# and exits TOOLRC. With one, save-shortcuts writes the rows of the listed owners (exit SAVERC), and put-shortcuts
+# appends each of the owner's lines whose intent (the last field) is not in the db, the rest dup (exit 6 for PUTFAIL).
 TOOL="$W/nowhere_seed_home"
 cat > "$TOOL" <<'EOF'
 #!/bin/sh
 echo "tool $*" >> "$CALLS"
 [ -e "$LIVE/packages/com.x.browser.xml" ] && echo "tool-after-placement" >> "$CALLS"
-[ "$1" = put-shortcuts ] || exit 2
-rc="${TOOLRC:-0}"
-[ "$rc" = 0 ] && : > "$2-wal"
-printf '%s\n' "${TOOLOUT:-put 1 dup 0 occupied 0 malformed 0}"
-exit "$rc"
+echo "seed_home: com.x.tool-stderr MyBankLabel" >&2
+case "$1" in
+  save-shortcuts)
+    [ "${SAVERC:-0}" = 0 ] || exit "$SAVERC"
+    [ -f "$FX/db.rows" ] || : > "$FX/db.rows"
+    awk 'FILENAME == ARGV[1] { o[$0] = 1; next } ($1 in o)' "$3" "$FX/db.rows" > "$4" || exit 4
+    : > "$2-wal"
+    echo "saved $(grep -c '' "$4") infolder 0 badowner 0 nofolder 0"; exit 0 ;;
+  put-shortcuts) ;;
+  *) exit 2 ;;
+esac
+if [ ! -f "$FX/db.rows" ]; then
+  rc="${TOOLRC:-0}"
+  [ "$rc" = 0 ] && : > "$2-wal"
+  printf '%s\n' "${TOOLOUT:-put 1 dup 0 occupied 0 malformed 0}"
+  exit "$rc"
+fi
+[ "$3" = "${PUTFAIL:-}" ] && exit 6
+awk -v p="$3" -v db="$FX/db.rows" 'BEGIN { while ((getline l < db) > 0) { n = split(l, f, " "); have[f[n]] = 1 } }
+  $1 == p { if ($NF in have) d++; else { print >> db; have[$NF] = 1; u++ } }
+  END { printf "put %d dup %d occupied 0 malformed 0\n", u, d }' "$4"
+: > "$2-wal"
+exit 0
 EOF
 chmod 755 "$TOOL"
 
@@ -77,10 +104,13 @@ pm() { echo "pm $*" >> "$CALLS"; return 0; }
 # reload saved over the placement); DEL3 deletes the live launcher file at unload 3 (the asynchronous save of lynx
 # 2026121101: the pin file absent while the verify reads it).
 cmd() {
-  local n
+  local n w
   echo "cmd $*" >> "$CALLS"
   case "$*" in "shortcut unload-user --user "*) ;; *) return 0 ;; esac
   n=$(cat "$FX/unloads" 2>/dev/null); n=$(( ${n:-0} + 1 )); echo "$n" > "$FX/unloads"
+  # WIPE<n>: unload n makes Launcher3 remove every pinned row (lynx 2026121101: the pin file absent 40-90 ms).
+  case "$n" in 1) w="${WIPE1:-}" ;; 2) w="${WIPE2:-}" ;; 3) w="${WIPE3:-}" ;; *) w="" ;; esac
+  if [ -n "$w" ] && [ -f "$FX/db.rows" ]; then : > "$FX/db.rows"; fi
   [ "$n" = "${UNLOADFAIL:-0}" ] && return 1
   if [ "$n" = 2 ] && [ -n "${RACE2:-}" ]; then echo '<!-- launcher write -->' >> "$LIVE/launchers/com.android.launcher310.xml"; fi
   if [ "$n" = 3 ] && [ -n "${DROP3:-}" ]; then
@@ -124,7 +154,7 @@ block() { printf '%s\n' "<package package-name=\"$1\" package-user=\"$2\">" "<pi
 suite() {
   local sut="$1" sh="$2" quiet="${3:-}" p=0 x=0
   local d; d=$(mktemp -d -p "$W") || exit 2
-  local lib="$d/lib.sh" root="$d/root" st="$d/state" fx="$d/fx" clog="$d/clog" all="$d/all" calls="$d/calls"
+  local lib="$d/lib.sh" root="$d/root" st="$d/state" fx="$d/fx" clog="$d/clog" all="$d/all" calls="$d/calls" err="$d/err"
   local live="$d/root/ce/10/shortcut_service" rec="$d/root/user/10/com.nowhere.chooser/files/nowhere-shortcuts"
   local stg="$d/root/ce/10/.nowhere-shortcuts-late-stage" ldb="$d/root/user/10/com.android.launcher3/databases/launcher.db"
   local LL="$d/root/ce/10/shortcut_service/launchers/com.android.launcher310.xml"
@@ -132,11 +162,11 @@ suite() {
   no() { x=$((x+1)); printf '  FAIL [%s] %s\n' "$sh" "$1"; }
   # chk <id> <text> <cmd...>: the id is what a mutant names
   chk() { local id="$1" t="$2"; shift 2; if "$@"; then ok "$id $t"; else no "$id $t"; fi; }
-  : > "$all"
+  : > "$all"; : > "$err"
   local have=yes f
   if ! extract "$sut" "$lib"; then
     have=no
-    for f in L1 L1b L2 L3 L4 L5 L6 L7 L8 L9 L10 L11 L12 L13 L14; do no "$f not run: shortcut_late is not in the script"; done
+    for f in L1 L1b L2 L3 L4 L5 L6 L7 L8 L9 L10 L11 L12 L13 L14 G1 G2 G3 G4 G5 G6 G7; do no "$f not run: shortcut_late is not in the script"; done
   fi
 
   # run "<VAR=val ...>" [<pkg>]: one shortcut_late call for user 10 under $sh, with the logs fresh
@@ -146,7 +176,7 @@ suite() {
     # shellcheck disable=SC2086
     env $e FX="$fx" STATE="$st" LOG="$clog" CALLS="$calls" LIVE="$live" SHORTCUT_CE_ROOT="$root/ce" \
       SHORTCUT_USER_ROOT="$root/user" SEEDHOME_TOOL="$TOOL" "$sh" -c '. "$1"; shift; "$@"' x "$lib" shortcut_late 10 "$pk" \
-      </dev/null >/dev/null 2>&1
+      </dev/null >/dev/null 2>>"$err"
     cat "$clog" >> "$all"
   }
   # reset: user 10 signed in, its apply ran; the record holds com.x.keep (placed at sign-in) and com.x.browser
@@ -182,6 +212,10 @@ suite() {
   nostop() { [ "$(n '^am ')" = 0 ]; }
   nostage() { [ ! -e "$stg" ]; }
   eqv() { [ "$1" = "$2" ]; }
+  # The guard fixtures: a record package file for each live owner, and the fake launcher.db rows.
+  live_owner() { local o; for o in "$@"; do printf '%s\n' "$HDR" "<package name=\"$o\" />" > "$rec/packages/$o.xml"; done; }
+  dbrow() { printf '%s 1 6 0 0 %s 1 1 %s\n' "$1" "$2" "$3" >> "$fx/db.rows"; }
+  ndb() { local c; c=$(grep -c "^$1 " "$fx/db.rows" 2>/dev/null); echo "${c:-0}"; }
 
   if [ "$have" = yes ]; then
     # L1 a waiting owner with lines
@@ -198,7 +232,7 @@ suite() {
     chk L1i "the owner's homerows line dropped, the other owner's kept" nolines
     chk L1j "the -wal took launcher.db's owner and label" \
       eqv "$(n "^chown 10057:10057 $ldb-wal\$")$(n "^chcon -h u:object_r:app_data_file:s0:c512,c768 $ldb-wal\$")" 11
-    chk L1k "placed: one log line with the counts" logs ': placed rows put=1 dup=0 occupied=0 malformed=0 lines=1 emptypin=0 verifyabsent=0 0 ms (NWP-20261217-10)'
+    chk L1k "placed: one log line with the counts" logs ': placed rows put=1 dup=0 occupied=0 malformed=0 lines=1 emptypin=0 verifyabsent=0 guard=0 guardput=0 guardfail=0 0 ms (NWP-20261217-10)'
     chk L1l "the record files stay 0600" eqv "$(find "$rec/.waiting" "$rec/homerows" -perm 600 | wc -l | tr -d ' ')" 2
     chk L10 "L1: the stage dir is gone" nostage
 
@@ -305,9 +339,71 @@ suite() {
     chk L14b "absent after unload 3: the owner waiting with its lines" eqv "$(waiting && echo y)$(lines && echo y)" yy
     chk L10 "L14: the stage dir is gone" nostage
 
+    # G1 a live other owner (two rows) wiped at unload 3; the waiting owner's own row is a dup, so only the guard
+    # put inserts and only it can ask for the restart
+    reset; live_owner com.x.keep; dbrow com.x.keep 0 6b31; dbrow com.x.keep 1 6b32
+    dbrow com.x.browser 2 68747470733a2f2f62616e6b; run "WIPE3=1"
+    chk G1 "rows wiped at unload 3: both put back, the waiting owner placed" eqv "$(ndb com.x.keep)$(placed && echo y)" 2y
+    chk G1b "one save before UNLOAD 1, one guard put" \
+      eqv "$(n "^tool save-shortcuts $ldb $stg/.w/gown $stg/.w/guard\$")$(n "^tool put-shortcuts $ldb com.x.keep $stg/.w/guard\$")" 11
+    chk G1c "the launcher restarted once (the guard put inserted)" stopped
+    chk G1d "logged guard=1 guardput=2 guardfail=0" \
+      logs ': placed rows put=0 dup=1 occupied=0 malformed=0 lines=1 emptypin=0 verifyabsent=0 guard=1 guardput=2 guardfail=0 '
+    chk G1e "the owner off .waiting, three unloads" eqv "$(notwaiting && echo y)$(n '^cmd shortcut unload-user --user 10$')" y3
+    chk L10 "G1: the stage dir is gone" nostage
+
+    # G2 rows wiped at unload 1, then raced at unload 2: the put-back still runs
+    reset; live_owner com.x.keep; dbrow com.x.keep 0 6b31; dbrow com.x.keep 1 6b32; run "WIPE1=1 RACE2=1"
+    chk G2 "wiped at unload 1, raced: both rows put back" \
+      eqv "$(ndb com.x.keep)$(logs ': raced rows put=1 dup=0 occupied=0 malformed=0 lines=1 emptypin=0 verifyabsent=0 guard=1 guardput=2 guardfail=0 ' && echo y)" 2y
+    chk G2b "raced: nothing placed, the owner waiting, the launcher restarted" \
+      eqv "$(nothing && echo y)$(waiting && echo y)$(stopped && echo y)" yyy
+    chk L10 "G2: the stage dir is gone" nostage
+
+    # G3 no wipe: every saved row is still there, so the put-back inserts nothing and nothing restarts
+    reset; live_owner com.x.keep; dbrow com.x.keep 0 6b31; dbrow com.x.keep 1 6b32
+    dbrow com.x.browser 2 68747470733a2f2f62616e6b; run ""
+    chk G3 "no wipe: guardput=0, the line otherwise as today" \
+      logs ': placed rows put=0 dup=1 occupied=0 malformed=0 lines=1 emptypin=0 verifyabsent=0 guard=1 guardput=0 guardfail=0 '
+    chk G3b "no wipe: no restart, two rows, three tool calls" eqv "$(nostop && echo y)$(ndb com.x.keep)$(n '^tool ')" y23
+    chk L10 "G3: the stage dir is gone" nostage
+
+    # G4 the record's other owner is waiting: no guard owner, exactly today's calls. A record file whose name holds a
+    # newline ("com.x.keep" on its first line) is no guard owner either: com.x.keep has no record file of its own.
+    reset; live_owner com.x.later; printf '%s\n' "$HDR" '<package name="com.x.keep" />' > "$rec/packages/com.x.keep
+bad.xml"
+    dbrow com.x.keep 0 6b31; run ""
+    chk G4 "no guard owner: one tool call (L1a's), guard=0" \
+      eqv "$(n '^tool ')$(n "^tool put-shortcuts $ldb com.x.browser $rec/homerows\$")$(logs ' verifyabsent=0 guard=0 guardput=0 guardfail=0 ' && echo y)" 11y
+    chk G4b "no guard owner: placed, three unloads, one restart" \
+      eqv "$(placed && echo y)$(n '^cmd shortcut unload-user --user 10$')$(stopped && echo y)" y3y
+    chk L10 "G4: the stage dir is gone" nostage
+
+    # G5 the guard save exits 6: nosave, no guard put, the waiting owner still placed
+    reset; live_owner com.x.keep; dbrow com.x.keep 0 6b31; run "SAVERC=6 WIPE3=1"
+    chk G5 "save exit 6: guard=nosave, the owner placed and off .waiting" \
+      eqv "$(logs ': placed rows put=1 dup=0 occupied=0 malformed=0 lines=1 emptypin=0 verifyabsent=0 guard=nosave guardput=0 guardfail=0 ' && echo y)$(placed && echo y)$(notwaiting && echo y)" yyy
+    chk G5b "save exit 6: no guard put" eqv "$(n '^tool put-shortcuts .* com.x.keep ')" 0
+    chk L10 "G5: the stage dir is gone" nostage
+
+    # G6 the first guard owner's put exits 6: counted, the next guard owner is still put
+    # (com.x.keep sorts before com.x.other in every collation, so the failed put is the first one)
+    reset; live_owner com.x.keep com.x.other; dbrow com.x.keep 0 6b31; dbrow com.x.keep 1 6b32; dbrow com.x.other 3 6b33
+    run "PUTFAIL=com.x.keep WIPE3=1"
+    chk G6 "one guard put exits 6: guardfail=1, the next owner's row put back" \
+      eqv "$(ndb com.x.keep)$(ndb com.x.other)$(logs ' guard=2 guardput=1 guardfail=1 ' && echo y)" 01y
+    chk G6b "one guard put exits 6: placed, restarted once" eqv "$(placed && echo y)$(stopped && echo y)" yy
+    chk L10 "G6: the stage dir is gone" nostage
+
     # L8 no log line, in any case above, names a package, a label, an id or a URL
-    chk L8 "no log line names a package, label, id or URL" \
-      eqv "$( [ -s "$all" ] && echo y)$(grep -cF -e 'com.x.' -e 'MyBankLabel' -e 's10bank' -e 'bank.example' -e '6c61746572' "$all")" y0
+    # (every fixture intent: the waiting owners' and each guard owner's, so a log of the saved guard rows convicts)
+    chk L8 "no log line names a package, label, id, URL or intent" \
+      eqv "$( [ -s "$all" ] && echo y)$(grep -cF -e 'com.x.' -e 'MyBankLabel' -e 's10bank' -e 'bank.example' -e '6c61746572' \
+        -e '68747470733a2f2f62616e6b' -e '6b31' -e '6b32' -e '6b33' "$all")" y0
+    # G7 the same over stderr, the guard's calls included (the stubs print names there)
+    chk G7 "no stderr line names a package, label, id, URL or intent" \
+      eqv "$(grep -cF -e 'com.x.' -e 'MyBankLabel' -e 's10bank' -e 'bank.example' -e '6c61746572' \
+        -e '68747470733a2f2f62616e6b' -e '6b31' -e '6b32' -e '6b33' "$err")" 0
   fi
 
   # P1 the odrestore op: one call in the has-code branch, after keystore_register; none in the no-code branch
@@ -330,6 +426,7 @@ suite() {
   u1=$(sed -n '/^shortcut_late() {$/,/^}$/p' "$sut" | grep -c '^[^#]*cmd shortcut unload-user')
   u2=$(sed -n '/^shortcut_apply() {$/,/^}$/p' "$sut" | grep -c '^[^#]*cmd shortcut unload-user')
   chk P2 "shortcut_late runs exactly three unloads and shortcut_apply one" eqv "$u1 $u2" "3 1"
+  chk G8 "the guard adds no unload: still three in shortcut_late, one in shortcut_apply" eqv "$u1 $u2" "3 1"
 
   rm -rf "$d"
   [ -n "$quiet" ] || printf '  [%s] (%d ok, %d failed)\n' "$sh" "$p" "$x"
@@ -374,7 +471,7 @@ export A_WNEW='    { awk -v p="$_pkg" '"'"'$0 != p'"'"' "$_rec/.waiting" > "$_re
 export A_NOMODE='        2) _cls=nomode; break ;;'
 export A_STOP='  [ "$_stop" = yes ] && am force-stop --user "$_uid" com.android.launcher3 </dev/null >/dev/null 2>&1'
 export A_DECL='  local _rows=0; local _put=0; local _dup=0; local _occ=0; local _mal=0; local _emp=0; local _vab=0; local _stop=no'
-export A_LOG='  echo "[roamd] shortcuts: late return for user $_uid: $_cls rows put=$_put dup=$_dup occupied=$_occ malformed=$_mal lines=$_rows emptypin=$_emp verifyabsent=$_vab $(( $(_ms 2>/dev/null) - ${_t0:-0} )) ms (NWP-20261217-10)" >> "$LOG"'
+export A_LOG='  echo "[roamd] shortcuts: late return for user $_uid: $_cls rows put=$_put dup=$_dup occupied=$_occ malformed=$_mal lines=$_rows emptypin=$_emp verifyabsent=$_vab guard=$_gw guardput=$_gput guardfail=$_gfail $(( $(_ms 2>/dev/null) - ${_t0:-0} )) ms (NWP-20261217-10)" >> "$LOG"'
 export A_INSEND='    END { if (mode == "insert" && nb > 0 && !ins) exit 3 }'
 export A_EMPTY="        if ! grep -q '^<launcher-pins' \"\$_stg/.w/l\" 2>/dev/null; then"
 export A_CK='        printf '"'"'%s %s\n'"'"' "$_n" "$_c" >> "$_stg/.w/ck" 2>/dev/null || _bad=1'
@@ -382,8 +479,18 @@ export A_VAB='      [ -e "$_f" ] || _vab=$((_vab+1))'
 export A_NORM1='          && shortcut_xml "$_uid" "$_uid" "$_stg/.w/r" "$_stg/.w/l"; } 2>/dev/null || { _bad=1; continue; }'
 export A_NORM3='      shortcut_xml "$_uid" "$_uid" "$_stg/.w/r" "$_stg/.w/v" 2>/dev/null || continue'
 export A_NOCODE='      _odt5=$_odt4; _odt6=$_odt4; _odt7=$_odt4; _odt8=$_odt4; _odt11=$_odt4'
+export A_GUARD='    # GUARD: the other live owners'"'"' home-screen rows, saved before UNLOAD 1. A guard owner has a record package file'
+export A_U1C='    # UNLOAD 1: the live launcher files are read only after it.'
+export A_U1SET='    _u1=yes'
+export A_GWAIT='      grep -qxF -- "$_n" "$_rec/.waiting" 2>/dev/null && continue'
+export A_GSAVE='        _out=$("$_tool" save-shortcuts "$_ldb" "$_stg/.w/gown" "$_stg/.w/guard" </dev/null 2>/dev/null) || _gw=nosave'
+export A_GBACK='  if [ "$_u1" = yes ] && [ "$_gw" != nosave ] && [ -s "$_stg/.w/guard" ]; then'
+export A_GSTOP='      _gput=$((_gput+_cnt)); [ "$_cnt" = 0 ] || _stop=yes'
+export A_GFAIL='      if [ "$_rc" != 0 ]; then _gfail=$((_gfail+1)); continue; fi'
+export A_GNL='      case "$_n" in *"$_nl"*) continue ;; esac'
 for l in "$A_WAIT" "$A_RACED" "$A_V3" "$A_VSTART" "$A_ROWS" "$A_U2" "$A_WNEW" "$A_NOMODE" "$A_STOP" "$A_DECL" "$A_LOG" "$A_NORM1" \
-  "$A_NORM3" "$A_NOCODE" "$A_INSEND" "$A_EMPTY" "$A_CK" "$A_VAB"; do
+  "$A_NORM3" "$A_NOCODE" "$A_INSEND" "$A_EMPTY" "$A_CK" "$A_VAB" "$A_GUARD" "$A_U1C" "$A_U1SET" "$A_GWAIT" "$A_GSAVE" "$A_GBACK" \
+  "$A_GSTOP" "$A_GFAIL" "$A_GNL"; do
   [ "$(grep -cxF -- "$l" "$SUT")" = 1 ] || { echo "EXTRACTION FAILED: anchor line not unique in $SUT: $l" >&2; exit 2; }
 done
 mutant "M1 a package not waiting is placed (the .waiting guard removed)" L2 \
@@ -426,5 +533,23 @@ mutant "M19 a fourth unload before the verify" P2 \
   '$0 == ENVIRON["A_V3"] {print "    cmd shortcut unload-user --user \"$_uid\" </dev/null >/dev/null 2>&1"} {print}'
 mutant "M20 verifyabsent never counted" L14 \
   '$0 == ENVIRON["A_VAB"] {next} {print}'
+mutant "U1 the put-back skipped after a raced loop" G2 \
+  '$0 == ENVIRON["A_GBACK"] {sub(/\[ "\$_u1" = yes \]/, "[ \"$_u1\" = yes ] \\&\\& [ \"$_cls\" != raced ]")} {print}'
+mutant "U2 the guard taken after UNLOAD 1" G2 \
+  '$0 == ENVIRON["A_GUARD"] {h=1} $0 == ENVIRON["A_U1C"] {h=0} h {b = b $0 "\n"; next} {print} $0 == ENVIRON["A_U1SET"] {printf "%s", b}'
+mutant "U3 a waiting owner included in the guard" G4 \
+  '$0 == ENVIRON["A_GWAIT"] {next} {print}'
+mutant "U4 the restart not set after a guard put" G1c \
+  '$0 == ENVIRON["A_GSTOP"] {print "      _gput=$((_gput+_cnt))"; next} {print}'
+mutant "U5 a guard save failure ends the return" G5 \
+  '$0 == ENVIRON["A_GSAVE"] {sub(/\|\| _gw=nosave$/, "|| { _gw=nosave; _cls=dbfail; break; }")} {print}'
+mutant "U6 a failed guard put ends the loop" G6 \
+  '$0 == ENVIRON["A_GFAIL"] {sub(/continue; fi$/, "break; fi")} {print}'
+mutant "U7 a record file name with a newline enters the guard" G4 \
+  '$0 == ENVIRON["A_GNL"] {next} {print}'
+mutant "U8 the saved guard rows written to roam.log" L8 \
+  '$0 == ENVIRON["A_GBACK"] {print; print "    awk '"'"'{print $NF}'"'"' \"$_stg/.w/guard\" >> \"$LOG\""; next} {print}'
+mutant "U9 the saved guard rows written to stderr" G7 \
+  '$0 == ENVIRON["A_GBACK"] {print; print "    awk '"'"'{print $NF}'"'"' \"$_stg/.w/guard\" >&2"; next} {print}'
 echo; [ "$MRC" = 0 ] && echo "all mutations convicted" || echo "⚠ a mutation survived, did not apply, or was not convicted by its named assertion"
 exit $MRC

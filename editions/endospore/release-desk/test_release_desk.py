@@ -16,8 +16,10 @@ for a stub child to start is a FIFO select, and a signing session's end is CHILD
 START_WAIT (60 s), which only a failure reaches; one progress poll is bounded at 5 s. START_WAIT is not tight on
 purpose: under a full 10-lane box run every process start in the chain (the request, the stub's start, the Desk's
 TERM) is slow, and a 10 s bound failed a passing test there. The stubs' own waits end at 90 s (START_WAIT + 30 s), so
-a slow test never finds a stub child gone early. A --mutate copy runs the whole suite and is bounded at 300 s
-(CHILD_TIMEOUT): a mutant that stops a child from starting costs START_WAIT for each wait it reaches.
+a slow test never finds a stub child gone early. A wait for a child that a request holds open ends at once when the
+request has answered (wait_started). A wait on a signing session, for its child's start byte or for its end, can still
+cost a full START_WAIT. A --mutate copy runs the whole suite and is bounded at 300 s (CHILD_TIMEOUT); a conviction
+slower than half of that and than SLOW_FACTOR times the pass's baseline fails the pass (slow_conviction).
 
 The sign stub never writes the passphrase: only its sha256, whether stdin is a tty, whether /dev/tty opens, its
 environment's names and its ancestor chain. A test session runs only when the test marks the server private.
@@ -633,6 +635,80 @@ class DeskTest(unittest.TestCase):
         self.pf(self.ALL_OK + "PREFLIGHT\tFAIL\t-\tnewcheck\tthe new check says no\nPREFLIGHT\tREFUSED\t1\n", rc=1)
         self.assertIn("the new check says no", self.page())
 
+    # ---- the wait for a stub child's start byte (NWP-20270106-08) ----
+    def wait_started(self, fd, threads, what, said, replies, wait=START_WAIT):
+        """Read the start byte a stub child writes to the FIFO fd while threads, all started, run the requests that
+        start it. A request that has answered can no longer start the child, so once every thread has ended an empty
+        FIFO fails at once; otherwise the wait fails at its bound. what and said name the child and the replies."""
+        deadline = time.monotonic() + wait
+        while True:
+            # read BEFORE the look at the FIFO: a child that started just before its request answered still counts
+            ended = not any(t.is_alive() for t in threads)
+            left = max(0.0, deadline - time.monotonic())
+            if select.select([fd], [], [], 0 if ended else min(0.05, left))[0]:
+                break
+            if ended:
+                self.fail("%s did not start and its request has answered (%s: %r)" % (what, said, replies))
+            if not left:
+                self.fail("%s did not start within %g s (%s: %r)" % (what, wait, said, replies))
+        self.assertEqual(os.read(fd, 1), b"x")
+
+    def start_fifo(self):
+        """-> (path, read end) of a FIFO that no stub writes to; the read end is closed after the test."""
+        fifo = self.fix + "/helper.fifo"
+        os.mkfifo(fifo)
+        fd = os.open(fifo, os.O_RDONLY | os.O_NONBLOCK)
+        self.addCleanup(os.close, fd)
+        return fifo, fd
+
+    def test_a_wait_ends_when_its_request_has_answered(self):
+        _, fd = self.start_fifo()
+        t = threading.Thread(target=lambda: None)
+        t.start()
+        t.join()
+        with self.assertRaises(self.failureException) as c:
+            self.wait_started(fd, [t], "the child", "reply", [403], wait=1)
+        self.assertEqual(str(c.exception), "the child did not start and its request has answered (reply: [403])")
+
+    def test_a_wait_returns_on_the_start_byte(self):
+        fifo, fd = self.start_fifo()
+        go = threading.Event()
+
+        def request():
+            write(fifo, "x")
+            go.wait(START_WAIT)
+        t = threading.Thread(target=request)
+        t.start()
+        try:
+            self.wait_started(fd, [t], "the child", "reply", [])   # the request still runs
+        finally:
+            go.set()
+            t.join()
+        # the byte is already there and the request has ended: that is a start, not an answer without one
+        t = threading.Thread(target=write, args=(fifo, "x"))
+        t.start()
+        t.join()
+        self.wait_started(fd, [t], "the child", "reply", [])
+
+    def test_a_wait_with_a_live_request_runs_to_its_bound(self):
+        _, fd = self.start_fifo()
+        go = threading.Event()
+        live = threading.Thread(target=go.wait, args=(START_WAIT,))
+        ended = threading.Thread(target=lambda: None)
+        for t in (live, ended):
+            t.start()
+        ended.join()
+        t0 = time.monotonic()
+        try:
+            with self.assertRaises(self.failureException) as c:
+                self.wait_started(fd, [ended, live], "the child", "reply", [], wait=0.5)
+            waited = time.monotonic() - t0
+        finally:
+            go.set()
+            live.join()
+        self.assertGreaterEqual(waited, 0.5)
+        self.assertEqual(str(c.exception), "the child did not start within 0.5 s (reply: [])")
+
     def test_second_child_is_409(self):
         self.req("GET", "/api/manifests")
         fifo = self.fix + "/started.fifo"
@@ -644,10 +720,7 @@ class DeskTest(unittest.TestCase):
         t = threading.Thread(target=lambda: first.append(self.req("POST", "/api/release/%s/preflight" % BN)))
         try:
             t.start()
-            r, _, _ = select.select([fd], [], [], START_WAIT)
-            if not r:
-                self.fail("the preflight child did not start within %d s (first reply: %r)" % (START_WAIT, first))
-            self.assertEqual(os.read(fd, 1), b"x")
+            self.wait_started(fd, [t], "the preflight child", "first reply", first)
             st, _, d = self.req("POST", "/api/release/%s/verify" % BN)
             self.assertEqual((st, json.loads(d)), (409, {"error": "busy"}))
             self.assertEqual(self.post_sig()[0], 409)
@@ -998,10 +1071,7 @@ class DeskTest(unittest.TestCase):
         t = threading.Thread(target=lambda: first.append(self.post_sig()))
         try:
             t.start()
-            r, _, _ = select.select([fd], [], [], START_WAIT)
-            if not r:
-                self.fail("the agent check did not start within %d s (reply: %r)" % (START_WAIT, first))
-            self.assertEqual(os.read(fd, 1), b"x")
+            self.wait_started(fd, [t], "the agent check", "reply", first)
             write(self.manifest("lynx"), self.manifest_bytes(read(self.webfactory("lynx"), "rb"), " "))
             st, _, d = self.req("GET", "/api/manifests")
             self.assertIn("lynx", [i["device"] for i in json.loads(d)])
@@ -1041,11 +1111,8 @@ class DeskTest(unittest.TestCase):
         write(self.fix + "/agentblock", "")
         return os.open(fifo, os.O_RDONLY | os.O_NONBLOCK)
 
-    def wait_agent(self, fd, replies):
-        r, _, _ = select.select([fd], [], [], START_WAIT)
-        if not r:
-            self.fail("the agent check did not start within %d s (replies: %r)" % (START_WAIT, replies))
-        self.assertEqual(os.read(fd, 1), b"x")
+    def wait_agent(self, fd, threads, replies):
+        self.wait_started(fd, threads, "the agent check", "replies", replies)
 
     def test_five_signatures_from_one_drop_are_all_placed(self):
         self.open_bn2()
@@ -1055,7 +1122,7 @@ class DeskTest(unittest.TestCase):
         try:
             for t in ts:
                 t.start()
-            self.wait_agent(fd, replies)
+            self.wait_agent(fd, ts, replies)
             # One signature is in the agent check and the four others wait for it: not one is answered busy.
             self.wait_for(lambda: self.srv.inflight == 5)
             self.assertEqual(replies, {})
@@ -1081,7 +1148,7 @@ class DeskTest(unittest.TestCase):
         t2 = threading.Thread(target=lambda: second.append(self.post_sig2("tokay")))
         try:
             t.start()
-            self.wait_agent(fd, first)
+            self.wait_agent(fd, [t], first)
             t0 = time.monotonic()
             t2.start()
             t2.join(5)
@@ -5000,6 +5067,137 @@ else:
         self.assertEqual(st, 404)
         self.assertEqual(self.pub_calls(), [])
 
+    # ---- the upload's progress on the page (NWP-20261223-17) ----
+    def test_r2_track_reads_the_scripts_lines(self):
+        p = {"phase": "upload", "want": ["a.zip", "b.zip"]}
+        p = desk.r2_track(p, "[images] asset a.zip 2000000000 bytes")
+        p = desk.r2_track(p, "[images] asset other.zip 5 bytes")
+        self.assertEqual(p["sizes"], {"a.zip": 2000000000})
+        p = desk.r2_track(p, "[images] asset b.zip 1000000000 bytes")
+        p = desk.r2_track(p, "[images] r2 uploading a.zip k/a.zip")
+        self.assertEqual(p["now"], "a.zip")
+        self.assertIsNotNone(desk.parse_utc(p["now_utc"]))
+        self.assertEqual(desk.r2_track(p, "[images] r2 uploading other.zip k/other.zip"), p)
+        p = desk.r2_track(p, "[images] r2 verified a.zip k/a.zip")
+        self.assertEqual((p["done"], p["now"], p["now_utc"]), (["a.zip"], None, None))
+        p = desk.r2_track(p, "[images] r2 uploading b.zip k/b.zip")
+        p = desk.r2_track(p, "[images] r2 already in R2 b.zip k/b.zip")
+        self.assertEqual((p["done"], p["now"]), (["a.zip", "b.zip"], None))
+        for line in ("[images] r2 verified other.zip k/other.zip", "x [images] r2 verified a.zip k/a.zip",
+                     "[images] r2 verified a.zip k/a.zip and more", "", "[images] r2 published endospore 1.2.3"):
+            self.assertEqual(desk.r2_track(p, line), p, line)
+        self.assertEqual(p["sizes"], {"a.zip": 2000000000, "b.zip": 1000000000})
+
+    def test_r2_progress_lines(self):
+        w = desk.R2_WORDS
+        self.assertEqual(desk.r2_progress_lines(None), [])
+        self.assertEqual(desk.r2_progress_lines({}), [])
+        self.assertEqual(desk.r2_progress_lines({"phase": "check", "want": ["a.zip"]}), [w["phase check"]])
+        p = {"phase": "upload", "want": ["a.zip", "b.zip"], "sizes": {"a.zip": 2000000000, "b.zip": 1000000000},
+             "done": ["a.zip"], "now": "b.zip", "now_utc": desk.utc_now()}
+        lines = desk.r2_progress_lines(p)
+        self.assertEqual(lines[0], w["phase upload"] + " 1 of 2 files are on R2 (2.0 GB of 3.0 GB).")
+        self.assertRegex(lines[1], r"^Uploading now: b\.zip \(1\.0 GB\), for 0m [0-9]s\.$")
+        self.assertEqual(len(lines), 2)
+        del p["sizes"]["b.zip"]             # one size unknown: no byte totals, and the file without its size
+        lines = desk.r2_progress_lines(p)
+        self.assertEqual(lines[0], w["phase upload"] + " 1 of 2 files are on R2.")
+        self.assertRegex(lines[1], r"^Uploading now: b\.zip, for 0m [0-9]s\.$")
+        p.update(now=None, now_utc=None)    # between two files
+        self.assertEqual(desk.r2_progress_lines(p), [w["phase upload"] + " 1 of 2 files are on R2."])
+        p.update(done=["a.zip", "other.zip"], now="other.zip", now_utc=desk.utc_now())   # a file that is not ours
+        self.assertEqual(desk.r2_progress_lines(p), [w["phase upload"] + " 1 of 2 files are on R2."])
+
+    def test_r2_page_shows_progress_while_it_runs(self):
+        self.pub_fixture()
+        bn, v = self.NEW
+        self.r2_ready(bn, v)
+        names = sorted(n for n, _ in self.r2_keys(bn, v))
+        desk.save_r2(bn, {"result": "running", "login": "t", "bn": bn, "started_utc": desk.utc_now(),
+                          "ended_utc": None})
+        desk.ACTIVE_R2 = bn
+        desk.R2_PROGRESS[bn] = {"phase": "check", "want": names}
+        try:
+            pg = self.page_of(bn)
+            self.assertIn(html_escape(desk.R2_WORDS["running"]), pg)
+            self.assertIn(html_escape(desk.R2_WORDS["phase check"]), pg)
+            self.assertNotIn("files are on R2", pg)
+            self.assertIn("http-equiv=refresh", pg)
+            desk.R2_PROGRESS[bn] = {"phase": "upload", "want": names, "sizes": {n: 1500000000 for n in names},
+                                    "done": names[:1], "now": names[1], "now_utc": desk.utc_now()}
+            pg = self.page_of(bn)
+            self.assertIn(html_escape(desk.R2_WORDS["phase upload"] + " 1 of 4 files are on R2 (1.5 GB of 6.0 GB)."), pg)
+            self.assertIn(html_escape("Uploading now: %s (1.5 GB), for 0m " % names[1]), pg)
+            self.assertRegex(pg, r"running for 0m [0-9]s")
+            self.assertNotIn(html_escape(desk.R2_WORDS["phase check"]), pg)
+        finally:
+            desk.ACTIVE_R2 = None
+            desk.R2_PROGRESS.pop(bn, None)
+        pg = self.page_of(bn)               # no session: the abandoned record reads as an error, with no progress
+        self.assertNotIn("files are on R2", pg)
+        self.assertNotIn(html_escape(desk.R2_WORDS["running"]), pg)
+
+    def test_r2_session_feeds_and_clears_progress(self):
+        self.pub_fixture()
+        bn, v = self.NEW
+        self.r2_ready(bn, v)
+        names = sorted(n for n, _ in self.r2_keys(bn, v))
+        snaps, real = [], desk.r2_track
+
+        def spy(prog, line):
+            r = real(prog, line)
+            snaps.append(r)
+            return r
+
+        desk.r2_track = spy
+        try:
+            self.assertEqual(self.r2_post(bn), (202, {"result": "started"}))
+        finally:
+            desk.r2_track = real
+        self.assertEqual(self.r2_rec(bn)["result"], "uploaded")
+        self.assertEqual((snaps[0]["phase"], snaps[0]["want"]), ("check", names))
+        last = snaps[-1]
+        self.assertEqual((last["phase"], last["done"], last["now"]), ("upload", names, None))
+        self.assertEqual(last["sizes"], {n: 512 for n in names})
+        self.assertTrue(any(s.get("now") == names[0] for s in snaps), "no line named the first file as in flight")
+        self.assertNotIn(bn, desk.R2_PROGRESS)
+        st, _, d = self.req("GET", "/release/%s/details/r2" % bn)
+        self.assertEqual(st, 200)
+        self.assertIn("[images] r2 verified %s " % names[-1], d.decode())
+        self.assertNotIn("files are on R2", self.page_of(bn))
+
+    def test_r2_refused_run_clears_progress(self):
+        self.pub_fixture()
+        bn, v = self.NEW
+        self.r2_ready(bn, v)
+        write(self.fix + "/img.dry.out", self.img_report(bn, v, drop=("lynx-factory",)))
+        self.assertEqual(self.r2_post(bn), (202, {"result": "started"}))
+        self.assertEqual(self.r2_rec(bn)["result"], "refused")
+        self.assertNotIn(bn, desk.R2_PROGRESS)
+
+    def test_run_pub_on_line(self):
+        sh = "echo one; echo tok-SECRET two >&2; printf three"
+        plain = desk.run_pub(["bash", "-c", sh], self.fix, dict(os.environ), "SECRET")
+        self.assertEqual(plain, (0, "one\ntok-[token] two\nthree"))
+        got = []
+        self.assertEqual(desk.run_pub(["bash", "-c", sh], self.fix, dict(os.environ), "SECRET", got.append), plain)
+        self.assertEqual(got, ["one", "tok-[token] two", "three"])
+        self.assertEqual(desk.run_pub(["bash", "-c", sh], self.fix, dict(os.environ), "SECRET", lambda l: 1 // 0),
+                         plain)
+        got = []
+        self.assertEqual(desk.run_pub(["bash", "-c", "echo x; exit 3"], self.fix, dict(os.environ), None, got.append),
+                         (3, "x\n"))
+        self.assertEqual(got, ["x"])
+        saved = desk.PUB_TIMEOUT
+        desk.PUB_TIMEOUT = 1
+        try:
+            got = []
+            rc, text = desk.run_pub(["bash", "-c", "echo before; exec sleep 90"], self.fix, dict(os.environ), None,
+                                    got.append)
+        finally:
+            desk.PUB_TIMEOUT = saved
+        self.assertEqual((rc, text, got), (-9, "before\n", ["before"]))
+
     def test_installer_dl_waits_for_r2(self):
         url = "https://dl.nowhere.mobile/endospore/lynx/%s/lynx-webfactory-%s.zip" % (VERSION, BN)
         self.inst_fixture(lynx_url=url, r2=False)
@@ -5533,6 +5731,29 @@ class JudgeOrderTest(unittest.TestCase):
         bad, out = self.run_judges(["a"], lambda n: ("FAILED: mutant %r survived" % n, False), 1)
         self.assertEqual((bad, out), (1, ["FAILED: mutant 'a' survived"]))
 
+    def test_a_slow_conviction_fails_the_pass(self):
+        # NWP-20270106-08: over half the limit AND over SLOW_FACTOR baselines; exactly at either bound is not slow
+        for secs, baseline, slow in ((151, 35, True), (150, 35, False), (151, 60, False), (240, 60, False),
+                                     (241, 60, True), (151, None, True), (150, None, False)):
+            self.assertIs(slow_conviction(secs, baseline), slow, (secs, baseline))
+        real = globals()["run_copy"]
+        self.addCleanup(globals().__setitem__, "run_copy", real)
+
+        def verdict(rc, out, secs, baseline):
+            globals()["run_copy"] = lambda path, suite, env: (rc, out)
+            clock = iter([1000.0, 1000.0 + secs]).__next__
+            return copy_judge("Z9 a copy", "/nowhere", "test_z", baseline=baseline, clock=clock)()
+
+        failed = "FAIL: test_z (suite.DeskTest)"
+        self.assertEqual(verdict(1, failed, 151, 35),
+                         ("FAILED: Z9 a copy was convicted in 151 s, more than half the 300 s limit (baseline 35 s): "
+                          "bound the wait its copy runs out", False))
+        self.assertEqual(verdict(1, failed, 150, 35), ("convicted: Z9 a copy (by test_z, 150 s)", True))
+        self.assertEqual(verdict(1, failed, 151, 60), ("convicted: Z9 a copy (by test_z, 151 s)", True))
+        self.assertEqual(verdict(None, "", 300, 35), ("FAILED: Z9 a copy hung past 300 s", False))
+        self.assertEqual(verdict(0, "OK", 200, 35),
+                         ("FAILED: mutant 'Z9 a copy' survived (test_z did not fail, 200 s)\nOK", False))
+
     def test_mutjobs(self):
         for v in ("", "0", "01", "x", "-1", "+2", " 2", "2 ", "1.0", "\u0663"):
             self.assertEqual(mutjobs({"MUTJOBS": v}), (None, "MUTJOBS must be a positive integer, not '%s'" % v), v)
@@ -5953,16 +6174,42 @@ MUTANTS = [
      "test_r2_dry_not_clean_uploads_nothing"),
     ("one object line is enough", "missing = [n for n in sorted(want) if n not in got]",
      "missing = [] if got else sorted(want)", "test_r2_missing_object_line_is_failed"),
+    # the upload's progress (NWP-20261223-17)
+    ("a finished file never counted", 'done = sorted(set(prog.get("done") or []) | {m.group(2)})',
+     'done = sorted(set(prog.get("done") or []))', "test_r2_track_reads_the_scripts_lines"),
+    ("another release's file counted", "    if m and m.group(2) in want:\n        done =",
+     "    if m:\n        done =", "test_r2_track_reads_the_scripts_lines"),
+    ("the file in flight kept after it is done", "return dict(prog, done=done, now=None, now_utc=None)",
+     "return dict(prog, done=done)", "test_r2_track_reads_the_scripts_lines"),
+    ("byte totals shown with a size missing", "    if all(n in sizes for n in want):", "    if sizes:",
+     "test_r2_progress_lines"),
+    ("the check step shown as the upload", '    if prog.get("phase") != "upload":', '    if prog.get("phase") == "none":',
+     "test_r2_progress_lines"),
+    ("the session never enters the upload step", 'R2_PROGRESS[bn] = dict(R2_PROGRESS.get(bn) or {}, phase="upload")',
+     "pass", "test_r2_session_feeds_and_clears_progress"),
+    ("progress left behind after the session", "            R2_PROGRESS.pop(bn, None)\n", "",
+     "test_r2_session_feeds_and_clears_progress"),
+    ("the page never shows the progress", "        for line in r2_progress_lines(R2_PROGRESS.get(bn)):",
+     "        for line in []:", "test_r2_page_shows_progress_while_it_runs"),
+    ("the token reaches the progress callback", '                raw = raw.replace(secret.encode("utf-8"), b"[token]")',
+     "                pass", "test_run_pub_on_line"),
+    ("a raising callback ends the reader", "        except Exception:  # noqa: BLE001 -- progress is a courtesy",
+     "        except KeyError:  # noqa: BLE001 -- progress is a courtesy", "test_run_pub_on_line"),
     ("an r2 record of another BN counts", 'r.get("result") == "uploaded" and r.get("bn") == bn and ',
      'r.get("result") == "uploaded" and ', "test_installer_dl_waits_for_r2"),
     ("the checkout's script runs the R2 upload", "images_argv(version, bn, False, r2=True, root=wt)",
      "images_argv(version, bn, False, r2=True)", "test_r2_runs_the_release_commits_script"),
 
 ]
-# A copy runs the WHOLE suite (no failfast). A mutant that stops a stub child from starting makes every wait for it that
-# the copy reaches run the full START_WAIT, so two such waits in one copy cost 120 s: at a 120 s bound a convicted
-# mutant read as "hung". 300 s keeps that a conviction, and a real hang is still killed and FAILED.
+# A copy runs the WHOLE suite (no failfast). A request that has answered ends its wait for a stub child at once
+# (wait_started). A wait on a signing session still runs the full START_WAIT when the copy breaks it (S9: the session
+# never ends; S15: the child's TERM trap never starts), so two such waits in one copy cost 120 s: at a 120 s bound a
+# convicted mutant read as "hung". 300 s keeps that a conviction, and a real hang is still killed and FAILED.
+# A conviction over SLOW_LIMIT has too little margin left under load, so it fails the pass by name (NWP-20270106-08).
+# A slow box is not a slow copy: the conviction must also take more than SLOW_FACTOR times the pass's own baseline.
 CHILD_TIMEOUT = 300
+SLOW_LIMIT = CHILD_TIMEOUT / 2
+SLOW_FACTOR = 4
 
 
 def run_copy(path, suite=None, env=None):
@@ -6079,16 +6326,26 @@ def isolation_guard():
     return 0
 
 
-def copy_judge(name, path, test, suite=None, env=None, by=None):
+def slow_conviction(secs, baseline):
+    """True when a conviction took more than SLOW_LIMIT and more than SLOW_FACTOR times the pass's baseline, the
+    unmutated suite's seconds (None: SLOW_LIMIT alone)."""
+    return secs > SLOW_LIMIT and (baseline is None or secs > SLOW_FACTOR * baseline)
+
+
+def copy_judge(name, path, test, suite=None, env=None, by=None, baseline=None, clock=time.monotonic):
     """A judge for one broken copy: convicted when the copy fails and its output holds the convicting line (by,
-    else test's FAIL or ERROR line). The verdict lines are the ones mutate() has always printed."""
+    else test's FAIL or ERROR line). A conviction that slow_conviction calls slow is a failure."""
     def judge():
-        t = time.monotonic()
+        t = clock()
         rc, out = run_copy(path, suite, env)
-        secs = time.monotonic() - t
+        secs = clock() - t
         if rc is None:
             return "FAILED: %s hung past %d s" % (name, CHILD_TIMEOUT), False
         if rc != 0 and (by in out if by else ("FAIL: %s " % test in out or "ERROR: %s " % test in out)):
+            if slow_conviction(secs, baseline):
+                return ("FAILED: %s was convicted in %.0f s, more than half the %d s limit (baseline %s): bound the "
+                        "wait its copy runs out" % (name, secs, CHILD_TIMEOUT,
+                                                    "unknown" if baseline is None else "%.0f s" % baseline), False)
             return "convicted: %s (by %s, %.0f s)" % (name, test, secs), True
         return ("FAILED: mutant %r survived (%s did not fail, %.0f s)\n%s" % (name, test, secs, out[-2000:]),
                 False)
@@ -6098,7 +6355,8 @@ def copy_judge(name, path, test, suite=None, env=None, by=None):
 # Self-mutants: copies of THIS file, judged by the same collector. S1 removes the sentinels and runs against the
 # SIGN_LATE_WRITE Desk with HOME a probe dir under ROOT holding a fixture record and NOWHERE_DESK_STATE unset, so
 # only the guard's invoking-dir arm can convict it, without touching the real dir. J1, J2 and J3 break the collector;
-# T1 stops catching SIGTERM, so a terminated run leaves its temp root.
+# T1 stops catching SIGTERM, so a terminated run leaves its temp root. L1 accepts a slow conviction. L2 lets a wait
+# for a stub child run to its bound after its request has answered.
 SELF_MUTANTS = [
     ("S1 the sentinels removed",
      '\nos.environ["HOME"] = SENTINEL_HOME\nos.environ["NOWHERE_DESK_STATE"] = SENTINEL_STATE\n', "\n",
@@ -6112,6 +6370,10 @@ SELF_MUTANTS = [
      "test_a_judge_that_leaves_no_verdict_is_a_failure"),
     ("T1 SIGTERM not caught", "    signal.signal(_sig, on_terminate)\n", "    pass\n",
      "test_a_terminated_run_leaves_no_temp_root"),
+    ("L1 a slow conviction accepted", "            if slow_conviction(secs, baseline):\n", "            if False:\n",
+     "test_a_slow_conviction_fails_the_pass"),
+    ("L2 a wait goes on after its request has answered", "            if ended:\n", "            if False:\n",
+     "test_a_wait_ends_when_its_request_has_answered"),
 ]
 
 
@@ -6124,10 +6386,11 @@ def mutate():
     me = read(os.path.abspath(__file__))
     t = time.monotonic()
     rc, out = run_copy(DESK_PATH)
+    baseline = time.monotonic() - t
     if rc != 0:
-        print("FAILED: the unmutated suite does not pass (%.0f s):\n%s" % (time.monotonic() - t, out))
+        print("FAILED: the unmutated suite does not pass (%.0f s):\n%s" % (baseline, out))
         return 1
-    print("baseline: passes (%.0f s)" % (time.monotonic() - t), flush=True)
+    print("baseline: passes (%.0f s)" % baseline, flush=True)
     items, judges, copies = [], {}, {}
     for name, old, new, test in MUTANTS:
         items.append(name)
@@ -6139,7 +6402,7 @@ def mutate():
         path = os.path.join(tempfile.mkdtemp(dir=ROOT), "release_desk.py")
         write(path, src.replace(old, new))
         copies[name] = path
-        judges[name] = copy_judge(name, path, test)
+        judges[name] = copy_judge(name, path, test, baseline=baseline)
     for name, old, new, test in SELF_MUTANTS:
         items.append(name)
         n = me.count(old)
@@ -6156,9 +6419,9 @@ def mutate():
             probe = os.path.join(d, "home")
             write(os.path.join(probe, ".local/state/nowhere-release-desk/results", BN, "seed.json"), "{}\n")
             judges[name] = copy_judge(name, late, test, suite, {"HOME": probe, "NOWHERE_DESK_STATE": None},
-                                      by=GUARD_FAIL)
+                                      by=GUARD_FAIL, baseline=baseline)
         else:
-            judges[name] = copy_judge(name, DESK_PATH, test, suite)
+            judges[name] = copy_judge(name, DESK_PATH, test, suite, baseline=baseline)
     bad = judge_in_order(items, lambda name: judges[name](), jobs, lambda line: print(line, flush=True))
     print("all %d mutants convicted" % len(items) if not bad else "%d mutant(s) not convicted" % bad)
     return 1 if bad else 0
