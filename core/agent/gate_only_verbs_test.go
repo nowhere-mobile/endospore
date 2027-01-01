@@ -22,6 +22,7 @@ import (
 // NWP-20261211-07 adds SSAID-PREP: only the gate creates a sign-in's user and prepares its SSAID seed.
 // NWP-20261220-15 adds GET-WIFI-OWNER and PUT-WIFI-OWNER: the owner network list is user 0's (wifi-retention-spec §2.4).
 // NWP-20270101-11 adds GET-MEDIA-HELD-APPS: only the user-0 gate posts the media notice that names the held apps.
+// NWP-20270107-25 adds CLAIM-LEFTOVER: only the gate removes a user outside the sign-out's queue.
 // session's chooser shares the gate's appId and SELinux domain, so the accept-time pin alone cannot tell the two apart.
 // The seams (ownerPeerUID, the worker, the reap queue) are package-global, so nothing here is parallel.
 
@@ -31,7 +32,7 @@ var gateOnlyVerbs = []string{
 	"SIGNIN-SHOWN", "SIGNIN-HOME", "SET-DEVICE-LABEL", "DROP-SSAID",
 	"GRANT-PERMS", "PREFETCH-ARM", "PREFETCH-DISARM",
 	"REKEY-ARM", "REKEY-DISARM", "REKEY-WAIT-WIFI", "REKEY-WAIT-NET", "REKEY-WAIT-BATTERY",
-	"RERUN-REAP",
+	"RERUN-REAP", "CLAIM-LEFTOVER",
 	"SAVE-NET-UNMETERED", "SAVE-NET-METERED",
 	"GET-WIFI-OWNER", "PUT-WIFI-OWNER",
 	"GET-MEDIA-HELD-APPS",
@@ -176,6 +177,27 @@ func gateOnlyFixture(t *testing.T, verb string, plan []abPlan) (f *abInit, rest 
 			t.Helper()
 			if got := nextReapAction(); got != "NONE" {
 				t.Errorf("%s: the reap queue reads %q, want NONE", label, got)
+			}
+			noWorker(t, label)
+		}
+	case "CLAIM-LEFTOVER":
+		// A periodic save is announced and nothing holds the lane: the gate would get OK, a claim and a stop request.
+		ropReapReset(t)
+		clear := func() {
+			pendingReapMu.Lock()
+			sealRunKind, leftoverClaims = "", map[string]*leftoverClaim{}
+			pendingReapMu.Unlock()
+		}
+		clear()
+		t.Cleanup(clear)
+		clAnnounce("periodic")
+		return f, "15\n", func(t *testing.T, label string) {
+			t.Helper()
+			if leftoverClaimed("15") {
+				t.Errorf("%s: user 15 is claimed", label)
+			}
+			if ssdPresent(dest) {
+				t.Errorf("%s: a stop request was raised", label)
 			}
 			noWorker(t, label)
 		}
@@ -504,6 +526,13 @@ func TestGateOnlyVerbs_GateAndRootReachTheHandler(t *testing.T) {
 					}
 					if n := len(f.snapshot()); n != 0 {
 						t.Errorf("RERUN-REAP started %d worker op(s), want none", n)
+					}
+				case "CLAIM-LEFTOVER":
+					if !leftoverClaimed("15") || !ssdPresent(f.dest) {
+						t.Errorf("CLAIM-LEFTOVER: claimed=%v, stop request=%v, want both", leftoverClaimed("15"), ssdPresent(f.dest))
+					}
+					if n := len(f.snapshot()); n != 0 {
+						t.Errorf("CLAIM-LEFTOVER started %d worker op(s), want none", n)
 					}
 				case "CLEAN-STORAGE", "BOOT-SWEEP", "BT-WIPE":
 					op := map[string]string{"CLEAN-STORAGE": "cleanstorage", "BOOT-SWEEP": "bootsweep", "BT-WIPE": "btwipe"}[verb]

@@ -104,26 +104,34 @@
 # L8 (the send on the caller's thread, the old shape: 8 s) and L9 (within with no cap) convict them.
 # NWP-20261230-26 (docs/product-decisions.md 2026-12-12 "show an estimated time left for the Auto sweep, sign-out and
 # sign-in, from the profile's own past timings"; backlog "Show an estimated time left for the Auto sweep, sign-out and
-# sign-in, from this profile's own past timings", the sweep slice): SweepEstimate (pure Java) is compiled with
-# tests/landing-line/SweepEstimateCases.java and RUN: E1 history() parses `sweep <device> <ms>` lines for one device,
-# newest last, and skips another device's and every malformed line; E2 record() keeps 20 per device and 60 lines in
-# all, oldest dropped; E3 range() is apps left x the nearest-rank 25th and 75th percentile, high at least low x 5 / 4,
-# null for no samples or no app left; E4 line() at 59 s, 60 s, equal bounds, 1, 119 and 120 minutes and in hours;
-# E5 overrun() at high (no) and high + 1 (yes); E6 the published record is read only for its own sweep. (P28) pins the
-# service and the card: the history is new File(getFilesDir(), "nowhere-timings") in sweepAuto (not
+# sign-in, from this profile's own past timings", the sweep slice), its rule replaced by NWP-20270107-08
+# (docs/product-decisions.md 2026-12-24 "a time left has to be a range a person can plan by"; backlog "The Auto sweep's
+# time left is too wide to plan by: every app counts the same ..."): SweepEstimate (pure Java) is compiled with
+# tests/landing-line/SweepEstimateCases.java and RUN: E1 the store: `<device> <app> <ms>`, the app a hash word, the
+# newest time per app and phone, 300 lines per phone and 900 in all, malformed lines dropped, another phone's not read;
+# E2 the range over the stored times of the apps left: still while none runs, less the running app's time so far while
+# one does, null with no app left; E3 an app without a time adds M/2 and 2 x M, M the lower middle, the floor last; E4 the
+# gate: at most 3/8 of the total without a time, and a number once shown stays, also over a Resume, whose M counts the
+# card's landed apps; E5 OVERRUN past the running app's own high end and at least 60 s past its time, gone at its end;
+# E6 the wait to the card's next look; E7 the published record is read only for its own sweep; E8 line(), both ends to
+# the nearest minute or hour. (P28) pins the
+# service and the card: the times file is new File(getFilesDir(), "nowhere-app-times") in sweepAuto (not
 # getNoBackupFilesDir, not nowhere-prefs, and no other source names it, so no gate screen reads it; no source but the
-# sweep, the card, SignOutEstimate.java and RestorePhase.java reads SweepEstimate; SignOutEstimate.java
-# (NWP-20270101-04) only reuses its words for the sign-out screen's estimate, with no history, and RestorePhase.java
-# (NWP-20270103-09) only its line and OVERRUN for the sign-in's restore line), read once before
-# the Resume arm; the per-app ms is one appMs that SweepOutcome.request takes; `if (ok)` records it after the request's
-# round trip and before LandingLine.Sweep.outcome, then the estimate is published for the apps left, and the RETRY arm
-# does neither; the estimate is published in the adopted-card branch (after card = waitCard, before Sweep.go
+# sweep, the card and RestorePhase.java reads SweepEstimate; RestorePhase.java
+# (NWP-20270103-09) only its line and OVERRUN for the sign-in's restore line), no source names nowhere-timings, the file
+# before it; read once before the Resume arm, whose plan takes the card's rows and which
+# publishes it with none running, then calls tellCard(), before its note; an app's time starts in
+# materializeAndInstall, right after `matRan = true;` and only under matHoldable, at the sweep's first hold of MAT_LOCK
+# for it (a busy retry keeps it), and that start publishes the estimate with the app running, then calls tellCard(); the
+# time ends where appMs is read and is stored under SweepOutcome.INSTALLED after the request's round trip; then the
+# estimate for the apps after it is published, none running, before LandingLine.Sweep.outcome, and the RETRY arm
+# does none of it; the estimate is published in the adopted-card branch (after card = waitCard, before Sweep.go
 # and tellCard, so test-landing-waiting-java.sh M10 still finds go(waitCard) then tellCard) and in the begin
 # branch (after Sweep.begin, before startActivity); the file is rewritten through a temp file and a rename, no log line
-# names an app or a time, and the sweep's end logs the sample count only. The card adds one estimate line in each
-# size, under the title or the headline, INVISIBLE and never GONE, hidden while waiting, paused, pausing, stopping or
-# ended; sync() paints it after render(), the close check and the media row, and the card holds one postDelayed
-# for the overrun. E1-E15 convict them.
+# names an app or a time, and the sweep's end logs only how many of its apps had a time. The card adds one estimate line
+# in each size, under the title or the headline, INVISIBLE and never GONE, hidden while waiting, paused, pausing,
+# stopping or ended; sync() paints it after render(), the close check and the media row, and each paint replaces the one
+# pending look, with SweepEstimate's words and wait. E1-E50 convict them.
 # The merger's full javac / `m NowhereChooser` covers UnarchiveService, LandingNoticeActivity and ProfileActivity.
 #
 # What this does NOT prove: the card on a handset in both looks (sign-ins with 2 and with 12 Auto apps pending: the
@@ -135,8 +143,8 @@
 # sign-in where Stop is tapped mid-sweep: the card says "Stopping after <app>…", then "Stopped. ..." and closes, and
 # (NWP-20261223-14) a long install paused from the card, then the card reopened from the notification, both buttons
 # inert with "Pausing after <app>…", and a paused card stopped with its Stop, and (NWP-20261230-26) a user-build
-# sign-in with 5 or more Auto apps that shows the range on the card after the first app and "Taking longer than usual"
-# on an overrun.
+# sign-in with 5 or more Auto apps, the second or later on that phone, that shows the range on the card from the start and
+# ends inside it, and "Taking longer than usual" on an overrun (NWP-20270107-08).
 #
 #   bash test-landing-line-java.sh              # the cases and the pins
 #   bash test-landing-line-java.sh --mutate     # ... plus mutants that must each CONVICT the suite
@@ -1346,18 +1354,21 @@ else:
         if not (0 <= sw < cf < dn) or 'new Thread(' not in eb[cf:dn]:
             bad.append('(P27) the first start does not set createdFor = sweep, then send "drawn" on a new Thread')
 
-# P28 (NWP-20261230-26) the Auto sweep's estimate: the history file, the ok-only record, the publications and the card.
-fl28 = 'new File(getFilesDir(), "nowhere-timings")'
-if src.count('"nowhere-timings"') != 1 or sweep.count(fl28) != 1:
+# P28 (NWP-20261230-26, NWP-20270107-08) the Auto sweep's estimate: the times file, an app's time, the publications, the
+# card.
+fl28 = 'new File(getFilesDir(), "nowhere-app-times")'
+if 'nowhere-timings' in src:
+    bad.append('(P28) UnarchiveService.java names nowhere-timings: that file is no longer read, written or deleted')
+if src.count('"nowhere-app-times"') != 1 or sweep.count(fl28) != 1:
     bad.append('(P28) the history is not %s, once, in sweepAuto (never getNoBackupFilesDir or nowhere-prefs)' % fl28)
 sd28 = os.environ.get('LL_SRCDIR', '')
 for fn in (sorted(os.listdir(sd28)) if os.path.isdir(sd28) else []):
     if not fn.endswith('.java') or fn == 'UnarchiveService.java':
         continue
     o28 = strip(io.open(os.path.join(sd28, fn), encoding='utf-8').read())
-    if 'nowhere-timings' in o28:
-        bad.append('(P28) %s names nowhere-timings: only the sweep reads the history' % fn)
-    if fn not in ('LandingNoticeActivity.java', 'SweepEstimate.java', 'SignOutEstimate.java', 'RestorePhase.java') and 'SweepEstimate.' in o28:
+    if 'nowhere-timings' in o28 or 'nowhere-app-times' in o28:
+        bad.append('(P28) %s names a sweep times file: only the sweep reads it' % fn)
+    if fn not in ('LandingNoticeActivity.java', 'SweepEstimate.java', 'RestorePhase.java') and 'SweepEstimate.' in o28:
         bad.append('(P28) %s reads SweepEstimate: only the sweep and its card do' % fn)
     # NWP-20270103-09: RestorePhase.signinEstLine reuses the words only (line and OVERRUN) for the sign-in's restore
     # line; its range comes from the agent's SIGNINEST line, never from the sweep's history.
@@ -1367,23 +1378,57 @@ rd28 = 'String timings = readSweepTimings(timingFile);'
 if src.count('readSweepTimings(') != 2 or sweep.count(rd28) != 1 \
         or not (0 <= sweep.find(rd28) < sweep.find('long resumed = SweepHold.takeResumed();')):
     bad.append('(P28) sweepAuto does not read the history once (%s) before the Resume arm' % rd28)
+pl28 = 'SweepEstimate.Plan plan = SweepEstimate.plan(timings, timingDevice, work, null);'
+rs28 = 'long resumed = SweepHold.takeResumed();'
+if sweep.count('SweepEstimate.plan(') != 2 or not (0 <= sweep.find(rd28) < sweep.find(pl28) < sweep.find(rs28)):
+    bad.append('(P28) sweepAuto does not make its plan from the text read (%s) before the Resume arm, and once in it' % pl28)
+idle28 = 'SweepEstimate.NONE_RUNS'
+pubh28 = 'publishEstimate(card, plan, 0, %s);' % idle28
+ra28 = sweep.find('if (resumed != 0L) {', sweep.find('landing = false;'))
+if ra28 < 0:
+    bad.append('(P28) no second Resume block in sweepAuto')
+else:
+    r0, r1 = block(sweep, ra28)
+    if not re.search(r'String\[\] resumedRows = LandingLine\.Sweep\.pkgs\(card\);.*?'
+                     r'plan = SweepEstimate\.plan\(timings, timingDevice, work, resumedRows\);\s*' + re.escape(pubh28) + r'\s*tellCard\(\);\s*landingCardNote\(', sweep[r0:r1], re.S):
+        bad.append("(P28) a Resume does not make its plan with the card's rows, publish it with none running, then tellCard(), "
+                   'before the note that can wait on the daemon')
 am28 = 'long appMs = android.os.SystemClock.elapsedRealtime() - appT0;'
+hm28 = 'long heldMs = pass.start == 0L ? 0L : android.os.SystemClock.elapsedRealtime() - pass.start;'
 rq28 = 'String req = SweepOutcome.request(i + 1, work.size(), end, appMs);'
 rt28 = 'if (req != null) DaemonSocket.roundTrip(req, 5000);'
-rec28 = 'if (ok) timings = recordSweepTiming(timingFile, timings, timingDevice, appMs);'
-pub28 = 'publishEstimate(card, SweepEstimate.history(timings, timingDevice), work.size() - i - 1);'
+rec28 = ('if (SweepOutcome.INSTALLED.equals(end)) timings = recordSweepTiming(timingFile, timings, timingDevice, pkg, '
+         'heldMs);')
+pub28 = 'publishEstimate(card, plan, i + 1, %s);' % idle28
 oc28 = 'LandingLine.Sweep.outcome(card, pkg, ok);'
 if src.count('recordSweepTiming(') != 2 or loop.count(rec28) != 1 or loop.count(pub28) != 1:
     bad.append('(P28) the work loop does not record once (%s) and publish once (%s)' % (rec28, pub28))
 else:
-    a, q, r, k, p, o = (loop.find(x) for x in (am28, rq28, rt28, rec28, pub28, oc28))
-    if not (0 <= a < q < r < k < p < o):
-        bad.append('(P28) the loop does not measure appMs, send it in SweepOutcome.request, round-trip it, record the ok '
-                   'app, publish, then LandingLine.Sweep.outcome, in that order')
+    order28 = [loop.find(x) for x in (am28, hm28, rq28, rt28, rec28, pub28, oc28)]
+    if order28[0] < 0 or order28 != sorted(set(order28)):
+        bad.append('(P28) the loop does not measure appMs and heldMs, send appMs in SweepOutcome.request, round-trip it, '
+                   'record the installed app, publish, then LandingLine.Sweep.outcome, in that order')
 rr0, rr1 = block(loop, one(loop, 'if (step == SweepBusy.Step.RETRY) {', 'the work loop'))
-if 'recordSweepTiming(' in loop[rr0:rr1] or 'publishEstimate(' in loop[rr0:rr1] or 'SweepEstimate.' in loop[rr0:rr1]:
-    bad.append('(P28) the RETRY arm records a timing or publishes an estimate')
-pubh28 = 'publishEstimate(card, SweepEstimate.history(timings, timingDevice), work.size());'
+if re.search(r'recordSweepTiming\(|publishEstimate\(|SweepEstimate\.|sweepHeld\(|\bpass\.', loop[rr0:rr1]):
+    bad.append("(P28) the RETRY arm records a timing, publishes an estimate or touches the app's start")
+if sweep.count('publishEstimate(') != 4 or src.count('SweepEstimate.publish(') != 1:
+    bad.append('(P28) the sweep does not publish at the Resume, the adopted card, the begin and an app end, once each')
+# An app's time starts at the sweep's first hold of MAT_LOCK for it.
+nw28 = 'final SweepPass pass = new SweepPass(plan, card);'
+st28 = 'sweepPass = pass;'
+if not (0 <= sweep.find(nw28) < sweep.find(st28) < sweep.find('for (int i = 0; i < work.size(); i++) {')) \
+        or not re.search(r'sweepPass = pass;\s*try \{\s*for \(int i = 0; i < work\.size\(\); i\+\+\) \{', sweep) \
+        or not re.search(r'\}\s*\} finally \{ sweepPass = null; \}\s*queued\.removeAll\(work\);', sweep) or len(re.findall(r'\bsweepPass = ', src)) != 2:
+    bad.append("(P28) the pass's state is not set before the work loop and cleared in the loop's finally")
+if not re.search(r'if \(busyTries == 0\) appT0 = [^;]*;\s*if \(busyTries == 0\) \{ pass\.index = i; pass\.start = 0L; \}', loop) \
+        or len(re.findall(r'\.start = ', src)) != 2 or len(re.findall(r'\.index = ', src)) != 1:
+    bad.append("(P28) the pass does not move to a new app beside appT0, on its first try only")
+if not re.search(r'\n[ \t]*matRan = true;[ \t]*\n[ \t]*if \(matHoldable\) sweepHeld\(\);[ \t]*\n', src) or src.count('sweepHeld();') != 1:
+    bad.append('(P28) materializeAndInstall does not call sweepHeld() under matHoldable, once, right after matRan = true;')
+if not re.search(r'private void sweepHeld\(\) \{\s*SweepPass p = sweepPass;\s*if \(p == null \|\| p\.start != 0L\) return;\s*'
+                 r'p\.start = android\.os\.SystemClock\.elapsedRealtime\(\);\s*'
+                 r'publishEstimate\(p\.card, p\.plan, p\.index, p\.start\);\s*tellCard\(\);\s*\}', src):
+    bad.append('(P28) sweepHeld does not keep a set start, else set it, publish the app as running, then tellCard()')
 sh28 = sweep.find('if (LandingLine.show(landing, work.size(), shownFor, serial)) {')
 if sh28 < 0:
     bad.append('(P28) no LandingLine.show block in sweepAuto')
@@ -1402,12 +1447,11 @@ else:
     st_ = sb.find('startActivity(', max(bg, 0))
     if not (0 <= el < bg < pb < st_):
         bad.append('(P28) the begin branch does not publish the estimate after Sweep.begin and before startActivity')
-for sig, wants in (('private static String recordSweepTiming(File f, String text, String device, long ms) {',
-                    ('SweepEstimate.record(text, device, ms)', '".tmp"', 'java.nio.file.Files.move(', 'ATOMIC_MOVE',
+for sig, wants in (('private static String recordSweepTiming(File f, String text, String device, String pkg, long ms) {',
+                    ('SweepEstimate.record(text, device, pkg, ms)', '".tmp"', 'java.nio.file.Files.move(', 'ATOMIC_MOVE',
                      'tmp.delete();', 'return next;')),
-                   ('private static void publishEstimate(long card, java.util.List<Long> samples, int appsLeft) {',
-                    ('if (card == 0L) return;', 'SweepEstimate.publish(card, SweepEstimate.range(samples, appsLeft), '
-                     'android.os.SystemClock.elapsedRealtime());'))):
+                   ('private static void publishEstimate(long card, SweepEstimate.Plan plan, int from, long startAt) {',
+                    ('if (card == 0L) return;', 'SweepEstimate.publish(card, plan, from, startAt);'))):
     name28 = sig.split('(')[0].split()[-1]
     if src.count(sig) != 1:
         bad.append('(P28) no one %s' % name28)
@@ -1420,9 +1464,9 @@ for sig, wants in (('private static String recordSweepTiming(File f, String text
     for lg in re.findall(r'Log\.\w\([^;]*;', fb):
         if not re.fullmatch(r'Log\.\w\("NowhereChooser", "[^"]*"\);', lg):
             bad.append('(P28) %s logs more than a fixed line: %s' % (name28, lg))
-end28 = 'android.util.Log.i("NowhereChooser", "#130 sweep: " + SweepEstimate.history(timings, timingDevice).size()'
-if sweep.count(end28) != 1 or sweep.count('timing sample') != 1:
-    bad.append('(P28) the sweep does not log its sample count once, and only that')
+end28 = 'android.util.Log.i("NowhereChooser", "#130 sweep: " + plan.timed() + " app(s) had a stored time for this phone");'
+if sweep.count(end28) != 1 or sweep.count('plan.timed()') != 1:
+    bad.append('(P28) the sweep does not log how many of its apps had a time once, and only that')
 if os.path.isfile(la_path):
     la28 = strip(io.open(la_path, encoding='utf-8').read())
     if re.search(r'estimate\.setVisibility\(View\.GONE\)', la28) or la28.count('estimate.setVisibility(View.INVISIBLE);') != 2:
@@ -1437,16 +1481,19 @@ if os.path.isfile(la_path):
     else:
         e0, e1 = block(la28, la28.index('private void paintEstimate() {'))
         eb = la28[e0:e1]
-        for w in ('SweepEstimate.current(sweep)', 'SweepEstimate.line(e.low, e.high)', 'SweepEstimate.OVERRUN',
-                  'SweepEstimate.overrun(e.estAt, e.high, now)', '!LandingLine.Sweep.done(sweep)',
+        for w in ('SweepEstimate.current(sweep)', 'estimate.setText(SweepEstimate.text(e, now));',
+                  '!LandingLine.Sweep.done(sweep)',
                   '!LandingLine.Sweep.waiting(sweep)', '!LandingLine.Sweep.paused(sweep)',
-                  'LandingLine.Sweep.stoppingLine(sweep) == null', 'LandingLine.Sweep.pausingLine(sweep) == null',
-                  'handler.removeCallbacks(overrunCheck);', 'if (e != shownEst) {'):
+                  'LandingLine.Sweep.stoppingLine(sweep) == null', 'LandingLine.Sweep.pausingLine(sweep) == null'):
             if w not in eb:
                 bad.append('(P28) paintEstimate does not hold %s' % w)
+        rm28 = eb.find('handler.removeCallbacks(overrunCheck);')
+        if not (0 <= rm28 < eb.find('if (!show) {')) or not re.search(r'long next = SweepEstimate\.nextCheck\(e, now\);\s*'
+                r'if \(next > 0L\) handler\.postDelayed\(overrunCheck, next\);\s*\Z', eb.rstrip().rstrip('}')):
+            bad.append('(P28) a paint does not replace the one pending look with the next one SweepEstimate gives')
     if la28.count('handler.postDelayed(overrunCheck, ') != 1 or len(re.findall(r'postDelayed\(', la28)) != 2 \
             or re.search(r'\b(postAtTime|scheduleAtFixedRate|Timer|CountDownTimer)\b', la28):
-        bad.append("(P28) the card does not hold exactly one postDelayed for the overrun beside closeSoon's")
+        bad.append("(P28) the card does not hold exactly one postDelayed for the next look beside closeSoon's")
     sy0, sy1 = block(la28, one(la28, 'private void sync() {', 'LandingNoticeActivity.java'))
     if not re.search(r'render\(\);\s*if \(LandingLine\.Sweep\.done\(sweep\)\) closeSoon\(\);\s*showMedia\(\);\s*paintEstimate\(\);', la28[sy0:sy1]):
         bad.append('(P28) sync() does not paint the estimate after render(), the close check and the media row')
@@ -1663,21 +1710,57 @@ mutant "L5 the Java codes drift from landing_card.go's (C9)" ll '"no-serial", "s
 mutant "L6 the held note sent whether or not the pass is the landing one (P27)" us 'if \((\w+) != null && \1\) landingCardNote\("held", 0\);' 'landingCardNote("held", 0);' P27
 mutant "L7 the wifi-wait flag never set (P27)" us '\n[ \t]*wifiWait = true;' '' P27
 # NWP-20261230-26: the Auto sweep's estimate. Each names the case or pin that convicts it.
-mutant "E1 p25 and p75 swapped (E3)" se 'long low = appsLeft \* percentile\(sorted, 25\);\n(\s*)long high = appsLeft \* percentile\(sorted, 75\);' 'long low = appsLeft * percentile(sorted, 75);\n\1long high = appsLeft * percentile(sorted, 25);'
-mutant "E2 the low x 5 / 4 floor removed (E3)" se '\n[^\n]*high = Math\.max\(high, low \* 5 / 4\);' ''
+mutant "E1 the shared spread gone (E2)" se 'shared \* shared \+ ' ''
+mutant "E2 the spread of each app gone (E2)" se ' \+ OWN_SPREAD_SQUARED \* squares' ''
 mutant "E3 overrun at high, not past it (E5)" se 'return now - estAt > high;' 'return now - estAt >= high;'
-mutant "E4 another device's samples counted (E1)" se 'if \(s\.device\.equals\(device\)\) out\.add\(s\.ms\);' 'out.add(s.ms);'
-mutant "E5 the per-device cap not applied (E2)" se '\n[^\n]*if \(n >= PER_DEVICE\) continue;' ''
-mutant "E6 a failed app recorded (P28)" us 'if \(ok\) timings = recordSweepTiming\(' 'timings = recordSweepTiming(' P28
+mutant "E4 another phone's time read (E1, E4)" se 'if \(s\.device\.equals\(device\)\) out\.put' 'out.put'
+mutant "E5 the per-phone cap gone (E1)" se '\n[^\n]*if \(n >= PER_DEVICE\) continue;' ''
+mutant "E6 if (ok) records again (P28)" us 'if \(SweepOutcome\.INSTALLED\.equals\(end\)\) timings = ' 'if (ok) timings = ' P28
 mutant "E7 the estimate line GONE, not INVISIBLE (P28)" la 'estimate\.setVisibility\(View\.INVISIBLE\);' 'estimate.setVisibility(View.GONE);' P28
-mutant "E8 the record call removed (P28)" us '\n[^\n]*if \(ok\) timings = recordSweepTiming\([^\n]*' '' P28
+mutant "E8 the record call removed (P28)" us '\n[^\n]*timings = recordSweepTiming\([^\n]*' '' P28
 mutant "E9 the adopted-card branch publishes nothing (P28)" us '(card = waitCard;[^\n]*)\n[^\n]*publishEstimate\([^\n]*' '\1' P28
 mutant "E10 the begin branch publishes nothing (P28)" us '(card = LandingLine\.Sweep\.begin\(cardRows\);)\n[^\n]*publishEstimate\([^\n]*' '\1' P28
-mutant "E11 the RETRY arm records a timing (P28)" us '(\n([ \t]*)i--;\n[ \t]*continue;)' '\n\2timings = recordSweepTiming(timingFile, timings, timingDevice, 1L);\1' P28
-mutant "E12 the estimate published after the outcome (P28)" us '(\n[^\n]*publishEstimate\(card, SweepEstimate\.history\(timings, timingDevice\), work\.size\(\) - i - 1\);)(.*?\n[^\n]*LandingLine\.Sweep\.outcome\(card, pkg, ok\);)' '\2\1' P28
-mutant "E13 the history under getNoBackupFilesDir (P28)" us 'new File\(getFilesDir\(\), "nowhere-timings"\)' 'new File(getNoBackupFilesDir(), "nowhere-timings")' P28
-mutant "E14 a second overrun postDelayed (P28)" la '(handler\.postDelayed\(overrunCheck, [^\n]*)' '\1\n            handler.postDelayed(overrunCheck, 1000L);' P28
-mutant "E15 the range words with a hyphen (E4)" se '" \+ lo \+ "–" \+ hiMin' '" + lo + "-" + hiMin'
+mutant "E11 the RETRY arm records a timing (P28)" us '(\n([ \t]*)i--;\n[ \t]*continue;)' '\n\2timings = recordSweepTiming(timingFile, timings, timingDevice, pkg, 1L);\1' P28
+mutant "E12 the estimate published after the outcome (P28)" us '(\n[^\n]*publishEstimate\(card, plan, i \+ 1, SweepEstimate\.NONE_RUNS\);)(.*?\n[^\n]*LandingLine\.Sweep\.outcome\(card, pkg, ok\);)' '\2\1' P28
+mutant "E13 the times under getNoBackupFilesDir (P28)" us 'new File\(getFilesDir\(\), "nowhere-app-times"\)' 'new File(getNoBackupFilesDir(), "nowhere-app-times")' P28
+mutant "E14 a second postDelayed for the look (P28)" la '(\n[^\n]*handler\.postDelayed\(overrunCheck, [^\n]*)' '\n        handler.postDelayed(overrunCheck, 1000L);\1' P28
+mutant "E15 the range words with a hyphen (E8)" se '" \+ lo \+ "–" \+ hiMin' '" + lo + "-" + hiMin'
+# NWP-20270107-08: the rule per app.
+mutant "E16 the high end one spread above, not 1.15 (E2)" se 'HIGH_SPREADS = 1\.15;' 'HIGH_SPREADS = 1.0;'
+mutant "E17 the running app whole in the sum (E2)" se 'sum \+= Math\.max\(0L, own\[i\] - t\);' 'sum += own[i];'
+mutant "E18 the running app takes time off the others (E2)" se 'sum \+= Math\.max\(0L, own\[i\] - t\);' 'sum += own[i] - t;'
+mutant "E19 the running app's time taken off under the root (E2)" se 'squares \+= \(double\) own\[i\] \* own\[i\];' 'squares += (double) Math.max(0L, own[i] - t) * Math.max(0L, own[i] - t);'
+mutant "E20 M/2 and 2 x M swapped (E3)" se 'NEW_APP_LOW = 0\.5;(.*?)NEW_APP_HIGH = 2\.0;' 'NEW_APP_LOW = 2.0;\1NEW_APP_HIGH = 0.5;'
+mutant "E21 the upper of two middle times (E3)" se 'sorted\.get\(\(sorted\.size\(\) - 1\) / 2\)' 'sorted.get(sorted.size() / 2)'
+mutant "E22 the floor before the apps without a time (E3)" se 'double low = sum - spread \+ newLow;' 'double low = Math.max(0.0, sum - spread) + newLow;'
+mutant "E23 the gate at 1/2, not 3/8 (E4)" se 'NEW_APPS_SHARE = 3\.0 / 8\.0;' 'NEW_APPS_SHARE = 1.0 / 2.0;'
+mutant "E24 a shown number hidden again (E4)" se 'if \(sweep == shown \|\| enough' 'if (enough'
+mutant "E25 a Resume hides it (E4)" se '(static Plan plan\([^\n]*\{)' '\1\n        shown = 0;'
+mutant "E26 a Resume's M from its work list alone (E4)" se '\n[^\n]*if \(cardRows != null\) all\.addAll\([^\n]*' ''
+mutant "E27 the Resume's plan without the card's rows (P28)" us 'work, resumedRows\);' 'work, null);' P28
+mutant "E28 the range counts on with none running (E2)" se 'return runs\(\) \? Math\.max\(0L, now - startAt\) : 0L;' 'return Math.max(0L, now - startAt);'
+mutant "E29 no 60 s at least past the app's time (E5)" se 'Math\.max\(alone, usual \+ OVERRUN_LEAST_MS - 1\)' 'alone'
+mutant "E30 OVERRUN kept after the app's end (E5)" se 'if \(e\.runs\(\) && overrun\(' 'if (overrun('
+mutant "E31 the next look only at the limit (E6)" se 'Math\.min\(REPAINT_MS, toLimit\)' 'toLimit'
+mutant "E32 the next look never at the limit (E6)" se 'Math\.min\(REPAINT_MS, toLimit\)' 'REPAINT_MS'
+mutant "E33 the high minute rounded up (E8)" se 'long hiMin = \(high \+ MINUTE_MS / 2\)' 'long hiMin = (high + MINUTE_MS - 1)'
+mutant "E34 the high hour rounded up (E8)" se 'long hi = \(high \+ HOUR_MS / 2\)' 'long hi = (high + HOUR_MS - 1)'
+mutant "E35 two lines for one app (E1)" se '\n[^\n]*if \(!seen\.add\([^\n]*' ''
+mutant "E36 the cap over all phones gone (E1)" se ' && kept\.size\(\) < MAX_LINES' ''
+mutant "E37 the plain package name stored (E1)" se 'String app = app\(pkg\);(.*?)if \(valid\(device, app, ms\)\)' 'String app = pkg;\1if (valid(device, "00000000", ms))'
+mutant "E38 the time from appT0 (P28)" us 'elapsedRealtime\(\) - pass\.start;' 'elapsedRealtime() - appT0;' P28
+mutant "E39 a retry restarts the time in sweepHeld (P28)" us 'if \(p == null \|\| p\.start != 0L\) return;' 'if (p == null) return;' P28
+mutant "E40 a retry clears the start in the loop (P28)" us 'if \(busyTries == 0\) \{ pass\.index = i; pass\.start = 0L; \}' 'pass.index = i; pass.start = 0L;' P28
+mutant "E41 the start not published (P28)" us '\n[^\n]*publishEstimate\(p\.card, p\.plan, p\.index, p\.start\);' '' P28
+mutant "E42 the card not told of the start (P28)" us '(publishEstimate\(p\.card, p\.plan, p\.index, p\.start\);)\n[^\n]*tellCard\(\);' '\1' P28
+mutant "E43 a tap's own install starts the app's time (P28)" us 'if \(matHoldable\) sweepHeld\(\);' 'sweepHeld();' P28
+mutant "E44 the RETRY arm publishes (P28)" us '(\n([ \t]*)i--;\n[ \t]*continue;)' '\n\2publishEstimate(card, plan, i, SweepEstimate.NONE_RUNS);\1' P28
+mutant "E45 the old file read again (P28)" us '"nowhere-app-times"' '"nowhere-timings"' P28
+mutant "E46 a paint leaves the pending look (P28)" la '\n[^\n]*handler\.removeCallbacks\(overrunCheck\);' '' P28
+mutant "E47 an app without a time never overruns by its own range (E5)" se 'range\(new long\[\] \{own\[0\]\}, middle, 0L\)\[1\]' '0L'
+mutant "E48 a Resume publishes nothing (P28)" us '(work, resumedRows\);)\n[^\n]*publishEstimate\([^\n]*' '\1' P28
+mutant "E49 the card not told of a Resume's estimate (P28)" us '(work, resumedRows\);\n[^\n]*publishEstimate\([^\n]*)\n[^\n]*tellCard\(\);' '\1' P28
+mutant "E50 the card told before a Resume's estimate (P28)" us '(work, resumedRows\);)(\n[^\n]*publishEstimate\([^\n]*)(\n[^\n]*tellCard\(\);)' '\1\3\2' P28
 # NWP-20261227-30 (RF-001): the note's wait. notes() alone convicts these (N2, N3), so they skip the rest of the suite.
 notemutant() { # notemutant <name> <which: ll|us> <python-regex> <replacement>
   local name=$1 which=$2 pat=$3 rep=$4 d src orig mll mus rc=0

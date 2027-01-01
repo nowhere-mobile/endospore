@@ -18,13 +18,19 @@
 #   2. refuses while another process of the signing user runs (sitting-guard.sh), and names each one;
 #   3. reads the passphrase ONCE (`read -rs`, never echoed, never exported, an empty one refused);
 #   4. proves it on every device's keys before signing anything;
-#   5. signs each device in turn in a background child that alone receives the passphrase, and sweeps this user's key
-#      dirs after each device and on EXIT, INT, TERM and HUP;
+#   5. signs up to SIGN_JOBS devices at once (NWP-20261224-40), each in a background child that alone receives the
+#      passphrase. envsetup, lunch and finalize.sh take turns; the long steps after them overlap, as GrapheneOS's own
+#      script/generate-releases.sh does (`parallel -j4`). A device that fails stops no other. This user's key dirs are
+#      swept whenever no signer runs, and on EXIT, INT, TERM and HUP after every signer has ended;
 #   6. writes one bundle releases/<BN>/manifests-<BN>.tar for the local manifest-signing loop (docs/release-runbook.md §4).
 #
 # Run it INTERACTIVELY in tmux. Defaults as build-device.sh: ENDOSPORE_TREE, ENDOSPORE_REPO; an out dir defaults to
-# out-<dev> and a relative one is relative to the tree. Knobs: TMPDIR (default /mnt/build/tmp), SIGN_MIN_TMP_GIB (20),
-# SIGN_SHM_DIR (/dev/shm), NOWHERE_OTA_STORE_CONF and NOWHERE_AGENT (as build-device.sh --release).
+# out-<dev> and a relative one is relative to the tree. Knobs: SIGN_JOBS (devices signed at once, 1 to 9, default 4; 1
+# is one after another), TMPDIR (default /mnt/build/tmp), SIGN_MIN_TMP_GIB (default 10 plus 10 per device signed at
+# once), SIGN_SHM_DIR (/dev/shm), NOWHERE_OTA_STORE_CONF and NOWHERE_AGENT (as build-device.sh --release).
+# Output: each device's full output is in releases/<BN>/sign-<dev>.log (mode 600). The terminal gets only whole lines:
+# each device's steps, its warnings, its VERIFY lines, its minutes, and the end of its log when it fails. The Release
+# Desk reads those lines (release_desk.py SIGN_LINES), so two devices' output must never share one.
 #   exit 0  every device signed      exit 1  a refusal, or a device failed      exit 2  usage
 # Pinned by test-sign-release.sh (--mutate).
 #
@@ -64,18 +70,22 @@ done
 # Preflight-only: fd 3 is the original stdout and holds only the PREFLIGHT lines; every other stdout line goes to stderr.
 [ -z "$PF" ] || exec 3>&1 1>&2
 
-TREE="${ENDOSPORE_TREE:-/mnt/build/graphene/grapheneos-2026110200}"
+TREE="${ENDOSPORE_TREE:-/mnt/build/graphene/grapheneos-2026121600}"
 REPO="${ENDOSPORE_REPO:-/mnt/build/nowhere-phone}"
 B="$REPO/editions/endospore/build"
 SHM="${SIGN_SHM_DIR:-/dev/shm}"
-MIN_GIB="${SIGN_MIN_TMP_GIB:-20}"
+JOBS="${SIGN_JOBS:-4}"
+case "$JOBS" in [1-9]) ;; *) usage "SIGN_JOBS '$JOBS' is not a number from 1 to 9" ;; esac
+[ "$JOBS" -le "${#DEVS[@]}" ] || JOBS="${#DEVS[@]}"
+MIN_GIB="${SIGN_MIN_TMP_GIB:-$(( 10 + 10 * JOBS ))}"
 MY_UID=$(id -u)
 
 # ---- the ONE handler: on EXIT, INT, TERM and HUP --------------------------------------------------------------------
 # An inherited PW (or password) keeps its export flag through a plain assignment, and `read` would then put the
 # passphrase in every child's environment: unset both first, so PW is a fresh unexported shell variable.
 unset PW password
-PW=""; CHILD=""; SWEPT=""; T=""; ARMED=""
+PW=""; SWEPT=""; T=""; ARMED=""
+declare -A RUN=()   # signer pid (its process group too) -> device
 own_key_dirs() {   # this uid's decrypted-key dirs in SHM, the current and an older tree's names; never another uid's
   find "$SHM" -mindepth 1 -maxdepth 1 -user "$MY_UID" \( -name 'generate-release.*' -o -name 'decrypt-keys.*' -o -name 'release_keys.*' -o -name 'decrypt_keys.*' \) -print 2>/dev/null
 }
@@ -83,18 +93,35 @@ sweep_keys() {     # rm -rf, not a shred: accepted by name (h52 #4); /dev/shm is
   local d
   while IFS= read -r d; do [ -n "$d" ] && rm -rf -- "$d"; done <<< "$(own_key_dirs)"
 }
+end_groups() {     # <pgid>...: TERM to each whole process group, up to 5 s in all for them to empty, then KILL
+  local g n=0
+  for g in "$@"; do kill -TERM -- "-$g" 2>/dev/null; done
+  for g in "$@"; do
+    while [ "$n" -lt 50 ] && kill -0 -- "-$g" 2>/dev/null; do sleep 0.1; n=$((n+1)); done
+    kill -KILL -- "-$g" 2>/dev/null || continue
+    n=0; while [ "$n" -lt 20 ] && kill -0 -- "-$g" 2>/dev/null; do sleep 0.1; n=$((n+1)); done; n=50
+  done
+}
+end_signers() {    # two lists: `jobs -p` also names a signer started just before the signal, and RUN one whose shell
+  local groups     # has died already (bash forgets that job) while generate-release runs on
+  groups="$(jobs -p) ${!RUN[*]}"
+  [ -n "${groups// /}" ] || return
+  # shellcheck disable=SC2086 -- one pgid per word
+  end_groups $groups
+  # shellcheck disable=SC2086
+  wait $groups 2>/dev/null
+}
 sweep() {          # $1 exit code, $2 the signal's name (signal traps only)
   [ -n "$SWEPT" ] && return
   SWEPT=1
-  if [ -n "$CHILD" ]; then
-    kill -TERM -- "-$CHILD" 2>/dev/null || kill -TERM "$CHILD" 2>/dev/null
-    wait "$CHILD" 2>/dev/null
-    CHILD=""
-  fi
+  # The cleanup's own children are in this process group: a second signal would kill the one that lists the signers,
+  # and none of them would be ended. Ignored here, it is ignored in those children too.
+  trap '' HUP INT TERM
+  end_signers
   PW=""; unset PW
   [ -z "$ARMED" ] || sweep_keys
   [ -z "$T" ] || rm -rf -- "$T"
-  [ -z "${2:-}" ] || echo "sign-release: $2: signing child ended, key dirs swept" >&2
+  [ -z "${2:-}" ] || echo "sign-release: $2: every signer ended, key dirs swept" >&2
   exit "$1"
 }
 trap 'sweep $?' EXIT
@@ -149,10 +176,11 @@ STAMP=$(tr -d '[:space:]' < "$REPO/core/vendor-common/etc/nowhere-ota-version")
 
 # ':.*' not ':user.*', byte for byte build-device.sh's FPRE.
 FPRE='s/^ro\.vendor\.build\.fingerprint=.*\/\([^:]*\):.*/\1/p'
+. "$B/target-files-path.sh" || exit 1
 check_image() {    # <dev> <out>: 2b, on the target-files zip build-device.sh left
   local DEV="$1" OUT="$2" ABS TFI IMG_BN IMG_TYPE IMG_OSREF IMG_COMMIT RING D
   case "$OUT" in /*) ABS="$OUT" ;; *) ABS="$TREE/$OUT" ;; esac
-  TFI="$ABS/target/product/$DEV/obj/PACKAGING/target_files_intermediates/$DEV-target_files.zip"
+  TFI=$(nowhere_target_files "$ABS" "$DEV") || TFI=""
   if [ ! -f "$TFI" ]; then
     refuse "$DEV" image "$DEV: no target-files at $TFI -- build it first: VARIANT=user OUT_DIR=$OUT build-device.sh $DEV $BN"
     return
@@ -203,8 +231,8 @@ check_keys() {     # <dev>: 2c, the key files build-device.sh checks before its 
   [ -f "$K/avb_pkmd.bin" ] || refuse "$DEV" keys "$DEV: keys/$DEV/avb_pkmd.bin is MISSING -- restore it from the off-box key backup, never gen-keys.sh"
   pf_ok "$DEV" keys
   if [ ! -f "$K/id_ed25519" ]; then
-    echo "WARNING: keys/$DEV/id_ed25519 is MISSING -- generate-release will SILENTLY skip signing $DEV-install-$BN.zip" >&2
-    pf_line WARN "$DEV" signer-key "$DEV: keys/$DEV/id_ed25519 is MISSING -- generate-release will SILENTLY skip signing $DEV-install-$BN.zip"
+    echo "WARNING: keys/$DEV/id_ed25519 is MISSING -- $DEV-install-$BN.zip will have NO signature" >&2
+    pf_line WARN "$DEV" signer-key "$DEV: keys/$DEV/id_ed25519 is MISSING -- $DEV-install-$BN.zip will have NO signature"
   else
     pf_ok "$DEV" signer-key
   fi
@@ -215,7 +243,7 @@ check_tmp() {      # 2e: unlike build-device.sh, an unmeasurable df REFUSES: the
   case "$kb" in
     *[!0-9]* | "") refuse - tmpdir "could not measure the free space of TMPDIR $TMPDIR" ;;
     *) gib=$(( kb / 1024 / 1024 ))
-       [ "$gib" -ge "$MIN_GIB" ] || refuse - tmpdir "TMPDIR $TMPDIR has $gib GiB free, the sitting needs $MIN_GIB (about 9 GiB per device pass)" ;;
+       [ "$gib" -ge "$MIN_GIB" ] || refuse - tmpdir "TMPDIR $TMPDIR has $gib GiB free, the sitting needs $MIN_GIB (about 9 GiB per device signed at once, $JOBS here)" ;;
   esac
 }
 check_stale_key_dirs() {   # 2f: a key dir left by a sitting that died without its sweep
@@ -223,8 +251,8 @@ check_stale_key_dirs() {   # 2f: a key dir left by a sitting that died without i
   s=$(own_key_dirs)
   [ -z "$s" ] || refuse - stale-keys "stale key dir(s) of this user in $SHM: $(printf '%s' "$s" | tr '\n' ' ')-- a sitting died without its sweep; remove them"
 }
-check_upstream_gate() {    # 2g: what this script relies on in the GrapheneOS tree's script/: the current strings
-  local a b                #     (grapheneos-2026110200), else an older tree's; any other is refused (NWP-20261205-05)
+check_upstream_gate() {    # 2g: what this script relies on in the GrapheneOS tree's script/: 2026110200's strings
+  local a b                #     or -v password, as older trees and 2026121600 write it; any other is refused (NWP-20261205-05)
   a=$(cat "$TREE/script/decrypt-keys" 2>/dev/null); b=$(cat "$TREE/script/generate-release.sh" 2>/dev/null)
   case "$a" in
     *'"${password+defined}" = defined'*) ;;
@@ -238,7 +266,7 @@ check_upstream_gate() {    # 2g: what this script relies on in the GrapheneOS tr
   esac
 }
 
-case "$MIN_GIB" in '' | *[!0-9]*) usage "SIGN_MIN_TMP_GIB '$MIN_GIB' is not a number" ;; esac
+case "$MIN_GIB" in *[!0-9]*) usage "SIGN_MIN_TMP_GIB '$MIN_GIB' is not a number" ;; esac
 for i in "${!DEVS[@]}"; do
   check_image "${DEVS[$i]}" "${OUTS[$i]}"
   check_keys "${DEVS[$i]}"
@@ -309,13 +337,17 @@ prove_keys() {
 prove_keys || exit 1
 echo "sign-release: the passphrase opens every key of ${DEVS[*]}"
 
-# ---- SIGN, one device at a time -----------------------------------------------------------------------------------
+# ---- SIGN, up to JOBS devices at once -------------------------------------------------------------------------------
 # TWIN: build-device.sh's tail after its avb_pkmd.bin check (finalize, generate-release, make-web-package, VERIFY). Read
 # a change to one against the other. Two differences on purpose: `password` is given to generate-release (one prompt
 # here, not one per device), and nothing here runs `m` or re-stages.
+#
+# In a signer fd 1 and 2 are its log, fd 4 the sitting's stdout and fd 5 its stderr. say and die write whole lines.
+say() { printf '%s\n' "$1" >&4; printf '%s\n' "$1"; }
+die() { printf '%s\n' "$1" >&5; printf '%s\n' "$1"; exit 1; }
 sign_one() {       # <dev> <out>, in a subshell
-  local DEV="$1" OUT="$2" R TF WF
-  cd "$TREE" || { echo "$DEV: cd $TREE FAILED" >&2; exit 1; }
+  local DEV="$1" OUT="$2" R TF WF NOTE
+  cd "$TREE" || die "$DEV: cd $TREE FAILED"
   # As given, like build-device.sh's OUT_DIR: a relative out dir is relative to the tree, which is the cwd here.
   export OUT_DIR="$OUT" BUILD_NUMBER="$BN"
   # As build-device.sh (#740): derive BUILD_DATETIME from the BN, so a warm out dir's build_date.txt never wins.
@@ -327,41 +359,83 @@ sign_one() {       # <dev> <out>, in a subshell
       export BUILD_DATETIME=$(date -u +%s)
     fi
   fi
-  source build/envsetup.sh >/dev/null 2>&1 || { echo "$DEV: envsetup FAILED" >&2; exit 1; }
-  [ "$BUILD_NUMBER" = "$BN" ] || { echo "$DEV: BUILD_NUMBER is '$BUILD_NUMBER' after envsetup, not '$BN' -- FAILED" >&2; exit 1; }
-  lunch "$DEV-cur-user" >/dev/null 2>&1 || { echo "$DEV: lunch $DEV-cur-user FAILED" >&2; exit 1; }
-  echo "== $DEV: finalize (BUILD_DATETIME $BUILD_DATETIME) =="
-  bash script/finalize.sh || { echo "$DEV: finalize FAILED" >&2; exit 1; }
-  echo "== $DEV: generate-release =="
-  password="$PW" bash script/generate-release.sh "$DEV" "$BN" || { echo "$DEV: generate-release FAILED" >&2; exit 1; }
+  # One device at a time up to the end of finalize.sh: these run the build system in the one shared tree. The lock is
+  # fd 9 of this subshell alone (9>&- on each step), so nothing a step leaves running can hold it.
+  exec 9> "$T/tree.lock"
+  flock 9 || die "$DEV: the tree lock FAILED"
+  source build/envsetup.sh >/dev/null 2>&1 9>&- || die "$DEV: envsetup FAILED"
+  [ "$BUILD_NUMBER" = "$BN" ] || die "$DEV: BUILD_NUMBER is '$BUILD_NUMBER' after envsetup, not '$BN' -- FAILED"
+  lunch "$DEV-cur-user" >/dev/null 2>&1 9>&- || die "$DEV: lunch $DEV-cur-user FAILED"
+  say "== $DEV: finalize (BUILD_DATETIME $BUILD_DATETIME) =="
+  bash script/finalize.sh 9>&- || die "$DEV: finalize FAILED"
+  exec 9>&-
+  say "== $DEV: generate-release =="
+  password="$PW" bash script/generate-release.sh "$DEV" "$BN" || die "$DEV: generate-release FAILED"
   R="$TREE/releases/$BN/release-$DEV-$BN"
-  echo "== $DEV: make-web-package =="
-  bash "$B/make-web-package.sh" "$R" "$DEV" "$BN" || { echo "$DEV: make-web-package FAILED" >&2; exit 1; }
-  echo "== $DEV: VERIFY =="
+  NOTE=$(bash "$B/sign-install-zip.sh" "$R" "$DEV" "$BN" "$TREE/keys/$DEV/id_ed25519" 2>&1)
+  case "$NOTE" in *WARNING*) printf '%s\n' "$NOTE" >&5 ;; esac
+  printf '%s\n' "$NOTE"
+  say "== $DEV: make-web-package =="
+  bash "$B/make-web-package.sh" "$R" "$DEV" "$BN" || die "$DEV: make-web-package FAILED"
   TF="$R/$DEV-target_files.zip"; WF="$R/$DEV-webfactory-$BN.zip"
-  echo "   os-ref (signed)   = $(unzip -p "$TF" SYSTEM/etc/nowhere/os-ref 2>/dev/null | tr -d '\n')  (want os-$DEV)"
-  echo "   build fingerprint = $(unzip -p "$TF" VENDOR/build.prop 2>/dev/null | grep -m1 '^ro.vendor.build.fingerprint=' | cut -d= -f2-)"
-  echo "   nowhere_seed_home = $(unzip -l "$TF" SYSTEM/bin/nowhere_seed_home 2>/dev/null | grep -c 'SYSTEM/bin/nowhere_seed_home') (want 1)"
-  echo "   sqlite3           = $(unzip -l "$TF" SYSTEM/bin/sqlite3 2>/dev/null | grep -c 'SYSTEM/bin/sqlite3') (want 0)"
-  echo "   webfactory        = $(stat -c %s "$WF" 2>/dev/null) bytes"
-  echo "   sha256            = $(sha256sum "$WF" 2>/dev/null | cut -d' ' -f1)"
-  echo "== $DEV RELEASE DONE -- $R =="
+  # Every line names its device: bash writes them one by one, so another device's line can land between two of them.
+  NOTE="== $DEV: VERIFY ==
+   $DEV os-ref (signed)   = $(unzip -p "$TF" SYSTEM/etc/nowhere/os-ref 2>/dev/null | tr -d '\n')  (want os-$DEV)
+   $DEV build fingerprint = $(unzip -p "$TF" VENDOR/build.prop 2>/dev/null | grep -m1 '^ro.vendor.build.fingerprint=' | cut -d= -f2-)
+   $DEV nowhere_seed_home = $(unzip -l "$TF" SYSTEM/bin/nowhere_seed_home 2>/dev/null | grep -c 'SYSTEM/bin/nowhere_seed_home') (want 1)
+   $DEV sqlite3           = $(unzip -l "$TF" SYSTEM/bin/sqlite3 2>/dev/null | grep -c 'SYSTEM/bin/sqlite3') (want 0)
+   $DEV webfactory        = $(stat -c %s "$WF" 2>/dev/null) bytes
+   $DEV sha256            = $(sha256sum "$WF" 2>/dev/null | cut -d' ' -f1)"
+  say "$NOTE"
+  say "== $DEV RELEASE DONE -- $R =="
 }
-SIGNED=(); FAILED=()
-for i in "${!DEVS[@]}"; do
-  DEV="${DEVS[$i]}"
-  # In the background and waited on, in its own process group: a signal reaches the trap at once, and the trap's
-  # TERM reaches generate-release and its openssl too, not only this subshell.
+declare -A BEGAN=() RESULT=()
+LOGS="$TREE/releases/$BN"
+mkdir -p "$LOGS" || { echo "sign-release: cannot create $LOGS -- nothing was signed" >&2; exit 1; }
+start_signer() {   # <dev> <out>
+  # In the background, in its own process group, so end_signers reaches generate-release and its openssl too.
+  ( umask 077; : > "$LOGS/sign-$1.log" )
+  BEGAN[$1]=$SECONDS
   set -m
-  ( trap - EXIT INT TERM HUP; sign_one "$DEV" "${OUTS[$i]}" ) </dev/null &
-  CHILD=$!
+  ( trap - EXIT INT TERM HUP; exec 4>&1 5>&2 > "$LOGS/sign-$1.log" 2>&1; sign_one "$1" "$2" ) </dev/null &
+  RUN[$!]=$1
   set +m
-  wait "$CHILD"; rc=$?
-  CHILD=""
-  sweep_keys
-  if [ "$rc" = 0 ]; then SIGNED+=("$DEV"); else FAILED+=("$DEV"); echo "sign-release: $DEV FAILED (exit $rc); the next device runs" >&2; fi
+}
+reap_signers() {   # waits until at least one signer has ended, and records each one that has
+  local p DEV rc n=0
+  while :; do
+    for p in "${!RUN[@]}"; do
+      kill -0 "$p" 2>/dev/null && continue
+      wait "$p"; rc=$?
+      end_groups "$p"   # a signer's shell killed alone (kill -9, out of memory) leaves generate-release running
+      DEV="${RUN[$p]}"; unset "RUN[$p]"; n=1
+      if [ "$rc" = 0 ]; then RESULT[$DEV]=signed; else
+        RESULT[$DEV]=failed
+        echo "sign-release: $DEV FAILED (exit $rc); the other devices go on. The end of $LOGS/sign-$DEV.log:" >&2
+        tail -n 20 "$LOGS/sign-$DEV.log" 2>/dev/null | sed "s/^/    $DEV | /" >&2
+      fi
+      # A dir names no device, so none is removed while another signer may own it. generate-release.sh and decrypt-keys
+      # remove their own on exit; what a killed one left stays until no signer runs, at the latest the sitting's end.
+      [ "${#RUN[@]}" -gt 0 ] || sweep_keys
+      echo "sign-release: $DEV ended after $(( (SECONDS - BEGAN[$DEV] + 30) / 60 )) min"
+    done
+    [ "$n" = 0 ] || return 0
+    sleep 0.2
+  done
+}
+echo "sign-release: ${#DEVS[@]} device(s), $JOBS at once; each one's full output is in $LOGS/sign-<device>.log"
+SITTING=$SECONDS
+for i in "${!DEVS[@]}"; do
+  while [ "${#RUN[@]}" -ge "$JOBS" ]; do reap_signers; done
+  start_signer "${DEVS[$i]}" "${OUTS[$i]}"
 done
+while [ "${#RUN[@]}" -gt 0 ]; do reap_signers; done
 PW=""; unset PW
+echo "sign-release: the signing took $(( (SECONDS - SITTING + 30) / 60 )) min for ${#DEVS[@]} device(s), $JOBS at once"
+SIGNED=(); FAILED=()
+for DEV in "${DEVS[@]}"; do
+  if [ "${RESULT[$DEV]:-}" = signed ]; then SIGNED+=("$DEV"); else FAILED+=("$DEV"); fi
+done
 
 # ---- BUNDLE and summary ---------------------------------------------------------------------------------------------
 if [ "${#SIGNED[@]}" -gt 0 ]; then

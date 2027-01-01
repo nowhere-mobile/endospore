@@ -202,7 +202,7 @@ wiring_run() {
 real_tree() {
   local d f n=0 s1
   s1=$(set -- $SHELLS; echo "$1")
-  for d in lynx husky tegu frankel stallion; do
+  for d in lynx husky tegu frankel stallion mustang blazer komodo caiman tokay shiba akita panther cheetah; do
     run "$s1" "$ROOT" "$d" 1970-01-01 release
     want "committed $d support-end is well formed" 0 out "support: $d full support through "
   done

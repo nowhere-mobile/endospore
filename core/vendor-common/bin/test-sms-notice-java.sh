@@ -82,6 +82,7 @@ if [ "$MUTATE" = yes ] && [ "$rc" = 0 ]; then
   C=src/com/nowhere/chooser/ChooserActivity.java; R=src/com/nowhere/chooser/SmsDeliverReceiver.java
   RR=src/com/nowhere/chooser/SmsRoleRoam.java; CS=src/com/nowhere/chooser/CredentialService.java
   U=src/com/nowhere/chooser/UnarchiveService.java; SN=src/com/nowhere/chooser/SenderName.java
+  QP="pinned: SmsDeliverReceiver.quietSessionReceivers" # NWP-20270107-01
   # the clear
   mutate "a blind read-back polls"                         $T 's/^        return NOTICE_KEEP;$/        return NOTICE_POLL;/'
   mutate "a blind read-back clears"                        $T 's/^        return NOTICE_KEEP;$/        return NOTICE_CLEAR;/'
@@ -215,6 +216,16 @@ if [ "$MUTATE" = yes ] && [ "$rc" = 0 ]; then
   mutate "GH5 the settle removed (case: GH_METHOD; pin: handSmsRoleOffChooser)" $C 's/^                if (SmsRoleRoam.roleHeldBy(holders, getPackageName())) Thread.sleep(SmsRoleRoam.GATE_HANDOFF_SETTLE_MS);$//' GH_METHOD
   mutate "GH6 the settle on every hand-off, roleHeldBy dropped (case: GH_METHOD; pin: handSmsRoleOffChooser)" $C 's/^                if (SmsRoleRoam.roleHeldBy(holders, getPackageName())) Thread.sleep(SmsRoleRoam.GATE_HANDOFF_SETTLE_MS);$/                Thread.sleep(SmsRoleRoam.GATE_HANDOFF_SETTLE_MS);/' GH_METHOD
   mutate "GH7 the hand-off call deleted (case: GH_ORDER)" $C '/^                handSmsRoleOffChooser(uid); \/\/ NWP-20261230-07/d' GH_ORDER
+  # the session Messaging's receiver switched off at each arrival (NWP-20270107-01)
+  mutate "RO1 the own user not skipped (case: RO_OWN)" $R '/^                if (uid == own) continue;/d' RO_OWN
+  mutate "RO2 a receiver already off is written again (case: RO_STATE)" $R '/^                    if (state.applyAsInt(uid) == 2) continue;/s/if (state.applyAsInt(uid) == 2) continue;/state.applyAsInt(uid);/' RO_STATE
+  mutate "RO3 one user's failure rethrown (case: RO_EACH)" $R '/static int\[\] sessionReceiversOff(/,/^    }$/s/^                    failed++;$/                    failed++; throw t;/' RO_EACH
+  mutate "RO4 an Error not caught for each user (case: RO_EACH)" $R '/static int\[\] sessionReceiversOff(/,/^    }$/s/^                } catch (Throwable t) {/                } catch (Exception t) {/' RO_EACH
+  mutate "RO5 the list's failure rethrown (case: RO_LIST)" $R '/static int\[\] sessionReceiversOff(/,/^    }$/s/^            failed++;$/            failed++; throw t;/' RO_LIST
+  mutate "RO6 DISABLED_USER for DISABLED (pin: quietSessionReceivers)" $R 's/PackageManager.COMPONENT_ENABLED_STATE_DISABLED,/PackageManager.COMPONENT_ENABLED_STATE_DISABLED_USER,/' "$QP"
+  mutate "RO7 the switch ends Messaging's process (pin: quietSessionReceivers)" $R 's/android.content.pm.PackageManager.DONT_KILL_APP)/0)/' "$QP"
+  mutate "RO8 another receiver switched off (pin: quietSessionReceivers)" $R 's/"com.android.messaging.receiver.SmsReceiver"/"com.android.messaging.receiver.MmsWapPushReceiver"/' "$QP"
+  mutate "RO9 quietSessionReceivers without its own catch (pin: quietSessionReceivers)" $R '/static void quietSessionReceivers(/,/^    }$/{/^        try {$/d;/^        } catch (Throwable t) {/,/^        }$/d}' "$QP"
 fi
 
 echo

@@ -8,6 +8,9 @@
 # main.go's coldLockTeardown bumps seal-fence/.coldlock-seq, pushProfile samples it (roamd's NOWHERE_COLDLOCK_SEQ, set
 # once per op in nowhere_roamd.sh, wins), and a sampled publish refuses once it moved. Mutants C1-C8 run against
 # pristine copies of seal_fence.go, main.go and ../vendor-common/bin/nowhere_roamd.sh, all restored by the EXIT trap.
+# NWP-20270108-01 adds the readers of the vault's recovery ref (vault_read.go: vaultRecoveryRef can answer that the
+# header could not be read): Delete then deletes nothing, the sign-in's lift leaves that marker and is not triggered by
+# it, and the lease footprint is blind. Mutants R1-R7 (R6 and R7 against a pristine copy of billing.go, restored too).
 set -uo pipefail
 cd "$(dirname "$0")" || exit 2
 . ./suite-report.sh
@@ -16,10 +19,11 @@ ROAMD=../vendor-common/bin/nowhere_roamd.sh
 cp seal_fence.go "$W/sf.orig" || exit 2
 cp main.go "$W/main.orig" || exit 2
 cp "$ROAMD" "$W/roamd.orig" || exit 2
-trap 'cp "$W/sf.orig" seal_fence.go; cp "$W/main.orig" main.go; cp "$W/roamd.orig" "$ROAMD"; rm -rf "$W"' EXIT
+cp billing.go "$W/billing.orig" || exit 2
+trap 'cp "$W/sf.orig" seal_fence.go; cp "$W/main.orig" main.go; cp "$W/billing.orig" billing.go; cp "$W/roamd.orig" "$ROAMD"; rm -rf "$W"' EXIT
 export GOTMPDIR="$W" TMPDIR="$W"
 
-RUN="TestFenceSeq|TestSealFence|TestInFlightSeal|TestSealCannot|TestDeleteArms|TestLoginLift|TestLoginLeaves|TestScopedLogin|TestColdLockPublishFence|TestColdLockStage"
+RUN="TestFenceSeq|TestSealFence|TestInFlightSeal|TestSealCannot|TestDeleteArms|TestLoginLift|TestLoginLeaves|TestScopedLogin|TestColdLockPublishFence|TestColdLockStage|TestFenceRecRef"
 out=$(go test -count=1 -run "$RUN" . 2>&1); rc=$?
 report_plain_run "$rc" "$out" || exit 1
 [ "${1:-}" = "--mutate" ] || exit 0
@@ -55,12 +59,12 @@ mutate "M5 the lift removes the markers before the bump" \
 mutate "M6 the arm ignores the bump's error" \
   $'if bumpSealFenceSeqLocked(d) != nil {\n\t\tok = false' $'if _ = bumpSealFenceSeqLocked(d); false {\n\t\tok = false'
 
-# cmutate <label> <file> <test regex> <old> <new> [<old2> <new2>]: restore all three pristine copies, replace the
+# cmutate <label> <file> <test regex> <old> <new> [<old2> <new2>]: restore all four pristine copies, replace the
 # first <old> (then <old2>) in <file>, run <test regex>, and require a real --- FAIL.
 cmutate() {
   local lbl="$1" file="$2" run="$3" res rc
   shift 3
-  cp "$W/sf.orig" seal_fence.go; cp "$W/main.orig" main.go; cp "$W/roamd.orig" "$ROAMD"
+  cp "$W/sf.orig" seal_fence.go; cp "$W/main.orig" main.go; cp "$W/billing.orig" billing.go; cp "$W/roamd.orig" "$ROAMD"
   if ! F="$file" python3 -c "
 import os, sys
 f = os.environ['F']
@@ -92,5 +96,27 @@ cmutate "C7 pushProfile ignores NOWHERE_COLDLOCK_SEQ" seal_fence.go "TestColdLoc
   'if v, ok := os.LookupEnv("NOWHERE_COLDLOCK_SEQ"); ok {' 'if v, ok := "", false; ok {'
 cmutate "C8 roamd's per-op export removed" "$ROAMD" "TestColdLockPublishFenceRoamdSamplesOncePerOp" \
   'export NOWHERE_COLDLOCK_SEQ="$_cls"' ': "$_cls"'
-cp "$W/sf.orig" seal_fence.go; cp "$W/main.orig" main.go; cp "$W/roamd.orig" "$ROAMD"
+# NWP-20270108-01: the recovery ref is read after the key opened, and "could not read" is never "has none".
+CHECKR=$'\t\t\tvar recErr error\n\t\t\tif recRef, recErr = vaultRecoveryRef(v, dk); recErr != nil {\n\t\t\t\tfmt.Fprintln(os.Stderr, "[agent] delete: the profile\'s header could not be read; nothing was deleted")\n\t\t\t\treturn "unverified"\n\t\t\t}\n'
+OPEN=$'\t\t\tdk = openVaultDKSE(v, name, pass, se)\n'
+cmutate "R1 Delete ignores the error and goes on with an empty address" main.go "TestFenceRecRef_DeleteRefusesWhole" \
+  "$CHECKR" $'\t\t\trecRef, _ = vaultRecoveryRef(v, dk)\n'
+cmutate "R2 Delete asks before the open, with a nil key" main.go "TestFenceRecRef_DeleteRefusesWhole" \
+  "$CHECKR" '' "$OPEN" "$CHECKR$OPEN"
+ARM=$'\tfenced := append([]string{}, scoped...)\n'
+cmutate "R3 Delete's check moved below the export purge" main.go "TestFenceRecRef_DeleteRefusesWhole" \
+  "$CHECKR" '' "$ARM" $'\tif v := kept; v != nil {\n'"$CHECKR"$'\t}\n'"$ARM"
+cmutate "R4 the lift reads v.RecoveryRef itself" seal_fence.go "TestFenceRecRef_LoginLiftsScopeNamesOnly" \
+  $'if r, err := vaultRecoveryRef(v, dk); err == nil && r != "" {\n\t\t\trefs = append' \
+  $'if r := v.RecoveryRef; r != "" {\n\t\t\trefs = append'
+cmutate "R5 loginFenceArmed answers true on an error" seal_fence.go "TestFenceRecRef_LoginLiftsScopeNamesOnly" \
+  $'if r, err := vaultRecoveryRef(v, dk); err == nil && r != "" {\n\t\t\treturn sealFenceBlocks(r)' \
+  $'if r, err := vaultRecoveryRef(v, dk); err != nil || r != "" {\n\t\t\treturn err != nil || sealFenceBlocks(r)'
+READF=$'\t\trecRef, err := vaultRecoveryRef(v, dk)\n\t\tif err != nil {\n\t\t\treturn true\n\t\t}\n\t\tif recRef != "" {\n\t\t\trefs["ref/"+recRef] = 0\n\t\t}\n'
+cmutate "R6 the footprint ignores the error" billing.go "TestFenceRecRef_FootprintBlind" \
+  $'\t\trecRef, err := vaultRecoveryRef(v, dk)\n\t\tif err != nil {\n\t\t\treturn true\n\t\t}\n' $'\t\trecRef, _ := vaultRecoveryRef(v, dk)\n'
+NOTHING=$'\t\tif v.Manifest == "" {\n\t\t\treturn false // opened, and genuinely nothing sealed under it yet\n'
+cmutate "R7 the footprint's read moved below the dk == nil return" billing.go "TestFenceRecRef_ClearVaultThatDoesNotOpen" \
+  "$READF" '' "$NOTHING" "$READF$NOTHING"
+cp "$W/sf.orig" seal_fence.go; cp "$W/main.orig" main.go; cp "$W/billing.orig" billing.go; cp "$W/roamd.orig" "$ROAMD"
 [ "$FAILS" -eq 0 ] && echo "== all mutations convicted" || { echo "== $FAILS mutation(s) not convicted"; exit 1; }

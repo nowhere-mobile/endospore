@@ -9,7 +9,7 @@
 #
 # ⚠ AND THE FIRST TRAP IS WHICH FILE YOU CHECK. `--release` re-stages and re-runs `m` before signing, so
 # THREE target_files.zip exist and only one ships:
-#   out-<dev>/…/target_files_intermediates/<dev>-target_files.zip   what §1 built
+#   the zip target-files-path.sh prints, under out-<dev>              what §1 built
 #   releases/<BN>/<dev>-target_files.zip                            what --release rebuilt and fed to signing
 #   releases/<BN>/release-<dev>-<BN>/<dev>-target_files.zip         THE SIGNED ARTIFACT -- the only one that matters
 # This script reads the third and proves it is the third, by requiring ro.build.tags=release-keys: that is
@@ -28,7 +28,7 @@ DEVICES=("$@")
 [ ${#DEVICES[@]} -gt 0 ] || mapfile -t DEVICES < <(ls "$HERE/../devices" | LC_ALL=C sort)
 
 REPO_STAMP="$(tr -d '[:space:]' < "$HERE/../../../core/vendor-common/etc/nowhere-ota-version" 2>/dev/null)"
-TREE="${TREE:-/mnt/build/graphene/grapheneos-2026110200}"
+TREE="${TREE:-/mnt/build/graphene/grapheneos-2026121600}"
 
 # ro.build.date.utc must be epoch(the BN's DATE) + NN. That is what makes update_engine's post-timestamp
 # monotonicity check pass; when it derived from a warm out dir instead, EVERY Endospore device failed to OTA

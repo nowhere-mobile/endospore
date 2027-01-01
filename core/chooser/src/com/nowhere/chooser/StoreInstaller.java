@@ -579,7 +579,72 @@ final class StoreInstaller {
         return out;
     }
 
-    /** The strict reader both writers share: an absent file is empty, any other read error throws. */
+    /** NWP-20270107-21: files/nowhere-appmissing.list -- the kept apps a sign-in did not find on the phone and nobody
+     *  uninstalled, one package per line. ProfileActivity.reconcilePhantomKeepLines is its only caller. The evidence it
+     *  reads (the app's line in nowhere-appcode.list, the answer to GET-LASTSAVE) covers ONE sign-in: the next sign-out
+     *  writes no code line for an app that is not on the phone, and the next vault save that lands deletes the save's
+     *  record. This file keeps the finding for every later sign-in, so it persists with the profile. An entry leaves it
+     *  when the app is on the phone again or no longer kept (retireMissing).
+     *
+     *  recordUninstalled's rules: read strictly under APPKEEP_LOCK, one write per call and none when nothing was added,
+     *  a failure is logged, never thrown, and leaves the file as it was. Logs counts only, never a package name. */
+    static void recordMissing(Context ctx, java.util.Collection<String> pkgs) {
+        if (pkgs == null || pkgs.isEmpty()) return;
+        synchronized (APPKEEP_LOCK) {
+            try {
+                File f = new File(ctx.getFilesDir(), "nowhere-appmissing.list");
+                java.util.LinkedHashSet<String> s = uninstalledLines(f);
+                int added = 0;
+                for (String p : pkgs) {
+                    if (p == null || p.trim().isEmpty()) continue;
+                    if (s.add(p.trim())) added++;
+                }
+                if (added == 0) return;
+                StringBuilder sb = new StringBuilder();
+                for (String p : s) sb.append(p).append((char) 10);
+                writeAtomic(f, sb.toString());
+                Log.i("NowhereChooser", "missing record: " + added + " app(s) added (NWP-20270107-21)");
+            } catch (Throwable t) {
+                Log.w("NowhereChooser", "recordMissing", t);
+            }
+        }
+    }
+
+    /** NWP-20270107-21: the packages in nowhere-appmissing.list. Empty when the file is absent; NULL when it is there and
+     *  cannot be read whole: unknown, never "none", because the caller prunes what this does not name. Lock-free like
+     *  readUninstalled: writers replace the file by rename. */
+    static java.util.LinkedHashSet<String> readMissing(Context ctx) {
+        try {
+            return uninstalledLines(new File(ctx.getFilesDir(), "nowhere-appmissing.list"));
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    /** NWP-20270107-21: remove these packages from nowhere-appmissing.list. The caller decides which entries have ended.
+     *  Never adds; writes only when something was retired; a failure leaves the file as it was, so a stale entry stays,
+     *  which keeps an app and never drops one. Logs a count only. */
+    static void retireMissing(Context ctx, java.util.Collection<String> pkgs) {
+        if (pkgs == null || pkgs.isEmpty()) return;
+        synchronized (APPKEEP_LOCK) {
+            try {
+                File f = new File(ctx.getFilesDir(), "nowhere-appmissing.list");
+                java.util.LinkedHashSet<String> s = uninstalledLines(f);
+                int retired = 0;
+                for (String p : pkgs) if (s.remove(p)) retired++;
+                if (retired == 0) return;
+                StringBuilder sb = new StringBuilder();
+                for (String p : s) sb.append(p).append((char) 10);
+                writeAtomic(f, sb.toString());
+                Log.i("NowhereChooser", "missing record: " + retired + " app(s) retired (NWP-20270107-21)");
+            } catch (Throwable t) {
+                Log.w("NowhereChooser", "retireMissing", t);
+            }
+        }
+    }
+
+    /** The strict reader the uninstall and the missing record share: an absent file is empty, any other read error
+     *  throws. */
     private static java.util.LinkedHashSet<String> uninstalledLines(File f) throws java.io.IOException {
         java.util.LinkedHashSet<String> out = new java.util.LinkedHashSet<>();
         if (!f.exists()) return out;

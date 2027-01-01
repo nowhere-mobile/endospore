@@ -150,11 +150,12 @@ func TestRecWireSignin(t *testing.T) {
 	}
 }
 
-// W2: off, measure, a restore that did not exit 0 and a set that does not decode: no plan.
+// W2: off, measure, on with the records held back, a restore that did not exit 0 and a set that does not decode: no plan.
 func TestRecWireGates(t *testing.T) {
 	cases := []struct{ name, mode, rc, line string }{
 		{"off", "", "0", ""},
 		{"measure", "measure", "0", ""},
+		{"held back", "1", "0", ""},
 		{"rc", "1", "1", "rec plan call: doubt set\n"},
 		{"rc unset", "1", "", "rec plan call: doubt set\n"},
 		{"bad set", "1", "0", "rec plan call: doubt decode\n"},
@@ -163,6 +164,9 @@ func TestRecWireGates(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			p := fmt.Sprintf("rwgates%d", i)
 			rwSetup(t, c.mode, p)
+			if c.name == "held back" {
+				t.Setenv("NOWHERE_CONVERGE_REC", "0")
+			}
 			set := rwSetDir(t, []string{rwC}, nil)
 			if c.name == "bad set" {
 				os.WriteFile(filepath.Join(set, "call.set"), []byte("NRC\x09junk"), 0o600)

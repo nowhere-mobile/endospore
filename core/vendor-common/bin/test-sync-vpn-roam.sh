@@ -36,6 +36,9 @@
 # NWP-20261202-39: ready_cases, under every shell found, each line tagged [<sh>]: vpn_apply's readiness gate (F1-F4).
 # Its mutants M1-M4 print one verdict per shell and are convicted only by the cases each one names.
 #
+# NWP-20270107-28: F5, in ready_cases too, so under every shell: a VPN capture whose pending read alone is not answered
+# keeps the record. Its mutant is M5.
+#
 # NWP-20261215-01: due_cases, under every shell found, each line tagged [<sh>]: on the installed path the grant leaves
 # $STATE/.syncdue.<uid> and the seed-home op runs the sync apply after the switch (docs/product-decisions.md
 # 2026-11-21, option (a)); a marker the grant cannot write means the grant applies itself (Y1-Y6). Its mutants print
@@ -65,7 +68,8 @@ ACCT='alice.secret@example.com'
 PROF='Zed Profile'
 
 # --- the stubs, shared by every run -----------------------------------------------------------------------
-# settings: `get` answers from $T/live/<key> (absent -> null, SETFAIL=1 -> prints nothing).
+# settings: `get` answers from $T/live/<key> (absent -> null, SETFAIL=1 -> prints nothing,
+# SETFAILKEY=<key> -> the same for that one key).
 # timeout: TIMEOUTRC set -> returns it WITHOUT running the command (a helper that never answered); else runs it.
 # app_process: records argv and stdin; plays np.VpnAlwaysOn (APMODE: ok = what the patched framework does,
 # noop = nothing, unpatched = the block at once on `defer`, stuckon / stuckpend = an OFF that leaves the block on /
@@ -74,6 +78,7 @@ STUBS=$(cat <<'EOS'
 settings(){
   [ "${1:-}" = get ] || return 0
   [ "${SETFAIL:-0}" = 1 ] && return 1
+  [ "${SETFAILKEY:-}" = "$5" ] && return 1
   if [ -f "$T/live/$5" ]; then cat "$T/live/$5"; else echo null; fi
 }
 timeout(){ shift; [ -n "${TIMEOUTRC:-}" ] && return "$TIMEOUTRC"; "$@"; }
@@ -846,6 +851,7 @@ $(printf '%s\n' "$GBLK" | sed "s#/data/#$T/data/#g")"
 # OK, and nowhere-prefs is first written at a profile's first sign-out or pref change, so only the chooser CE dir is a
 # readiness gate. F1/F2 failed on main (NOTREADY); F3/F4 pin the NOTREADY cases main already had. Each line is tagged
 # [<sh>] and names its case; bash runs as bash --posix, as in trunc_cases. Every name it assigns is local.
+# F5 (NWP-20270107-28) is the VPN capture with one unanswered read; it is here because these cases run under every shell.
 ready_cases() {
   local f="$1" sh="$2" quiet="${3:-}" psh p=0 x=0 FNS VPNUP T U FILES
   psh="$sh"; [ "$sh" = bash ] && psh="bash --posix"
@@ -861,16 +867,17 @@ ready_cases() {
     : > "$T/fw/nowhere-vpnao.jar"; : > "$T/fw/nowhere-syncroam.jar"
     printf 'tz=\nlocale=en-US\n' > "$FILES/nowhere-prefs"
   }
-  # rvpnup: as suite's vpnup, under $psh. $psh is unquoted on purpose: for bash it is two words, "bash --posix".
-  rvpnup() {
+  # rrun: as suite's run, under $psh. $psh is unquoted on purpose: for bash it is two words, "bash --posix".
+  rrun() {
     T="$T" U="$U" LOG="$T/log" STATE="$T/state" RES="$T/res" SYNC_USER_ROOT="$T/data/user" VPN_USER_ROOT="$T/data/user" \
       SYNC_FP_ROOT="$T/data" NOWHERE_VPN_JAR="$T/fw/nowhere-vpnao.jar" NOWHERE_SYNC_JAR="$T/fw/nowhere-syncroam.jar" \
-      APMODE=ok SETFAIL=0 SYNCOUT="" SYNCRC=0 TIMEOUTRC="" PICKWRITE="" \
+      APMODE=ok SETFAIL=0 SETFAILKEY="${SETFAILKEY:-}" SYNCOUT="" SYNCRC=0 TIMEOUTRC="" PICKWRITE="" \
       $psh -c "name='$PROF'; uid=10; USERDIR='$U'
 $STUBS
 $FNS
-$VPNUP" >/dev/null 2>&1
+$1" >/dev/null 2>&1
   }
+  rvpnup() { rrun "$VPNUP"; }
   rres() { cat "$T/res" 2>/dev/null; }
   rlogged() { grep -qF -- "$1" "$T/log" 2>/dev/null; }
 
@@ -893,6 +900,13 @@ $VPNUP" >/dev/null 2>&1
   if [ "$(rres)" = NOTREADY ] && [ ! -e "$T/state/.vpnapplied.10" ] && [ ! -e "$T/apargs" ]; then
     ok "F4 an existing nowhere-prefs with no locale= line -> NOTREADY, no marker"
   else no "F4 a malformed nowhere-prefs answered '$(rres)'"; fi
+  rm -rf "$T"
+  rfresh; : > "$T/state/.vpnapplied.10"; printf 'app=com.x\nlockdown=1\n' > "$FILES/nowhere-vpn"; cp "$FILES/nowhere-vpn" "$T/rec"
+  echo com.x > "$T/live/always_on_vpn_app"; echo 0 > "$T/live/always_on_vpn_lockdown"; echo com.x > "$T/live/nowhere_vpn_lockdown_pending"
+  SETFAILKEY=nowhere_vpn_lockdown_pending rrun "vpn_seal_capture '$U' 10"
+  if cmp -s "$T/rec" "$FILES/nowhere-vpn" && [ ! -e "$FILES/nowhere-vpn.tmp" ] && rlogged 'settings read failed'; then
+    ok "F5 vpn capture: an unanswered read of the pending block keeps the record (and says so)"
+  else no "F5 vpn capture: an unanswered pending read left '$(tr '\n' ' ' < "$FILES/nowhere-vpn" 2>/dev/null)'"; fi
   rm -rf "$T"
 
   [ -n "$quiet" ] || printf '  [%s] (%d ok, %d failed)\n' "$sh" "$p" "$x"
@@ -1285,6 +1299,9 @@ readymut "M3 an existing nowhere-prefs with no locale= line is accepted (F4)" "F
   -e '/^vpn_apply() {$/,/^}$/s/^  if \[ -f "\$_vf\/nowhere-prefs" \] && ! grep -q "^locale=" "\$_vf\/nowhere-prefs" 2>\/dev\/null; then$/  if false; then/'
 readymut "M4 OK NONE no longer marks .vpnapplied (F1)" "F1" \
   -e '/^vpn_apply() {$/,/^}$/{/^  if \[ -z "\$_pkg" \]; then$/,/printf .OK NONE./{/^    ( : > "\$STATE\/.vpnapplied.\$_uid" ) 2>>"\$LOG"$/d;}}'
+# NWP-20270107-28: the VPN capture's third read (F5), under every shell.
+readymut "M5 an unanswered pending read counts as no block (F5)" "F5" \
+  -e '/^vpn_seal_capture() {$/,/^}$/s/ || \[ -z "\$_pend" \]; then$/; then/'
 # NWP-20261121-13: one site's subshell reverted to the bare ': >', scoped to its function or arm and to that line.
 truncmut "V1 vpn_apply's NONE .vpnapplied truncation is bare again" \
   -e '/^vpn_apply() {$/,/^}$/{/^  if \[ -z "\$_pkg" \]; then$/,/printf .OK NONE./s#( : > \("[^"]*"\) ) 2>>"\$LOG"#: > \1 2>>"$LOG"#;}'

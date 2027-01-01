@@ -178,11 +178,17 @@ shown() { # a name as it is printed: the long ones by length
 }
 
 suite() { # suite <roamd.sh> <shell> [quiet] -> 0 all ok, 1 a case failed, 2 the harness could not run
-  local f="$1" s="$2" quiet="${3:-}" p=0 x=0 op arm out bad good helper fn odl pf pr
+  local f="$1" s="$2" quiet="${3:-}" p=0 x=0 op arm out bad good helper unp fn odl pf pr
   ok(){ p=$((p+1)); [ -n "$quiet" ] || printf '  ok    [%s] %s\n' "$s" "$1"; }
   no(){ x=$((x+1)); [ -n "$quiet" ] || printf '  FAIL  [%s] %s\n' "$s" "$1"; }
   helper=$(extract_fn "$f" pkgname_ok)
   case "$helper" in *'return 1'*'return 0'*) ;; *) echo "EXTRACTION FAILED -- pkgname_ok moved in $f" >&2; return 2 ;; esac
+  # NWP-20270107-36: both ops ask od_unparked_has under their name guard. No case here has a list, so it answers no;
+  # test-appcode-arms.sh covers its cases.
+  unp=$(extract_fn "$f" od_unparked_has)
+  case "$unp" in *'od-unparked.'*'return 1'*) ;; *) echo "EXTRACTION FAILED -- od_unparked_has moved in $f" >&2; return 2 ;; esac
+  helper="$helper
+$unp"
   fn=$(extract_fn "$f" hold_ondemand)
   odl=$(grep -m1 '^ODHOLD=' "$f")
   case "$fn" in *'nowhere-appkeep'*'rm -rf'*) ;; *) echo "EXTRACTION FAILED -- hold_ondemand moved in $f" >&2; return 2 ;; esac
@@ -377,5 +383,25 @@ else
       *) echo "  DID NOT RUN (compile or setup failure) $fn without validPkgName:"; printf '%s\n' "$out" | head -n 20; fail=1 ;;
     esac
   done
+  # NWP-20270107-36: the login daemon's own refusal of a package the sign-in could not park (app_code.go,
+  # od_unparked.go). The name test, TestOdUnparkedNameMatchesRoamd, is left out: it fails in the copy (no ../vendor-common).
+  mut_unparked() { # mut_unparked <label> <file> <sed program>
+    local g out
+    g=$(mktemp -d -p "$tmp") || { fail=1; return; }
+    cp -r "$AGENT_DIR"/. "$g"/
+    sed "$3" "$AGENT_DIR/$2" > "$g/$2"
+    if cmp -s "$g/$2" "$AGENT_DIR/$2"; then echo "  MUTANT FAILED TO APPLY: $1" >&2; fail=1; return; fi
+    out=$(cd "$g" && TMPDIR="$tmp" GOTOOLCHAIN=auto go test -trimpath -count=1 \
+      -run 'TestOdUnparkedListedIsRefused|TestOdUnparkedOtherListsAskTheWorker' . 2>&1)
+    case "$out" in
+      *'--- FAIL'*) echo "  convicted $1" ;;
+      ok*) echo "  SURVIVED  $1"; fail=1 ;;
+      *) echo "  DID NOT RUN (compile or setup failure) $1:"; printf '%s\n' "$out" | head -n 20; fail=1 ;;
+    esac
+  }
+  mut_unparked "handleMaterializeApp without the unparked check" app_code.go \
+    's/^\tif odUnparkedListed(dest, uid, pkg) {$/\tif false {/'
+  mut_unparked "odUnparkedListed matches a substring" od_unparked.go \
+    's/^\treturn parseUnfetched(b)\[pkg\]$/\treturn strings.Contains(string(b), pkg)/; s/^\t"path\/filepath"$/&\n\t"strings"/'
 fi
 [ "$fail" = 0 ] && echo "all mutants convicted" || { echo "SOME MUTANTS SURVIVED OR FAILED"; exit 1; }

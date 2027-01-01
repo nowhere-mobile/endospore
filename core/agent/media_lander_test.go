@@ -832,3 +832,267 @@ func TestMediaLander_L11_RecordLandedRosterUnions(t *testing.T) {
 		t.Fatal("receipts off: nothing can read as landed")
 	}
 }
+
+// mlErrGone is a fetch failure for a piece the store does not hold, in getBlob's two spellings.
+func mlErrGone(i int) error {
+	if i%2 == 0 {
+		return errors.New("fetch span [0,1): blob not found: 0badc0de")
+	}
+	return errors.New("fetch span [0,1): GET blob 0badc0de -> status 404")
+}
+
+// mlStored makes r's fetch read the list it is given: a piece of store answers with its fragment, any other piece is
+// gone. fetched then holds the pieces asked for. now is what current answers, nil: no current; asked counts its calls.
+func mlStored(r *mlRun, store map[string][]byte, now *chunkManifest, ok bool) (asked *int) {
+	asked = new(int)
+	r.in.fetch = func(_ string, _ []byte, m chunkManifest, reg essRegion) ([]byte, error) {
+		piece := m.Chunks[reg.S]
+		r.fetched = append(r.fetched, piece)
+		if frag, has := store[piece]; has {
+			return frag, nil
+		}
+		return nil, mlErrGone(reg.S)
+	}
+	if now != nil {
+		r.in.current = func() (chunkManifest, bool) { *asked++; return *now, ok }
+	}
+	return asked
+}
+
+// mlNow is a list stored now, of one piece per rel in order: rel, piece, rel, piece. Its first piece is no file's, so a
+// rel is never at its restored place.
+func mlNow(relPiece ...string) *chunkManifest {
+	m := &chunkManifest{EssIdx: true, Ess: map[string]essRegion{}, Chunks: []string{"other"}}
+	for i := 0; i < len(relPiece); i += 2 {
+		n := len(m.Chunks)
+		m.Chunks = append(m.Chunks, relPiece[i+1])
+		m.Ess[relPiece[i]] = essRegion{S: n, E: n + 1, Size: 1, MT: 9000}
+	}
+	return m
+}
+
+// mlSettles records every onSettled as "<rel> <landedHere>".
+func mlSettles(r *mlRun) *[]string {
+	var got []string
+	r.in.onSettled = func(rel string, here bool) { got = append(got, fmt.Sprintf("%s %v", rel, here)) }
+	return &got
+}
+
+// L14a (NWP-20270107-32): two rels whose pieces are gone, both in the list stored now under other pieces: both land
+// with the newer bytes and their digests, in one pass, and that list was asked once.
+func TestMediaLander_L14a_AGonePieceLandsFromTheCurrentList(t *testing.T) {
+	a, b, whole := "DCIM/a.jpg", "DCIM/b.jpg", "DCIM/whole.jpg"
+	r := mlNew(t, []string{a, b, whole}, nil)
+	mt := time.Unix(1700000900, 0)
+	asked := mlStored(r, map[string][]byte{
+		"newA": mlFrag(t, a, "newer a", 0o640, mt),
+		"newB": mlFrag(t, b, "newer b", 0o640, mt),
+		"c2":   mlFrag(t, whole, mlBody(whole), 0o640, mt),
+	}, mlNow(b, "newB", a, "newA", whole, "newWhole"), true)
+	settled := mlSettles(r)
+	c := r.land()
+	if c.landed != 2+1 || c.pending != 0 || c.skipped != 0 || c.damaged != 0 {
+		t.Fatalf("counts: %+v", c)
+	}
+	for rel, want := range map[string]string{a: "newer a", b: "newer b", whole: mlBody(whole)} {
+		if got := mlRead(t, r.path(rel)); got != want {
+			t.Fatalf("%s holds %q, want %q", rel, got, want)
+		}
+	}
+	mlWant(t, mlRoster(t, "mlref"), mlDigests(mlDK, a, b, whole), "the roster")
+	mlWant(t, *settled, []string{whole + " true", b + " true", a + " true"}, "onSettled")
+	mlWant(t, r.fetched, []string{"c2", "c1", "newB", "c0", "newA"}, "the pieces asked for")
+	if *asked != 1 {
+		t.Fatalf("the current list was asked %d times in one pass, want once", *asked)
+	}
+	if len(r.sleeps) != 0 {
+		t.Fatalf("sleeps: %v", r.sleeps)
+	}
+}
+
+// mlAssertGivenUp: the rel settled with no file, no digest and no wait.
+func mlAssertGivenUp(t *testing.T, r *mlRun, rel string, settled []string, c landerCounts) {
+	t.Helper()
+	if c != (landerCounts{skipped: 1}) {
+		t.Fatalf("counts: %+v", c)
+	}
+	mlGone(t, r.path(rel))
+	mlWant(t, mlRoster(t, "mlref"), nil, "the roster: a digest reads as deleted here")
+	mlWant(t, settled, []string{rel + " false"}, "onSettled")
+	mlWant(t, r.damaged, nil, "onDamaged")
+	if len(r.sleeps) != 0 || len(r.fetched) != 1 {
+		t.Fatalf("sleeps %v, fetches %v", r.sleeps, r.fetched)
+	}
+}
+
+// L14b: the list stored now does not hold the rel, so the other phone deleted it: given up, with no digest. A list that
+// holds no small file at all still answers through EssIdx.
+func TestMediaLander_L14b_AGoneFileTheCurrentListLacksIsGivenUp(t *testing.T) {
+	const rel = "DCIM/deleted.jpg"
+	for what, now := range map[string]*chunkManifest{"another file": mlNow("DCIM/other.jpg", "p"), "no small file": mlNow()} {
+		t.Run(what, func(t *testing.T) {
+			r := mlNew(t, []string{rel}, nil)
+			mlStored(r, nil, now, true)
+			settled := mlSettles(r)
+			c := r.land()
+			mlAssertGivenUp(t, r, rel, *settled, c)
+		})
+	}
+}
+
+// L14c: the same with the rel a large file now, in the current list's Deferred.
+func TestMediaLander_L14c_AGoneFileThatIsLargeNowIsGivenUp(t *testing.T) {
+	const rel = "DCIM/grown.jpg"
+	r := mlNew(t, []string{rel}, nil)
+	now := mlNow("DCIM/other.jpg", "p")
+	now.Deferred = map[string]deferredFile{rel: {Chunks: []string{"big"}, Size: 1 << 30}}
+	mlStored(r, nil, now, true)
+	settled := mlSettles(r)
+	c := r.land()
+	mlAssertGivenUp(t, r, rel, *settled, c)
+}
+
+// mlAssertPending: today's transient arm. The rel is fetched once a pass, waits from 30 s, and nothing settles.
+func mlAssertPending(t *testing.T, r *mlRun, rel string, settled []string, c landerCounts) {
+	t.Helper()
+	if c != (landerCounts{pending: 1}) {
+		t.Fatalf("counts: %+v", c)
+	}
+	mlWant(t, r.fetched, []string{"c0", "c0", "c0"}, "one fetch a pass")
+	if !slices.Equal(r.sleeps, []time.Duration{30 * time.Second, 60 * time.Second, 120 * time.Second}) {
+		t.Fatalf("sleeps: %v", r.sleeps)
+	}
+	mlGone(t, r.path(rel))
+	mlWant(t, mlRoster(t, "mlref"), nil, "the roster")
+	mlWant(t, settled, nil, "onSettled")
+	mlWant(t, r.damaged, nil, "onDamaged")
+}
+
+// L14d: the current list holds the rel under the same pieces, at another place: nothing newer to fetch. It stays
+// pending.
+func TestMediaLander_L14d_TheSamePiecesStayPending(t *testing.T) {
+	const rel = "DCIM/same.jpg"
+	r := mlNew(t, []string{rel}, nil)
+	r.maxWait = 3
+	mlStored(r, nil, mlNow(rel, "c0"), true)
+	settled := mlSettles(r)
+	c := r.land()
+	mlAssertPending(t, r, rel, *settled, c)
+}
+
+// L14e: no usable answer: the store did not answer, a list with no per-file index, a span outside the list's pieces, or
+// no current at all. The rel stays pending.
+func TestMediaLander_L14e_NoUsableAnswerStaysPending(t *testing.T) {
+	const rel = "DCIM/unknown.jpg"
+	outside := mlNow(rel, "newer")
+	outside.Ess[rel] = essRegion{S: 1, E: 3, Size: 1}
+	for what, tc := range map[string]struct {
+		now *chunkManifest
+		ok  bool
+	}{
+		"not answered":       {mlNow("DCIM/other.jpg", "p"), false},
+		"no per-file index":  {&chunkManifest{Chunks: []string{"other"}}, true},
+		"outside its pieces": {outside, true},
+		"no current":         {nil, false},
+	} {
+		t.Run(what, func(t *testing.T) {
+			r := mlNew(t, []string{rel}, nil)
+			r.maxWait = 3
+			mlStored(r, nil, tc.now, tc.ok)
+			settled := mlSettles(r)
+			c := r.land()
+			mlAssertPending(t, r, rel, *settled, c)
+		})
+	}
+}
+
+// L14f: a damaged piece and a timeout never ask the current list, and take their own arms.
+func TestMediaLander_L14f_OnlyAGonePieceAsks(t *testing.T) {
+	bad, slow := "DCIM/bad.jpg", "DCIM/slow.jpg"
+	r := mlNew(t, []string{bad, slow}, nil)
+	r.maxWait = 2
+	r.hook = func(rel string) ([]byte, error, bool) {
+		if rel == bad {
+			return nil, errors.New("fetch span [0,1): corrupt chunk in store: blob/c0"), true
+		}
+		return nil, errors.New("dial tcp: i/o timeout"), true
+	}
+	r.in.current = func() (chunkManifest, bool) {
+		t.Error("the current list was asked")
+		return *mlNow("DCIM/other.jpg", "p"), true
+	}
+	c := r.land()
+	mlWant(t, r.damaged, []string{bad}, "onDamaged")
+	if c != (landerCounts{damaged: 1, pending: 1}) || len(r.sleeps) != 2 {
+		t.Fatalf("counts %+v, sleeps %v", c, r.sleeps)
+	}
+}
+
+// L14g: a requested parked app's one rel is given up, beside an ordinary rel still pending: the app's count reads 0 at
+// the first wait, so its open does not wait for a file that never comes.
+func TestMediaLander_L14g_AGivenUpRelLeavesTheHoldFirstCount(t *testing.T) {
+	const pkg = "org.example.l14g.app"
+	held := mhfData(pkg)
+	h := mhfNew(t, mhfDCIM, held)
+	mhfHolds(t, h.in.dest, pkg)
+	h.request(pkg + "\n")
+	h.hook = func(rel string) ([]byte, error, bool) {
+		if rel == held {
+			return nil, mlErrGone(0), true
+		}
+		return nil, errors.New("dial tcp: i/o timeout"), true
+	}
+	h.in.current = func() (chunkManifest, bool) { return *mlNow(mhfDCIM, "newer"), true }
+	atWait := ""
+	sleep := h.in.sleep
+	h.in.sleep = func(d time.Duration) bool {
+		if atWait == "" {
+			atWait = h.pending()
+		}
+		return sleep(d)
+	}
+	c, _ := h.run()
+	if want := pkg + " 0 0\n"; atWait != want {
+		t.Fatalf("media.holdpending at the first wait reads %q, want %q", atWait, want)
+	}
+	if c.skipped != 1 || c.pending != 1 || c.held != 0 {
+		t.Fatalf("counts: %+v", c)
+	}
+}
+
+// L14h: a parked app's rel whose pieces are gone lands its newer bytes in the hold, with no digest, and stays pending
+// until the hand-back.
+func TestMediaLander_L14h_NewerPiecesLandInTheHold(t *testing.T) {
+	r := mlhNew(t, mlhData)
+	mlhMkdir(t, filepath.Dir(mlhHeld(r.in.dest, mlhData)))
+	mlStored(r, map[string][]byte{"newer": mlFrag(t, mlhData, "newer notes", 0o640, mlhMT)}, mlNow(mlhData, "newer"), true)
+	settled := mlSettles(r)
+	c := r.land()
+	if got := mlRead(t, mlhHeld(r.in.dest, mlhData)); got != "newer notes" {
+		t.Fatalf("the held file holds %q", got)
+	}
+	mlGone(t, r.path(mlhData))
+	if c.held != 1 || c.pending != 1 || c.landed != 0 || c.skipped != 0 {
+		t.Fatalf("counts: %+v", c)
+	}
+	mlWant(t, mlRoster(t, "mlhref"), nil, "the roster")
+	mlWant(t, *settled, nil, "onSettled")
+	mlWant(t, r.fetched, []string{"c" + mlhData, "newer"}, "the pieces asked for: the second pass finds the file")
+}
+
+// L14i: the answer is one pass's. The store does not answer in the first pass; the second pass asks again and lands the
+// newer bytes.
+func TestMediaLander_L14i_TheNextPassAsksAgain(t *testing.T) {
+	const rel = "DCIM/again.jpg"
+	r := mlNew(t, []string{rel}, nil)
+	mlStored(r, map[string][]byte{"newer": mlFrag(t, rel, "newer bytes", 0o640, time.Unix(1700000900, 0))}, nil, false)
+	asked := 0
+	r.in.current = func() (chunkManifest, bool) { asked++; return *mlNow(rel, "newer"), asked > 1 }
+	c := r.land()
+	if c.landed != 1 || c.pending != 0 || asked != 2 || len(r.sleeps) != 1 {
+		t.Fatalf("counts %+v, asked %d, sleeps %v", c, asked, r.sleeps)
+	}
+	if got := mlRead(t, r.path(rel)); got != "newer bytes" {
+		t.Fatalf("landed %q", got)
+	}
+}

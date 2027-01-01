@@ -89,7 +89,7 @@ func TestLockedHeadIsConsultedWhereItMatters(t *testing.T) {
 	before(app, "restore-app", "locked, unreadable := scopeOwnerLocked(base, scope, pass)", "restoreAppCode(base, scope, pass, pkg, dest)")
 	before(media, "mediad", "locked, unreadable := scopeOwnerLocked(base, name+\"#media\", pass)", "serveMediaScope(base, name, pass, userDir, cacheDir, stateDir)")
 	roam := main[strings.Index(main, "if strings.HasPrefix(out, \"OK\") {\n\t\t// THROWAWAY detection"):]
-	before(roam, "roam-in", "if vaultLocked(headVault, func(v *vault) []byte { return openVaultDKSE(v, name, pass, seKey) }) {",
+	before(roam, "roam-in", "if vaultLocked(headVault, func(v *vault) []byte { headDK = openVaultDKSE(v, name, pass, seKey); return headDK }) {",
 		"\t\tif head == \"\" {\n\t\t\tmarkLocalSession(dest)")
 	before(roam, "roam-in (the chip and key it checks are loaded first)", "loadFido2HmacEnv(dest)", "if vaultLocked(")
 	// NWP-20261124-07: the strict head read and its BLANK NET arm come before anything records the sign-in.

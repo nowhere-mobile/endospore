@@ -55,6 +55,8 @@ type convergeSettleRec struct {
 	V int                                       `json:"v"`
 	K string                                    `json:"k"`
 	S map[string]map[string]convergeSettleEntry `json:"s"`
+	// Seen is every unit a settle has looked at in this session, sorted.
+	Seen []string `json:"seen,omitempty"`
 }
 
 // convergeWokeFile is the session's woke list (roamd's bootwake op appends it), or "" off-device.

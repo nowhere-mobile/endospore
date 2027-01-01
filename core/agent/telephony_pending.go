@@ -3,6 +3,7 @@ package main
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -23,8 +24,11 @@ import (
 // Now a handed-off copy becomes PENDING for the session it was handed to: renamed "<tag>.<rand>.<uid>.<kh>.pend"
 // (or "<rand>.<uid>.<kh>.pend" untagged), where kh is a hash of the uid and the row's key (kind + arrival ms, the pair
 // the chooser dedups on). The chooser acknowledges the rows that landed (ACK-TELROWS), and only those copies are
-// deleted. A copy still pending for a session that has ended is staged again at the profile's next sign-in. The
-// key lives in the NAME, not in daemon memory, so an acknowledgement still finds its copy after a daemon restart.
+// deleted. A copy still pending for a session that has ended is staged again at the profile's next sign-in, also when
+// its uid belongs to another session by then: Android gives user ids out from 10 again after a restart of its system
+// server, so a new session first gives every copy that waits under its uid its sealed name back (releasePendingOf,
+// NWP-20270108-14), and its acknowledgements delete only its own. The key lives in the NAME, not in daemon memory, so
+// an acknowledgement still finds its copy after a daemon restart.
 //
 // ⚠ What (b) costs, which was NOT put to Chester when he chose it (raised with him by this slice): a text that was
 // inserted but whose acknowledgement never arrived comes back at the next sign-in, and shows twice. A call dedups
@@ -147,6 +151,58 @@ func ackPending(uid string, keys []string) int {
 			}
 		}
 		os.Remove(dir) // non-recursive: only when this emptied it
+	}
+	return n
+}
+
+// renamePending is releasePendingOf's rename; a test replaces it to make one fail.
+var renamePending = os.Rename
+
+// releasePendingOf gives every copy that waits under uid, in any profile's buffer, its sealed name back
+// ("[tag.]rand.seal"), and returns how many it renamed (NWP-20270108-14). A NEW session calls it before its marker names
+// uid: those copies were handed to an ended session that had the same uid, and ackPending, which matches the uid and
+// the row in every buffer, would delete them on the new session's receipts. Never on a RESUME, a key rotation or a
+// daemon start: the pending copies are then the running session's own. An existing file of the sealed name is never
+// overwritten, and a rename that fails leaves the pending copy; either way the loop goes on. Caller holds telMu.
+func releasePendingOf(uid string) int {
+	if uid == "" {
+		return 0
+	}
+	dirs, err := os.ReadDir(telInboxBase)
+	if err != nil {
+		return 0
+	}
+	n := 0
+	for _, d := range dirs {
+		if !d.IsDir() {
+			continue
+		}
+		dir := filepath.Join(telInboxBase, d.Name())
+		ents, err := os.ReadDir(dir)
+		if err != nil {
+			continue
+		}
+		for _, e := range ents {
+			m := pendName.FindStringSubmatch(e.Name())
+			if m == nil || m[3] != uid {
+				continue
+			}
+			name := m[2] + ".seal"
+			if m[1] != "" {
+				name = m[1] + "." + name
+			}
+			dst := filepath.Join(dir, name)
+			if _, err := os.Lstat(dst); !os.IsNotExist(err) {
+				continue
+			}
+			if err := renamePending(filepath.Join(dir, e.Name()), dst); err != nil {
+				continue
+			}
+			n++
+		}
+	}
+	if n > 0 { // the count only: a profile reference or a file name would say whose texts wait
+		fmt.Fprintf(os.Stderr, "[logind] new session: %d waiting telephony copies got their sealed names back\n", n)
 	}
 	return n
 }

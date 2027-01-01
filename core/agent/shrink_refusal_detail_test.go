@@ -158,7 +158,7 @@ func TestShrinkShortfall_WhatItCannotShowItSays(t *testing.T) {
 
 // DEFERRED IS ONLY CLAIMED WHEN THE BYTES WENT THERE. deferredMap also carries forward old entries the walk never
 // saw, so a package whose essential bytes vanished while an old OBB rode along is GONE, not "deferred now". And the
-// tag uses the guard's own presence rule, so it cannot contradict an "unexplained: [...]" line beside it.
+// tag uses the guard's own presence rule, so it cannot contradict an "N package(s) unexplained" line beside it.
 func TestShrinkShortfall_DeferredOnlyWhenTheGrowthCoversTheShortfall(t *testing.T) {
 	d := func(sz int64) deferredFile { return deferredFile{Size: sz} }
 	old := map[string]int64{"com.media.heavy": 50_000_000, "com.example.biggame": 83_886_080, "com.held.app": 20_000_000, "com.small.app": 4_096}

@@ -242,7 +242,7 @@ func TestTheDisplayVerbsAreWiredAndRefuseRatherThanUnderstate(t *testing.T) {
 	// gateway), the breakdown count's own `seFromSession(dest)` (it needs the roam worker), and that every
 	// call still goes through the seam rather than straight to the store.
 	for _, tc := range []struct{ what, src, fn, want string }{
-		{"GET-USAGE", mainGo, "handleGetUsage", "footprintOf(\"s3\", name, pass, seFromSession(dest))"},
+		{"GET-USAGE", mainGo, "handleGetUsage", "sharedFootprint(\"s3\", name, pass, seFromSession(dest))"}, // NWP-20270107-37: footprintOf, one walk per session
 		{"GET-ENTITLEMENT", mainGo, "handleGetEntitlement", "seFromSession(dest)"},
 		{"GET-FOOTPRINT", fpList, "handleGetFootprint", "footprintOf(\"s3\", name, pass, seFromSession(dest))"},
 		{"GET-STORAGE-BREAKDOWN", count, "storageCountRunDefault", "seFromSession(dest)"}, // NWP-20261118-06: the count's default hook holds the call

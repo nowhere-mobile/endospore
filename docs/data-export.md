@@ -1,164 +1,136 @@
-# Export your data (port-out) — design of record
+# Export your data (port-out)
 
-> **Which export is this?** This one is the **port-out**: a user LEAVING takes their content out in open
-> formats (contacts, calendar, SMS, calls, media). The web half is served at **`/data-export`** (renamed
-> from `/export` by nowhere-cloud `NWC-20260917-09`).
+> **Which export is this?** This one is the **port-out**: a person takes their content out in open formats (contacts,
+> calendar, text messages, calls, photos and files). The web half is served at **`/data-export`** (renamed from
+> `/export` by nowhere-cloud `NWC-20260917-09`).
 >
-> It is NOT `profile-export-restore.md`, which copies a WHOLE PROFILE as a
-> **ciphertext folder** to the user's own filesystem and restores or clones it, at **`/profile-export`**.
-> Two features, one word. On 2026-09-17 that ambiguity sent a whole diagnosis at the wrong feature before
-> Chester caught it, so it is written at the top of both pages rather than left to be inferred.
+> It is NOT the profile export, which copies a WHOLE PROFILE as a **ciphertext folder** to the person's own disk, at
+> **`/profile-export`**, and puts it back at `/profile-restore`. Two features share one word.
 
-**Status:** design. **Work ID:** DIA-20260628-09. **Scope:** the Profile app's *Your data* screen, a
-device-side export service, and the formats it emits. The **export counterpart** of
-[move-to-nowhere.md](move-to-nowhere.md) (import); the concrete build for the "Export my data" feature
-sketched in data-portability.md §ii.
+**Status:** built. The phone half ships in both editions: **Export a copy** in the Profile app, on the Data tab
+(`ProfileActivity`), over the agent's `EXPORT` and `EXPORT-MEDIA` verbs. The page `/data-export` (nowhere-cloud) runs
+on beta; production shows a coming-soon page until launch. The other direction, content **in**, is
+[`move-to-nowhere.md`](move-to-nowhere.md).
 
-## Why
+A person can take their data and leave. They hold the key, and the store holds only ciphertext, so an export needs
+nobody's permission: it packs what the person already has into files that other phones and computers can read.
 
-People should be able to **leave** with their data — that's the whole anti-lock-in story. Nowhere's model
-makes this *easy by design*: your session is a real Android user with your data roamed in, you hold the key
-(name + passphrase), and the store holds only ciphertext you can self-host. So "port out" isn't prying data
-loose — it's **packaging what's already in your hands** into portable, standard files you can take anywhere.
+The Data tab has two actions that sound alike:
 
-This doc covers two distinct things the *Your data* screen offers, which people conflate:
+- **Back up now** saves the open session to the store at once. It keeps the data safe. It does not take it out.
+- **Export a copy** writes standard files and puts them where a browser can fetch them. The rest of this document is
+  about this one.
 
-1. **Back up now (durability)** — *built (P1, DIA-20260628-09)*. Force an immediate seal of the live session
-   to your store, capturing your latest changes on demand (the data already roams ~every minute). This keeps
-   your data **safe**; it does not get it **out**. Reuses the periodic-seal path (`BACKUP` → the daemon's
-   `triggerRoamWorker "out"`), with the logoff progress channel for a "Backing up… N%" line.
-2. **Export a copy (portability)** — *this design*. Write your data out as **standard files** to a
-   destination you control (USB/SD, a pullable folder, or a portable archive), so moving to another phone —
-   nowhere or not — is turnkey instead of manual.
+## What a copy holds
 
-## Principles (invariants)
+| Kind | File | Format |
+| --- | --- | --- |
+| Contacts | `contacts.vcf` | vCard, written by Android's own contacts provider |
+| Calendar | `calendar.ics` | iCalendar: title, start, end, place, notes, repeat rule and exceptions (`IcsExport`) |
+| Text messages | `messages.xml` | XML in the shape of "SMS Backup & Restore": number, time, type, read mark, text |
+| Calls | `calls.xml` | XML: number, time, duration, type |
+| Photos, videos and other files | a ZIP of their own | the files themselves, in their folders |
 
-- **Standards-first.** Portable formats only (vCard, iCal, files, app-native 2FA/notes exports). No
-  proprietary scraping — the same honesty as import.
-- **You already hold the key.** Export decrypts in your live session (you're logged in); ~~nowhere is not
-  involved and learns nothing~~ *(⚠ SUPERSEDED 2026-10-08, same entry as below: the store and the gateway see
-  the name as the export pointers' key until the re-key is built)*. Unlike import, there's no crypto to do — the data is right there.
-- **App-by-app, via each app's own export path.** Mirror the import matrix in reverse: each data type comes
-  out of the open app that owns it (Contacts → vCard, etc.).
-- **Plaintext lands on *your* chosen destination.** An exported copy is **not** sealed — it's portable
-  precisely because it's plain files. The UI must say so (you're taking your data out of the encrypted vault).
-- **Honest about gaps.** App-sandboxed proprietary data that has no export path doesn't come out — stated
-  plainly, same as import's walled-garden note.
+The first four are one small ZIP. It also holds `manifest.json`, with the counts and the date. A kind with nothing in
+it has no file.
 
-## Export matrix (mirror of the import matrix)
+The photos and files are a second download, because they can be large. They are the session's shared storage, which a
+file manager shows as internal storage. The folders that apps keep there (`Android/data`, `Android/obb`) come along,
+without the apps' caches and without the apps whose data the person switched off.
 
-| Data | nowhere source app | Export format | Cleanliness |
-|---|---|---|---|
-| Contacts | Contacts/Dialer (ContactsContract) | vCard `.vcf` | clean |
-| Calendar | Calendar (CalendarContract) | iCal `.ics` | clean |
-| Messages (SMS) | Telephony.Sms provider | XML (SMS Backup & Restore shape) | clean (MMS not yet) |
-| Call log | CallLog provider | XML | clean |
-| Photos / files / docs | media dirs | copy files out | clean |
-| 2FA seeds | Aegis | Aegis export (encrypted or plain JSON) | clean |
-| Notes | Notally | text/markdown / JSON export | clean |
-| Bookmarks | Fennec | HTML / Firefox export | clean |
-| Loyalty cards | Catima | Catima export | clean |
-| **App-sandboxed proprietary data** | — | — | **does not export** |
+## What a copy leaves out
 
-## Architecture
+- **Picture messages (MMS).** `messages.xml` holds text messages only.
+- **What is inside apps:** 2FA codes, notes, bookmarks, loyalty cards and every other app's own data. The line under
+  the button says so, and so does the line that ends an export (`ExportCopy`).
+- **A calendar event's guests, reminders and time zone.** Start and end times are written in UTC.
+- **A kind the person does not allow.** Android asks for permission to read contacts, the calendar, text messages and
+  the call log. What is refused there is left out, and nothing more is said about it.
+- **Text messages and calls, on a phone where no SIM is assigned to the profile.** Android does not let such a session
+  read them. The line that ends the export says so, and `not-in-this-copy.txt` inside the ZIP repeats it. A kind that
+  could not be read for another reason is named in the same two places (`NWP-20270107-22`).
 
-The session is a real Android user, so most export is **standard Android export run on demand**. Two layers,
-matching import's split (tool app-format-agnostic; per-app knowledge confined to a service):
+## Making a copy
 
-1. **Export bundle (standard files).** A privileged, **one-shot** device-side export service walks each
-   app's own export path — ContactsContract → `contacts.vcf`, CalendarContract → `calendar.ics`, media copy,
-   Aegis/Notally/Catima via their export intents — into a versioned bundle dir (`contacts.vcf`,
-   `calendar.ics`, `media/`, `twofa.json`, `notes/`…). Same bundle shape as the import bundle, so a nowhere →
-   nowhere move is bundle-symmetric.
-2. **Destination — sealed to your store, fetched from the web (DECIDED 2026-06-28).** A roamed session is a
-   *secondary Android user*, and that breaks the obvious "write to Downloads, pull over USB" plan: its
-   MediaStore primary volume isn't even registered, and **USB/MTP exposes user 0, not the roamed user**
-   (proven on FP3 — `MediaStore` throws *Volume external_primary not found*, and `/data/media/<uid>` is an
-   empty, unindexed dir). So the export bundle is instead **sealed client-side under your profile key and
-   written to your store** ~~at a dedicated `export/<name>` ref~~ *(⚠ SUPERSEDED 2026-10-08 by `docs/product-decisions.md` “the data export's two store pointers are keyed by name and passphrase like every other ref…”: a key that is the plain name lets anyone probe which names exported, files the name under the profile's billing key in the gateway's ledger, and lets anyone who knows the name overwrite the export. This pointer and its media twin `export/<name>#media` are to be keyed by name and passphrase. The export, meaning both pointers, the sealed bundle this pointer names and anything else the export writes for itself, is purged by “Delete this profile” and expires 7 days after it is made (“a data export expires 7 days after it is made…”, the same day; that entry's own inference, not the decision, keeps the profile's own `#media` manifest and chunks a media export pins out of it). None of it is built: the device still writes `ref/export/<name>`.)*, then **downloaded + decrypted from the web
-   storefront** with your name + passphrase. ~~This is the zero-knowledge path and the most nowhere-native: the
-   store holds only ciphertext; only you, in the browser, hold the key.~~ *(⚠ SUPERSEDED 2026-10-08, same entry: the bundle is ciphertext only you can open, but with the name as its key the store and the gateway learn that a profile with that name exported, so this path was never zero-knowledge.)* (USB-OTG to a plugged-in drive stays a
-   possible *on-device* alternative for a later phase, but the store + web route is the default.)
+1. **Tap Back up now first** when there are new photos or files. The media half of a copy is what the last save
+   stored. A session is saved every 15 minutes by default.
+2. **Tap Export a copy.** The Profile app reads the four kinds, packs the ZIP and hands it to the login daemon, which
+   encrypts and stores it (`EXPORT`, at most 64 MiB). Then the daemon pins the stored state of the shared storage as
+   the media half (`EXPORT-MEDIA`). Nothing is uploaded twice: those files are in the store already.
+3. **Read the last line.** It counts what went out, says what a copy never holds, and names a half or a kind that
+   failed. Either half can stand alone.
 
-```
- live nowhere session (logged in)      chooser builds, daemon seals           retrieval (web storefront)
-   ContactsContract -> contacts.vcf ->  bundle sealed under your profile  ->   sign in (name + passphrase),
-   CalendarContract -> calendar.ics     key, stored as export/<name>           browser derives the key, fetches
-   (chooser holds the read perms)       (the store learns nothing)             export/<name>, decrypts, and
-                                                                               downloads contacts.vcf / .ics
-```
+A second export on the same day replaces the first one's ZIP. After an export on another day, the page finds the new
+one.
 
-*(⚠ SUPERSEDED 2026-10-08, same entries as above: the diagram's `export/<name>` key and its “(the store learns nothing)”. With the name as the key, the store and the gateway learn which names exported. P2b and P4a below record what was built and keep that key as history; P3 and open decision 2 are marked where they stand. Not built yet.)*
+A throwaway profile has no store to export to, so its Profile app has no Data tab. **Save to your store** gives it both.
+A session that was opened without a connection has no Data tab either.
 
-### Cold-vault export (separate, free today)
+## Where it goes
 
-Distinct from per-app export: because the **store is only ciphertext**, you can already snapshot the whole
-bucket to anywhere (Glacier, a drive, a NAS) and restore by re-pointing + logging in — no code, no fee
-(data-portability.md §iii). A future "Export vault" button just wraps that
-`rclone`-style copy into one tap. This is the *encrypted* archive path; the per-app export above is the
-*portable plaintext* path. They serve different needs (own-your-ciphertext vs. take-it-to-another-product).
+The copy goes into the profile's own store, encrypted. It does not go to a cable or a drive, for two reasons:
 
-## Phasing
+- A session is a secondary Android user. USB file transfer shows the gate's user, never the session
+  (`ProfileActivity.runExport` records this as the reason for the store).
+- A Nowhere phone mounts no removable storage (`DISALLOW_MOUNT_PHYSICAL_MEDIA`, `ChooserActivity`). A file written to
+  a USB drive or an SD card would outlive the wipe.
 
-- **P1 — Back up now.** *Done* (DIA-20260628-09): on-demand seal + the *Your data* screen.
-- **P2a — read + build (done).** *Contacts (vCard) + calendar (iCal)* (DIA-20260628-09): "Export a copy" reads
-  the providers under an on-demand `READ_CONTACTS`/`READ_CALENDAR` grant (not standing-granted to the kiosk;
-  contacts use the provider's own `CONTENT_MULTI_VCARD_URI`) and builds standard files. The first cut wrote to
-  `Downloads` via MediaStore — **abandoned**: roamed = secondary user, no MediaStore volume / no MTP (see
-  Destination).
-- **P2b — seal the bundle to the store (device).** *Done + proven on FP3* (DIA-20260628-09): chooser zips the
-  built vCard/iCal + a `manifest.json` and hands the bundle to the daemon's length-prefixed `EXPORT` command;
-  the daemon seals it under the session's profile key (`resolveDK` → `seal`) and writes `ref/export/<name>`
-  (`postBlob` + `putRef`). Round-trip verified: the native agent's new `export-fetch <store> <name> <pass>
-  <destZip>` re-derived the key, fetched + decrypted `export/a`, and recovered the exact zip (vCard with the
-  test contact + manifest). The store held only ciphertext. `export-fetch` is also the reference retrieval P3
-  mirrors.
-- **P3 — storefront retrieval (nowhere-cloud).** A web page: sign in (name + passphrase) → derive the key in
-  the browser → fetch + decrypt ~~`export/<name>`~~ *(⚠ SUPERSEDED 2026-10-08 by `docs/product-decisions.md`, “the data export's two store pointers are keyed by name and passphrase like every other ref”; ~~not built yet~~ superseded 2026-10-21: the page fetches and decrypts the re-keyed pointer, nowhere-cloud `NWC-20261009-03`, deployed on beta 2026-10-10)* → download `contacts.vcf` / `calendar.ics`. The user-facing
-  half; parallels the WebUSB installer's browser-crypto approach.
-- **P4a — messages + call log.** *Done* (DIA-20260628-12): SMS (`Telephony.Sms` → XML, SMS-Backup-&-Restore
-  shape) + call log (`CallLog` → XML), folded into the same `export/<name>` bundle via the SAME provider-query +
-  on-demand-grant pattern as contacts/calendar (best-effort: whatever you grant gets exported). No daemon or
-  storefront change — the bundle is just a zip the web download hands back. MMS (multipart) deferred.
-- **P4b — media.** ~~Bulky plaintext, so it does NOT fit the sealed-bundle/browser-download model — the path is
-  **USB-OTG** (write to a plugged-in drive), a separate hardware mechanism.~~ *(⚠ SUPERSEDED as built: the media
-  export goes through the store and the web page. The device pins the `#media` head's manifest under an export
-  pointer, `ref/export/<name>#media` ~~today~~, a key superseded the same day as the Destination note above
-  (`core/agent/export_media.go`, #52). *(Since `NWP-20261010-02` the pointer is key(proof(media)), derived from the name and the passphrase; the legacy `ref/export/<name>#media` is read only as a fallback, `exportMediaPointer` in `core/agent/export_rekey.go`.)* nowhere-cloud's export page fetches and decrypts it in the browser
-  (`cmd/storefront/templates/export.html`, #100). On 2026-10-08 (`docs/product-decisions.md`, “a tied profile's
-  media export is made, and the export page opens it with the 12 words…”) Chester decided that a tied profile's
-  media export is made and that the page opens it with the 12 words. ~~That part is not built yet: today, once the
-  background re-key has switched a tied profile's `#media`, its media export pins nothing~~ (`docs/backlog.md`, the
-  export-pointer row, point (6)) *(superseded 2026-10-21: the tied profile's media export is made, `NWP-20261010-02`, `mediaHeadManifest` takes the session's `se` secret to open a tied profile's `#media` head, in every release since 0.5.45; nowhere-cloud's export page asks a tied profile for the 12 words, `cmd/storefront/templates/export.html`)*. USB-OTG stays a possible on-device alternative.)* (For nowhere→nowhere,
-  media already roams; export-media is mainly for *leaving* nowhere.)
-- **P4c — app-native exports.** Aegis / Notally / Catima / Fennec are sandboxed and mostly don't expose a callable
-  export, so this is root-mediated per-app work (or guiding the user to each app's own export) — one app at a time.
-- **P5 — Export vault** (cold ciphertext archive, one tap over the BYO-store path; data-portability.md §iii).
+Two small objects lead to a copy: one names the day of the newest ZIP, the other names the pinned state of the shared
+storage. Their keys, and the key of the ZIP itself, are hashes derived from the name **and** the passphrase together:
+one Argon2id run, then HMAC-SHA256 and SHA-256 (`core/agent/export_rekey.go`). So nobody can find or replace an export
+by knowing a profile's name.
 
-## Security / privacy
+## Opening it on the web
 
-- **Sealed under your key end-to-end** — the bundle is sealed client-side on the device and only ever decrypted
-  in *your* browser at retrieval; ~~the store and the gateway see only ciphertext.~~ *(⚠ SUPERSEDED 2026-10-08 by `docs/product-decisions.md` “the data export's two store pointers are keyed by name and passphrase like every other ref…”: they also see the profile name, as the pointers' key, and the gateway's ledger files it under the profile's billing key beside every ref the profile leases. ~~That stays true until the re-key is built.~~ Superseded 2026-10-21: the re-key is built (server and page on beta, device half in every release since 0.5.45); the name is still visible on the legacy pointers the gateway keeps until they are purged, its start-time listing kept 5.)* Plaintext exists just at the
-  two endpoints you control (the live session and your browser), never in transit or at rest server-side.
-- **No proprietary scraping** — only each app's sanctioned export path; gaps are documented, not worked
-  around.
-- **Throwaway profiles** have no store, so the store + web route can't carry their export — a throwaway that
-  wants out needs the on-device/USB-OTG path (P4). Surface this rather than silently dropping it.
+The person opens `/data-export` on any computer and types the profile name and the passphrase. The page derives the
+keys in the browser with WebAssembly, fetches the ciphertext, decrypts it there and offers the files:
 
-## Open decisions
+- The ZIP with contacts, calendar, messages and calls is saved at once, as `nowhere-export-<name>.zip`.
+- **Download media** fetches the photos and files. A browser with a save picker writes one ZIP. Any other browser gets
+  parts of at most 2 GiB, and a larger file is a part of its own. A piece that fails is tried four times. Then the
+  download pauses, and the same button continues from that piece.
 
-1. **Default destination** — *resolved 2026-06-28: seal to the store + fetch from the web* (roamed = secondary
-   user, so Downloads/MTP is out). USB-OTG remains a later on-device alternative.
-2. **Bundle format** — a small tar of `contacts.vcf` + `calendar.ics` (+ a `manifest.json` with version/count)
-   sealed as one blob at ~~`export/<name>`~~ *(⚠ SUPERSEDED 2026-10-08, same entry; ~~not built yet~~ built: the bundle's pointer is the re-keyed one, 2026-10-21)*, vs. one sealed ref per file. (Leaning: one tar bundle.)
-3. **Which apps in tier-1** beyond contacts/calendar/media (proposed: none — keep tier-1 to the framework
-   providers + media; app-native exports are P4).
-4. **Bundle versioning** shared with the importer (one schema, both directions).
-5. Whether the export service rides the existing su:s0 roam worker or a dedicated one-shot component.
+A profile that is tied to its phone, or that has a security key, cannot be opened with the passphrase alone. For those
+the page also asks for the 12 recovery words.
 
-## Verification
+The page reads our store only. A copy in a store of the person's own is opened on a computer with the agent, built from
+`core/agent`, with that store's `S3_*` settings in the environment:
 
-- **P1:** "Back up now" on a live session reports DONE; confirm the store footprint reflects new changes
-  (GET-USAGE), and that pulling the plug right after loses nothing.
-- **P2+:** export contacts/calendar/media to the destination, import them on a *stock* phone (proving the
-  files are standard), and on a fresh nowhere phone (proving bundle symmetry with the importer).
+    nowhere_agent export-fetch       s3 <name> <passphrase> <file.zip>
+    nowhere_agent export-fetch-media s3 <name> <passphrase> <folder>
+
+These two verbs take the passphrase and not the 12 words, so they do not open a copy of a tied profile or of one with a
+security key.
+
+## How long it lasts, and what removes it
+
+- **On our store, about 7 days.** The gateway deletes the ZIP and the two small objects at its first cleanup after the
+  seventh day. The phone names the 7 days only when the gateway has confirmed them. The photos and files themselves are
+  the profile's live data and stay with the profile.
+- **On a store of the person's own, no limit.** Nothing there deletes a copy after some days. A copy made on a later day
+  becomes the one that is found, and the older ZIP stays in the store, encrypted.
+- **Delete this profile** first empties the two small objects and every ZIP of the last nine days. On our store that is
+  the whole copy; on a store of the person's own an older ZIP stays. If this step fails, nothing else is deleted and the
+  phone says so.
+- **Change passphrase** empties the same objects of a copy made under the old passphrase. This is best effort: when the
+  store does not answer, that copy stays, on our store until its 7 days end.
+- **A recovery with the 12 words** cannot name the copy made under the lost passphrase. That copy stays too.
+
+## What our servers see
+
+- **Never the content.** The ZIP is encrypted on the phone under the profile's data key (AES-256-GCM). The photos and
+  files are the same encrypted chunks that a save stores.
+- **That an export was made.** The phone marks the copy's objects for the 7 days, so the gateway can tell that a profile
+  exported, when, and how large the ZIP is. It knows the profile by a hash, not by its name.
+- **What the page asks for.** The browser sends keys and never the passphrase. Our server sees those keys, the time and
+  the IP address. When a half is missing under the keys above, the page also asks for the key that releases before
+  0.5.45 used. That key contains the profile's name, so in that case our server sees the name that was typed.
+
+The downloaded files are plain files. That is the point of an export. From then on the person protects them.
+
+## Not built
+
+- An export of each app's own data, such as 2FA codes, notes, bookmarks and loyalty cards. It would be separate work for
+  each app.
+- Picture messages in the copy.
+- A copy written straight to a USB drive or an SD card.

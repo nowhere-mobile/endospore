@@ -120,7 +120,9 @@ unreadable r6d 'ota-check: something unexpected' 0 --force
 unreadable r6e 'ota-check: UPDATE -> 0.5.48' 3 --force
 
 echo "== no refusal after the push =="
-T=$W/r7; setup "$T" "$ABSENT" 3; echo 3 > "$T/prev-rc"
+# A marker that is there: with an absent one this is a phone's first OTA, which starts its chain (NWP-20261224-61;
+# test-ota-notes-publish.sh).
+T=$W/r7; setup "$T" 'ota-check: UPDATE -> 0.5.42' 0; echo 3 > "$T/prev-rc"
 run "$T"; rc=$?
 [ $rc -eq 2 ] && grep -q "has no published notes" "$T/out" && ok "r7 a missing previous link is refused" || no "r7 not refused (rc $rc)"
 has "$T" push && no "r7 …but the payload was already pushed: $(calls "$T")" || ok "r7 …and no payload was pushed"

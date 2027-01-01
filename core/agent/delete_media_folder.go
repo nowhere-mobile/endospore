@@ -164,7 +164,7 @@ var deleteMediaPendingOf = func(base, profile, pass string, se []byte) map[strin
 	}
 	var m chunkManifest
 	var load manifestLoad
-	if recovered(func() { m, load = classifyManifestLoad(base, key, rosterManifest(base, rh)) }) != nil || load != mlOK {
+	if recovered(func() { m, load = classifyRosterLoad(base, key, ref, rh) }) != nil || load != mlOK {
 		return nil
 	}
 	return unlandedBackground(m, loadLandedRoster(ref, key), aftergateAll(ref))

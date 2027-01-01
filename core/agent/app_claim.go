@@ -319,6 +319,34 @@ func fileHeldList() []string {
 	return out
 }
 
+// fileOpenedList is the apps opened on this phone since the sign-in, or since their release here: the held list and its
+// lines "#opened <pkg>", which fileHeldList skips. The chooser leaves an app that another phone holds out of the held
+// list, also when the person opened it here first, so the held list alone does not answer the question. fresh is true
+// when roamd saw the chooser write the list for this save (NOWHERE_HELD_FRESH=1) and the list has a line "#opened", with
+// or without an app: a chooser that knows the word writes one always. Only then is an app that the list does not name an
+// app that nobody opened here.
+func fileOpenedList() (opened []string, fresh bool) {
+	set := map[string]bool{}
+	for _, u := range fileHeldList() {
+		set[u] = true
+	}
+	if p := os.Getenv("NOWHERE_HELD_LIST"); p != "" {
+		if b, err := os.ReadFile(p); err == nil {
+			for _, ln := range strings.Split(string(b), "\n") {
+				w, u, _ := strings.Cut(strings.TrimSpace(ln), " ")
+				if w != "#opened" {
+					continue
+				}
+				fresh = os.Getenv("NOWHERE_HELD_FRESH") == "1"
+				if convergeOwnName(u) {
+					set[u] = true
+				}
+			}
+		}
+	}
+	return convergeSortedSet(set), fresh
+}
+
 // fileReleaseAsks is the packages THIS handset asks their holders to let go of, each with the unix second of the
 // ask, as written by the chooser (`nowhere-relreq.list`, lines `pkg<TAB>unix-seconds`) and pointed at by roamd
 // (NOWHERE_RELREQ_LIST). Absent, unset or unreadable means no asks. The same defensive parse as fileHeldList, plus

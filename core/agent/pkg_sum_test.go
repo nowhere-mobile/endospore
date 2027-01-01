@@ -221,13 +221,28 @@ func TestPkgSumOneByte(t *testing.T) {
 				t.Fatal(err)
 			}
 		}},
+		// NWP-20261224-56: a restore gives folders its own modes, so a folder's mode is no part of an app's digest.
+		{"a folder's mode change", "", func() {
+			if err := os.Chmod(filepath.Join(dir, b, "shared_prefs"), 0o771); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"a new empty folder", b, func() {
+			if err := os.Mkdir(filepath.Join(dir, b, "empty"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+		}},
 	}
 	for _, s := range steps {
 		s.do()
 		m, _ := pksSeal(t, base, scope, dir)
 		cur := pksIndexed(t, m)
-		if mv := pksMoved(prev, cur); !reflect.DeepEqual(mv, []string{s.want}) {
-			t.Errorf("%s: moved %q, want exactly [%q]", s.what, mv, s.want)
+		var want []string // "" moves nothing
+		if s.want != "" {
+			want = []string{s.want}
+		}
+		if mv := pksMoved(prev, cur); !reflect.DeepEqual(mv, want) {
+			t.Errorf("%s: moved %q, want exactly %q", s.what, mv, want)
 		}
 		prev = cur
 	}

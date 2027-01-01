@@ -13,22 +13,19 @@
 #   (b) writeProg still frames "%s %d %d" with the scope appended LAST, and composeSealStatus still prefixes "SEALING ".
 # A new scope token or a reordered frame fails by name.
 #
-# NWP-20270101-04 (docs/product-decisions.md 2026-12-12 "show an estimated time left for the Auto sweep, sign-out and
-# sign-in, from the profile's own past timings"; backlog "Show an estimated time left for the Auto sweep, sign-out and
-# sign-in, from this profile's own past timings", the sign-out slice): SignOutEstimate.java (pure Java) is compiled with
-# SweepEstimate.java (the words) and core/chooser/tests/seal-progress/SignOutEstimateCases.java and RUN: T1 the upload
-# rate counts only consecutive save frames of one segment; T2 no line before MIN_RATE_MS (5000 ms) of save time; T3 no
-# line on segments 0-3, and on segment 4 (apps) 100 MB left at 1 MB/s reads "About 1-3 minutes left"; T4 later frames
-# of that leg do not change it; T5 "Taking longer than usual" at estAt + high + 1, not at estAt + high; T6 a new round
-# clears it and the next round's apps leg makes a new one; T7 no bytes left, no line. The pins (comments stripped) hold
-# doLogoffImpl to: one `final SignOutEstimate est`, before the SEALING block; one est.frame( inside that block, after
-# `final boolean newRound` and before runOnUiThread, with estLine read between them; estLine only in `warn` (the muted
-# span), never in `full` or `head`; no Log call naming estLine, dt or est. SignOutEstimate.java imports java.* only.
-# M1-M9 convict them; M9 runs a copy of core/chooser/test-landing-line-java.sh whose P28 tuple lacks
-# SignOutEstimate.java, and that copy must fail on P28.
+# NWP-20270107-07 (docs/product-decisions.md 2026-12-24 "a time left has to be a range a person can plan by"; backlog
+# "The sign-out shows no time left for almost all of its length ..." and "One unanswered status poll ends the sign-out
+# screen's wait ..."): the sign-out screen's poll loop RUNS here. lift_loop takes doLogoffImpl from `boolean sealFailed`
+# to the end of its `while (true) { ... }` block, with sealStatus(String[]) and sealReasonOf, into SignOutLifted; it is
+# compiled with SignOutWait.java, RestorePhase.java, SweepEstimate.java and core/chooser/tests/seal-progress/
+# SignOutWaitCases.java over that directory's stubs/, and run on a scripted daemon and clock: W the missing answers (a
+# run of them ends the wait after 60 s, one never does) and the endings, T the time left at every SEALING poll that has
+# an EST line, N every text without one, R what the reader reads. The pins (comments stripped): `sealStatusReason =
+# rep[0];` right after the loop's read, no Log call of doLogoffImpl naming the time, `full` = roundOf + head, and
+# SignOutWait.java imports java.* only. A loop that no longer lifts exits 2 (X2). E1-E16 convict them.
 #
 # It needs a JDK, and it FAILS when there is none (never a skip). javac/java come from PATH, then the build VM's JDK.
-# --mutate re-runs the suite against broken copies (S1-S11, X1, M1-M9), each of which must FAIL; a mutant that does not apply
+# --mutate re-runs the suite against broken copies (S1-S11, E1-E16, X1, X2), each of which must FAIL; a mutant that does not apply
 # (INERT) or does not build (BROKEN) counts as a failure, never a pass.
 #
 #   bash test-seal-progress-java.sh                            # the cases and pins
@@ -51,13 +48,14 @@ ROOT=$(cd "$(dirname "$0")/../../.." && pwd)
 PA=${args[0]:-$ROOT/core/chooser/src/com/nowhere/chooser/ProfileActivity.java}
 GO=${args[1]:-$ROOT/core/agent/main.go}
 CASES=$ROOT/core/chooser/tests/seal-progress/SealProgressCases.java
-# NWP-20270101-04: the sign-out estimate, its words and its cases. SOF / SEF are the copies suite() compiles; a mutant
-# sets its own.
-SO=$ROOT/core/chooser/src/com/nowhere/chooser/SignOutEstimate.java
+# NWP-20270107-07: the sign-out screen's wait, its words and its cases. SWF is the copy suite() compiles; a mutant sets
+# its own.
+SW=$ROOT/core/chooser/src/com/nowhere/chooser/SignOutWait.java
+RP=$ROOT/core/chooser/src/com/nowhere/chooser/RestorePhase.java
 SE=$ROOT/core/chooser/src/com/nowhere/chooser/SweepEstimate.java
-SOCASES=$ROOT/core/chooser/tests/seal-progress/SignOutEstimateCases.java
-SOF=$SO; SEF=$SE
-LLSUITE=$ROOT/core/chooser/test-landing-line-java.sh
+SWCASES=$ROOT/core/chooser/tests/seal-progress/SignOutWaitCases.java
+STUBS=$ROOT/core/chooser/tests/seal-progress/stubs
+SWF=$SW
 VMJDK=/mnt/build/lineage/prebuilts/jdk/jdk21/linux-x86/bin
 if command -v javac >/dev/null 2>&1 && command -v java >/dev/null 2>&1; then
   JAVAC=$(command -v javac); JAVA=$(command -v java)
@@ -68,32 +66,39 @@ else
   exit 1
 fi
 "$JAVAC" -J-Djava.io.tmpdir="$W" -version 2>&1 | sed 's/^/using /' # proves which compiler ran
-for f in "$PA" "$GO" "$CASES" "$SO" "$SE" "$SOCASES" "$LLSUITE"; do [ -f "$f" ] || { echo "FAIL: $f does not exist"; exit 1; }; done
+for f in "$PA" "$GO" "$CASES" "$SW" "$RP" "$SE" "$SWCASES"; do [ -f "$f" ] || { echo "FAIL: $f does not exist"; exit 1; }; done
 HELPERS="partialOf partialMessage partialWhat sealPhase sealBytes sealScope sealScopeLabel sealScopeIndex fmtBytes sealPct"
 
 # lift <ProfileActivity.java>: the helpers, signature line to closing brace, as one class.
 lift() {
-  local src="$1" m
   echo "final class SealLifted {"
-  for m in $HELPERS; do
+  # shellcheck disable=SC2086 # the names are a word list
+  members "$1" $HELPERS
+  echo "}"
+}
+# members <ProfileActivity.java> <name>...: those private static methods, package-private.
+members() {
+  local src="$1" m
+  shift
+  for m in "$@"; do
     awk -v m="$m" '
       !on && index($0, "private static ") && index($0, " " m "(") { on=1; depth=0 }
       on { print; n=gsub(/\{/,"{"); c=gsub(/\}/,"}"); depth+=n-c; if (depth==0 && n+c>0) exit }
     ' "$src" | sed 's/private static/static/'
   done
-  echo "}"
 }
 # gobody <main.go> <signature>: a top-level Go func from its signature line to the closing brace in column 0.
 gobody() { awk -v sig="$2" 'index($0, sig) == 1 { on = 1 } on { print } on && /^}/ { exit }' "$1"; }
 # lineof <text> <fixed string>: the first line number holding the string ("" if none).
 lineof() { printf '%s\n' "$1" | grep -nF -- "$2" | head -n 1 | cut -d: -f1; }
 
-# sopins <ProfileActivity.java> <SignOutEstimate.java>: the NWP-20270101-04 source pins. 0 pass, 1 a pin failed,
-# 2 doLogoffImpl or its SEALING block was not found.
-sopins() {
-  python3 - "$1" "$2" <<'PY'
+# loop_src <ProfileActivity.java> <SignOutWait.java> <lift|pins>: lift prints doLogoffImpl from `boolean sealFailed` to
+# the end of its one `while (true)` block; pins checks the NWP-20270107-07 source pins. 0 pass, 1 a pin failed, 2
+# doLogoffImpl or that block was not found.
+loop_src() {
+  python3 - "$1" "$2" "$3" <<'PY'
 import re, sys
-pa, so = sys.argv[1], sys.argv[2]
+pa, sw, mode = sys.argv[1:4]
 
 def strip(s):
     # Drop // and /* */ comments; string and char literals are kept.
@@ -139,56 +144,60 @@ i = src.find('private void doLogoffImpl(')
 if i < 0:
     print('  MISS  doLogoffImpl not found in ProfileActivity.java'); sys.exit(2)
 b0 = src.find('{', i)
-body = norm(src[b0:close(src, b0)])
-sk = 'if (st.startsWith("SEALING")) {'
-if body.count(sk) != 1:
-    print('  MISS  doLogoffImpl holds %d SEALING blocks, want 1' % body.count(sk)); sys.exit(2)
-k = body.find(sk)
-s0 = k + len(sk) - 1
-seal = body[s0:close(body, s0)]
+raw = src[b0:close(src, b0)]
+decl, loop = 'boolean sealFailed = false;', 'while (true) {'
+if raw.count(decl) != 1 or raw.count(loop) != 1 or raw.find(decl) > raw.find(loop):
+    print('  MISS  doLogoffImpl holds %d `%s` and %d `%s`, want one of each in that order'
+          % (raw.count(decl), decl, raw.count(loop), loop)); sys.exit(2)
+if mode == 'lift':
+    w = raw.find(loop)
+    print(raw[raw.find(decl):close(raw, w + len(loop) - 1)]); sys.exit(0)
+body = norm(raw)
 bad = []
-decl = 'final SignOutEstimate est = new SignOutEstimate();'
-if body.count(decl) != 1 or body.find(decl) > k:
-    bad.append('no one `%s` before the SEALING block' % decl)
-fr = 'est.frame(sv, segIdx, newRound, dt[0], dt[1], android.os.SystemClock.elapsedRealtime());'
-el = 'final String estLine = est.line(android.os.SystemClock.elapsedRealtime());'
-nr, f, e, ro = seal.find('final boolean newRound'), seal.find(fr), seal.find(el), seal.find('runOnUiThread(')
-if body.count('est.frame(') != 1 or seal.count(fr) != 1 or not (0 <= nr < f < ro):
-    bad.append('est.frame( is not once, inside the SEALING block, after `final boolean newRound` and before runOnUiThread')
-if body.count('est.line(') != 1 or seal.count(el) != 1 or not (f < e < ro):
-    bad.append('estLine is not read once, after est.frame( and before runOnUiThread')
-warn = ('String warn = (estLine.isEmpty() ? "" : "\\n" + estLine) + "\\n\\nKeep this screen open until it\'s done.'
-        '\\nLeaving now can lose your latest changes.";')
-if seal.count(warn) != 1:
-    bad.append('the estimate does not lead `warn` (the muted span), or the warning sentence changed')
-if seal.count('final String full = roundOf + head;') != 1:
-    bad.append('`full` is no longer roundOf + head: the estimate belongs to the muted span only')
-h0 = seal.find('final String head =')
-if h0 < 0 or 'est' in re.findall(r'\b\w+\b', seal[h0:seal.find(';', h0)]) \
-        or 'estLine' in seal[h0:seal.find(';', h0)]:
-    bad.append('`head` is missing or names the estimate')
-rest = body.replace(warn, '').replace(el, '')
-if 'estLine' in rest:
-    bad.append('estLine is used outside `warn`')
+if body.count('String st = sealStatus(rep); sealStatusReason = rep[0];') != 1 or body.count('sealStatus(') != 1:
+    bad.append('`sealStatusReason = rep[0];` does not follow the one read of the loop')
+if body.count('final String full = roundOf + head;') != 1:
+    bad.append('`full` is no longer roundOf + head: the time belongs to the muted span only')
 for m in re.finditer(r'\bLog\.[a-z]+\(', body):
     a = body[m.end() - 1:close(body, m.end() - 1, '(', ')')]
-    if re.search(r'\b(estLine|dt|est)\b', a):
-        bad.append('a Log call names the estimate, the byte pair or est: %s' % a[:80])
-sos = strip(open(so, encoding='utf-8').read())
-imps = re.findall(r'^\s*import\s+(?:static\s+)?([\w.]+)', sos, re.M)
-if any(not x.startswith('java.') for x in imps) or re.search(r'\bandroid\b', sos):
-    bad.append('SignOutEstimate.java reaches past java.* (imports %s)' % ', '.join(imps))
+    if re.search(r'\b(timeLeft|rep|warn|SignOutWait)\b', a):
+        bad.append('a Log call names the time left: %s' % a[:80])
+sws = strip(open(sw, encoding='utf-8').read())
+imps = re.findall(r'^\s*import\s+(?:static\s+)?([\w.]+)', sws, re.M)
+if any(not x.startswith('java.') for x in imps) or re.search(r'\bandroid\b', sws):
+    bad.append('SignOutWait.java reaches past java.* (imports %s)' % ', '.join(imps))
 for b in bad:
-    print('  PIN   (NWP-20270101-04) ' + b)
+    print('  PIN   (NWP-20270107-07) ' + b)
 if not bad:
-    print('ok   the sign-out estimate pins')
+    print('ok   the sign-out wait pins')
 sys.exit(1 if bad else 0)
 PY
+}
+# lift_loop <ProfileActivity.java> <loop text>: the sign-out loop and its reader as one class. The loop's results become
+# fields.
+lift_loop() {
+  echo "package com.nowhere.chooser;"
+  echo "import java.io.BufferedReader;"
+  echo "import java.io.InputStreamReader;"
+  echo "import android.util.TypedValue;"
+  echo "import android.view.View;"
+  echo "final class SignOutLifted {"
+  echo "  static final int MUTED = 0xFF888888;"
+  echo "  volatile String sealStatusReason;"
+  echo "  boolean sealFailed; String failWhy, failReason, partial;"
+  echo "  void runOnUiThread(Runnable r) { r.run(); }"
+  # shellcheck disable=SC2086 # the names are a word list
+  members "$1" $HELPERS sealStatus sealReasonOf
+  echo "  void loop(TextView tv, SealBar bar) {"
+  printf '%s\n' "$2"
+  echo "    this.sealFailed = sealFailed; this.failWhy = failWhy; this.failReason = failReason; this.partial = partial;"
+  echo "  }"
+  echo "}"
 }
 
 # suite <ProfileActivity.java> <main.go>: 0 pass, 1 a case or pin failed, 2 an extraction missed, 3 did not compile.
 suite() {
-  local pa="$1" go="$2" d m n segs scopes tok wbody cbody sprl addl asl out rc
+  local pa="$1" go="$2" d m n segs scopes tok wbody cbody sprl addl asl loop out rc
   d=$(mktemp -d -p "$W") || return 2
   lift "$pa" > "$d/SealLifted.java"
   for m in $HELPERS; do
@@ -236,13 +245,19 @@ suite() {
   printf '%s\n' "$out" | grep -v '^ok ' | sed 's/^/  /'
   [ "$rc" = 0 ] || return 1
 
-  # NWP-20270101-04: the sign-out estimate, its words (SEF) and its cases, then the pins.
-  out=$("$JAVAC" -J-Djava.io.tmpdir="$W" -encoding UTF-8 -d "$d" "$SOF" "$SEF" "$SOCASES" 2>&1) \
-    || { echo "  BUILD javac failed (SignOutEstimate)"; printf '%s\n' "$out" | head -20; return 3; }
-  out=$("$JAVA" -Djava.io.tmpdir="$W" -cp "$d" com.nowhere.chooser.SignOutEstimateCases 2>&1); rc=$?
+  # NWP-20270107-07: the sign-out loop and its reader, run, then the pins.
+  loop=$(loop_src "$pa" "$SWF" lift); rc=$?
+  [ "$rc" = 0 ] || { printf '%s\n' "$loop"; return 2; }
+  lift_loop "$pa" "$loop" > "$d/SignOutLifted.java"
+  for m in sealStatus sealReasonOf; do
+    grep -qF "static String $m(String" "$d/SignOutLifted.java" || { echo "  MISS  $m not extracted from ProfileActivity.java"; return 2; }
+  done
+  out=$("$JAVAC" -J-Djava.io.tmpdir="$W" -encoding UTF-8 -sourcepath "$STUBS" -d "$d" "$d/SignOutLifted.java" "$SWF" "$RP" "$SE" "$SWCASES" 2>&1) \
+    || { echo "  BUILD javac failed (the sign-out loop)"; printf '%s\n' "$out" | head -20; return 3; }
+  out=$("$JAVA" -Djava.io.tmpdir="$W" -Dstdout.encoding=UTF-8 -cp "$d" com.nowhere.chooser.SignOutWaitCases 2>&1); rc=$?
   printf '%s\n' "$out" | grep -v '^ok ' | sed 's/^/  /'
   [ "$rc" = 0 ] || return 1
-  out=$(sopins "$pa" "$SOF"); rc=$?
+  out=$(loop_src "$pa" "$SWF" pins); rc=$?
   printf '%s\n' "$out" | grep -v '^ok ' | sed 's/^/  /'
   return "$rc"
 }
@@ -254,11 +269,11 @@ suite "$PA" "$GO"; rc=$?
 
 command -v perl >/dev/null 2>&1 || { echo "FAIL: --mutate needs perl"; exit 1; }
 FAILS=0
-# mut <label> <pa|go|so|se> <anchor> <replacement> [<want> [<anchor2> <replacement2>]]: each anchor is a fixed string
+# mut <label> <pa|go|sw> <anchor> <replacement> [<want> [<anchor2> <replacement2>]]: each anchor is a fixed string
 # that occurs once in the target. With <want>, a conviction must print it (the named case or pin), not fail elsewhere.
 mut() {
   local label="$1" which="$2" anchor="$3" repl="$4" want="${5:-}" anchor2="${6:-}" repl2="${7:-}" src d m n out rc
-  case "$which" in pa) src="$PA" ;; go) src="$GO" ;; so) src="$SO" ;; se) src="$SE" ;; esac
+  case "$which" in pa) src="$PA" ;; go) src="$GO" ;; sw) src="$SW" ;; esac
   n=$(grep -cF -- "$anchor" "$src")
   if [ "$n" != 1 ]; then echo "  ERROR     $label -- anchor occurs $n times, want 1"; FAILS=$((FAILS + 1)); return; fi
   if [ -n "$anchor2" ]; then
@@ -276,8 +291,7 @@ mut() {
   case "$which" in
     pa) out=$(suite "$m" "$GO") ;;
     go) out=$(suite "$PA" "$m") ;;
-    so) out=$(SOF="$m" suite "$PA" "$GO") ;;
-    se) out=$(SEF="$m" suite "$PA" "$GO") ;;
+    sw) out=$(SWF="$m" suite "$PA" "$GO") ;;
   esac
   rc=$?
   if [ "$rc" = 1 ] && [ -n "$want" ] && [[ "$out" != *"$want"* ]]; then
@@ -301,50 +315,42 @@ mut "S8 progScopeOf returns a new notes token" go '	case strings.HasSuffix(profi
 mut "S9 writeProg frame reordered" go 'fmt.Sprintf("%s %d %d", phase, done, total)' 'fmt.Sprintf("%d %d %s", done, total, phase)'
 mut "S10 composeSealStatus loses the SEALING prefix" go 'lines := []string{"SEALING " + p}' 'lines := []string{"SEAL " + p}'
 mut "S11 progScopeOf returns a hyphenated notes-v2 token" go '	case strings.HasSuffix(profile, "#wallet"):' $'	case strings.HasSuffix(profile, "#notes-v2"):\n		return "notes-v2"\n	case strings.HasSuffix(profile, "#wallet"):'
-# NWP-20270101-04: the sign-out estimate.
-SOD='SignOutEstimate.java'
-mut "M1 the rate counts a cross-seg delta (T1)" so 'if (paired && prevSeg == seg) {' 'if (paired) {' 'FAIL T1 seg change'
-mut "M2 MIN_RATE_MS 0 (T2)" so 'static final long MIN_RATE_MS = 5000L;' 'static final long MIN_RATE_MS = 0L;' 'FAIL T2 no line'
-mut "M3 LAST_SEG 3 (T3)" so 'static final int LAST_SEG = 4;' 'static final int LAST_SEG = 3;' 'FAIL T3 no line on seg 3'
-mut "M4 re-estimate every frame (T4)" so 'if (!made && seg == LAST_SEG' 'if (seg == LAST_SEG' 'FAIL T4 the range did not'
-mut "M5 the overrun at >= high (T5, SweepEstimate copy)" se 'return now - estAt > high;' 'return now - estAt >= high;' 'FAIL T5 at estAt + high: still'
-mut "M6 a new round does not clear the estimate (T6)" so 'made = false;' ';' 'FAIL T6 second round range'
-mut "M7 est.frame( moved out of the SEALING block (pin)" pa \
-  'est.frame(sv, segIdx, newRound, dt[0], dt[1], android.os.SystemClock.elapsedRealtime());' '' \
-  'est.frame( is not once, inside the SEALING block' \
-  'final SignOutEstimate est = new SignOutEstimate();' \
-  $'final SignOutEstimate est = new SignOutEstimate();\n                est.frame(false, -1, false, 0, 0, android.os.SystemClock.elapsedRealtime());'
-mut "M8 estLine put into full (pin)" pa 'final String full = roundOf + head;' \
-  'final String full = roundOf + head + (estLine.isEmpty() ? "" : "\n" + estLine);' '`full` is no longer roundOf + head'
-# M9: P28 of core/chooser/test-landing-line-java.sh lets SignOutEstimate.java read SweepEstimate. A copy of that suite
-# without SignOutEstimate.java in its tuple runs in a mirror of core/chooser (the same src/, tests/ and manifest, and
-# ../agent), so its HERE paths resolve, and it must fail on P28 naming SignOutEstimate.java.
-m9() {
-  local d ch anchor n out rc
-  anchor="if fn not in ('LandingNoticeActivity.java', 'SweepEstimate.java', 'SignOutEstimate.java', 'RestorePhase.java') and 'SweepEstimate.' in o28:"
-  n=$(grep -cF -- "$anchor" "$LLSUITE")
-  if [ "$n" != 1 ]; then echo "  ERROR     M9 -- the P28 tuple occurs $n times in test-landing-line-java.sh, want 1"; FAILS=$((FAILS + 1)); return; fi
-  d=$(mktemp -d -p "$W") || { FAILS=$((FAILS + 1)); return; }
-  ch="$d/chooser"; mkdir "$ch" || { FAILS=$((FAILS + 1)); return; }
-  ln -s "$ROOT/core/chooser/src" "$ch/src"; ln -s "$ROOT/core/chooser/tests" "$ch/tests"
-  ln -s "$ROOT/core/chooser/AndroidManifest.xml" "$ch/AndroidManifest.xml"; ln -s "$ROOT/core/agent" "$d/agent"
-  cp "$LLSUITE" "$ch/test-landing-line-java.sh"
-  A="$anchor" B="if fn not in ('LandingNoticeActivity.java', 'SweepEstimate.java', 'RestorePhase.java') and 'SweepEstimate.' in o28:" \
-    perl -0pi -e 's/\Q$ENV{A}\E/$ENV{B}/' "$ch/test-landing-line-java.sh"
-  if cmp -s "$LLSUITE" "$ch/test-landing-line-java.sh"; then echo "  INERT     M9 -- the mutation changed nothing"; FAILS=$((FAILS + 1)); return; fi
-  out=$(bash "$ch/test-landing-line-java.sh" 2>&1); rc=$?
-  if [ "$rc" != 0 ] && [[ "$out" == *"(P28) $SOD reads SweepEstimate"* ]]; then
-    echo "  convicted M9 P28 tuple without $SOD (test-landing-line-java.sh fails P28)"
-  else
-    echo "  SURVIVED  M9 P28 tuple without $SOD (rc=$rc)"; printf '%s\n' "$out" | tail -10; FAILS=$((FAILS + 1))
-  fi
-}
-m9
+# NWP-20270107-07: the sign-out loop, its reader and SignOutWait.
+mut "E1 a missing answer ends the wait" sw 'return now - since >= LOST_MS;' 'return true;' 'FAIL W1 one lost poll'
+mut "E2 no run of missing answers ends it" sw 'return now - since >= LOST_MS;' 'return false;' 'FAIL W4 the 151st in a row leaves'
+mut "E3 an answer does not end the run" sw 'losing = false;' '' 'FAIL W3 150 lost, one answer, 150 lost'
+mut "E4 60 s to 6 s" sw 'LOST_MS = 60_000L' 'LOST_MS = 6_000L' 'FAIL W4 150 lost polls in a row'
+mut "E5 the run timed from the last answer" sw 'losing = false;' 'losing = true; since = now;' 'FAIL W5 two minutes'
+mut "E6 the read-on stops at KIND" pa '(l = in.readLine()) != null; )' '(l = in.readLine()) != null && !l.startsWith("KIND"); )' \
+  'FAIL R1 two slots read to the end'
+mut "E7 the read-on's failure loses SEALING" pa \
+  'try { for (String l; (l = in.readLine()) != null; ) if (l.startsWith("EST ")) reason[1] = l; } catch (Exception ignore) {}' \
+  'for (String l; (l = in.readLine()) != null; ) if (l.startsWith("EST ")) reason[1] = l;' 'FAIL R4 cut after KIND'
+mut "E8 one-slot callers read on" pa 'if (reason.length > 1 && line != null' 'if (line != null' 'FAIL R1 one slot reads line 1 only'
+mut "E9 the time only with a byte count" pa 'if (sized || !timeLeft.isEmpty()) {' 'if (sized) {' 'FAIL T1 before any byte count'
+mut "E10 the time put into full" pa 'final String full = roundOf + head;' \
+  'final String full = roundOf + head + (timeLeft.isEmpty() ? "" : "\n" + timeLeft);' 'FAIL T2 with a byte count' \
+  'String warn = (timeLeft.isEmpty() ? "" : "\n" + timeLeft)' 'String warn = (sized || timeLeft.isEmpty() ? "" : "\n" + timeLeft)'
+mut "E11 low and high swapped" sw 'Long.parseLong(m.group(1)), Long.parseLong(m.group(2))' \
+  'Long.parseLong(m.group(2)), Long.parseLong(m.group(1))' 'FAIL T1 before any byte count, elapsed 0'
+mut "E12 elapsed ignored" sw 'Long.parseLong(m.group(3))' '0L' 'FAIL T1 before any byte count, elapsed 30000'
+mut "E13 a bad line read as 0" sw '([0-9]{1,18})");' '([0-9]{1,18})?.*");' 'FAIL R6 no time from "EST 96000 150000 x"' \
+  'Long.parseLong(m.group(3))' '(m.group(3) == null ? 0L : Long.parseLong(m.group(3)))'
+mut "E14 sealStatusReason not set" pa 'sealStatusReason = rep[0];' '' 'FAIL W7 FAILED NOCREDIT with its reason'
+mut "E15 sealStatusReason not set right after the read (pin)" pa 'sealStatusReason = rep[0];' '' 'does not follow the one read' \
+  'if (st == null) st = "";' 'sealStatusReason = rep[0]; if (st == null) st = "";'
+mut "E16 the time logged (pin)" pa 'final String timeLeft = SignOutWait.line(rep[1]);' \
+  'final String timeLeft = SignOutWait.line(rep[1]); Log.i("NowhereProfile", timeLeft);' 'a Log call names the time left'
 # X1: a helper missing from ProfileActivity.java must exit 2 at the script boundary, not 1.
 d=$(mktemp -d -p "$W") || exit 2
 sed 's/ partialMessage(/ partialMessageGone(/' "$PA" > "$d/ProfileActivity.java"
 cmp -s "$PA" "$d/ProfileActivity.java" && { echo "  INERT     X1 -- the rename changed nothing"; FAILS=$((FAILS + 1)); }
 bash "$0" "$d/ProfileActivity.java" "$GO" >/dev/null 2>&1; rc=$?
 if [ "$rc" = 2 ]; then echo "  convicted X1 missing helper exits 2"; else echo "  BROKEN    X1 missing helper exited $rc, want 2"; FAILS=$((FAILS + 1)); fi
+# X2: a sign-out loop that no longer lifts must exit 2 as well.
+awk '/private void doLogoffImpl\(/ { on = 1 } on && /while \(true\) \{/ { sub(/while \(true\)/, "for (;;)"); on = 0 } { print }' "$PA" > "$d/ProfileActivity.java"
+cmp -s "$PA" "$d/ProfileActivity.java" && { echo "  INERT     X2 -- the edit changed nothing"; FAILS=$((FAILS + 1)); }
+bash "$0" "$d/ProfileActivity.java" "$GO" >/dev/null 2>&1; rc=$?
+if [ "$rc" = 2 ]; then echo "  convicted X2 a loop that does not lift exits 2"; else echo "  BROKEN    X2 exited $rc, want 2"; FAILS=$((FAILS + 1)); fi
 [ "$FAILS" = 0 ] || { echo "FAILED: $FAILS mutant(s) not convicted"; exit 1; }
 echo "== all mutations convicted"

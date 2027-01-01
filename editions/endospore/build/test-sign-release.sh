@@ -36,7 +36,7 @@ for s in bash sh dash mksh; do command -v "$s" >/dev/null 2>&1 && SHELLS="$SHELL
 BN=2026112201
 FXPW='fixture-pass-7Q'
 PROMPT='passphrase for the release keys'
-TERMLINE='sign-release: TERM: signing child ended, key dirs swept'
+TERMLINE='sign-release: TERM: every signer ended, key dirs swept'
 BDT=$(( $(date -u -d '2026-11-22 00:00:00' +%s) + 1 ))
 
 # ---- the stubs --------------------------------------------------------------------------------------------------------
@@ -82,6 +82,9 @@ EOF
 #!/usr/bin/env bash
 $PWENV
 echo "fin pw-env=\$(pwenv) password-set=\$(pwset) out=\$OUT_DIR" >> "\$FX_LOG"
+# two devices in finalize.sh at once are seen as a failed mkdir
+mkdir "\$FX_LOG.finlock" 2>/dev/null || { echo "fin OVERLAP" >> "\$FX_LOG"; exit 0; }
+sleep "\${FX_FIN_SLEEP:-0}"; rmdir "\$FX_LOG.finlock"
 EOF
   # NWP-20261205-05: the gate as grapheneos-2026110200 writes it. The prompt is a log line and exit 1, so a regression
   # cannot hang on stdin. Its own decrypt-keys.* dir is left for the wrapper's sweep.
@@ -105,14 +108,32 @@ stale=$(find "$SIGN_SHM_DIR" -mindepth 1 -maxdepth 1 \( -name 'generate-release.
 echo "gen $DEV $BN password-set=$pwset password-ok=$pwok out=$OUT_DIR bdt=$BUILD_DATETIME gen-start-stale=$stale" >> "$FX_LOG"
 K=$(mktemp -d "$SIGN_SHM_DIR/generate-release.XXXXXXXX") || exit 1
 bash script/decrypt-keys || exit 1
+# FX_MEET=<n>: every signer says it is here and waits (bounded) until n of them are. Then FX_FIRST ends, and each other
+# one waits until the wrapper has recorded that end, and logs whether its own key dir is still there.
+if [ -n "${FX_MEET:-}" ]; then
+  touch "$FX_LOG.live.$DEV"
+  echo "live $DEV $(ls "$FX_LOG".live.* | wc -l)" >> "$FX_LOG"
+  i=0; until [ "$(grep -c '^live ' "$FX_LOG")" -ge "$FX_MEET" ] || [ "$i" -ge 300 ]; do sleep 0.1; i=$((i+1)); done
+  [ "$i" -lt 300 ] || echo "meet TIMEOUT $DEV" >> "$FX_LOG"
+  # FX_FIRST lingers past one finalize.sh, so a signer over the limit would be here to be counted
+  if [ "$DEV" = "$FX_FIRST" ]; then sleep 1; else
+    i=0; until grep -q "^sign-release: $FX_FIRST ended after" "$FX_OUT" || [ "$i" -ge 300 ]; do sleep 0.1; i=$((i+1)); done
+    [ -d "$K" ] && echo "key-kept $DEV" >> "$FX_LOG" || echo "key-GONE $DEV" >> "$FX_LOG"
+  fi
+  rm -f "$FX_LOG.live.$DEV"
+fi
+echo "noise of $DEV"
 R="releases/$BN/release-$DEV-$BN"; mkdir -p "$R"
 printf '{"device":"%s"}\n' "$DEV" > "$R/$DEV-manifest-$BN.json"
+echo zip > "$R/$DEV-install-$BN.zip"
+# as 2026110200, which signs behind id_ed25519; FX_GEN_NOSIG=1 is 2026121600, which looks for id_ecdsa
+[ "${FX_GEN_NOSIG:-}" = 1 ] || echo upstream > "$R/$DEV-install-$BN.zip.sig"
 [ "$DEV" = "${FX_GEN_FAIL:-}" ] && exit 1
-if [ "$DEV" = "${FX_GEN_HOLD:-}" ]; then
-  echo $$ > "$FX_HOLD_PID"; touch "$FX_READY"
-  sleep 60 & echo $! > "$FX_SLEEP_PID"; wait
-  exit 1
-fi
+case " ${FX_GEN_HOLD:-} " in *" $DEV "*)
+  [ -z "${FX_STUBBORN:-}" ] || trap '' TERM
+  sleep 60 & echo "$$ $!" > "$FX_HOLD/$DEV"; wait
+  exit 1 ;;
+esac
 rm -rf "$K"
 EOF
   cat > "$X/bin/openssl" <<'EOF'
@@ -124,6 +145,15 @@ set=no; [ "${password+x}" = x ] && set=yes
 echo "ossl $k password-set=$set" >> "$FX_LOG"
 want=$(sed -n 's/^pw=//p' "$k" | head -1)
 [ -n "${password:-}" ] && [ "$want" = "$password" ]
+EOF
+  cat > "$X/bin/ssh-keygen" <<EOF
+#!/usr/bin/env bash
+$PWENV
+z=""; k=""; prev=""
+for a in "\$@"; do [ "\$prev" = -f ] && k=\$a; prev=\$a; z=\$a; done
+echo "sshk \$1 \$2 \$3 \$4 key=\${k##*/keys/} zip=\${z##*/} pw-env=\$(pwenv)" >> "\$FX_LOG"
+[ "\${FX_SSHK_FAIL:-}" = 1 ] && { : > "\$z.sig"; exit 1; }
+echo ours > "\$z.sig"
 EOF
   cat > "$X/bin/tmux" <<'EOF'
 #!/bin/sh
@@ -202,8 +232,8 @@ world() {
   X=$(mktemp -d -p "$W" world.XXXXXX) || return 1
   RB="$X/repo/editions/endospore/build"
   mkdir -p "$RB" "$X/repo/core/vendor-common/etc/rings"
-  cp "$S" "$RB/sign-release.sh"; cp "$G" "$RB/sitting-guard.sh"
-  for d in verified-commit-guard.sh ring-for-build.sh ring-record.tsv assert-baked-ring.sh support-guard.sh keys-home.sh; do cp "$HERE/$d" "$RB/$d"; done
+  cp "$S" "$RB/sign-release.sh"; cp "$(dirname "$G")/target-files-path.sh" "$RB/"; cp "$G" "$RB/sitting-guard.sh"
+  for d in verified-commit-guard.sh ring-for-build.sh ring-record.tsv assert-baked-ring.sh support-guard.sh keys-home.sh sign-install-zip.sh; do cp "$HERE/$d" "$RB/$d"; done
   # NWP-20261124-19: the guard's directory, with only its README (never the committed markers: a real one for
   # lynx would refuse every case here).
   mkdir -p "$X/repo/editions/endospore/support-ended"; cp "$HERE/../support-ended/README" "$X/repo/editions/endospore/support-ended/"
@@ -223,10 +253,10 @@ XENV=()
 run() {
   local X="$1" IN="$2"; shift 2
   : > "$X/log"
-  env -u TMUX -u NOWHERE_RING -u NOWHERE_RING_OVERRIDE -u BUILD_DATETIME -u BUILD_NUMBER -u OUT_DIR -u password \
+  env -u TMUX -u SIGN_JOBS -u NOWHERE_RING -u NOWHERE_RING_OVERRIDE -u BUILD_DATETIME -u BUILD_NUMBER -u OUT_DIR -u password \
     PATH="$X/bin:$PATH" ENDOSPORE_TREE="$X/tree" ENDOSPORE_REPO="$X/repo" SIGN_SHM_DIR="$X/shm" TMPDIR="$TMPDIR" \
     SIGN_MIN_TMP_GIB=0 NOWHERE_OTA_STORE_CONF="$X/conf" NOWHERE_AGENT="$X/agent" FX_LOG="$X/log" FX_PWFILE="$X/pwref" \
-    FX_PS_PLANT="$X/plant" NOWHERE_KEYS_HOME="$X/keyshome" "${XENV[@]}" \
+    FX_OUT="$X/out" FX_PS_PLANT="$X/plant" NOWHERE_KEYS_HOME="$X/keyshome" "${XENV[@]}" \
     bash "$X/repo/editions/endospore/build/sign-release.sh" "$@" < "$IN" > "$X/out" 2> "$X/err"
   RC=$?
 }
@@ -254,7 +284,7 @@ case_S1() {      # two devices, one prompt, the passphrase only in generate-rele
   local X n before
   X=$(world "$1" "$2" husky frankel) || { WHY="world"; return; }; CX="$X"
   before=$(ls -A "$TMPDIR")
-  run "$X" "$X/pw" "$BN" "$(head7 "$X")" husky frankel
+  XENV=(SIGN_JOBS=1); run "$X" "$X/pw" "$BN" "$(head7 "$X")" husky frankel; XENV=()
   chk test "$RC" = 0
   n=$(grep -c -F "$PROMPT" "$X/err"); chk test "$n" = 1
   chk has "$X/log" "gen husky $BN password-set=yes password-ok=yes out=out-husky bdt=$BDT gen-start-stale=0"
@@ -263,6 +293,8 @@ case_S1() {      # two devices, one prompt, the passphrase only in generate-rele
   n=$(grep -E '^(fin|mwp) ' "$X/log" | grep -cv 'pw-env=no password-set=no'); chk test "$n" = 0
   chk has "$X/log" "lunch husky-cur-user"
   chk has "$X/log" "lunch frankel-cur-user"
+  chk lacks "$X/log" sshk                     # generate-release signed the install zip: its signature is kept
+  chk has "$X/tree/releases/$BN/release-husky-$BN/husky-install-$BN.zip.sig" upstream
   n=$(tar -tf "$X/tree/releases/$BN/manifests-$BN.tar" 2>/dev/null | sort | tr '\n' ' ')
   chk test "$n" = "frankel-manifest-$BN.json husky-manifest-$BN.json "
   chk shm_empty "$X"
@@ -274,12 +306,48 @@ case_S1o() {     # NWP-20261205-05: an older tree (-v password, /dev/shm/release
   local X n
   X=$(world "$1" "$2" husky frankel) || { WHY="world"; return; }; CX="$X"
   old_tree "$X"
-  run "$X" "$X/pw" "$BN" "$(head7 "$X")" husky frankel
+  XENV=(SIGN_JOBS=1); run "$X" "$X/pw" "$BN" "$(head7 "$X")" husky frankel; XENV=()
   chk test "$RC" = 0
   n=$(grep -c -F "$PROMPT" "$X/err"); chk test "$n" = 1
   chk has "$X/log" "gen husky $BN password-set=yes password-ok=yes out=out-husky bdt=$BDT gen-start-stale=0"
   chk has "$X/log" "gen frankel $BN password-set=yes password-ok=yes out=out-frankel bdt=$BDT gen-start-stale=0"
   chk shm_empty "$X"
+}
+case_S4() {      # NWP-20261224-36: 2026121600's strings; it signs no install zip, so sign-install-zip.sh does, without PW
+  local X n Z
+  X=$(world "$1" "$2" husky frankel) || { WHY="world"; return; }; CX="$X"
+  sed -i 's/\[\[ "\${password+defined}" = defined \]\]/[[ -v password ]]/' "$X/tree/script/decrypt-keys"
+  chk has "$X/tree/script/decrypt-keys" '[[ -v password ]]'
+  XENV=(FX_GEN_NOSIG=1); run "$X" "$X/pw" "$BN" "$(head7 "$X")" husky frankel; XENV=()
+  chk test "$RC" = 0
+  for n in husky frankel; do
+    Z="$X/tree/releases/$BN/release-$n-$BN/$n-install-$BN.zip"
+    chk has "$X/log" "sshk -Y sign -n factory images key=$n/id_ed25519 zip=$n-install-$BN.zip pw-env=no"
+    chk has "$Z.sig" ours
+  done
+  chk shm_empty "$X"
+}
+case_S5() {      # a failed ssh-keygen, then a missing key: a warning, no half signature, the device is still released
+  local X Z
+  X=$(world "$1" "$2" husky) || { WHY="world"; return; }; CX="$X"
+  Z="$X/tree/releases/$BN/release-husky-$BN/husky-install-$BN.zip"
+  XENV=(FX_GEN_NOSIG=1 FX_SSHK_FAIL=1); run "$X" "$X/pw" "$BN" "$(head7 "$X")" husky; XENV=()
+  chk test "$RC" = 0
+  chk has "$X/err" "WARNING: husky-install-$BN.zip has NO signature: ssh-keygen failed"
+  chk test ! -e "$Z.sig"
+  chk has "$X/log" "mwp husky $BN"
+  rm -f "$X/tree/keys/husky/id_ed25519"
+  XENV=(FX_GEN_NOSIG=1); run "$X" "$X/pw" "$BN" "$(head7 "$X")" husky; XENV=()
+  chk test "$RC" = 0
+  chk has "$X/err" "WARNING: husky-install-$BN.zip has NO signature: keys/husky/id_ed25519 is missing"
+  chk lacks "$X/log" sshk
+}
+case_S6() {      # the twin: build-device.sh holds the same call, at the same place
+  local n
+  n=$(awk '$0 == "bash script/generate-release.sh \"$DEV\" \"$BN\" || fail \"generate-release\"" { printf "g" }
+           $0 == "bash \"$REPO/editions/endospore/build/sign-install-zip.sh\" \"$R\" \"$DEV\" \"$BN\" \"$TREE/keys/$DEV/id_ed25519\"" { printf "s" }
+           /^bash .*make-web-package.sh" "[$]R"/ { printf "w" }' "$HERE/build-device.sh")
+  chk test "$n" = gsw
 }
 case_S3() {      # an inherited exported PW (and password) never carries the passphrase to a child (RF-001)
   local X n
@@ -410,7 +478,7 @@ case_K2() {      # a missing id_ed25519 warns and still signs
 case_X1() {      # a failing device: the other still signs, its key dirs (generate-release.*, decrypt-keys.*) swept first
   local X n
   X=$(world "$1" "$2" husky frankel) || { WHY="world"; return; }; CX="$X"
-  XENV=(FX_GEN_FAIL=husky)
+  XENV=(SIGN_JOBS=1 FX_GEN_FAIL=husky)
   run "$X" "$X/pw" "$BN" "$(head7 "$X")" husky frankel
   XENV=()
   chk test "$RC" = 1
@@ -434,33 +502,141 @@ case_X2() {      # envsetup pins another build number: that device fails, nothin
   chk has "$X/log" "gen frankel"
   chk has "$X/err" "husky: BUILD_NUMBER is '1999010100' after envsetup"
 }
-case_H1() {      # TERM to the wrapper while generate-release holds: child gone, key dirs swept, the TERM line
-  local X WPID i hp sp
-  X=$(world "$1" "$2" husky frankel) || { WHY="world"; return; }; CX="$X"
-  : > "$X/log"
+HOLD_DO=term      # what hold_term does once they hold: term, stubborn (they ignore TERM) shell (kill -9 of the signer's shell) or all
+                  # (TERM to the wrapper and to every signer's shell)
+SIGIGN=""
+pgrp() { sed 's/.*) //' "/proc/$1/stat" | cut -d' ' -f3; }
+hold_term() {    # <S> <G> <jobs> <devs that hold> <dev>...: TERM to the wrapper once every named device holds
+  local X WPID i d n alive=no STUB="" S="$1" G="$2" J="$3" HOLD="$4" P=""; shift 4
+  X=$(world "$S" "$G" "$@") || { WHY="world"; return; }; CX="$X"
+  : > "$X/log"; mkdir "$X/hold"; [ "$HOLD_DO" = stubborn ] && STUB=1
   ( exec env -u TMUX -u NOWHERE_RING -u NOWHERE_RING_OVERRIDE -u BUILD_DATETIME -u BUILD_NUMBER -u OUT_DIR -u password \
       PATH="$X/bin:$PATH" ENDOSPORE_TREE="$X/tree" ENDOSPORE_REPO="$X/repo" SIGN_SHM_DIR="$X/shm" TMPDIR="$TMPDIR" \
       SIGN_MIN_TMP_GIB=0 NOWHERE_OTA_STORE_CONF="$X/conf" NOWHERE_AGENT="$X/agent" FX_LOG="$X/log" FX_PWFILE="$X/pwref" \
-      FX_PS_PLANT="$X/plant" FX_GEN_HOLD=husky FX_READY="$X/ready" FX_HOLD_PID="$X/hold.pid" FX_SLEEP_PID="$X/sleep.pid" \
+      FX_OUT="$X/out" FX_PS_PLANT="$X/plant" FX_GEN_HOLD="$HOLD" FX_STUBBORN="$STUB" FX_HOLD="$X/hold" SIGN_JOBS="$J" \
       NOWHERE_KEYS_HOME="$X/keyshome" \
-      bash "$X/repo/editions/endospore/build/sign-release.sh" "$BN" "$(head7 "$X")" husky frankel \
+      bash "$X/repo/editions/endospore/build/sign-release.sh" "$BN" "$(head7 "$X")" "$@" \
       < "$X/pw" > "$X/out" 2> "$X/err" ) &
   WPID=$!
-  for i in $(seq 1 300); do [ -f "$X/ready" ] && break; sleep 0.1; done   # the bound only stops a hang
-  [ -f "$X/ready" ] || { kill -TERM "$WPID" 2>/dev/null; wait "$WPID"; WHY="generate-release never reached its hold"; return; }
+  set -- $HOLD
+  for i in $(seq 1 300); do n=$(cat "$X"/hold/* 2>/dev/null | wc -l); [ "$n" = "$#" ] && break; sleep 0.1; done   # the bound only stops a hang
+  [ "$n" = "$#" ] || { kill -TERM "$WPID" 2>/dev/null; wait "$WPID"; WHY="only $n of $# signers reached their hold"; return; }
   sleep 0.2
-  kill -TERM "$WPID"; wait "$WPID"; RC=$?
-  hp=$(cat "$X/hold.pid" 2>/dev/null); sp=$(cat "$X/sleep.pid" 2>/dev/null)
-  for i in $(seq 1 100); do kill -0 "$hp" 2>/dev/null || kill -0 "$sp" 2>/dev/null || break; sleep 0.1; done
-  local alive=no
-  { kill -0 "$hp" 2>/dev/null || kill -0 "$sp" 2>/dev/null; } && alive=yes
+  P=$(cat "$X"/hold/*)
+  if [ "$HOLD_DO" = shell ]; then   # its shell leads the process group of the script that holds
+    kill -KILL "$(pgrp "${P%% *}")"
+  elif [ "$HOLD_DO" = all ]; then
+    for i in "$X"/hold/*; do STUB="$STUB $(pgrp "$(cut -d' ' -f1 "$i")")"; done
+    kill -TERM $STUB "$WPID"
+  else
+    kill -TERM "$WPID"
+  fi
+  if [ "$HOLD_DO" = stubborn ]; then   # while it waits for them, a second TERM (bit 15) must be ignored
+    SIGIGN=no
+    for i in $(seq 1 30); do
+      n=$(sed -n 's/^SigIgn:[[:space:]]*//p' "/proc/$WPID/status" 2>/dev/null)
+      [ -n "$n" ] && [ $(( 0x$n & 0x4000 )) != 0 ] && { SIGIGN=yes; break; }; sleep 0.1
+    done
+  fi
+  wait "$WPID"; RC=$?
+  for i in $P; do kill -0 "$i" 2>/dev/null && alive=yes; done   # already gone when the wrapper returns
   # Whatever the verdict, no planted sleep outlives the suite.
-  [ -n "$hp" ] && kill -TERM "$hp" 2>/dev/null; [ -n "$sp" ] && kill -TERM "$sp" 2>/dev/null
-  chk test "$RC" = 143
-  chk has "$X/err" "$TERMLINE"
+  for i in $P; do kill -KILL "$i" 2>/dev/null; done
+  if [ "$HOLD_DO" != shell ]; then
+    chk test "$RC" = 143
+    chk has "$X/err" "$TERMLINE"
+  fi
   chk shm_empty "$X"
   chk test "$alive" = no
-  chk test "$(grep -c '^gen frankel' "$X/log")" = 0
+}
+case_H1() {      # TERM to the wrapper while generate-release holds: child gone, key dirs swept, the TERM line
+  hold_term "$1" "$2" 1 husky husky frankel
+  chk test "$(grep -c '^gen frankel' "$CX/log")" = 0
+}
+FOUR='husky frankel lynx tegu'
+case_H2() {      # NWP-20261224-40: the same with four signers holding, and a fifth never started
+  hold_term "$1" "$2" 4 "$FOUR" $FOUR stallion
+  chk test "$(grep -c '^gen ' "$CX/log")" = 4
+}
+
+case_H3() {      # signers that ignore TERM are killed, and a second signal cannot cut the cleanup short
+  HOLD_DO=stubborn; hold_term "$1" "$2" 4 "husky frankel" husky frankel; HOLD_DO=term
+  chk test "$SIGIGN" = yes
+}
+case_H4() {      # a signer's shell killed alone: what it ran is ended too, the device is FAILED, the other signs
+  HOLD_DO=shell; hold_term "$1" "$2" 4 husky husky frankel; HOLD_DO=term
+  chk test "$RC" = 1
+  chk has "$CX/err" "sign-release: husky FAILED (exit 137)"
+  chk grep -qxF "  frankel signed" "$CX/out"
+}
+
+case_H5() {      # TERM reaches the wrapper and every signer's shell together: what the shells ran is ended all the same
+  HOLD_DO=all; hold_term "$1" "$2" 4 "husky frankel" husky frankel; HOLD_DO=term
+}
+
+# ---- several devices at once (NWP-20261224-40) --------------------------------------------------------------------
+case_C1() {      # five devices, no knob: four at once and never five; one that ends removes no other's keys
+  local X d n
+  X=$(world "$1" "$2" $FOUR stallion) || { WHY="world"; return; }; CX="$X"
+  XENV=(FX_MEET=4 FX_FIRST=husky FX_FIN_SLEEP=0.3); run "$X" "$X/pw" "$BN" "$(head7 "$X")" $FOUR stallion; XENV=()
+  chk test "$RC" = 0
+  chk test "$(grep -c -F "$PROMPT" "$X/err")" = 1
+  chk lacks "$X/log" "meet TIMEOUT"
+  n=$(sed -n 's/^live [a-z]* //p' "$X/log" | sort -n | tail -1); chk test "$n" = 4
+  chk lacks "$X/log" "fin OVERLAP"
+  chk lacks "$X/log" key-GONE
+  chk test "$(grep -c '^key-kept ' "$X/log")" = 4
+  for d in $FOUR stallion; do
+    chk grep -qxF "  $d signed" "$X/out"
+    chk grep -qE "^sign-release: $d ended after [0-9]+ min\$" "$X/out"
+    chk grep -qE "^== $d RELEASE DONE -- " "$X/out"
+    # its output is in its own log, and only there
+    chk test "$(grep -c '^noise of ' "$X/tree/releases/$BN/sign-$d.log")" = 1
+    chk has "$X/tree/releases/$BN/sign-$d.log" "noise of $d"
+    chk test "$(stat -c %a "$X/tree/releases/$BN/sign-$d.log")" = 600
+  done
+  chk lacks "$X/out" "noise of"
+  chk test "$(tar -tf "$X/tree/releases/$BN/manifests-$BN.tar" | wc -l)" = 5
+  chk shm_empty "$X"
+  chk test "$(grep -E '^(fin|mwp) ' "$X/log" | grep -cv 'pw-env=no password-set=no')" = 0
+  chk test "$(cat "$X/out" "$X/err" "$X/tree/releases/$BN"/sign-*.log | grep -cF -- "$FXPW")" = 0
+}
+case_C2() {      # one of four fails while the others sign: they go on, keep their keys, and it alone is FAILED
+  local X d
+  X=$(world "$1" "$2" $FOUR) || { WHY="world"; return; }; CX="$X"
+  XENV=(FX_MEET=4 FX_FIRST=frankel FX_GEN_FAIL=frankel); run "$X" "$X/pw" "$BN" "$(head7 "$X")" $FOUR; XENV=()
+  chk test "$RC" = 1
+  chk lacks "$X/log" key-GONE
+  chk test "$(grep -c '^key-kept ' "$X/log")" = 3
+  chk has "$X/err" "sign-release: frankel FAILED (exit 1)"
+  chk has "$X/err" "    frankel | noise of frankel"
+  chk grep -qxF "  frankel FAILED" "$X/out"
+  for d in husky lynx tegu; do chk grep -qxF "  $d signed" "$X/out"; done
+  chk test "$(tar -tf "$X/tree/releases/$BN/manifests-$BN.tar" | sort | tr '\n' ' ')" = "husky-manifest-$BN.json lynx-manifest-$BN.json tegu-manifest-$BN.json "
+  chk shm_empty "$X"
+}
+case_C3() {      # SIGN_JOBS: a bad value is a usage error; 1 signs one after another
+  local X j
+  X=$(world "$1" "$2" husky frankel) || { WHY="world"; return; }; CX="$X"
+  for j in 0 10 x 2x; do
+    XENV=(SIGN_JOBS="$j"); run "$X" "$X/pw" "$BN" "$(head7 "$X")" husky frankel; XENV=()
+    chk test "$RC" = 2; chk noprompt "$X"
+  done
+  XENV=(SIGN_JOBS=1); run "$X" "$X/pw" "$BN" "$(head7 "$X")" husky frankel; XENV=()
+  chk test "$RC" = 0
+  chk test "$(grep -E '^(gen|mwp) ' "$X/log" | cut -d' ' -f1,2 | tr '\n' ' ')" = "gen husky mwp husky gen frankel mwp frankel "
+}
+case_C4() {      # the free space asked for grows with the devices signed at once: 35 GiB holds two, not four
+  local X
+  X=$(world "$1" "$2" $FOUR) || { WHY="world"; return; }; CX="$X"
+  printf '#!/bin/sh\necho "Filesystem 1024-blocks Used Available Capacity Mounted on"\necho "x 1 1 36700160 1%% /"\n' > "$X/bin/df"; chmod +x "$X/bin/df"
+  XENV=(SIGN_MIN_TMP_GIB=); run "$X" "$X/pw" --preflight-only "$BN" "$(head7 "$X")" husky frankel
+  chk test "$RC" = 0
+  run "$X" "$X/pw" --preflight-only "$BN" "$(head7 "$X")" $FOUR
+  chk test "$RC" = 1
+  chk has "$X/out" "has 35 GiB free, the sitting needs 50"
+  XENV=(SIGN_MIN_TMP_GIB= SIGN_JOBS=1); run "$X" "$X/pw" --preflight-only "$BN" "$(head7 "$X")" $FOUR; XENV=()
+  chk test "$RC" = 0
 }
 
 # ---- --preflight-only (NWP-20261202-14): the PREFLIGHT line grammar the Release Desk reads ----------------------------
@@ -679,6 +855,9 @@ plain() {
   WHY=""; case_S1 "$SIGN" "$GUARD"; report "S1 two devices: one prompt, password only for generate-release, one bundle, key dirs swept"
   WHY=""; case_S1o "$SIGN" "$GUARD"; report "S1o an older tree's strings (-v password, /dev/shm/release_keys.) are still recognised: both devices sign"
   WHY=""; case_S3 "$SIGN" "$GUARD"; report "S3 an inherited exported PW or password reaches no child"
+  WHY=""; case_S4 "$SIGN" "$GUARD"; report "S4 a 2026121600 tree signs no install zip: ours is signed with id_ed25519, once per device"
+  WHY=""; case_S5 "$SIGN" "$GUARD"; report "S5 an install zip that cannot be signed warns, leaves no half signature, and the device is released"
+  WHY=""; case_S6; report "S6 build-device.sh --release signs the install zip too, after generate-release and before make-web-package"
   WHY=""; case_S2 "$SIGN" "$GUARD"; report "S2 an explicit out dir is the one signed"
   WHY=""; case_P1 "$SIGN" "$GUARD"; report "P1 a wrong passphrase on the second device's key: nothing signed, the key named"
   WHY=""; case_P2 "$SIGN" "$GUARD"; report "P2 an empty passphrase is refused before any key is tried"
@@ -690,6 +869,14 @@ plain() {
   WHY=""; case_X1 "$SIGN" "$GUARD"; report "X1 a failing device: the other signs after its key dir is swept; exit 1"
   WHY=""; case_X2 "$SIGN" "$GUARD"; report "X2 envsetup pinning another BN fails that device before generate-release"
   WHY=""; case_H1 "$SIGN" "$GUARD"; report "H1 TERM mid-signing: child gone, key dirs swept, the TERM line"
+  WHY=""; case_H2 "$SIGN" "$GUARD"; report "H2 TERM with four signers at work: all gone, key dirs swept, the fifth never started"
+  WHY=""; case_H3 "$SIGN" "$GUARD"; report "H3 signers that ignore TERM are killed, and a second signal cannot cut the cleanup short"
+  WHY=""; case_H4 "$SIGN" "$GUARD"; report "H4 a signer's shell killed alone: what it ran is ended too, the other device signs"
+  WHY=""; case_H5 "$SIGN" "$GUARD"; report "H5 TERM to the wrapper and every signer's shell together: what the shells ran is ended too"
+  WHY=""; case_C1 "$SIGN" "$GUARD"; report "C1 five devices: four at once, never five; finalize one at a time; one that ends removes no other's keys"
+  WHY=""; case_C2 "$SIGN" "$GUARD"; report "C2 one of four fails: the others go on with their keys and sign, it alone is FAILED"
+  WHY=""; case_C3 "$SIGN" "$GUARD"; report "C3 a bad SIGN_JOBS is a usage error; SIGN_JOBS=1 signs one after another"
+  WHY=""; case_C4 "$SIGN" "$GUARD"; report "C4 the free space asked for grows with the devices signed at once"
   WHY=""; case_PF1 "$SIGN" "$GUARD"; report "PF1 --preflight-only, all pass: one OK line per check, PASS, exit 0, no prompt, nothing signed"
   WHY=""; case_PF2 "$SIGN" "$GUARD"; report "PF2 --preflight-only, one wrong build number: one FAIL line, REFUSED 1, exit 1"
   WHY=""; case_PF3 "$SIGN" "$GUARD"; report "PF3 --preflight-only, a wrong commit: FAIL - commit, the run goes on; normal mode exits 2 first"
@@ -726,6 +913,7 @@ convict() {      # <id> <sign-src> <guard-src>: runs the signature case and sets
     M1) case_P2 "$S" "$G"; if [ -z "$WHY" ]; then VERDICT=SURVIVED; elif lacks "$CX/err" "empty passphrase -- refusing" && grep -q '^ossl ' "$CX/log"; then VERDICT=CONVICTED; else VERDICT=BROKEN; fi ;;
     M2) case_S1 "$S" "$G"; if [ -z "$WHY" ]; then VERDICT=SURVIVED; elif grep -E '^(fin|mwp) ' "$CX/log" | grep -q 'pw-env=yes'; then VERDICT=CONVICTED; else VERDICT=BROKEN; fi ;;
     M12) case_S3 "$S" "$G"; if [ -z "$WHY" ]; then VERDICT=SURVIVED; elif grep -E '^(fin|mwp) ' "$CX/log" | grep -q 'pw-env=yes'; then VERDICT=CONVICTED; else VERDICT=BROKEN; fi ;;
+    M31) case_S4 "$S" "$G"; if [ -z "$WHY" ]; then VERDICT=SURVIVED; elif [ "$RC" = 0 ] && lacks "$CX/log" sshk; then VERDICT=CONVICTED; else VERDICT=BROKEN; fi ;;
     M3) case_P1 "$S" "$G"; if [ -z "$WHY" ]; then VERDICT=SURVIVED; elif grep -q '^gen ' "$CX/log"; then VERDICT=CONVICTED; else VERDICT=BROKEN; fi ;;
     M4|M9|M7|M8|M10|M23|M24)
         case "$M" in M4) c=F1 ;; M9) c=G1 ;; M7) c=R1 ;; M8) c=R5 ;; M10) c=R4 ;; M23) c=G1 ;; M24) c=G2 ;; esac
@@ -742,6 +930,15 @@ convict() {      # <id> <sign-src> <guard-src>: runs the signature case and sets
     M26|M27) case_S1o "$S" "$G"; if [ -z "$WHY" ]; then VERDICT=SURVIVED
          elif [ "$RC" = 1 ] && has "$CX/err" "an upstream sync changed the password gate or the key dir" && noprompt "$CX"; then VERDICT=CONVICTED; else VERDICT=BROKEN; fi ;;
     M6) case_H1 "$S" "$G"; if [ -z "$WHY" ]; then VERDICT=SURVIVED; elif lacks "$CX/err" "$TERMLINE"; then VERDICT=CONVICTED; else VERDICT=BROKEN; fi ;;
+    M32) case_C1 "$S" "$G"; if [ -z "$WHY" ]; then VERDICT=SURVIVED; elif has "$CX/log" key-GONE; then VERDICT=CONVICTED; else VERDICT=BROKEN; fi ;;
+    M33) case_C1 "$S" "$G"; if [ -z "$WHY" ]; then VERDICT=SURVIVED; elif has "$CX/log" "fin OVERLAP"; then VERDICT=CONVICTED; else VERDICT=BROKEN; fi ;;
+    M34) case_C1 "$S" "$G"; if [ -z "$WHY" ]; then VERDICT=SURVIVED; elif grep -q '^live [a-z]* 5$' "$CX/log"; then VERDICT=CONVICTED; else VERDICT=BROKEN; fi ;;
+    M35) case_H2 "$S" "$G"; if [ -z "$WHY" ]; then VERDICT=SURVIVED; elif has "$CX/err" "$TERMLINE" && [ "$RC" = 143 ]; then VERDICT=CONVICTED; else VERDICT=BROKEN; fi ;;
+    M38) case_H3 "$S" "$G"; if [ -z "$WHY" ]; then VERDICT=SURVIVED; elif [ "$SIGIGN" = no ] && [ "$RC" = 143 ]; then VERDICT=CONVICTED; else VERDICT=BROKEN; fi ;;
+    M39) case_H4 "$S" "$G"; if [ -z "$WHY" ]; then VERDICT=SURVIVED; elif [ "$WHY" = "test yes = no" ] && [ "$RC" = 1 ]; then VERDICT=CONVICTED; else VERDICT=BROKEN; fi ;;
+    M40) case_H5 "$S" "$G"; if [ -z "$WHY" ]; then VERDICT=SURVIVED; elif [ "$WHY" = "test yes = no" ] && [ "$RC" = 143 ]; then VERDICT=CONVICTED; else VERDICT=BROKEN; fi ;;
+    M36) case_C4 "$S" "$G"; if [ -z "$WHY" ]; then VERDICT=SURVIVED; elif [ "$RC" = 0 ] && has "$CX/out" "PREFLIGHT${TAB}PASS"; then VERDICT=CONVICTED; else VERDICT=BROKEN; fi ;;
+    M37) case_C1 "$S" "$G"; if [ -z "$WHY" ]; then VERDICT=SURVIVED; elif has "$CX/out" "noise of"; then VERDICT=CONVICTED; else VERDICT=BROKEN; fi ;;
     M13) case_KH1 "$S" "$G"; if [ -z "$WHY" ]; then VERDICT=SURVIVED; elif has "$CX/err" "keys/husky/*.pk8 is MISSING"; then VERDICT=CONVICTED; else VERDICT=BROKEN; fi ;;
     M15) case_PF1 "$S" "$G"; if [ -z "$WHY" ]; then VERDICT=SURVIVED; elif has "$CX/err" "$PROMPT" || grep -q '^ossl ' "$CX/log"; then VERDICT=CONVICTED; else VERDICT=BROKEN; fi ;;
     M16) case_PF4 "$S" "$G"; if [ -z "$WHY" ]; then VERDICT=SURVIVED; elif [ "$RC" = 0 ] && pf_has "$CX/out" OK - session; then VERDICT=CONVICTED; else VERDICT=BROKEN; fi ;;
@@ -861,6 +1058,17 @@ EOF
   mutant M29 guard 'for (p in uppid) if (ucomm[p] == "gpg-agent" && (uppid[p] == 1 || (uppid[p] in um))) ok[p] = 1' \
     'for (p in uppid) if (ucomm[p] == "gpg-agent") ok[p] = 1'
   mutant M30 guard 'for (p in uppid) if (ucomm[p] == "dbus-daemon" && (uppid[p] in um)) ok[p] = 1' ''
+  mutant M31 sign 'NOTE=$(bash "$B/sign-install-zip.sh" "$R" "$DEV" "$BN" "$TREE/keys/$DEV/id_ed25519" 2>&1)' 'NOTE=""'
+  # NWP-20261224-40: several devices at once
+  mutant M32 sign '[ "${#RUN[@]}" -gt 0 ] || sweep_keys' 'sweep_keys'
+  mutant M33 sign 'flock 9 || die "$DEV: the tree lock FAILED"' ':'
+  mutant M34 sign 'while [ "${#RUN[@]}" -ge "$JOBS" ]; do reap_signers; done' ':'
+  mutant M35 sign 'groups="$(jobs -p) ${!RUN[*]}"' 'groups=$(jobs -p | head -1)'
+  mutant M40 sign 'groups="$(jobs -p) ${!RUN[*]}"' 'groups=$(jobs -p)'
+  mutant M36 sign 'MIN_GIB="${SIGN_MIN_TMP_GIB:-$(( 10 + 10 * JOBS ))}"' 'MIN_GIB="${SIGN_MIN_TMP_GIB:-20}"'
+  mutant M38 sign "trap '' HUP INT TERM" ':'
+  mutant M39 sign 'end_groups "$p"   # a signer'"'"'s shell killed alone (kill -9, out of memory) leaves generate-release running' ':'
+  mutant M37 sign '( trap - EXIT INT TERM HUP; exec 4>&1 5>&2 > "$LOGS/sign-$1.log" 2>&1; sign_one "$1" "$2" ) </dev/null &' '( trap - EXIT INT TERM HUP; exec 4>&1 5>&2; sign_one "$1" "$2" ) </dev/null &'
 }
 
 echo "test-sign-release.sh (shells:$SHELLS)"

@@ -30,11 +30,20 @@
 #       when it is non-null, catches the tagged insert's Throwable, and ends in the untagged insert(uri, v), outside
 #       that catch.
 #
+# Then it RUNS the shipped deliverMms (DeliverMmsCases: the methods cut out of TelIngest.java by name) against a model of the
+# message provider that stops the app at any question. The sealed copy of a message goes once mmsExists finds it, so a
+# delivery that was cut off must not leave a message that is found and not whole:
+#   R1  a delivery stopped at any question leaves no message that is found and not whole.
+#   R2  the next delivery of the same sealed copy leaves the message whole, once.
+#   R3  a message that is delivered again is there once, with one notice.
+#   R4  a message whose row did not take its id is not reported as delivered; the next delivery leaves it whole, once.
+#   R5  what a cut-off delivery left goes before the conversation is looked up: a thread without a message may go.
+#
 # It needs a JDK and perl, and it FAILS when there is none: a Java suite that skips without one would read green on a
 # runner that never ran it. javac/java come from PATH, then the build VM's prebuilt JDK 21.
 #
 # --mutate re-runs it against broken copies of MmsIngestPlan.java and TelIngest.java, each of which must FAIL a named
-# check (X1-X17). A mutant that does not apply (INERT) or does not compile (BROKEN) counts as a failure, never a pass.
+# check (X1-X23). A mutant that does not apply (INERT) or does not compile (BROKEN) counts as a failure, never a pass.
 #
 #   bash test-mms-ingest-plan-java.sh            # the cases and the source checks
 #   bash test-mms-ingest-plan-java.sh --mutate   # ... plus the mutants
@@ -275,13 +284,49 @@ wiring() {
     exit $bad;' "$1/$CH/TelIngest.java"
 }
 
-# check <root>: 0 pass, 1 a failed case or check, 3 the cases did not compile. A failed case still runs the wiring.
+# cutm <file> <declaration>: one method of the source, from its declaration to its closing brace, without "private".
+cutm() {
+  awk -v s="    $2" 'index($0, s) == 1 { on = 1 } on { print } on && (/^    }$/ || /^    [^ ].*[{].*}$/) { exit }' "$1" |
+    sed '1s/^    private /    /'
+}
+
+# delivery <root>: R1-R5, <root>'s deliverMms and what it calls against the provider model. 3 when it does not compile.
+delivery() {
+  local d t="$1/$CH/TelIngest.java" m
+  d=$(mktemp -d -p "$W")
+  {
+    printf '%s\n' 'package com.nowhere.chooser;' 'import android.content.ContentValues;' 'import android.content.Context;' \
+      'import android.database.Cursor;' 'import android.net.Uri;' 'final class TelIngest {' \
+      '    static final java.util.List<String> notices = new java.util.ArrayList<>();' \
+      '    static boolean canReadMessages(Context ctx) { return true; }' \
+      '    static void postRoamedMessageNotice(Context ctx, String tag, String from, String subject, String preview,' \
+      '                                        String mediaLabel, long when) { notices.add(tag); }'
+    grep -E '^    static final int (DONE|INSERT|RETRY) = ' "$t"
+    for m in 'static int rowStep(' 'static String noticeTag(' 'private static boolean deliverMms(' \
+             'static boolean insertMmsPart(' 'static boolean stored(' 'private static Uri insertChild(' \
+             'private static void deleteMmsParts(' 'private static String mmsKey(' 'private static String mmsHalfKey(' \
+             'private static void dropHalfMms(' 'private static boolean nameMms(' 'static String mmsK2Key(' \
+             'private static Boolean mmsExists('; do cutm "$t" "$m"; done
+    echo '}'
+  } > "$d/TelIngest.java"
+  { printf '%s\n' 'package com.nowhere.chooser;' 'final class MmsText {'; cutm "$ROOT/$CH/MmsText.java" 'static boolean storedAsText('
+    echo '}'; } > "$d/MmsText.java"
+  "$JAVAC" -J-Djava.io.tmpdir="$W" -encoding UTF-8 -d "$d/out" "$d/TelIngest.java" "$d/MmsText.java" \
+    "$1/$CH/MmsIngestPlan.java" "$ROOT/$CH/TelSub.java" "$ROOT/$CH/TelSeen.java" "${CASES%/*}/DeliverMmsCases.java" \
+    $(find "${CASES%/*}/stubs" -name '*.java') || return 3
+  "$JAVA" -Djava.io.tmpdir="$W" -cp "$d/out" com.nowhere.chooser.DeliverMmsCases
+}
+
+# check <root>: 0 pass, 1 a failed case or check, 3 the cases did not compile. A failed case still runs the rest.
 check() {
   local rc=0 crc
   cases "$1"; crc=$?
   [ "$crc" -eq 3 ] && return 3
   [ "$crc" -eq 0 ] || rc=1
   wiring "$1" || rc=1
+  delivery "$1"; crc=$?
+  [ "$crc" -eq 3 ] && return 3
+  [ "$crc" -eq 0 ] || rc=1
   return "$rc"
 }
 
@@ -324,4 +369,10 @@ mut "X14 the part call under id passes TelSub.NO_SUB" "$TI" 's/(insertMmsPart\(c
 mut "X15 insertChild returns the tagged result even when null" "$TI" 's/if \(u != null\) return u;/return u;/' S7 || fails=$((fails+1))
 mut "X16 sub_id put on v itself" "$TI" 's/tagged\.put\("sub_id", sub\);/v.put("sub_id", sub);/' S7 || fails=$((fails+1))
 mut "X17 sub_id put on the copy after its insert" "$TI" 's/(tagged\.put\("sub_id", sub\);)(\s*)(Uri u = ctx\.getContentResolver\(\)\.insert\(uri, tagged\);)/$3$2$1/' S7 || fails=$((fails+1))
+mut "X18 the message carries its own id from its insert on" "$TI" 's/pdu\.put\("m_id", mmsHalfKey\(when\)\);/pdu.put("m_id", mmsKey(when));/' R1 || fails=$((fails+1))
+mut "X19 the message takes its own id before its parts" "$TI" 's/( +)(if \(!nameMms\(ctx, id, when\)\) return false;)[^\n]*\n//; s/(long id = android\.content\.ContentUris\.parseId\(mmsUri\);)/$1 if (!nameMms(ctx, id, when)) return false;/' R1 || fails=$((fails+1))
+mut "X20 the rest of a cut-off delivery stays" "$TI" 's/ +dropHalfMms\(ctx, when\);\n//' R2 || fails=$((fails+1))
+mut "X21 the message never takes its own id" "$TI" 's/ +if \(!nameMms\(ctx, id, when\)\) return false;[^\n]*\n//' R2 || fails=$((fails+1))
+mut "X22 a refused id taken for a delivery" "$TI" 's/if \(!nameMms\(ctx, id, when\)\) return false;/nameMms(ctx, id, when);/' R4 || fails=$((fails+1))
+mut "X23 the conversation is looked up beside the rest of a cut-off delivery" "$TI" 's/ +dropHalfMms\(ctx, when\);\n//; s/( +)(Uri mmsUri = ctx)/$1dropHalfMms(ctx, when);\n$1$2/' R5 || fails=$((fails+1))
 [ "$fails" -eq 0 ] && echo "== all mutations convicted" || { echo "== $fails mutation(s) not convicted"; exit 1; }

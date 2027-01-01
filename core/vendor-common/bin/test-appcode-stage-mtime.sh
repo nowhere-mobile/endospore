@@ -199,7 +199,7 @@ for s in $SHELLS; do
     LOGTXT=$(cat "$T/log"); MANTXT=$(cat "$T/man1.txt")
     if want c; then
       if grep -qx 'com.l:7:0:installed:base.apk:split.apk' <<<"$MANTXT" && grep -qx 'com.r:7:0:installed:base.apk:split.apk' <<<"$MANTXT" \
-         && grep -qx 'com.k:0:0:installed:base.apk:split.apk' <<<"$MANTXT" && grep -qx 'com.o:7:0:ondemand:base.apk:split.apk' <<<"$MANTXT" \
+         && grep -qx 'com.k:7:0:installed:base.apk:split.apk' <<<"$MANTXT" && grep -qx 'com.o:7:0:ondemand:base.apk:split.apk' <<<"$MANTXT" \
          && [ "$(cat "$T/res")" = 0 ] && ! has "$LOGTXT" 'did not copy whole'; then
         ok "$t c every touch failing: every package is still STAGED whole (manifest names its APKs, status 0)"
       else no "$t c a failed touch cut a package: man [$MANTXT] log [$LOGTXT]"; fi

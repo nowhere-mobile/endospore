@@ -95,6 +95,7 @@ func profileRefV2(name, passphrase string) string {
 	mac.Write([]byte("nowhere-ref-v2"))
 	p := hex.EncodeToString(mac.Sum(nil))
 	noteWriteAuth(p, writeAuthOfKey(k))
+	noteReadProof(name, passphrase, p) // NWP-20270107-37: a running storage read drops it when its session has ended
 	return p
 }
 
@@ -156,6 +157,7 @@ func deriveKeyUncached(name, secret string) []byte {
 // rather than zeroing the slices: callers may still hold them. Go does not zero freed memory, so this drops live
 // references only.
 func deriveKeyForget() {
+	keyForgets.Add(1) // NWP-20270107-37: before the maps empty, so a storage read that puts a key back later sees it moved
 	deriveKeyMu.Lock()
 	deriveKeyCache = map[string][]byte{}
 	deriveKeyMu.Unlock()
@@ -500,6 +502,17 @@ type vault struct {
 	PortRoot    *portRoot  `json:"port_root,omitempty"`   // NWP-20261223-09: the portable Keystore key-root envelope (portable_root.go) -- DK-only without a security key, else one record per key with its own clear assertion metadata, which this Sig covers. omitempty keeps a head without it byte-identical; an image older than this field cannot verify a head that carries it, as for Relay
 }
 
+// olderManifests is the manifests of the vault's own older versions.
+func (v *vault) olderManifests() map[string]bool {
+	out := make(map[string]bool, len(v.History))
+	for _, s := range v.History {
+		if s.Manifest != "" {
+			out[s.Manifest] = true
+		}
+	}
+	return out
+}
+
 // carryForward copies the fields that must survive a vault REBUILD, and exists because the two
 // credential-change paths are not symmetric: rotateVault MUTATES the vault it read (so every field it does
 // not touch survives for free), while recoverVault BUILDS A NEW ONE with buildVault and hand-carries. Every
@@ -764,9 +777,13 @@ func kekRecovery(name string, entropy []byte) []byte {
 // keeps it slow even if se_secret ever leaks. The SE device delivers se_secret via NOWHERE_SE_SECRET (hex);
 // it is never persisted by the agent. See docs/se-binding.md (E.3b).
 func kekSE(name, pass string, seSecret []byte) []byte {
+	kekSERuns.Add(1)
 	salt := sha256.Sum256(append([]byte("nowhere-se-salt:"+name+"\x00"), seSecret...))
 	return argon2.IDKey([]byte(pass), salt[:], 1, 64*1024, 4, 32)
 }
+
+// kekSERuns counts kekSE runs, one Argon2id each (nothing memoises them). Only tests read it (NWP-20270108-04).
+var kekSERuns atomic.Int64
 
 // seDK tries to open DK from a vault's secure-element slot using the se_secret this device supplied via
 // NOWHERE_SE_SECRET (hex). Returns nil when no se_secret is set or no `se` slot opens -- so callers fall
@@ -896,6 +913,36 @@ func signVault(v *vault, dk []byte) {
 	mac.Write(serializeVault(v)) // canonical: the header with Sig=""
 	v.Sig = base64.StdEncoding.EncodeToString(mac.Sum(nil))
 }
+
+// vaultBlob is the ONE function that turns a vault into the bytes a head names (NWP-20270108-15): it signs v under dk
+// (v.Sig is set on the caller's object) and serializes it. dk is the vault's own key: the DK, or for a scope vault
+// the scope key. (name, pass) are the values that will OPEN the published vault: the new passphrase in a credential
+// change, and the scoped name (`name#scope`) for a scope vault. Today they reach only the test hook, the bytes are
+// the clear header and the error is always nil; the sealed header (docs/rotating-head-names-design.md §4.4) needs
+// them for its outer slot layer.
+//
+// Call it ONCE per publish and reuse the hash postBlob returned. The sealed header draws a random nonce, so a second
+// call for the same publish would give the head and the recovery ref two different blobs. TestVaultBlobEverySite
+// names every caller.
+func vaultBlob(v *vault, dk []byte, name, pass string) ([]byte, error) {
+	signVault(v, dk)
+	out := serializeVault(v)
+	if vaultBlobHook != nil {
+		vaultBlobHook(v, dk, name, pass, out)
+	}
+	return out, nil
+}
+
+// mustVaultBlob is vaultBlob for a publisher inside a bracket: an error panics as a failed postBlob does, so the
+// bracket aborts and nothing lands.
+func mustVaultBlob(v *vault, dk []byte, name, pass string) []byte {
+	b, err := vaultBlob(v, dk, name, pass)
+	check(err)
+	return b
+}
+
+// vaultBlobHook is a test's record of every vaultBlob call; nil in production.
+var vaultBlobHook func(v *vault, dk []byte, name, pass string, out []byte)
 
 func verifyVault(v *vault, dk []byte) bool {
 	want := v.Sig
@@ -1186,6 +1233,20 @@ func resolveKeyHeadSEWith(base, name, pass string, seSecret []byte, memo refProb
 		checkRollback(profileRefV2(name, pass), v.Version) // #80: anchor keyed by the stable v2 ref (matches bumpAnchor)
 		return dk, headBlobGet(base, v.Manifest), head, true
 	}
+	// NWP-20270108-09: a scope's raw head may be an envelope that names the manifest blob
+	// (docs/rotating-head-names-design.md 12.2). A refused one is damage and stops here: ok=false would say that there is
+	// no profile. The returned head stays the ref's value, which the receipt and the stale checks compare.
+	if isHeadEnvelope(blob) {
+		if receiptBaseName(name) == name {
+			fail("head envelope at a profile's own head -- refused") // only the caller's name tells: a profile may be called a#b
+		}
+		k := deriveKey(name, pass)
+		_, manifest, err := openHeadEnvelope(name, blob, k)
+		if err != nil {
+			fail("head envelope refused -- the store served a damaged head")
+		}
+		return k, headBlobGet(base, manifest), head, true
+	}
 	return deriveKey(name, pass), blob, head, true // legacy: the head blob IS the sealed manifest; DK == old key
 }
 
@@ -1229,7 +1290,7 @@ func resolveKeyHeadForLoginWith(base, name, pass string, memo refProbeMemo) (key
 	if !ok || strings.IndexByte(name, '#') >= 0 {
 		return
 	}
-	if loginFenceArmed(base, name, pass, head) {
+	if loginFenceArmed(base, name, pass, key, head) {
 		// NWP-20260921-06: the FULL arm set, not sealFenceRefKeys. A marker the arm writes and the lift
 		// misses strands that one ref fenced for the whole boot -- see loginLiftRefs.
 		if liftSealFence(loginLiftRefs(base, name, pass, key, head)) {
@@ -1320,8 +1381,7 @@ func createVaultWalletProg(base, name, pass, walletPath string, notOurs bool, pr
 		// for a scope to exist -- and that is exactly the "wrote down my 12 words, then lost the phone" user.
 		// Derived, never observed: an unused suffix simply names a ref that resolves to nothing.
 		v.Scopes = sealScopeIndex(dk, deriveScopeIndex(name, pass, dk))
-		signVault(v, dk)
-		vh := postBlob(base, serializeVault(v))
+		vh := postBlob(base, mustVaultBlob(v, dk, name, pass))
 		putHeadSingle(base, name, pass, vh) // NWP-20260906-02: the ACCOUNT head, never this unit's -- see putHeadSingle
 		putRef(base, v.RecoveryRef, vh)
 	})
@@ -1356,13 +1416,12 @@ func migrateVault(base, name, pass string) (string, bool) {
 	v.Version = 1
 	ensureTelephonyKeypair(v, dk)                                   // #135: a migrated (legacy->vault) profile also gets a telephony keypair
 	v.Scopes = sealScopeIndex(dk, deriveScopeIndex(name, pass, dk)) // NWP-20260915-02: and its scope index
-	signVault(v, dk)
 	// NWP-20260915-06: same missing bracket as enrollSE above, with a quieter failure. In cap mode this
 	// panicked, and the LOGIN caller wraps it in `defer func(){ recover() }()` -- so a legacy profile on a
 	// managed device simply never became a vault, with no error anywhere. It therefore never got a recovery
 	// code and, since NWP-20260915-02, never got a scope index either.
 	vd := capWrite(name, pass, dk, func() {
-		vh := postBlob(base, serializeVault(v))
+		vh := postBlob(base, mustVaultBlob(v, dk, name, pass))
 		putHeadSingle(base, name, pass, vh) // NWP-20260906-02: the ACCOUNT head, never this unit's -- see putHeadSingle
 		putRef(base, v.RecoveryRef, vh)
 	})
@@ -1459,8 +1518,17 @@ func migrateRestoreReceipts(name, oldpass, newpass, newHead string) {
 		// without a receipt (the no-head sentinel, a failed receipt write). A rename keeps the bytes and leaves no
 		// old file; a missing source makes no destination, so a scope with no roster still gets none. A failed
 		// move is silent here, as a failed receipt move is: the carry then skips and says so.
+		// NWP-20261224-37: the after-gate marker and the two lists beside it, before the login roster. Without them the
+		// next #media save took the session for one whose restore was complete, and dropped every photo still on its
+		// way from the stored list as deleted here. The marker goes first: cut off in between, a marker without its
+		// roster refuses the save, and a roster without its marker loses files. A lander that runs keeps writing under
+		// the old name, so a photo that lands later and is deleted here comes back once.
+		_ = os.Rename(aftergateFile(oldRef), aftergateFile(newRef))
+		_ = os.Rename(landedRosterFile(oldRef), landedRosterFile(newRef))
+		_ = os.Rename(corruptRosterFile(oldRef), corruptRosterFile(newRef))
 		_ = os.Rename(walkedRosterFile(oldRef), walkedRosterFile(newRef))
 		_ = os.Rename(loginRosterFile(oldRef), loginRosterFile(newRef))
+		_ = os.Rename(rosterCopyFile(oldRef), rosterCopyFile(newRef)) // NWP-20270107-20: the list that roster names
 		if !haveRestoreReceipt(oldRef) {
 			return
 		}
@@ -1595,6 +1663,7 @@ func rotateVaultOnce(base, name, oldpass, newpass string, seSecret []byte, walle
 	if dk == nil {
 		return 0, errors.New("pass slot won't unwrap")
 	}
+	hd.readRecoveryRef(base, v) // NWP-20270108-02: only now, from the vault dk opened; capHoldHead needs it
 	// NWP-20260906-05: REFUSE rather than half-revoke. This rotation can only reach the heads THIS unit
 	// writes. Another lineage keeps its own vault, whose `pass` slot still wraps the same DK under the
 	// OLD passphrase -- and cross-lineage credential sync (#91 slice "credential-sync") is unbuilt. It
@@ -1805,8 +1874,7 @@ func rotateVaultOnce(base, name, oldpass, newpass string, seSecret []byte, walle
 			nidx[scopeSsaidKey] = ssaidRec(ssaidUserKey(deriveKey(name, oldpass)))
 		}
 		v.Scopes = sealScopeIndex(dk, nidx)
-		signVault(v, dk) // ...now that Scopes is final
-		vh := postBlob(base, serializeVault(v))
+		vh := postBlob(base, mustVaultBlob(v, dk, name, newpass)) // ...now that Scopes is final
 		publishedHead = vh
 		putHead(base, name, newpass, vh) // writes the v2 head for the NEW pass + tombstones its legacy ref
 		// NWP-20260906-10: ...BUT WITH #91 ON, THAT PUTHEAD WRITES ONLY THIS UNIT'S HEAD, so nothing would
@@ -1823,8 +1891,7 @@ func rotateVaultOnce(base, name, oldpass, newpass string, seSecret []byte, walle
 			if av, isV := parseVault(accOld); isV {
 				av.Slots, av.Hardened, av.Pin = v.Slots, v.Hardened, v.Pin
 				av.Version++
-				signVault(av, dk)
-				putHeadSingle(base, name, newpass, postBlob(base, serializeVault(av)))
+				putHeadSingle(base, name, newpass, postBlob(base, mustVaultBlob(av, dk, name, newpass)))
 			}
 		}
 		// ...and the ACCOUNT DIRECTORY, which accountDirRef keys on (name, pass) too. Un-migrated it is
@@ -2189,8 +2256,7 @@ func recoverVault(base, name, mnemonic, newpass string) (err error) {
 			nv.Scopes = sealScopeIndex(dk, nidx)
 			recSuperseded = sup
 		}
-		signVault(nv, dk) // ...now that Scopes is final
-		vh := postBlob(base, serializeVault(nv))
+		vh := postBlob(base, mustVaultBlob(nv, dk, name, newpass)) // ...now that Scopes is final
 		// NWP-20261116-06: THE RECOVERY REF FIRST, the gate armed above. It moved here from after the heads, so
 		// a refusal of it withholds them too: at the flush (capExpectGate), and here, where putRef refuses at
 		// once (direct mode, or a seal landed since the re-read in cap mode). Either way nothing under the new
@@ -2369,6 +2435,24 @@ func openVaultHead(base, name, pass string) (*vault, bool) {
 	return parseVault(headBlobGet(base, val))
 }
 
+// openVaultHeadVerified is openVaultHead for a caller that reads the scope index or another field it acts on
+// (NWP-20270108-11): false also for a vault whose signature dk does not verify, so the caller answers as for a head
+// it could not read. An OLDER index of the same profile still opens under dk, so opening it proves nothing about the
+// head it sits in: put back, it said that no billing record was waiting, and the record was taken for settled. dk is
+// the key the caller already holds; the vault is not opened again here (a tied profile's costs an uncached key
+// derivation). An unsigned vault, from before signing, passes. No store read beyond openVaultHead's.
+func openVaultHeadVerified(base, name, pass string, dk []byte) (*vault, bool) {
+	v, isV := openVaultHead(base, name, pass)
+	if !isV || v == nil || len(dk) == 0 {
+		return nil, false
+	}
+	if v.Sig != "" && !verifyVault(v, dk) {
+		fmt.Fprintln(os.Stderr, "[agent] vault head: verification failed")
+		return nil, false
+	}
+	return v, true
+}
+
 func retryPlanCarry(base, name, pass string, dk []byte, walletPath string) {
 	retryPlanCarryGuarded(base, name, pass, dk, walletPath, nil)
 }
@@ -2384,7 +2468,7 @@ func retryPlanCarryGuarded(base, name, pass string, dk []byte, walletPath string
 			fmt.Fprintf(os.Stderr, "[agent] plan carry retry: skipped (%s)\n", logSafeErrText(r))
 		}
 	}()
-	v, isV := openVaultHead(base, name, pass)
+	v, isV := openVaultHeadVerified(base, name, pass, dk)
 	if !isV || v.Scopes == "" {
 		return
 	}
@@ -2478,7 +2562,7 @@ func dropBillPrevGuarded(base, name, pass string, dk []byte, mayWrite func() boo
 		}
 	}()
 	// The cheap look first, outside any bracket: nearly every call finds nothing outstanding.
-	v, isV := openVaultHead(base, name, pass)
+	v, isV := openVaultHeadVerified(base, name, pass, dk)
 	if !isV || v == nil || v.Scopes == "" {
 		return false
 	}
@@ -2523,8 +2607,7 @@ func dropBillPrevGuarded(base, name, pass string, dk []byte, mayWrite func() boo
 		delete(cidx, scopeWauthPrevKey) // NWP-20261218-08: the W twins go with their !bill records
 		delete(cidx, scopeWauthMidKey)
 		cur.Scopes = sealScopeIndex(dk, cidx)
-		signVault(cur, dk)
-		vh, ok := postBlobGuarded(base, serializeVault(cur), mayWrite)
+		vh, ok := postBlobGuarded(base, mustVaultBlob(cur, dk, name, pass), mayWrite)
 		if !ok || !lateMayWrite(mayWrite) { // the blob upload can block until the job is abandoned
 			perr = errLateWriteDenied
 			capAbort()
@@ -2595,7 +2678,7 @@ func dropBillRetag(base, name, pass string, dk []byte, settled []string) (cleare
 		return have, keep, true
 	}
 	// The cheap look first, outside any bracket: nearly every renewal finds nothing to clear.
-	v, isV := openVaultHead(base, name, pass)
+	v, isV := openVaultHeadVerified(base, name, pass, dk)
 	if !isV || v == nil || v.Scopes == "" {
 		return false
 	}
@@ -2631,8 +2714,7 @@ func dropBillRetag(base, name, pass string, dk []byte, settled []string) (cleare
 			return
 		}
 		cur.Scopes = sealScopeIndex(dk, cidx)
-		signVault(cur, dk)
-		vh := postBlob(base, serializeVault(cur))
+		vh := postBlob(base, mustVaultBlob(cur, dk, name, pass))
 		putHead(base, name, pass, vh)
 		if cur.RecoveryRef != "" {
 			putRef(base, cur.RecoveryRef, vh)
@@ -2712,8 +2794,7 @@ func roundRecord(base, name, pass, parts string) (err error) {
 		own := rh != "" && rh == hd.val
 		idx[scopeRoundKey] = roundRec(time.Now().Unix(), p)
 		cur.Scopes = sealScopeIndex(dk, idx)
-		signVault(cur, dk)
-		vh := postBlob(base, serializeVault(cur))
+		vh := postBlob(base, mustVaultBlob(cur, dk, name, pass))
 		if own {
 			convergeSameManifest(vh, hd.val) // only Scopes changed: the base keeps its index, its head moved
 			putHead(base, name, pass, vh)
@@ -2751,18 +2832,38 @@ func roundScopeWords(parts string) string {
 	return strings.Join(w, ",")
 }
 
-// snapshotList returns a profile's retained rollback snapshots (#58), newest-first, or nil if the profile
-// doesn't resolve / has no history. Read-only; used to populate the "Restore a snapshot" chooser.
-func snapshotList(base, name, pass string) []headSnap {
+// snapshotListSE returns a profile's retained rollback snapshots (#58), newest-first, or nil if the profile
+// doesn't resolve / has no history. Read-only; used to populate the "Restore a snapshot" chooser. se is the session's
+// secure-element secret (nil: openVaultDKSE reads the environment's). NWP-20270108-08: it opens and verifies the vault
+// first, as rollbackHeadStore does, so a history changed in the store is an error and never a list, short or empty.
+// The error text is fixed and names nothing: callers print it.
+func snapshotListSE(base, name, pass string, se []byte) ([]headSnap, error) {
 	head := getRef(base, headKey(base, name, pass))
 	if head == "" {
-		return nil
+		return nil, nil
 	}
 	v, isV := parseVault(getHeadBlob(base, head))
 	if !isV {
-		return nil
+		return nil, nil
 	}
-	return v.History
+	dk := openVaultDKSE(v, name, pass, se)
+	if dk == nil {
+		// The header is clear, so its history reads without the key and is listed as before (rule F4 of
+		// docs/rotating-head-names-design.md §5.5). A sealed header will answer an error here: its history is not
+		// readable, and "no earlier versions" would be false.
+		return v.History, nil
+	}
+	if v.Sig != "" && !verifyVault(v, dk) { // a vault from before head signatures still lists
+		return nil, errors.New("the vault does not verify against its signature -- its list of earlier versions is not shown")
+	}
+	return v.History, nil
+}
+
+// snapshotList is snapshotListSE with no session secret and no error, for tests; production code calls
+// snapshotListSE, because this one cannot tell "could not read" from "no earlier versions".
+func snapshotList(base, name, pass string) []headSnap {
+	snaps, _ := snapshotListSE(base, name, pass, nil)
+	return snaps
 }
 
 // errNoSnapshot: the requested rollback version is no longer retained (it churned out of the last-K window
@@ -2832,8 +2933,7 @@ func rollbackHeadStore(base, name, pass string, targetVersion uint64, se []byte)
 		cur.Version++                                // FORWARD write (not a regression) -> anchor/receipts stay happy
 		cur.HeadKind = targetKind                    // the restored version keeps its original kind
 		cur.LastSeal = time.Now().Unix()
-		signVault(cur, dk)
-		vh := postBlob(base, serializeVault(cur))
+		vh := postBlob(base, mustVaultBlob(cur, dk, name, pass))
 		putHead(base, name, pass, vh)
 		if cur.RecoveryRef != "" {
 			putRef(base, cur.RecoveryRef, vh)
@@ -2912,9 +3012,10 @@ func resolveKeySE(base, name, pass string, seSecret []byte) (key, manifestBlob [
 // handleListFido2 answers LIST-FIDO2: one line per key, "<credID-b64> <added-unix> <transport> <label...>" (label
 // may be empty / have spaces -> the rest of the line). The head is (name,pass)-resolvable, so no key touch; the
 // metadata is LUKS-header-grade (see listFido2Slots). "NONE"/"LOCAL" mirror the other verbs; "ERR" is a store read
-// that failed. NWP-20261006-23: that read failing was "OK 0", and the screen then said no key was enrolled and
-// offered to enroll one -- a false statement about the profile's security, from a store hiccup. A profile with no
-// head yet is still "OK 0": nothing sealed means nothing enrolled, which is a true answer.
+// that failed, or key slots that could not be read (fido2SlotsOf). NWP-20261006-23: that read failing was "OK 0", and
+// the screen then said no key was enrolled and offered to enroll one -- a false statement about the profile's
+// security, from a store hiccup. A profile with no head yet is still "OK 0": nothing sealed means nothing enrolled,
+// which is a true answer.
 func handleListFido2(conn net.Conn, dest, base string) {
 	nm, ps, _ := readRoamSession(dest)
 	if nm == "" {
@@ -2934,7 +3035,10 @@ func handleListFido2(conn net.Conn, dest, base string) {
 		}()
 		if head := getRef(base, headKey(base, nm, ps)); head != "" {
 			if v, isV := parseVault(getHeadBlob(base, head)); isV {
-				slots = listFido2Slots(v)
+				var err error
+				if slots, err = fido2SlotsOf(v, nm, ps); err != nil {
+					return false
+				}
 			}
 		}
 		return true
@@ -3228,6 +3332,10 @@ func laneFor(op string) workerLane {
 		// NWP-20261201-08: the health checks' one `dumpsys activity oom` read. Its own arm because
 		// test-alarmrelay-lane.sh pins the case line above byte for byte.
 		return laneRO
+	case "bootexits":
+		// NWP-20270108-16: one `dumpsys activity exit-info` for an issue report, uid only. Its own arm because
+		// test-alarmrelay-lane.sh pins the case line above byte for byte.
+		return laneRO
 	case "odblock":
 		// NWP-20261130-03: the launch barrier of a just-installed unfetched app must not wait behind a seal.
 		return laneRO
@@ -3297,6 +3405,10 @@ func workerWaitCap(op string) time.Duration {
 	case "mediaexits":
 		// NWP-20261208-06: two dumpsys reads for an issue report, whose preview the user is waiting on. Inside
 		// mediaExitsWait, so a busy lane answers "not-collected-lane" before the report's own wait ends.
+		return 10 * time.Second
+	case "bootexits":
+		// NWP-20270108-16: one dumpsys for an issue report, whose preview the user is waiting on. Inside bootExitsWait,
+		// so a busy lane answers "not-collected-lane" before the report's own wait ends.
 		return 10 * time.Second
 	case "healthprobe":
 		// NWP-20261201-08: a periodic check nobody waits for. A busy answer is one unmeasured check, and the next
@@ -3846,6 +3958,12 @@ func capSizeFrom(src capSource, key string) int64 {
 }
 
 func blobSize(base, ref string) int64 {
+	if r, ok := namedStore(base); ok { // one of a move's stores (named_base.go)
+		if sz := r.size("blob/" + ref); sz >= 0 {
+			return sz
+		}
+		return int64(len(getBlob(base, ref))) // the size probe failed -> full read, as in cap mode below
+	}
 	if isS3(base) && !capMode() {
 		sz, _ := s3Size("blob/" + ref) // blobs live at blob/<hash>, NOT the bare hash (the old bug: 0 size)
 		return sz
@@ -4624,13 +4742,23 @@ func capRefusalOp(storeKey string) string {
 // then at wref, the ref its putHead writes. wold is read FIRST, before the vault, so a publish that lands
 // after the read refuses this publisher instead of being overwritten by it (capHoldHead).
 //
-// NWP-20261017-31: rref/rold are the vault's recovery ref and ITS OWN value then (read after the vault, which
-// is where the ref's name comes from). rref == "" is no recovery ref to guard: a scope vault has none, and
-// neither does any head read under NOWHERE_MULTIDEVICE (see readVaultHead).
-type vaultHead struct{ ref, val, wref, wold, rref, rold string }
+// NWP-20261017-31: rref/rold are the vault's recovery ref and ITS OWN value when readRecoveryRef read it, after
+// the vault opened. rref == "" with rread is no recovery ref to guard: a scope vault has none, and neither does
+// any head read under NOWHERE_MULTIDEVICE (see readRecoveryRef).
+//
+// NWP-20270108-02: rread is true once the recovery address was read from an OPENED vault, an empty one included.
+// readVaultHead leaves it false. False says nothing about whether there is a ref to guard, so capHoldHead refuses.
+type vaultHead struct {
+	ref, val, wref, wold, rref, rold string
+	rread                            bool
+}
 
 // readVaultHead resolves (name, pass) to its published vault for a caller that will republish it. val == ""
 // is no head; ok is false for a head that is not a vault. NWP-20261009-07.
+//
+// NWP-20270108-02: nobody has opened the vault here, so this does NOT read the recovery ref, whatever
+// NOWHERE_MULTIDEVICE says, and h.rread is false. A caller that publishes calls h.readRecoveryRef once its key
+// has opened the vault (docs/rotating-head-names-design.md §5.5, rule F2).
 func readVaultHead(base, name, pass string) (h vaultHead, v *vault, ok bool) {
 	h.wref, _ = headWriteRef(name, pass)
 	h.wold = getRef(base, h.wref)
@@ -4643,7 +4771,16 @@ func readVaultHead(base, name, pass string) (h vaultHead, v *vault, ok bool) {
 		return h, nil, false
 	}
 	v, ok = parseVault(headBlobGet(base, val))
-	if ok && v != nil && v.RecoveryRef != "" && !multiDeviceEnabled() {
+	return h, v, ok
+}
+
+// readRecoveryRef reads the recovery ref v names, and its value now, into h for the stale check (capHoldRecovery),
+// and records in h.rread that it did (NWP-20270108-02). v is the vault readVaultHead returned with h. Call it AFTER
+// the caller's key opened or verified v and before the bracket arms anything. h.wold is older than this read, so a
+// save that lands between the two is refused by the head's value.
+func (h *vaultHead) readRecoveryRef(base string, v *vault) {
+	h.rread = true
+	if v.RecoveryRef != "" && !multiDeviceEnabled() {
 		// NWP-20261017-31, backlog row "A publish refused at the flush withholds only the head pointer...":
 		// the recovery ref's OWN value, never assumed equal to the head's (an old profile's can differ).
 		// ⚠ NOT UNDER NOWHERE_MULTIDEVICE: there each device writes its OWN unit head but all share ONE
@@ -4653,14 +4790,13 @@ func readVaultHead(base, name, pass string) (h vaultHead, v *vault, ok bool) {
 		h.rref = v.RecoveryRef
 		h.rold = getRef(base, h.rref)
 	}
-	return h, v, ok
 }
 
 // capHoldRecovery arms the stale check on the recovery ref a vault publisher read (NWP-20261017-31): capFlush
 // refuses a pointer only when ITS OWN key fails the check, so a head another process moved was refused while
 // the recovery ref from the stale basis, beside it in the batch, still landed. Armed at the ref's own
 // in-bracket value, the two refuse together, through the same verdict (StaleHit). A no-op with no recovery ref
-// to guard.
+// to guard, and with one that was never read: capHoldHead refuses that case first (NWP-20270108-02).
 func capHoldRecovery(op string, h vaultHead) {
 	if h.rref != "" {
 		capExpect(op, h.rref, h.rold)
@@ -4680,7 +4816,14 @@ func capHoldRecovery(op string, h vaultHead) {
 // ⚠ FOR A ROTATION THE ARMING DOES NOTHING. The head it arms is the OLD credential's, which a rotation never
 // writes a value to -- it only tombstones it, in the retire pass, which the stale check exempts -- so there is
 // no flush-time check on that head, and the re-read here is the whole of the rotation's protection.
+//
+// NWP-20270108-02: it refuses FIRST when the caller never read the recovery address (h.rread). An unread address
+// looks like no address, and going on would drop the recovery ref's check without a word.
 func capHoldHead(base, op string, h vaultHead) bool {
+	if !h.rread {
+		noteRecoveryRefUnread(op)
+		return false
+	}
 	capExpect(op, h.wref, h.wold)
 	capHoldRecovery(op, h) // NWP-20261017-31: the recovery ref beside it, at its own value
 	held := func(ref, val string) bool {
@@ -4725,6 +4868,7 @@ func capReadVaultHeadForEdit(base, op, name, pass string, dk []byte, signed bool
 	case v.Sig != "" && !verifyVault(v, dk):
 		return hd, nil, errors.New(op + ": the profile's head is not the vault this key signs")
 	}
+	hd.readRecoveryRef(base, v) // NWP-20270108-02: only now, from the vault the checks above accepted
 	capExpect(op, hd.wref, hd.wold)
 	capHoldRecovery(op, hd) // NWP-20261017-31: the recovery ref this edit rewrites, at the value read here
 	return hd, v, nil
@@ -4992,7 +5136,9 @@ func publishSealBlindPkgs() {
 	}
 	sort.Strings(merged)
 	_ = os.WriteFile(sealBlindPkgPath(), []byte(strings.Join(merged, "\n")+"\n"), 0o600)
-	fmt.Fprintf(os.Stderr, "[seal] refusal blocked by %d package(s): %s (NWP-20260825-13)\n", len(pkgs), strings.Join(pkgs, ", "))
+	// NWP-20270107-39: a count, never the names: roam.log outlives the session. The file written above names them, for
+	// the Session page.
+	fmt.Fprintf(os.Stderr, "[seal] refusal blocked by %d package(s) (NWP-20260825-13)\n", len(pkgs))
 }
 
 // spillDir is where capFlush spills sealed blob bytes -- MUST be on DISK, not the tmpfs state dir, so a
@@ -7027,6 +7173,9 @@ func getRef(base, ref string) string {
 // data export's bundle is a REF holding sealed bytes (NWP-20261010-02, docs/data-export-rekey.md §2), and trimming
 // would cut a sealed byte that happens to be whitespace off either end -- so its readers use this, never getRef.
 func getRefBytes(base, ref string) ([]byte, bool) {
+	if r, ok := namedStore(base); ok { // one of a move's stores (named_base.go)
+		return r.get("ref/" + ref)
+	}
 	if base == "disco" {
 		return discoGet("ref/" + ref)
 	}
@@ -7048,6 +7197,13 @@ func getRefBytes(base, ref string) ([]byte, bool) {
 }
 
 func getBlob(base, key string) []byte {
+	if r, ok := namedStore(base); ok { // one of a move's stores (named_base.go)
+		b, ok := r.get("blob/" + key)
+		if !ok {
+			fail("blob not found: " + key)
+		}
+		return b
+	}
 	if isS3(base) {
 		blobKey := "blob/" + key
 		var b []byte
@@ -7227,6 +7383,10 @@ func delRef(base, ref, profile string, prior []string) error {
 // ABSENT). Both read back "" via getRef, so pushProfile uses this to recover a lost head WITHOUT
 // resurrecting a deleted (tombstoned) profile. (#19, DIA-20260624-05.)
 func refExists(base, ref string) bool {
+	if r, ok := namedStore(base); ok { // one of a move's stores (named_base.go)
+		_, ok := r.get("ref/" + ref)
+		return ok
+	}
 	if isS3(base) {
 		if capMode() { // managed mode: existence via a free read cap (no store creds)
 			_, ok := capGet("ref/" + ref)
@@ -7320,13 +7480,22 @@ func deleteProfileSEProg(base, name, pass string, se []byte, prog func(done, tot
 	var prior []string
 	if head != "" {
 		if v, isV := parseVault(getHeadBlob(base, head)); isV {
-			// recRef is plaintext of a blob the STORE served and parseVault never shape-checks it. The fence is
-			// the chokepoint that refuses a malformed one (fenceRefOK, NWP-20261011-09): loginLiftRefs and
-			// loginFenceArmed pass the same field by other routes, so a check here alone would not cover them.
-			recRef = v.RecoveryRef
 			kept = v
 			// NWP-20260906-11: the DK is what lets the purge ENUMERATE the account's other lineages.
 			dk = openVaultDKSE(v, name, pass, se)
+			// NWP-20270108-01: asked after the open, whether or not a slot opened, and before anything is touched. A
+			// clear vault answers without a key; a header that could not be read stops the delete here, because going
+			// on would leave the 12 words working behind a "deleted" (docs/rotating-head-names-design.md §5.5, F4).
+			//
+			// recRef comes from a blob the STORE served, read after the key opened, through vaultRecoveryRef, and
+			// neither that nor parseVault shape-checks it. The fence is the chokepoint that refuses a malformed one
+			// (fenceRefOK, NWP-20261011-09): loginLiftRefs and loginFenceArmed pass the same field by other routes, so
+			// a check here alone would not cover them.
+			var recErr error
+			if recRef, recErr = vaultRecoveryRef(v, dk); recErr != nil {
+				fmt.Fprintln(os.Stderr, "[agent] delete: the profile's header could not be read; nothing was deleted")
+				return "unverified"
+			}
 			if dk != nil && capMode() && !multiDeviceEnabled() {
 				heads = deleteScopeHeads(base, name, pass)
 			}
@@ -7763,6 +7932,8 @@ func pushProfile(base, profile, pass, src string) {
 	sealRefusedWhy = "" // NWP-20261010-10: the reason travels with the verdict, so it resets with it
 	// h47 #1: so does a stop (seal_stop.go).
 	sealStopped.Store(false)
+	sealKeyGone.Store(false) // NWP-20270107-29 (seal_user_gone.go)
+	sealOpenMissReset()      // NWP-20270108-23 (seal_user_gone.go)
 	sealExpectMu.Lock()
 	sealFenceHit = false
 	sealExpectMu.Unlock()
@@ -7781,6 +7952,8 @@ func pushProfile(base, profile, pass, src string) {
 	var statT0 time.Time // NWP-20261123-06: t0, set below, for the push stat this printer writes
 	// NWP-20270103-05: this push's sealed bytes by folder kind, set at attributePkgBytes.
 	var skPush *saveKindsPush
+	openMiss := ""           // NWP-20270108-23: the line about the files this save could not open, set once the carries are done
+	mnoFlushed := !capMode() // set by the deferred capFlush when it returns; a flush that panics leaves it false
 	defer func() {
 		if sealStopped.Load() { // h47 #1: a walk- or flush-phase stop -- this runs after capFlush, so it sees both
 			fmt.Printf("push: profile %s seal STOPPED at a chunk boundary -- a stop was requested; no head published (h47 #1)\n", logProfile(profile))
@@ -7788,6 +7961,13 @@ func pushProfile(base, profile, pass, src string) {
 		}
 		if summary != nil {
 			fmt.Print(summary())
+			// NWP-20270108-23: only for a published head. The converge retry has run, so a refusal it lifted is gone.
+			sealExpectMu.Lock()
+			refused := sealRefused || sealStaleHit || sealFenceHit
+			sealExpectMu.Unlock()
+			if mnoFlushed && !refused {
+				fmt.Print(openMiss)
+			}
 			// NWP-20261123-06: the same figures, for roamd's seal split. An early return that publishes must set
 			// summary, or the stat reads /?KiB.
 			writePushStatFromEnv(statT0)
@@ -7798,7 +7978,6 @@ func pushProfile(base, profile, pass, src string) {
 	// it: it names only a head the store holds. A capFlush that panics leaves mnoFlushed false and the record removed.
 	var mnoPending *mediaNoChangePending
 	var mnoDigest string // NWP-20261204-22: the walk digest folded with the tombstones key, taken once at the walk
-	mnoFlushed := !capMode()
 	defer func() {
 		if mnoPending == nil {
 			return
@@ -7873,6 +8052,9 @@ func pushProfile(base, profile, pass, src string) {
 		if s := cvRun.after(mnoFlushed); s != "" {
 			summary = func() string { return s }
 			dn.headLanded() // a landed retry head is this push's head: the discard notice records its entries
+		}
+		if cvRun != nil && cvRun.landed != nil {
+			openMiss = sealOpenMissLanded(cvRun) // NWP-20270108-23: the head that landed
 		}
 	}()
 	if capMode() { // managed mode: buffer all writes, then one batch lease + cap-PUT at the end (no creds)
@@ -8029,7 +8211,8 @@ func pushProfile(base, profile, pass, src string) {
 	var dk []byte
 	var v *vault
 	if head != "" {
-		if pv, isV := parseVault(getHeadBlob(base, head)); isV {
+		storedBlob := getHeadBlob(base, head)
+		if pv, isV := parseVault(storedBlob); isV {
 			v = pv
 			if dk = openVaultDK(v, profile, pass); dk == nil { // pass -> secure-element -> fido2 (#81)
 				// NWP-20261111-01 (Q016, 2026-10-20): no slot opening is a fact about THIS session that no retry
@@ -8037,16 +8220,19 @@ func pushProfile(base, profile, pass, src string) {
 				// (refusalReasonFinal), not a store failure. "The slots this session opened" are the vault at the
 				// head its restore receipt names. No receipt, receipts off, or that head unreadable or not a vault
 				// is "cannot tell" (strandedReason returns ""), and the push fails exactly as before.
-				var knownVault *vault
+				// NWP-20270108-10: either head may be sealed, so strandedVaults opens the outer slot layers with K
+				// first; a head it cannot read is "cannot tell" too.
+				var knownBlob []byte
 				if known := restoreReceiptHead(rcptRef); known != "" {
 					func() {
 						defer func() { recover() }() // an absent or damaged known head is "cannot tell", never a verdict
-						if kv, ok := parseVault(headBlobGet(base, known)); ok {
-							knownVault = kv
-						}
+						knownBlob = headBlobGet(base, known)
 					}()
 				}
-				why := strandedReason(v, knownVault)
+				why := ""
+				if storedVault, knownVault := strandedVaults(storedBlob, knownBlob, deriveKey(profile, pass)); storedVault != nil {
+					why = strandedReason(storedVault, knownVault, profile, pass)
+				}
 				if why == "" {
 					fail("push: no slot opens (pass + secure-element + security-key all failed)")
 				}
@@ -8164,7 +8350,7 @@ func pushProfile(base, profile, pass, src string) {
 			}
 			if fi.IsDir() {
 				rel, _ := filepath.Rel(src, p)
-				if cacheDir, _ := isAppCacheRel(filepath.ToSlash(rel)); cacheDir {
+				if cacheDir, _ := isAppCacheRel(filepath.ToSlash(rel), isSharedMediaScope(profile)); cacheDir {
 					return filepath.SkipDir // the seal walks keep only the folder entry -- keep the denominator in step (NWP-20270105-05)
 				}
 			}
@@ -8291,6 +8477,11 @@ func pushProfile(base, profile, pass, src string) {
 		oldManifest = v.Manifest
 	}
 	oldM, oldLoad := classifyManifestLoad(base, dk, oldManifest)
+	if v != nil && vaultHeaderReady(v, dk) != nil {
+		oldLoad = mlUnreadable // a header that did not open (rotating-head-names-design.md 5.5): what it holds is unread, never "none"
+	} else if v != nil && strings.IndexByte(profile, '#') < 0 { // no scope is ever put back
+		oldM.sealed, oldM.past = v.LastSeal, v.olderManifests()
+	}
 	// NWP-20260903-49: the old head EXISTS and we could not read it. Both guards below key off
 	// len(oldM.Chunks) and are inert at zero, so continuing here would seal over real data with the
 	// protections silently switched off -- a bad read turning into permanent loss. Refuse BEFORE the
@@ -8319,8 +8510,9 @@ func pushProfile(base, profile, pass, src string) {
 	//   stale-base -- only when the media carry cannot excuse it. mediaCarryRan is set only under
 	//     mediaEssentialCarryOn(profile), so a profile without it is refused here; one with it keeps the
 	//     guard after the walk, where its "allowed" arm still applies.
-	//   no-receipt -- with one exemption: a #media session whose sign-in PROVED there was no head, with the carry on
-	//     (noHeadCarryMayExcuse). It goes on to the walk and is refused there unless the carry folds the stored head
+	//   no-receipt -- with two exemptions, each a session whose sign-in PROVED there was no head, with the carry on:
+	//     #media (noHeadCarryMayExcuse), and #apps (appsNoHeadAtLogin) over a stored head the carry can take whole
+	//     (appsHeadIndexed). It goes on to the walk and is refused there unless the carry folds the stored head
 	//     in. The cost: such a session walks and uploads before a carry decline refuses it, so the #120 orphans apply
 	//     to that rare decline only.
 	// WHAT CHANGES: each early refusal now leases and uploads nothing. For an input that trips one of these
@@ -8332,6 +8524,7 @@ func pushProfile(base, profile, pass, src string) {
 	// NOWHERE_SEAL_FORCE=1 overrides all of them, as before.
 	// NWP-20261209-03 (converge.go): the convergence round. The bare vault push takes the round's sides; every push of
 	// the round (vault, #de, #keys, #apps) then reads its own plan. nil = the flag is off: nothing below changes.
+	convergeOwnWork(rcptRef, head, oldM) // this session's own last push of this scope is not another phone's change
 	if strings.IndexByte(profile, '#') < 0 {
 		convergePlanRound(base, profile, pass, head, oldM)
 	}
@@ -8359,7 +8552,7 @@ func pushProfile(base, profile, pass, src string) {
 		// round takes its verdicts against the new head. Its own block: test-seal-early-guard.sh G3 pins the next one.
 		cvPlan.finish(nil)
 		sealRefusedWhy = "converge-head-moved"
-		fmt.Printf("push: profile %s SEAL REFUSED -- the stored head moved after the convergence round took its verdicts (NWP-20261209-03)\n", logProfile(profile))
+		fmt.Printf("push: profile %s SEAL REFUSED -- %s (NWP-20261209-03)\n", logProfile(profile), cvPlan.refusal())
 		sealRefused = true
 		return
 	}
@@ -8402,6 +8595,11 @@ func pushProfile(base, profile, pass, src string) {
 			if noHeadCarryMayExcuse(profile, rcptRef) {
 				noReceiptDeferred = true
 				fmt.Printf("push: profile %s no restore receipt, but this session's sign-in proved there was no #media head: the seal goes on and is refused after the walk unless the carry folds the stored head in (NWP-20261201-11)\n", logProfile(profile))
+			} else if appsNoHeadAtLogin(profile, rcptRef) && appsHeadIndexed(oldM) && (cvPlan.exempt() || !seqGuardArmed(profile)) {
+				// NWP-20270107-33: the other phone stored the first apps after this sign-in. With the STALE BASE refusal
+				// armed, only a plan that folds this head goes on. The app-index union below lifts the deferral.
+				noReceiptDeferred = true
+				fmt.Printf("push: #apps no restore receipt, but this session's sign-in proved there was no #apps head: the seal goes on and is refused after the walk unless the stored apps are carried (NWP-20270107-33)\n")
 			} else {
 				sealRefusedWhy = "no-receipt"
 				fmt.Printf("push: profile %s SEAL REFUSED -- no restore-completion receipt for a non-empty head (%d chunks); refusing to overwrite good data with a partial/incomplete session (set NOWHERE_SEAL_FORCE=1 to override)\n", logProfile(profile), oldN)
@@ -8444,6 +8642,11 @@ func pushProfile(base, profile, pass, src string) {
 	var deferredR []scanRange              // #84: large media files freshly chunked into the Deferred index
 	var carriedDef map[string]deferredFile // #84 P3d: unchanged deferred files carried forward by hash (no read)
 	var sc *fileScanCache
+	// NWP-20270107-29 (seal_user_gone.go): the top folders each walk began with, how many were gone right behind it,
+	// and whether that is Android removing the user.
+	var tops []string
+	var topsGone int
+	var userGone bool
 	// #84 no-teardown seal (media_seal.go): live media-overlay mountpoints under src -> their .under real
 	// dirs. The walk reads those in the overlays' place, and the present-not-deleted probe below asks the
 	// same real paths -- so the overlays stay MOUNTED across seals (running apps keep a valid view) while
@@ -8466,7 +8669,7 @@ func pushProfile(base, profile, pass, src string) {
 	// daemon clears it once per `out` instead (runWorkerHeld), and publishSealBlindPkgs adds to it.
 	resetSealBlindPkgs()
 	sealBlind := 0        // paths the walk could not READ (vs. vanished); a non-zero count means the manifest is short
-	var sealDropped int64 // raw bytes deliberately NOT sealed because the user switched those apps Off
+	var sealDropped int64 // raw bytes deliberately NOT sealed, for the shrink guard: the walk's five kinds, not switched-off apps alone (walkStats.listDropped)
 	// DIA-20260805-11: per-package chunk ownership, for the manifest's Pkg index. Only the incremental walk can
 	// attribute (it is the one that sees per-file boundaries); the full-tar path below leaves acct empty, which
 	// is why Pkg is omitempty and the reader treats a missing index as "not measured", never as "0 bytes".
@@ -8517,6 +8720,7 @@ func pushProfile(base, profile, pass, src string) {
 	// and the carry or the guard then forget it. walkExcl is the list minus the drop set: an Off app is a deletion,
 	// priced by the walk's drop branch, never excluded as unfetched.
 	unfList, unfListOK, walkExcl := sealUnfetchedList(profile)
+	cvPlan.noteUnfetched(walkExcl, unfListOK)
 	// NWP-20261209-03: a unit taking the remote side is not walked; the carry below re-emits it.
 	walkExcl = cvPlan.exclude(walkExcl)
 
@@ -8561,6 +8765,9 @@ func pushProfile(base, profile, pass, src string) {
 				fmt.Printf("push: profile %s app-index union failed (%v) -- carrying nothing this seal\n", logProfile(profile), uerr)
 				carryPkgs = nil
 			} else {
+				if strings.HasSuffix(profile, "#apps") {
+					noReceiptDeferred = false // NWP-20270107-33: the stored apps are in this stage; the presence guard judges the result
+				}
 				appsEv.carried, appsEv.dropped = len(added), len(removed) // NWP-20261208-01
 				if len(added) > 0 {
 					// NWP-20261119-02: a count, never the names. This stdout reaches roam.log, which outlives every
@@ -8568,7 +8775,8 @@ func pushProfile(base, profile, pass, src string) {
 					fmt.Printf("push: profile %s carrying %d package(s) this handset did not stage\n", logProfile(profile), len(added))
 				}
 				if len(removed) > 0 {
-					fmt.Printf("push: profile %s dropping %d package(s) the account has deleted: %v\n", logProfile(profile), len(removed), removed)
+					// NWP-20270107-39: a count, never the names: roam.log outlives the session.
+					fmt.Printf("push: profile %s dropping %d package(s) the account has deleted\n", logProfile(profile), len(removed))
 				}
 			}
 			if n := notRestoredCarried(profile, pass, carryPkgs); n > 0 { // h47 #2, NWP-20261207-08: a count, never names
@@ -8593,8 +8801,10 @@ func pushProfile(base, profile, pass, src string) {
 		thr := effThreshold
 		wcBefore := walkCostNow() // NWP-20261202-15: read before walkT0, so the snapshot's own reads are not walk time
 		walkT0 := time.Now()
+		tops = sealTopFolders(src)
 		ranges, seen, deferredR, carriedDef, sealBlind, sealDropped, sealStats, sealDiscard = walkChunksExcl(src, sc, thr, forceFull, ondemandMedia() && sealScopeDefers(profile), oldM.Deferred,
-			unders, pins, tiers, budget, sealChunk, cachedChunk, func(n int64) { atomic.AddInt64(&doneBytes, n) }, acct, walkExcl)
+			unders, pins, tiers, budget, sealChunk, cachedChunk, func(n int64) { atomic.AddInt64(&doneBytes, n) }, acct, walkExcl, isSharedMediaScope(profile))
+		topsGone, userGone = sealTopsGone(src, tops) // NWP-20270107-29: right behind the walk, never later
 		if sealAfterWalkHook != nil {
 			sealAfterWalkHook()
 		}
@@ -8626,14 +8836,14 @@ func pushProfile(base, profile, pass, src string) {
 		// NWP-20261123-04: a #media walk equal to the last landed seal's, over the same head, ends here -- no carry,
 		// no manifest, no lease, no head write (media_nochange.go has every condition). NWP-20261204-22: the digest
 		// folds in the tombstones key, read here, before the full path reads the tombstones; a refused exit prints
-		// one line naming its guard.
-		if isSharedMediaScope(profile) {
+		// one line naming its guard. NWP-20270107-29: a walk whose user went away is refused below, not answered here.
+		if isSharedMediaScope(profile) && !userGone && !sealKeyGone.Load() {
 			walkD := time.Since(walkT0).Round(time.Millisecond)
 			pwg.Wait()
 			tk, tok := mediaTombstonesKey(src)
 			mnoDigest = mediaNoChangeDigest(sealStats.digest, tk, tok)
 			why := mediaNoChangeReason(mediaNoChangeIn{tag: cct, head: head, rcptHead: restoreReceiptHead(rcptRef), digest: mnoDigest,
-				forceFull: forceFull, blind: sealBlind, dropped: sealDropped, discard: len(sealDiscard),
+				forceFull: forceFull, blind: sealBlind, dropped: sealStats.listDropped, discard: len(sealDiscard),
 				deferred: len(deferredR), perr: perr, rndStale: roundTagStale(pushRnd, oldM.Rnd),
 				liveStale: !mediaLiveSame(oldM.Live, mediaLiveNew)})
 			if why == "" {
@@ -8650,14 +8860,28 @@ func pushProfile(base, profile, pass, src string) {
 		// split returns is ordered behind that write. sealDropped rides the same ordering: without plumbing
 		// it out of the legacy path too, a drop-caused shrink HERE would meet a bare guard and be REFUSED --
 		// the incremental walk is not the only one that runs.
-		go func() { sealDropped, tarErr = tarDirToExcl(src, pw, walkExcl); pw.CloseWithError(tarErr) }()
+		tops = sealTopFolders(src)
+		go func() {
+			sealDropped, tarErr = tarDirToExcl(src, pw, walkExcl, isSharedMediaScope(profile))
+			pw.CloseWithError(tarErr)
+		}()
 		cdcSplit(pr, func(c []byte) { sealChunk(c) })
 		if tarErr != nil {
 			fail(tarErr.Error())
 		}
+		topsGone, userGone = sealTopsGone(src, tops)
 	}
 	pwg.Wait()
 	stopProg()
+	// NWP-20270107-29: Android removed this user while the walk read its files, so what was read is a short copy. RETRY
+	// class; NOWHERE_SEAL_FORCE does not apply, as for mounts-unread. It needs the walk's result, so what this attempt
+	// uploaded by now is spent (docs/product-decisions.md, 2026-10-20).
+	if keyGone := sealKeyGone.Load(); userGone || keyGone {
+		sealRefusedWhy = "user-gone"
+		fmt.Printf("push: profile %s SEAL REFUSED -- the user's files went away while they were read (%d of %d top folder(s) gone, file key gone: %t), so this copy is short; the stored copy stays\n", logProfile(profile), topsGone, len(tops), keyGone)
+		sealRefused = true // #111: a refusal is NOT success -- main exits exitSealRefused after the defers run
+		return
+	}
 	if perr != nil {
 		fail(perr.Error())
 	}
@@ -8703,7 +8927,7 @@ func pushProfile(base, profile, pass, src string) {
 		// One pass over a map that is empty in the common case, so making it structural costs nothing.
 		if dl := loadDropList(); len(dl) > 0 {
 			for rel := range deferredMap {
-				if dropPkgForFileRel(rel, dl) {
+				if !sharedOwnRel(rel, isSharedMediaScope(profile)) && dropPkgForFileRel(rel, dl) {
 					delete(deferredMap, rel)
 					dlog("seal: dropped deferred %q from the new manifest -- its package is switched off (NWP-20260826-08)", rel)
 				}
@@ -8756,7 +8980,7 @@ func pushProfile(base, profile, pass, src string) {
 					continue
 				}
 			}
-			if dropPkgForFileRel(rel, carryDrop) {
+			if !sharedOwnRel(rel, isSharedMediaScope(profile)) && dropPkgForFileRel(rel, carryDrop) {
 				// DIA-20260804-04: the SECOND way a switched-off app's bytes stay in the head. SkipDir stops
 				// the walk, but it also guarantees these rels are never in `seen` -- which is exactly the
 				// condition this carry treats as "not deleted, just unmaterialised". Carrying them would keep
@@ -8779,7 +9003,7 @@ func pushProfile(base, profile, pass, src string) {
 				// after it was written and the rel never exists again. DROP so existing heads self-heal.
 				continue
 			}
-			if _, inCache := isAppCacheRel(rel); inCache {
+			if _, inCache := isAppCacheRel(rel, isSharedMediaScope(profile)); inCache {
 				// NWP-20270104-05: a deliberate exclusion, not an absence. The walk never seals a file inside an
 				// app's cache/ or code_cache/, so an old head's deferred record there is never in `seen`, and
 				// carrying it would keep it in every head forever. A deliberate exclusion is a deletion, so it drops.
@@ -8884,6 +9108,7 @@ func pushProfile(base, profile, pass, src string) {
 	splitRH := loginRosterHead(rcptRef)
 	split := isSharedMediaScope(profile) &&
 		(aftergateActive(rcptRef, splitRH) || (splitRH == "" && aftergateMarkerPresent(rcptRef)))
+	restoredGone := false        // under a split: the store answered that the restored list is not there (media_list_gone.go)
 	var unlanded map[string]bool // background rels of the split head the lander has not placed yet
 	if carryEssential() && len(carryPkgs) > 0 && len(oldM.Ess) > 0 && len(chunks) > 0 {
 		want := map[string]bool{}
@@ -8918,12 +9143,18 @@ func pushProfile(base, profile, pass, src string) {
 		// first makes every photo undeletable. No receipt, no carry, and say which it was.
 		rh := loginRosterHead(rcptRef)
 		switch {
-		case len(oldM.Ess) == 0:
-			// THE BOOTSTRAP CASE, AND IT USED TO PRINT NOTHING. `len(oldM.Ess) > 0` sat in the branch
-			// condition above, so the first seal on every device -- the one whose stored head predates the
-			// flag -- fell through in silence, and the only way to tell "carry inert" from "carry not wired"
-			// was to count chunks in the composition line. Observed on lynx 2026090802, which is the first
-			// handset this flag ever reached.
+		case len(oldM.Ess) == 0 && !oldM.EssIdx:
+			// NO PER-FILE INDEX, WHICH IS NOT "NO SMALL FILE" (NWP-20270107-24). What each stored head does here:
+			//   - no stored head: the manifest is empty and not indexed, so this arm;
+			//   - a head from before the index: this arm and its line. It used to skip in silence, and "carry inert"
+			//     looked exactly like "carry not wired" (observed on lynx 2026090802, the first handset with the flag);
+			//   - an indexed head with no small file (only large files, or only folders): the LAST arm. The carry has
+			//     nothing to select there, and mediaCarryRan is true and truthful: every small file of the stored head
+			//     is accounted for, and its large files go forward by the deferred carry above, which this switch does
+			//     not touch (it runs while NOWHERE_ONDEMAND_MEDIA is 1, roamd's default; at 0 a save drops them from
+			//     every head). Only a folder with no file in it is not taken over, as with every head.
+			// Reading that third head as a missing index refused the second phone's photos: no-receipt,
+			// aftergate-no-carry, or stale-base where the guard is armed.
 			fmt.Printf("push: profile %s carry SKIPPED -- the stored head has no per-file index yet (it predates the flag). THIS seal publishes one, so the carry arms at the next login\n",
 				logProfile(profile))
 		case !incrementalSeal():
@@ -8946,12 +9177,15 @@ func pushProfile(base, profile, pass, src string) {
 			if rh == loginRosterNone {
 				restoredM = chunkManifest{EssIdx: true}
 			} else {
-				restoredM, rl = classifyManifestLoad(base, dk, rosterManifest(base, rh)) // NWP-20261119-33: a vault head names its manifest
+				restoredM, rl = classifyRosterLoad(base, dk, rcptRef, rh) // NWP-20270107-20: the copy kept at sign-in, else the store
 			}
 			switch {
 			case rl != mlOK:
 				fmt.Printf("push: profile %s carry SKIPPED -- the head this session restored (%s) could not be read (load=%d), so the roster that separates a deletion from another handset new media is unavailable\n",
 					logProfile(profile), short(rh), int(rl))
+				if split { // the seal is refused below: ask once whether the list is gone or only unreadable
+					restoredGone = restoredListGone(base, rh)
+				}
 			case len(restoredM.Ess) == 0 && !restoredM.EssIdx:
 				fmt.Printf("push: profile %s carry SKIPPED -- the head this session restored carries no per-file index (a pre-flag head); it bootstraps at the next login after one seal under the flag\n",
 					logProfile(profile))
@@ -8988,8 +9222,13 @@ func pushProfile(base, profile, pass, src string) {
 	// "1", no chunks), the bootstrap case, NOWHERE_SEAL_FULL, a missing roster beside a marker (the rh == "" arm),
 	// a restored head that cannot be read, and one with no per-file index. The stored head stands.
 	// NOWHERE_SEAL_FORCE does not bypass it: forcing would delete files certainly, not risk a misread.
+	// NWP-20270107-23: a restored list the store says it no longer holds is a FINAL reason, so the sign-out offers the
+	// way out. Every other decline stays a RETRY.
 	if split && !mediaCarryRan {
-		sealRefusedWhy = "aftergate-no-carry"
+		sealRefusedWhy = "restored-list-gone"
+		if !restoredGone {
+			sealRefusedWhy = "aftergate-no-carry"
+		}
 		fmt.Printf("push: profile %s SEAL REFUSED -- the #media restore was split after the gate and the carry did not run, so a head from the walk alone would drop every background file not landed yet; the stored head (%d indexed rel(s)) stands; retry (NWP-20261128-03)\n",
 			logProfile(profile), len(oldM.Ess))
 		sealRefused = true // #111: a refusal is NOT success -- main exits exitSealRefused after the defers run
@@ -8997,7 +9236,8 @@ func pushProfile(base, profile, pass, src string) {
 	}
 	// NWP-20261201-11: THE DEFERRED NO-RECEIPT REFUSAL. This session proved there was no #media head at sign-in and holds
 	// no receipt; it reached the walk only on the promise that the carry folds in the head that exists now. It covers
-	// every decline: the bootstrap case, NOWHERE_SEAL_FULL, no chunks.
+	// every decline: the bootstrap case, NOWHERE_SEAL_FULL, no chunks. A #apps session (NWP-20270107-33) meets it only
+	// when the app-index union failed: a union that succeeded cleared noReceiptDeferred.
 	if noReceiptDeferred && !mediaCarryRan {
 		sealRefusedWhy = "no-receipt"
 		fmt.Printf("push: profile %s SEAL REFUSED -- no restore receipt and the carry did not run, so the stored head (%d chunks) would be overwritten by a session that never held it; the stored head stands (set NOWHERE_SEAL_FORCE=1 to override) (NWP-20261201-11)\n",
@@ -9049,6 +9289,13 @@ func pushProfile(base, profile, pass, src string) {
 		sealRefused = true
 		return
 	}
+	// NWP-20270108-23: judged by what the new manifest names, not by `seen`: the walk says "keeping the stored essential
+	// span" in every scope, and only #media and #apps carry one.
+	openMiss = sealOpenMissLine(func(rel string) bool {
+		_, ess := carriedEss[rel]
+		_, def := deferredMap[rel]
+		return ess || def
+	}, nil)
 
 	// Per-chunk sealed sizes for the manifest (#85): freshly-sealed chunks come from sizeOf; unchanged ones are
 	// carried from the old manifest; a chunk in neither (a pre-#85 head being re-sealed for the first time) is
@@ -9164,6 +9411,13 @@ func pushProfile(base, profile, pass, src string) {
 	locIdx := pkgIdx || len(pkgUnk) > 0
 	cvLocal := convergeLocalSums(profile, dk, src, cvPlan, pkgSum, locIdx) // NWP-20261211-01: kept for a retry's verdicts
 	cvPlan.finish(cvLocal)                                                 // NWP-20261209-03: the round's counts line
+	if os.Getenv("NOWHERE_SEAL_FORCE") != "1" && cvPlan.refused() {
+		// NWP-20261224-56: an app is behind here, and the session's list could not be written (convergePlan.pin). RETRY.
+		sealRefusedWhy = "converge-head-moved"
+		fmt.Printf("push: profile %s SEAL REFUSED -- %s (NWP-20261224-56)\n", logProfile(profile), cvPlan.refusal())
+		sealRefused = true
+		return
+	}
 	// Read AFTER the union above, so a carried package's line is in the index it publishes -- otherwise the
 	// next handset carries bytes it can never install.
 	var appsIdx map[string]string
@@ -9202,6 +9456,8 @@ func pushProfile(base, profile, pass, src string) {
 	var labelsIdx map[string]string
 	var ownLabel string
 	signinsIdx := oldM.SignIns        // NWP-20270102-17: a scoped push carries its head's list; it adds nothing and drops nothing
+	signoutsIdx := oldM.SignOuts      // NWP-20270107-06: the same for this profile's whole-save times
+	var signoutOwn *signoutSample     // this phone's sample as read; a converge retry rebuilds from it, never signoutsIdx
 	var asksIdx map[string]releaseReq // NWP-20270102-20: the remote release requests, bare vault only like claimsIdx
 	var relAsks map[string]int64      // the local asks as parsed; a converge retry rebuilds from these, never asksIdx
 	relNow := releaseClock()
@@ -9219,6 +9475,11 @@ func pushProfile(base, profile, pass, src string) {
 		var signinAdded bool
 		signinsIdx, signinAdded = signinsForSeal(profile, oldM.SignIns)
 		fmt.Println(signinsLogLine(signinsIdx, signinAdded))
+		// NWP-20270107-06: this phone's newest whole save of this profile, matched by the hash in signout-save. Counts only.
+		var signoutAdded bool
+		signoutOwn = signoutSealSample(profile)
+		signoutsIdx, signoutAdded = signoutsToPublish(oldM.SignOuts, signoutOwn)
+		fmt.Println(signoutsLogLine(signoutsIdx, signoutAdded))
 		// The remote release requests ride beside the claims they ask about, with the same one home: a scoped push
 		// publishes none and reads none. Built from the claims this seal publishes, so an ask only stands while
 		// another unit really holds the package.
@@ -9228,9 +9489,9 @@ func pushProfile(base, profile, pass, src string) {
 	if len(claimsRefused) > 0 {
 		// FIRST DEVICE WINS: another unit holds these and is still live, so this handset did NOT take them.
 		// Said out loud because the user has to be told, and a silent refusal is the failure mode the
-		// 2026-09-10 decision exists to avoid.
-		fmt.Printf("push: profile %s claim REFUSED for %d package(s) -- another device holds them: %v\n",
-			logProfile(profile), len(claimsRefused), claimsRefused)
+		// 2026-09-10 decision exists to avoid. NWP-20270107-39: a count, never the names: roam.log outlives the session.
+		fmt.Printf("push: profile %s claim REFUSED for %d package(s) -- another device holds them\n",
+			logProfile(profile), len(claimsRefused))
 	}
 	// THE SUCCESS SIDE OF THE SAME RECORD, which NWP-20260911-01 shipped without: only REFUSALS were
 	// audible, so a seal that published a perfectly good claim was indistinguishable in the log from one
@@ -9297,7 +9558,7 @@ func pushProfile(base, profile, pass, src string) {
 	// write a head byte-shaped like one sealed before the flag existed. This marker tells the two apart; only the
 	// seal that actually built the #media per-file index sets it (never NOWHERE_SEAL_FULL, never another scope).
 	essIdxBuilt := mediaEssentialCarryOn(profile) && incrementalSeal()
-	newM := chunkManifest{Version: ver, Chunks: chunks, Sizes: sizes, Deferred: deferredMap, Pkg: pkgBytes, Ess: essMap, EssIdx: essIdxBuilt, Apps: appsIdx, Gone: goneIdx, Claims: claimsIdx, Labels: labelsIdx, SignIns: signinsIdx, Asks: asksIdx, PkgSpan: pkgSpans, PkgSum: pkgSum, PkgIdx: pkgIdx, PkgUnk: pkgUnk, Rnd: pushRnd, PkgBy: convergePkgBy(cvPlan, profile, pass, pkgSum, pkgIdx, oldM), PkgOwn: convergePkgOwn(cvPlan, pkgSum)}
+	newM := chunkManifest{Version: ver, Chunks: chunks, Sizes: sizes, Deferred: deferredMap, Pkg: pkgBytes, Ess: essMap, EssIdx: essIdxBuilt, Apps: appsIdx, Gone: goneIdx, Claims: claimsIdx, Labels: labelsIdx, SignIns: signinsIdx, SignOuts: signoutsIdx, Asks: asksIdx, PkgSpan: pkgSpans, PkgSum: pkgSum, PkgIdx: pkgIdx, PkgUnk: pkgUnk, Rnd: pushRnd, PkgBy: convergePkgBy(cvPlan, profile, pass, pkgSum, pkgIdx, oldM), PkgOwn: convergePkgOwn(cvPlan, pkgSum), Snd: convergeOwnPush()}
 	// NWP-20261223-08: the #media Live list (media_live.go): a session that sees another handset publishing lists the
 	// head it restored, every writer carries the list, and both #media releases keep every listed head.
 	if isSharedMediaScope(profile) {
@@ -9393,8 +9654,9 @@ func pushProfile(base, profile, pass, src string) {
 		// PER PHASE -- the precise complement of the shrink-count net below. An empty/new head (oldN==0, e.g. a
 		// freshly created vault, or a legacy non-CDC head restored atomically) has nothing to protect, so it's
 		// exempt and the first real seal proceeds (and records the receipt). Inert off-device (no state dir ->
-		// restoreReceiptDir()==""), so host CLI / tests are unchanged. One exemption (NWP-20261201-11): a #media session
-		// whose sign-in proved there was no head passes when the carry folds the stored head in (noHeadCarryMayExcuse).
+		// restoreReceiptDir()==""), so host CLI / tests are unchanged. Two exemptions, each for a session whose sign-in
+		// proved there was no head and whose carry folds the stored head in: #media (NWP-20261201-11,
+		// noHeadCarryMayExcuse) and #apps (NWP-20270107-33, appsNoHeadAtLogin).
 		// NWP-20260907-13: EXISTENCE IS NOT ENOUGH FOR TWO HANDSETS, and this is the shape expectRef
 		// structurally cannot see. That guard samples the head at the START of this push and compares at
 		// the PUT, so it catches a head that moved DURING a seal -- about one round trip. The common
@@ -9487,6 +9749,18 @@ func pushProfile(base, profile, pass, src string) {
 		// The stored head carries a per-file index iff it was written file-aligned; this seal writes one iff
 		// essIndexOn. Equal means the counts describe the same kind of thing.
 		sameAlignment := (len(oldM.Ess) > 0) == essIndexOn(profile)
+		// NWP-20270108-05: the carry leaves a parked app's cache files out on purpose, so the guard judges the stored
+		// head without them (headWithoutAppCache), and the walk's own cache folders are no credit against the rest.
+		oldPkg, oldDef := oldM.Pkg, oldM.Deferred
+		if mediaCarryRan {
+			g := headWithoutAppCache(oldM)
+			oldN, oldBytes, oldPkg, oldDef = g.chunks, g.bytes, g.pkg, g.deferred
+			sealDropped -= sealStats.cacheDropped
+			if g.cacheFiles > 0 {
+				fmt.Printf("push: profile %s shrink check: %d app cache file(s) of the stored head left out of the comparison (%d of %d chunks count)\n",
+					logProfile(profile), g.cacheFiles, oldN, len(oldM.Chunks))
+			}
+		}
 		shrank := (nchunks+carriedChunks)*5 < oldN
 		if !sameAlignment && len(oldM.Ess) > 0 {
 			wasChunks := shrank
@@ -9529,7 +9803,7 @@ func pushProfile(base, profile, pass, src string) {
 			// look fuller, never thinner, and the genuinely dangerous case (essential files VANISHED --
 			// present in neither Sizes nor Deferred) is still unexplained and still refused. Only GROWTH
 			// counts: a partial restore that also lost deferred entries gets no credit here.
-			defMigrated := deferredGrowth(oldM.Deferred, deferredMap)
+			defMigrated := deferredGrowth(oldDef, deferredMap)
 			// NWP-20261010-06: what EVERY refusal arm below says -- the comparison that brought control there on
 			// the refusal line itself, then the stored head's packages this walk is short of on lines of their own
 			// (shrinkShortfall says why they must not share the refusal line). Closures, so only a refusal pays.
@@ -9540,7 +9814,7 @@ func pushProfile(base, profile, pass, src string) {
 			// session refuses every periodic seal, and the issue report carries only a log's last 300 lines: a block
 			// printed once would scroll out of the very ticket that needs it.
 			printShortfall := func() {
-				head, entries := shrinkShortfall(oldM.Pkg, pkgBytes, oldM.Deferred, deferredMap, incrementalSeal(),
+				head, entries := shrinkShortfall(oldPkg, pkgBytes, oldDef, deferredMap, incrementalSeal(),
 					strings.HasSuffix(profile, "#media"))
 				for _, ln := range shrinkShortfallLog(logProfile(profile), head, entries) {
 					fmt.Println(ln)
@@ -9568,13 +9842,14 @@ func pushProfile(base, profile, pass, src string) {
 				for rel := range deferredMap {
 					rels = append(rels, rel)
 				}
-				allowed, unexplained := shrinkIntentAllowed(kind, declared, oldM.Pkg, pkgBytes, rels)
+				allowed, unexplained := shrinkIntentAllowed(kind, declared, oldPkg, pkgBytes, rels)
 				if !allowed && kind == "inferred" {
-					fmt.Printf("push: profile %s shrink intent is INFERRED and does not explain this shrink (unexplained: %v) -- refusing as if unarmed (NWP-20260903-13)\n",
-						logProfile(profile), unexplained)
+					// NWP-20270107-39: a count, never the names: roam.log outlives the session.
+					fmt.Printf("push: profile %s shrink intent is INFERRED and does not explain this shrink (%d package(s) unexplained) -- refusing as if unarmed (NWP-20260903-13)\n",
+						logProfile(profile), len(unexplained))
 				}
 				if kind == "android" {
-					explained, short := shrinkAndroidExplains(declared, oldM.Pkg, pkgBytes, incrementalSeal(), loadDropList(), sealDropped, defMigrated, lost)
+					explained, short := shrinkAndroidExplains(declared, oldPkg, pkgBytes, incrementalSeal(), loadDropList(), sealDropped, defMigrated, lost)
 					if explained {
 						allowed, usedShrinkIntent = true, true // set here so the case body does not print the deliberate line
 						fmt.Printf("push: profile %s shrink %d -> %d chunks ALLOWED -- %d package(s) Android cleared or removed account for %dB of %dB lost (NWP-20261129-04)\n", logProfile(profile), oldN, nchunks, len(declared), short, lost)
@@ -9740,8 +10015,8 @@ func pushProfile(base, profile, pass, src string) {
 			writeAppsSeal(os.Getenv("NOWHERE_STATE"), profile, pass, appsEv)
 			if len(vanished) > 0 || lineLost > 0 {
 				if len(vanished) > 0 {
-					sort.Strings(vanished) // deterministic, so the refusal reads the same in a log and in a test
-					fmt.Printf("push: profile %s SEAL REFUSED -- %d package(s) the stored head carries are absent from this seal and nothing declared their removal: %v. This handset most likely never received them (another device signed into this account installed them), and sealing would drop their code from the ACCOUNT, not just from here. The stored head is intact and untouched; #apps is best-effort, so the sign-out itself still completes. Uninstall them deliberately, or sign in here once so they restore, and this seal will carry them again.\n", logProfile(profile), len(vanished), vanished)
+					// NWP-20270107-39: a count, never the names: roam.log outlives the session.
+					fmt.Printf("push: profile %s SEAL REFUSED -- %d package(s) the stored head carries are absent from this seal and nothing declared their removal. This handset most likely never received them (another device signed into this account installed them), and sealing would drop their code from the ACCOUNT, not just from here. The stored head is intact and untouched; #apps is best-effort, so the sign-out itself still completes. Uninstall them deliberately, or sign in here once so they restore, and this seal will carry them again.\n", logProfile(profile), len(vanished))
 				}
 				if lineLost > 0 {
 					fmt.Printf("push: profile %s SEAL REFUSED -- %d package(s) keep their deferred bytes in this seal but lost their app-index line; the next sign-in would raise no placeholder for them. The stored head is intact and untouched; #apps is best-effort, so the sign-out itself still completes.\n", logProfile(profile), lineLost)
@@ -9812,9 +10087,9 @@ func pushProfile(base, profile, pass, src string) {
 			spr = &sealPrunePending{base: base, profile: profile, pass: pass, dk: append([]byte(nil), dk...), dropped: dropped}
 			spr.scopes = sd
 		}
-		signVault(v, dk)
-		vh := postBlob(base, serializeVault(v))
+		vh := postBlob(base, mustVaultBlob(v, dk, profile, pass))
 		convergeNoteHead(vh, newM) // NWP-20261209-03: the receipt write below also writes the base from this manifest
+		convergeNoteSent(profile, rcptRef, vh, v, newM, cvLocal)
 		putHead(base, profile, pass, vh)
 		committedHead = vh
 		if v.RecoveryRef != "" {
@@ -9826,7 +10101,7 @@ func pushProfile(base, profile, pass, src string) {
 		hk, _ := headWriteRef(profile, pass)
 		capAfterPublish(hk, func() { writeRestoreReceipt(rcptRef, vh) })
 		if convergeDir() != "" && convergeScopeOn(profile) { // NWP-20261211-01: the retry and the read-back
-			cvRun = &convergeRun{base: base, profile: profile, pass: pass, rcptRef: rcptRef, dk: dk, plan: cvPlan, local: cvLocal, walked: newM, old: oldM, val: vh, vault: true, asks: relAsks}
+			cvRun = &convergeRun{base: base, profile: profile, pass: pass, rcptRef: rcptRef, dk: dk, plan: cvPlan, local: cvLocal, walked: newM, old: oldM, signout: signoutOwn, val: vh, vault: true, asks: relAsks}
 		}
 		// NWP-20261211-02: the discard notice waits for this head.
 		capAfterPublish(hk, dn.headLanded)
@@ -9858,13 +10133,14 @@ func pushProfile(base, profile, pass, src string) {
 			dlog("push: profile %s late carry: not merged (%s) -- the publish below is judged as before (B1 U4)", logProfile(profile), why)
 		}
 		convergeNoteHead(manifestHash, newM) // NWP-20261209-03: the receipt write below also writes the base from this manifest
+		convergeNoteSent(profile, rcptRef, manifestHash, nil, newM, cvLocal)
 		putHead(base, profile, pass, manifestHash)
 		// #72: we now hold a byte-complete copy of this head (keyed by stable v2 ref) -- once its PUT has landed
 		// (NWP-20261123-01): hk is the key putHead just wrote.
 		hk, _ := headWriteRef(profile, pass)
 		capAfterPublish(hk, func() { writeRestoreReceipt(rcptRef, manifestHash) })
 		if convergeDir() != "" && convergeScopeOn(profile) { // NWP-20261211-01: the retry and the read-back
-			cvRun = &convergeRun{base: base, profile: profile, pass: pass, rcptRef: rcptRef, dk: dk, plan: cvPlan, local: cvLocal, walked: newM, old: oldM, val: manifestHash, asks: relAsks}
+			cvRun = &convergeRun{base: base, profile: profile, pass: pass, rcptRef: rcptRef, dk: dk, plan: cvPlan, local: cvLocal, walked: newM, old: oldM, signout: signoutOwn, val: manifestHash, asks: relAsks}
 		}
 		// NWP-20261211-02: the discard notice waits for this head.
 		capAfterPublish(hk, dn.headLanded)
@@ -9987,11 +10263,13 @@ func uploadWorkers() int {
 // from writeTarEntry, SHARED with the incremental chunker (incremental_seal.go) so the two seal paths produce
 // byte-identical tars. Live-user churn (grow/shrink/vanish) is handled there.
 func tarDirTo(dir string, w io.Writer) (int64, error) {
-	return tarDirToExcl(dir, w, nil)
+	return tarDirToExcl(dir, w, nil, false)
 }
 
-// tarDirToExcl is tarDirTo with walkChunksExcl's exclusion of this scope's unfetched packages (NWP-20261130-03).
-func tarDirToExcl(dir string, w io.Writer, excl map[string]bool) (int64, error) {
+// tarDirToExcl is tarDirTo with walkChunksExcl's exclusion of this scope's unfetched packages (NWP-20261130-03) and its
+// shared: only Android/data and Android/obb hold app cache folders there (NWP-20270107-12), and a person's own top folder
+// is never a dropped app's (sharedOwnRel, NWP-20270107-41).
+func tarDirToExcl(dir string, w io.Writer, excl map[string]bool, shared bool) (int64, error) {
 	tw := tar.NewWriter(w)
 	blind := 0
 	var dropped int64
@@ -10017,7 +10295,7 @@ func tarDirToExcl(dir string, w io.Writer, excl map[string]bool) (int64, error) 
 		if rel == "." {
 			return nil
 		}
-		if info.IsDir() && dropPkgForRel(rel, dropPkgs) {
+		if info.IsDir() && !sharedOwnRel(rel, shared) && dropPkgForRel(rel, dropPkgs) {
 			dropped += subtreeBytes(p) // priced for the shrink guard, same as the incremental walk
 			return filepath.SkipDir    // DIA-20260804-04: the user switched this app Off -> its data is not carried
 		}
@@ -10035,7 +10313,7 @@ func tarDirToExcl(dir string, w io.Writer, excl map[string]bool) (int64, error) 
 			dropped += subtreeBytes(p) // priced for the shrink guard, same as walkChunks
 			return filepath.SkipDir    // NWP-20261102-01: Play's download cache -- see isPlayDownloadPath
 		}
-		if cacheDir, _ := isAppCacheRel(rel); info.IsDir() && cacheDir {
+		if cacheDir, _ := isAppCacheRel(rel, shared); info.IsDir() && cacheDir {
 			// NWP-20270104-05: an app's cache/ or code_cache/ is written as its directory entry only, as walkChunks
 			// does, and its contents are priced for the shrink guard and skipped. See isAppCacheRel.
 			if err := writeTarEntry(tw, p, info, rel); err != nil {
@@ -10574,6 +10852,12 @@ type chunkManifest struct {
 	// when the marker names the profile and the sample's uid, and otherwise carries the list unchanged; a scoped push
 	// adds none and carries its own head's list unchanged. The vault restore records the range it gives (signinRange) in the sign-in summary.
 	SignIns []signinSample `json:"signins,omitempty"`
+	// SignOuts is how long this profile's newest whole save took on each phone (NWP-20270107-06, signout_estimate.go):
+	// one entry per phone (Unit is deviceUnitID()), the newest twenty phones. Sealed under the DK with the rest of the
+	// manifest, bare vault only, so it is never on a server in the clear. A bare seal of the profile signout-save names
+	// replaces this phone's entry; a scoped push carries its own head's list unchanged. The vault restore hands this
+	// phone's value to the session, whose sign-out shows its time left from it.
+	SignOuts []signoutSample `json:"signouts,omitempty"`
 	// Asks is the remote release request index (NWP-20270102-20, decided 2026-09-12 in `docs/product-decisions.md`):
 	// pkg -> the unit that asked the holder to let go and the second of the ask. Sealed under the DK with the rest of
 	// the manifest, bare vault only. The claims index's disjoint halves: a seal rewrites only this unit's entries and
@@ -10603,6 +10887,18 @@ type chunkManifest struct {
 	// by a data-scope seal; omitempty keeps off and measure heads byte-identical. A reader whose label differs takes no
 	// verdict on such a unit (convergeOtherOwn).
 	PkgOwn map[string][]string `json:"pown,omitempty"`
+	// PkgIdle is unit -> the digest of the last copy that a person's phone wrote, for a unit whose copy in this head holds
+	// nothing since but the app's own writes on a phone where nobody opened it. Nothing writes it yet: it comes with the
+	// step that tells the two apart, and only with NOWHERE_CONVERGE=1.
+	PkgIdle map[string]string `json:"pidl,omitempty"`
+	// Snd is a random mark of the push that wrote this head, so that its phone knows its own work when the store's answer
+	// was lost (converge.go convergeOwnWork). Written only with NOWHERE_CONVERGE=1.
+	Snd string `json:"snd,omitempty"`
+	// sealed is the time of the save that left this copy (vault.LastSeal), or of the person who put an earlier version of
+	// the profile back (rollbackHead), and past the manifests of the vault's older versions (olderManifests). The bare
+	// vault's readers set both; no head carries them.
+	sealed int64
+	past   map[string]bool
 	// PkgIdx is true when the seal that wrote this head indexed EVERY entry of the scope into PkgSum (the EssIdx
 	// pattern): an empty or absent PkgSum then means "indexed, no unit", never "not measured". A head without it
 	// (every head before this build, a scope or seal that does not index, a seal that carried a unit unread with no
@@ -10920,7 +11216,9 @@ func getHeadBlob(base, head string) []byte {
 			fail(fmt.Sprintf("corrupt head blob in store: blob/%s is %d bytes hashing to %s -- REFUSING rather than treating it as a legacy head (that would overwrite the vault and drop 2FA/recovery)", head, len(b), got))
 		}
 		fmt.Fprintf(os.Stderr, "  head blob %s corrupt in store (got %s), refetch %d/%d\n", short(head), short(got), attempt, tries)
-		if capMode() {
+		if r, ok := namedStore(base); ok {
+			r.src.invalidate("blob/" + head) // the named store's own cap, never the process's under the same key
+		} else if capMode() {
 			capInvalidate("blob/" + head) // drop the cached cap so the retry re-presigns (maybe a healthy replica)
 		}
 		time.Sleep(s3RetryBase << uint(attempt-1))
@@ -12016,6 +12314,11 @@ func concurrentSafeCmd(name string) bool {
 	// or CLEAN-STORAGE that holds sessionMu, and the gate's call after its deadline would time out.
 	case "RERUN-REAP":
 		return true
+	// CLAIM-LEFTOVER (NWP-20270107-25): the gate waits 15 s for the answer while a CLEAN-STORAGE can hold sessionMu for
+	// half a minute. It sets a claim in RAM under pendingReapMu, may raise the stop request and waits only for the RW
+	// slot, bounded; it writes no session state (claim_leftover.go).
+	case "CLAIM-LEFTOVER":
+		return true
 	// RELAY-OPEN (NWP-20261218-13): phone B opening a ring, which has a 3-second budget (docs/call-relay.md 4.2).
 	// Serialized, a ring waited behind a materialise or a seal and rang after the caller had gone. It reads the vault
 	// through relayReadVault, the RELAY-STATUS path (a head read: no sessionMu, no capWrite bracket, capReadMu only
@@ -12031,6 +12334,12 @@ func concurrentSafeCmd(name string) bool {
 	// wait behind a seal or a sign-in, as RELAY-OPEN. They read the session marker and take only relaySigMu and the
 	// session's own mu; no store, no worker op.
 	case "RELAY-ACCEPT", "RELAY-OUTCOME", "RELAY-HANGUP":
+		return true
+	// GET-USAGE and GET-ENTITLEMENT (NWP-20270107-37): the Profile screen's Storage line. They read the marker, the store,
+	// one gateway answer and the wallet file (published by rename) and write nothing under dest; the same walk already runs
+	// outside the lock for the rent (maybePayRent) and the storage count. Serialized, a tapped "Back up" and a "Log off"
+	// waited 56 to 118 s for a count. What a sign-out can do to a walk meanwhile is usage_walk.go's.
+	case "GET-USAGE", "GET-ENTITLEMENT":
 		return true
 	}
 	return false
@@ -12731,6 +13040,11 @@ func handleLogin(conn net.Conn, dest string) {
 		handleConvergeSwap(conn, r, dest)
 		return
 	}
+	if name == "GET-BEHIND" {
+		// The apps whose stored copy is to be put in place on this phone (discard_notice.go): a local read, no store.
+		handleGetBehind(conn, dest)
+		return
+	}
 	if name == "OD-DATA-PENDING" {
 		// NWP-20261130-03: is this package's data still out? AppInstallReceiver asks at a package-added event and suspends
 		// the app on any answer but NO. See handleOdDataPending.
@@ -12895,37 +13209,7 @@ func handleLogin(conn net.Conn, dest string) {
 		// guards uid >= 10, never user 0). (DIA-20260625-13)
 		u, _ := r.ReadString('\n')
 		uid := strings.TrimRight(u, "\r\n")
-		// NWP-20261006-14: the reaped session's plaintext mailbox goes with it -- its rows keep sealed pending copies for
-		// the profile's next sign-in -- and so does any other ended session's (sweepGoneMailboxes). Before the worker:
-		// telMu is never held across a worker op.
-		if n, err := strconv.Atoi(uid); err == nil && n >= 10 {
-			underTelMu(func() {
-				removeMailboxes(uid)
-				sweepGoneMailboxes()
-			})
-			clearMarkerOfGoneUser(dest) // NWP-20261006-15: and a marker that names a gone user (this verb holds sessionMu)
-			reapSessionLists(dest)      // NWP-20261129-19: and, with no session live or parked, its plaintext file-name lists (h59 #11)
-		}
-		out := triggerRoamWorker(dest, "cleanstorage", "x", "", uid, "", nil)
-		// DIA-20260812-11 (#115): the reap's verdict was discarded at THREE layers -- roamd published a
-		// hardcoded OK, this call dropped the return, and ChooserActivity.cleanUserStorage drops the reply.
-		// So a reap that left a departed identity's data on disk was indistinguishable from a clean one, and
-		// nothing retried it because the framework user record was already gone. roamd now classifies:
-		//   ERR-REAP-RESIDUE      the departed identity's DATA is still there -- an amnesia violation
-		//   OK PARTIAL:reap=husk  emptied but the directory could not be unlinked -- untidy, not a leak
-		//   OK PARTIAL:keys=...   the #keys dump could not be sealed (and has now been destroyed)
-		// This is the only hop that can log it: the chooser's socket read caps at 5s while a reap can take
-		// minutes, so the reply channel is not a reliable carrier and the durable record is roamd's ledger at
-		// /data/nowhere/reap-ledger. Logged here so a device with adb, and the issue report, both show it.
-		if v := sealVerb(out); v != "OK" || sealPartsOf(out) != "" {
-			fmt.Fprintf(os.Stderr, "[logind] reap user %s -> %s (see /data/nowhere/reap-ledger)\n", uid, out)
-		}
-		// dn-1106 #1 (NWP-20261107-04): the gate sends this after removeUser for the reap of a landed sign-out, a
-		// throwaway's sign-out, END-UNSAVED and a delete, and each queued its reap only once its seal had landed (or
-		// with none), so the reaped session's keys have no user left.
-		if n, err := strconv.Atoi(uid); err == nil && n >= 10 {
-			forgetSessionKeys("reap")
-		}
+		cleanStorage(dest, uid, "x") // clean_storage.go; the caller, this verb, holds sessionMu
 		fmt.Fprint(conn, "OK\n")
 		return
 	}
@@ -12952,7 +13236,11 @@ func handleLogin(conn net.Conn, dest string) {
 		// exists to remove. Credless, like BT-WIPE: uid "0" is a placeholder and the bootsweep op is
 		// handled before roamd's name/uid arg guard. Goes through triggerRoamWorker so it serialises
 		// under workerMu with every other request.
+		// NWP-20270107-27: first the clean-up of a removed user that an Android restart cut off. It comes before the op
+		// because staging_boot (roamd) keeps every staged Keystore key while the credentials file exists.
+		finishCutOffReap(dest)
 		triggerRoamWorker(dest, "bootsweep", "x", "", "0", "", nil)
+		reapMediaState(dest) // NWP-20261224-64: a user that Android removed before its restart left no clean-up of its own
 		fmt.Fprint(conn, "OK\n")
 		return
 	}
@@ -13509,6 +13797,7 @@ func handleLogin(conn net.Conn, dest string) {
 					gateLog("relay-err", "fields", len(fl))
 				} else {
 					os.Remove(ps)
+					gateAlarmHeld = gateAlarmTaken{}
 					gateLog("relay-clear", "fields", len(fl))
 				}
 			} else if n, perr := strconv.ParseUint(when, 10, 63); perr != nil || n == 0 {
@@ -13656,7 +13945,7 @@ func handleLogin(conn net.Conn, dest string) {
 		out := strings.TrimSpace(triggerRoamWorkerKind(dest, "silence-alarm", name, pass, ruid,
 			readRoamSessionSE(dest), "", pkg, "", nil))
 		// Pass roamd's verdict straight through: "OK" only if it watched the process go.
-		fmt.Printf("gate alarm: silence %s in user %d -> %s\n", pkg, uid, out)
+		fmt.Printf("gate alarm: silence in user %d -> %s\n", uid, out)
 		switch out {
 		case "OK":
 			gateLog("silence-ok", "", 0)
@@ -13712,7 +14001,8 @@ func handleLogin(conn net.Conn, dest string) {
 	}
 	if name == "GET-GATE-ALARM" {
 		// #151: the gate reads AND CLEARS the stashed next-alarm time (one-shot, so a later onResume doesn't
-		// re-schedule the same alarm), then schedules a user-0 alarm at that time. "0" = nothing pending.
+		// re-schedule the same alarm), then schedules a user-0 alarm at that time. "0" = nothing pending. AlarmManager forgets
+		// that alarm at an Android restart, so another gate process than the one that took it gets it again (gate_alarm_held.go).
 		// NWP-20261129-26: a read during a committed cold lock's at-lock relay has already waited for it (waitForAtLockRelay, above sessionMu).
 		p := filepath.Join(dest, "gate-alarm")
 		var b []byte
@@ -13723,6 +14013,10 @@ func handleLogin(conn net.Conn, dest string) {
 			b, err = os.ReadFile(p)
 			if err == nil {
 				os.Remove(p)
+				gateAlarmTake(string(b), gatePeerPID(conn))
+			} else if again := gateAlarmAgain(gatePeerPID(conn), time.Now()); again != "" {
+				b, err = []byte(again), nil
+				fmt.Fprint(os.Stderr, "[logind] gate alarm: given again to a new gate process\n")
 			}
 		}()
 		if err != nil {
@@ -14389,12 +14683,19 @@ func handleLogin(conn net.Conn, dest string) {
 		handleRerunReap(conn, r, dest)
 		return
 	}
+	if name == "CLAIM-LEFTOVER" {
+		// "CLAIM-LEFTOVER\n<uid>\n" (NWP-20270107-25): the gate asks before it removes a user outside the sign-out's queue
+		// (claim_leftover.go). OK, QUEUED, PARKED, BUSY or ERR.
+		handleClaimLeftover(conn, r, dest)
+		return
+	}
 	if name == "SEAL-STATUS" {
 		// The logging-off SESSION polls this to render "Saving your data… N%" while the background seal runs,
 		// then "DONE" once it lands (the switch+reap follow). Keeps the user in the session -- not the gate --
 		// during the upload. (DIA-20260625-04)
 		// NWP-20260901-25 (#145 S1): composed in composeSealStatus so the truth table is unit-testable; the
-		// reply may now be TWO lines (an optional trailing "KIND <kind>"), so single-line readers are
+		// reply may carry more lines after the first (an optional "KIND <kind>", and since NWP-20270107-06 an
+		// "EST <low ms> <high ms> <elapsed ms>" during a sign-out), so single-line readers are
 		// untouched by construction -- the same second-line convention OTA-STATUS uses for PROG, chosen after
 		// the inline-suffix idea DIED against the real parser: the chooser sealScope() takes the LAST field
 		// unconditionally, so a trailing token would have demoted every scope label to "your data" on any
@@ -14992,6 +15293,7 @@ func handleLogin(conn net.Conn, dest string) {
 		ev, _ := r.ReadString('\n')
 		verb, key, val := gateTraceLine(ev)
 		gateLog(verb, key, val)
+		gateAlarmTraced(verb, key, val, gatePeerPID(conn), time.Now())
 		fmt.Fprint(conn, "OK\n")
 		// NWP-20261216-01: an input-stall line starts one bounded roamd inputprobe off this reply (input_probe.go).
 		inputProbeOnTrace(dest, verb)
@@ -15195,6 +15497,15 @@ func handleLogin(conn net.Conn, dest string) {
 		fmt.Fprint(conn, "BLANK\n")
 		return
 	}
+	// NWP-20270107-26: a first line in the form of a request is one this daemon has no arm for (a newer gate's), never
+	// a sign-in: with a second line (CLAIM-LEFTOVER's user id) it would pass for a name and a passphrase, and the wipe
+	// below would empty the state folder. No screen of the gate sends this old sign-in any more. The line's text stays
+	// out of the log, because it could still be a name.
+	if unknownRequestRE.MatchString(name) {
+		fmt.Fprintln(os.Stderr, "[logind] a request this daemon does not know: answered BLANK, nothing emptied (NWP-20270107-26)")
+		fmt.Fprint(conn, "BLANK\n")
+		return
+	}
 	// #30 (NWP-20261117-07): a legacy login wipes and restores into dest and writes the marker -- refuse on a non-tmpfs
 	if refuseNoTmpfs(conn, dest) {
 		return
@@ -15234,6 +15545,9 @@ func handleLogin(conn net.Conn, dest string) {
 		fmt.Fprint(conn, "BLANK\n")
 	}
 }
+
+// unknownRequestRE is the form of every hyphenated request name (CLAIM-LEFTOVER); handleLogin's old sign-in refuses it.
+var unknownRequestRE = regexp.MustCompile(`^[A-Z][A-Z0-9]*(-[A-Z0-9]+)+$`)
 
 // otaAutoGet/otaAutoSet persist the "auto-install while charging" preference (DIA-20260618-06). Device-
 // level: lives in /data/nowhere (alongside the store conf), so it survives reboots + the power-off
@@ -15635,6 +15949,9 @@ func kickMediad(dest string) {
 	name, pass, uid := readRoamSession(dest)
 	if name == "" || uid == "" || isLocalSession(dest) {
 		return
+	}
+	if leftoverClaimed(uid) {
+		return // NWP-20270107-25: the gate is removing this user; its marker stays until Android has accepted that
 	}
 	ingestSnapshotStaged(uid) // NWP-20261203-15: the names GET-INGEST may read through the overlay mediad mounts next
 	// E.5x: clear any stale SWEEP marker first. The marker means "detach my mounts and exit", and the launcher
@@ -16562,8 +16879,10 @@ var telPubHeadOf = func(name, pass string) []byte {
 }
 
 // #136 A3: resolve a profile's telephony pubkey + stable ref from the store head, with NO DK / NO login /
-// NO restore -- TelPub is a plaintext PUBLIC field and parseVault skips the sig check. This is a name+pass
-// existence oracle (as the gate's ENROLL-SE was, before NWP-20261006-09 removed it), so the chooser must call it ONLY after owner-secret auth.
+// NO restore. A vault of today's form has TelPub in the clear, and parseVault skips the sig check. A sealed vault keeps it
+// under K in k_box and under the DK in its header, and keylessVault reads it with the name and passphrase alone
+// (NWP-20270108-10). A head that does not open answers NONE, what an unknown profile gets, and nothing logs the
+// difference. This is a name+pass existence oracle (as the gate's ENROLL-SE was, before NWP-20261006-09 removed it), so the chooser must call it ONLY after owner-secret auth.
 func handleGetTelPub(conn net.Conn, name, pass string) {
 	if name == "" || pass == "" {
 		fmt.Fprint(conn, "BLANK\n")
@@ -16598,8 +16917,8 @@ func handleGetTelPub(conn net.Conn, name, pass string) {
 		fmt.Fprint(conn, "NONE\n") // no head for these creds
 		return
 	}
-	v, isV := parseVault(blob)
-	if !isV || v == nil {
+	v, err := keylessVault(blob, deriveKey(name, pass)) // the ref read derived K: no Argon2 run is added
+	if err != nil {
 		fmt.Fprint(conn, "NONE\n")
 		return
 	}
@@ -16994,8 +17313,14 @@ func triggerRoamWorkerGated(gone func() bool, dest, op, name, pass, uid, seSecre
 			rwSlotWaits.hold(op, h.Milliseconds())
 			setRWHolder("") // before the release, so the next holder's own set is never overwritten
 		}
+		// NWP-20270107-06: a whole periodic or manual save's hold is the sign-out's time left. Before the release, so the
+		// split it reads is this op's own.
+		signoutSaveRecord(dest, op, intent, name, uid, res, tHold, h)
 		<-lane.slot
 	}()
+	if op == "cutoff" {
+		signoutEstBegin(dest, uid, tHold) // NWP-20270107-06: the sign-out's own work starts here
+	}
 	// NWP-20260821-19: the ONLY falsifiable measurement of workerMu contention, and the guard above is
 	// unverifiable without it. Every guard syncLoop applies is an ENTRY guard -- it can stop a seal STARTING,
 	// but it cannot preempt one already holding this lock. So "the login window deferred 0 cycles because it
@@ -17127,6 +17452,8 @@ func runWorkerHeld(lane workerLane, dest, op, name, pass, uid, seSecret, kind, s
 	if op == "out" && uid != "" {
 		pendingReapMu.Lock()
 		reaping := uid == pendingReapUID || uid == pendingSwitchUID
+		// NWP-20270107-25: ...or once the gate has claimed the uid, to remove it outside that queue (claim_leftover.go).
+		reaping = reaping || leftoverClaimedLocked(uid)
 		pendingReapMu.Unlock()
 		// NWP-20260923-03 (G3): ...or once this uid is COLD-LOCKED. The two flags above do not cover a cold lock's
 		// whole span: the teardown publishes pendingSwitchUID before it releases the slot, but the chooser's ACK of
@@ -17549,6 +17876,9 @@ func handleRoamIn(conn net.Conn, dest, name, pass, uid, seSecret, srcUnit string
 	if refuseSignInDuringOta(conn, dest) { // NWP-20261101-11 (Q062): first, before any credential is read
 		return
 	}
+	// NWP-20270107-06: the last session's save time and the one it carried in go before the restore starts, and not at
+	// the return: this restore writes signout-est for the session's own sign-out.
+	signoutEstForget(dest)
 	forgetCreatedCodes() // NWP-20261101-03 (Q048): a sign-in ends the window in which a lost create's code is handed over
 	// NWP-20260824-05: the uid line may carry a KEY MODE after a space ("<uid> nfcfirst"). It rides the
 	// existing line rather than a new one so version skew is safe in the only direction that can happen: the
@@ -17658,6 +17988,7 @@ func handleRoamIn(conn net.Conn, dest, name, pass, uid, seSecret, srcUnit string
 		// arm 1's cap has long lapsed. #204 hit the same thing and answered it the same way, with a re-arm
 		// from completion.
 		armLoginWindow("post-restore", uid, true)
+		signInMediaState(dest) // NWP-20261224-64: an ended session's media state, before the marker (media_state_end.go)
 		if err := markRoamSession(dest, name, pass, uid, seSecret); err != nil {
 			// NWP-20260904-08: a session the daemon cannot record can never be sealed, cold-locked or logged
 			// off -- every one of those starts from this marker. Refuse the login (the chooser reaps the
@@ -17739,8 +18070,10 @@ func handleRoamIn(conn net.Conn, dest, name, pass, uid, seSecret, srcUnit string
 		// blank throwaway"). Before this it became a REAL session whose vault never sealed and whose other scopes,
 		// keyed by the passphrase, sealed over the profile's own (locked_head.go). The restore already refused its
 		// scopes, so the user is empty. NWP-20261124-07: the vault was read and parsed by roamInHead above, so this
-		// makes no second store read.
-		if vaultLocked(headVault, func(v *vault) []byte { return openVaultDKSE(v, name, pass, seKey) }) {
+		// makes no second store read. headDK keeps the key it opened with, for the LASTSEAL
+		// line and stagePortRootAtSignIn below (NWP-20270108-04, -12): an open can cost an Argon2id run.
+		var headDK []byte
+		if vaultLocked(headVault, func(v *vault) []byte { headDK = openVaultDKSE(v, name, pass, seKey); return headDK }) {
 			fmt.Fprintf(os.Stderr, "[logind] roam-in: the stored profile does not open on this phone -> throwaway, never sealed (NWP-20261006-10)\n")
 			head = ""
 		}
@@ -17769,7 +18102,7 @@ func handleRoamIn(conn net.Conn, dest, name, pass, uid, seSecret, srcUnit string
 		// switch in. It never fails or holds the sign-in beyond its one worker call (answers 12 (b) and 14 (a)), and
 		// it never asserts over USB. No droproot here: the session is recorded by now, so its reap (cleanstorage's
 		// portroot_drop_uid) and the boot sweep remove the file on every later end, a failed stage included.
-		stagePortRootAtSignIn(dest, name, pass, uid, headVault, seKey)
+		stagePortRootAtSignIn(dest, uid, headVault, headDK)
 		// Auto-upgrade a legacy profile to the keyslot vault on first login (no re-encryption).
 		recovery := ""
 		func() {
@@ -17781,12 +18114,11 @@ func handleRoamIn(conn net.Conn, dest, name, pass, uid, seSecret, srcUnit string
 		fmt.Fprintf(os.Stderr, "[logind] roam-in %q -> user %s (migrated=%v)\n", name, uid, recovery != "")
 		// "Last active" for the welcome-back: the vault head carries LastSeal (unix time of the previous
 		// session's last push). Legacy/just-migrated heads (LastSeal=0) simply omit it. (DIA-20260625-05)
-		func() {
-			defer func() { recover() }()
-			if vv, isV := parseVault(getHeadBlob("s3", head)); isV && vv.LastSeal > 0 {
-				fmt.Fprintf(conn, "LASTSEAL %d\n", vv.LastSeal)
-			}
-		}()
+		// NWP-20270108-04: from the vault and the key this sign-in already opened, once verified (lastSealOf). Never a
+		// second open here: kekSE is not memoised, so it would delay a tied profile's reply by one Argon2id.
+		if ls := lastSealOf(headVault, headDK); ls > 0 {
+			fmt.Fprintf(conn, "LASTSEAL %d\n", ls)
+		}
 		// NWP-20261217-18: the Wi-Fi recovery observer (wifi_recovery.go). Bookkeeping and a goSafe start, never a wait.
 		// Above the hand-off lines because test-late-work.sh L5 pins holdTelStagingUntilClaim directly before the reply.
 		wifiRecoveryStart(dest, "signin")
@@ -17920,7 +18252,14 @@ func handleRoamInOffline(conn net.Conn, dest, name, pass, uid string) {
 	// connectivity, and sign in with any name and any passphrase (offline credentials are unverifiable here; only
 	// isCreate is blocked). Pure wipe, never a restore -- offline means no store, so this session has no
 	// artifacts of its own to lay down. Costs nothing when the adapter is already off, which is the common case.
+	// NWP-20261224-64: no `in` op stops an earlier mediad here, so ask init to, before the worker's round trip; its state
+	// files go below, before the marker.
+	stopMediad(dest)
 	triggerRoamWorker(dest, "btwipe", "x", "", uid, "", nil)
+	// NWP-20270108-14: before the marker names uid, as beginTelStaging does online. An arrival in this session is handed
+	// over and acknowledged under uid too, so a copy an ended session of the same uid left must not match its receipts.
+	underTelMu(func() { releasePendingOf(uid) })
+	signInMediaState(dest) // NWP-20261224-64
 	if err := markRoamSession(dest, name, pass, uid, ""); err != nil {
 		// NWP-20260904-08: same rule as the online login -- an unrecorded session cannot be logged off,
 		// cold-locked or promoted, so it is refused before the user is seated in it. (The btwipe above has
@@ -17977,6 +18316,10 @@ func handleRoamInOffline(conn net.Conn, dest, name, pass, uid string) {
 	// Locked, as on the online path (NWP-20261010-04).
 	removeWallet(walletPathFor(dest))
 	os.Remove(filepath.Join(dest, ".session")) // NWP-20261005-16: a plaintext passphrase, as on the online path
+	// NWP-20270107-27: the departed session's end-of-session credentials too. An online sign-in's `in` op removes them and
+	// this path runs no `in`. After an Android restart this session's user can have the departed user's id, and its
+	// clean-up would then take that name and passphrase for its own and store its app keys over the other profile's.
+	os.Remove(filepath.Join(dest, ksLogoffCredsFile))
 	// The key hmac must be REMOVED, not merely reloaded: loadFido2HmacEnv ADOPTS the file when one exists
 	// (fido2.go), so calling it alone would import the previous session's assertion rather than drop it. An
 	// offline login asserts no key, so there is nothing legitimate to carry. Remove, then load, so the file and
@@ -18668,7 +19011,9 @@ func noteSealLanded(start int64, out string) {
 var sealDeferCount atomic.Int64
 
 // composeSealStatus is SEAL-STATUS whole truth table (NWP-20260901-25, #145 S1). Line 1 is byte-compatible
-// with every existing reader; line 2 is an optional "KIND <kind>" a new reader may consume.
+// with every existing reader; line 2 is an optional "KIND <kind>" a new reader may consume. While a sign-out runs,
+// one line more follows "KIND logoff" when a whole save's time is known (NWP-20270107-06, signout_estimate.go):
+// "EST <low ms> <high ms> <elapsed ms>". No other run and no verdict carries it.
 //
 //	FAILED[ <cause>]      -- the last seal failed AND nothing is running now
 //	SEALING <prog>        -- ANY seal is live: logoff/manual (sealInFlight) or an announced run (sealRunKind).
@@ -18689,6 +19034,7 @@ func composeSealStatus(dest string) []string {
 	failReason := sealFailReason
 	partial := sealPartial
 	p := sealProg
+	estUID, estStart := signoutUID, signoutStart
 	pendingReapMu.Unlock()
 	live := inFlight || runKind != ""
 	// DIA-20260813-01 (#125 mitigation): read the progress FILE, not just the relay last delivery. On
@@ -18708,6 +19054,11 @@ func composeSealStatus(dest string) []string {
 		lines := []string{"SEALING " + p}
 		if runKind != "" {
 			lines = append(lines, "KIND "+runKind)
+		}
+		if runKind == "logoff" {
+			if est := signoutEstLine(dest, estUID, estStart); est != "" {
+				lines = append(lines, est)
+			}
 		}
 		return lines
 	case failed:
@@ -19152,6 +19503,8 @@ func handleLogout(conn net.Conn, dest string) {
 	sealUnstuck = false                           // DIA-20260813-03: a fresh logoff gets a fresh promise
 	sealProg = ""
 	sealProgAt = time.Now() // #86: start the stall clock now, not at the first chunk
+	// NWP-20270107-06: the time left's clock is clear until this sign-out's cutoff takes the slot, a second try's too
+	signoutUID, signoutStart = uid, time.Time{}
 	pendingReapMu.Unlock()
 	// h47 #1 option A, part 2 (NWP-20261117-04; docs/product-decisions.md, 2026-10-28): the announce this sign-out
 	// replaced was a periodic seal, queued for the RW slot or running in it. Without a request the cutoff, sweep and
@@ -21262,6 +21615,15 @@ func handleResume(conn net.Conn, dest, entry string) {
 		fmt.Fprint(conn, "NONE\n") // no cold-locked session (e.g. a stale resume tap) -> nothing to do
 		return
 	}
+	// NWP-20270107-26: handleGetColdLock's gone-user rule (NWP-20261123-29). A lock whose user no longer exists parks
+	// nothing; the worker would refuse the right passphrase and the gate would call it wrong. On NONE the gate goes back
+	// to the plain form (ResumeReply.GONE). The marker stays for the paths that own clearing it.
+	if uid != "" && androidUserGone(uid) {
+		os.Remove(nfc)
+		fmt.Fprintf(os.Stderr, "[logind] resume: .coldlock names user %s, which no longer exists -- answering NONE (NWP-20270107-26)\n", uid)
+		fmt.Fprint(conn, "NONE\n")
+		return
+	}
 	// Every refusal goes through here: it leaves no key material behind and answers the SAME token whatever the
 	// reason, so the reply says nothing about which lock refused. The log names the reason and never a secret.
 	dropKeyMaterial := func() {
@@ -21479,6 +21841,7 @@ func handleResume(conn net.Conn, dest, entry string) {
 		stashSessionPIN(dest, entry) // the entry is PROVEN here: a wrong one never reaches this line
 	}
 	os.Remove(filepath.Join(dest, ".coldlock"))
+	gateAlarmEnd() // the session's own clock takes over, as at a sign-in
 	pendingReapMu.Lock()
 	if pendingLockUID == uid {
 		pendingLockUID = ""
@@ -21548,6 +21911,19 @@ func handleResume(conn net.Conn, dest, entry string) {
 	closeLoginWindow(uid)
 }
 
+// lastSealOf is the time of the last landed save in v, the bare vault a sign-in read, with dk the key it opened with
+// (NWP-20270108-04). 0, so no LASTSEAL line, for no vault, a vault that did not open, or a signed one that does not
+// verify. An unsigned old vault that opened still answers its time.
+func lastSealOf(v *vault, dk []byte) int64 {
+	if v == nil || dk == nil {
+		return 0
+	}
+	if v.Sig != "" && !verifyVault(v, dk) {
+		return 0
+	}
+	return v.LastSeal
+}
+
 // telHandoffPanic is the recover of the two telephony hand-offs (NWP-20261017-25). The hand-off is best-effort and
 // must never fail the reply, so the panic is still swallowed; what changed is that it is no longer silent. A store
 // read that failed after its retries (checkRead's storeReadErr) prints one FAILED line through logSafeStoreErr,
@@ -21606,7 +21982,12 @@ func telHandoffRoamInGuarded(name, pass, head string, seKey []byte, uid string, 
 		return
 	}
 	if v, isV := parseVault(getHeadBlob("s3", head)); isV && v != nil {
-		if dk := resolveDK("s3", name, pass, seKey); dk != nil {
+		// NWP-20270108-04: the key of the vault parsed here, never of the one the ref names by now.
+		if dk := openVaultDKSE(v, name, pass, seKey); dk != nil {
+			if v.Sig != "" && !verifyVault(v, dk) {
+				fmt.Fprintf(os.Stderr, "[logind] roam-in %q -> telephony hand-off skipped: the stored vault did not verify -- the items stay sealed for the next sign-in\n", name)
+				return
+			}
 			if n, skipped, err := stageTelInboxGuarded(v, dk, profileRefV2(name, pass), uid, mayWrite); skipped {
 				fmt.Fprintf(os.Stderr, "[logind] roam-in %q -> telephony hand-off skipped, kept sealed: the sign-in's late work was abandoned or its session ended (h46 #1)\n", name)
 			} else if err != nil {
@@ -21635,6 +22016,10 @@ func telHandoffResume(name, pass, uid string, se []byte) {
 	dk := openVaultDKSE(v, name, pass, se) // pass -> the marker's secret -> fido2 (hmac env already loaded above)
 	if dk == nil {
 		fmt.Fprintf(os.Stderr, "[logind] resume %q -> telephony hand-off skipped: the vault did not open with this session's credential -- the items stay for the next sign-in\n", name)
+		return
+	}
+	if v.Sig != "" && !verifyVault(v, dk) { // NWP-20270108-04
+		fmt.Fprintf(os.Stderr, "[logind] resume %q -> telephony hand-off skipped: the stored vault did not verify -- the items stay sealed for the next sign-in\n", name)
 		return
 	}
 	// NWP-20260924-04: APPEND. This session's mailbox may already hold rows the chooser re-staged for
@@ -23073,7 +23458,8 @@ func readSsaidRecord(base, nm, pw string) string {
 // noteLastRound says, at a bare restore, that the profile's last seal round left a scope unsaved (the !round
 // record, NWP-20261204-01, h58 #1), and hands the parts to the login daemon through NOWHERE_LASTSAVE_OUT (roamd
 // sets it to $STATE/lastsave.<uid>). dk is the key the restore resolved, the DK for a vault head. It never fails
-// the restore: a legacy head or an index that does not open says nothing, and a failure is one log line.
+// the restore: a legacy head or an index that does not open says nothing, and a failure is one log line. A signed
+// vault that does not verify under dk is such a failure: its index is not read (NWP-20270108-04).
 func noteLastRound(base, profile string, dk []byte, head string) {
 	defer func() {
 		if recover() != nil {
@@ -23083,6 +23469,10 @@ func noteLastRound(base, profile string, dk []byte, head string) {
 	v, isV := parseVault(headBlobGet(base, head))
 	if !isV || v == nil {
 		return // a legacy head carries no index
+	}
+	if dk != nil && v.Sig != "" && !verifyVault(v, dk) {
+		fmt.Printf("restore: profile %s: the last-save check did not run (h58 #1)\n", logProfile(profile))
+		return
 	}
 	idx, ok := openScopeIndex(dk, v.Scopes)
 	if !ok {
@@ -23406,6 +23796,10 @@ func syncLoop(dest string) {
 		}()
 		split := takeSealSplit(dest) // NWP-20261123-06: read and removed on every path, the skipped ones too
 		if out == "SKIP-REAPING" {
+			// NWP-20270107-25: this save never ran, so its announce ends here (it stood for up to 65 minutes: a Back up
+			// now joined it, DELETE and ROTATE answered BUSY) and the change mark it took at its announce goes back.
+			clearSealRunIf("periodic")
+			periodicDirty.Store(true)
 			continue // a reap is in progress for this user -> skip silently (not a seal failure)
 		}
 		if sealVerb(out) == "SKIP-STOPPED" {
@@ -23435,7 +23829,10 @@ func syncLoop(dest string) {
 // Reuses the session creds from .roamsession (same source the periodic seal uses) to resolve the profile's
 // refs + sizes via profileFootprint -- a store round-trip, so the screen loads it async. "NONE" when no one
 // is logged in, "LOCAL" for a throwaway (not in the store), else "OK bytes=<total>".
+// It runs outside sessionMu (NWP-20270107-37): a count that a sign-out, a deletion or a passphrase change overtakes
+// answers "NONE" and leaves no key behind (usage_walk.go).
 func handleGetUsage(conn net.Conn, dest string) {
+	forgets := keyForgets.Load() // before the marker: see dropLateKeys
 	name, pass, _ := readRoamSession(dest)
 	if name == "" {
 		// NWP-20261011-21: say so. This arm rendered as a bare dash on the Storage screen with no line anywhere,
@@ -23449,7 +23846,15 @@ func handleGetUsage(conn net.Conn, dest string) {
 		fmt.Fprint(conn, "LOCAL\n")
 		return
 	}
-	fp, measured := footprintOf("s3", name, pass, seFromSession(dest))
+	proofs := watchReadProofs(name, pass)
+	defer dropLateKeys(dest, name, pass, forgets, proofs) // a defer: a walk that fails must leave no key either
+	fp, measured := sharedFootprint("s3", name, pass, seFromSession(dest))
+	conn.SetDeadline(time.Now().Add(loginConnDeadline)) // the walk can outlast the deadline handleLogin set
+	if countOvertaken(dest, name, pass) {
+		fmt.Fprintf(os.Stderr, "[logind] GET-USAGE -> NONE: a sign-out, a deletion or a passphrase change overtook the count (NWP-20270107-37)\n")
+		fmt.Fprint(conn, "NONE\n")
+		return
+	}
 	if !measured {
 		// A number we cannot stand behind is worse than no number: the GB-USED line is what a user reads
 		// when deciding whether their plan is big enough, and a confidently small one says "plenty left".
@@ -23466,8 +23871,10 @@ func handleGetUsage(conn net.Conn, dest string) {
 // handleGetEntitlement backs the GET-ENTITLEMENT verb (Phase 5): the app store's storage-headroom header. It
 // needs a live STORED session AND a configured gateway (the entitlement is gateway-authoritative); otherwise
 // "NONE"/"LOCAL" so the UI just omits the headroom line. Like GET-USAGE this is a store + gateway round-trip, so
-// the screen loads it async.
+// the screen loads it async. Outside sessionMu too (NWP-20270107-37): overtaken, it answers "UNKNOWN", never "NONE",
+// which the chooser reads as "no plan".
 func handleGetEntitlement(conn net.Conn, dest string) {
+	forgets := keyForgets.Load() // before the marker: see dropLateKeys
 	name, pass, _ := readRoamSession(dest)
 	if name == "" {
 		fmt.Fprint(conn, "NONE\n")
@@ -23482,7 +23889,14 @@ func handleGetEntitlement(conn net.Conn, dest string) {
 		fmt.Fprint(conn, "NONE\n") // unmanaged device: no plan to report
 		return
 	}
-	fmt.Fprint(conn, entitlementLine(newGatewayClient(gw, gwDefault), "s3", name, pass, capWalletPath(), seFromSession(dest)))
+	proofs := watchReadProofs(name, pass)
+	defer dropLateKeys(dest, name, pass, forgets, proofs) // a defer: a walk that fails must leave no key either
+	line := entitlementLine(newGatewayClient(gw, gwDefault), "s3", name, pass, capWalletPath(), seFromSession(dest))
+	conn.SetDeadline(time.Now().Add(loginConnDeadline)) // the walk can outlast the deadline handleLogin set
+	if countOvertaken(dest, name, pass) {
+		line = "UNKNOWN\n" // the whole line was built first: the wallet file may already be the next session's
+	}
+	fmt.Fprint(conn, line)
 }
 
 // handleBackup forces an immediate seal of the LIVE roamed session to the store -- the "Back up now" action on
@@ -23915,6 +24329,8 @@ func handleExport(conn net.Conn, dest string, bundle []byte) {
 // screen: "SNAP <version> <unixTime>" per snapshot (newest-first) terminated by "END", or NONE/LOCAL/EMPTY/ERR.
 // NWP-20261006-23: ERR is a store read that failed. It used to panic out of the handler with no reply, and the
 // screen rendered no reply as "No earlier versions yet" -- hiding the one way back to a good save.
+// NWP-20270108-08: ERR is also a vault that opened and does not verify. The cached security-key response is loaded
+// first, as handlePinStatus does: without it a vault whose only login slot is a security key is never verified.
 func handleGetSnapshots(conn net.Conn, dest, base string) {
 	name, pass, _ := readRoamSession(dest)
 	if name == "" {
@@ -23925,16 +24341,23 @@ func handleGetSnapshots(conn net.Conn, dest, base string) {
 		fmt.Fprint(conn, "LOCAL\n") // a throwaway never roamed -> no store snapshots
 		return
 	}
+	loadFido2HmacEnv(dest)
 	var snaps []headSnap
+	var lerr error
 	if !func() (ok bool) {
 		defer func() {
 			if recover() != nil {
 				ok = false
 			}
 		}()
-		snaps = snapshotList(base, name, pass)
+		snaps, lerr = snapshotListSE(base, name, pass, seFromSession(dest))
 		return true
 	}() {
+		fmt.Fprint(conn, "ERR\n")
+		return
+	}
+	if lerr != nil {
+		fmt.Fprintf(os.Stderr, "[logind] snapshots: %v\n", lerr) // snapshotListSE's fixed text: no profile name
 		fmt.Fprint(conn, "ERR\n")
 		return
 	}
@@ -23974,6 +24397,10 @@ func stageTelInboxForLiveSession(base, name, pass, uid string, se []byte) {
 	}
 	dk := openVaultDKSE(v, name, pass, se)
 	if dk == nil {
+		return
+	}
+	if v.Sig != "" && !verifyVault(v, dk) { // NWP-20270108-04
+		fmt.Fprintf(os.Stderr, "[logind] %q user %s -> telephony hand-off skipped: the stored vault did not verify -- the items stay sealed for the next sign-in\n", name, uid)
 		return
 	}
 	if n, err := stageTelInboxLocked(v, dk, profileRefV2(name, pass), uid); err != nil {
@@ -24471,6 +24898,15 @@ func main() {
 		dump, _ := io.ReadAll(io.LimitReader(os.Stdin, 2<<20))
 		fmt.Print(parseExitInfo(string(dump), uid, mediaExitLabels))
 		return
+	case "bootexits": // bootexits <uid> -- NWP-20270108-16, run by the roamd RO worker for REPORT-ISSUE
+		// stdin is roamd's clock line, the session's start, the woken packages, the dump and its exit status. The
+		// reply is one line of counts, or ERR-DUMP. Exit 0 always, so roamd forwards every outcome verbatim.
+		uid := ""
+		if len(os.Args) > 2 {
+			uid = os.Args[2]
+		}
+		fmt.Print(bootExitsReply(os.Stdin, uid))
+		return
 	case "uiderrorsfloor": // uiderrorsfloor -- NWP-20261010-06, run by roamd's `in` op: the file's size at sign-in
 		f, err := uiderrorsFloor(uiderrorsPath)
 		if err != nil {
@@ -24600,6 +25036,7 @@ func main() {
 			// logProfile also splits the scope out of the quotes, so a restore line now reads in the same shape
 			// as the push line it will be compared with.
 			noteNoMediaHeadAtLogin(base, profile, pass)
+			noteNoAppsHeadAtLogin(base, profile, pass)
 			fmt.Printf("restore: profile %s empty -> nothing [%s]\n", logProfile(profile), headSplit)
 			return
 		}
@@ -24633,6 +25070,7 @@ func main() {
 			}
 			convergeNoteHead(restoredHead, m) // NWP-20261209-03: finishRestore's receipt also writes the base from it
 			signinEstStage(m)                 // NWP-20270103-09: the vault's sign-in range for the gate, before any chunk is fetched
+			signoutEstStage(m)                // NWP-20270107-06: this phone's last whole-save time, for the session's sign-out
 			restoreRnd = m.Rnd                // NWP-20261217-06: finishRestore's complete arm writes this head's round tag (round_tag.go)
 			if strings.HasSuffix(profile, "#media") {
 				noteMediaZero(m) // NWP-20270102-05: count the head's empty files; list them, never delete (media_zero.go)
@@ -24676,6 +25114,7 @@ func main() {
 			signinSummaryAppendApps(m, os.Getenv("NOWHERE_STATE"), profile, pass)
 		} else {
 			skipped = untarFrom(dest, bytes.NewReader(pt)) // pre-CDC ref: the blob IS the tar
+			manifestBlob = nil                             // NWP-20270107-20: a whole tar is not a list, so keepRosterCopy keeps nothing
 			fmt.Printf("restore: profile %s (legacy %d B) -> %s [key=%dms restore=%dms | %s]\n", logProfile(profile), len(pt), dest, keyMs, time.Since(cStart).Milliseconds(), headSplit)
 		}
 		// #72: the receipt is the byte-complete-copy proof -- it is what permits a later seal of this ref to
@@ -24697,6 +25136,7 @@ func main() {
 		// an #apps restore whose only skips lie inside kept packages (h47 #2, NWP-20261207-08: excuseAppsSkips).
 		skipped = excuseAppsSkips(profile, dest, skipped)
 		finishRestore(profile, pass, restoredHead, skipped)
+		keepRosterCopy(profile, pass, restoredHead, manifestBlob, skipped)
 
 	case "export-fetch": // export-fetch <store> <name> <pass> <destZip>   (P2b verify / storefront reference:
 		// the docs pointer -> epoch E -> that epoch's bundle, read raw -> unseal under the profile DK -> the zip bundle the
@@ -24997,7 +25437,11 @@ func main() {
 		if !isV {
 			fail("fido2-list: no vault / wrong passphrase")
 		}
-		for _, s := range listFido2Slots(v) {
+		slots, err := fido2SlotsOf(v, name, pass)
+		if err != nil {
+			fail("fido2-list: " + err.Error())
+		}
+		for _, s := range slots {
 			fmt.Printf("%s %d %s\n", s.CredID, s.Added, s.Label)
 		}
 
@@ -25019,13 +25463,23 @@ func main() {
 
 	case "fido2-is-enrolled": // fido2-is-enrolled <store> <name> <pass>   (#81 login: exit 0 if the profile has a
 		// fido2 slot, else 1 -- so the su:s0 worker sets USB host mode + asks for a key ONLY when one is needed.)
+		// Exit 1 means no head, not a vault, or a slot list that was read and is empty. Slots that could not be read
+		// exit 2, which roamd's `in` op answers with a blank, as any status but 0, 1 and 5 (NWP-20270108-07).
 		base, name, pass := os.Args[2], os.Args[3], os.Args[4]
 		head := getRef(base, headKey(base, name, pass))
 		if head == "" {
 			os.Exit(1)
 		}
 		v, isV := parseVault(getHeadBlob(base, head))
-		if !isV || len(listFido2Slots(v)) == 0 {
+		if !isV {
+			os.Exit(1)
+		}
+		slots, err := fido2SlotsOf(v, name, pass)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "fido2-is-enrolled: "+err.Error())
+			os.Exit(2) // never fail(): its exit 1 means "no key"
+		}
+		if len(slots) == 0 {
 			os.Exit(1)
 		}
 		// exit 0: this profile needs a security key
@@ -25043,7 +25497,10 @@ func main() {
 		if !isV {
 			fail("fido2-hmac: not a vault")
 		}
-		slots := listFido2Slots(v)
+		slots, err := fido2SlotsOf(v, name, pass)
+		if err != nil {
+			fail("fido2-hmac: " + err.Error())
+		}
 		if len(slots) == 0 {
 			fail("fido2-hmac: not a fido2 profile")
 		}
@@ -25100,12 +25557,19 @@ func main() {
 			os.Exit(1)
 		}
 		v, isV := parseVault(getHeadBlob(base, head))
-		if !isV || len(listFido2Slots(v)) == 0 {
+		var slots []fido2SlotInfo
+		if isV {
+			var err error
+			if slots, err = fido2SlotsOf(v, name, pass); err != nil {
+				fail("fido2-login: " + err.Error())
+			}
+		}
+		if len(slots) == 0 {
 			fmt.Println("BLANK (not a fido2 profile)")
 			os.Exit(1)
 		}
 		fmt.Println("touch your key when it blinks...")
-		s := listFido2Slots(v)[0]
+		s := slots[0]
 		credID, _ := base64.StdEncoding.DecodeString(s.CredID)
 		salt, _ := base64.StdEncoding.DecodeString(s.Salt)
 		h, err := fido2KeyAssert(credID, salt, s.UV)
@@ -25130,7 +25594,11 @@ func main() {
 		if !isV {
 			fail("fido2-slots: not a vault")
 		}
-		for _, s := range listFido2Slots(v) {
+		slots, err := fido2SlotsOf(v, name, pass)
+		if err != nil {
+			fail("fido2-slots: " + err.Error())
+		}
+		for _, s := range slots {
 			fmt.Printf("credId=%s salt=%s uv=%v\n", s.CredID, s.Salt, s.UV)
 		}
 
@@ -25170,7 +25638,11 @@ func main() {
 
 	case "snapshots": // snapshots <store> <name> <pass>   (#58: list retained rollback snapshots, newest-first)
 		base, name, pass := os.Args[2], os.Args[3], os.Args[4]
-		for _, s := range snapshotList(base, name, pass) {
+		snaps, err := snapshotListSE(base, name, pass, nil)
+		if err != nil {
+			fail("snapshots: " + err.Error())
+		}
+		for _, s := range snaps {
 			fmt.Printf("v%d\t%s\t%s\n", s.Version, time.Unix(s.Time, 0).UTC().Format(time.RFC3339), short(s.Manifest))
 		}
 
@@ -25290,7 +25762,7 @@ func main() {
 			}
 			recEntropy = e
 		}
-		refs, measured := profileFootprintRec(os.Args[2], os.Args[3], os.Args[4], nil, recEntropy)
+		refs, measured := profileFootprintRec(os.Args[2], os.Args[3], os.Args[4], nil, recEntropy, nil)
 		if len(refs) == 0 {
 			// Blank-login shape: an unknown profile and a wrong passphrase are the same answer, deliberately.
 			fmt.Fprintf(os.Stderr, "footprint: profile %s has nothing stored (unknown profile, wrong passphrase, or never sealed)\n", logProfile(os.Args[3]))
@@ -25353,6 +25825,9 @@ func main() {
 			// own !measured refusal, so a script cannot mistake it for "nothing to export" (exit 1).
 			fmt.Fprintf(os.Stderr, "export-manifest: profile %s -- %s\n", logProfile(os.Args[3]), logSafeErrText(err))
 			os.Exit(2)
+		}
+		if em.KeptUnread > 0 {
+			fmt.Fprintf(os.Stderr, "export-manifest: %d kept version(s) could not be read whole; the live version is listed whole (NWP-20270108-22)\n", em.KeptUnread)
 		}
 		out, err := em.encode()
 		check(err)
@@ -25454,7 +25929,7 @@ func main() {
 	case "rec-base": // rec-base <store> <profile> <pass> <call|sms|contact|event>  (NWP-20261217-05: roamd's sign-in, the call log's base table; NWP-20261224-02: sms, the sms and mms base tables; NWP-20261225-06: contact, the contacts base table; NWP-20261225-08: event, the calendar's base table; off unless NOWHERE_CONVERGE)
 		os.Exit(recBaseRun(os.Args[2:], os.Stdin, os.Stdout))
 
-	case "rec-save": // rec-save <store> <profile> <pass> <call|sms|commit>  (NWP-20261225-03: roamd's save, the call log folded into #rec; NWP-20261228-05: sms, both text kinds; commit after the #rec push advances every kind; exit 3 unless NOWHERE_CONVERGE=1)
+	case "rec-save": // rec-save <store> <profile> <pass> <call|sms|contact|event|commit|stamp>  (NWP-20261225-03: roamd's save, the call log folded into #rec; NWP-20261228-05: sms, both text kinds; commit after the #rec push advances every kind; exit 3 unless NOWHERE_CONVERGE=1)
 		os.Exit(recSaveRun(os.Args[2:], os.Stdin, os.Stdout))
 
 	case "wallet-push": // wallet-push <store> <profile> <pass> <walletPath>   (seal the wallet to the store WITHOUT leasing -- seed/provision)

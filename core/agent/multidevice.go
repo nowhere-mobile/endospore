@@ -19,7 +19,7 @@ import (
 )
 
 // Multi-device account (#91, slice 1: ref derivation + the account directory). One identity (name, pass)
-// used on several units (FP3, a future Pixel/Endospore, ...). DECISIONS (2026-07-03): per-UNIT identity
+// used on several units (FP3, a future Pixel/Endospore, ...). DECISIONS (2026-07-03; REJECTED 2026-09-08): per-UNIT identity
 // (each physical device is its own lineage; a replacement phone = a new enrollment + clone), so each unit
 // SEALS TO ITS OWN HEAD (dissolves the split-brain the single head had, relaxing #73 to per-lineage). App
 // data (CE/DE) stays per-unit ALWAYS (schema-coupled to the app/Android version; a live cross-unit merge
@@ -123,9 +123,9 @@ func openAccountDir(dk, blob []byte) (*accountDir, bool) {
 	return &d, true
 }
 
-// --- slice 3: per-unit head model (GATED). headKey/putHead consult these so the risky migration ships OFF by
-// default (existing single-device profiles byte-for-byte unchanged) and is proven on a test profile via the
-// env flag before it becomes the default. ---
+// --- slice 3: per-unit head model (GATED, and REJECTED 2026-09-08 by docs/product-decisions.md: one head per scope, no
+// per-device lineages). headKey/putHead consult these. Leave the flag OFF: with it on, an idle phone's data is deleted
+// while the account is paid (docs/backlog.md section H). Taking the code out is a row in its section B. ---
 
 // multiDeviceEnabled gates the per-unit head model (#91 slice 3). OFF unless $NOWHERE_MULTIDEVICE=1. When off,
 // headKey/putHead keep their exact legacy single-head behavior -- zero risk to shipped profiles.
@@ -392,6 +392,15 @@ var deviceEditions = map[string]string{
 	"tegu":     "endospore",
 	"stallion": "endospore",
 	"husky":    "endospore",
+	"mustang":  "endospore",
+	"blazer":   "endospore",
+	"komodo":   "endospore",
+	"caiman":   "endospore",
+	"tokay":    "endospore",
+	"shiba":    "endospore",
+	"akita":    "endospore",
+	"panther":  "endospore",
+	"cheetah":  "endospore",
 }
 
 // osRefPath is the baked per-device os-ref ("os-<codename>"); a var so tests can point it at a fixture.
@@ -605,8 +614,7 @@ func syncAccountKeyslots(base, name, pass string, dk []byte, cur *vault) {
 	av.Hardened = cur.Hardened
 	av.Pin = cur.Pin
 	av.Version++
-	signVault(av, dk)
-	putHeadSingle(base, name, pass, postBlob(base, serializeVault(av)))
+	putHeadSingle(base, name, pass, postBlob(base, mustVaultBlob(av, dk, name, pass)))
 }
 
 // accountDeleteRefs returns every #91 ref a delete must purge that scopedDeleteRefs does not: the

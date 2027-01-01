@@ -2,6 +2,10 @@
 # test-reap-husk-rmdir.sh [<nowhere_roamd.sh>] [--mutate] [--baseline] -- the reap's guarded rmdir of an EMPTY
 # /data/system/users/<uid> (NWP-20261119-26, Q038 in docs/product-decisions.md).
 #
+# R10 to R12 (NWP-20270107-27): the login daemon's boot sweep asks for the clean-up of a user that an Android restart
+# cut off, with the name field "late". The restart gives ids out again, so the op must leave the folders of a new user
+# with that id, and keep an empty users/<uid>.
+#
 # WHY THIS IS COMMITTED. reap_userdir_take counts an empty users/<uid> as gone and never removes it, because a
 # creation in progress looks the same. A husk left in place turns the NWP-20261003-01 framework patch's refusal
 # off for that id (it refuses only the re-creation of a MISSING directory), so a later framework writer fills it
@@ -77,6 +81,7 @@ np_release() { :; }; reap_live_other() { return 1; }   # NWP-20261210-19: the ne
 ks_reap_clear() { :; }; stop_mediad() { :; }; log_scrub() { :; }; bt_reset() { return 0; }
 reap_pm_census() { RPC_LINE=unread; }   # NWP-20261203-01: test-reap-pm-census.sh runs the real one
 drm_wipe() { DRM_LINE=""; }   # NWP-20261203-08: the DRM store wipe is test-drm-wipe.sh's, not this suite's
+drm_capture() { return 1; }   # NWP-20270107-27: R11 and R12 adopt the credentials file, so the DRM seal is reached; test-drm-roam.sh runs the real one
 portroot_drop_uid() { PORTROOT_VERDICT=none; }   # NWP-20261223-11: test-portroot-stage.sh runs the real one
 keystore_push() { KS_VERDICT=sealed; }
 sleep() { _TICK=$((_TICK + 1)); echo "$_TICK" > "$ROOT/sim/ticks"; if [ -f "$ROOT/sim/ev.$_TICK" ]; then . "$ROOT/sim/ev.$_TICK"; fi; return 0; }
@@ -123,12 +128,12 @@ mkroot() {
 }
 ssc() { printf '%s\n' "$2" "$3" > "$1/sim/ssc"; }
 
-# run <root> <shell> <body>: the op, as a script file, under <shell>. Its stderr must stay empty.
+# run <root> <shell> <body> [<name field>]: the op, as a script file, under <shell>. Its stderr must stay empty.
 run() {
-  local r="$1" sh="$2" body="$3"
+  local r="$1" sh="$2" body="$3" nm="${4:-}"
   {
     printf 'ROOT=%s\n' "'$r'"
-    printf '%s\n' 'uid=11; op=cleanstorage; name=""; pass=""; LANE=rw'
+    printf '%s\n' "uid=11; op=cleanstorage; name='$nm'; pass=\"\"; LANE=rw"
     printf '%s\n' 'LOG="$ROOT/roam.log"; RES="$ROOT/res"; STATE="$ROOT/state"; KS_DROP="$ROOT/keystore-drop"'
     printf '%s\n' 'KS_CREDS="$STATE/ks-creds"; KS_EXPORT="$ROOT/ks-export"; KS_MAP="$ROOT/ks-map"; KS_KEEP="$ROOT/ks-keep"; KS_CENSUS="$ROOT/ks-census"'
     printf '%s\n' 'DE_PARK_ROOT="$STATE/coldde"'
@@ -253,7 +258,46 @@ case_R9() {  # users/11 absent -> no husk line, class clean
   chk "class=clean" has "$(clean_line "$R")" 'class=clean'
   chk "no rmdir" eqv "$(rd "$R/sim/rmdir.calls")" ""
 }
-CASES="R1 R2 R3 R4 R5 R6 R7 R8 R9"
+# plant_late: files in two of user 11's folders, and the departed session's credentials file.
+plant_late() {
+  mkdir -p "$R/data/system_de/11" "$R/data/user/11"
+  : > "$R/data/system_de/11/f"; : > "$R/data/user/11/f"
+  printf '%s\n' departed-name departed-pass 11 "" > "$R/state/ks-creds"
+}
+case_R10() {  # late, and the id is a new user's (or nothing can be seen) -> its folders stay, the credentials file goes
+  local a
+  for a in record backup user0; do
+    mkroot; ssc "$R" 5 5; plant_late
+    case "$a" in
+      record) : > "$R/data/system/users/11.xml" ;;
+      backup) : > "$R/data/system/users/11.xml.backup" ;;
+      user0) command rm -f "$R/data/system/users/0.xml" ;;
+    esac
+    run "$R" "$1" "$2" late; common "$R"
+    chk "[$a] system_de/11 keeps its file" present "$R/data/system_de/11/f"
+    chk "[$a] user/11 keeps its file" present "$R/data/user/11/f"
+    chk "[$a] users/11 kept" present "$U"
+    chk "[$a] the credentials file is gone" absent "$R/state/ks-creds"
+    chk "[$a] RES is OK" eqv "$(rd "$R/res")" OK
+    chk "[$a] one log line, with the uid" eqv "$(rd "$R/roam.log" | grep -c 'cleanstorage user 11: late,' || true)" 1
+    chk "[$a] the log holds no name" hasnt "$(rd "$R/roam.log")" departed
+  done
+}
+case_R11() {  # late, no record -> the clean-up runs; an empty users/11 stays though the counts are equal
+  mkroot; ssc "$R" 5 5; plant_late; run "$R" "$1" "$2" late; common "$R"
+  chk "system_de/11 removed" absent "$R/data/system_de/11"
+  chk "user/11 removed" absent "$R/data/user/11"
+  chk "the credentials file is gone" absent "$R/state/ks-creds"
+  chk "users/11 kept" present "$U"
+  chk "no rmdir" eqv "$(rd "$R/sim/rmdir.calls")" ""
+  chk "log: kept (count unknown)" has "$(husk_line "$R")" 'kept (count unknown)'
+}
+case_R12() {  # name x (the gate's), the record there -> the folders go, as before
+  mkroot; ssc "$R" 5 5; plant_late; : > "$R/data/system/users/11.xml"; run "$R" "$1" "$2" x; common "$R"
+  chk "system_de/11 removed" absent "$R/data/system_de/11"
+  chk "user/11 removed" absent "$R/data/user/11"
+}
+CASES="R1 R2 R3 R4 R5 R6 R7 R8 R9 R10 R11 R12"
 
 # run_cases <body> <cases> <quiet>: every case under every shell. Prints `FAILED <case> [<shell>]` per failure.
 run_cases() {
@@ -340,6 +384,21 @@ if [ "$MUTATE" = yes ] && [ "$rc" = 0 ]; then
     'if [ "$_ud_anchor" != ok ]; then _ud_hk="anchor $_ud_anchor"|if false; then :'
   mutant M7-reapleft-filter-removed R1 \
     '_ud_x=""; for _p in $_reapleft; do [ "$_p" = "$_ud_d" ] || _ud_x="$_ud_x $_p"; done; _reapleft=$_ud_x|:'
+  # NWP-20270107-27: the late arm.
+  mutant M8-late-arm-removed R10 \
+    'if [ "$name" = late ]; then|if false; then'
+  mutant M9-late-user-record-not-looked-at R10 \
+    'if userdir_has_record "$uid" || ! userdir_has_record 0; then|if ! userdir_has_record 0; then'
+  mutant M10-late-user0-record-not-looked-at R10 \
+    'if userdir_has_record "$uid" || ! userdir_has_record 0; then|if userdir_has_record "$uid"; then'
+  mutant M11-late-credentials-kept R10 \
+    '      rm -f "$KS_CREDS" 2>/dev/null|      :'
+  mutant M12-late-always-leaves R11 \
+    'if userdir_has_record "$uid" || ! userdir_has_record 0; then|if true; then'
+  mutant M13-late-start-count-kept R11 \
+    '    _ud_ssc0=""|    :'
+  mutant M14-late-not-asked-for R12 \
+    'if [ "$name" = late ]; then|if true; then'
 fi
 
 if [ "$rc" = 0 ]; then echo "PASS: test-reap-husk-rmdir.sh"; else echo "FAILED: test-reap-husk-rmdir.sh"; fi

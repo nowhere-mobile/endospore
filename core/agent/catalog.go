@@ -20,6 +20,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -261,7 +262,7 @@ func fetchAndVerify(ctx context.Context, url, wantHex, out string, maxBytes int6
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != 200 {
-		return fmt.Errorf("%s -> HTTP %d", url, resp.StatusCode)
+		return fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
 	tmp := out + ".part"
 	f, err := os.Create(tmp)
@@ -293,6 +294,24 @@ func fetchAndVerify(ctx context.Context, url, wantHex, out string, maxBytes int6
 		return fmt.Errorf("sha256 mismatch (want %s got %s)", wantHex, got)
 	}
 	return os.Rename(tmp, out)
+}
+
+// fetchErrText is a failed download's error as the log may print it (NWP-20270108-35): what happened, without the URL
+// or the stage path, because both can hold the package. A *url.Error anywhere in the chain is replaced in place by its
+// operation and its inner error, so what a wrapper said (no data, the spent budget, the sign-out) stays. A file or
+// link error keeps its operation and reason only (healErrText). For the log line alone: the reply is chosen from the
+// error's own text.
+func fetchErrText(err error) string {
+	var ue *url.Error
+	if !errors.As(err, &ue) {
+		return healErrText(err)
+	}
+	safe := ue.Op + ": " + fetchErrText(ue.Err)
+	text, raw := err.Error(), ue.Error()
+	if !strings.Contains(text, raw) { // a wrapper that rewrote the text: keep only what is known to be safe
+		return safe
+	}
+	return logSafeErrText(strings.ReplaceAll(text, raw, safe))
 }
 
 // overPlanReply is FETCH-APP's storage-gate refusal, without the newline: the exact text nApps shows and the
@@ -343,7 +362,8 @@ func fetchAppAddBytes(estAdd int64, stored map[string]int64, measured bool, pkg 
 // "<pkg> [versionCode [progress]]". With the `progress` opt-in (NWP-20261122-14) the reply starts, once the downloads
 // begin, with "PROGRESS 0 <total>" and then at most one "PROGRESS <got> <total>" per fetchAppProgressLineEvery, before
 // the one verdict line; without it the reply is the verdict line only. Reply: "OK <pkg> <signer>" | NONE (no session) | ERR-NOENTRY | ERR-NOSIGNER |
-// ERR-UNVERIFIED | ERR-FETCH | ERR-STAGE | ERR-CANCELLED (a sign-out stopped the download, Q116). Cleartext lives only in the stage (rm'd by the worker / on error here) + the roamed CE dir (the
+// ERR-UNVERIFIED | ERR-FETCH | ERR-STAGE | ERR-UNPARKED (stageapp: the app's stored data could not be moved into its
+// hold, so an install would erase it, NWP-20261224-45) | ERR-CANCELLED (a sign-out stopped the download, Q116). Cleartext lives only in the stage (rm'd by the worker / on error here) + the roamed CE dir (the
 // chooser deletes it after install) -- amnesia preserved, exactly like MATERIALIZE-APP. Once the downloads begin it
 // logs a start line, a progress line at most every fetchAppProgressEvery and one done line on every exit, with counts
 // and times only (login.log survives the boot-wipe, #39; NWP-20261113-26). From the entry check to its reply it holds
@@ -533,12 +553,12 @@ func handleFetchApp(conn net.Conn, dest, arg string) {
 		answer(r)
 	}
 	cancelled := func() {
-		fmt.Fprintf(os.Stderr, "[fetchapp] %s: cancelled for a sign-out (Q116)\n", pkg)
+		fmt.Fprint(os.Stderr, "[fetchapp] cancelled for a sign-out (Q116)\n")
 		os.RemoveAll(stage)
 		endReply("ERR-CANCELLED")
 	}
 	var names []string
-	for _, a := range e.APKs {
+	for i, a := range e.APKs {
 		nm := filepath.Base(strings.TrimSpace(a.Name))
 		if nm == "" || nm == "." || strings.ContainsAny(nm, "/\\") || !strings.HasSuffix(nm, ".apk") {
 			os.RemoveAll(stage)
@@ -550,7 +570,8 @@ func handleFetchApp(conn net.Conn, dest, arg string) {
 			return
 		}
 		if err := fetchAndVerify(ctx, a.URL, strings.ToLower(strings.TrimSpace(a.Sha256)), filepath.Join(stage, nm), a.Size); err != nil {
-			fmt.Fprintf(os.Stderr, "[fetchapp] %s %s: %v\n", pkg, nm, err)
+			// NWP-20270108-35: the APK's place in the entry, never the package or the file name, which can hold it.
+			fmt.Fprintf(os.Stderr, "[fetchapp] apk %d of %d: %s\n", i+1, len(e.APKs), fetchErrText(err))
 			os.RemoveAll(stage)
 			if signedOut() { // a body the sign-out cut is never reported as a mismatch
 				cancelled()

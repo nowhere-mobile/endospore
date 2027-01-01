@@ -142,8 +142,9 @@ one reply; a call row also carries the tag in its body slot, which the chooser e
 half: a bound record lives until it has landed in its profile's store, and no other profile's login may clear
 it — §"PARTLY DECIDED ALREADY", "WHO MAY WIPE IT".)* tmpfs makes reboot/power-off
 automatic; ingest handles login. Delivery is **best-effort** — an undelivered item is *gone* at the
-next reboot. This is amnesia-first by design and upholds the "nothing kept after a reboot" claim
-(content is RAM-only ciphertext; only the non-secret binding persists).
+next reboot. This is amnesia-first by design: the sealed inbox is RAM-only ciphertext and does not
+survive a reboot. Other things do: the binding, the wrapped device-owner key, and some of Android's own `raw` SMS rows,
+which can stay readable on user 0 (see the summary table below).
 
 ## Visibility dial (per-SIM, owner-set)
 

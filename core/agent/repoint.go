@@ -141,8 +141,7 @@ func repointScopeHead(base, name, pass, target string) (old string, m chunkManif
 		pushSnapshot(&nv, target, nv.HeadKind)
 		nv.Manifest = target
 		nv.Version++
-		signVault(&nv, key)
-		vh := postBlob(base, serializeVault(&nv))
+		vh := postBlob(base, mustVaultBlob(&nv, key, name, pass))
 		putHead(base, name, pass, vh)
 	}); err != nil {
 		return old, m, err

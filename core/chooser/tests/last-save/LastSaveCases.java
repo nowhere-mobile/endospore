@@ -24,6 +24,10 @@ public final class LastSaveCases {
         ok(id, !LastSaveCopy.unsaved(reply), "unsaved(" + show(reply) + ") is true, want false");
     }
 
+    static void stored(String id, String reply, boolean want) {
+        ok(id, LastSaveCopy.appsStored(reply) == want, "appsStored(" + show(reply) + ") is " + !want + ", want " + want);
+    }
+
     static String show(String s) {
         return s == null ? "null" : "\"" + s.replace("\n", "\\n") + "\"";
     }
@@ -79,6 +83,21 @@ public final class LastSaveCases {
         ok("C4 same serial", !LastSaveCopy.show(true, "6", "6"), "show(true, 6, 6) is true");
         ok("C4 null serial", !LastSaveCopy.show(true, "6", null), "show(true, 6, null) is true");
         ok("C4 not unsaved", !LastSaveCopy.show(false, null, "6"), "show(false, null, 6) is true");
+
+        // C5 (NWP-20270107-21): appsStored() is true only for NONE, or a well-formed line whose scopes leave out apps.
+        stored("C5 NONE", "NONE", true);
+        for (String sc : new String[] {"vault", "de", "media", "sys"})
+            stored("C5 " + sc + " alone", "LASTSAVE v=1 unsaved=" + sc + "=failed t=1763100000", true);
+        stored("C5 apps alone", "LASTSAVE v=1 unsaved=apps=failed t=1763100000", false);
+        stored("C5 apps last of five", "LASTSAVE v=1 unsaved=vault=a,de=b,media=c,sys=d,apps=e t=1", false);
+        stored("C5 four without apps", "LASTSAVE v=1 unsaved=vault=a,de=b,media=c,sys=d t=1", true);
+        stored("C5 apps in a cause", "LASTSAVE v=1 unsaved=de=apps-x t=1763100000", true);
+        stored("C5 apps as a cause", "LASTSAVE v=1 unsaved=de=apps,sys=x t=1763100000", true);
+        for (String r : new String[] {null, "", "none", "NONE ", "NONE\n", "ERR", "BLANK", "LASTSAVE", "LASTSAVE v=1",
+                "LASTSAVE v=2 unsaved=de=x t=1763100000", "LASTSAVE v=1 unsaved= t=1763100000",
+                "LASTSAVE v=1 unsaved=de t=1763100000", "LASTSAVE v=1 unsaved=keys=x t=1763100000",
+                "LASTSAVE v=1 unsaved=de=x t=0"})
+            stored("C5 cannot say", r, false);
 
         System.out.println((fails == 0 ? "PASS" : "FAIL") + " " + (checks - fails) + "/" + checks + " LastSaveCopy cases");
         System.exit(fails == 0 ? 0 : 1);

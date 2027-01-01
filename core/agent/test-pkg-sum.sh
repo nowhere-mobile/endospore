@@ -64,6 +64,8 @@ mut "M7 a mixed-group package keeps its own unit" incremental_seal.go TestPkgSum
   'acct\.sum\.foldMixed\(unit, g\)' '_ = g'
 mut "M8 psum written for #media" pkg_sum.go TestPkgSumOtherScopes \
   'strings\.HasSuffix\(profile, "#keys"\)\n' $'strings.HasSuffix(profile, "#keys") || strings.HasSuffix(profile, "#media")\n'
+mut "M9 a folder's mode is part of the digest" pkg_sum.go TestPkgSumOneByte \
+  'if r\.typ == tar\.TypeDir \{' 'if false {'
 mut "U1 a carried unit with no digest counted missing again" pkg_sum.go TestPkgSumUnindexed \
   'unk\[p\] = true // carried unread' 'miss[p] = true // carried unread'
 mut "U2 punk not written" main.go TestPkgSumUnindexed \

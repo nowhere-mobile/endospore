@@ -20,7 +20,7 @@ import (
 // delWatchSeams saves and restores every seam, and captures the printed lines.
 func delWatchSeams(t *testing.T) func() []string {
 	t.Helper()
-	add, max, every, print := delWatchAdd, delWatchMaxDirs, delWatchEvery, delWatchPrint
+	add, max, every, pair, print := delWatchAdd, delWatchMaxDirs, delWatchEvery, delWatchPair, delWatchPrint
 	var mu sync.Mutex
 	var lines []string
 	delWatchPrint = func(line string) {
@@ -28,7 +28,9 @@ func delWatchSeams(t *testing.T) func() []string {
 		lines = append(lines, line)
 		mu.Unlock()
 	}
-	t.Cleanup(func() { delWatchAdd, delWatchMaxDirs, delWatchEvery, delWatchPrint = add, max, every, print })
+	t.Cleanup(func() {
+		delWatchAdd, delWatchMaxDirs, delWatchEvery, delWatchPair, delWatchPrint = add, max, every, pair, print
+	})
 	t.Setenv(delWatchFlag, delWatchOn)
 	return func() []string {
 		mu.Lock()
@@ -159,6 +161,7 @@ func TestMediaDelWatchOwnTemps(t *testing.T) {
 // D4: a rename inside the tree counts nothing; a move out of the tree is mvout=1.
 func TestMediaDelWatchMoves(t *testing.T) {
 	delWatchSeams(t)
+	delWatchPair = time.Second // a busy machine can stop the renaming thread between the two halves
 	root, out := t.TempDir(), t.TempDir()
 	delWatchMkdirs(t, filepath.Join(root, "a"), filepath.Join(root, "b"))
 	in1, in2 := filepath.Join(root, "a", "x.jpg"), filepath.Join(root, "a", "z.jpg")
@@ -192,6 +195,49 @@ func TestMediaDelWatchMoves(t *testing.T) {
 	h.onEvents(append(delWatchRecord(1, unix.IN_MOVED_FROM, 8, "o.jpg"), delWatchRecord(2, unix.IN_MOVED_TO, 9, "i.jpg")...))
 	if c := h.counts(); c.mvout != 1 || c.mvin != 1 {
 		t.Fatalf("two unpaired halves: want mvout=1 mvin=1, got %+v", c)
+	}
+}
+
+// A read that ends between the two halves of a move waits for the second one; a half that stays alone is still counted.
+// A pipe gives the two reads, whatever the machine is doing.
+func TestMediaDelWatchMoveOverTwoReads(t *testing.T) {
+	delWatchSeams(t)
+	var p [2]int
+	if err := unix.Pipe2(p[:], unix.O_CLOEXEC|unix.O_NONBLOCK); err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Close(p[0])
+	defer unix.Close(p[1])
+	h := newMediaDelWatch(p[0])
+	h.wds[1], h.wds[2] = "r/a", "r/b"
+	put := func(rec []byte) {
+		if n, err := unix.Write(p[1], rec); n != len(rec) || err != nil {
+			t.Errorf("fixture: wrote %d of %d (%v)", n, len(rec), err)
+		}
+	}
+	buf := make([]byte, 64<<10)
+
+	delWatchPair = 30 * time.Second
+	put(delWatchRecord(1, unix.IN_MOVED_FROM, 7, "x.jpg"))
+	late := time.AfterFunc(20*time.Millisecond, func() { put(delWatchRecord(2, unix.IN_MOVED_TO, 7, "y.jpg")) })
+	defer late.Stop()
+	n, err := h.fill(buf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.onEvents(buf[:n])
+	if c := h.counts(); c.mvout != 0 || c.mvin != 0 {
+		t.Fatalf("a move over two reads: want mvout=0 mvin=0, got %+v", c)
+	}
+
+	delWatchPair = 10 * time.Millisecond
+	put(delWatchRecord(1, unix.IN_MOVED_FROM, 8, "o.jpg"))
+	if n, err = h.fill(buf); err != nil {
+		t.Fatal(err)
+	}
+	h.onEvents(buf[:n])
+	if c := h.counts(); c.mvout != 1 || c.mvin != 0 {
+		t.Fatalf("a move out of the tree: want mvout=1 mvin=0, got %+v", c)
 	}
 }
 

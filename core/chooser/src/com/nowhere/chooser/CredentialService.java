@@ -136,6 +136,10 @@ public class CredentialService extends Service {
         if (ACTIVE.decrementAndGet() <= 0) stopSelf();
     }
 
+    /** NWP-20270107-19: the work units running now, 0 when none: a granted sweep restart waits for them to end
+     *  (SweepHealthReceiver, SweepHealth.waitForWork). */
+    static int inFlight() { return ACTIVE.get(); }
+
     @Override public int onStartCommand(Intent intent, int flags, int startId) {
         ACTIVE.incrementAndGet();
         ChooserActivity.idleTrace("credsvc " + SignInTrace.startKind(x -> intent != null && intent.getBooleanExtra(x, false))
@@ -221,6 +225,16 @@ public class CredentialService extends Service {
                     // NWP-20261120-12: a cold lock stops this user and drops its alarms, so the idle-reclaim
                     // sweep re-arms here after a resume. While a sweep is pending this changes nothing.
                     ReArchiveReceiver.keepArmed(this);
+                    // NWP-20270107-03: the save that just landed may have put a dropped home-screen shortcut back; the
+                    // card says so. Its own daemon thread, because it can wait for an open landing card. A wait of 0 for
+                    // the sweep's decision: a save has no sweep to wait for, this service stops meanwhile, and the
+                    // system could freeze the process before the card.
+                    try {
+                        final android.content.Context hrCtx = getApplicationContext();
+                        Thread hr = new Thread(() -> HomeRowsNoticeActivity.check(hrCtx, 0), "nowhere-home-rows");
+                        hr.setDaemon(true);
+                        hr.start();
+                    } catch (Throwable t) { android.util.Log.w("NowhereChooser", "home rows notice: not started"); }
                 } finally { finishUnit(); }
             }, "nowhere-claims").start();
             return START_NOT_STICKY;

@@ -12,7 +12,8 @@ import (
 // stored is the vault at the stored head; known is the vault at the head this session last KNEW -- the one its
 // restore receipt names (restoreReceiptHead), which is the head it opened at login or last published itself.
 // known is nil when there is no receipt, receipts are off, or that head cannot be read as a vault, and then the
-// answer is "": nothing here may turn an unknown into a verdict.
+// answer is "": nothing here may turn an unknown into a verdict. The same holds when the security-key slots of either
+// vault could not be read (fido2SlotsOf): both are asked before any slot is compared. name and pass are the session's.
 //
 //	locks-changed      the stored head's keyslots are not the ones this session opened: the sign-in was changed
 //	                   after this phone signed in, so no slot this phone holds opens it
@@ -24,15 +25,22 @@ import (
 // or a recovery rebuilds the vault with the SAME kinds and new wrapped keys, and that is a lock change. Added, Label
 // and Transport are not: a relabelled key is the same lock. Wrapped is compared for equality only, and nothing here
 // prints or returns a slot.
-func strandedReason(stored, known *vault) string {
+func strandedReason(stored, known *vault, name, pass string) string {
 	if known == nil {
+		return ""
+	}
+	slots, err := fido2SlotsOf(stored, name, pass)
+	if err == nil {
+		_, err = fido2SlotsOf(known, name, pass)
+	}
+	if err != nil {
 		return ""
 	}
 	why := "unlock-lost"
 	if !sameSlotMultiset(stored.Slots, known.Slots) {
 		why = "locks-changed"
 	}
-	if len(listFido2Slots(stored)) > 0 {
+	if len(slots) > 0 {
 		why += "-key"
 	}
 	return why

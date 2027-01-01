@@ -18,8 +18,13 @@ Chester commits a file named for its device-tree codename (e.g. `lynx`), exactly
 
 What reads it: `editions/endospore/build/support-guard.sh <device>`, which refuses (exit 2) a device with a file here.
 `build-device.sh --release`, `sign-release.sh`, `e4-ota-publish.sh` and `e4-ota-promote.sh` call it. A dev build
-(`build-device.sh` without `--release`) is not a release and stays allowed. Not guarded yet: the installer page publish
-(nowhere-cloud `publish-installer.sh`) and the phone's own notice that it is out of support.
+(`build-device.sh` without `--release`) is not a release and stays allowed. The installer page publish (nowhere-cloud
+`publish-installer.sh`) has no guard, by decision: the refusal on the build host is enough
+(docs/product-decisions.md, 2026-11-05, "seventeen answers to harvest 59 ...", #16).
+
+The phone says it too, from a file of its own: `editions/endospore/devices/<device>/support-end` holds the last month
+of full support, and from the month after it the sign-in screen and Profile say that the phone no longer gets security
+updates (NWP-20261125-04). No phone has shown that line yet.
 
 No device file is committed today: no release device has left full support. Keep this README: the guard refuses when
 this directory is missing, because its absence means a wrong checkout. Pinned by test-support-guard.sh (--mutate).

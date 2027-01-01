@@ -81,17 +81,24 @@ var roamSessionWriteFile = os.WriteFile
 func markRoamSession(dest, name, pass, uid, seSecret string) error {
 	roamSessionMu.Lock()
 	err := writeRoamSession(dest, name, pass, uid, seSecret, false)
+	if err == nil {
+		// NWP-20270107-25: a session with this id has begun, so a claim on the user that had the id before it is over.
+		// Under the lock: grantLeftoverClaim takes it too, so no request is told OK between the new marker and this line.
+		dropLeftoverClaim(uid)
+	}
 	roamSessionMu.Unlock()
 	if err == nil {
-		resetSealStatus() // new session: outside the lock, because it takes sealMu and pendingReapMu
+		resetSealStatus() // new session: outside the lock, because it waits for sealMu
 	}
 	return err
 }
 
 // roamSessionMu makes markRoamSession and rearmRoamSession's read-decide-write atomic against each other
-// (NWP-20261020-02). It is taken ONLY in those two wrappers: writeRoamSession stays the unlocked writer, since
+// (NWP-20261020-02), and makes a new marker and the end of its uid's claim one step for grantLeftoverClaim
+// (NWP-20270107-25). It is taken ONLY in those three: writeRoamSession stays the unlocked writer, since
 // rearmRoamSession holds this mutex when it calls it. Lock order: roamSessionMu, then roamSessionDamageMu (the
-// reader's damage log), never the other way round. No caller holds sealMu or pendingReapMu across either wrapper.
+// reader's damage log) or pendingReapMu, never the other way round. No caller holds sealMu or pendingReapMu across
+// any of the three.
 var roamSessionMu sync.Mutex
 
 // writeRoamSession is markRoamSession with the seal-status reset optional. NWP-20261005-26: rearmRoamSession
@@ -342,8 +349,15 @@ func androidUserGone(uid string) bool {
 // session goes within one sync interval. Only a definite ENOENT counts (androidUserGone): an unreadable users dir
 // keeps the marker.
 func clearMarkerOfGoneUser(dest string) string {
+	return clearMarkerIf(dest, androidUserGone)
+}
+
+// clearMarkerIf removes the session marker when over says that the session of the user it names has ended, and reports
+// the uid it cleared ("" when it kept the marker). Caller holds sessionMu, for clearMarkerOfGoneUser's reason. The
+// second caller is CLEAN-STORAGE, for a user the gate has claimed and removed (NWP-20270107-25, claim_leftover.go).
+func clearMarkerIf(dest string, over func(uid string) bool) string {
 	_, _, uid := readRoamSession(dest)
-	if uid == "" || !androidUserGone(uid) {
+	if uid == "" || !over(uid) {
 		return ""
 	}
 	os.Remove(filepath.Join(dest, roamSessionFile))
@@ -356,6 +370,6 @@ func clearMarkerOfGoneUser(dest string) string {
 	releaseLocGlobalsAsync(dest, uid, "gone")
 	releaseMobileDataAsync(dest, uid, "gone") // and its mobile-data choice (docs/product-decisions.md, 2026-10-19)
 	releaseDevTogglesAsync(dest, uid, "gone")
-	fmt.Fprintf(os.Stderr, "[logind] session marker named user %s, which no longer exists -- cleared (NWP-20261006-15)\n", uid)
+	fmt.Fprintf(os.Stderr, "[logind] session marker named user %s, which is gone or being removed -- cleared (NWP-20261006-15)\n", uid)
 	return uid
 }

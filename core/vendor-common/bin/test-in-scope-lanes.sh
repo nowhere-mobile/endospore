@@ -54,11 +54,21 @@
 # It records `term <scope>` when it gets a TERM, and every pid it and its sleeps have, so each case kills what is left.
 # WAITF_<scope> names files under sim/ that it waits for (5 s at most) before it ends: the V cases use it to fail the
 # vault only once the lanes reached a known point. Every runner is bounded by `timeout 8`, so a failure arm that waits
-# for a download fails its 5 s check instead of stalling the suite.
+# for a download fails its 5 s check instead of stalling the suite; the L7 cases and J1, whose barriers may wait on a
+# loaded host, get 45 s, and one of them that `timeout` ends is a harness error (rc 2), never a failed check.
 # The helpers the arm calls record `call <name>` in the same file, so the file is in real-time order. The arm's `sleep`
-# is 0.05 s, except in the L7 cases, where it is real and an INDEPENDENT reader samples the shared progress file (only
-# that file, never a lane's) every 500 ms, as the login daemon does. Cases run under every shell found among bash, sh,
-# dash and mksh (the device's /system/bin/sh), each in a CHILD of that shell, which records its identity.
+# is 0.05 s (real in J1).
+# NO CLOCK AND NO READER IN THE L7 CASES AND J1 (NWP-20270108-30). They sampled the shared progress file every 500 ms
+# against fixed lane delays, and J1 wanted the join under 300 ms, so a loaded host failed them with nothing wrong. Now the
+# stubs record what the join does: `fgframe <rank>` (the shared file's label at in-fg), `frame <media|finishing|apps|keys>
+# <phase>` for each frame the join moves onto the shared file, read from the frame itself, and `tick` for each 0.2 s sleep
+# of the join. Bounded barriers (400 polls of 0.05 s) put the lanes in the state a case wants; a barrier that runs out
+# prints BARRIER TIMEOUT, a harness error. "Joined" (sim/joined) means that the join has listed the ended lanes: it is made
+# at the join's first relay or first `wait`, whichever comes first (a join that relays nothing has only the second).
+# LANES_SLOW=<seconds> makes the _tlog, mv and sleep stubs wait that long at every call, which plants a loaded host. It is
+# for a proof of the L7 cases and J1 (the V cases have their own 5 s limits); CI never sets it.
+# Cases run under every shell found among bash, sh, dash and mksh (the device's /system/bin/sh), each in a CHILD of that
+# shell, which records its identity.
 #   L1  all 0: the #media and #keys starts precede the vault's end, the #apps, #de and #sys starts follow it
 #       (NWP-20261211-04); the #media, #apps and #keys starts precede the #de end, and the #de start precedes their ends
 #       (they overlap); reown-de after the #de end; restore_media_tail after the #media end; OK 11; the IN line's tokens
@@ -81,16 +91,17 @@
 #   L4  #keys 5 only: BLANK NET naming keys.
 #   L5  #media 1: lands, `!media(rc=1)` as today, no rescan.     L5b no media dir: the media token is `-media`.
 #   L6  lane M dies before it writes its status: the missing status file reads as 1 (`!media(rc=1)`), never 0.
-#   L7  the labels the shared progress file shows to a 500 ms reader: the foreground's, then media, finishing (the real
-#       media tail), appcode, keys; each shows, and never an earlier one after a later one. Timings: L7 the lanes still
-#       run when the foreground ends; L7c all three still run when it ends, #apps and #keys end while #media is relayed;
-#       L7d lane M is held (a test barrier, never production code) after its tail wrote "finishing" until the foreground
-#       ends, so the #media frame and the tail's frame are both waiting at the join. NWP-20261211-05 flipped L7b: every
-#       lane ended before the foreground, and NO lane label shows (the join does not relay or dwell on an ended lane);
-#       the bar never steps back.
-#   J1  every lane ends before the foreground (NWP-20261211-05, backlog cause 10): each lane's TIMING precedes the
-#       foreground's in-fg; the join relays no frame, and its one TIMING in-join is under 300 ms (the old dwell was 0.6 s
-#       per source, four sources).
+#   L7  the labels the join puts on the shared progress file: the foreground's at in-fg, then media, finishing (the real
+#       media tail), appcode, keys; each shows, and never an earlier one after a later one. L7: lanes M, A and K end only
+#       after joined. L7c: all three still run at joined; #apps and #keys end while #media is relayed (lane M waits for
+#       them before its tail), so only the join's hold keeps their frames up: at least 3 ticks from each source's first
+#       frame to the next one's, and from the last one's to the end of the join. L7d: the foreground waits at in-fg for
+#       lane M's tail, so the #media frame and the tail's frame are both waiting at the join. NWP-20261211-05 flipped L7b:
+#       every lane ended before the join (in-fg waits for the three status files), and NO lane label shows (the join does
+#       not relay or dwell on an ended lane); the bar never steps back.
+#   J1  every lane ends before the join, by L7b's barrier (NWP-20261211-05, backlog cause 10): each lane's TIMING precedes
+#       the foreground's in-fg; the join relays no frame, and logs one TIMING in-join, a number. The relay's absence is
+#       the check of the old dwell (0.6 s per source, four sources); the number has no limit (NWP-20270108-30).
 #   L8  the lane dir cannot be made (RF-002): no lane runs; a stale .appcode set and keystore-in/11.pre planted from a
 #       previous sign-in are both removed; the sign-in lands with `!media(rc=1)` and logs that no lane started.
 #       (Superseded by NWP-20261216-02: "a stale .appcode set ... removed" -- no #apps restore ran, so the planted
@@ -220,7 +231,7 @@ exit "$rc"
 # suite <roamd.sh> <shell> [quiet [<case id>]] -> 0 all ok, 1 a case failed, 2 the harness could not run. With a case id,
 # only that case runs (a mutant's named case). When FAILS names a file, every failed check appends its label there.
 suite() {
-  local f="$1" SH="$2" quiet="${3:-}" only="${4:-}" p=0 x=0 _j1 VDL QN IST KID ACR ACF KSF IEL RTP RMT IN RI R S n PF want vw sc RK _l2w EL NOID=0 WRONGSH=0 HARN="" HARNN=0 HARN1=""
+  local f="$1" SH="$2" quiet="${3:-}" only="${4:-}" p=0 x=0 _j1 VDL QN IST KID ACR ACF KSF IEL RTP RMT IN RI R S n PF want vw sc _l2w EL NOID=0 WRONGSH=0 HARN="" HARNN=0 HARN1=""
   say() { [ -n "$quiet" ] || printf '%s\n' "$1"; }
   chk() {
     local l="$1"; shift
@@ -309,13 +320,56 @@ _ms() {
   fi ;; esac
   date +%s%3N
 }
-_tlog() { printf 'TIMING %s %s\n' "$1" "$(( $(_ms) - ${2:-0} ))" >> "$ROOT/sim/tlog"; rec "tlog $1"; }
-mv() { case "$*" in *"/relay "*) rec relay ;; *"/.appcode.stage "*) rec mv-stage ;; esac; command mv "$@"; }   # the join's relay of a lane frame; NWP-20261216-02: the stage's move
+# NWP-20270108-30: the L7 cases' and J1's records and barriers (see the header). _tj is set by the join alone, in the
+# foreground shell, so a non-empty _tj says that the join runs.
+_slow() { [ -z "${LANES_SLOW:-}" ] || command sleep "$LANES_SLOW"; }
+# _barrier <what> <file>...: wait until every file exists, 400 polls of 0.05 s in all
+_barrier() {
+  _bwhat="$1"; shift; _bw=0
+  for _bf in "$@"; do
+    while [ ! -e "$_bf" ]; do
+      _bw=$((_bw+1))
+      [ "$_bw" -le 400 ] || { echo "BARRIER TIMEOUT: $(cat "$ROOT/sim/id") $_bwhat" >&2; return 1; }
+      command sleep 0.05
+    done
+  done
+}
+_tlog() {
+  _slow
+  case "$1" in
+    lane-[MAK])   # just before the lane's status write
+      [ ! -e "$ROOT/sim/hold.$1" ] || _barrier "$1 waits for the join" "$ROOT/sim/joined" ;;
+    in-fg)
+      [ ! -e "$ROOT/sim/fg-after-lanes" ] || _barrier "in-fg waits for the lanes' ends" "$_inlanes/M" "$_inlanes/A" "$_inlanes/K"
+      [ ! -e "$ROOT/sim/fg-after-tail" ] || _barrier "in-fg waits for lane M's tail" "$ROOT/sim/tail"
+      _f1=""; _f4=""; read -r _f1 _f2 _f3 _f4 2>/dev/null < "$NOWHERE_PROGRESS"
+      case "$_f1:$_f4" in finishing:*) _f1=2 ;; *:media) _f1=1 ;; *:apps) _f1=3 ;; *:keys) _f1=4 ;; *:vault|*:de|*:sys) _f1=0 ;; *) _f1=none ;; esac
+      printf 'fgframe %s\n' "$_f1" >> "$ROOT/sim/events" ;;
+  esac
+  printf 'TIMING %s %s\n' "$1" "$(( $(_ms) - ${2:-0} ))" >> "$ROOT/sim/tlog"; rec "tlog $1"
+}
+# the join's relay of a lane frame; NWP-20261216-02: the stage's move
+mv() {
+  _slow; _f1=""; _f4=""
+  case "$*" in
+    *"/relay "*) rec relay; [ -z "${_tj:-}" ] || read -r _f1 _f2 _f3 _f4 2>/dev/null < "$2" ;;
+    *"/.appcode.stage "*) rec mv-stage ;;
+  esac
+  command mv "$@" || return $?
+  [ -n "$_f1" ] || return 0
+  [ "$_f1" != finishing ] || _f4=finishing
+  printf 'frame %s %s\n' "${_f4:-none}" "$_f1" >> "$ROOT/sim/events"; : > "$ROOT/sim/joined"
+}
+wait() { [ -z "${_tj:-}" ] || : > "$ROOT/sim/joined"; command wait "$@"; }
 od_fetch_data() { return 0; }; od_listed() { return 1; }; od_block_app() { return 0; }; od_unblock_app() { :; }; od_pending_clear() { :; }; od_block_installed() { :; }; od_shipped_prep() { return 0; }; od_park_var() { :; }; od_unf_path() { echo "$STATE/odfetch.$1/unfetched.$2"; }
 _pc() { _PC=""; }   # NWP-20261224-10: the processes count reads nothing here
 _sum0=0; _sumt=0; _sum0p=""; _sump=""; _se_v=""; _fh_v=""   # set above the `in` arm in the script
 acct_mark_file() { return 1; }
-sleep() { if [ -e "$ROOT/sim/realsleep" ]; then command sleep "$1"; else command sleep 0.05; fi; }
+sleep() {
+  _slow
+  [ -z "${_tj:-}" ] || [ "$1" != 0.2 ] || echo tick >> "$ROOT/sim/events"
+  if [ -e "$ROOT/sim/realsleep" ]; then command sleep "$1"; else command sleep 0.05; fi
+}
 for t in usb_host remap_media_db insert_deferred_media remap_tree reown_ext_appdata keystore_push uiderrors_floor_take _ssum rec_base_call rec_base_sms rec_base_contact rec_base_event; do
   eval "$t() { :; }"
 done
@@ -323,19 +377,12 @@ for t in relabel_launcher rescan_media ks_signin_reset keystore_restore tz_surfa
          hold_ondemand od_parked_report reap_stale_ondemand reap_orphan_provisioned uiderrors_floor_commit stop_mediad; do
   eval "$t() { rec $t; }"
 done
-# L7d's barrier: lane M stays running after its tail until the foreground's #sys restore ended, plus 0.4 s, so it is
-# still running when the join starts. Bounded: a timeout is a harness error, never a conviction.
-# (Superseded by NWP-20261122-21: "until the foreground's #sys restore ended" -- #sys runs in lane S beside the vault, so
-# the barrier is the foreground's own end, its TIMING in-fg, at the join's start.)
+# L7c: lane M starts its tail only once lanes A and K ended. L7d: sim/tail says that the tail's frames are written.
 restore_media_tail() {
-  rec restore_media_tail; _rmt_real "$@"
-  [ -e "$ROOT/sim/l7d" ] || return 0
-  _bw=0
-  while ! grep -qx "call tlog in-fg" "$ROOT/sim/events" 2>/dev/null; do
-    _bw=$((_bw+1)); [ "$_bw" -lt 200 ] || { echo "BARRIER TIMEOUT: L7d lane M" >&2; return 0; }
-    command sleep 0.05
-  done
-  command sleep 0.4
+  rec restore_media_tail
+  [ ! -e "$ROOT/sim/tail-after-AK" ] || _barrier "lane M's tail waits for lanes A and K" "$_inlanes/A" "$_inlanes/K"
+  _rmt_real "$@"
+  : > "$ROOT/sim/tail"
 }
 remap_per_pkg() { case "$1" in *user_de*) rec remap_per_pkg de ${2:+"$2"} ;; *) rec remap_per_pkg ce ${2:+"$2"} ;; esac; }   # $2: owned (NWP-20261122-21)
 bt_reset() { rec bt_reset; BT_RESTORED=0; return 0; }
@@ -352,19 +399,21 @@ STUB
     mkdir -p "$R/sim" "$S" "$R/data/nowhere" "$R/data/user/11/com.nowhere.chooser/files" \
       "$R/data/user/0/com.nowhere.chooser/files" "$R/data/system/users/11" "$R/data/user_de/11"
     [ "$1" = 1 ] && mkdir -p "$R/data/media/11"
-    : > "$R/sim/events"; : > "$R/sim/seen"; : > "$R/sim/pids"
+    : > "$R/sim/events"; : > "$R/sim/pids"
     printf '%s\n' "$2" > "$R/sim/case"
     printf '%s' "$AGENT_SRC" > "$R/agent"; chmod +x "$R/agent"
     return 0
   }
-  # run_in [<NOWHERE_DOWNLOAD_WORKERS>]: EL is the runner's wall in ms. Bounded at 8 s; then every pid an agent stub
-  # recorded (and its children) is killed, so no case leaves a process behind.
+  # run_in [<NOWHERE_DOWNLOAD_WORKERS>]: EL is the runner's wall in ms. Bounded at RUN_LIMIT seconds (8); then every pid
+  # an agent stub recorded (and its children) is killed, so no case leaves a process behind. Where sim/id names the case
+  # (the L7 cases and J1, by barriers()), a runner that `timeout` ended is a harness error.
   run_in() {
-    local t0 t1 q
+    local t0 t1 q trc
     mkrunner "$R/sim/run.sh" "$R" "${1:--}"
     t0=$(date +%s%3N)
-    timeout -k 1 8 "$SH" "$R/sim/run.sh" >/dev/null 2>>"$R/sim/stderr"
+    timeout -k 1 "${RUN_LIMIT:-8}" "$SH" "$R/sim/run.sh" >/dev/null 2>>"$R/sim/stderr"; trc=$?
     t1=$(date +%s%3N); EL=$((t1 - t0))
+    case "$trc" in 124|137) [ ! -e "$R/sim/id" ] || echo "BARRIER TIMEOUT: $(cat "$R/sim/id") the runner's ${RUN_LIMIT:-8} s limit" >> "$R/sim/stderr" ;; esac
     # NWP-20261130-23: ALIVE_WAIT=<polls> lets a TERMed agent finish exiting (up to <polls> x 0.05 s) before the count.
     # V4 sets it: the lane TERMs its own agent, which on a loaded host was still on its way out at the instant of a
     # single count (pci-r1129e step 613, and the stress run of this slice), though nothing runs on. An agent that was
@@ -374,6 +423,15 @@ STUB
     reap_stubs
     harness_check "$R"
     idcheck "$R"
+  }
+  # barriers <case id> <flag>...: name the case for its barriers and turn them on (files under sim/, read by the stubs)
+  barriers() { local b; printf '%s\n' "$1" > "$R/sim/id"; shift; for b in "$@"; do : > "$R/sim/$b"; done; }
+  # qstop: how a mutant's run of an L7 case or of J1 ends. 0: go on. 2: a harness error, before any failed check, so a
+  # barrier that ran out never convicts; its text goes to FAILS. 1: a check failed. A plain run always goes on.
+  qstop() {
+    [ -n "$quiet" ] || return 0
+    [ -z "$HARN" ] || { [ -z "${FAILS:-}" ] || printf 'HARNESS ERROR: %s\n' "$HARN1" >> "$FAILS"; return 2; }
+    [ "$x" = 0 ]
   }
   # alive: the agent stubs (and their sleeps) still running
   alive() { local q n=0; while read -r q; do kill -0 "$q" 2>/dev/null && n=$((n+1)); done < "$R/sim/pids"; printf '%s' "$n"; }
@@ -557,70 +615,73 @@ STUB
   fi
 
   say ""
-  # L7: the labels a 500 ms reader of the SHARED file sees. Rank: vault, de, sys 0; media 1; finishing 2; apps 3; keys 4.
-  # l7 <case id> <all|none> <case lines> [l7d]: all, the reader sees every label in order; none, no lane label at all
+  # L7: the labels the join puts on the SHARED file. Rank: vault, de, sys 0; media 1; finishing 2; apps 3; keys 4; any
+  # other x. RK: the rank at in-fg, then every frame's. FO: the frames' first occurrences.
+  # l7 <case id> <all|none> <barrier flag>...: all, every label shows in order; none, no lane label at all
   l7() {
-    local id="$1" mode="$2" rp
-    mkroot 1 "$3"; : > "$R/sim/realsleep"
-    [ "${4:-}" = l7d ] && : > "$R/sim/l7d"
-    ( while [ ! -e "$R/sim/stop" ]; do
-        [ -s "$S/roam.progress" ] && cat "$S/roam.progress" >> "$R/sim/seen" 2>/dev/null
-        command sleep 0.5
-      done ) &
-    rp=$!
-    run_in
-    : > "$R/sim/stop"; wait "$rp"
-    RK=$(awk '{r=0; if ($1=="finishing") r=2; else if ($4=="media") r=1; else if ($4=="apps") r=3; else if ($4=="keys") r=4; printf "%d", r}' "$R/sim/seen")
+    local id="$1" mode="$2" RK FO GAPS; shift 2
+    mkroot 1 ''; barriers "$id" "$@"
+    RUN_LIMIT=45 run_in
+    RK=$(awk '$1 == "fgframe" { printf "%s", $2 }
+      $1 == "frame" { r = "x"; if ($2 == "media") r = 1; if ($2 == "finishing") r = 2; if ($2 == "apps") r = 3; if ($2 == "keys") r = 4; printf "%s", r }' "$R/sim/events")
+    FO=$(printf '%s\n' "${RK#?}" | awk '{ for (i = 1; i <= length($0); i++) { c = substr($0, i, 1); if (!(c in s)) { s[c] = 1; printf "%s", c } } }')
     if [ "$mode" = all ]; then
       chk "$id the reader saw the foreground, then media, finishing, appcode and keys (ranks '$RK')" \
-        eval 'case "$RK" in 0*1*2*3*4*) true ;; *) false ;; esac'
+        eval '[ "${RK%"${RK#?}"}" = 0 ] && [ "$FO" = 1234 ]'
       chk "$id each lane's label is its own phase (media, appcode)" \
-        eval '[ "$(grep -c "^appcode .* apps$" "$R/sim/seen")" -gt 0 ] && [ "$(grep -c "^media .* media$" "$R/sim/seen")" -gt 0 ]'
+        eval '[ "$(sed -n "s/^frame media //p" "$R/sim/events" | sort -u)" = media ] && [ "$(sed -n "s/^frame apps //p" "$R/sim/events" | sort -u)" = appcode ]'
     else
-      chk "$id the reader saw the foreground and no ended lane's label (ranks '$RK')" \
-        eval 'case "$RK" in 0*) case "$RK" in *[1-4]*) false ;; *) true ;; esac ;; *) false ;; esac'
+      chk "$id the foreground's label is up at in-fg and the join relays no ended lane's frame (ranks '$RK')" eqv "$RK" 0
     fi
     chk "$id never an earlier label after a later one (ranks '$RK')" \
       eval 'printf "%s\n" "$RK" | awk "{for(i=2;i<=length(\$0);i++) if (substr(\$0,i,1) < substr(\$0,i-1,1)) exit 1}"'
+    if [ "$id" = L7c ]; then
+      # the ticks from each source's first frame to the next source's, and from the last one's to the end of the join
+      GAPS=$(awk '$0 == "tick" { t++ }
+        ($1 == "frame" && !($2 in s)) || $0 == "call tlog in-join" { s[$2] = 1; if (n++) printf "%s%d", (n > 2 ? " " : ""), t - p; p = t }
+        $0 == "call tlog in-join" { exit }' "$R/sim/events")
+      chk "$id an ended lane's frame is held for 3 ticks (media, finishing, appcode, keys: '$GAPS')" \
+        eval 'printf "%s\n" "$GAPS" | awk "NF != 4 { exit 1 } { for (i = 1; i <= 4; i++) if (\$i < 3) exit 1 }"'
+    fi
     landed "$id" '+de +media'
     chk "$id no lane dir and no lane progress file left" lanes_gone
     command rm -rf "$R"
   }
   say ""
   if on L7; then
-    say "== L7: the lanes still run when the foreground ends; a 500 ms reader sees each label once, in order =="
-    l7 L7 all 'SL_vault=0.6; SL_de=0.1; SL_media=1.0; SL_apps=1.5; SL_keys=2.0'
-    [ -n "$quiet" ] && [ "$x" != 0 ] && return 1
+    say "== L7: the lanes still run when the foreground ends; each label shows, in order =="
+    l7 L7 all hold.lane-M hold.lane-A hold.lane-K
+    qstop || return $?
   fi
   if on L7b; then
-    say "== L7b: every lane ended before the foreground; no lane label shows, and the bar never steps back =="
-    l7 L7b none 'SL_vault=0.6; SL_de=1.5; SL_media=0.1; SL_apps=0.1; SL_keys=0.1'
-    [ -n "$quiet" ] && [ "$x" != 0 ] && return 1
+    say "== L7b: every lane ended before the join; no lane label shows, and the bar never steps back =="
+    l7 L7b none fg-after-lanes
+    qstop || return $?
   fi
   if on L7c; then
-    say "== L7c: all lanes still run at the join; #apps and #keys end while #media is relayed; each label still shows =="
-    l7 L7c all 'SL_vault=0.6; SL_de=0.1; SL_media=1.6; SL_apps=0.8; SL_keys=1.4'
-    [ -n "$quiet" ] && [ "$x" != 0 ] && return 1
+    say "== L7c: all lanes still run at the join; #apps and #keys end while #media is relayed; each label is still held =="
+    l7 L7c all hold.lane-A hold.lane-K tail-after-AK
+    qstop || return $?
   fi
   if on L7d; then
     say "== L7d: lane M runs at the join with both its #media frame and its tail's frame written; each label shows =="
-    l7 L7d all 'SL_vault=0.6; SL_de=0.3; SL_sys=0.1; SL_media=0.1; SL_apps=1.2; SL_keys=1.9' l7d
-    [ -n "$quiet" ] && [ "$x" != 0 ] && return 1
+    l7 L7d all hold.lane-M hold.lane-A hold.lane-K fg-after-tail
+    qstop || return $?
   fi
   if on J1; then
-    say "== J1: every lane ends before the foreground: the join relays nothing and takes under 300 ms =="
-    mkroot 1 'SL_vault=0.2; SL_de=1.5; SL_media=0.1; SL_apps=0.1; SL_keys=0.1'; : > "$R/sim/realsleep"; run_in
+    say "== J1: every lane ends before the join: the join relays nothing =="
+    mkroot 1 ''; : > "$R/sim/realsleep"; barriers J1 fg-after-lanes; RUN_LIMIT=45 run_in
     chk "J1 each lane's TIMING (lane-M, lane-A, lane-K) precedes the foreground's in-fg" \
       eval 'before "^call tlog lane-M$" "^call tlog in-fg$" && before "^call tlog lane-A$" "^call tlog in-fg$" && before "^call tlog lane-K$" "^call tlog in-fg$"'
     # only the relays after the foreground's in-fg are the join's: the #de wait relays lane D's frames before it (NWP-20261122-21)
     _j1=$(awk '$0 == "call tlog in-fg" { f = 1 } f && $0 == "call relay" { n++ } END { print n + 0 }' "$R/sim/events")
     chk "J1 the join relayed no lane frame (relays after in-fg: $_j1)" eqv "$_j1" 0
     _j1=$(grep '^TIMING in-join ' "$R/sim/tlog" 2>/dev/null)
-    chk "J1 one TIMING in-join, a number under 300 ms ('$_j1')" \
-      eval 'case "$_j1" in "TIMING in-join "*) ;; *) false ;; esac && [ "$(printf "%s\n" "$_j1" | grep -c .)" = 1 ] && _j1=${_j1#TIMING in-join } && case "$_j1" in ""|*[!0-9]*) false ;; *) [ "$_j1" -lt 300 ] ;; esac'
+    chk "J1 exactly one TIMING in-join, a number ('$_j1')" \
+      eval '[ "$(printf "%s\n" "$_j1" | grep -c .)" = 1 ] && case "${_j1#TIMING in-join }" in ""|*[!0-9]*) false ;; *) true ;; esac'
     landed J1 '+de +media'
     chk "J1 no lane dir and no lane progress file left" lanes_gone
-    [ -n "$quiet" ] && [ "$x" != 0 ] && return 1
+    qstop || return $?
     command rm -rf "$R"
   fi
 
@@ -913,7 +974,10 @@ mut() {
     else
       FAILS="$fl" suite "$t" "$s" quiet >/dev/null 2>&1; r=$?
       if [ "$r" = 0 ]; then echo "  ok    SURVIVED as it must [$s]: $id $desc"
-      else echo "  FAIL  the control mutant did not survive [$s] (rc=$r): $id $desc"; MFAIL=1; fi
+      else
+        echo "  FAIL  the control mutant did not survive [$s] (rc=$r): $id $desc"; MFAIL=1
+        sed 's/^/          failed check: /' "$fl"
+      fi
     fi
     command rm -f "$fl"
   done
@@ -931,7 +995,7 @@ mut N7 convict L6 "L6 the IN line names" "a missing status file read as 0 (+medi
 mut N8 convict L5b "L5b the IN line names" "_mdrc not read back from lane M (!media(rc=1) for a skip)"
 mut N9 convict L5 "L5 no rescan" "the rescan before the join (a rescan after a #media 1)"
 mut N10 convict L7 "L7 never an earlier label after a later one" "the relay goes back to lane M after K (media after keys)"
-mut N11 convict L7c "L7c the reader saw the foreground, then media" "the relay does not hold a lane's frame for the daemon's poll (media, finishing, appcode unseen)"
+mut N11 convict L7c "L7c an ended lane's frame is held for 3 ticks" "the relay does not hold a lane's frame for the daemon's poll"
 mut N12 convict L7d "L7d the reader saw the foreground, then media" "the media tail writes lane M's progress file (its finishing lines replace the media label)"
 mut N13 convict L8 "L8 the stale keystore-in/11.pre is removed" "no lane dir, and the stale keystore-in/11.pre is kept"
 mut E1 convict L1 "L1 the #media and #keys starts precede the vault's end" "lane K starts after the vault again"
@@ -963,7 +1027,7 @@ mut O4 convict LO "LO the DE reown runs whole" "the DE reown told owned with no 
 mut E6 convict V3 "V3 no lane dir and no lane progress file left" "in_lanes_early runs before the key guards (a NEEDKEY sign-in leaves its lane dir)"
 mut E7 convict V4 "V4 the reply came within 5 s" "lane M does not check the stop after its pid write (its agent runs on)"
 mut E8 convict V6 "V6 the planted .appcode set survives untouched" "the no-lane-dir path removes .appcode before the vault"
-mut D1 convict J1 "J1 the join relayed no lane frame" "an ended lane is still relayed and dwells (relays, and in-join over 300 ms)"
+mut D1 convict J1 "J1 the join relayed no lane frame" "an ended lane is still relayed and dwells (the join relays its frame)"
 mut D2 convict L7c "L7c the reader saw the foreground, then media" "a lane still running at the join is not relayed (media, finishing, appcode, keys unseen)"
 mut C1 survive - - "control: a comment line added (must SURVIVE)"
 [ "$MFAIL" = 0 ] || exit 1

@@ -63,6 +63,16 @@ public class ConvergeSwapCases {
         for (String p : new String[] {"", "com", ".a.b", "a..b", "a.b.", "a.1b", "a.b-c", "#keys", "a b.c", null})
             check("parse-units", !ConvergeSwap.validPkg(p), p + " is not a package");
 
+        // parse-behind: GET-BEHIND's apps in order, with their words; what cannot be read is null, never "none"
+        Map<String, Integer> bh = ConvergeSwap.behind(L(B, A + "\tkeys", C + "\tlater", "com.d\tidle", "com.e\tkeys\tidle", "END"));
+        check("parse-behind", bh != null && new ArrayList<>(bh.keySet()).equals(L(B, A, C, "com.d", "com.e")), "the apps in reply order, got " + bh);
+        check("parse-behind", bh != null && new ArrayList<>(bh.values()).equals(Arrays.asList(0, 1, 1, 2, 3)),
+                "no word, keys, an unknown word as keys, idle, both: " + bh);
+        check("parse-behind", ConvergeSwap.behind(L("NONE")) != null && ConvergeSwap.behind(L("NONE")).isEmpty(), "NONE is no app");
+        check("parse-behind", ConvergeSwap.behind(L("END")) != null && ConvergeSwap.behind(L("END")).isEmpty(), "END alone is no app");
+        for (List<String> bad : Arrays.asList(null, L(), L("ERR"), L(A), L(A, "garbage", "END"), L("", "END")))
+            check("parse-behind", ConvergeSwap.behind(bad) == null, "unreadable: " + bad);
+
         // swapped-filter and attempt-cap over pending()
         Map<String, Integer> att = new HashMap<>();
         att.put(B, 2); att.put(C, ConvergeSwap.MAX_ATTEMPTS);

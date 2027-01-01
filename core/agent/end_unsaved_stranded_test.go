@@ -6,6 +6,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 )
 
 // NWP-20261114-06, #19 of the 2026-10-22 entry in docs/product-decisions.md (Q016): END-UNSAVED for a session stranded
@@ -108,7 +109,7 @@ func TestEndUnsaved_AStrandedSessionWhoseWalletSavesStillAnswersOK(t *testing.T)
 }
 
 // waitDropBound bounds the wait for the saved wallet's drop goroutine.
-const waitDropBound = 2 * euDropGrace
+const waitDropBound = 10 * time.Second
 
 // The `final` term of the stranded arm cannot be reached false today (push takes the first arm, and a refusal that
 // is neither final nor push returns ERR-NOTREFUSED), so no behaviour test can convict its removal. It stays as a

@@ -5,6 +5,7 @@ package main
 // asserting that some internal flag was set.
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
@@ -848,4 +849,191 @@ func TestColdLockPublishFenceGarbledEnvBlocks(t *testing.T) {
 	t.Setenv("NOWHERE_COLDLOCK_SEQ", "unreadable")
 	out := captureStdout(t, func() { pushProfile(base, name, pass, seedDir(t, 3)) })
 	clfRefused(t, base, ref, before, out)
+}
+
+// NWP-20270108-01 (docs/rotating-head-names-design.md §5.5, rules F2 and F4): the fence lift, Delete and the lease
+// footprint read the recovery address through vaultRecoveryRef, after the vault's key opened. The three refusal tests
+// answer errVaultHeaderUnread from vaultHeaderReady, as a sealed header that does not open will.
+
+// recRefUnread makes every vault header unreadable for the rest of the test and returns the keys the hook was given.
+func recRefUnread(t *testing.T) *[][]byte {
+	t.Helper()
+	var got [][]byte
+	was := vaultHeaderReady
+	t.Cleanup(func() { vaultHeaderReady = was })
+	vaultHeaderReady = func(v *vault, dk []byte) error {
+		got = append(got, dk)
+		return errVaultHeaderUnread
+	}
+	return &got
+}
+
+// recRefVault makes a vault for name and returns its 12 words, head key, head, parsed vault and data key.
+func recRefVault(t *testing.T, base, name, pass string) (words, hk, head string, v *vault, dk []byte) {
+	t.Helper()
+	words = createVault(base, name, pass)
+	hk = headKey(base, name, pass)
+	head = getRef(base, hk)
+	v, isV := parseVault(getHeadBlob(base, head))
+	if !isV || !fenceRefOK(v.RecoveryRef) {
+		t.Fatal("setup: expected a vault head with a recovery ref")
+	}
+	if dk = openVaultDKSE(v, name, pass, nil); len(dk) == 0 {
+		t.Fatal("setup: the vault does not open")
+	}
+	return words, hk, head, v, dk
+}
+
+// Rule F4: a Delete that cannot read the header deletes nothing. No write reaches the store (the export goes first in a
+// Delete, so it is the first thing lost by a check that comes late), no fence is armed, and the 12 words still work.
+func TestFenceRecRef_DeleteRefusesWhole(t *testing.T) {
+	fenceTestEnv(t)
+	pinExportDay(t, exportTestDay)
+	const name, pass = "recrefdelete", "the header does not open"
+	var writes []string
+	base := newHookStore(t, &storeHooks{onRefPut: func(ref string) { writes = append(writes, ref) }})
+	words, hk, _, v, dk := recRefVault(t, base, name, pass)
+	if _, err := exportDocs(base, name, pass, dk, v, []byte("bundle")); err != nil {
+		t.Fatal(err)
+	}
+	k := deriveKey(name, pass)
+	refs := []string{hk, v.RecoveryRef, exportDocsRef(k).name(), exportBundleRef(k, exportTestDay).name()}
+	before := map[string]string{}
+	for _, r := range refs {
+		if before[r] = getRef(base, r); before[r] == "" {
+			t.Fatalf("setup: ref %s holds nothing", short(r))
+		}
+	}
+
+	was := vaultHeaderReady
+	asked := recRefUnread(t)
+	writes = nil
+	var got string
+	log := captureStderr(t, func() { got = deleteProfile(base, name, pass) })
+	if got != "unverified" {
+		t.Errorf("deleteProfile = %q with an unreadable header, want unverified", got)
+	}
+	if len(writes) != 0 {
+		t.Errorf("the refused Delete wrote %d ref(s): %v", len(writes), writes)
+	}
+	if left := fenceMarkers(t); len(left) != 0 {
+		t.Errorf("the refused Delete armed %d fence marker(s)", len(left))
+	}
+	for _, r := range refs {
+		if now := getRef(base, r); now != before[r] {
+			t.Errorf("ref %s changed under a refused Delete: %q -> %q", short(r), before[r], now)
+		}
+	}
+	if len(*asked) == 0 {
+		t.Error("Delete never asked whether the header could be read")
+	}
+	for _, d := range *asked {
+		if !bytes.Equal(d, dk) {
+			t.Errorf("Delete asked with a %d-byte key that is not the profile's: it asked before the open", len(d))
+		}
+	}
+	if !strings.Contains(log, "[agent] delete: the profile's header could not be read; nothing was deleted\n") {
+		t.Errorf("the refusal is not on stderr: %q", log)
+	}
+	if strings.Contains(log, name) || strings.Contains(log, v.RecoveryRef) {
+		t.Error("the refusal names the profile or its recovery ref")
+	}
+
+	vaultHeaderReady = was
+	if err := recoverVault(base, name, words, "a new passphrase after the refusal"); err != nil {
+		t.Errorf("the 12 words no longer open the profile: %v", err)
+	}
+}
+
+// A sign-in whose header does not read lifts the scope names and leaves the recovery marker. That marker alone is no
+// reason to lift: a lift bumps the sequence, and so refuses the seals in flight, at every sign-in.
+func TestFenceRecRef_LoginLiftsScopeNamesOnly(t *testing.T) {
+	fenceTestEnv(t)
+	const name, pass = "recreflogin", "the lift cannot see the recovery ref"
+	base := newHookStore(t, nil)
+	_, _, head, v, dk := recRefVault(t, base, name, pass)
+	if !armSealFence(append(scopedDeleteRefs(name, pass), v.RecoveryRef)) {
+		t.Fatal("setup: the fence did not arm")
+	}
+	recRefUnread(t)
+
+	if _, _, _, ok := resolveKeyHeadForLogin(base, name, pass); !ok {
+		t.Fatal("the profile did not resolve at login")
+	}
+	if left := fenceMarkers(t); len(left) != 1 || left[0] != v.RecoveryRef {
+		t.Fatalf("after the sign-in the markers are %v, want only the recovery marker %s", left, v.RecoveryRef)
+	}
+
+	seq := sealFenceSeq()
+	if loginFenceArmed(base, name, pass, dk, head) {
+		t.Error("loginFenceArmed is true for a recovery ref it could not read")
+	}
+	if _, _, _, ok := resolveKeyHeadForLogin(base, name, pass); !ok {
+		t.Fatal("the profile did not resolve at the second login")
+	}
+	if now := sealFenceSeq(); now != seq {
+		t.Errorf("the fence sequence moved %d -> %d at a sign-in with nothing to lift", seq, now)
+	}
+}
+
+// The footprint of a vault whose header does not read is blind and lists the head only.
+func TestFenceRecRef_FootprintBlind(t *testing.T) {
+	fenceTestEnv(t)
+	const name, pass = "recreffoot", "the footprint is blind"
+	base := newHookStore(t, nil)
+	createVault(base, name, pass)
+	pushProfile(base, name, pass, seedDir(t, 1))
+	hk := headKey(base, name, pass)
+	head := getRef(base, hk)
+	recRefUnread(t)
+
+	refs := map[string]int64{}
+	if !scopeFootprintSink(base, name, pass, nil, nil, refs, nil, nil) {
+		t.Error("the footprint of an unreadable header is not reported blind")
+	}
+	_, hasHead := refs["blob/"+head]
+	_, hasRef := refs["ref/"+hk]
+	if !hasHead || !hasRef || len(refs) != 2 {
+		t.Errorf("the footprint is %v, want only the head blob and the head ref", refs)
+	}
+}
+
+// Rule F4, the clear vault: one that no slot opens keeps today's behaviour. Its recovery ref is still leased, and a
+// Delete still fences and empties it.
+func TestFenceRecRef_ClearVaultThatDoesNotOpen(t *testing.T) {
+	fenceTestEnv(t)
+	pinExportDay(t, exportTestDay)
+	const name, pass = "recrefclear", "no slot opens this one"
+	base := newHookStore(t, nil)
+	_, hk, _, v, _ := recRefVault(t, base, name, pass)
+	kept := v.Slots[:0]
+	for _, s := range v.Slots { // the passphrase slot goes, as on a hardened profile read without its secure element
+		if s.Kind != "pass" {
+			kept = append(kept, s)
+		}
+	}
+	v.Slots = kept
+	head := postBlob(base, serializeVault(v))
+	storePutRef(t, base, hk, head)
+	storePutRef(t, base, v.RecoveryRef, head)
+	if openVaultDKSE(v, name, pass, nil) != nil {
+		t.Fatal("setup: the vault still opens")
+	}
+
+	refs := map[string]int64{}
+	if !scopeFootprintSink(base, name, pass, nil, nil, refs, nil, nil) {
+		t.Error("a vault that does not open is not reported blind")
+	}
+	if _, ok := refs["ref/"+v.RecoveryRef]; !ok {
+		t.Error("the recovery ref of a clear vault that does not open is not leased")
+	}
+	if got := deleteProfile(base, name, pass); got != "deleted" {
+		t.Fatalf("deleteProfile = %q, want deleted", got)
+	}
+	if !sealFenceBlocks(v.RecoveryRef) {
+		t.Error("Delete did not fence the recovery ref")
+	}
+	if val, ok := getRefBytes(base, v.RecoveryRef); !ok || len(val) != 0 {
+		t.Error("Delete did not empty the recovery ref")
+	}
 }

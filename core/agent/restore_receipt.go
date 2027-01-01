@@ -104,7 +104,7 @@ func writeLoginRoster(ref, head string) {
 	}
 }
 
-// loginRosterNone is the roster a sign-in records when it PROVED the #media scope had no head: "no head", as
+// loginRosterNone is the roster a sign-in records when it PROVED the #media or #apps scope had no head: "no head", as
 // opposed to a roster that is missing (no sign-in note, a pre-flag session) which the carry cannot read as
 // anything. It can never be a head, which is hex.
 const loginRosterNone = "none"
@@ -147,6 +147,51 @@ func noteNoMediaHeadAtLogin(base, profile, pass string) bool {
 // that is exactly the session #72 exists to refuse.
 func noHeadCarryMayExcuse(profile, ref string) bool {
 	return mediaEssentialCarryOn(profile) && loginRosterHead(ref) == loginRosterNone
+}
+
+// noteNoAppsHeadAtLogin is noteNoMediaHeadAtLogin for a #apps scope that restored nothing (NWP-20270107-33): when the
+// scope is #apps, the essential carry is on and the strict read proves there is no head, record the empty login roster.
+// The first head another phone stores can then be folded into this session's saves (appsNoHeadAtLogin). A read that
+// failed records nothing. The line is the same for a wrong passphrase and for a new profile, and it writes no receipt.
+func noteNoAppsHeadAtLogin(base, profile, pass string) bool {
+	if !strings.HasSuffix(profile, "#apps") || !carryEssential() ||
+		!appsHeadAbsent(base, strings.TrimSuffix(profile, "#apps"), pass) {
+		return false
+	}
+	ref := profileRefV2(profile, pass)
+	writeLoginRosterNone(ref)
+	fmt.Printf("restore: profile %s has no #apps head -> empty login roster recorded (NWP-20270107-33)\n", logProfile(profile))
+	return true
+}
+
+// appsNoHeadAtLogin reports whether this #apps push belongs to a session whose sign-in PROVED there was no #apps head,
+// with the carry that can fold a later head in: the essential carry, over an incremental seal. A missing roster or a
+// roster that names a head (a restore that did not complete) never qualifies.
+func appsNoHeadAtLogin(profile, ref string) bool {
+	return strings.HasSuffix(profile, "#apps") && carryEssential() && incrementalSeal() && loginRosterHead(ref) == loginRosterNone
+}
+
+// appsHeadIndexed reports whether the carry can take every package of a stored #apps head: each has a line in Apps and
+// at least one file the carry can copy, an indexed span inside the chunk list or a deferred file. The presence guard
+// cannot stand in for this check: this phone's own deliberate removal mark excuses a package its kept list does not
+// name (appsVanishedExcused), and an app it never received is such a package. A head with no package passes.
+func appsHeadIndexed(oldM chunkManifest) bool {
+	rels := make([]string, 0, len(oldM.Deferred))
+	for rel := range oldM.Deferred {
+		rels = append(rels, rel)
+	}
+	files := pkgPresenceSet(nil, rels)
+	for rel, r := range oldM.Ess {
+		if r.S >= 0 && r.S < r.E && r.E <= len(oldM.Chunks) {
+			files[carryPkgOf(rel)] = true
+		}
+	}
+	for pkg := range pkgPresenceSet(oldM.Pkg, rels) {
+		if oldM.Apps[pkg] == "" || !files[pkg] {
+			return false
+		}
+	}
+	return true
 }
 
 // walkedRosterFile maps a store ref to the WALKED ROSTER: the #media rels THIS session itself walked and
@@ -289,15 +334,22 @@ func publishReceiptFile(f string, b []byte) error {
 // readers keep reading it; a first write that never lands still means a later seal is refused (the safe
 // direction). No-op off-device.
 func writeRestoreReceipt(ref, head string) {
+	if writeRestoreReceiptOnly(ref, head) {
+		convergeWriteBase(ref, head) // NWP-20261209-03: the base (B2) beside the receipt; a no-op with NOWHERE_CONVERGE off
+	}
+}
+
+// writeRestoreReceiptOnly is the receipt without the base (convergeOwnWork writes that one itself). false: not written.
+func writeRestoreReceiptOnly(ref, head string) bool {
 	f := receiptFile(ref)
 	if f == "" {
-		return
+		return false
 	}
 	if publishReceiptFile(f, []byte(head+"\n")) != nil {
 		fmt.Fprintln(os.Stderr, "restore receipt not updated -- the previous one stands (#72)")
-		return
+		return false
 	}
-	convergeWriteBase(ref, head) // NWP-20261209-03: the base (B2) beside the receipt; a no-op with NOWHERE_CONVERGE off
+	return true
 }
 
 // restoreReceiptHead returns the head this session last KNEW for ref -- the head it restored at login,

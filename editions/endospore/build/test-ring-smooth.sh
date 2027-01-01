@@ -15,7 +15,7 @@ set -uo pipefail
 MUTATE=no
 for a in "$@"; do case "$a" in --mutate) MUTATE=yes ;; esac; done
 ED="$(cd "$(dirname "$0")/.." && pwd)"
-DEVICES="lynx frankel stallion tegu husky"
+DEVICES="lynx frankel stallion tegu husky mustang blazer komodo caiman tokay shiba akita panther cheetah"
 W=$(mktemp -d); trap 'rm -rf "$W"' EXIT
 BT=packages/apps/Launcher3/src/com/android/launcher3/BubbleTextView.java
 ANCHOR='        canvas.drawArc(oval, -90f, 360f * pct / 100f, false, mMediaRingPaint);'

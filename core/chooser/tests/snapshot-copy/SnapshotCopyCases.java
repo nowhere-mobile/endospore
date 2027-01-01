@@ -1,5 +1,5 @@
-/** Cases for SnapshotCopy (NWP-20261027-07, NWP-20261116-22, NWP-20261205-14). Run by test-snapshot-copy-java.sh. Exits 1 on any
- *  failure. The expected texts are literals, never read back from SnapshotCopy. */
+/** Cases for SnapshotCopy (NWP-20261027-07, NWP-20261116-22, NWP-20261205-14, NWP-20270108-18). Run by
+ *  test-snapshot-copy-java.sh. Exits 1 on any failure. The expected texts are literals, never read back from SnapshotCopy. */
 public class SnapshotCopyCases {
     static int fails = 0;
 
@@ -9,8 +9,8 @@ public class SnapshotCopyCases {
 
     static final String CONN = "Couldn't delete it — check your connection and try again.";
     static final String BUSY_DELETE = "This phone is busy right now — nothing was deleted. Try again in a moment.";
-    static final String LOST_DELETE = "The phone didn't answer, so the delete may or may not have happened. The list "
-            + "below shows what is kept.";
+    static final String LOST_DELETE = "The phone didn't answer, so the delete may or may not have happened. "
+            + "\"Restore a snapshot\" shows what is kept.";
     static final String DEFAULT_RESTORE = "Couldn't restore — check your connection and try again.";
     static final String BUSY_RESTORE = "This phone is busy right now — nothing was restored. Try again in a moment.";
     static final String LOST_RESTORE = "The phone didn't answer, so the restore may or may not have happened. If it "
@@ -42,6 +42,11 @@ public class SnapshotCopyCases {
         check(want.equals(got), "rollbackReply(" + show(r) + ") = '" + got + "' want '" + want + "'");
     }
 
+    static void counted(long countedAt, long deletedAt, boolean want) {
+        check(SnapshotCopy.countedBeforeDelete(countedAt, deletedAt) == want,
+                "countedBeforeDelete(" + countedAt + ", " + deletedAt + ") want " + want);
+    }
+
     static void rolled(String r, boolean want) {
         check(SnapshotCopy.rolledBack(r) == want, "rolledBack(" + show(r) + ") want " + want);
     }
@@ -61,6 +66,24 @@ public class SnapshotCopyCases {
         reply("OK-LATER", CONN);
         check(!SnapshotCopy.deleteReply("NOSNAP").equals(CONN), "NOSNAP is not the connection line");
         check(!SnapshotCopy.deleteReply("ERR").equals("Version deleted."), "ERR is not read as OK");
+
+        // NWP-20270108-18: the row while the delete runs. No reply text may equal it, or a finished delete would read as
+        // a running one.
+        check(SnapshotCopy.DELETING.equals("Deleting…"), "DELETING = '" + SnapshotCopy.DELETING + "'");
+        check(!SnapshotCopy.DELETING.matches("(?s).*[0-9].*"), "DELETING holds a digit");
+        for (String r : new String[] {"OK", "BUSY", "NOSNAP", "LOCAL", "NONE", "ERR", "ERR-ARG", "", null})
+            check(!SnapshotCopy.DELETING.equals(SnapshotCopy.deleteReply(r)), "DELETING is deleteReply(" + show(r) + ")");
+
+        // NWP-20270108-18: the storage count on screen against the last delete.
+        check(SnapshotCopy.VERSIONS_RECOUNT.equals("Not counted since your delete"),
+                "VERSIONS_RECOUNT = '" + SnapshotCopy.VERSIONS_RECOUNT + "'");
+        check(!SnapshotCopy.VERSIONS_RECOUNT.matches("(?s).*[0-9].*"), "VERSIONS_RECOUNT holds a digit");
+        counted(1800000000L, 0, false); // no delete in this activity
+        counted(1799999999L, 1800000000L, true);
+        counted(1800000000L, 1800000000L, false);
+        counted(1800000001L, 1800000000L, false);
+        counted(0, 1800000000L, false); // an older daemon's count has no time
+        counted(0, 0, false);
 
         // ROLLBACK (handleRollback): every reply but OK gets a toast; only the codes below get their own text.
         roll("LOCAL", "This profile is a throwaway — there's nothing to restore.");

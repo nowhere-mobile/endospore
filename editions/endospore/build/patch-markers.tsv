@@ -51,9 +51,10 @@ systemui-no-restart-doze.sh	SystemUI.apk	need	Nowhere: NOT restarting sleep stat
 systemui-no-restart-doze.sh	SystemUI.apk	absent	Restarting sleep state
 systemui-gate-shade-pull.sh	SystemUI.apk	need	sent (NWP-20261215-04)
 systemui-gate-shade-pull.sh	SystemUI.apk	absent	gate shade pull sent (NWP-20261206-30)
-systemui-gate-shade-pull.sh	SystemUI.apk	control	top edge touch ignored
+systemui-gate-shade-pull.sh	SystemUI.apk	control	HomeStatusBar.IconViewStore[
 sms-raw-no-sim-filter.sh	TelephonyProvider.apk	need	Nowhere: raw query not filtered by SIM links (NWP-20260929-02)
 sms-raw-no-sim-filter.sh	TelephonyProvider.apk	need	Nowhere: raw query not filtered for the gate app (h49 #6)
+sms-raw-no-sim-filter.sh	TelephonyProvider.apk	need	Nowhere: raw insert not checked against SIM links (NWP-20261224-34)
 sms-raw-no-sim-filter.sh	TelephonyProvider.apk	control	raw/permanentDelete
 system-userdir-guard.sh	framework.jar	need	nowhere: refused to re-create the missing system dir of user
 system-userdir-guard.sh	framework.jar	control	Failed to create directory for

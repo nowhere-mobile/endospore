@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.nowhere.chooser"
-    android:versionCode="844"
-    android:versionName="10.78">
+    android:versionCode="849"
+    android:versionName="10.82">
   <uses-sdk android:minSdkVersion="24" android:targetSdkVersion="34"/>
   <!-- #747 (DIA-20260818-08): the storefront UI now lives in its OWN package (nApps) so it appears in
        Settings > Apps as its own app. It cannot talk to the login daemon: the daemon pins the first peer's
@@ -455,6 +455,12 @@
          LastSaveNoticeActivity.check from UnarchiveService's switch-landing start, once per sign-in. At the top of the
          screen, so it never covers the centred Auto sweep card. Dismissible, not pinned; excluded from recents. -->
     <activity android:name=".LastSaveNoticeActivity" android:exported="false"
+              android:theme="@android:style/Theme.Material.Dialog.NoActionBar"
+              android:excludeFromRecents="true"/>
+    <!-- NWP-20270107-03: the short card that says a dropped home-screen shortcut was put back, or has to be added again.
+         Started by HomeRowsNoticeActivity.check from UnarchiveService's switch-landing start and from CredentialService's
+         "claims" start after a landed save. At the top of the screen. Dismissible, not pinned; excluded from recents. -->
+    <activity android:name=".HomeRowsNoticeActivity" android:exported="false"
               android:theme="@android:style/Theme.Material.Dialog.NoActionBar"
               android:excludeFromRecents="true"/>
     <!-- NWP-20261207-12 (Q106 S6b, O3): the one-line media card a sign-in shows when its background media set is over

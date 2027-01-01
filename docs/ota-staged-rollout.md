@@ -1,132 +1,124 @@
-# Nowhere — staged OTA rollout (#83)
+# Nowhere — staged OTA rollout: the canary first, then the fleet (#83)
 
-Status: shipped (publish/promote tooling) · 2026-07-23 · closes the "staged rollout" open item in
-[ota-channel.md](ota-channel.md). Pairs with the OTA channel + apply path (that doc) and the publish script
-`editions/endospore/build/e4-ota-publish.sh`.
+An Endospore release goes to one model first, the canary. Every other model gets it only after the canary has passed
+a smoke test. This document says how that order is enforced, what the publish script refuses, and what is left of the
+older idea, the update ring. The channel itself is in [ota-channel.md](ota-channel.md). The whole release, step by
+step, is in `docs/release-runbook.md`.
 
-## Goal
+The scripts are in `editions/endospore/build/`: `e4-ota-publish.sh`, `e4-ota-promote.sh` and `canary-guard.sh`.
 
-Don't ship a monthly OS release to the whole fleet at once. Stage it to a small **canary ring** first, watch
-it, and **promote to everyone only after it's proven** — with a one-command rollback path if it isn't.
+## What a phone asks for
 
-## The mechanic (why this is marker-only, not a second upload)
+For each device codename `<dev>` (`lynx`, `husky`, ...) two things in the store decide what is offered and installed:
 
-An OS release is delivered as **content-addressed CDC chunks** under a per-edition payload ref (`os-lynx`),
-plus a tiny **version marker** ref that says "the latest published version is X". `nowhere_otad` reads the
-marker (cheap), and only if it's newer than the running `/system` stamp does it CDC-restore the payload and
-apply it. See [ota-channel.md](ota-channel.md).
+| What | Store ref | What reads it |
+|---|---|---|
+| The version marker | `ota/<dev>/version` | the agent's update check (`otaCheck` in `core/agent/main.go`) |
+| The payload: a signed A/B update, stored as content-addressed chunks | `os-<dev>` | the update worker, `nowhere_otad.sh`, when an install starts |
 
-Two facts make staged rollout almost free:
+- A phone is offered an update only when the marker names a higher version than the one in its own image.
+- The agent keeps the answer and renews it about every 15 minutes, so the first look after a publish can still show
+  the old one.
+- The worker downloads only the chunks the phone does not already hold. `update_engine` writes the update into the
+  slot that is not running, and the phone restarts into it.
+- **There is one payload per device, not one per release.** The worker installs whatever `os-<dev>` holds. It does
+  not compare it with the version that was offered. So a publish replaces what every phone of that model downloads,
+  and moving a marker back does not bring an older payload back.
 
-1. **The payload is device-wide and content-addressed.** Staging to a canary ring pushes the payload once;
-   promoting to the whole fleet re-uploads **nothing** — the bytes are already in the store.
-2. **A "ring" is just which version marker a device reads.** So the whole rollout state lives in two small
-   marker refs:
+Most of the rules below follow from that last point.
 
-   | Ring | Marker ref | Who reads it |
-   |---|---|---|
-   | `stable` (general) | `ota/<dev>/version` | every device, by default |
-   | `beta` (canary) | `ota/<dev>/version-beta` | only devices opted into the `beta` ring |
+## The canary goes first
 
-Staging = write `version-beta`. Promote = copy that value into `version`. Rollback = point `version` back at
-the older build (`--force`). None of these move a byte of payload.
-
-> **Superseded (NWP-20261026-15, 2026-10-26): "None of these move a byte of payload" is false for staging.** A
-> publish to ANY ring, `--beta` included, replaces `os-<dev>` (`"$AGENT" push s3 "$OSREF" "$OSPASS" "$STAGE"` in
-> `e4-ota-publish.sh`), the one payload head every phone of that device restores; only promote is marker-only.
-> `nowhere_otad.sh` step 2 (`restore s3 "$OSREF"`, then step 3 `set_res "APPLYING ${ver:-?}"`) restores and applies whatever `os-<dev>` holds and never compares it with `$ver`, the version `ota-check` offered; see the row *The OS payload ref `os-<dev>` is one head for every ring and every release* in `docs/backlog.md` §E.
-
-## The flow
-
-All three steps run on the build host with the native agent (`/tmp/agent_host`) and the store creds — the
-same setup `e4-ota-publish.sh` already needs. No device or agent build is involved.
+1. The release is published for the canary, on its ordinary marker. The canary is `husky`, the Pixel 8 Pro
+   (`CANARY_DEVICES` in `canary-guard.sh`).
+2. The canary installs it and is put through the smoke test, on a test profile. A large profile signs in; its restore
+   and its automatic app installs finish; its settings apply (an idle lock of "Never", the time zone); the phone
+   locks, resumes, signs out and saves. The update itself, applied over the release before it, is part of the test.
+3. When the test has passed, `editions/endospore/canary-pass/<version>` is written in the checkout that publishes. It
+   is exactly three lines: the canary, its build number, and the day the test passed.
+4. Every other model is published from the same checkout. The pass file is committed with the version bump that
+   follows each release.
 
 ```bash
-# 1. Stage the signed release to the canary ring. Pushes the payload (os-lynx) AND marks ota/lynx/version-beta.
-#    The general fleet (ota/lynx/version) is untouched -- nobody on stable sees it yet.
-#    [SUPERSEDED 2026-10-26, NWP-20261026-15: the stable MARKER is untouched, but the payload is not -- a stable
-#    phone behind the stable marker that checks during the soak downloads and installs THIS beta build; the
-#    payload restored in nowhere_otad.sh step 2 is never compared with $ver. Row in docs/backlog.md section E.]
-editions/endospore/build/e4-ota-publish.sh --device lynx --beta \
-    releases/<BN>/release-lynx-<BN>/lynx-ota_update-<BN>.zip 0.5.0 store.conf
+# 1. The canary. <release-dir> holds what the signing step wrote for that model.
+editions/endospore/build/e4-ota-publish.sh --device husky \
+    <release-dir>/husky-ota_update-2026122403.zip 0.5.67 <store.conf>
 
-# 2. Verify on a canary (see "Canary verification" below). Watch it apply, boot, roam, seal.
+# 2. The smoke test passes on husky. editions/endospore/canary-pass/0.5.67 is written:
+#      canary husky
+#      build 2026122403
+#      smoke pass 2026-12-24
 
-# 3. Promote to the whole fleet -- copies the beta marker into the general marker. Marker-only, instant.
-editions/endospore/build/e4-ota-promote.sh store.conf --from beta --to stable --device lynx
-#    (prompts for confirmation; add --yes for CI. Refuses a no-op/backward promote unless --force.)
+# 3. Each other model.
+editions/endospore/build/e4-ota-publish.sh --device lynx \
+    <release-dir>/lynx-ota_update-2026122403.zip 0.5.67 <store.conf>
 ```
 
-> **Superseded (NWP-20261026-15, 2026-10-26): step 1's "nobody on stable sees it yet" holds for the marker only.**
-> A stable phone behind the stable marker that runs a check during the soak is offered the stable version, restores
-> `os-<dev>` (now the beta build) and installs it. `nowhere_otad.sh` step 2 (`restore s3 "$OSREF"`, then step 3 `set_res "APPLYING ${ver:-?}"`) restores and applies whatever `os-<dev>` holds and never compares it with `$ver`, the version `ota-check` offered; see the row *The OS payload ref `os-<dev>` is one head for every ring and every release* in `docs/backlog.md` §E.
+`e4-ota-publish.sh` and `e4-ota-promote.sh` both run `canary-guard.sh` before they write anything to the store. A model
+that is not the canary is refused while the pass file is missing. `--without-canary` is the only way past a missing
+file, and the guard logs it. A pass file that is not exactly those three lines is refused with or without that flag.
 
-After step 3, every `stable` device sees `0.5.0` on its next `ota-check` and updates through the normal,
-already-proven `update_engine` A/B path. The `beta` marker still points at `0.5.0`, so canary devices stay
-put — promoting advances **only** the target ring.
+Why (decided 2026-10-30, in this form 2026-11-04): release 0.5.49 reached every model with two faults that one sign-in
+on one phone would have shown. A fault that only another model's hardware shows can still get through; that risk is
+accepted.
 
-### Rollback
+## What the publish script refuses
 
-If a promoted release misbehaves, re-point the general ring at the previous build. Because the older
-payload is still content-addressed in the store, devices that haven't rebooted yet simply never see the bad
-version; devices already on it get the older marker (an A/B slot already carries the prior slot, and a
-`--force` re-mark lets a not-yet-updated device stay/return on the good one):
+All of this is checked before the payload is pushed:
 
-```bash
-# Roll the general ring back to a known-good version staged on a "prev" ring (or re-stage it as beta first).
-editions/endospore/build/e4-ota-promote.sh store.conf --device lynx --from prev --to stable --force --yes
-```
+- **No `--device`.** There is no default, because a wrong guess offers one model's image to the phones of another.
+- **A model with no canary pass**, and a model past GrapheneOS's full support (`support-guard.sh`).
+- **A version that is not the one inside the image**, which is read from `<dev>-target_files.zip` beside the update.
+  A higher marker would offer the same update for ever; a lower one would never be offered.
+- **Missing or wrong release notes:** none for this version; notes that are not valid, or not the ones inside the
+  image; or a release before this one whose notes were never published (`--first-notes` is for the release that starts
+  the series; a model's first update starts its own series without it).
+- **A signed manifest that fails the check a phone makes**, or none at all for a release marked as mandatory.
+- **A marker that cannot be read, or that already names a higher version.** `--force` allows the second, never the
+  first.
+- **An agent binary known to be older than its source.**
 
-`--force` is required because it's a **non-forward** marker move (the tooling refuses to silently move a ring
-backward otherwise).
+The writes come in a fixed order: the payload, the notes, the signed release data (is the update mandatory, by when,
+and why), and the marker last. A phone that sees the new marker finds everything else in place.
 
-> **Superseded (NWP-20261026-15, 2026-10-26): the Rollback paragraph's "the older payload is still content-addressed in
-> the store, devices that haven't rebooted yet simply never see the bad version" is false.** The older chunks may still
-> be in the bucket, but `os-<dev>` names only the newest manifest, and re-pointing the marker does not re-point it. A
-> phone behind the rolled-back marker is offered the older version and installs the NEWER build, the one being rolled
-> back. A real rollback today means re-publishing the older release's payload, and `update_engine`'s timestamp
-> monotonicity refuses an older build on a phone already past it (`docs/release-runbook.md`, retention note).
-> `nowhere_otad.sh` step 2 (`restore s3 "$OSREF"`, then step 3 `set_res "APPLYING ${ver:-?}"`) restores and applies whatever `os-<dev>` holds and never compares it with `$ver`, the version `ota-check` offered; see the row *The OS payload ref `os-<dev>` is one head for every ring and every release* in `docs/backlog.md` §E.
+## Rings: a marker that no phone follows
 
-## Canary verification (today, no device build)
+`--ring <name>` (or `--beta`) writes `ota/<dev>/version-<name>` instead of the ordinary marker. No phone reads such a
+marker by itself. The agent reads `ota/<dev>/version`, and no setting puts a phone on a ring.
 
-The publish step above pushes the real payload and marks the `beta` ref, so a canary is verified by pointing
-a dev device's OTA check at that ref. Drive it from the build host over `adb` against the on-device agent:
+The device ring was retired by decision on 2026-10-20. Every release image carries the same store settings, so with a
+ring in them every phone would have followed the beta marker and none the ordinary one. A rollout by ring waits until
+there is a production fleet, and the ring then gets a setting of its own.
 
-```bash
-# On the canary (dev build with adb). Confirm the beta marker resolves and reports an update:
-adb shell "NOWHERE_OTA_VERSION_REF=ota/lynx/version-beta /system/bin/nowhere_agent ota-check s3"
-#   -> ota-check: UPDATE -> 0.5.0     (exit 0 = the canary would take it)
-```
+What the scripts still do with a ring:
 
-For a full apply on the canary, restore+stage the `os-lynx` payload and let `update_engine` apply it exactly
-as `nowhere_otad` does (`restore s3 os-lynx nowhere-os /data/ota_package` → `update_engine_client --update`),
-or — simplest — hand the device the follow-up ring config below so it treats `beta` as its ring and its own
-`nowhere_otad` pulls the canary release unattended. Either way the general fleet is unaffected.
+- **A ring publish needs `--stable-current`.** It pushes the same `os-<dev>` that every phone of the model downloads.
+  A phone that is still behind the ordinary marker would be offered the older version and would install this build.
+  With the flag the operator states that every phone already runs the current release. Without it the script refuses.
+- **`e4-ota-promote.sh <store.conf> --device <dev> --from beta --to stable`** copies one marker to another and uploads
+  nothing. It runs the canary guard for the version it copies, asks before it writes, refuses a move that is not
+  forward unless `--force` is given, and reads the marker back afterwards.
+- **A check by hand** is possible on a development build: the agent's `ota-check s3`, run as root with the phone's
+  store settings exported and `NOWHERE_OTA_VERSION_REF=ota/<dev>/version-beta`, answers for that marker. It installs
+  nothing.
+- **A signed release build** starts by reading the old `version-beta` markers too (`ota-field-guard.sh`), so a new
+  version is above every marker the store still holds.
 
-> **Superseded (NWP-20261026-15, 2026-10-26): "Either way the general fleet is unaffected" is false.** The publish that
-> staged this canary replaced `os-<dev>`, so a stable phone behind the stable marker that checks meanwhile restores and
-> installs the canary build; `nowhere_otad.sh` step 2 (`restore s3 "$OSREF"`, then step 3 `set_res "APPLYING ${ver:-?}"`)
-> never compares the payload with `$ver`. See the row *The OS payload ref `os-<dev>` is one head for every ring and every
-> release* in `docs/backlog.md` §E.
+## When a release is bad
 
-## Device follow-up (batches into the next build) — automatic beta-ring devices
+- **Before the other models are published**, only phones of the canary model are offered it. The test phone's previous
+  factory image is kept, so it is one reflash away from the release before.
+- **After that, the way out is forward:** a fixed build with a higher version, canary first.
+- **Moving the marker back is not a way back.** `os-<dev>` still holds the bad build, so a phone further behind would
+  be offered the older version and install the bad one. Publishing the older release again with `--force` puts back
+  both its payload and its marker. That helps only the phones that have not updated: a phone already on the bad
+  release is offered nothing older, and `update_engine` refuses a build older than the one that is running.
 
-> **Superseded (NWP-20261020-47, 2026-10-20): this follow-up is not built.** Chester retired the device ring (Q002, the entry "twenty-eight recommendations accepted — the beta OTA ring retires ..." in `docs/product-decisions.md`, `NWP-20261020-47`): `OTA_RING` leaves both ring confs, the stale `version-beta` markers are levelled once, and no phone reads a ring marker. Staged rollout is built when there is a production fleet, with the ring in its own conf, not in `beta-setup`. A canary is still possible by hand on lynx with `NOWHERE_OTA_VERSION_REF`.
+## Open work
 
-The tooling above is complete for the **operator** side (stage / promote / roll back). The one remaining
-piece, so a canary device pulls its ring's release **on its own** (no per-check env override), is a small
-device change that ships with the next `m systemimage`:
+The rows are in `docs/backlog.md`:
 
-- **Ring selection in the agent.** `otaVersionRef()` (`core/agent/main.go`) currently derives
-  `ota/<dev>/version`. Have it append `-<ring>` when a ring is configured, resolved (like the DNS/`os-ref`
-  pattern) from, in order: `$NOWHERE_OTA_RING`, then a baked `/system/etc/nowhere/ota-ring`, else `stable`.
-- **Export it from `nowhere_otad.sh`.** Add `NOWHERE_OTA_RING` (and/or read `OTA_RING=` from `nowhere.conf`)
-  to the worker's `export` set, next to `GATEWAY_URL`, so the agent child inherits it. A device is then put
-  on the canary ring by a one-line `nowhere.conf` edit (`OTA_RING=beta`, LF endings) — no reflash — and
-  reverts to `stable` by removing it.
-- **Optional gate affordance.** Surface the ring in gate → Software update ("Beta channel") so a tester can
-  opt a device in/out without adb.
-
-Until that lands, a canary is driven with the env override shown above — which is enough to prove a staged
-release before promoting it.
+- *"The OS payload ref `os-<dev>` is one head for every ring and every release, so a beta publish replaces what stable
+  phones download and a marker rollback serves the newer build"*. Decided 2026-10-20: each release gets a payload of
+  its own under `os/<dev>/`. The layout is designed first.
+- *"THE BETA OTA RING IS A DOWNGRADE TRAP ..."*: old `version-beta` markers are still in the store.

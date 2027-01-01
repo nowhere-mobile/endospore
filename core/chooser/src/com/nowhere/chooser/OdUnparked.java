@@ -1,8 +1,10 @@
 package com.nowhere.chooser;
 
-/** NWP-20261129-13 (h55 #4, docs/product-decisions.md, 2026-11-03): the list of packages one sign-in could not park.
+/** NWP-20261129-13 (h55 #4, docs/product-decisions.md, 2026-11-03): the list of packages one sign-in could not park,
+ *  and since NWP-20261224-45 also those a store Get parked, did not finish, and no keep line names.
  *  Writer: roamd's reap_stale_ondemand, as .appcode/od-unparked beside the manifest. Reader:
- *  ChooserActivity.installRoamedAppCode, which raises no placeholder for a listed package.
+ *  ChooserActivity.installRoamedAppCode, which raises no placeholder for a listed package. In the session itself
+ *  UnarchiveService asks refused() of each reply and leaves such an app out of the Auto sweep (NWP-20270107-36).
  *  The file holds one package name per line. A blank line, or a line that is not a package name, is ignored.
  *  The name test is the one a reaped name can pass: AppCodeManifest's stricter rule would drop `1a.b`, which the reap
  *  lists, and a dropped name is raised. A kept junk name matches no manifest row, so it does no harm.
@@ -18,6 +20,12 @@ final class OdUnparked {
             if (isPackageName(name)) out.add(name);
         }
         return out;
+    }
+
+    /** NWP-20270107-36: true only for the reply MATERIALIZE-APP gives for a listed package. A session's chooser can read
+     *  neither copy of the list, so it learns from this answer. */
+    static boolean refused(String reply) {
+        return reply != null && reply.trim().equals("ERR-UNPARKED");
     }
 
     /** SmsRoleRoam.isPackageName's rule, copied: that class needs Android types and this one must not. */

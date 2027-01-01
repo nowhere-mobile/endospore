@@ -2,10 +2,15 @@ package main
 
 import (
 	"bytes"
+	"encoding/hex"
 	"fmt"
+	"io"
+	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 )
 
 // #58 P1: the vault History field must (a) stay invisible to pre-#58 heads so their signatures still verify
@@ -167,4 +172,175 @@ func TestRollbackHeadRestoresEarlierData(t *testing.T) {
 	if string(got) != "VERSION ONE" {
 		t.Fatalf("restore after rollback must yield v1 data, got %q", got)
 	}
+}
+
+// NWP-20270108-08: the list of earlier versions opens and verifies the vault before it reads the history.
+// test-delete-release.sh re-runs the TestSnapshotList* tests against broken copies of main.go.
+
+// snapListReply is the whole GET-SNAPSHOTS reply for dest's session, and what the handler printed on stderr.
+func snapListReply(t *testing.T, dest, base string) (reply, printed string) {
+	t.Helper()
+	printed = snapRelStderr(t, func() {
+		server, client := net.Pipe()
+		defer client.Close()
+		go func() { handleGetSnapshots(server, dest, base); server.Close() }()
+		client.SetDeadline(time.Now().Add(30 * time.Second))
+		b, err := io.ReadAll(client)
+		if err != nil {
+			t.Errorf("reading the reply: %v", err)
+		}
+		reply = string(b)
+	})
+	return reply, printed
+}
+
+// snapListStore publishes v as the profile's head exactly as it is: it does not sign.
+func snapListStore(base, name, pass string, v *vault) {
+	putRef(base, headKey(base, name, pass), postBlob(base, serializeVault(v)))
+}
+
+// snapListVault is the profile's stored vault, parsed.
+func snapListVault(t *testing.T, base, name, pass string) *vault {
+	t.Helper()
+	_, v, ok := readVaultHead(base, name, pass)
+	if !ok || v == nil {
+		t.Fatal("setup: the profile has no vault head")
+	}
+	return v
+}
+
+// snapListLines is the reply that lists h, built from the documented grammar.
+func snapListLines(h []headSnap) string {
+	var b strings.Builder
+	for _, s := range h {
+		kind := s.Kind
+		if kind == "" {
+			kind = "auto"
+		}
+		fmt.Fprintf(&b, "SNAP %d %d %s\n", s.Version, s.Time, kind)
+	}
+	return b.String() + "END\n"
+}
+
+// snapListWantERR stores the altered v without signing it again and wants ERR alone, with one line that names no profile.
+func snapListWantERR(t *testing.T, label, dest, base, name, pass string, v *vault) {
+	t.Helper()
+	snapListStore(base, name, pass, v)
+	got, printed := snapListReply(t, dest, base)
+	if got != "ERR\n" {
+		t.Errorf("%s: answered %q, want ERR", label, got)
+	}
+	if strings.Count(printed, "\n") != 1 || !strings.Contains(printed, "does not verify") {
+		t.Errorf("%s: printed %q, want one line that gives the reason", label, printed)
+	}
+	if strings.Contains(printed, name) || strings.Contains(printed, pass) {
+		t.Errorf("%s: the line names the profile: %q", label, printed)
+	}
+}
+
+func TestSnapshotListAltered(t *testing.T) {
+	t.Setenv("NOWHERE_SE_SECRET", "")
+	t.Setenv("NOWHERE_FIDO2_HMAC", "")
+	base := newHTTPStore(t)
+	const name, pass = "snaplist-altered", "an altered list is no list"
+	snapDelSeals(t, base, name, pass, 4)
+	dest := sessionFor(t, name, pass)
+	v := snapListVault(t, base, name, pass)
+	if v.Sig == "" || len(v.History) < 3 {
+		t.Fatalf("setup: signed %v with %d versions, want a signed vault with 3", v.Sig != "", len(v.History))
+	}
+	if got, _ := snapListReply(t, dest, base); got != snapListLines(v.History) {
+		t.Errorf("unaltered head answered %q, want %q", got, snapListLines(v.History))
+	}
+	whole := v.History
+	v.History = append([]headSnap{}, whole...)
+	v.History[1].Time++
+	snapListWantERR(t, "a changed entry", dest, base, name, pass, v)
+	v.History = whole[1:]
+	snapListWantERR(t, "a removed entry", dest, base, name, pass, v)
+	v.History = nil
+	snapListWantERR(t, "an emptied history", dest, base, name, pass, v)
+}
+
+// The vault of a tied profile opens only with the session's own secret, and that of a profile whose one login slot is
+// a security key only with the key's cached response. Without them the list would come back unverified.
+func TestSnapshotListTied(t *testing.T) {
+	t.Setenv("NOWHERE_SE_SECRET", "")
+	t.Setenv("NOWHERE_FIDO2_HMAC", "")
+	base := newHTTPStore(t)
+	secret := bytes.Repeat([]byte{0x5a}, 32)
+
+	const name, pass = "snaplist-tied", "tied to one phone"
+	snapDelSeals(t, base, name, pass, 3)
+	if err := enrollSE(base, name, pass, secret); err != nil {
+		t.Fatal(err)
+	}
+	dest := t.TempDir()
+	if err := markRoamSession(dest, name, pass, "12", hex.EncodeToString(secret)); err != nil {
+		t.Fatal(err)
+	}
+	v := snapListVault(t, base, name, pass)
+	if openVaultDKSE(v, name, pass, nil) != nil {
+		t.Fatal("setup: the tied vault opens without its secret")
+	}
+	if got, _ := snapListReply(t, dest, base); got != snapListLines(v.History) {
+		t.Errorf("tied, unaltered: answered %q, want %q", got, snapListLines(v.History))
+	}
+	v.History = v.History[1:]
+	snapListWantERR(t, "tied, altered", dest, base, name, pass, v)
+
+	const kname, kpass = "snaplist-key", "only a security key"
+	snapDelSeals(t, base, kname, kpass, 3)
+	kv, dk := snapDelHead(t, base, kname, kpass)
+	hmacOut := bytes.Repeat([]byte{0x3c}, fido2HMACLen)
+	kv.Slots = []keyslot{{Kind: "fido2", Wrapped: wrap(kekFido2(deriveKey(kname, kpass), hmacOut), dk)}}
+	signVault(kv, dk)
+	snapListStore(base, kname, kpass, kv)
+	kdest := sessionFor(t, kname, kpass)
+	if err := os.WriteFile(filepath.Join(kdest, ".fido2hmac"), []byte(hex.EncodeToString(hmacOut)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := snapListReply(t, kdest, base); got != snapListLines(kv.History) {
+		t.Errorf("security key, unaltered: answered %q, want %q", got, snapListLines(kv.History))
+	}
+	kv.History = kv.History[1:]
+	snapListWantERR(t, "security key, altered", kdest, base, kname, kpass, kv)
+}
+
+// What the list answered before it verified anything, for every head that has no bad signature to find.
+func TestSnapshotListAsToday(t *testing.T) {
+	t.Setenv("NOWHERE_SE_SECRET", "")
+	t.Setenv("NOWHERE_FIDO2_HMAC", "")
+	base := newHTTPStore(t)
+	const pass = "the same answer as before"
+	want := func(label, name, reply string) {
+		t.Helper()
+		if got, printed := snapListReply(t, sessionFor(t, name, pass), base); got != reply || printed != "" {
+			t.Errorf("%s: answered %q and printed %q, want %q and nothing", label, got, printed, reply)
+		}
+	}
+	want("no head", "snaplist-nohead", "EMPTY\n")
+
+	const legacy = "snaplist-legacy"
+	putRef(base, headKey(base, legacy, pass), postBlob(base, []byte("not a vault")))
+	want("a head that is no vault", legacy, "EMPTY\n")
+
+	const once = "snaplist-once"
+	createVault(base, once, pass) // the first save: createVault publishes version 1
+	want("saved once", once, "EMPTY\n")
+
+	const old = "snaplist-unsigned"
+	snapDelSeals(t, base, old, pass, 3)
+	v := snapListVault(t, base, old, pass)
+	v.Sig = ""
+	snapListStore(base, old, pass, v)
+	want("an unsigned old vault", old, snapListLines(v.History))
+
+	const shut = "snaplist-shut"
+	snapDelSeals(t, base, shut, pass, 3)
+	v, dk := snapDelHead(t, base, shut, pass)
+	v.Slots = []keyslot{{Kind: "se", Wrapped: wrap(kekSE(shut, pass, bytes.Repeat([]byte{9}, 32)), dk)}}
+	signVault(v, dk)
+	snapListStore(base, shut, pass, v)
+	want("a clear vault no slot opens", shut, snapListLines(v.History))
 }

@@ -3,10 +3,11 @@ package main
 // NWP-20261103-01 (Q147): the intermediate key of a chained passphrase change is kept in !bill-mid and the
 // retry asks it too. The fake gateway below models what the real ledger does that matters here: grants live at
 // a key, /rebind moves one, a move stamps it, and a stamped grant inside the cooldown (or a key holding nothing)
-// answers 200 {"moved":0}.
+// answers 200 {"moved":0}. A body the real gateway refuses is refused here too (decodeRebind).
 
 import (
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -22,6 +23,7 @@ type chainGateway struct {
 	stamped  map[string]bool // key -> the grant here moved inside the cooldown
 	dropNext bool            // move, then close the connection without a reply
 	olds     []string
+	raws     [][]byte // every /rebind body, a refused one too
 }
 
 func newChainGateway(t *testing.T) *chainGateway {
@@ -29,16 +31,22 @@ func newChainGateway(t *testing.T) *chainGateway {
 	g := &chainGateway{grants: map[string]int{}, stamped: map[string]bool{}}
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /rebind", func(w http.ResponseWriter, r *http.Request) {
-		var req struct{ Old, New string }
-		json.NewDecoder(r.Body).Decode(&req)
+		raw, _ := io.ReadAll(r.Body)
 		g.mu.Lock()
-		g.olds = append(g.olds, req.Old)
+		g.raws = append(g.raws, raw)
+		g.mu.Unlock()
+		oldKey, newKey, ok := decodeRebind(w, raw)
+		if !ok {
+			return
+		}
+		g.mu.Lock()
+		g.olds = append(g.olds, oldKey)
 		moved := 0
-		if n := g.grants[req.Old]; n > 0 && !g.stamped[req.Old] {
+		if n := g.grants[oldKey]; n > 0 && !g.stamped[oldKey] {
 			moved = n
-			delete(g.grants, req.Old)
-			g.grants[req.New] += n
-			g.stamped[req.New] = true
+			delete(g.grants, oldKey)
+			g.grants[newKey] += n
+			g.stamped[newKey] = true
 		}
 		drop := g.dropNext && moved > 0
 		if drop {
@@ -74,6 +82,12 @@ func (g *chainGateway) asked() []string {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	return append([]string(nil), g.olds...)
+}
+
+func (g *chainGateway) rawBodies() [][]byte {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return append([][]byte(nil), g.raws...)
 }
 
 // chainIndexOfHead reads the published head's scope index, so no assertion inspects an unsealed value.

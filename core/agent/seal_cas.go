@@ -177,6 +177,15 @@ func noteOpRefused(op, storeKey, want, got string, early bool) {
 		"same batch may have landed.\n", op, ref, was, now, op)
 }
 
+// noteRecoveryRefUnread records capHoldHead's refusal of a publisher that never read the vault's recovery address
+// (NWP-20270108-02). It sets the verdict noteOpRefused sets, but nothing moved, so it says what is true instead.
+func noteRecoveryRefUnread(op string) {
+	sealExpectMu.Lock()
+	sealStaleHit = true
+	sealExpectMu.Unlock()
+	fmt.Fprintf(os.Stderr, "[agent] %s: refused -- the recovery address was not read, and nothing was written.\n", op)
+}
+
 // refValue renders a ref's value for a refusal line: short, and "(absent)" for none.
 func refValue(v string) string {
 	if v == "" {

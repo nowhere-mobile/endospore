@@ -261,25 +261,32 @@ func TestRecRecordWireSigninPlan(t *testing.T) {
 		t.Fatalf("a wrong-kind contact.del: %q", out)
 	}
 
-	// Under measure the earlier plans and keys go, nothing is planned, and the base is not trimmed.
-	rrwSignin(t, p, rrwWorld(t), "0", rrwContactLive, rrwEventLive)
-	t.Setenv("NOWHERE_CONVERGE", "measure")
-	out = rrwSignin(t, p, rrwWorld(t), "0", rrwContactLive, rrwEventLive)
-	for _, f := range []string{cp, cp + ".ins", ep, ep + ".ins", recBaseFile(p, rwPass, "contactkey"),
-		recBaseFile(p, rwPass, "eventkey")} {
-		if rwExists(f) {
-			t.Fatalf("measure left a plan or key file: %q", out)
+	// Under measure, and on with the records held back, the earlier plans and keys go, nothing is planned, and the base
+	// is not trimmed.
+	for _, c := range []struct{ what, mode, rec string }{{"measure", "measure", ""}, {"held back", "1", "0"}} {
+		t.Setenv("NOWHERE_CONVERGE", "1")
+		t.Setenv("NOWHERE_CONVERGE_REC", "")
+		rrwSignin(t, p, rrwWorld(t), "0", rrwContactLive, rrwEventLive)
+		t.Setenv("NOWHERE_CONVERGE", c.mode)
+		t.Setenv("NOWHERE_CONVERGE_REC", c.rec)
+		out = rrwSignin(t, p, rrwWorld(t), "0", rrwContactLive, rrwEventLive)
+		for _, f := range []string{cp, cp + ".ins", ep, ep + ".ins", recBaseFile(p, rwPass, "contactkey"),
+			recBaseFile(p, rwPass, "eventkey")} {
+			if rwExists(f) {
+				t.Fatalf("%s left a plan or key file: %q", c.what, out)
+			}
 		}
-	}
-	if strings.Contains(out, "rec plan") {
-		t.Fatalf("measure printed a plan line: %q", out)
-	}
-	if tb := recContactLoad(t, recBaseFile(p, rwPass, "contact")); len(tb.IDs) != 4 {
-		t.Fatalf("measure trimmed the contact base: %d ids", len(tb.IDs))
+		if strings.Contains(out, "rec plan") {
+			t.Fatalf("%s printed a plan line: %q", c.what, out)
+		}
+		if tb := recContactLoad(t, recBaseFile(p, rwPass, "contact")); len(tb.IDs) != 4 {
+			t.Fatalf("%s trimmed the contact base: %d ids", c.what, len(tb.IDs))
+		}
 	}
 
 	// Off, a direct call still removes the earlier plan and key.
 	t.Setenv("NOWHERE_CONVERGE", "1")
+	t.Setenv("NOWHERE_CONVERGE_REC", "")
 	rrwSignin(t, p, rrwWorld(t), "0", rrwContactLive, rrwEventLive)
 	t.Setenv("NOWHERE_CONVERGE", "")
 	var b bytes.Buffer

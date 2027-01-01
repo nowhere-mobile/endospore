@@ -131,4 +131,21 @@ final class ReplyCopy {
         b.append(" — back up before powering off.");
         return new AppsLine(b.toString(), true);   // the warning case -- the only place warn is true
     }
+
+    /** NWP-20270107-31: the apps line with the kept apps that are not on this phone. No save can store their code, so they
+     *  are not "Not saved yet"; the way back is in Your apps. labels are their names; with none, line is unchanged.
+     *  allSaved is the caller's STATE (every other kept app is stored, and the last save left no app behind), never read
+     *  back from the sentence: then the new sentence takes the line's place, else it follows on a line of its own. warn
+     *  stays the line's own. */
+    static AppsLine withNotRestored(AppsLine line, boolean allSaved, java.util.List<String> labels) {
+        if (labels.isEmpty()) return line;
+        StringBuilder b = new StringBuilder("Not restored: ");
+        for (int i = 0; i < labels.size(); i++) {
+            if (i == 3) { b.append(" +").append(labels.size() - 3).append(" more"); break; }
+            if (i > 0) b.append(", ");
+            b.append(labels.get(i));
+        }
+        b.append(" — see Your apps.");
+        return new AppsLine(allSaved ? b.toString() : line.text + "\n" + b, line.warn);
+    }
 }

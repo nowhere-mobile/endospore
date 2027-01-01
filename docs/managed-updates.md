@@ -2,26 +2,31 @@
 
 **Goal.** Make the Nowhere app store the authority for which *version* of an app a user runs, so a broken
 upstream update can never silently reach devices. This is the direct answer to the class of incident where
-F-Droid pushed Fennec 152 and it crashed on our secondary/roamed users (see `bundled-app-version-pinning`): we
-pin a version we've *tested on our OS*, and the store is what installs and updates it.
+F-Droid pushed Fennec 152 and it crashed on our secondary/roamed users (see
+[bundled-app-updates](bundled-app-updates.md)): we pin a version we've *tested on our OS*, and the store is what
+installs and updates it.
 
 The catalog already pins versions: every `catalogEntry` carries a `versionCode` + `url` + `sha256`, `FETCH-APP`
 installs exactly that, and Phase 4c signed publishing (`REFRESH-CATALOG`) can push a new pinned catalog to devices
-**without an OTA**. So the *publish* side of version authority exists. Managed updates add the *consume* side.
+**without an OTA** (built, but no ring names a catalog source, so today the pins change only with an OS update). So
+the *publish* side of version authority exists. Managed updates add the *consume* side.
 
 ## Slice 1 — update surfacing + apply (DONE)
 
-Chooser-only; the daemon `FETCH-APP` already fetches the catalog's pinned version.
+Built in nApps (`core/napps`); the chooser's `StoreService` asks the daemon's `FETCH-APP` for the pinned version and
+installs it.
 
-- `paintStoreAction` compares the **installed** `versionCode` (`installedVc`) against the catalog's pinned
-  `versionCode`. When the catalog is **newer**, the row's chip becomes **"Update"** (accent) instead of
-  **"Added"**.
-- Tapping **Update** runs the same `fetchApp` → `installStagedApk` path as a fresh install: it fetches the
-  catalog-pinned APK, verifies its **signer** against the entry's `signingCert` (an update from a different key is
-  refused), and `PackageInstaller` upgrades it in place — keeping the app's data and its keep-mode. The toast says
-  "updated." At the next seal the newer version rides into `#apps` and roams.
-- Only fires for **vetted, version-pinned** sources (`fdroid` / `nowhere`). `play` apps carry no pinned version
-  (they're Aurora-managed), so they never show "Update" from our catalog.
+- `StoreActivity.stateFor` and `NappsAction.state` compare the version in this session with the catalog's: **"Get"**
+  when the app is not in the session, **"Download"** when an On-demand app's code is not on this phone, **"Update"**
+  when the catalog's version is newer and signed by the same key, **"Added"** otherwise.
+- Tapping **Update** runs the same path as a fresh install, `StoreService.getApp` → `FETCH-APP` →
+  `StoreInstaller.installStaged`: it fetches the catalog-pinned APK, verifies its **signer** against the entry's
+  `signingCert` (an update from a different key is refused), and `PackageInstaller` upgrades it in place — keeping
+  the app's data and its keep-mode. The status line says that the app was added. At the next seal the newer version
+  rides into `#apps` and roams.
+- Only fires for entries with a **pinned version** (sources `fdroid`, `nowhere`, or a vendor's own F-Droid
+  repository). `play` apps carry no pinned version (they're Aurora-managed), so they never show "Update" from our
+  catalog.
 
 This gives full version authority for any app whose only update channel is our store.
 
@@ -30,8 +35,8 @@ This gives full version authority for any app whose only update channel is our s
 Slice 1 lets us *offer* the tested version; it does not yet *stop* another channel from installing an untested one.
 Two leaks to close so the pin holds:
 
-1. **The bundled F-Droid client / Aurora auto-updating** a store-managed app to a newer upstream build. Store-
-   managed apps need a "hands-off upstream" marker those clients respect (or are configured to ignore).
+1. **Aurora Store, or an F-Droid client the user installs, auto-updating** a store-managed app to a newer upstream
+   build. Store-managed apps need a "hands-off upstream" marker those clients respect (or are configured to ignore).
 2. **The roam seal capturing whatever is currently installed** — so an in-session upstream update would propagate
    to the user's other phones via `#apps`. The seal (or the keep-set) must prefer the catalog-pinned version for a
    store-managed app rather than blindly sealing the on-device one.

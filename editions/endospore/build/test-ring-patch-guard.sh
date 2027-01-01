@@ -26,7 +26,7 @@ set -uo pipefail
 MUTATE=no; SUTS=()
 for a in "$@"; do case "$a" in --mutate) MUTATE=yes ;; *) SUTS+=("$a") ;; esac; done
 HERE="$(cd "$(dirname "$0")" && pwd)"
-DEVS=(lynx frankel stallion tegu husky)
+DEVS=(lynx frankel stallion tegu husky mustang blazer komodo caiman tokay shiba akita panther cheetah)
 RING=launcher3-media-progress-ring.sh
 TREB="$HERE/../../diaspore/build/patches/trebuchet-media-progress-ring.sh"
 if [ ${#SUTS[@]} = 0 ]; then for d in "${DEVS[@]}"; do SUTS+=("$HERE/../devices/$d/patches/$RING"); done; SUTS+=("$TREB"); fi
@@ -156,6 +156,18 @@ PY
   s=$(snap "$t"); rc=$(run "$sut" "$t" f)
   if [ "$rc" = 1 ] && same "$t" "$s"; then ok "$label (f) missing DSBTV file: exit 1, nothing written"
   else no "$label (f) missing DSBTV file (exit $rc, want 1 and an untouched tree)"; fi
+  [ "$label" = trebuchet ] && return
+  # (h) NWP-20261224-34: the line the SECOND half of Launcher's hunk stands behind is gone
+  t=$(newtree "$ex"); sed -i 's/^        super\.onPause();$/        renamedByUpstream();/' "$t/$SRCREL/Launcher.java"
+  has "$t/$SRCREL/Launcher.java" renamedByUpstream || { no "$label (h) could not drift onPause"; return; }
+  s=$(snap "$t"); rc=$(run "$sut" "$t" h)
+  if [ "$rc" = 2 ] && has "$W/h.err" Launcher.java && same "$t" "$s"; then ok "$label (h) drifted onPause: exit 2, nothing written"
+  else no "$label (h) drifted onPause (exit $rc, want 2 and an untouched tree)"; fi
+  # (i) the end check: the unregister call outside onPause() is not "verified"
+  t=$(newtree "$ex"); sed -i 's/^    protected void onPause() {$/&\n    }/' "$t/$SRCREL/Launcher.java"
+  rc=$(run "$sut" "$t" i)
+  if [ "$rc" = 1 ] && has "$W/i.err" "VERIFY FAILED"; then ok "$label (i) unregister outside onPause: exit 1"
+  else no "$label (i) unregister outside onPause (exit $rc, want 1)"; fi
 }
 
 # (g) the copies are identical below line 2
@@ -212,6 +224,9 @@ if [ "$MUTATE" = yes ]; then
   mutant R4 's/already applied"; exit 0/already patched"; exit 0/' last '\(g\)'
   # R5 the anchor check skipped, leaving the DSBTV hunk to --fuzz=3, which places it by line number alone
   mutant R5 's/^  anchor "\$1" "\$2"$/  :/' all '\(c\)'
+  # R6 only the first @@ of a hunk is anchored; R7 the end check does not ask where the unregister call is
+  mutant R6 's/^  done <<<"\$lines"$/  done <<<"${lines%%$'"'\\\\n'"'*}"/' all '\(h\)'
+  mutant R7 '/^  && awk .*onPause/d' all '\(i\)'
   # tmutant <name> <sed expr> <case regex>: the same mutation applied to the Trebuchet twin (NWP-20261027-21)
   tmutant(){
     local name="$1" expr="$2" want="$3" p mp pass0 fail0 log

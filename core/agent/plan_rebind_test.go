@@ -14,13 +14,14 @@ package main
 
 import (
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"sync"
 	"testing"
 )
 
-// rebindGateway records every /rebind it is asked for.
+// rebindGateway records, by head key, every /rebind the real gateway would accept (decodeRebind).
 type rebindGateway struct {
 	srv  *httptest.Server
 	mu   sync.Mutex
@@ -35,11 +36,14 @@ func newRebindGateway(t *testing.T) *rebindGateway {
 	g := &rebindGateway{moved: 1}
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /rebind", func(w http.ResponseWriter, r *http.Request) {
-		var req struct{ Old, New string }
-		json.NewDecoder(r.Body).Decode(&req)
+		raw, _ := io.ReadAll(r.Body)
+		oldKey, newKey, ok := decodeRebind(w, raw)
+		if !ok {
+			return
+		}
 		g.mu.Lock()
-		g.olds = append(g.olds, req.Old)
-		g.news = append(g.news, req.New)
+		g.olds = append(g.olds, oldKey)
+		g.news = append(g.news, newKey)
 		g.mu.Unlock()
 		json.NewEncoder(w).Encode(map[string]int{"moved": g.moved})
 	})

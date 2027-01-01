@@ -10,6 +10,9 @@
 # converges on; it now removes them after the cutoff record (NWP-20261011-04). The odbatch3 glob keeps its dot, so
 # the reap of uid 10 never takes uid 100's list. This suite plants the records of three uids, drives the REAL
 # extracted cleanstorage op under every shell found, and asserts what is gone and what survived.
+# NWP-20270108-25 (R1, R2, R6-R8): the reap also removes the 17 session markers and answers with the uid in the file
+# name that stayed until power-off: .armcred, the .*applied markers, .vpndeferred, .vpnretry, .sync* and .grantvpn (+
+# its .tmp). A "late" reap of an id that is in use again removes none of them, because they can be the new user's.
 # NWP-20261216-03 (R4, R5): the reap also removes the departed uid's on-demand app stage, /data/nowhere/matapp/<uid>.
 #
 #   bash test-reap-session-records.sh                        # the cases
@@ -75,28 +78,35 @@ sleep() { return 0; }
 getprop() { [ "$1" = sys.system_server.start_count ] && echo 5; return 0; }
 EOF
 
-# The eight per-uid names, for uid <u>.
-names() { printf '%s\n' ".declined.$1" ".granted.$1" ".a11ydone.$1" ".autofilldone.$1" "od-unparked.$1" "od-unparked.$1.tmp" ".odcopied.$1" ".odbatch3.$1.b1234abcd"; }
+# The 25 per-uid names, for uid <u>: eight package records, then the 17 markers and answers of NWP-20270108-25.
+names() {
+  printf '%s\n' ".declined.$1" ".granted.$1" ".a11ydone.$1" ".autofilldone.$1" "od-unparked.$1" "od-unparked.$1.tmp" ".odcopied.$1" ".odbatch3.$1.b1234abcd"
+  printf '%s\n' ".armcred.$1" ".a11yapplied.$1" ".aodapplied.$1" ".navapplied.$1" ".autofillapplied.$1" ".shortcutsapplied.$1" ".compapplied.$1"
+  printf '%s\n' ".vpnapplied.$1" ".vpndeferred.$1" ".vpnretry.$1"
+  printf '%s\n' ".syncapplied.$1" ".syncfp.$1" ".syncbo.$1" ".syncretry.$1" ".syncdue.$1" ".grantvpn.$1" ".grantvpn.$1.tmp"
+}
 
-# mkroot: uid 10 removed; user 0's record present; the eight names planted for uid 10, 100 and 11; uid 10's
-# cutoff record.
+# plant <root> <uid>: the 25 names of <uid>.
+plant() { local n; for n in $(names "$2"); do echo com.example.app > "$1/state/$n"; done; }
+
+# mkroot: uid 10 removed; user 0's record present; the 25 names planted for uid 10, 100 and 11; uid 10's cutoff
+# record.
 mkroot() {
-  local u n
+  local u
   R=$(mktemp -d -p "$W")
   mkdir -p "$R/state" "$R/data/nowhere" "$R/data/system/users/0" "$R/data/system/users/10"
   : > "$R/data/system/users/0.xml"
-  for u in 10 100 11; do
-    for n in $(names "$u"); do echo com.example.app > "$R/state/$n"; done
-  done
+  for u in 10 100 11; do plant "$R" "$u"; done
   echo com.example.app > "$R/state/.cutoff.10"
 }
 
-# run <root> <shell> <body>: the op, as a script file, under <shell>. Its stderr goes to <root>/stderr.
+# run <root> <shell> <body> [<name>] [<uid>]: the op, as a script file, under <shell>, for uid 10 with an empty name
+# unless given. Its stderr goes to <root>/stderr.
 run() {
-  local r="$1" sh="$2" body="$3"
+  local r="$1" sh="$2" body="$3" name="${4:-}" uid="${5:-10}"
   {
     printf 'ROOT=%s\n' "'$r'"
-    printf '%s\n' 'uid=10; op=cleanstorage; name=""; pass=""; LANE=rw'
+    printf "uid='%s'; op=cleanstorage; name='%s'; pass=''; LANE=rw\n" "$uid" "$name"
     printf '%s\n' 'LOG="$ROOT/roam.log"; RES="$ROOT/res"; STATE="$ROOT/state"; KS_DROP="$ROOT/keystore-drop"'
     printf '%s\n' 'KS_CREDS="$STATE/ks-creds"; KS_EXPORT="$ROOT/ks-export"; KS_MAP="$ROOT/ks-map"; KS_KEEP="$ROOT/ks-keep"; KS_CENSUS="$ROOT/ks-census"'
     printf '%s\n' 'DE_PARK_ROOT="$STATE/coldde"'
@@ -116,7 +126,7 @@ rd() { cat "$1" 2>/dev/null || true; }
 left() { local n o=""; for n in $(names "$2"); do if [ -e "$1/state/$n" ]; then o="$o $n"; fi; done; printf '%s' "$o"; }
 missing() { local n o=""; for n in $(names "$2"); do if [ ! -e "$1/state/$n" ]; then o="$o $n"; fi; done; printf '%s' "$o"; }
 
-case_R1() {  # the reap of uid 10 takes all eight of its names
+case_R1() {  # the reap of uid 10 takes all 25 of its names
   local l
   mkroot; run "$R" "$1" "$2"
   chk "stderr is empty: $(rd "$R/stderr" | head -3)" eqv "$(rd "$R/stderr")" ""
@@ -124,7 +134,7 @@ case_R1() {  # the reap of uid 10 takes all eight of its names
   l=$(left "$R" 10)
   chk "uid 10's records gone; left:$l" eqv "$l" ""
 }
-case_R2() {  # the records of uid 100 and uid 11 survive (the dot-anchored glob)
+case_R2() {  # the records of uid 100 and uid 11 survive (whole names, and the dot-anchored glob)
   local u m
   mkroot; run "$R" "$1" "$2"
   for u in 100 11; do
@@ -151,7 +161,36 @@ case_R5() {  # a link at matapp is not followed: its target's <uid> stays
   mkroot; mkstage "$R/elsewhere/10"; ln -s "$R/elsewhere" "$R/data/nowhere/matapp"; run "$R" "$1" "$2"
   chk "the link's target kept" eqv "$(cat "$R/elsewhere/10/com.example.app/base.apk" 2>&1)" apk
 }
-CASES="R1 R2 R3 R4 R5"
+# NWP-20270108-25: the late arm (NWP-20270107-27) leaves before any removal when the id is in use again.
+case_R6() {  # late, and a user record holds id 10: every file can be the new user's, so none goes
+  local u m
+  mkroot; : > "$R/data/system/users/10.xml"; run "$R" "$1" "$2" late
+  chk "stderr is empty: $(rd "$R/stderr" | head -3)" eqv "$(rd "$R/stderr")" ""
+  chk "RES is OK: $(rd "$R/res")" eqv "$(rd "$R/res")" OK
+  for u in 10 100 11; do
+    m=$(missing "$R" "$u")
+    chk "uid $u's records kept; missing:$m" eqv "$m" ""
+  done
+  chk "uid 10's cutoff record kept" eqv "$([ -e "$R/state/.cutoff.10" ] && echo present)" present
+}
+case_R7() {  # late, and no record holds id 10: the reap takes all 25 of its names
+  local l
+  mkroot; run "$R" "$1" "$2" late
+  chk "stderr is empty: $(rd "$R/stderr" | head -3)" eqv "$(rd "$R/stderr")" ""
+  l=$(left "$R" 10)
+  chk "uid 10's records gone; left:$l" eqv "$l" ""
+}
+case_R8() {  # uid 9 is refused: nothing goes, its own planted names included
+  local u m
+  mkroot; plant "$R" 9; run "$R" "$1" "$2" "" 9
+  chk "RES is ERR-UID: $(rd "$R/res")" eqv "$(rd "$R/res")" ERR-UID
+  for u in 9 10 100 11; do
+    m=$(missing "$R" "$u")
+    chk "uid $u's records kept; missing:$m" eqv "$m" ""
+  done
+  chk "uid 10's cutoff record kept" eqv "$([ -e "$R/state/.cutoff.10" ] && echo present)" present
+}
+CASES="R1 R2 R3 R4 R5 R6 R7 R8"
 
 # run_cases <body> <cases> <quiet>: every case under every shell. RUN_FAILED lists `<case>[<shell>]` per failure.
 run_cases() {
@@ -214,7 +253,8 @@ if [ "$MUTATE" = yes ] && [ "$rc" = 0 ]; then
   mutant M2-odbatch3-glob-widened R2 '"$STATE/.odbatch3.$uid".*' '"$STATE/.odbatch3.$uid"*'
   mutant M3-declined-dropped R1 ' "$STATE/.declined.$uid"' ''
   mutant M4-od-unparked-dropped R1 ' "$STATE/od-unparked.$uid" ' ' '
-  # smutant <id> <convicting case> <sed-expr>: the same, for the NWP-20261216-03 matapp line
+  # smutant <id> <convicting case> <sed-expr>: the same, for the NWP-20261216-03 matapp line and the
+  # NWP-20270108-25 line
   smutant() {
     local id="$1" by="$2" m mb sh_ convicted=1
     m=$(mktemp -p "$W"); mb=$(mktemp -p "$W")
@@ -232,6 +272,14 @@ if [ "$MUTATE" = yes ] && [ "$rc" = 0 ]; then
   smutant M5-matapp-not-reaped R4 "/$ML/d"
   smutant M6-matapp-reaped-whole R4 "s/$ML/  rm -rf \/data\/nowhere\/matapp 2>\/dev\/null/"
   smutant M7-matapp-link-followed R5 "s/$ML/  rm -rf \"\/data\/nowhere\/matapp\/\$uid\" 2>\/dev\/null/"
+  # NWP-20270108-25: the line that ends in this tag. M12 inserts a copy of it above the late arm.
+  UL='# NWP-20270108-25$'
+  smutant M8-uid-marks-line-removed R1 "/$UL/d"
+  smutant M9-grantvpn-tmp-dropped R1 "/$UL/s/ \"\\\$STATE\/\.grantvpn\.\\\$uid\.tmp\"//"
+  smutant M10-armcred-dropped R1 "/$UL/s/ \"\\\$STATE\/\.armcred\.\\\$uid\"//"
+  smutant M11-vpnapplied-made-a-glob R2 "/$UL/s/\"\\\$STATE\/\.vpnapplied\.\\\$uid\"/&*/"
+  smutant M12-cleared-before-the-late-arm R6 "/^  if \[ \"\\\$name\" = late \]; then\$/i\\
+$(grep "$UL" "$SUT")"
 fi
 
 if [ "$rc" = 0 ]; then echo "PASS: test-reap-session-records.sh"; else echo "FAILED: test-reap-session-records.sh"; fi

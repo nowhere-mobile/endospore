@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"os"
 	"strings"
 	"time"
 )
@@ -122,6 +123,9 @@ func handleGetExportManifest(conn net.Conn, dest string) {
 		}
 		fmt.Fprintf(conn, "ERR-EXPORT %s\n", oneLine(err.Error()))
 		return
+	}
+	if m.KeptUnread > 0 {
+		fmt.Fprintf(os.Stderr, "[logind] export manifest: %d kept version(s) could not be read whole; the live version is listed whole (NWP-20270108-22)\n", m.KeptUnread)
 	}
 	body, err := m.encode()
 	if err != nil {

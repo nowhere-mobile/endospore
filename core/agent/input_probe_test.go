@@ -104,6 +104,44 @@ func TestInputProbeSourceFormat(t *testing.T) {
 	}
 }
 
+// TestInputProbeAndroid17Format: the same dumps in the form ConnectionManager::dump writes on Android 17
+// (`isFocusMonitor=`, no line for an empty queue) give the same answers, and a dump cut off behind the gate's connection
+// stays unread. The old form without its queue lines stays unread too: there a missing line is a missing line.
+func TestInputProbeAndroid17Format(t *testing.T) {
+	empty := regexp.MustCompile(`(?m)^      (OutboundQueue|WaitQueue): <empty>\n`)
+	for file, want := range map[string]string{
+		"held-waitq.txt":   "inputprobe focus=1 conn=1 waitq=3 outq=1 oldest=12480 anr=0",
+		"unresponsive.txt": "inputprobe focus=1 conn=2 waitq=1 outq=2 oldest=8211 anr=1",
+		"healthy.txt":      "inputprobe focus=1 conn=1 waitq=0 outq=0 oldest=-1 anr=0",
+		"no-gate.txt":      "inputprobe focus=0 conn=0 waitq=0 outq=0 oldest=-1 anr=0",
+		"two-gates.txt":    inputProbeUnread,
+	} {
+		in := inputProbeFixture(t, file)
+		if !strings.Contains(in, ", monitor=") || !empty.MatchString(in) {
+			t.Fatalf("control: %s holds nothing to rewrite", file)
+		}
+		in = empty.ReplaceAllString(strings.ReplaceAll(in, ", monitor=", ", isFocusMonitor="), "")
+		if got := inputProbeLine(strings.NewReader(in)); got != want {
+			t.Errorf("Android 17 form of %s: inputprobe = %q, want %q", file, got, want)
+		}
+		if file != "healthy.txt" {
+			continue
+		}
+		gate := strings.Index(in, ": channelName='9d3f0e1 ")
+		if gate < 0 {
+			t.Fatal("control: healthy.txt holds no gate connection")
+		}
+		cut := in[:gate+strings.Index(in[gate:], "\n")+1]
+		if got := inputProbeLine(strings.NewReader(cut)); got != inputProbeUnread {
+			t.Errorf("a dump cut off behind the gate's connection: inputprobe = %q, want %q", got, inputProbeUnread)
+		}
+		old := empty.ReplaceAllString(inputProbeFixture(t, file), "")
+		if got := inputProbeLine(strings.NewReader(old)); got != inputProbeUnread {
+			t.Errorf("the Android 14 form without queue lines: inputprobe = %q, want %q", got, inputProbeUnread)
+		}
+	}
+}
+
 // TestInputProbeUnreadIsExact: a dump the parser cannot read is exactly `inputprobe unread`, never a guess at the
 // gate's state, and it reaches gate.log as inputprobe-unread alone.
 func TestInputProbeUnreadIsExact(t *testing.T) {

@@ -12,7 +12,7 @@
 # Every other exit keeps its three tries: 5 (unreachable), 124, 1 and 4 (a stale-publish refusal) can clear.
 #
 # appcode_seal is lifted WHOLE, by name, from nowhere_roamd.sh (with qn, pw, pkgname_ok, appcode_stage_play_dormant,
-# live_code_dir, stage_apk_copy, stage_live_apks and stage_keep_mtimes), every /data/ path pointed into a scratch root, as
+# live_code_dir, live_code_ver, stage_apk_copy, stage_live_apks and stage_keep_mtimes), every /data/ path pointed into a scratch root, as
 # test-appcode-list-guard.sh does. One kept installed app is staged from a planted /data/app dir, so the push is
 # reached. `$AGENT` is a stub that appends one line to $T/calls per push and exits the code its case names (a
 # space-separated sequence, one code per call; the last code repeats).
@@ -43,7 +43,7 @@ no(){ FAIL=$((FAIL+1)); printf '  FAIL  %s\n' "$1"; }
 PRINT_SHIM='command -v print >/dev/null 2>&1 || print() { _pn=1; while [ $# -gt 0 ]; do case "$1" in -rn|-nr) _pn=0; shift ;; -r) shift ;; --) shift; break ;; *) break ;; esac; done; if [ "$_pn" = 1 ]; then printf "%s\n" "$*"; else printf "%s" "$*"; fi; }'
 
 FUNCS=""
-for fn in qn pw pkgname_ok appcode_stage_play_dormant live_code_dir stage_apk_copy stage_live_apks stage_keep_mtimes appcode_inputs_fp appcode_seal; do
+for fn in qn pw pkgname_ok appcode_stage_play_dormant live_code_dir live_code_ver stage_apk_copy stage_live_apks stage_keep_mtimes appcode_inputs_fp appcode_seal; do
   body=$(awk -v h="$fn() {" '$0 == h {f=1} f{print} f&&/^\}$/{exit}' "$ROAMD")
   case "$body" in "$fn() {"*'}') FUNCS="$FUNCS$body
 " ;; *) echo "EXTRACTION FAILED: $fn -- not found by name" >&2; exit 2 ;; esac

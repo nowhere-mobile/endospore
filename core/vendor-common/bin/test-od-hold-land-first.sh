@@ -30,6 +30,15 @@
 #   K  no package name in an `od hold-land` line
 #   L  the obb hold and the served-copy path wait too
 #   M  the lander's file goes away while PKG has files pending: lander-gone with the last count
+# The wait for the lander's FIRST answer (NWP-20270108-17): it reads the request only between two files.
+#   N1 media.progress says RESTORING and the first line comes at 3 s: the wait follows the counts; media.holdwait only
+#      after that line   N2  the same with the first line at 40 s
+#   O  RESTORING and never an answer: handed back at 60 s, one count-free line without a package name, and the progress
+#      line rewritten at least every 2 s to that end
+#   P  any other media.progress line, or an empty file, is not RESTORING: no wait beyond 2 s, as case G
+#   Q  od-cancel in that longer wait: ended within 1 s, nothing handed back
+#   R  the RESTORING line goes away: ended within 1 s, the hand-back runs, no line logged
+#   S  a media.holdopen line for PKG in that longer wait: as case F
 #
 #   bash test-od-hold-land-first.sh              # the cases, under every shell found
 #   bash test-od-hold-land-first.sh --mutate     # ... plus mutants of roamd that must each CONVICT under each shell
@@ -64,7 +73,7 @@ arm_of() { awk -v a="  $2)" '$0 == a {f=1} f{print} f&&/^    ;;$/{exit}' "$1"; }
 reroot() { printf '%s\n' "$1" | sed -E 's#([" |])/data/#\1$ROOT/data/#g'; }
 
 suite() {  # suite <roamd.sh> [quiet] -> 0 all ok, 1 a case failed, 2 the harness could not run
-  local f="$1" quiet="${2:-}" p=0 x=0 ODH PKGOK CP HL HLD HLR ARM ARMR sh HARN="" R L D X XO XC T0 HOOK STOPAT REAL dp wp n gone
+  local f="$1" quiet="${2:-}" p=0 x=0 ODH PKGOK CP HL HLD HLR ARM ARMR sh HARN="" R L D X XO XC T0 HOOK STOPAT REAL dp wp n gone id at line
   say() { [ -n "$quiet" ] || printf '%s\n' "$1"; }
   chk() {
     local l="$1"; shift
@@ -173,12 +182,14 @@ EOF
   ticks() { val "$R/sim/ticks" | sed 's/^-$/0/'; }
   first() { [ -f "$1" ] && head -n1 "$1" || echo 999; }
   hl() { grep -F 'od hold-land:' "$R/roam.log" 2>/dev/null; }
-  # progress_ok: across the recorded polls, the progress line is rewritten at least every 4 polls (2 s) and every
-  # rewrite differs from the line before it.
+  # progress_ok <end tick>: the progress line is rewritten at least every 4 polls (2 s), from the first poll to the last
+  # rewrite and from that to <end tick>, where the wait ended; every rewrite differs from the line before it.
   progress_ok() {
-    awk '{ t = $1; $1 = ""; if (NR == 1 || $0 != last) { if (NR > 1 && t - lt > 4) bad = 1; lt = t; last = $0; n++ } }
-         END { exit (bad || n < 2) }' "$R/sim/prog"
+    awk -v end="$1" '{ t = $1; $1 = ""; if (NR == 1 || $0 != last) { if (NR > 1 && t - lt > 4) bad = 1; lt = t; last = $0; n++ } }
+         END { exit (bad || n < 2 || end - lt > 4) }' "$R/sim/prog"
   }
+  # nowait_before <tick>: no poll recorded before <tick> saw a media.holdwait
+  nowait_before() { awk -v t="$1" '$1 < t && NF > 1 { bad = 1 } END { exit (bad || NR == 0) }' "$R/sim/wait"; }
   hfirst() { val "$R/state/media.holdfirst" | tr '\n' ' '; }
 
   for sh in "${SHELLS[@]}"; do
@@ -204,7 +215,7 @@ EOF
     chk "$L B still waiting at 30 s (the run reached the stop)" eqv "$(val "$R/sim/stopped")" 61
     chk "$L B no hand-back in 30 s" absent "$D/files/a.bin"
     chk "$L B no outcome line" eqv "$(hl | grep -c .)" 0
-    chk "$L B progress at least every 2 s, each line differs" progress_ok
+    chk "$L B progress at least every 2 s, each line differs" progress_ok 61
     T0=1000000
     chk "$L B media.holdwait had the first counts" has "$R/sim/wait" "10 $PKG 3 3000 $T0"
     chk "$L B media.holdwait refreshed to the new counts" has "$R/sim/wait" "60 $PKG 2 2000 $T0"
@@ -331,6 +342,87 @@ EOF
     chk "$L M the lander-gone line with the last count" has "$R/roam.log" "[roamd] od hold-land: lander-gone after 2s, 3 rel(s) pending DATE"
     chk "$L M the hand-back ran" eqv "$(val "$D/files/a.bin")" DATA
     chk "$L J (M) media.holdwait is gone" absent "$R/state/media.holdwait"
+
+    T0=1000000
+    for id in N1 N2; do
+      case "$id" in N1) at=6; line='RESTORING 3 40 1000\n' ;; *) at=80; line='LOADING 1 2 1 big.map\nRESTORING 3 40 1000\n' ;; esac
+      say "== $sh $id: files are being restored, the lander's first line comes at tick $at =="
+      mkroot; plant "$X/files/a.bin" DATA; printf "$line" > "$R/state/media.progress"
+      HOOK="case \"\$1\" in $at) pend \"$PKG 3 3000\" ;; $((at + 6))) pend \"$PKG 0 0\" ;; esac"
+      STOPAT=200
+      run "$sh"
+      chk "$L $id the wait lasted until the 0" eqv "$(ticks)" $((at + 6))
+      chk "$L $id no file in \$dst before the 0" absent "$R/sim/dstseen"
+      chk "$L $id no media.holdwait before the first line" nowait_before "$at"
+      chk "$L $id media.holdwait has the counts after it" has "$R/sim/wait" "$at $PKG 3 3000 $T0"
+      chk "$L $id the hand-back ran" eqv "$(val "$D/files/a.bin")" DATA
+      chk "$L $id the landed line, and only that" eqv "$(hl)" "[roamd] od hold-land: landed after $(((at + 6) / 2))s, 0 rel(s) pending DATE"
+      chk "$L $id progress at least every 2 s, each line differs" progress_ok $((at + 6))
+      chk "$L J ($id) PKG left media.holdfirst" absent "$R/state/media.holdfirst"
+      chk "$L J ($id) media.holdwait is gone" absent "$R/state/media.holdwait"
+    done
+
+    say "== $sh O: files are being restored and no answer ever comes =="
+    mkroot; plant "$X/files/a.bin" DATA; plant "$R/state/media.progress" 'RESTORING 3 40 1000
+'
+    STOPAT=200
+    run "$sh"
+    chk "$L O the wait ended at 60 s (tick 120)" eqv "$(ticks)" 120
+    chk "$L O the hand-back ran" eqv "$(val "$D/files/a.bin")" DATA
+    chk "$L O the reply is OK" eqv "$(val "$R/res")" "OK $PKG"
+    chk "$L O one no-answer line, no package name, no count" eqv "$(hl)" "[roamd] od hold-land: no answer after 60s, handed back DATE"
+    chk "$L O no media.holdwait in the whole wait" nowait_before 200
+    chk "$L O progress at least every 2 s to the 60 s end, each line differs" progress_ok 120
+    chk "$L J (O) PKG left media.holdfirst" absent "$R/state/media.holdfirst"
+
+    for line in 'LOADING 1 2 3' RESTORE-WAITING 'RESTORE-HELD 5' 'RESTORINGX 1 2 3' ''; do
+      say "== $sh P: media.progress holds '$line' =="
+      mkroot; plant "$X/files/a.bin" DATA; printf '%s' "${line:+$line
+}" > "$R/state/media.progress"
+      run "$sh"
+      chk "$L P (${line:-empty}) no wait beyond 2 s" le "$(ticks)" 4
+      chk "$L P (${line:-empty}) the request was made (it polled)" ge "$(ticks)" 1
+      chk "$L P (${line:-empty}) the hand-back ran" eqv "$(val "$D/files/a.bin")" DATA
+      chk "$L P (${line:-empty}) no outcome line" eqv "$(hl | grep -c .)" 0
+    done
+
+    say "== $sh Q: a queued sign-out before the first answer =="
+    mkroot; plant "$X/files/a.bin" DATA; plant "$XC/f" CE; plant "$R/state/media.progress" 'RESTORING 3 40 1000
+'
+    HOOK='case "$1" in 20) echo 1 > "$STATE/od-cancel" ;; esac'
+    STOPAT=200
+    run "$sh"
+    chk "$L Q the wait lasted until od-cancel" ge "$(ticks)" 20
+    chk "$L Q the wait ended within 1 s of od-cancel" le "$(ticks)" 22
+    chk "$L Q no hand-back after the stop" absent "$D/files/a.bin"
+    chk "$L Q the CE hold is not handed back either" eqv "$(val "$XC/f")" CE
+    chk "$L Q the reply is ERR-NOTREADY" eqv "$(val "$R/res")" ERR-NOTREADY
+    chk "$L J (Q) PKG left media.holdfirst" absent "$R/state/media.holdfirst"
+
+    say "== $sh R: the RESTORING line goes away before the first answer =="
+    mkroot; plant "$X/files/a.bin" DATA; plant "$R/state/media.progress" 'RESTORING 3 40 1000
+'
+    HOOK='case "$1" in 20) rm -f "$STATE/media.progress" ;; esac'
+    STOPAT=200
+    run "$sh"
+    chk "$L R the wait lasted until the line went" ge "$(ticks)" 20
+    chk "$L R the wait ended within 1 s of it" le "$(ticks)" 22
+    chk "$L R the hand-back ran" eqv "$(val "$D/files/a.bin")" DATA
+    chk "$L R no outcome line" eqv "$(hl | grep -c .)" 0
+    chk "$L J (R) PKG left media.holdfirst" absent "$R/state/media.holdfirst"
+
+    say "== $sh S: open anyway before the first answer =="
+    mkroot; plant "$X/files/a.bin" DATA; plant "$R/state/media.progress" 'RESTORING 3 40 1000
+'
+    HOOK='case "$1" in 20) printf "org.example.other\ncom.example.game\n" > "$STATE/.ho.tmp" && mv -f "$STATE/.ho.tmp" "$STATE/media.holdopen" ;; esac'
+    STOPAT=200
+    run "$sh"
+    chk "$L S the wait lasted until the open line" ge "$(ticks)" 20
+    chk "$L S the wait ended within 1 s of the open line" le "$(ticks)" 22
+    chk "$L S the hand-back ran" eqv "$(val "$D/files/a.bin")" DATA
+    chk "$L S the outcome is open-anyway" eqv "$(hl | grep -c 'od hold-land: open-anyway after 10s, ')" 1
+    chk "$L S PKG's line is removed, the other package's line kept" eqv "$(val "$R/state/media.holdopen" | tr '\n' ' ')" "$OTHER "
+    chk "$L J (S) PKG left media.holdfirst" absent "$R/state/media.holdfirst"
   done
 
   [ -z "$HARN" ] || { echo "HARNESS ERROR:$HARN" >&2; return 2; }
@@ -419,6 +511,33 @@ mutate M16 "the caller hands back after a stop" \
 mutate M17 "PKG left on media.holdfirst after a stop" \
        's#^  \[ "\$rc" = 2 \] && od_hold_line_drop "\$hf" "\$pkg"$#  :#' \
        "J (C) PKG left media.holdfirst, the other line kept"
+mutate M18 "the longer wait for the first answer removed" \
+       's#^      \[ -n "\$rst" \] || break$#      break#' \
+       "N1 the wait lasted until the 0"
+mutate M19 "no 60 s bound on the wait for the first answer" \
+       's#^      \[ "\$polls" -lt 120 \] || { echo .*; break; }$#      :#' \
+       "O the wait ended at 60 s"
+mutate M20 "any line of media.progress taken as RESTORING" \
+       "s#^          case \"\\\$a\" in 'RESTORING '\\*) rst=1; break ;; esac\$#          rst=1; break#" \
+       "P (LOADING 1 2 3) no wait beyond 2 s"
+mutate M21 "the space after RESTORING dropped" \
+       "s#^          case \"\\\$a\" in 'RESTORING '\\*) #          case \"\$a\" in RESTORING*) #" \
+       "P (RESTORINGX 1 2 3) no wait beyond 2 s"
+mutate M22 "media.progress read once, before the loop" \
+       's#^  mp="\$STATE/media\.progress"$#  mp="$STATE/.mp0"; cat "$STATE/media.progress" > "$mp" 2>/dev/null#' \
+       "R the wait ended within 1 s of it"
+mutate M23 "media.holdwait written before the first answer" \
+       's#^    if \[ -n "\$ack" \] && v=\$(mktemp -p "\$STATE" 2>/dev/null); then$#    if v=$(mktemp -p "$STATE" 2>/dev/null); then#' \
+       "N1 no media.holdwait before the first line"
+mutate M24 "the 60 s end returns 2: nothing handed back" \
+       's#handed back \$(date)" >> "\$LOG"; break; }$#handed back $(date)" >> "$LOG"; return 2; }#' \
+       "O the hand-back ran"
+mutate M25 "the package logged in the no-answer line" \
+       's#no answer after 60s, handed back \$(date)"#no answer after 60s, handed back $pkg $(date)"#' \
+       "O one no-answer line, no package name, no count"
+mutate M26 "the progress line not rewritten in the last 18 s of the wait for the first answer" \
+       's#^    \[ \$((polls % 2)) = 0 \] && cutoff_prog od$#    [ "$polls" -lt 86 ] \&\& [ $((polls % 2)) = 0 ] \&\& cutoff_prog od#' \
+       "O progress at least every 2 s to the 60 s end, each line differs"
 
 echo
 echo "mutants failed: $MF"

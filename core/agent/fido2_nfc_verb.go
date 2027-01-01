@@ -54,7 +54,7 @@ func handleFido2NFCAssert(conn net.Conn, r *bufio.Reader, dest, base, verb strin
 		func() {
 			defer func() { recover() }() // a store hiccup -> empty slots -> ERR, not a crash
 			if v, isV := parseVault(getHeadBlob(base, getRef(base, headKey(base, nm, ps)))); isV {
-				slots = listFido2Slots(v)
+				slots, _ = fido2SlotsOf(v, nm, ps) // slots that could not be read are a nil list -> the same ERR
 			}
 		}()
 		if len(slots) == 0 {

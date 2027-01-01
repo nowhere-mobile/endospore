@@ -456,7 +456,382 @@ func TestSigninMemHooksWired(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !regexp.MustCompile(`signinHomeAppend\(filepath\.Join\(loginStateDir\(\), signinSummaryPrefix\+uid\), body\)(?:[^\n]*\n)+?\t\}\n\tsigninMemHome\(`).Match(home) {
+	if !regexp.MustCompile(`signinAppendLive\(dest, uid, body\)(?:[^\n]*\n)+?\t\}\n\tsigninMemHome\(dest, uid\)`).Match(home) {
 		t.Error("signin_home.go: signinMemHome does not follow the timing append")
+	}
+}
+
+// NWP-20270108-21: the reap removes a departed session's sign-in records, and a writer it overtook writes nothing.
+
+// smReapNames are uid's six records that sit in dest and in the state dir, signin-home.last apart.
+func smReapNames(uid string) (inDest []string, summary string) {
+	return []string{"lastsave." + uid, "lastsave." + uid + ".rnd.vault", "lastsave." + uid + ".rnd.de",
+		"lastsave." + uid + ".rnd.media", "mediazero." + uid}, signinSummaryPrefix + uid
+}
+
+// smReapPlant writes uid's six records, each with its own bytes, and returns path -> bytes.
+func smReapPlant(t *testing.T, dest, uid string) map[string]string {
+	t.Helper()
+	inDest, summary := smReapNames(uid)
+	got := map[string]string{filepath.Join(loginStateDir(), summary): "v=1 phase=in ms=" + uid + "\n"}
+	for _, n := range inDest {
+		got[filepath.Join(dest, n)] = "body of " + n + "\n"
+	}
+	for p, body := range got {
+		if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return got
+}
+
+// smReapLast writes signin-home.last and returns its path.
+func smReapLast(t *testing.T, body string) string {
+	t.Helper()
+	p := filepath.Join(loginStateDir(), signinHomeLastFile)
+	if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func smReapGone(t *testing.T, files map[string]string) {
+	t.Helper()
+	for p := range files {
+		if reapListsExists(p) {
+			t.Errorf("%s is still on the state tmpfs after the reap", filepath.Base(p))
+		}
+	}
+}
+
+func smReapSame(t *testing.T, files map[string]string) {
+	t.Helper()
+	for p, want := range files {
+		if b, err := os.ReadFile(p); err != nil || string(b) != want {
+			t.Errorf("%s reads %q (%v), want %q unchanged", filepath.Base(p), b, err, want)
+		}
+	}
+}
+
+// smReapVerb sends CLEAN-STORAGE 61 through the real verb. The state dir is dest, as on a phone, or a folder of its own.
+func smReapVerb(t *testing.T, oneDir bool, setup func(dest string)) {
+	t.Helper()
+	gatePeer(t, 10123)
+	f, _, _ := gateOnlyFixture(t, "CLEAN-STORAGE", []abPlan{{lane: laneRW, text: "OK"}})
+	state := f.dest
+	if !oneDir {
+		state = t.TempDir()
+	}
+	t.Setenv("NOWHERE_STATE", state)
+	setup(f.dest)
+	reply, _, answered := gateOnlyDrive(t, f.dest, "CLEAN-STORAGE", "61\n", 10*time.Second)
+	waitGateOnly(t)
+	if !answered || reply != "OK" {
+		t.Fatalf("CLEAN-STORAGE 61 answered %q (answered=%v), want OK", reply, answered)
+	}
+}
+
+func TestSigninMemReap_Names(t *testing.T) {
+	for label, oneDir := range map[string]bool{"one state dir": true, "two dirs": false} {
+		t.Run(label, func(t *testing.T) {
+			mine, others := map[string]string{}, map[string]string{}
+			var folder, link, target string
+			smReapVerb(t, oneDir, func(dest string) {
+				mine = smReapPlant(t, dest, "61")
+				mine[smReapLast(t, "61 1800000000 9000\n")] = ""
+				for _, uid := range []string{"6", "610", "62"} {
+					for p, body := range smReapPlant(t, dest, uid) {
+						others[p] = body
+					}
+				}
+				folder, link = filepath.Join(dest, "lastsave.61.rnd.folder"), filepath.Join(dest, "lastsave.61.rnd.link")
+				target = plantFile(t, t.TempDir(), "target")
+				if err := os.Mkdir(folder, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(target, link); err != nil {
+					t.Fatal(err)
+				}
+			})
+			smReapGone(t, mine)
+			smReapSame(t, others)
+			if fi, err := os.Lstat(folder); err != nil || !fi.IsDir() {
+				t.Errorf("the reap removed a folder named for 61 (%v)", err)
+			}
+			if fi, err := os.Lstat(link); err != nil || fi.Mode()&os.ModeSymlink == 0 || !reapListsExists(target) {
+				t.Errorf("the reap removed a link named for 61, or its target (%v)", err)
+			}
+		})
+	}
+}
+
+// Another uid is signed in: reapSessionLists keeps everything then, and this clean-up still takes 61's records alone.
+func TestSigninMemReap_Live(t *testing.T) {
+	var mine, theirs map[string]string
+	smReapVerb(t, true, func(dest string) {
+		usersWith(t, "62")
+		writeMarker(t, dest, "smreaplive\npass\n62\n")
+		mine, theirs = smReapPlant(t, dest, "61"), smReapPlant(t, dest, "62")
+		const line = "62 1800000000 9000\n"
+		theirs[smReapLast(t, line)] = line
+		theirs[filepath.Join(dest, roamSessionFile)] = "smreaplive\npass\n62\n"
+	})
+	smReapGone(t, mine)
+	smReapSame(t, theirs)
+}
+
+// smStopWriter stops the writer named where just before its lock, runs meanwhile, then lets it go on and waits for its
+// end. The other writers pass.
+func smStopWriter(t *testing.T, where string, writer, meanwhile func()) {
+	t.Helper()
+	at, release := make(chan struct{}), make(chan struct{})
+	var once, open sync.Once
+	prev := signinWriterHook
+	signinWriterHook = func(w string) {
+		if w == where {
+			once.Do(func() { close(at) })
+			<-release
+		}
+	}
+	ended := make(chan struct{})
+	goSafe("signin-mem-test-writer", func() { defer close(ended); writer() })
+	end := func() {
+		open.Do(func() { close(release) })
+		select {
+		case <-ended:
+			signinWriterHook = prev
+		case <-time.After(5 * time.Second):
+			t.Errorf("the %s writer did not end", where)
+		}
+	}
+	defer end()
+	select {
+	case <-at:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("no writer reached its %q lock", where)
+	}
+	meanwhile()
+}
+
+// smSessionEnds is a log-off and its reap: the marker goes, or names next, then 61 is cleaned up.
+func smSessionEnds(t *testing.T, dest, next string) {
+	t.Helper()
+	if next == "" {
+		if err := os.Remove(filepath.Join(dest, roamSessionFile)); err != nil {
+			t.Fatal(err)
+		}
+	} else {
+		writeMarker(t, dest, "smreapnext\npass\n"+next+"\n")
+	}
+	reapSigninRecords(dest, "61")
+}
+
+func TestSigninMemReap_LateAppend(t *testing.T) {
+	const create = "61\n9000\n4000\n2000\n1\n"
+	none := func(t *testing.T, uids ...string) {
+		t.Helper()
+		for _, uid := range uids {
+			if b, err := os.ReadFile(signinMemPath(uid)); !os.IsNotExist(err) {
+				t.Errorf("a late append wrote %s%s: %q (%v)", signinSummaryPrefix, uid, b, err)
+			}
+		}
+	}
+	for label, next := range map[string]string{"nobody": "", "62": "62"} {
+		t.Run("the timing lines, then "+label, func(t *testing.T) {
+			dest, _ := signinHomeSetup(t, "smreapappend", "61")
+			smFixtures(t, smMeminfo, smStatus)
+			var got string
+			smStopWriter(t, "append", func() { got = signinHomeVerb(t, dest, create) }, func() { smSessionEnds(t, dest, next) })
+			if got != "ERR-ARGS" {
+				t.Errorf("SIGNIN-HOME after its session ended: %q, want ERR-ARGS", got)
+			}
+			none(t, "61", "62")
+		})
+		t.Run("the home sample, then "+label, func(t *testing.T) {
+			dest, sum := signinHomeSetup(t, "smreaphome", "61")
+			smFixtures(t, smMeminfo, smStatus)
+			var got string
+			smStopWriter(t, "home", func() { got = signinHomeVerb(t, dest, create) }, func() {
+				if !dsExists(sum) {
+					t.Error("the timing lines are not there before the home sample")
+				}
+				smSessionEnds(t, dest, next)
+			})
+			if got != "OK" {
+				t.Errorf("SIGNIN-HOME with its timing recorded: %q, want OK", got)
+			}
+			none(t, "61", "62")
+		})
+	}
+	bound := func(t *testing.T) (dest string, a *signinMemAttempt, fire, wait func()) {
+		t.Helper()
+		dest, _ = signinHomeSetup(t, "smreapbound", "61")
+		fire, wait = smFixtures(t, smMeminfo, smStatus)
+		signinMemGate("smreapbound", "pw-smreapbound")
+		if a = signinMemBind("smreapbound", "pw-smreapbound", "61", dest); a == nil {
+			t.Fatal("no attempt for the identity SSAID-PREP named")
+		}
+		return dest, a, fire, wait
+	}
+	t.Run("the start job", func(t *testing.T) {
+		dest, a, _, _ := bound(t)
+		signinMemPublish(a)
+		smStopWriter(t, "start", func() { signinMemStartFire(a) }, func() { smSessionEnds(t, dest, "62") })
+		none(t, "61", "62")
+	})
+	t.Run("the publish", func(t *testing.T) {
+		dest, a, _, wait := bound(t)
+		smStopWriter(t, "publish", func() { signinMemPublish(a) }, func() { smSessionEnds(t, dest, "62") })
+		none(t, "61", "62")
+		wait() // the refused attempt is cancelled, so its start job ends
+		signinMemMu.Lock()
+		defer signinMemMu.Unlock()
+		if !a.done || a.published {
+			t.Errorf("the refused attempt: done=%v published=%v, want done and not published", a.done, a.published)
+		}
+	})
+}
+
+func TestSigninMemReap_LateRecord(t *testing.T) {
+	dest, _ := signinHomeSetup(t, "smreaprecord", "61")
+	state := loginStateDir()
+	old := time.Unix(1700000000, 0)
+	var got string
+	smStopWriter(t, "record", func() { got = signinHomeVerb(t, dest, "61\n9000\n4000\n2000\n0\n") }, func() {
+		smSessionEnds(t, dest, "")
+		if err := os.Chtimes(state, old, old); err != nil { // a temporary copy, even one removed again, moves it
+			t.Fatal(err)
+		}
+	})
+	if got != "OK" {
+		t.Errorf("SIGNIN-HOME with its timing recorded: %q, want OK", got)
+	}
+	ents, err := os.ReadDir(state)
+	if err != nil || len(ents) != 0 {
+		t.Errorf("the state dir holds %v (%v), want nothing", ents, err)
+	}
+	if fi, err := os.Stat(state); err != nil || !fi.ModTime().Equal(old) {
+		t.Errorf("a file was made in the state dir after the session ended (%v)", err)
+	}
+}
+
+func TestSigninMemReap_NewOwner(t *testing.T) {
+	dest, _ := signinHomeSetup(t, "smreapowner", "62")
+	long := " 1800000000 9000 0.5.65 1,2,3,4,5,6,7,8,9\n"
+	pad := func(n int) string { // 61's line in the long shape, n bytes: its release token is a run of digits
+		const head, tail = "61 1800000000 9000 ", " 1,2,3,4,5,6,7,8,9\n"
+		return head + strings.Repeat("9", n-len(head)-len(tail)) + tail
+	}
+	for label, body := range map[string]string{
+		"257 bytes":    pad(257), // over signinHomeLastMaxBytes, so the seal reader refuses it too
+		"short":        "62 1800000000 9000\n",
+		"long":         "62" + long,
+		"610":          "610 1800000000 9000\n",
+		"6":            "6 1800000000 9000\n",
+		"no line end":  "61 1800000000 9000",
+		"two lines":    "61 1800000000 9000\n62 1800000000 9000\n",
+		"an empty one": "",
+	} {
+		last := smReapLast(t, body)
+		reapSigninRecords(dest, "61")
+		if b, err := os.ReadFile(last); err != nil || string(b) != body {
+			t.Errorf("%s: signin-home.last reads %q (%v), want %q unchanged", label, b, err, body)
+		}
+	}
+	last := filepath.Join(loginStateDir(), signinHomeLastFile)
+	for label, body := range map[string]string{"long": "61" + long, "256 bytes": pad(256)} {
+		smReapLast(t, body)
+		reapSigninRecords(dest, "61")
+		if reapListsExists(last) {
+			t.Errorf("%s: 61's own line is still there", label)
+		}
+	}
+	target := filepath.Join(t.TempDir(), "target")
+	if err := os.WriteFile(target, []byte("61"+long), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, last); err != nil {
+		t.Fatal(err)
+	}
+	reapSigninRecords(dest, "61")
+	if !reapListsExists(last) || !reapListsExists(target) {
+		t.Error("the reap went through a link named signin-home.last")
+	}
+}
+
+// The reap and signinHomeForget wait for a writer that holds the file's lock, and the reap then sees what it wrote.
+func TestSigninMemReap_WaitsForTheWriter(t *testing.T) {
+	dest, sum := signinHomeSetup(t, "smreapwait", "62")
+	last := filepath.Join(loginStateDir(), signinHomeLastFile)
+	held := func(label string, mu *sync.Mutex, remove, underLock func()) {
+		t.Helper()
+		mu.Lock()
+		done := make(chan struct{})
+		goSafe("signin-mem-test-reap", func() { defer close(done); remove() })
+		select {
+		case <-done:
+			t.Errorf("%s did not wait for the lock", label)
+		case <-time.After(50 * time.Millisecond):
+		}
+		underLock()
+		mu.Unlock()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("%s did not end", label)
+		}
+	}
+	reap := func() { reapSigninRecords(dest, "61") }
+	mine := filepath.Join(filepath.Dir(sum), signinSummaryPrefix+"61")
+	held("the reap of signin-summary", &signinMemWriteMu, reap, func() { smReapPlant(t, dest, "61") })
+	if reapListsExists(mine) {
+		t.Error("the summary written before the reap got its lock is still there")
+	}
+	smReapLast(t, "61 1800000000 9000\n")
+	const line = "62 1800000001 8000\n"
+	held("the reap of signin-home.last", &signinHomeLastMu, reap, func() { smReapLast(t, line) })
+	smReapSame(t, map[string]string{last: line})
+	held("signinHomeForget", &signinHomeLastMu, func() { signinHomeForget(loginStateDir()) }, func() {})
+	if reapListsExists(last) {
+		t.Error("signinHomeForget left the file")
+	}
+}
+
+func TestSigninMemReap_Line(t *testing.T) {
+	dest, _ := signinHomeSetup(t, "smreapline", "62")
+	reap := func() string {
+		stop := memoCapture(t)
+		reapSigninRecords(dest, "61")
+		return stop()
+	}
+	smReapPlant(t, dest, "61")
+	smReapLast(t, "61 1800000000 9000\n")
+	if got, want := reap(), "[logind] reap user 61: removed 7 sign-in record(s) from the state tmpfs\n"; got != want {
+		t.Errorf("logged %q, want %q", got, want)
+	}
+	if got := reap(); got != "" {
+		t.Errorf("nothing was there, and the reap logged %q", got)
+	}
+	if os.Geteuid() == 0 {
+		return // root ignores the directory mode
+	}
+	smReapPlant(t, dest, "61")
+	if err := os.Chmod(dest, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(dest, 0o700) })
+	if got, want := reap(), "[logind] reap user 61: removed 1 sign-in record(s) from the state tmpfs, 5 failed\n"; got != want {
+		t.Errorf("logged %q, want %q", got, want)
+	}
+}
+
+// SIGNIN-HOME's first marker check stands on its own: a request for another uid never reaches the append.
+func TestSigninMemReap_InitialCheck_SigninHome(t *testing.T) {
+	dest, _ := signinHomeSetup(t, "smreapfirst", "61")
+	prev := signinWriterHook
+	defer func() { signinWriterHook = prev }()
+	signinWriterHook = func(where string) { t.Errorf("a request for uid 62 reached the %s writer", where) }
+	if got := signinHomeVerb(t, dest, "62\n9000\n4000\n2000\n0\n"); got != "ERR-ARGS" {
+		t.Errorf("SIGNIN-HOME for another uid: %q, want ERR-ARGS", got)
 	}
 }

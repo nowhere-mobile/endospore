@@ -162,8 +162,8 @@ mkdir -p "$NOWHERE_SPILL"
 # seal folds everything back into the essential set). The FIRST seal after enabling re-chunks the media once
 # (tar-wrapped essential chunks -> raw deferred chunks), so that one save re-uploads the media set.
 export NOWHERE_ONDEMAND_MEDIA="${NOWHERE_ONDEMAND_MEDIA:-1}"
-# #91 slice 3: per-unit head model, enabled PER-DEVICE via the conf (default off). Export it so the worker's
-# restore/seal agent calls resolve heads per-unit too (must match the daemon). NOWHERE_MULTIDEVICE=1 in conf.
+# #91 slice 3: the per-unit head model, REJECTED 2026-09-08 (docs/product-decisions.md): leave it off. Exported, so
+# the worker's restore/seal agent calls read the same answer as the daemon.
 export NOWHERE_MULTIDEVICE="${NOWHERE_MULTIDEVICE:-0}"
 # #91 slice 5c: the #apps essential index + cross-lineage CARRY + account tombstones. It was first enabled
 # PER-DEVICE via the conf, the same staged-rollout shape as NOWHERE_MULTIDEVICE above and for the same
@@ -1079,24 +1079,31 @@ od_hold_line_drop() {
 #                       (logout_wait.go, signOutRaise): a queued sign-out.
 # THE WAIT: nothing happens without this session's after-gate marker (restore-receipts/aftergate.*; the `in` op parks
 # the whole restore-receipts dir at every sign-in, so a marker there is this session's) and an Android/data or
-# Android/obb hold. Then PKG goes into media.holdfirst and the helper polls every 0.5 s. No line for PKG within 2 s (an
-# image without that lander, or mediad not running) ends it at once: return 0, the hand-back runs as before. After the
-# first line it ends ONLY on `PKG 0 <n>` or the file gone (return 0), on a media.holdopen line for PKG (return 3), or
-# on od-cancel (return 2: the caller hands nothing back): no timer. Each is checked at every poll, so each ends the
-# wait within 1 s. A ctl.stop from the daemon's give-up is a SIGKILL from init, which no shell sees: the login daemon
-# clears the record once init reports the instance stopped (core/agent/hold_land_stop.go: media.holdwait, and PKG's
-# holdfirst and holdopen lines), and the next call removes anything still left. It calls
-# cutoff_prog every second, so the stall clock (roamStallTicks) and the client deadline see a changed progress line
-# while the byte count stands still. The daemon's 60 min absolute cap stands aside for odrestore while media.holdwait
-# is fresh (core/agent/hold_land_stop.go, holdLandWaiting), so no timer ends this wait. One count-only roam.log line per wait that saw the lander's line, the open
-# request or the stop, never a package name.
+# Android/obb hold. Then PKG goes into media.holdfirst and the helper polls every 0.5 s.
+# BEFORE THE FIRST LINE FOR PKG (NWP-20270108-17): the lander reads the request only between two files, so one large
+# file delays its answer. From 2 s on the helper polls on only while mediad's media.progress has a line that starts with
+# `RESTORING ` (files are still being restored), read again at every poll. No such line (an image without that lander,
+# mediad not running, or the lander ended) ends it within one poll: return 0, no log line, the hand-back runs. This part
+# has a timer: 60 s without an answer writes one roam.log line and returns 0, so a lander that never answers cannot hold
+# the app. The counts are not known yet, so media.holdwait is not written and the gate shows no counts and no "Open now
+# anyway" in that minute; od-cancel and a media.holdopen line for PKG end it as they do below.
+# AFTER THE FIRST LINE it ends ONLY on `PKG 0 <n>` or the file gone (return 0), on a media.holdopen line for PKG
+# (return 3), or on od-cancel (return 2: the caller hands nothing back): no timer. Each is checked at every poll, so
+# each ends the wait within 1 s. A ctl.stop from the daemon's give-up is a SIGKILL from init, which no shell sees: the
+# login daemon clears the record once init reports the instance stopped (core/agent/hold_land_stop.go: media.holdwait,
+# and PKG's holdfirst and holdopen lines), and the next call removes anything still left. It calls cutoff_prog every
+# second, so the stall clock (roamStallTicks) and the client deadline see a changed progress line while the byte count
+# stands still. The daemon's 60 min absolute cap stands aside for odrestore while media.holdwait is fresh
+# (core/agent/hold_land_stop.go, holdLandWaiting), so no timer ends the wait after the first line. One count-only
+# roam.log line per wait that saw the lander's line, the open request or the stop, never a package name.
 # MODE `done` removes PKG from media.holdfirst and returns: the arm's call after the hand-back.
 od_hold_land_first() {
-  local pkg="$1" hf hp hw ho oc v ext= mok= since now s polls=0 ack= lr=0 lb=0 got a b c e out= rc=0
+  local pkg="$1" hf hp hw ho oc v ext= mok= since now s polls=0 ack= lr=0 lb=0 got a b c e out= rc=0 mp rst
   [ -n "${STATE:-}" ] || return 0
   case "$pkg" in ''|*[!A-Za-z0-9_.]*) return 0 ;; esac
   hf="$STATE/media.holdfirst"; hp="$STATE/media.holdpending"; hw="$STATE/media.holdwait"; ho="$STATE/media.holdopen"
   oc="$STATE/od-cancel"
+  mp="$STATE/media.progress"
   od_hold_line_drop "$hf" "$pkg"
   [ "${2:-}" = done ] && return 0
   # A line for PKG before this wait wrote its media.holdwait is a killed wait's: HOLD-OPEN-NOW answers only a waiter.
@@ -1129,7 +1136,14 @@ od_hold_land_first() {
     elif [ -n "$ack" ] && [ ! -e "$hp" ]; then
       out=landed; [ "$lr" = 0 ] || out=lander-gone; break
     elif [ -z "$ack" ] && [ "$polls" -ge 4 ]; then
-      break
+      rst=
+      if [ -r "$mp" ]; then
+        while IFS= read -r a || [ -n "$a" ]; do
+          case "$a" in 'RESTORING '*) rst=1; break ;; esac
+        done 2>/dev/null < "$mp"
+      fi
+      [ -n "$rst" ] || break
+      [ "$polls" -lt 120 ] || { echo "[roamd] od hold-land: no answer after 60s, handed back $(date)" >> "$LOG"; break; }
     fi
     if [ -n "$ack" ] && v=$(mktemp -p "$STATE" 2>/dev/null); then
       echo "$pkg $lr $lb $since" > "$v" 2>/dev/null && mv -f "$v" "$hw" 2>/dev/null || rm -f "$v" 2>/dev/null
@@ -1178,6 +1192,8 @@ od_hold_land_first() {
 # relabelled ONCE after the last move, with the same `restorecon -R`. Same end state: nothing reads the hold between the
 # moves and the relabel, and the callers run after this returns. It saves about two process starts per parked app per
 # volume, and costs at most four once (CE, DE, ext data, ext obb); signin_tail_hold_procs measures it.
+# NWP-20261224-45: hold_ondemand UID [LIST] -- LIST, a file of keep lines, is read in place of nowhere-appkeep, so a store
+# Get parks one app by exactly this code (od_park_listed). With no LIST nothing changes.
 # test-hold-shipped.sh H1-H6 pin the counts and the relabel after a failed move.
 # DIA-20260816-19: one definition of the hold dir name, shared by the CE/DE and EXTERNAL holds and matching
 # odHoldDirName in the agent (incremental_seal.go). It is part of a SEALED PATH SHAPE -- the seal's drop and
@@ -1365,6 +1381,21 @@ od_listed() {
   [ "$?" != 1 ]
 }
 
+# NWP-20270107-36 (docs/product-decisions.md, h55 #4): od_unparked_has PKG -- 0 only when this session's
+# $STATE/od-unparked.$uid (reap_stale_ondemand writes it) was read and one whole line of it is PKG. That app's data is
+# still in the canonical dir, owned by root: Android refuses the dir at an install and makes an empty one (#204), and
+# the next save stores the app empty. An absent, empty or unreadable list, or a $uid that is not all digits, is 1: the op
+# goes on as it did before this check. stageapp takes an app off the list once it has parked it (od_park_listed).
+# The read is cat's exit status, as in od_list_state. It logs nothing.
+od_unparked_has() {
+  local _l _nl='
+'
+  case "$uid" in ""|*[!0-9]*) return 1 ;; esac
+  _l=$(cat "$STATE/od-unparked.$uid" 2>/dev/null) || return 1
+  case "$_nl$_l$_nl" in *"$_nl$1$_nl"*) return 0 ;; esac
+  return 1
+}
+
 # NWP-20261130-03 (RF-012): od_chooser_holds PKG -- true when the chooser's barrier (OdDataBarrier) has this app
 # suspended: its mark for PKG exists and is not empty. The chooser writes the mark empty before it suspends and fills it
 # only after the framework accepted the suspension, so an empty mark proves nothing. Android shows ONE suspender's
@@ -1519,6 +1550,7 @@ hold_ondemand() {
   # every assigned name is local -- see [[roam-data-loss-saga]]; the ext loop below reuses vol/holddir/src/dst.
   local uid="$1" ak pkg mode rest vol holddir src dst _ce _cn _cl _nl _sl _tl _src _trc _use=0 _nk=0 _hl="" _hd
   ak="/data/user/$uid/com.nowhere.chooser/files/nowhere-appkeep"
+  [ -z "${2:-}" ] || ak=$2   # NWP-20261224-45: od_park_listed's one line
   [ -f "$ak" ] || return 0
   # NWP-20261129-27: see the header. -u lists a package uninstalled for user 0 too. Each status is read on its own line.
   _nl='
@@ -1676,6 +1708,138 @@ HOLDRC_EOF
   if [ "$_nk" -gt 0 ]; then
     echo "[roamd] hold: $_nk kept app(s) the image ships left in place, not parked (NWP-20261129-27) $(date)" >> "$LOG"
   fi
+  return 0
+}
+
+# od_under_pkg PKG PATH (NWP-20261224-45): 0 when PATH is one of PKG's four canonical dirs for $uid, or lies under one.
+# PATH may be a mountinfo field as written: a package dir holds no character the kernel escapes, so the prefix is raw.
+od_under_pkg() {
+  local _v
+  for _v in "/data/user/$uid" "/data/user_de/$uid" "/data/media/$uid/Android/data" "/data/media/$uid/Android/obb"; do
+    case "$2" in "$_v/$1"|"$_v/$1"/*) return 0 ;; esac
+  done
+  return 1
+}
+
+# od_no_code PKG (NWP-20261224-45): 0 only when $uid's package listing was read and does not name PKG.
+od_no_code() {
+  local _l _nl='
+'
+  _l=$(timeout -k 2 20 pm list packages --user "$uid" </dev/null 2>/dev/null) || return 1
+  [ -n "$_l" ] || return 1
+  case "$_nl$_l$_nl" in *"${_nl}package:$1$_nl"*) return 1 ;; esac
+  return 0
+}
+
+# od_getparked_put UID TEXT (NWP-20261224-45): TEXT is the whole of UID's Get mark (od_park_listed), written temp + rename and
+# owned and labelled as the chooser's files dir is; an empty TEXT removes the file. 1: not written, the old file stands.
+od_getparked_put() {
+  local _d="/data/user/$1/com.nowhere.chooser/files" _o _g
+  _g="$_d/nowhere-getparked"
+  if [ -z "$2" ]; then rm -f "$_g" 2>/dev/null; return 0; fi
+  if { _o=$(stat -c %u "$_d") && [ -n "$_o" ] && ( : > "$_g.tmp" ) && printf '%s' "$2" >> "$_g.tmp" && chmod 600 "$_g.tmp" && chown "$_o:$_o" "$_g.tmp" && { restorecon -D "$_g.tmp" || :; } && mv -f "$_g.tmp" "$_g"; } 2>>"$LOG"; then return 0; fi
+  rm -f "$_g.tmp" 2>/dev/null
+  return 1
+}
+
+# od_park_watched PKG LIST (NWP-20261224-45): hold_ondemand in the background, with one `cutoff_prog od` each OD_GROW_EVERY
+# seconds (default 10) in which a hold of PKG changed size. A merge copies, and a silent copy past the daemon's 150 s
+# stall budget is given up on while it runs on and keeps the lane busy, so a sign-out refuses. It is not od_watched, which
+# follows one dir: this park has up to four. The relabel after the copy changes no size and feeds nothing.
+od_park_watched() {
+  local _p _n=0 _e="${OD_GROW_EVERY:-10}" _z _last="" _h="com.nowhere.chooser/$ODHOLD/$1"
+  case "$_e" in ''|*[!0-9]*|0*) _e=10 ;; esac
+  hold_ondemand "$uid" "$2" &
+  _p=$!
+  while kill -0 "$_p" 2>/dev/null; do
+    sleep 1
+    _n=$((_n + 1))
+    [ "$_n" -ge "$_e" ] || continue
+    _n=0
+    _z=$(du -sk "/data/user/$uid/$_h" "/data/user_de/$uid/$_h" "/data/media/$uid/Android/data/$_h" "/data/media/$uid/Android/obb/$_h" 2>/dev/null)
+    if [ -n "$_last" ] && [ -n "$_z" ] && [ "$_z" != "$_last" ]; then cutoff_prog od; fi
+    [ -z "$_z" ] || _last=$_z
+  done
+  wait "$_p"
+}
+
+# od_park_listed PKG (NWP-20261224-45): stageapp's second try to park an app that is on the unparked list. The sign-in
+# parks only apps with a keep line, but lists every On-demand and Auto row of the stored index whose data stands in a
+# canonical dir. An app with a row and no keep line was therefore listed at every sign-in, and every store Get of it
+# refused after a whole download (two phones, build 2026122702, 2026-12-27). 0: its data is in the hold and it is off the
+# list, so an install lands on a clean dir and RESTORE-ODDATA hands the data back. 1: refuse the Get; nothing is deleted.
+# Everything that can say no is asked before the first move:
+#  - the app has code, or the listing cannot be read: `pm path` with no output also means a pm that did not answer, and
+#    a running app's data must never be moved;
+#  - a mount on or under one of its dirs, or a line of $STATE/media-unders that names one, live or not: mediad serves
+#    Android/data in a session, and a rename of the dir would carry its overlay into the hold. A mount table that cannot
+#    be read, or is empty, refuses too;
+#  - an Android/data or obb dir with an older hold beside it while this session's after-gate marker stands: hold_ondemand
+#    would copy, then delete, and mediad's lander can put a file into the dir between the two. That file would be
+#    gone but recorded as landed, so the next #media save would drop its stored copy as a deletion. A plain move is safe:
+#    a landed file goes with the dir, and a later write finds no dir and stays pending. The marker stands all session, so
+#    this can refuse after the lander is done; no file says that it is;
+#  - the Get mark below cannot be written, or the chooser has no files dir (the hold would make one, owned by root).
+# Then hold_ondemand moves it, so an app the image ships stays where it is and is refused. Any path left refuses: what did
+# move is in the hold, where the next try merges the rest. A list that cannot be rewritten is only logged, because the
+# next Get finds nothing to move. The listing is asked again after the move: an install from another store does not wait for
+# this worker, and hold_ondemand's own listings leave it time. Code by then refuses the Get; the bytes are in the hold.
+# A merge copies, so it runs under od_park_watched, which feeds the daemon's stall clock.
+# A GET THAT FAILS AFTER THIS (data fetch, copy, install) leaves the data in the hold. It is not moved back: only the
+# chooser knows how the install ended, and a merge cannot be undone. The hold is in every save, and the next Get or any
+# other install hands it back. The icon that state could raise is kept away by the mark: files/nowhere-getparked of
+# the chooser, one package a line, sealed in the same save as the CE hold and the keep list, written before the first move
+# so a cut leaves no parked app without one. reap_stale_ondemand reads it.
+od_park_listed() {
+  local _l _nl _tab _mp _t _h _n=0 _f _v _m _w="" _u="$STATE/od-unparked.$uid"
+  _nl='
+'
+  _tab='	'
+  od_no_code "$1" || return 1
+  while read -r _ _ _ _ _mp _; do
+    _n=1
+    if od_under_pkg "$1" "$_mp"; then _n=0; break; fi
+  done < /proc/self/mountinfo
+  [ "$_n" = 1 ] || return 1
+  if [ -e "$STATE/media-unders" ]; then
+    _l=$(cat "$STATE/media-unders" 2>/dev/null) || return 1
+    while IFS="$_tab" read -r _t _h; do
+      if od_under_pkg "$1" "$_t"; then return 1; fi
+    done <<ODPL_EOF
+$_l
+ODPL_EOF
+  fi
+  for _v in "/data/user/$uid" "/data/user_de/$uid" "/data/media/$uid/Android/data" "/data/media/$uid/Android/obb"; do
+    [ -d "$_v/$1" ] && [ -d "$_v/com.nowhere.chooser/$ODHOLD/$1" ] || continue
+    _w=1
+    case "$_v" in */Android/*) ;; *) continue ;; esac
+    for _t in "$STATE/restore-receipts"/aftergate.*; do
+      if [ -e "$_t" ] || [ -L "$_t" ]; then return 1; fi
+    done
+  done
+  _m="/data/user/$uid/com.nowhere.chooser/files/nowhere-getparked"; _l=
+  if [ -e "$_m" ]; then _l=$(cat "$_m" 2>/dev/null) || return 1; fi
+  case "$_nl$_l$_nl" in
+    *"$_nl$1$_nl"*) ;;
+    *) od_getparked_put "$uid" "${_l:+$_l$_nl}$1$_nl" || return 1 ;;
+  esac
+  _f=$(mktemp -p "$STATE" 2>/dev/null) || return 1
+  if ! printf '%s\tondemand\n' "$1" > "$_f"; then rm -f "$_f"; return 1; fi
+  if [ -n "$_w" ]; then od_park_watched "$1" "$_f"; else hold_ondemand "$uid" "$_f"; fi
+  rm -f "$_f"
+  for _v in "/data/user/$uid" "/data/user_de/$uid" "/data/media/$uid/Android/data" "/data/media/$uid/Android/obb"; do
+    if [ -e "$_v/$1" ] || [ -L "$_v/$1" ]; then return 1; fi
+  done
+  if ! od_no_code "$1"; then
+    echo "[roamd] stageapp: the app has code after the park, or the listing could not be read: its data stays in the hold (NWP-20261224-45) $(date)" >> "$LOG"
+    return 1
+  fi
+  grep -vxF -- "$1" "$_u" > "$_u.tmp" 2>/dev/null
+  if [ "$?" -gt 1 ] || ! chmod 600 "$_u.tmp" 2>/dev/null || ! mv -f "$_u.tmp" "$_u" 2>/dev/null; then
+    rm -f "$_u.tmp"
+    echo "[roamd] WARN stageapp: the unparked list could not be rewritten (NWP-20261224-45) $(date)" >> "$LOG"
+  fi
+  echo "[roamd] stageapp: data the sign-in had not parked is in the hold now, going on (NWP-20261224-45) $(date)" >> "$LOG"
   return 0
 }
 
@@ -1858,6 +2022,10 @@ tsv_field() {
 # is absent writes no copy. A failed write logs one WARN naming no package and changes nothing else: the chooser then
 # raises as it did before this list, and the safety is still the missing pm call. A failed restorecon alone keeps the
 # copy, as the in op's own restorecon of this dir ignores its rc: the new file already inherits the dir's label.
+# NWP-20270107-36: the $STATE list has readers too, for an install later in the same session. materializeapp refuses a
+# listed package (ERR-UNPARKED), and stageapp parks one with no code for this user and refuses it (ERR-UNPARKED) when
+# that fails (od_park_listed, NWP-20261224-45), both through od_unparked_has. The login daemon asks the same file before
+# it downloads for materializeapp (odUnparkedListed, core/agent/od_unparked.go).
 # NWP-20261201-17 (docs/product-decisions.md, h60 #6, which applies h59 #12's rule and supersedes h48 #4 and h55 #4's
 # note for this reap): USER_ALL would also delete a cold-locked session's copy of the package and its data. So a package
 # another user has is uninstalled only `--user 0` and `--user UID`, and USER_ALL stays for a package no other user has.
@@ -1889,7 +2057,18 @@ tsv_field() {
 # when the set was read; one WARN when a row reached removal and it was not. Both hold counts only. The reap still runs
 # where it ran: removing data is never deferred (docs/product-decisions.md, 2026-10-26), and provisionRoamedApps raises
 # the placeholders before the switch, so a retained record must be cleared first.
+# NWP-20261224-45: NO ICON FOR AN APP A STORE GET PARKED WHILE IT IS NOT KEPT. A Get that parked such an app and then failed
+# leaves its data in the hold. It is no longer in a canonical dir, so the list above does not name it, and the gate would
+# raise an icon, often with no stored code behind it. Before the Get the app was listed and got no icon, so it gets none
+# after: od_park_listed marked it (files/nowhere-getparked of the chooser), and a marked name goes into the copy the gate's
+# chooser reads. It never goes into $STATE's list for that: its data is parked, so nothing has to refuse an install.
+# The mark goes at the first sign-in that finds a keep line for the app, which a finished Get writes. Only that ends it: a
+# missing hold is no sign, because Android/data can still be landing after the gate. The rule asks what the Get did and
+# not what the row says: a row that names no APK can still have stored code (the dormant shape, adoptDormantApps in
+# core/agent/app_carry.go), and a row that names one is no proof its bytes are stored. With no keep list to read, the rule
+# is off and the marks stay.
 reap_stale_ondemand() {
+  local _tab='	' _kl _gp _gl _noicon="" _ni=0 _left=""
   local man="$1" uid="$2" rline rpkg rmode _vol _skipped="" _out _tmp _nl _ou _ol _lst _rd=0 _unk=0 _kp _nk=0 _ko=0 _kf=0
   local _t0 _res _k _a _b _ok=0 _bad=0 _kn="" _kr=0 _na=0
   case "$uid" in ""|*[!0-9]*) echo "[roamd] reap-stale-ondemand: no valid uid -- reaping nothing (NWP-20261125-01)" >> "$LOG"; return 0;; esac
@@ -1961,6 +2140,25 @@ ODRB_EOF
   else
     rm -f "$_tmp" 2>/dev/null
     echo "[roamd] WARN reap-stale-ondemand: could not write the unparked list for user $uid (NWP-20261125-01) $(date)" >> "$LOG"
+  fi
+  # NWP-20261224-45: the Get marks (the header), after $STATE's list is written: they join the chooser's copy only.
+  _gp="/data/user/$uid/com.nowhere.chooser/files/nowhere-getparked"
+  if [ -f "$_gp" ] && _gl=$(cat "$_gp" 2>/dev/null) && _kl=$(cat "${_gp%/*}/nowhere-appkeep" 2>/dev/null); then
+    _kl="$_nl$_kl$_nl"
+    while IFS= read -r rpkg; do
+      pkgname_ok "$rpkg" || continue
+      case "$_kl" in *"$_nl$rpkg$_tab"*|*"$_nl$rpkg$_nl"*) continue ;; esac
+      _left="$_left$rpkg$_nl"
+      case "$_nl$_skipped" in *"$_nl$rpkg$_nl"*) continue ;; esac
+      _noicon="$_noicon$rpkg$_nl"; _ni=$((_ni + 1))
+    done <<ODGP_EOF
+$_gl
+ODGP_EOF
+    if [ "$_left" != "$_gl$_nl" ] && ! od_getparked_put "$uid" "$_left"; then
+      echo "[roamd] WARN reap-stale-ondemand: could not rewrite the Get marks for user $uid (NWP-20261224-45) $(date)" >> "$LOG"
+    fi
+    [ "$_ni" -gt 0 ] && echo "[roamd] reap-stale-ondemand: $_ni app(s) a store Get parked and that have no keep line get no icon (NWP-20261224-45) $(date)" >> "$LOG"
+    _skipped="$_skipped$_noicon"
   fi
   local _dir _own _copy _ctmp
   _dir="${man%/*}"
@@ -2235,6 +2433,7 @@ grant_perms_for() {
   # ⚠ `pm` is NOT the overhead and must not be "optimised" away: /system/bin/pm is a one-line shell wrapper
   # (`cmd package "$@"`), and calling `cmd package` directly measured 54ms vs 53ms -- identical. The cost is
   # entirely `cmd` itself.
+  # (Superseded in part by NWP-20270107-34: on lynx 2026122402, 96 calls, `pm` took 80 ms and `cmd package` 37 ms each.)
   #
   # Bounded to 6 in flight: enough to hide the latency, few enough not to pile work onto a single-threaded
   # binder path during a login that is already contended. ~~The calls ran in batches of 6, each batch waiting
@@ -3374,6 +3573,9 @@ export NOWHERE_COLDLOCK_SEQ="$_cls"
 # mediaexits (NWP-20261208-06) qualifies because it runs two `dumpsys activity exit-info` reads, one per media module
 # name, for an issue report, needs only the uid, opens no store and writes only $RES and $LOG, so there is nothing the
 # RW lane could be mutating.
+# bootexits (NWP-20270108-16) qualifies because it runs one `dumpsys activity exit-info` for an issue report and reads
+# the session's own list of the apps that the boot wake woke. It needs only the uid, opens no store and writes only
+# $RES and $LOG, so there is nothing the RW lane could be mutating.
 # odblock (NWP-20261130-03) qualifies because it runs one to three `pm` commands on ONE package and writes only $RES,
 # $LOG and that package's own record ($STATE/odfetch.<uid>/blocked.<pkg>). It takes no passphrase and opens no store.
 # It is here because an installed app whose data is still in the store must stop being launchable NOW, and a seal can
@@ -3426,6 +3628,7 @@ if [ "$LANE" = "ro" ]; then
   case "$op" in
     storagebreakdown|sealdelta|uiderrors|alarmrelay|healthprobe|playrestart|gmsexits|mediaexits|gmsstate|vpnstate) ;;
     odblock) ;;
+    bootexits) ;;
     wifirecovery) ;;
     inputprobe) ;;
     barsprobe) ;;
@@ -3695,6 +3898,51 @@ ks_ns_mine() {
   _n=$(basename "$1" .keys)
   case "$_n" in "$_mu"[0-9][0-9][0-9][0-9][0-9]) return 0 ;; esac
   return 1
+}
+# ks_uid_clear UID (NWP-20270108-31; docs/backlog.md, "An offline sign-in leaves a departed user's Keystore files in place,
+# ..."): an offline sign-in starts with no earlier session's Keystore staging under its own user id. Android gives user ids
+# out again, so a file a cut-off reap left as <uid>NNNNN.keys would be read by keystore2 (KS_IMPORT) or sealed by
+# keystore_push as this session's own. It removes this uid's <uid><5 digits>.keys in KS_EXPORT and KS_IMPORT, its
+# keystore-in/<uid> and its KS_MAP rows, and nothing else.
+# WHY NOT ks_signin_reset: it is defined far below the btwipe arm, this function's only caller, and the shell reads the
+#   script from the top, so there it does not exist; and it empties KS_EXPORT whole, a parked user's dumps too.
+# WHY uid 0 IS A NO-OP: the boot sends btwipe with uid 0, and staging_boot does the boot's part. A phone's session user is
+#   10 or more, so one digit, a leading zero, an empty or a non-numeric uid touches nothing either.
+# A PARKED USER's id is another number, so its files stay. So never send btwipe with a parked user's uid.
+# Best-effort: it returns 0 always, and the caller's reply never depends on it. The log carries counts and the uid only, so
+# the tools' own messages, which name a path and so a namespace, are dropped.
+ks_uid_clear() {
+  local _kcu="$1" _kcf _kci=0 _kcp _kcx=0 _kcm=0 _kcd=0 _kcn _kcr=0 _kct=0
+  case "$_kcu" in ''|*[!0-9]*|0*|[0-9]) return 0 ;; esac
+  set --
+  for _kcf in "$KS_EXPORT/$_kcu"[0-9][0-9][0-9][0-9][0-9].keys; do { [ -f "$_kcf" ] || [ -L "$_kcf" ]; } && set -- "$@" "$_kcf"; done
+  _kcp=$#
+  for _kcf in "$KS_IMPORT/$_kcu"[0-9][0-9][0-9][0-9][0-9].keys; do { [ -f "$_kcf" ] || [ -L "$_kcf" ]; } && set -- "$@" "$_kcf"; done
+  [ "$#" -gt 0 ] && rm -f "$@" 2>/dev/null   # this uid's dumps and imports
+  for _kcf in "$@"; do
+    _kci=$((_kci + 1))
+    [ ! -e "$_kcf" ] && [ ! -L "$_kcf" ] || continue   # an entry rm left is not counted
+    if [ "$_kci" -le "$_kcp" ]; then _kcx=$((_kcx + 1)); else _kcm=$((_kcm + 1)); fi
+  done
+  _kcf="$KS_IN/$_kcu"
+  if [ -e "$_kcf" ] || [ -L "$_kcf" ]; then
+    rm -rf "$_kcf" 2>/dev/null   # this uid's restored bundles
+    [ ! -e "$_kcf" ] && [ ! -L "$_kcf" ] && _kcd=1
+  fi
+  if [ -s "$KS_MAP" ]; then
+    # as ks_signin_reset: the temp sits beside the map and is renamed over it, only after a whole prune (grep 0 or 1).
+    # Both callers run on the one read-write lane, so they can share the temp's name.
+    _kcn=$(grep -cE "^${_kcu}[0-9]{5}( |$)" "$KS_MAP" 2>/dev/null); _kcr=$?
+    if [ "$_kcr" = 0 ]; then
+      grep -vE "^${_kcu}[0-9]{5}( |$)" "$KS_MAP" > "$KS_MAP.signin" 2>/dev/null; _kcr=$?
+      if [ "$_kcr" -le 1 ] && mv -f "$KS_MAP.signin" "$KS_MAP" 2>/dev/null; then _kct=$_kcn; _kcr=0; else _kcr=2; fi
+    fi
+    [ "$_kcr" -le 1 ] || echo "[roamd] btwipe: keystore-map rewrite FAILED for user $_kcu -- the map is unchanged (NWP-20270108-31) $(date)" >> "$LOG"
+  fi
+  rm -f "$KS_MAP.signin" 2>/dev/null   # and a temp that a cut-off rewrite left
+  [ "$((_kcx + _kcm + _kcd + _kct))" = 0 ] ||
+    echo "[roamd] btwipe: Keystore staging left under user $_kcu removed: $_kcx dump(s), $_kcm import(s), $_kcd session dir(s), $_kct map row(s) (NWP-20270108-31) $(date)" >> "$LOG"
+  return 0
 }
 # ks_prog <word> (NWP-20261116-10): one progress line for the RW worker's stall clock, in cutoff_prog's form (a NEW line
 # each call, counter included, through $NOWHERE_PROGRESS.tmp + mv -f; a no-op when NOWHERE_PROGRESS is unset). It is
@@ -5862,8 +6110,12 @@ home_pin() {
 # default). That is the same limit every other capture on this path carries, but it is a real one, not a
 # rounding error.
 #
-# A read that yields nothing REMOVES the file rather than leaving a stale one: a failed capture must never
-# turn into a forced mode at the next login.
+# A row that was never set (`null`), or that holds a malformed value, REMOVES the file rather than leaving a
+# stale one: it must never turn into a forced mode at the next login.
+#
+# ⚠ NO ANSWER IS NOT "NEVER SET" (NWP-20270107-28). A save goes on while Android's system server is down, and
+# `settings get` then prints nothing and exits non-zero. That says nothing about the person's choice, so a
+# non-zero status or an empty value keeps the record byte for byte, as bt_seal_capture does for the device name.
 #
 # ⚠ NOT BEFORE THIS SESSION'S APPLY (NWP-20261108-17). The rule above holds only once aod_apply has made the
 # profile's value the live row. Until then a brand-new user's row is unset, and a periodic seal reading it removed
@@ -5872,16 +6124,21 @@ home_pin() {
 # PackageInstaller commits, and a chooser that dies before it never sends it. So nothing is captured until
 # aod_apply has marked $STATE/.aodapplied.<uid> (the `in` op clears it, keyed by uid, so a recycled uid never
 # inherits one; a cold-lock resume keeps it: same boot, same uid). Before the marker the record is left byte for
-# byte. Unlike navigation, "empty clears" stays after the marker: aod_apply's put makes the live row the
-# profile's at once. COST: nothing to capture before this session's grant -- the user is not in front yet.
+# byte. Unlike navigation, `null` still clears after the marker: aod_apply's put makes the live row the
+# profile's at once, so a row that is unset then is the person's own state. COST: nothing to capture before this
+# session's grant -- the user is not in front yet.
 aod_seal_capture() {
-  local _bd="$1/com.nowhere.chooser/files"; local _uid="$2"; local _v; local _out="$_bd/nowhere-aod"
+  local _bd="$1/com.nowhere.chooser/files"; local _uid="$2"; local _v; local _rc; local _out="$_bd/nowhere-aod"
   [ -d "$_bd" ] || return 0
   if [ ! -e "$STATE/.aodapplied.$_uid" ]; then
     echo "[roamd] aod: not applied yet this session for user $_uid -> the profile's record is kept (NWP-20261108-17) $(date)" >> "$LOG"
     return 0
   fi
-  _v=$(settings get --user "$_uid" secure doze_always_on </dev/null 2>/dev/null)
+  _v=$(settings get --user "$_uid" secure doze_always_on </dev/null 2>/dev/null); _rc=$?
+  if [ "$_rc" != 0 ] || [ -z "$_v" ]; then
+    echo "[roamd] aod: no answer for user $_uid (rc=$_rc) -> the record is kept (NWP-20270107-28) $(date)" >> "$LOG"
+    return 0
+  fi
   case "$_v" in
     0|1)
       if printf "%s\n" "$_v" > "$_out.tmp" 2>>"$LOG"; then
@@ -5891,7 +6148,7 @@ aod_seal_capture() {
         echo "[roamd] aod: could not write capture for user $_uid $(date)" >> "$LOG"
       fi ;;
     *)
-      # Empty (the row was never written -- a session that never touched the setting) or malformed. Remove
+      # `null` (the row was never written -- a session that never touched the setting) or malformed. Remove
       # any stale capture so the next login lands on the DEVICE default, which is what a fresh user gets.
       rm -f "$_out" "$_out.tmp" 2>/dev/null
       echo "[roamd] aod: no readable setting for user $_uid (got '$_v') -- capture cleared, device default $(date)" >> "$LOG" ;;
@@ -6060,6 +6317,9 @@ sroam_merge_tiles() {
 
 # Seal: one line for each row on the list, `<scope> <key> <value>`, in the sealed CE dir. A row with no usable live value
 # carries its old line. A row no longer on the list leaves the record. Called from `out`, beside the other captures.
+# The tile row also carries its old line when the read of nowhere_sroam_tiles FAILS (NWP-20270107-28): which tiles wait
+# for their app is then not known, and the live list alone would drop them. The exit status decides, not the text: the
+# chooser writes an EMPTY row when no tile waits. Such a row counts as carried, not as refused.
 sroam_seal_capture() {
   local _bd="$1/com.nowhere.chooser/files"; local _uid="$2"; local _out="$_bd/nowhere-settings-roam"
   local _list _s _k _kd _x _v _ann _m _old _new="" _rows=0 _got=0 _kept=0 _ref=0 _nl='
@@ -6080,9 +6340,12 @@ sroam_seal_capture() {
       ''|null|*"$_nl"*) _v="" ;;
       *)
         if [ "$_kd" = tiles ]; then
-          _ann=$(settings get --user "$_uid" secure nowhere_sroam_tiles </dev/null 2>/dev/null)
-          [ "$_ann" != null ] || _ann=""
-          if _m=$(sroam_merge_tiles "$_v" "$_ann") && [ -n "$_m" ]; then _v=$_m; else _v=""; _ref=$((_ref+1)); fi
+          if _ann=$(settings get --user "$_uid" secure nowhere_sroam_tiles </dev/null 2>/dev/null); then
+            [ "$_ann" != null ] || _ann=""
+            if _m=$(sroam_merge_tiles "$_v" "$_ann") && [ -n "$_m" ]; then _v=$_m; else _v=""; _ref=$((_ref+1)); fi
+          else
+            _v=""   # no answer: carry the old line
+          fi
         fi ;;
     esac
     if [ -n "$_v" ]; then
@@ -6974,6 +7237,54 @@ shortcut_rows_grant() {
   return 0
 }
 
+# NWP-20270107-02 (the same backlog row, "Left: the notice to the user"): `home_rows_notice USERDIR UID PUTBACK NOTPUT`,
+# called last by home_rows_check, leaves the two counts of a put-back for the session's own chooser, which tells the user.
+#   THE FILE: nowhere-homerows in the chooser's files folder, 0600, that folder's owner, exactly one line,
+#           `v1 putback=<rows> notput=<rows>`: each number 0 or one to five digits with no leading zero, never both 0.
+#           Counts only: no package, title, intent, user or profile. The chooser deletes it when it has taken the numbers.
+#   UNREAD: a regular file (not a link) that holds exactly that line has its numbers added to the new ones; anything else
+#           is replaced. A sum above 99999 is 99999. "Anything else" is a file that was read and compared and is not that
+#           line: a read, a compare or a .tmp write that FAILS says nothing about the content, so it is writefail, unless
+#           the file is gone by then (the chooser took it): then there is nothing to add.
+#   WRITE:  a leftover .tmp goes first; one that cannot be removed is writefail and nothing is written (it may be a link).
+#           Then .tmp, owner, mode, a mv over the old file, and restorecon. A step that fails before the mv removes the
+#           .tmp, leaves an older file as it was, and is writefail.
+# No `am` call: the chooser looks for the file after each landed save and at a sign-in's landing. The save carries the
+# folder, so what a sign-out's own save put back is told at the next sign-in; the `in` op leaves the file alone.
+# ONE line per call, with the numbers of this check, not the sums: written or writefail. No folder: no file, no line.
+home_rows_notice() {
+  local _bd="$1/com.nowhere.chooser/files"; local _nf="$_bd/nowhere-homerows"; local _uid="$2"
+  local _pb="$3"; local _nq="$4"; local _a=0; local _b=0; local _x; local _own; local _cls=writefail; local _go=yes; local _rc=2
+  [ -d "$_bd" ] || return 0
+  rm -rf "$_nf.tmp" 2>/dev/null || _go=no
+  if [ -e "$_nf.tmp" ] || [ -L "$_nf.tmp" ]; then _go=no; fi
+  if [ "$_go" = yes ] && [ -f "$_nf" ] && [ ! -L "$_nf" ]; then
+    if { _x=$(head -c 64 "$_nf"); } 2>/dev/null; then
+      _a=${_x#*putback=}; _a=${_a%% *}; _b=${_x##*notput=}
+      case "$_a" in ''|*[!0-9]*|0?*|??????*) _a=0 ;; esac
+      case "$_b" in ''|*[!0-9]*|0?*|??????*) _b=0 ;; esac
+      # The numbers count only when the file is, byte for byte, the line they make: cmp says 0 (it is) or 1 (it is not).
+      if { printf 'v1 putback=%s notput=%s\n' "$_a" "$_b" > "$_nf.tmp"; } 2>/dev/null; then
+        cmp -s "$_nf.tmp" "$_nf" 2>/dev/null; _rc=$?
+      fi
+    fi
+    [ "$_rc" = 0 ] || { _a=0; _b=0; }
+    if [ "$_rc" -gt 1 ] && [ -e "$_nf" ]; then _go=no; fi
+  fi
+  _a=$((_a+_pb)); [ "$_a" -le 99999 ] || _a=99999
+  _b=$((_b+_nq)); [ "$_b" -le 99999 ] || _b=99999
+  _own=$(stat -c %u:%g "$_bd" 2>/dev/null)
+  if [ "$_go" = yes ] && { printf 'v1 putback=%s notput=%s\n' "$_a" "$_b" > "$_nf.tmp" && [ -n "$_own" ] && chown "$_own" "$_nf.tmp" \
+       && chmod 600 "$_nf.tmp" && { [ ! -d "$_nf" ] || rm -rf "$_nf"; } && mv -f "$_nf.tmp" "$_nf"; } </dev/null >/dev/null 2>&1; then
+    _cls=written
+    restorecon "$_nf" </dev/null >/dev/null 2>&1
+  else
+    rm -f "$_nf.tmp" 2>/dev/null
+  fi
+  echo "[roamd] shortcuts: home rows notice for user $_uid: putback=$_pb notput=$_nq ($_cls) (NWP-20270107-02) $(date)" >> "$LOG"
+  return 0
+}
+
 # NWP-20270105-04 (backlog row "A pinned home-screen shortcut (Chrome or Vanadium "Add shortcut") is lost at every
 # sign-out", its NW-68fddc8218b1 paragraph): `home_rows_check USERDIR UID`, called by the seal on the line after
 # shortcut_seal_capture, COUNTS the launcher.db rows of pinned shortcuts that the launcher dropped while ShortcutService
@@ -7011,6 +7322,14 @@ shortcut_rows_grant() {
 #           occupied: neither inserts. A non-zero exit, a failed fix-up or an answer that does not parse is putfail.
 #   RESTART: one Launcher3 force-stop after the last put, only when a put inserted a row or an exit-0 answer did not
 #           parse (it may have inserted): the running launcher's cached next item id would collide.
+#   NOTICE: (NWP-20270107-02) last, after the log line, home_rows_notice gets two row counts when either is above 0.
+#           PUTBACK is putback=. NOTPUT is occupied=, plus the answers' malformed lines, plus every due row of an owner
+#           whose put failed (a non-zero exit, or an exit-0 answer that does not parse). A failed fix-up after a good put
+#           stays a put-back. A dup is on the screen already and counts in neither. An answer that does not parse may have
+#           inserted its rows; they count as not put. Nothing is told for a row only pended, for a class other than ok, or
+#           for a row lost again after its put-back (it is in session= only). TWO LOSSES ARE NEVER TOLD: a lost row of an
+#           owner that also lost a pin (it never pends), and a drop first seen at the sign-out's own save (it pends and
+#           the session ends).
 # No owner: noowners, and the snapshot becomes its `total` and `back` lines alone, so the session's count and its
 # put-back rows survive; the `pend` lines go, their owners left. Exit 2 is nomode, 3 or 6 dbfail (a db busy under
 # the live launcher lands here), 4 writefail, as is a failed fix-up or snapshot write; no launcher.db is nodb, no tool
@@ -7026,6 +7345,7 @@ home_rows_check() {
   local _f; local _p; local _n; local _x; local _s; local _rc; local _own; local _ctx; local _fix=0; local _old=/dev/null
   local _cls=ok; local _no=0; local _nr=0; local _nd=0; local _nk=0; local _tot=0; local _res
   local _npd=0; local _npb=0; local _nocc=0; local _npf=0; local _out; local _hstop=no
+  local _nw; local _nnp=0
   [ -e "$STATE/.shortcutsapplied.$_uid" ] || return 0
   case "${SHORTCUT_CAP_CLS:-}" in captured|unchanged) ;; *) return 0 ;; esac
   rm -rf "$_w" "$_snap.new" 2>/dev/null
@@ -7121,7 +7441,8 @@ home_rows_check() {
         # NWP-20270106-02: the put-back, only once the snapshot that holds the due rows' `back` lines is in place.
         if [ "$_cls" = ok ] && [ -s "$_w/due" ]; then
           while IFS= read -r _p; do
-            [ -n "$(awk -F'\t' -v p="$_p" '$1 == p { print 1; exit }' "$_w/due" 2>/dev/null)" ] || continue
+            _nw=$(awk -F'\t' -v p="$_p" '$1 == p { n++ } END { print n + 0 }' "$_w/due" 2>/dev/null)   # its due rows
+            case "$_nw" in ''|0|*[!0-9]*) continue ;; esac
             _out=$("$_tool" put-shortcuts "$_db" "$_p" "$_w/due" </dev/null 2>/dev/null); _rc=$?
             _fix=0; _own=$(stat -c %u:%g "$_db" 2>/dev/null); _ctx=$(stat -c %C "$_db" 2>/dev/null)
             for _s in -wal -shm -journal; do
@@ -7129,14 +7450,16 @@ home_rows_check() {
               { [ -n "$_own" ] && [ -n "$_ctx" ] && chown "$_own" "$_db$_s" </dev/null >/dev/null 2>&1 \
                 && chcon -h "$_ctx" "$_db$_s" </dev/null >/dev/null 2>&1; } || _fix=1
             done
-            if [ "$_rc" != 0 ]; then _npf=$((_npf+1)); continue; fi
+            if [ "$_rc" != 0 ]; then _npf=$((_npf+1)); _nnp=$((_nnp+_nw)); continue; fi
             _x=$(printf '%s\n' "$_out" | awk 'NF == 8 && $1 == "put" && $3 == "dup" && $5 == "occupied" && $7 == "malformed" \
               && $2 ~ /^[0-9]+$/ && $4 ~ /^[0-9]+$/ && $6 ~ /^[0-9]+$/ && $8 ~ /^[0-9]+$/ { print $2, $6; exit }')
             # An exit 0 whose answer does not parse may have inserted rows: restart the launcher, count the put failed.
-            [ -n "$_x" ] || { _hstop=yes; _npf=$((_npf+1)); continue; }
+            [ -n "$_x" ] || { _hstop=yes; _npf=$((_npf+1)); _nnp=$((_nnp+_nw)); continue; }
             _npb=$((_npb+${_x% *})); _nocc=$((_nocc+${_x#* }))
             [ "${_x% *}" = 0 ] || _hstop=yes
             [ "$_fix" = 0 ] || _npf=$((_npf+1))
+            _x=$(printf '%s\n' "$_out" | awk 'NF == 8 && $1 == "put" && $7 == "malformed" && $8 ~ /^[0-9]+$/ { print $8; exit }')
+            case "$_x" in ''|*[!0-9]*) ;; *) _nnp=$((_nnp+_x)) ;; esac
           done < "$_w/owners"
           [ "$_hstop" = yes ] && am force-stop --user "$_uid" com.android.launcher3 </dev/null >/dev/null 2>&1
         fi
@@ -7146,6 +7469,8 @@ home_rows_check() {
   case "$_cls" in ok|first|noowners) ;; *) _nr=0; _nd=0; _nk=0; _npd=0 ;; esac
   rm -rf "$_w" "$_snap.new" 2>/dev/null
   echo "[roamd] shortcuts: home rows check for user $_uid: owners=$_no rows=$_nr dropped=$_nd dropowners=$_nk session=$_tot pending=$_npd putback=$_npb occupied=$_nocc putfail=$_npf ($_cls) (NWP-20270105-04) $(date)" >> "$LOG"
+  _nnp=$((_nnp+_nocc))
+  if [ "$_npb" != 0 ] || [ "$_nnp" != 0 ]; then home_rows_notice "$1" "$_uid" "$_npb" "$_nnp"; fi
   return 0
 }
 
@@ -7713,13 +8038,34 @@ EOT
   return 0
 }
 
+# compstate_wait (NWP-20270107-34): waits for each job in compstate_apply's queue _q by its own pid and books what
+# `wait` returns to that job's OWN package: 0 is a set component, anything else a failed call. `wait` gives the status
+# of a job that has already ended too (od_label_watched), so no file carries an answer. The variables are
+# compstate_apply's locals, reached through the shell's dynamic scope, as gwin_add reaches _gwq.
+compstate_wait() {
+  local _j
+  for _j in $_q; do
+    if wait "${_j%%:*}" 2>/dev/null; then _na=$((_na+1)); else _nf=$((_nf+1)); _bad="$_bad${_j#*:} "; fi
+  done
+  _q=""; _qn=0
+}
+
 # Re-apply the record to the freshly minted user (NWP-20261230-06). `compstate_apply <uid>` runs in the grant, after
 # a11y_apply, so before seed-home and the sign-in bootwake; `compstate_apply <uid> <pkg>` runs in the odrestore op's
 # has-code branch, after autofill_apply, so before the reply and that package's bootwake. For each record line whose
 # package is installed for the user (the grant: ONE `pm list packages --user` listing WITHOUT -a, as a11y_apply, so an
 # archived On-demand placeholder is not installed yet; a pkg call: <pkg> only, which the op has just installed) and not
-# yet in $STATE/.compdone.<uid>, it runs `pm enable --user` for `e` and `pm disable --user` for `d`. A call counts only
-# when pm's output says `new state: enabled` / `new state: disabled`: a zero exit is not proof (od_block_app's rule).
+# yet in $STATE/.compdone.<uid>, it runs `cmd package enable --user` for `e` and `cmd package disable --user` for `d`:
+# the call the `pm` script makes, without the script. A call counts only when its answer says `new state: enabled` /
+# `new state: disabled`: a zero exit is not proof (od_block_app's rule).
+#
+# EIGHT AT A TIME (NWP-20270107-34). One call after another took 35 s (lynx) to 105 s (husky) for the 386 components of
+# Google Play services, while the next app waited for the roam worker. Each line's call is now one background job;
+# after eight, and after the loop for the rest, compstate_wait waits for each by its own pid. A class stands in one of
+# the two lists only, so the order of the calls does not matter. ⚠ Never a bare `wait`: the arm's shell can hold other
+# jobs. ⚠ The answer stays in the `$(...)` pipe: a `cmd` with a file as descriptor 0, 1 or 2 fails as a whole, silently.
+# THE BOUND: at most 12 s per eight calls (`timeout -k 2 10`; it was 12 s per call). Nothing here bounds the sum. The
+# daemon does: it gives an op up after 150 s without a new progress line (roamStallTicks), and this step writes none.
 #
 # ONCE PER PACKAGE PER SESSION, for a11y_apply's reason: AppInstallReceiver.heal sends RESTORE-ODDATA on every
 # PACKAGE_ADDED, EXTRA_REPLACING included, and a re-apply at an update would undo a change the app made this session.
@@ -7727,10 +8073,11 @@ EOT
 # reap clear it); after a failed call it is not, and a later heal retries. The grant writes .compapplied.<uid> only
 # when every call landed or none was needed; a pkg call never writes it. Logs carry counts and the uid only.
 compstate_apply() {
+  local _q=""; local _qn=0   # the started jobs, `<pid>:<pkg>` each, and their number; compstate_wait empties both
   local _uid="$1"; local _only="${2:-}"; local _f="/data/user/$1/com.nowhere.chooser/files/nowhere-compstate"
   local _rec="$STATE/.compdone.$_uid"; local _tab; local _nl='
 '
-  local _pl=""; local _good; local _done; local _l; local _r; local _p; local _fl; local _c; local _v; local _w; local _o; local _ok; local _d
+  local _pl=""; local _good; local _done; local _l; local _r; local _p; local _fl; local _c; local _v; local _w; local _o; local _d
   local _na=0; local _nf=0; local _ns=0; local _hit=" "; local _bad=" "
   if [ -n "$_only" ] && grep -qxF -- "$_only" "$_rec" 2>/dev/null; then
     echo "[roamd] compstate: user $_uid: this app's components already applied this session -> nothing set $(date)" >> "$LOG"
@@ -7769,12 +8116,15 @@ compstate_apply() {
       case "$_pl" in *"${_nl}package:$_p$_nl"*) ;; *) _ns=$((_ns+1)); continue ;; esac
     fi
     case "$_hit" in *" $_p "*) ;; *) _hit="$_hit$_p " ;; esac
-    _ok=0
-    _o=$(timeout -k 2 10 pm "$_v" --user "$_uid" "$_p/$_c" </dev/null 2>&1) && case "$_o" in *"new state: $_w"*) _ok=1 ;; esac
-    if [ "$_ok" = 1 ]; then _na=$((_na+1)); else _nf=$((_nf+1)); _bad="$_bad$_p "; fi
+    ( _o=$(timeout -k 2 10 cmd package "$_v" --user "$_uid" "$_p/$_c" </dev/null 2>&1) || exit 1
+      case "$_o" in *"new state: $_w"*) exit 0 ;; esac
+      exit 1 ) &
+    _q="$_q $!:$_p"; _qn=$((_qn+1))
+    [ "$_qn" -lt 8 ] || compstate_wait
   done <<EOT
 $_good
 EOT
+  compstate_wait
   [ -n "$_only" ] && [ "$_nf" = 0 ] && _hit=" $_only "
   for _d in $_hit; do
     case "$_bad" in *" $_d "*) continue ;; esac
@@ -7809,8 +8159,10 @@ EOT
 # clears the marker for its uid, so a recycled user id never inherits one.
 #
 # A failed read (settings printed nothing, not even `null`) or a value that is not a package name keeps the record
-# too: a failed read is not evidence the user switched the VPN off. An image with no helper (Diaspore ships none)
-# captures nothing, because nothing could ever apply it there -- vpnup says so at every sign-in.
+# too: a failed read is not evidence the user switched the VPN off. That holds for ALL THREE reads (NWP-20270107-28):
+# the framework clears the pending row with null, never with "", so an empty third read is no answer, and taking it for
+# "nothing pending" stored a block that waits for its first connection as an explicit off. An image with no helper
+# (Diaspore ships none) captures nothing, because nothing could ever apply it there -- vpnup says so at every sign-in.
 vpn_seal_capture() {
   local _bd="$1/com.nowhere.chooser/files"; local _uid="$2"; local _out="$_bd/nowhere-vpn"; local _app; local _lock
   local _pend; local _eff; local _jar="${NOWHERE_VPN_JAR:-/system_ext/framework/nowhere-vpnao.jar}"
@@ -7823,7 +8175,7 @@ vpn_seal_capture() {
   _app=$(settings get --user "$_uid" secure always_on_vpn_app </dev/null 2>/dev/null)
   _lock=$(settings get --user "$_uid" secure always_on_vpn_lockdown </dev/null 2>/dev/null)
   _pend=$(settings get --user "$_uid" secure nowhere_vpn_lockdown_pending </dev/null 2>/dev/null)
-  if [ -z "$_app" ] || [ -z "$_lock" ]; then
+  if [ -z "$_app" ] || [ -z "$_lock" ] || [ -z "$_pend" ]; then
     echo "[roamd] vpn: settings read failed for user $_uid -> the profile's record is kept $(date)" >> "$LOG"
     return 0
   fi
@@ -9330,7 +9682,8 @@ ssaid_census() {
 # apart: SettingsProvider (settings_*), AppIdleHistory, PackageManager, the other services, and our #210 seed.
 # One entry is a pattern, the one the NWP-20261003-01 framework patch names writers by:
 # settings_(fingerprint|face)(_[0-9]+)?[.]xml. A HIDL biometric HAL writes the plain name; an AIDL one (lynx's
-# fingerprint HAL) appends its sensor id. That name is admitted only when everything between the fixed prefix
+# fingerprint HAL) appends its sensor id. The three .fallback names are SettingsProvider's own copies, which it writes for
+# every user since Android 17 QPR2 (NWP-20261224-35). A biometric name is admitted only when everything between the fixed prefix
 # and .xml is digits, so nothing else -- a package least of all -- can ride in on it.
 userdir_census() {
   local _f _b _id _names="" _other=0
@@ -9338,7 +9691,7 @@ userdir_census() {
     [ -e "$_f" ] || continue
     _b=${_f##*/}
     case "$_b" in
-      settings_secure.xml|settings_system.xml|settings_ssaid.xml|settings_config.xml) _names="${_names:+$_names,}$_b" ;;
+      settings_secure.xml|settings_system.xml|settings_ssaid.xml|settings_config.xml|settings_secure.xml.fallback|settings_system.xml.fallback|settings_ssaid.xml.fallback) _names="${_names:+$_names,}$_b" ;;
       app_idle_stats.xml|package-restrictions.xml|appwidgets.xml|registered_services|inputmethod) _names="${_names:+$_names,}$_b" ;;
       wallpaper_info.xml|settings_fingerprint.xml|settings_face.xml|nowhere-ssaid-seed) _names="${_names:+$_names,}$_b" ;;
       settings_fingerprint_*.xml|settings_face_*.xml)
@@ -9490,7 +9843,7 @@ userdir_pending_add() {
 # written by the re-check that clears the directory. Every periodic seal is a read-write-lane op and nothing
 # trims the ledger yet (Q143), so a row per retry would leave an unbounded on-disk timeline of the session's seals.
 # ⚠ READ-WRITE LANE ONLY. It is called at the top of cleanstorage and once before the top-level `case "$op"`,
-# guarded by [ "$LANE" = rw ]: the read-only lane's ops (sealdelta, storagebreakdown, uiderrors, alarmrelay, playrestart, wifirecovery, gmsstate, gmsexits, mediaexits, odblock, inputprobe, barsprobe, healthprobe, vpnstate) are arms of that
+# guarded by [ "$LANE" = rw ]: the read-only lane's ops (sealdelta, storagebreakdown, uiderrors, alarmrelay, playrestart, wifirecovery, gmsstate, bootexits, gmsexits, mediaexits, odblock, inputprobe, barsprobe, healthprobe, vpnstate) are arms of that
 # same case, so an unguarded call would remove directories from the read-only lane, concurrently with the
 # read-write lane, on every SEAL-DELTA poll.
 # RESIDUAL: the triggers are the next read-write-lane op and the timer every few minutes that Q037 also names,
@@ -10107,6 +10460,10 @@ drm_fetch() {
 # ⚠ SUPERSEDED in part (NWP-20261011-38): "does not check removeUser's result" no longer holds -- the #73 sweep
 # now sends CLEAN-STORAGE only for a uid whose removeUser returned true, and logs "#73 removeUser <n> refused"
 # otherwise. The FBE-tree rm below is still unchecked HERE, so every caller must keep that precondition.
+# ONE EXCEPTION (NWP-20270107-27): name "late", which only the login daemon's boot sweep sends (finishCutOffReap in
+# clean_storage.go). It asks for a user whose clean-up an Android restart cut off. Android gives its ids out from 10
+# again after that restart, so a sign-in can have been given this id already, and the arm behind stop_mediad looks at
+# the user's record before anything of it is deleted.
 if [ "$op" = "cleanstorage" ]; then
   case "$uid" in ''|*[!0-9]*|0?*) echo "ERR-UID" > "$RES"; chmod 600 "$RES"; exit 0;; esac
   # NWP-20261119-26 (Q038): system_server's start count at the reap's start, read again before the husk rmdir
@@ -10135,6 +10492,19 @@ if [ "$op" = "cleanstorage" ]; then
     echo "[roamd] reap user $uid: gate baseline not restored (${_bf# }) -- queued for retry $(date)" >> "$LOG"
   fi
   stop_mediad reap "$uid"   # #84 P3d: a defunct overlay inside the removed user's dirs would block the rm below (NWP-20261129-06: left running when a live session holds it and no such mount exists)
+  # NWP-20270107-27: the one caller that cannot promise that the user is gone (see the note above this op). The start
+  # count read above proves nothing: Android started again BEFORE this op, so the count is emptied and the husk step
+  # keeps an empty users/<uid>, which can be a new user's creation in progress. A record means that a new user has the
+  # id; with user 0's record out of sight, a missing record proves nothing. Then no folder is touched and only the
+  # departed session's credentials file goes, so that no later clean-up of this id takes it for its own.
+  if [ "$name" = late ]; then
+    _ud_ssc0=""
+    if userdir_has_record "$uid" || ! userdir_has_record 0; then
+      rm -f "$KS_CREDS" 2>/dev/null
+      echo "[roamd] cleanstorage user $uid: late, and the id is in use again or no user record can be seen -- its folders stay, the old credentials file is removed $(date)" >> "$LOG"
+      echo OK > "$RES"; chmod 600 "$RES"; exit 0
+    fi
+  fi
   for d in system_ce system_de misc_ce misc_de user user_de media vendor_ce vendor_de; do
     rm -rf "/data/$d/$uid" 2>> "$LOG"
   done
@@ -10145,6 +10515,13 @@ if [ "$op" = "cleanstorage" ]; then
   # NWP-20261204-04: and odrestore's finished-copy record (.odcopied). NWP-20261208-10: and the last refused VPN apply.
   # NWP-20261230-06: and compstate_apply's record (.compdone).
   [ -n "${STATE:-}" ] && rm -f "$STATE/.declined.$uid" "$STATE/.granted.$uid" "$STATE/.a11ydone.$uid" "$STATE/.compdone.$uid" "$STATE/.autofilldone.$uid" "$STATE/od-unparked.$uid" "$STATE/od-unparked.$uid.tmp" "$STATE/.odcopied.$uid" "$STATE/.vpnwhy.$uid" "$STATE/.odbatch3.$uid".* "$STATE/.vpndiag.$uid" 2>/dev/null   # NWP-20261128-36
+  # NWP-20270108-25: and its session markers and answers, which stayed until power-off. The uid is in each name and the
+  # live session has another uid, so they can go at any reap, one that runs after a new sign-in included. Their last
+  # reader has run: the `out` op ended before the user was removed. The clear also stops an offline sign-in, which does
+  # not run `in`, from reading an earlier session's .armcred.<uid> as armed when Android gives the uid out again. Not
+  # when an Android restart cut the reap off and that sign-in came before the boot sweep: then nothing removes them.
+  # Whole names, no glob, so uid 10 never takes uid 100's.
+  [ -n "${STATE:-}" ] && rm -f "$STATE/.armcred.$uid" "$STATE/.a11yapplied.$uid" "$STATE/.aodapplied.$uid" "$STATE/.navapplied.$uid" "$STATE/.autofillapplied.$uid" "$STATE/.shortcutsapplied.$uid" "$STATE/.compapplied.$uid" "$STATE/.vpnapplied.$uid" "$STATE/.vpndeferred.$uid" "$STATE/.vpnretry.$uid" "$STATE/.syncapplied.$uid" "$STATE/.syncfp.$uid" "$STATE/.syncbo.$uid" "$STATE/.syncretry.$uid" "$STATE/.syncdue.$uid" "$STATE/.grantvpn.$uid" "$STATE/.grantvpn.$uid.tmp" 2>/dev/null   # NWP-20270108-25
   # NWP-20261130-03: the session's unfetched lists and plans. After the loop above removed the user's data trees, so
   # no vault or #de seal of this uid can follow.
   [ -n "${STATE:-}" ] && rm -rf "$STATE/odfetch.$uid" 2>/dev/null
@@ -10576,6 +10953,7 @@ fi
 if [ "$op" = "btwipe" ]; then
   if bt_reset ""; then echo "[roamd] bt: device cleared (btwipe) $(date)" >> "$LOG"; _btw=OK
   else echo "[roamd] bt ERR: device NOT cleared (btwipe) $(date)" >> "$LOG"; _btw=ERR-BT; fi
+  ks_uid_clear "$uid"   # NWP-20270108-31: an offline sign-in drops the Keystore files left under its user id; the boot's uid 0 is a no-op
   # DIA-20260807-12: BootReceiver calls btwipe unconditionally at every boot (DIA-20260807-09), which makes
   # this the one place the log scrub runs even when no leftover user exists -- the battery-death case, where
   # the reap below never fires and the departed name would otherwise sit on disk until the next clean logoff.
@@ -11087,8 +11465,9 @@ if [ "$op" = "bootsweep" ]; then
   #  - ABSENT only when /data/vendor lists and has no `fingerprint` (the Fairphone; Pixels without Goodix). A
   #    failing `[ -d ]` alone is a denial as often as an absence -- the dropbox lesson above -- so it reads
   #    UNREACHABLE, as does a directory that exists but cannot be listed.
-  #  - FRANKEL IS NOT COVERED: its qti_fp HAL keeps /data/vendor/misc/qti_fp, a vendor-private type our policy
-  #    (SYSTEM_EXT_PRIVATE_SEPOLICY_DIRS) cannot name. Reaching it would be a framework patch, not this sweep.
+  #  - SIX PHONES ARE NOT COVERED (frankel, blazer, mustang, tokay, caiman, komodo): their qti_fp HAL keeps
+  #    /data/vendor/misc/qti_fp, a vendor-private type our policy (SYSTEM_EXT_PRIVATE_SEPOLICY_DIRS) cannot name.
+  #    Reaching it would be a framework patch, not this sweep.
   if [ -d /data/vendor/fingerprint ]; then
     if _l=$(ls -1A /data/vendor/fingerprint 2>/dev/null); then
       _n=0; [ -n "$_l" ] && _n=$(printf '%s\n' "$_l" | wc -l)
@@ -11735,10 +12114,13 @@ live_code_dir() {
   printf '%s' "$lcd"
 }
 
-# NWP-20261119-02: live_code_dir's answer AND the live versionCode, from ONE dump (one dumpsys per package), for an
-# on-demand/auto package whose listed paths are all stale. Same three rules as live_code_dir; the dump is streamed
-# into awk for the same E2BIG reason. Sets the caller's _lcv_dir (empty = not installed / not sealable) and _lcv_vc
-# (the digits of the first versionCode=, or empty). live_code_dir itself is left as test-live-code-dir.sh pins it.
+# NWP-20261119-02: live_code_dir's answer AND the live versionCode, from ONE dump (one dumpsys per package). Same three
+# rules as live_code_dir; the dump is streamed into awk for the same E2BIG reason. Sets the caller's _lcv_dir (empty =
+# not installed / not sealable) and _lcv_vc (the digits of the first versionCode=, or empty: a dir can come without a
+# version). live_code_dir itself is left as test-live-code-dir.sh pins it.
+# NWP-20270107-38: every lookup of appcode_seal asks this one, so a line that names live APKs carries their version.
+# Call it plainly, never in $( ): its answer is in the caller's variables. live_code_dir is left to
+# appcode_stage_play_dormant, which writes no manifest line.
 # NWP-20261130-16: as in live_code_dir, the stage's snapshot answers when it holds a usable row.
 live_code_ver() {
   local lcv_out lcv_nl lcv_f _pms_dir _pms_sys _pms_vc
@@ -12219,6 +12601,14 @@ appcode_seal() {
     return 0
   fi
   rm -f "$POOL/.landed.new" "$POOL/.landed" 2>/dev/null
+  # NWP-20270107-30: a kept Installed app that is NOT on the phone must not stop the save of the others. _acw_here is
+  # the snapshot's package names, each with a space before and after it; empty means "not known" (no snapshot, no row,
+  # or the carry is off) and changes nothing below. _acw_off counts the kept Installed apps found missing.
+  local _acw_here _acw_off
+  _acw_here=""; _acw_off=0
+  if [ "$NOWHERE_CARRY_ESSENTIAL" = 1 ] && [ -n "${PM_SNAP:-}" ]; then
+    _acw_here=$(awk -F'\t' '$1 != "" { printf " %s", $1; k = 1 } END { if (k) print " " }' "$PM_SNAP" 2>/dev/null)
+  fi
   while IFS= read -r line; do
     [ -n "$line" ] || continue
     # NWP-20261119-02: ONE builtin pass per line. Each field used to be `$(printf '%s' "$line" | cut -fN)`, and on the
@@ -12252,7 +12642,7 @@ appcode_seal() {
     esac
     meta="$meta$_acw_tab$mode"   # pkg \t versionCode \t sideloaded \t mode
     d="$STAGE/$pkg"; mkdir -p "$d" 2>>"$LOG" || continue
-    names=""; grp=""; _acw_src=""
+    names=""; grp=""; _acw_src=""; _lcv_vc=""   # NWP-20270107-38: no line takes the version of the line before it
     _acw_n=0; _acw_w=0; _acw_cut=0; _acw_gone=0
     _acw_c0=$(_ms)
     while [ "$_pl_amore" = 1 ]; do
@@ -12316,7 +12706,12 @@ appcode_seal() {
     # bytes beside a fresh _meta sealed a pair whose versions differ. It is re-resolved in the branch below. A CUT
     # on-demand/auto copy is still exempt.)
     if [ -z "$names" ] && [ "$mode" != ondemand ] && [ "$mode" != auto ]; then   # #130: deferred bytes cover auto too
-      _acw_t0=$(_ms); cdir=$(live_code_dir "$pkg"); _acw_lms=$((_acw_lms + $(_ms) - _acw_t0)); _acw_lct=$((_acw_lct+1))
+      _acw_t0=$(_ms); live_code_ver "$pkg"; cdir=$_lcv_dir; _acw_lms=$((_acw_lms + $(_ms) - _acw_t0)); _acw_lct=$((_acw_lct+1))
+      # NWP-20270107-30: not in the snapshot, and its own dump names no folder: it is not on the phone. Nothing of it
+      # stays in the stage (an empty folder reads as "staged here" to the agent), so the agent carries a stored copy.
+      if [ -z "$cdir" ] && [ -n "$_acw_here" ]; then
+        case "$_acw_here" in *" $pkg "*) ;; *) rm -f "${d:?}"/*.apk; rmdir "$d" 2>/dev/null; continue ;; esac
+      fi
       if [ -n "$cdir" ]; then
         _acw_c0=$(_ms)
         names=$(stage_live_apks "$cdir" "$d") || _acw_cut=1
@@ -12414,6 +12809,16 @@ appcode_seal() {
     [ -n "$_acw_src" ] || TZ=UTC0 touch -t 200001010000.00 "$d" 2>>"$LOG" || _acw_tf=$((_acw_tf+1))
     _acw_cms=$((_acw_cms + $(_ms) - _acw_c0))
     _acw_s0=$(_ms)
+    # NWP-20270107-38: field 2 is the version of the APKs this line names. _lcv_vc is set only when this line asked the
+    # phone, and $names then holds live APKs only: the listed version is older after an update the chooser did not see.
+    # A line that names no APK, or a phone that names no version, keeps the listed one. So does a broken list line, whose
+    # meta has fewer than two TABs.
+    if [ -n "$names" ] && [ -n "$_lcv_vc" ]; then
+      case "$meta" in *"$_acw_tab"*"$_acw_tab"*)
+        _ml=${meta#*"$_acw_tab"}
+        meta=${meta%%"$_acw_tab"*}$_acw_tab$_lcv_vc$_acw_tab${_ml#*"$_acw_tab"} ;;
+      esac
+    fi
     printf '%s%s%s\n' "$meta" "$names" "${grp:+$_acw_tab$grp}" >> "$MAN"
     _acw_sms=$((_acw_sms + $(_ms) - _acw_s0))
     n=$((n+1))
@@ -12458,7 +12863,7 @@ appcode_seal() {
       case "$kmode" in
         ondemand|auto)
           case "$seen" in *" $kpkg "*) continue ;; esac   # the code list already covered it
-          _acw_t0=$(_ms); kdir=$(live_code_dir "$kpkg"); _acw_lms=$((_acw_lms + $(_ms) - _acw_t0)); _acw_lct=$((_acw_lct+1))
+          _acw_t0=$(_ms); live_code_ver "$kpkg"; kdir=$_lcv_dir; _acw_lms=$((_acw_lms + $(_ms) - _acw_t0)); _acw_lct=$((_acw_lct+1))
           [ -n "$kdir" ] || continue                      # dormant placeholder -> carry-forward, exactly as before
           kd="$STAGE/$kpkg"; mkdir -p "$kd" 2>>"$LOG" || continue
           _acw_c0=$(_ms)
@@ -12498,16 +12903,30 @@ appcode_seal() {
           touch -r "$kdir" "$kd" 2>>"$LOG" || _acw_tf=$((_acw_tf+1))
           _acw_cms=$((_acw_cms + $(_ms) - _acw_c0))
           _acw_s0=$(_ms)
-          printf '%s\t0\t0\t%s%s\n' "$kpkg" "$kmode_out" "$knames" >> "$MAN"
+          printf '%s\t%s\t0\t%s%s\n' "$kpkg" "${_lcv_vc:-0}" "$kmode_out" "$knames" >> "$MAN"   # NWP-20270107-38
           _acw_sms=$((_acw_sms + $(_ms) - _acw_s0))
           n=$((n+1)); staged=$((staged+1)); seen="$seen$kpkg "
           echo "[roamd] appcode recovered $kpkg ($kmode -> sealed $kmode_out) from the keep-set -> $kdir (installed this session, absent from the code list) $(date)" >> "$LOG"
           continue
           ;;
       esac
+      # NWP-20270107-30: an app that neither the snapshot nor the stage names is asked for once, here. No folder: it is
+      # not on the phone, so it is not wanted from this stage. A folder: the lookup below takes this answer, and the line
+      # its version (_lcv_vc, NWP-20270107-38), so it must be live_code_ver.
+      kdir=""
+      if [ -n "$_acw_here" ]; then
+        case "$_acw_here$seen" in
+          *" $kpkg "*) ;;
+          *)
+            _acw_t0=$(_ms); live_code_ver "$kpkg"; kdir=$_lcv_dir; _acw_lms=$((_acw_lms + $(_ms) - _acw_t0)); _acw_lct=$((_acw_lct+1))
+            [ -n "$kdir" ] || { _acw_off=$((_acw_off+1)); continue; } ;;
+        esac
+      fi
       want_installed=$((want_installed+1))
       case "$seen" in *" $kpkg "*) continue ;; esac
-      _acw_t0=$(_ms); kdir=$(live_code_dir "$kpkg"); _acw_lms=$((_acw_lms + $(_ms) - _acw_t0)); _acw_lct=$((_acw_lct+1))
+      if [ -z "$kdir" ]; then
+        _acw_t0=$(_ms); live_code_ver "$kpkg"; kdir=$_lcv_dir; _acw_lms=$((_acw_lms + $(_ms) - _acw_t0)); _acw_lct=$((_acw_lct+1))
+      fi
       [ -n "$kdir" ] || continue
       kd="$STAGE/$kpkg"; mkdir -p "$kd" 2>>"$LOG" || continue
       _acw_c0=$(_ms)
@@ -12516,10 +12935,10 @@ appcode_seal() {
       # NWP-20261123-02: the LAST write into $kd: its live code dir's mtime (see the code-list loop's dir touch).
       touch -r "$kdir" "$kd" 2>>"$LOG" || _acw_tf=$((_acw_tf+1))
       _acw_cms=$((_acw_cms + $(_ms) - _acw_c0))
-      # cols 2/3 (versionCode, sideloaded) are not read by the restore side -- it consumes pkg, mode and the
-      # apk basenames -- so 0/0 is safe for a synthesized line.
+      # NWP-20270107-38: field 2 of a synthesized line is the version of the APKs it names, 0 when the phone names none
+      # (a reader takes 0 as "version not known"). Field 3 (sideloaded) is not read by the restore side, so 0 is safe.
       _acw_s0=$(_ms)
-      printf '%s\t0\t0\tinstalled%s\n' "$kpkg" "$knames" >> "$MAN"
+      printf '%s\t%s\t0\tinstalled%s\n' "$kpkg" "${_lcv_vc:-0}" "$knames" >> "$MAN"
       _acw_sms=$((_acw_sms + $(_ms) - _acw_s0))
       n=$((n+1)); staged=$((staged+1)); seen="$seen$kpkg "
       echo "[roamd] appcode recovered $kpkg from the keep-set -> $kdir (absent from the code list) $(date)" >> "$LOG"
@@ -12530,6 +12949,7 @@ appcode_seal() {
   # NWP-20261119-02: what the code list's stale paths became. Counts only: roam.log outlives every wipe.
   _st_n=$((_st_s + _st_c + _st_k))
   [ "$_st_n" -eq 0 ] || print -r -- "[roamd] OUT $(qn "$name") #apps: $_st_s staged from live code dirs, $_st_c carried (stale list paths), $_st_k carried (meta version differs) (NWP-20261119-02)" >> "$LOG"
+  [ "$_acw_off" -eq 0 ] || print -r -- "[roamd] OUT $(qn "$name") #apps: $_acw_off kept Installed app(s) are not on this phone -- not counted, a stored copy is carried (NWP-20270107-30)" >> "$LOG"
   # NWP-20261123-02: count stage_live_apks's failed touches and remove their file, so neither du nor the push sees it.
   if [ -f "$SLA_TF" ]; then
     while IFS= read -r _acw_l; do _acw_tf=$((_acw_tf+1)); done < "$SLA_TF"
@@ -12565,7 +12985,8 @@ appcode_seal() {
   # the code the PREVIOUS head still holds -- irrecoverably, since re-capture needs the app installed. Keep the
   # good head; the next seal that stages something commits normally. ⚠ An EMPTY keep-set FILE does get this far
   # (NWP-20261025-04): want_installed is 0, so the refusal below does not fire and an empty stage is sealed; the
-  # agent's shrink and presence guards decide it. Only an ABSENT keep-set returns at the top.
+  # agent's shrink and presence guards decide it. Only an ABSENT keep-set returns at the top. NWP-20270107-30: a kept
+  # Installed app that is not on the phone is not in want_installed (carry on, snapshot in hand), so it refuses nothing.
   if [ "$staged" -eq 0 ] && [ "$want_installed" -gt 0 ]; then
     print -r -- "[roamd] OUT $(qn "$name") #apps SKIPPED: staged 0 apk for $want_installed installed-mode app(s) -- keeping the previous head $(date)" >> "$LOG"
     rm -rf "$STAGE" "$POOL" "$DORMANT"; rm -f "$DEFER"
@@ -12725,6 +13146,11 @@ appcode_seal() {
 #     key, the reap's rm of /data/system_ce/<uid> removes it, and #sys never stages it (only accounts_*.db*). A hash
 #     list under $STATE would survive a cold lock in the clear. No file = which accounts arrived is unknown, and the
 #     guard then behaves as it did before this record existed. $STATE/.had_account is unchanged: an empty flag.
+#     NWP-20270108-13: also written after a SHORT COPY, from the held copy: the accounts the store still holds.
+#   SHORT-COPY FLAG (NWP-20270108-13) -- nowhere-acct-short beside the record (root, 0600, empty), written by
+#     acct_reload when a db copy came up short, unless the held copy has a CONFIRMED zero rows. While it stands,
+#     acct_seal refuses until every recorded account is staged again or carries a mark. No record beside it = which
+#     accounts the store holds is unknown, and every save refuses. The next placement and a sealed push remove it.
 # An account name lives only in a pipe or in roamd's own memory: never in a log line, a file or an argv. mksh's
 # `print` is a builtin; `printf` is /system/bin/printf on Android, so what it prints sits in a world-readable argv
 # (DIA-20260812-02). Hence `print -rn --` below, and never printf or echo with a name in its arguments.
@@ -13204,7 +13630,7 @@ rec_base_event() { # <uid>
 # The user is still RUNNING at the `out` seal, so snapshot each db with sqlite3 `.backup` (a consistent online
 # copy -- no torn WAL) rather than a raw file cp.
 acct_seal() {
-  local uid="$1" stage="/data/nowhere/acct-stage" r _wf _wsrc _wgot
+  local uid="$1" stage="/data/nowhere/acct-stage" r _wf _wsrc _wgot _wd _ws
   local _stg="" _stgl _stgc _sh _arr _mf _t _case _h _i _hn _keep _kn _dn _mks _nl='
 '
   # DIA-20260804-10: REFUSE while a restored account is still PENDING PLACEMENT. This is the guard that
@@ -13238,14 +13664,30 @@ acct_seal() {
     # NWP-20261014-67: 6, not 5 -- the agent's push exits 5 when the store is unreachable (see _cause).
     return 6
   fi
-  rm -rf "$stage"; mkdir -p "$stage/ce" "$stage/de" 2>>"$LOG"
   # DIA-20260802-03: copy the db + WAL sidecar READ-ONLY. Do NOT open the live db with sqlite3 -- a `.backup` of an
   # ACTIVELY-WRITTEN db (AMS is tearing the user down at logoff) LIVELOCKS: the online backup restarts on every
   # writer commit and never finishes, which hung this seal for 22m and tripped the daemon's anti-wedge watchdog
   # REBOOT (device-observed on lynx). A plain cp is a bounded read that can NOT hang; SQLite recovers from the copied
   # db+wal on restore. cp errors on a missing -wal (non-WAL mode) are harmless -- the db itself still copies.
-  cp -a "/data/system_ce/$uid/accounts_ce.db" "/data/system_ce/$uid/accounts_ce.db-wal" "$stage/ce/" 2>>"$LOG"
-  cp -a "/data/system_de/$uid/accounts_de.db" "/data/system_de/$uid/accounts_de.db-wal" "$stage/de/" 2>>"$LOG"
+  # NWP-20270108-34: SQLite may fold a -wal into a db already copied, then remove or empty it: so copy once more.
+  local _wtry=1 _wce _wde _wlost
+  while :; do
+    _wce=0; _wde=0; _wlost=""
+    rm -rf "$stage"; mkdir -p "$stage/ce" "$stage/de" 2>>"$LOG"
+    [ -s "/data/system_ce/$uid/accounts_ce.db-wal" ] && _wce=1
+    [ -s "/data/system_de/$uid/accounts_de.db-wal" ] && _wde=1
+    cp -a "/data/system_ce/$uid/accounts_ce.db" "/data/system_ce/$uid/accounts_ce.db-wal" "$stage/ce/" 2>>"$LOG"
+    cp -a "/data/system_de/$uid/accounts_de.db" "/data/system_de/$uid/accounts_de.db-wal" "$stage/de/" 2>>"$LOG"
+    if [ "$_wde" = 1 ] && { [ ! -e "$stage/de/accounts_de.db-wal" ] || [ ! -s "/data/system_de/$uid/accounts_de.db-wal" ]; }; then _wlost=accounts_de.db-wal; fi
+    if [ "$_wce" = 1 ] && { [ ! -e "$stage/ce/accounts_ce.db-wal" ] || [ ! -s "/data/system_ce/$uid/accounts_ce.db-wal" ]; }; then _wlost=accounts_ce.db-wal; fi
+    [ -n "$_wlost" ] || break
+    if [ "$_wtry" = 2 ]; then
+      print -r -- "[roamd] OUT $(qn "$name") #sys accounts REFUSED -- $_wlost went away or was emptied during the copy, twice; keeping the previous head $(date)" >> "$LOG"
+      rm -rf "$stage"
+      return 4
+    fi
+    _wtry=2
+  done
   # NWP-20261118-03: the CE copy must be WHOLE (NWP-20261108-04's rule for a staged copy). The `-s` guard
   # below refuses only an EMPTY db. A cp cut short (ENOSPC on /data, CE storage going away at teardown)
   # leaves a NON-EMPTY short db or -wal that passes `-s`. The #743 count cannot read a torn db and fails open,
@@ -13253,11 +13695,17 @@ acct_seal() {
   # row. So each CE file that exists at the source must be staged at the source's byte size. A missing source
   # is not checked: no -wal is non-WAL mode, and a missing db is the `-s` guard's case. A source that grew
   # after the copy refuses too; the next seal retries.
-  for _wf in accounts_ce.db accounts_ce.db-wal; do
-    [ -e "/data/system_ce/$uid/$_wf" ] || continue
-    _wsrc=$(stat -c %s "/data/system_ce/$uid/$_wf" 2>/dev/null)
-    _wgot=$(stat -c %s "$stage/ce/$_wf" 2>/dev/null) || _wgot=0
-    if [ ! -f "$stage/ce/$_wf" ] || [ "$_wgot" != "$_wsrc" ]; then
+  # NWP-20261224-35: the DE files too. AMS deletes every CE account the DE db does not list, so a short DE copy in the
+  # store costs the account at the next sign-in.
+  for _wf in accounts_ce.db accounts_ce.db-wal accounts_de.db accounts_de.db-wal; do
+    case "$_wf" in
+      accounts_ce*) _wd="/data/system_ce/$uid"; _ws="$stage/ce" ;;
+      *)            _wd="/data/system_de/$uid"; _ws="$stage/de" ;;
+    esac
+    [ -e "$_wd/$_wf" ] || continue
+    _wsrc=$(stat -c %s "$_wd/$_wf" 2>/dev/null)
+    _wgot=$(stat -c %s "$_ws/$_wf" 2>/dev/null) || _wgot=0
+    if [ ! -f "$_ws/$_wf" ] || [ "$_wgot" != "$_wsrc" ]; then
       print -r -- "[roamd] OUT $(qn "$name") #sys accounts REFUSED -- $_wf copied short (${_wgot}B of ${_wsrc}B); keeping the previous head $(date)" >> "$LOG"
       rm -rf "$stage"
       return 4   # a refusal, in the shared vocabulary (_cause -> refused)
@@ -13281,7 +13729,14 @@ acct_seal() {
     rm -rf "$stage"
     return 4   # DIA-20260812-10 (#118): a refusal, in the shared vocabulary
   fi
-  # DIA-20260818-15 (#743): the check above tests BYTE SIZE, which cannot see the case the comment above
+  # NWP-20261224-35: and never a CE db without its DE half: AMS deletes every CE account the DE db does not list, so that
+  # pair costs every account at the next sign-in.
+  if [ ! -s "$stage/de/accounts_de.db" ]; then
+    print -r -- "[roamd] OUT $(qn "$name") #sys accounts REFUSED -- accounts_de.db missing/empty in the stage; keeping the previous head $(date)" >> "$LOG"
+    rm -rf "$stage"
+    return 4
+  fi
+  # DIA-20260818-15 (#743): the first of the two checks above tests BYTE SIZE, which cannot see the case the comment above
   # describes. SQLite never shrinks on row delete -- measured on lynx, 12288 bytes with one account and 12288
   # with none -- so a db whose account row was DESTROYED passes `-s` and seals straight over a good head. That
   # is what turned #732 from one bad session into an unrecoverable one (roam.log 2026-08-18: #sys head
@@ -13364,7 +13819,7 @@ $_sh}"
         if [ -z "$_case" ]; then
           print -r -- "[roamd] OUT $(qn "$name") #sys accounts: ZERO rows, and every one of the $_t arriving account(s) was signed out on purpose through Nowhere -- sealing the drop (dn-1025 #2) $(date)" >> "$LOG"
         else
-          print -r -- "[roamd] OUT $(qn "$name") #sys accounts REFUSED -- the staged accounts_ce.db has ZERO account rows but this profile arrived WITH an account, so sealing it would destroy the head PERMANENTLY (#743). Keeping the previous head. If you deliberately signed out, sign in again or the account returns at next login; case: $_case $(date)" >> "$LOG"
+          print -r -- "[roamd] OUT $(qn "$name") #sys accounts REFUSED -- the staged accounts_ce.db has ZERO account rows but this profile arrived WITH an account, so sealing it would destroy the head PERMANENTLY (#743). Keeping the previous head. If you deliberately signed out, sign in again or the account returns at next login (it does not return when the stored DE db does not list it: then #sys stays refused until an account is added); case: $_case $(date)" >> "$LOG"
           rm -rf "$stage"
           return 4
         fi
@@ -13378,6 +13833,63 @@ $_sh}"
         print -r -- "[roamd] OUT $(qn "$name") #sys accounts: $_arows row(s) staged (#743) $(date)" >> "$LOG"
         ;;
     esac
+  fi
+  # NWP-20270108-13: after a SHORT COPY at sign-in (the flag acct_reload writes) the session started with no account, and
+  # the check above stops refusing as soon as ANY account is added. So while the flag stands, compare the SETS, at every
+  # staged count: each stored account (the arrival record, taken from the held copy) must be staged again or carry a
+  # mark (signed out through Nowhere). It reads only the flag, because the .had_account write can have failed, and it
+  # judges by _stg. Every doubt refuses: a staged set that cannot be read, no record, a record that does not list
+  # every stored row (an account of another type has no hash). Counts and a case word only in the log, and no hash in an
+  # argv, as above.
+  local _shf="/data/system_ce/$uid/nowhere-acct-short" _sc="" _mn=0 _pn=no _ms=""
+  if [ -e "$_shf" ]; then
+    _arr="/data/system_ce/$uid/nowhere-acct-arrival"; _t=unknown; _stgc=unread
+    [ -z "$_stg" ] || _stgc=$(print -r -- "$_stg" | sed -n 1p)
+    if [ -z "$_stg" ]; then
+      _sc="unread"
+    elif [ ! -f "$_arr" ]; then
+      _sc="no record"
+    else
+      _t=$(sed -n 1p "$_arr" 2>/dev/null)
+      case "$_t" in ''|*[!0-9]*|0*) _t=unknown ;; esac
+      _mks="$_nl"
+      if _mf=$(acct_mark_file "$uid"); then
+        # An open journal: no mark is proof yet (RF-001 above). A sign-out opens the journal and THEN writes its mark; one
+        # that failed, and the chooser's sweep, withdraw the mark and THEN clear the journal. So a mark is settled only
+        # if ONE marks file stood while the journal was seen empty: a sign-out that opens and fails around the read
+        # leaves the journal empty at both checks, but it has replaced the file. Hence the file's identity (inode, size,
+        # times; the path is all that reaches the argv) on both sides of everything, and the journal on both sides of the
+        # read. A file that changed counts as an open journal; one that stat cannot identify holds no usable mark.
+        _ms=$(stat -c '%i %s %y %z' "$_mf" 2>/dev/null)   # the marks file, first
+        [ ! -s "$_mf.pending" ] || _pn=yes   # before the marks
+        [ ! -s "$_mf" ] || _mks="$_nl$(cat "$_mf" 2>/dev/null)$_nl"
+        [ ! -s "$_mf.pending" ] || _pn=yes   # after the marks
+        [ "$(stat -c '%i %s %y %z' "$_mf" 2>/dev/null)" = "$_ms" ] || _pn=yes   # the marks file, last
+        [ -n "$_ms" ] || _mks="$_nl"
+      fi
+      _sh="$_nl$(print -r -- "$_stg" | sed 1d)$_nl"
+      _i=0; _hn=0
+      while IFS= read -r _h; do
+        _i=$((_i + 1))
+        [ "$_i" = 1 ] && continue
+        _hn=$((_hn + 1))
+        case "$_h" in ''|'?') _sc="unmatched"; continue ;; esac
+        case "$_sh" in *"$_nl$_h$_nl"*) continue ;; esac
+        _mn=$((_mn + 1))
+        if [ "$_pn" = yes ]; then
+          _sc="${_sc:-pending}"
+        else
+          case "$_mks" in *"$_nl$_h$_nl"*) ;; *) _sc="${_sc:-missing}" ;; esac
+        fi
+      done < "$_arr"
+      [ "$_hn" = "$_t" ] || _sc="unmatched"
+    fi
+    if [ -n "$_sc" ]; then
+      print -r -- "[roamd] OUT $(qn "$name") #sys accounts REFUSED -- the account dbs came down as a short copy at this sign-in, so the stored accounts are kept until each is signed in again or signed out through Nowhere: $_t stored, $_stgc staged, $_mn stored but not staged; case: $_sc (NWP-20270108-13) $(date)" >> "$LOG"
+      rm -rf "$stage"
+      return 4
+    fi
+    _sh=""; _mks=""
   fi
   # DIA-20260812-05: backstop, not a stopwatch -- see the note at the #apps ladder.
   # NWP-20260908-01: pinned OFF -- see the note in _push. The #sys stage is `ce`/`de`, not app packages.
@@ -13426,6 +13938,8 @@ $_sh}"
       fi
     fi
   fi
+  # NWP-20270108-13: the head now holds what this session holds, so later saves are judged as in any other session.
+  [ "$r" != 0 ] || rm -f "$_shf" 2>>"$LOG"
   return "$r"
 }
 
@@ -13470,8 +13984,8 @@ acct_restore() {
   { [ -f "$hold/ce/accounts_ce.db" ] || [ -f "$hold/de/accounts_de.db" ]; } || { rm -rf "$hold"; return 0; }
   # DIA-20260804-08: a hold with only the DE half carries NO account -- the row lives in CE. That combination
   # means a previous logoff sealed a short #sys (see acct_seal, now refused there). Say so loudly instead of
-  # staging it silently: placing DE-only later logs a cheerful "placed + reloaded" while the profile comes back
-  # signed out, which is exactly how this hid.
+  # staging it silently: placing DE-only later logged a cheerful "placed + reloaded" while the profile came back
+  # signed out, which is exactly how this hid. (acct_reload places nothing from such a hold since NWP-20261224-35.)
   if [ ! -s "$hold/ce/accounts_ce.db" ]; then
     print -r -- "[roamd] IN $(qn "$name") #sys accounts hold has NO CE half (accounts_de.db only) -- the sealed head carries no account row; this profile WILL come back signed out $(date)" >> "$LOG"
   fi
@@ -13485,34 +13999,49 @@ acct_restore() {
 # then lay the restored dbs down; then `reload-user` re-opens + re-reads + re-validates + broadcasts ACCOUNTS_CHANGED.
 # cmd stdio -> /dev/null (su:s0 cmd fd denial). No hold -> nothing to do.
 acct_reload() {
-  local uid="$1" hold="/data/nowhere/acct-hold-$uid" pce=no pde=no pcs=no _acf _acs
+  local uid="$1" hold="/data/nowhere/acct-hold-$uid" pce=no pde=no pcs=no _acf _acs _acn _act
   [ -d "$hold" ] || return 0
   cmd account detach-user "$uid" </dev/null >/dev/null 2>&1
+  # NWP-20261224-35: the two dbs go down as a PAIR, whole, or not at all.
+  # (a) AMS lists a user's accounts from the DE db and, at reload-user, deletes every CE account it does not find there
+  #     (syncDeCeAccountsLocked). A whole CE db beside a short DE one so ends row-empty, and the stored account with it at
+  #     the next seal.
+  # (b) Since Android 17 QPR2 AccountsDb (ensureCeAccountExistsLocked) writes a CE row WITHOUT its password for an
+  #     account it finds in the DE db alone, at that account's next token or user-data write. A DE db without its CE
+  #     half so becomes a non-zero count that passes acct_seal's zero-rows guard.
+  # So a hold with no CE db places nothing (the profile is signed out either way: the credentials live in CE), and a
+  # short copy of either file removes BOTH live dbs, so AMS opens a fresh, empty pair at reload-user.
+  # ONE EXCEPTION: a hold with a CE db and no DE db still places the CE db. Case (a) then empties the live copy, and the
+  # row count below, read from the hold, keeps the guard armed. acct_seal never stores such a pair.
   if [ -f "$hold/ce/accounts_ce.db" ]; then
     pce=yes
     rm -f "/data/system_ce/$uid/accounts_ce.db-wal" "/data/system_ce/$uid/accounts_ce.db-shm" 2>>"$LOG"
     cp -a "$hold"/ce/accounts_ce.db* "/data/system_ce/$uid/" 2>>"$LOG"
-    # NWP-20261118-09: the copy must land WHOLE before the row count below trusts it. A short copy (ENOSPC) left a
+    if [ -f "$hold/de/accounts_de.db" ]; then
+      pde=yes
+      rm -f "/data/system_de/$uid/accounts_de.db-wal" "/data/system_de/$uid/accounts_de.db-shm" 2>>"$LOG"
+      cp -a "$hold"/de/accounts_de.db* "/data/system_de/$uid/" 2>>"$LOG"
+    fi
+    # NWP-20261118-09: the copy must land WHOLE before anything below trusts it. A short copy (ENOSPC) left a
     # torn accounts_ce.db or -wal: AMS's reopen can replace a corrupt db with a fresh row-empty one, and SQLite drops a
-    # torn WAL tail, so the count read a CONFIRMED zero, disarmed the #743 guard, and the next seal pushed the
-    # row-empty db over the stored account. So every file the hold carries must be here at its own size. On the first
-    # miss the placed files go, so AMS opens a fresh db at reload-user (never a torn one) and acct_seal can never seal
-    # a torn file; pcs=yes keeps the guard ARMED below. pce goes to no, so the GRANT line and the no-CE WARNING say so.
-    for _acf in "$hold"/ce/accounts_ce.db*; do
+    # torn WAL tail. So every file the hold carries must be here at its own size. On the first miss the placed files
+    # go, so AMS never opens a torn one and acct_seal can never seal one; pcs=yes keeps the guard ARMED below. pce goes
+    # to no, so the GRANT line and the no-CE WARNING say so. (NWP-20261224-35: the DE files too.)
+    for _acf in "$hold"/ce/accounts_ce.db* "$hold"/de/accounts_de.db*; do
       [ -e "$_acf" ] || continue
+      case "$_acf" in
+        "$hold"/ce/*) _acn=accounts_ce.db; _act=$(stat -c %s "/data/system_ce/$uid/${_acf##*/}" 2>/dev/null) ;;
+        *)            _acn=accounts_de.db; _act=$(stat -c %s "/data/system_de/$uid/${_acf##*/}" 2>/dev/null) ;;
+      esac
       _acs=$(stat -c %s "$_acf" 2>/dev/null)
-      case "$_acs" in ""|*[!0-9]*) ;; *) [ "$_acs" = "$(stat -c %s "/data/system_ce/$uid/${_acf##*/}" 2>/dev/null)" ] && continue ;; esac
-      pce=no; pcs=yes
+      case "$_acs" in ""|*[!0-9]*) ;; *) [ "$_acs" = "$_act" ] && continue ;; esac
+      pce=no; pde=no; pcs=yes
       rm -f "/data/system_ce/$uid/"accounts_ce.db* 2>>"$LOG"
-      print -r -- "[roamd] GRANT $(qn "$name") #sys WARNING: accounts_ce.db copied short for user $uid -- removed it, the guard stays armed $(date)" >> "$LOG"
+      rm -f "/data/system_de/$uid/"accounts_de.db* 2>>"$LOG"
+      print -r -- "[roamd] GRANT $(qn "$name") #sys WARNING: $_acn copied short for user $uid -- removed both account dbs, the guard stays armed $(date)" >> "$LOG"
       break
     done
     chown system:system "/data/system_ce/$uid/"accounts_ce.db* 2>>"$LOG"; restorecon "/data/system_ce/$uid/"accounts_ce.db* 2>>"$LOG"
-  fi
-  if [ -f "$hold/de/accounts_de.db" ]; then
-    pde=yes
-    rm -f "/data/system_de/$uid/accounts_de.db-wal" "/data/system_de/$uid/accounts_de.db-shm" 2>>"$LOG"
-    cp -a "$hold"/de/accounts_de.db* "/data/system_de/$uid/" 2>>"$LOG"
     chown system:system "/data/system_de/$uid/"accounts_de.db* 2>>"$LOG"; restorecon "/data/system_de/$uid/"accounts_de.db* 2>>"$LOG"
     # DIA-20260802-06: strip the STALE authenticator-uid meta from the restored DE db. A roamed account carries the
     # OLD device/user's authenticator uid (TABLE_META key auth_uid_for_type:<type>), which is never an installed uid
@@ -13531,7 +14060,8 @@ acct_reload() {
     # purpose: a fallback that only works on userdebug is the disease, not a safety net.
   fi
   cmd account reload-user "$uid" </dev/null >/dev/null 2>&1
-  rm -rf "$hold"
+  # NWP-20261224-35: the hold goes at the END of this function: the row count below reads it, and while it exists
+  # acct_seal refuses (PENDING-PLACEMENT), so no seal runs before the guard is armed.
   # DIA-20260804-08: report what was ACTUALLY placed. This line used to print unconditionally -- including when
   # neither db was in the hold -- so a profile that came back with no account still logged a clean "placed +
   # reloaded", and the failure was invisible until someone compared file mtimes by hand. ce=NO is the one that
@@ -13541,7 +14071,7 @@ acct_reload() {
   # DIA-20260818-15 (#743): remember that THIS profile arrived with an account, so the logoff guard can refuse a
   # rowless db instead of sealing it over a good head. The marker is the cheap proxy for "the store head holds an
   # account" -- the honest test would be reading that head, which costs a restore we already did right here.
-  # Only ce=yes counts: the account ROW lives in the CE db, so a de-only placement is already signed out.
+  # Only ce=yes counts: the account ROW lives in the CE db, so a hold with only the DE half (which places nothing) is already signed out.
   # NWP-20260903-14: PLACEMENT IS NOT POSSESSION. This used to mark on `pce = yes` alone -- i.e. on a CE db
   # FILE having been copied -- but AMS creates accounts_ce.db at unlock, so a profile that has NEVER held an
   # account still seals a valid, ROW-EMPTY db, still gets it placed, and so still got marked. The logoff
@@ -13564,10 +14094,16 @@ acct_reload() {
   # count, then one mark hash per Google row (format and home: the choices above acct_mark_file). Written only where
   # .had_account is, from a CONFIRMED positive count; every other outcome below removes it, so a record never
   # describes an older placement. Counts only in the log: never a name, never a hash.
+  # NWP-20261224-35: the rows are counted in the HOLD's CE db, the copy the store gave us, never in the live one. AMS has
+  # reopened the live one by now, and an account it dropped there (no DE row, no authenticator yet) would read as a
+  # CONFIRMED zero, disarm the guard and let the next seal store the empty db.
   _arr="/data/system_ce/$uid/nowhere-acct-arrival"
+  # NWP-20270108-13: the short-copy flag, beside the record. Every placement decides anew.
+  _shf="${_arr%-arrival}-short"
+  rm -f "$_shf" 2>>"$LOG"
   if [ "$pce" = yes ]; then
     _prows=-1
-    [ -x /system/bin/nowhere_db_fix ] && _prows=$(/system/bin/nowhere_db_fix accounts-count "/data/system_ce/$uid/accounts_ce.db" 2>>"$LOG" | tr -cd "0-9-")
+    [ -x /system/bin/nowhere_db_fix ] && _prows=$(/system/bin/nowhere_db_fix accounts-count "$hold/ce/accounts_ce.db" 2>>"$LOG" | tr -cd "0-9-")
     case "$_prows" in
       0)
         rm -f "$STATE/.had_account" 2>>"$LOG"
@@ -13591,7 +14127,7 @@ acct_reload() {
         ( : > "$STATE/.had_account" ) 2>>"$LOG"
         [ -e "$STATE/.had_account" ] || print -r -- "[roamd] GRANT $(qn "$name") #sys could NOT write .had_account -- the #743 guard is DISARMED this session (NWP-20261123-19) $(date)" >> "$LOG"
         _agt=""
-        _agl=$([ -x /system/bin/nowhere_db_fix ] && /system/bin/nowhere_db_fix accounts-google "/data/system_ce/$uid/accounts_ce.db" 2>>"$LOG") && _agt=$(print -r -- "$_agl" | sed -n 1p)
+        _agl=$([ -x /system/bin/nowhere_db_fix ] && /system/bin/nowhere_db_fix accounts-google "$hold/ce/accounts_ce.db" 2>>"$LOG") && _agt=$(print -r -- "$_agl" | sed -n 1p)
         case "$_agt" in
           ""|*[!0-9]*)
             rm -f "$_arr" 2>>"$LOG"
@@ -13611,14 +14147,41 @@ acct_reload() {
         _agl=""
         ;;
     esac
-  # NWP-20261118-09: a short CE copy is a doubt, and every doubt keeps the guard ARMED (the unreadable-count arm).
+  # NWP-20261118-09: a short copy of either db is a doubt, and every doubt keeps the guard ARMED (the unreadable-count arm).
+  # NWP-20270108-13: .had_account alone refuses only ZERO rows, so ANY account added in this session (a different one, or
+  # one an app registers by itself) would replace every stored account. So this arm also records the stored accounts,
+  # from the held copy (whole, and still there), and sets the short-copy flag: acct_seal then compares the two sets.
+  # Only a CONFIRMED zero (the store held no account) sets no flag. An unreadable copy, or a record that cannot be
+  # written, sets the flag without a record, and acct_seal refuses every save. The flag goes down before the record.
   elif [ "$pcs" = yes ]; then
     mkdir -p "$STATE" 2>>"$LOG"
     ( : > "$STATE/.had_account" ) 2>>"$LOG"
     rm -f "$_arr" 2>>"$LOG"
-    print -r -- "[roamd] GRANT $(qn "$name") #sys arrival record: unavailable (NWP-20261104-05) $(date)" >> "$LOG"
+    _agt=""; _agk=""
+    _agl=$([ -x /system/bin/nowhere_db_fix ] && /system/bin/nowhere_db_fix accounts-google "$hold/ce/accounts_ce.db" 2>>"$LOG") && _agt=$(print -r -- "$_agl" | sed -n 1p)
+    if [ "$_agt" != 0 ]; then
+      if ( umask 077; ( : > "$_shf" ) ) 2>>"$LOG"; then chmod 600 "$_shf" 2>>"$LOG"; fi
+      [ -e "$_shf" ] || print -r -- "[roamd] GRANT $(qn "$name") #sys could NOT write the short-copy flag -- the short-copy check is off this session (NWP-20270108-13) $(date)" >> "$LOG"
+      case "$_agt" in
+        ""|*[!0-9]*) ;;
+        *)
+          if ( umask 077; { print -r -- "$_agt"; print -r -- "$_agl" | sed 1d | acct_mark_hashes; } > "$_arr" ) 2>>"$LOG"; then
+            chmod 600 "$_arr" 2>>"$LOG"
+            _agk=$(print -r -- "$_agl" | sed 1d | grep -c '')
+          else
+            rm -f "$_arr" 2>>"$LOG"
+          fi
+          ;;
+      esac
+    fi
+    _agl=""
+    if [ -n "$_agk" ]; then
+      print -r -- "[roamd] GRANT $(qn "$name") #sys arrival record: $_agt row(s), $_agk Google, from the held copy (NWP-20270108-13) $(date)" >> "$LOG"
+    else
+      print -r -- "[roamd] GRANT $(qn "$name") #sys arrival record: unavailable (NWP-20261104-05) $(date)" >> "$LOG"
+    fi
     if [ -e "$STATE/.had_account" ]; then
-      print -r -- "[roamd] GRANT $(qn "$name") #sys short CE copy -- marking .had_account so the next seal cannot replace the stored account (NWP-20261118-09) $(date)" >> "$LOG"
+      print -r -- "[roamd] GRANT $(qn "$name") #sys short account db copy -- marking .had_account so the next seal cannot replace the stored account (NWP-20261118-09) $(date)" >> "$LOG"
     else
       print -r -- "[roamd] GRANT $(qn "$name") #sys could NOT write .had_account -- the #743 guard is DISARMED this session (NWP-20261123-19) $(date)" >> "$LOG"
     fi
@@ -13627,6 +14190,7 @@ acct_reload() {
     rm -f "$_arr" 2>>"$LOG"
     print -r -- "[roamd] GRANT $(qn "$name") #sys arrival record: unavailable (NWP-20261104-05) $(date)" >> "$LOG"
   fi
+  rm -rf "$hold"
 }
 
 ACCT_USERS_ROOT="${ACCT_USERS_ROOT:-/data/system/users}"           # overridable for test-acct-authenticator-wait.sh only, as DE_SYS_ROOT is
@@ -14850,6 +15414,7 @@ case "$op" in
     rm -rf "$STATE/recsnap.$uid" 2>/dev/null   # NWP-20270104-04: a recycled uid's record base snapshot never reaches this session's recbase
     case "${NOWHERE_CONVERGE:-}" in measure) _recsnap=1 ;; esac   # NWP-20270105-03: snapshot now, grantTail sends recbase after home
     rm -rf "$STATE/.homesnap.$uid" "$STATE/.homesnap.$uid.new" "$STATE/.homesnap.$uid.w" 2>/dev/null   # NWP-20270105-04: a recycled uid never compares against another session's home rows
+    rm -f "$STATE/.cutoff.$uid.bootwoke" 2>/dev/null   # NWP-20270108-16: a recycled uid never counts another session's woken apps
     # NWP-20260923-02: ONE deadline for every heal in this sign-in. The vault and #de restores each fetch what
     # their head still carries deferred (core/agent/media_heal.go), and the daemon's 60-minute ceiling covers
     # this whole op, so the heals share 40 minutes from here rather than taking a budget each. What is left at
@@ -15737,19 +16302,21 @@ case "$op" in
     # error, where the passphrase may well be the right one -- the
     # chooser abandons this uid for good: it only calls removeUser (stopRoamUser), which runs no CLEAN-STORAGE,
     # and every retry creates a NEW user. So if the framework's own delete of users/<uid> is skipped or fails,
-    # either file survives the sign-in and the power-off. Both are removed HERE, after the verdict, because every
+    # either file survives the sign-in and the power-off. All are removed HERE, after the verdict, because every
     # outcome of this op passes this point. The verdict is the OK branch's own _inres, never a re-read of $RES:
     # the agent deletes $RES the moment it reads a reply, so a re-read can find it gone and take a landed sign-in
-    # for one that did not land. Only those two files, and only if they exist: this never creates anything. A
+    # for one that did not land. Only these three files, and only if they exist: this never creates anything. A
     # SettingsProvider write pending at this point, or an SSAID minted before removeUser runs, puts
     # settings_ssaid.xml back -- SettingsState writes its whole map, the userkey included -- and only the
     # framework's own delete and the boot backstops remain for that. Not on OK -- the framework reads the seed
     # later, and settings_ssaid.xml is then the session's own. It cannot reach a live session's files: $uid is
     # always the user the chooser created for THIS attempt (its one ROAM-IN sender passes createRoamUser's new
     # id).
+    # NWP-20261224-35: and settings_ssaid.xml.fallback, the copy of that file SettingsProvider writes for every user since
+    # Android 17 QPR2. A copy taken after the seed was consumed holds the same userkey.
     case "$_inres" in
       OK*) ;;
-      *) for _sf in nowhere-ssaid-seed settings_ssaid.xml; do
+      *) for _sf in nowhere-ssaid-seed settings_ssaid.xml settings_ssaid.xml.fallback; do
            _seed="/data/system/users/$uid/$_sf"
            [ -e "$_seed" ] || continue
            _what="$_sf"; [ "$_sf" = nowhere-ssaid-seed ] && _what="SSAID seed"
@@ -16564,6 +17131,36 @@ EOF_MT
     unset _mxh
     exit 0
     ;;
+  bootexits)
+    # NWP-20270108-16: how many of the apps that this session's boot wake woke have ended since the sign-in, and why, for
+    # REPORT-ISSUE. LOCAL op -- the session's woke list, one dumpsys, no store, writes nothing but $RES and $LOG. It
+    # never calls bootwake_list, whose pm reads take longer than this op has and which writes the live wake's scratch.
+    # No list (no wake has run, or its append failed) is ERR-NOLIST, never zero apps. The names go to the agent only: its
+    # reply is one line of counts (parseBootExits), so neither $RES nor the log line names an app. dumpsys's stderr goes
+    # to /dev/null, never $LOG (the gmsexits arm says why).
+    # ⚠ RENAME INTO $RES, never write in place, and read the log line's reply from $RES.part BEFORE the mv: the uiderrors
+    # arm above says why for both.
+    # A list that could not be read in full ends the group before the dump: with no nowhere-dump-rc line the agent answers
+    # ERR-DUMP, never the low counts of a short list. An empty list is a good read.
+    if [ -f "$STATE/.cutoff.$uid.bootwoke" ]; then
+      { printf 'nowhere-now=%s %s\n' "$(date +%s)" "$(date '+%Y-%m-%d %H:%M:%S')"
+        printf 'nowhere-session=%s\n' "$(stat -c %Y "$STATE/.roamsession" 2>/dev/null)"
+        awk 'NF && !seen[$0]++ { print "nowhere-pkg=" $0 }' "$STATE/.cutoff.$uid.bootwoke" 2>/dev/null || exit 1
+        dumpsys activity exit-info </dev/null 2>/dev/null
+        printf '\nnowhere-dump-rc=%s\n' "$?"
+      } | "$AGENT" bootexits "$uid" > "$RES.part" 2>>"$LOG" \
+        || echo "ERR-READ the agent exited non-zero" > "$RES.part"
+      [ -s "$RES.part" ] || echo "ERR-READ the agent printed nothing" > "$RES.part"
+    else
+      echo "ERR-NOLIST" > "$RES.part"
+    fi
+    chmod 600 "$RES.part" 2>>"$LOG"
+    _beh=$(head -n 1 "$RES.part" 2>/dev/null | cut -c1-160)
+    mv -f "$RES.part" "$RES" 2>>"$LOG"
+    echo "[roamd] bootexits -> $_beh $(date)" >> "$LOG"
+    unset _beh
+    exit 0
+    ;;
   healthprobe)
     # NWP-20261201-08: one read of the process table for the login daemon's health checks; why it is here and on the
     # RO lane is above the allowlist. The agent reduces the dump to numbers and one state token, so no app name reaches $RES.
@@ -16698,6 +17295,11 @@ EOF_MT
     pkg="$srcunit"
     # NWP-20261014-20: the Android package grammar (pkgname_ok, the same check as validPkgName in pkgname.go).
     pkgname_ok "$pkg" || { echo "[roamd] materializeapp bad pkg $(date)" >> "$LOG"; echo "ERR-PKG" > "$RES"; chmod 600 "$RES"; exit 0; }
+    # NWP-20270107-36 (h55 #4): the sign-in could not park this app's data, so an install would lose it. Refused before
+    # anything is fetched, removed or staged; a staged set is left to the daemon's removal, as a refused stage is.
+    if od_unparked_has "$pkg"; then
+      echo "[roamd] materializeapp REFUSED: the sign-in could not park this app's data -- not installed this session (NWP-20270107-36) $(date)" >> "$LOG"; echo "ERR-UNPARKED" > "$RES"; chmod 600 "$RES"; exit 0
+    fi
     # A FIDO2-2FA identity DROPPED its pass-only vault slot at enrollment, so name#apps opens only via the fido2
     # keyslot -- which needs the login-cached hmac (the `out` and
     # `fido2-enroll` ops hold it in _fh_v the same way, staged per agent call). Without
@@ -16804,6 +17406,15 @@ EOF_MT
     # NWP-20261014-20: the Android package grammar (pkgname_ok, the same check as validPkgName in pkgname.go).
     pkgname_ok "$pkg" || { echo "[roamd] stageapp bad pkg $(date)" >> "$LOG"; echo "ERR-PKG" > "$RES"; chmod 600 "$RES"; exit 0; }
     STAGE="/data/nowhere/fetchapp/$pkg"
+    # NWP-20270107-36 (h55 #4): the same refusal for a store Get, but only when the app has no code for this user: an
+    # install over an app that has code loses nothing, and the list can name an app the image ships (NWP-20261129-27).
+    # The question is od_block_installed's; no answer is no code.
+    # NWP-20261224-45: first try to park that data here (od_park_listed), for the sign-in never tries for an app with no
+    # keep line. Only when that fails is the Get refused, with its own reply: ERR-STAGE is also a failed copy, and the
+    # store app says this refusal in words.
+    if od_unparked_has "$pkg" && [ -z "$(timeout -k 2 20 pm path --user "$uid" "$pkg" </dev/null 2>/dev/null)" ] && ! od_park_listed "$pkg"; then
+      rm -rf "$STAGE"; echo "[roamd] stageapp REFUSED: this app's data could not be parked -- not installed (NWP-20270107-36) $(date)" >> "$LOG"; echo "ERR-UNPARKED" > "$RES"; chmod 600 "$RES"; exit 0
+    fi
     CHOOSERU="$USERDIR/com.nowhere.chooser/files"   # $USERDIR=/data/user/$uid -- the ROAMED user
     APPCODE="$CHOOSERU/.appcode"
     # NWP-20261130-03: a store Get installs what this op stages, and the app is launchable the moment it lands, so a
@@ -17077,6 +17688,14 @@ EOF_MT
       echo "[roamd] seedssaid removing stale ssaid from a recycled user id $uid $(date)" >> "$LOG"
       rm -f "$_stale" 2>>"$LOG"
     fi
+    # NWP-20261224-35: and SettingsProvider's own copy of it. Since Android 17 QPR2 a daily job, which runs only while
+    # charging, copies it for every user, and a user's creation reschedules that job. A recycled id's copy holds the previous profile's userkey, and SettingsProvider reads it when
+    # settings_ssaid.xml does not parse. A copy that stays is logged, not a refusal: with no settings_ssaid.xml the
+    # framework never opens it, so the seed below is still consumed.
+    if [ -e "$_stale.fallback" ] || [ -L "$_stale.fallback" ]; then
+      rm -f "$_stale.fallback" 2>>"$LOG"
+      { [ -e "$_stale.fallback" ] || [ -L "$_stale.fallback" ]; } && echo "[roamd] seedssaid user $uid: the stale settings_ssaid.xml.fallback could NOT be removed (NWP-20261224-35) $(date)" >> "$LOG"
+    fi
     # NWP-20261127-10: read it back. rm can fail (a directory at that name, a sepolicy that allows the seed's
     # write but not this unlink, an I/O error), and a surviving file makes SettingsProvider load the PREVIOUS
     # profile's key: every app takes its ANDROID_ID. Refuse and stage nothing; the chooser and the agent treat any
@@ -17126,7 +17745,8 @@ EOF_MT
     # on its own non-OK verdicts, but the agent-side outcomes in which `in` never runs or its OK is overturned reach
     # only the gate's stopRoamUser, a bare removeUser. After that removeUser returns, the gate sends DROP-SSAID, and
     # the daemon runs this op (it refuses the uid of a live or cold-locked session first). The name slot is "x".
-    # Exactly the two files, nothing else: never create users/<uid>, never follow a link at it (rm -f of a link entry
+    # Since NWP-20261224-35 also settings_ssaid.xml.fallback, SettingsProvider's own copy (Android 17 QPR2).
+    # Exactly those files, nothing else: never create users/<uid>, never follow a link at it (rm -f of a link entry
     # removes the link, not its target). Not covered: a framework write that re-creates a file after this rm.
     # The uid checks come in this order: mksh reads a non-number in [ -ge ] as 0, silently.
     case "$uid" in ''|*[!0-9]*) echo "ERR-UID" > "$RES"; chmod 600 "$RES"; exit 0;; esac
@@ -17138,7 +17758,7 @@ EOF_MT
     fi
     _dsn=0; _dss=0
     if [ -d "$_dsd" ]; then
-      for _dsf in nowhere-ssaid-seed settings_ssaid.xml; do
+      for _dsf in nowhere-ssaid-seed settings_ssaid.xml settings_ssaid.xml.fallback; do
         [ -e "$_dsd/$_dsf" ] || [ -L "$_dsd/$_dsf" ] || continue
         rm -f "$_dsd/$_dsf" 2>/dev/null
         if [ -e "$_dsd/$_dsf" ] || [ -L "$_dsd/$_dsf" ]; then _dss=$((_dss + 1)); else _dsn=$((_dsn + 1)); fi
@@ -17723,13 +18343,14 @@ $pkg
     _odt4=$(_ms 2>/dev/null)
     if [ "$_odcode" = no ]; then
       echo "[roamd] odrestore $pkg -> no code for user $uid yet: grant, a11y, autofill and Keystore steps left to its install (NWP-20261122-03) $(date)" >> "$LOG"
-      _odt5=$_odt4; _odt6=$_odt4; _odt7=$_odt4; _odt8=$_odt4; _odt11=$_odt4
+      _odt5=$_odt4; _odt6=$_odt4; _odt7=$_odt4; _odt8=$_odt4; _odt11=$_odt4; _odt12=$_odt4
     else
       grant_perms_for "$uid" "$pkg" "$_first" ${odbatch:+"$odbatch"}
       _odt5=$(_ms 2>/dev/null)
       a11y_apply "$uid" "$pkg"  # NWP-20261108-18: Q024 -- this app's carried a11y entries, once per session (.a11ydone)
       _odt6=$(_ms 2>/dev/null)
       autofill_apply "$uid" "$pkg"  # NWP-20261112-12: Q078 -- this app's carried autofill service, once per session (.autofilldone)
+      _odt12=$(_ms 2>/dev/null)
       compstate_apply "$uid" "$pkg"  # NWP-20261230-06: this app's carried component state, before its bootwake, once per session (.compdone)
       _odt7=$(_ms 2>/dev/null)
       # Once per package per session because this op runs again at every update of the app (the heal sends it on every
@@ -17855,7 +18476,7 @@ $pkg
     _odrep=ERR; _odr=; read -r _odr 2>/dev/null < "$RES"
     case "$_odr" in "OK NOSRC") _odrep=NOSRC ;; OK*) _odrep=OK ;; ERR-NOTREADY) _odrep=NOTREADY ;; esac
     _odpos=one; [ -n "$odbatch" ] && _odpos="$_odbi/$_odbn"
-    echo "[roamd] odrestore steps user $uid $_odpos: stop=$(( ${_odt2:-0} - ${_odt1:-0} )) copy=$(( ${_odt3:-0} - ${_odt2:-0} )) pmread=$(( ${_odt4:-0} - ${_odt3:-0} )) grant=$(( ${_odt5:-0} - ${_odt4:-0} )) shared3=${GPF3_MS}:${GPF3_SRC} a11y=$(( ${_odt6:-0} - ${_odt5:-0} )) autofill=$(( ${_odt7:-0} - ${_odt6:-0} )) keystore=$(( ${_odt8:-0} - ${_odt7:-0} )) shortcut=$(( ${_odt11:-0} - ${_odt8:-0} )) ext=$(( ${_odt9:-0} - ${_odt11:-0} )) total=$(( ${_odt10:-0} - ${_odt0:-0} )) code=${_odcode:-unknown} reply=$_odrep (NWP-20261202-16) $(date)" >> "$LOG"
+    echo "[roamd] odrestore steps user $uid $_odpos: stop=$(( ${_odt2:-0} - ${_odt1:-0} )) copy=$(( ${_odt3:-0} - ${_odt2:-0} )) pmread=$(( ${_odt4:-0} - ${_odt3:-0} )) grant=$(( ${_odt5:-0} - ${_odt4:-0} )) shared3=${GPF3_MS}:${GPF3_SRC} a11y=$(( ${_odt6:-0} - ${_odt5:-0} )) autofill=$(( ${_odt12:-0} - ${_odt6:-0} )) compstate=$(( ${_odt7:-0} - ${_odt12:-0} )) keystore=$(( ${_odt8:-0} - ${_odt7:-0} )) shortcut=$(( ${_odt11:-0} - ${_odt8:-0} )) ext=$(( ${_odt9:-0} - ${_odt11:-0} )) total=$(( ${_odt10:-0} - ${_odt0:-0} )) code=${_odcode:-unknown} reply=$_odrep (NWP-20261202-16) $(date)" >> "$LOG"
     ;;
   silence-alarm)
     # NWP-20260913-07 (#151): stop the clock app that is ringing inside the roamed session, on behalf of the
@@ -18217,6 +18838,13 @@ $pkg
               { cat "$_bf" >> "$STATE/restore-receipts/converge.woke" && chmod 600 "$STATE/restore-receipts/converge.woke"; } 2>/dev/null \
                 || echo "[roamd] bootwake user $uid: the woke list was not written (NWP-20261230-02) $(date)" >> "$LOG" ;;
           esac
+          # BOOTWOKE-BEGIN (NWP-20270108-16): the packages this pass sent the boot broadcasts to, kept for the session, so
+          # that an issue report can count how many of them ended (the bootexits op). Never flag-gated, unlike
+          # converge.woke above. An empty pass makes an empty file: a wake ran and woke nothing. 0600 by the umask
+          # above. A failed append removes the file, so the report says that it has no list, never a count that is too
+          # low. The reap's .cutoff.<uid>.* removal takes it.
+          { cat "$_bf" >> "$STATE/.cutoff.$uid.bootwoke" || rm -f "$STATE/.cutoff.$uid.bootwoke"; } 2>/dev/null
+          # BOOTWOKE-END
           rm -f "$_bf" "$_bf.u" "$_bf.form" "$_bf.out"   # the scratch goes at the end too
           # NWP-20261210-16: read the stopped flags back once both passes are done (cutoff_run ends in `wait`). This is
           # evidence for the backlog row's handset proof, not a gate: nothing but the log line reads these counts. It

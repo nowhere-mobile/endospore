@@ -1,0 +1,17 @@
+    static void quietSessionReceivers(Context ctx) {
+        try {
+            final android.os.UserManager um = ctx.getSystemService(android.os.UserManager.class);
+            final android.content.ComponentName cn = new android.content.ComponentName(
+                    "com.android.messaging", "com.android.messaging.receiver.SmsReceiver");
+            final int[] n = sessionReceiversOff(android.os.UserHandle.myUserId(), () -> {
+                final java.util.List<Integer> ids = new java.util.ArrayList<>();
+                for (android.os.UserHandle u : um.getUserHandles(false)) if (um.isUserRunning(u)) ids.add(u.getIdentifier());
+                return ids;
+            }, uid -> ctx.createContextAsUser(android.os.UserHandle.of(uid), 0).getPackageManager().getComponentEnabledSetting(cn),
+            uid -> ctx.createContextAsUser(android.os.UserHandle.of(uid), 0).getPackageManager().setComponentEnabledSetting(cn,
+                    android.content.pm.PackageManager.COMPONENT_ENABLED_STATE_DISABLED, android.content.pm.PackageManager.DONT_KILL_APP));
+            if (n[0] + n[1] > 0) android.util.Log.i("NowhereChooser", "session Messaging receiver: off=" + n[0] + " failed=" + n[1]);
+        } catch (Throwable t) {
+            android.util.Log.w("NowhereChooser", "session Messaging receiver: off=0 failed=1");
+        }
+    }

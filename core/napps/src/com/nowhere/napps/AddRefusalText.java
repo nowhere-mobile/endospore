@@ -6,7 +6,8 @@ package com.nowhere.napps;
  *
  * ERR-OVERPLAN (bare, or with its "short= used= covered= add=" numbers) is said in words: the profile is over its
  * storage plan, and freeing space or buying more storage lets it add apps (decision 2026-11-18, #2: an over-plan
- * profile adds no apps). The numbers are never shown. Every other reply keeps the text addOutcome gave before.
+ * profile adds no apps). The numbers are never shown. ERR-UNPARKED (NWP-20261224-45) is said in words too.
+ * Every other reply keeps the text addOutcome gave before.
  */
 final class AddRefusalText {
     private AddRefusalText() {}
@@ -21,6 +22,11 @@ final class AddRefusalText {
         } else if ("ERR-NOSIGNER".equals(r)) {
             // NWP-20261030-05: the store refuses an entry that names no publisher signature.
             s = "Couldn't add " + label + " — its store entry names no publisher signature to check it against, so it isn't installed.";
+        } else if ("ERR-UNPARKED".equals(r)) {
+            // NWP-20261224-45: the profile holds data of this app that roamd could not set aside, and an install would
+            // erase it. It does not say "sign out and in": that cannot help an app that is not kept. Drafted words,
+            // for Chester to check on the release candidate (decision 2026-11-20).
+            s = "Couldn't add " + label + " — this profile still holds data from it that couldn't be set aside. Installing it now would erase that data, so it isn't installed and the data is kept.";
         } else {
             // Name the cause the daemon gave. #140: a screen that cannot say what failed invents a
             // reason, and the invented one is usually an accusation aimed at the user.

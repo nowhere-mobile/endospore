@@ -89,7 +89,8 @@ expected_table() {
 FNS="sroam_list_path sroam_row_ok sroam_tiles_valid sroam_record_line sroam_merge_tiles sroam_seal_capture sroam_surface"
 
 # make_lib <roamd> <dest>: the functions by anchor, and the settings stub. Its directory holds <scope>.<key> files, an
-# absent file reads as `null`, as `settings get` prints for a row never set, and each read is recorded.
+# absent file reads as `null`, as `settings get` prints for a row never set, and each read is recorded. A marker file
+# fail.<scope>.<key> makes that key's read fail: nothing printed, status 1 (NWP-20270107-28).
 make_lib() {
   local f="$1" dest="$2" fn body
   : > "$dest"
@@ -102,6 +103,7 @@ make_lib() {
 settings() {
   [ "$1" = get ] || return 1
   printf '%s %s %s\n' "$3" "$4" "$5" >> "$SETDIR/reads"
+  [ ! -e "$SETDIR/fail.$4.$5" ] || return 1
   if [ -f "$SETDIR/$4.$5" ]; then cat "$SETDIR/$4.$5"; else echo null; fi
 }
 EOS
@@ -164,6 +166,18 @@ shell_cases() {
   fresh; marked
   sc sroam_seal_capture "$ud" 10
   [ ! -e "$rec" ]; res S3 $? "no value and no record: no file"
+
+  # S3f (NWP-20270107-28): a failed read of the waiting tiles carries the old row and is not counted as refused. An EMPTY
+  # answer is what the chooser writes when no tile waits, so then the live row is stored.
+  fresh; marked; setv secure.sysui_qs_tiles 'a,b'; setv secure.nowhere_sroam_tiles 'a,?custom(x/y),b'
+  : > "$sd/fail.secure.nowhere_sroam_tiles"; printf 'secure sysui_qs_tiles a,custom(x/y),b\n' > "$rec"
+  sc sroam_seal_capture "$ud" 10
+  eq S3f "$(cat "$rec")" 'secure sysui_qs_tiles a,custom(x/y),b' "a failed read of the waiting tiles carries the old row"
+  x=$(cat "$lg"); case "$x" in *'carried=1 refused=0'*) res S3f 0 "it counts as carried, not as refused" ;; *) res S3f 1 "the log lacks carried=1 refused=0" ;; esac
+  fresh; marked; setv secure.sysui_qs_tiles 'a,b'; setv secure.nowhere_sroam_tiles ''
+  printf 'secure sysui_qs_tiles a,custom(x/y),b\n' > "$rec"
+  sc sroam_seal_capture "$ud" 10
+  eq S3f "$(cat "$rec")" 'secure sysui_qs_tiles a,b' "an empty answer means that no tile waits"
 
   # S3r: a value outside the set or over the cap carries the old row and counts as refused.
   big=$(printf '%8193s' '' | tr ' ' a)
@@ -707,6 +721,7 @@ shmut "M7 the capture skips the merge (custom tile dropped from storage)" S1m -e
 shmut "M8 the capture ignores the marker" S2 -e "$(sf sroam_seal_capture 's/^  if \[ "\$_v" != 1 \]; then$/  if false; then/')"
 shmut "M9 the capture logs the record" S7 -e "$(sf sroam_seal_capture 's/rows=\$_rows captured/rows=$_rows $_new captured/')"
 shmut "M10 a null read is captured" S3 -e "$(sf sroam_seal_capture "s/''|null|\*/''|*/")"
+shmut "M10f a failed read of the waiting tiles counts as none" S3f -e "$(sf sroam_seal_capture 's/^          if _ann=\(\$(settings get .*)\); then$/          _ann=\1; if :; then/')"
 shmut "M11 the surface drops a malformed row" S6 -e "$(sf sroam_surface 's/^    if \[ -n "\$_l" \]; then$/    if [ -n "$_l" ] \&\& sroam_tiles_valid "${_l##* }"; then/')"
 shmut "M12 a list with no row empties the record" S4z -e "$(sf sroam_seal_capture 's/^  if \[ "\$_rows" -eq 0 \]; then$/  if false; then/')"
 # NWP-20270103-07: the surface reads the record once and appends once.

@@ -46,6 +46,19 @@ public final class ColdWipeGateCases {
                 guard(() -> Boolean.valueOf(ColdWipeGate.removeOnNone(unans, exists, unlocked, current, flow))));
     }
 
+    /** NWP-20270107-26: one CLAIM-LEFTOVER reply; may the parked sweep and the boot wipe remove the user? */
+    private static void leftover(String reply, boolean sweep, boolean boot) {
+        eq("sweepMayRemove(" + show(reply) + ")", Boolean.valueOf(sweep),
+                guard(() -> Boolean.valueOf(ColdWipeGate.sweepMayRemove(reply))));
+        eq("bootWipeMayRemove(" + show(reply) + ")", Boolean.valueOf(boot),
+                guard(() -> Boolean.valueOf(ColdWipeGate.bootWipeMayRemove(reply))));
+    }
+
+    private static void again(String reply, int silent, boolean want) {
+        eq("sweepAsksAgain(" + show(reply) + ", " + silent + ")", Boolean.valueOf(want),
+                guard(() -> Boolean.valueOf(ColdWipeGate.sweepAsksAgain(reply, silent))));
+    }
+
     /** A fake removal step: records the calls; removeUser answers {@code accept}, or throws when {@code thrower}. */
     private static final class Fake implements ColdWipeGate.NoneRemoval {
         final boolean accept, thrower;
@@ -145,6 +158,29 @@ public final class ColdWipeGateCases {
             consume("exhaustive " + a + "," + b + "," + c + "," + d + "," + e, a, b, c, d, e, true, false,
                     yes ? removed : kept, yes ? "remove 12;clean 12;" : "");
         }
+
+        // NWP-20270107-26: the CLAIM-LEFTOVER table, reply by reply: the parked sweep, the boot wipe.
+        leftover("OK", true, true);
+        leftover("BLANK", true, true);
+        leftover("QUEUED", false, false);
+        leftover("BUSY", false, false);
+        leftover("PARKED", false, true);
+        leftover("ERR", false, true);
+        leftover("DENIED", false, true);
+        leftover("OKAY", false, true);
+        leftover("", true, true);
+        leftover(null, true, true);
+        for (int n : new int[] {0, 1, 6, 100}) {
+            again("QUEUED", n, true);
+            again("BUSY", n, true);
+            for (String r : new String[] {"OK", "BLANK", "PARKED", "ERR", "DENIED", "OKAY"}) again(r, n, false);
+        }
+        for (String r : new String[] {"", null}) {
+            for (int n = 1; n <= 5; n++) again(r, n, true);
+            again(r, 6, false);
+            again(r, 7, false);
+        }
+        eq("SWEEP_ASK_PAUSE_MS", Long.valueOf(5000), Long.valueOf(ColdWipeGate.SWEEP_ASK_PAUSE_MS));
 
         if (failed > 0) {
             System.out.println(failed + " case(s) failed");

@@ -71,12 +71,15 @@ func underTelMu(fn func()) {
 // endTelStaging. fresh is for a ROAM-IN: its uid is new, so any mailbox of it is a stale leftover, removed here --
 // before any arrival can append to it, instead of at staging, where the removal would now take a row an arrival
 // queued for this session. The error is that removal's; a roam-in then keeps its backlog sealed, as a failed
-// removal at staging did. A RESUME keeps its mailbox: the rows in it are the same session's.
+// removal at staging did. A RESUME keeps its mailbox: the rows in it are the same session's. The sealed copies that
+// still wait under a fresh uid get their sealed names back in the same step (releasePendingOf, NWP-20270108-14); a
+// RESUME keeps those too.
 func beginTelStaging(uid string, fresh bool) error {
 	var err error
 	underTelMu(func() {
 		if fresh {
 			err = removeMailboxes(uid)
+			releasePendingOf(uid) // NWP-20270108-14: copies an ended session of the same uid left are not this one's
 		}
 		sweepGoneMailboxes() // NWP-20261006-14: and any ended session's plaintext mailbox
 		telStagingUID = uid

@@ -86,6 +86,11 @@ final class LandingLine {
     /** ProfileActivity opens Your apps when its intent carries EXTRA_OPEN = OPEN_YOUR_APPS ("+<n> more"). */
     static final String EXTRA_OPEN = "nowhere.profile.open";
     static final String OPEN_YOUR_APPS = "your-apps";
+    /** NWP-20270108-24: the package that the finished media notice's tap means, beside EXTRA_OPEN = OPEN_YOUR_APPS.
+     *  ProfileActivity does not read it yet and opens the plain list. The scroll to that app's row is not built; it is
+     *  in the docs/backlog.md row "The finished media notice, "Photos and files restored / Files for 1 app arrive when
+     *  it is installed", names no app and does nothing when tapped, ...". */
+    static final String EXTRA_APP = "nowhere.profile.app";
     /** NWP-20261209-05: nApps' "Learn more" sends EXTRA_OPEN = OPEN_HELP_YOUR_APPS; Profile opens Help on "Your apps". */
     static final String OPEN_HELP_YOUR_APPS = "help-your-apps";
 

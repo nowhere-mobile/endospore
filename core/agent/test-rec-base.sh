@@ -28,6 +28,8 @@
 # the d lines left out of it (TestRecContactDigestStable); M3 a d line before any c line skipped, not refused
 # (TestRecContactParseD); M4 the table written as v 1 (TestRecContactBaseV2); M5 recContactVerdict accepts a v 1 table
 # (TestRecContactVerdict). D4's anchor is the count check after the tagged parse.
+# NWP-20270108-33: every go test here gets GO_TIMEOUT (30 minutes), not go's own 10. A run past it is TIMED-OUT, never a
+# conviction and apart from BROKEN; --mutate first proves that verdict on a 1 ms run and on three fixed strings.
 # roamd: rec_base_call is extracted BY NAME from nowhere_roamd.sh and run under every shell found among bash, sh, dash
 # and mksh, with nowhere_db_fix, cp and $AGENT stubbed:
 #   R1 off (NOWHERE_CONVERGE unset, 0 or another word): nothing runs, no line, no stage
@@ -270,11 +272,20 @@ W=$(mktemp -d) || exit 2
 trap 'rm -rf "$W"' EXIT
 export TMPDIR="$W" GOTMPDIR="$W"
 RUN_RE='RecBase|SigninSummary|RecSet|RecPlan|RecDel|RecSms|RecMms|RecWire|RecContact|RecEvent|RecTextPlan|RecVerdict|RecTextSet|RecEventSet|RecContactDigest|RecContactVerdict|RecTextWire|RecTextSave|RecMint|RecRecordWire|RecRecordSave'
+# go's default of 10 minutes was passed under load (mutants M20 and O1, harvest 96). 30 minutes is still below the
+# shortest step limit CI uses (3600 s), so a run that hangs is named by its own suite and not cut off by the runner.
+GO_TIMEOUT=30m
 ROAMD=../vendor-common/bin/nowhere_roamd.sh
 MUTATE=0
 [ "${1:-}" = --mutate ] && MUTATE=1
 
-out=$(go test -count=1 -run "$RUN_RE" -v . 2>&1); rc=$?
+timed_out() { # timed_out <rc> <output>: true only for a failed run with go test's own timeout panic at a line start
+  local rc="$1" out="$2" nl=$'\n'
+  [ "$rc" -ne 0 ] && [[ "$nl$out" == *"$nl"'panic: test timed out after '* ]]
+}
+
+out=$(go test -count=1 -timeout "$GO_TIMEOUT" -run "$RUN_RE" -v . 2>&1); rc=$?
+if timed_out "$rc" "$out"; then echo "TIMED-OUT the plain run -- go test ran past $GO_TIMEOUT: a loaded host, or a test that hangs"; fi
 report_plain_run "$rc" "$out" || exit 1
 
 # ---------------------------------------------------------------------------------------------------- roamd
@@ -1588,11 +1599,34 @@ echo "== roamd: all cases pass"
 
 # ---------------------------------------------------------------------------------------------------- mutants
 fails=0
+# NWP-20270107-36: MUTJOBS=<n> (default 2) judges n mutants at once through ci/mutjobs.sh. The serial
+# pass passed the affected CI's 3 h step limit (run 95f247) with four mutants left. Each Go mutant has its own overlay
+# and each roamd mutant its own function file, every case its own mktemp root, and no mutant writes to the package. The
+# parent builds the mutants in order and the verdicts print in that order.
+MUTJOBS="${MUTJOBS:-2}"   # 2 judges fit a 15 GB host; 6 at once stalled one on memory
+. ../../ci/mutjobs.sh || exit 2
+mj_init "$W/judge" || exit 2
+gojudge() { # gojudge <label> <want test> <overlay>: one Go mutant's verdict; 0 only for a conviction
+  local label="$1" want="$2" ov="$3" out rc
+  if ! out=$(go vet -overlay "$ov" . 2>&1); then
+    echo "  NOCOMPILE $label"; head -5 <<<"$out"; return 1
+  fi
+  out=$(go test -count=1 -timeout "$GO_TIMEOUT" -overlay "$ov" -run "$RUN_RE" . 2>&1); rc=$?
+  if timed_out "$rc" "$out"; then   # before score_mutant: an earlier test's --- FAIL line is no conviction here
+    echo "  TIMED-OUT $label -- go test ran past $GO_TIMEOUT: a loaded host, or a mutant that hangs"
+    tail -n 15 <<<"$out"
+    return 1
+  fi
+  score_mutant "$label" "$rc" "$out" || return 1
+  if [[ "$out" != *"--- FAIL: $want "* ]]; then
+    echo "  WRONG-TEST $label -- $want did not fail"; return 1
+  fi
+}
 mut() { # mut <label> <want test> <file> <old> <new> ...: replaces the FIRST exact match of each old in file
-  local label="$1" want="$2" src="$3" m ov out rc
+  local label="$1" want="$2" src="$3" m ov
   shift 3
-  m=$(mktemp -p "$W" mut.XXXX.go) && ov=$(mktemp -p "$W" ov.XXXX.json) || { echo "  INERT     $label -- no temp file"; fails=$((fails+1)); return; }
-  python3 -I - "$src" "$m" "$@" <<'PY' || { echo "  INERT     $label -- the mutation did not apply"; fails=$((fails+1)); return; }
+  m=$(mktemp -p "$W" mut.XXXX.go) && ov=$(mktemp -p "$W" ov.XXXX.json) || { mj_now "  INERT     $label -- no temp file" 1; return; }
+  python3 -I - "$src" "$m" "$@" <<'PY' || { mj_now "  INERT     $label -- the mutation did not apply" 1; return; }
 import sys
 src, dst, pairs = sys.argv[1], sys.argv[2], sys.argv[3:]
 s = open(src).read()
@@ -1604,15 +1638,23 @@ for k in range(0, len(pairs), 2):
 open(dst, 'w').write(s)
 PY
   printf '{"Replace":{"%s":"%s"}}\n' "$PWD/$src" "$m" >"$ov"
-  if ! out=$(go vet -overlay "$ov" . 2>&1); then
-    echo "  NOCOMPILE $label"; head -5 <<<"$out"; fails=$((fails+1)); return
-  fi
-  out=$(go test -count=1 -overlay "$ov" -run "$RUN_RE" . 2>&1); rc=$?
-  if ! score_mutant "$label" "$rc" "$out"; then fails=$((fails+1)); return; fi
-  if [[ "$out" != *"--- FAIL: $want "* ]]; then
-    echo "  WRONG-TEST $label -- $want did not fail"; fails=$((fails+1))
-  fi
+  mj_run "$label" gojudge "$label" "$want" "$ov"
 }
+# NWP-20270108-33: the TIMED-OUT verdict is checked here, in the parent, before any mutant runs.
+self_check() {
+  local out rc ov="$W/self-check.json"
+  sc_fail() { echo "SELF-CHECK FAILED: $1"; exit 1; }
+  printf '{"Replace":{}}\n' >"$ov" || sc_fail "no overlay file"
+  out=$(GO_TIMEOUT=1ms gojudge "self-check" TestRecBaseIdentity "$ov"); rc=$?
+  if [ "$rc" -ne 1 ] || [[ "$out" != "  TIMED-OUT "* ]]; then
+    printf '%s\n' "$out"; sc_fail "a go test run past 1ms is not TIMED-OUT with status 1 (status $rc)"
+  fi
+  if timed_out 0 "panic: test timed out after 1ms"; then sc_fail "timed_out is true for a run that ended with rc 0"; fi
+  if timed_out 1 "log: panic: test timed out after 1ms"; then sc_fail "timed_out is true for the words in the middle of a line"; fi
+  if timed_out 1 "signal: killed"; then sc_fail "timed_out is true for a killed run"; fi
+  echo "self-check: a run past its limit is TIMED-OUT; rc 0, the words inside a line and a killed run are not"
+}
+self_check
 mut "B1 the merge key not from the DK" TestRecBaseIdentity rec_base.go \
   'hkdf.New(sha256.New, dk, nil, []byte("nowhere-merge-id-v1"))' 'hkdf.New(sha256.New, []byte("constant"), nil, []byte("nowhere-merge-id-v1"))'
 mut "B2 no length framing (the class byte kept)" TestRecBaseIdentity rec_base.go \
@@ -1715,8 +1757,8 @@ mut "W5 rec-save sms removes another kind's file" TestRecTextSave rec_text_save.
 mut "W6 deletion detection skipped for mms" TestRecTextSave rec_text_save.go \
   'recTextDetect(out, "mms", tm, idsM, receipt, set.MmsDel, now)' 'recTextDetect(out, "mms", tm, idsM, false, set.MmsDel, now)'
 mut "W7 the commit advances only the call" TestRecTextSaveCommit rec_wire.go \
-  $'return recSaveCommit(out, f, recBaseFile(bare, pass, "sms"), recBaseFile(bare, pass, "mms"),\n\t\t\trecBaseFile(bare, pass, "contact"), recBaseFile(bare, pass, "event"))' \
-  'return recSaveCommit(out, f)'
+  $'rc := recSaveCommit(out, f, recBaseFile(bare, pass, "sms"), recBaseFile(bare, pass, "mms"),\n\t\t\trecBaseFile(bare, pass, "contact"), recBaseFile(bare, pass, "event"))' \
+  'rc := recSaveCommit(out, f)'
 mut "W8 a body in a line" TestRecTextSaveNoNames rec_text_save.go \
   'fmt.Fprintf(out, "rec save sms: out=%d' $'fmt.Fprintf(out, "body=%s ", sms[0].body.b)\n\tfmt.Fprintf(out, "rec save sms: out=%d'
 # NWP-20261229-03: the records' save (rec_record_save.go) and the commit of the contact and event bases (rec_wire.go).
@@ -1779,7 +1821,7 @@ mut "N6 a title in the stdout line" TestRecEventNoNames rec_event.go \
   'fmt.Fprintf(out, "rec base event: %s title=%s\n", l, func() string { if len(kept) > 0 { return string(kept[0].fields[0].b) }; return "" }())'
 # NWP-20261228-09: the mint gate (rec_mint.go) and its contact marker (rec_contact.go).
 mut "W11 a mint marker under measure" TestRecMintMarker rec_mint.go \
-  'if convergeMode() != cvOn {' 'if convergeMode() == cvOff {'
+  'if !recOn() {' 'if convergeMode() == cvOff {'
 mut "W12 the contact mint marker kept after a failed read" TestRecMintMarker rec_contact.go \
   $'\trecMintClear(bare, pass, "mintc")\n' ''
 mut "W13 GET-REC-MINT answers without checking the caller" TestRecMintVerb rec_mint.go \
@@ -1881,7 +1923,7 @@ mut "Z7 trailing bytes after a contact set accepted" TestRecContactSetRefusals r
 
 # NWP-20261228-04: the texts' sign-in plans and their two daemon verbs (rec_text_wire.go).
 mut "W1 the text plan built under measure" TestRecTextWireSigninPlan rec_text_wire.go \
-  $'if convergeMode() != cvOn {\n\t\treturn\n\t}\n\tboth :=' $'if convergeMode() == cvOff {\n\t\treturn\n\t}\n\tboth :='
+  $'if !recOn() {\n\t\treturn\n\t}\n\tboth :=' $'if convergeMode() == cvOff {\n\t\treturn\n\t}\n\tboth :='
 mut "W2 the remote text deletions left in the base" TestRecTextWireSigninPlan rec_text_wire.go \
   'delete(t.IDs, id)' 'delete(t.IDs, "")'
 mut "W3 GET-REC-TEXT-PLAN serves the other kind's plan" TestRecTextWireVerbs rec_text_wire.go \
@@ -1894,7 +1936,7 @@ mut "W9 a body in a sign-in line" TestRecTextWireNoNames rec_text_wire.go \
 
 # NWP-20261229-02: the contacts' and events' sign-in plans and their two daemon verbs (rec_record_wire.go).
 mut "Q1 the record plan built under measure" TestRecRecordWireSigninPlan rec_record_wire.go \
-  'if convergeMode() != cvOn {' 'if convergeMode() == cvOff {'
+  'if !recOn() {' 'if convergeMode() == cvOff {'
 mut "Q2 the record base taken from the remote set" TestRecRecordWireSigninPlan rec_record_wire.go \
   'v, ok := k.verdict(t, t, remoteDig, remoteDel)' \
   'v, ok := k.verdict(recBaseTable{V: t.V, Kind: t.Kind, IDs: remoteDig}, t, remoteDig, remoteDel)'
@@ -1910,14 +1952,21 @@ mut "Q6 a nid in a daemon line" TestRecRecordWireNoNames rec_record_wire.go \
 
 # roamd mutants: each must fail EVERY named case (a `;` list of case prefixes) under EVERY shell. R1-R4 and G1-G4 run
 # on each mutant: smut mutates rec_base_call, rmut the sign-in region.
-judge() { # judge <label> <want list> <shell> <failed count>
+judge() { # judge <label> <want list> <shell> <failed count>: prints the verdict; 0 only for a conviction
   local label="$1" want="$2" sh="$3" f="$4" w miss="" IFS=';'
   for w in $want; do [[ "$FAILED" == *"|$w"* ]] || miss="$miss $w"; done
-  if [ "$f" -ge 99 ]; then echo "  BROKEN    $label [$sh] -- a case could not run"; fails=$((fails+1))
+  if [ "$f" -ge 99 ]; then echo "  BROKEN    $label [$sh] -- a case could not run"; return 1
   elif [ "$f" -gt 0 ] && [ -z "$miss" ]; then echo "  convicted $label [$sh]"
-  elif [ "$f" -gt 0 ]; then echo "  WRONG-TEST $label [$sh] --$miss did not fail ($FAILED)"; fails=$((fails+1))
-  else echo "  SURVIVED  $label [$sh]"; fails=$((fails+1)); fi
+  elif [ "$f" -gt 0 ]; then echo "  WRONG-TEST $label [$sh] --$miss did not fail ($FAILED)"; return 1
+  else echo "  SURVIVED  $label [$sh]"; return 1; fi
 }
+rjudge() { # rjudge <label> <want list> <shell> <both's file arguments>...: one roamd mutant under one shell
+  local label="$1" want="$2" sh="$3"; shift 3
+  both "$sh" "$@"
+  judge "$label" "$want" "$sh" "$?"
+}
+# A roamd judge runs shell stubs, no compile: no settle time, and 256 MB is room for one.
+rrun() { MJ_SETTLE=0 MJ_MEM_MB=256 mj_run "$1 [$3]" rjudge "$@"; }
 both() { # both <shell> <fn file> <sms fn file> <contact fn file> <region file> [<save fn file>] [<event fn file>]:
   # R1-R4 and K1-K2, S1-S7, H1-H3, G1-G4, L1-L6 (NWP-20261225-04), then I1-I3 (NWP-20261225-08), quiet; FAILED and
   # the return hold all
@@ -1935,29 +1984,27 @@ smut_in() { # smut_in <call|sms|contact|save|event> <label> <want list> <old lin
   # mutates rec_base_call, rec_base_sms, rec_base_contact, rec_save_call or rec_base_event (NWP-20261225-04,
   # NWP-20261225-06, NWP-20261225-08). NWP-20261229-04: each further pair is applied in turn to the mutant so far; every
   # old line must be there exactly once when its pair is applied, or the mutant is INERT (a failure, never a pass).
-  local which="$1" label="$2" want="$3" old new src mf tf n sh f
+  local which="$1" label="$2" want="$3" old new src mf tf n sh
   case "$which" in sms) src=$FNS ;; contact) src=$FNC ;; save) src=$FNL ;; event) src=$FNE ;; *) src=$FN ;; esac
   shift 3
-  if [ "$#" = 0 ] || [ $(($# % 2)) != 0 ]; then echo "  INERT     $label -- an incomplete <old> <new> pair"; fails=$((fails+1)); return; fi
-  mf=$(mktemp -p "$W" smut.XXXX) || { echo "  INERT     $label"; fails=$((fails+1)); return; }
-  tf=$(mktemp -p "$W" smut.XXXX) || { echo "  INERT     $label"; fails=$((fails+1)); return; }
+  if [ "$#" = 0 ] || [ $(($# % 2)) != 0 ]; then mj_now "  INERT     $label -- an incomplete <old> <new> pair" 1; return; fi
+  mf=$(mktemp -p "$W" smut.XXXX) || { mj_now "  INERT     $label" 1; return; }
+  tf=$(mktemp -p "$W" smut.XXXX) || { mj_now "  INERT     $label" 1; return; }
   cat "$src" > "$mf"
   while [ "$#" -ge 2 ]; do
     old=$1; new=$2; shift 2
     n=$(awk -v o="$old" '$0 == o {n++} END {print n + 0}' "$mf")
-    if [ "$n" != 1 ]; then echo "  INERT     $label -- the line is not there once"; fails=$((fails+1)); return; fi
+    if [ "$n" != 1 ]; then mj_now "  INERT     $label -- the line is not there once" 1; return; fi
     awk -v o="$old" -v nw="$new" '$0 == o {$0 = nw} {print}' "$mf" > "$tf" && cat "$tf" > "$mf"
   done
   for sh in "${SHELLS[@]}"; do
     case "$which" in
-      sms) both "$sh" "$FN" "$mf" "$FNC" "$REG" ;;
-      contact) both "$sh" "$FN" "$FNS" "$mf" "$REG" ;;
-      save) both "$sh" "$FN" "$FNS" "$FNC" "$REG" "$mf" ;;
-      event) both "$sh" "$FN" "$FNS" "$FNC" "$REG" "$FNL" "$mf" ;;
-      *) both "$sh" "$mf" "$FNS" "$FNC" "$REG" ;;
+      sms) rrun "$label" "$want" "$sh" "$FN" "$mf" "$FNC" "$REG" ;;
+      contact) rrun "$label" "$want" "$sh" "$FN" "$FNS" "$mf" "$REG" ;;
+      save) rrun "$label" "$want" "$sh" "$FN" "$FNS" "$FNC" "$REG" "$mf" ;;
+      event) rrun "$label" "$want" "$sh" "$FN" "$FNS" "$FNC" "$REG" "$FNL" "$mf" ;;
+      *) rrun "$label" "$want" "$sh" "$mf" "$FNS" "$FNC" "$REG" ;;
     esac
-    f=$?
-    judge "$label" "$want" "$sh" "$f"
   done
 }
 smut() { smut_in call "$@"; }   # smut <label> <want list> <old line> <new line>: rec_base_call
@@ -1966,13 +2013,12 @@ lsmut() { smut_in save "$@"; }  # lsmut <label> <want list> <old line> <new line
 csmut() { smut_in contact "$@"; }   # csmut <label> <want list> <old line> <new line>: rec_base_contact (NWP-20261225-06)
 esmut() { smut_in event "$@"; } # esmut <label> <want list> <old line> <new line>: rec_base_event (NWP-20261225-08)
 rmut() { # rmut <label> <want list> <awk program over the region>
-  local label="$1" want="$2" prog="$3" mf sh f
-  mf=$(mktemp -p "$W" rmut.XXXX) || { echo "  INERT     $label"; fails=$((fails+1)); return; }
+  local label="$1" want="$2" prog="$3" mf sh
+  mf=$(mktemp -p "$W" rmut.XXXX) || { mj_now "  INERT     $label" 1; return; }
   awk "$prog" "$REG" > "$mf"
-  if cmp -s "$REG" "$mf"; then echo "  INERT     $label -- the region did not change"; fails=$((fails+1)); return; fi
+  if cmp -s "$REG" "$mf"; then mj_now "  INERT     $label -- the region did not change" 1; return; fi
   for sh in "${SHELLS[@]}"; do
-    both "$sh" "$FN" "$FNS" "$FNC" "$mf"; f=$?
-    judge "$label" "$want" "$sh" "$f"
+    rrun "$label" "$want" "$sh" "$FN" "$FNS" "$FNC" "$mf"
   done
 }
 smut "B8 roamd runs with the flag off" "R1 off;G4 off" \
@@ -2035,9 +2081,9 @@ X5=$(mktemp -p "$W" x5.XXXX) || exit 2
 awk '/^    if \[ "\$stopped" = 0 \]; then rec_save_call "\$uid"; fi/ { next }
      $0 == "    _push vault \"$name\" \"$USERDIR\"" { print "    if [ \"$stopped\" = 0 ]; then rec_save_call \"$uid\"; fi" }
      { print }' "$ROAMD" > "$X5"
-if [ "$(diff "$ROAMD" "$X5" | grep -c '^[<>]')" != 2 ]; then echo "  INERT     X5 the call site before _push vault"; fails=$((fails+1))
-elif [ "$(l7 "$X5")" != ok ]; then echo "  convicted X5 the call site before _push vault [static: L7]"
-else echo "  SURVIVED  X5 the call site before _push vault"; fails=$((fails+1)); fi
+if [ "$(diff "$ROAMD" "$X5" | grep -c '^[<>]')" != 2 ]; then mj_now "  INERT     X5 the call site before _push vault" 1
+elif [ "$(l7 "$X5")" != ok ]; then mj_now "  convicted X5 the call site before _push vault [static: L7]" 0
+else mj_now "  SURVIVED  X5 the call site before _push vault" 1; fi
 # NWP-20261228-06: the texts' save (lsmut on rec_save_call) and the SMS base's `#rec` (ssmut on rec_base_sms).
 lsmut "X7 no copy-through" "L8 call 3, sms 0: out/ holds the restored call.set, call.del and sms.set when rec-save call starts;L2 publish: out/ holds the restored call.set" \
   '      if [ -f "$_st/in/$_f" ] && [ ! -L "$_st/in/$_f" ]; then cp "$_st/in/$_f" "$_st/out/$_f" 2>>"$LOG" || _ok=0; fi' \
@@ -2128,4 +2174,5 @@ mut "PB6 the part-bytes tail required" TestSigninSummaryRecMmsParts signin_summa
   ' part_max=(` + signinSummaryBytesWords + `))?$`)' ' part_max=(` + signinSummaryBytesWords + `))$`)'
 mut "PB7 the unparsed env value printed raw" TestRecSmsRun rec_sms.go \
   'pf, pb, px := recMmsPartsMeasure(os.Getenv("NOWHERE_MMS_PARTS"))' 'pf, pb, px := os.Getenv("NOWHERE_MMS_PARTS"), "?", "?"'
+mj_drain; fails=$((fails + MJ_FAILS))
 [ "$fails" -eq 0 ] && echo "== all mutations convicted" || { echo "== $fails mutation(s) not convicted"; exit 1; }

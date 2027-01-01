@@ -271,7 +271,7 @@ func healDeferredLate(base string, key []byte, m chunkManifest, dest string, lat
 				stay(rel, "deadline")
 				continue
 			}
-			fmt.Fprintf(os.Stderr, "[heal] a file of %s stays deferred: %s\n", healPkgOf(rel), healErrText(err))
+			fmt.Fprintf(os.Stderr, "[heal] a file stays deferred: %s\n", healErrText(err))
 			stay(rel, "fetch")
 			continue
 		}

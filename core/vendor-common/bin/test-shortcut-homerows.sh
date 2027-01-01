@@ -11,8 +11,8 @@
 # root tool leaves with bare s0 locks Launcher3 out of its db; a call before the marker or after a failed apply runs
 # against a home the apply never set up; a package in roam.log outlives the session.
 #
-# The six helpers (shortcut_xml, shortcut_pins, shortcut_seal_capture, shortcut_apply, shortcut_rows_grant,
-# home_rows_check) are extracted from nowhere_roamd.sh BY ANCHOR, each exactly once, never copied. pm, cmd, abx2xml/xml2abx, chown, chcon,
+# The seven helpers (shortcut_xml, shortcut_pins, shortcut_seal_capture, shortcut_apply, shortcut_rows_grant,
+# home_rows_notice, home_rows_check) are extracted from nowhere_roamd.sh BY ANCHOR, each exactly once, never copied. pm, cmd, abx2xml/xml2abx, chown, chcon,
 # stat, am, restorecon and _ms are stubbed; SEEDHOME_TOOL is a stub script that logs its mode and plays the tool's
 # contract (the given lines, the counts, the exit codes), and prints a package on stderr. Every case runs under every
 # shell found (bash, sh, dash, mksh). H10 (NWP-20261230-23): the save's infolder and nofolder counts reach the home-rows
@@ -25,6 +25,9 @@
 # check that reaches the compare (pending=, putback=, occupied=, putfail=), once per session, with one launcher restart
 # after a put that inserted a row or answered nothing that parses; a row that came back, a pin that went, or an owner
 # that left puts nothing.
+# N1-N8 (NWP-20270107-02): home_rows_notice leaves the rows put back and the rows not put in the chooser's
+# nowhere-homerows, one line of counts; an unread file adds up, any other content is replaced, a failed write keeps the
+# older file, and nothing names a package, a title or an intent.
 #
 #   bash test-shortcut-homerows.sh            # the truth table
 #   bash test-shortcut-homerows.sh --mutate   # ... plus mutants that must each CONVICT, under every shell
@@ -89,7 +92,7 @@ chmod 755 "$TOOL"
 extract() {  # $1 = script, $2 = dest lib -> 0 iff each function is found exactly once
   local f="$1" dest="$2" fn n
   : > "$dest"
-  for fn in shortcut_xml shortcut_pins shortcut_seal_capture shortcut_apply shortcut_rows_grant home_rows_check; do
+  for fn in shortcut_xml shortcut_pins shortcut_seal_capture shortcut_apply shortcut_rows_grant home_rows_notice home_rows_check; do
     n=$(grep -c "^${fn}() {\$" "$f")
     if [ "$n" != 1 ]; then echo "EXTRACTION FAILED: ${fn}() found $n times" >&2; return 1; fi
     sed -n "/^${fn}() {\$/,/^}\$/p" "$f" >> "$dest"
@@ -111,6 +114,13 @@ stat() {
 }
 am() { echo "am $*" >> "$CALLS"; }
 restorecon() { echo "restorecon $*" >> "$CALLS"; }
+# HEADRC and CMPRC fail the read and the compare of an unread nowhere-homerows; with TAKEN=1 the file goes at that moment
+# (the chooser took it). RMRC fails each rm that names its .tmp, and leaves it there.
+_taken() { [ -z "${TAKEN:-}" ] || command rm -f "$1"; }
+head() { case "${HEADRC:-}:$*" in :*) ;; *nowhere-homerows) _taken "$3"; return "$HEADRC" ;; esac; command head "$@"; }
+cmp() { case "${CMPRC:-}:$*" in :*) ;; *nowhere-homerows) _taken "$3"; return "$CMPRC" ;; esac; command cmp "$@"; }
+rm() { case "${RMRC:-}:$*" in :*) ;; *nowhere-homerows.tmp*) return "$RMRC" ;; esac; command rm "$@"; }
+mv() { case "$*" in *nowhere-homerows*) echo "mv $*" >> "$CALLS" ;; esac; command mv "$@"; }
 _ms() { echo 1000; }
 STUB
 }
@@ -134,7 +144,7 @@ row() {
 suite() {
   local sut="$1" sh="$2" quiet="${3:-}" p=0 x=0
   local lib="$W/lib.$$.sh" root="$W/root.$$" st="$W/state.$$" fx="$W/fx.$$" clog="$W/clog.$$" all="$W/all.$$"
-  local calls="$W/calls.$$" ref="$W/ref.$$" dall="$W/dall.$$" derr="$W/derr.$$" snap="$W/state.$$/.homesnap.10"
+  local calls="$W/calls.$$" ref="$W/ref.$$" dall="$W/dall.$$" derr="$W/derr.$$" snap="$W/state.$$/.homesnap.10" nall="$W/nall.$$"
   local rec="$W/root.$$/user/10/com.nowhere.chooser/files/nowhere-shortcuts" files="$W/root.$$/user/10/com.nowhere.chooser/files"
   local live="$W/root.$$/ce/10/shortcut_service" db="$W/root.$$/user/10/com.android.launcher3/databases/launcher.db"
   local hr="$W/root.$$/user/10/com.nowhere.chooser/files/nowhere-shortcuts/homerows"
@@ -144,7 +154,7 @@ suite() {
   local have=yes f
   if ! extract "$sut" "$lib"; then
     have=no
-    for f in H1 H2 H3 H4 H5 H6 H7 H8 H9 H10 D1 D2 D3 D3b D4 D4b D5 D6 D7 D8 D9 P1 P2 P3 P4 P5 P6 P7 P8 P9 P10; do no "$f not run: the helpers are not in the script"; done
+    for f in H1 H2 H3 H4 H5 H6 H7 H8 H9 H10 D1 D2 D3 D3b D4 D4b D5 D6 D7 D8 D9 P1 P2 P3 P4 P5 P6 P7 P8 P9 P10 N1 N2 N3 N4 N5 N6 N7 N8; do no "$f not run: the helpers are not in the script"; done
   fi
 
   run() {
@@ -597,11 +607,113 @@ suite() {
     if [ -n "$(grep -F ' putback=1 ' "$dall")" ] && [ -n "$(grep -F ' putfail=1 ' "$dall")" ]; then ok "P10 control: the put lines were logged"; else no "P10 control: no put line"; fi
     if ! grep -qF -e 'com.x.' -e 'Bank' -e 'bank.example' -e "$(hex "$TTL")" -e "$(hex '#Intent')" -e 'p0-' "$dall" "$derr"; then ok "P10 no line and no caller stderr names a package, title or intent"; else no "P10 leak: $(grep -hF -e 'com.x.' -e 'Bank' -e "$(hex "$TTL")" "$dall" "$derr" | head -n 3)"; fi
 
+    # ---- the notice's file (NWP-20270107-02): what a put-back did, two counts for the session's chooser ----
+    local nf="$files/nowhere-homerows" old
+    : > "$dall"; : > "$derr"; : > "$nall"
+    # nhrc [<env>]: hrc, and the file it left kept for N8. onedue: a session whose next check has com.x.gone's row due.
+    nhrc() { hrc "$@"; cat "$nf" >> "$nall" 2>/dev/null; }
+    onedue() { twogone; printf '%s\n' "$B0" > "$fx/db.rows"; nhrc; }
+    # ndir <folder> <putback> <notput> [<env>]: the helper alone, for the forms of an unread file
+    ndir() {
+      : > "$clog"; : > "$calls"
+      env PATH="$CLEANPATH" LOG="$clog" CALLS="$calls" ${4:-} "$sh" -c '. "$1"; home_rows_notice "$2" 10 "$3" "$4"' x "$lib" "$1" "$2" "$3" </dev/null >/dev/null 2>>"$derr" || no "ndir: home_rows_notice failed"
+      cat "$clog" >> "$dall"; cat "$nf" >> "$nall" 2>/dev/null
+    }
+    nfis() { printf 'v1 putback=%s notput=%s\n' "$1" "$2" | cmp -s - "$nf" && [ ! -L "$nf" ] && [ ! -e "$nf.tmp" ]; }
+    nlog() { [ "$(grep -c 'home rows notice' "$clog")" = 1 ] && grep -qF -- "[roamd] shortcuts: home rows notice for user 10: putback=$1 notput=$2 ($3) (NWP-20270107-02) " "$clog"; }
+    nonote() { [ ! -e "$nf" ] && [ ! -e "$nf.tmp" ] && ! grep -q 'home rows notice' "$clog"; }
+    nsay() { printf 'file: %s log: %s' "$(cat "$nf" 2>/dev/null)" "$(cat "$clog")"; }
+
+    # N1 the check that only pends writes nothing; the one that puts the row back leaves the file, after its own line
+    onedue
+    if nonote && dlog "owners=2 rows=1 dropped=1 dropowners=1 session=1 pending=1 putback=0 $Z (ok)"; then ok "N1 a row only pended: no file, no notice line"; else no "N1 pend: $(nsay)"; fi
+    nhrc
+    if nfis 1 0 && nmode "$nf" && nlog 1 0 written; then ok "N1 the put-back leaves putback=1 notput=0, 0600, no .tmp, one line"; else no "N1 put: $(nsay)"; fi
+    if [ "$(grep -F "$files" "$calls" | grep -F -e "stat -c %u:%g $files" -e 'nowhere-homerows')" = "$(printf '%s\n' "stat -c %u:%g $files" "chown 10057:10057 $nf.tmp" "mv -f $nf.tmp $nf" "restorecon $nf")" ]; then ok "N1 the folder's owner before the move, restorecon after it"; else no "N1 calls: $(cat "$calls")"; fi
+    if [ "$(tail -n 1 "$clog" | grep -c 'home rows notice')" = 1 ] && [ "$(grep -c '' "$clog")" = 2 ]; then ok "N1 the notice line follows the check's line"; else no "N1 order: $(cat "$clog")"; fi
+    # ... and no folder: no file, no line, no error
+    ndir "$root/none" 1 0
+    if [ ! -s "$clog" ] && [ ! -e "$root/none" ]; then ok "N1 no chooser folder: nothing written"; else no "N1 no folder: $(cat "$clog")"; fi
+
+    # N2 a put that exits 6, or whose exit-0 answer does not parse: the owner's row is not put
+    onedue; nhrc 'PUTFAIL=com.x.gone PUTRC=6'
+    if nfis 0 1 && nlog 0 1 written; then ok "N2 exit 6: putback=0 notput=1"; else no "N2 exit 6: $(nsay)"; fi
+    onedue; printf 'put x dup 0 occupied 0 malformed 0\n' > "$fx/putout"; nhrc
+    if nfis 0 1 && nlog 0 1 written; then ok "N2 an answer that does not parse: putback=0 notput=1"; else no "N2 answer: $(nsay)"; fi
+
+    # N3 a taken cell and a malformed line are not put; a dup is on the screen already
+    for c in 'put 0 dup 0 occupied 1 malformed 0' 'put 0 dup 0 occupied 0 malformed 1'; do
+      onedue; printf '%s\n' "$c" > "$fx/putout"; nhrc
+      if nfis 0 1 && nlog 0 1 written; then ok "N3 '$c': notput=1"; else no "N3 '$c': $(nsay)"; fi
+    done
+    onedue; printf 'put 0 dup 1 occupied 0 malformed 0\n' > "$fx/putout"; nhrc
+    if nonote && [ "$(puts)" = 'com.x.gone;' ]; then ok "N3 a dup: no file, no notice line"; else no "N3 dup: $(nsay)"; fi
+
+    # N4 two owners due, the put of the one with two due rows fails: rows are counted, not owners
+    reset; : > "$st/.shortcutsapplied.10"; mkrecp com.x.browser:1 com.x.gone:2; printf '%s\n' "$B0" "$G0" "$G1" > "$fx/db.rows"; nhrc
+    : > "$fx/db.rows"; nhrc
+    nhrc 'PUTFAIL=com.x.gone PUTRC=6'
+    if nfis 1 2 && nlog 1 2 written && dlog 'owners=2 rows=0 dropped=0 dropowners=0 session=3 pending=0 putback=1 occupied=0 putfail=1 (ok)'; then ok "N4 one row put, two of a failed owner: putback=1 notput=2"; else no "N4 $(nsay)"; fi
+
+    # N5 a second event before the file is read adds up, and the line has this check's numbers alone
+    onedue; nhrc; : > "$fx/db.rows"; nhrc
+    if nfis 1 0; then ok "N5 a check with nothing to tell leaves the unread file"; else no "N5 between: $(nsay)"; fi
+    nhrc 'PUTFAIL=com.x.browser PUTRC=6'
+    if nfis 1 1 && nlog 0 1 written; then ok "N5 a second event adds up: putback=1 notput=1"; else no "N5 second: $(nsay)"; fi
+    for c in '3 4:4 4' '99998 0:99999 0' '99999 99998:99999 99998' '99999 0:99999 0'; do
+      old=${c%%:*}; printf 'v1 putback=%s notput=%s\n' "${old% *}" "${old#* }" > "$nf"; ndir "$root/user/10" 1 0
+      old=${c##*:}
+      if nfis "${old% *}" "${old#* }" && nlog 1 0 written; then ok "N5 unread ${c%%:*}, one row more: $old"; else no "N5 $c: $(nsay)"; fi
+    done
+    # ... any other content is replaced
+    for c in 'v2 putback=3 notput=1\n' 'v1 putback=03 notput=1\n' 'v1 putback=3 notput=01\n' 'v1 putback=3 notput=1\nv1 putback=3 notput=1\n' \
+             'v1 putback=3 notput=1\n\n' 'v1 putback=3 notput=1 com.x.gone\n' 'v1 com.x.gone putback=3 notput=1\n' 'v1 putback=100000 notput=1\n' \
+             'v1 putback=-3 notput=1\n' 'v1 putback=3\n' 'v1  putback=3 notput=1\n' 'v1 putback=3 notput=1\0\n' ''; do
+      printf "$c" > "$nf"; ndir "$root/user/10" 1 0
+      if nfis 1 0 && nlog 1 0 written; then ok "N5 '$c' is replaced"; else no "N5 '$c': $(nsay)"; fi
+    done
+    rm -f "$nf"; printf 'v1 putback=3 notput=1\n' > "$fx/elsewhere"; ln -s "$fx/elsewhere" "$nf"; ndir "$root/user/10" 1 0
+    if nfis 1 0 && [ "$(cat "$fx/elsewhere")" = 'v1 putback=3 notput=1' ]; then ok "N5 a link is replaced, its target untouched"; else no "N5 link: $(nsay)"; fi
+    rm -f "$nf"; mkdir -p "$nf/d" "$nf.tmp/d"; ndir "$root/user/10" 1 0
+    if nfis 1 0 && [ -f "$nf" ]; then ok "N5 a folder of that name is replaced"; else no "N5 folder: $(ls -R "$files" | head -n 20)"; fi
+
+    # N6 a failed chown: writefail, no .tmp, an older file byte for byte (with none, none)
+    onedue; nhrc CHOWNRC=1
+    if [ ! -e "$nf" ] && [ ! -e "$nf.tmp" ] && nlog 1 0 writefail; then ok "N6 a failed chown: writefail, no file, no .tmp"; else no "N6 none: $(ls "$files") $(nsay)"; fi
+    onedue; printf 'v1 putback=3 notput=4\n' > "$nf"; nhrc CHOWNRC=1
+    if nfis 3 4 && nlog 1 0 writefail; then ok "N6 a failed chown: the older file as it was"; else no "N6 older: $(ls "$files") $(nsay)"; fi
+    # ... a read or a compare that fails says nothing about the content: the unread numbers stay
+    for c in HEADRC=1 CMPRC=2; do
+      printf 'v1 putback=3 notput=4\n' > "$nf"; ndir "$root/user/10" 1 0 "$c"
+      if nfis 3 4 && nlog 1 0 writefail && ! grep -q '^mv ' "$calls"; then ok "N6 $c: writefail, the older file as it was"; else no "N6 $c: $(ls "$files") $(nsay)"; fi
+      # ... unless the chooser took the file at that moment: this check's numbers are written alone
+      printf 'v1 putback=3 notput=4\n' > "$nf"; ndir "$root/user/10" 1 0 "$c TAKEN=1"
+      if nfis 1 0 && nlog 1 0 written; then ok "N6 $c, the file taken meanwhile: putback=1 notput=0"; else no "N6 $c taken: $(nsay)"; fi
+    done
+    # ... a leftover .tmp that cannot be removed is never written through, with an older file and with none
+    for c in older none; do
+      rm -rf "$nf" "$nf.tmp"; printf 'another file\n' > "$fx/elsewhere"; ln -s "$fx/elsewhere" "$nf.tmp"
+      [ "$c" = none ] || printf 'v1 putback=3 notput=4\n' > "$nf"
+      ndir "$root/user/10" 1 0 RMRC=1
+      old=$(cat "$nf" 2>/dev/null)
+      if [ "$(cat "$fx/elsewhere")" = 'another file' ] && [ ! -L "$nf" ] && nlog 1 0 writefail && ! grep -q '^mv ' "$calls" \
+        && { [ "$c:$old" = 'older:v1 putback=3 notput=4' ] || { [ "$c" = none ] && [ ! -e "$nf" ]; }; }; then ok "N6 a leftover link that stays ($c): writefail, its target untouched, no move"; else no "N6 link $c: $(cat "$fx/elsewhere") $(nsay)"; fi
+      rm -rf "$nf" "$nf.tmp"
+    done
+
+    # N7 a failed side-file fix-up after a good put: the row is on the screen
+    onedue; nhrc 'MKSIDE=put CHCONRC=1'
+    if nfis 1 0 && nlog 1 0 written && logs 'putback=1 occupied=0 putfail=1 (ok)'; then ok "N7 a failed fix-up after a good put: putback=1 notput=0"; else no "N7 $(nsay)"; fi
+
+    # N8 across N1-N7 neither the file, roam.log nor the caller's stderr names a package, a title or an intent
+    if grep -q '^v1 putback=1 notput=0$' "$nall" && grep -qF '(written)' "$dall" && grep -qF '(writefail)' "$dall"; then ok "N8 control: files and both notice lines were kept"; else no "N8 control: nothing kept"; fi
+    if ! grep -qF -e 'com.x.' -e 'Bank' -e 'bank.example' -e "$(hex "$TTL")" -e "$(hex '#Intent')" -e 'p0-' "$dall" "$derr" "$nall"; then ok "N8 no file, no line and no caller stderr names a package, title or intent"; else no "N8 leak: $(grep -hF -e 'com.x.' -e 'Bank' -e "$(hex "$TTL")" "$dall" "$derr" "$nall" | head -n 3)"; fi
+
     # H8 no log line, in any case above, names a package, a title or an intent (plain or hex)
     if [ -s "$all" ] && ! grep -qF -e 'com.x.' -e 'Bank' -e 'bank.example' -e "$(hex "$TTL")" -e "$(hex '#Intent')" "$all"; then ok "H8 no log line names a package, title or intent"; else no "H8 log: $(grep -F -e 'com.x.' -e 'Bank' -e "$(hex "$TTL")" "$all")"; fi
   fi
 
-  rm -rf "$root" "$st" "$fx" "$lib" "$clog" "$all" "$calls" "$ref" "$dall" "$derr"
+  rm -rf "$root" "$st" "$fx" "$lib" "$clog" "$all" "$calls" "$ref" "$dall" "$derr" "$nall"
   [ -n "$quiet" ] || printf '  [%s] (%d ok, %d failed)\n' "$sh" "$p" "$x"
   [ "$x" = 0 ]
 }
@@ -688,5 +800,30 @@ mutant "M-P7 the restart on every put, inserted or not" P7 \
   "$HC"'s#^            \[ "\${_x% \*}" = 0 \] || _hstop=yes$#            _hstop=yes#'
 mutant "M-P10 the put's stderr in the log" P10 \
   "$HC"'s#put-shortcuts "\$_db" "\$_p" "\$_w/due" </dev/null 2>/dev/null#put-shortcuts "$_db" "$_p" "$_w/due" </dev/null 2>>"$LOG"#'
+HN='/^home_rows_notice() {$/,/^}$/'
+mutant "M-N1 the file written when a row is only pended" N1 \
+  "$HC"'s#^  _nnp=\$((_nnp+_nocc))$#  _nnp=$((_nnp+_nocc+_npd))#'
+mutant "M-N2 a failed owner counted as one row" N4 \
+  "$HC"'s#_nnp=\$((_nnp+_nw))#_nnp=$((_nnp+1))#g'
+mutant "M-N3 taken cells left out" N3 \
+  "$HC"'{/^  _nnp=\$((_nnp+_nocc))$/d;}'
+mutant "M-N4 the unread numbers not added" N5 \
+  "$HN"'{s#_a=\$((_a+_pb))#_a=$_pb#;s#_b=\$((_b+_nq))#_b=$_nq#;}'
+mutant "M-N5 any old content accepted" N5 \
+  "$HN"'s#cmp -s "\$_nf.tmp" "\$_nf" 2>/dev/null; _rc=\$?#_rc=0#'
+mutant "M-N6 the .tmp left after a failed chown" N6 \
+  "$HN"'s#^    rm -f "\$_nf.tmp" 2>/dev/null$#    :#'
+mutant "M-N7 a failed fix-up counted as not put" N7 \
+  "$HC"'s#^            \[ "\$_fix" = 0 \] || _npf=\$((_npf+1))$#            [ "$_fix" = 0 ] || { _npf=$((_npf+1)); _nnp=$((_nnp+_nw)); }#'
+mutant "M-N8 an owner's name in the notice line" N8 \
+  "$HN"'s#(\$_cls) (NWP-20270107-02)#($_cls) (NWP-20270107-02) $(ls "$_bd/nowhere-shortcuts/packages" 2>/dev/null | head -n 1)#'
+mutant "M-N9 malformed lines left out" N3 \
+  "$HC"'s#_nnp=\$((_nnp+_x))#:#'
+mutant "M-N10 a failed read or compare taken for other content" N6 \
+  "$HN"'s#^    if \[ "\$_rc" -gt 1 \] && \[ -e "\$_nf" \]; then _go=no; fi$#    :#'
+mutant "M-N11 a leftover .tmp that stays is written through" N6 \
+  "$HN"'{s#^  rm -rf "\$_nf.tmp" 2>/dev/null || _go=no$#  rm -rf "$_nf.tmp" 2>/dev/null#;/^  if \[ -e "\$_nf.tmp" \] || /d;}'
+mutant "M-N12 a file taken meanwhile called a failure" N6 \
+  "$HN"'s#\[ "\$_rc" -gt 1 \] && \[ -e "\$_nf" \]#[ "$_rc" -gt 1 ]#'
 echo; [ "$MRC" = 0 ] && echo "all mutations convicted" || echo "⚠ a mutation survived, did not apply, or was not convicted by its named assertion"
 exit $MRC

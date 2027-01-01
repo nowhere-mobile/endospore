@@ -4,11 +4,13 @@ package main
 // test-media-lander-run.sh runs and mutates.
 
 import (
+	"encoding/json"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -643,6 +645,87 @@ func TestMediaBgRun_R5b_AVaultScopeHeadStarts(t *testing.T) {
 	mbrWaitClosed(t, l.done, "the run")
 	if got := mlRead(t, filepath.Join(dest, filepath.FromSlash(rel))); got != mlBody(rel) {
 		t.Fatalf("landed %q", got)
+	}
+}
+
+// R5c (NWP-20270107-32): the list this session restored names a piece the store no longer holds, because the other
+// phone's release freed it. startBgLander's lander asks the head stored now: it lands that head's bytes of the file, and
+// stops waiting for a file that head does not hold.
+func TestMediaBgRun_R5c_AGonePieceAsksTheStoredHead(t *testing.T) {
+	const rel, kept = "DCIM/Camera/r5c.jpg", "DCIM/Camera/kept.jpg"
+	for what, deleted := range map[string]bool{"changed there": false, "deleted there": true} {
+		t.Run(what, func(t *testing.T) {
+			mlReset(t)
+			essentialMediaEnv(t)
+			state := t.TempDir()
+			t.Setenv("NOWHERE_STATE", state)
+			t.Setenv("NOWHERE_SEAL_FULL", "")
+			t.Setenv("NOWHERE_SEAL_FORCE", "")
+			t.Setenv("NOWHERE_MEDIA_AFTER_GATE", "1")
+			mediaScopeServer.Store(nil)
+			t.Cleanup(func() { mediaScopeServer.Store(nil) })
+			name := fmt.Sprintf("mbrr5c%v", deleted)
+			scope := name + "#media"
+			a, _ := twoWriters(t, name, mlPass)
+			a.putAt(kept, mlBody(kept), time.Unix(1700000000, 0))
+			if !deleted {
+				a.putAt(rel, "the newer bytes", time.Unix(1700000900, 0))
+			}
+			if msg := a.seal("#media"); msg != "" {
+				t.Fatalf("setup seal: %s", msg)
+			}
+			stored := a.head("#media")
+			dk := resolveDK(a.base, scope, mlPass, nil)
+
+			// The restored list: this rel alone, of one piece that is not in the store.
+			body, err := json.Marshal(chunkManifest{EssIdx: true, Chunks: []string{strings.Repeat("ab", 32)},
+				Ess: map[string]essRegion{rel: {S: 0, E: 1, Size: 9, MT: 1700000000}}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			rh := postBlob(a.base, seal(dk, append(slices.Clone(cdcMagic), body...)))
+			ref := profileRefV2(scope, mlPass)
+			writeLoginRoster(ref, rh)
+			if err := os.MkdirAll(filepath.Dir(aftergateFile(ref)), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(aftergateFile(ref), []byte(rh), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if got := a.head("#media"); got != stored || got == rh {
+				t.Fatalf("the stored head is %s, want %s -- this test proves nothing", short(got), short(stored))
+			}
+
+			dest := t.TempDir()
+			l := startBgLander(a.base, scope, mlPass, dest, state, nil)
+			if l == nil {
+				t.Fatal("no lander started")
+			}
+			defer l.Stop() // a lander that still waits for the file ends with the test
+			mbrWaitClosed(t, l.done, "the run")
+			l.mu.Lock()
+			left := l.left
+			l.mu.Unlock()
+			if left != 0 {
+				t.Fatalf("%d file(s) still on their way", left)
+			}
+			p := filepath.Join(dest, filepath.FromSlash(rel))
+			landed := loadLandedRoster(ref, dk)(rel)
+			if deleted {
+				mlGone(t, p)
+				if landed {
+					t.Fatal("a file given up has a digest: the next save would read it as deleted here")
+				}
+			} else {
+				if got := mlRead(t, p); got != "the newer bytes" {
+					t.Fatalf("landed %q", got)
+				}
+				if !landed {
+					t.Fatal("the landed roster does not hold the rel")
+				}
+			}
+			mlGone(t, filepath.Join(dest, filepath.FromSlash(kept))) // which files land is the restored list's
+		})
 	}
 }
 

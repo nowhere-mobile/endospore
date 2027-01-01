@@ -1,111 +1,130 @@
-# Diaspore — Storage Plan (the roaming store)
+# Nowhere — Storage (the roaming store)
 
-Status: design · 2026-06-09 · applies from Phase 2 (roaming) onward; productionized in Phase 4/5
+**Status:** built, and used by both editions. What is only planned is named so in its place and under “Open items”.
 
-Where does the user's data actually live? Diaspore keeps **nothing of yours on the device** — your
-private state roams, encrypted, in a **store**. This doc pins down what that store is.
+Where does a person's data live? A phone that is switched off holds none of a profile's data in readable form (what the
+phone's own gate keeps is listed in [threat-model.md](threat-model.md) §2). The private state roams, encrypted, in a
+**store**. This document says what that store is.
 
 ## Principle
 
-**The store is a thin, swappable backend behind a content-addressed API, and every byte is
-client-side encrypted before it leaves the device.** Therefore the backend is *untrusted for
-confidentiality* — it only ever holds ciphertext + opaque (hashed) names. That single property is
-what makes the storage layer flexible: it can be a commodity object store, your own server, a P2P
-network, or **several at once**.
+**The store is a thin, swappable backend behind a content-addressed API, and the content is encrypted on the phone
+before it leaves it.** The store holds ciphertext under opaque names, apart from a small header that is readable
+(below). So the backend is *untrusted for confidentiality*, and it can be our managed store or one that the person runs:
+the encryption is the same.
 
-The device does the crypto (Argon2id(name+passphrase) → keys; AES-256-GCM seal/unseal) and the
-chunking (content-defined). The store just keeps bytes.
+Argon2id turns the profile name and the passphrase into the key that opens the profile ([recovery.md](recovery.md)).
+The phone cuts the data into chunks by content, compresses them and encrypts them with AES-256-GCM. The store just keeps
+bytes. When a profile is made or filled on our import page, the browser does the same work.
 
-> Creating a profile, the recovery key, and where the store config *itself* lives on an amnesiac
-> device are covered in **[enrollment.md](enrollment.md)** (the "Day 0" flow that pairs with this doc).
+> Creating a profile, the recovery code, and where the phone keeps the store's address are covered in
+> **[enrollment.md](enrollment.md)**, which pairs with this document.
 
 ## What gets stored (object model)
 
 Two kinds of objects, and only two:
 
-1. **Immutable content-addressed blobs** — the bulk. Sealed (AES-256-GCM) chunks of app private
-   data, settings, and files, each keyed by the hash of its ciphertext. Dedup and integrity come for
-   free: the same blob is identical everywhere, and a fetched blob is verified by re-hashing.
-2. **One small mutable "head" ref per profile** — the pointer to that profile's latest **manifest**
-   (the manifest in turn lists the blobs of the working set + the rest, by priority). The ref's
-   *name* is `sha256("diaspore-ref:" + profile)` — an opaque hex string, **not** the profile name —
-   so the store can't enumerate or correlate profiles by name.
+1. **Immutable content-addressed blobs**, stored as `blob/<hash>`. They are the bulk: encrypted chunks of app data,
+   settings and files, the encrypted manifests that list them, and the headers. The name is the SHA-256 of the stored
+   bytes. A chunk that did not change encrypts to the same bytes again, so it is not uploaded twice. That holds inside
+   one profile only, because the encryption depends on the profile's key. The phone hashes a chunk again after each
+   fetch and refuses one that does not match its name (`getChunk`, `core/agent/main.go`).
+2. **Mutable refs**, stored as `ref/<name>`. They are small pointers. A profile has one for its main part, its **head**,
+   and one for each of its other parts, such as settings, photos and files, app code and the wallet. The head names the
+   **header**, the header names the latest **manifest**, and the manifest lists the chunks. A second ref, for the 12
+   recovery words, names the same header. The ref of another part names its manifest directly, or a header of its own
+   after a passphrase change, a recovery or a tie to the phone; the wallet's ref names the encrypted wallet. A few refs
+   hold their data themselves, such as the zip file of a copy made for the browser ([data-export.md](data-export.md)),
+   which is encrypted as well.
 
-This is exactly the API the on-device agent already speaks, and the `store_server.py` stub already
-implements:
+**The header is readable.** It is JSON, and only the secrets in it are encrypted. Whoever holds a copy of the store can
+read which kinds of keys open the profile, the save count, the last save time and the list of kept earlier versions
+([recovery.md](recovery.md), “Vault header”).
 
-```
-POST /blob            body=ciphertext         -> returns content hash      (immutable, dedup)
-GET  /blob/<hash>                              -> ciphertext
-GET  /ref/<name>                               -> current head (manifest hash)   (mutable)
-PUT  /ref/<name>      body=head                -> set head
-```
+**The name of a ref** is a hex string made from the profile name **and** the passphrase through Argon2id, so the store
+cannot list profiles by name ([kdf-refs.md](kdf-refs.md)). The ref for the 12 recovery words is made from the name and
+those words. Three limits:
 
-**Production = keep this API, swap the backend.** The agent (`phase2/agent`) is just a thin HTTP
-client (`getBlob/postBlob/getRef/putRef`); pointing it at a different store is a URL change, not a
-code change.
+- A store can still test a guessed name and passphrase, at the cost of one Argon2id run per guess.
+- A profile made before July 2026 had its head at a plain SHA-256 of the name and the passphrase. The next save moves
+  the head and leaves an empty object at the old name (`putHeadSingleGuarded`). While an object is there, a guess for
+  that profile can be tested without the cost of Argon2id.
+- A data export made by a release older than 0.5.45 was stored under the profile's name in clear
+  ([threat-model.md](threat-model.md) §2).
 
-## Backend options (all behind the same API)
+The agent (`core/agent`) reaches a store in one of three ways:
 
-| Option | What | Trade-off |
-|---|---|---|
-| **Managed object store** *(recommended default)* | S3-compatible: Cloudflare R2 / Backblaze B2 / AWS S3, or self-hosted **MinIO** | cheap (~pennies/GB·mo), reliable, reachable anywhere; a provider exists, but it sees only ciphertext |
-| **User-controlled** *(privacy-max)* | your own MinIO / Nextcloud / VPS / NAS | zero third party, full control; you are responsible for reachability + availability |
-| **Decentralized** *(ethos stretch)* | **IPFS** for blobs (the CID *is* the content hash) + a small signed-ref service for the head | matches the "diaspore" ethos, censorship-resistant; but P2P-from-a-phone (NAT, battery) and the mutable head are genuinely hard |
+| Store | How the agent reads and writes `blob/<hash>` and `ref/<name>` |
+|---|---|
+| Managed ("nowhere store") | The phone holds no store credentials. The gateway gives it short-lived signed URLs, one per object, and the phone moves the bytes straight to and from the object store. Reading is free; a write needs a lease on that object |
+| Self-hosted | Any S3-compatible object store. The phone keeps the endpoint, the bucket and the access keys that the owner typed in, and talks to the store directly |
+| Test store | Plain HTTP: `POST /blob`, `GET /blob/<hash>`, `GET` and `PUT /ref/<name>`. Only the test suites use it |
 
-Because a content-addressed blob is verifiable and identical everywhere, ~~the client can **replicate
-across several** stores (e.g. R2 + your own box + IPFS) and fetch from whichever answers first — which
-directly hardens the availability weakness below~~ *(retired 2026-10-22 (#60, dn-1109 #12): one R2 store is the design; see docs/product-decisions.md, "seventy-two recommendations accepted, and three more answers ...")*. The blob layer is "commodity"; the only piece that
-needs thought is the mutable head.
+Pointing a phone at another store is a change of settings, not of code. It does not move a profile's data.
 
-**Recommendation:** default to a **managed/self-hosted S3-compatible object store** (availability +
-simplicity), support **user-hosted** for the privacy-maximal user, and treat **IPFS** as the
-decentralized stretch once the mutable-head story is solid.
+## What can be the store
+
+| Option | What | Trade-off | State |
+|---|---|---|---|
+| **Managed object store** *(recommended on the setup screen)* | our S3-compatible object store, behind our gateway | reachable anywhere, nothing to run; a provider exists and sees what the table under "Threat model" says | built |
+| **User-controlled** | an S3-compatible bucket that the person rents, or a server of their own, such as MinIO | full control; the person sees to it that it is reachable, and pays its provider if there is one | built |
+| **Decentralized** *(ethos stretch)* | **IPFS** for the blobs, whose names are content hashes already, and a small signed pointer for the head | no single provider; peer-to-peer from a phone (NAT, battery) and the mutable head are hard | not built |
+
+A phone uses **one store at a time**. Copying a profile to several stores at once, to fetch from whichever answers
+first, was an early idea. It was retired on 2026-10-22 (#60, dn-1109 #12): one store is the design.
+
+In the managed store every object has a lease, and the gateway may delete what has not been renewed for longer than the
+lease and its grace time. The phone renews the leases of everything that a profile refers to: during a session when a
+renewal is due (`maybePayRent`, `core/agent/main.go`), and at a log off that saved (`renewAtSignOut`,
+`core/agent/logout_renew.go`).
 
 ## Design point 1 — the mutable head (the only hard part)
 
-Content-addressing nails immutable blobs; the per-profile "latest manifest" pointer is mutable, so it
-needs two protections the blob layer doesn't:
+A blob proves itself, because its name is its hash. The pointer to the latest state is mutable, so it needs two
+protections that a blob does not:
 
-- **Authenticated updates** — the head must be signed by a key derived from the blind-login
-  credentials, so **only the profile owner can move it**. A store (or a thief of the ciphertext)
-  cannot forge a new head.
-- **Rollback / replay protection** — a monotonic version (counter or timestamp) inside the signed
-  head, so a malicious or buggy store can't serve an **old** head to roll you back to stale state.
-
-This is the same problem git refs, IPNS, and Tahoe-LAFS mutable files solve. Diaspore already derives
-a per-identity key (P2.3); signing the head with it is the natural fit. *(Not yet implemented — the
-stub serves the head unauthenticated; this is a Phase 4/5 item.)*
+- **Signed updates (built).** Every save signs the header under a key from the profile's data key (`signVault`). A
+  sign-in refuses a signed header that does not verify, so a store cannot forge a head or change a signed one. The
+  limit: a header with no signature at all is still accepted, for profiles older than signing. So a store could strip
+  the signature and change the header's readable fields. The data itself stays encrypted and authenticated.
+- **Rollback protection (built, off by default).** Each header carries a version number that only grows. The phone could
+  remember the highest one it saw and refuse an older one (`checkRollback`). That would leave a lasting record on the
+  phone of every profile that signed in there, so it is off. A store can therefore serve an **older** head without the
+  phone noticing.
 
 ## Design point 2 — availability is critical
 
-Because the device is **amnesiac**, your private state exists *only* in the store at boot. If the
-store is unreachable, you boot to a blank profile (the OS is local and still boots; the *user data*
-just isn't there). Consequences:
+The phone keeps no lasting copy of a profile, so the store holds the only one. What follows from that:
 
-- Prefer a **managed/replicated** store over a single flaky P2P node — this is the main reason the
-  default is an object store, not pure IPFS.
-- ~~**Multi-store replication** (above) turns availability into "any one of N is up."~~ *(retired 2026-10-22, #60, as above)*
-- A degraded-but-usable mode: keep an optional **encrypted warm cache** of the working set so a brief
-  outage / offline boot still yields last-known-good user data (the device cache is itself wiped on
-  power-off to preserve the amnesiac property — it is a cache, not persistence).
+- **No connection at a sign-in.** The person gets an empty session that stays on this phone. Once the phone is online
+  again, a notice offers "Load my saved data": if the name has saved data, the empty session ends and the profile is
+  loaded.
+- **The data does not load.** The gate offers to try again, or to restore the last good version
+  ([snapshot-history.md](snapshot-history.md)).
+- **Power-off.** Nothing runs at a power-off, so what changed since the last save is lost. A session is saved about
+  every 15 minutes by default (`syncLoop`, `core/agent/main.go`), at "Back up now" and at log off. A profile can limit
+  the timed saves to Wi-Fi or turn them off.
+- An **encrypted cache** of the last state on the phone, so that a sign-in without a connection still shows something,
+  is an idea and not built.
+
+This is the main reason why the default is a managed object store and not a peer-to-peer network.
 
 ## Design point 3 — metadata / traffic analysis
 
-E2E encryption hides *contents*, not *shape*. A store (or a network observer) still sees blob
-**sizes**, **counts**, and **access timing**, which can fingerprint which apps a profile has.
-Mitigations (hardening, not yet done):
+Encryption hides *contents*, not *shape*. A store, or someone who watches the network, still sees blob **sizes**,
+**counts** and **access timing**, which can hint at the apps in a profile. What there is against it:
 
-- **Size-bucket / pad** chunks to fixed sizes so blob sizes carry no information. Decided 2026-11-02 (h54 #2,
-  `docs/product-decisions.md`, "five answers to harvest 54 ..."). **Reader built (NWP-20261124-22), writer not:**
-  the agent reads the format below, and nothing in the seal writes version 3 yet. The writer is slice (b), behind
-  its flag, after a release carrying this reader has reached every phone.
+- **Padding, half built.** Chunks and manifests are to be padded to fixed steps, so that their sizes say less. Decided
+  2026-11-02 (h54 #2). **The reader is built (NWP-20261124-22), the writer is not:** the agent reads the format below,
+  and nothing in the seal writes version 3 yet. The writer is slice (b), behind its flag, after a release carrying this
+  reader has reached every phone.
   - A **version-3 chunk** is `seal(key, zstd(chunk) || 0x80 || 0x00*k)`, k >= 0. The writer chooses k so the
     stored object length (`len(payload) + 28`, the GCM nonce and tag) is a multiple of 256 KiB. The 0x80 marks
     where the pad starts: a zstd frame can end in 0x00 bytes (its checksum), so zeros alone are not a boundary.
   - A **version-3 manifest** is `seal(dk, cdcMagic || JSON || 0x20*n)`. The writer chooses n so the plaintext
     length is a power of two. `json.Unmarshal` already ignores the trailing spaces, so a padded manifest reads
     with no code change.
+  - A manifest that mixes padded and unpadded chunks is to be labelled **version 2** (decided 2026-11-06, h60 #20).
   - **Heads are not padded.**
   - Read rules (`unpackChunk`, `core/agent/main.go`; `unpadChunk`, `core/agent/chunk_pad.go`):
     (a) version >= 3: strip the pad (trailing 0x00 bytes, then exactly one 0x80; no 0x80 is an error), then
@@ -116,55 +135,38 @@ Mitigations (hardening, not yet done):
     files, the `Ess` carry, the content cache). Once the writer is on, a phone that has only this reader and
     seals over a padded version-3 head writes those padded chunk hashes into its new V2 manifest. A reader
     keyed strictly on the version would then fail them.
-- Fetch the **whole working set uniformly** (don't lazily reveal access order for sensitive items).
-- Optional **cover traffic** / decoy fetches for high-threat profiles.
+- **Access order.** A sign-in fetches every chunk it needs, whatever the person opens first. Large photos and videos can
+  stay in the store until they are opened ([on-demand-media.md](on-demand-media.md)), so the store sees when their
+  chunks are read.
+- **Cover traffic** (decoy fetches) is not built.
 
 ## Threat model — what the store can and cannot do
 
-| The store **cannot** | The store **can** (mitigations) |
+| The store **cannot** | The store **can** |
 |---|---|
-| read your data (client-side AEAD) | see ciphertext blob sizes/timing → *pad + uniform fetch* |
-| enumerate/correlate profiles by name (refs are hashed) | count blobs per head → *bucketing* |
-| forge a new head *(once head-signing lands)* | withhold data / go down → ~~*replicate across stores*~~ *(retired 2026-10-22, #60, as above)* |
-| tamper a blob undetected (content hash) | serve a stale head *(until rollback protection lands)* |
+| read your data (it is encrypted on the phone), unless it guesses a weak passphrase offline | see the sizes and the number of the objects, the times, and the IP address of each request |
+| list profiles by name (refs are derived; except an older release's data export, above) | read a profile's header: the kinds of keys, the save count, the last save time, the kept versions |
+| forge or change a signed head *(an unsigned one is still accepted, see above)* | withhold data or go down |
+| change a chunk undetected (its name is its hash) | serve an older head *(the check for it is off by default, see above)* |
 
-Net: **confidentiality + integrity rest on the device and the math, not on trusting the store.** The
-store is trusted only for **availability**~~, and that is addressed by replication~~ *(retired 2026-10-22, #60, as above)*.
+Net: **confidentiality and integrity rest on the phone and the math, not on trust in the store.** The store is trusted
+for **availability**, and for serving the newest head.
 
-## Current state → production path
+## What is built
 
-- **Now:** `store_server.py` — a filesystem-backed HTTP store implementing the blob/ref API; used by
-  every Phase 0–3 proof (host-local: `127.0.0.1` / the Cuttlefish host `192.168.97.1`).
-- **Production:** the same API over (a) an S3 adapter (MinIO/R2/B2/S3), with (b) **head-signing** +
-  **rollback protection** added, and (c) optional ~~**multi-store replication** +~~ *(retired 2026-10-22, #60, as above)* **size bucketing**.
-  None of this touches the on-device agent beyond the store URL + the head-signature check.
-
-## Phase 4 (FP3) — what changes concretely
-
-The Cuttlefish proofs used a host-local store; a real FP3 on real WiFi needs a store **reachable on
-the internet**. For P4.5 (flash + validate) we point the device at a real endpoint — simplest is a
-**small bucket or VPS you control** (privacy-maximal, ~free at this scale). The agent is unchanged;
-only the store URL differs. Head-signing ~~+ replication~~ *(retired 2026-10-22, #60, as above)* can follow once the loop is validated on
-hardware.
+- **S3 backend** in the agent (`minio-go`), for a self-hosted store. The managed store goes through the gateway's signed
+  URLs instead, with the same objects.
+- **Signed heads**, and the rollback check that is off by default (Design point 1).
+- **Delta saves.** `cdcSplit` cuts the data into chunks by content, about 1 MiB on average and at most 4 MiB, and a save
+  uploads only the chunks that the store does not have. This is what makes saving every few minutes affordable.
+- **Saves during a session** (Design point 2).
+- **Kept versions.** The header lists earlier manifests, and the apps' own data can go back to one of them. Photos,
+  files and the other parts stay at their latest save ([snapshot-history.md](snapshot-history.md)).
 
 ## Open items
 
-- [ ] Sign the head with the per-identity key + add a monotonic version (rollback protection).
-- [x] **S3 backend in the agent** — done (`minio-go`; `store` arg = `s3`, config via env). **Validated against
-      Filebase (Sia-backed):** push 497 ms, working-set restore 269 ms, full 412 ms, E2E confirmed
-      (`P4_2_S3_PASS`). Same code path works for sia.storage S3d (when it ships), Cloudflare R2, Backblaze B2, MinIO.
-- [ ] **Continuous background delta-sync** — a looping `diaspore_sync` service that pushes a delta every
-      N min (+ on meaningful change / screen-off / while charging), **not only on shutdown**. *Required*,
-      not optional: `/data` is wiped on power-off so the store is the only durable copy — an unclean
-      power-off (battery/crash/yank) otherwise loses the whole session. Shrinks the loss window to the
-      push interval.
-- [ ] **Chunk-level content-addressing for delta-efficient push** — replace the current whole-item
-      re-seal (random GCM nonce → even unchanged data gets a new hash and re-uploads in full) with
-      content-defined chunking + **stable chunk hashes** (the casync/restic model proven in P3.3 [0.23%
-      delta] + the Phase 0 sim), so each push transfers only changed chunks. Prerequisite for making
-      continuous sync affordable. Needs convergent/deterministic addressing (hash plaintext chunks) so
-      unchanged chunks dedup.
-- [ ] ~~Multi-store replication + read-from-fastest in the agent.~~ *(retired 2026-10-22 (#60, dn-1109 #12): one R2 store is the design; see docs/product-decisions.md, "seventy-two recommendations accepted, and three more answers ...")*
-- [ ] Size-bucket/pad chunks; uniform working-set fetch. *(The pad reader is built, NWP-20261124-22; the writer is not.)*
+- [ ] Encrypt the header as well. *(Its format is in the code, `core/agent/sealed_heads.go`, `NWP-20261224-47`; nothing
+      writes it yet.)*
+- [ ] Size-bucket/pad chunks. *(The pad reader is built, NWP-20261124-22; the writer is not.)*
 - [ ] (stretch) IPFS blob backend + signed-ref/IPNS head for the decentralized story.
-- [ ] Encrypted warm cache for degraded/offline boot (still wiped on power-off).
+- [ ] Encrypted warm cache for a sign-in without a connection.

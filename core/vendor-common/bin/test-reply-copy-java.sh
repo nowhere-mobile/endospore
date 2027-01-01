@@ -171,4 +171,8 @@ mut "S4 keptSetForDelta's catch returns an empty set" pa 's/(Log\.w\("NowhereCho
 # NWP-20261113-11 (case 1): the apps line after a save that left #apps behind.
 mut "S5 storedAppsLine ignores lastSaveLeftApps"      rc 's/return lastSaveLeftApps\n/return false\n/' || fails=$((fails+1))
 mut "S6 the Your data call passes false always"       pa 's/measured, unsaved, leftApps\);/measured, unsaved, false);/' || fails=$((fails+1))
+# NWP-20270107-31: the kept apps that are not on this phone.
+mut "N9 all-saved stays beside a missing app"         rc 's/new AppsLine\(allSaved \? b\.toString\(\) : /new AppsLine(/' || fails=$((fails+1))
+mut "N16 the new sentence replaces every line"        rc 's/new AppsLine\(allSaved \? b\.toString\(\) : line\.text \+ "\\n" \+ b, /new AppsLine(b.toString(), /' || fails=$((fails+1))
+mut "N17 the new sentence drops the warning"          rc 's/\+ b, line\.warn\);/+ b, false);/' || fails=$((fails+1))
 [ "$fails" -eq 0 ] && echo "== all mutations convicted" || { echo "== $fails mutation(s) not convicted"; exit 1; }

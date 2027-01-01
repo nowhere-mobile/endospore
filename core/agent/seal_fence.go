@@ -92,9 +92,10 @@ func sealFenceDir() string {
 // fenceRefOK reports whether r may name a marker file. Every legitimate fence ref -- profileRefV2/Legacy,
 // unitHeadRef, accountDirRef, recoveryRef, an export key's name -- is a 64-char lowercase hex digest, and
 // isContentHash is already the gate this codebase puts on store-supplied refs (repoint.go, getHeadBlob).
-// Anything else NEVER reaches the filesystem: v.RecoveryRef is a plaintext field of a blob the STORE served,
-// and filepath.Join cleans "..", so "../../nowhere.conf" would otherwise write (arm), remove (lift) or
-// stat (blocks) /data/nowhere/nowhere.conf -- de-enrollment (#144; docs/backlog.md §H, NWP-20261011-09).
+// Anything else NEVER reaches the filesystem: the recovery ref is a field of a blob the STORE served, read after the
+// key opened, through vaultRecoveryRef (vault_read.go), which does not check its shape. filepath.Join cleans "..",
+// so "../../nowhere.conf" would otherwise write (arm), remove (lift) or stat (blocks)
+// /data/nowhere/nowhere.conf -- de-enrollment (#144; docs/backlog.md §H, NWP-20261011-09).
 func fenceRefOK(r string) bool { return isContentHash(r) }
 
 // sealFenceSeqName is the counter file inside sealFenceDir. Refs are hex sha256, so a leading dot cannot
@@ -407,7 +408,7 @@ func noteSealFenceRefusal(what, storeKey string) {
 
 // sealFenceRefKeys returns every store ref key a delete of (name, pass) covers -- both KDF generations of
 // every scope, plus this device's per-unit heads when #91 multi-device is on. The recovery ref is NOT here:
-// it is only reachable by parsing the vault, so deleteProfile appends it.
+// it is only reachable from the vault, after its key opened (vaultRecoveryRef), so deleteProfile appends it.
 //
 // ⚠ deleteScopeSuffixes is the shared source of truth. When #91 ships ON, its per-unit heads must join the
 // PURGE too, not just this fence -- fencing them without purging them makes a multi-device build LOOK fixed
@@ -434,7 +435,8 @@ func sealFenceRefKeys(name, pass string) []string {
 // one is simply never written again. A RESTORE puts the SAME vault bytes back, so its recovery ref is
 // byte-identical to the one the delete fenced. Restore is the only path that reproduces it.
 //
-// Reading the recovery ref needs no key: it is a plaintext vault field (a hash, and the vault type says so).
+// The recovery ref is read after the key opened, through vaultRecoveryRef (NWP-20270108-01). When the header could
+// not be read, the scope and account names are lifted without it, and its marker stays.
 // headBlobGet is the prefetch cache resolveKeyHead just populated for this same head, so it costs nothing.
 // dk is that call's data key, which is what lets accountDeleteRefs reach the account's OTHER lineages; it is
 // nil-safe and returns nil outright while #91 multi-device is off, which is everywhere today. That arm-set
@@ -464,23 +466,29 @@ func sealFenceRefKeys(name, pass string) []string {
 // does not cover -- a self-hosted (BYO-store) device, where the client-side fence "is the ONLY half" and
 // nothing preflights a direct write to the store.
 //
-// Checking R costs no key: `RecoveryRef` is a plaintext vault field, the same property `loginLiftRefs`
-// relies on. Safety is unchanged -- this only decides WHETHER to lift, and the lift itself is still
+// R is read after the key opened (dk, which the login already holds), through vaultRecoveryRef, as in
+// `loginLiftRefs`. A header that could not be read answers FALSE, never true: true would lift, and so bump the
+// fence's sequence, at every sign-in, and that refuses the seals in flight (NWP-20270108-01).
+// Safety is unchanged -- this only decides WHETHER to lift, and the lift itself is still
 // gated on `ok`, i.e. a live head that opened for this passphrase.
-func loginFenceArmed(base, name, pass, head string) bool {
+func loginFenceArmed(base, name, pass string, dk []byte, head string) bool {
 	if sealFenceBlocks(profileRefV2(name, pass)) || sealFenceBlocks(profileRefLegacy(name, pass)) {
 		return true
 	}
-	if v, isV := parseVault(headBlobGet(base, head)); isV && v.RecoveryRef != "" {
-		return sealFenceBlocks(v.RecoveryRef)
+	if v, isV := parseVault(headBlobGet(base, head)); isV {
+		if r, err := vaultRecoveryRef(v, dk); err == nil && r != "" {
+			return sealFenceBlocks(r)
+		}
 	}
 	return false
 }
 
 func loginLiftRefs(base, name, pass string, dk []byte, head string) []string {
 	refs := append(sealFenceRefKeys(name, pass), accountDeleteRefs(base, name, pass, dk)...)
-	if v, isV := parseVault(headBlobGet(base, head)); isV && v.RecoveryRef != "" {
-		refs = append(refs, v.RecoveryRef)
+	if v, isV := parseVault(headBlobGet(base, head)); isV {
+		if r, err := vaultRecoveryRef(v, dk); err == nil && r != "" {
+			refs = append(refs, r)
+		}
 	}
 	return refs
 }

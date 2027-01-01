@@ -288,13 +288,14 @@ else no "PIN K2-call: $(printf '%s; ' "${KCE[@]}")"; fi
 NDATE=$(grep -cF 'exists(ctx, android.provider.CallLog' "$TI"); NURI=$(grep -cF 'exists(ctx, uri, when)' "$TI")
 if [ "$NDATE" = 0 ] && [ "$NURI" = 0 ]; then ok "PIN K2-call: no call look-up by date alone is left (exists(ctx, android.provider.CallLog: 0, exists(ctx, uri, when): 0)"
 else no "PIN K2-call: a call look-up by date alone is left (exists(ctx, android.provider.CallLog: $NDATE, exists(ctx, uri, when): $NURI; want 0 and 0)"; fi
-MSTAMP=$(line "$TI" '            pdu.put("m_id", mmsKey(when)); // NWP-20261006-07: names this delivery, so a redelivery finds it (mmsExists)')
+MSTAMP=$(line "$TI" '            pdu.put("m_id", mmsHalfKey(when)); // its own id comes last, after every write (nameMms)')
+MDROP=$(line "$TI" '            dropHalfMms(ctx, when);')
 MINS=$(line "$TI" '            Uri mmsUri = ctx.getContentResolver().insert(Uri.parse("content://mms"), pdu);')
-if [ "$MSTAMP" -gt 0 ] && [ "$MINS" -gt 0 ] && [ "$MSTAMP" -lt "$MINS" ]; then
-  ok "every MMS is stamped with its message id before the insert (line $MSTAMP < $MINS)"
-else
-  no "the MMS message id is not stamped before the insert (stamp $MSTAMP, insert $MINS) -- mmsExists can never find it"
-fi
+MPART=$(line "$TI" '            for (boolean b : ok) seen.part(b); // NWP-20261129-02: each part'"'"'s final outcome, once')
+MNAME=$(line "$TI" '            if (!nameMms(ctx, id, when)) return false; // not found under its id, so the next pass or sign-in writes it anew')
+MKEPT=$(line "$TI" '            insertedThisRun.add(mmsK2Key(when));')
+inorder "every MMS takes its message id last: the rest of a cut-off delivery is removed first, then a temporary one before the insert, its own after its parts and before the run takes it for delivered (remove $MDROP < stamp $MSTAMP < insert $MINS < parts $MPART < name $MNAME < $MKEPT)" \
+  "$MDROP" "$MSTAMP" "$MINS" "$MPART" "$MNAME" "$MKEPT"
 if [ "$(grep -c 'ensureSmsRead(ctx);' "$TI")" = 1 ]; then
   ok "the read grant has exactly one caller"
 else
@@ -487,7 +488,9 @@ if [ "$MUTATE" = yes ]; then
   mutate "the MMS existence check dropped" \
          '/^            int step = rowStep(TelSub.lookup(canReadMessages(ctx), mmsExists(ctx, when)));$/d'
   mutate "the MMS message id no longer stamped" \
-         '/^            pdu.put("m_id", mmsKey(when));/d'
+         '/^            if (!nameMms(ctx, id, when)) return false;/d'
+  mutate "an MMS carries its own id from its insert on" \
+         's/pdu.put("m_id", mmsHalfKey(when));/pdu.put("m_id", mmsKey(when));/'
   mutate "the MMS lookup by date instead of its id" \
          's/"m_id=? AND msg_box=?", new String\[\]{mmsKey(when), "1"}/"date=?", new String[]{Long.toString(when \/ 1000L)}/' \
          'mmsExists differs'

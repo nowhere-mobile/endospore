@@ -1,196 +1,186 @@
-# Diaspore — Enrollment & Configuration (the "Day 0" flow)
+# Enrollment and configuration (the "Day 0" flow)
 
-Status: design · 2026-06-10 · pairs with [storage.md](storage.md); UI extends the P3.1 chooser
+**Status:** built, in both editions. This document covers the first day of a phone and of a profile: where the data is
+kept, how a profile is created, and its recovery code. It pairs with [storage.md](storage.md).
 
 > For the **as-built** identity semantics — why names aren't unique, Create vs Unlock, when a recovery code
 > appears, and what "delete my profile" actually does — see [identity-model.md](identity-model.md).
 
-The blind-login chooser (P3.1) answers **"Day N"** — *unlock an existing profile*. This doc covers
-**"Day 0"** — *create a profile, set a recovery key, and choose where your data is saved.* It's the
-counterpart we haven't built yet, and it also surfaces two crypto refinements the unlock-only path
-let us skip.
+Signing in answers **"Day N"**: open a profile that exists. This document covers **"Day 0"**: create a profile, write
+down its recovery code, and choose where the data is saved.
 
-## The gap
+## The first day of a phone
 
-Today the chooser only **unlocks**: name + passphrase → derive keys → restore. There is no path to
-**create** a profile or **configure the store**, and the demo crypto has two simplifications that are
-fine for one user but wrong for production (collisions, no recovery). Enrollment fixes all of this.
+A freshly installed phone shows a welcome and then asks three things in a row (`ChooserActivity`, `buildFirstRunWelcome`
+to `showFirstRunOwner`):
+
+1. **Wi-Fi.**
+2. **Where the data is kept** (section 3).
+3. **An owner passphrase for the phone itself**, which the screens call the device passphrase. It guards the settings
+   that belong to the phone and not to a profile. It is not a profile's passphrase.
+
+**Skip setup** skips the first two. It never skips the owner passphrase. After that the gate appears: a form for a
+profile name and a passphrase, and under it the link **Create a profile**.
 
 ## 1 — Create a profile (name + passphrase)
 
-A "create" mode on the chooser:
+1. The person types a **profile name**, a **passphrase**, and the passphrase again. Nothing is listed. A **hidden**
+   profile is created the same way, and nothing at the gate tells it from the others.
+2. The login daemon refuses a passphrase that is too weak (it needs at least 12 characters, `passphraseStrong`), a name
+   that contains `#`, and a name and passphrase that already have a profile.
+3. It makes the key material (sections 2 and 4) and writes an **empty profile** to the store. The profile then exists.
+4. The gate shows the **recovery code** once and waits until the person taps **I've written it down**. Then it signs in
+   to the new profile.
 
-1. Enter desired **profile name** + **passphrase** + confirm. (Blind: nothing is listed; a
-   **hidden/duress** profile is created *identically* — that's what makes it deniable.)
-2. Derive the key material (below) and **initialize an empty manifest** in the store → the profile now
-   exists and is immediately usable.
-3. Show the **recovery key** (below) and require the user to record it.
+The daemon's part is `handleCreate` in `core/agent/main.go`. A create needs a store and a connection. It is refused
+while another session is signed in, and while one is parked behind a cold lock.
 
-Mechanically this is a small extension of the agent (which already derives keys + pushes manifests)
-and the chooser app (add a "Create" path next to "Unlock").
+## 2 — Recovery code (not optional)
 
-## 2 — Recovery key (non-optional)
+The store holds only ciphertext and we hold no key. So without a second way in, **a forgotten passphrase would mean data
+that nobody can open again**. This is the second way in:
 
-The store is zero-knowledge, so **a forgotten passphrase = permanently unrecoverable data** unless we
-plan for it. Fix: don't encrypt data directly with the passphrase-derived key. Instead:
+- A random 32-byte **data key `DK`** encrypts the profile's data.
+- The profile's head in the store holds `DK` **wrapped** twice, in two key slots:
+  - `wrap(DK, KEK_pass)`, where `KEK_pass = Argon2id(passphrase, salt(name))`;
+  - `wrap(DK, KEK_recovery)`, where `KEK_recovery = Argon2id(recovery entropy, salt(name))`. The recovery entropy is 128
+    random bits. The 12 words are their BIP39 form.
+- Either slot opens `DK`: the passphrase **or** the 12 words.
 
-- Generate a random **data key `DK`** (the thing that actually encrypts the manifest/blobs).
-- **Wrap** `DK` twice and store both wrapped copies in the (ciphertext) head:
-  - `wrap(DK, KEK_pass)` where `KEK_pass = Argon2id(passphrase, salt(name))`
-  - `wrap(DK, KEK_recovery)` where `KEK_recovery` = a high-entropy **recovery key** shown once at
-    enrollment (e.g. a BIP39-style mnemonic the user writes down).
-- To open: unwrap `DK` with **either** the passphrase **or** the recovery key.
+This is the pattern that FileVault and BitLocker use, and it also gives **a change of passphrase without encrypting the
+data again**: `rotateVault` wraps the same `DK` under the new `KEK_pass`.
 
-This is the standard recovery-key/key-wrapping pattern (FileVault/BitLocker-style), and it also gives
-**passphrase rotation for free** — change the passphrase by re-wrapping `DK` under a new `KEK_pass`,
-*without* re-encrypting any data. (The current demo encrypts directly with `Argon2id(pass)` → no
-recovery, and a passphrase change would mean re-encrypting everything. The DK-wrapping design is the
-production fix.)
+At the gate, **Trouble signing in?** leads to **Forgot your passphrase?**. It takes the name, the 12 words and a new
+passphrase (`recoverVault`). The slots a profile can gain later, for its phone's security chip and for security keys,
+are in [se-binding.md](se-binding.md) and [credential-tiers.md](credential-tiers.md). The whole recovery path is in
+[recovery.md](recovery.md).
 
 ## 3 — Where data is saved (store config on an amnesiac device)
 
-This is the subtle one, because **the device wipes `/data`** — so "which store" can't live there.
-Two layers:
+A session's data lives in the store and is wiped from the phone. **Which** store that is belongs to the phone, not to a
+session.
 
-- **Backend choice** (managed default / self-hosted URL+creds / IPFS — see [storage.md](storage.md))
-  is picked during enrollment.
-- **Where that choice lives** has two designs:
+- The setting is `/data/nowhere/nowhere.conf`, readable by root only. It is part of the gate's own data, so a sign-out
+  or a power-off does not remove it. A factory reset does.
+- An image can carry a default in `/system/etc/nowhere/nowhere.conf`. At start the two files are merged, and the phone's
+  own file wins, key by key (`nowhere_login.sh`).
 
-| | **v1 — device-level config** | **target — discovery/bootstrap** |
-|---|---|---|
-| Where store config lives | OS/device layer (persists; only `/data` is wiped) + a built-in **default** | nowhere on the device — resolved from name+passphrase |
-| Roam to a new device | works if devices share the store / default; self-hosted = set per device (or scan a QR) | **seamless** — any device pointing at the same discovery endpoint re-materializes you, store and all |
-| New dependency | none (just a default) | one tiny **discovery endpoint** (zero-knowledge KV, replicable) |
-| Build cost | low | one indirection on top of the existing crypto |
+First run offers two stores:
 
-**Discovery/bootstrap, concretely:** name+passphrase → a deterministic **bootstrap ref** → `GET` at a
-well-known discovery endpoint → returns your **sealed store-config** → unseal → now talk to your real
-store. The discovery endpoint only ever sees opaque refs → ciphertext, exactly like the data store, and
-can be replicated. Enrollment just `PUT`s the sealed store-config at your bootstrap ref.
+| Choice | What the phone keeps |
+|---|---|
+| **nowhere store** (recommended) | the address of our gateway and no store credentials (`SET-STORE-MANAGED`) |
+| **Self-host your own** | the address, region, bucket, access key and secret key of an S3-compatible store (`SET-STORE`) |
 
-Because the GET only ever returns sealed, zero-knowledge ciphertext at an unguessable ref, the **lookup can
-be anonymous** — point the device at a **public-read** discovery bucket with *no credentials* and a fresh
-device bootstraps with **zero baked creds** (DIA-20260615-44: `discoCanLookup()` = endpoint+bucket; an
-anonymous HTTP GET fetches the sealed blob; only **publish** needs write creds). That removes the
-leaked-image-key risk from the bootstrap path; scoped **write** tokens are the remaining Phase-2 broker step.
+Later the choice is under Owner settings, **Store settings**, behind the owner passphrase. A phone on a store of its own
+can change it there. A phone on the nowhere store sees which store it uses and no fields to change it.
 
-**Plan:** ship **v1 (device-level config + default)**; add the **discovery layer** as the upgrade that
-makes roam-to-any-device seamless.
+**Signing in on another phone** works with the name and the passphrase when both phones use the same store, as two
+phones on the nowhere store do. A phone that is to use another store needs that store's settings first, by hand or by
+discovery. A profile that is tied to one phone does not open on another one with the passphrase
+([se-binding.md](se-binding.md)).
 
-## 4 — Ref binding (a correctness fix enrollment forces)
+**Discovery** is the part that fetches those settings. It is built in the agent, and it is off unless an image or a
+phone names a discovery store:
 
-Today `ref = sha256("diaspore-ref:" + name)` — *name only*. Two users picking "alice" collide on the
-same head. Production must bind the ref to **name + passphrase** so distinct identities get distinct,
-**unguessable** refs (which also strengthens deniability — you can't even probe whether a name exists
-without its passphrase). Clean derivation, with key separation:
+- The settings are `DISCO_*`, in `/data/nowhere/discovery.conf` or else in `/system/etc/nowhere/discovery.conf`. An
+  image gets the second file only when the build was given one: `discovery.conf` is git-ignored, and the repository
+  holds only `discovery.conf.example`. No ring configuration names a discovery store.
+- **Publish.** After a create, after a throwaway is saved and after a sign-in, a phone that may write to the discovery
+  store seals its store settings and puts them at the profile's **bootstrap ref** (`autoPublish`).
+- **Look up.** A phone without a store derives the same address at a sign-in, fetches the record, opens it and takes
+  over the settings (`tryDiscover`). A wrong name or passphrase finds nothing. A record is used only when it holds the
+  settings of a store of one's own; the nowhere store needs no discovery.
+- The discovery store sees only ciphertext, at addresses that need the name **and** the passphrase (section 4). So the
+  look-up can do without credentials: with a **public-read** discovery bucket, the endpoint and the bucket name are
+  enough (`discoCanLookup`). Only publishing needs write keys (`discoConfigured`).
+
+## 4 — Ref binding
+
+A profile's name alone never names anything of the profile in the store. Every address is bound to **name +
+passphrase**, so two people who both pick "alice" get different addresses, and nobody can probe whether a name exists
+without its passphrase. The derivation (`profileRefV2`, `bootstrapRef`, `bootstrapKey`; all the formulas are in
+[identity-model.md](identity-model.md)):
 
 ```
-master      = Argon2id(passphrase, salt = sha256("diaspore-salt:" + name))
-ref         = hex( HKDF(master, "diaspore-ref") )        # storage location (unguessable)
-KEK_pass    =      HKDF(master, "diaspore-kek")           # wraps DK (see recovery)
-bootstrapRef= hex( HKDF(master, "diaspore-bootstrap") )   # discovery lookup
+K            = Argon2id(passphrase, salt = sha256("nowhere-salt:" + name))             # 1 pass, 64 MiB, 4 lanes
+ref          = hex(HMAC-SHA256(K, "nowhere-ref-v2"))                                   # where the profile's head is
+KEK_pass     = K                                                                       # wraps DK (section 2)
+bootstrapRef = hex(HMAC-SHA256(K, "nowhere-bootstrap-ref-v2"))                         # the discovery record (section 3)
+bootstrapKey = Argon2id(passphrase, salt = sha256("nowhere-bootstrap-salt:" + name))   # seals that record
 ```
 
-One `master` per (name, passphrase); separate sub-keys for naming, key-wrapping, and discovery — never
-the same key for two purposes.
+So each guess of a passphrase costs one Argon2id run, also for someone who can list the whole store. The labels differ,
+so a discovery address never equals a head's address, and the two may share one store.
 
 ## 5 — Enrollment rate-limit (anti-flood)  *(DIA-20260615-41)*
 
-Create is **open** — the gate has no profile list and no admin step, so anyone at the device can mint a new
-`(name, passphrase)`. That's by design for the blind/anonymous model, but it means a script at the gate could
-flood the store with junk heads/blobs (storage abuse / quota drain). The agent throttles `CREATE` with a
-**per-device token bucket**:
+Create is **open**: the gate has no profile list and no admin step, so anyone who holds the phone can create a new
+`(name, passphrase)`. A script at the gate could therefore flood the store with junk. The agent throttles `CREATE` with
+a **per-device token bucket** (`enrollAllow`):
 
-- **Capacity** `NOWHERE_ENROLL_MAX` (default **5**), **fully refilled over** `NOWHERE_ENROLL_WINDOW`
-  seconds (default **3600**). Refill is continuous (`MAX/WINDOW` tokens/s), so a fresh device allows a burst
-  of `MAX` — normal first-run setup — then ~`WINDOW/MAX` between creates.
-- **State** is a tiny JSON `{tokens, ts}` at `/data/nowhere/enroll`, the same persistence class as the
-  rollback anchor and the conf: it **survives the power-off wipe** (only the tmpfs `state` dir is RAM), so an
-  attacker can't reset the limit by power-cycling. Only a factory reset clears it.
-- Checked in `handleCreate` **after** the `NOSTORE` guard and **before** any store I/O, so a throttled flood
-  never even issues store requests. On denial the daemon replies `RATELIMIT <retry-seconds>` and the gate
-  shows *"too many new profiles — try again in N min"*. Login/unlock is **not** limited (the blind gate
-  already makes wrong-pass attempts expensive + indistinguishable).
-- `NOWHERE_ENROLL_MAX=0` **disables** it (turnkey / trusted single-user devices).
+- **Capacity** `NOWHERE_ENROLL_MAX` (default **5**), **fully refilled over** `NOWHERE_ENROLL_WINDOW` seconds (default
+  **3600**). The refill is continuous (`MAX/WINDOW` tokens a second). So a fresh phone allows a burst of `MAX`, enough
+  for a first setup, and then one create about every `WINDOW/MAX` seconds.
+- **State** is a small JSON file `{tokens, ts}` at `/data/nowhere/enroll`. Like the store setting it outlives a
+  power-off (only the `state` folder beside it is RAM), so power-cycling does not reset the limit. A factory reset does.
+- The check runs in `createPrecheck`, **after** the `NOSTORE` guard and **before** any store I/O, so a throttled flood
+  sends no store requests. On a refusal the daemon answers `RATELIMIT <retry-seconds>`, and the gate shows *"too many
+  new profiles — try again in about N min"*. Signing in is **not** limited: a wrong passphrase costs its Argon2id run
+  and looks like any other blank.
+- `NOWHERE_ENROLL_MAX=0` **disables** it.
 
-**A damaged state file starts a full bucket, on purpose** (`docs/product-decisions.md`, 2026-10-31, harvest 49
-item 11; `NWP-20261119-22`). A missing file is an unseen device and starts a full bucket. The agent reads a file
-that is there but cannot be read, does not parse or has no positive timestamp in the same way. Whatever can damage
-the file can also delete it. So failing closed protects nothing, and it makes an honest user wait. For a damaged
-file the agent logs one line to login.log. The line names no profile and none of the file's contents:
+**A damaged state file starts a full bucket, on purpose** (decided 2026-10-31, harvest 49 item 11; `NWP-20261119-22`). A
+missing file is an unseen device and starts a full bucket. The agent reads a file that is there but cannot be read, does
+not parse or has no positive timestamp in the same way. Whatever can damage the file can also delete it. So failing
+closed protects nothing, and it makes an honest user wait. For a damaged file the agent logs one line to login.log. The
+line names no profile and none of the file's contents:
 `[logind] enroll: the create throttle at /data/nowhere/enroll was unreadable (<why>) -- starting a full bucket of 5 (h49 #11, by design)`,
-where `<why>` is `read-error`, `unparsable` or `no-timestamp`. A missing file logs nothing. The next save replaces
-the damaged file (`saveEnroll`, a synced temp file and a rename, `NWP-20261118-23`), so one damage logs one line. A
-value that parses but is out of range, such as a negative count, is still trusted. Pinned by
+where `<why>` is `read-error`, `unparsable` or `no-timestamp`. A missing file logs nothing. The next save replaces the
+damaged file (`saveEnroll`, a synced temp file and a rename, `NWP-20261118-23`), so one damage logs one line. A value
+that parses but is out of range, such as a negative count, is still trusted. Pinned by
 `core/agent/enroll_reset_line_test.go`.
 
-Scope: this is a **local, one-device** throttle. It does not stop a distributed attacker ~~with many devices~~ *(a flood needs no devices, only a script against the gateway: `docs/product-decisions.md`, 2026-10-20, Q109)* —
-that's the job of the **store-side enrollment gate / scoped credentials** (a Phase-2 least-knowledge broker
-that issues per-enrollment tokens), which is **still not built**. What is built is the bound Q109 set as the launch
-condition for a free tier on a public production store: nowhere-cloud `NWC-20261112-10` added
-`GATEWAY_FREE_NEW_PER_DAY`, a global cap on the new free profiles the gateway admits per UTC day (a profile holding no
-unexpired ref and no live grant), on the free lease and the token-less entitled lease alike, counted in memory as a
-day and an integer with no profile, IP or identity kept; a refused new profile gets a 402 *"free tier full today"*
-and can still pay. `0`, the default, is still no cap, but since nowhere-cloud `NWC-20261122-01` (h52 #6,
-`docs/product-decisions.md`, 2026-11-01, *"twenty-two answers to harvests 50, 51 and 52 ..."*) `configure`
-(`cmd/gateway/main.go`) refuses to start a production gateway whose free tier is on until the cap is set; prod
-carries 500 a day. A missing `GATEWAY_ENV` counts as prod. A beta box says `GATEWAY_ENV=beta` and runs without a
-cap, and `NOWHERE_DEV=1` lifts the refusal for local dev. Tracked in
-`docs/backlog.md` §B as *"Nothing stops a distributed enrollment flood"*.
+**Scope: one phone.** A flood needs no phones, only a script against the gateway. For that the gateway has a bound of
+its own (nowhere-cloud `NWC-20261112-10`): `GATEWAY_FREE_NEW_PER_DAY` caps how many new free profiles it admits per UTC
+day. A profile is new when it holds no unexpired ref and no live plan. The count is a day and a number in memory, with
+no profile, IP address or identity. A new profile over the cap is answered 402 *"free tier full today"* and can still
+pay. A production gateway refuses to start with a free tier and no cap (`NWC-20261122-01`); a beta gateway may run
+without one. A gate that admits each new profile on its own, with a token issued for it, does not exist.
 <!-- backlog: Nothing stops a distributed enrollment flood -->
 
-## UI — extend the P3.1 chooser
+## What the gate offers
 
-The chooser app grows three entry points (still blind — no profile list):
+There is no profile list anywhere.
 
-- **Unlock** (exists) — name + passphrase → restore.
-- **Create** — name + passphrase + confirm → recovery key → init manifest → (pick store).
-- **Settings / Store** — view/set the device's store or discovery endpoint + backend choice.
+- **Unlock** — name and passphrase, then the restore.
+- **Create a profile** — name, passphrase and passphrase again, then the recovery code.
+- **Trouble signing in?** — a new passphrase with the 12 words.
+- **Owner settings** — the phone's own settings, the store among them, behind the owner passphrase.
 
-Device-level defaults (the discovery/store endpoint) are **OS config set at provisioning**, not user
-`/data`, so they survive the wipe.
-
-**Turnkey baked default (DIA-20260615-42).** For a *turnkey* device the discovery endpoint is baked into
-`/system/etc/diaspore/discovery.conf` so a **freshly flashed / factory-reset** device needs no manual store
-setup at all: device-owner + kiosk self-provision (`diaspore_provision.sh`), and on the first login the
-daemon falls back to the baked discovery config and re-materializes the profile from name+passphrase. The
-bake is **opt-in + conditional** (`diaspore.mk` `$(wildcard vendor/diaspore/etc/discovery.conf)`): the real
-`discovery.conf` is `.gitignore`d (only `*.example` is tracked), so a **clean checkout builds an un-enrolled
-OS** and creds never enter git. Trade-off: it writes the `DISCO_*` endpoint creds into `/system` — fine for
-a managed device with a **scoped, least-privilege** discovery key, but the dev caveat (account-level key)
-stands until the Phase-2 token broker.
-
-## Enrollment ↔ unlock state machine
+`nowhere_provision.sh` makes the gate app the device owner at the first boot, so a fresh phone comes up as a kiosk with
+no manual step.
 
 ```
-first boot on a device ─ device has a store/discovery endpoint (default or set in Settings)
+first boot of a phone ─ first run: Wi-Fi, store, owner passphrase ─► the gate
         │
-        ├─ Create ─ new (name,passphrase) ─ make recovery key ─ init empty manifest ─► usable, empty
+        ├─ Create ─ new (name, passphrase) ─ recovery code ─ empty profile in the store ─► signed in, empty
         │
-        └─ Unlock ─ existing (name,passphrase) ─ resolve ref ─ restore working set ─► usable, your data
+        └─ Unlock ─ (name, passphrase) ─ derive the address ─ restore ─► signed in, your data
                          │
-                         └─ wrong pass / unknown name ─► identical blank  (blind login, unchanged)
-shutdown ─► push final delta ─► wipe /data  (unchanged)
+                         └─ wrong passphrase or unknown name ─► an empty session, the same for both  (blind login)
+log off ─► save what changed ─► remove the session's user
+power-off without a log off ─► nothing is saved then; the next boot wipes the session
 ```
 
-## What lives where (recap)
+## What lives where
 
-| Thing | Where | Wiped on power-off? |
+| Thing | Where | What removes it from the phone |
 |---|---|---|
-| OS + agent + chooser | local OS image | no (it's the OS) |
-| Store / discovery endpoint (device default) | OS/device config | no |
-| Profile name + passphrase | **only in the user's head** | n/a (never stored in clear) |
-| Recovery key | written down by the user at enrollment | n/a |
-| Data key `DK`, wrapped by pass + recovery | in the sealed head, in the store | n/a (it's in the store) |
-| App data / settings / files | encrypted blobs in the store; restored to `/data` | yes (`/data`) |
-
-## Open items / build plan
-
-- [ ] Chooser app: **Create** path (name+pass+confirm) + **Settings/Store** screen (extends P3.1).
-- [ ] Agent: `create` command (init empty manifest) + **DK key-wrapping** (pass-KEK + recovery-KEK).
-- [ ] Recovery key: generate + display (BIP39-style) + an "unlock with recovery key" path.
-- [ ] Ref binding: derive `ref`/`bootstrapRef` from `master` (HKDF), not from name alone.
-- [ ] Passphrase rotation: re-wrap `DK` under a new `KEK_pass`.
-- [ ] (target) Discovery endpoint: a tiny zero-knowledge KV (`bootstrapRef → sealed store-config`) +
-      the device default + the `PUT`-on-enroll / `GET`-on-unlock paths.
-- [ ] Device provisioning: how the OS image ships its default store/discovery endpoint.
+| OS, agent and gate app | the local OS image | nothing; an update replaces it |
+| Store and discovery settings, the create limit | `/data/nowhere/` | a factory reset |
+| Passphrase | in the person's head; while a session runs also in RAM | log off, power-off |
+| Profile name | in the person's head; while a session runs also in RAM and in the phone's logs | log off, or the next boot |
+| Recovery code | written down by the person | nothing: it is shown once and not saved |
+| Data key `DK`, wrapped in its key slots | the profile's head, in the store | nothing: it is in the store |
+| App data, settings and files | encrypted in the store; while a session runs also on `/data` | log off, or the next boot (until then ciphertext without its key) |

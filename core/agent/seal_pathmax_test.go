@@ -159,7 +159,7 @@ func TestSealUnfetchedLocal_CountsOnlyThePackageDir(t *testing.T) {
 	emit := func(c []byte) int { emitted.Write(c); i := next; next++; return i }
 	cached := func(string) int { return 0 }
 	_, seen, _, _, blind, _, st, _ := walkChunksExcl(root, newFileScanCache(make([]byte, 32)), 4096, true, false,
-		nil, nil, nil, nil, 0, emit, cached, func(int64) {}, nil, map[string]bool{pkgA: true, pkgB: true})
+		nil, nil, nil, nil, 0, emit, cached, func(int64) {}, nil, map[string]bool{pkgA: true, pkgB: true}, false)
 	if st.unfLocalPkgs != 1 || st.unfLocalFiles != 1 || st.unfLocalBytes != 3 {
 		t.Errorf("unfetched local: pkgs %d, files %d, bytes %d; want pkgs 1, files 1, bytes 3",
 			st.unfLocalPkgs, st.unfLocalFiles, st.unfLocalBytes)

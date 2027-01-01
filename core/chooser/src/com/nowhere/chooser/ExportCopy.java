@@ -52,6 +52,44 @@ final class ExportCopy {
         return k.isEmpty() ? "" : "Couldn't read your " + k + " — try again.";
     }
 
+    /** NWP-20270107-22: the done line's clause for the kinds Android does not let this session read ("" when none). The
+     *  gate sets no_sms and no_outgoing_calls in a session whose profile owns no SIM of the phone, and every read then
+     *  answers an empty list with no error. Trying again cannot help, so the clause names the way out instead. */
+    static String refusedLine(boolean messages, boolean calls) {
+        String k = unreadKinds(false, false, messages, calls);
+        return k.isEmpty() ? "" : " Your " + k + " can't be read on a phone where no SIM is assigned to this profile, so "
+                + "they aren't in this copy. Make the copy on the phone that has your SIM.";
+    }
+
+    /** NWP-20270107-22: the same, behind the nothing-landed line, where there is no copy to speak of ("" when none). */
+    static String refusedText(boolean messages, boolean calls) {
+        String k = unreadKinds(false, false, messages, calls);
+        return k.isEmpty() ? "" : " Your " + k + " can't be read on a phone where no SIM is assigned to this profile. "
+                + "Make the copy on the phone that has your SIM.";
+    }
+
+    /** NWP-20270107-22: what not-in-this-copy.txt inside the copy says: the done line's own clauses, one a line, or ""
+     *  when nothing is missing (then the copy has no such file). */
+    static String noteText(String unreadLine, String refusedLine) {
+        StringBuilder b = new StringBuilder();
+        for (String clause : new String[] { unreadLine, refusedLine }) {
+            String t = clause.trim();
+            if (!t.isEmpty()) b.append(t).append('\n');
+        }
+        return b.toString();
+    }
+
+    /** NWP-20270107-22: the manifest's member for the kinds that were not read, failed or refused, by the manifest's own
+     *  names and in its order, with its leading comma; "" when none, so a whole copy's manifest does not change. */
+    static String notRead(boolean contacts, boolean events, boolean messages, boolean calls) {
+        java.util.List<String> k = new java.util.ArrayList<>();
+        if (contacts) k.add("\"contacts\"");
+        if (events) k.add("\"events\"");
+        if (messages) k.add("\"messages\"");
+        if (calls) k.add("\"calls\"");
+        return k.isEmpty() ? "" : ",\"notRead\":[" + String.join(",", k) + "]";
+    }
+
     /** NWP-20261124-21: how long runExport reads EXPORT-MEDIA and sendExport reads EXPORT, in milliseconds. It must
      *  outlast both arms' deadlines in core/agent/main.go, conn.SetDeadline(time.Now().Add(120 * time.Second)), which
      *  start only after the daemon has read the request and holds sessionMu; the 30 s margin covers the connect, the

@@ -41,6 +41,19 @@ final class LastSaveCopy {
         try { return Long.parseLong(n) > 0; } catch (NumberFormatException e) { return false; }
     }
 
+    /** NWP-20270107-21: did the last save store the apps' code? True only for exactly {@code NONE}, or for a line
+     *  {@link #unsaved} accepts in which no part's SCOPE is {@code apps}. A cause may hold the same letters
+     *  ({@code de=apps-x}), so the text is never searched. Anything else, "" (the daemon did not answer) and null
+     *  included, cannot say, and reads as false. {@code NONE} is also the answer when the save could not write its
+     *  record, so a caller needs a second sign (ProfileActivity.reconcilePhantomKeepLines reads the code list). */
+    static boolean appsStored(String reply) {
+        if ("NONE".equals(reply)) return true;
+        if (!unsaved(reply)) return false;
+        for (String it : reply.split(" ", -1)[2].substring("unsaved=".length()).split(",", -1))
+            if ("apps".equals(it.substring(0, it.indexOf('=')))) return false;
+        return true;
+    }
+
     /** Show the line: the last save left a scope unsaved and this sign-in (its user serial) has not shown it yet. */
     static boolean show(boolean unsaved, String stamp, String serial) {
         return unsaved && serial != null && !serial.equals(stamp);

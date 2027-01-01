@@ -33,6 +33,7 @@ PASS=0; FAIL=0
 ok(){ PASS=$((PASS+1)); printf '  ok    %s\n' "$1"; }
 no(){ FAIL=$((FAIL+1)); printf '  FAIL  %s\n' "$1"; }
 want(){ case " $ONLY " in *" $1 "*) return 0 ;; *) return 1 ;; esac; }
+TB=$(printf '\t')
 has(){ case "$1" in *"$2"*) return 0 ;; *) return 1 ;; esac; }
 
 PRINT_SHIM='command -v print >/dev/null 2>&1 || print() { _pn=1; while [ $# -gt 0 ]; do case "$1" in -rn|-nr) _pn=0; shift ;; -r) shift ;; --) shift; break ;; *) break ;; esac; done; if [ "$_pn" = 1 ]; then printf "%s\n" "$*"; else printf "%s" "$*"; fi; }'
@@ -127,13 +128,14 @@ live(){ printf '%s' "$T/data/app/~~x==/$1-1=="; }
 # list_stale <pkg> <mode> [vc]: a code-list line whose only path is the previous session's.
 list_stale(){ printf '%s\t%s\t0\t%s\t%s\n' "$1" "${3:-7}" "$2" "$T/data/app/~~old==/$1-1==/base.apk" >> "$F/nowhere-appcode.list"; }
 meta(){ mkdir -p "$F/nowhere-appmeta/$1" || exit 2; printf 'vc\t%s\n' "$2" > "$F/nowhere-appmeta/$1/meta"; }
-# Eight lookups: five installed with stale paths (live_code_dir), two on-demand with stale paths (live_code_ver: com.od1's
-# meta vc is the live vc, so it stages; com.od2's differs, so it takes the carry), one keep-set-only (live_code_dir).
+# Eight lookups, each one live_code_ver: five installed with stale paths, two on-demand with stale paths (com.od1's
+# meta vc is the live vc, so it stages; com.od2's differs, so it takes the carry), one keep-set-only. com.b is listed
+# at version 6, its live one is 7 (NWP-20270107-38).
 ALLPKGS="com.a com.b com.c com.d com.e com.od1 com.od2 com.k"
 fixture(){
   local p
   for p in $ALLPKGS; do mk_pkg "$p" "$(live "$p")" 'HAS_CODE ALLOW_CLEAR_USER_DATA' 7; done
-  for p in com.a com.b com.c com.d com.e; do list_stale "$p" installed; printf '%s\tinstalled\n' "$p" >> "$F/nowhere-appkeep"; done
+  for p in com.a com.b com.c com.d com.e; do list_stale "$p" installed "$([ "$p" = com.b ] && echo 6 || echo 7)"; printf '%s\tinstalled\n' "$p" >> "$F/nowhere-appkeep"; done
   for p in com.od1 com.od2; do list_stale "$p" ondemand; printf '%s\tondemand\n' "$p" >> "$F/nowhere-appkeep"; done
   meta com.od1 7; meta com.od2 6
   printf 'com.k\tinstalled\n' >> "$F/nowhere-appkeep"
@@ -171,6 +173,10 @@ for s in $SHELLS; do
     run_seal "$s" "$T"
     if wants && [ "$(stage)" = "$EXPECT_STAGE" ] && [ "$(cat "$T/res")" = 0 ]; then ok "$t s1 a stage of 8 lookups calls dumpsys once and stages the same 7 packages"
     else no "$t s1 calls [$(calls | tr '\n' '|')] stage [$(stage | tr '\n' ' ')] res [$(cat "$T/res")]"; fi
+    # NWP-20270107-38: the pushed list holds the live version, for a listed app and for one of the kept list only.
+    if grep -qx "com\.b${TB}7${TB}0${TB}installed${TB}base\.apk" "$T/man.txt" && grep -qx "com\.k${TB}7${TB}0${TB}installed${TB}base\.apk" "$T/man.txt"; then
+      ok "$t s1 the pushed list holds the live version 7 for com.b (listed 6) and com.k (not listed)"
+    else no "$t s1 versions: man [$(tr '\t\n' ':|' < "$T/man.txt")]"; fi
     # shellcheck disable=SC2030,SC2031
     S1STAGE=$(stage); S1MAN=$(cat "$T/man.txt")
   fi
@@ -179,7 +185,7 @@ for s in $SHELLS; do
     # shellcheck disable=SC2086
     mk_all com.b com.c com.d com.e com.od2 com.k
     run_seal "$s" "$T"
-    if wants com.a com.od1 && [ "$(stage)" = "$EXPECT_STAGE" ]; then ok "$t s2 a package missing from the snapshot falls back to its own dump, in both lookups"
+    if wants com.a com.od1 && [ "$(stage)" = "$EXPECT_STAGE" ]; then ok "$t s2 a package missing from the snapshot falls back to its own dump, in live_code_ver"
     else no "$t s2 calls [$(calls | tr '\n' '|')] stage [$(stage | tr '\n' ' ')]"; fi
   fi
   # shellcheck disable=SC2086
@@ -307,10 +313,12 @@ com.g||8|"
     else no "$t s6a copy $( [ -s "$T/snap.copy" ] && echo seen || echo none) atpush [$(cat "$T/atpush" 2>/dev/null)] left [$(ls -A "$T/state" | tr '\n' ' ')] PM_SNAP [$(cat "$T/pmsnap")] res [$(cat "$T/res")]"; fi
   fi
   if want s6b; then
-    # Staged 0 with an installed-mode app wanted: the refusal that keeps the previous head.
+    # Staged 0 with an installed-mode app wanted that IS on the phone and gives no APK: the refusal that keeps the
+    # previous head (NWP-20270107-30: an app that is not on the phone is no longer counted).
     mk_tree
     mk_pkg com.other "$(live com.other)" 'HAS_CODE' 7
-    mk_all com.other
+    mk_pkg com.none "$(live com.none)" 'HAS_CODE' 7; rm -f "$(live com.none)/base.apk"
+    mk_all com.other com.none
     printf 'com.none\tinstalled\n' > "$F/nowhere-appkeep"
     run_seal "$s" "$T"
     if [ -s "$T/snap.copy" ] && [ ! -e "$T/state/appcode-pm-snapshot" ] && [ "$(cat "$T/res")" = 4 ]; then ok "$t s6b the snapshot is gone after the refusal that returns 4"
@@ -452,12 +460,14 @@ if [ "$MUTATE" = yes ]; then
   FB_VER='s/^    lcv_out=\$(dumpsys package "\$1" 2>\/dev\/null | awk /    lcv_out=$(: | awk /'
   RM_SNAP='/^  \[ -z "\${PM_SNAP:-}" \] || rm -f "\$PM_SNAP"; PM_SNAP=""$/d'
   NOCLOSE='s/ \&\& f ~ \/flags=\\\[\.\*\\\]\/ \&\& / \&\& /'
-  mut "M1a the fallback removed from live_code_dir" s2 "$FB_DIR"
+  mut "M1a the fallback removed from live_code_dir" s5 "$FB_DIR"
   mut "M1b the fallback removed from live_code_ver" s2 "$FB_VER"
   mut "M2a the SYSTEM rule dropped from the snapshot row" s4a 's/(index(f, " SYSTEM ") > 0)/0/'
-  mut "M2b the SYSTEM rule dropped from live_code_dir's cached path" s4a 's/^    lcd=\$_pms_dir; lflags=""; \[ "\$_pms_sys" = 0 \] || lflags=" SYSTEM "$/    lcd=$_pms_dir; lflags=""/'
+  mut "M2b the SYSTEM rule dropped from live_code_dir's cached path" s5 's/^    lcd=\$_pms_dir; lflags=""; \[ "\$_pms_sys" = 0 \] || lflags=" SYSTEM "$/    lcd=$_pms_dir; lflags=""/'
   mut "M2c the SYSTEM rule dropped from live_code_ver's cached path" s5 's/; lcv_f=""; \[ "\$_pms_sys" = 0 \] || lcv_f=" SYSTEM "$/; lcv_f=""/'
-  mut "M2d the /data/app rule dropped from the shared path" s4b '/^live_code_dir() {$/,/^}$/{/^  case "\$lcd" in \/data\/app\/\*) ;; \*) return 0 ;; esac$/d}'
+  mut "M2d the /data/app rule dropped from live_code_dir's shared path" s5 '/^live_code_dir() {$/,/^}$/{/^  case "\$lcd" in \/data\/app\/\*) ;; \*) return 0 ;; esac$/d}'
+  mut "M2e the SYSTEM rule dropped from live_code_ver's shared path" s4a '/^live_code_ver() {$/,/^}$/{/^  case "\$lcv_f" in \*" SYSTEM "\*) _lcv_dir="" ;; esac$/d}'
+  mut "M2f the /data/app rule dropped from live_code_ver's shared path" s4b '/^live_code_ver() {$/,/^}$/{/^  case "\$_lcv_dir" in \/data\/app\/\*) ;; \*) _lcv_dir=""; return 0 ;; esac$/d}'
   mut "M3a the snapshot file left behind (a stage that succeeds)" s6a "$RM_SNAP"
   mut "M3b the snapshot file left behind (the refusal that returns 4)" s6b "$RM_SNAP"
   mut "M3c the snapshot file left behind (the refusal that returns 1)" s6c "$RM_SNAP"
@@ -467,7 +477,7 @@ if [ "$MUTATE" = yes ]; then
   mut "M5c the lists field dropped" s7a 's/, lists \${_acw_sms}ms, other/, other/'
   mut "M5d the other field dropped" s7a 's/, other \${_stg_oth}ms)/)/'
   mut "M5e the remainder forgets the carry" s7a 's/^  _stg_oth=\$(( _stg_ms - _acw_cms - _acw_lms - _acw_kms - _acw_sms ))$/  _stg_oth=$(( _stg_ms - _acw_cms - _acw_lms - _acw_sms ))/'
-  mut "M5f the code-list loop's lookups are not counted" s7b 's/^      _acw_t0=\$(_ms); cdir=\$(live_code_dir "\$pkg"); _acw_lms=\$((_acw_lms + \$(_ms) - _acw_t0)); _acw_lct=\$((_acw_lct+1))$/      _acw_t0=$(_ms); cdir=$(live_code_dir "$pkg"); _acw_lms=$((_acw_lms + $(_ms) - _acw_t0))/'
+  mut "M5f the code-list loop's lookups are not counted" s7b 's/^      _acw_t0=\$(_ms); live_code_ver "\$pkg"; cdir=\$_lcv_dir; _acw_lms=\$((_acw_lms + \$(_ms) - _acw_t0)); _acw_lct=\$((_acw_lct+1))$/      _acw_t0=$(_ms); live_code_ver "$pkg"; cdir=$_lcv_dir; _acw_lms=$((_acw_lms + $(_ms) - _acw_t0))/'
   mut "M6a a block with no flags line makes a row" s8a "$NOCLOSE"
   mut "M6b a block with a cut flags line makes a row" s8b "$NOCLOSE"
   mut "M7 the dir check removed from appcode_pm_row" s10a 's/^  \[ -n "\$_pms_dir" \] && \[ -d "\$_pms_dir" \]$/  [ -n "$_pms_dir" ]/'

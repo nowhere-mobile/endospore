@@ -1,8 +1,12 @@
 package main
 
 import (
+	"encoding/json"
+	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -150,5 +154,215 @@ func TestAddPkgDirsAttribution(t *testing.T) {
 	addPkgDirs(perHold, base, newWalkState(base), false)
 	if perHold[chooserPkg] != 700 {
 		t.Errorf("hold entry = %d, want 700 (held data must be attributed, not skipped)", perHold[chooserPkg])
+	}
+}
+
+// A file an app deletes between the listing of its directory and its own lstat is gone, not unreadable: nothing is
+// missing from the total (NWP-20270108-29). WalkDir has listed a and b before a is visited, in name order.
+func TestWalkBytesFileGoneDuringTheWalkIsNotBlind(t *testing.T) {
+	d := t.TempDir()
+	mkfile(t, filepath.Join(d, "a"), 100)
+	mkfile(t, filepath.Join(d, "b"), 2000)
+	st := newWalkState(d)
+	var visited []string
+	var total int64
+	walkBytes(d, st, func(p string, fi os.FileInfo) {
+		visited = append(visited, filepath.Base(p))
+		total += fi.Size()
+		if filepath.Base(p) == "a" {
+			if err := os.Remove(filepath.Join(d, "b")); err != nil {
+				t.Fatal(err)
+			}
+		}
+	})
+	if len(visited) != 1 || visited[0] != "a" || total != 100 {
+		t.Errorf("visited %v, %d bytes; want only a, 100 bytes", visited, total)
+	}
+	if st.blind != 0 {
+		t.Errorf("a file that is gone must not be blind, got %d", st.blind)
+	}
+}
+
+// An entry whose lstat fails for another reason still counts. A directory with r but no x can be listed, and the
+// lstat of each of its entries answers EACCES.
+func TestWalkBytesEntryLstatDeniedIsBlind(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores directory permissions")
+	}
+	d := t.TempDir()
+	sub := filepath.Join(d, "listed")
+	mkfile(t, filepath.Join(sub, "f"), 100)
+	st := newWalkState(d)
+	if err := os.Chmod(sub, 0o444); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(sub, 0o755) })
+	if got := dirBytes(d, st); got != 0 {
+		t.Errorf("dirBytes = %d, want 0", got)
+	}
+	if st.blind != 1 || st.denied != 1 {
+		t.Errorf("blind=%d denied=%d, want 1 and 1", st.blind, st.denied)
+	}
+}
+
+// Which errors count inside a walk, and in which class raiseBlind puts each.
+func TestWalkBytesErrorClasses(t *testing.T) {
+	pe := func(e error) error { return &os.PathError{Op: "lstat", Path: "/x", Err: e} }
+	for _, c := range []struct {
+		name              string
+		err               error
+		blind             bool
+		denied, io, other int
+	}{
+		// A missing path is not blind inside a walk; as a walk root newWalkState still raises it, as other.
+		{"not exist", fs.ErrNotExist, false, 0, 0, 1},
+		{"ENOENT", pe(syscall.ENOENT), false, 0, 0, 1},
+		{"EACCES", pe(syscall.EACCES), true, 1, 0, 0},
+		{"EIO", pe(syscall.EIO), true, 0, 1, 0},
+		{"ENOTDIR", pe(syscall.ENOTDIR), true, 0, 0, 1},
+	} {
+		if got := walkErrBlind(c.err); got != c.blind {
+			t.Errorf("%s: walkErrBlind = %v, want %v", c.name, got, c.blind)
+		}
+		st := &walkState{}
+		st.raiseBlind(c.err)
+		if st.blind != 1 || st.denied != c.denied || st.io != c.io || st.other != c.other {
+			t.Errorf("%s: blind=%d denied=%d io=%d other=%d, want 1 %d %d %d",
+				c.name, st.blind, st.denied, st.io, st.other, c.denied, c.io, c.other)
+		}
+	}
+}
+
+// blindTree lays out a fully readable device tree for user 10 and returns its root.
+func blindTree(t *testing.T) string {
+	t.Helper()
+	root := t.TempDir()
+	mkfile(t, filepath.Join(root, "data", "user", "10", "com.example.secretapp", "f"), 10)
+	mkfile(t, filepath.Join(root, "data", "user", "10", chooserPkg, "files", ".nowhere-media-ext", "entry"), 10)
+	mkfile(t, filepath.Join(root, "data", "user_de", "10", "com.example.secretapp", "f"), 10)
+	mkfile(t, filepath.Join(root, "data", "app", "~~r==", "com.example.secretapp-r==", "base.apk"), 10)
+	mkfile(t, filepath.Join(root, "data", "media", "10", "Android", "data", "com.example.secretapp", "f"), 10)
+	return root
+}
+
+// Each tree and each class is told apart, and both groups add up to Blind. The JSON never carries the split.
+func TestStorageBreakdownBlindSplit(t *testing.T) {
+	deny := func(rel ...string) func(*testing.T, string) {
+		return func(t *testing.T, root string) {
+			p := filepath.Join(append([]string{root, "data"}, rel...)...)
+			if err := os.Chmod(p, 0o000); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { os.Chmod(p, 0o755) })
+		}
+	}
+	file := func(rel ...string) func(*testing.T, string) {
+		return func(t *testing.T, root string) {
+			replaceWithFile(t, filepath.Join(append([]string{root, "data"}, rel...)...))
+		}
+	}
+	for _, c := range []struct {
+		name    string
+		nonRoot bool // needs directory permissions to bite
+		mk      func(*testing.T, string)
+		want    blindSplit
+	}{
+		{"all readable", false, func(*testing.T, string) {}, blindSplit{}},
+		{"a CE app dir denied", true, deny("user", "10", "com.example.secretapp"), blindSplit{denied: 1, ce: 1}},
+		{"a DE app dir denied", true, deny("user_de", "10", "com.example.secretapp"), blindSplit{denied: 1, de: 1}},
+		{"an app's code denied", true, deny("app", "~~r=="), blindSplit{denied: 1, code: 1}},
+		{"/data/app is a file", false, file("app"), blindSplit{other: 1, code: 1}},
+		{"/data/app missing", false, func(t *testing.T, root string) {
+			if err := os.RemoveAll(filepath.Join(root, "data", "app")); err != nil {
+				t.Fatal(err)
+			}
+		}, blindSplit{}},
+		{"the external cache is a file", false, file("user", "10", chooserPkg, "files", ".nowhere-media-ext"),
+			blindSplit{other: 2, cache: 2}},
+		{"Android/data is a file", false, file("media", "10", "Android", "data"), blindSplit{other: 1, files: 1}},
+		{"the shared storage root missing", false, func(t *testing.T, root string) {
+			if err := os.RemoveAll(filepath.Join(root, "data", "media")); err != nil {
+				t.Fatal(err)
+			}
+		}, blindSplit{other: 1, files: 1}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			if c.nonRoot && os.Geteuid() == 0 {
+				t.Skip("root ignores directory permissions")
+			}
+			root := blindTree(t)
+			c.mk(t, root)
+			b := collectStorageBreakdownAt(root, "10", nil)
+			s := b.blindBy
+			if s != c.want {
+				t.Errorf("split = %+v, want %+v", s, c.want)
+			}
+			if n := s.denied + s.io + s.other; n != b.Blind {
+				t.Errorf("the classes add up to %d, Blind is %d", n, b.Blind)
+			}
+			if n := s.ce + s.de + s.code + s.files + s.cache; n != b.Blind {
+				t.Errorf("the trees add up to %d, Blind is %d", n, b.Blind)
+			}
+			line := blindLine(b)
+			if (line == "") != (b.Blind == 0) {
+				t.Errorf("Blind is %d and the line is %q", b.Blind, line)
+			}
+			for _, part := range []string{root, "/", "secretapp", chooserPkg, "Android", "no such", "not a directory"} {
+				if strings.Contains(line, part) {
+					t.Errorf("the line holds %q: %s", part, line)
+				}
+			}
+			with, err := json.Marshal(b)
+			if err != nil {
+				t.Fatal(err)
+			}
+			b.blindBy = blindSplit{}
+			without, err := json.Marshal(b)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(with) != string(without) {
+				t.Errorf("the split changes the JSON:\n%s\n%s", with, without)
+			}
+		})
+	}
+}
+
+func TestStorageBreakdownBlindLine(t *testing.T) {
+	b := storageBreakdown{Blind: 3, blindBy: blindSplit{denied: 2, io: 1, ce: 1, files: 2}}
+	want := "storagebreakdown: 3 unreadable (denied=2 io=1 other=0; ce=1 de=0 code=0 files=2 cache=0)"
+	if got := blindLine(b); got != want {
+		t.Errorf("line = %q\nwant   %q", got, want)
+	}
+	if got := blindLine(storageBreakdown{}); got != "" {
+		t.Errorf("a Blind of 0 must give no line, got %q", got)
+	}
+}
+
+// The wrapper the `storagebreakdown` verb calls writes the line once, and nothing when Blind is 0. The uid has no
+// directories on any host, so its CE, DE and shared storage roots are all missing and Blind is at least 3.
+func TestStorageBreakdownWrapperWritesTheLineOnce(t *testing.T) {
+	run := func(uid string) (storageBreakdown, string) {
+		f, err := os.Create(filepath.Join(t.TempDir(), "stderr"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer f.Close()
+		old := os.Stderr
+		os.Stderr = f
+		defer func() { os.Stderr = old }()
+		b := collectStorageBreakdown(uid, nil)
+		got, err := os.ReadFile(f.Name())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b, string(got)
+	}
+	b, got := run("no-such-uid")
+	if b.Blind < 3 || got != blindLine(b)+"\n" {
+		t.Errorf("Blind=%d, stderr %q, want one line %q", b.Blind, got, blindLine(b))
+	}
+	if b, got := run(""); b.Blind != 0 || got != "" {
+		t.Errorf("no uid: Blind=%d, stderr %q, want 0 and nothing", b.Blind, got)
 	}
 }

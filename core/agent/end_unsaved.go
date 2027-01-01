@@ -174,9 +174,12 @@ func refusalToken(s string) bool {
 //	unlock-lost        no slot opens the stored head, and its keyslots are the ones this session opened: this phone
 //	                   lost its own unlock material
 //	unlock-lost-key    the same, with a security-key slot on the stored head
+//	restored-list-gone the #media restore was split after the gate, and the store answered that the list this session
+//	                   restored is not there: no later save of this session can tell a photo deleted here from one
+//	                   not landed yet (restoredListGone, NWP-20270107-23)
 //
-// The last four are final for THIS session's seal, not forever: the seals keep retrying underneath, and a later one
-// that stores the vault withdraws the licence through reviewLogoffRefusal.
+// The four locks-changed and unlock-lost words are final for THIS session's seal, not forever: the seals keep retrying
+// underneath, and a later one that stores the vault withdraws the licence through reviewLogoffRefusal.
 //
 // RETRY, by elimination: "stale" (the head moved DURING the seal -- transient by construction, observed clearing
 // twice on 2026-09-06), "fence" (the fence inside capFlush, which ALSO fires when the fence sequence moved during
@@ -186,16 +189,20 @@ func refusalToken(s string) bool {
 // "unfetched-unknown" and "unfetched-dropped" (NWP-20261124-06: the bare vault or #de seal cannot show it keeps,
 // or would drop, a package whose data this session has not fetched; a retry cannot pass while the package stays
 // unfetched, and the class is the fetch slice's to set when the unfetched list has a writer), "aftergate-no-carry"
-// (NWP-20261128-03: the #media restore was split after the gate and the seal's carry did not run; every decline is
-// transient or configuration, and END-UNSAVED must not be offered on a reason that is about keeping files),
+// (NWP-20261128-03: the #media restore was split after the gate and the seal's carry did not run, for any cause but a
+// list that is gone, which is "restored-list-gone" above: the store did not answer, the list is there and damaged, the
+// configuration turns the carry off, or a head has no per-file index. END-UNSAVED must not be offered on a reason that
+// is about keeping files),
 // "deferred-missing" and "deferred-unchecked" (NWP-20261207-02, h51 #2: the stored head names a deferred piece the
 // store does not hold, or one the check could not answer; re-running the restore page with the full folder fills the
-// gap, so END-UNSAVED is never offered), and anything unknown. Unknown is retry on purpose: offering a control that
-// discards data on a reason this build cannot name would be the wrong way round.
+// gap, so END-UNSAVED is never offered), "user-gone" (NWP-20270107-29, seal_user_gone.go: the tree's top folders or the
+// user's file key went away during the walk; a person who deletes many folders during a save must be able to save
+// again, and the next save reads its folder list anew), and anything unknown. Unknown is retry on purpose: offering a
+// control that discards data on a reason this build cannot name would be the wrong way round.
 func refusalReasonFinal(reason string) bool {
 	switch reason {
 	case "shrink", "no-receipt", "stale-base", "blind", "deleted", "apps-vanished",
-		"locks-changed", "locks-changed-key", "unlock-lost", "unlock-lost-key":
+		"locks-changed", "locks-changed-key", "unlock-lost", "unlock-lost-key", "restored-list-gone":
 		return true
 	}
 	return false

@@ -20,6 +20,8 @@
 #   --first-notes     NWP-20261006-12: this release STARTS the notes chain -- its `previous` version has no published
 #                     notes (only 0.5.43, the first release with them). Without it the publish refuses a release whose
 #                     previous version's notes are not in the store, so the chain a phone walks cannot break silently.
+#                     Not needed for a phone's first OTA (NWP-20261224-61): a stable publish to a device with no stable
+#                     marker starts that device's chain by itself, because no phone of it runs an earlier release.
 #   (no flag)         NWP-20261011-05: the SIGNED installer manifest <dev>-manifest-<BN>.json + its .sig, read from beside
 #                     the OTA zip, carries whether the release is mandatory. Copy the .sig back from the operator machine
 #                     first; a release flagged in editions/endospore/ota-mandatory/<version> is refused without it.
@@ -308,7 +310,9 @@ elif [ "$CUR" = "$VERSION" ]; then
 fi
 
 # NWP-20261006-12 (moved before the push by NWP-20261026-04, so a refusal can no longer follow a payload swap): the previous
-# version's notes must already be published (the chain a phone walks), unless this release starts the chain.
+# version's notes must already be published (the chain a phone walks), unless this release starts the chain. It starts it by
+# itself on a device's first OTA (NWP-20261224-61): the stable marker, read above, is ABSENT (never "could not be read").
+# Another ring's absent marker says nothing about the device, so there the refusal stands.
 set +e
 "$AGENT" ota-notes-get s3 "$DEV" "$NOTES_PREV"; PREV_RC=$?
 set -e
@@ -316,6 +320,8 @@ case "$PREV_RC" in
   0) : ;;
   3) if [ "$FIRST_NOTES" = 1 ]; then
        echo "[e4-ota-publish] --first-notes: $VERSION starts the notes chain ($NOTES_PREV has none)"
+     elif [ "$RING" = stable ] && [ -z "$CUR" ]; then
+       echo "[e4-ota-publish] the first OTA of $DEV: it has no stable marker, so $VERSION starts its notes chain"
      else
        echo "refusing: $NOTES_PREV (this release's previous) has no published notes for $DEV, so the chain would break."
        echo "          Publish that version's notes first, or pass --first-notes if $VERSION genuinely starts the chain."

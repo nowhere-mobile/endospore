@@ -20,6 +20,15 @@
 # is taken (F3), after the folder's last rank when its rank is taken (F4), a v2 line of the wrong shape is malformed
 # (F5) and a v1 line still round-trips byte for byte (F6); neither prints a package, title, intent or folder id (N1). A tagged mutant ([S1] ...) is convicted only by a FAIL of its own case.
 #
+# The app-icon count (NWP-20270107-09, docs/product-decisions.md 2026-12-23): save-apps lists each app's icons on the
+# desktop, the dock and in a folder on either, sorted, with a count (A1); shortcuts, folders and widgets are not counted
+# (A2); a row with no folder on the home screen is nofolder and an intent with no usable package badrow, neither listed
+# (A3); the component names the app, the package token only without one (A4); a WAL db is read whole, its -wal included,
+# and left with no -wal or -shm, and no row changes (A5); 4096 packages pass and 4097 are exit 4, any failure keeps the
+# older <out> and leaves no .tmp (A6); the exit codes of a missing db, a db with no favorites and a wrong call, and an
+# empty home (A7); <out> is 0600 and no package, title, intent or path, the tool's own included, reaches stdout or
+# stderr (A8).
+#
 # Same toolchain checks as test-nowhere-db-fix.sh (NWP-20261015-23): no skip arm -- a host without cc, python3 or the
 # SQLite headers FAILS (exit 2). Fixtures are built with python3's sqlite3 module.
 #
@@ -88,6 +97,11 @@ q() { python3 -c 'import sqlite3,sys; print(sqlite3.connect(sys.argv[1]).execute
 # | empty (the hotseat app rows only)
 # | occupied (empty plus rows filling three of the cells the full rows use) | check (empty, with CHECK (cellX < 2)) |
 # nohotseat (no -101 row at all) | notable (no favorites table).
+# For save-apps (NWP-20270107-09): apps (the hotseat rows plus icons on the desktop and in a desktop and a dock folder, in
+# an order that is not the sorted one) | appskinds (the hotseat rows plus rows that are not app icons, each with an intent
+# that names an app) | appsbad (one good icon, five rows with no folder on the home screen, two in ignored containers,
+# eight intents with no usable package) | appstoken (component and package tokens that disagree) | appsmany <n> (n
+# packages, one icon each, highest first, no hotseat row).
 cat > "$W/sfixture.py" <<'PY'
 import sqlite3, sys
 path, kind = sys.argv[1], sys.argv[2]
@@ -118,7 +132,13 @@ def folder(container, screen, x, y):
     cur = c.execute("INSERT INTO favorites(title,intent,container,screen,cellX,cellY,spanX,spanY,itemType,profileId) "
                     "VALUES ('Box',NULL,?,?,?,?,1,1,2,7)", (container, screen, x, y))
     return cur.lastrowid
-if kind != "nohotseat":
+def raw(container, x, intent, itemtype=0):
+    c.execute("INSERT INTO favorites(title,intent,container,screen,cellX,cellY,spanX,spanY,itemType,profileId) "
+              "VALUES ('Label',?,?,0,?,0,1,1,?,7)", (intent, container, x, itemtype))
+if kind == "appsmany":
+    for i in reversed(range(int(sys.argv[3]))):
+        raw(-100, i, "#Intent;component=many.p%d/.Main;end" % i)
+if kind not in ("nohotseat", "appsmany"):
     app(-101, 0, 0, 0, "org.example.browser", 7)         # the serial: the FIRST hotseat row, an itemType=0 app row
     app(-101, 1, 1, 0, "com.example.mail", 107)
 if kind in ("full", "wal", "folder", "folderrank"):
@@ -151,6 +171,43 @@ if kind in ("full", "wal"):
     app(-100, 3, 0, 0, "org.example.browser", 7)          # the browser's own app icon on the desktop
     sc(-100, 1, 2, 3, 2, 1, 0, "Tab\there\nné ☃", deep("org.example.browser", "odd-6"))
     sc(-100, 2, 0, 0, 1, 1, 0, "", deep("org.example.browser", "empty-7"))
+if kind == "apps":
+    app(-100, 0, 1, 1, "net.example.zed", 7)
+    fd = folder(-100, 0, 3, 0)
+    fh = folder(-101, 4, 4, 0)
+    app(fd, 0, 0, 0, "org.example.browser", 7)           # the browser again, in a folder on the desktop
+    app(fh, 0, 0, 0, "com.example.mail2", 7)             # in a folder on the dock; its name starts with another's
+    app(fh, 0, 1, 0, "com.example.Zoo", 7)               # by bytes 'Z' sorts before 'm'
+if kind == "appskinds":
+    fd = folder(-100, 0, 3, 0)
+    sc(-100, 0, 1, 1, 1, 1, 0, "Bank", deep("org.example.browser", "bank-1"))
+    sc(fd, 0, 0, 0, 1, 1, 0, "Foldered", deep("net.example.only6", "only-6"))
+    for t in (1, 2, 4, 5):                               # an old shortcut, a folder, a widget, a custom widget
+        raw(-100, t, "#Intent;component=net.example.kind%d/.Main;end" % t, t)
+if kind == "appsbad":
+    fd = folder(-100, 0, 3, 0)
+    fn = folder(fd, 0, 0, 0)                             # a folder inside a folder
+    fx = folder(-102, 0, 0, 0)                           # a folder in a container that is not the home screen
+    app(999, 0, 0, 0, "net.example.gone", 7)             # no such row
+    app(1, 0, 0, 0, "net.example.inapp", 7)              # an app row's _id
+    app(fn, 0, 0, 0, "net.example.nested", 7)
+    app(fx, 0, 0, 0, "net.example.away", 7)
+    raw(998, 0, "#Intent;end")                           # no folder and no package: nofolder only
+    app(-102, 0, 0, 0, "net.example.ignored", 7)
+    app(0, 0, 0, 0, "net.example.ignored", 7)
+    raw(-100, 1, "#Intent;action=android.intent.action.MAIN;end")
+    raw(-100, 2, None)
+    raw(-100, 3, "#Intent;component=nodot/.Main;end")
+    raw(-100, 4, "#Intent;package=nodot;end")
+    raw(-100, 5, "#Intent;package=net.example.fallback;component=nodot/.Main;end")   # never the package instead
+    raw(-100, 6, "#Intent;component=net.example.noslash;end")
+    raw(-100, 7, "#Intent;component=net.example.open/.Main")
+    raw(-100, 8, "#Intent;component=net.example.nul\0x/.Main;end")
+if kind == "appstoken":
+    raw(-100, 1, "#Intent;package=net.example.token;component=net.example.comp/net.example.other.Main;end")
+    raw(-100, 2, "#Intent;package=net.example.alone;end")
+    raw(-100, 3, "#Intent;component=net.example.first/.Main;SEL;component=net.example.second/.Main;end")
+    raw(-100, 4, "#Intent;package=net.example.pfirst;SEL;package=net.example.psecond;end")
 if kind == "occupied":
     app(-100, 0, 1, 1, "com.example.mail", 7)            # on Bank's cell
     app(-100, 1, 3, 3, "com.example.mail", 7)            # on the right half of odd-6's 2x1 cell
@@ -263,9 +320,10 @@ run_suite() { # $1=binary
     case "$out" in "seeded "[1-9]*) ok "[$dev] default-home seeds rows ($out)" ;; *) no "[$dev] default-home seeded nothing ('$out')" ;; esac
     eq "[$dev] every seeded row is on screen 1 or later" "$(q "$d/r.db" 'SELECT count(*) FROM favorites WHERE container=-100 AND screen<1')" "[(0,)]"
   done
-  eq "five committed default-home descriptors found" "$n" 5
+  eq "fourteen committed default-home descriptors found" "$n" 14
 
   shortcut_cases "$T"
+  app_cases "$T"
 }
 
 shortcut_cases() { # $1=binary (NWP-20261217-08: save-shortcuts / put-shortcuts)
@@ -524,6 +582,113 @@ PY
   eq "N1 no folder id on stderr" "$(grep -cwE -e '3' -e '4' -e '5' -e '999' "$log.se")" "0"
 }
 
+app_cases() { # $1=binary (NWP-20270107-09: save-apps)
+  local T="$1" d log c s u
+  d="$W/ap"; rm -rf "$d"; mkdir -p "$d/wal"
+  log="$d/a8.log"; : > "$log"; : > "$log.se"
+
+  # ---- A1: the list ----------------------------------------------------------------------------------------------------
+  sfixture "$d/a1.db" apps
+  n1 "$log" "$T" save-apps "$d/a1.db" "$d/out"
+  eq "A1 desktop, dock and both folders: exit 0 and the counts" "$RC/$OUT" "0/apps 6 packages 5 nofolder 0 badrow 0"
+  printf 'com.example.Zoo\t1\ncom.example.mail\t1\ncom.example.mail2\t1\nnet.example.zed\t1\norg.example.browser\t2\n' > "$d/want"
+  eq "A1 <out> byte for byte: sorted by bytes, two icons of one app as 2" "$(cmp "$d/want" "$d/out" 2>&1 && echo same)" "same"
+
+  # ---- A2: only itemType=0 ---------------------------------------------------------------------------------------------
+  sfixture "$d/a2.db" appskinds
+  n1 "$log" "$T" save-apps "$d/a2.db" "$d/o2"
+  eq "A2 shortcuts, folders and widgets are not counted" "$RC/$OUT/$(tr '\t\n' ' |' < "$d/o2")" \
+     "0/apps 2 packages 2 nofolder 0 badrow 0/com.example.mail 1|org.example.browser 1|"
+
+  # ---- A3: nofolder and badrow -----------------------------------------------------------------------------------------
+  sfixture "$d/a3.db" appsbad
+  n1 "$log" "$T" save-apps "$d/a3.db" "$d/o3"
+  eq "A3 five rows with no folder, eight with no usable package, two ignored containers" "$RC/$OUT" \
+     "0/apps 2 packages 2 nofolder 5 badrow 8"
+  eq "A3 none of them is listed" "$(tr '\t\n' ' |' < "$d/o3")" "com.example.mail 1|org.example.browser 1|"
+
+  # ---- A4: which token names the app -----------------------------------------------------------------------------------
+  sfixture "$d/a4.db" appstoken
+  n1 "$log" "$T" save-apps "$d/a4.db" "$d/o4"
+  eq "A4 the component wins, a package token alone is read, the first token of each kind counts" \
+     "$RC/$(tr '\t\n' ' |' < "$d/o4")" \
+     "0/com.example.mail 1|net.example.alone 1|net.example.comp 1|net.example.first 1|net.example.pfirst 1|org.example.browser 1|"
+
+  # ---- A5: nothing is written to the db --------------------------------------------------------------------------------
+  c="$(sha256sum < "$d/a1.db")"
+  n1 "$log" "$T" save-apps "$d/a1.db" "$d/o5"
+  eq "A5 rollback journal: the db file's bytes are unchanged, no journal left" \
+     "$RC/$(sha256sum < "$d/a1.db")/$(ls "$d" | grep -c 'a1\.db-')" "0/$c/0"
+  # A WAL db as a killed launcher leaves it: one icon is in the -wal only (copied while the writer is still open).
+  sfixture "$d/w.db" wal
+  python3 - "$d/w.db" "$d/wal/launcher.db" <<'PY'
+import shutil, sqlite3, sys
+src, dst = sys.argv[1:3]
+c = sqlite3.connect(src)
+c.execute("PRAGMA wal_autocheckpoint=0")
+c.execute("INSERT INTO favorites(title,intent,container,screen,cellX,cellY,spanX,spanY,itemType,profileId) "
+          "VALUES ('','#Intent;component=net.example.inwal/.Main;end',-100,4,0,0,1,1,0,7)")
+c.commit()
+shutil.copy(src, dst); shutil.copy(src + "-wal", dst + "-wal")
+PY
+  eq "A5 control: the fixture has a -wal that holds the last icon" \
+     "$(grep -c net.example.inwal "$d/wal/launcher.db")/$(grep -ac net.example.inwal "$d/wal/launcher.db-wal")" "0/1"
+  c="$(q "$d/w.db" 'SELECT * FROM favorites ORDER BY _id')"
+  n1 "$log" "$T" save-apps "$d/wal/launcher.db" "$d/o6"
+  eq "A5 WAL: read whole, the icon in the -wal included" "$RC/$OUT/$(tr '\t\n' ' |' < "$d/o6")" \
+     "0/apps 4 packages 3 nofolder 0 badrow 0/com.example.mail 1|net.example.inwal 1|org.example.browser 2|"
+  eq "A5 WAL: no -wal or -shm left" "$(ls "$d/wal" | tr '\n' ' ')" "launcher.db "
+  eq "A5 WAL: every row is as it was" "$(q "$d/wal/launcher.db" 'SELECT * FROM favorites ORDER BY _id')" "$c"
+
+  # ---- A6: the cap, and a failure keeps the older <out> ----------------------------------------------------------------
+  sfixture "$d/m1.db" appsmany 4096
+  n1 "$log" "$T" save-apps "$d/m1.db" "$d/o7"
+  eq "A6 4096 packages pass" "$RC/$OUT/$(wc -l < "$d/o7")" "0/apps 4096 packages 4096 nofolder 0 badrow 0/4096"
+  eq "A6 ... sorted by bytes" "$(LC_ALL=C sort -c "$d/o7" 2>&1 && echo sorted)" "sorted"
+  cp "$d/want" "$d/keep"
+  sfixture "$d/m2.db" appsmany 4097
+  n1 "$log" "$T" save-apps "$d/m2.db" "$d/keep"
+  eq "A6 4097 packages: exit 4, no stdout, the older <out> kept" "$RC/$OUT/$(cmp "$d/want" "$d/keep" 2>&1 && echo same)" "4//same"
+  n1 "$log" "$T" save-apps "$d/a1.db" "$d/nodir/out"
+  eq "A6 <out> in a missing dir: exit 4" "$RC/$OUT" "4/"
+  mkdir "$d/isdir"
+  n1 "$log" "$T" save-apps "$d/a1.db" "$d/isdir"
+  eq "A6 <out> that cannot be renamed onto: exit 4" "$RC/$OUT" "4/"
+  printf 'victim\n' > "$d/victim"; ln -s "$d/victim" "$d/o8.tmp"
+  n1 "$log" "$T" save-apps "$d/a1.db" "$d/o8"
+  eq "A6 a link planted at <out>.tmp is replaced, never followed" \
+     "$RC/$(cat "$d/victim")/$(cmp "$d/want" "$d/o8" 2>&1 && echo same)" "0/victim/same"
+
+  # ---- A7: the other exit codes ----------------------------------------------------------------------------------------
+  n1 "$log" "$T" save-apps "$d/missing.db" "$d/keep"
+  eq "A7 a missing db: exit 3, no stdout, none created" "$RC/$OUT/$([ -e "$d/missing.db" ] && echo made)" "3//"
+  sfixture "$d/nt.db" notable
+  n1 "$log" "$T" save-apps "$d/nt.db" "$d/keep"
+  eq "A7 no favorites table: exit 6, no stdout" "$RC/$OUT" "6/"
+  eq "A7 ... the older <out> is kept by both" "$(cmp "$d/want" "$d/keep" 2>&1 && echo same)" "same"
+  # Both usage errors go through n1, so A8 scans them too; $T is an absolute path, which argv[0] would print.
+  u="usage: nowhere_seed_home save-apps <launcher.db> <out>"
+  n1 "$log" "$T" save-apps "$d/a1.db" "$d/keep" extra
+  eq "A7 save-apps with three more arguments: exit 2, no stdout, the fixed usage line" "$RC/$OUT/$(cat "$log.err")" "2//$u"
+  n1 "$log" "$T" save-app "$d/a1.db" "$d/keep"
+  eq "A7 another first word with two more arguments: exit 2, no stdout, the fixed usage line" "$RC/$OUT/$(cat "$log.err")" "2//$u"
+  eq "A7 ... the older <out> is kept by both usage errors" "$(cmp "$d/want" "$d/keep" 2>&1 && echo same)" "same"
+  sfixture "$d/e.db" nohotseat
+  cp "$d/want" "$d/o9"
+  n1 "$log" "$T" save-apps "$d/e.db" "$d/o9"
+  eq "A7 an empty home: exit 0, an empty <out> in place of the older one" "$RC/$OUT/$(wc -c < "$d/o9")" \
+     "0/apps 0 packages 0 nofolder 0 badrow 0/0"
+  eq "A6 no .tmp is left by any of these runs" "$(ls "$d" | grep -c '\.tmp$')" "0"
+
+  # ---- A8: the mode, and no names --------------------------------------------------------------------------------------
+  eq "A8 <out> is mode 0600" "$(stat -c %a "$d/out" "$d/o9" 2>/dev/null | tr '\n' ' ')" "600 600 "
+  eq "A8 control: stdout and stderr were captured" "$( [ -s "$log" ] && [ -s "$log.se" ] && echo yes)" "yes"
+  for s in com.example net.example org.example many.p nodot Bank Foldered Box Label "S.shortcut_id" "#Intent" ".Main" \
+           "component=" "$d" "$T" "no such" "table"; do
+    eq "A8 no '$s' on stdout or stderr" "$(grep -cF -- "$s" "$log")" "0"
+  done
+}
+
 echo "== the real tool =="
 run_suite "$W/real"
 echo
@@ -588,6 +753,21 @@ PY
     "a hotseat row occupies a desktop cell [P4]@@WHERE container=-100 AND screen=?1@@WHERE container IN (-100,-101) AND screen=?1"
     "put measures fields with strlen, not their byte length [P5]@@if (hasnul || n > MAX_ROW_LINE@@if (n > MAX_ROW_LINE"
     "owner matched as a substring [S1]@@if (olen[i] == plen && memcmp(owners[i], pkg, plen) == 0)@@if (olen[i] <= plen && memcmp(owners[i], pkg, olen[i]) == 0)"
+
+    # NWP-20270107-09: save-apps. Every anchor occurs only in its own functions.
+    "save-apps does not look a folder up [A1]@@        if (where > 0) {@@        if (where > 0) { nofolder++; continue; }
+        if (0) {"
+    "save-apps writes one line per row [A1]@@        int at = 0;@@        int at = napps;"
+    "save-apps does not sort [A1]@@    qsort(apps,@@    if (0) qsort(apps,"
+    "save-apps counts itemType 6 [A2]@@WHERE itemType=0;\"@@WHERE itemType IN (0,6);\""
+    "save-apps lists a row with no folder [A3]@@if (!athome) { nofolder++; continue; }@@if (!athome) nofolder++;"
+    "save-apps ignores the component [A4]@@    int got = first_value(in, n, \";component=\", pkg, plen);@@    int got = 0;"
+    "save-apps opens with SQLITE_OPEN_READONLY [A5]@@    int rc = sqlite3_open_v2(dbp, &db, SQLITE_OPEN_READWRITE, NULL);@@    int rc = sqlite3_open_v2(dbp, &db, SQLITE_OPEN_READONLY, NULL);"
+    "save-apps caps one package early [A6]@@if (napps == MAX_OWNERS) {@@if (napps == MAX_OWNERS - 1) {"
+    "save-apps prints the package on stderr [A8]@@        listed++;
+@@        listed++; fprintf(stderr, \"%.*s\\n\", (int)plen, pkg);
+"
+    "save-apps' usage line prints argv[0] [A8]@@\"usage: nowhere_seed_home save-apps <launcher.db> <out>\\n\");@@\"usage: %s save-apps <launcher.db> <out>\\n\", argv[0]);"
   )
   CONVICTED=0; MFAIL=0
   for m in "${mutants[@]}"; do

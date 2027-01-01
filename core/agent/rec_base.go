@@ -194,11 +194,17 @@ func recFieldBytes(r recCallRow) int64 {
 	return int64(len(r.number.b) + len(r.date.b) + len(r.duration.b) + len(r.typ.b) + len(r.isNew.b) + len(r.isRead.b))
 }
 
-// recBaseTable is the base table's file.
+// recBaseTable is the base table's file. NWP-20261224-56: the last four are rec_beside.go's: the ids `#rec` held as deleted
+// at the sign-in that this database still held, what the database holds beside its records, the tie to the merge key, and
+// the newest deletion the table knows.
 type recBaseTable struct {
 	V    int               `json:"v"`
 	Kind string            `json:"kind"`
 	IDs  map[string]string `json:"ids"`
+	Gone []string          `json:"gone,omitempty"`
+	Rest string            `json:"rest,omitempty"`
+	Tie  string            `json:"tie,omitempty"`
+	At   int64             `json:"at,omitempty"` // the newest deletion's minute in the `#rec` it was last compared with (recDelNewest)
 }
 
 // buildCallBase keys each row by its identity. A repeated identity keeps the first row's digest and counts a dup.

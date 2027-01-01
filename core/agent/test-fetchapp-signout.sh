@@ -40,7 +40,7 @@ mut "M1 the sign-out watcher is never started" \
 mut "M2 a failed download is mapped as before, the sign-out unchecked" \
   "once('\t\t\tif signedOut() { // a body the sign-out cut is never reported as a mismatch\n\t\t\t\tcancelled()\n\t\t\t\treturn\n\t\t\t}\n', '')"
 mut "M3 the cancel path leaves the stage" \
-  "once('(Q116)\\\\n\", pkg)\n\t\tos.RemoveAll(stage)\n', '(Q116)\\\\n\", pkg)\n')"
+  "once('(Q116)\\\\n\")\n\t\tos.RemoveAll(stage)\n', '(Q116)\\\\n\")\n')"
 mut "M4 no check before a download" \
   "once('\t\tif signedOut() {\n\t\t\tcancelled()\n\t\t\treturn\n\t\t}\n\t\tif err := fetchAndVerify(', '\t\tif err := fetchAndVerify(')"
 mut "M5 signedOut reads only the cancel cause, not the channel" \

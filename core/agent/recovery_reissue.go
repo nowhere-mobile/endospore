@@ -30,7 +30,7 @@ import (
 // Replies: OK RECOVERY <12 words> | ERR (the passphrase line did not arrive with its LF) | ERR-NOSESSION |
 // ERR-NOTSTORED (a local or offline session) | ERR-PASS (not the session's passphrase) | ERR-TAP (a key-enrolled
 // vault and no fresh tap that opens one of its fido2 slots) | ERR-STORE (the store refused the new head, or refused
-// the tombstone of the old code after the new head landed).
+// the tombstone of the old code after the new head landed, or the vault's security-key slots could not be read).
 //
 // ⚠ THE WORDS AND THE PASSPHRASE GO TO THE SOCKET ONLY. They are never logged, never put in the create-code memo
 // (rememberCreatedCode) and never written to disk. Log lines name the profile with %q and nothing else.
@@ -80,11 +80,22 @@ func handleReissueRecovery(conn net.Conn, r *bufio.Reader, dest, base string) {
 		return
 	}
 	se := seFromSession(dest)
+	slots, err := fido2SlotsOf(v, nm, ps)
+	if err != nil { // never the keyless path: the passphrase alone must not answer for a key that could not be seen
+		fmt.Fprintf(os.Stderr, "[logind] reissue-recovery: refused -- %v\n", err) // names no profile
+		fmt.Fprint(conn, "ERR-STORE\n")
+		return
+	}
 	var tap []byte
-	if len(listFido2Slots(v)) > 0 {
+	if len(slots) > 0 {
 		tap = reissueFreshTap(dest, nm, ps, ud)
 	}
 	dk, err := reissueOpenDK(v, nm, ps, tap, se)
+	if errors.Is(err, errFido2SlotsUnread) {
+		fmt.Fprintf(os.Stderr, "[logind] reissue-recovery: refused -- %v\n", err) // names no profile
+		fmt.Fprint(conn, "ERR-STORE\n")
+		return
+	}
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "[logind] reissue-recovery %q: refused -- no fresh tap of an enrolled key\n", nm)
 		fmt.Fprint(conn, "ERR-TAP\n")
@@ -156,9 +167,13 @@ func reissueFreshTap(dest, nm, ps, ud string) []byte {
 // reissueOpenDK opens v's DK for a reissue. A vault with a fido2 slot opens ONLY through the fresh tap, which must open
 // one of its fido2 slots (any enrolled key, h53 #3); nothing else answers for it. A vault with no key opens from the
 // passphrase, or the session's secure-element secret for a tied profile (a tie adds no factor). nil, nil = no slot
-// opens a keyless vault.
+// opens a keyless vault. Slots that could not be read are errFido2SlotsUnread, never a keyless vault.
 func reissueOpenDK(v *vault, nm, ps string, tap, se []byte) ([]byte, error) {
-	if len(listFido2Slots(v)) > 0 {
+	slots, err := fido2SlotsOf(v, nm, ps)
+	if err != nil {
+		return nil, err
+	}
+	if len(slots) > 0 {
 		if len(tap) == 0 {
 			return nil, errReissueTap
 		}

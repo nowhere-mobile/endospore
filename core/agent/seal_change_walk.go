@@ -68,6 +68,8 @@ var sealChangeSelfWritten = []string{
 	sealChangeSelfDir + "/nowhere-sync-retry.tmp",
 	sealChangeSelfDir + "/nowhere-settings-roam", // sroam_seal_capture
 	sealChangeSelfDir + "/nowhere-settings-roam.tmp",
+	sealChangeSelfDir + "/nowhere-homerows", // home_rows_notice
+	sealChangeSelfDir + "/nowhere-homerows.tmp",
 	sealChangeSelfDir + "/nowhere-claims", // the vault push (CLAIMSOUT, writeClaimsToNamed)
 	sealChangeSelfDir + "/nowhere-claims.tmp",
 	sealChangeSelfDir + "/nowhere-relreq-in", // the vault push (RELREQOUT, writeReleaseAsksOut)

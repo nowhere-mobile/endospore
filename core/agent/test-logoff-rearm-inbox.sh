@@ -38,7 +38,6 @@ check_deadlines() {
     fi
     case $text in
       'logoffStallLimit, logoffStallHardCap, logoffStallTick = limit, time.Hour, 50*time.Millisecond') continue ;;
-      'shortStall(t, 2500*time.Millisecond)') continue ;;
       'time.Sleep(20 * time.Millisecond)') continue ;;
       'logoffStallLimit = time.Hour //'*) continue ;;
     esac

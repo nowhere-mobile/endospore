@@ -8,6 +8,8 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"os"
+	"path/filepath"
 	"reflect"
 	"sort"
 	"strings"
@@ -246,8 +248,13 @@ func (r *crRace) get() string {
 
 func crSetup(t *testing.T, name, mode string, shared bool) *crRace {
 	t.Helper()
+	return crSetupFrom(t, name, mode, shared, cvSeed(t, name))
+}
+
+// crSetupFrom is crSetup over a given seeded store, so the bare head can be another shape than cvSeed's vault.
+func crSetupFrom(t *testing.T, name, mode string, shared bool, seed *cvStore) *crRace {
+	t.Helper()
 	crNoSleep(t)
-	seed := cvSeed(t, name)
 	ps, st := cvWorldFrom(t, name, mode, 2, seed, "com.a.x", "com.b.y")
 	r := &crRace{a: ps[0], b: ps[1], st: st}
 	r.h0 = r.a.headOf("")
@@ -1187,5 +1194,748 @@ func TestConvergeRetryKeepsOwnUnits(t *testing.T) {
 	}
 	if got, want := rt.m.PkgSum["com.o.wn"], local["com.o.wn"]; got != want {
 		t.Fatalf("the own unit's digest is %q, want the walked one %q", got, want)
+	}
+}
+
+// One phone alone: the save landed, the read right after it did not show it. The next edit must be saved.
+func TestS18AppsOwnSaveNotSeenBack(t *testing.T) {
+	r := s18aRace(t, "s18aheld", s18aX, s18aY)
+	r.a.change(s18aX, "A1", "")
+	r.s18aBaseHeld(t, "p1", "")
+	r.a.change(s18aX, "A2", "")
+	r.a.save("p2", "")
+	cvWant(t, r.a, "", s18aX, "A2 ")
+	s18aNotTold(t, r.a, "one phone alone")
+}
+
+// The same with the other phone in between: it saved another app on top of this phone's unseen save.
+func TestS18AppsOwnSaveUnderAnotherPhones(t *testing.T) {
+	r := s18aRace(t, "s18aheld2", s18aX, s18aY)
+	r.a.change(s18aX, "A1", "")
+	r.s18aBaseHeld(t, "p1", "")
+	r.b.change(s18aY, "B1", "")
+	r.b.save("q1", "")
+	r.a.change(s18aX, "A2", "")
+	r.a.save("p2", "")
+	cvWant(t, r.a, "", s18aX, "A2 ")
+	cvWant(t, r.a, "", s18aY, "B1 ")
+	s18aNotTold(t, r.a, "the other phone saved another app")
+}
+
+// One phone alone: the program stopped after the store took the head and before the phone noted it, in each scope a
+// round has. The next save of everything must land, and hold the later edit.
+func TestS18AppsSaveCutAfterItLanded(t *testing.T) {
+	for _, tc := range []struct {
+		cut  string
+		list bool // the list of this session's older pushes is there: it is bounded, and a write of it may fail
+	}{{"", true}, {"#de", true}, {"#keys", true}, {"#apps", true}, {"#sys", true}, {"#sys", false}} {
+		cut := tc.cut
+		t.Run(fmt.Sprintf("cut%s,list=%v", cut, tc.list), func(t *testing.T) {
+			name := fmt.Sprintf("s18acut%s%v", strings.TrimPrefix(cut, "#"), tc.list)
+			a := cvAppsWorld(t, name, s18aX, s18aY)[0]
+			t.Setenv("NOWHERE_SEQ_GUARD", "0")
+			a.dirs["#sys"] = t.TempDir()
+			a.write("#sys", "sys.xml", "seed sys")
+			all := []string{"", "#de", "#keys", "#apps", "#sys"}
+			a.save("l0", all...)
+			for _, sc := range all { // the round of the cut: the scopes before the cut land whole
+				a.change(s18aX, "A1", "", "#de", "#keys")
+				a.write("#apps", appManifestRel, cvAppsLines(map[string]int{s18aX: 2, s18aY: 1}))
+				a.change(s18aX, "A1", "#apps")
+				a.write("#sys", "sys.xml", "A1 sys")
+				if sc == cut {
+					a.s18aCut("l1", sc)
+					if !tc.list {
+						a.do(func() { os.Remove(convergeOwnMarksFile(profileRefV2(a.name+sc, a.pass))) })
+					}
+					break
+				}
+				a.save("l1", sc)
+			}
+			a.change(s18aX, "A2", "", "#de")
+			a.write("#sys", "sys.xml", "A2 sys")
+			for _, sc := range all {
+				if r, l := a.sealIn("l2", sc); r != "" {
+					t.Fatalf("one phone alone: the %s part of its next save is refused: %s\n%s", convergeScopeWord(sc), r, l)
+				}
+			}
+			s18aWant(t, a, s18aX, "A2")
+			if got := a.stored("#sys", "sys.xml"); got != "A2 sys" {
+				t.Fatalf("the accounts in the store: %q", got)
+			}
+			s18aNotTold(t, a, "one phone alone")
+		})
+	}
+}
+
+// Guard: a save that never reached the store proves nothing. The other phone's equal-looking head must not make this
+// phone believe that its edit is stored.
+func TestS18AppsSaveThatNeverLanded(t *testing.T) {
+	r := s18aRace(t, "s18anever", s18aX, s18aY)
+	h0 := r.get()
+	r.a.change(s18aX, "same", "")
+	r.a.change(s18aY, "A only", "")
+	r.a.s18aCut("p1", "")
+	r.set(h0) // the store never had it
+	r.b.change(s18aX, "same", "")
+	r.b.save("q1", "")
+	r.a.save("p2", "")
+	cvWant(t, r.a, "", s18aX, "same ")
+	cvWant(t, r.a, "", s18aY, "A only ")
+	s18aNotTold(t, r.a, "the same edit on both phones")
+}
+
+// One phone alone. A save runs into its time limit, and the store takes its head only while the next save runs.
+// The next save must not take that head for another phone's.
+func TestS18CritOwnSaveLandsLate(t *testing.T) {
+	r := s18aRace(t, "s18critlate", s18aX, s18aY)
+	a, h0 := r.a, r.get()
+	a.change(s18aX, "A1", "")
+	a.s18aCut("p1", "")
+	late := r.get()
+	r.set(h0) // not there yet
+	a.change(s18aX, "A2", "")
+	convergeAfterPlanHook = func() { convergeAfterPlanHook = nil; r.set(late) }
+	defer func() { convergeAfterPlanHook = nil }()
+	_, l := a.sealIn("p2", "") // refused or not: the next save must hold the last edit
+	if convergeAfterPlanHook != nil {
+		t.Fatalf("the staging did not hold: the first save's head did not land during the second one\n%s", l)
+	}
+	a.change(s18aX, "A3", "")
+	a.save("p3", "")
+	if got := a.stored("", cvRel("", s18aX)); got != "A3 " {
+		t.Errorf("one phone alone: the store holds %q after three saves, want %q\n%s", got, "A3 ", cvLine(l, "vault"))
+	}
+	s18aNotTold(t, a, "one phone alone")
+}
+
+// A person puts back, on the other phone, the newest earlier version of the profile. Phone A saved that version itself, so
+// its data carry A's own mark. A's next save must not undo it: when A sees it at that save, when A's own last save had
+// lost its answer, and when it lands while A is saving. The time of the save tells it from A's own push.
+func TestS18PutBackOfAnOwnSaveStays(t *testing.T) {
+	for i, c := range []string{"seen at the next save", "after a lost answer", "during a save"} {
+		t.Run(c, func(t *testing.T) {
+			r := s18aRace(t, fmt.Sprintf("s18back%d", i), s18aX, s18aY)
+			a := r.a
+			for v := 1; v <= 3; v++ {
+				a.change(s18aX, fmt.Sprintf("A%d", v), "")
+				a.save(fmt.Sprintf("a%d", v), "")
+			}
+			a.change(s18aX, "A4", "")
+			if i == 1 {
+				a.s18aCut("a4", "")
+			} else {
+				a.save("a4", "")
+			}
+			mine := r.get()
+			r.b.s18PutBack()
+			cvWant(t, r.b, "", s18aX, "A3 ")
+			a.change(s18aY, "A5", "")
+			if i == 2 {
+				r.hb = r.get()
+				r.set(mine)
+				if rf, l := r.sealLosing(t, "a5"); rf != "" || !strings.Contains(l, "landed flipped=1") {
+					t.Fatalf("the save that the put-back overtook did not land: %q\n%s", rf, l)
+				}
+			} else {
+				a.save("a5", "")
+			}
+			cvWant(t, a, "", s18aX, "A3 ")
+			cvWant(t, a, "", s18aY, "A5 ")
+			a.save("a6", "")
+			cvWant(t, a, "", s18aX, "A3 ")
+			s18aNotTold(t, a, "a version that a person put back")
+		})
+	}
+}
+
+// One phone alone. The store takes the head of a save whose answer was lost after it took the next save's: the older data
+// stand over the newer. The phone's next save must hold the newer edit again, also when the stored vault was edited in
+// between (a PIN keeps the time of the save).
+func TestS18OwnOlderSaveLandsAfterTheNext(t *testing.T) {
+	for _, pin := range []bool{false, true} {
+		t.Run(fmt.Sprintf("pin=%v", pin), func(t *testing.T) {
+			r := s18aRace(t, fmt.Sprintf("s18older%v", pin), s18aX, s18aY)
+			a, h0 := r.a, r.get()
+			a.change(s18aX, "A1", "")
+			a.s18aCut("p1", "")
+			late := r.get()
+			r.set(h0) // not there yet
+			a.change(s18aX, "A2", "")
+			a.save("p2", "")
+			r.set(late)
+			if pin {
+				r.b.do(func() {
+					if err := setStoredPIN(r.b.base, r.b.name, r.b.pass, "123456", nil); err != nil {
+						t.Fatalf("fixture: the PIN was not set: %v", err)
+					}
+				})
+			}
+			a.change(s18aY, "A3", "")
+			a.save("p3", "")
+			cvWant(t, a, "", s18aX, "A2 ")
+			cvWant(t, a, "", s18aY, "A3 ")
+			s18aNotTold(t, a, "one phone alone")
+		})
+	}
+}
+
+// The same in a part that the merging leaves whole (`#sys`), while the state disk has no room for the receipt. A save of
+// such a part goes over no head that the receipt does not name, so it is refused; the next one must not be.
+func TestS18ReceiptThatCannotBeWritten(t *testing.T) {
+	for i, older := range []bool{false, true} {
+		t.Run(fmt.Sprintf("older=%v", older), func(t *testing.T) {
+			r := s18aRace(t, fmt.Sprintf("s18receipt%d", i), s18aX)
+			a := r.a
+			a.dirs["#sys"] = t.TempDir()
+			a.write("#sys", "sys.xml", "seed")
+			a.save("p0", "#sys")
+			a.login("#sys")
+			var receipt string
+			a.do(func() {
+				receipt = receiptFile(profileRefV2(a.name+"#sys", a.pass))
+			})
+			r.s18Scope("#sys")
+			h0 := r.get()
+			a.write("#sys", "sys.xml", "A1")
+			a.s18aCut("p1", "#sys")
+			if older { // the save after it lands first
+				late := r.get()
+				r.set(h0)
+				a.write("#sys", "sys.xml", "A2")
+				a.save("p2", "#sys")
+				r.set(late)
+			}
+			a.write("#sys", "sys.xml", "A3")
+			unblock := s18Block(t, receipt)
+			if rf, l := a.sealIn("p3", "#sys"); rf == "" {
+				t.Fatalf("a save over a head that the receipt does not name landed:\n%s", l)
+			}
+			unblock()
+			a.save("p4", "#sys")
+			if got := a.stored("#sys", "sys.xml"); got != "A3" {
+				t.Fatalf("the stored part holds %q, want A3", got)
+			}
+		})
+	}
+}
+
+// The other phone saves while a cut save of this phone is still on its way, and that late head lands over both during this
+// phone's next save. It is this phone's own, so what this save made goes on top of it whole, with the other phone's change.
+func TestS18OwnLateHeadKeepsTheOthersChange(t *testing.T) {
+	r := s18aRace(t, "s18lateother", s18aX, s18aY)
+	a, b, h0 := r.a, r.b, r.get()
+	a.change(s18aX, "A1", "")
+	a.s18aCut("p1", "")
+	r.hb = r.get() // the late head
+	r.set(h0)
+	b.change(s18aY, "B1", "")
+	b.save("q1", "")
+	a.change(s18aX, "A2", "")
+	if rf, l := r.sealLosing(t, "p2"); rf != "" {
+		t.Fatalf("the save over this phone's own late head did not land: %s\n%s", rf, l)
+	}
+	cvWant(t, a, "", s18aX, "A2 ")
+	cvWant(t, a, "", s18aY, "B1 ")
+	s18aNotTold(t, a, "a late save of this phone's own")
+	a.change(s18aX, "A3", "")
+	a.save("p3", "")
+	cvWant(t, a, "", s18aX, "A3 ")
+	cvWant(t, a, "", s18aY, "B1 ")
+	s18aNotTold(t, a, "the save after it")
+}
+
+// Both heads land during one save of this phone: the other phone's first, and this phone's own late one over it. The
+// first retry took the other phone's change; the second must publish what that retry made, not what the save walked.
+func TestS18OwnLateHeadAfterTheOthers(t *testing.T) {
+	r := s18aRace(t, "s18lateafter", s18aX, s18aY)
+	a, b, h0 := r.a, r.b, r.get()
+	a.change(s18aX, "A1", "")
+	a.s18aCut("p1", "")
+	late := r.get()
+	r.set(h0)
+	b.change(s18aY, "B1", "")
+	b.save("q1", "")
+	r.hb = r.get()
+	r.set(h0)
+	a.change(s18aX, "A2", "")
+	puts := 0
+	convergeRetryPutHook = func() {
+		if puts++; puts == 1 {
+			r.set(late)
+		}
+	}
+	defer func() { convergeRetryPutHook = nil }()
+	if rf, l := r.sealLosing(t, "p2"); rf != "" || puts != 2 {
+		t.Fatalf("refused %q after %d retries, want it to land with the second\n%s", rf, puts, l)
+	}
+	cvWant(t, a, "", s18aX, "A2 ")
+	cvWant(t, a, "", s18aY, "B1 ")
+	s18aNotTold(t, a, "the other phone changed another app")
+}
+
+// The base file of an indexed scope with no unit holds no digests. What this phone's own lost push stored is still added.
+func TestS18OwnWorkOverAnEmptyIndexedBase(t *testing.T) {
+	p := cvWorld(t, "s18emptybase", "1", 1, s18aX)[0]
+	p.do(func() {
+		ref, d := profileRefV2(p.name, p.pass), crDigest("A1")
+		if err := os.WriteFile(convergeBaseFile(ref), []byte(`{"v":1,"head":"h0","idx":true}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		sent := convergeSent{V: 1, Snd: "mine", Base: convergeBase{V: 1, Head: "h1", Idx: true, Sum: map[string]string{s18aX: d}}}
+		if err := convergeWrite(convergeSentFile(ref), sent); err != nil {
+			t.Fatal(err)
+		}
+		convergeOwnWork(ref, "h2", chunkManifest{PkgIdx: true, PkgSum: map[string]string{s18aX: d}, Snd: "another phone's"})
+		if b, ok := convergeReadBase(ref); !ok || b.Head != "h0" || b.Sum[s18aX] != d {
+			t.Fatalf("the base is %+v (read %v), want the old head with this phone's own digest", b, ok)
+		}
+	})
+}
+
+// The app code. This phone's push landed, its answer was lost, and the other phone saved on top: what this phone sent is in
+// that head, so its next push is not taken for an edit of the other phone's copy. Also for a profile whose sign-in saw no
+// stored apps (no base, no receipt).
+func TestS18AppsCodeSaveCutUnderAnotherPhones(t *testing.T) {
+	for _, young := range []bool{false, true} {
+		t.Run(fmt.Sprintf("young=%v", young), func(t *testing.T) {
+			var a, b *cvPhone
+			if young {
+				_, a, b = anhWorld(t, "s18codeyoung", "1")
+				anhNote(t, a, b)
+			} else {
+				ps := cvAppsWorld(t, "s18codeold", "com.o.ld")
+				a, b = ps[0], ps[1]
+				t.Setenv("NOWHERE_SEQ_GUARD", "0")
+			}
+			stage := func(p *cvPhone, round, who string, vers map[string]int) {
+				for pkg := range vers {
+					p.change(pkg, who, s18aData...) // the data say whose app it is
+				}
+				p.save(round, s18aData...)
+				if !young {
+					vers["com.o.ld"] = 1
+				}
+				p.stageApps(who, vers)
+				if !young {
+					p.change("com.o.ld", "seed", "#apps") // the app both phones had before
+				}
+			}
+			stage(b, "r1", "B1", map[string]int{anhY: 1})
+			b.s18aCut("r1", "#apps")
+			stage(a, "r2", "A", map[string]int{anhX: 1})
+			if rf, l := a.sealIn("r2", "#apps"); rf != "" {
+				t.Fatalf("fixture: %s\n%s", rf, l)
+			}
+			stage(b, "r3", "B2", map[string]int{anhY: 2})
+			if rf, l := b.sealIn("r3", "#apps"); rf != "" {
+				t.Fatalf("this phone's next push did not land: %s\n%s", rf, l)
+			}
+			m := b.stored("#apps", appManifestRel)
+			if !strings.Contains(m, anhX+"\t1\t") || !strings.Contains(m, anhY+"\t2\t") {
+				t.Fatalf("the stored app index does not hold the other phone's app and this phone's update: %q", m)
+			}
+			cvWant(t, b, "#apps", anhX, "A #apps")
+			cvWant(t, b, "#apps", anhY, "B2 #apps")
+			s18aNotTold(t, b, "an update of this phone's own app")
+		})
+	}
+}
+
+// The store shows this push's head, and the phone cannot write its base. With the record of what the push sent both stay:
+// the save counts as stored, and the next one brings the base up. Without that record (measure keeps none) the older base
+// goes: it would read this phone's own save as another phone's.
+func TestS18BaseThatCannotBeWritten(t *testing.T) {
+	for _, mode := range []string{"1", "measure"} {
+		t.Run("mode "+mode, func(t *testing.T) {
+			a := cvWorld(t, "s18basewrite"+mode, mode, 1, s18aX, s18aY)[0]
+			a.change(s18aX, "A1", "")
+			a.save("a1", "")
+			base := a.s18BaseFile("")
+			unblock := s18Block(t, base)
+			a.change(s18aX, "A2", "")
+			l := a.save("a2", "")
+			_, err := os.Stat(base)
+			if held := err == nil; held != (mode == "1") {
+				t.Fatalf("the base file is there: %v, want %v\n%s", held, mode == "1", l)
+			}
+			if strings.Contains(l, "base-held") {
+				t.Fatalf("a head that the store shows reads as not confirmed:\n%s", l)
+			}
+			unblock()
+			if mode != "1" {
+				return
+			}
+			if got := crPublished(a, "a2"); len(got[""]) == 0 {
+				t.Fatalf("the save is not recorded as stored: %v", got)
+			}
+			a.change(s18aX, "A3", "")
+			a.save("a3", "")
+			cvWant(t, a, "", s18aX, "A3 ")
+			s18aNotTold(t, a, "one phone alone")
+		})
+	}
+}
+
+// The same with the other phone's save on top. While the phone still cannot write the base, its next save is refused; the
+// one after it goes on from what the last push sent. A base that the older one's room is enough for is written at once
+// (seen in `#de`: the vault's own push tries twice in any case).
+func TestS18BaseThatCannotBeWrittenUnderAnotherPhones(t *testing.T) {
+	for i, c := range []struct {
+		what, scope string
+		again       bool // the first save after the other phone's is refused
+	}{{"no room at all", "", true}, {"room once the older one is gone", "#de", false}} {
+		t.Run(c.what, func(t *testing.T) {
+			ps := cvWorld(t, fmt.Sprintf("s18baseunder%d", i), "1", 2, s18aX, s18aY)
+			a, b := ps[0], ps[1]
+			base := a.s18BaseFile(c.scope)
+			a.change(s18aX, "A1", c.scope)
+			if c.scope != "" {
+				a.save("a1", "") // takes the verdicts of the whole save
+			}
+			unblock := func() {}
+			convergeReadBackHook = func() { // right before the push writes its base
+				if c.again {
+					unblock = s18Block(t, base)
+				} else if os.Remove(base) != nil || os.Mkdir(base, 0o700) != nil { // an empty folder goes as an older base does
+					t.Error("fixture: the base")
+				}
+			}
+			defer func() { convergeReadBackHook = nil }()
+			l := a.save("a1", c.scope)
+			convergeReadBackHook = nil
+			if !strings.Contains(l, "the next save brings it up") {
+				t.Fatalf("the staging did not hold:\n%s", l)
+			}
+			b.change(s18aY, "B1", c.scope)
+			b.save("b1", s18aData...)
+			a.change(s18aX, "A2", c.scope)
+			if c.again {
+				if rf, l := a.sealIn("a2", c.scope); rf == "" {
+					t.Fatalf("a save without a base went over the other phone's:\n%s", l)
+				}
+				unblock()
+			}
+			a.save("a3", s18aData...)
+			cvWant(t, a, c.scope, s18aX, "A2 "+c.scope)
+			cvWant(t, a, c.scope, s18aY, "B1 "+c.scope)
+			s18aNotTold(t, a, "two phones, two apps")
+		})
+	}
+}
+
+// A part that was empty at the sign-in has no base. The first save of it was stored, the read right after it failed, and
+// the other phone saved on top: the next save goes on from what the first one sent. The same for the app code, and where
+// the head of the sign-in had no digests, and the other phone saved so often that the stored vault does not name that
+// first save any more. A first save that the store never took is no ground for that: nothing is judged by it.
+func TestS18FirstSaveNotSeenBackUnderAnotherPhones(t *testing.T) {
+	t.Run("an empty part", func(t *testing.T) {
+		r := s18Empty(t, "s18firstde")
+		a, b := r.a, r.b
+		a.change(s18aX, "seed", "")
+		a.save("seed", "")
+		a.login()
+		a.save("a1", "")
+		a.change(s18aX, "A1", "#de")
+		r.s18Scope("#de")
+		r.s18aBaseHeld(t, "a1", "#de")
+		b.login()
+		b.change(s18aY, "B1", "#de")
+		b.save("b1", s18aData...)
+		a.change(s18aX, "A2", "#de")
+		a.save("a2", s18aData...)
+		cvWant(t, a, "#de", s18aX, "A2 #de")
+		cvWant(t, a, "#de", s18aY, "B1 #de")
+		s18aNotTold(t, a, "two phones, two apps")
+	})
+	t.Run("the app code", func(t *testing.T) {
+		r := s18Empty(t, "s18firstapps")
+		a, b := r.a, r.b
+		a.change(s18aU, "seed", s18aData...)
+		a.save("seed", s18aData...)
+		a.login(s18aData...)
+		b.login(s18aData...)
+		anhNote(t, a, b)
+		stage := func(p *cvPhone, round, who string, vers map[string]int) {
+			for pkg := range vers {
+				p.change(pkg, who, s18aData...) // the data say whose app it is
+			}
+			p.save(round, s18aData...)
+			p.stageApps(who, vers)
+		}
+		stage(a, "a1", "A1", map[string]int{anhX: 1})
+		r.s18Scope("#apps")
+		r.s18aBaseHeld(t, "a1", "#apps")
+		stage(b, "b1", "B1", map[string]int{anhY: 1})
+		b.save("b1", "#apps")
+		stage(a, "a2", "A2", map[string]int{anhX: 2})
+		if rf, l := a.sealIn("a2", "#apps"); rf != "" {
+			t.Fatalf("this phone's next push did not land: %s\n%s", rf, l)
+		}
+		if m := a.stored("#apps", appManifestRel); !strings.Contains(m, anhX+"\t2\t") || !strings.Contains(m, anhY+"\t1\t") {
+			t.Fatalf("the stored app index does not hold the other phone's app and this phone's update: %q", m)
+		}
+		cvWant(t, a, "#apps", anhX, "A2 #apps")
+		cvWant(t, a, "#apps", anhY, "B1 #apps")
+		s18aNotTold(t, a, "two phones, two apps")
+	})
+	t.Run("a save that never landed", func(t *testing.T) {
+		r := s18Empty(t, "s18firstnever")
+		a, b := r.a, r.b
+		a.change(s18aX, "seed", "")
+		a.change(s18aY, "seed", "")
+		pkgSumOff = true
+		defer func() { pkgSumOff = false }()
+		a.save("seed", "")
+		pkgSumOff = false
+		a.login()
+		a.change(s18aX, "A1", "")
+		r.s18Scope("")
+		h0 := r.get()
+		a.s18aCut("a1", "")
+		r.set(h0) // the store never had it
+		b.login()
+		b.change(s18aY, "B1", "")
+		b.save("b1", "")
+		a.change(s18aX, "A2", "")
+		rf, l := a.sealIn("a2", "")
+		cvWant(t, a, "", s18aY, "B1 ")
+		if x := a.stored("", cvRel("", s18aX)); rf == "" && x != "A2 " {
+			t.Fatalf("a save that landed holds %q of the app changed here\n%s", x, l)
+		}
+		s18aNotTold(t, a, "two phones, two apps")
+	})
+	t.Run("a head without digests", func(t *testing.T) {
+		r := s18Empty(t, "s18firstidx")
+		a, b := r.a, r.b
+		a.change(s18aX, "seed", "")
+		a.change(s18aY, "seed", "")
+		pkgSumOff = true
+		defer func() { pkgSumOff = false }()
+		a.save("seed", "")
+		pkgSumOff = false
+		a.login()
+		a.change(s18aX, "A1", "")
+		r.s18Scope("")
+		r.s18aBaseHeld(t, "a1", "")
+		b.login()
+		for _, text := range []string{"B1", "B2", "B3"} {
+			b.change(s18aY, text, "")
+			b.save(text, "")
+		}
+		a.change(s18aX, "A2", "")
+		a.save("a2", "")
+		cvWant(t, a, "", s18aX, "A2 ")
+		cvWant(t, a, "", s18aY, "B3 ")
+		s18aNotTold(t, a, "two phones, two apps")
+	})
+}
+
+// The base of a part could not be brought up when a save took its verdicts, and there is room for it again at that part's
+// own push. The verdicts say nothing of that part, so the push is refused: it must not put this phone's older data over an
+// app that the other phone changed in that part alone, nor take this phone's own last save for the other phone's. The next
+// save has both phones' work. Also where the part was empty at the sign-in, so that there is no older base.
+func TestS18BaseThatComesBackWithinASave(t *testing.T) {
+	for _, first := range []bool{false, true} {
+		t.Run(fmt.Sprintf("first=%v", first), func(t *testing.T) {
+			var r *crRace
+			if first {
+				r = s18Empty(t, "s18basebackyoung")
+				r.a.change(s18aX, "seed", "")
+				r.a.save("seed", "")
+				r.a.login()
+			} else {
+				r = s18aRace(t, "s18baseback", s18aX, s18aY)
+			}
+			a, b := r.a, r.b
+			r.s18Scope("#de")
+			a.save("a1", "")
+			a.change(s18aY, "A1", "#de")
+			r.s18aBaseHeld(t, "a1", "#de")
+			if first {
+				b.login()
+			}
+			b.change(s18aX, "B1", "#de")
+			b.save("b1", s18aData...)
+			a.change(s18aY, "A2", "#de")
+			unblock := s18Block(t, a.s18BaseFile("#de"))
+			a.save("a2", "")
+			unblock()
+			if rf, l := a.sealIn("a2", "#de"); rf == "" {
+				t.Errorf("a push went on with verdicts that say nothing of its part:\n%s", l)
+			}
+			a.save("a3", s18aData...)
+			cvWant(t, a, "#de", s18aX, "B1 #de")
+			cvWant(t, a, "#de", s18aY, "A2 #de")
+			s18aNotTold(t, a, "two phones, two apps")
+		})
+	}
+}
+
+// One phone alone. An earlier save of it lands late, during the next one, and the retry cannot write the base that this
+// head asks for: it must not take that save for another phone's. The refusal stands, and the next save has the last edit.
+func TestS18LateSaveWithNoRoomForTheBase(t *testing.T) {
+	r := s18aRace(t, "s18lateroom", s18aX, s18aY)
+	a, h0 := r.a, r.get()
+	a.change(s18aX, "A1", "")
+	a.s18aCut("p1", "")
+	late := r.get()
+	r.set(h0) // not there yet
+	a.change(s18aX, "A2", "")
+	var unblock func()
+	convergeAfterPlanHook = func() {
+		if unblock == nil {
+			r.set(late)
+			unblock = s18Block(t, a.s18BaseFile(""))
+		}
+	}
+	defer func() { convergeAfterPlanHook = nil }()
+	rf, l := a.sealIn("p2", "")
+	if unblock == nil || rf == "" || r.get() != late {
+		t.Fatalf("refused %q, and the late head is still stored: %v\n%s", rf, r.get() == late, l)
+	}
+	unblock()
+	a.save("p3", "")
+	cvWant(t, a, "", s18aX, "A2 ")
+	s18aNotTold(t, a, "one phone alone")
+}
+
+// The other phone puts an earlier version back while this phone's save runs. That save took along the other phone's newer
+// copy of an app that was never fetched here: its retry takes the version that was put back.
+func TestS18PutBackDuringASaveStays(t *testing.T) {
+	r := s18aRace(t, "s18putbackrace", s18aX, s18aY)
+	a, b := r.a, r.b
+	f := a.s18SignInWithout(s18aX)
+	b.change(s18aX, "B1", "")
+	b.save("b1", "")
+	h := r.get()
+	b.s18PutBack()
+	back := r.get()
+	r.set(h) // the version goes back only after this phone's save has read the store
+	a.change(s18aY, "A1", "")
+	once := false
+	convergeAfterPlanHook = func() {
+		if !once {
+			once = true
+			r.set(back)
+		}
+	}
+	defer func() { convergeAfterPlanHook = nil }()
+	if l := f.save("a1"); !once || !strings.Contains(l, "retry") {
+		t.Fatalf("the staging did not hold:\n%s", l)
+	}
+	cvWant(t, a, "", s18aX, "seed "+s18aX+" ")
+	cvWant(t, a, "", s18aY, "A1 ")
+	s18aNotTold(t, a, "an app whose data is not on this phone")
+}
+
+// A retry reads the stored vault a second time and builds on that copy. When the header of that copy does not open, the
+// refusal stands: the older versions and the recovery address would be published as none.
+func TestS18UnreadHeaderEndsTheRetry(t *testing.T) {
+	r := crSetup(t, "s18retryheader", "1", false)
+	ready, asked := vaultHeaderReady, 0
+	defer func() { vaultHeaderReady = ready }()
+	vaultHeaderReady = func(v *vault, dk []byte) error {
+		if r.get() == r.hb {
+			if asked++; asked > 1 { // the retry's first look at the other phone's head opens
+				return errVaultHeaderUnread
+			}
+		}
+		return ready(v, dk)
+	}
+	rf, l := r.sealLosing(t, "r2")
+	if got := r.get(); rf == "" || got != r.hb || asked < 2 {
+		t.Fatalf("refused %q, the stored head is still the other phone's: %v, asked %d times\n%s", rf, got == r.hb, asked, l)
+	}
+}
+
+// A save is on its way when the other phone saves an app; this phone fetches that app, and then the late save lands over
+// the other phone's. The newest copy of the app is the one here: the next save stores it.
+func TestS18FetchBeforeALateSaveLands(t *testing.T) {
+	r := s18aRace(t, "s18fetchlate", s18aX, s18aY)
+	a, b := r.a, r.b
+	f := a.s18SignInWithout(s18aX)
+	t.Setenv("NOWHERE_UNFETCHED_LIST", filepath.Join(f.dir, odUnfetchedCE))
+	a.change(s18aY, "A1", "")
+	late := r.s18aInFlight(t, "a1", "")
+	cvFetched(t)
+	b.change(s18aX, "B1", s18aData...)
+	b.save("b1", s18aData...)
+	f.tap()
+	s18aWantLive(t, a, s18aX, "B1")
+	r.set(late)
+	a.save("a2", "")
+	cvWant(t, a, "", s18aX, "B1 ")
+	s18aNotTold(t, a, "a copy that was just fetched")
+}
+
+// A save finds an app behind here and cannot write that down. The next save would read the older copy of it on this phone as
+// a change made here, and put it over the stored one: so the save is refused, a retry of it too. After a sign-out's save
+// there is no next one: that save goes on.
+func TestS18BehindListThatCannotBeWritten(t *testing.T) {
+	for i, c := range []struct {
+		what    string
+		signOut bool
+	}{{"a save", false}, {"a sign-out", true}} {
+		t.Run(c.what, func(t *testing.T) {
+			ps := cvWorld(t, fmt.Sprintf("s18pinswrite%d", i), "1", 2, s18aX, s18aY)
+			a, b := ps[0], ps[1]
+			b.change(s18aX, "B1", "")
+			b.save("b1", "")
+			head := b.headOf("")
+			unblock := s18Block(t, a.s18PinFile())
+			a.change(s18aY, "A1", "")
+			if c.signOut {
+				t.Setenv("NOWHERE_SEAL_KIND", "logoff")
+				a.save("a1", "")
+			} else {
+				rf, l := a.sealIn("a1", "")
+				if rf == "" || sealRefusedWhy != "converge-head-moved" || !strings.Contains(l, "SEAL REFUSED -- the list of the apps that are behind here could not be written") {
+					t.Fatalf("refused %q, why %q\n%s", rf, sealRefusedWhy, l)
+				}
+				if got := b.headOf(""); got != head {
+					t.Fatal("the refused save moved the stored head")
+				}
+				unblock()
+				a.save("a2", "")
+				a.save("a3", "")
+			}
+			cvWant(t, a, "", s18aX, "B1 ")
+			cvWant(t, a, "", s18aY, "A1 ")
+			s18aNotTold(t, a, "two phones, two apps")
+		})
+	}
+	t.Run("a retry", func(t *testing.T) {
+		r := crSetup(t, "s18pinsretry", "1", false)
+		unblock := s18Block(t, r.a.s18PinFile())
+		rf, l := r.sealLosing(t, "r2")
+		if got := r.get(); rf == "" || got != r.hb {
+			t.Fatalf("refused %q, and the stored head is the other phone's: %v\n%s", rf, got == r.hb, l)
+		}
+		unblock()
+		r.a.save("r3", "")
+		r.a.save("r4", "")
+		cvWant(t, r.a, "", s18aX, "A1 ")
+		cvWant(t, r.a, "", s18aY, "B1 ")
+	})
+}
+
+// In measure and with the switch off a save publishes nothing that the release does not: no mark of its own push.
+func TestS18CritMeasureSendsNoMark(t *testing.T) {
+	for _, mode := range []string{"1", "measure", ""} {
+		a := cvWorld(t, "s18critmark"+mode, mode, 1, s18aX)[0]
+		a.change(s18aX, "A1", s18aData...)
+		a.save("a1", s18aData...)
+		for _, sc := range s18aData {
+			a.do(func() {
+				_, m, _ := convergeRemoteHead(a.base, a.name+sc, a.pass)
+				if len(m.Chunks) == 0 {
+					t.Fatalf("fixture: mode %q: no head of scope %q", mode, sc)
+				}
+				if (m.Snd != "") != (mode == "1") {
+					t.Errorf("mode %q, scope %q: the head carries the mark %q", mode, sc, m.Snd)
+				}
+			})
+		}
 	}
 }

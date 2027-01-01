@@ -26,14 +26,38 @@ func isSessionFileList(name string) bool {
 // isSessionCache says a top-level name in the state tmpfs is one of a session's content and group caches, its seal
 // counter or its #media no-change record, their .tmp forms included (h60 #8), FREE-MEDIA-FOLDER's key list a crash
 // left (NWP-20261207-14), and Delete from store's request and result files an interrupted hand-off left
-// (media-delete.*, NWP-20261218-14, RF-008).
+// (media-delete.*, NWP-20261218-14, RF-008). The sign-out's two time files too (isSignoutEstFile, NWP-20270107-06):
+// signout-save holds a hash of the profile's name.
 func isSessionCache(name string) bool {
 	for _, prefix := range []string{"contentcache.", "groupcache.", "sealcount.", "mnochange.", "freemedia.keys", "media-delete."} {
 		if strings.HasPrefix(name, prefix) {
 			return true
 		}
 	}
+	return isSignoutEstFile(name)
+}
+
+// isSessionSecret says a top-level name in the state tmpfs is one of a session's plaintext credential files
+// (NWP-20270108-19): .session (a profile name and passphrase, markSession), .sessionpin (the remembered PIN,
+// stashSessionPIN) and .sessionpin.tmp (the same PIN, left when the daemon died before that writer's rename). Whole
+// names only, never a prefix.
+func isSessionSecret(name string) bool {
+	switch name {
+	case ".session", ".sessionpin", ".sessionpin.tmp":
+		return true
+	}
 	return false
+}
+
+// sessionLiveOrParked says a session is live or cold-locked, by what the state tmpfs dest holds.
+func sessionLiveOrParked(dest string) (kept bool) {
+	if _, _, _, state := readRoamSessionState(dest); state != roamSessionAbsent {
+		kept = true // a damaged marker is still a session
+	}
+	if _, err := os.Lstat(filepath.Join(dest, ".coldlock")); !errors.Is(err, fs.ErrNotExist) {
+		kept = true // and so is a .coldlock this could not read
+	}
+	return kept
 }
 
 // reapSessionLists removes a departed session's plaintext file-name lists from the state tmpfs at the reap (h59 #11,
@@ -59,26 +83,39 @@ func isSessionCache(name string) bool {
 // The caches follow the same rule (h60 #7, h62 #7): a cache stays until the next reap with no other session, or
 // power-off.
 //
+// The credential files (isSessionSecret) go in the same pass (NWP-20270108-19; docs/product-decisions.md, 2026-11-24:
+// nothing is kept after a log-off). GET-SESSION-PIN answers .sessionpin with no live-session check, so without this a
+// departed session's PIN stays readable until the next sign-in or power-off. They have no owner record either, so they
+// follow the rule above: a session that stays keeps its PIN. A new session's PIN is never met without its marker: both
+// sign-ins write the marker before they stash a PIN, under the sessionMu this caller holds.
+//
+// ⚠ They need one guard more. handleLogout removes .roamsession first and saves in the background with sealInFlight
+// true, and a failed save puts the marker back (rearmRoamSession). A clean-up of ANOTHER user in that time sees no
+// marker and no .coldlock, so while sealInFlight is true the credential files stay; the lists and caches go as always.
+// A small gap stays: a failed sign-out clears sealInFlight just before it puts the marker back. A clean-up exactly there
+// costs the session its PIN, and its lock screen asks for the passphrase: no data is lost and nobody is locked out.
+//
 // A failed removal is counted, never named: an error from os holds the path. A later reap tries it again.
 func reapSessionLists(dest string) (removed int, kept bool) {
-	if _, _, _, state := readRoamSessionState(dest); state != roamSessionAbsent {
-		kept = true // a damaged marker is still a session
-	}
-	if _, err := os.Lstat(filepath.Join(dest, ".coldlock")); !errors.Is(err, fs.ErrNotExist) {
-		kept = true // and so is a .coldlock this could not read
-	}
-	if kept {
+	if sessionLiveOrParked(dest) {
 		fmt.Fprintln(os.Stderr, "[logind] reap: kept the session file lists and caches -- a session is live or parked (h59 #11, h60 #8)")
 		return 0, true
 	}
+	pendingReapMu.Lock()
+	saveRunning := sealInFlight
+	pendingReapMu.Unlock()
 	failed, caches, cfailed := 0, 0, 0
+	secrets, sfailed, secretsKept := 0, 0, false
 	entries, err := os.ReadDir(dest)
 	if err != nil {
 		failed++
 	}
 	for _, e := range entries {
 		count, lost := &removed, &failed
-		if !isSessionFileList(e.Name()) {
+		secret := isSessionSecret(e.Name())
+		if secret {
+			count, lost = &secrets, &sfailed
+		} else if !isSessionFileList(e.Name()) {
 			if !isSessionCache(e.Name()) {
 				continue
 			}
@@ -93,6 +130,10 @@ func reapSessionLists(dest string) (removed int, kept bool) {
 			continue
 		}
 		if !fi.Mode().IsRegular() {
+			continue
+		}
+		if secret && saveRunning {
+			secretsKept = true
 			continue
 		}
 		if err := os.Remove(p); err != nil && !errors.Is(err, fs.ErrNotExist) {
@@ -118,6 +159,14 @@ func reapSessionLists(dest string) (removed int, kept bool) {
 		fmt.Fprintf(os.Stderr, "[logind] reap: removed %d session cache file(s) from the state tmpfs, %d failed (h60 #8)\n", caches, cfailed)
 	} else {
 		fmt.Fprintf(os.Stderr, "[logind] reap: removed %d session cache file(s) from the state tmpfs (h60 #8)\n", caches)
+	}
+	if secretsKept {
+		fmt.Fprintln(os.Stderr, "[logind] reap: kept the session credential files -- a sign-out's save is running (NWP-20270108-19)")
+	}
+	if sfailed > 0 {
+		fmt.Fprintf(os.Stderr, "[logind] reap: removed %d session credential file(s) from the state tmpfs, %d failed (NWP-20270108-19)\n", secrets, sfailed)
+	} else if secrets > 0 {
+		fmt.Fprintf(os.Stderr, "[logind] reap: removed %d session credential file(s) from the state tmpfs (NWP-20270108-19)\n", secrets)
 	}
 	return removed, false
 }

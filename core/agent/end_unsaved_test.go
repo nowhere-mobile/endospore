@@ -29,8 +29,10 @@ func TestRefusalReasonFinal_EachGuardIsClassed(t *testing.T) {
 		"shrink": true, "no-receipt": true, "stale-base": true, "blind": true, "deleted": true,
 		"apps-vanished": true,
 		"locks-changed": true, "locks-changed-key": true, "unlock-lost": true, "unlock-lost-key": true,
+		"restored-list-gone": true,
 		// a retry can clear it, or this build cannot say
-		"stale": false, "fence": false, "unreadable-head": false, "unknown": false, "": false, "something-new": false,
+		"stale": false, "fence": false, "unreadable-head": false, "user-gone": false, "unknown": false, "": false, "something-new": false,
+		"aftergate-no-carry": false,
 	} {
 		if got := refusalReasonFinal(reason); got != final {
 			t.Errorf("refusalReasonFinal(%q) = %v, want %v", reason, got, final)
@@ -200,22 +202,28 @@ func TestPushGuard_EveryRefusalInPushProfileNamesAReason(t *testing.T) {
 		}
 		if !refusalReasonFinal(why) && why != "unreadable-head" && why != "aftergate-no-carry" && why != "mounts-unread" &&
 			why != "unfetched-unknown" && why != "unfetched-dropped" && why != "deferred-missing" && why != "deferred-unchecked" &&
-			why != "converge-carry" && why != "converge-head-moved" {
+			why != "converge-carry" && why != "converge-head-moved" && why != "user-gone" {
 			t.Errorf("reason %q is classed RETRY by accident -- classify it in refusalReasonFinal", why)
 		}
 		found[why]++
 	}
 	want := map[string]int{"deleted": 1, "unreadable-head": 1, "blind": 1, "stale-base": 2, "no-receipt": 2, "shrink": 2, "apps-vanished": 1,
 		"mounts-unread": 1, "locks-changed": 1, "locks-changed-key": 1, "unlock-lost": 1, "unlock-lost-key": 1,
-		"unfetched-unknown": 1, "unfetched-dropped": 2, "aftergate-no-carry": 1,
+		"unfetched-unknown": 1, "unfetched-dropped": 2,
+		// NWP-20270107-23: one site sets "restored-list-gone" (FINAL), then "aftergate-no-carry" (RETRY) unless the store
+		// answered that the list is gone; the scan credits the nearer line.
+		"aftergate-no-carry": 1,
 		// h51 #2 (NWP-20261207-02): one site sets "deferred-missing", then "deferred-unchecked" when nothing was missing;
 		// the scan credits the nearer line. Both are RETRY: the restore page re-run fills the gap.
 		"deferred-unchecked": 1,
 		// NWP-20261209-03 (converge.go, NOWHERE_CONVERGE=1 only): a skipped unit not carried, and a head that moved after
-		// the round's verdicts. Both are RETRY: the next round takes its verdicts against the current head.
-		"converge-carry": 1, "converge-head-moved": 1}
-	if refusals != 22 {
-		t.Errorf("pushProfile has %d refusal sites, want 22 -- a new guard needs a reason and a class", refusals)
+		// the round's verdicts. Both are RETRY: the next round takes its verdicts against the current head. The second also
+		// when the session's list of the apps that are behind did not read, or could not be written (NWP-20261224-56).
+		"converge-carry": 1, "converge-head-moved": 2,
+		// NWP-20270107-29: the user's folders or file key went away under the walk. RETRY: the next save reads anew.
+		"user-gone": 1}
+	if refusals != 24 {
+		t.Errorf("pushProfile has %d refusal sites, want 24 -- a new guard needs a reason and a class", refusals)
 	}
 	for k, n := range want {
 		if found[k] != n {
@@ -301,10 +309,6 @@ type euFixture struct {
 // euDrop is one endUnsavedWalletDrop call: its arguments, with the se as hex, and the reap queue as the call saw it.
 type euDrop struct{ dest, name, pass, gen, uid, se, sw, rp string }
 
-// euDropGrace bounds how long euSetup's cleanup waits for a drop goroutine a committed test left behind, so the
-// goroutine reads the seam before the cleanup puts the real one back.
-const euDropGrace = 500 * time.Millisecond
-
 const euUID = "10"
 
 // euSetup is a live roamed session "alice" on user 10, asked about by its own chooser, with every global the
@@ -316,6 +320,7 @@ func euSetup(t *testing.T) *euFixture { return euSetupAs(t, t.TempDir(), "alice"
 // walletFailSetup's store.
 func euSetupAs(t *testing.T, dest, name, pass string) *euFixture {
 	t.Helper()
+	tr := sharedGoSafeTracker(t) // counts the end-unsaved-wallet job from the goSafe call on; the cleanup below joins it
 	f := &euFixture{t: t, dest: dest, name: name, pass: pass, sweepReply: "OK", dropDone: make(chan struct{})}
 	t.Setenv("NOWHERE_STATE", f.dest)
 	if err := markRoamSession(f.dest, f.name, f.pass, euUID, ""); err != nil {
@@ -365,15 +370,9 @@ func euSetupAs(t *testing.T, dest, name, pass string) *euFixture {
 	restartUnsavedReboot = func(uid string) { f.rebootMu.Lock(); f.reboots = append(f.reboots, uid); f.rebootMu.Unlock() }
 	endUnsavedSlotWait = 200 * time.Millisecond
 	t.Cleanup(func() {
-		pendingReapMu.Lock()
-		committed := pendingReapUID == euUID
-		pendingReapMu.Unlock()
-		if committed { // a drop goroutine may still be starting: let it read the seam before it is put back
-			select {
-			case <-f.dropDone:
-			case <-time.After(euDropGrace):
-			}
-		}
+		// The wallet job of a committed test reads the drop seam and then says on stderr that the session's keys are gone.
+		// Join it before the seam is put back and before the next test swaps os.Stderr (NWP-20261224-66).
+		joinEndUnsavedWallet(t, tr)
 		endUnsavedWalletDrop = oldDrop
 		sessionPeerUID, endUnsavedWallet, endUnsavedSlotWait = oldPeer, oldWallet, oldWait
 		endUnsavedSweep, endUnsavedFallback, logoffProfileDeleted = oldSweep, oldFallback, oldDel
@@ -397,6 +396,17 @@ func euSetupAs(t *testing.T, dest, name, pass string) *euFixture {
 		t.Fatal(err)
 	}
 	return f
+}
+
+// joinEndUnsavedWallet returns once no end-unsaved-wallet job is live, or fails after rearmHang.
+func joinEndUnsavedWallet(t *testing.T, tr *goSafeTracker) {
+	t.Helper()
+	for deadline := time.Now().Add(rearmHang); tr.count("end-unsaved-wallet") > 0; time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Errorf("an end-unsaved-wallet job is still running after %s", rearmHang)
+			return
+		}
+	}
 }
 
 // refuse records a refused sign-out for the live session the way handleLogout does: the seal process stashes

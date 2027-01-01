@@ -28,7 +28,7 @@ methods="noticeTag noticeRow rowQuery rowState noticeAction noticeActions mmsKey
   sweepDelay nextIdleResweeps resweepDelay roamedSmsComponents substituteAppName
   isPackageName parseSmsRecord recordUnknown markerText parseMarker smsSignInPlan smsCaptureValue takeOverFromStandIn roleHeldBy smsRoleStep
   standInState repairStillValid materialiseTarget retryRefusedTarget takeoverStep gateHandOff senderTitle lookUpSender
-  duplicateNoticeClass"
+  duplicateNoticeClass sessionReceiversOff"
 consts="ROW_BLIND ROW_GONE NOTICE_CLEAR NOTICE_POLL NOTICE_KEEP GONE_GRACE_MS SMS_REPAIR_DELAY_MS GATE_HANDOFF_SETTLE_MS BUGLE"
 D=$(mktemp -d)
 trap 'rm -rf "$D"' EXIT

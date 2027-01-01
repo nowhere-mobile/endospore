@@ -22,6 +22,9 @@
 # pure insertion drops all its context and "applies" to any file by line number, so before each dry-run the hunk's
 # innermost leading context line (the last unchanged line before its first added line) must be present in the
 # target as a whole line: a renamed or moved anchor is drift, exit 2, not a hunk placed by line number.
+# NWP-20261224-34: that holds for EVERY @@ of a hunk, not only the first. GrapheneOS 2026121600 dropped the line the
+# onPause half stood behind, --fuzz=3 put the unregister call outside the method, and the tree did not compile. It now
+# follows super.onPause(), and the verify asks that it is inside onPause().
 # The dry-run and the apply use the same flags. Executed in CI over synthetic trees by
 # editions/endospore/build/test-ring-patch-guard.sh.
 # Usage: launcher3-media-progress-ring.sh <graphene-tree-root>
@@ -49,13 +52,16 @@ if [ -n "$HAVE" ]; then
   exit 3
 fi
 run_hunk() { "$1" | patch -p0 --forward --fuzz="$2" ${3:+"$3"}; } # <hunk fn> <fuzz> [--dry-run]
-anchor() { # <file> <hunk fn>: the hunk's innermost leading context line must be a whole line of <file>
-  local line
-  line=$("$2" | awk '/^\+\+\+ /{next} /^ /{c=substr($0,2); next} /^\+/{print c; exit}')
-  [ -n "$line" ] && grep -Fx -- "$line" "$1" >/dev/null || {
-    echo "launcher3-media-progress-ring: $1 lost the context line its hunk anchors on (upstream drift?) -- nothing written" >&2
-    exit 2
-  }
+anchor() { # <file> <hunk fn>: every @@'s innermost non-blank leading context line must be a whole line of <file>
+  local line lines
+  lines=$("$2" | awk '/^(---|\+\+\+) /{next} /^@@/{c=""; done=0; next} /^ *[^ +]/&&!/^[+-]/{if(!done)c=substr($0,2); next} /^\+/{if(!done){print c; done=1}}')
+  [ -n "$lines" ] || { echo "launcher3-media-progress-ring: $1 has no hunk to anchor -- nothing written" >&2; exit 2; }
+  while IFS= read -r line; do
+    [ -n "$line" ] && grep -Fx -- "$line" "$1" >/dev/null || {
+      echo "launcher3-media-progress-ring: $1 lost the context line its hunk anchors on (upstream drift?) -- nothing written" >&2
+      exit 2
+    }
+  done <<<"$lines"
 }
 dryrun() { # <file> <hunk fn> <fuzz>
   local out
@@ -172,12 +178,11 @@ cat <<'PATCH_LAUNCHER'
 +
      @Override
      protected void onPause() {
-@@ -1128,4 +1166,5 @@
-         mAppWidgetHolder.setActivityResumed(false);
+@@ -1122,3 +1159,4 @@
+         super.onPause();
 +        try { unregisterReceiver(mMediaProgressReceiver); } catch (Throwable ignore) {} // #129
-     }
-
-     /**
+         mLauncherUiState.setIsResumedActivity(false);
+         mDragController.cancelDrag();
 PATCH_LAUNCHER
 }
 hunk_dsbtv() {
@@ -206,5 +211,6 @@ run_hunk hunk_dsbtv 3
 grep -q drawMediaRingIfNecessary BubbleTextView.java \
   && grep -q drawMediaRingIfNecessary views/DoubleShadowBubbleTextView.java \
   && grep -q 'app.nowhere.MEDIA_PROGRESS' Launcher.java \
+  && awk '/^    protected void onPause\(\) \{/{i=1} i&&/unregisterReceiver\(mMediaProgressReceiver\)/{f=1} /^    }/{i=0} END{exit !f}' Launcher.java \
   && echo "launcher3-media-progress-ring: applied + verified" \
   || { echo "launcher3-media-progress-ring: VERIFY FAILED" >&2; exit 1; }

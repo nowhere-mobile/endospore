@@ -72,6 +72,10 @@ package main
 // Kept records still leave .scopedrop after the attempt (scopeDropDone): those chunks fall to the lease schedule.
 // ~~RESIDUAL: a phone keeps only the head its OWN live session restored, so another handset's #media release can still
 // free it (no phone learns another's sessions).~~ *(superseded by NWP-20261223-08, below)*
+// Since NWP-20270107-20 the sign-in keeps that head's sealed list in RAM (roster_copy.go), and the carry and the lander
+// can read it when the store has lost it. This release does not read the copy: it must know which blobs the STORE
+// still has, so a restored head another handset's release freed stays unreadable here, and this phone's #media
+// releases free nothing for the rest of the session. That costs storage only.
 //
 // THE HEADS OTHER LIVE SESSIONS RESTORED (NWP-20261223-08, media_live.go). A session that sees another handset
 // publishing (the head its seal read is not its restore receipt's) lists the head it restored in the #media manifest
@@ -919,22 +923,36 @@ func scopeDropDone(cachePath string, scopes []*scopeDropSet) {
 // read from bareHead (the bare head pushProfile's tombstone guard read), against the bare head's record. A
 // scope-record release bumps only the bare generation, so without this another handset's scope seal could publish a
 // head naming a chunk this phone released. A failed read drops the cache, the safe direction.
+//
+// NWP-20270108-03: the bare vault is opened and verified before its number is used (relGenOf). One that does not
+// verify drops the cache and records NOTHING, so the next save under a good head still differs and drops it too.
+// Cost: this save holds only the scope's own key. deriveKey(bare name, pass) is memoised by the bare reference
+// pushProfile derived, so a profile with a pass slot pays no Argon2 pass; a TIED profile pays one extra kekSE pass
+// (Argon2id, 64 MiB, time 1) for each scope save that reaches this check. The key is not kept anywhere.
 func relGenAtBareShapedScope(base, profile, pass, bareHead string) {
 	i := strings.IndexByte(profile, '#')
 	if i <= 0 {
 		return
 	}
 	cache, lp := blobCachePath(), logProfile(profile)
+	unread := func() {
+		blobCacheDrop(cache)
+		fmt.Printf("push: profile %s: the bare release generation could not be read -- the chunk cache is dropped for this seal\n", lp)
+	}
 	defer func() {
 		if r := recover(); r != nil { // the panic value is dropped: it can name a blob
-			blobCacheDrop(cache)
-			fmt.Printf("push: profile %s: the bare release generation could not be read -- the chunk cache is dropped for this seal\n", lp)
+			unread()
 		}
 	}()
 	var gen uint64 // an absent or legacy bare head is generation 0
 	if bareHead != "" {
 		if bv, isV := parseVault(headBlobGet(base, bareHead)); isV {
-			gen = bv.ReleaseGen
+			dk := openVaultDK(bv, profile[:i], pass)
+			var ok bool
+			if gen, ok = relGenOf(bv, dk); !ok {
+				unread()
+				return
+			}
 		}
 	}
 	if distrustBlobCacheIfReleased(cache, relGenHeadKey(base, profile[:i], pass), gen) {

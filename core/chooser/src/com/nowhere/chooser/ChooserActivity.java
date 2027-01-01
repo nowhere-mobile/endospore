@@ -1476,6 +1476,7 @@ public class ChooserActivity extends Activity {
         scheduleGateAlarmFromDaemon(getApplicationContext()); // #151: ring a logged-off session's next alarm at the gate
         refreshCreditLostNotice(); // NWP-20261013-20: a session that just ended may have lost the credit it claimed
         refreshBuildWarningNotice(); // NWP-20261120-03: a signed warning may name this build (Q098)
+        refreshRestartNotice(); // NWP-20270108-20: Android may have restarted by itself and ended a session
         refreshNoticeBanner(); // task_eefa24b6: a telephony notice may have arrived while we were away -> show the banner
         // DIA-20260706: a fresh login gate (incl. the one shown after a logoff) opens keyboard-free -- clear the
         // "user is typing" flag so the nudge below doesn't raise the IME until the user taps a field. Resume/
@@ -1665,6 +1666,7 @@ public class ChooserActivity extends Activity {
                         // NWP-20261120-03: ask for the build warning on every wake too, for the same reason.
                         if (sLiveGate == ChooserActivity.this) refreshBuildWarningNotice();
                         if (sLiveGate == ChooserActivity.this) nudgeGateKeyboard();
+                        if (sLiveGate == ChooserActivity.this) refreshRestartNotice();
                         return;
                     }
                     // NWP-20261117-09: a screen-off clears the sign-in fields (docs/product-decisions.md 2026-10-29).
@@ -5455,6 +5457,7 @@ public class ChooserActivity extends Activity {
                     dpm.setEndUserSessionMessage(dpmAdmin, "Signing off…");
                 } catch (Throwable t) { android.util.Log.w("NowhereChooser", "resume welcome msg", t); }
                 if (fuid > 0) { // ResumeReply.of gives SWITCH only for uid > 0
+                    sCreatedThisBoot.add(fuid); // NWP-20270107-26: FIRST, before anything clears sResumeBusy (resumeHolds)
                     sessionLive = true; // a session is live again -> the reap watcher polls fast for the next logoff
                     // #130 (DIA-20260709): drop the kiosk BEFORE switching (mirror the login path at ~L2176).
                     // Switching while the gate's Lock Task is still active makes LockTaskController re-apply its
@@ -5800,7 +5803,8 @@ public class ChooserActivity extends Activity {
 
     /** NWP-20261216-05: the device side of SweepKickCheck for kickAutoMaterialise -- elapsedRealtime, the two
      *  lock-free daemon reads (2 s each), the target user check, and the re-kick, which re-sends the SAME start
-     *  intent (EXTRA_SWEEP and EXTRA_WAKE) to the same user. */
+     *  intent (EXTRA_SWEEP and EXTRA_WAKE) to the same user. NWP-20270107-13: before it, free() stops a sweep service
+     *  the system holds restarting with no process, where that start would only wait (SweepSvc). */
     private static final class SweepKickIo implements SweepKickCheck.Io {
         private final android.content.Context appCtx;
         private final int uid;
@@ -5820,6 +5824,7 @@ public class ChooserActivity extends Activity {
         }
         @Override public String passReply() { return DaemonSocket.roundTrip("GET-SWEEP-PASS\n", 2000); }
         @Override public String sweepReply() { return DaemonSocket.roundTrip("GET-SWEEP\n", 2000); }
+        @Override public void free() { SweepSvc.freeIfParked(appCtx, uid); }
         @Override public void rekick() {
             try { appCtx.startServiceAsUser(sw, android.os.UserHandle.of(uid)); }
             catch (Throwable t) { android.util.Log.w("NowhereChooser", "#130 sweep re-kick", t); }
@@ -5870,7 +5875,9 @@ public class ChooserActivity extends Activity {
      *  rejects it ("U=<uid>: not found"), leaving the row the agent staged in stageTelInbox undelivered. Runs
      *  on the persistent user-0 gate (appCtx = application context), so retries survive the gate finishing.
      *  startServiceAsUser returns null when the service can't be resolved (user not up) -> retry; non-null =
-     *  scheduled (TelIngest then claims GET-TELINGEST + delivers). 2s x up to 8 = ~16s, well past switch-in. */
+     *  scheduled (TelIngest then claims GET-TELINGEST + delivers). 2s x up to 8 = ~16s, well past switch-in.
+     *  NWP-20270107-11: the accepted start also re-runs the owner verdict of the session (reapplyLiveTelVerdict),
+     *  because a bind or unbind made while it was cold-locked found no live session and changed nothing. */
     private void kickResumeTelingest(final android.content.Context appCtx, final int uid, final int tries) {
         boolean started = false;
         try {
@@ -5886,6 +5893,11 @@ public class ChooserActivity extends Activity {
                 appCtx.startServiceAsUser(new android.content.Intent(appCtx, CredentialService.class)
                         .putExtra("ingest", true), android.os.UserHandle.of(uid));
             } catch (Throwable t) { android.util.Log.w("NowhereChooser", "resume ingest kick", t); }
+            // NWP-20270107-11: here because this branch is reached once per resume and the user is up, which the SIM
+            // case's broadcast and the SMS repair need. On a thread: this retry runs on the main looper and the read may
+            // wait 90 s. Not shouldBlockOutbound: a resume may be typed with the PIN, for which TEL-OWNER answers NO to
+            // the owner too. true = no live kick: the settled run started above claims the staged mail.
+            new Thread(() -> reapplyLiveTelVerdict(true), "nowhere-resume-verdict").start();
             return;
         }
         if (tries < 8) {
@@ -9548,6 +9560,40 @@ public class ChooserActivity extends Activity {
         }, "nowhere-build-warning").start();
     }
 
+    // ===== NWP-20270108-20: the restart notice (decided 2026-12-25, "six choices for two phones ...", 6) =====
+    // Android restarted by itself during a session, and the gate removed the user it left: RestartNotice says so once
+    // per start count. In memory only, and nothing here or on the sheet says whose session it was.
+
+    private static volatile boolean sLeftoverRemoved = false; // a leftover user was removed; cleared by Got it
+    private static String sRestartShownFor = null; // UI thread only: the start count Got it was tapped for
+    private android.app.Dialog restartDialog;
+
+    /** A leftover user's removal was accepted (the parked sweep, the boot wipe); any thread. A user this process
+     *  created or resumed is a failed sign-in or a sign-out, not a session lost to a restart. */
+    static void noteLeftoverRemoved(int uid) {
+        if (sCreatedThisBoot.contains(uid)) return;
+        sLeftoverRemoved = true;
+        final ChooserActivity g = sGate;
+        if (g != null) g.runOnUiThread(g::refreshRestartNotice);
+    }
+
+    /** Shows the restart notice when it is due. UI thread; from onResume, on wake and from noteLeftoverRemoved. */
+    private void refreshRestartNotice() {
+        try {
+            if (!sLeftoverRemoved) return;
+            final String startCount = sysProp("sys.system_server.start_count", "");
+            boolean showing = restartDialog != null && restartDialog.isShowing();
+            boolean busy = sOwnerSession || switchingIn || loginInProgress || signingOut || resumeBusy
+                    || isFinishing() || isDestroyed();
+            if (!RestartNotice.due(true, startCount, sRestartShownFor, showing, busy)) return;
+            // Held: only Got it (slot 0) closes it. A gate recreated before that shows it again.
+            restartDialog = SheetDialog.confirmHeld(this, RestartNotice.sheet(), new Runnable[] { () -> {
+                sRestartShownFor = startCount;
+                sLeftoverRemoved = false;
+            } });
+        } catch (Throwable ignore) {}
+    }
+
     // ===== #151: gate alarms (a phone that can't wake you) =====
     // A roamed session's alarms stop firing once it's logged off / cold-locked (the user is stopped). At logoff
     // the session relays its next alarm TIME to the daemon (SET-GATE-ALARM); the gate reads it here and sets a
@@ -12548,8 +12594,9 @@ public class ChooserActivity extends Activity {
     /** #158: re-instate the AOSP secondary-user telephony block on a non-owner roamed user so it cannot send
      *  SMS or place calls on the owner's SIM. These are BASE restrictions -> set via UserManager in the roamed
      *  user's context (chooser holds MANAGE_USERS + INTERACT_ACROSS_USERS_FULL), same lever createRoamUser
-     *  uses to CLEAR them for an owner. SMS DISPLAY (our injected inbound) is unaffected -- a non-owner has no
-     *  sealed inbound anyway, and DISALLOW_SMS gates the radio send/receive, not the content-provider read. */
+     *  uses to CLEAR them for an owner. The two also refuse every READ of the texts (DISALLOW_SMS) and the call log
+     *  (DISALLOW_OUTGOING_CALLS) in that user, with an empty answer and no error, so a reader asks hasUserRestriction
+     *  first (NWP-20270107-22). */
     private void blockOutboundTelephony(int uid) {
         try {
             android.os.UserManager um = createContextAsUser(android.os.UserHandle.of(uid), 0)
@@ -12652,8 +12699,12 @@ public class ChooserActivity extends Activity {
      *  Same outcome as sign-in, from the daemon's TEL-LIVE-OWNED (the gate does not hold the session's
      *  credentials): owns something -> the block lifted (as createRoamUser lifts it) and #176's SIM lock applied;
      *  owns nothing -> #158's block. FAIL OPEN, like sign-in: no session, or any doubt about the reply, changes
-     *  nothing. Off the UI thread. */
-    private void reapplyLiveTelVerdict() {
+     *  nothing. Off the UI thread.
+     *  NWP-20270107-11: a resume asks again too (kickResumeTelingest, afterResume = true). A cold lock removes the
+     *  session's marker, so a bind or unbind at the gate meanwhile is answered NONE and changes nothing until then.
+     *  After a resume the lift sends no live kick: that kick claims the whole staged mailbox at once, with no settle,
+     *  and the resumed session's own settled run has just been started for the same mail and must be the one to claim it. */
+    private void reapplyLiveTelVerdict(boolean afterResume) {
         try {
             OwnedSims.Live v = OwnedSims.parseLive(DaemonSocket.roundTripLinesOrNull("TEL-LIVE-OWNED\n", 90000));
             if (v == null) {
@@ -12677,14 +12728,18 @@ public class ChooserActivity extends Activity {
                 repairSmsRoleLater(uid, "lift");
                 // NWP-20261005-15: a text that reached this session while it was still blocked could not be inserted
                 // and was re-staged; retry it now that it can land, rather than at the next arrival or resume. An
-                // empty mailbox makes this a no-op.
-                SmsDeliverReceiver.kickLiveTelingest(getApplicationContext(), uid);
+                // empty mailbox makes this a no-op. Not after a resume: see the method's comment (NWP-20270107-11).
+                if (!afterResume)
+                    SmsDeliverReceiver.kickLiveTelingest(getApplicationContext(), uid);
             }
             android.util.Log.i("NowhereChooser", "re-verdict user " + uid + ": " + (owned.isEmpty()
                     ? "owns no SIM -> outbound blocked" : "owns " + owned.size() + " SIM(s) -> unblocked, SIMs locked to them")
                     + " (NWP-20261005-12)");
         } catch (Throwable t) { android.util.Log.w("NowhereChooser", "re-verdict", t); }
     }
+
+    /** The re-verdict after this gate changed a binding: the bind, the unbind and the bindings repair. */
+    private void reapplyLiveTelVerdict() { reapplyLiveTelVerdict(false); }
 
     /** NWP-20261122-13 (h52 #3): send session uid its SIM case, for the foreign-SIM line on its Preferences
      *  (ForeignSimLine, SimCaseReceiver). notOwned -1 = the profile owns nothing, so count here: one walk of the active
@@ -12820,8 +12875,8 @@ public class ChooserActivity extends Activity {
      *  after (even after roam)"; this superseded the 2026-10-10 rule that every sign-in handed the role to Messaging).
      *  The gate cannot do it: it cannot read the roamed user's CE files. (3) A delayed REPAIR from here
      *  (repairSmsRoleLater) catches a sign-in apply that never ran; it never replaces an app that holds the role.
-     *  (The SIM stays on the GATE -- we never route SMS_DELIVER here; the gate intercepts and TelIngest injects, so the
-     *  SMS app's own native-receive path is never used.)
+     *  (The SIM stays on the GATE -- we never route SMS_DELIVER here; the gate intercepts and TelIngest injects. Android
+     *  still sends SMS_RECEIVED here; the gate switches Messaging's receiver of it off first, NWP-20270107-01.)
      *  #150 (2026-07-16): inbound MMS reception is fixed by the RECEIVE_WAP_PUSH PERMISSION (declared + device-owner
      *  self-granted in reassertGateWapPush), NOT by touching the SMS role -- so we KEEP the cede. (The brief "gate owns
      *  both / drop the cede" experiment was reverted: it was never needed for MMS, and it caused the "not the default
@@ -13041,9 +13096,24 @@ public class ChooserActivity extends Activity {
     private static volatile boolean sessionLive = false;         // a roamed session is logged in -> poll fast for a quick logoff (DIA-20260618-07)
     private static volatile boolean loginInProgress = false;     // a login is creating/roaming a user -> the gate orphan-sweep must not touch it (#73)
     // NWP-20261014-22: uids a sign-in created since this process started. BootReceiver's boot wipe skips them, so a
-    // sign-in that lands before the wipe lists users cannot lose its user (or its FBE trees) to it.
+    // sign-in that lands before the wipe lists users cannot lose its user (or its FBE trees) to it. NWP-20270107-26:
+    // and uids a resume opened since then (resume()): after an Android restart without a power-off the wipe can meet a
+    // cold-locked user the person has just resumed.
     static final java.util.Set<Integer> sCreatedThisBoot = java.util.concurrent.ConcurrentHashMap.newKeySet();
     static boolean isLoginInProgress() { return loginInProgress; }
+    // NWP-20270107-26: the boot wipe's questions. They stand here and not in BootReceiver because daemon_verbs_test.go
+    // (senderFiles) names this file as a sender of daemon verbs, and BootReceiver is none.
+    /** Asks the daemon whether this user may be removed; ColdWipeGate says what each reply means. "" = no answer. */
+    static String claimLeftover(int uid) { return DaemonSocket.roundTrip("CLAIM-LEFTOVER\n" + uid + "\n", 15000); }
+    /** Gives up this user's cold lock; "OK" when it was still parked. Waits for a RESUME that runs, 15 s at most. */
+    static String claimParkedForWipe(int uid) { return DaemonSocket.roundTrip("CLAIM-COLDLOCK\n" + uid + "\n", 15000); }
+    /** True while a RESUME of any gate instance runs. */
+    static boolean isResumeInProgress() { return sResumeBusy; }
+    /** True when a resume runs, or this user was resumed (or created) since the process started. The flag is read
+     *  FIRST: resume() records the uid before it clears the flag, so a resume that lands between the two reads is seen. */
+    static boolean resumeHolds(int uid) { return sResumeBusy || sCreatedThisBoot.contains(uid); }
+    /** NWP-20270107-26: the newest parked sweep. An older one that waits for an answer ends when this moves on. */
+    private static final java.util.concurrent.atomic.AtomicInteger sSweepRun = new java.util.concurrent.atomic.AtomicInteger();
     private static volatile ChooserActivity sLiveGate = null;     // the foreground gate, for the reap watcher to update
     private static volatile ChooserActivity sGate = null;         // the gate instance, resumed or not (NWP-20261123-20)
 
@@ -14003,13 +14073,13 @@ public class ChooserActivity extends Activity {
                 // NWP-20261118-08 (#53, h48 #8): the plan-expiry notice -- 30 and 7 days before the end, on the end
                 // date, and through grace with the ledger's deletion date. PlanExpiry decides the stage from the two
                 // reads Profile › Storage makes. The first check waits PLAN_FIRST_DELAY_MS after a sign-in, never at the
-                // switch: GET-ENTITLEMENT is serialized in the daemon (not in concurrentSafeCmd) and holds the session
-                // lock for a gateway round trip plus a footprint walk, and the minutes after a switch are when the
-                // serialized post-switch ops (restores, the Auto sweep's MATERIALIZE-APP) run. Then 24 h after a check
-                // whose entitlement answered, 1 h after one that did not (it can still queue past its 60 s: unanswered,
-                // by design). startPlanCheck runs it on its own thread, so a 60 s read never stalls this watcher and this
-                // method sends no serialized verb; one check in flight; it posts only into the same live uid, once per
-                // stage change, and cancels when the stage drops to NONE.
+                // switch: GET-ENTITLEMENT runs outside the daemon's session lock (concurrentSafeCmd names it,
+                // NWP-20270107-37), but it is still a gateway round trip plus a walk of the profile's stored parts, and
+                // it must not compete with the work right after a switch (restores, the Auto sweep's MATERIALIZE-APP).
+                // Then 24 h after a check whose entitlement answered, 1 h after one that did not (the read can miss its
+                // 60 s bound: unanswered, by design). startPlanCheck runs it on its own thread, so a 60 s read never
+                // stalls this watcher; one check in flight; it posts only into the same live uid, once per stage
+                // change, and cancels when the stage drops to NONE.
                 if (uid != planSchedUid.get()) {
                     planSchedUid.set(uid);
                     planDueMs.set(android.os.SystemClock.elapsedRealtime() + PlanExpiry.PLAN_FIRST_DELAY_MS);
@@ -14215,9 +14285,9 @@ public class ChooserActivity extends Activity {
     }
 
     /** NWP-20261118-08: one plan check for live uid <pu>, on its own "nowhere-plan-check" thread. It is a method of
-     *  its own, not a block in startSyncStatusWatcher: GET-ENTITLEMENT is serialized in the daemon (not in
-     *  concurrentSafeCmd), and the gate's pollers may send only lock-free verbs (TestGatePollersNeverWaitOnTheSession).
-     *  The caller holds planBusy; the finally releases it and sets the next check's due time. */
+     *  its own, not a block in startSyncStatusWatcher: GET-ENTITLEMENT runs outside the daemon's session lock
+     *  (concurrentSafeCmd names it, NWP-20270107-37), but it is a gateway round trip plus a walk of the profile's stored
+     *  parts, and a read of up to 60 s must not stall the watcher. The caller holds planBusy; the finally releases it and sets the next check's due time. */
     private static void startPlanCheck(final Context app, final int pu) {
         new Thread(() -> {
             boolean answered = false;
@@ -14904,7 +14974,8 @@ public class ChooserActivity extends Activity {
      *  MediaStatus.WAITING_BODY in place of the byte count; the title and the bar stay. NWP-20261218-03: with heldApps
      *  above 0 and not waiting, only parked apps' held files are left, so the RESTORING form takes its finished form
      *  (MediaStatus.restoreFinished): MediaStatus.RESTORED_TITLE, MediaStatus.heldBody, no bar, not ongoing, posted
-     *  once per count so a dismissal holds. */
+     *  once per count so a dismissal holds. NWP-20270108-24: the finished form names the first held app that has a
+     *  label. It runs on the watcher's background thread, where the socket read and the label lookups may block. */
     private static void postMediaNotice(Context app, int uid, String status, boolean waiting, int heldApps) {
         try {
             long[] rest = null;
@@ -14938,10 +15009,25 @@ public class ChooserActivity extends Activity {
                 done = rest[0];
                 total = rest[1];
             }
+            String heldName = null; // the label the finished body names; null: the body is the count
+            String heldPkg = null;  // the package the tap carries; null: no names came
+            if (finished) {
+                // NWP-20270108-24: asked only here, when the finished form is due and not posted yet. The dedupe key
+                // stays uid:heldApps, so a held set that changes while its size stays the same keeps the old name until
+                // the next post. A failed read, IDLE or a throwing lookup still posts the notice, with the count. No
+                // log line takes a package or a label from here.
+                try {
+                    for (String p : MediaStatus.heldPkgs(DaemonSocket.roundTripLines("GET-MEDIA-HELD-APPS\n", 5000), heldApps)) {
+                        if (heldPkg == null) heldPkg = p;
+                        heldName = heldLabel(uc, p);
+                        if (heldName != null) { heldPkg = p; break; }
+                    }
+                } catch (Throwable ignore) { /* the count */ }
+            }
             String title = rest != null ? MediaStatus.restoreTitle(waiting, heldApps)
                     : prefetch ? "Downloading offline media"
                     : (fname.isEmpty() ? "Loading your media" : "Loading " + prettyMediaName(fname));
-            String body = rest != null ? MediaStatus.restoreBody(waiting, heldApps, humanBytes(done) + " / " + humanBytes(total))
+            String body = rest != null ? MediaStatus.restoreBody(waiting, heldApps, humanBytes(done) + " / " + humanBytes(total), heldName)
                     : prefetch ? "Getting your maps & files ready to use offline"
                     : ((total > 0 ? humanBytes(done) + " / " + humanBytes(total) : humanBytes(done))
                        + (nfiles > 1 ? "  (+" + (nfiles - 1) + " more)" : ""));
@@ -14975,19 +15061,44 @@ public class ChooserActivity extends Activity {
                 // PendingIntent is made on uc, the session user's context, as UpdateNoticeTap does: made on user 0's
                 // context, the tap would open Profile in the gate's user. The LOADING, PREFETCH and restoring forms get
                 // no content intent. The dedupe above (uid:heldApps) keeps a tapped notice from coming back for the
-                // same count.
+                // same count. NWP-20270108-24: EXTRA_APP carries the named app, or the first held one with no label, or
+                // null with no names.
                 b.setContentIntent(android.app.PendingIntent.getActivity(uc, MediaStatus.HELD_TAP_REQUEST,
                         new Intent().setClassName(uc, "com.nowhere.chooser.ProfileActivity")
+                                .putExtra(LandingLine.EXTRA_APP, heldPkg)
                                 .putExtra(LandingLine.EXTRA_OPEN, LandingLine.OPEN_YOUR_APPS)
                                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP),
                         android.app.PendingIntent.FLAG_UPDATE_CURRENT | android.app.PendingIntent.FLAG_IMMUTABLE));
                 b.setAutoCancel(true);
+                // NWP-20270108-24: with a name the sentence is longer than one collapsed line.
+                b.setStyle(new android.app.Notification.BigTextStyle().bigText(body));
             }
             nm.notify(NOTIF_MEDIA_ID, b.build());
             mediaFinishedPosted = finished ? uid + ":" + heldApps : null;
         } catch (Throwable t) {
             android.util.Log.w("NowhereChooser", "postMediaNotice", t);
         }
+    }
+
+    /** NWP-20270108-24: the label of a held app for the finished media notice, cleaned, or null when nothing names it --
+     *  never the bare package name. uc is the session user's context: a held app is an archived placeholder in that
+     *  user and does not exist in user 0. The order is ProfileActivity.keptLabel's: installed, archived, the known
+     *  dependencies. Each lookup fails on its own, and none is logged. */
+    private static String heldLabel(Context uc, String pkg) {
+        try { // installed since mediad wrote the list
+            android.content.pm.PackageManager pm = uc.getPackageManager();
+            CharSequence l = pm.getApplicationLabel(pm.getApplicationInfo(pkg, 0));
+            String c = MediaStatus.cleanLabel(l, pkg);
+            if (c != null) return c;
+        } catch (Throwable ignore) {}
+        try { // the archived placeholder
+            CharSequence l = uc.getPackageManager().getArchivedPackage(pkg).getLauncherActivities().get(0).getLabel();
+            String c = MediaStatus.cleanLabel(l, pkg);
+            if (c != null) return c;
+        } catch (Throwable ignore) {} // no placeholder or no launcher activity lands here too
+        try { // the known dependencies; null for any other package
+            return MediaStatus.cleanLabel(LandingLine.depLabel(pkg), pkg);
+        } catch (Throwable ignore) { return null; } // the caller goes on to the next held app
     }
 
     /** Clear the "Loading your media" notification from roamed user <uid>'s shade. (#90) */
@@ -15742,6 +15853,21 @@ public class ChooserActivity extends Activity {
         }
     }
 
+    /** NWP-20270107-26: the boot wipe removed this user: withdraw the gate's offer to resume it, as consumeNoneRemoval
+     *  does for its own removal. With no gate instance, sGoneOfferUid alone keeps a later resume() from the daemon. */
+    static void withdrawResumeOffer(final int uid) {
+        sGoneOfferUid = uid;
+        final ChooserActivity g = sGate;
+        if (g == null) return;
+        g.runOnUiThread(() -> {
+            if (ResumeOfferGone.exits(g.resumeMode, g.resumeUid, uid)) {
+                android.util.Log.i("NowhereChooser", "resume offer for user " + uid
+                        + " withdrawn: the boot wipe removed the session (NWP-20270107-26)");
+                g.hideRestore(); g.exitResumeMode();
+            }
+        });
+    }
+
     /** After a roamed user is removed, its per-user CE *system* storage (/data/system_ce/<uid>, misc_ce, …) is
      *  LEFT BEHIND -- removeUser doesn't destroy it on this FBE build -- so a REUSED user-id inherits the stale,
      *  key-mismatched dir and crashes system_server on unlock (AccountManager can't open accounts_ce.db, code 14
@@ -15794,21 +15920,51 @@ public class ChooserActivity extends Activity {
      * nothing to keep) — a failed query skips the sweep entirely, so we never reap a cold-lock we failed to
      * learn about. Runs only while truly parked (no live session / login / reap / resume in flight) and
      * re-checks those flags before each removeUser, so a login that starts mid-sweep can never lose its user.
+     *
+     * NWP-20270107-26: after an Android restart without a power-off the login daemon runs on and may still save or sign
+     * out a user listed here, so the sweep asks CLAIM-LEFTOVER before each removal (ColdWipeGate has the replies). A
+     * user whose answer is "not yet" goes to the END of the queue: signingOut goes up at the moment a running sign-out
+     * lands and ends this sweep, so a user that waits for its own sign-out must not hold up another leftover behind it.
+     * Every onResume starts a sweep and only the newest one waits on (sSweepRun): threads do not pile up, and a gate
+     * instance that is gone is let go. resumeBusy is among the flags because a resume can begin during a pause.
+     * Runs on onResume's background thread; it sleeps.
      */
     private void reapOrphanSecondaryUsers(int keepUid) {
         if (sessionLive || signingOut || resumeBusy || loginInProgress) return; // only when truly parked at the gate
+        final int run = sSweepRun.incrementAndGet();
         try {
             android.app.admin.DevicePolicyManager dpm =
                     (android.app.admin.DevicePolicyManager) getSystemService(DEVICE_POLICY_SERVICE);
             android.content.ComponentName admin = new android.content.ComponentName(this, AdminReceiver.class);
-            for (android.os.UserHandle uh : dpm.getSecondaryUsers(admin)) {
-                int uid = uh.getIdentifier();
+            // {the user, its questions in a row without an answer}
+            final java.util.ArrayDeque<int[]> queue = new java.util.ArrayDeque<>();
+            for (android.os.UserHandle u : dpm.getSecondaryUsers(admin)) queue.add(new int[] {u.getIdentifier(), 0});
+            while (!queue.isEmpty()) {
+                final int[] head = queue.remove();
+                final int uid = head[0];
                 if (uid == keepUid) continue; // the one resumable cold-locked session -> keep
-                if (loginInProgress || sessionLive || signingOut) return; // a login/reap started mid-sweep -> stop at once
+                if (!userPresent(dpm, admin, uid)) continue; // gone meanwhile: its sign-out landed
+                if (loginInProgress || sessionLive || signingOut || resumeBusy) return; // a login/reap/resume started mid-sweep -> stop at once
+                final String reply = claimLeftover(uid);
+                head[1] = ColdWipeGate.unanswered(reply) ? head[1] + 1 : 0;
+                if (ColdWipeGate.sweepAsksAgain(reply, head[1])) {
+                    queue.add(head); // behind the others
+                    Thread.sleep(ColdWipeGate.SWEEP_ASK_PAUSE_MS);
+                    if (loginInProgress || sessionLive || signingOut || resumeBusy) return; // one started during the pause
+                    if (run != sSweepRun.get()) return; // a newer sweep asks on
+                    continue;
+                }
+                if (!ColdWipeGate.sweepMayRemove(reply)) {
+                    android.util.Log.i("NowhereChooser", "#73 orphan sweep: user " + uid + " stays, the daemon answered " + reply + " (NWP-20270107-26)");
+                    continue;
+                }
+                if (loginInProgress || sessionLive || signingOut || resumeBusy) return; // one started while the daemon answered
+                final android.os.UserHandle uh = android.os.UserHandle.of(uid);
                 android.util.Log.i("NowhereChooser", "#73 reap orphan roam user " + uid + " (keep=" + keepUid + ")");
                 boolean removed = false;
                 try { removed = dpm.removeUser(admin, uh); }
                 catch (Throwable t) { android.util.Log.w("NowhereChooser", "reap removeUser " + uid, t); }
+                if (removed && keepUid < 0) noteLeftoverRemoved(uid);
                 // NWP-20261011-38 (docs/backlog.md, "The #73 orphan sweep sends CLEAN-STORAGE for a uid whose
                 // removeUser may have failed"): roamd's cleanstorage rm's this uid's FBE trees (/data/user, system_ce,
                 // media, ...) without checking that the user is gone, so it runs only for a removal that was accepted.
@@ -16715,8 +16871,9 @@ public class ChooserActivity extends Activity {
                         // re-create the package record, and installd can wipe the root-owned data it finds (#204). So no
                         // placeholder this session, and od (above) keeps it out of the GET-APPS pass, which would do the
                         // same. Not in the tally: roam.log's `reap-stale-ondemand <pkg> SKIPPED` line counts it.
+                        // NWP-20261224-45: or a store Get parked it, did not finish, and it is not kept (roam.log has a count).
                         if (unparked.contains(pkg)) {
-                            android.util.Log.i("NowhereChooser", "not raising " + pkg + ": its data was not parked this sign-in");
+                            android.util.Log.i("NowhereChooser", "not raising " + pkg + ": roamd listed it, no icon this session");
                             continue;
                         }
                         java.io.File metaDir = new java.io.File(new java.io.File(dir, pkg), "_meta");

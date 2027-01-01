@@ -1,164 +1,127 @@
-# Diaspore — Timezone & locale resolution (design of record)
+# Nowhere — time zone and language (design of record)
 
-Status: design of record · 2026-06-16 · pairs with [roaming-boundaries.md](roaming-boundaries.md),
-[identity-model.md](identity-model.md), roadmap.md
+How the phone chooses its time zone and its language at each sign-in. Pairs with
+[roaming-boundaries.md](roaming-boundaries.md) and [identity-model.md](identity-model.md).
 
-How Diaspore decides the system **timezone** and **locale** across the roaming model and across hardware —
-the SIM-less dev **FP3** and the SIM-equipped **FP6** production target (roadmap Phase 4). Agreed in a
-design discussion after DIA-20260616-58. DIA-58 shipped the foundations (baked default + locale roam + the
-prefs plumbing, all proven on FP3); its **interim** timezone logic is superseded by the priority chain
-below.
+## The split: the zone follows where you are, the language follows who you are
 
-## The split: timezone follows WHERE you are; locale follows WHO you are
+- **Time zone = place.** A phone you sign in to anywhere should show local time: land in Tokyo, get Tokyo time. So the
+  zone is automatic, unless the profile pins one.
+- **Language = identity.** Nobody wants the phone in Japanese because they are in Tokyo. So the language is saved with
+  the profile, and nothing detects it.
 
-Two questions that deserve opposite answers:
+Everything below follows from this split.
 
-- **Timezone = location.** A roaming/travel device should show *local* time wherever you sign in — land in
-  Tokyo, get Tokyo time. So timezone is **auto-detected by default**, with an optional per-profile override.
-- **Locale = identity.** Your language is yours; you do NOT want the phone in Japanese just because you are
-  in Tokyo. So locale is **pinned to the profile and roams** — no auto-detection.
+## Where the zone comes from
 
-This asymmetry is the core decision; the rest follows from it.
+Five sources, in this order, except that Android decides between 2 and 3. One that the phone lacks is skipped.
 
-## Timezone resolution order (capability-gated)
+1. **The profile's own choice**, made in Profile → Settings → Time zone. The zone is pinned and nothing moves it.
+2. **The mobile network (NITZ).** Needs a SIM and a network that sends the zone, and not every network does. It tells
+   nobody anything new: the carrier already knows the cell.
+3. **Location, worked out on the phone (Diaspore only).** Android's offline location provider looks the position up in
+   a map of time zones that is part of the image: no Google services, no network request. Indoors a position takes
+   long or never comes.
+4. **The profile's last zone**, saved with the profile. It is a first guess: automatic detection stays on, and a zone
+   from 2 or 3 replaces it.
+5. **The default of the image**, `America/New_York`. A new profile, a throwaway and an offline sign-in have no last
+   zone and start with this one.
 
-Resolve in this priority, skipping any source the device/runtime can't provide:
+Android's own time zone detector does 2 and 3 and decides between them. Nowhere adds no rule there, so the same code
+serves a phone with a SIM and a phone without one.
 
-1. **Profile override** — an explicit Olson ID stored on the profile (e.g. `America/New_York`). Manual
-   mode; always wins. The dependable anchor.
-2. **Telephony NITZ** — the zone the modem learns from the cell network at registration. Instant,
-   on-device, **no extra leak** (the carrier already knows your tower). Needs a SIM + a carrier that
-   actually broadcasts NITZ (US carriers / MVNOs / roaming are spotty).
-3. **Geolocation — AOSP offline location tz provider** — a GPS fix resolved against a bundled on-device tz
-   database. **Fully offline, nothing leaves the device, no GApps** — the most privacy-aligned auto source.
-   Accurate, but a fix is slow / unreliable indoors. **INTEGRATED in DIA-20260616-61** (`is_geo_detection_supported`
-   now `true` on the FP3): the `com.android.geotz` APEX (the tz S2 database + the system_server classpath jar)
-   + the standalone provider app `OfflineLocationTimeZoneProviderService` are built into the image, and three
-   framework-res config gates are set in the diaspore overlay — `config_enableGeolocationTimeZoneDetection`
-   (master, already true), `config_primaryLocationTimeZoneProviderPackageName` (was empty → the provider app),
-   and the real gate **`config_enablePrimaryLocationTimeZoneProvider`** (defaults false — the per-provider
-   opt-in). With detection on, the provider binds and the algorithm RUNs (awaiting a fix).
-4. ~~**Wi-Fi / IP** — derive a coarse zone from the public IP over the network the device already has.~~ *(⚠ SUPERSEDED 2026-10-20 (Q148), `docs/product-decisions.md`, the entry *"eighteen recommendations accepted — the passphrase leaves `cmd lock_settings`'s command line ..."*: the IP tier is dropped; the seed is the profile's own last zone, saved at sign-out in its sealed prefs and applied at the next sign-in with auto-detection still on, never as an override; a new profile or a throwaway gets the baked default; no network call.)*
-   Instant and always-on with internet, but **coarse** and **wrong behind a VPN** (returns the exit node's
-   zone). A Diaspore-built fallback, *not* a native Android source.
-   **Replaced by the seed tier (Q148, NWP-20261102-06): the profile's last zone.** roamd's `tz_seal_capture` saves
-   `persist.sys.timezone` at every seal into the sibling file `files/nowhere-lasttz` in the chooser's sealed CE dir
-   (a sibling, not a `nowhere-prefs` key, per the 2026-10-10 account-sync decision) and surfaces it at roam-in as
-   `lasttz=` in `prefs.out`. It is applied as a seed with auto-detection on, never an override. A new profile, a
-   throwaway and an offline sign-in have none and get the baked default.
-5. **Baked default** — the per-market `persist.sys.timezone` baked in the build (`America/New_York` today).
-   The pre-login gate and any "nothing resolved" case land here.
+What Nowhere adds is one rule, in `applyRoamedPrefs()` (`ChooserActivity.java`). It runs at every sign-in, before the
+phone switches into the session:
 
-### Lean on Android's own detector for tiers 2 + 3
+- **The profile has a choice:** automatic detection goes off, and the chosen zone is set.
+- **It has none:** automatic detection goes off, the last zone or the default is set, and detection goes back on.
+  Detection has to be off for the middle step, because Android ignores a zone from the device owner while it is on. A
+  last zone that the phone does not know is not used (`TzSeed.pick`).
 
-Android's `time_zone_detector` ALREADY implements NITZ (2) and geolocation (3) with its own internal
-priority, so Diaspore does **not** hand-roll those tiers. The entire timezone policy is one rule:
+The default stands in each edition's `.mk` file (`persist.sys.timezone` and `ro.nowhere.default.timezone`) and again
+as a constant in the chooser, which is not allowed to read the second property. All of them must be the same.
 
-- **Override present** → force MANUAL mode (`setAutoTimeZoneEnabled(false)`) + `setTimeZone(override)`.
-- **No override** → AUTO mode ON (`setAutoTimeZoneEnabled(true)`); Android picks NITZ/geo if available. If
-  auto stays silent (no NITZ signal, no geo provider), apply the ~~**IP fallback** (4)~~ profile's last zone as the seed (4, Q148); else the **baked
-  default** (5).
+**No web service is asked.** An earlier build asked `ipinfo.io` for the zone of the phone's public IP address. That
+gave a rough location to a third party, and behind a VPN it returned the zone of the VPN's exit. The profile's own last
+zone took its place. The cost: after a journey, a phone that gets nothing from 2 or 3 shows the old zone until you pick
+another.
 
-That "**auto-on unless the profile overrides**" rule is **capability-gated, not device-hardcoded** — the
-same code adapts to each device:
+## Picking a zone
 
-- **FP3 (dev, no SIM, no geo provider):** auto is silent → ~~IP fallback~~ *(superseded by Q148: the profile's last zone)* → baked default. An override pins.
-- **FP6 (production, SIM):** auto on → **NITZ resolves locally with zero Diaspore-specific code**. An
-  override pins.
+Profile → Settings → Time zone opens a list with a search field. The first entry is "Automatic — use your location",
+and the line above the list says what is in effect, for example "Automatic: New York (EST)". A pick does two things:
 
-So FP6 is "covered" by *designing it in* now: the NITZ tier lights up for free the moment a SIM is present,
-because Android owns it. The only genuinely-later items are the ~~IP fallback~~ *(superseded by Q148)* and (optionally) adding the
-offline geo provider.
+- **It is saved with the profile**, as `tz=`, empty for Automatic. Every later sign-in applies it.
+- **It takes effect at once.** Only the device owner or root can set the zone of the phone; an app in a session cannot.
+  So the Profile app sends `SET-TZ` to the daemon, and the root worker does it (`settz` in `nowhere_roamd.sh`). For a
+  zone it turns detection off and sets the zone. For Automatic it sets the default of the image and turns detection on.
+  It reads the result back before it reports success.
 
-> **Reworked in DIA-20260616-60** (was interim in DIA-58, which disabled auto-detection *always* and captured
-> the *live* tz — correct only for "SIM-less FP3 with no override UI", and on FP6 it would have suppressed
-> NITZ). Now `applyRoamedPrefs` gates the auto-disable on "override present" (else auto-on, seeding the baked
-> default as the floor), and `capturePrefs` preserves the *explicit* override instead of pinning the live tz.
+A pick that was saved but could not be set at once takes effect at the next sign-in, and the app says so.
 
-### Why not just IP everywhere?
+## How zone and language travel
 
-IP is the easiest source but the worst fit for the Diaspore audience: it **exfiltrates coarse location** to
-whoever resolves it, and it **lies behind a VPN** — and Diaspore users are exactly the VPN/privacy crowd,
-often indoors, sometimes SIM-less. So IP is a best-effort *convenience*, never the source of truth. The
-offline geo provider is the privacy-preferred auto source long-term (offline, on-device, no leak) despite
-the GPS latency; the manual override is the anchor for everyone the auto-chain fails.
+They are part of the profile's own encrypted app data and have no object of their own in the store.
 
-## How an override gets set — the picker (DIA-20260616-60, built + proven on FP3)
+| What | Where | Written |
+|---|---|---|
+| the chosen zone | `tz=` in the chooser's `nowhere-prefs` | at the pick. A sign-out never writes the zone in effect there: that would pin a zone that was only detected |
+| the language | `locale=` in the same file | when you sign out in the Profile app, from the language in effect |
+| the last zone | `nowhere-lasttz`, a file beside it | at every save, from `persist.sys.timezone` (`tz_seal_capture`) |
 
-A **searchable timezone picker** in the session's logoff/account screen (`LogoffActivity` → "Time zone";
-"Automatic — use your location" + all canonical Olson zones with their GMT offset, filtered by a search
-box). Picking a zone does **two** things:
-- **Persists** the chosen Olson ID (empty = Automatic) into the profile prefs (`files/diaspore-prefs`), so
-  it roams and `applyRoamedPrefs` re-applies it on every login.
-- **Applies it LIVE.** A logged-in *secondary* user can't set the global zone, and the confined daemon
-  can't either — only **root** can — so the picker sends `SET-TZ <olson>` to the daemon, which drives the
-  `su:s0` worker (`diaspore_roamd.sh` `settz`) to run `cmd alarm set-timezone` (override: auto off + pin;
-  Automatic: seed the baked default + auto on). `cmd` needs `/dev/null` stdio from `su:s0` (the cmd
-  fd-passing denial, [[diaspore-suzero-cmd-fd-denial]] / DIA-56). Verified on FP3: picking Tokyo flips the
-  session clock to JST instantly; Addis Ababa → EAT; Automatic → baked default + auto-detection on.
+The last zone has a file of its own because the Profile app writes `nowhere-prefs` as a whole, from a fixed list of
+keys. At sign-in the root worker puts both files into `prefs.out` (the last zone as `lasttz=`), and the chooser reads
+that with `GET-PREFS`. A read that fails is repeated for about ten seconds.
 
-## Locale
+A time zone is a rough location, so Nowhere never writes the name of the last zone to a log, and the root worker's log
+does not name a picked zone either. Two traces remain. The date on the lines of that log carries the short name of the
+zone in effect, such as `EST`. And Android's own log, which a restart clears, names a picked zone.
 
-Roams with the profile, pinned to identity (DIA-58, as-built + proven on FP3): captured at logoff, applied
-at login via the platform `LocalePicker` (`updatePersistentConfiguration` — needs **`WRITE_SETTINGS`** +
-`CHANGE_CONFIGURATION`, both platform-cert granted). Falls back to the baked `ro.diaspore.default.locale`
-(`en-US`). No auto-detection.
+## The language
 
-## Plumbing (shared with the app-list roam, DIA-58)
+`applyRoamedPrefs()` sets the saved language with Android's `LocalePicker`, or the default of the image
+(`ro.nowhere.default.locale`, `en-US`) when the profile has none. This needs `CHANGE_CONFIGURATION` and
+`WRITE_SETTINGS`, which the chooser holds as a platform-signed app. When a session's user is removed, and at boot, the
+phone goes back to its own language (`revertDeviceLocale()`). A cold lock leaves the language as it is.
 
-The timezone override and the locale ride the **sealed CE data** with no new store ref: the chooser writes
-them into its own `files/diaspore-prefs` (sealed with `/data/user/N`), `diaspore_roamd.sh` surfaces the
-restored copy to `prefs.out`, the agent's `GET-PREFS` verb hands it back, and
-`ChooserActivity.applyRoamedPrefs()` applies them on login. Mirrors the app-list
-(`diaspore-apps.list` / `apps.out` / `GET-APPS`) exactly.
+**The zone is not put back.** After a sign-out the sign-in screen stays in the zone of the last session, also after a
+restart, until detection or the next sign-in changes it. When that profile had pinned its zone, detection stays off
+until the next sign-in.
 
-`prefs.out` also carries `lasttz=` from the sibling `nowhere-lasttz`: roamd appends it after the copy
-(`tz_surface`); nothing writes it into `nowhere-prefs`.
+## The location source on Diaspore
 
-## Status
+It needs four things. When one of them is missing, the source gives no zone and the user sees no error:
 
-- **BUILT** (NWP-20261102-06): the capture and surface half of the seed tier (Q148) -- roamd saves the zone at every
-  seal and surfaces `lasttz=` at roam-in; the gate's seed and the removal of `RESOLVE-IP-TZ` are the next slice;
-  not yet checked on a handset.
-- **DONE** (DIA-20260616-58, proven on FP3): baked default (tz + locale), locale roam, the prefs plumbing.
-- **DONE** (DIA-20260616-60, proven on FP3): the override / auto-gated apply rule (FP6-ready — auto-on so
-  NITZ works on a SIM device); the searchable timezone picker; **live** apply via the `su:s0` worker; the
-  override roams across logout/login.
-- **DONE** (DIA-20260616-61, FP3): the **AOSP offline geo provider** (tier 3) is integrated —
-  `is_geo_detection_supported=true`, the provider binds + the algorithm RUNs when detection is on. ⚠️ This
-  slice *appeared* to work (supported/enabled true, algorithm RUNNING) but never actually resolved a fix —
-  the provider was silently **crash-looping** (see DIA-20260617-02). It only verified "binds + RUNs", not an
-  end-to-end resolution.
-- **DONE** (DIA-20260617-01, verified on FP3): **Automatic uses geo by default**. The per-user "use location
-  for time zone" setting defaults OFF (gated by the `system_time` DeviceConfig flag
-  `location_time_zone_detection_setting_enabled_default`); `diaspore_provision.sh` flips that **global** flag
-  ON at first boot (so every fresh ephemeral roamed user inherits geo-on, no per-user write; no GApps → no
-  server sync overwrites it). Verified: `fastboot -w` → `device_config get … = true`, `is_geo_detection_enabled
-  = true` at the gate with no manual toggle.
-- **DONE** (DIA-20260617-02, proven on FP3): **geo actually resolves a fix → tz**. Root cause the prior two
-  slices missed: the standalone provider app is a *privileged* app, but `ACCESS_FINE/COARSE/BACKGROUND_LOCATION`
-  are **dangerous (runtime)** permissions — and `privapp-permissions.xml` only grants signature|privileged
-  perms, never runtime perms. So the provider threw `SecurityException` the instant it called
-  `getCurrentLocation()`; at boot it crashed ~9× in seconds, ActivityManager backed its service restart off to
-  ~4h, and it never ran again — leaving `supported/enabled=true` but the algorithm stuck INITIALIZING→UNCERTAIN
-  forever (which also *masked* the GNSS engine as "never engaging": no live request was ever made). Fix: a
-  **default-permissions exception** (`vendor/diaspore/default-permissions/diaspore-geotz-location.xml`) grants
-  the three location perms to the package at **every user's creation** — the gate (user 0) AND every ephemeral
-  roamed user, since the provider binds **per-current-user** (`ServiceWatcher`, `serviceIsMultiuser=false`), so
-  a user-0-only `pm grant` would miss roamed sessions. Proven on FP3 (clean boot, no manual grant): the
-  provider comes up healthy (no crash), `getCurrentLocation(FUSED, HIGH_ACCURACY)` **propagates to the GPS
-  provider**, and an injected location resolves to its Olson zone — mock **Tokyo → `Asia/Tokyo`**, **London →
-  `Europe/London`**, state **CERTAIN** with a real `GeolocationTimeZoneSuggestion`. A real outdoor GPS fix is
-  the same path (the indoor blocker is only the satellite fix, not the integration).
-- *(⚠ SUPERSEDED 2026-10-20 (Q148), `docs/product-decisions.md`, the entry *"eighteen recommendations accepted — the passphrase leaves `cmd lock_settings`'s command line ..."*: the IP tier is dropped; the seed is the profile's own last zone, saved at sign-out in its sealed prefs and applied at the next sign-in with auto-detection still on, never as an override; a new profile or a throwaway gets the baked default; no network call.)* **DONE** (DIA-20260617-03, FP3): the **IP fallback** (tier 4). When a profile has **no override**, the
-  chooser's `applyRoamedPrefs` picks the AUTOMATIC *seed* by asking the daemon (verb `RESOLVE-IP-TZ`) for a
-  coarse zone derived from the device's **public IP** — the **agent** does the egress (one HTTPS GET to a
-  no-auth IP-geo service, `https://ipinfo.io/json`, parsing the top-level `timezone`), since it's the single
-  component already allowed out under sepolicy (a future least-knowledge gateway can proxy it). (ipinfo was
-  chosen over ipapi.co, which `429`s the default Go user-agent — we don't spoof a browser UA.) A valid zone becomes the seed (validated
-  against the platform's known IDs); otherwise the **baked default** (tier 5) is used. Crucially the seed is
-  applied with **auto-detection still ON** (`setTimeZone(seed)` then `setAutoTimeZoneEnabled(true)`), so a real
-  **NITZ/geo fix always overrides it** — the IP zone is just a fast, better-than-baked first guess. Best-effort
-  by design: VPN-fragile (returns the exit node's zone) and leaks the public IP to the resolver, so it never
-  wins over an actual fix and the manual override stays the anchor. So the full chain (override → NITZ → geo →
-  IP → baked default) is now complete.
+- **The provider and its map:** `OfflineLocationTimeZoneProviderService`, `com.android.geotz` and the provider's
+  privileged-permission file, all added in `diaspore.mk`.
+- **Three framework settings** in the edition's overlay (`config.xml`): the provider's package name, the master switch,
+  and `config_enablePrimaryLocationTimeZoneProvider`, which is off in Android's own source.
+- **The location permissions** (`nowhere-geotz-location.xml`). They are runtime permissions, which a
+  privileged-permission file does not grant. Without them the provider crashes at its first request, and Android waits
+  longer and longer before it starts it again. They are granted when a user is created, because the provider runs for
+  the user in front, and every session is a new user.
+- **The setting "use location for time zone"**, which Android has off for every new user. `nowhere_provision.sh` turns
+  the phone-wide default on (`location_time_zone_detection_setting_enabled_default`).
+
+Endospore does not add the provider (`endospore.mk` lists it as left for later). It works with sources 1, 2, 4 and 5.
+
+## Seen on a phone
+
+2026-11-11, on a Pixel 7a (`lynx`) with the development build 2026111001: during two sign-ins a packet capture of ports
+53, 853 and 443 showed nothing sent to `ipinfo.io`, and no TLS name of it. A zone set during a session was saved as the
+profile's last zone. The next sign-in set it first and then turned detection on.
+
+Not yet seen on a phone:
+
+- the read-back after a pick: `docs/backlog.md`, the row *"Seven ops published an unconditional OK — vpnup's was
+  actively FALSE (#122)"*;
+- the location source on Diaspore with a real position. The last test, on 2026-06-17 with injected positions, recorded
+  no build.
+
+## Decisions
+
+- **2026-06-16:** the zone is automatic unless the profile pins one; the language belongs to the profile and is never
+  detected.
+- **2026-10-10:** state that a save captures never goes into `nowhere-prefs` as a new key.
+- **2026-10-20:** no lookup by IP address. The first guess is the profile's own last zone, with automatic detection
+  still on, never as a pinned zone. A new profile and a throwaway get the default of the image. No network call.

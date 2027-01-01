@@ -33,7 +33,7 @@
 #   S4 where()/args() over type, address, date, date_sent, body: a NULL field is `<col> IS NULL` with no argument
 #   S5 RecSmsApply.run asks GET-REC-TEXT-PLAN for sms only, grants, runs the delete, flag and insert loops in that
 #      order, looks up before each insert (an unknown look-up is a failure), writes the eight columns, sends
-#      REC-TEXT-PLAN-DONE once after the three loops and logs its four counts only; CredentialService runs it right
+#      REC-TEXT-PLAN-DONE once after the three loops and logs its five counts only; CredentialService runs it right
 #      after RecCallApply.run in the non-live branch.
 #
 # THE CONTACT HALF (NWP-20261229-05; convergence slice 5, the chooser's contact half; 8, 10 row 5). At sign-in the
@@ -80,6 +80,21 @@
 #      same plan then replaces all three, through the event's URI with no selection
 #   EA7-EA9 a d deletes the local event; a synced event is never found; the plan ask, NONE, the counts-only log line
 #
+# A PHONE THAT REFUSES THE WRITE (2026-12-25). In a session whose profile owns no SIM of the phone Android refuses
+# every app the call log and Messages, and says so by no exception: a query answers an empty cursor, an insert the uri
+# with /0 at its end, a delete or an update 0. Taken for ordinary answers that was "2 inserted, 0 failed" for two calls
+# that were never written, and the next save recorded both as deleted for every phone. RecWrite.java holds the two
+# questions the call and the SMS applier now ask. Both run under javac against model providers that can refuse:
+#   RF1 a pass whose ops (or whose write op alone) are refused does nothing and counts every op failed
+#   RF2 an insert whose answer ends in /0 is failed, also when the op check saw nothing
+#   RF3 a refused look-up is not "absent": a row already there is not inserted a second time
+#   RF4 a row stored but not shown to this session, or gone right after its insert, is inserted and not in the count of
+#       the rows seen, which is what the agent goes by
+#   RF5 with nothing refused every op is done and every insert seen; the same inserts again are found, not doubled
+#   RF6 a delete that moves nothing is failed while the row is still there, and no failure when there is none
+#   RF8 every log line holds five counts only
+#   RF9 a refusal that begins or ends in the middle of a pass: what did not happen is failed
+#
 # THE MMS HALF (NWP-20261229-07). The daemon also serves GET-REC-TEXT-PLAN for the kind mms: the same three kinds of op
 # over the `pdu` rows (m_id msg_box date date_sent read seen locked addrs texts media). The chooser applies them through
 # the Telephony provider (RecMmsApply.java), text-only MMS only in v1. A plan read wrongly loses or doubles a message
@@ -94,12 +109,28 @@
 #      order, counts before a NULL-m_id delete and skips more than one match, skips an insert whose media is not 0,
 #      looks up before each insert, writes the addr rows and one text/plain part a text through
 #      TelIngest.insertMmsPart (empty name, non-null bytes, a NULL text set back with a one-row update), deletes the
-#      pdu row on a failed child write, sends REC-TEXT-PLAN-DONE once after the loops and logs its four counts only;
+#      pdu row on a failed child write, sends REC-TEXT-PLAN-DONE once after the loops and logs its five counts only;
 #      TelIngest.insertMmsPart is package-private
 #   M11 CredentialService runs RecMmsApply.run right after RecSmsApply.run, in the non-live branch.
 #
+# A MESSAGE THAT IS NOT WRITTEN, OR NOT WHOLE (2026-12-25). In a session whose profile owns no SIM of the phone Android refuses
+# every app Messages, and says so by no exception: a query answers an empty cursor, an insert the uri with /0 at its end, a
+# delete or an update 0. And a pass can end anywhere: Android stops the app, or restarts. RecMmsApply runs under javac
+# against a model provider that can refuse, and that can stop answering at any question:
+#   RF1 a pass whose ops (or whose write op alone) are refused does nothing and counts every op failed
+#   RF2 an insert whose answer ends in /0 is failed, also when the op check saw nothing and the message has no child row
+#   RF3 a refused look-up is not "absent": a message already there is not inserted a second time
+#   RF4 a message stored but not shown to this session is inserted and not in the count of the messages seen
+#   RF5 with nothing refused every op is done and every insert seen; the same inserts again are found, not doubled
+#   RF6 a delete that moves nothing is failed while the row is still there, and no failure when there is none
+#   RF7 a refused addr or part insert fails the message, and no row of it stays
+#   RF8 the log line holds five counts only
+#   RF9 a refusal that begins or ends in the middle of a pass: what did not happen is failed
+#   RF10 a pass that ends at any question leaves the message absent, without a part, or whole; the next pass makes it whole,
+#       once, with each address and each text once
+#
 #   bash test-rec-call-plan-java.sh            # the cases
-#   bash test-rec-call-plan-java.sh --mutate   # ... plus thirty-three mutants that must each be CONVICTED
+#   bash test-rec-call-plan-java.sh --mutate   # ... plus mutants that must each be CONVICTED
 #
 # javac/java come from PATH, then the build VM's prebuilt JDK 21. Without a JDK the suite FAILS (exit 2): a suite that
 # skips reads green on a runner that never ran it.
@@ -122,7 +153,8 @@ EAPPLY="$SRC/RecEventApply.java"
 MPLAN="$SRC/RecMmsPlan.java"
 MAPPLY="$SRC/RecMmsApply.java"
 TELI="$SRC/TelIngest.java"
-for f in "$PLAN" "$APPLY" "$CRED" "$SPLAN" "$SAPPLY" "$CPLAN" "$CAPPLY" "$EPLAN" "$EAPPLY" "$MPLAN" "$MAPPLY" "$TELI"; do [ -f "$f" ] || { echo "no such file: $f" >&2; exit 2; }; done
+RWRITE="$SRC/RecWrite.java"
+for f in "$PLAN" "$APPLY" "$CRED" "$SPLAN" "$SAPPLY" "$CPLAN" "$CAPPLY" "$EPLAN" "$EAPPLY" "$MPLAN" "$MAPPLY" "$TELI" "$RWRITE"; do [ -f "$f" ] || { echo "no such file: $f" >&2; exit 2; }; done
 W=$(mktemp -d) || exit 2
 trap 'rm -rf "$W"' EXIT
 
@@ -1464,16 +1496,18 @@ r_grant=$(bline "$RUN" '        TelIngest.ensureCallLogGrant(ctx);')
 r_del=$(bline "$RUN" '        for (RecCallPlan.Op o : plan.deletes) {')
 r_flg=$(bline "$RUN" '        for (RecCallPlan.Op o : plan.flags) {')
 r_ins=$(bline "$RUN" '        for (RecCallPlan.Op o : plan.inserts) {')
-r_done=$(bline "$RUN" '        DaemonSocket.roundTrip("REC-PLAN-DONE\n" + ins + "\t" + del + "\t" + flg + "\t" + failed + "\n", 10_000);')
+r_ops=$(bline "$RUN" '        if (!RecWrite.allowed(ctx, AppOpsManager.OPSTR_READ_CALL_LOG, AppOpsManager.OPSTR_WRITE_CALL_LOG)) {')
+r_seen=$(bline "$RUN" '        for (RecCallPlan.Op o : plan.inserts) if (Boolean.TRUE.equals(present(cr, uri, o))) seen++;')
+r_done=$(bline "$RUN" '        DaemonSocket.roundTrip("REC-PLAN-DONE\n" + ins + "\t" + del + "\t" + flg + "\t" + failed + "\t" + seen + "\n", 10_000);')
 # the last line that closes a loop at the method's own indent, before the done line
 r_close=$(printf '%s\n' "$RUN" | awk -v d="$r_done" 'NR < d && /^        }$/ { n = NR } END { print n + 0 }')
-inorder "J5 RecCallApply.run reads the plan, returns on null, grants, then deletes, flags, inserts, then REC-PLAN-DONE" \
-        "$r_get" "$r_null" "$r_grant" "$r_del" "$r_flg" "$r_ins" "$r_close" "$r_done"
+inorder "J5 RecCallApply.run reads the plan, returns on null, grants, checks its two ops, then deletes, flags, inserts, looks the inserts up, then REC-PLAN-DONE" \
+        "$r_get" "$r_null" "$r_grant" "$r_ops" "$r_del" "$r_flg" "$r_ins" "$r_close" "$r_seen" "$r_done"
 n_done=$(grep -c 'roundTrip("REC-PLAN-DONE' "$APPLY")
 if [ "$n_done" = 1 ]; then ok "J5 REC-PLAN-DONE is sent from exactly one line"; else no "J5 REC-PLAN-DONE is sent from $n_done lines, not 1"; fi
 LOGS=$(grep -F 'android.util.Log' "$APPLY")
 if [ "$LOGS" = '        android.util.Log.i("NowhereChooser", "rec call plan: inserted " + ins + ", deleted " + del + ", flagged " + flg' ]; then
-  ok "J5 RecCallApply logs one line, its four counts only"
+  ok "J5 RecCallApply logs one line, its counts only"
 else no "J5 RecCallApply logs something other than its one counts line"; fi
 
 TEL=$(awk '/intent.getBooleanExtra\("telingest", false\)\) \{$/ { on = 1 } on { print } on && /return START_NOT_STICKY;/ { exit }' "$CRED")
@@ -1497,10 +1531,12 @@ s_uri=$(bline "$SRUN" '        Uri uri = Telephony.Sms.CONTENT_URI;')
 s_del=$(bline "$SRUN" '        for (RecSmsPlan.Op o : plan.deletes) {')
 s_flg=$(bline "$SRUN" '        for (RecSmsPlan.Op o : plan.flags) {')
 s_ins=$(bline "$SRUN" '        for (RecSmsPlan.Op o : plan.inserts) {')
-s_done=$(bline "$SRUN" '        DaemonSocket.roundTrip("REC-TEXT-PLAN-DONE\nsms\t" + ins + "\t" + del + "\t" + flg + "\t" + failed + "\n", 10_000);')
+s_ops=$(bline "$SRUN" '        if (!RecWrite.allowed(ctx, AppOpsManager.OPSTR_READ_SMS, AppOpsManager.OPSTR_WRITE_SMS)) {')
+s_seen=$(bline "$SRUN" '        for (RecSmsPlan.Op o : plan.inserts) if (Boolean.TRUE.equals(present(cr, uri, o))) seen++;')
+s_done=$(bline "$SRUN" '        DaemonSocket.roundTrip("REC-TEXT-PLAN-DONE\nsms\t" + ins + "\t" + del + "\t" + flg + "\t" + failed + "\t" + seen + "\n", 10_000);')
 s_close=$(printf '%s\n' "$SRUN" | awk -v d="$s_done" 'NR < d && /^        }$/ { n = NR } END { print n + 0 }')
-inorder "S5 RecSmsApply.run reads the sms plan, returns on null, grants, then deletes, flags, inserts, then REC-TEXT-PLAN-DONE" \
-        "$s_get" "$s_null" "$s_gw" "$s_gr" "$s_uri" "$s_del" "$s_flg" "$s_ins" "$s_close" "$s_done"
+inorder "S5 RecSmsApply.run reads the sms plan, returns on null, grants, checks its two ops, then deletes, flags, inserts, looks the inserts up, then REC-TEXT-PLAN-DONE" \
+        "$s_get" "$s_null" "$s_gw" "$s_gr" "$s_uri" "$s_ops" "$s_del" "$s_flg" "$s_ins" "$s_close" "$s_seen" "$s_done"
 n_sdone=$(grep -c 'roundTrip("REC-TEXT-PLAN-DONE' "$SAPPLY")
 n_sget=$(grep -c '("GET-REC-TEXT-PLAN' "$SAPPLY")
 n_mms=$(grep -c 'nmms' "$SAPPLY")
@@ -1513,7 +1549,7 @@ i_look=$(bline "$SINS" '                Boolean present = present(cr, uri, o);')
 i_unk=$(bline "$SINS" '                if (present == null) { failed++; continue; }')
 i_found=$(bline "$SINS" '                if (present) continue;')
 i_cv=$(bline "$SINS" '                ContentValues v = new ContentValues();')
-i_ins=$(bline "$SINS" '                if (cr.insert(uri, v) != null) ins++; else failed++;')
+i_ins=$(bline "$SINS" '                if (RecWrite.row(cr.insert(uri, v))) ins++; else failed++;')
 inorder "S5 the insert loop looks up before it inserts, and an unknown look-up is a failure" \
         "$i_look" "$i_unk" "$i_found" "$i_cv" "$i_ins"
 n_cols=0
@@ -1542,7 +1578,7 @@ if [ "$PRESENT" = "$WANT_PRESENT" ]; then ok "S5 present() looks up by where()/a
 else no "S5 present() is not the pinned three-state look-up"; fi
 SLOGS=$(grep -F 'android.util.Log' "$SAPPLY")
 if [ "$SLOGS" = '        android.util.Log.i("NowhereChooser", "rec sms plan: inserted " + ins + ", deleted " + del + ", flagged " + flg' ]; then
-  ok "S5 RecSmsApply logs one line, its four counts only"
+  ok "S5 RecSmsApply logs one line, its counts only"
 else no "S5 RecSmsApply logs something other than its one counts line"; fi
 
 s_rec=$(bline "$TEL" '                    if (!live) RecCallApply.run(this);')
@@ -1554,6 +1590,444 @@ if [ "$s_between" = 0 ]; then
 else no "S5 CredentialService runs $s_between statement line(s) between RecCallApply.run and RecSmsApply.run"; fi
 n_sms=$(grep -c 'RecSmsApply\.run(' "$CRED")
 if [ "$n_sms" = 1 ]; then ok "S5 CredentialService calls RecSmsApply.run once"; else no "S5 CredentialService calls RecSmsApply.run on $n_sms lines, not 1"; fi
+
+# --- RF1-RF9: the call and SMS appliers under javac, against providers that can refuse ---------------------------
+# The stand-in ContentResolver is a model of the call-log and Telephony providers. It answers a caller whose app-op is
+# refused as Android's ContentProvider does: a query an EMPTY cursor, an insert the uri with /0 at its end, a delete or
+# an update 0, and never an exception. Every session whose profile owns no SIM of the phone runs like that (#158 sets
+# no_outgoing_calls and no_sms), and on 2026-12-25 the appliers reported "inserted 2, failed 0" there: the agent then
+# recorded the two calls as deleted for every phone.
+echo "== RecCallApply and RecSmsApply under javac, against providers that can refuse =="
+J=$(mktemp -d -p "$W")
+mkdir -p "$J/src/android/content" "$J/src/android/database" "$J/src/android/net" "$J/src/android/provider" \
+         "$J/src/android/os" "$J/src/android/app" "$J/src/android/util" "$J/src/com/nowhere/chooser"
+cp "$PLAN" "$APPLY" "$SPLAN" "$SAPPLY" "$RWRITE" "$J/src/com/nowhere/chooser/"
+cat > "$J/src/com/nowhere/chooser/TelIngest.java" <<'EOF'
+package com.nowhere.chooser;
+import android.content.Context;
+final class TelIngest {
+    static void ensureCallLogGrant(Context ctx) {}
+    static void ensureSmsWrite(Context ctx) {}
+    static void ensureSmsRead(Context ctx) {}
+    /** For an applier that files a merged text under a SIM this session sees: here it sees none. */
+    static int recordSub(Context ctx) { return TelSub.NO_SUB; }
+}
+final class TelSub { static final int NO_SUB = -1; }
+EOF
+cat > "$J/src/android/net/Uri.java" <<'EOF'
+package android.net;
+public final class Uri {
+    final String s;
+    private Uri(String s) { this.s = s; }
+    public static Uri parse(String s) { return new Uri(s); }
+    @Override public String toString() { return s; }
+}
+EOF
+cat > "$J/src/android/content/ContentUris.java" <<'EOF'
+package android.content;
+import android.net.Uri;
+public final class ContentUris {
+    public static long parseId(Uri u) { String s = u.toString(); return Long.parseLong(s.substring(s.lastIndexOf('/') + 1)); }
+}
+EOF
+cat > "$J/src/android/content/ContentValues.java" <<'EOF'
+package android.content;
+import java.util.LinkedHashMap;
+import java.util.Map;
+public final class ContentValues {
+    public final Map<String, Object> m = new LinkedHashMap<>();
+    public ContentValues() {}
+    public ContentValues(ContentValues o) { m.putAll(o.m); }
+    public void put(String k, String v) { m.put(k, v); }
+    public void put(String k, Long v) { m.put(k, v); }
+    public void put(String k, Integer v) { m.put(k, v); }
+    public void putNull(String k) { m.put(k, null); }
+}
+EOF
+cat > "$J/src/android/os/Process.java" <<'EOF'
+package android.os;
+public final class Process { public static int myUid() { return 1010123; } }
+EOF
+cat > "$J/src/android/util/Log.java" <<'EOF'
+package android.util;
+public final class Log {
+    public static final java.util.List<String> lines = new java.util.ArrayList<>();
+    public static int i(String t, String m) { lines.add(m); return 0; }
+    public static int w(String t, String m, Throwable e) { lines.add(m); return 0; }
+}
+EOF
+cat > "$J/src/android/database/Cursor.java" <<'EOF'
+package android.database;
+public interface Cursor extends java.io.Closeable {
+    boolean moveToFirst();
+    int getCount();
+    @Override void close();
+}
+EOF
+cat > "$J/src/android/app/AppOpsManager.java" <<'EOF'
+package android.app;
+public class AppOpsManager {
+    public static final int MODE_ALLOWED = 0, MODE_IGNORED = 1, MODE_ERRORED = 2, MODE_DEFAULT = 3;
+    public static final String OPSTR_READ_CALL_LOG = "android:read_call_log", OPSTR_WRITE_CALL_LOG = "android:write_call_log",
+            OPSTR_READ_SMS = "android:read_sms", OPSTR_WRITE_SMS = "android:write_sms";
+    /** The mode the check answers for an op; an op not named is allowed. */
+    public static final java.util.Map<String, Integer> modes = new java.util.HashMap<>();
+    public int unsafeCheckOpNoThrow(String op, int uid, String pkg) {
+        if (uid != android.os.Process.myUid() || !"com.nowhere.chooser".equals(pkg)) return MODE_ERRORED;
+        return modes.getOrDefault(op, MODE_ALLOWED);
+    }
+}
+EOF
+cat > "$J/src/android/provider/CallLog.java" <<'EOF'
+package android.provider;
+public final class CallLog {
+    public static final class Calls {
+        public static final android.net.Uri CONTENT_URI = android.net.Uri.parse("content://call_log/calls");
+        public static final String _ID = "_id", NUMBER = "number", DATE = "date", DURATION = "duration", TYPE = "type",
+                NEW = "new", IS_READ = "is_read";
+    }
+}
+EOF
+cat > "$J/src/android/provider/Telephony.java" <<'EOF'
+package android.provider;
+public final class Telephony {
+    public static final class Sms {
+        public static final android.net.Uri CONTENT_URI = android.net.Uri.parse("content://sms");
+        public static final String _ID = "_id", TYPE = "type", ADDRESS = "address", DATE = "date", DATE_SENT = "date_sent",
+                BODY = "body", READ = "read", SEEN = "seen", LOCKED = "locked";
+    }
+}
+EOF
+cat > "$J/src/android/content/ContentResolver.java" <<'EOF'
+package android.content;
+import android.database.Cursor;
+import android.net.Uri;
+import java.util.HashSet;
+import java.util.Iterator;
+import java.util.LinkedHashMap;
+import java.util.Map;
+import java.util.Set;
+import java.util.TreeMap;
+/** The tables calls and sms. A row is its columns, each the text the provider stores, or null. */
+public class ContentResolver {
+    public final Map<String, TreeMap<Long, Map<String, String>>> tables = new TreeMap<>();
+    public long next = 100;
+    /** The ops Android refuses to this caller, by name. */
+    public final Set<String> refused = new HashSet<>();
+    /** hide: a row inserted from now on is stored and not shown to this reader. lose: an insert answers an id and stores nothing. */
+    public boolean hide, lose;
+    /** A delete answers 0 and moves nothing. */
+    public boolean stuck;
+
+    public TreeMap<Long, Map<String, String>> table(String t) { return tables.computeIfAbsent(t, k -> new TreeMap<>()); }
+
+    private static String[] path(Uri u) { return u.toString().substring("content://".length()).split("/"); }
+
+    private static String name(Uri u) { return path(u)[0].equals("call_log") ? "calls" : "sms"; }
+
+    /** Before this many more questions to the provider, run this once: a refusal that begins or ends in the middle of a pass. */
+    public int in = -1;
+    public Runnable then;
+
+    private boolean refused(Uri u, String rw) {
+        if (in >= 0 && in-- == 0) then.run();
+        return refused.contains("android:" + rw + (path(u)[0].equals("call_log") ? "_call_log" : "_sms"));
+    }
+
+    private static boolean match(Map<String, String> r, String sel, String[] args) {
+        if (sel == null) return true;
+        int a = 0;
+        for (String c : sel.split(" AND ")) {
+            if (c.endsWith(" IS NULL")) {
+                if (r.get(c.substring(0, c.length() - 8)) != null) return false;
+            } else if (c.endsWith("=?")) {
+                if (!args[a++].equals(r.get(c.substring(0, c.length() - 2)))) return false;
+            } else throw new IllegalArgumentException("selection");
+        }
+        return true;
+    }
+
+    public Cursor query(Uri u, String[] proj, String sel, String[] args, String sort) {
+        int n = 0;
+        if (!refused(u, "read"))
+            for (Map.Entry<Long, Map<String, String>> e : table(name(u)).entrySet())
+                if (!e.getValue().containsKey("hidden") && match(e.getValue(), sel, args)) n++;
+        final int rows = n;
+        return new Cursor() {
+            public boolean moveToFirst() { return rows > 0; }
+            public int getCount() { return rows; }
+            public void close() {}
+        };
+    }
+
+    public Uri insert(Uri u, ContentValues v) {
+        String t = name(u);
+        if (refused(u, "write")) return Uri.parse(u + "/0");
+        Map<String, String> r = new LinkedHashMap<>();
+        for (Map.Entry<String, Object> e : v.m.entrySet()) r.put(e.getKey(), e.getValue() == null ? null : e.getValue().toString());
+        if (hide) r.put("hidden", "1");
+        next++;
+        if (!lose) table(t).put(next, r);
+        return Uri.parse(u + "/" + next);
+    }
+
+    public int update(Uri u, ContentValues v, String sel, String[] args) {
+        if (refused(u, "write")) return 0;
+        int n = 0;
+        for (Map.Entry<Long, Map<String, String>> e : table(name(u)).entrySet()) {
+            if (!match(e.getValue(), sel, args)) continue;
+            for (Map.Entry<String, Object> x : v.m.entrySet())
+                e.getValue().put(x.getKey(), x.getValue() == null ? null : x.getValue().toString());
+            n++;
+        }
+        return n;
+    }
+
+    public int delete(Uri u, String sel, String[] args) {
+        if (refused(u, "write") || stuck) return 0;
+        int n = 0;
+        for (Iterator<Map.Entry<Long, Map<String, String>>> it = table(name(u)).entrySet().iterator(); it.hasNext(); ) {
+            Map.Entry<Long, Map<String, String>> e = it.next();
+            if (!match(e.getValue(), sel, args)) continue;
+            it.remove();
+            n++;
+        }
+        return n;
+    }
+}
+EOF
+cat > "$J/src/android/content/Context.java" <<'EOF'
+package android.content;
+public class Context {
+    public final ContentResolver cr = new ContentResolver();
+    public ContentResolver getContentResolver() { return cr; }
+    @SuppressWarnings("unchecked")
+    public <T> T getSystemService(Class<T> k) { return (T) new android.app.AppOpsManager(); }
+    public String getPackageName() { return "com.nowhere.chooser"; }
+}
+EOF
+cat > "$J/src/com/nowhere/chooser/DaemonSocket.java" <<'EOF'
+package com.nowhere.chooser;
+import java.util.ArrayList;
+import java.util.List;
+final class DaemonSocket {
+    static List<String> reply;
+    static final List<String> sent = new ArrayList<>();
+    static List<String> roundTripLinesOrNull(String msg, int cap) { return reply; }
+    static String roundTrip(String msg, int cap) { sent.add(msg); return "OK\n"; }
+}
+EOF
+cat > "$J/src/com/nowhere/chooser/RefuseCases.java" <<'EOF'
+package com.nowhere.chooser;
+
+import android.app.AppOpsManager;
+import android.content.Context;
+import java.util.Arrays;
+import java.util.LinkedHashMap;
+import java.util.Map;
+
+public class RefuseCases {
+    static int fails = 0;
+
+    static void check(String label, boolean cond, String got) {
+        if (cond) System.out.println("ok " + label);
+        else { System.out.println("FAIL " + label + " -- got " + got); fails++; }
+    }
+
+    /** The two kinds: the log line's word, the provider's table, the DONE line's start and the two ops. */
+    enum K {
+        CALL("call", "calls", "REC-PLAN-DONE\n", AppOpsManager.OPSTR_READ_CALL_LOG, AppOpsManager.OPSTR_WRITE_CALL_LOG),
+        SMS("sms", "sms", "REC-TEXT-PLAN-DONE\nsms\t", AppOpsManager.OPSTR_READ_SMS, AppOpsManager.OPSTR_WRITE_SMS);
+
+        final String word, table, done, read, write;
+
+        K(String word, String table, String done, String read, String write) {
+            this.word = word; this.table = table; this.done = done; this.read = read; this.write = write;
+        }
+
+        void run(Context c) {
+            if (this == CALL) RecCallApply.run(c);
+            else RecSmsApply.run(c);
+        }
+
+        /** One op line for record n; an f carries read (and, for a text, seen) set. */
+        String op(char k, int n) {
+            String fl = k == 'f' ? "1" : "0";
+            if (this == CALL) return k + "\t2b3135\t" + (1000 + n) + "\t5\t1" + (k == 'd' ? "" : "\t0\t" + fl);
+            return k + "\t1\t2b3135\t" + (1000 + n) + "\t0\t686f\t" + fl + "\t" + fl + "\t0";
+        }
+
+        /** Record n as the provider stores it, unread. */
+        Map<String, String> row(int n) {
+            if (this == CALL) return cols("number", "+15", "date", "" + (1000 + n), "duration", "5", "type", "1", "new", "0", "is_read", "0");
+            return cols("type", "1", "address", "+15", "date", "" + (1000 + n), "date_sent", "0", "body", "ho",
+                    "read", "0", "seen", "0", "locked", "0");
+        }
+
+        long holds(Context c, int n) {
+            return c.cr.table(table).values().stream().filter(r -> ("" + (1000 + n)).equals(r.get("date"))).count();
+        }
+    }
+
+    static Map<String, String> cols(String... kv) {
+        Map<String, String> m = new LinkedHashMap<>();
+        for (int i = 0; i < kv.length; i += 2) m.put(kv[i], kv[i + 1]);
+        return m;
+    }
+
+    /** A session whose provider holds records 1 and 2, with nothing refused. */
+    static Context session(K k) {
+        AppOpsManager.modes.clear();
+        Context c = new Context();
+        c.cr.table(k.table).put(1L, k.row(1));
+        c.cr.table(k.table).put(2L, k.row(2));
+        return c;
+    }
+
+    /** Apply a plan of these ops; the DONE line's counts {inserted, deleted, flagged, failed, seen}, seen -1 when the line
+     *  has four. Null: not exactly one DONE line of this kind. */
+    static int[] apply(K k, Context c, String... ops) {
+        String[] r = new String[ops.length + 2];
+        r[0] = "OK " + ops.length;
+        System.arraycopy(ops, 0, r, 1, ops.length);
+        r[r.length - 1] = "END";
+        DaemonSocket.reply = Arrays.asList(r);
+        DaemonSocket.sent.clear();
+        k.run(c);
+        if (DaemonSocket.sent.size() != 1 || !DaemonSocket.sent.get(0).startsWith(k.done)) return null;
+        String[] f = DaemonSocket.sent.get(0).substring(k.done.length()).trim().split("\t");
+        int[] n = {-1, -1, -1, -1, -1};
+        for (int i = 0; i < f.length; i++) n[i] = Integer.parseInt(f[i]);
+        return n;
+    }
+
+    static boolean is(int[] n, int ins, int del, int flg, int failed, int seen) {
+        return Arrays.equals(n, new int[]{ins, del, flg, failed, seen});
+    }
+
+    static String say(int[] n) {
+        return n == null ? "no DONE line" : "ins=" + n[0] + " del=" + n[1] + " flg=" + n[2] + " failed=" + n[3]
+                + (n[4] < 0 ? "" : " seen=" + n[4]);
+    }
+
+    public static void main(String[] a) {
+        for (K k : K.values()) {
+            String w = " " + k.word + ": ";
+            String[] plan = {k.op('d', 1), k.op('f', 2), k.op('i', 3), k.op('i', 4)};
+
+            // RF1: both ops refused, as in a session whose profile owns no SIM of the phone.
+            Context c = session(k);
+            c.cr.refused.add(k.read);
+            c.cr.refused.add(k.write);
+            AppOpsManager.modes.put(k.read, AppOpsManager.MODE_IGNORED);
+            AppOpsManager.modes.put(k.write, AppOpsManager.MODE_IGNORED);
+            int[] n = apply(k, c, plan);
+            check("RF1" + w + "a pass the phone refuses reports every op failed and nothing done", is(n, 0, 0, 0, 4, 0), say(n));
+            c = session(k);
+            c.cr.refused.add(k.write);
+            AppOpsManager.modes.put(k.write, AppOpsManager.MODE_IGNORED);
+            n = apply(k, c, plan);
+            check("RF1" + w + "a pass whose writes alone are refused reports every op failed", is(n, 0, 0, 0, 4, 0), say(n));
+
+            // RF2: the same refusal, met only by the writes themselves (the op check does not see it).
+            c = session(k);
+            c.cr.refused.add(k.read);
+            c.cr.refused.add(k.write);
+            n = apply(k, c, plan);
+            check("RF2" + w + "an insert whose answer ends in /0 is failed, not inserted",
+                    n != null && n[0] == 0 && n[3] >= 2 && n[4] == 0, say(n));
+
+            // RF3: only the look-up is refused. An empty answer is not "absent": a row already there must not double.
+            c = session(k);
+            c.cr.refused.add(k.read);
+            AppOpsManager.modes.put(k.read, AppOpsManager.MODE_IGNORED);
+            n = apply(k, c, k.op('i', 1));
+            check("RF3" + w + "a row already there is not inserted again when the look-up is refused",
+                    k.holds(c, 1) == 1 && is(n, 0, 0, 0, 1, 0), say(n) + ", copies " + k.holds(c, 1));
+
+            // RF4: the insert answers a row, and no look-up finds it afterwards.
+            c = session(k);
+            c.cr.hide = true;
+            n = apply(k, c, k.op('i', 3));
+            check("RF4" + w + "a row stored but not shown to this session is inserted, not failed and not seen", is(n, 1, 0, 0, 0, 0), say(n));
+            c = session(k);
+            c.cr.lose = true;
+            n = apply(k, c, k.op('i', 3));
+            check("RF4" + w + "a row that is gone right after its insert is not seen", is(n, 1, 0, 0, 0, 0), say(n));
+
+            // RF5: nothing refused. Everything is done and seen; the same inserts again double nothing and are seen again.
+            c = session(k);
+            n = apply(k, c, plan);
+            Map<String, String> two = c.cr.table(k.table).get(2L);
+            check("RF5" + w + "a pass that is allowed does every op and sees every insert", is(n, 2, 1, 1, 0, 2)
+                    && k.holds(c, 1) == 0 && k.holds(c, 3) == 1 && k.holds(c, 4) == 1
+                    && "1".equals(two.get(k == K.CALL ? "is_read" : "read")), say(n));
+            n = apply(k, c, k.op('i', 3), k.op('i', 4));
+            check("RF5" + w + "the same inserts again are found, not doubled, and seen", is(n, 0, 0, 0, 0, 2)
+                    && k.holds(c, 3) == 1 && k.holds(c, 4) == 1, say(n));
+
+            // RF6: a delete that moves nothing.
+            c = session(k);
+            c.cr.stuck = true;
+            n = apply(k, c, k.op('d', 1));
+            check("RF6" + w + "a delete that moves nothing while the row is still there is failed", is(n, 0, 0, 0, 1, 0), say(n));
+            n = apply(k, c, k.op('d', 5));
+            check("RF6" + w + "a delete of a row that is not there is no failure", is(n, 0, 0, 0, 0, 0), say(n));
+
+            // RF9: the refusal begins in the middle of a pass, before each question to the provider in turn. A delete that did
+            // not happen is failed: an empty answer to its look-up means "gone" only while the ops are still allowed.
+            for (int at = 0; at < 4; at++) {
+                Context b = session(k);
+                b.cr.in = at;
+                b.cr.then = () -> {
+                    b.cr.refused.add(k.read);
+                    b.cr.refused.add(k.write);
+                    AppOpsManager.modes.put(k.read, AppOpsManager.MODE_IGNORED);
+                    AppOpsManager.modes.put(k.write, AppOpsManager.MODE_IGNORED);
+                };
+                n = apply(k, b, k.op('d', 1), k.op('i', 3));
+                boolean still = k.holds(b, 1) == 1, added = k.holds(b, 3) == 1;
+                check("RF9" + w + "a delete that a refusal in the middle of the pass stopped is failed (question " + at + ")", n != null
+                        && (n[1] == 1) == !still && n[3] == (still ? 1 : 0) + (added ? 0 : 1), say(n) + ", row 1 still there " + still);
+                check("RF9" + w + "no insert is called seen that is not there (question " + at + ")", n != null
+                        && (added || (n[0] == 0 && n[4] == 0)), say(n) + ", row 3 there " + added);
+            }
+            // RF9: the refusal ends in the middle: the pass was refused at its start, so nothing is written.
+            Context e = session(k);
+            e.cr.refused.add(k.read);
+            e.cr.refused.add(k.write);
+            AppOpsManager.modes.put(k.read, AppOpsManager.MODE_IGNORED);
+            AppOpsManager.modes.put(k.write, AppOpsManager.MODE_IGNORED);
+            e.cr.in = 0;
+            e.cr.then = () -> { e.cr.refused.clear(); AppOpsManager.modes.clear(); };
+            n = apply(k, e, k.op('d', 1), k.op('i', 3));
+            check("RF9" + w + "a refusal that ends after the pass began: all failed, nothing written", is(n, 0, 0, 0, 2, 0)
+                    && k.holds(e, 3) == 0, say(n));
+        }
+
+        check("RF8 every log line holds five counts only", !android.util.Log.lines.isEmpty() && android.util.Log.lines.stream().allMatch(
+                l -> l.matches("rec (call|sms) plan: inserted [0-9]+, deleted [0-9]+, flagged [0-9]+, failed [0-9]+, seen [0-9]+")),
+                "a line of another form");
+        System.exit(fails == 0 ? 0 : 1);
+    }
+}
+EOF
+mkdir -p "$J/out"
+if ! "$JAVAC" -J-Djava.io.tmpdir="$W" -nowarn -encoding UTF-8 -d "$J/out" $(find "$J/src" -name '*.java') 2>"$J/javac.err"; then
+  no "RF0 the two appliers and their model provider did not compile: $(head -3 "$J/javac.err" | tr '\n' ' ')"
+else
+  EF=$FAIL
+  OUT=$("$JAVA" -Djava.io.tmpdir="$W" -cp "$J/out" com.nowhere.chooser.RefuseCases 2>&1); RC=$?
+  while IFS= read -r l; do
+    case "$l" in
+      "ok "*) ok "${l#ok }" ;;
+      "FAIL "*) no "${l#FAIL }" ;;
+      "") ;;
+      *) no "RF0 unexpected output: $l" ;;
+    esac
+  done <<< "$OUT"
+  if [ "$RC" != 0 ] && [ "$FAIL" = "$EF" ]; then no "RF0 the case run exited $RC with no failed case"; fi
+fi
 
 # --- C4, C5: the contact wiring, in the source -------------------------------------------------------------------
 echo "== C4 RecContactApply.java and C5 CredentialService.java wiring =="
@@ -1794,10 +2268,12 @@ m_uri=$(bline "$MRUN" '        Uri uri = Telephony.Mms.CONTENT_URI;')
 m_del=$(bline "$MRUN" '        for (RecMmsPlan.Op o : plan.deletes) {')
 m_flg=$(bline "$MRUN" '        for (RecMmsPlan.Op o : plan.flags) {')
 m_ins=$(bline "$MRUN" '        for (RecMmsPlan.Op o : plan.inserts) {')
-m_done=$(bline "$MRUN" '        DaemonSocket.roundTrip("REC-TEXT-PLAN-DONE\nmms\t" + ins + "\t" + del + "\t" + flg + "\t" + failed + "\n", 10_000);')
+m_ops=$(bline "$MRUN" '        if (!allowed(ctx)) {')
+m_seen=$(bline "$MRUN" '        for (RecMmsPlan.Op o : plan.inserts) if (Boolean.TRUE.equals(present(cr, uri, o))) seen++;')
+m_done=$(bline "$MRUN" '        DaemonSocket.roundTrip("REC-TEXT-PLAN-DONE\nmms\t" + ins + "\t" + del + "\t" + flg + "\t" + failed + "\t" + seen + "\n", 10_000);')
 m_close=$(printf '%s\n' "$MRUN" | awk -v d="$m_done" 'NR < d && /^        }$/ { n = NR } END { print n + 0 }')
-inorder "M10 RecMmsApply.run reads the mms plan, returns on null, grants, then deletes, flags, inserts, then REC-TEXT-PLAN-DONE" \
-        "$m_get" "$m_null" "$m_gw" "$m_gr" "$m_uri" "$m_del" "$m_flg" "$m_ins" "$m_close" "$m_done"
+inorder "M10 RecMmsApply.run reads the mms plan, returns on null, grants, checks its two ops, then deletes, flags, inserts, looks the inserts up, then REC-TEXT-PLAN-DONE" \
+        "$m_get" "$m_null" "$m_gw" "$m_gr" "$m_uri" "$m_ops" "$m_del" "$m_flg" "$m_ins" "$m_close" "$m_seen" "$m_done"
 n_mdone=$(grep -c 'roundTrip("REC-TEXT-PLAN-DONE' "$MAPPLY")
 n_mget=$(grep -c '("GET-REC-TEXT-PLAN' "$MAPPLY")
 n_msms=$(grep -c 'nsms' "$MAPPLY")
@@ -1810,9 +2286,10 @@ d_nul=$(bline "$MDEL" '                if (RecMmsPlan.text(o.mId) == null) {')
 d_cnt=$(bline "$MDEL" '                    int n = count(cr, uri, o);')
 d_many=$(bline "$MDEL" '                    if (n < 0 || n > 1) { failed++; continue; }')
 d_none=$(bline "$MDEL" '                    if (n == 0) continue;')
-d_del=$(bline "$MDEL" '                del += cr.delete(uri, RecMmsPlan.where(o), RecMmsPlan.args(o));')
+d_del=$(bline "$MDEL" '                int n = cr.delete(uri, RecMmsPlan.where(o), RecMmsPlan.args(o));')
+d_told=$(bline "$MDEL" '                if (n > 0) del += n; else if (!Boolean.FALSE.equals(present(cr, uri, o)) || !allowed(ctx)) failed++;')
 inorder "M10 a NULL-m_id delete is counted first, and more than one match (or no count) is a failure, not a delete" \
-        "$d_nul" "$d_cnt" "$d_many" "$d_none" "$d_del"
+        "$d_nul" "$d_cnt" "$d_many" "$d_none" "$d_del" "$d_told"
 COUNT=$(body "$MAPPLY" "    private static int count(ContentResolver cr, Uri uri, RecMmsPlan.Op o) {")
 WANT_COUNT=$(cat <<'PIN'
     private static int count(ContentResolver cr, Uri uri, RecMmsPlan.Op o) {
@@ -1842,17 +2319,17 @@ i_made=$(bline "$MINS" '            Uri made = null;')
 i_media=$(bline "$MINS" '                if (!"0".equals(o.media)) { failed++; continue; }')
 i_look=$(bline "$MINS" '                Boolean present = present(cr, uri, o);')
 i_unk=$(bline "$MINS" '                if (present == null) { failed++; continue; }')
-i_found=$(bline "$MINS" '                if (present) continue;')
-i_pdu=$(bline "$MINS" '                made = cr.insert(uri, pdu(ctx, o));')
-i_nopdu=$(bline "$MINS" '                if (made == null) { failed++; continue; }')
-i_kids=$(bline "$MINS" '                if (children(ctx, cr, ContentUris.parseId(made), o)) { ins++; made = null; continue; }')
-# the line right after the children call counts their failure (the catch holds a second `failed++;`)
-i_fail=0
-[ "$i_kids" -gt 0 ] && [ "$(printf '%s\n' "$MINS" | sed -n "$((i_kids+1))p")" = '                failed++;' ] && i_fail=$((i_kids+1))
+i_half=$(bline "$MINS" '                long id = present ? unfinished(cr, uri, o) : -1;')
+i_found=$(bline "$MINS" '                if (present && id < 0) continue;')
+i_text=$(bline "$MINS" '                if (!parts(ctx, cr, o)) { failed++; continue; }')
+i_pdu=$(bline "$MINS" '                    made = cr.insert(uri, pdu(ctx, o));')
+i_nopdu=$(bline "$MINS" '                    if (!TelIngest.stored(made)) { made = null; failed++; continue; }')
+i_kids=$(bline "$MINS" '                if (!finish(cr, id, o)) { failed++; continue; }')
+i_keep=$(bline "$MINS" '                made = null;')
 i_fin=$(bline "$MINS" '            } finally {')
 i_drop=$(bline "$MINS" '                if (made != null) drop(cr, made);')
-inorder "M10 the insert loop skips a media MMS, looks up before it inserts (an unknown look-up is a failure), then writes the pdu and its children" \
-        "$i_made" "$i_media" "$i_look" "$i_unk" "$i_found" "$i_pdu" "$i_nopdu" "$i_kids" "$i_fail" "$i_fin" "$i_drop"
+inorder "M10 the insert loop skips a media MMS, looks up before it inserts (an unknown look-up is a failure), then writes the text parts, the pdu, its addresses and the move of its parts" \
+        "$i_made" "$i_media" "$i_look" "$i_unk" "$i_half" "$i_found" "$i_text" "$i_pdu" "$i_nopdu" "$i_kids" "$i_keep" "$i_fin" "$i_drop"
 PRESENTM=$(body "$MAPPLY" "    private static Boolean present(ContentResolver cr, Uri uri, RecMmsPlan.Op o) {")
 WANT_PRESENTM=$(cat <<'PIN'
     private static Boolean present(ContentResolver cr, Uri uri, RecMmsPlan.Op o) {
@@ -1872,24 +2349,30 @@ DROP=$(body "$MAPPLY" "    private static void drop(ContentResolver cr, Uri made
 if [ "$(printf '%s\n' "$DROP" | sed -n 2p)" = '        try { cr.delete(made, null, null); } catch (Throwable ignore) {}' ]; then
   ok "M10 drop() deletes the inserted pdu row"
 else no "M10 drop() does not delete the inserted pdu row"; fi
-# The children: the addr rows, then one text/plain part a text; a failed write answers false (the loop drops the pdu).
-KIDS=$(body "$MAPPLY" "    private static boolean children(Context ctx, ContentResolver cr, long id, RecMmsPlan.Op o) {")
-k_addr=$(bline "$KIDS" '            if (cr.insert(addrUri, v) == null) return false;')
+# The parts: one text/plain part a text under the waiting id; then finish(): the addr rows, and the move of the parts last.
+PARTS=$(body "$MAPPLY" "    private static boolean parts(Context ctx, ContentResolver cr, RecMmsPlan.Op o) {")
+p_old=$(bline "$PARTS" '        cr.delete(WAITING_PARTS, null, null); // left by a pass that ended in the middle')
+p_bytes=$(bline "$PARTS" '            byte[] bytes = t == null ? new byte[0] : t.getBytes(java.nio.charset.StandardCharsets.UTF_8);')
+p_part=$(bline "$PARTS" '            if (!TelIngest.insertMmsPart(ctx, WAITING, k, "text/plain", "", bytes, TelSub.NO_SUB)) return false;')
+p_null=$(bline "$PARTS" '            if (t == null && !nullText(cr, k)) return false;')
+p_ok=$(bline "$PARTS" '        return true;')
+inorder "M10 a failed part write answers false; each text is one text/plain part with an empty name, non-null bytes and no sub (TelSub.NO_SUB), under the waiting id" \
+        "$p_old" "$p_bytes" "$p_part" "$p_null" "$p_ok"
+KIDS=$(body "$MAPPLY" "    private static boolean finish(ContentResolver cr, long id, RecMmsPlan.Op o) {")
+k_old=$(bline "$KIDS" '        cr.delete(addrUri, null, null); // left by a pass that ended in the middle')
 k_cs=$(bline "$KIDS" '            v.put("charset", 106);')
-k_bytes=$(bline "$KIDS" '            byte[] bytes = t == null ? new byte[0] : t.getBytes(java.nio.charset.StandardCharsets.UTF_8);')
-k_part=$(bline "$KIDS" '            if (!TelIngest.insertMmsPart(ctx, id, k, "text/plain", "", bytes, TelSub.NO_SUB)) return false;')
-k_null=$(bline "$KIDS" '            if (t == null && !nullText(cr, id, k)) return false;')
-k_ok=$(bline "$KIDS" '        return true;')
-inorder "M10 a failed addr or part write answers false, so the pdu row is deleted; each text is one text/plain part with an empty name, non-null bytes and no sub (TelSub.NO_SUB)" \
-        "$k_cs" "$k_addr" "$k_bytes" "$k_part" "$k_null" "$k_ok"
+k_addr=$(bline "$KIDS" '            if (!TelIngest.stored(cr.insert(addrUri, v))) return false;')
+k_move=$(bline "$KIDS" '        return cr.update(WAITING_PARTS, v, null, null) == want;')
+inorder "M10 a failed addr write or move answers false, so the pdu row is deleted; the parts move to the pdu last" \
+        "$k_old" "$k_cs" "$k_addr" "$k_move"
 n_parts=$(grep -c 'insertMmsPart(' "$MAPPLY")
 if [ "$n_parts" = 1 ]; then ok "M10 RecMmsApply writes its parts through one insertMmsPart call"; else no "M10 RecMmsApply calls insertMmsPart on $n_parts lines, not 1"; fi
-NULLT=$(body "$MAPPLY" "    private static boolean nullText(ContentResolver cr, long id, int k) {")
+NULLT=$(body "$MAPPLY" "    private static boolean nullText(ContentResolver cr, int k) {")
 WANT_NULLT=$(cat <<'PIN'
-    private static boolean nullText(ContentResolver cr, long id, int k) {
+    private static boolean nullText(ContentResolver cr, int k) {
         ContentValues v = new ContentValues();
         v.putNull("text");
-        return cr.update(Uri.parse("content://mms/" + id + "/part"), v, "seq=?", new String[]{ String.valueOf(k) }) == 1;
+        return cr.update(WAITING_PARTS, v, "seq=?", new String[]{ String.valueOf(k) }) == 1;
     }
 PIN
 )
@@ -1909,11 +2392,513 @@ if [ "$n_pcols" = 10 ]; then ok "M10 the pdu row holds the seven wire columns, m
 else no "M10 the pdu row holds $n_pcols of its ten columns"; fi
 MLOGS=$(grep -F 'android.util.Log' "$MAPPLY")
 if [ "$MLOGS" = '        android.util.Log.i("NowhereChooser", "rec mms plan: inserted " + ins + ", deleted " + del + ", flagged " + flg' ]; then
-  ok "M10 RecMmsApply logs one line, its four counts only"
+  ok "M10 RecMmsApply logs one line, its counts only"
 else no "M10 RecMmsApply logs something other than its one counts line"; fi
 n_tsig=$(grep -cxF '    static boolean insertMmsPart(Context ctx, long mid, int seq, String ct, String name, byte[] data, int sub) {' "$TELI")
 if [ "$n_tsig" = 1 ]; then ok "M10 TelIngest.insertMmsPart is package-private, with the seven-parameter signature RecMmsApply calls"
 else no "M10 TelIngest.insertMmsPart is not the package-private method RecMmsApply calls"; fi
+
+# --- RF1-RF10: the MMS applier under javac, against a provider that can refuse or stop ---------------------------
+# The stand-in ContentResolver is a model of the MMS provider. It answers a caller whose app-op is
+# refused as Android's ContentProvider does: a query an EMPTY cursor, an insert the uri with /0 at its end, a delete or
+# an update 0, and never an exception. Every session whose profile owns no SIM of the phone runs like that (#158 sets
+# no_outgoing_calls and no_sms). TelIngest's part writers and its test of an insert's
+# answer are the shipped text, cut by name.
+echo "== RecMmsApply under javac, against a provider that can refuse or stop =="
+J=$(mktemp -d -p "$W")
+mkdir -p "$J/src/android/content" "$J/src/android/database" "$J/src/android/net" "$J/src/android/provider" \
+         "$J/src/android/os" "$J/src/android/app" "$J/src/android/util" "$J/src/com/nowhere/chooser"
+cp "$MPLAN" "$MAPPLY" "$J/src/com/nowhere/chooser/"
+{
+  cat <<'EOF'
+package com.nowhere.chooser;
+import android.content.ContentValues;
+import android.content.Context;
+import android.net.Uri;
+final class TelIngest {
+    static void ensureSmsWrite(Context ctx) {}
+    static void ensureSmsRead(Context ctx) {}
+    /** For an applier that files a merged message under a SIM this session sees: here it sees none. */
+    static int recordSub(Context ctx) { return TelSub.NO_SUB; }
+EOF
+  body "$TELI" "    static boolean insertMmsPart(Context ctx, long mid, int seq, String ct, String name, byte[] data, int sub) {"
+  body "$TELI" "    static boolean stored(Uri u) {"
+  body "$TELI" "    private static Uri insertChild(Context ctx, Uri uri, ContentValues v, int sub) {"
+  echo "}"
+} > "$J/src/com/nowhere/chooser/TelIngest.java"
+cat > "$J/src/com/nowhere/chooser/Helpers.java" <<'EOF'
+package com.nowhere.chooser;
+final class TelSub { static final int NO_SUB = -1; }
+final class MmsText { static boolean storedAsText(String ct) { return ct.startsWith("text/"); } }
+final class MmsIngestPlan { static boolean tagChildren(int sub) { return sub >= 0; } }
+EOF
+cat > "$J/src/android/net/Uri.java" <<'EOF'
+package android.net;
+public final class Uri {
+    final String s;
+    private Uri(String s) { this.s = s; }
+    public static Uri parse(String s) { return new Uri(s); }
+    @Override public String toString() { return s; }
+}
+EOF
+cat > "$J/src/android/content/ContentUris.java" <<'EOF'
+package android.content;
+import android.net.Uri;
+public final class ContentUris {
+    public static long parseId(Uri u) { String s = u.toString(); return Long.parseLong(s.substring(s.lastIndexOf('/') + 1)); }
+}
+EOF
+cat > "$J/src/android/content/ContentValues.java" <<'EOF'
+package android.content;
+import java.util.LinkedHashMap;
+import java.util.Map;
+public final class ContentValues {
+    public final Map<String, Object> m = new LinkedHashMap<>();
+    public ContentValues() {}
+    public ContentValues(ContentValues o) { m.putAll(o.m); }
+    public void put(String k, String v) { m.put(k, v); }
+    public void put(String k, Long v) { m.put(k, v); }
+    public void put(String k, Integer v) { m.put(k, v); }
+    public void putNull(String k) { m.put(k, null); }
+}
+EOF
+cat > "$J/src/android/os/Process.java" <<'EOF'
+package android.os;
+public final class Process { public static int myUid() { return 1010123; } }
+EOF
+cat > "$J/src/android/util/Log.java" <<'EOF'
+package android.util;
+public final class Log {
+    public static final java.util.List<String> lines = new java.util.ArrayList<>();
+    public static int i(String t, String m) { lines.add(m); return 0; }
+    public static int w(String t, String m, Throwable e) { lines.add(m); return 0; }
+}
+EOF
+cat > "$J/src/android/database/Cursor.java" <<'EOF'
+package android.database;
+public interface Cursor extends java.io.Closeable {
+    boolean moveToFirst();
+    int getCount();
+    long getLong(int col);
+    @Override void close();
+}
+EOF
+cat > "$J/src/android/app/AppOpsManager.java" <<'EOF'
+package android.app;
+public class AppOpsManager {
+    public static final int MODE_ALLOWED = 0, MODE_IGNORED = 1, MODE_ERRORED = 2, MODE_DEFAULT = 3;
+    public static final String OPSTR_READ_CALL_LOG = "android:read_call_log", OPSTR_WRITE_CALL_LOG = "android:write_call_log",
+            OPSTR_READ_SMS = "android:read_sms", OPSTR_WRITE_SMS = "android:write_sms";
+    /** The mode the check answers for an op; an op not named is allowed. */
+    public static final java.util.Map<String, Integer> modes = new java.util.HashMap<>();
+    public int unsafeCheckOpNoThrow(String op, int uid, String pkg) {
+        if (uid != android.os.Process.myUid() || !"com.nowhere.chooser".equals(pkg)) return MODE_ERRORED;
+        return modes.getOrDefault(op, MODE_ALLOWED);
+    }
+}
+EOF
+cat > "$J/src/android/provider/Telephony.java" <<'EOF'
+package android.provider;
+public final class Telephony {
+    public static final class Mms {
+        public static final android.net.Uri CONTENT_URI = android.net.Uri.parse("content://mms");
+        public static final String _ID = "_id";
+    }
+    public static final class Threads {
+        public static long getOrCreateThreadId(android.content.Context c, java.util.Set<String> r) { return 7; }
+    }
+}
+EOF
+cat > "$J/src/android/content/ContentResolver.java" <<'EOF'
+package android.content;
+import android.database.Cursor;
+import android.net.Uri;
+import java.util.HashSet;
+import java.util.Iterator;
+import java.util.LinkedHashMap;
+import java.util.Map;
+import java.util.Set;
+import java.util.TreeMap;
+/** The tables pdu, addr and part. A row is its columns, each the text the provider stores, or null. */
+public class ContentResolver {
+    public final Map<String, TreeMap<Long, Map<String, String>>> tables = new TreeMap<>();
+    public long next = 100;
+    /** The ops Android refuses to this caller, by name. */
+    public final Set<String> refused = new HashSet<>();
+    /** A table every insert into which is refused, whatever the ops say. */
+    public String refuseInto;
+    /** A row inserted from now on is stored and not shown to this reader. */
+    public boolean hide;
+    /** A delete answers 0 and moves nothing. */
+    public boolean stuck;
+
+    public TreeMap<Long, Map<String, String>> table(String t) { return tables.computeIfAbsent(t, k -> new TreeMap<>()); }
+
+    private static String[] path(Uri u) { return u.toString().substring("content://".length()).split("/"); }
+
+    private static String name(Uri u) {
+        String[] p = path(u);
+        return p.length < 3 ? "pdu" : p[2];
+    }
+
+    /** The row id in content://mms/N, or the message id in content://mms/N/addr and /part. */
+    private static String id(Uri u) { String[] p = path(u); return p.length > 1 ? p[1] : null; }
+
+    /** Before this many more questions to the provider, run this once: a refusal that begins or ends in the middle of a pass. */
+    public int in = -1;
+    public Runnable then;
+    /** The app was stopped: nothing it asks after that happens. */
+    public boolean dead;
+
+    private boolean refused(Uri u, String rw) {
+        if (in >= 0 && in-- == 0) then.run();
+        if (dead) throw new IllegalStateException("the app was stopped");
+        return refused.contains("android:" + rw + "_sms");
+    }
+
+    private static boolean match(Uri u, long rowId, Map<String, String> r, String sel, String[] args) {
+        String t = name(u), id = id(u);
+        if (id != null && t.equals("pdu") && !id.equals(Long.toString(rowId))) return false;
+        if (id != null && t.equals("addr") && !id.equals(r.get("msg_id"))) return false;
+        if (id != null && t.equals("part") && !id.equals(r.get("mid"))) return false;
+        if (sel == null) return true;
+        int a = 0;
+        for (String c : sel.split(" AND ")) {
+            if (c.endsWith(" IS NULL")) {
+                if (r.get(c.substring(0, c.length() - 8)) != null) return false;
+            } else if (c.endsWith("=?")) {
+                if (!args[a++].equals(r.get(c.substring(0, c.length() - 2)))) return false;
+            } else throw new IllegalArgumentException("selection");
+        }
+        return true;
+    }
+
+    public Cursor query(Uri u, String[] proj, String sel, String[] args, String sort) {
+        int n = 0;
+        long first = -1;
+        if (!refused(u, "read"))
+            for (Map.Entry<Long, Map<String, String>> e : table(name(u)).entrySet())
+                if (!e.getValue().containsKey("hidden") && match(u, e.getKey(), e.getValue(), sel, args) && n++ == 0) first = e.getKey();
+        final int rows = n;
+        final long id0 = first;
+        return new Cursor() {
+            public boolean moveToFirst() { return rows > 0; }
+            public int getCount() { return rows; }
+            public long getLong(int col) { return id0; }
+            public void close() {}
+        };
+    }
+
+    public Uri insert(Uri u, ContentValues v) {
+        String t = name(u);
+        if (refused(u, "write") || t.equals(refuseInto)) return Uri.parse(u + "/0");
+        Map<String, String> r = new LinkedHashMap<>();
+        for (Map.Entry<String, Object> e : v.m.entrySet()) r.put(e.getKey(), e.getValue() == null ? null : e.getValue().toString());
+        if (t.equals("addr")) r.put("msg_id", id(u));
+        if (hide && !t.equals("addr") && !t.equals("part")) r.put("hidden", "1");
+        next++;
+        table(t).put(next, r);
+        return Uri.parse((t.equals("addr") || t.equals("part") ? "content://mms/" + t : u.toString()) + "/" + next);
+    }
+
+    public int update(Uri u, ContentValues v, String sel, String[] args) {
+        if (refused(u, "write")) return 0;
+        int n = 0;
+        for (Map.Entry<Long, Map<String, String>> e : table(name(u)).entrySet()) {
+            if (!match(u, e.getKey(), e.getValue(), sel, args)) continue;
+            for (Map.Entry<String, Object> x : v.m.entrySet())
+                e.getValue().put(x.getKey(), x.getValue() == null ? null : x.getValue().toString());
+            n++;
+        }
+        return n;
+    }
+
+    public int delete(Uri u, String sel, String[] args) {
+        if (refused(u, "write") || stuck) return 0;
+        int n = 0;
+        for (Iterator<Map.Entry<Long, Map<String, String>>> it = table(name(u)).entrySet().iterator(); it.hasNext(); ) {
+            Map.Entry<Long, Map<String, String>> e = it.next();
+            if (!match(u, e.getKey(), e.getValue(), sel, args)) continue;
+            it.remove();
+            n++;
+            if (!name(u).equals("pdu")) continue;
+            String id = Long.toString(e.getKey());
+            table("addr").values().removeIf(r -> id.equals(r.get("msg_id")));
+            table("part").values().removeIf(r -> id.equals(r.get("mid")));
+        }
+        return n;
+    }
+
+    public java.io.OutputStream openOutputStream(Uri u) throws java.io.FileNotFoundException {
+        throw new java.io.FileNotFoundException("text parts only");
+    }
+}
+EOF
+cat > "$J/src/android/content/Context.java" <<'EOF'
+package android.content;
+public class Context {
+    public final ContentResolver cr = new ContentResolver();
+    public ContentResolver getContentResolver() { return cr; }
+    @SuppressWarnings("unchecked")
+    public <T> T getSystemService(Class<T> k) { return (T) new android.app.AppOpsManager(); }
+    public String getPackageName() { return "com.nowhere.chooser"; }
+}
+EOF
+cat > "$J/src/com/nowhere/chooser/DaemonSocket.java" <<'EOF'
+package com.nowhere.chooser;
+import java.util.ArrayList;
+import java.util.List;
+final class DaemonSocket {
+    static List<String> reply;
+    static final List<String> sent = new ArrayList<>();
+    static List<String> roundTripLinesOrNull(String msg, int cap) { return reply; }
+    static String roundTrip(String msg, int cap) { sent.add(msg); return "OK\n"; }
+}
+EOF
+cat > "$J/src/com/nowhere/chooser/RefuseCases.java" <<'EOF'
+package com.nowhere.chooser;
+
+import android.app.AppOpsManager;
+import android.content.Context;
+import java.util.Arrays;
+import java.util.LinkedHashMap;
+import java.util.Map;
+
+public class RefuseCases {
+    static int fails = 0;
+
+    static void check(String label, boolean cond, String got) {
+        if (cond) System.out.println("ok " + label);
+        else { System.out.println("FAIL " + label + " -- got " + got); fails++; }
+    }
+
+    /** The kind: the log line's word, the provider's table, the DONE line's start and the two ops. */
+    enum K {
+        MMS("mms", "pdu", "REC-TEXT-PLAN-DONE\nmms\t", AppOpsManager.OPSTR_READ_SMS, AppOpsManager.OPSTR_WRITE_SMS);
+
+        final String word, table, done, read, write;
+
+        K(String word, String table, String done, String read, String write) {
+            this.word = word; this.table = table; this.done = done; this.read = read; this.write = write;
+        }
+
+        void run(Context c) { RecMmsApply.run(c); }
+
+        /** One op line for record n; an f carries read and seen set. */
+        String op(char k, int n) {
+            String fl = k == 'f' ? "1" : "0";
+            return k + "\t6d" + (30 + n) + "\t1\t" + (1000 + n) + "\t0\t" + fl + "\t" + fl + "\t0\t137:2b3135,151:x\t" + (n == 4 ? "686f,-" : "686f") + "\t0";
+        }
+
+        /** Record n as the provider stores it, unread. */
+        Map<String, String> row(int n) {
+            return cols("m_id", "m" + n, "msg_box", "1", "date", "" + (1000 + n), "date_sent", "0", "read", "0", "seen", "0", "locked", "0");
+        }
+
+        long holds(Context c, int n) {
+            return c.cr.table(table).values().stream().filter(r -> ("" + (1000 + n)).equals(r.get("date"))).count();
+        }
+    }
+
+    /** How many rows of table t belong to message 4, whose row id they hold in col. */
+    static long children(Context c, String t, String col) {
+        long n = 0;
+        for (Map.Entry<Long, Map<String, String>> e : c.cr.table("pdu").entrySet())
+            if ("1004".equals(e.getValue().get("date")))
+                for (Map<String, String> r : c.cr.table(t).values()) if (e.getKey().toString().equals(r.get(col))) n++;
+        return n;
+    }
+
+    static Map<String, String> cols(String... kv) {
+        Map<String, String> m = new LinkedHashMap<>();
+        for (int i = 0; i < kv.length; i += 2) m.put(kv[i], kv[i + 1]);
+        return m;
+    }
+
+    /** A session whose provider holds records 1 and 2, with nothing refused. */
+    static Context session(K k) {
+        AppOpsManager.modes.clear();
+        Context c = new Context();
+        c.cr.table(k.table).put(1L, k.row(1));
+        c.cr.table(k.table).put(2L, k.row(2));
+        return c;
+    }
+
+    /** Apply a plan of these ops; the DONE line's counts {inserted, deleted, flagged, failed, seen}, seen -1 when the line
+     *  has four. Null: not exactly one DONE line of this kind. */
+    static int[] apply(K k, Context c, String... ops) {
+        String[] r = new String[ops.length + 2];
+        r[0] = "OK " + ops.length;
+        System.arraycopy(ops, 0, r, 1, ops.length);
+        r[r.length - 1] = "END";
+        DaemonSocket.reply = Arrays.asList(r);
+        DaemonSocket.sent.clear();
+        k.run(c);
+        if (DaemonSocket.sent.size() != 1 || !DaemonSocket.sent.get(0).startsWith(k.done)) return null;
+        String[] f = DaemonSocket.sent.get(0).substring(k.done.length()).trim().split("\t");
+        int[] n = {-1, -1, -1, -1, -1};
+        for (int i = 0; i < f.length; i++) n[i] = Integer.parseInt(f[i]);
+        return n;
+    }
+
+    static boolean is(int[] n, int ins, int del, int flg, int failed, int seen) {
+        return Arrays.equals(n, new int[]{ins, del, flg, failed, seen});
+    }
+
+    static String say(int[] n) {
+        return n == null ? "no DONE line" : "ins=" + n[0] + " del=" + n[1] + " flg=" + n[2] + " failed=" + n[3]
+                + (n[4] < 0 ? "" : " seen=" + n[4]);
+    }
+
+    public static void main(String[] a) {
+        for (K k : K.values()) {
+            String w = " " + k.word + ": ";
+            String[] plan = {k.op('d', 1), k.op('f', 2), k.op('i', 3), k.op('i', 4)};
+
+            // RF1: both ops refused, as in a session whose profile owns no SIM of the phone.
+            Context c = session(k);
+            c.cr.refused.add(k.read);
+            c.cr.refused.add(k.write);
+            AppOpsManager.modes.put(k.read, AppOpsManager.MODE_IGNORED);
+            AppOpsManager.modes.put(k.write, AppOpsManager.MODE_IGNORED);
+            int[] n = apply(k, c, plan);
+            check("RF1" + w + "a pass the phone refuses reports every op failed and nothing done", is(n, 0, 0, 0, 4, 0), say(n));
+            c = session(k);
+            c.cr.refused.add(k.write);
+            AppOpsManager.modes.put(k.write, AppOpsManager.MODE_IGNORED);
+            n = apply(k, c, plan);
+            check("RF1" + w + "a pass whose writes alone are refused reports every op failed", is(n, 0, 0, 0, 4, 0), say(n));
+
+            // RF2: the same refusal, met only by the writes themselves (the op check does not see it).
+            c = session(k);
+            c.cr.refused.add(k.read);
+            c.cr.refused.add(k.write);
+            n = apply(k, c, plan);
+            check("RF2" + w + "an insert whose answer ends in /0 is failed, not inserted",
+                    n != null && n[0] == 0 && n[3] >= 2 && n[4] == 0, say(n));
+
+            // RF3: only the look-up is refused. An empty answer is not "absent": a row already there must not double.
+            c = session(k);
+            c.cr.refused.add(k.read);
+            AppOpsManager.modes.put(k.read, AppOpsManager.MODE_IGNORED);
+            n = apply(k, c, k.op('i', 1));
+            check("RF3" + w + "a row already there is not inserted again when the look-up is refused",
+                    k.holds(c, 1) == 1 && is(n, 0, 0, 0, 1, 0), say(n) + ", copies " + k.holds(c, 1));
+
+            // RF4: the insert answers a row, and no look-up finds it afterwards.
+            c = session(k);
+            c.cr.hide = true;
+            n = apply(k, c, k.op('i', 3));
+            check("RF4" + w + "a row stored but not shown to this session is inserted, not failed and not seen", is(n, 1, 0, 0, 0, 0), say(n));
+            // RF5: nothing refused. Everything is done and seen; the same inserts again double nothing and are seen again.
+            c = session(k);
+            n = apply(k, c, plan);
+            Map<String, String> two = c.cr.table(k.table).get(2L);
+            check("RF5" + w + "a pass that is allowed does every op and sees every insert", is(n, 2, 1, 1, 0, 2)
+                    && k.holds(c, 1) == 0 && k.holds(c, 3) == 1 && k.holds(c, 4) == 1
+                    && "1".equals(two.get("read")), say(n));
+            n = apply(k, c, k.op('i', 3), k.op('i', 4));
+            check("RF5" + w + "the same inserts again are found, not doubled, and seen", is(n, 0, 0, 0, 0, 2)
+                    && k.holds(c, 3) == 1 && k.holds(c, 4) == 1, say(n));
+
+            // RF6: a delete that moves nothing.
+            c = session(k);
+            c.cr.stuck = true;
+            n = apply(k, c, k.op('d', 1));
+            check("RF6" + w + "a delete that moves nothing while the row is still there is failed", is(n, 0, 0, 0, 1, 0), say(n));
+            n = apply(k, c, k.op('d', 5));
+            check("RF6" + w + "a delete of a row that is not there is no failure", is(n, 0, 0, 0, 0, 0), say(n));
+
+            // RF9: the refusal begins in the middle of a pass, before each question to the provider in turn. A delete that did
+            // not happen is failed: an empty answer to its look-up means "gone" only while the ops are still allowed.
+            for (int at = 0; at < 4; at++) {
+                Context b = session(k);
+                b.cr.in = at;
+                b.cr.then = () -> {
+                    b.cr.refused.add(k.read);
+                    b.cr.refused.add(k.write);
+                    AppOpsManager.modes.put(k.read, AppOpsManager.MODE_IGNORED);
+                    AppOpsManager.modes.put(k.write, AppOpsManager.MODE_IGNORED);
+                };
+                n = apply(k, b, k.op('d', 1), k.op('i', 3));
+                boolean still = k.holds(b, 1) == 1, added = k.holds(b, 3) == 1;
+                check("RF9" + w + "a delete that a refusal in the middle of the pass stopped is failed (question " + at + ")", n != null
+                        && (n[1] == 1) == !still && n[3] == (still ? 1 : 0) + (added ? 0 : 1), say(n) + ", row 1 still there " + still);
+                check("RF9" + w + "no insert is called seen that is not there (question " + at + ")", n != null
+                        && (added || (n[0] == 0 && n[4] == 0)), say(n) + ", row 3 there " + added);
+            }
+            // RF9: the refusal ends in the middle: the pass was refused at its start, so nothing is written.
+            Context e = session(k);
+            e.cr.refused.add(k.read);
+            e.cr.refused.add(k.write);
+            AppOpsManager.modes.put(k.read, AppOpsManager.MODE_IGNORED);
+            AppOpsManager.modes.put(k.write, AppOpsManager.MODE_IGNORED);
+            e.cr.in = 0;
+            e.cr.then = () -> { e.cr.refused.clear(); AppOpsManager.modes.clear(); };
+            n = apply(k, e, k.op('d', 1), k.op('i', 3));
+            check("RF9" + w + "a refusal that ends after the pass began: all failed, nothing written", is(n, 0, 0, 0, 2, 0)
+                    && k.holds(e, 3) == 0, say(n));
+        }
+
+        // RF2 for a message with no address and no text: no child row is there to fail in its place.
+        Context bare = session(K.MMS);
+        bare.cr.refused.add(K.MMS.read);
+        bare.cr.refused.add(K.MMS.write);
+        int[] m = apply(K.MMS, bare, "i\t6d33\t1\t1003\t0\t0\t0\t0\t.\t.\t0");
+        check("RF2 mms: a refused message with no address and no text is failed, not inserted", is(m, 0, 0, 0, 1, 0), say(m));
+
+        // RF7: the pdu row lands and a child row does not.
+        for (String t : new String[]{"addr", "part"}) {
+            Context c = session(K.MMS);
+            c.cr.refuseInto = t;
+            int[] n = apply(K.MMS, c, K.MMS.op('i', 3));
+            check("RF7 mms: a refused " + t + " insert fails the message, and no row of it stays", is(n, 0, 0, 0, 1, 0)
+                    && K.MMS.holds(c, 3) == 0, say(n) + ", rows " + K.MMS.holds(c, 3));
+        }
+
+        // RF10: the app is stopped in the middle of a pass, at every question to the provider in turn. The message has two
+        // addresses and two texts.
+        for (int at = 0; at < 18; at++) {
+            Context c = session(K.MMS);
+            c.cr.in = at;
+            c.cr.then = () -> c.cr.dead = true;
+            apply(K.MMS, c, K.MMS.op('i', 4));
+            c.cr.dead = false;
+            c.cr.in = -1;
+            long rows = K.MMS.holds(c, 4), parts = children(c, "part", "mid");
+            check("RF10 mms: stopped at question " + at + ", the message is absent, without a part, or whole",
+                    rows == 0 || (rows == 1 && (parts == 0 || parts == 2)), "rows " + rows + ", parts " + parts);
+            int[] n = apply(K.MMS, c, K.MMS.op('i', 4));
+            parts = children(c, "part", "mid");
+            long addrs = children(c, "addr", "msg_id");
+            check("RF10 mms: the pass after a stop at question " + at + " leaves it whole, once", K.MMS.holds(c, 4) == 1
+                    && parts == 2 && addrs == 2 && c.cr.table("part").size() == 2 && n != null && n[3] == 0 && n[4] == 1,
+                    say(n) + ", rows " + K.MMS.holds(c, 4) + ", parts " + parts + " of " + c.cr.table("part").size() + ", addresses " + addrs);
+        }
+
+        check("RF8 every log line holds five counts only", !android.util.Log.lines.isEmpty() && android.util.Log.lines.stream().allMatch(
+                l -> l.equals("mms part") || l.matches("rec mms plan: inserted [0-9]+, deleted [0-9]+, flagged [0-9]+, failed [0-9]+, seen [0-9]+")),
+                "a line of another form");
+        System.exit(fails == 0 ? 0 : 1);
+    }
+}
+EOF
+mkdir -p "$J/out"
+if ! "$JAVAC" -J-Djava.io.tmpdir="$W" -nowarn -encoding UTF-8 -d "$J/out" $(find "$J/src" -name '*.java') 2>"$J/javac.err"; then
+  no "RF0 the applier and its model provider did not compile: $(head -3 "$J/javac.err" | tr '\n' ' ')"
+else
+  EF=$FAIL
+  OUT=$("$JAVA" -Djava.io.tmpdir="$W" -cp "$J/out" com.nowhere.chooser.RefuseCases 2>&1); RC=$?
+  while IFS= read -r l; do
+    case "$l" in
+      "ok "*) ok "${l#ok }" ;;
+      "FAIL "*) no "${l#FAIL }" ;;
+      "") ;;
+      *) no "RF0 unexpected output: $l" ;;
+    esac
+  done <<< "$OUT"
+  if [ "$RC" != 0 ] && [ "$FAIL" = "$EF" ]; then no "RF0 the case run exited $RC with no failed case"; fi
+fi
 
 # --- M11: CredentialService runs the MMS apply right after the SMS apply -----------------------------------------
 echo "== M11 CredentialService.java wiring =="
@@ -1937,7 +2922,7 @@ if [ "$MUTATE" = yes ]; then
     rm -rf "$M/src"; mkdir -p "$M/src"
     for f in RecCallPlan.java RecCallApply.java CredentialService.java RecSmsPlan.java RecSmsApply.java \
              RecContactPlan.java RecContactApply.java RecEventPlan.java RecEventApply.java RecMmsPlan.java \
-             RecMmsApply.java TelIngest.java; do
+             RecMmsApply.java TelIngest.java RecWrite.java; do
       cp "$SRC/$f" "$M/src/$f" || { no "MUTATION BROKEN (no $f to copy): $1"; return; }
     done
     if ! perl -0pe "$3" "$SRC/$2" > "$M/src/$2" 2>"$M/err"; then no "MUTATION BROKEN (perl): $1"; return; fi
@@ -1975,10 +2960,53 @@ if [ "$MUTATE" = yes ]; then
          's/\n                Boolean present = present\(cr, uri, o\);\n                if \(present == null\) \{ failed\+\+; continue; \}\n                if \(present\) continue;//' \
          'S5 the insert loop looks up before it inserts'
   mutate "SM5 REC-TEXT-PLAN-DONE sent inside the insert loop" RecSmsApply.java \
-         's/(\n                if \(cr\.insert\(uri, v\) != null\) ins\+\+; else failed\+\+;)(.*?)\n        (DaemonSocket\.roundTrip\("REC-TEXT-PLAN-DONE[^\n]*)/$1\n                $3$2/s' \
+         's/(\n                if \(RecWrite\.row\(cr\.insert\(uri, v\)\)\) ins\+\+; else failed\+\+;)(.*?)\n        (DaemonSocket\.roundTrip\("REC-TEXT-PLAN-DONE[^\n]*)/$1\n                $3$2/s' \
          'S5 RecSmsApply.run reads the sms plan'
   mutate "SM6 the SMS plan applied in the live branch" CredentialService.java \
          's/if \(!live\) RecSmsApply\.run\(this\);/if (live) RecSmsApply.run(this);/' 'S5 CredentialService runs RecSmsApply.run only when not live'
+
+  # The answers of a phone that refuses. One planted fault a guard; each applier holds its own guards.
+  mutate "RW1 a refused op read as allowed" RecWrite.java \
+         's/\n +if \(m == AppOpsManager\.MODE_IGNORED \|\| m == AppOpsManager\.MODE_ERRORED\) return false;//' \
+         'RF3 call: a row already there is not inserted again'
+  mutate "RW2 an answer that ends in /0 taken for a row" RecWrite.java \
+         's/parseId\(u\) > 0/parseId(u) >= 0/' 'RF2 call: an insert whose answer ends in /0'
+  mutate "RW3 the call pass does not ask about its read op" RecCallApply.java \
+         's/AppOpsManager\.OPSTR_READ_CALL_LOG, //' \
+         'RF3 call: a row already there is not inserted again'
+  mutate "RW4 the sms pass does not ask about its read op" RecSmsApply.java \
+         's/AppOpsManager\.OPSTR_READ_SMS, //' \
+         'RF3 sms: a row already there is not inserted again'
+  mutate "RW6 the call pass does not ask about its write op" RecCallApply.java \
+         's/, AppOpsManager\.OPSTR_WRITE_CALL_LOG\)/)/' \
+         'RF1 call: a pass whose writes alone are refused'
+  mutate "RW7 the sms pass does not ask about its write op" RecSmsApply.java \
+         's/, AppOpsManager\.OPSTR_WRITE_SMS\)/)/' \
+         'RF1 sms: a pass whose writes alone are refused'
+  mutate "RW9 any answer to a call insert taken for a row" RecCallApply.java \
+         's/RecWrite\.row\(cr\.insert\(uri, v\)\)/cr.insert(uri, v) != null/' \
+         'RF2 call: an insert whose answer ends in /0'
+  mutate "RW10 any answer to an SMS insert taken for a row" RecSmsApply.java \
+         's/RecWrite\.row\(cr\.insert\(uri, v\)\)/cr.insert(uri, v) != null/' \
+         'RF2 sms: an insert whose answer ends in /0'
+  mutate "RW14 the call DONE line says seen without a look-up" RecCallApply.java \
+         's/"\\t" \+ seen \+ "\\n"/"\\t" + ins + "\\n"/' \
+         'RF4 call: a row stored but not shown'
+  mutate "RW15 the sms DONE line says seen without a look-up" RecSmsApply.java \
+         's/"\\t" \+ seen \+ "\\n"/"\\t" + ins + "\\n"/' \
+         'RF4 sms: a row stored but not shown'
+  mutate "RW17 a call delete that moved nothing not looked up" RecCallApply.java \
+         's/!Boolean\.FALSE\.equals\(present\(cr, uri, o\)\)\n +\|\| //' \
+         'RF6 call: a delete that moves nothing'
+  mutate "RW18 a sms delete that moved nothing not looked up" RecSmsApply.java \
+         's/!Boolean\.FALSE\.equals\(present\(cr, uri, o\)\)\n +\|\| //' \
+         'RF6 sms: a delete that moves nothing'
+  mutate "RW20 a call delete does not ask again whether the phone still answers" RecCallApply.java \
+         's/\n +\|\| !(RecWrite\.)?allowed\(ctx[^\n]*\)\) failed\+\+;/) failed++;/' \
+         'RF9 call: a delete that a refusal in the middle'
+  mutate "RW21 a sms delete does not ask again whether the phone still answers" RecSmsApply.java \
+         's/\n +\|\| !(RecWrite\.)?allowed\(ctx[^\n]*\)\) failed\+\+;/) failed++;/' \
+         'RF9 sms: a delete that a refusal in the middle'
 
   mutate "C6 the contact op's k not checked" RecContactPlan.java \
          's/\n            if \(rows\.size\(\) != k\) return null;//' 'C2 an r with an extra + line is null'
@@ -2025,12 +3053,46 @@ if [ "$MUTATE" = yes ]; then
          's/return "-"\.equals\(s\) \|\| INT/return "-".equals(s) || "?".equals(s) || INT/' 'M8 a ? in field 2 is null'
   mutate "M14 a NULL m_id as =?" RecMmsPlan.java \
          's/v\[k\] == null \? " IS NULL" : "=\?"/"=?"/' 'M9 a NULL m_id is m_id IS NULL'
+  # A message that is not written, or not whole. One planted fault a guard.
+  mutate "RW5 the mms pass does not ask about its read op" RecMmsApply.java \
+         's/AppOpsManager\.OPSTR_READ_SMS, //' \
+         'RF3 mms: a row already there is not inserted again'
+  mutate "RW8 the mms pass does not ask about its write op" RecMmsApply.java \
+         's/, AppOpsManager\.OPSTR_WRITE_SMS \}/ }/' \
+         'RF1 mms: a pass whose writes alone are refused'
+  mutate "RW11 any answer to a pdu insert taken for a row" RecMmsApply.java \
+         's/if \(!TelIngest\.stored\(made\)\)/if (made == null)/' \
+         'RF2 mms: a refused message with no address and no text'
+  mutate "RW12 any answer to an addr insert taken for a row" RecMmsApply.java \
+         's/!TelIngest\.stored\(cr\.insert\(addrUri, v\)\)/cr.insert(addrUri, v) == null/' \
+         'RF7 mms: a refused addr insert'
+  mutate "RW16 the mms DONE line says seen without a look-up" RecMmsApply.java \
+         's/"\\t" \+ seen \+ "\\n"/"\\t" + ins + "\\n"/' \
+         'RF4 mms: a row stored but not shown'
+  mutate "RW19 a mms delete that moved nothing not looked up" RecMmsApply.java \
+         's/!Boolean\.FALSE\.equals\(present\(cr, uri, o\)\) \|\| //' \
+         'RF6 mms: a delete that moves nothing'
+  mutate "RW22 a mms delete does not ask again whether the phone still answers" RecMmsApply.java \
+         's/ \|\| !allowed\(ctx\)\) failed\+\+;/) failed++;/' \
+         'RF9 mms: a delete that a refusal in the middle'
+  mutate "RW23 a message row without its text taken for the message" RecMmsApply.java \
+         's/long id = present \? unfinished\(cr, uri, o\) : -1;/long id = -1;/' \
+         'RF10 mms: the pass after a stop'
+  mutate "RW24 the parts moved before the addresses are written" RecMmsApply.java \
+         's/(        for \(RecMmsPlan\.Addr a : RecMmsPlan\.addrs\(o\.addrs\)\) \{\n            ContentValues v = new ContentValues\(\);\n            v\.put\("address")/        ContentValues mv = new ContentValues(); mv.put("mid", id); cr.update(WAITING_PARTS, mv, null, null);\n$1/; s/return cr\.update\(WAITING_PARTS, v, null, null\) == want;/return true;/' \
+         'RF10 mms: the pass after a stop'
+  mutate "RW25 the parts of a stopped pass left waiting" RecMmsApply.java \
+         's/\n        cr\.delete\(WAITING_PARTS, null, null\);[^\n]*//' \
+         'RF10 mms: the pass after a stop'
+  mutate "RW26 the addresses of a stopped pass left on the row" RecMmsApply.java \
+         's/\n        cr\.delete\(addrUri, null, null\);[^\n]*//' \
+         'RF10 mms: the pass after a stop'
   mutate "M15 the MMS insert without its look-up" RecMmsApply.java \
-         's/\n                Boolean present = present\(cr, uri, o\);\n                if \(present == null\) \{ failed\+\+; continue; \}\n                if \(present\) continue;//' \
+         's/\n                Boolean present = present\(cr, uri, o\);\n                if \(present == null\) \{ failed\+\+; continue; \}\n                long id = [^\n]*\n                if \(present && id < 0\) continue;/\n                long id = -1;/' \
          'M10 the insert loop skips a media MMS, looks up before it inserts'
-  mutate "M16 the pdu row kept after a failed part" RecMmsApply.java \
-         's/if \(!TelIngest\.insertMmsPart\(ctx, id, k, "text\/plain", "", bytes, TelSub\.NO_SUB\)\) return false;/TelIngest.insertMmsPart(ctx, id, k, "text\/plain", "", bytes, TelSub.NO_SUB);/' \
-         'M10 a failed addr or part write answers false'
+  mutate "M16 a failed part write goes unnoticed" RecMmsApply.java \
+         's/if \(!TelIngest\.insertMmsPart\(ctx, WAITING, k, "text\/plain", "", bytes, TelSub\.NO_SUB\)\) return false;/TelIngest.insertMmsPart(ctx, WAITING, k, "text\/plain", "", bytes, TelSub.NO_SUB);/' \
+         'M10 a failed part write answers false'
   mutate "M17 the MMS plan applied in the live branch" CredentialService.java \
          's/if \(!live\) RecMmsApply\.run\(this\);/if (live) RecMmsApply.run(this);/' 'M11 CredentialService runs RecMmsApply.run only when not live'
 fi

@@ -51,6 +51,7 @@ package main
 
 import (
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -156,6 +157,11 @@ func scopeReleaseSet(base string, key []byte, head string) (map[string]bool, err
 		return nil, err
 	}
 	if sv, isV := parseVault(blob); isV {
+		// NWP-20270108-08: a second belt. deletedScopeKey hands out the key of a signed scope vault only after the vault
+		// verified under it.
+		if sv.Sig != "" && !verifyVault(sv, key) {
+			return nil, errors.New("the scope vault does not verify against its signature")
+		}
 		return deleteReleaseSet(base, key, sv)
 	}
 	set := map[string]bool{}
@@ -187,6 +193,11 @@ func releaseDeletedProfile(base string, dk []byte, v *vault, heads []deletedScop
 	}
 	if dk == nil {
 		skip("the vault did not open to its data key")
+		return
+	}
+	// NWP-20270108-08: a history changed in the store is not a set to release. The delete's verdict does not change.
+	if v.Sig != "" && !verifyVault(v, dk) {
+		skip("the vault does not verify against its signature")
 		return
 	}
 	set, err := deleteReleaseSet(base, dk, v)

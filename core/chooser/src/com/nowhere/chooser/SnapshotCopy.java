@@ -27,6 +27,20 @@ import java.util.List;
 final class SnapshotCopy {
     private SnapshotCopy() {}
 
+    /** The tapped row, and the first line of a list opened meanwhile, from the confirmation to the reply
+     *  (NWP-20270108-18). */
+    static final String DELETING = "Deleting…";
+
+    /** "What's using space", the earlier versions row, when countedBeforeDelete. It names no size, and it does not say
+     *  that a count is running: when the fresh count fails, this line stays (NWP-20270108-18). */
+    static final String VERSIONS_RECOUNT = "Not counted since your delete";
+
+    /** True when the storage count on screen was taken before the user's last delete, so its earlier versions size is
+     *  out of date. Both are Unix seconds; 0 is a count with no time, or no delete in this activity: false. */
+    static boolean countedBeforeDelete(long countedAtSec, long lastDeleteSec) {
+        return countedAtSec > 0 && lastDeleteSec > 0 && countedAtSec < lastDeleteSec;
+    }
+
     static String confirmTitle() {
         return "Delete this version?";
     }
@@ -49,8 +63,8 @@ final class SnapshotCopy {
         if (first.equals("NOSNAP")) return "That version is no longer available.";
         if (first.equals("LOCAL")) return "This profile is a throwaway — there's nothing saved to delete.";
         if (first.equals("NONE")) return "No active session.";
-        if (first.isEmpty()) return "The phone didn't answer, so the delete may or may not have happened. The list "
-                + "below shows what is kept.";
+        if (first.isEmpty()) return "The phone didn't answer, so the delete may or may not have happened. "
+                + "\"Restore a snapshot\" shows what is kept.";
         return "Couldn't delete it — check your connection and try again.";
     }
 

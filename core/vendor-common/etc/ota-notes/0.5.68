@@ -1,0 +1,8 @@
+version 0.5.68
+previous 0.5.67
+- A new version of Android: Android 17 QPR2, with Android's December 2026 patches.
+- If you use one profile on several phones, update them all: this version stores messages and contacts in a form older versions can't open.
+- Back up now and Log off no longer wait while Profile counts your storage.
+- After one full save, signing out shows the time left from the start. The Auto sweep's is closer, and shows from its second run after this update.
+- If Android restarts by itself and ends your session, the sign-in screen tells you.
+- Restore a snapshot shows Deleting… until the version you deleted is gone.

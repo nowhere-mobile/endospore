@@ -556,6 +556,30 @@ public final class EndUnsavedCases {
         String d7 = lfm("REFUSED", RETRY_STALE);
         check("D7 control: a stale RETRY keeps the old text byte for byte", OLD_REFUSED.equals(d7), d7);
 
+        // NWP-20270107-23: the photo list this phone restored is gone from the store (restored-list-gone). It is FINAL,
+        // and says the stale-base sentence. Every other decline of the carry (aftergate-no-carry) stays a RETRY.
+        final String goneLine = "Your stored copy of your photos & media changed after this phone loaded it, so saving "
+                + "this phone's copy would undo that change.";
+        final String listGone = "REFUSED FINAL 1\nSCOPE media refused:restored-list-gone 0\nSAVED 0\n";
+        String p1 = lfm("REFUSED", listGone);
+        check("P1 list gone: says it will most likely fail again", p1.contains("will most likely fail the same way"), p1);
+        check("P1 list gone: the stale-base sentence for the photos", p1.contains(goneLine), p1);
+        check("P1 list gone: not the retry advice", !p1.contains("usually works"), p1);
+        check("P1 list gone: not the default cause", !p1.contains("safety check"), p1);
+        check("P2 list gone: the exit is END", "END".equals(Lifted.failedDialogExit("REFUSED", listGone)),
+                Lifted.failedDialogExit("REFUSED", listGone));
+        check("P2 list gone: guardFinal", Lifted.guardFinal("restored-list-gone"), "");
+        check("P2 list gone beside a blind app -> the end-capable dialog", !Lifted.useBlindDialog(1,
+                "REFUSED FINAL 1\nSCOPE de refused:blind 0\nSCOPE media refused:restored-list-gone 0\nSAVED 0\n"), "");
+        String p3 = Lifted.lastSaveHeldText("refused", "SCOPE media refused:restored-list-gone 0", at);
+        check("P3 held: the same sentence", goneLine.equals(p3), p3);
+        final String noCarry = "REFUSED RETRY 0\nSCOPE media refused:aftergate-no-carry 0\nSAVED 0\n";
+        String p4 = lfm("REFUSED", noCarry);
+        check("P4 control: aftergate-no-carry keeps the old text byte for byte", OLD_REFUSED.equals(p4), p4);
+        check("P4 control: aftergate-no-carry offers no exit", "".equals(Lifted.failedDialogExit("REFUSED", noCarry)),
+                Lifted.failedDialogExit("REFUSED", noCarry));
+        check("P4 control: aftergate-no-carry is not guardFinal", !Lifted.guardFinal("aftergate-no-carry"), "");
+
         System.out.println(runs + " checks, " + fails + " failed");
         if (fails > 0) System.exit(1);
     }

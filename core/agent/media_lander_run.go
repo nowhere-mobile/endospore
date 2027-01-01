@@ -405,7 +405,9 @@ func mediadServe(sig <-chan os.Signal, haveMounts bool, landerDone <-chan struct
 
 // startBgLander starts the lander on the head this session restored, or returns nil. It is that head, never the current
 // one: S3's seal reads the landed roster against the restored head, and a lander on a newer head would record rels the
-// seal does not expect. Each refusal logs one fixed word, so the log never says which profile had what.
+// seal does not expect. Which files land is still that head's; only a gone piece takes the current head's bytes of the
+// same file, under the same name (in.current, NWP-20270107-32), so the seal's landed roster keeps its meaning. Each
+// refusal logs one fixed word, so the log never says which profile had what.
 func startBgLander(base, scope, pass, mediaDir, stateDir string, mounts []mediaMount) *bgLander {
 	refuse := func(why string) *bgLander {
 		dlog("mediad: background restore not started: %s (NWP-20261201-14)", why)
@@ -434,7 +436,12 @@ func startBgLander(base, scope, pass, mediaDir, stateDir string, mounts []mediaM
 	mh := rosterManifest(base, rh)
 	m, load := classifyManifestLoad(base, key, mh) // NWP-20261119-33: a vault head names its manifest
 	if load != mlOK {
-		return refuse("manifest")
+		// NWP-20270107-20: the store has lost the list (another phone's release); the sign-in kept it. mh is cleared
+		// because the lander records it present in the store, and a later save would then skip uploading that blob.
+		if m, ok = loadRosterCopy(key, ref, rh); !ok {
+			return refuse("manifest")
+		}
+		mh = ""
 	}
 	unders := make(map[string]string, len(mounts))
 	for _, mt := range mounts {
@@ -449,6 +456,10 @@ func startBgLander(base, scope, pass, mediaDir, stateDir string, mounts []mediaM
 	// all is the rule the restore recorded in the marker, never NOWHERE_MEDIA_AFTER_GATE_ALL (NWP-20261217-01).
 	in := l.wire(landerInput{base: base, key: key, dk: key, ref: ref, dest: mediaDir, unders: unders,
 		cacheDir: stateDir, manifest: mh, all: aftergateAll(ref)}) // NWP-20261217-25: roamd exports this same dir as the seal's NOWHERE_BLOBCACHE
+	in.current = func() (chunkManifest, bool) {
+		h, cm, ok := convergeRemoteHead(base, scope, pass)
+		return cm, ok && h != ""
+	}
 	goSafe("media lander", func() {
 		defer close(l.done)
 		defer l.finish()

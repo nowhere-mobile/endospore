@@ -744,10 +744,11 @@ suite() {  # suite <roamd.sh> [quiet] -> 0 all ok, 1 a case failed, 2 the harnes
   plant "$R/$U/11/settings_fingerprint_0.xml"; plant "$R/$U/11/settings_face_12.xml"
   plant "$R/$U/11/settings_face_com.example.SENTINEL.xml"; plant "$R/$U/11/settings_face_com.example.SENTINEL_3.xml"
   plant "$R/$U/11/settings_fingerprint_.xml"; plant "$R/$U/11/settings_fingerprint_settings_face_3.xml"
+  for t in secure system ssaid; do plant "$R/$U/11/settings_$t.xml.fallback"; done   # NWP-20261224-35: named, not counted
   run_clean "$R" 11
   ldg=$(cat "$R/data/nowhere/reap-ledger" 2>/dev/null)
   chk new "R1v both sensor-id files are named, and the four decoys counted: other=4" \
-      has "$ldg" "userdir=anchor:ok,polls:0,after:0,atanchor census:files:settings_face_12.xml,settings_fingerprint_0.xml other=4"
+      has "$ldg" "userdir=anchor:ok,polls:0,after:0,atanchor census:files:settings_face_12.xml,settings_fingerprint_0.xml,settings_secure.xml.fallback,settings_ssaid.xml.fallback,settings_system.xml.fallback other=4"
   chk guard "R1v a package never rides in on the pattern (the ledger names no SENTINEL)" hasnt "$ldg" SENTINEL
   chk guard "R1v ... nor a name the pattern rejects: an empty id, or a second prefix" \
       eqv "$(has "$ldg" 'settings_fingerprint_.xml' && echo E)$(has "$ldg" 'settings_fingerprint_settings_face' && echo D)" ""
@@ -1029,12 +1030,14 @@ suite() {  # suite <roamd.sh> [quiet] -> 0 all ok, 1 a case failed, 2 the harnes
   for t in blank needkey; do
     mkroot
     : > "$R/$U/11.xml"; plant "$R/$U/11/settings_ssaid.xml" "<userkey $KEY64>"; plant "$R/$U/11/settings_secure.xml" KEEP
+    plant "$R/$U/11/settings_ssaid.xml.fallback" "<userkey $KEY64>"   # NWP-20261224-35: the framework's own copy (Android 17 QPR2)
     run_in "$R" 11 "$t"
     lg=$(cat "$R/roam.log" 2>/dev/null)
     case "$t" in blank) v=BLANK; n=INf ;; *) v=NEEDKEY; n=INg ;; esac
     chk guard "$n control: the arm answered $v" eqv "$(cat "$R/res" 2>/dev/null)" "$v"
     chk new "$n $v after the seed was consumed -> settings_ssaid.xml, which holds it, is gone" absent "$R/$U/11/settings_ssaid.xml"
-    chk guard "$n ... and ONLY that file: users/11 and its other file are untouched" eqv "$(cat "$R/$U/11/settings_secure.xml" 2>/dev/null)" KEEP
+    chk new "$n ... and its .fallback copy, which holds it too" absent "$R/$U/11/settings_ssaid.xml.fallback"
+    chk guard "$n ... and ONLY those: users/11 and its other file are untouched" eqv "$(cat "$R/$U/11/settings_secure.xml" 2>/dev/null)" KEEP
     chk new "$n ... and the log says so, with the uid and the allowlisted name only" has "$lg" "[roamd] roam-in for user 11 did not land -- its settings_ssaid.xml removed (NWP-20261003-01)"
     command rm -rf "$R"
   done
@@ -1579,8 +1582,11 @@ if [ "$MUTATE" = yes ] && [ "$BASE" = no ]; then
   mutate 'IN: the seed is kept when the sign-in does not land' \
     's@^           rm -f "\$_seed" 2>/dev/null$@           :@' 'INa BLANK -> the seed is gone' 'INb NEEDKEY -> the seed is gone'
   mutate 'IN: a consumed seed is left in settings_ssaid.xml (only the seed file is removed)' \
-    's@^      \*\) for _sf in nowhere-ssaid-seed settings_ssaid\.xml; do$@      *) for _sf in nowhere-ssaid-seed; do@' \
+    's@^      \*\) for _sf in nowhere-ssaid-seed settings_ssaid\.xml settings_ssaid\.xml\.fallback; do$@      *) for _sf in nowhere-ssaid-seed; do@' \
     'INf BLANK after the seed was consumed' 'INg NEEDKEY after the seed was consumed'
+  mutate "IN: the framework's copy of settings_ssaid.xml is kept (NWP-20261224-35)" \
+    's@^      \*\) for _sf in nowhere-ssaid-seed settings_ssaid\.xml settings_ssaid\.xml\.fallback; do$@      *) for _sf in nowhere-ssaid-seed settings_ssaid.xml; do@' \
+    'INf \.\.\. and its \.fallback copy' 'INg \.\.\. and its \.fallback copy'
   mutate 'IN: the seed is removed even when the sign-in lands' \
     's@^      OK\*\) ;;$@      OK-NEVER*) ;;@' 'INc a sign-in that landed keeps its seed'
   mutate 'IN: a seed that could not be removed is logged as removed' \

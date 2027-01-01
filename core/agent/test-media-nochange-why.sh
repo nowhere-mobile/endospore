@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # test-media-nochange-why.sh [--mutate] -- runs the no-change #media push tests with NWP-20261204-22's: the tombstones
-# key in the record's digest, and the one line that names the guard which refused the exit or kept no record.
-# --mutate re-runs them with media_nochange.go or main.go broken in turn, restoring both files on exit. Each mutant
-# must be CONVICTED by a `--- FAIL`; one that fails to apply, or fails to compile, counts as a failure.
+# key in the record's digest, and the one line that names the guard which refused the exit or kept no record
+# (NWP-20270107-40: the walk's five counts each have their own token). --mutate re-runs them with media_nochange.go or
+# main.go broken in turn (T1-T5, W1-W6), restoring both files on exit. Each mutant must be CONVICTED by a `--- FAIL`;
+# one that fails to apply, or fails to compile, counts as a failure.
 set -uo pipefail
 cd "$(dirname "$0")"
 . ./suite-report.sh
@@ -60,4 +61,6 @@ mut "W3 tombs= always 0" main.go '(fmt\.Printf\(mediaNoChangeFullLine, logProfil
 mut "W4 the not-landed line removed" main.go '(\t\tif why != "" \{\n\t\t\t)fmt\.Printf\(mediaNoChangeNotKeptLine, logProfile\(profile\), why\)\n' '\1_ = why\n'
 # W5: TestMediaNoChangeWhy_TheLineNamesNothing, EachGuardNamesItself.
 mut "W5 the full-path line prints the digest" main.go 'fmt\.Printf\(mediaNoChangeFullLine, logProfile\(profile\), why,' 'fmt.Printf(mediaNoChangeFullLine, logProfile(profile), mnoDigest,'
+# W6: TestMediaNoChange_Tokens.
+mut "W6 walk-torn and walk-deferred swap tokens" media_nochange.go 'return "walk-torn"(.*?)return "walk-deferred"' 'return "walk-deferred"\1return "walk-torn"'
 [ "$fails" -eq 0 ] && echo "== all mutations convicted" || { echo "== $fails mutation(s) not convicted"; exit 1; }

@@ -237,6 +237,27 @@ func landerFetchSpan(base string, key []byte, m chunkManifest, r essRegion) (fra
 	return buf.Bytes(), lines, sealed, nil
 }
 
+// landerPieceGone is true when a fetch failed because the store does not hold a piece of the file: getBlob's words, the
+// caps' and S3's "blob not found" and the test store's "-> status 404" (NWP-20270107-32). It decides one thing only,
+// whether the list stored now is asked. Never print the error: it holds a hash.
+func landerPieceGone(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "blob not found") || strings.Contains(msg, "-> status 404")
+}
+
+// landerNewerPieces is true when the list stored now holds a file under other pieces than the restored list m does. It
+// compares the pieces, not the span: the same pieces sit at another place once the lists differ. A span cm does not
+// back is false.
+func landerNewerPieces(m chunkManifest, old essRegion, cm chunkManifest, now essRegion) bool {
+	if now.S < 0 || now.E > len(cm.Chunks) || now.E <= now.S || old.S < 0 || old.E > len(m.Chunks) || old.E <= old.S {
+		return false
+	}
+	return !slices.Equal(m.Chunks[old.S:old.E], cm.Chunks[now.S:now.E])
+}
+
 // landerRecordCache gives the seal what a restore gives it for a chunk it decrypts (NWP-20261217-25): the content-cache
 // lines under dk's tag, and the sealed hashes as present in the blob cache. Without them the first seal after a boot
 // re-seals every landed file and, finding no blob-cache entry (the split restore seeds only the pre-gate chunks),
@@ -278,7 +299,7 @@ type landerInput struct {
 	fetch     func(base string, key []byte, m chunkManifest, r essRegion) ([]byte, error) // default fetchEssSpan
 	onDamaged func(rel string)                                                            // once per corrupt rel
 	onStart   func(pending []string)                                                      // once, before any fetch, also with an empty set
-	onSettled func(rel string, landedHere bool)                                           // once per rel landed (true), present-skipped or copy-dropped (false)
+	onSettled func(rel string, landedHere bool)                                           // once per rel landed (true), present-skipped, copy-dropped or given up (false)
 	onWritten func(rel string)                                                            // inside commit, after a write that landed rel
 	onAllHeld func(pkgs []string)                                                         // NWP-20261218-03: every pending rel is held, of these parked apps, sorted (NWP-20270101-11); empty when not
 	commit    func(write func() error) error                                              // wraps each write; errLanderStopped ends the run as a stop does
@@ -288,10 +309,12 @@ type landerInput struct {
 	dropped   func(rel string) bool                                                       // NWP-20261218-14: Delete from store took rel; nil: none
 	holdFirst func() []string                                                             // NWP-20261218-01: media.holdfirst's names, asked between files only; nil: none
 	onHeld    func(body string)                                                           // NWP-20261218-01: media.holdpending's text at each file and pass; nil: none
+	current   func() (chunkManifest, bool)                                                // NWP-20270107-32: the list stored now, asked at most once a pass and only for a gone piece; false: no answer; nil: never asked
 }
 
-// landerCounts is one run's result. skipped holds both a rel found present and a copy dropped because a file appeared
-// in the fetch window. pending is what is still unresolved at return.
+// landerCounts is one run's result. skipped holds a rel found present, a copy dropped because a file appeared
+// in the fetch window, and a rel given up because its pieces are gone and the list stored now does not hold it.
+// pending is what is still unresolved at return.
 // held counts writes into an app's hold (NWP-20261217-02): such a rel stays pending, so it is in pending too.
 // unplaced is how many rels the last whole pass left pending for a reason that is neither a failed fetch nor a held
 // file (NWP-20261223-24): a link or a non-directory on the path, no package dir to own it, a refused or failed write.
@@ -330,6 +353,11 @@ type landerCounts struct {
 //     no request, the order is landerOrder's exactly.
 //   - NOWHERE TO LAND (NWP-20261223-24): a rel whose target has no package dir to own it (appExtOwner,
 //     errAppExtNotHere) is not fetched; materializeCarried asks first too. It stays pending and is not transient.
+//   - A PIECE THAT IS GONE (NWP-20270107-32, landerPieceGone): the other phone's release freed it. The list stored now
+//     (current) is asked, at most once a pass. It holds the rel under other pieces: those bytes land under the same
+//     name, by the same checks. It does not hold the rel: the rel settles with no file and NO DIGEST, because a digest
+//     would make the next save read the file as landed and deleted here. The same pieces, or no usable answer:
+//     transient, as before. Which files land is still m's.
 //
 // A rel's digest is recorded after its rename (or its skip) and before the next fetch (NWP-20261130-17): a kill between
 // the rename and the digest is the present-skip above, and a landing the user deletes during a later fetch stays
@@ -457,6 +485,18 @@ func landBackground(in landerInput, m chunkManifest) landerCounts {
 		heldRels := 0                 // NWP-20261218-03: rels this pass left pending because their file is in the hold
 		heldPkgs := map[string]bool{} // ... and their apps: a data and an obb rel of one app count once
 		q := newHoldFirstQueue(pending)
+		// NWP-20270107-32: the list stored now, for this pass. No answer is kept too: a pass asks once.
+		var now chunkManifest
+		asked, haveNow := false, false
+		current := func() (chunkManifest, bool) {
+			if !asked && in.current != nil {
+				asked = true
+				cm, ok := in.current()
+				// A list with no per-file index does not say which files it holds.
+				now, haveNow = cm, ok && (len(cm.Ess) > 0 || cm.EssIdx)
+			}
+			return now, haveNow
+		}
 		for q.left() > 0 {
 			if in.stop() {
 				next = append(next, q.rest()...)
@@ -507,6 +547,21 @@ func landBackground(in landerInput, m chunkManifest) landerCounts {
 			}
 			spanLines, spanSealed = nil, nil
 			frag, err := in.fetch(in.base, in.key, m, m.Ess[rel])
+			if landerPieceGone(err) { // NWP-20270107-32
+				if cm, ok := current(); ok {
+					reg, has := cm.Ess[rel]
+					if !has { // deleted there, or a large file now: given up, with no digest
+						c.skipped++
+						hf.letGo(rel)
+						in.onSettled(rel, false)
+						continue
+					}
+					if landerNewerPieces(m, m.Ess[rel], cm, reg) {
+						spanLines, spanSealed = nil, nil
+						frag, err = in.fetch(in.base, in.key, cm, reg)
+					}
+				}
+			}
 			if err != nil {
 				if isCorruptErr(err) {
 					damaged(rel)

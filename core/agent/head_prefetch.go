@@ -96,22 +96,30 @@ func prefetchHeadBlobs(base, name, pass string) {
 	}
 
 	// Phase 0 -- derive the refs SERIALLY. Each scoped name is its own Argon2 (64 MiB, 4 threads); serial
-	// keeps peak memory at one derivation, and the daemon's process-wide memo keeps every later use (the
-	// probes below, and this daemon's own post-restore work) free. ~630ms total.
-	type cand struct{ scope, v2, lg string }
+	// keeps peak memory at one derivation, and the daemon's process-wide memo keeps this daemon's own post-restore
+	// work free. ~630ms total.
+	// Each scope's K and the refs its head may live at are kept for phases 1 and 2, which must derive nothing: a sign-out
+	// may have cleared the memo by then, and a key derived again would fill it after the session's end (NWP-20270108-10).
+	type cand struct {
+		scope string
+		refs  []string // the refs headRef probes, in its order
+		home  string   // the ref headRef names when none of them exists
+		k     []byte
+	}
 	cands := make([]cand, 0, len(scopes))
 	capKeys := make([]string, 0, len(scopes)*2)
 	for _, s := range scopes {
 		v2, lg := profileRefV2(s, pass), profileRefLegacy(s, pass)
-		cands = append(cands, cand{s, v2, lg})
+		refs, home := headRefLadder(base, s, pass)
+		cands = append(cands, cand{s, refs, home, deriveKey(s, pass)})
 		capKeys = append(capKeys, "ref/"+v2, "ref/"+lg)
 	}
 
 	// Phase 1 -- ONE batched /caps POST for every candidate ref, then probe the six heads concurrently
 	// (presigned GETs only, since the cap URLs are now warm). prefetchReadCaps is the mechanism the chunk
 	// path has shipped since #71; it is best-effort and an old gateway just means per-key /cap fallbacks.
-	// Under NOWHERE_MULTIDEVICE headRef probes unit-head refs this warm-up did not cover -- those pay their
-	// own /cap each, which is correct and merely slower.
+	// Under NOWHERE_MULTIDEVICE the ladder holds unit-head refs this warm-up did not cover -- those pay their
+	// own /cap each, which is correct and merely slower. The probes are live; only the refs' names come from phase 0.
 	prefetchReadCaps(capKeys)
 	heads := make([]string, len(cands)) // "" = no head (blank/tombstoned/absent) -> nothing staged
 	var wg sync.WaitGroup
@@ -120,8 +128,14 @@ func prefetchHeadBlobs(base, name, pass string) {
 		goSafe("head-prefetch probe", func() {
 			defer wg.Done()
 			defer func() { recover() }()
-			ref, val, have := headRef(base, cands[i].scope, pass)
-			if !have { // non-cap backend: the probe did not carry the value; read it (same second call as a restore)
+			ref, val, have := cands[i].home, "", false
+			for _, rung := range cands[i].refs {
+				if ex, v, h := refProbe(base, rung); ex {
+					ref, val, have = rung, v, h
+					break
+				}
+			}
+			if !have { // the probe did not carry the value (non-cap backend), or found no head: read it, as before
 				val = getRef(base, ref)
 			}
 			heads[i] = val
@@ -130,9 +144,10 @@ func prefetchHeadBlobs(base, name, pass string) {
 	wg.Wait()
 
 	// Phase 2 -- ONE batched /caps POST for the discovered head blobs, then fetch them concurrently into the
-	// cache. The bare scope's head may be a vault; its (plaintext) Manifest field names one more blob, fetched
-	// in the same goroutine -- no DK, no vault open, no signature check here. The CONSUMER still runs
-	// parseVault/openVaultDK/verifyVault/checkRollback exactly once, exactly as today.
+	// cache. A head may name one more blob, fetched in the same goroutine (prefetchSecondBlob): a vault of today's
+	// form in its plaintext Manifest field, a sealed vault in its header and a scope's envelope in its box, both of
+	// which K opens here. Whatever is staged is still only ciphertext, and the CONSUMER still runs every check of its
+	// own: opening the vault, its signature and checkRollback.
 	blobKeys := make([]string, 0, len(heads)+1)
 	for _, h := range heads {
 		if h != "" {
@@ -156,8 +171,8 @@ func prefetchHeadBlobs(base, name, pass string) {
 			defer func() { recover() }() // a single flaky blob must not sink the rest of the burst
 			b := headBlobGet(base, heads[i])
 			n := int64(1)
-			if v, isV := parseVault(b); isV && v.Manifest != "" {
-				headBlobGet(base, v.Manifest)
+			if m := prefetchSecondBlob(cands[i].scope, i == 0, b, cands[i].k); m != "" {
+				headBlobGet(base, m)
 				n++
 			}
 			stagedMu.Lock()
@@ -167,4 +182,37 @@ func prefetchHeadBlobs(base, name, pass string) {
 	}
 	wg.Wait()
 	fmt.Fprintf(os.Stderr, "[logind] head-prefetch: staged %d blob(s) in %dms\n", staged, time.Since(t0).Milliseconds())
+}
+
+// headRefLadder gives the refs headRef probes for scope, in its order, and the one it names when none exists. It asks the
+// store for nothing: it runs headRef's own ladder with a probe that finds no head and notes each ref, so the order still
+// lives in headRefWith alone.
+func headRefLadder(base, scope, pass string) (refs []string, home string) {
+	home, _, _ = headRefWith(base, scope, pass, func(_, ref string) (bool, string, bool) {
+		refs = append(refs, ref)
+		return false, "", true
+	})
+	return refs, home
+}
+
+// prefetchSecondBlob names the manifest blob behind the head blob b, or "" when b names none or cannot be read: then one
+// blob is staged, which is slower and never wrong. A sealed vault names its manifest only where K opens a pass slot, so a
+// tied profile's or a security-key profile's is not staged. bare is the caller's own knowledge of which head it read:
+// there an envelope is damage, and a "#" in the name does not tell, because a profile may be called "a#b".
+func prefetchSecondBlob(scope string, bare bool, b, k []byte) string {
+	if isHeadEnvelope(b) {
+		if bare {
+			return ""
+		}
+		_, manifest, err := openHeadEnvelope(scope, b, k)
+		if err != nil {
+			return ""
+		}
+		return manifest
+	}
+	v, err := keylessVault(b, k)
+	if err != nil {
+		return ""
+	}
+	return v.Manifest
 }

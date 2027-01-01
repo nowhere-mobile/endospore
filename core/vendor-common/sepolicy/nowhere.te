@@ -404,6 +404,14 @@ allow nowhere_chooser location_service:service_manager find;
 # compile proves both editions' trees define it. NOT device-proven: the check is an enforcing handset's boot with no
 # such denial (a system_ext flash).
 allow nowhere_chooser legacy_permission_service:service_manager find;
+# NWP-20261224-35: the Wi-Fi-template reset (NetPolicyReceiver, NWP-20261210-19). Without this find
+# NetworkPolicyManager.from() is null, the receiver answers "ERR-NP noservice", and netpolicy's Wi-Fi templates, which
+# carry network names, are never removed: every "netpolicy wifi templates" verdict in lynx's roam.log on 2026-12-25 is
+# failed(noservice), on 2026122402 and on 2026122502. SEEN on lynx 2026122502 (enforcing): `avc: denied { find }
+# scontext=u:r:nowhere_chooser:s0 tcontext=u:object_r:netpolicy_service:s0`. NetworkPolicyManagerService lives in
+# system_server, so the find is the whole delta, and the service checks MANAGE_NETWORK_POLICY itself. NOT device-proven:
+# the check is `netpolicy wifi templates (boot): none` or `reset(<n>)` on an enforcing handset (a system_ext flash).
+allow nowhere_chooser netpolicy_service:service_manager find;
 # #151 gate alarm: GateAlarmActivity plays the alarm sound ITSELF (RingtoneManager -> MediaPlayer). Unlike the
 # incoming-call ring -- where telecom's system ringer makes the sound -- this is the first chooser-owned audio
 # playback, and MediaPlayer needs the media stack: audio_flinger/audio_policy (audioserver_service),

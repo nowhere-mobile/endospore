@@ -488,6 +488,7 @@ func TestBusyReplyClassesClosed(t *testing.T) {
 // busyDeciders is every non-test function that returns a BUSY literal, and how its BUSY is logged. It is closed:
 // TestBusyReplyDecidersClassified fails a function that is not listed, and a listed one that no longer returns BUSY.
 var busyDeciders = map[string]string{
+	"claimLeftover":     "handleClaimLeftover answers through answerBusy (seal-in-flight)",
 	"exportSealState":   "handleGetExportManifest answers through answerBusy (seal-in-flight)",
 	"rerunReap":         "handleRerunReap answers through answerBusy (teardown-queued)",
 	"startQueuedBackup": "never written to a caller: runQueuedSave asks again",
@@ -495,6 +496,7 @@ var busyDeciders = map[string]string{
 
 // busyDeciderHandlers is the handler that writes a decider's BUSY to the caller, with its answerBusy verb and class.
 var busyDeciderHandlers = map[string]struct{ handler, verb, class string }{
+	"claimLeftover":   {"handleClaimLeftover", "CLAIM-LEFTOVER", "busySealInFlight"},
 	"exportSealState": {"handleGetExportManifest", "GET-EXPORT-MANIFEST", "busySealInFlight"},
 	"rerunReap":       {"handleRerunReap", "RERUN-REAP", "busyTeardownQueued"},
 }

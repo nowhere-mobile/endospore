@@ -38,6 +38,10 @@ package main
 // NWP-20270106-06: that sample also holds the release it ran on (runningOtaVersion, a file read) and its phase times,
 // read back from this uid's signin-summary file after the append above and from the grant-timing file. A failed read
 // leaves the two fields out and never changes the reply.
+//
+// NWP-20270108-21: this verb skips sessionMu, so the session can end, and its reap run, at any point after the first
+// marker check. Each of the three writes checks the marker again under the lock the reap takes for that file. The
+// timing lines answer ERR-ARGS when it no longer names the uid; the other two then write nothing.
 
 import (
 	"bufio"
@@ -96,17 +100,22 @@ func handleSigninHome(conn net.Conn, r *bufio.Reader, dest string) {
 		return
 	}
 	body := fmt.Sprintf("v=1 phase=home ms=%d\nv=1 phase=create ms=%d\nv=1 phase=switch ms=%d\n", home, create, sw)
-	if err := signinHomeAppend(filepath.Join(loginStateDir(), signinSummaryPrefix+uid), body); err != nil {
+	live, err := signinAppendLive(dest, uid, body)
+	if !live { // NWP-20270108-21: the session ended after the check above
+		fmt.Fprint(conn, "ERR-ARGS\n")
+		return
+	}
+	if err != nil {
 		fmt.Fprintf(os.Stderr, "[logind] signin-home user %s: not recorded (%v)\n", uid, err)
 		fmt.Fprint(conn, "ERR-STATE\n")
 		return
 	}
-	signinMemHome(filepath.Join(loginStateDir(), signinSummaryPrefix+uid)) // NWP-20261218-11: home memory and the daemon's VmHWM
+	signinMemHome(dest, uid) // NWP-20261218-11: home memory and the daemon's VmHWM
 	// NWP-20270102-17: an Unlock's home time, for the next bare-vault seal's sign-in history.
 	if unlock {
-		ph := signinHistPhasesOf(signinSummaryStatus(filepath.Join(loginStateDir(), signinSummaryPrefix+uid)),
+		ph := signinHistPhasesOf(signinSummaryStatus(signinMemPath(uid)),
 			grantTimingStatus(filepath.Join(loginStateDir(), grantTimingFile))) // NWP-20270106-06
-		if err := signinHomeRecord(uid, time.Now(), home, runningOtaVersion(), ph); err != nil {
+		if err := signinHomeRecord(dest, uid, time.Now(), home, runningOtaVersion(), ph); err != nil {
 			fmt.Fprintf(os.Stderr, "[logind] signin-home user %s: no estimate sample (%v)\n", uid, err)
 		}
 	}

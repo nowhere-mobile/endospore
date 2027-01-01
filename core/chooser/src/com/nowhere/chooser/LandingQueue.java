@@ -1,8 +1,10 @@
 package com.nowhere.chooser;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.function.LongPredicate;
 
@@ -25,6 +27,12 @@ import java.util.function.LongPredicate;
  * SHOW_MS: a card whose start failed never reports shown, so 10 s after the decision the queue stops waiting for it.
  * A card that did report shown is waited for without a bound: the approved design shows the Play card only after it.
  *
+ * NWP-20270107-03: the home-rows notice deletes its file before it adds its line, so the line must not wait on a card the
+ * person may never see again. {@link #fold} adds it only to a card that is in front ({@link #front} to {@link #back}).
+ * A line the card has not drawn when it leaves the front is taken back at once, and the notice shows alone. A line from
+ * fold() is retired when the decided card closes, so a card reopened from the progress notification does not show the
+ * event again. The last-save line and the skip notice stay for the reopened card.
+ *
  * RAM only, never logged: the chooser process lives in the session's Android user, so a new sign-in is a new queue.
  */
 final class LandingQueue {
@@ -46,6 +54,12 @@ final class LandingQueue {
     private static final Set<Long> GONE = new HashSet<>();
     /** The folded words, in the order they came. */
     private static final List<String> LINES = new ArrayList<>();
+    /** Whether a card is in front, by sweep id. No entry: the card has not been in front since its onCreate. */
+    private static final Map<Long, Boolean> FRONT = new HashMap<>();
+    /** Where in LINES the lines from {@link #fold} are, until retired. */
+    private static final Set<Integer> ONCE = new HashSet<>();
+    /** Which of the lines from {@link #fold} a card in front has drawn. Never cleared by a retire. */
+    private static final Set<Integer> SEEN = new HashSet<>();
     /** The skip notices' times, each handed out once by takeSkipTimes. */
     private static final List<Long> SKIP = new ArrayList<>();
     private static int skipTaken;
@@ -72,14 +86,49 @@ final class LandingQueue {
         if (id == 0) return;
         SHOWN.add(id);
         GONE.remove(id);
+        FRONT.remove(id);
         LandingQueue.class.notifyAll();
     }
 
-    /** The card of sweep {@code id} closed (a finishing onDestroy). Kept by id; counts only for the decided card. */
+    /** The card of sweep {@code id} closed (a finishing onDestroy). Kept by id; counts only for the decided card. Its
+     *  lines from {@link #fold} are retired. */
     static synchronized void cardGone(long id) {
         if (id == 0) return;
         GONE.add(id);
+        FRONT.put(id, false);
+        if (id == card) retire(true);
         LandingQueue.class.notifyAll();
+    }
+
+    /** The card of sweep {@code id} came to the front (its onResume). */
+    static synchronized void front(long id) {
+        if (id == 0) return;
+        FRONT.put(id, true);
+        LandingQueue.class.notifyAll();
+    }
+
+    /** The card of sweep {@code id} left the front (its onPause). A line from {@link #fold} it has not drawn is taken
+     *  back here, on the card's own thread, so the card cannot draw it later. */
+    static synchronized void back(long id) {
+        if (id == 0) return;
+        FRONT.put(id, false);
+        if (id == card) retire(false);
+        LandingQueue.class.notifyAll();
+    }
+
+    /** Retire the lines from {@link #fold}: the ones not drawn, and with {@code seenToo} the drawn ones as well. Each
+     *  becomes "", so every other line keeps its place. The caller holds the monitor. */
+    private static void retire(boolean seenToo) {
+        for (Integer i : new ArrayList<>(ONCE)) {
+            if (!seenToo && SEEN.contains(i)) continue;
+            ONCE.remove(i);
+            LINES.set(i, "");
+        }
+    }
+
+    /** The decided card is in front and not gone. The caller holds the monitor. */
+    private static boolean inFront() {
+        return decided && card != 0 && !gone() && Boolean.TRUE.equals(FRONT.get(card));
     }
 
     /** The caller holds the monitor. */
@@ -146,7 +195,68 @@ final class LandingQueue {
         if (skipTime != 0) SKIP.add(skipTime);
     }
 
-    /** The folded words, in order. A copy. */
+    /** Return once the decided card has been in front, is gone, or {@code showMs} passed since the decision. So a card
+     *  that is still coming up is not taken for one the person left. */
+    static synchronized void awaitFront(long showMs) {
+        while (decided && card != 0 && !gone() && FRONT.get(card) == null) {
+            long left = showMs - (now() - decidedAt);
+            if (left <= 0 || !pause(left)) return;
+        }
+    }
+
+    /** Return once the decided card is not in front, or after {@code maxMs}. */
+    static synchronized void awaitBack(long maxMs) {
+        long end = now() + maxMs;
+        while (inFront()) {
+            long left = end - now();
+            if (left <= 0 || !pause(left)) return;
+        }
+    }
+
+    /** One wait of at most {@code ms}; false when interrupted. The caller holds the monitor. */
+    private static boolean pause(long ms) {
+        try {
+            LandingQueue.class.wait(ms);
+            return true;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return false;
+        }
+    }
+
+    /**
+     * Add {@code words} only if the decided card is in front and its sweep still runs, in one step, so no answer from
+     * {@link #place} can be old. Returns the line's index for {@link #awaitDrawn}, or -1 when nothing was added.
+     */
+    static synchronized int fold(String words, LongPredicate sweepOpen) {
+        if (!inFront() || !sweepOpen.test(card)) return -1;
+        LINES.add(words);
+        ONCE.add(LINES.size() - 1);
+        return LINES.size() - 1;
+    }
+
+    /** The card has drawn the first {@code n} lines and is not closing. A line taken back does not count. */
+    static synchronized void drawn(int n) {
+        for (int i : ONCE) if (i < n) SEEN.add(i);
+        LandingQueue.class.notifyAll();
+    }
+
+    /**
+     * True once the card in front has drawn line {@code line} from {@link #fold}. False when the line was taken back
+     * ({@link #back}, {@link #cardGone}), or after {@code maxMs}: it is then taken back here.
+     */
+    static synchronized boolean awaitDrawn(int line, long maxMs) {
+        long end = now() + maxMs;
+        while (!SEEN.contains(line) && ONCE.contains(line)) {
+            long left = end - now();
+            if (left <= 0 || !pause(left)) break;
+        }
+        if (SEEN.contains(line)) return true;
+        if (ONCE.remove(line)) LINES.set(line, "");
+        return false;
+    }
+
+    /** The folded words, in order. A copy. A retired line is "": the card draws nothing for it, and counts it. */
     static synchronized List<String> lines() {
         return new ArrayList<>(LINES);
     }
@@ -167,6 +277,9 @@ final class LandingQueue {
         SHOWN.clear();
         GONE.clear();
         LINES.clear();
+        FRONT.clear();
+        ONCE.clear();
+        SEEN.clear();
         SKIP.clear();
         skipTaken = 0;
         LandingQueue.class.notifyAll();

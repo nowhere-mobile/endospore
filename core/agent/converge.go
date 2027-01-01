@@ -74,13 +74,16 @@ package main
 import (
 	"archive/tar"
 	"bytes"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -300,6 +303,25 @@ type convergeBase struct {
 	// moved there outside the round's verdicts.
 	AppsOK bool              `json:"appsok,omitempty"`
 	Apps   map[string]string `json:"apps,omitempty"`
+	// Mine is, per unit, the digests of the older stored copies this phone's own saves replaced in this session ("" for
+	// none). A phone that does not merge (an older release, or measure) publishes its whole tree: a digest listed here,
+	// in a head with no round tag, is such an old copy coming back, never another phone's change.
+	Mine map[string][]string `json:"mine,omitempty"`
+	// Idle is the head's PkgIdle: unit -> the digest of the last copy a person's phone wrote.
+	Idle map[string]string `json:"idle,omitempty"`
+	// Mine and Idle are read by nothing yet: they come with the steps that let an app's own writes, and a phone that does
+	// not merge, stand apart from a person's change (docs/multi-device-convergence.md 5.3).
+}
+
+// moved is the units whose stored digest moved from this base (convergeMoved).
+func (b convergeBase) moved(m chunkManifest, rs map[string]string) map[string]bool {
+	return convergeMoved(b.Sum, rs)
+}
+
+// movedFor is moved as one save reads it: opened is the apps that a person opened on this phone (nil when that is not
+// known), behind is the apps that are behind here.
+func (b convergeBase) movedFor(m chunkManifest, rs map[string]string, opened, behind map[string]bool) map[string]bool {
+	return b.moved(m, rs)
 }
 
 var (
@@ -346,8 +368,9 @@ func convergeBaseFile(ref string) string {
 	return filepath.Join(d, "base", ref)
 }
 
-// convergeWriteBase is writeRestoreReceipt's half: the base of ref is the head the receipt now names. A head whose
-// manifest was not noted (or is unindexed) writes an "unindexed" base, never an empty index.
+// convergeWriteBase is writeRestoreReceipt's half: the base of ref is the head the receipt now names. An unindexed head
+// writes an "unindexed" base, never an empty index. So does a head whose manifest was not noted, but with the merging on
+// an indexed base stays as it is under such a head.
 //
 // NWP-20261211-01 (slice 1c, §5.3): while a push holds the base (convergeHoldBase), the receipt writes of the publish
 // path write no base. The push advances it itself, only on a read-back that shows the head it wrote (convergeReadBack).
@@ -399,15 +422,25 @@ func convergeWriteBaseOf(ref, head string, m chunkManifest, known bool) {
 	}
 	b := convergeBase{V: 1, Head: head}
 	if known {
-		var unk map[string]bool
-		b.Sum, unk, b.Idx = pkgSumPartOf(m) // NWP-20261225-12: a partial head is a base too
-		b.Unk = convergeSortedSet(unk)
-		b.AppsOK, b.Apps = true, convergeAppsSums(m)
+		b = convergeBaseOf(ref, head, m, nil)
+	} else if old, ok := convergeReadBase(ref); ok && old.Idx && convergeMode() == cvOn {
+		return // a head whose manifest is not known here says nothing: the older digests still tell what moved since
 	}
 	if convergeWrite(f, b) != nil {
 		os.Remove(f) // a base that may be stale is worse than none: none takes today's path
 		fmt.Println("converge: a base was not written; that scope takes today's path (NWP-20261209-03)")
 	}
+}
+
+// convergeBaseOf is the base a head gives. local is the digests of this phone's own tree when it published the head, nil
+// when it did not.
+func convergeBaseOf(ref, head string, m chunkManifest, local map[string]string) convergeBase {
+	b := convergeBase{V: 1, Head: head}
+	var unk map[string]bool
+	b.Sum, unk, b.Idx = pkgSumPartOf(m) // NWP-20261225-12: a partial head is a base too
+	b.Unk = convergeSortedSet(unk)
+	b.AppsOK, b.Apps = true, convergeAppsSums(m)
+	return b
 }
 
 // convergeSortedSet is the sorted members of a set (nil when empty).
@@ -460,7 +493,255 @@ func convergeReadBase(ref string) (convergeBase, bool) {
 	if f == "" || !convergeRead(f, &b) || b.V != 1 {
 		return convergeBase{}, false
 	}
+	if b.Idx && b.Sum == nil {
+		b.Sum = map[string]string{} // an indexed scope with no unit: its writers add to this map
+	}
 	return b, true
+}
+
+// convergeSent is what a push is about to make the base of its scope, written down before the head's PUT: when the push
+// is cut after the store took the head, or its read-back shows another head, the next save finds its own work by it.
+type convergeSent struct {
+	V    int          `json:"v"`
+	Base convergeBase `json:"base"`
+	Snd  string       `json:"snd,omitempty"`
+	Man  string       `json:"man,omitempty"` // the vault only: the manifest it sent, to find it among the stored vault's older versions
+	// Fetched is the copies a fetch has put in place here since that push, unit -> digest (convergeFetched).
+	Fetched map[string]string `json:"fetched,omitempty"`
+}
+
+// convergeOwnPush is a new mark for one push (chunkManifest.Snd): the round tag does not tell two pushes of one phone
+// apart (a push without a round file has sequence 0, and a push whose head never landed gives its sequence to the next).
+func convergeOwnPush() string {
+	if convergeMode() != cvOn {
+		return ""
+	}
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return ""
+	}
+	return hex.EncodeToString(b[:])
+}
+
+// convergeOwnPushT is one of this session's own pushes: its mark, and for the vault the time of that save
+// (vault.LastSeal). A person who puts that version back later (rollbackHead) gives its manifest, mark included, a new
+// time; every other edit of the vault around it (a PIN, a storage payment, a keyslot) keeps the time.
+type convergeOwnPushT struct {
+	Snd string `json:"s"`
+	At  int64  `json:"t,omitempty"`
+}
+
+// convergeOwnMarksFile holds this session's own pushes of one scope, newest last.
+func convergeOwnMarksFile(ref string) string {
+	d := convergeDir()
+	if d == "" || ref == "" {
+		return ""
+	}
+	return filepath.Join(d, "pushed", ref)
+}
+
+const convergeOwnMarksMax = 64
+
+// convergeOwnMark reports whether the stored copy m is as one of this session's own pushes left it. A version of this
+// phone's that a person put back is not: that is a change, whoever wrote the version.
+func convergeOwnMark(ref string, m chunkManifest) bool {
+	var l []convergeOwnPushT
+	if f := convergeOwnMarksFile(ref); m.Snd == "" || f == "" || !convergeRead(f, &l) {
+		return false
+	}
+	for _, p := range l {
+		if p == (convergeOwnPushT{m.Snd, m.sealed}) {
+			return true
+		}
+	}
+	return false
+}
+
+func convergeAddOwnMark(ref string, p convergeOwnPushT) {
+	f := convergeOwnMarksFile(ref)
+	if f == "" || p.Snd == "" {
+		return
+	}
+	var l []convergeOwnPushT
+	convergeRead(f, &l)
+	if l = append(l, p); len(l) > convergeOwnMarksMax {
+		l = l[len(l)-convergeOwnMarksMax:]
+	}
+	_ = convergeWrite(f, l)
+}
+
+func convergeSentFile(ref string) string {
+	d := convergeDir()
+	if d == "" || ref == "" {
+		return ""
+	}
+	return filepath.Join(d, "sent", ref)
+}
+
+// convergeNoteSent writes the record. Only the "on" mode, and only the scopes a round or a first-wins refusal judges. v
+// is the vault this push publishes (nil for a bare head); a scope's own vault says nothing here, since no scope is ever
+// put back.
+func convergeNoteSent(profile, ref, head string, v *vault, m chunkManifest, local map[string]string) {
+	_, sc := convergeSplit(profile)
+	f := convergeSentFile(ref)
+	if f == "" || convergeMode() != cvOn || !(convergeScopeOn(profile) || sc == "#sys") {
+		return
+	}
+	s, at := convergeSent{V: 1, Base: convergeBaseOf(ref, head, m, local), Snd: m.Snd}, int64(0)
+	if sc == "" && v != nil {
+		s.Man, at = v.Manifest, v.LastSeal
+	}
+	if convergeWrite(f, s) != nil {
+		os.Remove(f) // an older push's record says nothing about this one
+	}
+	convergeAddOwnMark(ref, convergeOwnPushT{m.Snd, at})
+}
+
+// convergeTakeBase makes b the base of ref and b.Head the head its receipt names: this phone holds that copy whole. An
+// older base that cannot be replaced goes, and the room it took is there for a second try. False: one of the two is not
+// written (no base takes today's path), so what told the caller of that copy must stay for the next save.
+func convergeTakeBase(ref string, b convergeBase) bool {
+	f := convergeBaseFile(ref)
+	wrote := convergeWrite(f, b) == nil
+	if !wrote {
+		os.Remove(f)
+		if wrote = convergeWrite(f, b) == nil; !wrote {
+			fmt.Println("converge: a base was not written; that scope takes today's path (NWP-20261209-03)")
+		}
+	}
+	return writeRestoreReceiptOnly(ref, b.Head) && wrote
+}
+
+// convergeOwnWork brings the receipt and the base of ref up to this session's own last push, before any verdict is
+// taken against the stored head (head, m):
+//
+//  1. The stored copy is what that push sent: the same head, or the same mark (the round's own record edits a vault after
+//     the push, and a person may have put the version back). The base is what the push sent. A copy fetched since came
+//     from a head that this push has replaced: it is newer than what the push sent, and the next save publishes it.
+//  2. It is what an EARLIER push of this session left (convergeOwnMark): its answer was lost and it landed late.
+//  3. Something else is stored now, and the push landed: the stored vault names it among its older versions. Or there is
+//     no base with digests here (a part that was empty at the sign-in), and the receipt names that push's head, which is
+//     written only when the store answered. Another phone's save or a person who put a version back came after it. The
+//     base is what the push sent, with what was fetched since, so what moved is that other change, and nothing that this
+//     phone sent reads as lost.
+//  4. Nothing says whether the push landed. A unit that the stored head holds with exactly the digest this phone sent is
+//     this phone's copy too, and only that unit's base moves: the phone had that digest when it sent it.
+//
+// Beside a base the receipt proves nothing: it says that the push landed, not that the head stored now was made on it.
+// The record goes once the base is written. Until then it stays, the next save tries again, and settled is false: the
+// base does not say what this phone sent, and nothing may be judged by it.
+func convergeOwnWork(ref, head string, m chunkManifest) (settled bool) {
+	f := convergeSentFile(ref)
+	var s convergeSent
+	if f == "" || head == "" || convergeMode() != cvOn {
+		return true
+	}
+	noted := convergeRead(f, &s) && s.V == 1
+	settled = true
+	defer func() {
+		if settled {
+			os.Remove(f)
+		}
+	}()
+	b, ok := convergeReadBase(ref)
+	landed := func() bool { return restoreReceiptHead(ref) == s.Base.Head }
+	switch {
+	case noted && (s.Base.Head == head || (m.Snd != "" && s.Snd == m.Snd)):
+		s.Base.Head = head
+		return convergeTakeBase(ref, s.Base)
+	case convergeOwnMark(ref, m):
+		return ok && b.Head == head && restoreReceiptHead(ref) == head ||
+			convergeTakeBase(ref, convergeBaseOf(ref, head, m, nil))
+	case noted && (m.past[s.Man] || (!ok || s.Base.Idx && !b.Idx) && landed()):
+		for u, d := range s.Fetched {
+			s.Base.placed(u, d)
+		}
+		return convergeTakeBase(ref, s.Base)
+	case !noted:
+		return true
+	case !ok:
+		if haveRestoreReceipt(ref) || loginRosterHead(ref) != loginRosterNone {
+			return true
+		}
+		b = convergeBase{V: 1, AppsOK: true} // the sign-in saw no head: every stored app is another phone's, or this push's
+	}
+	rs, _, idx := pkgSumPartOf(m)
+	if !b.Idx || !idx || !s.Base.Idx {
+		rs = nil // the app code's heads have no digest index; their half is below
+	}
+	n := 0
+	for u, d := range s.Base.Sum {
+		if rs[u] == d && b.Sum[u] != d {
+			b.Sum[u] = d
+			n++
+		}
+	}
+	as := convergeAppsSums(m)
+	if !b.AppsOK || !s.Base.AppsOK {
+		as = nil
+	}
+	for u, d := range s.Base.Apps {
+		if as[u] == d && b.Apps[u] != d {
+			if b.Apps == nil {
+				b.Apps = map[string]string{}
+			}
+			b.Apps[u] = d
+			n++
+		}
+	}
+	if n > 0 && convergeWrite(convergeBaseFile(ref), b) != nil {
+		fmt.Println("converge: a base was not written; that scope is judged at the next save (NWP-20261224-56)")
+		return false
+	}
+	return true
+}
+
+// convergeFetched tells the base of one scope which copy of pkg the fetch put in place on this phone; sum is its digest
+// ("" = not known). While the data were not here every save carried the stored copy and gave the app no verdict, so the
+// base may name another copy than the one now placed: an older one (another phone saved since), and an edit made on the
+// new copy would read as made on the old one; or a newer one (the list stored now gave no answer, and the sign-in's copy
+// was placed), and that older copy would read as an edit. An app that is behind stays behind, on the base it has: nothing
+// in this session puts the newer copy in its place yet.
+func convergeFetched(profile, pass, pkg, sum string) {
+	if sum == "" || convergeMode() != cvOn {
+		return
+	}
+	bare, _ := convergeSplit(profile)
+	ref := profileRefV2(profile, pass)
+	if convergeLoadPins(bare, pass)[pkg] {
+		return
+	}
+	// The record of a push that no save has settled yet holds a base too, and the next save may take that one
+	// (convergeOwnWork). It learns of the copy first: after a stop between the two writes it still names what is here.
+	var s convergeSent
+	failed := false
+	if f := convergeSentFile(ref); f != "" && convergeRead(f, &s) && s.V == 1 && s.Fetched[pkg] != sum {
+		if s.Fetched == nil {
+			s.Fetched = map[string]string{}
+		}
+		s.Fetched[pkg] = sum
+		failed = convergeWrite(f, s) != nil
+	}
+	if b, ok := convergeReadBase(ref); ok && b.placed(pkg, sum) {
+		failed = convergeWrite(convergeBaseFile(ref), b) != nil || failed
+	}
+	if failed {
+		fmt.Println("converge: a base was not written; an edit in a fetched app may read as made on an older copy (NWP-20261224-56)")
+	}
+}
+
+// placed makes b name sum as the copy of pkg that lies on this phone, known from now on. False when b keeps no digests, or
+// says so already.
+func (b *convergeBase) placed(pkg, sum string) bool {
+	if !b.Idx || (b.Sum[pkg] == sum && !slices.Contains(b.Unk, pkg)) {
+		return false
+	}
+	if b.Sum == nil {
+		b.Sum = map[string]string{}
+	}
+	b.Sum[pkg] = sum
+	b.Unk = slices.DeleteFunc(b.Unk, func(u string) bool { return u == pkg })
+	return true
 }
 
 // ---------------------------------------------------------------------------------------------------
@@ -477,35 +758,120 @@ func convergePinFile(bare, pass string) string {
 	return filepath.Join(d, "pins", convergeSessionKey(bare, pass))
 }
 
+// convergePins is the session's record of the apps that are BEHIND here: the stored copy is another phone's, and this
+// phone's own copy is an older or a lost one. A behind app takes the stored side in every save until the stored copy is
+// put in place. U is unit -> scope word -> the digest this phone's own copy had when it was last judged
+// ("" = no data in that scope): a behind app changed here only when its copy differs from that one, so each lost edit is
+// told once and an app nobody touched is never told.
+type convergePins struct {
+	V int                          `json:"v"`
+	U map[string]map[string]string `json:"u"`
+	// R is the storages whose rows this phone merges one by one with the stored ones. Such a storage can be behind, but it is
+	// never swapped, so the list of the apps to put in place (GET-BEHIND) leaves it out. Nothing writes R yet: it comes with
+	// the step that merges the records.
+	R []string `json:"r,omitempty"`
+	// I is unit -> scope word -> the last copy a person's phone wrote of the copy that lies here, noted when the app became
+	// behind. Q is the apps whose stored copy holds nothing since that one but what the app wrote by itself on another
+	// phone: such an app is behind, but nothing that a person did is missing here. Nothing writes I and Q yet: they come
+	// with the step that tells an app's own writes from a person's.
+	I map[string]map[string]string `json:"i,omitempty"`
+	Q map[string]bool              `json:"q,omitempty"`
+}
+
+// errConvergePins is a pin file that reads and holds no list.
+var errConvergePins = errors.New("converge: not a list of the apps that are behind")
+
+// convergePinsAt reads a pin file whatever NOWHERE_CONVERGE says in this process (the login daemon's reply). No file is an
+// empty list. A file that does not read, or holds no list (errConvergePins), is an error: which apps are behind is not
+// known then. A save refuses on the first, since the next one may read it; the second would refuse every save of the
+// session, the sign-out's too, so a save goes on from an empty list and its own part replaces the file.
+func convergePinsAt(f string) (convergePins, error) {
+	none := convergePins{V: 1, U: map[string]map[string]string{}}
+	if f == "" {
+		return none, nil
+	}
+	b, err := os.ReadFile(f)
+	if errors.Is(err, os.ErrNotExist) {
+		return none, nil
+	}
+	if err != nil {
+		return none, err
+	}
+	var p convergePins
+	if json.Unmarshal(b, &p) != nil || p.V != 1 || p.U == nil {
+		return none, errConvergePins
+	}
+	return p, nil
+}
+
+// convergeReadPins is the session's record, an empty one where it cannot be read.
+func convergeReadPins(bare, pass string) convergePins {
+	p, _ := convergePinsAt(convergePinFile(bare, pass))
+	return p
+}
+
 func convergeLoadPins(bare, pass string) map[string]bool {
-	var l []string
 	out := map[string]bool{}
-	if f := convergePinFile(bare, pass); f != "" && convergeRead(f, &l) {
-		for _, u := range l {
-			out[u] = true
-		}
+	for u := range convergeReadPins(bare, pass).U {
+		out[u] = true
 	}
 	return out
 }
 
-// convergePin records the units this phone lost or carried over a different live copy. Only the "on" mode pins: a pin changes what a later round publishes.
+// convergePin marks units as behind here. Only the "on" mode pins: a pin changes what a later round publishes.
 func convergePin(bare, pass string, units map[string]bool) {
+	convergePinJudged(bare, pass, "", units, nil)
+}
+
+// convergePinJudged marks units as behind here, and records in scope the digests this save judged this phone's own
+// copies by (units, and any app already behind). False: the session's list does not hold them.
+func convergePinJudged(bare, pass, scope string, units map[string]bool, judged map[string]string) bool {
 	f := convergePinFile(bare, pass)
-	if f == "" || len(units) == 0 || convergeMode() != cvOn {
-		return
+	if f == "" || (len(units) == 0 && len(judged) == 0) || convergeMode() != cvOn {
+		return true
 	}
-	all := convergeLoadPins(bare, pass)
+	p, err := convergePinsAt(f)
 	for u := range units {
-		all[u] = true
+		if p.U[u] == nil {
+			p.U[u] = map[string]string{}
+		}
 	}
-	l := make([]string, 0, len(all))
-	for u := range all {
-		l = append(l, u)
+	w := convergeScopeWord(scope)
+	for u, d := range judged {
+		if p.U[u] != nil {
+			p.U[u][w] = d
+		}
 	}
-	sort.Strings(l)
-	if convergeWrite(f, l) != nil {
+	if (err != nil && err != errConvergePins) || convergeWrite(f, p) != nil { // an unread list is not replaced by this part of it
 		fmt.Println("converge: the session pins were not written (NWP-20261209-03)")
+		return false
 	}
+	return true
+}
+
+// convergeParked is the copies a swap is putting in place: unit -> scope word -> the digest of the stored copy that
+// converge-park planned ("" = that copy holds no data in the scope). Nothing writes it yet: with the step that ends a swap
+// it becomes the app's base.
+type convergeParked struct {
+	V int                          `json:"v"`
+	U map[string]map[string]string `json:"u"`
+	I map[string]map[string]string `json:"i,omitempty"` // the same for that head's PkgIdle
+}
+
+func convergeParkedFile(bare, pass string) string {
+	d := convergeDir()
+	if d == "" {
+		return ""
+	}
+	return filepath.Join(d, "parked", convergeSessionKey(bare, pass))
+}
+
+func convergeReadParked(bare, pass string) convergeParked {
+	var p convergeParked
+	if f := convergeParkedFile(bare, pass); f == "" || !convergeRead(f, &p) || p.V != 1 || p.U == nil {
+		return convergeParked{V: 1, U: map[string]map[string]string{}}
+	}
+	return p
 }
 
 // convergeDelFile is the units this session deleted because the #apps head's Gone names them. The live copy stays
@@ -575,21 +941,52 @@ func convergeAppendDiscards(bare, pass, scope string, units map[string]bool, won
 		l = append(l, u)
 	}
 	sort.Strings(l)
-	minute := discardNoticeNow().Unix() / 60
+	minute := convergeToldMinutes(bare, pass, l)
 	lost, _ := json.Marshal(deviceLabel())
 	var b strings.Builder
 	for _, u := range l {
 		w, _ := json.Marshal(won[u])
-		fmt.Fprintf(&b, "%s\t%s\t%d\t%s\t%s\n", u, convergeScopeWord(scope), minute, w, lost)
+		fmt.Fprintf(&b, "%s\t%s\t%d\t%s\t%s\n", u, convergeScopeWord(scope), minute[u], w, lost)
 	}
 	if err := os.MkdirAll(filepath.Dir(f), 0o700); err == nil {
 		if fh, err := os.OpenFile(f, os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0o600); err == nil {
-			fh.WriteString(b.String())
+			st, serr := fh.Stat()
+			_, err = fh.WriteString(b.String())
+			if err != nil && serr == nil {
+				fh.Truncate(st.Size()) // half a line would take the next save's first line with it
+			}
 			fh.Close()
-			return
+			if err == nil {
+				return
+			}
 		}
 	}
 	fmt.Println("converge: the discard list was not written (NWP-20261209-03)")
+}
+
+// convergeToldMinutes is the minute each unit's lines carry: now, or the minute an earlier scope of this round already
+// told it with. One edit lost in the vault and in #de is one notice, however long the save takes between the two.
+func convergeToldMinutes(bare, pass string, units []string) map[string]int64 {
+	now := discardNoticeNow().Unix() / 60
+	out := map[string]int64{}
+	f := convergeRoundFile(bare, pass, envRound())
+	var r convergeRound
+	known := f != "" && convergeRead(f, &r) && r.V == 1
+	if r.Told == nil {
+		r.Told = map[string]int64{}
+	}
+	for _, u := range units {
+		t, had := r.Told[u]
+		if !had {
+			t = now
+			r.Told[u] = t
+		}
+		out[u] = t
+	}
+	if known {
+		convergeWrite(f, r)
+	}
+	return out
 }
 
 // ---------------------------------------------------------------------------------------------------
@@ -608,6 +1005,15 @@ type convergeRound struct {
 	Unk []string `json:"unk,omitempty"`
 	// Q is the round's sequence: every push of the round tags its head with it (NWP-20261217-06, round_tag.go).
 	Q uint64 `json:"q,omitempty"`
+	// Opened is the apps the person opened on this phone (fileOpenedList), as the vault push read them. Fresh: the list was
+	// written for this save.
+	Fresh  bool     `json:"fresh,omitempty"`
+	Opened []string `json:"opened,omitempty"`
+	// Idle and From are what the save notes for the apps it marks behind (convergePins.Q and I); nothing writes them yet.
+	Idle []string                     `json:"idle,omitempty"`
+	From map[string]map[string]string `json:"from,omitempty"`
+	// Told is the minute each unit was put on the discard list in this round (convergeToldMinutes).
+	Told map[string]int64 `json:"told,omitempty"`
 }
 
 func convergeRoundFile(bare, pass, round string) string {
@@ -633,6 +1039,14 @@ func convergeRemoteHead(base, scoped, pass string) (head string, m chunkManifest
 		}
 		if json.Unmarshal(pt[len(cdcMagic):], &m) != nil {
 			return
+		}
+		if strings.IndexByte(scoped, '#') < 0 {
+			if v, isV := parseVault(getHeadBlob(base, h)); isV {
+				if vaultHeaderReady(v, dk) != nil {
+					return // the older versions are in the header (rotating-head-names-design.md 5.5): unread, never "none"
+				}
+				m.sealed, m.past = v.LastSeal, v.olderManifests()
+			}
 		}
 		head, ok = h, true
 	})
@@ -671,26 +1085,38 @@ func convergePlanRound(base, profile, pass, head string, oldM chunkManifest) {
 	var maxQ uint64          // NWP-20261217-06: the largest round sequence among the heads read here
 	own, _ := convergeOwn()
 	other := map[string]bool{} // NWP-20261230-21: another phone's own units in any scope's stored head
+	behind := convergeLoadPins(profile, pass)
+	if convergeMode() == cvOn {
+		r.Opened, r.Fresh = fileOpenedList()
+	}
+	opened := map[string]bool{}
+	for _, u := range r.Opened {
+		opened[u] = r.Fresh
+	}
 	for _, sc := range convergeScopes {
-		// The base is read first: its unknown set counts even when the stored head is unreadable or the other side
-		// has no index, so a pin or another scope's movement never puts such a unit in Remote.
-		b, hasB := convergeReadBase(profileRefV2(profile+sc, pass))
+		ref := profileRefV2(profile+sc, pass)
+		h, m, readable := head, oldM, true
+		if sc != "" {
+			h, m, readable = convergeRemoteHead(base, profile+sc, pass)
+		}
+		settled := !readable || convergeOwnWork(ref, h, m) // this phone's own last save is not another phone's change
+		// The base's unknown set counts even when the stored head is unreadable or the other side has no index, so a pin
+		// or another scope's movement never puts such a unit in Remote.
+		b, hasB := convergeReadBase(ref)
 		if hasB {
 			for _, u := range b.Unk {
 				unk[u] = true
 			}
 		}
-		h, m := head, oldM
-		if sc != "" {
-			var ok bool
-			if h, m, ok = convergeRemoteHead(base, profile+sc, pass); !ok {
-				continue // that scope's own push will find its head unreadable
-			}
+		if !readable {
+			continue // that scope's own push will find its head unreadable
 		}
 		if m.Rnd != nil && m.Rnd.Q > maxQ {
 			maxQ = m.Rnd.Q
 		}
-		r.Heads[sc] = h
+		if settled {
+			r.Heads[sc] = h // without it that scope's own push has no verdicts, also when its base can be written by then
+		}
 		for u := range convergeOtherOwn(m, own) {
 			other[u] = true
 		}
@@ -698,10 +1124,10 @@ func convergePlanRound(base, profile, pass, head string, oldM chunkManifest) {
 		for u := range rUnk {
 			unk[u] = true
 		}
-		if !hasB || !b.Idx || !rIdx {
+		if !settled || !hasB || !b.Idx || !rIdx {
 			continue // doubt: this scope's movement is not knowable, and its own push takes today's path
 		}
-		for u := range convergeMoved(b.Sum, rs) {
+		for u := range b.movedFor(m, rs, opened, behind) {
 			remote[u] = true
 		}
 	}
@@ -711,7 +1137,7 @@ func convergePlanRound(base, profile, pass, head string, oldM chunkManifest) {
 			r.Gone = append(r.Gone, u)
 		}
 	}
-	for u := range convergeLoadPins(profile, pass) {
+	for u := range behind {
 		remote[u] = true
 	}
 	for u := range unk {
@@ -747,18 +1173,22 @@ type convergePlan struct {
 	bare    string
 	pass    string
 	why     string          // "" or the fixed doubt word
-	refuse  bool            // on, and the stored head moved after the round took its verdicts: the push is refused
+	refuse  bool            // on, and the stored head moved after the round took its verdicts, or the pins did not read or write: the push is refused
 	apply   bool            // on, no doubt: the walk excludes carry+del and the carry runs
 	remote  map[string]bool // every unit taking the remote side (pins included)
 	carry   map[string]bool // remote-side units the stored head holds: carried by hash
 	del     map[string]bool // remote-side units absent in the stored head, named in Gone: deleted
-	pinned  map[string]bool
+	pinned  map[string]bool // the apps that are behind here (convergePins)
 	unk     map[string]bool // NWP-20261225-12: units unknown in this scope's base or stored head: no verdict, counted
 	own     map[string]bool // NWP-20261228-01: this phone's own units: no verdict, the local copy, counted as own
 	bsum    map[string]string
+	from    convergeBase // the base the verdicts were taken from; bsum is its digests
 	rsum    map[string]string
 	carried bool // the carry ran and carried every unit in carry
 	logged  bool // finish ran: one line per round and scope
+	// calm and origin are the round's Idle and From.
+	calm   map[string]bool
+	origin map[string]map[string]string
 	// rby is the stored head's PkgBy (NWP-20261211-02): unit -> the label of the phone that won it. A discard's entry
 	// names it as the winner.
 	rby map[string]string
@@ -770,9 +1200,34 @@ type convergePlan struct {
 	// phone's label. No verdict, counted as other. othc is those the plan carries by hash (the walk skips them).
 	other map[string]string
 	othc  map[string]bool
+	// judged is what a behind app's own copy was when it was last judged (convergePins, this scope). unf is the packages
+	// whose data this scope never fetched to this phone (noteUnfetched): their copy here is no copy, only the folder that
+	// an install makes, so they are never changed here and never behind; a fetch puts the copy stored then in place
+	// (convergeFetched). #keys has no such list: such an app still gets behind through its keys. opened is the apps opened on this phone, fresh whether that list was written for this save
+	// (convergeRound).
+	judged map[string]string
+	unf    map[string]bool
+	opened map[string]bool
+	fresh  bool
 }
 
-// convergeTesting is test-only: a hook run after a plan is made, before the walk (to move a head under it).
+// changedHere reports whether this phone's own copy of a unit changed since it was last judged. ld is its digest now and
+// inL whether it has data here in this scope. An app that is not behind is judged against the base.
+func (p *convergePlan) changedHere(u, ld string, inL bool) bool {
+	if p.woke[u] || p.unf[u] {
+		return false // only the sign-in wake wrote it, or its data was never fetched to this phone
+	}
+	if !inL {
+		ld = ""
+	}
+	if d, ok := p.judged[u]; ok {
+		return ld != d
+	}
+	bd, inB := p.bsum[u]
+	return inL != inB || ld != bd
+}
+
+// convergeAfterPlanHook is test-only: run after a plan is made, before the walk (to move a head under it).
 var convergeAfterPlanHook func()
 
 // convergeScopeOn reports whether a push takes part in a round: an incremental seal of the vault, #de, #keys or #apps.
@@ -791,7 +1246,20 @@ func convergePlanFor(profile, pass, head string, oldM chunkManifest) *convergePl
 	}
 	bare, sc := convergeSplit(profile)
 	p := &convergePlan{mode: convergeMode(), scope: sc, bare: bare, pass: pass}
+	p.pinned, p.judged = map[string]bool{}, map[string]string{}
+	pins, perr := convergePinsAt(convergePinFile(bare, pass))
+	for u, by := range pins.U {
+		p.pinned[u] = true
+		if d, ok := by[convergeScopeWord(sc)]; ok {
+			p.judged[u] = d
+		}
+	}
 	doubt := func(w string) *convergePlan { p.why = w; return p }
+	if perr != nil && perr != errConvergePins && p.mode == cvOn {
+		// Without the list an app that is behind reads as this phone's own, and its older copy would go over the stored one.
+		p.refuse = true
+		return doubt("no-pins")
+	}
 	var r convergeRound
 	f := convergeRoundFile(bare, pass, os.Getenv("NOWHERE_ROUND"))
 	if f == "" || !convergeRead(f, &r) || r.V != 1 {
@@ -813,9 +1281,15 @@ func convergePlanFor(profile, pass, head string, oldM chunkManifest) *convergePl
 		return doubt("no-own") // NWP-20261228-01: which units are this phone's is not known: fail closed
 	}
 	p.own = own
-	p.remote, p.pinned = map[string]bool{}, convergeLoadPins(bare, pass)
+	p.remote, p.opened, p.fresh = map[string]bool{}, map[string]bool{}, r.Fresh
 	for _, u := range r.Remote {
 		p.remote[u] = true
+	}
+	for u := range p.pinned {
+		p.remote[u] = true // behind since the round was written, or the round could not read the list
+	}
+	for _, u := range r.Opened {
+		p.opened[u] = true
 	}
 	for u := range p.own {
 		delete(p.remote, u) // this phone's own unit is never carried, deleted, discarded or pinned
@@ -835,7 +1309,13 @@ func convergePlanFor(profile, pass, head string, oldM chunkManifest) *convergePl
 		if !carryEssential() {
 			return doubt("uncarryable") // the essential carry is what takes the stored line and files
 		}
-		b, hasB := convergeReadBase(profileRefV2(profile, pass))
+		ref := profileRefV2(profile, pass)
+		b, hasB := convergeReadBase(ref)
+		if !hasB && !haveRestoreReceipt(ref) && appsNoHeadAtLogin(profile, ref) {
+			// NWP-20270107-33: the sign-in proved there was no #apps head and nothing landed since, so the base is
+			// empty, not unknown: every stored app is another phone's.
+			b, hasB = convergeBase{AppsOK: true}, true
+		}
 		if !hasB || !b.AppsOK {
 			return doubt("no-base")
 		}
@@ -895,6 +1375,7 @@ func convergePlanFor(profile, pass, head string, oldM chunkManifest) *convergePl
 		}
 	}
 	p.bsum, p.rsum = b.Sum, rs
+	p.from = b
 	// NWP-20261225-12: a unit unknown in the base or the stored head is never carried, deleted, discarded or pinned:
 	// it takes today's path (the local copy), and the rest of the scope converges. The round's set holds the units
 	// unknown in every scope, so a unit unknown in the vault is not deleted in #de either.
@@ -965,8 +1446,21 @@ func convergeKeySet(m map[string]string) map[string]bool {
 	return out
 }
 
-// refused reports whether the "on" mode refuses this push: its stored head moved after the round took its verdicts.
+// refused reports whether the "on" mode refuses this push: its stored head moved after the round took its verdicts, or
+// the list of the apps that are behind here did not read, or could not be written (pin). The next save takes its verdicts
+// anew.
 func (p *convergePlan) refused() bool { return p != nil && p.refuse }
+
+// refusal is the refused push's reason in its log line.
+func (p *convergePlan) refusal() string {
+	switch p.why {
+	case "no-pins":
+		return "the list of the apps that are behind here could not be read"
+	case "pins-unwritten":
+		return "the list of the apps that are behind here could not be written"
+	}
+	return "the stored head moved after the convergence round took its verdicts"
+}
 
 // exempt reports whether the STALE BASE refusal is lifted for this push: on, no doubt, and the plan was taken against
 // the head this push read (convergePlanFor checked the round's binding). The in-flight expectRef check is untouched.
@@ -1116,7 +1610,7 @@ func convergeUnitDigests(profile string, key []byte, src string, want map[string
 			if info.IsDir() && (isPlayDownloadPath(rel) || strings.HasPrefix(info.Name(), mediaCacheDirName) || isOdFetchStagePath(rel) || isAppCodeStagePath(rel)) {
 				return filepath.SkipDir
 			}
-			if cacheDir, _ := isAppCacheRel(rel); info.IsDir() && cacheDir {
+			if cacheDir, _ := isAppCacheRel(rel, isSharedMediaScope(profile)); info.IsDir() && cacheDir {
 				visit(p, rel, info) // NWP-20270104-05: the seal's entry rule -- the folder's entry, none of its files
 				return filepath.SkipDir
 			}
@@ -1178,6 +1672,7 @@ func (p *convergePlan) finish(local map[string]string) {
 	// the live copy, that copy is stale, and a later round would read it as a local change and publish it over the
 	// stored one. A lost unit (a discard) is one of them.
 	pin := map[string]bool{}
+	judged := map[string]string{} // this phone's own copy of each behind app, as this save judges it
 	units := map[string]bool{}
 	for _, m := range []map[string]string{p.bsum, p.rsum, local} {
 		for u := range m {
@@ -1202,12 +1697,11 @@ func (p *convergePlan) finish(local map[string]string) {
 		}
 		bd, inB := p.bsum[u]
 		rd, inR := p.rsum[u]
-		ld, inL := local[u]
-		localMoved := inL != inB || ld != bd
+		ld, inL := local[u] // ld is "" without data here
+		localMoved := p.changedHere(u, ld, inL)
 		if p.woke[u] {
 			// NWP-20261230-01: the local copy still holds what the settle recorded after the sign-in boot wake: the
 			// wake's write is not a change here. A local-side woke unit is carried, never pinned.
-			localMoved = false
 			c.woke++
 		}
 		if !p.remote[u] {
@@ -1218,8 +1712,11 @@ func (p *convergePlan) finish(local map[string]string) {
 			}
 			continue
 		}
-		if inR && !p.del[u] && !(inL && ld == rd) {
+		if inR && !p.del[u] && !p.unf[u] && !(inL && ld == rd) {
 			pin[u] = true
+		}
+		if local != nil && !p.del[u] && !p.unf[u] && (pin[u] || p.pinned[u]) {
+			judged[u] = ld // "" when it has no data here
 		}
 		switch {
 		case p.del[u]:
@@ -1228,13 +1725,14 @@ func (p *convergePlan) finish(local map[string]string) {
 			c.local++ // the stored head does not hold it in this scope: the local copy stays
 		case inL && ld == rd:
 			c.same++
-		case p.pinned[u] && inB && rd == bd:
-			c.pinned++ // the remote did not move: the unit takes the remote side because this phone lost it earlier
-		case localMoved && local != nil:
+		case local != nil && localMoved:
 			// a known local change, a removal included: the base held the unit and this phone's tree no longer does
-			// (RF-007). With no local index (local nil) absence is unknown, never a change.
+			// (RF-007). With no local index (local nil) absence is unknown, never a change. An edit made while the app is
+			// behind is one too: it is carried over like the first, so it is told like the first.
 			c.discard++
 			lost[u] = true
+		case p.pinned[u] && inB && rd == bd:
+			c.pinned++ // the remote did not move: the unit takes the remote side because it is behind here
 		case !inB:
 			c.newRemote++
 		default:
@@ -1242,10 +1740,59 @@ func (p *convergePlan) finish(local map[string]string) {
 		}
 	}
 	convergeAppendDiscards(p.bare, p.pass, p.scope, lost, p.rby)
-	convergePin(p.bare, p.pass, pin)
+	p.pin(pin, judged)
 	convergeRecordDels(p.bare, p.pass, p.del)
 	fmt.Printf("converge %s: scope %s unchanged=%d local=%d remote=%d same=%d discard=%d new=%d deleted=%d pinned=%d unknown=%d own=%d other=%d woke=%d doubt=0 (NWP-20261209-03)\n",
 		p.mode, convergeScopeWord(p.scope), c.unchanged, c.local, c.remote, c.same, c.discard, c.newRemote, c.deleted, c.pinned, c.unknown, c.own, c.other, c.woke)
+}
+
+// noteUnfetched gives the plan this scope's packages whose data was never fetched to this phone: excl, the ones the walk
+// leaves out for it (an app that is Off here is a removal, so it is not among them). A copy: exclude adds the plan's own
+// units to the same map. A list that did not read (ok false) says nothing of any app, and the guard further on refuses
+// this save for it: the plan gives its verdicts at the next one. nil-safe.
+func (p *convergePlan) noteUnfetched(excl map[string]bool, ok bool) {
+	if p == nil || p.mode != cvOn {
+		return
+	}
+	if !ok {
+		if !p.logged {
+			p.logged = true
+			fmt.Printf("converge %s: scope %s doubt=1 why=unfetched-list -- refused (NWP-20261224-56)\n", p.mode, convergeScopeWord(p.scope))
+		}
+		return
+	}
+	p.unf = make(map[string]bool, len(excl))
+	for u := range excl {
+		p.unf[u] = true
+	}
+}
+
+// pin records the apps this push found behind and the copies it judged them by, in the session's file and in the plan (a
+// retry of this push must not tell the same edit again). An app that is behind and not on the session's list would read as
+// this phone's own at the next save, and its older copy would go over the stored one: the push is refused then, except at
+// a sign-out, which no save of this session follows. Measure records nothing.
+func (p *convergePlan) pin(units map[string]bool, judged map[string]string) {
+	kept := convergePinJudged(p.bare, p.pass, p.scope, units, judged)
+	if p.mode != cvOn {
+		return
+	}
+	for u := range units {
+		if !kept && !p.pinned[u] && !signOutSeal() {
+			p.refuse, p.why = true, "pins-unwritten"
+		}
+	}
+	if p.pinned == nil {
+		p.pinned = map[string]bool{}
+	}
+	if p.judged == nil {
+		p.judged = map[string]string{}
+	}
+	for u := range units {
+		p.pinned[u] = true
+	}
+	for u, d := range judged {
+		p.judged[u] = d
+	}
 }
 
 // ---------------------------------------------------------------------------------------------------

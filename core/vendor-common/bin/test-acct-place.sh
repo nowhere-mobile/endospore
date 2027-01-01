@@ -14,6 +14,9 @@
 # the placed CE db (CUT=db) or -wal (CUT=wal) after the real copy. P1 and P2: no accounts_ce.db* is left, the log has
 # `copied short`. P3: a whole CE+DE copy is placed as before. Each runs under every shell found.
 #
+# NWP-20261224-35: the two dbs land as a pair, whole, or neither stays: a DE-only hold places nothing, and a short copy of
+# any of the four files (CUT=db|wal|de|dewal) removes both live dbs. The hold goes only after the guard's marker is written.
+#
 # NWP-20261207-06 (docs/product-decisions.md, "eight answers to harvest 62 ...", 2026-11-09, #6): an agent exit 5 (the
 # store could not be reached) makes acct_restore return 5, so the `in` arm ends the sign-in as BLANK NET; the hold is
 # removed as on any agent failure. Any other agent failure still returns 0. Both cases run under every shell found,
@@ -82,6 +85,12 @@ run(){
     printf '#!/usr/bin/env bash\necho "%s $*" >> "%s/trace"\nexec %s "$@"\n' "$t" "$T" "$(command -v $t)" > "$T/wrap/$t"
     chmod +x "$T/wrap/$t"
   done
+  # DBCOUNT=<n>: a row tool that answers n for a file that exists, and fails for one that does not. Unset: no tool.
+  if [ -n "${DBCOUNT:-}" ]; then
+    mkdir -p "$T/bin"
+    printf '#!/usr/bin/env bash\n[ -f "$2" ] || exit 1\necho %s\n[ "$1" = accounts-google ] && [ %s != 0 ] && echo someone@example.com\nexit 0\n' "$DBCOUNT" "$DBCOUNT" > "$T/bin/nowhere_db_fix"
+    chmod +x "$T/bin/nowhere_db_fix"
+  fi
   : > "$T/trace"
   {
     echo "T='$T'; STATE=\"\$T/state\"; LANE=rw; LOG=\"\$T/log\"; : > \"\$LOG\"; name=probe; pass=x; uid=10"
@@ -90,11 +99,11 @@ run(){
     echo 'agent_stub(){ local hold="$5"; '"${2:-:}"'; '"$(case "$1" in fail) echo return 1 ;; net) echo return 5 ;; *) echo return 0 ;; esac)"'; }'
     echo 'cmd(){ echo "cmd $*" >> "$T/trace"; }; chown(){ :; }; restorecon(){ :; }'
     # NWP-20261118-09: cp runs the traced wrapper, then cuts the placed CE db (CUT=db) or -wal (CUT=wal) to 3 bytes.
-    echo 'cp(){ local _cpl _cpr; command cp "$@"; _cpr=$?; for _cpl in "$@"; do :; done; case "${CUT:-}:$_cpl" in "db:$T/system_ce/10/") printf NEW > "$T/system_ce/10/accounts_ce.db" ;; "wal:$T/system_ce/10/") printf NEW > "$T/system_ce/10/accounts_ce.db-wal" ;; esac; return $_cpr; }'
+    echo 'cp(){ local _cpl _cpr; command cp "$@"; _cpr=$?; for _cpl in "$@"; do :; done; case "${CUT:-}:$_cpl" in "db:$T/system_ce/10/") printf NEW > "$T/system_ce/10/accounts_ce.db" ;; "wal:$T/system_ce/10/") printf NEW > "$T/system_ce/10/accounts_ce.db-wal" ;; "de:$T/system_de/10/") printf NE > "$T/system_de/10/accounts_de.db" ;; "dewal:$T/system_de/10/") printf NE > "$T/system_de/10/accounts_de.db-wal" ;; esac; return $_cpr; }'
     # mksh's print: -r raw, -n no newline, then `--`.
     # mksh keeps its real builtin.
     echo 'case "${KSH_VERSION:-}" in *MIRBSD*) ;; *) print(){ local nl=1; case "$1" in -*n*) nl=0 ;; esac; shift; [ "$1" = -- ] && shift; if [ $nl = 1 ]; then printf "%s\n" "$*"; else printf "%s" "$*"; fi; } ;; esac'
-    printf '%s\n' "$REWRITTEN"
+    printf '%s\n' "$REWRITTEN" | sed 's#/system/bin/nowhere_db_fix#$T/bin/nowhere_db_fix#g'
     echo "${3:-:}"
     echo "$4"
   } > "$T/run.sh"
@@ -165,21 +174,37 @@ run ok "" "$STALE" "$(mkhold "$DE"; echo 'acct_reload 10')"
 case "$(log)" in *"WARNING: no CE db placed for user 10"*) ok "a DE-only reload logs the no-CE warning" ;; *) no "a DE-only reload logs the no-CE warning -- $(log)" ;; esac
 [ "$(cat $TT/system_ce/10/accounts_ce.db)" = OLDCE ] && ok "a DE-only reload leaves the CE target alone" || no "a DE-only reload leaves the CE target alone"
 [ "$(cnt '^cp .*/ce/')" = 0 ] && ok "a DE-only reload copies nothing for CE" || no "a DE-only reload copies nothing for CE"
+{ [ "$(cnt '^cp .*/de/')" = 0 ] && [ "$(cat $TT/system_de/10/accounts_de.db)" = OLDDE ]; } && ok "a DE-only reload does not place the DE db either" || no "a DE-only reload does not place the DE db either"
 [ "$(cnt '^cmd account reload-user')" = 1 ] && ok "a DE-only reload still reloads" || no "a DE-only reload still reloads"
 [ ! -e "$TT/nowhere/acct-hold-10" ] && ok "a DE-only reload removes the hold" || no "a DE-only reload removes the hold"; done_
+
+echo "== NWP-20261224-35: the held copy outlives the guard's marker, in every shell =="
+# The row tool answers only when the file it is asked about is still there, as the real one does. Were the hold removed
+# before the count, count 0 would read as unknown and arm the guard on a profile that never had an account, whose #sys
+# would then be refused at every save (NWP-20260903-14).
+for RSH in "${SHELLS[@]}"; do
+  t="[$(basename "$RSH")]"
+  DBCOUNT=0 run ok "" "$STALE" "$(mkhold "$CE; $DE"; echo 'acct_reload 10')"
+  [ ! -e "$TT/state/.had_account" ] && ok "$t a stored db with 0 rows: the guard is not armed" || no "$t a stored db with 0 rows armed the guard -- $(log)"; done_
+  DBCOUNT=1 run ok "" "$STALE" "$(mkhold "$CE; $DE"; echo 'acct_reload 10')"
+  { [ -f "$TT/state/.had_account" ] && [ "$(sed -n 1p "$TT/system_ce/10/nowhere-acct-arrival" 2>/dev/null)" = 1 ]; } \
+    && ok "$t a stored db with 1 row: the guard is armed and the arrival record says 1" || no "$t a stored db with 1 row: marker or arrival record missing -- $(log)"; done_
+done
+RSH=bash
 
 echo "== NWP-20261118-09: a short CE copy leaves no torn file and arms the guard, in every shell =="
 ce_left(){ local f l=""; for f in "$TT"/system_ce/10/accounts_ce.db*; do [ -e "$f" ] && l="$l ${f##*/}"; done; echo "$l"; }
 for RSH in "${SHELLS[@]}"; do
   t="[$(basename "$RSH")]"
-  for cut in db wal; do
+  for cut in db wal de dewal; do
     run ok "" "$STALE; CUT=$cut" "$(mkhold "$CE; $DE"; echo 'acct_reload 10')"
     L=$(log); left=$(ce_left)
+    [ -z "$(ls "$TT/system_de/10")" ] && ok "$t $cut cut: no accounts_de.db* is left in the DE dir" || no "$t $cut cut: DE files left: $(ls "$TT/system_de/10" | tr "\n" " ")"
     [ -z "$left" ] && ok "$t $cut cut: no accounts_ce.db* is left in the CE dir" || no "$t $cut cut: torn CE files left:$left"
-    case "$L" in *"accounts_ce.db copied short for user 10"*) ok "$t $cut cut: the log has the copied-short line" ;; *) no "$t $cut cut: the copied-short line is missing -- $L" ;; esac
-    case "$L" in *"placed ce=no de=yes + reloaded"*"WARNING: no CE db placed"*) ok "$t $cut cut: the GRANT line says ce=no and the no-CE WARNING fires" ;; *) no "$t $cut cut: ce=no / no-CE WARNING missing -- $L" ;; esac
+    case "$cut" in db|wal) w=accounts_ce.db ;; *) w=accounts_de.db ;; esac
+    case "$L" in *"$w copied short for user 10"*) ok "$t $cut cut: the log has the copied-short line" ;; *) no "$t $cut cut: the copied-short line is missing -- $L" ;; esac
+    case "$L" in *"placed ce=no de=no + reloaded"*"WARNING: no CE db placed"*) ok "$t $cut cut: the GRANT line says ce=no de=no and the no-CE WARNING fires" ;; *) no "$t $cut cut: ce=no / no-CE WARNING missing -- $L" ;; esac
     [ -f "$TT/state/.had_account" ] && ok "$t $cut cut: .had_account is present" || no "$t $cut cut: .had_account is absent"
-    [ "$(cat "$TT/system_de/10/accounts_de.db" 2>/dev/null)" = NEWDE ] && ok "$t $cut cut: the DE db is still placed" || no "$t $cut cut: the DE db is not placed"
     [ "$(cnt '^cmd account reload-user 10')" = 1 ] && ok "$t $cut cut: reload-user ran once" || no "$t $cut cut: reload-user did not run once"
     [ ! -e "$TT/nowhere/acct-hold-10" ] && ok "$t $cut cut: the hold is gone" || no "$t $cut cut: the hold is left"; done_
   done
@@ -272,7 +297,7 @@ if [ "$MUTATE" = yes ]; then
     else ok "convicted: $1 (case: $(printf '%s\n' "$o" | grep -m1 FAIL | sed 's/^ *FAIL  //'))"; fi
   }
   mutate "the stale -wal/-shm rm is dropped (CE and DE)" \
-         '/^    rm -f "\/data\/system_\(ce\|de\)\/\$uid\/accounts_\(ce\|de\)\.db-wal"/d' 12
+         '/^ *rm -f "\/data\/system_\(ce\|de\)\/\$uid\/accounts_\(ce\|de\)\.db-wal"/d' 12
   mutate "reload-user runs before the copy (the detach-user line becomes a reload-user)" \
          's#^  cmd account detach-user "\$uid"#  cmd account reload-user "$uid"#'
   mutate "the final hold rm is dropped" \
@@ -312,13 +337,19 @@ if [ "$MUTATE" = yes ]; then
     done
   }
   mutate_all "the whole-copy check is deleted (P1 leaves the torn db)" \
-         '/^    for _acf in "\$hold"\/ce\/accounts_ce\.db\*; do$/,/^    done$/d' 12
+         '/^    for _acf in "\$hold"\/ce\/accounts_ce\.db\* /,/^    done$/d' 10
   mutate_all "the rm -f of the torn files is deleted (P1 leaves the torn db)" \
          '/^      rm -f "\/data\/system_ce\/\$uid\/"accounts_ce\.db\* 2>>"\$LOG"$/d' 13
   mutate_all "the -wal leg is removed (P2 leaves the torn -wal)" \
-         's#^    for _acf in "\$hold"/ce/accounts_ce\.db\*; do$#    for _acf in "$hold"/ce/accounts_ce.db; do#'
+         's#^    for _acf in "\$hold"/ce/accounts_ce\.db\* #    for _acf in "$hold"/ce/accounts_ce.db #'
+  mutate_all "the hold is removed right after reload-user again (NWP-20261224-35)" \
+         's#^  cmd account reload-user "$uid" .*#&; rm -rf "$hold"#'
+  mutate_all "the DE files are not checked (NWP-20261224-35)" \
+         's#^    for _acf in "\$hold"/ce/accounts_ce\.db\* .*; do$#    for _acf in "$hold"/ce/accounts_ce.db*; do#'
+  mutate_all "a short copy leaves the live DE db behind (NWP-20261224-35)" \
+         '/^      rm -f "\/data\/system_de\/\$uid\/"accounts_de\.db\* 2>>"\$LOG"$/d' 13
   mutate_all "the size comparison is inverted (P3 removes a whole db)" \
-         's#\[ "\$_acs" = "\$(stat#[ "$_acs" != "$(stat#'
+         's#\[ "\$_acs" = "\$_act" \]#[ "$_acs" != "$_act" ]#'
   # The void moved after the agent restore: it must fail the ordering case under EVERY shell found. (NWP-20261122-21: the
   # agent restore is acct_fetch, called from acct_restore's fetch line, so the void block moves after that line.)
   sed '/^  if mf=\$(acct_mark_file "\$uid") && \[ -f "\$mf" \]; then$/,/^  fi$/{H;d};/^  if \[ "\$#" -ge 2 \]; then _arc=\$2; else acct_fetch "\$uid"; _arc=\$?; fi$/G' "$SUT" > "$M/m.sh"

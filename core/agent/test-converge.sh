@@ -31,11 +31,13 @@
 # M18 is judged by ConvergeOnArmsTheGuard since then: with the guard armed a plan that never applies is refused, which
 # the sequential-overwrite test accepts, so only a test that needs the applying plan to publish convicts it.
 # NWP-20261230-01 adds the ConvergeSettle tests (converge_settle_test.go) and W1-W6: the settle record of the sign-in
-# boot wake (converge_settle.go) makes an app whose only local write is the wake's read as unchanged here. W1 finish
-# ignores the woke units, W2 applySettled carries nothing, W3 a dead entry still reads as live, W4 a settle overwrites
+# boot wake (converge_settle.go) makes an app whose only local write is the wake's read as unchanged here. W1 a woken
+# app reads as changed here, W2 applySettled carries nothing, W3 a dead entry still reads as live, W4 a settle overwrites
 # a live entry, W5 own units are settled, W6 the local-side woke carry is pinned.
 # NWP-20270104-11 adds M22: an app absent from the stored #apps head is never doubt (§9.1, keep local unless Gone names
 # it); M22 restores the doubt when Gone does not name it. O3's anchor follows the new condition.
+# NWP-20270108-32: each go test run gets GO_TIMEOUT (30 minutes), not go's default of 10. A run past it is reported as
+# TIMED-OUT, never convicted and apart from BROKEN; --mutate first checks that verdict on itself (SELF-CHECK FAILED ends it).
 set -uo pipefail
 cd "$(dirname "$0")"
 . ./suite-report.sh
@@ -43,8 +45,17 @@ W=$(mktemp -d) || exit 2
 trap 'rm -rf "$W"' EXIT
 export TMPDIR="$W" GOTMPDIR="$W"
 RUN_RE='Converge|ConvergeSettle|TestTwoWriters_ALaterSealFromAStaleHandset|TestTwoWriters_LegsFromDifferentRounds'
+# Go's default of 10 minutes was passed under load (mutants M20 and O1, harvest 96). 30 minutes is still below the
+# shortest step limit CI uses (3600 s), so a run that hangs is named by this suite and not cut off by the runner.
+GO_TIMEOUT=30m
 
-out=$(go test -count=1 -run "$RUN_RE" -v . 2>&1); rc=$?
+timed_out() { # timed_out <rc> <output>: true only for a failed run with go's own timeout panic at the start of a line
+  local rc="$1" out="$2" nl=$'\n'
+  [ "$rc" -ne 0 ] && [[ "$nl$out" == *"${nl}panic: test timed out after "* ]]
+}
+
+out=$(go test -count=1 -timeout "$GO_TIMEOUT" -run "$RUN_RE" -v . 2>&1); rc=$?
+if timed_out "$rc" "$out"; then echo "TIMED-OUT the plain run -- go test ran past $GO_TIMEOUT: a loaded host, or a test that hangs"; fi
 report_plain_run "$rc" "$out" || exit 1
 [ "${1:-}" = --mutate ] || exit 0
 
@@ -59,7 +70,12 @@ judge() { # judge <label> <want test> <overlay>: one mutant's verdict, run as a 
   if ! out=$(go vet -overlay "$ov" . 2>&1); then
     echo "  NOCOMPILE $label"; head -5 <<<"$out"; return 1
   fi
-  out=$(go test -count=1 -overlay "$ov" -run "$RUN_RE" . 2>&1); rc=$?
+  out=$(go test -count=1 -timeout "$GO_TIMEOUT" -overlay "$ov" -run "$RUN_RE" . 2>&1); rc=$?
+  # Before score_mutant: a run that timed out may hold a `--- FAIL` line of an earlier test, and is still no conviction.
+  if timed_out "$rc" "$out"; then
+    echo "  TIMED-OUT $label -- go test ran past $GO_TIMEOUT: a loaded host, or a mutant that hangs"
+    tail -n 15 <<<"$out"; return 1
+  fi
   if ! score_mutant "$label" "$rc" "$out"; then return 1; fi
   if [[ "$out" != *"--- FAIL: $want "* ]]; then
     echo "  WRONG-TEST $label -- $want did not fail"; return 1
@@ -84,15 +100,36 @@ PY
   printf '{"Replace":{"%s":"%s"}}\n' "$PWD/$src" "$m" >"$ov"
   mj_run "$label" judge "$label" "$want" "$ov"
 }
+self_check() { # the TIMED-OUT verdict on a real run cut off at 1 ms, and three outputs that are not a timeout
+  local ov out rc
+  ov=$(mktemp -p "$W" ov.XXXX.json) && printf '{"Replace":{}}\n' >"$ov" || { echo "SELF-CHECK FAILED: no temp file"; return 1; }
+  out=$(GO_TIMEOUT=1ms judge self-check TestConvergeMeasure "$ov"); rc=$?
+  if [ "$rc" -ne 1 ] || [[ "$out" != "  TIMED-OUT "* ]]; then
+    echo "SELF-CHECK FAILED: a run past its limit is not reported as TIMED-OUT with status 1 (status $rc); it said:"
+    printf '%s\n' "$out"; return 1
+  fi
+  if timed_out 0 'panic: test timed out after 1ms'; then
+    echo "SELF-CHECK FAILED: a run with status 0 reads as timed out"; return 1
+  fi
+  if timed_out 1 'log: panic: test timed out after 1ms'; then
+    echo "SELF-CHECK FAILED: the timeout words in the middle of a line read as timed out"; return 1
+  fi
+  if timed_out 1 'signal: killed'; then
+    echo "SELF-CHECK FAILED: a killed run reads as timed out"; return 1
+  fi
+  echo "== self-check: a run past its limit is TIMED-OUT; a passed run, the words mid-line and a killed run are not"
+}
+self_check || exit 1
 mut "M1 measure applies the verdicts" TestConvergeMeasure converge.go \
   $'\tp.apply = p.mode == cvOn\n\treturn p\n}\n\n// convergeKeySet' $'\tp.apply = p.mode != cvOff\n\treturn p\n}\n\n// convergeKeySet'
 mut "M2 off writes the base" TestConvergeOff converge.go \
   $'func convergeBaseFile(ref string) string {\n\td := convergeDir()' \
   $'func convergeBaseFile(ref string) string {\n\td := filepath.Join(os.Getenv("NOWHERE_STATE"), "converge")'
 mut "M3 the side read from the vault alone" TestConvergeAcrossScopesFromDE converge.go \
-  $'\t\tfor u := range convergeMoved(b.Sum, rs) {\n' $'\t\tfor u := range convergeMoved(b.Sum, rs) {\n\t\t\tif sc != "" {\n\t\t\t\tbreak\n\t\t\t}\n'
+  $'opened, behind) {\n\t\t\tremote[u] = true\n' $'opened, behind) {\n\t\t\tif sc != "" {\n\t\t\t\tbreak\n\t\t\t}\n\t\t\tremote[u] = true\n'
 mut "M4 the pin ignored" TestConvergeSamePackage converge.go \
-  $'\tfor u := range convergeLoadPins(profile, pass) {\n\t\tremote[u] = true\n\t}\n' ''
+  $'\tfor u := range behind {\n\t\tremote[u] = true\n\t}\n' '' \
+  $'\tfor u := range p.pinned {\n\t\tp.remote[u] = true // behind since the round was written, or the round could not read the list\n\t}\n' ''
 mut "M5 absence deletes without Gone" TestConvergeDeletion converge.go \
   '!has && gone[u] && !p.remote[u]' '!has && !p.remote[u]'
 mut "M6 same bytes counted as a discard" TestConvergeSameBytes converge.go \
@@ -119,7 +156,7 @@ mut "M15 the #apps carry is not checked" TestConvergeAppsCarryCheck converge.go 
 mut "M16 measure changes the published metadata, not the files" TestConvergeMeasure main.go \
   $'\tpkgBytes = mergeCarried(pkgBytes, cvPkg)' $'\tif cvPlan != nil {\n\t\tpkgBytes = mergeCarried(pkgBytes, map[string]int64{"cv.measure": 1})\n\t}\n\tpkgBytes = mergeCarried(pkgBytes, cvPkg)'
 mut "M17 a local removal is not a discard (RF-007)" TestConvergeRemovedLocalDiscard converge.go \
-  $'\t\tcase localMoved && local != nil:' $'\t\tcase localMoved && inL:'
+  $'localMoved := p.changedHere(u, ld, inL)\n' $'localMoved := p.changedHere(u, ld, inL) && inL\n'
 mut "M18 the data scopes never apply the verdicts" TestTwoWriters_ConvergeOnArmsTheGuard converge.go \
   $'\tp.rby = oldM.PkgBy // NWP-20261211-02: the winner of each unit, for the discard list\n\tp.apply = p.mode == cvOn' \
   $'\tp.rby = oldM.PkgBy // NWP-20261211-02: the winner of each unit, for the discard list\n\tp.apply = false'
@@ -148,8 +185,7 @@ mut "U11 the round skips the unknown sets of a scope with no index (RF-001)" Tes
 mut "U12 a scope's plan ignores the round's unknown units (RF-002)" TestConvergeUnknownGoneAcrossScopes converge.go \
   'range [][]string{r.Unk, b.Unk} {' 'range [][]string{b.Unk} {'
 mut "U13 the round reads a base only after its stored head read (RF-001)" TestConvergeUnknownBaseUnreadableRemote converge.go \
-  $'\t\tif hasB {\n\t\t\tfor _, u := range b.Unk {\n\t\t\t\tunk[u] = true\n\t\t\t}\n\t\t}\n\t\th, m := head, oldM\n' $'\t\th, m := head, oldM\n' \
-  $'\t\tr.Heads[sc] = h\n' $'\t\tr.Heads[sc] = h\n\t\tif hasB {\n\t\t\tfor _, u := range b.Unk {\n\t\t\t\tunk[u] = true\n\t\t\t}\n\t\t}\n'
+  $'\t\tif hasB {\n\t\t\tfor _, u := range b.Unk {\n' $'\t\tif hasB && readable {\n\t\t\tfor _, u := range b.Unk {\n'
 mut "O1 the round leaves own units in Remote" TestTwoWriters_ConvergeKeepsEachPhonesOwnUnits converge.go \
   'delete(remote, u) // NWP-20261228-01' '_ = u // NWP-20261228-01'
 mut "O2 a missing own list read as an empty one" TestConvergeOwnListMissing converge.go \
@@ -176,8 +212,8 @@ mut "R3 the carry arms the guard for every scope" TestConvergeGuardArmedOnlyWhen
   'return seqGuardEnabled() || (convergeMode() == cvOn || (convergeScopeOn(profile) ||'
 mut "R4 the refusal checked before the exempt arm" TestTwoWriters_ConvergeOnArmsTheGuard main.go \
   'rh != head && cvPlan.exempt() {' 'rh != head && cvPlan.exempt() && !seqGuardArmed(profile) {'
-mut "W1 finish ignores the woke units" TestConvergeSettleWakeIsNotAChange converge.go \
-  $'\t\tif p.woke[u] {\n' $'\t\tif p.woke[u] && false {\n'
+mut "W1 a woken app reads as changed here" TestConvergeSettleWakeIsNotAChange converge.go \
+  'if p.woke[u] || p.unf[u] {' 'if p.unf[u] {'
 mut "W2 applySettled sets no carry" TestConvergeSettleWakeWithNoRemoteEditPublishesNothing converge_settle.go \
   $'\t\tp.carry[u] = true\n' $'\t\t_ = u\n'
 mut "W3 the settle entry's liveness dropped" TestConvergeSettleLaterEditPublishes converge_settle.go \
@@ -187,7 +223,7 @@ mut "W4 a live settle entry overwritten" TestConvergeSettleNotTwice converge_set
 mut "W5 own units settled" TestConvergeSettleOwnAndMissingList converge_settle.go \
   $'\t\t\tif own[u] {\n\t\t\t\tcontinue' $'\t\t\tif false && own[u] {\n\t\t\t\tcontinue'
 mut "W6 the local-side woke carry pinned" TestConvergeSettleLaterEditPublishes converge.go \
-  $'\t\t\tlocalMoved = false\n\t\t\tc.woke++\n' $'\t\t\tlocalMoved = false\n\t\t\tc.woke++\n\t\t\tif p.carry[u] && !p.remote[u] {\n\t\t\t\tpin[u] = true\n\t\t\t}\n'
+  $'\t\t\tc.woke++\n' $'\t\t\tc.woke++\n\t\t\tif p.carry[u] && !p.remote[u] {\n\t\t\t\tpin[u] = true\n\t\t\t}\n'
 mut "R5 the flag does not arm #sys" TestConvergeGuardArmedOnlyWhenOn restore_receipt.go \
   '(incrementalSeal() && (sc == "#sys" ||' '(incrementalSeal() && (sc == "#sys-" ||'
 mut "R6 the flag does not arm #media" TestConvergeGuardMediaUnderConverge restore_receipt.go \
@@ -198,7 +234,7 @@ mut "R8 measure arms #sys" TestConvergeGuardArmedOnlyWhenOn restore_receipt.go \
   'return seqGuardEnabled() || (convergeMode() == cvOn &&' \
   'return seqGuardEnabled() || (convergeMode() == cvMeasure && sc == "#sys") || (convergeMode() == cvOn &&'
 mut "X1 the seal writes no pown" TestTwoWriters_ConvergeKeepsEachPhonesOwnUnits main.go \
-  'PkgOwn: convergePkgOwn(cvPlan, pkgSum)}' 'PkgOwn: nil}'
+  'PkgOwn: convergePkgOwn(cvPlan, pkgSum)' 'PkgOwn: nil'
 mut "X2 the round leaves another phone's own units in Remote" TestTwoWriters_ConvergeKeepsEachPhonesOwnUnits converge.go \
   'delete(remote, u) // NWP-20261230-21' '_ = u // NWP-20261230-21'
 mut "X3 another phone's own units counted as discards" TestTwoWriters_ConvergeKeepsEachPhonesOwnUnits converge.go \

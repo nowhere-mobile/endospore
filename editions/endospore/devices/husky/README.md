@@ -1,26 +1,29 @@
 # husky — Google Pixel 8 Pro
 
 `husky` is the device-tree **codename** for the Pixel 8 Pro (Google's name; used by GrapheneOS + the build:
-`lunch husky-cur-userdebug`, `vendor/google_devices/husky`, `os-husky`, `generate-release.sh husky`). This
+`lunch husky-cur-user`, `vendor/google_devices/husky`, `os-husky`, `generate-release.sh husky`). This
 dir is the **device tier** (see AGENTS.md "Repository layout") under the Endospore (GrapheneOS) edition —
 only the bits hardcoded to *this* device:
 
+- `support-end` — the last month of GrapheneOS's full support for the 8 Pro; `build-device.sh` builds no image past it.
 - `vendor/etc/os-ref` — `os-husky`, the per-device OTA payload ref.
+- `vendor/dex2oat-husky.mk` — pins the compiling of an app at its install (`dex2oat`) to the four little cores.
 - `vendor/etc/default-home` — the page-2 app list `seed_home()` injects into a fresh profile's `launcher.db`.
 - `vendor/overlay/…/default_workspace_5x5.xml` — the home layout (dock-only; page 2 comes from the seed).
+- `vendor/overlay/packages/apps/Settings/…` — the boot-brand image and the `FallbackHome` window that shows it.
 - `patches/launcher3-*.sh` — per-device Launcher3 source patches.
 
 ## ⚠ This tier was scaffolded by copying `lynx/`, and the copy has NOT been reviewed for this screen
 
-Every file here was byte-identical to the `lynx` (Pixel 7a) tier as of 2026-09-08, including a README that
-still described the Pixel 7a. That is fixed; the rest is not, and the display-dependent parts are
-**unverified on a Pixel 8 Pro**:
+`os-ref`, `support-end`, `dex2oat-husky.mk`, this README and one patch's header comment are husky's own. Every other file
+is still the `lynx` (Pixel 7a) one, byte for byte, and no record says that the display-dependent parts were looked at on
+a Pixel 8 Pro:
 
 - `patches/launcher3-grid.sh` reasons explicitly about *lynx's* dimensions — "lynx satisfies BOTH the 4x5
   'Pixel 2021' and the 5x5 'Large Phone' display-options … so FORCE the 5x5 grid" — and shrinks the home icon
-  56 → 54 for that screen. Whether a Pixel 8 Pro wants the same forcing, or already picks a larger grid on
-  its own, has never been checked. The patch is not obviously harmful — it removes a default *candidate*, it
-  does not pin a grid — but "not obviously harmful" is not "right for this display".
+  56 → 54 for that screen. It does not pin a grid. It removes the grids that win over 5×5 on lynx (from GrapheneOS
+  `2026110100` on, the whole list of stock Pixel grids). Which grid a Pixel 8 Pro then picks, and whether 5×5 with a
+  smaller icon suits its larger screen, is not recorded.
 - `default_workspace_5x5.xml` is dock-only, so it is the least screen-sensitive of the three; it is still a
   5×5 layout inherited from a smaller phone.
 
@@ -28,22 +31,19 @@ still described the Pixel 7a. That is fixed; the rest is not, and the display-de
 page 2 renders from `default-home`. If the grid is wrong, that patch is where to look first, and the fix
 belongs here rather than at the edition level.
 
-## Why the device exists
+## What the device is for
 
-`husky` was brought up as a **second adb-visible handset** (2026-09-08). `lynx` was the only userdebug
-device, and diagnosing anything spanning two handsets — the `#media` two-writer convergence, the
-mid-session sync — with one side visible produced a run of wrong calls that day. So build it `userdebug`
-deliberately:
+`husky` is the **release canary**: a release is published to it alone first, and to the other phones only after its smoke
+test has passed (`docs/product-decisions.md`, 2026-10-30, and again since 2026-12-07; `docs/release-runbook.md` §5). It
+runs the `user` build, which `build-device.sh` makes by default for every device except lynx:
 
 ```
-VARIANT=userdebug bash editions/endospore/build/build-device.sh husky <build-number>
+bash editions/endospore/build/build-device.sh husky <build-number>
 ```
 
-⚠ It defaults to `user` like every device except lynx, so the variable is not optional.
+`husky` was brought up as a **second adb-visible handset** (2026-09-08), because a fault that spans two handsets cannot
+be read with only one side visible. For such a run build it with `VARIANT=userdebug` and an `OUT_DIR` of its own: the
+default, `out-husky`, holds the `user` build. A `--release` pass refuses any build but `user`.
 
-⚠ **SUPERSEDED 2026-10-30** (`docs/product-decisions.md`, *"every release is proved on a canary first ..."*, `NWP-20261030-11`): husky is now the release canary on a **user** build. The userdebug second-handset role above is history; build it `VARIANT=user` with its own `OUT_DIR=out-husky-user` so the userdebug `out-husky` tree is not overwritten.
-
-⚠ And `device/google/shusky` is **not** in the checkout — only `shusky-kernels` plus the adevtool-generated
-`vendor/google_devices/husky`, which is complete and is what the build actually consumes. An older note
-recorded husky as blocked on a missing device tree; it is not, and the first cold build ran from a clean
-`PREP_ONLY` with inject-product reporting everything already wired.
+`device/google/shusky` is **not** in the checkout and is not needed: the build consumes the adevtool-generated
+`vendor/google_devices/husky`, beside the `shusky-kernels` prebuilts.

@@ -159,9 +159,9 @@ func seSessionStatus(base, name, pass string, se []byte) (string, error) {
 	if ref == "" {
 		return "", errors.New("no head")
 	}
-	v, isV := parseVault(getHeadBlob(base, ref))
-	if !isV || v == nil {
-		return "", errors.New("not a vault")
+	v, err := keylessVault(getHeadBlob(base, ref), deriveKey(name, pass)) // sealed or not (NWP-20270108-10)
+	if err != nil {
+		return "", err
 	}
 	switch seStateOf(v) {
 	case "HARDENED":
@@ -209,6 +209,7 @@ func sessionTie(base, name, pass string, se []byte) (err error) {
 		}
 		alreadyTied = true // TIED PARTIAL: only the scopes are left to do
 	}
+	hd.readRecoveryRef(base, v) // NWP-20270108-02: only now, from the vault dk opened
 	idx, haveIdx := openScopeIndex(dk, v.Scopes)
 	kek := kekScopes(dk)
 	defer func() { // a tie that re-uploads data can run out of credit; say so instead of "store error"
@@ -291,6 +292,7 @@ func sessionUntie(base, name, pass string, se []byte) error {
 	if dk == nil {
 		return errNotTiedHere
 	}
+	hd.readRecoveryRef(base, v) // NWP-20270108-02: only now, from the vault dk opened
 	var serr error
 	vd := capWrite(name, pass, dk, func() {
 		if !capHoldHead(base, "untie", hd) { // NWP-20261009-07: see sessionTie
@@ -378,8 +380,7 @@ func publishSessionVault(base, name, pass string, v *vault, dk []byte) error {
 // vault and its re-keyed scopes as one lease, in order.
 func publishSessionVaultIn(base, name, pass string, v *vault, dk []byte) {
 	v.Version++
-	signVault(v, dk)
-	vh := postBlob(base, serializeVault(v))
+	vh := postBlob(base, mustVaultBlob(v, dk, name, pass))
 	putHead(base, name, pass, vh)
 	putRef(base, v.RecoveryRef, vh)
 	syncAccountKeyslots(base, name, pass, dk, v)

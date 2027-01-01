@@ -1,16 +1,16 @@
 #!/usr/bin/env bash
 # test-legacy-guard.sh [--mutate] -- runs legacy_guard_test.go (NWP-20261019-16); --mutate re-runs it against main.go
 # with each guard broken in turn, restoring the file on exit. Each mutant must be CONVICTED by a real `--- FAIL`; one
-# that fails to apply or to compile counts as a failure.
+# that fails to apply or to compile counts as a failure. NWP-20270107-26: also the old sign-in's guard against a request
+# this daemon does not know, and handleResume's look for the locked user (TestColdResumeOfAGoneUserAnswersNone).
 set -uo pipefail
 cd "$(dirname "$0")"
 . ./suite-report.sh
 MAIN=main.go
-RUN=(go test -count=1 -run 'TestLegacyLogoff(Refused|Proceeds)|TestLegacyLoginFallthroughRefused' -v .)
+RUN=(go test -count=1 -run 'TestLegacyLogoff(Refused|Proceeds)|TestLegacyLogin|TestColdResumeOfAGoneUser' -v .)
 
 out=$("${RUN[@]}" 2>&1); rc=$?
-echo "$out" | grep -E '^(--- |ok|FAIL|PASS)' | tail -8
-[ $rc -eq 0 ] || { echo FAILED; exit 1; }
+report_plain_run "$rc" "$out" || exit 1
 [ "${1:-}" = --mutate ] || exit 0
 
 cp "$MAIN" "$MAIN.orig"
@@ -38,4 +38,8 @@ mut "M3 fallthrough parked guard removed" 'if uid := coldLockedUID\(dest\); uid 
 		fmt.Fprintf(os.Stderr, "[logind] legacy login refused'
 mut "M4 gone-user exception removed" 'uid != "" && !androidUserGone\(uid\) \{\n\t\treturn "cold-locked' 'uid != "" {
 		return "cold-locked'
+mut "M5 the unknown-request guard removed" 'if unknownRequestRE\.MatchString\(name\) \{' 'if false {'
+mut "M6 the unknown-request guard takes every name" 'if unknownRequestRE\.MatchString\(name\) \{' 'if name != "" {'
+mut "M7 the look for the user removed from handleResume" 'if uid != "" && androidUserGone\(uid\) \{\n\t\tos\.Remove\(nfc\)' 'if false {
+		os.Remove(nfc)'
 [ "$fails" -eq 0 ] && echo "== all mutations convicted" || { echo "== $fails mutation(s) not convicted"; exit 1; }

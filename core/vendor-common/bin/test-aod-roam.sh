@@ -2,9 +2,11 @@
 # test-aod-roam.sh [<nowhere_roamd.sh>] [--mutate] -- the always-on-display roam (NWP-20260922-02).
 #
 # WHY THIS IS COMMITTED. Like the navigation-mode roam it is cloned from (NWP-20260914-04), the whole
-# feature is two small shell functions whose failure modes are ALL SILENT. An unreadable capture must
-# CLEAR the file, not leave a stale one that forces AOD on at the next login on a different handset. A
-# malformed capture must degrade to the device default, not be shoved into `settings put`. And the apply
+# feature is two small shell functions whose failure modes are ALL SILENT. A row that was never set (`null`)
+# or holds a malformed value must CLEAR the file, not leave a stale one that forces AOD on at the next login
+# on a different handset. A read that Android does not answer (a non-zero status, or nothing printed) must
+# KEEP the file: it is no evidence that the person changed the setting (NWP-20270107-28). A malformed
+# capture must degrade to the device default, not be shoved into `settings put`. And the apply
 # must log on failure as loudly as on success -- because the thing most likely to break it (the su:s0 fd
 # denial on `settings`, or SettingsProvider refusing a cross-user write) produces no error anywhere, only
 # a phone that quietly keeps the wrong setting. Every one of those is a branch a healthy device never
@@ -23,6 +25,9 @@
 # root too), and check that the apply still returns, keeps its rc, logs its outcome and makes the control's settings
 # writes. Bash runs as --posix there: a bare `: >` that fails ends only a POSIX shell. No capture runs after a plant: its
 # `[ ! -e marker ]` guard reads a directory as present. A real failed create leaves no file, as the no-marker cases show.
+#
+# NWP-20270107-28: a save goes on while the system server is down, and `settings get` then prints nothing and exits
+# non-zero. Each capture case after the marker has a record planted first, so a keep and a clear are both visible.
 #
 # Pure logic -- no device, no SettingsProvider, no store. `settings` is stubbed.
 set -uo pipefail
@@ -59,13 +64,13 @@ suite() {
   tmp=$(mktemp -d -p "$W"); files="$tmp/user/com.nowhere.chooser/files"; logf="$tmp/roam.log"
   mkdir -p "$files" "$tmp/state"
 
-  # Stubs: `settings get` answers from $AODVAL; `settings put` records its argv and exits per $PUTRC.
+  # Stubs: `settings get` answers from $AODVAL and exits per $GETRC; `settings put` records its argv and exits per $PUTRC.
   # One stub serves both verbs, because the real code calls the same binary for each and a stub that
   # could not tell them apart would hide an apply that accidentally read instead of wrote.
   local stubs; stubs=$(cat <<'EOS'
 settings(){
   case "${1:-}" in
-    get) printf '%s\n' "${AODVAL:-}" ;;
+    get) printf '%s\n' "${AODVAL:-}"; return "${GETRC:-0}" ;;
     put) printf '%s\n' "$*" > "$PUTLOG"; return "${PUTRC:-0}" ;;
     *)   return 0 ;;
   esac
@@ -74,12 +79,12 @@ EOS
 )
   run() {  # run <fn and args...> with the fixtures in place
     LOG="$logf" STATE="$tmp/state" PUTLOG="$tmp/put" AOD_USER_ROOT="$tmp" AODVAL="${AODVAL:-}" PUTRC="${PUTRC:-0}" \
-      "$SHX" -c "$stubs
+      GETRC="${GETRC:-0}" "$SHX" -c "$stubs
 $fns
 $*"
   }
 
-  # ---- aod_seal_capture: writes on a good read, CLEARS on a bad one --------------------------------
+  # ---- aod_seal_capture: writes 0 or 1, CLEARS on null or junk, KEEPS on no answer ---------------
   local mk="$tmp/state/.aodapplied.10"
   # V1: no marker -> a VALID live value that differs from the record must not touch it.
   rm -f "$mk"; : > "$logf"; printf '0\n' > "$files/nowhere-aod"; cp "$files/nowhere-aod" "$tmp/rec"
@@ -88,17 +93,26 @@ $*"
   grep -q 'not applied yet this session for user 10' "$logf" && ok "no marker: the keep is LOGGED" || no "the not-applied keep was silent"
   # V2: marked.
   : > "$mk"
-  AODVAL=1 run "aod_seal_capture '$tmp/user' 10" >/dev/null
+  # acap: one capture with the record 0 planted and a clean log. kept: the record is the planted one, byte for byte.
+  acap() { : > "$logf"; rm -f "$files/nowhere-aod.tmp"; printf '0\n' > "$files/nowhere-aod"; run "aod_seal_capture '$tmp/user' 10" >/dev/null; }
+  kept() { cmp -s "$tmp/rec" "$files/nowhere-aod" && [ ! -e "$files/nowhere-aod.tmp" ]; }
+  cleared() { [ ! -e "$files/nowhere-aod" ] && [ ! -e "$files/nowhere-aod.tmp" ]; }
+  AODVAL=1 acap
   [ "$(cat "$files/nowhere-aod" 2>/dev/null)" = "1" ] && ok "capture writes 1 (AOD on)" || no "capture did not write 1"
   AODVAL=0 run "aod_seal_capture '$tmp/user' 10" >/dev/null
   [ "$(cat "$files/nowhere-aod" 2>/dev/null)" = "0" ] && ok "capture writes 0 (AOD off) -- an explicit off must roam too" || no "capture did not write 0"
-  AODVAL="" run "aod_seal_capture '$tmp/user' 10" >/dev/null
-  [ ! -e "$files/nowhere-aod" ] && ok "empty read CLEARS a stale capture (never a forced mode next login)" || no "stale capture survived an empty read"
-  AODVAL=junk run "aod_seal_capture '$tmp/user' 10" >/dev/null
-  [ ! -e "$files/nowhere-aod" ] && ok "malformed read leaves no file" || no "malformed read wrote a file"
-  AODVAL=2 run "aod_seal_capture '$tmp/user' 10" >/dev/null
-  [ ! -e "$files/nowhere-aod" ] && ok "out-of-range read (2) leaves no file" || no "out-of-range read wrote a file"
-  grep -q 'capture cleared' "$logf" && ok "the clear is LOGGED" || no "the clear was silent"
+  AODVAL="" acap
+  kept && ok "an empty answer keeps the record byte for byte" || no "an empty answer changed the record"
+  grep -q 'no answer for user 10 (rc=0) -> the record is kept' "$logf" && ok "an empty answer: the keep is LOGGED" || no "an empty answer: the keep was silent"
+  AODVAL=1 GETRC=1 acap
+  kept && ok "a failed read keeps the record, whatever it printed" || no "a failed read changed the record"
+  grep -q 'no answer for user 10 (rc=1) -> the record is kept' "$logf" && ok "a failed read: the keep is LOGGED with its status" || no "a failed read: the keep was silent"
+  local bad
+  for bad in null junk 2; do
+    AODVAL=$bad acap
+    cleared && ok "'$bad' clears the record (never a forced mode next login)" || no "'$bad' did not clear the record"
+    grep -qF "(got '$bad') -- capture cleared" "$logf" && ok "'$bad': the clear is LOGGED" || no "'$bad': the clear was silent"
+  done
   rm -f "$mk"
 
   # ---- aod_apply: writes through the binder, degrades, and logs on BOTH outcomes --------------------
@@ -243,6 +257,13 @@ control() {  # $1 label, $2 sed expr -- a change that must NOT be convicted
 }
 mutant "a bad read no longer clears the stale capture" \
   's|      rm -f "\$_out" "\$_out.tmp" 2>/dev/null|      : nothing|'
+# NWP-20270107-28: the three ways the no-answer guard can go wrong.
+mutant "an empty answer clears the record again" \
+  '/^aod_seal_capture() {$/,/^}$/s/^  if \[ "\$_rc" != 0 \] || \[ -z "\$_v" \]; then$/  if [ "$_rc" != 0 ]; then/'
+mutant "the exit status is not looked at" \
+  '/^aod_seal_capture() {$/,/^}$/s/^  if \[ "\$_rc" != 0 \] || \[ -z "\$_v" \]; then$/  if [ -z "$_v" ]; then/'
+mutant "null keeps the record" \
+  '/^aod_seal_capture() {$/,/^}$/s/^  if \[ "\$_rc" != 0 \] || \[ -z "\$_v" \]; then$/  if [ "$_rc" != 0 ] || [ -z "$_v" ] || [ "$_v" = null ]; then/'
 mutant "the malformed-capture guard is dropped (junk reaches settings put)" \
   's|    \*) echo "\[roamd\] aod: capture for user \$_uid is malformed|    zzz) echo "[roamd] aod: capture for user $_uid is malformed|'
 mutant "the put failure is no longer logged" \

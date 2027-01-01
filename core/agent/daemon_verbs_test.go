@@ -727,7 +727,9 @@ func verbIn(l []string, s string) bool {
 // (TestLegacyLoginIgnoresAOneLineUnknownVerb); the chooser hides the row, so the two-line SET is never sent.
 // AUTO-SWEEP-RESTART, GET-SWEEP-RESTARTS: sent by NWP-20270105-02's SweepHealthReceiver through
 // UnarchiveService.sweepRestartClaim / sweepRestarts; sweep-RESTARTa of harvest 94 adds both arms.
-var chooserVerbsAwaitingArm = map[string]bool{"AUTO-SWEEP-RESTART": true, "CLAIM-NOTICE-SHOWN": true, "GET-CLAIM-NOTICE": true, "GET-HEALTH": true, "GET-LASTSAVE": true, "GET-REC-PLAN": true, "GET-REC-RECORD-PLAN": true, "GET-REC-TEXT-PLAN": true, "GET-RELAY-OWNER": true, "GET-SWEEP-HOLD": true, "GET-SWEEP-RESTARTS": true, "MEDIA-RESTART": true, "REC-PLAN-DONE": true, "REC-RECORD-PLAN-DONE": true, "REC-TEXT-PLAN-DONE": true, "SET-RELAY-OWNER": true, "SET-SWEEP-HOLD": true}
+// CLAIM-LEFTOVER: sent by NWP-20270107-26's ChooserActivity.claimLeftover (the parked sweep and the boot wipe);
+// NWP-20270107-25 added its arm in main.go, so its entry below no longer excuses anything.
+var chooserVerbsAwaitingArm = map[string]bool{"AUTO-SWEEP-RESTART": true, "CLAIM-LEFTOVER": true, "CLAIM-NOTICE-SHOWN": true, "GET-CLAIM-NOTICE": true, "GET-HEALTH": true, "GET-LASTSAVE": true, "GET-REC-PLAN": true, "GET-REC-RECORD-PLAN": true, "GET-REC-TEXT-PLAN": true, "GET-RELAY-OWNER": true, "GET-SWEEP-HOLD": true, "GET-SWEEP-RESTARTS": true, "MEDIA-RESTART": true, "REC-PLAN-DONE": true, "REC-RECORD-PLAN-DONE": true, "REC-TEXT-PLAN-DONE": true, "SET-RELAY-OWNER": true, "SET-SWEEP-HOLD": true}
 
 // senderFiles are the chooser files that touch the daemon socket. A file that starts to and is not here fails.
 var senderFiles = map[string]bool{

@@ -111,7 +111,7 @@ mut "R6 expectRef not re-armed on a retry" TestConvergeRetryGivesUp \
 mut "R7 backoff not randomised" TestConvergeRetryBackoff \
   'ms := (250 + 750*convergeRand()) * float64(k)' 'ms := (250 + 375) * float64(k)'
 mut "R8 a flip not pinned" TestConvergeRetryPinned \
-  'convergePin(c.plan.bare, c.pass, pending.pin)' '_ = pending.pin'
+  'c.plan.pin(rt.pin, judged)' '_, _ = rt.pin, judged'
 mut "R9 off retries" TestConvergeRetryOff \
   'convergeMode() != cvOn || c.plan == nil || !c.plan.apply' 'c.plan == nil'
 mut "R10 the retry signs the walked v" TestConvergeRetryVaultFields \
@@ -135,7 +135,7 @@ mut "R18 a skew counted without a confirmed publish" TestConvergeRetrySkewed/unp
 mut "R19 a confirmed publish not recorded" TestConvergeRetrySkewRecord/confirmed \
   'convergeNotePublished(c.plan.bare, c.pass, c.plan.scope, c.local, m)' '_ = m'
 mut "R20 a held base recorded as published" TestConvergeRetrySkewRecord/held \
-  'if advanced && c.plan != nil {' 'if c.plan != nil {'
+  'if confirmed && c.plan != nil {' 'if (confirmed || true) && c.plan != nil {'
 mut "R21 a flipped unit keeps the walked winner" TestConvergeRetryWinner \
   'delete(by, u)
 		if w, has := remote.PkgBy[u]; has {' 'if w, has := remote.PkgBy[u]; has && false {'

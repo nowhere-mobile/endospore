@@ -30,6 +30,58 @@ type wauthSeen struct {
 	body                []byte
 }
 
+// unknownWriteAuth is what decodeRebind names a W by when no head key is registered for it. It is no key, so it
+// finds no grant and equals no expected key.
+const unknownWriteAuth = "a write_auth no head key is registered for"
+
+// decodeRebind applies the gateway's own rule to one raw /rebind body (NWP-20270108-06; nowhere-cloud
+// internal/gateway/gateway.go, rebindTags) and returns the head keys it names. A W field that is present selects the
+// write-authority form: a legacy field beside its own W is 400 "bad write_auth", and one W alone is 400 "write_auth
+// required". (The gateway also takes a legacy old with new_write_auth, for grants not yet re-tagged. The agent never
+// sends that form, so it is refused here.) With no W field it is the legacy {old, new}. Each W is mapped back to the
+// head key it was registered for, so the stubs keep their grants by head key. When ok is false the refusal is
+// already written.
+func decodeRebind(w http.ResponseWriter, raw []byte) (oldKey, newKey string, ok bool) {
+	refuse := func(reason string) (string, string, bool) {
+		w.WriteHeader(http.StatusBadRequest)
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": reason})
+		return "", "", false
+	}
+	var m map[string]json.RawMessage
+	if json.Unmarshal(raw, &m) != nil {
+		return refuse("bad request")
+	}
+	o, hasO := rawString(m, "old")
+	n, hasN := rawString(m, "new")
+	ow, hasOW := rawString(m, "old_write_auth")
+	nw, hasNW := rawString(m, "new_write_auth")
+	if !hasOW && !hasNW {
+		if o == "" || n == "" {
+			return refuse("no profile")
+		}
+		return o, n, true
+	}
+	if hasO && hasOW || hasN && hasNW {
+		return refuse("bad write_auth")
+	}
+	if ow == "" || nw == "" {
+		return refuse("write_auth required")
+	}
+	return headKeyOfWriteAuth(ow), headKeyOfWriteAuth(nw), true
+}
+
+// headKeyOfWriteAuth inverts writeAuthReg for one W.
+func headKeyOfWriteAuth(wa string) string {
+	writeAuthMu.Lock()
+	defer writeAuthMu.Unlock()
+	for p, w := range writeAuthReg {
+		if w == wa {
+			return p
+		}
+	}
+	return unknownWriteAuth
+}
+
 // wauthFront puts a recording proxy in front of a mockCapStore server, so a test sees every request byte for byte
 // (raw JSON, so an absent key and an empty one differ). The mock mints URLs from the request's Host, which the
 // proxy keeps, so presigned GETs and PUTs come back through it too. /rebind and /entitlement, which the mock does
@@ -50,7 +102,9 @@ func wauthFront(t *testing.T, back *httptest.Server) (*httptest.Server, func() [
 		mu.Unlock()
 		switch r.URL.Path {
 		case "/rebind":
-			_, _ = w.Write([]byte(`{"moved":1}`))
+			if _, _, ok := decodeRebind(w, b); ok {
+				_, _ = w.Write([]byte(`{"moved":1}`))
+			}
 			return
 		case "/entitlement":
 			_, _ = w.Write([]byte(`{"used_bytes":0,"current_epoch":1,"epoch_seconds":604800,"gb_per_token":1}`))
@@ -68,14 +122,15 @@ func wauthFront(t *testing.T, back *httptest.Server) (*httptest.Server, func() [
 }
 
 // wauthEcho is a bare gateway that records each raw body and answers every route with a 200 that each sender
-// accepts.
+// accepts, except a /rebind that breaks the gateway's rule (decodeRebind).
 func wauthEcho(t *testing.T) (*gatewayClient, func() []map[string]json.RawMessage) {
 	t.Helper()
 	var mu sync.Mutex
 	var bodies []map[string]json.RawMessage
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
 		var m map[string]json.RawMessage
-		if err := json.NewDecoder(r.Body).Decode(&m); err != nil {
+		if err := json.Unmarshal(b, &m); err != nil {
 			t.Errorf("decode %s: %v", r.URL.Path, err)
 		}
 		mu.Lock()
@@ -85,7 +140,9 @@ func wauthEcho(t *testing.T) (*gatewayClient, func() []map[string]json.RawMessag
 		case "/cap":
 			_, _ = w.Write([]byte(`{"url":"http://store/x"}`))
 		case "/rebind":
-			_, _ = w.Write([]byte(`{"moved":1}`))
+			if _, _, ok := decodeRebind(w, b); ok {
+				_, _ = w.Write([]byte(`{"moved":1}`))
+			}
 		case "/entitlement":
 			_, _ = w.Write([]byte(`{"used_bytes":0}`))
 		default:
@@ -249,7 +306,8 @@ func TestWriteAuthOnTheDeleteTombstones(t *testing.T) {
 	}
 }
 
-// W4: entitlement sends write_auth; rebind sends both W fields when both keys are known and neither otherwise.
+// W4: entitlement sends write_auth; rebind sends both W fields INSTEAD of old/new when both keys are known, and neither
+// W otherwise.
 func TestWriteAuthOnEntitlementAndRebind(t *testing.T) {
 	wauthCleanup(t)
 	const name, a, b = "wauth-w4", "w4 old passphrase", "w4 new passphrase"
@@ -261,7 +319,7 @@ func TestWriteAuthOnEntitlementAndRebind(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, _, err := gw.rebind(pa, pb); err != nil {
-		t.Fatal(err)
+		t.Errorf("rebind of two derived keys: %v", err)
 	}
 	if _, _, err := gw.rebind(stranger, pb); err != nil {
 		t.Fatal(err)
@@ -281,8 +339,10 @@ func TestWriteAuthOnEntitlementAndRebind(t *testing.T) {
 	if ow != wa || nw != wb {
 		t.Errorf("rebind of two derived keys sent old_write_auth=%q new_write_auth=%q, want both W", ow, nw)
 	}
-	if o, _ := rawString(got[1], "old"); o != pa {
-		t.Errorf("rebind dropped old (%q)", o)
+	_, hasOld := got[1]["old"]
+	_, hasNew := got[1]["new"]
+	if hasOld || hasNew {
+		t.Errorf("rebind sent old/new beside both W (old %v, new %v): the gateway refuses that body", hasOld, hasNew)
 	}
 	_, hasO := got[2]["old_write_auth"]
 	_, hasN := got[2]["new_write_auth"]

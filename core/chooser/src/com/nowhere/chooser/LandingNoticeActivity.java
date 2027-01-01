@@ -75,11 +75,13 @@ import android.widget.TextView;
  * notification, so a notification posted earlier never reopens a stale card. No current sweep, or its card already up
  * ({@link #up}), finishes at once. Otherwise the card is built as at its first start and sync() draws the live state.
  *
- * NWP-20261230-26 (docs/product-decisions.md 2026-12-12, "show an estimated time left ..."): one estimate line under
- * the title (up to 4 apps) or the headline (from 5): a range from {@link SweepEstimate}, which sweepAuto publishes for
- * this card's sweep from this phone's measured time per app. sync() paints it and posts ONE check for when the range
- * runs out, which then says {@link SweepEstimate#OVERRUN} unless a newer estimate came. No ticking count. The line is
- * INVISIBLE, never GONE, with no estimate, while the sweep waits, pauses, is pausing or stopping, and once it ends.
+ * NWP-20261230-26 (docs/product-decisions.md 2026-12-12, "show an estimated time left ..."), NWP-20270107-08 (2026-12-24,
+ * "a time left has to be a range a person can plan by"): one estimate line under the title (up to 4 apps) or the
+ * headline (from 5): a range from {@link SweepEstimate}, which sweepAuto publishes for this card's sweep from what each
+ * app left took the last time on this phone. sync() paints it when an app starts and when it ends; while an app runs,
+ * each paint posts ONE next look, a minute later or when that app passes its limit, which then says
+ * {@link SweepEstimate#OVERRUN}. No ticking count. The line is INVISIBLE, never GONE, with no estimate, while the sweep
+ * waits, pauses, is pausing or stopping, and once it ends.
  */
 public class LandingNoticeActivity extends Activity {
     static final String EXTRA_COUNT = "nowhere.landing.count";
@@ -130,9 +132,8 @@ public class LandingNoticeActivity extends Activity {
     private LinearLayout noticeBox;
     private int noticeDrawn;
     private BroadcastReceiver receiver;
-    /** NWP-20261230-26: the estimate line, the estimate it shows and its one pending overrun check. */
+    /** NWP-20261230-26: the estimate line and its one pending next look. */
     private TextView estimate;
-    private SweepEstimate.Est shownEst;
     private final Runnable overrunCheck = this::paintEstimate;
 
     @Override protected void onCreate(Bundle b) {
@@ -280,6 +281,7 @@ public class LandingNoticeActivity extends Activity {
         long[] skipShown = LandingQueue.takeSkipTimes();
         java.util.List<String> notices = LandingQueue.lines();
         for (; noticeDrawn < notices.size(); noticeDrawn++) {
+            if (notices.get(noticeDrawn).isEmpty()) continue; // NWP-20270107-03: retired, an earlier card showed it
             TextView t = new TextView(this);
             t.setText(notices.get(noticeDrawn));
             t.setTextSize(15);
@@ -287,12 +289,24 @@ public class LandingNoticeActivity extends Activity {
             t.setPadding(0, dp(8), 0, 0);
             noticeBox.addView(t);
         }
-        if (noticeDrawn > 0) noticeBox.setVisibility(View.VISIBLE);
+        if (noticeBox.getChildCount() > 0) noticeBox.setVisibility(View.VISIBLE);
+        if (!isFinishing()) LandingQueue.drawn(noticeDrawn); // NWP-20270107-03: a closing card reports nothing
         for (long time : skipShown) {
             Thread th = new Thread(() -> SkipNoticeActivity.markShown(time), "nowhere-skip-notice-shown");
             th.setDaemon(true);
             th.start();
         }
+    }
+
+    /** NWP-20270107-03: the home-rows line goes only into a card in front; one not drawn at onPause is taken back. */
+    @Override protected void onResume() {
+        super.onResume();
+        LandingQueue.front(sweep);
+    }
+
+    @Override protected void onPause() {
+        LandingQueue.back(sweep);
+        super.onPause();
     }
 
     /** NWP-20261230-26: the estimate line's slot. INVISIBLE, never GONE: the card keeps one size. */
@@ -306,31 +320,27 @@ public class LandingNoticeActivity extends Activity {
     }
 
     /**
-     * NWP-20261230-26: the estimate for this card's sweep, or the line hidden. A new estimate replaces the pending
-     * check with one at estAt + high + 1 (overrun is strictly past high); the check repaints, so it says OVERRUN unless
-     * a newer estimate came. postDelayed counts uptime, which never runs ahead of elapsedRealtime: never early.
+     * NWP-20261230-26, NWP-20270107-08: the estimate for this card's sweep as it stands now, or the line hidden. Each
+     * paint replaces the pending look: SweepEstimate.nextCheck gives the next one while an app runs, and none while no
+     * app does, as the line stands still then. postDelayed counts uptime, which never runs ahead of elapsedRealtime:
+     * never early.
      */
     private void paintEstimate() {
         if (estimate == null) return;
+        handler.removeCallbacks(overrunCheck);
         SweepEstimate.Est e = SweepEstimate.current(sweep);
         boolean show = e != null && !LandingLine.Sweep.done(sweep) && !LandingLine.Sweep.waiting(sweep)
                 && !LandingLine.Sweep.paused(sweep) && LandingLine.Sweep.stoppingLine(sweep) == null
                 && LandingLine.Sweep.pausingLine(sweep) == null;
         if (!show) {
-            handler.removeCallbacks(overrunCheck);
-            shownEst = null;
             estimate.setVisibility(View.INVISIBLE);
             return;
         }
         long now = android.os.SystemClock.elapsedRealtime();
-        estimate.setText(SweepEstimate.overrun(e.estAt, e.high, now) ? SweepEstimate.OVERRUN
-                : SweepEstimate.line(e.low, e.high));
+        estimate.setText(SweepEstimate.text(e, now));
         estimate.setVisibility(View.VISIBLE);
-        if (e != shownEst) {
-            shownEst = e;
-            handler.removeCallbacks(overrunCheck);
-            handler.postDelayed(overrunCheck, Math.max(0L, e.estAt + e.high + 1 - now));
-        }
+        long next = SweepEstimate.nextCheck(e, now);
+        if (next > 0L) handler.postDelayed(overrunCheck, next);
     }
 
     /** NWP-20261208-24: the folded notices' box, under the title or the headline, hidden until sync() draws a line. */

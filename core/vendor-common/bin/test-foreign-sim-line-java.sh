@@ -14,6 +14,8 @@
 # NWP-20261213-06 moved the line from Preferences into Settings (docs/product-decisions.md 2026-11-20).
 # NWP-20261220-13 made it the second line of the "Mobile data, hotspot, location" row (Superseded: "draws the line
 # under the Preferences card" -- it is that row's second line, inside the card, under the same SettingsRows.simLine).
+# NWP-20270108-27 added one interim sentence to the two owns-no-SIM texts: older calls and texts can't be read on this
+# phone and are kept in the profile. Mutants L8-L10 name the case that must convict them, and print the cases that did.
 #
 # ⚠ IT FAILS WHEN THERE IS NO JAVAC, IT NEVER SKIPS (a suite that quietly passes because its tool is missing reads
 # exactly like one that ran). javac comes from PATH, else from the build host's JDK below; the version is printed first.
@@ -175,9 +177,10 @@ suite "$ACT" "$FSL" "$RCV" "$PROF" "$MAN" || { echo "FAILED"; exit 1; }
 [ "$MUTATE" = yes ] || exit 0
 
 echo "== mutations (each must be CONVICTED -- by behaviour or a pin: a mutant that does not apply or compile proves nothing)"
-# mut <label> <which: fsl|act|rcv|prof|man> <perl-expr>
+# mut <label> <which: fsl|act|rcv|prof|man> <perl-expr> [<case>]
+# With <case>, that case must be among the failed ones, and every failed case is printed under the verdict.
 mut() {
-  local d m rc src a="$ACT" f="$FSL" r="$RCV" p="$PROF" n="$MAN"
+  local d m rc src out failed a="$ACT" f="$FSL" r="$RCV" p="$PROF" n="$MAN"
   d=$(mktemp -d -p "$W")
   case "$2" in
     fsl)  src="$FSL";  m="$d/ForeignSimLine.java";   f="$m" ;;
@@ -190,8 +193,15 @@ mut() {
   if ! perl -0pe "$3" "$src" > "$m"; then echo "  ERROR     $1 -- perl failed on the mutation"; rm -rf "$d"; return 1; fi
   if [ ! -s "$m" ]; then echo "  ERROR     $1 -- the mutant is empty"; rm -rf "$d"; return 1; fi
   if cmp -s "$src" "$m"; then echo "  INERT     $1 -- the mutation changed nothing"; rm -rf "$d"; return 1; fi
-  suite "$a" "$f" "$r" "$p" "$n" >/dev/null 2>&1; rc=$?
+  out=$(suite "$a" "$f" "$r" "$p" "$n" 2>&1); rc=$?
   rm -rf "$d"
+  if [ "$rc" -eq 1 ] && [ -n "${4:-}" ]; then
+    failed=$(printf '%s\n' "$out" | grep -E '^  (FAIL|PIN) ' || true)
+    if [[ $'\n'"$failed"$'\n' != *$'\n'"  FAIL $4"$'\n'* ]]; then
+      echo "  WRONGCASE $1 -- failed, but not on: $4"; printf '%s\n' "$failed" | sed 's/^/          /'; return 1
+    fi
+    echo "  convicted $1, by:"; printf '%s\n' "$failed" | sed 's/^/          /'; return 0
+  fi
   case "$rc" in
     0) echo "  SURVIVED  $1"; return 1 ;;
     1) echo "  convicted $1"; return 0 ;;
@@ -206,6 +216,12 @@ mut "L4 a SKIP SIM is counted"                      fsl  's/return target == Own
 mut "L5 decode takes any digit for the flag"        fsl  's/compile\("\[01\] /compile("[0-9] /' || fails=$((fails+1))
 mut "L6 decode takes a trailing space"              fsl  's/\{0,3\}\)"\)/{0,3}) ?")/' || fails=$((fails+1))
 mut "L7 line takes the SIM's ICCID"                 fsl  's/(    static String line\(Case c\) \{)/    static String line(Case c, String iccid) { return line(c); }\n\n$1/' || fails=$((fails+1))
+mut "L8 the kept sentence missing from NONE_MANY"   fsl  's/(static final String NONE_MANY = [^;]*?" here\. ") \+ KEPT \+ " Emergency/$1 + "Emergency/' \
+  "NONE_MANY contains the kept sentence exactly once" || fails=$((fails+1))
+mut "L9 the kept sentence added to OWNS_ONE"        fsl  's/(static final String OWNS_ONE = [^;]*?" used here\. )/$1Your older calls and texts can\x27t be read on this phone; they are kept in your profile. /' \
+  "OWNS_ONE does not contain [older calls and texts]" || fails=$((fails+1))
+mut "L10 no SIM owned and notOwned 0 draws NONE_ONE" fsl 's/if \(c == null \|\| c\.notOwned == 0\) return null;/if (c == null || (c.ownsAny && c.notOwned == 0)) return null;/' \
+  "line of [0 0] -> null" || fails=$((fails+1))
 mut "A1 reapplyLiveTelVerdict without the send"     act  's/(                blockOutboundTelephony\(uid\);\n)                sendSimCase\(uid, false, -1\);\n/$1/' || fails=$((fails+1))
 mut "A2 the owns-nothing sign-in branch, no send"   act  's/if \(shouldBlockOutbound\(name, pw\)\) \{ blockOutboundTelephony\(uid\); sendSimCase\(uid, false, -1\); \}/if (shouldBlockOutbound(name, pw)) { blockOutboundTelephony(uid); }/' || fails=$((fails+1))
 mut "A3 lockOwnerSimsToBound owns-nothing, no send" act  's/if \(owned\.isEmpty\(\)\) \{ sendSimCase\(uid, false, -1\); return; \}/if (owned.isEmpty()) return;/' || fails=$((fails+1))

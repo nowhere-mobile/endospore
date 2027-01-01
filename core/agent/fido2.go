@@ -161,6 +161,25 @@ func listFido2Slots(v *vault) []fido2SlotInfo {
 	return out
 }
 
+// errFido2SlotsUnread says that a vault's security-key slots could not be read. It never means "no key", and its text
+// names no profile, key label or credential id.
+var errFido2SlotsUnread = errors.New("the security-key slots could not be read")
+
+// fido2SlotsReady reports whether the key slots of an unopened vault can be read. A clear header's always can, and
+// every header is clear today, so it never fails. The byte-format slice gives it its body: opening the outer slot layer
+// (docs/rotating-head-names-design.md §5.5). A variable, so that tests can make it fail.
+var fido2SlotsReady = func(v *vault, name, pass string) error { return nil }
+
+// fido2SlotsOf is listFido2Slots for a vault that has not been opened yet (NWP-20270108-07). Slots that could not be
+// read are errFido2SlotsUnread with a nil list, so a caller must answer "could not read" and never "no key". Only code
+// whose key already opened the vault may call listFido2Slots itself (TestFido2SlotsRead_SourceCheck).
+func fido2SlotsOf(v *vault, name, pass string) ([]fido2SlotInfo, error) {
+	if fido2SlotsReady(v, name, pass) != nil {
+		return nil, errFido2SlotsUnread
+	}
+	return listFido2Slots(v), nil
+}
+
 // --- cold-resume slot cache (NWP-20260823-09, #81 resume) --------------------------------------------
 //
 // THE PROBLEM THESE SOLVE: every assert path resolved its slots from the vault HEAD, which only
@@ -453,8 +472,7 @@ func publishKeyslotVault(base, op, name, pass string, dk []byte, signed bool, st
 			return
 		}
 		cur.Version++
-		signVault(cur, dk)
-		vh := postBlob(base, serializeVault(cur))
+		vh := postBlob(base, mustVaultBlob(cur, dk, name, pass))
 		putHead(base, name, pass, vh)
 		putRef(base, cur.RecoveryRef, vh)
 		syncAccountKeyslots(base, name, pass, dk, cur)
@@ -520,6 +538,9 @@ func removeFido2KeyTapped(base, name, pass, credIDb64 string, tap []byte, se []b
 	if !isV {
 		return false, errors.New("profile is not a vault")
 	}
+	if _, err := fido2SlotsOf(v, name, pass); err != nil {
+		return false, err // before permittedRemoveSlots looks at a slot: unread is not "no security key enrolled"
+	}
 	permitted := permittedRemoveSlots(v, credIDb64)
 	if len(permitted) == 0 {
 		return false, errors.New("no security key enrolled")
@@ -567,7 +588,11 @@ func removeFido2KeyOpen(base, name, pass, credIDb64 string, open func(v *vault) 
 	if !isV {
 		return false, errors.New("profile is not a vault")
 	}
-	if len(listFido2Slots(v)) == 0 {
+	slots, err := fido2SlotsOf(v, name, pass)
+	if err != nil {
+		return false, err
+	}
+	if len(slots) == 0 {
 		return false, errors.New("no security key enrolled")
 	}
 	dk := open(v)

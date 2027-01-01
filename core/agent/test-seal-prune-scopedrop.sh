@@ -3,10 +3,10 @@
 # #sys, #keys, #apps or (NWP-20261218-12) #media seal records the chunks it stopped naming, the next due bare-vault
 # seal releases them under the bare vault's release generation, and a bare-shaped scope push checks that
 # generation), with the seal_prune_scope tests and the two release_gen_test.go tests that pin a bare-shaped scope
-# head; --mutate re-runs them against copies
-# of seal_prune_release.go and main.go with each guard broken in turn, injected with `go test -overlay`, so the source
-# tree is never edited. Each mutant must be CONVICTED by a real `--- FAIL`; one that does not apply, does not compile,
-# or dies without a FAIL line counts as a failure.
+# head; --mutate re-runs them against copies of seal_prune_release.go, release_gen.go and main.go with each guard
+# broken in turn, injected with `go test -overlay`, so the source tree is never edited. Each mutant must
+# be CONVICTED by a real `--- FAIL`; one that does not apply, does not compile, or dies without a FAIL line counts as a
+# failure.
 #   D1 recorded with scopeReleaseOn off                    -> SealPruneScopeDropOffRecordsNothing
 #   D2 freed without subtracting the new manifest          -> SealPruneScopeDropRecordsFreed
 #   D3 released without subtracting the current head       -> SealPruneScopeDropReAddedKept
@@ -16,6 +16,9 @@
 #   D7 #media not eligible (NWP-20261218-12)               -> SealPruneScopeDropMediaRecorded
 #   D8 the push's bare generation check removed            -> SealPruneScopeDropPushChecksBareGen
 #   D9 records kept after the attempt                      -> SealPruneScopeDropBareSealReleases
+#   D10 the bare vault not verified (NWP-20270108-03)      -> SealPruneScopeDropBareGenAlteredHead
+#   D11 one that does not verify recorded as generation 0  -> SealPruneScopeDropBareGenAlteredHead
+#   D12 a vault no slot opens treated as altered           -> SealPruneScopeDropBareGenUnopenedKept
 set -uo pipefail
 cd "$(dirname "$0")"
 . ./suite-report.sh
@@ -66,4 +69,7 @@ mut $S "D6 the vault check at release removed (VaultSkipped)" 'if _, isV := pars
 mut $S "D7 #media not eligible (MediaRecorded)" 'var scopeDropScopes = \[\]string\{"#de", "#sys", "#keys", "#apps", "#media", "#drm"\}' 'var scopeDropScopes = []string{"#de", "#sys", "#keys", "#apps", "#drm"}'
 mut main.go "D8 the push's bare generation check removed (PushChecksBareGen)" 'if v == nil && scopeDropChecksBare\(profile\) \{\n\t\trelGenAtBareShapedScope\(base, profile, pass, bareHead\)\n\t\}\n' ''
 mut $S "D9 records kept after the attempt (BareSealReleases)" 'if len\(p\.scopes\) > 0 \{ // NWP-20261208-15[^\n]*\n\t\tdefer scopeDropDone\(blobCachePath\(\), p\.scopes\)\n\t\}\n' ''
+mut release_gen.go "D10 the bare vault not verified (BareGenAlteredHead)" 'if v\.Sig != "" && dk != nil && !verifyVault\(v, dk\) \{\n\t\treturn 0, false\n\t\}\n' ''
+mut $S "D11 one that does not verify recorded as generation 0 (BareGenAlteredHead)" 'unread\(\)\n\t\t\t\treturn\n' 'unread()\n'
+mut release_gen.go "D12 a vault no slot opens treated as altered (BareGenUnopenedKept)" 'dk != nil && !verifyVault\(v, dk\)' '(dk == nil || !verifyVault(v, dk))'
 [ "$fails" -eq 0 ] && echo "== all mutations convicted" || { echo "== $fails mutation(s) not convicted"; exit 1; }

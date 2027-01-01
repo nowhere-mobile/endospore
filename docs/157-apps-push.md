@@ -1,117 +1,107 @@
-# #157 — App distribution (Aurora) + push (UnifiedPush)
+# #157 — Play apps (Aurora) and push (UnifiedPush) without Google Play services
 
-How a de-Googled, amnesiac roaming phone gets **Play-store apps** and **push notifications**
-without Google Play Services. Companion to [app-model.md](app-model.md) (which decided *only
-private data roams; app code re-downloads per device*). Gaps #5 (push) + #10 (app store).
+How a phone without Google Play services gets **Play-store apps** and **push notifications**. Companion to
+[app-model.md](app-model.md). On Endospore a person can also turn on sandboxed Google Play, which brings Google's own
+store and push ([ondemand-sandboxed-play-group.md](ondemand-sandboxed-play-group.md)).
 
-Decided 2026-07-23: **anonymous Aurora Store** (no microG) + a **gateway-integrated
-UnifiedPush distributor** (our own push relay, native seal-and-replay for a logged-out owner).
+Decided 2026-07-23: "anonymous Aurora Store" (no microG) and a "gateway-integrated UnifiedPush distributor". Here
+"anonymous" means only that the person needs no Google account. The privacy summary below says what others still see.
 
----
-
-## Part A — Aurora Store (anonymous Play distribution)
-
-### Why
-[app-model.md](app-model.md) already blessed Aurora/microG as the Play-app re-download path;
-only F-Droid is bundled today. Aurora Store (`com.aurora.store`, FOSS/GPLv3) downloads Play
-apps over Google's own delivery API using a **shared anonymous session** (Aurora's dispenser) —
-no Google account, no Google Services Framework, no GCM. This is the privacy-preserving posture:
-we get Play *app code* (device-correct splits) while push stays entirely on UnifiedPush (Part B).
-
-**microG is explicitly rejected** for this task: on a verified-boot fork without signature
-spoofing it's crippled, and its GCM path would compete with UnifiedPush and the amnesiac
-seal-and-replay. If a future banking-style app forces the issue it's a separate decision.
-
-### Bundling (mirrors the F-Droid default-app pattern, `*.mk` + `fetch-default-apps.sh`)
-- Fetch a pinned Aurora release APK into `core/vendor-common/prebuilts/` (its own repo, not
-  Play — Aurora self-updates in place via F-Droid once installed, so it stays **presigned**
-  (⚠ Diaspore only: on Endospore Aurora is a `/product` system app, and GrapheneOS refuses its in-place updates —
-  `NWP-20260924-05`)
-  with Aurora's key, same as the curated F-Droid apps).
-- Add an `Android.bp` prebuilt module + list it in both `diaspore.mk` and `endospore.mk`.
-- **Silent install** — Aurora normally drives the non-privileged `PackageInstaller` session UI
-  (a per-app confirm dialog), which the kiosk gate would trap and a roamed reinstall can't
-  babysit. Give Aurora the privileged installer path instead: place it in **`priv-app`** and
-  allowlist `android.permission.INSTALL_PACKAGES` (+ `DELETE_PACKAGES`) in
-  privapp-permissions, so `AuroraServices`-style silent install works with no dialog. (Priv-app
-  ⇒ needs a full build + flash and a versionCode-aware PM re-scan; not hot-patchable.)
-
-### Roam wiring (P2-A, overlaps #168)
-The app **manifest** (`{package, source=aurora|fdroid|carried, version}`) is already the roaming
-private state. `provisionRoamedApps` today only `install-existing`s *baked* apps; extend it so a
-manifest entry with `source=aurora` triggers a background Aurora fetch-by-package on roam-in
-(deferred if offline; data re-attaches when the code lands — app-model's install-then-restore
-ordering). Aurora runs headless via an install-by-package intent; no user interaction.
-
-### Phasing (A)
-- **P1-A** — bundle Aurora as a silent-install priv-app; prove it installs a named Play app
-  on-device with no dialog (manual trigger). *Needs the tonight build + flash.*
-- **P2-A** — wire `source=aurora` manifest entries into `provisionRoamedApps` roam-in reinstall
-  (with the offline-defer path); prove a roamed app list reconstitutes a Play app on a 2nd device.
+**Status:** both parts are built, for both editions. The push part was seen working in part on a Pixel 7a (userdebug
+build 2026111001, 2026-11-11): a test app registered, received pushes, and received them again after the connection was
+cut. That run needed one step by hand, for a crash that is fixed since (`NWP-20261203-12`). Not seen yet on a phone: a
+push that waits while the person is signed out and arrives after the next sign-in, and push on Diaspore.
 
 ---
 
-## Part B — Gateway UnifiedPush distributor (push without FCM)
+## Part A — Aurora Store (Play apps without a Google account)
+
+Aurora Store (`com.aurora.store`, free software, GPLv3) downloads apps from Google's own servers. It signs in there with
+a **shared account** that Aurora's own service hands out. So the phone needs no Google account, no Google Services
+Framework and no Google push connection. Push stays with UnifiedPush (Part B).
+
+**microG is rejected** for this. On an OS with verified boot and without signature spoofing it is crippled, and its
+Google push connection would compete with UnifiedPush. If a future banking-style app forces the issue, that is a
+separate decision.
+
+### In the image
+
+- `AuroraStore` is the release pinned in `core/vendor-common/prebuilts/default-apps.manifest`, in `/product/app`, with
+  Aurora's own signature.
+- `AuroraServices` is its companion, a privileged app in `/product/priv-app`. An allow-list gives it
+  `INSTALL_PACKAGES` and `DELETE_PACKAGES`, so an app from Aurora installs without Android's confirm dialog.
+- Both are listed in `diaspore.mk` and `endospore.mk`.
+- On Endospore a new version of Aurora itself comes only with the OS image, because GrapheneOS refuses the update of a
+  system app by a store. On Diaspore it can be updated in place. See [bundled-app-updates.md](bundled-app-updates.md).
+
+### At a sign-in
+
+Nothing is fetched from Google at a sign-in. An app from Aurora is a user-installed app like any other: when the person
+keeps it, its APK files are saved with the profile and come back from there ([app-model.md](app-model.md)). An app from
+Aurora starts as Off, so it is gone at log off until the person keeps it or changes that default. A sign-in that fetches
+kept apps from Aurora again (a `source=aurora` entry in the app list) is not built.
+
+---
+
+## Part B — push through our gateway (UnifiedPush, without Google's push service)
 
 ### UnifiedPush in one paragraph
-An app that wants push uses a UnifiedPush **connector** library and broadcasts `REGISTER` to
-whatever **distributor** app is installed. The distributor obtains an **endpoint URL** from its
-**push server**, hands it back (`NEW_ENDPOINT`); the app forwards that URL to *its own*
-application server (Mastodon, Matrix, …). When there's a notification the app server `POST`s the
-(RFC 8291 **webpush-encrypted**) payload to the endpoint URL; the push server routes it to the
-connected distributor over a persistent link; the distributor broadcasts `MESSAGE` to the app,
-which **decrypts locally** and shows it. **The push server and distributor see only ciphertext.**
 
-### Our design: the gateway is the push server (relay), the distributor is our app
-This fits the gateway's stated ethos exactly — *never sees plaintext, no accounts, meters opaque
-refs*. The gateway already store-and-forwards **sealed** blobs; a push relay store-and-forwards
-**webpush-encrypted** payloads keyed to an opaque endpoint. New endpoints (all E2E-ciphertext):
+An app that wants push uses a UnifiedPush **connector** library and broadcasts `REGISTER` to the **distributor** app on
+the phone. The distributor gets an **endpoint URL** from its **push server** and hands it back (`NEW_ENDPOINT`); the app
+forwards that URL to *its own* application server (Mastodon, Matrix, …). When there is a notification, that server
+`POST`s the payload, encrypted for the app (RFC 8291 **webpush**), to the endpoint URL. The push server passes it to the
+distributor over a link that stays open, and the distributor broadcasts `MESSAGE` to the app, which **decrypts it
+locally** and shows it. **The push server and the distributor see only ciphertext.**
 
-| Endpoint | Caller | Purpose |
+### The gateway is the push server, the distributor is our app
+
+The relay is `internal/gateway/push.go` in nowhere-cloud. The distributor is `NowherePush` (`com.nowhere.push`,
+`core/pushd`). The endpoints:
+
+| Endpoint | Caller | What it does |
 |---|---|---|
-| `POST /push/register` | distributor | mint an opaque `endpoint = /push/{token}` (random 128-bit); returns the full URL *(and, decided 2026-10-21 (dn-1102 #5, the entry *"twenty-two recommendations accepted — the login daemon forgets a session's keys ..."* in `docs/product-decisions.md`, `NWP-20261021-27`), a stream secret that the stream and unregister require; a registration without one is served as today until a NowherePush release that sends the secret has reached every handset, then refused 90 days later with a `gone:` line, decided 2026-10-22 (`docs/product-decisions.md`, *"seventy-two recommendations accepted, and three more answers ..."*), #3; unbuilt)* |
-| `POST /push/{token}` | an app's server | enqueue one webpush payload for `token` (size-capped, TTL'd); 201 if a live stream took it, 202 if queued |
-| `POST /push/stream` | distributor | **SSE** long-lived link; the tokens travel in the JSON body `{"tokens":[…]}`, never in the URL or a header; drains the queued backlog then streams live pushes for the session's endpoints *(⚠ superseded in part 2026-10-21, dn-1102 #5: the token alone will not open a stream; each endpoint's stream secret rides in the same body)* |
-| `GET  /push/stream?tokens=…` | distributor | the transition form of the stream above (tokens in the query string); `NowherePush` uses it only after an older gateway answers the POST 404 or 405 *(it can carry no stream secret, which never goes in a URL: dn-1102 #5, 2026-10-21, an inference)* |
-| `POST /push/unregister` | distributor | drop an endpoint + its queue *(⚠ superseded in part 2026-10-21, dn-1102 #5: only with the endpoint's stream secret)* |
+| `POST /push/register` | distributor | makes an endpoint `/push/{token}` (a random 128-bit token) and a **stream secret**, and returns both |
+| `POST /push/{token}` | an app's server | hands over one webpush payload of at most 8 KiB. 201 when the relay took it, for a live stream or for the queue; 404 for an endpoint it does not know; 413 when it is too large; 429 past 10 pushes at once and 60 a minute; 503 when the relay is full |
+| `POST /push/stream` | distributor | the long-lived SSE link for all endpoints of the session. The tokens and their secrets travel in the JSON body, `{"tokens":[…],"secrets":{…}}`, never in the URL or a header. The answer starts with a `gone: <token>` line for each endpoint that the gateway does not know, then come the waiting pushes, then live ones |
+| `GET /push/stream?tokens=…` | distributor | the older form of the stream. `NowherePush` uses it only after a gateway answers the POST with 404 or 405. It carries no secret |
+| `POST /push/unregister` | distributor | drops an endpoint and its queue |
 
-- **Transport = SSE** (one-way server→device, trivial through the gateway's plain HTTP, no
-  websocket upgrade). The distributor holds one `/push/stream` per live session covering all its
-  endpoints.
-- **Queue = per-endpoint, ciphertext, bounded** (e.g. ≤4 KiB × N, 24 h TTL) — a lapsed queue is
-  GC'd like a lapsed lease. The gateway can't read it; the webpush privkey lives in the app's
-  roamed data.
-- **No accounts / no metering** — push is a free relay (like `/cap?op=read`), rate-limited per
-  endpoint. Endpoints are unlinkable random tokens; the gateway never learns which app/profile.
+- **The stream secret.** An endpoint's URL goes to an app's server, so its token must not be enough to read or drop the
+  endpoint. Only the phone keeps the secret, and the gateway keeps its SHA-256. A wrong secret is refused. A request
+  without a secret is still served, for older versions of `NowherePush`, until the date in
+  `GATEWAY_PUSH_SECRETLESS_UNTIL`. No date is set yet.
+- **The link is SSE**, one way from server to phone over plain HTTPS. The gateway sends a keep-alive comment every 25
+  seconds. After 75 seconds of silence `NowherePush` drops the link and connects again, with a pause that grows from 2
+  to 60 seconds.
+- **The queue is per endpoint and holds only ciphertext**, in the gateway's memory. It keeps the newest 64 pushes. Each
+  one expires 24 hours after it arrived, or sooner when its sender asked for that; a push with a TTL of 0 goes only to a
+  live stream. An endpoint with no stream and no push for 24 hours is dropped. A restart of the gateway drops them all.
+- **No accounts and no metering.** Endpoints are random tokens, and the phone does not tell the gateway which app or
+  profile they belong to. The gateway does see all of one session's endpoints together, the same set at each sign-in,
+  with the phone's IP address. That we keep no record of this is a no-logs policy, not a cryptographic property.
 
-### The amnesiac model — seal-and-replay = store-and-forward + drain-at-login
-This is the #135 telephony pattern, realized server-side because the payload is *already*
-E2E-encrypted:
-- **Owner logged in** → the distributor (in the roamed session) holds `/push/stream`; pushes
-  arrive live. Endpoints are re-minted per registration, so a fresh device re-registers and the
-  app re-sends its new endpoint to its server (standard UnifiedPush; a brief switch window can
-  miss a push, same as reinstalling a push app on stock Android).
-- **Owner logged out / roamed away** → the stream is gone; the gateway **queues** each push
-  (ciphertext, TTL'd). At next login the distributor reconnects and the SSE **backlog drains
-  first** → the notifications appear. Nothing plaintext ever rests server-side, and nothing
-  telephony-style needs to be sealed on the device.
-- **P2-B (optional hardening)** — a user-0/gate distributor component could hold streams for
-  away-owners and seal pushes into a device push-inbox (a `telinbox` cousin) so *nothing*
-  (not even ciphertext) rests on the gateway. Deferred: given webpush E2E encryption + TTL, the
-  server-side queue already meets the privacy bar; this only removes the metadata that *an*
-  endpoint received *a* push at *a* time.
+### While the person is signed out
 
-### Distributor app (`core/` new app, both editions)
-Implements the UnifiedPush distributor spec (the `REGISTER`/`UNREGISTER`/`NEW_ENDPOINT`/`MESSAGE`
-broadcast contract): on `REGISTER` call `/push/register`, return the URL; run a foreground
-service holding the `/push/stream` SSE while the session is live; on a streamed push broadcast
-`MESSAGE` to the target app. Ships as a normal roamed app (per-app registrations live in the
-app's own roamed data). Bundle the FOSS **UnifiedPush connector** into our default apps so a
-bundled Fediverse/Matrix client can exercise it.
+- **Signed in:** `NowherePush` runs in the session as a foreground service and holds the stream. Pushes arrive live.
+- **The registrations roam.** `NowherePush` keeps them in its own data (`registrations.json`), which is saved with the
+  profile. An app that registers again gets the same endpoint. A new endpoint is made only when the gateway says
+  `gone:`; the app then gets the new URL and hands it to its server.
+- **Signed out:** no stream is open, and the gateway queues each push as described above. In the next session the stream
+  opens when an app registers, and the waiting pushes come first. A push older than 24 hours is gone.
 
-**One registration for every phone of a profile (the call relay only, `NWP-20261227-12`).** The
-2026-12-07 decision in `docs/product-decisions.md` (*"the call relay rings one address per profile ..."*,
-`NWP-20261207-23`) gives the profile one ring address. App data is per phone, so each phone's
+The payload is already encrypted by the app's server for the app, so nothing has to be sealed on the phone, and no
+plaintext rests at the gateway.
+
+### The distributor app
+
+`NowherePush` has no screen. A sign-in enables it for the session's user (`ChooserActivity.provisionRoamedApps`).
+`DistributorReceiver` takes `REGISTER` and `UNREGISTER`; `PushService` registers at the gateway, holds the stream and
+sends `NEW_ENDPOINT` and `MESSAGE` to the app. It reads the gateway's address from the property `nowhere.gateway_url`,
+which `nowhere_login.sh` sets at every start of the phone. A phone with a store of its own uses our relay too.
+
+**One registration for every phone of a profile (the call relay only, `NWP-20261227-12`).** A profile has one ring
+address for the call relay (decided 2026-12-07, `NWP-20261207-23`). App data is per phone, so each phone's
 `registrations.json` is its own. The relay app therefore carries the gateway registration itself as
 one blob, `nr1|<gateway token>|<stream secret>|<endpoint>` (each token 1-64 characters of
 `[A-Za-z0-9_-]`, the endpoint as `PushLink.endpointShapeOk`, at most 1200 bytes). A `REGISTER` with
@@ -124,29 +114,29 @@ registration is kept with `"shared":true`. Its `UNREGISTER` drops it on this pho
 `/push/unregister`, because another phone may still stream on it. A `gone:` re-mint keeps it shared and
 hands the relay app the new blob, so the app can compare-and-swap it in the vault. The blob is a stream
 credential: it is never logged and never put in a URL. The gateway fans one endpoint out to at most
-four live streams (nowhere-cloud `pushMaxStreamsPerEP`). The two-phone run on hardware is still to come.
+four live streams (nowhere-cloud `pushMaxStreamsPerEP`). Two phones on one registration have not been seen working yet.
 
-### Phasing (B)
-- **P0** — this doc (protocol locked). ✅
-- **P1-B** — gateway relay (`/push/register|{token}|stream|unregister`) with an in-memory queue
-  + SSE, unit-tested in `nowhere-cloud`; a minimal distributor app; prove **in-session**
-  end-to-end (register → server POST → SSE → `MESSAGE` → notification) with a test client.
-  *No device flash needed for the gateway half.*
-- **P2-B** — endpoint lifecycle across roam + queue TTL/GC + login-drain proven on-device;
-  bundle a real UnifiedPush-capable app; (optional) the gate-side seal.
+### Not built
+
+- A part of the push app at the gate that holds the streams of people who are signed out and seals their pushes on the
+  phone, so that not even ciphertext waits at the gateway. The queue holds only ciphertext and only for a day, so this
+  would remove metadata alone: that *an* endpoint received *a* push at *a* time.
 
 ---
 
 ## Privacy summary
-- Gateway sees **only** webpush ciphertext + opaque random endpoints; no accounts, no app
-  identity, no plaintext. Same trust surface as the sealed-blob store.
-- Aurora runs **anonymous** (no Google account, no GSF); it fetches public app *code*, which
-  app-model.md already treats as non-secret.
-- App **list** (which apps, which endpoints) stays in the encrypted roaming state; app **code**
-  and **push ciphertext** are the only things that touch the network in the clear-of-identity.
 
-## Build/verify notes
-- Gateway (Go, `nowhere-cloud`) builds+tests on the VM (no local Go); the push relay is pure
-  `net/http` + SSE, unit-testable with `httptest` — no store/issuer coupling.
-- Aurora + the distributor app land in `/product` ⇒ a full `m systemimage` + flash (priv-app,
-  not hot-patchable) — batch into a night build.
+- **The gateway** sees webpush ciphertext and random endpoints: no account, no app name, no plaintext. It also sees IP
+  addresses, push sizes and times, and which endpoints one session holds. That we do not log these is a policy, not a
+  cryptographic property.
+- **Google** sees each app that Aurora asks for, with the phone's IP address and the shared account, but no account of
+  the person.
+- **The app list** roams only inside the encrypted state, and so does the code of the kept apps. The network still shows
+  parts of the list: the app store that a download comes from sees each app it is asked for.
+
+## Checks
+
+- The gateway: `internal/gateway/push_*_test.go` in nowhere-cloud. They need no store.
+- The distributor: `core/pushd/test-push-*.sh`, the stream, its secret, the gateway address and a refused start among
+  them.
+- Aurora and `NowherePush` are part of the image. A change to one of them needs a build and a flash.

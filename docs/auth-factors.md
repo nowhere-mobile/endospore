@@ -1,116 +1,82 @@
-# Auth factors — convenience unlock for resuming a live session
+# Auth factors — what unlocks a session that is still on the phone
 
-Status: **design (2026-06-26).** Decision (Chester): on top of the passphrase, offer **convenience factors
-(PIN / pattern, fingerprint) for the resume/unlock moment** — *not* the cold gate. *(Fingerprint narrowed 2026-10-20 (Q080, rule (b)): per-session enrolment on the three Goodix devices only (lynx, tegu, stallion), frankel excluded until measured, nothing biometric surviving sign-out, built after the single-prompt credential-capture fix; see `docs/product-decisions.md`, "sixteen recommendations accepted — Play's download cache does not roam; profile presets ...".)* The factor is a
-**per-profile** setting, configured after login. Complements [lock-model.md](lock-model.md) (L1–L5) and
-[resumable-session.md](resumable-session.md); the strong/persistent variant is the
-[se-binding.md](se-binding.md) (Weaver) work.
+Status: the session PIN is built, in both editions. A fingerprint is decided for some phones and is not built.
+Decision (Chester, 2026-06-26): on top of the passphrase, offer **convenience factors (PIN / pattern, fingerprint) for
+the resume/unlock moment** — *not* the cold gate. *(Fingerprint narrowed 2026-10-20 (Q080, rule (b)): per-session
+enrolment on the three Goodix devices only (lynx, tegu, stallion), frankel excluded until measured, nothing biometric
+surviving sign-out, built after the single-prompt credential-capture fix.)*
+<!-- backlog: BIOMETRIC ROAM: THE RECORD CONTRADICTS ITSELF -->
 
-## Scope: *which* unlock moment
+Other parts of the subject have their own page: when the phone locks, stands by and wipes
+([lock-model.md](lock-model.md)), how a session in standby comes back ([resumable-session.md](resumable-session.md)),
+the passphrase and the security key ([credential-tiers.md](credential-tiers.md)), and the tie to one phone
+([se-binding.md](se-binding.md)).
 
-There are two auth moments, with opposite constraints. This doc is about the **second** one only.
+## What opens what
 
-1. **Cold gate — blind login (amnesiac, nothing on the device).** Out of scope here, and unchangeable:
-   at a fresh power-on the device has *zero knowledge* of the user until they type the passphrase
-   (`key = Argon2id(pass, salt(name))` → the DK that unseals everything from the store). Stays passphrase,
-   or the secure-element slot (`seDK`). See [identity-model.md](identity-model.md).
-2. **Resume — session already live, powered on** (screen-off, or a cold-lock under the resumable model).
-   This is the **common** moment — the resumable-cold model means many lock→resume cycles per boot, each
-   currently costing a full passphrase re-type. This is where convenience factors fit.
+| Moment | Passphrase | Security key, if the profile has one | Session PIN | Fingerprint |
+|---|---|---|---|---|
+| **The gate:** after a power-on or a log off, and on any other phone | yes | needed as well | never | never |
+| **Lock screen:** the screen went off, the session still runs | when no PIN is set | not asked for | when one is set | only a finger enrolled in this session |
+| **Standby:** 15 minutes later by default, the session is stopped and its storage key is gone | when no PIN is set | needed as well | when one is set | never |
 
-## Core principle: a biometric is not a secret
+A profile that is tied to its phone also needs that phone's secure element at the gate.
 
-A fingerprint isn't run through a KDF — Android stores a **template** in the TEE and uses a *match* to
-release a keystore/gatekeeper-held secret. So a biometric can only ever **gate a secret that already exists
-on the device**. At the cold gate there is no such secret (amnesiac), so biometrics can't bootstrap a key
-there. Once a session is live the secret *does* exist (in memory / a keystore key), so a biometric — or a
-short PIN — can release it to drive the resume. **The high-entropy passphrase therefore stays the root of
-the identity; convenience factors only ever unlock a *resume*.**
+## Why the gate takes no PIN and no finger
 
-## The factors
+At the gate the phone holds nothing that can open a profile. The secret has to come from the person, and it has to
+withstand somebody who copied the store and tries secrets on a computer of their own.
 
-### Fingerprint — per-SESSION, on every device (incl. Pixel)
-⚠ **Corrected 2026-09-14 (`NWP-20260914-05`) — the mechanism this paragraph named was wrong, though its
-conclusion survives.** The template does **not** live in `/data` and is **not** destroyed by the power-off
-wipe: on the Goodix Pixels it lives in Trusty's TD secure store, and `/data/vendor_de/<uid>/fpdata` stays
-empty through an enrolment. What destroys it is the platform's own `removeUser → removeEnrollments` at
-LOGOFF. So the lifetime is **per-session, not per-boot**: a session outliving several cold locks keeps its
-enrolment, and a logoff destroys it with no power cycle involved. We
-deliberately do **not** persist biometric templates at rest (privacy; "nothing at rest" is the whole point).
-So fingerprint is **re-enroll-once-per-login everywhere** — a tap to enroll after login, then it
-covers that session's resumes. It is never a "set once" factor, and Pixel does not change this.
-Measurements: fingerprint-export-proof.md §3.
+- **A PIN is too short for that.** Four to six digits have at most a million values. If such a PIN protected anything
+  in the store, whoever holds the store's data could try them all. A short secret is safe only where tamper-resistant
+  hardware counts the tries.
+- **A fingerprint is not a secret.** Android keeps a template in secure hardware and answers "match" or "no match". That
+  can release a secret which is already on the phone. After a power-on there is none.
 
-### PIN / pattern — knowledge factor; within-boot everywhere, persistent only with a hardware throttle
-A PIN/pattern is a *knowledge* factor: nothing is stored but the verification material, and the value lives
-in the user's head — so the **value** roams for free ("my unlock is 1-3-7-9 everywhere"). Whether the
-*mechanism* can persist across reboots hits one wall ↓.
+The tries can be counted in three places:
 
-### The entropy wall
-A 4–6 digit PIN (or a 3×3 pattern) has tiny entropy. If the secret it protects sits at rest (in the store,
-or in a file that survives), anyone holding that ciphertext can try all ~10⁴ PINs **offline** in seconds and
-recover the key — which destroys the zero-knowledge guarantee. A short factor is only safe if **something
-rate-limits the guesses in tamper-resistant hardware**. ⚠ **Corrected 2026-09-14: there are THREE places,
-not two.** [credential-tiers.md](credential-tiers.md) — five days newer than this doc — adds the one that
-actually matters here, a FIDO2 key the user carries, and calls it "the roaming analog of Endospore's Weaver
-throttle". It both roams and needs no server; and because `hmac-secret` output is full-entropy there is no
-entropy gap left to throttle. That choice decides what "roam" means:
-
-| Throttle location | Survives power-off? | Roams to a new device? |
+| Where | Does it follow the person to another phone? | In Nowhere |
 |---|---|---|
-| **The device's secure element** — Weaver/StrongBox on Pixel; FP3's gatekeeper handle is in `/data` (wiped) | Pixel: **yes**; FP3: no (within-a-boot only) | No — bound to that chip |
-| **An attested server enclave** (Signal-PIN / "secure value recovery": a short PIN unlocks a high-entropy key behind a hardware-enforced ~10-try limit) | yes | **Yes — genuinely follows the user** |
-| **A FIDO2 security key the user carries** (CTAP2 `hmac-secret`; the key's own PIN or built-in biometric, throttled in the key's hardware) | yes — the key is not the phone | **Yes — it travels with the user**, offline, no server |
+| The phone's own hardware (Android's Gatekeeper, and Weaver in a Pixel's secure element) | no | slows down tries at the lock screen and in standby |
+| A server with an attested enclave, the way Signal's PIN works | yes | not built |
+| A security key that the person carries (FIDO2 `hmac-secret`) | yes, and it needs no server | built, as a second factor beside the passphrase |
 
-## Device / secure-element matrix
+## The session PIN
 
-It's a **chip/secure-element capability, not the Fairphone brand.**
+- **Setting it.** Profile app › Settings › Passphrase, key and PIN › Session PIN: 4 to 16 digits. A pattern is not
+  offered. The PIN belongs to a saved profile, so a throwaway profile cannot have one.
+- **Where it is kept.** In the profile, encrypted under the profile's data key (`setPinOnVault` in `core/agent/pin.go`).
+  So it is set once and comes back at every sign-in, on any phone, after the passphrase has opened the profile. Whoever
+  holds a copy of the profile's header can see that a PIN is set and how many digits it has, but cannot read or test it.
+- **When a change counts.** A new, changed or removed PIN takes effect at the next sign-in. The PIN of the running
+  session stays as it is, so the lock screen and standby always ask for the same one.
+- **What it opens.** The lock screen, by itself. In standby it opens the session together with the security key, when
+  the profile has one. A PIN never opens the profile at the gate.
+- **Wrong tries.** Five at the lock screen sign the session out. In standby a wrong entry is refused and the phone's
+  hardware slows down the next tries.
+- **A forgotten PIN.** The passphrase still signs in. Set a new PIN in the Profile app then; it counts from the sign-in
+  after that one. A session in standby is given up on this way, with whatever it had not saved.
 
-| | Fingerprint | PIN/pattern (this boot) | PIN/pattern (persists across reboots) |
-|---|---|---|---|
-| **FP3** (Snapdragon 632, no StrongBox SE) | per-boot enroll | ✅ | ❌ |
-| **FP4 / FP5** (newer Qualcomm, StrongBox SPU) | per-boot enroll | ✅ | **maybe** — needs per-device verification of Weaver / a rollback-protected counter |
-| **Pixel** (Titan M + Weaver) | per-boot enroll | ✅ | ✅ (reference) |
+## A fingerprint
 
-## "Set every time" = once per *boot*, not per *unlock*
+**Today.** Nowhere has no setting for it. Android's own settings let a person enrol a finger inside a session, and that
+finger then opens the lock screen (seen on a Pixel 7a, build `2026091104`, 2026-09-14). The gate never asks for a
+finger, so in standby it does not help.
 
-On FP3 the convenience factor is re-established once per power-cycle: type the passphrase once at the gate,
-then the PIN/fingerprint covers **every** cold-lock resume for that whole power-cycle — and in the
-resumable-cold model the phone stays on (cold-locked when idle) up to 12 h before it wipes. So the re-setup
-is a roughly once-a-day-ish event tied to a full power cycle, **not** friction on every unlock. A
-Weaver-class device removes even that.
+An enrolled finger does not last:
 
-## Where setup lives: the Profile
+- **The first resume from standby removes it.** After a resume the phone clears the session's lock credential, so that
+  one entry leads straight to the home screen (roamd's `resumeclear`), and Android deletes the enrolled fingers together
+  with the credential. The credential is set again when the screen goes off next, the fingers are not.
+- **Log off removes it.** Log off removes the Android user of the session, and Android removes the user's fingers with
+  it. On the same Pixel 7a and day, the secure hardware no longer had the template after a log off and a restart.
+- **It never travels.** Android has no way to read a template out of the secure hardware or to put one in, so it does
+  not come along with the profile. After the next sign-in the finger has to be enrolled again.
 
-Auth-factor enrolment is **per-profile**, configured *inside a live session* (after the passphrase login
-that bootstraps the secret). It belongs in the **Profile** management surface — the same place that already
-holds the recovery code, store config, and delete-profile.
+An enrolment leaves a log behind. On the Pixel 7a, 9a and 10a the next boot removes it. What stays on a Pixel 10 has not
+been measured ([threat-model.md](threat-model.md)).
 
-> ⚠️ **Profile is getting crowded** (recovery code · store · delete · now auth factors · and the future
-> **token-usage / billing** view). Decision (Chester): **redesign the Profile surface together with the
-> token-usage work** in Phase 2 (commercialize.md / billing-model.md)
-> rather than bolting each new setting on. Until then, add the factor toggle as a minimal entry; don't invest
-> in Profile IA yet.
-
-## Roadmap mapping
-
-- **Within-boot PIN / pattern + fingerprint enrol** → folds into **L5** ([lock-model.md](lock-model.md),
-  task #17, "credential UX + optional roamed session PIN"). The simplest, device-agnostic win — removes the
-  per-resume passphrase retype. **Recommended first.**
-- **Persistent, hardware-throttled PIN** → **Weaver/StrongBox binding** (task #18,
-  [se-binding.md](se-binding.md)). The "set once, survives reboots" experience — a **Secure-Edition
-  (Pixel/Endospore) differentiator**. FP4/FP5 may inherit it pending the verification above.
-- **Fully-roaming enclave PIN** (Signal-style SVR) → later, only if users demand a short factor that follows
-  them across devices without a passphrase. Adds a trust-minimised (attested) server component + a hard
-  "too many wrong tries → lock/destroy" rule.
-
-## Open questions
-
-- **Resume mechanism:** lean on Android keyguard's own biometric-unlocks-CE path, or keep our chooser-driven
-  resume and release a biometric/PIN-bound passphrase ourselves (lean: the latter — keeps the custom resume
-  flow we already built, easier to reason about).
-- **FP4/FP5:** confirm whether their StrongBox SPU exposes Weaver or a usable rollback-protected counter.
-- **Lockout policy:** tie wrong-PIN attempts into the existing L4 failed-attempt backstop → fall back to the
-  amnesiac wipe (don't invent a second throttle).
-- **Biometrics at rest:** recommendation is to **never** persist fingerprint templates across power-off
-  (per-boot re-enrol everywhere), even where hardware could — keeps "nothing at rest" intact.
+**Decided for later.** A fingerprint for the lock screen only, enrolled in each session, on the Pixel 7a, 9a and 10a. It
+waits for a change that lets a resume keep the lock credential without asking twice. Until then the finger would be gone
+after the first standby. Nowhere will not keep a fingerprint across a log off, on any phone, even where the hardware
+could.

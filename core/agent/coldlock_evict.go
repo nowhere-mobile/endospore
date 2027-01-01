@@ -339,7 +339,9 @@ func handleEvictRecheckSaved(conn net.Conn, dest string, r *bufio.Reader) {
 // handleClaimColdLock is "CLAIM-COLDLOCK\n<uid>\n": drop the .coldlock marker ONLY if it is still this uid's, and
 // say whether it was. The gate's wipes (the 12 h one and the failed-eviction one) claim before they remove
 // anything: under sessionMu this is atomic against RESUME, so a person who resumed between the wipe's decision and
-// its claim keeps their session -- the claim answers GONE and the wipe stands down. CLEAR-COLDLOCK, which clears
+// its claim keeps their session -- the claim answers GONE and the wipe stands down. NWP-20270107-26: the boot wipe
+// (BootReceiver.wipeLeftoverRoamedUsers) claims too, before it removes a leftover user; there GONE means "no lock of
+// this user" and the removal goes on unless a resume holds the user. CLEAR-COLDLOCK, which clears
 // unconditionally, stays for the callers that are clearing a marker they know is stale.
 func handleClaimColdLock(conn net.Conn, dest string, r *bufio.Reader) {
 	u, _ := r.ReadString('\n')
@@ -359,9 +361,9 @@ func handleClaimColdLock(conn net.Conn, dest string, r *bufio.Reader) {
 	// credentials, so it cannot publish; removeWallet bumps the generation first, so a writer still in its lease
 	// window fails its save check and does not write the file back. A claim or spend after the session's last wallet
 	// save is lost, as the next sign-in's removal (handleRoamIn) already loses it. AFTER the note, which reads this
-	// file and its generation; the .creditlost notice survives (removeWallet never removes it). Both wipe arms reach
-	// here only through ChooserActivity.coldWipe (ColdWipeReceiver.onReceive, the 12-hour alarm, and evictRecheck's
-	// WIPE arm), so this verb is the whole surface.
+	// file and its generation; the .creditlost notice survives (removeWallet never removes it). Every wipe reaches
+	// here: ChooserActivity.coldWipe (ColdWipeReceiver.onReceive, the 12-hour alarm, and evictRecheck's WIPE arm) and,
+	// since NWP-20270107-26, the boot wipe (ChooserActivity.claimParkedForWipe). So this verb is the whole surface.
 	removeWallet(walletPathFor(dest))
 	clearLocalSession(dest)    // a wiped cold-locked throwaway ends here too, as CLEAR-COLDLOCK
 	forgetUiderrorsFloor(dest) // NWP-20261010-06: as CLEAR-COLDLOCK, the session is over

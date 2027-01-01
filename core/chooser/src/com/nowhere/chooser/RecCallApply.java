@@ -1,11 +1,13 @@
 package com.nowhere.chooser;
 
+import android.app.AppOpsManager;
 import android.content.ContentResolver;
 import android.content.ContentValues;
 import android.content.Context;
 import android.database.Cursor;
 import android.net.Uri;
 import android.provider.CallLog;
+import java.util.Collections;
 
 /** NWP-20261225-05 (convergence slice 3, chooser half; docs/multi-device-convergence.md 6.3 "Who does what"): at
  *  sign-in, after TelIngest has delivered this session's sealed calls, apply the call plan the agent serves at
@@ -16,8 +18,15 @@ import android.provider.CallLog;
  *  Runs IN the roamed user (CredentialService's non-live telingest start), so a query works and is authoritative once
  *  ensureCallLogGrant holds READ_CALL_LOG. An insert is verified first: a call already in the log (TelIngest may have
  *  just inserted it) is not inserted again, and a look-up that did not complete is a failure, never "absent". Nothing
- *  retries: a failed op is counted, and the agent's next plan carries it again. The one log line holds the four
- *  counts only -- never a number, a time or an exception message (a provider's message can quote the selection). */
+ *  retries: a failed op is counted, and the agent's next plan carries it again.
+ *
+ *  WHAT COUNTS AS DONE (RecWrite). In a session whose profile owns no SIM of this phone Android refuses the call log
+ *  to every app without an error, so when either op is refused nothing is tried and every op is counted failed; an
+ *  insert counts only when its answer names a row; a delete that moved nothing is failed unless a look-up finds the row
+ *  gone and the ops are still allowed after it. The fifth count is how many of the plan's inserts a look-up finds after
+ *  the pass: the agent takes them for rows of this phone only when that is all of them. A flag update that moved nothing
+ *  is not counted: the merged set holds the flags whatever this phone stored. The one log line holds the five counts only
+ *  -- never a number, a time or an exception message (a provider's message can quote the selection). */
 final class RecCallApply {
     private RecCallApply() {}
 
@@ -27,10 +36,16 @@ final class RecCallApply {
         TelIngest.ensureCallLogGrant(ctx);
         ContentResolver cr = ctx.getContentResolver();
         Uri uri = CallLog.Calls.CONTENT_URI;
-        long ins = 0, del = 0, flg = 0, failed = 0;
+        long ins = 0, del = 0, flg = 0, failed = 0, seen = 0;
+        if (!RecWrite.allowed(ctx, AppOpsManager.OPSTR_READ_CALL_LOG, AppOpsManager.OPSTR_WRITE_CALL_LOG)) {
+            failed = plan.deletes.size() + plan.flags.size() + plan.inserts.size();
+            plan = new RecCallPlan.Plan(Collections.emptyList(), Collections.emptyList(), Collections.emptyList());
+        }
         for (RecCallPlan.Op o : plan.deletes) {
             try {
-                del += cr.delete(uri, RecCallPlan.where(o), RecCallPlan.args(o));
+                int n = cr.delete(uri, RecCallPlan.where(o), RecCallPlan.args(o));
+                if (n > 0) del += n; else if (!Boolean.FALSE.equals(present(cr, uri, o))
+                        || !RecWrite.allowed(ctx, AppOpsManager.OPSTR_READ_CALL_LOG, AppOpsManager.OPSTR_WRITE_CALL_LOG)) failed++;
             } catch (Throwable t) {
                 failed++;
             }
@@ -58,14 +73,15 @@ final class RecCallApply {
                 putInt(v, CallLog.Calls.TYPE, o.type, false);
                 putInt(v, CallLog.Calls.NEW, o.isNew, false);
                 putInt(v, CallLog.Calls.IS_READ, o.isRead, false);
-                if (cr.insert(uri, v) != null) ins++; else failed++;
+                if (RecWrite.row(cr.insert(uri, v))) ins++; else failed++;
             } catch (Throwable t) {
                 failed++;
             }
         }
-        DaemonSocket.roundTrip("REC-PLAN-DONE\n" + ins + "\t" + del + "\t" + flg + "\t" + failed + "\n", 10_000);
+        for (RecCallPlan.Op o : plan.inserts) if (Boolean.TRUE.equals(present(cr, uri, o))) seen++;
+        DaemonSocket.roundTrip("REC-PLAN-DONE\n" + ins + "\t" + del + "\t" + flg + "\t" + failed + "\t" + seen + "\n", 10_000);
         android.util.Log.i("NowhereChooser", "rec call plan: inserted " + ins + ", deleted " + del + ", flagged " + flg
-                + ", failed " + failed);
+                + ", failed " + failed + ", seen " + seen);
     }
 
     /** TRUE a row with the op's four identity fields is in the log, FALSE the query completed with none, null the

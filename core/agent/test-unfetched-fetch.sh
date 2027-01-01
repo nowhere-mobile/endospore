@@ -3,7 +3,8 @@
 # parked On-demand and Auto packages and lists them per scope; fetch-oddata places one package's data into its hold by
 # those spans; the seal walk leaves out a listed package's directories whatever they hold, so the carry keeps its stored
 # span; only the done marker proves a placement; the plan entry and the marker stay until the list line is off; a sign-out
-# stops a download between chunks; the #72 receipt the skip restore earns admits a seal while packages are listed; OD-DATA-PENDING answers the chooser's launch barrier without a worker lane; an absent keep file is nothing to skip, and only an unreadable one logs the failure (NWP-20261202-42)). --mutate breaks a COPY of the package in the
+# stops a download between chunks; the #72 receipt the skip restore earns admits a seal while packages are listed; OD-DATA-PENDING answers the chooser's launch barrier without a worker lane; an absent keep file is nothing to skip, and only an unreadable one logs the failure (NWP-20261202-42);
+# a fetch takes the app's pieces from the list stored now when they are not the sign-in's (NWP-20270107-35)). --mutate breaks a COPY of the package in the
 # suite's temp root, one guard at a time, so the source tree is never edited. Each mutant must be CONVICTED by a
 # `--- FAIL` line of the test named for it; one that does not apply, does not compile, or fails without that line counts
 # as a failure.
@@ -144,6 +145,18 @@ mut "F25 every keep error counts as absent (NWP-20261202-42)" unfetched_fetch.go
   'if errors\.Is\(err, fs\.ErrNotExist\) \{\n\t\treturn map\[string\]bool\{\}, true, true' $'if err != nil {\n\t\treturn map[string]bool{}, true, true'
 mut "F26 the shipped-list failure is read as absent (NWP-20261202-42)" unfetched_fetch.go TestUnfetchedRestore_UnreadableKeepLogsFailure \
   'sb, err := os\.ReadFile\(shippedPath\)\n\tif err != nil \{\n\t\treturn nil, false, false' $'sb, err := os.ReadFile(shippedPath)\n\tif err != nil {\n\t\treturn map[string]bool{}, true, true'
+mut "F27 the stored list is never asked (NWP-20270107-35)" unfetched_fetch.go TestFetchOdData_StoredNowRelease \
+  'if cur, ok := odStoredEntry\(key, sealed, pkg\); ok && ' 'if cur, ok := odStoredEntry(key, sealed, pkg); false && ok && '
+mut "F28 the new entry is not written before the placement (NWP-20270107-35)" unfetched_fetch.go TestFetchOdData_StoredNowRetry \
+  'plan\.Pkgs\[pkg\] = pp\n\t\tif err := writeOdPlan\(planPath, plan\); err != nil \{' $'plan.Pkgs[pkg] = pp\n\t\tif err := error(nil); err != nil {'
+mut "F29 the new entry has no footer of its own (NWP-20270107-35)" unfetched_fetch.go TestFetchOdData_StoredNowReplacesHold \
+  'V: m\.Version, Footer: m\.Chunks\[footer\]\}' 'V: m.Version}'
+mut "F30 the stored list must be indexed (NWP-20270107-35)" unfetched_fetch.go TestFetchOdData_StoredNowNoDigest \
+  'chunks, sizes, trusted := pkgSpanChunks\(m, pkg\)\n\tif !trusted \{' $'chunks, sizes, trusted := pkgSpanChunks(m, pkg)\n\tif !trusted || !m.PkgIdx {'
+mut "F31 no answer from the stored list ends the fetch (NWP-20270107-35)" unfetched_fetch.go TestFetchOdData_StoredNowNoSpan \
+  'if cur, ok := odStoredEntry\(key, sealed, pkg\); ok && ' $'if _, ok := odStoredEntry(key, sealed, pkg); !ok {\n\t\treturn 0, errors.New("no stored entry")\n\t}\n\tif cur, ok := odStoredEntry(key, sealed, pkg); ok && '
+mut "F32 the entry is replaced although its pieces are the same (NWP-20270107-35)" unfetched_fetch.go TestFetchOdData_StoredNowSamePieces \
+  'ok && !slices\.Equal\(cur\.Chunks, pp\.Chunks\) \{' 'ok && (true || !slices.Equal(cur.Chunks, pp.Chunks)) {'
 mut "P1 the verb answers NO for a listed package (2b)" unfetched_fetch.go TestOdDataPending_Reply \
   'if parseUnfetched\(b\)\[pkg\] \{\n\t\t\treturn odPendingYes' 'if parseUnfetched(b)[pkg] {
 			return odPendingNo'

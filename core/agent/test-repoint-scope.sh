@@ -48,7 +48,7 @@ PY
 mut "R1 the vault branch never taken (always deriveKey)" 'if isV \{' 'if ov = nil; false && isV {'
 mut "R2 a vault head written bare" 'putHead\(base, name, pass, vh\)' '_ = vh; putHead(base, name, pass, target)'
 mut "R3 Version++ dropped" '\t\tnv\.Version\+\+\n' ''
-mut "R4 signVault dropped" '\t\tsignVault\(&nv, key\)\n' ''
+mut "R4 signVault dropped" 'mustVaultBlob\(&nv, key, name, pass\)' 'serializeVault(&nv)'
 mut "R5 pushSnapshot dropped" '\t\tpushSnapshot\(&nv, target, nv\.HeadKind\)\n' ''
 mut "R6 the #wallet refusal removed" ' \|\| scopeSealedUnderDK\(name\[len\(bn\):\]\)' ''
 mut "R7 the scope test back to strings.Contains" \

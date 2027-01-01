@@ -1,6 +1,6 @@
 # Nowhere — KDF-derived store refs (#80, credential-tiers P2)
 
-Status: **design / implementation plan** · 2026-07-02 · target: Phase 1 hardening. See [credential-tiers.md](credential-tiers.md) Tier 1b.
+Status: **built** (2026-07); the plan of 2026-07-02, kept as written. “Today” below means before it. See [credential-tiers.md](credential-tiers.md) Tier 1b.
 
 ## Problem
 

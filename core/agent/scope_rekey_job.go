@@ -83,6 +83,7 @@ func largeScopeRekeyStep(base, name, pass string, se []byte, suf string) (st rek
 		if dk == nil || len(se) == 0 {
 			panic(errNotTiedHere)
 		}
+		hd.readRecoveryRef(base, v) // NWP-20270108-02: only now, from the vault the chip opened
 		idx, ok := openScopeIndex(dk, v.Scopes)
 		if !ok {
 			panic(errNoScopeIndex)
@@ -250,8 +251,7 @@ func largeScopeRekeyStep(base, name, pass string, se []byte, suf string) (st rek
 			}
 			nv := &vault{V: 1, Slots: []keyslot{{Kind: "se", Wrapped: wrap(kekSE(scoped, pass, se), newKey)}},
 				Manifest: manifest, History: history, Version: scopeVersion(scoped, pass, cur), Hardened: true}
-			signVault(nv, newKey)
-			newHead := postBlob(base, serializeVault(nv))
+			newHead := postBlob(base, mustVaultBlob(nv, newKey, scoped, pass))
 			rec.Ref, rec.Wrapped, rec.Minted, rec.Observed = writeRef, wrap(kek, newKey), true, true
 			rec.Prev = ""
 			if oldKey != nil {

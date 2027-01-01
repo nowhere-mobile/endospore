@@ -34,6 +34,17 @@ public class UnarchiveReceiver extends BroadcastReceiver {
         }
         int unarchiveId = intent.getIntExtra(PackageInstaller.EXTRA_UNARCHIVE_ID, -1);
         android.util.Log.i("NowhereChooser", "unarchive tapped: " + pkg + " id=" + unarchiveId);
+        // NWP-20270107-13: the tap is remembered BEFORE its start. A start can wait at a service the system holds
+        // restarting with no process, and SweepSvc's stop then drops it; the sweep that follows installs the remembered
+        // taps first. The tap worker adds it again (no change) and removes it when the install ends. It stays on this
+        // thread and before the start: later, a fast install could forget the tap first and leave it remembered.
+        java.io.File tapFile = null;
+        long tapSerial = -1; // -1: TapMemory records nothing
+        try {
+            tapFile = TapMemory.file(ctx.getFilesDir());
+            tapSerial = ctx.getSystemService(android.os.UserManager.class).getSerialNumberForUser(android.os.Process.myUserHandle());
+        } catch (Throwable t) { android.util.Log.w("NowhereChooser", "tap memory: no user serial", t); }
+        if (!TapMemory.add(tapFile, tapSerial, pkg)) android.util.Log.w("NowhereChooser", "tap memory add failed (NWP-20270107-13)");
         try {
             // startForegroundService IS permitted from a receiver's (restricted) context; the broadcast's
             // temporary allowlist covers the FGS start. The service takes over the long fetch+install so this
@@ -43,6 +54,8 @@ public class UnarchiveReceiver extends BroadcastReceiver {
                     .putExtra(UnarchiveService.EXTRA_PKG, pkg));
         } catch (Throwable t) {
             android.util.Log.w("NowhereChooser", "start UnarchiveService " + pkg, t);
+            // NWP-20270107-13: no install follows a refused start, and the user sees it fail: forget the tap.
+            if (!TapMemory.remove(tapFile, tapSerial, pkg)) android.util.Log.w("NowhereChooser", "tap memory remove failed (NWP-20270107-13)");
             // Couldn't even start the worker: tell the OS so it dismisses the progress UI instead of hanging.
             if (unarchiveId >= 0) {
                 try {

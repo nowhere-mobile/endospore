@@ -2089,6 +2089,8 @@ func handleReportIssue(conn net.Conn, dest, reqLine string) {
 	mergeGmsExits(rep.Status, func() string { return fetchGmsExits(dest, name, uid) }, dest, deviceScope)
 	// NWP-20261208-06: session scope only; the fetch waits at most mediaExitsWait.
 	mergeMediaExits(rep.Status, func() string { return fetchMediaExits(dest, name, uid) }, dest, deviceScope)
+	// NWP-20270108-16: session scope only; the fetch waits at most bootExitsWait.
+	mergeBootExits(rep.Status, func() string { return fetchBootExits(dest, name, uid) }, deviceScope)
 	mergeHealth(rep.Status, uid, deviceScope)          // NWP-20261201-08: session scope only, this session's uid only
 	mergeSaveKinds(rep.Status, dest, deviceScope)      // NWP-20270103-05: session scope only, this session's records only
 	mergeMediaIO(rep.Status, dest, uid, deviceScope)   // NWP-20261205-08: session scope only, this session's uid only

@@ -606,7 +606,8 @@ final class TelIngest {
      *  then each part (text/smil -&gt; the "text" column; media -&gt; the bytes via openOutputStream). A text-only MMS
      *  saves its parts first, under a placeholder id, and moves them to the pdu in one update (NWP-20261204-10). Dedup
      *  via insertedThisRun within a run, and across sessions by the message id it stamps (mmsExists,
-     *  NWP-20261006-07). OP_WRITE_SMS (ensureSmsWrite, run())
+     *  NWP-20261006-07), which comes last: the sealed copy goes as soon as mmsExists finds the message, so a row whose
+     *  delivery was cut off must not be found (mmsHalfKey). OP_WRITE_SMS (ensureSmsWrite, run())
      *  authorises the mms write too. A lookup that did not complete inserts nothing (unknown, NWP-20261112-21). */
     private static boolean deliverMms(Context ctx, String[] f, java.util.Set<String> insertedThisRun, int[] unknown,
                                       TelSub.Sims sims, TelSub.Tally tally, TelSeen seen) {
@@ -625,6 +626,9 @@ final class TelIngest {
             String subject = o.optString("subject", "");
             String note = o.optString("note", ""); // #150 degrade tag (e.g. "too-large"): rendered as a hint below
             org.json.JSONArray parts = o.optJSONArray("parts");
+
+            // First, so that the thread is found or made after the delete: a thread that no message points to may go.
+            dropHalfMms(ctx, when);
 
             // Compute the conversation thread from the SENDER and set it on the pdu. Without this the MMS
             // never joins the sender's thread (for MMS the addr row is inserted AFTER the pdu, so the provider
@@ -690,7 +694,7 @@ final class TelIngest {
             pdu.put("m_type", 132);        // PduHeaders.MESSAGE_TYPE_RETRIEVE_CONF
             pdu.put("ct_t", "application/vnd.wap.multipart.related");
             int sub = TelSub.file(pdu, TelSub.rowTag(f), sims); // NWP-20261130-01: its SIM's subscription, as an SMS
-            pdu.put("m_id", mmsKey(when)); // NWP-20261006-07: names this delivery, so a redelivery finds it (mmsExists)
+            pdu.put("m_id", mmsHalfKey(when)); // its own id comes last, after every write (nameMms)
             if (threadId > 0) pdu.put("thread_id", threadId); // join the sender's conversation (fixes attribution + notify)
             if (!subject.isEmpty()) { pdu.put("sub", subject); pdu.put("sub_cs", 106); }
             pdu.put("text_only", textOnly ? 1 : 0); // NWP-20261204-10: as PduPersister sets it
@@ -751,12 +755,14 @@ final class TelIngest {
                 for (int k = 0; k < total; k++) ok[k] = insertMmsPart(ctx, id, k, cts[k], names[k], datas[k], sub);
             }
             for (boolean b : ok) seen.part(b); // NWP-20261129-02: each part's final outcome, once
+            if (!nameMms(ctx, id, when)) return false; // not found under its id, so the next pass or sign-in writes it anew
             insertedThisRun.add(mmsK2Key(when));
             // #150 (i): Bugle imports a sealed MMS delivered at login via its provider sync, but -- unlike a
             // live SMS -- treats the back-dated row as historical catch-up and does NOT raise a notification
             // (verified on lynx: read=0 at insert, no com.android.messaging notice; the owner missed it). MMS
-            // has NO live path (every MMS lands via this login/backlog path, see P2), so the chooser is the sole
-            // notifier here -> post our own; there is no Bugle notification to double with.
+            // has NO live path (every MMS lands via this login/backlog path, see P2), so the chooser posts its own.
+            // On LineageOS Messaging can answer a picture message too, from its receiver of MMS_DOWNLOADED (read in its
+            // source, not seen on a phone): the gate switches that receiver off before the download (NWP-20270107-01).
             // #175, NWP-20261010-13: tagged by its arrival, so MessagingSuppressor clears it once the MMS is read.
             postRoamedMessageNotice(ctx, noticeTag("mms", when), from, subject, preview.toString(), mediaLabel, when);
             android.util.Log.i("NowhereChooser", "#150 MMS ingested id=" + id + " parts=" + n);
@@ -983,10 +989,20 @@ final class TelIngest {
         } catch (Throwable ignore) {}
     }
 
+    /** Whether an insert's answer names a row: a uri that ends in an id above 0. An insert that Android refuses to this
+     *  session (its profile owns no SIM of the phone) answers the table's uri with /0 at its end, and no exception. */
+    static boolean stored(Uri u) {
+        try {
+            return u != null && android.content.ContentUris.parseId(u) > 0;
+        } catch (RuntimeException e) {
+            return false; // the last path segment is no number
+        }
+    }
+
     /** #150 P4: insert one MMS part row + (for media) stream its bytes into the provider. text/plain +
      *  application/smil go in the "text" column; binary media (image/...) is written via openOutputStream on
      *  the returned part Uri (the provider stores it at _data). NWP-20261129-02: returns whether the part row's insert
-     *  returned a Uri; a byte write that fails after it still returns true, since the row is there. NWP-20270102-06:
+     *  returned a row's Uri (stored); a byte write that fails after it still returns true, since the row is there. NWP-20270102-06:
      *  sub is the pdu's sub_id, which the row insert carries first (insertChild); TelSub.NO_SUB inserts it untagged. */
     static boolean insertMmsPart(Context ctx, long mid, int seq, String ct, String name, byte[] data, int sub) {
         boolean inserted = false;
@@ -1002,7 +1018,7 @@ final class TelIngest {
                 v.put("text", new String(data, java.nio.charset.StandardCharsets.UTF_8));
             }
             Uri partUri = insertChild(ctx, Uri.parse("content://mms/" + mid + "/part"), v, sub);
-            inserted = partUri != null;
+            inserted = stored(partUri);
             if (!isText && partUri != null && data.length > 0) {
                 // Write the media bytes. During login bring-up the per-user provider is still settling, so the
                 // just-inserted part row can be briefly invisible to openFile's lookup -> FileNotFoundException
@@ -1098,6 +1114,25 @@ final class TelIngest {
 
     /** NWP-20261006-07: the message id stamped on each MMS the chooser inserts, from the row's arrival ms. */
     private static String mmsKey(long when) { return "nowhere:" + when; }
+
+    /** The message id an MMS carries until its sender and all its parts were written. Android can stop the app, or restart, in
+     *  between (a picture's bytes alone can take seconds at sign-in, insertMmsPart). The row that is left has this id, so
+     *  mmsExists does not take it for the message, its sealed copy stays, and the next delivery writes it anew. Only a delivery
+     *  that was cut off is covered: a sender or a part that Android refused, or a picture whose bytes could not be written
+     *  in any try, does not hold the message back, as before. */
+    private static String mmsHalfKey(long when) { return "nowhere-part:" + when; }
+
+    /** Removes what a delivery of this message that was cut off left; the provider removes its addr and part rows too. */
+    private static void dropHalfMms(Context ctx, long when) {
+        ctx.getContentResolver().delete(Uri.parse("content://mms"), "m_id=?", new String[]{mmsHalfKey(when)});
+    }
+
+    /** Gives a message that is written to its end its own id; false when the row did not take it. */
+    private static boolean nameMms(Context ctx, long id, long when) {
+        ContentValues v = new ContentValues();
+        v.put("m_id", mmsKey(when));
+        return ctx.getContentResolver().update(Uri.parse("content://mms/" + id), v, null, null) == 1;
+    }
 
     /** NWP-20261224-03: the K2 identity of an ingested text (docs/multi-device-convergence.md 6.2, 6.3): type, sender,
      *  arrival ms, date_sent and body. TelIngest files every text in the inbox (type 1) with date_sent 0. */

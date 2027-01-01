@@ -48,6 +48,10 @@ var (
 	// errExportUnmeasured is a scope that resolved to a vault no keyslot opened -- the index would be SHORT.
 	errExportUnmeasured = errors.New("a scope resolved to a vault that no keyslot opened, so this index " +
 		"would be SHORT -- refusing rather than certifying an incomplete copy")
+	// errExportShort is a live head whose manifest the walk could not read whole: the store lacks the blob, or it does
+	// not open or parse (NWP-20270108-22). The returned error puts the count in front.
+	errExportShort = errors.New("live manifest(s) missing from the store or unreadable, so this index would be " +
+		"SHORT -- refusing rather than certifying an incomplete copy")
 )
 
 // ExportManifest is the index an export writes and a restore verifies against.
@@ -58,6 +62,9 @@ type ExportManifest struct {
 	Blobs []ManifestBlob `json:"blobs"`
 	// Refs are pointers. The VALUE is the load-bearing field -- see the file header.
 	Refs []ManifestRef `json:"refs"`
+	// KeptUnread is how many retained snapshots' manifests could not be read whole, so what they name may be missing
+	// from the lists. It is for the caller's log line and never in the file (NWP-20270108-22).
+	KeptUnread int `json:"-"`
 }
 
 // ManifestBlob is one content-addressed object: "blob/<sha256>" and its stored size.
@@ -76,9 +83,15 @@ type ManifestRef struct {
 // buildExportManifest enumerates a profile and records what a complete copy must contain.
 //
 // It REFUSES rather than emitting a partial index, because a partial index is worse than none: it would
-// make a short copy look verified. The three refusals are the three ways the enumeration can be wrong.
+// make a short copy look verified. The four refusals are the four ways the enumeration can be wrong: nothing stored, a
+// vault no keyslot opened, a live manifest that could not be read whole (NWP-20270108-22), and an empty ref.
+//
+// A KEPT snapshot whose manifest cannot be read is counted in KeptUnread and does not refuse: the live data is whole,
+// that old version is just as unusable in the source, and a refusal would leave a profile with one broken old version
+// unable to be copied at all.
 func buildExportManifest(base, profile, pass string, se, recEntropy []byte) (*ExportManifest, error) {
-	refs, measured := profileFootprintRec(base, profile, pass, se, recEntropy)
+	var short footprintShort
+	refs, measured := profileFootprintRec(base, profile, pass, se, recEntropy, &short)
 	if len(refs) == 0 {
 		// Blank-login shape, preserved deliberately: an unknown profile and a wrong passphrase are the
 		// same answer here as they are everywhere else.
@@ -89,7 +102,10 @@ func buildExportManifest(base, profile, pass string, se, recEntropy []byte) (*Ex
 		// short list silently loses whatever that scope held.
 		return nil, errExportUnmeasured
 	}
-	m := &ExportManifest{Version: exportManifestVersion}
+	if short.live > 0 {
+		return nil, fmt.Errorf("%d %w", short.live, errExportShort)
+	}
+	m := &ExportManifest{Version: exportManifestVersion, KeptUnread: short.kept}
 	keys := make([]string, 0, len(refs))
 	for k := range refs {
 		keys = append(keys, k)
@@ -273,6 +289,9 @@ func decodeExportManifest(b []byte) (*ExportManifest, error) {
 // 403) as absent but retry and then PANIC on a transport failure (checkRead -> storeReadErr). So a caller
 // that must not die runs it under recovered, as verifyExportManifest and headVersionOf do.
 func getBlobSoft(base, hash string) ([]byte, bool) {
+	if r, ok := namedStore(base); ok { // one of a move's stores (named_base.go)
+		return r.get("blob/" + hash)
+	}
 	key := "blob/" + hash
 	if isS3(base) {
 		if capMode() {
@@ -303,6 +322,9 @@ func getBlobSoft(base, hash string) ([]byte, bool) {
 // that cannot run printing like one that did. So a negative answer here always REFUSES the copy; the
 // operator then sees a long missing list rather than a green tick, which is the correct way round.
 func blobPresent(base, hash string) bool {
+	if r, ok := namedStore(base); ok { // one of a move's stores (named_base.go)
+		return r.size("blob/"+hash) >= 0
+	}
 	key := "blob/" + hash
 	if isS3(base) {
 		if capMode() {

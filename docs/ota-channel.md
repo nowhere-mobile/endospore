@@ -1,75 +1,83 @@
-# Nowhere — OS OTA distribution channel (decouple from the user-data store)
+# Nowhere — the OS update channel
 
-Status: design · 2026-06-23 · pairs with the OTA work (P4.4 signed A/B payload via `update_engine`; P4.4b
-content-addressed delivery) and data-portability.md.
+A new release of the OS reaches the phones in use as a signed update over the air. This document says where a phone
+gets that update today, why an update should have a channel of its own, and what is decided about that channel, which
+is not built. The order in which the models get a release, and what the publish script refuses, is in
+[ota-staged-rollout.md](ota-staged-rollout.md).
 
-The **device-side** OTA apply is done and proven: a signed A/B `update_engine` payload, delivered as
-**content-addressed CDC chunks**, applies on a LOCKED device with no unlock and A/B-rolls-back both ways
-(P4.4 / P4.4b). What this doc fixes is **where the payload comes from**: P4.4b reused the agent's store
-client and shipped the OS payload through the **per-user data store**. That conflates two very different
-things and should be split.
+<!-- backlog: OS OTA still rides the per-user data store -->
 
-## Why the OS OTA must NOT ride the user-data store
+## Today: the update comes through the phone's store
 
-| | User-data store | OS OTA payload |
+A phone reads its updates from the store it is set up with, the same store that holds the encrypted profiles. For
+each device codename `<dev>` (`lynx`, `husky`, ...) that store holds:
+
+| What | Store ref | Signed |
 |---|---|---|
-| Scope | **Per identity** (one vault per `name+pass`) | **Device-wide** (one image per variant, all devices) |
-| Secrecy | **Secret** → client-encrypted ciphertext (zero-knowledge) | **Public** → signed, anyone may read it |
-| Who hosts | The user (managed tier, BYO-store, or cold archive) | **The vendor** (central release) |
-| Trust | Confidentiality (only the key-holder decrypts) | **Integrity** (the device verifies the signature) |
+| The version marker: the version on offer, as plain text | `ota/<dev>/version` | no |
+| The payload: an A/B update, stored as content-addressed chunks | `os-<dev>` | yes, with the model's update key |
+| The release notes of one version | `ota/<dev>/notes-<version>` | no |
+| The release data of one version: whether the update is mandatory, its date and the reason | `ota/<dev>/release-<version>` | yes, with the release key |
 
-Riding the user store breaks all four: every user's bucket would have to carry the OS payload (duplicated
-N×); a user who **self-hosts or cold-archives** their store (a first-class feature — see
-data-portability.md) would **stop receiving OS updates**; and the public OS image
-would be sitting inside private vaults. The OS update belongs on its **own channel**.
+1. The agent reads the marker and compares it with the version in the phone's own image (`otaCheck` in
+   `core/agent/main.go`). Only a higher version is offered. The agent keeps the answer and renews it about every 15
+   minutes.
+2. When an install starts, the update worker (`core/vendor-common/bin/nowhere_otad.sh`) checks once more and downloads
+   the payload. It fetches only the chunks the phone does not hold: `/data/nowhere/otacache` keeps the chunks of the
+   last update.
+3. `update_engine` checks the payload's signature against the certificate in the phone's own image and writes the
+   update into the slot that is not running. This needs no unlocked bootloader and no wipe of `/data`. The phone
+   then restarts into the new slot.
 
-## Design: a vendor OS channel, content-addressed + signed
+**An update is not secret.** Its chunks are sealed like all others in the store, but with a passphrase that stands in
+the source (`nowhere-os`). What protects an update is the signature. A hostile store can hold an update back, or
+announce one that does not exist, but it cannot get a build of its own installed.
 
-- **Separate namespace, vendor-controlled.** A read-only OS distribution endpoint (a public S3-compatible
-  bucket / object store / CDN), independent of any user store. Keyed by **`(variant, version)`** — e.g.
-  `lineage_FP3` / `lynx`, version `0.3.0`.
-- **Reuse the content-addressed model.** Keep the P4.4b CDC chunking + manifest, but in the OS namespace —
-  so **delta download is free** (the device fetches only changed chunks) and the **device-side chunk cache**
-  (the P4.4b follow-on) gives true delta OTAs.
-- **Public is safe — integrity, not secrecy.** The payload is signed (`update_engine` payload key) and the
-  device verifies it against its baked **OTA/AVB key** before applying. So the channel needs **no
-  encryption and no read auth** — a hostile mirror cannot forge an update, only refuse to serve one. (This
-  is the inverse of the user store, which is encrypted precisely because it is secret.)
-- **Discovery: a small signed release manifest** per variant — `latest` version + the payload's chunk-
-  manifest ref ~~(+ min-version / staged-rollout fields later)~~ *(superseded 2026-10-20: no min-version field is built, by decision (Q131, "sixteen recommendations accepted — Play's download cache does not roam; profile presets ..."); the device ring is retired and staged rollout is built when there is a production fleet, with the ring in its own conf (Q002, "twenty-eight recommendations accepted — the beta OTA ring retires ..."), both in `docs/product-decisions.md`)*. The device's OTA worker (`nowhere_otad`) polls
-  *this* (not the user store) for "is there a newer OS for my variant?".
+Two kinds of phones get no OS updates this way:
 
-## Config split
+- **A phone with no store.** It has nowhere to ask until it is set up (`no-store` in `refreshOtaCache`).
+- **A phone that uses its owner's own store.** It asks that store, and no release is published there.
 
-- The **OS channel endpoint** is baked into `/system` (or a small separate provisioned config),
-  **distinct from `/data/nowhere/nowhere.conf`** (the user-store config). A device with **no user store at
-  all** (un-enrolled, or between profiles) still checks for and applies OS updates.
-- This also cleanly separates the two trust roots: the user-store keys (the user's) vs. the OS-channel
-  endpoint + the OTA signing key (the vendor's).
+## Why an update should have a channel of its own
 
-## Migration from the store-coupled OTA (P4.4b)
+| | The user's data | An OS update |
+|---|---|---|
+| Belongs to | one identity: one vault per name and passphrase | every phone of one model |
+| Secrecy | secret: encrypted on the phone before it is uploaded | public: anyone may read it |
+| Who hosts it | the managed service, or the user in a store of their own | the vendor |
+| What must hold | confidentiality: only the key holder can read it | integrity: the phone can check who signed it |
 
-1. Stand up the OS channel (a `nowhere-os` read-only bucket / endpoint) and a **publish** step that pushes
-   the signed payload + release manifest there (instead of `create-vault os-* / push` into a user store).
-2. Point `nowhere_otad` at the OS channel + the baked endpoint, verifying the signed manifest.
-3. The **device-side apply is unchanged** (`update_engine`, A/B, content-addressed chunks, chunk cache).
+As long as both come from one store, hosting one's own data costs the OS updates, and a phone that is not set up yet
+gets none.
 
-Net: the same proven apply path, fed by a public, vendor-controlled, signature-verified channel that is
-independent of where (or whether) the user keeps their data.
+## Decided, not built
 
-## Endospore
+- **The phone reads updates from a vendor endpoint that is named in its image** (decided 2026-10-24). The read is
+  public and does not depend on the phone's store. So a phone that is not set up, or that uses its owner's own store,
+  gets the updates too.
+- **Each release has a payload of its own, under `os/<dev>/`** (decided 2026-10-20). Today a model has one payload, and
+  the next publish replaces it. A payload that is neither the current nor the previous release any more is kept for 30
+  days and then deleted (decided 2026-10-21).
+- **The layout is designed before any of it is built** (decided 2026-10-24). The design settles whether the endpoint is
+  the object store itself or a small HTTPS service in front of it, whether the seal with the public passphrase stays,
+  how the publisher knows that every phone reads the new layout, and what a phone gets that is further behind than the
+  payloads that are kept.
+- **There is no minimum version** (decided 2026-10-20). `update_engine` refuses a payload older than the running build,
+  so the marker carries no floor. Whether a phone needs a further guard against an older signed build is measured
+  first, on a relocked phone with a user build.
+- **There are no update rings** (decided 2026-10-20). See [ota-staged-rollout.md](ota-staged-rollout.md).
 
-Same channel model; the secure edition verifies the same signed payload through its (Pixel) verified-boot
-key. The OS channel is edition-agnostic — only the `variant` key and the signing key differ.
+The phone's side of an update stays as it is: the signature check, the two slots, the chunked download and its cache.
+What changes is the place the agent and the worker read from. The path is the same for both editions. What differs from
+model to model is the codename in the refs and the key that signs the payload.
 
-## Open items
+## Open work
 
-- ~~Staged rollout~~ **done** — a beta/canary ring gets the release first, promote-to-all is a marker-only
-  copy (the payload is content-addressed, so no re-upload). Operator tooling: `e4-ota-publish.sh --beta` +
-  `e4-ota-promote.sh`; see [ota-staged-rollout.md](ota-staged-rollout.md). ~~Remaining: the device-side ring
-  selector so a canary device auto-reads its ring (a small `otaVersionRef()`/`nowhere_otad` change, tracked
-  in that doc).~~ *(Superseded 2026-10-20, `NWP-20261020-47`: not built. Chester retired the device ring (Q002, the entry "twenty-eight recommendations accepted — the beta OTA ring retires ..." in `docs/product-decisions.md`); no phone reads a ring marker, and staged rollout is built when there is a production fleet, with the ring in its own conf; see ota-staged-rollout.md "Device follow-up".)*
-- ~~Min-version gating in the release manifest.~~ *(Not built, by decision 2026-10-20 (Q131): no apply-time floor in the agent; update_engine refuses an older payload on the OTA path, and the downgrade guard is measured first on a relocked user build; see `docs/product-decisions.md`, "sixteen recommendations accepted — Play's download cache does not roam; profile presets ...".)*
-- ~~Signing-key custody + rotation for the OS payload (separate from the per-device AVB root).~~ *(Decided 2026-10-20 (Q130): today's custody written down with Chester the named holder, two encrypted offline backups, and a rotation and compromise playbook in `release-runbook.md`; see `product-decisions.md`, "five recommendations accepted — the CRA basics are SPDX, a 90-day ...".)*
-- Whether the release manifest is served from the same object store or a tiny HTTPS endpoint (the latter
-  makes staged rollout + telemetry easier). *(Narrowed 2026-10-24, dn-1023 #6, `docs/product-decisions.md`, the entry "fourteen recommendations accepted — a key-only profile may keep a passphrase ...": an un-enrolled or self-hosting phone gets OS updates, by a public read of the per-release payload under `os/<dev>/` from a vendor endpoint baked into the image. Which of the two that endpoint is, is left to the OS payload layout design, done interactively before its slices are harvested (dn-1023 #7).)*
+The rows are in `docs/backlog.md`:
+
+- *"OS OTA still rides the per-user data store — the vendor OS channel split is unbuilt, so an un-enrolled or
+  self-hosting device gets no OS updates"*
+- *"The OS payload's end state: a registered operator identity or an `os/<dev>/…` namespace, and whether retired
+  payloads are ever deleted"*
+- *"The OS payload ref `os-<dev>` is one head for every ring and every release, so a beta publish replaces what stable
+  phones download and a marker rollback serves the newer build"*

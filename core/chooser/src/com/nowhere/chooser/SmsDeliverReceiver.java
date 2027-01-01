@@ -29,6 +29,7 @@ public final class SmsDeliverReceiver extends BroadcastReceiver {
 
     @Override public void onReceive(Context ctx, Intent intent) {
         if (!Telephony.Sms.Intents.SMS_DELIVER_ACTION.equals(intent.getAction())) return;
+        quietSessionReceivers(ctx); // NWP-20270107-01: first, on this thread -- SMS_RECEIVED goes out once this receiver has finished
         final SmsMessage[] parts = Telephony.Sms.Intents.getMessagesFromIntent(intent);
         if (parts == null || parts.length == 0 || parts[0] == null) return;
 
@@ -55,6 +56,55 @@ public final class SmsDeliverReceiver extends BroadcastReceiver {
             // SEAL_UNKEPT (UNRESOLVED, FULL) is final: a repeat of this arrival id is answered the same.
             if (st == SEAL_FAILED) sealLate(app, subId, iccid, from, when, text, aid, mono);
         }).start();
+    }
+
+    /** NWP-20270107-01: the backlog row "A text delivered into a session can sound twice: the session's Messaging alerts
+     *  first, and the cancel of its notice stops only the last sound started". After this receiver, Android sends
+     *  SMS_RECEIVED to every running user, whichever SIM the text came in on, and Messaging's SmsReceiver answers it in a
+     *  session with a notice of its own. So at each arrival that receiver is switched off in every running user but ours.
+     *  DISABLED, not DISABLED_USER, and DONT_KILL_APP, so Messaging's process goes on. It must never throw: an exception
+     *  that leaves onReceive loses the text (the framework drops its copy after the broadcast). The log line holds two
+     *  counts, never a user id. */
+    static void quietSessionReceivers(Context ctx) {
+        try {
+            final android.os.UserManager um = ctx.getSystemService(android.os.UserManager.class);
+            final android.content.ComponentName cn = new android.content.ComponentName(
+                    "com.android.messaging", "com.android.messaging.receiver.SmsReceiver");
+            final int[] n = sessionReceiversOff(android.os.UserHandle.myUserId(), () -> {
+                final java.util.List<Integer> ids = new java.util.ArrayList<>();
+                for (android.os.UserHandle u : um.getUserHandles(false)) if (um.isUserRunning(u)) ids.add(u.getIdentifier());
+                return ids;
+            }, uid -> ctx.createContextAsUser(android.os.UserHandle.of(uid), 0).getPackageManager().getComponentEnabledSetting(cn),
+            uid -> ctx.createContextAsUser(android.os.UserHandle.of(uid), 0).getPackageManager().setComponentEnabledSetting(cn,
+                    android.content.pm.PackageManager.COMPONENT_ENABLED_STATE_DISABLED, android.content.pm.PackageManager.DONT_KILL_APP));
+            if (n[0] + n[1] > 0) android.util.Log.i("NowhereChooser", "session Messaging receiver: off=" + n[0] + " failed=" + n[1]);
+        } catch (Throwable t) {
+            android.util.Log.w("NowhereChooser", "session Messaging receiver: off=0 failed=1");
+        }
+    }
+
+    /** Which users quietSessionReceivers switches off, and what it survives: every user of `running` but `own` whose
+     *  state is not already 2 (COMPONENT_ENABLED_STATE_DISABLED). A failure for one user leaves the others done. It
+     *  remembers nothing: Messaging switches the receiver on again whenever it starts in a secondary user, so each arrival
+     *  reads the state anew. Returns {switched off, failed}. java.lang/java.util only, so the sms-notice suite runs it. */
+    static int[] sessionReceiversOff(int own, java.util.function.Supplier<java.util.List<Integer>> running,
+                                     java.util.function.IntUnaryOperator state, java.util.function.IntConsumer off) {
+        int done = 0, failed = 0;
+        try {
+            for (int uid : running.get()) {
+                if (uid == own) continue;
+                try {
+                    if (state.applyAsInt(uid) == 2) continue;
+                    off.accept(uid);
+                    done++;
+                } catch (Throwable t) { // an Error too: the text must survive it
+                    failed++;
+                }
+            }
+        } catch (Throwable t) {
+            failed++;
+        }
+        return new int[]{done, failed};
     }
 
     // sealAndNotify's outcome. NWP-20260930-05: it retries itself now; the MMS path releases its claim only on FAILED.

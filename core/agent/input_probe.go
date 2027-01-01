@@ -29,8 +29,13 @@ package main
 // "      OutboundQueue: length=<n>" or "      OutboundQueue: <empty>" and the same for WaitQueue, dumpQueue's entries
 // "        <event>, seq=<n>, targetFlags=.., age=<n>ms[, wait=<n>ms]" or "        <skipped <n> entries>", and, when the
 // connection's InputState is not empty, one "      InputState: .." line. The source this parser follows is the
-// LineageOS lineage-21.0 (Android 14) copy of InputDispatcher.cpp and FocusResolver.cpp. No device capture exists:
-// the fixtures in testdata/inputprobe are synthetic, and the match against a GrapheneOS dump is device proof debt.
+// LineageOS lineage-21.0 (Android 14) copy of InputDispatcher.cpp and FocusResolver.cpp.
+//
+// ANDROID 17 (GrapheneOS 2026110200 and 2026121600, ConnectionManager::dump; NWP-20261224-34) writes "isFocusMonitor="
+// where Android 14 writes "monitor=", and writes a queue only when it holds something: no line means an empty queue.
+// So that a dump cut off right behind the gate's connection cannot read as "both queues empty", this form counts only
+// when a later line of the dispatcher state follows the connection list, as the real dump always has.
+// The fixtures in testdata/inputprobe are synthetic.
 
 import (
 	"bufio"
@@ -62,7 +67,7 @@ const (
 const inputProbeUnread = "inputprobe unread"
 
 var (
-	inputProbeConnRE  = regexp.MustCompile(`^    -?[0-9]+: channelName='(.*)', status=[A-Z_]+, monitor=(true|false), responsive=(true|false)$`)
+	inputProbeConnRE  = regexp.MustCompile(`^    -?[0-9]+: channelName='(.*)', status=[A-Z_]+, (monitor|isFocusMonitor)=(true|false), responsive=(true|false)$`)
 	inputProbeFocusRE = regexp.MustCompile(`^    displayId=(-?[0-9]+), name='(.*)'$`)
 	inputProbeQueueRE = regexp.MustCompile(`^      (OutboundQueue|WaitQueue): (<empty>|length=([0-9]+))$`)
 	inputProbeAgeRE   = regexp.MustCompile(`, age=([0-9]+)ms(,|$)`)
@@ -107,6 +112,7 @@ type inputProbeConn struct {
 	window              string
 	responsive          bool
 	outSeen, waitSeen   bool
+	emptyUnsaid         bool // the Android 17 form: an empty queue has no line
 	outq, waitq, oldest int
 }
 
@@ -126,6 +132,7 @@ func parseInputDump(lines []string) string {
 	}
 	var (
 		focusSeen, connsSeen bool
+		connsEnded           bool // a later line of the dispatcher state follows the connection list
 		focusWin             string
 		focusAny             bool
 		gates                []*inputProbeConn
@@ -143,6 +150,9 @@ func parseInputDump(lines []string) string {
 			break // the next top-level section: the dispatcher state ends here
 		}
 		if strings.HasPrefix(l, "  ") && !strings.HasPrefix(l, "   ") {
+			if section == "conns" {
+				connsEnded = true
+			}
 			section, cur, queue = "", nil, ""
 			switch strings.TrimSpace(l) {
 			case "FocusedWindows: <none>":
@@ -175,8 +185,8 @@ func parseInputDump(lines []string) string {
 					return inputProbeUnread
 				}
 				cur, queue = nil, ""
-				if inputProbeIsGate(m[1]) && m[2] == "false" {
-					cur = &inputProbeConn{window: m[1], responsive: m[3] == "true", oldest: -1}
+				if inputProbeIsGate(m[1]) && m[3] == "false" {
+					cur = &inputProbeConn{window: m[1], responsive: m[4] == "true", oldest: -1, emptyUnsaid: m[2] == "isFocusMonitor"}
 					gates = append(gates, cur)
 				}
 				continue
@@ -227,7 +237,7 @@ func parseInputDump(lines []string) string {
 		return "inputprobe focus=" + strconv.Itoa(focus) + " conn=0 waitq=0 outq=0 oldest=-1 anr=0"
 	}
 	g := gates[0]
-	if !g.outSeen || !g.waitSeen {
+	if (!g.outSeen || !g.waitSeen) && !(g.emptyUnsaid && connsEnded) {
 		return inputProbeUnread
 	}
 	conn := 1

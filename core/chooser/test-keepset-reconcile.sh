@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # test-keepset-reconcile.sh [<ProfileActivity.java>] [--mutate] -- the login-time phantom reconcile prunes
-# ONLY a keep line that is absent from PM AND absent from the #apps head, and prunes NOTHING when it cannot
-# tell.
+# ONLY a keep line that is absent from PM AND absent from the #apps head AND whose code the last sign-out neither
+# listed nor failed to store, and prunes NOTHING when it cannot tell.
 #
 # WHY THIS IS COMMITTED. NWP-20260904-06 stops NEW phantom keep lines by recording the PACKAGE_REMOVED
 # transition, but a transition that happened in a PAST session was never observed by anyone, so a phantom
@@ -9,13 +9,20 @@
 # visit, no roam clears it. This reconcile runs from the post-login sweep and clears it -- and the danger is
 # entirely in how it decides, because the keep-set is the ONE file that says what the user chose to roam.
 #
-# THE PREDICATE IS TWO ABSENCES AND EACH ONE ALONE IS WRONG:
+# THE PREDICATE IS TWO ABSENCES AND EACH ONE ALONE IS WRONG (superseded by NWP-20270107-21: the two together are not
+# enough either; the third condition is below):
 #   * !pmKnows       -- alone, it would prune an app whose #apps seal REFUSED last logoff while the app is still
 #                       installed? No: pmKnows is TRUE for that one. What it would prune alone is anything
 #                       PM has not raised yet -- so the second absence is required.
 #   * not in #apps   -- alone, it would prune every INSTALLED app whose code was never sealed (an app installed
 #                       this session before its first logoff). So the first absence is required.
 #   Together: gone from the phone AND nothing in the store to restore it from. That, and only that, is a phantom.
+#   (Superseded by NWP-20270107-21: it is also what a sign-out whose #apps push did not land leaves behind.)
+#
+# THE THIRD CONDITION: the last sign-out did not list the app's code in nowhere-appcode.list, and its save stored the
+# apps (GET-LASTSAVE). Both are read, and the kept apps they protect recorded in nowhere-appmissing.list, BEFORE the
+# SEAL-DELTA poll; those apps leave `drop` before the three writes. This suite pins that order; the behaviour runs in
+# test-appgone-record-java.sh (cases T1-T14).
 #
 # AND "CANNOT TELL" MUST MEAN "PRUNE NOTHING". SEAL-DELTA's StoredApps is a cold single-flight cache right after
 # login, so a reply without storedMeasured is "unknown", never "none"; a daemon that does not answer is
@@ -103,6 +110,27 @@ else
   no "lenReply reads a body after a non-OK header"
 fi
 
+echo "== the last sign-out's evidence (NWP-20270107-21) =="
+# at <fixed string>: the first line of the reconcile's body that holds it, or empty
+at(){ grep -nF -- "$1" <<<"$RC" | awk -F: 'NR==1 { print $1 }'; }
+# in_order <n>...: every number is there and each is larger than the one before
+in_order(){ local p=0 n; for n in "$@"; do [ -n "$n" ] && [ "$n" -gt "$p" ] || return 1; p=$n; done; }
+POLL=$(at 'DaemonSocket.lenReply("SEAL-DELTA"')
+if in_order "$(at 'String codes = codeFile.exists() ? SettingsText.read(codeFile) : null;')" \
+            "$(at 'LastSaveCopy.appsStored(DaemonSocket.roundTrip("GET-LASTSAVE\n", 10000));')" \
+            "$(at 'StoreInstaller.recordMissing(ctx, lost);')" "$POLL"; then
+  ok "the code list and the last save's answer are read, and the apps they protect recorded, before the store poll"
+else
+  no "the evidence is read or recorded after the store poll -- a sign-out in the wait rewrites it, a head never measured loses it"
+fi
+if in_order "$POLL" "$(at 'drop.removeAll(lost);')" "$(at 'drop.removeAll(missing);')" \
+            "$(at 'for (String pkg : drop) StoreInstaller.recordTurnedOff(ctx, pkg);')" \
+            "$(at 'StoreInstaller.recordUninstalled(ctx, drop);')" "$(at 'StoreInstaller.removeKeepLines(ctx, drop);')"; then
+  ok "... and those apps leave the prune before its three writes"
+else
+  no "an app whose code was not stored reaches the Off record, the uninstall record or the keep-line removal"
+fi
+
 echo "== the exclusions the logoff prune has =="
 if grep -q 'if (GMS_PKG.equals(pkg) || GSF_PKG.equals(pkg) || ctx.getPackageName().equals(pkg)) continue;' <<<"$RC"; then
   ok "gms / gsf / the chooser itself are never candidates"
@@ -178,6 +206,10 @@ io.open(out,'w',encoding='utf-8',newline=chr(10)).write(s)
     "s=re.sub(r'if \(stored == null\) \{\s*android\.util\.Log\.i\([^;]*;\s*return;\s*\}', 'if (stored == null) stored = new java.util.HashSet<>();', s, count=1, flags=re.S)"
   mutate "a throwaway session is reconciled anyway" \
     "s=s.replace('if (\"local\".equals(o.optString(\"session\"))) return; // a throwaway has no store: nothing is phantom','',1)"
+  mutate "the missing record is written after the poll" \
+    "l='            StoreInstaller.recordMissing(ctx, lost);\n'; a='            java.util.LinkedHashSet<String> drop = new java.util.LinkedHashSet<>();\n            // pmKnows is asked AGAIN'; assert s.count(l)==1 and s.count(a)==1; s=s.replace(l,'').replace(a,l+a)"
+  mutate "the protected apps leave the prune after the Off record" \
+    "l='            drop.removeAll(lost); // whether or not the record above was written\n'; a='            StoreInstaller.recordUninstalled(ctx, drop);'; assert s.count(l)==1 and s.count(a)==1; s=s.replace(l,'').replace(a,l+a)"
   mutate "the sweep no longer calls the reconcile" \
     "s=s.replace('Thread rc = new Thread(() -> ProfileActivity.reconcilePhantomKeepLines(app), \"nowhere-phantom-reconcile\");','Thread rc = new Thread(() -> {}, \"nowhere-phantom-reconcile\");',1)" US
   mutate "lenReply hands back a truncated body" \

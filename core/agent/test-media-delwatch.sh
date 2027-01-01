@@ -64,4 +64,6 @@ mut "M10 records from a retired watch counted" TestMediaDelWatchRetiredWatchIgno
 mut "M11 an own-named directory that left keeps its watches" TestMediaDelWatchOwnDirectoryLeavesTree media_delwatch.go \
   '\t\t\tif isDir \{\n\t\t\t\t// It left the tree[^\n]*\n[^\n]*\n\t\t\t\tw\.unwatchBelow\(path\)\n\t\t\t\}\n(\t\t\tif delWatchOwn\(e\.name\) \{\n\t\t\t\tw\.c\.own\+\+\n\t\t\t\tcontinue\n\t\t\t\}\n\t\t\tw\.c\.mvout\+\+\n)' \
   '\1\t\t\tif isDir {\n\t\t\t\tw.unwatchBelow(path)\n\t\t\t}\n'
+mut "M12 a read that ends inside a move does not wait for the rest" TestMediaDelWatchMoveOverTwoReads media_delwatch.go \
+  'halfMove\(buf\[:n\]\) && len' 'false && halfMove(nil) && len'
 [ "$fails" -eq 0 ] && echo "== all mutations convicted" || { echo "== $fails mutation(s) not convicted"; exit 1; }

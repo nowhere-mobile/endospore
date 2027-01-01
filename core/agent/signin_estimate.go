@@ -5,7 +5,7 @@ package main
 // The backlog row "Show an estimated time left for the Auto sweep, sign-out and sign-in, from this profile's own past
 // timings" and docs/product-decisions.md 2026-12-12: the sign-in estimate comes from this profile's last few
 // sign-ins, is a range (never a ticking count), and the history lives inside the profile, encrypted, never on a
-// server in the clear. The Auto sweep's history (the chooser's nowhere-timings) sits in the session's CE, so a
+// server in the clear. The Auto sweep's history (the chooser's nowhere-app-times) sits in the session's CE, so a
 // sign-in cannot read it before the profile's files land. This history rides in the bare vault's sealed manifest
 // (chunkManifest.SignIns, under the DK like Claims), so the vault restore has it in hand.
 //
@@ -47,6 +47,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -222,10 +223,10 @@ func signinsToPublish(old []signinSample, s *signinSample) []signinSample {
 }
 
 // signinRange is the sign-in estimate for unit: the 25th and the 75th percentile (nearest rank) of that unit's valid
-// samples, hi raised to at least lo*5/4 and above lo -- SweepEstimate.range's rule, so the Auto sweep's range and
-// this one read alike. n is the sample count; 0 means no range. Two readers: the restore's summary line, and
-// signinEstStage (NWP-20270103-09), which hands the range to the gate during ROAM-IN so the gate's restore line shows
-// the time left (and "Taking longer than usual" on overrun).
+// samples, hi raised to at least lo*5/4 and above lo. The Auto sweep's range had this rule too until NWP-20270107-08; it
+// now adds up each app's own time, and the two share only their words. n is the sample count; 0 means no range. Two
+// readers: the restore's summary line, and signinEstStage (NWP-20270103-09), which hands the range to the gate during
+// ROAM-IN so the gate's restore line shows the time left (and "Taking longer than usual" on overrun).
 func signinRange(samples []signinSample, unit string) (lo, hi int64, n int) {
 	var ms []int64
 	for _, s := range samples {
@@ -261,9 +262,21 @@ var signinHomeLastRe = regexp.MustCompile(`^([0-9]{1,9}) ([0-9]{1,12}) ([0-9]{1,
 // signinHomeLastMaxBytes bounds the state file; its long shape is 168 bytes at its widest.
 const signinHomeLastMaxBytes = 256
 
+// signinHomeLastMu covers every write and removal of signin-home.last (NWP-20270108-21), so that a late record cannot
+// bring a departed session's line back and the reap cannot remove a new session's. Not signinMemWriteMu: SIGNIN-HOME
+// takes that one between its append and its record.
+var signinHomeLastMu sync.Mutex
+
 // signinHomeRecord writes the last Unlock's home time for the next bare-vault seal: tmp + rename, 0600. ver and ph are
-// written only when signinHistChecked accepts the pair.
-func signinHomeRecord(uid string, at time.Time, homeMs int64, ver, ph string) error {
+// written only when signinHistChecked accepts the pair. When the session marker in dest no longer names uid it writes
+// nothing and returns nil.
+func signinHomeRecord(dest, uid string, at time.Time, homeMs int64, ver, ph string) error {
+	signinWriterAt("record")
+	signinHomeLastMu.Lock()
+	defer signinHomeLastMu.Unlock()
+	if !signinMarkerNames(dest, uid) {
+		return nil
+	}
 	dir := loginStateDir()
 	tmp, err := os.CreateTemp(dir, "."+signinHomeLastFile+".tmp-*")
 	if err != nil {
@@ -292,6 +305,8 @@ func signinHomeRecord(uid string, at time.Time, homeMs int64, ver, ph string) er
 
 // signinHomeForget removes the last Unlock's home time: ROAM-IN, before its restore starts.
 func signinHomeForget(dest string) {
+	signinHomeLastMu.Lock()
+	defer signinHomeLastMu.Unlock()
 	if err := os.Remove(filepath.Join(dest, signinHomeLastFile)); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		fmt.Fprintf(os.Stderr, "[logind] signin-home.last not removed (%v)\n", err)
 	}

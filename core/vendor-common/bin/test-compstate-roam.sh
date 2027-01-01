@@ -9,7 +9,7 @@
 # and at each RESTORE-ODDATA (compstate_apply), once per package per session, before the boot wake.
 #
 # test-a11y-roam.sh does not fit: it pins Secure-settings keys through a `settings` stub, not PackageManager state read
-# from `dumpsys package packages` and written by `pm enable` / `pm disable`.
+# from `dumpsys package packages` and written by `cmd package enable` / `cmd package disable`.
 #
 #   C1 capture after the grant's apply: user 11's enabled and disabled components of a /data/app package are recorded;
 #      user 12's lines, a /system package's and a runtime-permission line are not; mode 600, no temp file left
@@ -17,24 +17,30 @@
 #   C3 a failed dump, an empty dump, a dump with no `Package [` line and one with no `User 11:` line -> untouched
 #   C4 a kept On-demand app not installed keeps its old lines, an unkept one loses them, an installed one not in
 #      .compdone keeps its old lines, an installed one in .compdone takes its live (empty) state
-#   C5 apply at the grant: the pm argv exactly as recorded, only for installed packages; .compdone and .compapplied;
-#      a pm answer without `new state:` fails the call and writes no marker; one failing package does not stop another
-#   C6 a pkg call applies that package only, takes no listing, and runs no pm at a second call this session
+#   C5 apply at the grant: the `cmd package` argv exactly as recorded, only for installed packages; .compdone and .compapplied;
+#      an answer without `new state:` fails the call and writes no marker; one failing package does not stop another
+#   C6 a pkg call applies that package only, takes no listing, and makes no call the second time this session
 #   C7 no log line names a package or a class
 #   C8 first record: no old record, an installed /data/app package not in .compdone -> its enabled receiver is `e`,
 #      and the capture adds that package to .compdone
 #   C9 repeated seals after a grant with no record: the second seal captures a later change; a carried app whose
 #      apply has not run keeps its old lines over the same seals
 #   C10 a live class line with a blank inside is dropped and counted malformed, never joined into a valid class
+#   C11 nine components of one app (NWP-20270107-34): 2 to 8 calls start before the first one ends, the ninth is
+#      waited for too, all nine count and the app is in .compdone
+#   C12 nine components of two apps, one answer without `new state:` for the app that is not the last in the record:
+#      8 set, 1 failed, that app alone stays out of .compdone, no .compapplied
 #   H1-H6 the hooks in nowhere_roamd.sh: the out op, the grant, the odrestore arm, the `in` clears and the reap
+#   H7 no bare `wait` in compstate_apply or compstate_wait: the odrestore arm's shell can hold other jobs
 #
-# The three functions (pkgname_ok, compstate_seal_capture, compstate_apply) are extracted from nowhere_roamd.sh BY NAME,
-# never copied, and /data/user is re-rooted into the temp root. dumpsys and pm are stub executables on PATH (the code
+# The four functions (pkgname_ok, compstate_seal_capture, compstate_wait, compstate_apply) are extracted from nowhere_roamd.sh BY NAME,
+# never copied, and /data/user is re-rooted into the temp root. dumpsys, pm and cmd are stub executables on PATH (the code
 # calls them through `timeout`). Every case runs under every shell found (bash, sh, dash, mksh). The `dumpsys package
 # packages` fixture follows AOSP Settings.dumpPackageLPr, as the roamd comment says; it is not a device capture.
 #
 #   bash test-compstate-roam.sh            # the cases
-#   bash test-compstate-roam.sh --mutate   # ... plus mutants X1-X10 that must each CONVICT, under every shell
+#   bash test-compstate-roam.sh --mutate   # ... plus mutants X1-X18 that must each CONVICT in the cases their label
+#                                          # names, under every shell
 set -uo pipefail
 
 W=$(mktemp -d) || exit 2
@@ -53,8 +59,11 @@ echo "shells:$SHELLS"
 TAB=$(printf '\t')
 
 # The stub executables. dumpsys prints $FX/dump (none: an empty dump) and exits $DUMPRC. pm logs its argv to $PMLOG;
-# `list packages` prints $FX/pkgs; enable/disable answer as pm does, unless PMMODE=noword (exit 0, no `new state:`)
-# or the component's package is $PMFAIL.
+# `list packages` prints $FX/pkgs; an enable or disable is only logged and answered, so a return to `pm` shows in C5.
+# cmd logs `cmd <argv>` to the same file; `package enable|disable` answers as the phone does, unless PMMODE=noword (exit
+# 0, no `new state:`), the component is $NOWORD (the same, for one call) or its package is $PMFAIL. Like the phone it
+# prints nothing and exits 1 when its descriptor 0, 1 or 2 is a regular file. The call for $HOLD ends, and logs `end`,
+# when nine calls have started, or after 1 s; the call for $LATE answers after 0.3 s.
 BIN="$W/bin"; mkdir -p "$BIN"
 cat > "$BIN/dumpsys" <<'EOF'
 #!/bin/sh
@@ -67,19 +76,34 @@ echo "$*" >> "$PMLOG"
 case "$1" in
   list) [ -f "$FX/pkgs" ] && sed 's/^/package:/' "$FX/pkgs"; exit 0 ;;
   enable|disable)
-    case "$4" in "${PMFAIL:-none}"/*) echo "Error: no such component"; exit 1 ;; esac
-    if [ "${PMMODE:-ok}" = noword ]; then echo "Component {$4}"; exit 0; fi
     echo "Component {$4} new state: ${1}d"; exit 0 ;;
 esac
 exit 0
 EOF
-chmod 755 "$BIN/dumpsys" "$BIN/pm"
+cat > "$BIN/cmd" <<'EOF'
+#!/bin/sh
+echo "cmd $*" >> "$PMLOG"
+for n in 0 1 2; do [ -f "/proc/$$/fd/$n" ] && exit 1; done
+case "$1 $2" in "package enable"|"package disable") ;; *) exit 0 ;; esac
+if [ "$5" = "${HOLD:-none}" ]; then
+  i=0
+  while [ "$i" -lt 20 ] && [ "$(grep -c '^cmd package ' "$PMLOG")" -lt 9 ]; do sleep 0.05; i=$((i+1)); done
+  echo "end $5" >> "$PMLOG"
+fi
+[ "$5" = "${LATE:-none}" ] && sleep 0.3
+case "$5" in "${PMFAIL:-none}"/*) echo "Error: no such component"; exit 1 ;; esac
+if [ "${PMMODE:-ok}" = noword ] || [ "$5" = "${NOWORD:-none}" ]; then echo "Component {$5}"; exit 0; fi
+echo "Component {$5} new state: ${2}d"
+exit 0
+EOF
+chmod 755 "$BIN/dumpsys" "$BIN/pm" "$BIN/cmd"
+[ -e "/proc/$$/fd/0" ] || { echo "no /proc/<pid>/fd: the cmd stub cannot see its descriptors" >&2; exit 2; }
 
-# extract <roamd> <dest>: the three functions, each found exactly once, /data/user re-rooted under $ROOT.
+# extract <roamd> <dest>: the four functions, each found exactly once, /data/user re-rooted under $ROOT.
 extract() {
   local f="$1" dest="$2" fn n
   : > "$dest"
-  for fn in pkgname_ok compstate_seal_capture compstate_apply; do
+  for fn in pkgname_ok compstate_seal_capture compstate_wait compstate_apply; do
     n=$(grep -c "^${fn}() {\$" "$f")
     if [ "$n" != 1 ]; then echo "EXTRACTION FAILED: ${fn}() found $n times" >&2; return 1; fi
     sed -n "/^${fn}() {\$/,/^}\$/p" "$f" | sed 's#"/data/user/#"$ROOT/data/user/#g' >> "$dest"
@@ -168,7 +192,7 @@ suite() {
   cap() { run "$@" -- compstate_seal_capture "$root/data/user/11" 11; }
   recline() { printf '%s\t%s\t%s\n' "$1" "$2" "$3"; }
   inrec() { grep -qxF -- "$1" "$st/.compdone.11" 2>/dev/null; }
-  pmcalls() { grep -E '^(enable|disable) ' "$pml" 2>/dev/null | LC_ALL=C sort; }
+  pmcalls() { grep -E '^(cmd package )?(enable|disable) ' "$pml" 2>/dev/null | LC_ALL=C sort; }
 
   if ! extract "$sut" "$lib"; then no "extraction"; return 1; fi
 
@@ -283,15 +307,15 @@ EOF
   { recline com.car.key d com.car.key.LegacyService; recline com.car.key e 'com.car.key.Boot$Receiver'
     recline com.not.inst e com.not.inst.Boot; } > "$rec"
   run -- compstate_apply 11
-  want=$(printf '%s\n' "disable --user 11 com.car.key/com.car.key.LegacyService" 'enable --user 11 com.car.key/com.car.key.Boot$Receiver' | LC_ALL=C sort)
-  if [ "$(pmcalls)" = "$want" ]; then ok "C5 pm enable/disable argv exactly as recorded, installed packages only"; else no "C5 pm calls: $(pmcalls | tr '\n' '|')"; fi
+  want=$(printf '%s\n' "cmd package disable --user 11 com.car.key/com.car.key.LegacyService" 'cmd package enable --user 11 com.car.key/com.car.key.Boot$Receiver' | LC_ALL=C sort)
+  if [ "$(pmcalls)" = "$want" ]; then ok "C5 cmd package enable/disable argv exactly as recorded, installed packages only"; else no "C5 calls: $(pmcalls | tr '\n' '|')"; fi
   got=$(grep -c '^list packages --user 11$' "$pml")
   if [ "$got" = 1 ]; then ok "C5 one listing, without -a"; else no "C5 listing calls: $(cat "$pml" | tr '\n' '|')"; fi
   if inrec com.car.key && ! inrec com.not.inst; then ok "C5 .compdone gains the fully applied package only"; else no "C5 .compdone: $(cat "$st/.compdone.11" 2>/dev/null)"; fi
   if [ -e "$st/.compapplied.11" ]; then ok "C5 .compapplied written"; else no "C5 .compapplied missing"; fi
   got=$(grep 'compstate: applied for user 11: 2 set, 0 failed, 1 skipped not installed (NWP-20261230-06)' "$logf")
   if [ -n "$got" ]; then ok "C5 the counts line"; else no "C5 counts line: $(cat "$logf")"; fi
-  # a pm answer without `new state:` fails the call
+  # an answer without `new state:` fails the call
   reset; printf 'com.car.key\n' > "$fx/pkgs"; recline com.car.key e com.car.key.BootReceiver > "$rec"
   run PMMODE=noword -- compstate_apply 11
   if [ ! -e "$st/.compapplied.11" ] && ! inrec com.car.key; then ok "C5 a zero exit without new state: fails, no marker, not recorded"; else no "C5 noword marked"; fi
@@ -304,24 +328,45 @@ EOF
   if inrec com.car.key && ! inrec com.b.app && [ ! -e "$st/.compapplied.11" ]; then ok "C5 a failing package is not recorded, the other is, no marker"; else no "C5 mixed: $(cat "$st/.compdone.11" 2>/dev/null)"; fi
   # no record: the grant marks, nothing runs
   reset; run -- compstate_apply 11
-  if [ -e "$st/.compapplied.11" ] && [ ! -s "$pml" ]; then ok "C5 no record: marked, no pm"; else no "C5 no record"; fi
+  if [ -e "$st/.compapplied.11" ] && [ ! -s "$pml" ]; then ok "C5 no record: marked, no call"; else no "C5 no record"; fi
 
   # C6 a pkg call: that package only, once per session
   reset; printf 'com.car.key\ncom.b.app\n' > "$fx/pkgs"
   { recline com.b.app d com.b.app.Old; recline com.b.app e com.b.app.Boot; recline com.car.key e com.car.key.BootReceiver; } > "$rec"
   run -- compstate_apply 11 com.b.app
-  want=$(printf '%s\n' "disable --user 11 com.b.app/com.b.app.Old" "enable --user 11 com.b.app/com.b.app.Boot" | LC_ALL=C sort)
-  if [ "$(pmcalls)" = "$want" ]; then ok "C6 a pkg call sets that package's components only"; else no "C6 pm calls: $(pmcalls | tr '\n' '|')"; fi
+  want=$(printf '%s\n' "cmd package disable --user 11 com.b.app/com.b.app.Old" "cmd package enable --user 11 com.b.app/com.b.app.Boot" | LC_ALL=C sort)
+  if [ "$(pmcalls)" = "$want" ]; then ok "C6 a pkg call sets that package's components only"; else no "C6 calls: $(pmcalls | tr '\n' '|')"; fi
   got=$(grep -c '^list' "$pml")
   if [ "$got" = 0 ]; then ok "C6 a pkg call takes no listing"; else no "C6 listing taken"; fi
   if inrec com.b.app && ! inrec com.car.key && [ ! -e "$st/.compapplied.11" ]; then ok "C6 .compdone gains the package, no .compapplied"; else no "C6 records"; fi
   : > "$pml"
   run -- compstate_apply 11 com.b.app
-  if [ ! -s "$pml" ]; then ok "C6 a second call this session runs no pm"; else no "C6 second call ran: $(cat "$pml" | tr '\n' '|')"; fi
+  if [ ! -s "$pml" ]; then ok "C6 a second run this session makes no call"; else no "C6 second run called: $(cat "$pml" | tr '\n' '|')"; fi
   # a failed pkg call is not recorded, so a later heal retries
   reset; recline com.b.app e com.b.app.Boot > "$rec"
   run PMMODE=noword -- compstate_apply 11 com.b.app
   if ! inrec com.b.app; then ok "C6 a failed pkg call is not recorded"; else no "C6 failed pkg call recorded"; fi
+
+  # C11 nine components of one app: a full batch of eight, then the ninth
+  local k
+  reset; printf 'com.car.key\n' > "$fx/pkgs"
+  for k in 1 2 3 4 5 6 7 8 9; do recline com.car.key e "com.car.key.K$k"; done > "$rec"
+  run HOLD=com.car.key/com.car.key.K1 LATE=com.car.key/com.car.key.K9 -- compstate_apply 11
+  got=$(awk '/^cmd package / { n++ } /^end / { print n + 0; exit }' "$pml")
+  if [ "${got:-0}" -ge 2 ] && [ "${got:-0}" -le 8 ]; then ok "C11 2 to 8 calls start before the first one ends"; else no "C11 ${got:-no} call(s) started before the first one ended"; fi
+  got=$(grep 'compstate: applied for user 11: 9 set, 0 failed, 0 skipped' "$logf")
+  if [ -n "$got" ]; then ok "C11 all nine counted, the ninth too"; else no "C11 counts: $(cat "$logf")"; fi
+  if inrec com.car.key; then ok "C11 the app is in .compdone"; else no "C11 .compdone: $(cat "$st/.compdone.11" 2>/dev/null)"; fi
+
+  # C12 nine components of two apps, one failed answer: it is charged to its own app, not to the one read last
+  reset; printf 'com.car.key\ncom.b.app\n' > "$fx/pkgs"
+  { for k in 1 2 3 4; do recline com.b.app d "com.b.app.K$k"; done
+    for k in 1 2 3 4 5; do recline com.car.key e "com.car.key.K$k"; done; } > "$rec"
+  run NOWORD=com.b.app/com.b.app.K2 -- compstate_apply 11
+  got=$(grep 'compstate: applied for user 11: 8 set, 1 failed, 0 skipped' "$logf")
+  if [ -n "$got" ]; then ok "C12 eight set, one failed"; else no "C12 counts: $(cat "$logf")"; fi
+  if inrec com.car.key && ! inrec com.b.app; then ok "C12 only the failed call's own app stays out of .compdone"; else no "C12 .compdone: $(cat "$st/.compdone.11" 2>/dev/null)"; fi
+  if [ ! -e "$st/.compapplied.11" ]; then ok "C12 no .compapplied"; else no "C12 .compapplied written"; fi
 
   # C7 no log line names a package or a class (every case's log above, and this one)
   reset
@@ -341,8 +386,12 @@ EOF
   [ "$got" = 1 ] && ok "H1 the capture follows autofill_seal_capture" || no "H1 capture order"
   got=$(awk '/^      a11y_apply "\$uid"  #/ { a = NR } /^      compstate_apply "\$uid"  #/ { b = NR } END { print (a && b == a + 1) }' "$sut")
   [ "$got" = 1 ] && ok "H2 the grant's apply follows a11y_apply" || no "H2 grant order"
-  got=$(awk '/^      autofill_apply "\$uid" "\$pkg"/ { a = NR } /^      compstate_apply "\$uid" "\$pkg"/ { b = NR } END { print (a && b == a + 1) }' "$sut")
+  # NWP-20270107-34: the _odt12 stamp, in exactly this form, may stand between the two
+  got=$(awk '$0 == "      _odt12=$(_ms 2>/dev/null)" { next } { n++ } /^      autofill_apply "\$uid" "\$pkg"/ { a = n } /^      compstate_apply "\$uid" "\$pkg"/ { b = n } END { print (a && b == a + 1) }' "$sut")
   [ "$got" = 1 ] && ok "H3 the odrestore apply follows autofill_apply" || no "H3 odrestore order"
+  got=$(sed -n '/^compstate_wait() {$/,/^}$/p; /^compstate_apply() {$/,/^}$/p' "$sut" | sed -E 's/(^|[[:space:]])#.*$//' \
+    | grep -E '(^|[^[:alnum:]_-])wait[[:space:]]*($|[;&|)0-9<>])')
+  if [ -z "$got" ]; then ok "H7 no bare wait"; else no "H7 a bare wait: $got"; fi
 
   [ -n "$quiet" ] || echo "  [$sh] $p passed, $x failed"
   rm -rf "$d"
@@ -361,9 +410,11 @@ if [ "$MUTATE" = no ]; then echo; [ "$RC" = 0 ] && echo "suite passed" || echo "
 echo; echo "== mutations (each MUST be convicted under every shell) =="
 MRC=0
 # mutant <label> <function> <old> <new> [<old> <new>...]: exact text replaced once inside <function>'s body. A mutant
-# that does not apply (text not found exactly once, or no change) is NOT a conviction.
+# that does not apply (text not found exactly once, or no change) is NOT a conviction, and neither is a failure outside
+# the cases the label names in its last parentheses: each of them must have a FAIL line under each shell.
 mutant() {
-  local label="$1" fn="$2" m sh; shift 2
+  local label="$1" fn="$2" m sh out c cases missing; shift 2
+  cases=${label##*\(}; cases=${cases%%)*}; cases=${cases//,/}
   m=$(mktemp -p "$W")
   if ! python3 - "$SUT" "$m" "$fn" "$@" <<'PY'
 import sys
@@ -388,7 +439,9 @@ PY
     printf '  ⚠ NOT APPLIED  %s -- text not found once or no change; NOT a conviction\n' "$label"; MRC=1; rm -f "$m"; return
   fi
   for sh in $SHELLS; do
-    if suite "$m" "$sh" quiet >/dev/null; then printf '  ⚠ SURVIVED  %s [%s]\n' "$label" "$sh"; MRC=1; else printf '  convicted   %s [%s]\n' "$label" "$sh"; fi
+    out=$(suite "$m" "$sh" quiet); missing=""
+    for c in $cases; do case "$out" in *"  FAIL [$sh] $c "*) ;; *) missing="$missing $c" ;; esac; done
+    if [ -n "$missing" ] || [ -z "$cases" ]; then printf '  ⚠ SURVIVED  %s [%s]: no failure in%s\n' "$label" "$sh" "$missing"; MRC=1; else printf '  convicted   %s [%s]\n' "$label" "$sh"; fi
   done
   rm -f "$m"
 }
@@ -398,8 +451,8 @@ mutant "X2 the uid filter dropped (C1)" compstate_seal_capture \
   'inu = (n == uid)' 'inu = 1'
 mutant "X3 live state taken without .compdone (C4)" compstate_seal_capture \
   'if ((p in old) && !(p in done)) continue' 'if (0) continue'
-mutant "X4 the success test reads the exit only (C5)" compstate_apply \
-  '&& case "$_o" in *"new state: $_w"*) _ok=1 ;; esac' '&& _ok=1'
+mutant "X4 the success test reads the exit only (C5, C12)" compstate_apply \
+  'case "$_o" in *"new state: $_w"*) exit 0 ;; esac' 'exit 0'
 mutant "X5 the once-per-session record ignored (C6)" compstate_apply \
   'grep -qxF -- "$_only" "$_rec" 2>/dev/null; then' 'false; then' \
   '_done="$_nl$(cat "$_rec" 2>/dev/null)$_nl"' '_done=""'
@@ -413,5 +466,17 @@ mutant "X9 the capture does not mark an app's first lines this session's own (C9
   '*) _newp="$_newp$_p " ;;' '*) : ;;'
 mutant "X10 blanks inside a live class line removed before the check (C10)" compstate_seal_capture \
   'sub(/^[ \t]+/, "", s); sub(/[ \t\r]+$/, "", s)' 'gsub(/[ \t\r]/, "", s)'
+# NWP-20270107-34: the batches
+mutant "X11 the last jobs not waited for (C11)" compstate_apply \
+  "$(printf '\nEOT\n  compstate_wait\n')" "$(printf '\nEOT\n  :\n')"
+mutant "X12 one call at a time (C11)" compstate_apply '[ "$_qn" -lt 8 ]' '[ "$_qn" -lt 1 ]'
+mutant "X13 no limit (C11)" compstate_apply '[ "$_qn" -lt 8 ]' '[ "$_qn" -lt 800 ]'
+mutant "X14 what wait returns not used (C5, C12)" compstate_wait \
+  'if wait "${_j%%:*}" 2>/dev/null; then' 'wait "${_j%%:*}" 2>/dev/null; if :; then'
+mutant "X15 a failure charged to the package read last (C12)" compstate_wait '${_j#*:}' '$_p'
+mutant "X16 pm is back (C5)" compstate_apply 'cmd package "$_v"' 'pm "$_v"'
+mutant "X17 the answer sent to a file (C5)" compstate_apply \
+  '</dev/null 2>&1) || exit 1' '</dev/null >"$STATE/.ans.$_c" 2>&1; _r=$?; cat "$STATE/.ans.$_c"; exit "$_r") || exit 1'
+mutant "X18 a bare wait before the jobs are read (H7)" compstate_wait 'for _j in $_q; do' 'wait; for _j in $_q; do'
 echo; [ "$MRC" = 0 ] && echo "all mutations convicted" || echo "⚠ a mutation survived or did not apply"
 exit $MRC

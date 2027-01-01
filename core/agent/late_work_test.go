@@ -260,7 +260,7 @@ func TestLateWorkSourceOrder(t *testing.T) {
 		t.Error("startLateWork comes before the reply")
 	}
 	for _, stay := range []string{"markRoamSession(dest,", "removeWallet(walletPathFor(dest))", "vaultLocked(headVault,",
-		"stashRoamInPIN(dest,", "migrateVault(\"s3\"", "getHeadBlob(\"s3\", head)", "beginTelHandoff(uid)",
+		"stashRoamInPIN(dest,", "migrateVault(\"s3\"", "lastSealOf(headVault, headDK)", "beginTelHandoff(uid)",
 		"holdTelStagingUntilClaim(uid)"} {
 		k := strings.Index(body, stay)
 		if k < 0 || k > reply {

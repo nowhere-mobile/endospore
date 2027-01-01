@@ -41,7 +41,7 @@ PY
   fi
 }
 mut "S1 the entry found in the pre-bracket copy" 'i, err = findEntry\(cur\)' 'i, err = findEntry(v)'
-mut "S2 Version bumped" '\t\tsignVault\(cur, dk\)' '\t\tcur.Version++\n\t\tsignVault(cur, dk)'
+mut "S2 Version bumped" '\t\tvh := postBlob\(base, mustVaultBlob\(cur, dk, name, pass\)\)' '\t\tcur.Version++\n\t\tvh := postBlob(base, mustVaultBlob(cur, dk, name, pass))'
 mut "S3 the live-version guard removed" 'if version == v\.Version \{' 'if false {'
 mut "S4 a refusal ignored" 'if vd\.Refused\(\) \{' 'if false && vd.Refused() {'
 mut "S5a the sealAnnounced guard removed" 'if sealAnnounced\(\) \{' 'if false {'

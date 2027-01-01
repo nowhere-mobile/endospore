@@ -620,6 +620,7 @@ var (
 		"noteSealFenceRefusal":  "sets sealFenceHit",
 		"noteStalePublish":      "sets sealStaleHit",
 		"noteOpRefused":         "sets sealStaleHit, for a session operation",
+		"noteRecoveryRefUnread": "sets sealStaleHit, for capHoldHead's unread recovery address (NWP-20270108-02)",
 		"clearStaleHit":         "resets sealStaleHit, for capWriteTo",
 		"clearSealExpectations": "resets sealStaleHit, for pushProfile",
 		"pushProfile":           "the bracket of the `push` process, which runs no other",

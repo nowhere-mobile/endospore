@@ -9,9 +9,10 @@ package main
 //
 // THE KEY IS THE ONE THE GROUP CACHE ALREADY TRUSTS. walkChunks folds every entry it handles, in walk order, into
 // a SHA-256 over (rel, mode, size for a regular file, mtime ns): the fields groupCacheKey and the scan cache reuse
-// a group or a file on. The digest opens with the walk's policy inputs (threshold, on-demand split, budget, pins,
-// tiers, the defer and drop lists), because for #media the pin and tier files live outside the walked tree and a
-// change there re-tiers a file without touching it.
+// a group or a file on. NWP-20270107-40: neither takes the time of an app's cache folder (appCacheDirInfo), which
+// moves with files no save holds; its name and mode count as any other entry's. The digest opens with the walk's
+// policy inputs (threshold, on-demand split, budget, pins, tiers, the defer and drop lists), because for #media the
+// pin and tier files live outside the walked tree and a change there re-tiers a file without touching it.
 //
 // THE RECORD is one line, `<head> <digest hex>`, in $NOWHERE_BLOBCACHE/mnochange.<content-cache tag> (the state
 // tmpfs, beside sealcount.<tag>). It is written only after a #media seal whose head was put and whose post-publish
@@ -28,6 +29,12 @@ package main
 // read it. Now the exit needs the tombstones byte for byte as the record's seal read them: a line appended since,
 // or a path the key cannot read, is the full path. Each push that takes the full path prints one line naming the
 // guard (mediaNoChangeWhy, a closed set), and so does each seal that keeps no record. No head, digest or rel.
+//
+// NWP-20270107-40 (the same row): WHAT THE WALK LEAVES OUT BY A FIXED RULE IS NO DOUBT. An app's cache folder, Play's
+// downloads, app-code staging and MediaProvider's databases are left out of every save alike, so two equal walks mean
+// equal saves whatever lies there. Only what the list of switched-off apps left out (walkStats.listDropped) refuses
+// the exit, and only between two saves with the same list, since the digest holds the list: the full path is the safe
+// side there. Each of the walk's five counts names itself in the line.
 
 import (
 	"crypto/sha256"
@@ -56,11 +63,12 @@ const mediaNoChangeFullLine = "push: profile %s (#media) full path: %s tombs=%d 
 // (a mediaNoChangeWhy token).
 const mediaNoChangeNotKeptLine = "push: profile %s (#media) no-change record not kept: %s (NWP-20261204-22)\n"
 
-// mediaNoChangeWhy is the closed set of reasons, in arm order: the eleven that refuse the exit (mediaNoChangeReason),
+// mediaNoChangeWhy is the closed set of reasons, in arm order: the fifteen that refuse the exit (mediaNoChangeReason),
 // then the five that keep no record (mediaNoChangeAfterSeal, mediaNoChangeCommit). Every printed reason is one of
 // these literals, never text built from data.
 var mediaNoChangeWhy = [...]string{
-	"no-record", "head-moved", "receipt-head", "digest-doubt", "digest-changed", "forced-full", "walk-doubt",
+	"no-record", "head-moved", "receipt-head", "digest-doubt", "digest-changed", "forced-full",
+	"walk-blind", "walk-dropped", "walk-torn", "walk-deferred", "walk-error",
 	"seal-force", "cap-bracket", "round-tag", "live-list",
 	"refused", "not-landed", "arrivals-waiting", "not-flushed", "stopped",
 }
@@ -115,12 +123,16 @@ func newWalkDigest(threshold int64, od bool, budget int64, pins map[string]bool,
 	return d
 }
 
-// add folds one walk entry: rel, mode, size for a regular file, mtime ns for every entry.
+// add folds one walk entry: rel, mode, size for a regular file, mtime ns for every entry but an app's cache folder
+// (appCacheDirInfo, NWP-20270107-40).
 func (d *walkDigest) add(rel string, info os.FileInfo) {
 	d.str(filepath.ToSlash(rel))
 	d.u32(uint32(info.Mode()))
 	if info.Mode().IsRegular() {
 		d.i64(info.Size())
+	}
+	if isAppCacheDirInfo(info) {
+		return
 	}
 	d.i64(info.ModTime().UnixNano())
 }
@@ -260,7 +272,7 @@ type mediaNoChangeIn struct {
 	digest    string // mediaNoChangeDigest of this walk and the tombstones ("" = a doubt)
 	forceFull bool   // sealCounterNext chose a full re-hash
 	blind     int    // paths the walk could not read
-	dropped   int64  // bytes the walk dropped
+	dropped   int64  // bytes the walk left out for the list of switched-off apps (walkStats.listDropped)
 	discard   int    // torn deferred reads
 	deferred  int    // deferred files freshly chunked
 	perr      error  // the chunk pool's error, read after pwg.Wait
@@ -294,8 +306,16 @@ func mediaNoChangeReason(in mediaNoChangeIn) string {
 			return "digest-changed"
 		case in.forceFull:
 			return "forced-full"
-		case in.blind != 0 || in.dropped != 0 || in.discard != 0 || in.deferred != 0 || in.perr != nil:
-			return "walk-doubt"
+		case in.blind != 0:
+			return "walk-blind"
+		case in.dropped != 0:
+			return "walk-dropped"
+		case in.discard != 0:
+			return "walk-torn"
+		case in.deferred != 0:
+			return "walk-deferred"
+		case in.perr != nil:
+			return "walk-error"
 		case os.Getenv("NOWHERE_SEAL_FORCE") != "":
 			return "seal-force"
 		case !capBracketEmpty():

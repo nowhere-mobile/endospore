@@ -858,16 +858,26 @@ type rebindResp struct {
 // so checking only err would read a 404 from a gateway that predates the endpoint, or a 503 from one
 // whose ledger is wedged, as a successful move.
 //
-// NWP-20261215-02 (§11.5): old_write_auth / new_write_auth ride beside old/new only when this session knows the W
-// of BOTH keys (a rotation derives both; a recovery reads the old one from !wauth). One alone would name a grant
-// the gateway cannot pair, so then neither is sent and the request is today's.
+// NWP-20270108-06 (docs/store-write-authorization.md §11.5): when this session knows the W of BOTH keys (a rotation
+// derives both; a recovery reads the old one from !wauth; a later retry reads it from !wauth-prev),
+// old_write_auth / new_write_auth REPLACE old/new. The gateway names each side of the move exactly once: a legacy
+// field beside its W is 400 "bad write_auth", so a body holding all four moves nothing, at every retry. One W alone
+// is refused too, so when either is unknown the request is {old, new} and no W field.
+//
+// The fallback is for a gateway that predates write_auth. It ignores the W fields, reads an empty old and new, and
+// answers 400 "no profile". Only that status with that reason sends {old, new}, once, and the second answer is the
+// result. Every other refusal is final here, and there is never a third request.
 func (g *gatewayClient) rebind(oldRef, newRef string) (int, int, error) {
 	var out rebindResp
-	body := map[string]string{"old": oldRef, "new": newRef}
+	legacy := map[string]string{"old": oldRef, "new": newRef}
+	body, byWriteAuth := legacy, false
 	if ow, nw := writeAuthFor(oldRef), writeAuthFor(newRef); ow != "" && nw != "" {
-		body["old_write_auth"], body["new_write_auth"] = ow, nw
+		body, byWriteAuth = map[string]string{"old_write_auth": ow, "new_write_auth": nw}, true
 	}
 	code, reason, err := g.postJSONReason("/rebind", body, &out)
+	if err == nil && byWriteAuth && code == http.StatusBadRequest && reason == "no profile" {
+		code, reason, err = g.postJSONReason("/rebind", legacy, &out)
+	}
 	if err != nil {
 		return 0, code, err
 	}
@@ -2354,7 +2364,7 @@ func entitlementLine(g *gatewayClient, base, name, pass, walletPath string, se [
 		return "UNKNOWN\n" // the gateway is configured but did not answer -- not evidence of anything
 	}
 	var used int64
-	fp, measured := profileFootprint(base, name, pass, se)
+	fp, measured := sharedFootprint(base, name, pass, se)
 	if !measured {
 		// A scope resolved to a vault no keyslot opened. `used` would be a few KB for a multi-GB profile,
 		// so the honest answer is that we could not measure -- never a small number rendered as fact.
@@ -2720,15 +2730,34 @@ func scopeFootprint(base, scope, pass string, se []byte, refs map[string]int64) 
 // AND keyed by the passphrase (deriveKey(name#scope, pass)). A caller holding only the code would enumerate
 // the vault and silently miss every scope -- the same short-list failure in a new costume.
 func scopeFootprintRec(base, scope, pass string, se, recEntropy []byte, refs map[string]int64) (blind bool) {
-	return scopeFootprintSink(base, scope, pass, se, recEntropy, refs, nil)
+	return scopeFootprintSink(base, scope, pass, se, recEntropy, refs, nil, nil)
+}
+
+// footprintShort counts the manifests a footprint walk could not read whole: the blob is absent, does not unseal or
+// parse, or a chunk-size read it needed failed (NWP-20270108-22). live is the manifests a head names, kept is those of
+// retained snapshots. A nil collector counts nothing, and the walk is the same with or without one: only the export
+// index asks, because the lease renewal must lease what is left. It is not `measured`, which GET-USAGE and the
+// renewal act on.
+type footprintShort struct{ live, kept int }
+
+// note records one manifest's verdict.
+func (s *footprintShort) note(whole, kept bool) {
+	switch {
+	case s == nil || whole:
+	case kept:
+		s.kept++
+	default:
+		s.live++
+	}
 }
 
 // scopeFootprintSink is scopeFootprintRec with somewhere else to put each retained snapshot's refs (NWP-20261214-08).
 // hist nil is scopeFootprintRec exactly: every snapshot's manifest and chunks go into refs. A non-nil hist names, per
 // snapshot, the map its refs go to instead, so snapshotBytes can tell what only the rollback history holds apart from
 // what the live head holds. One body, so the usage split and the lease set cannot open a vault two different ways.
+// short, when not nil, counts the manifests this walk skipped (NWP-20270108-22).
 func scopeFootprintSink(base, scope, pass string, se, recEntropy []byte, refs map[string]int64,
-	hist func(sn headSnap) map[string]int64) (blind bool) {
+	hist func(sn headSnap) map[string]int64, short *footprintShort) (blind bool) {
 	hk, head := footprintHeadStrict(base, scope, pass) // #80: the live head key (v2 if migrated, else legacy), read strictly
 	if head == "" {
 		return // scope not sealed yet
@@ -2737,6 +2766,19 @@ func scopeFootprintSink(base, scope, pass string, se, recEntropy []byte, refs ma
 	refs["blob/"+head] = int64(len(hblob))
 	refs["ref/"+hk] = 0
 	if v, isV := parseVault(hblob); isV {
+		dk := openVaultDKSE(v, scope, pass, se) // pass -> secure element -> fido2 (#81); a hardened or 2FA head
+		if dk == nil && len(recEntropy) > 0 {
+			// NWP-20260918-10: the RECOVERY rung, tried only after every other slot has failed and only
+			// when the caller supplied the code. On a hardened vault this is the sole rung that can open
+			// from off-handset, and it is a pure read -- kekRecovery derives a KEK, unwrapDK unwraps the
+			// existing slot, nothing is minted and nothing is published.
+			//
+			// ⚠ `scope` IS THE BARE NAME HERE OR NOTHING WORKS. kekRecovery and recoveryRef are keyed on
+			// (name, entropy) with no scope suffix, so this rung is meaningful only for the bare vault --
+			// which is correct, because it is the only head that has a recovery slot. On a scope head
+			// unwrapDK simply finds no such slot and returns nil, leaving `blind` true exactly as before.
+			dk = unwrapDK(v, "recovery", kekRecovery(scope, recEntropy))
+		}
 		// NWP-20260905-06: THE RECOVERY REF -- a second pointer at this same head, and on a HARDENED
 		// (Endospore E.3b) vault the only key that opens this profile off this handset.
 		//
@@ -2752,21 +2794,15 @@ func scopeFootprintSink(base, scope, pass string, se, recEntropy []byte, refs ma
 		//               (recoverVault, main.go); absent at the destination that returns "no profile for that name
 		//               + phrase", which is indistinguishable from a wrong code.
 		// Size 0 like the head ref above: a ref is a pointer, and the blob it names is already counted.
-		if v.RecoveryRef != "" {
-			refs["ref/"+v.RecoveryRef] = 0
+		//
+		// Read after the key opened, through vaultRecoveryRef, and BEFORE the `dk == nil` return, so a clear vault that
+		// no slot opens still lists it. A header that could not be read is blind (NWP-20270108-01).
+		recRef, err := vaultRecoveryRef(v, dk)
+		if err != nil {
+			return true
 		}
-		dk := openVaultDKSE(v, scope, pass, se) // pass -> secure element -> fido2 (#81); a hardened or 2FA head
-		if dk == nil && len(recEntropy) > 0 {
-			// NWP-20260918-10: the RECOVERY rung, tried only after every other slot has failed and only
-			// when the caller supplied the code. On a hardened vault this is the sole rung that can open
-			// from off-handset, and it is a pure read -- kekRecovery derives a KEK, unwrapDK unwraps the
-			// existing slot, nothing is minted and nothing is published.
-			//
-			// ⚠ `scope` IS THE BARE NAME HERE OR NOTHING WORKS. kekRecovery and recoveryRef are keyed on
-			// (name, entropy) with no scope suffix, so this rung is meaningful only for the bare vault --
-			// which is correct, because it is the only head that has a recovery slot. On a scope head
-			// unwrapDK simply finds no such slot and returns nil, leaving `blind` true exactly as before.
-			dk = unwrapDK(v, "recovery", kekRecovery(scope, recEntropy))
+		if recRef != "" {
+			refs["ref/"+recRef] = 0
 		}
 		if dk == nil { // must lease its FULL footprint, else the GC reaps its chunks
 			return true // a vault we cannot open: the head is leased, the chunks are NOT, and we say so
@@ -2774,7 +2810,7 @@ func scopeFootprintSink(base, scope, pass string, se, recEntropy []byte, refs ma
 		if v.Manifest == "" {
 			return false // opened, and genuinely nothing sealed under it yet
 		}
-		addManifestChunks(base, dk, v.Manifest, refs) // the LIVE head's chunks
+		short.note(addManifestChunks(base, dk, v.Manifest, refs), false) // the LIVE head's chunks
 		// #58: also lease the last-K retained snapshots' chunks (+ each snapshot manifest blob), so a rollback
 		// target's data survives the store GC. Content-addressed, so chunks shared with the live head collapse.
 		for _, sn := range v.History {
@@ -2782,7 +2818,7 @@ func scopeFootprintSink(base, scope, pass string, se, recEntropy []byte, refs ma
 			if hist != nil {
 				dst = hist(sn)
 			}
-			addManifestChunks(base, dk, sn.Manifest, dst)
+			short.note(addManifestChunks(base, dk, sn.Manifest, dst), true)
 		}
 		// NWP-20261008-03: a background re-key in flight names chunks no head names yet. Without this the GC reaps
 		// work done across sessions before the switch, and the switched head would name chunks that are gone.
@@ -2792,14 +2828,16 @@ func scopeFootprintSink(base, scope, pass string, se, recEntropy []byte, refs ma
 		return
 	}
 	// legacy: the head blob IS the sealed manifest (pre-vault; no snapshot history)
-	func() {
+	whole := func() (ok bool) {
 		defer footprintSkip() // a bad/legacy manifest is skipped; a transport failure is raised (NWP-20261117-14)
-		addCDCChunks(base, unseal(deriveKey(scope, pass), hblob), refs)
+		return addCDCChunks(base, unseal(deriveKey(scope, pass), hblob), refs)
 	}()
+	short.note(whole, false)
 	// A legacy bare head opens by passphrase alone and has no keyslots to fail, so reaching here is
 	// never a measurement failure -- an unreadable one is caught by footprintSkip above and leaves
-	// the chunks unadded, which the pre-vault shape has always done. A chunk size read that fails in
-	// transport raises errStoreUnreachable like the head reads (NWP-20261117-14).
+	// the chunks unadded, which the pre-vault shape has always done; the export index learns of it from
+	// short (NWP-20270108-22). A chunk size read that fails in transport raises errStoreUnreachable like
+	// the head reads (NWP-20261117-14).
 	return false
 }
 
@@ -2818,7 +2856,7 @@ func scopeFootprintSink(base, scope, pass string, se, recEntropy []byte, refs ma
 // a store read that fails in transport raises errStoreUnreachable instead (NWP-20261117-14), and so does a scope
 // head the store refuses -- a 403, even on a fresh cap (h48 #10, NWP-20261118-02).
 func profileFootprint(base, profile, pass string, se []byte) (map[string]int64, bool) {
-	return profileFootprintRec(base, profile, pass, se, nil)
+	return profileFootprintRec(base, profile, pass, se, nil, nil)
 }
 
 // profileFootprintRec is profileFootprint with the recovery code's ENTROPY available for the bare vault.
@@ -2834,13 +2872,19 @@ func profileFootprint(base, profile, pass string, se []byte) (map[string]int64, 
 // reads like a fallback, and a reader would reasonably conclude the code alone suffices. It does not: a
 // complete export needs BOTH credentials, which is section 4's rule and the reason this signature takes
 // both rather than either.
-func profileFootprintRec(base, profile, pass string, se, recEntropy []byte) (map[string]int64, bool) {
+//
+// short, when not nil, counts the manifests the walk skipped, over every scope (NWP-20270108-22, footprintShort).
+func profileFootprintRec(base, profile, pass string, se, recEntropy []byte, short *footprintShort) (map[string]int64, bool) {
 	refs := map[string]int64{}
-	blind := scopeFootprintRec(base, profile, pass, se, recEntropy, refs)
+	blind := scopeFootprintSink(base, profile, pass, se, recEntropy, refs, nil, short)
 	if len(refs) == 0 {
 		return nil, !blind // unknown profile or wrong passphrase (no base head)
 	}
 	if !strings.Contains(profile, "#") {
+		// The package's scopeFootprint with this walk's collector; it hands on no recovery entropy (see above).
+		scopeFootprint := func(base, scope, pass string, se []byte, refs map[string]int64) bool {
+			return scopeFootprintSink(base, scope, pass, se, nil, refs, nil, short)
+		}
 		blind = scopeFootprint(base, profile+"#de", pass, se, refs) || blind
 		// NWP-20260905-06: #sys -- accounts_ce.db / accounts_de.db, the Google account. Sealed on every
 		// logoff (acct_seal's `push s3 "${name}#sys"`, nowhere_roamd.sh), prefetched on every login
@@ -2885,7 +2929,7 @@ func snapshotBytes(base, profile, pass string, se []byte) (auto, manual int64, m
 			return hm
 		}
 		return ha
-	})
+	}, nil)
 	if blind || len(live) == 0 {
 		return 0, 0, false
 	}
@@ -2911,7 +2955,7 @@ func snapshotBytes(base, profile, pass string, se []byte) (auto, manual int64, m
 // in transport; footprintSkip makes the manifest reads agree, so it panics errStoreUnreachable again unchanged
 // (NWP-20260903-01: a transport error must never read as "nothing stored"; NWP-20261117-14). Any other value -- an
 // absent blob, a manifest that does not unseal or parse -- is swallowed, so one broken snapshot cannot fail every
-// renewal.
+// renewal. The function it guards then returns false, which footprintShort counts (NWP-20270108-22).
 func footprintSkip() {
 	r := recover()
 	if err, ok := r.(error); ok && errors.Is(err, errStoreUnreachable) {
@@ -2943,26 +2987,30 @@ func footprintHeadStrict(base, scope, pass string) (hk, head string) {
 // references (keyed by object key -> size). Used for the live head and each retained snapshot (#58).
 // Best-effort: a bad/legacy/unreadable manifest is skipped. A store read that fails in transport raises
 // errStoreUnreachable like the head reads (footprintSkip, NWP-20261117-14).
-func addManifestChunks(base string, dk []byte, manifestHash string, refs map[string]int64) {
+// whole is false when anything was skipped: a swallowed panic leaves it false. An empty hash is "nothing sealed yet",
+// which is whole (NWP-20270108-22).
+func addManifestChunks(base string, dk []byte, manifestHash string, refs map[string]int64) (whole bool) {
 	defer footprintSkip()
 	if manifestHash == "" {
-		return
+		return true
 	}
 	mb := getBlob(base, manifestHash)
 	refs["blob/"+manifestHash] = int64(len(mb))
-	addCDCChunks(base, unseal(dk, mb), refs)
+	return addCDCChunks(base, unseal(dk, mb), refs)
 }
 
 // addCDCChunks adds every chunk of a decrypted CDC manifest to refs. #85: prefer the per-chunk sizes carried
 // in the manifest (local, instant); only a legacy pre-#85 manifest (no Sizes) falls back to blobSize -- which
 // in cap mode DOWNLOADS each chunk.
-func addCDCChunks(base string, pt []byte, refs map[string]int64) {
+// It returns false only for a CDC manifest whose JSON does not parse. A manifest without cdcMagic is a whole tar: it
+// names only itself, so nothing is missing (manifestBlobsStrict's rule, NWP-20261113-14).
+func addCDCChunks(base string, pt []byte, refs map[string]int64) bool {
 	if !bytes.HasPrefix(pt, cdcMagic) {
-		return
+		return true
 	}
 	var m chunkManifest
 	if json.Unmarshal(pt[len(cdcMagic):], &m) != nil {
-		return
+		return false
 	}
 	haveSizes := len(m.Sizes) == len(m.Chunks)
 	for i, ch := range m.Chunks {
@@ -2991,6 +3039,7 @@ func addCDCChunks(base string, pt []byte, refs map[string]int64) {
 			}
 		}
 	}
+	return true
 }
 
 // ---- wallet roaming (DIA-20260627-B): the wallet seals/restores with the profile so the token balance
@@ -3099,9 +3148,17 @@ func sealWallet(base, name, pass string, dk []byte, walletPath string) (string, 
 		// been left behind -- the fleet does not exercise it, so nothing would have complained.
 		// NWP-20261128-22: the local wallet is parsed from `data`, never re-read: a read after the unlock could be
 		// the next profile's file.
+		// NWP-20270108-09: a refused head envelope is never replaced. The read comes before the parse, so that a local
+		// file that does not parse does not go over one either.
+		stored, refused := readStoredWalletSoft(base, name, pass, dk)
+		if refused {
+			fmt.Fprintf(os.Stderr, "[agent] sealWallet: refused -- the stored wallet's head envelope was refused, and this phone does not replace it (NWP-20270108-09)\n")
+			err = errStoredWalletUnreadable
+			return
+		}
 		var local Wallet
 		if json.Unmarshal(data, &local) == nil {
-			if merged := walletForPublish(readStoredWallet(base, name, pass, dk), &local, walletSeen(walletPath, gen)); merged != nil {
+			if merged := walletForPublish(stored, &local, walletSeen(walletPath, gen)); merged != nil {
 				if mj, merr := json.Marshal(merged); merr == nil {
 					data = mj
 				}
@@ -3117,12 +3174,17 @@ func sealWallet(base, name, pass string, dk []byte, walletPath string) (string, 
 // that can read it publishes the merge (dn-1031 #1).
 var errStoredWalletUnreadable = errors.New("the stored wallet could not be read, so the #wallet head was not written; the next save that can read it publishes the merge (dn-1031 #1)")
 
-// storedWalletForDurable is the stored copy a durable publisher merges. Not strict: readStoredWallet, which takes every
-// failure for no copy. Strict: storedWalletForPublish's three answers, as the fold takes them -- the stored wallet; nil
-// for a copy that is absent or damaged, so the local set publishes; errStoredWalletUnreadable for any other failure.
+// storedWalletForDurable is the stored copy a durable publisher merges. Not strict: readStoredWalletSoft, which takes
+// every failure for no copy, except a refused head envelope: that is errStoredWalletUnreadable. Strict:
+// storedWalletForPublish's three answers, as the fold takes them -- the stored wallet; nil for a copy that is absent or
+// damaged, so the local set publishes; errStoredWalletUnreadable for any other failure.
 func storedWalletForDurable(strict bool, base, name, pass string, dk []byte) (*Wallet, error) {
 	if !strict {
-		return readStoredWallet(base, name, pass, dk), nil
+		w, refused := readStoredWalletSoft(base, name, pass, dk)
+		if refused {
+			return nil, errStoredWalletUnreadable
+		}
+		return w, nil
 	}
 	w, readable := storedWalletForPublish(base, name, pass, dk)
 	if !readable {
@@ -3392,7 +3454,8 @@ func sealWalletValuePublish(strict bool, base, name, pass string, dk []byte, wal
 // after that check is still fail-soft until its publisher (sealLogoutWalletAndDrop) is strict. END-UNSAVED's and
 // RESTART-UNSAVED's publish no longer goes over an unreadable copy: publishWalletBeforeDiscard reads it strictly first
 // and publishes nothing when it cannot (NWP-20261201-27). These still publish the local set unchanged over an
-// unreadable copy: create's finishStagedClaim and sealWallet (left). In sealWalletDurable's own bracket, whose head is
+// unreadable copy: create's finishStagedClaim and sealWallet (left), except over a refused head envelope, where they
+// write nothing (NWP-20270108-09). In sealWalletDurable's own bracket, whose head is
 // written whatever the read, the fold never unstages that head: a fold that cannot read merges the wallet as it is then
 // (post-spend, on a re-fold) against the last copy a fold of the same flush read or, before one has, the wallet the
 // publisher merged and sealed.
@@ -3531,26 +3594,42 @@ func walletForPublish(stored, local *Wallet, seen map[string]bool) *Wallet {
 // readStoredWallet fetches the account's current wallet, or nil if there is none or it cannot be read.
 // Fails SOFT on purpose: a wallet publish must never be blocked by a store hiccup, and a nil result
 // simply means walletForPublish has nothing to merge and the local copy goes as-is -- today's behaviour.
-func readStoredWallet(base, name, pass string, dk []byte) (w *Wallet) {
+// It does not tell a refused head envelope from no copy, so a publisher asks readStoredWalletSoft.
+func readStoredWallet(base, name, pass string, dk []byte) *Wallet {
+	w, _ := readStoredWalletSoft(base, name, pass, dk)
+	return w
+}
+
+// readStoredWalletSoft is readStoredWallet for a publisher. refused is true only for a head envelope that
+// openHeadEnvelope refuses (NWP-20270108-09): a phone may never replace that head, so its caller writes nothing. Every
+// other failure is (nil, false), a damaged raw blob and a missing inner blob included.
+func readStoredWalletSoft(base, name, pass string, dk []byte) (w *Wallet, refused bool) {
 	defer func() {
 		if recover() != nil {
-			w = nil
+			w, refused = nil, false
 		}
 	}()
 	head := getRef(base, walletHeadKey(base, name, pass))
 	if head == "" {
-		return nil
+		return nil, false
 	}
 	blob := getBlob(base, head)
 	if len(blob) == 0 {
-		return nil
+		return nil, false
+	}
+	if isHeadEnvelope(blob) {
+		_, inner, err := openHeadEnvelope(name+"#wallet", blob, dk)
+		if err != nil {
+			return nil, true
+		}
+		blob = getBlob(base, inner)
 	}
 	pt := unseal(dk, blob)
 	var got Wallet
 	if json.Unmarshal(pt, &got) != nil {
-		return nil
+		return nil, false
 	}
-	return &got
+	return &got, false
 }
 
 // freeRenewedThrough throttles free-tier (#54) lease renewal to once per epoch, so a free session renews

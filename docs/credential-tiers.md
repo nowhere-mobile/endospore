@@ -1,6 +1,6 @@
 # Nowhere — Credential tiers: passphrase floor + FIDO2 keyslot
 
-Status: **design** · 2026-07-01 · target: Phase 1 hardening (floor) + Phase 2/3 differentiator (FIDO2)
+Status: **built**, except signing in with a security key alone (tier 2b) and what is marked unbuilt below. This is the design of 2026-07-01, marked in place where the build differs.
 
 ## Problem
 
@@ -9,7 +9,7 @@ The passphrase is the **sole roaming secret**, and it carries more weight here t
 - There is **no server-side login** — the store is world-readable by design (reads are free; the
   amnesiac-wallet chicken-and-egg), so there is no online throttle, lockout, or 2FA to lean on. The data
   is self-protecting ciphertext; the passphrase is the whole wall.
-- `ref = sha256("nowhere-ref:" + name + "\0" + passphrase)` is a **fast existence oracle**: anyone holding
+- *(Fixed by Tier 1b below, in 2026-07.)* `ref = sha256("nowhere-ref:" + name + "\0" + passphrase)` was a **fast existence oracle**: anyone holding
   a dump of the store's ref keys can test guesses for a target name at raw SHA-256 speed (billions/s,
   offline). The Argon2id in `deriveKey` protects the *data*, *not* the ref — a dictionary passphrase falls
   to the ref oracle long before anyone touches the ciphertext.
@@ -155,7 +155,8 @@ ref  = HMAC-SHA256(K, "nowhere-ref-v2")           // replaces sha256(name+pass)
 - Blind login unchanged: the v2 ref is exactly as unguessable, just costlier to grind.
 - **Migration**: on login, try `ref_v2`, fall back to the legacy sha256 ref; on first successful v2-era
   seal, publish the vault at `ref_v2` and tombstone the legacy ref (same pattern as `migrate-ref` /
-  `migrateVault`). The recovery ref gets the same treatment (`HMAC(K_recovery, ...)`).
+  `migrateVault`). The recovery ref stays a SHA-256 of the 12 words' 128 random
+  bits, which cannot be guessed ([kdf-refs.md](kdf-refs.md)).
 
 ## Tier 2 — FIDO2 as a vault keyslot (CTAP2 `hmac-secret`)
 
@@ -211,14 +212,16 @@ USB-C first (simplest HID path), NFC second.
 ## Not this doc: the in-session lock screen (L5)
 
 The session keyguard PIN is a **local-only** credential: Android throttles attempts, and the 15-min
-cold-lock + 12-h wipe backstop it. It never derives store keys and never roams, so a short PIN is fine
-there. L5 proceeds independently.
+cold-lock + 12-h wipe backstop it. It never derives store keys, so a short PIN is fine
+there. It does come along: it is sealed in the profile under the data key and set again at each sign-in
+(`setPinOnVault`, `core/agent/pin.go`). It cannot sign in at the gate. *(Corrected 2026-12-30, `NWP-20261224-55`: this said that the
+PIN never roams.)*
 
 ## Phasing
 
 - **P1** — floor + generator + blocklist: agent checks in `create-vault`/`rotate`/`recover`; chooser
   meter/generator UI; the PROMOTE ceremony (typed passphrase, floor, exists-check, mnemonic).
-- **P2** — KDF-derived refs (`ref_v2`) + fallback lookup + migrate-on-seal, incl. recovery ref.
+- **P2** — KDF-derived refs (`ref_v2`) + fallback lookup + migrate-on-seal (not the recovery ref).
 - **P3** — `fido2` vault slot in the agent (enroll/open), 2FA mode first (pass + key).
 - **P4** — CTAP2 client in the gate (USB-C HID, then NFC); key-primary login UX (discoverable creds).
 

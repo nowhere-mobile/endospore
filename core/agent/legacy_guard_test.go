@@ -115,6 +115,18 @@ func TestLegacyLoginIgnoresAOneLineUnknownVerb(t *testing.T) {
 	}
 }
 
+// NWP-20270107-26: the same with a second line. The gate asks CLAIM-LEFTOVER with a user id; a daemon without that arm
+// must not take the pair for a name and a passphrase. It answers BLANK (the gate reads that as "does not know the
+// question") and the state survives.
+func TestLegacyLoginIgnoresATwoLineUnknownVerb(t *testing.T) {
+	dest := t.TempDir()
+	state := plantFile(t, dest, "somestate")
+	if got := driveLogin(t, dest, "NO-SUCH-VERB\n11\n"); got != "BLANK" {
+		t.Fatalf("an unknown two-line request got %q, want BLANK", got)
+	}
+	mustExist(t, "the state file", state)
+}
+
 // The guard is narrow: a legacy login that sends its passphrase line still reaches the login (and its wipe), so the
 // fallthrough's behaviour for a real two-line request is unchanged.
 func TestLegacyLoginWithAPassphraseLineStillWipes(t *testing.T) {

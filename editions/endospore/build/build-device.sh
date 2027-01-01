@@ -45,7 +45,7 @@ if [ "$DO_RELEASE" = 1 ] && [ -z "$VERIFIED" ]; then
   exit 2
 fi
 
-TREE="${ENDOSPORE_TREE:-/mnt/build/graphene/grapheneos-2026110200}"
+TREE="${ENDOSPORE_TREE:-/mnt/build/graphene/grapheneos-2026121600}"
 REPO="${ENDOSPORE_REPO:-/mnt/build/nowhere-phone}"
 # NWP-20261125-02 (h55 #2): no build of a device past its GrapheneOS full-support date (devices/<device>/support-end); a --release also refuses a device with no file. Runs before the ring lookup and any write or prompt.
 sh "$REPO/editions/endospore/build/support-end-guard.sh" "$REPO" "$DEV" "$(date -u +%F)" "$( [ "$DO_RELEASE" = 1 ] && echo release || echo dev )" || exit $?
@@ -300,6 +300,10 @@ cd "$TREE" || fail "cd $TREE"
 # Soong never re-analysed: out-lynx/soong/build.lynx.ninja was last written 2026-10-02 20:55, and build 2026100402
 # shipped WITHOUT the new framework overlay (config_allowAlarmsOnStoppedUsers) while every step reported success.
 # The count is printed so a future rename shows up as "removed 0" instead of as a missing feature.
+# ⚠ NWP-20261224-34: Android 17 QPR2 turns Soong's incremental analysis on (RELEASE_SOONG_INCREMENTAL_ANALYSIS). It skips a
+# step whose inputs did not change even when the file that step writes was removed here, so a second build in one out dir
+# died on "open .../soong/build.lynx.phony.ninja: no such file or directory". A full analysis is what this block is for.
+export SOONG_INCREMENTAL_ANALYSIS=false
 n_ninja=$(ls "$OUT_DIR"/soong/build.ninja "$OUT_DIR"/soong/build.*.ninja 2>/dev/null | wc -l)
 rm -f "$OUT_DIR"/soong/build.ninja "$OUT_DIR"/soong/build.*.ninja "$OUT_DIR"/build-*.ninja "$OUT_DIR"/combined-*.ninja
 echo "   forcing Soong re-analysis: removed $n_ninja Soong ninja file(s) from $OUT_DIR/soong"
@@ -380,7 +384,8 @@ m ${JOBS:+-j$JOBS} $TARGETS || fail "m"
 # that runs after generate-release, so relying on it alone means finding out ~30 min of signing too late.
 # Asserting the exported BUILD_NUMBER is not enough on its own: that is the INPUT. This is the OUTPUT.
 # Read from the target-files when we built one, else from the staged product tree (a dev image build).
-TFI="$OUT_DIR/target/product/$DEV/obj/PACKAGING/target_files_intermediates/$DEV-target_files.zip"
+. "$REPO/editions/endospore/build/target-files-path.sh" || fail "target-files-path.sh"
+TFI=$(nowhere_target_files "$OUT_DIR" "$DEV") || fail "cannot tell which target-files zip this build made"
 PRODOUT="$OUT_DIR/target/product/$DEV"
 # ':.*' not ':user.*' -- lynx is the userdebug device and would silently extract nothing.
 FPRE='s/^ro\.vendor\.build\.fingerprint=.*\/\([^:]*\):.*/\1/p'
@@ -489,7 +494,8 @@ fi
 # so a missing one stops here, before the prompt.
 sh "$REPO/editions/endospore/build/keys-home.sh" "$TREE" "$DEV" || fail "signing keys for $DEV (keys-home.sh)"
 
-# generate-release.sh signs $DEV-install-$BN.zip only behind `if [ -f keys/$DEV/id_ed25519 ]` -- an absent
+# $DEV-install-$BN.zip is signed with keys/$DEV/id_ed25519: by generate-release.sh up to 2026110200, by
+# sign-install-zip.sh since 2026121600, whose script looks for id_ecdsa instead (NWP-20261224-36). An absent
 # key is a SILENT skip and an unsigned CLI-install artifact, found a release later (2026081219: tegu and
 # stallion shipped .sig files, frankel didn't, and nothing said so). script/ belongs to the GrapheneOS tree
 # and is clobbered by repo sync, so the loud check lives here. A warning rather than a fail: the web
@@ -497,7 +503,7 @@ sh "$REPO/editions/endospore/build/keys-home.sh" "$TREE" "$DEV" || fail "signing
 # BEFORE ~30 minutes of signing, and again in the log people actually read.
 if [ ! -f "$TREE/keys/$DEV/id_ed25519" ]; then
   echo "== [$(ts)] WARNING: keys/$DEV/id_ed25519 is MISSING =="
-  echo "   generate-release will SILENTLY skip signing $DEV-install-$BN.zip (the CLI-install artifact)."
+  echo "   $DEV-install-$BN.zip (the CLI-install artifact) will have NO signature."
   echo "   Fix: sign it afterwards (below). gen-keys.sh $DEV also works, but ONLY where avb.pem already"
   echo "   exists -- it creates whatever is missing, and that includes a new AVB root key. See below."
   echo "     ssh-keygen -Y sign -n \"factory images\" -f keys/$DEV/id_ed25519 <release-dir>/$DEV-install-$BN.zip"
@@ -530,6 +536,7 @@ echo "== [$(ts)] generate-release -- PROMPTS ONCE FOR THE KEY PASSPHRASE =="
 bash script/generate-release.sh "$DEV" "$BN" || fail "generate-release"
 
 R="$TREE/releases/$BN/release-$DEV-$BN"
+bash "$REPO/editions/endospore/build/sign-install-zip.sh" "$R" "$DEV" "$BN" "$TREE/keys/$DEV/id_ed25519"
 echo "== [$(ts)] make-web-package =="
 # This also fails the build if the image's baked build number disagrees with $BN.
 bash "$REPO/editions/endospore/build/make-web-package.sh" "$R" "$DEV" "$BN" || fail "make-web-package"

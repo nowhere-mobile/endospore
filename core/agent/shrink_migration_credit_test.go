@@ -66,7 +66,7 @@ func TestShrinkGuardUsesCreditHelpers(t *testing.T) {
 		t.Fatal(err)
 	}
 	src := string(b)
-	for _, need := range []string{"case shrinkWalkExplains(sealDropped, defMigrated, lost):", "defMigrated := deferredGrowth(oldM.Deferred, deferredMap)"} {
+	for _, need := range []string{"case shrinkWalkExplains(sealDropped, defMigrated, lost):", "defMigrated := deferredGrowth(oldDef, deferredMap)"} {
 		if !strings.Contains(src, need) {
 			t.Errorf("pushProfile's shrink guard no longer contains %q", need)
 		}

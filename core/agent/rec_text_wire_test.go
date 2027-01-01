@@ -159,24 +159,30 @@ func TestRecTextWireSigninPlan(t *testing.T) {
 		t.Fatalf("a wrong-kind sms.del: %q", out)
 	}
 
-	// Under measure the earlier plans and the key go, and nothing is planned.
-	rtwSignin(t, p, rtwWorld(t), "0", rtwLive...)
-	t.Setenv("NOWHERE_CONVERGE", "measure")
-	out = rtwSignin(t, p, rtwWorld(t), "0", rtwLive...)
-	for _, f := range []string{sp, sp + ".ins", mp, mp + ".ins", key} {
-		if rwExists(f) {
-			t.Fatalf("measure left a plan or key file: %q", out)
+	// Under measure, and on with the records held back, the earlier plans and the key go, and nothing is planned.
+	for _, c := range []struct{ what, mode, rec string }{{"measure", "measure", ""}, {"held back", "1", "0"}} {
+		t.Setenv("NOWHERE_CONVERGE", "1")
+		t.Setenv("NOWHERE_CONVERGE_REC", "")
+		rtwSignin(t, p, rtwWorld(t), "0", rtwLive...)
+		t.Setenv("NOWHERE_CONVERGE", c.mode)
+		t.Setenv("NOWHERE_CONVERGE_REC", c.rec)
+		out = rtwSignin(t, p, rtwWorld(t), "0", rtwLive...)
+		for _, f := range []string{sp, sp + ".ins", mp, mp + ".ins", key} {
+			if rwExists(f) {
+				t.Fatalf("%s left a plan or key file: %q", c.what, out)
+			}
 		}
-	}
-	if strings.Contains(out, "rec plan") {
-		t.Fatalf("measure printed a plan line: %q", out)
-	}
-	if tb := recSmsLoad(t, recBaseFile(p, rwPass, "sms"), "sms"); len(tb.IDs) != 2 {
-		t.Fatalf("measure trimmed the sms base: %d ids", len(tb.IDs))
+		if strings.Contains(out, "rec plan") {
+			t.Fatalf("%s printed a plan line: %q", c.what, out)
+		}
+		if tb := recSmsLoad(t, recBaseFile(p, rwPass, "sms"), "sms"); len(tb.IDs) != 2 {
+			t.Fatalf("%s trimmed the sms base: %d ids", c.what, len(tb.IDs))
+		}
 	}
 
 	// A restore that did not exit 0: doubt set, no plan.
 	t.Setenv("NOWHERE_CONVERGE", "1")
+	t.Setenv("NOWHERE_CONVERGE_REC", "")
 	out = rtwSignin(t, p, rtwWorld(t), "1", rtwLive...)
 	if !strings.Contains(out, "rec plan sms: doubt set\n") || !strings.Contains(out, "rec plan mms: doubt set\n") ||
 		rwExists(sp) || rwExists(mp) {

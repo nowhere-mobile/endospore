@@ -6,7 +6,8 @@
 # screen"). core/agent/test-converge-swap.sh is the agent's half; no chooser suite covered CONVERGE-SWAP before this.
 #
 # WHAT IT PROVES. core/chooser/tests/converge-swap/run.sh compiles the REAL three classes against android stubs and runs
-# ConvergeSwapCases: the GET-DISCARD-NOW parse keeps valid package units only (parse-units); swapped apps and apps with
+# ConvergeSwapCases: the GET-DISCARD-NOW parse keeps valid package units only (parse-units); the GET-BEHIND parse keeps the
+# order and the words, and what it cannot read is never "no app" (parse-behind); swapped apps and apps with
 # three tries are not pending (swapped-filter, attempt-cap); the on-screen rule over event sequences (usage-order,
 # absent-package, empty-query, null-manager, screen-off, delayed-screen-off); a landed-save trigger with the screen off
 # swaps whatever the usage data reads, because each pass reads the screen state itself (landed-screen-off); only an exact OK records a swap (ok-only);
@@ -182,4 +183,12 @@ mutate "M11 two swap workers" serialized-worker rec \
   'if (submit) WORKER.execute(ConvergeSwapReceiver::drain);' 'new Thread(() -> runPass(app, units)).start();'
 mutate "M12 the screen state read only on a screen-off trigger" landed-screen-off rec \
   'boolean off = !interactive(app);' 'boolean off = false;'
+mutate "B1 a GET-BEHIND reply with no END read as no app" parse-behind pol \
+  '        if (!"END".equals(reply.get(reply.size() - 1).trim())) return null;
+        LinkedHashMap<String, Integer> out = new LinkedHashMap<>();' '        if (!"END".equals(reply.get(reply.size() - 1).trim())) return new LinkedHashMap<>();
+        LinkedHashMap<String, Integer> out = new LinkedHashMap<>();'
+mutate "B2 an unknown word read past" parse-behind pol \
+  'IDLE : KEYS;' 'IDLE : 0;'
+mutate "B3 a line that names no package read past" parse-behind pol \
+  'if (!validPkg(f[0])) return null;' 'if (!validPkg(f[0])) continue;'
 [ "$FAILS" -eq 0 ] && echo "== all mutations convicted" || { echo "== $FAILS mutation(s) not convicted"; exit 1; }

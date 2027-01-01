@@ -32,10 +32,13 @@
 # WHY A FRAMEWORK PATCH. The touch never reaches an app: the status bar's window is SystemUI's, and SystemUI drops the
 # gesture before anything else can see it. An app cannot draw a touchable window over the status bar.
 #
-# Which handler runs: the legacy PhoneStatusBarViewTouchHandler. Its replacement is behind
-# status_bar_event_forwarding_modernization AND scene_container, both ENABLED only in the tree's trunk_staging release
-# config, not the release config the device builds use (read on grapheneos-2026110200, 2026-12-06). A tree where both
-# are on routes the status bar elsewhere: the log line above is then absent on a pull, and the register's verify says so.
+# Which handler runs: with status_bar_event_forwarding_modernization AND scene_container off, the legacy
+# PhoneStatusBarViewTouchHandler. Android 17 QPR2 turns both on for device builds (read on grapheneos-2026121600,
+# 2026-12-25): the legacy handler is then never created, and the status bar's Compose root (StatusBarRoot.kt) forwards
+# the drag to the shade window. NWP-20261224-34 puts the same gesture there: on a tree whose StatusBarRoot.kt has
+# forwardVerticalDragAndSwipeToShadeRootView, a modifier in front of it takes the pull when the shade is disabled and
+# the current user is 0, and sends the same broadcasts and log lines under the tag StatusBarRoot. Both files are
+# patched on such a tree; an older tree has only the legacy half.
 #
 # Tree-agnostic in intent (the class is AOSP's); anchors read on GrapheneOS 2026110200. Run once on the build tree
 # before `m`. Endospore: editions/endospore/build/build-device.sh (GOS_MANDATED_PATCHES). Diaspore:
@@ -49,7 +52,150 @@ set -euo pipefail
 TREE="${1:-/mnt/build/lineage}"
 F="$TREE/frameworks/base/packages/SystemUI/src/com/android/systemui/statusbar/phone/PhoneStatusBarViewController.kt"
 [ -f "$F" ] || { echo "not found: $F" >&2; exit 1; }
-if grep -q "NWP-20261215-04" "$F"; then echo "already applied (no change)"; exit 0; fi
+ROOT="$TREE/frameworks/base/packages/SystemUI/src/com/android/systemui/statusbar/pipeline/shared/ui/composable/StatusBarRoot.kt"
+compose_half() {
+  if [ ! -f "$ROOT" ] || ! grep -q "forwardVerticalDragAndSwipeToShadeRootView" "$ROOT"; then return 0; fi
+  if grep -q "NWP-20261224-34" "$ROOT"; then echo "StatusBarRoot already applied (no change)"; return 0; fi
+  python3 - "$ROOT" <<'PY'
+import os, shutil, sys
+root = sys.argv[1]
+s = open(root).read()
+edits = [
+ ("factory parameter",
+  '    private val shadeWindowRootView: WindowRootView,\n) {\n',
+  '    private val shadeWindowRootView: WindowRootView,\n'
+  '    @DisplayAware\n'
+  '    private val nowhereDisableFlags:\n'
+  '        com.android.systemui.statusbar.disableflags.domain.interactor.DisableFlagsInteractor,\n'
+  ') {\n'),
+ ("StatusBarRoot call",
+  '                                shadeWindowRootView = shadeWindowRootView,\n',
+  '                                shadeWindowRootView = shadeWindowRootView,\n'
+  '                                nowhereShadeDisabled = {\n'
+  '                                    !nowhereDisableFlags.disableFlags.value.isShadeEnabled()\n'
+  '                                },\n'),
+ ("StatusBarRoot parameter",
+  '    shadeWindowRootView: WindowRootView,\n    statusBarViewModelFactory: HomeStatusBarViewModelFactory,\n',
+  '    shadeWindowRootView: WindowRootView,\n    nowhereShadeDisabled: () -> Boolean,\n'
+  '    statusBarViewModelFactory: HomeStatusBarViewModelFactory,\n'),
+ ("desktop status bar modifier",
+  '                modifier.forwardVerticalDragAndSwipeToShadeRootView(\n',
+  '                modifier.nowhereGatePull(parent.context, touchSlop, nowhereShadeDisabled)\n'
+  '                    .forwardVerticalDragAndSwipeToShadeRootView(\n'),
+ ("status bar modifier",
+  '                    Modifier.forwardVerticalDragAndSwipeToShadeRootView(\n',
+  '                    Modifier.nowhereGatePull(parent.context, touchSlop, nowhereShadeDisabled)\n'
+  '                        .forwardVerticalDragAndSwipeToShadeRootView(\n'),
+ ("helper's place",
+  '/** Helper to dispatch a copy of the MotionEvent and consume all PointerChanges. */\n',
+  '''/**
+ * Nowhere (NWP-20261224-34; the gesture of NWP-20261215-04): at the gate the chooser disables the system shade
+ * (DISABLE_EXPAND), and a pull on the status bar went nowhere. In user 0 only, this takes the pull before anything
+ * else sees it and streams it to the chooser: start past the touch slop, a move at most every 16 ms, then end (with
+ * the velocity) or cancel. The gate's own shade follows the finger and settles by its own drag rules.
+ */
+private fun Modifier.nowhereGatePull(
+    context: Context,
+    touchSlop: Float,
+    shadeDisabled: () -> Boolean,
+): Modifier =
+    pointerInput(Unit) {
+        awaitEachGesture {
+            awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+            val down = currentEvent.motionEvent
+            if (
+                down == null ||
+                    !shadeDisabled() ||
+                    android.app.ActivityManager.getCurrentUser() != 0
+            ) {
+                return@awaitEachGesture
+            }
+            val downY = down.rawY
+            val pull = down.downTime
+            var seq = 0
+            var started = false
+            var ended = false
+            var lastMove = 0L
+            fun send(phase: String, dy: Float, vy: Float) {
+                try {
+                    seq++
+                    val i =
+                        android.content.Intent("com.nowhere.chooser.action.GATE_SHADE_PULL")
+                            .setPackage("com.nowhere.chooser")
+                            .addFlags(android.content.Intent.FLAG_RECEIVER_FOREGROUND)
+                            .putExtra("phase", phase)
+                            .putExtra("dy", dy)
+                            .putExtra("vy", vy)
+                            .putExtra("pull", pull)
+                            .putExtra("seq", seq)
+                    context.sendBroadcastAsUser(i, android.os.UserHandle.SYSTEM)
+                    if (phase != "move") {
+                        android.util.Log.i(
+                            "StatusBarRoot",
+                            "Nowhere: gate shade pull " + phase + " sent (NWP-20261215-04)",
+                        )
+                    }
+                } catch (e: Exception) {
+                    android.util.Log.w(
+                        "StatusBarRoot",
+                        "Nowhere: gate shade pull not sent: " + e.javaClass.simpleName,
+                    )
+                }
+            }
+            val vt = android.view.VelocityTracker.obtain()
+            try {
+                vt.addMovement(down)
+                while (true) {
+                    val event = awaitPointerEvent(pass = PointerEventPass.Initial)
+                    // null when the gesture was taken away (a cancel): the finally below says so
+                    val m = event.motionEvent
+                    val up = event.changes.none { it.pressed }
+                    if (m != null) {
+                        vt.addMovement(m)
+                        val dy = m.rawY - downY
+                        if (up) {
+                            if (started && m.actionMasked == MotionEvent.ACTION_UP) {
+                                vt.computeCurrentVelocity(1000)
+                                send("end", dy, vt.yVelocity)
+                                ended = true
+                            }
+                        } else {
+                            if (!started && dy > touchSlop) {
+                                started = true
+                                send("start", dy, 0f)
+                            }
+                            if (started && m.eventTime - lastMove >= 16L) {
+                                lastMove = m.eventTime
+                                send("move", dy, 0f)
+                            }
+                        }
+                    }
+                    if (started) event.changes.forEach { it.consume() }
+                    if (up) break
+                }
+            } finally {
+                if (started && !ended) send("cancel", 0f, 0f)
+                vt.recycle()
+            }
+        }
+    }
+
+/** Helper to dispatch a copy of the MotionEvent and consume all PointerChanges. */
+'''),
+]
+for name, a, _ in edits:
+    n = s.count(a)
+    if n != 1:
+        sys.exit("anchor %s found %d times, want 1 -- StatusBarRoot changed, re-check the patch" % (name, n))
+if not os.path.exists(root + ".diaspore-orig"):
+    shutil.copyfile(root, root + ".diaspore-orig")
+for _, a, b in edits:
+    s = s.replace(a, b, 1)
+open(root, "w").write(s)
+print("patched StatusBarRoot: a status bar pull at the gate streams to the gate's shade (QPR2 status bar)")
+PY
+}
+if grep -q "NWP-20261215-04" "$F"; then echo "already applied (no change)"; compose_half; exit; fi
 if grep -q "NWP-20261206-30" "$F"; then
   # the older one-broadcast version: back to the pristine copy, then this version
   [ -f "$F.diaspore-orig" ] || { echo "NWP-20261206-30 is applied but $F.diaspore-orig is missing -- revert the file by hand (git -C <tree>/frameworks/base checkout -- ${F#$TREE/frameworks/base/}) and re-run" >&2; exit 1; }
@@ -156,4 +302,5 @@ s = s.replace(field, helper, 1).replace(gate, hook, 1)
 open(f, "w").write(s)
 print("patched PhoneStatusBarViewController: a status bar pull at the gate streams to the gate's shade")
 PY
+compose_half
 echo "applied NWP-20261215-04 systemui-gate-shade-pull"

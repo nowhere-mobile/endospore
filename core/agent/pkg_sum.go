@@ -21,9 +21,11 @@ import (
 //
 // A unit is a package, the chooser's own files ("com.nowhere.chooser"), or "" (everything that names no package).
 // Every sealed entry of the scope belongs to exactly one unit. A unit's digest is a keyed hash over its entries,
-// sorted by rel: rel, tar type, tar mode, and for a regular file its size and a keyed hash of exactly the bytes the
-// seal wrote. mtime, owner and the chunk boundaries are NOT in it, so the same bytes give the same digest on every
-// phone of the profile and on every seal, whatever the file times are. The key is derived from the key the seal's
+// sorted by rel: rel, tar type, and for a regular file its mode, its size and a keyed hash of exactly the bytes the
+// seal wrote. mtime, owner, a folder's mode and the chunk boundaries are NOT in it, so the same bytes give the same
+// digest on every phone of the profile and on every seal, whatever the file times are. (A folder's mode was in it until
+// NWP-20261224-56. A restore makes every folder 0700 (untarFrom) and Android makes an app's own 0771, so an app that was
+// new on one phone read as changed on the next phone that signed in.) The key is derived from the key the seal's
 // chunk nonces already use (seal(dk, ...)), so no new secret exists and another profile cannot compare digests.
 //
 // DATA ONLY in this slice: nothing outside its own tests reads PkgSum. Slice 1b (NOWHERE-1965) reads it through
@@ -284,7 +286,7 @@ func (b *pkgSumBuilder) unknown() []string {
 }
 
 // digest is HMAC-SHA256(key, "u" || records sorted by rel), the first 16 bytes as hex. A record is u32 len(rel), rel,
-// u8 type, i64 mode, and for a regular file i64 size plus the 16 content-hash bytes. No mtime, no owner.
+// u8 type, i64 mode (0 for a folder), and for a regular file i64 size plus the 16 content-hash bytes. No mtime, no owner.
 func (b *pkgSumBuilder) digest(rs []pkgSumRec) string {
 	sort.Slice(rs, func(i, j int) bool { return rs[i].rel < rs[j].rel })
 	m := hmac.New(sha256.New, b.key)
@@ -295,7 +297,11 @@ func (b *pkgSumBuilder) digest(rs []pkgSumRec) string {
 		m.Write(n[:4])
 		m.Write([]byte(r.rel))
 		m.Write([]byte{r.typ})
-		binary.BigEndian.PutUint64(n[:], uint64(r.mode))
+		mode := r.mode
+		if r.typ == tar.TypeDir {
+			mode = 0 // no restore brings it back, so it is no difference between two copies
+		}
+		binary.BigEndian.PutUint64(n[:], uint64(mode))
 		m.Write(n[:])
 		if r.typ == tar.TypeReg {
 			binary.BigEndian.PutUint64(n[:], uint64(r.size))

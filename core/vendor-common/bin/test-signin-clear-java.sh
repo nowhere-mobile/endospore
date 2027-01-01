@@ -395,7 +395,7 @@ smut() { # smut <label> <perl-expr> -- a mutant of ChooserActivity.java, convict
 }
 fails=0
 smut "M1 the receiver's call removed" 's/\n[ \t]*clearSignInFields\(\);//' || fails=$((fails+1))
-smut "M2 the call moved into the SCREEN_ON branch" 's/(if \(sLiveGate == ChooserActivity\.this\) nudgeGateKeyboard\(\);\n)([ \t]*return;\n[ \t]*\}\n(?:[ \t]*\/\/[^\n]*\n)*)[ \t]*clearSignInFields\(\);\n/$1                        clearSignInFields();\n$2/' || fails=$((fails+1))
+smut "M2 the call moved into the SCREEN_ON branch" 's/(if \(sLiveGate == ChooserActivity\.this\) nudgeGateKeyboard\(\);\n)((?:[ \t]*if \(sLiveGate == ChooserActivity\.this\) \w+\(\);\n)*[ \t]*return;\n[ \t]*\}\n(?:[ \t]*\/\/[^\n]*\n)*)[ \t]*clearSignInFields\(\);\n/$1                        clearSignInFields();\n$2/' || fails=$((fails+1))
 smut "M3 passField's clear removed" 's/\n[ \t]*if \(passField != null\) passField\.setText\(""\);//' || fails=$((fails+1))
 smut "M4 profileField's clear removed" 's/\n[ \t]*if \(profileField != null\) profileField\.setText\(""\);//' || fails=$((fails+1))
 smut "M5 gateCodeField's clear removed" 's/\n[ \t]*if \(gateCodeField != null\) gateCodeField\.setText\(""\);//' || fails=$((fails+1))

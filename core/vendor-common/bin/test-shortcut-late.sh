@@ -478,7 +478,7 @@ export A_CK='        printf '"'"'%s %s\n'"'"' "$_n" "$_c" >> "$_stg/.w/ck" 2>/de
 export A_VAB='      [ -e "$_f" ] || _vab=$((_vab+1))'
 export A_NORM1='          && shortcut_xml "$_uid" "$_uid" "$_stg/.w/r" "$_stg/.w/l"; } 2>/dev/null || { _bad=1; continue; }'
 export A_NORM3='      shortcut_xml "$_uid" "$_uid" "$_stg/.w/r" "$_stg/.w/v" 2>/dev/null || continue'
-export A_NOCODE='      _odt5=$_odt4; _odt6=$_odt4; _odt7=$_odt4; _odt8=$_odt4; _odt11=$_odt4'
+export A_NOCODE='      _odt5=$_odt4; _odt6=$_odt4; _odt7=$_odt4; _odt8=$_odt4; _odt11=$_odt4; _odt12=$_odt4'
 export A_GUARD='    # GUARD: the other live owners'"'"' home-screen rows, saved before UNLOAD 1. A guard owner has a record package file'
 export A_U1C='    # UNLOAD 1: the live launcher files are read only after it.'
 export A_U1SET='    _u1=yes'

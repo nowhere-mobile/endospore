@@ -13,7 +13,7 @@
 # a missing one does, so an installed app falls into the live re-resolve and an on-demand one keeps its stored set.
 #
 # appcode_seal is lifted WHOLE, by name, from nowhere_roamd.sh (with qn, pw, pkgname_ok, appcode_stage_play_dormant,
-# live_code_dir and stage_live_apks), every /data/ path pointed into a scratch root. `$AGENT` is a stub that copies
+# live_code_dir, live_code_ver and stage_live_apks), every /data/ path pointed into a scratch root. `$AGENT` is a stub that copies
 # the stage to $T/pushed at push time and records the stage listing and the manifest.
 #
 #   G1 a package field `../../x`: no dir made off the stage, nothing of it pushed, the valid line beside it whole
@@ -60,7 +60,7 @@ PRINT_SHIM='command -v print >/dev/null 2>&1 || print() { _pn=1; while [ $# -gt 
 FIXED_DATE='Wed Apr 01 12:00:00 UTC 2026'
 
 FUNCS=""
-for fn in qn pw pkgname_ok appcode_stage_play_dormant live_code_dir stage_apk_copy stage_live_apks stage_keep_mtimes appcode_inputs_fp appcode_seal; do
+for fn in qn pw pkgname_ok appcode_stage_play_dormant live_code_dir live_code_ver stage_apk_copy stage_live_apks stage_keep_mtimes appcode_inputs_fp appcode_seal; do
   body=$(awk -v h="$fn() {" '$0 == h {f=1} f{print} f&&/^\}$/{exit}' "$ROAMD")
   case "$body" in "$fn() {"*'}') FUNCS="$FUNCS$body
 " ;; *) echo "EXTRACTION FAILED: $fn -- not found by name" >&2; exit 2 ;; esac

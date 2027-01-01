@@ -401,6 +401,7 @@ public final class SmsNoticeCases {
         dup("D6 nulls everywhere", null, null, null, null, "");
         dup("D7 the tag matched exactly, not by prefix", MSG, SEC + ":9", null, "76", "");
 
+        receiverOffChecks();
         manifestChecks(args[0], comps);
         drawableChecks(args[0]);
         messageDrawableChecks(args[0]);
@@ -418,6 +419,63 @@ public final class SmsNoticeCases {
         String got;
         try { got = Lifted.duplicateNoticeClass(pkg, tag, category, channel); } catch (Throwable t) { got = "threw " + t; }
         check("dup: " + name, want.equals(got), got);
+    }
+
+    // NWP-20270107-01: sessionReceiversOff, executed on a map of user -> component state. `reads` and `writes` hold the
+    // users asked and switched; a user in `badRead` or `badOff` throws an Error there. The helper must never throw: an
+    // exception that leaves onReceive loses the text.
+    static final class Phone {
+        final Map<Integer, Integer> state = new TreeMap<>();
+        final List<Integer> reads = new ArrayList<>(), writes = new ArrayList<>();
+        final Set<Integer> badRead = new HashSet<>(), badOff = new HashSet<>();
+
+        Phone(int... userState) { for (int i = 0; i < userState.length; i += 2) state.put(userState[i], userState[i + 1]); }
+
+        String run(java.util.function.Supplier<List<Integer>> running) {
+            try {
+                return Arrays.toString(Lifted.sessionReceiversOff(0, running, uid -> {
+                    reads.add(uid);
+                    if (badRead.contains(uid)) throw new NoClassDefFoundError("read " + uid);
+                    return state.get(uid);
+                }, uid -> {
+                    if (badOff.contains(uid)) throw new NoClassDefFoundError("off " + uid);
+                    writes.add(uid);
+                    state.put(uid, 2);
+                }));
+            } catch (Throwable t) { return "threw " + t; }
+        }
+
+        String run() { return run(() -> new ArrayList<>(state.keySet())); }
+        String seen() { return "reads " + reads + " writes " + writes; }
+    }
+
+    static void receiverOffChecks() {
+        Phone p = new Phone(0, 0, 10, 0);
+        String got = p.run();
+        check("RO_OWN the own user is neither read nor switched", "[1, 0]".equals(got) && "reads [10] writes [10]".equals(p.seen()), got + " " + p.seen());
+
+        p = new Phone(10, 0, 11, 1, 12, 2, 13, 3);
+        got = p.run();
+        check("RO_STATE states 0, 1 and 3 are switched off, 2 is left", "[3, 0]".equals(got) && "reads [10, 11, 12, 13] writes [10, 11, 13]".equals(p.seen()), got + " " + p.seen());
+
+        p = new Phone(10, 0, 11, 0, 12, 0, 13, 0, 14, 0);
+        p.badRead.add(10);
+        p.badOff.add(12);
+        got = p.run();
+        check("RO_EACH an Error for one user leaves the others done", "[3, 2]".equals(got) && "reads [10, 11, 12, 13, 14] writes [11, 13, 14]".equals(p.seen()), got + " " + p.seen());
+
+        p = new Phone(10, 0);
+        got = p.run(() -> { throw new NoClassDefFoundError("list"); });
+        check("RO_LIST a list that throws is one failure, never a throw", "[0, 1]".equals(got) && "reads [] writes []".equals(p.seen()), got + " " + p.seen());
+        got = p.run(() -> null);
+        check("RO_NULL a null list is one failure, never a throw", "[0, 1]".equals(got) && "reads [] writes []".equals(p.seen()), got + " " + p.seen());
+
+        p = new Phone(10, 0);
+        String first = p.run(), still = p.run();
+        p.state.put(10, 1); // Messaging started again and switched its receiver on
+        got = p.run();
+        check("RO_AGAIN a receiver switched on again is switched off again", "[1, 0]".equals(first) && "[0, 0]".equals(still) && "[1, 0]".equals(got)
+                && "reads [10, 10, 10] writes [10, 10]".equals(p.seen()), first + " " + still + " " + got + " " + p.seen());
     }
 
     // NWP-20270102-16: cancelIfBugleMessage (comments and literals blanked) asks duplicateNoticeClass once and cancels

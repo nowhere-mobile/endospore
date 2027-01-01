@@ -125,8 +125,9 @@ func TestAppsGuardKeepset_K6DropListCannotLaunderAKeptPackage(t *testing.T) {
 			t.Error("a kept package named in the drop list was excused -- the drop list must never launder a kept app")
 		}
 	})
-	if !strings.Contains(out, "SEAL REFUSED") || !strings.Contains(out, kgOther) {
-		t.Fatalf("the refusal does not name the package: %q", out)
+	// NWP-20270107-39: the refusal counts the packages (TestSignoutLogNames_AppListPresence checks it names none).
+	if !strings.Contains(out, "SEAL REFUSED -- 1 package(s) the stored head carries are absent") {
+		t.Fatalf("the refusal does not count the package: %q", out)
 	}
 }
 

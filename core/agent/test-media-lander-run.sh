@@ -3,6 +3,7 @@
 # it bulk media restored INLINE before the gate opens", Q106 slice S4b: mediad runs the lander, docs/media-after-gate.md §8).
 # --mutate re-runs it against a COPY of the package with one rule broken in turn. Each mutant must be CONVICTED by a
 # `--- FAIL`; one that fails to apply, or fails to compile, counts as a failure.
+# NWP-20270107-32 adds R5c: the lander mediad starts asks the head stored now about a file whose piece is gone.
 set -uo pipefail
 cd "$(dirname "$0")"
 . ./suite-report.sh
@@ -76,4 +77,6 @@ mut "M16 the runner does not wire onWritten (R4 Stop right after a write)" $R \
   '\tin\.onWritten = l\.onWritten\n' ''
 mut "M17 a write that dropped its copy is listed (R3 dropped copy)" media_lander.go \
   'if err == nil (\{\n\t+in\.onWritten)' 'if true \1'
+mut "M18 startBgLander sets no current (R5c: the run did not end)" $R \
+  '\tin\.current = func\(\) \(chunkManifest, bool\) \{\n.*?\n\t\}\n' ''
 [ "$fails" -eq 0 ] && echo "== all mutations convicted" || { echo "== $fails mutation(s) not convicted"; exit 1; }

@@ -8,6 +8,8 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -455,6 +457,368 @@ func TestRecBaseNoNames(t *testing.T) {
 			if strings.Contains(text, f) {
 				t.Errorf("%s holds a number, id, digest, profile or path: %q", what, text)
 			}
+		}
+	}
+}
+
+// The chooser works through a plan while a save leaves a newer one: the report of the first must not count as the
+// second's, and a reported plan makes room for the next save's.
+func TestS18RecsPlanReplaced(t *testing.T) {
+	plan := filepath.Join(t.TempDir(), "plan")
+	is := func(what, f, want string) {
+		t.Helper()
+		if b, _ := os.ReadFile(f); string(b) != want {
+			t.Errorf("%s: %q, want %q", what, b, want)
+		}
+	}
+	recPlanPend(plan, []byte("one\n"), []byte("1\n"))
+	is("a pending plan is not served", plan, "")
+	recPlanReady(plan)
+	is("the plan after the push landed", plan, "one\n")
+	recPlanServe(plan, []byte("one\n"))
+	recPlanPend(plan, []byte("two\n"), []byte("2\n"))
+	recPlanReady(plan)
+	is("a plan the chooser has not reported stays", plan, "one\n")
+	is("and the pending one is gone", plan+".next", "")
+	if recPlanReplaced(plan) {
+		t.Errorf("the served plan reads as replaced")
+	}
+	recWirePlanFiles(plan) // the chooser reported it
+	recPlanPend(plan, []byte("two\n"), []byte("2\n"))
+	recPlanReady(plan)
+	is("the next save's plan takes its place", plan, "two\n")
+	is("with its own pairs", plan+".ins", "2\n")
+	if !recPlanReplaced(plan) {
+		t.Errorf("the replaced plan reads as the served one")
+	}
+	recPlanPend(plan, nil, nil)
+	recPlanReady(plan)
+	is("no operation: nothing pending", plan, "two\n")
+}
+
+// The table's file: read only by the profile whose key made it, written only when it changes, never through a link, never
+// into a folder that is not there, and not at all with the switch off.
+func TestS18RecsTableFileOtherKey(t *testing.T) {
+	t.Setenv("NOWHERE_CONVERGE", "1")
+	dir := t.TempDir()
+	f := filepath.Join(dir, "nowhere-rec-call")
+	k1, k2 := bytes.Repeat([]byte{1}, 32), bytes.Repeat([]byte{2}, 32)
+	tab := recBaseTable{V: 1, Kind: "call", IDs: map[string]string{strings.Repeat("a", 32): strings.Repeat("b", 32)}}
+	put := func(what, dir string, mk []byte, want bool) {
+		t.Helper()
+		if wrote, err := recBesideWrite(dir, tab, mk); err != nil || wrote != want {
+			t.Errorf("%s: wrote %v (%v), want %v", what, wrote, err, want)
+		}
+	}
+	put("a new table", dir, k1, true)
+	put("the same table", dir, k1, false)
+	tab.At = 5
+	put("only its age moved", dir, k1, true)
+	if got, w := recBesideRead(dir, "call", k1); w != recBesideTable || len(got.IDs) != 1 || got.Tie != "" {
+		t.Errorf("the profile's own table does not read")
+	}
+	if _, w := recBesideRead(dir, "call", k2); w != recBesideOther {
+		t.Errorf("a table made under another key is taken for a base")
+	}
+	if _, w := recBesideRead(dir, "sms", k1); w != recBesideNone {
+		t.Errorf("the calls' table reads as the texts'")
+	}
+	put("no folder", filepath.Join(dir, "none"), k1, false)
+	other := filepath.Join(t.TempDir(), "other")
+	if os.WriteFile(other, []byte("keep"), 0o600) != nil || os.Remove(f) != nil || os.Symlink(other, f) != nil || os.Symlink(other, f+".tmp") != nil {
+		t.Fatal("fixture")
+	}
+	put("a link in the file's place", dir, k1, true)
+	if b, _ := os.ReadFile(other); string(b) != "keep" {
+		t.Errorf("the write went through a link")
+	}
+	if st, err := os.Lstat(f); err != nil || !st.Mode().IsRegular() || st.Mode().Perm() != 0o600 {
+		t.Errorf("the table is not a private file of its own")
+	}
+	t.Setenv("NOWHERE_CONVERGE", "measure")
+	os.Remove(f)
+	put("measure", dir, k1, false)
+	if _, err := os.Lstat(f); err == nil {
+		t.Errorf("measure wrote a table")
+	}
+}
+
+// A session table that does not read. The stamp of a save counts it as failed, so the save knows that the table beside that
+// database is not the one of its rows, and a save has no base: the table beside the database may be older than what this
+// session agreed on. One that is not there is passed over by the stamp, and a save starts from the table beside.
+func TestS18RecsStampOfAnUnreadTable(t *testing.T) {
+	const name, pass = "stampunread", "pw"
+	recBaseEnv(t, "1", name, nil)
+	mk := bytes.Repeat([]byte{1}, 32)
+	good, _ := json.Marshal(recBaseTable{V: recKindV["call"], Kind: "call", IDs: map[string]string{strings.Repeat("a", 32): "x"}})
+	beside := t.TempDir()
+	t.Setenv("NOWHERE_REC_BASE_DIR", beside)
+	if wrote, err := recBesideWrite(beside, recBaseTable{V: recKindV["call"], Kind: "call", IDs: map[string]string{strings.Repeat("b", 32): "x"}}, mk); err != nil || !wrote {
+		t.Fatalf("fixture: the table beside the database: %v (%v)", wrote, err)
+	}
+	key, f := recBaseFile(name, pass, "callkey"), recBaseFile(name, pass, "call")
+	if err := os.MkdirAll(filepath.Dir(key), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(key, mk, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		what  string
+		table []byte
+		rc    int
+		says  string
+		base  string // the first letter of the id that a save's base holds, "" for no base
+	}{
+		{"no session table", nil, 0, "written=0 failed=0", "b"},
+		{"a session table", good, 0, "written=1 failed=0", "a"},
+		{"one that does not read", []byte("{"), 1, "written=0 failed=1", ""},
+		{"one of another kind", []byte(`{"v":1,"kind":"event"}`), 1, "written=0 failed=1", ""},
+		{"one of another version", []byte(`{"v":9,"kind":"call"}`), 1, "written=0 failed=1", ""},
+	} {
+		os.Remove(f)
+		if c.table != nil {
+			if err := os.WriteFile(f, c.table, 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		var out bytes.Buffer
+		rc := recSaveRun([]string{"s3", name, pass, "stamp"}, strings.NewReader("call\t"+t.TempDir()+"\n"), &out)
+		if rc != c.rc || !strings.Contains(out.String(), c.says) {
+			t.Errorf("%s: exit %d, %q; want %d and %q", c.what, rc, out.String(), c.rc, c.says)
+		}
+		var got string
+		if base, _, ok := recSaveBase(f, "call", mk); ok {
+			for id := range base.IDs {
+				got += id[:1]
+			}
+		}
+		if got != c.base {
+			t.Errorf("%s: a save starts from the base %q, want %q", c.what, got, c.base)
+		}
+	}
+}
+
+// What a read of the table beside a database found, and what each finding means at a sign-in, at a sign-in that did not
+// read `#rec`, and at a save's stamp: no file (the database is its own base), this profile's table, a file that is no
+// table of this profile's (no base, and no ground to delete a row here), and a file that does not read (nothing is done).
+func TestS18RecsBesideWords(t *testing.T) {
+	t.Setenv("NOWHERE_CONVERGE", "1")
+	mk := bytes.Repeat([]byte{1}, 32)
+	id, gone := strings.Repeat("a", 32), strings.Repeat("b", 32)
+	tab := func(ids map[string]string) recBaseTable { return recBaseTable{V: 1, Kind: "call", IDs: ids} }
+	live := tab(map[string]string{id: "x", gone: "x"})
+	dels := recDelSet{Kind: "call", Del: []recDelEntry{{ID: gone, T: 1000}}}
+	for _, c := range []struct {
+		what    string
+		plant   func(f string) error
+		word    recBesideWord
+		deleted bool // the sign-in removes the row that `#rec` holds as deleted
+		unset   string
+	}{
+		{"no file", func(string) error { return nil }, recBesideNone, true, "live"},
+		{"a broken file", func(f string) error { return os.WriteFile(f, []byte("{"), 0o600) }, recBesideOther, false, "none"},
+		{"an older version", func(f string) error { return os.WriteFile(f, []byte(`{"v":0,"kind":"call"}`), 0o600) }, recBesideOther, false, "none"},
+		{"a link to a table that would read", func(f string) error {
+			far := filepath.Join(filepath.Dir(f), "far")
+			if err := os.Mkdir(far, 0o700); err != nil {
+				return err
+			}
+			if wrote, err := recBesideWrite(far, live, mk); err != nil || !wrote {
+				return fmt.Errorf("the far table: %v (%v)", wrote, err)
+			}
+			return os.Symlink(filepath.Join(far, filepath.Base(f)), f)
+		}, recBesideOther, false, "none"},
+		{"a file that does not read", func(f string) error { return os.WriteFile(f, []byte("{}"), 0) }, recBesideUnread, false, "none"},
+	} {
+		if c.word == recBesideUnread && os.Geteuid() == 0 {
+			continue // root reads every file
+		}
+		dir := t.TempDir()
+		t.Setenv("NOWHERE_REC_BASE_DIR", dir)
+		if err := c.plant(filepath.Join(dir, "nowhere-rec-call")); err != nil {
+			t.Fatal(err)
+		}
+		beside, w := recBesideRead(dir, "call", mk)
+		if w != c.word || len(beside.IDs) != 0 {
+			t.Errorf("%s: read as %d with %d ids, want %d and none", c.what, w, len(beside.IDs), c.word)
+			continue
+		}
+		if w != recBesideUnread {
+			s := recSigninOf(live, beside, w, map[string]string{id: "x"}, dels, false)
+			if s.deleted[gone] != c.deleted || s.base.IDs[id] != "x" {
+				t.Errorf("%s: the sign-in removes the row %v, want %v (base %v)", c.what, s.deleted[gone], c.deleted, s.base.IDs)
+			}
+			if _, held := s.base.IDs[gone]; held {
+				t.Errorf("%s: the deleted row stays in the base", c.what)
+			}
+			// The next save: the row that stayed is put back, so its deletion goes; the removed one stays deleted.
+			st := recSaveStep(io.Discard, s.base, live.IDs, dels, true, 1001)
+			if recWireDelIDs(st.del)[gone] != c.deleted {
+				t.Errorf("%s: after the first save `#rec` holds the row as deleted: %v, want %v", c.what, !c.deleted, c.deleted)
+			}
+		}
+		// A sign-in that did not read `#rec`: the live table is the session's base only when no file lay beside the database.
+		f := filepath.Join(t.TempDir(), "session")
+		if err := convergeWrite(f, live); err != nil {
+			t.Fatal(err)
+		}
+		recSigninUnset(f, live, mk)
+		_, err := os.Stat(f)
+		if got := map[bool]string{true: "live", false: "none"}[err == nil]; got != c.unset {
+			t.Errorf("%s: after a sign-in that did not read `#rec` the session's base is %s, want %s", c.what, got, c.unset)
+		}
+	}
+}
+
+// A sign-in that did not read `#rec` keeps what the table beside the database knows of the deletions: the newest of them, and
+// the rows that another phone deleted and that are still here. Without those the first save would take such a row for one
+// that was put back here, and the deleted record would come back on every phone.
+func TestS18RecsUnreadSetKeepsWhatIsGone(t *testing.T) {
+	t.Setenv("NOWHERE_CONVERGE", "1")
+	mk := bytes.Repeat([]byte{1}, 32)
+	id, gone := strings.Repeat("a", 32), strings.Repeat("b", 32)
+	v := recKindV["call"]
+	live := recBaseTable{V: v, Kind: "call", IDs: map[string]string{id: "x", gone: "x"}}
+	dir := t.TempDir()
+	t.Setenv("NOWHERE_REC_BASE_DIR", dir)
+	if wrote, err := recBesideWrite(dir, recBaseTable{V: v, Kind: "call", IDs: map[string]string{id: "x"}, At: 1000, Gone: []string{gone}}, mk); err != nil || !wrote {
+		t.Fatalf("fixture: %v (%v)", wrote, err)
+	}
+	f := filepath.Join(t.TempDir(), "session")
+	if err := convergeWrite(f, live); err != nil {
+		t.Fatal(err)
+	}
+	recSigninUnset(f, live, mk)
+	var base recBaseTable
+	if !convergeRead(f, &base) || base.At != 1000 {
+		t.Fatalf("the session's base: %+v", base)
+	}
+	dels := recDelSet{Kind: "call", Del: []recDelEntry{{ID: gone, T: 1000}}}
+	if st := recSaveStep(io.Discard, base, live.IDs, dels, true, 1001); !recWireDelIDs(st.del)[gone] {
+		t.Fatal("the first save takes a row that another phone deleted for one that was put back here")
+	}
+}
+
+// The table's age is the newest deletion that `#rec` held, not the clock: the table of a database that nobody touched
+// stays the same bytes, and a deletion that another phone recorded since is newer than it whatever minute this save ran.
+func TestS18RecsTableAgeIsNoClock(t *testing.T) {
+	if got := recDelNewest(recDelSet{}); got != 0 {
+		t.Errorf("no deletion: %d, want 0", got)
+	}
+	s := recDelSet{Del: []recDelEntry{{ID: "a", T: 7}, {ID: "b", T: 9}, {ID: "c", T: 8}}}
+	if got := recDelNewest(s); got != 9 {
+		t.Errorf("the newest deletion: %d, want 9", got)
+	}
+	live := recBaseTable{V: 1, Kind: "call", IDs: map[string]string{"z": "x"}}
+	f := filepath.Join(t.TempDir(), "session")
+	if err := convergeWrite(f, live); err != nil {
+		t.Fatal(err)
+	}
+	var got recBaseTable
+	if !recSigninWrite(f, recSigninOf(live, recBaseTable{}, recBesideNone, nil, s, false)) || !convergeRead(f, &got) || got.At != 9 {
+		t.Errorf("a sign-in's base in the session's file knows the deletions up to %d, want 9", got.At)
+	}
+}
+
+// The rule's table, one line a case: what a sign-in keeps as its base, what it never inserts, and what the first save then
+// does. b, l, r: the digest the table, this database and `#rec` hold ("" none); d: `#rec` holds the id as deleted.
+func TestS18RecsRuleTable(t *testing.T) {
+	id := strings.Repeat("ab", 16)
+	set := func(v string) map[string]string {
+		if v == "" {
+			return map[string]string{}
+		}
+		return map[string]string{id: v}
+	}
+	for _, c := range []struct {
+		what, b, l, r string
+		d             bool
+		base          string // the session's base after the sign-in, "" none
+		deleted, gone bool
+		del, out      bool // after a save with nothing changed since: `#rec` holds it as deleted, the set holds it
+	}{
+		{"new here", "", "x", "", false, "", false, false, false, true},
+		{"put back here", "", "x", "", true, "", false, false, false, true},
+		{"new in the records", "", "", "x", false, "", false, false, false, true},
+		{"deleted here", "x", "", "x", false, "x", true, false, true, false},
+		{"deleted here and there", "x", "", "", true, "", true, false, true, false},
+		{"deleted elsewhere", "x", "x", "", true, "", true, true, true, false},
+		{"deleted elsewhere, changed here", "x", "y", "", true, "x", false, false, true, false},
+		{"taken out elsewhere", "x", "x", "", false, "x", false, false, false, true},
+		{"changed here", "x", "y", "x", false, "x", false, false, false, true},
+		{"changed there", "x", "x", "y", false, "x", false, false, false, true},
+		{"the same change on both", "x", "y", "y", false, "y", false, false, false, true},
+		{"the same on both, not agreed", "", "x", "x", false, "x", false, false, false, true},
+		{"different on both, not agreed", "", "x", "y", false, recNoDigest, false, false, false, true},
+	} {
+		dels := recDelSet{Kind: "contact"}
+		if c.d {
+			dels.Del = []recDelEntry{{ID: id, T: 1000}}
+		}
+		tab := func(v string) recBaseTable { return recBaseTable{V: 2, Kind: "contact", IDs: set(v), At: 1000} }
+		// seven more records that nobody touches: one deletion is no mass deletion
+		more := func(m map[string]string) map[string]string {
+			for i := 0; i < 7; i++ {
+				m[fmt.Sprintf("%032d", i)] = "x"
+			}
+			return m
+		}
+		beside, live := tab(c.b), tab(c.l)
+		remote := more(set(c.r))
+		more(beside.IDs)
+		more(live.IDs)
+		s := recSigninOf(live, beside, recBesideTable, remote, dels, true)
+		if got := s.base.IDs[id]; got != c.base || s.deleted[id] != c.deleted || (len(s.base.Gone) > 0) != c.gone {
+			t.Errorf("%s: a sign-in keeps %q deleted=%v gone=%v, want %q %v %v", c.what, got, s.deleted[id], len(s.base.Gone) > 0, c.base, c.deleted, c.gone)
+		}
+		st := recSaveStep(io.Discard, s.base, live.IDs, dels, true, 1001)
+		v := recVerdict(s.base.IDs, live.IDs, remote, st.out)
+		if _, out := v.Out[id]; recWireDelIDs(st.del)[id] != c.del || out != c.out {
+			t.Errorf("%s: after a save deleted=%v held=%v, want %v %v", c.what, recWireDelIDs(st.del)[id], out, c.del, c.out)
+		}
+	}
+}
+
+// The database tool may print a fourth word on the end line of the contacts and of the calendar (recEndRest), and `?` as the
+// UID of a recurring event's exception. Both are read; a fourth word of another shape is not a base.
+func TestRecEndRestWord(t *testing.T) {
+	ev := []string{"e"}
+	for i := 1; i < recEventFields; i++ {
+		ev = append(ev, map[byte]string{'h': "x", 'i': "0", 'r': ".", 'a': "."}[recEventKinds[i]])
+	}
+	ev[1] = "?"
+	line := strings.Join(ev, "\t") + "\n"
+	for _, c := range []struct {
+		end string
+		ok  bool
+	}{{"0", true}, {"0 r12ab", true}, {"0 r", false}, {"0 x12", false}, {"0 r12 1", false}} {
+		if _, _, ok := recContactParse([]byte("end 0 " + c.end + "\n")); ok != c.ok {
+			t.Errorf("contacts, end 0 %s: read %v, want %v", c.end, ok, c.ok)
+		}
+		if _, _, ok := recEventParse([]byte("end 0 " + c.end + "\n")); ok != c.ok {
+			t.Errorf("calendar, end 0 %s: read %v, want %v", c.end, ok, c.ok)
+		}
+		if rows, _, ok := recEventParse([]byte(line + "end 1 " + c.end + "\n")); ok != c.ok || ok && (len(rows) != 1 || recEventHasUID(rows[0])) {
+			t.Errorf("an exception, end 1 %s: read %v, want %v and no UID", c.end, ok, c.ok)
+		}
+	}
+}
+
+// Told is not found: with a plan of two inserts a report counts as complete only when the chooser found both of them again.
+func TestRecWireReportFound(t *testing.T) {
+	plan := filepath.Join(t.TempDir(), "plan")
+	if err := os.WriteFile(plan+".ins", []byte("a\tb\nc\td\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		line   string
+		failed uint64
+		ok     bool
+	}{{"2\t0\t0\t0\t2\n", 0, true}, {"0\t0\t0\t0\t2\n", 0, true}, {"2\t0\t0\t0\t1\n", 1, true}, {"2\t0\t0\t0\t0\n", 2, true},
+		{"2\t0\t0\t0\n", 2, true}, {"2\t0\t0\t0\t3\n", 1, true}, {"1\t0\t0\t1\t2\n", 1, true}, {"2\t0\t0\t0\tx\n", 0, false}, {"2\t0\t0\n", 0, false}} {
+		if got, ok := recWireReport(c.line, plan); ok != c.ok || ok && got[3] != c.failed {
+			t.Errorf("the report %q: %d failed (read %v), want %d (%v)", c.line, got[3], ok, c.failed, c.ok)
 		}
 	}
 }

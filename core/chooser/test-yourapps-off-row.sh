@@ -24,6 +24,10 @@
 # app named by the Off record; AppInstallReceiver checks the Off record before its returning-app reset; roamd's
 # code-side drop is still the Off record intersected with the drop list.
 #
+# NWP-20270107-31: a kept app that is not on this phone at all gets a row too ("Not restored"), keeps it when it is
+# switched Off, and is not counted as "not saved yet" by the Session page. The rule and the words run under javac in
+# test-older-copy-java.sh and test-reply-copy-java.sh; the call sites are checked here.
+#
 # All checks run on CODE ONLY -- comments dropped, string, char and text-block literals emptied -- and on
 # methods extracted by brace matching, then with whitespace removed, so a reformat changes nothing and prose
 # cannot satisfy a check. The two checks that need a literal (the file clearTurnedOff writes, and the chip's
@@ -83,19 +87,26 @@ codeonly(){ awk -v SQ="'" -v KL="${KEEPLIT:-0}" '
     }
     print code
   }'; }
+# codeof <file>: the path of codeonly's output for it, made once per run and KEEPLIT value (NWP-20270107-31): the
+# scan of the 18,000-line ProfileActivity is this suite's whole cost, and every grab needs it twice.
+codeof(){
+  local c="$T/code${KEEPLIT:-0}-${1//\//_}"
+  [ -s "$c" ] || codeonly < "$1" > "$c"
+  echo "$c"
+}
 # mrange <file> <signature-regex>: "first last" line of the method, matched by brace on code only. rc 3 when
-# the signature is missing or its braces do not balance. Reads to EOF: an early exit would SIGPIPE codeonly.
-mrange(){ codeonly < "$1" | RE="$2" awk '
+# the signature is missing or its braces do not balance.
+mrange(){ RE="$2" awk '
   !on && $0 ~ ENVIRON["RE"] { on=1; s=NR }
   on && !done { n=length($0); for (i=1;i<=n && !done;i++) { c=substr($0,i,1); if (c=="{") d++; else if (c=="}") { d--; if (d==0) { done=1; e=NR } } } }
-  END { if (!done) exit 3; print s, e }'; }
+  END { if (!done) exit 3; print s, e }' "$(codeof "$1")"; }
 # grab <file> <signature-regex> <out>: the method, code only, flattened (all whitespace removed) into <out>;
 # with KEEPLIT=1, its literals kept. rc 3 when it cannot be extracted.
 grab(){
   local r s e
   r=$(mrange "$1" "$2") || return 3
   s=${r% *}; e=${r#* }
-  codeonly < "$1" | sed -n "${s},${e}p" | tr -d ' \t\r\n' > "$3"
+  sed -n "${s},${e}p" "$(codeof "$1")" | tr -d ' \t\r\n' > "$3"
   [ -s "$3" ]
 }
 # pos <flatfile> <needle>: 1-based index of the FIRST occurrence, 0 when absent.
@@ -132,6 +143,13 @@ slice "$T/cad" 'for(Stringp:explicitOff){' 'for(Stringp:explicitOff){' "$T/cadof
 # reports the missing behaviour as a failure rather than refusing to run.
 CTO=yes; grab "$ST" 'static void clearTurnedOff\(Context ctx, java.util.Collection<String> pkgs\) \{' "$T/cto" || CTO=no
 [ "$CTO" = yes ] && { KEEPLIT=1 grab "$ST" 'static void clearTurnedOff\(Context ctx, java.util.Collection<String> pkgs\) \{' "$T/ctolit" || CTO=no; }
+# NWP-20270107-31: optional as well, for the same reason.
+: > "$T/knh"; : > "$T/nhs"; : > "$T/sak"; : > "$T/lsd"
+grab "$SUT" 'private java.util.Set<String> keptNotHere\(' "$T/knh" || : > "$T/knh"
+grab "$SUT" 'private boolean notHereSkip\(String pkg\) \{' "$T/nhs" || : > "$T/nhs"
+KEEPLIT=1 grab "$SUT" 'private static java.util.Set<String> storedAppKeys\(org.json.JSONObject o\) \{' "$T/sak" || : > "$T/sak"
+grab "$SUT" 'private void loadSealDelta\(\) \{' "$T/lsd" ||
+  { echo "EXTRACTION FAILED -- loadSealDelta moved, or its braces do not balance" >&2; exit 2; }
 OFFLOOP=yes; slice "$T/sya" 'finallongoffFlags=' 'for(Stringp:offNow){' "$T/offloop" || OFFLOOP=no
 
 echo "== \"Your apps\" lists an app switched Off this session (the bug) =="
@@ -191,6 +209,74 @@ if [ "$(count "$T/sya" 'LinkedHashSet<String>seen=')" = 1 ]; then
 else
   no "showYourApps declares seen $(count "$T/sya" 'LinkedHashSet<String>seen=') times -- the row sources no longer share one"
 fi
+
+echo "== a kept app that is not on this phone has a row (NWP-20270107-31) =="
+# all <file> <ok text> <FAIL text> <needle>...: every needle is in the flattened method.
+all(){
+  local f="$1" good="$2" bad="$3" n lost=""; shift 3
+  for n in "$@"; do has "$f" "$n" || lost="$lost $n"; done
+  if [ -z "$lost" ]; then ok "$good"; else no "$bad:$lost"; fi
+}
+all "$T/knh" "both screens ask the one rule, OlderCopy.notHere, with notHereSkip" "keptNotHere lost" \
+  '{returnOlderCopy.notHere(modes,this::notHereSkip,stored);}'
+all "$T/nhs" "notHereSkip skips this app, gms and gsf" "notHereSkip lost" \
+  '{if(getPackageName().equals(pkg)||GMS_PKG.equals(pkg)||GSF_PKG.equals(pkg))returntrue;'
+all "$T/nhs" "... a bundled app and one Android still knows" "notHereSkip lost" \
+  'if(isBundledSystem(pm,pkg)||pmKnows(pm,pkg))returntrue;'
+all "$T/nhs" "... and one this session saw here or watched leave" "notHereSkip lost" \
+  'returnStoreInstaller.appSeenThisSession(this).contains(pkg)||StoreInstaller.appGoneThisSession(this).contains(pkg);}'
+all "$T/sak" "the store's answer is unknown for no body, a throwaway or an unmeasured store, else storedApps' keys" "storedAppKeys lost" \
+  'if(o==null||"local".equals(o.optString("session"))||!o.optBoolean("storedMeasured",false))returnnull;' \
+  'java.util.Set<String>out=newjava.util.HashSet<>();' \
+  'sa=o.optJSONObject("storedApps");if(sa!=null)for(java.util.Iterator<String>it=sa.keys();it.hasNext();)out.add(it.next());returnout;}'
+ASK='missing=newjava.util.ArrayList<>(keptNotHere(rowModes,storedNow));'
+if has "$T/sya" 'storedNow=()->storedAppKeys(readSealDelta(""));' && [ "$(count "$T/sya" 'readSealDelta(')" = 1 ] &&
+   before "$T/sya" 'for(Stringp:keptNow){' "$ASK" && before "$T/sya" "$ASK" 'for(Stringp:missing){' &&
+   before "$T/sya" 'for(Stringp:missing){' 'finallongoffFlags='; then
+  ok "the list asks keptNotHere after the kept pass and lists what it names before the Off pass"
+else
+  no "the list does not ask keptNotHere between the kept pass and the Off pass"
+fi
+all "$T/sya" "each such app with no row yet gets one, size 0 and not sideloaded, and is remembered in both sets" "the not-here loop lost" \
+  'for(Stringp:missing){if(pkgs.contains(p))continue;seen.add(p);pkgs.add(p);sizes.put(p,0L);side.put(p,false);notHere.add(p);YOUR_APPS_NOT_HERE.add(p);}'
+OFFKEEP='offHere=newjava.util.LinkedHashSet<>(offNow);offHere.add(VENDING_PKG);for(Stringp:offHere)if(YOUR_APPS_NOT_HERE.contains(p)&&!keptNow.contains(p)&&!notHereSkip(p))missing.add(p);'
+if before "$T/sya" "$ASK" "$OFFKEEP" && before "$T/sya" "$OFFKEEP" 'for(Stringp:missing){'; then
+  ok "one that was switched Off after it was listed keeps its row"
+else
+  no "one that was switched Off after it was listed has no row at the next visit"
+fi
+tr -d ' \t\r\n' < "$(codeof "$SUT")" > "$T/whole"
+if [ "$(count "$T/whole" 'YOUR_APPS_NOT_HERE=')" = 1 ] &&
+   has "$T/whole" 'privatestaticfinaljava.util.Set<String>YOUR_APPS_NOT_HERE=java.util.concurrent.ConcurrentHashMap.newKeySet();'; then
+  ok "the listed set is static and in RAM, so it outlives the visit and never reaches the disk"
+else
+  no "YOUR_APPS_NOT_HERE is not one static in-RAM set"
+fi
+if [ "$(count "$T/sya" 'yourAppsNotHere=')" = 1 ] && before "$T/sya" 'runOnUiThread(' 'yourAppsNotHere=notHere;' &&
+   has "$T/sya" 'yourAppsNotHere=notHere;yourAppsNoIcon=noIcon;' && before "$T/sya" 'yourAppsNotHere=notHere;' 'appKeepRow('; then
+  ok "yourAppsNotHere is set on the UI thread before any row is painted"
+else
+  no "yourAppsNotHere is not set before the rows are painted"
+fi
+all "$T/akr" "the row's line asks the mode and isOnDevicePkg only behind the set, and shows goneLine's words" "appKeepRow's not-here line lost" \
+  'paintGone=()->{Stringline=null;if(yourAppsNotHere.contains(pkg))line=OlderCopy.goneLine(true,appMode(pkg)!=null,isOnDevicePkg(pkg));goneTv.setText(line);goneTv.setVisibility(line!=null?View.VISIBLE:View.GONE);};' \
+  'col.addView(olderPlay,kswp);' 'col.addView(goneTv,kswp);'
+all "$T/akr" "... and it is painted at a mode change, at the sweep's end and when the window gets the focus back" "appKeepRow's not-here repaint lost" \
+  'paintOlder.run();paintGone.run();};' \
+  'keepRowSizePaints.add(sizes->{if(goneTv.isAttachedToWindow())paintGone.run();});' \
+  'goneFocus=has->{if(has)paintGone.run();};' \
+  'addOnWindowFocusChangeListener(goneFocus);' 'removeOnWindowFocusChangeListener(goneFocus);'
+echo "== the Session page does not call it \"not saved yet\" (NWP-20270107-31) =="
+NH='notHere=kept==null?java.util.Collections.<String>emptySet():keptNotHere(readAppModes(),()->storedAppKeys(o));'
+if before "$T/lsd" "$NH" 'left.removeAll(notHere);' &&
+   before "$T/lsd" 'left.removeAll(notHere);' 'unsaved=newjava.util.ArrayList<>();for(Stringpk:left)unsaved.add('; then
+  ok "loadSealDelta takes the apps that are not here out of left before unsaved is built"
+else
+  no "a kept app that is not on this phone still counts as not saved"
+fi
+all "$T/lsd" "their sentence is withNotRestored's, and allSaved comes from state, not from the line's text" "loadSealDelta's apps line lost" \
+  'aWarn=al.warn;finalbooleanallSaved=unsaved!=null&&unsaved.isEmpty()&&!leftApps;' \
+  'for(Stringpk:notHere)gone.add(keptLabel(pk).toString());a=ReplyCopy.withNotRestored(al,allSaved,gone).text;}'
 
 echo "== the row an Off app gets is live (unchanged; the fix relies on it) =="
 miss=""
@@ -298,7 +384,7 @@ fi
 if [ "$MUTATE" = yes ]; then
   echo
   echo "== mutations (each MUST be convicted; the correct-code probes must NOT) =="
-  M=$(mktemp -d)
+  M=$(mktemp -d -p "$T")
   # probe <convict|pass> <label> <python-on-s> [which]   which = SUT (default) | ST | AIR | ROAMD
   #   Each edit is r(old, new): a missing anchor stops the probe as BROKEN, so a half-applied mutant is never
   #   counted. An edit that changes nothing is INERT, never a conviction.
@@ -383,7 +469,7 @@ io.open(out,'w',encoding='utf-8',newline='').write(s)
   mutate "clearTurnedOff trusts its caller instead of re-reading the keep-set" \
     "r('java.util.Set<String> kept = ProfileActivity.keepSetAll(ctx);','java.util.Set<String> kept = new java.util.HashSet<>(pkgs);')" ST
   mutate "clearTurnedOff drops APPKEEP_LOCK" \
-    "r('        if (pkgs == null || pkgs.isEmpty()) return;\n        synchronized (APPKEEP_LOCK) {\n','        if (pkgs == null || pkgs.isEmpty()) return;\n        {\n')" ST
+    "r('        synchronized (APPKEEP_LOCK) {\n            try {\n                java.util.Set<String> kept = ProfileActivity.keepSetAll(ctx);\n','        {\n            try {\n                java.util.Set<String> kept = ProfileActivity.keepSetAll(ctx);\n')" ST
   mutate "clearTurnedOff adds instead of removing" \
     "r('if (kept.contains(p) && s.remove(p)) retired.add(p);','if (kept.contains(p) && s.add(p)) retired.add(p);')" ST
   mutate "clearTurnedOff writes the keep-set instead of the Off record" \
@@ -414,6 +500,27 @@ io.open(out,'w',encoding='utf-8',newline='').write(s)
     "a='        } else if (ProfileActivity.explicitlyTurnedOff(ctx).contains(pkg)) {\n            outcome = \"not kept (the user switched this app off)\";\n'; r(a,''); b='            outcome = wrote ? \"re-installed -- reset to this bucket\\'s default\" : \"refused by keepInMode\";\n'; r(b,b+a)" AIR
   mutate "roamd drops code for everything on the drop list, not only the Off record" \
     "r('grep -xF -f \"\$APPOFF\" \"\$APPDROP\" > \"\$DROPOFF\" 2>/dev/null || :','cp \"\$APPDROP\" \"\$DROPOFF\" 2>/dev/null || :')" ROAMD
+  # NWP-20270107-31: a kept app that is not on this phone.
+  mutate "N1 the list never asks keptNotHere" \
+    "r('new java.util.ArrayList<>(keptNotHere(rowModes, storedNow));','new java.util.ArrayList<>();')"
+  mutate "N2 an app seen here in this session, then removed, gets a row" \
+    "r('return StoreInstaller.appSeenThisSession(this).contains(pkg) || StoreInstaller','return StoreInstaller')"
+  mutate "N2b an app this session watched leave gets a row" \
+    "r('.contains(pkg) || StoreInstaller.appGoneThisSession(this).contains(pkg);','.contains(pkg);')"
+  mutate "N3 pmKnows dropped (an archived placeholder is called not here)" \
+    "r('if (isBundledSystem(pm, pkg) || pmKnows(pm, pkg)) return true;','if (isBundledSystem(pm, pkg)) return true;')"
+  mutate "N4 the field set after the rows" \
+    "a='                yourAppsNotHere = notHere; // NWP-20270107-31: before any row is painted; read by appKeepRow\n'; r(a,''); b='                addYourAppsSections(list, pkgs, rowModes);'; r(b,a+b)"
+  mutate "N8 a missing app still counts as not saved" \
+    "r('                            left.removeAll(notHere);\n','')"
+  mutate "N9b allSaved read back from the sentence" \
+    "r('final boolean allSaved = unsaved != null && unsaved.isEmpty() && !leftApps;','final boolean allSaved = al.text.startsWith(\"All your\");')"
+  mutate "N12 a row that was switched Off is gone at the next visit" \
+    "r('if (YOUR_APPS_NOT_HERE.contains(p) && !keptNow.contains(p) && !notHereSkip(p)) missing.add(p);','{}')"
+  mutate "N18 every row asks PackageManager for its not-here line" \
+    "r('if (yourAppsNotHere.contains(pkg)) line = ','line = ')"
+  mutate "N19 an unmeasured store reads as holding nothing" \
+    "r(' || !o.optBoolean(\"storedMeasured\", false)) return null;',') return null;')"
   sound "MATCH_ANY_USER named in a comment inside the Off pass (prose is not code)" \
     "r('$OFFRES','                    if (isBundledSystem(pm, p)) continue; // never MATCH_ANY_USER here\n                    try {\n                        android.content.pm.ApplicationInfo ai = pm.getApplicationInfo(p,\n                                android.content.pm.PackageManager.ApplicationInfoFlags.of(offFlags));')"
   sound "the Off pass reformatted across lines (whitespace is not code)" \

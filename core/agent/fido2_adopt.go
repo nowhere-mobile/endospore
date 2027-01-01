@@ -26,7 +26,10 @@ func adoptFido2Key(base, name, pass, stateDir string) ([]byte, error) {
 	if !isV {
 		return nil, errors.New("not a vault")
 	}
-	slots := listFido2Slots(v)
+	slots, err := fido2SlotsOf(v, name, pass)
+	if err != nil {
+		return nil, err // unread, not "no key": the key is not asserted and nothing is staged
+	}
 	if len(slots) == 0 {
 		return nil, errors.New("no security key enrolled on this profile")
 	}

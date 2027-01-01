@@ -1,10 +1,10 @@
-# Diaspore — Recovery & passphrase reset (key-wrapping / keyslots)
+# Recovery & passphrase reset (key-wrapping / keyslots)
 
-Status: **design** · 2026-06-14 · target: Phase 1 productionization (data-safety)
+Status: **built**; this is the design of 2026-06-14, corrected in place where the build differs. The formulas as built are in [identity-model.md](identity-model.md).
 
 ## Problem
 
-Today an identity's encryption key **and** its store location are both derived directly from the
+Before this design, an identity's encryption key **and** its store location were both derived directly from the
 passphrase:
 
 - `key = Argon2id(passphrase, salt(name))` — encrypts all of the profile's data.
@@ -27,22 +27,26 @@ Borrow the LUKS / password-manager design.
 - A random per-profile **Data Key (DK)** (32 bytes) encrypts the profile's data (chunks + manifest).
 - DK is **wrapped** (AES-256-GCM, random nonce) under one or more **key-encryption keys (KEKs)** and
   stored in a small **vault header**:
-  - `KEK_pass     = Argon2id(passphrase,        salt = sha256("diaspore-salt:"          + name))` — everyday unlock.
-  - `KEK_recovery = Argon2id(recovery_entropy,  salt = sha256("diaspore-recovery-salt:" + name))` — escape hatch.
+  - `KEK_pass     = Argon2id(passphrase,        salt = sha256("nowhere-salt:"          + name))` — everyday unlock.
+  - `KEK_recovery = Argon2id(recovery_entropy,  salt = sha256("nowhere-recovery-salt:" + name))` — escape hatch.
 - The data (chunks, manifest) is sealed under **DK** — *not* the passphrase-derived key — so it never has
   to be re-encrypted when the passphrase changes.
 
 ### Vault header
 
-The head blob at the ref becomes the vault. It is **plaintext JSON**: the only secrets are the *wrapped*
-DKs, which are useless without a KEK — exactly like a LUKS header, it is safe to read without a key.
+The head blob at the ref becomes the vault. It is **plaintext JSON** whose secrets are all wrapped: the
+data key, the session PIN, the scope index and the private telephony key are useless without a KEK. It is not free of
+information, though. Whoever holds a copy can read the list of slots (with a security key's credential id, transport and
+the time it was added), the manifest's hash, the recovery address, the save count, the last save time, the list of kept
+earlier versions, the public telephony key, and whether a session PIN is set and how many digits it has. A signature under the data key makes a change to a signed header
+detectable. *(Corrected 2026-12-29, `NWP-20261224-52`: this said the header is safe to read.)*
 
 ```
 {
   "v": 1,
   "slots": [
-    { "kind": "pass",     "salt": "<b64>", "wrapped": "<b64: nonce|ciphertext|tag>" },
-    { "kind": "recovery", "salt": "<b64>", "wrapped": "<b64: nonce|ciphertext|tag>" }
+    { "kind": "pass",     "wrapped": "<b64: nonce|ciphertext|tag>" },
+    { "kind": "recovery", "wrapped": "<b64: nonce|ciphertext|tag>" }
   ],
   "manifest": "<content-hash of the DK-sealed CDC chunk-manifest>"
 }
@@ -55,8 +59,8 @@ sealed under DK.
 
 Two unguessable refs point at the same vault blob:
 
-- `ref_pass     = sha256("diaspore-ref:"          + name + "\0" + passphrase)`   (unchanged from today)
-- `ref_recovery = sha256("diaspore-recovery-ref:" + name + "\0" + recovery_entropy)`
+- `ref_pass     = hex(HMAC-SHA256(KEK_pass, "nowhere-ref-v2"))`
+- `ref_recovery = hex(sha256("nowhere-recovery-ref:" + name + "\0" + hex(recovery_entropy)))`
 
 Finding the vault still requires the name **and** a secret (passphrase or recovery code), so neither
 enumeration nor existence leaks. A wrong passphrase still yields an unguessable `ref_pass` → no vault →
@@ -77,13 +81,23 @@ transcription typos, and the format is familiar from crypto wallets. Shown **onc
 - **Recover** (forgot passphrase) — user types name + the 12 words → `getRef(ref_recovery)` → vault →
   unwrap DK from the `recovery` slot → prompt for a **new** passphrase → re-wrap DK under the new KEK_pass
   → new vault → `putRef(ref_pass_new, vault)` + `putRef(ref_recovery, vault)`. The old `ref_pass` stays **live**
-  and still opens the pre-recovery vault (the DK is unchanged), though nothing sealed after the recovery.
+  and still opens the pre-recovery vault. That vault holds the data key, which the recovery does not change, and the
+  recovery address, where every later save is also published. So the old passphrase alone is enough to read what is saved
+  after the recovery too, with a tool made for it, for as long as the store still holds the old address; a phone does not
+  do this by itself. (The managed store removes that address some time after its lease runs out; a self-hosted store
+  keeps it.) (Not for a profile that is tied
+  to a phone or has a security key: its vault does not open with the passphrase alone.) *(Corrected 2026-12-29, `NWP-20261224-52`: this said the old passphrase opens nothing sealed after the recovery.)*
   Recovery cannot tombstone it, because it never learns the old passphrase and every ref is keyed on it.
   **Recovery is for a FORGOTTEN passphrase only** (decided 2026-09-15, `docs/product-decisions.md`): if
   someone else may know the passphrase, sign in and use **Rotate** (change passphrase) instead — that
   is the flow that holds both passphrases and revokes the old one.
 - **Rotate** (knows the passphrase) — unwrap DK with the old KEK_pass → re-wrap under the new KEK_pass →
-  new vault → update both refs. **No data re-encryption** — DK is unchanged.
+  new vault → update both refs, and empty the old `ref_pass`. **No data re-encryption** — DK is unchanged.
+  **What it does not do:** it locks out someone who only knows the old passphrase. It does not lock out someone who
+  already opened the vault, or who has a copy of it and the old passphrase, because the data key, the recovery address and the 12 words stay the
+  same: they can go on reading later saves. (A copy of a vault that was tied to a phone or had a security key does not open
+  with the old passphrase alone.) Only a new profile, with its own keys and words, ends that. *(Added
+  2026-12-29, `NWP-20261224-52`; `docs/backlog.md` §B, the row on a passphrase change that keeps the keys.)*
 
 ## Migration — no re-encryption
 
@@ -118,10 +132,11 @@ vault-parse first; fall back to the old path + migrate.
 ## Notes / decisions
 
 - Recovery code = **12-word BIP39**; existing profiles **auto-migrate** on next login (both decided 2026-06-14).
-- The vault header is plaintext **by design** — the keyslots are the encrypted parts; it holds only wrapped
-  keys + a content hash, and is reachable only with the name + a secret.
+- The vault header is plaintext **by design** — the keyslots are the encrypted parts. What it shows to
+  whoever holds a copy is listed under “Vault header” above. Its address needs the name + a secret, but the store's
+  operator, or anyone with a copy of the store, has it without either.
 - Losing **both** the passphrase and the recovery code is still unrecoverable, by construction — there is no
-  escrow. That *is* the zero-knowledge guarantee; the create screen must say so plainly.
+  escrow. That is the cost of our never holding a key; the create screen must say so plainly.
 - This also lays the groundwork for **multi-passphrase / per-device keyslots** later (more slots = more
   independent unlock paths, e.g. a duress slot or a per-device key).
-- **A lost phone is answered by changing the passphrase, not by recovery** (decided 2026-10-20, Q011, the entry "twenty-eight recommendations accepted — the beta OTA ring retires ..." in `docs/product-decisions.md`, `NWP-20261020-47`). The 12-word code answers a forgotten passphrase only (decided 2026-09-15). A passphrase change retires every other phone's secure-element slot and moves every store ref, so a thief who later learns the old passphrase finds nothing; each phone kept is added again with the 12 words. A powered-off lost phone keeps nothing of the profile.
+- **A lost phone is answered by changing the passphrase, not by recovery** (decided 2026-10-20, Q011, the entry "twenty-eight recommendations accepted — the beta OTA ring retires ..." in `docs/product-decisions.md`, `NWP-20261020-47`). The 12-word code answers a forgotten passphrase only (decided 2026-09-15). A passphrase change retires every other phone's secure-element slot and moves every store ref, so a thief who later learns the old passphrase finds nothing in the store (unless they kept a copy of the vault: see **Rotate** above); each phone kept is added again with the 12 words. A powered-off lost phone keeps nothing readable of the session; if you did not log off, its ciphertext stays until the next boot erases it, and if a SIM of that phone was bound to the profile, that binding stays too.

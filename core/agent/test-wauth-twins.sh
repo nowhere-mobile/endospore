@@ -2,9 +2,11 @@
 # test-wauth-twins.sh [--mutate] -- runs the W-twin cases (wauth_twins_test.go; NWP-20261218-08,
 # docs/store-write-authorization.md §11.5, §11.9 A1): !wauth-prev, !wauth-retag and !wauth-mid are written beside
 # their !bill twins slot for slot, removed with them, and read back so a later session's carry, re-tag and recovery
-# present the prior W. --mutate re-runs them against a COPY of the package with each part broken in turn; the tree
-# is never touched. Each mutant must be CONVICTED by a real `--- FAIL` of the test named beside it; one that fails
-# to apply or to compile is a failure. The control mutant (a comment) must SURVIVE.
+# present the prior W, and the /rebind body that names them (NWP-20270108-06): the two W alone when both are known,
+# {old, new} otherwise, and {old, new} once after an older gateway's 400 "no profile". --mutate re-runs them against
+# a COPY of the package with each part broken in turn; the tree is never touched. Each mutant must be CONVICTED by a
+# real `--- FAIL` of the test named beside it; one that fails to apply or to compile is a failure. The control mutant
+# (a comment) must SURVIVE.
 set -uo pipefail
 cd "$(dirname "$0")"
 W=$(mktemp -d) || exit 2
@@ -83,6 +85,15 @@ mut "M9 empty W slots compacted" TestWauthTwinsRetagPushIsCappedAndPositional wr
   "$(one "r'Wrapped: strings.Join\(ws, \",\"\)\}'" "'Wrapped: strings.Trim(strings.Replace(strings.Join(ws, \",\"), \",,\", \",\", -1), \",\")}'")"
 mut "M10 a twin of the wrong slot count is paired anyway" TestWauthTwinsOldHeadAndBadTwins write_auth.go \
   "$(one "r'len\(keys\) == 0 \|\| len\(ws\) != len\(keys\)'" "'len(keys) == 0'")"
+# NWP-20270108-06: the /rebind body names each side once, by W when both are known, with one narrow fallback.
+mut "M11 old and new sent beside the W fields again" TestWauthTwinsRotationCarrySettles billing.go \
+  "$(one "r'(map\[string\]string\{\"old_write_auth\": ow, \"new_write_auth\": nw)\}'" "lambda m: m.group(1) + ', \"old\": oldRef, \"new\": newRef}'")"
+mut "M12 the fallback removed" TestWauthTwinsOldGatewayFallback billing.go \
+  "$(one "r'if err == nil && byWriteAuth && code'" "'if false && err == nil && byWriteAuth && code'")"
+mut "M13 the fallback taken on any 400" TestWauthTwinsOldGatewayFallback billing.go \
+  "$(one "r'(byWriteAuth && code == http.StatusBadRequest) && reason == \"no profile\"'" "lambda m: m.group(1)")"
+mut "M14 the write-authority form sent when only one W is known" TestWauthTwinsCarryRetryPresentsPriorW billing.go \
+  "$(one "r'(writeAuthFor\(newRef\); ow != \"\") && (nw != \"\")'" "lambda m: m.group(1) + ' || ' + m.group(2)")"
 control "C1 a comment reworded" write_auth.go \
   "$(one "r'// wauthTwinOf maps each !bill twin key to its W twin key\.'" "'// wauthTwinOf names the W twin key of each !bill twin key.'")"
 [ "$fails" -eq 0 ] && echo "== all mutations convicted, the control survived" || { echo "== $fails mutation(s) not as required"; exit 1; }

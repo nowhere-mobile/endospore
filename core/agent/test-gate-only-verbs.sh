@@ -4,7 +4,7 @@
 # CLEAR-COLDLOCK, CLAIM-COLDLOCK, GET-GATE-ALARM, OTA-APPLY, SET-OTA-AUTO, SET-OTA-TIME, SET-SYNC-INTERVAL and
 # SEED-SSAID, EVICT-RECHECK-SAVED, SIGNIN-SHOWN (NWP-20261106-07), SET-DEVICE-LABEL (NWP-20261114-24), DROP-SSAID (NWP-20261115-01),
 # GRANT-PERMS, PREFETCH-ARM, PREFETCH-DISARM, REKEY-ARM, REKEY-DISARM, REKEY-WAIT-WIFI, REKEY-WAIT-NET and
-# REKEY-WAIT-BATTERY (NWP-20261118-15) broken in turn. Each mutant must be CONVICTED by a `--- FAIL`; one that fails
+# REKEY-WAIT-BATTERY (NWP-20261118-15) and CLAIM-LEFTOVER (NWP-20270107-25) broken in turn. Each mutant must be CONVICTED by a `--- FAIL`; one that fails
 # to apply, or fails to compile, counts as a failure.
 # NWP-20270103-08: MUTJOBS=<n> (default 1, the serial run) judges n mutants at once through ci/mutjobs.sh. The parent
 # writes each mutant's file to its own copy under $W (`mktemp -d -p "$W"`) and the judge reads it through
@@ -77,6 +77,8 @@ mut "G22 REKEY-DISARM dropped from the rule" "$OK" '"REKEY-ARM", "REKEY-DISARM",
 mut "G23 REKEY-WAIT-WIFI dropped from the rule" "$OK" '"REKEY-DISARM", "REKEY-WAIT-WIFI", ' '"REKEY-DISARM", '
 mut "G24 REKEY-WAIT-NET dropped from the rule" "$OK" '"REKEY-WAIT-WIFI", "REKEY-WAIT-NET", ' '"REKEY-WAIT-WIFI", '
 mut "G25 REKEY-WAIT-BATTERY dropped from the rule" "$OK" '"REKEY-WAIT-NET", "REKEY-WAIT-BATTERY":' '"REKEY-WAIT-NET":'
+# CLAIM-LEFTOVER's own case (NWP-20270107-25).
+mut "G26 CLAIM-LEFTOVER dropped from the rule" "$OK" '\tcase "CLAIM-LEFTOVER":[^\n]*\n\t\treturn true\n' ''
 mut "G5 the ceiling raised past any roamed uid" "$MAIN" 'uid >= 0 && uid < 100000' 'uid >= 0 && uid < 10000000'
 mut "G6 the failed-read refusal dropped" "$MAIN" 'return uid >= 0 && uid < 100000' 'return uid < 100000'
 mut "G7 root refused" "$MAIN" 'uid >= 0 && uid < 100000' 'uid >= 1 && uid < 100000'

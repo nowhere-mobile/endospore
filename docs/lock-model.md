@@ -2,9 +2,36 @@
 
 Status: **design (2026-06-19); Layer 1 + Layer 2 implemented and verified on FP3 (2026-06-23), PR #120.** The *Power off* line under *The gap this closes* superseded in place 2026-10-16 (`NWP-20261016-46`).
 Core feature (both editions). Decision (Chester): **re-auth to resume + auto-logoff backstop.** Complements
-the power-off wipe; lives in `core/` (chooser + agent), so Diaspore and Endospore inherit it. **⚠️ L3
+the wipe that the next boot does after a power-off; lives in `core/` (chooser + agent), so Diaspore and Endospore
+inherit it. **⚠️ L3
 verification corrected a central assumption — screen-off does NOT FBE-lock CE; see
 [Verified on FP3](#verified-on-fp3-2026-06-23).**
+
+## What a phone does today
+
+Added 2026-12-29 (`NWP-20261224-52`). The rest of this page is the design and its 2026-06 test record; where they
+differ, this list is right.
+
+1. **Screen off.** The keyguard asks for the passphrase, or the session PIN if you set one. The session's storage
+   stays decrypted behind it.
+2. **Standby, 15 minutes later by default** (5, 15 or 30 minutes, 1 hour, or Never). The session is stopped and its
+   storage key evicted, so its data is ciphertext on the phone. Standby does **not** save. It waits for a call or a save
+   in progress and, unless you turn these off, for playing audio (up to 2 hours) and app installs (up to 1 hour). About
+   two minutes after the stop the phone checks that the data really is unreadable. If it is not, the session is wiped if
+   its last save succeeded; otherwise it is kept, still readable, until it is resumed or wiped (item 3). With Never, an
+   unattended session stays decrypted while the phone is on, and is not wiped.
+3. **Wipe, 12 hours after that by default.** A session nobody resumed is removed, without another save. The choices run
+   from "Right away, once saved" to "Only on power-off". "Right away, once saved" does not start a save: it removes the
+   session about two minutes after standby if the last save succeeded, and after 1 hour if it did not.
+4. **Five wrong unlocks** at the keyguard of a running session sign it out, which saves it and then erases it from the
+   phone. A throwaway session is erased without a save, and a save that stored only part of the session is still followed
+   by the erase. If the save fails, for example with no network, the session stays behind the keyguard, still decrypted,
+   until standby. In standby there is no such count: a wrong entry is refused and the phone's hardware slows down
+   repeated tries, but they do not erase the session.
+5. **Saves** run about every 15 minutes by default while the session is live, at Log off, and when you tap Back up now.
+   The interval can be set from 2 to 30 minutes in the gate's settings, and each profile can limit these saves to Wi-Fi
+   or turn them off. Anything changed since the last save is lost when a session is wiped, or when the phone is powered
+   off without a log off.
 
 ## The gap this closes
 
@@ -51,16 +78,22 @@ protection therefore rests on objective (2), the auto-logoff.)**
   only. Mechanism and its fail-closed rules: `docs/framework-patches.md`, `keyguard-roaming-noocclude.sh`.
 
 ### Layer 2 — auto-logoff backstop (revert to amnesiac)
-- **Idle timeout:** screen locked + inactive ≥ T (configurable in gate→Settings, default **1 h** — strict-amnesiac
+*(⚠ SUPERSEDED IN PART by `DIA-20260626-03`, “#3 — resumable cold-lock” below, marked 2026-12-29 by
+`NWP-20261224-52`: the idle timeout is 15 min by default, not 1 h, and it stops the session and evicts its key; it no
+longer saves or wipes. The wipe is a second timer, 12 h by default. The failed-attempts item stands, with N = 5.)*
+
+- ~~**Idle timeout:** screen locked + inactive ≥ T (configurable in gate→Settings, default **1 h** — strict-amnesiac
   means every login re-downloads the working set, so a longer default trades fewer re-downloads for a larger warm-
   CE window; high-security profiles can pick 2 min) → trigger
-  the existing **logoff** (seal + wipe → gate). Uses device-owner `setMaximumTimeToLock` + an idle watcher
+  the existing **logoff** (seal + wipe → gate).~~ Uses device-owner `setMaximumTimeToLock` + an idle watcher
   in the chooser's persistent process (same place as the reap/sync watchers).
 - **Failed attempts:** N wrong unlocks (`AdminReceiver.onPasswordFailed`) → logoff. Note **logoff, not a
   factory reset** — we keep the device's provisioning/store config; reverting to the amnesiac gate is the
   goal.
-- The **continuous sync** means an auto-logoff never strands data (a recent seal already exists; see the seal
-  cadence in [storage.md](storage.md)).
+- The **continuous sync** bounds what an unsaved end can lose: what changed since the last save, which runs about
+  every 15 minutes by default unless the profile limits these saves or turns them off (item 5 of “What a phone does
+  today”). *(Corrected 2026-12-29: this said it never strands
+  data.)*
 
 ### Per-profile policy (later)
 Hidden/duress or high-security profiles can opt into **lock = immediate logoff** or a shorter timeout. *(⚠ SUPERSEDED IN PART 2026-10-20 (Q138), `docs/product-decisions.md`, the entry *"eighteen recommendations accepted — the passphrase leaves `cmd lock_settings`'s command line ..."*: the override is built as "Right away, once saved" in the erase picker: idle still cold-locks first, then the session is erased as soon as the gate sees its last save landed; it is not today's idle logoff.)*
@@ -69,9 +102,11 @@ Hidden/duress or high-security profiles can opt into **lock = immediate logoff**
 - **Login** (`handleLogin` / `markRoamSession`): set the lock credential (DPM
   `resetPasswordWithToken`, device-owner with an enrolled reset token) + `setMaximumTimeToLock` +
   failed-attempt limit.
-- **Screen-off**: Android FBE-locks CE storage automatically once a credential exists.
+- **Screen-off**: ~~Android FBE-locks CE storage automatically once a credential exists.~~ *(False, L3 below: only
+  stopping the user evicts the key.)*
 - **Wake**: standard keyguard prompts; correct credential resumes the session.
-- **Idle/failed backstop**: chooser watcher → trigger `LOGOUT` (the existing seal+reap flow).
+- **Idle/failed backstop**: ~~chooser watcher → trigger `LOGOUT` (the existing seal+reap flow).~~ *(Idle is now the
+  cold-lock, “#3” below; five failed unlocks still sign out.)*
 - **Logoff/shutdown**: clear the lock credential so the next boot → gate, no keyguard.
 
 ## Verified on FP3 (2026-06-23)
@@ -90,8 +125,9 @@ and the keyguard only appears once the user themselves sleeps the phone. Verifie
 wake → passphrase → unlocks.
 
 **L2 — clear on logoff (done, automatically).** No explicit "clear credential" is needed: the roamed
-identity is an **ephemeral** Android user, so logoff/power-off **reaps the whole user**, destroying its
-credential (and CE key) with it. Verified: after logoff only user 0 remains; a fresh login starts
+identity was an **ephemeral** Android user, so logoff **reaped the whole user**, destroying its
+credential (and CE key) with it. *(Corrected 2026-12-29, `NWP-20261224-52`: the user is no longer ephemeral. Log off still
+removes it; after a power-off without a log off it stays, as ciphertext, until the next boot removes it.)* Verified: after logoff only user 0 remains; a fresh login starts
 `CredentialType = NONE` — **no cross-session credential leak**. (The one-shot armer is also cancelled on the
 logoff reap so it can't fire against a reaped user.)
 
@@ -128,7 +164,7 @@ provisioning/store config — it is a logoff, **not** a factory reset:
 
 **L5 — per-profile idle timeout (done + verified).** The idle timeout is a **per-profile** setting that roams
 with the identity (like tz/locale) through `nowhere-prefs` (`idle=<min>`; `0` = Never; unset = the 1-h
-default), chosen in the Profile screen (5 / 15 / 30 min, 1 h, Never) and read by the gate on login. Chooser-only — the prefs file roams
+default, 15 min since “#3” below), chosen in the Profile screen (5 / 15 / 30 min, 1 h, Never) and read by the gate on login. Chooser-only — the prefs file roams
 whole, so no agent/roamd change. A high-security profile can pick 5 min (small warm-CE window), a relaxed one
 30 min or Never. Verified on FP3: `idle=2` roamed → the alarm armed for exactly 2 min and fired after 2 min of
 true idle.
@@ -142,7 +178,10 @@ sole `GRANT-PERMS` sender is `provisionRoamedApps`, inside `roamLogin`. The cold
 exists at which a seal is both permitted and has a live session. Measured on frankel in one log either side of the
 change: **10** `periodic seal -> OK` in the `idle=60` hour; **1** (PARTIAL) plus three `deferred: login` in the
 `idle=2` hour. 3 min would be worse than either: 180 s is `loginWindowCap` exactly, so it leaves a zero-second
-window. 5 min leaves one 120 s sync tick, the smallest non-zero value.
+window. 5 min left one 120 s sync tick, the smallest non-zero value. *(⚠ No longer so, marked 2026-12-29,
+`NWP-20261224-52`: saves now run every 15 minutes by default, so a session can go into standby with changes that no save
+has stored. They stay on the phone, encrypted, and are lost if it is wiped or powered off before it is resumed and
+saved.)*
 
 **#3 — resumable cold-lock + hard-wipe thresholds (done; DIA-20260626-03).** Under the resumable-cold model
 ([resumable-session.md](resumable-session.md)) the idle action is no longer a seal+wipe logoff but a
@@ -186,12 +225,12 @@ to try again. Not yet proven on a handset: the backlog’s cold-lock resume row 
   by the ephemeral reap. ❌ CE-key eviction does **not** trigger on screen-off (only on user-stop), so the
   at-rest goal moves to the auto-logoff backstop.
 - **Passphrase-as-credential UX**: typing a long passphrase to unlock is tedious → the optional PIN matters;
-  decide whether the PIN roams as a profile pref.
+  decide whether the PIN roams as a profile pref. *(Built: it does, sealed in the profile; `core/agent/pin.go`.)*
 - **FP3 vs Endospore strength**: TEE-only throttling vs the Pixel secure element — the short-PIN option is
   only really safe on Endospore.
 - Keep the boot keyguard-off intact; the session-scoped credential must be fully cleared on every exit.
 
-## Implementation plan (next up — slices)
+## Implementation plan (2026-06-22; L1–L5 carried out, S1 not built; kept as history)
 
 Status: **planned 2026-06-22**, sequenced after the Endospore `user` relock re-validation. The design above
 is settled; this is the execution breakdown (tracked as tasks L1–L5, + the SE throttle **S1** in
@@ -236,5 +275,6 @@ fast-follow.
 ## Exit
 Lock the phone mid-session → wake **challenges for the passphrase** → re-auth resumes the *warm* session (CE
 stays warm while locked — the keyguard is a UI gate, **not** at-rest encryption); leave it locked + idle past
-the (per-profile) timeout, or fail N unlocks → it seals, **crypto-shreds**, and returns to the blank gate.
+the (per-profile) timeout → the session is stopped and its key evicted, and it is wiped later if nobody resumes it;
+fail five unlocks → it seals, **crypto-shreds**, and returns to the blank gate.
 **L1–L5 all implemented and verified on the FP3** (see [Verified on FP3](#verified-on-fp3-2026-06-23)).

@@ -262,6 +262,7 @@ PIN
 pin "SmsDeliverReceiver.onReceive" "$(body "$SD" '@Override public void onReceive(Context ctx, Intent intent)' '    ')" "$(cat <<'PIN'
     @Override public void onReceive(Context ctx, Intent intent) {
         if (!Telephony.Sms.Intents.SMS_DELIVER_ACTION.equals(intent.getAction())) return;
+        quietSessionReceivers(ctx); // NWP-20270107-01: first, on this thread -- SMS_RECEIVED goes out once this receiver has finished
         final SmsMessage[] parts = Telephony.Sms.Intents.getMessagesFromIntent(intent);
         if (parts == null || parts.length == 0 || parts[0] == null) return;
 
@@ -786,6 +787,10 @@ pin "WapPushDeliverReceiver.handleNotification" "$(body "$WP" 'private static vo
             PendingIntent pi = PendingIntent.getBroadcast(app, name.hashCode(), done,
                     PendingIntent.FLAG_ONE_SHOT | PendingIntent.FLAG_MUTABLE);
 
+            // NWP-20270107-01: LineageOS's Messaging answers MMS_DOWNLOADED in the receiver it answers SMS_RECEIVED in, so
+            // it is switched off before the download starts.
+            SmsDeliverReceiver.quietSessionReceivers(app);
+
             // Register this download BEFORE the kick so a fast completion finds its cleanup token, then bring up
             // the on-demand MMS PDN. The gate is a Wi-Fi-only kiosk (cellular DATA is off), but the MMS body
             // lives on the carrier's MMSC, reachable ONLY over the cellular MMS PDN; MOBILE_DATA_POLICY_MMS_
@@ -1172,6 +1177,13 @@ if has "$R" 'final int subId = TelArrival.subIdOr(ctx, intent, intent.getIntExtr
 if has "$WH" 'if (subId == SubscriptionManager.INVALID_SUBSCRIPTION_ID) {' && has "$WH" 'SmsDeliverReceiver.postLossNotice(app, "mms", 0, aid, GateLossLog.MMS_NO_SIM);'; then ok "an MMS whose SIM is not identified leaves the loss notice and is not downloaded on subscription -1"; else no "an MMS whose SIM is not identified is downloaded on subscription -1, or dropped with no trace"; fi
 
 echo
+echo "== the session's Messaging is switched off before the broadcast it answers (NWP-20270107-01) =="
+qa=$(line "$R" 'if (!Telephony.Sms.Intents.SMS_DELIVER_ACTION.equals(intent.getAction())) return;'); qq=$(line "$R" 'quietSessionReceivers('); qp=$(line "$R" 'getMessagesFromIntent(')
+if [ "$(count "$R" 'quietSessionReceivers(')" = 1 ] && [ "$(code "$R" | grep -cE '^        quietSessionReceivers\(ctx\);[[:space:]]*$')" = 1 ] && [ "$qa" -gt 0 ] && [ "$qq" = $((qa + 1)) ] && [ "$qq" -lt "$qp" ]; then ok "a text switches it off once, right after the action check, on the main thread, before its parts are read"; else no "a text does not switch the session Messaging's receiver off right after the action check -- SMS_RECEIVED can reach it first"; fi
+qm=$(line "$WH" 'quietSessionReceivers('); qd=$(line "$WH" 'sm.downloadMultimediaMessage(')
+if [ "$(count "$WH" 'quietSessionReceivers(')" = 1 ] && [ "$(code "$WH" | grep -cE '^            SmsDeliverReceiver\.quietSessionReceivers\(app\);[[:space:]]*$')" = 1 ] && [ "$qm" -gt 0 ] && [ "$qm" -lt "$qd" ]; then ok "a picture message switches it off once, before the download"; else no "a picture message does not switch the session Messaging's receiver off before the download"; fi
+
+echo
 echo "== the calls: the scrub does not wait, and a rejected call is sealed in user 0 =="
 sc=$(line "$F" 'TelScrub.callLogRetry(app);'); se=$(line "$F" 'SmsDeliverReceiver.sealAndNotify(app, "call"')
 if [ "$sc" -gt 0 ] && [ "$sc" -lt "$se" ] && has "$F" '}, "nowhere-scrub-call").start();'; then ok "the call log scrub starts on its own thread before the seal"; else no "the call log scrub waits for the seal -- the number sits on user 0 up to the deadline"; fi
@@ -1341,6 +1353,12 @@ if [ "$MUTATE" = yes ]; then
   mutate "an unidentified SIM given the only active one"    TelArrival.java '/if (si != null) return si.getSubscriptionId();/a\            java.util.List<SubscriptionInfo> l = sm == null ? null : sm.getActiveSubscriptionInfoList(); if (l != null && l.size() == 1) return l.get(0).getSubscriptionId();'
   mutate "a text's SIM only what its intent names"          SmsDeliverReceiver.java 's/final int subId = TelArrival.subIdOr(ctx, intent, intent.getIntExtra("subscription", SubscriptionManager.INVALID_SUBSCRIPTION_ID));/final int subId = intent.getIntExtra("subscription", SubscriptionManager.INVALID_SUBSCRIPTION_ID);/'
   mutate "a WAP push's SIM only what its intent names"      WapPushDeliverReceiver.java 's/final int subId = TelArrival.subIdOr(ctx, intent, intent.getIntExtra("subscription",/final int subId = (intent.getIntExtra("subscription",/'
+  # the session's Messaging switched off first (NWP-20270107-01)
+  mutate "Q1 a text switches no receiver off"               SmsDeliverReceiver.java '/^        quietSessionReceivers(ctx);/d'
+  mutate "Q2 a text's switch after the no-parts return"     SmsDeliverReceiver.java '/^        quietSessionReceivers(ctx);/d; /^        if (parts == null || parts.length == 0 || parts\[0\] == null) return;$/a\        quietSessionReceivers(ctx);'
+  mutate "Q3 a text's switch in the worker"                 SmsDeliverReceiver.java '/^        quietSessionReceivers(ctx);/d; /^            final int st = sealAndNotify(app, "sms", subId,/i\            quietSessionReceivers(ctx);'
+  mutate "Q4 a picture message switches no receiver off"    WapPushDeliverReceiver.java '/^            SmsDeliverReceiver.quietSessionReceivers(app);$/d'
+  mutate "Q5 a picture message's switch after the download" WapPushDeliverReceiver.java '/^            SmsDeliverReceiver.quietSessionReceivers(app);$/d; /^                sm.downloadMultimediaMessage(/a\                SmsDeliverReceiver.quietSessionReceivers(app);'
   # the calls
   mutate "the call scrub waits for the seal"                NowhereInCallService.java '/^                    TelScrub.callLogRetry(app);$/d; s/^                    SmsDeliverReceiver.sealAndNotify(app, "call", subId, iccid, from, when, "", callType, durSec,$/                    TelScrub.callLogRetry(app); SmsDeliverReceiver.sealAndNotify(app, "call", subId, iccid, from, when, "", callType, durSec,/'
   mutate "a call handed off before the exemption"           NowhereCallControlService.java '/String exempt = emergencyExemption(getApplicationContext(), d);/i\                app.sendBroadcastAsUser(new android.content.Intent(app, RejectedCallSealReceiver.class), android.os.UserHandle.SYSTEM);'

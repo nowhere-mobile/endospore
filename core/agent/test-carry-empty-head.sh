@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # test-carry-empty-head.sh [--mutate] -- a #media head that is indexed but empty keeps the essential carry on at
-# sign-in (NWP-20261026-03). Plain: the carry, essential-unreadable and walked-roster tests. --mutate applies each
+# sign-in (NWP-20261026-03), and a STORED head that is indexed and holds no small file lets the second phone save
+# (NWP-20270107-24). Plain: the carry, essential-unreadable and walked-roster tests. --mutate applies each
 # mutant to main.go in place (a pristine copy lives in one temp root, restored after every mutant and on exit) and
 # runs the carry tests; each must be CONVICTED by the named `--- FAIL`. A mutant that fails to apply or to compile
 # counts as a failure.
@@ -44,8 +45,15 @@ PY
 A=TestMediaCarry_AnEmptyIndexedHeadAtSignInStillCarries
 B=TestMediaCarry_APreFlagRestoredHeadStillSkipsTheCarry
 C=TestMediaCarry_TheIndexMarkerIsWrittenOnlyByAnIndexingMediaSeal
+D1=TestMediaCarry_AStoredHeadOfLargeFilesOnlyLetsTheSecondPhoneSave
+D2=TestMediaCarry_AStoredHeadOfFoldersOnlyLetsTheSecondPhoneSave
+D3=TestMediaCarry_AStoredHeadOfLargeFilesOnlyPassesTheArmedGuard
+D4=TestMediaCarry_AStoredHeadWithNoFileLetsASplitSessionSave
+D5=TestMediaCarry_AStoredHeadFromBeforeTheIndexStillRefuses
 mut "E1 the skip arm ignores the marker" main.go 'case len(restoredM.Ess) == 0 && !restoredM.EssIdx:' 'case len(restoredM.Ess) == 0:' "$A"
 mut "E2 the marker is dropped from the marshal literal" main.go 'EssIdx: essIdxBuilt,' 'EssIdx: essIdxBuilt && false,' "$A" "$C"
 mut "E3 the marker condition is widened to true" main.go 'essIdxBuilt := mediaEssentialCarryOn(profile) && incrementalSeal()' 'essIdxBuilt := true' "$C"
 mut "E4 the skip arm never fires" main.go 'case len(restoredM.Ess) == 0 && !restoredM.EssIdx:' 'case false:' "$B"
+mut "E5 the stored head's marker is not asked" main.go 'case len(oldM.Ess) == 0 && !oldM.EssIdx:' 'case len(oldM.Ess) == 0:' "$D1" "$D2" "$D3" "$D4"
+mut "E6 the stored head's skip arm never fires" main.go 'case len(oldM.Ess) == 0 && !oldM.EssIdx:' 'case false:' "$D5"
 [ "$fails" -eq 0 ] && echo "== all mutations convicted" || { echo "== $fails mutation(s) not convicted"; exit 1; }

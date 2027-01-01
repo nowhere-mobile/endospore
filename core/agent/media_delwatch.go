@@ -61,6 +61,7 @@ var (
 	delWatchAdd     = unix.InotifyAddWatch
 	delWatchMaxDirs = 8192
 	delWatchEvery   = time.Minute
+	delWatchPair    = 50 * time.Millisecond
 	delWatchPrint   = func(line string) { fmt.Fprint(os.Stderr, line) }
 )
 
@@ -182,6 +183,53 @@ func decodeDelWatch(buf []byte) []delWatchEvent {
 	return evs
 }
 
+// fill reads what is queued into buf. The kernel queues the two halves of a move one after the other, so a read can end
+// between them: while buf holds an IN_MOVED_FROM without its IN_MOVED_TO, fill waits up to delWatchPair for the rest and
+// reads on into the same buffer. A move out of the tree has no second half and costs that wait once.
+func (w *mediaDelWatch) fill(buf []byte) (int, error) {
+	n, err := unix.Read(w.fd, buf)
+	if n <= 0 {
+		return n, err
+	}
+	for end := time.Now().Add(delWatchPair); halfMove(buf[:n]) && len(buf)-n >= 4096; {
+		left := time.Until(end).Milliseconds()
+		if left <= 0 {
+			break
+		}
+		pfd := []unix.PollFd{{Fd: int32(w.fd), Events: unix.POLLIN}}
+		if p, err := unix.Poll(pfd, int(left)); errors.Is(err, unix.EINTR) {
+			continue
+		} else if err != nil || p <= 0 {
+			break
+		}
+		r, err := unix.Read(w.fd, buf[n:])
+		if errors.Is(err, unix.EINTR) || errors.Is(err, unix.EAGAIN) {
+			continue
+		}
+		if r <= 0 {
+			break // what was read already still counts; the next read meets the error again
+		}
+		n += r
+	}
+	return n, nil
+}
+
+// halfMove says buf holds an IN_MOVED_FROM whose IN_MOVED_TO is not in it.
+func halfMove(buf []byte) bool {
+	half := map[uint32]bool{}
+	for _, e := range decodeDelWatch(buf) {
+		if e.cookie == 0 {
+			continue
+		}
+		if e.mask&unix.IN_MOVED_FROM != 0 {
+			half[e.cookie] = true
+		} else if e.mask&unix.IN_MOVED_TO != 0 {
+			delete(half, e.cookie)
+		}
+	}
+	return len(half) > 0
+}
+
 // onEvents counts one read buffer. A move whose two halves are both in the buffer is a rename inside the tree and
 // counts nothing; an unpaired IN_MOVED_FROM left the tree (mvout), an unpaired IN_MOVED_TO came in (mvin).
 //
@@ -299,7 +347,7 @@ func (w *mediaDelWatch) read() {
 			break
 		}
 		if n > 0 {
-			r, err := unix.Read(w.fd, buf)
+			r, err := w.fill(buf)
 			if r > 0 {
 				w.onEvents(buf[:r])
 			} else if err != nil && !errors.Is(err, unix.EAGAIN) && !errors.Is(err, unix.EINTR) {

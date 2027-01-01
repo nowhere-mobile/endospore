@@ -101,8 +101,13 @@ final class MediaStatus {
     /** NWP-20261218-03: the RESTORING notice's body: WAITING_BODY while parked, heldBody in the finished form, else
      *  bytes (the "<done> / <total>" text the caller formats). */
     static String restoreBody(boolean waiting, int heldApps, String bytes) {
+        return restoreBody(waiting, heldApps, bytes, null);
+    }
+
+    /** NWP-20270108-24: restoreBody whose finished form names heldName, a cleanLabel result; null keeps the count. */
+    static String restoreBody(boolean waiting, int heldApps, String bytes, String heldName) {
         if (waiting) return WAITING_BODY;
-        if (restoreFinished(waiting, heldApps)) return heldBody(heldApps);
+        if (restoreFinished(waiting, heldApps)) return heldBody(heldName, heldApps);
         return bytes;
     }
 
@@ -115,6 +120,52 @@ final class MediaStatus {
     static String heldBody(int n) {
         return n == 1 ? "Files for 1 app arrive when it is installed"
                 : "Files for " + n + " apps arrive when they are installed";
+    }
+
+    /** NWP-20270108-24: the finished form's body that names one parked app and counts the others (n above 0, the named
+     *  app included). A null or blank name gives heldBody(n). */
+    static String heldBody(String name, int n) {
+        if (name == null || name.trim().isEmpty()) return heldBody(n);
+        if (n == 1) return "Files for " + name + " arrive when it is installed";
+        return "Files for " + name + " and " + (n - 1) + (n == 2 ? " more app" : " more apps")
+                + " arrive when they are installed";
+    }
+
+    /** NWP-20270108-24: the package names of a GET-MEDIA-HELD-APPS reply (one per line, sorted by mediad), trimmed and
+     *  in reply order. Empty when the reply gives no names for n apps: null, no line, IDLE, a line that holds a space,
+     *  or a number of names other than n. The names and the count come from two reads, so they can disagree; the
+     *  notice then says the count alone. */
+    static List<String> heldPkgs(List<String> lines, int n) {
+        List<String> out = new java.util.ArrayList<>();
+        if (lines == null) return out;
+        for (String raw : lines) {
+            String line = raw == null ? "" : raw.trim();
+            if (line.isEmpty()) continue;
+            if (line.equals("IDLE") || line.indexOf(' ') >= 0) return new java.util.ArrayList<>();
+            out.add(line);
+        }
+        return out.size() == n ? out : new java.util.ArrayList<>();
+    }
+
+    /** NWP-20270108-24: the most characters of an app's label that the notice shows. */
+    static final int LABEL_MAX = 30;
+
+    /** NWP-20270108-24: an app's label for one line of the notice. The app chose the text, so each run of control
+     *  characters and white space becomes one space, the ends are trimmed, and a label longer than LABEL_MAX code
+     *  points is cut there with an ellipsis. Null when nothing is left. */
+    static String cleanLabel(CharSequence label) {
+        return cleanLabel(label, null);
+    }
+
+    /** NWP-20270108-24: cleanLabel of pkg's label; null too when the label is only the package name. The two are
+     *  compared after the cleaning, so no-break spaces around the name do not hide it, and before the cut, so a long
+     *  package name is still known. */
+    static String cleanLabel(CharSequence label, String pkg) {
+        if (label == null) return null;
+        String s = label.toString().replaceAll("[\\p{Cc}\\p{Z}\\s]+", " ").trim();
+        if (s.isEmpty() || s.equals(pkg)) return null;
+        if (s.codePointCount(0, s.length()) <= LABEL_MAX) return s;
+        return s.substring(0, s.offsetByCodePoints(0, LABEL_MAX)).trim() + "\u2026";
     }
 
     /** The determinate bar of a parsed RESTORING line: done/total scaled to 0-1000. A total of 0 is a known size (the

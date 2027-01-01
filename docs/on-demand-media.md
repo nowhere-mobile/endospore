@@ -1,165 +1,199 @@
 # On-demand media (#84): decouple store quota from device capacity
 
 <!-- backlog: Stop the media split in the CE vault and `#de`; keep it for `#media` -->
-> ⚠ **SUPERSEDED IN PART — 2026-09-23** (`NWP-20260923-02`). See `docs/product-decisions.md`, *“the media split runs on `#media` only”*. **DECIDED, and BUILT 2026-10-05 (NEEDS-DEVICE): app-private data in the CE vault and `#de` stops being deferred, leaving the split running only in `#media`.** The seal walk is gated by scope, and whatever a vault or `#de` head still carries deferred is fetched onto the phone at every sign-in (`core/agent/media_heal.go`; *the heal may move to after landing: decided 2026-10-26, "a sign-in waits only for what must be on the phone when the user lands ..." in `docs/product-decisions.md`*); mediad then serves only what that fetch could not get. The work is the backlog row *“Stop the media split in the CE vault and `#de`”*. ~~Until that lands, the running code still defers CE as §1–§3 describe.~~ §1–§3 now describe `#media` only, plus the vault entries a sign-in could not fetch. The rest of this doc is the original design and is stale in places: for example, §4/§5’s `context=nowhere_media_file` mount was dropped in `NWP-20260901-01` (`core/agent/mediafs.go`), and user-media trees now defer at a 1 MiB floor, not §1’s ~8 MB (`NWP-20260829-30`, `core/agent/media_tier.go`). The worked example below — OrganicMaps’ maps as CE app data under `/data/user/N/app.organicmaps/files/` — describes the design as first built; on lynx those maps were found in `Android/data/<pkg>/files/` instead, which is `#media` and still defers. Goal 2 stands for `#media` only: once the decision is built, app-private CE data must fit on the device (*inference*, per the decision’s consequences). Goal 1’s premise (~4 MB/s, latency-bound) is recorded as stale: ~21 MB/s over four logins at the default worker count, with one 48-worker run at ~23 MB/s, in `NWP-20260828-16`.
 
-## Problem
+A profile's large media files stay in the encrypted store at sign-in. The phone lists each one with its real name,
+size and date, and fetches its bytes when an app reads it. The daemon `mediad` (`nowhere_agent mediad`, started by
+`nowhere_mediad.sh`) does this with FUSE overlays. The choice a person makes per app (Essential, Auto, On-demand) is
+described in [`129-media-tiers.md`](129-media-tiers.md).
 
-Managed-mode login is **latency-bound, not bandwidth-bound**. A cap-mode restore fetches every chunk with a
-presign round-trip to the gateway + an R2 GET; on a ~350 ms RTT link that is ~4 MB/s regardless of the local
-pipe (measured: 260 Mbps WiFi, still ~4 MB/s; RTT 187–609 ms). Profile `c` is a worked example: **891 MB of it
-is OrganicMaps `.mwm` offline maps** under `/data/user/N/app.organicmaps/files/`. Those maps are *CE app data*,
-restored in the exact phase that **gates login** → a ~2.5 GB, ~10-minute login for a profile whose *essential*
-working set (launcher, settings, small app state) is tens of MB.
+## Goals
 
-Two goals, one mechanism:
-1. **Fast login** — gate only on the essential set; never block login on bulk media.
-2. **Decouple store quota from device capacity** — a 250 GB store profile must be usable on a 64 GB phone; the
-   device holds a *cache* of media, not the whole thing (ties into the #82 storage warning).
+1. **Fast login.** A sign-in waits for what a session needs to start, not for bulk media.
+2. **Decouple store quota from device capacity.** A 250 GB store profile must be usable on a 64 GB phone; the device
+   holds a *cache* of media, not the whole thing.
 
-## Approach: deferred media + on-access FUSE cache (B) + eviction (C)
+Restoring the large files late, with no overlay, would meet the first goal and not the second. The second goal holds
+for shared storage only: app-private data is not served this way, so it must fit on the phone.
 
-Large, non-essential-at-login files are **classified as deferred media** and split out of the login-gating
-manifest. They are served through a **FUSE overlay** (`nowhere_mediad`) mounted over the app's media dir: reads
-of a not-yet-cached file lazily fetch its chunks from the store (reusing the agent's `getChunk`/cap path),
-decrypt, cache locally, and serve. Under storage pressure the cache is **evicted LRU** (re-fetchable), which is
-what decouples store size from device size.
+The measurement behind the first goal, July 2026: a profile of about 2.5 GB, 891 MB of it offline maps, took about
+10 minutes to sign in. Each chunk cost a round trip to the gateway and one to the store. With round trips of
+187–609 ms that gave about 4 MB/s on a 260 Mbps link. The agent now asks for read permissions in batches of up to 512
+chunks. In August 2026 four sign-ins of one profile restored 1.8 GB in 83–88 s, about 21 MB/s (`NWP-20260828-16`).
 
-The A/"background trickle" variant (restore deferred files late, no FUSE) is the fallback if B ever regresses;
-this doc specifies B because the Phase-0 spike proved it viable (below).
+## What is deferred
 
-## What the Phase-0 spike PROVED (2026-07-02, FP3, enforcing) — see memory `fuse-media-spike-84`
+The save decides, file by file (`classifyTier` in `core/agent/media_tier.go`). It defers a file when the scope
+defers, no rule forbids it, and the file is in a media folder and at least as large as that folder's floor. The files
+of an app set to Essential are not deferred, up to the profile's own size limit for them. Any other large file stays
+in the sign-in set: a wrong guess may make a sign-in slower, never break it.
 
-- Kernel FUSE works; app `/data` is a **slave** of the global mount namespace, so a mount made globally
-  **propagates into app namespaces** (mount-over-app-data is viable).
-- A loopback FUSE **mounts + serves reads at 345 MB/s** after a small `go-fuse` patch: the Android kernel sends
-  `FUSE_CANONICAL_PATH` (opcode **2016**), which stock go-fuse *drops* (never replies) → the read wedges forever.
-  Fix = reply `-ENOSYS`, serialized (`req.serializeHeader(0)` before `ms.write`). Loopback throughput is a
-  non-issue; the store fetch is the only real latency (same as A).
-  The patch is pinned by `core/agent/third_party/go-fuse/fuse/nowhere_patch_test.go` (NWP-20261016-31); a re-vendor
-  or go-fuse bump must keep that test passing.
-- **SELinux is solved cleanly** — WITHOUT touching `app_data_file`. Serve files with our OWN type
-  `nowhere_media_file` + `mlstrustedobject` (so any per-app MLS category `s0:cN` can read the `s0` file, the same
-  MLS-bridge the login socket uses), mount `context=nowhere_media_file`, and `allow appdomain
-  nowhere_media_file:{dir,file} r_*_perms`. The policy **compiles with no neverallow violation** (`m
-  selinux_policy` clean). This sidesteps the `app_data_file:filesystem associate` wall entirely.
-- Remaining confirmation (rides the next real image build): an actual app reading a store-served file *through*
-  the mount under enforcing. Every layer it depends on already checks out.
+| Folder | Floor |
+|---|---|
+| any `files/` folder, such as `Android/data/<pkg>/files/` | 8 MiB |
+| `Download/`, `DCIM/`, `Movies/`, `Music/` and `Pictures/` at any depth, and `Android/media/` | 1 MiB |
 
-## Components
+`files/` is tested first, because an app keeps small state files there beside its downloads. In the other folders a
+file of a few MB is a photo. A browser import into a new profile defers every file of 1 MiB or more, in any folder;
+a browser upload into an existing profile defers every file. The save keeps such a file deferred while it is not on
+the phone. Once it is, the table decides; outside its folders the save defers the file again only from 8 MiB up
+(`redeferTier`).
 
-### 1. Classification — what defers
-A policy decides deferred vs essential. First cut: **size ≥ `NOWHERE_MEDIA_MIN` (~8 MB)** in known media
-subtrees — app `files/` (maps/model blobs), `Download/`, `DCIM/`, large caches — with an explicit **deny-list**
-so nothing login-critical (launcher layout, keystores, account DBs) is ever deferred. Classification runs at
-**seal time** (the agent already walks the tree) and is recorded in the manifest, so restore/login know the
-split without re-deciding.
+**Never deferred by the save**, whatever the size (`mediaDeferForbidden`; the browser applies no such list):
 
-### 2. Two-tier manifest
-Extend the CDC manifest with a `Tier` per file/chunk: `essential` | `deferred`. The existing phases (CE / DE /
-media) stay; `deferred` is orthogonal — a large CE app file can be `deferred`. Old manifests (no `Tier`) read as
-all-`essential` (back-compat, like the vault `omitempty` fields).
+- databases, settings and keys: `databases/`, `shared_prefs/` and `no_backup/` folders, and `.db`, `.db-wal`,
+  `.db-shm`, `.keystore`, `.jks`, `.p12` and `.pem` files;
+- code: `.so` files, package files (`.apk`, `.apks`, `.xapk`, `.apkm`) in an app's private storage, and `il2cpp/`
+  folders, which hold a game engine's start-up data;
+- `logs/` folders, and the folder where an On-demand app's data is parked.
 
-### 3. Login gates on essential only
-`roamInStreaming` / roamd restore the `essential` tier synchronously (what gates the login verdict). Deferred
-files are **not fetched at login**; instead the daemon mounts the FUSE media overlay over their dirs so they
-appear present (stubs backed by the store). Login → seconds, independent of RTT/bandwidth.
+The list holds files that break as a stub even when the fetch works, with `il2cpp/` as the one recorded exception
+(decided 2026-10-20). An app that loads a library through the overlay crashes at every start, and the worker may read
+an overlay but not write through it.
 
-### 4. `nowhere_mediad` — the FUSE media daemon
-A new su:s0→dedicated-domain daemon (Go, reusing the agent's chunk/crypto/cap code; go-fuse vendored + the
-CANONICAL_PATH patch). Per roamed session it mounts `context=nowhere_media_file` over each deferred-media dir.
-On `open`/`read` of an uncached file it fetches the file's chunks (manifest-driven), decrypts, writes them to
-the **local media cache** (CE storage, per-user), and serves. `getattr` reports the app's uid + the real size so
-DAC + app expectations hold. Read-ahead / fetch-whole-file-on-first-open avoids per-`read()` round-trips (a map
-DB does random reads; serving them one network RTT at a time would ANR — fetch the file on first open).
+### Only shared storage defers
 
-### 5. Sepolicy (validated shape)
-```
-type nowhere_media_file, file_type;
-typeattribute nowhere_media_file mlstrustedobject;
-allow nowhere_media_file self:filesystem associate;
-allow appdomain nowhere_media_file:dir r_dir_perms;
-allow appdomain nowhere_media_file:file r_file_perms;
-# + the daemon's own domain: mounton / filesystem { mount relabelfrom relabelto } on nowhere_media_file
-```
-Ships in `core/vendor-common/sepolicy/`. A dedicated `nowhere_mediad` domain replaces the spike's su:s0.
+The split runs on `#media` only (decided 2026-09-23, `NWP-20260923-02`; `scopeDefersMedia`). App-private data, in the
+vault and in `#de`, is not deferred, because a private file can be a library, a log or a write-ahead log that its app
+needs at once. All but one of the harms recorded by then came from such files in the vault. The accepted cost: this
+data must fit on the phone, and each GB of it that a sign-in restores adds about 45–50 s (an estimate from the
+August 2026 rate, not a measurement).
 
-### 6. Cache + eviction (C)
-The local media cache is a CE-per-user dir of fetched files (or chunk blobs). A background reaper evicts **LRU
-deferred-media** when `/data` usage crosses the #82 threshold (evicted = local delete; still in the store →
-re-fetched on next read via the FUSE path). Essential data and any unsealed local change are never evicted. This
-is the "250 GB store on a 64 GB phone" property.
+An older save, a restored snapshot, a copied profile or a phone on an older build can still put deferred entries into
+a vault or `#de` head. Every sign-in deals with them (`core/agent/media_heal.go`):
 
-### 7. Seal safety (#72 interplay)
-The seal's file-walk MUST treat a **deferred, not-yet-cached** (or evicted) file as **present-in-the-store, not
-deleted** — otherwise the next seal drops it. Concretely: the seal reads the manifest's deferred set and carries
-those entries forward unchanged unless the app actually wrote the file (detected via the FUSE write path / a
-dirty flag). The #72 per-phase restore receipt already refuses sealing an incomplete phase; deferred media must
-extend that so "not fetched" ≠ "lost."
+- `#de`: fetched inside the sign-in, because `mediad` does not serve that scope.
+- The vault, for an app the profile keeps: fetched inside the sign-in.
+- The vault, for any other app: served on demand, and written to the phone in the background once the session is open
+  (`core/agent/media_heal_late.go`, `NWP-20261202-17`; not yet checked on a phone).
 
-### 8. Lifecycle
-Mount at login (after the essential restore, before handing off the session); unmount at logoff-reap and at
-cold-lock (before the CE key is evicted); survive resumable-cold (remount on resume). Never leave a stale mount
-(the reap watcher already tears sessions down; add mediad unmount to that path). **Never** blanket-abort
-`/sys/fs/fuse/connections` (it kills Android's own emulated-storage FUSE — cost a live session in the spike).
+The fetches inside a sign-in share one 40-minute deadline and leave 1 GiB free. A file that cannot be fetched stays
+deferred and is never dropped. On a Pixel 7a (build 2026100505, 2026-10-05) a sign-in fetched the vault's deferred
+files, and the next save deferred nothing in the vault while `#media` and `#apps` still deferred. After a snapshot
+was restored on the same phone (test build 2026100506, 2026-10-05), the next sign-in fetched 17 files, 703 MB, in
+42 s. What is left is in the `docs/backlog.md` row *"Stop the media split in the CE vault and `#de`; keep it for
+`#media`"*.
 
-## Phasing
+The `#apps` scope uses the same manifest record for the packages of On-demand and Auto apps. They come from an
+explicit list (`NOWHERE_DEFER_LIST`), not from the rules above; see
+[`app-persistence-ondemand.md`](app-persistence-ondemand.md).
 
-- **P0 — viability spike: DONE** (mount/read + go-fuse patch + sepolicy compiles + APK). Final app-read
-  confirmation rides the next image build.
-- **P1** — classification + two-tier manifest in the agent (seal-side); back-compat for old manifests. Unit
-  tests. No behavior change at login yet.
-- **P2** — login restores `essential` only; deferred files left to the media path. Prove login-time drops to
-  seconds on `c` (essential set only).
-- **P3** — `nowhere_mediad` FUSE daemon + `nowhere_media_file` sepolicy (dedicated domain) + mount lifecycle in
-  roamd/reap. On-access fetch + local cache. Prove OrganicMaps opens a map that streams from the store.
-- **P4** — seal safety for deferred/evicted files (#72 extension). Prove a logoff after using maps doesn't drop
-  the un-opened ones.
-- **P5 — DONE** (DIA-20260705-84, PR #298): eviction under storage pressure (#82 tie-in). The fetch cache is
-  per-session (inside the ephemeral roamed user, wiped at logoff by reap), so P5 only needs to bound it *within*
-  a session and offer a manual reclaim — not a persistent LRU across sessions.
-  - **Auto-eviction** (`mediaServer.evictCache`, `media_server.go`): approx-LRU (oldest-mtime-first) purge, run only
-    when free space on `/data` falls below `mediaCacheFreeFloor()` (2 GiB by default; `NOWHERE_MEDIA_CACHE_MIN_FREE`
-    bytes overrides, 0 disables it) or the cache exceeds `mediaCacheCap()` (no cap by default; `NOWHERE_MEDIA_CACHE_MAX`
-    bytes sets one; a fixed 2 GiB cap threw away maps on phones with room to spare, see the `mediaCacheCap` comment).
-    Hooked after each whole-file / range fetch, throttled to one scan / 15s. Evicts only **complete** cache entries
-    (never the `.under/` seal binds, nor any `.part`/`.have` pair, idle or not — deleting a `.part` under an active
-    chunk write would strand the write and lie in `.have`). Deleting a file mid-read is safe (the fd holds the
-    inode; the next access re-fetches from the store). A re-fetch gets a fresh mtime, so hot files self-protect.
-  - **"Free up space"** (Profile → Storage → What's using space, the "Streamed maps and photos" row's Clear): manual
-    purge. `FREE-MEDIA-CACHE` daemon verb → roamd `freemedia` op deletes the COMPLETE cache entries only (top-level
-    regular files named exactly 64 lowercase hex, mediad's own eviction rule) from BOTH caches, the CE vault's
-    `.nowhere-media` and the `#media` scope's `.nowhere-media-ext`, and reports the bytes freed; the button toasts
-    *Freed X MB* and the screen measures again. In each cache it keeps `.deleted` (that scope's tombstone list: removing
-    it would bring every file deleted this session back at the next sign-in), `.fetch-*` temps, `.part`/`.have` pairs (a
-    range fetch's partial file and its chunk map: mediad may be filling one, and one a read left partial stays until a
-    later read completes it or the session ends) and `.under/` (`NWP-20261015-20`). Until `NWP-20261016-49` it purged
-    `.nowhere-media` alone, which since `NWP-20260923-02` (the vault defers almost nothing) freed close to nothing, and
-    the row was then set to 0 rather than measured again.
-  - **What the row counts** (`storage_breakdown.go`, `CacheBytes`): both caches minus their `.under/` dirs. Each
-    `.under/<leaf>` is mediad's bind of an overlaid dir, so it holds the user's REAL files (pinned and prefetched media,
-    app write-backs, an overlaid dir's own contents) and is the only place the walk can see them, the overlay at the
-    real path being another filesystem. The breakdown counts each such file on its app's row (`Android/data|media|obb/<pkg>`,
-    a CE `<pkg>/`) or in "Your photos, videos and files" (`NWP-20261016-49`), so the total is unchanged. The chooser's
-    own CE, `Android/data` and `Android/obb` data outside its holds gets no row there, and its `Android/media` dir,
-    which it does not write, counts whole on a chooser row, both as at its real path. A `.part` counts by the blocks it
-    occupies, never more than its size: `initPart` makes it SPARSE at the whole file's size and `ensureRange` fills it
-    chunk by chunk, a read of fewer than `prefetchTriggerChunks` chunks neither completes nor prefetches it
-    (OrganicMaps' startup header read leaves one per map), and Clear keeps it, so at its apparent size the row showed,
-    after a Clear as before it, gigabytes the phone does not hold (`NWP-20261016-49`).
-  - User-controlled offline media (pin-to-essential + a device budget) is a separate follow-up (#108) — this P5
-    is the *automatic* storage-pressure guard, not the user preference.
-- **P6** — prove the full loop on FP3 with `c`: seconds-login, maps stream on demand, evict + re-fetch, seal-safe.
+## The record in the manifest
 
-## Risks / open
+A scope's manifest (`chunkManifest` in `core/agent/main.go`) holds the chunks of the sign-in set and, apart from
+them, `Deferred`: a map from path to the file's chunks, their sealed and plain sizes, its size, mode, modification
+time and tier. A sign-in restores only the first part. A manifest without `Deferred` is restored whole.
 
-- **First-`open` latency spike** — fetching a whole map file on first open still pays the store round-trips;
-  acceptable (one-time, backgroundable with a progress affordance) but must not ANR the app (fetch off the FUSE
-  read thread; return EAGAIN/block with a bounded deadline).
-- **Offline reads** — an uncached deferred file read while offline must fail gracefully (EIO the app can handle,
-  or a "not downloaded" state) rather than hang.
-- **Write-back** — if an app *writes* into a deferred dir, the FUSE must persist it to the backing + mark it
-  dirty so the seal captures it. Read-mostly media (maps) is the common case; handle writes correctly anyway.
-- **Per-app mounts** — `context=` is one label per mount; multiple apps ⇒ per-app-dir mounts (fine, more mounts).
-- **Endospore parity** — GrapheneOS sepolicy differs; the `nowhere_media_file` shape must be re-validated on lynx
-  (E.5x).
+Small files in `DCIM`, `Pictures`, `Movies`, `Music`, `Download` and `Android/media` are part of the sign-in set, but
+they land in the background once the session is open ([`129-media-tiers.md`](129-media-tiers.md)). That split does not
+touch `Deferred`.
+
+## How a deferred file is served
+
+`mediad` reads the heads of the vault and of `#media`. For each folder with deferred files it binds the real folder
+to a hidden path and mounts an overlay over the real one (`serveMediaScope`). One overlay serves a folder and
+everything below it. All of one app's media under `Android/media/<pkg>` is one mount, so that the app can move a file
+from one of its folders to another. An app's view of `/data` follows the global mount namespace, so the overlay
+appears in it.
+
+| An app | What happens |
+|---|---|
+| lists the folder, reads size or date | the manifest answers; nothing is fetched |
+| reads | only the chunks that cover the read are fetched, about 1 MiB each. From the second chunk on, the rest of the file follows in the background |
+| reads while the store cannot be reached | the read fails with an I/O error when the fetch times out |
+| reads a chunk that is damaged in the store | an I/O error, at once for the rest of the session; the background fetch skips the chunk |
+| deletes | the file is gone at once, and a tombstone makes the next save drop it. If the tombstone cannot be written, the delete fails |
+| creates, renames or writes over it | the stored file gives way only after the new file is on the phone. An append, a read-write open or a change of size or mode fetches the old bytes first; a cut to zero does not |
+| changes its owner or time | nothing is fetched and nothing is kept |
+| renames or moves the file itself inside the overlay | the rename fails with "not found", because the real folder does not hold the file yet; nothing is lost |
+
+A file saved without the plain sizes of its chunks is fetched whole when it is opened (`rangeable`). That was the
+first design for every file. It made a map app, which opens every map at start, fetch about 2.9 GB again in each
+session (measured 2026-07-03).
+
+While a whole file is being fetched, the phone shows a "Loading" notification (`GET-MEDIA-STATUS`).
+
+### Labels, owners and the kernel
+
+- The overlay keeps the platform's `fuse` label, the one `/storage` has, which apps may read and write. The first
+  design put one fixed label on the mount. Apps could read through it, but Android's MLS rule refused every new file
+  (`NWP-20260901-01`). On a Pixel 7a (build 2026090103, 2026-09-01) a browser download into a folder with deferred
+  files completed and survived a save.
+- A new file gets the owner of the tree around it and the mode the app asked for (`fixNew`).
+- On Endospore `mediad` has its own SELinux domain, `endospore_mediad`, the only Nowhere domain with
+  `CAP_SYS_ADMIN`. On Diaspore it runs as `su:s0`.
+- FUSE passthrough is off. With it, a 6.18 kernel refused every new file in an overlaid folder
+  (`NWP-20261113-44`).
+- Android's kernel sends `FUSE_CANONICAL_PATH` (opcode 2016), which stock go-fuse never answers, so a read hangs. The
+  vendored copy answers `-ENOSYS`. `core/agent/third_party/go-fuse/fuse/nowhere_patch_test.go` pins the patch; a
+  go-fuse update must keep that test passing.
+- The overlay is not the slow part: a plain loopback mount read at 345 MB/s (measured 2026-07-02, Fairphone 3).
+
+## The cache
+
+Fetched bytes are in the signed-in user's private storage and go with the session at sign-out. The vault's cache is
+`.nowhere-media`, the one of shared storage is `.nowhere-media-ext`, both in the chooser's files folder.
+
+| Entry | What it is |
+|---|---|
+| a name of 64 hex digits | a whole fetched file; the name is a hash of its chunk list |
+| `.part` with `.have` | a file fetched in part, and which of its chunks are there |
+| `.fetch-*` | a whole-file fetch in progress |
+| `.deleted` | the tombstones |
+| `.under/` | the hidden binds: the user's real files, not cache |
+
+- **Eviction** (`evictCache`) runs when a whole file has landed, at most once in 15 seconds. It deletes whole fetched
+  files, oldest first, while `/data` has less than 2 GiB free (`NOWHERE_MEDIA_CACHE_MIN_FREE`, 0 turns this off) or
+  the cache is over an optional cap (`NOWHERE_MEDIA_CACHE_MAX`, none by default). It does not touch the file that just
+  landed or a file fetched in part. There is no fixed cap, because one of 2 GiB threw away maps on phones with room to
+  spare. An app that has an evicted file open can read on; the next open fetches it again.
+- **Clear** on the "Streamed maps and photos" row (Profile > Data > What's using space) deletes the whole fetched
+  files of both caches, and the screen measures again. It keeps everything else in the table: without the tombstones,
+  every file deleted in this session would come back at the next sign-in. "Free on this phone" on a folder's row does
+  the same for that folder. Neither deletes anything from the store.
+- **The row counts** both caches without `.under/` (`storage_breakdown.go`). The real files under `.under/` count on
+  their app's row or with the user's own files. A `.part` counts by the blocks it uses, because it is created sparse
+  at the file's full size.
+
+## Saving
+
+A save must read "not on the phone" as "still in the store", never as "deleted" (`pushProfile`, `walkChunks`).
+
+- A file that still defers and is on the phone unchanged keeps its record. Nothing is read or uploaded.
+- A deferred file that the walk does not find is carried into the new manifest with its chunks. It is dropped only
+  when it is known to be deleted (a tombstone), when the person switched its app off, or when its path does not roam
+  (an app's cache, a staging folder).
+- A file that an app wrote is a real file. It is saved like any other, and the rules above decide again.
+- A periodic save runs with the overlays mounted. It reads an overlaid folder through its hidden bind, which `mediad`
+  names in `media-unders`, so it never fetches a deferred file. If a bind is missing, the folder is skipped and its
+  records are carried. If the mount table cannot be read, the save fails.
+
+`NOWHERE_ONDEMAND_MEDIA=0` turns the split off, and for `#media` it turns the carry off with it: a save then drops
+every deferred file that is not on the phone. Do not set it for a profile that has deferred files.
+
+## Lifecycle
+
+- **Start.** `mediad` starts after the last step of a sign-in and after a cold lock is resumed. A periodic save
+  starts it again if it has stopped. It does not start for a session without a stored profile, or while a sign-out, a
+  switch of profile or a cold lock runs, and it serves nothing for a profile tied to another phone.
+- **The Gallery.** When the overlays are up, and when files land in the background, the session runs a media scan, so
+  that the Gallery lists files that are still in the store. The scan opens each file and so fetches part of it. A
+  switch on the Offline media screen, off by default, makes this scan wait for an unmetered network.
+- **Sign-out.** The apps are stopped, then `mediad`. The worker unmounts every overlay and checks the mount table
+  before the last save reads the real folders. If an overlay stays mounted, the sign-out is refused and the session
+  is kept.
+- **Cold lock.** The overlays are unmounted before the user is stopped, so that the storage key can be evicted.
+- **Never** abort everything under `/sys/fs/fuse/connections`: Android's own shared storage is one of those
+  connections.
+
+## Open work
+
+These are rows of `docs/backlog.md`:
+
+- *"Stop the media split in the CE vault and `#de`; keep it for `#media`"*
+- *"Download after a roam: deleted files come back as stubs, and the Files app renders EVERY entry twice"*: a file
+  that is deleted while its real bytes are on the phone leaves no tombstone and can come back at the next sign-in.
+- *"After a slow-network spell the session's offline-media prefetch never recovers: every attempt times out on its
+  cap request until the session ends"*
+- *"`mediaKeepEagerDirs` is one hardcoded `/il2cpp/`"*: whether other game engines need an entry on the never-defer
+  list.

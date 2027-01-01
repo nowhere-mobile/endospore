@@ -81,7 +81,7 @@ final class SweepKickCheck {
         return v;
     }
 
-    /** The device side of {@link #run}: the clock, the reads and the one re-kick. */
+    /** The device side of {@link #run}: the clock, the reads, the free and the one re-kick. */
     interface Io {
         /** A monotonic clock in ms (elapsedRealtime on the device). */
         long now();
@@ -92,6 +92,9 @@ final class SweepKickCheck {
         String passReply();
         /** GET-SWEEP, bounded; any failure returns "" or null. */
         String sweepReply();
+        /** NWP-20270107-13: frees a service the system holds restarting with no process, just before the re-kick: the
+         *  same start would only wait there. Never stops a service that has a process. Must not throw. */
+        default void free() {}
         /** Sends the same start once more. */
         void rekick();
         void log(String line);
@@ -123,6 +126,7 @@ final class SweepKickCheck {
             if (v == Verdict.GIVE_UP) { io.log(LINE_GAVE_UP); return v; }
             if (!io.current()) return null;
             io.log(LINE_REKICK);
+            io.free();
             io.rekick();
             kickedAt = io.now();
             attempt++;

@@ -19,7 +19,8 @@ TERM) is slow, and a 10 s bound failed a passing test there. The stubs' own wait
 a slow test never finds a stub child gone early. A wait for a child that a request holds open ends at once when the
 request has answered (wait_started). A wait on a signing session, for its child's start byte or for its end, can still
 cost a full START_WAIT. A --mutate copy runs the whole suite and is bounded at 300 s (CHILD_TIMEOUT); a conviction
-slower than half of that and than SLOW_FACTOR times the pass's baseline fails the pass (slow_conviction).
+slower than half of that, than SLOW_FACTOR times the pass's baseline and than SLOW_PEER times the pass's median
+conviction fails the pass, once every copy is judged (slow_conviction, slow_lines).
 
 The sign stub never writes the passphrase: only its sha256, whether stdin is a tty, whether /dev/tty opens, its
 environment's names and its ancestor chain. A test session runs only when the test marks the server private.
@@ -28,6 +29,7 @@ environment's names and its ancestor chain. A test session runs only when the te
 import base64
 import contextlib
 import datetime
+import errno
 import io
 import hashlib
 from html import escape as html_escape
@@ -42,6 +44,7 @@ import shutil
 import signal
 import socket
 import stat
+import statistics
 import subprocess
 import sys
 import tempfile
@@ -283,14 +286,17 @@ echo "ota-release-check: $2: the release signature does not verify"; exit 1
 """
 
 # The canary's OTA (NWP-20261224-15). The stub e4-ota-publish.sh records its argv (fields split by \x1f), its
-# environment's NAMES and each call, then prints the lines of $FIX/ota.mode. It never prints the store conf.
+# environment's NAMES, each call and its device in $FIX/ota.order, then prints the lines of $FIX/ota.mode.<dev>, or of
+# $FIX/ota.mode when the device has none. It never prints the store conf.
 OTA_STUB = r"""#!/bin/bash
 ( IFS=$'\x1f'; printf '%s\n' "$*" ) > "$FIX/ota.argv"
 compgen -e | sort > "$FIX/ota.env"
 echo x >> "$FIX/ota.calls"
 echo $$ > "$FIX/ota.pid"
 dev=$2; zip=$3; ver=$4; base=$(basename "$zip")
-mode=$(cat "$FIX/ota.mode")
+echo "$dev" >> "$FIX/ota.order"
+modef=$FIX/ota.mode; [ -e "$modef.$dev" ] && modef=$modef.$dev
+mode=$(cat "$modef")
 if [ "$mode" = block ] || [ "$mode" = hang ]; then
   exec 3<>"$FIX/ota.fifo"; printf x >&3
   i=0; while [ ! -e "$FIX/release" ] && [ $i -lt 200 ]; do sleep 0.05; i=$((i+1)); done
@@ -1737,6 +1743,21 @@ class DeskTest(unittest.TestCase):
         self.assertTrue(desk.parse_sign_line("sign-release: tokay " + desk.SIGN_FAILED, ["lynx", "tokay"], st, now=b))
         self.assertEqual(st["times"]["tokay"], {"end": b})
 
+    def test_sign_lines_of_devices_signed_at_once(self):
+        """NWP-20261224-40: sign-release.sh signs up to four devices at once, so their lines interleave."""
+        devs = ["husky", "lynx", "tokay"]
+        st = {"devices": dict.fromkeys(devs, "waiting")}
+        for line in ("sign-release: 3 device(s), 3 at once; each one's full output is in /r/sign-<device>.log",
+                     "== lynx: finalize (BUILD_DATETIME 1) ==", "== lynx: generate-release ==",
+                     "== husky: finalize (BUILD_DATETIME 1) ==", "== tokay: finalize (BUILD_DATETIME 1) =="):
+            desk.parse_sign_line(line, devs, st, now="a")
+        self.assertEqual(st["devices"], dict.fromkeys(devs, "signing"))
+        for line in ("== tokay RELEASE DONE -- /r ==", "== husky: make-web-package ==",
+                     "sign-release: lynx FAILED (exit 1); the other devices go on. The end of /r/sign-lynx.log:",
+                     "    lynx |   husky FAILED", "sign-release: lynx ended after 3 min"):
+            desk.parse_sign_line(line, devs, st, now="b")
+        self.assertEqual(st["devices"], {"husky": "signing", "lynx": "failed", "tokay": "signed"})
+
     def write_sign_rec(self, rec):
         write(self.state + "/results/%s/sign.json" % BN, json.dumps(rec))
 
@@ -1779,7 +1800,7 @@ class DeskTest(unittest.TestCase):
     def test_parsed_strings_are_in_sign_release(self):
         text = read(os.path.join(REPO_ROOT, "editions", "endospore", "build", "sign-release.sh"))
         for lit in (desk.SIGN_PROMPT, desk.SIGN_WRONG, desk.SIGN_FINALIZE, desk.SIGN_DONE, desk.SIGN_FAILED,
-                    desk.SIGN_SIGNED, "IFS= read -rs PW", 'echo "== $DEV: finalize', 'echo "== $DEV RELEASE DONE',
+                    desk.SIGN_SIGNED, "IFS= read -rs PW", 'say "== $DEV: finalize', 'say "== $DEV RELEASE DONE',
                     'echo "sign-release: $DEV FAILED', 'echo "  $DEV signed"', 'echo "  $DEV FAILED"',
                     "trap 'sweep 129 HUP' HUP", "trap 'sweep 143 TERM' TERM"):
             self.assertIn(lit, text, lit)
@@ -2867,6 +2888,93 @@ exit "$rc"
                              (409, {"error": desk.PUB_WORDS["dry not clean"]}), text)
         self.assertEqual([c[1] for c in self.pub_calls()], ["dry"] * 6, "a push ran without a clean dry run")
 
+    DOCS_HEAD = "[publish] !! 2 file(s) under docs/ with no row in ci/publish-docs.tsv -- not classified:"
+    SCAN_HEAD = "[publish] !! potential secrets at 3 place(s) -- REVIEW before publishing (file:line):"
+
+    def flagged_dry(self, text):
+        """One dry run whose source half prints text. -> (the stored source record, the page after its Source line)."""
+        bn, v = self.NEW
+        self.pub_outputs(bn, v, src=text)
+        self.assertEqual(self.pub_post(bn, "dry")[0], 202)
+        page = self.page_of(bn)
+        self.assertEqual(page.count("<p>Source: "), 1)
+        return self.pub_rec(bn)["dry"]["source"], page.split("<p>Source: ", 1)[1].split("</p>", 1)[1]
+
+    def test_publish_flagged_places(self):
+        self.pub_fixture()
+        docs = ["docs/new-a.md", "docs/new-b.md"]
+        hits = ["core/a.go:12", "core/b.txt:7 (email address)", "core/c.zip!inner/d.key"]
+        src, after = self.flagged_dry("\n".join(
+            [self.DOCS_HEAD] + ["    " + p for p in docs]
+            + ["[publish] docs: published 40, held back 9, unclassified 2; links OK", self.SCAN_HEAD]
+            + ["    " + p for p in hits]
+            + ["[publish] export tree: 3 file(s)", "    export-one.md", "    export-two.md", ""]))
+        self.assertEqual(src["flagged"], [{"head": self.DOCS_HEAD, "places": docs},
+                                          {"head": self.SCAN_HEAD, "places": hits}])
+        self.assertIs(src["clean"], False)
+        want = [self.DOCS_HEAD] + docs + [self.SCAN_HEAD] + hits
+        for private in (False, True):   # a login that may only read sees the same lists
+            self.srv.private = private
+            page = self.page_of(self.NEW[0])
+            after = page.split("<p>Source: ", 1)[1].split("</p>", 1)[1]
+            at = [after.find(desk.html.escape(w)) for w in want]
+            self.assertNotIn(-1, at, "a place or its header is not on the page")
+            self.assertEqual(at, sorted(at), "a place is not under its own header")
+            self.assertNotIn("export", after.split("<p>Images: ")[0])
+            self.assertIn("Details of the dry run", after)
+            self.assertNotIn("id=gt", page)
+            self.assertNotIn("pubpush()\"", page)
+
+    def test_publish_flagged_escape_and_cap(self):
+        self.pub_fixture()
+        odd = 'docs/<b>&"x".md'
+        twenty, more = ["core/t%02d.go:1" % i for i in range(20)], ["core/m%02d.go:1" % i for i in range(21)]
+        heads = ["[publish] !! <one>:", "[publish] !! two:", "[publish] !! three:"]
+        src, after = self.flagged_dry("".join(
+            "%s\n%s" % (h, "".join("    %s\n" % p for p in ps)) for h, ps in zip(heads, ([odd], twenty, more))))
+        self.assertEqual([f["places"] for f in src["flagged"]], [[odd], twenty, more])
+        self.assertIn("docs/&lt;b&gt;&amp;&quot;x&quot;.md", after)
+        self.assertIn("[publish] !! &lt;one&gt;:", after)
+        self.assertNotIn("<b>&", after)
+        self.assertNotIn("<one>", after)
+        second, third = after.split(heads[1], 1)[1].split(heads[2], 1)
+        self.assertEqual(re.findall(r"core/t[0-9]+\.go:1", second), twenty)
+        self.assertNotIn(" more<", second)
+        self.assertEqual(re.findall(r"core/m[0-9]+\.go:1", third), more[:20])
+        self.assertEqual(re.findall(r"\+[0-9]+ more", third), ["+1 more"])
+
+    def test_publish_flagged_old_record(self):
+        self.pub_fixture()
+        bn = self.NEW[0]
+        self.flagged_dry(self.SCAN_HEAD + "\n    core/a.go:12\n")
+        rec = self.pub_rec(bn)
+        self.assertEqual(rec["dry"]["source"].pop("flagged")[0]["places"], ["core/a.go:12"])
+        good = {"head": "[publish] !! kept:", "places": ["core/kept.go:3"]}
+        for flagged in (None, "core/a.go:12", 7, {"head": "x"},
+                        ["core/a.go:12", {"places": ["core/a.go:12"]}, {"head": 1, "places": ["core/a.go:12"]},
+                         {"head": "h", "places": "core/a.go:12"}, {"head": "h", "places": ["core/a.go:12", 1]},
+                         {"head": "h"}, good]):
+            if flagged is not None:   # None: the record of a Desk before the field
+                rec["dry"]["source"]["flagged"] = flagged
+            write(self.state + "/results/%s/publish.json" % bn, json.dumps(rec))
+            page = self.page_of(bn)
+            self.assertIn("<p>Source: <span class=fail>%s</span></p>" % desk.html.escape(self.SCAN_HEAD), page)
+            self.assertNotIn("core/a.go:12", page, flagged)
+            self.assertEqual("core/kept.go:3" in page, isinstance(flagged, list), flagged)
+
+    def test_publish_flagged_parser(self):
+        def flagged(*lines):
+            return [(f["head"], f["places"]) for f in desk.parse_source_dry(0, "\n".join(lines))["flagged"]]
+        a, b = "[publish] !! a:", "[publish] !! b:"
+        self.assertEqual(flagged(a, b, "    x:1 \t", "    x:1"), [(a, []), (b, ["x:1", "x:1"])])
+        for end in ("     deeper", "   shallow", "    \ttab", "", "    ", "[publish] ABORT: stop"):
+            self.assertEqual(flagged(a, "    x:1", end, "    y:2"), [(a, ["x:1"])], repr(end))
+        for text in (self.SRC_CLEAN, "    x:1\n" + self.SRC_CLEAN + "    y:2\n"):
+            r = desk.parse_source_dry(0, text)
+            self.assertEqual((r["clean"], r["flagged"], r["blocks"], r["refusal"]), (True, [], [], ""))
+        r = desk.parse_source_dry(1, self.SRC_CLEAN + "[publish] ABORT: stop\n" + a + "\n    x:1\n")
+        self.assertEqual((r["clean"], r["docs"], r["scan"], r["blocks"], r["refusal"]), (False, "0", True, [a], a))
+
     def test_publish_commit_binding(self):
         self.pub_fixture()
         bn, v = self.NEW
@@ -2909,6 +3017,92 @@ exit "$rc"
         self.assertIn(b"pid 4242 act_runner", d)
         self.assertIn(html_escape(desk.PUB_WORDS["guard"]), self.page_of(bn))
         self.assert_no_worktree()
+
+    # NWP-20270107-10: the page's reload tag, when what runs changes between the first section and the last.
+    RELOAD_TAG = "<meta http-equiv=refresh content=10>"
+
+    def run_kinds(self):
+        """-> [(kind, start, end)]: the six kinds of run, set and cleared by hand for BN."""
+        def var(name, value):
+            self.addCleanup(setattr, desk, name, None)
+            return name, lambda: setattr(desk, name, value), lambda: setattr(desk, name, None)
+
+        def build(state):
+            return lambda: desk.save_build(BN, {"lynx": {"state": state}})
+        # The GET's own tick would start the queued device.
+        self.addCleanup(setattr, desk, "build_tick", desk.build_tick)
+        desk.build_tick = lambda: None
+        return [var("ACTIVE_BN", BN), var("ACTIVE_PUB", BN), ("build", build("queued"), build("failed")),
+                var("ACTIVE_OTA", (BN, "lynx")), var("ACTIVE_INSTALLER", (BN, "lynx")), var("ACTIVE_R2", BN)]
+
+    def before_the_last_section(self, act):
+        """act() runs while a page is drawn, just before bump_section, its last section."""
+        real = desk.bump_section
+        self.addCleanup(setattr, desk, "bump_section", real)
+
+        def wrapped(*a):
+            act()
+            return real(*a)
+        desk.bump_section = wrapped
+
+    def test_reload_tag_when_a_run_ends_while_the_page_is_drawn(self):
+        now = []
+        self.before_the_last_section(lambda: now[0]())
+        for kind, start, end in self.run_kinds():
+            with self.subTest(kind):
+                now[:] = [end]
+                start()
+                self.assertIn(self.RELOAD_TAG, self.page(), "a page drawn while the run ended never reloads")
+                self.assertNotIn(self.RELOAD_TAG, self.page(), "the page reloads with nothing running")
+
+    def test_reload_tag_when_a_run_starts_while_the_page_is_drawn(self):
+        now = []
+        self.before_the_last_section(lambda: now[0]())
+        for kind, start, end in self.run_kinds():
+            with self.subTest(kind):
+                now[:] = [start]
+                try:
+                    self.assertIn(self.RELOAD_TAG, self.page(), "a page drawn while the run started never reloads")
+                finally:
+                    end()
+
+    def test_reload_tag_absent_when_nothing_runs(self):
+        self.assertNotIn(self.RELOAD_TAG, self.page())
+
+    def test_reload_shows_a_refused_push(self):
+        self.pub_fixture()
+        bn, v = self.NEW
+        write(self.fix + "/guard.dry.rc", "1")
+        self.pub_outputs(bn, v)
+        self.srv.private = True
+        self.assertEqual(self.pub_post(bn, "dry")[0], 202)
+        self.assertNotIn(self.RELOAD_TAG, self.page_of(bn))
+        go, ended = threading.Event(), []
+
+        def held():
+            go.wait(START_WAIT)
+            return list(self.history)
+
+        def finish():   # the push ends here: its record is saved before CHILD_LOCK is released
+            go.set()
+            ended.append(desk.CHILD_LOCK.acquire(timeout=START_WAIT))
+            if ended[-1]:
+                desk.CHILD_LOCK.release()
+        desk.gh_history = held   # pub_fixture restores it
+        self.before_the_last_section(finish)
+        try:
+            st, _, d = self.req("POST", "/api/release/%s/publish/push" % bn, None, {"token": self.TOKEN})
+            self.assertEqual(st, 202, d)
+            pg = self.page_of(bn)
+        finally:
+            go.set()
+        self.assertEqual(ended, [True], "the push did not end while the page was drawn")
+        self.assertIn(html_escape(desk.PUB_WORDS["running"]), pg)
+        self.assertIn(self.RELOAD_TAG, pg, "the page says the push runs and never reloads")
+        pg = self.page_of(bn)
+        self.assertIn(html_escape(desk.PUB_WORDS["guard"]), pg)
+        self.assertNotIn(html_escape(desk.PUB_WORDS["running"]), pg)
+        self.assertNotIn(self.RELOAD_TAG, pg)
 
     def test_publish_public_gate(self):
         self.pub_fixture()
@@ -3252,6 +3446,12 @@ exit "$rc"
         self.assertTrue(res["clean"], res)
         self.assertTrue(res["revised"])
         self.assertEqual(len(res["assets"]), 7)
+        # NWP-20261224-61: an OTA zip too large for GitHub is routed to R2 in the dry run. It changes neither the
+        # report's verdict nor the objects the "Upload the images to R2" step waits for, which --r2 alone sends.
+        big = "lynx-ota_update-%s.zip" % bn
+        res = parse(self.img_report(bn, v, revised=True, routes={big: "r2 endospore/lynx/%s/%s" % (v, big)}))
+        self.assertTrue(res["clean"], res)
+        self.assertNotIn(big, desk.r2_keys(rec, v))
         self.assertFalse(parse(self.img_report(bn, v), rc=1)["clean"])
         self.assertFalse(parse(self.img_report(bn, v, extra="[images] asset other.zip 1 bytes\n"))["clean"])
         self.assertFalse(parse(self.img_report(bn, v, extra=self.img_report(bn, v)))["clean"], "a twice-listed asset")
@@ -4645,6 +4845,233 @@ else:
                       "</span></p>" % (BN, html_escape(desk.OTA_WORDS["fleet button"] % "lynx"), words), pg)
         self.assertEqual(pg.count(words), 1)
 
+    # ---- one press publishes the fleet (§9.2 step 7, NWP-20270107-17) ----
+    RUN = ["tokay", "frankel", "blazer"]   # the fleet in the release's order, which is not the alphabet's
+
+    def run_fixture(self, passed=True):
+        """lynx the canary, second in a release of four; the fleet is RUN. Every device has its .sig, its OTA zip and a
+        signed target_files.zip of OTA_VERSION, and passed Verify."""
+        self.fleet_fixture(passed=passed)
+        for d in ("frankel", "blazer"):
+            zip_bytes = os.urandom(64)
+            write(self.webfactory(d), zip_bytes)
+            write(self.manifest(d), self.manifest_bytes(zip_bytes, dev=d))
+            write(self.sig(d), GOOD_SIG)
+            write("%s/%s-ota_update-%s.zip" % (self.rel(d), d, BN), b"PK-ota-" + d.encode())
+            self.signed_target(d, OTA_VERSION)
+        order = ["tokay", "lynx", "frankel", "blazer"]
+        p = self.state + "/releases/%s.json" % BN
+        write(p, json.dumps(dict(json.loads(read(p)), devices=[{"device": d} for d in order])))
+        p = self.state + "/results/%s/verify.json" % BN
+        write(p, json.dumps(dict(json.loads(read(p)), devices={d: "pass" for d in order})))
+
+    def run_post(self, bn=BN, body=None):
+        st, _, d = self.req("POST", "/api/release/%s/fleet/publish" % bn, body=body)
+        self.replies.append(d)
+        return st, json.loads(d)
+
+    def run_order(self):
+        return (self.fixfile("ota.order") or "").split()
+
+    def run_log(self):
+        return [(l["device"], l["result"]) for l in self.log() if l["action"] == "fleet-publish"]
+
+    def run_button(self, devs):
+        return "<button onclick=\"run('/api/release/%s/fleet/publish')\">%s</button> %s" % (
+            BN, html_escape(desk.OTA_WORDS["fleet all"] % ", ".join(devs)),
+            html_escape(desk.OTA_WORDS["fleet one press"]))
+
+    @staticmethod
+    def publish_buttons(pg):
+        """The OTA publish buttons on the page: each device's own, and "fleet" for the one press."""
+        return [a or b for a, b in re.findall(r"run\('/api/release/[0-9]+/(?:ota/([a-z0-9]+)|(fleet))/publish'\)", pg)]
+
+    def test_fleet_run_publishes_in_order(self):
+        self.run_fixture()
+        real, checks = desk.agent_fresh, []
+
+        def fresh():
+            checks.append((desk.CHILD_LOCK.locked(), desk.ACTIVE_OTA))
+            return real()
+        desk.agent_fresh = fresh
+        self.addCleanup(setattr, desk, "agent_fresh", real)
+        pg = self.page()
+        self.assertEqual(self.publish_buttons(pg), ["lynx", "fleet"] + self.RUN)
+        self.assertIn(self.run_button(self.RUN) + "</p>", pg)   # lynx is not among them: no dev-phone reminder
+        self.assertLess(pg.index("<h2>%s</h2>" % html_escape(desk.OTA_WORDS["fleet heading"])),
+                        pg.index(self.run_button(self.RUN)))
+        self.assertLess(pg.index(self.run_button(self.RUN)), pg.index("<h3>tokay</h3>"))
+        self.assertEqual(self.run_post(body=b"--force"), (202, {"result": "started"}))   # the body is never read
+        self.wait_session()
+        self.assertEqual(self.run_order(), self.RUN)
+        # The first check is begin_fleet's, before the session is active; from then on it always names the device.
+        self.assertEqual(checks, [(True, None), (True, (BN, "frankel")), (True, (BN, "blazer"))])
+        self.assertIsNone(desk.ACTIVE_OTA)
+        for d in self.RUN:
+            rec = self.fleet_rec(d)
+            self.assertEqual((rec["result"], rec["device"], rec["version"]), ("published", d, OTA_VERSION))
+            self.assertEqual((rec["marker"]["result"], rec["marker"]["version"]), ("version", OTA_VERSION))
+        self.assertEqual(self.fixfile("mark.calls"),
+                         "".join("ota/%s/version secret-exported\n" % d for d in self.RUN))
+        self.assertEqual(self.fixfile("ota.argv").rstrip("\n").split("\x1f"), [
+            "--device", "blazer", "%s/blazer-ota_update-%s.zip" % (self.rel("blazer"), BN), OTA_VERSION, self.conf,
+            self.agent])
+        self.assertEqual([(l["device"], l["result"]) for l in self.log() if l["action"] == "ota-publish"],
+                         [(d, r) for d in self.RUN for r in ("started", "published")])
+        self.assertEqual(self.run_log(), [])
+        self.assertIsNone(self.fleet_rec("lynx"))   # the canary's publish stays its own press
+        self.assertEqual(self.publish_buttons(self.page()), ["lynx"])
+
+    def test_fleet_run_stops_at_the_first_failure(self):
+        self.run_fixture()
+        write(self.fix + "/ota.mode.frankel", "fail")
+        self.assertEqual(self.run_post()[0], 202)
+        self.wait_session()
+        self.assertEqual(self.run_order(), ["tokay", "frankel"])
+        self.assertEqual(self.fleet_rec("tokay")["result"], "published")
+        self.assertEqual(self.fleet_rec("frankel")["result"], "failed")
+        self.assertIsNone(self.fleet_rec("blazer"))
+        self.assertIsNone(desk.ACTIVE_OTA)
+        self.assertFalse(desk.CHILD_LOCK.locked())
+        pg = self.page()
+        self.assertEqual(self.publish_buttons(pg), ["lynx", "fleet", "frankel", "blazer"])
+        self.assertIn(self.run_button(["frankel", "blazer"]), pg)
+        write(self.fix + "/ota.mode.frankel", "happy")
+        self.assertEqual(self.run_post(), (202, {"result": "started"}))
+        self.wait_session()
+        self.assertEqual(self.run_order(), ["tokay", "frankel", "frankel", "blazer"])
+        self.assertEqual([self.fleet_rec(d)["result"] for d in self.RUN], ["published"] * 3)
+
+    def hold(self, dev):
+        """dev's publish child blocks on the FIFO. -> (wait until it is held, let it go)."""
+        os.mkfifo(self.fix + "/ota.fifo")
+        fd = os.open(self.fix + "/ota.fifo", os.O_RDONLY | os.O_NONBLOCK)
+        self.addCleanup(os.close, fd)
+        write(self.fix + "/ota.mode." + dev, "block")
+
+        def held():
+            if not select.select([fd], [], [], 10)[0]:
+                self.fail("the publish child of %s did not start within 10 s" % dev)
+        return held, lambda: write(self.fix + "/release", "")
+
+    def test_fleet_run_checks_each_device_again(self):
+        self.run_fixture()
+        held, let_go = self.hold("frankel")
+        try:
+            self.assertEqual(self.run_post()[0], 202)
+            held()
+            os.remove(self.sig("blazer"))   # it was there at the press
+        finally:
+            let_go()
+        self.wait_session()
+        self.assertEqual(self.run_order(), ["tokay", "frankel"])
+        self.assertEqual(self.fleet_rec("frankel")["result"], "published")
+        rec = self.fleet_rec("blazer")
+        words = desk.OTA_WORDS["fleet sig"] % "blazer"
+        self.assertEqual((rec["result"], rec["refusal"], rec["device"]), ("refused", words, "blazer"))
+        self.assertIsNotNone(rec["ended_utc"])
+        self.assertIsNone(desk.ACTIVE_OTA)
+        last = self.log()[-1]
+        self.assertEqual((last["action"], last["device"], last["result"]), ("ota-publish", "blazer", "refused"))
+        self.assertIn(html_escape(words), self.page())
+
+    def test_fleet_run_refusals_publish_nothing(self):
+        self.run_fixture()
+
+        def refused(words, result="refused"):
+            before = [self.fleet_rec(d) for d in self.RUN]
+            self.assertEqual(self.run_post(), (409, {"error": words}))
+            self.wait_session()
+            self.assertEqual(self.run_log()[-1], ("-", result))
+            self.assertEqual(self.run_order(), [])
+            self.assertEqual([self.fleet_rec(d) for d in self.RUN], before)
+        os.remove(self.sig("frankel"))
+        refused(desk.OTA_WORDS["fleet sig"] % "frankel")
+        # not one press while a device is not ready; each ready device keeps its own button
+        self.assertEqual(self.publish_buttons(self.page()), ["lynx", "tokay", "blazer"])
+        write(self.sig("frankel"), GOOD_SIG)
+        os.remove(self.pass_file())
+        refused(self.fleet_waiting())
+        self.assertEqual(self.publish_buttons(self.page()), ["lynx"])
+        write(self.pass_file(), "lynx %s smoke pass\n" % OTA_VERSION)
+        self.age("core/agent/go.sum", 60)
+        refused(desk.OTA_WORDS["stale"])
+        self.age("core/agent/go.sum", -60)
+        self.assertTrue(desk.CHILD_LOCK.acquire(blocking=False))
+        try:
+            self.assertEqual(self.run_post(), (409, {"error": "busy"}))
+        finally:
+            desk.CHILD_LOCK.release()
+        self.assertEqual(self.run_log()[-1], ("-", "busy"))
+        self.assertEqual(self.run_post(bn=BN2), (404, {"error": "unknown release"}))
+        for d in self.RUN:
+            self.assertEqual(self.publish_buttons(self.page())[:2], ["lynx", "fleet"] if d != "blazer" else
+                             ["lynx", "blazer"])   # one device left: its own button is enough
+            write(self.state + "/results/%s/ota-%s.json" % (BN, d), json.dumps(
+                {"result": "published", "device": d, "version": OTA_VERSION}))
+        refused(desk.OTA_WORDS["fleet published"] % ", ".join(self.RUN))
+        self.assertEqual(self.publish_buttons(self.page()), ["lynx"])
+        p = self.state + "/releases/%s.json" % BN
+        write(p, json.dumps(dict(json.loads(read(p)), devices=[{"device": "lynx"}])))
+        refused(desk.OTA_WORDS["fleet none"])
+
+    def test_fleet_run_refusal_log_failure_releases_once(self):
+        """The check under the lock refuses and the log write fails: the lock is held through the write and released
+        once. Released before it, another request takes the lock and the error arm frees that request's lock."""
+        self.run_fixture()
+        self.age("core/agent/go.sum", 60)   # refused by the check under the lock, not by the one before it
+        rec, real = desk.load_release(BN), desk.log_action
+        self.addCleanup(setattr, desk, "log_action", real)
+        for begin in (lambda: desk.begin_fleet("op", rec), lambda: desk.begin_ota("op", rec, "tokay")):
+            taken = []
+
+            def full_disk(*_a):
+                taken.append(desk.CHILD_LOCK.acquire(blocking=False))   # the other request, at the worst moment
+                raise OSError(errno.ENOSPC, "no space")
+            desk.log_action = full_disk
+            with self.assertRaises(OSError):
+                begin()
+            desk.log_action = real
+            self.assertEqual(taken, [False])
+            self.assertFalse(desk.CHILD_LOCK.locked())
+            self.assertIsNone(desk.ACTIVE_OTA)
+        self.assertEqual(self.run_order(), [])
+
+    def test_fleet_run_page_while_one_runs(self):
+        self.run_fixture()
+        held, let_go = self.hold("tokay")
+        try:
+            self.assertEqual(self.run_post()[0], 202)
+            held()
+            pg = self.page()
+            self.assertEqual(self.publish_buttons(pg), [])
+            self.assertIn(html_escape(desk.OTA_WORDS["fleet running"] % "tokay"), pg)
+            self.assertIn("http-equiv=refresh", pg)
+            self.assertNotIn("for release %s" % BN, pg)   # the line below is for another release's run
+            self.assertEqual(self.fleet_rec("tokay")["result"], "running")
+            self.assertEqual(self.ota_post(dev="frankel"), (409, {"error": "busy"}))
+            self.assertEqual(self.run_post(), (409, {"error": "busy"}))
+            write(self.fix + "/ota.mode.frankel", "fail")
+        finally:
+            let_go()
+        self.wait_session()
+        self.assertEqual(self.publish_buttons(self.page()), ["lynx", "fleet", "frankel", "blazer"])
+        desk.ACTIVE_OTA = (BN2, "lynx")
+        try:
+            pg = self.page()
+        finally:
+            desk.ACTIVE_OTA = None
+        line = "<h2>%s</h2><p>%s</p>" % (html_escape(desk.OTA_WORDS["heading"]),
+                                         html_escape(desk.OTA_WORDS["other release"] % ("lynx", BN2)))
+        self.assertEqual((pg.count(line), pg.count("for release %s" % BN2)), (1, 1))
+        self.assertEqual(self.publish_buttons(pg), [])
+        self.assertIn("/api/release/%s/ota/tokay/readback" % BN, pg)   # the marker can still be read again
+        # tokay the canary, lynx in the fleet: the one press carries the dev-phone reminder too
+        os.remove(self.state + "/results/%s/ota-tokay.json" % BN)
+        write(self.repo + "/editions/endospore/build/canary-guard.sh", '#!/bin/sh\nCANARY_DEVICES="tokay"\nexit 9\n')
+        self.assertIn(self.run_button(["lynx", "frankel", "blazer"]) + " <span class=warn>%s</span></p>"
+                      % html_escape(desk.OTA_WORDS["dev phone"]), self.page())
+
     # ---- the installer (§9.2 step 8, §9.5 slice 10, NWP-20261225-24) ----
     # lynx is the canary with a published Desk OTA record, tokay a fleet device. Each has its manifest handed out, its
     # .sig placed, its webfactory zip at the signed pin and a signed target-files zip at VERSION. A stub `ssh` first on
@@ -5587,6 +6014,272 @@ else:
             srv.server_close()
             t.join(10)
 
+    # ---- the suggested work ID (NWP-20270107-05) ----
+    SUG_DAY = "20261224"
+
+    def sug_fixture(self):
+        """bump_fixture, a worklog.md on origin/main with no ID of SUG_DAY, and the Desk's clock on SUG_DAY."""
+        bn, v = self.bump_fixture()
+        old = desk.utc_now
+        desk.utc_now = lambda: "2026-12-24T23:59:59Z"
+        self.addCleanup(setattr, desk, "utc_now", old)
+        self.sug_worklog("")
+        return bn, v
+
+    def sug_worklog(self, text):
+        """origin/main's worklog.md becomes a heading and text, in a commit of its own whose subject names no ID."""
+        write(self.repo + "/worklog.md", "# Work log\n%s\n" % text)
+        self.git("add", "worklog.md")
+        self.git("commit", "-q", "--allow-empty", "-m", "the worklog")
+        self.git("push", "-q", "-f", "origin", "HEAD:main")
+
+    @contextlib.contextmanager
+    def sug_branch(self, name, subject="a change"):
+        """While it runs, the remote has branch name, one commit ahead of main with that subject."""
+        c = self.git("commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", subject)
+        self.git("push", "-q", "origin", "%s:refs/heads/%s" % (c, name))
+        try:
+            yield
+        finally:
+            self.git("push", "-q", "origin", "--delete", name)
+
+    def suggest(self, bn, login=LOGIN):
+        st, _, d = self.req("POST", "/api/release/%s/bump/suggest" % bn, self.as_login(login))
+        self.replies.append(d)
+        return st, json.loads(d)
+
+    def assert_suggests(self, bn, nn, why):
+        self.assertEqual(self.suggest(bn), (200, {"work_id": "NWP-%s-%s" % (self.SUG_DAY, nn)}), why)
+
+    def test_bump_suggest_next_free(self):
+        bn, v = self.sug_fixture()
+        d = self.SUG_DAY
+        self.assert_suggests(bn, "01", "nothing is taken today")
+        with self.sug_branch("nwp-%s-04-a-topic" % d):
+            self.assert_suggests(bn, "05", "an ID in a branch name only")
+        for subject in ("NWP-%s-06: a change" % d, "Merge 'nwp-%s-06-a-topic'" % d):
+            with self.sug_branch("topic", subject):
+                self.assert_suggests(bn, "07", "an ID in a commit subject only: " + subject)
+        for text in ("| NWP-%s-08 | a row |" % d, "nwp-%s-08" % d, "_NWP-%s-08_" % d):
+            self.sug_worklog(text)
+            self.assert_suggests(bn, "09", "an ID in the worklog only: " + text)
+        # all three sources, the highest in each in turn; 01 to 10 stay a gap
+        for w, c, b in ((11, 12, 14), (11, 14, 12), (14, 12, 11)):
+            self.sug_worklog("NWP-%s-%02d" % (d, w))
+            with self.sug_branch("nwp-%s-%02d-x" % (d, b), "NWP-%s-%02d: x" % (d, c)):
+                self.assert_suggests(bn, "15", (w, c, b))
+        self.sug_worklog("NWP-20261223-31 NWP-20261225-32 NWC-%s-33 NWP-%s-340 XNWP-%s-35 NWP-%s-36a 1NWP-%s-37"
+                         % ((d,) * 5))
+        with self.sug_branch("nwp-20261223-41-x", "NWC-%s-42: x, NWP-%s-430" % (d, d)):
+            self.assert_suggests(bn, "01", "an ID that is not one of today's counted")
+        self.sug_worklog("NWP-%s-98" % d)
+        self.assert_suggests(bn, "99", "98 is taken")
+        self.sug_worklog("NWP-%s-99" % d)
+        self.assertEqual(self.suggest(bn), (409, {"error": desk.BUMP_WORDS["suggest none"]}))
+        self.assertEqual([l["result"] for l in self.log() if l["action"] == "bump-suggest"][-2:],
+                         ["suggested", "refused"])
+
+    def test_bump_suggest_failed_read(self):
+        bn, v = self.sug_fixture()
+        self.assert_suggests(bn, "01", "every read answers")
+        words = (409, {"error": "The Desk could not read the work IDs in use. Type the work ID."})
+        real = desk.git_out
+        self.addCleanup(setattr, desk, "git_out", real)
+        sha = "a" * 40
+        for verb, answer in (("fetch", None), ("show", None), ("log", None), ("ls-remote", None),
+                             ("show", "\n"), ("log", "\n"), ("ls-remote", ""),
+                             ("ls-remote", "%s\trefs/heads/topic\n" % sha),
+                             ("ls-remote", "%s\trefs/heads/x/refs/heads/main\n%s\trefs/heads/main2\n" % (sha, sha))):
+            hit = []
+
+            def fake(*args):
+                if args[0] == verb:
+                    hit.append(args)
+                    return answer
+                return real(*args)
+
+            desk.git_out = fake
+            self.assertEqual(self.suggest(bn), words, (verb, answer))
+            self.assertEqual(len(hit), 1, (verb, answer))
+        desk.git_out = real
+        self.git("remote", "set-url", "origin", self.fix + "/no-such.git")
+        self.assertEqual(self.suggest(bn), words, "a remote that does not answer")
+
+        def broken(*args):
+            raise RuntimeError("a private word")
+
+        desk.git_out = broken
+        self.assertEqual(self.suggest(bn), words)
+        # step 10's own refusal keeps its words
+        os.unlink(self.state + "/results/%s/public-lynx.json" % bn)
+        self.assertEqual(self.suggest(bn), (409, {"error": desk.PUB_WORDS["public"] % "lynx"}))
+
+    def test_bump_suggest_gate(self):
+        bn, v = self.sug_fixture()
+        path = "/api/release/%s/bump/suggest" % bn
+        seen, real = [], subprocess.run
+
+        def spy(*a, **k):
+            seen.append((list(a[0] if a else k["args"]), k.get("env")))
+            return real(*a, **k)
+
+        subprocess.run = spy
+        try:
+            self.assert_refused_once(path, bn)
+            os.environ.pop("NOWHERE_DESK_MAINTAINER")
+            self.assert_refused_once(path, bn, LOGIN)
+            os.environ["NOWHERE_DESK_MAINTAINER"] = LOGIN
+            self.assertTrue(desk.CHILD_LOCK.acquire(blocking=False))
+            try:
+                self.assertEqual(self.suggest(bn), (409, {"error": "busy"}))
+            finally:
+                desk.CHILD_LOCK.release()
+            self.assertEqual(self.suggest("2020010100"), (404, {"error": "unknown release"}))
+            self.assertEqual(seen, [], "a refused request started a child")
+            self.assert_suggests(bn, "01", "the maintainer")
+        finally:
+            subprocess.run = real
+        self.assertFalse(desk.CHILD_LOCK.locked())
+        self.assertGreaterEqual(len(seen), 4, "the spy saw no git child")
+        for argv, env in seen:
+            self.assertIsNotNone(env, "a child inherits the Desk's whole environment: %s" % argv)
+            self.assertNotIn(desk.GITEA_TOKEN_NAME, env)
+            self.assertFalse(self.GITEA_TOKEN in " ".join(list(env.values()) + argv), "the token reached a child")
+        self.assertEqual(self.gitea.calls, [])
+        self.assertIsNone(self.bump_rec(bn))
+        self.assertEqual([(l["login"], l["bn"], l["result"]) for l in self.log() if l["action"] == "bump-suggest"],
+                         [(LOGIN, bn, "busy"), (LOGIN, bn, "suggested")])
+
+    def sug_input(self, page):
+        """The work ID field's attributes in a release page, as the browser reads them."""
+        import html.parser
+        got = []
+
+        class P(html.parser.HTMLParser):
+            def handle_starttag(self, tag, attrs):
+                if tag == "input" and dict(attrs).get("id") == "wid":
+                    got.append(dict(attrs))
+
+        P().feed(page)
+        self.assertEqual(len(got), 1)
+        return got[0]
+
+    def test_bump_suggest_names_are_the_prs(self):
+        bn, v = self.sug_fixture()
+        page = self.page_of(bn)
+        f = self.sug_input(page)
+        self.assertIn("onclick=\"wsuggest()\">Suggest a work ID</button>", page)
+        self.assertIn("Branch: <span id=w-branch></span>", page)
+        self.assertIn("PR title: <span id=w-title></span>", page)
+        wid = self.suggest(bn)[1]["work_id"]
+        self.assertEqual(self.bump_post(bn, {"work_id": wid})[0], 200)
+        commit, pr = [c[2] for c in self.posts()]
+        self.assertEqual((wid.lower() + f["data-branch"], wid + f["data-title"]), (pr["head"], pr["title"]))
+        self.assertEqual((commit["new_branch"], commit["message"]), (pr["head"], pr["title"]))
+        self.assertEqual((pr["head"], pr["title"]), ("nwp-20261224-01-ota-marker-0.5.63",
+                                                     "NWP-20261224-01: bump the OTA marker to 0.5.63 after 0.5.62"))
+        self.assertEqual(desk.bump_names("NWP-20261224-01", "1.2.9")[0], "1.2.10")
+
+    def test_bump_suggest_asks_by_itself(self):
+        bn, v = self.sug_fixture()
+        done = {"push": {"result": "published"}}
+        bump = self.state + "/results/%s/bump.json" % bn
+
+        def asks():
+            return "data-ask" in self.sug_input(self.page_of(bn))
+
+        desk.save_pub(bn, done)
+        self.assertTrue(asks())
+        for other in ({}, {"dry": {"result": "published"}}, {"push": {"result": "images push failed"}},
+                      {"push": {"result": "refused"}}):
+            desk.save_pub(bn, other)
+            self.assertFalse(asks(), other)
+        desk.save_pub(bn, done)
+        for result, want in (("opened", False), ("reused", False), ("already bumped", False), ("refused", True)):
+            write(bump, json.dumps({"result": result}))
+            self.assertIs(asks(), want, result)
+        os.unlink(bump)
+        self.assertTrue(desk.CHILD_LOCK.acquire(blocking=False))
+        try:
+            self.assertFalse(asks(), "the page asks while a child runs")
+        finally:
+            desk.CHILD_LOCK.release()
+        self.assertTrue(asks())
+        st, _, d = self.req("GET", "/release/" + bn, self.as_login(OTHER))
+        self.assertEqual(st, 200)
+        for word in ("id=wid", "data-ask", "onclick=\"wsuggest()\""):
+            self.assertNotIn(word, d.decode(), "the form shows to a login that is not the maintainer's")
+
+    @unittest.skipUnless(shutil.which("node"), "no node: test_bump_suggest_names_are_the_prs pins the form's tails")
+    def test_bump_suggest_in_the_page(self):
+        # Runs the page's own SCRIPT in node with a stub DOM: the form's real attributes, W set after SCRIPT as page()
+        # does, and a stub fetch whose answer comes when the case calls answer().
+        bn, v = self.sug_fixture()
+        attrs = self.sug_input(self.page_of(bn))
+        tails = {"branch": attrs["data-branch"], "title": attrs["data-title"]}
+        harness = """
+var C=%s;var E={};function el(id){if(!E[id])E[id]={id:id,value:'',textContent:'',on:{},
+addEventListener:function(n,f){this.on[n]=f;}};return E[id];}
+var form=[{disabled:false},{disabled:false}];var other={disabled:false};var sent=[];var reloads=0;var answer=null;
+var document={getElementById:function(i){return ['wid','w-branch','w-title','msg'].indexOf(i)<0?null:el(i);},
+querySelectorAll:function(s){return s=='#bumpf button'?form:form.concat([other]);}};
+var location={pathname:'/release/1',reload:function(){reloads++;}};
+function fetch(u,o){sent.push([o.method,u]);return new Promise(function(ok,no){answer=function(a){
+if(a===null)no(new TypeError('lost'));else ok({status:a[0],json:function(){return Promise.resolve(a[1]);}});};});}
+el('wid').dataset=C.data;el('wid').value=C.start;
+%s
+var W=%s;
+function tick(n,f){if(n==0){f();return;}setImmediate(function(){tick(n-1,f);});}
+function shot(){return {value:el('wid').value,branch:el('w-branch').textContent,title:el('w-title').textContent,
+msg:el('msg').textContent,form:form.map(function(b){return b.disabled;}),other:other.disabled,sent:sent.length};}
+function type(t){el('wid').value=t;el('wid').on.input();}
+var out=[shot()];if(C.press)wsuggest();out.push(shot());
+if(C.typed!==null)type(C.typed);if(answer)answer(C.answer);
+tick(10,function(){out.push(shot());if(C.edit!==null){type(C.edit);out.push(shot());}
+process.stdout.write(JSON.stringify({out:out,sent:sent,reloads:reloads}));});
+"""
+
+        def run(answer, start="", ask=False, press=True, typed=None, edit=None):
+            case = {"data": dict(tails, **({"ask": ""} if ask else {})), "start": start, "press": press,
+                    "typed": typed, "answer": answer, "edit": edit}
+            text = harness % (json.dumps(case), desk.SCRIPT, json.dumps(desk.DESK_WORDS))
+            p = subprocess.run(["node", "-"], input=text.encode(), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                               timeout=30)
+            self.assertEqual(p.returncode, 0, p.stderr.decode())
+            j = json.loads(p.stdout)
+            self.assertEqual(j["reloads"], 0, "the suggestion reloaded the page")
+            for s in j["out"]:
+                self.assertFalse(s["other"], "a button outside the form was disabled")
+            self.assertEqual(j["out"][2]["form"], [False, False], "the form's buttons stay disabled")
+            return j
+
+        def lines(wid):
+            return wid.lower() + tails["branch"], wid + tails["title"]
+
+        def got(s):
+            return s["value"], (s["branch"], s["title"]), s["msg"]
+
+        a, b = "NWP-20261224-07", "NWP-20261224-31"
+        good = [200, {"work_id": a}]
+        j = run(good, edit=b)
+        self.assertEqual(j["sent"], [["POST", "/api/release/1/bump/suggest"]])
+        self.assertEqual(j["out"][1]["form"], [True, True])
+        self.assertEqual(got(j["out"][2]), (a, lines(a), ""))
+        self.assertEqual(got(j["out"][3]), (b, lines(b), ""), "the lines do not follow an edit")
+        for bad in ("", "NWP-20261224-3", "NWP-20261224-311", "nwp-20261224-31", "x " + b):
+            self.assertEqual(got(run(good, edit=bad)["out"][3]), (bad, ("", ""), ""), bad)
+        # a typed field is kept, whether it was typed before the press or while the request ran
+        self.assertEqual(got(run(good, start=b)["out"][2]), (b, lines(b), ""))
+        self.assertEqual(got(run(good, typed=b)["out"][2]), (b, lines(b), ""))
+        # a refusal's words; the busy word is the page's; an answer that is lost
+        none = desk.BUMP_WORDS["suggest none"]
+        for answer, words in (([409, {"error": none}], none), ([409, {"error": "busy"}], desk.DESK_WORDS["busy"]),
+                              (None, desk.DESK_WORDS["suggest read"])):
+            self.assertEqual(got(run(answer)["out"][2]), ("", ("", ""), words))
+        # by itself as the page loads, once, only with data-ask
+        j = run(good, ask=True, press=False)
+        self.assertEqual((j["out"][0]["sent"], len(j["sent"]), j["out"][2]["value"]), (1, 1, a))
+        self.assertEqual(run(good, press=False)["sent"], [])
 
     def test_state_stays_in_the_temp_root(self):
         """NWP-20261227-18: a signing session's last writes (sign.json, its log line) land before the worker lets go
@@ -5732,27 +6425,41 @@ class JudgeOrderTest(unittest.TestCase):
         self.assertEqual((bad, out), (1, ["FAILED: mutant 'a' survived"]))
 
     def test_a_slow_conviction_fails_the_pass(self):
-        # NWP-20270106-08: over half the limit AND over SLOW_FACTOR baselines; exactly at either bound is not slow
-        for secs, baseline, slow in ((151, 35, True), (150, 35, False), (151, 60, False), (240, 60, False),
-                                     (241, 60, True), (151, None, True), (150, None, False)):
-            self.assertIs(slow_conviction(secs, baseline), slow, (secs, baseline))
+        # NWP-20270106-08: over half the limit AND over SLOW_FACTOR baselines; exactly at a bound is not slow.
+        # NWP-20261224-66: AND over SLOW_PEER medians, the load the copies of one pass share.
+        for secs, baseline, median, slow in ((151, 35, 40, True), (150, 35, 40, False), (151, 60, 40, False),
+                                             (240, 60, 40, False), (241, 60, 40, True), (263, 45, 50, True),
+                                             (209, 49, 161, False), (200, 45, 100, False), (201, 45, 100, True)):
+            self.assertIs(slow_conviction(secs, baseline, median), slow, (secs, baseline, median))
+        self.assertEqual(slow_lines([("B", 263), ("A", 200), ("C", 50), ("D", 48), ("E", 52)], 45),
+                         ["FAILED: %s was convicted in %d s, more than half the 300 s limit (baseline 45 s, median copy "
+                          "52 s): bound the wait its copy runs out" % c for c in (("A", 200), ("B", 263))])
+        self.assertEqual(slow_lines([("A", 209), ("B", 161), ("C", 150)], 49), [])
+        self.assertEqual(slow_lines([], 49), [])
         real = globals()["run_copy"]
         self.addCleanup(globals().__setitem__, "run_copy", real)
 
-        def verdict(rc, out, secs, baseline):
+        def verdict(rc, out, secs):
+            took = []
             globals()["run_copy"] = lambda path, suite, env: (rc, out)
             clock = iter([1000.0, 1000.0 + secs]).__next__
-            return copy_judge("Z9 a copy", "/nowhere", "test_z", baseline=baseline, clock=clock)()
+            return copy_judge("Z9 a copy", "/nowhere", "test_z", took=took, clock=clock)(), took
 
         failed = "FAIL: test_z (suite.DeskTest)"
-        self.assertEqual(verdict(1, failed, 151, 35),
-                         ("FAILED: Z9 a copy was convicted in 151 s, more than half the 300 s limit (baseline 35 s): "
-                          "bound the wait its copy runs out", False))
-        self.assertEqual(verdict(1, failed, 150, 35), ("convicted: Z9 a copy (by test_z, 150 s)", True))
-        self.assertEqual(verdict(1, failed, 151, 60), ("convicted: Z9 a copy (by test_z, 151 s)", True))
-        self.assertEqual(verdict(None, "", 300, 35), ("FAILED: Z9 a copy hung past 300 s", False))
-        self.assertEqual(verdict(0, "OK", 200, 35),
-                         ("FAILED: mutant 'Z9 a copy' survived (test_z did not fail, 200 s)\nOK", False))
+        self.assertEqual(verdict(1, failed, 151),
+                         (("convicted: Z9 a copy (by test_z, 151 s)", True), [("Z9 a copy", 151.0)]))
+        self.assertEqual(verdict(None, "", 300), (("FAILED: Z9 a copy hung past 300 s", False), []))
+        self.assertEqual(verdict(0, "OK", 200),
+                         (("FAILED: mutant 'Z9 a copy' survived (test_z did not fail, 200 s)\nOK", False), []))
+
+    def test_a_slow_conviction_is_counted_and_printed(self):
+        real = globals()["slow_lines"]
+        self.addCleanup(globals().__setitem__, "slow_lines", real)
+        globals()["slow_lines"] = lambda took, baseline: ["FAILED: %s %d %d" % (n, s, baseline) for n, s in took]
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(report_slow([("A", 7), ("B", 8)], 5), 2)
+        self.assertEqual(out.getvalue(), "FAILED: A 7 5\nFAILED: B 8 5\n")
 
     def test_mutjobs(self):
         for v in ("", "0", "01", "x", "-1", "+2", " 2", "2 ", "1.0", "\u0663"):
@@ -6067,6 +6774,38 @@ MUTANTS = [
      'ota_env, OTA_TIMEOUT)', "test_ota_fleet_happy"),
     ("FLEET6 the lynx dev-phone reminder shown on every device", "            if fleet and dev == DEV_PHONE:",
      "            if True:", "test_ota_fleet_dev_phone_reminder"),
+    # one press publishes the fleet (NWP-20270107-17)
+    ("RUN1 the fleet run goes on after a device that did not end published",
+     '            if result != "published":\n                break\n', "",
+     "test_fleet_run_stops_at_the_first_failure"),
+    ("RUN2 a later device published without its second check",
+     "            ACTIVE_OTA = (bn, dev)\n            try:\n                _, version, zp = ota_prereq(rec, dev)\n",
+     "            ACTIVE_OTA = (bn, dev)\n            try:\n                zp = ota_zip(bn, dev)\n",
+     "test_fleet_run_checks_each_device_again"),
+    ("RUN3 a device's publish button offered while one publishes",
+     "            if ACTIVE_OTA is None:   # while any OTA publishes", "            if True:   # while any OTA publishes",
+     "test_fleet_run_page_while_one_runs"),
+    ("RUN4 the published devices kept in the run",
+     'todo = [d for d in fleet if load_ota(rec["bn"], d).get("result") != "published"]', "todo = list(fleet)",
+     "test_fleet_run_stops_at_the_first_failure"),
+    ("RUN5 the active session cleared between two devices",
+     "            ACTIVE_OTA = (bn, dev)\n            try:\n                _, version, zp = ota_prereq(rec, dev)\n",
+     "            ACTIVE_OTA = None\n            try:\n                _, version, zp = ota_prereq(rec, dev)\n"
+     "                ACTIVE_OTA = (bn, dev)\n", "test_fleet_run_publishes_in_order"),
+    ("RUN6 fleet_todo does not ask fleet_local", "    for d in todo:\n        fleet_local(rec, d)\n", "",
+     "test_fleet_run_refusals_publish_nothing"),
+    ("RUN7 the fleet's refusal logged after the lock is released",
+     '            log_action(login, "fleet-publish", bn, "-", "refused")\n'
+     '            CHILD_LOCK.release()\n',
+     '            CHILD_LOCK.release()\n'
+     '            log_action(login, "fleet-publish", bn, "-", "refused")\n',
+     "test_fleet_run_refusal_log_failure_releases_once"),
+    ("RUN8 a device's refusal logged after the lock is released",
+     '            log_action(login, "ota-publish", bn, dev, "refused")\n'
+     '            CHILD_LOCK.release()\n',
+     '            CHILD_LOCK.release()\n'
+     '            log_action(login, "ota-publish", bn, dev, "refused")\n',
+     "test_fleet_run_refusal_log_failure_releases_once"),
     # step 11, the marker bump PR (NWP-20261224-16)
     ("BUMP1 the bump row dropped from MAINTAINER_ROUTES", '    ("POST", r"/api/release/([0-9]{10})/bump"),\n', "",
      "test_bump_maintainer_gate"),
@@ -6085,6 +6824,22 @@ MUTANTS = [
      "test_no_child_inherits_the_gitea_token"),
     ("BUMP8 the contents-API sentence dropped from the PR body",
      '["", BUMP_WORDS["why api"], "", BUMP_WORDS["worklog"]]', '["", BUMP_WORDS["worklog"]]', "test_bump_happy"),
+    # the suggested work ID (NWP-20270107-05)
+    ("SUG1 the worklog left out of the taken IDs", '"\\n".join((worklog, subjects, heads))',
+     '"\\n".join((subjects, heads))', "test_bump_suggest_next_free"),
+    ("SUG2 the commit subjects left out of the taken IDs", '"\\n".join((worklog, subjects, heads))',
+     '"\\n".join((worklog, heads))', "test_bump_suggest_next_free"),
+    ("SUG3 the branch names left out of the taken IDs", '"\\n".join((worklog, subjects, heads))',
+     '"\\n".join((worklog, subjects))', "test_bump_suggest_next_free"),
+    ("SUG4 a failed read taken as nothing taken", "        text = git_out(*args)\n",
+     '        text = git_out(*args) or ""\n', "test_bump_suggest_failed_read"),
+    ("SUG5 the page's title tail is not the PR's", '        _, branch, title = bump_names("", version)\n',
+     '        _, branch, title = bump_names("", version)\n        title = title.replace(" after ", " from ")\n',
+     "test_bump_suggest_names_are_the_prs"),
+    ("SUG6 the page asks by itself while a child runs", "return pushed and not bumped and not CHILD_LOCK.locked()",
+     "return pushed and not bumped", "test_bump_suggest_asks_by_itself"),
+    ("SUG7 the suggestion's row dropped from MAINTAINER_ROUTES",
+     '    ("POST", r"/api/release/([0-9]{10})/bump/suggest"),\n', "", "test_bump_suggest_gate"),
     # step 2, the builds (NWP-20261225-21)
     ("BUILD1 the checkout's result not required before systemd-run",
      '    if co.get("result") != "ok" or co.get("head") != rec["commit"]:', "    if False:",
@@ -6199,7 +6954,26 @@ MUTANTS = [
      'r.get("result") == "uploaded" and ', "test_installer_dl_waits_for_r2"),
     ("the checkout's script runs the R2 upload", "images_argv(version, bn, False, r2=True, root=wt)",
      "images_argv(version, bn, False, r2=True)", "test_r2_runs_the_release_commits_script"),
+    ("LIVE1 only the last read", "refresh=run_live(rec) or live)", "refresh=run_live(rec))",
+     "test_reload_tag_when_a_run_ends_while_the_page_is_drawn"),
+    ("LIVE2 only the first read", "refresh=run_live(rec) or live)", "refresh=live)",
+     "test_reload_tag_when_a_run_starts_while_the_page_is_drawn"),
+    ("LIVE3 the R2 upload left out", '(ACTIVE_INSTALLER or ("",))[0] == bn or ACTIVE_R2 == bn)',
+     '(ACTIVE_INSTALLER or ("",))[0] == bn)', "test_reload_tag_when_a_run_ends_while_the_page_is_drawn"),
 
+    ("PUB21 a place block does not stop at a line without the indent",
+     "        else:\n            places = None\n", "        else:\n            pass\n", "test_publish_flagged_places"),
+    ("PUB22 the places not escaped", "rows = [e(p) for p in places[:PUB_PLACES_MAX]]",
+     "rows = [p for p in places[:PUB_PLACES_MAX]]", "test_publish_flagged_escape_and_cap"),
+    ("PUB23 the places cap ignored", "for p in places[:PUB_PLACES_MAX]]", "for p in places]",
+     "test_publish_flagged_escape_and_cap"),
+    ("PUB24 the count of places not drawn is one too many", "(len(places) - PUB_PLACES_MAX)",
+     "(len(places) - PUB_PLACES_MAX + 1)", "test_publish_flagged_escape_and_cap"),
+    ("PUB25 an older record's missing or malformed places read as a list",
+     "for f in flagged if isinstance(flagged, list) else []:", "for f in flagged:", "test_publish_flagged_old_record"),
+    ("PUB26 places taken from lines under no header", "        elif places is not None and re.match(r\" {4}\\S\", l):\n",
+     "        elif re.match(r\" {4}\\S\", l):\n            if places is None:\n                places = []\n"
+     "                flagged.append({\"head\": \"\", \"places\": places})\n", "test_publish_flagged_parser"),
 ]
 # A copy runs the WHOLE suite (no failfast). A request that has answered ends its wait for a stub child at once
 # (wait_started). A wait on a signing session still runs the full START_WAIT when the copy breaks it (S9: the session
@@ -6207,9 +6981,14 @@ MUTANTS = [
 # convicted mutant read as "hung". 300 s keeps that a conviction, and a real hang is still killed and FAILED.
 # A conviction over SLOW_LIMIT has too little margin left under load, so it fails the pass by name (NWP-20270106-08).
 # A slow box is not a slow copy: the conviction must also take more than SLOW_FACTOR times the pass's own baseline.
+# That baseline is timed alone, before the copies start, so on a box that got busy since, ordinary copies pass that
+# bound too (NWP-20261224-66: 209 s against a baseline of 49 s, where the median copy took 161 s). The copies of one
+# pass share its load, so the conviction must also take more than SLOW_PEER times their median. On a box so loaded
+# that the median is over SLOW_LIMIT no copy can be told slow; CHILD_TIMEOUT is then the only bound.
 CHILD_TIMEOUT = 300
 SLOW_LIMIT = CHILD_TIMEOUT / 2
 SLOW_FACTOR = 4
+SLOW_PEER = 2
 
 
 def run_copy(path, suite=None, env=None):
@@ -6326,15 +7105,25 @@ def isolation_guard():
     return 0
 
 
-def slow_conviction(secs, baseline):
-    """True when a conviction took more than SLOW_LIMIT and more than SLOW_FACTOR times the pass's baseline, the
-    unmutated suite's seconds (None: SLOW_LIMIT alone)."""
-    return secs > SLOW_LIMIT and (baseline is None or secs > SLOW_FACTOR * baseline)
+def slow_conviction(secs, baseline, median):
+    """True when a conviction took more than SLOW_LIMIT, more than SLOW_FACTOR times the pass's baseline (the
+    unmutated suite's seconds) and more than SLOW_PEER times the median of the pass's convictions."""
+    return secs > SLOW_LIMIT and secs > SLOW_FACTOR * baseline and secs > SLOW_PEER * median
 
 
-def copy_judge(name, path, test, suite=None, env=None, by=None, baseline=None, clock=time.monotonic):
+def slow_lines(took, baseline):
+    """The FAILED lines of the slow convictions in took, a list of (name, seconds), in name order."""
+    if not took:
+        return []
+    median = statistics.median(secs for _, secs in took)
+    return ["FAILED: %s was convicted in %.0f s, more than half the %d s limit (baseline %.0f s, median copy %.0f s): "
+            "bound the wait its copy runs out" % (name, secs, CHILD_TIMEOUT, baseline, median)
+            for name, secs in sorted(took) if slow_conviction(secs, baseline, median)]
+
+
+def copy_judge(name, path, test, suite=None, env=None, by=None, took=None, clock=time.monotonic):
     """A judge for one broken copy: convicted when the copy fails and its output holds the convicting line (by,
-    else test's FAIL or ERROR line). A conviction that slow_conviction calls slow is a failure."""
+    else test's FAIL or ERROR line). A conviction's (name, seconds) goes to took, for slow_lines."""
     def judge():
         t = clock()
         rc, out = run_copy(path, suite, env)
@@ -6342,21 +7131,28 @@ def copy_judge(name, path, test, suite=None, env=None, by=None, baseline=None, c
         if rc is None:
             return "FAILED: %s hung past %d s" % (name, CHILD_TIMEOUT), False
         if rc != 0 and (by in out if by else ("FAIL: %s " % test in out or "ERROR: %s " % test in out)):
-            if slow_conviction(secs, baseline):
-                return ("FAILED: %s was convicted in %.0f s, more than half the %d s limit (baseline %s): bound the "
-                        "wait its copy runs out" % (name, secs, CHILD_TIMEOUT,
-                                                    "unknown" if baseline is None else "%.0f s" % baseline), False)
+            if took is not None:
+                took.append((name, secs))
             return "convicted: %s (by %s, %.0f s)" % (name, test, secs), True
         return ("FAILED: mutant %r survived (%s did not fail, %.0f s)\n%s" % (name, test, secs, out[-2000:]),
                 False)
     return judge
 
 
+def report_slow(took, baseline):
+    """Print the slow convictions of a finished pass; how many there are."""
+    lines = slow_lines(took, baseline)
+    for line in lines:
+        print(line, flush=True)
+    return len(lines)
+
+
 # Self-mutants: copies of THIS file, judged by the same collector. S1 removes the sentinels and runs against the
 # SIGN_LATE_WRITE Desk with HOME a probe dir under ROOT holding a fixture record and NOWHERE_DESK_STATE unset, so
 # only the guard's invoking-dir arm can convict it, without touching the real dir. J1, J2 and J3 break the collector;
 # T1 stops catching SIGTERM, so a terminated run leaves its temp root. L1 accepts a slow conviction. L2 lets a wait
-# for a stub child run to its bound after its request has answered.
+# for a stub child run to its bound after its request has answered. L3 leaves out the median of the pass; L4 and L5
+# lose a slow conviction on its way to the verdict.
 SELF_MUTANTS = [
     ("S1 the sentinels removed",
      '\nos.environ["HOME"] = SENTINEL_HOME\nos.environ["NOWHERE_DESK_STATE"] = SENTINEL_STATE\n', "\n",
@@ -6370,7 +7166,13 @@ SELF_MUTANTS = [
      "test_a_judge_that_leaves_no_verdict_is_a_failure"),
     ("T1 SIGTERM not caught", "    signal.signal(_sig, on_terminate)\n", "    pass\n",
      "test_a_terminated_run_leaves_no_temp_root"),
-    ("L1 a slow conviction accepted", "            if slow_conviction(secs, baseline):\n", "            if False:\n",
+    ("L1 a slow conviction accepted", "for name, secs in sorted(took) if slow_conviction(secs, baseline, median)]\n",
+     "for name, secs in sorted(took) if False]\n", "test_a_slow_conviction_fails_the_pass"),
+    ("L3 the load the copies share ignored", " and secs > SLOW_PEER * median\n", "\n",
+     "test_a_slow_conviction_fails_the_pass"),
+    ("L4 a slow conviction printed but not counted", "    return len(lines)\n", "    return 0\n",
+     "test_a_slow_conviction_is_counted_and_printed"),
+    ("L5 a conviction's time not kept", "                took.append((name, secs))\n", "                pass\n",
      "test_a_slow_conviction_fails_the_pass"),
     ("L2 a wait goes on after its request has answered", "            if ended:\n", "            if False:\n",
      "test_a_wait_ends_when_its_request_has_answered"),
@@ -6391,7 +7193,7 @@ def mutate():
         print("FAILED: the unmutated suite does not pass (%.0f s):\n%s" % (baseline, out))
         return 1
     print("baseline: passes (%.0f s)" % baseline, flush=True)
-    items, judges, copies = [], {}, {}
+    items, judges, copies, took = [], {}, {}, []
     for name, old, new, test in MUTANTS:
         items.append(name)
         n = src.count(old)
@@ -6402,7 +7204,7 @@ def mutate():
         path = os.path.join(tempfile.mkdtemp(dir=ROOT), "release_desk.py")
         write(path, src.replace(old, new))
         copies[name] = path
-        judges[name] = copy_judge(name, path, test, baseline=baseline)
+        judges[name] = copy_judge(name, path, test, took=took)
     for name, old, new, test in SELF_MUTANTS:
         items.append(name)
         n = me.count(old)
@@ -6419,10 +7221,11 @@ def mutate():
             probe = os.path.join(d, "home")
             write(os.path.join(probe, ".local/state/nowhere-release-desk/results", BN, "seed.json"), "{}\n")
             judges[name] = copy_judge(name, late, test, suite, {"HOME": probe, "NOWHERE_DESK_STATE": None},
-                                      by=GUARD_FAIL, baseline=baseline)
+                                      by=GUARD_FAIL, took=took)
         else:
-            judges[name] = copy_judge(name, DESK_PATH, test, suite, baseline=baseline)
+            judges[name] = copy_judge(name, DESK_PATH, test, suite, took=took)
     bad = judge_in_order(items, lambda name: judges[name](), jobs, lambda line: print(line, flush=True))
+    bad += report_slow(took, baseline)
     print("all %d mutants convicted" % len(items) if not bad else "%d mutant(s) not convicted" % bad)
     return 1 if bad else 0
 

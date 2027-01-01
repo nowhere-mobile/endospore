@@ -65,7 +65,7 @@ func TestTheRecoveryCodeEnumeratesAHardenedProfileOffHandset(t *testing.T) {
 	}
 
 	// (2) WITH THE CODE it must open, off-handset, with no session.
-	full, fullMeasured := profileFootprintRec(base, name, pass, nil, entropy)
+	full, fullMeasured := profileFootprintRec(base, name, pass, nil, entropy, nil)
 	if !fullMeasured {
 		t.Fatal("the recovery code did not open a hardened vault -- this is the whole point of the slice: " +
 			"an export runs LOGGED OFF, so the secure element is never available and the code is the only " +
@@ -121,7 +121,7 @@ func TestAWrongRecoveryCodeDoesNotSilentlyProduceAShortList(t *testing.T) {
 		t.Fatalf("EntropyFromMnemonic: %v", err)
 	}
 
-	if _, measured := profileFootprintRec(base, name, pass, nil, entropy); measured {
+	if _, measured := profileFootprintRec(base, name, pass, nil, entropy, nil); measured {
 		t.Error("a recovery code from a DIFFERENT profile reported the vault as measured -- the walk would " +
 			"return heads with no chunks and the caller would act on it")
 	}

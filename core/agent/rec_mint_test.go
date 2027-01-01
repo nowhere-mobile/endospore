@@ -70,8 +70,11 @@ func TestRecMintMarker(t *testing.T) {
 		t.Errorf("a failed table write: contact marker %v (want none), event marker %v (want kept)", rmExists(mc), rmExists(me))
 	}
 
-	for _, mode := range []string{"measure", "", "0"} {
+	for _, mode := range []string{"measure", "", "0", "1"} {
 		const p2 = "rmMarkerOther"
+		if mode == "1" {
+			t.Setenv("NOWHERE_CONVERGE_REC", "0") // the records are held back
+		}
 		recBaseEnv(t, mode, p2, recBaseDK1)
 		if mode == "" {
 			os.Unsetenv("NOWHERE_CONVERGE")

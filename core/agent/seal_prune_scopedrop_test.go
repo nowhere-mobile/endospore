@@ -15,7 +15,7 @@ import (
 
 // NWP-20261208-15: a bare-shaped #de, #sys, #keys or #apps (and since NWP-20261218-12 #media) seal records the chunks it stopped naming, the next due
 // bare-vault seal releases them under the BARE vault's release generation, and a bare-shaped scope push checks that
-// generation. test-seal-prune-scopedrop.sh re-runs these tests against copies of seal_prune_release.go and main.go
+// generation. test-seal-prune-scopedrop.sh re-runs these tests against copies of seal_prune_release.go, release_gen.go and main.go
 // with each guard broken in turn. Every test uses its OWN profile name and its own blob cache dir (sprelSetup or
 // relGenEnv). The record file is parsed here by hand, so every assertion runs (and fails) against a tree without it.
 
@@ -366,6 +366,159 @@ func TestSealPruneScopeDropPushChecksBareGen(t *testing.T) {
 	out = push(2)
 	if !blobCacheKnown("sprsdpushK2") {
 		t.Errorf("a bare-shaped #apps push at the recorded bare generation dropped the chunk cache\n%s", out)
+	}
+}
+
+// NWP-20270108-03: the bare vault's release generation is used only once the vault verifies under its own key.
+
+// sprsdUnread is the line a bare-shaped scope push prints when it drops the cache without a usable generation.
+const sprsdUnread = "the bare release generation could not be read"
+
+// sprsdAppsPush seals one file of the round into name's #apps scope and returns what the seal printed.
+func sprsdAppsPush(t *testing.T, base, name, pass string, round int) string {
+	t.Helper()
+	src := t.TempDir()
+	if err := os.WriteFile(filepath.Join(src, "a.txt"), []byte("apps payload "+strconv.Itoa(round)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	before := readHead(base, name+"#apps", pass)
+	var out string
+	if didPanic(func() { out = captureStdout(t, func() { pushProfile(base, name+"#apps", pass, src) }) }) || sealRefused {
+		t.Fatalf("the #apps seal failed:\n%s", out)
+	}
+	after := readHead(base, name+"#apps", pass)
+	if after == "" || after == before {
+		t.Fatalf("the #apps seal published no head:\n%s", out)
+	}
+	if _, isV := parseVault(getHeadBlob(base, after)); isV {
+		t.Fatal("fixture: the #apps head is a vault")
+	}
+	return out
+}
+
+// sprsdAlteredHead makes a profile whose signed bare head is release generation 3 on a phone that recorded 1, then
+// puts the stored head's number back to 1 without signing it again. It returns the signed head.
+func sprsdAlteredHead(t *testing.T, base, cache, name, pass string) string {
+	t.Helper()
+	createVault(base, name, pass)
+	relGenSetGen(t, base, name, pass, 3)
+	signed := readHead(base, name, pass)
+	v, dk := snapDelHead(t, base, name, pass)
+	v.ReleaseGen = 1
+	if v.Sig == "" || verifyVault(v, dk) {
+		t.Fatal("fixture: the altered head still verifies, or carries no signature")
+	}
+	putHead(base, name, pass, postBlob(base, serializeVault(v)))
+	if err := relGenRecord(cache, relGenHeadKey(base, name, pass), 1); err != nil {
+		t.Fatal(err)
+	}
+	return signed
+}
+
+func TestSealPruneScopeDropBareGenAlteredHead(t *testing.T) {
+	base := newHTTPStore(t)
+	p := relGenEnv(t)
+	const name, pass = "sprsd-altered", "scope drop altered bare head"
+	sprsdAlteredHead(t, base, p, name, pass)
+	blobCacheAdd("sprsdalteredK")
+	out := sprsdAppsPush(t, base, name, pass, 1)
+	if blobCacheKnown("sprsdalteredK") {
+		t.Errorf("an #apps push trusted the release generation of a bare head that does not verify\n%s", out)
+	}
+	if !strings.Contains(out, sprsdUnread) {
+		t.Errorf("the push did not print %q\n%s", sprsdUnread, out)
+	}
+	if g, ok := relGenSeen(p, relGenHeadKey(base, name, pass)); !ok || g != 1 {
+		t.Errorf("bare record after the push = (%d, %v), want (1, true): nothing may be recorded", g, ok)
+	}
+}
+
+func TestSealPruneScopeDropBareGenThenGoodHead(t *testing.T) {
+	base := newHTTPStore(t)
+	p := relGenEnv(t)
+	const name, pass = "sprsd-goodagain", "scope drop good head again"
+	signed := sprsdAlteredHead(t, base, p, name, pass)
+	sprsdAppsPush(t, base, name, pass, 1)
+
+	putHead(base, name, pass, signed)
+	blobCacheAdd("sprsdgoodagainK")
+	out := sprsdAppsPush(t, base, name, pass, 2)
+	if blobCacheKnown("sprsdgoodagainK") {
+		t.Errorf("the first #apps push under the good head kept the chunk cache\n%s", out)
+	}
+	if strings.Contains(out, sprsdUnread) {
+		t.Errorf("the push could not read a good head\n%s", out)
+	}
+	if g, ok := relGenSeen(p, relGenHeadKey(base, name, pass)); !ok || g != 3 {
+		t.Errorf("bare record after the push = (%d, %v), want (3, true)", g, ok)
+	}
+}
+
+// A tied profile saved without its chip secret at hand keeps the clear number. The check is called directly: a first
+// #apps push there is skipped by scopeHeadMayBeCreated before it reaches the check.
+func TestSealPruneScopeDropBareGenUnopenedKept(t *testing.T) {
+	base := newHTTPStore(t)
+	p := relGenEnv(t)
+	t.Setenv("NOWHERE_SE_SECRET", "")
+	t.Setenv("NOWHERE_FIDO2_HMAC", "")
+	const name, pass = "sprsd-tied", "scope drop tied bare vault"
+	createVault(base, name, pass)
+	relGenSetGen(t, base, name, pass, 3)
+	if err := enrollSE(base, name, pass, bytes.Repeat([]byte{7}, 32)); err != nil {
+		t.Fatal(err)
+	}
+	head := readHead(base, name, pass)
+	v, isV := parseVault(getHeadBlob(base, head))
+	if !isV || v.Sig == "" || v.ReleaseGen != 3 || openVaultDK(v, name, pass) != nil {
+		t.Fatal("fixture: want a signed tied vault at release generation 3 that no slot opens here")
+	}
+	bareKey := relGenHeadKey(base, name, pass)
+	check := func(recorded uint64) string {
+		t.Helper()
+		if err := relGenRecord(p, bareKey, recorded); err != nil {
+			t.Fatal(err)
+		}
+		blobCacheAdd("sprsdtiedK")
+		return captureStdout(t, func() { relGenAtBareShapedScope(base, name+"#apps", pass, head) })
+	}
+
+	out := check(3)
+	if !blobCacheKnown("sprsdtiedK") {
+		t.Errorf("a bare vault no slot opens dropped the chunk cache at its recorded generation\n%s", out)
+	}
+	if out != "" {
+		t.Errorf("the check printed %q, want nothing", out)
+	}
+
+	// The control: another record drops the cache and records the clear number.
+	out = check(1)
+	if blobCacheKnown("sprsdtiedK") {
+		t.Errorf("a bare vault no slot opens kept a cache filled under another generation\n%s", out)
+	}
+	if g, ok := relGenSeen(p, bareKey); !ok || g != 3 {
+		t.Errorf("bare record after the check = (%d, %v), want (3, true)", g, ok)
+	}
+}
+
+func TestSealPruneScopeDropBareGenLegacyHead(t *testing.T) {
+	base := newHTTPStore(t)
+	p := relGenEnv(t)
+	const name, pass = "sprsd-legacy", "scope drop legacy bare head"
+	putHead(base, name, pass, sealManifest(t, base, name, pass, nil))
+	if _, isV := parseVault(getHeadBlob(base, readHead(base, name, pass))); isV {
+		t.Fatal("fixture: the bare head is a vault")
+	}
+	bareKey := relGenHeadKey(base, name, pass)
+	if err := relGenRecord(p, bareKey, 0); err != nil {
+		t.Fatal(err)
+	}
+	blobCacheAdd("sprsdlegacyK")
+	out := sprsdAppsPush(t, base, name, pass, 1)
+	if !blobCacheKnown("sprsdlegacyK") {
+		t.Errorf("an #apps push under a bare head from before vaults dropped the chunk cache\n%s", out)
+	}
+	if g, ok := relGenSeen(p, bareKey); !ok || g != 0 {
+		t.Errorf("bare record after the push = (%d, %v), want (0, true)", g, ok)
 	}
 }
 

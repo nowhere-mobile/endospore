@@ -19,6 +19,9 @@
 # leaking it again. Endospore only: LineageOS 22.2 still ATTACHes the CE file to the DE connection, so closing
 # the DE helper closes both there and this anchor does not exist.
 #
+# GrapheneOS 2026120400 (Android 17 QPR2) closes the CE helper in close() itself, but does not mark CE detached. This
+# script takes either text and leaves the same method behind (NWP-20261224-34).
+#
 # Lands in services.jar -> full `m`, system reflash. To verify a build carries it: logcat shows
 #   AccountsDb: nowhere: closed the CE accounts db with the DE one (NWP-20261004-01)
 # right after "AccountManagerService: onUserStopped <n>", and no system_server fd under /data/system_ce/<n>/.
@@ -45,6 +48,15 @@ anchor = '''    @Override
         mDeDatabase.close();
     }
 '''
+# Android 17 QPR2 (GrapheneOS 2026120400 on) closes the CE helper itself; what is left to add is the detach and the line.
+anchor_qpr2 = '''    @Override
+    public void close() {
+        mDeDatabase.close();
+        if (mCeDatabase != null) {
+            mCeDatabase.close();
+        }
+    }
+'''
 patched = '''    @Override
     public void close() {
         mDeDatabase.close();
@@ -60,8 +72,8 @@ patched = '''    @Override
         }
     }
 '''
-if s.count(anchor) != 1:
+if s.count(anchor) + s.count(anchor_qpr2) != 1:
     print("[accountsdb-close-ce] AccountsDb.close() ANCHOR NOT FOUND (upstream changed?) -- aborting"); sys.exit(2)
-open(p, 'w', encoding='utf-8').write(s.replace(anchor, patched, 1))
+open(p, 'w', encoding='utf-8').write(s.replace(anchor, patched).replace(anchor_qpr2, patched))
 print("[accountsdb-close-ce] AccountsDb.close() now closes the CE helper (NWP-20261004-01)")
 PY

@@ -163,8 +163,7 @@ func portKeysSet(base, name, pass string, se []byte, on bool, h []byte) error {
 			return
 		}
 		cur.Version++
-		signVault(cur, dk)
-		vh := postBlob(base, serializeVault(cur))
+		vh := postBlob(base, mustVaultBlob(cur, dk, name, pass))
 		putHead(base, name, pass, vh)
 		if cur.RecoveryRef != "" {
 			putRef(base, cur.RecoveryRef, vh)

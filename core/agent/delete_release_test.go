@@ -771,3 +771,83 @@ func TestDeleteReleaseScopeLinesLogNoSecret(t *testing.T) {
 		t.Errorf("the real delete did not send the wallet blob")
 	}
 }
+
+// NWP-20270108-08: a vault whose signature does not verify names nothing to release. Both alterations below REMOVE a
+// History entry: one that pointed at a missing blob would release nothing without any check of the signature.
+
+// releaseDeletedProfile sends nothing for a signed vault altered in the store and says why, called directly and inside
+// a real delete, whose verdict stays "deleted". The unaltered signed vault is the control in both.
+func TestDeleteReleaseAlteredVault(t *testing.T) {
+	const reason = "[agent] delete: nothing released early -- the vault does not verify against its signature\n"
+	gw, bodies := delRelGateway(t, http.StatusOK)
+	delRelEnv(t, gw)
+
+	f := delRelVault(t, "alt1", 61)
+	signVault(f.v, f.dk)
+	out := snapRelStderr(t, func() { releaseDeletedProfile(f.base, f.dk, f.v, nil) })
+	if len(*bodies) != 1 || len((*bodies)[0]) != len(f.set) {
+		t.Fatalf("control: %d release request(s) for a vault that verifies, want 1 with its whole set; output %q", len(*bodies), out)
+	}
+	f.v.History = f.v.History[:2]
+	*bodies = nil
+	out = snapRelStderr(t, func() { releaseDeletedProfile(f.base, f.dk, f.v, nil) })
+	if len(*bodies) != 0 {
+		t.Errorf("an altered vault sent %d release request(s), want none", len(*bodies))
+	}
+	if out != reason {
+		t.Errorf("an altered vault printed %q, want %q", out, reason)
+	}
+
+	for _, altered := range []bool{false, true} {
+		*bodies = nil
+		base := newHTTPStore(t)
+		name, pass := "delrel-alt2", "delrel alt2 passphrase"
+		if altered {
+			name = "delrel-alt3"
+		}
+		createVault(base, name, pass)
+		v, dk := snapDelHead(t, base, name, pass)
+		m := snapRelManifest(t, base, dk, []string{snapRelHex(name + "-h1")}, nil)
+		v.History = []headSnap{{Version: 1, Manifest: m}}
+		signVault(v, dk)
+		if altered {
+			v.History = nil
+		}
+		putRef(base, headKey(base, name, pass), postBlob(base, serializeVault(v)))
+		var got string
+		out := snapRelStderr(t, func() { got = deleteProfile(base, name, pass) })
+		if got != "deleted" {
+			t.Errorf("altered=%v: delete = %q, want deleted", altered, got)
+		}
+		if want := map[bool]int{false: 1, true: 0}[altered]; len(*bodies) != want {
+			t.Errorf("altered=%v: the delete sent %d release request(s), want %d; output %q", altered, len(*bodies), want, out)
+		}
+		if strings.Contains(out, reason) != altered {
+			t.Errorf("altered=%v: the reason line is wrong in %q", altered, out)
+		}
+	}
+}
+
+// scopeReleaseSet refuses a signed scope vault altered in the store. deletedScopeKey already hands out no key for one,
+// so the check is called directly.
+func TestDeleteReleaseAlteredScope(t *testing.T) {
+	base := newHTTPStore(t)
+	name, pass := "delrel-altscope", "delrel altscope passphrase"
+	c := func(s string) string { return snapRelHex(name + "-" + s) }
+	key := deriveKey(name+"#sys", pass)
+	m := snapRelManifest(t, base, key, []string{c("live")}, nil)
+	mh := snapRelManifest(t, base, key, []string{c("kept")}, nil)
+	head := delRelScopeVault(t, base, name, pass, "#sys", key, m, mh)
+	set, err := scopeReleaseSet(base, key, head)
+	if want := snapRelBlobs(m, mh, c("live"), c("kept")); err != nil || !reflect.DeepEqual(snapRelKeys(set), want) {
+		t.Fatalf("control: got %v, %v; want %v", snapRelKeys(set), err, want)
+	}
+	sv, ok := parseVault(getBlob(base, head))
+	if !ok {
+		t.Fatal("setup: the scope head is not a vault")
+	}
+	sv.History = nil
+	if set, err := scopeReleaseSet(base, key, postBlob(base, serializeVault(sv))); set != nil || err == nil {
+		t.Errorf("an altered scope vault: got %v, %v; want nil and an error", snapRelKeys(set), err)
+	}
+}

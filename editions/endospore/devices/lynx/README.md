@@ -5,7 +5,9 @@
 the **device tier** (see AGENTS.md "Repository layout") under the Endospore (GrapheneOS) edition — only the
 bits hardcoded to *this* device:
 
+- `support-end` — the last month of GrapheneOS's full support for the 7a; `build-device.sh` builds no image past it.
 - `vendor/etc/os-ref` — `os-lynx`, the per-device OTA payload ref.
+- `vendor/dex2oat-lynx.mk` — pins the compiling of an app at its install (`dex2oat`) to the four little cores.
 - `vendor/etc/default-home` — the page-2 home seed: `nowhere_roamd.sh` `seed_home()` injects these apps into
   a fresh roamed profile's `launcher.db`, because GrapheneOS Launcher3 imports only the dock from the
   overlay (AGENTS.md "Home parity (E.5d)").
@@ -23,4 +25,7 @@ bits hardcoded to *this* device:
   Launcher3.
 - `patches/launcher3-media-ring-smooth.sh` — smooths that ring's animation (#128 / #172 issue 4).
 
-A second Pixel adds a sibling `devices/<codename>/`; nothing here belongs at the edition (OS) level.
+lynx is the debug phone: `build-device.sh` builds it `userdebug` unless `VARIANT=user` is set. A lynx release is built
+with `VARIANT=user OUT_DIR=out-lynx-user`, so that it does not disturb the debug tree in `out-lynx`.
+
+Each other Pixel has a sibling `devices/<codename>/`; nothing here belongs at the edition (OS) level.

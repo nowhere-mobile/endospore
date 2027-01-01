@@ -96,9 +96,10 @@ var portStageLine5 = regexp.MustCompile(`^[0-9a-f]{16}:[0-9a-f]{64}$`)
 func TestPortRootSignInStagesDKOnly(t *testing.T) {
 	base, _ := adoptSetup(t)
 	const name, pass = "portstaget1", "portstage t1 passphrase"
-	v, dk := portStageProfile(t, base, name, pass, portStageDKOnly(t, true))
+	v, _ := portStageProfile(t, base, name, pass, portStageDKOnly(t, true))
+	dk := openVaultDKSE(v, name, pass, nil)
 	calls := portStageRecorder(t, "OK")
-	log := portStageCapture(t, func() { stagePortRootAtSignIn(t.TempDir(), name, pass, "11", v, nil) })
+	log := portStageCapture(t, func() { stagePortRootAtSignIn(t.TempDir(), "11", v, dk) })
 	if len(*calls) != 1 {
 		t.Fatalf("stageroot called %d times, want 1", len(*calls))
 	}
@@ -120,7 +121,7 @@ func TestPortRootSignInStagesDKOnly(t *testing.T) {
 		t.Fatalf("log = %q, want one staged line", log)
 	}
 	// A second sign-in gets another generation.
-	stagePortRootAtSignIn(t.TempDir(), name, pass, "11", v, nil)
+	stagePortRootAtSignIn(t.TempDir(), "11", v, dk)
 	if len(*calls) != 2 || (*calls)[1].Line5[:16] == c.Line5[:16] {
 		t.Fatal("a second sign-in reused the session generation")
 	}
@@ -138,9 +139,9 @@ func TestPortRootSignInOffOrAbsent(t *testing.T) {
 	}
 	calls := portStageRecorder(t, "OK")
 	log := portStageCapture(t, func() {
-		stagePortRootAtSignIn(t.TempDir(), offName, offPass, "12", off, nil)
-		stagePortRootAtSignIn(t.TempDir(), noName, noPass, "12", none, nil)
-		stagePortRootAtSignIn(t.TempDir(), noName, noPass, "12", nil, nil)
+		stagePortRootAtSignIn(t.TempDir(), "12", off, openVaultDKSE(off, offName, offPass, nil))
+		stagePortRootAtSignIn(t.TempDir(), "12", none, openVaultDKSE(none, noName, noPass, nil))
+		stagePortRootAtSignIn(t.TempDir(), "12", nil, nil)
 	})
 	if len(*calls) != 0 || log != "" {
 		t.Fatalf("an off or absent key-root: %d stageroot call(s), log %q; want none", len(*calls), log)
@@ -169,6 +170,7 @@ func TestPortRootSignInKeyRecord(t *testing.T) {
 	if len(v.PortRoot.Keys) != 2 || v.PortRoot.DK != "" {
 		t.Fatal("control failed: the head does not hold exactly two key records")
 	}
+	dk := openVaultDKSE(v, name, pass, nil)
 	calls := portStageRecorder(t, "OK")
 	for _, tc := range []struct {
 		what, hmac, want string
@@ -181,7 +183,7 @@ func TestPortRootSignInKeyRecord(t *testing.T) {
 	} {
 		*calls = nil
 		t.Setenv("NOWHERE_FIDO2_HMAC", tc.hmac)
-		log := portStageCapture(t, func() { stagePortRootAtSignIn(t.TempDir(), name, pass, "13", v, nil) })
+		log := portStageCapture(t, func() { stagePortRootAtSignIn(t.TempDir(), "13", v, dk) })
 		if log != "[logind] portable keys user 13: "+tc.want+"\n" {
 			t.Fatalf("%s: log = %q, want %s", tc.what, log, tc.want)
 		}
@@ -201,6 +203,7 @@ func TestPortRootSignInReplies(t *testing.T) {
 	base, _ := adoptSetup(t)
 	const name, pass = "portstaget4", "portstage t4 passphrase"
 	v, _ := portStageProfile(t, base, name, pass, portStageDKOnly(t, true))
+	dk := openVaultDKSE(v, name, pass, nil)
 	for _, tc := range []struct{ reply, want string }{
 		{"ERR-NOTMPFS", "notmpfs"},
 		{"ERR-NOTMPFS\n", "notmpfs"},
@@ -215,7 +218,7 @@ func TestPortRootSignInReplies(t *testing.T) {
 		calls := portStageRecorder(t, tc.reply)
 		wentOn := false
 		log := portStageCapture(t, func() {
-			stagePortRootAtSignIn(t.TempDir(), name, pass, "14", v, nil)
+			stagePortRootAtSignIn(t.TempDir(), "14", v, dk)
 			wentOn = true
 		})
 		if !wentOn || len(*calls) != 1 {
@@ -230,13 +233,14 @@ func TestPortRootSignInReplies(t *testing.T) {
 	orig := portRootSignInRand
 	t.Cleanup(func() { portRootSignInRand = orig })
 	portRootSignInRand = func([]byte) (int, error) { return 0, errors.New("no entropy") }
-	log := portStageCapture(t, func() { stagePortRootAtSignIn(t.TempDir(), name, pass, "14", v, nil) })
+	log := portStageCapture(t, func() { stagePortRootAtSignIn(t.TempDir(), "14", v, dk) })
 	if len(*calls) != 0 || log != "[logind] portable keys user 14: refused\n" {
 		t.Fatalf("no generation: %d stageroot calls, log %q; want 0 and refused", len(*calls), log)
 	}
 }
 
 // T5: a head whose Sig does not verify under the DK, and a passphrase that opens no DK, are unverified and stage nothing.
+// NWP-20270108-12: an UNSIGNED head with the switch on is unverified too; an unsigned head without the field is silent.
 func TestPortRootSignInUnverified(t *testing.T) {
 	base, _ := adoptSetup(t)
 	const name, pass = "portstaget5", "portstage t5 passphrase"
@@ -251,12 +255,29 @@ func TestPortRootSignInUnverified(t *testing.T) {
 	}
 	calls := portStageRecorder(t, "OK")
 	log := portStageCapture(t, func() {
-		stagePortRootAtSignIn(t.TempDir(), name, pass, "15", bad, nil)
-		stagePortRootAtSignIn(t.TempDir(), name, "portstage t5 another passphrase", "15", portRootClone(t, v), nil)
+		stagePortRootAtSignIn(t.TempDir(), "15", bad, openVaultDKSE(bad, name, pass, nil))
+		other := portRootClone(t, v)
+		stagePortRootAtSignIn(t.TempDir(), "15", other, openVaultDKSE(other, name, "portstage t5 another passphrase", nil))
 	})
 	want := "[logind] portable keys user 15: unverified\n"
 	if len(*calls) != 0 || log != want+want {
 		t.Fatalf("%d stageroot call(s), log %q; want none and two unverified lines", len(*calls), log)
+	}
+	unsigned := portRootClone(t, v)
+	unsigned.Sig = ""
+	bare := portRootClone(t, unsigned)
+	bare.PortRoot = nil
+	log = portStageCapture(t, func() {
+		stagePortRootAtSignIn(t.TempDir(), "15", unsigned, openVaultDKSE(unsigned, name, pass, nil))
+	})
+	if len(*calls) != 0 || log != want {
+		t.Fatalf("unsigned, switch on: %d stageroot call(s), log %q; want none and one unverified line", len(*calls), log)
+	}
+	log = portStageCapture(t, func() {
+		stagePortRootAtSignIn(t.TempDir(), "15", bare, openVaultDKSE(bare, name, pass, nil))
+	})
+	if len(*calls) != 0 || log != "" {
+		t.Fatalf("unsigned, no field: %d stageroot call(s), log %q; want none", len(*calls), log)
 	}
 }
 
@@ -277,8 +298,8 @@ func TestPortRootSignInNoSecretInLog(t *testing.T) {
 	calls := portStageRecorder(t, "OK")
 	t.Setenv("NOWHERE_FIDO2_HMAC", hex.EncodeToString(k.HMAC))
 	log := portStageCapture(t, func() {
-		stagePortRootAtSignIn(t.TempDir(), dkName, dkPass, "16", dkv, nil)
-		stagePortRootAtSignIn(t.TempDir(), kName, kPass, "16", kv, nil)
+		stagePortRootAtSignIn(t.TempDir(), "16", dkv, openVaultDKSE(dkv, dkName, dkPass, nil))
+		stagePortRootAtSignIn(t.TempDir(), "16", kv, openVaultDKSE(kv, kName, kPass, nil))
 	})
 	if len(*calls) != 2 {
 		t.Fatalf("control failed: %d stageroot calls, want 2", len(*calls))
@@ -302,7 +323,130 @@ func TestPortRootSignInNoSecretInLog(t *testing.T) {
 	}
 }
 
-// T7: handleRoamIn calls stagePortRootAtSignIn exactly once, with the head and secret it holds, after the stored
+// NWP-20270108-12: a signed head whose switch was turned off, or whose port_root was removed, without a new signature
+// is unverified, never silent; the same head unaltered is staged once.
+func TestPortRootSignInSwitchAltered(t *testing.T) {
+	base, _ := adoptSetup(t)
+	const name, pass = "portstageswitch", "portstage switch passphrase"
+	v, _ := portStageProfile(t, base, name, pass, portStageDKOnly(t, true))
+	dk := openVaultDKSE(v, name, pass, nil)
+	off, gone := portRootClone(t, v), portRootClone(t, v)
+	off.PortRoot.On = false
+	gone.PortRoot = nil
+	if !v.PortRoot.On || off.Sig != v.Sig || gone.Sig != v.Sig || v.Sig == "" {
+		t.Fatal("control failed: the clones do not carry the signature of the switched-on head")
+	}
+	for _, tc := range []struct {
+		what  string
+		v     *vault
+		want  string
+		calls int
+	}{
+		{"unaltered", v, "staged", 1},
+		{"switch turned off", off, "unverified", 0},
+		{"port_root removed", gone, "unverified", 0},
+	} {
+		calls := portStageRecorder(t, "OK")
+		log := portStageCapture(t, func() { stagePortRootAtSignIn(t.TempDir(), "17", tc.v, dk) })
+		if len(*calls) != tc.calls || log != "[logind] portable keys user 17: "+tc.want+"\n" {
+			t.Errorf("%s: %d stageroot call(s), log %q; want %d and one %s line", tc.what, len(*calls), log, tc.calls, tc.want)
+		}
+	}
+}
+
+// NWP-20270108-12: with no key nothing in the vault can be verified, so a nil key is unverified whatever the switch
+// says, even for a vault signed under the key derived from nil, which anybody can make.
+func TestPortRootSignInNoKey(t *testing.T) {
+	base, _ := adoptSetup(t)
+	const name, pass = "portstagenokey", "portstage nokey passphrase"
+	on, _ := portStageProfile(t, base, name, pass, portStageDKOnly(t, true))
+	off := portRootClone(t, on)
+	off.PortRoot.On = false
+	nilSigned := portRootClone(t, on)
+	signVault(nilSigned, nil)
+	if !verifyVault(nilSigned, nil) {
+		t.Fatal("control failed: the vault signed under a nil key does not verify under it")
+	}
+	for _, tc := range []struct {
+		what string
+		v    *vault
+	}{{"switch on", on}, {"switch off", off}, {"signed under a nil key", nilSigned}} {
+		calls := portStageRecorder(t, "OK")
+		log := portStageCapture(t, func() { stagePortRootAtSignIn(t.TempDir(), "18", tc.v, nil) })
+		if len(*calls) != 0 || log != "[logind] portable keys user 18: unverified\n" {
+			t.Errorf("%s: %d stageroot call(s), log %q; want none and one unverified line", tc.what, len(*calls), log)
+		}
+	}
+}
+
+// NWP-20270108-12: the stage uses the key the sign-in opened; portable_stage.go names no function that opens a vault or
+// derives its key. PORTROOT_STAGE_SRC names the source to read (the mutation run points it at its copy); unset,
+// portable_stage.go.
+func TestPortRootSignInNoSecondOpen(t *testing.T) {
+	src := "portable_stage.go"
+	if p := os.Getenv("PORTROOT_STAGE_SRC"); p != "" {
+		src = p
+	}
+	fset := token.NewFileSet()
+	f, err := parser.ParseFile(fset, src, nil, parser.SkipObjectResolution)
+	if err != nil {
+		t.Fatalf("parse %s: %v", src, err)
+	}
+	stage := false
+	ast.Inspect(f, func(n ast.Node) bool {
+		id, ok := n.(*ast.Ident)
+		if !ok {
+			return true
+		}
+		switch id.Name {
+		case "stagePortRootAtSignIn":
+			stage = true
+		case "openVaultDKSE", "openVaultDK", "kekSE":
+			t.Errorf("%s line %d uses %s: the stage must take the key the sign-in opened", src, fset.Position(id.Pos()).Line, id.Name)
+		}
+		return true
+	})
+	if !stage {
+		t.Fatalf("control failed: %s does not hold stagePortRootAtSignIn", src)
+	}
+}
+
+// portStageKeptKey returns the variable that a vaultLocked call's closure assigns openVaultDKSE's key to and returns,
+// or "" when the closure does not keep the key.
+func portStageKeptKey(c *ast.CallExpr) string {
+	if len(c.Args) != 2 {
+		return ""
+	}
+	fl, ok := c.Args[1].(*ast.FuncLit)
+	if !ok || len(fl.Body.List) != 2 {
+		return ""
+	}
+	as, ok := fl.Body.List[0].(*ast.AssignStmt)
+	if !ok || as.Tok != token.ASSIGN || len(as.Lhs) != 1 || len(as.Rhs) != 1 {
+		return ""
+	}
+	ret, ok := fl.Body.List[1].(*ast.ReturnStmt)
+	if !ok || len(ret.Results) != 1 {
+		return ""
+	}
+	key, ok := as.Lhs[0].(*ast.Ident)
+	if !ok {
+		return ""
+	}
+	open, ok := as.Rhs[0].(*ast.CallExpr)
+	if !ok {
+		return ""
+	}
+	fn, _ := open.Fun.(*ast.Ident)
+	back, _ := ret.Results[0].(*ast.Ident)
+	if fn == nil || fn.Name != "openVaultDKSE" || back == nil || back.Name != key.Name {
+		return ""
+	}
+	return key.Name
+}
+
+// T7: handleRoamIn calls stagePortRootAtSignIn exactly once, with the head it holds and the key that its vaultLocked
+// check assigned, after the stored
 // profile's stashRoamInPIN and before both OK reply lines. PORTROOT_WIRED_SRC names the source to read (the mutation
 // run points it at its main.go copy); unset, main.go.
 func TestPortRootSignInWired(t *testing.T) {
@@ -325,6 +469,7 @@ func TestPortRootSignInWired(t *testing.T) {
 		t.Fatalf("%s: no handleRoamIn", src)
 	}
 	var stage, stash []*ast.CallExpr
+	var kept []string // the variable each vaultLocked closure assigns from openVaultDKSE and returns
 	var replies []token.Pos
 	ast.Inspect(fn.Body, func(n ast.Node) bool {
 		c, ok := n.(*ast.CallExpr)
@@ -336,6 +481,8 @@ func TestPortRootSignInWired(t *testing.T) {
 			switch fun.Name {
 			case "stagePortRootAtSignIn":
 				stage = append(stage, c)
+			case "vaultLocked":
+				kept = append(kept, portStageKeptKey(c))
 			case "stashRoamInPIN":
 				if len(c.Args) > 1 {
 					if l, ok := c.Args[1].(*ast.BasicLit); ok && l.Value == `"s3"` {
@@ -370,8 +517,11 @@ func TestPortRootSignInWired(t *testing.T) {
 		}
 		args = append(args, id.Name)
 	}
-	if got := strings.Join(args, ", "); got != "dest, name, pass, uid, headVault, seKey" {
-		t.Fatalf("stagePortRootAtSignIn(%s), want (dest, name, pass, uid, headVault, seKey)", got)
+	if len(kept) != 1 || kept[0] == "" {
+		t.Fatalf("handleRoamIn's vaultLocked closures keep the key they open in %q, want one variable", kept)
+	}
+	if got, want := strings.Join(args, ", "), "dest, uid, headVault, "+kept[0]; got != want {
+		t.Fatalf("stagePortRootAtSignIn(%s), want (%s)", got, want)
 	}
 	at := stage[0].Pos()
 	if at < stash[0].End() {

@@ -783,7 +783,7 @@ func shrinkIntentProvenance(ref string) (string, []string) {
 // packages that vanished from the manifest Pkg index (and are not merely deferred now -- a deferred rel
 // first path segment is its package) are a subset of the declared set, and there was a measured index to
 // compare against. No index means no verification, and unverifiable is refused. The []string return
-// names the unexplained packages, for the refusal message.
+// names the unexplained packages; the refusal message prints only their count (NWP-20270107-39).
 func shrinkIntentAllowed(kind string, declared []string, oldPkg, newPkg map[string]int64, newDeferredRels []string) (bool, []string) {
 	if kind == "android" {
 		return false, nil // shrinkAndroidExplains judges it: an android marker never reaches the outright path
@@ -863,7 +863,7 @@ const shrinkShortfallTop = 8
 //
 // TAGS, and the one presence rule. "present" is pkgPresenceSet's -- the rule the shrink-intent verdict and the
 // #apps presence guard use -- so a package this list calls "deferred now" can never be one an adjacent
-// "unexplained: [...]" line names as vanished (inferred intents arm #apps only, main.go markShrinkIntentInferred,
+// "N package(s) unexplained" line counts as vanished (inferred intents arm #apps only, main.go markShrinkIntentInferred,
 // where both rules see "<pkg>/<file>" identically). Deferred BYTES are attributed with attrPkgForRel, the rule the
 // Pkg index itself is built by, and compared head vs walk: deferredMap also carries forward old entries the walk
 // never saw, so mere presence of a deferred rel says nothing about where the missing essential bytes went.

@@ -480,11 +480,14 @@ func TestRecRecordSave(t *testing.T) {
 			rrsUntouched(t, o)
 		})
 
-		t.Run(k.kind+": off and measure change nothing", func(t *testing.T) {
-			for _, mode := range []string{"", "0", "measure"} {
+		t.Run(k.kind+": off, measure and the records held back change nothing", func(t *testing.T) {
+			for _, mode := range []string{"", "0", "measure", "1"} {
 				p := pre + "off" + mode
 				_, o := rrsWorld(t, k, p, base, true)
 				t.Setenv("NOWHERE_CONVERGE", mode)
+				if mode == "1" {
+					t.Setenv("NOWHERE_CONVERGE_REC", "0")
+				}
 				if rc, out := rwSave(p, k.kind, k.rows(4, map[int]string{1: "b"})); rc != 3 || out != "" {
 					t.Errorf("mode %q: rc %d: %q", mode, rc, out)
 				}
@@ -496,7 +499,7 @@ func TestRecRecordSave(t *testing.T) {
 	t.Run("a scoped profile is usage", func(t *testing.T) {
 		rwSetup(t, "1", "rrsusage")
 		if rc, out := rwSave("rrsusage#rec", "contact", ""); rc != 2 ||
-			out != "rec save: refused (usage: rec-save <store> <profile> <pass> <call|sms|contact|event|commit>)\n" {
+			out != "rec save: refused (usage: rec-save <store> <profile> <pass> <call|sms|contact|event|commit|stamp>)\n" {
 			t.Errorf("rc %d: %q", rc, out)
 		}
 	})

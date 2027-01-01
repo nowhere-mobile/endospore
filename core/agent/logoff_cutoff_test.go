@@ -40,8 +40,10 @@ func cutoffWorker(t *testing.T, dest string, answers map[string]string, hold map
 // sleeping, before its answer is written; the wait is in the per-answer goroutine, never in the poll loop, and a
 // cleanup closes any gate still open. When beatUntil names an op, the stand-in keeps <dest>/roam.progress fresh about
 // every 50 ms from its start until it is handed that op for the first time, then stops for good: roamd writes progress
-// while it works and goes silent when stuck, and the logoff watchdog reads a newer mtime as liveness, so A's stall can
-// begin only inside that op. Each beat is an EMPTY write that re-creates the file: runWorkerHeld removes roam.progress
+// while it works and goes silent when stuck, and the logoff watchdog reads a newer mtime as liveness. That makes an
+// early stall unlikely, not impossible: the daemon removes roam.progress at every hand-over, and a tick before the next
+// beat finds no file (NWP-20261224-66). A test that needs the stall inside the op steps logoffStallTicker by hand, as
+// steppedStall does. Each beat is an EMPTY write that re-creates the file: runWorkerHeld removes roam.progress
 // at the start of every op and when it takes a result (a Chtimes would fail on the missing file), and it relays only a
 // non-empty line, so a beat never reaches the logoff bar.
 func cutoffWorkerGated(t *testing.T, dest string, answers map[string]string, hold map[string]time.Duration, gate map[string]chan struct{}, beatUntil string) (ops func() []string) {
@@ -717,7 +719,7 @@ func TestLogoffCutoff_AVerdictAfterARetryClaimedIsNotActedOn(t *testing.T) {
 			// NWP-20261229-18, backlog row "`TestLogoffCutoff_AVerdictAfterARetryClaimedIsNotActedOn` fails the agent
 			// suite beside other lanes again, after its 2026-10 fix": evidence only. The subcase marks its waits, gate
 			// releases and B's steps on tl, the stand-in marks its hand-overs, answers and beats, and a failing run prints
-			// the timeline (registered first, so it runs last). No wait, limit or order below is changed.
+			// the timeline (registered first, so it runs last). NWP-20261229-18 changed no wait, limit or order; NWP-20261224-66 did, below.
 			tl := newCutoffTimeline()
 			t.Cleanup(func() { dumpTimelineIfFailed(t, tl) })
 			uid := c.uid
@@ -727,20 +729,25 @@ func TestLogoffCutoff_AVerdictAfterARetryClaimedIsNotActedOn(t *testing.T) {
 			if c.stuck {
 				noteMediaSweepFailed("alice", uid)
 			}
-			// A's stall is ordered by gates and a heartbeat, not by sleeps: the stand-in beats roam.progress until A's stalled
-			// op is handed over, so the watchdog can only begin counting inside that op, and that op's answer (and the
-			// wake's, and in the stuck case the retry's sweep) waits on a channel the test closes at the step it names. The
-			// 2.5 s limit is kept; it now bounds how long A sits silent, not the order of anything. logoffSync is stubbed
-			// because a real sync(2) waits on the whole host's I/O.
-			lim, hc, tick, fw, sy := logoffStallLimit, logoffStallHardCap, logoffStallTick, logoffFlushWait, logoffSync
-			logoffStallLimit, logoffStallHardCap, logoffStallTick = 2500*time.Millisecond, time.Hour, 50*time.Millisecond
+			// A's stall is ordered by gates and a hand-stepped tick, not by sleeps: A's watchdog looks only when the test
+			// sends it a tick, and the first is sent once A's stalled op has been handed over; that op's answer (and the
+			// wake's, and in the stuck case the retry's sweep) waits on a channel the test closes at the step it names.
+			// NWP-20261224-66: the watchdog used to tick by itself with a 2.5 s limit and the stand-in's heartbeat had to
+			// hold it off, but the daemon removes roam.progress at every hand-over: a tick before the next beat saw no file,
+			// counted from the LOGOUT, and on a loaded host un-stuck A before its op. logoffSync is stubbed because a real
+			// sync(2) waits on the whole host's I/O.
+			lim, hc, tick, fw, sy, tk := logoffStallLimit, logoffStallHardCap, logoffStallTick, logoffFlushWait, logoffSync, logoffStallTicker
+			logoffStallLimit, logoffStallHardCap, logoffStallTick = time.Nanosecond, time.Hour, 50*time.Millisecond
+			aTicks := make(chan time.Time)
+			logoffStallTicker = func(time.Duration) (<-chan time.Time, func()) { return aTicks, func() {} }
 			logoffFlushWait = 100 * time.Millisecond
 			logoffSync = func() {}
 			t.Cleanup(func() {
-				logoffStallLimit, logoffStallHardCap, logoffStallTick, logoffFlushWait, logoffSync = lim, hc, tick, fw, sy
+				logoffStallLimit, logoffStallHardCap, logoffStallTick, logoffFlushWait, logoffSync, logoffStallTicker = lim, hc, tick, fw, sy, tk
 			})
 			tl.mark("stall limit %s, %d goroutines", logoffStallLimit, runtime.NumGoroutine())
 			ops, gate := cutoffSubcaseWorker(t, dest, c.answers, c.stall, c.stuck, tl)
+			t.Cleanup(func() { close(aTicks) }) // ends A's watchdog when the test gives up early, before the stand-in's join
 			release := func(key string) {
 				tl.mark("release %s", key)
 				select {
@@ -762,7 +769,7 @@ func TestLogoffCutoff_AVerdictAfterARetryClaimedIsNotActedOn(t *testing.T) {
 				t0 := time.Now()
 				tl.mark("wait %q starts", what)
 				defer func() { tl.mark("wait %q ends after %dms", what, time.Since(t0).Milliseconds()) }()
-				deadline := time.Now().Add(15 * time.Second)
+				deadline := time.Now().Add(rearmHang)
 				for !cond() {
 					if time.Now().After(deadline) {
 						t.Fatalf("%s never happened; roamd was handed %v", what, ops())
@@ -771,10 +778,19 @@ func TestLogoffCutoff_AVerdictAfterARetryClaimedIsNotActedOn(t *testing.T) {
 				}
 			}
 			ropReply(t, func(c net.Conn) { handleLogout(c, dest) }) // A
+			// NWP-20261224-66: the watchdog sets sealUnstuck first and writes .roamsession back a moment later. A LOGOUT
+			// in between finds no session, is answered OK and claims nothing, so B would never run: wait for both.
+			waitFor("A's "+c.stall, func() bool { return count(c.stall) >= 1 })
 			waitFor("A's unstick", func() bool {
+				select {
+				case aTicks <- time.Now():
+				default: // the watchdog is busy with the last tick, or has returned
+				}
 				pendingReapMu.Lock()
-				defer pendingReapMu.Unlock()
-				return sealUnstuck
+				unstuck := sealUnstuck
+				pendingReapMu.Unlock()
+				_, _, u := readRoamSession(dest)
+				return unstuck && u == uid
 			})
 			tl.mark("unstick seen; %s handed %d time(s)", c.stall, count(c.stall))
 			if count(c.stall) != 1 {
@@ -784,7 +800,7 @@ func TestLogoffCutoff_AVerdictAfterARetryClaimedIsNotActedOn(t *testing.T) {
 				release(c.stall + "#1") // A's late verdict lands and runs its wake, which the stand-in holds
 				waitFor("A's "+c.bAt, func() bool { return count(c.bAt) >= 1 })
 			}
-			logoffStallLimit = time.Hour // B: its own watchdog stays quiet, as in production
+			logoffStallLimit, logoffStallTicker = time.Hour, tk // B: its own watchdog stays quiet, as in production
 			// Retry B: the user, told they are still signed in, taps Log off again.
 			got := ropReply(t, func(c net.Conn) { handleLogout(c, dest) })
 			tl.mark("B's LOGOUT replied %q", got)
@@ -803,7 +819,7 @@ func TestLogoffCutoff_AVerdictAfterARetryClaimedIsNotActedOn(t *testing.T) {
 			}
 			// Watch B's state until B's own seal is handed over (B's verdict cannot land before its `out` is answered).
 			bStart := time.Now()
-			deadline := time.Now().Add(25 * time.Second)
+			deadline := time.Now().Add(rearmHang)
 			var bad []string
 			note := func(s string) {
 				if len(bad) == 0 || bad[len(bad)-1] != s {
@@ -830,21 +846,23 @@ func TestLogoffCutoff_AVerdictAfterARetryClaimedIsNotActedOn(t *testing.T) {
 				if _, err := os.Stat(filepath.Join(dest, ".roamsession")); err == nil {
 					note("the session was re-armed under the retry")
 				}
-				if c.stuck && !stuckRead && count("sweepmedia") == 2 { // B's sweep handed over, not yet answered
+				// B's sweep is handed over and held by its gate, so only A can reset the count, a moment after its own sweep
+				// gave the slot back: wait for it, do not sample it once.
+				if c.stuck && !stuckRead && count("sweepmedia") == 2 && mediaStuckCount("alice", uid) == 0 {
 					stuckRead = true
-					if n := mediaStuckCount("alice", uid); n != 0 {
-						note(fmt.Sprintf("A's verified sweep left the failed-sweep count at %d", n))
-					}
 					release("sweepmedia#2")
 				}
 				time.Sleep(20 * time.Millisecond)
 			}
 			tl.mark("B loop exits after %dms: %d `out`(s), want %d", time.Since(bStart).Milliseconds(), count("out"), c.aOuts+1)
+			release(fmt.Sprintf("out#%d", c.aOuts+1)) // B's own seal lands only now, so its reap is never taken for A's
 			for _, b := range bad {
 				t.Errorf("A's late %s verdict: %s", c.stall, b)
 			}
 			if c.stuck && !stuckRead {
-				t.Error("the retry's sweep was never seen -- the failed-sweep count was not checked")
+				t.Errorf("A's verified sweep left the failed-sweep count at %d, or the retry's sweep was never handed over; roamd was handed %v",
+					mediaStuckCount("alice", uid), ops())
+				release("sweepmedia#2")
 			}
 			// B lands: its own switch+reap, acknowledged so its reap fallback finds nothing stuck.
 			waitFor("the retry's own reap", func() bool {
@@ -1000,7 +1018,10 @@ func TestLogoffWatchdog_ARetryClaimingInTheLastTickIsNotGuardedOnTheFirstClock(t
 		pendingReapMu.Lock()
 		failed, inFlight := sealFail, sealInFlight
 		pendingReapMu.Unlock()
-		if failed && !inFlight {
+		// The failed arm publishes FAILED first and writes .roamsession back a moment later. A LOGOUT in between finds no
+		// session, is answered OK and claims nothing (NWP-20261224-66): wait for both.
+		_, _, u := readRoamSession(dest)
+		if failed && !inFlight && u == uid {
 			break
 		}
 		if time.Now().After(deadline) {

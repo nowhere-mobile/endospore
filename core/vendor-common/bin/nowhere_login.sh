@@ -80,8 +80,8 @@ export SSL_CERT_DIR=/system/etc/security/cacerts
 # public fallback only if discovery fails. Set NOWHERE_DNS=host[:port] to force a specific resolver.
 export NOWHERE_DNS="${NOWHERE_DNS:-}"
 export NOWHERE_STATE=/data/nowhere/state
-# #91 slice 3: per-unit head model, enabled PER-DEVICE via the conf (default off). Sourced from the conf above;
-# export it so the daemon's headKey/putHead see it. Staged rollout: NOWHERE_MULTIDEVICE=1 in nowhere.conf.
+# #91 slice 3: the per-unit head model, REJECTED 2026-09-08 (docs/product-decisions.md): leave it off. Sourced from
+# the conf above and exported, so the daemon's headKey/putHead read the same answer as roamd and mediad.
 export NOWHERE_MULTIDEVICE="${NOWHERE_MULTIDEVICE:-0}"
 # NWP-20261217-16: the call relay's flag (docs/call-relay.md 11), default off. Only "1" is on; relay_flag.go reads it
 # in this daemon. While off, RELAY-PAIR answers ERR-OFF and RELAY-STATUS answers OFF; RELAY-OFF still works.

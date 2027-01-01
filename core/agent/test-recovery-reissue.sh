@@ -58,7 +58,7 @@ echo "== mutations =="
 mutate "M1: the old ref not tombstoned" TestRecoveryReissue_ReplacesCode \
   'if oldRef != "" && oldRef != newRef {' 'if false && oldRef != "" && oldRef != newRef {'
 mutate "M2: the tap check skipped" TestRecoveryReissue_MissingTap \
-  $'\tif len(listFido2Slots(v)) > 0 {\n\t\tif len(tap) == 0 {' $'\tif false && len(listFido2Slots(v)) > 0 {\n\t\tif len(tap) == 0 {'
+  $'\tif len(slots) > 0 {\n\t\tif len(tap) == 0 {' $'\tif false && len(slots) > 0 {\n\t\tif len(tap) == 0 {'
 mutate "M3: the passphrase check skipped" TestRecoveryReissue_WrongPassphrase \
   'if subtle.ConstantTimeCompare([]byte(pass), []byte(ps)) != 1 {' \
   'if false && subtle.ConstantTimeCompare([]byte(pass), []byte(ps)) != 1 {'

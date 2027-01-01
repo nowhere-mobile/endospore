@@ -87,7 +87,7 @@ func TestUiderrorsFloor_DroppedWhereASessionEndsAndOnlyThere(t *testing.T) {
 	const call = "forgetUiderrorsFloor(dest)"
 	for _, c := range []struct{ file, fn string }{
 		{"main.go", "handleRoamInOffline"}, {"main.go", "handleDelete"}, {"main.go", "handleRollback"},
-		{"coldlock_evict.go", "handleClaimColdLock"}, {"roamsession_marker.go", "clearMarkerOfGoneUser"},
+		{"coldlock_evict.go", "handleClaimColdLock"}, {"roamsession_marker.go", "clearMarkerIf"},
 	} {
 		if !strings.Contains(fileFuncBody(t, c.file, c.fn), call) {
 			t.Errorf("%s ends a session but does not drop its uiderrors floor", c.fn)

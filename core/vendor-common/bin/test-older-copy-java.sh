@@ -8,7 +8,7 @@
 # NWP-20261130-07 (slice 3): Your apps shows a refused app as "Not restored", with "Play Store has a newer version" and
 # "Open in Play Store" only when Play Store is on the profile and Play is the app's store.
 # Compiles the chooser's pure OlderCopy and AppCodeManifest with core/chooser/tests/older-copy ALONE and EXECUTES the
-# cases (C0-C8), then checks the REAL UnarchiveService, ProfileActivity and AppInstallReceiver over their code with
+# cases (C0-C11), then checks the REAL UnarchiveService, ProfileActivity and AppInstallReceiver over their code with
 # comments dropped (S1-S11):
 #   C0  OlderCopy.older(fetched, placeholder) is true exactly when both are > 0 and fetched < placeholder.
 #   C1  AppCodeManifest.installer reads the first `inst` line whose value is a valid package name, else null.
@@ -21,6 +21,9 @@
 #   C7  OlderCopy.rowLine and rowButton: the decided words for each state, and the button on PLAY only.
 #   C8  OlderCopy.playPageUri is market://details?id=<pkg>.
 #   C9  OlderCopy.mixedSet is true exactly for PackageInstaller's "version code <a> inconsistent with <b>" (NWP-20261120-44).
+#   C10 OlderCopy.notHere: a kept Installed app that skip does not name, without asking the store; an On-demand or Auto
+#       one only when the store answers and does not name it, asked at most once; in the map's order (NWP-20270107-31).
+#   C11 OlderCopy.goneLine: the words for a kept app that is not here and still not on the phone, else null.
 #   S1  in materializeLocked, OlderCopy.older( is called once, inside an `if (quiet) {` block that opens after
 #       PlayNeed.decide( and closes directly before `updateNoticePhase("Installing");` and `ok = installApks(pkg, apks);`;
 #       the block reads base.apk's version (getPackageArchiveInfo) and the archived placeholder's (getPackageInfo with
@@ -296,4 +299,12 @@ mut "X3 the mixed-set branch removed" "$U" 's/if \(!ok && OlderCopy\.mixedSet\(l
 mut "X4 the mixed-set branch does not remember the app" "$U" 's/(mix two "\n[^\n]*\n)(\s*)OLDER_COPY\.add\(pkg\);\n/$1/' S12 || fails=$((fails+1))
 mut "X5 the message never recorded" "$U" 's/^[ \t]*lastInstallMsg = stMsg\[0\];[^\n]*\n//m' S12 || fails=$((fails+1))
 mut "X6 a stale message kept from the last install" "$U" 's/^[ \t]*lastInstallMsg = null;[^\n]*\n//m' S12 || fails=$((fails+1))
+mut "N5 goneLine ignores onPhoneNow" "$O" 's/return notHere && kept && !onPhoneNow \?/return notHere && kept ?/' C11 || fails=$((fails+1))
+mut "N6 goneLine ignores kept" "$O" 's/return notHere && kept && /return notHere && /' C11 || fails=$((fails+1))
+mut "N7 goneLine ignores notHere" "$O" 's/return notHere && kept && /return kept && /' C11 || fails=$((fails+1))
+mut "N10 a deferred app is listed when the store is not known" "$O" 's/have == null \|\| have\.contains\(pkg\)/have != null && have.contains(pkg)/' C10 || fails=$((fails+1))
+mut "N11 a deferred app is listed when the store has it" "$O" 's/have == null \|\| have\.contains\(pkg\)/have == null/' C10 || fails=$((fails+1))
+mut "N13 the store is asked for every deferred app" "$O" 's/if \(!asked\) \{/if (true) {/' C10 || fails=$((fails+1))
+mut "N14 an Auto app is not held to the store" "$O" 's/ \|\| AppCodeManifest\.MODE_AUTO\.equals\(mode\)//' C10 || fails=$((fails+1))
+mut "N15 notHere ignores skip" "$O" 's/^[ \t]*if \(skip\.test\(pkg\)\) continue;\n//m' C10 || fails=$((fails+1))
 [ "$fails" -eq 0 ] && echo "== all mutations convicted" || { echo "== $fails mutation(s) not convicted"; exit 1; }

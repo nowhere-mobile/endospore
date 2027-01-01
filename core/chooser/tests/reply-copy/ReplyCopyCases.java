@@ -24,6 +24,14 @@ public class ReplyCopyCases {
         check(l.warn == warn, c + " warn " + l.warn + " want " + warn);
     }
 
+    /** NWP-20270107-31: withNotRestored over a line, its text and its warn. */
+    static void gone(ReplyCopy.AppsLine line, boolean allSaved, java.util.List<String> labels, String text) {
+        ReplyCopy.AppsLine l = ReplyCopy.withNotRestored(line, allSaved, labels);
+        String c = "withNotRestored('" + line.text + "', " + allSaved + ", " + labels + ")";
+        check(l.text.equals(text), c + " text '" + l.text + "' want '" + text + "'");
+        check(l.warn == line.warn, c + " warn " + l.warn + " want the line's own, " + line.warn);
+    }
+
     static void strength(String reply, String state, String text) {
         ReplyCopy.Strength s = ReplyCopy.strength(reply);
         check(s.state.name().equals(state), "strength(" + show(reply) + ") state " + s.state + " want " + state);
@@ -143,6 +151,23 @@ public class ReplyCopyCases {
         apps(true, 0, true, java.util.List.of(), true, KEEPS_NONE, false);
         apps(true, 3, false, null, true, APPS_UNKNOWN, false);
         apps(true, 4, true, java.util.List.of("Maps"), true, "Not saved yet: Maps — back up before powering off.", true);
+
+        // NWP-20270107-31: the kept apps that are not on this phone.
+        final java.util.List<String> five = java.util.List.of("Maps", "Signal", "Notes", "Bank", "Mail");
+        final String nr1 = "Not restored: Maps — see Your apps.";
+        ReplyCopy.AppsLine saved = ReplyCopy.storedAppsLine(true, 3, true, java.util.List.of(), false);
+        ReplyCopy.AppsLine unsaved = ReplyCopy.storedAppsLine(true, 4, true, java.util.List.of("Files"), false);
+        ReplyCopy.AppsLine unknown = ReplyCopy.storedAppsLine(true, 4, false, null, false);
+        for (ReplyCopy.AppsLine l : new ReplyCopy.AppsLine[] {saved, unsaved, left, unknown})
+            check(ReplyCopy.withNotRestored(l, l == saved, java.util.List.of()) == l, "withNotRestored(no labels) changes '" + l.text + "'");
+        gone(saved, true, java.util.List.of("Maps"), nr1);
+        gone(saved, true, java.util.List.of("Maps", "Signal", "Notes"), "Not restored: Maps, Signal, Notes — see Your apps.");
+        gone(saved, true, five, "Not restored: Maps, Signal, Notes +2 more — see Your apps.");
+        gone(unsaved, false, java.util.List.of("Maps"), "Not saved yet: Files — back up before powering off.\n" + nr1);
+        gone(unsaved, false, five, "Not saved yet: Files — back up before powering off.\nNot restored: Maps, Signal, Notes +2 more — see Your apps.");
+        gone(left, false, java.util.List.of("Maps"), LEFT_APPS + "\n" + nr1);
+        gone(unknown, false, java.util.List.of("Maps"), APPS_UNKNOWN + "\n" + nr1);
+        check(unsaved.warn, "the Not saved yet line is the warning (control for warn kept)");
 
         if (fails > 0) { System.out.println(fails + " case(s) failed"); System.exit(1); }
         System.out.println("all cases passed");

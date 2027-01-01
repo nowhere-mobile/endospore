@@ -160,6 +160,9 @@ func recContactParse(in []byte) ([]recContactRow, int64, bool) {
 	}
 	lines := strings.Split(s, "\n")
 	e := strings.Split(lines[len(lines)-1], " ")
+	if len(e) == 4 && recEndRestOK(e[3]) { // NWP-20261224-56: recEndRest reads it
+		e = e[:3]
+	}
 	if len(e) != 3 || e[0] != "end" {
 		return nil, 0, false
 	}

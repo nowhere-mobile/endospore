@@ -42,7 +42,6 @@ var namePrintExempt = map[string]string{
 		"reuses the variable for the profile name only in the legacy login, which prints it with %q)",
 	`telephony_lock.go handleTelCmd "[logind] %s refused: %v\n"`:                                                                  "name is the telephony verb (handleTelCmd's parameter), not a profile",
 	`telephony_lock.go handleTelCmd "[logind] %s waited %dms for telMu -> %s\n"`:                                                  "name is the telephony verb (handleTelCmd's parameter), not a profile",
-	`catalog.go handleFetchApp "[fetchapp] %s %s: %v\n"`:                                                                          "nm is the APK file name from the catalog entry, not a profile",
 	`main.go handleDeleteBinding "[logind] unbind: record deletion incomplete (%d sealed, %d mailbox removed) -> binding kept\n"`: "nm is a count of deleted mailbox records",
 	`main.go handleDeleteBinding "[logind] unbind: %d SIM record(s) removed, %d sealed and %d mailbox record file(s) deleted\n"`:  "nm is a count of deleted mailbox records",
 	`end_unsaved.go refusalScopeLines "SCOPE %s %s %d"`:                                                                           "scope is roamd's scope token (vault, apps, ...), each passing refusalToken (a-z and -, NWP-20261113-08), not a profile",
@@ -370,4 +369,132 @@ func formatVerbs(f string) (verbs []byte, sharp []bool, indexed bool) {
 		}
 	}
 	return verbs, sharp, false
+}
+
+// NWP-20270107-39: the same scan for a LIST OF APPS. A Go list under %v or a joined string prints bare package names,
+// which log_scrub leaves in roam.log. appListIdents are the variables of pushProfile and publishSealBlindPkgs that
+// hold such a list. A gap, as above: a list printed through a variable of another name.
+var appListIdents = map[string]bool{"removed": true, "claimsRefused": true, "unexplained": true, "vanished": true, "pkgs": true}
+
+// printsAppList: e gives the text of one of those lists. Inside len() it is a number.
+func printsAppList(e ast.Expr) bool {
+	found := false
+	ast.Inspect(e, func(n ast.Node) bool {
+		if c, ok := n.(*ast.CallExpr); ok && isCallTo(c, "", "len") {
+			return false
+		}
+		if id, ok := n.(*ast.Ident); ok && appListIdents[id.Name] {
+			found = true
+		}
+		return !found
+	})
+	return found
+}
+
+// scanAppListPrints returns "<file>:<line> <text>" for every print that passes one of the lists under %v, %s or %q,
+// or passes it to a call (strings.Join) or a `+` under any verb, or in a Print-shaped call; and the print calls seen.
+func scanAppListPrints(fset *token.FileSet, files map[string]*ast.File) (finds []string, calls int) {
+	for fname, f := range files {
+		ast.Inspect(f, func(n ast.Node) bool {
+			call, ok := n.(*ast.CallExpr)
+			if !ok {
+				return true
+			}
+			fmtIdx, argsFrom, ok := printShape(call)
+			if !ok {
+				return true
+			}
+			calls++
+			bad := false
+			var verbs []byte
+			var indexed bool
+			if fmtIdx >= 0 {
+				format, _ := constString(call.Args[fmtIdx])
+				verbs, _, indexed = formatVerbs(format)
+				bad = printsAppList(call.Args[fmtIdx])
+			}
+			for i, a := range call.Args[argsFrom:] {
+				if !printsAppList(a) {
+					continue
+				}
+				bare := false // a name or a field under %d is a number, as in reap_lists.go and apps_seal_evidence.go
+				switch a.(type) {
+				case *ast.Ident, *ast.SelectorExpr:
+					bare = true
+				}
+				if !bare || indexed || i >= len(verbs) || strings.IndexByte("vsq", verbs[i]) >= 0 {
+					bad = true
+				}
+			}
+			if bad {
+				key := firstArgKey(call, max(fmtIdx, 0))
+				finds = append(finds, fmt.Sprintf("%s:%d %s", fname, fset.Position(call.Pos()).Line, key))
+			}
+			return true
+		})
+	}
+	sort.Strings(finds)
+	return finds, calls
+}
+
+// L6: no log line of the package prints one of the lists, and the scan still catches the five statements as they were.
+func TestSignoutLogNames_AppListScan(t *testing.T) {
+	fset := token.NewFileSet()
+	files := map[string]*ast.File{}
+	ents, err := os.ReadDir(".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range ents {
+		n := e.Name()
+		if e.IsDir() || !strings.HasSuffix(n, ".go") || strings.HasSuffix(n, "_test.go") {
+			continue
+		}
+		f, err := parser.ParseFile(fset, n, nil, 0)
+		if err != nil {
+			t.Fatalf("parse %s: %v", n, err)
+		}
+		files[n] = f
+	}
+	finds, calls := scanAppListPrints(fset, files)
+	if len(files) < 50 || calls < 400 {
+		t.Fatalf("the scan saw too little to mean anything: %d files, %d print calls", len(files), calls)
+	}
+	for _, f := range finds {
+		t.Errorf("%s: prints the names of a person's apps -- print len() of the list: roam.log outlives the session", f)
+	}
+
+	for _, c := range []struct {
+		src  string
+		want int
+	}{
+		// the five statements before NWP-20270107-39, verbatim but for the end of the last text
+		{`fmt.Fprintf(os.Stderr, "[seal] refusal blocked by %d package(s): %s (NWP-20260825-13)\n", len(pkgs), strings.Join(pkgs, ", "))`, 1},
+		{`fmt.Printf("push: profile %s dropping %d package(s) the account has deleted: %v\n", logProfile(profile), len(removed), removed)`, 1},
+		{`fmt.Printf("push: profile %s claim REFUSED for %d package(s) -- another device holds them: %v\n",
+			logProfile(profile), len(claimsRefused), claimsRefused)`, 1},
+		{`fmt.Printf("push: profile %s shrink intent is INFERRED and does not explain this shrink (unexplained: %v) -- refusing as if unarmed (NWP-20260903-13)\n",
+			logProfile(profile), unexplained)`, 1},
+		{`fmt.Printf("push: profile %s SEAL REFUSED -- %d package(s) the stored head carries are absent from this seal and nothing declared their removal: %v. This handset most likely never received them\n", logProfile(profile), len(vanished), vanished)`, 1},
+		{`fmt.Printf("%d %q", len(pkgs), pkgs)`, 1},
+		{`fmt.Printf("%s", removed[0])`, 1},
+		{`fmt.Println("x " + strings.Join(vanished, " "))`, 1},
+		{`fmt.Println("x", vanished)`, 1},
+		{`fmt.Printf("x " + strings.Join(pkgs, " ") + "\n")`, 1},
+		{`fmt.Printf("%d package(s)", len(removed))`, 0},
+		{`fmt.Printf("%s %d", name, removed)`, 0}, // a number of that name
+		{`fmt.Sprintf("%d", ev.vanished)`, 0},
+		{`fmt.Printf("%v", ev.vanished)`, 1},
+		{`fmt.Println("x", len(vanished))`, 0},
+		{`fmt.Fprintf(conn, "%s", strings.Join(pkgs, ","))`, 0}, // a reply over a socket, not a log
+	} {
+		fset := token.NewFileSet()
+		f, err := parser.ParseFile(fset, "snippet.go", "package main\nfunc f() {\n"+c.src+"\n}\n", 0)
+		if err != nil {
+			t.Fatalf("parse %q: %v", c.src, err)
+		}
+		if got, _ := scanAppListPrints(fset, map[string]*ast.File{"snippet.go": f}); len(got) != c.want {
+			t.Errorf("%s: %d finding(s), want %d: %v", c.src, len(got), c.want, got)
+		}
+	}
 }

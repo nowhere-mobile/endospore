@@ -1,11 +1,13 @@
 package com.nowhere.chooser;
 
+import android.app.AppOpsManager;
 import android.content.ContentResolver;
 import android.content.ContentValues;
 import android.content.Context;
 import android.database.Cursor;
 import android.net.Uri;
 import android.provider.Telephony;
+import java.util.Collections;
 
 /** NWP-20261228-07 (convergence slice 4, the chooser's SMS half; docs/multi-device-convergence.md 6.3 "Who does
  *  what"): at sign-in, after TelIngest has delivered this session's sealed texts and RecCallApply has applied the call
@@ -19,8 +21,13 @@ import android.provider.Telephony;
  *  Runs IN the roamed user (CredentialService's non-live telingest start). ensureSmsWrite and ensureSmsRead give the
  *  chooser the write op and READ_SMS, so a query is authoritative. An insert is verified first: a text already in
  *  Messages is not inserted again, and a look-up that did not complete is a failure, never "absent". Nothing retries: a
- *  failed op is counted, and the agent's next plan carries it again. The one log line holds the four counts only --
- *  never an address, a body, a time or an exception message (a provider's message can quote the selection). */
+ *  failed op is counted, and the agent's next plan carries it again.
+ *
+ *  WHAT COUNTS AS DONE: as RecCallApply (RecWrite), for the ops that read and write Messages. A text stored but not
+ *  shown to this session (the provider can hide a row that names no SIM) is inserted, not failed and not in the fifth
+ *  count: the plan is done, so it is not written twice, and the agent does not take it for a row of this phone. The one
+ *  log line holds the five counts only -- never an address, a body, a time or an exception message (a provider's message
+ *  can quote the selection). */
 final class RecSmsApply {
     private RecSmsApply() {}
 
@@ -31,10 +38,16 @@ final class RecSmsApply {
         TelIngest.ensureSmsRead(ctx);
         ContentResolver cr = ctx.getContentResolver();
         Uri uri = Telephony.Sms.CONTENT_URI;
-        long ins = 0, del = 0, flg = 0, failed = 0;
+        long ins = 0, del = 0, flg = 0, failed = 0, seen = 0;
+        if (!RecWrite.allowed(ctx, AppOpsManager.OPSTR_READ_SMS, AppOpsManager.OPSTR_WRITE_SMS)) {
+            failed = plan.deletes.size() + plan.flags.size() + plan.inserts.size();
+            plan = new RecSmsPlan.Plan(Collections.emptyList(), Collections.emptyList(), Collections.emptyList());
+        }
         for (RecSmsPlan.Op o : plan.deletes) {
             try {
-                del += cr.delete(uri, RecSmsPlan.where(o), RecSmsPlan.args(o));
+                int n = cr.delete(uri, RecSmsPlan.where(o), RecSmsPlan.args(o));
+                if (n > 0) del += n; else if (!Boolean.FALSE.equals(present(cr, uri, o))
+                        || !RecWrite.allowed(ctx, AppOpsManager.OPSTR_READ_SMS, AppOpsManager.OPSTR_WRITE_SMS)) failed++;
             } catch (Throwable t) {
                 failed++;
             }
@@ -64,14 +77,15 @@ final class RecSmsApply {
                 putInt(v, Telephony.Sms.READ, o.read);
                 putInt(v, Telephony.Sms.SEEN, o.seen);
                 putInt(v, Telephony.Sms.LOCKED, o.locked);
-                if (cr.insert(uri, v) != null) ins++; else failed++;
+                if (RecWrite.row(cr.insert(uri, v))) ins++; else failed++;
             } catch (Throwable t) {
                 failed++;
             }
         }
-        DaemonSocket.roundTrip("REC-TEXT-PLAN-DONE\nsms\t" + ins + "\t" + del + "\t" + flg + "\t" + failed + "\n", 10_000);
+        for (RecSmsPlan.Op o : plan.inserts) if (Boolean.TRUE.equals(present(cr, uri, o))) seen++;
+        DaemonSocket.roundTrip("REC-TEXT-PLAN-DONE\nsms\t" + ins + "\t" + del + "\t" + flg + "\t" + failed + "\t" + seen + "\n", 10_000);
         android.util.Log.i("NowhereChooser", "rec sms plan: inserted " + ins + ", deleted " + del + ", flagged " + flg
-                + ", failed " + failed);
+                + ", failed " + failed + ", seen " + seen);
     }
 
     /** TRUE a row with the op's five identity fields is in Messages, FALSE the query completed with none, null the

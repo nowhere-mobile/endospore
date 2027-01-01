@@ -2,7 +2,7 @@
 # test-od-unparked-java.sh [--mutate] -- NWP-20261129-13 (h55 #4): the gate raises no placeholder for a package the
 # sign-in could not park. A raise would re-create the package record, and installd can wipe the root-owned data it
 # finds in the canonical dir (#204). test-reap-stale-ondemand.sh pins the writer; this suite pins the reader.
-# Compiles the chooser's pure OdUnparked (java.util only) with the cases ALONE and EXECUTES them (C1-C6), then checks
+# Compiles the chooser's pure OdUnparked (java.util only) with the cases ALONE and EXECUTES them (C1-C7), then checks
 # the REAL installRoamedAppCode with comments dropped, so a comment can neither satisfy nor trip a check (S1-S4):
 #   S1  it reads new java.io.File(dir, "od-unparked") from the .appcode dir and calls OdUnparked.parse( once each,
 #       before the manifest loop.
@@ -11,6 +11,14 @@
 #   S3  a missing file is an empty catch, an unreadable file is a warning and nothing else, and the set is assigned only
 #       at its empty start and from the parse.
 #   S4  neither it nor OdUnparked.java reads roamd's state dir.
+# NWP-20270107-36: an app that MATERIALIZE-APP refuses (ERR-UNPARKED) is left out for the session. C7 executes
+# OdUnparked.refused(); S5-S9 check UnarchiveService.java, comments dropped:
+#   S5  OD_UNPARKED is declared once, in OLDER_COPY's form, and named only by the six uses below.
+#   S6  daemonMaterialize adds the package of a refused reply directly before its final `return line;`.
+#   S7  materializeLocked's dep abort adds the app when the set holds its dep, directly before qDrop(group).
+#   S8  pendingAutoApps takes the set out of `work` and `alone`, never `retry`, directly after the splitAuto statement,
+#       with one count-only log line when `log` is true.
+#   S9  sweepAuto takes the set out of hardFailedPkgs directly before the stillFailed statement.
 #
 # It needs a JDK and perl, and it FAILS when either is missing: a Java suite that skips without one would read green on
 # a runner that never ran it. javac/java come from PATH, then the build VM's prebuilt JDK 21.
@@ -131,11 +139,75 @@ $parser"); then
   return "$bad"
 }
 
+# sweep <root>: S5-S9 over <root>'s UnarchiveService.java.
+sweep() {
+  local f="$1/$CH/UnarchiveService.java" all dm ml pa sa msg bad=0
+  all=$(perl -ne 'next if m{^\s*(//|\*|/\*)}; s{^((?:[^"/\n]|"(?:[^"\\\n]|\\.)*"|/(?![/*]))*)//.*$}{$1}; print' "$f")
+  dm=$(code "$f" '    private String daemonMaterialize(String pkg) {')
+  ml=$(code "$f" '    private boolean materializeLocked(String pkg, boolean quiet) {')
+  pa=$(code "$f" '    static java.util.List<String> pendingAutoApps(android.content.Context ctx, boolean log,')
+  sa=$(code "$f" '    private void sweepAuto(boolean byHand) {')
+  if msg=$(perl -0e '
+      my $c = do { local $/; <STDIN> };
+      my @e;
+      my $d = () = $c =~ /^    static final java\.util\.Set<String> OD_UNPARKED = java\.util\.concurrent\.ConcurrentHashMap\.newKeySet\(\);/mg;
+      $d == 1 or push @e, "the set is declared $d times";
+      my $n = () = $c =~ /\bOD_UNPARKED\b/g;
+      $n == 7 or push @e, "OD_UNPARKED is named $n times, want 7";
+      print join("; ", @e); exit(@e ? 1 : 0);' <<<"$all"); then
+    echo "ok S5 the set is declared once and has no other use"
+  else
+    echo "FAIL S5 $msg"; bad=1
+  fi
+  if perl -0e '
+      my $c = do { local $/; <STDIN> };
+      my $n = () = $c =~ /if \(OdUnparked\.refused\(line\)\) OD_UNPARKED\.add\(pkg\);\s*return line;/g;
+      exit($n == 1 ? 0 : 1);' <<<"$dm"; then
+    echo "ok S6 daemonMaterialize records a refused package before it returns the reply"
+  else
+    echo "FAIL S6 daemonMaterialize does not record a refused reply directly before return line"; bad=1
+  fi
+  if perl -0e '
+      my $c = do { local $/; <STDIN> };
+      my $n = () = $c =~ /if \(!dok\) \{[^{}]*if \(OD_UNPARKED\.contains\(dep\)\) OD_UNPARKED\.add\(pkg\);\s*qDrop\(group\);/g;
+      exit($n == 1 ? 0 : 1);' <<<"$ml"; then
+    echo "ok S7 an app whose dep was refused stays out too"
+  else
+    echo "FAIL S7 the dep abort does not add the app directly before qDrop(group)"; bad=1
+  fi
+  if msg=$(perl -0e '
+      my $c = do { local $/; <STDIN> };
+      my @e;
+      if ($c =~ /retry, groupDeps, alone\);\s*int all = work\.size\(\);\s*boolean left = work\.removeAll\(OD_UNPARKED\);\s*alone\.removeAll\(OD_UNPARKED\);\s*if \(log && left\) android\.util\.Log\.i\(([^;]*)\);\s*if \(log\) \{/) {
+        my $line = $1;
+        $line =~ /all - work\.size\(\)/ or push @e, "the log line holds no count";
+        $line =~ /\bpkg\b|\+ (?:work|alone|OD_UNPARKED)\b(?!\.size)/ and push @e, "the log line names an app";
+      } else {
+        push @e, "work and alone do not lose the set directly after the splitAuto statement";
+      }
+      $c =~ /\b(?:retry|restoreOnly)\.remove/ and push @e, "the restore-only list is filtered";
+      print join("; ", @e); exit(@e ? 1 : 0);' <<<"$pa"); then
+    echo "ok S8 pendingAutoApps leaves the refused apps out of work and alone, never of retry"
+  else
+    echo "FAIL S8 $msg"; bad=1
+  fi
+  if perl -0e '
+      my $c = do { local $/; <STDIN> };
+      my $n = () = $c =~ /hardFailedPkgs\.removeAll\(OD_UNPARKED\);\s*java\.util\.List<String> stillFailed = /g;
+      exit($n == 1 ? 0 : 1);' <<<"$sa"; then
+    echo "ok S9 the failed-apps notice never counts a refused app"
+  else
+    echo "FAIL S9 hardFailedPkgs does not lose the set directly before the stillFailed statement"; bad=1
+  fi
+  return "$bad"
+}
+
 # check <root>: 0 pass, 1 a failed check, 3 the cases did not compile. The source checks run first, so a tree with no
 # OdUnparked.java still reports them.
 check() {
   local rc=0 crc
   sources "$1" || rc=1
+  sweep "$1" || rc=1
   cases "$1"; crc=$?
   [ "$crc" -eq 3 ] && return 3
   [ "$crc" -eq 0 ] || rc=1
@@ -150,7 +222,7 @@ mut() { # mut <label> <path under the root> <perl-expr> <check the mutant must f
   local d f out rc n
   d=$(mktemp -d -p "$W")
   mkdir -p "$d/$CH"
-  for n in OdUnparked.java ChooserActivity.java; do cp "$ROOT/$CH/$n" "$d/$CH/$n"; done
+  for n in OdUnparked.java ChooserActivity.java UnarchiveService.java; do cp "$ROOT/$CH/$n" "$d/$CH/$n"; done
   f="$d/$2"
   if ! perl -0pi -e "$3" "$f"; then echo "  ERROR     $1 -- perl failed"; rm -rf "$d"; return 1; fi
   if cmp -s "$ROOT/$2" "$f"; then echo "  INERT     $1 -- the mutation changed nothing"; rm -rf "$d"; return 1; fi
@@ -172,4 +244,13 @@ mut "U4 the check placed after installArchivedPlaceholder" "$C" "s#$SKIP##s or d
 mut "U5 parse keeps a junk line" "$CH/OdUnparked.java" 's/if \(isPackageName\(name\)\) out\.add\(name\);/if (!name.isEmpty()) out.add(name);/ or die' C4 || fails=$((fails+1))
 mut "U6 the list read again for each row" "$C" 's/(String pkg = r\.pkg;\n)/$1                unparked = OdUnparked.parse(new String(java.nio.file.Files.readAllBytes(new java.io.File(dir, "od-unparked").toPath())));\n/ or die' S1 || fails=$((fails+1))
 mut "U7 the list read from roamd's state dir" "$C" 's/new java\.io\.File\(dir, "od-unparked"\)\.toPath\(\)/new java.io.File("\/data\/nowhere\/state\/od-unparked." + uid).toPath()/ or die' S4 || fails=$((fails+1))
+# NWP-20270107-36
+V=$CH/UnarchiveService.java
+mut "U8 refused() matches a prefix" "$CH/OdUnparked.java" 's/reply\.trim\(\)\.equals\("ERR-UNPARKED"\)/reply.trim().startsWith("ERR-UNPARKED")/ or die' C7 || fails=$((fails+1))
+mut "U9 an install clears the set" "$V" 's/(\n +cardDepLanded\(dep\);)/\n            OD_UNPARKED.remove(dep);$1/ or die' S5 || fails=$((fails+1))
+mut "U10 a refused reply is not recorded" "$V" 's/\n +if \(OdUnparked\.refused\(line\)\) OD_UNPARKED\.add\(pkg\);[^\n]*// or die' S6 || fails=$((fails+1))
+mut "U11 the app that needs a refused dep is not recorded" "$V" 's/\n +if \(OD_UNPARKED\.contains\(dep\)\) OD_UNPARKED\.add\(pkg\);[^\n]*// or die' S7 || fails=$((fails+1))
+mut "U12 the pending list keeps a refused app" "$V" 's/work\.removeAll\(OD_UNPARKED\)/false/ or die' S8 || fails=$((fails+1))
+mut "U13 the restore-only list loses the set too" "$V" 's/(\n +alone\.removeAll\(OD_UNPARKED\);)/$1\n        retry.removeAll(OD_UNPARKED);/ or die' S8 || fails=$((fails+1))
+mut "U14 the failed-apps notice counts a refused app" "$V" 's/\n +hardFailedPkgs\.removeAll\(OD_UNPARKED\);// or die' S9 || fails=$((fails+1))
 [ "$fails" -eq 0 ] && echo "== all mutations convicted" || { echo "== $fails mutation(s) not convicted"; exit 1; }

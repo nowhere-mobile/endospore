@@ -9,10 +9,12 @@ package main
 //     NOWHERE_UNFETCHED_LIST names. The vault restore runs in two passes, because the parked set is the chooser's
 //     nowhere-appkeep, which the vault itself holds: pass 1 streams everything that is not a candidate span (the
 //     chooser's data never has one), pass 2 the candidate spans of packages that are not parked.
-//   - fetchOdData (verb fetch-oddata): when a package is materialised, roamd fetches its spans from the plan this
-//     sign-in wrote, places the data where hold_ondemand would have parked it, and takes the package off the list. The
-//     fetch comes before the APK can be installed on every Nowhere path: materializeapp (a tap, the Auto sweep) and
-//     stageapp (a store Get or Update). A failed fetch stages nothing, so nothing is installed.
+//   - fetchOdData (verb fetch-oddata): when a package is materialised, roamd fetches its spans, places the data where
+//     hold_ondemand would have parked it, and takes the package off the list. The spans are those of the list stored
+//     NOW when they differ from the plan this sign-in wrote: another phone on the profile can have saved since
+//     (NWP-20270107-35, odStoredEntry). The fetch comes before the APK can be installed on every Nowhere path:
+//     materializeapp (a tap, the Auto sweep) and stageapp (a store Get or Update). A failed fetch stages nothing, so
+//     nothing is installed.
 //
 // The seal side is in pushProfile: the walk excludes a listed package's directories whatever they hold, the carry
 // re-emits its stored span (unfetched_carry.go), and the guard refuses a seal that would drop it or carry it other than
@@ -39,6 +41,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync/atomic"
@@ -229,10 +232,10 @@ type odPlan struct {
 	Pkgs   map[string]odPlanPkg `json:"pkgs"`
 }
 
-// odPlanPkg is one package's entry. V, Footer and FSize are set only by converge-park (NWP-20261211-03, converge_swap.go),
-// which plans a package from the CURRENT stored head after the sign-in: that head's version and footer go in the entry,
-// and the plan-level ones, which the packages the sign-in parked still use, stay as they are. An entry without them
-// takes the plan's (fetchOdScope).
+// odPlanPkg is one package's entry. V, Footer and FSize are set only by the two that plan a package from the CURRENT
+// stored head after the sign-in, converge-park (NWP-20261211-03, converge_swap.go) and the fetch itself
+// (NWP-20270107-35, odStoredEntry): that head's version and footer go in the entry, and the plan-level ones, which the
+// packages the sign-in parked still use, stay as they are. An entry without them takes the plan's (fetchOdScope).
 type odPlanPkg struct {
 	Chunks []string `json:"chunks"`
 	Sizes  []int64  `json:"sizes,omitempty"`
@@ -240,6 +243,18 @@ type odPlanPkg struct {
 	V      int      `json:"v,omitempty"`
 	Footer string   `json:"footer,omitempty"`
 	FSize  int64    `json:"fsize,omitempty"`
+	Sum    string   `json:"sum,omitempty"` // the digest of the copy these pieces are, with NOWHERE_CONVERGE=1 only (odPlanSums)
+}
+
+// odPlanSums is the digest of every package's copy in m, for the plan's entries: the fetch tells the base which copy it
+// placed (convergeFetched). nil without NOWHERE_CONVERGE=1, so the plan file is then what it was, and for a list without
+// digests.
+func odPlanSums(m chunkManifest) map[string]string {
+	if convergeMode() != cvOn {
+		return nil
+	}
+	sum, _, _ := pkgSumPartOf(m)
+	return sum
 }
 
 func readOdPlan(path string) (odPlan, error) {
@@ -546,9 +561,10 @@ func restoreSkippingParked(base string, key []byte, profile string, m chunkManif
 		if plan.Pkgs == nil {
 			plan.Pkgs = map[string]odPlanPkg{}
 		}
+		sums := odPlanSums(m)
 		for p := range skip {
 			c, s, _ := pkgSpanChunks(m, p)
-			plan.Pkgs[p] = odPlanPkg{Chunks: c, Sizes: s, Bytes: m.Pkg[p]}
+			plan.Pkgs[p] = odPlanPkg{Chunks: c, Sizes: s, Bytes: m.Pkg[p], Sum: sums[p]}
 		}
 		// The plan goes first, then the list: a package on the list always has a plan entry to fetch from.
 		if err := writeOdPlan(planPath, plan); err != nil {
@@ -583,8 +599,9 @@ func restoreSkippingParked(base string, key []byte, profile string, m chunkManif
 	return skipped
 }
 
-// fetchOdData places pkg's data of every scope whose list names it, from that scope's plan, into the scope's on-demand
-// hold: <root>/com.nowhere.chooser/.nowhere-odhold/<pkg>, where hold_ondemand would have parked it at sign-in. roamd's
+// fetchOdData places pkg's data of every scope whose list names it, from that scope's plan, or from the scope's stored
+// list when that names other pieces for pkg (NWP-20270107-35, fetchOdScope), into the scope's on-demand hold:
+// <root>/com.nowhere.chooser/.nowhere-odhold/<pkg>, where hold_ondemand would have parked it at sign-in. roamd's
 // odrestore then moves the hold into place as it does for a parked package. dir is the session's odfetch dir.
 //
 // Per scope: place, write the done marker (odDonePath), then take the list line off, then remove the marker and the plan
@@ -683,28 +700,78 @@ func odPlacedByUs(done, target, pkg string, pp odPlanPkg, had bool) bool {
 	return strings.HasPrefix(string(b), pkg+"\n")
 }
 
+// odStoredEntry is pkg's plan entry from sealed, the scope's list as it is stored now: the entry converge-park writes,
+// its pieces taken by the sign-in's rule (unfetchedRestorePlan): pkgSpanChunks trusts the span and no range of it holds
+// the footer. It reads nothing from the store. Any doubt, or a list that does not hold pkg, is false. PkgIdx and PkgSum
+// are not asked for: a list that carries an app of unknown digest has no PkgIdx, and its spans are right.
+func odStoredEntry(key, sealed []byte, pkg string) (odPlanPkg, bool) {
+	var m chunkManifest
+	opened := false
+	if err := recovered(func() {
+		pt := unseal(key, sealed)
+		opened = bytes.HasPrefix(pt, cdcMagic) && json.Unmarshal(pt[len(cdcMagic):], &m) == nil
+	}); err != nil || !opened {
+		return odPlanPkg{}, false
+	}
+	chunks, sizes, trusted := pkgSpanChunks(m, pkg)
+	if !trusted {
+		return odPlanPkg{}, false
+	}
+	footer := len(m.Chunks) - 1
+	for _, r := range m.PkgSpan[pkg] {
+		if r[0] <= footer && footer < r[1] {
+			return odPlanPkg{}, false
+		}
+	}
+	e := odPlanPkg{Chunks: chunks, Sizes: sizes, Bytes: m.Pkg[pkg], V: m.Version, Footer: m.Chunks[footer]}
+	if len(m.Sizes) == len(m.Chunks) {
+		e.FSize = m.Sizes[footer]
+	}
+	e.Sum = odPlanSums(m)[pkg] // "" when that list does not know it
+	return e, true
+}
+
+// fetchOdScope is one scope of fetchOdData. The plan's entry names the pieces of the copy the sign-in (or
+// converge-park) saw. Once another phone has changed the app and saved, they are an OLD copy, which this phone's next
+// save would publish over the newer one, and after its second save they can be deleted from the store. So the pieces are
+// taken from the list stored now, which the key lookup reads anyway, whenever they differ (NWP-20270107-35).
 func fetchOdScope(base, profile, pass, pkg, root, list, planPath, done string) (int64, error) {
 	target := filepath.Join(root, chooserPkg, odHoldDirName, pkg)
 	plan, perr := readOdPlan(planPath)
 	pp, had := plan.Pkgs[pkg]
 	if perr == nil && odPlacedByUs(done, target, pkg, pp, had) {
 		// A placement whose bookkeeping a crash or a failed write cut: finish the bookkeeping only.
+		convergeFetched(profile, pass, pkg, pp.Sum)
 		return pp.Bytes, odFinish(plan, planPath, list, done, pkg, had)
 	}
 	if perr != nil {
 		return 0, fmt.Errorf("plan unreadable: %s", errCode(perr))
 	}
-	// The entry's own head (converge-park) when it names a footer, else the plan's: the three go together.
+	if !had || len(pp.Chunks) == 0 {
+		return 0, errors.New("no plan entry")
+	}
+	key, sealed, ok := resolveKey(base, profile, pass)
+	if !ok {
+		return 0, errors.New("no head")
+	}
+	if cur, ok := odStoredEntry(key, sealed, pkg); ok && !slices.Equal(cur.Chunks, pp.Chunks) {
+		// The plan goes first: the done marker names the pieces it placed (odDoneToken), and a call cut after the
+		// placement finishes without the store only when the plan names the same ones.
+		pp = cur
+		plan.Pkgs[pkg] = pp
+		if err := writeOdPlan(planPath, plan); err != nil {
+			return 0, err
+		}
+		fmt.Printf("fetch-oddata: planned from the list stored now, %d piece(s) (NWP-20270107-35)\n", len(pp.Chunks))
+	}
+	// The entry's own head (converge-park, or the list stored now) when it names a footer, else the plan's: the three go
+	// together.
 	v, footer, fsize := plan.V, plan.Footer, plan.FSize
 	if pp.Footer != "" {
 		v, footer, fsize = pp.V, pp.Footer, pp.FSize
 	}
-	if !had || len(pp.Chunks) == 0 || footer == "" {
+	if footer == "" {
 		return 0, errors.New("no plan entry")
-	}
-	key, _, ok := resolveKey(base, profile, pass)
-	if !ok {
-		return 0, errors.New("no head")
 	}
 	stage := filepath.Join(root, chooserPkg, odFetchStageName, pkg)
 	os.RemoveAll(stage)
@@ -721,15 +788,16 @@ func fetchOdScope(base, profile, pass, pkg, root, list, planPath, done string) (
 	} else if skipped != 0 {
 		return 0, fmt.Errorf("%d entries not written", skipped)
 	}
-	// NWP-20261211-03 (RF-001): an entry of its own head (converge-park's swap) REPLACES the hold. A hold already there
-	// is another head's copy (an earlier swap attempt, or the sign-in's), and an overlay would keep its files that the
-	// current head deleted. A sign-in entry still overlays, as before.
+	// NWP-20261211-03 (RF-001): an entry of its own head (converge-park's swap, or the list stored now) REPLACES the
+	// hold. A hold already there is another head's copy (an earlier attempt, or the sign-in's), and an overlay would keep
+	// its files that the current head deleted. A sign-in entry still overlays, as before.
 	if err := placeOdStageMode(stage, root, pkg, pp.Footer != ""); err != nil {
 		return 0, err
 	}
 	if err := publishReceiptFile(done, odDoneToken(pkg, pp.Chunks)); err != nil {
 		return 0, err
 	}
+	convergeFetched(profile, pass, pkg, pp.Sum)
 	return pp.Bytes, odFinish(plan, planPath, list, done, pkg, had)
 }
 
@@ -782,10 +850,11 @@ func odFinish(plan odPlan, planPath, list, done, pkg string, had bool) error {
 // when there is no target, or laid over an existing one (the stored copy wins). The caller writes the done marker after.
 func placeOdStage(stage, root, pkg string) error { return placeOdStageMode(stage, root, pkg, false) }
 
-// placeOdStageMode is placeOdStage; with replace set (NWP-20261211-03, a converge-park entry), an existing hold target
-// is REPLACED, not laid over: it is renamed aside into the stage (which the seal skips and the caller removes), the
-// staged copy is renamed into its place, and only then is the old copy dropped with the stage. When the second rename
-// fails, the old hold is put back, so a failed placement keeps the hold it found.
+// placeOdStageMode is placeOdStage; with replace set (an entry of its own head: converge-park's, NWP-20261211-03, or
+// one from the list stored now, NWP-20270107-35), an existing hold target is REPLACED, not laid over: it is renamed
+// aside into the stage (which the seal skips and the caller removes), the staged copy is renamed into its place, and
+// only then is the old copy dropped with the stage. When the second rename fails, the old hold is put back, so a failed
+// placement keeps the hold it found.
 func placeOdStageMode(stage, root, pkg string, replace bool) error {
 	ents, err := os.ReadDir(stage)
 	if err != nil {

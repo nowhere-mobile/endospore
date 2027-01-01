@@ -152,7 +152,8 @@ func preflightReadClass(err error) string {
 // headVersionOf reads a head blob and returns its monotonic vault Version, or 0 if it is not a readable
 // vault. Zero is "unknown", never "version zero". A read the store does not answer is also 0 (NWP-20261120-20):
 // getBlobSoft panics on a transport failure in S3 and cap mode, and the CLI arm has no recover, so the panic
-// used to lose the whole report, the rollback verdict included.
+// used to lose the whole report, the rollback verdict included. A sealed vault is 0 too: its Version is in the header,
+// and a preflight holds no key that opens one (NWP-20270108-10).
 func headVersionOf(base, blobHash string) uint64 {
 	if len(blobHash) != 64 {
 		return 0

@@ -32,8 +32,8 @@ The release page shows one passphrase field and a Sign button only when both of 
 
 - The last preflight is ready.
 - The Desk serves on its private Unix socket: `make_server` marks that server `private`. Over loopback TCP, the
-  Desk shows no field and answers Sign with 403. Until the private socket is installed, every Desk is TCP and
-  every Sign answers 403.
+  Desk shows no field and answers Sign with 403. The shipped socket unit is the private one, in use on the build host
+  since 2026-11-17. Only the TCP fallback at the end of Install refuses Sign.
 
 When the operator presses Sign, the Desk does these things:
 
@@ -180,8 +180,9 @@ Tailscale then sends the caller's login in the `Tailscale-User-Login` header. To
 
 If `tailscale serve` has no `unix:` target, use the old TCP socket. In `nowhere-release-desk.socket`, replace the
 two lines `ListenStream=%t/nowhere-release-desk.sock` and `SocketMode=0600` with `ListenStream=127.0.0.1:8770`.
-Then run `tailscale serve --bg --https=443 http://127.0.0.1:8770`. The Desk is then usable READ-ONLY. Stage 5's Sign
-stays refused on a TCP port, because the Desk does not mark a TCP port private.
+Then run `tailscale serve --bg --https=443 http://127.0.0.1:8770`. That Desk refuses Sign and the push of "Source and
+images" (403), because the Desk does not mark a TCP port private. Every other act stays open on it, the OTA publish
+included, and any local user can connect to it (Known limits).
 
 ## The release checkout (stage 6, §9.5 slice 3)
 
@@ -200,8 +201,10 @@ then does these steps in order. When a step fails, the Desk refuses and does not
 5. `sh <repo>/editions/endospore/build/verified-commit-guard.sh <repo> <commit>` exits 0. The guard runs from the
    commit just checked out. On exit 1 or 2 the refusal is the guard's first line on standard error.
 
-The Desk keeps untracked files, for example a canary-pass file. The guard allows them on purpose. A guard refusal
-can leave `HEAD` at the commit. The earlier refusals move neither `HEAD` nor a tracked file.
+The Desk keeps untracked files, for example a canary-pass file. The guard allows them on purpose. But git
+refuses step 4 while an untracked file has the path of a file in the commit. So once a bump PR that was opened by
+hand has merged, remove that release's pass file from the checkout. A guard refusal can leave `HEAD` at the commit.
+The earlier refusals move neither `HEAD` nor a tracked file.
 
 `results/<BN>/checkout.json` holds the last result: `result` (`ok` or `refused`), `head`, `reason` (the guard's
 line, or the refusal), `utc` and `login`. The page shows it under the button. `log.jsonl` gets one `checkout` line
@@ -270,12 +273,14 @@ Runbook §1's command stays valid in a shell (§9.6 Q11). The Desk does not see 
 
 ## The maintainer
 
-Design: `docs/release-desk.md` §9.3 and §9.6 Q2 (`NWP-20261217-27`). Two acts of the release are the
+Design: `docs/release-desk.md` §9.3 and §9.6 Q2 (`NWP-20261217-27`). Three acts of the release are the
 maintainer's alone (§9.2):
 
 - Step 1, open a release: `POST /api/open`, the Open form on the Desk's first page (`NWP-20261224-13`).
 - Step 6, record the canary pass: `POST /api/release/<BN>/canary-pass`.
 - Step 11, open the marker bump PR: `POST /api/release/<BN>/bump` (`NWP-20261224-16`, "The marker bump PR" below).
+  Its form asks the Desk for the next free work ID: `POST /api/release/<BN>/bump/suggest` (`NWP-20270107-05`). That
+  route is the maintainer's alone too.
 
 `NOWHERE_DESK_MAINTAINER` in the env file names the maintainer's Tailscale login (Install, step 3). The Desk compares
 the caller's login with it exactly: a different case, a prefix or a longer login is a different login. The Desk
@@ -283,9 +288,9 @@ answers 403 `maintainer only` to every other login on these routes. It does this
 Origin checks and before it reads the body. It writes one `maintainer-only` line to `log.jsonl` for each refusal.
 When `NOWHERE_DESK_MAINTAINER` is not set, the Desk answers 403 to every login, and `serve` writes one line about it
 to standard error at start. The Desk shows the Open form only to the maintainer's login. Every other login, and
-every login while `NOWHERE_DESK_MAINTAINER` is not set, sees the first page without the form. The canary-pass route
-has no handler yet, so the maintainer gets 404 `not found` there. The canary-pass form comes in a later slice (§9.5
-slice 8). The `open` command in a shell stays valid (§9.6 Q11).
+every login while `NOWHERE_DESK_MAINTAINER` is not set, sees the first page without the form. The canary-pass form is
+described in [The canary passed](#the-canary-passed-the-maintainer) below. The `open` command in a shell stays valid
+(§9.6 Q11).
 
 ## Open a release (the maintainer)
 
@@ -330,7 +335,15 @@ does not fetch and does not check `origin/main`.
 
 ## Sign the installer manifests (the operator)
 
-The Manifest Signer works by drag and drop today:
+The Manifest Signer can take the manifests from the Desk and send the signatures back (`NWC-20261217-02`; no release is
+recorded as signed this way yet):
+
+1. Type the Desk's name (it ends in `.ts.net`, without `https://`) in "Release Desk address" and click "Get the
+   manifests from the Desk".
+2. Check each row against the release, choose the encrypted key file, type its passphrase and click Sign.
+3. Read the Desk's answer beside each signature.
+
+Drag and drop still works, and is the fallback:
 
 1. On the release page, click "Download for the Signer" for each waiting manifest.
 2. Drop those `<dev>-manifest-<BN>.json` files on the Manifest Signer and sign them.
@@ -405,13 +418,15 @@ A canary publish is not the canary pass. The fleet publish below waits for the p
 Design: `docs/release-desk.md` §9.2 step 7, §9.5 slice 8 (part 2) and §9.6 Q8. The section "Publish the OTA: the
 fleet" follows the canary. It lists every release device that is not the canary, each with its own state: waiting
 for the canary's smoke pass, ready, running, published with its marker, or refused with its words. A device shows
-"Publish the OTA of <dev>" only when all of these hold:
+"Publish the OTA of <dev>" only when no OTA publishes and all of these hold:
 
 1. The canary resolves, as above.
 2. The device has no "published" record. The Desk never publishes a device again.
 3. `editions/endospore/canary-pass/<version>` is in the Desk's checkout (`ENDOSPORE_REPO`). The version comes from
    the canary's signed target-files zip. Until the file is there, the device reads "Waiting for the canary's smoke
-   pass". The maintainer writes the file (runbook §5, step 3; §9.2 step 6).
+   pass". The maintainer records the pass with the form of
+   [The canary passed](#the-canary-passed-the-maintainer) (§9.2 step 6), or an operator writes the file by hand
+   (runbook §5, step 3).
 4. The device passed the last Verify.
 5. The device's installer manifest has a placed `.sig`.
 6. `NOWHERE_OTA_STORE_CONF` names a file.
@@ -432,14 +447,35 @@ It adds no flag, ever. `--without-canary` stays the maintainer's terminal comman
 check, the record (`results/<BN>/ota-<dev>.json`), Details, Retry, the marker read-back and "Phones see it within 15
 minutes of <time>" are the canary's, per device. One device publishes at a time.
 
-On a device named lynx, the button carries a reminder: "Before lynx: read the lynx dev phone over adb (build, baked
-version, /data/nowhere/ota-auto), then adb kill-server (runbook §5)." The Desk runs no adb.
+**One press publishes the fleet** (`NWP-20270107-17`). When two or more fleet devices are not published yet and all of
+them are ready, one button stands under the section's heading: "Publish the fleet: <dev>, <dev>, ...". It sends
+`POST /api/release/<BN>/fleet/publish`, with no body. The Desk publishes those devices one after another, in the
+release's order. Each device gets the same fixed command, record and marker read-back as its own button gives. The
+Desk checks each device again, the agent's freshness included, right before that device's publish. It holds its one
+child slot from the first device to the last.
+
+- The run stops at the first device that does not end "published". A device that is no longer ready ends "refused",
+  with its words, and no command runs for it. The devices after it get no record and no command.
+- The Desk retries nothing. The same press, made again, starts at the first device that is not published.
+- While one of the devices left is not ready, the page does not offer the one press. The Desk refuses it with that
+  device's words. Each ready device keeps its own button.
+- With one device left, the page shows only that device's own button.
+
+While an OTA publishes, the page offers no publish and no retry for any device, the canary included. "Read the marker
+again" stays. When the OTA of another release publishes, the page names that device and that release. That page does
+not reload by itself: reload it when the publish has ended.
+
+The canary's publish and its pass stay separate presses. The one press never publishes the canary.
+
+On a device named lynx, the button carries a reminder, and so does the one press when lynx is among its devices:
+"Before lynx: read the lynx dev phone over adb (build, baked version, /data/nowhere/ota-auto), then adb kill-server
+(runbook §5)." The Desk runs no adb.
 
 ## The canary passed (the maintainer)
 
 Design: `docs/release-desk.md` §9.2 step 6, §9.3 "The maintainer's login" and "The checkout", §9.5 slice 8 part 1
 (`NWP-20261225-22`) and §9.6 Q2 and Q8. The terminal path of `docs/release-runbook.md` §5 step 3 stays valid: the
-operator can still write the file by hand. The section "The canary passed" follows "Publish the OTA: the canary".
+operator can still write the file by hand. The section "The canary passed" follows the two OTA sections.
 
 Every login sees the recorded pass, as its three lines, or "Waiting for the maintainer to record the canary's smoke
 pass." Only the maintainer sees the form, and only after the canary's OTA record is "published". The form has two
@@ -588,22 +624,25 @@ published again. The record is `results/<BN>/installer-<dev>.json`, and the outp
 ## Public checks (`NWP-20261217-29`)
 
 Design: `docs/release-desk.md` §9.2 step 9, §9.4 check 6 and §9.5 slice 11. After the Desk places a device's `.sig`,
-the release page shows "Run the public checks" for that device, in the section "Public checks" after Manifests. A
-device without a placed `.sig` shows "after its signature is placed". The Desk makes the requests itself, from the
-build host, to the installer base in `NOWHERE_DESK_INSTALLER_BASE` (Install, step 3). These are the four fetches of
-`docs/release-runbook.md` §7:
+the release page shows "Run the public checks" for that device, in the section "Public checks" after "Publish the
+installer". A device without a placed `.sig` shows "after its signature is placed". The Desk makes the requests itself,
+from the build host, to the installer base in `NOWHERE_DESK_INSTALLER_BASE` (Install, step 3); check c of a dl release
+goes to the dl host instead. These are the four fetches of `docs/release-runbook.md` §7:
 
 | Check | Request | Pass |
 | --- | --- | --- |
 | a | `GET <base>/install/endospore/<dev>/manifest.json` | HTTP 200, and its `build` is the release's build number. |
 | b | `GET <base>/install/endospore/<dev>/manifest.json.sig` | HTTP 200. |
-| c | `HEAD <base>` + `images[0].url` of the signed manifest on disk | HTTP 200, and `Content-Length` is `images[0].size` of the signed manifest on disk. |
+| c | `HEAD` the signed manifest's `images[0].url` (the manifest on disk): a dl URL as it is, a storefront path as `<base>` + the path | HTTP 200, and `Content-Length` is `images[0].size` of the signed manifest on disk. |
 | d | No request: it compares the bodies of a and b | The edge's manifest is byte for byte the manifest on disk, and its sha256 is the Desk's handout record (`handouts/<BN>/<dev>`). The edge's `.sig` is byte for byte the placed `.sig` file. |
 
 Each check is judged alone, so a failed check never hides another. Check c never reads the edge's manifest: the
-size and the URL come from the signed manifest on disk. The image URL must start with `/install/endospore/<dev>/`
-and must not hold `..`, `//`, `?`, `#` or a scheme. If it does, check c fails ("image URL not on the installer
-path") and the Desk does not request it. The Desk follows no redirect: a redirect is a failure that names both URLs.
+size and the URL come from the signed manifest on disk. The image URL must be this device's dl URL
+(`https://dl.nowhere.mobile/endospore/<dev>/<version>/<dev>-webfactory-<build>.zip`, or the same path on the host that
+`NOWHERE_DL_BASE` names, with no port, userinfo, query or fragment), or a storefront path that starts with
+`/install/endospore/<dev>/` and holds no `..`, `//`, `?`, `#` or scheme. Anything else fails check c ("image URL not on
+the installer path") and the Desk does not request it. The Desk follows no redirect: a redirect is a failure that names
+both URLs.
 It adds no query to a URL, because the check is about what the edge serves. It reads at most 1 MiB of a manifest and
 4096 bytes of a `.sig`, and no body of a `HEAD`. It reads one byte more than each limit. A body longer than its
 limit fails its check ("edge body is over its cap"), so the Desk never compares a cut body with the bytes on disk.
@@ -631,8 +670,7 @@ shows "Run the dry runs" only when all of these hold:
    record's commit. The operator never types the version.
 
 Item 3 stands in for "every device's OTA is published". The fleet publish (step 7) reads the same pass file, in the
-checkout only, as step 6's gate. Replacing item 3 with every device's Desk OTA record (§9.5 rows 7 and 12) is a
-follow-on, named in `docs/backlog.md`.
+checkout only, as step 6's gate. This step does not read step 7's OTA records.
 
 The `origin/main` lookup of item 3 starts `git`, so it runs only under `CHILD_LOCK`. While another child holds the
 lock, the page and the POSTs start no `git`. They use an earlier lookup's pass, or they refuse as busy.
@@ -650,9 +688,10 @@ bash <checkout>/ci/publish-images.sh endospore <version> <tree>/releases/<BN>
 The page shows what §8b and §8c tell the operator to read. For the source: `[publish] docs: ... unclassified 0;
 links OK`, `secret-scan: clean`, and no `!!` block. For the images: each device's factory, OTA and webfactory asset
 with its size and sha256, and the checksum file. Each webfactory sha256 must equal the pin of the device's signed
-manifest. A missing or malformed signed manifest makes the run unclean. The parser reads both report shapes of `ci/publish-images.sh`: the asset and sha256sum lines of today, and
-the route, sha256, manifest and readiness lines of `NWP-20261219-04`. A `readiness ... blocked` line makes the run
-unclean. A refusal shows in plain words, and its raw lines are behind Details.
+manifest. A missing or malformed signed manifest makes the run unclean. The parser reads both report shapes of
+`ci/publish-images.sh`: the asset, route, sha256, manifest and readiness lines that it prints since `NWP-20261219-04`,
+and the asset and sha256sum lines of an older copy. A `readiness ... blocked` line makes the run unclean. A refusal
+shows in plain words, and its raw lines are behind Details.
 
 **GitHub main's history.** The Desk reads GitHub main of `nowhere-mobile/endospore` without a token. It looks for
 `Publish endospore <version> (source: nowhere-phone@<commit12>)` anywhere in that history, not only at its head. One
@@ -664,8 +703,9 @@ counts the version's snapshots on every page and refuses two, so the Desk and th
 **Push.** The page shows a password field and Push only on the private socket, and only when the last dry run was
 clean and ran for the same commit, version, images dir, devices and scripts. A source half that is not clean is
 allowed only when GitHub main already holds the snapshot. Before the push the Desk runs
-`sh <checkout>/editions/endospore/build/sitting-guard.sh <Desk pid>`. If an agent session or an `act_runner` job of the
-signing user runs, the Desk refuses with the guard's words. Chester stops `act_runner` as root first (runbook §8b).
+`sh <checkout>/editions/endospore/build/sitting-guard.sh <Desk pid>`. If another process of the signing user runs, for
+example an agent session or a CI run started in a shell, the Desk refuses with the guard's words. End that process, then
+push again. The Gitea runner's jobs run as another user (`ci/act_runner.service`), so the guard does not name them.
 The push then runs `publish-source.sh --push` with `PUB_REMOTE=https://github.com/nowhere-mobile/endospore.git`, and
 then `publish-images.sh --push`. It repeats the marker check before each push. It stops at the first failure.
 
@@ -678,7 +718,7 @@ ends. No other child gets a `PUBLISH_TOKEN` or a `PUBLISH_REPLACE_HISTORY`, even
 `no change since last publish` or "source already published", and the images' `[images] published ...` or
 `already published ...` line, with the start, the end and the duration. An exit code 0 without its line is a failure.
 The Desk records the result in `results/<BN>/publish.json` for step 11. Step 10 does not change what the release's
-state reads: slice 14 does that.
+state reads: only the bump PR does ([State and log](#state-and-log)).
 
 **Older releases.** The step works the same for any build number open on the Desk, 0.5.61 (`2026112204`) included. If
 `releases/<BN>` is gone, the page says so and the images half does not run. The source half still runs, with the
@@ -700,8 +740,27 @@ The Desk removes the worktree after every run, success or failure (`git worktree
 
 Design: `docs/release-desk.md` §9.2 step 11, §9.3 "A Gitea token, for step 11", §9.5 slice 13 and §9.6 Q9 and Q10.
 The terminal path of `docs/release-runbook.md` §8 stays valid. The section "The marker bump PR" follows "Source and
-images". Only the maintainer sees its form: one field for the work ID and "Open the bump PR". The maintainer types the
-work ID (`NWP-YYYYMMDD-NN`, Q10). The worklog row stays the assistant's.
+images". Only the maintainer sees its form: one field for the work ID, "Suggest a work ID" and "Open the bump PR". The
+Desk suggests the work ID (`NWP-YYYYMMDD-NN`, Q10). The maintainer keeps it or edits it. The worklog row stays the
+assistant's.
+
+**The suggested work ID** (`NWP-20270107-05`). Under the field, the page shows the branch and the PR title that the ID
+in the field gives. The two lines follow every edit. They are empty while the text is not a work ID.
+
+- The page asks for a suggestion by itself, once for each load, when all of these hold: this release's last push is
+  `published`, its bump PR is not made, and the Desk runs no child. "Suggest a work ID" asks at any other time.
+- The suggestion fills the field only when the field is empty. It never replaces a typed ID. To get a new suggestion,
+  empty the field first.
+- `POST /api/release/<BN>/bump/suggest` has no body. The Desk checks step 10's four checks, then runs `git fetch`. It
+  reads `worklog.md` on `origin/main`, the commit subjects of origin's branches, and the remote's branch names.
+- The suggestion is one more than the highest ID of today's UTC date in those three, or `01` when there is none. It
+  is never an ID from a gap: somebody can hold that ID and not have pushed it.
+- When a read fails, the Desk suggests nothing and says so. It also suggests nothing when `99` is taken.
+- The request holds the Desk's one child slot for some seconds. While another child runs, it answers 409 `busy`.
+- It writes no record and calls no Gitea API. `log.jsonl` gets one `bump-suggest` line.
+
+The Desk does not see an ID that somebody reserved for today and that is nowhere on the remote. The suggestion does
+not reserve an ID. For these reasons the field stays editable.
 
 The Desk refuses, with fixed words and no write, unless all of these hold:
 
@@ -764,11 +823,13 @@ environment. The token is never in a file of the state dir, a log line, a reply 
   names the release worktree of Install, step 6), `NOWHERE_AGENT`
   (default `/tmp/agent_host`), `NOWHERE_DESK_INSTALLER_BASE` (no default; the public checks need it).
 
-The Desk runs one child at a time: a checkout, a preflight, a verify, a signature check, a signing session, the
-public checks of one device, one device's OTA publish or its marker read, or step 10's dry runs or push. It answers a
-second request with 409 "busy", with one exception: a signature placement waits for the signature placement before
-it, for up to `SIG_QUEUE_WAIT` (600 seconds). The page also sends the files of one drop one after another. A
-signature that arrives during a preflight, a verify or a signing session still gets 409 "busy" at once.
+The Desk runs one child at a time: the Open form's fetch, a checkout, the start of a build, a preflight, a verify, a
+signature check, a signing session, one device's OTA publish or its marker read, a fleet run (one device after another),
+the canary pass, the R2 upload, one device's installer publish, the public checks of one device, step 10's dry runs or
+push, or the marker bump and its work ID suggestion. It answers a second request with 409 "busy", with one exception: a
+signature placement waits for the signature placement before it, for up to `SIG_QUEUE_WAIT` (600 seconds). The page also
+sends the files of one drop one after another. A signature that arrives during a preflight, a verify or a signing
+session still gets 409 "busy" at once.
 
 ## Known limits
 
@@ -779,7 +840,7 @@ signature that arrives during a preflight, a verify or a signing session still g
   the socket and can read the memory of every process. The TCP fallback (`127.0.0.1:8770`) keeps the old limit:
   any local user can connect to it or take the port. For this reason the Desk does not mark a TCP port private.
   Stage 5 adds the passphrase, so the Desk refuses Sign (403) and shows no passphrase field unless the server is
-  marked private, which only the Unix socket sets.
+  marked private, which only the Unix socket sets. The GitHub token of "Source and images" follows the same rule.
 - **The signing output.** The Desk reads the device lines of `sign-release.sh` (`== <dev>: finalize`,
   `== <dev> RELEASE DONE`, `sign-release: <dev> FAILED`, and the summary) and its prompt. The suite pins each literal
   against the real script.

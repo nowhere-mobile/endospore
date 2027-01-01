@@ -63,8 +63,11 @@ mut "N6 no re-merge after a race" TestDiscardNoticeUnionRace discard_notice.go \
 mut "N7 the gate skips sessionCaller" TestDiscardNoticeGate discard_notice.go \
   $'\tname, pass, ok := skipNoticeSession(conn, dest)\n\tif !ok {\n\t\tdiscardNoticeRefuse(conn, "get-discard-notice")' \
   $'\tname, pass, _ := readRoamSession(dest)\n\tok := name != ""\n\tif !ok {\n\t\tdiscardNoticeRefuse(conn, "get-discard-notice")'
+mut "N21 GET-BEHIND skips sessionCaller" TestDiscardNoticeGate discard_notice.go \
+  $'\tname, pass, ok := skipNoticeSession(conn, dest)\n\tif !ok {\n\t\tdiscardNoticeRefuse(conn, "get-behind")' \
+  $'\tname, pass, _ := readRoamSession(dest)\n\tok := name != ""\n\tif !ok {\n\t\tdiscardNoticeRefuse(conn, "get-behind")'
 mut "N8 written for a deleted profile" TestDiscardNoticeDeleted discard_notice.go \
-  $'\tif write, why := skipNoticeRecoveryLive(base, v); !write {\n\t\tfmt.Println("push: discard notice not written (" + why + ")")\n\t\treturn\n\t}\n\tbare, _ := convergeSplit(profile)' \
+  $'\tif write, why := skipNoticeRecoveryLive(base, v); !write {\n\t\tfmt.Println("push: discard notice not written (" + why + ")")\n\t\treturn false\n\t}\n\tbare, _ := convergeSplit(profile)' \
   $'\tbare, _ := convergeSplit(profile)'
 mut "N9 a package name in a log line" TestDiscardNoticeNoNames discard_notice.go \
   'fmt.Printf("push: discard notice written n=%d\n", len(add))' 'fmt.Printf("push: discard notice written n=%d %s\n", len(add), add[0].U)'

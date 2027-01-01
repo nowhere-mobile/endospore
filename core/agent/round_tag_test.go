@@ -498,7 +498,7 @@ func TestRoundTagOldReader(t *testing.T) {
 		if err := json.Unmarshal(raw, &old); err != nil {
 			t.Fatalf("scope %s: the old shape does not decode a tagged manifest: %v", convergeScopeWord(sc), err)
 		}
-		m.Rnd, m.PkgBy = nil, nil // NWP-20261211-02's pby is also a field the old shape lacks
+		m.Rnd, m.PkgBy, m.Snd, m.PkgIdle = nil, nil, "", nil // pby, snd and pidl are also fields the old shape lacks
 		jo, _ := json.Marshal(old)
 		jn, _ := json.Marshal(m)
 		if !bytes.Equal(jo, jn) {

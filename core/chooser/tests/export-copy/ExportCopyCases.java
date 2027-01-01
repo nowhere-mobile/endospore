@@ -1,5 +1,5 @@
 // Cases for ExportCopy (NWP-20261101-02; the unread kinds NWP-20261112-24; the read cap and lost replies
-// NWP-20261124-21). Run by run.sh; prints "FAIL <case>" per failure and exits 1.
+// NWP-20261124-21; the refused kinds, the note and the manifest's notRead NWP-20270107-22). Run by run.sh; prints "FAIL <case>" per failure and exits 1.
 public class ExportCopyCases {
     static int fails = 0;
 
@@ -53,6 +53,56 @@ public class ExportCopyCases {
                 ExportCopy.unreadText(true, false, false, false));
         eq("unreadText, all four", "Couldn't read your contacts, calendar, messages and calls — try again.",
                 ExportCopy.unreadText(true, true, true, true));
+        // NWP-20270107-22: a kind Android does not let this session read is named with the way out; none -> "".
+        eq("refusedLine, none", "", ExportCopy.refusedLine(false, false));
+        eq("refusedLine, messages",
+                " Your messages can't be read on a phone where no SIM is assigned to this profile, so they aren't in this "
+                + "copy. Make the copy on the phone that has your SIM.",
+                ExportCopy.refusedLine(true, false));
+        eq("refusedLine, calls",
+                " Your calls can't be read on a phone where no SIM is assigned to this profile, so they aren't in this "
+                + "copy. Make the copy on the phone that has your SIM.",
+                ExportCopy.refusedLine(false, true));
+        eq("refusedLine, both",
+                " Your messages and calls can't be read on a phone where no SIM is assigned to this profile, so they aren't "
+                + "in this copy. Make the copy on the phone that has your SIM.",
+                ExportCopy.refusedLine(true, true));
+        eq("refusedText, none", "", ExportCopy.refusedText(false, false));
+        eq("refusedText, messages",
+                " Your messages can't be read on a phone where no SIM is assigned to this profile. Make the copy on the "
+                + "phone that has your SIM.",
+                ExportCopy.refusedText(true, false));
+        eq("refusedText, calls",
+                " Your calls can't be read on a phone where no SIM is assigned to this profile. Make the copy on the "
+                + "phone that has your SIM.",
+                ExportCopy.refusedText(false, true));
+        eq("refusedText, both",
+                " Your messages and calls can't be read on a phone where no SIM is assigned to this profile. Make the copy "
+                + "on the phone that has your SIM.",
+                ExportCopy.refusedText(true, true));
+        eq("done line when messages and calls are refused",
+                "Exported 1 contact to your store. Not included: picture messages, and what's inside your apps (2FA codes, "
+                + "notes, bookmarks, loyalty cards). Your messages and calls can't be read on a phone where no SIM is "
+                + "assigned to this profile, so they aren't in this copy. Make the copy on the phone that has your SIM. "
+                + "WHERE",
+                ExportCopy.doneText("1 contact", ExportCopy.refusedLine(true, true), " WHERE"));
+        eq("noteText, none", "", ExportCopy.noteText("", ""));
+        eq("noteText, refused only",
+                "Your messages and calls can't be read on a phone where no SIM is assigned to this profile, so they aren't "
+                + "in this copy. Make the copy on the phone that has your SIM.\n",
+                ExportCopy.noteText("", ExportCopy.refusedLine(true, true)));
+        eq("noteText, unread only",
+                "Your contacts couldn't be read, so they aren't in this copy — try again.\n",
+                ExportCopy.noteText(ExportCopy.unreadLine(true, false, false, false), ""));
+        eq("noteText, both clauses",
+                "Your contacts couldn't be read, so they aren't in this copy — try again.\n"
+                + "Your calls can't be read on a phone where no SIM is assigned to this profile, so they aren't in this "
+                + "copy. Make the copy on the phone that has your SIM.\n",
+                ExportCopy.noteText(ExportCopy.unreadLine(true, false, false, false), ExportCopy.refusedLine(false, true)));
+        eq("notRead, none", "", ExportCopy.notRead(false, false, false, false));
+        eq("notRead, two", ",\"notRead\":[\"messages\",\"calls\"]", ExportCopy.notRead(false, false, true, true));
+        eq("notRead, four", ",\"notRead\":[\"contacts\",\"events\",\"messages\",\"calls\"]",
+                ExportCopy.notRead(true, true, true, true));
         // NWP-20261124-21: the read cap outlasts the daemon's 120 s arm deadlines (the source check s16 reads main.go).
         if (ExportCopy.READ_MS == 150000) System.out.println("  ok   READ_MS is 150 s");
         else { System.out.println("FAIL READ_MS\n  want: 150000\n  got:  " + ExportCopy.READ_MS); fails++; }

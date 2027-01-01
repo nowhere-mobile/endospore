@@ -103,8 +103,7 @@ func hardenVaultTo(base, name, pass string, v *vault, dk []byte, seSecret []byte
 		cur.Slots = kept
 		cur.Hardened = true
 		cur.Version++
-		signVault(cur, dk)
-		vh := postBlob(base, serializeVault(cur))
+		vh := postBlob(base, mustVaultBlob(cur, dk, name, pass))
 		putHeadSingle(base, name, pass, vh) // NWP-20260906-02: the ACCOUNT head, never this unit's
 		putRef(base, cur.RecoveryRef, vh)
 	})

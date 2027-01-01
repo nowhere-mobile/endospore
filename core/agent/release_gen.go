@@ -148,6 +148,17 @@ func distrustBlobCacheIfReleased(cachePath, headKey string, gen uint64) (dropped
 	return false
 }
 
+// relGenOf is v's release generation, checked under its data key. ok is false only when v is signed, dk is not nil and
+// v does not verify under it: the number is then not one its owner wrote. With a nil dk (no slot opens here) it
+// answers the clear number, or a profile saved without its key at hand would upload every chunk again at each save.
+// An unsigned vault answers its number.
+func relGenOf(v *vault, dk []byte) (gen uint64, ok bool) {
+	if v.Sig != "" && dk != nil && !verifyVault(v, dk) {
+		return 0, false
+	}
+	return v.ReleaseGen, true
+}
+
 // relGenAtRestore runs in main()'s restore arm for a BARE profile, after resolveKeyHeadForLogin and before
 // cdcRestore seeds the cache. headBlobGet is a cache hit when the state dir is set (the restore just fetched
 // this head). A failed read is logged and ignored: the restore then seeds as before and the next seal, which

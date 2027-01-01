@@ -50,11 +50,15 @@ package main
 // A SHORT WALK MUST NOT LOOK LIKE A SMALL NUMBER. nowhere.te records the lesson from the seal's own blind
 // walk: a permission gap that silently produced a short manifest sealed nothing for a day. Unreadable
 // subtrees are COUNTED (Blind) and reported, so the screen can say the figure is incomplete instead of
-// quietly under-reporting and inviting the user to delete something that was not the problem.
+// quietly under-reporting and inviting the user to delete something that was not the problem. A file that an
+// app deletes during the walk is not unreadable: its bytes are gone, so nothing is missing from the total. When
+// Blind is above 0, one stderr line (blindLine) gives the counts by kind of error and by tree, and no name
+// (NWP-20270108-29).
 
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -128,16 +132,64 @@ type storageBreakdown struct {
 	SnapAuto     int64 `json:"snap_auto,omitempty"`
 	SnapManual   int64 `json:"snap_manual,omitempty"`
 	SnapMeasured bool  `json:"snap_measured,omitempty"`
+	// blindBy splits Blind for the stderr line (NWP-20270108-29). It is unexported, so the JSON does not carry it.
+	blindBy blindSplit
+}
+
+// blindSplit is Blind counted two ways: by kind of error (denied, io, other) and by the tree of the walk that raised
+// it (ce, de, code, files, cache). Each group adds up to Blind. It holds counts only, never a path or an error.
+type blindSplit struct {
+	denied, io, other          int
+	ce, de, code, files, cache int
+}
+
+// addBlind adds the paths st could not read to Blind and to its split by kind of error. The caller counts the tree.
+func (b *storageBreakdown) addBlind(st *walkState) {
+	b.Blind += st.blind
+	b.blindBy.denied += st.denied
+	b.blindBy.io += st.io
+	b.blindBy.other += st.other
+}
+
+// blindLine is the one line the count writes to stderr, which roamd appends to roam.log, when it could not read
+// everything; "" for a Blind of 0. It holds counts and fixed words only: an os error names its path, so no error
+// text goes in.
+func blindLine(b storageBreakdown) string {
+	if b.Blind == 0 {
+		return ""
+	}
+	s := b.blindBy
+	return fmt.Sprintf("storagebreakdown: %d unreadable (denied=%d io=%d other=%d; ce=%d de=%d code=%d files=%d cache=%d)",
+		b.Blind, s.denied, s.io, s.other, s.ce, s.de, s.code, s.files, s.cache)
 }
 
 // walkState carries the cross-cutting concerns of one breakdown: which device the walk started on (so it
 // never descends into a mediad FUSE overlay), which inodes have been counted (so a hard-linked file is not
-// counted twice), and how many paths could not be read.
+// counted twice), and how many paths could not be read, in all and by kind of error.
 type walkState struct {
 	dev   uint64
 	seen  map[uint64]bool // inode numbers of multiply-linked files already counted
-	blind int
+	blind int             // raised only by raiseBlind, so denied + io + other == blind
+
+	denied, io, other int
 }
+
+// raiseBlind counts one path that could not be read, and the kind of error that stopped it.
+func (st *walkState) raiseBlind(err error) {
+	st.blind++
+	switch {
+	case os.IsPermission(err):
+		st.denied++
+	case errors.Is(err, syscall.EIO):
+		st.io++
+	default:
+		st.other++
+	}
+}
+
+// walkErrBlind reports whether an error met inside a walk hides real bytes. A path that does not exist hides none:
+// on a phone in use, apps delete files between the listing of a directory and the lstat of its entries.
+func walkErrBlind(err error) bool { return !os.IsNotExist(err) }
 
 // storageWalkFiles counts the files the walk has handed to visit, across the whole of one collectStorageBreakdownAt
 // call (NWP-20261118-06). The walk runs in the RO lane, whose stall watchdog (runWorkerHeld, roamStallTicks: 150 s)
@@ -162,7 +214,8 @@ func storageWalkBeat(n int) {
 //
 // Errors are counted rather than swallowed: an unreadable subtree contributes 0 AND increments blind, so
 // the caller can tell the user the number is incomplete. A partial estimate is still better than an error
-// dialog on a screen offered to a human -- but silently partial is not.
+// dialog on a screen offered to a human -- but silently partial is not. A path that is gone when the walk
+// reaches it is not an error: it holds no bytes, so it neither adds to the total nor raises blind.
 //
 // Symlinks are never followed (WalkDir's DirEntry is lstat-derived and a symlink is not IsRegular), so a
 // link into /data/media cannot double-count.
@@ -174,18 +227,22 @@ func dirBytes(dir string, st *walkState) int64 {
 
 // walkBytes is dirBytes with a per-file sink: visit gets the path and lstat info of every file dirBytes would
 // count, under exactly the same rules, so a caller can attribute a tree file by file (the `.under` binds, below)
-// or size a file by the disk it occupies (a sparse `.part`, cacheFileBytes).
+// or size a file by the disk it occupies (a sparse `.part`, cacheFileBytes). WalkDir lists a directory first and the
+// lstat of each entry comes after, so a file deleted in between fails d.Info with "does not exist". That file is
+// skipped, not counted as blind (NWP-20270108-29); every other error counts.
 func walkBytes(dir string, st *walkState, visit func(p string, fi os.FileInfo)) {
 	filepath.WalkDir(dir, func(p string, d os.DirEntry, err error) error {
 		if err != nil {
-			if !os.IsNotExist(err) {
-				st.blind++ // EACCES/EIO: real bytes we cannot see
+			if walkErrBlind(err) {
+				st.raiseBlind(err) // EACCES/EIO: real bytes we cannot see
 			}
 			return nil
 		}
 		fi, e := d.Info()
 		if e != nil {
-			st.blind++
+			if walkErrBlind(e) {
+				st.raiseBlind(e)
+			}
 			return nil
 		}
 		sys, _ := fi.Sys().(*syscall.Stat_t)
@@ -220,12 +277,12 @@ func walkBytes(dir string, st *walkState, visit func(p string, fi os.FileInfo)) 
 	})
 }
 
-// newWalkState anchors a walk to root's filesystem. A root we cannot even stat is itself blind.
+// newWalkState anchors a walk to root's filesystem. A root we cannot even stat is itself blind, a missing one too.
 func newWalkState(root string) *walkState {
 	st := &walkState{seen: map[uint64]bool{}}
 	fi, err := os.Lstat(root)
 	if err != nil {
-		st.blind++
+		st.raiseBlind(err)
 		return st
 	}
 	if sys, ok := fi.Sys().(*syscall.Stat_t); ok {
@@ -244,8 +301,14 @@ const chooserPkg = "com.nowhere.chooser"
 // package with data but no keep-set row costs nothing at logoff and must not be presented as a saving.
 // Packages are discovered from the DATA DIRS rather than PackageManager: an on-demand app holds data while
 // it has no APK installed, and that data is exactly what a user might want to clear.
+//
+// When the walk could not read everything, it writes blindLine to stderr, once.
 func collectStorageBreakdown(uid string, keep map[string]string) storageBreakdown {
-	return collectStorageBreakdownAt("/", uid, keep)
+	out := collectStorageBreakdownAt("/", uid, keep)
+	if line := blindLine(out); line != "" {
+		fmt.Fprintln(os.Stderr, line)
+	}
+	return out
 }
 
 // collectStorageBreakdownAt is the walk with every absolute path it reads placed under root ("/" on the device),
@@ -263,11 +326,18 @@ func collectStorageBreakdownAt(root, uid string, keep map[string]string) storage
 
 	// CE and DE, plus the hold each one carries. The hold is keyed by package, so held bytes land on the
 	// app that owns them rather than on the chooser.
-	for _, vol := range []string{userRoot, filepath.Join(root, "data", "user_de", uid)} {
-		st := newWalkState(vol)
-		addPkgDirs(perPkg, vol, st, true)
-		addPkgDirs(perPkg, filepath.Join(vol, chooserPkg, ".nowhere-odhold"), st, false)
-		out.Blind += st.blind
+	for _, v := range []struct {
+		dir   string
+		blind *int
+	}{
+		{userRoot, &out.blindBy.ce},
+		{filepath.Join(root, "data", "user_de", uid), &out.blindBy.de},
+	} {
+		st := newWalkState(v.dir)
+		addPkgDirs(perPkg, v.dir, st, true)
+		addPkgDirs(perPkg, filepath.Join(v.dir, chooserPkg, ".nowhere-odhold"), st, false)
+		out.addBlind(st)
+		*v.blind = st.blind
 	}
 
 	// The APP ITSELF (DIA-20260804-07). Without this the screen measured app DATA only and never the code,
@@ -286,17 +356,20 @@ func collectStorageBreakdownAt(root, uid string, keep map[string]string) storage
 	// a hyphen, while the random suffix routinely does.
 	appRoot := filepath.Join(root, "data", "app")
 	appEnts, appErr := os.ReadDir(appRoot)
+	ast := &walkState{} // a missing or empty /data/app walks nothing and is not blind
+	if len(appEnts) > 0 {
+		ast = newWalkState(appRoot)
+	}
 	if appErr != nil && !os.IsNotExist(appErr) {
 		// Unreadable /data/app means EVERY app's code is missing from the total, which is the single largest
 		// omission this walk can have. Counting it keeps the promise the rest of the function makes: a short
 		// walk is reported as short, never as a complete small number. Without this the screen would state a
 		// confident total that silently excluded every APK -- exactly the failure mode the Blind counter and
 		// the seal's own sealBlind rule exist to prevent.
-		out.Blind++
+		ast.raiseBlind(appErr)
 	}
 	if len(appEnts) > 0 {
 		ents := appEnts
-		ast := newWalkState(appRoot)
 		for _, outer := range ents {
 			if !outer.IsDir() {
 				continue
@@ -304,7 +377,7 @@ func collectStorageBreakdownAt(root, uid string, keep map[string]string) storage
 			inner, err := os.ReadDir(filepath.Join(appRoot, outer.Name()))
 			if err != nil {
 				if !os.IsNotExist(err) {
-					ast.blind++
+					ast.raiseBlind(err)
 				}
 				continue
 			}
@@ -322,8 +395,9 @@ func collectStorageBreakdownAt(root, uid string, keep map[string]string) storage
 				perPkg[pkg] += dirBytes(filepath.Join(appRoot, outer.Name(), e.Name()), ast)
 			}
 		}
-		out.Blind += ast.blind
 	}
+	out.addBlind(ast)
+	out.blindBy.code = ast.blind
 
 	// External app data: all three prefixes, not just Android/data.
 	mediaRoot := filepath.Join(root, "data", "media", uid)
@@ -336,8 +410,9 @@ func collectStorageBreakdownAt(root, uid string, keep map[string]string) storage
 		// on-demand app is most of the profile (88 MB for one game) and would put the biggest row on the wrong
 		// app. Android/media has no hold and no chooser dir, so it keeps counting everything.
 		skipChooser := pfx == "data" || pfx == "obb"
-		addPkgDirs(perPkg, filepath.Join(mediaRoot, "Android", pfx), mst, skipChooser)
-		if skipChooser {
+		err := addPkgDirs(perPkg, filepath.Join(mediaRoot, "Android", pfx), mst, skipChooser)
+		// A prefix that is not a directory holds no hold: it is one unreadable path, not two (NWP-20270108-29).
+		if skipChooser && !errors.Is(err, syscall.ENOTDIR) {
 			addPkgDirs(perPkg, filepath.Join(mediaRoot, "Android", pfx, chooserPkg, odHoldDirName), mst, false)
 		}
 	}
@@ -358,7 +433,7 @@ func collectStorageBreakdownAt(root, uid string, keep map[string]string) storage
 			addFolderBytes(folders, &out.MediaBytes, name, dirBytes(filepath.Join(mediaRoot, e.Name()), mst))
 		}
 	} else if !os.IsNotExist(err) {
-		mst.blind++
+		mst.raiseBlind(err)
 	}
 
 	// The on-demand media fetch caches -- reported separately because the "Free up space" button reclaims
@@ -374,6 +449,10 @@ func collectStorageBreakdownAt(root, uid string, keep map[string]string) storage
 	// or MediaBytes and its folder (underFolder). The same files are counted once each, so TotalBytes is
 	// unchanged. And a partly fetched `.part` counts by the disk it holds, not the whole file its holes stand for
 	// (cacheFileBytes).
+	//
+	// The caches share mst with the shared storage tree above, for its inode set, so blindBy's cache is what this
+	// loop adds to mst.blind.
+	out.blindBy.files = mst.blind
 	for _, c := range []struct {
 		dir      string
 		external bool // the #media scope's cache (rels under /data/media/<uid>); else the CE vault's (/data/user/<uid>)
@@ -384,7 +463,8 @@ func collectStorageBreakdownAt(root, uid string, keep map[string]string) storage
 		out.CacheBytes += cacheBytesExceptUnder(c.dir, mst)
 		addUnderBytes(perPkg, folders, &out.MediaBytes, filepath.Join(c.dir, ".under"), c.external, mst)
 	}
-	out.Blind += mst.blind
+	out.addBlind(mst)
+	out.blindBy.cache = mst.blind - out.blindBy.files
 
 	for pkg, b := range perPkg {
 		out.Apps = append(out.Apps, storageApp{Pkg: pkg, Bytes: b, Mode: keep[pkg]})
@@ -451,14 +531,14 @@ func underFolder(external, ok bool, rel string) string {
 
 // addPkgDirs adds each package-named subdirectory of base into perPkg. skipChooser drops our own package
 // (true for the CE/DE roots, where it is a real package dir; false for the hold and the external roots,
-// whose entries are all other apps' packages).
-func addPkgDirs(perPkg map[string]int64, base string, st *walkState, skipChooser bool) {
+// whose entries are all other apps' packages). It returns the error of listing base, which it has already counted.
+func addPkgDirs(perPkg map[string]int64, base string, st *walkState, skipChooser bool) error {
 	ents, err := os.ReadDir(base)
 	if err != nil {
 		if !os.IsNotExist(err) {
-			st.blind++ // the root itself is unreadable -> every app under it is missing from the total
+			st.raiseBlind(err) // the root itself is unreadable -> every app under it is missing from the total
 		}
-		return
+		return err
 	}
 	for _, e := range ents {
 		if !e.IsDir() {
@@ -470,6 +550,7 @@ func addPkgDirs(perPkg map[string]int64, base string, st *walkState, skipChooser
 		}
 		perPkg[pkg] += dirBytes(filepath.Join(base, pkg), st)
 	}
+	return nil
 }
 
 // cacheBytesExceptUnder sums one media fetch cache dir by dirBytes' rules, leaving out its `.under` subdir: the
@@ -479,7 +560,7 @@ func cacheBytesExceptUnder(dir string, st *walkState) int64 {
 	ents, err := os.ReadDir(dir)
 	if err != nil {
 		if !os.IsNotExist(err) {
-			st.blind++
+			st.raiseBlind(err)
 		}
 		return 0
 	}
@@ -523,7 +604,7 @@ func addUnderBytes(perPkg, folders map[string]int64, media *int64, under string,
 	ents, err := os.ReadDir(under)
 	if err != nil {
 		if !os.IsNotExist(err) {
-			st.blind++
+			st.raiseBlind(err)
 		}
 		return
 	}

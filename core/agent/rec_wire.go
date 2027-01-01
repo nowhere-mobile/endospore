@@ -156,10 +156,11 @@ func recWireLive(mk []byte, rows []recCallRow) []recPlanLive {
 	return live
 }
 
-// recWirePlanFiles removes a session's plan and its .ins pairs.
+// recWirePlanFiles removes a session's plan and its .ins pairs, and (NWP-20261224-56) a save's pending plan.
 func recWirePlanFiles(plan string) {
-	os.Remove(plan)
-	os.Remove(plan + ".ins")
+	for _, x := range []string{"", ".ins", ".next", ".ins.next"} {
+		os.Remove(plan + x)
+	}
 }
 
 // recPlanSigninCall plans the call log's merge-in at sign-in, after recBaseRun has written the base table t to f. It
@@ -172,7 +173,7 @@ func recPlanSigninCall(out io.Writer, bare, pass string, mk []byte, rows []recCa
 	recWirePlanFiles(plan) // a plan is this sign-in's or none
 	key := recBaseFile(bare, pass, "callkey")
 	os.Remove(key) // a key is this sign-in's or none
-	if convergeMode() != cvOn {
+	if !recOn() {
 		return
 	}
 	if publishReceiptFile(key, mk) != nil { // rec-save reads the key here: it makes no store read (RF-001)
@@ -314,10 +315,38 @@ func recWireCounts(line string) ([4]uint64, bool) {
 	return c, true
 }
 
-// handleRecPlanDone answers "REC-PLAN-DONE\n<ins>\t<del>\t<flg>\t<failed>\n". With failed 0 the inserted calls join
-// the base table (their .ins pairs; no key is resolved), so a call the user deletes after the apply is recorded at
-// the next save. Then both plan files go and the reply is OK. A bad line, or a base that did not write, is ERR and
-// keeps the plan for a retry. A refused caller gets NONE.
+// recWireReport is a call or text plan's report: the four counts and, since NWP-20261224-56, a fifth, how many of the plan's inserts
+// the chooser found when it looked them up again. Where the phone's SIM belongs to another profile, Android refuses the
+// chooser the call log and the texts without an error (an empty look-up, a uri ending in /0), so "inserted" alone is no
+// evidence. Every insert that was not found counts as failed; without the fifth count, every insert.
+func recWireReport(line, plan string) ([4]uint64, bool) {
+	line = strings.TrimSuffix(line, "\n")
+	var seen uint64
+	if strings.Count(line, "\t") == 4 {
+		i := strings.LastIndexByte(line, '\t')
+		s, ok := recWireCounts("0\t0\t0" + line[i:])
+		if !ok {
+			return s, false
+		}
+		seen, line = s[3], line[:i]
+	}
+	c, ok := recWireCounts(line)
+	if plan != "" {
+		b, _ := os.ReadFile(plan + ".ins")
+		if n := uint64(bytes.Count(b, []byte("\n"))); ok && c[3] == 0 && seen != n {
+			if c[3] = 1; seen < n { // more than were planned: a report about another plan
+				c[3] = n - seen
+			}
+		}
+	}
+	return c, ok
+}
+
+// handleRecPlanDone answers "REC-PLAN-DONE\n<ins>\t<del>\t<flg>\t<failed>\n" (recWireCounts). With failed 0 the
+// inserted calls join the base table (their .ins pairs; no key is resolved), so a call the user deletes after the apply
+// is recorded at the next save. Then both plan files go and the reply is OK. A bad line, or a base that did not write, is
+// ERR and keeps the plan for a retry. A refused caller gets NONE. The chooser's fifth count (recWireReport) is a bad line
+// here until the step that applies the plans by it (docs/multi-device-convergence.md, "What a DONE line proves").
 func handleRecPlanDone(conn net.Conn, r *bufio.Reader, dest string) {
 	conn.SetDeadline(time.Now().Add(10 * time.Second))
 	line, err := r.ReadString('\n')
@@ -388,16 +417,16 @@ func recWireAddIns(f, ins, kind string) error {
 // rec-save: the fold at each save, and the commit after the push
 // ---------------------------------------------------------------------------------------------------
 
-// recSaveRun is the rec-save verb: args are <store> <profile> <pass> <call|sms|contact|event|commit>. It returns the
+// recSaveRun is the rec-save verb: args are <store> <profile> <pass> <call|sms|contact|event|commit|stamp>. It returns the
 // exit code (the header's list). The sms kind is recSaveText (rec_text_save.go), both text kinds from one sms-rows
 // stdin; the contact and event kinds are recSaveRecord (rec_record_save.go, NWP-20261229-03).
 func recSaveRun(args []string, in io.Reader, out io.Writer) int {
-	if convergeMode() != cvOn {
+	if !recOn() {
 		return 3
 	}
 	if len(args) != 4 || strings.Contains(args[1], "#") || (args[3] != "call" && args[3] != "sms" && args[3] != "contact" &&
-		args[3] != "event" && args[3] != "commit") {
-		fmt.Fprintln(out, "rec save: refused (usage: rec-save <store> <profile> <pass> <call|sms|contact|event|commit>)")
+		args[3] != "event" && args[3] != "commit" && args[3] != "stamp") {
+		fmt.Fprintln(out, "rec save: refused (usage: rec-save <store> <profile> <pass> <call|sms|contact|event|commit|stamp>)")
 		return 2
 	}
 	base, bare, pass := args[0], args[1], args[2]
@@ -405,8 +434,17 @@ func recSaveRun(args []string, in io.Reader, out io.Writer) int {
 	_ = base // store I/O is roamd's: rec-save reads local files only
 	switch args[3] {
 	case "commit":
-		return recSaveCommit(out, f, recBaseFile(bare, pass, "sms"), recBaseFile(bare, pass, "mms"),
+		rc := recSaveCommit(out, f, recBaseFile(bare, pass, "sms"), recBaseFile(bare, pass, "mms"),
 			recBaseFile(bare, pass, "contact"), recBaseFile(bare, pass, "event"))
+		if rc == 0 { // NWP-20261224-56: the set the plans were made against landed
+			for _, k := range []string{"call", "sms", "mms", "contact", "event"} {
+				recPlanReady(recBaseFile(bare, pass, k+"plan"))
+				recMergedPut(bare, pass, k)
+			}
+		}
+		return rc
+	case "stamp": // NWP-20261224-56 (rec_beside.go)
+		return recSaveStamp(out, bare, pass, in)
 	case "contact":
 		return recSaveRecord(out, recRecordContact, bare, pass, recBaseFile(bare, pass, "contact"), in)
 	case "event":

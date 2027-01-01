@@ -112,9 +112,9 @@ mut "U11 the -ext cache dropped from the walk" $SB \
 mut "U12 a hashed leaf's inner path read as if the leaf were readable" $SB \
   'ok && err == nil' '(ok || true) && err == nil'
 mut "U13 an unlistable cache dir is not counted as blind" $SB \
-  '(func cacheBytesExceptUnder.*?)st\.blind\+\+' '\1_ = st'
+  '(func cacheBytesExceptUnder.*?)st\.raiseBlind\(err\)' '\1_ = st'
 mut "U14 an unlistable .under is not counted as blind" $SB \
-  '(func addUnderBytes.*?)st\.blind\+\+' '\1_ = st'
+  '(func addUnderBytes.*?)st\.raiseBlind\(err\)' '\1_ = st'
 mut "U15 a .part counted at its apparent size" $SB \
   'if !strings\.HasSuffix\(fi\.Name\(\), "\.part"\) \{' 'if true {'
 mut "U16 a .part counted at its blocks, uncapped by its size" $SB \

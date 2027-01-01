@@ -84,6 +84,30 @@ final class ConvergeSwap {
         return new ArrayList<>(out);
     }
 
+    /** A behind app's words. KEYS: it may hold Keystore keys, so it would get the other phone's data under this phone's keys.
+     *  IDLE: nothing that a person did is in the stored copy and not here, only what the app wrote by itself there. */
+    static final int KEYS = 1, IDLE = 2;
+
+    /** The apps of a GET-BEHIND reply (core/agent/discard_notice.go), in reply order: package -> its words. The stored copy
+     *  of each is another phone's and is to be put in place here. A line is "<pkg>" and then its words, "keys" and "idle",
+     *  each after a tab; an unknown word reads as keys, the careful answer. NONE gives an empty map. A reply that is null,
+     *  ERR, has no END or holds a line that names no package gives null: the reader then knows nothing, so it swaps
+     *  nothing and lifts no hold. */
+    static LinkedHashMap<String, Integer> behind(List<String> reply) {
+        if (reply == null || reply.isEmpty()) return null;
+        if (reply.size() == 1 && "NONE".equals(reply.get(0).trim())) return new LinkedHashMap<>();
+        if (!"END".equals(reply.get(reply.size() - 1).trim())) return null;
+        LinkedHashMap<String, Integer> out = new LinkedHashMap<>();
+        for (int i = 0; i < reply.size() - 1; i++) {
+            String[] f = reply.get(i).split("\t", -1);
+            if (!validPkg(f[0])) return null;
+            int words = 0;
+            for (int j = 1; j < f.length; j++) words |= "idle".equals(f[j]) ? IDLE : KEYS;
+            out.put(f[0], words);
+        }
+        return out;
+    }
+
     /** units less the apps already swapped this session and the apps that used all MAX_ATTEMPTS tries. */
     static List<String> pending(Collection<String> units, Set<String> swapped, Map<String, Integer> attempts) {
         List<String> out = new ArrayList<>();

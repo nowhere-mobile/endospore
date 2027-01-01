@@ -18,9 +18,10 @@ package com.nowhere.chooser;
  * and this rule is not applicable then, or it would post again every 20 minutes for an app that fails on each try.
  *
  * The Fix is the "Install pending apps now" start (a by-hand sweep, which joins a running stuck pass as that row's tap
- * does). A check at least {@link #RECHECK_AFTER_FIX_MS} after the Fix that still fires adds Sign out, which only opens
- * the Profile screen. A check that is not applicable, or not yet quiet long enough, forgets the quiet start (not
- * applicable only) and the Fix.
+ * does). The receiver sends it at the tap, after it frees a sweep service the system holds restarting with no process
+ * (NWP-20270107-13, SweepSvc.fix). A check at least {@link #RECHECK_AFTER_FIX_MS} after the Fix that still fires adds
+ * Sign out, which only opens the Profile screen. A check that is not applicable, or not yet quiet long enough, forgets
+ * the quiet start (not applicable only) and the Fix.
  *
  * Sign out comes alone (SIGN_OUT_ONLY) when the pass is stuck: SweepStall abandoned it and its thread has still not
  * left its loop (UnarchiveService.sweepStuck), at a firing check at least {@link #STUCK_MS} after the first firing
@@ -34,17 +35,20 @@ package com.nowhere.chooser;
  * automatic act, with the one sweep start it arms. It is due exactly where the offer becomes SIGN_OUT_ONLY ({@link
  * #STUCK_MS}): {@link #claimRestart} is true once per stuck episode, the receiver asks the daemon (AUTO-SWEEP-RESTART,
  * at most 2 per session: the daemon's RAM count survives the process) and, when granted, ends its own process, which
- * comes back with the lane, the walk and the join free. Before it ends the process the receiver stops the sweep
- * service (NWP-20261224-23), so the system holds no record of it that would keep the armed start from the new
- * process. The next Auto sweep of that new process (NWP-20270106-01;
+ * comes back with the lane, the walk and the join free. Before it ends the process the receiver waits at most {@link
+ * #WORK_WAIT_MS} for the session's credential service to end its running work ({@link #waitForWork}, NWP-20270107-19),
+ * then stops that service and the sweep service (NWP-20261224-23), so the system holds no record of either that would
+ * keep a later start from the new process. A sign-out begun by the end of that wait calls the restart off: nothing is
+ * armed, stopped or ended, and the episode's restart is spent. The next Auto sweep of that new process (NWP-20270106-01;
  * docs/product-decisions.md, "2026-12-22 -- DECIDED: after a granted restart the fresh chooser starts the next Auto
- * sweep itself, once"): a granted restart arms one start, {@link #RESTART_START_DELAY_MS} out, with no retry, so at
- * most two per session. Nothing else arms or starts anything: a refused or unanswered claim keeps Sign out alone, and
+ * sweep itself, once"): a granted restart arms one start, {@link #RESTART_START_DELAY_MS} after the wait's end, with
+ * no retry, so at most two per session. Nothing else arms or starts anything: a refused or unanswered claim keeps Sign out alone, and
  * an ordinary process birth starts no sweep. The rule never signs out.
  *
- * Pure: java.lang only, time is a parameter (elapsedRealtime), and every state access holds the class monitor, so
- * core/chooser/test-media-health-java.sh compiles it with its cases alone. The state is in RAM only. No log line or
- * report value names an app, a label or the profile: numbers and fixed words only.
+ * Pure: java.lang and java.util.function only, time is a parameter (elapsedRealtime), and every state access holds the
+ * class monitor (waitForWork has no state and must not hold it), so core/chooser/test-media-health-java.sh compiles it
+ * with its cases alone. The state is in RAM only. No log line or report value names an app, a label or the profile:
+ * numbers and fixed words only.
  */
 final class SweepHealth {
     private SweepHealth() {}
@@ -56,9 +60,15 @@ final class SweepHealth {
 
     static final int NOTIF_ID = 0x0A32; // LandingLine.REOPEN_REQUEST holds 0x0A31
     static final int FIX_REQUEST = 0x0A33;
-    /** NWP-20270106-01: the one sweep start a granted restart arms: its request code, and its delay from the check. */
+    /** NWP-20270106-01: the one sweep start a granted restart arms: its request code, and its delay from the end
+     *  of the wait for running work. */
     static final int RESTART_START_REQUEST = 0x0A34;
     static final long RESTART_START_DELAY_MS = 5000L;
+    /** NWP-20270107-19: how long a granted restart waits for the credential service's running work, and the time between
+     *  two looks. Proposed values, not decided ones: longer than a settled text delivery (20 + 15 + 45 s, TelIngest),
+     *  shorter than CHECK_EVERY_MS. */
+    static final long WORK_WAIT_MS = 2L * 60 * 1000;
+    static final long WORK_POLL_MS = 500L;
     static final String ACTION_FIX = "com.nowhere.chooser.SWEEP_HEALTH_FIX";
 
     static final String TITLE = "Apps aren't installing"; // Chester approved 2026-12-10 (NWP-20261210-31)
@@ -169,6 +179,29 @@ final class SweepHealth {
         if (offer != SIGN_OUT_ONLY || restartAsked) return false;
         restartAsked = true;
         return true;
+    }
+
+    /** NWP-20270107-19: waits until {@code inFlight} reads 0, at most {@link #WORK_WAIT_MS} by {@code now}
+     *  (elapsedRealtime, so a phone that slept is past the bound when it wakes), one {@code sleep} of {@link
+     *  #WORK_POLL_MS} between two reads and none when the first read is 0. Returns the last count read: 0 when the work
+     *  ended. A throw ends the wait and returns the last count, -1 when there is none.
+     *  Not synchronized, unlike its neighbours: it touches no state of this class, and two minutes inside the class
+     *  monitor would hold up the sweep's advance() and, at a start, noteFix() on the main thread. */
+    static int waitForWork(java.util.function.IntSupplier inFlight, java.util.function.LongSupplier now,
+                           java.util.function.LongConsumer sleep) {
+        int left = -1;
+        try {
+            left = inFlight.getAsInt();
+            if (left <= 0) return left;
+            long from = now.getAsLong();
+            while (left > 0 && now.getAsLong() - from < WORK_WAIT_MS) {
+                sleep.accept(WORK_POLL_MS);
+                left = inFlight.getAsInt();
+            }
+        } catch (Throwable t) {
+            // The restart follows with the last count: the caller logs it.
+        }
+        return left;
     }
 
     /** NWP-20270105-02: the AUTO-SWEEP-RESTART reply: n for exactly "OK <n>" with 1 <= n <= 9, else -1 (no reply,

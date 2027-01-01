@@ -6,13 +6,13 @@
 # time in the shared reads or in each package's own work. NOWHERE-1418's census counts execs, not time, so only a
 # handset can answer it. Each op now writes one line with its wall ms per step (force-stop, copy, the filtered pm
 # read, grant with the shared `pm list packages -3` read timed apart and marked pm, cache or none, a11y, autofill,
-# Keystore, the pinned-shortcut return, external reown, total). The line names no package, profile, path or batch token.
+# component states (NWP-20270107-34), Keystore, the pinned-shortcut return, external reown, total). The line names no package, profile, path or batch token.
 #
 # This suite runs the REAL arm and the REAL grant_perms_for (each extracted by its anchor, never copied) on a PLANTED
 # clock: every stubbed device command and helper APPENDS its cost to $SIM/cost, and `_ms` prints the sum. Appends,
 # not a read-modify-write counter, because grant_perms_for runs its `pm grant` / `cmd appops` calls as background
 # jobs. Costs: am force-stop 200, `pm list packages -U` (with or without -a) 400, `pm list packages ... -3` 3000,
-# each `pm grant` 700, each `cmd appops` 300, a11y_apply 50, autofill_apply 60, keystore_register 80,
+# each `pm grant` 700, each `cmd appops` 300, a11y_apply 50, autofill_apply 60, compstate_apply 40, keystore_register 80,
 # shortcut_late 70 (NWP-20261217-10), reown_ext_appdata 90. Pkg com.foo, uid 11, a look-alike com.foo.bar in every pm table.
 #
 #   S1 a tapped install (CE hold onto an app-owned dest, code)  S2 a two-op list, com.foo then com.baz
@@ -196,7 +196,7 @@ suite() {  # suite <roamd.sh> <sh> [quiet] -> 0 all ok, 1 a case failed, 2 the h
       printf '%s\n' 'export CENSUS SIM PATH C' 'USERDIR="$ROOT/data/user/$uid"' "$ODH" "$PKGOK" "$KSD" "$RGAP"
       [ "$2" = yes ] && printf '%s\n' '_ms() { awk '"'"'{s+=$1} END{print s+0}'"'"' "$SIM/cost"; }'
       printf '%s() { echo "%s $*" >> "$C"; echo %s >> "$SIM/cost"; }\n' a11y_apply a11y_apply 50 \
-        autofill_apply autofill_apply 60 keystore_register keystore_register 80 shortcut_late shortcut_late 70 \
+        autofill_apply autofill_apply 60 compstate_apply compstate_apply 40 keystore_register keystore_register 80 shortcut_late shortcut_late 70 \
         reown_ext_appdata reown_ext_appdata 90
       # NWP-20261230-11: pkg_live_pids answers from $ROOT/live `<pkg> <user> <pid>` lines, only user $2's; an EMPTY $2
       # matches every user, as an unscoped pidof would (K2).
@@ -204,7 +204,6 @@ suite() {  # suite <roamd.sh> <sh> [quiet] -> 0 all ok, 1 a case failed, 2 the h
       for t in reown_restored od_relabel cutoff_prog wait_acct_authenticator acct_reload sync_apply ks_restage; do   # ks_restage: NWP-20261215-05
         printf '%s() { echo "%s $*" >> "$C"; }\n' "$t" "$t"
       done
-      printf '%s\n' 'compstate_apply() { :; }   # NWP-20261230-06'
       printf '%s\n' 'vpn_preconsent_off() { :; }   # NWP-20261202-03'
       printf '%s\n' 'od_hold_land_first() { return 0; }   # NWP-20261218-02'
       printf '%s\n' 'od_watched() { shift; "$@" 2>&1; }'
@@ -265,7 +264,7 @@ suite() {  # suite <roamd.sh> <sh> [quiet] -> 0 all ok, 1 a case failed, 2 the h
   G1S=$(grep -F '[roamd] odrestore steps ' "$R/roam.log"); G1R=$(cat "$R/res" 2>/dev/null)
   ng=$(grep -c '^pm grant ' "$R/sim/census"); na=$(grep -c '^cmd appops ' "$R/sim/census")
   sum=0
-  for k in stop copy pmread grant a11y autofill keystore shortcut ext; do
+  for k in stop copy pmread grant a11y autofill compstate keystore shortcut ext; do
     e=$(fld "$L1" "$k"); case "$e" in ''|*[!0-9]*) e=0 ;; esac; sum=$((sum + e))
   done
   chk "S1 a steps line for the op" eqv "$(nsteps "$R")" 2
@@ -274,10 +273,10 @@ suite() {  # suite <roamd.sh> <sh> [quiet] -> 0 all ok, 1 a case failed, 2 the h
   chk "S1 pmread=400" eqv "$(fld "$L1" pmread)" 400
   chk "S1 shared3=3000:pm" eqv "$(fld "$L1" shared3)" 3000:pm
   chk "S1 grant = 3000 + 700 x $ng pm grant + 300 x $na cmd appops (at least 3 pm grant)" grant_is "$L1" "$ng" "$na"
-  chk "S1 a11y=50 autofill=60 keystore=80 shortcut=70 ext=90" eqv "$(fld "$L1" a11y) $(fld "$L1" autofill) $(fld "$L1" keystore) $(fld "$L1" shortcut) $(fld "$L1" ext)" "50 60 80 70 90"
+  chk "S1 a11y=50 autofill=60 compstate=40 keystore=80 shortcut=70 ext=90" eqv "$(fld "$L1" a11y) $(fld "$L1" autofill) $(fld "$L1" compstate) $(fld "$L1" keystore) $(fld "$L1" shortcut) $(fld "$L1" ext)" "50 60 40 80 70 90"
   chk "S1 total >= the sum of the fields ($sum)" ge "$(fld "$L1" total)" "$((sum > 0 ? sum : 1))"
   chk "S1 reply=OK code=yes" eqv "$(fld "$L1" reply) $(fld "$L1" code)" "OK yes"
-  chk "S3 grant=0 a11y=0 autofill=0 keystore=0 shortcut=0" eqv "$(fld "$L2" grant) $(fld "$L2" a11y) $(fld "$L2" autofill) $(fld "$L2" keystore) $(fld "$L2" shortcut)" "0 0 0 0 0"
+  chk "S3 grant=0 a11y=0 autofill=0 compstate=0 keystore=0 shortcut=0" eqv "$(fld "$L2" grant) $(fld "$L2" a11y) $(fld "$L2" autofill) $(fld "$L2" compstate) $(fld "$L2" keystore) $(fld "$L2" shortcut)" "0 0 0 0 0 0"
   chk "S3 shared3=0:none (the arm-top reset)" eqv "$(fld "$L2" shared3)" 0:none
   chk "S3 code=no reply=NOSRC" eqv "$(fld "$L2" code) $(fld "$L2" reply)" "no NOSRC"
   chk "G6 one gap line per op (S1 + S3, one process)" eqv "$(ngap "$R")" 2
@@ -366,7 +365,7 @@ suite() {  # suite <roamd.sh> <sh> [quiet] -> 0 all ok, 1 a case failed, 2 the h
   run_od "$R" no "$PKG:"
   L1=$(steps "$R" 1)
   chk "S6 the steps line is written" eqv "$(nsteps "$R")" 1
-  chk "S6 every ms field is 0" eqv "$(for k in stop copy pmread grant a11y autofill keystore shortcut ext total; do printf '%s ' "$(fld "$L1" "$k")"; done)$(fld "$L1" shared3)" "0 0 0 0 0 0 0 0 0 0 0:pm"
+  chk "S6 every ms field is 0" eqv "$(for k in stop copy pmread grant a11y autofill compstate keystore shortcut ext total; do printf '%s ' "$(fld "$L1" "$k")"; done)$(fld "$L1" shared3)" "0 0 0 0 0 0 0 0 0 0 0 0:pm"
   e=$(grep -m1 -iE 'command not found|unbound variable|syntax error|bad substitution|not found|arithmetic|bad number' "$R/sim/stderr" 2>/dev/null)
   chk "S6 the line written with no shell error on the runner's stderr${e:+ ($e)}" eqv "$(nsteps "$R")/$e" 1/
 
@@ -392,9 +391,12 @@ export M_GT1='    [ "$_g3hit" = 1 ] || { _gt1=$(_ms 2>/dev/null); GPF3_MS=$(( ${
 export M_INET='    { pm grant --user "$uid" "$dpkg" android.permission.INTERNET </dev/null >/dev/null 2>&1 && { echo x >> "$_gdf"; echo "$dpkg" >> "$_gok"; }; } &'
 export M_T11='      _odt11=$(_ms 2>/dev/null)'   # NWP-20261217-10: the shortcut stamp
 export M_SL='      shortcut_late "$uid" "$pkg"  # NWP-20261217-10: a waiting owner'"'"'s pinned shortcut and its saved home-screen row'
+export M_T12='      _odt12=$(_ms 2>/dev/null)'   # NWP-20270107-34: the stamp between autofill_apply and compstate_apply
+export M_CS='      compstate_apply "$uid" "$pkg"  # NWP-20261230-06: this app'"'"'s carried component state, before its bootwake, once per session (.compdone)'
+export M_NOCODE='      _odt5=$_odt4; _odt6=$_odt4; _odt7=$_odt4; _odt8=$_odt4; _odt11=$_odt4; _odt12=$_odt4'
 export M_POS='    _odpos=one; [ -n "$odbatch" ] && _odpos="$_odbi/$_odbn"'
 export M_DRAIN='  [ -z "$_gwq" ] || wait $_gwq 2>/dev/null; _gwq=""'   # a prefix: the drain line also appears elsewhere; m6 takes the first after the INTERNET loop
-for l in "$M_T5" "$M_GPF" "$M_CACHE" "$M_GT1" "$M_INET" "$M_POS" "$M_T11" "$M_SL"; do
+for l in "$M_T5" "$M_GPF" "$M_CACHE" "$M_GT1" "$M_INET" "$M_POS" "$M_T11" "$M_SL" "$M_T12" "$M_CS" "$M_NOCODE"; do
   [ "$(grep -cxF -- "$l" "$SUT")" = 1 ] || { echo "EXTRACTION FAILED: anchor line not unique in $SUT: $l" >&2; exit 2; }
 done
 for l in "$M_STEPS" "$M_TOP"; do
@@ -443,8 +445,14 @@ mut "m8 the position printed as the batch token" "S2 op 1 is 1/2" \
 mut "m8 the position printed as the batch token (S5)" "S5 no 'b0123abcd' in a steps line" \
   '$0 == ENVIRON["M_POS"] {sub(/_odpos="\$_odbi\/\$_odbn"/, "_odpos=\"$odbatch\"")} {print}'
 # NWP-20261217-10: the shortcut stamp taken before shortcut_late books its cost to ext.
-mut "m9 _odt11 taken before shortcut_late" "S1 a11y=50 autofill=60 keystore=80 shortcut=70 ext=90" \
+mut "m9 _odt11 taken before shortcut_late" "S1 a11y=50 autofill=60 compstate=40 keystore=80 shortcut=70 ext=90" \
   '$0 == ENVIRON["M_T11"] {next} $0 == ENVIRON["M_SL"] {print ENVIRON["M_T11"]} {print}'
+# NWP-20270107-34: a stamp after compstate_apply leaves its time under autofill=; without the no-code reset the archived
+# placeholder of S3 meets the stamp of S1, which ran in the same shell process.
+mut "m10 _odt12 taken after compstate_apply" "S1 a11y=50 autofill=60 compstate=40 keystore=80 shortcut=70 ext=90" \
+  '$0 == ENVIRON["M_T12"] {next} {print} $0 == ENVIRON["M_CS"] {print ENVIRON["M_T12"]}'
+mut "m11 the no-code line does not set _odt12" "S3 grant=0 a11y=0 autofill=0 compstate=0 keystore=0 shortcut=0" \
+  '$0 == ENVIRON["M_NOCODE"] {sub(/; _odt12=\$_odt4$/, "")} {print}'
 # NWP-20261230-11: the gap line (G1-G6). Each anchor is an exact line of roamd; the K mutants swap it for the text
 # beside it. K1 takes both gap lines out and puts them back after the fetch line.
 export K_CALL='    _odgap=$(od_gap_note "$pkg"); _odgl=${_odgap%% *}; _odgl=${_odgl#live=}; _odgk=${_odgap##*keys=}'

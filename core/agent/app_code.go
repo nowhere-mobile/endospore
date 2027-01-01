@@ -271,6 +271,9 @@ var appCodePrefetchCaps = prefetchReadCaps
 // NWP-20261214-01: the daemon now downloads the set itself first (prefetchAppSet, app_prefetch.go) and the worker op
 // (kind "staged") copies it in after the app's data fetch; the worker's own restore-app runs only when the stage
 // cannot be made. The replies are unchanged.
+// NWP-20270107-36 (h55 #4): a package whose data the sign-in could not park answers ERR-UNPARKED, before the lease and
+// before anything is downloaded (odUnparkedListed, od_unparked.go). roamd's materializeapp gives the same reply and stays
+// the lock. The chooser's Auto sweep then leaves the app out for the session.
 func handleMaterializeApp(conn net.Conn, dest, pkg string, stream bool) {
 	if !validPkgName(pkg) {
 		fmt.Fprint(conn, "ERR-PKG\n")
@@ -283,6 +286,11 @@ func handleMaterializeApp(conn net.Conn, dest, pkg string, stream bool) {
 	}
 	if isLocalSession(dest) {
 		fmt.Fprint(conn, "LOCAL\n") // a throwaway/offline session has no store to fetch from
+		return
+	}
+	if odUnparkedListed(dest, uid, pkg) {
+		fmt.Fprint(os.Stderr, "[matapp] ERR-UNPARKED: the sign-in could not park this app's data, nothing downloaded (NWP-20270107-36)\n")
+		fmt.Fprint(conn, "ERR-UNPARKED\n")
 		return
 	}
 	// ⚠ NOT because name#apps is SE-bound -- it is not, and the comment here said it was until

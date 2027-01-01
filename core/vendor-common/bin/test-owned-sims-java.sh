@@ -8,6 +8,8 @@
 # lives in OwnedSims.java (pure java.util), which core/chooser/tests/owned-sims/run.sh compiles and runs against
 # OwnedSimsCases; the PINS below check the wiring cases cannot see: both methods read with roundTripLinesOrNull, parse
 # through OwnedSims, the re-verdict returns on null before any restriction, and no log line carries the request.
+# P8 to P11 (NWP-20270107-11): a cold-lock resume runs the re-verdict again, once, on a thread, and without the live
+# kick. They read the code with its comments removed.
 #
 # ⚠ IT FAILS WHEN THERE IS NO JAVAC, IT NEVER SKIPS (a suite that quietly passes because its tool is missing reads
 # exactly like one that ran). javac comes from PATH, else from the build host's JDK below; the version is printed first.
@@ -51,9 +53,63 @@ body() {
   ' "$1"
 }
 
-# pins <ChooserActivity.java> -> 0 all hold, 1 one failed
+# code <file> -> the file without its comments (// to the end of a line, /* */ across lines, neither inside a string or
+# char literal) and without the lines that leaves blank: what code() in core/chooser/test-tel-seal.sh does
+code() {
+  perl -0777 -pe 's{("(?:\\.|[^"\\\n])*"|\x27(?:\\.|[^\x27\\\n])*\x27)|/\*.*?\*/|//[^\n]*}{defined $1 ? $1 : ""}gse; s/^[^\S\n]*\n//gm' "$1"
+}
+# flat -> stdin on one line, every run of white space one space
+flat() { tr -s '[:space:]' ' '; }
+# count <text> <fixed string> -> how often it occurs
+count() { { printf '%s\n' "$1" | grep -oF -- "$2" || true; } | wc -l; }
+
+# pin8 .. pin11 <code() of ChooserActivity.java, a file> -> 0 holds, 1 failed
+RESUME_CALL='new Thread(() -> reapplyLiveTelVerdict(true), "nowhere-resume-verdict").start();'
+pin8() {
+  local k br pre
+  [ "$(count "$(cat "$1")" 'reapplyLiveTelVerdict(true)')" -eq 1 ] || {
+    echo "  PIN P8 reapplyLiveTelVerdict(true) does not stand exactly once in the file" >&2; return 1; }
+  body "$1" 'private void kickResumeTelingest(' > "$1.kick"
+  k=$(flat < "$1.kick"); br=$(body "$1.kick" 'if (started) {' | flat)
+  [[ "$br" == *"$RESUME_CALL"* ]] || {
+    echo "  PIN P8 kickResumeTelingest's started branch does not run the re-verdict on its own thread" >&2; return 1; }
+  pre=${br%%"$RESUME_CALL"*}
+  # one brace open: the branch's own, so not inside the ingest start's try or catch
+  [ $(( $(count "$pre" '{') - $(count "$pre" '}') )) -eq 1 ] || {
+    echo "  PIN P8 the resume's re-verdict is not a statement of the started branch itself" >&2; return 1; }
+  [[ "$pre" != *'return;'* && "${br#*"$RESUME_CALL"}" == *'return;'* ]] || {
+    echo "  PIN P8 the resume's re-verdict is not before the started branch's return" >&2; return 1; }
+  [ "$(count "$k" 'startServiceAsUser(')" -eq 2 ] && [ "$(count "${k%%"$RESUME_CALL"*}" 'startServiceAsUser(')" -eq 2 ] || {
+    echo "  PIN P8 the resume's re-verdict is not after both startServiceAsUser calls" >&2; return 1; }
+}
+pin9() {
+  local w k
+  w=$(awk 'index($0, "sendDaemon(\"RESUME") { on=1 } on { print } on && index($0, "kickResumeTelingest(") { exit }' "$1")
+  k=$(body "$1" 'private void kickResumeTelingest(')
+  [[ "$w" == *'kickResumeTelingest('* && -n "$k" ]] || {
+    echo "  PIN P9 the resume's worker or kickResumeTelingest was not found" >&2; return 1; }
+  [[ "$w" != *'shouldBlockOutbound('* ]] || {
+    echo "  PIN P9 the resume's worker asks shouldBlockOutbound( (a PIN is answered NO, the owner's too)" >&2; return 1; }
+  [[ "$k" != *'shouldBlockOutbound('* ]] || {
+    echo "  PIN P9 kickResumeTelingest asks shouldBlockOutbound( (a PIN is answered NO, the owner's too)" >&2; return 1; }
+}
+pin10() {
+  local b; b=$(body "$1" 'private void reapplyLiveTelVerdict(' | flat)
+  [ "$(count "$b" 'kickLiveTelingest(')" -eq 1 ] &&
+    [[ "$b" == *'if (!afterResume) SmsDeliverReceiver.kickLiveTelingest(getApplicationContext(), uid);'* ]] || {
+    echo "  PIN P10 the re-verdict's one live kick is not directly under if (!afterResume)" >&2; return 1; }
+}
+pin11() {
+  local b; b=$(body "$1" 'private void reapplyLiveTelVerdict()' | flat)
+  [ "${b//[[:space:]]/}" = 'privatevoidreapplyLiveTelVerdict(){reapplyLiveTelVerdict(false);}' ] || {
+    echo "  PIN P11 the no-argument reapplyLiveTelVerdict does not just pass false" >&2; return 1; }
+  [ "$(count "$(cat "$1")" 'reapplyLiveTelVerdict();')" -eq 3 ] || {
+    echo "  PIN P11 the no-argument reapplyLiveTelVerdict does not have exactly three callers (bind, unbind, repair)" >&2; return 1; }
+}
+
+# pins <ChooserActivity.java> -> 0 all hold, 1 one failed, 2 the comments could not be removed
 pins() {
-  local f="$1" b pre vis logs leak
+  local f="$1" b pre vis logs leak c
   b=$(body "$f" 'private void reapplyLiveTelVerdict(')
   [[ "$b" == *'DaemonSocket.roundTripLinesOrNull("TEL-LIVE-OWNED'* && "$b" == *'OwnedSims.parseLive('* ]] || {
     echo "  PIN P1 reapplyLiveTelVerdict does not read with roundTripLinesOrNull and parse through OwnedSims.parseLive" >&2; return 1; }
@@ -90,13 +146,15 @@ pins() {
   vis=${pre%%'} else {'*}
   [[ "$pre" != "$vis" && "$vis" != *'(sub, gate)'* && "${pre#*'} else {'}" == *'setSubscriptionUserHandle(sub, gate)'* ]] || {
     echo "  PIN P7 setSubscriptionUserHandle(sub, gate) is not only on the non-VISIBLE arm" >&2; return 1; }
-  return 0
+  # P8 to P11 (NWP-20270107-11): the resume's re-verdict
+  c=$(mktemp -p "$W") && code "$f" > "$c" && [ -s "$c" ] || { echo "  PINS the comments could not be removed" >&2; return 2; }
+  pin8 "$c" && pin9 "$c" && pin10 "$c" && pin11 "$c"
 }
 
-# suite <ChooserActivity.java> <OwnedSims.java> -> 0 pass, 1 a case or a pin failed, 2 the source is missing, 3 it did
+# suite <ChooserActivity.java> <OwnedSims.java> -> 0 pass, 1 a case or a pin failed, 2 a source is missing, 3 it did
 # not compile. Only 1 may convict a mutant.
 suite() {
-  pins "$1" || return 1
+  pins "$1" || return
   bash "$RUN" "$2" "$W"
 }
 
@@ -105,15 +163,18 @@ suite "$SRC" "$PARSE" || { echo "FAILED"; exit 1; }
 [ "$MUTATE" = yes ] || exit 0
 
 echo "== mutations (each must be CONVICTED -- by behaviour or a pin: a mutant that does not apply or compile proves nothing)"
-# mut <label> <which: parse|activity> <perl-expr>
+# mut <label> <which: parse|activity> <perl-expr> [<text the failing run's output must hold>]
 mut() {
-  local d m rc a p src; d=$(mktemp -d -p "$W"); a="$SRC"; p="$PARSE"
+  local d m rc a p src out; d=$(mktemp -d -p "$W"); a="$SRC"; p="$PARSE"
   if [ "$2" = parse ]; then m="$d/OwnedSims.java"; p="$m"; src="$PARSE"; else m="$d/ChooserActivity.java"; a="$m"; src="$SRC"; fi
   if ! perl -0pe "$3" "$src" > "$m"; then echo "  ERROR     $1 -- perl failed on the mutation"; rm -rf "$d"; return 1; fi
   if [ ! -s "$m" ]; then echo "  ERROR     $1 -- the mutant is empty"; rm -rf "$d"; return 1; fi
   if cmp -s "$src" "$m"; then echo "  INERT     $1 -- the mutation changed nothing"; rm -rf "$d"; return 1; fi
-  suite "$a" "$p" >/dev/null 2>&1; rc=$?
+  out=$(suite "$a" "$p" 2>&1); rc=$?
   rm -rf "$d"
+  if [ "$rc" = 1 ] && [ -n "${4:-}" ] && [[ "$out" != *"$4"* ]]; then
+    echo "  WRONG PIN $1 -- it failed, but not with '$4'"; return 1
+  fi
   case "$rc" in
     0) echo "  SURVIVED  $1"; return 1 ;;
     1) echo "  convicted $1"; return 0 ;;
@@ -133,4 +194,23 @@ mut "S3 a foreign SIM is VISIBLE"                 parse    's/(iccEq\(o, iccid\)
 mut "S4 stuck(HIDE) accepts any non-null handle"  parse    's/handleUserId != null && handleUserId == 0/handleUserId != null/' || fails=$((fails+1))
 mut "S5 stuck(VISIBLE) is inverted"               parse    's/(target == VISIBLE\) return handleUserId) == null;/$1 != null;/' || fails=$((fails+1))
 mut "S6 applyOwnerSimLock hides on VISIBLE"       activity 's/if \(tgt == OwnedSims\.VISIBLE\) \{/if (tgt != OwnedSims.VISIBLE) {/' || fails=$((fails+1))
+# NWP-20270107-11. CALL = the resume's call with its line break; INGEST_TRY = the line that opens the ingest start's try.
+CALL='\n            new Thread\(\(\) -> reapplyLiveTelVerdict\(true\), "nowhere-resume-verdict"\)\.start\(\);'
+THREAD='new Thread(() -> reapplyLiveTelVerdict(true), "nowhere-resume-verdict").start();'
+INGEST_TRY='            try \{\n                appCtx\.startServiceAsUser\(new android\.content\.Intent\(appCtx, CredentialService\.class\)\n                        \.putExtra\("ingest", true\)'
+KICK='    private void kickResumeTelingest\([^\n]*\{\n'
+mut "R1 the resume's re-verdict deleted"          activity "s/$CALL//" "PIN P8" || fails=$((fails+1))
+mut "R2 the resume's re-verdict in a comment"     activity "s/(\n            )(new Thread\(\(\) -> reapplyLiveTelVerdict\(true\))/\$1\/\/ \$2/" "PIN P8" || fails=$((fails+1))
+mut "R3 the re-verdict on the calling thread"     activity "s/$CALL/\n            reapplyLiveTelVerdict(true);/" "PIN P8" || fails=$((fails+1))
+mut "R4 the re-verdict before the ingest start"   activity "s/($INGEST_TRY.*?)$CALL/            $THREAD\n\$1/s" "PIN P8" || fails=$((fails+1))
+mut "R5 the re-verdict before both starts"        activity "s/($KICK)(.*?)$CALL/\$1        $THREAD\n\$2/s" "PIN P8" || fails=$((fails+1))
+mut "R6 the re-verdict outside the started branch" activity "s/$CALL(\n            return;\n        \})/\$1\n        $THREAD/" "PIN P8" || fails=$((fails+1))
+mut "R7 the re-verdict in the retry branch too"   activity "s/(\n            )(telKickHandler\.postDelayed\(\(\) -> kickResumeTelingest\()/\$1$THREAD\$1\$2/" "PIN P8" || fails=$((fails+1))
+mut "R8 the resume passes false"                  activity 's/reapplyLiveTelVerdict\(true\), "nowhere-resume/reapplyLiveTelVerdict(false), "nowhere-resume/' "PIN P8" || fails=$((fails+1))
+mut "R9 the no-argument form passes true"         activity 's/(private void reapplyLiveTelVerdict\(\) \{ reapplyLiveTelVerdict\()false/$1true/' "PIN P8" || fails=$((fails+1))
+mut "R10 the resume's worker asks TEL-OWNER"      activity 's/(\n                    )(kickResumeTelingest\(appCtx, fuid, 0\);)/$1if (shouldBlockOutbound(nm, pass)) blockOutboundTelephony(fuid);$1$2/' "PIN P9" || fails=$((fails+1))
+mut "R11 kickResumeTelingest asks TEL-OWNER"      activity "s/($KICK)/\$1        if (shouldBlockOutbound(\"\", \"\")) blockOutboundTelephony(uid);\n/" "PIN P9" || fails=$((fails+1))
+mut "R12 the live kick after a resume too"        activity 's/\n                if \(!afterResume\)(?=\n)//' "PIN P10" || fails=$((fails+1))
+mut "R13 the no-argument form does nothing"       activity 's/(private void reapplyLiveTelVerdict\(\) \{) reapplyLiveTelVerdict\(false\);/$1/' "PIN P11" || fails=$((fails+1))
+mut "R14 the unbind's re-verdict gone"            activity 's/\n *if \(ok\) reapplyLiveTelVerdict\(\);[^\n]*//' "PIN P11" || fails=$((fails+1))
 [ "$fails" -eq 0 ] && echo "== all mutations convicted" || { echo "== $fails mutation(s) not convicted"; exit 1; }

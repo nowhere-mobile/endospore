@@ -64,6 +64,39 @@ func shortStall(t *testing.T, limit time.Duration) {
 	t.Cleanup(func() { logoffStallLimit, logoffStallHardCap, logoffStallTick = lim, hc, tick })
 }
 
+// steppedStall gives the next sign-out a watchdog that looks only when the test sends it a tick, and then finds a stall
+// at once (a 1 ns limit). NWP-20261224-66: ticking by itself with a 2.5 s limit, it could un-stick A before its `out` on
+// a loaded host, because the daemon removes roam.progress at every hand-over and a tick before the next beat then counts
+// from the LOGOUT. The caller closes the channel in a cleanup registered after the stand-in's, so a test that gives up
+// early ends the watchdog before the stand-in's join.
+func steppedStall(t *testing.T) chan time.Time {
+	t.Helper()
+	shortStall(t, 1)
+	old := logoffStallTicker
+	ticks := make(chan time.Time)
+	logoffStallTicker = func(time.Duration) (<-chan time.Time, func()) { return ticks, func() {} }
+	t.Cleanup(func() { logoffStallTicker = old })
+	return ticks
+}
+
+// stallInsideOut waits until roamd was handed `out`, then ticks the watchdog until its unstick has staged the inbox.
+func stallInsideOut(t *testing.T, ops func() []string, calls func() []stageCall, ticks chan time.Time) {
+	t.Helper()
+	deadline := time.Now().Add(rearmHang)
+	for len(calls()) == 0 {
+		if time.Now().After(deadline) {
+			t.Fatalf("the watchdog's unstick never staged the inbox; roamd was handed %v", ops())
+		}
+		if nkHas(ops(), "out") {
+			select {
+			case ticks <- time.Now():
+			default: // busy with the last tick, or returned
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
 // rearmNoSync stubs logoffSync for the test: a real sync(2) waits on the whole host's I/O.
 func rearmNoSync(t *testing.T) {
 	t.Helper()
@@ -73,9 +106,8 @@ func rearmNoSync(t *testing.T) {
 }
 
 // unstuckInsideOut, called once the test has seen staging call 1, fails unless an `out` was already handed over. It
-// needs no wait: cutoffWorkerGated records an op (seen = append(seen, op)) when it hands it over, and its beat, which
-// keeps roam.progress fresh so the stall cannot fire, stops only after that (calls[beatUntil] > 0). So the stall arm's
-// staging call comes after `out` is in ops(), unless A was un-stuck while the beat still ran (NWP-20261123-16).
+// needs no wait: cutoffWorkerGated records an op (seen = append(seen, op)) when it hands it over, and stallInsideOut
+// sends the watchdog its first tick only after that, so the stall arm's staging call comes after `out` is in ops().
 func unstuckInsideOut(t *testing.T, ops func() []string) {
 	t.Helper()
 	got := ops()
@@ -135,7 +167,7 @@ func TestLogoffRearmInbox_AFailedMediaSweepStagesTheInbox(t *testing.T) {
 	wantOneStaging(t, "failed media sweep", calls(), uid)
 }
 
-// The beat keeps A's watchdog clock fresh through its cutoff and sweep and its `out` is gated, so the stall fires
+// A's watchdog gets no tick before its `out` is handed over, and that `out` is gated, so the stall fires
 // inside the seal (unstuckInsideOut) and un-sticks it with one staging call. The gate then lets the late OK land: the
 // late-verdict arm, which stages nothing, as the marker has been up since the unstick.
 func TestLogoffRearmInbox_AStalledSealStagesOnceAndALateVerdictDoesNot(t *testing.T) {
@@ -146,17 +178,12 @@ func TestLogoffRearmInbox_AStalledSealStagesOnceAndALateVerdictDoesNot(t *testin
 	dest = rearmSession(t, uid)
 	calls := recordStaging(t, dest)
 	rearmNoSync(t)
-	shortStall(t, 2500*time.Millisecond)
+	ticks := steppedStall(t)
 	gate := map[string]chan struct{}{"out#1": make(chan struct{})}
 	ops := cutoffWorkerGated(t, dest, rearmAnswers(nil), nil, gate, "out")
+	t.Cleanup(func() { close(ticks) })
 	ropReply(t, func(c net.Conn) { handleLogout(c, dest) })
-	deadline := time.Now().Add(rearmHang)
-	for len(calls()) == 0 {
-		if time.Now().After(deadline) {
-			t.Fatalf("the watchdog's unstick never staged the inbox; roamd was handed %v", ops())
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
+	stallInsideOut(t, ops, calls, ticks)
 	unstuckInsideOut(t, ops)
 	close(gate["out#1"]) // the late OK: the late verdict
 	logoffDone(t, uid, rearmHang)
@@ -191,24 +218,21 @@ func TestLogoffRearmInbox_ASupersededLogoffStagesNothing(t *testing.T) {
 	t.Cleanup(func() { endCutoffHold(uid) })
 	calls := recordStaging(t, dest)
 	rearmNoSync(t)
-	shortStall(t, 2500*time.Millisecond)
+	tk := logoffStallTicker
+	ticks := steppedStall(t)
 	gate := map[string]chan struct{}{"out#1": make(chan struct{})}
 	ops := cutoffWorkerGated(t, dest, rearmAnswers(map[string]string{"out": "ERR-PUSH 1||OK"}), nil, gate, "out")
+	t.Cleanup(func() { close(ticks) })
 	ropReply(t, func(c net.Conn) { handleLogout(c, dest) }) // A
-	deadline := time.Now().Add(rearmHang)
-	for len(calls()) == 0 {
-		if time.Now().After(deadline) {
-			t.Fatalf("A's stall arm never staged; roamd was handed %v", ops())
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
+	stallInsideOut(t, ops, calls, ticks)
 	unstuckInsideOut(t, ops)
 	logoffStallLimit = time.Hour // B's own watchdog stays quiet, as in production
+	logoffStallTicker = tk       // and ticks by itself again, so it ends with B
 	if got := ropReply(t, func(c net.Conn) { handleLogout(c, dest) }); got != "OK" {
 		t.Fatalf("the retry's LOGOUT replied %q", got)
 	}
 	close(gate["out#1"]) // A's verdict lands after B claimed
-	deadline = time.Now().Add(rearmHang)
+	deadline := time.Now().Add(rearmHang)
 	for {
 		pendingReapMu.Lock()
 		reap := pendingReapUID

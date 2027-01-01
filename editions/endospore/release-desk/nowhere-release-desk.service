@@ -9,7 +9,7 @@ Requires=nowhere-release-desk.socket
 
 [Service]
 Type=simple
-Environment=ENDOSPORE_TREE=/mnt/build/graphene/grapheneos-2026110200
+Environment=ENDOSPORE_TREE=/mnt/build/graphene/grapheneos-2026121600
 Environment=ENDOSPORE_REPO=/mnt/build/nowhere-phone
 EnvironmentFile=%h/.config/nowhere-release-desk.env
 ExecStart=/usr/bin/python3 %h/nowhere-release-desk/release_desk.py serve --name ${NOWHERE_DESK_NAME} --idle 900

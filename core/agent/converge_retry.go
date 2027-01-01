@@ -145,6 +145,12 @@ type convergeRetaken struct {
 // walk took; own is the plan's own units (NWP-20261228-01), which never take the remote side. ok is false when a unit
 // cannot be separated or carried; the refusal then stands.
 func convergeRetake(bsum, local map[string]string, pinned, own map[string]bool, walked, remote chunkManifest) (convergeRetaken, bool) {
+	return (&convergePlan{bsum: bsum, own: own}).retakeUnits(local, pinned, walked, remote)
+}
+
+// retakeUnits is convergeRetake with the plan's own reading of a change (changedHere: the wake, the unfetched apps, the
+// apps already behind and judged).
+func (p *convergePlan) retakeUnits(local map[string]string, pinned map[string]bool, walked, remote chunkManifest) (convergeRetaken, bool) {
 	out := convergeRetaken{m: walked, flip: map[string]bool{}, discard: map[string]bool{}, pin: map[string]bool{}}
 	rs, ok := pkgSumOf(remote)
 	if !ok {
@@ -157,13 +163,21 @@ func convergeRetake(bsum, local map[string]string, pinned, own map[string]bool, 
 	if !ok || len(walked.Chunks) == 0 {
 		return out, false
 	}
-	side := convergeMoved(bsum, rs)
-	for u := range pinned {
-		if _, has := rs[u]; has {
-			side[u] = true
+	base := p.from
+	base.Sum = p.bsum
+	var opened map[string]bool
+	if p.fresh {
+		opened = p.opened
+	}
+	side := base.movedFor(remote, rs, opened, p.pinned)
+	for _, from := range []map[string]bool{pinned, p.carry} {
+		for u := range from { // a carried unit was not changed here: the re-read head's copy counts, one put back included
+			if _, has := rs[u]; has {
+				side[u] = true
+			}
 		}
 	}
-	for u := range own {
+	for u := range p.own {
 		delete(side, u) // NWP-20261228-01: this phone's own unit keeps its walked span (the plan's set, read once)
 	}
 	for u := range side {
@@ -297,8 +311,11 @@ func convergeRetake(bsum, local map[string]string, pinned, own map[string]bool, 
 		if inL && ld == rs[u] {
 			continue
 		}
+		if p.unf[u] {
+			continue // never fetched to this phone: no copy of it lies here, so it is not behind
+		}
 		out.pin[u] = true
-		if bd, inB := bsum[u]; local != nil && (inL != inB || ld != bd) {
+		if local != nil && p.changedHere(u, ld, inL) {
 			out.discard[u] = true
 		}
 	}
@@ -401,18 +418,36 @@ func convergeRoundAddRemote(bare, pass, scope string, flip map[string]bool) int 
 }
 
 // convergeReadBack advances the base of rcptRef to val only when a strict read of the head key hk returns exactly
-// val (§5.3). Any other value or a read error leaves the base as it is.
-func convergeReadBack(base, hk, rcptRef, val string, m chunkManifest) bool {
+// val (§5.3). Any other value or a read error leaves the base as it is. confirmed: the store shows the head this push
+// wrote. A base that cannot be written stays when the sent record can bring it up at the next save (convergeOwnWork);
+// without that record it is removed: none takes today's path, and an older one would read this phone's own save as another
+// phone's.
+func convergeReadBack(base, hk, rcptRef, val string, m chunkManifest, local map[string]string) (confirmed, advanced bool) {
 	if convergeReadBackHook != nil {
 		convergeReadBackHook()
 	}
 	var got []byte
 	var ok bool
 	if err := recovered(func() { got, ok = getRefBytesStrict(base, strings.TrimPrefix(hk, "ref/")) }); err != nil || !ok || string(got) != val {
-		return false
+		fmt.Println("converge: base-held -- the head read back is not the one this push wrote (NWP-20261211-01)")
+		return false, false
 	}
-	convergeWriteBaseOf(rcptRef, val, m, true)
-	return true
+	f := convergeBaseFile(rcptRef)
+	if f == "" {
+		return true, true
+	}
+	if convergeWrite(f, convergeBaseOf(rcptRef, val, m, local)) == nil {
+		os.Remove(convergeSentFile(rcptRef))
+		return true, true
+	}
+	var s convergeSent
+	if convergeRead(convergeSentFile(rcptRef), &s) && s.V == 1 && s.Base.Head == val {
+		fmt.Println("converge: a base was not written; the next save brings it up (NWP-20261224-56)")
+		return true, false
+	}
+	os.Remove(f)
+	fmt.Println("converge: a base was not written; that scope takes today's path (NWP-20261209-03)")
+	return true, false
 }
 
 // convergeRun is what pushProfile's tail hands the deferred retry step: everything the retry needs from the walk.
@@ -427,11 +462,22 @@ type convergeRun struct {
 	vault                        bool              // a vault-shaped head: rebuilt from the re-read vault
 	landed                       *chunkManifest    // NWP-20270102-20: the manifest a landed retry published, else nil
 	asks                         map[string]int64  // NWP-20270102-20: the local release asks the seal read (bare vault), unfiltered
+	signout                      *signoutSample    // NWP-20270107-06: this phone's whole-save sample the seal read (bare vault), or nil
+	own                          bool              // the head the retry re-read is one of this session's own pushes (ownHead)
+	built                        convergeRetaken   // what this push assembled last: the walked manifest, then each attempt's
 }
 
 // retake is this scope's verdict over a re-read head: the unit verdicts (convergeRetake for the data scopes,
 // convergeRetakeApps for #apps), then the head's shared records rebuilt over the re-read head (convergeRetakeShared).
 func (c *convergeRun) retake(rm chunkManifest) (convergeRetaken, bool) {
+	if c.own {
+		// Nothing in that head is another phone's change, and what this push assembled last was made on a newer head than
+		// the late save read: it goes on top whole, with the changes of the other phones it already took. What it lost was
+		// told and pinned when it was assembled.
+		rt := c.built
+		rt.discard, rt.pin = nil, nil
+		return rt, true
+	}
 	if len(c.plan.unk) > 0 {
 		// NWP-20261225-12: the round could not judge a unit (no digest), and convergeMoved reads a unit absent from
 		// the base as moved: a retry would take a verdict on it. The refusal stands.
@@ -455,7 +501,7 @@ func (c *convergeRun) retake(rm chunkManifest) (convergeRetaken, bool) {
 				side[u] = true
 			}
 		}
-		rt, ok = convergeRetake(c.plan.bsum, c.local, side, c.plan.own, c.walked, rm)
+		rt, ok = c.plan.retakeUnits(c.local, side, c.walked, rm)
 		if ok {
 			convergeRetakeOther(&rt, c.plan.own, rm)
 		}
@@ -467,6 +513,7 @@ func (c *convergeRun) retake(rm chunkManifest) (convergeRetaken, bool) {
 	unit, now := deviceUnitID(), time.Now().Unix()
 	rt.m = convergeRetakeShared(c.plan.scope, c.old, rt.m, rm, unit, deviceLabel(), now)
 	rt.m.Asks = convergeRetakeAsks(c.plan.scope, rm, rt.m.Claims, unit, c.asks, now)
+	rt.m.SignOuts = convergeRetakeSignouts(c.plan.scope, rm, c.signout)
 	return rt, true
 }
 
@@ -523,7 +570,7 @@ func convergeRetakeOther(rt *convergeRetaken, own map[string]bool, rm chunkManif
 //   - Claims and Labels (bare vault only, where the seal writes them): by the seal's own rules, claimsToPublish and
 //     labelsToPublish, from the re-read head's maps and the claims this unit held in the walked manifest. Another
 //     unit's live claim and its label survive; this unit's claims are refreshed. Asks are rebuilt beside this
-//     function, by convergeRetakeAsks.
+//     function, by convergeRetakeAsks, and SignOuts by convergeRetakeSignouts.
 //   - Gone: a three-way merge. The re-read head's map, plus every entry this push added or changed, minus every
 //     entry this push dropped, each against the head the walk read.
 //
@@ -573,6 +620,18 @@ func convergeRetakeAsks(scope string, rm chunkManifest, claims map[string]appCla
 		return nil
 	}
 	return releaseReqsToPublish(rm.Asks, unit, asks, claims, now)
+}
+
+// convergeRetakeSignouts rebuilds the whole-save times (NWP-20270107-06) over the re-read head rm by the seal's own rule,
+// signoutsToPublish: another phone's entry in rm survives, and own, the sample the seal read, stands for this phone. It
+// never starts from the walked manifest's list, which holds the head the first attempt read. A scoped push carries rm's
+// list unchanged, as its seal carries the list of the head it read.
+func convergeRetakeSignouts(scope string, rm chunkManifest, own *signoutSample) []signoutSample {
+	if scope != "" {
+		return rm.SignOuts
+	}
+	out, _ := signoutsToPublish(rm.SignOuts, own)
+	return out
 }
 
 // convergeSameLines reports whether two package indexes hold the same lines.
@@ -898,6 +957,34 @@ func (c *convergeRun) eligible(flushed bool) bool {
 	return !ok || string(got) != c.val // this scope's head is not the value this push wrote: its PUT was refused
 }
 
+// ownHead brings the plan's base up to what this session's own pushes have stored by now, before the verdicts on a
+// re-read head (head, m). own: that head IS one of them (its answer was lost and it landed during this push), so nothing
+// in it is another phone's change. settled false: the base could not be written, and there is nothing to judge by.
+func (p *convergePlan) ownHead(ref, head string, m chunkManifest) (own, settled bool) {
+	if !convergeOwnWork(ref, head, m) {
+		return false, false
+	}
+	b, ok := convergeReadBase(ref)
+	if ok && b.Idx {
+		p.bsum, p.from = b.Sum, b
+	}
+	return ok && b.Head == head, true
+}
+
+// retakeFound records what a retry's verdicts found, before the retry's PUT: the lost changes and the apps that are
+// behind here now. Both hold whether or not that PUT lands, because the re-read head is the stored one either way; and a
+// push cut after its PUT must lose neither. The plan remembers them, so a further attempt tells nothing twice.
+func (c *convergeRun) retakeFound(rt convergeRetaken) {
+	convergeAppendDiscards(c.plan.bare, c.pass, c.plan.scope, rt.discard, rt.won)
+	judged := map[string]string{}
+	for u := range rt.pin {
+		if c.local != nil {
+			judged[u] = c.local[u] // "" when it has no data here
+		}
+	}
+	c.plan.pin(rt.pin, judged)
+}
+
 // after runs once the push's flush is done: the retry when eligible, then the read-back base advance. It returns a
 // replacement summary when a retry landed.
 func (c *convergeRun) after(flushed bool) string {
@@ -911,6 +998,7 @@ func (c *convergeRun) after(flushed bool) string {
 	if retried {
 		var pending convergeRetaken
 		var pv *vault
+		c.built = convergeRetaken{m: c.walked}
 		capN, capOpen := uint64(0), false
 		closeBracket := func() {
 			if capOpen {
@@ -926,6 +1014,10 @@ func (c *convergeRun) after(flushed bool) string {
 					// No head (another phone deleted the scope) or a deleted profile: a retry would publish the
 					// walked data over the delete. The refusal stands (item 1: a delete is never retried).
 					return "", chunkManifest{}, false
+				}
+				var settled bool
+				if c.own, settled = c.plan.ownHead(c.rcptRef, h, rm); !settled {
+					return "", chunkManifest{}, false // the refusal stands, and the next save tries the base again
 				}
 				return h, rm, true
 			},
@@ -947,7 +1039,7 @@ func (c *convergeRun) after(flushed bool) string {
 					pv = nil
 					if c.vault {
 						v, ok := parseVault(getHeadBlob(c.base, h))
-						if !ok {
+						if !ok || vaultHeaderReady(v, c.dk) != nil { // its older versions and its recovery address go on below
 							out = ""
 							return
 						}
@@ -960,7 +1052,7 @@ func (c *convergeRun) after(flushed bool) string {
 					closeBracket()
 					return "", false
 				}
-				pending = rt
+				pending, c.built = rt, rt
 				return out, true
 			},
 			put: func(h, v string) convergePut {
@@ -969,6 +1061,12 @@ func (c *convergeRun) after(flushed bool) string {
 				}
 				clearStaleHit()
 				expectRef(headKey(c.base, c.profile, c.pass), h) // the in-flight check, re-armed on the re-read head
+				c.retakeFound(pending)
+				if c.plan.refused() {
+					closeBracket()
+					return cpTerminal // the apps that are behind over that head are on no list
+				}
+				convergeNoteSent(c.profile, c.rcptRef, v, pv, pending.m, c.local)
 				landed := false
 				err := recovered(func() {
 					putHead(c.base, c.profile, c.pass, v)
@@ -1008,8 +1106,6 @@ func (c *convergeRun) after(flushed bool) string {
 				}
 				flipped += len(pending.flip)
 				skewed += convergeRoundAddRemote(c.plan.bare, c.pass, c.plan.scope, pending.flip)
-				convergePin(c.plan.bare, c.pass, pending.pin)
-				convergeAppendDiscards(c.plan.bare, c.pass, c.plan.scope, pending.discard, pending.won)
 				m = pending.m
 				return cpLanded
 			},
@@ -1024,12 +1120,9 @@ func (c *convergeRun) after(flushed bool) string {
 		}
 	}
 	hk, _ := headWriteRef(c.profile, c.pass)
-	advanced := convergeReadBack(c.base, hk, c.rcptRef, val, m)
-	if advanced && c.plan != nil {
+	confirmed, advanced := convergeReadBack(c.base, hk, c.rcptRef, val, m, c.local)
+	if confirmed && c.plan != nil {
 		convergeNotePublished(c.plan.bare, c.pass, c.plan.scope, c.local, m)
-	}
-	if !advanced {
-		fmt.Println("converge: base-held -- the head read back is not the one this push wrote (NWP-20261211-01)")
 	}
 	if !retried {
 		return ""

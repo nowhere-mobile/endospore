@@ -2,7 +2,7 @@
 # test-add-refusal-text-java.sh [--mutate] -- nApps says a refused add on a profile over its plan in words
 # (NWP-20261218-20). getApp's ERR-OVERPLAN reply ("short= used= covered= add=") used to reach the bottom bar raw.
 # AddRefusalText.forReply is pure Java, so it is compiled with these cases under javac; a source check pins that
-# StoreActivity.addOutcome hands every refusal to it.
+# StoreActivity.addOutcome hands every refusal to it. NWP-20261224-45: ERR-UNPARKED in words, with no code and no advice to sign out (C9-C12).
 #
 #   bash test-add-refusal-text-java.sh            # the cases + the source check
 #   bash test-add-refusal-text-java.sh --mutate   # ... plus mutants that must each be CONVICTED by a named check
@@ -57,6 +57,15 @@ public class AddRefusalTextCases {
         eq("C7 empty reply unchanged", "Couldn't add Maps.", AddRefusalText.forReply("Maps", ""));
         eq("C8 token boundary (ERR-OVERPLANX is not over plan)", "Couldn't add Maps — ERR-OVERPLANX 5",
                 AddRefusalText.forReply("Maps", "ERR-OVERPLANX 5"));
+        // NWP-20261224-45
+        String unp = AddRefusalText.forReply("Maps", "ERR-UNPARKED");
+        eq("C9 exact UNPARKED text",
+                "Couldn't add Maps — this profile still holds data from it that couldn't be set aside. Installing it now would erase that data, so it isn't installed and the data is kept.",
+                unp);
+        check("C10 UNPARKED shows no code and no sign-out advice", !unp.contains("ERR-")
+                && !unp.toLowerCase(java.util.Locale.ROOT).contains("sign out"), unp);
+        eq("C11 ERR-UNPARKEDX is not UNPARKED", "Couldn't add Maps — ERR-UNPARKEDX", AddRefusalText.forReply("Maps", "ERR-UNPARKEDX"));
+        eq("C12 ERR-STAGE keeps its own text", "Couldn't add Maps — ERR-STAGE", AddRefusalText.forReply("Maps", "ERR-STAGE"));
         System.exit(fails == 0 ? 0 : 1);
     }
 }
@@ -79,7 +88,7 @@ sources() {
     /static String addOutcome\(/ { in_m = 1 }
     in_m && /s = AddRefusalText\.forReply\(label, r\);/ { f++ }
     in_m && /Couldn.t add / { own++ }
-    in_m && /ERR-NOSIGNER|ERR-OVERPLAN/ && !/^ *\/\// { own++ }
+    in_m && /ERR-NOSIGNER|ERR-OVERPLAN|ERR-UNPARKED/ && !/^ *\/\// { own++ }
     in_m && /^    }$/ { in_m = 0 }
     END { if (f == 1 && own == 0) print "ok"; else print "bad: forReply calls=" f+0 " own refusal text=" own+0 }
   ' "$1")
@@ -124,6 +133,14 @@ mut "M3 the ERR-NOSIGNER text changed" sut "C5 exact NOSIGNER text" \
   's/so it isn.t installed\./so it was not installed./' || fails=$((fails+1))
 mut "M4 the token boundary dropped (ERR-OVERPLANX)" sut "C8 token boundary" \
   's/r\.startsWith\("ERR-OVERPLAN "\)/r.startsWith("ERR-OVERPLAN")/' || fails=$((fails+1))
+mut "M6 ERR-UNPARKED falls to the generic text" sut "C9 exact UNPARKED text" \
+  's/"ERR-UNPARKED"\.equals\(r\)/false/' || fails=$((fails+1))
+mut "M7 the UNPARKED text sends the person to sign out" sut "C10 UNPARKED shows no code and no sign-out advice" \
+  's/and the data is kept\./and the data is kept. Sign out and in, then try again./' || fails=$((fails+1))
+mut "M8 the UNPARKED match takes a prefix" sut "C11 ERR-UNPARKEDX is not UNPARKED" \
+  's/"ERR-UNPARKED"\.equals\(r\)/r.startsWith("ERR-UNPARKED")/' || fails=$((fails+1))
+mut "M9 ERR-STAGE takes the UNPARKED text" sut "C12 ERR-STAGE keeps its own text" \
+  's/"ERR-UNPARKED"\.equals\(r\)/("ERR-UNPARKED".equals(r) || "ERR-STAGE".equals(r))/' || fails=$((fails+1))
 mut "M5 addOutcome keeps its old raw generic text" app "S1 addOutcome delegates" \
   's/s = AddRefusalText\.forReply\(label, r\);/s = "Couldn\x27t add " + label + (r.isEmpty() ? "." : " — " + r);/' || fails=$((fails+1))
 [ "$fails" -eq 0 ] && echo "== all mutations convicted" || { echo "== $fails mutation(s) not convicted"; exit 1; }

@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # test-logoff-watchdog-supersede.sh [--mutate] -- runs the TestLogoffWatchdog_* cases of logoff_cutoff_test.go
 # (NWP-20261017-12) and the TestCutoffTimeline_* cases of cutoff_timeline_test.go (NWP-20261229-18: the timeline the
-# flaky TestLogoffCutoff_AVerdictAfterARetryClaimedIsNotActedOn prints on failure; that test itself is NOT run here, so
-# its load-sensitivity never reaches a main.go mutant). --mutate re-runs them with each guard or mark broken in turn:
+# TestLogoffCutoff_AVerdictAfterARetryClaimedIsNotActedOn prints on failure; that test itself is NOT run here, so a
+# failure of it never counts as a main.go mutant convicted). --mutate re-runs them with each guard or mark broken in turn:
 # M1-M4 in main.go, T1-T4 in the recorder and the stand-in roamd. Every file a mutant touches is copied first and
 # restored after each mutant and on exit. Each mutant must be CONVICTED (a --- FAIL); one that fails to apply or to
 # compile is a failure.

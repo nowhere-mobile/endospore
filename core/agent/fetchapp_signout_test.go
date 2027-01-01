@@ -159,8 +159,9 @@ func fsoStageGone(t *testing.T, stageBase, pkg string) {
 	}
 }
 
-func fsoCancelLine(pkg string) string {
-	return "[fetchapp] " + pkg + ": cancelled for a sign-out (Q116)"
+// fsoCancelLine is the cancel line of any package: it names none (NWP-20270108-35).
+func fsoCancelLine(_ string) string {
+	return "[fetchapp] cancelled for a sign-out (Q116)"
 }
 
 // F1: a raise while the body is coming in cuts it at once, long before the stall bound.
@@ -236,7 +237,7 @@ func TestFetchAppSignout_BetweenAPKs(t *testing.T) {
 	if n := s.hits["/b.apk"].Load(); n != 0 {
 		t.Errorf("the second APK was requested %d time(s) after the sign-out, want 0", n)
 	}
-	if strings.Contains(stderr, "split.apk") {
+	if strings.Contains(stderr, "[fetchapp] apk 2 of 2:") {
 		t.Errorf("a download of the second APK was attempted; stderr = %q", stderr)
 	}
 	fsoStageGone(t, stageBase, pkg)
@@ -296,7 +297,7 @@ func TestFetchAppSignout_RaisedBeforeFetch(t *testing.T) {
 		if n := s.totalHits(); n != 0 {
 			t.Errorf("round %d: the server got %d request(s), want 0", round, n)
 		}
-		if strings.Contains(stderr, "base.apk") {
+		if strings.Contains(stderr, "[fetchapp] apk ") {
 			t.Errorf("round %d: a download was attempted; stderr = %q", round, stderr)
 		}
 		fsoStageGone(t, stageBase, pkg)

@@ -11,9 +11,10 @@ import (
 
 // NWP-20261030-03 (decided 2026-10-20, "a cold-lock wipe removes the wiped session's wallet at once"): the gate's
 // cold-lock wipe removes the session's wallet.json through removeWallet, unpublished, after the credit-lost note.
-// Both wipe arms reach CLAIM-COLDLOCK only through ChooserActivity.coldWipe (called by ColdWipeReceiver.onReceive,
-// the 12-hour alarm, and by evictRecheck's WIPE arm; test-coldwipe-gate-java.sh pins its single claim), so this verb
-// is the whole surface. Nothing here is parallel: ownerPeerUID, walletSignInWait and the env are package-global.
+// Every wipe reaches CLAIM-COLDLOCK: ChooserActivity.coldWipe (called by ColdWipeReceiver.onReceive, the 12-hour alarm,
+// and by evictRecheck's WIPE arm; test-coldwipe-gate-java.sh pins its single claim) and, since NWP-20270107-26, the boot
+// wipe (BootReceiver.wipeLeftoverRoamedUsers through ChooserActivity.claimParkedForWipe; test-boot-wipe-login-race.sh
+// pins it). So this verb is the whole surface. Nothing here is parallel: ownerPeerUID, walletSignInWait and the env are package-global.
 
 func cwwShortWait(t *testing.T) {
 	t.Helper()

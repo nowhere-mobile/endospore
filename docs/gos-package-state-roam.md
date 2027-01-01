@@ -1,12 +1,13 @@
 # Roaming GrapheneOS per-app state (`GosPackageState`)
 
-**Status: Slice A BUILT (`NWP-20260821-17`), pending a build + on-hardware proof. Slices B and C blocked.** Endospore-only.
+**Status: Slice A is built (`NWP-20260821-17`). `build-device.sh` applies its patch at every build, so every release since
+0.5.8 carries it. No phone has shown it working yet. Slices B and C are blocked.** Endospore-only.
 
 **Architecture: A″** — chosen by the maintainer 2026-08-21. The framework patch grants the chooser same-user read/write and the chooser does both halves from inside the roamed user; there is no helper binary, no sepolicy change and no cross-user permission anywhere.
-Supersedes the mechanism section of the `NWP-20260821-05` research row in `backlog.md`,
+Supersedes the mechanism section of the `NWP-20260821-05` research,
 **two of whose load-bearing claims are wrong** — see [§2](#2-corrections-to-the-nwp-20260821-05-research).
 
-Direction is settled in `product-decisions.md`: this class **must** roam. The
+Direction is settled (decided 2026-08-21): this class **must** roam. The
 owner's risk call, not ours; banking apps are the canonical need and exploit-protection compatibility
 mode is GrapheneOS's own recommendation for running them. The document-as-not-roamed door is closed.
 
@@ -273,7 +274,7 @@ Objections raised and **refuted**, recorded so they are not re-derived.
 | K6 | *The binding refusal is "no user state".* | No — per-user state is force-created at user creation (`Settings.java:4936-4937`). DEVICE-PROVEN: `no user state` appears only for a **non-existent user id**. |
 | K7 | *Archiving loses the state.* | `DeletePackageHelper.java:628-635` preserves it when `DELETE_KEEP_DATA|DELETE_ARCHIVE`, resets to DEFAULT otherwise. |
 | K8 | *sharedUserId members clobber each other.* | Capture emits only non-default rows, so a default member never overwrites a non-default sibling. |
-| K9 | *In-session changes are lost on an unclean power-off.* | `syncLoop` runs the same `out` op every 120 s (`main.go:8588`). |
+| K9 | *In-session changes are lost on an unclean power-off.* | ⚠ Not refuted *(corrected 2026-12-29, `NWP-20261224-52`)*: `GosState.capture` runs only at sign-out (`ProfileActivity.doLogoffImpl`), not in the periodic save, so a flag changed since sign-in is lost at a power-off or a wipe. |
 | K10 | *Apply races `grant_perms_for`'s background jobs.* | `nowhere_roamd.sh:406` is a bare `wait`. |
 | K11 | *Bit 24 alone is not enough.* | It is a genuine master override — six `Asw*` classes short-circuit on it. ⚠ `AswRestrictWebViewDynCodeLoading` is **not** one of them. |
 | K12 | *Numeric `add-flag <n>` will not parse.* | DEVICE-PROVEN (fact 6). Which is also why retired index 25 throws (fact 7). |

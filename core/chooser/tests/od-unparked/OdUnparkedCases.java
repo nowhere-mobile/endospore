@@ -16,6 +16,14 @@ public final class OdUnparkedCases {
         bad++;
     }
 
+    /** NWP-20270107-36: the one reply that leaves an app out for the session. */
+    static void refused(String reply, boolean want) {
+        boolean got = OdUnparked.refused(reply);
+        System.out.println((got == want ? "ok" : "FAIL") + " C7 refused(" + (reply == null ? "null" : "'" + reply.trim() + "'")
+                + ") is " + got);
+        if (got != want) bad++;
+    }
+
     public static void main(String[] a) {
         is("C1", "a two-name list", "com.a\ncom.b\n", "com.a", "com.b");
         is("C1", "no newline after the last name", "com.a\ncom.b", "com.a", "com.b");
@@ -26,6 +34,9 @@ public final class OdUnparkedCases {
         is("C5", "an empty text", "");
         is("C5", "a null text", null);
         is("C6", "1a.b, which the reap lists, is kept", "1a.b\n", "1a.b");
+        for (String no : new String[] { null, "", "OK x", "ERR-FETCH", "ERR-UNPARKEDX" }) refused(no, false);
+        refused("ERR-UNPARKED", true);
+        refused(" ERR-UNPARKED\r\n", true);
         if (bad != 0) System.exit(1);
     }
 }

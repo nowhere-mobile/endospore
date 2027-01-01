@@ -40,7 +40,11 @@ package main
 //
 // RESIDUALS, stated rather than implied:
 //   - The window: another handset's release between that handset's publish and this session's first #media seal
-//     after it (the seal that sees the head move and lists) can still free this session's restored head.
+//     after it (the seal that sees the head move and lists) can still free this session's restored head. Since
+//     NWP-20270107-20 that no longer stops this session: the sign-in keeps the head's sealed list in RAM
+//     (roster_copy.go), and the carry, the lander and the folder delete read it. The cost is storage: once this
+//     session lists a head the store has lost, sealPruneMediaLive cannot read it, so the other handset's #media
+//     release frees nothing until this session signs out or mediaLiveDays pass.
 //   - A writer on an older image drops Live; the listing session's next full seal re-adds it (the head moved). An
 //     older image's release ignores Live.
 //   - A session with no #media seal for more than mediaLiveDays (a phone left signed in offline) loses its

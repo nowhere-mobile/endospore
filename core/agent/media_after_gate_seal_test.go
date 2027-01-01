@@ -109,9 +109,19 @@ func (f *magFix) inWork(rel string) bool {
 // mustRefuse asserts the aftergate-no-carry refusal and that neither handset sees a new head.
 func (f *magFix) mustRefuse(t *testing.T) {
 	t.Helper()
+	f.mustRefuseAs(t, "aftergate-no-carry", false)
+}
+
+// mustRefuseAs asserts the refusal under the reason want, the class of that reason, and that neither handset sees a
+// new head.
+func (f *magFix) mustRefuseAs(t *testing.T, want string, final bool) {
+	t.Helper()
 	refused, why, out := f.sealB(t)
-	if refused == "" || why != "aftergate-no-carry" {
-		t.Fatalf("seal: %s, why=%q, want REFUSED with aftergate-no-carry\n%s", outcome(refused), why, out)
+	if refused == "" || why != want {
+		t.Fatalf("seal: %s, why=%q, want REFUSED with %s\n%s", outcome(refused), why, want, out)
+	}
+	if got := refusalReasonFinal(why); got != final {
+		t.Errorf("refusalReasonFinal(%q) = %v, want %v", why, got, final)
 	}
 	if !strings.Contains(out, "SEAL REFUSED -- the #media restore was split after the gate") ||
 		!strings.Contains(out, "(NWP-20261128-03)") {
@@ -274,18 +284,106 @@ func TestMediaAfterGateSeal_UnreadableMarkerIsActive(t *testing.T) {
 	})
 }
 
-// T7: a split whose restored head cannot be read refuses the seal.
-func TestMediaAfterGateSeal_UnreadableRestoredHeadRefuses(t *testing.T) {
-	f := magFixture(t, "magseal7")
-	bogus := strings.Repeat("cd", 32) // no such manifest in the store
+// magGone is the hash of a list the store does not hold.
+var magGone = strings.Repeat("cd", 32)
+
+// splitOn puts b in a session that restored rh under a split: the roster and the marker both name rh.
+func (f *magFix) splitOn(t *testing.T, rh string) {
+	t.Helper()
 	f.b.as(func() {
 		writeRestoreReceipt(f.ref, f.atLogin)
-		writeLoginRoster(f.ref, bogus)
-		if err := publishReceiptFile(aftergateFile(f.ref), []byte(bogus)); err != nil {
+		writeLoginRoster(f.ref, rh)
+		if err := publishReceiptFile(aftergateFile(f.ref), []byte(rh)); err != nil {
 			t.Fatal(err)
 		}
 	})
-	f.mustRefuse(t)
+}
+
+// post stores data as a blob, as b's session, and returns its hash.
+func (f *magFix) post(t *testing.T, data []byte) (h string) {
+	t.Helper()
+	f.b.as(func() {
+		n := capBegin()
+		capSetSession(f.profile, magPass, deriveKey(f.profile, magPass))
+		h = postBlob(f.b.base, data)
+		capFlush(n)
+		if there, err := deferredChunkProbe(f.b.base, h); err != nil || !there {
+			t.Fatalf("the fixture blob is not in the store: there=%v err=%v", there, err)
+		}
+	})
+	return h
+}
+
+// envelope stores a scope vault that names list, and returns its hash. No head is moved to it.
+func (f *magFix) envelope(t *testing.T, list string) string {
+	t.Helper()
+	key := deriveKey(f.profile, magPass)
+	return f.post(t, serializeVault(buildScopeVault(key, f.profile, magPass, list)))
+}
+
+// noAnswer makes the store fail to answer for h alone, and returns how often h was asked.
+func noAnswer(t *testing.T, h string) *int {
+	t.Helper()
+	asked, old := new(int), deferredChunkProbe
+	deferredChunkProbe = func(base, q string) (bool, error) {
+		if q == h {
+			*asked++
+			return false, presenceErr("transport", false)
+		}
+		return old(base, q)
+	}
+	t.Cleanup(func() { deferredChunkProbe = old })
+	return asked
+}
+
+// T7: a split whose restored list the store says it does not hold refuses the seal for a FINAL reason.
+func TestMediaAfterGateSeal_UnreadableRestoredHeadRefuses(t *testing.T) {
+	f := magFixture(t, "magseal7")
+	f.splitOn(t, magGone)
+	f.mustRefuseAs(t, "restored-list-gone", true)
+}
+
+// G1 (NWP-20270107-23): the envelope this session restored is in the store and the list it names is not.
+func TestMediaAfterGateSeal_GoneListBehindAnEnvelopeIsFinal(t *testing.T) {
+	f := magFixture(t, "magsealg1")
+	f.splitOn(t, f.envelope(t, magGone))
+	f.mustRefuseAs(t, "restored-list-gone", true)
+}
+
+// G2 (NWP-20270107-23): a store that did not answer never counts as "gone", on either question.
+func TestMediaAfterGateSeal_GoneNeedsAnAnswer(t *testing.T) {
+	t.Run("first question", func(t *testing.T) {
+		f := magFixture(t, "magsealg2a")
+		f.splitOn(t, magGone)
+		asked := noAnswer(t, magGone)
+		f.mustRefuse(t)
+		if *asked != 1 {
+			t.Errorf("the store was asked %d times for the list, want 1", *asked)
+		}
+	})
+	t.Run("behind an envelope", func(t *testing.T) {
+		f := magFixture(t, "magsealg2b")
+		f.splitOn(t, f.envelope(t, magGone))
+		asked := noAnswer(t, magGone)
+		f.mustRefuse(t)
+		if *asked != 1 {
+			t.Errorf("the store was asked %d times for the envelope's list, want 1", *asked)
+		}
+	})
+}
+
+// G3 (NWP-20270107-23): a list that is there and does not open is damaged, not gone.
+func TestMediaAfterGateSeal_GoneIsNotDamaged(t *testing.T) {
+	t.Run("bare", func(t *testing.T) {
+		f := magFixture(t, "magsealg3a")
+		f.splitOn(t, f.post(t, []byte("magsealg3a: not a list")))
+		f.mustRefuse(t)
+	})
+	t.Run("behind an envelope", func(t *testing.T) {
+		f := magFixture(t, "magsealg3b")
+		f.splitOn(t, f.envelope(t, f.post(t, []byte("magsealg3b: not a list"))))
+		f.mustRefuse(t)
+	})
 }
 
 // T8: a split under NOWHERE_SEAL_FULL refuses the seal.
@@ -612,4 +710,45 @@ func TestRosterManifest_AVaultHeadNamesItsManifest(t *testing.T) {
 			}
 		}
 	})
+}
+
+// NWP-20261224-37: a passphrase change while photos are still on their way moves the marker, the landed roster and the
+// corrupt roster with the login roster. Photos not landed yet stay in the stored list; one that landed and was deleted
+// here leaves it.
+func TestMediaAfterGateSeal_PassphraseChangeKeepsTheSplit(t *testing.T) {
+	const newPass = "a completely different passphrase"
+	f := magFixture(t, "magrotate")
+	f.signIn(t, true)
+	f.land(t, magBg[0]) // landed, and not in b's tree: deleted here
+	newRef := profileRefV2(f.profile, newPass)
+	f.b.as(func() {
+		recordCorruptRoster(f.ref, f.landedDK, magBg[1:2])
+		if _, err := rotateVault(f.b.base, f.b.name, magPass, newPass, nil, true); err != nil {
+			t.Fatalf("rotate: %v", err)
+		}
+		if !aftergateActive(newRef, loginRosterHead(newRef)) {
+			t.Error("after the change the session does not read as split")
+		}
+		if !loadCorruptRoster(newRef, f.landedDK)(magBg[1]) {
+			t.Error("the corrupt roster did not move")
+		}
+		for _, old := range []string{aftergateFile(f.ref), landedRosterFile(f.ref), corruptRosterFile(f.ref)} {
+			if _, err := os.Lstat(old); !os.IsNotExist(err) {
+				t.Errorf("%s is still under the old passphrase's name (%v)", filepath.Base(old)[:6], err)
+			}
+		}
+	})
+	f.b.pass = newPass
+	if refused, why, out := f.sealB(t); refused != "" {
+		t.Fatalf("seal: %s (why=%q)\n%s", outcome(refused), why, out)
+	}
+	m := headManifestOf(t, f.b.base, f.profile, newPass)
+	for _, rel := range magBg[1:] {
+		if _, ok := m.Ess[rel]; !ok {
+			t.Errorf("%s was still on its way and is gone from the stored list", rel)
+		}
+	}
+	if _, ok := m.Ess[magBg[0]]; ok {
+		t.Errorf("%s landed and was deleted here, and is still in the stored list", magBg[0])
+	}
 }

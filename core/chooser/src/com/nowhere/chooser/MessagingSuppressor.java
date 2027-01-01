@@ -5,14 +5,16 @@ import android.service.notification.NotificationListenerService;
 import android.service.notification.StatusBarNotification;
 
 /**
- * task_c272758a (force-ours): in a roamed session the amnesiac phone delivers every SMS/MMS by INJECTING it
- * into the user's own provider -- the SIM stays on the gate and is never natively delivered here (#148/#149).
- * The default messaging app (Bugle) nonetheless observes the provider insert and raises its OWN conversation
- * notification for a live-arriving row, which DUPLICATES the single nowhere notice TelIngest posts (and, unlike
- * ours, does not reliably clear on read in a secondary user). Since EVERY Bugle message notification in a roamed
- * session is such a duplicate, this listener cancels them -- leaving OUR notice as the one, consistent,
- * clear-on-read ping (Chester's ask). Marking the row seen=1 does NOT stop Bugle (it notifies off the insert's
- * fresh timestamp, not the seen column), so cancelling the posted notice is the reliable lever.
+ * task_c272758a (force-ours): in a roamed session the gate delivers every SMS/MMS by INJECTING it into the user's own
+ * provider, and TelIngest posts the one notice for it. Android also broadcasts each text into the session
+ * (SMS_RECEIVED, to every running user, whichever SIM it came in on), and the messaging app (Bugle) raises its OWN
+ * notice from its receiver of that broadcast, not from our insert. That notice DUPLICATES ours (and, unlike ours, does
+ * not reliably clear on read in a secondary user), or, for a SIM the profile does not own, must not be there at all.
+ * NWP-20270107-01: the gate now switches that receiver off before the broadcast goes out
+ * (SmsDeliverReceiver.quietSessionReceivers). This listener stays for the two windows left: Bugle starting between that
+ * change and the broadcast (it switches its receiver on again), and the gate's receiver timing out. A cancel comes only
+ * after the notice has alerted, so on its own it could leave two sounds. OUR notice is the one, consistent,
+ * clear-on-read ping (Chester's ask).
  *
  * NWP-20261010-13: it is also what clears OUR notice once its message is read (TelIngest.clearReadNotices), because
  * it is the component of ours that is bound for as long as its user is in use: the framework binds a granted
@@ -136,10 +138,10 @@ public final class MessagingSuppressor extends NotificationListenerService {
      *  the gate delivered into a session shows twice, as the chooser's own notice and as the session SMS app's, because
      *  MessagingSuppressor does not match that app's secondary-user notice (no category, channel "76")": on frankel
      *  0.5.65 (2026-12-16) Messaging posted a speech-bubble notice with that tag, no category and channel "76" beside
-     *  our envelope one. The channel id "76" is not matched: it is a number Messaging assigns, not a stable name. Why
-     *  Messaging posts that notice in a session is the open question of the TRIAGE row "Roamed Messaging can receive
-     *  raw `SMS_RECEIVED` (incl. an unowned SIM) — amnesia leak"; this only cancels it. java.lang/java.util only, so
-     *  the javac suite runs it. */
+     *  our envelope one. The channel id "76" is not matched: it is a number Messaging assigns, not a stable name. Messaging
+     *  posts it from its receiver of SMS_RECEIVED, which Android sends into every running user; the gate switches that
+     *  receiver off first (NWP-20270107-01, SmsDeliverReceiver.quietSessionReceivers), and this cancels what still gets
+     *  through. java.lang/java.util only, so the javac suite runs it. */
     static String duplicateNoticeClass(String pkg, String tag, String category, String channelId) {
         if (!BUGLE.equals(pkg)) return "";
         // "msg" is the value of android.app.Notification.CATEGORY_MESSAGE, spelled out so this lifts without Android.

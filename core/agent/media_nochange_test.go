@@ -5,8 +5,11 @@ package main
 // counting store; every test has its own profile name, state dir and blob-cache dir.
 
 import (
+	"archive/tar"
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -976,4 +979,203 @@ func TestMediaNoChangeWhy_TheLineNamesNothing(t *testing.T) {
 		t.Fatalf("the push with no record printed no reason line:\n%s", out)
 	}
 	ncCheckWhyLines(t, a, out, "mncW12-gone")
+}
+
+// NWP-20270107-40: an app's cache folder on shared storage. What lies in it is not in the save, so neither its bytes
+// nor the folder's own time may close the no-change exit; what a switched-off app left out still does.
+
+// ncCacheApp is the app whose cache folder these cases use.
+const ncCacheApp = "Android/data/com.example.app"
+
+// ncCacheSetup is ncSetup plus an app with a file in its cache folder and small files beside it, sealed: the landed
+// save and its record hold that tree.
+func ncCacheSetup(t *testing.T, name string) (*ncStore, *ncDevice) {
+	t.Helper()
+	t.Setenv("NOWHERE_DROP_LIST", "")
+	s, a, _ := ncSetup(t, name)
+	a.putAt(ncCacheApp+"/cache/thumb.bin", "a cached thumbnail", ncMtime)
+	a.putAt(ncCacheApp+"/files/note.txt", "a small file beside the cache folder", ncMtime)
+	a.putAt(ncCacheApp+"/files/cache/inner.db", "the app's own folder that is named cache", ncMtime)
+	for _, rel := range []string{"/files/cache", "/files", "/cache", ""} {
+		ncDirTime(t, a, ncCacheApp+rel, ncMtime)
+	}
+	if err := os.Chmod(filepath.Join(a.work, ncCacheApp, "cache"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	ncPushOK(t, a, "the seal that holds the app's tree")
+	if _, err := os.Stat(a.recordPath()); err != nil {
+		t.Fatalf("setup: the landed seal wrote no record (%v) -- this fixture proves nothing", err)
+	}
+	return s, a
+}
+
+// ncDirTime sets the time of the folder rel.
+func ncDirTime(t *testing.T, a *ncDevice, rel string, at time.Time) {
+	t.Helper()
+	if err := os.Chtimes(filepath.Join(a.work, filepath.FromSlash(rel)), at, at); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// ncWantEarly runs one push that must end after its walk, with no blob, ref or lease and no file read.
+func ncWantEarly(t *testing.T, s *ncStore, a *ncDevice, what string) {
+	t.Helper()
+	refs, blobs, leases := s.refPuts.Load(), s.blobPuts.Load(), s.leases.Load()
+	opens := gcCountOpens(t, a.work)
+	out := ncPushOK(t, a, what)
+	if !strings.Contains(out, ncNoChangeMark) {
+		t.Fatalf("%s took the full path: %q\n%s", what, ncWhyLines(out), out)
+	}
+	if r, b, l := s.refPuts.Load()-refs, s.blobPuts.Load()-blobs, s.leases.Load()-leases; r != 0 || b != 0 || l != 0 {
+		t.Errorf("%s wrote %d ref(s) and %d blob(s) and took %d lease(s), want none", what, r, b, l)
+	}
+	if n := opens(); len(n) != 0 {
+		t.Errorf("%s read files: %v", what, n)
+	}
+}
+
+// A file in an app's cache folder is no doubt: the next unchanged push ends after the walk.
+func TestMediaNoChange_CacheBytes(t *testing.T) {
+	s, a := ncCacheSetup(t, "mncC1")
+	ncWantEarly(t, s, a, "the push over an unchanged tree with a cache file")
+}
+
+// An app that only wrote into its cache folder, whose time moved with it, changed nothing a save holds. The move is
+// two hours, because a tar header holds whole seconds: the group key must leave the time out too, or the small files
+// beside the folder make a new piece.
+func TestMediaNoChange_CacheWrite(t *testing.T) {
+	s, a := ncCacheSetup(t, "mncC2")
+	a.putAt(ncCacheApp+"/cache/second.bin", "written after the save", ncMtime.Add(2*time.Hour))
+	ncDirTime(t, a, ncCacheApp+"/cache", ncMtime.Add(2*time.Hour))
+	ncWantEarly(t, s, a, "the push after an app wrote into its cache folder")
+}
+
+// A change that a save does hold, or a folder that is not an app's cache folder, is still a change.
+func TestMediaNoChange_RealChange(t *testing.T) {
+	later := ncMtime.Add(2 * time.Hour)
+	for i, c := range []struct {
+		what string
+		do   func(t *testing.T, a *ncDevice)
+	}{
+		{"a changed document", func(t *testing.T, a *ncDevice) {
+			a.putAt("Documents/d0/n000.txt", "changed", later)
+		}},
+		{"a new file in the app's files folder", func(t *testing.T, a *ncDevice) {
+			a.putAt(ncCacheApp+"/files/new.txt", "new", ncMtime)
+		}},
+		{"only the time of files/cache", func(t *testing.T, a *ncDevice) {
+			ncDirTime(t, a, ncCacheApp+"/files/cache", later)
+		}},
+		{"only the time of Documents", func(t *testing.T, a *ncDevice) {
+			ncDirTime(t, a, "Documents", later)
+		}},
+		{"only the mode of the cache folder", func(t *testing.T, a *ncDevice) {
+			if err := os.Chmod(filepath.Join(a.work, ncCacheApp, "cache"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+		}},
+	} {
+		t.Run(c.what, func(t *testing.T) {
+			_, a := ncCacheSetup(t, fmt.Sprintf("mncC3r%d", i))
+			c.do(t, a)
+			ncWantFull(t, a, ncPushOK(t, a, "push"), "digest-changed", 0)
+		})
+	}
+}
+
+// Two saves with the same list of switched-off apps, one of which has a file on shared storage: the walks are equal,
+// and the bytes the list left out still refuse the exit.
+func TestMediaNoChange_ListDropped(t *testing.T) {
+	_, a := ncCacheSetup(t, "mncC4")
+	a.putAt("Android/data/com.example.off/files/left.bin", "a switched-off app's file", ncMtime)
+	list := filepath.Join(t.TempDir(), "drop.list")
+	if err := os.WriteFile(list, []byte("com.example.off\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("NOWHERE_DROP_LIST", list)
+	ncWantFull(t, a, ncPushOK(t, a, "the first push with the list"), "digest-changed", 0)
+	ncWantFull(t, a, ncPushOK(t, a, "the second push with the list"), "walk-dropped", 0)
+}
+
+// Each of the walk's five counts refuses the exit with its own token, and none of them set refuses nothing.
+func TestMediaNoChange_Tokens(t *testing.T) {
+	t.Setenv("NOWHERE_BLOBCACHE", t.TempDir())
+	t.Setenv("NOWHERE_SEAL_FORCE", "")
+	for _, c := range []struct {
+		want string
+		set  func(in *mediaNoChangeIn)
+	}{
+		{"", func(*mediaNoChangeIn) {}},
+		{"walk-blind", func(in *mediaNoChangeIn) { in.blind = 1 }},
+		{"walk-dropped", func(in *mediaNoChangeIn) { in.dropped = 1 }},
+		{"walk-torn", func(in *mediaNoChangeIn) { in.discard = 1 }},
+		{"walk-deferred", func(in *mediaNoChangeIn) { in.deferred = 1 }},
+		{"walk-error", func(in *mediaNoChangeIn) { in.perr = errors.New("a chunk did not seal") }},
+	} {
+		in := mediaNoChangeIn{tag: "mncC5", head: "h", rcptHead: "h", digest: "d"}
+		writeMediaNoChange(in.tag, in.head, in.digest)
+		c.set(&in)
+		if got := mediaNoChangeReason(in); got != c.want {
+			t.Errorf("the reason is %q, want %q", got, c.want)
+		}
+		if c.want != "" && !ncInWhy(c.want) {
+			t.Errorf("%q is not in mediaNoChangeWhy", c.want)
+		}
+	}
+}
+
+// One tree with all five kinds the walk leaves out: dropped is their sum, as the shrink guard needs it, listDropped
+// is the switched-off app's bytes alone, and the cache folder's own entry in the tar still carries its time.
+func TestMediaNoChange_WalkCounts(t *testing.T) {
+	src := t.TempDir()
+	const off, stage, play, cache, db = 11, 230, 1700, 13000, 90000
+	for rel, n := range map[string]int{
+		"Android/data/com.example.off/files/left.bin":                       off,
+		appCodeStageRel + "/com.example.x/base.apk":                         stage,
+		playDownloadRel + "/part.apk":                                       play,
+		ncCacheApp + "/cache/thumb.bin":                                     cache,
+		"com.google.android.providers.media.module/databases/external.db":   db,
+		ncCacheApp + "/files/note.txt":                                      7,
+		"com.google.android.providers.media.module/databases/unrelated.txt": 5,
+	} {
+		iwrite(t, src, rel, bytes.Repeat([]byte("x"), n))
+	}
+	if err := os.Chtimes(filepath.Join(src, ncCacheApp, "cache"), ncMtime, ncMtime); err != nil {
+		t.Fatal(err)
+	}
+	list := filepath.Join(t.TempDir(), "drop.list")
+	if err := os.WriteFile(list, []byte("com.example.off\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("NOWHERE_DROP_LIST", list)
+	t.Setenv("NOWHERE_DEFER_LIST", "")
+	var stream []byte
+	next := 0
+	emit := func(c []byte) int { stream = append(stream, c...); next++; return next - 1 }
+	cached := func(string) int { t.Fatal("the walk reused a chunk with a fresh scan cache"); return 0 }
+	_, _, _, _, _, dropped, st, _ := walkChunks(src, newFileScanCache(make([]byte, 32)), 1<<30, true, false,
+		nil, nil, nil, nil, 0, emit, cached, func(int64) {}, nil)
+	if want := int64(off + stage + play + cache + db); dropped != want {
+		t.Errorf("dropped is %d, want the sum of the five kinds, %d", dropped, want)
+	}
+	if st.listDropped != off {
+		t.Errorf("listDropped is %d, want the switched-off app's %d", st.listDropped, off)
+	}
+	tr := tar.NewReader(bytes.NewReader(stream))
+	for {
+		h, err := tr.Next()
+		if err == io.EOF {
+			t.Fatal("the tar has no entry for the cache folder")
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.TrimSuffix(h.Name, "/") != ncCacheApp+"/cache" {
+			continue
+		}
+		if h.Typeflag != tar.TypeDir || !h.ModTime.Equal(ncMtime) {
+			t.Errorf("the cache folder's entry has type %q and time %v, want a folder at %v", h.Typeflag, h.ModTime, ncMtime)
+		}
+		return
+	}
 }

@@ -142,6 +142,22 @@ suite() {
   [ "$out" = OK ] || fail "$CASE: reply '$out', want OK"
   seeded || fail "$CASE: the seed is not the 64 hex byte for byte"
   say "  ok [${sh##*/}] $CASE"
+
+  # NWP-20261224-35: SettingsProvider's daily copy (Android 17 QPR2), left after its main file went.
+  CASE="S5 the framework's copy alone"; scen 'echo old > "$U/11/settings_ssaid.xml.fallback"' || return 2
+  [ ! -e "$U/11/settings_ssaid.xml.fallback" ] || fail "$CASE: settings_ssaid.xml.fallback was not removed"
+  [ "$out" = OK ] || fail "$CASE: reply '$out', want OK"
+  seeded || fail "$CASE: the seed is not the 64 hex byte for byte"
+  say "  ok [${sh##*/}] $CASE"
+
+  CASE="S6 a copy that rm -f cannot remove"
+  scen 'mkdir -p "$U/11/settings_ssaid.xml.fallback"; : > "$U/11/settings_ssaid.xml.fallback/x"' || return 2
+  [ "$out" = OK ] || fail "$CASE: reply '$out', want OK (the framework never opens it without the main file)"
+  seeded || fail "$CASE: the seed is not the 64 hex byte for byte"
+  s=$(cat "$R/roam.log" 2>/dev/null)
+  case "$s" in *"seedssaid user 11: the stale settings_ssaid.xml.fallback could NOT be removed"*) ;;
+    *) fail "$CASE: the log does not say the copy stayed" ;; esac
+  say "  ok [${sh##*/}] $CASE"
   return $bad
 }
 
@@ -184,4 +200,8 @@ mut "M4 the read-back test inverted" sed \
   '/^    # NWP-20261127-10: read it back/,/^    fi$/s/^    if \[ -e "\$_stale" \] || \[ -L "\$_stale" \]; then$/    if ! { [ -e "$_stale" ] || [ -L "$_stale" ]; }; then/' || fails=$((fails+1))
 mut "M5 the removal guard back to -e only" sed \
   '/^    _stale="\/data\/system\/users\/\$uid\/settings_ssaid.xml"$/,/rm -f "\$_stale"/s/^    if \[ -e "\$_stale" \] || \[ -L "\$_stale" \]; then$/    if [ -e "$_stale" ]; then/' || fails=$((fails+1))
+mut "M6 the framework's copy is kept (NWP-20261224-35)" sed \
+  's/^      rm -f "\$_stale\.fallback" 2>>"\$LOG"$/      :/' || fails=$((fails+1))
+mut "M7 a copy that stays is not logged (NWP-20261224-35)" sed \
+  '/the stale settings_ssaid\.xml\.fallback could NOT be removed/d' || fails=$((fails+1))
 [ "$fails" -eq 0 ] && echo "== all mutations convicted" || { echo "== $fails mutation(s) not convicted"; exit 1; }

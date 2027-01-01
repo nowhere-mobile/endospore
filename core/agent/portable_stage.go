@@ -2,7 +2,7 @@ package main
 
 // NWP-20261227-24: portable Keystore keys -- the sign-in step that stages a switched-on profile's key-root through
 // roamd's stageroot (docs/portable-keys.md §7.2; slice 2's op, NWP-20261223-11). handleRoamIn calls
-// stagePortRootAtSignIn once the stored profile's head is in hand and verified, before its reply lets the gate switch
+// stagePortRootAtSignIn once the stored profile's head is in hand and opened, before its reply lets the gate switch
 // in, so the key-root is on the tmpfs before the session's keystore import asks for it.
 //
 // Answers that bind here (docs/product-decisions.md, 2026-12-02): 12 (b) -- a failed install signs in anyway; 14 (a)
@@ -30,17 +30,28 @@ var portRootStage = func(dest, uid, line5 string) string {
 var portRootSignInRand = rand.Read
 
 // stagePortRootAtSignIn stages the key-root of a profile whose port_root is On for this session's uid. It never
-// fails the sign-in and makes at most one worker call; it logs one line per profile that has the switch on.
-func stagePortRootAtSignIn(dest, name, pass, uid string, v *vault, se []byte) {
-	if v == nil || v.PortRoot == nil || !v.PortRoot.On {
+// fails the sign-in and makes at most one worker call.
+//
+// It verifies the vault before it reads the switch (NWP-20270108-12): a signed head whose switch was altered says
+// "unverified", never nothing. dk is the key the sign-in already opened v with, so this step adds no derivation; nil
+// (no slot opened) is "unverified" too. A head that is not a vault (v nil), and a verified or an unsigned vault whose
+// switch is off or absent, log nothing. An unsigned vault with the switch on is refused by portRootSignInCode.
+func stagePortRootAtSignIn(dest, uid string, v *vault, dk []byte) {
+	if v == nil {
 		return
 	}
-	code := portRootSignInCode(dest, name, pass, uid, v, se)
+	code := "unverified"
+	if dk != nil && (v.Sig == "" || verifyVault(v, dk)) {
+		if v.PortRoot == nil || !v.PortRoot.On {
+			return
+		}
+		code = portRootSignInCode(dest, uid, v, dk)
+	}
 	fmt.Fprintf(os.Stderr, "[logind] portable keys user %s: %s\n", uid, code)
 }
 
-func portRootSignInCode(dest, name, pass, uid string, v *vault, se []byte) string {
-	dk := openVaultDKSE(v, name, pass, se)
+// portRootSignInCode opens the key-root of a vault whose switch is on with dk, stages it, and returns the log's word.
+func portRootSignInCode(dest, uid string, v *vault, dk []byte) string {
 	if dk == nil || !verifyVault(v, dk) {
 		return "unverified"
 	}

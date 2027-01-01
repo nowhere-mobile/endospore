@@ -170,6 +170,9 @@ func panicAsErr(r any) error {
 // (nil, false) a DEFINITE not-found, and a panic (after the retries, as getRef) for everything else -- a transport
 // error, a 5xx, and a 403, which capGet would read as a hide-existence absence (capGetStrict).
 func getRefBytesStrict(base, ref string) ([]byte, bool) {
+	if r, ok := namedStore(base); ok { // one of a move's stores (named_base.go)
+		return r.getStrict("ref/" + ref)
+	}
 	if isS3(base) && capMode() {
 		return capGetStrict("ref/" + ref)
 	}
@@ -207,9 +210,15 @@ var errWalletBlobDamaged = errors.New("the stored wallet blob does not hash to i
 var errWalletUnopenable = errors.New("the stored wallet does not open with this profile's key")
 var errWalletUnparsable = errors.New("the stored wallet does not parse")
 
+// errWalletEnvelopeRefused is a #wallet head envelope that does not open with the profile's key, names another scope or
+// holds no manifest hash (docs/rotating-head-names-design.md 12.2 point 4). It is NOT walletDamage: a phone may put its
+// own copy in the place of a damaged wallet, and never in the place of a refused envelope (NWP-20270108-09).
+var errWalletEnvelopeRefused = errors.New("the stored wallet's head envelope was refused")
+
 // walletDamage reports that a strict read failed because the stored wallet itself is damaged (Q153's two cases: the
 // blob does not hash to its key; it does and will not open or parse) -- never a 403, a 5xx, a transport error, a
-// missing blob, a stored wallet with no key to open it, or any other recovered panic.
+// missing blob, a stored wallet with no key to open it, a refused head envelope (errWalletEnvelopeRefused), or any other
+// recovered panic.
 func walletDamage(err error) bool {
 	return errors.Is(err, errWalletBlobDamaged) ||
 		errors.Is(err, errWalletUnopenable) ||
@@ -239,8 +248,12 @@ func walletBlobVerified(base, head string) ([]byte, error) {
 //	                 delete tombstone
 //	(nil, nil, err)  anything else: a read that failed, a 403, a blob whose bytes do not hash to its key, no key to
 //	                 open it with (dk nil), a blob that does not unseal or does not parse. The damage cases are typed
-//	                 (errWalletBlobDamaged, errWalletUnopenable, errWalletUnparsable: walletDamage); dk nil and every
-//	                 recovered panic are not
+//	                 (errWalletBlobDamaged, errWalletUnopenable, errWalletUnparsable: walletDamage); dk nil, every
+//	                 recovered panic and a refused head envelope (errWalletEnvelopeRefused) are not
+//
+// The head names the wallet blob itself or an envelope that names it (NWP-20270108-09); the inner blob is then read and
+// checked as the head's blob is. A publish over an opened envelope still writes a raw head. No writer makes an envelope
+// yet, and none may be switched on before the publishers keep the form they find (design 12.2 point 7).
 func readStoredWalletStrict(base, name, pass string, dk []byte) (w *Wallet, pt []byte, err error) {
 	defer func() {
 		if r := recover(); r != nil {
@@ -257,6 +270,15 @@ func readStoredWalletStrict(base, name, pass string, dk []byte) (w *Wallet, pt [
 	}
 	if dk == nil {
 		return nil, nil, errors.New("there is a stored wallet and no key to open it with")
+	}
+	if isHeadEnvelope(blob) {
+		_, inner, oerr := openHeadEnvelope(name+"#wallet", blob, dk)
+		if oerr != nil {
+			return nil, nil, errWalletEnvelopeRefused
+		}
+		if blob, err = walletBlobVerified(base, inner); err != nil {
+			return nil, nil, err
+		}
 	}
 	func() {
 		defer func() { recover() }()
@@ -282,7 +304,8 @@ var readStoredWalletForPublish = readStoredWalletStrict
 //	(w, true)    the stored wallet
 //	(nil, true)  provably none, or a DAMAGED copy (walletDamage): today's publish of the local set, which the restore-
 //	             proof gate and REPAIR-WALLET (Q153) govern
-//	(nil, false) any other failure: a transport error, a 403, a 5xx, a timeout, no key to open it with
+//	(nil, false) any other failure: a transport error, a 403, a 5xx, a timeout, no key to open it with, a refused head
+//	             envelope
 func storedWalletForPublish(base, name, pass string, dk []byte) (*Wallet, bool) {
 	w, _, err := readStoredWalletForPublish(base, name, pass, dk)
 	if err == nil {

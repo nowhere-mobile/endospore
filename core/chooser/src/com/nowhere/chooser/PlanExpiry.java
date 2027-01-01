@@ -35,13 +35,15 @@ final class PlanExpiry {
 
     static final int NONE = 0, SOON = 1, WEEK = 2, TODAY = 3, GRACE = 4;
 
-    /** The first check waits this long after a sign-in. GET-ENTITLEMENT is serialized in the daemon (not in
-     *  concurrentSafeCmd) and holds the session lock for a gateway round trip plus a footprint walk; the minutes
-     *  after a switch are when the serialized post-switch ops (restores, the Auto sweep's MATERIALIZE-APP) run. */
+    /** The first check waits this long after a sign-in. GET-ENTITLEMENT runs outside the daemon's
+     *  session lock (concurrentSafeCmd names it, NWP-20270107-37), but it is still a gateway round trip plus a walk of
+     *  the profile's stored parts, up to the 60 s bound. The wait keeps it from competing with the work right after a
+     *  switch (restores, the Auto sweep's MATERIALIZE-APP). */
     static final long PLAN_FIRST_DELAY_MS = 10 * 60 * 1000L;
     /** The next check after one whose GET-ENTITLEMENT answered. */
     static final long PLAN_RECHECK_MS = 24 * 60 * 60 * 1000L;
-    /** The next check after one whose GET-ENTITLEMENT did not answer (it can queue behind a restore and miss its bound). */
+    /** The next check after one whose GET-ENTITLEMENT did not answer (the gateway round trip and the walk of
+     *  the stored parts can miss the 60 s bound). */
     static final long PLAN_RETRY_MS = 60 * 60 * 1000L;
 
     /** ProfileActivity.entitledFrom's rule: the entitled= value of an OK GET-ENTITLEMENT reply, else -1. */

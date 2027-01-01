@@ -95,6 +95,17 @@ public class UnarchiveService extends Service {
      *  that item's group between members (materializeLocked). A tap and a remembered tap never set it: their group is
      *  never held. Written and read under MAT_LOCK, like matEnd. */
     private static boolean matHoldable;
+    /** NWP-20270107-08: the Auto loop's estimate state, or null outside it. Used by the sweep thread only: sweepAuto
+     *  sets it before the loop and clears it after, and sweepHeld reads it while matHoldable. */
+    private static SweepPass sweepPass;
+    private static final class SweepPass {
+        final SweepEstimate.Plan plan;
+        final long card;
+        /** The app the loop is at, and when the sweep first held MAT_LOCK for it (elapsedRealtime); 0 before that. */
+        int index;
+        long start;
+        SweepPass(SweepEstimate.Plan plan, long card) { this.plan = plan; this.card = card; }
+    }
     /** NWP-20261203-03: the thread running the current Auto sweep pass, or null when no sweep runs. Set at the top of
      *  each pass of sweepAutoJoined's loop (sweepPassBegin) and cleared in its outer finally (sweepPassEnd), both under
      *  the SweepStall class monitor, with the pass's SweepStall.reset. A step mark (step) counts only on it, so a tap on
@@ -138,6 +149,11 @@ public class UnarchiveService extends Service {
      *  sweep does not fetch them again. RAM only, in this session's chooser process; never written to disk. A process
      *  restart forgets it: the cost is one more download, refused again before the install. */
     static final java.util.Set<String> OLDER_COPY = java.util.concurrent.ConcurrentHashMap.newKeySet();
+    /** NWP-20270107-36 (h55 #4): the apps MATERIALIZE-APP refused this session because the sign-in could not park their
+     *  data (ERR-UNPARKED), and the apps that need one. The sweep leaves them out, with no notice and no retry. An
+     *  install does not clear it: roamd's list stands until the next sign-in. RAM only, in this session's chooser
+     *  process; a process restart forgets it, and the daemon refuses again before it downloads anything. */
+    static final java.util.Set<String> OD_UNPARKED = java.util.concurrent.ConcurrentHashMap.newKeySet();
     /** NWP-20261120-44: the last installApks call's PackageInstaller status message, null when it had none. Read by
      *  materializeLocked right after its own installApks call, both under MAT_LOCK. */
     private volatile String lastInstallMsg;
@@ -562,6 +578,14 @@ public class UnarchiveService extends Service {
                         dn.setDaemon(true);
                         dn.start();
                     } catch (Throwable t) { android.util.Log.w("NowhereChooser", "discard notice start", t); }
+                    // NWP-20270107-03: the card for a dropped home-screen shortcut that the last save put back, or could not.
+                    // Its own daemon thread, as the skip notice below: it waits for the sweep's card decision.
+                    try {
+                        final android.content.Context hrCtx = getApplicationContext();
+                        Thread hr = new Thread(() -> HomeRowsNoticeActivity.check(hrCtx, LandingQueue.DECIDE_MS), "nowhere-home-rows");
+                        hr.setDaemon(true);
+                        hr.start();
+                    } catch (Throwable t) { android.util.Log.w("NowhereChooser", "home rows notice: not started"); }
                     try {
                         final android.content.Context appCtx = getApplicationContext();
                         Thread sn = new Thread(() -> SkipNoticeActivity.check(appCtx), "nowhere-skip-notice");
@@ -1319,6 +1343,12 @@ public class UnarchiveService extends Service {
                 pkg -> odRestored(ctx, pkg),
                 placeholder, ride::contains,
                 retry, groupDeps, alone);
+        // NWP-20270107-36: every reader of this list leaves these apps out; the restore-only retries are not touched.
+        int all = work.size();
+        boolean left = work.removeAll(OD_UNPARKED);
+        alone.removeAll(OD_UNPARKED);
+        if (log && left) android.util.Log.i("NowhereChooser", "#130 sweep: " + (all - work.size())
+                + " app(s) left out this session: the sign-in could not park their data, or that of an app they need (NWP-20270107-36)");
         if (log) {
             for (String pkg : retry) android.util.Log.i("NowhereChooser", "#130 sweep: " + pkg + " is installed and its"
                     + " restore is unconfirmed -- restore-only retry, never a reinstall (NWP-20261012-04)");
@@ -1879,12 +1909,13 @@ public class UnarchiveService extends Service {
         // NWP-20261227-30: the landing value before the Resume arm. Only the landing pass sends a card note, except
         // "resumed", which any pass sends when its Resume arm runs.
         final boolean landingPass = landing;
-        // NWP-20261230-26 (docs/product-decisions.md 2026-12-12): this profile's measured time per app, read once per
-        // sweep from the sealed CE file (never nowhere-prefs, never a server). Each ok app adds its ms; the card's
-        // estimate is apps left times this phone's samples (SweepEstimate).
+        // NWP-20270107-08 (docs/product-decisions.md 2026-12-24): what each app took the last time this sweep installed it
+        // on this phone, read once per pass from the sealed CE file (never nowhere-prefs, never a server). Each app that
+        // installs stores its new time; the card's estimate adds up the times read here (SweepEstimate).
         final String timingDevice = SweepEstimate.device(android.os.Build.DEVICE);
-        final File timingFile = new File(getFilesDir(), "nowhere-timings");
+        final File timingFile = new File(getFilesDir(), "nowhere-app-times");
         String timings = readSweepTimings(timingFile);
+        SweepEstimate.Plan plan = SweepEstimate.plan(timings, timingDevice, work, null);
         // NWP-20261201-13: a Resume continues its card, so it shows no new one.
         long resumed = SweepHold.takeResumed();
         long card = 0;
@@ -1895,9 +1926,13 @@ public class UnarchiveService extends Service {
         }
         if (resumed != 0L) { // NWP-20261227-30: any pass whose Resume arm ran
             String[] resumedRows = LandingLine.Sweep.pkgs(card);
+            // NWP-20270107-08: a Resume's middle time counts the card's rows too, with the apps that landed before it.
+            // The card is told again: a pause inside a busy retry left the estimate of a running app, and cardResumed's
+            // broadcast can draw that one. Before the note, which can wait on the daemon.
+            plan = SweepEstimate.plan(timings, timingDevice, work, resumedRows);
+            publishEstimate(card, plan, 0, SweepEstimate.NONE_RUNS);
+            tellCard();
             landingCardNote("resumed", resumedRows == null ? 0 : resumedRows.length);
-            // NWP-20261230-26: the resumed card's estimate starts again from now.
-            publishEstimate(card, SweepEstimate.history(timings, timingDevice), work.size());
         }
         // NWP-20261208-23: the waiting card the switch-landing showed, taken by the landing pass only. Adopted below when
         // its rows are the same, else dropped.
@@ -1915,14 +1950,14 @@ public class UnarchiveService extends Service {
                 if (waitCard != 0L && LandingLine.Sweep.waiting(waitCard)
                         && LandingLine.sameRows(LandingLine.Sweep.pkgs(waitCard), cardRows)) {
                     card = waitCard; // the waiting card becomes the running card: no second card
-                    publishEstimate(card, SweepEstimate.history(timings, timingDevice), work.size()); // NWP-20261230-26
+                    publishEstimate(card, plan, 0, SweepEstimate.NONE_RUNS); // NWP-20270107-08
                     LandingLine.Sweep.go(waitCard);
                     tellCard();
                     landingCardNote("adopted", cardRows.length);
                 } else {
                     if (waitCard != 0L) { LandingLine.Sweep.drop(waitCard); tellCard(); }
                     card = LandingLine.Sweep.begin(cardRows);
-                    publishEstimate(card, SweepEstimate.history(timings, timingDevice), work.size()); // NWP-20261230-26
+                    publishEstimate(card, plan, 0, SweepEstimate.NONE_RUNS); // NWP-20270107-08
                     startActivity(new Intent(this, LandingNoticeActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                             .putExtra(LandingNoticeActivity.EXTRA_COUNT, cardRows.length)
                             .putExtra(LandingNoticeActivity.EXTRA_PKGS, cardRows)
@@ -2004,6 +2039,9 @@ public class UnarchiveService extends Service {
             // NWP-20261118-05: this app's retries of a busy worker lane and their total wait; appT0 is when it started.
             int busyTries = 0;
             long busyWaited = 0, appT0 = 0;
+            final SweepPass pass = new SweepPass(plan, card); // NWP-20270107-08
+            sweepPass = pass;
+            try { // clears sweepPass on every way out; the loop keeps its indent
             for (int i = 0; i < work.size(); i++) {
                 // NWP-20270104-02: between two apps (never before the first, never inside a busy retry), wait while the
                 // phone is hot; the sign-out, abandon and Pause/Stop checks below run after the wait.
@@ -2047,6 +2085,7 @@ public class UnarchiveService extends Service {
                 boolean ok = false;
                 String end; // assigned in the try and in the catch: a catch that sets nothing does not compile
                 if (busyTries == 0) appT0 = android.os.SystemClock.elapsedRealtime(); // the ms cover its retries too
+                if (busyTries == 0) { pass.index = i; pass.start = 0L; } // NWP-20270107-08: sweepHeld sets the start
                 // NWP-20261113-17: MAT_LOCK is reentrant. Held across the call and the read of matEnd, so a tap cannot
                 // overwrite matEnd in between.
                 step(SweepStall.LOCK, i + 1, work.size());
@@ -2086,14 +2125,16 @@ public class UnarchiveService extends Service {
                 // package. Sent after the unlock, so a slow reply never holds a tap back.
                 step(SweepStall.REPORT, i + 1, work.size());
                 long appMs = android.os.SystemClock.elapsedRealtime() - appT0;
+                // NWP-20270107-08: the app's own time, from the sweep's first hold of MAT_LOCK for it; 0 when it never held it.
+                long heldMs = pass.start == 0L ? 0L : android.os.SystemClock.elapsedRealtime() - pass.start;
                 String req = SweepOutcome.request(i + 1, work.size(), end, appMs);
                 if (req != null) DaemonSocket.roundTrip(req, 5000);
                 SweepHealth.advance(android.os.SystemClock.elapsedRealtime()); // NWP-20261227-08: an app's outcome
-                // NWP-20261230-26: an ok app adds its ms to this phone's history (a failed or busy-retried app adds
-                // nothing), then the card's estimate for the apps left is published BEFORE the outcome is recorded, so
-                // the card's ACTION_APP sync reads it.
-                if (ok) timings = recordSweepTiming(timingFile, timings, timingDevice, appMs);
-                publishEstimate(card, SweepEstimate.history(timings, timingDevice), work.size() - i - 1);
+                // NWP-20270107-08: an app this sweep installed stores its time for this phone (`already`, `restore-only` and
+                // every failure store nothing), then the card's estimate for the apps after it, none running, is
+                // published BEFORE the outcome is recorded, so the card's ACTION_APP sync reads it.
+                if (SweepOutcome.INSTALLED.equals(end)) timings = recordSweepTiming(timingFile, timings, timingDevice, pkg, heldMs);
+                publishEstimate(card, plan, i + 1, SweepEstimate.NONE_RUNS);
                 // NWP-20261126-05: the landing card ticks this app off (a failed app stays "coming back"). The package
                 // rides this package-local broadcast only, never the daemon's request above. Recorded first (RF-002).
                 LandingLine.Sweep.outcome(card, pkg, ok);
@@ -2123,6 +2164,7 @@ public class UnarchiveService extends Service {
                     break;
                 }
             }
+            } finally { sweepPass = null; } // NWP-20270107-08
             queued.removeAll(work); // NWP-20261210-20: every exit above took the rest(work, ...) claims back already
         } finally {
             qDrop(queued); // NWP-20261210-20: the sweep's claim on what it did not run; a finished member is untouched
@@ -2130,9 +2172,8 @@ public class UnarchiveService extends Service {
         }
         android.util.Log.i("NowhereChooser", "#130 sweep done: " + done + "/" + work.size() + " materialised"
                 + (failed > 0 ? " (" + failed + " failed -- tap still works)" : ""));
-        // NWP-20261230-26: the sample count only, never an app or a time.
-        android.util.Log.i("NowhereChooser", "#130 sweep: " + SweepEstimate.history(timings, timingDevice).size()
-                + " timing sample(s) for this phone");
+        // NWP-20270107-08: how many of the pass's apps had a stored time when it started; never an app or a time.
+        android.util.Log.i("NowhereChooser", "#130 sweep: " + plan.timed() + " app(s) had a stored time for this phone");
         // NWP-20261201-13: only a pass that left apps not started is paused or stopped: one that finished every app ends.
         // CONTINUE: a by-hand start ended the pause before this point, and the next pass takes the card, so it stays open.
         SweepHold.Close close = SweepHold.close(card, cut);
@@ -2195,6 +2236,8 @@ public class UnarchiveService extends Service {
         }
         // NWP-20261208-17: an app that failed and was installed by hand before the pass ended is not a failure
         // (backlog section C, "The Auto sweep's failed-apps notice counts an app the user installed by hand ...").
+        // NWP-20270107-36: nor is an app whose data the sign-in could not park, or one that needs it: no notice.
+        hardFailedPkgs.removeAll(OD_UNPARKED);
         java.util.List<String> stillFailed = SweepFailNotice.stillMissing(hardFailedPkgs, p -> hasInstalledCode(p));
         int hardFailed = stillFailed.size();
         if (hardFailed < hardFailedPkgs.size()) android.util.Log.i("NowhereChooser", "#130 sweep: "
@@ -2351,6 +2394,7 @@ public class UnarchiveService extends Service {
         try {
             matEnd = SweepOutcome.ERROR; // NWP-20261113-17: an exit that records nothing reads `error`
             matRan = true; // NWP-20261210-20: only the declined ask clears it
+            if (matHoldable) sweepHeld(); // NWP-20270107-08: the sweep holds MAT_LOCK for this app: its time starts
             // placeholder=true: every caller holds one (a tap's unarchive) or a sweep work item, which pendingAutoApps
             // admitted with a placeholder, or with neither it nor code and no entry point to ride (NWP-20261207-07):
             // true makes that orphan AUTO_INSTALL, a fresh install as a dep's is. It is only read when there is no code.
@@ -2515,6 +2559,7 @@ public class UnarchiveService extends Service {
                         "abort materialise of " + pkg + ": dep " + dep + " failed -- leaving the placeholder for a retry");
                 // NWP-20260822-12: this group is abandoned -- drop its whole remaining membership, or the total
                 // keeps counting apps that are never coming, which is the same lie in a different disguise.
+                if (OD_UNPARKED.contains(dep)) OD_UNPARKED.add(pkg); // NWP-20270107-36: an app that needs it stays out too
                 qDrop(group);
                 if (depBusy) { matEnd = SweepOutcome.BUSY; return false; } // NWP-20261118-05: the lane was busy, nothing ran
                 matEnd = SweepOutcome.FETCH_FAILED; // NWP-20261113-17: a dependency did not land
@@ -2817,7 +2862,7 @@ public class UnarchiveService extends Service {
     private void cardEnded(long card) { LandingLine.Sweep.end(card); tellCard(); }
     private void cardResumed(long card) { LandingLine.Sweep.resume(card); tellCard(); }
 
-    /** NWP-20261230-26: the sweep timings file's text, "" when it is missing or unreadable. */
+    /** NWP-20270107-08: the app times file's text, "" when it is missing or unreadable. */
     private static String readSweepTimings(File f) {
         try {
             return new String(java.nio.file.Files.readAllBytes(f.toPath()), java.nio.charset.StandardCharsets.UTF_8);
@@ -2826,10 +2871,10 @@ public class UnarchiveService extends Service {
         }
     }
 
-    /** NWP-20261230-26: add one ok app's ms to the history and rewrite the file (a temp file, then a rename). Returns
+    /** NWP-20270107-08: store one installed app's ms and rewrite the file (a temp file, then a rename). Returns
      *  the new text, which the sweep keeps even when the write fails; a failure never changes the app's outcome. */
-    private static String recordSweepTiming(File f, String text, String device, long ms) {
-        String next = SweepEstimate.record(text, device, ms);
+    private static String recordSweepTiming(File f, String text, String device, String pkg, long ms) {
+        String next = SweepEstimate.record(text, device, pkg, ms);
         File tmp = new File(f.getPath() + ".tmp");
         try {
             java.nio.file.Files.write(tmp.toPath(), next.getBytes(java.nio.charset.StandardCharsets.UTF_8));
@@ -2842,11 +2887,21 @@ public class UnarchiveService extends Service {
         return next;
     }
 
-    /** NWP-20261230-26: publish the card's estimate for {@code appsLeft} apps from {@code samples}; none without a
-     *  card, without samples or with no app left. */
-    private static void publishEstimate(long card, java.util.List<Long> samples, int appsLeft) {
+    /** NWP-20270107-08: publish the card's estimate for the plan's apps from index {@code from}, the first of them
+     *  running since {@code startAt} (SweepEstimate.NONE_RUNS: none runs); nothing without a card. */
+    private static void publishEstimate(long card, SweepEstimate.Plan plan, int from, long startAt) {
         if (card == 0L) return;
-        SweepEstimate.publish(card, SweepEstimate.range(samples, appsLeft), android.os.SystemClock.elapsedRealtime());
+        SweepEstimate.publish(card, plan, from, startAt);
+    }
+
+    /** NWP-20270107-08: the Auto loop holds MAT_LOCK for its app (materializeAndInstall, under matHoldable). The first
+     *  hold starts the app's time and the card's estimate runs; a busy retry finds the start set and keeps it. */
+    private void sweepHeld() {
+        SweepPass p = sweepPass;
+        if (p == null || p.start != 0L) return;
+        p.start = android.os.SystemClock.elapsedRealtime();
+        publishEstimate(p.card, p.plan, p.index, p.start);
+        tellCard();
     }
 
     /** NWP-20261201-13: a sweep that stops on a busy remembered tap puts a waiting Resume back to paused, so its card
@@ -2969,6 +3024,7 @@ public class UnarchiveService extends Service {
                     }
                     continue;
                 }
+                if (OdUnparked.refused(line)) OD_UNPARKED.add(pkg); // NWP-20270107-36: a tap, a sweep item or a group's dep
                 return line; // the single final reply ("OK <pkg>" | NONE | LOCAL | ERR-*)
             }
         } catch (Throwable t) {

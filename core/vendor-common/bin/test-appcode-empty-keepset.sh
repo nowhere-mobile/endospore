@@ -77,6 +77,7 @@ STUBS
     printf 'timeout(){ shift 3; "$@"; }\n'
     printf 'keystore_register_all(){ :; }; appcode_pm_snapshot(){ :; }; _ms(){ echo 0; }; _apps_stage_prog(){ :; }\n'
     printf 'live_code_dir(){ [ -d "$T/apk/$1" ] && echo "$T/apk/$1"; return 0; }\n'
+    printf 'live_code_ver(){ _lcv_dir=""; _lcv_vc=""; [ ! -d "$T/apk/$1" ] || _lcv_dir="$T/apk/$1"; return 0; }\n'
     printf 'stage_live_apks(){ cp "$1"/*.apk "$2"/ && (cd "$1" && ls *.apk | tr "\\n" " "); }\n'
     printf 'stage_keep_mtimes(){ :; }\n'
     printf '%s\n' "$FUNCS"

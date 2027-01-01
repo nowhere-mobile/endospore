@@ -73,14 +73,14 @@ S3_SECRET_KEY=__PROVISION_ME__
 #NOWHERE_OS_AGREEMENT=draft
 
 
-# --- Multi-device (#91). Both default OFF and are enabled PER DEVICE, so a rollout is a conf edit rather
-# --- than a build. They are independent: #apps is account-shared whatever the first one says.
+# --- Multi-device (#91). Two independent switches, read per device: #apps is account-shared whatever the
+# --- first one says.
 #
-# NOWHERE_MULTIDEVICE=1 turns on the per-unit head model (slice 3): this device seals app data to its OWN
-# head instead of the single account head, so two phones signed into one profile stop overwriting each
-# other. The account head stays as the identity anchor and as the source a not-yet-sealed device adopts
-# from. Read by the login daemon, roamd and mediad, which MUST agree -- so set it here, not per-process.
-#NOWHERE_MULTIDEVICE=1
+# NOWHERE_MULTIDEVICE -- REJECTED 2026-09-08 (docs/product-decisions.md): LEAVE IT OFF. 1 gives each phone a head
+# of its OWN for app data (slice 3), and then an idle phone's data is deleted while the account is paid
+# (docs/backlog.md section H). Two phones on one profile are the work of NOWHERE_CONVERGE. The login daemon, roamd
+# and mediad read it and MUST agree. Taking the code out is a row in docs/backlog.md section B.
+#NOWHERE_MULTIDEVICE=0
 #
 # NOWHERE_CARRY_ESSENTIAL -- ON BY DEFAULT since NWP-20261118-10 (DECIDED 2026-10-30, h48 #2: the #apps per-app
 # index comes from this flag); NOWHERE_CARRY_ESSENTIAL=0 switches it off. It turns on the #apps cross-lineage

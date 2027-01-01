@@ -35,10 +35,10 @@ func recMintClear(bare, pass, kind string) {
 	}
 }
 
-// recMintMark writes a marker after its base table was written, with NOWHERE_CONVERGE=1 only. A marker that did not
+// recMintMark writes a marker after its base table was written, while the records merge only (recOn). A marker that did not
 // write is removed: it is the chooser's only permission to write to a provider.
 func recMintMark(bare, pass, kind string) {
-	if convergeMode() != cvOn {
+	if !recOn() {
 		return
 	}
 	f := recBaseFile(bare, pass, kind)

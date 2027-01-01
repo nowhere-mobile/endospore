@@ -283,7 +283,7 @@ func recPlanSigninRecord(out io.Writer, kind, bare, pass string, mk []byte, rows
 	}
 	recWirePlanFiles(plan) // a plan is this sign-in's or none
 	os.Remove(key)         // a key is this sign-in's or none
-	if convergeMode() != cvOn {
+	if !recOn() {
 		return
 	}
 	if publishReceiptFile(key, mk) != nil { // the record save reads the key here: it makes no store read

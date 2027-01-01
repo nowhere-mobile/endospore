@@ -1,6 +1,6 @@
 # Endospore VENDOR policy (NWP-20261116-37), wired by inject-product.sh as
 # BOARD_VENDOR_SEPOLICY_DIRS += vendor/endospore/sepolicy_vendor ONLY on a device whose generated vendor policy
-# declares mediadrm_vendor_data_file (every Pixel Endospore builds: lynx, husky/shiba, tegu, stallion, frankel).
+# declares mediadrm_vendor_data_file. inject-product.sh prints for each phone whether it wired this directory.
 # A vendor policy that names a type the device does not declare fails the build, so the wiring checks first.
 #
 # Puts the device DRM store type into the public attribute vendor/endospore/sepolicy_public declares. That is the

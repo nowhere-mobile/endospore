@@ -216,9 +216,8 @@ func repointScopes(base, name string, idx map[string]scopeRec, newpass string, d
 			// re-seal carried with it.
 			nv = &vault{V: 1, Slots: []keyslot{{Kind: "se", Wrapped: wrap(kekSE(scoped, newpass, se), scopeKey)}},
 				Manifest: manifest, History: ov.History, Version: ov.Version + 1, Hardened: true}
-			signVault(nv, scopeKey)
 		}
-		vh := postBlob(base, serializeVault(nv))
+		vh := postBlob(base, mustVaultBlob(nv, scopeKey, scoped, newpass))
 		putRef(base, newRef, vh)
 		written[newRef] = vh
 		// Observed: this arm ran because getRef returned a head and we opened it. That is the observation

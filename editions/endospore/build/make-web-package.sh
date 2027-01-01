@@ -188,6 +188,15 @@ case "$DEVICE" in
   lynx)     LABEL="Pixel 7a"  ;;
   tegu)     LABEL="Pixel 9a"  ;;
   frankel)  LABEL="Pixel 10"  ;;
+  mustang)  LABEL="Pixel 10 Pro XL"  ;;
+  blazer)   LABEL="Pixel 10 Pro"  ;;
+  komodo)   LABEL="Pixel 9 Pro XL"  ;;
+  caiman)   LABEL="Pixel 9 Pro"  ;;
+  tokay)    LABEL="Pixel 9"  ;;
+  shiba)    LABEL="Pixel 8"  ;;
+  akita)    LABEL="Pixel 8a"  ;;
+  panther)  LABEL="Pixel 7"  ;;
+  cheetah)  LABEL="Pixel 7 Pro"  ;;
   stallion) LABEL="Pixel 10a" ;;
   husky)    LABEL="Pixel 8 Pro" ;;
   *) echo "[web-package] no display label for '$DEVICE' -- add one line to the case in $0. Deliberate hard stop: the label prints on the public install page." >&2; exit 1 ;;

@@ -540,6 +540,30 @@ func TestColdResumeEarlyRefusalConsumesTheNFCStash(t *testing.T) {
 	}
 }
 
+// NWP-20270107-26: a cold lock whose Android user is gone parks nothing. The right entry got WRONGPASS there, because
+// the worker cannot open a user that does not exist; now it gets NONE, as GET-COLDLOCK does, before any worker call.
+func TestColdResumeOfAGoneUserAnswersNone(t *testing.T) {
+	l := crLock(t, crKind{name: "plain"})
+	f := &crFake{mode: "keyguard", keyguard: l.keyguard}
+	crStartFake(t, l.dest, f)
+	usersWith(t, "7") // the users dir exists, user 10 does not
+	nfc := plantFile(t, l.dest, nfcHmacStash(true))
+	if got := crResume(t, l.dest, crPass); got != "NONE" {
+		t.Fatalf("a resume of a gone user got %q, want NONE", got)
+	}
+	if ops := f.snapshot(); len(ops) != 0 {
+		t.Errorf("worker ops ran for a gone user: %v", ops)
+	}
+	if _, err := os.Stat(nfc); !os.IsNotExist(err) {
+		t.Errorf("the NFC stash survived the refused resume (err %v)", err)
+	}
+	crAssertUntouched(t, l)
+	usersWith(t, "7", "10")
+	if got := crResume(t, l.dest, crPass); got != "OK 10" {
+		t.Fatalf("control: with the user there the resume got %q, want OK 10", got)
+	}
+}
+
 // R9. The key hmac is read only for a KEYED marker. A stray value in the environment on a keyless one used to
 // change the credential, so the owner's correct passphrase was refused.
 func TestColdResumeIgnoresAStrayHmacOnAKeylessMarker(t *testing.T) {

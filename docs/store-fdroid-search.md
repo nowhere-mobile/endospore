@@ -1,218 +1,215 @@
-# Store installs any F-Droid app — build plan (DIA-20260731)
+# nApps: search and install F-Droid apps
 
-**Goal.** The Nowhere store ("Get apps") lets a user **search and install any F-Droid app**, on-device, through
-the privileged store install path — not just the ~12 curated/featured entries. F-Droid itself stays **browse-only**
-(it can't install on this OS: device policy `no_install_unknown_sources` + GrapheneOS
-`persist.allow_unknown_system_app_updates`). The store is the one privileged installer.
+**Built.** nApps, the store app on the phone, searches F-Droid's catalog and installs an app from it for the signed-in
+user. The search runs on the phone, in a signed copy of F-Droid's index. No F-Droid client is bundled (removed
+2026-08-01).
 
-This plan is the output of a 4-facet design pass + a 2-lens adversarial review (both reviewers: *sound with
-fixes*). Every fix below is folded in.
+The code: the index and the search in `core/agent/index.go`, its signing key in `core/agent/index_key.go` and
+`index_key_fetch.go`, the download in `core/agent/catalog.go`, the screen in `core/napps`, the installation in
+`StoreService` and `StoreInstaller` of `core/chooser`, and the job that makes the index in
+`core/vendor-common/prebuilts` (`trim-fdroid-index.py`, `build-icon-pack.py`, `publish-fdroid-index.sh`). Comments in
+the code call that job "Phase A" and the daemon's part "Phase B".
 
-## Architecture (decided)
+## What leaves the phone
 
-- **On-device search + install.** Our servers never learn *what* a user installs — search and install run on the
-  device against a local index.
-- **Trimmed, Nowhere-signed F-Droid index** (~5–10 MB). It reuses the **existing `catalog`/`catalogEntry`/
-  `catalogAPK` structs** (`catalog.go:53-73`) — one APK per entry, `source:"fdroid"` — so `verifyCatalogSig`,
-  `fetchAndVerify`, `findCatalogEntry`, and the roamd `stageapp` install path all work unchanged. Two deltas vs
-  `catalog.json`: serialize **compact** (indent=2 over ~4000 apps blows past 10 MB), and it's a **distinct file**
-  (`index.json`) so the cheap ~12-entry storefront landing never pays the 10 MB parse.
-- **Baked snapshot in `/system`** (offline baseline, amnesia-proof, instant first search — the index is fetched
-  **lazily on search, never at login**) + a **lazy signed `/data` refresh** (fresh URLs so aged-out apps don't 404).
-  **No hard WiFi gate** (would lock out mobile-only roaming users); ~~soft pref + one-time metered heads-up instead.~~ *(Superseded 2026-10-20 (Q079): the refresh follows the profile's existing "Download over mobile data" switch, with a conditional GET; no separate pref and no heads-up; see `docs/product-decisions.md`, "sixteen recommendations accepted — Play's download cache does not roam; profile presets ...".)*
+- **The search text stays on the phone.** nApps has no network permission. It asks the chooser, the chooser asks the
+  login daemon, and the daemon searches its own copy of the index.
+- **The index is one public file**, the same for every phone. nApps asks for a newer one when it opens (see "Refresh and
+  rollback").
+- **An app comes straight from its repository**: f-droid.org, or a vendor's own. That server sees the network address of
+  the request and which file is asked for. Before the download the phone asks our gateway for the profile's storage plan
+  and reads the profile's own records in the store, to see whether the app fits. No request to our servers names the app.
+- **Icons.** An app that only the index has gets its icon from a pack on the phone. If the pack has none, the row shows
+  no icon; it is never fetched. The curated list, with which nApps opens, is different: its icons are addresses on
+  f-droid.org, and the daemon fetches the icon of each listed app that is not installed.
 
-## Trust model (corrected by review — these are load-bearing)
+## The index
 
-1. **Pin F-Droid's repo cert — MANDATORY.** `curate-catalog.py` currently fetches `index-v2.json` over bare TLS
-   with no repo-signature check (`curate-catalog.py:21-30`). Tolerable for 12 hand-checked apps; **unacceptable**
-   once an automated job mirrors ~4000. The trim job must fetch `entry.jar`, verify its JAR signature against
-   F-Droid's **pinned repo signing-cert SHA-256** (`jarsigner -verify -strict`), and only then trust the index it
-   points at. **Gate the whole feature on this** — do not ship TLS-only. *(Pin value must be sourced from
-   `fdroidserver`/the F-Droid client, not asserted from memory.)*
-2. **Separate index-signing key** (`indexPubKey`), NOT the catalog key. Domain separation: the online index key is
-   used by an automated job (larger blast radius); a leak must **not** be able to forge a `/system` catalog
-   override. Add `indexPubKey` + `verifyIndexSig` in `catalog.go`; `catalogPubKey`/`verifyCatalogSig` stay
-   catalog-only. Chester holds both private keys.
-3. **SSRF allow-list.** `fetchAndVerify` (`catalog.go:173-184`) and `handleFetchIcon` (`catalog.go:312-336`) GET
-   arbitrary URLs. Enforce `https://` + an `f-droid.org`/configured-mirror **host allow-list** at **both** trim time
-   (reject any entry whose url/iconRef leaves the pinned base) and daemon fetch time.
-4. **Per-app sha256 + REQUIRED signer.** `signingCert` is `omitempty` and `installStagedApk` **skips** the signer
-   gate when empty (`ProfileActivity.java:4686-4691`). In `--all` trim mode, **skip (fail-closed) any entry lacking
-   a 64-hex `signingCert`**; add a test asserting every emitted entry carries one.
-5. **Honest guarantee.** We guarantee **integrity + provenance** (right bytes, claimed signer) — **not app safety,
-   not in-session data protection.** A malicious installed app runs in the roamed user *with the restored real
-   profile* (contacts, tokens). The doc + UI must say so, and label index apps **"not curated by Nowhere"** vs the
-   vetted featured set.
+- **Two copies.** The system image carries a signed index and an icon pack (`/system/etc/nowhere/`), so the first search
+  works without a network. A newer index goes to `/data/nowhere/index.json`. The icon pack changes only with the image.
+- **One entry per app**, in the format of the curated catalog: label, short description, category, version, size,
+  address and SHA-256 of the APK, the SHA-256 of its signing certificate, the lowest Android version it needs, its
+  processor types and F-Droid's anti-feature flags.
+- **Which version.** The highest version code wins. Among files with the same code, one without native code wins, then
+  an arm64 one. A gap: some apps have one file per processor type, each with its own version code. The entry then names
+  the file with the highest code. When that is not the arm64 file, nApps calls the app not built for this phone,
+  although F-Droid has a file that is.
+- **Vendor repositories** (decided 2026-12-01): repositories that the maker of an app runs, each added by its own
+  decision when somebody asks for one of its apps, and never an aggregator. `fdroid-vendor-repos.txt` lists them; today
+  it has one, Bitwarden's. Each is checked against its own pinned certificate. One that fails, or whose index is over 90
+  days old, is left out, and the rest goes on. When F-Droid's main repository has the same app, that entry stays.
+- **The curated list** is a second, small catalog: 11 apps in `core/vendor-common/etc/catalog.json`, signed with its own
+  key. When an app is in both, the curated entry wins.
+- **Numbers.** The first index (2026-07-31) had 4,112 apps in 2.7 MB, and the first icon pack 3,703 icons in 9.9 MB. The
+  index published on 2026-12-14 had 5,146 apps.
 
-## Components
+The daemon parses the index once and keeps it in memory, so a search is a scan in memory. It loads the index again when
+one of the files behind it changes.
 
-### Daemon (`core/agent`, Go)
-- **`index.json` / `index.json.sig`** artifact; `indexSystemPath=/system/etc/nowhere/index.json` (baked, verified
-  boot) + `indexDataPath=/data/nowhere/index.json` (refreshed, signed; durable by design: the same public file for every device, verified on every read and refused when stale). Baked seed ships in
-  `core/vendor-common/etc/`.
-- **`loadIndexBytes`** — mirror of `loadCatalogBytes` (`catalog.go:100-121`) but verified with `verifyIndexSig`
-  against `indexPubKey`, and **prefer `/data` only when its `generated` ≥ the baked `generated`** (anti-rollback;
-  read only the leading `generated` via a streaming decoder, don't full-parse to choose).
-- **In-memory parsed cache** (`getIndex()`): parse once, keyed by served-file `mtime:size`, RWMutex-guarded, busted
-  on refresh. **This is the answer to "parse 10 MB per keystroke"** — every SEARCH is a cheap in-memory scan.
-  Precompute the iconRef set so FETCH-ICON's allow-list check is O(1).
-- **`SEARCH-APPS <query>`** verb — scan the cache, rank (exact→prefix→word→substring), **cap 50 server-side**, reply
-  length-prefixed (`OK <n>\n<json>` | `NONE`), entries in `catalogEntry` shape with `apks` omitted (via a projection
-  struct — note `apks` has no `omitempty`, so a naive strip serializes `"apks":null`) but **`signingCert` kept**
-  (the client signer-pin needs it). Merge curated first (so `play`/`nowhere` apps surface), dedupe by pkg, curated
-  wins. Empty query → featured set. Sanitize query (trim/tolower/cap ~100/strip control chars). Reply carries
-  `generated` + `truncated` so the UI shows "catalog from <date>" and "showing top N".
-- **`REFRESH-INDEX`** verb — mirror `REFRESH-CATALOG`; dedicated **`indexHTTPGet` with a ~32 MiB cap** (the current
-  8 MiB `catalogHTTPGet` cap at `catalog.go:379` would silently truncate → sig fail → silent fallback). Verify sig
-  **after** download (a hostile huge blob still fail-closes). Write-guard: install only if `fetched.generated >
-  served.generated`, clamp `generated` (reject ≤0, > now+skew, or missing). Atomic write of **both** file+sig or
-  neither. ⚠ Because the guard is strict, the publisher must move `generated` whenever the content changes: it was
-  F-Droid main's own timestamp, so a vendor-only change (a repository added, a vendor app updated) never reached a
-  phone until F-Droid next published. Since `NWP-20261214-07` the trim takes its last index as `--prev` and stamps
-  a changed entry list with the publish time when main's stamp is not newer, never moving backwards
-  (`trim-fdroid-index.py`, THE STAMP). Lazy: SEARCH never blocks on refresh; the client fires REFRESH-INDEX in the background.
-- **`FETCH-APP` fallback** — `findIndexEntry` resolves an arbitrary pkg from the index (latest version). Treat a
-  requested `vc` as **advisory**: pin it if still present, else fall back to latest before `ERR-NOENTRY`. Don't have
-  the client hard-pin the *search-time* signer (a mid-session refresh can change it) — `handleFetchApp` returns the
-  resolved signer, or the gate uses the freshly-resolved entry.
-- **Compatibility** — carry `minSdkVersion` + `nativecode`/ABI in trimmed entries; filter (or label) incompatible
-  apps so a Get doesn't fail with a generic signer-mismatch error. Map PackageInstaller incompatibility → "not
-  compatible with this device."
-- **Update discovery for long-tail** — a verb that cross-references the roamed user's installed packages against the
-  cached index and returns available updates, surfaced in "Your apps" (otherwise managed updates only reach the ~12
-  featured apps).
+## Trust
 
-### Chooser (`ProfileActivity.showAppStore`, Java)
-- Search box: **debounced (~280 ms, min 2 chars)** → `SEARCH-APPS` → render via existing `renderCatalog`
-  (`ProfileActivity.java:4808`), same `catalogEntry` shape. Empty query → curated featured (GET-CATALOG).
-- Get → existing `onGetApp`/`getAppInMode`/`installStagedApk` for a non-catalog pkg (thread its fields).
-- **Icons** — cap concurrency (bounded pool), fetch **on-screen rows only**, LRU/size-bound `ICON_CACHE`
-  (`ProfileActivity.java:4573` currently spawns a thread + f-droid.org GET per not-installed row → thundering herd
-  at 50 results/keystroke). Browse-leak tradeoff is a **product decision** (below).
-- **Metered detection is client-side** (`ConnectivityManager`, the pattern already in `ChooserActivity`) — the
-  daemon *cannot* detect live metered state (no `dumpsys connectivity`; `GET-PREFETCH-METERED` only reads a stored
-  pref). ~~Soft "WiFi-only" pref + one-time metered heads-up.~~ *(Superseded 2026-10-20 (Q079): nApps reads the profile's existing mobile-data switch; see `docs/product-decisions.md`, "sixteen recommendations accepted — Play's download cache does not roam; profile presets ...".)*
-- Staleness hint ("catalog from <date>"), compatibility label, "not curated by Nowhere" badge for index apps.
+Each step checks the one before it:
 
-### Trim pipeline + build (server-side + build)
-- **`trim-fdroid-index.py`** — fetch `index-v2.json` + `entry.jar`, **verify the JAR sig vs the pinned repo cert**,
-  run `curate-catalog.py`'s `entry_for` over **all** apps (`--all` mode) + carry minSdk/ABI + require a 64-hex
-  signer, emit compact `trimmed-index.json` (schema-1 `catalog` shape), **sign with the index key**, push it to R2
-  (`publish-fdroid-index.sh R2_DEST=r2:nowhere/fdroid`). **Gateway-served** (not a public bucket): each gateway
-  pulls the signed set from R2 and serves `GET /fdroid/index.json(.sig)`, so `INDEX_URL` points at the gateway
-  (`https://api.nowhere.mobile/fdroid/index.json`); R2 stays private and `ServeContent` gives ETag/304 for free.
-  Runbook: nowhere-cloud `deploy/fdroid-index-deploy.md`. Cadence: every few hours (VM cron). Server-side
-  monitoring/alert if the cert-verify aborts or publish fails (else the index silently goes stale and devices 404).
-- **Baked snapshot** — build step drops `index.json` + `.sig` into `vendor/<edition>/etc` → `.mk`
-  `PRODUCT_COPY_FILES` to `/system/etc/nowhere/`, exactly like `catalog.json`. **Hash-pin** the fetched snapshot
-  (sha256 + generated in a committed lockfile / `.mk` stamp; CI fails if the fetched object doesn't match) so the
-  `/system` image stays **reproducible** for the GPL full-source release. Refresh the baked baseline each OS release.
-- **Config** — ✅ `nowhere_login.sh` now exports **both** `INDEX_URL` and `CATALOG_URL` (was a dead bug: it exported
-  only `S3_*`/`GATEWAY_URL`, so a conf-set URL silently did nothing). ✅ Both documented in `nowhere.conf.example`
-  (commented template — real values provisioned out-of-band). ✅ The chooser fires `REFRESH-INDEX` on an independent
-  thread when the store opens (`showAppStore` → `refreshIndex()`), so `/data` freshens lazily without blocking search. *(Stale by 2026-10-20: `showAppStore` is gone and nothing calls `REFRESH-INDEX`; the 2026-10-20 decision (Q079) re-wires it in nApps; see `docs/product-decisions.md`, "sixteen recommendations accepted — Play's download cache does not roam; profile presets ...".)*
-  ✅ Gateway route + pull tooling landed in nowhere-cloud (`GET /fdroid/{name}` #112 + `deploy/nowhere-fdroid-sync.*`
-  + `deploy/fdroid-index-deploy.md` #113). Operational remainder (infra, Chester): configure the rclone R2 remote,
-  add the build-VM publish cron, and enable the gateway `nowhere-fdroid-sync.timer`. If `index.json(.sig)` is ever
-  committed, add `*.sig -text` to `.gitattributes` (a raw 64-byte sig can contain a CRLF pair `eol=lf` would corrupt).
+1. **F-Droid.** `trim-fdroid-index.py` checks the signature of F-Droid's `entry.jar`, and that its certificate is the
+   one pinned in the script. The certificate is self-signed, so the pin carries the trust, not a certificate authority.
+   `entry.jar` names the SHA-256 of the full index; a file with another one is refused. `curate-catalog.py`, which makes
+   the curated list, has the same check since 2026-10-20 (`NWP-20261030-06`). The entries in the list are older than
+   that: they were read over HTTPS, without the check.
+2. **The trim.** It drops an app whose entry names no signing certificate, is not exactly one APK file, or has an
+   address outside its own repository.
+3. **Our signature.** The trimmed index is signed with the index key (`indexPubKey`). The daemon checks the signature
+   each time it loads the file. The icon pack is signed too; the phone trusts it as part of the verified system image
+   and does not check that signature.
+4. **The app.** The daemon compares the SHA-256 of the downloaded APK with the entry. Then the chooser compares the
+   APK's signing certificate with the entry, before the installation starts. An entry without a certificate is refused
+   before the download (decided 2026-10-20, `NWP-20261030-04`).
 
-## Amnesia interaction
-- Baked baseline on read-only `/system` → **cold-boot, offline search works**.
-- Refresh cache on `/data` → wiped per power-off → re-refreshed per warm session (small pull). **No persistent
-  rollback high-water mark** — mitigate by clamping `generated` + rejecting a missing `generated` (freshness is
-  load-bearing); document the residual honestly.
-- **Metered pref / one-time consent persistence** — `/data` wipe means it re-prompts every boot as designed. Either
-  seed a default via roamd (like the Aurora/F-Droid seeds) or accept the re-prompt. ~~**Decide during build.**~~ *(Moot 2026-10-20 (Q079): the switch is the per-profile `nowhere-prefetch-metered` file, which roams with the profile, so there is no device-side pref to persist; see `docs/product-decisions.md`, "sixteen recommendations accepted — Play's download cache does not roam; profile presets ...".)*
+**What this promises:** the app is the file that the index names, from the signer that it names. It does not promise
+that the app is safe. An installed app runs in the session, beside the user's restored data, with the permissions the
+user gives it. So nApps marks every app outside the curated list "Not curated by nowhere".
 
-## Failure modes
-Offline → baked snapshot. Refresh sig-fail / oversized → keep baked (fail-closed) + surface "catalog may be out of
-date." Dead baked URL (404) → refresh fixes it; a stale install fails gracefully with a clear message.
-Incompatible (minSdk/ABI) → "not compatible with this device." Empty/mismatched signer → refused.
+**Why the index has its own key.** A scheduled job signs the index, so its key is online. The key of the curated catalog
+is kept offline. A leak of the index key therefore cannot change the curated catalog.
 
-## Product decisions (DECIDED, Chester 2026-07-31)
-1. **Curation = everything, with badges.** Ship **all** ~4000 F-Droid apps. Carry F-Droid's anti-feature flags
-   (Tracking / NonFreeNet / UpstreamNonFree / Ads / KnownVuln / …) in the trimmed entry and surface them in the UI,
-   plus a **"not curated by Nowhere"** badge on every index (non-featured) app. No allow-list gate — the badge +
-   the existing `showSideloadWarning` route inform the user; they choose. True to "install any F-Droid app."
+**What a leaked index key could do.** The certificate in step 4 comes from the index itself. Whoever has the key, and
+can also put a file where the phones ask for it, could list any file under any name. That could not change a curated
+app, and it could not replace an app that is installed: Android takes an update only from the same signer.
+
+**For how long.** A baked index key rotates only with an OS update, and the refreshed index is kept on `/data` across
+power-off. So a poisoned index signed with a leaked key stays in use until a newer good index, a rollover or revocation
+object signed by the release key (next section), or an OS update with a newer baked index replaces it.
+
+### The rollover and revocation object
+
+Decided 2026-11-02 and built (`NWP-20261124-25`, `NWP-20261126-14`, `NWP-20261129-18`). One small object, signed by the
+release key, moves phones to a new index key or revokes old ones, without an OS update. A phone fetches it
+(`ref/ota/index-key`) after each completed update check.
+
+- **Format.** The line `nowhere-index-key 1`, a line with the signature in base64url, then a JSON body of at most 4 KiB:
+  `{schema: 1, seq, issued, key?, revoked?: [...]}`, with at most 16 revoked keys. A key is written in standard base64;
+  the new key must not be among the revoked ones. The signature covers `nowhere-index-key-v1\0` and the body, so a
+  release manifest or a build warning cannot pass as this object. The phone checks it before it parses the body.
+- **Replay.** `seq` must be above that of the last object the phone accepted. `issued` must be at most one day ahead of
+  the phone's clock.
+- **No expiry.** An expiry would put every phone back on the leaked key.
+- **Effect.** A new key checks the refreshed index from then on, and a copy signed with the old key is ignored. If the
+  baked key is revoked and no new key is named, the phone accepts no refreshed index. The index in the system image
+  keeps the baked key and goes on working.
+- **Damage.** The phone keeps the object and its `seq` in `/data/nowhere/index-key` and `index-key-seq`. A damaged `seq`
+  is rebuilt from the object. If both are damaged, the phone refuses every object and uses the index of the image
+  (decided 2026-11-04, `NWP-20261210-18`).
+
+## Refresh and rollback
+
+nApps asks the chooser for a refresh once each time it opens (`NWP-20261103-14`). On a metered network the chooser
+passes this on only when the profile's "Download over mobile data" switch is on. A network whose type it cannot read
+counts as metered. Nothing waits for the result, and nothing is shown.
+
+The daemon asks its gateway for `/fdroid/index.json` (or the address in `INDEX_URL`, when one is set) and names the date
+of the refreshed copy it uses, if it has one. If nothing changed, the answer is "not modified" and nothing more is
+fetched. Otherwise it fetches the index, at most 32 MiB, and its signature, and checks them before it writes them. A
+phone that has neither address keeps the index of its image.
+
+The refreshed copy on `/data` is kept across power-off, by design: it is the same public file on every phone. It is
+checked with the selected index key each time it is loaded, and ignored when it is older than the baked index. It is
+also the rollback floor: a fetched index must be newer than the one in use, at most 45 days old, and at most one day
+ahead of the phone's clock.
+
+What is left: whoever controls the download channel can feed a phone an old signed index, if it is newer than the one in
+use and at most 45 days old, or can keep every newer one away. Without a newer one the phone goes on with the index it
+has, however old that is. A factory reset puts the floor back to the baked index.
+
+A phone takes an index only when its time stamp is newer, so the stamp has to move when the content does. F-Droid's own
+stamp does not move when only a vendor repository changed. The trim therefore compares its result with its last one
+(`--prev`), and stamps a changed list with the publish time when F-Droid's stamp is not newer (`NWP-20261214-07`).
+
+On 2026-12-14 a Pixel 10 showed an index of 2026-12-13, a day newer than the newest release (build 2026121201), so a
+refresh had reached it.
+
+## Store screen (nApps, with the chooser's StoreService behind it)
+
+nApps is a package of its own. It cannot install an app or talk to the daemon; it asks the chooser's `StoreService`,
+which is behind a signature permission.
+
+- **Two lists.** A switch shows "Curated" or "All of F-Droid". From two letters on, each change of the text searches the
+  full index and the curated list together. An answer that a newer letter has overtaken is dropped.
+- **Order.** The exact name or package name comes first, then names that begin with the text, names with a word that
+  begins with it, names or descriptions that contain it, and package names or categories that contain it. The daemon
+  returns at most 50. nApps then drops a result whose name, package and category do not contain the text, so a match in
+  the description alone does not show.
+- **Status line** of a search. `Showing the top 50 matches. Refine your search to see more.` and `Catalog from <date>`,
+  the date of the index.
+- **On a row.** Size, source, "Not curated by nowhere", up to four anti-features, and "Needs a newer Android" or "Not
+  built for this phone". With one of the last two, Get reads "Not compatible with this device" and does nothing. A tap
+  on the row opens the app's page.
+- **The button.** Get; Download, for an On-demand app of this profile that is not on the phone yet (it takes the
+  profile's own copy); Update, when the listed version is newer and has the same signer; Added.
+- **Get** checks the storage plan, downloads the APK, verifies it and installs it. A notification shows the progress. An
+  app from nApps starts as Auto, unless the profile's Configuration screen says otherwise.
+- **Updates.** There is no list of available updates. An On-demand app takes a newer listed version from the same signer
+  at its next tap (`NWP-20261112-06`), which has not had its phone check.
+
+[`managed-updates.md`](managed-updates.md) describes the version pins, and
+[`app-persistence-ondemand.md`](app-persistence-ondemand.md) how a kept app comes back.
+
+Seen on a Pixel 7a: an app that only the index has was installed from nApps (build 2026082005, 2026-08-20). A broad
+search showed the top-50 line and the date, and an app with an x86_64 file was marked as not built for this phone (build
+2026101402, 2026-10-15).
+
+## Build
+
+- `publish-fdroid-index.sh` makes the set. It runs the trim and the icon pack, signs both with the index key, writes
+  `fdroid-index.lock` (the SHA-256 of the four files and the public key), and uploads the set when it has a target. It
+  refuses a key that is not the one built into the agent.
+- On Endospore, `stage-vendor.sh` puts the four files into the image. It stops the build when a file does not match the
+  lock or the lock names another key (`NWP-20261029-15`). When one of the four is missing it takes none of them: the
+  image then has no full search until its first refresh, and no icons for it.
+- On Diaspore, `diaspore.mk` copies the four files when they are in its tree, but no step of the build puts them there.
+- No lock is in the repository, so the source does not pin which index an image carries.
+- The gateway serves the index as a public static file. The phone trusts the signature, not the server.
+
+## When something fails
+
+| What happens | What the phone does |
+|---|---|
+| no network, or a refresh that fails a check | keeps the index it has; the date in the status line shows its age |
+| the image has no index and none was fetched | finds only the curated list |
+| the listed file is gone (F-Droid drops old versions) | `ERR-FETCH`; a newer index names the newer file |
+| the download gets no data for 30 seconds, or takes over 7 minutes in all | ends it, `ERR-FETCH` |
+| the file has another SHA-256 | refuses it, `ERR-UNVERIFIED` |
+| the APK has another signer | refuses it, `ERR-INSTALL` |
+| the entry names no signer, or the app would go over the storage plan | refuses it before the download, in words |
+| the user signs out during the download | stops it; nothing is installed |
+
+## Decisions
+
+**2026-07-31:**
+
+1. **Curation = everything, with badges.** Ship **all** ~4000 F-Droid apps. Carry F-Droid's anti-feature flags (Tracking
+   / NonFreeNet / UpstreamNonFree / Ads / KnownVuln / …) in the trimmed entry and surface them in the UI, plus a **"not
+   curated by Nowhere"** badge on every index (non-featured) app. No allow-list gate — the badge + the existing
+   `showSideloadWarning` route inform the user; they choose. True to "install any F-Droid app." *(As built, 2026-12-30:
+   the sideload warning is for apps from no known store and does not show for an app from nApps.)*
 2. **Icons = baked icon pack.** Bundle app icons **inside the signed `/system` artifact** so browsing reveals
-   **nothing** to f-droid.org — the privacy win. Implications to design for:
-   - **Size:** ~15–20 MB of icons on top of the ~10 MB index → **~25–30 MB baked into read-only `/system`.** Confirm
-     the partition budget. Downscale icons hard (e.g. 96×96 webp/png) and dedupe to keep it down.
-   - **Format:** icon bytes travel with the signed index (a companion signed `icons.pack` covered by the same
-     signature, or per-entry embedded — decide at build; a separate signed pack keeps the JSON parse cheap). The
-     daemon serves icons from the baked pack via FETCH-ICON (no network), so the chooser icon path is unchanged.
-   - **Refresh gap:** the baked pack covers apps **as of build time**. A brand-new app surfaced only by a `/data`
-     refresh has **no baked icon** → fall back to a generic placeholder (NOT a live fetch — that would reintroduce
-     the leak). Its icon arrives with the next OS release's baked pack. Accept the placeholder for the rare
-     brand-new-app case.
+   **nothing** to f-droid.org — the privacy win. A brand-new app surfaced only by a `/data` refresh has **no baked
+   icon** → fall back to a generic placeholder (NOT a live fetch — that would reintroduce the leak). *(As built,
+   2026-12-30: this holds for the index. The curated list's icons still come from f-droid.org, and the placeholder is an
+   empty space.)*
 
-*(Also engineering, noted: multi-APK/split-APK apps — `entry_for` emits a single base.apk; split-required apps
-would install incompletely. ~~Filter them at trim time or flag "not installable here."~~)* *(Decided 2026-10-20 (Q079): after a check of the live index the split row closes as not applicable, and `trim_entry` refuses any entry whose version record is not a single APK file; see `docs/product-decisions.md`, "sixteen recommendations accepted — Play's download cache does not roam; profile presets ...".)* *(Built NWP-20261102-14: the live index was checked 2026-10-20 -- 4766 packages, none multi-file, so the row is not applicable; `trim-fdroid-index.py` `single_apk` / skip reason `notsingleapk` fail-closes against a future format change.)*
+**2026-10-20:** the refresh follows the profile's "Download over mobile data" switch and asks conditionally. There is no
+separate Wi-Fi-only setting and no one-time notice. The trim refuses an app that is more than one APK file; a check of
+the live index that day found 4,766 apps and none of that kind (`NWP-20261102-14`).
 
-## Phased build
-- **A. Trust + pipeline:** `trim-fdroid-index.py` with the F-Droid cert pin + index signing key + `--all` +
-  signer-required + host allow-list; baked snapshot + hash-pin; `nowhere_login.sh` export fix.
-  - ✅ **`nowhere_login.sh` export fix** (PR #515) — `CATALOG_URL` + `INDEX_URL` now exported.
-  - ✅ **`trim-fdroid-index.py` built + tested on the VM.** Verifies `entry.jar`'s JAR sig + pins F-Droid's repo
-    cert (fingerprint `43238d51…9c9ccab`, **empirically confirmed** against the live `entry.jar` — not asserted),
-    then confirms `index-v2.json`'s sha256 against the signed `entry.json`. Trims all apps to the schema-1 `catalog`
-    shape (+ `minSdk` / `nativecode` / `antiFeatures`), requires a 64-hex signer per entry (**fail-closed**), and
-    host-allow-lists every url/iconRef. Result: **4112 apps, 2.7 MB compact** (1 skipped: no signer), 0 invariant
-    violations. Output is unsigned pending the index key.
-  - ✅ **`build-icon-pack.py` built + tested on the VM.** Fetches each app's F-Droid icon (host-allow-listed),
-    downscales to a 96×96 palette PNG (ImageMagick `convert -thumbnail -colors 256`), and packs them into
-    `icons.pack` — a **ZIP keyed by package name** (the Phase B daemon reads entry `<pkg>` for FETCH-ICON, serving
-    icons **locally** → zero browse leak). Result: **3703/3705 icons, 9.9 MB** (2 failed to fetch → on-device
-    placeholder). With the index that's **~12.6 MB baked**, under budget. A new app surfaced only by a `/data`
-    refresh has no baked icon → generic placeholder (never a live fetch).
-  - ✅ **Index-signing key deployed + artifacts signed.** Separate ed25519 index key (`indexPubKey =
-    jq+90FnJ…9rllM=`, distinct from `catalogPubKey`) lives ON the build VM (`/mnt/build/keys/index-signing.key`,
-    600) — an **online/automation** key (it signs each periodic refresh; smaller blast radius than the offline
-    catalog key). `index.json` + `icons.pack` signed + verified against the pubkey.
-  - ✅ **`publish-fdroid-index.sh`** — the one-command pipeline (cron-able on the signing host): trim → icon-pack →
-    sign both → write `fdroid-index.lock` (sha256 pin of all four files for a reproducible `/system` bake) →
-    optional R2 upload for the device's lazy `REFRESH-INDEX`. Signed set persisted at `/mnt/build/fdroid-index/`
-    (index.json 2.7 MB + icons.pack 9.9 MB + two .sig + lock).
-  - ⏳ Remaining (folds into **Phase B**, since a baked signed index is only useful once the daemon verifies it):
-    bake the four files into `/system/etc/nowhere/` (`.mk` + a build step that hash-checks against the committed
-    lock) (NWP-20261029-15: the Endospore stage checks the set against the lock written beside it in FDROID_INDEX_DIR, and the lock's index-pubkey against indexPubKey; no lock is committed to the repo, so a committed-lock pin for a reproducible bake is not built.) + wire `INDEX_URL` → R2 for dynamic refresh. Then the Phase B daemon (`indexPubKey` + `verifyIndexSig` +
-    `loadIndexBytes` + `SEARCH-APPS` + `REFRESH-INDEX` + `FETCH-APP` fallback) reads them.
-- **B. Daemon — ✅ built + tested** (`core/agent/index.go`): `indexPubKey` (separate key) + `verifyIndexSig`
-  (shared `verifyEd25519`); `loadIndexBytes` with a newer-than-baked rollback guard; an in-memory parsed cache
-  (`getIndex`) so search is an in-memory scan; `SEARCH-APPS` (rank + cap 50 + merge curated, index icons routed to
-  the local pack via iconRef=pkg); `REFRESH-INDEX` (32 MiB cap + generated write-guard); `FETCH-APP` `findAppEntry`
-  fallback (catalog → index, vc advisory); `servePackIcon` from the baked `icons.pack`. `catalogEntry` gained
-  `minSdk`/`nativecode`/`antiFeatures`. Baking wired (`endospore.mk`/`diaspore.mk` + `stage-vendor.sh`). `go vet`
-  clean, unit tests pass, proven against the real **4112-app index + 9.9 MB pack**. Remaining B: flash + on-device
-  E2E; a build hash-pin check vs `fdroid-index.lock`. (NWP-20261029-15: the Endospore stage checks the set against the lock written beside it in FDROID_INDEX_DIR, and the lock's index-pubkey against indexPubKey; no lock is committed to the repo, so a committed-lock pin for a reproducible bake is not built.)
-- **`INDEX_URL` → R2 lazy refresh — ✅ device-side wired** (DIA-20260801-38): `nowhere_login.sh` export fix +
-  `nowhere.conf.example` docs + the chooser's `refreshIndex()` on-store-open trigger. Operational remainder is
-  Chester's: cron `publish-fdroid-index.sh` with `R2_DEST` + provision `INDEX_URL`. Until then devices serve the
-  baked `/system` snapshot (feature works, just frozen at each OS release rather than self-updating).
-- **C. Chooser:** search UX + bounded/on-screen icons + client-side metered + staleness/compat/"not curated" labels.
-- **D. Long-tail update discovery** verb + "Your apps" surface.
+## Open work
 
-## Test coverage (new, security-focused)
-Signed-index rollback (older/future/missing `generated`); oversized-index truncation → fail-closed fallback;
-url/iconRef host-pin rejection; empty-signer entry refused; `--all` emits a 64-hex signer for every entry; minSdk/ABI
-incompatible → clear message; `INDEX_URL`/`CATALOG_URL` export assertion; SEARCH-APPS query sanitization + result cap.
+These are rows of `docs/backlog.md`:
 
-## Unresolved (track, decide before/at build)
-Index-key **rotation/revocation** (a baked `indexPubKey` rotates only via OTA; a leaked online key can push poisoned
-overrides until every device OTAs — amnesia limits each device to one power cycle of exposure, but state it) *(decided 2026-11-02, `docs/product-decisions.md`, the entry *"twenty-four answers to the open-decisions list ..."*, #8: a rollover or revocation object signed by the release key, as Q098's bad-build object is, built before the prod store opens)*;
-  **The object: verifier built (NWP-20261124-25); fetch and durable seq floor built (NWP-20261126-14); the /data refresh
-  checked with the selected key and the fetch after each OTA check built (NWP-20261129-18)** (`core/agent/index_key.go`,
-  `index_key_fetch.go`, `index.go`). The envelope is
-  `nowhere-index-key 1`, a newline, the base64url signature, a newline, then the body. The release key
-  (`releasePubKey`) signs `nowhere-index-key-v1\0` plus the body, so a release manifest or a build warning cannot pass
-  as this object. The phone checks the signature before it parses the body, and refuses a body over 4 KiB. The body is
-  JSON `{schema: 1, seq, issued, key?, revoked?: [...]}`. `seq` and `issued` must be present and above 0. `seq` must be
-  above the phone's floor (a replay guard). `issued` must be at most one day ahead of the phone's clock. The body must
-  name a `key`, revoke at least one key, or both. Every key is standard base64 of a 32-byte ed25519 key (the spelling of
-  `indexPubKey`). `revoked` holds at most 16 keys and no duplicate. The new key must not be revoked. All key compares use
-  the decoded bytes. The object has no expiry: a rollover stands until an object with a higher seq replaces it. An
-  expiry would put every phone back on the leaked key. A rollover's key checks the `/data` refresh. A revoked baked key
-  with no new key means the phone accepts no `/data` refresh. The baked `/system` copy keeps the baked key. Left for the
-  next slice: `publish-fdroid-index.sh` following a rollover, and a device moved to a new key without an OTA;
-curation policy (above); icon strategy (above); ~~metered-pref persistence under amnesia; multi-APK/split handling;~~ *(both decided 2026-10-20, Q079)*
-`/system` size budget for the baked index (~10 MB into read-only).
+- *"Index-key rotation (a baked key rotates only via OTA)"*: the publisher accepts only the baked key, so an index
+  signed with a new key cannot be published yet, and no phone has been moved to a new key.
+- *"Nothing in the store's index refresh considers metered data ..."*: the phone check of the refresh on a metered
+  network and of "not modified".
+- *"Durable anti-rollback high-water mark for signed objects"*: a floor that survives a factory reset.
+- *"F-Droid publish pipeline unset"*: among others, confirming the pinned F-Droid certificate once more.
+- *"~407 F-Droid index entries ship no icon → permanent placeholder in store search"*
+- *"nApps finds only F-Droid's main repository ..."*: Bitwarden installed from nApps on a phone.
+- *"P1: apps sealed in our store have NO update path ..."*: the phone check of the update at the tap.

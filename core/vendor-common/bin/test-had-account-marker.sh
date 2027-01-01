@@ -19,7 +19,7 @@
 # suite computes on the host, the file is mode 600 and never under $STATE, every outcome but a confirmed positive
 # count removes a stale record, `.had_account` is untouched, and the log carries counts only (no name, no hash).
 #
-# NWP-20261118-09: acct_reload sets pcs=yes (and pce=no) when the CE copy lands short. That is a doubt, so the block
+# NWP-20261118-09: acct_reload sets pcs=yes (and pce=no) when the copy of either db lands short. That is a doubt, so the block
 # must ARM .had_account and remove any arrival record, under every shell found; with pcs unset or no, pce=no still
 # clears the marker as before.
 #
@@ -33,6 +33,11 @@
 # cannot be created at all (a dangling symlink into a directory that does not exist: `-e` is false and the write fails,
 # even as root) cannot arm the guard, so each of the three arms logs `could NOT write .had_account -- the #743 guard is
 # DISARMED this session` instead of its armed or marking line. Both pinned under every shell found (bash as --posix).
+#
+# NWP-20270108-13: after a short copy the block also records the STORED accounts, read from the held copy, and writes the
+# flag nowhere-acct-short beside the record; acct_seal compares the two sets while it stands
+# (test-had-account-refusal.sh). A confirmed zero writes neither; an unreadable copy writes the flag without a record;
+# every placement removes an older flag. Pinned under every shell found.
 #
 #   bash test-had-account-marker.sh            # the truth table
 #   bash test-had-account-marker.sh --mutate   # ... plus mutations that must each CONVICT the suite
@@ -60,6 +65,11 @@ for s in bash sh dash mksh; do
   case "$seen" in *" $r "*) continue ;; esac
   seen="$seen$r "; SHELLS+=("$p")
 done
+# SUITE_SHELLS names the shells to run instead, as in test-had-account-refusal.sh.
+if [ -n "${SUITE_SHELLS:-}" ]; then
+  SHELLS=(); for s in $SUITE_SHELLS; do p=$(command -v "$s") && SHELLS+=("$p"); done
+fi
+[ "${#SHELLS[@]}" != 0 ] || { echo "no shell to run under" >&2; exit 2; }
 
 # --- extraction: the marker block, by anchor -------------------------------------------------------------
 BLOCK=$(sed -n '/^  # NWP-20260903-14: PLACEMENT IS NOT POSSESSION/,/^  fi$/p' "$SUT")
@@ -86,6 +96,7 @@ SH=bash
 PCS=no   # NWP-20261118-09: the short-copy flag setup writes beside pce; only the short-copy cases set it to yes
 PLANT=   # NWP-20261121-14: dir plants .had_account as a directory (with one entry), a target that cannot be written;
          # NWP-20261123-19: dangling plants it as a symlink into a directory that does not exist (nothing can be created)
+         # NWP-20270108-13: noflag / norecord: writes to nowhere-acct-short / nowhere-acct-arrival go to such a path
 POSIX=   # NWP-20261121-14: yes runs bash as `bash --posix`, where a bare `: >` that fails ends the shell
 setup(){
   local pce="$1" tool="$2" pre="${3:-}" goo="${4-}" grc="${5:-0}" stale="${6:-}" body
@@ -100,17 +111,21 @@ setup(){
   if [ -n "$goo" ]; then printf '%b' "$goo" > "$T/google"; else printf '%s\n' "$tool" > "$T/google"; fi
   printf '%s\n' "$grc" > "$T/grc"
   if [ "$tool" != missing ]; then
-    printf '#!/usr/bin/env bash\ncase "$1" in\n accounts-count) cat "%s/count" ;;\n accounts-google) cat "%s/google"; exit "$(cat "%s/grc")" ;;\n *) exit 2 ;;\nesac\n' "$T" "$T" "$T" > "$T/bin/nowhere_db_fix"
+    printf '#!/usr/bin/env bash\necho "$2" >> "%s/args"\ncase "$1" in\n accounts-count) cat "%s/count" ;;\n accounts-google) cat "%s/google"; exit "$(cat "%s/grc")" ;;\n *) exit 2 ;;\nesac\n' "$T" "$T" "$T" "$T" > "$T/bin/nowhere_db_fix"
     chmod +x "$T/bin/nowhere_db_fix"
   fi
   # Only the absolute tool path and the CE root are rewritten; the logic under test is untouched.
   body=$(printf '%s\n' "$BLOCK" \
         | sed "s#/system/bin/nowhere_db_fix#$T/bin/nowhere_db_fix#g" \
         | sed "s#/data/system_ce/#$T/data/system_ce/#g")
+  # The block removes the flag and the record before it writes them, so a planted entry would not survive: the
+  # redirection's target is changed instead.
+  [ "$PLANT" = noflag ] && body=$(printf '%s\n' "$body" | sed 's#: > "$_shf"#: > "$_shf/none/x"#')
+  [ "$PLANT" = norecord ] && body=$(printf '%s\n' "$body" | sed 's#acct_mark_hashes; } > "$_arr"#acct_mark_hashes; } > "$_arr/none/x"#')
   {
     echo "$PRINT_SHIM"
     printf '%s\n' "$LIFT"
-    echo "STATE='$T/state'; LOG='$T/log'; uid=9; name=probe; pce='$pce'; pcs='$PCS'"
+    echo "STATE='$T/state'; LOG='$T/log'; uid=9; hold='$T/hold'; name=probe; pce='$pce'; pcs='$PCS'"
     echo "$body"
     echo "echo REACHED > '$T/reached'"
   } > "$T/run.sh"
@@ -127,6 +142,10 @@ is(){ local got; got=$(run "$2" "$3" "${4:-}")
 echo "== the fix: a placed but ROW-EMPTY db must not claim an account =="
 is absent  yes 0   ""    "count 0 -> marker NOT written (an account-less profile can seal #sys)"
 is absent  yes 0   pre   "count 0 -> a STALE marker is cleared (the profile has no account now)"
+
+echo "== NWP-20261224-35: the rows are counted in the hold, never in the db AMS has reopened =="
+setup yes 1 "" "1\nsomeone@example.com\n"
+[ "$(sort -u "$T/args" 2>/dev/null)" = "$T/hold/ce/accounts_ce.db" ] && ok "both reads name the hold's CE db" || no "a read named another file: $(sort -u "$T/args" 2>/dev/null | tr '\n' ' ')"
 
 echo "== a real account still arms the guard =="
 is present yes 1   ""    "count 1 -> marker written"
@@ -206,20 +225,77 @@ for SH in "${SHELLS[@]}"; do
 done
 SH=bash
 
-echo "== NWP-20261118-09: a short CE copy (pcs=yes, pce=no) keeps the guard armed, in every shell =="
+echo "== NWP-20261118-09: a short copy (pcs=yes, pce=no) keeps the guard armed, in every shell =="
 PCS=yes
 for SH in "${SHELLS[@]}"; do
   t="[$(basename "$SH")]"
   setup no 0 "" "" 0 stale
   [ -f "$T/state/.had_account" ] && ok "$t short copy, no marker before: .had_account is written" || no "$t short copy, no marker before: .had_account is absent"
   [ ! -e "$(arr)" ] && ok "$t short copy: a stale arrival file is removed" || no "$t short copy: the arrival file survived"
-  case "$(cat "$T/log" 2>/dev/null)" in *"#sys short CE copy -- marking .had_account"*) ok "$t short copy: the log has the short-copy line" ;; *) no "$t short copy: the short-copy log line is missing" ;; esac
+  case "$(cat "$T/log" 2>/dev/null)" in *"#sys short account db copy -- marking .had_account"*) ok "$t short copy: the log has the short-copy line" ;; *) no "$t short copy: the short-copy log line is missing" ;; esac
   case "$(cat "$T/log" 2>/dev/null)" in *"the #743 guard is DISARMED"*) no "$t short copy: a written marker logged DISARMED" ;; *) ok "$t short copy: a written marker logs no DISARMED line" ;; esac
   one_status "$t short copy" unavailable
   setup no 1 pre
   [ -f "$T/state/.had_account" ] && ok "$t short copy, marker before: .had_account is kept" || no "$t short copy, marker before: .had_account was cleared"
   setup no missing
   [ -f "$T/state/.had_account" ] && ok "$t short copy, the tool absent: .had_account is written" || no "$t short copy, the tool absent: .had_account is absent"
+done
+PCS=no; SH=bash
+
+echo "== NWP-20270108-13: a short copy records the stored accounts from the held copy and sets the flag, in every shell =="
+FOFF='#sys could NOT write the short-copy flag -- the short-copy check is off this session (NWP-20270108-13)'
+flg() { echo "$T/data/system_ce/9/nowhere-acct-short"; }
+# again <count> <google-output> : a second placement in the SAME fixture (a stale flag and record stand)
+again() { printf '%s\n' "$1" > "$T/count"; printf '%b' "$2" > "$T/google"; : > "$T/log"; sed -i "s/ pce='[a-z]*'; pcs='[a-z]*'\$/ pce='$3'; pcs='$4'/" "$T/run.sh"; "$SH" "$T/run.sh" >/dev/null 2>&1; }
+for SH in "${SHELLS[@]}"; do
+  t="[$(basename "$SH")]"
+  PCS=yes
+  setup no 3 "" "3\n$N1\n$N2\n" 0
+  got=$(cat "$(arr)" 2>/dev/null)
+  [ "$got" = "$(printf '3\n%s\n%s' "$H1" "$H2")" ] && ok "$t short copy, 3 stored: the record holds the count and the host-computed hashes" || no "$t short copy, 3 stored: the record is [$got]"
+  got="$(stat -c '%a %s' "$(flg)" 2>/dev/null)"
+  [ "$got" = "600 0" ] && ok "$t short copy, 3 stored: the flag is there, empty, mode 600" || no "$t short copy, 3 stored: the flag (mode, size) is [$got]"
+  got=$(stat -c %a "$(arr)" 2>/dev/null)
+  [ "$got" = 600 ] && ok "$t short copy, 3 stored: the record is mode 600" || no "$t short copy, 3 stored: the record mode is [$got]"
+  [ -f "$T/state/.had_account" ] && ok "$t short copy, 3 stored: .had_account is written" || no "$t short copy, 3 stored: .had_account is absent"
+  one_status "$t short copy, 3 stored" "3 row(s), 2 Google"
+  got=$(sort -u "$T/args" 2>/dev/null)
+  [ "$got" = "$T/hold/ce/accounts_ce.db" ] && ok "$t short copy, 3 stored: the tool reads the held copy only" || no "$t short copy, 3 stored: the tool read [$got]"
+  lg=$(cat "$T/log" 2>/dev/null)
+  case "$lg" in *"$N1"*|*"$N2"*|*"$H1"*|*"$H2"*|*"$FOFF"*) no "$t short copy, 3 stored: the log holds a name, a hash or the check-off line" ;; *) ok "$t short copy, 3 stored: no name, no hash, no check-off line in the log" ;; esac
+  # the next placement decides anew: an ordinary one, and one that places nothing, each remove the flag
+  again 1 "1\n$N1\n" yes no
+  { [ ! -e "$(flg)" ] && [ "$(cat "$(arr)" 2>/dev/null)" = "$(printf '1\n%s' "$H1")" ]; } && ok "$t an ordinary placement after it: the flag is gone, the record is the new one" || no "$t an ordinary placement after it: the flag survived, or the record is not the new one"
+  setup no 1 "" "1\n$N1\n" 0
+  again 1 "1\n$N1\n" no no
+  { [ ! -e "$(flg)" ] && [ ! -e "$(arr)" ]; } && ok "$t pce=no without a short copy: no flag, no record" || no "$t pce=no without a short copy: a flag or a record is left"
+
+  setup no 0 "" "0\n" 0 stale
+  { [ ! -e "$(flg)" ] && [ ! -e "$(arr)" ]; } && ok "$t short copy, a confirmed 0 stored: no flag, no record" || no "$t short copy, a confirmed 0 stored: a flag or a record was written"
+  unread() { # <label>: the flag without a record
+    { [ -e "$(flg)" ] && [ ! -e "$(arr)" ]; } && ok "$t short copy, $1: the flag, no record" || no "$t short copy, $1: want the flag and no record"
+    one_status "$t short copy, $1" unavailable
+  }
+  setup no 3 "" "junk\n$N1\n" 0 stale;  unread "a junk count"
+  setup no 3 "" "-1\n" 0 stale;         unread "count -1"
+  setup no 3 "" "3\n$N1\n" 6 stale;     unread "a failed read"
+  setup no 0 "" "0\n" 6 stale;          unread "a failed read that prints 0"
+  setup no missing "" "" 0 stale;       unread "the tool absent"
+
+  # a flag that cannot be written: one fixed line, the op goes on (bash as --posix), the DISARMED line stays apart
+  PLANT=noflag; POSIX=yes
+  setup no 3 "" "3\n$N1\n$N2\n" 0
+  lg=$(cat "$T/log" 2>/dev/null)
+  [ "$(grep -cF -- "$FOFF" "$T/log")" = 1 ] && ok "$t a flag that cannot be written: exactly one check-off line" || no "$t a flag that cannot be written: check-off lines [$(grep -cF -- "$FOFF" "$T/log")]"
+  [ "$(cat "$T/reached" 2>/dev/null)" = REACHED ] && ok "$t a flag that cannot be written: the block runs on" || no "$t a flag that cannot be written: the block ended (no REACHED)"
+  case "$lg" in *"guard is DISARMED this session"*) no "$t a flag that cannot be written: the log says DISARMED" ;; *) ok "$t a flag that cannot be written: no DISARMED line" ;; esac
+  # a record that cannot be written: the flag alone, so every save refuses
+  PLANT=norecord
+  setup no 3 "" "3\n$N1\n$N2\n" 0
+  [ "$(cat "$T/reached" 2>/dev/null)" = REACHED ] && ok "$t a record that cannot be written: the block runs on" || no "$t a record that cannot be written: the block ended (no REACHED)"
+  { [ -e "$(flg)" ] && [ ! -f "$(arr)" ]; } && ok "$t a record that cannot be written: the flag, no record" || no "$t a record that cannot be written: want the flag and no record"
+  one_status "$t a record that cannot be written" unavailable
+  PLANT=; POSIX=
 done
 PCS=no; SH=bash
 
@@ -250,7 +326,7 @@ for SH in "${SHELLS[@]}"; do
   notfile "short copy"
   nodis "short copy"
   [ ! -e "$(arr)" ] && ok "$t short copy: the next statement removes a stale arrival file" || no "$t short copy: the arrival file survived"
-  case "$(cat "$T/log" 2>/dev/null)" in *"#sys short CE copy -- marking .had_account"*) ok "$t short copy: the arm's log line follows" ;; *) no "$t short copy: the arm's log line is missing" ;; esac
+  case "$(cat "$T/log" 2>/dev/null)" in *"#sys short account db copy -- marking .had_account"*) ok "$t short copy: the arm's log line follows" ;; *) no "$t short copy: the arm's log line is missing" ;; esac
 done
 PLANT=; POSIX=; PCS=no; SH=bash
 
@@ -356,6 +432,8 @@ if [ "$MUTATE" = yes ]; then
   # The original defect, restored: mark whenever a file was placed.
   mutate "marks on placement again (the filed bug)" \
          's#^    \[ -x /system/bin/nowhere_db_fix \] && _prows=.*#    _prows=1#'
+  mutate "the rows are counted in the live db again (NWP-20261224-35)" \
+         's#accounts-count "$hold/ce/accounts_ce.db"#accounts-count "/data/system_ce/$uid/accounts_ce.db"#'
   # NOT MUTATED: deleting the explicit unknown case alone. It falls through to the catch-all, which also
   # marks -- identical behaviour, nothing to convict. That redundancy is deliberate: the explicit case
   # exists to LOG the unknown, and a silent fail-safe is how a #743-class bug hides. A mutation I cannot
@@ -392,6 +470,29 @@ if [ "$MUTATE" = yes ]; then
          '/^  elif \[ "\$pcs" = yes \]; then$/,/^  else$/{/^  else$/!d}'
   mutate_all "the DE-only placement logs no arrival status" \
          '/^    rm -f "\$_arr" 2>>"\$LOG"$/{n;s#^    print -r -- .*#    :#;}'
+  # NWP-20270108-13: the short-copy flag and record. Each mutant must fail the case NAMED, under every shell found.
+  # mutate_case <desc> <sed expr> <case label prefix>
+  mutate_case(){
+    local out sh t
+    if ! sed "$2" "$SUT" > "$M/m.sh" 2>"$M/err"; then no "MUTATION BROKEN (sed): $1"; return; fi
+    if cmp -s "$SUT" "$M/m.sh"; then no "MUTATION INERT: $1"; return; fi
+    out=$(bash "$0" "$M/m.sh" 2>&1)
+    for sh in "${SHELLS[@]}"; do
+      t="[$(basename "$sh")]"
+      case "$out" in
+        *"  FAIL  $t $3"*) ok "convicted under $t by '$3': $1" ;;
+        *) no "NOT CONVICTED under $t by '$3': $1" ;;
+      esac
+    done
+  }
+  mutate_case "a short copy writes no flag" \
+         's#( umask 077; ( : > "$_shf" ) )#( : )#' "short copy, 3 stored: the flag"
+  mutate_case "a short copy writes no record" \
+         '/^  elif \[ "\$pcs" = yes \]; then$/,/^  else$/s#acct_mark_hashes; } > "$_arr"#acct_mark_hashes; } > /dev/null#' "short copy, 3 stored: the record is"
+  mutate_case "a confirmed 0 writes the flag too" \
+         's/^    if \[ "\$_agt" != 0 \]; then$/    if true; then/' "short copy, a confirmed 0 stored"
+  mutate_case "the next placement keeps the flag" \
+         '/^  rm -f "\$_shf" 2>>"\$LOG"$/d' "an ordinary placement after it"
   # NWP-20261121-14: one marker write inside acct_reload put back to the bare form, and nothing else. awk counts the
   # write's lines inside the function by indentation, and the mutant must change exactly one line.
   mutate_one(){

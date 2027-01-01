@@ -221,6 +221,8 @@ DESK_WORDS = {
     "public b": "The public manifest signature is there.",
     "public c": "The public image has the size the signed manifest pins.",
     "public d": "The public manifest and signature are the exact files the Desk gave out and placed.",
+    # the suggested work ID, NWP-20270107-05: the Desk's refusal, and the page's words when the answer is lost
+    "suggest read": "The Desk could not read the work IDs in use. Type the work ID.",
 }
 
 
@@ -255,7 +257,7 @@ def sub(*parts):
 
 
 def tree():
-    return os.environ.get("ENDOSPORE_TREE") or "/mnt/build/graphene/grapheneos-2026110200"
+    return os.environ.get("ENDOSPORE_TREE") or "/mnt/build/graphene/grapheneos-2026121600"
 
 
 def repo():
@@ -282,13 +284,15 @@ def is_maintainer(login):
 
 
 # The maintainer's acts (docs/release-desk.md §9.2): step 1 opens a release, step 6 records the canary pass, step 11
-# opens the marker bump PR with the work ID the maintainer types (§9.6 Q10, NWP-20261224-16). The gate
-# answers 403 to every other login on these, and to every login while NOWHERE_DESK_MAINTAINER is unset, before any
-# handler reads the body. A maintainer-only handler is added ONLY behind a row of this table.
+# opens the marker bump PR with the work ID the maintainer keeps or edits (§9.6 Q10, NWP-20261224-16); the Desk
+# suggests that ID, on a route of its own (NWP-20270107-05). The gate answers 403 to every other login on these, and to
+# every login while NOWHERE_DESK_MAINTAINER is unset, before any handler reads the body. A maintainer-only handler is
+# added ONLY behind a row of this table.
 MAINTAINER_ROUTES = (
     ("POST", r"/api/open"),
     ("POST", r"/api/release/([0-9]{10})/canary-pass"),
     ("POST", r"/api/release/([0-9]{10})/bump"),
+    ("POST", r"/api/release/([0-9]{10})/bump/suggest"),
 )
 
 
@@ -1933,7 +1937,9 @@ PUB_WORDS = {
     "busy": "The Desk is busy with another task. Try again later.",
     "cleanup": "The Desk could not remove its worktree. Ask the maintainer.",
     "error": "The run ended without a result. Ask the maintainer.",
+    "more": "+%d more",
 }
+PUB_PLACES_MAX = 20             # places drawn under one "!!" header of the source dry run; the record keeps them all
 
 
 def pub_path(bn):
@@ -2231,17 +2237,29 @@ PUB_DOCS_RE = re.compile(r"\[publish\] docs: published [0-9]+, held back [0-9]+,
 
 
 def parse_source_dry(rc, text):
-    """Runbook §8b's dry-run reading. -> {clean, docs, scan, blocks, refusal}."""
+    """Runbook §8b's dry-run reading. -> {clean, docs, scan, blocks, refusal, flagged}. flagged: one
+    {head, places} per "[publish] !!" line, in order; its places are the lines directly under it that are indented by
+    exactly four spaces (a file:line, a file or an archive entry, never the matched text). They never decide clean."""
     lines = text.splitlines()
     docs = [m.group(1) for m in (PUB_DOCS_RE.fullmatch(l) for l in lines) if m]
     blocks = [l for l in lines if l.startswith("[publish] !!")]
     aborts = [l for l in lines if l.startswith("[publish] ABORT")]
     scan = "[publish] secret-scan: clean" in lines
     clean = rc == 0 and docs == ["0"] and scan and not blocks and not aborts
+    flagged, places = [], None
+    for l in lines:
+        if l.startswith("[publish] !!"):
+            places = []
+            flagged.append({"head": l, "places": places})
+        elif places is not None and re.match(r" {4}\S", l):
+            places.append(l[4:].rstrip())
+        else:
+            places = None
     refusal = ""
     if not clean:
         refusal = (blocks + aborts + [""])[0] or ("exit code %d" % rc if rc else "the dry run's lines are missing")
-    return {"clean": clean, "docs": docs[0] if docs else "", "scan": scan, "blocks": blocks, "refusal": refusal}
+    return {"clean": clean, "docs": docs[0] if docs else "", "scan": scan, "blocks": blocks, "refusal": refusal,
+            "flagged": flagged}
 
 
 def image_names(rec, version):
@@ -2533,6 +2551,18 @@ def pub_section(rec, private):
     if src:
         b.append("<p>Source: %s</p>" % ("<span class=ok>clean: unclassified 0; links OK; secret-scan: clean</span>"
                                         if src.get("clean") else "<span class=fail>%s</span>" % e(src.get("refusal", ""))))
+    if src and not src.get("clean"):
+        flagged = src.get("flagged")   # a record an older Desk stored has none
+        for f in flagged if isinstance(flagged, list) else []:
+            head, places = (f.get("head"), f.get("places")) if isinstance(f, dict) else (None, None)
+            if not (isinstance(head, str) and isinstance(places, list) and places
+                    and all(isinstance(p, str) for p in places)):
+                continue
+            rows = [e(p) for p in places[:PUB_PLACES_MAX]]
+            if len(places) > PUB_PLACES_MAX:
+                rows.append(e(PUB_WORDS["more"] % (len(places) - PUB_PLACES_MAX)))
+            b.append("<p class=small>%s</p><ul>%s</ul>" % (
+                e(head), "".join("<li class=small>%s</li>" % r for r in rows)))
     if dry.get("snapshot"):
         b.append("<p>GitHub main already holds this snapshot, %s: source already published.</p>" % e(dry["snapshot"]))
     if img:
@@ -2841,6 +2871,7 @@ def r2_section(rec):
 
 # ---- the canary's OTA (§9.2 step 5, §9.5 slice 7, NWP-20261224-15) ---------------------------------------------------
 # ---- and the fleet's (§9.2 step 7, §9.5 slice 8 part 2, NWP-20261225-23): the same argv, session and record ---------
+# ---- one press publishes the whole fleet, one device after another (NWP-20270107-17): fleet_session -----------------
 
 OTA_TIMEOUT = 2 * 3600          # a publish pushes the whole payload to the store; then its process group is killed
 OTA_SCRIPT = "editions/endospore/build/e4-ota-publish.sh"
@@ -2915,6 +2946,10 @@ OTA_WORDS = {
     "fleet ready": "%s is ready to publish.",
     "fleet button": "Publish the OTA of %s",
     "fleet running": "The Desk is publishing the OTA of %s. This page reloads every 10 seconds.",
+    "fleet all": "Publish the fleet: %s",
+    "fleet one press": "One press publishes them one after another. It stops at the first that does not end published.",
+    "other release": ("The Desk is publishing the OTA of %s for release %s. Reload this page when it has ended: no "
+                      "publish is offered until then."),
     "dev phone": ("Before lynx: read the lynx dev phone over adb (build, baked version, /data/nowhere/ota-auto), then "
                   "adb kill-server (runbook §5)."),
 }
@@ -3064,6 +3099,22 @@ def fleet_local(rec, dev):
     return dev, version, zp
 
 
+def fleet_todo(rec):
+    """The fleet devices with no "published" record, in the release's order: what one press publishes. File tests only,
+    no child and no lock. Raises Refused: no fleet, nothing left, or the words of the first one left that is not ready
+    (then nothing is offered for the whole fleet; each ready device keeps its own button)."""
+    canary = release_canary(rec)
+    fleet = [d for d in release_devices(rec) if d != canary]
+    if not fleet:
+        raise Refused(OTA_WORDS["fleet none"])
+    todo = [d for d in fleet if load_ota(rec["bn"], d).get("result") != "published"]
+    if not todo:
+        raise Refused(OTA_WORDS["fleet published"] % ", ".join(fleet))
+    for d in todo:
+        fleet_local(rec, d)
+    return todo
+
+
 def ota_ready(rec, dev):
     """dev's page predicate: ota_local for the canary, fleet_local for any other release device. -> (dev, version,
     zip). Raises Refused."""
@@ -3170,10 +3221,15 @@ def read_marker(dev):
     return {"result": outcome, "version": v, "utc": utc_now()}
 
 
-def ota_session(login, rec, dev, version, zp, st):
-    """The publish thread. It holds CHILD_LOCK, taken by begin_ota, and releases it LAST, after the record is written.
-    After a published run it reads the store's marker back, still under the lock."""
-    global ACTIVE_OTA
+def ota_record(login, dev, version, zp):
+    """A new "running" record of dev's publish."""
+    return {"result": "running", "login": login, "device": dev, "version": version, "zip": zp,
+            "started_utc": utc_now(), "ended_utc": None}
+
+
+def ota_publish_one(login, rec, dev, version, zp, st):
+    """One device's publish, under the caller's CHILD_LOCK: the child, its record, its log line. After a published run
+    it reads the store's marker back. -> the record's result. The caller owns ACTIVE_OTA and CHILD_LOCK."""
     bn = rec["bn"]
     text = ""
     try:
@@ -3199,14 +3255,54 @@ def ota_session(login, rec, dev, version, zp, st):
         if st.get("result") != "published":
             st["result"] = "error"
     finally:
-        try:
-            write_atomic(ota_out_path(bn, dev), text.encode("utf-8"))
-            st["ended_utc"] = utc_now()
+        write_atomic(ota_out_path(bn, dev), text.encode("utf-8"))
+        st["ended_utc"] = utc_now()
+        save_ota(bn, dev, st)
+        log_action(login, "ota-publish", bn, dev, st["result"])
+    return st["result"]
+
+
+def ota_session(login, rec, dev, version, zp, st):
+    """The publish thread of one device. It holds CHILD_LOCK, taken by begin_ota, and releases it LAST, after the
+    record is written."""
+    global ACTIVE_OTA
+    try:
+        ota_publish_one(login, rec, dev, version, zp, st)
+    finally:
+        ACTIVE_OTA = None
+        CHILD_LOCK.release()
+
+
+def fleet_session(login, rec, todo, version, zp, st):
+    """The one thread of a fleet run. It holds CHILD_LOCK, taken by begin_fleet, from the first device to the last and
+    releases it LAST. todo[0] is checked and its record is running; each later device is checked again right before its
+    own publish. The run stops at the first device that does not end published: those after it get no record and no
+    child. Nothing is retried."""
+    global ACTIVE_OTA
+    bn = rec["bn"]
+    try:
+        result = ota_publish_one(login, rec, todo[0], version, zp, st)
+        for dev in todo[1:]:
+            if result != "published":
+                break
+            # Moved to the next device, never None in between: the page would stop reloading.
+            ACTIVE_OTA = (bn, dev)
+            try:
+                _, version, zp = ota_prereq(rec, dev)
+            except Refused as r:
+                st = ota_record(login, dev, version, ota_zip(bn, dev))
+                st["result"], st["refusal"], st["ended_utc"] = "refused", r.reason, utc_now()
+                write_atomic(ota_out_path(bn, dev), b"")   # no child ran: an earlier run's output is not this one's
+                save_ota(bn, dev, st)
+                log_action(login, "ota-publish", bn, dev, "refused")
+                break
+            st = ota_record(login, dev, version, zp)
             save_ota(bn, dev, st)
-            log_action(login, "ota-publish", bn, dev, st["result"])
-        finally:
-            ACTIVE_OTA = None
-            CHILD_LOCK.release()
+            log_action(login, "ota-publish", bn, dev, "started")
+            result = ota_publish_one(login, rec, dev, version, zp, st)
+    finally:
+        ACTIVE_OTA = None
+        CHILD_LOCK.release()
 
 
 def begin_ota(login, rec, dev):
@@ -3227,15 +3323,51 @@ def begin_ota(login, rec, dev):
         try:
             _, version, zp = ota_prereq(rec, dev)
         except Refused as r:
-            CHILD_LOCK.release()
+            # Logged under the lock: if the log write raises, the arm below makes the one release.
             log_action(login, "ota-publish", bn, dev, "refused")
+            CHILD_LOCK.release()
             return 409, {"error": r.reason}
         ACTIVE_OTA = (bn, dev)
-        st = {"result": "running", "login": login, "device": dev, "version": version, "zip": zp,
-              "started_utc": utc_now(), "ended_utc": None}
+        st = ota_record(login, dev, version, zp)
         save_ota(bn, dev, st)
         log_action(login, "ota-publish", bn, dev, "started")
         threading.Thread(target=ota_session, args=(login, rec, dev, version, zp, st), daemon=True).start()
+    except BaseException:
+        ACTIVE_OTA = None
+        CHILD_LOCK.release()
+        raise
+    return 202, {"result": "started"}
+
+
+def begin_fleet(login, rec):
+    """POST /api/release/<BN>/fleet/publish: every fleet device not published yet, one after another (step 7).
+    -> (status, reply). fleet_todo first, then CHILD_LOCK without waiting, then fleet_todo again and the first device's
+    full predicate under the lock, then the run's one thread. The canary's publish and its pass stay their own
+    presses."""
+    global ACTIVE_OTA
+    bn = rec["bn"]
+    try:
+        fleet_todo(rec)
+    except Refused as r:
+        log_action(login, "fleet-publish", bn, "-", "refused")
+        return 409, {"error": r.reason}
+    if not CHILD_LOCK.acquire(blocking=False):
+        log_action(login, "fleet-publish", bn, "-", "busy")
+        return 409, {"error": "busy"}
+    try:
+        try:
+            todo = fleet_todo(rec)
+            dev, version, zp = ota_prereq(rec, todo[0])
+        except Refused as r:
+            # Logged under the lock: if the log write raises, the arm below makes the one release.
+            log_action(login, "fleet-publish", bn, "-", "refused")
+            CHILD_LOCK.release()
+            return 409, {"error": r.reason}
+        ACTIVE_OTA = (bn, dev)
+        st = ota_record(login, dev, version, zp)
+        save_ota(bn, dev, st)
+        log_action(login, "ota-publish", bn, dev, "started")
+        threading.Thread(target=fleet_session, args=(login, rec, todo, version, zp, st), daemon=True).start()
     except BaseException:
         ACTIVE_OTA = None
         CHILD_LOCK.release()
@@ -3265,9 +3397,13 @@ def ota_readback(login, rec, dev):
 
 def ota_section(rec):
     """§9.2 steps 5 and 7, after Manifests: the canary, then the fleet. It starts no child and takes no lock: ota_local
-    and fleet_local only (the fleet's pass gate is a file test in the checkout)."""
+    and fleet_local only (the fleet's pass gate is a file test in the checkout). While an OTA publishes, for this
+    release or another, it offers no publish: CHILD_LOCK would refuse the press as busy."""
     e = html.escape
     b = ["<h2>%s</h2>" % e(OTA_WORDS["heading"])]
+    active = ACTIVE_OTA
+    if active is not None and active[0] != rec["bn"]:
+        b.append("<p>%s</p>" % e(OTA_WORDS["other release"] % (active[1], active[0])))
     try:
         canary = release_canary(rec)
     except Refused as r:
@@ -3279,10 +3415,28 @@ def ota_section(rec):
     fleet = [d for d in release_devices(rec) if d != canary]
     if not fleet:
         b.append("<p>%s</p>" % e(OTA_WORDS["fleet none"]))
+    b.append(fleet_button(rec))
     for d in fleet:
         b.append("<h3>%s</h3>" % e(d))
         b.append(ota_block(rec, d, True))
     return "".join(b)
+
+
+def fleet_button(rec):
+    """The fleet's one button, when nothing publishes and two or more devices are left, all ready; else "". One device
+    left has its own button."""
+    if ACTIVE_OTA is not None:
+        return ""
+    try:
+        todo = fleet_todo(rec)
+    except Refused:
+        return ""   # each device's block says its own words
+    if len(todo) < 2:
+        return ""
+    e = html.escape
+    note = " <span class=warn>%s</span>" % e(OTA_WORDS["dev phone"]) if DEV_PHONE in todo else ""
+    return "<p><button onclick=\"run('/api/release/%s/fleet/publish')\">%s</button> %s%s</p>" % (
+        rec["bn"], e(OTA_WORDS["fleet all"] % ", ".join(todo)), e(OTA_WORDS["fleet one press"]), note)
 
 
 def ota_block(rec, dev, fleet):
@@ -3338,8 +3492,9 @@ def ota_block(rec, dev, fleet):
             note = ""
             if fleet and dev == DEV_PHONE:
                 note = " <span class=warn>%s</span>" % e(OTA_WORDS["dev phone"])
-            b.append("<p><button onclick=\"run('/api/release/%s/ota/%s/publish')\">%s</button>%s</p>" % (
-                bn, dev, e(label), note))
+            if ACTIVE_OTA is None:   # while any OTA publishes, a press would be refused as busy
+                b.append("<p><button onclick=\"run('/api/release/%s/ota/%s/publish')\">%s</button>%s</p>" % (
+                    bn, dev, e(label), note))
     b.append("</div>")
     return "".join(b)
 
@@ -3961,9 +4116,10 @@ def installer_section(rec):
 # ---- the marker bump PR (§9.2 step 11, §9.5 slice 13, NWP-20261224-16) ----------------------------------------------
 #
 # Runbook §8: right after a release, a PR raises MARKER_PATH to the next version and commits the release's
-# canary-pass file. The maintainer types the work ID (§9.6 Q10); the Desk opens the PR through the Gitea API with the
-# bot account's token from its env file (§9.3 "A Gitea token, for step 11", option (b): write to nowhere-phone only,
-# no merge to main). The Desk writes the branch with ONE contents-API commit and never runs `git push`: a push would put
+# canary-pass file. The Desk suggests the work ID and shows the branch and the title it gives; the maintainer keeps or
+# edits it (§9.6 Q10, NWP-20270107-05). The Desk opens the PR through the Gitea API with the bot
+# account's token from its env file (§9.3 "A Gitea token, for step 11", option (b): write to nowhere-phone only, no
+# merge to main). The Desk writes the branch with ONE contents-API commit and never runs `git push`: a push would put
 # the token on a child's argv or in its environment. child_env() strips GITEA_TOKEN_NAME, and only gitea_call() reads
 # it. A branch that exists is reused only when it holds exactly the two files; it is never forced.
 
@@ -3984,6 +4140,11 @@ BUMP_WORDS = {
     "heading": "The marker bump PR",
     "field": "Work ID",
     "open": "Open the bump PR",
+    # the suggestion (NWP-20270107-05); its other refusal is DESK_WORDS["suggest read"], which the page's script has
+    "suggest": "Suggest a work ID",
+    "branch line": "Branch:",
+    "title line": "PR title:",
+    "suggest none": "No work ID of today is free. Type the work ID.",
     "hidden": "The bump PR opens when the checks of the source and images step hold.",
     "maintainer only": "Only the maintainer opens the bump PR.",
     "bad request": "Type the work ID, for example NWP-20261224-16.",
@@ -4170,6 +4331,15 @@ def drop_pass(rel):
     return "kept"
 
 
+def bump_names(work_id, version):
+    """-> (the next version, the branch, the PR's title) of the bump after version. With work_id "" the last two are the
+    tails the page puts after the typed work ID, so the page and the PR follow one rule."""
+    a, b, c = vtuple(version)
+    nxt = "%d.%d.%d" % (a, b, c + 1)
+    return (nxt, "%s-ota-marker-%s" % (work_id.lower(), nxt),
+            "%s: bump the OTA marker to %s after %s" % (work_id, nxt, version))
+
+
 def bump_step(rec, work_id, res):
     """The bump, under CHILD_LOCK. Fills res; raises Refused."""
     bn = rec["bn"]
@@ -4191,9 +4361,7 @@ def bump_step(rec, work_id, res):
         return
     if have < want:
         raise Refused(BUMP_WORDS["lower"] % (marker, version))
-    nxt = "%d.%d.%d" % (want[0], want[1], want[2] + 1)
-    branch = "%s-ota-marker-%s" % (work_id.lower(), nxt)
-    subject = "%s: bump the OTA marker to %s after %s" % (work_id, nxt, version)
+    nxt, branch, subject = bump_names(work_id, version)
     res.update(branch=branch, next=nxt)
     rel = PASS_DIR + version
     on_main = git_out("show", main + rel)
@@ -4256,6 +4424,63 @@ def open_bump_pr(login, rec, work_id):
     return (409 if res["result"] == "refused" else 200), reply
 
 
+SUGGEST_READS = (("fetch", "-q", "origin"), ("show", "refs/remotes/origin/main:worklog.md"),
+                 ("log", "--format=%s", "--remotes=origin"), ("ls-remote", "--heads", "origin"))
+
+
+def next_work_id(rec):
+    """The work ID to suggest, under CHILD_LOCK: one more than the highest of today's UTC date in origin/main's worklog,
+    the commit subjects of origin's branches and the branch names on the remote. Never a gap below the highest: somebody
+    can hold that ID and not have pushed it. An ID that is nowhere on the remote is not seen, so the field stays
+    editable. Raises Refused; a read that fails, or that cannot be a whole answer, never counts as nothing taken."""
+    pub_prereq(rec, locked=True)
+    texts = []
+    for args in SUGGEST_READS:
+        text = git_out(*args)
+        if text is None:
+            raise Refused(DESK_WORDS["suggest read"])
+        texts.append(text)
+    _, worklog, subjects, heads = texts
+    if (not worklog.strip() or not subjects.strip()
+            or not any(l.split("\t")[-1] == "refs/heads/main" for l in heads.splitlines())):
+        raise Refused(DESK_WORDS["suggest read"])
+    today = utc_now()[:10].replace("-", "")
+    rx = re.compile(r"(?<![A-Za-z0-9])NWP-%s-([0-9]{2})(?![A-Za-z0-9])" % today, re.IGNORECASE)
+    n = 1 + max([int(x) for x in rx.findall("\n".join((worklog, subjects, heads)))], default=0)
+    if n > 99:
+        raise Refused(BUMP_WORDS["suggest none"])
+    return "NWP-%s-%02d" % (today, n)
+
+
+def suggest_work_id(login, rec):
+    """POST /api/release/<BN>/bump/suggest after the gate. -> (status, reply). It starts git, so it holds CHILD_LOCK,
+    taken without waiting. It writes no record and calls no Gitea API."""
+    bn = rec["bn"]
+    if not CHILD_LOCK.acquire(blocking=False):
+        log_action(login, "bump-suggest", bn, "-", "busy")
+        return 409, {"error": "busy"}
+    try:
+        try:
+            status, reply = 200, {"work_id": next_work_id(rec)}
+        except Refused as r:
+            status, reply = 409, {"error": r.reason}
+        except Exception:  # noqa: BLE001 -- one fixed refusal; no exception text is kept
+            status, reply = 409, {"error": DESK_WORDS["suggest read"]}
+        log_action(login, "bump-suggest", bn, "-", "suggested" if status == 200 else "refused")
+    finally:
+        CHILD_LOCK.release()
+    return status, reply
+
+
+def suggest_asks(bn, last):
+    """True when the page asks for the suggestion by itself as it loads: the release's last push is published, its bump
+    is not made, and no child runs. The request holds CHILD_LOCK for some seconds, and before the push a press on the
+    push button would then read busy."""
+    pushed = (load_pub(bn).get("push") or {}).get("result") == "published"
+    bumped = isinstance(last, dict) and last.get("result") in ("opened", "reused", "already bumped")
+    return pushed and not bumped and not CHILD_LOCK.locked()
+
+
 def bump_section(rec, login):
     """After Source and images: the last bump's result (its PR link, or the refusal), then the form, for the
     maintainer only and only when step 10's checks hold."""
@@ -4279,12 +4504,17 @@ def bump_section(rec, login):
             b.append("<p class=%s>%s <span class=small>%s</span></p>" % (
                 "warn" if r == "already bumped" else "fail", e(str(last.get("reason", r))),
                 e(str(last.get("utc", "")))))
-    _, _, why = pub_open(rec)
+    version, _, why = pub_open(rec)
     if why:
         b.append("<p class=small>%s</p>" % e(BUMP_WORDS["hidden"]))
     elif is_maintainer(login):
-        b.append("<p><label>%s <input id=wid autocomplete=off size=18></label> <button onclick=\"bumppr()\">%s</button>"
-                 "</p>" % (e(BUMP_WORDS["field"]), e(BUMP_WORDS["open"])))
+        _, branch, title = bump_names("", version)
+        b.append("<p id=bumpf><label>%s <input id=wid autocomplete=off size=18 data-branch=\"%s\" data-title=\"%s\"%s>"
+                 "</label> <button onclick=\"wsuggest()\">%s</button> <button onclick=\"bumppr()\">%s</button></p>" % (
+                     e(BUMP_WORDS["field"]), e(branch), e(title), " data-ask" if suggest_asks(bn, last) else "",
+                     e(BUMP_WORDS["suggest"]), e(BUMP_WORDS["open"])))
+        b.append("<p class=small>%s <span id=w-branch></span><br>%s <span id=w-title></span></p>" % (
+            e(BUMP_WORDS["branch line"]), e(BUMP_WORDS["title line"])))
     else:
         b.append("<p class=small>%s</p>" % e(BUMP_WORDS["maintainer only"]))
     return "".join(b)
@@ -4327,6 +4557,16 @@ fetch('/api'+location.pathname+'/bump',{method:'POST',headers:{'Content-Type':'a
 body:JSON.stringify(q)}).then(function(r){return r.json().then(function(j){
 if(r.status==200||j.result=='refused'){location.reload();return;}
 document.getElementById('msg').textContent=W[j.error]||j.error;for(var i=0;i<b.length;i++)b[i].disabled=false;});});}
+function wlines(){var f=document.getElementById('wid');var v=f.value.trim();var ok=/^NWP-[0-9]{8}-[0-9]{2}$/.test(v);
+document.getElementById('w-branch').textContent=ok?v.toLowerCase()+f.dataset.branch:'';
+document.getElementById('w-title').textContent=ok?v+f.dataset.title:'';}
+function wsuggest(){var f=document.getElementById('wid');var m=document.getElementById('msg');
+var b=document.querySelectorAll('#bumpf button');var on=function(){for(var i=0;i<b.length;i++)b[i].disabled=false;};
+for(var i=0;i<b.length;i++)b[i].disabled=true;
+fetch('/api'+location.pathname+'/bump/suggest',{method:'POST'}).then(function(r){return r.json().then(function(j){
+if(r.status==200){if(f.value===''){f.value=j.work_id;wlines();}m.textContent='';}
+else m.textContent=W[j.error]||j.error;on();});})
+.catch(function(){m.textContent=W['suggest read'];on();});}
 function pubpush(){var f=document.getElementById('gt');var q={token:f.value};f.value='';
 var b=document.querySelectorAll('button');for(var i=0;i<b.length;i++)b[i].disabled=true;
 fetch('/api'+location.pathname+'/publish/push',{method:'POST',headers:{'Content-Type':'application/json'},
@@ -4356,6 +4596,8 @@ return d.device+(d.out?':'+d.out:'');}).join(' '),confirm:true};obtn(false);omsg
 opost(q).then(function(a){var j=a[1];if(a[0]==200&&j.opened){location.href='/release/'+j.opened;return;}
 odrop();ofail(j);}).catch(function(){odrop();obtn(true);omsg(O['unsure']);});}
 var of=document.getElementById('openf');if(of)of.addEventListener('input',odrop);
+var wf=document.getElementById('wid');if(wf&&wf.dataset){wf.addEventListener('input',wlines);wlines();
+if(wf.dataset.ask!==undefined)wsuggest();}
 """ % SIGFILE_RE
 
 
@@ -4484,7 +4726,18 @@ def public_section(rec):
     return "".join(b)
 
 
+def run_live(rec):
+    """True while anything runs for this release: a signing session, a dry run or push, a build, an OTA publish, an
+    installer publish or an R2 upload. It reads files and variables only: no child, no lock."""
+    bn = rec["bn"]
+    return (release_state(rec) == "signing" or ACTIVE_PUB == bn or build_pending_in(bn)
+            or (ACTIVE_OTA or ("",))[0] == bn or (ACTIVE_INSTALLER or ("",))[0] == bn or ACTIVE_R2 == bn)
+
+
 def release_page(rec, private, login):
+    # Asked before the first section and again after the last (NWP-20270107-10). A run that ends while the page is drawn
+    # leaves sections that say it runs, so the page must load once more; one that starts is seen by the second read.
+    live = run_live(rec)
     bn = rec["bn"]
     e = html.escape
     pf = read_json(os.path.join(state_dir(), "results", bn, "preflight.json"))
@@ -4550,8 +4803,7 @@ def release_page(rec, private, login):
     b.append(public_section(rec))
     b.append(pub_section(rec, private))
     b.append(bump_section(rec, login))
-    return page("Release " + bn, "".join(b), refresh=state == "signing" or ACTIVE_PUB == bn or build_pending_in(bn)
-                or (ACTIVE_OTA or ("",))[0] == bn or (ACTIVE_INSTALLER or ("",))[0] == bn or ACTIVE_R2 == bn)
+    return page("Release " + bn, "".join(b), refresh=run_live(rec) or live)
 
 
 # ---- the server ------------------------------------------------------------------------------------------------------
@@ -4816,6 +5068,9 @@ class Handler(BaseHTTPRequestHandler):
         m = re.fullmatch(r"/api/release/([0-9]{10})/ota/([a-z0-9]+)/(publish|readback)", path)
         if m:
             return self.ota(*m.groups())
+        m = re.fullmatch(r"/api/release/([0-9]{10})/fleet/publish", path)
+        if m:
+            return self.fleet(m.group(1))
         m = re.fullmatch(r"/api/release/([0-9]{10})/installer/([a-z0-9]+)/publish", path)
         if m:
             return self.installer(*m.groups())
@@ -4825,6 +5080,9 @@ class Handler(BaseHTTPRequestHandler):
         m = re.fullmatch(r"/api/release/([0-9]{10})/bump", path)
         if m:
             return self.bump_pr(m.group(1))
+        m = re.fullmatch(r"/api/release/([0-9]{10})/bump/suggest", path)
+        if m:
+            return self.bump_suggest(m.group(1))
         m = re.fullmatch(r"/api/release/([0-9]{10})/canary-pass", path)
         if m:
             return self.canary_pass(m.group(1))
@@ -5018,6 +5276,16 @@ class Handler(BaseHTTPRequestHandler):
             status, reply = ota_readback(self.login(), rec, dev)
         self.json(status, reply)
 
+    def fleet(self, bn):
+        """POST /api/release/<BN>/fleet/publish, no body: the operator's one press. Any body is drained and never
+        read."""
+        self.drain()
+        rec = load_release(bn)
+        if rec is None:
+            return self.json(404, {"error": "unknown release"})
+        status, reply = begin_fleet(self.login(), rec)
+        self.json(status, reply)
+
     def installer(self, bn, dev):
         """POST /api/release/<BN>/installer/<dev>/publish, no body. Any body is drained and never read."""
         self.drain()
@@ -5064,6 +5332,16 @@ class Handler(BaseHTTPRequestHandler):
             log_action(login, "bump", bn, "-", "refused: bad request")
             return self.json(400, {"error": BUMP_WORDS["bad request"]})
         status, reply = open_bump_pr(login, rec, req["work_id"])
+        self.json(status, reply)
+
+    def bump_suggest(self, bn):
+        """POST /api/release/<BN>/bump/suggest, no body: the next free work ID of today, for the maintainer only
+        (MAINTAINER_ROUTES). Any body is drained and never read."""
+        self.drain()
+        rec = load_release(bn)
+        if rec is None:
+            return self.json(404, {"error": "unknown release"})
+        status, reply = suggest_work_id(self.login(), rec)
         self.json(status, reply)
 
     def canary_pass(self, bn):

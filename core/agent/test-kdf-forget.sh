@@ -36,8 +36,8 @@ PY
   rm -rf "$P"
 }
 one() { echo "(lambda r: r[0] if r[1] == 1 else None)(re.subn($1, $2, s, count=1))"; }
-mut "F1 the CLEAN-STORAGE call removed" main.go \
-  "$(one "r'\t\tif n, err := strconv.Atoi\(uid\); err == nil && n >= 10 \{\n\t\t\tforgetSessionKeys\(\"reap\"\)\n\t\t\}\n'" "''")"
+mut "F1 the CLEAN-STORAGE call removed" clean_storage.go \
+  "$(one "r'\t\tforgetSessionKeys\(\"reap\"\)\n'" "''")"
 mut "F2 the logout-wallet call removed" logout_wallet.go \
   "$(one "r'\tforgetSessionKeys\(logoutWalletForgetWhy\(r, err\)\)\n'" "''")"
 mut "F3 the logout-wallet call moved before the step" logout_wallet.go \

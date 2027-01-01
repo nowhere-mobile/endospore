@@ -22,14 +22,19 @@ package main
 // {e: [{u, w, l, t}]}: the unit (a package name, sealed), the winning and the losing phone's raw labels and the unix
 // minute. No profile name, no device unit id and no scope list. At most discardNoticeMax entries; the newest stay.
 //
-// WRITING IT. After a push whose round appended discards to the session's discard list (converge.go) and whose head
-// landed (or a refused push that listed the `#sys` entry, below), the new entries are merged into the stored record,
-// in the record's own cap bracket under recovered(). Never for measure or off, never when the profile's recovery entry
-// point is tombstoned, never when the fence blocks. The write arms expectRef on what it read: a refused (moved) record
-// is read, merged and written once more. A failure never changes the seal's verdict or exit.
+// WRITING IT. After a push whose head landed (or a refused push that listed the `#sys` entry, below), the entries of the
+// session's discard list (converge.go) that the stored record does not have yet are merged into it, in the record's own
+// cap bracket under recovered(). They are this round's, and those that an earlier push listed without landing
+// (discardNoticeSealedFile). The list counts as written only when the store took the record. Never for measure or off,
+// never when the profile's recovery entry point is tombstoned, never when the fence blocks. The write arms expectRef on
+// what it read: a refused (moved) record is read, merged and written once more. A failure never changes the seal's
+// verdict or exit. The shown record is one minute for all phones of the profile, so an entry that comes to the record
+// after a later one was shown (its save landed late, or this phone's clock is behind) gets the minute after that one
+// (discardNoticeUnshown): with its own it would never be shown.
 //
 // THE VERBS (each behind skipNoticeSession's gate; every refusal reads NONE):
 //   - GET-DISCARD-NOTICE: the stored entries later than the shown record, one line each, then END.
+//   - GET-BEHIND: the apps whose stored copy is to be put in place on this phone (convergeBehindList), then END.
 //   - DISCARD-NOTICE-SHOWN\n<minute>\n: records that minute shown (never lowered), at hex(HMAC-SHA256(dk,
 //     "nowhere-discard-notice-shown-v1")).
 //   - GET-DISCARD-NOW\n<cursor minute>\n: this session's own discard list, no store read, for the immediate
@@ -290,7 +295,7 @@ func discardNoticeSame(a, b []discardNoticeEntry) bool {
 // discardNoticePending is one push's state for the record step. nil when the flag is not on.
 type discardNoticePending struct {
 	base, profile, pass string
-	from                int64 // the discard list's size when the push started
+	from                int64 // how much of the discard list is in the record already (discardNoticeSealed)
 	landed              bool  // the push's head PUT landed (capAfterPublish)
 	sysTell             bool  // this push's stale `#sys` refusal listed the session's `#sys` entry (NWP-20261231-01)
 }
@@ -301,11 +306,31 @@ func discardNoticeBegin(base, profile, pass string) *discardNoticePending {
 		return nil
 	}
 	bare, _ := convergeSplit(profile)
-	dn := &discardNoticePending{base: base, profile: profile, pass: pass}
-	if fi, err := os.Stat(discardListFile(bare, pass)); err == nil {
-		dn.from = fi.Size()
+	return &discardNoticePending{base: base, profile: profile, pass: pass, from: discardNoticeSealed(bare, pass)}
+}
+
+// discardNoticeSealedFile holds how many bytes of the session's discard list the stored record has. The entries of a
+// push that did not land, and those a swap listed between two saves, are past it: the next push that lands seals them.
+func discardNoticeSealedFile(bare, pass string) string {
+	d := convergeDir()
+	if d == "" {
+		return ""
 	}
-	return dn
+	return filepath.Join(d, "told", convergeSessionKey(bare, pass))
+}
+
+// discardNoticeSealed reads it: 0 when there is none, or when the list is shorter (another list).
+func discardNoticeSealed(bare, pass string) int64 {
+	b, err := os.ReadFile(discardNoticeSealedFile(bare, pass))
+	if err != nil {
+		return 0
+	}
+	n, err := strconv.ParseInt(strings.TrimSpace(string(b)), 10, 64)
+	fi, serr := os.Stat(discardListFile(bare, pass))
+	if err != nil || serr != nil || n < 0 || n > fi.Size() {
+		return 0
+	}
+	return n
 }
 
 // headLanded is the capAfterPublish hook on the push's head key.
@@ -358,8 +383,9 @@ func discardNoticeSysRefused(bare, pass string, oldM chunkManifest) bool {
 	return false
 }
 
-// recordAfterPush runs after capFlush (registered before it): the entries this push appended, merged into the record
-// when the head landed, or when this push listed the session's `#sys` entry (sysTell) although it was refused. It never
+// recordAfterPush runs after capFlush (registered before it): the entries that the record does not have yet (dn.from),
+// merged into it when the head landed, or when this push listed the session's `#sys` entry (sysTell) although it was
+// refused. It never
 // changes the push's verdict. Its name is unique in the package on purpose:
 // TestNoBracketOpensInsideABracket follows calls by name, and a shared name such as finish joins other call chains.
 func (dn *discardNoticePending) recordAfterPush(refused bool) {
@@ -380,8 +406,11 @@ func (dn *discardNoticePending) recordAfterPush(refused bool) {
 	}
 	// The record's refusals are its own: pushProfile restores the push's verdict after this returns (only a bracket
 	// owner may name the verdict globals, TestBracketVerdictGlobalsAreReadOnlyInsideABracket).
-	if err := recovered(func() { writeDiscardNotice(dn.base, dn.profile, dn.pass, add) }); err != nil {
+	held := false
+	if err := recovered(func() { held = writeDiscardNotice(dn.base, dn.profile, dn.pass, add) }); err != nil {
 		fmt.Println("push: discard notice not written (could not store)")
+	} else if f := discardNoticeSealedFile(bare, dn.pass); held && f != "" {
+		publishReceiptFile(f, []byte(strconv.FormatInt(int64(len(b)), 10)+"\n"))
 	}
 }
 
@@ -434,53 +463,84 @@ func discardNoticeLoad(base, ref string, dk []byte, into any) (raw string, err e
 
 // discardNoticePut writes body at ref against the value read (expectRef), in its own capWrite bracket. stale is true
 // when the store refused it because the record moved since the read. It reads the bracket's capVerdict, never the
-// verdict globals (NWP-20261009-07).
+// verdict globals (NWP-20261009-07). A nil error means that the store took it: a sign-out's stop ends the bracket's
+// flush before its first request, without a verdict.
 func discardNoticePut(base, ref, raw, body, bare, pass string, dk []byte) (stale bool, err error) {
 	expectRef(ref, raw)
 	defer disarmExpect(ref)
 	var vd capVerdict
+	landed := false
 	err = recovered(func() {
-		vd = capWriteAttr(bare, pass, dk, true, func() { putRef(base, ref, body) }) // walletNotOurs: no spend, no fold
+		vd = capWriteAttr(bare, pass, dk, true, func() { // walletNotOurs: no spend, no fold
+			putRef(base, ref, body)
+			capAfterPublish(ref, func() { landed = true })
+		})
 	})
-	if err == nil && vd.FenceHit {
+	switch {
+	case err != nil:
+	case vd.FenceHit:
 		err = errors.New("fence")
+	case !vd.StaleHit && !landed:
+		err = errors.New("not landed")
 	}
 	return vd.StaleHit, err
 }
 
-// writeDiscardNotice merges add into the profile's record. One log line, counts and fixed words only.
-func writeDiscardNotice(base, profile, pass string, add []discardNoticeEntry) {
+// discardNoticeUnshown is add with the minute after shown (the last minute a card has shown) on each entry that no card
+// would show any more. An entry that the record cur holds already keeps its minute.
+func discardNoticeUnshown(cur, add []discardNoticeEntry, shown int64) []discardNoticeEntry {
+	key := func(e discardNoticeEntry) discardNoticeEntry { e.W = ""; return e } // discardNoticeMerge's
+	held := map[discardNoticeEntry]bool{}
+	for _, e := range cur {
+		held[key(e)] = true
+	}
+	out := append([]discardNoticeEntry(nil), add...)
+	for i, e := range out {
+		if e.T <= shown && !held[key(e)] {
+			out[i].T = shown + 1
+		}
+	}
+	return out
+}
+
+// writeDiscardNotice merges add into the profile's record. held is true when the record holds every entry of add. One
+// log line, counts and fixed words only.
+func writeDiscardNotice(base, profile, pass string, add []discardNoticeEntry) (held bool) {
 	dk, v, ok := skipNoticeDK(base, profile, pass)
 	if !ok {
 		fmt.Println("push: discard notice not written (could not read)")
-		return
+		return false
 	}
 	if write, why := skipNoticeRecoveryLive(base, v); !write {
 		fmt.Println("push: discard notice not written (" + why + ")")
-		return
+		return false
 	}
 	bare, _ := convergeSplit(profile)
 	ref := discardNoticeRef(dk)
 	var cur discardNoticeRecord
+	var shown discardNoticeShownRecord
 	raw, err := discardNoticeLoad(base, ref, dk, &cur)
+	if err == nil {
+		_, err = discardNoticeLoad(base, discardNoticeShownRef(dk), dk, &shown)
+	}
 	for attempt := 0; ; attempt++ {
 		if err != nil {
 			fmt.Println("push: discard notice not written (could not read)")
-			return
+			return false
 		}
 		if sealFencePublishBlocked("ref/" + ref) { // a delete on this phone moved the fence: publish nothing
 			fmt.Println("push: discard notice not written (could not store)")
-			return
+			return false
 		}
-		merged := discardNoticeUnion(cur.E, add)
+		merged := discardNoticeUnion(cur.E, discardNoticeUnshown(cur.E, add, shown.T))
 		if raw != "" && discardNoticeSame(merged, cur.E) {
 			fmt.Println("push: discard notice already holds n=" + strconv.Itoa(len(add))) // another scope of the round wrote it
-			return
+			return true
 		}
 		js, jerr := json.Marshal(discardNoticeRecord{E: merged})
 		if jerr != nil {
 			fmt.Println("push: discard notice not written (could not store)")
-			return
+			return false
 		}
 		if discardNoticeBeforeWrite != nil {
 			discardNoticeBeforeWrite()
@@ -488,19 +548,19 @@ func writeDiscardNotice(base, profile, pass string, add []discardNoticeEntry) {
 		stale, perr := discardNoticePut(base, ref, raw, base64.StdEncoding.EncodeToString(seal(dk, js)), bare, pass, nil)
 		if perr != nil {
 			fmt.Println("push: discard notice not written (could not store)")
-			return
+			return false
 		}
 		if !stale {
 			fmt.Printf("push: discard notice written n=%d\n", len(add))
-			return
+			return true
 		}
 		if attempt == 1 {
 			fmt.Printf("push: discard notice lost a race n=%d\n", len(add))
-			return
+			return false
 		}
 		if write, why := skipNoticeRecoveryLive(base, v); !write {
 			fmt.Println("push: discard notice not written (" + why + ")")
-			return
+			return false
 		}
 		cur = discardNoticeRecord{}
 		raw, err = discardNoticeLoad(base, ref, dk, &cur) // the re-merge: read the moved record again
@@ -696,4 +756,64 @@ func handleGetDiscardNow(conn net.Conn, r *bufio.Reader, dest string) {
 	}
 	lines, err := readDiscardNow(name, pass, cursor)
 	discardNoticeReply(conn, "get-discard-now", lines, err)
+}
+
+// convergeBehindList is the apps whose stored copy is to be put in place on this phone, sorted: every behind app less the
+// storages whose rows this phone merges one by one (convergePins.R). keys is those that may have Keystore keys, whichever
+// phone made them: after the swap such an app has the other phone's data and this phone's keys, so what it encrypted with
+// a key does not open here. Today that is every app but Android's own storages (convergeNotOwn), which have none: the
+// stored data do not say whether their app has keys, and this phone's own record of #keys is as old as its last sign-in or
+// key push, so an app the person signed in to on the other phone since then would be missing. idle is those whose stored
+// copy holds nothing a person did that is not here (convergePins.Q). It reads the session's file whatever NOWHERE_CONVERGE
+// says: the login daemon has none. An error means that the file did not read, so which apps are behind is not known.
+func convergeBehindList(name, pass string) (apps []string, keys, idle map[string]bool, err error) {
+	d := restoreReceiptDir()
+	if d == "" {
+		return nil, nil, nil, nil
+	}
+	p, err := convergePinsAt(filepath.Join(d, "converge", "pins", convergeSessionKey(name, pass)))
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	set := map[string]bool{}
+	for u := range p.U {
+		if validPkgName(u) {
+			set[u] = true
+		}
+	}
+	for _, u := range p.R {
+		delete(set, u)
+	}
+	keys = map[string]bool{}
+	for u := range set {
+		keys[u] = true
+	}
+	for _, u := range convergeNotOwn {
+		delete(keys, u)
+	}
+	return convergeSortedSet(set), keys, p.Q, nil
+}
+
+// handleGetBehind answers "GET-BEHIND": one line a package, "<pkg>" and then "\tkeys" and "\tidle" where they hold, then
+// END; NONE when no app is behind; ERR when the list did not read. No store read. Blind as GET-DISCARD-NOW.
+func handleGetBehind(conn net.Conn, dest string) {
+	conn.SetDeadline(time.Now().Add(10 * time.Second))
+	name, pass, ok := skipNoticeSession(conn, dest)
+	if !ok {
+		discardNoticeRefuse(conn, "get-behind")
+		return
+	}
+	apps, keys, idle, err := convergeBehindList(name, pass)
+	lines := ""
+	for _, u := range apps {
+		lines += u
+		if keys[u] {
+			lines += "\tkeys"
+		}
+		if idle[u] {
+			lines += "\tidle"
+		}
+		lines += "\n"
+	}
+	discardNoticeReply(conn, "get-behind", lines, err)
 }

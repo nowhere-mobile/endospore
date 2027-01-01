@@ -100,8 +100,7 @@ func deleteSnapshotStore(base, name, pass string, version uint64, se []byte) err
 			cur.History = nil // omitempty drops the key, as for a vault that never had history
 		}
 		cur.ReleaseGen++ // NWP-20261029-10: every delete, released or not (see the header)
-		signVault(cur, dk)
-		vh := postBlob(base, serializeVault(cur))
+		vh := postBlob(base, mustVaultBlob(cur, dk, name, pass))
 		putHead(base, name, pass, vh)
 		if cur.RecoveryRef != "" {
 			putRef(base, cur.RecoveryRef, vh)

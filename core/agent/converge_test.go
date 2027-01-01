@@ -583,8 +583,8 @@ func TestConvergeSamePackage(t *testing.T) {
 	for _, sc := range cvAllScopes {
 		cvWant(t, b, sc, "com.a.x", "A "+sc)
 	}
-	if ln := cvLine(l, "vault"); !strings.Contains(ln, " pinned=1 ") {
-		t.Fatalf("the later round did not count the pinned package: %q", ln)
+	if ln := cvLine(l, "vault"); !strings.Contains(ln, " discard=1 ") || !strings.Contains(ln, " pinned=0 ") {
+		t.Fatalf("a later change on the old copy is not counted as a loss: %q", ln)
 	}
 }
 
@@ -854,7 +854,7 @@ func TestConvergePinsEndWithSession(t *testing.T) {
 	for _, sc := range cvAllScopes {
 		cvWant(t, b, sc, "com.a.x", "A "+sc)
 	}
-	if ln := cvLine(l, "vault"); !strings.Contains(ln, " pinned=1 ") {
+	if ln := cvLine(l, "vault"); !strings.Contains(ln, " discard=1 ") || !strings.Contains(ln, " local=0 ") {
 		t.Fatalf("a sign-in that did not land dropped the live session's pin: %q", ln)
 	}
 	if d := cvDiscards(b); !strings.Contains(d, "com.a.x\tvault\t") {
@@ -1158,13 +1158,28 @@ func TestConvergeRemovedLocalDiscard(t *testing.T) {
 // NWP-20261225-12: unknown units (a head that carried a unit unread with no known digest)
 // ---------------------------------------------------------------------------------------------------
 
-// cvUnfetched is this phone not having fetched pkg's data: pkg leaves its vault and #de trees, and the next seal of
-// those scopes carries it unread from the stored head (NOWHERE_UNFETCHED_LIST). cvFetched ends it.
-func (p *cvPhone) cvUnfetched(pkg string) {
+// cvSkeleton leaves of pkg on this phone what an install makes: its two empty folders in each data tree.
+func (p *cvPhone) cvSkeleton(pkg string) {
 	p.t.Helper()
 	for _, sc := range []string{"", "#de"} {
-		os.RemoveAll(filepath.Join(p.dirs[sc], pkg))
+		root := filepath.Join(p.dirs[sc], pkg)
+		if err := os.RemoveAll(root); err != nil {
+			p.t.Fatal(err)
+		}
+		for _, d := range []string{"cache", "code_cache"} {
+			if err := os.MkdirAll(filepath.Join(root, d), 0o700); err != nil {
+				p.t.Fatal(err)
+			}
+		}
 	}
+}
+
+// cvUnfetched is this phone not having fetched pkg's data: of pkg only the install's empty folders are in its vault and
+// #de trees, and the next seal of those scopes carries it unread from the stored head (NOWHERE_UNFETCHED_LIST).
+// cvFetched ends it.
+func (p *cvPhone) cvUnfetched(pkg string) {
+	p.t.Helper()
+	p.cvSkeleton(pkg)
 	p.t.Setenv("NOWHERE_UNFETCHED_LIST", unfList(p.t, pkg))
 }
 
@@ -1991,4 +2006,423 @@ func TestConvergeOtherOwnRetrySameDigestOwnership(t *testing.T) {
 	if walked.PkgOwn != nil {
 		t.Fatalf("the walked manifest's pown changed in place: %v", walked.PkgOwn)
 	}
+}
+
+// The other phone saves an app again and again; nobody touches it here. This phone must not be told anything.
+func TestS18AppsUntouchedIsNotTold(t *testing.T) {
+	ps := cvWorld(t, "s18aquiet", "1", 2, s18aX, s18aY)
+	a, b := ps[0], ps[1]
+	for i := 1; i <= 3; i++ {
+		text := fmt.Sprintf("A%d", i)
+		a.change(s18aX, text, cvAllScopes...)
+		a.save("a" + text)
+		b.save("b" + text)
+		for _, sc := range cvAllScopes {
+			cvWant(t, b, sc, s18aX, text+" "+sc)
+		}
+		s18aNotTold(t, b, "after the other phone's save "+text)
+	}
+}
+
+// This phone holds an older copy of an app that the other phone changed. An edit made here on that older copy cannot
+// be kept (the first saved copy wins); the person must be told, once for each edit, and not again when nothing is new.
+func TestS18AppsEditOnAnOldCopyIsToldOnce(t *testing.T) {
+	ps := cvWorld(t, "s18aold", "1", 2, s18aX, s18aY)
+	a, b := ps[0], ps[1]
+	a.change(s18aX, "A1", s18aData...)
+	a.save("a1", s18aData...)
+	b.save("b1", s18aData...)
+	s18aNotTold(t, b, "after a quiet save")
+	b.change(s18aX, "B1", s18aData...)
+	b.save("b2", s18aData...)
+	if n := b.s18aTold(s18aX); n != 2 {
+		t.Fatalf("B's edit is not in the store, and B lists %d of 2 scopes as lost: %q", n, cvDiscards(b))
+	}
+	b.save("b3", s18aData...)
+	a.change(s18aX, "A2", s18aData...)
+	a.save("a2", s18aData...)
+	b.save("b4", s18aData...)
+	if n := b.s18aTold(s18aX); n != 2 {
+		t.Fatalf("B did nothing more and is told again (%d lines): %q", n, cvDiscards(b))
+	}
+	b.change(s18aX, "B2", s18aData...)
+	b.save("b5", s18aData...)
+	if n := b.s18aTold(s18aX); n != 4 {
+		t.Fatalf("B's second edit is not told (%d lines, want 4): %q", n, cvDiscards(b))
+	}
+	s18aWant(t, b, s18aX, "A2")
+}
+
+// A change of the PIN on this phone writes a new stored head over the other phone's save, with the same data in it.
+// This phone's next save must still see that the other phone changed an app. (A renewal of the storage plan and a phone
+// pairing write such a head too.)
+func TestS18AppsPinChangeDoesNotHideTheOther(t *testing.T) {
+	ps := cvWorld(t, "s18apin", "1", 2, s18aX, s18aY)
+	a, b := ps[0], ps[1]
+	a.change(s18aX, "A1", s18aData...)
+	a.save("a1", s18aData...)
+	b.do(func() {
+		if err := setStoredPIN(b.base, b.name, b.pass, "123456", nil); err != nil {
+			t.Fatalf("fixture: the PIN was not set: %v", err)
+		}
+	})
+	b.change(s18aY, "B1", s18aData...)
+	b.save("b1", s18aData...)
+	s18aWant(t, b, s18aX, "A1")
+	s18aWant(t, b, s18aY, "B1")
+	s18aNotTold(t, b, "after a PIN change")
+}
+
+// An On-demand app whose data this phone never fetched: the other phone changes it. Nothing was changed here. A save that
+// cannot read which apps those are is refused, and says nothing of any app: nobody is told, and no app is behind for it.
+func TestS18AppsUnfetchedIsNotTold(t *testing.T) {
+	ps := cvWorld(t, "s18aunf", "1", 2, s18aX, s18aY)
+	a, b := ps[0], ps[1]
+	for i := 1; i <= 2; i++ {
+		text := fmt.Sprintf("A%d", i)
+		cvFetched(t)
+		a.change(s18aX, text, s18aData...)
+		a.save("a"+text, s18aData...)
+		b.cvUnfetched(s18aX)
+		list := os.Getenv("NOWHERE_UNFETCHED_LIST")
+		t.Setenv("NOWHERE_UNFETCHED_LIST", filepath.Join(t.TempDir(), "gone"))
+		for _, sc := range s18aData {
+			if rf, l := b.sealIn("unread"+text, sc); rf == "" || sealRefusedWhy != "unfetched-unknown" || !strings.Contains(l, "why=unfetched-list") {
+				t.Fatalf("scope %q: refused %q, why %q, want unfetched-unknown\n%s", sc, rf, sealRefusedWhy, l)
+			}
+		}
+		s18aNotTold(t, b, "a save that could not read which apps are not here")
+		if n := len(b.critBehind()); n != 0 {
+			t.Fatalf("a save that could not read which apps are not here left %d app(s) behind", n)
+		}
+		t.Setenv("NOWHERE_UNFETCHED_LIST", list)
+		b.save("b"+text, s18aData...)
+		s18aWant(t, b, s18aX, text)
+		s18aNotTold(t, b, "an app whose data is not on this phone")
+	}
+}
+
+// The other phone's head lands between this phone's look at the store and its own save. The retry takes that head in. An
+// app that only the sign-in wake wrote here, and an app whose older copy was already judged, are not lost changes.
+func TestS18AppsOvertakenSaveTellsNothing(t *testing.T) {
+	r := s18aRace(t, "s18aretry", s18aX, s18aY, cvWakePkg)
+	a, b := r.a, r.b
+	a.cvWake(cvWakePkg)
+	s18aSettle(t, a)
+	b.change(s18aX, "B1", "")
+	b.save("b1", "")
+	a.save("a1", "") // X is behind here, and judged
+	s18aNotTold(t, a, "after the first save")
+	h1 := r.get()
+	b.change(s18aX, "B2", "")
+	b.change(cvWakePkg, "B2", "")
+	b.save("b2", "")
+	r.hb = r.get()
+	r.set(h1)
+	a.change(s18aY, "A2", "")
+	rf, l := r.sealLosing(t, "a2")
+	if rf != "" || !strings.Contains(l, "landed flipped=2") {
+		t.Fatalf("the staging did not hold: %q\n%s", rf, l)
+	}
+	cvWant(t, a, "", s18aX, "B2 ")
+	cvWant(t, a, "", cvWakePkg, "B2 ")
+	cvWant(t, a, "", s18aY, "A2 ")
+	s18aNotTold(t, a, "a save that the other phone overtook")
+	// The edit made here on the older copy after that is a lost change, and is told.
+	a.change(s18aX, "A3", "")
+	a.save("a3", "")
+	if n := a.s18aTold(s18aX); n != 1 {
+		t.Fatalf("an edit on the older copy: told %d times, want 1", n)
+	}
+}
+
+// The person puts back an earlier version of the profile on phone B while phone A is signed in. That version was
+// saved before the switch was on (its head has no round tag). A's next save must not undo it.
+func TestS18CritEarlierVersionIsNotUndone(t *testing.T) {
+	ps := cvWorld(t, "s18critroll", "measure", 2, s18aX, s18aY)
+	a, b := ps[0], ps[1]
+	var before uint64
+	b.do(func() {
+		_, v, _ := readVaultHead(b.base, b.name, b.pass)
+		before = v.Version
+	})
+	t.Setenv("NOWHERE_CONVERGE", "1")
+	a.login(s18aData...)
+	b.login(s18aData...)
+	a.change(s18aX, "A1", s18aData...)
+	a.save("a1", s18aData...)
+	a.change(s18aX, "A2", s18aData...)
+	a.save("a2", s18aData...)
+	b.do(func() {
+		if _, err := rollbackHead(b.base, b.name, b.pass, before, nil); err != nil {
+			t.Fatalf("fixture: the earlier version was not put back: %v", err)
+		}
+	})
+	cvWant(t, b, "", s18aX, "seed "+s18aX+" ")
+	a.change(s18aY, "A3", s18aData...)
+	l := a.save("a3", s18aData...)
+	if got := a.stored("", cvRel("", s18aX)); got != "seed "+s18aX+" " {
+		t.Errorf("the person put the earlier version back, and the other phone's next save undid it: the store holds %q\n%s", got, cvLine(l, "vault"))
+	}
+}
+
+// The older versions of a profile are in its vault's header. When that header does not open with the vault's key, the
+// re-read answers "unreadable" and the save takes no verdict; it never answers "not an earlier version".
+func TestS18EarlierVersionNeedsTheHeader(t *testing.T) {
+	a := cvWorld(t, "s18hdr", "1", 1, s18aX)[0]
+	vaultOf := func() (v *vault) {
+		a.do(func() { _, v, _ = readVaultHead(a.base, a.name, a.pass) })
+		return v
+	}
+	older := vaultOf().Manifest
+	a.change(s18aX, "A1", s18aData...)
+	a.save("a1", s18aData...)
+	read := func() (ok bool, m chunkManifest) {
+		a.do(func() { _, m, ok = convergeRemoteHead(a.base, a.name, a.pass) })
+		return ok, m
+	}
+	if ok, m := read(); !ok || m.sealed == 0 || m.sealed != vaultOf().LastSeal || !m.past[older] || len(m.past) != 1 {
+		t.Fatalf("a head this phone just saved: readable %v, saved at %d, older versions %v; want the time of that save and the one version before it", ok, m.sealed, m.past)
+	}
+	keys := recRefUnread(t)
+	if ok, _ := read(); ok {
+		t.Fatal("the vault's header did not open, and the head still counted as read")
+	}
+	if len(*keys) != 1 || len((*keys)[0]) != 32 {
+		t.Fatalf("the header was asked for with %d keys, want the vault's own", len(*keys))
+	}
+}
+
+// A vault whose header does not open is a head that does not read: its older versions and the time of its last save are
+// unknown, and no save goes over it, whatever the switch says.
+func TestS18UnreadHeaderRefusesTheSave(t *testing.T) {
+	for _, mode := range []string{"1", "measure", ""} {
+		t.Run("mode "+mode, func(t *testing.T) {
+			a := cvWorld(t, "s18hdrsave"+mode, mode, 1, s18aX)[0]
+			head := a.headOf("")
+			a.change(s18aX, "A1", "")
+			recRefUnread(t)
+			sealRefusedWhy = ""
+			if rf, l := a.sealIn("a1", ""); rf == "" || sealRefusedWhy != "unreadable-head" {
+				t.Fatalf("refused %q, why %q, want unreadable-head\n%s", rf, sealRefusedWhy, l)
+			}
+			if got := a.headOf(""); got != head {
+				t.Fatalf("the stored head moved from %s to %s", short(head), short(got))
+			}
+		})
+	}
+}
+
+// An On-demand app is opened here after the other phone saved it again. The fetch places the copy stored then, so an edit
+// made after it is an edit of that copy and is stored; without an edit nothing is judged, told or put behind.
+func TestS18FetchedAppIsOnTheCopyPlaced(t *testing.T) {
+	for i, c := range []struct {
+		what                string
+		edit                bool
+		saveCut, fetchTwice bool
+	}{
+		{what: "nothing changed here"},
+		{what: "changed here", edit: true},
+		{what: "after a save that was cut", saveCut: true},
+		{what: "changed here, after a save that was cut", edit: true, saveCut: true},
+		{what: "changed here, after a fetch that was cut", edit: true, fetchTwice: true},
+	} {
+		t.Run(c.what, func(t *testing.T) {
+			ps := cvWorld(t, fmt.Sprintf("s18fetched%d", i), "1", 2, s18aX, s18aY)
+			a, b := ps[0], ps[1]
+			f := b.s18SignInWithout(s18aX)
+			a.change(s18aX, "A1", s18aData...)
+			a.save("a1", s18aData...)
+			if c.saveCut { // carries the app's stored copy, and gives it no verdict
+				f.cut("b1")
+			} else {
+				f.save("b1")
+			}
+			s18aWant(t, b, s18aX, "A1")
+			a.change(s18aX, "A2", s18aData...)
+			a.save("a2", s18aData...)
+			if c.fetchTwice {
+				f.tapCut()
+			}
+			f.tap()
+			s18aWantLive(t, b, s18aX, "A2")
+			want := "A2"
+			if c.edit {
+				want = "B1"
+				b.change(s18aX, want, s18aData...)
+			}
+			f.save("b2")
+			s18aWant(t, b, s18aX, want)
+			s18aNotTold(t, b, "an app whose data were just fetched")
+			if n := len(b.critBehind()); n != 0 {
+				t.Fatalf("%d app(s) behind after a fetch of the stored copy", n)
+			}
+		})
+	}
+}
+
+// No phone has read the app's data since apps have digests, so this phone's base lists the app as unknown. The other phone
+// saves it, this phone fetches that copy, and the other phone saves the app again. This phone knows by then which copy lies
+// here: its next save takes the newer one, and does not publish the fetched one over it.
+func TestS18FetchMakesAnUnknownAppKnown(t *testing.T) {
+	ps := cvUnkWorld(t, "s18fetchunk", s18aU, s18aX)
+	a, b := ps[0], ps[1]
+	f := b.s18SignInWithout(s18aU)
+	a.change(s18aU, "A1", s18aData...)
+	a.save("a1", s18aData...)
+	f.tap()
+	s18aWantLive(t, b, s18aU, "A1")
+	a.change(s18aU, "A2", s18aData...)
+	a.save("a2", s18aData...)
+	f.save("b1")
+	s18aWant(t, b, s18aU, "A2")
+	s18aNotTold(t, b, "an app whose data were just fetched")
+}
+
+// The list stored now gives no answer for the app (here: it has no span of it), so the fetch places the sign-in's older
+// copy. The base must name that copy: against the newer one that this phone's last save carried, the older data would read
+// as an edit made here and go over the other phone's.
+func TestS18FetchOfTheSignInsCopyIsNoEdit(t *testing.T) {
+	ps := cvWorld(t, "s18fetchold", "1", 2, s18aX, s18aY)
+	a, b := ps[0], ps[1]
+	seed := b.s18BaseSum("", s18aX)
+	f := b.s18SignInWithout(s18aX)
+	a.change(s18aX, "A1", s18aData...)
+	a.save("a1", s18aData...)
+	f.save("b1")
+	if d := b.s18BaseSum("", s18aX); d == "" || d == seed {
+		t.Fatal("fixture: this phone's save did not take the other phone's copy into its base")
+	}
+	for _, sc := range s18aData {
+		csPlant(b, sc, func(m *chunkManifest) { delete(m.PkgSpan, s18aX) })
+	}
+	f.tap()
+	s18aWantLive(t, b, s18aX, "seed "+s18aX)
+	if d := b.s18BaseSum("", s18aX); d != seed {
+		t.Fatalf("the base names the digest %.8s, want the placed copy's %.8s", d, seed)
+	}
+}
+
+// An app whose data were never fetched to this phone is turned Off here, while the other phone changed it: the removal is
+// not kept (the first saved copy wins), and the person is told, once. The same for a removed app while another one is
+// still not fetched.
+func TestS18RemovedAppBesideUnfetchedOnesIsTold(t *testing.T) {
+	for i, c := range []struct{ what, listed string }{{"the listed app itself", s18aX}, {"another app is listed", s18aU}} {
+		t.Run(c.what, func(t *testing.T) {
+			ps := cvWorld(t, fmt.Sprintf("s18offunf%d", i), "1", 2, s18aX, s18aY, s18aU)
+			a, b := ps[0], ps[1]
+			a.change(s18aX, "A1", s18aData...)
+			a.save("a1", s18aData...)
+			for _, sc := range s18aData {
+				if err := os.RemoveAll(filepath.Join(b.dirs[sc], s18aX)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			b.cvUnfetched(c.listed)
+			t.Setenv("NOWHERE_DROP_LIST", dropListAt(t, s18aX))
+			b.save("b1", s18aData...)
+			s18aWant(t, b, s18aX, "A1")
+			if n, lines := b.s18aNotices(s18aX), b.s18aTold(s18aX); n != 1 || lines != len(s18aData) {
+				t.Fatalf("the removal was not kept, and the person is told %d times in %d lines, want 1 and one line a part: %q", n, lines, cvDiscards(b))
+			}
+			b.save("b2", s18aData...)
+			if lines := b.s18aTold(s18aX); lines != len(s18aData) {
+				t.Fatalf("nothing new, and the list has %d lines, want %d: %q", lines, len(s18aData), cvDiscards(b))
+			}
+		})
+	}
+}
+
+// Android gives an app's folders modes (0771) that a restore does not put back (0700). An app that nobody touched must not
+// read as changed on the phone that was signed in later.
+func TestS18FolderModesAreNoChange(t *testing.T) {
+	ps := cvWorld(t, "s18modes", "1", 2, s18aX, s18aY)
+	a, b := ps[0], ps[1]
+	a.change(s18aX, "A1", s18aData...)
+	if err := os.Chmod(filepath.Join(a.dirs[""], s18aX, "files"), 0o771); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(filepath.Join(a.dirs["#de"], s18aX, "shared_prefs"), 0o771); err != nil {
+		t.Fatal(err)
+	}
+	a.save("a1", s18aData...)
+	b.login(s18aData...)
+	l := b.save("b1", s18aData...)
+	for _, w := range []string{"vault", "de"} {
+		if ln := cvLine(l, w); !strings.Contains(ln, " local=0 ") || !strings.Contains(ln, " remote=0 ") {
+			t.Errorf("nobody changed anything since the sign-in: %q", ln)
+		}
+	}
+	a.change(s18aX, "A2", s18aData...)
+	a.save("a2", s18aData...)
+	b.save("b2", s18aData...)
+	s18aWant(t, b, s18aX, "A2")
+	s18aNotTold(t, b, "an app that this phone never touched")
+}
+
+// An app that falls behind between two parts of one save is held back in the parts still to come, although the save took
+// its verdicts before.
+func TestS18AnAppThatFallsBehindWithinASaveIsHeldBack(t *testing.T) {
+	b := cvWorld(t, "s18late", "1", 2, s18aX, s18aY)[1]
+	b.change(s18aX, "B", "#de")
+	b.save("late", "") // takes the verdicts: nothing moved, and nothing is behind
+	b.do(func() { convergePin(b.name, b.pass, map[string]bool{s18aX: true}) })
+	b.save("late", "#de")
+	cvWant(t, b, "#de", s18aX, "seed "+s18aX+" #de")
+}
+
+// With the switch on "measure" a save writes the files and the lines that the release writes. The base of a head whose list
+// this phone did not see holds no digest, the round's file names no app that was opened here, and an app never fetched here
+// counts like any other.
+func TestS18MeasureWritesTheReleasesFiles(t *testing.T) {
+	p := cvWorld(t, "s18measfiles", "measure", 1, s18aX, s18aY)[0]
+	held := filepath.Join(t.TempDir(), "held.list")
+	if err := os.WriteFile(held, []byte("# what this handset is holding\n#stamp 13\n#opened\n"+s18aX+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("NOWHERE_HELD_LIST", held)
+	t.Setenv("NOWHERE_HELD_FRESH", "1")
+	p.do(func() {
+		if err := setStoredPIN(p.base, p.name, p.pass, "123456", nil); err != nil {
+			t.Fatalf("fixture: the PIN was not set: %v", err)
+		}
+	})
+	p.change(s18aY, "A1", "")
+	if ln := cvLine(p.save("m1", ""), "vault"); !strings.Contains(ln, " why=unindexed-base ") {
+		t.Errorf("after a head whose list this phone did not see: %q, want why=unindexed-base", ln)
+	}
+	p.do(func() {
+		b, err := os.ReadFile(convergeRoundFile(p.name, p.pass, "m1"))
+		if err != nil || !bytes.Contains(b, []byte(`"round":"m1"`)) || bytes.Contains(b, []byte(`"opened"`)) || bytes.Contains(b, []byte(`"fresh"`)) {
+			t.Errorf("the round's file names what was opened here, or did not read (%v): %s", err, b)
+		}
+	})
+	q := &convergePlan{mode: cvMeasure}
+	q.noteUnfetched(map[string]bool{s18aX: true}, true)
+	q.noteUnfetched(nil, false)
+	if q.unf != nil || q.logged {
+		t.Errorf("measure takes the apps that were never fetched here apart (%v), or gives no verdict without their list (%v)", q.unf, q.logged)
+	}
+}
+
+// One phone alone. Two saves of one part in rounds whose vault save made no round file (it could not read the
+// store). The second one never lands. The person's edit must still be saved by the next save.
+func TestS18CritSavesWithoutARound(t *testing.T) {
+	r := s18aRace(t, "s18critq0", s18aX, s18aY)
+	a := r.a
+	a.do(func() { r.key = strings.TrimPrefix(headKey(a.base, a.name+"#de", a.pass), "ref/") })
+	a.change(s18aX, "A1", "#de")
+	if rf, l := a.sealIn("n1", "#de"); rf != "" {
+		t.Fatalf("fixture: %s\n%s", rf, l)
+	}
+	landed := r.get()
+	a.change(s18aX, "A2", "#de")
+	a.s18aCut("n2", "#de")
+	r.set(landed) // the store never had it
+	a.save("n3", s18aData...)
+	cvWant(t, a, "#de", s18aX, "A2 #de")
+	a.change(s18aX, "A3", "#de")
+	a.save("n4", s18aData...)
+	cvWant(t, a, "#de", s18aX, "A3 #de")
+	s18aNotTold(t, a, "one phone alone")
 }

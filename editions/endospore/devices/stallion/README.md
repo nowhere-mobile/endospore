@@ -5,6 +5,7 @@
 This dir is the **device tier** (see AGENTS.md "Repository layout") under the Endospore (GrapheneOS)
 edition — only the bits hardcoded to *this* device:
 
+- `support-end` — the last month of GrapheneOS's full support for the 10a; `build-device.sh` builds no image past it.
 - `vendor/etc/os-ref` — `os-stallion`, the per-device OTA payload ref.
 - `vendor/etc/default-home` — the page-2 home seed: `nowhere_roamd.sh` `seed_home()` injects these apps into
   a fresh roamed profile's `launcher.db`, because GrapheneOS Launcher3 imports only the dock from the
@@ -31,9 +32,10 @@ edition — only the bits hardcoded to *this* device:
 ## Provenance / parity with lynx
 stallion's device tier was copied from lynx (Pixel 7a) in `e1aec89c` (2026-07-22). The four patches and
 `default-home` carry the **same code** as `devices/lynx`'s and are applied unchanged; the Launcher3 and
-Settings overlays are the same files too. Only `os-ref` differs. The launcher patches edit the **shared**
+Settings overlays are the same files too. `os-ref` and `support-end` differ, and lynx's `dex2oat-lynx.mk` has
+no counterpart here. The launcher patches edit the **shared**
 GrapheneOS Launcher3 source, so nothing in them is specific to this device's hardware. The line-2 header
-comments of `launcher3-grid.sh`, `launcher3-qsb-firstscreen.sh` and `launcher3-media-ring-smooth.sh` still
+comments of `launcher3-grid.sh` and `launcher3-qsb-firstscreen.sh` still
 name the Pixel 7a (lynx), and the grid patch's rationale describes lynx's display options. The header
 comment of `default_workspace_5x5.xml` names lynx as well.
 
@@ -44,7 +46,7 @@ NEEDS-DEVICE row in `docs/backlog.md`. If the grid differs on the 10a's display,
 here.
 
 What the record does hold for stallion: web install and custom-AVB-key relock proven on 2026-07-19
-(`docs/device-onboarding.md`), and stallion images in the fleet releases, most recently 0.5.45 (build
-2026101201, `NWP-20261012-01` in `worklog.md`).
+(`docs/device-onboarding.md`), and stallion images in the fleet releases (`worklog.md`), 0.5.67 among them
+(build 2026122403, `NWP-20261224-27`).
 
 A second Pixel adds a sibling `devices/<codename>/`; nothing here belongs at the edition (OS) level.

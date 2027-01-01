@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # test-dropssaid.sh [--mutate] [roamd] -- NWP-20261115-01 (dn-1023 #4): roamd's dropssaid op, the gate's clean-up of a
-# sign-in that did not land. It removes exactly nowhere-ssaid-seed and settings_ssaid.xml from users/<uid>: never
+# sign-in that did not land. It removes exactly nowhere-ssaid-seed, settings_ssaid.xml and
+# settings_ssaid.xml.fallback (NWP-20261224-35: Android 17 QPR2's own copy) from users/<uid>: never
 # through a link at users/<uid>, never creating the directory, never for a uid under 10, and it answers ERR-RM when a
 # file stays. The arm is extracted with arm_of and /data is re-rooted (as test-userdir-orphan.sh does); every case runs
 # under each shell found of bash, sh, dash and mksh. --mutate: each D mutant must be CONVICTED under every shell found;
@@ -90,6 +91,14 @@ cases() {
   case "$log" in *"dropssaid user 17: 2 SSAID file(s) removed, 0 stuck"*) ;; *) fail "C8 the log line is '$log'" ;; esac
   case "$log" in *"$HEX"*) fail "C8 the log holds the seed's content" ;; esac
   e=$(cat "$r/stderr" 2>/dev/null); [ -z "$e" ] || fail "C1 stderr: $e"
+
+  # C9 (NWP-20261224-35) the framework's copy goes too, and the copies of the other settings files stay.
+  r=$(mkroot); d="$r/data/system/users/17"; mkdir -p "$d"
+  printf 'x' > "$d/settings_ssaid.xml"; printf 'x' > "$d/settings_ssaid.xml.fallback"; printf 's' > "$d/settings_secure.xml.fallback"
+  run_arm "$sh" "$armf" "$r" 17
+  res_is "$r" "OK 2" "C9 the table and its copy"
+  [ -e "$d/settings_ssaid.xml.fallback" ] && fail "C9 settings_ssaid.xml.fallback is still there"
+  [ -e "$d/settings_secure.xml.fallback" ] || fail "C9 settings_secure.xml.fallback was removed"
 
   # C2 only the seed.
   r=$(mkroot); d="$r/data/system/users/17"; mkdir -p "$d"; printf '%s' "$HEX" > "$d/nowhere-ssaid-seed"
@@ -187,7 +196,9 @@ PY
 mutant "D1 the link check removed" \
   "[('    if [ -L \"\$_dsd\" ]; then\n      echo \"[roamd] dropssaid user', '    if false; then\n      echo \"[roamd] dropssaid user')]"
 mutant "D2 settings_secure.xml added to the list" \
-  "[('for _dsf in nowhere-ssaid-seed settings_ssaid.xml; do', 'for _dsf in nowhere-ssaid-seed settings_ssaid.xml settings_secure.xml; do')]"
+  "[('for _dsf in nowhere-ssaid-seed settings_ssaid.xml settings_ssaid.xml.fallback; do', 'for _dsf in nowhere-ssaid-seed settings_ssaid.xml settings_ssaid.xml.fallback settings_secure.xml; do')]"
+mutant "D7 the framework's copy left behind (NWP-20261224-35)" \
+  "[('for _dsf in nowhere-ssaid-seed settings_ssaid.xml settings_ssaid.xml.fallback; do', 'for _dsf in nowhere-ssaid-seed settings_ssaid.xml; do')]"
 mutant "D3 the uid >= 10 check removed" \
   "[('    [ \"\$uid\" -ge 10 ] || { echo \"ERR-UID\" > \"\$RES\"; chmod 600 \"\$RES\"; exit 0; }\n    _dsd=', '    _dsd=')]"
 mutant "D4 a mkdir -p of the directory added" \

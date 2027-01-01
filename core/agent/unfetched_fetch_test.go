@@ -2,7 +2,9 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -849,5 +851,423 @@ func TestOdListNamesMatchRoamd(t *testing.T) {
 	}
 	if odUnfetchedCE != "unfetched.ce" || odUnfetchedDE != "unfetched.de" {
 		t.Errorf("the agent's list names drifted from roamd's: %s %s", odUnfetchedCE, odUnfetchedDE)
+	}
+}
+
+// NWP-20270107-35: a fetch takes the app's pieces from the list stored NOW when they are not the sign-in's. In these
+// tests A is the other phone and B this one; A keeps ONE tree, because a second psWrite gives new file times, so new
+// pieces.
+
+const ufStoredNowLine = "fetch-oddata: planned from the list stored now, "
+
+// ufPhone is one phone's own state, blob cache and unfetched list ("" for A, which has nothing unfetched).
+type ufPhone struct{ state, cache, list string }
+
+// use makes p the phone the next calls run on.
+func (p ufPhone) use(t *testing.T) {
+	t.Helper()
+	t.Setenv("NOWHERE_STATE", p.state)
+	t.Setenv("NOWHERE_BLOBCACHE", p.cache)
+	t.Setenv("NOWHERE_UNFETCHED_LIST", p.list)
+	resetSealCaches()
+	capReadCache = map[string]capEntry{}
+}
+
+// ufPut writes one file of a phone's tree.
+func ufPut(t *testing.T, root, rel, body string) {
+	t.Helper()
+	p := filepath.Join(root, rel)
+	if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// ufOpenApp is A opening ufOD: its data moves from the hold to the app's own place, and one file changes.
+func ufOpenApp(t *testing.T, tree string) {
+	t.Helper()
+	if err := os.Rename(filepath.Join(tree, psHold(ufOD)), filepath.Join(tree, ufOD)); err != nil {
+		t.Fatal(err)
+	}
+	ufPut(t, tree, ufOD+"/shared_prefs/od.xml", strings.Repeat("od-prefs of the other phone ", 400))
+}
+
+// ufFetchOD fetches ufOD into e and returns the verb's output and error. A piece the store no longer has panics
+// (main's recover ends the verb there); it is returned as the error.
+func ufFetchOD(t *testing.T, base string, e ufEnv) (string, error) {
+	t.Helper()
+	var err error
+	out := captureStdout(t, func() {
+		if rerr := recovered(func() {
+			_, _, _, err = fetchOdData(base, e.scope, unfPass, ufOD, e.dest, filepath.Join(e.dir, "noderoot"), e.dir)
+		}); rerr != nil {
+			err = rerr
+		}
+	})
+	return out, err
+}
+
+// ufHoldIs requires e's hold of ufOD to be want: the same files, each byte for byte.
+func ufHoldIs(t *testing.T, e ufEnv, want map[string][]byte) {
+	t.Helper()
+	got := psRegularFiles(t, filepath.Join(e.dest, psHold(ufOD)))
+	for rel, b := range want {
+		if !bytes.Equal(got[rel], b) {
+			t.Errorf("%s in the hold is not the wanted copy (%d B, want %d B)", rel, len(got[rel]), len(b))
+		}
+	}
+	for rel := range got {
+		if _, ok := want[rel]; !ok {
+			t.Errorf("the hold holds %s, which the wanted copy does not", rel)
+		}
+	}
+}
+
+// The row's test, on a store that releases and collects, with the shipped retention: whatever number of times the other
+// phone saved since this phone's sign-in, the fetch places the copy stored now. NOWHERE_CONVERGE changes nothing.
+func TestFetchOdData_StoredNowRelease(t *testing.T) {
+	cases := []struct {
+		name   string
+		saves  int  // A's saves after B's sign-in
+		opens  bool // A opens the app and changes one file before them
+		bSaves bool // B saves after them, while the app is listed
+		mode   string
+	}{
+		{"open0", 0, true, false, ""},
+		{"open1", 1, true, false, ""},
+		{"open2", 2, true, false, ""},
+		{"open3", 3, true, false, ""},
+		{"open4", 4, true, false, ""},
+		{"still0", 0, false, false, ""},
+		{"still1", 1, false, false, ""},
+		{"still2", 2, false, false, ""},
+		{"still3", 3, false, false, ""},
+		{"still4", 4, false, false, ""},
+		{"bsaves", 1, true, true, ""},
+		{"measure", 2, true, false, "measure"},
+		{"on", 2, true, false, "1"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			prof := "ufnow" + c.name
+			r := sprelSetup(t, prof, unfPass, 0)
+			sprscOn(t)
+			for _, k := range []string{"NOWHERE_SNAP_AUTO", "NOWHERE_SNAP_AUTO_RECENT", "NOWHERE_SNAP_AUTO_HOURLY"} {
+				t.Setenv(k, "")
+			}
+			a := ufPhone{state: os.Getenv("NOWHERE_STATE"), cache: os.Getenv("NOWHERE_BLOBCACHE")}
+			b := ufPhone{state: t.TempDir(), cache: t.TempDir()}
+			tree := psWrite(t, ufFiles())
+			round := 0
+			save := func(root string) chunkManifest {
+				round++
+				ufPut(t, root, chooserPkg+"/files/round", strings.Repeat(string(rune('a'+round)), 4000))
+				m, _ := pksSeal(t, r.base, prof, root)
+				sprmsCollect(r, r.sent(t))
+				return m
+			}
+			a.use(t)
+			save(tree)
+			// Else the day's first snapshot keeps the pieces B plans, and nothing is ever gone.
+			ufPut(t, tree, psHold(ufOD)+"/shared_prefs/od.xml", strings.Repeat("od-prefs at the sign-in ", 400))
+			m := save(tree)
+
+			b.use(t)
+			e, skipped, _ := ufRestoreHead(t, r.base, prof, m)
+			b.list = filepath.Join(e.dir, odUnfetchedCE)
+			_, _, head, ok := resolveKeyHead(r.base, prof, unfPass)
+			if !ok {
+				t.Fatal("no head")
+			}
+			captureStdout(t, func() { finishRestore(prof, unfPass, head, skipped) })
+
+			a.use(t)
+			if c.opens && c.saves > 0 {
+				ufOpenApp(t, tree)
+			}
+			for i := 0; i < c.saves; i++ {
+				save(tree)
+			}
+			want := ufExpectHold(psRegularFiles(t, tree), ufOD)
+
+			b.use(t)
+			if c.bSaves {
+				before := headManifestOf(t, r.base, prof, unfPass)
+				after := save(e.dest)
+				bc, _, _ := pkgSpanChunks(before, ufOD)
+				ac, _, ok := pkgSpanChunks(after, ufOD)
+				if !ok || strings.Join(ac, ",") != strings.Join(bc, ",") {
+					t.Fatal("B's save while the app is listed does not hold A's copy")
+				}
+			}
+			t.Setenv("NOWHERE_CONVERGE", c.mode)
+			out, err := ufFetchOD(t, r.base, e)
+			if err != nil {
+				t.Fatalf("the fetch after %d save(s) of the other phone: %v", c.saves, err)
+			}
+			ufHoldIs(t, e, want)
+			if moved := c.opens && c.saves > 0; strings.Contains(out, ufStoredNowLine) != moved {
+				t.Errorf("the planned-from-the-stored-list line: want printed=%v\n%s", moved, out)
+			}
+			if strings.Contains(out, ufOD) {
+				t.Errorf("the output names the package:\n%s", out)
+			}
+			if ufReadList(t, b.list)[ufOD] {
+				t.Error("the app is still listed after the fetch")
+			}
+		})
+	}
+}
+
+// ufTwoPhones is the plain store's fixture: A saves ufFiles(), B signs in with the skip on, A changes its tree and
+// saves again. It returns B's session, A's tree and the second save's list.
+func ufTwoPhones(t *testing.T, prof string, change func(tree string)) (ufEnv, string, chunkManifest) {
+	t.Helper()
+	pksEnv(t)
+	t.Setenv("NOWHERE_UNFETCHED_LIST", "")
+	tree := psWrite(t, ufFiles())
+	base := pksFirst(t, prof, tree)
+	e, _, _ := ufRestoreHead(t, base, prof, headManifestOf(t, base, prof, unfPass))
+	list := os.Getenv("NOWHERE_UNFETCHED_LIST")
+	t.Setenv("NOWHERE_UNFETCHED_LIST", "")
+	change(tree)
+	m, _ := pksSeal(t, base, prof, tree)
+	t.Setenv("NOWHERE_UNFETCHED_LIST", list)
+	return e, tree, m
+}
+
+// The other phone saved without touching the app: its pieces are the sign-in's, so the plan stays the sign-in's and the
+// stored copy is laid over the hold, as before.
+func TestFetchOdData_StoredNowSamePieces(t *testing.T) {
+	e, tree, m := ufTwoPhones(t, "ufnowsame", func(tree string) {
+		ufPut(t, tree, chooserPkg+"/shared_prefs/own.xml", strings.Repeat("chooser changed ", 300))
+	})
+	_, planPath := odScopeFiles(e.dir, "ce")
+	plan, err := readOdPlan(planPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c, _, ok := pkgSpanChunks(m, ufOD); !ok || strings.Join(c, ",") != strings.Join(plan.Pkgs[ufOD].Chunks, ",") {
+		t.Fatal("fixture: the second save moved the app's pieces")
+	}
+	ufPut(t, e.dest, psHold(ufOD)+"/files/only-here", "only this phone's hold has it")
+	out, err := ufFetchOD(t, e.base, e)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(out, ufStoredNowLine) {
+		t.Errorf("the entry was replaced although its pieces are the same:\n%s", out)
+	}
+	want := ufExpectHold(psRegularFiles(t, tree), ufOD)
+	want["files/only-here"] = []byte("only this phone's hold has it")
+	ufHoldIs(t, e, want)
+}
+
+// A hold a cut placement of the old copy left is REPLACED by the newest copy: a file the other phone deleted is gone.
+// The entry can be the sign-in's or converge-park's.
+func TestFetchOdData_StoredNowReplacesHold(t *testing.T) {
+	for _, shape := range []string{"signin", "parked"} {
+		t.Run(shape, func(t *testing.T) {
+			e, tree, m := ufTwoPhones(t, "ufnowhold"+shape, func(tree string) {
+				if err := os.Remove(filepath.Join(tree, psHold(ufOD), "files", "big.bin")); err != nil {
+					t.Fatal(err)
+				}
+			})
+			if shape == "parked" {
+				_, planPath := odScopeFiles(e.dir, "ce")
+				plan, err := readOdPlan(planPath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				pp := plan.Pkgs[ufOD]
+				pp.V, pp.Footer, pp.FSize = plan.V, plan.Footer, plan.FSize
+				plan.Pkgs[ufOD] = pp
+				if err := writeOdPlan(planPath, plan); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for rel, b := range ufExpectHold(ufFiles(), ufOD) {
+				ufPut(t, e.dest, psHold(ufOD)+"/"+rel, string(b))
+			}
+			out, err := ufFetchOD(t, e.base, e)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ufHoldIs(t, e, ufExpectHold(psRegularFiles(t, tree), ufOD))
+			c, _, _ := pkgSpanChunks(m, ufOD)
+			if line := fmt.Sprintf("%s%d piece(s) (NWP-20270107-35)\n", ufStoredNowLine, len(c)); strings.Count(out, line) != 1 {
+				t.Errorf("want the line %q once:\n%s", line, out)
+			}
+		})
+	}
+}
+
+// The new entry is in the plan file before the placement, so a call cut after it leaves a marker and a plan that name
+// the same pieces, and the retry finishes without the store.
+func TestFetchOdData_StoredNowRetry(t *testing.T) {
+	e, tree, m := ufTwoPhones(t, "ufnowretry", func(tree string) { ufOpenApp(t, tree) })
+	list, planPath := odScopeFiles(e.dir, "ce")
+	block := list + ".tmp" // publishReceiptFile's temp: a non-empty directory there makes the list write fail
+	if err := os.MkdirAll(filepath.Join(block, "x"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ufFetchOD(t, e.base, e); err == nil {
+		t.Fatal("the fetch succeeded although its list could not be written")
+	}
+	c, _, _ := pkgSpanChunks(m, ufOD)
+	marker, err := os.ReadFile(odDonePath(e.dir, "ce", ufOD))
+	if err != nil || !bytes.Equal(marker, odDoneToken(ufOD, c)) {
+		t.Fatalf("the marker does not name the newest copy's pieces (err %v)", err)
+	}
+	plan, err := readOdPlan(planPath)
+	if err != nil || !bytes.Equal(marker, odDoneToken(ufOD, plan.Pkgs[ufOD].Chunks)) {
+		t.Fatalf("the plan does not name the pieces the marker names (err %v)", err)
+	}
+	if err := os.RemoveAll(block); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ufFetchOD(t, "http://127.0.0.1:1", e); err != nil {
+		t.Fatalf("the retry asked the store: %v", err)
+	}
+	if ufReadList(t, list)[ufOD] {
+		t.Error("the retry left the app listed")
+	}
+	ufHoldIs(t, e, ufExpectHold(psRegularFiles(t, tree), ufOD))
+}
+
+// A plan file that cannot be written ends the fetch before a download; the next call plans anew.
+func TestFetchOdData_StoredNowPlanWriteFails(t *testing.T) {
+	e, tree, _ := ufTwoPhones(t, "ufnowplanfail", func(tree string) { ufOpenApp(t, tree) })
+	list, planPath := odScopeFiles(e.dir, "ce")
+	block := planPath + ".tmp"
+	if err := os.MkdirAll(filepath.Join(block, "x"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	var reads atomic.Int32
+	prev := cdcFetchChunk
+	cdcFetchChunk = func(base, h string) []byte { reads.Add(1); return prev(base, h) }
+	t.Cleanup(func() { cdcFetchChunk = prev })
+	out, err := ufFetchOD(t, e.base, e)
+	if err == nil {
+		t.Error("the fetch succeeded although its plan could not be written")
+	}
+	if n := reads.Load(); n != 0 || strings.Contains(out, ufStoredNowLine) {
+		t.Errorf("a fetch with no written plan read %d piece(s), output:\n%s", n, out)
+	}
+	if _, serr := os.Lstat(filepath.Join(e.dest, psHold(ufOD))); serr == nil || !ufReadList(t, list)[ufOD] {
+		t.Error("a fetch with no written plan placed the app or took it off the list")
+	}
+	if err := os.RemoveAll(block); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ufFetchOD(t, e.base, e); err != nil {
+		t.Fatal(err)
+	}
+	ufHoldIs(t, e, ufExpectHold(psRegularFiles(t, tree), ufOD))
+}
+
+// A stored list that gives no answer for the app -- no spans (an older agent wrote it), the app not in it, a span that
+// holds the list's last piece -- leaves the sign-in's entry: the sign-in's copy is placed, as before.
+func TestFetchOdData_StoredNowNoSpan(t *testing.T) {
+	cases := []struct {
+		name string
+		mut  func(*chunkManifest)
+	}{
+		{"nospan", func(m *chunkManifest) { m.PkgSpan = nil }},
+		{"absent", func(m *chunkManifest) { delete(m.PkgSpan, ufOD) }},
+		{"lastpiece", func(m *chunkManifest) {
+			m.PkgSpan = map[string][][2]int{ufOD: {{0, len(m.Chunks)}}}
+		}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			e, _, _ := ufTwoPhones(t, "ufnownospan"+c.name, func(tree string) { ufOpenApp(t, tree) })
+			ucPlantHead(t, e.base, e.scope, c.mut)
+			out, err := ufFetchOD(t, e.base, e)
+			if err != nil {
+				t.Fatalf("a stored list with no answer ended the fetch: %v", err)
+			}
+			if strings.Contains(out, ufStoredNowLine) {
+				t.Errorf("an entry was made from a list with no answer:\n%s", out)
+			}
+			ufHoldIs(t, e, ufExpectHold(ufFiles(), ufOD))
+		})
+	}
+}
+
+// A list that does not open, or is not a list of pieces, is no answer and never a panic.
+func TestFetchOdData_StoredNowUnopenedList(t *testing.T) {
+	key := bytes.Repeat([]byte{7}, 32)
+	good, err := json.Marshal(chunkManifest{Chunks: []string{"a", "b"}, PkgSpan: map[string][][2]int{ufOD: {{0, 1}}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	list := seal(key, append(append([]byte{}, cdcMagic...), good...))
+	if e, ok := odStoredEntry(key, list, ufOD); !ok || len(e.Chunks) != 1 || e.Footer != "b" {
+		t.Fatalf("control: entry %+v, ok %v", e, ok)
+	}
+	for name, sealed := range map[string][]byte{
+		"empty":    nil,
+		"cut":      list[:len(list)-1],
+		"no magic": seal(key, good),
+		"no JSON":  seal(key, append(append([]byte{}, cdcMagic...), "{"...)),
+	} {
+		if _, ok := odStoredEntry(key, sealed, ufOD); ok {
+			t.Errorf("%s: an entry was made", name)
+		}
+	}
+	if _, ok := odStoredEntry(bytes.Repeat([]byte{8}, 32), list, ufOD); ok {
+		t.Error("another key: an entry was made")
+	}
+}
+
+// A stored list that carries an app of unknown digest has no PkgIdx, and its spans are right: the newest copy is placed.
+func TestFetchOdData_StoredNowNoDigest(t *testing.T) {
+	e, tree, _ := ufTwoPhones(t, "ufnownodigest", func(tree string) { ufOpenApp(t, tree) })
+	ucPlantHead(t, e.base, e.scope, func(m *chunkManifest) { m.PkgIdx, m.PkgSum = false, nil })
+	if _, err := ufFetchOD(t, e.base, e); err != nil {
+		t.Fatal(err)
+	}
+	ufHoldIs(t, e, ufExpectHold(psRegularFiles(t, tree), ufOD))
+}
+
+// The plan of a sign-in, and an entry made from the list stored now, name the digest of the copy that their pieces are, with
+// the merging on only: without it the plan file is what it was.
+func TestFetchOdData_PlanDigest(t *testing.T) {
+	for _, mode := range []string{"1", "measure", ""} {
+		t.Run("mode "+mode, func(t *testing.T) {
+			prof := "ufplansum" + mode
+			base, m, _ := psSeal(t, prof, ufFiles())
+			t.Setenv("NOWHERE_CONVERGE", mode)
+			sum := pksIndexed(t, m)
+			e, _, _ := ufRestoreHead(t, base, prof, m)
+			_, planPath := odScopeFiles(e.dir, "ce")
+			raw, err := os.ReadFile(planPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if has := bytes.Contains(raw, []byte(`"sum"`)); has != (mode == "1") {
+				t.Fatalf("the plan names digests: %v, want %v", has, mode == "1")
+			}
+			plan, err := readOdPlan(planPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			key, sealed, _ := resolveKey(base, prof, unfPass)
+			for _, pkg := range []string{ufOD, ufAuto, ufBoth} {
+				want := ""
+				if mode == "1" {
+					want = sum[pkg]
+				}
+				if got := plan.Pkgs[pkg].Sum; got != want {
+					t.Errorf("%s: the sign-in's plan names %q, want %q", pkg, got, want)
+				}
+				if now, ok := odStoredEntry(key, sealed, pkg); !ok || now.Sum != want {
+					t.Errorf("%s: the entry of the list stored now names %q (%v), want %q", pkg, now.Sum, ok, want)
+				}
+			}
+		})
 	}
 }

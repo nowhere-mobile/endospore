@@ -468,7 +468,7 @@ func TestCallerGoneSafetyVerbsStillRun(t *testing.T) {
 	for _, v := range []string{"COLD-LOCK", "COLD-LOCK-IDLE", "COLD-LOCK-ABORT", "LOGOUT", "LOGOFF", "DROP-CACHES",
 		"EVICT-RECHECK", "EVICT-RECHECK-SAVED", "CLEAN-STORAGE", "BACKUP", "END-UNSAVED", "RESTART-UNSAVED", "ROAM-IN",
 		"CREATE", "STATUS", "GET-COLDLOCK", "SAVE-NET-METERED", "SAVE-NET-UNMETERED", "ARM-PIN", "EXPECT-SHRINK-ANDROID",
-		"EXPECT-SHRINK-INFERRED"} {
+		"EXPECT-SHRINK-INFERRED", "CLAIM-LEFTOVER"} {
 		if callerGoneVerb(v) {
 			t.Errorf("%s is on the caller-gone list: a closed caller would cancel a request that must still run", v)
 		}

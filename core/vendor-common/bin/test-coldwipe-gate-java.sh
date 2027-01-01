@@ -23,6 +23,9 @@
 # cancelWipeWatcher also looks it up by that identity (FLAG_NO_CREATE) and cancels it. The order check pins the one
 # identity and the lookup; alarm_check runs the three lifted methods on stub AlarmManager / PendingIntent classes
 # through a gate-process restart (sWipeAlarmPi nulled) and requires the cancel to remove the alarm.
+# NWP-20270107-26: ColdWipeGate also says what each CLAIM-LEFTOVER reply means to the parked sweep and to the boot wipe;
+# the cases run the whole table. Where the two ask is pinned by test-orphan-sweep-clean.sh and
+# test-boot-wipe-login-race.sh (core/chooser).
 #
 # ⚠ IT FAILS WHEN THERE IS NO JAVAC, IT NEVER SKIPS. javac comes from PATH, else from the build host's JDK below;
 # the version is printed first so the log proves which compiler ran.
@@ -533,4 +536,16 @@ mutord "onCreate does not record the gate instance" chooser 's/\n[^\n]*sGate = t
 mutord "onResume does not consume a pending hand-off" chooser 's/\n[^\n]*if \(sNoneRemove\.get\(\) != null\) new Thread\(this::consumeNoneRemoval\)\.start\(\);//' || fails=$((fails+1))
 mutord "consumeNoneRemoval switches users" chooser 's/(\n[ ]*)boolean exists = dpm\.getSecondaryUsers/$1doSwitch(this, uid); boolean exists = dpm.getSecondaryUsers/' || fails=$((fails+1))
 mutord "the receiver's uid >= 10 guard dropped" receiver 's/if \(uid >= 10\) ChooserActivity\.coldWipe/ChooserActivity.coldWipe/' || fails=$((fails+1))
+mut "L1 the sweep removes after any reply" 's/return unanswered\(reply\) \|\| "OK"\.equals\(reply\) \|\| "BLANK"\.equals\(reply\);/return true;/' || fails=$((fails+1))
+mut "L2 the sweep removes under PARKED" 's/return unanswered\(reply\) \|\| "OK"\.equals\(reply\) \|\| "BLANK"\.equals\(reply\);/return unanswered(reply) || "OK".equals(reply) || "BLANK".equals(reply) || "PARKED".equals(reply);/' || fails=$((fails+1))
+mut "L3 the sweep keeps the user after BLANK" 's/return unanswered\(reply\) \|\| "OK"\.equals\(reply\) \|\| "BLANK"\.equals\(reply\);/return unanswered(reply) || "OK".equals(reply);/' || fails=$((fails+1))
+mut "L4 the sweep keeps the user with no answer" 's/return unanswered\(reply\) \|\| "OK"\.equals\(reply\) \|\| "BLANK"\.equals\(reply\);/return "OK".equals(reply) || "BLANK".equals(reply);/' || fails=$((fails+1))
+mut "L5 the sweep gives up at QUEUED" 's/return "QUEUED"\.equals\(reply\) \|\| "BUSY"\.equals\(reply\);/return "BUSY".equals(reply);/' || fails=$((fails+1))
+mut "L6 the sweep gives up at BUSY" 's/return "QUEUED"\.equals\(reply\) \|\| "BUSY"\.equals\(reply\);/return "QUEUED".equals(reply);/' || fails=$((fails+1))
+mut "L7 the sweep gives up at the first missing answer" 's/return silent < SWEEP_SILENT_MAX;/return false;/' || fails=$((fails+1))
+mut "L8 the sweep never stops asking without an answer" 's/return silent < SWEEP_SILENT_MAX;/return true;/' || fails=$((fails+1))
+mut "L9 the boot wipe removes under QUEUED" 's/return !"QUEUED"\.equals\(reply\) && !"BUSY"\.equals\(reply\);/return !"BUSY".equals(reply);/' || fails=$((fails+1))
+mut "L10 the boot wipe removes under BUSY" 's/return !"QUEUED"\.equals\(reply\) && !"BUSY"\.equals\(reply\);/return !"QUEUED".equals(reply);/' || fails=$((fails+1))
+mut "L11 the boot wipe keeps a PARKED user" 's/return !"QUEUED"\.equals\(reply\) && !"BUSY"\.equals\(reply\);/return !"QUEUED".equals(reply) && !"BUSY".equals(reply) && !"PARKED".equals(reply);/' || fails=$((fails+1))
+mut "L12 the boot wipe waits for an answer" 's/return !"QUEUED"\.equals\(reply\) && !"BUSY"\.equals\(reply\);/return !unanswered(reply) && !"QUEUED".equals(reply) && !"BUSY".equals(reply);/' || fails=$((fails+1))
 [ "$fails" -eq 0 ] && echo "== all mutations convicted" || { echo "== $fails mutation(s) not convicted"; exit 1; }

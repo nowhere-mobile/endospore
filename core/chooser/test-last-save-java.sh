@@ -12,7 +12,8 @@
 # run: C1 LINE is the h58 #1 sentence that THIS SUITE READS from docs/product-decisions.md; C2 a LASTSAVE line (the
 # fixture and a five-scope list) reads as unsaved; C3 NONE, ERR, "", null, v=2, a missing or zero t, an unknown or
 # repeated scope, a 6-item list, a bad cause and double spaces read as nothing to show; C4 show() is once per user
-# serial. P6 runs TestDaemonVerbs on the real tree as a control (the new sender is known and its verb awaits an arm).
+# serial; C5 (NWP-20270107-21) appsStored() is true only for NONE or a well-formed line without the apps scope (its
+# mutants run in test-appgone-record-java.sh). P6 runs TestDaemonVerbs on the real tree as a control (the new sender is known and its verb awaits an arm).
 # WHAT IS PINNED BY ANCHOR (the chooser cannot be compiled off the build host; comments are stripped first):
 #   P1 UnarchiveService.onStartCommand starts LastSaveNoticeActivity.check on its own daemon thread, with the
 #      application context, the landing serial and the last-save-line-shown stamp, only on the switch-landing path:
@@ -287,7 +288,7 @@ verbs() {
 }
 
 fails=0
-if cases "$COPY"; then echo "PASS cases C1-C4"; else echo "FAIL cases"; fails=$((fails + 1)); fi
+if cases "$COPY"; then echo "PASS cases C1-C5"; else echo "FAIL cases"; fails=$((fails + 1)); fi
 pin P1 "$SVC" || fails=$((fails + 1))
 pin P2 "$ACT" || fails=$((fails + 1))
 pin P3 "$MAN" || fails=$((fails + 1))

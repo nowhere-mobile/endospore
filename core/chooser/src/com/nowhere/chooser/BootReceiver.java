@@ -94,6 +94,9 @@ public class BootReceiver extends BroadcastReceiver {
      *
      * A fresh boot never has a LIVE roamed session — the gate is the boot state and the .roamsession marker
      * lives in the power-off-cleared tmpfs — so every leftover device-owner-managed secondary user is removed here.
+     * SUPERSEDED (NWP-20270107-26): that sentence holds for a power-on only. When Android restarts without a
+     * power-off, BOOT_COMPLETED comes again while the login daemon runs on, and it may still save, sign out or
+     * cold-lock a user listed here. The wipe asks the daemon first; see the comment above wipeLeftoverRoamedUsers.
      * SUPERSEDED (NWP-20261014-22): the clause "can't race a login (none has happened yet)" was wrong. The gate is
      * HOME and accepts a sign-in while this thread runs, so a user a sign-in has created, or is creating, can be
      * listed here. The wipe skips a user while ChooserActivity.isLoginInProgress() and any uid in
@@ -128,6 +131,26 @@ public class BootReceiver extends BroadcastReceiver {
         }
     }
 
+    /**
+     * The boot wipe; what it is for stands above clearSessionMessages. NWP-20270107-26: after an Android restart
+     * without a power-off the login daemon may still serve a leftover user, and the person may just have resumed one.
+     * So, behind the two sign-in skips, each user goes through these steps, in this order:
+     *   a. While a RESUME runs, claim the user's cold lock. The RESUME holds the daemon's session lock, so the claim
+     *      waits for its end, 15 s at most. After a wrong entry the claim answers OK and the parked session is given
+     *      up, as at every reboot: whoever types wrong entries must not hold the wipe off.
+     *   b. Leave a user that a resume holds, unless a claim for this user answered OK. After an OK no resume of this
+     *      user can land any more, so the wipe goes on although the gate's own flag may stay up for a moment. Without
+     *      an OK the session may be a live one again. This look comes before the question, because a CLAIM-LEFTOVER
+     *      made after the resume landed would hold back that session's saves and its sign-out for three minutes.
+     *   c. Ask CLAIM-LEFTOVER (the replies: ColdWipeGate). It comes before d: with QUEUED and BUSY the user stays, and
+     *      its cold lock has to stay with it.
+     *   d. Claim the cold lock, whatever it answers: that gives the lock up and drops the session's wallet (decided
+     *      2026-10-20, docs/product-decisions.md, "a cold-lock wipe removes the wiped session's wallet at once").
+     *   e. Look for a resume once more: the question can wait 10 s for a save, long enough for a resume to land.
+     *   f. Remove the user, and withdraw the gate's offer to resume it.
+     * A user that b, c or e leaves is the parked sweep's (ChooserActivity.reapOrphanSecondaryUsers), which begins when
+     * the gate starts: it asks on, or keeps the cold-locked one for its owner.
+     */
     private void wipeLeftoverRoamedUsers(Context context) {
         try {
             android.app.admin.DevicePolicyManager dpm = (android.app.admin.DevicePolicyManager)
@@ -144,8 +167,32 @@ public class BootReceiver extends BroadcastReceiver {
                     android.util.Log.i("NowhereChooser", "boot-wipe: skip user " + uid + " -- created by a sign-in this boot; the #73 parked sweep retries");
                     continue;
                 }
+                // a: a RESUME that runs holds the daemon's session lock; the claim waits for its end.
+                boolean lockClaimed = ChooserActivity.isResumeInProgress()
+                        && ColdWipeGate.claimed(ChooserActivity.claimParkedForWipe(uid));
+                // b: a resume may have made this a live session again.
+                if (!lockClaimed && ChooserActivity.resumeHolds(uid)) {
+                    android.util.Log.i("NowhereChooser", "boot-wipe: skip user " + uid + " -- a resume runs or has landed (NWP-20270107-26)");
+                    continue;
+                }
+                // c: does the daemon still serve this user?
+                String reply = ChooserActivity.claimLeftover(uid);
+                if (!ColdWipeGate.bootWipeMayRemove(reply)) {
+                    android.util.Log.i("NowhereChooser", "boot-wipe: skip user " + uid + " -- the daemon answered " + reply + "; the #73 parked sweep asks on (NWP-20270107-26)");
+                    continue;
+                }
+                // d: give up its cold lock and drop its wallet, whatever the claim answers.
+                if (ColdWipeGate.claimed(ChooserActivity.claimParkedForWipe(uid))) lockClaimed = true;
+                // e: a resume can have landed while c waited for a save.
+                if (!lockClaimed && ChooserActivity.resumeHolds(uid)) {
+                    android.util.Log.i("NowhereChooser", "boot-wipe: skip user " + uid + " -- a resume landed during the question (NWP-20270107-26)");
+                    continue;
+                }
+                // f: the removal.
                 boolean ok = dpm.removeUser(admin, uh);
                 android.util.Log.i("NowhereChooser", "boot-wipe: removeUser " + uid + " ok=" + ok);
+                if (ok) ChooserActivity.withdrawResumeOffer(uid); // the gate may show "Welcome back" for this user
+                if (ok) ChooserActivity.noteLeftoverRemoved(uid);
                 // removeUser leaves /data/system_ce/<uid> behind; rm it so a reused uid can't inherit the stale,
                 // key-mismatched CE and crash system_server on unlock (DIA-20260625-13). Only after an accepted
                 // removal: cleanstorage rm's the FBE trees without checking the user is gone (NWP-20261011-38).

@@ -40,5 +40,5 @@ quote that line in the release's worklog row.
 Not guarded: the installer page publish (nowhere-cloud `publish-installer.sh`) does not read this directory. Publish a
 fleet device's installer only after the pass file exists.
 
-No pass file is committed with this README. Keep this README: the guard refuses when this directory is missing,
-because its absence means a wrong checkout. Pinned by test-canary-guard.sh (--mutate).
+The pass files written so far are committed beside this README. Keep this README: the guard refuses when this
+directory is missing, because its absence means a wrong checkout. Pinned by test-canary-guard.sh (--mutate).

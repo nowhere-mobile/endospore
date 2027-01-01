@@ -205,6 +205,10 @@ func newHoldFirstCounts(inv []string, m chunkManifest, dest string, unders map[s
 	return h
 }
 
+// letGo stops counting rel: its pieces are gone and the list stored now does not hold it (NWP-20270107-32), so its file
+// never comes and an app's open must not wait for it.
+func (h *holdFirstCounts) letGo(rel string) { h.present[rel] = true }
+
 // body is media.holdpending's text for req: `<pkg> <pending rels> <pending bytes>` per listed package, in req's order;
 // a package with no rels reads `<pkg> 0 0`. "" when req names none.
 func (h *holdFirstCounts) body(req []string) string {

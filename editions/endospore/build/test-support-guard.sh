@@ -175,7 +175,7 @@ sign_world() {   # <marker-dev|-> <dev>... -> prints its dir
   X=$(mktemp -d -p "$W" sign.XXXXXX) || return 1
   RB="$X/repo/editions/endospore/build"
   mkdir -p "$RB" "$X/repo/core/vendor-common/etc/rings" "$X/bin" "$X/tree/build" "$X/tree/script" "$X/shm"
-  cp "$DIR/sign-release.sh" "$DIR/support-guard.sh" "$RB/"
+  cp "$DIR/sign-release.sh" "$DIR/support-guard.sh" "$DIR/target-files-path.sh" "$RB/"
   for d in sitting-guard.sh verified-commit-guard.sh ring-for-build.sh ring-record.tsv assert-baked-ring.sh keys-home.sh; do cp "$HERE/$d" "$RB/"; done
   cp "$ROOT"/core/vendor-common/etc/rings/*.conf "$X/repo/core/vendor-common/etc/rings/"
   empty_ended "$X/repo/editions/endospore/support-ended"
@@ -254,7 +254,7 @@ build_world() {   # <marker-dev|-> -> prints its dir
   X=$(mktemp -d -p "$W" bd.XXXXXX) || return 1
   RB="$X/repo/editions/endospore/build"
   mkdir -p "$RB" "$X/repo/core/vendor-common/etc/rings" "$X/tree/build" "$X/tmp"
-  cp "$DIR/build-device.sh" "$DIR/support-guard.sh" "$RB/"
+  cp "$DIR/build-device.sh" "$DIR/support-guard.sh" "$DIR/target-files-path.sh" "$RB/"
   for d in ring-for-build.sh ring-record.tsv verified-commit-guard.sh assert-baked-ring.sh support-end-guard.sh; do cp "$HERE/$d" "$RB/"; done
   # build-device.sh runs support-end-guard.sh first (NWP-20261125-02): lynx gets a date no run reaches.
   mkdir -p "$X/repo/editions/endospore/devices/lynx"

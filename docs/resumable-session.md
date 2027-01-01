@@ -43,7 +43,8 @@ logoff** (or a **boot-time wipe** after a power-off) deletes `/data` → amnesia
 
 This **resolves the tension**:
 
-- **Amnesiac on power-off** ✓ — the deliberate "I'm done" still wipes everything.
+- **Amnesiac after a power-off** ✓ — the key goes at power-off, and the next boot wipes the session. *(Corrected
+  2026-12-29, `NWP-20261224-52`: this said the power-off itself wipes everything.)*
 - **Encrypted at rest while idle-locked** ✓ — a lost-locked phone is FBE-encrypted, passphrase brute-force
   throttled by the TEE (Titan M2 on Endospore). Far better than the warm-CE exposure of `Never`.
 - **No re-download for the common case** ✓ — you pay it only after a *real* power-off, not after every coffee
@@ -58,7 +59,8 @@ hoping the keyguard does it on screen-off.
 
 We keep **amnesiac roam**, but make the **resumable middle state the default** rather than strict wipe-on-idle:
 
-- **Idle default → 12 h** (the resumable picker: 15 min / 1 h / 6 h / 12 h / 24 h / Never), replacing the
+- **Idle default → 12 h** *(⚠ not what shipped, see “Threshold split” below: standby after 15 min, wipe 12 h later; marked
+  2026-12-29, `NWP-20261224-52`)* (the resumable picker: 15 min / 1 h / 6 h / 12 h / 24 h / Never), replacing the
   strict-amnesiac **1 h**. A duress / high-security profile opts back into **wipe-on-idle** (today's behaviour)
   — so strict-amnesiac becomes the per-profile *override*, resumable-cold is the default. *(⚠ SUPERSEDED IN PART 2026-10-20 (Q138), `docs/product-decisions.md`, the entry *"eighteen recommendations accepted — the passphrase leaves `cmd lock_settings`'s command line ..."*: the override is built as "Right away, once saved" in the erase picker: idle still cold-locks first, then the session is erased as soon as the gate sees its last save landed; it is not today's idle logoff.)*
 - **Cold-encrypt-on-lock is mandatory, not optional** — it's the thing that keeps the 12 h claim honest.
@@ -95,9 +97,9 @@ This is a **redesign of the L1–L5 user lifecycle**, not a config change.
 ## Caveats / decisions
 
 - **"Nothing kept" softens *while idle-locked*.** The encrypted `/data` sits on disk (nothing *readable*; a
-  stolen idle-locked phone is FBE + hardware-throttled). The power-off + boot-wipe restores
-  *nothing-physically-kept*. So the strong amnesiac claim holds for the **off** state; the idle-locked state is
-  "encrypted, like any secure phone."
+  stolen idle-locked phone is FBE + hardware-throttled). The boot-wipe restores
+  *nothing-physically-kept*. So the strong amnesiac claim holds after a log off, or after the next boot; a phone that is
+  idle-locked, or powered off without a log off, is "encrypted, like any secure phone."
 - **Per-profile: resume vs panic.** A duress / high-security profile keeps today's **wipe-on-idle** (leaves no
   trace); a convenience profile gets **lock-on-idle resume**. Mirrors the existing per-profile `idle=` pref —
   which now means the *lock* threshold, with a separate (longer) optional *wipe-after* bound. *(⚠ SUPERSEDED IN PART 2026-10-20 (Q138), `docs/product-decisions.md`, the entry *"eighteen recommendations accepted — the passphrase leaves `cmd lock_settings`'s command line ..."*: the override is built as "Right away, once saved" in the erase picker: idle still cold-locks first, then the session is erased as soon as the gate sees its last save landed; it is not today's idle logoff.)*
@@ -105,15 +107,20 @@ This is a **redesign of the L1–L5 user lifecycle**, not a config change.
   (not re-download), the picker offers **15 min / 1 h / 6 h / 12 h / 24 h / Never**, default **12 h**. Longer
   than the current strict-amnesiac picker (2 / 15 / 30 min, 1 h, Never; default **1 h**) because idle no longer
   costs a full re-download on resume — it just FBE-locks in place — so a 12 h default trades a longer encrypted-
-  at-rest window for far fewer re-auths, while `Never` + the boot-wipe still bound it. **The current build keeps
-  its 1 h default + existing picker unchanged**; these values land only when the resumable lifecycle ships.
-- **Forensic trace.** A non-ephemeral idle-locked user leaves an *encrypted* `/data` trace until power-off (vs
+  at-rest window for far fewer re-auths, while `Never` + the boot-wipe still bound it. *(⚠ Superseded by `DIA-20260626-03`, marked 2026-12-29,
+  `NWP-20261224-52`: what shipped is standby after 15 min by default (5, 15 or 30 min, 1 h or Never) and a separate wipe
+  12 h after that by default. The 12 h idle default and the picker above were not built.)*
+- **Forensic trace.** A non-ephemeral idle-locked user leaves an *encrypted* `/data` trace until the wipe timer or the next boot removes it (vs
   the current no-trace full wipe). Duress profiles avoid it via wipe-on-idle.
 - **Credential strength.** Resume is only as strong as the keyguard credential + the hardware throttle: full
   **passphrase** on the FP3's TEE; a short **PIN** is safe only on **Endospore** (Titan M2 / Weaver — ties to
   the SE-throttle, #18).
-- **Failed attempts** at the idle-lock keyguard still trip the L4 limit → brute-force → amnesiac wipe.
-- **Continuous store-seal still runs** before the lock, so a lock never strands data; the store copy remains the
+- **Failed attempts** at the resume prompt do not wipe the session *(corrected 2026-12-29, `NWP-20261224-52`: this said
+  they trip the L4 limit)*. A wrong entry is refused, the phone's hardware slows down repeated tries, and the wipe timer
+  (12 h by default) is the bound. The five-wrong-unlocks sign-out applies only to the keyguard of a running session.
+- **The lock itself does not save** *(corrected 2026-12-29, `NWP-20261224-52`: this said a save runs before the lock, so
+  a lock never strands data)*. What changed since the last periodic save stays on the phone, encrypted, and is lost if the
+  session is wiped or the phone is powered off before it is resumed and saved; the store copy remains the
   off-device backup and the basis for moving the identity to another device.
 
 ## Implementation plan (L1–L5 lifecycle redesign)
@@ -136,8 +143,8 @@ it** — P1 isn't done until `/data` is shown to be ciphertext after the stop.
 - **P4 — resume UX + the 12 h picker.** Keyguard unlock → `startUser` + `unlockUser` + switch back (cold app
   restart, **no re-download**). Make the resumable picker live; the per-profile `idle=` pref now means the
   **lock** threshold (with the separate, longer wipe-after bound).
-- **P5 — seal cadence + the optimizers.** The full seal now runs only on **explicit roam/logoff**, the
-  **wipe-after** bound, and a **periodic backup** (rarer than today's per-idle seal — a cold lock no longer needs
+- **P5 — seal cadence + the optimizers.** The full seal now runs only on **explicit roam/logoff** and a
+  **periodic backup**, not at the wipe-after bound (rarer than today's per-idle seal — a cold lock no longer needs
   one; the data is safe locally, encrypted). The **blob cache (#146, network)** and **content cache (#1, local
   crypto)** make those seals fast — #1 becomes the *roam/backup-seal* optimizer, not a per-logoff necessity.
 - **P6 — per-profile + duress.** Default = resumable-cold (lock-on-idle). High-security / duress = **wipe-on-idle**
@@ -146,15 +153,20 @@ it** — P1 isn't done until `/data` is shown to be ciphertext after the stop.
 ## Decisions (resolved)
 
 - **Boot-wipe policy → STRICT** (Chester, 2026-06-30): wipe ALL roamed `/data` on every reboot/shutdown — **no**
-  keep-encrypted-across-reboot. A powered-off device holds nothing, not even ciphertext, so the strong amnesiac
-  claim carries no asterisk. (The idle-locked *while-on* state still keeps user-bounded ciphertext — that's fine
-  and user-controlled; see the thresholds below.)
+  keep-encrypted-across-reboot. ~~A powered-off device holds nothing, not even ciphertext, so the strong amnesiac
+  claim carries no asterisk.~~ *(Corrected 2026-12-29, `NWP-20261224-52`: the wipe runs at the next boot, not at the
+  power-off, so until then a powered-off phone can still hold the ciphertext of a session that was not logged off.)* (The idle-locked *while-on* state still keeps user-bounded ciphertext — that's fine
+  and user-controlled; see the thresholds below.) *(Clarified 2026-12-25, `docs/product-decisions.md`, *"six choices for
+  two phones signed in to one profile"*, 6: when Android restarts by itself while the phone keeps its power, a live session
+  is saved once more before it ends, and a cold-locked session stays. Unbuilt.)*
 - **Credential → PASSPHRASE, both editions** (Chester, 2026-06-30): a short PIN/pattern that *roams* can't be made
-  safe against the zero-knowledge store without a server oracle (which would hold a per-profile unlock handle = a
+  safe against offline guessing by whoever holds the store's ciphertext without a server oracle (which would hold a per-profile unlock handle = a
   profile list, eroding blind login) or a user-carried token; and a short PIN for *idle-resume* is only safe behind
   Endospore's Titan M2/Weaver throttle, not the FP3's TEE. Since strict boot-wipe makes the PIN's main payoff
   (tap-to-resume after a reboot) moot anyway, **the PIN/pattern work is parked** — passphrase is the credential for
-  both cold login and idle-resume. (Tracked: #55 roaming PIN, #18 Endospore SE PIN.)
+  both cold login and idle-resume. (Tracked: #55 roaming PIN, #18 Endospore SE PIN.) *(Superseded in part: a session PIN
+  is built. It opens the lock screen and a session on standby, never the sign-in at the gate, and it is sealed in the
+  profile, so it comes back at each sign-in; `core/agent/pin.go`.)*
 - **Threshold split → DONE** (DIA-20260626-03): two per-profile thresholds shipped — **lock-after** (`idle=`,
   ~15 min default → cold-lock) and a separate longer **wipe-after** (`wipe=`, ~12 h default → crypto-shred a phone
   left locked for days even without a power-off).

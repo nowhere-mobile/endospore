@@ -40,6 +40,8 @@ func newPrefetchEnv(t *testing.T, name string) prefetchEnv {
 	oldBase, oldStore, oldRetry := appPrefetchStageBase, appPrefetchStore, s3RetryBase
 	appPrefetchStageBase, appPrefetchStore, s3RetryBase = e.stage, store, time.Millisecond
 	t.Cleanup(func() { appPrefetchStageBase, appPrefetchStore, s3RetryBase = oldBase, oldStore, oldRetry })
+	// A test that ends at the tap leaves its materialise lease, which holds back a later test's periodic save.
+	t.Cleanup(resetOdWindow)
 	if err := markRoamSession(e.dest, e.f.name, e.f.pass, "12", ""); err != nil {
 		t.Fatal(err)
 	}

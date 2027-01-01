@@ -17,7 +17,8 @@ import (
 	"testing"
 )
 
-// wtGateway records the raw body of every /rebind and answers {"moved":0}, so the carry record stays.
+// wtGateway records the raw body of every /rebind and answers {"moved":0} (or the gateway's own refusal,
+// decodeRebind), so the carry record stays.
 type wtGateway struct {
 	srv    *httptest.Server
 	mu     sync.Mutex
@@ -37,6 +38,9 @@ func newWtGateway(t *testing.T) *wtGateway {
 			g.mu.Lock()
 			g.bodies = append(g.bodies, m)
 			g.mu.Unlock()
+			if _, _, ok := decodeRebind(w, b); !ok {
+				return
+			}
 		}
 		_, _ = w.Write([]byte(`{"moved":0}`))
 	}))
@@ -48,6 +52,69 @@ func (g *wtGateway) rebinds() []map[string]json.RawMessage {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	return append([]map[string]json.RawMessage(nil), g.bodies...)
+}
+
+// The two forms of a /rebind body, as wtFields lists them.
+var (
+	wtWriteAuthForm = []string{"new_write_auth", "old_write_auth"}
+	wtLegacyForm    = []string{"new", "old"}
+)
+
+// wtFields lists a body's field names, sorted.
+func wtFields(m map[string]json.RawMessage) []string {
+	var keys []string
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+// wtForms is wtFields of each raw body, in the order sent.
+func wtForms(t *testing.T, raws [][]byte) [][]string {
+	t.Helper()
+	var forms [][]string
+	for _, raw := range raws {
+		var m map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &m); err != nil {
+			t.Fatalf("decode /rebind: %v", err)
+		}
+		forms = append(forms, wtFields(m))
+	}
+	return forms
+}
+
+// wtNoSecrets fails when the captured stderr holds any of the given head keys or write authorities.
+func wtNoSecrets(t *testing.T, logs string, secrets ...string) {
+	t.Helper()
+	for _, secret := range secrets {
+		if strings.Contains(logs, secret) {
+			t.Error("WT-log: the carry printed a P or a W")
+		}
+	}
+}
+
+// wtRefuser is a gateway that records each /rebind body and answers all of them with one refusal.
+func wtRefuser(t *testing.T, code int, reason string) (string, func() [][]byte) {
+	t.Helper()
+	var mu sync.Mutex
+	var raws [][]byte
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/rebind" {
+			raw, _ := io.ReadAll(r.Body)
+			mu.Lock()
+			raws = append(raws, raw)
+			mu.Unlock()
+		}
+		w.WriteHeader(code)
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": reason})
+	}))
+	t.Cleanup(srv.Close)
+	return srv.URL, func() [][]byte {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([][]byte(nil), raws...)
+	}
 }
 
 // wtTwin returns the twin record and fails the test when it is absent.
@@ -232,8 +299,8 @@ func TestWauthTwinsDropRemovesBoth(t *testing.T) {
 	}
 }
 
-// (e): the carry retry in a later session presents the prior W from !wauth-prev (/rebind old_write_auth and
-// new_write_auth); with the twins removed (an old head) the request is exactly today's {old, new}. Neither run
+// (e): the carry retry in a later session presents the prior W from !wauth-prev (/rebind {old_write_auth,
+// new_write_auth} and nothing else); with the twins removed (an old head) the request is exactly {old, new}. Neither run
 // prints a P or a W.
 func TestWauthTwinsCarryRetryPresentsPriorW(t *testing.T) {
 	for _, withTwin := range []bool{true, false} {
@@ -267,30 +334,27 @@ func TestWauthTwinsCarryRetryPresentsPriorW(t *testing.T) {
 				t.Fatalf("the retry sent %d /rebind, want 1", len(bodies))
 			}
 			m := bodies[0]
-			var keys []string
-			for k := range m {
-				keys = append(keys, k)
-			}
-			sort.Strings(keys)
-			old, _ := rawString(m, "old")
-			nw, _ := rawString(m, "new")
-			if old != kA || nw != kB {
-				t.Fatal("fixture bug: the retry did not ask key(A) -> key(B)")
-			}
-			ow, _ := rawString(m, "old_write_auth")
-			nwa, _ := rawString(m, "new_write_auth")
+			keys := wtFields(m)
 			if withTwin {
+				ow, _ := rawString(m, "old_write_auth")
+				nwa, _ := rawString(m, "new_write_auth")
 				if ow != wA || nwa != wB {
 					t.Errorf("WT-e: the retry's /rebind did not name W(A) and W(B) (old_write_auth is W(A): %v, new is W(B): %v)", ow == wA, nwa == wB)
 				}
-			} else if !reflect.DeepEqual(keys, []string{"new", "old"}) {
-				t.Errorf("WT-e: an old head's retry sent fields %v, want exactly [new old]", keys)
-			}
-			for _, secret := range []string{kA, kB, wA, wB} {
-				if strings.Contains(logs, secret) {
-					t.Error("WT-log: the retry printed a P or a W")
+				if !reflect.DeepEqual(keys, wtWriteAuthForm) {
+					t.Errorf("WT-e: the retry sent fields %v, want exactly %v", keys, wtWriteAuthForm)
+				}
+			} else {
+				old, _ := rawString(m, "old")
+				nw, _ := rawString(m, "new")
+				if old != kA || nw != kB {
+					t.Errorf("WT-e: an old head's retry did not ask key(A) -> key(B) (old is key(A): %v, new is key(B): %v)", old == kA, nw == kB)
+				}
+				if !reflect.DeepEqual(keys, wtLegacyForm) {
+					t.Errorf("WT-e: an old head's retry sent fields %v, want exactly %v", keys, wtLegacyForm)
 				}
 			}
+			wtNoSecrets(t, logs, kA, kB, wA, wB)
 		})
 	}
 }
@@ -362,5 +426,155 @@ func TestWauthTwinsOldHeadAndBadTwins(t *testing.T) {
 	_, _, _ = billPrevOf(bad), billMidOf(bad), billRetagOf(bad)
 	if writeAuthFor(kA) != "" || writeAuthFor(kB) != "" {
 		t.Error("WT-bad: a malformed or misaligned twin paired a W")
+	}
+}
+
+// NWP-20270108-06 (a): a rotation knows both W, and the gateway takes them only without old/new. Its carry settles
+// in one request: the grant is at the new key and no !bill-prev is left.
+func TestWauthTwinsRotationCarrySettles(t *testing.T) {
+	wauthCleanup(t)
+	base, _ := chainFixture(t)
+	gw := newChainGateway(t)
+	t.Setenv("GATEWAY_URL", gw.srv.URL)
+	const name, pA, pB = "wtwins-settle", "wtwins settle first", "wtwins settle second"
+	kA, kB := profileRefV2(name, pA), profileRefV2(name, pB)
+	createVault(base, name, pA)
+	gw.grants[kA] = 1
+	logs := captureStderr(t, func() { chainRotate(t, base, name, pA, pB) })
+	if forms := wtForms(t, gw.rawBodies()); !reflect.DeepEqual(forms, [][]string{wtWriteAuthForm}) {
+		t.Errorf("WT-settle: the rotation sent /rebind fields %v, want one request of %v", forms, wtWriteAuthForm)
+	}
+	if gw.at(kA) != 0 || gw.at(kB) != 1 {
+		t.Errorf("WT-settle: grants at the old key %d, at the new key %d, want 0 and 1", gw.at(kA), gw.at(kB))
+	}
+	if !strings.Contains(logs, "plan carry: 1 grant(s) moved to the new credential") {
+		t.Error("WT-settle: the carry did not log its one moved grant")
+	}
+	dk, _, _ := resolveKey(base, name, pB)
+	idx := chainIndexOfHead(t, base, name, pB, dk)
+	if billPrevOf(idx) != "" {
+		t.Error("WT-settle: !bill-prev survived a settled carry")
+	}
+	wtNoSecrets(t, logs, kA, kB, writeAuth(name, pA), writeAuth(name, pB))
+}
+
+// NWP-20270108-06 (b): a release that sent old/new beside both W had its carry refused and left !bill-prev with its
+// !wauth-prev. The next sign-in, which cannot derive the old key, moves the grant and clears both.
+func TestWauthTwinsRetrySettlesAnOlderRecord(t *testing.T) {
+	wauthCleanup(t)
+	base, wpath := chainFixture(t)
+	const name, pA, pB = "wtwins-older", "wtwins older first", "wtwins older second"
+	kA, kB := profileRefV2(name, pA), profileRefV2(name, pB)
+	wA, wB := writeAuth(name, pA), writeAuth(name, pB)
+	refuser, _ := wtRefuser(t, http.StatusBadRequest, "bad write_auth")
+	t.Setenv("GATEWAY_URL", refuser)
+	createVault(base, name, pA)
+	chainRotate(t, base, name, pA, pB)
+	dk, _, _ := resolveKey(base, name, pB)
+	idx := chainIndexOfHead(t, base, name, pB, dk)
+	if billPrevOf(idx) != kA || wtTwin(t, idx, scopeWauthPrevKey).Wrapped != wA {
+		t.Fatal("fixture bug: the refused carry did not leave !bill-prev=key(A) and !wauth-prev=W(A)")
+	}
+	deriveKeyForget() // the retry runs at a later sign-in: nothing derives A
+	gw := newChainGateway(t)
+	gw.grants[kA] = 1
+	t.Setenv("GATEWAY_URL", gw.srv.URL)
+	logs := captureStderr(t, func() { retryPlanCarry(base, name, pB, dk, wpath) })
+	if forms := wtForms(t, gw.rawBodies()); !reflect.DeepEqual(forms, [][]string{wtWriteAuthForm}) {
+		t.Errorf("WT-older: the retry sent /rebind fields %v, want one request of %v", forms, wtWriteAuthForm)
+	}
+	if gw.at(kA) != 0 || gw.at(kB) != 1 {
+		t.Errorf("WT-older: grants at the old key %d, at the new key %d, want 0 and 1", gw.at(kA), gw.at(kB))
+	}
+	idx = chainIndexOfHead(t, base, name, pB, dk)
+	if _, has := idx[scopeWauthPrevKey]; has || billPrevOf(idx) != "" {
+		t.Error("WT-older: !bill-prev or !wauth-prev survived a settled retry")
+	}
+	wtNoSecrets(t, logs, kA, kB, wA, wB)
+}
+
+// NWP-20270108-06 (c): a gateway from before write_auth reads an empty old and new and answers 400 "no profile". That
+// answer alone, to the write-authority form alone, sends {old, new} once more; the second answer is final.
+func TestWauthTwinsOldGatewayFallback(t *testing.T) {
+	t.Run("settles", func(t *testing.T) {
+		wauthCleanup(t)
+		base, _ := chainFixture(t)
+		const name, pA, pB = "wtwins-oldgw", "wtwins oldgw first", "wtwins oldgw second"
+		kA, kB := profileRefV2(name, pA), profileRefV2(name, pB)
+		var mu sync.Mutex
+		var raws [][]byte
+		mux := http.NewServeMux()
+		mux.HandleFunc("POST /rebind", func(w http.ResponseWriter, r *http.Request) {
+			raw, _ := io.ReadAll(r.Body)
+			mu.Lock()
+			raws = append(raws, raw)
+			mu.Unlock()
+			var req struct{ Old, New string }
+			_ = json.Unmarshal(raw, &req)
+			if req.Old == "" || req.New == "" {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"error":"no profile"}`))
+				return
+			}
+			moved := 0
+			if req.Old == kA && req.New == kB {
+				moved = 1
+			}
+			_ = json.NewEncoder(w).Encode(map[string]int{"moved": moved})
+		})
+		srv := httptest.NewServer(mux)
+		t.Cleanup(srv.Close)
+		t.Setenv("GATEWAY_URL", srv.URL)
+		createVault(base, name, pA)
+		logs := captureStderr(t, func() { chainRotate(t, base, name, pA, pB) })
+		mu.Lock()
+		forms := wtForms(t, raws)
+		mu.Unlock()
+		if !reflect.DeepEqual(forms, [][]string{wtWriteAuthForm, wtLegacyForm}) {
+			t.Errorf("WT-oldgw: sent /rebind fields %v, want %v then %v", forms, wtWriteAuthForm, wtLegacyForm)
+		}
+		dk, _, _ := resolveKey(base, name, pB)
+		if billPrevOf(chainIndexOfHead(t, base, name, pB, dk)) != "" {
+			t.Error("WT-oldgw: !bill-prev is still there: the carry did not settle on the second answer")
+		}
+		wtNoSecrets(t, logs, kA, kB, writeAuth(name, pA), writeAuth(name, pB))
+	})
+
+	kA, kB := strings.Repeat("1a", 32), strings.Repeat("2b", 32)
+	wA, wB := strings.Repeat("3c", 32), strings.Repeat("4d", 32)
+	for _, c := range []struct {
+		label  string
+		code   int
+		reason string
+		knownW bool
+		want   [][]string
+	}{
+		{"bad write_auth", http.StatusBadRequest, "bad write_auth", true, [][]string{wtWriteAuthForm}},
+		{"write_auth required", http.StatusBadRequest, "write_auth required", true, [][]string{wtWriteAuthForm}},
+		{"another status", http.StatusNotFound, "no profile", true, [][]string{wtWriteAuthForm}},
+		{"never a third request", http.StatusBadRequest, "no profile", true, [][]string{wtWriteAuthForm, wtLegacyForm}},
+		{"the legacy form is not repeated", http.StatusBadRequest, "no profile", false, [][]string{wtLegacyForm}},
+	} {
+		t.Run(c.label, func(t *testing.T) {
+			wauthCleanup(t)
+			if c.knownW {
+				noteWriteAuth(kA, wA)
+				noteWriteAuth(kB, wB)
+			}
+			gw, raws := wtRefuser(t, c.code, c.reason)
+			t.Setenv("GATEWAY_URL", gw)
+			settled := false
+			logs := captureStderr(t, func() { settled = rebindPlanReporting(kA, kB) })
+			if settled {
+				t.Error("WT-oldgw: a refused carry reported settled")
+			}
+			if forms := wtForms(t, raws()); !reflect.DeepEqual(forms, c.want) {
+				t.Errorf("WT-oldgw: sent /rebind fields %v, want %v", forms, c.want)
+			}
+			if !strings.Contains(logs, c.reason) {
+				t.Error("WT-oldgw: the log does not give the gateway's reason")
+			}
+			wtNoSecrets(t, logs, kA, kB, wA, wB)
+		})
 	}
 }

@@ -399,6 +399,9 @@ func loadDropList() map[string]bool {
 // The hold matters: at login roamd MOVES every kept app's CE+DE data under the chooser's dir, so an app the
 // user switches off DURING a session still has its real bytes sitting there. Missing this shape would seal
 // the very data we just decided to stop carrying.
+//
+// On shared storage the one-part shape is not an app's: a caller that can run for #media asks sharedOwnRel first.
+//
 // dropPkgForFileRel is dropPkgForRel for a FILE path: it reports whether rel lives UNDER a dropped
 // package's app-data dir, rather than being that dir itself.
 //
@@ -428,6 +431,15 @@ func dropPkgForFileRel(rel string, drop map[string]bool) bool {
 		return drop[parts[2]]
 	}
 	return false
+}
+
+// sharedOwnRel reports whether rel, on shared storage (shared: the #media scope), is the person's own and so never a
+// switched-off app's (NWP-20270107-41). On shared storage only what lies under Android/ can be an app's; every other top
+// folder is the person's own, whatever its name, also one named like a package (an export folder an app named after
+// itself). dropPkgForRel and dropPkgForFileRel read such a name as <pkg> at a CE / DE root, so each place that asks them
+// for a scope that can be #media asks this first.
+func sharedOwnRel(rel string, shared bool) bool {
+	return shared && !strings.HasPrefix(filepath.ToSlash(rel), "Android/")
 }
 
 // attrPkgForRel maps a tar-relative path to the package whose PLAN COST it is, or "" for bytes no app owns
@@ -1066,7 +1078,9 @@ next:
 // groupCacheKey is the hex SHA-256 of what a group's tar bytes depend on (NWP-20261119-01): tarEntryFormat, then
 // per member in walk order its rel and mode, plus size and mtime for a regular file, mtime for a directory or other
 // non-symlink entry (its header carries it), and nothing more for a symlink (writeTarEntryChecked skips it). Owner
-// fields are zeroed (normalizeTarOwnership) and the CDC parameters are constants, so equal keys mean equal bytes.
+// fields are zeroed (normalizeTarOwnership) and the CDC parameters are constants, so equal keys mean equal bytes,
+// with one exception (NWP-20270107-40): an app's cache folder (appCacheDirInfo) adds no time, so a reused group keeps
+// that folder's time from the save that wrote it. The restore sets it on an empty folder, and nothing reads it.
 func groupCacheKey(g []walkEnt) string {
 	h := sha256.New()
 	var b [8]byte
@@ -1083,11 +1097,23 @@ func groupCacheKey(g []walkEnt) string {
 			i64(e.info.Size())
 			i64(e.info.ModTime().UnixNano())
 		case e.info.Mode()&os.ModeSymlink != 0:
+		case isAppCacheDirInfo(e.info): // NWP-20270107-40: its time moves with files no save holds
 		default:
 			i64(e.info.ModTime().UnixNano())
 		}
 	}
 	return hex.EncodeToString(h.Sum(nil))
+}
+
+// appCacheDirInfo marks the walk entry of an app's cache/ or code_cache/ folder, a folder isAppCacheRel names
+// (NWP-20270107-40). What lies in the folder is not in the save, but the folder's time moves with it, so the walk
+// digest (walkDigest.add) and the group key (groupCacheKey) leave that time out. The entry's name and mode still count
+// in both, and an entry that is written carries its time as any other.
+type appCacheDirInfo struct{ os.FileInfo }
+
+func isAppCacheDirInfo(info os.FileInfo) bool {
+	_, ok := info.(appCacheDirInfo)
+	return ok
 }
 
 // groupUnit is the top-level rel component a small entry's group is bounded by (NWP-20261119-01). A root-level
@@ -1234,19 +1260,23 @@ type walkStats struct {
 	unfLocalPkgs  int    // NWP-20261203-29: excl-skipped package dirs that held a local file outside cache/ and code_cache/
 	unfLocalFiles int    // NWP-20261203-29: the regular files in those dirs (lstat only, never read)
 	unfLocalBytes int64  // NWP-20261203-29: their apparent bytes
+	listDropped   int64  // NWP-20270107-40: the part of dropped that the list of switched-off apps left out
+	cacheDropped  int64  // NWP-20270108-05: the part of dropped below an app's cache/ or code_cache/; the #media shrink guard takes it back
 }
 
 func walkChunks(src string, sc *fileScanCache, threshold int64, forceFull bool, od bool, prevDef map[string]deferredFile,
 	unders map[string]string, pins map[string]bool, tiers map[string]mediaTier, budget int64, emitSeal func([]byte) int, emitCached func(string) int, bump func(int64), acct *pkgAcct) (ranges []scanRange, seen map[string]bool, deferred []scanRange, carried map[string]deferredFile, blind int, dropped int64, st walkStats, discard []scanRange) {
-	return walkChunksExcl(src, sc, threshold, forceFull, od, prevDef, unders, pins, tiers, budget, emitSeal, emitCached, bump, acct, nil)
+	return walkChunksExcl(src, sc, threshold, forceFull, od, prevDef, unders, pins, tiers, budget, emitSeal, emitCached, bump, acct, nil, false)
 }
 
 // walkChunksExcl is walkChunks with excl: the packages this scope's sign-in left unfetched (NWP-20261130-03,
 // sealUnfetchedList). Their directories -- <pkg> and its on-demand hold -- are skipped like a dropped package's, but
 // NOT priced into dropped: the carry re-emits their stored span, so the head does not shrink by them. tarDirToExcl
-// applies the same test; the two seal paths must agree.
+// applies the same test; the two seal paths must agree. shared says src is shared storage (isSharedMediaScope): only
+// Android/data and Android/obb hold app cache folders there (isAppCacheRel, NWP-20270107-12), and a person's own top
+// folder is never a dropped app's (sharedOwnRel, NWP-20270107-41); walkChunks passes false.
 func walkChunksExcl(src string, sc *fileScanCache, threshold int64, forceFull bool, od bool, prevDef map[string]deferredFile,
-	unders map[string]string, pins map[string]bool, tiers map[string]mediaTier, budget int64, emitSeal func([]byte) int, emitCached func(string) int, bump func(int64), acct *pkgAcct, excl map[string]bool) (ranges []scanRange, seen map[string]bool, deferred []scanRange, carried map[string]deferredFile, blind int, dropped int64, st walkStats, discard []scanRange) {
+	unders map[string]string, pins map[string]bool, tiers map[string]mediaTier, budget int64, emitSeal func([]byte) int, emitCached func(string) int, bump func(int64), acct *pkgAcct, excl map[string]bool, shared bool) (ranges []scanRange, seen map[string]bool, deferred []scanRange, carried map[string]deferredFile, blind int, dropped int64, st walkStats, discard []scanRange) {
 	seen = map[string]bool{}
 	carried = map[string]deferredFile{}
 	// od is the on-demand media split for THIS scope: the caller ANDs the process-wide switch with
@@ -1293,8 +1323,10 @@ func walkChunksExcl(src string, sc *fileScanCache, threshold int64, forceFull bo
 		}
 		// NWP-20261119-01 (h49 #4): an unchanged group (same key, every chunk still known-present) is reused by
 		// hash -- no file opened, no pipe, no goroutine -- exactly as the large-file arm reuses a scan-cache hit.
-		// The key covers every input of the group's tar bytes and the group starts its own cdcSplit, so its
-		// chunks are the ones a clean read would produce. forceFull bypasses it as it bypasses the file cache.
+		// The key covers every input of the group's tar bytes but the time of an app's cache folder
+		// (NWP-20270107-40, groupCacheKey), and the group starts its own cdcSplit, so its chunks are the ones a
+		// clean read would produce, that folder's header time apart. forceFull bypasses it as it bypasses the file
+		// cache.
 		// NWP-20261209-02: with the digest on, a hit also needs every member's stored content hash, and it hands them
 		// to the builder with no read; a record without them is a miss (read once, same chunks).
 		want := acct != nil && acct.sum != nil
@@ -1742,11 +1774,13 @@ func walkChunksExcl(src string, sc *fileScanCache, threshold int64, forceFull bo
 			return nil // NWP-20261209-03: this bundle takes the remote side; the carry re-emits the stored one by hash
 		}
 		if info.IsDir() {
-			if dropPkgForRel(rel, dropPkgs) {
+			if !sharedOwnRel(rel, shared) && dropPkgForRel(rel, dropPkgs) {
 				// DIA-20260804-04: the user switched this app Off -> stop carrying its data. Measure what we
 				// are skipping (stat-only, no reads) so the shrink guard can tell whether the drop actually
 				// ACCOUNTS for the shrink, instead of treating any drop at all as a blanket excuse.
-				dropped += subtreeBytes(p)
+				n := subtreeBytes(p)
+				dropped += n
+				st.listDropped += n // NWP-20270107-40: the no-change exit asks for this part alone
 				return filepath.SkipDir
 			}
 			if info.IsDir() && dropPkgForRel(rel, excl) {
@@ -1775,12 +1809,16 @@ func walkChunksExcl(src string, sc *fileScanCache, threshold int64, forceFull bo
 				dropped += subtreeBytes(p)
 				return filepath.SkipDir
 			}
-			if cacheDir, _ := isAppCacheRel(rel); cacheDir {
+			if cacheDir, _ := isAppCacheRel(rel, shared); cacheDir {
 				// NWP-20270104-05: an app's cache/ or code_cache/ keeps only its directory entry. The entry stays so
 				// a restore re-creates the folder empty, with its mode, as the app expects; the files below it are
 				// never sealed. Priced for the shrink guard, so a head that held them may drop them unrefused.
+				// NWP-20270107-40: marked, so the folder's own time is no change of the tree (appCacheDirInfo).
+				info = appCacheDirInfo{info}
 				visit(p, rel, info)
-				dropped += subtreeBytes(p)
+				cacheBytes := subtreeBytes(p)
+				dropped += cacheBytes
+				st.cacheDropped += cacheBytes // NWP-20270108-05: the #media shrink guard takes this part back
 				return filepath.SkipDir
 			}
 			if strings.HasPrefix(info.Name(), mediaCacheDirName) {
@@ -1949,7 +1987,8 @@ func writeTarEntrySummed(tw *tar.Writer, p string, info os.FileInfo, rel string,
 	}
 	f, err := sealOpenFile(p)
 	if err != nil {
-		return false, es, nil // vanished after the walk -> skip entirely (no header), matches tarDirTo
+		noteSealOpenErr(rel, err) // NWP-20270107-29: ENOKEY refuses the whole save, after the walk
+		return false, es, nil     // vanished after the walk -> skip entirely (no header), matches tarDirTo
 	}
 	defer f.Close()
 	if err := tw.WriteHeader(hdr); err != nil {
@@ -2082,7 +2121,8 @@ func writeGroupedEntrySummed(tw *tar.Writer, p string, info os.FileInfo, rel str
 	}
 	f, err := sealOpenFile(p)
 	if err != nil {
-		return false, es, nil // vanished after the walk -> skip entirely (no header), matches writeTarEntry
+		noteSealOpenErr(rel, err) // NWP-20270107-29: ENOKEY refuses the whole save, after the walk
+		return false, es, nil     // vanished after the walk -> skip entirely (no header), matches writeTarEntry
 	}
 	defer f.Close()
 	sealAfterEssentialCopy(p)

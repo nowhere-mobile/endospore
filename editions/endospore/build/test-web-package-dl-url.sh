@@ -14,7 +14,10 @@
 #   dl-inputs     a device, an OTA version or a file name of the wrong shape mints no URL;
 #   dl-wired      the script checks NOWHERE_DL_BASE before it writes anything, derives IMG_URL from OTA_VER and the
 #                 webfactory's own name, and the manifest's "url" is $IMG_URL;
-#   dl-version    the manifest's "version" is still REL_VER.
+#   dl-version    the manifest's "version" is still REL_VER;
+#   phone-names   (NWP-20261224-61) the README published with the source names every phone under devices/, by the label
+#                 make-web-package.sh stamps, and so does the edition's own README (absent in the public tree). A phone
+#                 with no label yet is named by its codename. A release adds the directory; the text must follow.
 #
 # --mutate: each mutant (the list is at the bottom) must fail the check it names. One that does not apply is an ERROR.
 # Pure logic: no build, no tree, no network.
@@ -78,6 +81,20 @@ case "$body" in
 esac
 case "$body" in *'"version": "$REL_VER",'*) ok dl-version ;; *) no dl-version "the manifest version is not REL_VER" ;; esac
 
+ED="$(cd "$(dirname "$0")/.." && pwd)"
+PUBLIC_README="${WP_PUBLIC_README:-$ED/public/README.md}"
+bad=""; phones=0
+for d in "$ED"/devices/*/; do
+  d="$(basename "$d")"; phones=$((phones + 1))
+  label="$(sed -n "s/^  $d) *LABEL=\"\(Pixel [^\"]*\)\" *;;\$/\1/p" "$SUT")"
+  for f in "$PUBLIC_README" "$ED/README.md"; do
+    [ "$f" = "$ED/README.md" ] && [ ! -f "$f" ] && continue
+    if [ "$f" = "$ED/README.md" ]; then want="| \`$d\` |${label:+ $label |}"; else want="\`$d\`${label:+ ($label)}"; fi
+    case "$(tr '\n' ' ' < "$f" | tr -s ' ')" in *"$want"*) ;; *) bad+="[${f##*/endospore/}: $want] " ;; esac
+  done
+done
+if [ -z "$bad" ] && [ "$phones" -gt 0 ]; then ok phone-names; else no phone-names "$phones phones; not named: $bad"; fi
+
 if [ "$MUTATE" = yes ]; then
   echo "== mutants (each must be convicted by the check it names) =="
   if [ "${#FAILED[@]}" -ne 0 ]; then echo "ERROR: the unmutated script fails ${FAILED[*]}"; exit 2; fi
@@ -98,8 +115,15 @@ if [ "$MUTATE" = yes ]; then
   mutant "build version in the URL" dl-url "s@printf '%s/endospore/%s/%s/%s' \"\$1\" \"\$2\" \"\$3\" \"\$4\"@printf '%s/endospore/%s/%s/%s' \"\$1\" \"\$2\" \"2026.12.20.01\" \"\$4\"@"
   mutant "file name unchecked" dl-inputs 's@ && \$4 == "\$2-webfactory-"\[0-9\]\*".zip" \]\]@ ]]@'
   mutant "base checked after the first write" dl-wired 's@^dl_base_ok "\$DL_BASE" ||@true ||@'
+  mutant "two labels swapped" phone-names 's@^  blazer)   LABEL="Pixel 10 Pro" @  blazer)   LABEL="Pixel 10 Pro XL" @'
+  # The text of the release before: its README without one phone.
+  sed '/`shiba`/d' "$PUBLIC_README" > "$W/README.md"
+  case "$(WP_PUBLIC_README="$W/README.md" bash "$0" "$SUT" 2>&1)" in
+    *"FAIL  phone-names:"*'`shiba` (Pixel 8)'*) echo "  mutant a phone missing from the public README: convicted by 'phone-names'" ;;
+    *) echo "  mutant a phone missing from the public README: SURVIVED"; survived=$((survived + 1)) ;;
+  esac
   if [ "$survived" -ne 0 ]; then echo "$survived mutant(s) SURVIVED"; exit 1; fi
-  echo "all 5 mutants convicted"
+  echo "all 7 mutants convicted"
 fi
 
 if [ "${#FAILED[@]}" -ne 0 ]; then echo "FAILED: ${FAILED[*]}"; exit 1; fi

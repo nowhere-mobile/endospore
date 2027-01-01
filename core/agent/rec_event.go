@@ -133,6 +133,9 @@ func recEventParse(in []byte) ([]recEventRow, int64, bool) {
 	if !ok {
 		return nil, 0, false
 	}
+	if x, rest, more := strings.Cut(sy, " "); more && recEndRestOK(rest) { // NWP-20261224-56: recEndRest reads it
+		sy = x
+	}
 	for _, d := range []string{n, sy} {
 		if d == "" || strings.Trim(d, "0123456789") != "" || len(d) > 9 {
 			return nil, 0, false
@@ -155,7 +158,9 @@ func recEventParse(in []byte) ([]recEventRow, int64, bool) {
 			var okF bool
 			switch recEventKinds[i] {
 			case 'h':
-				v, okF = recParseNumber(f[i])
+				if v, okF = recParseNumber(f[i]); i == 1 && f[i] == "?" { // NWP-20261224-56: a recurring event's exception, never keyed
+					v, okF = recField{class: 'q'}, true
+				}
 			case 'i':
 				v, okF = recParseInt(f[i])
 			case 'r':

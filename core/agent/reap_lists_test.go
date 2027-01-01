@@ -2,6 +2,9 @@ package main
 
 import (
 	"bytes"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"os"
 	"path/filepath"
 	"strings"
@@ -440,4 +443,284 @@ func TestReapLists_L11_KeptListsGoAtTheNextReapWithNoSession(t *testing.T) {
 		t.Errorf("scancache.l8 is still on the state tmpfs after the reap with no session")
 	}
 	reapListsCheckRemoved(t, dest, target)
+}
+
+// NWP-20270108-19: the same pass removes a departed session's plaintext credential files, and keeps them while another
+// session is live or parked or while a sign-out's save is running.
+
+const (
+	reapSecretsDoneLine = "[logind] reap: removed 3 session credential file(s) from the state tmpfs (NWP-20270108-19)"
+	reapSecretsKeptLine = "[logind] reap: kept the session credential files -- a sign-out's save is running (NWP-20270108-19)"
+	reapSecretsName     = "reapsecrets-name-vq4"
+	reapSecretsPass     = "reapsecrets-pass-wk8"
+	reapSecretsPIN      = "80461357"
+	reapSecretsOldPIN   = "97531864"
+)
+
+var reapSecretsWant = map[string]string{
+	".session":        reapSecretsName + "\n" + reapSecretsPass + "\n",
+	".sessionpin":     reapSecretsPIN,
+	".sessionpin.tmp": reapSecretsOldPIN,
+}
+
+// reapSecretsPlant writes the three files, the first two with their own writers.
+func reapSecretsPlant(t *testing.T, dest string) {
+	t.Helper()
+	markSession(dest, reapSecretsName, reapSecretsPass)
+	stashSessionPIN(dest, reapSecretsPIN)
+	if err := os.WriteFile(filepath.Join(dest, ".sessionpin.tmp"), []byte(reapSecretsOldPIN), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	reapSecretsCheckKept(t, dest)
+}
+
+// reapSecretsCheckKept says the three files are there byte for byte. It never prints what they hold.
+func reapSecretsCheckKept(t *testing.T, dest string) {
+	t.Helper()
+	for n, want := range reapSecretsWant {
+		if b, err := os.ReadFile(filepath.Join(dest, n)); err != nil {
+			t.Errorf("%s is not there: %v", n, err)
+		} else if string(b) != want {
+			t.Errorf("%s does not hold what was planted", n)
+		}
+	}
+}
+
+func reapSecretsCheckGone(t *testing.T, dest string) {
+	t.Helper()
+	for n := range reapSecretsWant {
+		if reapListsExists(filepath.Join(dest, n)) {
+			t.Errorf("%s is still on the state tmpfs after the reap", n)
+		}
+	}
+	if sessionPIN(dest) != "" {
+		t.Errorf("the departed session's PIN is still readable after the reap")
+	}
+}
+
+// reapSecretsSealInFlight sets sealInFlight and restores it when the test ends.
+func reapSecretsSealInFlight(t *testing.T, v bool) {
+	t.Helper()
+	set := func(v bool) (old bool) {
+		pendingReapMu.Lock()
+		defer pendingReapMu.Unlock()
+		old, sealInFlight = sealInFlight, v
+		return old
+	}
+	old := set(v)
+	t.Cleanup(func() { set(old) })
+}
+
+func reapSecretsCheckLines(t *testing.T, got []string, want ...string) {
+	t.Helper()
+	if strings.Join(got, "\n") != strings.Join(want, "\n") {
+		t.Errorf("logged %q, want %q", got, want)
+	}
+}
+
+// P1: no session. The three files go, and nothing with a name or a shape near theirs does.
+func TestReapLists_P1_NoSessionRemovesTheCredentialFiles(t *testing.T) {
+	near := []string{".session.bak", ".sessionpinx"}
+	checkNear := func(t *testing.T, dest string) {
+		t.Helper()
+		for _, n := range near {
+			if !reapListsExists(filepath.Join(dest, n)) {
+				t.Errorf("the reap removed %s, which is not a session credential file", n)
+			}
+		}
+	}
+	t.Run("the three files", func(t *testing.T) {
+		dest, target, lines := reapListsDrive(t, "11", func(dest string) {
+			reapSecretsPlant(t, dest)
+			for _, n := range near {
+				plantFile(t, dest, n)
+			}
+		})
+		reapSecretsCheckGone(t, dest)
+		checkNear(t, dest)
+		reapListsCheckRemoved(t, dest, target)
+		reapSecretsCheckLines(t, lines, reapListsDoneLine, reapCachesDoneLine, reapSecretsDoneLine)
+	})
+	t.Run("a folder and a link with their names", func(t *testing.T) {
+		secretTarget := plantFile(t, t.TempDir(), "target")
+		dest, _, lines := reapListsDrive(t, "11", func(dest string) {
+			stashSessionPIN(dest, reapSecretsPIN)
+			if err := os.Mkdir(filepath.Join(dest, ".sessionpin.tmp"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(secretTarget, filepath.Join(dest, ".session")); err != nil {
+				t.Fatal(err)
+			}
+		})
+		if sessionPIN(dest) != "" {
+			t.Errorf("the departed session's PIN is still readable after the reap")
+		}
+		if fi, err := os.Lstat(filepath.Join(dest, ".sessionpin.tmp")); err != nil || !fi.IsDir() {
+			t.Errorf("the reap removed the folder .sessionpin.tmp (%v)", err)
+		}
+		if fi, err := os.Lstat(filepath.Join(dest, ".session")); err != nil || fi.Mode()&os.ModeSymlink == 0 {
+			t.Errorf("the reap removed the link .session (%v)", err)
+		}
+		if b, err := os.ReadFile(secretTarget); err != nil || string(b) != "x" {
+			t.Errorf("the reap changed the target of the link (%v)", err)
+		}
+		reapSecretsCheckLines(t, lines, reapListsDoneLine, reapCachesDoneLine,
+			strings.Replace(reapSecretsDoneLine, "removed 3", "removed 1", 1))
+	})
+}
+
+// P2: a session that stays keeps its PIN: a live marker, a damaged one and a parked cold lock each keep all three.
+func TestReapLists_P2_AnotherSessionKeepsTheCredentialFiles(t *testing.T) {
+	for _, c := range []struct {
+		label string
+		setup func(t *testing.T, dest string)
+	}{
+		{"marker of a live user", func(t *testing.T, dest string) {
+			usersWith(t, "11")
+			writeMarker(t, dest, "reaplists-p2\npass\n11\n")
+		}},
+		{"damaged marker", func(t *testing.T, dest string) { writeMarker(t, dest, "reaplists-p2\n") }},
+		{"parked cold lock", func(t *testing.T, dest string) { plantFile(t, dest, ".coldlock") }},
+	} {
+		t.Run(c.label, func(t *testing.T) {
+			dest, _, lines := reapListsDrive(t, "12", func(dest string) {
+				reapSecretsPlant(t, dest)
+				c.setup(t, dest)
+			})
+			reapSecretsCheckKept(t, dest)
+			reapSecretsCheckLines(t, lines, reapListsKeptLine)
+		})
+	}
+}
+
+// P3: a sign-out's save is running, so there is no marker, but a failed save would bring the session back. The three
+// files stay and the lists and caches go. The next clean-up after the save takes them (called directly, as in L11).
+func TestReapLists_P3_ARunningSaveKeepsOnlyTheCredentialFiles(t *testing.T) {
+	dest, target, lines := reapListsDrive(t, "12", func(dest string) {
+		reapSecretsPlant(t, dest)
+		reapSecretsSealInFlight(t, true)
+	})
+	reapSecretsCheckKept(t, dest)
+	reapListsCheckRemoved(t, dest, target)
+	reapSecretsCheckLines(t, lines, reapListsDoneLine, reapCachesDoneLine, reapSecretsKeptLine)
+
+	reapSecretsSealInFlight(t, false)
+	stop := memoCapture(t)
+	reapSessionLists(dest)
+	logged := stop()
+	reapSecretsCheckGone(t, dest)
+	if !strings.Contains(logged, reapSecretsDoneLine+"\n") {
+		t.Errorf("the clean-up after the save logged %q, want the line %q", logged, reapSecretsDoneLine)
+	}
+}
+
+// P4: with none of the three files, the reap logs its two old lines and no other, also while a save is running.
+func TestReapLists_P4_NoCredentialFileNoCredentialLine(t *testing.T) {
+	for _, running := range []bool{false, true} {
+		_, _, lines := reapListsDrive(t, "11", func(string) { reapSecretsSealInFlight(t, running) })
+		reapSecretsCheckLines(t, lines, reapListsDoneLine, reapCachesDoneLine)
+	}
+}
+
+// P5: no line names a file or holds a credential, and a failed removal is counted in the credential line alone. It calls
+// the function directly to see every line it writes; the failure is made as in L7, so that part skips under root.
+func TestReapLists_P5_CredentialLinesNameNothing(t *testing.T) {
+	const lists0 = "[logind] reap: removed 0 session file list(s) from the state tmpfs (h59 #11)\n" +
+		"[logind] reap: removed 0 session cache file(s) from the state tmpfs (h60 #8)\n"
+	for _, c := range []struct {
+		label    string
+		running  bool
+		readOnly bool
+		want     string
+	}{
+		{"removed", false, false, lists0 + reapSecretsDoneLine + "\n"},
+		{"kept", true, false, lists0 + reapSecretsKeptLine + "\n"},
+		{"failed", false, true, lists0 +
+			"[logind] reap: removed 0 session credential file(s) from the state tmpfs, 3 failed (NWP-20270108-19)\n"},
+	} {
+		t.Run(c.label, func(t *testing.T) {
+			if c.readOnly && os.Geteuid() == 0 {
+				t.Skip("root ignores the directory mode")
+			}
+			dest := t.TempDir()
+			reapSecretsPlant(t, dest)
+			reapSecretsSealInFlight(t, c.running)
+			if c.readOnly {
+				if err := os.Chmod(dest, 0o500); err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { os.Chmod(dest, 0o700) })
+			}
+			stop := memoCapture(t)
+			removed, kept := reapSessionLists(dest)
+			logged := stop()
+			if removed != 0 || kept {
+				t.Errorf("removed=%d kept=%v, want 0 and false: a credential file is not a list", removed, kept)
+			}
+			for i, bad := range []string{".session", "sessionpin", dest, reapSecretsName, reapSecretsPass, reapSecretsPIN, reapSecretsOldPIN} {
+				if strings.Contains(logged, bad) {
+					t.Fatalf("a line holds a file name or a credential (forbidden text %d)", i)
+				}
+			}
+			if logged != c.want {
+				t.Errorf("logged %q, want %q", logged, c.want)
+			}
+		})
+	}
+}
+
+// P6: why a clean-up never meets a new session's PIN without its marker: both sign-ins write the marker before the
+// first PIN stash, and the three verbs run one at a time under sessionMu.
+func TestReapLists_P6_SignInsWriteTheMarkerBeforeThePIN(t *testing.T) {
+	file, err := parser.ParseFile(token.NewFileSet(), "main.go", nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := 0
+	for _, d := range file.Decls {
+		fn, ok := d.(*ast.FuncDecl)
+		if !ok || (fn.Name.Name != "handleRoamIn" && fn.Name.Name != "handleRoamInOffline") {
+			continue
+		}
+		found++
+		var mark, stash token.Pos // the first of each
+		ast.Inspect(fn, func(n ast.Node) bool {
+			call, ok := n.(*ast.CallExpr)
+			if !ok {
+				return true
+			}
+			callee, ok := call.Fun.(*ast.Ident)
+			if !ok || len(call.Args) == 0 {
+				return true
+			}
+			first := func(p *token.Pos) {
+				if *p == token.NoPos || call.Pos() < *p {
+					*p = call.Pos()
+				}
+			}
+			switch callee.Name {
+			case "markRoamSession":
+				if a, ok := call.Args[0].(*ast.Ident); ok && a.Name == "dest" {
+					first(&mark)
+				}
+			case "stashSessionPIN", "stashRoamInPIN":
+				first(&stash)
+			}
+			return true
+		})
+		if mark == token.NoPos || stash == token.NoPos {
+			t.Errorf("%s: the marker call found=%v, a PIN stash found=%v: this check reads nothing", fn.Name.Name,
+				mark != token.NoPos, stash != token.NoPos)
+		} else if stash < mark {
+			t.Errorf("%s stashes the PIN before it writes the session marker: a clean-up between the two takes it", fn.Name.Name)
+		}
+	}
+	if found != 2 {
+		t.Fatalf("found %d of the two sign-in handlers in main.go", found)
+	}
+	for _, verb := range []string{"CLEAN-STORAGE", "ROAM-IN", "ROAM-IN-OFFLINE"} {
+		if concurrentSafeCmd(verb) {
+			t.Errorf("%s no longer runs under sessionMu: a clean-up can meet a PIN before its marker", verb)
+		}
+	}
 }

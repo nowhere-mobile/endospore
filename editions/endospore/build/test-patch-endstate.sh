@@ -19,7 +19,7 @@ set -uo pipefail
 MUTATE=no; SUTS=()
 for a in "$@"; do case "$a" in --mutate) MUTATE=yes ;; *) SUTS+=("$a") ;; esac; done
 ED="$(cd "$(dirname "$0")/.." && pwd)"   # editions/endospore
-DEVICES="lynx frankel stallion tegu husky"
+DEVICES="lynx frankel stallion tegu husky mustang blazer komodo caiman tokay shiba akita panther cheetah"
 if [ ${#SUTS[@]} = 0 ]; then
   DEFAULT_LIST=yes
   for d in $DEVICES; do SUTS+=("$ED/devices/$d/patches/launcher3-grid.sh"); done

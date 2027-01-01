@@ -1,10 +1,20 @@
 # Tying a profile's scopes to the phone — design (NWP-20261006-16)
 <!-- backlog: a tie does not protect a profile's scopes -->
 
-Status: **DESIGN — DECIDED 2026-10-06** (§5; `docs/product-decisions.md`), **two further decisions 2026-10-07** (§7), **build plan §8**; slices 1 and 2 BUILT and device-proven (`NWP-20261007-11`, `-12`); **slice 3 planned in §9** (2026-10-08), with its two decisions; **slices 3a and 3b BUILT and device-proven on lynx 2026-10-08** (`NWP-20261008-03`, `-04`, `-05`), except the automatic finish at sign-in, which has no TIED PARTIAL profile to run on (its own row in `docs/backlog.md` §A). The backlog row this design answered is closed (§H, 2026-10-08). Backlog row: *“P1 SECURITY: a tie does not protect a
-profile's scopes — `#de`, `#sys`, `#media`, `#apps`, `#keys` are keyed by the passphrase”*.
+Status: **BUILT.** Decided 2026-10-06 (§5; `docs/product-decisions.md`), with two further decisions on 2026-10-07 (§7)
+and two on 2026-10-08 (§9). Slices 1 and 2 (`NWP-20261007-11`, `-12`) were proven on lynx for `#keys`, `#sys` and `#de`
+(builds 2026100701 and 2026100702, 2026-10-07), and slices 3a and 3b (`NWP-20261008-03`, `-04`, `-05`) for `#media` and
+`#apps` (builds 2026100802 and 2026100803, 2026-10-08). The automatic finish at sign-in is built and not yet proven on a
+phone (backlog row *“A profile tied before its small scopes were (TIED PARTIAL) finishes its tie at its next sign-in”*).
+The backlog row this design answered is closed: *“P1 SECURITY: a tie does not protect a profile's scopes — `#de`, `#sys`,
+`#media`, `#apps`, `#keys` are keyed by the passphrase”*.
 
-## 1. What is true today
+## 1. What was true before the build
+
+*(This section describes 2026-10-06, before the build; superseded 2026-10-08. A tie now gives `#keys`, `#sys`, `#de`,
+`#drm` and `#rec` new random keys at tie time and re-keys `#media` and `#apps` afterwards in the background (§8, §9).
+Until a scope's re-key is done the passphrase still opens it, and a copy of the stored data taken before the tie stays
+guessable. For a profile that is not tied the text below still holds. Limits: `threat-model.md` §6.)*
 
 A profile is several stored heads. The **vault** (the main app data, `name`) is opened through keyslots that wrap a
 random data key (DK): a `pass` slot, a `recovery` slot, and — when tied (`NWP-20261006-09`) — a `se` slot for this
@@ -21,8 +31,9 @@ Every other scope is keyed by the passphrase. For `name#de`, `name#sys`, `name#m
 
 So whoever guesses the passphrase derives `K` for every scope directly. A tie protects the main app data and the
 wallet, and nothing else — photos and files, installed apps, the Keystore keys that keep apps signed in, settings
-and device-encrypted data stay offline-guessable, tied or not. (Found by the cross-phone test on 2026-10-06; the tie
-screen and `threat-model.md` were corrected the same day, `NWP-20261006-10`.)
+and device-encrypted data stay offline-guessable, tied or not. *(superseded 2026-10-08: a tie now re-keys them all, see
+the note above)* (Found by the cross-phone test on 2026-10-06; the tie screen and `threat-model.md` were corrected the
+same day, `NWP-20261006-10`.)
 
 ## 2. Why this cannot be a rewrap
 
@@ -39,7 +50,7 @@ not need the wrapper, he derives `K` himself. Protecting a scope means giving it
   slot (and the DK-held index entry for recovery) is read by today's code.
 - **Credential changes already re-point scopes to vault heads** ("a vault wrapping the PRESERVED original key",
   rotateVault). The machinery to publish a vault head for a scope exists; what does not exist is a scope with a
-  random key.
+  random key. *(superseded 2026-10-07: a tie now mints one, `core/agent/scope_tie.go`)*
 - **Seals keep the keyslots they read** ("keep the keyslots; just repoint"), so once a scope's head is a vault, later
   seals preserve its slots.
 
@@ -95,7 +106,7 @@ the tied phone**, once, automatically (Chester, 2026-10-06).
 
 The exact on-store format of a scope vault (it should be today's `vault` struct with `Manifest` naming the scope's
 manifest), the per-scope progress record for Q1(b), and the order of publishes for crash safety. Those follow the
-answers above and are the slice's own design work.
+answers above and are the slice's own design work. *(superseded 2026-10-08: settled in §8 and §9)*
 
 ## 7. Two further decisions (2026-10-07)
 
@@ -142,8 +153,8 @@ Old chunks stay leased while the footprint names the old heads (until step 3) an
 unchanged — then unties the vault. A crash between the two leaves the vault tied, so Untie can run again.
 
 **Other paths a tie must survive, built in the same slices:**
-- **Passphrase change** (`repointScopes`): today it would re-wrap `K'` under a pass slot and silently undo the tie.
-  It takes the session's `se` and, where a scope head had an `se` slot, republishes it `se`-only under the new
+- **Passphrase change** (`repointScopes`): re-wrapping `K'` under a pass slot would silently undo the tie. So it
+  takes the session's `se` and, where a scope head had an `se` slot, republishes it `se`-only under the new
   passphrase. Recovery has no `se` and gets a pass slot, which matches “recovery comes back untied”.
 - **Add this phone** (`enrollSEViaRecovery`): adds the new phone's `se` slot to each protected scope head.
 - **The `#keys` push at cleanup:** the stash carries the `se` secret (§7) and the cleanup exports it.
@@ -159,7 +170,8 @@ sign-in for profiles tied before this shipped (§5 Q3).
 
 **Decided** (Chester, 2026-10-08; `docs/product-decisions.md`): the job follows the profile's “download over mobile
 data” switch (off, the default, means unmetered networks only), and pauses while the battery is under 20% and not
-charging.
+charging. *(built 2026-10-08 as the switch works for downloads: off means Wi-Fi only, metered or not; clarified
+2026-10-22: “not charging” means the battery itself is not charging, not that the phone is unplugged)*
 
 **Why the small-scope mechanism cannot be reused as it is.** `prepareScopeRekey` re-seals a whole scope inside one
 `capWrite` bracket, and in cap mode `postBlob` buffers every blob until the flush — the whole scope in memory.
@@ -174,20 +186,19 @@ and the GC reaps them before the switch — and the switched head would then nam
 
 **Mechanism: a session-bound daemon job, per large scope, in batches.**
 - **State, in the scope's index entry** (sealed under `kekScopes(DK)` like the rest of the index): `Next`, the new
-  key `K'` wrapped under the DK, and `Progress`, the hash of a progress record sealed under `K'` — the head being
-  re-keyed and the map of old chunk hash → re-sealed chunk hash. `Wrapped` keeps the current key until the switch,
-  so no existing reader, seal, passphrase change or recovery sees anything new while a job is in flight.
+  key `K'` wrapped under the DK, and `Progress`, the hash of a progress record sealed under `K'` — the map of old chunk
+  hash → re-sealed chunk hash, with its size. `Wrapped` keeps the current key until the switch, so no existing reader,
+  seal, passphrase change or recovery sees anything new while a job is in flight.
 - **Footprint:** `profileFootprintRec` also leases the progress record and every re-sealed chunk in its map, so the
   work survives between sessions until the switch, and lapses after an abandoned job is cleared.
 - **A batch** holds the worker slot (the seal lane, so it never interleaves with a seal), re-seals up to a bounded
   size of not-yet-mapped chunks of the current head, its deferred regions and its retained snapshots, flushes them in
   its own `capWrite` bracket (the profile's tokens, as decided), and publishes the vault with `Progress` extended.
   A crash loses at most that batch; its blobs dedup on the next pass (the nonce is an HMAC under `K'`).
-- **Gating, checked before every batch:** a tied session is up on a phone whose chip opens the vault; the network is
-  unmetered unless the profile's mobile-data switch is on; the battery is at 20% or more, or charging; the plan has
-  credit. Otherwise the job waits; it stops at sign-out and resumes at the next sign-in from `Progress`. Where the
-  battery state is read from under enforcing sepolicy (the daemon itself, or the chooser telling it) is settled by
-  the slice on the device.
+- **Gating, checked before every batch:** a tied session is up on a phone whose chip opens the vault; the phone is on
+  Wi-Fi (metered or not), or on any network when the profile's mobile-data switch is on; the battery is at 20% or more,
+  or charging; the plan has credit. Otherwise the job waits; it stops at sign-out and resumes at the next sign-in from
+  `Progress`. The gate reads the network and the battery and tells the daemon.
 - **Seals in between are unchanged.** A seal of `#media` keeps writing heads under the current key. Each batch works
   from the head current at that moment, skipping mapped chunks, so new content is picked up as it arrives.
 - **The switch** — when every chunk of the current head and its history is mapped: build the manifests under `K'`
@@ -207,16 +218,16 @@ and the GC reaps them before the switch — and the switched head would then nam
 batch or the switch — run by `rekeyLoop` in the login daemon every 20 s, one unit of work per tick, only while the
 gate's `REKEY-ARM` names this session and nothing that must not wait is in flight (a sign-out, reap or switch, a
 seal, a cold lock); the worker slot is only *tried*, so a seal holding it wins. The gate's watcher sends
-`REKEY-ARM`/`REKEY-DISARM` on a change, from the prefetch network rule and the battery (20% or more, or plugged in,
-from the sticky battery broadcast — so the sepolicy question above did not arise). A batch is bounded at 16 MB of
+`REKEY-ARM`/`REKEY-DISARM` on a change, from the prefetch network rule and the battery (20% or more, or charging, from
+the sticky battery broadcast, so the daemon needs no sepolicy rule for it). A batch is bounded at 16 MB of
 re-sealed bytes. Each reading of the vault and scope head ref is disarmed once its bracket has flushed
 (`disarmExpect`): the daemon is one process for the boot, and a reading left armed would refuse a later, unrelated
 publish of the same ref.
 
-**Progress on the Tie screen.** `SE-STATUS` adds a line per large scope in flight, `MEDIA <done> <total>` and
-`APPS <done> <total>` in bytes, and the screen shows “Photos and files: protecting… 40% (1.1 of 2.6 GB)”, why it is
-waiting when it is (Wi-Fi, battery, storage plan), and nothing once a scope is done. `OK TIED` keeps its meaning (the
-small scopes); the screen stops saying photos, files and installed apps are passphrase-only once each one switches.
+**Progress on the Tie screen.** `SE-PROGRESS` answers with a line per large scope (below), and the screen shows “Photos
+and files: protecting… 40%” with the bytes done and in all, why it is waiting when it is (Wi-Fi, a connection, battery,
+storage plan), and nothing once a scope is done. `OK TIED` keeps its meaning (the small scopes); the screen stops saying
+photos, files and installed apps are passphrase-only once each one switches.
 
 **As built (3b, `NWP-20261008-04`).** `SE-PROGRESS` (the session's own chooser, the same caller check as
 `SE-STATUS`) answers `OK NONE` for an untied profile, else `OK` and `MEDIA|APPS <state> <done> <total>` per scope:
@@ -229,8 +240,9 @@ opens it. The sign-in finish is `finishTieAtSignIn`, started from `handleGrantPe
 
 **The re-key at sign-in (§5 Q3).** After a tied profile's login lands, if its small scopes are not all tied on this
 phone (`TIED PARTIAL` — every profile tied before `NWP-20261007-12`), the daemon runs the small-scope re-key once,
-in the background under the worker slot (`sessionTie`'s scope half), then starts the large-scope job. A failure leaves
-`TIED PARTIAL` and the manual “Finish tying” on the Tie screen.
+in the background under the worker slot (`sessionTie`'s scope half). The large-scope job needs no start here:
+`rekeyLoop` picks it up for any tied session. A failure leaves `TIED PARTIAL` and the manual “Finish tying” on the Tie
+screen.
 
 **Slices.** (3a) the agent job for `#media`/`#apps` — the index fields, batching, progress record, footprint, gating
 and the switch — tested in a cap-mode store with a scope larger than one batch, a crash between batches, a seal

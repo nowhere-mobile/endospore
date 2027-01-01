@@ -226,6 +226,15 @@ func TestEditionForOSRef(t *testing.T) {
 		"tegu":     "endospore",
 		"stallion": "endospore",
 		"husky":    "endospore",
+		"mustang":  "endospore",
+		"blazer":   "endospore",
+		"komodo":   "endospore",
+		"caiman":   "endospore",
+		"tokay":    "endospore",
+		"shiba":    "endospore",
+		"akita":    "endospore",
+		"panther":  "endospore",
+		"cheetah":  "endospore",
 	}
 	for dev, ed := range want {
 		for _, in := range []string{dev, dev + "\n", "os-" + dev, "os-" + dev + "\n", " os-" + dev + " \n"} {

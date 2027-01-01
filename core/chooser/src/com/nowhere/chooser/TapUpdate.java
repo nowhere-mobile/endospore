@@ -62,8 +62,8 @@ final class TapUpdate {
 
     /** What the tap does after FETCH-APP (and, on an OK reply, StoreInstaller.installStaged's verdict):
      *  - ERR-CANCELLED -> STOP. A FORWARD GUARD for a cancel-aware FETCH-APP: today FETCH-APP does not answer it,
-     *    because roamd's stageapp worker answers only OK, ERR-PKG or ERR-STAGE, and the only ERR-CANCELLED producer
-     *    is roamd's materializeapp arm, the sealed fetch. The arm exists so that a FETCH-APP that later honours a
+     *    because roamd's stageapp worker answers only OK, ERR-PKG, ERR-STAGE or ERR-UNPARKED, and the only ERR-CANCELLED
+     *    producer is roamd's materializeapp arm, the sealed fetch. The arm exists so that a FETCH-APP that later honours a
      *    sign-out's od-cancel stops the tap instead of starting a sealed fetch that would fight the sign-out.
      *  - any other reply that is not "OK ..." (ERR-*, NONE, no daemon) -> SEALED.
      *  - verdict OK -> INSTALLED.

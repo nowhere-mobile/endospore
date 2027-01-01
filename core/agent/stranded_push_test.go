@@ -41,7 +41,7 @@ func TestStrandedPush_C1_StrandedReasonTable(t *testing.T) {
 		{"a relabelled key is the same lock", vlt(keyslot{Kind: "fido2", Wrapped: "wk", CredID: "cred", Salt: "salt", UV: true, Label: "blue"}), vlt(key), "unlock-lost-key"},
 		{"nothing known: cannot tell", vlt(key), nil, ""},
 	} {
-		if got := strandedReason(c.stored, c.known); got != c.want {
+		if got := strandedReason(c.stored, c.known, "strandedc1", "pw strandedc1"); got != c.want {
 			t.Errorf("%s: strandedReason = %q, want %q", c.name, got, c.want)
 		}
 	}

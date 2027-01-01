@@ -1,0 +1,5 @@
+# The GrapheneOS version our releases are built from, and its Android security patch level (NWP-20261224-33).
+# Change both in the slice that moves build-device.sh's default tree; ci/test-gos-patch-watch.sh holds them together.
+# ci/gos-patch-watch.sh compares the patch level with GrapheneOS's stable channel once a day.
+tag 2026121600
+security-patch 2026-12-05

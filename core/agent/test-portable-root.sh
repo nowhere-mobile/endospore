@@ -33,6 +33,12 @@
 #   S4 verifyVault skipped                                  TestPortRootSignInUnverified (T5)
 #   S5 the call removed from handleRoamIn                   TestPortRootSignInWired (T7)
 #   S6 ERR-NOTMPFS treated as staged                        TestPortRootSignInReplies (T4)
+# NWP-20270108-12: the stage verifies the vault, with the key the sign-in opened, before it reads the switch. A
+# portable_stage.go mutant also sets PORTROOT_STAGE_SRC to its copy, for TestPortRootSignInNoSecondOpen:
+#   S7 the switch read before the verify                    TestPortRootSignInSwitchAltered
+#   S8 a second open of the vault in portable_stage.go      TestPortRootSignInNoSecondOpen
+#   S9 a nil key treated as "off"                           TestPortRootSignInNoKey
+#   S10 an unsigned vault with the switch on staged         TestPortRootSignInUnverified (T5)
 # NWP-20261229-12 adds the envelope record of a key enrolled or removed later (portable_enrol.go, the two
 # publishKeyslotVault edits in fido2.go, §7.1 answer 16 (a)(i)). portable_enrol_test.go's TestPortRootEnrol* drive the
 # real enrollFido2 and removeFido2KeyTapped, with fido2KeyAssertFn failing the test if called:
@@ -66,13 +72,14 @@ mj_init "$W/judge" || exit 2
 # 0 only for a conviction by every wanted test. A job of mj_run. Its TMPDIR and GOTMPDIR are its own, in <mutant dir>,
 # which it removes.
 judge() {
-  local label="$1" want="$2" src="$3" d="$4" out rc w wired="" vrc=1
+  local label="$1" want="$2" src="$3" d="$4" out rc w wired="" stage="" vrc=1
   mkdir -p "$d/tmp" || { echo "  BROKEN    $label -- no temp dir"; rm -rf "$d"; return 1; }
   if ! out=$(TMPDIR="$d/tmp" GOTMPDIR="$d/tmp" go vet -overlay "$d/ov.json" . 2>&1); then
     echo "  NOCOMPILE $label"; head -5 <<<"$out"; rm -rf "$d"; return 1
   fi
   [ "$src" = main.go ] && wired="$d/$src"
-  out=$(TMPDIR="$d/tmp" GOTMPDIR="$d/tmp" PORTROOT_WIRED_SRC="$wired" go test -count=1 -overlay "$d/ov.json" -run "$RUN_RE" . 2>&1); rc=$?
+  [ "$src" = portable_stage.go ] && stage="$d/$src"
+  out=$(TMPDIR="$d/tmp" GOTMPDIR="$d/tmp" PORTROOT_WIRED_SRC="$wired" PORTROOT_STAGE_SRC="$stage" go test -count=1 -overlay "$d/ov.json" -run "$RUN_RE" . 2>&1); rc=$?
   if score_mutant "$label" "$rc" "$out" >"$d/verdict"; then
     vrc=0
     for w in $want; do
@@ -130,18 +137,27 @@ mut "V5 the edit made on the read before the bracket" TestPortRootVerbOnMakesDKO
 mut "V6 PORTABLE-KEYS-SET dropped from the #197 TryLock set" TestPortRootVerbBusy main.go \
   ' || name == "PORTABLE-KEYS-SET"' ''
 mut "S1 the On check dropped" TestPortRootSignInOffOrAbsent portable_stage.go \
-  'if v == nil || v.PortRoot == nil || !v.PortRoot.On {' 'if v == nil || v.PortRoot == nil {'
+  'if v.PortRoot == nil || !v.PortRoot.On {' 'if v.PortRoot == nil {'
 mut "S2 records opened with a nil login, so they assert" TestPortRootSignInKeyRecord portable_stage.go \
   'portRootOpen(v, dk, &portRootLogin{CredID: k.CredID, Salt: k.Salt, HMAC: h})' \
   'portRootOpen(v, dk, func() *portRootLogin { _ = k; return nil }())'
 mut "S3 the key-root written to the log" TestPortRootSignInNoSecretInLog portable_stage.go \
   $'\tcase "OK":\n\t\treturn "staged"\n' $'\tcase "OK":\n\t\treturn "staged " + hex.EncodeToString(root)\n'
 mut "S4 verifyVault skipped" TestPortRootSignInUnverified portable_stage.go \
+  'if dk != nil && (v.Sig == "" || verifyVault(v, dk)) {' 'if dk != nil {' \
   'if dk == nil || !verifyVault(v, dk) {' 'if dk == nil {'
 mut "S5 the call removed from handleRoamIn" TestPortRootSignInWired main.go \
-  $'\t\tstagePortRootAtSignIn(dest, name, pass, uid, headVault, seKey)\n' ''
+  $'\t\tstagePortRootAtSignIn(dest, uid, headVault, headDK)\n' ''
 mut "S6 ERR-NOTMPFS treated as staged" TestPortRootSignInReplies portable_stage.go \
   $'\tcase "ERR-NOTMPFS":\n\t\treturn "notmpfs"\n' $'\tcase "ERR-NOTMPFS":\n\t\treturn "staged"\n'
+mut "S7 the switch read before the verify" TestPortRootSignInSwitchAltered portable_stage.go \
+  $'\tif v == nil {\n' $'\tif v == nil || v.PortRoot == nil || !v.PortRoot.On {\n'
+mut "S8 a second open of the vault in portable_stage.go" TestPortRootSignInNoSecondOpen portable_stage.go \
+  $'\tcode := "unverified"\n' $'\t_ = openVaultDKSE(v, "", "", nil)\n\tcode := "unverified"\n'
+mut "S9 a nil key treated as off" TestPortRootSignInNoKey portable_stage.go \
+  $'\tif v == nil {\n' $'\tif v == nil || dk == nil {\n'
+mut "S10 an unsigned vault with the switch on staged" TestPortRootSignInUnverified portable_stage.go \
+  'if dk == nil || !verifyVault(v, dk) {' 'if dk == nil || (v.Sig != "" && !verifyVault(v, dk)) {'
 mut "E1 the enrolment's record add removed" TestPortRootEnrolAddsRecordFromDK fido2.go \
   $'\t\tportEnrolRecordAdd(cur, dk, [][]byte{fido2HMAC()}, slot, h)\n' ''
 mut "E2 portEnrolRoot opens a record with a nil login" TestPortRootEnrolNeverAsserts portable_enrol.go \

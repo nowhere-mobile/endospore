@@ -14,6 +14,7 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -792,6 +793,246 @@ func TestMediaCarry_TheIndexMarkerIsWrittenOnlyByAnIndexingMediaSeal(t *testing.
 	t.Setenv("NOWHERE_SEAL_FULL", "")
 	if marker("") {
 		t.Error("a vault seal wrote the marker")
+	}
+}
+
+// ---------------------------------------------------------------------------------------------------
+// NWP-20270107-24: a STORED head that is indexed and holds no small file is an answer, not a missing list
+// ---------------------------------------------------------------------------------------------------
+
+// largeBody is a file over the floor deferredMediaEnv sets; who keeps two of them different.
+func largeBody(who string) string {
+	return strings.Repeat(who+", comfortably over the lowered floor. ", 40)
+}
+
+// requireIndexedNoSmall proves the fixture: the stored #media head has a per-file index with nothing in it.
+func requireIndexedNoSmall(t *testing.T, h *handset) chunkManifest {
+	t.Helper()
+	m := headManifestOf(t, h.base, h.name+"#media", h.pass)
+	if len(m.Ess) != 0 || !m.EssIdx {
+		t.Fatalf("setup: the stored head should be indexed and hold no small file, got %d rel(s), marker=%v",
+			len(m.Ess), m.EssIdx)
+	}
+	return m
+}
+
+// mustLand seals h's #media, fails the test when the seal is refused, and proves that the seal moved the head.
+func mustLand(t *testing.T, h *handset, what string) (m chunkManifest, out string) {
+	t.Helper()
+	before := h.head("#media")
+	var refused string
+	sealRefusedWhy = ""
+	out = captureStdout(t, func() { refused = h.seal("#media") })
+	if refused != "" {
+		t.Fatalf("%s: %s (why=%q)\n%s", what, outcome(refused), sealRefusedWhy, out)
+	}
+	if h.head("#media") == before {
+		t.Fatalf("%s: the seal reported no refusal and published nothing\n%s", what, out)
+	}
+	return headManifestOf(t, h.base, h.name+"#media", h.pass), out
+}
+
+// requireSmall fails unless every rel is a small file of the head m.
+func requireSmall(t *testing.T, what string, m chunkManifest, rels ...string) {
+	t.Helper()
+	for _, rel := range rels {
+		if _, ok := m.Ess[rel]; !ok {
+			t.Fatalf("%s: %s is not in the stored head (it indexes %v)", what, rel, keysOfEss(m.Ess))
+		}
+	}
+}
+
+// requireSameLarge fails unless the head m still holds rel with the chunks the head from holds.
+func requireSameLarge(t *testing.T, what string, m, from chunkManifest, rel string) {
+	t.Helper()
+	got, ok := m.Deferred[rel]
+	if want := from.Deferred[rel]; !ok || len(want.Chunks) == 0 || !slices.Equal(got.Chunks, want.Chunks) {
+		t.Fatalf("%s: the large file %s is not in the stored head with its own chunks (present=%v, %d chunk(s), want %d)",
+			what, rel, ok, len(got.Chunks), len(want.Chunks))
+	}
+}
+
+// T1, THE FIELD CASE: both phones signed in while the profile had no photo set, and the other phone's first save
+// holds one large photo. This phone was refused no-receipt at every save, its sign-out included.
+func TestMediaCarry_AStoredHeadOfLargeFilesOnlyLetsTheSecondPhoneSave(t *testing.T) {
+	deferredMediaEnv(t)
+	t.Setenv("NOWHERE_STATE", t.TempDir())
+	a, b := twoWriters(t, "essstoredlarge", "correct horse battery staple")
+	if !signInNoHead(a) || !signInNoHead(b) {
+		t.Fatal("setup: a sign-in to a scope with no head recorded no roster")
+	}
+
+	const photo = "DCIM/Camera/IMG_from_a.jpg"
+	body := largeBody("A's photo")
+	a.put(photo, body)
+	mustLand(t, a, "A's save")
+	requireDeferred(t, a, photo)
+	headA := requireIndexedNoSmall(t, a)
+
+	b.put("DCIM/b1.jpg", "B's small photo")
+	m, out := mustLand(t, b, "B's first save")
+	requireSmall(t, "B's first save", m, "DCIM/b1.jpg")
+	requireSameLarge(t, "B's first save", m, headA, photo)
+	if strings.Contains(out, "carry SKIPPED") {
+		t.Errorf("B's first save skipped the carry:\n%s", out)
+	}
+	// The sync after the save runs too, so A's photo is on this phone now.
+	if got, err := os.ReadFile(filepath.Join(b.work, filepath.FromSlash(photo))); err != nil || string(got) != body {
+		t.Fatalf("A's large photo did not land on B after its save (err=%v, %d of %d bytes)\n%s", err, len(got), len(body), out)
+	}
+
+	b.put("DCIM/b2.jpg", "B's second small photo")
+	m, _ = mustLand(t, b, "B's second save")
+	requireSmall(t, "B's second save", m, "DCIM/b1.jpg", "DCIM/b2.jpg")
+	if _, ok := m.Deferred[photo]; !ok {
+		t.Fatalf("B's second save dropped A's large photo")
+	}
+
+	b.put("DCIM/b3.jpg", "B's last small photo")
+	t.Setenv("NOWHERE_SEAL_KIND", "logoff")
+	m, _ = mustLand(t, b, "B's sign-out save")
+	requireSmall(t, "B's sign-out save", m, "DCIM/b1.jpg", "DCIM/b2.jpg", "DCIM/b3.jpg")
+	if _, ok := m.Deferred[photo]; !ok {
+		t.Fatalf("B's sign-out save dropped A's large photo")
+	}
+}
+
+// T2: the same, and the other phone's set holds folders only. A's empty folder is not taken over, as with every head.
+func TestMediaCarry_AStoredHeadOfFoldersOnlyLetsTheSecondPhoneSave(t *testing.T) {
+	deferredMediaEnv(t)
+	t.Setenv("NOWHERE_STATE", t.TempDir())
+	a, b := twoWriters(t, "essstoredfolders", "correct horse battery staple")
+	if !signInNoHead(a) || !signInNoHead(b) {
+		t.Fatal("setup: a sign-in to a scope with no head recorded no roster")
+	}
+
+	if err := os.MkdirAll(filepath.Join(a.work, "DCIM", "Camera"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	mustLand(t, a, "A's save")
+	if m := requireIndexedNoSmall(t, a); len(m.Deferred) != 0 {
+		t.Fatalf("setup: A's head holds %d large file(s), want folders only", len(m.Deferred))
+	}
+
+	b.put("DCIM/b1.jpg", "B's small photo")
+	m, _ := mustLand(t, b, "B's first save")
+	requireSmall(t, "B's first save", m, "DCIM/b1.jpg")
+
+	b.put("DCIM/b2.jpg", "B's second small photo")
+	m, _ = mustLand(t, b, "B's second save")
+	requireSmall(t, "B's second save", m, "DCIM/b1.jpg", "DCIM/b2.jpg")
+
+	b.put("DCIM/b3.jpg", "B's last small photo")
+	t.Setenv("NOWHERE_SEAL_KIND", "logoff")
+	m, _ = mustLand(t, b, "B's sign-out save")
+	requireSmall(t, "B's sign-out save", m, "DCIM/b1.jpg", "DCIM/b2.jpg", "DCIM/b3.jpg")
+}
+
+// T3: the guard armed, by its own flag and by NOWHERE_CONVERGE=1. Both phones signed in to one large photo, A saved a
+// second one, and B's save was refused stale-base because the carry had not run.
+func TestMediaCarry_AStoredHeadOfLargeFilesOnlyPassesTheArmedGuard(t *testing.T) {
+	for _, tc := range []struct{ name, converge, guard string }{
+		{"seqguard", "", "1"},
+		{"converge", "1", "0"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			deferredMediaEnv(t)
+			t.Setenv("NOWHERE_STATE", t.TempDir())
+			t.Setenv("NOWHERE_CONVERGE", tc.converge)
+			t.Setenv("NOWHERE_SEQ_GUARD", tc.guard)
+			name := "essstoredguard" + tc.name
+			a, b := twoWriters(t, name, "correct horse battery staple")
+			ref := profileRefV2(name+"#media", "correct horse battery staple")
+
+			const first, second = "DCIM/Camera/first.jpg", "DCIM/Camera/second.jpg"
+			a.put(first, largeBody("the photo both phones hold"))
+			mustLand(t, a, "the setup save")
+			requireDeferred(t, a, first)
+			requireIndexedNoSmall(t, a)
+			atLogin := a.head("#media")
+			b.put(first, largeBody("the photo both phones hold"))
+			for _, h := range []*handset{a, b} {
+				h.as(func() { loginArrived(ref, atLogin) })
+			}
+
+			a.put(second, largeBody("A's second photo"))
+			mustLand(t, a, "A's save")
+			requireDeferred(t, a, second)
+			headA := requireIndexedNoSmall(t, a)
+
+			b.put("DCIM/small.jpg", "B's small photo")
+			m, out := mustLand(t, b, "B's save")
+			requireSmall(t, "B's save", m, "DCIM/small.jpg")
+			requireSameLarge(t, "B's save", m, headA, first)
+			requireSameLarge(t, "B's save", m, headA, second)
+			if !strings.Contains(out, "STALE BASE allowed -- the media carry folded the current head in") {
+				t.Errorf("B's save did not meet the armed guard, so this case proves nothing about it:\n%s", out)
+			}
+		})
+	}
+}
+
+// T4: B's photos restore after the gate and none has landed yet; A removes its files and saves. B's save was refused
+// aftergate-no-carry. It lands, and it does not bring back the files that never landed here.
+func TestMediaCarry_AStoredHeadWithNoFileLetsASplitSessionSave(t *testing.T) {
+	f := magFixture(t, "essstoredsplit")
+	f.signIn(t, true)
+
+	f.a.rm("Documents/pre.txt")
+	for _, rel := range magBg {
+		f.a.rm(rel)
+	}
+	t.Setenv("NOWHERE_SEAL_FORCE", "1") // this one save: the shrink guard takes it for a wipe
+	mustLand(t, f.a, "A's save after its deletions")
+	t.Setenv("NOWHERE_SEAL_FORCE", "")
+	requireIndexedNoSmall(t, f.a)
+
+	f.b.put("DCIM/from-b.jpg", "B's small photo")
+	m, out := mustLand(t, f.b, "B's save")
+	requireSmall(t, "B's save", m, "DCIM/from-b.jpg")
+	if !strings.Contains(out, "after-gate split -- 4 background rel(s) not landed yet") {
+		t.Errorf("B's save did not run the carry as a split session:\n%s", out)
+	}
+	for _, rel := range magBg {
+		if _, ok := m.Ess[rel]; ok {
+			t.Errorf("%s is back in the stored head: A deleted it and it never landed on B", rel)
+		}
+		if f.inWork(rel) {
+			t.Errorf("%s was written onto B by the save", rel)
+		}
+	}
+}
+
+// T5, THE CONTROL: a stored head from before the index keeps the arm, its printed line and the refusal.
+func TestMediaCarry_AStoredHeadFromBeforeTheIndexStillRefuses(t *testing.T) {
+	essentialMediaEnv(t)
+	t.Setenv("NOWHERE_STATE", t.TempDir())
+	a, b := twoWriters(t, "essstoredpreindex", "correct horse battery staple")
+	if !signInNoHead(b) {
+		t.Fatal("setup: a sign-in to a scope with no head recorded no roster")
+	}
+
+	t.Setenv("NOWHERE_CARRY_ESSENTIAL_MEDIA", "0")
+	a.put("DCIM/old.jpg", "sealed before the index existed")
+	if m, _ := mustLand(t, a, "A's save"); len(m.Ess) != 0 || m.EssIdx {
+		t.Fatalf("setup: A's head has an index (%d rel(s), marker=%v)", len(m.Ess), m.EssIdx)
+	}
+	t.Setenv("NOWHERE_CARRY_ESSENTIAL_MEDIA", "1")
+	headA := a.head("#media")
+
+	b.put("DCIM/b.jpg", "B's small photo")
+	var refused string
+	sealRefusedWhy = ""
+	out := captureStdout(t, func() { refused = b.seal("#media") })
+	if refused == "" || sealRefusedWhy != "no-receipt" {
+		t.Fatalf("B's save over a head without an index: %s (why=%q), want REFUSED with no-receipt\n%s",
+			outcome(refused), sealRefusedWhy, out)
+	}
+	if !strings.Contains(out, "carry SKIPPED -- the stored head has no per-file index yet") {
+		t.Errorf("the refusal does not say that the stored head has no index:\n%s", out)
+	}
+	if got := b.head("#media"); got != headA {
+		t.Errorf("A's head moved %s -> %s despite the refusal", short(headA), short(got))
 	}
 }
 

@@ -136,6 +136,7 @@ EOF
     anchor_of "$sut" 'od_fetch_data() {'
     anchor_of "$sut" 'od_pending_clear() {'
     anchor_of "$sut" 'od_listed() {'
+    anchor_of "$sut" 'od_unparked_has() {'   # NWP-20270107-36: materializeapp and stageapp ask it; no case has a list
     anchor_of "$sut" 'od_chooser_holds() {' | sed 's|/data/user/$uid/|$USERDIR/|'
     anchor_of "$sut" 'od_block_app() {'
     anchor_of "$sut" 'od_unblock_app() {'

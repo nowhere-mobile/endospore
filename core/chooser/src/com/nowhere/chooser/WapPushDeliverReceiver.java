@@ -115,6 +115,10 @@ public final class WapPushDeliverReceiver extends BroadcastReceiver {
             PendingIntent pi = PendingIntent.getBroadcast(app, name.hashCode(), done,
                     PendingIntent.FLAG_ONE_SHOT | PendingIntent.FLAG_MUTABLE);
 
+            // NWP-20270107-01: LineageOS's Messaging answers MMS_DOWNLOADED in the receiver it answers SMS_RECEIVED in, so
+            // it is switched off before the download starts.
+            SmsDeliverReceiver.quietSessionReceivers(app);
+
             // Register this download BEFORE the kick so a fast completion finds its cleanup token, then bring up
             // the on-demand MMS PDN. The gate is a Wi-Fi-only kiosk (cellular DATA is off), but the MMS body
             // lives on the carrier's MMSC, reachable ONLY over the cellular MMS PDN; MOBILE_DATA_POLICY_MMS_

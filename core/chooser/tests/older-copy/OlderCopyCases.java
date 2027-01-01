@@ -30,6 +30,16 @@ public final class OlderCopyCases {
         eq("C6", what, want, OlderCopy.rowState(refused, kept, installedNow, meta, playOnProfile));
     }
 
+    static int asked;
+
+    /** NWP-20270107-31: notHere over modes (package, mode, ...), with skip and a counting stored supplier. */
+    static java.util.List<String> notHere(java.util.Set<String> skip, java.util.Set<String> stored, String... modes) {
+        java.util.LinkedHashMap<String, String> m = new java.util.LinkedHashMap<>();
+        for (int i = 0; i < modes.length; i += 2) m.put(modes[i], modes[i + 1]);
+        asked = 0;
+        return new java.util.ArrayList<>(OlderCopy.notHere(m, skip::contains, () -> { asked++; return stored; }));
+    }
+
     public static void main(String[] a) {
         int b0 = bad;
         want(5, 7, true);                 // older: the install cannot succeed
@@ -132,6 +142,39 @@ public final class OlderCopyCases {
         eq("C9", "a timeout", false, OlderCopy.mixedSet("no broadcast within the wait"));
         eq("C9", "no numbers", false, OlderCopy.mixedSet("version code inconsistent with"));
         if (bad == b0) System.out.println("ok C9 mixedSet() is true exactly for PackageInstaller's mixed-version refusal");
+
+        b0 = bad; // NWP-20270107-31
+        final java.util.List<String> none = java.util.List.of();
+        final java.util.Set<String> no = java.util.Set.of();
+        eq("C10", "an Installed app", java.util.List.of("com.i"), notHere(no, null, "com.i", "installed"));
+        eq("C10", "an Installed app never asks the store", 0, asked);
+        eq("C10", "an Installed app the store has", java.util.List.of("com.i"), notHere(no, java.util.Set.of("com.i"), "com.i", "installed"));
+        eq("C10", "On-demand and Auto apps the store does not have", java.util.List.of("com.o", "com.a"),
+                notHere(no, no, "com.o", "ondemand", "com.a", "auto"));
+        eq("C10", "the store is asked once for two of them", 1, asked);
+        eq("C10", "an On-demand app the store has", none, notHere(no, java.util.Set.of("com.o"), "com.o", "ondemand"));
+        eq("C10", "an Auto app the store has", none, notHere(no, java.util.Set.of("com.a"), "com.a", "auto"));
+        eq("C10", "one the store has beside one it has not", java.util.List.of("com.a"),
+                notHere(no, java.util.Set.of("com.o"), "com.o", "ondemand", "com.a", "auto"));
+        eq("C10", "not known leaves both out, never the Installed one", java.util.List.of("com.i"),
+                notHere(no, null, "com.o", "ondemand", "com.i", "installed", "com.a", "auto"));
+        eq("C10", "not known is asked once", 1, asked);
+        eq("C10", "what skip names, in any mode", none,
+                notHere(java.util.Set.of("com.i", "com.o", "com.a"), no, "com.i", "installed", "com.o", "ondemand", "com.a", "auto"));
+        eq("C10", "a skipped app never asks the store", 0, asked);
+        eq("C10", "the map's order", java.util.List.of("com.z", "com.m", "com.b", "com.y"),
+                notHere(java.util.Set.of("com.k"), no, "com.z", "auto", "com.k", "auto", "com.m", "installed", "com.b", "ondemand", "com.y", "installed"));
+        eq("C10", "nothing kept", none, notHere(no, no));
+        if (bad == b0) System.out.println("ok C10 notHere() lists the kept apps that are not here, a deferred one only when the store is known not to have it");
+
+        b0 = bad; // NWP-20270107-31
+        eq("C11", "the words", "Not restored · install it again, its data is kept", OlderCopy.LINE_GONE);
+        for (int i = 0; i < 8; i++) {
+            boolean missing = (i & 4) != 0, kept = (i & 2) != 0, onPhone = (i & 1) != 0;
+            eq("C11", "goneLine(" + missing + ", " + kept + ", " + onPhone + ")",
+                    i == 6 ? "Not restored · install it again, its data is kept" : null, OlderCopy.goneLine(missing, kept, onPhone));
+        }
+        if (bad == b0) System.out.println("ok C11 goneLine() speaks only for a kept app that is not here and still not on the phone");
 
         if (bad > 0) System.exit(1);
     }

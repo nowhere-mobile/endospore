@@ -71,7 +71,7 @@ PY
 }
 
 # --- fixtures -------------------------------------------------------------------------------------------
-tree_acc(){   # <dir> pristine|drift|dup|nofield1|nofield2
+tree_acc(){   # <dir> pristine|qpr2|mixed|drift|dup|nofield1|nofield2 (qpr2: upstream closes CE itself; mixed: both texts)
   local f="$1/$ACC_REL"; mkdir -p "$(dirname "$f")"
   local f1='    private CeDatabaseHelper mCeDatabase;' f2='        private volatile boolean mCeAttached;'
   local close='mDeDatabase.close();'
@@ -89,9 +89,10 @@ tree_acc(){   # <dir> pristine|drift|dup|nofield1|nofield2
     echo '        private final int mUserId;'
     echo '    }'; echo
     local n=1; [ "$2" = dup ] && n=2
-    for _ in $(seq "$n"); do
+    [ "$2" = qpr2 ] || for _ in $(seq "$n"); do
       echo '    @Override'; echo '    public void close() {'; echo "        $close"; echo '    }'; echo
     done
+    case "$2" in qpr2|mixed) printf '    @Override\n    public void close() {\n        mDeDatabase.close();\n        if (mCeDatabase != null) {\n            mCeDatabase.close();\n        }\n    }\n\n' ;; esac
     echo '    boolean isCeDatabaseAttached() {'; echo '        return mDeDatabase.mCeAttached;'; echo '    }'; echo '}'
   } > "$f"
 }
@@ -183,6 +184,44 @@ tree_pull(){   # <dir> pristine|drift|dup  (NWP-20261206-30: PhoneStatusBarViewC
   } > "$f"
 }
 
+PROOT_REL=frameworks/base/packages/SystemUI/src/com/android/systemui/statusbar/pipeline/shared/ui/composable/StatusBarRoot.kt
+tree_proot(){   # <dir> pristine|old|drift  (NWP-20261224-34: StatusBarRoot.kt; old = a tree before Android 17 QPR2)
+  local f="$1/$PROOT_REL" fwd=forwardVerticalDragAndSwipeToShadeRootView factory=HomeStatusBarViewModelFactory
+  mkdir -p "$(dirname "$f")"
+  [ "$2" = old ] && fwd=forwardDragAndSwipeToShadeRootView
+  [ "$2" = drift ] && factory=HomeStatusBarViewModel.Factory
+  cat > "$f" <<KT
+class StatusBarRootFactory
+@Inject
+constructor(
+    private val shadeWindowRootView: WindowRootView,
+) {
+    fun create(root: ViewGroup): ComposeView {
+                            StatusBarRoot(
+                                parent = root,
+                                shadeWindowRootView = shadeWindowRootView,
+                            )
+    }
+}
+fun StatusBarRoot(
+    parent: ViewGroup,
+    shadeWindowRootView: WindowRootView,
+    statusBarViewModelFactory: $factory,
+) {
+            modifier =
+                modifier.$fwd(
+                    shadeWindowRootView,
+                .thenIf(StatusBarEventForwardingModernization.isEnabled) {
+                    Modifier.$fwd(
+                        shadeWindowRootView,
+}
+fun Modifier.$fwd(view: View): Modifier = this
+
+/** Helper to dispatch a copy of the MotionEvent and consume all PointerChanges. */
+private fun dispatchAndConsume(event: PointerEvent, legacyView: View) {}
+KT
+}
+
 # --- the checks -----------------------------------------------------------------------------------------
 checks(){
   local W; W="$(mktemp -d)"
@@ -216,7 +255,11 @@ checks(){
   chk "accountsdb: re-run leaves the file byte-identical" cmp -s "$f" "$W/acc.once"
   chk "accountsdb: re-run says already patched" has "$W/acc.out" 'already patched'
   local v
-  for v in drift:2 dup:2 nofield1:2 nofield2:2; do
+  # NWP-20261224-34: the QPR2 text ends as the same file the older text does.
+  tree_acc "$W/acc_qpr2" qpr2; run "$ACC" acc_qpr2
+  chk "accountsdb: qpr2 -> exit 0" rc_is 0
+  chk "accountsdb: qpr2 ends as the same file as pristine" cmp -s "$W/acc_qpr2/$ACC_REL" "$W/acc.once"
+  for v in drift:2 dup:2 mixed:2 nofield1:2 nofield2:2; do
     tree_acc "$W/acc_${v%%:*}" "${v%%:*}"; cp "$W/acc_${v%%:*}/$ACC_REL" "$W/acc_${v%%:*}.orig"
     run "$ACC" "acc_${v%%:*}"
     chk "accountsdb: ${v%%:*} -> exit ${v##*:}" rc_is "${v##*:}"
@@ -344,6 +387,36 @@ checks(){
   chk "pull: a move at most every 16 ms" has "$f" 'event.eventTime - nowhereLastMove >= 16L'
   chk "pull: the pull id is the down time" has "$f" 'nowherePull = event.downTime'
   chk "pull: the end carries the velocity" has "$f" 'nowhereSend("end", event.rawY - nowhereDownY, nowhereVt?.yVelocity ?: 0f)'
+  # NWP-20261224-34: the Compose status bar of Android 17 QPR2 gets the same gesture; an older tree's is left alone.
+  g="$W/pull/$PROOT_REL"; tree_proot "$W/pull" pristine
+  run "$PULL" pull
+  chk "pull: compose, on a tree whose legacy half is applied -> exit 0" rc_is 0
+  chk "pull: compose, the legacy file stays byte-identical" cmp -s "$f" "$W/pull.once"
+  for fr in "${lit[@]}"; do chk "pull: compose, register literal fragment present: $fr" has "$g" "$fr"; done
+  chk "pull: compose, both status bars take the gesture first" test "$(count "$g" 'odifier.nowhereGatePull(parent.context, touchSlop, nowhereShadeDisabled)')" = 2
+  chk "pull: compose, only while the shade is disabled" has "$g" '                    !shadeDisabled() ||'
+  chk "pull: compose, the state comes from the disable flags" has "$g" '!nowhereDisableFlags.disableFlags.value.isShadeEnabled()'
+  chk "pull: compose, user 0 only" has "$g" 'android.app.ActivityManager.getCurrentUser() != 0'
+  chk "pull: compose, taken before the children see it" test "$(count "$g" 'pass = PointerEventPass.Initial')" = 2
+  chk "pull: compose, a taken pull is consumed" has "$g" 'if (started) event.changes.forEach { it.consume() }'
+  for p in '"start"' '"move"' '"end"' '"cancel"'; do chk "pull: compose, sends phase $p" has "$g" " send($p"; done
+  for p in phase dy vy pull seq; do chk "pull: compose, the broadcast carries $p" has "$g" ".putExtra(\"$p\", $p)"; done
+  chk "pull: compose, a move at most every 16 ms" has "$g" 'm.eventTime - lastMove >= 16L'
+  chk "pull: compose, the end carries the velocity" has "$g" 'send("end", dy, vt.yVelocity)'
+  chk "pull: compose, a pull cut off says cancel" has "$g" 'if (started && !ended) send("cancel", 0f, 0f)'
+  cp "$g" "$W/proot.once"; run "$PULL" pull
+  chk "pull: compose, re-run -> exit 0" rc_is 0
+  chk "pull: compose, re-run leaves the file byte-identical" cmp -s "$g" "$W/proot.once"
+  tree_pull "$W/pull_new" pristine; tree_proot "$W/pull_new" pristine; run "$PULL" pull_new
+  chk "pull: compose, both halves in one run -> exit 0" rc_is 0
+  chk "pull: compose, one run ends as the same StatusBarRoot" cmp -s "$W/pull_new/$PROOT_REL" "$W/proot.once"
+  chk "pull: compose, one run ends as the same legacy file" cmp -s "$W/pull_new/$PULL_REL" "$W/pull.once"
+  for v in old:0 drift:1; do
+    tree_pull "$W/pull_c${v%%:*}" pristine; g="$W/pull_c${v%%:*}/$PROOT_REL"; tree_proot "$W/pull_c${v%%:*}" "${v%%:*}"; cp "$g" "$W/proot.orig"
+    run "$PULL" "pull_c${v%%:*}"
+    chk "pull: compose, ${v%%:*} -> exit ${v##*:}" rc_is "${v##*:}"
+    chk "pull: compose, ${v%%:*} leaves StatusBarRoot byte-identical" cmp -s "$g" "$W/proot.orig"
+  done
   mkdir -p "$W/pull_missing"; run "$PULL" pull_missing
   chk "pull: missing target file -> non-zero" rc_nonzero
   chk "pull: missing target file writes nothing" test -z "$(find "$W/pull_missing" -type f)"
@@ -384,7 +457,9 @@ PY
   }
   mutant "accountsdb: the logged literal edited" ACC 'Slog.i(TAG, "nowhere: closed the CE accounts db' 'Slog.i(TAG, "nowhere: closed CE accounts db'
   mutant "accountsdb: the idempotence marker check removed" ACC 'if MARK in s:' 'if False:'
-  mutant "accountsdb: the anchor count relaxed to >= 1" ACC 'if s.count(anchor) != 1:' 'if s.count(anchor) < 1:'
+  mutant "accountsdb: the anchor count relaxed to >= 1" ACC 's.count(anchor_qpr2) != 1:' 's.count(anchor_qpr2) < 1:'
+  mutant "accountsdb: the QPR2 text not recognised" ACC 's.count(anchor) + s.count(anchor_qpr2) != 1' 's.count(anchor) != 1'
+  mutant "accountsdb: the QPR2 text found but not patched" ACC '.replace(anchor_qpr2, patched)' ''
   mutant "ssaid: the logged literal edited" SSAID 'nowhere: seeded ssaid userkey for user ' 'nowhere: seeded the ssaid userkey for user '
   mutant "ssaid: the anchor count check removed" SSAID 'elif [ "$ANCHOR_N" -ne 1 ]; then' 'elif false; then'
   mutant "ssaid: the count relaxed to >= 1" SSAID 'elif [ "$ANCHOR_N" -ne 1 ]; then' 'elif [ "$ANCHOR_N" -lt 1 ]; then'
@@ -402,6 +477,21 @@ PY
   mutant "pull: the anchor count relaxed to >= 1" PULL 'if s.count(a) != 1:' 'if s.count(a) < 1:'
   mutant "pull: the user-0 test dropped" PULL 'getCurrentUser() != 0) return false' 'getCurrentUser() < 0) return false'
   mutant "pull: the pristine copy dropped" PULL 'shutil.copyfile(f, f + ".diaspore-orig")' 'pass'
+  mutant "pull: compose, the shade's state not asked" PULL '                    !shadeDisabled() ||
+' ''
+  mutant "pull: compose, the user-0 test dropped" PULL 'android.app.ActivityManager.getCurrentUser() != 0
+' 'false
+'
+  mutant "pull: compose, the pull not consumed" PULL '                    if (started) event.changes.forEach { it.consume() }
+' ''
+  mutant "pull: compose, no cancel" PULL 'if (started && !ended) send("cancel", 0f, 0f)' ''
+  mutant "pull: compose, skipped when the legacy half is there" PULL 'echo "already applied (no change)"; compose_half; exit' 'echo "already applied (no change)"; exit'
+  mutant "pull: compose, skipped on a fresh tree" PULL '
+compose_half
+echo "applied' '
+echo "applied'
+  mutant "pull: compose, the anchor count relaxed to >= 0" PULL '    if n != 1:' '    if n > 1:'
+  mutant "pull: compose, its marker check removed" PULL 'if grep -q "NWP-20261224-34" "$ROOT"' 'if false'
   [ "$LOST" = 0 ] || { echo "== $LOST mutant(s) not convicted"; exit 1; }
   echo "== every mutant convicted"
 fi

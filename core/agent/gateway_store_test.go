@@ -32,6 +32,11 @@ type twoStoreFake struct {
 	getNo  int           // object GETs so far
 	putNo  int           // object PUTs so far
 	refuse func(method string, n int) bool
+
+	capsKeys   []int            // how many keys each /caps body named, in order
+	refuseCaps func(n int) bool // answers 500 to the n-th /caps
+	emptyCaps  bool             // answers a /caps with no cap in it
+	noTTL      bool             // leaves the lifetime out of a /caps reply
 }
 
 func newTwoStoreFake(t *testing.T, objs map[string][]byte) *twoStoreFake {
@@ -58,11 +63,21 @@ func (f *twoStoreFake) serve(w http.ResponseWriter, r *http.Request) {
 		}
 		_ = json.Unmarshal(body, &q)
 		f.log = append(f.log, entry+" "+q.Op)
-		caps := map[string]string{}
-		for _, k := range q.Refs {
-			caps[k] = f.srv.URL + "/obj/" + k
+		f.capsKeys = append(f.capsKeys, len(q.Refs))
+		if f.refuseCaps != nil && f.refuseCaps(len(f.capsKeys)) {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
 		}
-		_ = json.NewEncoder(w).Encode(capsResp{Caps: caps, TTLSeconds: 60})
+		resp := capsResp{Caps: map[string]string{}, TTLSeconds: 60}
+		if f.noTTL {
+			resp.TTLSeconds = 0
+		}
+		for _, k := range q.Refs {
+			if !f.emptyCaps {
+				resp.Caps[k] = f.srv.URL + "/obj/" + k
+			}
+		}
+		_ = json.NewEncoder(w).Encode(resp)
 	case "POST /cap":
 		f.log = append(f.log, entry)
 		var q capBoundReq
@@ -127,6 +142,13 @@ func (f *twoStoreFake) count(entry string) int {
 	return n
 }
 
+// batches is how many keys each /caps so far named.
+func (f *twoStoreFake) batches() []int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]int(nil), f.capsKeys...)
+}
+
 func (f *twoStoreFake) object(key string) ([]byte, bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -178,7 +200,7 @@ func TestTwoStores_ReadsGoOnlyToTheSource(t *testing.T) {
 	if n := r.size(key); n != int64(len(atSrc)) {
 		t.Errorf("the reader's size = %d, want the source's %d", n, len(atSrc))
 	}
-	want := []string{"POST /caps read", "GET /obj", "POST /caps read", "GET /obj", "POST /caps read", "GET /obj range"}
+	want := []string{"POST /caps read", "GET /obj", "GET /obj", "GET /obj range"} // one cap, kept for the three reads
 	if got := src.requests(); !reflect.DeepEqual(got, want) {
 		t.Errorf("the source logged %q, want %q", got, want)
 	}
@@ -280,8 +302,232 @@ func TestTwoStores_StaleCapIsAskedAgain(t *testing.T) {
 	process.wantSilent(t, "process's")
 }
 
-// The source is read only by construction: a storeReader is one capSource and three reads, and a capSource can give a
-// read URL or drop one.
+// namedCaps is the capSource behind r, whose kept caps a test looks at or ages.
+func namedCaps(t *testing.T, r storeReader) *gatewayStore {
+	t.Helper()
+	s, ok := r.src.(*gatewayStore)
+	if !ok {
+		t.Fatalf("the reader's capSource is a %T, want a *gatewayStore", r.src)
+	}
+	return s
+}
+
+func (s *gatewayStore) kept(key string) (capEntry, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	e, ok := s.caps[key]
+	return e, ok
+}
+
+// age sets the kept cap of key back past its expiry.
+func (s *gatewayStore) age(key string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	e := s.caps[key]
+	e.exp = time.Now().Add(-time.Second)
+	s.caps[key] = e
+}
+
+// batchKeys is 1,300 blob keys, and an object under one key of each of the three batches they make.
+func batchKeys(name string) (keys, probes []string, objs map[string][]byte) {
+	for i := 0; i < 1300; i++ {
+		keys = append(keys, fmt.Sprintf("blob/%s-%04d", name, i))
+	}
+	probes = []string{keys[0], keys[600], keys[1299]}
+	objs = map[string][]byte{}
+	for _, k := range probes {
+		objs[k] = []byte("the bytes of " + k)
+	}
+	return keys, probes, objs
+}
+
+func TestTwoStores_PrefetchAsksInBatches(t *testing.T) {
+	keys, probes, objs := batchKeys("two-stores-batches")
+	src, dst, process, r, _ := twoStores(t, objs, nil)
+	if !r.prefetch(nil) || len(src.requests()) != 0 {
+		t.Errorf("a prefetch of no keys failed or asked the source %q", src.requests())
+	}
+	if !r.prefetch(keys) {
+		t.Error("prefetch = false, want true")
+	}
+	want := []int{512, 512, 276}
+	if got := src.batches(); !reflect.DeepEqual(got, want) {
+		t.Errorf("the /caps bodies named %v keys, want %v", got, want)
+	}
+	for _, k := range probes {
+		if b, ok := r.get(k); !ok || !bytes.Equal(b, objs[k]) {
+			t.Errorf("get %s = %q, %v, want its bytes", k, b, ok)
+		}
+	}
+	if got := src.batches(); !reflect.DeepEqual(got, want) {
+		t.Errorf("after the reads the /caps bodies named %v keys, want still %v", got, want)
+	}
+	dst.wantSilent(t, "destination")
+	process.wantSilent(t, "process's")
+	capReadMu.Lock()
+	defer capReadMu.Unlock()
+	for _, k := range keys {
+		if _, cached := capReadCache[k]; cached {
+			t.Fatalf("a named store's prefetched cap for %s is in capReadCache", k)
+		}
+	}
+}
+
+func TestTwoStores_EachStoreKeepsItsOwnCaps(t *testing.T) {
+	const key = "blob/two-stores-own-caps"
+	atSrc, atDst := []byte("the source's chunk"), []byte("the destination's chunk")
+	src, dst, process, r, w := twoStores(t, map[string][]byte{key: atSrc}, map[string][]byte{key: atDst})
+	if !r.prefetch([]string{key}) || !w.prefetch([]string{key}) {
+		t.Error("a prefetch failed")
+	}
+	if b, ok := r.get(key); !ok || !bytes.Equal(b, atSrc) {
+		t.Errorf("the reader's get = %q, %v, want the source's bytes", b, ok)
+	}
+	if b, ok := w.get(key); !ok || !bytes.Equal(b, atDst) {
+		t.Errorf("the writer's get = %q, %v, want the destination's bytes", b, ok)
+	}
+	want := []string{"POST /caps read", "GET /obj"}
+	for who, f := range map[string]*twoStoreFake{"source": src, "destination": dst} {
+		if got := f.requests(); !reflect.DeepEqual(got, want) {
+			t.Errorf("the %s logged %q, want %q", who, got, want)
+		}
+	}
+	process.wantSilent(t, "process's")
+}
+
+func TestTwoStores_StaleCapAfterAPrefetchIsAskedAgain(t *testing.T) {
+	const key = "blob/two-stores-stale-prefetch"
+	data := []byte("read on the cap after the prefetched one")
+	src, dst, process, r, _ := twoStores(t, map[string][]byte{key: data}, nil)
+	src.refuse = func(method string, n int) bool { return n == 1 }
+	if !r.prefetch([]string{key}) {
+		t.Error("prefetch = false, want true")
+	}
+	if b, ok := r.get(key); !ok || !bytes.Equal(b, data) {
+		t.Errorf("get after one 403 = %q, %v, want the source's bytes", b, ok)
+	}
+	want := []string{"POST /caps read", "GET /obj", "POST /caps read", "GET /obj"}
+	if got := src.requests(); !reflect.DeepEqual(got, want) {
+		t.Errorf("the source logged %q, want %q", got, want)
+	}
+	dst.wantSilent(t, "destination")
+	process.wantSilent(t, "process's")
+}
+
+func TestTwoStores_ExpiredCapIsAskedAgain(t *testing.T) {
+	const key, other, noTTL = "blob/two-stores-expired", "blob/two-stores-expired-next", "blob/two-stores-expired-no-ttl"
+	data := []byte("read on a cap that has not expired")
+	src, _, _, r, _ := twoStores(t, map[string][]byte{key: data}, nil)
+	s := namedCaps(t, r)
+	// wantLife runs ask and requires key's kept cap to expire life after it: neither before that nor after.
+	wantLife := func(what, key string, life time.Duration, ask func()) {
+		t.Helper()
+		t0 := time.Now()
+		ask()
+		t1 := time.Now()
+		e, ok := s.kept(key)
+		if !ok || e.exp.Before(t0.Add(life)) || e.exp.After(t1.Add(life)) {
+			t.Errorf("%s: kept=%v, expires %v after the call, want %v", what, ok, e.exp.Sub(t0), life)
+		}
+	}
+	prefetch := func(key string) {
+		if !r.prefetch([]string{key}) {
+			t.Errorf("prefetch %s = false, want true", key)
+		}
+	}
+	wantLife("a prefetched cap of 60 s", key, 45*time.Second, func() { prefetch(key) })
+
+	s.age(key)
+	wantLife("a cap asked for alone", key, 30*time.Second, func() {
+		if b, ok := r.get(key); !ok || !bytes.Equal(b, data) {
+			t.Errorf("get on an expired cap = %q, %v, want the source's bytes", b, ok)
+		}
+	})
+	if n := src.count("POST /caps read"); n != 2 {
+		t.Errorf("the source was asked for caps %d times, want 2: the prefetch and the expired cap's read", n)
+	}
+
+	s.age(key)
+	prefetch(other)
+	if _, ok := s.kept(key); ok {
+		t.Error("an expired cap is still held after the next batch")
+	}
+	if _, ok := s.kept(other); !ok {
+		t.Error("the next batch's own cap is not held")
+	}
+
+	src.mu.Lock()
+	src.noTTL = true
+	src.mu.Unlock()
+	wantLife("a prefetched cap with no lifetime named", noTTL, 22500*time.Millisecond, func() { prefetch(noTTL) })
+}
+
+func TestTwoStores_FailedBatchFallsBack(t *testing.T) {
+	keys, probes, objs := batchKeys("two-stores-failed-batch")
+	src, dst, process, r, _ := twoStores(t, objs, nil)
+	src.refuseCaps = func(n int) bool { return n == 2 }
+	if r.prefetch(keys) {
+		t.Error("prefetch = true with its second batch refused, want false")
+	}
+	if got, want := src.batches(), []int{512, 512}; !reflect.DeepEqual(got, want) {
+		t.Errorf("the /caps bodies named %v keys, want %v and no third batch", got, want)
+	}
+	for _, k := range probes {
+		if b, ok := r.get(k); !ok || !bytes.Equal(b, objs[k]) {
+			t.Errorf("get %s = %q, %v, want its bytes", k, b, ok)
+		}
+	}
+	if got, want := src.batches(), []int{512, 512, 1, 1}; !reflect.DeepEqual(got, want) {
+		t.Errorf("after the reads the /caps bodies named %v keys, want %v: the first batch's caps are kept", got, want)
+	}
+
+	src.mu.Lock()
+	src.capsKeys, src.emptyCaps = nil, true
+	src.mu.Unlock()
+	if r.prefetch(keys) {
+		t.Error("prefetch = true with an empty first batch, want false")
+	}
+	if got, want := src.batches(), []int{512}; !reflect.DeepEqual(got, want) {
+		t.Errorf("the /caps bodies named %v keys, want %v: an empty batch is the last", got, want)
+	}
+	dst.wantSilent(t, "destination")
+	process.wantSilent(t, "process's")
+}
+
+// lockProbe is a gateway client's transport that notes a request sent while the store's mutex was held.
+type lockProbe struct {
+	s          *gatewayStore
+	sent, held int
+}
+
+func (p *lockProbe) RoundTrip(req *http.Request) (*http.Response, error) {
+	p.sent++
+	if p.s.mu.TryLock() {
+		p.s.mu.Unlock()
+	} else {
+		p.held++
+	}
+	return http.DefaultTransport.RoundTrip(req)
+}
+
+func TestTwoStores_NoRequestHoldsTheLock(t *testing.T) {
+	_, _, _, r, _ := twoStores(t, nil, nil)
+	s := namedCaps(t, r)
+	p := &lockProbe{s: s}
+	s.gw.hc.Transport = p
+	if _, err := s.readURL("blob/two-stores-lock-one"); err != nil {
+		t.Errorf("readURL: %v", err)
+	}
+	if !s.prefetch([]string{"blob/two-stores-lock-batch"}) {
+		t.Error("prefetch = false, want true")
+	}
+	if p.sent != 2 || p.held != 0 {
+		t.Errorf("%d requests, %d with the store's mutex held, want 2 and 0: a copy's parallel reads would wait", p.sent, p.held)
+	}
+}
+
+// The source is read only by construction: a storeReader is one capSource, three reads and a prefetch of read caps,
+// and a capSource can give a read URL, drop one or ask for many.
 func TestStoreReaderHasNoWritePath(t *testing.T) {
 	writes := regexp.MustCompile(`(?i)writeCap|capPut|lease|postJSON`)
 	var fields, sourceMethods, methods []string
@@ -329,10 +575,10 @@ func TestStoreReaderHasNoWritePath(t *testing.T) {
 	if want := []string{"src capSource"}; !reflect.DeepEqual(fields, want) {
 		t.Errorf("storeReader's fields are %q, want %q", fields, want)
 	}
-	if want := []string{"get", "getStrict", "size"}; !reflect.DeepEqual(methods, want) {
+	if want := []string{"get", "getStrict", "prefetch", "size"}; !reflect.DeepEqual(methods, want) {
 		t.Errorf("storeReader's methods are %q, want %q", methods, want)
 	}
-	if want := []string{"readURL(key string) (string, error)", "invalidate(key string)"}; !reflect.DeepEqual(sourceMethods, want) {
+	if want := []string{"readURL(key string) (string, error)", "invalidate(key string)", "prefetch(keys []string) bool"}; !reflect.DeepEqual(sourceMethods, want) {
 		t.Errorf("capSource's methods are %q, want %q", sourceMethods, want)
 	}
 }

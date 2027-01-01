@@ -2,7 +2,8 @@ package main
 
 // NWP-20261229-18: the evidence recorder of TestLogoffCutoff_AVerdictAfterARetryClaimedIsNotActedOn. Backlog row
 // "`TestLogoffCutoff_AVerdictAfterARetryClaimedIsNotActedOn` fails the agent suite beside other lanes again, after its
-// 2026-10 fix": the failing output was not kept, so which wait gave out is not known. The test and its stand-in roamd
+// 2026-10 fix": the failing output was not kept, so which wait gave out was not known; the timeline then showed two causes, both fixed by
+// NWP-20261224-66. The test and its stand-in roamd
 // (cutoffWorkerTimed) mark what happens, and the test prints the timeline only when it fails. It holds op names, call
 // numbers, gate keys, counts and milliseconds; it never holds a request's contents (roam.req's line 3 is the passphrase).
 
@@ -73,7 +74,7 @@ func dumpTimelineIfFailed(tb interface {
 
 // cutoffSubcaseWorker seats the gated stand-in roamd as each subcase of TestLogoffCutoff_AVerdictAfterARetryClaimedIsNotActedOn
 // does: the default answers overlaid with the case's, a gate on the stalled op's first hand-over and on the first
-// cutoffwake (and, for the stuck case, on the retry's sweep), and the heartbeat until the stalled op is handed over.
+// cutoffwake, on the retry's own `out` (and, for the stuck case, on the retry's sweep), and the heartbeat until the stalled op is handed over.
 func cutoffSubcaseWorker(t *testing.T, dest string, caseAnswers map[string]string, stall string, stuck bool, tl *cutoffTimeline) (ops func() []string, gate map[string]chan struct{}) {
 	t.Helper()
 	answers := map[string]string{"cutoff": "OK 3", "sweepmedia": "OK", "out": "OK", "cutoffwake": "WAKE OK 3"}
@@ -81,6 +82,11 @@ func cutoffSubcaseWorker(t *testing.T, dest string, caseAnswers map[string]strin
 		answers[k] = v
 	}
 	gate = map[string]chan struct{}{stall + "#1": make(chan struct{}), "cutoffwake#1": make(chan struct{})}
+	retryOut := "out#1"
+	if stall == "out" {
+		retryOut = "out#2"
+	}
+	gate[retryOut] = make(chan struct{}) // the retry's seal: answered only once the test has stopped watching its state
 	if stuck {
 		gate["sweepmedia#2"] = make(chan struct{}) // the retry's sweep: the count is read after A's verdict, before the retry's
 	}

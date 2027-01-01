@@ -55,6 +55,12 @@
 # calls. C3 pins that an entry rm left in place is not counted, and that a link to it still goes. R1-R7 are the cut's
 # mutants.
 #
+# NWP-20270108-31 (O1-O9; Q1-Q12): an OFFLINE sign-in runs no `in` op, so ks_signin_reset never cleared the files a
+# departed user of the same id had left. The btwipe op, which handleRoamInOffline sends before its session marker, now
+# calls ks_uid_clear. The O cases run the REAL btwipe arm and the REAL ks_uid_clear; the order check proves that roamd
+# defines the helper above the arm, and O9 reads core/agent/main.go for the call. The Q mutants run the O cases only, and
+# each must fail the case its name gives.
+#
 #   bash test-signin-keystore-staging.sh              # the cases
 #   bash test-signin-keystore-staging.sh --mutate     # ... plus mutants of roamd that must each CONVICT under every shell
 #
@@ -65,6 +71,8 @@ MUTATE=no; SUT=""
 for a in "$@"; do case "$a" in --mutate) MUTATE=yes ;; *) SUT="$a" ;; esac; done
 SUT="${SUT:-$(dirname "$0")/nowhere_roamd.sh}"
 [ -f "$SUT" ] || { echo "no such script: $SUT" >&2; exit 2; }
+MAINGO="$(dirname "$0")/../../agent/main.go"   # O9 reads it, and changes nothing in it
+[ -f "$MAINGO" ] || { echo "no such file: $MAINGO" >&2; exit 2; }
 W=$(mktemp -d) || exit 2
 trap 'rm -rf "$W"' EXIT   # every case root and mutant copy is made inside it
 
@@ -74,6 +82,7 @@ else for s in bash sh dash mksh; do command -v "$s" >/dev/null 2>&1 && SHELLS="$
 [ -n "$SHELLS" ] || { echo "no shell found" >&2; exit 2; }
 
 fn_of() { awk -v n="$2" '$0 == n "() {" {f=1} f{print} f&&/^\}$/{exit}' "$1"; }
+bt_of() { awk '$0 == "if [ \"$op\" = \"btwipe\" ]; then" {f=1} f{print} f&&/^fi$/{exit}' "$1"; }   # the btwipe arm, a top-level if
 arm_of() { awk -v a="  $2)" '$0 == a {f=1} f{print} f&&/^    ;;$/{exit}' "$1"; }
 reroot() { printf '%s\n' "$1" | sed -E 's#([" ])/data/#\1$ROOT/data/#g'; }
 nleft() { printf '%s\n' "$1" | sed -E 's/(^|[[:space:]])#.*$//' | sed 's#\$ROOT/data/##g' | grep -cE '(^|[^[:alnum:]_])/data/'; }
@@ -116,12 +125,13 @@ l data/misc/keystore/nowhere-import/1210019.keys -> 1210019.keys'
 C2_RESET='[roamd] IN keystore staging reset for user 11: 1 bundle(s) left by an earlier session, 3 flat bundle(s) of an older build, 1 departed session dir(s), 1 parked session dir(s) kept, 8 import(s), 1 parked import(s) kept, 2 unsealed dump(s), 2 map row(s) of an earlier user 11 (NWP-20261108-01, NWP-20261112-01)'
 C2_RESTORED='[roamd] IN "zqprofile" #keys restored (2 bundle(s)) D'
 
-suite() {  # suite <roamd.sh> [quiet] [shells] -> 0 all ok, 1 a check failed, 2 the harness could not run
-  local f="$1" quiet="${2:-}" shells="${3:-$SHELLS}" p=0 x=0 QN IN RI KR KSD KID UDR KRS KFS IEL ACF n sh R HARN="" fa fn u I kf sp c1n
+suite() {  # suite <roamd.sh> [quiet|fails] [shells] [O|S] -> 0 all ok, 1 a check failed, 2 the harness could not run
+  # fails: print the FAIL lines only; O: run the offline sign-in's cases only; S: all but those
+  local f="$1" quiet="${2:-}" shells="${3:-$SHELLS}" only="${4:-}" BTA KUC a b before RB p=0 x=0 QN IN RI KR KSD KID UDR KRS KFS IEL ACF n sh R HARN="" fa fn u I kf sp c1n
   say() { [ -n "$quiet" ] || printf '%s\n' "$1"; }
   chk() {
     local l="$1"; shift
-    if "$@"; then p=$((p+1)); say "  ok    $l"; else x=$((x+1)); say "  FAIL  $l"; fi
+    if "$@"; then p=$((p+1)); say "  ok    $l"; else x=$((x+1)); if [ "$quiet" = fails ]; then printf '  FAIL  %s\n' "$l"; else say "  FAIL  $l"; fi; fi
   }
   eqv() { [ "$1" = "$2" ]; }
   absent() { [ ! -e "$1" ]; }
@@ -167,6 +177,15 @@ drm_fetch() { return 0; }"
   printf '%s\n' "$IEL" > "$W/iel.sh"
   printf '%s\n' "$ACF" > "$W/acf.sh"
   printf 'case "$op" in\n%s\nesac\n' "$RI" > "$W/arm.sh"
+  # NWP-20270108-31: absent on a roamd without the fix: NOT an extraction failure, the O cases then fail
+  KUC=$(fn_of "$f" ks_uid_clear)
+  BTA=$(bt_of "$f")
+  case "$BTA" in *'echo "$_btw" > "$RES"'*'exit 0'*) ;; *) echo "EXTRACTION FAILED: the btwipe arm in $f" >&2; return 2 ;; esac
+  BTA=$(reroot "$BTA")
+  n=$(nleft "$KUC$BTA")
+  [ "$n" = 0 ] || { echo "RE-ROOT INCOMPLETE: ks_uid_clear or the btwipe arm keeps $n absolute /data path(s)" >&2; return 2; }
+  printf '%s\n' "$KUC" > "$W/kuc.sh"
+  printf '%s\n' "$BTA" > "$W/bta.sh"
 
   harness_check() {
     local e
@@ -258,6 +277,47 @@ EOF
     "$s" "$ROOT/fn.sh" >/dev/null 2>>"$ROOT/sim/stderr"
     harness_check "$ROOT"
   }
+  # run_bt <root> <shell> <uid> [grepfail] [btfail] [rmlog]: the REAL btwipe arm in <shell>, as the offline sign-in sends it
+  run_bt() {
+    local ROOT="$1" s="$2" u="$3" gf="" a
+    shift 3; for a in "$@"; do [ "$a" = grepfail ] && gf=1; done
+    {
+      printf "ROOT='%s'; uid='%s'; SIM_MODE=ok; SIM_APPCODE=''; GREPFAIL='%s'\n" "$ROOT" "$u" "$gf"
+      printf '. "%s"\n' "$W/pre.sh" "$W/ksd.sh" "$W/kuc.sh"
+      printf 'op=btwipe\nlog_scrub() { :; }\nreap_ledger_trim() { :; }\n'
+      for a in "$@"; do
+        case "$a" in
+          btfail) printf 'bt_reset() { return 1; }\n' ;;
+          rmlog) printf 'rm() { echo "$1 $(($# - 1))" >> "$ROOT/sim/rms"; command rm "$@"; }\n' ;;
+        esac
+      done
+      printf '. "%s"\n' "$W/bta.sh"
+      printf 'echo "the arm did not exit: not found" >&2\n'
+    } > "$ROOT/bt.sh"
+    "$s" "$ROOT/bt.sh" >/dev/null 2>>"$ROOT/sim/stderr"
+    harness_check "$ROOT"
+  }
+  # oplant: user 11's leftover (a dump, an import, a bundle with its .carried, two map rows) beside a parked user 10's
+  OKEEP='1010003 com.ex.c
+12100010 com.ex.long
+211000 com.ex.short
+1010004'
+  oplant() {
+    R=$(mktemp -d -p "$W"); O="$R/data/nowhere/keystore-in"; I="$R/data/misc/keystore/nowhere-import"; E="$R/data/misc/keystore/nowhere-export"
+    mkdir -p "$R/sim" "$R/state" "$O/11" "$O/10" "$I" "$E" "$R/data/system/users"
+    echo e > "$E/1110001.keys"; echo i > "$I/1110001.keys"; echo a > "$O/11/com.ex.a.keys"; echo c > "$O/11/.carried"
+    : > "$R/data/system/users/10.xml"
+    echo e10 > "$E/1010003.keys"; echo i10 > "$I/1010004.keys"; echo p > "$O/10/com.ex.p.keys"; echo c10 > "$O/10/.carried"
+    printf '%s\n' "1110001 com.ex.a" "1010003 com.ex.c" "12100010 com.ex.long" "1110002" "211000 com.ex.short" "1010004" > "$R/data/nowhere/keystore-map"
+  }
+  # otree: every entry under data/ with its type and link target, and every file's checksum
+  otree() { ( cd "$1" && find data -printf '%y %p %l\n' | LC_ALL=C sort ); snap "$1"; }
+  ogone() {
+    local q
+    for q in "$E/1110001.keys" "$I/1110001.keys" "$O/11"; do [ ! -e "$q" ] && [ ! -L "$q" ] || return 1; done
+    ! grep -qE '^11[0-9]{5}( |$)' "$R/data/nowhere/keystore-map"
+  }
+  olines() { grep -cF -- "$2" "$1/roam.log" 2>/dev/null || true; }
   mkroot() {  # mkroot [nomap|emptymap]: plants one session's leftover staging
     R=$(mktemp -d -p "$W")
     mkdir -p "$R/sim" "$R/state" "$R/data/nowhere/keystore-in" "$R/data/misc/keystore/nowhere-import" \
@@ -354,7 +414,87 @@ mv() { echo mv >> "$ROOT/sim/tools"; command mv "$@"; }'
   armcode() { printf '%s\n' "$IN" | grep -vE '^[[:space:]]*#'; }
   lineno() { printf '%s\n' "$IN" | grep -nF -- "$1" | grep -vE '^[0-9]+:[[:space:]]*#' | head -1 | cut -d: -f1; }
 
+  ocases() {  # the offline sign-in's cases, under $sh (NWP-20270108-31)
+    say "== [$sh] order: roamd defines ks_uid_clear above the btwipe arm (NWP-20270108-31) =="
+    a=$(calline "$f" 'ks_uid_clear() {'); b=$(calline "$f" 'if [ "$op" = "btwipe" ]; then')
+    chk "order [$sh] one definition, and it stands above the arm" eval '[ "$(nlines "$f" "ks_uid_clear() {")" = 1 ] && [ -n "$b" ] && [ "$a" -lt "$b" ]'
+
+    say "== [$sh] O1, O2, O7: an offline sign-in as user 11 drops what a departed user 11 left; parked user 10 keeps its own (NWP-20270108-31) =="
+    oplant
+    before=$(otree "$R" | grep -vE '1110001|keystore-in/11|keystore-map')
+    run_bt "$R" "$sh" 11 rmlog
+    chk "O1 [$sh] the reply is OK" held "$R/res" OK
+    chk "O1 [$sh] the dump, the import and keystore-in/11 with its .carried are gone, and user 11's map rows" ogone
+    chk "O1 [$sh] the other map rows are byte for byte the same, and in order" held "$R/data/nowhere/keystore-map" "$OKEEP"
+    chk "O1 [$sh] one rm -f takes both files, one rm -rf the folder, one rm -f the map's temp" eqv "$(cat "$R/sim/rms" 2>/dev/null)" "-f 2
+-rf 1
+-f 1"
+    chk "O2 [$sh] parked user 10's dump, import and bundle dir are as they were, and nothing else changed" eqv "$(otree "$R" | grep -vE 'keystore-map')" "$before"
+    chk "O2 [$sh] parked user 10's map rows stay" eqv "$(grep -cE '^10[0-9]{5}( |$)' "$R/data/nowhere/keystore-map")" 2
+    chk "O7 [$sh] one line, with the counts and the uid" eqv "$(olines "$R" 'btwipe: Keystore staging left under user 11 removed: 1 dump(s), 1 import(s), 1 session dir(s), 2 map row(s) (NWP-20270108-31)')/$(olines "$R" NWP-20270108-31)" 1/1
+    chk "O7 [$sh] the log names no package, namespace or profile" eqv "$(grep -cE 'com\.ex|11100|10100|zqprofile' "$R/roam.log")" 0
+    before=$(otree "$R")
+    run_bt "$R" "$sh" 11
+    chk "O7 [$sh] nothing to remove: no line, and the tree is unchanged" eval '[ "$(olines "$R" NWP-20270108-31)" = 1 ] && [ "$(otree "$R")" = "$before" ]'
+    command rm -rf "$R"
+
+    say "== [$sh] O3: user 10's files are those with exactly five digits after the 10 (NWP-20270108-31) =="
+    oplant
+    for a in "$E" "$I"; do for b in 1010001 10010001 110001; do echo "$b" > "$a/$b.keys"; done; done
+    printf '%s\n' "1010001 com.ex.c" "10010001 com.ex.long" "110001 com.ex.short" > "$R/data/nowhere/keystore-map"
+    run_bt "$R" "$sh" 10
+    chk "O3 [$sh] 1010001.keys is gone from both" eval 'absent "$E/1010001.keys" && absent "$I/1010001.keys"'
+    chk "O3 [$sh] the files of user 100 and of user 1 stay in both" eval 'held "$E/10010001.keys" 10010001 && held "$I/10010001.keys" 10010001 && held "$E/110001.keys" 110001 && held "$I/110001.keys" 110001'
+    chk "O3 [$sh] and so do their map rows" held "$R/data/nowhere/keystore-map" "10010001 com.ex.long
+110001 com.ex.short"
+    command rm -rf "$R"
+
+    say "== [$sh] O4: the boot's uid 0, and any uid that is no session user's, touches nothing (NWP-20270108-31) =="
+    for u in 0 '' 5 011 1x; do
+      oplant
+      echo s > "$R/data/nowhere/keystore-map.signin"
+      echo z > "$E/${u}10001.keys"; echo z > "$I/${u}10001.keys"; mkdir -p "$O/$u"; echo z > "$O/$u/com.ex.z.keys"
+      echo "${u}10001 com.ex.z" >> "$R/data/nowhere/keystore-map"
+      before=$(otree "$R")
+      run_bt "$R" "$sh" "$u"
+      chk "O4 [$sh] uid '$u': the tree is byte for byte as it was, and the reply is OK" eval '[ "$(otree "$R")" = "$before" ] && held "$R/res" OK && [ "$(olines "$R" NWP-20270108-31)" = 0 ]'
+      command rm -rf "$R"
+    done
+
+    say "== [$sh] O5: a name that is not this user's stays; a symbolic link that is goes, and is never followed (NWP-20270108-31) =="
+    oplant
+    for a in "$E" "$I"; do
+      for b in '11100 1.keys' '1110001 .keys' '11*.keys' '11100*1.keys' 1110001x.keys 111000.keys; do echo k > "$a/$b"; done
+      mkdir "$a/1110002.keys"; echo k > "$a/1110002.keys/inner"
+    done
+    mkdir "$O/11.pre"; echo k > "$O/11.pre/com.ex.r.keys"; echo k > "$O/com.ex.flat.keys"; echo 1110001 > "$R/data/misc/keystore/nowhere-ns-keys"
+    before=$(otree "$R" | grep -vE '1110001\.keys|keystore-in/11[/ ]|keystore-map')
+    echo t > "$R/sim/target"; ln -s "$R/sim/target" "$E/1110003.keys"; ln -s "$R/sim/missing" "$I/1110004.keys"
+    run_bt "$R" "$sh" 11
+    chk "O5 [$sh] every other name, the folder 1110002.keys, the .pre dir, the flat bundle and the census stay" eqv "$(otree "$R" | grep -v keystore-map)" "$before"
+    chk "O5 [$sh] the live and the broken link went and are counted, the link's target stays" eval 'held "$R/sim/target" t && [ "$(olines "$R" ": 2 dump(s), 2 import(s), 1 session dir(s), 2 map row(s)")" = 1 ]'
+    command rm -rf "$R"
+
+    say "== [$sh] O6: a map prune that fails leaves the map alone (NWP-20270108-31) =="
+    oplant; cp "$R/data/nowhere/keystore-map" "$R/sim/map.before"
+    run_bt "$R" "$sh" 11 grepfail
+    chk "O6 [$sh] the map is byte for byte as it was" cmp -s "$R/data/nowhere/keystore-map" "$R/sim/map.before"
+    chk "O6 [$sh] no temp is left" absent "$R/data/nowhere/keystore-map.signin"
+    chk "O6 [$sh] one FAILED line, and no map row counted" eqv "$(olines "$R" FAILED)/$(olines "$R" ', 0 map row(s)')" 1/1
+    chk "O6 [$sh] the reply is still OK" held "$R/res" OK
+    command rm -rf "$R"
+
+    say "== [$sh] O8: a failed Bluetooth clear keeps its reply, and the files go all the same (NWP-20270108-31) =="
+    oplant; printf '%s\n' "1110001 com.ex.a" "1110002" > "$R/data/nowhere/keystore-map"   # every row is user 11's: grep -v answers 1
+    run_bt "$R" "$sh" 11 btfail
+    chk "O8 [$sh] the reply is ERR-BT" held "$R/res" ERR-BT
+    chk "O8 [$sh] user 11's files are gone, and the map is empty" eval 'ogone && [ -f "$R/data/nowhere/keystore-map" ] && [ ! -s "$R/data/nowhere/keystore-map" ]'
+    command rm -rf "$R"
+  }
+
   for sh in $shells; do
+    [ "$only" = S ] || ocases
+    [ "$only" != O ] || continue
     say "== [$sh] S1: a landed sign-in leaves no other session's staging =="
     mkroot; R1="$R"
     run_case "$R" "$sh" ok
@@ -600,6 +740,12 @@ ks_signin_reset 11'
     chk "K4 [$sh] it follows the join's publication of lane A's stage and precedes # Roamed prefs" eval '[ -n "$a" ] && [ -n "$b" ] && [ -n "$c" ] && [ "$a" -lt "$b" ] && [ "$b" -lt "$c" ]'
   done
 
+  # NWP-20270108-31: O9, the sender. Comments are blanked, so a commented-out call is no call.
+  RB=$(awk '/^func handleRoamInOffline\(/ {f=1} f{print} f&&/^}$/{exit}' "$MAINGO" | sed -E 's#(^|[[:space:]])//.*$##')
+  a=$(printf '%s\n' "$RB" | grep -nxF -- "$(printf '\ttriggerRoamWorker(dest, "btwipe", "x", "", uid, "", nil)')" | cut -d: -f1)
+  b=$(printf '%s\n' "$RB" | grep -nF 'markRoamSession(' | head -1 | cut -d: -f1)
+  chk "O9 handleRoamInOffline sends btwipe once, with the session's uid, before markRoamSession" eval '[ -n "$a" ] && [ -n "$b" ] && [ "$a" -lt "$b" ]'
+
   chk "the harness ran clean (no undefined function, unbound variable or parse error)" eqv "$HARN" ""
   say ""
   say "$p passed, $x failed"
@@ -670,7 +816,7 @@ mut() {
   awk "$prog" "$SUT" > "$t"
   if cmp -s "$t" "$SUT"; then echo "  FAIL  mutant did not apply: $name"; MFAIL=1; command rm -f "$t"; return; fi
   for s in $SHELLS; do
-    out=$(suite "$t" quiet "$s" 2>&1); r=$?
+    out=$(suite "$t" quiet "$s" S 2>&1); r=$?
     if [ "$r" = 1 ]; then echo "  ok    CONVICTED [$s]: $name"
     else echo "  FAIL  NOT CONVICTED [$s] (rc=$r): $name"; MFAIL=1; fi
   done
@@ -715,5 +861,47 @@ mut "V2 keystore_restore's promotion dropped (U8, S1, K1 convict)" '$0 == ENVIRO
 mut "V3 keystore_fetch writes keystore-in/<uid> directly (U6, U7 convict)" '$0 == ENVIRON["L_PRE"] {next} {print}'
 mut "V4 keystore_fetch's NOWHERE_PHASE=keys dropped (U9 convicts)" 'index($0, ENVIRON["L_KFETCH"]) {sub(/NOWHERE_PHASE=keys /, "")} {print}'
 mut "V5 the failed vault's arm no longer removes the acct-hold (S3, V5 convict)" '$0 == ENVIRON["L_HF"] {next} {print}'
+# NWP-20270108-31: mutants of the offline sign-in's clear. mutq <case> <name> <awk-program>: the O cases only, and the
+# case named must be among those that fail, with the harness clean.
+Q_CALL='  ks_uid_clear "$uid"   # NWP-20270108-31: an offline sign-in drops the Keystore files left under its user id; the boot'"'"'s uid 0 is a no-op'
+Q_ARM='if [ "$op" = "btwipe" ]; then'
+Q_ID='  case "$_kcu" in '"''"'|*[!0-9]*|0*|[0-9]) return 0 ;; esac'
+Q_EXP='  for _kcf in "$KS_EXPORT/$_kcu"[0-9][0-9][0-9][0-9][0-9].keys; do { [ -f "$_kcf" ] || [ -L "$_kcf" ]; } && set -- "$@" "$_kcf"; done'
+Q_IMP='  for _kcf in "$KS_IMPORT/$_kcu"[0-9][0-9][0-9][0-9][0-9].keys; do { [ -f "$_kcf" ] || [ -L "$_kcf" ]; } && set -- "$@" "$_kcf"; done'
+Q_DIR='    rm -rf "$_kcf" 2>/dev/null   # this uid'"'"'s restored bundles'
+Q_PRUNE='      grep -vE "^${_kcu}[0-9]{5}( |$)" "$KS_MAP" > "$KS_MAP.signin" 2>/dev/null; _kcr=$?'
+Q_MV='      if [ "$_kcr" -le 1 ] && mv -f "$KS_MAP.signin" "$KS_MAP" 2>/dev/null; then _kct=$_kcn; _kcr=0; else _kcr=2; fi'
+for l in "$Q_CALL" "$Q_ARM" "$Q_ID" "$Q_EXP" "$Q_IMP" "$Q_DIR" "$Q_PRUNE" "$Q_MV"; do
+  [ "$(grep -cxF -- "$l" "$SUT")" = 1 ] || { echo "EXTRACTION FAILED: anchor line not unique in $SUT: $l" >&2; exit 2; }
+done
+export Q_CALL Q_ARM Q_ID Q_EXP Q_IMP Q_DIR Q_PRUNE Q_MV
+mutq() {
+  local want="$1" name="$2" prog="$3" t out r s
+  t=$(mktemp -p "$W")
+  awk "$prog" "$SUT" > "$t"
+  if cmp -s "$t" "$SUT"; then echo "  FAIL  mutant did not apply: $name"; MFAIL=1; command rm -f "$t"; return; fi
+  for s in $SHELLS; do
+    if ! "$s" -n "$t" 2>/dev/null; then echo "  FAIL  mutant does not parse [$s]: $name"; MFAIL=1; continue; fi
+    out=$(suite "$t" fails "$s" O 2>&1); r=$?
+    case "$r:$out" in
+      *"FAIL  the harness ran clean"*) echo "  FAIL  the harness broke [$s]: $name"; MFAIL=1 ;;
+      1:*"FAIL  $want [$s]"*) echo "  ok    CONVICTED [$s] by $want: $name" ;;
+      *) echo "  FAIL  NOT CONVICTED [$s] by $want (rc=$r): $name"; MFAIL=1 ;;
+    esac
+  done
+  command rm -f "$t"
+}
+mutq O1 "Q1 the call is removed from the arm" '$0 == ENVIRON["Q_CALL"] {next} {print}'
+mutq O1 "Q2 the call is moved below the arm, into no op" '$0 == ENVIRON["Q_CALL"] {next} {print} $0 == ENVIRON["Q_ARM"] {f=1} f && $0 == "fi" {print ENVIRON["Q_CALL"]; f=0}'
+mutq order "Q3 the helper is defined below the arm" '$0 == "ks_uid_clear() {" {h=1} h {b = b $0 "\n"; if ($0 == "}") h=0; next} {print} $0 == ENVIRON["Q_ARM"] {f=1} f && $0 == "fi" {printf "%s", b; f=0}'
+mutq O3 "Q4 a file name with six digits after the uid is taken too" '$0 == ENVIRON["Q_EXP"] || $0 == ENVIRON["Q_IMP"] {a=$0; sub(/\.keys; do/, "[0-9].keys; do", a); print; print a; next} {print}'
+mutq O3 "Q5 a map row with six digits after the uid is dropped too" '$0 == ENVIRON["Q_PRUNE"] {sub(/\{5\}/, "{5,6}")} {print}'
+mutq O4 "Q6 the uid check is dropped" '$0 == ENVIRON["Q_ID"] {next} {print}'
+mutq O2 "Q7 the export folder is emptied whole, as ks_signin_reset does" '$0 == ENVIRON["Q_EXP"] {sub(/"\$KS_EXPORT\/\$_kcu"(\[0-9\])+/, "\"$KS_EXPORT\"/*")} {print}'
+mutq O1 "Q8 the import folder is skipped" '$0 == ENVIRON["Q_IMP"] {next} {print}'
+mutq O1 "Q9 keystore-in/<uid> is skipped" '$0 == ENVIRON["Q_DIR"] {next} {print}'
+mutq O1 "Q10 the map rows are kept" '$0 == ENVIRON["Q_MV"] {print "      _kcr=0"; next} {print}'
+mutq O6 "Q11 the map is renamed after a failed grep" '$0 == ENVIRON["Q_MV"] {sub(/\[ "\$_kcr" -le 1 \] && /, "")} {print}'
+mutq O1 "Q12 the export folder is skipped" '$0 == ENVIRON["Q_EXP"] {next} {print}'
 [ "$MFAIL" = 0 ] || exit 1
 echo "all mutants convicted"

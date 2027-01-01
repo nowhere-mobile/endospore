@@ -48,6 +48,7 @@ func endUnsavedOnAWallet(t *testing.T, captured func(wpath string)) *euWalletRun
 		case <-time.After(15 * time.Second):
 			t.Error("the drop step never finished")
 		}
+		joinEndUnsavedWallet(t, sharedGoSafeTracker(t)) // its last stderr line is written before captureStderr restores
 	})
 	return r
 }

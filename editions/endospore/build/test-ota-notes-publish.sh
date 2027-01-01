@@ -48,7 +48,7 @@ setup() {
   (cd "$T" && zip -q "$T/rel/lynx-ota_update-1.zip" payload.bin payload_properties.txt)
   printf 'S3_ENDPOINT=x\nS3_REGION=x\nS3_BUCKET=x\nS3_ACCESS_KEY=x\nS3_SECRET_KEY=x\n' > "$T/conf"
   # The stub agent: logs each verb (and its arguments to args); ota-notes-check and ota-release-check refuse a file
-  # containing BAD; ota-notes-get answers $T/prev-rc; ota-check reports an absent ring.
+  # containing BAD; ota-notes-get answers $T/prev-rc; ota-check reports the version in $T/marker, or an absent ring.
   cat > "$T/agent" <<'AGENT'
 #!/bin/sh
 T=$(dirname "$0")
@@ -57,7 +57,8 @@ echo "$*" >> "$T/args"
 case "$1" in
   ota-notes-check) grep -q BAD "$2" && exit 1; exit 0 ;;
   ota-notes-get)   exit "$(cat "$T/prev-rc" 2>/dev/null || echo 0)" ;;
-  ota-check)       echo 'ota-check: no published OS version'; exit 3 ;;
+  ota-check)       [ -f "$T/marker" ] && { echo "ota-check: UPTODATE (latest $(cat "$T/marker"))"; exit 1; }
+                   echo 'ota-check: no published OS version'; exit 3 ;;
   ota-release-check) grep -q BAD "$2" && exit 1; exit 0 ;;
 esac
 exit 0
@@ -89,17 +90,33 @@ T=$W/unbaked; setup "$T"; rm "$T/rel/lynx-target_files.zip"; rm "$T/img/SYSTEM/e
 run "$T"; rc=$?
 [ $rc -ne 0 ] && grep -q "baked notes" "$T/out" && ok "an image that baked no notes is refused" || no "an image with no baked notes was published (rc $rc)"
 
-T=$W/brokenchain; setup "$T"; echo 3 > "$T/prev-rc"
+T=$W/brokenchain; setup "$T"; echo 3 > "$T/prev-rc"; echo 0.5.41 > "$T/marker"
 run "$T"; rc=$?
 [ $rc -ne 0 ] && grep -q "has no published notes" "$T/out" && ok "a missing previous link is refused without --first-notes" || no "a broken chain was published (rc $rc)"
 grep -q ota-mark "$T/calls" 2>/dev/null && no "…and it marked the version anyway" || ok "…and nothing was marked"
+
+# NWP-20261224-61: an absent beta marker is not a phone's first OTA -- only the stable marker says that.
+T=$W/brokenring; setup "$T"; echo 3 > "$T/prev-rc"
+run "$T" --ring beta --stable-current; rc=$?
+[ $rc -ne 0 ] && grep -q "has no published notes" "$T/out" && ok "a missing previous link is refused on another ring, whose own marker is absent" || no "an absent beta marker started a chain (rc $rc)"
+
+T=$W/newphone-storeerr; setup "$T"; echo 1 > "$T/prev-rc"
+run "$T"; rc=$?
+[ $rc -ne 0 ] && grep -q "not the same as 'none'" "$T/out" && ok "a store error on the previous link is refused on a phone's first OTA too" || no "a store error read as a first OTA (rc $rc)"
 
 T=$W/storeerr; setup "$T"; echo 1 > "$T/prev-rc"
 run "$T" --first-notes; rc=$?
 [ $rc -ne 0 ] && grep -q "not the same as 'none'" "$T/out" && ok "a store error on the previous link is refused even with --first-notes" || no "a store error read as 'no previous notes' (rc $rc)"
 
 echo "== publishing =="
-T=$W/first; setup "$T"; echo 3 > "$T/prev-rc"
+# NWP-20261224-61: the Release Desk passes no flag, so a phone's first OTA (no stable marker) must need none.
+T=$W/newphone; setup "$T"; echo 3 > "$T/prev-rc"
+run "$T"; rc=$?
+[ $rc -eq 0 ] && grep -q "the first OTA of lynx: it has no stable marker, so 0.5.43 starts its notes chain" "$T/out" \
+  && ok "a phone's first OTA publishes without a flag, saying that it starts the chain" \
+  || { no "a phone's first OTA was refused (rc $rc)"; sed 's/^/        /' "$T/out" | tail -5; }
+case "$(calls "$T")" in *"ota-notes-put"*"ota-mark"*) ok "...with its notes before its marker" ;; *) no "...without its notes: $(calls "$T")" ;; esac
+T=$W/first; setup "$T"; echo 3 > "$T/prev-rc"; echo 0.5.41 > "$T/marker"
 run "$T" --first-notes; rc=$?
 [ $rc -eq 0 ] && ok "--first-notes publishes the release that starts the chain" || { no "--first-notes did not publish (rc $rc)"; sed 's/^/        /' "$T/out" | tail -5; }
 T=$W/chained; setup "$T"
@@ -165,6 +182,9 @@ if [ "$MUTATE" = yes ]; then
   mutate "the notes file no longer required"      's/^\[ -f "\$NOTES" \] || {/[ -n "x" ] || {/'
   mutate "the baked-copy comparison dropped"      's/^if ! cmp -s "\$IMG_NOTES" "\$NOTES"; then$/if false; then/'
   mutate "a broken chain allowed"                 's/^  3) if \[ "\$FIRST_NOTES" = 1 \]; then$/  3) if true; then/'
+  mutate "a phone's first OTA refused again"      's/^     elif \[ "\$RING" = stable \] && \[ -z "\$CUR" \]; then$/     elif false; then/'
+  mutate "a first OTA taken from any ring"        's/^     elif \[ "\$RING" = stable \] && \[ -z "\$CUR" \]; then$/     elif [ -z "$CUR" ]; then/'
+  mutate "a first OTA taken with a marker there"  's/^     elif \[ "\$RING" = stable \] && \[ -z "\$CUR" \]; then$/     elif [ "$RING" = stable ]; then/'
   mutate "a store error read as none"             's/^  \*) echo "refusing: could not read .*$/  *) : ;;/'
   mutate "the notes written after the marker"     '/^"\$AGENT" ota-notes-put s3 "\$DEV" "\$NOTES"$/d; s/^"\$AGENT" ota-mark s3 "\$VERSION"$/&\n"$AGENT" ota-notes-put s3 "$DEV" "$NOTES"/'
   mutate "a flagged release published without its manifest" 's/^elif \[ -f "\$MAND_SRC" \]; then$/elif false; then/'

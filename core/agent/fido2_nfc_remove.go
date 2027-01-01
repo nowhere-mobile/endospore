@@ -55,12 +55,19 @@ func handleRemoveFido2KeyNFC(conn net.Conn, r *bufio.Reader, dest, base string) 
 	conn.SetDeadline(time.Now().Add(220 * time.Second))
 	var v *vault
 	var slots []fido2SlotInfo
+	var slotsErr error
 	func() {
 		defer func() { recover() }() // a store hiccup -> no slots -> ERR, not a crash
 		if _, hv, isV := readVaultHead(base, nm, ps); isV {
-			v, slots = hv, listFido2Slots(hv)
+			v = hv
+			slots, slotsErr = fido2SlotsOf(hv, nm, ps)
 		}
 	}()
+	if slotsErr != nil {
+		fmt.Fprintf(os.Stderr, "[logind] remove-fido2-key-nfc: %v\n", slotsErr)
+		fmt.Fprint(conn, "ERR\n")
+		return
+	}
 	if len(slots) == 0 {
 		fmt.Fprint(os.Stderr, "[logind] remove-fido2-key-nfc: no enrolled key in the current head\n")
 		fmt.Fprint(conn, "ERR\n")

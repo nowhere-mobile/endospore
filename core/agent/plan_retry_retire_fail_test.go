@@ -12,6 +12,7 @@ package main
 
 import (
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/http/httputil"
@@ -42,11 +43,14 @@ func newRetireFailFront(t *testing.T, upstream string) *retireFailFront {
 	proxy := httputil.NewSingleHostReverseProxy(u)
 	f.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodPost && r.URL.Path == "/rebind" {
-			var req struct{ Old, New string }
-			_ = json.NewDecoder(r.Body).Decode(&req)
+			raw, _ := io.ReadAll(r.Body)
+			oldKey, newKey, ok := decodeRebind(w, raw)
+			if !ok {
+				return
+			}
 			f.mu.Lock()
-			f.olds = append(f.olds, req.Old)
-			f.news = append(f.news, req.New)
+			f.olds = append(f.olds, oldKey)
+			f.news = append(f.news, newKey)
 			f.mu.Unlock()
 			_ = json.NewEncoder(w).Encode(map[string]int{"moved": 1})
 			return

@@ -46,7 +46,13 @@
 #     CR) for N 1..5; F2 runs a row whose fields 2 and 3 are empty, and one with no field 4, through the reap; F3 puts a
 #     recording cut first on PATH and counts zero pipeline cuts for a reap of 20 rows, against a control that counts one.
 #
-# reap_stale_ondemand, tsv_field, od_reap_batch, od_reap_batch_run, od_other_users, userdir_has_record, hold_ondemand, pkgname_ok and the ODHOLD= line are extracted from nowhere_roamd.sh BY ANCHOR,
+#   - NWP-20261224-45 (case P): the sign-in after a store Get that parked an app and then failed. A name in the chooser's
+#     nowhere-getparked with no keep line is in the copy the gate's chooser reads, so it gets no icon, whether its row names
+#     an APK or not and whether its hold is there yet or not; $STATE's list does not name it, its stale record is still
+#     cleared and its data stays in the hold. A keep line ends the mark. An app with held data, no keep line, no APK in its
+#     row and no mark keeps its icon (its code can be stored: the dormant shape). No keep list: the rule is off.
+#
+# reap_stale_ondemand, tsv_field, od_reap_batch, od_reap_batch_run, od_other_users, userdir_has_record, hold_ondemand, pkgname_ok, od_getparked_put and the ODHOLD= line are extracted from nowhere_roamd.sh BY ANCHOR,
 # never copied, so a stale copy cannot keep passing after the real code moves. Every `"/data/` path in the extracted
 # text is re-rooted to the case dir with sed. pm, timeout, restorecon, chown, _ms and `stat -c %u` are stubbed (a non-root
 # runner cannot chown, and its own file already carries its uid, so "owned by the dir's owner" is the recorded chown);
@@ -170,7 +176,7 @@ extract_fn() {
   local out fn piece
   out=$(sed -n '/^ODHOLD=/p' "$1")
   case "$out" in ODHOLD=*) ;; *) echo ODHOLD >&2; return 1 ;; esac
-  for fn in pkgname_ok hold_ondemand userdir_has_record od_other_users od_reap_batch od_reap_batch_run tsv_field reap_stale_ondemand; do
+  for fn in pkgname_ok od_getparked_put hold_ondemand userdir_has_record od_other_users od_reap_batch od_reap_batch_run tsv_field reap_stale_ondemand; do
     piece=$(rh_fn "$1" "$fn" 2>/dev/null)
     case "$piece" in *"$fn() {"*) ;; *) echo "$fn" >&2; return 1 ;; esac
     out="$out
@@ -509,6 +515,51 @@ reap_stale_ondemand '${MANARG:-$T/man}' '${UIDARG-10}'; echo \$? > '$T/rc'" >"$T
     reap_in "$sh"
     if copy_is 'com.one\n' && [ "$(warned)" = 0 ] && [ ! -e "$T/od-unparked.tmp" ]; then ok "$tg (k) a failed restorecon keeps the copy"
     else no "$tg (k) failed restorecon: copy $(showcopy), $(warned) WARN(s)"; fi
+    rm -rf "$T"
+
+    # --- NWP-20261224-45: the sign-in after a store Get that parked an app and then failed. hold_ondemand runs first. ---
+    # held <pkg> <vol> -- data of <pkg> in that volume's hold. marks <pkg>... -- user 10's Get marks. marks_are <want text>.
+    held() { mk "$2/com.nowhere.chooser/.nowhere-odhold/$1"; }
+    marks() { mkdir -p "$T/data/user/10/com.nowhere.chooser/files"; printf '%s\n' "$@" > "$T/data/user/10/com.nowhere.chooser/files/nowhere-getparked"; }
+    marks_are() { printf '%b' "$1" > "$T/want"; cmp -s "$T/want" "$T/data/user/10/com.nowhere.chooser/files/nowhere-getparked"; }
+    newcase; keep com.kept auto com.keptx ondemand; printf 'com.bare\n' >> "$T/data/user/10/com.nowhere.chooser/files/nowhere-appkeep"
+    manifest com.ce com.landing com.dormant com.kept com.bare com.kep
+    row com.code "auto	base.apk	split_config.apk" >> "$T/man"
+    for moved in com.ce com.dormant com.kept com.bare com.kep com.code; do held "$moved" user/10; done
+    marks com.ce com.landing com.kept com.bare ../x com.kep com.code
+    reap_in "$sh" hold
+    if [ "$RC" = 0 ] && copy_is 'com.ce\ncom.landing\ncom.kep\ncom.code\n'; then
+      ok "$tg P marked and not kept: in the chooser's copy, with or without an APK in the row; a kept and an unmarked app are not"
+    else no "$tg P the copy: rc=$RC, $(showcopy)"; fi
+    if list_is ''; then ok "$tg P none of them is on \$STATE's list, so a Get and a tap are not refused"
+    else no "$tg P \$STATE's list: $(showlist)"; fi
+    if marks_are 'com.ce\ncom.landing\ncom.kep\ncom.code\n'; then ok "$tg P a keep line ends a mark, and a bad name is dropped"
+    else no "$tg P the marks are wrong"; fi
+    if pm_has com.ce && pm_has com.kept && [ "$(pm_calls)" = 7 ]; then ok "$tg P every row's stale record is still cleared"
+    else no "$tg P pm: $(tr '\n' ';' < "$T/pm")"; fi
+    if [ -f "$T/data/user/10/com.nowhere.chooser/.nowhere-odhold/com.ce/f" ]; then ok "$tg P the data is still in the hold"
+    else no "$tg P held data is gone"; fi
+    grep -F 'NWP-20261224-45' "$T/log" > "$T/rest"
+    if [ "$(grep -c . "$T/rest")" = 1 ] && grep -qF ' 4 app(s) ' "$T/rest" && ! grep -qF 'com.' "$T/rest"; then ok "$tg P one log line, a count, no package name"
+    else no "$tg P log: $(show rest)"; fi
+    rm -rf "$T"
+    # a marked app that is in place again is listed in both, once; the held one joins the copy only
+    newcase; keep com.kept auto; manifest com.ce com.left; held com.ce user/10; mk user/10/com.left; marks com.left com.ce
+    reap_in "$sh" hold
+    if list_is 'com.left\n' && copy_is 'com.left\ncom.ce\n' && marks_are 'com.left\ncom.ce\n'; then ok "$tg P beside an unparked app: \$STATE's list has the unparked one, the copy both, once"
+    else no "$tg P beside an unparked app: list $(showlist) copy $(showcopy)"; fi
+    rm -rf "$T"
+    # every mark is kept now: the file goes
+    newcase; keep com.kept auto; manifest com.kept; marks com.kept
+    reap_in "$sh" hold
+    if copy_is '' && [ ! -e "$T/data/user/10/com.nowhere.chooser/files/nowhere-getparked" ]; then ok "$tg P the last mark takes the file with it"
+    else no "$tg P the last mark: copy $(showcopy)"; fi
+    rm -rf "$T"
+    # no keep list to read: nothing is known about what is kept, so the rule is off and the marks stay
+    newcase; manifest com.ce; held com.ce user/10; marks com.ce
+    reap_in "$sh" hold
+    if copy_is '' && list_is '' && marks_are 'com.ce\n'; then ok "$tg P no keep list: the rule is off, the marks stay"
+    else no "$tg P no keep list: copy $(showcopy) list $(showlist)"; fi
     rm -rf "$T"
 
     # --- NWP-20261201-17 (h60 #6): USER_ALL only when no other user has the package. ---
@@ -891,6 +942,16 @@ if [ "$MUTATE" = yes ]; then
   mutant "copy written with no chmod"     's/ && chmod 600 "\$_ctmp"//'
   mutant "copy written when dir absent"   's/if \[ -d "\$_dir" \]; then/if :; then/'
   mutant "copy holds the parked control"  's/printf .%s. "\$_skipped" >> "\$_ctmp"/{ printf "%s" "$_skipped"; printf "com.parked\\n"; } >> "$_ctmp"/'
+  # NWP-20261224-45
+  mutant "a marked app gets an icon again"        's/^    _skipped="\$_skipped\$_noicon"$/    :/'
+  mutant "a marked app joins \$STATE's list"      's/^  _out="\$STATE\/od-unparked\.\$uid"; /  _skipped="$_skipped$(cat "$ROOT\/data\/user\/$uid\/com.nowhere.chooser\/files\/nowhere-getparked" 2>\/dev\/null)"; &/'
+  mutant "the keep line of a mark is not asked"   's/^      case "\$_kl" in .*) continue ;; esac$/      :/'
+  mutant "a keep line with a mode is not matched" 's/\*"\$_nl\$rpkg\$_tab"\*|//'
+  mutant "a bare keep line is not matched"        's/|\*"\$_nl\$rpkg\$_nl"\*) continue ;; esac$/) continue ;; esac/'
+  mutant "a mark's name is not checked"           's/^      pkgname_ok "\$rpkg" || continue$/      :/'
+  mutant "an unparked marked app is listed twice" 's/^      case "\$_nl\$_skipped" in .*) continue ;; esac$/      :/'
+  mutant "the marks are never rewritten"          's/ && ! od_getparked_put "\$uid" "\$_left"; then$/ \&\& false; then/'
+  mutant "no keep list is taken as an empty one"  's/_kl=\$(cat "\${_gp%\/\*}\/nowhere-appkeep" 2>\/dev\/null); then/{ _kl=$(cat "${_gp%\/*}\/nowhere-appkeep" 2>\/dev\/null) || :; }; then/'
   # NWP-20261201-17: the name of each mutant ends with the case that convicts it.
   OD='/^od_other_users() {$/,/^}$/'
   mutant "classification removed, always USER_ALL (C1)" 's/if \[ "\$_kp" = 1 \]; then/if false; then/'

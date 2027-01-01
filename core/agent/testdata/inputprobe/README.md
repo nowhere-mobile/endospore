@@ -4,8 +4,8 @@ SYNTHETIC. No device capture of `dumpsys input` exists in this repository. Each 
 the AOSP InputDispatcher dump format: `InputDispatcher::dump`, `InputDispatcher::dumpDispatchStateLocked`,
 `FocusResolver::dump` / `dumpFocusedWindows`, `InputDispatcher::dumpQueue` and
 `InputDispatcher::updateLastAnrStateLocked` (frameworks/native/services/inputflinger/dispatcher, the LineageOS lineage-21.0 copy: a connection line carries `channelName` and no `windowName`, and an optional `InputState:` line follows its queues).
-The window names, packages and events are invented. The match against a real GrapheneOS lynx dump is device
-proof debt.
+The window names, packages and events are invented. `TestInputProbeAndroid17Format` rewrites these files to the form
+Android 17 prints (`isFocusMonitor=`, no line for an empty queue).
 
 | File | Expected line |
 | --- | --- |

@@ -16,7 +16,7 @@
 #   W1  deliver records "sms" on the line after the insert, under ins != null, never for a call.
 #   W2  deliverMms records "mms" after the null check; the addr Uri and every part's final outcome feed TelSeen once
 #       (each insertMmsPart call keeps its outcome in ok[k], fed by one seen.part loop, NWP-20261204-10);
-#       insertMmsPart returns whether its part Uri is non-null, and its byte-write retry is unchanged.
+#       insertMmsPart returns whether its part Uri names a row (stored), and its byte-write retry is unchanged.
 #   W3  run holds one TelSeen; the read-back follows the pass loop, the re-stage loops and the final ackLanded, under
 #       !live, through canReadMessages. NWP-20261204-11: each pass sets seen.defaultSms = defaultSmsSub() on the line
 #       after activeSims(ctx), before the deliveries; defaultSmsSub returns the platform default, -1 on any throw.
@@ -144,7 +144,7 @@ wiring() {
     $mms =~ /for \(boolean b : ok\) seen\.part\(b\);/ or push @e, "the final outcome of each part is not fed by for (boolean b : ok) seen.part(b);";
     if ($prt eq "") { push @e, "insertMmsPart does not return boolean" }
     else {
-      $prt =~ /Uri partUri = insertChild\(ctx, Uri\.parse\("content:\/\/mms\/" \+ mid \+ "\/part"\), v, sub\);${nl}inserted = partUri != null;/
+      $prt =~ /Uri partUri = insertChild\(ctx, Uri\.parse\("content:\/\/mms\/" \+ mid \+ "\/part"\), v, sub\);${nl}inserted = stored\(partUri\);/
         or push @e, "inserted is not set from the part Uri on the line after its insert";
       $prt =~ /boolean inserted = false;/ or push @e, "inserted does not start false";
       count($prt, qr/\binserted = /) == 2 or push @e, "inserted is assigned somewhere else";
@@ -152,7 +152,7 @@ wiring() {
       $prt =~ /\}\s*return inserted;\s*\}\z/ or push @e, "insertMmsPart does not end in return inserted";
       $prt =~ /if \(attempt >= 20\) \{/ or push @e, "control: the byte-write retry changed";
     }
-    verdict("W2", "deliverMms records the pdu, the addr Uri and every part; insertMmsPart returns its part Uri non-null", @e);
+    verdict("W2", "deliverMms records the pdu, the addr Uri and every part; insertMmsPart returns whether its part Uri names a row", @e);
 
     @e = ();
     $run ne "" or push @e, "run not found";
@@ -262,7 +262,7 @@ mut "M1 sends ignores live" "$TS" 's/return !live && s != null && s\.any\(\);/re
 mut "M2 readBack(null) counts hidden" "$TS" 's/if \(present == null\) \{ unknown\+\+; return; \}/if (present == null) present = Boolean.FALSE;/' C2 || fails=$((fails+1))
 mut "M3 a re-inserted row counts twice" "$TS" 's/final java\.util\.Set<Long> (\w+) = new java\.util\.LinkedHashSet<>\(\);/final java.util.List<Long> $1 = new java.util.ArrayList<>();/g' C1 || fails=$((fails+1))
 mut "M4 seen.addr dropped" "$TI" 's/\n[ \t]*seen\.addr\(addrUri != null\);//' W2 || fails=$((fails+1))
-mut "M5 insertMmsPart true on a null part Uri" "$TI" 's/inserted = partUri != null;/inserted = true;/' W2 || fails=$((fails+1))
+mut "M5 insertMmsPart true on a refused or null part Uri" "$TI" 's/inserted = stored\(partUri\);/inserted = true;/' W2 || fails=$((fails+1))
 mut "M6 the read-back without canReadMessages" "$TI" 's/final boolean canRead = canReadMessages\(ctx\);\n(\s*for \(long w : seen\.sms\))/final boolean canRead = true;\n$1/' W3 || fails=$((fails+1))
 mut "M7 line() unclamped" "$TS" 's/return v < 0 \? 0 : v > 99999 \? 99999 : v;/return v;/' C4 || fails=$((fails+1))
 mut "M8 deliver records an SMS whose insert returned null" "$TI" 's/if \(ins != null && !isCall\) seen\.inserted/if (!isCall) seen.inserted/' W1 || fails=$((fails+1))

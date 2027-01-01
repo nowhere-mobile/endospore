@@ -27,6 +27,9 @@ package main
 //     attempt (signinMemSettle, deferred).
 //   - The start job waits 15 s from the gate sample. Before publication it only buffers; after it, it appends only
 //     while the live session marker still names the bound uid, so a sign-out before 15 s writes no start line.
+//   - NWP-20270108-21: every append to the file, SIGNIN-HOME's too, reads the marker under signinMemWriteMu and writes
+//     nothing for a uid it does not name. The reap removes the file under the same mutex (reapSigninRecords), so a
+//     late append cannot bring a departed user's file back.
 //   - While it waits, the start job reads the session marker once every signinMemWatchEvery (1 s). When a published
 //     attempt's marker no longer names its uid, the job cancels the attempt and ends before its deadline.
 //
@@ -99,6 +102,17 @@ var (
 	signinMemCur     *signinMemAttempt
 	signinMemKey     []byte
 )
+
+// signinWriterHook is test-only, nil in production: each writer of the two sign-in records calls it just before it takes
+// its lock, with its own word (append, home, start, publish, record), so a test can stop one writer after its first
+// marker check. The clean-up (reapSigninRecords) and signinHomeForget never call it.
+var signinWriterHook func(where string)
+
+func signinWriterAt(where string) {
+	if signinWriterHook != nil {
+		signinWriterHook(where)
+	}
+}
 
 // readMemSample reads /proc/meminfo once. ok is false when the read or the parse fails.
 func readMemSample() (memSample, bool) {
@@ -296,6 +310,7 @@ func signinMemStartFire(a *signinMemAttempt) {
 	if !ok {
 		return
 	}
+	signinWriterAt("start")
 	signinMemWriteMu.Lock()
 	defer signinMemWriteMu.Unlock()
 	signinMemMu.Lock()
@@ -325,13 +340,30 @@ func signinMemSettleEnded(a *signinMemAttempt) {
 
 // signinMemOwns: the live session marker still names a's uid.
 func signinMemOwns(a *signinMemAttempt) bool {
-	_, _, live := readRoamSession(a.dest)
-	return live != "" && live == a.uid
+	return signinMarkerNames(a.dest, a.uid)
 }
 
 // signinMemPath is uid's summary file.
 func signinMemPath(uid string) string {
 	return filepath.Join(loginStateDir(), signinSummaryPrefix+uid)
+}
+
+// signinMarkerNames: the live session marker names uid.
+func signinMarkerNames(dest, uid string) bool {
+	_, _, live := readRoamSession(dest)
+	return live != "" && live == uid
+}
+
+// signinAppendLive appends body to uid's summary file while the session marker names uid, checked under
+// signinMemWriteMu. live is false, and nothing is written, when it does not.
+func signinAppendLive(dest, uid, body string) (live bool, err error) {
+	signinWriterAt("append")
+	signinMemWriteMu.Lock()
+	defer signinMemWriteMu.Unlock()
+	if !signinMarkerNames(dest, uid) {
+		return false, nil
+	}
+	return true, signinHomeAppend(signinMemPath(uid), body)
 }
 
 // signinMemBind is ROAM-IN's hook before its worker run: the pending attempt of this name and passphrase, now bound to
@@ -353,15 +385,22 @@ func signinMemBind(name, pass, uid, dest string) *signinMemAttempt {
 }
 
 // signinMemPublish is ROAM-IN's hook after markRoamSession: the buffered lines go to the uid's summary file, which the
-// worker's `in` op has already replaced. A nil or cancelled attempt writes nothing.
+// worker's `in` op has already replaced. A nil or cancelled attempt writes nothing, and an attempt whose uid the marker
+// does not name is cancelled.
 func signinMemPublish(a *signinMemAttempt) {
 	if a == nil {
 		return
 	}
+	signinWriterAt("publish")
 	signinMemWriteMu.Lock()
 	defer signinMemWriteMu.Unlock()
 	signinMemMu.Lock()
 	if a.done || a.published || signinMemCur != a {
+		signinMemMu.Unlock()
+		return
+	}
+	if !signinMemOwns(a) {
+		signinMemCancelLocked(a)
 		signinMemMu.Unlock()
 		return
 	}
@@ -386,9 +425,10 @@ func signinMemSettle(a *signinMemAttempt) {
 	signinMemMu.Unlock()
 }
 
-// signinMemHome is SIGNIN-HOME's hook, after its timing lines: the home sample and the daemon's VmHWM, appended to
-// path in one write. Each is written only when its read succeeded; nothing here changes the verb's reply.
-func signinMemHome(path string) {
+// signinMemHome is SIGNIN-HOME's hook, after its timing lines: the home sample and the daemon's VmHWM, appended to uid's
+// summary file in one write while the session marker names uid. Each is written only when its read succeeded; nothing
+// here changes the verb's reply.
+func signinMemHome(dest, uid string) {
 	body := ""
 	if s, ok := readMemSample(); ok {
 		body += signinMemLine("home", s)
@@ -399,7 +439,11 @@ func signinMemHome(path string) {
 	if body == "" {
 		return
 	}
+	signinWriterAt("home")
 	signinMemWriteMu.Lock()
 	defer signinMemWriteMu.Unlock()
-	_ = signinHomeAppend(path, body)
+	if !signinMarkerNames(dest, uid) {
+		return
+	}
+	_ = signinHomeAppend(signinMemPath(uid), body)
 }

@@ -184,6 +184,7 @@ public class ProfileActivity extends Activity {
         backTarget = pendingBack;
         pendingBack = null;
         closeAppsMenu(); // NWP-20261213-04: a new screen never shows under the Apps "⋯" sheet
+        closeDeleteSheet(); // NWP-20270108-18: nor under "Delete this version?"
         shownTab = pendingTab;
         pendingTab = null;
         tabFrame = null;
@@ -5832,6 +5833,34 @@ public class ProfileActivity extends Activity {
         return out;
     }
 
+    /** NWP-20270107-31: the kept apps that are not on this phone (OlderCopy.notHere is the rule), for Your apps and the
+     *  Session page's apps line alike. PackageManager and file work: never on the UI thread. */
+    private java.util.Set<String> keptNotHere(java.util.Map<String, String> modes,
+            java.util.function.Supplier<java.util.Set<String>> stored) {
+        return OlderCopy.notHere(modes, this::notHereSkip, stored);
+    }
+
+    /** NWP-20270107-31: a package that is never "a kept app that is not here": this app, the launcher-less Play providers
+     *  (reconcilePlayStack's), an app of the image, one Android still knows (pmKnows answers "known" on a failure, so a
+     *  doubt shows nothing new), and one this session saw here or watched leave: that is the user's own uninstall, and
+     *  the sign-out's keep-set prune takes its line. */
+    private boolean notHereSkip(String pkg) {
+        if (getPackageName().equals(pkg) || GMS_PKG.equals(pkg) || GSF_PKG.equals(pkg)) return true;
+        android.content.pm.PackageManager pm = getPackageManager();
+        if (isBundledSystem(pm, pkg) || pmKnows(pm, pkg)) return true;
+        return StoreInstaller.appSeenThisSession(this).contains(pkg) || StoreInstaller.appGoneThisSession(this).contains(pkg);
+    }
+
+    /** NWP-20270107-31: the packages whose code the store holds, from a SEAL-DELTA body; null when that is not known (no
+     *  body, a throwaway session, or not measured yet, which is the first answer after a sign-in). */
+    private static java.util.Set<String> storedAppKeys(org.json.JSONObject o) {
+        if (o == null || "local".equals(o.optString("session")) || !o.optBoolean("storedMeasured", false)) return null;
+        java.util.Set<String> out = new java.util.HashSet<>();
+        org.json.JSONObject sa = o.optJSONObject("storedApps");
+        if (sa != null) for (java.util.Iterator<String> it = sa.keys(); it.hasNext(); ) out.add(it.next());
+        return out;
+    }
+
     /** Fetch SEAL-DELTA off-thread and paint Signals 1 + 2. Failure directions per the S3 contract: an
      *  unreadable reply paints "can't check" (never "all saved"), and storedMeasured=false paints "unknown"
      *  (never "none") unless the keep-set itself is empty -- an over-claiming delta tells someone it is safe to power off when it is not. */
@@ -5974,11 +6003,16 @@ public class ProfileActivity extends Activity {
                         // (keptSetForDelta returns null) is "unknown", never "none" -- the NWP-20260903-01 rule.
                         java.util.Set<String> kept = keptSetForDelta();
                         java.util.List<String> unsaved = null;
+                        // NWP-20270107-31: a kept app that is not on this phone is not "not saved yet": no backup can
+                        // store its code. It is named by a sentence of its own, below.
+                        final java.util.Set<String> notHere = kept == null ? java.util.Collections.<String>emptySet()
+                                : keptNotHere(readAppModes(), () -> storedAppKeys(o));
                         if (kept != null && measured) {
                             java.util.Set<String> left = new java.util.HashSet<>(kept);
                             if (sa != null) {
                                 for (java.util.Iterator<String> it = sa.keys(); it.hasNext(); ) left.remove(it.next());
                             }
+                            left.removeAll(notHere);
                             unsaved = new java.util.ArrayList<>();
                             for (String pk : left) unsaved.add(keptLabel(pk).toString());
                         }
@@ -5986,6 +6020,10 @@ public class ProfileActivity extends Activity {
                         final ReplyCopy.AppsLine al = ReplyCopy.storedAppsLine(kept != null, kept == null ? 0 : kept.size(), measured, unsaved, leftApps);
                         a = al.text;
                         aWarn = al.warn;
+                        final boolean allSaved = unsaved != null && unsaved.isEmpty() && !leftApps;
+                        java.util.List<String> gone = new java.util.ArrayList<>();
+                        for (String pk : notHere) gone.add(keptLabel(pk).toString());
+                        a = ReplyCopy.withNotRestored(al, allSaved, gone).text; // aWarn stays the line's own
                     }
                     liveRun = (!"local".equals(o.optString("session")) && !run.isEmpty()) ? run : "";
                     liveRunStart = runStart;
@@ -6491,7 +6529,8 @@ public class ProfileActivity extends Activity {
         // (real % arrives with the chunked media export, #52). runPhase() updates the status line off the UI thread.
         dataBarIndeterminate();
         new Thread(() -> {
-            // out[0] = count, out[1] = 1 when that read FAILED with its permission granted (NWP-20261112-24)
+            // out[0] = count. out[1] = 0: read, or its permission denied (omitted silently); 1: the read FAILED with its
+            // permission granted (NWP-20261112-24); 2: Android refuses the read in this session (NWP-20270107-22)
             final int[] cN = {0, 0}, eN = {0, 0}, sN = {0, 0}, lN = {0, 0};
             runPhase(st, "Reading contacts…");
             byte[] vcf = buildContactsVCard(cN);
@@ -6505,6 +6544,8 @@ public class ProfileActivity extends Activity {
             if (eN[1] == 1) Log.w("NowhereChooser", "export: calendar could not be read");
             if (sN[1] == 1) Log.w("NowhereChooser", "export: messages could not be read");
             if (lN[1] == 1) Log.w("NowhereChooser", "export: calls could not be read");
+            if (sN[1] == 2) Log.w("NowhereChooser", "export: messages not allowed in this session");
+            if (lN[1] == 2) Log.w("NowhereChooser", "export: calls not allowed in this session");
             java.util.LinkedHashMap<String, byte[]> entries = new java.util.LinkedHashMap<>();
             if (vcf != null) entries.put("contacts.vcf", vcf);
             if (ics != null) entries.put("calendar.ics", ics);
@@ -6517,8 +6558,19 @@ public class ProfileActivity extends Activity {
             final boolean haveDocs = !entries.isEmpty();
             String docsResult = ""; // "" = no documents to send, so nothing was attempted
             if (haveDocs) {
+                // NWP-20270107-22: the copy itself says what is not in it. Only beside documents, and never counted by
+                // haveDocs: the download page offers the newest copy only, so a copy that held nothing but this note
+                // would take the place of a full one.
+                String note = ExportCopy.noteText(
+                        ExportCopy.unreadLine(cN[1] == 1, eN[1] == 1, sN[1] == 1, lN[1] == 1),
+                        ExportCopy.refusedLine(sN[1] == 2, lN[1] == 2));
+                if (!note.isEmpty()) {
+                    entries.put("not-in-this-copy.txt", note.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                }
                 String manifest = "{\"version\":2,\"contacts\":" + cN[0] + ",\"events\":" + eN[0]
-                        + ",\"messages\":" + sN[0] + ",\"calls\":" + lN[0] + ",\"created\":\"" + dateStamp() + "\"}\n";
+                        + ",\"messages\":" + sN[0] + ",\"calls\":" + lN[0]
+                        + ExportCopy.notRead(cN[1] != 0, eN[1] != 0, sN[1] != 0, lN[1] != 0)
+                        + ",\"created\":\"" + dateStamp() + "\"}\n";
                 runPhase(st, "Packaging…");
                 byte[] bundle;
                 try {
@@ -6577,6 +6629,8 @@ public class ProfileActivity extends Activity {
                     // NWP-20261112-24: a kind whose read FAILED with its permission granted is named too; a denied
                     // one is omitted silently (startExport).
                     missing += ExportCopy.unreadLine(cN[1] == 1, eN[1] == 1, sN[1] == 1, lN[1] == 1);
+                    // NWP-20270107-22: and a kind Android does not let this session read, with the way out
+                    missing += ExportCopy.refusedLine(sN[1] == 2, lN[1] == 2);
                     st.setTextColor(missing.isEmpty() ? ACCENT : INK);
                     st.setText(ExportCopy.doneText(android.text.TextUtils.join(", ", parts), missing,
                             exportWhereLine(docsOk ? r : null, mediaOk ? mr : null)));
@@ -6592,6 +6646,9 @@ public class ProfileActivity extends Activity {
                                 // NWP-20261112-24: nothing landed because a kind could not be read: say which
                                 ? (!unread.isEmpty() ? unread
                                     : "Nothing to export yet — back up first, then export.")
+                                // NWP-20270107-22: behind today's words, never in their place: where no SIM is this
+                                // profile's, both kinds are refused at every export
+                                + ExportCopy.refusedText(sN[1] == 2, lN[1] == 2)
                             // NWP-20261010-02: the store answered, but this session's keys do not open what is
                             // there -- not a connection problem, so do not say it is one.
                             : s.startsWith("ERR-KEY")
@@ -6743,6 +6800,14 @@ public class ProfileActivity extends Activity {
         return i >= 0 && !c.isNull(i) ? Long.valueOf(c.getLong(i)) : null;
     }
 
+    /** NWP-20270107-22: does this session's own user carry the restriction? Android ties READING the texts to no_sms and
+     *  the call log to no_outgoing_calls, and answers a refused read with an empty cursor and no error, which reads as
+     *  "none". The gate sets both where the profile owns no SIM of the phone (ChooserActivity.blockOutboundTelephony).
+     *  A question that throws is left to the caller's catch: "could not be read", never "allowed". */
+    private boolean readRefused(String restriction) {
+        return getSystemService(UserManager.class).hasUserRestriction(restriction);
+    }
+
     /** Build the text messages (SMS) as portable XML -- the de-facto "SMS Backup & Restore" shape: a <smses> root
      *  with one <sms> per message (address/date/type/read/body). MMS (multipart) is not included. Returns the bytes
      *  (null when none/error); count -> out[0]. Reads content://sms under READ_SMS; a denied grant just omits this. */
@@ -6751,6 +6816,7 @@ public class ProfileActivity extends Activity {
             out[0] = 0; out[1] = 0; return null; // denied: omitted silently, as startExport promises
         }
         try {
+            if (readRefused(UserManager.DISALLOW_SMS)) { out[0] = 0; out[1] = 2; return null; }
             StringBuilder body = new StringBuilder();
             int n = 0;
             String[] cols = { "address", "date", "type", "read", "body" };
@@ -6786,6 +6852,7 @@ public class ProfileActivity extends Activity {
             out[0] = 0; out[1] = 0; return null; // denied: omitted silently, as startExport promises
         }
         try {
+            if (readRefused(UserManager.DISALLOW_OUTGOING_CALLS)) { out[0] = 0; out[1] = 2; return null; }
             StringBuilder body = new StringBuilder();
             int n = 0;
             String[] cols = { android.provider.CallLog.Calls.NUMBER, android.provider.CallLog.Calls.DATE,
@@ -6875,13 +6942,25 @@ public class ProfileActivity extends Activity {
         }
     }
 
+    // NWP-20270108-18: "Restore a snapshot" while a version is being deleted. UI thread only.
+    /** The version whose DELETE-SNAPSHOT is running, 0 = none. */
+    private long deletingVersion;
+    /** The rows container of the "Restore a snapshot" list shown last; attached only while that list is on screen. */
+    private LinearLayout snapshotRows;
+    /** The "Delete this version?" sheet shown last. */
+    private android.app.Dialog deleteSheet;
+    /** When the last DELETE-SNAPSHOT was answered OK, in Unix seconds; 0 = never in this activity. */
+    private long lastDeleteSec;
+
     /** "Restore a snapshot" (#58): list the profile's retained earlier heads; picking one rolls the store head
      *  back to it and signs out WITHOUT saving, so the next login lands on that earlier good version. */
     private void showSnapshots() {
         LinearLayout ll = menuScreen("Restore a snapshot", "go back to an earlier saved version");
 
         final TextView status = new TextView(this);
-        StatusLine.busy(status, "Loading…");
+        // NWP-20270108-18: GET-SNAPSHOTS waits for the session lock a running delete holds, so say what it waits for.
+        if (deletingVersion != 0) StatusLine.busy(status, SnapshotCopy.DELETING);
+        else StatusLine.busy(status, "Loading…");
         status.setTextColor(MUTED);
         status.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
         status.setGravity(Gravity.CENTER);
@@ -6894,6 +6973,7 @@ public class ProfileActivity extends Activity {
         final LinearLayout rows = new LinearLayout(this);
         rows.setOrientation(LinearLayout.VERTICAL);
         ll.addView(rows, new LinearLayout.LayoutParams(MATCH, WRAP));
+        snapshotRows = rows;
 
         TextView back = new TextView(this); // Back -> Your data (NOT the profile menu)
         back.setText("Back");
@@ -6912,6 +6992,9 @@ public class ProfileActivity extends Activity {
         new Thread(() -> {
             final String resp = sendDaemonMulti("GET-SNAPSHOTS\n");
             runOnUiThread(() -> {
+                // NWP-20270108-18: this read timed out behind a delete, or its answer beat the delete's. The delete's
+                // reply redraws the list; until then the line keeps saying "Deleting…" and no live row is drawn.
+                if (deletingVersion != 0) return;
                 String head = resp.trim();
                 if (head.startsWith("NONE")) { status.setText("No active session."); return; }
                 if (head.startsWith("LOCAL")) {
@@ -6945,6 +7028,7 @@ public class ProfileActivity extends Activity {
                     LinearLayout row = new LinearLayout(this); // NWP-20261027-07: restore on the left, a small Delete on the right
                     row.setOrientation(LinearLayout.HORIZONTAL);
                     row.setGravity(Gravity.CENTER_VERTICAL);
+                    row.setTag(ver); // NWP-20270108-18: showDeleting finds the row by its version
                     row.addView(b, new LinearLayout.LayoutParams(0, WRAP, 1f));
                     TextView del = new TextView(this);
                     del.setText("Delete");
@@ -6955,6 +7039,7 @@ public class ProfileActivity extends Activity {
                     del.setMinimumWidth(dp(48));
                     del.setPadding(dp(12), 0, dp(4), 0);
                     del.setContentDescription("Delete the version saved " + when);
+                    del.setTag(when);
                     del.setOnClickListener(v -> confirmDeleteSnapshot(ver, when));
                     row.addView(del, new LinearLayout.LayoutParams(WRAP, WRAP));
                     rows.addView(row, btnLp(dp(8)));
@@ -7021,25 +7106,67 @@ public class ProfileActivity extends Activity {
     }
 
     /** Ask before deleting ONE retained version (docs/product-decisions.md 2026-10-19): never the current state, and
-     *  the sheet promises no size. */
+     *  the sheet promises no size. NWP-20270108-18: one sheet at a time, and it closes with the list it belongs to. */
     private void confirmDeleteSnapshot(final long version, final String label) {
-        SheetDialog.confirm(this, HistorySheets.delete(label), new Runnable[] { () -> doDeleteSnapshot(version), null },
-                null);
+        if (deleteSheet != null && deleteSheet.isShowing()) return;
+        deleteSheet = SheetDialog.confirm(this, HistorySheets.delete(label),
+                new Runnable[] { () -> doDeleteSnapshot(version), null }, null);
     }
 
-    /** Send DELETE-SNAPSHOT. The session carries on (no sign-out), and showSnapshots() runs on EVERY reply so the
-     *  list is redrawn from the daemon, never edited locally on a guess. */
+    /** Closes the "Delete this version?" sheet if it is open, and forgets it. setContentView and onDestroy call it. */
+    private void closeDeleteSheet() {
+        final android.app.Dialog sheet = deleteSheet;
+        deleteSheet = null;
+        if (sheet == null || !sheet.isShowing()) return;
+        try {
+            sheet.dismiss();
+        } catch (Throwable t) {
+            android.util.Log.w("NowhereChooser", "delete sheet not closed: " + t);
+        }
+    }
+
+    /** NWP-20270108-18: the list while a version is being deleted. Every restore button and every Delete is disabled (a
+     *  second request would only be answered BUSY), and the version's own Delete reads "Deleting…". Each row is the
+     *  restore button, then its Delete. The Back link is not in rows and stays usable. */
+    private void showDeleting(LinearLayout rows, long version) {
+        if (rows == null) return;
+        for (int i = 0; i < rows.getChildCount(); i++) {
+            LinearLayout row = (LinearLayout) rows.getChildAt(i);
+            TextView del = (TextView) row.getChildAt(1);
+            row.getChildAt(0).setEnabled(false);
+            del.setEnabled(false);
+            if (!Long.valueOf(version).equals(row.getTag())) continue;
+            StatusLine.busy(del, SnapshotCopy.DELETING);
+            del.setContentDescription("Deleting the version saved " + del.getTag());
+        }
+    }
+
+    /** Send DELETE-SNAPSHOT. The session carries on (no sign-out). NWP-20270108-18: the row says "Deleting…" from the
+     *  tap to the reply. On EVERY reply, showSnapshots() redraws the list from the daemon (never edited locally on a
+     *  guess) while a list is on screen; a user who left it stays where they went. */
     private void doDeleteSnapshot(final long version) {
+        if (deletingVersion != 0) return;
+        deletingVersion = version;
+        showDeleting(snapshotRows, version);
         new Thread(() -> {
-            final String r = sendDaemon("DELETE-SNAPSHOT\n" + version + "\n").trim();
+            String got;
+            try {
+                got = sendDaemon("DELETE-SNAPSHOT\n" + version + "\n").trim();
+            } catch (Throwable t) {
+                got = ""; // no answer: the delete may have happened
+            }
+            final String r = got;
             runOnUiThread(() -> {
+                deletingVersion = 0; // first, on every reply: a version left here would refuse every later delete
+                if (isFinishing() || isDestroyed()) return;
                 // docs/product-decisions.md 2026-12-03, by outcome: a delete the redrawn list shows is no notice; a gone
                 // version, a throwaway or no session is a dead end (routine); a failure or no answer is a warning.
                 final String df = r.split("\\s+", 2)[0];
+                if (df.equals("OK")) lastDeleteSec = System.currentTimeMillis() / 1000;
                 if (df.equals("NOSNAP") || df.equals("LOCAL") || df.equals("NONE"))
                     noticeSheet(PopupSheet.Tone.ROUTINE, SnapshotCopy.deleteReply(r));
                 else if (!df.equals("OK")) noticeSheet(PopupSheet.Tone.WARNING, SnapshotCopy.deleteReply(r));
-                showSnapshots();
+                if (snapshotRows != null && snapshotRows.isAttachedToWindow()) showSnapshots();
             });
         }).start();
     }
@@ -8027,12 +8154,20 @@ public class ProfileActivity extends Activity {
                 // counter at all rather than a fake "1 of 1".
                 boolean adoptedRound = false;
                 boolean ownRoundSeen = false;
-                // NWP-20270101-04 (docs/product-decisions.md 2026-12-12): the time left, during the last leg only, from
-                // the bytes left over the upload rate measured during this sign-out. Held in RAM, never stored.
-                final SignOutEstimate est = new SignOutEstimate();
+                // NWP-20270107-07 (docs/product-decisions.md 2026-12-24): the time left is the agent's EST line, drawn at
+                // every SEALING poll that has one, also before the first byte count. `said` is the text above the muted
+                // part: this screen's first words, then the newest saving line. No log line carries the time.
+                String said = tv.getText().toString();
+                boolean counted = false; // a saving line was drawn
+                final SignOutWait wait = new SignOutWait();
+                final String[] rep = new String[2]; // {REASON's text, the EST line} of the reply just read
                 while (true) {
-                    String st = sealStatus();
-                    if (st == null || st.startsWith("DONE")) {
+                    String st = sealStatus(rep);
+                    sealStatusReason = rep[0];
+                    // NWP-20270107-07: a missing answer is not DONE. The screen stays as it is and the loop polls again;
+                    // only a minute of missing answers ends the wait, as one of them used to.
+                    final boolean lost = wait.over(st != null, android.os.SystemClock.elapsedRealtime());
+                    if (lost || (st != null && st.startsWith("DONE"))) {
                         // #118: "DONE" or "DONE PARTIAL:apps=refused,sys=timeout". The data is saved and the
                         // reap is coming either way -- but on a partial this is the LAST moment anything can
                         // tell the user that part of their profile was not stored, because the session is
@@ -8040,6 +8175,7 @@ public class ProfileActivity extends Activity {
                         if (st != null) partial = partialOf(st);
                         break;
                     }
+                    if (st == null) st = ""; // no answer: nothing below matches, so nothing is drawn
                     if (st.startsWith("FAILED")) { // #86: daemon kept us signed in -> un-stick below
                         sealFailed = true;
                         // #111: "FAILED", "FAILED REFUSED" or "FAILED NOCREDIT". Absent/unknown suffix keeps
@@ -8059,8 +8195,10 @@ public class ProfileActivity extends Activity {
                     // apps -- 12 MB of 402 MB") instead of something to paper over with a latch.
                     // Still skip empty frames (total<=0): the writer already suppresses them, this is the belt.
                     if (st.startsWith("SEALING")) {
+                        final String timeLeft = SignOutWait.line(rep[1]);
                         long[] dt = sealBytes(st);
-                        if (dt != null && dt[1] > 0) {
+                        final boolean sized = dt != null && dt[1] > 0;
+                        if (sized) {
                             final boolean sv = "save".equals(sealPhase(st));
                             final String scope = sealScope(st);
                             final String label = sealScopeLabel(scope);
@@ -8102,23 +8240,30 @@ public class ProfileActivity extends Activity {
                             final String roundOf = ownRoundSeen ? "Save 2 of 2\n"
                                     : (adoptedRound ? "Save 1 of 2\n" : "");
                             if (segIdx >= 0) lastSeg = segIdx;
-                            // NWP-20270101-04: one estimate per round, made on the apps leg; no log line carries it.
-                            est.frame(sv, segIdx, newRound, dt[0], dt[1], android.os.SystemClock.elapsedRealtime());
-                            final String estLine = est.line(android.os.SystemClock.elapsedRealtime());
+                            // DIA-20260818-07: the counter leads, so a restart reads as "2 of 2".
+                            final String full = roundOf + head;
+                            said = full;
+                            counted = true;
                             runOnUiThread(() -> {
                                 if (segIdx >= 0) {
                                     bar.setVisibility(View.VISIBLE);
                                     if (newRound) bar.reset(); // #128: round boundary -> walk this round from zero
                                     bar.set(segIdx, segF);
                                 }
-                                tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 26);
-                                // NWP-20270101-04: the estimate leads the muted span, under the saving line.
-                                String warn = (estLine.isEmpty() ? "" : "\n" + estLine)
-                                        + "\n\nKeep this screen open until it's done.\nLeaving now can lose your latest changes.";
-                                // DIA-20260818-07: the counter leads, so a restart reads as "2 of 2".
-                                final String full = roundOf + head;
-                                android.text.SpannableString ss = new android.text.SpannableString(full + warn);
-                                int hs = full.length(), he = ss.length();
+                            });
+                        }
+                        // NWP-20270107-07: a poll with a time and no byte count draws the last text again with the new
+                        // time; before the first byte count that is this screen's own first words, at their own size.
+                        if (sized || !timeLeft.isEmpty()) {
+                            final String text = said;
+                            final boolean saving = counted;
+                            runOnUiThread(() -> {
+                                if (saving) tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 26);
+                                // The time leads the muted span, under the saving line.
+                                String warn = (timeLeft.isEmpty() ? "" : "\n" + timeLeft)
+                                        + (saving ? "\n\nKeep this screen open until it's done.\nLeaving now can lose your latest changes." : "");
+                                android.text.SpannableString ss = new android.text.SpannableString(text + warn);
+                                int hs = text.length(), he = ss.length();
                                 // warning: ~0.55x of the 26sp head (≈14sp) + MUTED grey -- the saving line keeps the tv's
                                 // base ACCENT teal/large so the two read as primary vs secondary. (DIA-20260625-05c)
                                 ss.setSpan(new android.text.style.RelativeSizeSpan(0.55f), hs, he, android.text.Spannable.SPAN_EXCLUSIVE_EXCLUSIVE);
@@ -8712,8 +8857,9 @@ public class ProfileActivity extends Activity {
     /**
      * NWP-20261017-16: the gateway's refusal text from the SEAL-STATUS call that last returned "FAILED NOCREDIT",
      * null when the daemon sent none (an older daemon, a 402 with no body, any other status). Written by
-     * sealStatus() on every call, so it always belongs to the reply sealStatus() just returned. Your data's poll
-     * reads with sealStatus(String[]) and never writes it (NWP-20261202-37).
+     * sealStatus() on every call, and by the sign-out loop right after each of its own reads (NWP-20270107-07), so it
+     * always belongs to the reply just read. Your data's poll reads with sealStatus(String[]) and never writes it
+     * (NWP-20261202-37).
      */
     private volatile String sealStatusReason;
 
@@ -8726,9 +8872,12 @@ public class ProfileActivity extends Activity {
     }
 
     /** NWP-20261202-37: the SEAL-STATUS reply line; a FAILED reply's REASON text goes to reason[0] (null when none).
-     *  It writes no field, so a reader beside the sign-out loop cannot change that loop's sealStatusReason. */
+     *  It writes no field, so a reader beside the sign-out loop cannot change that loop's sealStatusReason.
+     *  NWP-20270107-07: a caller with a second slot also gets a SEALING reply's "EST <low ms> <high ms> <elapsed ms>"
+     *  line in reason[1] (null when none): only then is a SEALING reply read past its first line. */
     private static String sealStatus(String[] reason) {
         reason[0] = null;
+        if (reason.length > 1) reason[1] = null;
         LocalSocket s = null;
         try {
             s = DaemonSocket.connect(); // NWP-20261005-19: bounded connect
@@ -8742,6 +8891,10 @@ public class ProfileActivity extends Activity {
             // socket timeout above; a daemon that sends nothing more yields null.
             if (line != null && line.startsWith("FAILED")) {
                 try { reason[0] = sealReasonOf(in.readLine()); } catch (Exception ignore) {}
+            }
+            // NWP-20270107-07: "KIND <run>" and "EST ..." follow a SEALING line. A reply cut there still says SEALING.
+            if (reason.length > 1 && line != null && line.startsWith("SEALING")) {
+                try { for (String l; (l = in.readLine()) != null; ) if (l.startsWith("EST ")) reason[1] = l; } catch (Exception ignore) {}
             }
             return line;
         } catch (Exception e) {
@@ -9095,7 +9248,8 @@ public class ProfileActivity extends Activity {
         return "shrink".equals(g) || "no-receipt".equals(g) || "stale-base".equals(g) || "blind".equals(g)
                 || "deleted".equals(g) || "apps-vanished".equals(g)
                 || "locks-changed".equals(g) || "locks-changed-key".equals(g)
-                || "unlock-lost".equals(g) || "unlock-lost-key".equals(g);
+                || "unlock-lost".equals(g) || "unlock-lost-key".equals(g)
+                || "restored-list-gone".equals(g);
     }
 
     private static boolean blockingScope(String scope) {
@@ -9178,6 +9332,7 @@ public class ProfileActivity extends Activity {
                       + "won't save it over the stored copy.";
                     break;
                 case "stale-base":
+                case "restored-list-gone": // NWP-20270107-23: a save elsewhere replaced the photo list this phone loaded
                     s = "Your stored copy of " + what + " changed after this phone loaded it, so saving this "
                       + "phone's copy would undo that change.";
                     break;
@@ -9863,6 +10018,7 @@ public class ProfileActivity extends Activity {
         LIVE.remove(this);
         // NWP-20270101-19: release a cover's Home and Recents disable when this activity ends.
         releaseCoverBars();
+        closeDeleteSheet(); // NWP-20270108-18
         // NWP-20261128-10: drop the Back callback with the activity.
         if (android.os.Build.VERSION.SDK_INT >= 33 && backRegistered) {
             try {
@@ -10580,7 +10736,9 @@ public class ProfileActivity extends Activity {
                                    // same reason -- getApplicationInfo is a binder call and this renders on
                                    // the main thread. Threaded through rather than recomputed per repaint.
                                    final java.util.Map<String,Boolean> bundled,
-                                   final java.util.Map<String,Boolean> installed) {
+                                   final java.util.Map<String,Boolean> installed,
+                                   // NWP-20270108-18: when this count was taken (Unix seconds), 0 = not known
+                                   final long countedAtSec) {
         list.removeAllViews();
         if (si.apps.isEmpty() && si.mediaBytes == 0 && si.cacheBytes == 0 && si.folders.isEmpty()) {
             TextView empty = new TextView(this);
@@ -10590,7 +10748,8 @@ public class ProfileActivity extends Activity {
             list.addView(empty, new LinearLayout.LayoutParams(MATCH, WRAP));
             return;
         }
-        final Runnable repaint = () -> renderStorageList(list, si, device, labels, droppable, bundled, installed);
+        final Runnable repaint = () -> renderStorageList(list, si, device, labels, droppable, bundled, installed,
+                countedAtSec);
         // Cheap, live, re-read every render so a row the user just turned Off flips its wording at once.
         final java.util.Set<String> turnedOff = explicitlyTurnedOff();
         // Modes come from the LIVE keep-set, not the mode the daemon reported when it walked: after a drop the
@@ -10719,8 +10878,10 @@ public class ProfileActivity extends Activity {
         // plan that grows while nothing new is kept says why; the rest keeps the remainder's words.
         final long[] rem = DataTab.remainder(si.storeOther, si.snapAuto, si.snapManual, si.snapMeasured);
         if (rem[0] > 0) {
-            list.addView(storageInfoRow(DataTab.VERSIONS_TITLE, DataTab.versionsLine(humanBytes(rem[0]),
-                    rem[1] > 0 ? humanBytes(rem[1]) : null), null),
+            // NWP-20270108-18: a count taken before the user's delete still holds the size just freed: do not repeat it.
+            list.addView(storageInfoRow(DataTab.VERSIONS_TITLE, SnapshotCopy.countedBeforeDelete(countedAtSec, lastDeleteSec)
+                    ? SnapshotCopy.VERSIONS_RECOUNT
+                    : DataTab.versionsLine(humanBytes(rem[0]), rem[1] > 0 ? humanBytes(rem[1]) : null), null),
                     new LinearLayout.LayoutParams(MATCH, WRAP));
         }
         if (si.storeMeasured && rem[2] > 0) {
@@ -15045,7 +15206,8 @@ public class ProfileActivity extends Activity {
      *  PACKAGE_REMOVED transition, but nothing can observe a departure that happened in a PAST session, so a
      *  phantom line already fielded (odtest40, lynx, 2026-09-04) survived it and would have forever.
      *
-     *  THE PREDICATE IS TWO INDEPENDENT ABSENCES, AND BOTH ARE REQUIRED:
+     *  THE PREDICATE IS TWO INDEPENDENT ABSENCES, AND BOTH ARE REQUIRED (superseded by NWP-20270107-21: both are still
+     *  required, and they are no longer enough; the third condition is below):
      *   - !pmKnows(pkg)     the app is not installed, not archived, not known to PM for any user.
      *   - not in #apps      the store holds NO CODE for it -- so there is nothing a login could restore and
      *                       nothing "Your data" could truthfully call unsaved.
@@ -15054,6 +15216,21 @@ public class ProfileActivity extends Activity {
      *  from deleting the on-demand opt-ins the keep-set exists to hold (the regression NWP-20260821-15 names).
      *  The first absence is what keeps it from touching an app whose #apps seal merely REFUSED last logoff
      *  while the app itself is still installed.
+     *
+     *  THE THIRD CONDITION (NWP-20270107-21): the last sign-out did not list the app's code, AND its save stored the
+     *  apps. #apps goes up last and never holds a sign-out, so after a lost connection or a refusal there the vault has
+     *  the app's data and its keep line, the store has no code, and no app is installed after a sign-out: both absences
+     *  hold for an app nobody uninstalled. Two signs tell it apart, and either one keeps the app:
+     *   - its line in nowhere-appcode.list, which came back with the vault: the sign-out meant to store its code. A list
+     *     that is missing or cannot be read says nothing, so it keeps the app too.
+     *   - the answer to GET-LASTSAVE (LastSaveCopy.appsStored): the save left the apps out, or cannot say. NONE alone
+     *     proves nothing, because that record is itself a store write made after the failed push.
+     *  Both are read BEFORE the poll below: it can wait 30 s, and a sign-out in that time rewrites the code list. Both
+     *  cover one sign-in only, so the finding is kept in nowhere-appmissing.list (StoreInstaller.recordMissing), and an
+     *  app named there is not pruned either. The state ends when the app is installed again (the sign-out stores its
+     *  code and the next reconcile retires the entry) or when it is switched Off in Your apps. Accepted: an uninstall
+     *  whose vault save failed while #apps landed comes back as a kept app that is not on the phone; it can be switched
+     *  Off.
      *
      *  TIMING IS PART OF THE GUARD. This runs from the post-login sweep, after provisioning has raised this
      *  login's archived placeholders (the same guarantee snapshotAppSeen relies on, in the same thread), so a
@@ -15068,7 +15245,8 @@ public class ProfileActivity extends Activity {
      *
      *  What it records: exactly what the logoff prune records for an app the user uninstalled -- the line goes,
      *  and nowhere-appoff.list gains the package so its data stops being carried. No shrink intent is declared
-     *  because nothing is leaving #apps: by construction the code was never there. */
+     *  because nothing is leaving #apps: by construction the code was never there (superseded by NWP-20270107-21: the
+     *  code is not there NOW; that it was meant to be there and did not land is what the third condition rules out). */
     static void reconcilePhantomKeepLines(android.content.Context ctx) {
         try {
             android.content.pm.PackageManager pm = ctx.getPackageManager();
@@ -15079,7 +15257,24 @@ public class ProfileActivity extends Activity {
                 if (isBundledSystem(pm, pkg)) continue; // the logoff prune owns those, for a different reason
                 if (!pmKnows(pm, pkg)) absent.add(pkg);
             }
+            // NWP-20270107-21: end the entries that are over, on every sign-in, before the common-case return below.
+            java.util.LinkedHashSet<String> known = StoreInstaller.readMissing(ctx);
+            java.util.Map<String,String> kept = readAppModesStrictIn(ctx.getFilesDir());
+            if (known != null && !known.isEmpty() && kept != null) { // a keep-set that cannot be read retires nothing
+                java.util.LinkedHashSet<String> over = new java.util.LinkedHashSet<>();
+                for (String pkg : known) if (!kept.containsKey(pkg) || onDeviceNow(pm, pkg)) over.add(pkg);
+                StoreInstaller.retireMissing(ctx, over);
+            }
             if (absent.isEmpty()) return; // the common case: nothing to ask the store about
+            // NWP-20270107-21: what the last sign-out and its save say, read and recorded BEFORE the poll: a sign-out
+            // during the wait rewrites the code list, and a head that is never measured returns from the poll.
+            java.io.File codeFile = new java.io.File(ctx.getFilesDir(), "nowhere-appcode.list");
+            String codes = codeFile.exists() ? SettingsText.read(codeFile) : null; // null = no list, or not readable
+            boolean appsStored = LastSaveCopy.appsStored(DaemonSocket.roundTrip("GET-LASTSAVE\n", 10000));
+            java.util.LinkedHashSet<String> lost = new java.util.LinkedHashSet<>();
+            for (String pkg : absent)
+                if (codes == null || AppCodeLine.lineOf(codes, pkg) != null || !appsStored) lost.add(pkg);
+            StoreInstaller.recordMissing(ctx, lost);
             java.util.Set<String> stored = null;
             for (int i = 0; i < 6 && stored == null; i++) {
                 String[] lr = DaemonSocket.lenReply("SEAL-DELTA" + (char) 10, 15000);
@@ -15105,13 +15300,39 @@ public class ProfileActivity extends Activity {
             // reinstall Off.
             for (String pkg : absent) if (!stored.contains(pkg) && !pmKnows(pm, pkg)) drop.add(pkg);
             if (drop.isEmpty()) return;
+            int gone = drop.size();
+            drop.removeAll(lost); // whether or not the record above was written
+            java.util.LinkedHashSet<String> missing = StoreInstaller.readMissing(ctx);
+            if (missing == null) {
+                android.util.Log.w("NowhereChooser", "phantom reconcile: the missing record is unreadable -- pruning nothing (NWP-20270107-21)");
+                return;
+            }
+            drop.removeAll(missing);
+            if (drop.isEmpty()) {
+                android.util.Log.i("NowhereChooser", "phantom reconcile: " + gone + " kept app(s) without code left as they are (NWP-20270107-21)");
+                return;
+            }
             for (String pkg : drop) StoreInstaller.recordTurnedOff(ctx, pkg);
             StoreInstaller.recordUninstalled(ctx, drop); // NWP-20261023-10: absent, non-bundled -- an uninstall
             StoreInstaller.removeKeepLines(ctx, drop);
-            android.util.Log.i("NowhereChooser", "phantom keep-set reconcile: dropped " + drop
-                    + " -- absent from PM AND from the #apps head (NWP-20260904-07)");
+            android.util.Log.i("NowhereChooser", "phantom keep-set reconcile: dropped " + drop.size()
+                    + " app(s) -- absent from PM AND from the #apps head (NWP-20260904-07)");
         } catch (Throwable t) {
             android.util.Log.w("NowhereChooser", "reconcilePhantomKeepLines", t); // prune nothing
+        }
+    }
+
+    /** NWP-20270107-21: is pkg on this phone for THIS user, installed or as an archived placeholder? isOnDevicePkg's two
+     *  lookups, for a caller with no Activity. Only a find counts: a PackageManager failure answers false. Not pmKnows,
+     *  which answers true on a failure and for another user's copy. */
+    static boolean onDeviceNow(android.content.pm.PackageManager pm, String pkg) {
+        try { pm.getApplicationInfo(pkg, 0); return true; } catch (Throwable notInstalled) { /* a placeholder? */ }
+        try {
+            pm.getApplicationInfo(pkg, android.content.pm.PackageManager.ApplicationInfoFlags.of(
+                    android.content.pm.PackageManager.MATCH_ARCHIVED_PACKAGES));
+            return true;
+        } catch (Throwable notThere) {
+            return false;
         }
     }
 
@@ -16749,6 +16970,7 @@ public class ProfileActivity extends Activity {
             final java.util.Map<String, Long> sizes = new java.util.HashMap<>();
             final java.util.Map<String, Boolean> side = new java.util.HashMap<>();
             final java.util.Set<String> noIcon = new java.util.HashSet<>(); // NWP-20261111-13: the rows with no launcher icon
+            final java.util.Set<String> notHere = new java.util.HashSet<>(); // NWP-20270107-31: the rows of apps not on this phone
             // NWP-20261229-01: the keep modes in KEEP ORDER (readAppModes' file order) and every row's label, both read on
             // this thread, so a keep-mode change re-lays the groups on the UI thread with no PackageManager work.
             final java.util.LinkedHashMap<String, String> rowModes = new java.util.LinkedHashMap<>();
@@ -16838,6 +17060,27 @@ public class ProfileActivity extends Activity {
                         side.put(p, sl);
                     } catch (Throwable ignore) {}
                 }
+                // NWP-20270107-31: a kept app that is not on this phone at all (its code never reached the store, or its
+                // restore was skipped) threw in the pass above and had no row, so it could be neither found nor switched
+                // Off. pkgs says which apps have a row; seen does not, because the pass above fills it before it resolves.
+                final java.util.function.Supplier<java.util.Set<String>> storedNow =
+                        () -> storedAppKeys(readSealDelta("showYourApps"));
+                final java.util.List<String> missing = new java.util.ArrayList<>(keptNotHere(rowModes, storedNow));
+                // Switched Off, such an app stays a row until the sign-out (DECIDED 2026-09-26), and the Off pass below,
+                // which asks PackageManager, cannot list it. Play Store by name, for the reason that pass gives.
+                final java.util.LinkedHashSet<String> offHere = new java.util.LinkedHashSet<>(offNow);
+                offHere.add(VENDING_PKG);
+                for (String p : offHere)
+                    if (YOUR_APPS_NOT_HERE.contains(p) && !keptNow.contains(p) && !notHereSkip(p)) missing.add(p);
+                for (String p : missing) {
+                    if (pkgs.contains(p)) continue;
+                    seen.add(p); // one row, even if its install lands before the Off pass
+                    pkgs.add(p);
+                    sizes.put(p, 0L);
+                    side.put(p, false);
+                    notHere.add(p);
+                    YOUR_APPS_NOT_HERE.add(p);
+                }
                 // NWP-20260926-01: an app switched OFF this session stays a row until logoff. Off removes the keep
                 // line, so an app that is an ARCHIVED placeholder -- an on-demand app not yet downloaded -- was in
                 // neither pass above and vanished at the next visit, although the picker says "Off — removed at
@@ -16919,6 +17162,7 @@ public class ProfileActivity extends Activity {
                     count.setVisibility(View.GONE);
                     return;
                 }
+                yourAppsNotHere = notHere; // NWP-20270107-31: before any row is painted; read by appKeepRow
                 yourAppsNoIcon = noIcon; // NWP-20261111-13: before any row is painted; read by showKeepModeDialog
                 final Runnable updateSummary = () -> {
                     java.util.Map<String,String> modes = readAppModes();
@@ -17584,6 +17828,28 @@ public class ProfileActivity extends Activity {
             @Override public void onViewDetachedFromWindow(View v) { v.getViewTreeObserver().removeOnWindowFocusChangeListener(olderFocus); }
         });
 
+        // NWP-20270107-31: a kept app that is not on this phone says so, with the way back: install it again (the sign-in
+        // parked its data, and AppInstallReceiver.heal asks for it back). The mode and PackageManager are asked only for
+        // a row the list build found missing, so every other row pays one set lookup.
+        final TextView goneTv = new TextView(this);
+        goneTv.setTextColor(MUTED);
+        goneTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        goneTv.setVisibility(View.GONE);
+        col.addView(goneTv, kswp);
+        final Runnable paintGone = () -> {
+            String line = null;
+            if (yourAppsNotHere.contains(pkg)) line = OlderCopy.goneLine(true, appMode(pkg) != null, isOnDevicePkg(pkg));
+            goneTv.setText(line);
+            goneTv.setVisibility(line != null ? View.VISIBLE : View.GONE);
+        };
+        keepRowSizePaints.add(sizes -> { if (goneTv.isAttachedToWindow()) paintGone.run(); });
+        // The return from a store or an installer: the app may be here now.
+        final android.view.ViewTreeObserver.OnWindowFocusChangeListener goneFocus = has -> { if (has) paintGone.run(); };
+        row.addOnAttachStateChangeListener(new View.OnAttachStateChangeListener() {
+            @Override public void onViewAttachedToWindow(View v) { v.getViewTreeObserver().addOnWindowFocusChangeListener(goneFocus); }
+            @Override public void onViewDetachedFromWindow(View v) { v.getViewTreeObserver().removeOnWindowFocusChangeListener(goneFocus); }
+        });
+
         // NWP-20261012-06: "Wake for notifications" (DECIDED 2026-10-12). Auto and Keep-installed rows only -- the
         // two modes that restore an app without a tap, so the two that leave it in Android's stopped state, where no
         // push reaches it. Checked = after a confirmed restore the app is taken out of the stopped state
@@ -17703,6 +17969,7 @@ public class ProfileActivity extends Activity {
                 acctNote.setVisibility(acctBacked ? android.view.View.VISIBLE : android.view.View.GONE);
             }
             paintOlder.run(); // a mode change: an Off row says nothing (NWP-20261130-07)
+            paintGone.run(); // and nothing here either (NWP-20270107-31)
         };
         // ⚠ NWP-20260827-08: THE HOLDERS ARE RECOMPUTED HERE, NOT AT ROW-BUILD TIME. The first cut of -15
         // resolved them once while building the row, which is wrong for the case the feature exists for:
@@ -18198,6 +18465,15 @@ public class ProfileActivity extends Activity {
      *  the build's runOnUiThread block before any row is painted, read by showKeepModeDialog. */
     private java.util.Set<String> yourAppsNoIcon = java.util.Collections.emptySet();
 
+    /** NWP-20270107-31: the Your apps rows of apps that are not on this phone, from the last list build. UI thread only:
+     *  assigned in the build's runOnUiThread block before any row is painted, read by appKeepRow. */
+    private java.util.Set<String> yourAppsNotHere = java.util.Collections.emptySet();
+
+    /** NWP-20270107-31: every app this session's Your apps listed as not on this phone, so that one switched Off keeps its
+     *  row at the next visit. RAM only, in this session's chooser process, as UnarchiveService.OLDER_COPY: a process
+     *  restart forgets it, and an app switched Off before it has no row after it. */
+    private static final java.util.Set<String> YOUR_APPS_NOT_HERE = java.util.concurrent.ConcurrentHashMap.newKeySet();
+
     /** NWP-20261012-06: drag-to-reorder for the Your apps list (framework drag and drop; the chooser has no
      *  androidx). The dragged row moves live under the finger. NWP-20261229-01: inside its own group only (Chester,
      *  2026-12-10: "Yes, within group"): the drop is clamped to the group's rows (AppsTab.groupSpan, clampDrop), so it
@@ -18591,7 +18867,8 @@ public class ProfileActivity extends Activity {
                 // unreadable path must not keep the kept count's warning.
                 v.blindLine.setVisibility(android.view.View.GONE);
             }
-            renderStorageList(v.list, si, v.device, labels, droppable, bundled, installed);
+            renderStorageList(v.list, si, v.device, labels, droppable, bundled, installed,
+                    StorageCountView.parse(replyHead).countedAtSec);
         });
     }
 

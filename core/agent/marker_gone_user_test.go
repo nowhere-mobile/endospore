@@ -61,9 +61,13 @@ func TestGoneUserMarkerIsClearedWhereItMatters(t *testing.T) {
 	if tl < 0 || cl < 0 || rd < 0 || !(tl < cl && cl < rd) {
 		t.Errorf("syncLoop must TryLock sessionMu and clear a gone user's marker before it reads the marker (%d, %d, %d)", tl, cl, rd)
 	}
-	cs := src[strings.Index(src, `if name == "CLEAN-STORAGE" {`):]
-	cs = cs[:strings.Index(cs, `triggerRoamWorker(dest, "cleanstorage"`)]
-	if !strings.Contains(cs, "clearMarkerOfGoneUser(dest)") {
+	b, err = os.ReadFile("clean_storage.go") // NWP-20270107-27: the arm's work is cleanStorage
+	if err != nil {
+		t.Fatal(err)
+	}
+	cs := strings.Join(funcBody(t, string(b), "cleanStorage"), "\n")
+	worker := strings.Index(cs, `triggerRoamWorker(dest, "cleanstorage"`)
+	if worker < 0 || !strings.Contains(cs[:worker], "clearMarkerOfGoneUser(dest)") {
 		t.Error("CLEAN-STORAGE no longer clears a marker that names a gone user")
 	}
 	if !concurrentSafeCmd("OTA-NOTES") {

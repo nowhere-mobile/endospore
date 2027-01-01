@@ -275,7 +275,7 @@ func recPlanSigninText(out io.Writer, bare, pass string, mk []byte, sms []recSms
 		recWirePlanFiles(recBaseFile(bare, pass, k)) // a plan is this sign-in's or none
 	}
 	os.Remove(key) // a key is this sign-in's or none
-	if convergeMode() != cvOn {
+	if !recOn() {
 		return
 	}
 	both := func(why string) {

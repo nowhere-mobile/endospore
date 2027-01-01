@@ -5,6 +5,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
@@ -12,9 +13,11 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -369,6 +372,250 @@ func TestDiscardNoticeNowAll(t *testing.T) {
 	}
 }
 
+// The chooser asks this phone's login daemon which apps to put in place: every behind app, one with no lost change too. An
+// app is marked as having Keystore keys (the stored data do not say, and the other phone may have signed in to it since);
+// Android's own storages have none. A storage whose rows merge one by one on this phone is left out. No NOWHERE_CONVERGE
+// there: the session's record of the behind apps names those storages.
+func TestS18AppsBehindList(t *testing.T) {
+	const sms, later = "com.android.providers.telephony", "com.n.later"
+	ps := cvWorld(t, "s18abehind", "1", 2, s18aX, s18aY, sms)
+	a, b := ps[0], ps[1]
+	if got := s18aBehind(b); got != "" {
+		t.Fatalf("a fresh session lists %q", got)
+	}
+	a.change(s18aX, "A1", s18aData...)
+	a.change(later, "A1", s18aData...)
+	a.change(sms, "A1", s18aData...)
+	a.save("a1", s18aData...)
+	b.save("b1", s18aData...)
+	for _, c := range []struct {
+		merge []string
+		want  string
+	}{
+		{nil, "com.a.x keys=true com.android.providers.telephony keys=false com.n.later keys=true "},
+		{[]string{sms}, "com.a.x keys=true com.n.later keys=true "},
+	} {
+		b.do(func() {
+			p := convergeReadPins(b.name, b.pass)
+			p.R = c.merge
+			if err := convergeWrite(convergePinFile(b.name, b.pass), p); err != nil {
+				t.Fatal(err)
+			}
+		})
+		if got := s18aBehind(b); got != c.want {
+			t.Errorf("the rows of %v merge here: the apps to put in place are %q, want %q", c.merge, got, c.want)
+		}
+	}
+}
+
+// s18aBehind is what the login daemon's list says, read without NOWHERE_CONVERGE as the daemon does.
+func s18aBehind(p *cvPhone) (l string) {
+	p.t.Helper()
+	p.do(func() {
+		p.t.Setenv("NOWHERE_CONVERGE", "")
+		apps, keys := convergeBehind(p.name, p.pass)
+		for _, u := range apps {
+			l += fmt.Sprintf("%s keys=%v ", u, keys[u])
+		}
+		p.t.Setenv("NOWHERE_CONVERGE", "1")
+	})
+	return l
+}
+
+// The list of the lost edits on a full state disk: the part of a line that still fits is taken back, so the next save's
+// first line stands on a line of its own.
+//
+// The file size limit counts for the whole process, and the go command's own testlog.txt and a coverage file are files of
+// this process too, so the part with the limit runs in a process of its own.
+func TestS18DiscardListOnAFullDisk(t *testing.T) {
+	const child = "NOWHERE_TEST_FULL_DISK_CHILD"
+	if os.Getenv(child) != "1" {
+		cmd := exec.Command(os.Args[0], "-test.run=^TestS18DiscardListOnAFullDisk$", "-test.v", "-test.count=1")
+		cmd.Env = append(os.Environ(), child+"=1")
+		out, err := cmd.CombinedOutput()
+		if err != nil || !bytes.Contains(out, []byte("--- PASS: TestS18DiscardListOnAFullDisk ")) {
+			t.Fatalf("the part with the file size limit failed (%v):\n%s", err, out)
+		}
+		return
+	}
+	p := cvWorld(t, "s18discfull", "1", 1, s18aX)[0]
+	p.do(func() {
+		f := convergeDiscardFile(p.name, p.pass)
+		lose := func() string {
+			return captureStdout(t, func() { convergeAppendDiscards(p.name, p.pass, "", map[string]bool{s18aX: true}, nil) })
+		}
+		lose()
+		one, err := os.ReadFile(f)
+		if err != nil || bytes.Count(one, []byte("\n")) != 1 {
+			t.Fatalf("fixture: %q (%v)", one, err)
+		}
+		var old syscall.Rlimit
+		if err := syscall.Getrlimit(syscall.RLIMIT_FSIZE, &old); err != nil {
+			t.Fatal(err)
+		}
+		if err := syscall.Setrlimit(syscall.RLIMIT_FSIZE, &syscall.Rlimit{Cur: uint64(len(one) + 10), Max: old.Max}); err != nil {
+			t.Fatal(err)
+		}
+		l := lose()
+		if err := syscall.Setrlimit(syscall.RLIMIT_FSIZE, &old); err != nil {
+			t.Fatal(err)
+		}
+		if got, _ := os.ReadFile(f); !bytes.Equal(got, one) || !strings.Contains(l, "the discard list was not written") {
+			t.Fatalf("after a write that did not fit the list holds %q, want %q; the log: %q", got, one, l)
+		}
+		lose()
+		if got, _ := os.ReadFile(f); !bytes.Equal(got, append(append([]byte{}, one...), one...)) {
+			t.Fatalf("the next line does not stand alone: %q", got)
+		}
+	})
+}
+
+// This session's list of the apps that are behind here. A file that does not read refuses the save: without the list such an
+// app would read as this phone's own, and its older copy would go over the stored one. A file that reads and holds no list
+// would refuse every save of the session, so the save goes on, and its own part replaces the file. In both cases the
+// daemon's reply says that it does not know, never "none".
+func TestS18BehindListThatDoesNotRead(t *testing.T) {
+	ps := cvWorld(t, "s18pins", "1", 2, s18aX, s18aY)
+	a, b := ps[0], ps[1]
+	dest := dnSession(t, b)
+	ask := func() (got string) {
+		b.do(func() {
+			t.Setenv("NOWHERE_CONVERGE", "") // the login daemon has none
+			got = skipNoticeVerbDrive(t, "", func(c net.Conn, _ *bufio.Reader) { handleGetBehind(c, dest) })
+			t.Setenv("NOWHERE_CONVERGE", "1")
+		})
+		return got
+	}
+	if got := ask(); got != "NONE" {
+		t.Fatalf("a fresh session: %q, want NONE", got)
+	}
+	var list string
+	b.do(func() { list = convergePinFile(b.name, b.pass) })
+	a.change(s18aX, "A1", "")
+	a.save("a1", "")
+	if err := os.MkdirAll(list, 0o700); err != nil { // a folder in the file's place: every read of it fails
+		t.Fatal(err)
+	}
+	b.change(s18aY, "B1", "")
+	head := b.headOf("")
+	rf, l := b.sealIn("b1", "")
+	if rf == "" || sealRefusedWhy != "converge-head-moved" || !strings.Contains(l, "SEAL REFUSED -- the list of the apps that are behind here could not be read") {
+		t.Fatalf("a save without the list: refused %q, why %q\n%s", rf, sealRefusedWhy, l)
+	}
+	if got := b.headOf(""); got != head {
+		t.Fatalf("the refused save moved the stored head")
+	}
+	if got := ask(); got != "ERR" {
+		t.Fatalf("a list that does not read: %q, want ERR", got)
+	}
+	if err := os.Remove(list); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(list, []byte("{not a list"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := ask(); got != "ERR" {
+		t.Fatalf("a file that holds no list: %q, want ERR", got)
+	}
+	b.save("b2", "")
+	cvWant(t, b, "", s18aX, "A1 ")
+	cvWant(t, b, "", s18aY, "B1 ")
+	if got := ask(); got != s18aX+"\tkeys\nEND" {
+		t.Fatalf("after the save that replaced it: %q", got)
+	}
+}
+
+// A save finds that an edit made here lost, and is stopped before its push lands. The next save lands. The person has one
+// notice of that edit, in this session's list and in the record of the next sign-in. That sign-in shows it, also when a
+// card has shown later losses in between.
+func TestS18LostEditOfAStoppedSaveIsOneNotice(t *testing.T) {
+	setLabel, advance := dnSetup(t)
+	r := s18aRace(t, "s18stopped", s18aX, s18aY)
+	a, b := r.a, r.b
+	setLabel("Phone A")
+	a.change(s18aX, "A1", "")
+	a.save("a1", "")
+	stands := r.get()
+	setLabel("Phone B")
+	b.change(s18aX, "B1", "")
+	b.s18aCut("b1", "")
+	r.set(stands) // stopped just before the store took it, so nothing after that was written either
+	record := dnRefWant(b.critDK(""), "nowhere-discard-notice-v1")
+	r.st.mu.Lock()
+	delete(r.st.refs, record)
+	r.st.mu.Unlock()
+	if n := b.s18aNotices(s18aX); n != 1 {
+		t.Fatalf("fixture: the stopped save lists the lost edit %d times, want 1: %q", n, cvDiscards(b))
+	}
+	if rec, _, ok := dnRecord(t, b); ok && len(rec.E) != 0 {
+		t.Fatalf("fixture: the stopped save already sealed %d entries", len(rec.E))
+	}
+	dest, shown := dnSession(t, b), dnMinute(3*time.Minute)
+	if got := dnShown(t, b, dest, strconv.FormatInt(shown, 10)+"\n"); got != "OK" { // a card on either phone, for a later loss
+		t.Fatalf("DISCARD-NOTICE-SHOWN: %q, want OK", got)
+	}
+	advance(5 * time.Minute)
+	b.save("b2", "")
+	cvWant(t, b, "", s18aX, "A1 ")
+	if n := b.s18aNotices(s18aX); n != 1 {
+		t.Fatalf("one lost edit is listed %d times: %q", n, cvDiscards(b))
+	}
+	rec, _, ok := dnRecord(t, b)
+	if !ok || len(rec.E) != 1 || rec.E[0].U != s18aX {
+		t.Fatalf("the record of the next sign-in holds %+v, want the one lost edit", rec.E)
+	}
+	if got, want := dnGet(t, b, dest), fmt.Sprintf("%s\tPhone A\t\t%d\nEND", s18aX, shown+1); got != want {
+		t.Fatalf("the card of the next sign-in: %q, want %q", got, want)
+	}
+}
+
+// An entry that the record holds keeps its minute, and so does one that a card can still show.
+func TestS18NoticeMinuteMovesOnlyWhenItWouldNotShow(t *testing.T) {
+	e := func(u, l string, m int64) discardNoticeEntry { return discardNoticeEntry{U: u, W: "W", L: l, T: m} }
+	cur := []discardNoticeEntry{e("held", "L", 5)}
+	add := []discardNoticeEntry{e("held", "L", 5), e("held", "other", 5), e("old", "L", 9), e("new", "L", 10)}
+	want := []discardNoticeEntry{e("held", "L", 5), e("held", "other", 10), e("old", "L", 10), e("new", "L", 10)}
+	if got := discardNoticeUnshown(cur, add, 9); !discardNoticeSame(got, want) || add[1].T != 5 {
+		t.Fatalf("got %+v (from %+v), want %+v", got, add, want)
+	}
+}
+
+// The managed store. A sign-out asks the running save to stop after the save's head landed and before the notice is
+// written: the store never gets the notice, so it does not count as written, and the sign-out's own save writes it.
+func TestS18NoticeThatASignOutStoppedIsWrittenLater(t *testing.T) {
+	setLabel, _ := dnSetup(t)
+	setLabel("Seed Phone")
+	ps := s18ManagedWorld(t, "s18stopnotice", 2, s18aX, s18aY)
+	a, b := ps[0], ps[1]
+	setLabel("Phone A")
+	a.change(s18aX, "A1", "")
+	a.save("a1", "")
+	setLabel("Phone B")
+	b.change(s18aX, "B1", "")
+	sealStopSetup(t, true)
+	var stop string
+	discardNoticeBeforeWrite = func() {
+		stop = filepath.Join(os.Getenv("NOWHERE_STATE"), sealStopFile)
+		raiseSealStop(t, os.Getenv("NOWHERE_STATE"))
+	}
+	l := b.save("b1", "")
+	discardNoticeBeforeWrite = nil
+	if stop == "" || !strings.Contains(l, "push: discard notice not written (could not store)") {
+		t.Fatalf("the staging did not hold, or a notice that the store never got counts as written:\n%s", l)
+	}
+	if rec, _, ok := dnRecord(t, b); ok && len(rec.E) != 0 {
+		t.Fatalf("fixture: the stopped write stored %d entries", len(rec.E))
+	}
+	if err := os.Remove(stop); err != nil {
+		t.Fatal(err)
+	}
+	b.change(s18aY, "B2", "")
+	b.save("b2", "")
+	if rec, _, ok := dnRecord(t, b); !ok || len(rec.E) != 1 || rec.E[0].U != s18aX {
+		t.Fatalf("after the sign-out's own save the record holds %+v, want the one lost edit", rec.E)
+	}
+}
+
 func TestDiscardNoticeUnionRace(t *testing.T) {
 	setLabel, _ := dnSetup(t)
 	setLabel("Seed Phone")
@@ -437,6 +684,12 @@ func TestDiscardNoticeGate(t *testing.T) {
 	setLabel, _ := dnSetup(t)
 	_, b, _ := dnWinnerWorld(t, "dngate", "1", setLabel)
 	m := strconv.FormatInt(dnMinute(0), 10) + "\n"
+	behind := func(dest string) (got string) { // in B's own state: its list of behind apps names the one that lost
+		b.do(func() {
+			got = skipNoticeVerbDrive(t, "", func(c net.Conn, _ *bufio.Reader) { handleGetBehind(c, dest) })
+		})
+		return got
+	}
 	check := func(what, dest string) {
 		t.Helper()
 		rec0, raw0, _ := dnRecord(t, b)
@@ -446,6 +699,9 @@ func TestDiscardNoticeGate(t *testing.T) {
 		}
 		if got := dnNow(t, b, dest, "0\n"); got != "NONE" {
 			t.Fatalf("%s: GET-DISCARD-NOW %q, want NONE", what, got)
+		}
+		if got := behind(dest); got != "NONE" {
+			t.Fatalf("%s: GET-BEHIND %q, want NONE", what, got)
 		}
 		if got := dnShown(t, b, dest, m); got != "NONE" {
 			t.Fatalf("%s: DISCARD-NOTICE-SHOWN %q, want NONE", what, got)
@@ -471,8 +727,11 @@ func TestDiscardNoticeGate(t *testing.T) {
 	if got := dnGet(t, b, dest); !strings.HasSuffix(got, "END") {
 		t.Fatalf("the session's own user: %q, want the notice", got)
 	}
+	if got := behind(dest); !strings.HasSuffix(got, "END") {
+		t.Fatalf("the session's own user: GET-BEHIND %q, want the app that lost here", got)
+	}
 	// The dispatch arms, with no session.
-	for _, req := range []string{"GET-DISCARD-NOTICE\n", "GET-DISCARD-NOW\n0\n", "DISCARD-NOTICE-SHOWN\n60\n"} {
+	for _, req := range []string{"GET-DISCARD-NOTICE\n", "GET-DISCARD-NOW\n0\n", "DISCARD-NOTICE-SHOWN\n60\n", "GET-BEHIND\n"} {
 		if got := driveLogin(t, t.TempDir(), req); got != "NONE" {
 			t.Fatalf("handleLogin %q with no session: %q, want NONE", req, got)
 		}
@@ -517,6 +776,48 @@ func TestDiscardNoticeCap(t *testing.T) {
 	rec, _, _ := dnRecord(t, p)
 	if len(rec.E) != 64 || rec.E[0].T != 7 || rec.E[63].T != 70 {
 		t.Fatalf("70 entries: the record keeps %d, from %d to %d; want the newest 64 (7..70)", len(rec.E), rec.E[0].T, rec.E[len(rec.E)-1].T)
+	}
+}
+
+// One edit that is lost in two parts of one save, minutes apart (a save took 3 to 5 minutes on husky), is one notice.
+func TestS18AppsOneLostEditIsOneNotice(t *testing.T) {
+	ps := cvWorld(t, "s18aonce", "1", 2, s18aX, s18aY)
+	a, b := ps[0], ps[1]
+	now := time.Date(2026, 12, 25, 3, 0, 0, 0, time.UTC)
+	old := discardNoticeNow
+	discardNoticeNow = func() time.Time { return now }
+	t.Cleanup(func() { discardNoticeNow = old })
+	a.change(s18aX, "A1", s18aData...)
+	a.save("a1", s18aData...)
+	b.change(s18aX, "B1", s18aData...)
+	b.save("b1", "")
+	now = now.Add(3 * time.Minute)
+	b.save("b1", "#de")
+	lines := func(cursor int64) string {
+		var s string
+		b.do(func() {
+			var err error
+			if s, err = readDiscardNow(b.name, b.pass, cursor); err != nil {
+				t.Fatal(err)
+			}
+		})
+		return s
+	}
+	if n := strings.Count(lines(0), s18aX+"\t"); n != 1 {
+		t.Fatalf("one lost edit gives %d notices: %q", n, lines(0))
+	}
+	if s := lines(now.Add(-3*time.Minute).Unix() / 60); strings.Contains(s, s18aX) {
+		t.Fatalf("the edit told after the vault part is told again after the #de part: %q", s)
+	}
+	rec, _, _ := dnRecord(t, b)
+	n := 0
+	for _, e := range rec.E {
+		if e.U == s18aX {
+			n++
+		}
+	}
+	if n != 1 {
+		t.Fatalf("the notice of the next sign-in holds the one lost edit %d times: %+v", n, rec.E)
 	}
 }
 
@@ -594,6 +895,13 @@ func dnRecWorld(t *testing.T, name string) (p *cvPhone, earlier string) {
 			t.Fatal(err)
 		}
 		if err := os.WriteFile(f, []byte(earlier), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		sealed := discardNoticeSealedFile(p.name, p.pass) // the save that listed the earlier line sealed it
+		if err := os.MkdirAll(filepath.Dir(sealed), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(sealed, []byte(fmt.Sprintf("%d\n", len(earlier))), 0o600); err != nil {
 			t.Fatal(err)
 		}
 	})

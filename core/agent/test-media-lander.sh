@@ -5,6 +5,7 @@
 # one that fails to apply, or fails to compile, counts as a failure.
 # NWP-20261130-17 adds L12 (media_lander_corrupt_test.go): a corrupt rel is not fetched again after a restart of mediad;
 # and L13 (media_lander_persist_test.go) with a new L10: each landing's digest is written before the next fetch.
+# NWP-20270107-32 adds L14: a file whose pieces are gone asks the list stored now, and lands its newer bytes or is given up.
 set -uo pipefail
 cd "$(dirname "$0")"
 . ./suite-report.sh
@@ -115,4 +116,19 @@ mut "M33 the append follows a link at the roster's path (L13c: the append follow
   'os\.O_CREATE\|unix\.O_NOFOLLOW' 'os.O_CREATE|0*unix.O_NOFOLLOW'
 mut "M34 the append truncates the roster (L13c: the appended roster)" $G \
   'os\.O_WRONLY\|os\.O_APPEND\|' 'os.O_WRONLY|os.O_TRUNC|'
+# NWP-20270107-32: a piece that is gone (TestMediaLander_L14).
+mut "M35 the current list is never asked (L14a: the counts)" $L \
+  'if landerPieceGone\(err\) \{' 'if false && landerPieceGone(err) {'
+mut "M36 a rel the current list lacks stays pending (L14b: the counts)" $L \
+  '\t+c\.skipped\+\+\n(\t+)hf\.letGo\(rel\)\n\t+in\.onSettled\(rel, false\)\n' '\1next = append(next, rel)\n'
+mut "M37 a given-up rel writes a digest (L14b: the roster)" $L \
+  '(\t+)hf\.letGo\(rel\)\n' '\1hf.letGo(rel)\n\1record(rel)\n'
+mut "M38 a list with no per-file index is used (L14e: no per-file index)" $L \
+  'ok && \(len\(cm\.Ess\) > 0 \|\| cm\.EssIdx\)' 'ok'
+mut "M39 the same pieces count as other ones (L14d: one fetch a pass)" $L \
+  'return !slices\.Equal\(m\.Chunks\[old\.S:old\.E\], cm\.Chunks\[now\.S:now\.E\]\)' 'return true'
+mut "M40 the current list is asked for every gone rel (L14a: asked)" $L \
+  'if !asked && in\.current != nil \{' 'if (!asked || true) && in.current != nil {'
+mut "M41 the hold-first count is not told (L14g: media.holdpending at the first wait)" $L \
+  '\t+hf\.letGo\(rel\)\n' ''
 [ "$fails" -eq 0 ] && echo "== all mutations convicted" || { echo "== $fails mutation(s) not convicted"; exit 1; }

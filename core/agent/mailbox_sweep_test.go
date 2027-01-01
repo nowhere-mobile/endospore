@@ -87,18 +87,12 @@ func TestBringUpSweepsEndedSessions(t *testing.T) {
 
 // CLEAN-STORAGE (the reap) removes the reaped uid's mailboxes and sweeps the rest, under telMu, before the worker.
 func TestCleanStorageTakesTheMailbox(t *testing.T) {
-	b, err := os.ReadFile("main.go")
+	b, err := os.ReadFile("clean_storage.go") // NWP-20270107-27: the arm's work is cleanStorage
 	if err != nil {
 		t.Fatal(err)
 	}
-	src := string(b)
-	i := strings.Index(src, `if name == "CLEAN-STORAGE" {`)
-	if i < 0 {
-		t.Fatal("CLEAN-STORAGE handler not found")
-	}
-	h := src[i:]
-	h = h[:strings.Index(h, "\n\t}\n")]
-	sweep := strings.Index(h, "removeMailboxes(uid)\n\t\t\t\tsweepGoneMailboxes()")
+	h := strings.Join(funcBody(t, string(b), "cleanStorage"), "\n")
+	sweep := strings.Index(h, "removeMailboxes(uid)\n\t\t\tsweepGoneMailboxes()")
 	worker := strings.Index(h, `triggerRoamWorker(dest, "cleanstorage"`)
 	if sweep < 0 || worker < 0 || sweep > worker || !strings.Contains(h, "underTelMu(func() {") {
 		t.Errorf("CLEAN-STORAGE must remove the reaped uid's mailboxes and sweep, under telMu, before the worker (%d, %d)", sweep, worker)

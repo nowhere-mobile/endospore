@@ -132,8 +132,7 @@ func prepareScopeRekey(base, name, pass, suf string, se, newKey []byte) (rk *sco
 			Version:  scopeVersion(scoped, pass, cur),
 			Hardened: true,
 		}
-		signVault(nv, newKey)
-		rk.NewHead = postBlob(base, serializeVault(nv))
+		rk.NewHead = postBlob(base, mustVaultBlob(nv, newKey, scoped, pass))
 	})
 	if err != nil {
 		return nil, err
@@ -259,11 +258,10 @@ func untieScopeHeads(base, name, pass string, se []byte, sufs []string) error {
 			nv := *ov
 			nv.Slots, nv.Hardened, nv.Sig = kept, false, ""
 			nv.Version = scopeVersion(scoped, pass, ov.Version)
-			signVault(&nv, k)
 			// Armed at the value the edit started from, as prepareScopeRekey does, so a publish that landed after that
 			// read refuses this one (NWP-20261009-07) instead of being overwritten by it (NWP-20261111-15).
 			capExpect("untie", writeRef, writeOld)
-			putHead(base, scoped, pass, postBlob(base, serializeVault(&nv)))
+			putHead(base, scoped, pass, postBlob(base, mustVaultBlob(&nv, k, scoped, pass)))
 		}
 	})
 }
@@ -304,11 +302,10 @@ func addScopeSESlots(base, name, pass string, se, dk []byte, idx map[string]scop
 			nv.Slots = append(append([]keyslot{}, ov.Slots...), keyslot{Kind: "se", Wrapped: wrap(kekSE(scoped, pass, se), k)})
 			nv.Sig = ""
 			nv.Version = scopeVersion(scoped, pass, ov.Version)
-			signVault(&nv, k)
 			// Armed at the value the edit started from, as prepareScopeRekey does, so a publish that landed after that
 			// read refuses this one (NWP-20261009-07) instead of being overwritten by it (NWP-20261111-15).
 			capExpect("add-device", writeRef, writeOld)
-			putHead(base, scoped, pass, postBlob(base, serializeVault(&nv)))
+			putHead(base, scoped, pass, postBlob(base, mustVaultBlob(&nv, k, scoped, pass)))
 		}
 	})
 }
@@ -357,6 +354,8 @@ func scopeKeyOpens(base, head string, k []byte) bool {
 }
 
 // scopeTiedOnThisPhone says whether the scope's head is a vault this phone's chip opens and no passphrase slot does.
+// Of a sealed one the header must open under the chip's key too: a slot that opens beside a header that does not is not
+// an opened vault (NWP-20270108-10).
 // A scope with no head is not tied: after a tie every small scope has one (a placeholder if it was empty).
 func scopeTiedOnThisPhone(base, scoped, pass string, se []byte) bool {
 	tied := false
@@ -368,7 +367,25 @@ func scopeTiedOnThisPhone(base, scoped, pass string, se []byte) bool {
 		if head == "" {
 			return
 		}
-		if ov, isV := parseVault(getHeadBlob(base, head)); isV {
+		blob := getHeadBlob(base, head)
+		form, sv := readVaultForm(blob)
+		switch form {
+		case vaultFormDamaged:
+			return // damage is never "tied"
+		case vaultFormSealed:
+			view, err := keylessVault(blob, deriveKey(scoped, pass))
+			if err != nil {
+				return
+			}
+			dk := scopeTiedHere(view, scoped, pass, se)
+			if dk == nil {
+				return
+			}
+			_, err = sv.openHeader(dk)
+			tied = err == nil
+			return
+		}
+		if ov, isV := parseVault(blob); isV {
 			tied = scopeTiedHere(ov, scoped, pass, se) != nil
 		}
 	})

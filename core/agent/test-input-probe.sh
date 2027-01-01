@@ -8,7 +8,8 @@
 # frameworks/native/services/inputflinger/dispatcher (the LineageOS lineage-21.0 copy): InputDispatcher::dump,
 # InputDispatcher::dumpDispatchStateLocked, FocusResolver::dumpFocusedWindows, InputDispatcher::dumpQueue and
 # InputDispatcher::updateLastAnrStateLocked. A connection line there carries channelName and no windowName, and an
-# optional InputState line follows its queues. The match against a real GrapheneOS dump is device proof debt.
+# optional InputState line follows its queues. TestInputProbeAndroid17Format rewrites them to the form Android 17 prints
+# (NWP-20261224-34).
 set -uo pipefail
 cd "$(dirname "$0")"
 . ./suite-report.sh
@@ -61,4 +62,12 @@ mut "M7 an InputState line reads as unread" 'TestInputProbeSourceFormat' input_p
   'strings\.HasPrefix\(l, "      InputState: "\)' 'false'
 mut "M8 endospore_priv loses input_service:find" 'TestInputProbeSepolicyGrant' "$TE" \
   '^    input_service\n' ''
+mut "M9 Android 17's isFocusMonitor= is not read" 'TestInputProbeAndroid17Format' input_probe.go \
+  '\(monitor\|isFocusMonitor\)=' '(monitor|isGone)='
+mut "M10 a missing queue line is unread in the Android 17 form" 'TestInputProbeAndroid17Format' input_probe.go \
+  'g\.emptyUnsaid && connsEnded' 'connsEnded && false'
+mut "M11 a dump cut off behind the gate's connection reads as empty queues" 'TestInputProbeAndroid17Format' input_probe.go \
+  'g\.emptyUnsaid && connsEnded' 'g.emptyUnsaid && (connsEnded || true)'
+mut "M12 a missing queue line reads as empty in the Android 14 form" 'TestInputProbeAndroid17Format' input_probe.go \
+  'emptyUnsaid: m\[2\] == "isFocusMonitor"' 'emptyUnsaid: true'
 [ "$fails" -eq 0 ] && echo "== all mutations convicted" || { echo "== $fails mutation(s) not convicted"; exit 1; }

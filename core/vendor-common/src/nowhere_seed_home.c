@@ -14,9 +14,13 @@
 // Usage:  nowhere_seed_home <launcher.db> <default-home>                       (the page-2 seed)
 //         nowhere_seed_home save-shortcuts <launcher.db> <owners> <out>          (NWP-20261217-08)
 //         nowhere_seed_home put-shortcuts <launcher.db> <P> <rows>               (NWP-20261217-08)
+//         nowhere_seed_home save-apps <launcher.db> <out>                        (NWP-20270107-09)
 //
-// Any other argument count, or five arguments whose first is neither mode word, is usage (exit 2). An image whose
-// tool predates the two modes answers exit 2 to both, which roamd reads as `nomode` and then does nothing more.
+// Any other argument count, five arguments whose first is neither shortcut mode word, or four whose first is not
+// `save-apps` (the program's own name included in each count), is usage (exit 2). An image whose tool predates the two
+// shortcut modes answers exit 2 to both, which roamd reads as `nomode` and then does nothing more; one that predates
+// save-apps answers exit 2 to it too. A call with three arguments, and save-apps with more, get a fixed usage line that
+// names no path; the other usage errors print the program's name as it was called.
 //
 // Exit codes are DISTINCT so roamd can log a truthful reason -- the old shell path reported a missing
 // sqlite3 as "no serial from launcher.db", which blamed the launcher for a build-configuration problem on
@@ -79,7 +83,27 @@
 //   stdout `put <n> dup <d> occupied <o> malformed <m>`; exit 0, 2 usage, 3 cannot open the db, 4 cannot read
 //   <rows>, 5 no -101 row (no serial), 6 a db error.
 //
-// Neither mode prints a package, a title, an intent, a row or folder id, a path or an SQLite message, on stdout or
+// THE APP-ICON COUNT (NWP-20270107-09). docs/product-decisions.md, 2026-12-23: "a missing app-icon home row counts as
+// dropped only across a sign-in, and is counted, not put back". save-apps lists how many home-screen icons each app has,
+// so that a later slice can compare the list of one session's last save with the next session's first. NOTHING CALLS
+// IT YET. It gives a count per package, not a row's identity, because an icon moved to another cell or folder is still
+// there.
+//
+// save-apps <launcher.db> <out>: every favorites row with itemType=0 whose container is -100 (desktop) or -101
+// (hotseat), or a folder row (itemType=2) that itself sits on -100 or -101. A row whose folder is missing, is not
+// itemType=2 or sits elsewhere is counted as `nofolder` and not listed; a row in any other container is ignored. The
+// package is the part before the first '/' of the intent's first `;component=` value, or, only when there is no such
+// token, its first `;package=` value; a value ends at the next ';'. An intent with neither token, a value no ';' closes,
+// a component with no '/' and a name that is not a package name (as in <owners> above) are counted as `badrow` and not
+// listed.
+// <out> holds one line per package, `<package><TAB><rows>`, sorted by bytes, each package once; at most MAX_OWNERS
+// packages, one more is exit 4. No row to list gives an empty <out> and exit 0. <out> is written whole, through
+// <out>.tmp (0600, exclusive) and a rename after the db is closed, so any failure leaves the previous <out> in place.
+//   stdout `apps <rows> packages <p> nofolder <k> badrow <b>`, where <rows> is the rows listed; exit 0, 2 usage,
+//   3 cannot open the db, 4 cannot write <out> or too many packages, 6 a db error.
+// Like save-shortcuts it ISSUES NO WRITE STATEMENT and opens READ-WRITE (never CREATE), for the same WAL reason.
+//
+// No mode prints a package, a title, an intent, a row or folder id, a path or an SQLite message, on stdout or
 // stderr: counts and fixed words only.
 
 #include <stdio.h>
@@ -109,8 +133,15 @@ static int scalar(sqlite3 *db, const char *sql, long long *out) {
 
 static int save_shortcuts(const char *dbp, const char *ownersp, const char *outp);
 static int put_shortcuts(const char *dbp, const char *pkg, const char *rowsp);
+static int save_apps(const char *dbp, const char *outp);
 
 int main(int argc, char **argv) {
+    if (argc == 4 && strcmp(argv[1], "save-apps") == 0) return save_apps(argv[2], argv[3]);
+    // Every other call with three arguments, and save-apps with more: fixed text, because argv[0] may be a path.
+    if (argc == 4 || (argc > 4 && strcmp(argv[1], "save-apps") == 0)) {
+        fprintf(stderr, "usage: nowhere_seed_home save-apps <launcher.db> <out>\n");
+        return 2;
+    }
     if (argc == 5 && strcmp(argv[1], "save-shortcuts") == 0) return save_shortcuts(argv[2], argv[3], argv[4]);
     if (argc == 5 && strcmp(argv[1], "put-shortcuts") == 0) return put_shortcuts(argv[2], argv[3], argv[4]);
     if (argc != 3) {
@@ -689,5 +720,130 @@ static int put_shortcuts(const char *dbp, const char *pkg, const char *rowsp) {
     }
     sqlite3_close(db);
     printf("put %d dup %d occupied %d malformed %d\n", nput, dup, occ, malformed);
+    return 0;
+}
+
+// ---- the app-icon count (NWP-20270107-09; the header says what and why) -------------------------------------------
+
+struct app_count { char name[MAX_OWNER_LEN + 1]; int icons; };
+
+static int app_cmp(const void *a, const void *b) {
+    return strcmp(((const struct app_count *)a)->name, ((const struct app_count *)b)->name);
+}
+
+// The value of the FIRST `tok` in the intent, up to the next ';': 1 found, 0 no such token, -1 no ';' closes it.
+static int first_value(const char *in, size_t n, const char *tok, const char **val, size_t *vlen) {
+    size_t tl = strlen(tok), at = 0;
+    while (at + tl <= n && memcmp(in + at, tok, tl) != 0) at++;
+    if (at + tl > n) return 0;
+    *val = in + at + tl;
+    const char *end = memchr(*val, ';', (size_t)(in + n - *val));
+    if (!end) return -1;
+    *vlen = (size_t)(end - *val);
+    return 1;
+}
+
+// The app an icon's intent starts. A component that is there but unusable is refused, never replaced by the package
+// token: that token may name another app.
+static int icon_package(const char *in, size_t n, const char **pkg, size_t *plen) {
+    int got = first_value(in, n, ";component=", pkg, plen);
+    if (got > 0) {
+        const char *slash = memchr(*pkg, '/', *plen);
+        if (!slash) return 0;
+        *plen = (size_t)(slash - *pkg);
+    } else if (got == 0) {
+        got = first_value(in, n, ";package=", pkg, plen);
+    }
+    return got > 0 && is_package(*pkg, *plen);
+}
+
+// <out> through <out>.tmp, as save_shortcuts writes it: a stale .tmp is removed, then the file is created exclusively.
+static int write_apps(const char *outp, const struct app_count *apps, int napps) {
+    size_t ol = strlen(outp);
+    char *tmp = malloc(ol + 5);
+    if (!tmp) return -1;
+    memcpy(tmp, outp, ol); memcpy(tmp + ol, ".tmp", 5);
+    unlink(tmp);
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0) { free(tmp); return -1; }
+    FILE *o = fdopen(fd, "w");
+    int werr = !o;
+    if (!o) close(fd);
+    for (int i = 0; i < napps && !werr; i++)
+        if (fprintf(o, "%s\t%d\n", apps[i].name, apps[i].icons) < 0) werr = 1;
+    if (o && ferror(o)) werr = 1;
+    if (o && fclose(o) != 0) werr = 1;
+    if (!werr && rename(tmp, outp) != 0) werr = 1;
+    if (werr) unlink(tmp);
+    free(tmp);
+    return werr ? -1 : 0;
+}
+
+static int save_apps(const char *dbp, const char *outp) {
+    sqlite3 *db = NULL;
+    // READ-WRITE for the WAL reason in the header; every statement below is a SELECT.
+    int rc = sqlite3_open_v2(dbp, &db, SQLITE_OPEN_READWRITE, NULL);
+    if (rc != SQLITE_OK) {
+        fprintf(stderr, "save-apps: cannot open launcher.db\n");
+        return save_fail(db, NULL, NULL, 3);
+    }
+    sqlite3_stmt *icons = NULL, *home = NULL;
+    if (sqlite3_prepare_v2(db, "SELECT container,intent FROM favorites WHERE itemType=0;", -1, &icons, NULL) != SQLITE_OK ||
+        sqlite3_prepare_v2(db, "SELECT 1 FROM favorites WHERE _id=?1 AND itemType=2 AND container IN (-100,-101);", -1,
+                           &home, NULL) != SQLITE_OK) {
+        sqlite3_finalize(icons);
+        fprintf(stderr, "save-apps: cannot read the favorites\n");
+        return save_fail(db, NULL, NULL, 6);
+    }
+
+    static struct app_count apps[MAX_OWNERS];
+    int napps = 0, listed = 0, nofolder = 0, badrow = 0, full = 0;
+    while (!full && (rc = sqlite3_step(icons)) == SQLITE_ROW) {
+        long long where = sqlite3_column_int64(icons, 0);
+        if (where > 0) {
+            int dberr = 0;
+            sqlite3_bind_int64(home, 1, where);
+            int athome = has_row(home, &dberr);
+            if (dberr) { rc = SQLITE_ERROR; break; }
+            if (!athome) { nofolder++; continue; }
+        } else if (where != CONTAINER_DESKTOP && where != CONTAINER_HOTSEAT) {
+            continue;
+        }
+        const char *intent = (const char *)sqlite3_column_text(icons, 1);
+        const char *pkg; size_t plen;
+        if (!intent || !icon_package(intent, (size_t)sqlite3_column_bytes(icons, 1), &pkg, &plen)) {
+            badrow++; continue;
+        }
+        int at = 0;
+        while (at < napps && (memcmp(apps[at].name, pkg, plen) != 0 || apps[at].name[plen] != '\0')) at++;
+        if (at == napps) {
+            if (napps == MAX_OWNERS) { full = 1; continue; }
+            memcpy(apps[at].name, pkg, plen);   // static storage: the rest is already NUL
+            napps++;
+        }
+        apps[at].icons++;
+        listed++;
+    }
+    sqlite3_finalize(icons);
+    sqlite3_finalize(home);
+    if (full) {
+        fprintf(stderr, "save-apps: more than %d packages\n", MAX_OWNERS);
+        return save_fail(db, NULL, NULL, 4);
+    }
+    if (rc != SQLITE_DONE) {
+        fprintf(stderr, "save-apps: cannot read the favorites\n");
+        return save_fail(db, NULL, NULL, 6);
+    }
+    // Closed BEFORE <out> is written: the read-write close is what removes a WAL db's -wal and -shm.
+    if (sqlite3_close(db) != SQLITE_OK) {
+        fprintf(stderr, "save-apps: cannot close launcher.db\n");
+        return 6;
+    }
+    qsort(apps, (size_t)napps, sizeof apps[0], app_cmp);
+    if (write_apps(outp, apps, napps) != 0) {
+        fprintf(stderr, "save-apps: cannot write the output\n");
+        return 4;
+    }
+    printf("apps %d packages %d nofolder %d badrow %d\n", listed, napps, nofolder, badrow);
     return 0;
 }

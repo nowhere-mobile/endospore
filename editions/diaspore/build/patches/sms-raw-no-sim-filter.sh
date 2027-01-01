@@ -22,6 +22,14 @@
 # canReadRawTable's wider set: LineageOS has no such gate, so any app holding READ_SMS on user 0 would see every
 # SIM's in-flight segments. ONE anchor, byte-identical in the GrapheneOS tree (queryInternal) and the LineageOS
 # tree (query).
+# SECOND HALF (NWP-20261224-34). Android 17 QPR2 puts the same SIM links on the raw table's WRITES. An insert is refused
+# when its SIM is not user 0's, so while any SIM is linked to user 0 every text and MMS notice on another SIM is
+# refused before it is stored (the insert returns null, and the framework reports a failure to the network). A delete
+# marks or removes only the caller's own SIMs' rows, and only for the phone or the system, so the gate's 24-hour raw
+# scrub removes nothing. On such a tree (SmsProvider has isCallerSystemOrPhone) the insert of a raw row skips the SIM
+# check, both raw deletes skip the SIM filter, and raw/permanentDelete, the one URI the scrub uses, is open to the gate
+# app under the query's own test. All three stay closed to every other caller by upstream's own caller check.
+# This half has its own marker and is applied, skipped or refused on its own; an older tree has nothing to patch.
 # ARTIFACT. TelephonyProvider.apk -> /system/priv-app -> reflash `system`.
 # VERIFY. The literals "Nowhere: raw query not filtered by SIM links" and, from rev 3, "Nowhere: raw query not
 # filtered for the gate app (h49 #6)" in the built APK's classes.dex, with the control "raw/permanentDelete" (present
@@ -116,12 +124,112 @@ NEW = """\
         }
 """
 
+WMARK = "Nowhere (sms-raw writes, NWP-20261224-34)"
+WTREE = "    protected boolean isCallerSystemOrPhone(int uid) {\n"
+FILTER = """\
+                final long rawToken = Binder.clearCallingIdentity();
+                String rawFilter = null;
+                try {
+                    rawFilter = ProviderUtil.getSelectionBySubIds(getContext(),
+                            callerUserHandle, TABLE_RAW);
+                } finally {
+                    Binder.restoreCallingIdentity(rawToken);
+                }
+                if (rawFilter == null) {
+                    return 0;
+                }
+                where = DatabaseUtils.concatenateWhere(where, rawFilter);
+"""
+WRITES = [  # what, how often, upstream text, ours
+    ("the SIM check of an insert", 1, """\
+        if (subId != SubscriptionManager.INVALID_SUBSCRIPTION_ID
+                && !TelephonyPermissions.checkSubscriptionAssociatedWithUser(getContext(),
+                subId, callerUserHandle, address)) {
+            Log.w(TAG, "insertInner: subscription check failed for table "
+""".rstrip("\n"), """\
+        // """ + WMARK + """: a raw row is stored whatever its SIM is linked to.
+        // Upstream lets only the phone and the system insert here (above); a refusal loses the text.
+        if (match == SMS_RAW_MESSAGE && Log.isLoggable(TAG, Log.VERBOSE)) {
+            Log.v(TAG, "Nowhere: raw insert not checked against SIM links (NWP-20261224-34)");
+        }
+        if (match != SMS_RAW_MESSAGE && subId != SubscriptionManager.INVALID_SUBSCRIPTION_ID
+                && !TelephonyPermissions.checkSubscriptionAssociatedWithUser(getContext(),
+                subId, callerUserHandle, address)) {
+            Log.w(TAG, "insertInner: subscription check failed for table "
+""".rstrip("\n")),
+    ("the SIM filter of a raw delete", 2, FILTER, """\
+                // Nowhere: not filtered by SIM links; the caller is checked above.
+"""),
+    ("the caller check of a permanent delete", 1, """\
+                if (!isCallerSystemOrPhone(callerUid)) {
+                    Log.w(TAG, "deleteInternal: raw table permanent deletion rejected""", """\
+                if (!isCallerSystemOrPhone(callerUid) && !nowhereIsGateApp(callerUid)) {
+                    Log.w(TAG, "deleteInternal: raw table permanent deletion rejected"""),
+    ("the helper's place", 1, "    @VisibleForTesting\n" + WTREE, """\
+    /** Nowhere: the gate's own app, by the same test the raw query uses. Any exception says no. */
+    private boolean nowhereIsGateApp(int uid) {
+        if (android.os.UserHandle.getUserId(uid) != android.os.UserHandle.USER_SYSTEM) return false;
+        try {
+            final android.content.pm.PackageManager pm = getContext().getPackageManager();
+            final String[] pkgs = pm.getPackagesForUid(uid);
+            return pkgs != null && pkgs.length == 1 && "com.nowhere.chooser".equals(pkgs[0])
+                    && pm.checkSignatures(uid, android.os.Process.SYSTEM_UID)
+                            == android.content.pm.PackageManager.SIGNATURE_MATCH;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    @VisibleForTesting
+""" + WTREE),
+]
+
+def put(out, good):
+    tmp = path + ".nowhere-tmp"
+    with open(tmp, "w", encoding="utf-8", newline="") as f:
+        f.write(out)
+    with open(tmp, encoding="utf-8", newline="") as f:
+        chk = f.read()
+    if not good(chk):
+        os.remove(tmp)
+        print(TAG, "self-check failed -- file left untouched")
+        sys.exit(1)
+    shutil.copymode(path, tmp)
+    os.replace(tmp, path)
+
+def plan(s):
+    """The text with the raw writes unfiltered; None when this tree does not filter them."""
+    if s.count(WTREE) == 0 and "rawFilter" not in s:
+        return None
+    for what, n, a, _ in WRITES:
+        if s.count(a) != n:
+            print(TAG, "WRITES ANCHOR %s matched %d times (want %d) -- upstream changed? aborting" % (what, s.count(a), n))
+            sys.exit(2)
+    for _, _, a, b in WRITES:
+        s = s.replace(a, b)
+    return s
+
+def writes(s):
+    if s.count(WMARK) == 1 and all(s.count(b) == n for _, n, _, b in WRITES) and "rawFilter" not in s:
+        print(TAG, "raw writes already applied -- skipped")
+        return
+    if s.count(WMARK) or "nowhereIsGateApp" in s:
+        print(TAG, "an older or partial copy of the raw-writes half is in", path, "-- refusing to apply over it")
+        print(TAG, "revert, then re-run:", revert)
+        sys.exit(3)
+    out = plan(s)
+    if out is None:
+        return
+    put(out, lambda c: c == out)
+    print(TAG, "patched SmsProvider insert and delete: raw not held to SIM links (Android 17 QPR2)")
+
 with open(path, encoding="utf-8", newline="") as f:
     s = f.read()
 
 if s.count(MARK) or s.count(VAR):
     if s.count(NEW) == 1 and s.count(MARK) == 1 and s.count(VAR) == NEW.count(VAR):
         print(TAG, "already applied (rev " + REV + ") -- skipped")
+        writes(s)
         sys.exit(0)
     print(TAG, "an older or partial copy of this patch is in", path, "-- refusing to apply over it")
     print(TAG, "revert, then re-run:", revert)
@@ -132,18 +240,14 @@ if n != 1:
     print(TAG, "PATCH ANCHOR matched %d times (want 1) -- upstream changed? aborting" % n)
     sys.exit(2)
 
+if s.count(WMARK) or "nowhereIsGateApp" in s:
+    print(TAG, "an older or partial copy of this patch is in", path, "-- refusing to apply over it")
+    print(TAG, "revert, then re-run:", revert)
+    sys.exit(3)
+plan(s)  # exits before anything is written when the second half's anchors have moved
 out = s.replace(ANCHOR, NEW, 1)
-tmp = path + ".nowhere-tmp"
-with open(tmp, "w", encoding="utf-8", newline="") as f:
-    f.write(out)
-with open(tmp, encoding="utf-8", newline="") as f:
-    chk = f.read()
-if (chk.count(NEW) != 1 or chk.count(ANCHOR) != 0 or chk.count(MARK) != 1
-        or chk.count(VAR) != NEW.count(VAR) or len(chk) != len(s) - len(ANCHOR) + len(NEW)):
-    os.remove(tmp)
-    print(TAG, "self-check failed -- file left untouched")
-    sys.exit(1)
-shutil.copymode(path, tmp)
-os.replace(tmp, path)
+put(out, lambda c: c.count(NEW) == 1 and c.count(ANCHOR) == 0 and c.count(MARK) == 1
+    and c.count(VAR) == NEW.count(VAR) and len(c) == len(s) - len(ANCHOR) + len(NEW))
 print(TAG, "patched SmsProvider query: raw not filtered by SIM links for the phone/system and the gate app (rev " + REV + ")")
+writes(out)
 PY

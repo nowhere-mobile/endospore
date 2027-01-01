@@ -50,13 +50,24 @@ var storageCountRun = storageCountRunDefault
 // storageCountJoinedHook is test-only, nil in production: GET-STORAGE-BREAKDOWN calls it when it joins a running count.
 var storageCountJoinedHook func()
 
-// storageCountRunDefault is the body GET-STORAGE-BREAKDOWN ran inline until NWP-20261118-06, lifted unchanged.
+// storageCountRunDefault is one count: the worker's walk of this phone, then the store's figures merged in. It runs
+// outside sessionMu, so a sign-out, a deletion or a passphrase change can overtake it (NWP-20270108-28, the rules of
+// usage_walk.go). An overtaken count answers NONE, as with no session, and gives no figure; one overtaken during the
+// walk does not read the store at all. Once the session's keys were forgotten, the keys and write proofs that the store
+// read put back go when the count ends, also when the read fails. While a change still runs, or after a sign-out whose
+// save failed, the session is the same one: its keys and the kept figure stay.
 func storageCountRunDefault(dest string) string {
+	forgets := keyForgets.Load() // before the marker: see dropLateKeys
 	name, pass, uid := readRoamSession(dest)
 	if name == "" || uid == "" {
 		return "NONE" // the session ended before the count began
 	}
+	proofs := watchReadProofs(name, pass)
+	defer dropLateKeys(dest, name, pass, forgets, proofs) // a defer: a read that fails must leave no key either
 	out := strings.TrimSpace(triggerRoamWorker(dest, "storagebreakdown", name, "", uid, "", nil))
+	if countOvertaken(dest, name, pass) {
+		return "NONE" // before the store: a late read would put the ended session's keys back
+	}
 	// The worker emits the JSON object itself; anything else is one of its ERR-* tokens.
 	if !strings.HasPrefix(out, "{") {
 		if out == "" {
@@ -73,6 +84,9 @@ func storageCountRunDefault(dest string) string {
 	// blank the screen -- it is offered precisely when the user is over their plan and wants to act.
 	if merged, err := withStoreBytes(out, name, pass, seFromSession(dest)); err == nil {
 		out = merged
+	}
+	if countOvertaken(dest, name, pass) {
+		return "NONE" // the store read can have met heads that were already gone
 	}
 	return out
 }

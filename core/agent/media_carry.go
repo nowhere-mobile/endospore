@@ -72,10 +72,13 @@ type mediaCarryStats struct {
 	Deferred int // declined: this seal already indexes it as deferred
 	Deleted  int // declined: we held it and it is gone -> a real deletion
 	Tomb     int // declined: an explicit mediad unlink
-	Excluded int // declined: drop list / cache / staging / hold
+	Excluded int // declined: drop list / media cache / staging / hold / an app's cache or code_cache folder
 	BadSpan  int // declined: the stored head cannot back the span
 	Unread   int // carried (also in Carried): on this phone, the walk could not read it, the stored span is kept
 	Carried  int
+	// AppCache names the rels declined because they lie inside an app's cache/ or code_cache/ folder (also in
+	// Excluded), in rel order. The tests read it; the shrink guard judges the stored head with headWithoutAppCache.
+	AppCache []string
 }
 
 // carryMediaEssentialRels selects, in deterministic order, the rels this seal must re-emit by hash.
@@ -128,7 +131,7 @@ func carryMediaEssentialRels(oldEss, restoredEss map[string]essRegion, seen map[
 			st.Deferred++
 		case tomb[rel]:
 			st.Tomb++ // an explicit unlink through the media overlay
-		case dropPkgForFileRel(rel, drop):
+		case !sharedOwnRel(rel, true) && dropPkgForFileRel(rel, drop): // true: this carry runs for #media only
 			st.Excluded++ // a switched-off app: a deliberate exclusion is a deletion, not an absence
 		case isMediaCachePath(rel), isAppCodeStagePath(rel), strings.Contains(rel, "/.nowhere-odhold/"):
 			// Derived caches, install staging, and the on-demand hold. The hold is NOT optional here the way
@@ -136,6 +139,13 @@ func carryMediaEssentialRels(oldEss, restoredEss map[string]essRegion, seen map[
 			// every parked byte of every on-demand app would become a carry candidate -- another handset's
 			// parked data, spliced in, undeletable from this device and billed forever (NWP-20260831-08).
 			st.Excluded++
+		case insideAppCache(rel):
+			// A file below an app's cache/ or code_cache/ is not saved (docs/product-decisions.md, 2026-12-20;
+			// NWP-20270108-05). A parked app's are never at their canonical path, so no walk drops them: without this
+			// arm the head kept them at every save and each sign-in downloaded them into the hold. Ahead of the unread
+			// and roster arms, so it is an exclusion, never a file kept by its span or a deletion.
+			st.Excluded++
+			st.AppCache = append(st.AppCache, rel)
 		case unreadHere(seen, rel):
 			// Visited but unreadable this seal (walkChunks: key present, value false). The file is still here, so
 			// the roster below must never see it: a restored file that one seal cannot open is not a deletion.
@@ -188,6 +198,10 @@ func carryMediaEssentialRels(oldEss, restoredEss map[string]essRegion, seen map[
 	}
 	return out, st
 }
+
+// insideAppCache: rel lies below an app's cache/ or code_cache/ on shared storage (this carry runs for #media only). The
+// folder's own entry is not inside.
+func insideAppCache(rel string) bool { _, inside := isAppCacheRel(rel, true); return inside }
 
 // unreadHere: the walk visited rel and could not read it (key present, value false).
 func unreadHere(seen map[string]bool, rel string) bool { v, ok := seen[rel]; return ok && !v }

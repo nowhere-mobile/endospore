@@ -13,7 +13,10 @@ package main
 // announce too (a running "Save to your store" seal), and its out op then runs as plain "logoff". A Back up now whose
 // announce a sign-out took while it waited for the slot answers SKIP-STOPPED there and leaves the request for the
 // sign-out's own out op (manualStoppedAtSlot below, NWP-20261126-11); a promote seal does the same
-// (promoteStoppedAtSlot below, NWP-20261129-23).
+// (promoteStoppedAtSlot below, NWP-20261129-23). The SECOND caller that raises it is CLAIM-LEFTOVER
+// (NWP-20270107-25, claim_leftover.go): the gate is about to remove the user outside the sign-out's queue, so a running
+// periodic, Back up now or promote seal must stop without publishing. No out op of its own follows; the request stays
+// until the next out op that runs drops it.
 //
 // WHO MAY HONOUR IT. Only a `push` verb run with NOWHERE_SEAL_STOPPABLE=1, and only roamd's out op exports that
 // (roamd runs one op per process, so the out op's _push, acct_seal and appcode_seal see it and nothing else does).
@@ -93,20 +96,22 @@ func sealStopNow() bool {
 
 // requestSealStop creates the stop request in dest ($NOWHERE_STATE): an empty file, mode 0600. handleLogout calls it,
 // after it releases pendingReapMu, when the announce it replaced was "periodic" (or, since h49 #13,
-// NWP-20261119-03, "manual"; or, since h59 #1, NWP-20261129-23, "promote").
+// NWP-20261119-03, "manual"; or, since h59 #1, NWP-20261129-23, "promote"). CLAIM-LEFTOVER calls it under the same three
+// announces, before it waits for the slot and while it holds pendingReapMu, so that a sign-out cannot take the announce
+// between its read and the raise (NWP-20270107-25, claim_leftover.go).
 func requestSealStop(dest string) error {
 	return os.WriteFile(filepath.Join(dest, sealStopFile), nil, 0o600)
 }
 
 // dropSealStop removes the stop request in dest. runWorkerHeld calls it for an out op under the slot, after every
 // guard and immediately before roam.req is written, so only an out op that really runs drops it. A request that was
-// there is logged (the only trace of a raise the sign-out's own out op consumed); a removal error is logged and the
-// op still runs.
+// there is logged (the only trace of a raise that an out op consumed: a sign-out's, or CLAIM-LEFTOVER's); a removal error
+// is logged and the op still runs.
 func dropSealStop(dest string) {
 	err := os.Remove(filepath.Join(dest, sealStopFile))
 	switch {
 	case err == nil:
-		fmt.Fprintf(os.Stderr, "[logind] worker op=out: dropped the stop request a sign-out raised, before writing its own request (h47 #1)\n")
+		fmt.Fprintf(os.Stderr, "[logind] worker op=out: dropped a stop request that was still there, before writing its own request (h47 #1)\n")
 	case !errors.Is(err, fs.ErrNotExist):
 		fmt.Fprintf(os.Stderr, "[logind] worker op=out: could not drop the stop request (h47 #1): %v\n", err)
 	}
